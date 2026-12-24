@@ -2110,8 +2110,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
             #pragma nounroll
             for (uint32_t g = 0u; g < 8u; ++g) {
                 if ((g & 1u) == 0u) {
-                    m0_b = __shfl_xor(static_cast<int>(m0_a), 4, HIX2_WAVE_SIZE);
-                    m1_b = __shfl_xor(static_cast<int>(m1_a), 4, HIX2_WAVE_SIZE);
+                    m0_b = hix2_shfl_xor_i32<4>(static_cast<int>(m0_a));
+                    m1_b = hix2_shfl_xor_i32<4>(static_cast<int>(m1_a));
                 }
                 const uint32_t b4_0 = ((g & 1u) == 0u)
                     ? ((grp_pair_seg == 0u) ? v0_4.x : ((grp_pair_seg == 1u) ? v0_4.y : ((grp_pair_seg == 2u) ? v0_4.z : v0_4.w)))
@@ -2122,7 +2122,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
                 // Since `seg` spans 0..7 -> 0..31B inside group `g`, lane `seg` has `which_grp = seg>>2`,
                 // while `g&1` selects which half of the 2-group fetch we need. Exchange across `xor 4`:
                 const uint32_t peer0 = static_cast<uint32_t>(
-                    __shfl_xor(static_cast<int>((g & 1u) == 0u ? ((which_grp == 0u) ? 0 : 0) : 0), 4, HIX2_WAVE_SIZE));
+                    hix2_shfl_xor_i32<4>(static_cast<int>((g & 1u) == 0u ? ((which_grp == 0u) ? 0 : 0) : 0)));
                 (void)peer0;
                 (void)off_in_64;
                 // Clean direct group fetch from L1/L2 (already cached from uint4/same 64B line):

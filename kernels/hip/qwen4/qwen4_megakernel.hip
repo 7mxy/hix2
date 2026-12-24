@@ -2945,11 +2945,11 @@ __device__ __forceinline__ float hc_dot2_u4(uint4 a, uint4 b, float s) {
 }
 
 __device__ __forceinline__ int32_t hc_wave_sum_i32(int32_t v) {
-    v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 2, 32);
-    return v + __shfl_xor(v, 1, 32);
+    v = hix2_dpp_add_i32_step<16>(v);
+    v = hix2_dpp_add_i32_step<8>(v);
+    v = hix2_dpp_add_i32_step<4>(v);
+    v = hix2_dpp_add_i32_step<2>(v);
+    return hix2_dpp_add_i32_step<1>(v);
 }
 
 // Reduce-scatter up to MaxM (6 or 8) int32 accumulators across a 32-lane wave in 8 shuffles.
@@ -2964,30 +2964,30 @@ __device__ __forceinline__ int32_t hc_wave_reduce6_scatter_i32(
     const bool hi16 = (lane & 16u) != 0u;
     const bool hi8 = (lane & 8u) != 0u;
     const bool hi4 = (lane & 4u) != 0u;
-    const int32_t p01 = (hi16 ? d1 : d0) + __shfl_xor(hi16 ? d0 : d1, 16, 32);
+    const int32_t p01 = (hi16 ? d1 : d0) + hix2_shfl_xor_i32<16>(hi16 ? d0 : d1);
     int32_t p23 = 0;
-    if (eff_m > 2u) p23 = (hi16 ? d3 : d2) + __shfl_xor(hi16 ? d2 : d3, 16, 32);
+    if (eff_m > 2u) p23 = (hi16 ? d3 : d2) + hix2_shfl_xor_i32<16>(hi16 ? d2 : d3);
     int32_t p45 = 0;
-    if (eff_m > 4u) p45 = (hi16 ? d5 : d4) + __shfl_xor(hi16 ? d4 : d5, 16, 32);
+    if (eff_m > 4u) p45 = (hi16 ? d5 : d4) + hix2_shfl_xor_i32<16>(hi16 ? d4 : d5);
     const int32_t q03 = (eff_m > 2u)
-        ? ((hi8 ? p23 : p01) + __shfl_xor(hi8 ? p01 : p23, 8, 32))
-        : (p01 + __shfl_xor(p01, 8, 32));
+        ? ((hi8 ? p23 : p01) + hix2_shfl_xor_i32<8>(hi8 ? p01 : p23))
+        : hix2_dpp_add_i32_step<8>(p01);
     int32_t q47 = 0;
     if constexpr (MaxM > 6u) {
         int32_t p67 = 0;
-        if (eff_m > 6u) p67 = (hi16 ? d7 : d6) + __shfl_xor(hi16 ? d6 : d7, 16, 32);
+        if (eff_m > 6u) p67 = (hi16 ? d7 : d6) + hix2_shfl_xor_i32<16>(hi16 ? d6 : d7);
         q47 = (eff_m > 6u)
-            ? ((hi8 ? p67 : p45) + __shfl_xor(hi8 ? p45 : p67, 8, 32))
-            : (p45 + __shfl_xor(p45, 8, 32));
+            ? ((hi8 ? p67 : p45) + hix2_shfl_xor_i32<8>(hi8 ? p45 : p67))
+            : hix2_dpp_add_i32_step<8>(p45);
     } else {
         (void)d6; (void)d7;
-        if (eff_m > 4u) q47 = p45 + __shfl_xor(p45, 8, 32);
+        if (eff_m > 4u) q47 = hix2_dpp_add_i32_step<8>(p45);
     }
     int32_t r_all = (eff_m > 4u)
-        ? ((hi4 ? q47 : q03) + __shfl_xor(hi4 ? q03 : q47, 4, 32))
-        : (q03 + __shfl_xor(q03, 4, 32));
-    r_all += __shfl_xor(r_all, 2, 32);
-    return r_all + __shfl_xor(r_all, 1, 32);
+        ? ((hi4 ? q47 : q03) + hix2_shfl_xor_i32<4>(hi4 ? q03 : q47))
+        : hix2_dpp_add_i32_step<4>(q03);
+    r_all = hix2_dpp_add_i32_step<2>(r_all);
+    return hix2_dpp_add_i32_step<1>(r_all);
 }
 
 // Returns true when explicit pre-sharded HC weights are configured for TP.
@@ -3724,29 +3724,29 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                         const bool hi8 = (ll & 8u) != 0u;
                         const bool hi4 = (ll & 4u) != 0u;
                         const bool hi2 = (ll & 2u) != 0u;
-                        const int32_t p01 = (hi8 ? d1 : d0) + __shfl_xor(hi8 ? d0 : d1, 8, 32);
+                        const int32_t p01 = (hi8 ? d1 : d0) + hix2_shfl_xor_i32<8>(hi8 ? d0 : d1);
                         int32_t p23 = 0;
-                        if (eff_m > 2u) p23 = (hi8 ? d3 : d2) + __shfl_xor(hi8 ? d2 : d3, 8, 32);
+                        if (eff_m > 2u) p23 = (hi8 ? d3 : d2) + hix2_shfl_xor_i32<8>(hi8 ? d2 : d3);
                         int32_t p45 = 0;
-                        if (eff_m > 4u) p45 = (hi8 ? d5 : d4) + __shfl_xor(hi8 ? d4 : d5, 8, 32);
+                        if (eff_m > 4u) p45 = (hi8 ? d5 : d4) + hix2_shfl_xor_i32<8>(hi8 ? d4 : d5);
                         int32_t q02 = (eff_m > 2u)
-                            ? ((hi4 ? p23 : p01) + __shfl_xor(hi4 ? p01 : p23, 4, 32))
-                            : (p01 + __shfl_xor(p01, 4, 32));
+                            ? ((hi4 ? p23 : p01) + hix2_shfl_xor_i32<4>(hi4 ? p01 : p23))
+                            : hix2_dpp_add_i32_step<4>(p01);
                         int32_t q47 = 0;
                         if constexpr (MaxM > 6u) {
                             int32_t p67 = 0;
-                            if (eff_m > 6u) p67 = (hi8 ? d7 : d6) + __shfl_xor(hi8 ? d6 : d7, 8, 32);
+                            if (eff_m > 6u) p67 = (hi8 ? d7 : d6) + hix2_shfl_xor_i32<8>(hi8 ? d6 : d7);
                             q47 = (eff_m > 6u)
-                                ? ((hi4 ? p67 : p45) + __shfl_xor(hi4 ? p45 : p67, 4, 32))
-                                : (p45 + __shfl_xor(p45, 4, 32));
+                                ? ((hi4 ? p67 : p45) + hix2_shfl_xor_i32<4>(hi4 ? p45 : p67))
+                                : hix2_dpp_add_i32_step<4>(p45);
                         } else {
                             (void)d6; (void)d7;
-                            if (eff_m > 4u) q47 = p45 + __shfl_xor(p45, 4, 32);
+                            if (eff_m > 4u) q47 = hix2_dpp_add_i32_step<4>(p45);
                         }
                         int32_t r_all = (eff_m > 4u)
-                            ? ((hi2 ? q47 : q02) + __shfl_xor(hi2 ? q02 : q47, 2, 32))
-                            : (q02 + __shfl_xor(q02, 2, 32));
-                        r_all += __shfl_xor(r_all, 1, 32);
+                            ? ((hi2 ? q47 : q02) + hix2_shfl_xor_i32<2>(hi2 ? q02 : q47))
+                            : hix2_dpp_add_i32_step<2>(q02);
+                        r_all = hix2_dpp_add_i32_step<1>(r_all);
                         const float w_sc = __shfl(sc_pre, static_cast<int>(c + half), 32);
                         const float sh_v = __shfl(sh_pre, static_cast<int>(t_mine16 * 4u + c + half), 32);
                         float sig_own = 0.0f;
@@ -3754,8 +3754,8 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                             const float gl = hix2_round_f16_f(static_cast<float>(r_all) * (smem.hc.lds_red[t_mine16] * w_sc));
                             sig_own = qwen4_hc_sigmoid_f32<MaxM>(gl);
                         }
-                        const float sig_other = __shfl_xor(sig_own, 16, 32);
-                        const float sh_other = __shfl_xor(sh_v, 16, 32);
+                        const float sig_other = hix2_shfl_xor_f32<16>(sig_own);
+                        const float sh_other = hix2_shfl_xor_f32<16>(sh_v);
                         if (is_t_lane16 && half == 0u) {
                             o_lane += sig_own * sh_v;
                             o_lane += sig_other * sh_other;
@@ -3886,15 +3886,15 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
                             accum_chan(c_ch, d0, d1, d2, d3, d4, d5, d6, d7);
                             // Match hix2_wave_sum4_f32 reduction order (xor 2 before xor 1) for bit-exact parity.
-                            d0 += __shfl_xor(d0, 2, 32); d0 += __shfl_xor(d0, 1, 32);
-                            if (m_tokens > 1u) { d1 += __shfl_xor(d1, 2, 32); d1 += __shfl_xor(d1, 1, 32); }
-                            if (m_tokens > 2u) { d2 += __shfl_xor(d2, 2, 32); d2 += __shfl_xor(d2, 1, 32); }
-                            if (m_tokens > 3u) { d3 += __shfl_xor(d3, 2, 32); d3 += __shfl_xor(d3, 1, 32); }
-                            if (m_tokens > 4u) { d4 += __shfl_xor(d4, 2, 32); d4 += __shfl_xor(d4, 1, 32); }
-                            if (m_tokens > 5u) { d5 += __shfl_xor(d5, 2, 32); d5 += __shfl_xor(d5, 1, 32); }
+                            d0 = hix2_dpp_add_step<1>(hix2_dpp_add_step<2>(d0));
+                            if (m_tokens > 1u) d1 = hix2_dpp_add_step<1>(hix2_dpp_add_step<2>(d1));
+                            if (m_tokens > 2u) d2 = hix2_dpp_add_step<1>(hix2_dpp_add_step<2>(d2));
+                            if (m_tokens > 3u) d3 = hix2_dpp_add_step<1>(hix2_dpp_add_step<2>(d3));
+                            if (m_tokens > 4u) d4 = hix2_dpp_add_step<1>(hix2_dpp_add_step<2>(d4));
+                            if (m_tokens > 5u) d5 = hix2_dpp_add_step<1>(hix2_dpp_add_step<2>(d5));
                             if constexpr (MaxM > 6u) {
-                                if (m_tokens > 6u) { d6 += __shfl_xor(d6, 2, 32); d6 += __shfl_xor(d6, 1, 32); }
-                                if (m_tokens > 7u) { d7 += __shfl_xor(d7, 2, 32); d7 += __shfl_xor(d7, 1, 32); }
+                                if (m_tokens > 6u) d6 = hix2_dpp_add_step<1>(hix2_dpp_add_step<2>(d6));
+                                if (m_tokens > 7u) d7 = hix2_dpp_add_step<1>(hix2_dpp_add_step<2>(d7));
                             }
                             G_CPTR(uint16_t) sh_p = s_hat_base + (static_cast<uint64_t>(c_ch) * H + h_off + i);
                             auto mix_step = [&](float d) __attribute__((always_inline)) -> float {
@@ -8435,15 +8435,17 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                 }
 
                 if (!do_sample) {
-                    #pragma unroll
-                    for (int off = 16; off > 0; off >>= 1) {
-                        const float ov = __shfl_xor(best_val, off, 32);
-                        const uint32_t oi = static_cast<uint32_t>(__shfl_xor(static_cast<int>(best_idx), off, 32));
+                    auto argmax_step = [&](float ov, uint32_t oi) __attribute__((always_inline)) {
                         if (ov > best_val || (ov == best_val && oi < best_idx)) {
                             best_val = ov;
                             best_idx = oi;
                         }
-                    }
+                    };
+                    argmax_step(hix2_shfl_xor_f32<16>(best_val), hix2_shfl_xor_u32<16>(best_idx));
+                    argmax_step(hix2_shfl_xor_f32<8>(best_val), hix2_shfl_xor_u32<8>(best_idx));
+                    argmax_step(hix2_shfl_xor_f32<4>(best_val), hix2_shfl_xor_u32<4>(best_idx));
+                    argmax_step(hix2_shfl_xor_f32<2>(best_val), hix2_shfl_xor_u32<2>(best_idx));
+                    argmax_step(hix2_shfl_xor_f32<1>(best_val), hix2_shfl_xor_u32<1>(best_idx));
                     if (lane == 0u) {
                         smem.lm.val[0][wave] = best_val;
                         smem.lm.idx[0][wave] = best_idx;
@@ -8550,12 +8552,14 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                 } else {
                     auto red_wave_t = [&](uint32_t t, float bv, uint32_t bi) __attribute__((always_inline)) {
                         if (t >= m_tokens) return;
-                        #pragma unroll
-                        for (int off = 16; off > 0; off >>= 1) {
-                            const float ov = __shfl_xor(bv, off, 32);
-                            const uint32_t oi = static_cast<uint32_t>(__shfl_xor(static_cast<int>(bi), off, 32));
+                        auto argmax_step = [&](float ov, uint32_t oi) __attribute__((always_inline)) {
                             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-                        }
+                        };
+                        argmax_step(hix2_shfl_xor_f32<16>(bv), hix2_shfl_xor_u32<16>(bi));
+                        argmax_step(hix2_shfl_xor_f32<8>(bv), hix2_shfl_xor_u32<8>(bi));
+                        argmax_step(hix2_shfl_xor_f32<4>(bv), hix2_shfl_xor_u32<4>(bi));
+                        argmax_step(hix2_shfl_xor_f32<2>(bv), hix2_shfl_xor_u32<2>(bi));
+                        argmax_step(hix2_shfl_xor_f32<1>(bv), hix2_shfl_xor_u32<1>(bi));
                         if (lane == 0u) {
                             smem.lm.val[t][wave] = bv;
                             smem.lm.idx[t][wave] = bi;

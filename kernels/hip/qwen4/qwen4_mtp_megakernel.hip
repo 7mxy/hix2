@@ -1425,14 +1425,17 @@ __device__ __forceinline__ void mtp_phase_q4_lm_final(
             b_v = pv[tid];
             b_i = pi[tid];
         }
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor(b_v, off, 32);
-            const uint32_t oi = __shfl_xor(b_i, off, 32);
+        auto argmax_step = [&](float ov, uint32_t oi) __attribute__((always_inline)) {
             if (ov > b_v || (ov == b_v && oi < b_i)) {
                 b_v = ov;
                 b_i = oi;
             }
-        }
+        };
+        argmax_step(hix2_shfl_xor_f32<16>(b_v), hix2_shfl_xor_u32<16>(b_i));
+        argmax_step(hix2_shfl_xor_f32<8>(b_v), hix2_shfl_xor_u32<8>(b_i));
+        argmax_step(hix2_shfl_xor_f32<4>(b_v), hix2_shfl_xor_u32<4>(b_i));
+        argmax_step(hix2_shfl_xor_f32<2>(b_v), hix2_shfl_xor_u32<2>(b_i));
+        argmax_step(hix2_shfl_xor_f32<1>(b_v), hix2_shfl_xor_u32<1>(b_i));
         if (lane == 0u) {
             s_u.lm.s_val[wave] = b_v;
             s_u.lm.s_idx[wave] = b_i;

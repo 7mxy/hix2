@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include "hix2_rdna.h"
+#include "hix2_common.h"
 #include "../../../abi/common/hix2_glp_abi.h"
 
 /*
@@ -55,20 +56,20 @@ __device__ __forceinline__ void hix2_glp_block_sum_256_f32_to_s0(float val, floa
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5u;
 
-    val += __shfl_xor(val, 16, 32);
-    val += __shfl_xor(val, 8, 32);
-    val += __shfl_xor(val, 4, 32);
-    val += __shfl_xor(val, 2, 32);
-    val += __shfl_xor(val, 1, 32);
+    val = hix2_dpp_add_step<16>(val);
+    val = hix2_dpp_add_step<8>(val);
+    val = hix2_dpp_add_step<4>(val);
+    val = hix2_dpp_add_step<2>(val);
+    val = hix2_dpp_add_step<1>(val);
 
     if (lane == 0u) s_red[wave] = val;
     __syncthreads();
 
     if (wave == 0u) {
         float sum = (tid < 8u) ? s_red[tid] : 0.0f;
-        sum += __shfl_xor(sum, 4, 8);
-        sum += __shfl_xor(sum, 2, 8);
-        sum += __shfl_xor(sum, 1, 8);
+        sum = hix2_dpp_add_step<4>(sum);
+        sum = hix2_dpp_add_step<2>(sum);
+        sum = hix2_dpp_add_step<1>(sum);
         if (tid == 0u) s_red[0] = sum;
     }
     __syncthreads();

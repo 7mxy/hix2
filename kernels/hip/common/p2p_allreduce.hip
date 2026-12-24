@@ -4,6 +4,16 @@
 
 static constexpr uint32_t kP2pThreads = 256u;
 
+__device__ __forceinline__ uint32_t p2p_push_peer_idx(uint32_t rank, uint32_t world, uint32_t step) {
+    if (world == 4u) {
+        static constexpr uint32_t kOff[3] = {1u, 3u, 2u};
+        return rank ^ kOff[step - 1u];
+    }
+    return ((world & (world - 1u)) == 0u)
+        ? (rank ^ step)
+        : ((rank + step < world) ? (rank + step) : (rank + step - world));
+}
+
 __device__ __forceinline__ void p2p_barrier_cache_inv() {
 #if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
     asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
@@ -50,8 +60,8 @@ __device__ __forceinline__ bool p2p_barrier_sync_mask(
             uint32_t bar_iter = 0u;
             uint64_t t0 = 0ull;
             while (__hip_atomic_load(&arrive_p[p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < n_blocks) {
-                __builtin_amdgcn_s_sleep(1);
-                if ((++bar_iter & 255u) != 0u) continue;
+                if (++bar_iter > 8u) __builtin_amdgcn_s_sleep(1);
+                if ((bar_iter & 255u) != 0u) continue;
                 const uint64_t now = gpu_wall_clock64();
                 if (t0 == 0ull) t0 = now;
                 const uint64_t dt = now - t0;
@@ -77,12 +87,12 @@ __device__ __forceinline__ bool p2p_barrier_sync_mask(
                 __hip_atomic_store(&arrive_p[32u + p], seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             }
             // Local release flag on separate cacheline (byte offset 64+4*p) wakes all other CTAs.
-            __hip_atomic_store(&arrive_p[16u + p], seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&arrive_p[16u + p], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         } else {
             uint32_t bar_iter = 0u;
             while (hix2_p2p_before(__hip_atomic_load(&arrive_p[16u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT), seq)) {
-                __builtin_amdgcn_s_sleep(1);
-                if ((++bar_iter & 255u) == 0u && __atomic_load_n(timeout_p, __ATOMIC_RELAXED) != 0u) {
+                if (++bar_iter > 8u) __builtin_amdgcn_s_sleep(1);
+                if ((bar_iter & 255u) == 0u && __atomic_load_n(timeout_p, __ATOMIC_RELAXED) != 0u) {
                     s_abort = 1u;
                     break;
                 }
@@ -202,7 +212,6 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
     // 1. Staggered XOR-ring push of local payload into each peer's uncached staging slot for `rank`
     //    (or single NUMA-local write to own slot when coherent host-mailbox transport is active).
     const uint64_t slot_off_elems = (static_cast<uint64_t>(p) * world + rank) * max_elems;
-    const bool pow2_world = (world & (world - 1u)) == 0u;
     const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
     if (host_mb) {
         G_PTR(T) self_dst = reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank]) + slot_off_elems;
@@ -247,9 +256,7 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
                 const uint32_t vB = (vA + vpb < n_vec) ? (vA + vpb) : n_vec;
                 if (vA < vB) {
                     for (uint32_t k = 1u; k < world; ++k) {
-                        const uint32_t j = pow2_world
-                            ? (rank ^ k)
-                            : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                        const uint32_t j = p2p_push_peer_idx(rank, world, k);
                         G_PTR(v4u32) d4 = reinterpret_cast<G_PTR(v4u32)>(
                             reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + slot_off_elems);
                         for (uint32_t vi = vA + t; vi < vB; vi += nt) {
@@ -263,32 +270,34 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
         }
         if (!did_step_xor) {
             if (world == 4u) {
-                G_PTR(v4u32) d1 = reinterpret_cast<G_PTR(v4u32)>(reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank ^ 1u]) + slot_off_elems);
-                G_PTR(v4u32) d2 = reinterpret_cast<G_PTR(v4u32)>(reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank ^ 2u]) + slot_off_elems);
-                G_PTR(v4u32) d3 = reinterpret_cast<G_PTR(v4u32)>(reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank ^ 3u]) + slot_off_elems);
+                static constexpr uint32_t kOff[3] = {1u, 3u, 2u};
                 if (n_vec <= gstride) {
                     if (gid < n_vec) {
                         const v4u32 vv{pre_pack.x, pre_pack.y, pre_pack.z, pre_pack.w};
-                        __builtin_nontemporal_store(vv, d1 + gid);
-                        __builtin_nontemporal_store(vv, d2 + gid);
-                        __builtin_nontemporal_store(vv, d3 + gid);
+                        #pragma unroll
+                        for (uint32_t s = 0u; s < 3u; ++s) {
+                            G_PTR(v4u32) dj = reinterpret_cast<G_PTR(v4u32)>(
+                                reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank ^ kOff[s]]) + slot_off_elems);
+                            __builtin_nontemporal_store(vv, dj + gid);
+                        }
                     }
                 } else {
-                    for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
-                        const uint4 pack = p2p_pack_vec4<T>(load, vi);
-                        const v4u32 vv{pack.x, pack.y, pack.z, pack.w};
-                        __builtin_nontemporal_store(vv, d1 + vi);
-                        __builtin_nontemporal_store(vv, d2 + vi);
-                        __builtin_nontemporal_store(vv, d3 + vi);
+                    // Sequential per-peer bursts in NBIO-friendly order (no 3-peer interleaved store_nt).
+                    for (uint32_t s = 0u; s < 3u; ++s) {
+                        G_PTR(v4u32) dj = reinterpret_cast<G_PTR(v4u32)>(
+                            reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank ^ kOff[s]]) + slot_off_elems);
+                        for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
+                            const uint4 pack = p2p_pack_vec4<T>(load, vi);
+                            const v4u32 vv{pack.x, pack.y, pack.z, pack.w};
+                            __builtin_nontemporal_store(vv, dj + vi);
+                        }
                     }
                 }
             } else {
                 for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
                     const uint4 pack = p2p_pack_vec4<T>(load, vi);
                     for (uint32_t k = 1u; k < world; ++k) {
-                        const uint32_t j = pow2_world
-                            ? (rank ^ k)
-                            : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                        const uint32_t j = p2p_push_peer_idx(rank, world, k);
                         G_PTR(uint4) d4 = reinterpret_cast<G_PTR(uint4)>(
                             reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + slot_off_elems);
                         d4[vi] = pack;
@@ -300,9 +309,7 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
             for (uint32_t i = n_vec * kVec + gid; i < n_elems; i += gstride) {
                 const T val = load(i);
                 for (uint32_t k = 1u; k < world; ++k) {
-                    const uint32_t j = pow2_world
-                        ? (rank ^ k)
-                        : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                    const uint32_t j = p2p_push_peer_idx(rank, world, k);
                     G_PTR(T) dst = reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + slot_off_elems;
                     dst[i] = val;
                 }
@@ -310,9 +317,7 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
         }
     } else {
         for (uint32_t k = 1u; k < world; ++k) {
-            const uint32_t j = pow2_world
-                ? (rank ^ k)
-                : ((rank + k < world) ? (rank + k) : (rank + k - world));
+            const uint32_t j = p2p_push_peer_idx(rank, world, k);
             G_PTR(T) dst = reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + slot_off_elems;
             for (uint32_t i = gid; i < n_elems; i += gstride) {
                 dst[i] = load(i);
@@ -1246,15 +1251,12 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_ti8_impl(Hix2P2pAllReduceArg
     const uint32_t gpb = (((sg + n_blocks - 1u) / n_blocks) + (g_align - 1u)) & ~(g_align - 1u);
     const uint32_t gA = (b * gpb < sg) ? (b * gpb) : sg;
     const uint32_t gB = (gA + gpb < sg) ? (gA + gpb) : sg;
-    const bool pow2_world = (world & (world - 1u)) == 0u;
 
     // Phase 1: Encode local contribution into contiguous 8-group packets (16 groups/burst) and push via NT stores.
     const uint64_t p1_slot_off = (static_cast<uint64_t>(p1) * world + rank) * max_bytes;
     uint32_t p1_buf = 0u;
     for (uint32_t step = 1u; step < world; ++step) {
-        const uint32_t owner = pow2_world
-            ? (rank ^ step)
-            : ((rank + step < world) ? (rank + step) : (rank + step - world));
+        const uint32_t owner = p2p_push_peer_idx(rank, world, step);
         const uint32_t owner_len = g_len(owner);
         const uint32_t gE = (gB < owner_len) ? gB : owner_len;
         if (gA < gE) {
@@ -1398,15 +1400,15 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_ti8_impl(Hix2P2pAllReduceArg
                 const uint32_t pkt0 = g0 >> 3;
                 const uint64_t byte_off = static_cast<uint64_t>(pkt0) * kTi8PktBytes;
                 if (world == 4u) {
-                    G_PTR(v4u32) d1 = reinterpret_cast<G_PTR(v4u32)>(reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[rank ^ 1u]) + p2_slot_off + byte_off);
-                    G_PTR(v4u32) d2 = reinterpret_cast<G_PTR(v4u32)>(reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[rank ^ 2u]) + p2_slot_off + byte_off);
-                    G_PTR(v4u32) d3 = reinterpret_cast<G_PTR(v4u32)>(reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[rank ^ 3u]) + p2_slot_off + byte_off);
-                    for (uint32_t idx = t; idx < n_u4; idx += kP2pThreads) {
-                        const uint4 v = s_ti8.u.p2.out.u4[idx];
-                        const v4u32 vv{v.x, v.y, v.z, v.w};
-                        __builtin_nontemporal_store(vv, d1 + idx);
-                        __builtin_nontemporal_store(vv, d2 + idx);
-                        __builtin_nontemporal_store(vv, d3 + idx);
+                    static constexpr uint32_t kOff[3] = {1u, 3u, 2u};
+                    #pragma unroll
+                    for (uint32_t s = 0u; s < 3u; ++s) {
+                        G_PTR(v4u32) dj = reinterpret_cast<G_PTR(v4u32)>(
+                            reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[rank ^ kOff[s]]) + p2_slot_off + byte_off);
+                        for (uint32_t idx = t; idx < n_u4; idx += kP2pThreads) {
+                            const uint4 v = s_ti8.u.p2.out.u4[idx];
+                            __builtin_nontemporal_store(v4u32{v.x, v.y, v.z, v.w}, dj + idx);
+                        }
                     }
                 } else {
                     for (uint32_t step = 1u; step < world; ++step) {
@@ -1485,7 +1487,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_ti8_impl(Hix2P2pAllReduceArg
                 const uint32_t pkt0 = g0 >> 3;
                 const uint64_t byte_off = static_cast<uint64_t>(pkt0) * kTi8PktBytes;
                 for (uint32_t step = 1u; step < world; ++step) {
-                    const uint32_t dst_rank = pow2_world ? (rank ^ step) : ((rank + step < world) ? (rank + step) : (rank + step - world));
+                    const uint32_t dst_rank = p2p_push_peer_idx(rank, world, step);
                     G_PTR(uint4) d4 = reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[dst_rank]) + p2_slot_off + byte_off);
                     for (uint32_t idx = t; idx < n_u4; idx += kP2pThreads) d4[idx] = s_ti8.u.p2.out.u4[idx];
                 }
@@ -1537,9 +1539,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_ti8_impl(Hix2P2pAllReduceArg
                               static_cast<uint64_t>(p2) * world * max_bytes;
     uint32_t p3_buf = 0u;
     for (uint32_t step = 1u; step < world; ++step) {
-        const uint32_t owner = pow2_world
-            ? (rank ^ step)
-            : ((rank + step < world) ? (rank + step) : (rank + step - world));
+        const uint32_t owner = p2p_push_peer_idx(rank, world, step);
         const uint32_t owner_len = g_len(owner);
         const uint32_t gE = (gB < owner_len) ? gB : owner_len;
         if (gA >= gE) continue;
@@ -1696,37 +1696,59 @@ void hix2_p2p_allgather_f16(Hix2P2pAllReduceArgs args) {
 
         const bool host_mb4 = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
 
-        // Phase 1: Single-load broadcast to 3 peers (or single write to self host-mailbox) overlapped with rank's local out4 write.
+        // Phase 1: Broadcast to 3 peers in NBIO-friendly order {1,3,2} (no 3-peer interleaved store_nt)
+        //          while overlapping rank's local out4 write on the first pass (or single host-mailbox write).
         if (vA < vB) {
-            G_PTR(v4u32) d_self = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank]) + slot_off_u4;
-            G_PTR(v4u32) d1 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank ^ 1u]) + slot_off_u4;
-            G_PTR(v4u32) d2 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank ^ 2u]) + slot_off_u4;
-            G_PTR(v4u32) d3 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank ^ 3u]) + slot_off_u4;
-
-            uint32_t vi = vA + tid;
-            if (vi < vB) {
-                uint32_t t_row = flat_1d ? 0u : (pow2_row ? (vi >> row_shift) : (vi / row_v4));
-                uint32_t c4 = flat_1d ? vi : (pow2_row ? (vi & row_mask) : (vi - t_row * row_v4));
-                const uint32_t dt = flat_1d ? 0u : (pow2_row ? (kP2pThreads >> row_shift) : (kP2pThreads / row_v4));
-                const uint32_t dc = flat_1d ? kP2pThreads : (pow2_row ? (kP2pThreads & row_mask) : (kP2pThreads - dt * row_v4));
-                for (; vi < vB; vi += kP2pThreads) {
-                    const uint4 x0 = in4[vi];
-                    const v4u32 v0{x0.x, x0.y, x0.z, x0.w};
-                    if (host_mb4) {
-                        __builtin_nontemporal_store(v0, d_self + vi);
-                    } else {
-                        __builtin_nontemporal_store(v0, d1 + vi);
-                        __builtin_nontemporal_store(v0, d2 + vi);
-                        __builtin_nontemporal_store(v0, d3 + vi);
+            uint32_t vi0 = vA + tid;
+            if (vi0 < vB) {
+                if (host_mb4) {
+                    G_PTR(v4u32) d_self = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank]) + slot_off_u4;
+                    uint32_t t_row = flat_1d ? 0u : (pow2_row ? (vi0 >> row_shift) : (vi0 / row_v4));
+                    uint32_t c4 = flat_1d ? vi0 : (pow2_row ? (vi0 & row_mask) : (vi0 - t_row * row_v4));
+                    const uint32_t dt = flat_1d ? 0u : (pow2_row ? (kP2pThreads >> row_shift) : (kP2pThreads / row_v4));
+                    const uint32_t dc = flat_1d ? kP2pThreads : (pow2_row ? (kP2pThreads & row_mask) : (kP2pThreads - dt * row_v4));
+                    for (uint32_t vi = vi0; vi < vB; vi += kP2pThreads) {
+                        const uint4 x0 = in4[vi];
+                        __builtin_nontemporal_store(v4u32{x0.x, x0.y, x0.z, x0.w}, d_self + vi);
+                        const uint64_t out_idx = flat_1d
+                            ? (static_cast<uint64_t>(rank) * stride_v4 + vi)
+                            : ((static_cast<uint64_t>(t_row) * 4ull + rank) * stride_v4 + c4);
+                        out4[out_idx] = x0;
+                        if (!flat_1d) {
+                            t_row += dt;
+                            c4 += dc;
+                            if (c4 >= row_v4) { c4 -= row_v4; ++t_row; }
+                        }
                     }
-                    const uint64_t out_idx = flat_1d
-                        ? (static_cast<uint64_t>(rank) * stride_v4 + vi)
-                        : ((static_cast<uint64_t>(t_row) * 4ull + rank) * stride_v4 + c4);
-                    out4[out_idx] = x0;
-                    if (!flat_1d) {
-                        t_row += dt;
-                        c4 += dc;
-                        if (c4 >= row_v4) { c4 -= row_v4; ++t_row; }
+                } else {
+                    static constexpr uint32_t kOff[3] = {1u, 3u, 2u};
+                    {
+                        G_PTR(v4u32) d0 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank ^ kOff[0]]) + slot_off_u4;
+                        uint32_t t_row = flat_1d ? 0u : (pow2_row ? (vi0 >> row_shift) : (vi0 / row_v4));
+                        uint32_t c4 = flat_1d ? vi0 : (pow2_row ? (vi0 & row_mask) : (vi0 - t_row * row_v4));
+                        const uint32_t dt = flat_1d ? 0u : (pow2_row ? (kP2pThreads >> row_shift) : (kP2pThreads / row_v4));
+                        const uint32_t dc = flat_1d ? kP2pThreads : (pow2_row ? (kP2pThreads & row_mask) : (kP2pThreads - dt * row_v4));
+                        for (uint32_t vi = vi0; vi < vB; vi += kP2pThreads) {
+                            const uint4 x0 = in4[vi];
+                            __builtin_nontemporal_store(v4u32{x0.x, x0.y, x0.z, x0.w}, d0 + vi);
+                            const uint64_t out_idx = flat_1d
+                                ? (static_cast<uint64_t>(rank) * stride_v4 + vi)
+                                : ((static_cast<uint64_t>(t_row) * 4ull + rank) * stride_v4 + c4);
+                            out4[out_idx] = x0;
+                            if (!flat_1d) {
+                                t_row += dt;
+                                c4 += dc;
+                                if (c4 >= row_v4) { c4 -= row_v4; ++t_row; }
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t s = 1u; s < 3u; ++s) {
+                        G_PTR(v4u32) dj = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank ^ kOff[s]]) + slot_off_u4;
+                        for (uint32_t vi = vi0; vi < vB; vi += kP2pThreads) {
+                            const uint4 x0 = in4[vi];
+                            __builtin_nontemporal_store(v4u32{x0.x, x0.y, x0.z, x0.w}, dj + vi);
+                        }
                     }
                 }
             }
@@ -2167,8 +2189,8 @@ __device__ __forceinline__ void hier_i8_encode_subgrp4(
     float local_max = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) local_max = fmaxf(local_max, fabsf(a[i]));
-    float amax = fmaxf(local_max, __shfl_xor(local_max, 1, HIX2_WAVE_SIZE));
-    amax = fmaxf(amax, __shfl_xor(amax, 2, HIX2_WAVE_SIZE));
+    float amax = fmaxf(local_max, hix2_shfl_xor_f32<1>(local_max));
+    amax = fmaxf(amax, hix2_shfl_xor_f32<2>(amax));
     float sc = 0.0f;
     float inv = 0.0f;
     if (amax > 0.0f && isfinite(amax)) {
@@ -2233,10 +2255,10 @@ __device__ __forceinline__ void hier_i8_encode_subgrp4_ex(
         else local_max = fmaxf(local_max, fabsf(a[i]));
     }
     uint32_t any_nf = local_nf ? 1u : 0u;
-    any_nf |= __shfl_xor(any_nf, 1, HIX2_WAVE_SIZE);
-    any_nf |= __shfl_xor(any_nf, 2, HIX2_WAVE_SIZE);
-    float amax = fmaxf(local_max, __shfl_xor(local_max, 1, HIX2_WAVE_SIZE));
-    amax = fmaxf(amax, __shfl_xor(amax, 2, HIX2_WAVE_SIZE));
+    any_nf |= hix2_shfl_xor_u32<1>(any_nf);
+    any_nf |= hix2_shfl_xor_u32<2>(any_nf);
+    float amax = fmaxf(local_max, hix2_shfl_xor_f32<1>(local_max));
+    amax = fmaxf(amax, hix2_shfl_xor_f32<2>(amax));
     if (any_nf != 0u) {
         out_sc_f32 = -1.0f;
         out_sc_f16 = 0xBC00u; // -1.0 in fp16
@@ -2320,10 +2342,10 @@ __device__ __forceinline__ void hier_i4_encode_subgrp4_f16s(
         else local_max = fmaxf(local_max, fabsf(a[i]));
     }
     uint32_t any_nf = local_nf ? 1u : 0u;
-    any_nf |= __shfl_xor(any_nf, 1, HIX2_WAVE_SIZE);
-    any_nf |= __shfl_xor(any_nf, 2, HIX2_WAVE_SIZE);
-    float amax = fmaxf(local_max, __shfl_xor(local_max, 1, HIX2_WAVE_SIZE));
-    amax = fmaxf(amax, __shfl_xor(amax, 2, HIX2_WAVE_SIZE));
+    any_nf |= hix2_shfl_xor_u32<1>(any_nf);
+    any_nf |= hix2_shfl_xor_u32<2>(any_nf);
+    float amax = fmaxf(local_max, hix2_shfl_xor_f32<1>(local_max));
+    amax = fmaxf(amax, hix2_shfl_xor_f32<2>(amax));
     if (any_nf != 0u) {
         out_sc_f16 = 0xBC00u;
         uint32_t pk = 0u;
@@ -4230,19 +4252,23 @@ void hix2_p2p_island_host_gather_u32(Hix2P2pAllReduceArgs args) {
 
     // Phase 1: Pull ONLY 1/G slice from host_pinned, write local dst4, push to G-1 intra-island peers.
     if (G == 4u) {
-        const uint32_t p1 = local_base + ((local_rank + 1u) & 3u);
-        const uint32_t p2 = local_base + ((local_rank + 2u) & 3u);
-        const uint32_t p3 = local_base + ((local_rank + 3u) & 3u);
-        G_PTR(v4u32) d1 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[p1]) + self_slot_u4;
-        G_PTR(v4u32) d2 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[p2]) + self_slot_u4;
-        G_PTR(v4u32) d3 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[p3]) + self_slot_u4;
+        static constexpr uint32_t kOff[3] = {1u, 3u, 2u};
+        const uint32_t p0 = local_base + ((local_rank + kOff[0]) & 3u);
+        G_PTR(v4u32) d0 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[p0]) + self_slot_u4;
         for (uint32_t i = gid; i < my_len; i += gstride) {
             const uint4 x0 = src4[my_start + i];
             dst4[my_start + i] = x0;
-            const v4u32 v0{x0.x, x0.y, x0.z, x0.w};
-            __builtin_nontemporal_store(v0, d1 + i);
-            __builtin_nontemporal_store(v0, d2 + i);
-            __builtin_nontemporal_store(v0, d3 + i);
+            __builtin_nontemporal_store(v4u32{x0.x, x0.y, x0.z, x0.w}, d0 + i);
+        }
+        // Read subsequent peers from local HBM dst4 so host_pinned PCIe is read once.
+        #pragma unroll
+        for (uint32_t s = 1u; s < 3u; ++s) {
+            const uint32_t pj = local_base + ((local_rank + kOff[s]) & 3u);
+            G_PTR(v4u32) dj = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[pj]) + self_slot_u4;
+            for (uint32_t i = gid; i < my_len; i += gstride) {
+                const uint4 x0 = dst4[my_start + i];
+                __builtin_nontemporal_store(v4u32{x0.x, x0.y, x0.z, x0.w}, dj + i);
+            }
         }
     } else {
         for (uint32_t i = gid; i < my_len; i += gstride) {

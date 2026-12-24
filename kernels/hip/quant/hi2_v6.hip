@@ -4365,9 +4365,9 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
     const bool use_slc_b = (!IS_GROUPED) && ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u);
     const bool want_dlc_sr = !use_slc_b && ((use_slc_s & HIX2_V5_DLC_BYPASS_BIT) != 0u);
     G_CPTR(uint32_t) rt_codes_base = codes + static_cast<size_t>(rt_u) * row_words * n_kt_s;
-    const uint32_t dlc_bytes32 = hix2_kir::kir_dlc_srsrc_bytes32(
+    const uint32_t nt_bytes32 = hix2_kir::kir_dlc_srsrc_bytes32(
         static_cast<uint64_t>(row_words) * static_cast<uint64_t>(n_kt_s) * 4ull,
-        want_dlc_sr);
+        use_slc_b || want_dlc_sr);
     G_CPTR(uint16_t) bs_row_base = (has_bs && !single_blk)
         ? (blk_scale + (static_cast<size_t>(rt_u) * 16ull + static_cast<size_t>(q_u) * 4ull) * static_cast<size_t>(n_bk_u))
         : nullptr;
@@ -4416,8 +4416,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
                                              uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3,
                                              uint32_t& p4, uint32_t& p5, uint32_t& p6, uint32_t& p7) __attribute__((always_inline)) {
                     if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
-                        if (dlc_bytes32 != 0u) {
-                            const auto srsrc = hix2_kir::kir_uniform_srsrc(reinterpret_cast<uint64_t>(rt_codes_base), dlc_bytes32);
+                        if (want_dlc_sr && nt_bytes32 != 0u) {
+                            const auto srsrc = hix2_kir::kir_uniform_srsrc(reinterpret_cast<uint64_t>(rt_codes_base), nt_bytes32);
                             const uint32_t base_w = static_cast<uint32_t>((row_off + r_start) * n_kt_s + kt_v);
                             const uint32_t step_w = static_cast<uint32_t>(n_kt_s);
                             p0 = hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(srsrc, (base_w + 0u * step_w) << 2);
@@ -4506,23 +4506,44 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
                 dec_next(2u, q20, q21, q22, q23);
                 dec_next(3u, q30, q31, q32, q33);
             };
-            if (use_slc_b) {
-                run_cid9([&](int64_t off) __attribute__((always_inline)) {
-                    return __builtin_nontemporal_load(wp + off);
-                });
-            } else if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
-                if (dlc_bytes32 != 0u) {
-                    const auto srsrc = hix2_kir::kir_uniform_srsrc(reinterpret_cast<uint64_t>(rt_codes_base), dlc_bytes32);
+            if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
+                if (use_slc_b && nt_bytes32 != 0u) {
+                    const auto srsrc = hix2_kir::kir_uniform_srsrc(reinterpret_cast<uint64_t>(rt_codes_base), nt_bytes32);
+                    const int64_t base_w = static_cast<int64_t>(row_off * n_kt_s + kt_v);
+                    run_cid9([&](int64_t off) __attribute__((always_inline)) {
+                        return hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::NON_TEMPORAL>(
+                            srsrc, static_cast<uint32_t>(base_w + off) << 2);
+                    });
+                } else if (want_dlc_sr && nt_bytes32 != 0u) {
+                    const auto srsrc = hix2_kir::kir_uniform_srsrc(reinterpret_cast<uint64_t>(rt_codes_base), nt_bytes32);
                     const int64_t base_w = static_cast<int64_t>(row_off * n_kt_s + kt_v);
                     run_cid9([&](int64_t off) __attribute__((always_inline)) {
                         return hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(
                             srsrc, static_cast<uint32_t>(base_w + off) << 2);
                     });
+                } else if (use_slc_b) {
+                    run_cid9([&](int64_t off) __attribute__((always_inline)) {
+#if defined(HIX2_RDNA)
+                        return __builtin_nontemporal_load(wp + off);
+#else
+                        return wp[off];
+#endif
+                    });
                 } else {
                     run_cid9([&](int64_t off) __attribute__((always_inline)) { return wp[off]; });
                 }
             } else {
-                run_cid9([&](int64_t off) __attribute__((always_inline)) { return wp[off]; });
+                if (use_slc_b) {
+                    run_cid9([&](int64_t off) __attribute__((always_inline)) {
+#if defined(HIX2_RDNA)
+                        return __builtin_nontemporal_load(wp + off);
+#else
+                        return wp[off];
+#endif
+                    });
+                } else {
+                    run_cid9([&](int64_t off) __attribute__((always_inline)) { return wp[off]; });
+                }
             }
         } else {
             // Issue all 16 plain8 weight words (4 rows x 4 k-words) in one batch, then stream
@@ -4545,23 +4566,44 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
                 q32 = load_w_off(14u * n_kt_s);
                 q33 = load_w_off(15u * n_kt_s);
             };
-            if (use_slc_b) {
-                load_plain8_16([&](size_t off) __attribute__((always_inline)) {
-                    return __builtin_nontemporal_load(wp + off);
-                });
-            } else if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
-                if (dlc_bytes32 != 0u) {
-                    const auto srsrc = hix2_kir::kir_uniform_srsrc(reinterpret_cast<uint64_t>(rt_codes_base), dlc_bytes32);
+            if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
+                if (use_slc_b && nt_bytes32 != 0u) {
+                    const auto srsrc = hix2_kir::kir_uniform_srsrc(reinterpret_cast<uint64_t>(rt_codes_base), nt_bytes32);
+                    const uint32_t base_w = static_cast<uint32_t>(row_off * n_kt_s + kt_v);
+                    load_plain8_16([&](size_t off) __attribute__((always_inline)) {
+                        return hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::NON_TEMPORAL>(
+                            srsrc, (base_w + static_cast<uint32_t>(off)) << 2);
+                    });
+                } else if (want_dlc_sr && nt_bytes32 != 0u) {
+                    const auto srsrc = hix2_kir::kir_uniform_srsrc(reinterpret_cast<uint64_t>(rt_codes_base), nt_bytes32);
                     const uint32_t base_w = static_cast<uint32_t>(row_off * n_kt_s + kt_v);
                     load_plain8_16([&](size_t off) __attribute__((always_inline)) {
                         return hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(
                             srsrc, (base_w + static_cast<uint32_t>(off)) << 2);
                     });
+                } else if (use_slc_b) {
+                    load_plain8_16([&](size_t off) __attribute__((always_inline)) {
+#if defined(HIX2_RDNA)
+                        return __builtin_nontemporal_load(wp + off);
+#else
+                        return wp[off];
+#endif
+                    });
                 } else {
                     load_plain8_16([&](size_t off) __attribute__((always_inline)) { return wp[off]; });
                 }
             } else {
-                load_plain8_16([&](size_t off) __attribute__((always_inline)) { return wp[off]; });
+                if (use_slc_b) {
+                    load_plain8_16([&](size_t off) __attribute__((always_inline)) {
+#if defined(HIX2_RDNA)
+                        return __builtin_nontemporal_load(wp + off);
+#else
+                        return wp[off];
+#endif
+                    });
+                } else {
+                    load_plain8_16([&](size_t off) __attribute__((always_inline)) { return wp[off]; });
+                }
             }
         }
         auto do_tok_all4 = [&](uint32_t m, float4& acc_m) __attribute__((always_inline)) {
@@ -5429,14 +5471,12 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
 
     G_CPTR(uint32_t) codes_rt = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) +
         static_cast<size_t>(rt) * (static_cast<size_t>(kNWords) * static_cast<size_t>(n_kt_u));
-    const bool use_dlc_want = ((use_slc_s & HIX2_V5_USE_SLC_BIT) == 0u) &&
-                              ((use_slc_s & HIX2_V5_DLC_BYPASS_BIT) != 0u);
-    const uint32_t codes_dlc_bytes32 = hix2_kir::kir_dlc_srsrc_bytes32(
+    const bool use_slc_want = ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u);
+    const bool use_dlc_want = !use_slc_want && ((use_slc_s & HIX2_V5_DLC_BYPASS_BIT) != 0u);
+    const auto codes_view = hix2_kir::kir_make_raw_buffer_view(
+        reinterpret_cast<uint64_t>(codes_rt),
         static_cast<uint64_t>(kNWords) * static_cast<uint64_t>(n_kt_u) * 4ull,
-        use_dlc_want);
-    const auto codes_srsrc = hix2_kir::kir_uniform_srsrc(
-        codes_dlc_bytes32 != 0u ? reinterpret_cast<uint64_t>(codes_rt) : 0ull,
-        codes_dlc_bytes32);
+        use_slc_want || use_dlc_want);
     G_CPTR(uint32_t) x_base = reinterpret_cast<G_CPTR(uint32_t)>(x_i8_va);
     const bool aligned_soa =
         ((reinterpret_cast<uint64_t>(codes_rt) & 15ull) == 0ull) && ((n_kt_u & 3u) == 0u);
@@ -5481,18 +5521,22 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
             if (aligned_soa) {
                 hix2_kir::kir_u32x4 w4_raw;
                 if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
-                    if (codes_dlc_bytes32 != 0u) {
+                    if (use_dlc_want && codes_view.valid) {
                         w4_raw = hix2_kir::kir_raw_buffer_load_b128<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(
-                            codes_srsrc, static_cast<uint32_t>(word_off * 4ull));
-                    } else if ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u) {
-                        w4_raw = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp));
+                            codes_view.srsrc, static_cast<uint32_t>(word_off * 4ull));
+                    } else if (use_slc_want) {
+                        w4_raw = hix2_kir::kir_load_u4_nt_view(
+                            reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp), codes_view, 1u);
                     } else {
                         w4_raw = *reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp);
                     }
-                } else if ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u) {
-                    w4_raw = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp));
                 } else {
-                    w4_raw = *reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp);
+                    if (use_slc_want) {
+                        w4_raw = hix2_kir::kir_load_u4_nt_view(
+                            reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp), codes_view, 1u);
+                    } else {
+                        w4_raw = *reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp);
+                    }
                 }
                 smem.w[q_kt * 4u + 0u][w_i] = w4_raw[0];
                 smem.w[q_kt * 4u + 1u][w_i] = w4_raw[1];
@@ -5502,15 +5546,20 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
                 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) {
                     if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
-                        if (codes_dlc_bytes32 != 0u) {
+                        if (use_dlc_want && codes_view.valid) {
                             smem.w[q_kt * 4u + j][w_i] = hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(
-                                codes_srsrc, static_cast<uint32_t>((word_off + j) * 4ull));
+                                codes_view.srsrc, static_cast<uint32_t>((word_off + j) * 4ull));
                             continue;
                         }
+                        if (use_slc_want) {
+                            smem.w[q_kt * 4u + j][w_i] = hix2_kir::kir_load_u32_nt_view(wp + j, codes_view, 1u);
+                            continue;
+                        }
+                    } else if (use_slc_want) {
+                        smem.w[q_kt * 4u + j][w_i] = hix2_kir::kir_load_u32_nt_view(wp + j, codes_view, 1u);
+                        continue;
                     }
-                    smem.w[q_kt * 4u + j][w_i] = ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u)
-                        ? __builtin_nontemporal_load(wp + j)
-                        : wp[j];
+                    smem.w[q_kt * 4u + j][w_i] = wp[j];
                 }
             }
         }
@@ -5638,17 +5687,17 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
             uint32_t w_lo = 0u;
             if (lane < kNWords) {
                 if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
-                    if (codes_dlc_bytes32 != 0u) {
+                    if (use_dlc_want && codes_view.valid) {
                         w_lo = hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(
-                            codes_srsrc, static_cast<uint32_t>(tail_off * 4ull));
+                            codes_view.srsrc, static_cast<uint32_t>(tail_off * 4ull));
+                    } else if (use_slc_want) {
+                        w_lo = hix2_kir::kir_load_u32_nt_view(codes_rt + tail_off, codes_view, 1u);
                     } else {
-                        w_lo = ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u)
-                            ? __builtin_nontemporal_load(codes_rt + tail_off)
-                            : codes_rt[tail_off];
+                        w_lo = codes_rt[tail_off];
                     }
                 } else {
-                    w_lo = ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u)
-                        ? __builtin_nontemporal_load(codes_rt + tail_off)
+                    w_lo = use_slc_want
+                        ? hix2_kir::kir_load_u32_nt_view(codes_rt + tail_off, codes_view, 1u)
                         : codes_rt[tail_off];
                 }
             }
@@ -5685,7 +5734,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
         if (static_cast<uint32_t>(m) < m_cnt_u) {
-            fsum[m] += __shfl_xor(fsum[m], 1u, 32);
+            fsum[m] = hix2_dpp_add_step<1>(fsum[m]);
         }
     }
     if ((lane & 1u) == 0u) {
@@ -5967,14 +6016,12 @@ __device__ __forceinline__ void v6_gemv_a8_soa_fast_grouped_impl(Hix2V5GemvA8Gro
 
     G_CPTR(uint32_t) codes_rt = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) +
         static_cast<size_t>(rt) * (static_cast<size_t>(nw_u) * static_cast<size_t>(n_kt_u));
-    const bool use_dlc_want = ((use_slc_s & HIX2_V5_USE_SLC_BIT) == 0u) &&
-                              ((use_slc_s & HIX2_V5_DLC_BYPASS_BIT) != 0u);
-    const uint32_t codes_dlc_bytes32 = hix2_kir::kir_dlc_srsrc_bytes32(
+    const bool use_slc_want = ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u);
+    const bool use_dlc_want = !use_slc_want && ((use_slc_s & HIX2_V5_DLC_BYPASS_BIT) != 0u);
+    const auto codes_view = hix2_kir::kir_make_raw_buffer_view(
+        reinterpret_cast<uint64_t>(codes_rt),
         static_cast<uint64_t>(nw_u) * static_cast<uint64_t>(n_kt_u) * 4ull,
-        use_dlc_want);
-    const auto codes_srsrc = hix2_kir::kir_uniform_srsrc(
-        codes_dlc_bytes32 != 0u ? reinterpret_cast<uint64_t>(codes_rt) : 0ull,
-        codes_dlc_bytes32);
+        use_slc_want || use_dlc_want);
     G_CPTR(uint32_t) x_base = reinterpret_cast<G_CPTR(uint32_t)>(args.x_i8_va);
     const bool aligned_soa =
         ((reinterpret_cast<uint64_t>(codes_rt) & 15ull) == 0ull) && ((n_kt_u & 3u) == 0u);
@@ -6005,18 +6052,22 @@ __device__ __forceinline__ void v6_gemv_a8_soa_fast_grouped_impl(Hix2V5GemvA8Gro
             if (aligned_soa) {
                 hix2_kir::kir_u32x4 w4_raw;
                 if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
-                    if (codes_dlc_bytes32 != 0u) {
+                    if (use_dlc_want && codes_view.valid) {
                         w4_raw = hix2_kir::kir_raw_buffer_load_b128<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(
-                            codes_srsrc, static_cast<uint32_t>(word_off * 4ull));
-                    } else if ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u) {
-                        w4_raw = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp));
+                            codes_view.srsrc, static_cast<uint32_t>(word_off * 4ull));
+                    } else if (use_slc_want) {
+                        w4_raw = hix2_kir::kir_load_u4_nt_view(
+                            reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp), codes_view, 1u);
                     } else {
                         w4_raw = *reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp);
                     }
-                } else if ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u) {
-                    w4_raw = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp));
                 } else {
-                    w4_raw = *reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp);
+                    if (use_slc_want) {
+                        w4_raw = hix2_kir::kir_load_u4_nt_view(
+                            reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp), codes_view, 1u);
+                    } else {
+                        w4_raw = *reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wp);
+                    }
                 }
                 smem.w[q_kt * 4u + 0u][w_i] = w4_raw[0];
                 smem.w[q_kt * 4u + 1u][w_i] = w4_raw[1];
@@ -6026,15 +6077,20 @@ __device__ __forceinline__ void v6_gemv_a8_soa_fast_grouped_impl(Hix2V5GemvA8Gro
                 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) {
                     if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
-                        if (codes_dlc_bytes32 != 0u) {
+                        if (use_dlc_want && codes_view.valid) {
                             smem.w[q_kt * 4u + j][w_i] = hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(
-                                codes_srsrc, static_cast<uint32_t>((word_off + j) * 4ull));
+                                codes_view.srsrc, static_cast<uint32_t>((word_off + j) * 4ull));
                             continue;
                         }
+                        if (use_slc_want) {
+                            smem.w[q_kt * 4u + j][w_i] = hix2_kir::kir_load_u32_nt_view(wp + j, codes_view, 1u);
+                            continue;
+                        }
+                    } else if (use_slc_want) {
+                        smem.w[q_kt * 4u + j][w_i] = hix2_kir::kir_load_u32_nt_view(wp + j, codes_view, 1u);
+                        continue;
                     }
-                    smem.w[q_kt * 4u + j][w_i] = ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u)
-                        ? __builtin_nontemporal_load(wp + j)
-                        : wp[j];
+                    smem.w[q_kt * 4u + j][w_i] = wp[j];
                 }
             }
         }
@@ -6103,17 +6159,17 @@ __device__ __forceinline__ void v6_gemv_a8_soa_fast_grouped_impl(Hix2V5GemvA8Gro
             uint32_t w_lo = 0u;
             if (lane < nw_u) {
                 if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
-                    if (codes_dlc_bytes32 != 0u) {
+                    if (use_dlc_want && codes_view.valid) {
                         w_lo = hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(
-                            codes_srsrc, static_cast<uint32_t>(tail_off * 4ull));
+                            codes_view.srsrc, static_cast<uint32_t>(tail_off * 4ull));
+                    } else if (use_slc_want) {
+                        w_lo = hix2_kir::kir_load_u32_nt_view(codes_rt + tail_off, codes_view, 1u);
                     } else {
-                        w_lo = ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u)
-                            ? __builtin_nontemporal_load(codes_rt + tail_off)
-                            : codes_rt[tail_off];
+                        w_lo = codes_rt[tail_off];
                     }
                 } else {
-                    w_lo = ((use_slc_s & HIX2_V5_USE_SLC_BIT) != 0u)
-                        ? __builtin_nontemporal_load(codes_rt + tail_off)
+                    w_lo = use_slc_want
+                        ? hix2_kir::kir_load_u32_nt_view(codes_rt + tail_off, codes_view, 1u)
                         : codes_rt[tail_off];
                 }
             }
@@ -6149,7 +6205,7 @@ __device__ __forceinline__ void v6_gemv_a8_soa_fast_grouped_impl(Hix2V5GemvA8Gro
     for (int m = 0; m < 6; ++m) {
         fsum[m] = (static_cast<uint32_t>(m) < m_cnt_u) ? static_cast<float>(idot[m]) : 0.0f;
         if (static_cast<uint32_t>(m) < m_cnt_u) {
-            fsum[m] += __shfl_xor(fsum[m], 1u, 32);
+            fsum[m] = hix2_dpp_add_step<1>(fsum[m]);
         }
     }
     if ((lane & 1u) == 0u) {

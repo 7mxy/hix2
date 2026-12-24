@@ -1,10 +1,20 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_kir_chain.h"
+#include "hix2_kir_sched.h"
 #include "hix2_kir_w8.h"
 #include "hix2_mega_sample.h"
 
 namespace {
+
+__device__ __forceinline__ uint4 hix2_load_uint4_nt_view(
+    G_CPTR(uint4) __restrict__ p,
+    const hix2_kir::KirRawBufferView& view,
+    uint32_t use_slc) {
+    const hix2_kir::kir_u32x4 v = hix2_kir::kir_load_u4_nt_view(
+        reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(p), view, use_slc);
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
 
 __device__ __forceinline__ void softcap_argmax_impl(
     G_PTR(float) __restrict__ logits,
@@ -181,18 +191,22 @@ void hix2_dense_gemv_f16(
         G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_row_g);
         G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(w_row_g);
         const uint32_t n_v4 = k_cols >> 3;
+        const auto w_view = hix2_kir::kir_make_raw_buffer_view(
+            reinterpret_cast<uint64_t>(w4),
+            static_cast<uint64_t>(n_v4) * 16ull,
+            use_slc != 0u);
         float s0 = 0.0f;
         float s1 = 0.0f;
         uint32_t k = 0u;
         for (; k + 64u <= n_v4; k += 64u) {
-            const uint4 wv0 = hix2_load_uint4_slc(w4 + k + lane, use_slc);
-            const uint4 wv1 = hix2_load_uint4_slc(w4 + k + lane + 32u, use_slc);
+            const uint4 wv0 = hix2_load_uint4_nt_view(w4 + k + lane, w_view, use_slc);
+            const uint4 wv1 = hix2_load_uint4_nt_view(w4 + k + lane + 32u, w_view, use_slc);
             const uint4 xv0 = x4[k + lane];
             const uint4 xv1 = x4[k + lane + 32u];
             hix2_dot_u4_pair_f16(xv0, wv0, s0, xv1, wv1, s1);
         }
         for (; k + lane < n_v4; k += 32u) {
-            const uint4 wv = hix2_load_uint4_slc(w4 + k + lane, use_slc);
+            const uint4 wv = hix2_load_uint4_nt_view(w4 + k + lane, w_view, use_slc);
             const uint4 xv = x4[k + lane];
             s0 = hix2_dot2_u32(xv.x, wv.x, s0);
             s0 = hix2_dot2_u32(xv.y, wv.y, s0);
@@ -205,8 +219,12 @@ void hix2_dense_gemv_f16(
         G_CPTR(uint32_t) w_u32 = reinterpret_cast<G_CPTR(uint32_t)>(w_row_g);
         const uint32_t n_pairs = k_cols / 2u;
         if (use_slc != 0u) {
+            const auto w_view = hix2_kir::kir_make_raw_buffer_view(
+                reinterpret_cast<uint64_t>(w_u32),
+                static_cast<uint64_t>(n_pairs) * 4ull,
+                true);
             for (uint32_t p = lane; p < n_pairs; p += HIX2_WAVE_SIZE) {
-                const uint32_t wv = __builtin_nontemporal_load(w_u32 + p);
+                const uint32_t wv = hix2_kir::kir_load_u32_nt_view(w_u32 + p, w_view, 1u);
                 acc = __builtin_amdgcn_fdot2(hix2_as_v2h(x_u32[p]), hix2_as_v2h(wv), acc, false);
             }
         } else {
@@ -231,6 +249,31 @@ void hix2_dense_gemv_f16(
 // 3. Batched Multi-Segment Dense GEMV (FP16 & W8A16 shared weights)
 // ---------------------------------------------------------------------------
 namespace {
+
+template <bool UseSlc>
+__device__ __forceinline__ hix2_kir::KirRawBufferView hix2_make_w_view(
+    uint64_t base_va,
+    uint64_t size_bytes,
+    bool enable) {
+    if constexpr (UseSlc) {
+        return hix2_kir::kir_make_raw_buffer_view(base_va, size_bytes, enable);
+    } else {
+        (void)base_va; (void)size_bytes; (void)enable;
+        return hix2_kir::KirRawBufferView{};
+    }
+}
+
+template <bool UseSlc>
+__device__ __forceinline__ uint4 hix2_gload_u4_view(
+    G_CPTR(uint4) p,
+    const hix2_kir::KirRawBufferView& view) {
+    if constexpr (UseSlc) {
+        return hix2_load_uint4_nt_view(p, view, 1u);
+    } else {
+        (void)view;
+        return *p;
+    }
+}
 
 template <bool UseSlc>
 __device__ __forceinline__ uint4 hix2_gload_u4(G_CPTR(uint4) p) {
@@ -290,6 +333,10 @@ __device__ __forceinline__ void hix2_batched_fp16_loop(
     G_CPTR(uint16_t) x_base = reinterpret_cast<G_CPTR(uint16_t)>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
     G_CPTR(uint4) w_row = reinterpret_cast<G_CPTR(uint4)>(
         reinterpret_cast<G_CPTR(uint16_t)>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
+    const auto w_view = hix2_make_w_view<UseSlc>(
+        reinterpret_cast<uint64_t>(w_row),
+        static_cast<uint64_t>(n_v4_tot) * 16ull,
+        row_valid);
 
     for (uint32_t k_v4_base = 0u; k_v4_base < n_v4_tot; k_v4_base += 64u) {
         const uint32_t total_items = B * 64u;
@@ -307,8 +354,8 @@ __device__ __forceinline__ void hix2_batched_fp16_loop(
         const uint32_t g1 = g0 + 32u;
         const bool ok0 = row_valid && (g0 < n_v4_tot);
         const bool ok1 = row_valid && (g1 < n_v4_tot);
-        const uint4 w0 = ok0 ? hix2_gload_u4<UseSlc>(w_row + g0) : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 w1 = ok1 ? hix2_gload_u4<UseSlc>(w_row + g1) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 w0 = ok0 ? hix2_gload_u4_view<UseSlc>(w_row + g0, w_view) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 w1 = ok1 ? hix2_gload_u4_view<UseSlc>(w_row + g1, w_view) : make_uint4(0u, 0u, 0u, 0u);
 
         if (ok0) {
             if constexpr (BFixed != 0u) {
@@ -372,6 +419,10 @@ __device__ __forceinline__ void hix2_batched_w8_loop(
     G_CPTR(uint16_t) x_base = reinterpret_cast<G_CPTR(uint16_t)>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
     G_CPTR(uint4) w_row = reinterpret_cast<G_CPTR(uint4)>(
         reinterpret_cast<G_CPTR(uint8_t)>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
+    const auto w_view = hix2_make_w_view<UseSlc>(
+        reinterpret_cast<uint64_t>(w_row),
+        static_cast<uint64_t>(n_v4_w) * 16ull,
+        row_valid);
 
     for (uint32_t k_v4_base = 0u; k_v4_base < n_v4_w; k_v4_base += 32u) {
         const uint32_t x_v4_base = k_v4_base * 2u;
@@ -389,7 +440,7 @@ __device__ __forceinline__ void hix2_batched_w8_loop(
         const uint32_t gv4_w = k_v4_base + lane;
         const bool active_k = row_valid && (gv4_w < n_v4_w);
         if (active_k) {
-            const uint4 w4 = hix2_gload_u4<UseSlc>(w_row + gv4_w);
+            const uint4 w4 = hix2_gload_u4_view<UseSlc>(w_row + gv4_w, w_view);
             uint32_t d[8];
             hix2_kir_w8::dec_u8_u4_f16x8(w4, d);
 
@@ -436,6 +487,10 @@ __device__ __forceinline__ void hix2_gemv_f16_multi_impl(const Hix2BatchedDenseM
     G_CPTR(uint4) x4_base = reinterpret_cast<G_CPTR(uint4)>(seg.x_va);
     G_CPTR(uint4) w_row = reinterpret_cast<G_CPTR(uint4)>(
         reinterpret_cast<G_CPTR(uint16_t)>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
+    const auto w_view = hix2_make_w_view<UseSlc>(
+        reinterpret_cast<uint64_t>(w_row),
+        static_cast<uint64_t>(n_v4_tot) * 16ull,
+        true);
 
     float s0 = 0.0f;
     float s1 = 0.0f;
@@ -445,10 +500,10 @@ __device__ __forceinline__ void hix2_gemv_f16_multi_impl(const Hix2BatchedDenseM
         const uint32_t g1 = g0 + 32u;
         const uint32_t g2 = g0 + 64u;
         const uint32_t g3 = g0 + 96u;
-        const uint4 w0 = hix2_gload_u4<UseSlc>(w_row + g0);
-        const uint4 w1 = hix2_gload_u4<UseSlc>(w_row + g1);
-        const uint4 w2 = hix2_gload_u4<UseSlc>(w_row + g2);
-        const uint4 w3 = hix2_gload_u4<UseSlc>(w_row + g3);
+        const uint4 w0 = hix2_gload_u4_view<UseSlc>(w_row + g0, w_view);
+        const uint4 w1 = hix2_gload_u4_view<UseSlc>(w_row + g1, w_view);
+        const uint4 w2 = hix2_gload_u4_view<UseSlc>(w_row + g2, w_view);
+        const uint4 w3 = hix2_gload_u4_view<UseSlc>(w_row + g3, w_view);
         const uint4 x0 = x4_base[g0];
         const uint4 x1 = x4_base[g1];
         const uint4 x2 = x4_base[g2];
@@ -461,7 +516,7 @@ __device__ __forceinline__ void hix2_gemv_f16_multi_impl(const Hix2BatchedDenseM
     for (; k_v4_base < n_v4_tot; k_v4_base += 32u) {
         const uint32_t gv4 = k_v4_base + lane;
         if (gv4 < n_v4_tot) {
-            s0 = hix2_dot_u4_f16(x4_base[gv4], hix2_gload_u4<UseSlc>(w_row + gv4), s0);
+            s0 = hix2_dot_u4_f16(x4_base[gv4], hix2_gload_u4_view<UseSlc>(w_row + gv4, w_view), s0);
         }
     }
     const float tot = hix2_wave_sum_f32(s0 + s1);
@@ -553,6 +608,10 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_m8_v4(
     const uint32_t n_v4 = k_cols >> 3;
     G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_base_g);
     G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(w_row_g);
+    const auto w_view = hix2_kir::kir_make_raw_buffer_view(
+        reinterpret_cast<uint64_t>(w4),
+        static_cast<uint64_t>(n_v4) * 16ull,
+        eff_slc != 0u);
 
     // Match hix2_dense_gemv_f16's 2-accumulator (s0+s1, k+=64) reduction order for all M<=8
     // so ragged/batched prefills (rem_m=7..8) are bit-identical to solo M<=6 and M=1.
@@ -566,16 +625,16 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_m8_v4(
     uint32_t k = 0u;
     for (; k + 64u <= n_v4; k += 64u) {
         {
-            const uint4 wv0 = hix2_load_uint4_slc(w4 + k + lane, eff_slc);
+            const uint4 wv0 = hix2_load_uint4_nt_view(w4 + k + lane, w_view, eff_slc);
             hix2_gemv_m8_dot_step<NM, ExactM>(wv0, x4, k + lane, n_v4, rem_m, acc0);
         }
         {
-            const uint4 wv1 = hix2_load_uint4_slc(w4 + k + lane + 32u, eff_slc);
+            const uint4 wv1 = hix2_load_uint4_nt_view(w4 + k + lane + 32u, w_view, eff_slc);
             hix2_gemv_m8_dot_step<NM, ExactM>(wv1, x4, k + lane + 32u, n_v4, rem_m, acc1);
         }
     }
     for (; k + lane < n_v4; k += 32u) {
-        const uint4 wv = hix2_load_uint4_slc(w4 + k + lane, eff_slc);
+        const uint4 wv = hix2_load_uint4_nt_view(w4 + k + lane, w_view, eff_slc);
         hix2_gemv_m8_dot_step<NM, ExactM>(wv, x4, k + lane, n_v4, rem_m, acc0);
     }
     #pragma unroll
@@ -710,8 +769,12 @@ void hix2_dense_gemv_f16_m8(Hix2DenseGemvArgs args) {
         G_CPTR(uint32_t) x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(x_base_g);
         G_CPTR(uint32_t) w_u32 = reinterpret_cast<G_CPTR(uint32_t)>(w_row_g);
         const uint32_t n_pairs = args.k_cols >> 1;
+        const auto w_view = hix2_kir::kir_make_raw_buffer_view(
+            reinterpret_cast<uint64_t>(w_u32),
+            static_cast<uint64_t>(n_pairs) * 4ull,
+            eff_slc != 0u);
         for (uint32_t p = lane; p < n_pairs; p += 32u) {
-            const uint32_t wv = (eff_slc != 0u) ? __builtin_nontemporal_load(w_u32 + p) : w_u32[p];
+            const uint32_t wv = hix2_kir::kir_load_u32_nt_view(w_u32 + p, w_view, eff_slc);
             #pragma unroll
             for (uint32_t m = 0u; m < 8u; ++m) {
                 if (m < rem_m) {
@@ -764,12 +827,16 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_smalln_v4(
     const uint32_t n_v4 = k_cols >> 3;
     G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_base_g);
     G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(w_row_g);
+    const auto w_view = hix2_kir::kir_make_raw_buffer_view(
+        reinterpret_cast<uint64_t>(w4),
+        static_cast<uint64_t>(n_v4) * 16ull,
+        eff_slc != 0u);
 
     float acc[NM];
     #pragma unroll
     for (uint32_t m = 0u; m < NM; ++m) acc[m] = 0.0f;
     for (uint32_t p = tid; p < n_v4; p += 512u) {
-        const uint4 wv = hix2_load_uint4_slc(w4 + p, eff_slc);
+        const uint4 wv = hix2_load_uint4_nt_view(w4 + p, w_view, eff_slc);
         hix2_gemv_m8_dot_step<NM, ExactM>(wv, x4, p, n_v4, rem_m, acc);
     }
 

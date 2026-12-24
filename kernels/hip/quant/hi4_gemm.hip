@@ -115,15 +115,18 @@ void hix2_hi4_act_quant(const hix2_kir::Hix2Hi4ActQuantArgs p) {
         v[0] = a; v[1] = b; v[2] = c; v[3] = d;
     }
     // Cross-lane stages: element stride 4*2^s <=> lane xor (1<<s).
-    #pragma unroll
-    for (int s = 0; s < 5; ++s) {
-        const uint32_t mask = 1u << s;
+    auto had_xor = [&](uint32_t mask, auto shfl_fn) __attribute__((always_inline)) {
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float pv = __shfl_xor(v[j], mask);
+            const float pv = shfl_fn(v[j]);
             v[j] = (lane & mask) ? (pv - v[j]) : (v[j] + pv);
         }
-    }
+    };
+    had_xor(1u, [](float x) __attribute__((always_inline)) { return hix2_shfl_xor_f32<1>(x); });
+    had_xor(2u, [](float x) __attribute__((always_inline)) { return hix2_shfl_xor_f32<2>(x); });
+    had_xor(4u, [](float x) __attribute__((always_inline)) { return hix2_shfl_xor_f32<4>(x); });
+    had_xor(8u, [](float x) __attribute__((always_inline)) { return hix2_shfl_xor_f32<8>(x); });
+    had_xor(16u, [](float x) __attribute__((always_inline)) { return hix2_shfl_xor_f32<16>(x); });
     const float inv_sqrt128 = 0.08838834764831845f;
     #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] *= inv_sqrt128;
@@ -154,9 +157,25 @@ void hix2_hi4_act_quant(const hix2_kir::Hix2Hi4ActQuantArgs p) {
         lo = v[j] < lo ? v[j] : lo;
         hi = v[j] > hi ? v[j] : hi;
     }
-    for (uint32_t mask = 1; mask < lanes_per_group; mask <<= 1) {
-        lo = fminf(lo, __shfl_xor(lo, mask));
-        hi = fmaxf(hi, __shfl_xor(hi, mask));
+    if (lanes_per_group > 1u) {
+        lo = fminf(lo, hix2_shfl_xor_f32<1>(lo));
+        hi = fmaxf(hi, hix2_shfl_xor_f32<1>(hi));
+    }
+    if (lanes_per_group > 2u) {
+        lo = fminf(lo, hix2_shfl_xor_f32<2>(lo));
+        hi = fmaxf(hi, hix2_shfl_xor_f32<2>(hi));
+    }
+    if (lanes_per_group > 4u) {
+        lo = fminf(lo, hix2_shfl_xor_f32<4>(lo));
+        hi = fmaxf(hi, hix2_shfl_xor_f32<4>(hi));
+    }
+    if (lanes_per_group > 8u) {
+        lo = fminf(lo, hix2_shfl_xor_f32<8>(lo));
+        hi = fmaxf(hi, hix2_shfl_xor_f32<8>(hi));
+    }
+    if (lanes_per_group > 16u) {
+        lo = fminf(lo, hix2_shfl_xor_f32<16>(lo));
+        hi = fmaxf(hi, hix2_shfl_xor_f32<16>(hi));
     }
     const float sa0 = ((hi - lo) / 15.0f) > 0.0f ? ((hi - lo) / 15.0f) : 1e-6f;
     const float mid = 0.5f * (hi + lo);
@@ -183,9 +202,11 @@ void hix2_hi4_act_quant(const hix2_kir::Hix2Hi4ActQuantArgs p) {
                     const float e = v[j] - r;
                     c += e * e;
                 }
-                for (uint32_t mask = 1; mask < lanes_per_group; mask <<= 1) {
-                    c += __shfl_xor(c, mask);
-                }
+                if (lanes_per_group > 1u) c = hix2_dpp_add_step<1>(c);
+                if (lanes_per_group > 2u) c = hix2_dpp_add_step<2>(c);
+                if (lanes_per_group > 4u) c = hix2_dpp_add_step<4>(c);
+                if (lanes_per_group > 8u) c = hix2_dpp_add_step<8>(c);
+                if (lanes_per_group > 16u) c = hix2_dpp_add_step<16>(c);
                 if (gl == 0u && c < best_cost) {
                     best_cost = c;
                     best_sa = sc;
@@ -205,10 +226,10 @@ void hix2_hi4_act_quant(const hix2_kir::Hix2Hi4ActQuantArgs p) {
 
     // Pair adjacent lanes: each word carries 8 codes (spec §5), so the even
     // lane of the pair writes its own four plus its partner's four.
-    const int q0p = __shfl_xor(q0, 1);
-    const int q1p = __shfl_xor(q1, 1);
-    const int q2p = __shfl_xor(q2, 1);
-    const int q3p = __shfl_xor(q3, 1);
+    const int q0p = hix2_shfl_xor_i32<1>(q0);
+    const int q1p = hix2_shfl_xor_i32<1>(q1);
+    const int q2p = hix2_shfl_xor_i32<1>(q2);
+    const int q3p = hix2_shfl_xor_i32<1>(q3);
     const uint32_t gw_a = group >> 3;
     if ((gl & 1u) == 0u) {
         const uint64_t word_index = static_cast<uint64_t>(m) * (p.k_cols >> 3) +

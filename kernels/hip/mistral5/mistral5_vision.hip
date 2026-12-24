@@ -381,18 +381,18 @@ __device__ __forceinline__ void vit_attn_run(Hix2Mistral5VitAttnArgs args) {
         for (int i = 0; i < 8; ++i) {
             const float s_val = col_valid ? (acc_s[i] * args.scale) : -1e30f;
             float m_tile = s_val;
-            #pragma unroll
-            for (int off = 1; off <= 8; off <<= 1) {
-                m_tile = fmaxf(m_tile, __shfl_xor(m_tile, off));
-            }
+            m_tile = fmaxf(m_tile, hix2_shfl_xor_f32<1>(m_tile));
+            m_tile = fmaxf(m_tile, hix2_shfl_xor_f32<2>(m_tile));
+            m_tile = fmaxf(m_tile, hix2_shfl_xor_f32<4>(m_tile));
+            m_tile = fmaxf(m_tile, hix2_shfl_xor_f32<8>(m_tile));
             const float m_new = fmaxf(m_row[i], m_tile);
             const float alpha = (m_row[i] < -1e20f) ? 0.0f : hw_exp2_f32((m_row[i] - m_new) * HIX2_LOG2E);
             const float p_val = col_valid ? hw_exp2_f32((s_val - m_new) * HIX2_LOG2E) : 0.0f;
             float p_sum = p_val;
-            #pragma unroll
-            for (int off = 1; off <= 8; off <<= 1) {
-                p_sum += __shfl_xor(p_sum, off);
-            }
+            p_sum = hix2_dpp_add_step<1>(p_sum);
+            p_sum = hix2_dpp_add_step<2>(p_sum);
+            p_sum = hix2_dpp_add_step<4>(p_sum);
+            p_sum = hix2_dpp_add_step<8>(p_sum);
             l_row[i] = l_row[i] * alpha + p_sum;
             m_row[i] = m_new;
 
@@ -499,13 +499,12 @@ __device__ __forceinline__ void vit_attn_run(Hix2Mistral5VitAttnArgs args) {
                 d2 = hix2_dot2_u32(q_reg[k], kp2[k], d2);
                 d3 = hix2_dot2_u32(q_reg[k], kp3[k], d3);
             }
-            #pragma unroll
-            for (int sh = 1; sh <= 4; sh <<= 1) {
-                d0 += __shfl_xor(d0, sh);
-                d1 += __shfl_xor(d1, sh);
-                d2 += __shfl_xor(d2, sh);
-                d3 += __shfl_xor(d3, sh);
-            }
+            d0 = hix2_dpp_add_step<1>(d0); d1 = hix2_dpp_add_step<1>(d1);
+            d2 = hix2_dpp_add_step<1>(d2); d3 = hix2_dpp_add_step<1>(d3);
+            d0 = hix2_dpp_add_step<2>(d0); d1 = hix2_dpp_add_step<2>(d1);
+            d2 = hix2_dpp_add_step<2>(d2); d3 = hix2_dpp_add_step<2>(d3);
+            d0 = hix2_dpp_add_step<4>(d0); d1 = hix2_dpp_add_step<4>(d1);
+            d2 = hix2_dpp_add_step<4>(d2); d3 = hix2_dpp_add_step<4>(d3);
             const float s0 = d0 * args.scale;
             const float s1 = d1 * args.scale;
             const float s2 = d2 * args.scale;
@@ -542,10 +541,9 @@ __device__ __forceinline__ void vit_attn_run(Hix2Mistral5VitAttnArgs args) {
             for (int k = 0; k < PAIRS; ++k) {
                 d0 = hix2_dot2_u32(q_reg[k], kp0[k], d0);
             }
-            #pragma unroll
-            for (int sh = 1; sh <= 4; sh <<= 1) {
-                d0 += __shfl_xor(d0, sh);
-            }
+            d0 = hix2_dpp_add_step<1>(d0);
+            d0 = hix2_dpp_add_step<2>(d0);
+            d0 = hix2_dpp_add_step<4>(d0);
             const float s0 = d0 * args.scale;
             const float m_new = fmaxf(m_reg, s0);
             const float alpha = (m_reg < -1e20f) ? 0.0f : hw_exp2_f32((m_reg - m_new) * HIX2_LOG2E);

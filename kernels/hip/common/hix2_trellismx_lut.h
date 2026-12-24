@@ -13,10 +13,71 @@ static_assert(hix2_kir::kTargetArch.l1_bytes() >= 32768ull,
 inline constexpr float kSqrt512 = 22.627416610717773f; // 0x41b504f3
 inline constexpr float kSqrt128 = 11.313708305358887f; // 0x413504f3
 
+// Pure-ALU NPK MCG parameters (matches trellismx.zig buildTrellisMxLuts bit-exact on all 65,536 states).
+inline constexpr uint32_t kNpkMcg = 0xCBAC1FEDu;
+inline constexpr uint32_t kNpkMask = 0x8FFF8FFFu;
+inline constexpr uint32_t kNpkOr = 0x3B603B60u;
+
 // Doubled E2M1 magnitude LUT (even positive values in {0,1,2,3,4,6,8,12}):
 // low pack  [0..3] = 0x03020100u, high pack [4..7] = 0x0C080604u
 inline constexpr uint32_t kE2M1DoubledPosLo = 0x03020100u;
 inline constexpr uint32_t kE2M1DoubledPosHi = 0x0C080604u;
+
+__device__ __forceinline__ uint16_t npk_comb_h_bits(uint32_t state16) {
+    const uint32_t s = state16 & 0xFFFFu;
+    // Split 16x32 into two full-rate 24-bit muls to avoid 1/4-rate v_mul_lo_u32 on RDNA2.
+    const uint32_t w = __umul24(s, 0x1FEDu) + (__umul24(s, 0xCBACu) << 16);
+    const uint32_t x = (w & kNpkMask) ^ kNpkOr;
+    const __half lo_h = __builtin_bit_cast(__half, static_cast<uint16_t>(x));
+    const __half hi_h = __builtin_bit_cast(__half, static_cast<uint16_t>(x >> 16));
+    return __builtin_bit_cast(uint16_t, __hadd(lo_h, hi_h));
+}
+
+// Pure-ALU NPK MCG -> signed 2x E2M1 int8 in [-12, +12]; zero global LUT loads.
+// 3-step exact binary search verified 0/65536 mismatches vs trellismx.zig buildTrellisMxLuts().
+__device__ __forceinline__ int32_t npk_e2m1_x2(uint32_t state16) {
+    const uint32_t ch = static_cast<uint32_t>(npk_comb_h_bits(state16));
+    const uint32_t ac = ch & 0x7FFFu;
+    const uint32_t q = static_cast<uint32_t>(ac > 0x3D00u);
+    const uint32_t b1 = static_cast<uint32_t>(ac > (q ? 0x4100u : 0x3849u));
+    const uint32_t hi_t = q ? (b1 ? 0x4324u : 0x3F24u) : (b1 ? 0x3B24u : 0x31B6u);
+    const uint32_t b0 = static_cast<uint32_t>(ac > hi_t);
+    const uint32_t word = q ? kE2M1DoubledPosHi : kE2M1DoubledPosLo;
+    const int32_t mag = static_cast<int32_t>((word >> (((b1 << 1) | b0) << 3)) & 0xFFu);
+    return ((ch & 0x8000u) != 0u) ? -mag : mag;
+}
+
+// Pure-ALU NPK MCG -> exact E4M3FN value directly in f16 bits (|val| <= 7.8984375, lossless in f16).
+// Avoids __half2float / rintf / f32->f16; verified 0/65536 bit-exact mismatches vs buildTrellisMxLuts().
+__device__ __forceinline__ uint16_t npk_e4m3_h_bits(uint32_t state16) {
+    const __half comb_h = __builtin_bit_cast(__half, npk_comb_h_bits(state16));
+    const __half comp_h = __hadd(comb_h, comb_h);
+    const uint32_t bits = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, comp_h));
+    const uint32_t sign = bits & 0x8000u;
+    const uint32_t ab = bits & 0x7FFFu;
+    uint32_t out_ab;
+    if (ab < 0x2400u) {
+        const __half abs_h = __builtin_bit_cast(__half, static_cast<uint16_t>(ab));
+        const __half r = __hadd(
+            __hadd(abs_h, __builtin_bit_cast(__half, static_cast<uint16_t>(0x4000u))),
+            __builtin_bit_cast(__half, static_cast<uint16_t>(0xC000u)));
+        out_ab = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, r)) & 0x7FFFu;
+    } else {
+        const uint32_t mant_lsb = (ab >> 7) & 1u;
+        out_ab = (ab + 0x3Fu + mant_lsb) & 0xFF80u;
+    }
+    return static_cast<uint16_t>((out_ab == 0u) ? 0u : (out_ab | sign));
+}
+
+// Pure-ALU NPK MCG -> exact E4M3FN value in f32 (|val| <= 7.8984375, lossless in f16 too).
+__device__ __forceinline__ float npk_e4m3_f32(uint32_t state16) {
+    return hix2_h_bits2f(npk_e4m3_h_bits(state16));
+}
+
+__device__ __forceinline__ uint32_t npk_e4m3_h2_bits(uint32_t s_lo, uint32_t s_hi) {
+    return static_cast<uint32_t>(npk_e4m3_h_bits(s_lo)) |
+           (static_cast<uint32_t>(npk_e4m3_h_bits(s_hi)) << 16);
+}
 
 __device__ __forceinline__ int32_t decode_e2m1_nib_x2(uint32_t nib) {
     const uint32_t mag_idx = nib & 7u;
@@ -122,6 +183,113 @@ __device__ __forceinline__ void ring3_extract_lane(
     ring3_extract_lane_impl<false>(tile_u32, lane, bits, wins, nullptr, 0u);
 }
 
+__device__ __forceinline__ void ring3_extract_words_32(
+    uint32_t w_ia,
+    uint32_t w_im,
+    uint32_t w_ib,
+    uint32_t span,
+    uint32_t s2,
+    uint32_t bits,
+    uint32_t wins[8]) {
+    if (bits == 2u) {
+        const uint32_t p32 = (span == 0u)
+            ? (w_ia >> s2)
+            : ((s2 == 0u) ? w_ib : ((w_ia << (32u - s2)) | (w_ib >> s2)));
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            wins[j] = (p32 >> ((7u - j) * 2u)) & 0xFFFFu;
+        }
+    } else if (bits == 3u) {
+        uint32_t p_lo, p_hi;
+        if (span == 0u) {
+            p_lo = w_ia >> s2;
+            p_hi = 0u;
+        } else if (span == 1u) {
+            p_lo = (s2 == 0u) ? w_ib : ((w_ia << (32u - s2)) | (w_ib >> s2));
+            p_hi = w_ia >> s2;
+        } else {
+            p_lo = (s2 == 0u) ? w_ib : ((w_im << (32u - s2)) | (w_ib >> s2));
+            p_hi = (s2 == 0u) ? w_im : ((w_ia << (32u - s2)) | (w_im >> s2));
+        }
+        wins[0] = ((p_lo >> 21u) | (p_hi << 11u)) & 0xFFFFu;
+        wins[1] = ((p_lo >> 18u) | (p_hi << 14u)) & 0xFFFFu;
+        wins[2] = (p_lo >> 15u) & 0xFFFFu;
+        wins[3] = (p_lo >> 12u) & 0xFFFFu;
+        wins[4] = (p_lo >> 9u) & 0xFFFFu;
+        wins[5] = (p_lo >> 6u) & 0xFFFFu;
+        wins[6] = (p_lo >> 3u) & 0xFFFFu;
+        wins[7] = p_lo & 0xFFFFu;
+    } else {
+        if (span == 0u) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                wins[j] = (w_ia >> (s2 + (7u - j) * bits)) & 0xFFFFu;
+            }
+        } else if (span == 1u) {
+            const uint64_t pair = (static_cast<uint64_t>(w_ia) << 32) | static_cast<uint64_t>(w_ib);
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                wins[j] = static_cast<uint32_t>(pair >> (s2 + (7u - j) * bits)) & 0xFFFFu;
+            }
+        } else {
+            const uint64_t pair_hi = (static_cast<uint64_t>(w_im) << 32) | static_cast<uint64_t>(w_ib);
+            const uint64_t pair_lo = (static_cast<uint64_t>(w_ia) << 32) | static_cast<uint64_t>(w_im);
+            const uint32_t s2_lo = s2 + 4u * bits - 32u;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                wins[j] = static_cast<uint32_t>(pair_lo >> (s2_lo + (3u - j) * bits)) & 0xFFFFu;
+            }
+            #pragma unroll
+            for (uint32_t j = 4u; j < 8u; ++j) {
+                wins[j] = static_cast<uint32_t>(pair_hi >> (s2 + (7u - j) * bits)) & 0xFFFFu;
+            }
+        }
+    }
+}
+
+// Coalesced Wave32 tile load (1 uint32_t/lane for lanes 0..8*bits-1) + ds_bpermute broadcast.
+// Eliminates 32-lane redundant uncoalesced tile fetches while preserving KirRawBufferView NT hints.
+template <bool UseNtView>
+__device__ __forceinline__ void ring3_extract_lane_shfl_impl(
+    G_CPTR(uint32_t) tile_u32,
+    uint32_t lane,
+    uint32_t bits,
+    uint32_t wins[8],
+    const hix2_kir::KirRawBufferView* view,
+    uint32_t use_slc) {
+    const uint32_t ring_sz = 8u * bits;
+    uint32_t tw = 0u;
+    if (lane < ring_sz) {
+        if constexpr (UseNtView) {
+            tw = hix2_kir::kir_load_u32_nt_view(tile_u32 + lane, *view, use_slc);
+        } else {
+            tw = tile_u32[lane];
+        }
+    }
+    const uint32_t b1 = (8u * lane + 257u) * bits;
+    const uint32_t b0 = b1 - 16u;
+    const uint32_t b2 = b1 + 7u * bits;
+    const uint32_t i0 = b0 >> 5;
+    const uint32_t i2 = (b2 - 1u) >> 5;
+    const uint32_t span = i2 - i0;
+    const uint32_t ia = (i0 >= ring_sz) ? (i0 - ring_sz) : i0;
+    const uint32_t ib = (i2 >= ring_sz) ? (i2 - ring_sz) : i2;
+    const uint32_t im_raw = i0 + 1u;
+    const uint32_t im = (im_raw >= ring_sz) ? (im_raw - ring_sz) : im_raw;
+    const uint32_t s2 = (i2 + 1u) * 32u - b2;
+
+#if defined(HIX2_RDNA)
+    const uint32_t w_ia = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(ia << 2), static_cast<int>(tw)));
+    const uint32_t w_im = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(im << 2), static_cast<int>(tw)));
+    const uint32_t w_ib = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(ib << 2), static_cast<int>(tw)));
+#else
+    const uint32_t w_ia = tile_u32[ia];
+    const uint32_t w_im = tile_u32[im];
+    const uint32_t w_ib = tile_u32[ib];
+#endif
+    ring3_extract_words_32(w_ia, w_im, w_ib, span, s2, bits, wins);
+}
+
 __device__ __forceinline__ void ring3_extract_lane_nt(
     G_CPTR(uint32_t) tile_u32,
     uint32_t lane,
@@ -129,7 +297,78 @@ __device__ __forceinline__ void ring3_extract_lane_nt(
     uint32_t wins[8],
     const hix2_kir::KirRawBufferView& view,
     uint32_t use_slc) {
-    ring3_extract_lane_impl<true>(tile_u32, lane, bits, wins, &view, use_slc);
+    ring3_extract_lane_shfl_impl<true>(tile_u32, lane, bits, wins, &view, use_slc);
+}
+
+__device__ __forceinline__ void ring3_extract_lane_shfl(
+    G_CPTR(uint32_t) tile_u32,
+    uint32_t lane,
+    uint32_t bits,
+    uint32_t wins[8]) {
+    ring3_extract_lane_shfl_impl<false>(tile_u32, lane, bits, wins, nullptr, 0u);
+}
+
+// Hoisted per-row CSF metadata so inner K-loops avoid redundant base/meta/exc_off loads.
+struct CsfRowMeta {
+    uint32_t base;
+    uint32_t base_shift;
+    uint32_t has_exc;
+    uint32_t exc_e0;
+    uint32_t exc_e1;
+    G_CPTR(uint32_t) bp_row;
+    G_CPTR(uint8_t) flat_row;
+};
+
+__device__ __forceinline__ CsfRowMeta csf_load_row_meta(
+    const Hix2Ds41TrellisDesc& desc,
+    uint32_t row) {
+    CsfRowMeta m{};
+    G_CPTR(uint8_t) bases = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_base_va);
+    m.base = static_cast<uint32_t>(bases[row]);
+    if ((desc.flags & HIX2_TRELLIS_FLAG_CSF) == 0u) {
+        m.flat_row = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_meta_va) +
+                     static_cast<uint64_t>(row) * (desc.k_cols >> 5);
+        return m;
+    }
+    G_CPTR(uint8_t) metas = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_meta_va);
+    const uint32_t meta = (metas != nullptr) ? static_cast<uint32_t>(metas[row]) : 0u;
+    m.base_shift = meta & 3u;
+    m.has_exc = ((meta & 0x80u) != 0u && desc.exc_row_off_va != 0ull) ? 1u : 0u;
+    if (m.has_exc != 0u) {
+        G_CPTR(uint32_t) exc_off = reinterpret_cast<G_CPTR(uint32_t)>(desc.exc_row_off_va);
+        m.exc_e0 = exc_off[row];
+        m.exc_e1 = exc_off[row + 1u];
+    }
+    m.bp_row = reinterpret_cast<G_CPTR(uint32_t)>(desc.scale_bp_va) +
+               static_cast<uint64_t>(row) * desc.bp_words;
+    return m;
+}
+
+__device__ __forceinline__ uint32_t csf_block_shift_meta(
+    const Hix2Ds41TrellisDesc& desc,
+    const CsfRowMeta& m,
+    uint32_t col32) {
+    if (m.flat_row != nullptr) {
+        const uint32_t exp_v = static_cast<uint32_t>(m.flat_row[col32]);
+        return (exp_v >= m.base) ? (exp_v - m.base) : 0u;
+    }
+    if (m.has_exc != 0u) {
+        G_CPTR(uint16_t) exc_col = reinterpret_cast<G_CPTR(uint16_t)>(desc.exc_col_va);
+        uint32_t lo = m.exc_e0;
+        uint32_t hi = m.exc_e1;
+        while (lo < hi) {
+            const uint32_t mid = (lo + hi) >> 1;
+            const uint32_t c = static_cast<uint32_t>(exc_col[mid]);
+            if (c == col32) {
+                const uint32_t exp_v = static_cast<uint32_t>(reinterpret_cast<G_CPTR(uint8_t)>(desc.exc_exp_va)[mid]);
+                return (exp_v >= m.base) ? (exp_v - m.base) : 0u;
+            }
+            if (c < col32) lo = mid + 1u;
+            else hi = mid;
+        }
+    }
+    const uint32_t bit = (m.bp_row[col32 >> 5] >> (col32 & 31u)) & 1u;
+    return m.base_shift + bit;
 }
 
 // Look up CSF shift (exp[r, col32] - eff_base[r]) for k2/k3; falls back to rare CSR exception table only if meta bit 7 is set.

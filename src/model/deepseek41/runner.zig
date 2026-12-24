@@ -2957,6 +2957,10 @@ pub const Runner = struct {
     }
 
     fn quantizeAct(self: *const Runner, rk: *const RankState, src_va: u64, n_rows: u32, k_cols: u32, dst_i8_va: u64, dst_sc_va: u64) !void {
+        return self.quantizeActStrided(rk, src_va, n_rows, k_cols, 0, dst_i8_va, dst_sc_va);
+    }
+
+    fn quantizeActStrided(self: *const Runner, rk: *const RankState, src_va: u64, n_rows: u32, k_cols: u32, x_stride: u32, dst_i8_va: u64, dst_sc_va: u64) !void {
         if (self.is_metal and rk.w.quant_mode == .trellismx) return;
         if (rk.w.quant_mode == .trellismx) {
             try self.sub(rk, rk.k.trellis_quant_i8_row.?, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41QuantI8RowArgs{
@@ -2965,11 +2969,12 @@ pub const Runner = struct {
                 .out_sc_va = dst_sc_va,
                 .n_rows = n_rows,
                 .k_cols = k_cols,
-                .x_stride = 0,
+                .x_stride = x_stride,
                 .pad0 = 0,
             });
             return;
         }
+        std.debug.assert(x_stride == 0);
         if (rk.w.quant_mode != .hi2_v6) return;
         const qa = abi.Hix2FwhtQuantI8Args{
             .x_va = src_va,
@@ -3973,7 +3978,7 @@ pub const Runner = struct {
                     };
                     try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ h / 16, pairs, 1 }, .{ 128, 1, 1 }, gg2);
                 } else {
-                    const tile_bm: u32 = 32;
+                    const tile_bm: u32 = 64;
                     try self.sub(rk, rk.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2MoeSortTilesArgs{
                         .router_ids_va = rids_va,
                         .sorted_ids_va = rk.moe_sorted_ids_va,
@@ -4000,11 +4005,12 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .use_slc = slc1,
                     };
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ max_ctas, (inter_loc + 63) / 64, 1 }, .{ 128, 1, 1 }, mg1);
+                    // N-tile in grid.x keeps concurrent CTAs on the same expert's x_i8 tokens in L2/MALL.
+                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (inter_loc + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg1);
                     var mg3 = mg1;
                     mg3.descs_va = tb.w3_descs_va;
                     mg3.out_va = rk.up_buf_va;
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ max_ctas, (inter_loc + 63) / 64, 1 }, .{ 128, 1, 1 }, mg3);
+                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (inter_loc + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg3);
 
                     try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
                         .gate_va = rk.gate_buf_va,
@@ -4036,7 +4042,7 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .use_slc = slc2,
                     };
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ max_ctas, (h + 63) / 64, 1 }, .{ 128, 1, 1 }, mg2);
+                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (h + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg2);
                 }
             },
             .hi2v6 => |eb| {
@@ -6535,6 +6541,8 @@ pub const Runner = struct {
                         const grp_out_va = rk.grouped_va + @as(u64, g) * o_rank * 2;
                         const mat_g = lay.wo_a_groups[g];
                         const skip_in_copy = can_strided_in and (mat_g == .hi2v6);
+                        const skip_in_copy_trellis = (!self.is_metal and rk.w.quant_mode == .trellismx and mat_g == .i8_blk and
+                            rk.k.trellis_quant_i8_row != null and (o_grp_in & 3) == 0 and (row_in_stride & 3) == 0);
                         const skip_out_copy = (!self.is_metal and mat_g != .f16_or_bf16);
                         if (skip_in_copy) {
                             try self.sub(rk, rk.k.ds41_fwht_quant_i8_strided.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41FwhtQuantStridedArgs{
@@ -6548,6 +6556,8 @@ pub const Runner = struct {
                                 .col_off = 0,
                                 .seed = rk.w.mc.hi2_col_seed,
                             });
+                        } else if (skip_in_copy_trellis) {
+                            try self.quantizeActStrided(rk, grp_in_va, m_tokens, o_grp_in, row_in_stride, rk.x_i8_va, rk.x_sc_va);
                         } else {
                             try self.sub(rk, rk.k.strided_copy_2d, .{ (in_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
                                 .src_va = grp_in_va,

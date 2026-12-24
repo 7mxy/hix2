@@ -3908,7 +3908,7 @@ fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
 
     for ([_]u32{ 32, 64 }) |m_cur| {
         const pairs_cur = m_cur * TK;
-        const tile_bm: u32 = 32;
+        const tile_bm: u32 = 64;
         const max_ctas: u32 = @min(pairs_cur, ne) + (pairs_cur + tile_bm - 1) / tile_bm;
         for (0..pairs_cur) |pid| {
             const mi = pid / TK;
@@ -3936,7 +3936,7 @@ fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
         for ([_]u32{ 0, 1 }) |use_slc| {
             @memset(got_h[0 .. pairs_cur * R], 0x7E00);
             try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
-            try launch(c, k_moe_gemm, .{ max_ctas, (R + 63) / 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41TrellisMoeGemmArgs{
+            try launch(c, k_moe_gemm, .{ (R + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisMoeGemmArgs{
                 .x_i8_va = x_i8_d.va,
                 .x_sc_va = x_sc_d.va,
                 .descs_va = descs_d.va,

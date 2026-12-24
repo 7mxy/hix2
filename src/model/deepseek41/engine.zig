@@ -106,6 +106,7 @@ pub const DeepSeek41Engine = struct {
     pf_cursor: usize = 0,
     rr_cursor: usize = 0,
     last_step_was_prefill: bool = false,
+    mtp_prof: bool = false,
     eos: backend_mod.EosSet = .{},
 
     total_radix_hits: u64 = 0,
@@ -362,6 +363,10 @@ pub const DeepSeek41Engine = struct {
             slots_inited += 1;
         }
 
+        const mtp_prof = if (std.c.getenv(util.env.Names.mtp_prof)) |raw|
+            !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+        else
+            false;
         eng.* = .{
             .allocator = allocator,
             .device = device,
@@ -373,6 +378,7 @@ pub const DeepSeek41Engine = struct {
             .logits_host = logits_host,
             .draft_logits_host = draft_logits_host,
             .verify_logits_host = verify_logits_host,
+            .mtp_prof = mtp_prof,
             .verify_scratch = .{},
             .spec_prior = .{},
             .disk_paths = disk_paths,
@@ -753,6 +759,7 @@ pub const DeepSeek41Engine = struct {
                             self.total_mtp_verify_steps += 1;
                             self.total_decode_steps += keep_acc + 1;
 
+                            const t_mtp2b = std.Io.Timestamp.now(self.rn.io, .awake);
                             if (keep_acc < eff_k) {
                                 try self.rn.restoreVerifyBackup(&sl.kv, @intCast(p_pos), @intCast(keep_acc), @intCast(eff_k));
                                 sl.ngram.truncate(p_pos + keep_acc + 1);
@@ -760,12 +767,13 @@ pub const DeepSeek41Engine = struct {
                             const t_mtp3 = std.Io.Timestamp.now(self.rn.io, .awake);
                             try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], @intCast(keep_acc + 1), @intCast(p_pos));
                             const t_mtp4 = std.Io.Timestamp.now(self.rn.io, .awake);
-                            if (self.rn.prof_phases) {
+                            if (self.rn.prof_phases or self.mtp_prof) {
                                 const d_ms = @as(f64, @floatFromInt(t_mtp0.durationTo(t_mtp1).nanoseconds)) / 1.0e6;
                                 const v_ms = @as(f64, @floatFromInt(t_mtp1.durationTo(t_mtp2).nanoseconds)) / 1.0e6;
-                                const r_ms = @as(f64, @floatFromInt(t_mtp2.durationTo(t_mtp3).nanoseconds)) / 1.0e6;
+                                const sv_ms = @as(f64, @floatFromInt(t_mtp2.durationTo(t_mtp2b).nanoseconds)) / 1.0e6;
+                                const r_ms = @as(f64, @floatFromInt(t_mtp2b.durationTo(t_mtp3).nanoseconds)) / 1.0e6;
                                 const s_ms = @as(f64, @floatFromInt(t_mtp3.durationTo(t_mtp4).nanoseconds)) / 1.0e6;
-                                std.debug.print("[MTP-PROF step] draft={d:.2}ms verify={d:.2}ms restore={d:.2}ms seed={d:.2}ms sum={d:.2}ms acc={d}/{d}\n", .{ d_ms, v_ms, r_ms, s_ms, d_ms + v_ms + r_ms + s_ms, keep_acc, eff_k });
+                                std.debug.print("[MTP-PROF step] draft={d:.2}ms verify={d:.2}ms ver_samp={d:.2}ms restore={d:.2}ms seed={d:.2}ms sum={d:.2}ms acc={d}/{d}\n", .{ d_ms, v_ms, sv_ms, r_ms, s_ms, d_ms + v_ms + sv_ms + r_ms + s_ms, keep_acc, eff_k });
                             }
 
                             sl.processed_pos = p_pos + keep_acc + 1;

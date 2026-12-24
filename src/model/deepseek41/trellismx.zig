@@ -566,8 +566,8 @@ pub fn loadLayerTrellisBank(
 
     if (rate_tm.numel() != n_experts_global or slot_tm.numel() != n_experts_global) return error.InvalidShape;
     if (suh_tm.numel() != hidden_size or dsvh_tm.numel() != hidden_size) return error.InvalidShape;
-    if (inter0_tm.shape.len != 2 or inter0_tm.shape[0] != n_experts_global) return error.InvalidShape;
-    if (inter1_tm.shape.len != 2 or inter1_tm.shape[0] != n_experts_global) return error.InvalidShape;
+    const local_tp2 = try validateInterScaleMeta(inter0_tm, n_experts_global);
+    const local_tp2_1 = try validateInterScaleMeta(inter1_tm, n_experts_global);
     const rates = sf0.tensorBytes(rate_tm);
     const slot_bytes = sf0.tensorBytes(slot_tm);
     const draw_bytes = sf0.tensorBytes(draw_tm);
@@ -579,11 +579,10 @@ pub fn loadLayerTrellisBank(
     const h: usize = hidden_size;
     const il: usize = moe_inter_local;
     const istart: usize = moe_inter_start;
-    if ((il % 32) != 0 or (istart % 32) != 0 or (h % 512) != 0) return error.UnsupportedTpGeometry;
-    const local_tp2: usize = inter0_tm.shape[1] / 3;
+    if ((il % 128) != 0 or (istart % 32) != 0 or (h % 512) != 0) return error.UnsupportedTpGeometry;
     const global_inter: usize = 2 * local_tp2;
     if (istart + il > global_inter) return error.InvalidShardGeometry;
-    if (inter1_tm.shape[1] != 3 * local_tp2) return error.InvalidShardGeometry;
+    if (local_tp2_1 != local_tp2) return error.InvalidShardGeometry;
 
     const suh_bytes = sf0.tensorBytes(suh_tm);
     const dsvh_bytes = sf0.tensorBytes(dsvh_tm);
@@ -1109,4 +1108,43 @@ test "trellismx rateBits and rateTrellisSuffix support pure k2/k3/k4 and reject 
     try std.testing.expectEqualStrings("k4", try rateTrellisSuffix(RATE_K4));
     try std.testing.expectError(error.UnsupportedTrellisRate, rateBits(1));
     try std.testing.expectError(error.UnsupportedTrellisRate, rateTrellisSuffix(1));
+}
+
+pub fn validateInterScaleMeta(meta: *const st.TensorMeta, n_experts_global: usize) !usize {
+    if (meta.ndim != 2 or meta.shape[0] != n_experts_global or (meta.shape[1] % 3) != 0) {
+        return error.InvalidShape;
+    }
+    const local_tp2 = meta.shape[1] / 3;
+    if ((local_tp2 % 32) != 0) return error.UnsupportedTpGeometry;
+    return local_tp2;
+}
+
+test "trellismx validateInterScaleMeta enforces 2D rank, expert count, and 32-col alignment" {
+    const valid = st.TensorMeta{
+        .name = @constCast("intermediate_scales_fp16"),
+        .dtype = .f16,
+        .shape = .{ 4, 96, 0, 0, 0, 0, 0, 0 },
+        .ndim = 2,
+        .data_off_start = 0,
+        .data_off_end = 4 * 96 * 2,
+    };
+    try std.testing.expectEqual(@as(usize, 32), try validateInterScaleMeta(&valid, 4));
+
+    var wrong_rank = valid;
+    wrong_rank.ndim = 1;
+    try std.testing.expectError(error.InvalidShape, validateInterScaleMeta(&wrong_rank, 4));
+
+    var wrong_rank3 = valid;
+    wrong_rank3.ndim = 3;
+    try std.testing.expectError(error.InvalidShape, validateInterScaleMeta(&wrong_rank3, 4));
+
+    try std.testing.expectError(error.InvalidShape, validateInterScaleMeta(&valid, 5));
+
+    var bad_mod3 = valid;
+    bad_mod3.shape[1] = 97;
+    try std.testing.expectError(error.InvalidShape, validateInterScaleMeta(&bad_mod3, 4));
+
+    var bad_align = valid;
+    bad_align.shape[1] = 48; // local_tp2 = 16, not a multiple of 32
+    try std.testing.expectError(error.UnsupportedTpGeometry, validateInterScaleMeta(&bad_align, 4));
 }

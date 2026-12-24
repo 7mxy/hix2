@@ -2054,74 +2054,119 @@ static inline float4 tm_lut_i8_f4_p32(
         int8_t(lut_i8[(p32 >> sb) & 0xFFFFu] << sh));
 }
 
-static inline void tm_gemv_2rt_m1_k2_fdot(
-    constant Hix2Ds41TrellisMoeBucketArgs& a,
-    Hix2Ds41TrellisDesc desc,
-    uint32_t rt0,
+static inline void tm_store_pair_out(
+    uint64_t outA_va,
+    uint64_t outB_va,
+    uint32_t out_stride,
+    uint32_t pid,
+    uint32_t rtA,
+    uint32_t rtB,
+    uint32_t tid,
+    threadgroup float (*s_acc)[32]) {
+    if (tid < 32u) {
+        const uint16_t h = hix2_f2h_bits(s_acc[0][tid] + s_acc[1][tid] + s_acc[2][tid] + s_acc[3][tid]);
+        const uint64_t row_off = static_cast<uint64_t>(pid) * out_stride;
+        if (tid < 16u) {
+            reinterpret_cast<device uint16_t*>(outA_va)[row_off + rtA * 16u + tid] = h;
+        } else {
+            reinterpret_cast<device uint16_t*>(outB_va)[row_off + rtB * 16u + (tid - 16u)] = h;
+        }
+    }
+}
+
+static inline void tm_gemv_pair_k2_m1(
+    uint64_t x_i8_va,
+    uint64_t x_sc_va,
+    uint64_t lut_e2m1_va,
+    Hix2Ds41TrellisDesc descA,
+    uint32_t rtA,
+    uint64_t outA_va,
+    Hix2Ds41TrellisDesc descB,
+    uint32_t rtB,
+    uint64_t outB_va,
+    uint32_t out_stride,
+    uint32_t x_src_div,
+    bool x_is_pid,
     uint32_t pid,
     uint32_t tid,
     threadgroup float (*s_acc)[32]) {
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t K = desc.k_cols;
+    const uint32_t K = descA.k_cols;
     const uint32_t n_kt = K >> 4;
     const uint32_t n_k32 = K >> 5;
     const uint32_t r = lane & 3u;
     const uint32_t n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
-    const uint32_t row0_a = rt0 * 16u + n0, row1_a = row0_a + 8u;
-    const uint32_t row0_b = (rt0 + 1u) * 16u + n0, row1_b = row0_b + 8u;
+    const uint32_t row0_a = rtA * 16u + n0, row1_a = row0_a + 8u;
+    const uint32_t row0_b = rtB * 16u + n0, row1_b = row0_b + 8u;
     const uint32_t ib2 = (lane >> 1) & 15u, ia2 = (ib2 + 15u) & 15u, odd = lane & 1u;
 
-    device const int8_t* lut_i8 = tm_lut_e2m1_i8_ptr(a.lut_e2m1_va);
-    device const uint8_t* bases = reinterpret_cast<device const uint8_t*>(desc.scale_base_va);
-    device const uint8_t* metas = reinterpret_cast<device const uint8_t*>(desc.scale_meta_va);
-    device const uint32_t* bps = reinterpret_cast<device const uint32_t*>(desc.scale_bp_va);
-    const bool is_csf = (desc.flags & HIX2_TRELLIS_FLAG_CSF) != 0u;
-    const uint32_t b0_a = is_csf ? static_cast<uint32_t>(bases[row0_a]) : 0u, b1_a = is_csf ? static_cast<uint32_t>(bases[row1_a]) : 0u;
-    const uint32_t b0_b = is_csf ? static_cast<uint32_t>(bases[row0_b]) : 0u, b1_b = is_csf ? static_cast<uint32_t>(bases[row1_b]) : 0u;
-    const uint32_t m0_a = (is_csf && metas != nullptr) ? static_cast<uint32_t>(metas[row0_a]) : 0u, m1_a = (is_csf && metas != nullptr) ? static_cast<uint32_t>(metas[row1_a]) : 0u;
-    const uint32_t m0_b = (is_csf && metas != nullptr) ? static_cast<uint32_t>(metas[row0_b]) : 0u, m1_b = (is_csf && metas != nullptr) ? static_cast<uint32_t>(metas[row1_b]) : 0u;
+    device const int8_t* lut_i8 = tm_lut_e2m1_i8_ptr(lut_e2m1_va);
+    device const uint8_t* bases_a = reinterpret_cast<device const uint8_t*>(descA.scale_base_va);
+    device const uint8_t* metas_a = reinterpret_cast<device const uint8_t*>(descA.scale_meta_va);
+    device const uint32_t* bps_a = reinterpret_cast<device const uint32_t*>(descA.scale_bp_va);
+    device const uint8_t* bases_b = reinterpret_cast<device const uint8_t*>(descB.scale_base_va);
+    device const uint8_t* metas_b = reinterpret_cast<device const uint8_t*>(descB.scale_meta_va);
+    device const uint32_t* bps_b = reinterpret_cast<device const uint32_t*>(descB.scale_bp_va);
+    const bool is_csf_a = (descA.flags & HIX2_TRELLIS_FLAG_CSF) != 0u;
+    const bool is_csf_b = (descB.flags & HIX2_TRELLIS_FLAG_CSF) != 0u;
+    const uint32_t b0_a = is_csf_a ? static_cast<uint32_t>(bases_a[row0_a]) : 0u, b1_a = is_csf_a ? static_cast<uint32_t>(bases_a[row1_a]) : 0u;
+    const uint32_t b0_b = is_csf_b ? static_cast<uint32_t>(bases_b[row0_b]) : 0u, b1_b = is_csf_b ? static_cast<uint32_t>(bases_b[row1_b]) : 0u;
+    const uint32_t m0_a = (is_csf_a && metas_a != nullptr) ? static_cast<uint32_t>(metas_a[row0_a]) : 0u, m1_a = (is_csf_a && metas_a != nullptr) ? static_cast<uint32_t>(metas_a[row1_a]) : 0u;
+    const uint32_t m0_b = (is_csf_b && metas_b != nullptr) ? static_cast<uint32_t>(metas_b[row0_b]) : 0u, m1_b = (is_csf_b && metas_b != nullptr) ? static_cast<uint32_t>(metas_b[row1_b]) : 0u;
     const uint32_t bm0_a = m0_a & 3u, bm1_a = m1_a & 3u, bm0_b = m0_b & 3u, bm1_b = m1_b & 3u;
-    const bool has_exc = is_csf && (((m0_a | m1_a | m0_b | m1_b) & 0x80u) != 0u) && (desc.exc_row_off_va != 0ull);
-    const uint64_t r0a_bp = static_cast<uint64_t>(row0_a) * desc.bp_words, r1a_bp = static_cast<uint64_t>(row1_a) * desc.bp_words;
-    const uint64_t r0b_bp = static_cast<uint64_t>(row0_b) * desc.bp_words, r1b_bp = static_cast<uint64_t>(row1_b) * desc.bp_words;
-    device const uint32_t* exc_off = reinterpret_cast<device const uint32_t*>(desc.exc_row_off_va);
-    device const uint16_t* exc_col = reinterpret_cast<device const uint16_t*>(desc.exc_col_va);
-    device const uint8_t* exc_exp = reinterpret_cast<device const uint8_t*>(desc.exc_exp_va);
-    device const uint32_t* base_trellis_a = reinterpret_cast<device const uint32_t*>(desc.trellis_va) + static_cast<uint64_t>(rt0) * n_kt * desc.words_per_tile;
-    device const uint32_t* base_trellis_b = base_trellis_a + static_cast<uint64_t>(n_kt) * desc.words_per_tile;
+    const bool has_exc_a = is_csf_a && (((m0_a | m1_a) & 0x80u) != 0u) && (descA.exc_row_off_va != 0ull);
+    const bool has_exc_b = is_csf_b && (((m0_b | m1_b) & 0x80u) != 0u) && (descB.exc_row_off_va != 0ull);
+    const uint64_t r0a_bp = static_cast<uint64_t>(row0_a) * descA.bp_words, r1a_bp = static_cast<uint64_t>(row1_a) * descA.bp_words;
+    const uint64_t r0b_bp = static_cast<uint64_t>(row0_b) * descB.bp_words, r1b_bp = static_cast<uint64_t>(row1_b) * descB.bp_words;
+    device const uint32_t* exc_off_a = reinterpret_cast<device const uint32_t*>(descA.exc_row_off_va);
+    device const uint16_t* exc_col_a = reinterpret_cast<device const uint16_t*>(descA.exc_col_va);
+    device const uint8_t* exc_exp_a = reinterpret_cast<device const uint8_t*>(descA.exc_exp_va);
+    device const uint32_t* exc_off_b = reinterpret_cast<device const uint32_t*>(descB.exc_row_off_va);
+    device const uint16_t* exc_col_b = reinterpret_cast<device const uint16_t*>(descB.exc_col_va);
+    device const uint8_t* exc_exp_b = reinterpret_cast<device const uint8_t*>(descB.exc_exp_va);
+    device const uint32_t* base_trellis_a = reinterpret_cast<device const uint32_t*>(descA.trellis_va) + static_cast<uint64_t>(rtA) * n_kt * descA.words_per_tile;
+    device const uint32_t* base_trellis_b = reinterpret_cast<device const uint32_t*>(descB.trellis_va) + static_cast<uint64_t>(rtB) * n_kt * descB.words_per_tile;
 
-    const uint32_t xrow = (a.x_is_pid != 0u || a.x_src_div <= 1u) ? pid : (pid / a.x_src_div);
-    device const int8_t* xp0 = reinterpret_cast<device const int8_t*>(a.x_i8_va) + static_cast<uint64_t>(xrow) * K;
-    const float xs0 = reinterpret_cast<device const float*>(a.x_sc_va)[xrow];
+    const uint32_t xrow = (x_is_pid || x_src_div <= 1u) ? pid : (pid / x_src_div);
+    device const int8_t* xp0 = reinterpret_cast<device const int8_t*>(x_i8_va) + static_cast<uint64_t>(xrow) * K;
+    const float xs0 = reinterpret_cast<device const float*>(x_sc_va)[xrow];
     float fa0 = 0.0f, fa1 = 0.0f, fb0 = 0.0f, fb1 = 0.0f;
     uint32_t cur_bw = 0xFFFFFFFFu, bp0a = 0u, bp1a = 0u, bp0b = 0u, bp1b = 0u;
 
     for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
         uint32_t sh0a, sh1a, sh0b, sh1b;
-        if (is_csf) {
+        if (is_csf_a) {
             const uint32_t bw_idx = col32 >> 5;
             if (bw_idx != cur_bw) {
+                bp0a = bps_a[r0a_bp + bw_idx]; bp1a = bps_a[r1a_bp + bw_idx];
+                if (is_csf_b) { bp0b = bps_b[r0b_bp + bw_idx]; bp1b = bps_b[r1b_bp + bw_idx]; }
                 cur_bw = bw_idx;
-                bp0a = bps[r0a_bp + bw_idx]; bp1a = bps[r1a_bp + bw_idx];
-                bp0b = bps[r0b_bp + bw_idx]; bp1b = bps[r1b_bp + bw_idx];
             }
             const uint32_t bit = col32 & 31u;
             uint32_t e0a = b0_a + bm0_a + ((bp0a >> bit) & 1u), e1a = b1_a + bm1_a + ((bp1a >> bit) & 1u);
-            uint32_t e0b = b0_b + bm0_b + ((bp0b >> bit) & 1u), e1b = b1_b + bm1_b + ((bp1b >> bit) & 1u);
-            if (has_exc) {
-                if ((m0_a & 0x80u) != 0u) for (uint32_t i = exc_off[row0_a]; i < exc_off[row0_a + 1u]; ++i) if (exc_col[i] == col32) { e0a = exc_exp[i]; break; }
-                if ((m1_a & 0x80u) != 0u) for (uint32_t i = exc_off[row1_a]; i < exc_off[row1_a + 1u]; ++i) if (exc_col[i] == col32) { e1a = exc_exp[i]; break; }
-                if ((m0_b & 0x80u) != 0u) for (uint32_t i = exc_off[row0_b]; i < exc_off[row0_b + 1u]; ++i) if (exc_col[i] == col32) { e0b = exc_exp[i]; break; }
-                if ((m1_b & 0x80u) != 0u) for (uint32_t i = exc_off[row1_b]; i < exc_off[row1_b + 1u]; ++i) if (exc_col[i] == col32) { e1b = exc_exp[i]; break; }
+            if (has_exc_a) {
+                if ((m0_a & 0x80u) != 0u) for (uint32_t i = exc_off_a[row0_a]; i < exc_off_a[row0_a + 1u]; ++i) if (exc_col_a[i] == col32) { e0a = exc_exp_a[i]; break; }
+                if ((m1_a & 0x80u) != 0u) for (uint32_t i = exc_off_a[row1_a]; i < exc_off_a[row1_a + 1u]; ++i) if (exc_col_a[i] == col32) { e1a = exc_exp_a[i]; break; }
             }
             sh0a = (e0a >= b0_a) ? (e0a - b0_a) : 0u; sh1a = (e1a >= b1_a) ? (e1a - b1_a) : 0u;
+        } else {
+            sh0a = static_cast<uint32_t>(metas_a[static_cast<uint64_t>(row0_a) * n_k32 + col32]) - b0_a;
+            sh1a = static_cast<uint32_t>(metas_a[static_cast<uint64_t>(row1_a) * n_k32 + col32]) - b1_a;
+        }
+        if (is_csf_b) {
+            const uint32_t bw_idx = col32 >> 5;
+            if (!is_csf_a && bw_idx != cur_bw) { bp0b = bps_b[r0b_bp + bw_idx]; bp1b = bps_b[r1b_bp + bw_idx]; cur_bw = bw_idx; }
+            const uint32_t bit = col32 & 31u;
+            uint32_t e0b = b0_b + bm0_b + ((bp0b >> bit) & 1u), e1b = b1_b + bm1_b + ((bp1b >> bit) & 1u);
+            if (has_exc_b) {
+                if ((m0_b & 0x80u) != 0u) for (uint32_t i = exc_off_b[row0_b]; i < exc_off_b[row0_b + 1u]; ++i) if (exc_col_b[i] == col32) { e0b = exc_exp_b[i]; break; }
+                if ((m1_b & 0x80u) != 0u) for (uint32_t i = exc_off_b[row1_b]; i < exc_off_b[row1_b + 1u]; ++i) if (exc_col_b[i] == col32) { e1b = exc_exp_b[i]; break; }
+            }
             sh0b = (e0b >= b0_b) ? (e0b - b0_b) : 0u; sh1b = (e1b >= b1_b) ? (e1b - b1_b) : 0u;
         } else {
-            sh0a = static_cast<uint32_t>(metas[static_cast<uint64_t>(row0_a) * n_k32 + col32]) - b0_a;
-            sh1a = static_cast<uint32_t>(metas[static_cast<uint64_t>(row1_a) * n_k32 + col32]) - b1_a;
-            sh0b = static_cast<uint32_t>(metas[static_cast<uint64_t>(row0_b) * n_k32 + col32]) - b0_b;
-            sh1b = static_cast<uint32_t>(metas[static_cast<uint64_t>(row1_b) * n_k32 + col32]) - b1_b;
+            sh0b = static_cast<uint32_t>(metas_b[static_cast<uint64_t>(row0_b) * n_k32 + col32]) - b0_b;
+            sh1b = static_cast<uint32_t>(metas_b[static_cast<uint64_t>(row1_b) * n_k32 + col32]) - b1_b;
         }
         const uint32_t kt0 = col32 * 2u;
         const uint4 x4_0 = *reinterpret_cast<device const uint4*>(xp0 + kt0 * 16u);
@@ -2156,171 +2201,253 @@ static inline void tm_gemv_2rt_m1_k2_fdot(
         s_acc[wave][24u + n0] = fb1 * tm_rs_from_base(b1_b) * xs0;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        reinterpret_cast<device uint16_t*>(a.out_va)[static_cast<uint64_t>(pid) * a.out_stride + rt0 * 16u + tid] =
-            hix2_f2h_bits(s_acc[0][tid] + s_acc[1][tid] + s_acc[2][tid] + s_acc[3][tid]);
-    }
+    tm_store_pair_out(outA_va, outB_va, out_stride, pid, rtA, rtB, tid, s_acc);
 }
 
-static inline void tm_gemv_2rt_m1_k4_sim(
-    constant Hix2Ds41TrellisMoeBucketArgs& a,
-    Hix2Ds41TrellisDesc desc,
-    uint32_t rt0,
+static inline void tm_gemv_pair_k3_m1(
+    uint64_t x_i8_va,
+    uint64_t x_sc_va,
+    uint64_t lut_e2m1_va,
+    Hix2Ds41TrellisDesc descA,
+    uint32_t rtA,
+    uint64_t outA_va,
+    Hix2Ds41TrellisDesc descB,
+    uint32_t rtB,
+    uint64_t outB_va,
+    uint32_t out_stride,
+    uint32_t x_src_div,
+    bool x_is_pid,
     uint32_t pid,
     uint32_t tid,
     threadgroup float (*s_acc)[32]) {
-    const uint32_t wave = tid >> 5, lane = tid & 31u, K = desc.k_cols, n_kt = K >> 4, n_k32 = K >> 5;
+    const uint32_t wave = tid >> 5, lane = tid & 31u, K = descA.k_cols, n_kt = K >> 4, n_k32 = K >> 5;
     const uint32_t r = lane & 3u, n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
-    const uint32_t row0_a = rt0 * 16u + n0, row1_a = row0_a + 8u;
-    const uint32_t row0_b = (rt0 + 1u) * 16u + n0, row1_b = row0_b + 8u;
-    device const uint8_t* metas = reinterpret_cast<device const uint8_t*>(desc.scale_meta_va);
-    device const uint8_t* lut8 = reinterpret_cast<device const uint8_t*>(a.lut_e4m3_va);
-    device const uint32_t* base_trellis_a = reinterpret_cast<device const uint32_t*>(desc.trellis_va) + static_cast<uint64_t>(rt0) * n_kt * 32u;
-    device const uint32_t* base_trellis_b = base_trellis_a + static_cast<uint64_t>(n_kt) * 32u;
-    const uint32_t xrow = (a.x_is_pid != 0u || a.x_src_div <= 1u) ? pid : (pid / a.x_src_div);
-    device const int8_t* xp0 = reinterpret_cast<device const int8_t*>(a.x_i8_va) + static_cast<uint64_t>(xrow) * K;
-    const float xs0 = reinterpret_cast<device const float*>(a.x_sc_va)[xrow];
-    const ushort prev_lane = ushort((lane + 31u) & 31u);
+    const uint32_t row0_a = rtA * 16u + n0, row1_a = row0_a + 8u;
+    const uint32_t row0_b = rtB * 16u + n0, row1_b = row0_b + 8u;
+    const uint32_t ring_sz = 24u;
+    const uint32_t b1 = (8u * lane + 257u) * 3u, b0 = b1 - 16u, b2 = b1 + 21u;
+    const uint32_t i0 = b0 >> 5, i2 = (b2 - 1u) >> 5, span = i2 - i0;
+    const uint32_t ia = (i0 >= ring_sz) ? (i0 - ring_sz) : i0, ib = (i2 >= ring_sz) ? (i2 - ring_sz) : i2;
+    const uint32_t im_raw = i0 + 1u, im = (im_raw >= ring_sz) ? (im_raw - ring_sz) : im_raw, s2 = (i2 + 1u) * 32u - b2;
+    const uint32_t ia1 = 24u + ia, im1 = 24u + im, ib1 = 24u + ib;
+
+    device const int8_t* lut_i8 = tm_lut_e2m1_i8_ptr(lut_e2m1_va);
+    device const uint8_t* bases_a = reinterpret_cast<device const uint8_t*>(descA.scale_base_va);
+    device const uint8_t* metas_a = reinterpret_cast<device const uint8_t*>(descA.scale_meta_va);
+    device const uint32_t* bps_a = reinterpret_cast<device const uint32_t*>(descA.scale_bp_va);
+    device const uint8_t* bases_b = reinterpret_cast<device const uint8_t*>(descB.scale_base_va);
+    device const uint8_t* metas_b = reinterpret_cast<device const uint8_t*>(descB.scale_meta_va);
+    device const uint32_t* bps_b = reinterpret_cast<device const uint32_t*>(descB.scale_bp_va);
+    const bool is_csf_a = (descA.flags & HIX2_TRELLIS_FLAG_CSF) != 0u;
+    const bool is_csf_b = (descB.flags & HIX2_TRELLIS_FLAG_CSF) != 0u;
+    const uint32_t b0_a = is_csf_a ? static_cast<uint32_t>(bases_a[row0_a]) : 0u, b1_a = is_csf_a ? static_cast<uint32_t>(bases_a[row1_a]) : 0u;
+    const uint32_t b0_b = is_csf_b ? static_cast<uint32_t>(bases_b[row0_b]) : 0u, b1_b = is_csf_b ? static_cast<uint32_t>(bases_b[row1_b]) : 0u;
+    const uint32_t m0_a = (is_csf_a && metas_a != nullptr) ? static_cast<uint32_t>(metas_a[row0_a]) : 0u, m1_a = (is_csf_a && metas_a != nullptr) ? static_cast<uint32_t>(metas_a[row1_a]) : 0u;
+    const uint32_t m0_b = (is_csf_b && metas_b != nullptr) ? static_cast<uint32_t>(metas_b[row0_b]) : 0u, m1_b = (is_csf_b && metas_b != nullptr) ? static_cast<uint32_t>(metas_b[row1_b]) : 0u;
+    const uint32_t bm0_a = m0_a & 3u, bm1_a = m1_a & 3u, bm0_b = m0_b & 3u, bm1_b = m1_b & 3u;
+    const bool has_exc_a = is_csf_a && (((m0_a | m1_a) & 0x80u) != 0u) && (descA.exc_row_off_va != 0ull);
+    const bool has_exc_b = is_csf_b && (((m0_b | m1_b) & 0x80u) != 0u) && (descB.exc_row_off_va != 0ull);
+    const uint64_t r0a_bp = static_cast<uint64_t>(row0_a) * descA.bp_words, r1a_bp = static_cast<uint64_t>(row1_a) * descA.bp_words;
+    const uint64_t r0b_bp = static_cast<uint64_t>(row0_b) * descB.bp_words, r1b_bp = static_cast<uint64_t>(row1_b) * descB.bp_words;
+    device const uint32_t* exc_off_a = reinterpret_cast<device const uint32_t*>(descA.exc_row_off_va);
+    device const uint16_t* exc_col_a = reinterpret_cast<device const uint16_t*>(descA.exc_col_va);
+    device const uint8_t* exc_exp_a = reinterpret_cast<device const uint8_t*>(descA.exc_exp_va);
+    device const uint32_t* exc_off_b = reinterpret_cast<device const uint32_t*>(descB.exc_row_off_va);
+    device const uint16_t* exc_col_b = reinterpret_cast<device const uint16_t*>(descB.exc_col_va);
+    device const uint8_t* exc_exp_b = reinterpret_cast<device const uint8_t*>(descB.exc_exp_va);
+    device const uint32_t* base_trellis_a = reinterpret_cast<device const uint32_t*>(descA.trellis_va) + static_cast<uint64_t>(rtA) * n_kt * descA.words_per_tile;
+    device const uint32_t* base_trellis_b = reinterpret_cast<device const uint32_t*>(descB.trellis_va) + static_cast<uint64_t>(rtB) * n_kt * descB.words_per_tile;
+
+    const uint32_t xrow = (x_is_pid || x_src_div <= 1u) ? pid : (pid / x_src_div);
+    device const int8_t* xp0 = reinterpret_cast<device const int8_t*>(x_i8_va) + static_cast<uint64_t>(xrow) * K;
+    const float xs0 = reinterpret_cast<device const float*>(x_sc_va)[xrow];
     float fa0 = 0.0f, fa1 = 0.0f, fb0 = 0.0f, fb1 = 0.0f;
+    uint32_t cur_bw = 0xFFFFFFFFu, bp0a = 0u, bp1a = 0u, bp0b = 0u, bp1b = 0u;
 
     for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
-        const float sc0a = tm_ue8m0_to_f32(metas[static_cast<uint64_t>(row0_a) * n_k32 + col32]);
-        const float sc1a = tm_ue8m0_to_f32(metas[static_cast<uint64_t>(row1_a) * n_k32 + col32]);
-        const float sc0b = tm_ue8m0_to_f32(metas[static_cast<uint64_t>(row0_b) * n_k32 + col32]);
-        const float sc1b = tm_ue8m0_to_f32(metas[static_cast<uint64_t>(row1_b) * n_k32 + col32]);
+        uint32_t sh0a, sh1a, sh0b, sh1b;
+        if (is_csf_a) {
+            const uint32_t bw_idx = col32 >> 5;
+            if (bw_idx != cur_bw) {
+                bp0a = bps_a[r0a_bp + bw_idx]; bp1a = bps_a[r1a_bp + bw_idx];
+                if (is_csf_b) { bp0b = bps_b[r0b_bp + bw_idx]; bp1b = bps_b[r1b_bp + bw_idx]; }
+                cur_bw = bw_idx;
+            }
+            const uint32_t bit = col32 & 31u;
+            uint32_t e0a = b0_a + bm0_a + ((bp0a >> bit) & 1u), e1a = b1_a + bm1_a + ((bp1a >> bit) & 1u);
+            if (has_exc_a) {
+                if ((m0_a & 0x80u) != 0u) for (uint32_t i = exc_off_a[row0_a]; i < exc_off_a[row0_a + 1u]; ++i) if (exc_col_a[i] == col32) { e0a = exc_exp_a[i]; break; }
+                if ((m1_a & 0x80u) != 0u) for (uint32_t i = exc_off_a[row1_a]; i < exc_off_a[row1_a + 1u]; ++i) if (exc_col_a[i] == col32) { e1a = exc_exp_a[i]; break; }
+            }
+            sh0a = (e0a >= b0_a) ? (e0a - b0_a) : 0u; sh1a = (e1a >= b1_a) ? (e1a - b1_a) : 0u;
+        } else {
+            sh0a = static_cast<uint32_t>(metas_a[static_cast<uint64_t>(row0_a) * n_k32 + col32]) - b0_a;
+            sh1a = static_cast<uint32_t>(metas_a[static_cast<uint64_t>(row1_a) * n_k32 + col32]) - b1_a;
+        }
+        if (is_csf_b) {
+            const uint32_t bw_idx = col32 >> 5;
+            if (!is_csf_a && bw_idx != cur_bw) { bp0b = bps_b[r0b_bp + bw_idx]; bp1b = bps_b[r1b_bp + bw_idx]; cur_bw = bw_idx; }
+            const uint32_t bit = col32 & 31u;
+            uint32_t e0b = b0_b + bm0_b + ((bp0b >> bit) & 1u), e1b = b1_b + bm1_b + ((bp1b >> bit) & 1u);
+            if (has_exc_b) {
+                if ((m0_b & 0x80u) != 0u) for (uint32_t i = exc_off_b[row0_b]; i < exc_off_b[row0_b + 1u]; ++i) if (exc_col_b[i] == col32) { e0b = exc_exp_b[i]; break; }
+                if ((m1_b & 0x80u) != 0u) for (uint32_t i = exc_off_b[row1_b]; i < exc_off_b[row1_b + 1u]; ++i) if (exc_col_b[i] == col32) { e1b = exc_exp_b[i]; break; }
+            }
+            sh0b = (e0b >= b0_b) ? (e0b - b0_b) : 0u; sh1b = (e1b >= b1_b) ? (e1b - b1_b) : 0u;
+        } else {
+            sh0b = static_cast<uint32_t>(metas_b[static_cast<uint64_t>(row0_b) * n_k32 + col32]) - b0_b;
+            sh1b = static_cast<uint32_t>(metas_b[static_cast<uint64_t>(row1_b) * n_k32 + col32]) - b1_b;
+        }
+        const bool fast_a = (sh0a <= 3u && sh1a <= 3u), fast_b = (sh0b <= 3u && sh1b <= 3u);
+        const float f0a = fast_a ? float(1u << sh0a) : 1.0f, f1a = fast_a ? float(1u << sh1a) : 1.0f;
+        const float f0b = fast_b ? float(1u << sh0b) : 1.0f, f1b = fast_b ? float(1u << sh1b) : 1.0f;
         const uint32_t kt0 = col32 * 2u;
         const uint4 x4_0 = *reinterpret_cast<device const uint4*>(xp0 + kt0 * 16u);
         const uint4 x4_1 = *reinterpret_cast<device const uint4*>(xp0 + (kt0 + 1u) * 16u);
+        device const uint32_t* pA = base_trellis_a + static_cast<uint64_t>(kt0) * descA.words_per_tile;
+        device const uint32_t* pB = base_trellis_b + static_cast<uint64_t>(kt0) * descB.words_per_tile;
+        const uint32_t twA0 = pA[lane], twA1 = (lane < 16u) ? pA[32u + lane] : 0u;
+        const uint32_t twB0 = pB[lane], twB1 = (lane < 16u) ? pB[32u + lane] : 0u;
         const uint32_t xp_lo0 = ((r & 2u) == 0u) ? x4_0.x : x4_0.y, xp_hi0 = ((r & 2u) == 0u) ? x4_0.z : x4_0.w;
         const uint32_t xpack_s0 = ((r & 1u) == 0u) ? ((xp_lo0 & 0xFFFFu) | ((xp_hi0 & 0xFFFFu) << 16)) : ((xp_lo0 >> 16) | (xp_hi0 & 0xFFFF0000u));
         const uint32_t xp_lo1 = ((r & 2u) == 0u) ? x4_1.x : x4_1.y, xp_hi1 = ((r & 2u) == 0u) ? x4_1.z : x4_1.w;
         const uint32_t xpack_s1 = ((r & 1u) == 0u) ? ((xp_lo1 & 0xFFFFu) | ((xp_hi1 & 0xFFFFu) << 16)) : ((xp_lo1 >> 16) | (xp_hi1 & 0xFFFF0000u));
         const float4 xf0 = float4(as_type<char4>(xpack_s0)), xf1 = float4(as_type<char4>(xpack_s1));
 
-        device const uint32_t* pA = base_trellis_a + static_cast<uint64_t>(kt0) * 32u;
-        device const uint32_t* pB = base_trellis_b + static_cast<uint64_t>(kt0) * 32u;
-        const uint32_t twA0 = pA[lane], twA1 = pA[32u + lane];
-        const uint32_t twB0 = pB[lane], twB1 = pB[32u + lane];
-        const uint32_t pA0 = simd_shuffle(twA0, prev_lane), pA1 = simd_shuffle(twA1, prev_lane);
-        const uint64_t uA0 = (static_cast<uint64_t>(pA0) << 32) | static_cast<uint64_t>(twA0);
-        const uint64_t uA1 = (static_cast<uint64_t>(pA1) << 32) | static_cast<uint64_t>(twA1);
-        const float4 wa0 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 16) & 0xFFFFu));
-        const float4 wa1 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 16) & 0xFFFFu));
-        const float4 wa2 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0) & 0xFFFFu));
-        const float4 wa3 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1) & 0xFFFFu));
+        uint32_t wins[8];
+        tm_ring3_extract_words_32(simd_shuffle(twA0, ushort(ia)), simd_shuffle(twA0, ushort(im)), simd_shuffle(twA0, ushort(ib)), span, s2, 3u, wins);
+        const float4 wa0 = tm_lut_i8_f4_wins(lut_i8, wins, 0u, sh0a, fast_a);
+        const float4 wa2 = tm_lut_i8_f4_wins(lut_i8, wins, 4u, sh1a, fast_a);
+        tm_ring3_extract_words_32(
+            (ia1 < 32u) ? simd_shuffle(twA0, ushort(ia1 & 31u)) : simd_shuffle(twA1, ushort(ia1 & 15u)),
+            (im1 < 32u) ? simd_shuffle(twA0, ushort(im1 & 31u)) : simd_shuffle(twA1, ushort(im1 & 15u)),
+            (ib1 < 32u) ? simd_shuffle(twA0, ushort(ib1 & 31u)) : simd_shuffle(twA1, ushort(ib1 & 15u)), span, s2, 3u, wins);
+        const float4 wa1 = tm_lut_i8_f4_wins(lut_i8, wins, 0u, sh0a, fast_a);
+        const float4 wa3 = tm_lut_i8_f4_wins(lut_i8, wins, 4u, sh1a, fast_a);
         const float4 sa0 = fma(wa0, xf0, wa1 * xf1), sa1 = fma(wa2, xf0, wa3 * xf1);
-        fa0 = fma((sa0.x + sa0.y) + (sa0.z + sa0.w), sc0a, fa0);
-        fa1 = fma((sa1.x + sa1.y) + (sa1.z + sa1.w), sc1a, fa1);
+        fa0 = fma((sa0.x + sa0.y) + (sa0.z + sa0.w), f0a, fa0);
+        fa1 = fma((sa1.x + sa1.y) + (sa1.z + sa1.w), f1a, fa1);
 
-        const uint32_t pB0 = simd_shuffle(twB0, prev_lane), pB1 = simd_shuffle(twB1, prev_lane);
-        const uint64_t uB0 = (static_cast<uint64_t>(pB0) << 32) | static_cast<uint64_t>(twB0);
-        const uint64_t uB1 = (static_cast<uint64_t>(pB1) << 32) | static_cast<uint64_t>(twB1);
-        const float4 wb0 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 16) & 0xFFFFu));
-        const float4 wb1 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 16) & 0xFFFFu));
-        const float4 wb2 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0) & 0xFFFFu));
-        const float4 wb3 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1) & 0xFFFFu));
+        tm_ring3_extract_words_32(simd_shuffle(twB0, ushort(ia)), simd_shuffle(twB0, ushort(im)), simd_shuffle(twB0, ushort(ib)), span, s2, 3u, wins);
+        const float4 wb0 = tm_lut_i8_f4_wins(lut_i8, wins, 0u, sh0b, fast_b);
+        const float4 wb2 = tm_lut_i8_f4_wins(lut_i8, wins, 4u, sh1b, fast_b);
+        tm_ring3_extract_words_32(
+            (ia1 < 32u) ? simd_shuffle(twB0, ushort(ia1 & 31u)) : simd_shuffle(twB1, ushort(ia1 & 15u)),
+            (im1 < 32u) ? simd_shuffle(twB0, ushort(im1 & 31u)) : simd_shuffle(twB1, ushort(im1 & 15u)),
+            (ib1 < 32u) ? simd_shuffle(twB0, ushort(ib1 & 31u)) : simd_shuffle(twB1, ushort(ib1 & 15u)), span, s2, 3u, wins);
+        const float4 wb1 = tm_lut_i8_f4_wins(lut_i8, wins, 0u, sh0b, fast_b);
+        const float4 wb3 = tm_lut_i8_f4_wins(lut_i8, wins, 4u, sh1b, fast_b);
         const float4 sb0 = fma(wb0, xf0, wb1 * xf1), sb1 = fma(wb2, xf0, wb3 * xf1);
-        fb0 = fma((sb0.x + sb0.y) + (sb0.z + sb0.w), sc0b, fb0);
-        fb1 = fma((sb1.x + sb1.y) + (sb1.z + sb1.w), sc1b, fb1);
+        fb0 = fma((sb0.x + sb0.y) + (sb0.z + sb0.w), f0b, fb0);
+        fb1 = fma((sb1.x + sb1.y) + (sb1.z + sb1.w), f1b, fb1);
     }
     fa0 += simd_shuffle_xor(fa0, ushort(1)); fa0 += simd_shuffle_xor(fa0, ushort(2));
     fa1 += simd_shuffle_xor(fa1, ushort(1)); fa1 += simd_shuffle_xor(fa1, ushort(2));
     fb0 += simd_shuffle_xor(fb0, ushort(1)); fb0 += simd_shuffle_xor(fb0, ushort(2));
     fb1 += simd_shuffle_xor(fb1, ushort(1)); fb1 += simd_shuffle_xor(fb1, ushort(2));
     if (r == 0u) {
-        s_acc[wave][n0]       = fa0 * xs0;
-        s_acc[wave][n0 + 8u]  = fa1 * xs0;
-        s_acc[wave][16u + n0] = fb0 * xs0;
-        s_acc[wave][24u + n0] = fb1 * xs0;
+        s_acc[wave][n0]       = fa0 * tm_rs_from_base(b0_a) * xs0;
+        s_acc[wave][n0 + 8u]  = fa1 * tm_rs_from_base(b1_a) * xs0;
+        s_acc[wave][16u + n0] = fb0 * tm_rs_from_base(b0_b) * xs0;
+        s_acc[wave][24u + n0] = fb1 * tm_rs_from_base(b1_b) * xs0;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
-        reinterpret_cast<device uint16_t*>(a.out_va)[static_cast<uint64_t>(pid) * a.out_stride + rt0 * 16u + tid] =
-            hix2_f2h_bits(s_acc[0][tid] + s_acc[1][tid] + s_acc[2][tid] + s_acc[3][tid]);
-    }
+    tm_store_pair_out(outA_va, outB_va, out_stride, pid, rtA, rtB, tid, s_acc);
 }
 
-// 4-wave split-K 2RT GEMV using FP32 float4 dots across K2, K3, and K4 with cnt <= 4 weight reuse.
-// Grid: (ceil(n_rt/2), max_active_u, 1), Block: (128, 1, 1)
-kernel void hix2_ds41_trellismx_gemv_2rt_m4(
-    constant Hix2Ds41TrellisMoeBucketArgs& a [[buffer(0)]],
-    uint3 gid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) {
-    threadgroup float s_acc[4][32];
-    const uint32_t rt0 = gid.x * 2u;
-    const uint32_t u = gid.y;
-    if (u >= a.max_active_u) return;
-    device const uint32_t* act_offs = reinterpret_cast<device const uint32_t*>(a.active_offs_va);
-    const uint32_t start = act_offs[u * 2u + 0u];
-    const uint32_t cnt = act_offs[u * 2u + 1u];
-    if (cnt == 0u) return;
-    const uint32_t eid = reinterpret_cast<device const uint32_t*>(a.active_eids_va)[u] % a.expert_mod;
-    const Hix2Ds41TrellisDesc desc = reinterpret_cast<device const Hix2Ds41TrellisDesc*>(a.descs_va)[eid];
-    const uint32_t n_rt = desc.r_total >> 4;
-    if (rt0 >= n_rt) return;
+static inline void tm_gemv_pair_k4(
+    uint64_t x_i8_va,
+    uint64_t x_sc_va,
+    uint64_t lut_e4m3_va,
+    Hix2Ds41TrellisDesc descA,
+    uint32_t rtA,
+    uint64_t outA_va,
+    Hix2Ds41TrellisDesc descB,
+    uint32_t rtB,
+    uint64_t outB_va,
+    uint32_t out_stride,
+    uint32_t x_src_div,
+    bool x_is_pid,
+    uint32_t start,
+    uint32_t cnt,
+    device const uint32_t* sorted_pairs,
+    uint32_t tid,
+    threadgroup float (*s_acc)[32]) {
+    const uint32_t wave = tid >> 5, lane = tid & 31u, K = descA.k_cols, n_kt = K >> 4, n_k32 = K >> 5;
+    const uint32_t r = lane & 3u, n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    const uint32_t row0_a = rtA * 16u + n0, row1_a = row0_a + 8u;
+    const uint32_t row0_b = rtB * 16u + n0, row1_b = row0_b + 8u;
+    device const uint8_t* metas_a = reinterpret_cast<device const uint8_t*>(descA.scale_meta_va);
+    device const uint8_t* metas_b = reinterpret_cast<device const uint8_t*>(descB.scale_meta_va);
+    device const uint8_t* lut8 = reinterpret_cast<device const uint8_t*>(lut_e4m3_va);
+    device const uint32_t* base_trellis_a = reinterpret_cast<device const uint32_t*>(descA.trellis_va) + static_cast<uint64_t>(rtA) * n_kt * 32u;
+    device const uint32_t* base_trellis_b = reinterpret_cast<device const uint32_t*>(descB.trellis_va) + static_cast<uint64_t>(rtB) * n_kt * 32u;
+    device const int8_t* x_i8 = reinterpret_cast<device const int8_t*>(x_i8_va);
+    device const float* x_sc = reinterpret_cast<device const float*>(x_sc_va);
+    const ushort prev_lane = ushort((lane + 31u) & 31u);
 
-    device const uint32_t* sorted_pairs = reinterpret_cast<device const uint32_t*>(a.sorted_pairs_va);
-    if (rt0 + 1u >= n_rt) {
-        for (uint32_t mi = 0u; mi < cnt; ++mi) {
-            tm_gemv_m1_2rt_step(a, desc, rt0, n_rt, sorted_pairs[start + mi], lid.x, s_acc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (cnt == 1u) {
+        const uint32_t pid = sorted_pairs[start];
+        const uint32_t xrow = (x_is_pid || x_src_div <= 1u) ? pid : (pid / x_src_div);
+        device const int8_t* xp = x_i8 + static_cast<uint64_t>(xrow) * K;
+        const float xs = x_sc[xrow];
+        float fa0 = 0.0f, fa1 = 0.0f, fb0 = 0.0f, fb1 = 0.0f;
+        for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
+            const float sc0a = tm_ue8m0_to_f32(metas_a[static_cast<uint64_t>(row0_a) * n_k32 + col32]);
+            const float sc1a = tm_ue8m0_to_f32(metas_a[static_cast<uint64_t>(row1_a) * n_k32 + col32]);
+            const float sc0b = tm_ue8m0_to_f32(metas_b[static_cast<uint64_t>(row0_b) * n_k32 + col32]);
+            const float sc1b = tm_ue8m0_to_f32(metas_b[static_cast<uint64_t>(row1_b) * n_k32 + col32]);
+            const uint32_t kt0 = col32 * 2u;
+            device const uint32_t* pA = base_trellis_a + static_cast<uint64_t>(kt0) * 32u;
+            device const uint32_t* pB = base_trellis_b + static_cast<uint64_t>(kt0) * 32u;
+            const uint32_t twA0 = pA[lane], twA1 = pA[32u + lane];
+            const uint32_t twB0 = pB[lane], twB1 = pB[32u + lane];
+            const uint4 x4_0 = *reinterpret_cast<device const uint4*>(xp + kt0 * 16u);
+            const uint4 x4_1 = *reinterpret_cast<device const uint4*>(xp + (kt0 + 1u) * 16u);
+            const uint32_t xp_lo0 = ((r & 2u) == 0u) ? x4_0.x : x4_0.y, xp_hi0 = ((r & 2u) == 0u) ? x4_0.z : x4_0.w;
+            const uint32_t xpack_s0 = ((r & 1u) == 0u) ? ((xp_lo0 & 0xFFFFu) | ((xp_hi0 & 0xFFFFu) << 16)) : ((xp_lo0 >> 16) | (xp_hi0 & 0xFFFF0000u));
+            const uint32_t xp_lo1 = ((r & 2u) == 0u) ? x4_1.x : x4_1.y, xp_hi1 = ((r & 2u) == 0u) ? x4_1.z : x4_1.w;
+            const uint32_t xpack_s1 = ((r & 1u) == 0u) ? ((xp_lo1 & 0xFFFFu) | ((xp_hi1 & 0xFFFFu) << 16)) : ((xp_lo1 >> 16) | (xp_hi1 & 0xFFFF0000u));
+            const float4 xf0 = float4(as_type<char4>(xpack_s0)), xf1 = float4(as_type<char4>(xpack_s1));
+            {
+                const uint32_t pA0 = simd_shuffle(twA0, prev_lane), pA1 = simd_shuffle(twA1, prev_lane);
+                const uint64_t uA0 = (static_cast<uint64_t>(pA0) << 32) | static_cast<uint64_t>(twA0);
+                const uint64_t uA1 = (static_cast<uint64_t>(pA1) << 32) | static_cast<uint64_t>(twA1);
+                const float4 wa0 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 16) & 0xFFFFu));
+                const float4 wa1 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 16) & 0xFFFFu));
+                const float4 wa2 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0) & 0xFFFFu));
+                const float4 wa3 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1) & 0xFFFFu));
+                const float4 sa0 = fma(wa0, xf0, wa1 * xf1), sa1 = fma(wa2, xf0, wa3 * xf1);
+                fa0 = fma((sa0.x + sa0.y) + (sa0.z + sa0.w), sc0a, fa0);
+                fa1 = fma((sa1.x + sa1.y) + (sa1.z + sa1.w), sc1a, fa1);
+            }
+            {
+                const uint32_t pB0 = simd_shuffle(twB0, prev_lane), pB1 = simd_shuffle(twB1, prev_lane);
+                const uint64_t uB0 = (static_cast<uint64_t>(pB0) << 32) | static_cast<uint64_t>(twB0);
+                const uint64_t uB1 = (static_cast<uint64_t>(pB1) << 32) | static_cast<uint64_t>(twB1);
+                const float4 wb0 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 16) & 0xFFFFu));
+                const float4 wb1 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 16) & 0xFFFFu));
+                const float4 wb2 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0) & 0xFFFFu));
+                const float4 wb3 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1) & 0xFFFFu));
+                const float4 sb0 = fma(wb0, xf0, wb1 * xf1), sb1 = fma(wb2, xf0, wb3 * xf1);
+                fb0 = fma((sb0.x + sb0.y) + (sb0.z + sb0.w), sc0b, fb0);
+                fb1 = fma((sb1.x + sb1.y) + (sb1.z + sb1.w), sc1b, fb1);
+            }
         }
-        return;
-    }
-
-    if (desc.rate == HIX2_TRELLIS_RATE_K4) {
-        for (uint32_t mi = 0u; mi < cnt; ++mi) {
-            tm_gemv_2rt_m1_k4_sim(a, desc, rt0, sorted_pairs[start + mi], lid.x, s_acc);
-            if (mi + 1u < cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+        fa0 += simd_shuffle_xor(fa0, ushort(1)); fa0 += simd_shuffle_xor(fa0, ushort(2));
+        fa1 += simd_shuffle_xor(fa1, ushort(1)); fa1 += simd_shuffle_xor(fa1, ushort(2));
+        fb0 += simd_shuffle_xor(fb0, ushort(1)); fb0 += simd_shuffle_xor(fb0, ushort(2));
+        fb1 += simd_shuffle_xor(fb1, ushort(1)); fb1 += simd_shuffle_xor(fb1, ushort(2));
+        if (r == 0u) {
+            s_acc[wave][n0]       = fa0 * xs;
+            s_acc[wave][n0 + 8u]  = fa1 * xs;
+            s_acc[wave][16u + n0] = fb0 * xs;
+            s_acc[wave][24u + n0] = fb1 * xs;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tm_store_pair_out(outA_va, outB_va, out_stride, pid, rtA, rtB, tid, s_acc);
         return;
     }
-
-    if (cnt == 1u && desc.bits == 2u) {
-        tm_gemv_2rt_m1_k2_fdot(a, desc, rt0, sorted_pairs[start], lid.x, s_acc);
-        return;
-    }
-
-    const uint32_t tid = lid.x;
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t K = desc.k_cols;
-    const uint32_t n_kt = K >> 4;
-    const uint32_t n_k32 = K >> 5;
-    const uint32_t r = lane & 3u;
-    const uint32_t n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
-    const uint32_t row0_a = rt0 * 16u + n0, row1_a = row0_a + 8u;
-    const uint32_t row0_b = (rt0 + 1u) * 16u + n0, row1_b = row0_b + 8u;
-    device const uint32_t* base_trellis_a = reinterpret_cast<device const uint32_t*>(desc.trellis_va) + static_cast<uint64_t>(rt0) * n_kt * desc.words_per_tile;
-    device const uint32_t* base_trellis_b = base_trellis_a + static_cast<uint64_t>(n_kt) * desc.words_per_tile;
-    device const int8_t* x_i8 = reinterpret_cast<device const int8_t*>(a.x_i8_va);
-    device const float* x_sc = reinterpret_cast<device const float*>(a.x_sc_va);
-    device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va);
-    device const uint8_t* metas = reinterpret_cast<device const uint8_t*>(desc.scale_meta_va);
-
-    const uint32_t ib2 = (lane >> 1) & 15u, ia2 = (ib2 + 15u) & 15u, odd = lane & 1u;
-    const uint32_t bits = desc.bits;
-    const uint32_t ring_sz = 8u * bits;
-    const uint32_t b1 = (8u * lane + 257u) * bits, b0 = b1 - 16u, b2 = b1 + 7u * bits;
-    const uint32_t i0 = b0 >> 5, i2 = (b2 - 1u) >> 5, span = i2 - i0;
-    const uint32_t ia = (i0 >= ring_sz) ? (i0 - ring_sz) : i0, ib = (i2 >= ring_sz) ? (i2 - ring_sz) : i2;
-    const uint32_t im_raw = i0 + 1u, im = (im_raw >= ring_sz) ? (im_raw - ring_sz) : im_raw, s2 = (i2 + 1u) * 32u - b2;
-
-    device const int8_t* lut_i8 = tm_lut_e2m1_i8_ptr(a.lut_e2m1_va);
-    device const uint8_t* bases = reinterpret_cast<device const uint8_t*>(desc.scale_base_va);
-    device const uint32_t* bps = reinterpret_cast<device const uint32_t*>(desc.scale_bp_va);
-    const bool is_csf = (desc.flags & HIX2_TRELLIS_FLAG_CSF) != 0u;
-    const uint32_t b0_a = is_csf ? static_cast<uint32_t>(bases[row0_a]) : 0u, b1_a = is_csf ? static_cast<uint32_t>(bases[row1_a]) : 0u;
-    const uint32_t b0_b = is_csf ? static_cast<uint32_t>(bases[row0_b]) : 0u, b1_b = is_csf ? static_cast<uint32_t>(bases[row1_b]) : 0u;
-    const uint32_t m0_a = (is_csf && metas != nullptr) ? static_cast<uint32_t>(metas[row0_a]) : 0u, m1_a = (is_csf && metas != nullptr) ? static_cast<uint32_t>(metas[row1_a]) : 0u;
-    const uint32_t m0_b = (is_csf && metas != nullptr) ? static_cast<uint32_t>(metas[row0_b]) : 0u, m1_b = (is_csf && metas != nullptr) ? static_cast<uint32_t>(metas[row1_b]) : 0u;
-    const uint32_t bm0_a = m0_a & 3u, bm1_a = m1_a & 3u, bm0_b = m0_b & 3u, bm1_b = m1_b & 3u;
-    const bool has_exc = is_csf && (((m0_a | m1_a | m0_b | m1_b) & 0x80u) != 0u) && (desc.exc_row_off_va != 0ull);
-    const uint64_t r0a_bp = static_cast<uint64_t>(row0_a) * desc.bp_words, r1a_bp = static_cast<uint64_t>(row1_a) * desc.bp_words;
-    const uint64_t r0b_bp = static_cast<uint64_t>(row0_b) * desc.bp_words, r1b_bp = static_cast<uint64_t>(row1_b) * desc.bp_words;
-    device const uint32_t* exc_off = reinterpret_cast<device const uint32_t*>(desc.exc_row_off_va);
-    device const uint16_t* exc_col = reinterpret_cast<device const uint16_t*>(desc.exc_col_va);
-    device const uint8_t* exc_exp = reinterpret_cast<device const uint8_t*>(desc.exc_exp_va);
 
     for (uint32_t base_m = 0u; base_m < cnt; base_m += 4u) {
         const uint32_t c_n = min(4u, cnt - base_m);
@@ -2330,43 +2457,216 @@ kernel void hix2_ds41_trellismx_gemv_2rt_m4(
         float fb0[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, fb1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         for (uint32_t mi = 0u; mi < c_n; ++mi) {
             const uint32_t pid = sorted_pairs[start + base_m + mi];
-            const uint32_t xrow = (a.x_is_pid != 0u || a.x_src_div <= 1u) ? pid : (pid / a.x_src_div);
+            const uint32_t xrow = (x_is_pid || x_src_div <= 1u) ? pid : (pid / x_src_div);
+            pids[mi] = pid; xoffs[mi] = static_cast<uint64_t>(xrow) * K; xscs[mi] = x_sc[xrow];
+        }
+        for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
+            const uint32_t kt0 = col32 * 2u;
+            {
+                const float sc0a = tm_ue8m0_to_f32(metas_a[static_cast<uint64_t>(row0_a) * n_k32 + col32]);
+                const float sc1a = tm_ue8m0_to_f32(metas_a[static_cast<uint64_t>(row1_a) * n_k32 + col32]);
+                device const uint32_t* pA = base_trellis_a + static_cast<uint64_t>(kt0) * 32u;
+                const uint32_t twA0 = pA[lane], twA1 = pA[32u + lane];
+                const uint32_t pA0 = simd_shuffle(twA0, prev_lane), pA1 = simd_shuffle(twA1, prev_lane);
+                const uint64_t uA0 = (static_cast<uint64_t>(pA0) << 32) | static_cast<uint64_t>(twA0);
+                const uint64_t uA1 = (static_cast<uint64_t>(pA1) << 32) | static_cast<uint64_t>(twA1);
+                const float4 wa0 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 16) & 0xFFFFu));
+                const float4 wa1 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 16) & 0xFFFFu));
+                const float4 wa2 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0) & 0xFFFFu));
+                const float4 wa3 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1) & 0xFFFFu));
+                for (uint32_t mi = 0u; mi < c_n; ++mi) {
+                    device const int8_t* xp = x_i8 + xoffs[mi];
+                    const uint4 x4_0 = *reinterpret_cast<device const uint4*>(xp + kt0 * 16u);
+                    const uint4 x4_1 = *reinterpret_cast<device const uint4*>(xp + (kt0 + 1u) * 16u);
+                    const uint32_t xp_lo0 = ((r & 2u) == 0u) ? x4_0.x : x4_0.y, xp_hi0 = ((r & 2u) == 0u) ? x4_0.z : x4_0.w;
+                    const uint32_t xpack_s0 = ((r & 1u) == 0u) ? ((xp_lo0 & 0xFFFFu) | ((xp_hi0 & 0xFFFFu) << 16)) : ((xp_lo0 >> 16) | (xp_hi0 & 0xFFFF0000u));
+                    const uint32_t xp_lo1 = ((r & 2u) == 0u) ? x4_1.x : x4_1.y, xp_hi1 = ((r & 2u) == 0u) ? x4_1.z : x4_1.w;
+                    const uint32_t xpack_s1 = ((r & 1u) == 0u) ? ((xp_lo1 & 0xFFFFu) | ((xp_hi1 & 0xFFFFu) << 16)) : ((xp_lo1 >> 16) | (xp_hi1 & 0xFFFF0000u));
+                    const float4 xf0 = float4(as_type<char4>(xpack_s0)), xf1 = float4(as_type<char4>(xpack_s1));
+                    const float4 sa0 = fma(wa0, xf0, wa1 * xf1), sa1 = fma(wa2, xf0, wa3 * xf1);
+                    fa0[mi] = fma((sa0.x + sa0.y) + (sa0.z + sa0.w), sc0a, fa0[mi]);
+                    fa1[mi] = fma((sa1.x + sa1.y) + (sa1.z + sa1.w), sc1a, fa1[mi]);
+                }
+            }
+            {
+                const float sc0b = tm_ue8m0_to_f32(metas_b[static_cast<uint64_t>(row0_b) * n_k32 + col32]);
+                const float sc1b = tm_ue8m0_to_f32(metas_b[static_cast<uint64_t>(row1_b) * n_k32 + col32]);
+                device const uint32_t* pB = base_trellis_b + static_cast<uint64_t>(kt0) * 32u;
+                const uint32_t twB0 = pB[lane], twB1 = pB[32u + lane];
+                const uint32_t pB0 = simd_shuffle(twB0, prev_lane), pB1 = simd_shuffle(twB1, prev_lane);
+                const uint64_t uB0 = (static_cast<uint64_t>(pB0) << 32) | static_cast<uint64_t>(twB0);
+                const uint64_t uB1 = (static_cast<uint64_t>(pB1) << 32) | static_cast<uint64_t>(twB1);
+                const float4 wb0 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 16) & 0xFFFFu));
+                const float4 wb1 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 16) & 0xFFFFu));
+                const float4 wb2 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0) & 0xFFFFu));
+                const float4 wb3 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1) & 0xFFFFu));
+                for (uint32_t mi = 0u; mi < c_n; ++mi) {
+                    device const int8_t* xp = x_i8 + xoffs[mi];
+                    const uint4 x4_0 = *reinterpret_cast<device const uint4*>(xp + kt0 * 16u);
+                    const uint4 x4_1 = *reinterpret_cast<device const uint4*>(xp + (kt0 + 1u) * 16u);
+                    const uint32_t xp_lo0 = ((r & 2u) == 0u) ? x4_0.x : x4_0.y, xp_hi0 = ((r & 2u) == 0u) ? x4_0.z : x4_0.w;
+                    const uint32_t xpack_s0 = ((r & 1u) == 0u) ? ((xp_lo0 & 0xFFFFu) | ((xp_hi0 & 0xFFFFu) << 16)) : ((xp_lo0 >> 16) | (xp_hi0 & 0xFFFF0000u));
+                    const uint32_t xp_lo1 = ((r & 2u) == 0u) ? x4_1.x : x4_1.y, xp_hi1 = ((r & 2u) == 0u) ? x4_1.z : x4_1.w;
+                    const uint32_t xpack_s1 = ((r & 1u) == 0u) ? ((xp_lo1 & 0xFFFFu) | ((xp_hi1 & 0xFFFFu) << 16)) : ((xp_lo1 >> 16) | (xp_hi1 & 0xFFFF0000u));
+                    const float4 xf0 = float4(as_type<char4>(xpack_s0)), xf1 = float4(as_type<char4>(xpack_s1));
+                    const float4 sb0 = fma(wb0, xf0, wb1 * xf1), sb1 = fma(wb2, xf0, wb3 * xf1);
+                    fb0[mi] = fma((sb0.x + sb0.y) + (sb0.z + sb0.w), sc0b, fb0[mi]);
+                    fb1[mi] = fma((sb1.x + sb1.y) + (sb1.z + sb1.w), sc1b, fb1[mi]);
+                }
+            }
+        }
+        for (uint32_t mi = 0u; mi < c_n; ++mi) {
+            float a0 = fa0[mi], a1 = fa1[mi], b0v = fb0[mi], b1v = fb1[mi];
+            a0 += simd_shuffle_xor(a0, ushort(1)); a0 += simd_shuffle_xor(a0, ushort(2));
+            a1 += simd_shuffle_xor(a1, ushort(1)); a1 += simd_shuffle_xor(a1, ushort(2));
+            b0v += simd_shuffle_xor(b0v, ushort(1)); b0v += simd_shuffle_xor(b0v, ushort(2));
+            b1v += simd_shuffle_xor(b1v, ushort(1)); b1v += simd_shuffle_xor(b1v, ushort(2));
+            if (r == 0u) {
+                const float xs = xscs[mi];
+                s_acc[wave][n0]       = a0 * xs;
+                s_acc[wave][n0 + 8u]  = a1 * xs;
+                s_acc[wave][16u + n0] = b0v * xs;
+                s_acc[wave][24u + n0] = b1v * xs;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tm_store_pair_out(outA_va, outB_va, out_stride, pids[mi], rtA, rtB, tid, s_acc);
+            if (mi + 1u < c_n) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (base_m + 4u < cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+static inline void tm_gemv_pair_dispatch(
+    uint64_t x_i8_va,
+    uint64_t x_sc_va,
+    uint64_t lut_e2m1_va,
+    uint64_t lut_e4m3_va,
+    Hix2Ds41TrellisDesc descA,
+    uint32_t rtA,
+    uint64_t outA_va,
+    Hix2Ds41TrellisDesc descB,
+    uint32_t rtB,
+    uint64_t outB_va,
+    uint32_t out_stride,
+    uint32_t x_src_div,
+    bool x_is_pid,
+    uint32_t start,
+    uint32_t cnt,
+    device const uint32_t* sorted_pairs,
+    uint32_t tid,
+    threadgroup float (*s_acc)[32]) {
+    if (descA.rate == HIX2_TRELLIS_RATE_K4) {
+        tm_gemv_pair_k4(x_i8_va, x_sc_va, lut_e4m3_va, descA, rtA, outA_va, descB, rtB, outB_va,
+            out_stride, x_src_div, x_is_pid, start, cnt, sorted_pairs, tid, s_acc);
+        return;
+    }
+    if (cnt == 1u && descA.bits == 2u) {
+        tm_gemv_pair_k2_m1(x_i8_va, x_sc_va, lut_e2m1_va, descA, rtA, outA_va, descB, rtB, outB_va,
+            out_stride, x_src_div, x_is_pid, sorted_pairs[start], tid, s_acc);
+        return;
+    }
+    if (cnt == 1u && descA.bits == 3u) {
+        tm_gemv_pair_k3_m1(x_i8_va, x_sc_va, lut_e2m1_va, descA, rtA, outA_va, descB, rtB, outB_va,
+            out_stride, x_src_div, x_is_pid, sorted_pairs[start], tid, s_acc);
+        return;
+    }
+
+    const uint32_t wave = tid >> 5, lane = tid & 31u;
+    const uint32_t K = descA.k_cols, n_kt = K >> 4, n_k32 = K >> 5;
+    const uint32_t r = lane & 3u, n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    const uint32_t row0_a = rtA * 16u + n0, row1_a = row0_a + 8u;
+    const uint32_t row0_b = rtB * 16u + n0, row1_b = row0_b + 8u;
+    device const uint32_t* base_trellis_a = reinterpret_cast<device const uint32_t*>(descA.trellis_va) + static_cast<uint64_t>(rtA) * n_kt * descA.words_per_tile;
+    device const uint32_t* base_trellis_b = reinterpret_cast<device const uint32_t*>(descB.trellis_va) + static_cast<uint64_t>(rtB) * n_kt * descB.words_per_tile;
+    device const int8_t* x_i8 = reinterpret_cast<device const int8_t*>(x_i8_va);
+    device const float* x_sc = reinterpret_cast<device const float*>(x_sc_va);
+
+    const uint32_t ib2 = (lane >> 1) & 15u, ia2 = (ib2 + 15u) & 15u, odd = lane & 1u;
+    const uint32_t bits = descA.bits;
+    const uint32_t ring_sz = 8u * bits;
+    const uint32_t b1 = (8u * lane + 257u) * bits, b0 = b1 - 16u, b2 = b1 + 7u * bits;
+    const uint32_t i0 = b0 >> 5, i2 = (b2 - 1u) >> 5, span = i2 - i0;
+    const uint32_t ia = (i0 >= ring_sz) ? (i0 - ring_sz) : i0, ib = (i2 >= ring_sz) ? (i2 - ring_sz) : i2;
+    const uint32_t im_raw = i0 + 1u, im = (im_raw >= ring_sz) ? (im_raw - ring_sz) : im_raw, s2 = (i2 + 1u) * 32u - b2;
+
+    device const int8_t* lut_i8 = tm_lut_e2m1_i8_ptr(lut_e2m1_va);
+    device const uint8_t* bases_a = reinterpret_cast<device const uint8_t*>(descA.scale_base_va);
+    device const uint8_t* metas_a = reinterpret_cast<device const uint8_t*>(descA.scale_meta_va);
+    device const uint32_t* bps_a = reinterpret_cast<device const uint32_t*>(descA.scale_bp_va);
+    device const uint8_t* bases_b = reinterpret_cast<device const uint8_t*>(descB.scale_base_va);
+    device const uint8_t* metas_b = reinterpret_cast<device const uint8_t*>(descB.scale_meta_va);
+    device const uint32_t* bps_b = reinterpret_cast<device const uint32_t*>(descB.scale_bp_va);
+    const bool is_csf_a = (descA.flags & HIX2_TRELLIS_FLAG_CSF) != 0u;
+    const bool is_csf_b = (descB.flags & HIX2_TRELLIS_FLAG_CSF) != 0u;
+    const uint32_t b0_a = is_csf_a ? static_cast<uint32_t>(bases_a[row0_a]) : 0u, b1_a = is_csf_a ? static_cast<uint32_t>(bases_a[row1_a]) : 0u;
+    const uint32_t b0_b = is_csf_b ? static_cast<uint32_t>(bases_b[row0_b]) : 0u, b1_b = is_csf_b ? static_cast<uint32_t>(bases_b[row1_b]) : 0u;
+    const uint32_t m0_a = (is_csf_a && metas_a != nullptr) ? static_cast<uint32_t>(metas_a[row0_a]) : 0u, m1_a = (is_csf_a && metas_a != nullptr) ? static_cast<uint32_t>(metas_a[row1_a]) : 0u;
+    const uint32_t m0_b = (is_csf_b && metas_b != nullptr) ? static_cast<uint32_t>(metas_b[row0_b]) : 0u, m1_b = (is_csf_b && metas_b != nullptr) ? static_cast<uint32_t>(metas_b[row1_b]) : 0u;
+    const uint32_t bm0_a = m0_a & 3u, bm1_a = m1_a & 3u, bm0_b = m0_b & 3u, bm1_b = m1_b & 3u;
+    const bool has_exc_a = is_csf_a && (((m0_a | m1_a) & 0x80u) != 0u) && (descA.exc_row_off_va != 0ull);
+    const bool has_exc_b = is_csf_b && (((m0_b | m1_b) & 0x80u) != 0u) && (descB.exc_row_off_va != 0ull);
+    const uint64_t r0a_bp = static_cast<uint64_t>(row0_a) * descA.bp_words, r1a_bp = static_cast<uint64_t>(row1_a) * descA.bp_words;
+    const uint64_t r0b_bp = static_cast<uint64_t>(row0_b) * descB.bp_words, r1b_bp = static_cast<uint64_t>(row1_b) * descB.bp_words;
+    device const uint32_t* exc_off_a = reinterpret_cast<device const uint32_t*>(descA.exc_row_off_va);
+    device const uint16_t* exc_col_a = reinterpret_cast<device const uint16_t*>(descA.exc_col_va);
+    device const uint8_t* exc_exp_a = reinterpret_cast<device const uint8_t*>(descA.exc_exp_va);
+    device const uint32_t* exc_off_b = reinterpret_cast<device const uint32_t*>(descB.exc_row_off_va);
+    device const uint16_t* exc_col_b = reinterpret_cast<device const uint16_t*>(descB.exc_col_va);
+    device const uint8_t* exc_exp_b = reinterpret_cast<device const uint8_t*>(descB.exc_exp_va);
+
+    for (uint32_t base_m = 0u; base_m < cnt; base_m += 4u) {
+        const uint32_t c_n = min(4u, cnt - base_m);
+        uint32_t pids[4];
+        uint64_t xoffs[4];
+        float xscs[4], fa0[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, fa1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float fb0[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, fb1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint32_t mi = 0u; mi < c_n; ++mi) {
+            const uint32_t pid = sorted_pairs[start + base_m + mi];
+            const uint32_t xrow = (x_is_pid || x_src_div <= 1u) ? pid : (pid / x_src_div);
             pids[mi] = pid; xoffs[mi] = static_cast<uint64_t>(xrow) * K; xscs[mi] = x_sc[xrow];
         }
         uint32_t cur_bw = 0xFFFFFFFFu, bp0a = 0u, bp1a = 0u, bp0b = 0u, bp1b = 0u;
         for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
             uint32_t sh0a, sh1a, sh0b, sh1b;
-            if (is_csf) {
+            if (is_csf_a) {
                 const uint32_t bw_idx = col32 >> 5;
                 if (bw_idx != cur_bw) {
+                    bp0a = bps_a[r0a_bp + bw_idx]; bp1a = bps_a[r1a_bp + bw_idx];
+                    if (is_csf_b) { bp0b = bps_b[r0b_bp + bw_idx]; bp1b = bps_b[r1b_bp + bw_idx]; }
                     cur_bw = bw_idx;
-                    bp0a = bps[r0a_bp + bw_idx]; bp1a = bps[r1a_bp + bw_idx];
-                    bp0b = bps[r0b_bp + bw_idx]; bp1b = bps[r1b_bp + bw_idx];
                 }
                 const uint32_t bit = col32 & 31u;
                 uint32_t e0a = b0_a + bm0_a + ((bp0a >> bit) & 1u), e1a = b1_a + bm1_a + ((bp1a >> bit) & 1u);
-                uint32_t e0b = b0_b + bm0_b + ((bp0b >> bit) & 1u), e1b = b1_b + bm1_b + ((bp1b >> bit) & 1u);
-                if (has_exc) {
-                    if ((m0_a & 0x80u) != 0u) for (uint32_t i = exc_off[row0_a]; i < exc_off[row0_a + 1u]; ++i) if (exc_col[i] == col32) { e0a = exc_exp[i]; break; }
-                    if ((m1_a & 0x80u) != 0u) for (uint32_t i = exc_off[row1_a]; i < exc_off[row1_a + 1u]; ++i) if (exc_col[i] == col32) { e1a = exc_exp[i]; break; }
-                    if ((m0_b & 0x80u) != 0u) for (uint32_t i = exc_off[row0_b]; i < exc_off[row0_b + 1u]; ++i) if (exc_col[i] == col32) { e0b = exc_exp[i]; break; }
-                    if ((m1_b & 0x80u) != 0u) for (uint32_t i = exc_off[row1_b]; i < exc_off[row1_b + 1u]; ++i) if (exc_col[i] == col32) { e1b = exc_exp[i]; break; }
+                if (has_exc_a) {
+                    if ((m0_a & 0x80u) != 0u) for (uint32_t i = exc_off_a[row0_a]; i < exc_off_a[row0_a + 1u]; ++i) if (exc_col_a[i] == col32) { e0a = exc_exp_a[i]; break; }
+                    if ((m1_a & 0x80u) != 0u) for (uint32_t i = exc_off_a[row1_a]; i < exc_off_a[row1_a + 1u]; ++i) if (exc_col_a[i] == col32) { e1a = exc_exp_a[i]; break; }
                 }
                 sh0a = (e0a >= b0_a) ? (e0a - b0_a) : 0u; sh1a = (e1a >= b1_a) ? (e1a - b1_a) : 0u;
+            } else {
+                sh0a = static_cast<uint32_t>(metas_a[static_cast<uint64_t>(row0_a) * n_k32 + col32]) - b0_a;
+                sh1a = static_cast<uint32_t>(metas_a[static_cast<uint64_t>(row1_a) * n_k32 + col32]) - b1_a;
+            }
+            if (is_csf_b) {
+                const uint32_t bw_idx = col32 >> 5;
+                if (!is_csf_a && bw_idx != cur_bw) { bp0b = bps_b[r0b_bp + bw_idx]; bp1b = bps_b[r1b_bp + bw_idx]; cur_bw = bw_idx; }
+                const uint32_t bit = col32 & 31u;
+                uint32_t e0b = b0_b + bm0_b + ((bp0b >> bit) & 1u), e1b = b1_b + bm1_b + ((bp1b >> bit) & 1u);
+                if (has_exc_b) {
+                    if ((m0_b & 0x80u) != 0u) for (uint32_t i = exc_off_b[row0_b]; i < exc_off_b[row0_b + 1u]; ++i) if (exc_col_b[i] == col32) { e0b = exc_exp_b[i]; break; }
+                    if ((m1_b & 0x80u) != 0u) for (uint32_t i = exc_off_b[row1_b]; i < exc_off_b[row1_b + 1u]; ++i) if (exc_col_b[i] == col32) { e1b = exc_exp_b[i]; break; }
+                }
                 sh0b = (e0b >= b0_b) ? (e0b - b0_b) : 0u; sh1b = (e1b >= b1_b) ? (e1b - b1_b) : 0u;
             } else {
-                sh0a = static_cast<uint32_t>(metas[static_cast<uint64_t>(row0_a) * n_k32 + col32]) - b0_a;
-                sh1a = static_cast<uint32_t>(metas[static_cast<uint64_t>(row1_a) * n_k32 + col32]) - b1_a;
-                sh0b = static_cast<uint32_t>(metas[static_cast<uint64_t>(row0_b) * n_k32 + col32]) - b0_b;
-                sh1b = static_cast<uint32_t>(metas[static_cast<uint64_t>(row1_b) * n_k32 + col32]) - b1_b;
+                sh0b = static_cast<uint32_t>(metas_b[static_cast<uint64_t>(row0_b) * n_k32 + col32]) - b0_b;
+                sh1b = static_cast<uint32_t>(metas_b[static_cast<uint64_t>(row1_b) * n_k32 + col32]) - b1_b;
             }
             const bool fast_a = (sh0a <= 3u && sh1a <= 3u);
             const bool fast_b = (sh0b <= 3u && sh1b <= 3u);
             const float f0a = fast_a ? float(1u << sh0a) : 1.0f, f1a = fast_a ? float(1u << sh1a) : 1.0f;
             const float f0b = fast_b ? float(1u << sh0b) : 1.0f, f1b = fast_b ? float(1u << sh1b) : 1.0f;
             const uint32_t kt0 = col32 * 2u;
-            device const uint32_t* pA = base_trellis_a + static_cast<uint64_t>(kt0) * desc.words_per_tile;
-            device const uint32_t* pB = base_trellis_b + static_cast<uint64_t>(kt0) * desc.words_per_tile;
+            device const uint32_t* pA = base_trellis_a + static_cast<uint64_t>(kt0) * descA.words_per_tile;
+            device const uint32_t* pB = base_trellis_b + static_cast<uint64_t>(kt0) * descB.words_per_tile;
             float4 wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
             if (bits == 2u) {
                 const uint32_t twA = pA[lane], twB = pB[lane];
@@ -2385,22 +2685,22 @@ kernel void hix2_ds41_trellismx_gemv_2rt_m4(
             } else {
                 const uint32_t twA0 = pA[lane], twA1 = (lane < 16u) ? pA[32u + lane] : 0u;
                 const uint32_t twB0 = pB[lane], twB1 = (lane < 16u) ? pB[32u + lane] : 0u;
-                uint32_t wA0[8], wA1[8], wB0[8], wB1[8];
-                tm_ring3_extract_words_32(simd_shuffle(twA0, ushort(ia)), simd_shuffle(twA0, ushort(im)), simd_shuffle(twA0, ushort(ib)), span, s2, 3u, wA0);
                 const uint32_t ia1 = 24u + ia, im1 = 24u + im, ib1 = 24u + ib;
+                uint32_t wins[8];
+                tm_ring3_extract_words_32(simd_shuffle(twA0, ushort(ia)), simd_shuffle(twA0, ushort(im)), simd_shuffle(twA0, ushort(ib)), span, s2, 3u, wins);
+                wa0 = tm_lut_i8_f4_wins(lut_i8, wins, 0u, sh0a, fast_a); wa2 = tm_lut_i8_f4_wins(lut_i8, wins, 4u, sh1a, fast_a);
                 tm_ring3_extract_words_32(
                     (ia1 < 32u) ? simd_shuffle(twA0, ushort(ia1 & 31u)) : simd_shuffle(twA1, ushort(ia1 & 15u)),
                     (im1 < 32u) ? simd_shuffle(twA0, ushort(im1 & 31u)) : simd_shuffle(twA1, ushort(im1 & 15u)),
-                    (ib1 < 32u) ? simd_shuffle(twA0, ushort(ib1 & 31u)) : simd_shuffle(twA1, ushort(ib1 & 15u)), span, s2, 3u, wA1);
-                tm_ring3_extract_words_32(simd_shuffle(twB0, ushort(ia)), simd_shuffle(twB0, ushort(im)), simd_shuffle(twB0, ushort(ib)), span, s2, 3u, wB0);
+                    (ib1 < 32u) ? simd_shuffle(twA0, ushort(ib1 & 31u)) : simd_shuffle(twA1, ushort(ib1 & 15u)), span, s2, 3u, wins);
+                wa1 = tm_lut_i8_f4_wins(lut_i8, wins, 0u, sh0a, fast_a); wa3 = tm_lut_i8_f4_wins(lut_i8, wins, 4u, sh1a, fast_a);
+                tm_ring3_extract_words_32(simd_shuffle(twB0, ushort(ia)), simd_shuffle(twB0, ushort(im)), simd_shuffle(twB0, ushort(ib)), span, s2, 3u, wins);
+                wb0 = tm_lut_i8_f4_wins(lut_i8, wins, 0u, sh0b, fast_b); wb2 = tm_lut_i8_f4_wins(lut_i8, wins, 4u, sh1b, fast_b);
                 tm_ring3_extract_words_32(
                     (ia1 < 32u) ? simd_shuffle(twB0, ushort(ia1 & 31u)) : simd_shuffle(twB1, ushort(ia1 & 15u)),
                     (im1 < 32u) ? simd_shuffle(twB0, ushort(im1 & 31u)) : simd_shuffle(twB1, ushort(im1 & 15u)),
-                    (ib1 < 32u) ? simd_shuffle(twB0, ushort(ib1 & 31u)) : simd_shuffle(twB1, ushort(ib1 & 15u)), span, s2, 3u, wB1);
-                wa0 = tm_lut_i8_f4_wins(lut_i8, wA0, 0u, sh0a, fast_a); wa1 = tm_lut_i8_f4_wins(lut_i8, wA1, 0u, sh0a, fast_a);
-                wa2 = tm_lut_i8_f4_wins(lut_i8, wA0, 4u, sh1a, fast_a); wa3 = tm_lut_i8_f4_wins(lut_i8, wA1, 4u, sh1a, fast_a);
-                wb0 = tm_lut_i8_f4_wins(lut_i8, wB0, 0u, sh0b, fast_b); wb1 = tm_lut_i8_f4_wins(lut_i8, wB1, 0u, sh0b, fast_b);
-                wb2 = tm_lut_i8_f4_wins(lut_i8, wB0, 4u, sh1b, fast_b); wb3 = tm_lut_i8_f4_wins(lut_i8, wB1, 4u, sh1b, fast_b);
+                    (ib1 < 32u) ? simd_shuffle(twB0, ushort(ib1 & 31u)) : simd_shuffle(twB1, ushort(ib1 & 15u)), span, s2, 3u, wins);
+                wb1 = tm_lut_i8_f4_wins(lut_i8, wins, 0u, sh0b, fast_b); wb3 = tm_lut_i8_f4_wins(lut_i8, wins, 4u, sh1b, fast_b);
             }
             for (uint32_t mi = 0u; mi < c_n; ++mi) {
                 device const int8_t* xp = x_i8 + xoffs[mi];
@@ -2433,13 +2733,46 @@ kernel void hix2_ds41_trellismx_gemv_2rt_m4(
                 s_acc[wave][24u + n0] = b1v * tm_rs_from_base(b1_b) * xs;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < 32u) {
-                out[static_cast<uint64_t>(pids[mi]) * a.out_stride + rt0 * 16u + tid] = hix2_f2h_bits(s_acc[0][tid] + s_acc[1][tid] + s_acc[2][tid] + s_acc[3][tid]);
-            }
+            tm_store_pair_out(outA_va, outB_va, out_stride, pids[mi], rtA, rtB, tid, s_acc);
             if (mi + 1u < c_n) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (base_m + 4u < cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+// 4-wave split-K 2RT GEMV using FP32 float4 dots across K2, K3, and K4 with cnt <= 4 weight reuse.
+// Grid: (ceil(n_rt/2), max_active_u, 1), Block: (128, 1, 1)
+kernel void hix2_ds41_trellismx_gemv_2rt_m4(
+    constant Hix2Ds41TrellisMoeBucketArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup float s_acc[4][32];
+    const uint32_t rt0 = gid.x * 2u;
+    const uint32_t u = gid.y;
+    if (u >= a.max_active_u) return;
+    device const uint32_t* act_offs = reinterpret_cast<device const uint32_t*>(a.active_offs_va);
+    const uint32_t start = act_offs[u * 2u + 0u];
+    const uint32_t cnt = act_offs[u * 2u + 1u];
+    if (cnt == 0u) return;
+    const uint32_t eid = reinterpret_cast<device const uint32_t*>(a.active_eids_va)[u] % a.expert_mod;
+    const Hix2Ds41TrellisDesc desc = reinterpret_cast<device const Hix2Ds41TrellisDesc*>(a.descs_va)[eid];
+    const uint32_t n_rt = desc.r_total >> 4;
+    if (rt0 >= n_rt) return;
+
+    device const uint32_t* sorted_pairs = reinterpret_cast<device const uint32_t*>(a.sorted_pairs_va);
+    if (rt0 + 1u >= n_rt) {
+        for (uint32_t mi = 0u; mi < cnt; ++mi) {
+            tm_gemv_m1_2rt_step(a, desc, rt0, n_rt, sorted_pairs[start + mi], lid.x, s_acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+
+    tm_gemv_pair_dispatch(
+        a.x_i8_va, a.x_sc_va, a.lut_e2m1_va, a.lut_e4m3_va,
+        desc, rt0, a.out_va, desc, rt0 + 1u, a.out_va,
+        a.out_stride, a.x_src_div, (a.x_is_pid != 0u),
+        start, cnt, sorted_pairs, lid.x, s_acc);
 }
 
 // ---------------------------------------------------------------------------

@@ -4342,9 +4342,11 @@ fn benchTrellisMxMetalGate3(
         try out.print("  DSV41_MXFP8_SH13_W13: m1={d:.3} w1={d:.3} (40L={d:.2}ms) | m6={d:.3} w1={d:.3} (40L={d:.2}ms)\n", .{ sw1_ms, sw1w_ms, @min(sw1_ms, sw1w_ms) * 40.0, sw6_ms, sw6w_ms, @min(sw6_ms, sw6w_ms) * 40.0 });
     }
     if (k_mx_gemm64) |kg64| {
+        const k_mx_gemm128 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x128") catch null;
         const pf4k_a = try arena.alloc(4096 * 8192 * 2, 256);
         const pf4k_c = try arena.alloc(4096 * 32768 * 2, 256);
         var pf_tot_ms: f64 = 0;
+        var pf128_tot_ms: f64 = 0;
         try out.print("  DSV41_MXFP8_PF_M4096:", .{});
         for (dsv_shapes, 0..) |sh, si| {
             const rep: usize = if (si == 1) 2 else 1;
@@ -4364,9 +4366,26 @@ fn benchTrellisMxMetalGate3(
             try device.waitSignal(q, sig, 10_000_000_000);
             const pms = @as(f64, @floatFromInt(tp.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * 2.0);
             pf_tot_ms += pms;
-            try out.print(" [{d}x{d}]x{d}={d:.2}", .{ sh[0], sh[1], rep, pms });
+            if (k_mx_gemm128) |kg128| {
+                try device.submitKernelEx(q, kg128, .{ (sh[0] + 127) / 128, 4096 / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pa), null, .{ .flush_doorbell = false });
+                try device.submitBarrier(q, &.{}, sig);
+                try device.waitSignal(q, sig, 10_000_000_000);
+                const tp128 = std.Io.Timestamp.now(io, .awake);
+                for (0..2 * rep) |_| try device.submitKernelEx(q, kg128, .{ (sh[0] + 127) / 128, 4096 / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pa), null, .{ .flush_doorbell = false });
+                try device.submitBarrier(q, &.{}, sig);
+                try device.waitSignal(q, sig, 10_000_000_000);
+                const pms128 = @as(f64, @floatFromInt(tp128.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * 2.0);
+                pf128_tot_ms += pms128;
+                try out.print(" [{d}x{d}]x{d}={d:.2}/{d:.2}", .{ sh[0], sh[1], rep, pms, pms128 });
+            } else {
+                try out.print(" [{d}x{d}]x{d}={d:.2}", .{ sh[0], sh[1], rep, pms });
+            }
         }
-        try out.print(" | SUM_40L={d:.1}ms\n", .{pf_tot_ms * 40.0});
+        if (k_mx_gemm128 != null) {
+            try out.print(" | SUM_40L={d:.1}/{d:.1}ms\n", .{ pf_tot_ms * 40.0, pf128_tot_ms * 40.0 });
+        } else {
+            try out.print(" | SUM_40L={d:.1}ms\n", .{ pf_tot_ms * 40.0 });
+        }
     }
     const k_woa_pf = device.getKernel(mxfp_mod, "hix2_mxfp8_wo_a_gemm") catch null;
     if (k_woa_pf) |kwp| {
@@ -10413,26 +10432,26 @@ pub fn runBenchDeepSeek41Kernels(
 
         var ds_dense_opt_ms: f64 = ds_dense_3x_ms;
         if (mk.mxfp8_gemv_m8) |m8k| {
-            const timeOne128 = struct {
-                fn ms(dev: hal.DeviceHAL, qu: hal.QueueHandle, sg: *hal.Signal, io_h: std.Io, kd: hal.KernelDesc, g: [3]u32, arg_bytes: []const u8) !f64 {
-                    try dev.submitKernelEx(qu, kd, g, .{ 128, 1, 1 }, 0, arg_bytes, null, .{ .flush_doorbell = false });
+            const timeOneDisp = struct {
+                fn ms(dev: hal.DeviceHAL, qu: hal.QueueHandle, sg: *hal.Signal, io_h: std.Io, kd: hal.KernelDesc, g: [3]u32, b: [3]u32, arg_bytes: []const u8) !f64 {
+                    try dev.submitKernelEx(qu, kd, g, b, 0, arg_bytes, null, .{ .flush_doorbell = false });
                     try dev.submitBarrier(qu, &.{}, sg);
                     try dev.waitSignal(qu, sg, 5_000_000_000);
                     const ts0 = std.Io.Timestamp.now(io_h, .awake);
                     for (0..3) |_| {
-                        try dev.submitKernelEx(qu, kd, g, .{ 128, 1, 1 }, 0, arg_bytes, null, .{ .flush_doorbell = false });
+                        try dev.submitKernelEx(qu, kd, g, b, 0, arg_bytes, null, .{ .flush_doorbell = false });
                     }
                     try dev.submitBarrier(qu, &.{}, sg);
                     try dev.waitSignal(qu, sg, 5_000_000_000);
                     return @as(f64, @floatFromInt(ts0.durationTo(std.Io.Timestamp.now(io_h, .awake)).nanoseconds)) / 1.0e6;
                 }
             }.ms;
-            const ot_wqa = try timeOne128(device, q, sig, io, m8k, .{ (1280 + 3) / 4, 1, 1 }, std.mem.asBytes(&wqa_a));
-            const ot_wqb = try timeOne128(device, q, sig, io, m8k, .{ (32768 + 3) / 4, 1, 1 }, std.mem.asBytes(&wqb_a));
-            const ot_wkv5 = try timeOne128(device, q, sig, io, m8k, .{ (576 + 3) / 4, 1, 1 }, std.mem.asBytes(&wkv5_a));
-            const ot_wob = try timeOne128(device, q, sig, io, m8k, .{ (K + 3) / 4, 1, 1 }, std.mem.asBytes(&wob_a));
-            const ot_sh13 = try timeOne128(device, q, sig, io, m8k, .{ (2048 + 3) / 4, 1, 1 }, std.mem.asBytes(&sh13_a));
-            const ot_sh2 = try timeOne128(device, q, sig, io, m8k, .{ (K + 3) / 4, 1, 1 }, std.mem.asBytes(&sh2_a));
+            const ot_wqa = if (mk.mxfp8_gemv_m8_w1) |w1k| try timeOneDisp(device, q, sig, io, w1k, .{ 1280, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&wqa_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (1280 + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&wqa_a));
+            const ot_wqb = if (mk.mxfp8_gemv_m8_16t) |t16| try timeOneDisp(device, q, sig, io, t16, .{ (32768 + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&wqb_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (32768 + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&wqb_a));
+            const ot_wkv5 = if (mk.mxfp8_gemv_m8_w1) |w1k| try timeOneDisp(device, q, sig, io, w1k, .{ 576, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&wkv5_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (576 + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&wkv5_a));
+            const ot_wob = if (mk.mxfp8_gemv_m8_w1) |w1k| try timeOneDisp(device, q, sig, io, w1k, .{ K, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&wob_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (K + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&wob_a));
+            const ot_sh13 = if (mk.mxfp8_gemv_m8_w1) |w1k| try timeOneDisp(device, q, sig, io, w1k, .{ 2048, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&sh13_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (2048 + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&sh13_a));
+            const ot_sh2 = if (mk.mxfp8_gemv_m8_w1) |w1k| try timeOneDisp(device, q, sig, io, w1k, .{ K, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&sh2_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (K + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&sh2_a));
             ds_dense_opt_ms = t_wkv1 + ot_wqa + ot_wqb + ot_wkv5 + ot_wob + 2.0 * ot_sh13 + ot_sh2;
         }
 

@@ -613,8 +613,27 @@ pub const NgramHashState = struct {
 // 4. O(1) NVMe / pread Lossless MXFP8 Engram Table Store + Row Cache
 // ---------------------------------------------------------------------------
 
-const CACHE_BUCKETS: usize = 131_072; // ~35 MiB per Engram layer for fast hot-ngram hits
+const BIG_CACHE_BUCKETS: usize = 1_048_576; // ~288 MiB/layer on 192+ GiB hosts (524,288 2-way sets)
+const DEFAULT_CACHE_BUCKETS: usize = 131_072; // ~36 MiB/layer default (65,536 2-way sets)
 const EMPTY_TAG: u64 = std.math.maxInt(u64);
+
+fn detectHostRamBytes() u64 {
+    if (comptime builtin.os.tag == .macos) {
+        var memsize: u64 = 0;
+        var size: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &memsize, &size, null, 0) == 0 and memsize > 0) {
+            return memsize;
+        }
+    }
+    return 0;
+}
+
+fn defaultCacheBuckets() usize {
+    if (detectHostRamBytes() >= @as(u64, 192) * 1024 * 1024 * 1024) {
+        return BIG_CACHE_BUCKETS;
+    }
+    return DEFAULT_CACHE_BUCKETS;
+}
 
 pub fn openNvmeFd(path: []const u8, no_cache: bool) !st.Fd {
     const path_z = try std.heap.page_allocator.allocSentinel(u8, path.len, 0);
@@ -682,9 +701,12 @@ const LayerNvmeTable = struct {
     total_rows: u64,
     head_dim: u32,
     n_scales: u32,
+    cache_buckets: usize,
+    n_sets: usize,
     cache_tags: []u64,
     cache_q: []u8,
     cache_sc: []u8,
+    set_rr: []u8,
     batch_miss_pos: []i32,
     cache_hits: u64 = 0,
     cache_misses: u64 = 0,
@@ -707,20 +729,53 @@ const LayerNvmeTable = struct {
         head_dim: u32,
         n_scales: u32,
     ) !LayerNvmeTable {
+        return initWithBuckets(
+            allocator,
+            w_path,
+            w_file_off,
+            s_path,
+            s_file_off,
+            total_rows,
+            head_dim,
+            n_scales,
+            defaultCacheBuckets(),
+        );
+    }
+
+    fn initWithBuckets(
+        allocator: std.mem.Allocator,
+        w_path: []const u8,
+        w_file_off: u64,
+        s_path: []const u8,
+        s_file_off: u64,
+        total_rows: u64,
+        head_dim: u32,
+        n_scales: u32,
+        req_buckets: usize,
+    ) !LayerNvmeTable {
         const w_fd = try openReadOnlyNoReadahead(w_path);
         errdefer closeFd(w_fd);
         const same_fd = std.mem.eql(u8, w_path, s_path);
         const s_fd = if (same_fd) w_fd else try openReadOnlyNoReadahead(s_path);
         errdefer if (!same_fd) closeFd(s_fd);
 
-        const cache_tags = try allocator.alloc(u64, CACHE_BUCKETS);
+        const raw_buckets = @max(@as(usize, 2), req_buckets);
+        const cache_buckets = std.math.ceilPowerOfTwo(usize, raw_buckets) catch DEFAULT_CACHE_BUCKETS;
+        const n_sets = cache_buckets >> 1;
+
+        const cache_tags = try allocator.alloc(u64, cache_buckets);
         errdefer allocator.free(cache_tags);
         @memset(cache_tags, EMPTY_TAG);
-        const cache_q = try allocator.alloc(u8, CACHE_BUCKETS * head_dim);
+        const cache_q = try allocator.alloc(u8, cache_buckets * head_dim);
         errdefer allocator.free(cache_q);
-        const cache_sc = try allocator.alloc(u8, CACHE_BUCKETS * n_scales);
+        @memset(cache_q, 0);
+        const cache_sc = try allocator.alloc(u8, cache_buckets * n_scales);
         errdefer allocator.free(cache_sc);
-        const batch_miss_pos = try allocator.alloc(i32, CACHE_BUCKETS);
+        @memset(cache_sc, 0);
+        const set_rr = try allocator.alloc(u8, n_sets);
+        errdefer allocator.free(set_rr);
+        @memset(set_rr, 0);
+        const batch_miss_pos = try allocator.alloc(i32, cache_buckets);
         errdefer allocator.free(batch_miss_pos);
         @memset(batch_miss_pos, -1);
 
@@ -734,15 +789,19 @@ const LayerNvmeTable = struct {
             .total_rows = total_rows,
             .head_dim = head_dim,
             .n_scales = n_scales,
+            .cache_buckets = cache_buckets,
+            .n_sets = n_sets,
             .cache_tags = cache_tags,
             .cache_q = cache_q,
             .cache_sc = cache_sc,
+            .set_rr = set_rr,
             .batch_miss_pos = batch_miss_pos,
         };
     }
 
     fn deinit(self: *LayerNvmeTable) void {
         self.allocator.free(self.batch_miss_pos);
+        self.allocator.free(self.set_rr);
         self.allocator.free(self.cache_tags);
         self.allocator.free(self.cache_q);
         self.allocator.free(self.cache_sc);
@@ -784,28 +843,62 @@ const LayerNvmeTable = struct {
         var n_misses: usize = 0;
         var n_dups: usize = 0;
 
+        const set_mask = self.n_sets - 1;
         for (row_ids, 0..) |rid, i| {
             if (rid >= self.total_rows) return error.IndexOutOfRange;
-            const slot: usize = @intCast((rid *% 0x9e3779b97f4a7c15) & (CACHE_BUCKETS - 1));
+            const set_idx: usize = @intCast((rid *% 0x9e3779b97f4a7c15) & set_mask);
+            const slot0: usize = set_idx * 2;
+            const slot1: usize = slot0 + 1;
             const dst_q = out_q[i * hd ..][0..hd];
             const dst_sc = out_sc[i * ns ..][0..ns];
 
-            if (self.cache_tags[slot] == rid) {
-                @memcpy(dst_q, self.cache_q[slot * hd ..][0..hd]);
-                @memcpy(dst_sc, self.cache_sc[slot * ns ..][0..ns]);
+            if (self.cache_tags[slot0] == rid) {
+                @memcpy(dst_q, self.cache_q[slot0 * hd ..][0..hd]);
+                @memcpy(dst_sc, self.cache_sc[slot0 * ns ..][0..ns]);
+                self.cache_hits += 1;
+            } else if (self.cache_tags[slot1] == rid) {
+                @memcpy(dst_q, self.cache_q[slot1 * hd ..][0..hd]);
+                @memcpy(dst_sc, self.cache_sc[slot1 * ns ..][0..ns]);
                 self.cache_hits += 1;
             } else {
-                const prev = self.batch_miss_pos[slot];
-                if (prev >= 0) {
-                    const p_ms = miss_slice[@intCast(prev)];
-                    if (p_ms.rid == rid) {
-                        dup_slice[n_dups] = .{ .dst_idx = i, .src_idx = p_ms.idx };
+                const prev0 = self.batch_miss_pos[slot0];
+                if (prev0 >= 0) {
+                    const p_ms0 = miss_slice[@intCast(prev0)];
+                    if (p_ms0.rid == rid) {
+                        dup_slice[n_dups] = .{ .dst_idx = i, .src_idx = p_ms0.idx };
                         n_dups += 1;
                         self.cache_hits += 1;
                         continue;
                     }
                 }
-                if (prev < 0) self.batch_miss_pos[slot] = @intCast(n_misses);
+                const prev1 = self.batch_miss_pos[slot1];
+                if (prev1 >= 0) {
+                    const p_ms1 = miss_slice[@intCast(prev1)];
+                    if (p_ms1.rid == rid) {
+                        dup_slice[n_dups] = .{ .dst_idx = i, .src_idx = p_ms1.idx };
+                        n_dups += 1;
+                        self.cache_hits += 1;
+                        continue;
+                    }
+                }
+                const slot: usize = blk: {
+                    if (prev0 < 0 and (self.cache_tags[slot0] == EMPTY_TAG or (self.set_rr[set_idx] == 0 and self.cache_tags[slot1] != EMPTY_TAG))) {
+                        self.set_rr[set_idx] = 1;
+                        break :blk slot0;
+                    }
+                    if (prev1 < 0 and (self.cache_tags[slot1] == EMPTY_TAG or self.set_rr[set_idx] == 1 or prev0 >= 0)) {
+                        self.set_rr[set_idx] = 0;
+                        break :blk slot1;
+                    }
+                    if (prev0 < 0) {
+                        self.set_rr[set_idx] = 1;
+                        break :blk slot0;
+                    }
+                    const way: usize = self.set_rr[set_idx] & 1;
+                    self.set_rr[set_idx] = @intCast(way ^ 1);
+                    break :blk slot0 + way;
+                };
+                if (self.batch_miss_pos[slot] < 0) self.batch_miss_pos[slot] = @intCast(n_misses);
                 miss_slice[n_misses] = .{ .idx = i, .rid = rid, .slot = slot };
                 n_misses += 1;
             }
@@ -815,6 +908,15 @@ const LayerNvmeTable = struct {
             self.batch_miss_pos[ms.slot] = -1;
         };
 
+        const sorted = n_misses >= 256;
+        if (sorted) {
+            std.mem.sort(Miss, miss_slice[0..n_misses], {}, struct {
+                fn lessThan(_: void, a: Miss, b: Miss) bool {
+                    return a.rid < b.rid;
+                }
+            }.lessThan);
+        }
+
         const WorkerCtx = struct {
             tbl: *const LayerNvmeTable,
             misses: []const Miss,
@@ -822,21 +924,75 @@ const LayerNvmeTable = struct {
             out_sc: []u8,
             hd: usize,
             ns: usize,
+            sorted: bool,
             failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-            fn run(ctx: *@This(), start: usize, end: usize) void {
-                for (ctx.misses[start..end]) |ms| {
-                    const dq = ctx.out_q[ms.idx * ctx.hd ..][0..ctx.hd];
-                    const dsc = ctx.out_sc[ms.idx * ctx.ns ..][0..ctx.ns];
-                    preadExact(ctx.tbl.w_fd, dq, ctx.tbl.w_file_off + ms.rid * ctx.hd) catch {
-                        ctx.failed.store(true, .release);
-                        return;
-                    };
-                    preadExact(ctx.tbl.s_fd, dsc, ctx.tbl.s_file_off + ms.rid * ctx.ns) catch {
-                        ctx.failed.store(true, .release);
-                        return;
-                    };
+            const COALESCE_MAX_BYTES: usize = 16 * 1024;
+
+            fn readSpanField(
+                chunk: []const Miss,
+                fd: st.Fd,
+                file_off: u64,
+                out_buf: []u8,
+                row_bytes: usize,
+            ) !void {
+                var scratch: [COALESCE_MAX_BYTES]u8 = undefined;
+                var mi: usize = 0;
+                while (mi < chunk.len) {
+                    const first = chunk[mi];
+                    var end_mi = mi + 1;
+                    if (row_bytes <= COALESCE_MAX_BYTES) {
+                        var last_rid = first.rid;
+                        while (end_mi < chunk.len) : (end_mi += 1) {
+                            const nxt = chunk[end_mi];
+                            if (nxt.rid < last_rid) break;
+                            if (nxt.rid > last_rid + 1) break;
+                            const span_bytes = (nxt.rid - first.rid + 1) * row_bytes;
+                            if (span_bytes > COALESCE_MAX_BYTES) break;
+                            last_rid = nxt.rid;
+                        }
+                    }
+                    if (end_mi == mi + 1) {
+                        const dst = out_buf[first.idx * row_bytes ..][0..row_bytes];
+                        try preadExact(fd, dst, file_off + first.rid * row_bytes);
+                    } else {
+                        const span_len: usize = @intCast((chunk[end_mi - 1].rid - first.rid + 1) * row_bytes);
+                        try preadExact(fd, scratch[0..span_len], file_off + first.rid * row_bytes);
+                        for (chunk[mi..end_mi]) |ms| {
+                            const rel: usize = @intCast((ms.rid - first.rid) * row_bytes);
+                            @memcpy(out_buf[ms.idx * row_bytes ..][0..row_bytes], scratch[rel..][0..row_bytes]);
+                        }
+                    }
+                    mi = end_mi;
                 }
+            }
+
+            fn run(ctx: *@This(), start: usize, end: usize) void {
+                const chunk = ctx.misses[start..end];
+                if (chunk.len == 0) return;
+                if (!ctx.sorted) {
+                    for (chunk) |ms| {
+                        const dq = ctx.out_q[ms.idx * ctx.hd ..][0..ctx.hd];
+                        const dsc = ctx.out_sc[ms.idx * ctx.ns ..][0..ctx.ns];
+                        preadExact(ctx.tbl.w_fd, dq, ctx.tbl.w_file_off + ms.rid * ctx.hd) catch {
+                            ctx.failed.store(true, .release);
+                            return;
+                        };
+                        preadExact(ctx.tbl.s_fd, dsc, ctx.tbl.s_file_off + ms.rid * ctx.ns) catch {
+                            ctx.failed.store(true, .release);
+                            return;
+                        };
+                    }
+                    return;
+                }
+                readSpanField(chunk, ctx.tbl.w_fd, ctx.tbl.w_file_off, ctx.out_q, ctx.hd) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                readSpanField(chunk, ctx.tbl.s_fd, ctx.tbl.s_file_off, ctx.out_sc, ctx.ns) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
             }
         };
 
@@ -847,10 +1003,11 @@ const LayerNvmeTable = struct {
             .out_sc = out_sc,
             .hd = hd,
             .ns = ns,
+            .sorted = sorted,
         };
         if (pool_opt) |pool| {
             if (n_misses >= 2) {
-                const grain: usize = if (n_misses >= 256) @max(@as(usize, 1), n_misses / 128) else 1;
+                const grain: usize = if (n_misses >= 256) @max(@as(usize, 1), n_misses / 128) else @max(@as(usize, 1), (n_misses + 7) / 8);
                 pool.parallelFor(n_misses, grain, &wctx, struct {
                     fn work(ctx: *WorkerCtx, s: usize, e: usize) void {
                         ctx.run(s, e);
@@ -920,6 +1077,33 @@ pub const EngramNvmeStore = struct {
         }
     }
 
+    pub fn registerLayerTableWithBuckets(
+        self: *EngramNvmeStore,
+        slot: usize,
+        w_path: []const u8,
+        w_file_off: u64,
+        s_path: []const u8,
+        s_file_off: u64,
+        total_rows: u64,
+        head_dim: u32,
+        n_scales: u32,
+        cache_buckets: usize,
+    ) !void {
+        if (slot >= MAX_ENGRAM_LAYERS) return error.InvalidTableIndex;
+        if (self.tables[slot]) |*old| old.deinit();
+        self.tables[slot] = try LayerNvmeTable.initWithBuckets(
+            self.allocator,
+            w_path,
+            w_file_off,
+            s_path,
+            s_file_off,
+            total_rows,
+            head_dim,
+            n_scales,
+            cache_buckets,
+        );
+    }
+
     pub fn registerLayerTable(
         self: *EngramNvmeStore,
         slot: usize,
@@ -931,10 +1115,8 @@ pub const EngramNvmeStore = struct {
         head_dim: u32,
         n_scales: u32,
     ) !void {
-        if (slot >= MAX_ENGRAM_LAYERS) return error.InvalidTableIndex;
-        if (self.tables[slot]) |*old| old.deinit();
-        self.tables[slot] = try LayerNvmeTable.init(
-            self.allocator,
+        return self.registerLayerTableWithBuckets(
+            slot,
             w_path,
             w_file_off,
             s_path,
@@ -942,13 +1124,16 @@ pub const EngramNvmeStore = struct {
             total_rows,
             head_dim,
             n_scales,
+            defaultCacheBuckets(),
         );
     }
 
     pub fn gatherRows(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
         const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
         if (self.io_pool == null and row_ids.len >= 2) {
-            self.io_pool = pool_mod.ThreadPool.init(self.allocator, 8) catch null;
+            const cpus = std.Thread.getCpuCount() catch 8;
+            const n_threads = @min(@as(usize, 16), @max(@as(usize, 8), cpus / 2));
+            self.io_pool = pool_mod.ThreadPool.init(self.allocator, n_threads) catch null;
         }
         try tbl.gatherRowsWithPool(row_ids, out_q, out_sc, self.io_pool);
     }
@@ -1205,4 +1390,64 @@ test "deepseek41 EngramNvmeStore gathers exact MXFP8 weight and scale bytes with
     try std.testing.expectEqual(ds41_cfg.DeepSeek41Defaults.engram_n_heads, def_lay.n_heads);
     try std.testing.expectEqual(ds41_cfg.DeepSeek41Defaults.engram_head_dim, def_lay.head_dim);
     try std.testing.expect(def_lay.layers[0].primes[0][0] >= ds41_cfg.DeepSeek41Defaults.engram_vocab_size);
+}
+
+test "deepseek41 EngramNvmeStore 2-way cache handles set collisions and sorted multi-miss coalescing" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const n_rows: usize = 512;
+    const hd: usize = 64;
+    const ns: usize = 2;
+    var w_bytes: [n_rows * hd]u8 = undefined;
+    var s_bytes: [n_rows * ns]u8 = undefined;
+    for (0..n_rows) |r| {
+        for (0..hd) |c| w_bytes[r * hd + c] = @truncate((r * 17 + c) & 0xff);
+        for (0..ns) |c| s_bytes[r * ns + c] = @truncate((100 + r * 3 + c) & 0xff);
+    }
+    {
+        var f = try tmp.dir.createFile(io, "engram_2way.bin", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, &w_bytes);
+        try f.writeStreamingAll(io, &s_bytes);
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, "engram_2way.bin", allocator);
+    defer allocator.free(path);
+
+    // 2 buckets = 1 single 2-way set: every row hashes to set 0, verifying 2-way retention + round-robin eviction.
+    var store = EngramNvmeStore.init(allocator);
+    defer store.deinit();
+    try store.registerLayerTableWithBuckets(0, path, 0, path, w_bytes.len, n_rows, hd, ns, 2);
+
+    var out_q: [300 * hd]u8 = undefined;
+    var out_sc: [300 * ns]u8 = undefined;
+
+    // 2 distinct rows fit in the single 2-way set without evicting each other.
+    try store.gatherRows(0, &.{ 5, 19 }, out_q[0 .. 2 * hd], out_sc[0 .. 2 * ns]);
+    try store.gatherRows(0, &.{ 19, 5 }, out_q[0 .. 2 * hd], out_sc[0 .. 2 * ns]);
+    try std.testing.expectEqual(@as(u64, 2), store.tables[0].?.cache_misses);
+    try std.testing.expectEqual(@as(u64, 2), store.tables[0].?.cache_hits);
+
+    // Small batch (< 256) uses fast paired path.
+    const multi_rids = [_]u64{ 31, 0, 2, 1, 29, 3, 28, 30, 10, 11, 12, 1 };
+    try store.gatherRows(0, &multi_rids, out_q[0 .. multi_rids.len * hd], out_sc[0 .. multi_rids.len * ns]);
+    for (multi_rids, 0..) |rid, i| {
+        const exp_w = w_bytes[@as(usize, @intCast(rid)) * hd ..][0..hd];
+        const exp_s = s_bytes[@as(usize, @intCast(rid)) * ns ..][0..ns];
+        try std.testing.expectEqualSlices(u8, exp_w, out_q[i * hd ..][0..hd]);
+        try std.testing.expectEqualSlices(u8, exp_s, out_sc[i * ns ..][0..ns]);
+    }
+
+    // Large batch (>= 256) triggers ascending rid sort + contiguous coalescing (including adjacent runs).
+    var large_rids: [300]u64 = undefined;
+    for (0..300) |li| large_rids[li] = @intCast(330 - li);
+    try store.gatherRows(0, &large_rids, &out_q, &out_sc);
+    for (large_rids, 0..) |rid, i| {
+        const exp_w = w_bytes[@as(usize, @intCast(rid)) * hd ..][0..hd];
+        const exp_s = s_bytes[@as(usize, @intCast(rid)) * ns ..][0..ns];
+        try std.testing.expectEqualSlices(u8, exp_w, out_q[i * hd ..][0..hd]);
+        try std.testing.expectEqualSlices(u8, exp_s, out_sc[i * ns ..][0..ns]);
+    }
 }

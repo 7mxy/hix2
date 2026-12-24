@@ -204,9 +204,35 @@ fn checkPagesResidentLinux(ptr: [*]const u8, len: usize, page_size: usize) bool 
     return true;
 }
 
-fn madviseWillNeedLinux(ptr: [*]u8, len: usize) void {
-    if (comptime builtin.os.tag != .linux) return;
-    _ = linux.madvise(ptr, len, linux.MADV.WILLNEED);
+const F_RDADVISE: c_int = 44;
+
+const Radvisory = extern struct {
+    ra_offset: i64,
+    ra_count: c_int,
+};
+
+fn madviseWillNeedCompat(ptr: [*]u8, len: usize) void {
+    if (comptime builtin.os.tag == .linux) {
+        _ = linux.madvise(ptr, len, linux.MADV.WILLNEED);
+    } else if (comptime builtin.os.tag == .macos) {
+        const MADV_WILLNEED: c_int = 3;
+        const page = @max(std.heap.page_size_min, std.heap.pageSize());
+        const addr = @intFromPtr(ptr);
+        const aligned_addr = addr & ~(@as(usize, page) - 1);
+        const aligned_len = (addr + len) - aligned_addr;
+        const aligned_ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(aligned_addr);
+        _ = std.c.madvise(@ptrCast(aligned_ptr), aligned_len, MADV_WILLNEED);
+    }
+}
+
+fn adviseFdReadMacos(fd: std.posix.fd_t, file_off: u64, byte_len: usize) void {
+    if (comptime builtin.os.tag != .macos) return;
+    if (byte_len == 0) return;
+    var radv = Radvisory{
+        .ra_offset = @intCast(file_off),
+        .ra_count = @intCast(@min(byte_len, @as(usize, std.math.maxInt(c_int)))),
+    };
+    _ = std.c.fcntl(fd, F_RDADVISE, &radv);
 }
 
 /// Persistent non-blocking background NVMe Engram prefetch worker.
@@ -362,6 +388,14 @@ pub const EngramPrefetchWorker = struct {
         }
 
         if (!used_uring) {
+            if (comptime builtin.os.tag == .macos) {
+                for (runs) |run| {
+                    const shard = &(self.shards[run.table_idx] orelse continue);
+                    if (shard.desc.mapped_ptr == null) {
+                        adviseFdReadMacos(shard.desc.fd, shard.local_file_offset + run.local_offset, run.byte_len);
+                    }
+                }
+            }
             for (runs) |run| {
                 const shard = &(self.shards[run.table_idx] orelse continue);
                 if (shard.desc.mapped_ptr) |base| {
@@ -370,7 +404,7 @@ pub const EngramPrefetchWorker = struct {
                         skipped_pages += (run.byte_len + self.cfg.page_size - 1) / self.cfg.page_size;
                         continue;
                     }
-                    madviseWillNeedLinux(ptr, run.byte_len);
+                    madviseWillNeedCompat(ptr, run.byte_len);
                     batch_bytes += run.byte_len;
                     executed_runs += 1;
                 } else {

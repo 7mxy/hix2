@@ -60,8 +60,10 @@ constant uint32_t kHix2V6CodeMetaPacked[39] = {
 };
 #undef HIX2_V6_META
 
-constant uint32_t kHix2V6U24K0[4] = {0x9C08B7u, 0x21C301u, 0xBE79B1u, 0x93FDEDu};
-constant uint32_t kHix2V6U24K1[4] = {0xA3BAE7u, 0x541CA5u, 0x64AA37u, 0xB0A0D3u};
+#include "../common/hix2_metal_u24_k0.h"
+
+constant uint32_t kHix2V6U24K0[4] = HIX2_U24_K0_INIT;
+constant uint32_t kHix2V6U24K1[4] = HIX2_U24_K1_INIT;
 
 constant uint32_t kHix2V6P3Lut[12] = {
     0x3D362C1Au, 0x66544A43u, 0x3F3B352Bu, 0x554B4541u,

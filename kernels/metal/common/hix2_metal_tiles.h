@@ -314,30 +314,13 @@ struct KirMetalRv {
 };
 
 // ---------------------------------------------------------------------------
-// Optional Metal 4 / M5U NAX Wrapper (mpp::tensor_ops::matmul2d)
+// Optional Metal 4 / M5U NAX Wrappers (mpp::tensor_ops::matmul2d) & 3.2 fallback
 // ---------------------------------------------------------------------------
-#if HIX2_METAL_HAS_NAX
-template <int TileM_, int TileN_, int TileK_, int ExecSimdgroups_ = 4, bool TransA_ = false, bool TransB_ = true>
-struct KirMetalNaxMatmul2d {
-    static constant constexpr int kTileM = TileM_;
-    static constant constexpr int kTileN = TileN_;
-    static constant constexpr int kTileK = TileK_;
-    static constant constexpr int kExecSimdgroups = ExecSimdgroups_;
+} // namespace hix2_metal
 
-    static constexpr auto descriptor() {
-        return mpp::tensor_ops::matmul2d_descriptor(
-            TileM_,
-            TileN_,
-            TileK_,
-            TransA_,
-            TransB_,
-            false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    }
+#include "hix2_metal_nax.h"
 
-    using op_type = mpp::tensor_ops::matmul2d<descriptor(), metal::execution_simdgroups<ExecSimdgroups_>>;
-};
-#endif
+namespace hix2_metal {
 
 // Serpentine / column-group tile rasterization matching HIP KIR L2/SLC locality.
 template <int SwizzleWidth = 8>

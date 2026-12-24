@@ -656,6 +656,12 @@ pub const EngramPrefetchHint = struct {
     ngram_opt: ?*engram_mod.NgramHashState,
 };
 
+pub const BatchSlotRef = struct {
+    kv: *KvState,
+    start_pos: u32,
+    ngram: ?*engram_mod.NgramHashState = null,
+};
+
 const PrefetchEngramState = struct {
     active: bool = false,
     kv_window_va: u64 = 0,
@@ -1390,7 +1396,7 @@ pub const Runner = struct {
         tot += gate_buf_bytes + up_buf_bytes + 512; // gate_buf, up_buf
         tot += m * tk * h * 2 + 256; // routed_out
         tot += h * 2 + 256; // hidden_last
-        const verify_cap: usize = if (has_mtp) mtp_mod.MAX_DRAFT_BLOCK + 1 else 1;
+        const verify_cap: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
         const head_vocab_loc: usize = if (plan.head_sharded) mc.vocab_size / @max(tp_world, 1) else if (tp_rank == 0) mc.vocab_size else 0;
         tot += verify_cap * h * 2 + 256; // hidden_last verify extension (all ranks for mega HIX2_DSV41_MEGA=1)
         if (head_vocab_loc > 0) {
@@ -1465,7 +1471,7 @@ pub const Runner = struct {
             &.{};
         errdefer if (eids_host.len > 0) allocator.free(eids_host);
 
-        const verify_cap: usize = if (w_ranks[0].mtp != null) mtp_mod.MAX_DRAFT_BLOCK + 1 else 1;
+        const verify_cap: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
         const res_elem_bytes: usize = 4;
         const ranks = try allocator.alloc(RankState, dev_indices.len);
         errdefer allocator.free(ranks);
@@ -1942,7 +1948,7 @@ pub const Runner = struct {
 
     pub fn deinit(self: *Runner) void {
         self.cancelPrefetchEngram();
-        for (&self.engram_async_slots) |*st| st.join();
+        for (&self.engram_async_slots) |*st| st.deinit();
         for (&self.decode_graphs) |*gs| gs.deinit(self.allocator);
         for (&self.verify_graphs) |*gs| gs.deinit(self.allocator);
         for (&self.mega_sessions) |*ms| ms.deinit();
@@ -1994,6 +2000,14 @@ pub const Runner = struct {
     }
 
     const AsyncEngramState = struct {
+        io: std.Io = std.Io.Threaded.global_single_threaded.io(),
+        mu: std.Io.Mutex = .init,
+        cv: std.Io.Condition = .init,
+        has_job: bool = false,
+        job_done: bool = true,
+        stop_req: bool = false,
+        worker: ?std.Thread = null,
+
         er: *engram_mod.EngramRuntimeData = undefined,
         ea_host: [*]u8 = undefined,
         raw_q_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
@@ -2007,7 +2021,26 @@ pub const Runner = struct {
         m_tokens: usize = 0,
         ready: [engram_mod.MAX_ENGRAM_LAYERS]std.atomic.Value(bool) = @splat(std.atomic.Value(bool).init(false)),
         err: ?anyerror = null,
-        thread: ?std.Thread = null,
+
+        fn workerMain(st: *@This()) void {
+            while (true) {
+                st.mu.lockUncancelable(st.io);
+                while (!st.has_job and !st.stop_req) {
+                    st.cv.waitUncancelable(st.io, &st.mu);
+                }
+                const should_stop = st.stop_req and !st.has_job;
+                if (!should_stop) st.has_job = false;
+                st.mu.unlock(st.io);
+                if (should_stop) return;
+
+                st.run();
+
+                st.mu.lockUncancelable(st.io);
+                st.job_done = true;
+                st.cv.broadcast(st.io);
+                st.mu.unlock(st.io);
+            }
+        }
 
         fn run(st: *@This()) void {
             for (0..st.er.layout.n_layers) |es| {
@@ -2046,10 +2079,25 @@ pub const Runner = struct {
             if (st.err) |e| return e;
         }
 
+        fn waitIdle(st: *@This()) void {
+            if (st.worker == null) return;
+            st.mu.lockUncancelable(st.io);
+            while (!st.job_done) st.cv.waitUncancelable(st.io, &st.mu);
+            st.mu.unlock(st.io);
+        }
+
         fn join(st: *@This()) void {
-            if (st.thread) |th| {
+            st.waitIdle();
+        }
+
+        fn deinit(st: *@This()) void {
+            if (st.worker) |th| {
+                st.mu.lockUncancelable(st.io);
+                st.stop_req = true;
+                st.cv.broadcast(st.io);
+                st.mu.unlock(st.io);
                 th.join();
-                st.thread = null;
+                st.worker = null;
             }
         }
     };
@@ -2061,18 +2109,40 @@ pub const Runner = struct {
         }
     }
 
-    fn startEngramAsync(
+    fn computeEngramRowIds(
         self: *Runner,
+        er: *const engram_mod.EngramRuntimeData,
         tokens: []const u32,
         start_pos: u32,
         ngram_opt: ?*engram_mod.NgramHashState,
-        buf_idx: u1,
-        out_state: *AsyncEngramState,
-    ) !bool {
-        if (self.rcfg.allow_no_engram) return false;
-        const rk0 = &self.ranks[0];
-        const er = if (rk0.w.engram) |*e| e else return false;
-        out_state.join();
+        batch_slots_opt: ?[]const BatchSlotRef,
+        row_base_off: usize,
+        slot_stride: usize,
+    ) !void {
+        const m_tokens = tokens.len;
+        if (batch_slots_opt) |bs| {
+            if (bs.len != m_tokens) return error.LengthMismatch;
+            for (bs, 0..) |bs_ref, bi| {
+                var tmp_ng: engram_mod.NgramHashState = undefined;
+                var ng: *engram_mod.NgramHashState = undefined;
+                var own_ng = false;
+                if (bs_ref.ngram) |ext_ng| {
+                    ng = ext_ng;
+                } else {
+                    tmp_ng = engram_mod.NgramHashState.init(self.allocator);
+                    own_ng = true;
+                    ng = &tmp_ng;
+                }
+                defer if (own_ng) tmp_ng.deinit();
+                const hash_start: u32 = if (own_ng) 0 else bs_ref.start_pos;
+                for (0..er.layout.n_layers) |es| {
+                    const n_cols = er.layout.layers[es].n_hash_cols;
+                    const row_ids = self.engram_row_ids_host[row_base_off + es * slot_stride + bi * n_cols ..][0..n_cols];
+                    try ng.computeLayerHashes(&er.layout, &er.tmap, tokens[bi .. bi + 1], hash_start, null, es, row_ids);
+                }
+            }
+            return;
+        }
         var tmp_ng: engram_mod.NgramHashState = undefined;
         var ng: *engram_mod.NgramHashState = undefined;
         var own_ng = false;
@@ -2086,16 +2156,33 @@ pub const Runner = struct {
         defer if (own_ng) tmp_ng.deinit();
 
         const hash_start: u32 = if (own_ng) 0 else start_pos;
-        const m_tokens = tokens.len;
-        const ea = rk0.engram_arena orelse return error.MissingHostPtr;
-        const ea_host = ea.buf.host_ptr orelse return error.MissingHostPtr;
-        const slot_stride = self.engram_row_slot_stride;
-        const row_base_off = @as(usize, buf_idx) * er.layout.n_layers * slot_stride;
         for (0..er.layout.n_layers) |es| {
             const n_cols = er.layout.layers[es].n_hash_cols;
             const row_ids = self.engram_row_ids_host[row_base_off + es * slot_stride ..][0 .. m_tokens * n_cols];
             try ng.computeLayerHashes(&er.layout, &er.tmap, tokens, hash_start, null, es, row_ids);
         }
+    }
+
+    fn startEngramAsync(
+        self: *Runner,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        batch_slots_opt: ?[]const BatchSlotRef,
+        buf_idx: u1,
+        out_state: *AsyncEngramState,
+    ) !bool {
+        if (self.rcfg.allow_no_engram) return false;
+        const rk0 = &self.ranks[0];
+        const er = if (rk0.w.engram) |*e| e else return false;
+        out_state.waitIdle();
+
+        const m_tokens = tokens.len;
+        const ea = rk0.engram_arena orelse return error.MissingHostPtr;
+        const ea_host = ea.buf.host_ptr orelse return error.MissingHostPtr;
+        const slot_stride = self.engram_row_slot_stride;
+        const row_base_off = @as(usize, buf_idx) * er.layout.n_layers * slot_stride;
+        try self.computeEngramRowIds(er, tokens, start_pos, ngram_opt, batch_slots_opt, row_base_off, slot_stride);
         var rank_ea_hosts: [abi.HIX2_TP_MAX_WORLD]?[*]u8 = @splat(null);
         var rank_raw_q_s: [abi.HIX2_TP_MAX_WORLD][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
         var rank_raw_sc_s: [abi.HIX2_TP_MAX_WORLD][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
@@ -2105,20 +2192,31 @@ pub const Runner = struct {
             rank_raw_q_s[ri] = rk.engram_raw_q_s[buf_idx];
             rank_raw_sc_s[ri] = rk.engram_raw_sc_s[buf_idx];
         }
-        out_state.* = .{
-            .er = er,
-            .ea_host = ea_host,
-            .raw_q_s = rk0.engram_raw_q_s[buf_idx],
-            .raw_sc_s = rk0.engram_raw_sc_s[buf_idx],
-            .n_ranks = self.ranks.len,
-            .rank_ea_hosts = rank_ea_hosts,
-            .rank_raw_q_s = rank_raw_q_s,
-            .rank_raw_sc_s = rank_raw_sc_s,
-            .row_ids_base = self.engram_row_ids_host[row_base_off..].ptr,
-            .slot_stride = slot_stride,
-            .m_tokens = m_tokens,
-        };
-        out_state.thread = try std.Thread.spawn(.{}, AsyncEngramState.run, .{out_state});
+        if (out_state.worker == null) {
+            out_state.stop_req = false;
+            out_state.has_job = false;
+            out_state.job_done = true;
+            out_state.worker = try std.Thread.spawn(.{}, AsyncEngramState.workerMain, .{out_state});
+        }
+        out_state.er = er;
+        out_state.ea_host = ea_host;
+        out_state.raw_q_s = rk0.engram_raw_q_s[buf_idx];
+        out_state.raw_sc_s = rk0.engram_raw_sc_s[buf_idx];
+        out_state.n_ranks = self.ranks.len;
+        out_state.rank_ea_hosts = rank_ea_hosts;
+        out_state.rank_raw_q_s = rank_raw_q_s;
+        out_state.rank_raw_sc_s = rank_raw_sc_s;
+        out_state.row_ids_base = self.engram_row_ids_host[row_base_off..].ptr;
+        out_state.slot_stride = slot_stride;
+        out_state.m_tokens = m_tokens;
+        out_state.err = null;
+        for (&out_state.ready) |*r| r.store(false, .monotonic);
+
+        out_state.mu.lockUncancelable(out_state.io);
+        out_state.job_done = false;
+        out_state.has_job = true;
+        out_state.cv.signal(out_state.io);
+        out_state.mu.unlock(out_state.io);
         return true;
     }
 
@@ -2132,7 +2230,7 @@ pub const Runner = struct {
         if (hint.tokens.len == 0 or hint.tokens.len > self.rcfg.max_chunk) return;
         if (rk0.w.has_offloaded_moe or self.prof_phases or self.rcfg.allow_no_engram or rk0.w.engram == null) return;
         self.cancelPrefetchEngram();
-        if (try self.startEngramAsync(hint.tokens, hint.start_pos, hint.ngram_opt, buf_idx, &self.engram_async_slots[buf_idx])) {
+        if (try self.startEngramAsync(hint.tokens, hint.start_pos, hint.ngram_opt, null, buf_idx, &self.engram_async_slots[buf_idx])) {
             self.prefetch_eng = .{
                 .active = true,
                 .kv_window_va = kv.window_va,
@@ -2150,31 +2248,21 @@ pub const Runner = struct {
         tokens: []const u32,
         start_pos: u32,
         ngram_opt: ?*engram_mod.NgramHashState,
+        batch_slots_opt: ?[]const BatchSlotRef,
     ) !void {
         if (self.rcfg.allow_no_engram) return;
         const rk0 = &self.ranks[0];
         const er = if (rk0.w.engram) |*e| e else return;
-        var tmp_ng: engram_mod.NgramHashState = undefined;
-        var ng: *engram_mod.NgramHashState = undefined;
-        var own_ng = false;
-        if (ngram_opt) |ext_ng| {
-            ng = ext_ng;
-        } else {
-            tmp_ng = engram_mod.NgramHashState.init(self.allocator);
-            own_ng = true;
-            ng = &tmp_ng;
-        }
-        defer if (own_ng) tmp_ng.deinit();
 
-        const hash_start: u32 = if (own_ng) 0 else start_pos;
         const m_tokens = tokens.len;
+        const slot_stride = self.engram_row_slot_stride;
+        try self.computeEngramRowIds(er, tokens, start_pos, ngram_opt, batch_slots_opt, 0, slot_stride);
         const ea0 = rk0.engram_arena orelse return error.MissingHostPtr;
         const ea0_host = ea0.buf.host_ptr orelse return error.MissingHostPtr;
         for (0..er.layout.n_layers) |es| {
             const tbl = er.nvme.tables[es] orelse return error.MissingEngramWeights;
             const n_cols = er.layout.layers[es].n_hash_cols;
-            const row_ids = self.engram_row_ids_host[0 .. m_tokens * n_cols];
-            try ng.computeLayerHashes(&er.layout, &er.tmap, tokens, hash_start, null, es, row_ids);
+            const row_ids = self.engram_row_ids_host[es * slot_stride ..][0 .. m_tokens * n_cols];
             const q_buf = ea0_host + rk0.engram_raw_q_s[0][es].offset;
             const sc_buf = ea0_host + rk0.engram_raw_sc_s[0][es].offset;
             const q_bytes = m_tokens * n_cols * tbl.head_dim;
@@ -4446,6 +4534,875 @@ pub const Runner = struct {
         }
     }
 
+    fn submitKvPublishSlot(
+        self: *const Runner,
+        rk: *const RankState,
+        rkv: *const RankKvState,
+        lay: *const weights_mod.LayerWeights,
+        slot_m: u32,
+        slot_pos: u32,
+        comp_kv_tmp_va: u64,
+        comp_gate_tmp_va: u64,
+        patches_out: ?*std.ArrayList(DecodePatch),
+        active_graph: *const ?aql_graph.AqlGraph,
+    ) !void {
+        const mc = &self.ranks[0].w.mc;
+        const head_dim = mc.head_dim;
+        const idx_dim = mc.indexer_head_dim;
+        const eps = mc.rms_norm_eps;
+        const ratio = lay.compress_ratio;
+        const mtl = rk.k.metal;
+        const can_record_patch = (patches_out != null);
+        const owner = lay.kv_source_slot.?;
+        const comp = lay.compressor.?;
+        const idxr = lay.indexer.?;
+
+        var new_rows: u32 = 0;
+        const row_start: u32 = slot_pos / ratio;
+        const main_stage_base: u64 = if (rkv.main_kv_is_i8)
+            rk.comp_kv_stage_va
+        else if (rkv.kv_stream) |*ks|
+            ks.hostOwnerVa(owner) + @as(u64, row_start) * head_dim * 2
+        else
+            rkv.main_kv_vas[owner] + @as(u64, row_start) * head_dim * 2;
+        if (ratio == 1) {
+            new_rows = slot_m;
+            const cp_elems = slot_m * head_dim;
+            try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                .src_va = comp_kv_tmp_va,
+                .dst_va = main_stage_base,
+                .n_elems = cp_elems,
+                .pad0 = 0,
+            });
+            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_copy_dst, .owner = @intCast(owner), .ratio = ratio });
+        } else {
+            var tok_off: u32 = 0;
+            if ((slot_pos & 1) == 1) {
+                try self.sub(rk, rk.k.copy_rows, .{ (head_dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                    .src_va = comp_kv_tmp_va,
+                    .dst_va = rkv.partial_kv_vas[owner] + head_dim * 2,
+                    .n_elems = head_dim,
+                    .pad0 = 0,
+                });
+                try self.sub(rk, rk.k.copy_rows, .{ (head_dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                    .src_va = comp_gate_tmp_va,
+                    .dst_va = rkv.partial_gate_vas[owner] + head_dim * 2,
+                    .n_elems = head_dim,
+                    .pad0 = 0,
+                });
+                try self.sub(rk, rk.k.compress_pool, .{ 1, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CompressPoolArgs{
+                    .kv_pairs_va = rkv.partial_kv_vas[owner],
+                    .gate_pairs_va = rkv.partial_gate_vas[owner],
+                    .out_va = main_stage_base,
+                    .n_pairs = 1,
+                    .hidden = head_dim,
+                });
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_comp_out, .owner = @intCast(owner), .ratio = ratio });
+                new_rows += 1;
+                tok_off = 1;
+            }
+            const rem = slot_m - tok_off;
+            const rem_pairs = rem / 2;
+            if (rem_pairs > 0) {
+                const tok_byte = @as(u64, tok_off) * head_dim * 2;
+                try self.sub(rk, rk.k.compress_pool, .{ rem_pairs, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CompressPoolArgs{
+                    .kv_pairs_va = comp_kv_tmp_va + tok_byte,
+                    .gate_pairs_va = comp_gate_tmp_va + tok_byte,
+                    .out_va = main_stage_base + @as(u64, new_rows) * head_dim * 2,
+                    .n_pairs = rem_pairs,
+                    .hidden = head_dim,
+                });
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_comp_out, .owner = @intCast(owner), .row_delta = @intCast(new_rows), .ratio = ratio });
+                new_rows += rem_pairs;
+            }
+            if ((rem & 1) == 1) {
+                const tail_byte = @as(u64, slot_m - 1) * head_dim * 2;
+                try self.sub(rk, rk.k.copy_rows, .{ (head_dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                    .src_va = comp_kv_tmp_va + tail_byte,
+                    .dst_va = rkv.partial_kv_vas[owner],
+                    .n_elems = head_dim,
+                    .pad0 = 0,
+                });
+                try self.sub(rk, rk.k.copy_rows, .{ (head_dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                    .src_va = comp_gate_tmp_va + tail_byte,
+                    .dst_va = rkv.partial_gate_vas[owner],
+                    .n_elems = head_dim,
+                    .pad0 = 0,
+                });
+            }
+        }
+
+        if (new_rows > 0) {
+            const main_dst_va = main_stage_base;
+            const idx_dst_va = rkv.index_k_vas[owner] + @as(u64, row_start) * idx_dim * 2;
+            try self.sub(rk, rk.k.rmsnorm, .{ new_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                .x_va = main_dst_va,
+                .w_va = comp.norm_va,
+                .out_va = main_dst_va,
+                .m_tokens = new_rows,
+                .hidden = head_dim,
+                .in_stride = head_dim,
+                .out_stride = head_dim,
+                .w_is_bf16 = @intFromBool(comp.norm_is_bf16),
+                .in_is_f32 = 0,
+                .out_is_f32 = 0,
+                .eps = eps,
+            });
+            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_rmsnorm, .owner = @intCast(owner), .ratio = ratio });
+
+            if (rk.w.quant_mode == .hi2_v6 or (!self.is_metal and rk.w.quant_mode == .trellismx)) {
+                try self.quantizeAct(rk, main_dst_va, new_rows, head_dim, rk.x_i8_va, rk.x_sc_va);
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{
+                    .ka_off = 0,
+                    .kind = if (rk.w.quant_mode == .trellismx) .kv_quant_i8_row_x else .kv_quant_x,
+                    .owner = @intCast(owner),
+                    .ratio = ratio,
+                });
+            }
+            try self.submitMat(rk, idxr.wk.?, main_dst_va, rk.x_i8_va, rk.x_sc_va, new_rows, idx_dst_va);
+            if (can_record_patch) {
+                switch (idxr.wk.?) {
+                    .hi2v6 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_idx_wk_out, .owner = @intCast(owner), .ratio = ratio }),
+                    .i8_blk => try recordPatch(patches_out, active_graph, .{
+                        .ka_off = 0,
+                        .kind = if (new_rows <= 8) .kv_i8_blk_wk_out else .kv_i8_blk_pf_wk_out,
+                        .owner = @intCast(owner),
+                        .ratio = ratio,
+                    }),
+                    .mxfp4 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp4_wk, .owner = @intCast(owner), .ratio = ratio }),
+                    .mxfp8 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp8_wk, .owner = @intCast(owner), .ratio = ratio }),
+                    .f16_or_bf16 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_dense_wk, .owner = @intCast(owner), .ratio = ratio }),
+                }
+            }
+            try self.sub(rk, rk.k.rmsnorm, .{ new_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                .x_va = idx_dst_va,
+                .w_va = idxr.k_norm_va,
+                .out_va = idx_dst_va,
+                .m_tokens = new_rows,
+                .hidden = idx_dim,
+                .in_stride = idx_dim,
+                .out_stride = idx_dim,
+                .w_is_bf16 = @intFromBool(idxr.k_norm_is_bf16),
+                .in_is_f32 = 0,
+                .out_is_f32 = 0,
+                .eps = eps,
+            });
+            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_rmsnorm, .owner = @intCast(owner | 0x80), .ratio = ratio });
+            try self.sub(rk, rk.k.rope_partial, .{ 1, new_rows, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                .x_va = idx_dst_va,
+                .m_tokens = new_rows,
+                .n_heads = 1,
+                .head_dim = idx_dim,
+                .rope_dim = mc.qk_rope_head_dim,
+                .start_pos = row_start * ratio,
+                .pos_stride = ratio,
+                .inverse = 0,
+                .compressed = 1,
+                .orig_max_pos = mc.rope_compress_orig_max_pos,
+                .theta = mc.compress_rope_theta,
+                .factor = mc.rope_compress_factor,
+                .beta_fast = mc.rope_compress_beta_fast,
+                .beta_slow = mc.rope_compress_beta_slow,
+                .pad0 = 0,
+            });
+            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_rope_idx, .owner = @intCast(owner), .ratio = ratio });
+            if (mtl != null and mtl.?.idx_k_quant_i8 != null and rkv.index_k_i8_vas[owner] != 0 and idx_dim <= 128) {
+                try self.sub(rk, mtl.?.idx_k_quant_i8.?, .{ new_rows, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Int8QuantizeArgs{
+                    .src_f16_va = idx_dst_va,
+                    .dst_i8_va = rkv.index_k_i8_vas[owner] + @as(u64, row_start) * idx_dim,
+                    .dst_sc_va = rkv.index_k_sc_vas[owner] + @as(u64, row_start) * 2,
+                    .n_rows = new_rows,
+                    .dim = idx_dim,
+                    .group_size = idx_dim,
+                    .pad0 = 0,
+                });
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_idx_quant_i8, .owner = @intCast(owner), .ratio = ratio });
+            }
+
+            try self.sub(rk, rk.k.rope_partial, .{ 1, new_rows, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                .x_va = main_dst_va,
+                .m_tokens = new_rows,
+                .n_heads = 1,
+                .head_dim = head_dim,
+                .rope_dim = mc.qk_rope_head_dim,
+                .start_pos = row_start * ratio,
+                .pos_stride = ratio,
+                .inverse = 0,
+                .compressed = 1,
+                .orig_max_pos = mc.rope_compress_orig_max_pos,
+                .theta = mc.compress_rope_theta,
+                .factor = mc.rope_compress_factor,
+                .beta_fast = mc.rope_compress_beta_fast,
+                .beta_slow = mc.rope_compress_beta_slow,
+                .pad0 = 0,
+            });
+            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_rope_main, .owner = @intCast(owner), .ratio = ratio });
+            if (!self.is_metal and rk.use_i8_idx and rkv.index_k_i8_vas[owner] != 0 and rk.k.indexer_quant_i8 != null) {
+                try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (new_rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                    .src_f16_va = idx_dst_va,
+                    .dst_i8_va = rkv.index_k_i8_vas[owner] + @as(u64, row_start) * idx_dim,
+                    .dst_sc_va = rkv.index_k_sc_vas[owner] + @as(u64, row_start) * 4,
+                    .n_rows = new_rows,
+                    .head_dim = idx_dim,
+                    .src_stride = idx_dim,
+                    .pad0 = 0,
+                });
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_quant_k_i8, .owner = @intCast(owner), .ratio = ratio });
+            }
+            if (rkv.main_kv_is_i8 and rk.k.kv_quant_i8_g32 != null) {
+                try self.sub(rk, rk.k.kv_quant_i8_g32.?, .{ new_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvQuantI8G32Args{
+                    .src_f16_va = main_dst_va,
+                    .dst_i8_va = rkv.main_kv_vas[owner] + @as(u64, row_start) * rkv.main_kv_row_bytes,
+                    .n_rows = new_rows,
+                    .head_dim = head_dim,
+                    .src_stride = head_dim,
+                    .pad0 = 0,
+                });
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_quant_i8_dst, .owner = @intCast(owner), .ratio = ratio });
+            }
+            if (mtl != null and mtl.?.kv_quant_i8_g32 != null and rkv.main_kv_i8_vas[owner] != 0 and (head_dim & 31) == 0) {
+                try self.sub(rk, mtl.?.kv_quant_i8_g32.?, .{ new_rows, 1, 1 }, .{ 512, 1, 1 }, abi.Hix2Ds41Int8QuantizeArgs{
+                    .src_f16_va = main_dst_va,
+                    .dst_i8_va = rkv.main_kv_i8_vas[owner] + @as(u64, row_start) * head_dim,
+                    .dst_sc_va = rkv.main_kv_sc_vas[owner] + @as(u64, row_start) * (head_dim / 32) * 2,
+                    .n_rows = new_rows,
+                    .dim = head_dim,
+                    .group_size = 32,
+                    .pad0 = 0,
+                });
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_main_quant_i8, .owner = @intCast(owner), .ratio = ratio });
+            }
+        }
+    }
+
+    fn submitIndexerScoreAndTopk(
+        self: *const Runner,
+        rk: *const RankState,
+        rkv: *const RankKvState,
+        lay: *const weights_mod.LayerWeights,
+        li: usize,
+        m_loc: u32,
+        slice_start_pos: u32,
+        m_start_global: u32,
+        q_idx_base: u64,
+        out_sel_base: u64,
+        cand_mask_stride: u32,
+        use_i8_idx_now: bool,
+        can_record_patch: bool,
+        patches_out: ?*std.ArrayList(DecodePatch),
+        active_graph: *const ?aql_graph.AqlGraph,
+    ) !void {
+        const mc = &self.ranks[0].w.mc;
+        const idx_heads = mc.indexer_n_heads;
+        const idx_dim = mc.indexer_head_dim;
+        const idx_topk = mc.indexer_budget;
+        const idx_w_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(idx_heads * idx_dim)));
+        const mtl = rk.k.metal;
+        const ratio = lay.compress_ratio;
+        const kv_owner = lay.kv_source_slot.?;
+        const max_c_rows: u32 = (slice_start_pos + m_loc) / ratio;
+        const use_cand: u32 = if (mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id))) 1 else 0;
+        const is_cand_src: bool = (mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
+
+        const use_radix_topk = (!self.is_metal and rk.k.indexer_topk_radix != null);
+        const use_compact_cand = use_radix_topk and (use_cand != 0) and (rk.cand_idx_cap > 0);
+        const use_compact_score = use_i8_idx_now and use_compact_cand and (rk.k.indexer_score_i8_compact != null);
+        const score_stride_now: u32 = if (use_compact_score) rk.cand_idx_cap else max_c_rows;
+        const sub_cap: u32 = if (use_compact_score)
+            deriveDynamicIdxSubChunk(rk.scores_cap_floats, rk.cand_idx_cap, m_loc, 1)
+        else if (can_record_patch)
+            rk.idx_sub_chunk
+        else
+            deriveDynamicIdxSubChunk(rk.scores_cap_floats, max_c_rows, m_loc, 64);
+
+        var idx_m0: u32 = 0;
+        while (idx_m0 < m_loc) : (idx_m0 += sub_cap) {
+            const sub_m: u32 = @min(sub_cap, m_loc - idx_m0);
+            const global_m0: u32 = m_start_global + idx_m0;
+            const sub_q_va = q_idx_base + @as(u64, idx_m0) * idx_heads * idx_dim * 2;
+            const sub_w_va = rk.w_idx_va + @as(u64, global_m0) * idx_heads * 2;
+            const sub_cand_va = rk.cand_mask_va + @as(u64, global_m0) * cand_mask_stride;
+            const sub_cand_idx_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_idx_va + @as(u64, global_m0) * rk.cand_idx_cap * 4 else 0;
+            const sub_cand_cnt_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_cnt_va + @as(u64, global_m0) * 4 else 0;
+            const sub_sel_va = out_sel_base + @as(u64, idx_m0) * idx_topk * 4;
+            const sub_start_pos = slice_start_pos + idx_m0;
+
+            const max_cand_blocks: u32 = if (mc.candidate_block_size > 0) (max_c_rows + mc.candidate_block_size - 1) / mc.candidate_block_size else 0;
+            const use_w6a_crows: bool = mtl != null and self.is_metal and self.ranks.len == 1 and
+                m_loc <= 8 and sub_m == m_loc and
+                idx_topk <= 2048 and
+                mc.candidate_topk_blocks <= 2048 and
+                mc.candidate_block_size > 0 and
+                max_cand_blocks <= 65536 and
+                rkv.cand_row_stride > 0 and
+                rkv.cand_rows_va != 0 and rkv.cand_len_va != 0 and rkv.topk_ws_va != 0 and
+                mtl.?.indexer_topk_p1 != null and mtl.?.indexer_topk_fin != null and
+                mtl.?.idx_k_quant_i8 != null and
+                mtl.?.indexer_score_i8_m1_nax != null and rkv.index_k_i8_vas[kv_owner] != 0 and
+                idx_dim == 128 and idx_heads <= 32;
+
+            if (use_w6a_crows and use_cand != 0) {
+                const crs = rkv.cand_row_stride;
+                try self.sub(rk, mtl.?.indexer_score_i8_m1_nax.?, .{ (crs + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerScoreI8CrowsArgs{
+                    .q_idx_va = sub_q_va,
+                    .weights_va = sub_w_va,
+                    .k_idx_i8_va = rkv.index_k_i8_vas[kv_owner],
+                    .k_idx_sc_va = rkv.index_k_sc_vas[kv_owner],
+                    .cand_rows_va = rkv.cand_rows_va,
+                    .cand_len_va = rkv.cand_len_va,
+                    .cand_mask_va = 0,
+                    .out_scores_va = rk.scores_va,
+                    .m_tokens = sub_m,
+                    .kv_len = max_c_rows,
+                    .out_stride = crs,
+                    .n_heads = idx_heads,
+                    .head_dim = idx_dim,
+                    .cand_row_stride = crs,
+                    .start_pos = sub_start_pos,
+                    .ratio = ratio,
+                    .weight_scale = idx_w_scale,
+                    .use_cand_mask = 0,
+                });
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_crows, .ratio = ratio, .m_tokens = sub_m });
+                try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkMultiArgs{
+                    .scores_va = rk.scores_va,
+                    .out_indices_va = sub_sel_va,
+                    .out_cand_va = 0,
+                    .out_cand_rows_va = rkv.cand_rows_va,
+                    .out_cand_len_va = rkv.cand_len_va,
+                    .scratch_va = rkv.topk_ws_va,
+                    .m_tokens = sub_m,
+                    .score_stride = crs,
+                    .start_pos = sub_start_pos,
+                    .ratio = ratio,
+                    .fixed_kv_len = max_c_rows,
+                    .topk = idx_topk,
+                    .candidate_blocks = 0,
+                    .block_size = mc.candidate_block_size,
+                    .cand_row_stride = crs,
+                    .n_tg = 0,
+                });
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 1, .ratio = ratio, .m_tokens = sub_m });
+            } else {
+                if (use_compact_score) {
+                    const compact_args = abi.Hix2Ds41IndexerScoreI8CompactArgs{
+                        .q_i8_va = rk.q_idx_i8_va + @as(u64, idx_m0) * idx_heads * idx_dim,
+                        .q_sc_va = rk.q_idx_sc_va + @as(u64, idx_m0) * idx_heads * 4,
+                        .weights_va = sub_w_va,
+                        .k_i8_va = rkv.index_k_i8_vas[kv_owner],
+                        .k_sc_va = rkv.index_k_sc_vas[kv_owner],
+                        .in_cand_idx_va = sub_cand_idx_va,
+                        .in_cand_cnt_va = sub_cand_cnt_va,
+                        .out_scores_va = rk.scores_va,
+                        .m_tokens = sub_m,
+                        .kv_len = max_c_rows,
+                        .in_cand_stride = rk.cand_idx_cap,
+                        .n_heads = idx_heads,
+                        .head_dim = idx_dim,
+                        .start_pos = sub_start_pos,
+                        .ratio = ratio,
+                        .weight_scale = idx_w_scale,
+                    };
+                    try self.sub(rk, rk.k.indexer_score_i8_compact.?, .{ (rk.cand_idx_cap + 127) / 128, sub_m, 1 }, .{ 256, 1, 1 }, compact_args);
+                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_compact, .ratio = ratio, .m_tokens = sub_m });
+                } else if (!self.is_metal and use_i8_idx_now) {
+                    const idx_i8_args = abi.Hix2Ds41IndexerScoreI8Args{
+                        .q_i8_va = rk.q_idx_i8_va + @as(u64, idx_m0) * idx_heads * idx_dim,
+                        .q_sc_va = rk.q_idx_sc_va + @as(u64, idx_m0) * idx_heads * 4,
+                        .weights_va = sub_w_va,
+                        .k_i8_va = rkv.index_k_i8_vas[kv_owner],
+                        .k_sc_va = rkv.index_k_sc_vas[kv_owner],
+                        .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
+                        .out_scores_va = rk.scores_va,
+                        .m_tokens = sub_m,
+                        .kv_len = max_c_rows,
+                        .max_kv_stride = max_c_rows,
+                        .n_heads = idx_heads,
+                        .head_dim = idx_dim,
+                        .use_cand_mask = use_cand,
+                        .start_pos = sub_start_pos,
+                        .ratio = ratio,
+                        .weight_scale = idx_w_scale,
+                        .pad0 = 0,
+                    };
+                    if (rk.k.indexer_score_i8_bm64 != null) {
+                        try self.sub(rk, rk.k.indexer_score_i8_bm64.?, .{ (max_c_rows + 127) / 128, (sub_m + 63) / 64, 1 }, .{ 256, 1, 1 }, idx_i8_args);
+                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8, .ratio = ratio, .m_tokens = sub_m });
+                    } else {
+                        try self.sub(rk, rk.k.indexer_score_i8_bm32_bn64_h4.?, .{ (max_c_rows + 63) / 64, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_i8_args);
+                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_bn64, .ratio = ratio, .m_tokens = sub_m });
+                    }
+                } else {
+                    const idx_args = abi.Hix2Ds41IndexerScoreArgs{
+                        .q_idx_va = sub_q_va,
+                        .weights_va = sub_w_va,
+                        .k_idx_va = rkv.index_k_vas[kv_owner],
+                        .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
+                        .out_scores_va = rk.scores_va,
+                        .m_tokens = sub_m,
+                        .kv_len = max_c_rows,
+                        .max_kv_stride = max_c_rows,
+                        .n_heads = idx_heads,
+                        .head_dim = idx_dim,
+                        .use_cand_mask = use_cand,
+                        .start_pos = sub_start_pos,
+                        .ratio = ratio,
+                        .weight_scale = idx_w_scale,
+                        .pad0 = 0,
+                    };
+                    if (mtl != null and idx_dim == 128 and sub_m >= 2) {
+                        try self.sub(rk, mtl.?.indexer_score_nax, .{ (max_c_rows + 31) / 32, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_args);
+                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
+                    } else if (mtl != null and idx_dim == 128 and idx_heads <= 32 and mtl.?.indexer_score_m1_nax != null) {
+                        try self.sub(rk, mtl.?.indexer_score_m1_nax.?, .{ (max_c_rows + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, idx_args);
+                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
+                    } else {
+                        const use_b8 = (!self.is_metal and idx_heads <= 32 and idx_dim == 128);
+                        const use_bm32 = use_b8 and sub_m >= 8 and (rk.k.indexer_score_bm32 != null);
+                        const idx_kern = if (use_bm32) rk.k.indexer_score_bm32.? else if (use_b8) rk.k.indexer_score_b8 else rk.k.indexer_score;
+                        const idx_gx: u32 = if (use_b8) (max_c_rows + 7) / 8 else max_c_rows;
+                        const idx_gy: u32 = if (use_bm32) (sub_m + 31) / 32 else sub_m;
+                        const idx_bx: u32 = if (use_b8) 256 else 32;
+                        try self.sub(rk, idx_kern, .{ idx_gx, idx_gy, 1 }, .{ idx_bx, 1, 1 }, idx_args);
+                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score, .ratio = ratio, .m_tokens = sub_m });
+                    }
+                }
+
+                if (use_w6a_crows and is_cand_src) {
+                    const tk_m = abi.Hix2Ds41IndexerTopkMultiArgs{
+                        .scores_va = rk.scores_va,
+                        .out_indices_va = sub_sel_va,
+                        .out_cand_va = sub_cand_va,
+                        .out_cand_rows_va = rkv.cand_rows_va,
+                        .out_cand_len_va = rkv.cand_len_va,
+                        .scratch_va = rkv.topk_ws_va,
+                        .m_tokens = sub_m,
+                        .score_stride = max_c_rows,
+                        .start_pos = sub_start_pos,
+                        .ratio = ratio,
+                        .fixed_kv_len = max_c_rows,
+                        .topk = idx_topk,
+                        .candidate_blocks = mc.candidate_topk_blocks,
+                        .block_size = mc.candidate_block_size,
+                        .cand_row_stride = rkv.cand_row_stride,
+                        .n_tg = 16,
+                    };
+                    try self.sub(rk, mtl.?.indexer_topk_p1.?, .{ 16, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
+                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
+                    try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
+                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
+                } else if (use_radix_topk) {
+                    try self.sub(rk, rk.k.indexer_topk_radix.?, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkRadixArgs{
+                        .scores_va = rk.scores_va,
+                        .out_indices_va = sub_sel_va,
+                        .out_cand_va = if (is_cand_src) sub_cand_va else 0,
+                        .in_cand_idx_va = if (use_compact_cand) sub_cand_idx_va else 0,
+                        .in_cand_cnt_va = if (use_compact_cand) sub_cand_cnt_va else 0,
+                        .out_cand_idx_va = if (is_cand_src) sub_cand_idx_va else 0,
+                        .out_cand_cnt_va = if (is_cand_src) sub_cand_cnt_va else 0,
+                        .m_tokens = sub_m,
+                        .score_stride = score_stride_now,
+                        .start_pos = sub_start_pos,
+                        .ratio = ratio,
+                        .fixed_kv_len = max_c_rows,
+                        .topk = idx_topk,
+                        .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
+                        .block_size = mc.candidate_block_size,
+                        .in_cand_stride = if (use_compact_cand) rk.cand_idx_cap else 0,
+                        .in_cand_len = 0,
+                        .out_cand_stride = if (is_cand_src) rk.cand_idx_cap else 0,
+                        .cand_mode = if (use_compact_score) 2 else if (use_compact_cand) 1 else 0,
+                    });
+                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{
+                        .ka_off = 0,
+                        .kind = if (use_compact_score) .idx_topk_radix_compact else .idx_topk_radix,
+                        .ratio = ratio,
+                        .m_tokens = sub_m,
+                    });
+                } else {
+                    try self.sub(rk, rk.k.indexer_topk, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkArgs{
+                        .scores_va = rk.scores_va,
+                        .out_indices_va = sub_sel_va,
+                        .out_cand_va = if (is_cand_src) sub_cand_va else 0,
+                        .m_tokens = sub_m,
+                        .score_stride = max_c_rows,
+                        .start_pos = sub_start_pos,
+                        .ratio = ratio,
+                        .fixed_kv_len = max_c_rows,
+                        .topk = idx_topk,
+                        .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
+                        .block_size = mc.candidate_block_size,
+                    });
+                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk, .ratio = ratio, .m_tokens = sub_m });
+                }
+            }
+        }
+    }
+
+    fn submitSparseMlaSlot(
+        self: *Runner,
+        rk: *RankState,
+        slot_kv: *KvState,
+        ri: usize,
+        li: usize,
+        slot_m: u32,
+        slot_pos: u32,
+        slot_q_va: u64,
+        slot_kv_va: u64,
+        slot_o_va: u64,
+        slot_sel_off_bytes: u64,
+        parity_graph: ?*DecodeParityGraph,
+        patches_out: ?*std.ArrayList(DecodePatch),
+        active_graph: *const ?aql_graph.AqlGraph,
+    ) !void {
+        const mc = &self.ranks[0].w.mc;
+        const head_dim = mc.head_dim;
+        const idx_topk = mc.indexer_budget;
+        const mla_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const can_record_patch = (patches_out != null);
+        const lay = &rk.w.layers[li];
+        const rkv = &slot_kv.ranks[ri];
+        const plan = rk.w.tp_plan;
+        const n_heads_loc = plan.n_heads_local;
+        const ratio = lay.compress_ratio;
+        const compressed: u32 = if (ratio != 0) 1 else 0;
+        const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
+        const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
+        const mtl = rk.k.metal;
+        const win_layer_va = rkv.window_va + li * slot_kv.window_cap * head_dim * 2;
+        const kv_owner_opt = lay.kv_source_slot;
+        const idx_owner_opt = lay.index_source_slot;
+        const sel_base_va: u64 = if (idx_owner_opt) |io_slot| rk.selected_slots[io_slot] + slot_sel_off_bytes else 0;
+        var did_ring_win_store: bool = false;
+
+        if (mtl != null and mtl.?.kv_quant_i8_g32 != null and mtl.?.sparse_mla_mqa_i8_nax != null and head_dim == 512 and
+            (kv_owner_opt == null or rkv.main_kv_i8_vas[kv_owner_opt.?] != 0))
+        {
+            const split_k: u32 = if (slot_m == 1) 16 else if (slot_m <= 8) 8 else 1;
+            const mqa_i8_args = abi.Hix2Ds41SparseMlaMqaI8Args{
+                .q_va = slot_q_va,
+                .window_va = win_layer_va,
+                .recent_kv_va = slot_kv_va,
+                .main_kv_i8_va = if (kv_owner_opt) |ko| rkv.main_kv_i8_vas[ko] else 0,
+                .selected_va = sel_base_va,
+                .sink_va = lay.attn_sink_va,
+                .out_va = slot_o_va,
+                .partial_o_va = rk.mla_part_o_va,
+                .partial_lse_va = rk.mla_part_lse_va,
+                .m_tokens = slot_m,
+                .start_pos = slot_pos,
+                .n_heads = n_heads_loc,
+                .head_dim = head_dim,
+                .window_cap = slot_kv.window_cap,
+                .ratio = ratio,
+                .selected_k = idx_topk,
+                .selected_stride = idx_topk,
+                .prefill_kv_len = slot_m,
+                .split_k = split_k,
+                .scale = mla_scale,
+                .pad0 = 0,
+                .main_kv_sc_va = if (kv_owner_opt) |ko| rkv.main_kv_sc_vas[ko] else 0,
+            };
+            try self.sub(rk, mtl.?.sparse_mla_mqa_i8_nax.?, .{ (n_heads_loc + 31) / 32, slot_m, split_k }, .{ 256, 1, 1 }, mqa_i8_args);
+            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_i8_pos });
+            if (split_k > 1) {
+                const mqa_reduce_args = abi.Hix2Ds41SparseMlaMqaArgs{
+                    .q_va = slot_q_va,
+                    .window_va = win_layer_va,
+                    .recent_kv_va = slot_kv_va,
+                    .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
+                    .selected_va = sel_base_va,
+                    .sink_va = lay.attn_sink_va,
+                    .out_va = slot_o_va,
+                    .partial_o_va = rk.mla_part_o_va,
+                    .partial_lse_va = rk.mla_part_lse_va,
+                    .m_tokens = slot_m,
+                    .start_pos = slot_pos,
+                    .n_heads = n_heads_loc,
+                    .head_dim = head_dim,
+                    .window_cap = slot_kv.window_cap,
+                    .ratio = ratio,
+                    .selected_k = idx_topk,
+                    .selected_stride = idx_topk,
+                    .prefill_kv_len = slot_m,
+                    .split_k = split_k,
+                    .scale = mla_scale,
+                    .pad0 = 0,
+                };
+                try self.sub(rk, mtl.?.sparse_mla_splitk_reduce, .{ n_heads_loc, slot_m, 1 }, .{ 256, 1, 1 }, mqa_reduce_args);
+            }
+        } else if (mtl != null and mtl.?.sparse_mla_mqa_nax != null and head_dim == 512) {
+            const split_k: u32 = if (slot_m == 1) 16 else if (slot_m <= 8) 8 else 1;
+            const mqa_args = abi.Hix2Ds41SparseMlaMqaArgs{
+                .q_va = slot_q_va,
+                .window_va = win_layer_va,
+                .recent_kv_va = slot_kv_va,
+                .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
+                .selected_va = sel_base_va,
+                .sink_va = lay.attn_sink_va,
+                .out_va = slot_o_va,
+                .partial_o_va = rk.mla_part_o_va,
+                .partial_lse_va = rk.mla_part_lse_va,
+                .m_tokens = slot_m,
+                .start_pos = slot_pos,
+                .n_heads = n_heads_loc,
+                .head_dim = head_dim,
+                .window_cap = slot_kv.window_cap,
+                .ratio = ratio,
+                .selected_k = idx_topk,
+                .selected_stride = idx_topk,
+                .prefill_kv_len = slot_m,
+                .split_k = split_k,
+                .scale = mla_scale,
+                .pad0 = 0,
+            };
+            try self.sub(rk, mtl.?.sparse_mla_mqa_nax.?, .{ (n_heads_loc + 31) / 32, slot_m, split_k }, .{ 256, 1, 1 }, mqa_args);
+            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_pos });
+            if (split_k > 1) {
+                try self.sub(rk, mtl.?.sparse_mla_splitk_reduce, .{ n_heads_loc, slot_m, 1 }, .{ 256, 1, 1 }, mqa_args);
+            }
+        } else if (!self.is_metal and head_dim <= 512 and rk.k.sparse_mla_mqa8_splitk != null and rk.k.sparse_mla_splitk_reduce != null) {
+            const use_ring_now = (rkv.kv_stream != null and kv_owner_opt != null and rk.k.mla_kv_resolve_meta != null and rk.k.mla_kv_copy_misses != null and
+                (if (rkv.main_kv_is_i8) rk.k.sparse_mla_mqa8_splitk_i8_ring != null else rk.k.sparse_mla_mqa8_splitk_ring != null));
+            if (use_ring_now) {
+                const ko = kv_owner_opt.?;
+                const sel_va = sel_base_va;
+                const ks = &rkv.kv_stream.?;
+                const lo = ks.ownerLayout(ko);
+                const causal_rows: u32 = (slot_pos + slot_m) / @max(ratio, 1);
+                const per_tok_keys: usize = if (can_record_patch and sel_va == 0)
+                    lo.n_host_blocks
+                else
+                    KvState.ringPerTokKeyBound(lo.n_host_blocks, causal_rows, idx_topk, sel_va != 0);
+                const sub_m_max: u32 = try KvState.ringSubBatchTokens(lo.n_ring_slots, per_tok_keys, slot_m);
+                const ring_k = if (rkv.main_kv_is_i8) rk.k.sparse_mla_mqa8_splitk_i8_ring.? else rk.k.sparse_mla_mqa8_splitk_ring.?;
+                const need_mid_win_store = (sub_m_max < slot_m);
+                if (can_record_patch and need_mid_win_store) return error.KvRingTooSmall;
+                var m_off: u32 = 0;
+                while (m_off < slot_m) {
+                    const sub_m: u32 = @min(sub_m_max, slot_m - m_off);
+                    const sub_sel_va: u64 = if (sel_va != 0) sel_va + @as(u64, m_off) * idx_topk * 4 else 0;
+                    const sub_q_va: u64 = slot_q_va + @as(u64, m_off) * n_heads_loc * head_dim * 2;
+                    const sub_o_va: u64 = slot_o_va + @as(u64, m_off) * n_heads_loc * head_dim * 2;
+                    const sub_kv_va: u64 = slot_kv_va + @as(u64, m_off) * head_dim * 2;
+                    if (can_record_patch) {
+                        const dg_rank = &parity_graph.?.ranks[ri];
+                        var item_idx: u32 = undefined;
+                        var found = false;
+                        for (dg_rank.ring_items.items) |existing| {
+                            if (existing.owner == ko and existing.selected_va == sub_sel_va and existing.ratio == ratio and existing.selected_k == idx_topk and existing.m_tokens == sub_m) {
+                                item_idx = existing.item_idx;
+                                found = true;
+                                break;
+                            }
+                        }
+                        var ks_mut = &slot_kv.ranks[ri].kv_stream.?;
+                        if (!found) {
+                            item_idx = @intCast(dg_rank.ring_items.items.len);
+                            if (item_idx >= ks_mut.cfg.max_items) return error.TooManyResolveItems;
+                            try dg_rank.ring_items.append(self.allocator, .{
+                                .item_idx = @intCast(item_idx),
+                                .owner = @intCast(ko),
+                                .ratio = ratio,
+                                .selected_va = sub_sel_va,
+                                .selected_k = idx_topk,
+                                .m_tokens = sub_m,
+                            });
+                        }
+                        try ks_mut.writeResolveItemAt(item_idx, .{
+                            .selected_va = sub_sel_va,
+                            .pos_start = slot_pos + m_off,
+                            .m_tokens = sub_m,
+                            .ratio = ratio,
+                            .selected_k = idx_topk,
+                            .selected_stride = idx_topk,
+                            .use_sparse = if (sub_sel_va != 0) 1 else 0,
+                        });
+                        try self.sub(rk, rk.k.mla_kv_resolve_meta.?, mla_kvstream.MlaKvStream.resolveGrid(), ks_mut.resolveBlock(), ks_mut.makeResolveArgsAt(ko, item_idx, 1));
+                    } else {
+                        try self.syncRank(rk);
+                        var ks_mut = &slot_kv.ranks[ri].kv_stream.?;
+                        try ks_mut.writeResolveItems(&.{.{
+                            .selected_va = sub_sel_va,
+                            .pos_start = slot_pos + m_off,
+                            .m_tokens = sub_m,
+                            .ratio = ratio,
+                            .selected_k = idx_topk,
+                            .selected_stride = idx_topk,
+                            .use_sparse = if (sub_sel_va != 0) 1 else 0,
+                        }});
+                        try self.sub(rk, rk.k.mla_kv_resolve_meta.?, mla_kvstream.MlaKvStream.resolveGrid(), ks_mut.resolveBlock(), ks_mut.makeResolveArgs(ko, 1));
+                    }
+                    var ks_mut = &slot_kv.ranks[ri].kv_stream.?;
+                    try self.sub(rk, rk.k.mla_kv_copy_misses.?, ks_mut.copyMissesGrid(ko), ks_mut.copyMissesBlock(), ks_mut.makeCopyMissesArgs(ko));
+                    const eff_split_k: u32 = if (sub_m <= 8)
+                        selectMlaSplitK(rk.live_cus, n_heads_loc, sub_m, idx_topk, rk.mla_max_split_k)
+                    else
+                        1;
+                    const ring_args = abi.Hix2Ds41SparseMlaMqaRingArgs{
+                        .q_va = sub_q_va,
+                        .window_va = win_layer_va,
+                        .recent_kv_va = sub_kv_va,
+                        .main_kv_va = ks.ringOwnerVa(ko),
+                        .selected_va = sub_sel_va,
+                        .sink_va = lay.attn_sink_va,
+                        .out_va = sub_o_va,
+                        .partial_o_va = rk.mla_part_o_va,
+                        .partial_lse_va = rk.mla_part_lse_va,
+                        .res_va = ks.resVa(ko),
+                        .m_tokens = sub_m,
+                        .start_pos = slot_pos + m_off,
+                        .n_heads = n_heads_loc,
+                        .head_dim = head_dim,
+                        .window_cap = slot_kv.window_cap,
+                        .ratio = ratio,
+                        .selected_k = idx_topk,
+                        .selected_stride = idx_topk,
+                        .prefill_kv_len = sub_m,
+                        .split_k = eff_split_k,
+                        .scale = mla_scale,
+                        .n_rows = @intCast(lo.n_host_blocks),
+                        .n_slots = @intCast(lo.n_ring_slots),
+                        .flags = if (rkv.main_kv_is_i8) abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8 else 0,
+                    };
+                    try self.sub(rk, ring_k, .{ (n_heads_loc + 7) / 8, sub_m, eff_split_k }, .{ 256, 1, 1 }, ring_args);
+                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_ring_pos });
+                    if (eff_split_k > 1) {
+                        const red_args = abi.Hix2Ds41SparseMlaMqaArgs{
+                            .q_va = sub_q_va,
+                            .window_va = win_layer_va,
+                            .recent_kv_va = sub_kv_va,
+                            .main_kv_va = ks.ringOwnerVa(ko),
+                            .selected_va = ring_args.selected_va,
+                            .sink_va = lay.attn_sink_va,
+                            .out_va = sub_o_va,
+                            .partial_o_va = rk.mla_part_o_va,
+                            .partial_lse_va = rk.mla_part_lse_va,
+                            .m_tokens = sub_m,
+                            .start_pos = slot_pos + m_off,
+                            .n_heads = n_heads_loc,
+                            .head_dim = head_dim,
+                            .window_cap = slot_kv.window_cap,
+                            .ratio = ratio,
+                            .selected_k = idx_topk,
+                            .selected_stride = idx_topk,
+                            .prefill_kv_len = sub_m,
+                            .split_k = eff_split_k,
+                            .scale = mla_scale,
+                            .pad0 = ring_args.flags,
+                        };
+                        try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, sub_m, 1 }, .{ 256, 1, 1 }, red_args);
+                    }
+                    if (need_mid_win_store) {
+                        const sub_win_rows = @min(sub_m, slot_kv.window_cap);
+                        const sub_win_skip = sub_m - sub_win_rows;
+                        try self.sub(rk, rk.k.kv_window_store, .{ sub_win_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvWindowStoreArgs{
+                            .kv_va = sub_kv_va + @as(u64, sub_win_skip) * head_dim * 2,
+                            .window_va = win_layer_va,
+                            .m_tokens = sub_win_rows,
+                            .start_pos = slot_pos + m_off + sub_win_skip,
+                            .hidden = head_dim,
+                            .window_cap = slot_kv.window_cap,
+                        });
+                    }
+                    m_off += sub_m;
+                }
+                if (need_mid_win_store) did_ring_win_store = true;
+            } else {
+                const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
+                const eff_split_k: u32 = if (slot_m <= 8) split_k else 1;
+                const use_i8_mla = rkv.main_kv_is_i8 and rk.k.sparse_mla_mqa8_splitk_i8 != null;
+                const mqa_args = abi.Hix2Ds41SparseMlaMqaArgs{
+                    .q_va = slot_q_va,
+                    .window_va = win_layer_va,
+                    .recent_kv_va = slot_kv_va,
+                    .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
+                    .selected_va = sel_base_va,
+                    .sink_va = lay.attn_sink_va,
+                    .out_va = slot_o_va,
+                    .partial_o_va = rk.mla_part_o_va,
+                    .partial_lse_va = rk.mla_part_lse_va,
+                    .m_tokens = slot_m,
+                    .start_pos = slot_pos,
+                    .n_heads = n_heads_loc,
+                    .head_dim = head_dim,
+                    .window_cap = slot_kv.window_cap,
+                    .ratio = ratio,
+                    .selected_k = idx_topk,
+                    .selected_stride = idx_topk,
+                    .prefill_kv_len = slot_m,
+                    .split_k = eff_split_k,
+                    .scale = mla_scale,
+                    .pad0 = if (use_i8_mla) abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8 else 0,
+                };
+                const mqa_k = if (use_i8_mla) rk.k.sparse_mla_mqa8_splitk_i8.? else rk.k.sparse_mla_mqa8_splitk.?;
+                try self.sub(rk, mqa_k, .{ (n_heads_loc + 7) / 8, slot_m, eff_split_k }, .{ 256, 1, 1 }, mqa_args);
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_pos });
+                if (eff_split_k > 1) {
+                    try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, slot_m, 1 }, .{ 256, 1, 1 }, mqa_args);
+                }
+            }
+        } else {
+            const use_mqa8 = (!self.is_metal and head_dim <= 512 and (slot_m >= 4 or n_heads_loc >= 32) and rk.k.sparse_mla_mqa8 != null);
+            const mla_kern = if (use_mqa8) rk.k.sparse_mla_mqa8.? else rk.k.sparse_mla;
+            const mla_gx: u32 = if (use_mqa8) (n_heads_loc + 7) / 8 else n_heads_loc;
+            const mla_bx: u32 = if (use_mqa8) 256 else 128;
+            try self.sub(rk, mla_kern, .{ mla_gx, slot_m, 1 }, .{ mla_bx, 1, 1 }, abi.Hix2Ds41SparseMlaArgs{
+                .q_va = slot_q_va,
+                .window_va = win_layer_va,
+                .recent_kv_va = slot_kv_va,
+                .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
+                .selected_va = sel_base_va,
+                .sink_va = lay.attn_sink_va,
+                .out_va = slot_o_va,
+                .m_tokens = slot_m,
+                .start_pos = slot_pos,
+                .n_heads = n_heads_loc,
+                .head_dim = head_dim,
+                .window_cap = slot_kv.window_cap,
+                .ratio = ratio,
+                .selected_k = idx_topk,
+                .selected_stride = idx_topk,
+                .prefill_kv_len = slot_m,
+                .scale = mla_scale,
+            });
+            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_pos });
+        }
+
+        const win_rows = @min(slot_m, slot_kv.window_cap);
+        const win_skip = slot_m - win_rows;
+        if (!did_ring_win_store) {
+            try self.sub(rk, rk.k.kv_window_store, .{ win_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvWindowStoreArgs{
+                .kv_va = slot_kv_va + @as(u64, win_skip) * head_dim * 2,
+                .window_va = win_layer_va,
+                .m_tokens = win_rows,
+                .start_pos = slot_pos + win_skip,
+                .hidden = head_dim,
+                .window_cap = slot_kv.window_cap,
+            });
+            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .win_store_pos });
+        }
+
+        try self.sub(rk, rk.k.rope_partial, .{ n_heads_loc, slot_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+            .x_va = slot_o_va,
+            .m_tokens = slot_m,
+            .n_heads = n_heads_loc,
+            .head_dim = head_dim,
+            .rope_dim = mc.qk_rope_head_dim,
+            .start_pos = slot_pos,
+            .pos_stride = 1,
+            .inverse = 1,
+            .compressed = compressed,
+            .orig_max_pos = orig_pos,
+            .theta = rope_theta,
+            .factor = mc.rope_compress_factor,
+            .beta_fast = mc.rope_compress_beta_fast,
+            .beta_slow = mc.rope_compress_beta_slow,
+            .pad0 = 0,
+        });
+        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
+    }
+
     fn runForwardImpl(
         self: *Runner,
         kv: *KvState,
@@ -4458,6 +5415,7 @@ pub const Runner = struct {
         engram_buf_idx: u1,
         engram_async: ?*const AsyncEngramState,
         allow_engram_prelaunch: bool,
+        batch_slots_opt: ?[]const BatchSlotRef,
     ) !void {
         var cur_seg: u8 = 0;
         var seg_splits: [2]usize = .{ 0, 0 };
@@ -4474,8 +5432,6 @@ pub const Runner = struct {
         const tk = mc.num_experts_per_tok;
         const ne = mc.n_routed_experts;
         const eps = mc.rms_norm_eps;
-        const mla_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
-        const idx_w_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(idx_heads * idx_dim)));
         const null_graph: ?aql_graph.AqlGraph = null;
 
         const res_f32: u32 = 1;
@@ -4668,7 +5624,6 @@ pub const Runner = struct {
                 const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
                 const can_record_patch = (patches_out != null);
                 const lay = &rk.w.layers[li];
-                const rkv = &kv.ranks[ri];
                 const plan = rk.w.tp_plan;
                 const n_heads_loc = plan.n_heads_local;
                 const cur_gates_va = cur_gates_vas[ri];
@@ -4934,25 +5889,6 @@ pub const Runner = struct {
                     try self.quantizeAct(rk, rk.qr_va, m_tokens, q_rank, rk.x_i8_alt_va, rk.x_sc_alt_va);
                 }
                 try self.submitMat(rk, lay.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_va);
-                try self.sub(rk, rk.k.rope_partial, .{ n_heads_loc, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                    .x_va = rk.q_va,
-                    .m_tokens = m_tokens,
-                    .n_heads = n_heads_loc,
-                    .head_dim = head_dim,
-                    .rope_dim = mc.qk_rope_head_dim,
-                    .start_pos = start_pos,
-                    .pos_stride = 1,
-                    .inverse = 0,
-                    .compressed = compressed,
-                    .orig_max_pos = orig_pos,
-                    .theta = rope_theta,
-                    .factor = mc.rope_compress_factor,
-                    .beta_fast = mc.rope_compress_beta_fast,
-                    .beta_slow = mc.rope_compress_beta_slow,
-                    .pad0 = 0,
-                });
-                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
-
                 try self.sub(rk, rk.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                     .x_va = rk.kv_va,
                     .w_va = lay.kv_norm_va,
@@ -4966,35 +5902,16 @@ pub const Runner = struct {
                     .out_is_f32 = 0,
                     .eps = eps,
                 });
-                try self.sub(rk, rk.k.rope_partial, .{ 1, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                    .x_va = rk.kv_va,
-                    .m_tokens = m_tokens,
-                    .n_heads = 1,
-                    .head_dim = head_dim,
-                    .rope_dim = mc.qk_rope_head_dim,
-                    .start_pos = start_pos,
-                    .pos_stride = 1,
-                    .inverse = 0,
-                    .compressed = compressed,
-                    .orig_max_pos = orig_pos,
-                    .theta = rope_theta,
-                    .factor = mc.rope_compress_factor,
-                    .beta_fast = mc.rope_compress_beta_fast,
-                    .beta_slow = mc.rope_compress_beta_slow,
-                    .pad0 = 0,
-                });
-                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
-                // 3. Publish compressed main_kv & index_k if kv_source
+                // 3. Publish compressed main_kv & index_k if kv_source (projection batched; KV publish per slot)
                 if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, &ts_len);
                 if (lay.is_kv_source) {
                     const owner = lay.kv_source_slot.?;
                     const comp = lay.compressor.?;
-                    const idxr = lay.indexer.?;
                     try self.submitMat(rk, comp.wkv, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_kv_tmp_va);
                     if (ratio > 1) {
                         try self.submitMat(rk, comp.wgate.?, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_gate_tmp_va);
-                        if (save_verify_comp and ri == 0) {
+                        if (save_verify_comp and ri == 0 and batch_slots_opt == null) {
                             const cp_elems = m_tokens * head_dim;
                             const owner_off = @as(u64, owner) * kv.max_verify_tokens * head_dim * 2;
                             try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
@@ -5011,222 +5928,60 @@ pub const Runner = struct {
                             });
                         }
                     }
+                }
 
-                    var new_rows: u32 = 0;
-                    const row_start: u32 = start_pos / ratio;
-                    const main_stage_base: u64 = if (rkv.main_kv_is_i8)
-                        rk.comp_kv_stage_va
-                    else if (rkv.kv_stream) |*ks|
-                        ks.hostOwnerVa(owner) + @as(u64, row_start) * head_dim * 2
-                    else
-                        rkv.main_kv_vas[owner] + @as(u64, row_start) * head_dim * 2;
-                    if (ratio == 1) {
-                        new_rows = m_tokens;
-                        const cp_elems = m_tokens * head_dim;
-                        try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-                            .src_va = rk.comp_kv_tmp_va,
-                            .dst_va = main_stage_base,
-                            .n_elems = cp_elems,
-                            .pad0 = 0,
-                        });
-                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_copy_dst, .owner = @intCast(owner), .ratio = ratio });
-                    } else {
-                        var tok_off: u32 = 0;
-                        if ((start_pos & 1) == 1) {
-                            try self.sub(rk, rk.k.copy_rows, .{ (head_dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-                                .src_va = rk.comp_kv_tmp_va,
-                                .dst_va = rkv.partial_kv_vas[owner] + head_dim * 2,
-                                .n_elems = head_dim,
-                                .pad0 = 0,
-                            });
-                            try self.sub(rk, rk.k.copy_rows, .{ (head_dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-                                .src_va = rk.comp_gate_tmp_va,
-                                .dst_va = rkv.partial_gate_vas[owner] + head_dim * 2,
-                                .n_elems = head_dim,
-                                .pad0 = 0,
-                            });
-                            try self.sub(rk, rk.k.compress_pool, .{ 1, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CompressPoolArgs{
-                                .kv_pairs_va = rkv.partial_kv_vas[owner],
-                                .gate_pairs_va = rkv.partial_gate_vas[owner],
-                                .out_va = main_stage_base,
-                                .n_pairs = 1,
-                                .hidden = head_dim,
-                            });
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_comp_out, .owner = @intCast(owner), .ratio = ratio });
-                            new_rows += 1;
-                            tok_off = 1;
-                        }
-                        const rem = m_tokens - tok_off;
-                        const rem_pairs = rem / 2;
-                        if (rem_pairs > 0) {
-                            const tok_byte = @as(u64, tok_off) * head_dim * 2;
-                            try self.sub(rk, rk.k.compress_pool, .{ rem_pairs, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CompressPoolArgs{
-                                .kv_pairs_va = rk.comp_kv_tmp_va + tok_byte,
-                                .gate_pairs_va = rk.comp_gate_tmp_va + tok_byte,
-                                .out_va = main_stage_base + @as(u64, new_rows) * head_dim * 2,
-                                .n_pairs = rem_pairs,
-                                .hidden = head_dim,
-                            });
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_comp_out, .owner = @intCast(owner), .row_delta = @intCast(new_rows), .ratio = ratio });
-                            new_rows += rem_pairs;
-                        }
-                        if ((rem & 1) == 1) {
-                            const tail_byte = @as(u64, m_tokens - 1) * head_dim * 2;
-                            try self.sub(rk, rk.k.copy_rows, .{ (head_dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-                                .src_va = rk.comp_kv_tmp_va + tail_byte,
-                                .dst_va = rkv.partial_kv_vas[owner],
-                                .n_elems = head_dim,
-                                .pad0 = 0,
-                            });
-                            try self.sub(rk, rk.k.copy_rows, .{ (head_dim + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-                                .src_va = rk.comp_gate_tmp_va + tail_byte,
-                                .dst_va = rkv.partial_gate_vas[owner],
-                                .n_elems = head_dim,
-                                .pad0 = 0,
-                            });
-                        }
-                    }
+                const n_kv_slots: usize = if (batch_slots_opt) |bs| bs.len else 1;
+                for (0..n_kv_slots) |si| {
+                    const slot_m: u32 = if (batch_slots_opt != null) 1 else m_tokens;
+                    const slot_tok_off: u32 = if (batch_slots_opt != null) @intCast(si) else 0;
+                    const slot_pos: u32 = if (batch_slots_opt) |bs| bs[si].start_pos else start_pos;
+                    const slot_kv: *KvState = if (batch_slots_opt) |bs| bs[si].kv else kv;
+                    const slot_rkv = &slot_kv.ranks[ri];
+                    const slot_q_va = rk.q_va + @as(u64, slot_tok_off) * n_heads_loc * head_dim * 2;
+                    const slot_kv_va = rk.kv_va + @as(u64, slot_tok_off) * head_dim * 2;
 
-                    if (new_rows > 0) {
-                        const main_dst_va = main_stage_base;
-                        const idx_dst_va = rkv.index_k_vas[owner] + @as(u64, row_start) * idx_dim * 2;
-                        try self.sub(rk, rk.k.rmsnorm, .{ new_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
-                            .x_va = main_dst_va,
-                            .w_va = comp.norm_va,
-                            .out_va = main_dst_va,
-                            .m_tokens = new_rows,
-                            .hidden = head_dim,
-                            .in_stride = head_dim,
-                            .out_stride = head_dim,
-                            .w_is_bf16 = @intFromBool(comp.norm_is_bf16),
-                            .in_is_f32 = 0,
-                            .out_is_f32 = 0,
-                            .eps = eps,
-                        });
-                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_rmsnorm, .owner = @intCast(owner), .ratio = ratio });
+                    try self.sub(rk, rk.k.rope_partial, .{ n_heads_loc, slot_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                        .x_va = slot_q_va,
+                        .m_tokens = slot_m,
+                        .n_heads = n_heads_loc,
+                        .head_dim = head_dim,
+                        .rope_dim = mc.qk_rope_head_dim,
+                        .start_pos = slot_pos,
+                        .pos_stride = 1,
+                        .inverse = 0,
+                        .compressed = compressed,
+                        .orig_max_pos = orig_pos,
+                        .theta = rope_theta,
+                        .factor = mc.rope_compress_factor,
+                        .beta_fast = mc.rope_compress_beta_fast,
+                        .beta_slow = mc.rope_compress_beta_slow,
+                        .pad0 = 0,
+                    });
+                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
-                        if (rk.w.quant_mode == .hi2_v6 or (!self.is_metal and rk.w.quant_mode == .trellismx)) {
-                            try self.quantizeAct(rk, main_dst_va, new_rows, head_dim, rk.x_i8_va, rk.x_sc_va);
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{
-                                .ka_off = 0,
-                                .kind = if (rk.w.quant_mode == .trellismx) .kv_quant_i8_row_x else .kv_quant_x,
-                                .owner = @intCast(owner),
-                                .ratio = ratio,
-                            });
-                        }
-                        try self.submitMat(rk, idxr.wk.?, main_dst_va, rk.x_i8_va, rk.x_sc_va, new_rows, idx_dst_va);
-                        if (can_record_patch) {
-                            switch (idxr.wk.?) {
-                                .hi2v6 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_idx_wk_out, .owner = @intCast(owner), .ratio = ratio }),
-                                .i8_blk => try recordPatch(patches_out, active_graph, .{
-                                    .ka_off = 0,
-                                    .kind = if (new_rows <= 8) .kv_i8_blk_wk_out else .kv_i8_blk_pf_wk_out,
-                                    .owner = @intCast(owner),
-                                    .ratio = ratio,
-                                }),
-                                .mxfp4 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp4_wk, .owner = @intCast(owner), .ratio = ratio }),
-                                .mxfp8 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp8_wk, .owner = @intCast(owner), .ratio = ratio }),
-                                .f16_or_bf16 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_dense_wk, .owner = @intCast(owner), .ratio = ratio }),
-                            }
-                        }
-                        try self.sub(rk, rk.k.rmsnorm, .{ new_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
-                            .x_va = idx_dst_va,
-                            .w_va = idxr.k_norm_va,
-                            .out_va = idx_dst_va,
-                            .m_tokens = new_rows,
-                            .hidden = idx_dim,
-                            .in_stride = idx_dim,
-                            .out_stride = idx_dim,
-                            .w_is_bf16 = @intFromBool(idxr.k_norm_is_bf16),
-                            .in_is_f32 = 0,
-                            .out_is_f32 = 0,
-                            .eps = eps,
-                        });
-                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_rmsnorm, .owner = @intCast(owner | 0x80), .ratio = ratio });
-                        try self.sub(rk, rk.k.rope_partial, .{ 1, new_rows, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                            .x_va = idx_dst_va,
-                            .m_tokens = new_rows,
-                            .n_heads = 1,
-                            .head_dim = idx_dim,
-                            .rope_dim = mc.qk_rope_head_dim,
-                            .start_pos = row_start * ratio,
-                            .pos_stride = ratio,
-                            .inverse = 0,
-                            .compressed = 1,
-                            .orig_max_pos = mc.rope_compress_orig_max_pos,
-                            .theta = mc.compress_rope_theta,
-                            .factor = mc.rope_compress_factor,
-                            .beta_fast = mc.rope_compress_beta_fast,
-                            .beta_slow = mc.rope_compress_beta_slow,
-                            .pad0 = 0,
-                        });
-                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_rope_idx, .owner = @intCast(owner), .ratio = ratio });
-                        if (mtl != null and mtl.?.idx_k_quant_i8 != null and rkv.index_k_i8_vas[owner] != 0 and idx_dim <= 128) {
-                            try self.sub(rk, mtl.?.idx_k_quant_i8.?, .{ new_rows, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Int8QuantizeArgs{
-                                .src_f16_va = idx_dst_va,
-                                .dst_i8_va = rkv.index_k_i8_vas[owner] + @as(u64, row_start) * idx_dim,
-                                .dst_sc_va = rkv.index_k_sc_vas[owner] + @as(u64, row_start) * 2,
-                                .n_rows = new_rows,
-                                .dim = idx_dim,
-                                .group_size = idx_dim,
-                                .pad0 = 0,
-                            });
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_idx_quant_i8, .owner = @intCast(owner), .ratio = ratio });
-                        }
+                    try self.sub(rk, rk.k.rope_partial, .{ 1, slot_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                        .x_va = slot_kv_va,
+                        .m_tokens = slot_m,
+                        .n_heads = 1,
+                        .head_dim = head_dim,
+                        .rope_dim = mc.qk_rope_head_dim,
+                        .start_pos = slot_pos,
+                        .pos_stride = 1,
+                        .inverse = 0,
+                        .compressed = compressed,
+                        .orig_max_pos = orig_pos,
+                        .theta = rope_theta,
+                        .factor = mc.rope_compress_factor,
+                        .beta_fast = mc.rope_compress_beta_fast,
+                        .beta_slow = mc.rope_compress_beta_slow,
+                        .pad0 = 0,
+                    });
+                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
-                        try self.sub(rk, rk.k.rope_partial, .{ 1, new_rows, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                            .x_va = main_dst_va,
-                            .m_tokens = new_rows,
-                            .n_heads = 1,
-                            .head_dim = head_dim,
-                            .rope_dim = mc.qk_rope_head_dim,
-                            .start_pos = row_start * ratio,
-                            .pos_stride = ratio,
-                            .inverse = 0,
-                            .compressed = 1,
-                            .orig_max_pos = mc.rope_compress_orig_max_pos,
-                            .theta = mc.compress_rope_theta,
-                            .factor = mc.rope_compress_factor,
-                            .beta_fast = mc.rope_compress_beta_fast,
-                            .beta_slow = mc.rope_compress_beta_slow,
-                            .pad0 = 0,
-                        });
-                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_rope_main, .owner = @intCast(owner), .ratio = ratio });
-                        if (!self.is_metal and rk.use_i8_idx and rkv.index_k_i8_vas[owner] != 0 and rk.k.indexer_quant_i8 != null) {
-                            try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (new_rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
-                                .src_f16_va = idx_dst_va,
-                                .dst_i8_va = rkv.index_k_i8_vas[owner] + @as(u64, row_start) * idx_dim,
-                                .dst_sc_va = rkv.index_k_sc_vas[owner] + @as(u64, row_start) * 4,
-                                .n_rows = new_rows,
-                                .head_dim = idx_dim,
-                                .src_stride = idx_dim,
-                                .pad0 = 0,
-                            });
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_quant_k_i8, .owner = @intCast(owner), .ratio = ratio });
-                        }
-                        if (rkv.main_kv_is_i8 and rk.k.kv_quant_i8_g32 != null) {
-                            try self.sub(rk, rk.k.kv_quant_i8_g32.?, .{ new_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvQuantI8G32Args{
-                                .src_f16_va = main_dst_va,
-                                .dst_i8_va = rkv.main_kv_vas[owner] + @as(u64, row_start) * rkv.main_kv_row_bytes,
-                                .n_rows = new_rows,
-                                .head_dim = head_dim,
-                                .src_stride = head_dim,
-                                .pad0 = 0,
-                            });
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_quant_i8_dst, .owner = @intCast(owner), .ratio = ratio });
-                        }
-                        if (mtl != null and mtl.?.kv_quant_i8_g32 != null and rkv.main_kv_i8_vas[owner] != 0 and (head_dim & 31) == 0) {
-                            try self.sub(rk, mtl.?.kv_quant_i8_g32.?, .{ new_rows, 1, 1 }, .{ 512, 1, 1 }, abi.Hix2Ds41Int8QuantizeArgs{
-                                .src_f16_va = main_dst_va,
-                                .dst_i8_va = rkv.main_kv_i8_vas[owner] + @as(u64, row_start) * head_dim,
-                                .dst_sc_va = rkv.main_kv_sc_vas[owner] + @as(u64, row_start) * (head_dim / 32) * 2,
-                                .n_rows = new_rows,
-                                .dim = head_dim,
-                                .group_size = 32,
-                                .pad0 = 0,
-                            });
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_main_quant_i8, .owner = @intCast(owner), .ratio = ratio });
-                        }
+                    if (lay.is_kv_source) {
+                        const slot_ckv_va = rk.comp_kv_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
+                        const slot_cg_va = rk.comp_gate_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
+                        try self.submitKvPublishSlot(rk, slot_rkv, lay, slot_m, slot_pos, slot_ckv_va, slot_cg_va, patches_out, active_graph);
                     }
                 }
 
@@ -5236,330 +5991,192 @@ pub const Runner = struct {
             // 4. Indexer scoring & topk: shard query tokens across TP=W ranks on long prefill chunks.
             const lay0_idx = &self.ranks[0].w.layers[li];
             const ratio0_idx = lay0_idx.compress_ratio;
-            const max_c_rows0: u32 = if (lay0_idx.is_index_source and ratio0_idx > 0) (start_pos + m_tokens) / ratio0_idx else 0;
-            const is_cand_src0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
-            const use_cand0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id)));
-            const shard_idx_now = shouldShardCompIdx(
-                self.is_metal,
-                self.ranks.len,
-                self.tp_group != null,
-                parity_graph != null,
-                lay0_idx.is_index_source,
-                m_tokens,
-                max_c_rows0,
-                use_cand0 and cand_sharded_for_chunk,
-                self.ranks[0].idx_sel_shard_va != 0,
-            );
-            if (is_cand_src0) {
-                cand_sharded_for_chunk = shard_idx_now;
-            }
-            if (lay0_idx.is_index_source and max_c_rows0 > 0) {
-                for (self.ranks, 0..) |*rk, ri| {
-                    const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
-                    const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
-                    const can_record_patch = (patches_out != null);
-                    const lay = &rk.w.layers[li];
-                    const rkv = &kv.ranks[ri];
-                    const mtl = rk.k.metal;
-                    const ratio = lay.compress_ratio;
-                    const idxr = lay.indexer.?;
-                    const owner = lay.index_source_slot.?;
-                    const kv_owner = lay.kv_source_slot.?;
-                    const max_c_rows: u32 = (start_pos + m_tokens) / ratio;
-                    const shard = if (shard_idx_now)
-                        computeIdxTokenShard(m_tokens, self.ranks.len, ri)
-                    else
-                        IdxTokenShard{ .m_chunk = m_tokens, .m_start = 0, .m_loc = m_tokens };
-                    if (shard.m_loc == 0) continue;
-                    const slice_start_pos: u32 = start_pos + shard.m_start;
-                    const slice_qr_va = rk.qr_va + @as(u64, shard.m_start) * q_rank * 2;
-                    const slice_x_i8_alt_va = rk.x_i8_alt_va + @as(u64, shard.m_start) * q_rank;
-                    const slice_x_sc_alt_va = rk.x_sc_alt_va + @as(u64, shard.m_start) * 4;
-                    const out_sel_base = if (shard_idx_now) rk.idx_sel_shard_va else rk.selected_slots[owner];
-
-                    try self.submitMat(rk, idxr.wq_b, slice_qr_va, slice_x_i8_alt_va, slice_x_sc_alt_va, shard.m_loc, rk.q_idx_va);
-                    try self.sub(rk, rk.k.rope_partial, .{ idx_heads, shard.m_loc, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                        .x_va = rk.q_idx_va,
-                        .m_tokens = shard.m_loc,
-                        .n_heads = idx_heads,
-                        .head_dim = idx_dim,
-                        .rope_dim = mc.qk_rope_head_dim,
-                        .start_pos = slice_start_pos,
-                        .pos_stride = 1,
-                        .inverse = 0,
-                        .compressed = 1,
-                        .orig_max_pos = mc.rope_compress_orig_max_pos,
-                        .theta = mc.compress_rope_theta,
-                        .factor = mc.rope_compress_factor,
-                        .beta_fast = mc.rope_compress_beta_fast,
-                        .beta_slow = mc.rope_compress_beta_slow,
-                        .pad0 = 0,
-                    });
-                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
-
-                    const use_cand: u32 = if (mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id))) 1 else 0;
-                    const is_cand_src: bool = (mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
-                    const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
-                    if (use_i8_idx_now) {
-                        try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (shard.m_loc * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
-                            .src_f16_va = rk.q_idx_va,
-                            .dst_i8_va = rk.q_idx_i8_va,
-                            .dst_sc_va = rk.q_idx_sc_va,
-                            .n_rows = shard.m_loc * idx_heads,
-                            .head_dim = idx_dim,
-                            .src_stride = idx_dim,
-                            .pad0 = 0,
-                        });
+            if (batch_slots_opt) |bs| {
+                if (lay0_idx.is_index_source and ratio0_idx > 0) {
+                    var max_c_rows_batch: u32 = 0;
+                    var max_batch_pos: u32 = 0;
+                    for (bs) |bs_ref| {
+                        max_c_rows_batch = @max(max_c_rows_batch, (bs_ref.start_pos + 1) / ratio0_idx);
+                        max_batch_pos = @max(max_batch_pos, bs_ref.start_pos);
                     }
-                    const use_radix_topk = (!self.is_metal and rk.k.indexer_topk_radix != null);
-                    const use_compact_cand = use_radix_topk and (use_cand != 0) and (rk.cand_idx_cap > 0);
-                    const use_compact_score = use_i8_idx_now and use_compact_cand and (rk.k.indexer_score_i8_compact != null);
-                    const score_stride_now: u32 = if (use_compact_score) rk.cand_idx_cap else max_c_rows;
-                    const sub_cap: u32 = if (use_compact_score)
-                        deriveDynamicIdxSubChunk(rk.scores_cap_floats, rk.cand_idx_cap, shard.m_loc, 1)
-                    else if (can_record_patch)
-                        rk.idx_sub_chunk
-                    else
-                        deriveDynamicIdxSubChunk(rk.scores_cap_floats, max_c_rows, shard.m_loc, 64);
-                    var idx_m0: u32 = 0;
-                    while (idx_m0 < shard.m_loc) : (idx_m0 += sub_cap) {
-                        const sub_m: u32 = @min(sub_cap, shard.m_loc - idx_m0);
-                        const global_m0: u32 = shard.m_start + idx_m0;
-                        const sub_q_va = rk.q_idx_va + @as(u64, idx_m0) * idx_heads * idx_dim * 2;
-                        const sub_w_va = rk.w_idx_va + @as(u64, global_m0) * idx_heads * 2;
-                        const sub_cand_va = rk.cand_mask_va + @as(u64, global_m0) * max_c_rows;
-                        const sub_cand_idx_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_idx_va + @as(u64, global_m0) * rk.cand_idx_cap * 4 else 0;
-                        const sub_cand_cnt_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_cnt_va + @as(u64, global_m0) * 4 else 0;
-                        const sub_sel_va = out_sel_base + @as(u64, idx_m0) * idx_topk * 4;
-                        const sub_start_pos = slice_start_pos + idx_m0;
+                    const cand_mask_stride_batch: u32 = @intCast(@min(
+                        maxCompressedLen(mc, self.rcfg.max_seq_len),
+                        maxCompressedLen(mc, max_batch_pos + 1),
+                    ));
+                    if (max_c_rows_batch > 0) {
+                        for (self.ranks, 0..) |*rk, ri| {
+                            const lay = &rk.w.layers[li];
+                            const ratio = lay.compress_ratio;
+                            const idxr = lay.indexer.?;
+                            const owner = lay.index_source_slot.?;
+                            const kv_owner = lay.kv_source_slot.?;
 
-                        const max_cand_blocks: u32 = if (mc.candidate_block_size > 0) (max_c_rows + mc.candidate_block_size - 1) / mc.candidate_block_size else 0;
-                        const use_w6a_crows: bool = mtl != null and self.is_metal and self.ranks.len == 1 and
-                            m_tokens <= 8 and sub_m == m_tokens and
-                            idx_topk <= 2048 and
-                            mc.candidate_topk_blocks <= 2048 and
-                            mc.candidate_block_size > 0 and
-                            max_cand_blocks <= 65536 and
-                            rkv.cand_row_stride > 0 and
-                            rkv.cand_rows_va != 0 and rkv.cand_len_va != 0 and rkv.topk_ws_va != 0 and
-                            mtl.?.indexer_topk_p1 != null and mtl.?.indexer_topk_fin != null and
-                            mtl.?.idx_k_quant_i8 != null and
-                            mtl.?.indexer_score_i8_m1_nax != null and rkv.index_k_i8_vas[kv_owner] != 0 and
-                            idx_dim == 128 and idx_heads <= 32;
+                            try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
 
-                        if (use_w6a_crows and use_cand != 0) {
-                            const crs = rkv.cand_row_stride;
-                            try self.sub(rk, mtl.?.indexer_score_i8_m1_nax.?, .{ (crs + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerScoreI8CrowsArgs{
-                                .q_idx_va = sub_q_va,
-                                .weights_va = sub_w_va,
-                                .k_idx_i8_va = rkv.index_k_i8_vas[kv_owner],
-                                .k_idx_sc_va = rkv.index_k_sc_vas[kv_owner],
-                                .cand_rows_va = rkv.cand_rows_va,
-                                .cand_len_va = rkv.cand_len_va,
-                                .cand_mask_va = 0,
-                                .out_scores_va = rk.scores_va,
-                                .m_tokens = sub_m,
-                                .kv_len = max_c_rows,
-                                .out_stride = crs,
-                                .n_heads = idx_heads,
-                                .head_dim = idx_dim,
-                                .cand_row_stride = crs,
-                                .start_pos = sub_start_pos,
-                                .ratio = ratio,
-                                .weight_scale = idx_w_scale,
-                                .use_cand_mask = 0,
-                            });
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_crows, .ratio = ratio, .m_tokens = sub_m });
-                            try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkMultiArgs{
-                                .scores_va = rk.scores_va,
-                                .out_indices_va = sub_sel_va,
-                                .out_cand_va = 0,
-                                .out_cand_rows_va = rkv.cand_rows_va,
-                                .out_cand_len_va = rkv.cand_len_va,
-                                .scratch_va = rkv.topk_ws_va,
-                                .m_tokens = sub_m,
-                                .score_stride = crs,
-                                .start_pos = sub_start_pos,
-                                .ratio = ratio,
-                                .fixed_kv_len = max_c_rows,
-                                .topk = idx_topk,
-                                .candidate_blocks = 0,
-                                .block_size = mc.candidate_block_size,
-                                .cand_row_stride = crs,
-                                .n_tg = 0,
-                            });
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 1, .ratio = ratio, .m_tokens = sub_m });
-                        } else {
-                            if (use_compact_score) {
-                                const compact_args = abi.Hix2Ds41IndexerScoreI8CompactArgs{
-                                    .q_i8_va = rk.q_idx_i8_va + @as(u64, idx_m0) * idx_heads * idx_dim,
-                                    .q_sc_va = rk.q_idx_sc_va + @as(u64, idx_m0) * idx_heads * 4,
-                                    .weights_va = sub_w_va,
-                                    .k_i8_va = rkv.index_k_i8_vas[kv_owner],
-                                    .k_sc_va = rkv.index_k_sc_vas[kv_owner],
-                                    .in_cand_idx_va = sub_cand_idx_va,
-                                    .in_cand_cnt_va = sub_cand_cnt_va,
-                                    .out_scores_va = rk.scores_va,
-                                    .m_tokens = sub_m,
-                                    .kv_len = max_c_rows,
-                                    .in_cand_stride = rk.cand_idx_cap,
+                            for (bs, 0..) |bs_ref, si| {
+                                const slot_pos = bs_ref.start_pos;
+                                const max_c_rows_b: u32 = (slot_pos + 1) / ratio;
+                                if (max_c_rows_b == 0) continue;
+                                const rkv = &bs_ref.kv.ranks[ri];
+                                const slot_q_idx_va = rk.q_idx_va + @as(u64, si) * idx_heads * idx_dim * 2;
+                                const slot_sel_va = rk.selected_slots[owner] + @as(u64, si) * idx_topk * 4;
+
+                                try self.sub(rk, rk.k.rope_partial, .{ idx_heads, 1, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                                    .x_va = slot_q_idx_va,
+                                    .m_tokens = 1,
                                     .n_heads = idx_heads,
                                     .head_dim = idx_dim,
-                                    .start_pos = sub_start_pos,
-                                    .ratio = ratio,
-                                    .weight_scale = idx_w_scale,
-                                };
-                                try self.sub(rk, rk.k.indexer_score_i8_compact.?, .{ (rk.cand_idx_cap + 127) / 128, sub_m, 1 }, .{ 256, 1, 1 }, compact_args);
-                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_compact, .ratio = ratio, .m_tokens = sub_m });
-                            } else if (!self.is_metal and use_i8_idx_now) {
-                                const idx_i8_args = abi.Hix2Ds41IndexerScoreI8Args{
-                                    .q_i8_va = rk.q_idx_i8_va + @as(u64, idx_m0) * idx_heads * idx_dim,
-                                    .q_sc_va = rk.q_idx_sc_va + @as(u64, idx_m0) * idx_heads * 4,
-                                    .weights_va = sub_w_va,
-                                    .k_i8_va = rkv.index_k_i8_vas[kv_owner],
-                                    .k_sc_va = rkv.index_k_sc_vas[kv_owner],
-                                    .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
-                                    .out_scores_va = rk.scores_va,
-                                    .m_tokens = sub_m,
-                                    .kv_len = max_c_rows,
-                                    .max_kv_stride = max_c_rows,
-                                    .n_heads = idx_heads,
-                                    .head_dim = idx_dim,
-                                    .use_cand_mask = use_cand,
-                                    .start_pos = sub_start_pos,
-                                    .ratio = ratio,
-                                    .weight_scale = idx_w_scale,
+                                    .rope_dim = mc.qk_rope_head_dim,
+                                    .start_pos = slot_pos,
+                                    .pos_stride = 1,
+                                    .inverse = 0,
+                                    .compressed = 1,
+                                    .orig_max_pos = mc.rope_compress_orig_max_pos,
+                                    .theta = mc.compress_rope_theta,
+                                    .factor = mc.rope_compress_factor,
+                                    .beta_fast = mc.rope_compress_beta_fast,
+                                    .beta_slow = mc.rope_compress_beta_slow,
                                     .pad0 = 0,
-                                };
-                                if (rk.k.indexer_score_i8_bm64 != null) {
-                                    try self.sub(rk, rk.k.indexer_score_i8_bm64.?, .{ (max_c_rows + 127) / 128, (sub_m + 63) / 64, 1 }, .{ 256, 1, 1 }, idx_i8_args);
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8, .ratio = ratio, .m_tokens = sub_m });
-                                } else {
-                                    try self.sub(rk, rk.k.indexer_score_i8_bm32_bn64_h4.?, .{ (max_c_rows + 63) / 64, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_i8_args);
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_bn64, .ratio = ratio, .m_tokens = sub_m });
+                                });
+                                const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
+                                if (use_i8_idx_now) {
+                                    try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                                        .src_f16_va = slot_q_idx_va,
+                                        .dst_i8_va = rk.q_idx_i8_va,
+                                        .dst_sc_va = rk.q_idx_sc_va,
+                                        .n_rows = idx_heads,
+                                        .head_dim = idx_dim,
+                                        .src_stride = idx_dim,
+                                        .pad0 = 0,
+                                    });
                                 }
-                            } else {
-                                const idx_args = abi.Hix2Ds41IndexerScoreArgs{
-                                    .q_idx_va = sub_q_va,
-                                    .weights_va = sub_w_va,
-                                    .k_idx_va = rkv.index_k_vas[kv_owner],
-                                    .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
-                                    .out_scores_va = rk.scores_va,
-                                    .m_tokens = sub_m,
-                                    .kv_len = max_c_rows,
-                                    .max_kv_stride = max_c_rows,
-                                    .n_heads = idx_heads,
-                                    .head_dim = idx_dim,
-                                    .use_cand_mask = use_cand,
-                                    .start_pos = sub_start_pos,
-                                    .ratio = ratio,
-                                    .weight_scale = idx_w_scale,
-                                    .pad0 = 0,
-                                };
-                                if (mtl != null and idx_dim == 128 and sub_m >= 2) {
-                                    try self.sub(rk, mtl.?.indexer_score_nax, .{ (max_c_rows + 31) / 32, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_args);
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
-                                } else if (mtl != null and idx_dim == 128 and idx_heads <= 32 and mtl.?.indexer_score_m1_nax != null) {
-                                    try self.sub(rk, mtl.?.indexer_score_m1_nax.?, .{ (max_c_rows + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, idx_args);
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
-                                } else {
-                                    const use_b8 = (!self.is_metal and idx_heads <= 32 and idx_dim == 128);
-                                    const use_bm32 = use_b8 and sub_m >= 8 and (rk.k.indexer_score_bm32 != null);
-                                    const idx_kern = if (use_bm32) rk.k.indexer_score_bm32.? else if (use_b8) rk.k.indexer_score_b8 else rk.k.indexer_score;
-                                    const idx_gx: u32 = if (use_b8) (max_c_rows + 7) / 8 else max_c_rows;
-                                    const idx_gy: u32 = if (use_bm32) (sub_m + 31) / 32 else sub_m;
-                                    const idx_bx: u32 = if (use_b8) 256 else 32;
-                                    try self.sub(rk, idx_kern, .{ idx_gx, idx_gy, 1 }, .{ idx_bx, 1, 1 }, idx_args);
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score, .ratio = ratio, .m_tokens = sub_m });
-                                }
-                            }
-
-                            if (use_w6a_crows and is_cand_src) {
-                                const tk_m = abi.Hix2Ds41IndexerTopkMultiArgs{
-                                    .scores_va = rk.scores_va,
-                                    .out_indices_va = sub_sel_va,
-                                    .out_cand_va = sub_cand_va,
-                                    .out_cand_rows_va = rkv.cand_rows_va,
-                                    .out_cand_len_va = rkv.cand_len_va,
-                                    .scratch_va = rkv.topk_ws_va,
-                                    .m_tokens = sub_m,
-                                    .score_stride = max_c_rows,
-                                    .start_pos = sub_start_pos,
-                                    .ratio = ratio,
-                                    .fixed_kv_len = max_c_rows,
-                                    .topk = idx_topk,
-                                    .candidate_blocks = mc.candidate_topk_blocks,
-                                    .block_size = mc.candidate_block_size,
-                                    .cand_row_stride = rkv.cand_row_stride,
-                                    .n_tg = 16,
-                                };
-                                try self.sub(rk, mtl.?.indexer_topk_p1.?, .{ 16, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
-                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
-                                try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
-                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
-                            } else if (use_radix_topk) {
-                                try self.sub(rk, rk.k.indexer_topk_radix.?, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkRadixArgs{
-                                    .scores_va = rk.scores_va,
-                                    .out_indices_va = sub_sel_va,
-                                    .out_cand_va = if (is_cand_src) sub_cand_va else 0,
-                                    .in_cand_idx_va = if (use_compact_cand) sub_cand_idx_va else 0,
-                                    .in_cand_cnt_va = if (use_compact_cand) sub_cand_cnt_va else 0,
-                                    .out_cand_idx_va = if (is_cand_src) sub_cand_idx_va else 0,
-                                    .out_cand_cnt_va = if (is_cand_src) sub_cand_cnt_va else 0,
-                                    .m_tokens = sub_m,
-                                    .score_stride = score_stride_now,
-                                    .start_pos = sub_start_pos,
-                                    .ratio = ratio,
-                                    .fixed_kv_len = max_c_rows,
-                                    .topk = idx_topk,
-                                    .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
-                                    .block_size = mc.candidate_block_size,
-                                    .in_cand_stride = if (use_compact_cand) rk.cand_idx_cap else 0,
-                                    .in_cand_len = 0,
-                                    .out_cand_stride = if (is_cand_src) rk.cand_idx_cap else 0,
-                                    .cand_mode = if (use_compact_score) 2 else if (use_compact_cand) 1 else 0,
-                                });
-                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{
-                                    .ka_off = 0,
-                                    .kind = if (use_compact_score) .idx_topk_radix_compact else .idx_topk_radix,
-                                    .ratio = ratio,
-                                    .m_tokens = sub_m,
-                                });
-                            } else {
-                                try self.sub(rk, rk.k.indexer_topk, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkArgs{
-                                    .scores_va = rk.scores_va,
-                                    .out_indices_va = sub_sel_va,
-                                    .out_cand_va = if (is_cand_src) sub_cand_va else 0,
-                                    .m_tokens = sub_m,
-                                    .score_stride = max_c_rows,
-                                    .start_pos = sub_start_pos,
-                                    .ratio = ratio,
-                                    .fixed_kv_len = max_c_rows,
-                                    .topk = idx_topk,
-                                    .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
-                                    .block_size = mc.candidate_block_size,
-                                });
-                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk, .ratio = ratio, .m_tokens = sub_m });
+                                try self.submitIndexerScoreAndTopk(
+                                    rk,
+                                    rkv,
+                                    lay,
+                                    li,
+                                    1,
+                                    slot_pos,
+                                    @intCast(si),
+                                    slot_q_idx_va,
+                                    slot_sel_va,
+                                    cand_mask_stride_batch,
+                                    use_i8_idx_now,
+                                    false,
+                                    null,
+                                    &null_graph,
+                                );
                             }
                         }
                     }
                 }
-                if (shard_idx_now) {
-                    const w = self.ranks.len;
-                    const owner = lay0_idx.index_source_slot.?;
-                    const m_chunk = computeIdxTokenShard(m_tokens, w, 0).m_chunk;
-                    var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
-                    var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
-                    for (0..w) |ri| {
-                        in_vas[ri] = self.ranks[ri].idx_sel_shard_va;
-                        out_vas[ri] = self.ranks[ri].selected_slots[owner];
+            } else {
+                const max_c_rows0: u32 = if (lay0_idx.is_index_source and ratio0_idx > 0) (start_pos + m_tokens) / ratio0_idx else 0;
+                const is_cand_src0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
+                const use_cand0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id)));
+                const shard_idx_now = shouldShardCompIdx(
+                    self.is_metal,
+                    self.ranks.len,
+                    self.tp_group != null,
+                    parity_graph != null,
+                    lay0_idx.is_index_source,
+                    m_tokens,
+                    max_c_rows0,
+                    use_cand0 and cand_sharded_for_chunk,
+                    self.ranks[0].idx_sel_shard_va != 0,
+                );
+                if (is_cand_src0) {
+                    cand_sharded_for_chunk = shard_idx_now;
+                }
+                if (lay0_idx.is_index_source and max_c_rows0 > 0) {
+                    for (self.ranks, 0..) |*rk, ri| {
+                        const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
+                        const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
+                        const can_record_patch = (patches_out != null);
+                        const lay = &rk.w.layers[li];
+                        const rkv = &kv.ranks[ri];
+                        const ratio = lay.compress_ratio;
+                        const idxr = lay.indexer.?;
+                        const owner = lay.index_source_slot.?;
+                        const kv_owner = lay.kv_source_slot.?;
+                        const max_c_rows: u32 = (start_pos + m_tokens) / ratio;
+                        const shard = if (shard_idx_now)
+                            computeIdxTokenShard(m_tokens, self.ranks.len, ri)
+                        else
+                            IdxTokenShard{ .m_chunk = m_tokens, .m_start = 0, .m_loc = m_tokens };
+                        if (shard.m_loc == 0) continue;
+                        const slice_start_pos: u32 = start_pos + shard.m_start;
+                        const slice_qr_va = rk.qr_va + @as(u64, shard.m_start) * q_rank * 2;
+                        const slice_x_i8_alt_va = rk.x_i8_alt_va + @as(u64, shard.m_start) * q_rank;
+                        const slice_x_sc_alt_va = rk.x_sc_alt_va + @as(u64, shard.m_start) * 4;
+                        const out_sel_base = if (shard_idx_now) rk.idx_sel_shard_va else rk.selected_slots[owner];
+
+                        try self.submitMat(rk, idxr.wq_b, slice_qr_va, slice_x_i8_alt_va, slice_x_sc_alt_va, shard.m_loc, rk.q_idx_va);
+                        try self.sub(rk, rk.k.rope_partial, .{ idx_heads, shard.m_loc, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                            .x_va = rk.q_idx_va,
+                            .m_tokens = shard.m_loc,
+                            .n_heads = idx_heads,
+                            .head_dim = idx_dim,
+                            .rope_dim = mc.qk_rope_head_dim,
+                            .start_pos = slice_start_pos,
+                            .pos_stride = 1,
+                            .inverse = 0,
+                            .compressed = 1,
+                            .orig_max_pos = mc.rope_compress_orig_max_pos,
+                            .theta = mc.compress_rope_theta,
+                            .factor = mc.rope_compress_factor,
+                            .beta_fast = mc.rope_compress_beta_fast,
+                            .beta_slow = mc.rope_compress_beta_slow,
+                            .pad0 = 0,
+                        });
+                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
+
+                        const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
+                        if (use_i8_idx_now) {
+                            try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (shard.m_loc * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                                .src_f16_va = rk.q_idx_va,
+                                .dst_i8_va = rk.q_idx_i8_va,
+                                .dst_sc_va = rk.q_idx_sc_va,
+                                .n_rows = shard.m_loc * idx_heads,
+                                .head_dim = idx_dim,
+                                .src_stride = idx_dim,
+                                .pad0 = 0,
+                            });
+                        }
+                        try self.submitIndexerScoreAndTopk(
+                            rk,
+                            rkv,
+                            lay,
+                            li,
+                            shard.m_loc,
+                            slice_start_pos,
+                            shard.m_start,
+                            rk.q_idx_va,
+                            out_sel_base,
+                            max_c_rows,
+                            use_i8_idx_now,
+                            can_record_patch,
+                            patches_out,
+                            active_graph,
+                        );
                     }
-                    try self.tp_group.?.allGatherU32Async(
-                        in_vas[0..w],
-                        out_vas[0..w],
-                        @as(usize, m_chunk) * idx_topk,
-                        self.tp_queues[0..w],
-                    );
+                    if (shard_idx_now) {
+                        const w = self.ranks.len;
+                        const owner = lay0_idx.index_source_slot.?;
+                        const m_chunk = computeIdxTokenShard(m_tokens, w, 0).m_chunk;
+                        var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                        var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                        for (0..w) |ri| {
+                            in_vas[ri] = self.ranks[ri].idx_sel_shard_va;
+                            out_vas[ri] = self.ranks[ri].selected_slots[owner];
+                        }
+                        try self.tp_group.?.allGatherU32Async(
+                            in_vas[0..w],
+                            out_vas[0..w],
+                            @as(usize, m_chunk) * idx_topk,
+                            self.tp_queues[0..w],
+                        );
+                    }
                 }
             }
 
@@ -5568,349 +6185,53 @@ pub const Runner = struct {
             for (self.ranks, 0..) |*rk, ri| {
                 const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
                 const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
-                const can_record_patch = (patches_out != null);
                 const lay = &rk.w.layers[li];
-                const rkv = &kv.ranks[ri];
                 const plan = rk.w.tp_plan;
                 const n_heads_loc = plan.n_heads_local;
                 const o_groups_loc = plan.o_groups_local;
-                const ratio = lay.compress_ratio;
-                const compressed: u32 = if (ratio != 0) 1 else 0;
-                const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
-                const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
                 const mtl = rk.k.metal;
 
                 // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
-                const win_layer_va = rkv.window_va + li * kv.window_cap * head_dim * 2;
-                const kv_owner_opt = lay.kv_source_slot;
-                const idx_owner_opt = lay.index_source_slot;
-                var did_ring_win_store: bool = false;
-                if (mtl != null and mtl.?.kv_quant_i8_g32 != null and mtl.?.sparse_mla_mqa_i8_nax != null and head_dim == 512 and
-                    (kv_owner_opt == null or rkv.main_kv_i8_vas[kv_owner_opt.?] != 0))
-                {
-                    const split_k: u32 = if (m_tokens == 1) 16 else if (m_tokens <= 8) 8 else 1;
-                    const mqa_i8_args = abi.Hix2Ds41SparseMlaMqaI8Args{
-                        .q_va = rk.q_va,
-                        .window_va = win_layer_va,
-                        .recent_kv_va = rk.kv_va,
-                        .main_kv_i8_va = if (kv_owner_opt) |ko| rkv.main_kv_i8_vas[ko] else 0,
-                        .selected_va = if (idx_owner_opt) |io_slot| rk.selected_slots[io_slot] else 0,
-                        .sink_va = lay.attn_sink_va,
-                        .out_va = rk.o_va,
-                        .partial_o_va = rk.mla_part_o_va,
-                        .partial_lse_va = rk.mla_part_lse_va,
-                        .m_tokens = m_tokens,
-                        .start_pos = start_pos,
-                        .n_heads = n_heads_loc,
-                        .head_dim = head_dim,
-                        .window_cap = kv.window_cap,
-                        .ratio = ratio,
-                        .selected_k = idx_topk,
-                        .selected_stride = idx_topk,
-                        .prefill_kv_len = m_tokens,
-                        .split_k = split_k,
-                        .scale = mla_scale,
-                        .pad0 = 0,
-                        .main_kv_sc_va = if (kv_owner_opt) |ko| rkv.main_kv_sc_vas[ko] else 0,
-                    };
-                    try self.sub(rk, mtl.?.sparse_mla_mqa_i8_nax.?, .{ (n_heads_loc + 31) / 32, m_tokens, split_k }, .{ 256, 1, 1 }, mqa_i8_args);
-                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_i8_pos });
-                    if (split_k > 1) {
-                        const mqa_reduce_args = abi.Hix2Ds41SparseMlaMqaArgs{
-                            .q_va = rk.q_va,
-                            .window_va = win_layer_va,
-                            .recent_kv_va = rk.kv_va,
-                            .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
-                            .selected_va = if (idx_owner_opt) |io_slot| rk.selected_slots[io_slot] else 0,
-                            .sink_va = lay.attn_sink_va,
-                            .out_va = rk.o_va,
-                            .partial_o_va = rk.mla_part_o_va,
-                            .partial_lse_va = rk.mla_part_lse_va,
-                            .m_tokens = m_tokens,
-                            .start_pos = start_pos,
-                            .n_heads = n_heads_loc,
-                            .head_dim = head_dim,
-                            .window_cap = kv.window_cap,
-                            .ratio = ratio,
-                            .selected_k = idx_topk,
-                            .selected_stride = idx_topk,
-                            .prefill_kv_len = m_tokens,
-                            .split_k = split_k,
-                            .scale = mla_scale,
-                            .pad0 = 0,
-                        };
-                        try self.sub(rk, mtl.?.sparse_mla_splitk_reduce, .{ n_heads_loc, m_tokens, 1 }, .{ 256, 1, 1 }, mqa_reduce_args);
-                    }
-                } else if (mtl != null and mtl.?.sparse_mla_mqa_nax != null and head_dim == 512) {
-                    const split_k: u32 = if (m_tokens == 1) 16 else if (m_tokens <= 8) 8 else 1;
-                    const mqa_args = abi.Hix2Ds41SparseMlaMqaArgs{
-                        .q_va = rk.q_va,
-                        .window_va = win_layer_va,
-                        .recent_kv_va = rk.kv_va,
-                        .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
-                        .selected_va = if (idx_owner_opt) |io_slot| rk.selected_slots[io_slot] else 0,
-                        .sink_va = lay.attn_sink_va,
-                        .out_va = rk.o_va,
-                        .partial_o_va = rk.mla_part_o_va,
-                        .partial_lse_va = rk.mla_part_lse_va,
-                        .m_tokens = m_tokens,
-                        .start_pos = start_pos,
-                        .n_heads = n_heads_loc,
-                        .head_dim = head_dim,
-                        .window_cap = kv.window_cap,
-                        .ratio = ratio,
-                        .selected_k = idx_topk,
-                        .selected_stride = idx_topk,
-                        .prefill_kv_len = m_tokens,
-                        .split_k = split_k,
-                        .scale = mla_scale,
-                        .pad0 = 0,
-                    };
-                    try self.sub(rk, mtl.?.sparse_mla_mqa_nax.?, .{ (n_heads_loc + 31) / 32, m_tokens, split_k }, .{ 256, 1, 1 }, mqa_args);
-                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_pos });
-                    if (split_k > 1) {
-                        try self.sub(rk, mtl.?.sparse_mla_splitk_reduce, .{ n_heads_loc, m_tokens, 1 }, .{ 256, 1, 1 }, mqa_args);
-                    }
-                } else if (!self.is_metal and head_dim <= 512 and rk.k.sparse_mla_mqa8_splitk != null and rk.k.sparse_mla_splitk_reduce != null) {
-                    const use_ring_now = (rkv.kv_stream != null and kv_owner_opt != null and rk.k.mla_kv_resolve_meta != null and rk.k.mla_kv_copy_misses != null and
-                        (if (rkv.main_kv_is_i8) rk.k.sparse_mla_mqa8_splitk_i8_ring != null else rk.k.sparse_mla_mqa8_splitk_ring != null));
-                    if (use_ring_now) {
-                        const ko = kv_owner_opt.?;
-                        const sel_va = if (idx_owner_opt) |io_slot| rk.selected_slots[io_slot] else 0;
-                        const ks = &rkv.kv_stream.?;
-                        const lo = ks.ownerLayout(ko);
-                        const causal_rows: u32 = (start_pos + m_tokens) / @max(ratio, 1);
-                        const per_tok_keys: usize = if (can_record_patch and sel_va == 0)
-                            lo.n_host_blocks
-                        else
-                            KvState.ringPerTokKeyBound(lo.n_host_blocks, causal_rows, idx_topk, sel_va != 0);
-                        const sub_m_max: u32 = try KvState.ringSubBatchTokens(lo.n_ring_slots, per_tok_keys, m_tokens);
-                        const ring_k = if (rkv.main_kv_is_i8) rk.k.sparse_mla_mqa8_splitk_i8_ring.? else rk.k.sparse_mla_mqa8_splitk_ring.?;
-                        const need_mid_win_store = (sub_m_max < m_tokens);
-                        if (can_record_patch and need_mid_win_store) return error.KvRingTooSmall;
-                        var m_off: u32 = 0;
-                        while (m_off < m_tokens) {
-                            const sub_m: u32 = @min(sub_m_max, m_tokens - m_off);
-                            const sub_sel_va: u64 = if (sel_va != 0) sel_va + @as(u64, m_off) * idx_topk * 4 else 0;
-                            const sub_q_va: u64 = rk.q_va + @as(u64, m_off) * n_heads_loc * head_dim * 2;
-                            const sub_o_va: u64 = rk.o_va + @as(u64, m_off) * n_heads_loc * head_dim * 2;
-                            const sub_kv_va: u64 = rk.kv_va + @as(u64, m_off) * head_dim * 2;
-                            if (can_record_patch) {
-                                const dg_rank = &parity_graph.?.ranks[ri];
-                                var item_idx: u32 = undefined;
-                                var found = false;
-                                for (dg_rank.ring_items.items) |existing| {
-                                    if (existing.owner == ko and existing.selected_va == sub_sel_va and existing.ratio == ratio and existing.selected_k == idx_topk and existing.m_tokens == sub_m) {
-                                        item_idx = existing.item_idx;
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                                var ks_mut = &kv.ranks[ri].kv_stream.?;
-                                if (!found) {
-                                    item_idx = @intCast(dg_rank.ring_items.items.len);
-                                    if (item_idx >= ks_mut.cfg.max_items) return error.TooManyResolveItems;
-                                    try dg_rank.ring_items.append(self.allocator, .{
-                                        .item_idx = @intCast(item_idx),
-                                        .owner = @intCast(ko),
-                                        .ratio = ratio,
-                                        .selected_va = sub_sel_va,
-                                        .selected_k = idx_topk,
-                                        .m_tokens = sub_m,
-                                    });
-                                }
-                                try ks_mut.writeResolveItemAt(item_idx, .{
-                                    .selected_va = sub_sel_va,
-                                    .pos_start = start_pos + m_off,
-                                    .m_tokens = sub_m,
-                                    .ratio = ratio,
-                                    .selected_k = idx_topk,
-                                    .selected_stride = idx_topk,
-                                    .use_sparse = if (sub_sel_va != 0) 1 else 0,
-                                });
-                                try self.sub(rk, rk.k.mla_kv_resolve_meta.?, mla_kvstream.MlaKvStream.resolveGrid(), ks_mut.resolveBlock(), ks_mut.makeResolveArgsAt(ko, item_idx, 1));
-                            } else {
-                                try self.syncRank(rk);
-                                var ks_mut = &kv.ranks[ri].kv_stream.?;
-                                try ks_mut.writeResolveItems(&.{.{
-                                    .selected_va = sub_sel_va,
-                                    .pos_start = start_pos + m_off,
-                                    .m_tokens = sub_m,
-                                    .ratio = ratio,
-                                    .selected_k = idx_topk,
-                                    .selected_stride = idx_topk,
-                                    .use_sparse = if (sub_sel_va != 0) 1 else 0,
-                                }});
-                                try self.sub(rk, rk.k.mla_kv_resolve_meta.?, mla_kvstream.MlaKvStream.resolveGrid(), ks_mut.resolveBlock(), ks_mut.makeResolveArgs(ko, 1));
-                            }
-                            var ks_mut = &kv.ranks[ri].kv_stream.?;
-                            try self.sub(rk, rk.k.mla_kv_copy_misses.?, ks_mut.copyMissesGrid(ko), ks_mut.copyMissesBlock(), ks_mut.makeCopyMissesArgs(ko));
-                            const eff_split_k: u32 = if (sub_m <= 8)
-                                selectMlaSplitK(rk.live_cus, n_heads_loc, sub_m, idx_topk, rk.mla_max_split_k)
-                            else
-                                1;
-                            const ring_args = abi.Hix2Ds41SparseMlaMqaRingArgs{
-                                .q_va = sub_q_va,
-                                .window_va = win_layer_va,
-                                .recent_kv_va = sub_kv_va,
-                                .main_kv_va = ks.ringOwnerVa(ko),
-                                .selected_va = sub_sel_va,
-                                .sink_va = lay.attn_sink_va,
-                                .out_va = sub_o_va,
-                                .partial_o_va = rk.mla_part_o_va,
-                                .partial_lse_va = rk.mla_part_lse_va,
-                                .res_va = ks.resVa(ko),
-                                .m_tokens = sub_m,
-                                .start_pos = start_pos + m_off,
-                                .n_heads = n_heads_loc,
-                                .head_dim = head_dim,
-                                .window_cap = kv.window_cap,
-                                .ratio = ratio,
-                                .selected_k = idx_topk,
-                                .selected_stride = idx_topk,
-                                .prefill_kv_len = sub_m,
-                                .split_k = eff_split_k,
-                                .scale = mla_scale,
-                                .n_rows = @intCast(lo.n_host_blocks),
-                                .n_slots = @intCast(lo.n_ring_slots),
-                                .flags = if (rkv.main_kv_is_i8) abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8 else 0,
-                            };
-                            try self.sub(rk, ring_k, .{ (n_heads_loc + 7) / 8, sub_m, eff_split_k }, .{ 256, 1, 1 }, ring_args);
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_ring_pos });
-                            if (eff_split_k > 1) {
-                                const red_args = abi.Hix2Ds41SparseMlaMqaArgs{
-                                    .q_va = sub_q_va,
-                                    .window_va = win_layer_va,
-                                    .recent_kv_va = sub_kv_va,
-                                    .main_kv_va = ks.ringOwnerVa(ko),
-                                    .selected_va = ring_args.selected_va,
-                                    .sink_va = lay.attn_sink_va,
-                                    .out_va = sub_o_va,
-                                    .partial_o_va = rk.mla_part_o_va,
-                                    .partial_lse_va = rk.mla_part_lse_va,
-                                    .m_tokens = sub_m,
-                                    .start_pos = start_pos + m_off,
-                                    .n_heads = n_heads_loc,
-                                    .head_dim = head_dim,
-                                    .window_cap = kv.window_cap,
-                                    .ratio = ratio,
-                                    .selected_k = idx_topk,
-                                    .selected_stride = idx_topk,
-                                    .prefill_kv_len = sub_m,
-                                    .split_k = eff_split_k,
-                                    .scale = mla_scale,
-                                    .pad0 = ring_args.flags,
-                                };
-                                try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, sub_m, 1 }, .{ 256, 1, 1 }, red_args);
-                            }
-                            if (need_mid_win_store) {
-                                const sub_win_rows = @min(sub_m, kv.window_cap);
-                                const sub_win_skip = sub_m - sub_win_rows;
-                                try self.sub(rk, rk.k.kv_window_store, .{ sub_win_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvWindowStoreArgs{
-                                    .kv_va = sub_kv_va + @as(u64, sub_win_skip) * head_dim * 2,
-                                    .window_va = win_layer_va,
-                                    .m_tokens = sub_win_rows,
-                                    .start_pos = start_pos + m_off + sub_win_skip,
-                                    .hidden = head_dim,
-                                    .window_cap = kv.window_cap,
-                                });
-                            }
-                            m_off += sub_m;
-                        }
-                        if (need_mid_win_store) did_ring_win_store = true;
-                    } else {
-                        const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, m_tokens, idx_topk, rk.mla_max_split_k);
-                        const eff_split_k: u32 = if (m_tokens <= 8) split_k else 1;
-                        const use_i8_mla = rkv.main_kv_is_i8 and rk.k.sparse_mla_mqa8_splitk_i8 != null;
-                        const mqa_args = abi.Hix2Ds41SparseMlaMqaArgs{
-                            .q_va = rk.q_va,
-                            .window_va = win_layer_va,
-                            .recent_kv_va = rk.kv_va,
-                            .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
-                            .selected_va = if (idx_owner_opt) |io_slot| rk.selected_slots[io_slot] else 0,
-                            .sink_va = lay.attn_sink_va,
-                            .out_va = rk.o_va,
-                            .partial_o_va = rk.mla_part_o_va,
-                            .partial_lse_va = rk.mla_part_lse_va,
-                            .m_tokens = m_tokens,
-                            .start_pos = start_pos,
-                            .n_heads = n_heads_loc,
-                            .head_dim = head_dim,
-                            .window_cap = kv.window_cap,
-                            .ratio = ratio,
-                            .selected_k = idx_topk,
-                            .selected_stride = idx_topk,
-                            .prefill_kv_len = m_tokens,
-                            .split_k = eff_split_k,
-                            .scale = mla_scale,
-                            .pad0 = if (use_i8_mla) abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8 else 0,
-                        };
-                        const mqa_k = if (use_i8_mla) rk.k.sparse_mla_mqa8_splitk_i8.? else rk.k.sparse_mla_mqa8_splitk.?;
-                        try self.sub(rk, mqa_k, .{ (n_heads_loc + 7) / 8, m_tokens, eff_split_k }, .{ 256, 1, 1 }, mqa_args);
-                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_pos });
-                        if (eff_split_k > 1) {
-                            try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, m_tokens, 1 }, .{ 256, 1, 1 }, mqa_args);
-                        }
+                if (batch_slots_opt) |bs| {
+                    for (bs, 0..) |bs_ref, si| {
+                        const tok_b: u64 = @intCast(si);
+                        const slot_q_va = rk.q_va + tok_b * n_heads_loc * head_dim * 2;
+                        const slot_kv_va = rk.kv_va + tok_b * head_dim * 2;
+                        const slot_o_va = rk.o_va + tok_b * n_heads_loc * head_dim * 2;
+                        const slot_sel_off = tok_b * idx_topk * 4;
+                        try self.submitSparseMlaSlot(
+                            rk,
+                            bs_ref.kv,
+                            ri,
+                            li,
+                            1,
+                            bs_ref.start_pos,
+                            slot_q_va,
+                            slot_kv_va,
+                            slot_o_va,
+                            slot_sel_off,
+                            null,
+                            null,
+                            &null_graph,
+                        );
                     }
                 } else {
-                    const use_mqa8 = (!self.is_metal and head_dim <= 512 and (m_tokens >= 4 or n_heads_loc >= 32) and rk.k.sparse_mla_mqa8 != null);
-                    const mla_kern = if (use_mqa8) rk.k.sparse_mla_mqa8.? else rk.k.sparse_mla;
-                    const mla_gx: u32 = if (use_mqa8) (n_heads_loc + 7) / 8 else n_heads_loc;
-                    const mla_bx: u32 = if (use_mqa8) 256 else 128;
-                    try self.sub(rk, mla_kern, .{ mla_gx, m_tokens, 1 }, .{ mla_bx, 1, 1 }, abi.Hix2Ds41SparseMlaArgs{
-                        .q_va = rk.q_va,
-                        .window_va = win_layer_va,
-                        .recent_kv_va = rk.kv_va,
-                        .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
-                        .selected_va = if (idx_owner_opt) |io_slot| rk.selected_slots[io_slot] else 0,
-                        .sink_va = lay.attn_sink_va,
-                        .out_va = rk.o_va,
-                        .m_tokens = m_tokens,
-                        .start_pos = start_pos,
-                        .n_heads = n_heads_loc,
-                        .head_dim = head_dim,
-                        .window_cap = kv.window_cap,
-                        .ratio = ratio,
-                        .selected_k = idx_topk,
-                        .selected_stride = idx_topk,
-                        .prefill_kv_len = m_tokens,
-                        .scale = mla_scale,
-                    });
-                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_pos });
+                    try self.submitSparseMlaSlot(
+                        rk,
+                        kv,
+                        ri,
+                        li,
+                        m_tokens,
+                        start_pos,
+                        rk.q_va,
+                        rk.kv_va,
+                        rk.o_va,
+                        0,
+                        parity_graph,
+                        patches_out,
+                        active_graph,
+                    );
                 }
-
-                const win_rows = @min(m_tokens, kv.window_cap);
-                const win_skip = m_tokens - win_rows;
-                if (!did_ring_win_store) {
-                    try self.sub(rk, rk.k.kv_window_store, .{ win_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvWindowStoreArgs{
-                        .kv_va = rk.kv_va + @as(u64, win_skip) * head_dim * 2,
-                        .window_va = win_layer_va,
-                        .m_tokens = win_rows,
-                        .start_pos = start_pos + win_skip,
-                        .hidden = head_dim,
-                        .window_cap = kv.window_cap,
-                    });
-                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .win_store_pos });
-                }
-
-                try self.sub(rk, rk.k.rope_partial, .{ n_heads_loc, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                    .x_va = rk.o_va,
-                    .m_tokens = m_tokens,
-                    .n_heads = n_heads_loc,
-                    .head_dim = head_dim,
-                    .rope_dim = mc.qk_rope_head_dim,
-                    .start_pos = start_pos,
-                    .pos_stride = 1,
-                    .inverse = 1,
-                    .compressed = compressed,
-                    .orig_max_pos = orig_pos,
-                    .theta = rope_theta,
-                    .factor = mc.rope_compress_factor,
-                    .beta_fast = mc.rope_compress_beta_fast,
-                    .beta_slow = mc.rope_compress_beta_slow,
-                    .pad0 = 0,
-                });
-                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
                 // Grouped wo_a -> wo_b
                 if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 3, &t_ph, use_gpu_ts, &ts_len);
@@ -8096,7 +8417,7 @@ pub const Runner = struct {
         const allow_graph = !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1);
         const graph_taps = (self.dspark_taps_va != 0);
         const use_graph = (allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
-        const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or (use_graph and self.ranks.len == 1)));
+        const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or ((tokens.len >= 2 or use_graph) and self.ranks.len == 1)));
         var active_buf: u1 = 0;
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;
@@ -8111,10 +8432,10 @@ pub const Runner = struct {
         } else {
             self.cancelPrefetchEngram();
             if (can_async_engram) {
-                has_async = try self.startEngramAsync(tokens, start_pos, ngram_opt, 0, &self.engram_async_slots[0]);
+                has_async = try self.startEngramAsync(tokens, start_pos, ngram_opt, null, 0, &self.engram_async_slots[0]);
                 if (has_async) async_ptr = &self.engram_async_slots[0];
             } else {
-                try self.prepareEngram(tokens, start_pos, ngram_opt);
+                try self.prepareEngram(tokens, start_pos, ngram_opt, null);
             }
         }
         if ((self.prof_phases and (tokens.len == 1 or tokens.len >= 256)) or (self.prof_prefill and tokens.len >= 16)) {
@@ -8154,7 +8475,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -8188,7 +8509,7 @@ pub const Runner = struct {
             if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
                 return error.EagerDecodeForbidden;
             }
-            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true);
+            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null);
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -8216,6 +8537,57 @@ pub const Runner = struct {
         return next_tok;
     }
 
+    pub fn forwardBatchStep(
+        self: *Runner,
+        slots: []const BatchSlotRef,
+        tokens: []const u32,
+        out_greedy: []u32,
+        capture_dspark_taps: bool,
+    ) !void {
+        if (slots.len == 0 or slots.len != tokens.len or out_greedy.len != slots.len or
+            slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk)
+        {
+            return error.InvalidArgs;
+        }
+        if (slots.len == 1) {
+            out_greedy[0] = try self.forwardStep(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps);
+            return;
+        }
+        if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
+            return error.EagerDecodeForbidden;
+        }
+        const rk0 = &self.ranks[0];
+        self.cancelPrefetchEngram();
+        const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or (tokens.len >= 2 and self.ranks.len == 1)));
+        var has_async = false;
+        var async_ptr: ?*AsyncEngramState = null;
+        defer if (has_async) if (async_ptr) |ap| ap.waitIdle();
+        if (can_async_engram) {
+            has_async = try self.startEngramAsync(tokens, 0, null, slots, 0, &self.engram_async_slots[0]);
+            if (has_async) async_ptr = &self.engram_async_slots[0];
+        } else {
+            try self.prepareEngram(tokens, 0, null, slots);
+        }
+        for (self.ranks) |*rk| {
+            try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
+        }
+        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots);
+        if (has_async) {
+            if (async_ptr) |ap| ap.waitIdle();
+            has_async = false;
+        }
+        if (self.ranks.len == 1) {
+            try self.syncRank(rk0);
+        } else {
+            try self.syncAll();
+        }
+        try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_greedy), .{
+            .va = rk0.next_tok_s.va,
+            .offset = rk0.next_tok_s.offset,
+            .size = tokens.len * 4,
+        });
+    }
+
     pub fn forwardVerifyStep(
         self: *Runner,
         kv: *KvState,
@@ -8238,10 +8610,10 @@ pub const Runner = struct {
         var async_ptr: ?*AsyncEngramState = null;
         defer if (has_async) if (async_ptr) |ap| ap.join();
         if (can_async_engram_v) {
-            has_async = try self.startEngramAsync(tokens, start_pos, ngram_opt, 0, &self.engram_async_slots[0]);
+            has_async = try self.startEngramAsync(tokens, start_pos, ngram_opt, null, 0, &self.engram_async_slots[0]);
             if (has_async) async_ptr = &self.engram_async_slots[0];
         } else {
-            try self.prepareEngram(tokens, start_pos, ngram_opt);
+            try self.prepareEngram(tokens, start_pos, ngram_opt, null);
         }
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and !use_graph and
             start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap and
@@ -8308,7 +8680,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -8342,7 +8714,7 @@ pub const Runner = struct {
             if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
-            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true);
+            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null);
             if (self.ranks.len == 1) {
                 try self.syncRank(rk0);
             } else {
@@ -8382,23 +8754,33 @@ pub const Runner = struct {
         }
     }
 
-    /// Reads the `f32` logits vector from the last single-output `forwardStep` call (length = `mc.vocab_size`).
-    pub fn readLastLogits(self: *const Runner, out_logits: []f32) !void {
+    pub fn readLogitRow(self: *const Runner, row_idx: usize, out_logits: []f32) !void {
         const rk0 = &self.ranks[0];
-        if (out_logits.len != rk0.w.mc.vocab_size) return error.LengthMismatch;
+        const vocab_sz: usize = rk0.w.mc.vocab_size;
+        if (out_logits.len != vocab_sz) return error.LengthMismatch;
+        if (row_idx >= self.verify_logits_cap) return error.InvalidArgs;
         if (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded) {
             for (self.ranks) |*rk| {
                 const off: usize = rk.w.tp_plan.head_vocab_offset;
                 const v_loc: usize = rk.w.tp_plan.head_vocab_local;
                 try rk.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_logits[off .. off + v_loc]), .{
-                    .va = rk.logits_s.va,
-                    .offset = rk.logits_s.offset,
+                    .va = rk.logits_s.va + row_idx * v_loc * 4,
+                    .offset = rk.logits_s.offset + row_idx * v_loc * 4,
                     .size = v_loc * 4,
                 });
             }
         } else {
-            try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_logits), rk0.logits_s);
+            try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_logits), .{
+                .va = rk0.logits_s.va + row_idx * vocab_sz * 4,
+                .offset = rk0.logits_s.offset + row_idx * vocab_sz * 4,
+                .size = vocab_sz * 4,
+            });
         }
+    }
+
+    /// Reads the `f32` logits vector from the last single-output `forwardStep` call (length = `mc.vocab_size`).
+    pub fn readLastLogits(self: *const Runner, out_logits: []f32) !void {
+        return self.readLogitRow(0, out_logits);
     }
 };
 
@@ -9478,4 +9860,20 @@ test "canUseDirectDenseSoaFast gating" {
     try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
     d.flags = 0;
     try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
+}
+
+test "deepseek41 forwardBatchStep rejects multi-slot eager decode under enforce_zero_eager_decode" {
+    var rn: Runner = undefined;
+    rn.is_metal = false;
+    rn.verify_logits_cap = 8;
+    rn.rcfg = .{ .max_chunk = 16, .enforce_zero_eager_decode = true };
+    var kv0: KvState = undefined;
+    var kv1: KvState = undefined;
+    const refs = [_]BatchSlotRef{
+        .{ .kv = &kv0, .start_pos = 4, .ngram = null },
+        .{ .kv = &kv1, .start_pos = 5, .ngram = null },
+    };
+    const toks = [_]u32{ 10, 20 };
+    var greedy: [2]u32 = undefined;
+    try std.testing.expectError(error.EagerDecodeForbidden, rn.forwardBatchStep(&refs, &toks, &greedy, false));
 }

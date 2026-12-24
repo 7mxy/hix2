@@ -4793,9 +4793,13 @@ pub fn initRankResources(
         weights.num_qsa_layers * (std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + 512);
     const use_qsa_stream = (weights.num_qsa_layers > 0 and !use_qsa_ws and cfg.kv_resident_tokens > 0);
     const blk_bytes = KvPagerMod.bytesPerBlock(cfg.kv_mode, h_kv, D, blk_sz);
-    const total_host_qsa = weights.num_qsa_layers + @as(usize, if (cfg.speculator_mode == .mtp or weights.mtp != null) 1 else 0);
+    const has_spec_verify = (cfg.speculator_mode != .none) and
+        (cfg.speculator_mode == .dflash2 or cfg.speculator_mode == .solospec or
+            (cfg.speculator_mode == .auto and cfg.solospec_adapter_path != null) or
+            cfg.mtp_model_path != null or weights.mtp != null);
+    const total_host_qsa = weights.num_qsa_layers + @as(usize, if (cfg.speculator_mode != .none and (cfg.speculator_mode == .mtp or weights.mtp != null)) 1 else 0);
     const stream_plan_opt: ?qsa_kvstream_mod.StreamPlan = if (use_qsa_stream)
-        qsa_kvstream_mod.planFromParams(
+        qsa_kvstream_mod.planFromParamsEx(
             weights.num_qsa_layers,
             total_host_qsa,
             cfg.max_seq_len,
@@ -4807,6 +4811,7 @@ pub fn initRankResources(
             blk_sz,
             blk_bytes,
             tp_world,
+            .{ .has_spec_verify = has_spec_verify },
         )
     else
         null;
@@ -4928,10 +4933,11 @@ pub fn initRankResources(
         );
         stream_cfg.n_host_blocks = kv_blocks;
         stream_cfg.stage_cap_blocks = @min(kv_blocks, sp.stage_cap_blocks);
-        stream_cfg.n_ring_slots = qsa_kvstream_mod.computeEffectiveRingSlots(
+        stream_cfg.n_ring_slots = qsa_kvstream_mod.computeEffectiveRingSlotsEx(
             cfg.kv_resident_tokens,
             kv_blocks,
             @max(cfg.max_active_seqs, 1),
+            has_spec_verify,
             mc.indexer_budget,
             @intCast(i_comp),
             blk_sz,

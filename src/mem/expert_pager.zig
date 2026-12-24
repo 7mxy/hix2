@@ -21,6 +21,7 @@ pub const MoeOffloadConfig = struct {
     ssd_offload: ?bool = null,
     layer_weights: ?[]const f32 = null,
     min_slots_per_layer: usize = 8,
+    protected_ratio_pct: u8 = 75,
     promote_threshold: u8 = 2,
     rebalance_interval: u32 = 32,
     shared_vram_slab: bool = true,
@@ -601,6 +602,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     .num_vram_slots = n_v,
                     .max_vram_slots = if (use_shared) n_exp else n_v,
                     .num_ram_slots = ram_slots_per_layer[l],
+                    .protected_ratio_pct = cfg.protected_ratio_pct,
                     .promote_threshold = cfg.promote_threshold,
                     .disk_fd = disk_fd_opt,
                     .disk_read_verify_ctx = if (ssd_store_opt) |ss| @ptrCast(ss) else null,
@@ -5005,4 +5007,43 @@ test "MoeExpertPager two-phase parallel TP=2 prepare and spare-slot prefetchWave
     try std.testing.expectEqual(@as(u64, 2), p1.core.lookahead_hits);
     try std.testing.expectEqual(@as(usize, 2), mock0.sdma_calls);
     try std.testing.expectEqual(@as(usize, 2), mock1.sdma_calls);
+}
+
+test "MoeExpertPager defaults to 75% SLRU protection to shield hot decode experts from prefill scans" {
+    const allocator = std.testing.allocator;
+    const n_exp: usize = 16;
+    const w13 = try buildTestBlob(allocator, n_exp, 128, 128, 0x911);
+    defer allocator.free(w13);
+    const w2 = try buildTestBlob(allocator, n_exp, 128, 128, 0x922);
+    defer allocator.free(w2);
+
+    var pager = try MoeExpertPager.initFromBlobs(allocator, null, null, &.{w13}, &.{w2}, .{
+        .vram_slots_per_layer = 8,
+        .min_slots_per_layer = 8,
+        .shared_vram_slab = false,
+    });
+    defer pager.deinit();
+
+    // 8 slots * 75% = 6 protected slots (old vpage default 25% gave only 2).
+    const pool = &pager.core.layers[0].pool;
+    try std.testing.expectEqual(@as(usize, 6), pool.prot_cap);
+
+    // Promote 5 decode experts {0..4} via two non-scan touches each.
+    try pager.prepareLayerExpertsEx(0, &.{ 0, 1, 2, 3, 4 }, null, false);
+    pager.unpinLayer(0);
+    try pager.prepareLayerExpertsEx(0, &.{ 0, 1, 2, 3, 4 }, null, false);
+    pager.unpinLayer(0);
+    for (0..5) |e| {
+        try std.testing.expectEqual(vpage.SlruSeg.protected, pool.vram_slots[pool.entries[e].vram_slot].seg);
+    }
+
+    // Stream cold prefill scan experts {5..15} with is_scan=true -> all 5 hot experts remain resident.
+    var s: usize = 5;
+    while (s < n_exp) : (s += 1) {
+        try pager.prepareLayerExpertsEx(0, &.{@intCast(s)}, null, true);
+        pager.unpinLayer(0);
+    }
+    for (0..5) |e| {
+        try std.testing.expect(pager.isExpertResidentInVram(0, @intCast(e)));
+    }
 }

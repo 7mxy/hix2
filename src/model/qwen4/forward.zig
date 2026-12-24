@@ -2762,15 +2762,21 @@ pub fn computeQsaStageMode(
 ) bool {
     if (pos_starts.len == 0) return false;
     var max_m: u32 = 0;
+    var tot_rows: usize = 0;
     var tot_blks: usize = 0;
     const bs: usize = @max(@as(usize, qs.cfg.block_size), 1);
     for (pos_starts, tok_lens) |ps, tl| {
         if (tl > max_m) max_m = tl;
+        tot_rows +|= @as(usize, tl);
         const end_pos: usize = @as(usize, ps) + @as(usize, tl);
-        tot_blks += (end_pos + bs - 1) / bs;
+        tot_blks +|= (end_pos + bs - 1) / bs;
     }
     if (tot_blks > qs.cfg.stage_cap_blocks) return false;
-    return (max_m >= 12) or (max_m > 8 and tot_blks + 32 > qs.cfg.n_ring_slots);
+    if (max_m >= 12) return true;
+    const over_ring = (tot_blks +| 32 > qs.cfg.n_ring_slots);
+    if (over_ring and max_m > 8) return true;
+    const sel_per_row: usize = @as(usize, qs.cfg.max_sel_blocks) + 4;
+    return over_ring and (tot_rows *| sel_per_row +| 64 > qs.cfg.n_ring_slots);
 }
 
 /// Exact context length ceiling where every query has `n_vis <= max_sel`, so
@@ -9615,6 +9621,32 @@ test "canUseForwardGraph allows stochastic, c>=2, k=0 verify, mixed decode, and 
     var k_d = k_c;
     k_d.verify_num_banks = 8;
     try std.testing.expect(!std.meta.eql(k_c, k_d));
+}
+
+test "computeQsaStageMode stages multi-row tails that exceed a shrunk non-spec ring" {
+    var qs_small: qsa_kvstream_mod.QsaKvStream = undefined;
+    qs_small.cfg = .{
+        .num_qsa_layers = 10,
+        .n_host_blocks = 16_386,
+        .n_ring_slots = 580,
+        .stage_cap_blocks = 16_386,
+        .block_bytes = 9 * 1024,
+        .max_items = 4,
+        .block_size = 16,
+        .compress_ratio = 4,
+        .max_sel_blocks = 512,
+    };
+    // Single decode row stays on ring even past resident slots.
+    try std.testing.expect(!computeQsaStageMode(&qs_small, &.{10_000}, &.{1}));
+    // 2-token tail within ring capacity stays on ring (cannot exceed tot_blks).
+    try std.testing.expect(!computeQsaStageMode(&qs_small, &.{6_400}, &.{2}));
+    // 2-token tail past ring capacity redirects to staging instead of overflowing 580 slots.
+    try std.testing.expect(computeQsaStageMode(&qs_small, &.{10_000}, &.{2}));
+
+    var qs_mtp = qs_small;
+    qs_mtp.cfg.n_ring_slots = 3_160;
+    // Standard 6-row MTP verify fits inside the 3160-slot verifier ring.
+    try std.testing.expect(!computeQsaStageMode(&qs_mtp, &.{100_000}, &.{6}));
 }
 
 test "QSA exact dense limit and verified layer invariance" {

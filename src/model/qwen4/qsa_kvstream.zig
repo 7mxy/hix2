@@ -26,6 +26,10 @@ pub const Config = struct {
     block_size: u32 = 16,
     max_sel_blocks: u32 = 512,
     vram_kind: hal.MemKind = .device_cached,
+    /// Optional borrowed prefill stage buffer (e.g. MTP aliasing the main engine's stage buffer)
+    /// to avoid duplicating a full-context single-layer stage allocation in VRAM.
+    external_stage_va: u64 = 0,
+    external_stage_bytes: usize = 0,
     /// Minimum Linux MemAvailable headroom to leave unpinned after all host mirrors.
     host_headroom_bytes: u64 = 8 * 1024 * 1024 * 1024,
     skip_mem_available_check: bool = false,
@@ -69,11 +73,22 @@ pub fn computeMinSafeRingSlots(
     compress_ratio: u32,
     block_size: usize,
 ) usize {
+    return computeMinSafeRingSlotsEx(max_seqs, true, indexer_budget, compress_ratio, block_size);
+}
+
+pub fn computeMinSafeRingSlotsEx(
+    max_seqs: usize,
+    has_spec_verify: bool,
+    indexer_budget: usize,
+    compress_ratio: u32,
+    block_size: usize,
+) usize {
     const bs = @max(block_size, 1);
     const cr: usize = @max(@as(usize, compress_ratio), 1);
     const unit = @min(cr, bs);
     const sel_blks_per_row = (indexer_budget + unit - 1) / unit + 4;
     const eff_rows = @max(max_seqs, 6);
+    _ = has_spec_verify;
     return @max(@as(usize, 64), eff_rows * sel_blks_per_row + 64);
 }
 
@@ -85,15 +100,36 @@ pub fn computeEffectiveRingSlots(
     compress_ratio: u32,
     block_size: usize,
 ) usize {
+    return computeEffectiveRingSlotsEx(
+        resident_tokens,
+        n_host_blocks,
+        max_seqs,
+        true,
+        indexer_budget,
+        compress_ratio,
+        block_size,
+    );
+}
+
+pub fn computeEffectiveRingSlotsEx(
+    resident_tokens: u32,
+    n_host_blocks: usize,
+    max_seqs: usize,
+    has_spec_verify: bool,
+    indexer_budget: usize,
+    compress_ratio: u32,
+    block_size: usize,
+) usize {
     if (resident_tokens == 0 or n_host_blocks == 0) return n_host_blocks;
     const bs = @max(block_size, 1);
     const req_slots = (@as(usize, resident_tokens) + bs - 1) / bs;
-    const safe_min = computeMinSafeRingSlots(max_seqs, indexer_budget, compress_ratio, bs);
+    const safe_min = computeMinSafeRingSlotsEx(max_seqs, has_spec_verify, indexer_budget, compress_ratio, bs);
     const clamped = @max(req_slots, safe_min);
     return @min(clamped, n_host_blocks);
 }
 
 pub fn readLinuxMemAvailableBytes() ?u64 {
+    if (comptime @import("builtin").os.tag != .linux) return null;
     var fd_buf: [64]u8 = undefined;
     _ = &fd_buf;
     const path: [*:0]const u8 = "/proc/meminfo";
@@ -122,10 +158,17 @@ pub fn readLinuxMemAvailableBytes() ?u64 {
     return null;
 }
 
+pub fn stageBytesFor(stage_cap_blocks: usize, block_bytes: usize) usize {
+    return std.mem.alignForward(usize, stage_cap_blocks * block_bytes, 4096);
+}
+
 pub fn estimateVramPoolBytes(cfg: Config) usize {
     const ring_layer_stride = std.mem.alignForward(usize, cfg.n_ring_slots * cfg.block_bytes, 4096);
     const ring_bytes = cfg.num_qsa_layers * ring_layer_stride;
-    const stage_bytes = std.mem.alignForward(usize, cfg.stage_cap_blocks * cfg.block_bytes, 4096);
+    const stage_bytes = stageBytesFor(cfg.stage_cap_blocks, cfg.block_bytes);
+    if (cfg.external_stage_va != 0 and cfg.external_stage_bytes >= stage_bytes) {
+        return ring_bytes;
+    }
     return @max(ring_bytes, stage_bytes);
 }
 
@@ -146,11 +189,17 @@ pub fn estimateHostMirrorBytes(cfg: Config) usize {
     return cfg.num_qsa_layers * host_layer_stride;
 }
 
+pub const PlanOpts = struct {
+    has_spec_verify: bool = true,
+    shares_external_stage: bool = false,
+};
+
 pub const StreamPlan = struct {
     n_host_blocks: usize,
     n_ring_slots: usize,
     stage_cap_blocks: usize,
     max_items: usize,
+    vram_pool_bytes: u64,
     vram_bytes: u64,
     host_mirror_bytes: u64,
 
@@ -194,6 +243,36 @@ pub fn planFromParams(
     block_bytes: usize,
     tp_world: u32,
 ) StreamPlan {
+    return planFromParamsEx(
+        num_qsa_layers,
+        total_host_qsa_layers,
+        max_seq,
+        resident_tokens,
+        host_tokens,
+        max_active_seqs,
+        indexer_budget,
+        compress_ratio,
+        block_size,
+        block_bytes,
+        tp_world,
+        .{},
+    );
+}
+
+pub fn planFromParamsEx(
+    num_qsa_layers: usize,
+    total_host_qsa_layers: usize,
+    max_seq: u32,
+    resident_tokens: u32,
+    host_tokens: usize,
+    max_active_seqs: usize,
+    indexer_budget: usize,
+    compress_ratio: u32,
+    block_size: u32,
+    block_bytes: usize,
+    tp_world: u32,
+    opts: PlanOpts,
+) StreamPlan {
     const bs: usize = @max(@as(usize, block_size), 1);
     const min_seq_blocks: usize = (@as(usize, max_seq) + bs - 1) / bs + 2;
     const raw_host_blocks: usize = if (host_tokens > 0)
@@ -213,16 +292,18 @@ pub fn planFromParams(
         }
         break :blk b;
     };
-    const n_ring_slots = computeEffectiveRingSlots(
+    const n_ring_slots = computeEffectiveRingSlotsEx(
         resident_tokens,
         raw_host_blocks,
         @max(max_active_seqs, 1),
+        opts.has_spec_verify,
         indexer_budget,
         compress_ratio,
         bs,
     );
     const stage_cap_blocks = @min(raw_host_blocks, @max(n_ring_slots, min_seq_blocks));
     const max_items = @max(max_active_seqs * 2, 64);
+    const stage_bytes = stageBytesFor(stage_cap_blocks, block_bytes);
     const cfg = Config{
         .num_qsa_layers = num_qsa_layers,
         .n_host_blocks = raw_host_blocks,
@@ -232,14 +313,18 @@ pub fn planFromParams(
         .max_items = max_items,
         .compress_ratio = compress_ratio,
         .block_size = block_size,
+        .external_stage_va = if (opts.shares_external_stage) 1 else 0,
+        .external_stage_bytes = if (opts.shares_external_stage) stage_bytes else 0,
     };
-    const vram_bytes: u64 = @intCast(estimateVramPoolBytes(cfg) + estimateVramMapsBytes(cfg));
+    const vram_pool_bytes: u64 = @intCast(estimateVramPoolBytes(cfg));
+    const vram_bytes: u64 = vram_pool_bytes + @as(u64, @intCast(estimateVramMapsBytes(cfg)));
     const host_mirror_bytes: u64 = @intCast(estimateHostMirrorBytes(cfg));
     return .{
         .n_host_blocks = raw_host_blocks,
         .n_ring_slots = n_ring_slots,
         .stage_cap_blocks = stage_cap_blocks,
         .max_items = max_items,
+        .vram_pool_bytes = vram_pool_bytes,
         .vram_bytes = vram_bytes,
         .host_mirror_bytes = host_mirror_bytes,
     };
@@ -304,6 +389,10 @@ pub const QsaKvStream = struct {
         }
         if (cfg.block_bytes == 0 or (cfg.block_bytes & 15) != 0) {
             return error.InvalidAlignment;
+        }
+        const stage_bytes = stageBytesFor(cfg.stage_cap_blocks, cfg.block_bytes);
+        if (cfg.external_stage_va != 0 and cfg.external_stage_bytes < stage_bytes) {
+            return error.InvalidArgs;
         }
 
         const host_layer_stride = std.mem.alignForward(usize, cfg.n_host_blocks * cfg.block_bytes, 4096);
@@ -566,6 +655,7 @@ pub const QsaKvStream = struct {
     }
 
     pub fn stageVa(self: *const QsaKvStream) u64 {
+        if (self.cfg.external_stage_va != 0) return self.cfg.external_stage_va;
         return if (self.vram_buf) |b| b.va else @intFromPtr(self.emu_vram_pool.?.ptr);
     }
 
@@ -1287,6 +1377,60 @@ test "QsaKvStream sizing max(ring, stage) and safe ring floor" {
 
     const safe = computeEffectiveRingSlots(1024, 65536, 4, 2048, 4, 16);
     try std.testing.expect(safe >= 6 * (512 + 4) + 64);
+
+    // Keep at least 6 rows even with speculator verify off so multi-sequence 2-token prefill
+    // tails (e.g. 3x100K contexts exceeding single-seq stage_cap_blocks) cannot overflow the ring.
+    try std.testing.expectEqual(@as(usize, 3160), computeEffectiveRingSlotsEx(4096, 65536, 1, false, 2048, 4, 16));
+    try std.testing.expectEqual(@as(usize, 3160), computeEffectiveRingSlotsEx(4096, 65536, 3, false, 2048, 4, 16));
+    try std.testing.expect(computeMinSafeRingSlotsEx(3, false, 2048, 4, 16) >= 3160);
+    try std.testing.expectEqual(@as(usize, 3160), computeEffectiveRingSlotsEx(4096, 65536, 4, true, 2048, 4, 16));
+}
+
+test "QsaKvStream shared external stage avoids duplicating MTP stage buffer in VRAM" {
+    const alloc = std.testing.allocator;
+    const blk_bytes: usize = 9 * 1024;
+    const n_host: usize = 16386;
+    const n_ring: usize = 3160;
+    const stage_bytes = stageBytesFor(n_host, blk_bytes);
+    const ring_bytes = std.mem.alignForward(usize, n_ring * blk_bytes, 4096);
+
+    const priv_cfg = Config{
+        .num_qsa_layers = 1,
+        .n_host_blocks = n_host,
+        .n_ring_slots = n_ring,
+        .stage_cap_blocks = n_host,
+        .block_bytes = blk_bytes,
+        .max_items = 8,
+    };
+    try std.testing.expectEqual(stage_bytes, estimateVramPoolBytes(priv_cfg));
+
+    var shared_cfg = priv_cfg;
+    shared_cfg.external_stage_va = 0x1000_0000;
+    shared_cfg.external_stage_bytes = stage_bytes;
+    try std.testing.expectEqual(ring_bytes, estimateVramPoolBytes(shared_cfg));
+    try std.testing.expect(stage_bytes - ring_bytes > 110 * 1024 * 1024);
+
+    // Reject undersized external stage buffers explicitly.
+    var bad_cfg = shared_cfg;
+    bad_cfg.external_stage_bytes = stage_bytes - 4096;
+    try std.testing.expectError(error.InvalidArgs, QsaKvStream.init(alloc, null, null, bad_cfg));
+
+    // Host-emulated init allocates only ring_bytes while stageVa() returns the borrowed VA.
+    var ext_buf: [4096]u8 = undefined;
+    var mtp_qs = try QsaKvStream.init(alloc, null, null, .{
+        .num_qsa_layers = 1,
+        .n_host_blocks = 32,
+        .n_ring_slots = 4,
+        .stage_cap_blocks = 16,
+        .block_bytes = 256,
+        .max_items = 4,
+        .external_stage_va = @intFromPtr(&ext_buf),
+        .external_stage_bytes = ext_buf.len,
+    });
+    defer mtp_qs.deinit();
+    try std.testing.expectEqual(@as(usize, 4096), mtp_qs.vram_pool_bytes);
+    try std.testing.expectEqual(@intFromPtr(&ext_buf), mtp_qs.stageVa());
+    try std.testing.expect(mtp_qs.ringLayerVa(0) != mtp_qs.stageVa());
 }
 
 test "QsaKvStream host-emulated init, compacted stage builder, and CLOCK oracle" {

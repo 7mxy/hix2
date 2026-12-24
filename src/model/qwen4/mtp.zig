@@ -341,6 +341,8 @@ pub const MtpRankRuntime = struct {
         mc: *const model_config.ModelConfig,
         sh: types.Qwen4ShardingPlan,
         ref_slot: *const types.Qwen4SeqSlot,
+        ext_stage_va: u64,
+        ext_stage_bytes: usize,
     ) !MtpRankRuntime {
         const H: usize = @intCast(mc.hidden_size);
         const HC: usize = @intCast(mc.hc_count);
@@ -361,7 +363,23 @@ pub const MtpRankRuntime = struct {
                 @max(@as(u32, 1), @as(u32, @intCast(@as(usize, mc.num_key_value_heads) / @max(@as(usize, 1), sh.h_kv_local))))
             else
                 1;
-            break :blk_sp qsa_kvstream_mod.planFromParams(
+            const est_stage_cap = @min(
+                if (cfg.kv_blocks_per_layer > 0) cfg.kv_blocks_per_layer else std.math.maxInt(usize),
+                @max(
+                    qsa_kvstream_mod.computeEffectiveRingSlotsEx(
+                        cfg.kv_resident_tokens,
+                        if (cfg.kv_blocks_per_layer > 0) cfg.kv_blocks_per_layer else num_blks_per_seq,
+                        max_slots,
+                        true,
+                        mc.indexer_budget,
+                        @intCast(i_comp),
+                        RadixMod.BLOCK_SIZE,
+                    ),
+                    num_blks_per_seq,
+                ),
+            );
+            const can_share_stage = (ext_stage_va != 0 and ext_stage_bytes >= qsa_kvstream_mod.stageBytesFor(est_stage_cap, blk_bytes));
+            break :blk_sp qsa_kvstream_mod.planFromParamsEx(
                 1,
                 total_host_qsa,
                 cfg.max_seq_len,
@@ -373,6 +391,7 @@ pub const MtpRankRuntime = struct {
                 RadixMod.BLOCK_SIZE,
                 blk_bytes,
                 est_tp,
+                .{ .has_spec_verify = true, .shares_external_stage = can_share_stage },
             );
         } else null;
         const kv_blocks: usize = if (use_qsa_stream)
@@ -523,14 +542,20 @@ pub const MtpRankRuntime = struct {
             );
             scfg.n_host_blocks = kv_blocks;
             scfg.stage_cap_blocks = @min(kv_blocks, sp.stage_cap_blocks);
-            scfg.n_ring_slots = qsa_kvstream_mod.computeEffectiveRingSlots(
+            scfg.n_ring_slots = qsa_kvstream_mod.computeEffectiveRingSlotsEx(
                 cfg.kv_resident_tokens,
                 kv_blocks,
                 max_slots,
+                true,
                 mc.indexer_budget,
                 @intCast(i_comp),
                 RadixMod.BLOCK_SIZE,
             );
+            const req_stage_bytes = qsa_kvstream_mod.stageBytesFor(scfg.stage_cap_blocks, blk_bytes);
+            if (ext_stage_va != 0 and ext_stage_bytes >= req_stage_bytes) {
+                scfg.external_stage_va = ext_stage_va;
+                scfg.external_stage_bytes = ext_stage_bytes;
+            }
             break :blk_mqs try qsa_kvstream_mod.QsaKvStream.init(allocator, device, null, scfg);
         } else null;
         errdefer if (qsa_kvstream_opt) |*mqs| mqs.deinit();
@@ -983,6 +1008,8 @@ pub const MtpRuntime = struct {
 
         for (0..w) |r| {
             const rk = engine.rankAt(r);
+            const ext_stage_va: u64 = if (rk.qsa_kvstream.*) |*qs| qs.stageVa() else 0;
+            const ext_stage_bytes: usize = if (rk.qsa_kvstream.*) |*qs| qs.vram_pool_bytes else 0;
             ranks[r] = try MtpRankRuntime.init(
                 allocator,
                 engine.device,
@@ -992,6 +1019,8 @@ pub const MtpRuntime = struct {
                 &rk.w.mc,
                 rk.w.sh,
                 &rk.slots[0],
+                ext_stage_va,
+                ext_stage_bytes,
             );
             inited = r + 1;
         }
@@ -1956,6 +1985,16 @@ pub const MtpRuntime = struct {
                         try mqs.tryBuildAndUploadInRingPrefill(&rr.kv_pager, slot_step_arr[0], pos_step_arr[0], end_step_arr[0])
                     else
                         null) orelse try mqs.buildAndUploadCompactedStage(&rr.kv_pager, slot_step_arr[0..items.len], pos_step_arr[0..items.len], end_step_arr[0..items.len]);
+                    if (mqs.cfg.external_stage_va != 0 and !sc.in_ring) {
+                        if (sc.n_copy > 0) {
+                            if (engine.chunk_inflight[0]) try engine.drainChunkSlot(0);
+                            if (engine.chunk_inflight[1]) try engine.drainChunkSlot(1);
+                        }
+                        if (rk.qsa_kvstream.*) |*main_qs| {
+                            main_qs.clearInRingPrefill();
+                            main_qs.ring_dirty = true;
+                        }
+                    }
                     mqs.ring_dirty = true;
                     mtp_stage_counts[r] = sc;
                 } else if (mqs.ring_dirty) {

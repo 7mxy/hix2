@@ -2734,6 +2734,8 @@ pub fn runTestDeepSeek41(
     }
     if (is_metal) {
         try testTrellisMxMetalParity(c, hsaco_dir, out);
+    } else {
+        try testTrellisMxRdnaParity(c, hsaco_dir, out);
     }
     try out.print("[PASS] deepseek41: all HI2 v6.2 + mHC + Sparse MLA + MoE ({s}) parity tests passed\n", .{if (is_metal) "Metal" else "RDNA"});
 }
@@ -2961,8 +2963,9 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
     const k_bk128_chk = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bk128_chunked");
     const k_u32_chk_t = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bk128_u32_chunked");
 
-    var arena = try arena_mod.VramArena.init(device, 0, 128 * 1024 * 1024, .device_cached);
-    defer arena.deinit(device);
+    const arena = c.arena;
+    const saved_arena = arena.mark();
+    defer arena.reset(saved_arena);
 
     const luts = trellismx_mod.buildTrellisMxLuts();
     const lut2_va = (try arena.allocUpload(device, luts.e2m1CombinedBytes(), 256)).va;
@@ -3024,7 +3027,7 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
     for (0..3) |ei| {
         const exp_slice = exps_buf[ei * R * (K / 32) ..][0 .. R * (K / 32)];
         const w_slice = w_refs[ei * R * K ..][0 .. R * K];
-        descs[ei] = try uploadSynthTrellisDesc(c, &arena, R, K, rates[ei], bits_arr[ei], 0xCAFE_0001 + @as(u32, @intCast(ei)) * 97, exp_slice, w_slice, &luts);
+        descs[ei] = try uploadSynthTrellisDesc(c, arena, R, K, rates[ei], bits_arr[ei], 0xCAFE_0001 + @as(u32, @intCast(ei)) * 97, exp_slice, w_slice, &luts);
     }
     const descs_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&descs), 256);
 
@@ -3573,6 +3576,937 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
         if (!std.mem.eql(u16, eager_gemv_out, graph_gemv_out)) return error.VerificationFailed;
         if (!std.mem.eql(u16, eager_out, graph_out)) return error.VerificationFailed;
         try out.print("  [PASS] dsv41_trellismx_metal boundary + output_accum + AqlGraph replay bit-exact (in_diff={e})\n", .{max_in_deq_diff});
+    }
+}
+
+pub fn runTestDeepSeek41TrellisMx(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    out: anytype,
+) !void {
+    const is_metal = (device.gfxTarget(0) == hal.METAL_GFX_TARGET);
+    var arena = try arena_mod.VramArena.init(device, 0, 128 * 1024 * 1024, mem_kind);
+    defer arena.deinit(device);
+    const k_dummy: MetalKernels = undefined;
+    const c = Ctx{ .allocator = allocator, .io = io, .device = device, .q = q, .sig = sig, .k = &k_dummy, .arena = &arena };
+    if (is_metal) {
+        const k = try MetalKernels.loadEx(allocator, io, device, hsaco_dir, true);
+        var cm = c;
+        cm.k = &k;
+        try testTrellisMxMetalParity(cm, hsaco_dir, out);
+    } else {
+        try testTrellisMxRdnaParity(c, hsaco_dir, out);
+    }
+    try out.print("[PASS] deepseek41-trellismx ({s}) parity tests passed\n", .{if (is_metal) "Metal" else "RDNA"});
+}
+
+fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
+    const allocator = c.allocator;
+    const device = c.device;
+    const tm_mod = try device.loadHsacoFile(allocator, c.io, 0, hsaco_dir, "dsv41_trellismx.hsaco");
+    const qmoe_mod = try device.loadHsacoFile(allocator, c.io, 0, hsaco_dir, "qwen4_moe.hsaco");
+    const mla_mod = try device.loadHsacoFile(allocator, c.io, 0, hsaco_dir, "dsv41_sparse_mla.hsaco");
+
+    const k_in_b = try device.getKernel(tm_mod, "hix2_ds41_trellismx_input_boundary_i8");
+    const k_inter_b = try device.getKernel(tm_mod, "hix2_ds41_trellismx_inter_boundary_i8");
+    const k_out_acc = try device.getKernel(tm_mod, "hix2_ds41_trellismx_output_accum");
+    const k_dec_csf = try device.getKernel(tm_mod, "hix2_ds41_trellismx_decode_i8_csf");
+    const k_gemv = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped");
+    const k_moe_gemm = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm");
+    const k_quant = try device.getKernel(tm_mod, "hix2_ds41_quant_i8_row");
+    const k_i8_blk_gemv = try device.getKernel(tm_mod, "hix2_ds41_i8_blk64_gemv");
+    const k_group_small_m = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_group_small_m");
+    const k_sort_tiles = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_sort_tiles_1cta");
+    const k_kv_quant_i8 = try device.getKernel(mla_mod, "hix2_ds41_kv_quant_i8_g32");
+
+    const arena = c.arena;
+    const saved_arena = arena.mark();
+    defer arena.reset(saved_arena);
+
+    const luts = trellismx_mod.buildTrellisMxLuts();
+    const lut2_va = (try arena.allocUpload(device, luts.e2m1CombinedBytes(), 256)).va;
+    const lut8_va = (try arena.allocUpload(device, &luts.e4m3_u8, 256)).va;
+
+    // 1. quant_i8_row parity vs CPU
+    {
+        const n_rows: u32 = 8;
+        const k_cols: u32 = 256;
+        const x_h = try allocator.alloc(u16, n_rows * k_cols);
+        defer allocator.free(x_h);
+        util.common.fillDetF16(x_h, 0x1357_2468, 0.25);
+        const x_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_h), 256);
+        const out_i8_d = try arena.alloc(n_rows * k_cols, 256);
+        const out_sc_d = try arena.alloc(n_rows * 4, 256);
+        try launch(c, k_quant, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41QuantI8RowArgs{
+            .x_va = x_d.va,
+            .out_i8_va = out_i8_d.va,
+            .out_sc_va = out_sc_d.va,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .x_stride = 0,
+            .pad0 = 0,
+        });
+        const got_i8 = try allocator.alloc(i8, n_rows * k_cols);
+        defer allocator.free(got_i8);
+        const got_sc = try allocator.alloc(f32, n_rows);
+        defer allocator.free(got_sc);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_i8), out_i8_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_sc), out_sc_d);
+        var max_q_diff: u32 = 0;
+        for (0..n_rows) |r| {
+            var amax: f32 = 0.0;
+            for (0..k_cols) |ki| amax = @max(amax, @abs(@as(f32, @floatCast(@as(f16, @bitCast(x_h[r * k_cols + ki]))))));
+            const sc: f32 = if (amax > 0.0) amax / 127.0 else 1.0;
+            if (@abs(got_sc[r] - sc) > 1e-6) return error.VerificationFailed;
+            for (0..k_cols) |ki| {
+                const vf: f32 = @floatCast(@as(f16, @bitCast(x_h[r * k_cols + ki])));
+                const q_ref: i32 = @intFromFloat(@max(@as(f32, -127.0), @min(@as(f32, 127.0), @round(vf * (127.0 / amax)))));
+                max_q_diff = @max(max_q_diff, @abs(@as(i32, got_i8[r * k_cols + ki]) - q_ref));
+            }
+        }
+        if (max_q_diff > 1) return error.VerificationFailed;
+        try out.print("  [PASS] dsv41_trellismx_rdna_quant_i8_row max_q_diff={d}\n", .{max_q_diff});
+    }
+
+    // 2. i8_blk64_gemv parity vs CPU f64 (m=1,4,6,8; use_slc=0,1)
+    {
+        const n_rows: u32 = 128;
+        const k_cols: u32 = 512;
+        const n_blk: u32 = k_cols / 64;
+        const m_max: u32 = 8;
+        const w_i8_h = try allocator.alloc(i8, n_rows * k_cols);
+        defer allocator.free(w_i8_h);
+        const blk_sc_h = try allocator.alloc(u16, n_rows * n_blk);
+        defer allocator.free(blk_sc_h);
+        const x_i8_h = try allocator.alloc(i8, m_max * k_cols);
+        defer allocator.free(x_i8_h);
+        const x_sc_h = try allocator.alloc(f32, m_max);
+        defer allocator.free(x_sc_h);
+        var xs_b: u32 = 0x5A3C_91E7;
+        for (w_i8_h) |*v| v.* = @intCast(@as(i32, @intCast(xs32(&xs_b) % 255)) - 127);
+        for (blk_sc_h, 0..) |*v, i| v.* = util.common.f32ToF16Bits(0.004 + 0.001 * @as(f32, @floatFromInt(i % 9)));
+        for (x_i8_h) |*v| v.* = @intCast(@as(i32, @intCast(xs32(&xs_b) % 199)) - 99);
+        for (x_sc_h, 0..) |*v, i| v.* = 0.01 + 0.002 * @as(f32, @floatFromInt(i % 7));
+
+        const w_i8_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_i8_h), 256);
+        const blk_sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(blk_sc_h), 256);
+        const x_i8_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_i8_h), 256);
+        const x_sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_sc_h), 256);
+        const out_d = try arena.alloc(m_max * n_rows * 2, 256);
+        const got_h = try allocator.alloc(u16, m_max * n_rows);
+        defer allocator.free(got_h);
+        const ref64 = try allocator.alloc(f64, m_max * n_rows);
+        defer allocator.free(ref64);
+
+        for (0..m_max) |mi| {
+            const xsc_f: f64 = x_sc_h[mi];
+            for (0..n_rows) |rn| {
+                var acc: f64 = 0.0;
+                for (0..n_blk) |bi| {
+                    const bsc_f = util.common.f16BitsToF64(blk_sc_h[rn * n_blk + bi]);
+                    var blk_dot: i64 = 0;
+                    for (0..64) |ki| {
+                        const kc = bi * 64 + ki;
+                        blk_dot += @as(i64, w_i8_h[rn * k_cols + kc]) * @as(i64, x_i8_h[mi * k_cols + kc]);
+                    }
+                    acc += @as(f64, @floatFromInt(blk_dot)) * bsc_f;
+                }
+                ref64[mi * n_rows + rn] = acc * xsc_f;
+            }
+        }
+        for ([_]u32{ 1, 4, 6, 8 }) |m_cur| {
+            for ([_]u32{ 0, 1 }) |use_slc| {
+                @memset(got_h[0 .. m_cur * n_rows], 0x7E00);
+                try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = m_cur * n_rows * 2 }, std.mem.sliceAsBytes(got_h[0 .. m_cur * n_rows]));
+                try launch(c, k_i8_blk_gemv, .{ (n_rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41I8BlkGemvArgs{
+                    .x_i8_va = x_i8_d.va,
+                    .x_sc_va = x_sc_d.va,
+                    .w_i8_va = w_i8_d.va,
+                    .blk_sc_va = blk_sc_d.va,
+                    .out_va = out_d.va,
+                    .m_tokens = m_cur,
+                    .n_rows = n_rows,
+                    .k_cols = k_cols,
+                    .out_stride = n_rows,
+                    .use_slc = use_slc,
+                    .pad0 = 0,
+                });
+                try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. m_cur * n_rows]), .{ .va = out_d.va, .offset = out_d.offset, .size = m_cur * n_rows * 2 });
+                var lbl_buf: [64]u8 = undefined;
+                const lbl = try std.fmt.bufPrint(&lbl_buf, "dsv41_trellismx_rdna_i8_blk64_gemv_m{d}_slc{d}", .{ m_cur, use_slc });
+                try report(out, lbl, util.common.compareF16VsF64(got_h[0 .. m_cur * n_rows], ref64[0 .. m_cur * n_rows]), 2e-3);
+            }
+        }
+    }
+
+    // 3. Synthetic K2/K3/K4 (+ CSF exceptions) experts for decode_i8_csf, gemv_grouped, moe_gemm
+    const R: u32 = 256;
+    const K: u32 = 512;
+    const ne: u32 = 3;
+    const rates = [3]u8{ trellismx_mod.RATE_K2, trellismx_mod.RATE_K3, trellismx_mod.RATE_K4 };
+    const bits_arr = [3]u32{ 2, 3, 4 };
+    var descs: [3]abi.Hix2Ds41TrellisDesc = undefined;
+    const exps_buf = try allocator.alloc(u8, 3 * R * (K / 32));
+    defer allocator.free(exps_buf);
+    const w_refs = try allocator.alloc(f64, 3 * R * K);
+    defer allocator.free(w_refs);
+
+    for (0..3) |ei| {
+        const exp_slice = exps_buf[ei * R * (K / 32) ..][0 .. R * (K / 32)];
+        const w_slice = w_refs[ei * R * K ..][0 .. R * K];
+        descs[ei] = try uploadSynthTrellisDesc(c, arena, R, K, rates[ei], bits_arr[ei], 0xCAFE_0001 + @as(u32, @intCast(ei)) * 97, exp_slice, w_slice, &luts);
+    }
+    const descs_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&descs), 256);
+
+    // 3a. decode_i8_csf: K2/K3 bit-exact + K4 uniform guard leaves sentinel untouched
+    {
+        const w_i8_d = try arena.alloc(R * K, 256);
+        const sc_d = try arena.alloc(R * (K / 64) * 2, 256);
+        const got_i8 = try allocator.alloc(i8, R * K);
+        defer allocator.free(got_i8);
+        const got_sc = try allocator.alloc(f32, R);
+        defer allocator.free(got_sc);
+        const n_tiles: u32 = (R / 16) * (K / 16);
+        for (0..2) |ei| {
+            try launch(c, k_dec_csf, .{ (n_tiles + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisDecodeArgs{
+                .desc_va = descs_d.va + ei * @sizeOf(abi.Hix2Ds41TrellisDesc),
+                .lut_e2m1_va = lut2_va,
+                .lut_e4m3_va = lut8_va,
+                .out_i8_va = w_i8_d.va,
+                .out_scale_va = sc_d.va,
+                .r0 = 0,
+                .ns = R,
+                .k_cols = K,
+                .pad0 = 0,
+            });
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_i8), w_i8_d);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_sc), .{ .va = sc_d.va, .offset = sc_d.offset, .size = R * 4 });
+            const exp_slice = exps_buf[ei * R * (K / 32) ..][0 .. R * (K / 32)];
+            const w_slice = w_refs[ei * R * K ..][0 .. R * K];
+            var mismatches: usize = 0;
+            for (0..R) |r| {
+                var min_exp: u8 = exp_slice[r * (K / 32)];
+                for (0..(K / 32)) |col32| min_exp = @min(min_exp, exp_slice[r * (K / 32) + col32]);
+                const base_sc = std.math.ldexp(@as(f64, 1.0), @as(i32, min_exp) - 128);
+                if (@abs(@as(f64, got_sc[r]) - base_sc) > 1e-12) mismatches += 1;
+                for (0..K) |kc| {
+                    const got_f = @as(f64, @floatFromInt(got_i8[r * K + kc])) * base_sc;
+                    if (@abs(got_f - w_slice[r * K + kc]) > 1e-6) mismatches += 1;
+                }
+            }
+            if (mismatches != 0) return error.VerificationFailed;
+        }
+        const sent_i8 = try allocator.alloc(u8, R * K);
+        defer allocator.free(sent_i8);
+        @memset(sent_i8, 0xAA);
+        const sent_sc = try allocator.alloc(u8, R * (K / 64) * 2);
+        defer allocator.free(sent_sc);
+        @memset(sent_sc, 0x55);
+        try arena.copyIn(device, w_i8_d, sent_i8);
+        try arena.copyIn(device, sc_d, sent_sc);
+        try launch(c, k_dec_csf, .{ (n_tiles + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisDecodeArgs{
+            .desc_va = descs_d.va + 2 * @sizeOf(abi.Hix2Ds41TrellisDesc),
+            .lut_e2m1_va = lut2_va,
+            .lut_e4m3_va = lut8_va,
+            .out_i8_va = w_i8_d.va,
+            .out_scale_va = sc_d.va,
+            .r0 = 0,
+            .ns = R,
+            .k_cols = K,
+            .pad0 = 0,
+        });
+        try arena.copyOut(device, sent_i8, w_i8_d);
+        try arena.copyOut(device, sent_sc, sc_d);
+        for (sent_i8) |b| if (b != 0xAA) return error.VerificationFailed;
+        for (sent_sc) |b| if (b != 0x55) return error.VerificationFailed;
+        try out.print("  [PASS] dsv41_trellismx_rdna_decode_i8_csf K2/K3 bit-exact + K4 guard clean\n", .{});
+    }
+
+    // 4. gemv_grouped (m=1,4,6,8; use_slc=0,1) + moe_gemm (m=32,64; use_slc=0,1) across K2/K3/K4 + CSF
+    const M_MAX: u32 = 64;
+    const TK: u32 = 3;
+    const PAIRS_MAX: u32 = M_MAX * TK;
+    const x_i8_h = try allocator.alloc(i8, M_MAX * K);
+    defer allocator.free(x_i8_h);
+    var xs: u32 = 0x9182_7364;
+    for (x_i8_h) |*v| v.* = @intCast(@as(i32, @intCast(xs32(&xs) % 19)) - 9);
+    const x_sc_h = try allocator.alloc(f32, M_MAX);
+    defer allocator.free(x_sc_h);
+    for (x_sc_h, 0..) |*v, idx| v.* = 0.015 + 0.002 * @as(f32, @floatFromInt(idx % 11));
+    const rids_h = try allocator.alloc(i32, PAIRS_MAX);
+    defer allocator.free(rids_h);
+    for (0..M_MAX) |mi| {
+        for (0..TK) |ti| rids_h[mi * TK + ti] = @intCast((mi + ti) % ne);
+    }
+
+    const x_i8_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_i8_h), 256);
+    const x_sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_sc_h), 256);
+    const rids_d = try arena.allocUpload(device, std.mem.sliceAsBytes(rids_h), 256);
+    const groups_d = try arena.alloc(PAIRS_MAX * @sizeOf(abi.Hix2MoeUniqueGroup), 256);
+    const num_uniq_d = try arena.alloc(64, 64);
+    const sorted_ids_d = try arena.alloc((PAIRS_MAX + ne * 32 + 64) * 4, 256);
+    const cta_info_d = try arena.alloc((PAIRS_MAX + ne + 64) * @sizeOf(abi.Hix2MoeCtaInfo), 256);
+    const num_ctas_d = try arena.alloc(64, 64);
+    const out_d = try arena.alloc(PAIRS_MAX * R * 2, 256);
+    const got_h = try allocator.alloc(u16, PAIRS_MAX * R);
+    defer allocator.free(got_h);
+    const ref64 = try allocator.alloc(f64, PAIRS_MAX * R);
+    defer allocator.free(ref64);
+
+    for ([_]u32{ 1, 4, 6, 8 }) |m_cur| {
+        const pairs_cur = m_cur * TK;
+        for (0..pairs_cur) |pid| {
+            const mi = pid / TK;
+            const eid: usize = @intCast(rids_h[pid]);
+            const xsc_f: f64 = x_sc_h[mi];
+            const w_slice = w_refs[eid * R * K ..][0 .. R * K];
+            for (0..R) |rn| {
+                var acc: f64 = 0.0;
+                for (0..K) |kc| {
+                    acc += w_slice[rn * K + kc] * (@as(f64, @floatFromInt(x_i8_h[mi * K + kc])) * xsc_f);
+                }
+                ref64[pid * R + rn] = acc;
+            }
+        }
+        try launch(c, k_group_small_m, .{ 1, 1, 1 }, .{ 64, 1, 1 }, abi.Hix2Qwen4MoeGroupSmallMArgs{
+            .router_ids_va = rids_d.va,
+            .groups_va = groups_d.va,
+            .num_uniq_va = num_uniq_d.va,
+            .pairs = pairs_cur,
+            .top_k = TK,
+            .expert_mod = ne,
+            .pad = 2,
+        });
+        for ([_]u32{ 0, 1 }) |use_slc| {
+            @memset(got_h[0 .. pairs_cur * R], 0x7E00);
+            try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
+            try launch(c, k_gemv, .{ R / 16, pairs_cur, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41TrellisGemvGroupedArgs{
+                .x_i8_va = x_i8_d.va,
+                .x_sc_va = x_sc_d.va,
+                .descs_va = descs_d.va,
+                .lut_e2m1_va = lut2_va,
+                .lut_e4m3_va = lut8_va,
+                .groups_va = groups_d.va,
+                .num_uniq_va = num_uniq_d.va,
+                .out_va = out_d.va,
+                .out_stride = R,
+                .x_is_pid = 0,
+                .use_slc = use_slc,
+                .pad0 = 0,
+            });
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
+            var lbl_buf: [80]u8 = undefined;
+            const lbl = try std.fmt.bufPrint(&lbl_buf, "dsv41_trellismx_rdna_gemv_grouped_m{d}_slc{d}_k2k3k4", .{ m_cur, use_slc });
+            try report(out, lbl, util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
+        }
+    }
+
+    for ([_]u32{ 32, 64 }) |m_cur| {
+        const pairs_cur = m_cur * TK;
+        const tile_bm: u32 = 32;
+        const max_ctas: u32 = @min(pairs_cur, ne) + (pairs_cur + tile_bm - 1) / tile_bm;
+        for (0..pairs_cur) |pid| {
+            const mi = pid / TK;
+            const eid: usize = @intCast(rids_h[pid]);
+            const xsc_f: f64 = x_sc_h[mi];
+            const w_slice = w_refs[eid * R * K ..][0 .. R * K];
+            for (0..R) |rn| {
+                var acc: f64 = 0.0;
+                for (0..K) |kc| {
+                    acc += w_slice[rn * K + kc] * (@as(f64, @floatFromInt(x_i8_h[mi * K + kc])) * xsc_f);
+                }
+                ref64[pid * R + rn] = acc;
+            }
+        }
+        try launch(c, k_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2MoeSortTilesArgs{
+            .router_ids_va = rids_d.va,
+            .sorted_ids_va = sorted_ids_d.va,
+            .cta_info_va = cta_info_d.va,
+            .num_ctas_va = num_ctas_d.va,
+            .m_tokens = m_cur,
+            .top_k = TK,
+            .expert_mod = ne,
+            .tile_bm = tile_bm,
+        });
+        for ([_]u32{ 0, 1 }) |use_slc| {
+            @memset(got_h[0 .. pairs_cur * R], 0x7E00);
+            try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
+            try launch(c, k_moe_gemm, .{ max_ctas, (R + 63) / 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41TrellisMoeGemmArgs{
+                .x_i8_va = x_i8_d.va,
+                .x_sc_va = x_sc_d.va,
+                .descs_va = descs_d.va,
+                .lut_e2m1_va = lut2_va,
+                .lut_e4m3_va = lut8_va,
+                .sorted_ids_va = sorted_ids_d.va,
+                .cta_info_va = cta_info_d.va,
+                .num_ctas_va = num_ctas_d.va,
+                .out_va = out_d.va,
+                .x_src_div = TK,
+                .out_stride = R,
+                .expert_mod = ne,
+                .use_slc = use_slc,
+            });
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
+            var lbl_buf: [80]u8 = undefined;
+            const lbl = try std.fmt.bufPrint(&lbl_buf, "dsv41_trellismx_rdna_moe_gemm_m{d}_slc{d}_k2k3k4", .{ m_cur, use_slc });
+            try report(out, lbl, util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
+        }
+    }
+
+    // 5. Coupled boundaries + output_accum + AQL decode/verify graph capture & replay
+    //    (m=1 and m=6, FP16 KV and INT8 KV, enforce_zero_eager_decode non-empty check)
+    {
+        const bm_max: u32 = 6;
+        const bh: u32 = 512;
+        const bi: u32 = 256;
+        const btk: u32 = 3;
+        const bpairs_max: u32 = bm_max * btk;
+        const n_blk_h: u32 = bh / 64;
+
+        var w2_descs: [3]abi.Hix2Ds41TrellisDesc = undefined;
+        const w2_exps = try allocator.alloc(u8, 3 * bh * (bi / 32));
+        defer allocator.free(w2_exps);
+        const w2_refs = try allocator.alloc(f64, 3 * bh * bi);
+        defer allocator.free(w2_refs);
+        for (0..3) |ei| {
+            w2_descs[ei] = try uploadSynthTrellisDesc(
+                c,
+                arena,
+                bh,
+                bi,
+                rates[ei],
+                bits_arr[ei],
+                0xBEEF_1001 + @as(u32, @intCast(ei)) * 53,
+                w2_exps[ei * bh * (bi / 32) ..][0 .. bh * (bi / 32)],
+                w2_refs[ei * bh * bi ..][0 .. bh * bi],
+                &luts,
+            );
+        }
+        const w2_descs_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&w2_descs), 256);
+
+        const bx_h = try allocator.alloc(u16, bm_max * bh);
+        defer allocator.free(bx_h);
+        const bsuh_h = try allocator.alloc(u16, bh);
+        defer allocator.free(bsuh_h);
+        const bdsvh_h = try allocator.alloc(u16, bh);
+        defer allocator.free(bdsvh_h);
+        const bsvh_h = try allocator.alloc(u16, ne * 2 * bi);
+        defer allocator.free(bsvh_h);
+        const bdsuh_h = try allocator.alloc(u16, ne * bi);
+        defer allocator.free(bdsuh_h);
+        const bshared_h = try allocator.alloc(u16, bm_max * bh);
+        defer allocator.free(bshared_h);
+        const bwts_h = try allocator.alloc(f32, bpairs_max);
+        defer allocator.free(bwts_h);
+        const dense_w_i8_h = try allocator.alloc(i8, bi * bh);
+        defer allocator.free(dense_w_i8_h);
+        const dense_blk_sc_h = try allocator.alloc(u16, bi * n_blk_h);
+        defer allocator.free(dense_blk_sc_h);
+
+        util.common.fillDetF16(bx_h, 0x1111_2222, 0.05);
+        util.common.fillDetF16(bshared_h, 0x9999_AAAA, 0.04);
+        for (bsuh_h, 0..) |*v, i| v.* = util.common.f32ToF16Bits(if ((i & 1) == 0) 1.0 else -1.0);
+        for (bdsvh_h, 0..) |*v, i| v.* = util.common.f32ToF16Bits(if ((i % 3) == 0) -0.75 else 1.25);
+        for (bsvh_h, 0..) |*v, i| {
+            const e_idx = i / (2 * bi);
+            const sign: f32 = if ((e_idx & 1) == 0) 1.0 else -1.0;
+            v.* = util.common.f32ToF16Bits(sign * (if ((i & 2) == 0) @as(f32, 1.0) else -0.5));
+        }
+        for (bdsuh_h, 0..) |*v, i| {
+            const e_idx = i / bi;
+            const sign: f32 = if ((e_idx & 1) == 0) 1.0 else -1.0;
+            v.* = util.common.f32ToF16Bits(sign * (if ((i & 1) == 0) @as(f32, 0.5) else -1.0));
+        }
+        for (bwts_h, 0..) |*v, i| v.* = 0.2 + 0.1 * @as(f32, @floatFromInt(i % 4));
+        var xs_d: u32 = 0x4242_1919;
+        for (dense_w_i8_h) |*v| v.* = @intCast(@as(i32, @intCast(xs32(&xs_d) % 127)) - 63);
+        for (dense_blk_sc_h, 0..) |*v, i| v.* = util.common.f32ToF16Bits(0.003 + 0.001 * @as(f32, @floatFromInt(i % 5)));
+
+        const bx_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bx_h), 256);
+        const bsuh_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bsuh_h), 256);
+        const bdsvh_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bdsvh_h), 256);
+        const bsvh_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bsvh_h), 256);
+        const bdsuh_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bdsuh_h), 256);
+        const bshared_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bshared_h), 256);
+        const bwts_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bwts_h), 256);
+        const dense_w_d = try arena.allocUpload(device, std.mem.sliceAsBytes(dense_w_i8_h), 256);
+        const dense_sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(dense_blk_sc_h), 256);
+
+        const dq_i8_d = try arena.alloc(bm_max * bh, 256);
+        const dq_sc_d = try arena.alloc(bm_max * 4, 256);
+        const dense_out_d = try arena.alloc(bm_max * bi * 2, 256);
+        const bout_i8_d = try arena.alloc(bpairs_max * bh, 256);
+        const bout_sc_d = try arena.alloc(bpairs_max * 4, 256);
+        const bgate_d = try arena.alloc(bpairs_max * bi * 2, 256);
+        const bup_d = try arena.alloc(bpairs_max * bi * 2, 256);
+        const binter_i8_d = try arena.alloc(bpairs_max * bi, 256);
+        const binter_sc_d = try arena.alloc(bpairs_max * 4, 256);
+        const brouted_d = try arena.alloc(bpairs_max * bh * 2, 256);
+        const bdelta_d = try arena.alloc(bm_max * bh * 2, 256);
+        const kv_i8_rec_bytes: usize = bh + 4 * (bh / 32);
+        const kv_i8_d = try arena.alloc(bm_max * kv_i8_rec_bytes, 256);
+
+        // Input boundary parity vs CPU f64 (row 0)
+        try launch(c, k_in_b, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInputArgs{
+            .x_va = bx_d.va,
+            .suh_va = bsuh_d.va,
+            .out_i8_va = bout_i8_d.va,
+            .out_sc_va = bout_sc_d.va,
+            .m_tokens = 1,
+            .hidden = bh,
+        });
+        const got_in_i8 = try allocator.alloc(i8, bh);
+        defer allocator.free(got_in_i8);
+        var got_in_sc: [1]f32 = undefined;
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_in_i8), .{ .va = bout_i8_d.va, .offset = bout_i8_d.offset, .size = bh });
+        try arena.copyOut(device, std.mem.sliceAsBytes(&got_in_sc), .{ .va = bout_sc_d.va, .offset = bout_sc_d.offset, .size = 4 });
+        const ref_in_f64 = try allocator.alloc(f64, bh);
+        defer allocator.free(ref_in_f64);
+        for (0..bh) |i| ref_in_f64[i] = util.common.f16BitsToF64(bx_h[i]);
+        fwhtInplaceF64(ref_in_f64);
+        for (0..bh) |i| ref_in_f64[i] *= util.common.f16BitsToF64(bsuh_h[i]);
+        for (0..(bh / 128)) |sub_b| fwhtInplaceF64(ref_in_f64[sub_b * 128 ..][0..128]);
+        var max_in_deq_diff: f64 = 0.0;
+        var sum_sq_err: f64 = 0.0;
+        var sum_sq_ref: f64 = 0.0;
+        for (0..bh) |i| {
+            const deq = @as(f64, @floatFromInt(got_in_i8[i])) * @as(f64, got_in_sc[0]);
+            const err_v = deq - ref_in_f64[i];
+            max_in_deq_diff = @max(max_in_deq_diff, @abs(err_v));
+            sum_sq_err += err_v * err_v;
+            sum_sq_ref += ref_in_f64[i] * ref_in_f64[i];
+        }
+        const in_rel_l2 = @sqrt(sum_sq_err / @max(sum_sq_ref, 1e-12));
+        if (max_in_deq_diff > 0.6 * @as(f64, got_in_sc[0]) + 1e-3 or in_rel_l2 > 2e-2) {
+            try out.print("FAIL rdna input_boundary max_in_deq_diff={e} rel_l2={e} sc={e}\n", .{ max_in_deq_diff, in_rel_l2, got_in_sc[0] });
+            return error.VerificationFailed;
+        }
+
+        // inter_boundary_i8 routing sensitivity & negative-eid zeroing check
+        const bgate_init = try allocator.alloc(u16, 2 * bi);
+        defer allocator.free(bgate_init);
+        const bup_init = try allocator.alloc(u16, 2 * bi);
+        defer allocator.free(bup_init);
+        util.common.fillDetF16(bgate_init, 0x3333_4444, 0.25);
+        util.common.fillDetF16(bup_init, 0x5555_6666, 0.25);
+        try arena.copyIn(device, .{ .va = bgate_d.va, .offset = bgate_d.offset, .size = 2 * bi * 2 }, std.mem.sliceAsBytes(bgate_init));
+        try arena.copyIn(device, .{ .va = bup_d.va, .offset = bup_d.offset, .size = 2 * bi * 2 }, std.mem.sliceAsBytes(bup_init));
+        try launch(c, k_inter_b, .{ 2, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
+            .gate_va = bgate_d.va,
+            .up_va = bup_d.va,
+            .svh_interleaved_va = bsvh_d.va,
+            .down_suh_va = bdsuh_d.va,
+            .pre_signs_va = 0,
+            .post_signs_va = 0,
+            .router_ids_va = 0,
+            .out_i8_va = binter_i8_d.va,
+            .out_sc_va = binter_sc_d.va,
+            .pairs = 2,
+            .inter = bi,
+            .n_experts = ne,
+            .silu_limit = 7.0,
+        });
+        const inter_eid0 = try allocator.alloc(i8, bi);
+        defer allocator.free(inter_eid0);
+        try arena.copyOut(device, std.mem.sliceAsBytes(inter_eid0), .{ .va = binter_i8_d.va, .offset = binter_i8_d.offset + bi, .size = bi });
+        const neg_rids = [2]i32{ -1, 1 };
+        const neg_rids_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&neg_rids), 256);
+        try launch(c, k_inter_b, .{ 2, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
+            .gate_va = bgate_d.va,
+            .up_va = bup_d.va,
+            .svh_interleaved_va = bsvh_d.va,
+            .down_suh_va = bdsuh_d.va,
+            .pre_signs_va = 0,
+            .post_signs_va = 0,
+            .router_ids_va = neg_rids_d.va,
+            .out_i8_va = binter_i8_d.va,
+            .out_sc_va = binter_sc_d.va,
+            .pairs = 2,
+            .inter = bi,
+            .n_experts = ne,
+            .silu_limit = 7.0,
+        });
+        const inter_neg0 = try allocator.alloc(i8, bi);
+        defer allocator.free(inter_neg0);
+        const inter_routed1 = try allocator.alloc(i8, bi);
+        defer allocator.free(inter_routed1);
+        var neg_sc: [1]f32 = undefined;
+        try arena.copyOut(device, std.mem.sliceAsBytes(inter_neg0), .{ .va = binter_i8_d.va, .offset = binter_i8_d.offset, .size = bi });
+        try arena.copyOut(device, std.mem.sliceAsBytes(inter_routed1), .{ .va = binter_i8_d.va, .offset = binter_i8_d.offset + bi, .size = bi });
+        try arena.copyOut(device, std.mem.sliceAsBytes(&neg_sc), .{ .va = binter_sc_d.va, .offset = binter_sc_d.offset, .size = 4 });
+        if (neg_sc[0] != 0.0) return error.VerificationFailed;
+        for (inter_neg0) |v| if (v != 0) return error.VerificationFailed;
+        if (std.mem.eql(i8, inter_eid0, inter_routed1)) return error.VerificationFailed;
+
+        // output_accum parity vs CPU f64
+        const brouted_init = try allocator.alloc(u16, 2 * bh);
+        defer allocator.free(brouted_init);
+        util.common.fillDetF16(brouted_init, 0x7777_8888, 0.04);
+        try arena.copyIn(device, .{ .va = brouted_d.va, .offset = brouted_d.offset, .size = 2 * bh * 2 }, std.mem.sliceAsBytes(brouted_init));
+        try launch(c, k_out_acc, .{ 1, bh / 512, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisOutputArgs{
+            .routed_va = brouted_d.va,
+            .shared_va = bshared_d.va,
+            .weights_va = bwts_d.va,
+            .down_svh_va = bdsvh_d.va,
+            .out_va = bdelta_d.va,
+            .m_tokens = 1,
+            .hidden = bh,
+            .top_k = 2,
+            .has_shared = 1,
+        });
+        const got_acc_h = try allocator.alloc(u16, bh);
+        defer allocator.free(got_acc_h);
+        const ref_acc_f64 = try allocator.alloc(f64, bh);
+        defer allocator.free(ref_acc_f64);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_acc_h), .{ .va = bdelta_d.va, .offset = bdelta_d.offset, .size = bh * 2 });
+        for (0..bh) |col| {
+            var s: f64 = 0.0;
+            for (0..2) |ki| s += @as(f64, bwts_h[ki]) * util.common.f16BitsToF64(brouted_init[ki * bh + col]);
+            ref_acc_f64[col] = s;
+        }
+        for (0..(bh / 128)) |sub_b| fwhtInplaceF64(ref_acc_f64[sub_b * 128 ..][0..128]);
+        for (0..bh) |col| ref_acc_f64[col] *= util.common.f16BitsToF64(bdsvh_h[col]);
+        fwhtInplaceF64(ref_acc_f64);
+        for (0..bh) |col| ref_acc_f64[col] += util.common.f16BitsToF64(bshared_h[col]);
+        try report(out, "dsv41_trellismx_rdna_output_accum", util.common.compareF16VsF64(got_acc_h, ref_acc_f64), 2e-3);
+
+        // AQL graph capture & replay (m=1 and m=6, FP16 KV and INT8 KV)
+        const emitChain = struct {
+            fn run(
+                ctx: Ctx,
+                graph_opt: ?*aql_graph.AqlGraph,
+                m_cur: u32,
+                use_kv_i8: bool,
+                k_kvq: hal.KernelDesc,
+                k_q: hal.KernelDesc,
+                k_blk: hal.KernelDesc,
+                k_in: hal.KernelDesc,
+                k_grp: hal.KernelDesc,
+                k_gv: hal.KernelDesc,
+                k_int: hal.KernelDesc,
+                k_acc: hal.KernelDesc,
+                bx_va: u64,
+                bsuh_va: u64,
+                bdsvh_va: u64,
+                bsvh_va: u64,
+                bdsuh_va: u64,
+                bsh_va: u64,
+                bwts_va: u64,
+                dw_va: u64,
+                dsc_va: u64,
+                d13_va: u64,
+                d2_va: u64,
+                l2_va: u64,
+                l8_va: u64,
+                r_va: u64,
+                g_va: u64,
+                nu_va: u64,
+                kvi8_va: u64,
+                dqi8_va: u64,
+                dqsc_va: u64,
+                dout_va: u64,
+                bi8_va: u64,
+                bsc_va: u64,
+                bg_va: u64,
+                bu_va: u64,
+                ii8_va: u64,
+                isc_va: u64,
+                bro_va: u64,
+                bde_va: u64,
+            ) !void {
+                const pairs_cur: u32 = m_cur * btk;
+                const sub = struct {
+                    fn go(cx: Ctx, go_opt: ?*aql_graph.AqlGraph, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
+                        if (go_opt != null) {
+                            try cx.device.submitKernelEx(cx.q, kd, grid, block, 0, std.mem.asBytes(&args), null, .{});
+                        } else {
+                            try launch(cx, kd, grid, block, args);
+                        }
+                    }
+                }.go;
+                if (use_kv_i8) {
+                    try sub(ctx, graph_opt, k_kvq, .{ m_cur, (bh + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvQuantI8G32Args{
+                        .src_f16_va = bx_va,
+                        .dst_i8_va = kvi8_va,
+                        .n_rows = m_cur,
+                        .head_dim = bh,
+                        .src_stride = bh,
+                        .pad0 = 0,
+                    });
+                }
+                try sub(ctx, graph_opt, k_q, .{ m_cur, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41QuantI8RowArgs{
+                    .x_va = bx_va,
+                    .out_i8_va = dqi8_va,
+                    .out_sc_va = dqsc_va,
+                    .n_rows = m_cur,
+                    .k_cols = bh,
+                    .x_stride = 0,
+                    .pad0 = 0,
+                });
+                try sub(ctx, graph_opt, k_blk, .{ (bi + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41I8BlkGemvArgs{
+                    .x_i8_va = dqi8_va,
+                    .x_sc_va = dqsc_va,
+                    .w_i8_va = dw_va,
+                    .blk_sc_va = dsc_va,
+                    .out_va = dout_va,
+                    .m_tokens = m_cur,
+                    .n_rows = bi,
+                    .k_cols = bh,
+                    .out_stride = bi,
+                    .use_slc = 1,
+                    .pad0 = 0,
+                });
+                try sub(ctx, graph_opt, k_in, .{ m_cur, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInputArgs{
+                    .x_va = bx_va,
+                    .suh_va = bsuh_va,
+                    .out_i8_va = bi8_va,
+                    .out_sc_va = bsc_va,
+                    .m_tokens = m_cur,
+                    .hidden = bh,
+                });
+                try sub(ctx, graph_opt, k_grp, .{ 1, 1, 1 }, .{ 64, 1, 1 }, abi.Hix2Qwen4MoeGroupSmallMArgs{
+                    .router_ids_va = r_va,
+                    .groups_va = g_va,
+                    .num_uniq_va = nu_va,
+                    .pairs = pairs_cur,
+                    .top_k = btk,
+                    .expert_mod = ne,
+                    .pad = 2,
+                });
+                try sub(ctx, graph_opt, k_gv, .{ bi / 16, pairs_cur, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41TrellisGemvGroupedArgs{
+                    .x_i8_va = bi8_va,
+                    .x_sc_va = bsc_va,
+                    .descs_va = d13_va,
+                    .lut_e2m1_va = l2_va,
+                    .lut_e4m3_va = l8_va,
+                    .groups_va = g_va,
+                    .num_uniq_va = nu_va,
+                    .out_va = bg_va,
+                    .out_stride = bi,
+                    .x_is_pid = 0,
+                    .use_slc = 1,
+                    .pad0 = 0,
+                });
+                try sub(ctx, graph_opt, k_gv, .{ bi / 16, pairs_cur, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41TrellisGemvGroupedArgs{
+                    .x_i8_va = bi8_va,
+                    .x_sc_va = bsc_va,
+                    .descs_va = d13_va,
+                    .lut_e2m1_va = l2_va,
+                    .lut_e4m3_va = l8_va,
+                    .groups_va = g_va,
+                    .num_uniq_va = nu_va,
+                    .out_va = bu_va,
+                    .out_stride = bi,
+                    .x_is_pid = 0,
+                    .use_slc = 1,
+                    .pad0 = 0,
+                });
+                try sub(ctx, graph_opt, k_int, .{ pairs_cur, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
+                    .gate_va = bg_va,
+                    .up_va = bu_va,
+                    .svh_interleaved_va = bsvh_va,
+                    .down_suh_va = bdsuh_va,
+                    .pre_signs_va = 0,
+                    .post_signs_va = 0,
+                    .router_ids_va = r_va,
+                    .out_i8_va = ii8_va,
+                    .out_sc_va = isc_va,
+                    .pairs = pairs_cur,
+                    .inter = bi,
+                    .n_experts = ne,
+                    .silu_limit = 10.0,
+                });
+                try sub(ctx, graph_opt, k_gv, .{ bh / 16, pairs_cur, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41TrellisGemvGroupedArgs{
+                    .x_i8_va = ii8_va,
+                    .x_sc_va = isc_va,
+                    .descs_va = d2_va,
+                    .lut_e2m1_va = l2_va,
+                    .lut_e4m3_va = l8_va,
+                    .groups_va = g_va,
+                    .num_uniq_va = nu_va,
+                    .out_va = bro_va,
+                    .out_stride = bh,
+                    .x_is_pid = 1,
+                    .use_slc = 1,
+                    .pad0 = 0,
+                });
+                try sub(ctx, graph_opt, k_acc, .{ m_cur, bh / 512, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisOutputArgs{
+                    .routed_va = bro_va,
+                    .shared_va = bsh_va,
+                    .weights_va = bwts_va,
+                    .down_svh_va = bdsvh_va,
+                    .out_va = bde_va,
+                    .m_tokens = m_cur,
+                    .hidden = bh,
+                    .top_k = btk,
+                    .has_shared = 1,
+                });
+            }
+        }.run;
+
+        for ([_]u32{ 1, 6 }) |m_cur| {
+            const pairs_cur = m_cur * btk;
+            for ([_]bool{ false, true }) |use_kv_i8| {
+                try emitChain(
+                    c,
+                    null,
+                    m_cur,
+                    use_kv_i8,
+                    k_kv_quant_i8,
+                    k_quant,
+                    k_i8_blk_gemv,
+                    k_in_b,
+                    k_group_small_m,
+                    k_gemv,
+                    k_inter_b,
+                    k_out_acc,
+                    bx_d.va,
+                    bsuh_d.va,
+                    bdsvh_d.va,
+                    bsvh_d.va,
+                    bdsuh_d.va,
+                    bshared_d.va,
+                    bwts_d.va,
+                    dense_w_d.va,
+                    dense_sc_d.va,
+                    descs_d.va,
+                    w2_descs_d.va,
+                    lut2_va,
+                    lut8_va,
+                    rids_d.va,
+                    groups_d.va,
+                    num_uniq_d.va,
+                    kv_i8_d.va,
+                    dq_i8_d.va,
+                    dq_sc_d.va,
+                    dense_out_d.va,
+                    bout_i8_d.va,
+                    bout_sc_d.va,
+                    bgate_d.va,
+                    bup_d.va,
+                    binter_i8_d.va,
+                    binter_sc_d.va,
+                    brouted_d.va,
+                    bdelta_d.va,
+                );
+                const e_dense = try allocator.alloc(u16, m_cur * bi);
+                defer allocator.free(e_dense);
+                const e_inter_i8 = try allocator.alloc(i8, pairs_cur * bi);
+                defer allocator.free(e_inter_i8);
+                const e_inter_sc = try allocator.alloc(f32, pairs_cur);
+                defer allocator.free(e_inter_sc);
+                const e_routed = try allocator.alloc(u16, pairs_cur * bh);
+                defer allocator.free(e_routed);
+                const e_delta = try allocator.alloc(u16, m_cur * bh);
+                defer allocator.free(e_delta);
+                const e_kvi8 = try allocator.alloc(u8, m_cur * kv_i8_rec_bytes);
+                defer allocator.free(e_kvi8);
+                try arena.copyOut(device, std.mem.sliceAsBytes(e_dense), .{ .va = dense_out_d.va, .offset = dense_out_d.offset, .size = m_cur * bi * 2 });
+                try arena.copyOut(device, std.mem.sliceAsBytes(e_inter_i8), .{ .va = binter_i8_d.va, .offset = binter_i8_d.offset, .size = pairs_cur * bi });
+                try arena.copyOut(device, std.mem.sliceAsBytes(e_inter_sc), .{ .va = binter_sc_d.va, .offset = binter_sc_d.offset, .size = pairs_cur * 4 });
+                try arena.copyOut(device, std.mem.sliceAsBytes(e_routed), .{ .va = brouted_d.va, .offset = brouted_d.offset, .size = pairs_cur * bh * 2 });
+                try arena.copyOut(device, std.mem.sliceAsBytes(e_delta), .{ .va = bdelta_d.va, .offset = bdelta_d.offset, .size = m_cur * bh * 2 });
+                if (use_kv_i8) try arena.copyOut(device, e_kvi8, .{ .va = kv_i8_d.va, .offset = kv_i8_d.offset, .size = e_kvi8.len });
+
+                var graph = try aql_graph.AqlGraph.init(allocator, device, 0, 64 * 1024);
+                defer graph.deinit();
+                try device.beginGraphCapture(c.q, &graph);
+                try emitChain(
+                    c,
+                    &graph,
+                    m_cur,
+                    use_kv_i8,
+                    k_kv_quant_i8,
+                    k_quant,
+                    k_i8_blk_gemv,
+                    k_in_b,
+                    k_group_small_m,
+                    k_gemv,
+                    k_inter_b,
+                    k_out_acc,
+                    bx_d.va,
+                    bsuh_d.va,
+                    bdsvh_d.va,
+                    bsvh_d.va,
+                    bdsuh_d.va,
+                    bshared_d.va,
+                    bwts_d.va,
+                    dense_w_d.va,
+                    dense_sc_d.va,
+                    descs_d.va,
+                    w2_descs_d.va,
+                    lut2_va,
+                    lut8_va,
+                    rids_d.va,
+                    groups_d.va,
+                    num_uniq_d.va,
+                    kv_i8_d.va,
+                    dq_i8_d.va,
+                    dq_sc_d.va,
+                    dense_out_d.va,
+                    bout_i8_d.va,
+                    bout_sc_d.va,
+                    bgate_d.va,
+                    bup_d.va,
+                    binter_i8_d.va,
+                    binter_sc_d.va,
+                    brouted_d.va,
+                    bdelta_d.va,
+                );
+                try device.endGraphCapture(c.q);
+                const g_ptrs = [_]*const aql_graph.AqlGraph{&graph};
+                try aql_graph.validateMultiRankGraphsNonEmpty(&g_ptrs, true);
+
+                try arena.zeroSlice(allocator, device, kv_i8_d);
+                try arena.zeroSlice(allocator, device, dq_i8_d);
+                try arena.zeroSlice(allocator, device, dq_sc_d);
+                try arena.zeroSlice(allocator, device, dense_out_d);
+                try arena.zeroSlice(allocator, device, bout_i8_d);
+                try arena.zeroSlice(allocator, device, bout_sc_d);
+                try arena.zeroSlice(allocator, device, bgate_d);
+                try arena.zeroSlice(allocator, device, bup_d);
+                try arena.zeroSlice(allocator, device, binter_i8_d);
+                try arena.zeroSlice(allocator, device, binter_sc_d);
+                try arena.zeroSlice(allocator, device, brouted_d);
+                try arena.zeroSlice(allocator, device, bdelta_d);
+
+                try device.replayGraph(c.q, &graph, c.sig);
+                try device.waitSignal(c.q, c.sig, 10_000_000_000);
+
+                const g_dense = try allocator.alloc(u16, m_cur * bi);
+                defer allocator.free(g_dense);
+                const g_inter_i8 = try allocator.alloc(i8, pairs_cur * bi);
+                defer allocator.free(g_inter_i8);
+                const g_inter_sc = try allocator.alloc(f32, pairs_cur);
+                defer allocator.free(g_inter_sc);
+                const g_routed = try allocator.alloc(u16, pairs_cur * bh);
+                defer allocator.free(g_routed);
+                const g_delta = try allocator.alloc(u16, m_cur * bh);
+                defer allocator.free(g_delta);
+                const g_kvi8 = try allocator.alloc(u8, m_cur * kv_i8_rec_bytes);
+                defer allocator.free(g_kvi8);
+                try arena.copyOut(device, std.mem.sliceAsBytes(g_dense), .{ .va = dense_out_d.va, .offset = dense_out_d.offset, .size = m_cur * bi * 2 });
+                try arena.copyOut(device, std.mem.sliceAsBytes(g_inter_i8), .{ .va = binter_i8_d.va, .offset = binter_i8_d.offset, .size = pairs_cur * bi });
+                try arena.copyOut(device, std.mem.sliceAsBytes(g_inter_sc), .{ .va = binter_sc_d.va, .offset = binter_sc_d.offset, .size = pairs_cur * 4 });
+                try arena.copyOut(device, std.mem.sliceAsBytes(g_routed), .{ .va = brouted_d.va, .offset = brouted_d.offset, .size = pairs_cur * bh * 2 });
+                try arena.copyOut(device, std.mem.sliceAsBytes(g_delta), .{ .va = bdelta_d.va, .offset = bdelta_d.offset, .size = m_cur * bh * 2 });
+                if (use_kv_i8) try arena.copyOut(device, g_kvi8, .{ .va = kv_i8_d.va, .offset = kv_i8_d.offset, .size = g_kvi8.len });
+
+                if (!std.mem.eql(u16, e_dense, g_dense)) return error.VerificationFailed;
+                if (!std.mem.eql(i8, e_inter_i8, g_inter_i8)) return error.VerificationFailed;
+                if (!std.mem.eql(f32, e_inter_sc, g_inter_sc)) return error.VerificationFailed;
+                if (!std.mem.eql(u16, e_routed, g_routed)) return error.VerificationFailed;
+                if (!std.mem.eql(u16, e_delta, g_delta)) return error.VerificationFailed;
+                if (use_kv_i8 and !std.mem.eql(u8, e_kvi8, g_kvi8)) return error.VerificationFailed;
+                try out.print("  [PASS] dsv41_trellismx_rdna_aql_graph m={d} kv={s} bit-exact (zero-eager ok)\n", .{ m_cur, if (use_kv_i8) "i8" else "f16" });
+            }
+        }
+        try out.print("  [PASS] dsv41_trellismx_rdna boundary + output_accum parity (in_diff={e})\n", .{max_in_deq_diff});
     }
 }
 

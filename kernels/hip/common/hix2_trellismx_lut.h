@@ -2,6 +2,7 @@
 
 #include "hix2_arch_spec.h"
 #include "hix2_common.h"
+#include "hix2_kir_sched.h"
 #include "hix2_abi.h"
 
 namespace hix2_trellismx {
@@ -54,11 +55,21 @@ __device__ __forceinline__ float ue8m0_to_f32(uint32_t exp_u8) {
 // Extracts all 8 16-bit cyclic trellis windows for one Wave32 lane (0..31) inside
 // a 16x16 tile packed as [8 * bits] uint32_t words (MSB-first stream matching
 // trellismx_moe._unpack_native_tiles + _cyclic_states for bits in {2, 3, 4}).
-__device__ __forceinline__ void ring3_extract_lane(
+template <bool UseNtView>
+__device__ __forceinline__ void ring3_extract_lane_impl(
     G_CPTR(uint32_t) tile_u32,
     uint32_t lane,
     uint32_t bits,
-    uint32_t wins[8]) {
+    uint32_t wins[8],
+    const hix2_kir::KirRawBufferView* view,
+    uint32_t use_slc) {
+    auto load_w = [&](uint32_t idx) __attribute__((always_inline)) -> uint32_t {
+        if constexpr (UseNtView) {
+            return hix2_kir::kir_load_u32_nt_view(tile_u32 + idx, *view, use_slc);
+        } else {
+            return tile_u32[idx];
+        }
+    };
     const uint32_t ring_sz = 8u * bits;
     const uint32_t b1 = (8u * lane + 257u) * bits;
     const uint32_t b0 = b1 - 16u;
@@ -71,13 +82,14 @@ __device__ __forceinline__ void ring3_extract_lane(
     const uint32_t s2 = (i2 + 1u) * 32u - b2;
 
     if (span == 0u) {
-        const uint32_t w = tile_u32[ia];
+        const uint32_t w = load_w(ia);
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             wins[j] = (w >> (s2 + (7u - j) * bits)) & 0xFFFFu;
         }
     } else if (span == 1u) {
-        const uint64_t pair = (static_cast<uint64_t>(tile_u32[ia]) << 32) | static_cast<uint64_t>(tile_u32[ib]);
+        const uint64_t pair = (static_cast<uint64_t>(load_w(ia)) << 32) |
+                              static_cast<uint64_t>(load_w(ib));
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             wins[j] = static_cast<uint32_t>(pair >> (s2 + (7u - j) * bits)) & 0xFFFFu;
@@ -85,9 +97,9 @@ __device__ __forceinline__ void ring3_extract_lane(
     } else {
         const uint32_t im_raw = i0 + 1u;
         const uint32_t im = (im_raw >= ring_sz) ? (im_raw - ring_sz) : im_raw;
-        const uint64_t w_ia = static_cast<uint64_t>(tile_u32[ia]);
-        const uint64_t w_im = static_cast<uint64_t>(tile_u32[im]);
-        const uint64_t w_ib = static_cast<uint64_t>(tile_u32[ib]);
+        const uint64_t w_ia = static_cast<uint64_t>(load_w(ia));
+        const uint64_t w_im = static_cast<uint64_t>(load_w(im));
+        const uint64_t w_ib = static_cast<uint64_t>(load_w(ib));
         const uint64_t pair_hi = (w_im << 32) | w_ib;
         const uint64_t pair_lo = (w_ia << 32) | w_im;
         const uint32_t s2_lo = s2 + 4u * bits - 32u;
@@ -100,6 +112,24 @@ __device__ __forceinline__ void ring3_extract_lane(
             wins[j] = static_cast<uint32_t>(pair_hi >> (s2 + (7u - j) * bits)) & 0xFFFFu;
         }
     }
+}
+
+__device__ __forceinline__ void ring3_extract_lane(
+    G_CPTR(uint32_t) tile_u32,
+    uint32_t lane,
+    uint32_t bits,
+    uint32_t wins[8]) {
+    ring3_extract_lane_impl<false>(tile_u32, lane, bits, wins, nullptr, 0u);
+}
+
+__device__ __forceinline__ void ring3_extract_lane_nt(
+    G_CPTR(uint32_t) tile_u32,
+    uint32_t lane,
+    uint32_t bits,
+    uint32_t wins[8],
+    const hix2_kir::KirRawBufferView& view,
+    uint32_t use_slc) {
+    ring3_extract_lane_impl<true>(tile_u32, lane, bits, wins, &view, use_slc);
 }
 
 // Look up CSF shift (exp[r, col32] - eff_base[r]) for k2/k3; falls back to rare CSR exception table only if meta bit 7 is set.

@@ -348,16 +348,32 @@ __device__ __forceinline__ KirRawBufferView kir_make_raw_buffer_view(
     };
 }
 
+__device__ __forceinline__ uint32_t kir_load_u32_nt_view(
+    G_CPTR(uint32_t) __restrict__ p,
+    const KirRawBufferView& view,
+    uint32_t use_slc) {
+    if (use_slc != 0u && view.valid) {
+        const uint64_t byte_off = reinterpret_cast<uint64_t>(p) - view.base_va;
+        return kir_raw_buffer_load_b32<KirCoherency::NON_TEMPORAL>(
+            view.srsrc, static_cast<uint32_t>(byte_off));
+    }
+    return *p;
+}
+
+__device__ __forceinline__ int32_t kir_load_i32_nt_view(
+    G_CPTR(int32_t) __restrict__ p,
+    const KirRawBufferView& view,
+    uint32_t use_slc) {
+    return static_cast<int32_t>(
+        kir_load_u32_nt_view(reinterpret_cast<G_CPTR(uint32_t)>(p), view, use_slc));
+}
+
 __device__ __forceinline__ uint32_t kir_load_u32_policy_view(
     G_CPTR(uint32_t) __restrict__ p,
     const KirRawBufferView& view,
     uint32_t hint_bits) {
     if ((hint_bits & kKirCacheHintSlc) != 0u) {
-#if defined(HIX2_RDNA)
-        return __builtin_nontemporal_load(p);
-#else
-        return *p;
-#endif
+        return kir_load_u32_nt_view(p, view, 1u);
     }
     if ((hint_bits & kKirCacheHintDlc) != 0u && view.valid) {
         const uint64_t byte_off = reinterpret_cast<uint64_t>(p) - view.base_va;

@@ -1059,6 +1059,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_test_deepseek41) {
         try deepseek41_test.runTestDeepSeek41(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
+    if (cli.run_test_deepseek41_trellismx) {
+        try deepseek41_test.runTestDeepSeek41TrellisMx(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+    }
     if (cli.run_test_deepseek_engram_mtp) {
         var engram_devs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
         const n_engram = @min(topo.num_gpus, abi.HIX2_TP_MAX_WORLD);

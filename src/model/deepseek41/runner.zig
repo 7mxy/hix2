@@ -8331,7 +8331,7 @@ pub const Runner = struct {
     fn isMegaEnabled(self: *const Runner, kv: *const KvState) bool {
         if (self.is_metal or kv.kv_ring_active) return false;
         const rk0 = &self.ranks[0];
-        if (rk0.w.has_offloaded_moe or rk0.w.expert_pager != null) return false;
+        if (rk0.w.quant_mode == .trellismx or rk0.w.has_offloaded_moe or rk0.w.expert_pager != null) return false;
         return switch (self.mega_mode) {
             .off => false,
             .on => true,
@@ -9693,10 +9693,72 @@ test "deepseek41 TrellisMX config validation, scratch sizing, and AQL decode gra
     try std.testing.expectEqual(expected_main_va, std.mem.readInt(u64, ka_buf[128 + @offsetOf(abi.Hix2Ds41QuantI8RowArgs, "x_va") ..][0..8], .little));
     try std.testing.expectEqual(expected_idx_va, std.mem.readInt(u64, ka_buf[256 + @offsetOf(abi.Hix2Ds41I8BlkGemvArgs, "out_va") ..][0..8], .little));
     try std.testing.expectEqual(expected_idx_va, std.mem.readInt(u64, ka_buf[384 + @offsetOf(abi.Hix2V6PfDot4Args, "out_va") ..][0..8], .little));
+
+    // Also verify int8 KV + m=6 verify graph patching and zero-eager non-empty validation.
+    var ka_i8: [640]u8 = @splat(0);
+    var pkt_score: aql_graph.RawAqlPacket = @splat(0);
+    std.mem.writeInt(u16, pkt_score[4..6], 256, .little);
+    var dg_i8 = RankDecodeGraph{
+        .segs = .{
+            aql_graph.AqlGraph{
+                .allocator = alloc,
+                .device = undefined,
+                .dev_idx = 0,
+                .kernarg_buf = .{
+                    .va = 0,
+                    .size = ka_i8.len,
+                    .handle = 0,
+                    .host_ptr = &ka_i8,
+                    .kind = .host_pinned,
+                    .dev_idx = 0,
+                },
+                .kernarg_cap = ka_i8.len,
+                .last_ka_off = 0,
+            },
+            null,
+            null,
+        },
+        .seg_count = 1,
+    };
+    defer {
+        dg_i8.segs[0].?.packets.deinit(alloc);
+        dg_i8.patches.deinit(alloc);
+    }
+    try dg_i8.segs[0].?.packets.append(alloc, pkt);
+    try Runner.recordPatch(&dg_i8.patches, &dg_i8.segs[0], .{ .ka_off = 0, .kind = .kv_quant_i8_row_x, .owner = 0, .ratio = 2, .m_tokens = 6 });
+    dg_i8.segs[0].?.last_ka_off = 128;
+    try dg_i8.segs[0].?.packets.append(alloc, pkt);
+    try Runner.recordPatch(&dg_i8.patches, &dg_i8.segs[0], .{ .ka_off = 0, .kind = .kv_quant_i8_dst, .owner = 0, .ratio = 2, .m_tokens = 6 });
+    dg_i8.segs[0].?.last_ka_off = 256;
+    try dg_i8.segs[0].?.packets.append(alloc, pkt);
+    try Runner.recordPatch(&dg_i8.patches, &dg_i8.segs[0], .{ .ka_off = 0, .kind = .kv_i8_blk_wk_out, .owner = 0, .ratio = 2, .m_tokens = 6 });
+    dg_i8.segs[0].?.last_ka_off = 384;
+    try dg_i8.segs[0].?.packets.append(alloc, pkt_score);
+    try Runner.recordPatch(&dg_i8.patches, &dg_i8.segs[0], .{ .ka_off = 0, .kind = .idx_score_i8_bn64, .owner = 0, .ratio = 2, .m_tokens = 6 });
+    dg_i8.segs[0].?.last_ka_off = 512;
+    try dg_i8.segs[0].?.packets.append(alloc, pkt);
+    try Runner.recordPatch(&dg_i8.patches, &dg_i8.segs[0], .{ .ka_off = 0, .kind = .kv_i8_blk_pf_wk_out, .owner = 0, .ratio = 2, .m_tokens = 6 });
+
+    kv.ranks[0].main_kv_is_i8 = true;
+    kv.ranks[0].main_kv_row_bytes = kvMainRowBytes(mc.head_dim, true);
+    var rk_i8 = rk_dummy;
+    rk_i8.comp_kv_stage_va = 0x300000;
+    Runner.patchDecodeGraphRank(&dg_i8, &rk_i8, &kv.ranks[0], 130, &mc);
+    const expected_i8_dst: u64 = 0x100000 + @as(u64, 65) * kv.ranks[0].main_kv_row_bytes;
+    const expected_idx_i8_va: u64 = 0x200000 + @as(u64, 65) * mc.indexer_head_dim * 2;
+    try std.testing.expectEqual(@as(u64, 0x300000), std.mem.readInt(u64, ka_i8[0 + @offsetOf(abi.Hix2Ds41QuantI8RowArgs, "x_va") ..][0..8], .little));
+    try std.testing.expectEqual(expected_i8_dst, std.mem.readInt(u64, ka_i8[128 + @offsetOf(abi.Hix2Ds41KvQuantI8G32Args, "dst_i8_va") ..][0..8], .little));
+    try std.testing.expectEqual(expected_idx_i8_va, std.mem.readInt(u64, ka_i8[256 + @offsetOf(abi.Hix2Ds41I8BlkGemvArgs, "out_va") ..][0..8], .little));
+    try std.testing.expectEqual(@as(u32, 68), std.mem.readInt(u32, ka_i8[384 + @offsetOf(abi.Hix2Ds41IndexerScoreI8Args, "kv_len") ..][0..4], .little));
+    try std.testing.expectEqual(@as(u32, 2 * 256), std.mem.readInt(u32, dg_i8.segs[0].?.packets.items[3][12..16], .little));
+    try std.testing.expectEqual(expected_idx_i8_va, std.mem.readInt(u64, ka_i8[512 + @offsetOf(abi.Hix2V6PfDot4Args, "out_va") ..][0..8], .little));
+    const g_ptrs = [_]*const aql_graph.AqlGraph{&(dg_i8.segs[0].?)};
+    try aql_graph.validateMultiRankGraphsNonEmpty(&g_ptrs, true);
 }
 
 test "deepseek41 isMegaEnabled keeps megakernel opt-in (.auto => false) and respects guards" {
     var w0: weights_mod.DeepSeek41Weights = undefined;
+    w0.quant_mode = .hi2_v6;
     w0.has_offloaded_moe = false;
     w0.expert_pager = null;
     var ranks: [1]RankState = undefined;
@@ -9721,6 +9783,9 @@ test "deepseek41 isMegaEnabled keeps megakernel opt-in (.auto => false) and resp
     try std.testing.expect(!rn.isMegaEnabled(&kv));
 
     rn.mega_mode = .on;
+    w0.quant_mode = .trellismx;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    w0.quant_mode = .hi2_v6;
     rn.is_metal = true;
     try std.testing.expect(!rn.isMegaEnabled(&kv));
     rn.is_metal = false;

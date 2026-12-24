@@ -13,6 +13,12 @@ from pathlib import Path
 
 
 _RDNA3_LARGE_VGPR_ARCHES = {"gfx1100", "gfx1101", "gfx1151"}
+_SHT_RELA = 4
+_SHT_REL = 9
+_SHF_ALLOC = 0x2
+_SHN_XINDEX = 0xFFFF
+_DYNAMIC_RELOC_SECTIONS = {b".rela.dyn", b".rel.dyn", b".rela.plt", b".rel.plt"}
+_R_AMDGPU_ABS64 = 1
 DEFAULT_FORBID_INSNS = (
     r"\bs_atomic_",
     r"\bbuffer_wbinvl1\b",
@@ -72,17 +78,99 @@ def calc_vgpr_headroom_to_cliff(mcpu: str, vgprs: int) -> int:
     return max(0, cliff_vgprs - max(1, vgprs))
 
 
-def read_kd_allocated_vgprs(hsaco_path: str | Path, kernel_name: str, wave_sz: int) -> int:
-    """Decode hardware COMPUTE_PGM_RSRC1.VGPRS from `<kernel>.kd` in an AMDGPU ELF64 code object."""
+def _cstr(table: bytes, off: int) -> bytes:
+    if off < 0 or off >= len(table):
+        return b""
+    end = table.find(b"\x00", off)
+    return table[off : end if end >= 0 else len(table)]
+
+
+def _parse_elf64_sections(hsaco_path: str | Path) -> tuple[bytes, list[tuple[int, ...]], bytes]:
+    """Parse section headers and section-header string table from a little-endian ELF64 file."""
     data = Path(hsaco_path).read_bytes()
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         raise AssertionError(f"{hsaco_path}: expected 64-bit little-endian ELF HSACO")
     e_shoff = struct.unpack_from("<Q", data, 40)[0]
-    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    if e_shoff == 0:
+        return data, [], b""
+    if e_shentsize < 64 or e_shoff + e_shentsize > len(data):
+        raise AssertionError(f"{hsaco_path}: invalid ELF64 section header table")
+    sh0 = struct.unpack_from("<IIQQQQIIQQ", data, e_shoff)
+    if e_shnum == 0:
+        e_shnum = sh0[5]
+    if e_shnum == 0:
+        return data, [], b""
+    if e_shstrndx == _SHN_XINDEX:
+        e_shstrndx = sh0[6]
+    if e_shoff + e_shnum * e_shentsize > len(data):
+        raise AssertionError(f"{hsaco_path}: truncated ELF64 section header table")
     sections = [
         struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
         for i in range(e_shnum)
     ]
+    shstr = b""
+    if 0 < e_shstrndx < len(sections):
+        sec = sections[e_shstrndx]
+        if sec[4] + sec[5] > len(data):
+            raise AssertionError(f"{hsaco_path}: truncated ELF64 shstrtab")
+        shstr = data[sec[4] : sec[4] + sec[5]]
+    return data, sections, shstr
+
+
+def check_elf_no_runtime_relocs(hsaco_path: str | Path) -> list[str]:
+    """Reject non-empty runtime ELF64 relocations (e.g. `.rela.dyn` / `.got` `R_AMDGPU_ABS64`).
+
+    `kfd_aql` maps `PT_LOAD` segments directly without patching dynamic relocations or `.got`
+    entries, so runtime relocations leave VA `0x0` at execution time. Non-allocated debug
+    relocation sections (`.rela.debug*` / `.rel.debug*`) are ignored.
+    """
+    data, sections, shstr = _parse_elf64_sections(hsaco_path)
+    errors: list[str] = []
+    for sh_name_off, sh_type, sh_flags, _sh_addr, sh_off, sh_size, _sh_link, sh_info, _sh_align, sh_entsize in sections:
+        if sh_type not in (_SHT_RELA, _SHT_REL) or sh_size == 0:
+            continue
+        name = _cstr(shstr, sh_name_off)
+        target_alloc = False
+        if 0 < sh_info < len(sections):
+            target_alloc = (sections[sh_info][2] & _SHF_ALLOC) != 0
+        is_runtime = (
+            (sh_flags & _SHF_ALLOC) != 0
+            or name in _DYNAMIC_RELOC_SECTIONS
+            or (target_alloc and not name.startswith((b".rela.debug", b".rel.debug")))
+        )
+        if not is_runtime:
+            continue
+        sec_label = name.decode("utf-8", "replace") or "<unnamed>"
+        default_ent = 24 if sh_type == _SHT_RELA else 16
+        ent_sz = sh_entsize if sh_entsize >= default_ent else default_ent
+        if sh_off + sh_size > len(data) or sh_size < ent_sz:
+            errors.append(
+                f"{hsaco_path}: malformed runtime relocation section {sec_label} "
+                f"(size={sh_size}, entsize={ent_sz})"
+            )
+            continue
+        n_rel = sh_size // ent_sz
+        abs64_cnt = 0
+        sample_types: list[int] = []
+        for off in range(sh_off, sh_off + n_rel * ent_sz, ent_sz):
+            r_info = struct.unpack_from("<Q", data, off + 8)[0]
+            r_type = r_info & 0xFFFFFFFF
+            if r_type == _R_AMDGPU_ABS64:
+                abs64_cnt += 1
+            if len(sample_types) < 4 and r_type not in sample_types:
+                sample_types.append(r_type)
+        errors.append(
+            f"{hsaco_path}: forbidden runtime relocation section {sec_label} "
+            f"({n_rel} entries, R_AMDGPU_ABS64={abs64_cnt}, types={sample_types}); "
+            f"kfd_aql does not patch .got/.rela.dyn at load time"
+        )
+    return errors
+
+
+def read_kd_allocated_vgprs(hsaco_path: str | Path, kernel_name: str, wave_sz: int) -> int:
+    """Decode hardware COMPUTE_PGM_RSRC1.VGPRS from `<kernel>.kd` in an AMDGPU ELF64 code object."""
+    data, sections, _shstr = _parse_elf64_sections(hsaco_path)
     kd_sym = f"{kernel_name}.kd".encode("utf-8")
     for _name, sh_type, _flags, _addr, sh_off, sh_size, sh_link, _info, _align, sh_entsize in sections:
         if sh_type not in (2, 11) or sh_entsize == 0:  # SHT_SYMTAB or SHT_DYNSYM
@@ -231,9 +319,10 @@ def build_audit_report(
     min_waves_per_simd: int | None = None,
     expected_waves_per_simd: int | None = None,
     max_occupancy_delta: int | None = None,
+    reloc_errors: list[str] | tuple[str, ...] = (),
 ) -> tuple[dict[str, object], list[str]]:
-    """Run metadata, ISA instruction, and occupancy-delta checks and return (report, errors)."""
-    errors: list[str] = []
+    """Run metadata, ISA instruction, relocation, and occupancy-delta checks and return (report, errors)."""
+    errors: list[str] = list(reloc_errors)
     for check_fn in (
         lambda: validate_kernel_metadata(kernel_name, meta, max_vgprs),
         lambda: check_disasm_insns(kernel_name, k_dis, require_insns, forbid_insns),
@@ -322,6 +411,7 @@ def main() -> int:
     meta = parse_kernel_metadata(notes, args.kernel)
     wave_sz = meta["wavefront_size"]
     kd_vgprs = read_kd_allocated_vgprs(args.hsaco, args.kernel, wave_sz if wave_sz in (32, 64) else 32)
+    reloc_errors = check_elf_no_runtime_relocs(args.hsaco)
     k_dis = extract_kernel_disasm(disasm, args.kernel)
 
     payload, errors = build_audit_report(
@@ -337,6 +427,7 @@ def main() -> int:
         min_waves_per_simd=args.min_waves_per_simd,
         expected_waves_per_simd=args.expected_waves_per_simd,
         max_occupancy_delta=args.max_occupancy_delta,
+        reloc_errors=reloc_errors,
     )
 
     if args.json:

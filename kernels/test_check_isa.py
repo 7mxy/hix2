@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -302,6 +303,111 @@ def test_spill_gates() -> None:
         raise AssertionError("Expected non-zero private_segment_fixed_size to fail validation")
 
 
+def _build_synthetic_elf64(extra_sections: list[tuple[str, int, int, int, bytes, int]]) -> bytes:
+    """Build a minimal little-endian ELF64 image with `(name, type, flags, info, data, entsize)`."""
+    # Section 0: NULL, Section 1: .shstrtab, Sections 2..N: caller-provided.
+    names = [b"", b".shstrtab"] + [sec[0].encode("utf-8") for sec in extra_sections]
+    shstr = bytearray()
+    name_offs: list[int] = []
+    for n in names:
+        name_offs.append(len(shstr))
+        shstr.extend(n + b"\x00")
+
+    payloads: list[bytes] = [b"", bytes(shstr)] + [sec[4] for sec in extra_sections]
+    sh_headers: list[tuple[int, ...]] = []
+    cur = 64
+    sh_offsets: list[int] = []
+    for p in payloads:
+        sh_offsets.append(cur if p else 0)
+        cur += len(p)
+
+    # SHT_NULL
+    sh_headers.append((0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    # SHT_STRTAB (.shstrtab)
+    sh_headers.append((name_offs[1], 3, 0, 0, sh_offsets[1], len(payloads[1]), 0, 0, 1, 0))
+    for i, (_nm, sh_type, sh_flags, sh_info, data, sh_entsize) in enumerate(extra_sections):
+        idx = i + 2
+        sh_headers.append((name_offs[idx], sh_type, sh_flags, 0, sh_offsets[idx], len(data), 0, sh_info, 8, sh_entsize))
+
+    e_shoff = cur
+    e_shnum = len(sh_headers)
+    e_shstrndx = 1
+    out = bytearray(64)
+    out[0:4] = b"\x7fELF"
+    out[4] = 2  # ELFCLASS64
+    out[5] = 1  # ELFDATA2LSB
+    out[6] = 1  # EV_CURRENT
+    struct.pack_into("<HHIQQQIHHHHHH", out, 16, 3, 224, 1, 0, 0, e_shoff, 0, 64, 0, 0, 64, e_shnum, e_shstrndx)
+    for p in payloads:
+        out.extend(p)
+    for sh in sh_headers:
+        out.extend(struct.pack("<IIQQQQIIQQ", *sh))
+    return bytes(out)
+
+
+def test_no_runtime_relocs() -> None:
+    rela_abs64 = struct.pack("<QQq", 0x100, 1, 0x200)  # R_AMDGPU_ABS64 (type=1)
+    with tempfile.TemporaryDirectory() as td:
+        tmpdir = Path(td)
+
+        # 1. Empty .rela.dyn -> PASS
+        p_empty = tmpdir / "empty_relocs.hsaco"
+        p_empty.write_bytes(_build_synthetic_elf64([(".rela.dyn", 4, 2, 0, b"", 24)]))
+        assert check_isa.check_elf_no_runtime_relocs(p_empty) == []
+
+        # 2. Non-empty .rela.dyn with R_AMDGPU_ABS64 into SHF_ALLOC .got -> FAIL
+        p_bad = tmpdir / "bad_abs64.hsaco"
+        p_bad.write_bytes(
+            _build_synthetic_elf64(
+                [
+                    (".got", 1, 2, 0, b"\x00" * 16, 0),
+                    (".rela.dyn", 4, 2, 2, rela_abs64, 24),
+                ]
+            )
+        )
+        errs = check_isa.check_elf_no_runtime_relocs(p_bad)
+        assert len(errs) == 1, errs
+        assert ".rela.dyn" in errs[0] and "R_AMDGPU_ABS64=1" in errs[0], errs[0]
+
+        # 3. Non-empty .rela.debug_info targeting non-alloc .debug_info -> PASS
+        p_dbg = tmpdir / "debug_relocs.hsaco"
+        p_dbg.write_bytes(
+            _build_synthetic_elf64(
+                [
+                    (".debug_info", 1, 0, 0, b"\x00" * 16, 0),
+                    (".rela.debug_info", 4, 0, 2, rela_abs64, 24),
+                ]
+            )
+        )
+        assert check_isa.check_elf_no_runtime_relocs(p_dbg) == []
+
+        # 4. Non-empty .rela.text targeting SHF_ALLOC .text -> FAIL
+        p_txt = tmpdir / "text_relocs.hsaco"
+        p_txt.write_bytes(
+            _build_synthetic_elf64(
+                [
+                    (".text", 1, 6, 0, b"\x00" * 16, 0),
+                    (".rela.text", 4, 0, 2, rela_abs64, 24),
+                ]
+            )
+        )
+        txt_errs = check_isa.check_elf_no_runtime_relocs(p_txt)
+        assert len(txt_errs) == 1 and ".rela.text" in txt_errs[0], txt_errs
+
+        # 5. build_audit_report propagates reloc_errors to passed=False and errors list.
+        meta = check_isa.parse_kernel_metadata(make_notes(kernel="clean_k", vgpr=32), "clean_k")
+        report, rep_errs = check_isa.build_audit_report(
+            kernel_name="clean_k",
+            mcpu="gfx1030",
+            meta=meta,
+            kd_vgprs=32,
+            max_vgprs=64,
+            k_dis="0000 <clean_k>:\n    s_endpgm\n",
+            reloc_errors=errs,
+        )
+        assert report["passed"] is False and len(rep_errs) == 1 and ".rela.dyn" in rep_errs[0]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--llvm-bin", type=Path, default=None)
@@ -311,6 +417,7 @@ def main() -> int:
     test_occupancy_tables()
     test_forbid_and_require_insns()
     test_spill_gates()
+    test_no_runtime_relocs()
     if args.llvm_bin is not None:
         test_llvm_probes(args.llvm_bin, args.rocm_path)
     else:

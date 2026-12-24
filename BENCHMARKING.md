@@ -69,3 +69,23 @@
 6. **Hardware isolation on `par1-cs25`:**
    - Never use `192.168.1.176`.
    - Follow [`AGENTS.md`](./AGENTS.md) GPU/port ownership strictly and cleanly tear down servers (`trap cleanup EXIT`) after every run.
+
+---
+
+## 3. Fast-Iteration Screening vs. Final Qualification Gate
+
+To iterate quickly across multi-feature optimization waves without sacrificing measurement integrity or losing per-feature accountability, split validation into two explicit stages:
+
+### Stage A — Fast Screening (Dev Loop Only, Never Headline)
+- **Batched offline Gate 0 (ISA & relocation sweep):** Compile all touched `.hip` modules in one pass against ROCm `7.14` (`/opt/rocm/core-7.14/`), then run `kernels/check_isa.py` and `readelf -r` across all modified `.hsaco`s (`wave=32`, `scratch=0B`, `0v/0s` spills, VGPR caps, zero `.rela.dyn` relocations).
+- **Hot-swap `--hsaco-dir` (`HIX2_HSACO_DIR`) Gate 1+2 parity & kernel microbenches:** Keep a saved baseline `.hsaco` directory and hot-swap candidate `.hsaco`s into targeted parity tests and kernel microbenches (`test deepseek41`, `test p2p`, `bench *-kernels`) in ~2–3 minutes — zero Zig rebuild and zero full-model weight reload.
+- **Optional 1-chunk / `KTRACE` attribution:** When needed, run a single real-weight chunk (e.g., `pos=65536`) or `KTRACE` profile to accept, fix, or `git revert` individual commits quickly.
+- **Hard rule:** Stage A numbers are screening diagnostics only. **Never** cite them as headline serving speeds, and **never** use them to skip Section 1 or Section 2 qualification.
+
+### Stage B — Consolidated Full Qualification (Mandatory Merge Gate)
+- **Wave PR bundling:** Group related multi-feature optimizations into **one consolidated Wave PR** (one clean, self-contained, revertible commit per feature). Drop (`git revert`) or fix any feature that is flat or regressive in Stage A before running Stage B.
+- **Single full qualification run:** Run **one** complete Section 1 + Section 2 suite on the pruned consolidated PR: cold `64K` / `128K` / `200K` / `262K+` prefill + needle verification, sustained `c=1` (`512`-tok + `16K`/`64K` long-context) decode with both `--speculator auto` and `--speculator none` where applicable, `c=4` + mixed prefill/decode ITL guards, `ABBA` repeats, `kfd_evicted_ms_delta == 0`, and `zero_rocm_maps == true`.
+- **Per-feature accountability:** Include both a concise **Stage A per-feature screening table** (commit SHA, kernel/metric delta, pass/revert disposition) and the **Stage B consolidated `262K` receipt** in the PR description.
+
+### Fixed Power Envelope Rule
+- Always record active GPU power caps in receipts. For example, **`par1-cs25` `8× Radeon PRO V620` is fixed at `175 W` by policy** — never raise or alter GPU power caps to chase scores; optimize strictly within the configured envelope.

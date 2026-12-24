@@ -77,3 +77,37 @@ docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --gro
 ```
 
 Restore native glibc binaries in `zig-out/` (`zig build -Doptimize=ReleaseFast`) if continuing native dev runs after a `musl` build.
+
+## Multi-Host Fleet & Hardware Envelope
+
+- **`par1-cs25` (`192.168.1.84`):** `8× Radeon PRO V620 (gfx1030)` running at a fixed **`175 W`** power cap by policy. **Never raise or modify GPU power caps** — optimize strictly within `175 W`. `hix2 --gpus` enumerates `/dev/kfd` indices `0..7` (the `8× V620`s); HIP/vLLM tools must **never** touch HIP `0/5` (W7800s). **Never connect to `192.168.1.176`.**
+- **`rdna1` (SSH alias `rdna1`, `gputest-xl`):** `3× Radeon PRO V520 (gfx1011)` (`8 GiB` HBM2/GPU, host RAM + Optane SSD offload).
+- **`M5U` (`100.122.95.94`):** Apple Silicon Metal 4 NAX (`AGXMetalG17X`).
+- **One GPU owner per host at a time:** Never overlap GPU runs or heavy remote `hipcc`/`zig` builds during timed benchmark windows.
+
+## Persistent Build Cache & Worktree Discipline
+
+- **Worktrees only:** Never edit the canonical `hix2/` checkout directly. Always create fresh worktrees off `origin/main` and inspect upstream files via `git show origin/main:<path>`.
+- **Preserve remote `.zig-cache`:** Keep one persistent remote build directory per active wave (e.g., `~/hix2_build_<wave>`) and sync with `rsync --exclude='.zig-cache/' --exclude='zig-out/'` — do not wipe `.zig-cache` between incremental builds.
+- **Keep a baseline `.hsaco` directory:** Save baseline code objects (e.g., `~/hix2_hsaco_base/`) so candidate `.hsaco` builds can be A/B hot-swapped via `--hsaco-dir` (`HIX2_HSACO_DIR`) without Zig rebuilds or full-model weight reloads.
+
+## Fast, Clean Multi-Feature Delivery Workflow
+
+- **Wave PRs + revertible commits:** Bundle related multi-feature optimizations into **one consolidated Wave PR** with **one clean, self-contained, revertible commit per feature**. Push as a **Draft PR** (`gh pr create --draft`) before starting GPU work so collaborators and concurrent agents can see touched files.
+- **3-stage gate funnel** (full criteria in [`BENCHMARKING.md` §3](./BENCHMARKING.md#3-fast-iteration-screening-vs-final-qualification-gate)):
+  1. **Gate 0 — Batched ISA & reloc audit (~10–30 s):** Single batched ROCm `7.14` (`/opt/rocm/core-7.14/`) `hipcc` + `kernels/check_isa.py` + `readelf -r` pass across all modified `.hip` modules (`wave=32`, `scratch=0B`, `0v/0s` spills, VGPR caps, `0` `.rela.dyn` relocations).
+  2. **Gate 1 + Gate 2 — Hot-swap `--hsaco-dir` parity & kernel microbenches (~2–3 min):** Run targeted parity tests and kernel microbenches (`test deepseek41`, `test p2p`, `bench *-kernels`, optional 1-chunk `KTRACE` A/B) without full-model reloads; immediately `git revert` or fix any flat/regressive commit.
+  3. **Gate 3 — ONE consolidated `BENCHMARKING.md` qualification:** Run the full `64K–262K+` prefill + needle suite, sustained decode (`--speculator auto` and `--speculator none` where applicable), `c=4`/mixed ITL guards, `ABBA` repeats, `kfd_evicted_ms_delta == 0`, and `zero_rocm_maps == true` once on the pruned Wave PR. Post both the Stage A per-feature screening table and the Stage B `262K` receipt.
+- **Clean-surface rules:** Eliminate slow fallbacks directly (graphs/megakernels default-on once qualified) instead of proliferating redundant `HIX2_*` env vars. Never change strict FP32 `.auto` reduction modes without explicit user approval and `262K` needle/KLD verification.
+
+## PR Merge & Stack Hygiene (5-Gate Merge Protocol)
+
+Before merging any parent PR, retarget all child PRs based on it onto `main` and verify `0` remain targeting the parent branch. Merge **only** when all 5 gates pass:
+
+1. `isDraft=false` with the required qualification receipt (or an explicit docs-only note when no code/kernel files change).
+2. `MERGEABLE` / `CLEAN` merge state against `main`.
+3. All CI checks `SUCCESS`, `SKIPPED`, or `NEUTRAL`.
+4. Exact-tip automated review (`@codex review` / CodeRabbit) clean with zero P0/P1/P2 findings.
+5. `0` unresolved GraphQL review threads.
+
+After passing all 5 gates, squash-merge, delete the remote branch, and prune temporary worktrees.

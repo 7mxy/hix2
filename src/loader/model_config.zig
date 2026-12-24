@@ -78,6 +78,7 @@ pub const QuantFormat = enum {
     mxfp4,
     mxfp8,
     mxfp4_mxfp8,
+    trellismx,
 
     pub fn isHi2V6(self: QuantFormat) bool {
         return self == .hi2_v6_0 or self == .hi2_v6_1;
@@ -105,6 +106,10 @@ pub const QuantFormat = enum {
 
     pub fn isMxfp(self: QuantFormat) bool {
         return self == .mxfp4 or self == .mxfp8 or self == .mxfp4_mxfp8;
+    }
+
+    pub fn isTrellisMx(self: QuantFormat) bool {
+        return self == .trellismx;
     }
 };
 
@@ -2206,6 +2211,14 @@ pub fn loadFromDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u
                     }
                 }
             } else |_| {}
+        } else |_| {}
+    }
+
+    if (mc.arch == .deepseek41) {
+        const tm_probe = try std.fmt.allocPrint(allocator, "{s}/trellismx_tp2/layer-000-rank-0.safetensors", .{dir_path});
+        defer allocator.free(tm_probe);
+        if (std.Io.Dir.cwd().statFile(io, tm_probe, .{})) |_| {
+            mc.quant_format = .trellismx;
         } else |_| {}
     }
 

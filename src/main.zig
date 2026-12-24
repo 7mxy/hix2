@@ -1354,6 +1354,7 @@ test {
     _ = @import("model/deepseek41/mla_kvstream.zig");
     _ = @import("model/deepseek41/mtp.zig");
     _ = @import("model/deepseek41/loader.zig");
+    _ = @import("model/deepseek41/trellismx.zig");
     _ = @import("model/deepseek41/weights.zig");
     _ = @import("model/deepseek41/runner.zig");
     _ = @import("model/deepseek41/engine.zig");

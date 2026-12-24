@@ -747,11 +747,189 @@ struct Hix2Ds41SparseMlaMqaI8Args {
     uint64_t main_kv_sc_va;  /* uint16_t[main_kv_stride, 16] f16 per-32 group scales */
 };
 
+/* DeepSeek-V4.1 TrellisMX-2.35bpw-FLARE (procedural-NPK + CSF + coupled boundaries + dense INT8 blk64) */
+#define HIX2_TRELLIS_RATE_K2  0u
+/* Rate 1 (P25) is omitted: DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE uses pure {k2, k3, k4}. */
+#define HIX2_TRELLIS_RATE_K3  2u
+#define HIX2_TRELLIS_RATE_K4  3u
+
+#define HIX2_TRELLIS_FLAG_CSF 1u
+
+struct Hix2Ds41TrellisDesc {
+    uint64_t trellis_va;     /* uint32_t[n_rt, n_kt, words_per_tile]; 16x16 tiles, n_rt=N/16, n_kt=K/16 */
+    uint64_t scale_base_va;  /* k2/k3 (CSF): uint8_t[N] eff row base exp; k4: 0 */
+    uint64_t scale_meta_va;  /* k2/k3 (CSF): uint8_t[N] (base_shift[1:0] | has_exc<<7); k4: uint8_t[N, K/32] ue8m0 */
+    uint64_t scale_bp_va;    /* k2/k3 (CSF): uint32_t[N, bp_words]; k4: 0 */
+    uint64_t exc_row_off_va; /* uint32_t[N + 1] CSR offsets into exc_col/exc_exp, or 0 */
+    uint64_t exc_col_va;     /* uint16_t[n_exc] K32 block col, or 0 */
+    uint64_t exc_exp_va;     /* uint8_t[n_exc] exact UE8M0 exp, or 0 */
+    uint32_t r_total;        /* N output rows (multiple of 16) */
+    uint32_t k_cols;         /* K input cols (multiple of 32) */
+    uint32_t rate;           /* HIX2_TRELLIS_RATE_* */
+    uint32_t bits;           /* 2, 3, or 4 */
+    uint32_t words_per_tile; /* 8 * bits (16, 24, 32) */
+    uint32_t bp_words;       /* ceil((k_cols / 32) / 32.0) */
+    uint32_t flags;          /* HIX2_TRELLIS_FLAG_* */
+    uint32_t pad0;
+};
+
+struct Hix2Ds41TrellisInputArgs {
+    uint64_t x_va;      /* uint16_t[m_tokens, hidden] (f16) */
+    uint64_t suh_va;    /* uint16_t[hidden] (f16) gate_up_suh */
+    uint64_t out_i8_va; /* int8_t[m_tokens, hidden] */
+    uint64_t out_sc_va; /* float[m_tokens] */
+    uint32_t m_tokens;
+    uint32_t hidden;    /* multiple of 512 (5120) */
+};
+
+struct Hix2Ds41TrellisInterArgs {
+    uint64_t gate_va;            /* uint16_t[pairs, inter] (f16) */
+    uint64_t up_va;              /* uint16_t[pairs, inter] (f16) */
+    uint64_t svh_interleaved_va; /* uint16_t[n_experts, 2 * inter] (f16) atom32(gate_svh, up_svh) */
+    uint64_t down_suh_va;        /* uint16_t[n_experts, inter] (f16) */
+    uint64_t pre_signs_va;       /* uint16_t[n_experts, 2 * inter] or 0 */
+    uint64_t post_signs_va;      /* uint16_t[n_experts, inter] or 0 */
+    uint64_t router_ids_va;      /* int32_t[pairs] local eid (<0 skips), or 0 */
+    uint64_t out_i8_va;          /* int8_t[pairs, inter] */
+    uint64_t out_sc_va;          /* float[pairs] */
+    uint32_t pairs;
+    uint32_t inter;              /* multiple of 128 (2304) */
+    uint32_t n_experts;
+    float silu_limit;            /* 10.0f */
+};
+
+struct Hix2Ds41TrellisOutputArgs {
+    uint64_t routed_va;   /* uint16_t[pairs, hidden] (f16) */
+    uint64_t shared_va;   /* uint16_t[m_tokens, hidden] (f16) or 0 */
+    uint64_t weights_va;  /* float[pairs] */
+    uint64_t down_svh_va; /* uint16_t[hidden] (f16) */
+    uint64_t out_va;      /* uint16_t[m_tokens, hidden] (f16) */
+    uint32_t m_tokens;
+    uint32_t hidden;      /* multiple of 512 (5120) */
+    uint32_t top_k;
+    uint32_t has_shared;
+};
+
+struct Hix2Ds41TrellisDecodeArgs {
+    uint64_t desc_va;      /* const Hix2Ds41TrellisDesc* */
+    uint64_t lut_e2m1_va;  /* const uint32_t[8192] (32 KiB packed 4-bit) */
+    uint64_t lut_e4m3_va;  /* const uint8_t[65536] (64 KiB) */
+    uint64_t out_i8_va;    /* int8_t[ns, K] */
+    uint64_t out_scale_va; /* k2/k3: float[ns] row_scale; k4: uint16_t[ns, K/64] f16 blk_scale */
+    uint32_t r0;           /* 16-aligned start row */
+    uint32_t ns;           /* 16-aligned row count */
+    uint32_t k_cols;
+    uint32_t pad0;
+};
+
+struct Hix2Ds41TrellisGemvGroupedArgs {
+    uint64_t x_i8_va;     /* int8_t[m_src, K] */
+    uint64_t x_sc_va;     /* float[m_src] */
+    uint64_t descs_va;    /* const Hix2Ds41TrellisDesc[n_experts] */
+    uint64_t lut_e2m1_va; /* const uint32_t[8192] */
+    uint64_t lut_e4m3_va; /* const uint8_t[65536] */
+    uint64_t groups_va;   /* const Hix2MoeUniqueGroup[pairs] */
+    uint64_t num_uniq_va; /* const uint32_t[1] */
+    uint64_t out_va;      /* uint16_t[pairs_or_m, out_stride] (f16) */
+    uint32_t out_stride;
+    uint32_t x_is_pid;
+    uint32_t use_slc;
+    uint32_t pad0;
+};
+
+struct Hix2Ds41TrellisMoeGemmArgs {
+    uint64_t x_i8_va;       /* int8_t[m_src, K] */
+    uint64_t x_sc_va;       /* float[m_src] */
+    uint64_t descs_va;      /* const Hix2Ds41TrellisDesc[n_experts] */
+    uint64_t lut_e2m1_va;   /* const uint32_t[8192] */
+    uint64_t lut_e4m3_va;   /* const uint8_t[65536] */
+    uint64_t sorted_ids_va; /* const int32_t[pairs] */
+    uint64_t cta_info_va;   /* const Hix2MoeCtaInfo[max_ctas] */
+    uint64_t num_ctas_va;   /* const uint32_t[1] */
+    uint64_t out_va;        /* uint16_t[pairs, out_stride] (f16) */
+    uint32_t x_src_div;     /* tk for w1/w3, 1 for w2 */
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t use_slc;
+};
+
+struct Hix2Ds41TrellisMoeBucketArgs {
+    uint64_t x_i8_va;         /* int8_t[m_src, K] */
+    uint64_t x_sc_va;         /* float[m_src] */
+    uint64_t descs_va;        /* const Hix2Ds41TrellisDesc[n_experts] */
+    uint64_t lut_e2m1_va;     /* const uint32_t[8192] */
+    uint64_t lut_e4m3_va;     /* const uint8_t[65536] */
+    uint64_t active_eids_va;  /* const uint32_t[max_active_u] */
+    uint64_t active_offs_va;  /* const uint32_t[max_active_u * 2] (start, cnt) */
+    uint64_t sorted_pairs_va; /* const uint32_t[pairs] */
+    uint64_t out_va;          /* uint16_t[pairs, out_stride] (f16) */
+    uint32_t max_active_u;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t x_src_div;       /* tk for w1/w3, 1 for w2 */
+    uint32_t x_is_pid;        /* 0 for w1/w3, 1 for w2 */
+    uint32_t use_slc;
+};
+
+struct Hix2Ds41TrellisMoeChunkedArgs {
+    uint64_t x_i8_va;         /* int8_t[m_src, K] */
+    uint64_t x_sc_va;         /* float[m_src] */
+    uint64_t descs_va;        /* const Hix2Ds41TrellisDesc[n_experts] */
+    uint64_t lut_e2m1_va;     /* const uint32_t[8192] */
+    uint64_t lut_e4m3_va;     /* const uint8_t[65536] */
+    uint64_t active_eids_va;  /* const uint32_t[max_active_u] */
+    uint64_t active_offs_va;  /* const uint32_t[max_active_u * 2] (start, cnt) */
+    uint64_t sorted_pairs_va; /* const uint32_t[pairs] */
+    uint64_t chunks_va;       /* const uint32_t[max_chunks] ((u << 16) | (base_p >> 6)) */
+    uint64_t out_va;          /* uint16_t[pairs, out_stride] (f16) */
+    uint32_t max_chunks;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t x_src_div;       /* tk for w1/w3, 1 for w2 */
+    uint32_t x_is_pid;        /* 0 for w1/w3, 1 for w2 */
+    uint32_t use_slc;
+};
+
+struct Hix2Ds41QuantI8RowArgs {
+    uint64_t x_va;      /* const uint16_t[n_rows, x_stride] (f16) */
+    uint64_t out_i8_va; /* int8_t[n_rows, k_cols] */
+    uint64_t out_sc_va; /* float[n_rows] */
+    uint32_t n_rows;
+    uint32_t k_cols;    /* multiple of 64 */
+    uint32_t x_stride;  /* 0 => k_cols */
+    uint32_t pad0;
+};
+
+struct Hix2Ds41I8BlkGemvArgs {
+    uint64_t x_i8_va;   /* const int8_t[m_tokens, K] */
+    uint64_t x_sc_va;   /* const float[m_tokens] */
+    uint64_t w_i8_va;   /* const int8_t[N, K] */
+    uint64_t blk_sc_va; /* const uint16_t[N, K/64] (f16) */
+    uint64_t out_va;    /* uint16_t[m_tokens, out_stride] (f16) */
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;    /* multiple of 64 */
+    uint32_t out_stride;
+    uint32_t use_slc;
+    uint32_t pad0;
+};
+
 #ifdef __cplusplus
 }
 #endif
 
 #if !defined(__METAL_VERSION__) && defined(__cplusplus)
+static_assert(sizeof(struct Hix2Ds41TrellisDesc) == 88, "Hix2Ds41TrellisDesc size");
+static_assert(sizeof(struct Hix2Ds41TrellisInputArgs) == 40, "Hix2Ds41TrellisInputArgs size");
+static_assert(sizeof(struct Hix2Ds41TrellisInterArgs) == 88, "Hix2Ds41TrellisInterArgs size");
+static_assert(sizeof(struct Hix2Ds41TrellisOutputArgs) == 56, "Hix2Ds41TrellisOutputArgs size");
+static_assert(sizeof(struct Hix2Ds41TrellisDecodeArgs) == 56, "Hix2Ds41TrellisDecodeArgs size");
+static_assert(sizeof(struct Hix2Ds41TrellisGemvGroupedArgs) == 80, "Hix2Ds41TrellisGemvGroupedArgs size");
+static_assert(sizeof(struct Hix2Ds41TrellisMoeGemmArgs) == 88, "Hix2Ds41TrellisMoeGemmArgs size");
+static_assert(sizeof(struct Hix2Ds41TrellisMoeBucketArgs) == 96, "Hix2Ds41TrellisMoeBucketArgs size");
+static_assert(sizeof(struct Hix2Ds41TrellisMoeChunkedArgs) == 104, "Hix2Ds41TrellisMoeChunkedArgs size");
+static_assert(sizeof(struct Hix2Ds41QuantI8RowArgs) == 40, "Hix2Ds41QuantI8RowArgs size");
+static_assert(sizeof(struct Hix2Ds41I8BlkGemvArgs) == 64, "Hix2Ds41I8BlkGemvArgs size");
 static_assert(sizeof(struct Hix2Ds41EmbedArgs) == 48, "Hix2Ds41EmbedArgs size");
 static_assert(sizeof(struct Hix2Ds41RmsNormArgs) == 56, "Hix2Ds41RmsNormArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcGatesArgs) == 64, "Hix2Ds41MhcGatesArgs size");

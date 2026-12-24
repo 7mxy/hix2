@@ -1008,6 +1008,56 @@ pub fn runTestDeepSeekEngramMtp(
             }
         }
         try out.print("  [10/10] w5c mxfp8_m8/mxfp4_m8/wo_a_gemv PASS (e8={e:.2}, e4={e:.2}, ewoa={e:.2})\n", .{ e8, e4, ew });
+        if (mk.mxfp8_wo_a_gemm) |k_woa_gemm| {
+            const gm: u32 = 65;
+            const gog: u32 = 2;
+            const ggn: u32 = 32;
+            const ggk: u32 = 64;
+            const ga_h = try allocator.alloc(u16, gm * gog * ggk);
+            defer allocator.free(ga_h);
+            const ggot_h = try allocator.alloc(u16, gm * gog * ggn);
+            defer allocator.free(ggot_h);
+            for (ga_h, 0..) |*p, i| p.* = f32ToF16Bits(@as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 17)) - 8)) * 0.12);
+            const ga_s = try arena.allocUpload(device, std.mem.sliceAsBytes(ga_h), 256);
+            const gout_s = try arena.alloc(@as(usize, gm) * gog * ggn * 2, 256);
+            const woa_gm = abi.Hix2Ds41Mxfp8WoAArgs{
+                .a_va = ga_s.va,
+                .b_q_va = w8q_s.va,
+                .b_scale_va = w8s_s.va,
+                .c_va = gout_s.va,
+                .m_tokens = gm,
+                .o_groups = gog,
+                .group_n = ggn,
+                .group_k = ggk,
+                .q_stride = ggn * ggk,
+                .sc_stride = ggn * (ggk / 32),
+                .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+                .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
+            };
+            try submitAndSync(device, q, sig, k_woa_gemm, .{ (ggn + 63) / 64, (gm + 63) / 64, gog }, .{ 128, 1, 1 }, woa_gm);
+            try arena.copyOut(device, std.mem.sliceAsBytes(ggot_h), gout_s);
+            var ewg: f64 = 0.0;
+            for (0..gm) |mi| {
+                for (0..gog) |gi| {
+                    for (0..ggn) |ni| {
+                        var acc: f64 = 0.0;
+                        for (0..ggk) |ki| {
+                            const gidx = ki / 32;
+                            const sc_val: f64 = @floatCast(mxfp.ue8m0OcpToF32(w8_sc[(gi * ggn + ni) * (ggk / 32) + gidx]));
+                            const qb = w8_q[gi * ggn * ggk + ni * ggk + ki];
+                            acc += f16BitsToF64(ga_h[mi * (gog * ggk) + gi * ggk + ki]) * (@as(f64, mxfp.fp8E4m3ToF32(qb)) * sc_val);
+                        }
+                        const diff = @abs(f16BitsToF64(ggot_h[mi * (gog * ggn) + gi * ggn + ni]) - acc);
+                        ewg = @max(ewg, diff);
+                        if (!(diff <= @max(1e-2, @abs(acc) * 2e-3))) {
+                            try out.print("  [10b/10] FAIL wo_a_gemm e={e:.2} acc={e:.2}\n", .{ diff, acc });
+                            return error.ParityMismatch;
+                        }
+                    }
+                }
+            }
+            try out.print("  [10b/10] mxfp8_wo_a_gemm (M={d} G={d} N={d} K={d}) PASS (err={e:.2})\n", .{ gm, gog, ggn, ggk, ewg });
+        }
     }
 
     // 11. Multi-GPU Engram per-rank module ownership + concurrent dispatch parity (when --gpus lists >1 GPU)

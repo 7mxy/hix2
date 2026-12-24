@@ -73,21 +73,43 @@ kernel void hix2_ds41_engram_gate_add(
     threadgroup float s_red[8][4];
     if (tid == 0u) s_red[0][3] = 0.0f;
 
+    const bool vec4 = ((a.hidden & 3u) == 0u) &&
+        ((reinterpret_cast<uint64_t>(res16) & 7ull) == 0ull) &&
+        ((reinterpret_cast<uint64_t>(key_row) & 7ull) == 0ull) &&
+        ((reinterpret_cast<uint64_t>(val_row) & 7ull) == 0ull) &&
+        ((reinterpret_cast<uint64_t>(qkw) & 15ull) == 0ull);
+
     if (active) {
         float h_sq = 0.0f;
         float k_sq = 0.0f;
-        float dot = 0.0f;
-        for (uint32_t d = tid; d < a.hidden; d += 256u) {
-            const float hv = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
-            const float kv = hix2_h_bits2f(key_row[d]);
-            const float wv = qkw[d];
-            h_sq = fma(hv, hv, h_sq);
-            k_sq = fma(kv, kv, k_sq);
-            dot = fma(hv * kv, wv, dot);
+        float qk_dot = 0.0f;
+        if (vec4) {
+            const uint32_t h4 = a.hidden >> 2;
+            device const uint2* res16_v = reinterpret_cast<device const uint2*>(res16);
+            device const float4* res32_v = reinterpret_cast<device const float4*>(res32);
+            device const uint2* key_v = reinterpret_cast<device const uint2*>(key_row);
+            device const float4* qkw_v = reinterpret_cast<device const float4*>(qkw);
+            for (uint32_t d4 = tid; d4 < h4; d4 += 256u) {
+                const float4 hv = (a.res_is_f32 != 0u) ? res32_v[d4] : float4(as_type<half4>(res16_v[d4]));
+                const float4 kv = float4(as_type<half4>(key_v[d4]));
+                const float4 wv = qkw_v[d4];
+                h_sq += metal::dot(hv, hv);
+                k_sq += metal::dot(kv, kv);
+                qk_dot += metal::dot(hv * kv, wv);
+            }
+        } else {
+            for (uint32_t d = tid; d < a.hidden; d += 256u) {
+                const float hv = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
+                const float kv = hix2_h_bits2f(key_row[d]);
+                const float wv = qkw[d];
+                h_sq = fma(hv, hv, h_sq);
+                k_sq = fma(kv, kv, k_sq);
+                qk_dot = fma(hv * kv, wv, qk_dot);
+            }
         }
         const float sh = simd_sum(h_sq);
         const float sk = simd_sum(k_sq);
-        const float sd = simd_sum(dot);
+        const float sd = simd_sum(qk_dot);
         if (lane == 0u) {
             s_red[wave][0] = sh;
             s_red[wave][1] = sk;
@@ -113,12 +135,26 @@ kernel void hix2_ds41_engram_gate_add(
 
     const float gate = s_red[0][3];
     if (gate == 0.0f) return;
-    for (uint32_t d = tid; d < a.hidden; d += 256u) {
-        const float hv = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
-        const float vv = hix2_h_bits2f(val_row[d]);
-        const float outv = fma(gate, vv, hv);
-        if (a.res_is_f32 != 0u) res32[d] = outv;
-        else res16[d] = hix2_f2h_bits(outv);
+    if (vec4) {
+        const uint32_t h4 = a.hidden >> 2;
+        device uint2* res16_v = reinterpret_cast<device uint2*>(res16);
+        device float4* res32_v = reinterpret_cast<device float4*>(res32);
+        device const uint2* val_v = reinterpret_cast<device const uint2*>(val_row);
+        for (uint32_t d4 = tid; d4 < h4; d4 += 256u) {
+            const float4 hv = (a.res_is_f32 != 0u) ? res32_v[d4] : float4(as_type<half4>(res16_v[d4]));
+            const float4 vv = float4(as_type<half4>(val_v[d4]));
+            const float4 outv = fma(float4(gate), vv, hv);
+            if (a.res_is_f32 != 0u) res32_v[d4] = outv;
+            else res16_v[d4] = as_type<uint2>(half4(outv));
+        }
+    } else {
+        for (uint32_t d = tid; d < a.hidden; d += 256u) {
+            const float hv = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
+            const float vv = hix2_h_bits2f(val_row[d]);
+            const float outv = fma(gate, vv, hv);
+            if (a.res_is_f32 != 0u) res32[d] = outv;
+            else res16[d] = hix2_f2h_bits(outv);
+        }
     }
 }
 

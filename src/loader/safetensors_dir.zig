@@ -143,6 +143,49 @@ pub const SafetensorsDir = struct {
         return self.key_to_shard.count() + if (self.mtp_file) |m| m.tensors.len else 0;
     }
 
+    /// If `rel_filename` exists inside `self.dir_path`, append it as a shard and override
+    /// `key_to_shard` mappings for every tensor it defines (e.g. `model-qad-engram-norm-delta.safetensors`).
+    pub fn applyOverlayIfExists(self: *SafetensorsDir, rel_filename: []const u8) !bool {
+        const full_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.dir_path, rel_filename });
+        defer self.allocator.free(full_path);
+
+        _ = std.Io.Dir.cwd().statFile(std.Io.Threaded.global_single_threaded.io(), full_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        var sf = try st.SafetensorsFile.openHeaderOnly(self.allocator, full_path);
+        defer sf.deinit();
+
+        const s_idx = self.shard_names.items.len;
+        const s_dup = try self.allocator.dupe(u8, rel_filename);
+        var s_owned = true;
+        errdefer if (s_owned) self.allocator.free(s_dup);
+        try self.shard_names.append(self.allocator, s_dup);
+        s_owned = false;
+        errdefer {
+            if (self.shard_names.items.len > s_idx) {
+                self.allocator.free(self.shard_names.pop().?);
+            }
+        }
+        try self.shard_files.append(self.allocator, null);
+        errdefer {
+            if (self.shard_files.items.len > s_idx) {
+                _ = self.shard_files.pop();
+            }
+        }
+
+        for (sf.tensors) |tm| {
+            if (self.key_to_shard.getPtr(tm.name)) |existing_ptr| {
+                existing_ptr.* = s_idx;
+            } else {
+                const k_dup = try self.allocator.dupe(u8, tm.name);
+                errdefer self.allocator.free(k_dup);
+                try self.key_to_shard.put(k_dup, s_idx);
+            }
+        }
+        return true;
+    }
+
     pub fn shardCount(self: *const SafetensorsDir) usize {
         return self.shard_names.items.len;
     }

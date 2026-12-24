@@ -163,6 +163,7 @@ pub fn classifyLayerMatrixKind(
         .mxfp4 => .mxfp4_ue8m0_32,
         .mxfp8 => .mxfp8_ue8m0_32,
         .mxfp4_mxfp8 => if (is_routed_moe) .mxfp4_ue8m0_32 else .mxfp8_ue8m0_32,
+        .trellismx => if (is_routed_moe) .unquantized else .mxfp8_ue8m0_32,
         else => .unquantized,
     };
 }

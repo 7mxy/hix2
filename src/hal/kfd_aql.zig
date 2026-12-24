@@ -384,13 +384,24 @@ fn drainVmInitSdma(drm_fd: i32) void {
     _ = linux.nanosleep(&req, null);
 }
 
+fn mapKfdErrno(e: linux.E) ?hal.Error {
+    return switch (e) {
+        .SUCCESS => null,
+        .NOMEM => error.OutOfMemory,
+        else => error.IoctlFailed,
+    };
+}
+
 fn kfdIoctl(fd: i32, req: u32, arg: anytype) hal.Error!void {
     while (true) {
         const rc = linux.ioctl(fd, req, @intFromPtr(arg));
-        switch (linux.errno(rc)) {
-            .SUCCESS => return,
+        const e = linux.errno(rc);
+        switch (e) {
             .INTR, .AGAIN => continue,
-            else => return error.IoctlFailed,
+            else => {
+                if (mapKfdErrno(e)) |err| return err;
+                return;
+            },
         }
     }
 }
@@ -1660,7 +1671,7 @@ pub const KfdAql = struct {
             .flags = flags_in,
         };
         kfdIoctl(self.kfd_fd, IOC_ALLOC_MEMORY_OF_GPU, &args) catch |err| {
-            if (allow_small_bar_fallback and err == error.IoctlFailed) {
+            if (allow_small_bar_fallback and (err == error.IoctlFailed or err == error.OutOfMemory)) {
                 do_mmap = false;
                 args = KfdAllocMemoryOfGpuArgs{
                     .va_addr = va,
@@ -4155,4 +4166,10 @@ test "setCuMaskWithIoctl and realtime priority fallback ladder encode Linux KFD 
     var m_nomem = MockIoctl{ .fail_prio_above = 0, .fail_prio_errno = .NOMEM };
     try std.testing.expectError(error.IoctlFailed, createComputeQueueWithPriorityFallback(&m_nomem, MockIoctl.ioctlFn, &cq, KFD_QUEUE_PRIORITY_REALTIME));
     try std.testing.expectEqual(@as(usize, 1), m_nomem.calls);
+}
+
+test "mapKfdErrno preserves ENOMEM as OutOfMemory" {
+    try std.testing.expectEqual(@as(?hal.Error, null), mapKfdErrno(.SUCCESS));
+    try std.testing.expectEqual(@as(?hal.Error, error.OutOfMemory), mapKfdErrno(.NOMEM));
+    try std.testing.expectEqual(@as(?hal.Error, error.IoctlFailed), mapKfdErrno(.INVAL));
 }

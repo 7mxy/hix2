@@ -450,6 +450,42 @@ pub fn selectAllReduceStrategy(
 }
 
 // ---------------------------------------------------------------------------
+// Init-time all-reduce autotune selection (pure; measurement lives in `p2p_tp.zig`)
+// ---------------------------------------------------------------------------
+
+/// Median wall time of one synchronous all-reduce for a prefill-sized and a decode-sized payload.
+pub const AutotuneSample = struct {
+    prefill_ns: u64,
+    decode_ns: u64,
+};
+
+/// A candidate must beat the default (index 0) prefill time by at least this margin to be chosen,
+/// so measurement noise can never flip a working default.
+pub const AUTOTUNE_MIN_GAIN_PCT: u64 = 10;
+/// A candidate's decode-sized all-reduce may be at most this much slower than the fastest candidate
+/// (plus `AUTOTUNE_DECODE_SLACK_ABS_NS`) so a prefill win cannot silently regress decode latency.
+pub const AUTOTUNE_DECODE_SLACK_PCT: u64 = 15;
+pub const AUTOTUNE_DECODE_SLACK_ABS_NS: u64 = 5_000;
+
+/// Returns the index of the chosen candidate. `samples[0]` is the incumbent default.
+pub fn pickAutotuneCandidate(samples: []const AutotuneSample) usize {
+    if (samples.len <= 1) return 0;
+    var best_decode: u64 = std.math.maxInt(u64);
+    for (samples) |sm| best_decode = @min(best_decode, sm.decode_ns);
+    const decode_limit: u64 = best_decode + best_decode * AUTOTUNE_DECODE_SLACK_PCT / 100 + AUTOTUNE_DECODE_SLACK_ABS_NS;
+
+    var best: usize = 0;
+    for (samples[1..], 1..) |sm, i| {
+        if (sm.decode_ns > decode_limit) continue;
+        if (sm.prefill_ns < samples[best].prefill_ns) best = i;
+    }
+    if (best == 0) return 0;
+    // Hysteresis vs the incumbent: require a clear win.
+    if (samples[best].prefill_ns * 100 > samples[0].prefill_ns * (100 - AUTOTUNE_MIN_GAIN_PCT)) return 0;
+    return best;
+}
+
+// ---------------------------------------------------------------------------
 // Host unit tests
 // ---------------------------------------------------------------------------
 
@@ -585,4 +621,43 @@ test "strategy selection honors host mailbox, coded u4 slot bounds, and coded=of
     const p_mb_f16 = selectAllReduceStrategy(.f16, 65536, 4, 262144, false, true, false, .auto, .auto, true, &w);
     try std.testing.expectEqual(ArKernelKind.coded_u4, p_mb_f16.kernel);
     try std.testing.expectEqual(@as(u32, 1), p_mb_f16.flags);
+}
+
+test "autotune keeps the default unless a candidate is clearly faster" {
+    const t = std.testing;
+    // Default is best, candidate is only 5% faster -> keep default (hysteresis).
+    try t.expectEqual(@as(usize, 0), pickAutotuneCandidate(&.{
+        .{ .prefill_ns = 1_000_000, .decode_ns = 30_000 },
+        .{ .prefill_ns = 950_000, .decode_ns = 30_000 },
+    }));
+    // Candidate 4x faster at prefill with equal decode -> picked.
+    try t.expectEqual(@as(usize, 1), pickAutotuneCandidate(&.{
+        .{ .prefill_ns = 45_000_000, .decode_ns = 30_000 },
+        .{ .prefill_ns = 11_000_000, .decode_ns = 31_000 },
+    }));
+    // Single candidate / empty.
+    try t.expectEqual(@as(usize, 0), pickAutotuneCandidate(&.{.{ .prefill_ns = 1, .decode_ns = 1 }}));
+    try t.expectEqual(@as(usize, 0), pickAutotuneCandidate(&.{}));
+}
+
+test "autotune rejects candidates that regress decode-sized latency" {
+    const t = std.testing;
+    // Candidate 1 is 10x faster at prefill but 3x slower at decode -> rejected, fall to candidate 2.
+    try t.expectEqual(@as(usize, 2), pickAutotuneCandidate(&.{
+        .{ .prefill_ns = 40_000_000, .decode_ns = 30_000 },
+        .{ .prefill_ns = 4_000_000, .decode_ns = 90_000 },
+        .{ .prefill_ns = 12_000_000, .decode_ns = 32_000 },
+    }));
+    // All fast candidates regress decode -> keep default.
+    try t.expectEqual(@as(usize, 0), pickAutotuneCandidate(&.{
+        .{ .prefill_ns = 40_000_000, .decode_ns = 30_000 },
+        .{ .prefill_ns = 4_000_000, .decode_ns = 90_000 },
+    }));
+    // Picks the fastest eligible among several.
+    try t.expectEqual(@as(usize, 3), pickAutotuneCandidate(&.{
+        .{ .prefill_ns = 40_000_000, .decode_ns = 30_000 },
+        .{ .prefill_ns = 20_000_000, .decode_ns = 30_000 },
+        .{ .prefill_ns = 15_000_000, .decode_ns = 33_000 },
+        .{ .prefill_ns = 9_000_000, .decode_ns = 34_000 },
+    }));
 }

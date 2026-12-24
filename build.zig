@@ -1201,8 +1201,10 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_mistral5_gdp_norm_gate_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_commit_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_commit_i8", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_mistral5_dsa_idx_scores_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_mistral5_dsa_idx_scores_i8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        // idx_scores: b128-vectorized LDS tiles keep 8 Q rows in flight (~66 VGPRs). The CTA is LDS-limited to
+        // 2 CTAs/CU (16 waves/CU = 8 waves/SIMD), so any budget <= 128 VGPRs costs no occupancy.
+        .{ .name = "hix2_mistral5_dsa_idx_scores_f16", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_idx_scores_i8", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_idx_topk_select", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_decode_splitk_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_decode_splitk_i8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },

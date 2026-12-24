@@ -265,12 +265,12 @@ pub fn runBenchMistral5Kernels(
         const mark = arena.mark();
         defer arena.reset(mark);
 
-        const max_ctx: u32 = 131072;
+        const max_ctx: u32 = 262144;
         const max_m: u32 = 512;
         const ik_d = try arena.alloc(max_ctx * M5Tp4.idx_hd * 2, 256);
         const iq_d = try arena.alloc(max_m * M5Tp4.idx_nh * M5Tp4.idx_hd * 2, 256);
         const iw_d = try arena.alloc(max_m * M5Tp4.idx_nh * 2, 256);
-        const sc_d = try arena.alloc(@as(usize, 64) * max_ctx * 4, 256);
+        const sc_d = try arena.alloc(@as(usize, 128) * max_ctx * 4, 256);
         const tk_d = try arena.alloc(max_m * M5Tp4.dsa_topk * 4, 256);
 
         // Fill deterministic non-zero data so topk radix passes do real work
@@ -292,46 +292,47 @@ pub fn runBenchMistral5Kernels(
         }
 
         const idx_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(M5Tp4.idx_nh * M5Tp4.idx_hd)));
-        for ([_]u32{ 65536, 131072 }) |ctx| {
-            const bm: u32 = 32;
-            const sc_a = abi.Hix2Mistral5DsaIdxScoresArgs{
-                .q_idx_va = iq_d.va,
-                .w_proj_va = iw_d.va,
-                .k_idx_cache_va = ik_d.va,
-                .scores_out_va = sc_d.va,
-                .q_start_ptr_va = 0,
-                .m_tokens = bm,
-                .n_heads = M5Tp4.idx_nh,
-                .head_dim = M5Tp4.idx_hd,
-                .scores_stride = ctx,
-                .scale = idx_scale,
-                .q_start_imm = ctx - bm,
-            };
-            const st_sc = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
-                .kern = k.dsa_idx_scores,
-                .grid = .{ (ctx + 63) / 64, (bm + 31) / 32, 1 },
-                .block = .{ 256, 1, 1 },
-                .args_bytes = std.mem.asBytes(&sc_a),
-            }});
-            var eb: [64]u8 = undefined;
-            try printLine(out, try std.fmt.bufPrint(&eb, "dsa_idx_scores bm={d} ctx={d}", .{ bm, ctx }), st_sc, try std.fmt.bufPrint(eb[32..], "(x16/512tok={d:.2}ms)", .{st_sc.avg_us * 16.0 / 1000.0}));
+        for ([_]u32{ 65536, 131072, 262144 }) |ctx| {
+            for ([_]u32{ 32, 64, 128 }) |bm| {
+                const sc_a = abi.Hix2Mistral5DsaIdxScoresArgs{
+                    .q_idx_va = iq_d.va,
+                    .w_proj_va = iw_d.va,
+                    .k_idx_cache_va = ik_d.va,
+                    .scores_out_va = sc_d.va,
+                    .q_start_ptr_va = 0,
+                    .m_tokens = bm,
+                    .n_heads = M5Tp4.idx_nh,
+                    .head_dim = M5Tp4.idx_hd,
+                    .scores_stride = ctx,
+                    .scale = idx_scale,
+                    .q_start_imm = ctx - bm,
+                };
+                const st_sc = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                    .kern = k.dsa_idx_scores,
+                    .grid = .{ (ctx + 63) / 64, (bm + 31) / 32, 1 },
+                    .block = .{ 256, 1, 1 },
+                    .args_bytes = std.mem.asBytes(&sc_a),
+                }});
+                var eb: [64]u8 = undefined;
+                try printLine(out, try std.fmt.bufPrint(&eb, "dsa_idx_scores bm={d} ctx={d}", .{ bm, ctx }), st_sc, try std.fmt.bufPrint(eb[32..], "(x{d}/512tok={d:.2}ms)", .{ 512 / bm, st_sc.avg_us * @as(f64, @floatFromInt(512 / bm)) / 1000.0 }));
 
-            const tk_a = abi.Hix2Mistral5DsaIdxTopkArgs{
-                .scores_va = sc_d.va,
-                .topk_ids_va = tk_d.va,
-                .q_start_ptr_va = 0,
-                .m_tokens = bm,
-                .scores_stride = ctx,
-                .topk = M5Tp4.dsa_topk,
-                .q_start_imm = ctx - bm,
-            };
-            const st_tk = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
-                .kern = k.dsa_idx_topk,
-                .grid = .{ bm, 1, 1 },
-                .block = .{ 256, 1, 1 },
-                .args_bytes = std.mem.asBytes(&tk_a),
-            }});
-            try printLine(out, try std.fmt.bufPrint(&eb, "dsa_idx_topk   bm={d} ctx={d}", .{ bm, ctx }), st_tk, try std.fmt.bufPrint(eb[32..], "(x16/512tok={d:.2}ms)", .{st_tk.avg_us * 16.0 / 1000.0}));
+                const tk_a = abi.Hix2Mistral5DsaIdxTopkArgs{
+                    .scores_va = sc_d.va,
+                    .topk_ids_va = tk_d.va,
+                    .q_start_ptr_va = 0,
+                    .m_tokens = bm,
+                    .scores_stride = ctx,
+                    .topk = M5Tp4.dsa_topk,
+                    .q_start_imm = ctx - bm,
+                };
+                const st_tk = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                    .kern = k.dsa_idx_topk,
+                    .grid = .{ bm, 1, 1 },
+                    .block = .{ 256, 1, 1 },
+                    .args_bytes = std.mem.asBytes(&tk_a),
+                }});
+                try printLine(out, try std.fmt.bufPrint(&eb, "dsa_idx_topk   bm={d} ctx={d}", .{ bm, ctx }), st_tk, try std.fmt.bufPrint(eb[32..], "(x{d}/512tok={d:.2}ms)", .{ 512 / bm, st_tk.avg_us * @as(f64, @floatFromInt(512 / bm)) / 1000.0 }));
+            }
         }
     }
 

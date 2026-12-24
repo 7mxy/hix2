@@ -128,6 +128,37 @@ Quiet-window `2×2` ABBA (`A1, B1, B2, A2`) comparing `origin/main` baseline `A`
   - `TP=2 fp16` auto `dsa_kvstream`: **`332,928`-token KV pool** (previously infeasible at `262K`), `math512 = 64.13 tok/s`, `256K = 1,541.6 pf / 49.41 dec` (`99.57%` hit, needle PASS).
 - **Pixtral Vision + VCN 3.0 DMA-BUF (`PR #186`, `7e155a6`):** `mistral5_vit_oracle_hd128` (`cos=1.000000`), `mistral5_vision_vcn_dmabuf` (`cos=1.000000`, `vcn_dec=0.890 ms`), live `TP=4` images up to `1540×1540` (`3,025` merged tokens). *(Note: adding the `3.11 GiB` Rank-0 Vision weights + scratch exceeds `TP=2` `30 GiB` V620 VRAM on the `3.90 bpw` pack, so `3.90 bpw + Vision` requires `TP=4`.)*
 
+### `TP=4` Prefill on a non-switched PCIe host (**screening-only** for 128-token decode/concurrency rows): all-reduce autotune + DSA indexer (`BlivionIaG/Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw` `model.hix2pack`, `3.9 bpw`, vision enabled)
+
+**Host:** `4× Radeon PRO V620` (`gfx1030`) on `4` separate EPYC 7532 root complexes (Gen4 x16, `32 GiB` BARs, no PCIe switch, no KFD GPU↔GPU links, IOMMU in translated `DMA_LAZY` mode). This is a different topology from the reference host behind the `PR #190` tables above, so absolute numbers are **not** comparable across the two. Same host/GPUs for `base` and `head`; fresh server per run; `env -u HIX2_MTP_PROF`; loopback; `--max-seq-len 262144 --max-active-seqs 4`, `kv_cache=fp16`, MTP `k=3`, chunk `2048`; `kfd_evicted_ms_delta = 0` and `zero_rocm_maps = true` in every run.
+
+ABBA (`base, head, head, base`), `base = 6d7f87f` (upstream `main`), `head = e65f83f`, cold prompts (`cached_tokens = 0`), `128`-token greedy generation (**screening-only** — this run omits sustained long-context `c=1` decode and uses `128`-token decode after cold prefill; see the partial switched-host `par1-cs25` verification table below):
+
+| Workload | Metric | `base` runs | `head` runs | Verdict |
+|---|---|---:|---:|---|
+| Cold `1K` | Prefill tok/s | `378.4` / `378.9` | `1,861.7` / `1,861.3` | IMPROVED (screening-only) |
+| Cold `16K` | Prefill tok/s | `527.5` / `528.9` | `3,254.0` / `3,253.4` | IMPROVED (screening-only) |
+| Cold `32K` | Prefill tok/s | `522.6` / `523.8` | `3,197.9` / `3,183.7` | IMPROVED (screening-only) |
+| Cold `128K` (needle PASS) | Prefill tok/s | `507.1` / `507.0` | `2,802.1` / `2,799.9` | IMPROVED (screening-only) |
+| Cold `256K` (needle PASS) | Prefill tok/s | `483.8` / `485.8` | `2,329.3` / `2,330.1` | IMPROVED (screening-only) |
+| `math512` / `code512` (`c=1`, MTP) | Decode tok/s | `103.8, 103.8` / `89.7, 89.7` | `108.3, 108.2` / `93.4, 93.1` | IMPROVED (screening-only) |
+| `c4_4k` | Agg decode tok/s / worst ITL | `26.9, 26.9` / `1,508, 1,509 ms` | `99.6, 100.3` / `270, 227 ms` | IMPROVED (screening-only) |
+| `mixed_1dec4k_1cold16k` | Cold PF tok/s / `during_pf` ITL p95 | `302, 302` / `1,492, 1,494 ms` | `2,185, 2,188` / `219, 219 ms` | IMPROVED (screening-only) |
+
+- **Cause:** On `base` (`6d7f87f`), `selectAllReduceStrategy()` enables `legacy_ti8` for symmetric BAR FP16 reductions with `>= 32K` elements when `getP2pUseTi8()` is true (default) and `piecewise_mode != .on`, and otherwise selects `coded_u4` for `>= 16K`-element FP16 reductions at `W>2` (e.g., when shards are asymmetric, `piecewise_mode == .on`, `HIX2_P2P_NO_TI8=1`, or `16K <= chunk_elems < 32K`). On this non-switched host (asymmetric shards; `#220` profile recorded `32,294` `hix2_p2p_allreduce_coded_u4_f16` calls), a `12 MiB` `coded_u4` reduce takes `43 ms` vs `8.2 ms` (BAR exact, `pipe_exact`) vs `4.0 ms` (host-mailbox exact); that `43 ms` attribution applies to the `coded_u4` path, not symmetric default-TI8 BAR reductions. `TpGroup` now optionally autotunes `(transport, coded)` at init (Mistral 5 opts in; `HIX2_TP_AUTOTUNE=0` disables; skipped when any of `HIX2_P2P`, `HIX2_P2P_CODED`, `HIX2_TP_PRIO_QUEUE` is set, or when `HIX2_P2P_HIER=1`).
+- **Indexer:** `DSA_IDX_BATCH 32 → 128`, `dsa_idx_scores` b128-vectorized LDS tiles with `4 rows × 2 keys` per lane. Bit-exact (`10/10` `[HASH]` fingerprints identical to the original kernel). `idx_scores` bm=32 ctx `131K`: `~614 → ~393 µs`; `idx_topk` per `32` rows: `~274 → ~77 µs` (3 runs each).
+- **Determinism caveat:** for prompts `>= 16K` greedy text is not run-to-run reproducible even on `base` (near-tie flips in the sparse indexer path); `1K`, `math512`, `code512` text hashes are identical across all four runs. See the PR for the noise-relative comparison.
+- VRAM: KV pool `1,048,576 → 1,040,960` tokens (`-0.7%`, larger indexer scratch).
+
+### Partial Switched-Host Verification (`par1-cs25`, single-run, non-ABBA; `Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw/model.hix2pack`)
+
+Quiet-window single-run **partial** serving check on `par1-cs25` (`kfd_evicted_ms_delta = 0.0`, `zero_rocm_maps = true`). **Not a full Stage B `BENCHMARKING.md` qualification:** sustained `16K`/`64K` `c=1` decode, mixed prefill/decode ITL guard, and an ABBA repeat pair were not run in this check, and post-prefill decode after needle verification uses short completions (`ct = 152–192`).
+
+| Config | `[P2P-AUTOTUNE]` Selection | Sustained Decode (`c=1` / `c=4`) | Cold Long-Context Prefill / Decode (needle, `ct = 152–192`) |
+|---|---|---|---|
+| `TP=2 --kv-cache int8` (`131K`) | `p2p_bar/coded_auto` (`1.97 ms` / `23.6 µs`) | `DEC_math512 = 54.51 tok/s` (`p95 = 46.11 ms`) | `COLD_64K = 1,114.83 tok/s` (`dec = 47.47`, **PASS**) |
+| `TP=4` (`262K`, `0xcf,0xd2,0xd5,0xd8`) | `p2p_bar/coded_auto` (`0.72 ms` / `28.3 µs`, `2.17×` vs `p2p_bar/exact`, `15.1×` vs `host_mailbox/exact`) | `DEC_math512 = 105.98 tok/s` (`p50 = 0.04 ms`, `p95 = 21.06 ms`, `p99 = 21.41 ms`), `DEC_code512 = 92.10 tok/s` (`p50 = 17.89 ms`, `p95 = 19.32 ms`, `p99 = 20.93 ms`), `C4_4K agg_e2e = 102.63 tok/s` (`per_req_dec = 37.87 tok/s`, `itl_p50 = 22.14 ms`, `itl_p95 = 104.12 ms`, `itl_max = 181.51 ms`) | `64K = 4,923.47` (`dec = 93.19`, **PASS**), `128K = 4,427.12` (`dec = 97.33`, **PASS**), `200K = 3,810.28` (`dec = 90.35`, **PASS**), `256K = 3,476.39` (`dec = 92.90`, **PASS**) |
+
 ---
 
 ## 2. Qwen4-35B-A3B (`HI2 v5 4bpw` & `HI2 v6.0`)

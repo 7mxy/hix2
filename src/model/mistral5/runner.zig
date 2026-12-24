@@ -30,7 +30,9 @@ const q_sys: hal.DispatchOpts = .{ .barrier = true, .acquire = .system, .release
 const MAX_DSA_SPLITS: u32 = 64;
 const MAX_LOGIT_ROWS: u32 = 16;
 const MAX_DECODE_M: u32 = 16;
-const DSA_IDX_BATCH: u32 = 32;
+/// Query rows per indexer launch. `dsa_idx_topk` runs one block per row, so 32 rows left 40 of 72 CUs idle and made the
+/// O(L) selection the dominant long-context prefill cost; 128 rows cost 128*max_seq_len*4 B of scores scratch.
+pub const DSA_IDX_BATCH: u32 = 128;
 pub const MAX_BATCHED_MOE_WAVES: usize = 8;
 
 pub const VisionEmbedInject = struct {
@@ -1002,7 +1004,13 @@ pub const Runner = struct {
 
         if (tp_world > 1) {
             const tp_bytes = @max(@as(usize, 4 * 1024 * 1024), @as(usize, max_m) * mc.hidden_size * 4);
-            res.tp_group = try tp_group_mod.TpGroup.init(allocator, io, device, hsaco_dir, topo, mem_kind, dev_indices, tp_bytes);
+            // Opt in to init-time all-reduce autotune: prefill-chunk-sized and MTP-verify-sized payloads.
+            res.tp_group = try tp_group_mod.TpGroup.initWithOpts(allocator, io, device, hsaco_dir, topo, mem_kind, dev_indices, tp_bytes, .{
+                .autotune = .{
+                    .prefill_elems = @as(usize, max_m) * mc.hidden_size,
+                    .decode_elems = @as(usize, 4) * mc.hidden_size,
+                },
+            });
         }
         try res.graphs.ensureTotalCapacity(allocator, MAX_CACHED_GRAPHS_MAIN + MAX_CACHED_GRAPHS_MTP);
         return res;

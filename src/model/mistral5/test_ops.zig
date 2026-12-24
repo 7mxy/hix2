@@ -1207,6 +1207,90 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
     }
 }
 
+fn fnv1a64(h0: u64, bytes: []const u8) u64 {
+    var h = h0;
+    for (bytes) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    return h;
+}
+
+/// Bit-level fingerprint of `dsa_idx_scores{,_i8}` over the causally valid region for several shapes
+/// (odd row counts, multiple 32-row groups, ragged key tails, H=2/4). The fingerprints are printed so a
+/// kernel rewrite that must preserve the exact FP32 accumulation order can be compared bit-for-bit
+/// against the previous kernel (`[HASH] ...` lines must match exactly), in addition to the CPU f64
+/// tolerance checks above.
+fn testDsaIdxScoresFingerprint(c: Ctx, out: anytype) !void {
+    const idx_hd: u32 = 128;
+    const Case = struct { m: u32, ctx: u32, nh: u32 };
+    const cases = [_]Case{
+        .{ .m = 37, .ctx = 4200, .nh = 4 },
+        .{ .m = 64, .ctx = 8200, .nh = 4 },
+        .{ .m = 5, .ctx = 2100, .nh = 4 },
+        .{ .m = 33, .ctx = 1000, .nh = 2 },
+        .{ .m = 32, .ctx = 70000, .nh = 4 },
+    };
+    for (cases, 0..) |cs, ci| {
+        for ([_]bool{ false, true }) |i8_mode| {
+            const mark = c.arena.mark();
+            defer c.arena.reset(mark);
+            const kc = try c.allocator.alloc(u16, @as(usize, cs.ctx) * idx_hd);
+            defer c.allocator.free(kc);
+            const iq = try c.allocator.alloc(u16, @as(usize, cs.m) * cs.nh * idx_hd);
+            defer c.allocator.free(iq);
+            const iw = try c.allocator.alloc(u16, @as(usize, cs.m) * cs.nh);
+            defer c.allocator.free(iw);
+            const seed: u32 = @intCast(700 + ci * 10);
+            util.common.fillDetF16(kc, seed + 1, 0.04);
+            util.common.fillDetF16(iq, seed + 2, 0.05);
+            util.common.fillDetF16(iw, seed + 3, 0.8);
+            const kc_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(kc), 128);
+            const iq_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(iq), 128);
+            const iw_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(iw), 128);
+            const sc_d = try c.arena.alloc(@as(usize, cs.m) * cs.ctx * 4, 128);
+            const q_start: u32 = cs.ctx - cs.m;
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cs.nh * idx_hd)));
+            if (!i8_mode) {
+                try launch(c, c.k.dsa_idx_scores, .{ (cs.ctx + 63) / 64, (cs.m + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaIdxScoresArgs{
+                    .q_idx_va = iq_d.va, .w_proj_va = iw_d.va, .k_idx_cache_va = kc_d.va, .scores_out_va = sc_d.va,
+                    .q_start_ptr_va = 0, .m_tokens = cs.m, .n_heads = cs.nh, .head_dim = idx_hd,
+                    .scores_stride = cs.ctx, .scale = scale, .q_start_imm = q_start,
+                });
+            } else {
+                const blks: u32 = (cs.ctx + types.KV_BLOCK_SIZE - 1) / types.KV_BLOCK_SIZE;
+                const bt_h = try c.allocator.alloc(u32, blks);
+                defer c.allocator.free(bt_h);
+                for (0..blks) |bi| bt_h[bi] = @intCast((bi * 73 + 5) % blks);
+                const bt_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(bt_h), 128);
+                const ikc_i8 = try c.arena.alloc(@as(usize, blks) * types.kvPoolBlockBytes(.int8_per32, idx_hd), 256);
+                try launch(c, c.k.dsa_kv_commit_i8, .{ cs.ctx, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaKvCommitArgs{
+                    .k_in_va = kc_d.va, .v_in_va = kc_d.va, .idx_k_in_va = kc_d.va,
+                    .k_cache_va = ikc_i8.va, .v_cache_va = ikc_i8.va, .idx_k_cache_va = ikc_i8.va,
+                    .pos_ptr_va = 0, .block_table_va = bt_d.va, .ring_kv_va = 0, .res_va = 0, .m_tokens = cs.ctx, .head_dim = idx_hd, .idx_dim = idx_hd,
+                    .max_seq_len = cs.ctx, .kv_mode = abi.HIX2_M5_KV_MODE_INT8_PER32, .pos_imm = 0,
+                });
+                try launch(c, c.k.dsa_idx_scores_i8, .{ (cs.ctx + 63) / 64, (cs.m + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Mistral5DsaIdxScoresArgs{
+                    .q_idx_va = iq_d.va, .w_proj_va = iw_d.va, .k_idx_cache_va = ikc_i8.va, .scores_out_va = sc_d.va,
+                    .q_start_ptr_va = 0, .block_table_va = bt_d.va, .m_tokens = cs.m, .n_heads = cs.nh, .head_dim = idx_hd,
+                    .scores_stride = cs.ctx, .scale = scale, .q_start_imm = q_start, .kv_mode = abi.HIX2_M5_KV_MODE_INT8_PER32,
+                });
+            }
+            const sc = try c.allocator.alloc(f32, @as(usize, cs.m) * cs.ctx);
+            defer c.allocator.free(sc);
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(sc), sc_d);
+            var h: u64 = 0xcbf29ce484222325;
+            for (0..cs.m) |mi| {
+                const valid: usize = q_start + mi + 1;
+                h = fnv1a64(h, std.mem.sliceAsBytes(sc[mi * cs.ctx ..][0..valid]));
+            }
+            try out.print("[HASH] mistral5_dsa_idx_scores{s} m={d} ctx={d} nh={d} fnv=0x{x:0>16}\n", .{
+                if (i8_mode) "_i8" else "", cs.m, cs.ctx, cs.nh, h,
+            });
+        }
+    }
+}
+
 fn testRouterAndMxfp4Moe(c: Ctx, out: anytype) !void {
     const M: u32 = 2;
     const E: u32 = 512;
@@ -4317,6 +4401,7 @@ pub fn runTestMistral5(
     try testWideResidualAndNorms(ctx, out);
     try testGdpConvAndStep(ctx, out);
     try testDsaSparseIdxAndMqa(ctx, out);
+    try testDsaIdxScoresFingerprint(ctx, out);
     try testRouterAndMxfp4Moe(ctx, out);
     try testRelu2FwhtAndCid18Gemm(ctx, out);
     try testDecodeKernelsWave1b(ctx, out);

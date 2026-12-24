@@ -51,6 +51,7 @@ pub const Names = struct {
     pub const p2p_piecewise: [:0]const u8 = "HIX2_P2P_PIECEWISE";
     pub const p2p_coded: [:0]const u8 = "HIX2_P2P_CODED";
     pub const tp_prio_queue: [:0]const u8 = "HIX2_TP_PRIO_QUEUE";
+    pub const tp_autotune: [:0]const u8 = "HIX2_TP_AUTOTUNE";
 
     // Checkpoint & speculative weight loaders (`src/loader/hix2pack.zig`, `src/loader/dflash2_weights.zig`)
     pub const drop_page_cache: [:0]const u8 = "HIX2_DROP_PAGE_CACHE";
@@ -139,6 +140,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.p2p_piecewise, .subsystem = .sched, .values = "auto|on|1|off|0", .default_value = "auto", .description = "Piecewise pipelined two-shot TP collective mode" },
     .{ .name = Names.p2p_coded, .subsystem = .sched, .values = "auto|off|u4", .default_value = "auto", .description = "Lossless coded (u4) TP collective transport selection" },
     .{ .name = Names.tp_prio_queue, .subsystem = .sched, .values = "0|1|auto", .default_value = "auto", .description = "High-priority TP collective AQL queue dispatch & non-capturing queue handoff (1=enable, 0=normal priority)" },
+    .{ .name = Names.tp_autotune, .subsystem = .sched, .values = "0|1|auto", .default_value = "auto (on for models that opt in)", .description = "Init-time TP all-reduce autotune (transport BAR vs host mailbox, coded u4 vs exact) measured at prefill- and decode-sized payloads; only runs when HIX2_P2P, HIX2_P2P_CODED and HIX2_TP_PRIO_QUEUE are all auto and HIX2_P2P_HIER != 1. 0 disables." },
     .{ .name = Names.drop_page_cache, .subsystem = .loader, .values = "0|1", .default_value = "auto", .description = "Override .hix2pack POSIX_FADV_DONTNEED page-cache eviction" },
     .{ .name = Names.dflash2_fp16, .subsystem = .loader, .values = "1|true|0|false", .default_value = "0 (w8a16)", .description = "Load DFlash2 drafter weights in FP16 instead of W8A16" },
     .{ .name = Names.pack_mmap, .subsystem = .model_qwen4, .values = "0|1", .default_value = "auto (!drop_page_cache)", .description = "Force enable (1) or disable (0) zero-copy mmap for Qwen4 pack" },
@@ -395,6 +397,13 @@ pub fn parseTpPrioQueueMode(s: []const u8) ?bool {
     if (std.ascii.eqlIgnoreCase(s, "off") or !parseBoolZeroFalse(s)) return false;
     if (std.ascii.eqlIgnoreCase(s, "auto")) return null;
     return null;
+}
+
+pub fn getTpAutotuneEnabled() bool {
+    const s = getSlice(Names.tp_autotune) orelse return true;
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return true;
+    if (std.ascii.eqlIgnoreCase(s, "off") or !parseBoolZeroFalse(s)) return false;
+    return true;
 }
 
 pub fn getTpPrioQueueMode() ?bool {

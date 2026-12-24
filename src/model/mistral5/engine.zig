@@ -234,7 +234,7 @@ pub fn estimateScratchBytes(
         4096;
     const dsa_raw: u64 =
         m * (dsa_qh * hd * 2 + hd * 2 + hd * 2 + mc.dsa_n_heads * mc.dsa_head_dim * 2 + mc.dsa_head_dim * 2 + mc.dsa_n_heads * 2) +
-        32 * @as(u64, max_seq_len) * 4 +
+        @as(u64, runner_mod.DSA_IDX_BATCH) * @as(u64, max_seq_len) * 4 +
         m * mc.dsa_topk * 4 +
         dsa_dec_m * dsa_qh * 64 * hd * 4 +
         dsa_dec_m * dsa_qh * 64 * 4 +

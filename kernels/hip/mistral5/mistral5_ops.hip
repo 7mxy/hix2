@@ -1229,9 +1229,12 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
     if (k0 > q_abs_max) return;
 
     // Tiled prefill & decode path: BM=32 x BN=64, D=128 (64 uint32_t words), H<=8.
-    // sK[64][65] (16.25 KiB) + sQ[32][65] (8.125 KiB) + sW[32][8] (1 KiB) + sBlk[4] (16 B) < 32 KiB -> 2 CTAs/CU.
-    __shared__ alignas(16) uint32_t sK[64][65];
-    __shared__ alignas(16) uint32_t sQ[32][65];
+    // Row-major [row][word] tiles with a 68-word (272 B, 16 B-aligned) pitch so the inner loop can use
+    // ds_read_b128 (K: one row per lane, bank-conflict-free per 8-lane phase; Q: wave-uniform broadcast)
+    // instead of one scalar LDS load per dot2 pair.
+    // sK[64][68] (17 KiB) + sQ[32][68] (8.5 KiB) + sW[32][8] (1 KiB) + sBlk[4] (16 B) < 32 KiB -> 2 CTAs/CU.
+    __shared__ alignas(16) uint32_t sK[64][68];
+    __shared__ alignas(16) uint32_t sQ[32][68];
     __shared__ float sW[32][8];
     __shared__ uint32_t sBlk[4];
 
@@ -1356,7 +1359,7 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
     __syncthreads();
 
     if (!INT8_KV) {
-        // Load 64 keys x 128 fp16s (1024 uint4s) into sK[kw][kb]
+        // Load 64 keys x 128 fp16s (1024 uint4s) into sK[kb][word] (b128 stores)
         for (uint32_t idx = tid; idx < 64u * 16u; idx += 256u) {
             const uint32_t kb = idx >> 4;
             const uint32_t c = idx & 15u;
@@ -1366,14 +1369,10 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
                 const uint64_t phys_pos = static_cast<uint64_t>(sBlk[kb >> 4]) * 16ull + (kb & 15u);
                 kv = reinterpret_cast<G_CPTR(uint4)>(k_cache + phys_pos * 128u)[c];
             }
-            const uint32_t kw = c * 4u;
-            sK[kw + 0u][kb] = kv.x;
-            sK[kw + 1u][kb] = kv.y;
-            sK[kw + 2u][kb] = kv.z;
-            sK[kw + 3u][kb] = kv.w;
+            *reinterpret_cast<uint4*>(&sK[kb][c * 4u]) = kv;
         }
     } else {
-        // Load 64 keys x 128 int8s (512 uint4s) + f16 scales and dequantize into sK[kw][kb]
+        // Load 64 keys x 128 int8s (512 uint4s) + f16 scales and dequantize into sK[kb][word] (b128 stores)
         for (uint32_t idx = tid; idx < 64u * 8u; idx += 256u) {
             const uint32_t kb = idx >> 3;
             const uint32_t c = idx & 7u;
@@ -1391,15 +1390,8 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
                 m5_i8x4_to_h2_u32(w4.z, sc_h, h4, h5);
                 m5_i8x4_to_h2_u32(w4.w, sc_h, h6, h7);
             }
-            const uint32_t kw = c * 8u;
-            sK[kw + 0u][kb] = h0;
-            sK[kw + 1u][kb] = h1;
-            sK[kw + 2u][kb] = h2;
-            sK[kw + 3u][kb] = h3;
-            sK[kw + 4u][kb] = h4;
-            sK[kw + 5u][kb] = h5;
-            sK[kw + 6u][kb] = h6;
-            sK[kw + 7u][kb] = h7;
+            *reinterpret_cast<uint4*>(&sK[kb][c * 8u]) = make_uint4(h0, h1, h2, h3);
+            *reinterpret_cast<uint4*>(&sK[kb][c * 8u + 4u]) = make_uint4(h4, h5, h6, h7);
         }
     }
     for (uint32_t idx = tid; idx < m_rem * H; idx += 256u) {
@@ -1408,16 +1400,23 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
         sW[mi][hi] = hix2_h_bits2f(w_proj[static_cast<uint64_t>(t0 + mi) * H + hi]) * args.scale;
     }
 
-    // 8 waves mapped as 4 (M: 8 rows/wave) x 2 (N: 32 cols/wave)
-    const uint32_t wm = wave >> 1;
-    const uint32_t wn = wave & 1u;
-    const uint32_t m_base = wm * 8u;
-    const uint32_t k_local = wn * 32u + lane;
-    const uint32_t kp_self = k0 + k_local;
+    // 8 waves, each owning 4 rows (R=4) x 2 keys per lane (C=2: keys `lane` and `lane+32` of the 64-key tile).
+    // Per 4-word chunk a thread issues 2 K + 4 Q ds_read_b128 for 32 dot2 (vs 1 + 8 for 8 rows x 1 key), cutting
+    // LDS instructions per dot2 by 1.5x. Out-of-range keys are zero-filled in sK, so their dot is 0 and the
+    // final store masks them exactly as before.
+    const uint32_t m_base = wave * 4u;
+    const uint32_t kl0 = lane;
+    const uint32_t kl1 = lane + 32u;
+    const uint32_t kp0 = k0 + kl0;
+    const uint32_t kp1 = k0 + kl1;
 
-    float total[8];
+    float total0[4];
+    float total1[4];
     #pragma unroll
-    for (uint32_t mi = 0u; mi < 8u; ++mi) total[mi] = 0.0f;
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        total0[r] = 0.0f;
+        total1[r] = 0.0f;
+    }
 
     #pragma unroll 1
     for (uint32_t h = 0u; h < H; ++h) {
@@ -1430,46 +1429,60 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
                 qv = reinterpret_cast<G_CPTR(uint4)>(
                     q_idx + (static_cast<uint64_t>(t0 + mi) * H + h) * 128u)[c];
             }
-            const uint32_t kw = c * 4u;
-            sQ[mi][kw + 0u] = qv.x;
-            sQ[mi][kw + 1u] = qv.y;
-            sQ[mi][kw + 2u] = qv.z;
-            sQ[mi][kw + 3u] = qv.w;
+            *reinterpret_cast<uint4*>(&sQ[mi][c * 4u]) = qv;
         }
         __syncthreads();
 
-        float dot[8];
+        float dot0[4];
+        float dot1[4];
         #pragma unroll
-        for (uint32_t mi = 0u; mi < 8u; ++mi) dot[mi] = 0.0f;
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            dot0[r] = 0.0f;
+            dot1[r] = 0.0f;
+        }
 
-        if (m_base < m_rem && kp_self < args.scores_stride && kp_self <= q_abs_max) {
+        const bool k0_live = (kp0 < args.scores_stride) && (kp0 <= q_abs_max);
+        const bool k1_live = (kp1 < args.scores_stride) && (kp1 <= q_abs_max);
+        if (m_base < m_rem && (k0_live || k1_live)) {
+            // Per (row, key, head) the dot2 chain stays strictly ascending in the word index.
             #pragma unroll 1
-            for (uint32_t kw = 0u; kw < 64u; ++kw) {
-                const uint32_t k0_w = sK[kw][k_local];
+            for (uint32_t c4 = 0u; c4 < 16u; ++c4) {
+                const uint4 ka = *reinterpret_cast<const uint4*>(&sK[kl0][c4 * 4u]);
+                const uint4 kb = *reinterpret_cast<const uint4*>(&sK[kl1][c4 * 4u]);
                 #pragma unroll
-                for (uint32_t mi = 0u; mi < 8u; ++mi) {
-                    dot[mi] = hix2_dot2_u32(sQ[m_base + mi][kw], k0_w, dot[mi]);
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint4 qw4 = *reinterpret_cast<const uint4*>(&sQ[m_base + r][c4 * 4u]);
+                    float a = dot0[r];
+                    a = hix2_dot2_u32(qw4.x, ka.x, a);
+                    a = hix2_dot2_u32(qw4.y, ka.y, a);
+                    a = hix2_dot2_u32(qw4.z, ka.z, a);
+                    a = hix2_dot2_u32(qw4.w, ka.w, a);
+                    dot0[r] = a;
+                    float b = dot1[r];
+                    b = hix2_dot2_u32(qw4.x, kb.x, b);
+                    b = hix2_dot2_u32(qw4.y, kb.y, b);
+                    b = hix2_dot2_u32(qw4.z, kb.z, b);
+                    b = hix2_dot2_u32(qw4.w, kb.w, b);
+                    dot1[r] = b;
                 }
             }
             #pragma unroll
-            for (uint32_t mi = 0u; mi < 8u; ++mi) {
-                if (dot[mi] > 0.0f) {
-                    total[mi] += dot[mi] * sW[m_base + mi][h];
-                }
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                if (dot0[r] > 0.0f) total0[r] += dot0[r] * sW[m_base + r][h];
+                if (dot1[r] > 0.0f) total1[r] += dot1[r] * sW[m_base + r][h];
             }
         }
         __syncthreads();
     }
 
-    if (kp_self < args.scores_stride) {
-        #pragma unroll
-        for (uint32_t mi = 0u; mi < 8u; ++mi) {
-            const uint32_t m_off = m_base + mi;
-            if (m_off < m_rem) {
-                const uint32_t q_abs = q_start + t0 + m_off;
-                sc_out[static_cast<uint64_t>(t0 + m_off) * args.scores_stride + kp_self] =
-                    (kp_self <= q_abs) ? total[mi] : -1.0e30f;
-            }
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint32_t m_off = m_base + r;
+        if (m_off < m_rem) {
+            const uint32_t q_abs = q_start + t0 + m_off;
+            G_PTR(float) row = sc_out + static_cast<uint64_t>(t0 + m_off) * args.scores_stride;
+            if (kp0 < args.scores_stride) row[kp0] = (kp0 <= q_abs) ? total0[r] : -1.0e30f;
+            if (kp1 < args.scores_stride) row[kp1] = (kp1 <= q_abs) ? total1[r] : -1.0e30f;
         }
     }
 }

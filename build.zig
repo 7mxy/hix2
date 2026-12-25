@@ -2385,6 +2385,12 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_grammar_mask_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/kv_o1_emit.hip", "kv_o1_kir", isa_audit_step, &.{
+        .{ .name = "hix2_kvo1_salience_score_f32", .max_vgprs = "80", .max_sgprs = "88", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_kvo1_fw_delta_update_f16", .max_vgprs = "80", .max_sgprs = "88", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_kvo1_fw_query_fuse_f16", .max_vgprs = "80", .max_sgprs = "88", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+    });
+
     // Bootstrap small-BAR GPU blit copy module (embedded in hix2 binary)
     return buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/blit_copy.hip", "blit_copy", isa_audit_step, &.{
         .{ .name = "hix2_blit_copy", .max_vgprs = "32" },
@@ -2417,6 +2423,7 @@ fn buildMetalModule(
         "abi/common/hix2_common_abi.h",
         "abi/common/hix2_quant_abi.h",
         "abi/common/hix2_hi2_v7_abi.h",
+        "abi/common/hix2_kv_o1_abi.h",
         "abi/common/hix2_spec_abi.h",
         "abi/lfm3/hix2_lfm3_abi.h",
         "abi/deepseek41/hix2_deepseek41_abi.h",
@@ -2458,6 +2465,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/common/dense_gemm.metal", .stem = "dense_gemm" },
         .{ .src = "kernels/metal/common/lean_attn_metal.metal", .stem = "lean_attn_metal" },
         .{ .src = "kernels/metal/common/grammar_mask_metal.metal", .stem = "grammar_mask_metal" },
+        .{ .src = "kernels/metal/common/kv_o1_metal.metal", .stem = "kv_o1_metal" },
         .{ .src = "kernels/metal/lfm3/lfm3_block.metal", .stem = "lfm3_block" },
         .{ .src = "kernels/metal/lfm3/lfm3_vision.metal", .stem = "lfm3_vision" },
         .{ .src = "kernels/metal/lfm3/lfm3_audio.metal", .stem = "lfm3_audio" },
@@ -3100,6 +3108,75 @@ pub fn build(b: *std.Build) void {
     const test_spotlight_step = b.step("test-spotlight", "Run Spotlight unit tests on host");
     test_spotlight_step.dependOn(&b.addRunArtifact(spotlight_tests).step);
 
+    const kv_o1_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kv_o1_entry.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+            },
+        }),
+    });
+    kv_o1_tests.root_module.addAnonymousImport("blit_copy_rdna1_hsaco", .{ .root_source_file = empty_blit });
+    kv_o1_tests.root_module.addAnonymousImport("blit_copy_rdna2_hsaco", .{ .root_source_file = empty_blit });
+    kv_o1_tests.root_module.addAnonymousImport("blit_copy_rdna3_hsaco", .{ .root_source_file = empty_blit });
+    if (build_metal) {
+        const objc_flags = [_][]const u8{ "-fobjc-arc", "-O2", "-Wall", "-Wextra" };
+        kv_o1_tests.root_module.addIncludePath(b.path("src"));
+        kv_o1_tests.root_module.addCSourceFiles(.{ .files = &.{ "src/hal/metal_bridge.m", "src/hal/metal_media.m" }, .flags = &objc_flags });
+        kv_o1_tests.root_module.linkFramework("Foundation", .{});
+        kv_o1_tests.root_module.linkFramework("Metal", .{});
+        kv_o1_tests.root_module.linkFramework("IOKit", .{});
+        kv_o1_tests.root_module.linkFramework("VideoToolbox", .{});
+        kv_o1_tests.root_module.linkFramework("CoreMedia", .{});
+        kv_o1_tests.root_module.linkFramework("CoreVideo", .{});
+        kv_o1_tests.root_module.linkFramework("ImageIO", .{});
+        kv_o1_tests.root_module.linkFramework("CoreGraphics", .{});
+        kv_o1_tests.root_module.linkFramework("IOSurface", .{});
+    }
+    kv_o1_tests.use_llvm = true;
+    const kv_o1_test_step = b.step("kv-o1-test", "Run KirKvO1 host unit tests");
+    kv_o1_test_step.dependOn(&b.addRunArtifact(kv_o1_tests).step);
+
+    const kv_o1_smoke_mod = b.createModule(.{
+        .root_source_file = b.path("src/kv_o1_entry.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "abi", .module = abi_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    kv_o1_smoke_mod.addAnonymousImport("blit_copy_rdna1_hsaco", .{ .root_source_file = blit_rdna1 orelse empty_blit });
+    kv_o1_smoke_mod.addAnonymousImport("blit_copy_rdna2_hsaco", .{ .root_source_file = blit_rdna2 orelse empty_blit });
+    kv_o1_smoke_mod.addAnonymousImport("blit_copy_rdna3_hsaco", .{ .root_source_file = blit_rdna3 orelse empty_blit });
+    if (build_metal) {
+        const objc_flags = [_][]const u8{ "-fobjc-arc", "-O2", "-Wall", "-Wextra" };
+        kv_o1_smoke_mod.addIncludePath(b.path("src"));
+        kv_o1_smoke_mod.addCSourceFiles(.{ .files = &.{ "src/hal/metal_bridge.m", "src/hal/metal_media.m" }, .flags = &objc_flags });
+        kv_o1_smoke_mod.linkFramework("Foundation", .{});
+        kv_o1_smoke_mod.linkFramework("Metal", .{});
+        kv_o1_smoke_mod.linkFramework("IOKit", .{});
+        kv_o1_smoke_mod.linkFramework("VideoToolbox", .{});
+        kv_o1_smoke_mod.linkFramework("CoreMedia", .{});
+        kv_o1_smoke_mod.linkFramework("CoreVideo", .{});
+        kv_o1_smoke_mod.linkFramework("ImageIO", .{});
+        kv_o1_smoke_mod.linkFramework("CoreGraphics", .{});
+        kv_o1_smoke_mod.linkFramework("IOSurface", .{});
+    }
+    const kv_o1_smoke_exe = b.addExecutable(.{
+        .name = "kv-o1-smoke",
+        .root_module = kv_o1_smoke_mod,
+    });
+    kv_o1_smoke_exe.use_llvm = true;
+    const kv_o1_smoke_inst = b.addInstallArtifact(kv_o1_smoke_exe, .{});
+    const kv_o1_smoke_step = b.step("kv-o1-smoke", "Build standalone KirKvO1 GPU parity smoke binary");
+    kv_o1_smoke_step.dependOn(&kv_o1_smoke_inst.step);
+
     const modernbert_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/modernbert_test.zig"),
@@ -3176,4 +3253,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(kir_persistent_host_test).step);
     test_step.dependOn(&b.addRunArtifact(spotlight_tests).step);
     test_step.dependOn(&b.addRunArtifact(modernbert_tests).step);
+    test_step.dependOn(&b.addRunArtifact(kv_o1_tests).step);
 }

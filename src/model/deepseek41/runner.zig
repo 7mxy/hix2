@@ -1272,6 +1272,7 @@ pub const Runner = struct {
     next_mega_slot: usize = 0,
     total_megakernel_steps: u64 = 0,
     mega_profile_va: u64 = 0,
+    mega_rank_profile_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
 
     pub fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         return if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mc.intermediate_size;
@@ -8185,7 +8186,12 @@ pub const Runner = struct {
         } else {
             st.p2p_state_va = 0;
         }
-        st.profile_va = if (rk.rank == 0) self.mega_profile_va else 0;
+        st.profile_va = if (rk.rank < self.mega_rank_profile_vas.len and self.mega_rank_profile_vas[rk.rank] != 0)
+            self.mega_rank_profile_vas[rk.rank]
+        else if (rk.rank == 0)
+            self.mega_profile_va
+        else
+            0;
         st.embed_va = rk.w.embed_va;
         st.final_norm_va = rk.w.norm_va;
         st.head_va = rk.w.head_va;

@@ -16,6 +16,8 @@
 #include "hix2_common.h"
 #include "hix2_fwht.h"
 #include "hix2_hi2_v6.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_reduce.h"
 #include "hix2_mega_sample.h"
 #include "hix2_mega_sync.h"
 #include "hix2_p2p_common.h"
@@ -100,6 +102,12 @@ union MegaSmem {
         uint8_t m_cid[kWaves][16];  // 128 B (16-tile metadata prefetch)
         uint32_t grp_n;
         uint32_t grp_max_cnt;
+        uint32_t v6_active_jobs;
+        uint32_t v6_sub_iters;
+        uint32_t v6_wpr;
+        uint32_t v6_m_inner_lim;
+        uint32_t v6_job_step;
+        uint32_t v6_n_iters;
         uint32_t grp_eid[HIX2_DS41_MEGA_MAX_M * 8u];
         uint32_t grp_cnt[HIX2_DS41_MEGA_MAX_M * 8u];
         uint32_t grp_xr_lo[HIX2_DS41_MEGA_MAX_M * 8u];
@@ -218,28 +226,13 @@ __device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
 // Pure streaming NT store (slc only, no glc flag so it is never confused with a release flag).
 // All peer writes are explicitly drained by `s_waitcnt_vscnt null, 0` in `hix2_mega_p2p_sync_fused`.
 __device__ __forceinline__ void store_nt_u4(G_PTR(uint4) p, uint4 v) {
-#if defined(HIX2_RDNA2)
-    typedef uint32_t hix2_u32x4 __attribute__((ext_vector_type(4)));
-    hix2_u32x4 vv = { v.x, v.y, v.z, v.w };
-    asm volatile("global_store_dwordx4 %0, %1, off slc" :: "v"(p), "v"(vv) : "memory");
-#elif defined(HIX2_RDNA3)
-    typedef uint32_t hix2_u32x4 __attribute__((ext_vector_type(4)));
-    hix2_u32x4 vv = { v.x, v.y, v.z, v.w };
-    asm volatile("global_store_b128 %0, %1, off slc" :: "v"(p), "v"(vv) : "memory");
-#else
-    *p = v;
-#endif
+    hix2_kir::store_nt_u4(
+        reinterpret_cast<G_PTR(hix2_kir::kir_u32x4_vec)>(p),
+        hix2_kir::kir_u32x4_vec{ v.x, v.y, v.z, v.w });
 }
 
 __device__ __forceinline__ void store_nt_u16_scalar(G_PTR(uint16_t) p, uint16_t v) {
-    const uint32_t vv = static_cast<uint32_t>(v);
-#if defined(HIX2_RDNA2)
-    asm volatile("global_store_short %0, %1, off slc" :: "v"(p), "v"(vv) : "memory");
-#elif defined(HIX2_RDNA3)
-    asm volatile("global_store_b16 %0, %1, off slc" :: "v"(p), "v"(vv) : "memory");
-#else
-    *p = v;
-#endif
+    hix2_kir::store_nt_u16(p, v);
 }
 
 __device__ __forceinline__ float rope_freq(
@@ -279,9 +272,7 @@ __device__ __forceinline__ void prof_mark(uint64_t prof_va, uint32_t bucket, uin
 __device__ __forceinline__ uint64_t resolve_timeout_ticks(G_CPTR(Hix2Ds41MegaState) st) {
     if (st->p2p_wait_ticks != 0ull) return st->p2p_wait_ticks;
     if (st->p2p_state_va == 0ull) return HIX2_DS41_MEGA_TIMEOUT_MS * 100000ull;
-    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va);
-    const uint64_t tpm = (ps->ticks_per_ms != 0ull) ? ps->ticks_per_ms : 100000ull;
-    return static_cast<uint64_t>(HIX2_DS41_MEGA_TIMEOUT_MS) * tpm;
+    return hix2_p2p_mega_wait_ticks(reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va));
 }
 
 __device__ __forceinline__ G_CPTR(Hix2Ds41MegaLayerDesc) layer_ptr(G_CPTR(Hix2Ds41MegaState) st, uint32_t li) {
@@ -291,25 +282,11 @@ __device__ __forceinline__ G_CPTR(Hix2Ds41MegaLayerDesc) layer_ptr(G_CPTR(Hix2Ds
 }
 
 __device__ __forceinline__ float block_sum_256_safe(float v, uint32_t wave, uint32_t lane, float* s_red) {
-    v = hix2_wave_sum_f32(v);
-    if (lane == 0u) s_red[wave] = v;
-    __syncthreads();
-    float sum = 0.0f;
-    #pragma unroll
-    for (uint32_t w = 0u; w < kWaves; ++w) sum += s_red[w];
-    __syncthreads();
-    return sum;
+    return hix2_kir::block_sum_f32<kThreads>(v, wave * kWaveSize + lane, s_red);
 }
 
 __device__ __forceinline__ float reduce_max_256(float v, uint32_t wave, uint32_t lane, float* s_red) {
-    v = hix2_wave_max_f32(v);
-    if (lane == 0u) s_red[wave] = v;
-    __syncthreads();
-    float mx = s_red[0];
-    #pragma unroll
-    for (uint32_t w = 1u; w < kWaves; ++w) mx = fmaxf(mx, s_red[w]);
-    __syncthreads();
-    return mx;
+    return hix2_kir::block_max_f32<kThreads>(v, wave * kWaveSize + lane, s_red);
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,6 +981,28 @@ __device__ __forceinline__ uint32_t ds41_p2p_hier_topo_cfg(G_CPTR(Hix2Ds41MegaSt
     return (st->state_flags & HIX2_DS41_ST_HIER_GROUP_MASK) >> (HIX2_DS41_ST_HIER_GROUP_SHIFT - 4u);
 }
 
+__device__ __forceinline__ void ds41_p2p_flat_push_u4(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t seq,
+    uint32_t u4_idx,
+    uint4 pk) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va);
+    const uint32_t world = ps->world;
+    if (world <= 1u) return;
+    const uint32_t rank = ps->rank;
+    const uint64_t dst_off4 = (static_cast<uint64_t>(seq & 1u) * world + rank) * (ps->max_bytes >> 4);
+    if ((ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u) {
+        G_PTR(uint4) self_st4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[rank]) + dst_off4;
+        store_nt_u4(&self_st4[u4_idx], pk);
+    } else {
+        for (uint32_t k = 1u; k < world; ++k) {
+            const uint32_t j = ds41_p2p_push_peer_idx(rank, world, k);
+            G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
+            store_nt_u4(&peer4[u4_idx], pk);
+        }
+    }
+}
+
 __device__ __forceinline__ uint32_t p2p_pick_ar_mode(
     G_CPTR(Hix2Ds41MegaState) st,
     uint32_t m_tokens) {
@@ -1014,15 +1013,18 @@ __device__ __forceinline__ uint32_t p2p_pick_ar_mode(
     const uint32_t h = st->hidden_size;
     const uint32_t n_elems = m_tokens * h;
     const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
-    const bool aligned8 = ((h & 7u) == 0u) && ((st->delta_va & 15ull) == 0ull);
+    const bool aligned8 = ((h & 7u) == 0u) && (((st->routed_out_va | st->shared_out_va | st->delta_va) & 15ull) == 0ull);
     const uint32_t topo_cfg = ds41_p2p_hier_topo_cfg(st);
-    if (!host_mb && aligned8 && topo_cfg != 0u && world >= 4u && (world & 1u) == 0u && n_elems >= 16384u) {
+    // Use 1-hop flat P2P AR (1 barrier/AR vs 3) for small decode/verify payloads (m=1..8).
+    if (!host_mb && aligned8 && topo_cfg != 0u && world >= 4u && (world & 1u) == 0u && n_elems >= 65536u) {
         const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, ps->rank, topo_cfg);
-        if (topo.group_size >= 2u && (n_elems % (topo.group_size * 8u)) == 0u) {
+        if (topo.group_size >= 2u &&
+            (topo.group_size & (topo.group_size - 1u)) == 0u &&
+            (n_elems % (topo.group_size * 8u)) == 0u) {
             const uint32_t chunk_elems = n_elems / topo.group_size;
             const uint64_t half_slot = (ps->max_bytes >> 1) & ~15ull;
             if (static_cast<uint64_t>(chunk_elems) * 4ull <= half_slot) {
-                return 2u; // exact-FP32 3-hop hierarchical P2P AR
+                return 2u; // exact-FP32 3-hop hierarchical P2P AR (Hop1 fused into producer)
             }
         }
     }
@@ -1142,10 +1144,15 @@ __device__ __forceinline__ void v6_eval_tile_m(
     float (&acc_out)[TileM],
     MegaSmem<MaxM>& smem) {
     constexpr uint32_t kExtraM = (MaxM > TileM) ? (MaxM - TileM) : 0u;
+    constexpr bool kRegAccEx = (kExtraM > 0u && kExtraM <= 2u);
     const uint32_t m_cnt_lo = (m_cnt_all < TileM) ? m_cnt_all : TileM;
     #pragma unroll
     for (uint32_t tm = 0u; tm < TileM; ++tm) acc_out[tm] = 0.0f;
-    if constexpr (kExtraM > 0u) {
+    float acc_ex[kRegAccEx ? kExtraM : 1u];
+    if constexpr (kRegAccEx) {
+        #pragma unroll
+        for (uint32_t ex = 0u; ex < kExtraM; ++ex) acc_ex[ex] = 0.0f;
+    } else if constexpr (kExtraM > 0u) {
         if (m_cnt_all > TileM) {
             #pragma unroll 1
             for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
@@ -1164,8 +1171,8 @@ __device__ __forceinline__ void v6_eval_tile_m(
     const bool has_bs = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u) && (desc->k_cols >= desc->blk_k);
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
 
-    // Single-loop 16-tile LDS metadata batch; re-read cold descriptor fields inside
-    // rare branches (slot==0, has_bs) so verify_* keeps sgpr<=92 and 0v/0s on ROCm 7.14.
+    // Single-loop 16-tile LDS metadata batch; re-read cold blk_* fields inside
+    // the rare has_bs branch so verify_* keeps sgpr<=96 and 0v/0s on ROCm 7.14.
     uint32_t slot = 0u;
     for (uint32_t kt = k_off; kt < n_kt; kt += k_step) {
         if (!is_soa && slot == 0u) {
@@ -1213,7 +1220,24 @@ __device__ __forceinline__ void v6_eval_tile_m(
                 acc_out[tm] = has_bs ? fmaf(static_cast<float>(d), bs, acc_out[tm]) : (acc_out[tm] + static_cast<float>(d));
             }
         }
-        if constexpr (kExtraM > 0u) {
+        if constexpr (kRegAccEx) {
+            if (m_cnt_all > TileM) {
+                #pragma unroll
+                for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
+                    if (TileM + ex < m_cnt_all) {
+                        const uint32_t m_abs = m_base + TileM + ex;
+                        const uint32_t xr = is_grouped ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
+                        const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(
+                            x_base_u32 + static_cast<uint64_t>(xr) * x_stride_u32 + xk_off);
+                        int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
+                        d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                        acc_ex[ex] = has_bs
+                            ? fmaf(static_cast<float>(d), bs, acc_ex[ex])
+                            : (acc_ex[ex] + static_cast<float>(d));
+                    }
+                }
+            }
+        } else if constexpr (kExtraM > 0u) {
             if (m_cnt_all > TileM) {
                 #pragma unroll 1
                 for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
@@ -1229,6 +1253,16 @@ __device__ __forceinline__ void v6_eval_tile_m(
                             ? fmaf(static_cast<float>(d), bs, cur)
                             : (cur + static_cast<float>(d));
                     }
+                }
+            }
+        }
+    }
+    if constexpr (kRegAccEx) {
+        if (m_cnt_all > TileM) {
+            #pragma unroll
+            for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
+                if (TileM + ex < m_cnt_all) {
+                    smem.gemv.acc_hi[wave][ex][lane] = hix2_dpp_add_step<1>(acc_ex[ex]);
                 }
             }
         }
@@ -1303,25 +1337,29 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
     const MegaLoopState& lp,
     MegaSmem<MaxM>& smem) {
     constexpr uint32_t kTileM = (MaxM <= 4u) ? MaxM : 4u;
-    uint32_t active_jobs_v = 0u;
-    uint32_t sub_iters = 1u;
-    uint32_t wpr = 1u;
-    uint32_t is_lm_top1_u = 0u;
-    uint32_t m_inner_lim_u = 0u;
-
-    {
-        G_CPTR(Hix2Ds41MegaState) st = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
-        const uint32_t site = hix2_uniform_u32<false>(lp.v6_site);
-        const uint32_t li = hix2_uniform_u32<false>(lp.layer_idx);
+    const uint32_t site_s = hix2_uniform_u32<false>(lp.v6_site);
+    if (site_s == kSiteMoeW13 || site_s == kSiteSharedW13 || site_s == kSiteMoeW2) {
+        build_moe_unique_groups<MaxM>(
+            reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va)),
+            hix2_uniform_u32<false>(lp.m_tokens),
+            smem);
+    }
+    if (static_cast<uint32_t>(threadIdx.x) == 0u) {
+        uint32_t active_jobs_v = 0u;
+        uint32_t sub_iters = 1u;
+        G_CPTR(Hix2Ds41MegaState) st = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(lp.state_va);
+        const uint32_t site = lp.v6_site;
+        const uint32_t li = lp.layer_idx;
         G_CPTR(Hix2Ds41MegaLayerDesc) lay = (site == kSiteLmHead) ? nullptr : layer_ptr(st, li);
-        const uint32_t mc_w = hix2_uniform_u32<false>(lp.mega_ctas) * kWaves;
+        const uint32_t mc = lp.mega_ctas;
+        const uint32_t mc_w = mc * kWaves;
         const uint32_t h = st->hidden_size;
         const uint32_t og = st->o_groups_local;
         const uint32_t o_rank = st->o_lora_rank;
-        const uint32_t pos_start = hix2_uniform_u32<false>(lp.pos_start);
-        const uint32_t m_tokens = hix2_uniform_u32<false>(lp.m_tokens);
+        const uint32_t pos_start = lp.pos_start;
+        const uint32_t m_tokens = lp.m_tokens;
         uint32_t n_kt_hint = h >> 4;
-        m_inner_lim_u = m_tokens;
+        uint32_t m_inner_lim_u = m_tokens;
 
         if (site == kSiteQkv) {
             const uint32_t n_rt_q = (reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->wq_a_desc_va)->r_total + 15u) >> 4;
@@ -1337,7 +1375,7 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
             active_jobs_v = (st->head_dim + 15u) >> 4;
             sub_iters = ((lay->flags & HIX2_DS41_LAY_HAS_WGATE) != 0u && lay->comp_wgate_desc_va != 0ull) ? 2u : 1u;
         } else if (site == kSiteIdxWk) {
-            const uint32_t cn = hix2_uniform_u32<false>(lp.comp_new_rows);
+            const uint32_t cn = lp.comp_new_rows;
             active_jobs_v = (lay->idx_wk_desc_va != 0ull && cn > 0u) ? ((st->indexer_head_dim + 15u) >> 4) : 0u;
             n_kt_hint = st->head_dim >> 4;
             m_inner_lim_u = cn;
@@ -1357,7 +1395,6 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
             n_kt_hint = (og * o_rank) >> 4;
         } else if (site == kSiteMoeW13 || site == kSiteSharedW13) {
             // Flatten shared and routed w1/w3 into one concurrent job grid (fused SwiGLU in kPhMoeQuant).
-            build_moe_unique_groups<MaxM>(st, m_tokens, smem);
             const uint32_t n_uniq = smem.gemv.grp_n;
             const uint32_t n_rt_sh = ((lay->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u &&
                        lay->shared_w1_desc_va != 0ull && lay->shared_w3_desc_va != 0ull)
@@ -1365,10 +1402,10 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                 : 0u;
             const uint32_t n_rt_moe = (st->moe_inter_local + 15u) >> 4;
             active_jobs_v = 2u * n_rt_sh + 2u * n_uniq * n_rt_moe;
+            n_kt_hint = h >> 4;
             sub_iters = 1u;
             m_inner_lim_u = (n_rt_sh > 0u && m_tokens > smem.gemv.grp_max_cnt) ? m_tokens : smem.gemv.grp_max_cnt;
         } else if (site == kSiteMoeW2) {
-            build_moe_unique_groups<MaxM>(st, m_tokens, smem);
             const uint32_t n_uniq = smem.gemv.grp_n;
             const uint32_t n_rt_sh = ((lay->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u && lay->shared_w2_desc_va != 0ull)
                 ? ((h + 15u) >> 4)
@@ -1379,26 +1416,25 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
             m_inner_lim_u = (n_rt_sh > 0u && m_tokens > smem.gemv.grp_max_cnt) ? m_tokens : smem.gemv.grp_max_cnt;
         } else if (site == kSiteLmHead) {
             active_jobs_v = (st->head_vocab_local + 15u) >> 4;
-            is_lm_top1_u = 1u;
             m_inner_lim_u = 1u;
         }
-        wpr = pick_waves_per_rt(active_jobs_v, n_kt_hint, mc_w);
+        const uint32_t wpr_s = pick_waves_per_rt(active_jobs_v, n_kt_hint, mc_w);
+        const uint32_t rts_s = kWaves >> __builtin_ctz(wpr_s);
+        const uint32_t jstep_s = mc * rts_s;
+        smem.gemv.v6_active_jobs = active_jobs_v;
+        smem.gemv.v6_sub_iters = sub_iters;
+        smem.gemv.v6_wpr = wpr_s;
+        smem.gemv.v6_m_inner_lim = m_inner_lim_u;
+        smem.gemv.v6_job_step = jstep_s;
+        smem.gemv.v6_n_iters = (active_jobs_v + jstep_s - 1u) / jstep_s;
     }
+    __syncthreads();
 
-    const bool is_lm_top1 = (is_lm_top1_u != 0u);
-    const uint32_t cta_l = hix2_uniform_u32<false>(lp.cta);
-    const uint32_t mc_l = hix2_uniform_u32<false>(lp.mega_ctas);
     const uint32_t wave_l = static_cast<uint32_t>(threadIdx.x) >> 5;
     const uint32_t lane_l = static_cast<uint32_t>(threadIdx.x) & 31u;
     const uint32_t ri_l = lane_l >> 1;
-    const uint32_t rts_per_cta = kWaves / wpr;
-    const uint32_t rt_in_cta = wave_l / wpr;
-    const uint32_t sp = wave_l & (wpr - 1u);
-    const uint32_t job_start = cta_l * rts_per_cta + rt_in_cta;
-    const uint32_t job_step = mc_l * rts_per_cta;
-    const uint32_t n_iters = (active_jobs_v + job_step - 1u) / job_step;
+    const bool is_lm_top1 = (hix2_uniform_u32<false>(lp.v6_site) == kSiteLmHead);
     const uint32_t m_outer_lim = is_lm_top1 ? hix2_uniform_u32<false>(lp.lm_n_out) : 1u;
-    const uint32_t m_inner_lim = hix2_uniform_u32<false>(m_inner_lim_u);
 
     for (uint32_t m_outer = 0u; m_outer < m_outer_lim; m_outer += kTileM) {
     float lm_bv[kTileM];
@@ -1408,9 +1444,15 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
         for (uint32_t tm = 0u; tm < kTileM; ++tm) { lm_bv[tm] = -__builtin_huge_valf(); lm_bi[tm] = kSkipEid; }
     }
 
+    const uint32_t n_iters = hix2_uniform_u32<false>(smem.gemv.v6_n_iters);
     for (uint32_t it = 0u; it < n_iters; ++it) {
-        const uint32_t job = job_start + it * job_step;
-        const bool job_ok = (job < active_jobs_v);
+        const uint32_t wpr_it = hix2_uniform_u32<false>(smem.gemv.v6_wpr);
+        const uint32_t wpr_sh = static_cast<uint32_t>(__builtin_ctz(wpr_it));
+        const uint32_t rts_per_cta = kWaves >> wpr_sh;
+        const uint32_t job = (hix2_uniform_u32<false>(lp.cta) * rts_per_cta + (wave_l >> wpr_sh)) +
+                             it * hix2_uniform_u32<false>(smem.gemv.v6_job_step);
+        const bool job_ok = (job < hix2_uniform_u32<false>(smem.gemv.v6_active_jobs));
+        const uint32_t sub_iters = hix2_uniform_u32<false>(smem.gemv.v6_sub_iters);
 
         for (uint32_t sub = 0u; sub < sub_iters; ++sub) {
             G_CPTR(Hix2Hi2V6Desc) desc = nullptr;
@@ -1568,10 +1610,11 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                     ? ((m_cnt > m_outer) ? ((m_cnt - m_outer < kTileM) ? (m_cnt - m_outer) : kTileM) : 0u)
                     : m_cnt;
                 if (m_eval_cnt > 0u) {
+                    const uint32_t wpr_e = hix2_uniform_u32<false>(smem.gemv.v6_wpr);
                     v6_eval_tile_m<kTileM, MaxM>(
                         desc, rt_local, x_base_u32, x_stride_u32, is_lm_top1 ? m_outer : 0u, m_eval_cnt,
                         (tag_pack & (1u << 12)) != 0u, xr_lo, xr_hi,
-                        wave_l, lane_l, wpr, sp, acc, smem);
+                        wave_l, lane_l, wpr_e, wave_l & (wpr_e - 1u), acc, smem);
                 } else {
                     #pragma unroll
                     for (uint32_t tm = 0u; tm < kTileM; ++tm) acc[tm] = 0.0f;
@@ -1581,8 +1624,20 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                 for (uint32_t tm = 0u; tm < kTileM; ++tm) acc[tm] = 0.0f;
             }
 
+            const uint32_t wpr = hix2_uniform_u32<false>(smem.gemv.v6_wpr);
+            const uint32_t sp = wave_l & (wpr - 1u);
+            const uint32_t m_inner_lim = hix2_uniform_u32<false>(smem.gemv.v6_m_inner_lim);
             const uint32_t m_epi_lim = (!is_lm_top1 && m_inner_lim > kTileM) ? m_inner_lim : 1u;
             for (uint32_t m_inner = 0u; m_inner < m_epi_lim; m_inner += kTileM) {
+            // Skip m_inner >= 4 on routed-only CTAs (kSiteMoeW13/W2) instead of forcing
+            // cnt=1..2 expert waves through acc_hi reloads and extra wpr>1 barriers.
+            if (m_inner >= kTileM) {
+                if (wpr > 1u) {
+                    if (!__syncthreads_or(active_e && m_inner < m_cnt)) break;
+                } else if (!active_e || m_inner >= m_cnt) {
+                    break;
+                }
+            }
             const uint32_t m_base_eff = is_lm_top1 ? m_outer : m_inner;
             const uint32_t m_cnt_sub = (active_e && m_base_eff < m_cnt)
                 ? ((m_cnt - m_base_eff < kTileM) ? (m_cnt - m_base_eff) : kTileM)
@@ -1593,7 +1648,12 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                     #pragma unroll
                     for (uint32_t tm = 0u; tm < kTileM; ++tm) {
                         if (tm < kExtraM && tm < m_cnt_sub) {
-                            acc[tm] = hix2_dpp_add_step<1>(smem.gemv.acc_hi[wave_l][tm][lane_l]);
+                            if constexpr (kExtraM <= 2u) {
+                                // hix2_dpp_add_step<1> already applied once after kt loop in v6_eval_tile_m.
+                                acc[tm] = smem.gemv.acc_hi[wave_l][tm][lane_l];
+                            } else {
+                                acc[tm] = hix2_dpp_add_step<1>(smem.gemv.acc_hi[wave_l][tm][lane_l]);
+                            }
                         } else {
                             acc[tm] = 0.0f;
                         }
@@ -1683,6 +1743,17 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                                 const uint4 pk = make_uint4(w0, w1, w2, w3);
                                 const uint32_t u4_idx = (m_abs * h_e + row_e) >> 3;
                                 reinterpret_cast<G_PTR(uint4)>(st_e->delta_va)[u4_idx] = pk;
+                                if constexpr (IsTp) {
+                                    // Keep only 1-hop flat push (ar_mode==3, m=1..8) fused in kSiteWoB;
+                                    // large payloads (ar_mode==2, n_elems>=65536) use phase_ar_hier_hop1.
+                                    if (hix2_uniform_u32<false>(lp.p2p_ar1_active) == 3u) {
+                                        ds41_p2p_flat_push_u4(
+                                            st_e,
+                                            hix2_uniform_u32<false>(lp.p2p_seq_ar1),
+                                            u4_idx,
+                                            pk);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1789,13 +1860,14 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
 
     if (is_lm_top1) {
         const uint32_t lm_tid = static_cast<uint32_t>(threadIdx.x);
+        const uint32_t lm_sp = (lm_tid >> 5) & (hix2_uniform_u32<false>(smem.gemv.v6_wpr) - 1u);
         const uint32_t n_out = hix2_uniform_u32<false>(lp.lm_n_out);
         #pragma unroll
         for (uint32_t tm = 0u; tm < kTileM; ++tm) {
             const uint32_t oi = hix2_uniform_u32<false>(m_outer + tm);
             if (oi < n_out) {
-                const float lane_bv = (sp == 0u && (lm_tid & 1u) == 0u) ? lm_bv[tm] : -__builtin_huge_valf();
-                const uint32_t lane_bi = (sp == 0u && (lm_tid & 1u) == 0u) ? lm_bi[tm] : kSkipEid;
+                const float lane_bv = (lm_sp == 0u && (lm_tid & 1u) == 0u) ? lm_bv[tm] : -__builtin_huge_valf();
+                const uint32_t lane_bi = (lm_sp == 0u && (lm_tid & 1u) == 0u) ? lm_bi[tm] : kSkipEid;
                 hix2_block_argmax_256(lane_bv, lane_bi, lm_tid, smem.lm.s_val, smem.lm.s_idx);
                 if (lm_tid == 0u) {
                     G_CPTR(Hix2Ds41MegaState) st_lm = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
@@ -2586,8 +2658,8 @@ __device__ __forceinline__ void phase_mla_reduce_invrope_fwht(
 // Fused AR + mhc_combine, Vectorized float4 router + EP filter, MoE accum, LM head
 // ---------------------------------------------------------------------------
 
-// Exact-FP32 3-hop hierarchical 4+4 PLX P2P AR split into disjoint phase helpers so
-// Hop 1/2/3 pointers and topo masks are never kept live across hix2_mega_p2p_sync_mask_fused.
+// Exact-FP32 3-hop hierarchical 4+4 PLX P2P AR (n_elems >= 65536u prefill payloads).
+// Small decode/verify payloads (m=1..8) use fused 1-hop flat push (ar_mode==3/1).
 __device__ __forceinline__ uint32_t phase_ar_hier_hop1(
     G_CPTR(Hix2Ds41MegaState) st,
     uint32_t m_tokens,
@@ -2606,8 +2678,8 @@ __device__ __forceinline__ uint32_t phase_ar_hier_hop1(
     if (topo_cfg == 0u) return 0u;
     const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, topo_cfg);
     const uint32_t G = topo.group_size;
-    if (G < 2u) return 0u;
-    const uint32_t chunk_elems = (((tot_elems + G - 1u) / G) + 7u) & ~7u;
+    if (G < 2u || (G & (G - 1u)) != 0u) return 0u;
+    const uint32_t chunk_elems = tot_elems >> static_cast<uint32_t>(__builtin_ctz(G));
     const uint64_t max_bytes = ps->max_bytes;
     const uint32_t p1 = (seq_base + 1u) & 1u;
     const uint32_t gid = cta * kThreads + tid;

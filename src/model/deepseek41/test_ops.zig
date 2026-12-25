@@ -12361,6 +12361,51 @@ fn printMegaProfileBuckets(out: anytype, label: []const u8, prof: [32]u64, ticks
     try out.print("\n", .{});
 }
 
+fn printMegaRankSkew(out: anytype, label: []const u8, profs: []const [32]u64, ticks_per_ms: f64) !void {
+    if (profs.len <= 1) return;
+    const cols = [_]struct { idx: usize, name: []const u8 }{
+        .{ .idx = 3, .name = "qr_kv" },
+        .{ .idx = 9 + 0, .name = "qkv" },
+        .{ .idx = 9 + 1, .name = "wqb" },
+        .{ .idx = 4, .name = "comp_idx" },
+        .{ .idx = 5, .name = "mla" },
+        .{ .idx = 9 + 5, .name = "wo_a" },
+        .{ .idx = 9 + 6, .name = "wo_b" },
+        .{ .idx = 9 + 8, .name = "moe_w13" },
+        .{ .idx = 9 + 9, .name = "moe_w2" },
+        .{ .idx = 20, .name = "ar1_sync" },
+        .{ .idx = 21, .name = "ar2_sync" },
+    };
+    try out.print("    rank_skew {s} (min..max ms [rmin/rmax]):", .{label});
+    for (cols) |col| {
+        var lo: u64 = profs[0][col.idx];
+        var hi: u64 = profs[0][col.idx];
+        var lo_r: usize = 0;
+        var hi_r: usize = 0;
+        for (profs[1..], 1..) |pf, ri| {
+            const v = pf[col.idx];
+            if (v < lo) {
+                lo = v;
+                lo_r = ri;
+            }
+            if (v > hi) {
+                hi = v;
+                hi_r = ri;
+            }
+        }
+        if (hi > 0) {
+            try out.print(" {s}={d:.3}..{d:.3}[r{d}/r{d}]", .{
+                col.name,
+                @as(f64, @floatFromInt(lo)) / ticks_per_ms,
+                @as(f64, @floatFromInt(hi)) / ticks_per_ms,
+                lo_r,
+                hi_r,
+            });
+        }
+    }
+    try out.print("\n", .{});
+}
+
 fn runBenchDeepSeek41MegaCase(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -12658,14 +12703,19 @@ fn runBenchDeepSeek41MegaCase(
     defer allocator.free(dev_indices);
     for (0..world) |ri| dev_indices[ri] = @intCast(ri);
 
-    var prof_buf: ?hal.GpuBuf = null;
-    defer if (prof_buf) |pb| device.freeMem(pb);
+    var prof_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+    defer for (0..world) |ri| {
+        if (prof_bufs[ri]) |pb| device.freeMem(pb);
+    };
     var rn = try runner_mod.Runner.initEx(allocator, io, device, topo, dev_indices, q, sig, hsaco_dir, mem_kind, w_ptrs, rcfg);
     defer rn.deinit();
     if (want_profile) {
-        const pb = try device.allocMem(0, 32 * 8, .device_uncached);
-        prof_buf = pb;
-        rn.mega_profile_va = pb.va;
+        for (0..world) |ri| {
+            const pb = try device.allocMem(@intCast(ri), 32 * 8, .device_uncached);
+            prof_bufs[ri] = pb;
+            rn.mega_rank_profile_vas[ri] = pb.va;
+        }
+        rn.mega_profile_va = prof_bufs[0].?.va;
     }
     var kv = try runner_mod.KvState.initEx(device, dev_indices, mem_kind, &mc, rcfg);
     defer kv.deinit(device);
@@ -12830,23 +12880,27 @@ fn runBenchDeepSeek41MegaCase(
         },
     );
 
-    if (prof_buf) |pb| {
+    if (prof_bufs[0] != null) {
         const zeros: [32]u64 = @splat(0);
-        var prof_out: [32]u64 = @splat(0);
+        var prof_outs: [abi.HIX2_TP_MAX_WORLD][32]u64 = @splat(@splat(0));
         const tpm: f64 = 100_000.0; // gfx1030 wall-clock 100 MHz (100,000 ticks/ms)
         rn.mega_mode = .on;
         try restoreKv(device, &kv, kv_snaps);
-        try device.copyH2D(pb, 0, std.mem.sliceAsBytes(&zeros));
+        for (0..world) |ri| try device.copyH2D(prof_bufs[ri].?, 0, std.mem.sliceAsBytes(&zeros));
         const tok1 = [_]u32{42};
         _ = try rn.forwardStep(&kv, &tok1, 132, null, false);
-        try device.copyD2H(std.mem.sliceAsBytes(&prof_out), pb, 0);
-        try printMegaProfileBuckets(out, if (n_layers == 4) "m=1 (L=4)" else "m=1 (L=8)", prof_out, tpm);
+        for (0..world) |ri| try device.copyD2H(std.mem.sliceAsBytes(&prof_outs[ri]), prof_bufs[ri].?, 0);
+        const lbl1 = if (n_layers == 4) "m=1 (L=4)" else "m=1 (L=8)";
+        try printMegaProfileBuckets(out, lbl1, prof_outs[0], tpm);
+        try printMegaRankSkew(out, lbl1, prof_outs[0..world], tpm);
 
         try restoreKv(device, &kv, kv_snaps);
-        try device.copyH2D(pb, 0, std.mem.sliceAsBytes(&zeros));
+        for (0..world) |ri| try device.copyH2D(prof_bufs[ri].?, 0, std.mem.sliceAsBytes(&zeros));
         try rn.forwardVerifyStep(&kv, &vtok6, 132, null, null, &am_mega);
-        try device.copyD2H(std.mem.sliceAsBytes(&prof_out), pb, 0);
-        try printMegaProfileBuckets(out, if (n_layers == 4) "m=6 (L=4)" else "m=6 (L=8)", prof_out, tpm);
+        for (0..world) |ri| try device.copyD2H(std.mem.sliceAsBytes(&prof_outs[ri]), prof_bufs[ri].?, 0);
+        const lbl6 = if (n_layers == 4) "m=6 (L=4)" else "m=6 (L=8)";
+        try printMegaProfileBuckets(out, lbl6, prof_outs[0], tpm);
+        try printMegaRankSkew(out, lbl6, prof_outs[0..world], tpm);
     }
     try out.flush();
     return .{

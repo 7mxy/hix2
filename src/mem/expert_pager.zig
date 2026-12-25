@@ -1,7 +1,9 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
+const sdma = @import("../hal/sdma.zig");
 const hi2_v5 = @import("../loader/hi2_v5.zig");
 const hi2_v6 = @import("../loader/hi2_v6.zig");
 const ggml_quant = @import("../loader/ggml_quant.zig");
@@ -54,6 +56,9 @@ pub const MoeOffloadStats = struct {
     ram_slabs_released: u64 = 0,
     cpu_cold_evals: u64 = 0,
     rebalances: u64 = 0,
+    dual_stage_resident: u64 = 0,
+    dual_stage_staged: u64 = 0,
+    dual_stage_bytes_h2d: u64 = 0,
 };
 
 pub const LastDescWrite = struct {
@@ -217,6 +222,21 @@ pub fn ExpertPager(comptime Format: type) type {
         lookahead_prefetches: u64 = 0,
         cpu_cold_evals: u64 = 0,
         rebalances: u64 = 0,
+        dual_stage_cap: usize = 0,
+        dual_stage_base_va: [2]u64 = .{ 0, 0 },
+        dual_stage_blit_buf: ?hal.GpuBuf = null,
+        dual_stage_ready_sig: [2]?hal.Signal = .{ null, null },
+        dual_stage_free_sig: [2]?hal.Signal = .{ null, null },
+        dual_stage_last_write: [2]?LastDescWrite = .{ null, null },
+        dual_stage_active_layer: [2]?usize = .{ null, null },
+        dual_stage_resident: u64 = 0,
+        dual_stage_staged: u64 = 0,
+        dual_stage_bytes_h2d: u64 = 0,
+        dual_stage_sdma_transfers: u64 = 0,
+        dual_stage_sdma_segs: std.ArrayList(hal.SdmaCopySeg) = .empty,
+        dual_stage_blit_descs: std.ArrayList(abi.Hix2BlitDesc) = .empty,
+        dual_stage_perm_eids: std.ArrayList(u32) = .empty,
+        dual_stage_sigs_to_free: std.ArrayList(hal.Signal) = .empty,
 
         const StagedLayoutPlan = struct {
             eff_pb: []usize,
@@ -501,6 +521,7 @@ pub fn ExpertPager(comptime Format: type) type {
             const use_shared = plan.use_shared;
             const ram_slots_per_layer = plan.ram_slots_per_layer;
             const need_disk = plan.need_disk;
+            const non_inclusive = cfg.resolveNonInclusive();
 
             var ssd_store_opt: ?*ssd_expert_store.SsdExpertStore = null;
             var disk_fd_opt: ?util.common.Fd = null;
@@ -547,11 +568,45 @@ pub fn ExpertPager(comptime Format: type) type {
                 path_z_opt = pz;
             }
 
+            var dual_stage_cap: usize = 0;
+            var perm_total_slots: usize = total_vram_slots;
+            const can_dual_stage = (@hasDecl(Format, "supports_prefill_dual_stage") and Format.supports_prefill_dual_stage) and
+                use_shared and device != null and
+                cfg.layer_weights == null and cfg.vram_slots_per_layer == 0 and
+                !need_disk and disk_fd_opt == null and n_layers >= 4 and
+                total_vram_slots < n_layers * n_exp and total_vram_slots > 2 * n_exp;
+            if (can_dual_stage) {
+                const perm_s = (total_vram_slots - 2 * n_exp) / (n_layers - 2);
+                const rem_s = (total_vram_slots - 2 * n_exp) % (n_layers - 2);
+                const cand_perm_total = n_layers * perm_s + rem_s;
+                const cold_total = n_layers * n_exp - cand_perm_total;
+                const ram_ok = !non_inclusive or cfg.ram_budget_mb == 0 or
+                    (@as(u64, cfg.ram_budget_mb) * 1024 * 1024 >= @as(u64, cold_total) * max_pb);
+                if (perm_s >= min_floor + 4 and perm_s < n_exp and ram_ok) {
+                    dual_stage_cap = n_exp - perm_s;
+                    perm_total_slots = cand_perm_total;
+                    for (0..n_layers) |l| {
+                        vram_slots_per_layer[l] = perm_s + (if (l < rem_s) @as(usize, 1) else 0);
+                        if (non_inclusive) {
+                            const perm_ram_need = n_exp - vram_slots_per_layer[l];
+                            if (ram_slots_per_layer[l] < perm_ram_need) {
+                                ram_slots_per_layer[l] = perm_ram_need;
+                            } else if (cfg.ram_budget_mb == 0) {
+                                ram_slots_per_layer[l] = @min(n_exp, @max(ram_slots_per_layer[l], perm_ram_need + min_floor));
+                            }
+                        }
+                    }
+                }
+            }
+
             var shared_vram_buf: ?hal.GpuBuf = null;
             var shared_emu_slab: ?[]u8 = null;
             var shared_vas: []u64 = &.{};
+            var dual_stage_base_va: [2]u64 = .{ 0, 0 };
+            var dual_stage_blit_buf: ?hal.GpuBuf = null;
             defer if (shared_vas.len > 0) allocator.free(shared_vas);
             errdefer {
+                if (dual_stage_blit_buf) |db| device.?.freeMem(db);
                 if (shared_vram_buf) |vb| device.?.freeMem(vb);
                 if (shared_emu_slab) |es| allocator.free(es);
             }
@@ -568,6 +623,11 @@ pub fn ExpertPager(comptime Format: type) type {
                 shared_vas = try allocator.alloc(u64, total_vram_slots);
                 for (0..total_vram_slots) |s| {
                     shared_vas[s] = base_va + @as(u64, s) * max_pb;
+                }
+                if (dual_stage_cap > 0) {
+                    dual_stage_base_va[0] = base_va + @as(u64, perm_total_slots) * max_pb;
+                    dual_stage_base_va[1] = dual_stage_base_va[0] + @as(u64, dual_stage_cap) * max_pb;
+                    dual_stage_blit_buf = try device.?.allocMem(cfg.dev_idx, 2 * n_exp * @sizeOf(abi.Hix2BlitDesc), .host_pinned);
                 }
             }
 
@@ -650,6 +710,9 @@ pub fn ExpertPager(comptime Format: type) type {
                 .owns_disk_fd = owns_disk_fd,
                 .owned_disk_path_z = path_z_opt,
                 .disk_next_off = 0,
+                .dual_stage_cap = dual_stage_cap,
+                .dual_stage_base_va = dual_stage_base_va,
+                .dual_stage_blit_buf = dual_stage_blit_buf,
             };
         }
 
@@ -813,6 +876,20 @@ pub fn ExpertPager(comptime Format: type) type {
             }
             self.allocator.free(self.layers);
             if (self.stage_slab_buf.len > 0) self.allocator.free(self.stage_slab_buf);
+            if (self.device) |dev| {
+                for (0..2) |b| {
+                    if (self.dual_stage_ready_sig[b]) |rs| dev.freeSignal(self.dev_idx, rs);
+                    if (self.dual_stage_free_sig[b]) |fs| dev.freeSignal(self.dev_idx, fs);
+                }
+                for (self.dual_stage_sigs_to_free.items) |sig| {
+                    dev.freeSignal(self.dev_idx, sig);
+                }
+                if (self.dual_stage_blit_buf) |db| dev.freeMem(db);
+            }
+            self.dual_stage_sdma_segs.deinit(self.allocator);
+            self.dual_stage_blit_descs.deinit(self.allocator);
+            self.dual_stage_perm_eids.deinit(self.allocator);
+            self.dual_stage_sigs_to_free.deinit(self.allocator);
             if (self.shared_vram_buf) |vb| {
                 if (self.device) |dev| dev.freeMem(vb);
             }
@@ -1062,6 +1139,7 @@ pub fn ExpertPager(comptime Format: type) type {
         /// Rebalances one clean unpinned VRAM slot from the lowest-miss donor layer
         /// to the highest-miss receiver layer when skew exceeds threshold.
         pub fn rebalanceStep(self: *Self, active_layer: ?usize) !usize {
+            if (self.dual_stage_cap > 0) return 0;
             if (self.shared_vram_buf == null and self.shared_emu_slab == null) return 0;
             if (self.num_layers < 2) return 0;
 
@@ -1107,8 +1185,227 @@ pub fn ExpertPager(comptime Format: type) type {
             _ = try self.rebalanceStep(null);
         }
 
+        pub fn canUsePrefillDualStage(self: *const Self) bool {
+            return self.dual_stage_cap > 0 and self.device != null and self.disk_fd == null;
+        }
+
+        pub fn drainAllPoolsAndUnpin(self: *Self) !void {
+            for (0..self.num_layers) |l| {
+                try self.layers[l].pool.drainAll();
+                self.unpinLayer(l);
+            }
+        }
+
+        /// Stages every non-VRAM-resident expert for `layer_idx` into ping-pong bank
+        /// `layer_idx & 1` (filling any free permanent VRAM slots on cold start) and
+        /// patches layer `layer_idx`'s descriptor table ahead of compute.
+        pub fn beginPrefillColdStage(self: *Self, layer_idx: usize) !void {
+            std.debug.assert(self.dual_stage_cap > 0 and layer_idx < self.num_layers);
+            const dev = self.device orelse return error.InvalidGpu;
+            const bank = layer_idx & 1;
+            std.debug.assert(self.dual_stage_active_layer[bank] == null);
+
+            const lp = &self.layers[layer_idx];
+            const pb = lp.pool.cfg.page_bytes;
+            lp.pool.pollCompletions();
+
+            self.dual_stage_blit_descs.clearRetainingCapacity();
+            self.dual_stage_perm_eids.clearRetainingCapacity();
+            const resident_before = self.dual_stage_resident;
+            const staged_before = self.dual_stage_staged;
+            const bytes_before = self.dual_stage_bytes_h2d;
+            var rolled_back = true;
+            errdefer if (rolled_back) {
+                for (self.dual_stage_perm_eids.items) |peid| {
+                    const pe = &lp.pool.entries[peid];
+                    if (pe.vram_slot != vpage.NONE) {
+                        lp.pool.freeVramSlotRaw(pe.vram_slot);
+                        pe.vram_slot = vpage.NONE;
+                        pe.tier = .ram;
+                    }
+                    lp.cached_slot_va[peid] = 0;
+                }
+                self.dual_stage_resident = resident_before;
+                self.dual_stage_staged = staged_before;
+                self.dual_stage_bytes_h2d = bytes_before;
+            };
+
+            var last_write: ?LastDescWrite = null;
+            var cold_idx: usize = 0;
+            for (0..self.num_experts) |eid_u| {
+                const eid: u32 = @intCast(eid_u);
+                const e = &lp.pool.entries[eid_u];
+                if (e.tier == .vram and e.transfer == .idle) {
+                    const slot_va = lp.pool.vramSlotVa(e.vram_slot);
+                    if (lp.cached_slot_va[eid_u] != slot_va) {
+                        try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, slot_va, &last_write);
+                        lp.cached_slot_va[eid_u] = slot_va;
+                    }
+                    self.dual_stage_resident += 1;
+                    continue;
+                }
+                if (e.ram_slot == vpage.NONE or e.transfer != .idle) return error.InvalidArgs;
+                if (lp.pool.vram_free_len > 0) {
+                    const vslot = try lp.pool.allocFreeVramSlot();
+                    const slot_va = lp.pool.vramSlotVa(vslot);
+                    lp.pool.bindVramPage(eid, vslot);
+                    try self.dual_stage_perm_eids.append(self.allocator, eid);
+                    try self.dual_stage_blit_descs.append(self.allocator, .{
+                        .dst_va = slot_va,
+                        .src_va = lp.pool.ramSlotVa(e.ram_slot),
+                        .nbytes = pb,
+                        .flags = 0,
+                    });
+                    try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, slot_va, &last_write);
+                    lp.cached_slot_va[eid_u] = slot_va;
+                } else {
+                    if (cold_idx >= self.dual_stage_cap) return error.OutOfMemory;
+                    const stage_va = self.dual_stage_base_va[bank] + @as(u64, cold_idx) * pb;
+                    cold_idx += 1;
+                    try self.dual_stage_blit_descs.append(self.allocator, .{
+                        .dst_va = stage_va,
+                        .src_va = lp.pool.ramSlotVa(e.ram_slot),
+                        .nbytes = pb,
+                        .flags = 0,
+                    });
+                    try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, stage_va, &last_write);
+                    // Force decode promotions to rewrite descs back to permanent VRAM.
+                    lp.cached_slot_va[eid_u] = 0;
+                }
+                self.dual_stage_staged += 1;
+                self.dual_stage_bytes_h2d += pb;
+            }
+
+            if (self.dual_stage_blit_descs.items.len > 0) {
+                try self.dual_stage_sigs_to_free.ensureUnusedCapacity(self.allocator, 2);
+                var ready_sig = try dev.allocSignal(self.dev_idx);
+                var ready_owned = true;
+                errdefer if (ready_owned) dev.freeSignal(self.dev_idx, ready_sig);
+
+                var wait_arr: [1]hal.Signal = undefined;
+                const wait_sigs: []const hal.Signal = if (self.dual_stage_free_sig[bank]) |fs| blk: {
+                    wait_arr[0] = fs;
+                    break :blk wait_arr[0..1];
+                } else &.{};
+
+                var used_sdma = false;
+                if (dev.sdmaSupported(self.dev_idx, .prefetch)) {
+                    self.dual_stage_sdma_segs.clearRetainingCapacity();
+                    for (self.dual_stage_blit_descs.items) |d| {
+                        try sdma.appendCoalescedSeg(&self.dual_stage_sdma_segs, self.allocator, d.dst_va, d.src_va, d.nbytes);
+                    }
+                    if (dev.submitSdmaCopyList(
+                        self.dev_idx,
+                        self.dual_stage_sdma_segs.items,
+                        wait_sigs,
+                        &ready_sig,
+                        .{ .lane = .prefetch, .yield_on_gate = true },
+                    )) {
+                        used_sdma = true;
+                        self.dual_stage_sdma_transfers += 1;
+                    } else |err| {
+                        if (err != error.Unsupported) return err;
+                    }
+                }
+                if (!used_sdma) {
+                    const q = self.q_copy orelse return error.InvalidGpu;
+                    const desc_buf = self.dual_stage_blit_buf orelse return error.OutOfMemory;
+                    const hp = desc_buf.host_ptr orelse return error.Unsupported;
+                    const bank_off = bank * self.num_experts;
+                    const ring: [*]abi.Hix2BlitDesc = @ptrCast(@alignCast(hp));
+                    const cnt = self.dual_stage_blit_descs.items.len;
+                    @memcpy(ring[bank_off .. bank_off + cnt], self.dual_stage_blit_descs.items);
+                    if (comptime builtin.cpu.arch == .x86_64) {
+                        asm volatile ("sfence" ::: .{ .memory = true });
+                    }
+                    if (wait_sigs.len > 0) {
+                        try dev.submitBarrier(q, wait_sigs, null);
+                    }
+                    const descs_va = desc_buf.va + @as(u64, bank_off) * @sizeOf(abi.Hix2BlitDesc);
+                    try dev.submitCopyBatchAsync(q, descs_va, 0, @intCast(cnt), &ready_sig);
+                }
+                ready_owned = false;
+                if (self.dual_stage_ready_sig[bank]) |old_rs| {
+                    self.dual_stage_sigs_to_free.appendAssumeCapacity(old_rs);
+                }
+                if (self.dual_stage_free_sig[bank]) |old_fs| {
+                    self.dual_stage_sigs_to_free.appendAssumeCapacity(old_fs);
+                    self.dual_stage_free_sig[bank] = null;
+                }
+                self.dual_stage_ready_sig[bank] = ready_sig;
+            }
+            self.dual_stage_last_write[bank] = last_write;
+            self.dual_stage_active_layer[bank] = layer_idx;
+            rolled_back = false;
+        }
+
+        pub fn waitPrefillColdStage(self: *Self, layer_idx: usize, q_compute: hal.QueueHandle) !void {
+            const bank = layer_idx & 1;
+            std.debug.assert(self.dual_stage_active_layer[bank] == layer_idx);
+            const dev = self.device orelse return error.InvalidGpu;
+            try flushDescBar(self.device, self.dual_stage_last_write[bank]);
+            self.dual_stage_last_write[bank] = null;
+            if (self.dual_stage_ready_sig[bank]) |rs| {
+                try dev.submitBarrier(q_compute, &.{rs}, null);
+            }
+        }
+
+        pub fn releasePrefillColdStage(self: *Self, layer_idx: usize, q_compute: hal.QueueHandle) !void {
+            const bank = layer_idx & 1;
+            std.debug.assert(self.dual_stage_active_layer[bank] == layer_idx);
+            const dev = self.device orelse return error.InvalidGpu;
+            if (layer_idx + 2 < self.num_layers) {
+                try self.dual_stage_sigs_to_free.ensureUnusedCapacity(self.allocator, 1);
+                var free_sig = try dev.allocSignal(self.dev_idx);
+                errdefer dev.freeSignal(self.dev_idx, free_sig);
+                try dev.submitBarrier(q_compute, &.{}, &free_sig);
+                if (self.dual_stage_free_sig[bank]) |old_fs| {
+                    self.dual_stage_sigs_to_free.appendAssumeCapacity(old_fs);
+                }
+                self.dual_stage_free_sig[bank] = free_sig;
+            }
+            self.dual_stage_active_layer[bank] = null;
+        }
+
+        pub fn drainPrefillColdStage(self: *Self, q_compute: hal.QueueHandle) !void {
+            const dev = self.device orelse return;
+            var first_err: ?hal.Error = null;
+            for (0..2) |b| {
+                if (self.dual_stage_ready_sig[b]) |*rs| {
+                    dev.waitSignal(q_compute, rs, 30_000_000_000) catch |err| {
+                        if (first_err == null) first_err = err;
+                    };
+                }
+                if (self.dual_stage_free_sig[b]) |*fs| {
+                    dev.waitSignal(q_compute, fs, 30_000_000_000) catch |err| {
+                        if (first_err == null) first_err = err;
+                    };
+                }
+                self.dual_stage_active_layer[b] = null;
+                self.dual_stage_last_write[b] = null;
+            }
+            if (first_err) |err| return err;
+            for (0..2) |b| {
+                if (self.dual_stage_ready_sig[b]) |rs| {
+                    dev.freeSignal(self.dev_idx, rs);
+                    self.dual_stage_ready_sig[b] = null;
+                }
+                if (self.dual_stage_free_sig[b]) |fs| {
+                    dev.freeSignal(self.dev_idx, fs);
+                    self.dual_stage_free_sig[b] = null;
+                }
+            }
+            for (self.dual_stage_sigs_to_free.items) |sig| {
+                dev.freeSignal(self.dev_idx, sig);
+            }
+            self.dual_stage_sigs_to_free.clearRetainingCapacity();
+        }
+
         pub fn snapshotStats(self: *const Self) MoeOffloadStats {
             var s = MoeOffloadStats{
+                .dual_stage_resident = self.dual_stage_resident,
+                .dual_stage_staged = self.dual_stage_staged,
+                .dual_stage_bytes_h2d = self.dual_stage_bytes_h2d,
                 .lookahead_prefetches = self.lookahead_prefetches,
                 .lookahead_hits = self.lookahead_hits,
                 .cpu_cold_evals = self.cpu_cold_evals,
@@ -1661,6 +1958,7 @@ pub const HybridRoutePartition = struct {
 };
 
 const Qwen4Format = struct {
+    pub const supports_prefill_dual_stage: bool = true;
     const tmp_fmt = "/tmp/hix2_moe_spill_{d}_{d}.bin";
     const ExpertMeta = ExpertRelMeta;
     const DescTables = struct {
@@ -2185,6 +2483,30 @@ pub const MoeExpertPager = struct {
 
     pub fn maybeRebalance(self: *MoeExpertPager) !void {
         return self.core.maybeRebalance();
+    }
+
+    pub fn canUsePrefillDualStage(self: *const MoeExpertPager) bool {
+        return self.core.canUsePrefillDualStage();
+    }
+
+    pub fn drainAllPoolsAndUnpin(self: *MoeExpertPager) !void {
+        return self.core.drainAllPoolsAndUnpin();
+    }
+
+    pub fn beginPrefillColdStage(self: *MoeExpertPager, layer_idx: usize) !void {
+        return self.core.beginPrefillColdStage(layer_idx);
+    }
+
+    pub fn waitPrefillColdStage(self: *MoeExpertPager, layer_idx: usize, q_compute: hal.QueueHandle) !void {
+        return self.core.waitPrefillColdStage(layer_idx, q_compute);
+    }
+
+    pub fn releasePrefillColdStage(self: *MoeExpertPager, layer_idx: usize, q_compute: hal.QueueHandle) !void {
+        return self.core.releasePrefillColdStage(layer_idx, q_compute);
+    }
+
+    pub fn drainPrefillColdStage(self: *MoeExpertPager, q_compute: hal.QueueHandle) !void {
+        return self.core.drainPrefillColdStage(q_compute);
     }
 
     pub fn getExpertRamSlab(self: *MoeExpertPager, layer_idx: usize, eid: u32) ?[]const u8 {
@@ -5046,4 +5368,157 @@ test "MoeExpertPager defaults to 75% SLRU protection to shield hot decode expert
     for (0..5) |e| {
         try std.testing.expect(pager.isExpertResidentInVram(0, @intCast(e)));
     }
+}
+
+test "MoeExpertPager dual-bank prefill cold stage reuses VRAM with zero extra bytes and safe signal drain" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 4;
+    const n_exp: usize = 16;
+    const w13 = try buildTestBlob(allocator, n_exp, 128, 128, 0x511);
+    defer allocator.free(w13);
+    const w2 = try buildTestBlob(allocator, n_exp, 128, 128, 0x522);
+    defer allocator.free(w2);
+    const w13s = [_][]const u8{ w13, w13, w13, w13 };
+    const w2s = [_][]const u8{ w2, w2, w2, w2 };
+
+    const parsed = try Qwen4Format.parseLayerMetas(allocator, .{ .pack = .{ .w13_blobs = &.{w13}, .w2_blobs = &.{w2} } }, 0, n_exp);
+    defer allocator.free(parsed.metas);
+
+    // 4 layers * 16 experts = 64 total experts; give budget for ~56 slots (must trigger dual stage).
+    const total_slots_target: usize = 56;
+    const vram_mb = (total_slots_target * parsed.page_bytes + 1024 * 1024 - 1) / (1024 * 1024);
+
+    var mock = TestMockEpHal{ .allocator = allocator, .sdma_ok = true };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &TestMockEpHal.vtable };
+    const qc = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+    var pager = try MoeExpertPager.initFromBlobs(allocator, dev, null, &w13s, &w2s, .{
+        .vram_budget_mb = vram_mb,
+        .min_slots_per_layer = 4,
+        .non_inclusive = false,
+        .shared_vram_slab = true,
+    });
+    defer pager.deinit();
+
+    try std.testing.expect(pager.canUsePrefillDualStage());
+    const perm_sum = pager.layerVramSlots(0) + pager.layerVramSlots(1) + pager.layerVramSlots(2) + pager.layerVramSlots(3);
+    const expected_total = pager.core.shared_vram_buf.?.size / parsed.page_bytes;
+    try std.testing.expect(perm_sum + 2 * pager.core.dual_stage_cap <= expected_total);
+    try std.testing.expectEqual(@as(usize, 0), try pager.rebalanceStep(null));
+
+    var emu_w13: [n_layers][n_exp]abi.Hix2Hi2V5Desc = undefined;
+    var emu_w2: [n_layers][n_exp]abi.Hix2Hi2V5Desc = undefined;
+    const d13_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2Hi2V5Desc), .host_pinned);
+    const d2_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2Hi2V5Desc), .host_pinned);
+    for (0..n_layers) |l| {
+        pager.attachLayerDescTables(l, d13_buf, 0, d2_buf, 0);
+        pager.attachHostEmuDescs(l, &emu_w13[l], &emu_w2[l]);
+    }
+
+    // Ping-pong layers 0..3: cold-start fills permanent VRAM slots, stages remaining into bank l&1.
+    try pager.drainAllPoolsAndUnpin();
+    try pager.beginPrefillColdStage(0);
+    for (0..n_layers) |l| {
+        if (l + 1 < n_layers) try pager.beginPrefillColdStage(l + 1);
+        try pager.waitPrefillColdStage(l, qc);
+        try pager.releasePrefillColdStage(l, qc);
+    }
+    try std.testing.expect(pager.core.dual_stage_sigs_to_free.items.len > 0);
+    try pager.drainPrefillColdStage(qc);
+    try std.testing.expectEqual(@as(usize, 0), pager.core.dual_stage_sigs_to_free.items.len);
+    try std.testing.expectEqual(@as(usize, 4), mock.sdma_calls);
+
+    // Every cold expert must have cached_slot_va == 0 so decode rewrites descriptors to permanent VRAM.
+    var cold_cnt: usize = 0;
+    for (0..n_exp) |e| {
+        if (!pager.isExpertResidentInVram(0, @intCast(e))) {
+            try std.testing.expectEqual(@as(u64, 0), pager.core.layers[0].cached_slot_va[e]);
+            cold_cnt += 1;
+        }
+    }
+    try std.testing.expect(cold_cnt > 0);
+    const st = pager.snapshotStats();
+    try std.testing.expectEqual(@as(u64, 0), st.hits_vram);
+    try std.testing.expectEqual(@as(u64, 0), st.demand_misses);
+    try std.testing.expectEqual(@as(u64, 0), st.misses_h2d);
+    try std.testing.expectEqual(@as(u64, 0), st.bytes_h2d);
+    try std.testing.expect(st.dual_stage_staged >= n_layers * cold_cnt);
+    try std.testing.expectEqual(st.dual_stage_staged * parsed.page_bytes, st.dual_stage_bytes_h2d);
+
+    // Second pass hits permanent VRAM slots without inflating demand hits_vram.
+    try pager.beginPrefillColdStage(0);
+    try pager.waitPrefillColdStage(0, qc);
+    try pager.releasePrefillColdStage(0, qc);
+    try pager.drainPrefillColdStage(qc);
+    const st2 = pager.snapshotStats();
+    try std.testing.expectEqual(@as(u64, 0), st2.hits_vram);
+    try std.testing.expectEqual(@as(u64, 0), st2.demand_misses);
+    try std.testing.expectEqual(@as(u64, 0), st2.misses_h2d);
+    try std.testing.expect(st2.dual_stage_resident >= pager.layerVramSlots(0));
+}
+
+test "MoeExpertPager dual-bank prefill cold stage works in non_inclusive mode with exact RAM split" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 4;
+    const n_exp: usize = 16;
+    const w13 = try buildTestBlob(allocator, n_exp, 128, 128, 0x611);
+    defer allocator.free(w13);
+    const w2 = try buildTestBlob(allocator, n_exp, 128, 128, 0x622);
+    defer allocator.free(w2);
+    const w13s = [_][]const u8{ w13, w13, w13, w13 };
+    const w2s = [_][]const u8{ w2, w2, w2, w2 };
+
+    const parsed = try Qwen4Format.parseLayerMetas(allocator, .{ .pack = .{ .w13_blobs = &.{w13}, .w2_blobs = &.{w2} } }, 0, n_exp);
+    defer allocator.free(parsed.metas);
+
+    const total_slots_target: usize = 56;
+    const vram_mb = (total_slots_target * parsed.page_bytes + 1024 * 1024 - 1) / (1024 * 1024);
+
+    var mock = TestMockEpHal{ .allocator = allocator, .sdma_ok = true };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &TestMockEpHal.vtable };
+    const qc = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+    var pager = try MoeExpertPager.initFromBlobs(allocator, dev, null, &w13s, &w2s, .{
+        .vram_budget_mb = vram_mb,
+        .min_slots_per_layer = 4,
+        .non_inclusive = true,
+        .shared_vram_slab = true,
+    });
+    defer pager.deinit();
+
+    try std.testing.expect(pager.canUsePrefillDualStage());
+    for (0..n_layers) |l| {
+        try std.testing.expect(pager.layerVramSlots(l) + pager.core.layers[l].pool.cfg.num_ram_slots >= n_exp);
+        try std.testing.expect(pager.core.layers[l].pool.ram_free_len >= 4);
+        try std.testing.expectEqual(@as(usize, 0), pager.core.layers[l].pool.vram_free_len);
+    }
+
+    var emu_w13: [n_layers][n_exp]abi.Hix2Hi2V5Desc = undefined;
+    var emu_w2: [n_layers][n_exp]abi.Hix2Hi2V5Desc = undefined;
+    const d13_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2Hi2V5Desc), .host_pinned);
+    const d2_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2Hi2V5Desc), .host_pinned);
+    for (0..n_layers) |l| {
+        pager.attachLayerDescTables(l, d13_buf, 0, d2_buf, 0);
+        pager.attachHostEmuDescs(l, &emu_w13[l], &emu_w2[l]);
+    }
+
+    try pager.drainAllPoolsAndUnpin();
+    try pager.beginPrefillColdStage(0);
+    for (0..n_layers) |l| {
+        if (l + 1 < n_layers) try pager.beginPrefillColdStage(l + 1);
+        try pager.waitPrefillColdStage(l, qc);
+        try pager.releasePrefillColdStage(l, qc);
+    }
+    try pager.drainPrefillColdStage(qc);
+    try std.testing.expectEqual(@as(usize, 0), pager.core.dual_stage_sigs_to_free.items.len);
+    try std.testing.expectEqual(@as(usize, 4), mock.sdma_calls);
+    const st_ni = pager.snapshotStats();
+    try std.testing.expectEqual(@as(u64, 0), st_ni.hits_vram);
+    try std.testing.expectEqual(@as(u64, 0), st_ni.demand_misses);
+    try std.testing.expectEqual(@as(u64, 0), st_ni.misses_h2d);
+    try std.testing.expectEqual(@as(u64, 0), st_ni.bytes_h2d);
+    try std.testing.expect(st_ni.dual_stage_staged > 0);
+    try std.testing.expectEqual(st_ni.dual_stage_staged * parsed.page_bytes, st_ni.dual_stage_bytes_h2d);
 }

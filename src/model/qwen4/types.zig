@@ -166,6 +166,7 @@ pub const Qwen4EngineConfig = struct {
     moe_offload_disk_path: ?[]const u8 = null,
     moe_ssd_cache_dir: ?[]const u8 = null,
     moe_ssd_offload: ?bool = null,
+    moe_non_inclusive: ?bool = null,
     moe_lookahead: bool = true,
     moe_cpu_cold: bool = true,
     moe_cpu_promote_hits: u8 = 2,
@@ -2123,12 +2124,109 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
 pub const qsa_max_splits: usize = 32;
 pub const v5_splitk_slots: usize = 3;
 
+pub const qsa_score_tile_rows: usize = 128;
+
+pub fn qsaScoresScratchBytes(max_m: usize, qsa_score_stride: usize, qsa_ws_enabled: bool) usize {
+    // qsa_ws (runQsaLayerWorkingSet) still scores the full item length without 128-row tiling.
+    const rows: usize = if (qsa_ws_enabled) max_m else @min(max_m, qsa_score_tile_rows);
+    return rows * qsa_score_stride * 4;
+}
+
+pub const QsaScoreDispatch = struct {
+    scores_va: u64,
+    use_pipe: bool,
+    used_base: bool,
+};
+
+pub fn planQsaScoresDispatch(
+    base_va: u64,
+    buf_bytes: u64,
+    max_seq_len: u32,
+    compress_ratio: u32,
+    row_off: u64,
+    pad_len: u32,
+    force_base: bool,
+    prev_used_base: bool,
+) QsaScoreDispatch {
+    const i_comp: u64 = @max(@as(u32, 1), compress_ratio);
+    const stride_bytes: u64 = (@as(u64, max_seq_len) / i_comp + 1) * 4;
+    const end_row: u64 = row_off +| pad_len;
+    const fits_slice = !force_base and !prev_used_base and
+        (end_row <= qsa_score_tile_rows) and
+        (end_row <= std.math.maxInt(u64) / stride_bytes) and
+        (end_row * stride_bytes <= buf_bytes);
+    if (fits_slice) {
+        return .{
+            .scores_va = base_va + row_off * stride_bytes,
+            .use_pipe = false,
+            .used_base = false,
+        };
+    }
+    return .{
+        .scores_va = base_va,
+        .use_pipe = true,
+        .used_base = true,
+    };
+}
+
+test "planQsaScoresDispatch isolates concurrent slices and serializes shared base" {
+    const base_va: u64 = 0x1000_0000;
+    const max_seq: u32 = 262_144;
+    const i_comp: u32 = 4;
+    const stride_bytes: u64 = (@as(u64, max_seq) / i_comp + 1) * 4;
+    const buf_bytes: u64 = qsaScoresScratchBytes(2048, max_seq / i_comp + 1, false);
+
+    // c=4 decode/verify fits within 128 rows: strictly disjoint byte ranges, keep q_par.
+    const d0 = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 0, 6, false, false);
+    const d1 = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 6, 6, false, d0.used_base);
+    const d2 = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 12, 6, false, d1.used_base);
+    try std.testing.expect(!d0.use_pipe and !d1.use_pipe and !d2.use_pipe);
+    try std.testing.expectEqual(base_va, d0.scores_va);
+    try std.testing.expectEqual(base_va + 6 * stride_bytes, d1.scores_va);
+    try std.testing.expectEqual(base_va + 12 * stride_bytes, d2.scores_va);
+    try std.testing.expect(d0.scores_va + 6 * stride_bytes <= d1.scores_va);
+    try std.testing.expect(d1.scores_va + 6 * stride_bytes <= d2.scores_va);
+
+    // Overflow past 128 rows or force_base falls back to base with q_pipe and poisons subsequent items.
+    const dt = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 125, 6, false, false);
+    try std.testing.expectEqual(base_va, dt.scores_va);
+    try std.testing.expect(dt.use_pipe and dt.used_base);
+    const df = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 0, 1, false, dt.used_base);
+    try std.testing.expectEqual(base_va, df.scores_va);
+    try std.testing.expect(df.use_pipe and df.used_base);
+    const dg = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 0, 1, true, false);
+    try std.testing.expectEqual(base_va, dg.scores_va);
+    try std.testing.expect(dg.use_pipe and dg.used_base);
+
+    // Smaller scratch allocation (max_m < 128) also enforces buf_bytes bound.
+    const small_buf: u64 = qsaScoresScratchBytes(16, max_seq / i_comp + 1, false);
+    const ds = planQsaScoresDispatch(base_va, small_buf, max_seq, i_comp, 14, 4, false, false);
+    try std.testing.expectEqual(base_va, ds.scores_va);
+    try std.testing.expect(ds.use_pipe and ds.used_base);
+}
+
+pub fn xI8ScratchBytes(
+    max_m: usize,
+    max_pairs: usize,
+    H: usize,
+    c_gdn: usize,
+    h_q: usize,
+    D: usize,
+    inter: usize,
+    sh_inter: usize,
+) usize {
+    const dense_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, sh_inter))));
+    const moe_cols = @max(H, inter);
+    return @max(max_pairs * moe_cols, max_m * dense_cols);
+}
+
 pub fn computeScratchSizesTp(
     mc: *const model_config.ModelConfig,
     max_seq: usize,
     max_m: usize,
     max_active_seqs: usize,
     tp_world: u32,
+    qsa_ws_enabled: bool,
 ) [69 + v5_splitk_slots]usize {
     const sh = Qwen4ShardingPlan.initWithOptions(mc, tp_world, 0, .{
         .allow_hc_shard = true,
@@ -2208,7 +2306,7 @@ pub fn computeScratchSizesTp(
         max_m * h_q * D * 2,
         max_m * (i_h + 1) * i_d * 2,
         max_m * i_h * i_d * 2,
-        max_m * qsa_score_stride * 4,
+        qsaScoresScratchBytes(max_m, qsa_score_stride, qsa_ws_enabled),
         max_m * max_sel * 4,
         max_m * 4,
         max_m * h_q * D * 2,
@@ -2219,7 +2317,7 @@ pub fn computeScratchSizesTp(
         max_pairs * 4,
         cta_scratch_bytes,
         64,
-        max_pairs * x_i8_max_cols,
+        xI8ScratchBytes(max_m, max_pairs, H, c_gdn, h_q, D, inter, sh_inter),
         max_pairs * x_sc_cols * 4,
         max_m * H, // aux_x_i8_0
         max_m * H, // aux_x_i8_1
@@ -2257,8 +2355,9 @@ pub fn computeScratchVramBytesTp(
     max_m: usize,
     max_active_seqs: usize,
     tp_world: u32,
+    qsa_ws_enabled: bool,
 ) usize {
-    const scratch_sizes = computeScratchSizesTp(mc, max_seq, max_m, max_active_seqs, tp_world);
+    const scratch_sizes = computeScratchSizesTp(mc, max_seq, max_m, max_active_seqs, tp_world, qsa_ws_enabled);
     var scratch_bytes: usize = 64 * 1024;
     for (scratch_sizes) |sz| scratch_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
     return scratch_bytes;
@@ -2579,25 +2678,75 @@ test "computeScratchSizesTp sizes MoE buffers for max(r, k_trained)" {
         .linear_num_value_heads = 32,
         .linear_value_head_dim = 128,
     };
-    const base_sz = computeScratchSizesTp(&mc_base, 8192, 64, 4, 1);
+    const base_sz = computeScratchSizesTp(&mc_base, 8192, 64, 4, 1, false);
 
     // Reduction (8 -> 4): keeps k_trained=8 allocation floor.
     var mc_red = mc_base;
     mc_red.moe_topk_override = 4;
-    const red_sz = computeScratchSizesTp(&mc_red, 8192, 64, 4, 1);
+    const red_sz = computeScratchSizesTp(&mc_red, 8192, 64, 4, 1, false);
     try std.testing.expectEqualSlices(usize, &base_sz, &red_sz);
 
     // Expansion (8 -> 16): scales rids/rwts/gu/r_out/x_i8/x_sc for 16 active experts.
     var mc_exp = mc_base;
     mc_exp.moe_topk_override = 16;
-    const exp_sz = computeScratchSizesTp(&mc_exp, 8192, 64, 4, 1);
-    const exp_total = computeScratchVramBytesTp(&mc_exp, 8192, 64, 4, 1);
-    const base_total = computeScratchVramBytesTp(&mc_base, 8192, 64, 4, 1);
+    const exp_sz = computeScratchSizesTp(&mc_exp, 8192, 64, 4, 1, false);
+    const exp_total = computeScratchVramBytesTp(&mc_exp, 8192, 64, 4, 1, false);
+    const base_total = computeScratchVramBytesTp(&mc_base, 8192, 64, 4, 1, false);
     try std.testing.expect(exp_total > base_total);
     const rids_idx = comptime std.meta.fieldIndex(Qwen4Scratch, "rids").?;
     const rwts_idx = comptime std.meta.fieldIndex(Qwen4Scratch, "rwts").?;
     try std.testing.expectEqual(@as(usize, 64 * 16 * 4), exp_sz[rids_idx]); // rids
     try std.testing.expectEqual(@as(usize, 64 * 16 * 4), exp_sz[rwts_idx]); // rwts
+}
+
+test "qsaScoresScratchBytes preserves full capacity when qsa_ws is enabled" {
+    const stride: usize = 2048; // multiple of 64 -> 256-byte aligned rows
+    try std.testing.expectEqual(@as(usize, 128 * stride * 4), qsaScoresScratchBytes(2048, stride, false));
+    try std.testing.expectEqual(@as(usize, 2048 * stride * 4), qsaScoresScratchBytes(2048, stride, true));
+    try std.testing.expectEqual(@as(usize, 64 * stride * 4), qsaScoresScratchBytes(64, stride, false));
+    try std.testing.expectEqual(@as(usize, 64 * stride * 4), qsaScoresScratchBytes(64, stride, true));
+
+    const mc = model_config.ModelConfig{
+        .arch = .qwen4_moe,
+        .quant_format = .hi2_v6_1,
+        .hidden_size = 2048,
+        .intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .n_routed_experts = 256,
+        .num_experts_per_tok = 8,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 2048,
+        .linear_num_key_heads = 16,
+        .linear_key_head_dim = 128,
+        .linear_num_value_heads = 32,
+        .linear_value_head_dim = 128,
+    };
+    const max_seq: usize = 8192;
+    const max_m: usize = 2048;
+    const score_stride: usize = max_seq / 4 + 1;
+    const tiled_sz = computeScratchSizesTp(&mc, max_seq, max_m, 4, 1, false);
+    const full_sz = computeScratchSizesTp(&mc, max_seq, max_m, 4, 1, true);
+    const qsa_scores_idx: usize = 32;
+    try std.testing.expectEqual(qsaScoresScratchBytes(max_m, score_stride, false), tiled_sz[qsa_scores_idx]);
+    try std.testing.expectEqual(qsaScoresScratchBytes(max_m, score_stride, true), full_sz[qsa_scores_idx]);
+
+    const tiled_total = computeScratchVramBytesTp(&mc, max_seq, max_m, 4, 1, false);
+    const full_total = computeScratchVramBytesTp(&mc, max_seq, max_m, 4, 1, true);
+    const expected_diff = std.mem.alignForward(usize, full_sz[qsa_scores_idx], 256) -
+        std.mem.alignForward(usize, tiled_sz[qsa_scores_idx], 256);
+    try std.testing.expectEqual(expected_diff, full_total - tiled_total);
+    // Exact unaligned row delta when qsa_score_stride is 64-element aligned (max_seq = 8188 -> stride = 2048).
+    const aligned_seq: usize = 8188;
+    const aligned_diff = computeScratchVramBytesTp(&mc, aligned_seq, max_m, 4, 1, true) -
+        computeScratchVramBytesTp(&mc, aligned_seq, max_m, 4, 1, false);
+    try std.testing.expectEqual((max_m - qsa_score_tile_rows) * stride * 4, aligned_diff);
 }
 
 test "verifyBucketLen uses <= 4 buckets and keeps Qwen4GraphKey bounded" {

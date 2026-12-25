@@ -1252,12 +1252,12 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const want_q4_df2: bool = (c.speculator_mode == .dflash2);
     const df2_spec_path: ?[]const u8 = c.dflash2_model_spec orelse c.mtp_model_spec;
     var pack_info = try qwen4_runner.weights.readPackVramInfoEx(c.allocator, pfp, c.tp_world, c.no_vision);
-    const q4_rdna1_tp2_offload_1k: bool = q4_is_rdna1 and c.tp_world == 2 and q4_chunk_env == 0 and
+    const q4_rdna1_tp2_offload_2k: bool = q4_is_rdna1 and c.tp_world == 2 and q4_chunk_env == 0 and
         pack_info.offloaded_weights_bytes < pack_info.full_weights_bytes and c.no_vision;
     const q4_target_chunk: u32 = if (q4_chunk_env > 0)
         q4_chunk_env
-    else if (q4_rdna1_tp2_offload_1k)
-        1024
+    else if (q4_rdna1_tp2_offload_2k)
+        2048
     else
         selectQwen4PrefillChunk(q4_eff_cu_count, c.tp_world, 0, 0, 0);
     pack_info.mc.moe_topk_override = c.moe_topk;
@@ -1610,7 +1610,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                 eff_kv_resident_tokens = auto_res;
                 // Clamp stream ring sizing to the concurrent seqs that actually fit in VRAM+RAM
                 // rather than raw DEFAULT_MAX_ACTIVE_SEQS (8), freeing the surplus directly into MoE VRAM.
-                const est_pool_pct: u64 = q4_pool_pct_env orelse 90;
+                const est_pool_pct: u64 = q4_pool_pct_env orelse if (c.max_active_seqs == 1) @as(u64, 95) else 92;
                 const est_off = if (explicit_moe_mb) |mb|
                     resolveExplicitMoeOffload(q4_avail_vram, auto_pl.full_weights_bytes, auto_pl.offloaded_weights_bytes, auto_pl.fixed_overhead_bytes, perRankRamBudgetMb(c.ram_budget_mb, c.tp_world), mb)
                 else
@@ -1684,7 +1684,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const fixed_overhead = placement.fixed_overhead_bytes;
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
     const q4_auto_pool_pct: u64 = q4_pool_pct_env orelse if (q4_stream_sizing != null)
-        90
+        (if (c.max_active_seqs == 1) @as(u64, 95) else 92)
     else if (c.tp_world >= 2 or c.max_active_seqs == 1)
         85
     else
@@ -1706,8 +1706,22 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         );
         return error.OutOfMemory;
     }
+    const non_inc_env_set = (std.c.getenv("HIX2_MOE_NON_INCLUSIVE") != null);
+    const moe_non_inclusive_opt: ?bool = if (!non_inc_env_set and offload_plan.moe_offload_vram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) blk_inc: {
+        const offloaded_experts = full_w -| off_weights;
+        const host_emb_b: u64 = if (placement.host_embed) pack_info.embed_bytes else 0;
+        const ple_ram_b: u64 = qwen4_runner.weights.estimateAutoPleRamBytes(pack_info.ple_ngram_bytes, offloaded_experts);
+        const kv_mirror_b: u64 = if (q4_stream_sizing) |ss| ss.host_mirror_bytes *| @as(u64, c.tp_world) else 0;
+        const inc_ram_total: u64 = (offloaded_experts *| @as(u64, c.tp_world)) +| ple_ram_b +| host_emb_b +| kv_mirror_b +| (@as(u64, 16) * 1024 * 1024 * 1024);
+        const ram_budget_ok = (offload_plan.moe_offload_ram_mb == 0) or (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 >= offloaded_experts);
+        const host_avail_ok = if (q4_mem_avail) |avail| avail >= inc_ram_total else false;
+        break :blk_inc if (ram_budget_ok and host_avail_ok) false else null;
+    } else null;
+    if (moe_non_inclusive_opt == @as(?bool, false)) {
+        try out.print("[hix2-serve] qwen4 auto-enabled inclusive MoE RAM backing (zero D2H eviction + dual-stage prefill)\n", .{});
+    }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
-        const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
+        const non_inc = moe_non_inclusive_opt orelse util_mod.env.isMoeNonInclusiveEnabled();
         const q4_min_slots = @max(@as(usize, 1), @as(usize, @intCast(pack_info.mc.allocMoeTopk())));
         const offloaded_experts = full_w -| off_weights;
         const needed_ram = (try qwen4_runner.weights.computePackColdRamNoSpillBytes(
@@ -1815,7 +1829,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         q4_base_scratch,
         q4_per_tok_scratch,
         offload_plan.moe_offload_vram_mb,
-        q4_chunk_env,
+        if (q4_chunk_env > 0) q4_chunk_env else if (q4_rdna1_tp2_offload_2k) 2048 else 0,
     );
     const q4_actual_scratch: u64 = q4_base_scratch + @as(u64, q4_chunk) * q4_per_tok_scratch;
     const q4_snap_reserve: u64 = if (q4_max_seq >= 16_384) q4_est_full.snapshot_slot_bytes else 0;
@@ -1876,6 +1890,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
         .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache) else null,
         .moe_ssd_offload = if (c.moe_ssd_cache != null) true else null,
+        .moe_non_inclusive = moe_non_inclusive_opt,
         .moe_lookahead = true,
         .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
         .no_vision = c.no_vision,

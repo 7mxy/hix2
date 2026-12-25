@@ -277,7 +277,7 @@ pub fn estimateServingVramFromConfig(
     const w: u32 = @max(@as(u32, 1), tp_world);
     const counts = countLayerKinds(mc);
     const s_bytes = types.computePerSlotStateBytesTp(mc, counts.ple, counts.gdn, counts.qsa, @intCast(max_seq), kv_mode, w);
-    const est_scratch = types.computeScratchVramBytesTp(mc, @intCast(max_seq), @intCast(max_chunk), 1, w);
+    const est_scratch = types.computeScratchVramBytesTp(mc, @intCast(max_seq), @intCast(max_chunk), 1, w, false);
     const snap_one = VramQwen4PrefixSnapshot.estimatePoolBytesTp(mc, counts.ple, counts.gdn, counts.qsa, @intCast(max_seq), 1, w);
     var est = types.Qwen4VramEstimate{
         .weights_bytes = base_weights_bytes,
@@ -3070,6 +3070,7 @@ pub const Qwen4Weights = struct {
             .disk_path = cfg.moe_offload_disk_path,
             .ssd_cache_dir = cfg.moe_ssd_cache_dir,
             .ssd_offload = cfg.moe_ssd_offload,
+            .non_inclusive = cfg.moe_non_inclusive,
             .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
             .lookahead_stage_disk = false,
         };
@@ -3699,6 +3700,7 @@ pub const Qwen4Weights = struct {
                     .disk_path = cfg.moe_offload_disk_path,
                     .ssd_cache_dir = cfg.moe_ssd_cache_dir,
                     .ssd_offload = cfg.moe_ssd_offload,
+                    .non_inclusive = cfg.moe_non_inclusive,
                     .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
                     .lookahead_stage_disk = false,
                 },
@@ -4957,7 +4959,7 @@ pub fn initRankResources(
     const x_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), x_i8_max_cols / 32) else 1;
     const h_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), H / 32) else 1;
     const sh_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), @max(H, sh_inter) / 32) else 1;
-    const scratch_bytes = types.computeScratchVramBytesTp(mc, max_seq, max_m, cfg.max_active_seqs, tp_world);
+    const scratch_bytes = types.computeScratchVramBytesTp(mc, max_seq, max_m, cfg.max_active_seqs, tp_world, use_qsa_ws);
 
     var scratch_arena = try arena_mod.VramArena.init(device, dev_idx, scratch_bytes, mem_kind);
     errdefer scratch_arena.deinit(device);
@@ -5020,7 +5022,7 @@ pub fn initRankResources(
         .qsa_gate = try scratch_arena.alloc(max_m * h_q * D * 2, 256),
         .qsa_idx_qk = try scratch_arena.alloc(max_m * (i_h + 1) * i_d * 2, 256),
         .qsa_idx_q = try scratch_arena.alloc(max_m * i_h * i_d * 2, 256),
-        .qsa_scores = try scratch_arena.alloc(max_m * qsa_score_stride * 4, 256),
+        .qsa_scores = try scratch_arena.alloc(types.qsaScoresScratchBytes(max_m, qsa_score_stride, use_qsa_ws), 256),
         .qsa_sel_blocks = try scratch_arena.alloc(max_m * max_sel * 4, 256),
         .qsa_sel_counts = try scratch_arena.alloc(max_m * 4, 256),
         .qsa_attn_out = try scratch_arena.alloc(max_m * h_q * D * 2, 256),
@@ -5031,7 +5033,7 @@ pub fn initRankResources(
         .srt = try scratch_arena.alloc(max_pairs * 4, 256),
         .cta = try scratch_arena.alloc(max_ctas * @sizeOf(abi.Hix2MoeCtaInfo), 256),
         .ncta = try scratch_arena.alloc(64, 256),
-        .x_i8 = try scratch_arena.alloc(max_pairs * x_i8_max_cols, 256),
+        .x_i8 = try scratch_arena.alloc(types.xI8ScratchBytes(max_m, max_pairs, H, c_gdn, h_q, D, inter, sh_inter), 256),
         .x_sc = try scratch_arena.alloc(max_pairs * x_sc_cols * 4, 256),
         .x_sum = try scratch_arena.alloc(if (is_ggml) max_pairs * x_sc_cols * 4 else if (is_fitq) max_pairs * 4 else 64, 256),
         .aux_x_i8_0 = try scratch_arena.alloc(max_m * H, 256),

@@ -101,11 +101,11 @@ var qwen4_dlc_bypass_mode_cached = std.atomic.Value(u8).init(0);
 
 fn qwen4DlcBypassMode() hi2_cache_hint.DlcBypassMode {
     const cached = qwen4_dlc_bypass_mode_cached.load(.acquire);
-    if (cached != 0) return @enumFromInt(cached - 1);
+    if (cached != 0) return @fromBackingInt(@intCast(cached - 1));
     const mode = hi2_cache_hint.parseDlcBypassMode(
         if (std.c.getenv("HIX2_KIR_DLC_BYPASS")) |raw| std.mem.sliceTo(raw, 0) else null,
     );
-    qwen4_dlc_bypass_mode_cached.store(@as(u8, @intFromEnum(mode)) + 1, .release);
+    qwen4_dlc_bypass_mode_cached.store(@as(u8, @backingInt(mode)) + 1, .release);
     return mode;
 }
 
@@ -5039,7 +5039,6 @@ pub fn submitLayerQsa(
     const eff_budget: u32 = self.effectiveIndexerBudget();
     const max_sel: u32 = @max(@as(u32, 1), eff_budget / i_comp);
     const qsa_shared_topk = util.env.getQsaSharedTopkEnabled();
-    const qsa_score_stride: u64 = @as(u64, self.cfg.max_seq_len) / @as(u64, @max(@as(u32, 1), i_comp)) + 1;
     const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(i_d))));
     const prefill_threads: u32 = if (self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
     const cu_count: u32 = prefill_heuristics.cuCount(self.device, @intCast(rk.dev_idx));
@@ -5269,6 +5268,7 @@ pub fn submitLayerQsa(
             );
         }
 
+        var used_base_scores = false;
         for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
             const pad_len_i: u32 = @intCast(it.tokens.len);
@@ -5316,45 +5316,67 @@ pub fn submitLayerQsa(
 
             const seq_len_total_i: u32 = it.pos_start + len_i;
             if (qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) {
-                const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
-                    .q_idx_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
-                    .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
-                    .scores_scratch_va = rk.scratch.qsa_scores.va + toff * qsa_score_stride * 4,
-                    .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
-                    .sel_counts_va = rk.scratch.qsa_sel_counts.va + toff * 4,
-                    .m_tokens = len_i,
-                    .pos_start = it.pos_start,
-                    .seq_len_total = seq_len_total_i,
-                    .idx_n_heads = i_h,
-                    .idx_head_dim = i_d,
-                    .compress_ratio = i_comp,
-                    .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
-                    .idx_scale = idx_scale_qsa,
-                };
-                if (!self.solospec_draft_active and len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8) {
-                    const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (it.pos_start + len_i) / i_comp);
-                    if (n_vis_max > max_sel) {
-                        const idx_rdna2 = self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
-                        const idx_bm: u32 = if (idx_rdna2) 64 else 32;
-                        const idx_bn: u32 = if (idx_rdna2) 128 else 64;
-                        try self.device.submitKernelEx(
-                            rk.q,
-                            rk.k.qsa_idx_score_gemm,
-                            .{ (n_vis_max + idx_bn - 1) / idx_bn, (len_i + idx_bm - 1) / idx_bm, 1 },
-                            .{ prefill_threads, 1, 1 },
-                            0,
-                            std.mem.asBytes(&tka),
-                            null,
-                            q_par,
+                const use_tiled_score_gemm = !self.solospec_draft_active and len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8;
+                if (!use_tiled_score_gemm) {
+                    const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
+                    if (graph_cap == null and pad_len_i > q_tile_cap) {
+                        used_base_scores = true;
+                        var q_off: u32 = 0;
+                        while (q_off < pad_len_i) : (q_off += q_tile_cap) {
+                            const tile_m: u32 = @min(q_tile_cap, pad_len_i - q_off);
+                            const tile_len: u32 = @min(q_tile_cap, len_i -| q_off);
+                            const t_row: u64 = toff + q_off;
+                            const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                                .q_idx_va = rk.scratch.qsa_idx_q.va + t_row * @as(u64, i_h * i_d) * 2,
+                                .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
+                                .scores_scratch_va = rk.scratch.qsa_scores.va,
+                                .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + t_row * @as(u64, max_sel) * 4,
+                                .sel_counts_va = rk.scratch.qsa_sel_counts.va + t_row * 4,
+                                .m_tokens = tile_len,
+                                .pos_start = it.pos_start + q_off,
+                                .seq_len_total = seq_len_total_i,
+                                .idx_n_heads = i_h,
+                                .idx_head_dim = i_d,
+                                .compress_ratio = i_comp,
+                                .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
+                                .idx_scale = idx_scale_qsa,
+                            };
+                            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_pipe);
+                        }
+                    } else {
+                        const sd = types.planQsaScoresDispatch(
+                            rk.scratch.qsa_scores.va,
+                            rk.scratch.qsa_scores.size,
+                            self.cfg.max_seq_len,
+                            i_comp,
+                            toff,
+                            pad_len_i,
+                            false,
+                            used_base_scores,
                         );
-                    }
-                } else {
-                    try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ pad_len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
-                    if (graph_cap) |gc| {
-                        try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
-                        try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
-                        if (verify_opt != null) {
-                            try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "m_tokens"), .tok_len_u32);
+                        used_base_scores = used_base_scores or sd.used_base;
+                        const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                            .q_idx_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
+                            .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
+                            .scores_scratch_va = sd.scores_va,
+                            .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
+                            .sel_counts_va = rk.scratch.qsa_sel_counts.va + toff * 4,
+                            .m_tokens = len_i,
+                            .pos_start = it.pos_start,
+                            .seq_len_total = seq_len_total_i,
+                            .idx_n_heads = i_h,
+                            .idx_head_dim = i_d,
+                            .compress_ratio = i_comp,
+                            .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
+                            .idx_scale = idx_scale_qsa,
+                        };
+                        try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ pad_len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else q_par);
+                        if (graph_cap) |gc| {
+                            try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
+                            try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
+                            if (verify_opt != null) {
+                                try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "m_tokens"), .tok_len_u32);
+                            }
                         }
                     }
                 }
@@ -5362,39 +5384,60 @@ pub fn submitLayerQsa(
         }
 
         if (!self.solospec_draft_active and graph_cap == null and i_d == 128 and i_h <= 8) {
-            var first_topk_sel = true;
+            const idx_rdna2 = self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
+            const idx_bm: u32 = if (idx_rdna2) 64 else 32;
+            const idx_bn: u32 = if (idx_rdna2) 128 else 64;
+            const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
             for (items, 0..) |it, bi| {
                 const toff: u64 = self.batch_tok_offs[bi];
                 const len_i: u32 = @intCast(it.tokens.len);
                 const seq_len_total_i: u32 = it.pos_start + len_i;
                 if (len_i <= 4 or !qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) continue;
                 const r_sl = &rk.slots[it.sl.slot_idx];
-                const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
-                    .q_idx_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
-                    .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
-                    .scores_scratch_va = rk.scratch.qsa_scores.va + toff * qsa_score_stride * 4,
-                    .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
-                    .sel_counts_va = rk.scratch.qsa_sel_counts.va + toff * 4,
-                    .m_tokens = len_i,
-                    .pos_start = it.pos_start,
-                    .seq_len_total = seq_len_total_i,
-                    .idx_n_heads = i_h,
-                    .idx_head_dim = i_d,
-                    .compress_ratio = i_comp,
-                    .max_sel_blocks = max_sel,
-                    .idx_scale = idx_scale_qsa,
-                };
-                try self.device.submitKernelEx(
-                    rk.q,
-                    rk.k.qsa_idx_topk_select,
-                    .{ len_i, 1, 1 },
-                    .{ 256, 1, 1 },
-                    0,
-                    std.mem.asBytes(&tka),
-                    null,
-                    if (first_topk_sel) q_pipe else q_par,
-                );
-                first_topk_sel = false;
+                var q_off: u32 = 0;
+                while (q_off < len_i) : (q_off += q_tile_cap) {
+                    const tile_m: u32 = @min(q_tile_cap, len_i - q_off);
+                    const tile_pos: u32 = it.pos_start + q_off;
+                    const t_row: u64 = toff + q_off;
+                    const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                        .q_idx_va = rk.scratch.qsa_idx_q.va + t_row * @as(u64, i_h * i_d) * 2,
+                        .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
+                        .scores_scratch_va = rk.scratch.qsa_scores.va,
+                        .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + t_row * @as(u64, max_sel) * 4,
+                        .sel_counts_va = rk.scratch.qsa_sel_counts.va + t_row * 4,
+                        .m_tokens = tile_m,
+                        .pos_start = tile_pos,
+                        .seq_len_total = seq_len_total_i,
+                        .idx_n_heads = i_h,
+                        .idx_head_dim = i_d,
+                        .compress_ratio = i_comp,
+                        .max_sel_blocks = max_sel,
+                        .idx_scale = idx_scale_qsa,
+                    };
+                    const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (tile_pos + tile_m) / i_comp);
+                    if (n_vis_max > max_sel) {
+                        try self.device.submitKernelEx(
+                            rk.q,
+                            rk.k.qsa_idx_score_gemm,
+                            .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 },
+                            .{ prefill_threads, 1, 1 },
+                            0,
+                            std.mem.asBytes(&tka),
+                            null,
+                            q_pipe,
+                        );
+                    }
+                    try self.device.submitKernelEx(
+                        rk.q,
+                        rk.k.qsa_idx_topk_select,
+                        .{ tile_m, 1, 1 },
+                        .{ 256, 1, 1 },
+                        0,
+                        std.mem.asBytes(&tka),
+                        null,
+                        q_pipe,
+                    );
+                }
             }
         }
 
@@ -6196,7 +6239,7 @@ fn trySubmitHybridCpuTailLayer(
         }
 
         const uniq_vram = dedupActiveLocalEids(slot_gpu_rids, n_exp, ep_w, ep_rank, self.host_uniq_eids);
-        try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..uniq_vram], rk.q, m_tot > 4);
+        try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..uniq_vram], rk.q, m_tot > 12);
         if (want_lookahead) {
             try ep_r.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
         }
@@ -6465,10 +6508,9 @@ fn submitLayerMoePreRouter(
     const top_k: u32 = effectiveMoeTopk(self);
     const router_norm_flags: u32 = types.packQwen4RouterNormFlags(mc.norm_topk_prob, mc.moeRouterAlphaTrainedTopk());
     const n_exp: u32 = mc.n_routed_experts;
-    const num_layers = self.w.layers.len;
 
     var state = MoePreRouterState{};
-    const want_lookahead = self.cfg.moe_lookahead and (m_tot == 1) and (l + 1 < num_layers);
+    const want_lookahead = shouldUseMoeLookahead(self, l, m_tot);
     var mlp_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var mlp_down_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var mlp_down_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -6520,19 +6562,63 @@ fn submitLayerMoePreRouter(
         const lw = &rk.w.layers[l];
 
         if (self.w.expert_pager != null) {
-            const ra = abi.Hix2Qwen4RouterTopk8Args{
-                .x_va = rk.scratch.blk_in.va,
-                .gate_w_va = lw.moe.gate.va,
-                .out_ids_va = rk.scratch.rids.va,
-                .out_weights_va = rk.scratch.rwts.va,
-                .m_tokens = m_tot,
-                .hidden_size = H,
-                .num_experts = n_exp,
-                .top_k = top_k,
-                .norm_topk_prob = router_norm_flags,
-                .pad = 0,
-            };
-            try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, chainOpts(q_pipe, rk.k.router_topk8_chain, m_tot));
+            if (n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0)) {
+                if (m_tot <= 32 or (H & 7) != 0) {
+                    const rl = abi.Hix2Qwen4RouterLogitsArgs{
+                        .x_va = rk.scratch.blk_in.va,
+                        .gate_w_va = lw.moe.gate.va,
+                        .out_logits_va = rk.scratch.r_out.va,
+                        .m_tokens = m_tot,
+                        .hidden_size = H,
+                        .num_experts = n_exp,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.router_logits, .{ (n_exp + 7) / 8, (m_tot + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                } else {
+                    const rtr_seg = [_]abi.Hix2DenseGemmSeg{.{
+                        .x_va = rk.scratch.blk_in.va,
+                        .w_va = lw.moe.gate.va,
+                        .out_va = rk.scratch.r_out.va,
+                        .g_begin = 0,
+                        .g_end = 0,
+                        .n_rows = n_exp,
+                        .ldx = H,
+                        .ldo = n_exp,
+                        .out_f32 = 1,
+                    }};
+                    _ = try submitDenseExSplitK(self, rk, m_tot, H, &rtr_seg, null, q_pipe);
+                }
+                const rs = abi.Hix2Qwen4RouterSelectArgs{
+                    .logits_va = rk.scratch.r_out.va,
+                    .out_ids_va = rk.scratch.rids.va,
+                    .out_weights_va = rk.scratch.rwts.va,
+                    .m_tokens = m_tot,
+                    .num_experts = n_exp,
+                    .top_k = top_k,
+                    .norm_topk_prob = router_norm_flags,
+                    .pad = 0,
+                    .pad2 = 0,
+                };
+                if (m_tot > 4) {
+                    try self.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+                } else {
+                    try self.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_tot, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+                }
+            } else {
+                const ra = abi.Hix2Qwen4RouterTopk8Args{
+                    .x_va = rk.scratch.blk_in.va,
+                    .gate_w_va = lw.moe.gate.va,
+                    .out_ids_va = rk.scratch.rids.va,
+                    .out_weights_va = rk.scratch.rwts.va,
+                    .m_tokens = m_tot,
+                    .hidden_size = H,
+                    .num_experts = n_exp,
+                    .top_k = top_k,
+                    .norm_topk_prob = router_norm_flags,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, chainOpts(q_pipe, rk.k.router_topk8_chain, m_tot));
+            }
             try submitMoeAdaptiveSkipIfEnabled(self, rk, m_tot, top_k, q_pipe);
             if (want_lookahead) {
                 const pra = abi.Hix2Qwen4RouterTopk8Args{
@@ -6653,6 +6739,15 @@ fn submitLayerMoePreRouter(
     return state;
 }
 
+fn shouldUseMoeLookahead(self: anytype, l: usize, m_tot: u32) bool {
+    if (!self.cfg.moe_lookahead or m_tot != 1 or l + 1 >= self.w.layers.len) return false;
+    if (self.w.expert_pager) |*ep| {
+        const n_exp: usize = @intCast(self.w.mc.n_routed_experts);
+        if (ep.layerVramSlots(l + 1) * 4 < n_exp * 3) return false;
+    }
+    return true;
+}
+
 const PagedExpertsResult = enum {
     all_resident,
     need_sub_batches,
@@ -6691,8 +6786,7 @@ fn preparePagedLayerExperts(
     const H: u32 = mc.hidden_size;
     const top_k: u32 = effectiveMoeTopk(self);
     const pairs: u32 = m_tot * top_k;
-    const num_layers = self.w.layers.len;
-    const want_lookahead = self.cfg.moe_lookahead and (m_tot == 1) and (l + 1 < num_layers);
+    const want_lookahead = shouldUseMoeLookahead(self, l, m_tot);
     const ep0 = &(self.w.expert_pager.?);
     for (0..w) |r| {
         const rk = self.rankAt(r);
@@ -6831,7 +6925,7 @@ fn preparePagedLayerExperts(
     const uniq_n = types.dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
     const slot_budget = ep0.layerVramSlots(l);
     if (uniq_n <= slot_budget) {
-        const is_scan = (m_tot > 4);
+        const is_scan = (m_tot > 12);
         var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
         var started: usize = 0;
         errdefer for (0..started) |ri| self.rankAt(ri).w.expert_pager.?.unpinLayer(l);
@@ -8841,6 +8935,7 @@ fn forwardBatchImpl(
     var split_plans: [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan = @splat(null);
     var split_any_hit = false;
     var split_any_cap = false;
+    var use_dual_stage = false;
     errdefer {
         for (0..w) |r| {
             if (tp_capturing[r]) {
@@ -8871,7 +8966,10 @@ fn forwardBatchImpl(
                 } else if (active_capture) {
                     self.rankGraphCache(r).invalidate(tp_entries[r]);
                 }
-                if (self.rankAt(r).w.expert_pager) |*ep| ep.unpinAllLayers();
+                if (self.rankAt(r).w.expert_pager) |*ep| {
+                    if (use_dual_stage) ep.drainPrefillColdStage(self.rankAt(r).q) catch {};
+                    ep.unpinAllLayers();
+                }
             }
         }
     }
@@ -9147,7 +9245,36 @@ fn forwardBatchImpl(
             }
         }
         const num_layers = self.w.layers.len;
+        use_dual_stage = (self.w.expert_pager != null) and !use_split_graph and !active_capture and
+            (verify_opt == null) and (m_tot >= 128) and !self.rankAt(0).w.sh.moe_ep;
+        if (use_dual_stage) {
+            for (0..w) |r| {
+                if (self.rankAt(r).w.expert_pager) |*ep_r| {
+                    if (!ep_r.canUsePrefillDualStage()) {
+                        use_dual_stage = false;
+                        break;
+                    }
+                } else {
+                    use_dual_stage = false;
+                    break;
+                }
+            }
+        }
+        if (use_dual_stage) {
+            can_async_commit = false;
+            for (0..w) |r| {
+                try self.rankAt(r).w.expert_pager.?.drainAllPoolsAndUnpin();
+            }
+            for (0..w) |r| {
+                try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(0);
+            }
+        }
         for (0..num_layers) |l| {
+            if (use_dual_stage and l + 1 < num_layers) {
+                for (0..w) |r| {
+                    try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(l + 1);
+                }
+            }
             const skip_pre = use_split_graph and ((l == 0 and seg0_split_hit) or (l > 0 and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], 2 * l)));
             if (skip_pre) {
                 try replaySplitSegment(self, w, &split_plans, 2 * l, patch_data, .drain_sig, &submitted_work);
@@ -9329,6 +9456,18 @@ fn forwardBatchImpl(
                     next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, false, null, steer_ctx, io_slot, &post_state, paged_res);
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, null, steer_ctx, io_slot);
                 }
+            } else if (use_dual_stage) {
+                var pre_state = try submitLayerMoePreRouter(self, l, m_tot, w, emit_phase, null, true);
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try rk.w.expert_pager.?.waitPrefillColdStage(l, rk.q);
+                }
+                next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, null, steer_ctx, io_slot, &pre_state, .all_resident);
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try rk.w.expert_pager.?.releasePrefillColdStage(l, rk.q);
+                }
+                try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, emit_phase, null, steer_ctx, io_slot);
             } else {
                 next_hc_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot);
                 try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot);
@@ -9387,6 +9526,7 @@ fn forwardBatchImpl(
                 try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
                 submitted_work[r] = false;
                 if (rk.w.expert_pager) |*ep| {
+                    if (use_dual_stage) try ep.drainPrefillColdStage(rk.q);
                     ep.unpinAllLayers();
                     try ep.maybeRebalance();
                 }
@@ -9463,6 +9603,14 @@ fn forwardBatchImpl(
     }
 
     try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, io_slot, any_stochastic, &ple_async_active, &submitted_work);
+    if (use_dual_stage) {
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            if (rk.w.expert_pager) |*ep| {
+                try ep.drainPrefillColdStage(rk.q);
+            }
+        }
+    }
     prof_mod.usdtProbe2("hix2", "step_batch", items.len, m_tot);
     if (prof_opt) |p| {
         const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);

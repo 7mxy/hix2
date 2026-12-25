@@ -1063,28 +1063,47 @@ pub const Runner = struct {
         try self.device.copyH2D(self.buf, off, std.mem.sliceAsBytes(host));
     }
 
-    /// out_i = x * w_i^T for every projection sharing the input `x` [m, k_cols] (f16 out): one fused tiled GEMM
-    /// launch for prefill-sized batches, one fused multi-segment batched GEMV below `gemm_min_m`.
+    /// out_i = x * w_i^T for every projection sharing the input `x` [m, k_cols] (f16 out):
+    /// partitions mixed HI2 v7 / HI4 / f16 projection groups so each representation runs through
+    /// its matching path while preserving FWHT sharing among compatible HI2 v7 projections.
     fn proj(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
+        if (ps.len == 0) return;
         if (a8SimEnabled()) try self.a8SimAct(x, m, k_cols);
-        var all_hi2v7 = ps.len != 0;
-        var any_hi2v7 = false;
+        const max_segs: usize = @max(@as(usize, abi.HIX2_BATCHED_DENSE_MAX_SEGS), @as(usize, abi.HIX2_PREFILL_MAX_GEMM_SEG));
+        if (ps.len > max_segs) return error.TooManyProjections;
+        var hi2v7_ps: [max_segs]Proj = undefined;
+        var hi4_ps: [max_segs]Proj = undefined;
+        var f16_ps: [max_segs]Proj = undefined;
+        const parts = partitionProjs(ps, &hi2v7_ps, &hi4_ps, &f16_ps);
+        if (parts.n_hi2v7 > 0) try self.projHi2V7(x, m, k_cols, hi2v7_ps[0..parts.n_hi2v7]);
+        if (parts.n_hi4 > 0) try self.projHi4(x, m, k_cols, hi4_ps[0..parts.n_hi4]);
+        if (parts.n_f16 > 0) try self.projF16(x, m, k_cols, f16_ps[0..parts.n_f16]);
+    }
+
+    const ProjCounts = struct {
+        n_hi2v7: usize = 0,
+        n_hi4: usize = 0,
+        n_f16: usize = 0,
+    };
+
+    fn partitionProjs(ps: []const Proj, hi2v7_out: []Proj, hi4_out: []Proj, f16_out: []Proj) ProjCounts {
+        var c: ProjCounts = .{};
         for (ps) |p| {
-            if (p.w.hi2v7 != null) any_hi2v7 = true else all_hi2v7 = false;
+            if (p.w.hi2v7 != null) {
+                hi2v7_out[c.n_hi2v7] = p;
+                c.n_hi2v7 += 1;
+            } else if (p.w.hi4 != null) {
+                hi4_out[c.n_hi4] = p;
+                c.n_hi4 += 1;
+            } else {
+                f16_out[c.n_f16] = p;
+                c.n_f16 += 1;
+            }
         }
-        if (any_hi2v7) {
-            if (!all_hi2v7) return error.MixedHi2V7Projection;
-            return self.projHi2V7(x, m, k_cols, ps);
-        }
-        var all_hi4 = ps.len != 0;
-        var any_hi4 = false;
-        for (ps) |p| {
-            if (p.w.hi4 != null) any_hi4 = true else all_hi4 = false;
-        }
-        if (any_hi4) {
-            if (!all_hi4) return error.MixedHi4F16Projection;
-            return self.projHi4(x, m, k_cols, ps);
-        }
+        return c;
+    }
+
+    fn projF16(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
         if (m < gemm_min_m) {
             var segs: [abi.HIX2_BATCHED_DENSE_MAX_SEGS]abi.Hix2BatchedDenseSeg = undefined;
             for (ps, 0..) |p, i| segs[i] = .{ .x_va = x, .w_va = p.w.f16, .w_scale_va = 0, .out_va = p.out, .n_rows = p.n, .ldx = k_cols, .ldo = p.n, .out_f32 = 0 };
@@ -1109,51 +1128,53 @@ pub const Runner = struct {
 
     fn projHi2V7(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
         const kv7 = self.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
-        var have_quant = false;
-        var last_rot_in: u16 = 0;
-        var last_ics: u64 = 0;
-        var last_seed: u32 = 0;
-        for (ps) |p| {
-            const v7 = p.w.hi2v7.?;
-            if (v7.cols != k_cols or v7.rows != p.n) return error.InvalidHi2V7Shape;
-            if (!have_quant or v7.rot_in != last_rot_in or v7.inv_col_scale_va != last_ics or v7.col_seed != last_seed) {
-                try hi2_v7_loader.launchFwhtQuantI8(
-                    self.device,
-                    self.q,
-                    kv7,
-                    x,
-                    v7.inv_col_scale_va,
-                    self.hi2v7_x_i8,
-                    self.hi2v7_x_sc,
-                    m,
-                    k_cols,
-                    v7.rot_in,
-                    v7.col_seed,
-                    lfm3_pipe,
-                );
-                have_quant = true;
-                last_rot_in = v7.rot_in;
-                last_ics = v7.inv_col_scale_va;
-                last_seed = v7.col_seed;
-            }
-            try hi2_v7_loader.launchMatmul(
+        const max_segs: usize = @max(@as(usize, abi.HIX2_BATCHED_DENSE_MAX_SEGS), @as(usize, abi.HIX2_PREFILL_MAX_GEMM_SEG));
+        var done: [max_segs]bool = @splat(false);
+        for (ps, 0..) |first_p, i| {
+            if (done[i]) continue;
+            const first = first_p.w.hi2v7.?;
+            if (first.cols != k_cols or first.rows != first_p.n) return error.InvalidHi2V7Shape;
+            try hi2_v7_loader.launchFwhtQuantI8(
                 self.device,
                 self.q,
                 kv7,
-                v7,
+                x,
+                first.inv_col_scale_va,
                 self.hi2v7_x_i8,
                 self.hi2v7_x_sc,
-                x,
-                p.out,
                 m,
-                p.n,
                 k_cols,
-                k_cols,
-                false,
-                false,
-                true,
+                first.rot_in,
+                first.col_seed,
                 lfm3_pipe,
             );
+            for (ps[i..], i..) |p, j| {
+                if (done[j]) continue;
+                const v7 = p.w.hi2v7.?;
+                if (v7.rot_in != first.rot_in or v7.inv_col_scale_va != first.inv_col_scale_va or v7.col_seed != first.col_seed) continue;
+                if (v7.cols != k_cols or v7.rows != p.n) return error.InvalidHi2V7Shape;
+                try hi2_v7_loader.launchMatmulWithScratch(
+                    self.device,
+                    self.q,
+                    kv7,
+                    v7,
+                    self.hi2v7_x_i8,
+                    self.hi2v7_x_sc,
+                    x,
+                    p.out,
+                    self.gemm_partial,
+                    gemm_partial_bytes,
+                    m,
+                    p.n,
+                    k_cols,
+                    k_cols,
+                    false,
+                    false,
+                    true,
+                    lfm3_pipe,
+                );
+                done[j] = true;
+            }
         }
     }
 
@@ -2446,6 +2467,43 @@ test "Lfm3 SWA chunking preserves prior sliding window across ring boundaries" {
         }
         if (tc.start_pos > 0 and tc.m == 4096) try std.testing.expect(chunks >= 2);
     }
+}
+
+test "Lfm3 partitionProjs splits mixed HI2 v7, HI4, and f16 groups cleanly" {
+    const dummy_v7 = hi2_v7_loader.Hi2V7Mat{
+        .desc_va = 1,
+        .codes_va = 2,
+        .row_scale_va = 3,
+        .rows = 128,
+        .cols = 128,
+        .n_words = 32,
+        .flags = 0,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = 0,
+        .uniform_cid = 40,
+        .col_seed = 0,
+        .row_seed = 0,
+    };
+    const dummy_hi4 = Hi4Mat{ .wq = 1, .s1 = 2, .s2 = 3, .sumq = 4, .signs = 0, .rows = 128, .k = 128, .group = 16 };
+    const ps = [_]Runner.Proj{
+        .{ .w = .{ .hi2v7 = dummy_v7 }, .out = 10, .n = 128 },
+        .{ .w = .{ .f16 = 20 }, .out = 20, .n = 128 },
+        .{ .w = .{ .hi2v7 = dummy_v7 }, .out = 30, .n = 128 },
+        .{ .w = .{ .hi4 = dummy_hi4 }, .out = 40, .n = 128 },
+    };
+    var v7_buf: [8]Runner.Proj = undefined;
+    var hi4_buf: [8]Runner.Proj = undefined;
+    var f16_buf: [8]Runner.Proj = undefined;
+    const parts = Runner.partitionProjs(&ps, &v7_buf, &hi4_buf, &f16_buf);
+    try std.testing.expectEqual(@as(usize, 2), parts.n_hi2v7);
+    try std.testing.expectEqual(@as(usize, 1), parts.n_hi4);
+    try std.testing.expectEqual(@as(usize, 1), parts.n_f16);
+    try std.testing.expectEqual(@as(u64, 10), v7_buf[0].out);
+    try std.testing.expectEqual(@as(u64, 30), v7_buf[1].out);
+    try std.testing.expectEqual(@as(u64, 40), hi4_buf[0].out);
+    try std.testing.expectEqual(@as(u64, 20), f16_buf[0].out);
 }
 
 test {

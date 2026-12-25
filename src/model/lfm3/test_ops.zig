@@ -1494,10 +1494,11 @@ fn testHi2V7Lfm3PackParity(c: Ctx, io: std.Io, out: anytype) !void {
             const x_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(x_h), 256);
             const x_i8_d = try c.arena.alloc(@as(usize, m_tokens) * cols, 256);
             const x_sc_d = try c.arena.alloc(@as(usize, m_tokens) * 4, 256);
+            const f32_tmp_d = try c.arena.alloc(@as(usize, m_tokens) * rows * @sizeOf(f32), 256);
             const out_d = try c.arena.alloc(@as(usize, m_tokens) * rows * 2, 256);
 
             try hi2_v7_loader.launchFwhtQuantI8(c.device, c.q, kv7, x_d.va, mat.inv_col_scale_va, x_i8_d.va, x_sc_d.va, m_tokens, cols, mat.rot_in, mat.col_seed, .{});
-            try hi2_v7_loader.launchMatmul(c.device, c.q, kv7, mat, x_i8_d.va, x_sc_d.va, x_d.va, out_d.va, m_tokens, rows, cols, cols, false, false, true, .{});
+            try hi2_v7_loader.launchMatmulWithScratch(c.device, c.q, kv7, mat, x_i8_d.va, x_sc_d.va, x_d.va, out_d.va, f32_tmp_d.va, f32_tmp_d.size, m_tokens, rows, cols, cols, false, false, true, .{});
             try c.device.submitBarrier(c.q, &.{}, c.sig);
             try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
 
@@ -1571,8 +1572,8 @@ fn testHi2V7Lfm3PackParity(c: Ctx, io: std.Io, out: anytype) !void {
 
 fn testHi2V7OuterSvhUnrotParity(c: Ctx, io: std.Io, out: anytype) !void {
     const kv7 = c.k.hi2_v7 orelse return;
-    if (kv7.unrot_out_128 == null) {
-        try out.print("[SKIP] lfm3_hi2v7_outer_svh_rot128: unrot_out_128 kernel unavailable\n", .{});
+    if (kv7.unrot_out_128 == null or kv7.f32_to_f16 == null) {
+        try out.print("[SKIP] lfm3_hi2v7_outer_svh_rot128: unrot_out_128 or f32_to_f16 kernel unavailable\n", .{});
         return;
     }
     const a = c.allocator;
@@ -1653,10 +1654,11 @@ fn testHi2V7OuterSvhUnrotParity(c: Ctx, io: std.Io, out: anytype) !void {
             const x_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(x_h), 256);
             const x_i8_d = try c.arena.alloc(@as(usize, m_tokens) * cols, 256);
             const x_sc_d = try c.arena.alloc(@as(usize, m_tokens) * 4, 256);
+            const f32_tmp_d = try c.arena.alloc(@as(usize, m_tokens) * rows * @sizeOf(f32), 256);
             const out_d = try c.arena.alloc(@as(usize, m_tokens) * rows * 2, 256);
 
             try hi2_v7_loader.launchFwhtQuantI8(c.device, c.q, kv7, x_d.va, mat.inv_col_scale_va, x_i8_d.va, x_sc_d.va, m_tokens, cols, mat.rot_in, mat.col_seed, .{});
-            try hi2_v7_loader.launchMatmul(c.device, c.q, kv7, mat, x_i8_d.va, x_sc_d.va, x_d.va, out_d.va, m_tokens, rows, cols, cols, false, false, true, .{});
+            try hi2_v7_loader.launchMatmulWithScratch(c.device, c.q, kv7, mat, x_i8_d.va, x_sc_d.va, x_d.va, out_d.va, f32_tmp_d.va, f32_tmp_d.size, m_tokens, rows, cols, cols, false, false, true, .{});
             try c.device.submitBarrier(c.q, &.{}, c.sig);
             try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
 
@@ -1726,6 +1728,62 @@ fn testHi2V7OuterSvhUnrotParity(c: Ctx, io: std.Io, out: anytype) !void {
             const label = try std.fmt.bufPrint(&label_buf, "lfm3_hi2v7_osvh_rot128_{s}_m{d}", .{ tc.tag, m_tokens });
             try report(out, label, util.common.compareF16VsF64(got_h, ref_f64), 2e-2);
         }
+    }
+
+    // Overflow regression: pre-scale matmul computes ~86,210 (> f16 max 65,504),
+    // which must stay in f32 through unrot_out_128 + row_scale (~975.36 at idx 0, 0 elsewhere).
+    {
+        const sub_mark = c.arena.mark();
+        defer c.arena.reset(sub_mark);
+        const ov_codes = try a.alloc(u32, n_rt * n_kt * spec.n_words);
+        defer a.free(ov_codes);
+        @memset(ov_codes, 0);
+        const ov_lut: [16]i8 = @splat(127);
+        var ov_rs: [rows]f32 = @splat(0.001);
+        const ov_blob = try hi2_v7_loader.buildBlobBytes(a, .{
+            .rows = rows,
+            .cols = cols,
+            .uniform_cid = hi2_v7.V7_W4NL_PERM_CODE_ID,
+            .is_soa = false,
+            .outer_svh = true,
+            .rot_in = rot_in,
+            .rot_out = 128,
+            .blk_k = 0,
+            .codes = ov_codes,
+            .row_scale = &ov_rs,
+            .w4nl_lut = ov_lut,
+        });
+        defer a.free(ov_blob);
+        const ov_mat = try hi2_v7_loader.uploadHi2V7Blob(c.device, c.arena, ov_blob, .{}, rows, cols);
+
+        var x_h: [cols]u16 = undefined;
+        for (0..cols) |ci| {
+            const s: f32 = @floatCast(hi2_v6.pwSgnF64(@intCast(ci), hi2_v7.SEED_COL));
+            x_h[ci] = @bitCast(@as(f16, @floatCast(60.0 * s)));
+        }
+        const x_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&x_h), 256);
+        const x_i8_d = try c.arena.alloc(cols, 256);
+        const x_sc_d = try c.arena.alloc(@sizeOf(f32), 256);
+        const f32_tmp_d = try c.arena.alloc(@as(usize, rows) * @sizeOf(f32), 256);
+        const out_d = try c.arena.alloc(@as(usize, rows) * @sizeOf(u16), 256);
+
+        try hi2_v7_loader.launchFwhtQuantI8(c.device, c.q, kv7, x_d.va, 0, x_i8_d.va, x_sc_d.va, 1, cols, rot_in, hi2_v7.SEED_COL, .{});
+        try hi2_v7_loader.launchMatmulWithScratch(c.device, c.q, kv7, ov_mat, x_i8_d.va, x_sc_d.va, x_d.va, out_d.va, f32_tmp_d.va, f32_tmp_d.size, 1, rows, cols, cols, false, false, true, .{});
+        try c.device.submitBarrier(c.q, &.{}, c.sig);
+        try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
+
+        var got_h: [rows]u16 = undefined;
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(&got_h), out_d);
+        for (got_h) |hb| {
+            const fv: f32 = @floatCast(@as(f16, @bitCast(hb)));
+            if (!std.math.isFinite(fv)) {
+                try out.print("[FAIL] lfm3_hi2v7_osvh_rot128_overflow: non-finite output {e:.3}\n", .{fv});
+                return error.VerificationFailed;
+            }
+        }
+        var ref_f64: [rows]f64 = @splat(0.0);
+        ref_f64[0] = 60.0 * 127.0 * 128.0 * 0.001 * hi2_v6.pwSgnF64(0, hi2_v7.SEED_ROW_V6);
+        try report(out, "lfm3_hi2v7_osvh_rot128_overflow", util.common.compareF16VsF64(&got_h, &ref_f64), 2e-2);
     }
 }
 

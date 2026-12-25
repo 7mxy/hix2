@@ -65,6 +65,7 @@ pub const Hi2V7Kernels = struct {
     apply_epilogue: hal.KernelDesc,
     fwht_quant_i8: hal.KernelDesc,
     unrot_out_128: ?hal.KernelDesc = null,
+    f32_to_f16: ?hal.KernelDesc = null,
     is_metal: bool,
 
     pub fn load(
@@ -87,6 +88,8 @@ pub const Hi2V7Kernels = struct {
             const un = if (v6_mod) |m| device.getKernel(m, "hix2_v6_unrot_out_128") catch null else null;
             break :blk .{ fq, un };
         };
+        const cvt_mod = device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_engram_mtp.hsaco") catch null;
+        const f32_to_f16 = if (cvt_mod) |m| device.getKernel(m, "hix2_ds41_safe_scale_f32_to_f16") catch null else null;
         return .{
             .decode_to_i8 = try device.getKernel(v7_mod, "hix2_v7_decode_to_i8"),
             .gemv_w4nl_perm = try device.getKernel(v7_mod, "hix2_v7_gemv_w4nl_perm"),
@@ -99,6 +102,7 @@ pub const Hi2V7Kernels = struct {
             .apply_epilogue = try device.getKernel(v7_mod, "hix2_v7_apply_epilogue"),
             .fwht_quant_i8 = fwht_quant_i8,
             .unrot_out_128 = unrot_out_128,
+            .f32_to_f16 = f32_to_f16,
             .is_metal = is_metal,
         };
     }
@@ -662,6 +666,52 @@ pub fn launchMatmul(
     use_slc: bool,
     opts: hal.DispatchOpts,
 ) !void {
+    return launchMatmulWithScratch(
+        device,
+        q,
+        k,
+        mat,
+        x_i8_va,
+        x_sc_va,
+        x_raw_va,
+        out_va,
+        0,
+        0,
+        m_tokens,
+        out_stride,
+        x_stride,
+        x_raw_stride,
+        out_f32,
+        x_raw_f32,
+        use_slc,
+        opts,
+    );
+}
+
+/// Launches the matching HI2 v7 GEMV/GEMM kernel (plus optional `unrot_out_128` when `rot_out == 128`).
+/// For `OUTER_SVH` + `rot_out == 128` with `out_f32 == false`, keeps unscaled matmul output in `f32`
+/// inside `f32_scratch_va` (chunking tokens if needed) through `unrot_out_128(..., is_f32=1)` + row
+/// scaling, then converts `f32 -> f16` into `out_va` so pre-scale values > 65504 cannot overflow.
+pub fn launchMatmulWithScratch(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Hi2V7Kernels,
+    mat: Hi2V7Mat,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    x_raw_va: u64,
+    out_va: u64,
+    f32_scratch_va: u64,
+    f32_scratch_bytes: usize,
+    m_tokens: u32,
+    out_stride: u32,
+    x_stride: u32,
+    x_raw_stride: u32,
+    out_f32: bool,
+    x_raw_f32: bool,
+    use_slc: bool,
+    opts: hal.DispatchOpts,
+) !void {
     if (m_tokens == 0) return;
     if (!isGpuDirectCodec(mat.uniform_cid)) return error.UnsupportedHi2V7Codec;
     const outer_svh = (mat.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0;
@@ -670,65 +720,102 @@ pub fn launchMatmul(
         return error.MissingOuterSvhRowScale;
     }
 
+    const use_f32_scratch = (mat.rot_out == 128 and outer_svh and !out_f32);
+    const unrot_k_opt: ?hal.KernelDesc = if (mat.rot_out == 128)
+        k.unrot_out_128 orelse return error.MissingHi2V7Kernels
+    else
+        null;
+    const cvt_k_opt: ?hal.KernelDesc = if (use_f32_scratch) blk: {
+        if (out_stride != mat.rows) return error.UnsupportedHi2V7Stride;
+        const min_bytes = @as(usize, mat.rows) * @sizeOf(f32);
+        if (f32_scratch_va == 0 or f32_scratch_bytes < min_bytes) return error.MissingHi2V7F32Scratch;
+        break :blk k.f32_to_f16 orelse return error.MissingHi2V7Kernels;
+    } else null;
+
+    const eff_out_f32 = out_f32 or use_f32_scratch;
     var flags: u32 = 0;
     if (use_slc) flags |= abi.HIX2_HI2V7_USE_SLC_BIT;
-    if (out_f32) flags |= abi.HIX2_HI2V7_OUT_F32_BIT;
+    if (eff_out_f32) flags |= abi.HIX2_HI2V7_OUT_F32_BIT;
     if (x_raw_f32) flags |= abi.HIX2_HI2V7_X_RAW_F32_BIT;
 
-    const args = abi.Hix2Hi2V7MatmulArgs{
-        .x_i8_va = x_i8_va,
-        .x_sc_va = x_sc_va,
-        .x_raw_va = x_raw_va,
-        .desc_va = mat.desc_va,
-        .out_va = out_va,
-        .m_tokens = m_tokens,
-        .out_stride = out_stride,
-        .x_stride = x_stride,
-        .x_raw_stride = x_raw_stride,
-        .flags = flags,
-        ._pad0 = 0,
-    };
-
-    const use_gemv = (m_tokens < 4 or mat.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID);
-    const kd: hal.KernelDesc = if (use_gemv) switch (mat.uniform_cid) {
-        hi2_v7.V7_W4NL_PERM_CODE_ID => k.gemv_w4nl_perm,
-        hi2_v7.V7_MXFP_E2M1_K2_CODE_ID => k.gemv_mxfp_e2m1_k2,
-        hi2_v7.V7_MXFP_E2M1_K3_CODE_ID => k.gemv_mxfp_e2m1_k3,
-        hi2_v7.V7_DRAFT_U2_CODE_ID => k.gemv_draft_u2,
-        else => return error.UnsupportedHi2V7Codec,
-    } else switch (mat.uniform_cid) {
-        hi2_v7.V7_W4NL_PERM_CODE_ID => k.gemm_w4nl_perm,
-        hi2_v7.V7_MXFP_E2M1_K2_CODE_ID => k.gemm_mxfp_e2m1_k2,
-        hi2_v7.V7_MXFP_E2M1_K3_CODE_ID => k.gemm_mxfp_e2m1_k3,
-        else => return error.UnsupportedHi2V7Codec,
-    };
-
-    const grid: [3]u32, const block: [3]u32 = if (use_gemv)
-        .{ .{ mat.rows / 16, m_tokens, 1 }, .{ 32, 1, 1 } }
-    else if (k.is_metal)
-        .{ .{ (mat.rows + 31) / 32, (m_tokens + 15) / 16, 1 }, .{ 128, 1, 1 } }
+    const max_chunk: u32 = if (use_f32_scratch)
+        @intCast(@min(@as(usize, m_tokens), f32_scratch_bytes / (@as(usize, mat.rows) * @sizeOf(f32))))
     else
-        .{ .{ mat.rows / 16, (m_tokens + 3) / 4, 1 }, .{ 32, 1, 1 } };
+        m_tokens;
+    const raw_elem_bytes: u64 = if (x_raw_f32) 4 else 2;
 
-    try device.submitKernelEx(q, kd, grid, block, 0, std.mem.asBytes(&args), null, opts);
-
-    if (mat.rot_out == 128) {
-        const unrot_k = k.unrot_out_128 orelse return error.MissingHi2V7Kernels;
-        const tiles_out = m_tokens * (mat.rows >> 7);
-        const u_args = Hix2V6UnrotOut128Args{
-            .in_va = out_va,
-            .out_va = out_va,
-            // Under `OUTER_SVH`, `uploadHi2V7Blob` zeroes scales in the matmul descriptor and
-            // supplies the combined post-unrotation scales here; otherwise matmul already applied them.
-            .row_scale_va = mat.post_unrot_scale_va,
-            .m_tokens = m_tokens,
-            .n_cols = mat.rows,
-            .row_off = 0,
-            .seed = mat.row_seed,
-            .is_f32 = if (out_f32) 1 else 0,
-            .out_stride = out_stride,
+    var m0: u32 = 0;
+    while (m0 < m_tokens) : (m0 += max_chunk) {
+        const mc: u32 = @min(max_chunk, m_tokens - m0);
+        const mm_out_va = if (use_f32_scratch) f32_scratch_va else out_va + @as(u64, m0) * out_stride * @sizeOf(f32);
+        const mm_out_stride = if (use_f32_scratch) mat.rows else out_stride;
+        const args = abi.Hix2Hi2V7MatmulArgs{
+            .x_i8_va = x_i8_va + @as(u64, m0) * x_stride,
+            .x_sc_va = x_sc_va + @as(u64, m0) * @sizeOf(f32),
+            .x_raw_va = if (x_raw_va != 0) x_raw_va + @as(u64, m0) * x_raw_stride * raw_elem_bytes else 0,
+            .desc_va = mat.desc_va,
+            .out_va = mm_out_va,
+            .m_tokens = mc,
+            .out_stride = mm_out_stride,
+            .x_stride = x_stride,
+            .x_raw_stride = x_raw_stride,
+            .flags = flags,
+            ._pad0 = 0,
         };
-        try device.submitKernelEx(q, unrot_k, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), null, opts);
+
+        const use_gemv = (mc < 4 or mat.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID);
+        const kd: hal.KernelDesc = if (use_gemv) switch (mat.uniform_cid) {
+            hi2_v7.V7_W4NL_PERM_CODE_ID => k.gemv_w4nl_perm,
+            hi2_v7.V7_MXFP_E2M1_K2_CODE_ID => k.gemv_mxfp_e2m1_k2,
+            hi2_v7.V7_MXFP_E2M1_K3_CODE_ID => k.gemv_mxfp_e2m1_k3,
+            hi2_v7.V7_DRAFT_U2_CODE_ID => k.gemv_draft_u2,
+            else => return error.UnsupportedHi2V7Codec,
+        } else switch (mat.uniform_cid) {
+            hi2_v7.V7_W4NL_PERM_CODE_ID => k.gemm_w4nl_perm,
+            hi2_v7.V7_MXFP_E2M1_K2_CODE_ID => k.gemm_mxfp_e2m1_k2,
+            hi2_v7.V7_MXFP_E2M1_K3_CODE_ID => k.gemm_mxfp_e2m1_k3,
+            else => return error.UnsupportedHi2V7Codec,
+        };
+
+        const grid: [3]u32, const block: [3]u32 = if (use_gemv)
+            .{ .{ mat.rows / 16, mc, 1 }, .{ 32, 1, 1 } }
+        else if (k.is_metal)
+            .{ .{ (mat.rows + 31) / 32, (mc + 15) / 16, 1 }, .{ 128, 1, 1 } }
+        else
+            .{ .{ mat.rows / 16, (mc + 3) / 4, 1 }, .{ 32, 1, 1 } };
+
+        try device.submitKernelEx(q, kd, grid, block, 0, std.mem.asBytes(&args), null, opts);
+
+        if (unrot_k_opt) |unrot_k| {
+            const tiles_out = mc * (mat.rows >> 7);
+            const u_args = Hix2V6UnrotOut128Args{
+                .in_va = mm_out_va,
+                .out_va = mm_out_va,
+                // Under `OUTER_SVH`, `uploadHi2V7Blob` zeroes scales in the matmul descriptor and
+                // supplies the combined post-unrotation scales here; otherwise matmul already applied them.
+                .row_scale_va = mat.post_unrot_scale_va,
+                .m_tokens = mc,
+                .n_cols = mat.rows,
+                .row_off = 0,
+                .seed = mat.row_seed,
+                .is_f32 = if (eff_out_f32) 1 else 0,
+                .out_stride = mm_out_stride,
+            };
+            try device.submitKernelEx(q, unrot_k, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), null, opts);
+        }
+
+        if (cvt_k_opt) |cvt_k| {
+            const cvt_args = abi.Hix2Ds41SafeScaleF32ToF16Args{
+                .src_va = f32_scratch_va,
+                .dst_va = out_va + @as(u64, m0) * out_stride * @sizeOf(u16),
+                .m_tokens = mc,
+                .row_elems = mat.rows,
+                // Preserve exact IEEE round-to-nearest f32->f16 without rescaling in-range values.
+                .max_abs_target = std.math.inf(f32),
+                .pad0 = 0,
+            };
+            try device.submitKernelEx(q, cvt_k, .{ mc, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cvt_args), null, opts);
+        }
     }
 }
 
@@ -741,6 +828,7 @@ const TestFakeHal = struct {
     submit_count: usize = 0,
     last_matmul_args: ?abi.Hix2Hi2V7MatmulArgs = null,
     last_unrot_args: ?Hix2V6UnrotOut128Args = null,
+    last_cvt_args: ?abi.Hix2Ds41SafeScaleF32ToF16Args = null,
 
     fn copyH2D(ctx: *anyopaque, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
         const self: *TestFakeHal = @ptrCast(@alignCast(ctx));
@@ -791,6 +879,10 @@ const TestFakeHal = struct {
             var u: Hix2V6UnrotOut128Args = undefined;
             @memcpy(std.mem.asBytes(&u), kernarg_bytes);
             self.last_unrot_args = u;
+        } else if (kernarg_bytes.len == @sizeOf(abi.Hix2Ds41SafeScaleF32ToF16Args)) {
+            var cv: abi.Hix2Ds41SafeScaleF32ToF16Args = undefined;
+            @memcpy(std.mem.asBytes(&cv), kernarg_bytes);
+            self.last_cvt_args = cv;
         }
     }
     fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
@@ -1130,17 +1222,39 @@ test "uploadHi2V7Blob and launchMatmul apply OUTER_SVH row scales after unrot_ou
         .apply_epilogue = dummy_kd,
         .fwht_quant_i8 = dummy_kd,
         .unrot_out_128 = dummy_kd,
+        .f32_to_f16 = dummy_kd,
         .is_metal = false,
     };
 
-    // 1. OUTER_SVH without qad_scale_mult: matmul desc has zeroed scales; unrot receives row_scale_va.
+    const f32_scratch_va: u64 = 0x4000_0000;
+    const f32_scratch_bytes: usize = 2 * rows * @sizeOf(f32); // forces chunking for m=3
+
+    // 1. OUTER_SVH without qad_scale_mult: matmul desc has zeroed scales; f16 output uses f32 scratch + convert.
     const mat_outer = try uploadHi2V7Blob(fake.device(), &arena, blob_outer, .{}, rows, cols);
     const desc_outer: *const abi.Hix2Hi2V7Desc = @ptrCast(@alignCast(&backing[@intCast(mat_outer.desc_va - arena.buf.va)]));
     try std.testing.expectEqual(@as(u64, 0), desc_outer.row_scale_va);
     try std.testing.expectEqual(@as(u64, 0), desc_outer.qad_scale_mult_va);
     try std.testing.expectEqual(mat_outer.row_scale_va, mat_outer.post_unrot_scale_va);
-    try launchMatmul(fake.device(), undefined, dummy_k, mat_outer, 0, 0, 0, 0, 1, rows, cols, cols, false, false, true, .{});
+    try std.testing.expectError(
+        error.MissingHi2V7F32Scratch,
+        launchMatmul(fake.device(), undefined, dummy_k, mat_outer, 0, 0, 0, 0x5000_0000, 1, rows, cols, cols, false, false, true, .{}),
+    );
+    try std.testing.expectError(
+        error.UnsupportedHi2V7Stride,
+        launchMatmulWithScratch(fake.device(), undefined, dummy_k, mat_outer, 0, 0, 0, 0x5000_0000, f32_scratch_va, f32_scratch_bytes, 1, rows + 16, cols, cols, false, false, true, .{}),
+    );
+    fake.submit_count = 0;
+    try launchMatmulWithScratch(fake.device(), undefined, dummy_k, mat_outer, 0x6000_0000, 0x6100_0000, 0, 0x5000_0000, f32_scratch_va, f32_scratch_bytes, 3, rows, cols, cols, false, false, true, .{});
+    // 2 token chunks (mc=2, mc=1) x 3 kernels (matmul + unrot_out_128 + f32_to_f16).
+    try std.testing.expectEqual(@as(usize, 6), fake.submit_count);
+    try std.testing.expectEqual(f32_scratch_va, fake.last_matmul_args.?.out_va);
+    try std.testing.expect((fake.last_matmul_args.?.flags & abi.HIX2_HI2V7_OUT_F32_BIT) != 0);
+    try std.testing.expectEqual(@as(u32, 1), fake.last_matmul_args.?.m_tokens);
     try std.testing.expectEqual(mat_outer.row_scale_va, fake.last_unrot_args.?.row_scale_va);
+    try std.testing.expectEqual(@as(u32, 1), fake.last_unrot_args.?.is_f32);
+    try std.testing.expectEqual(f32_scratch_va, fake.last_cvt_args.?.src_va);
+    try std.testing.expectEqual(@as(u64, 0x5000_0000) + 2 * rows * @sizeOf(u16), fake.last_cvt_args.?.dst_va);
+    try std.testing.expect(std.math.isPositiveInf(fake.last_cvt_args.?.max_abs_target));
 
     // 2. OUTER_SVH with qad_scale_mult: matmul desc has zeroed scales; unrot receives row_scale * qad_scale_mult.
     const mat_qm = try uploadHi2V7Blob(fake.device(), &arena, blob_outer, .{ .qad_scale_mult = &qm }, rows, cols);

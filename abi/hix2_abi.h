@@ -5,6 +5,7 @@
 #include "common/hix2_fq4_abi.h"
 #include "common/hix2_glp_abi.h"
 #include "common/hix2_quant_abi.h"
+#include "common/hix2_hi2_v7_abi.h"
 #include "common/hix2_solospec_abi.h"
 #include "common/hix2_spec_abi.h"
 #include "glimmer/hix2_glimmer_abi.h"

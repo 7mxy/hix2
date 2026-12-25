@@ -42,6 +42,7 @@ const radix_tree = @import("mem/radix_tree.zig");
 const backend_mod = @import("model/backend.zig");
 const layer0 = @import("model/inkling2/layer0.zig");
 const hi2_v5_test = @import("model/hi2_v5_test.zig");
+const hi2_v7_test = @import("model/hi2_v7_test.zig");
 const deepseek_mxfp_test = @import("model/deepseek41/mxfp_test.zig");
 const deepseek_mxfp_moe_test = @import("model/deepseek41/mxfp_moe_test.zig");
 const deepseek41_test = @import("model/deepseek41/test_ops.zig");
@@ -1050,6 +1051,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_test_hi2v5) {
         try hi2_v5_test.runTestHi2V5(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
+    if (cli.run_test_hi2v7) {
+        try hi2_v7_test.runTestHi2V7(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+    }
     if (cli.run_test_deepseek_mxfp) {
         try deepseek_mxfp_test.runTestDeepSeekMxfp(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
@@ -1349,6 +1353,8 @@ test {
     _ = @import("server/video_container.zig");
     _ = @import("server/video_group.zig");
     _ = @import("quant/mxfp.zig");
+    _ = @import("quant/hi2_v7.zig");
+    _ = hi2_v7_test;
     _ = @import("mem/engram_prefetch.zig");
     _ = @import("mem/sparse_kv_ring.zig");
     _ = @import("model/deepseek41/config.zig");

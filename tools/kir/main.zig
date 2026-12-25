@@ -3,7 +3,7 @@
 //!   kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [options]
 //!   kir verify-isa (--asm <path> | --hsaco <path>) [--kernel <name>] [--mcpu <arch>] [--check-p2p] [--json]
 //!   kir verify-graph [--root <dir>] [--json]
-//!   kir pareto [--arch <arch>] [--op dense_gemm|hi2_v4|hi2_v5|hi2_v6|fitq|hi4|mxfp4|mxfp8] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]
+//!   kir pareto [--arch <arch>] [--op dense_gemm|hi2_v4|hi2_v5|hi2_v6|hi2_v7|fitq|hi4|mxfp4|mxfp8] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]
 
 const std = @import("std");
 pub const targets = @import("targets.zig");
@@ -507,7 +507,7 @@ fn cmdPareto(
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir pareto [--arch <gfx1030|gfx1100|...>] [--op dense_gemm|hi2_v4|hi2_v5|hi2_v6|fitq|hi4|mxfp4|mxfp8] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]\n");
+            try out.writeAll("Usage: kir pareto [--arch <gfx1030|gfx1100|...>] [--op dense_gemm|hi2_v4|hi2_v5|hi2_v6|hi2_v7|fitq|hi4|mxfp4|mxfp8] [--m <n>] [--n <n>] [--k <n>] [--num-cus <n>] [--top-k <n>] [--json]\n");
             return 0;
         } else {
             try err_w.print("Unknown pareto flag: {s}\n", .{arg});
@@ -520,7 +520,7 @@ fn cmdPareto(
         return 2;
     };
     const op = planner.parseQuantOp(op_str) orelse {
-        try err_w.print("Unsupported --op: {s} (expected dense_gemm, hi2_v4, hi2_v5, hi2_v6, fitq, hi4, mxfp4, or mxfp8)\n", .{op_str});
+        try err_w.print("Unsupported --op: {s} (expected dense_gemm, hi2_v4, hi2_v5, hi2_v6, hi2_v7, fitq, hi4, mxfp4, or mxfp8)\n", .{op_str});
         return 2;
     };
     const target = targets.specFor(arch_id);
@@ -897,6 +897,7 @@ test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and g
     try std.testing.expectEqual(planner.QuantOp.hi2_v4, planner.parseQuantOp("hi2_v4").?);
     try std.testing.expectEqual(planner.QuantOp.hi2_v5, planner.parseQuantOp("hi2_v5").?);
     try std.testing.expectEqual(planner.QuantOp.hi2_v6, planner.parseQuantOp("hi2_v6").?);
+    try std.testing.expectEqual(planner.QuantOp.hi2_v7, planner.parseQuantOp("hi2_v7").?);
     try std.testing.expectEqual(planner.QuantOp.fitq, planner.parseQuantOp("fitq").?);
     try std.testing.expectEqual(planner.QuantOp.hi4, planner.parseQuantOp("hi4").?);
     try std.testing.expectEqual(planner.QuantOp.mxfp4, planner.parseQuantOp("mxfp4").?);
@@ -907,7 +908,7 @@ test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and g
     var gfx1100_top_score: f64 = 0.0;
     for ([_]targets.ArchId{ .gfx1030, .gfx1100, .gfx1201 }) |aid| {
         const tgt = targets.specFor(aid);
-        for ([_]planner.QuantOp{ .hi2_v4, .hi2_v5, .hi2_v6, .fitq }) |op| {
+        for ([_]planner.QuantOp{ .hi2_v4, .hi2_v5, .hi2_v6, .hi2_v7, .fitq }) |op| {
             var pool = try planner.enumerateQuantCandidates(std.testing.allocator, tgt, op, 512, 4096, 4096, tgt.default_cus);
             defer pool.deinit(std.testing.allocator);
             try std.testing.expect(pool.schedules.len > 0);
@@ -917,6 +918,7 @@ test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and g
                     .hi2_v4 => .hi2_v4,
                     .hi2_v5 => .hi2_v5,
                     .hi2_v6 => .hi2_v6,
+                    .hi2_v7 => .hi2_v7,
                     .fitq => .fitq,
                     else => unreachable,
                 };

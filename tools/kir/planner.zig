@@ -78,6 +78,7 @@ pub const QuantScheme = enum {
     hi2_v4,
     hi2_v5,
     hi2_v6,
+    hi2_v7,
     fitq,
     i8,
     i4,
@@ -90,6 +91,7 @@ pub const QuantOp = enum {
     hi2_v4,
     hi2_v5,
     hi2_v6,
+    hi2_v7,
     fitq,
     hi4,
     mxfp4,
@@ -105,6 +107,7 @@ pub fn parseQuantOp(raw: []const u8) ?QuantOp {
     if (std.mem.eql(u8, raw, "hi2_v4")) return .hi2_v4;
     if (std.mem.eql(u8, raw, "hi2_v5")) return .hi2_v5;
     if (std.mem.eql(u8, raw, "hi2_v6")) return .hi2_v6;
+    if (std.mem.eql(u8, raw, "hi2_v7")) return .hi2_v7;
     if (std.mem.eql(u8, raw, "fitq")) return .fitq;
     if (std.mem.eql(u8, raw, "hi4")) return .hi4;
     if (std.mem.eql(u8, raw, "mxfp4")) return .mxfp4;
@@ -1045,6 +1048,56 @@ const V6_PLAIN8_DECODER = QuantDecoderSpec{
     .use_lut = false,
 };
 
+const V7_W4NL_DECODER = QuantDecoderSpec{
+    .scheme = .hi2_v7,
+    .bits = 4,
+    .group_size = 16,
+    .hadamard_len = 128,
+    .use_sdot4 = true,
+    .use_lut = true,
+    .uniform_cid = 40,
+};
+
+const V7_E2M1_K2_DECODER = QuantDecoderSpec{
+    .scheme = .hi2_v7,
+    .bits = 2,
+    .group_size = 16,
+    .hadamard_len = 128,
+    .use_sdot4 = true,
+    .use_lut = true,
+    .uniform_cid = 41,
+};
+
+const V7_E2M1_K3_DECODER = QuantDecoderSpec{
+    .scheme = .hi2_v7,
+    .bits = 3,
+    .group_size = 16,
+    .hadamard_len = 128,
+    .use_sdot4 = true,
+    .use_lut = true,
+    .uniform_cid = 42,
+};
+
+const V7_DRAFT_U2_DECODER = QuantDecoderSpec{
+    .scheme = .hi2_v7,
+    .bits = 2,
+    .group_size = 128,
+    .hadamard_len = 128,
+    .use_sdot4 = true,
+    .use_lut = false,
+    .uniform_cid = 43,
+};
+
+const HI2_V7_KERNELS = [_]QuantKernelDef{
+    .{ .name = "hix2_v7_gemv_w4nl_perm", .kind = .gemv, .threads = 32, .bm = 1, .bn = 16, .bk = 16, .tm = 1, .tn = 1, .base_vgprs = 56, .decoder = V7_W4NL_DECODER },
+    .{ .name = "hix2_v7_gemv_mxfp_e2m1_k2", .kind = .gemv, .threads = 32, .bm = 1, .bn = 16, .bk = 16, .tm = 1, .tn = 1, .base_vgprs = 56, .decoder = V7_E2M1_K2_DECODER },
+    .{ .name = "hix2_v7_gemv_mxfp_e2m1_k3", .kind = .gemv, .threads = 32, .bm = 1, .bn = 16, .bk = 16, .tm = 1, .tn = 1, .base_vgprs = 56, .decoder = V7_E2M1_K3_DECODER },
+    .{ .name = "hix2_v7_gemv_draft_u2", .kind = .gemv, .threads = 32, .bm = 1, .bn = 16, .bk = 128, .tm = 1, .tn = 1, .base_vgprs = 56, .decoder = V7_DRAFT_U2_DECODER },
+    .{ .name = "hix2_v7_gemm_w4nl_perm", .kind = .gemm, .threads = 32, .bm = 4, .bn = 16, .bk = 16, .tm = 4, .tn = 1, .base_vgprs = 64, .decoder = V7_W4NL_DECODER },
+    .{ .name = "hix2_v7_gemm_mxfp_e2m1_k2", .kind = .gemm, .threads = 32, .bm = 4, .bn = 16, .bk = 16, .tm = 4, .tn = 1, .base_vgprs = 64, .decoder = V7_E2M1_K2_DECODER },
+    .{ .name = "hix2_v7_gemm_mxfp_e2m1_k3", .kind = .gemm, .threads = 32, .bm = 4, .bn = 16, .bk = 16, .tm = 4, .tn = 1, .base_vgprs = 64, .decoder = V7_E2M1_K3_DECODER },
+};
+
 const HI4_DECODER = QuantDecoderSpec{
     .scheme = .i4,
     .bits = 4,
@@ -1214,6 +1267,7 @@ pub fn enumerateQuantCandidates(
         .hi2_v4 => &HI2_V4_KERNELS,
         .hi2_v5 => &HI2_V5_KERNELS,
         .hi2_v6 => &HI2_V6_KERNELS,
+        .hi2_v7 => &HI2_V7_KERNELS,
         .fitq => &FITQ_KERNELS,
         .hi4 => &HI4_KERNELS,
         .mxfp4 => &MXFP4_KERNELS,

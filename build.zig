@@ -1015,6 +1015,70 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
     });
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/hi2_v7.hip", "hi2_v7", isa_audit_step, &.{
+        .{
+            .name = "hix2_v7_decode_to_i8",
+            .max_vgprs = if (is_rdna3) "72" else "64",
+            .max_sgprs = "96",
+            .require_insns = &.{"v_perm_b32"},
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_w4nl_perm",
+            .max_vgprs = if (is_rdna3) "72" else "64",
+            .max_sgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_mxfp_e2m1_k2",
+            .max_vgprs = if (is_rdna3) "72" else "64",
+            .max_sgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_mxfp_e2m1_k3",
+            .max_vgprs = if (is_rdna3) "72" else "64",
+            .max_sgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_draft_u2",
+            .max_vgprs = if (is_rdna3) "72" else "64",
+            .max_sgprs = "96",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemm_w4nl_perm",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .max_sgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemm_mxfp_e2m1_k2",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .max_sgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemm_mxfp_e2m1_k3",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .max_sgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_apply_epilogue",
+            .max_vgprs = "48",
+            .max_sgprs = "64",
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+    });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/vocab_head.hip", "vocab_head", isa_audit_step, &.{
         .{
             .name = "hix2_kir_vocab_lm_head_quant_a16",
@@ -2340,6 +2404,7 @@ fn buildMetalModule(
         "abi/hix2_abi.h",
         "abi/common/hix2_common_abi.h",
         "abi/common/hix2_quant_abi.h",
+        "abi/common/hix2_hi2_v7_abi.h",
         "abi/common/hix2_spec_abi.h",
         "abi/lfm3/hix2_lfm3_abi.h",
         "abi/deepseek41/hix2_deepseek41_abi.h",
@@ -2385,6 +2450,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/lfm3/lfm3_vision.metal", .stem = "lfm3_vision" },
         .{ .src = "kernels/metal/lfm3/lfm3_audio.metal", .stem = "lfm3_audio" },
         .{ .src = "kernels/metal/quant/hi2_v6_metal.metal", .stem = "hi2_v6" },
+        .{ .src = "kernels/metal/hi2_v7.metal", .stem = "hi2_v7" },
         .{ .src = "kernels/metal/quant/mxfp_metal.metal", .stem = "mxfp_gemm" },
         .{ .src = "kernels/metal/deepseek41/dsv41_mhc.metal", .stem = "dsv41_mhc" },
         .{ .src = "kernels/metal/deepseek41/dsv41_sparse_mla.metal", .stem = "dsv41_sparse_mla" },
@@ -2848,6 +2914,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const hi2_v7_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hi2_v7_unit_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const engram_prefetch_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/mem/engram_prefetch.zig"),
@@ -3065,6 +3138,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(qwen4_ngram_tests).step);
     }
     test_step.dependOn(&b.addRunArtifact(mxfp_tests).step);
+    test_step.dependOn(&b.addRunArtifact(hi2_v7_tests).step);
     test_step.dependOn(&b.addRunArtifact(engram_prefetch_tests).step);
     test_step.dependOn(&b.addRunArtifact(step_pipeline_tests).step);
     test_step.dependOn(&b.addRunArtifact(wait_queue_tests).step);

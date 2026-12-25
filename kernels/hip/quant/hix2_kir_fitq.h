@@ -103,16 +103,25 @@ __device__ __forceinline__ uint32_t fitq_word_syav_phase(uint32_t x, int p) {
     return (r1 & 0x87878787u) * 0x11u + r1;
 }
 
+inline constexpr uint32_t kFitqCoarseK0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+inline constexpr uint32_t kFitqCoarseK1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+
+__device__ __forceinline__ uint32_t fitq_nib(uint32_t u) {
+    return (u & 0x0F0F0F0Fu) + ((u >> 4) & 0x0F0F0F0Fu);
+}
+
+__device__ __forceinline__ uint32_t fitq_shfl(uint32_t val, uint32_t lane_idx) {
+    return static_cast<uint32_t>(__shfl(static_cast<int>(val), static_cast<int>(lane_idx), 32));
+}
+
 template <bool IsQ2>
 __device__ __forceinline__ uint32_t fitq_coarse_phase(uint32_t x, int p) {
-    static constexpr uint32_t K0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
-    static constexpr uint32_t K1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
-    const uint32_t A = x * K0[p];
+    const uint32_t A = x * kFitqCoarseK0[p];
     if constexpr (IsQ2) {
-        return (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+        return fitq_nib(A);
     } else {
-        const uint32_t B = x * K1[p];
-        return (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+        const uint32_t B = x * kFitqCoarseK1[p];
+        return fitq_nib(A) + (B & 0x0F0F0F0Fu);
     }
 }
 
@@ -162,8 +171,8 @@ __device__ __forceinline__ FitqLanePlan fitq_make_lane_plan(uint32_t r, uint32_t
 __device__ __forceinline__ uint32_t fitq_shfl_wf5(
     uint32_t wf0, uint32_t wf1, uint32_t half_base, uint32_t idx) {
     const uint32_t src = half_base | (idx & 15u);
-    const uint32_t a = static_cast<uint32_t>(__shfl(static_cast<int>(wf0), static_cast<int>(src), 32));
-    const uint32_t b = static_cast<uint32_t>(__shfl(static_cast<int>(wf1), static_cast<int>(src), 32));
+    const uint32_t a = fitq_shfl(wf0, src);
+    const uint32_t b = fitq_shfl(wf1, src);
     return (idx < 16u) ? a : b;
 }
 

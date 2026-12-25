@@ -55,7 +55,8 @@ fn v5InputQuantMatches(a: types.V5WeightHandle, b: types.V5WeightHandle) bool {
     if (a.version != b.version) return false;
     if (a.isGgml()) return a.kCols() == b.kCols();
     if (a.isFitq()) {
-        return a.fitq_desc0.k_cols == b.fitq_desc0.k_cols and
+        return a.isFitq2() == b.isFitq2() and
+            a.fitq_desc0.k_cols == b.fitq_desc0.k_cols and
             a.fitq_desc0.rot_in == b.fitq_desc0.rot_in and
             a.fitq_desc0.sign_in_va == b.fitq_desc0.sign_in_va;
     }
@@ -413,8 +414,59 @@ fn canUseGgmlCtaSk4(m_tokens: u32, r_total: u32, k_cols: u32) bool {
     return m_tokens > 0 and m_tokens <= 4 and k_cols >= 512 and r_total <= 16384 and ((r_total + 63) / 64) >= 8;
 }
 
-fn chooseBlockedDenseSplitK(
+fn fitqCodeBpwX16(code: u32) u32 {
+    return switch (code) {
+        abi.HIX2_FITQ_CODE_FQ0P5 => 8,
+        abi.HIX2_FITQ_CODE_FQ0P75 => 12,
+        abi.HIX2_FITQ_CODE_FQ1 => 16,
+        abi.HIX2_FITQ_CODE_FQ1P25 => 20,
+        abi.HIX2_FITQ_CODE_FQ1P5 => 24,
+        abi.HIX2_FITQ_CODE_FQ1P75 => 28,
+        abi.HIX2_FITQ_CODE_FQ2 => 32,
+        abi.HIX2_FITQ_CODE_FQ2P5 => 40,
+        abi.HIX2_FITQ_CODE_FQ3 => 48,
+        abi.HIX2_FITQ_CODE_FQ3P5 => 56,
+        abi.HIX2_FITQ_CODE_FQ4 => 64,
+        abi.HIX2_FITQ_CODE_FQ4P5 => 72,
+        abi.HIX2_FITQ_CODE_FQ5 => 80,
+        abi.HIX2_FITQ_CODE_FQ5P5 => 88,
+        abi.HIX2_FITQ_CODE_FQ6 => 96,
+        abi.HIX2_FITQ_CODE_PLAIN8, abi.HIX2_FITQ_CODE_V2_PLAIN8 => 128,
+        abi.HIX2_FITQ_CODE_T2 => 32,
+        abi.HIX2_FITQ_CODE_T2P5 => 40,
+        abi.HIX2_FITQ_CODE_T3 => 48,
+        abi.HIX2_FITQ_CODE_T3P5 => 56,
+        abi.HIX2_FITQ_CODE_T4 => 64,
+        abi.HIX2_FITQ_CODE_T5 => 80,
+        abi.HIX2_FITQ_CODE_T6 => 96,
+        else => 64,
+    };
+}
+
+fn fitqUseSlc(
+    spec: arch_spec.ArchSpec,
+    is_v2: bool,
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    code: u32,
+    expert_mod: u32,
+    is_moe: bool,
+) u32 {
+    // RDNA1 (gfx1011) has no Infinity Cache / MALL; keep use_slc=0 on FITQ 2.0.
+    if (is_v2 and spec.l3_infinity_cache_mb == 0) return 0;
+    const bpw_x16 = if (is_v2) fitqCodeBpwX16(code) else 64;
+    const stream = if (is_moe)
+        arch_spec.useSlcForMoe(spec, m_tokens, expert_mod, r_total, k_cols, bpw_x16)
+    else
+        arch_spec.useSlcForMatrix(spec, m_tokens, 4, r_total, k_cols, bpw_x16, m_tokens > 1);
+    return if (stream) 1 else 0;
+}
+
+fn chooseBlockedGemmSplitK(
     blk_k: u32,
+    bm: u32,
+    bn: u32,
     m_tokens: u32,
     r_total: u32,
     k_cols: u32,
@@ -423,8 +475,6 @@ fn chooseBlockedDenseSplitK(
 ) u32 {
     const n_kb: u32 = k_cols / blk_k;
     if (n_kb < 4 or k_cols < 512) return 1;
-    const bm: u32 = if (m_tokens <= 16) 16 else 32;
-    const bn: u32 = if (m_tokens <= 16) 128 else 64;
     const gx: u32 = (m_tokens + bm - 1) / bm;
     const g_r: u32 = (r_total + bn - 1) / bn;
     const ctas: u32 = gx * g_r;
@@ -442,6 +492,19 @@ fn chooseBlockedDenseSplitK(
         }
     }
     return 1;
+}
+
+fn chooseBlockedDenseSplitK(
+    blk_k: u32,
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    cu_count: u32,
+    max_partial_elems: usize,
+) u32 {
+    const bm: u32 = if (m_tokens <= 16) 16 else 32;
+    const bn: u32 = if (m_tokens <= 16) 128 else 64;
+    return chooseBlockedGemmSplitK(blk_k, bm, bn, m_tokens, r_total, k_cols, cu_count, max_partial_elems);
 }
 
 fn chooseGgmlDenseSplitK(
@@ -612,6 +675,23 @@ pub fn submitFitqQuantA8(
     opts: hal.DispatchOpts,
 ) !void {
     if (n_rows == 0) return;
+    if (vh.isFitq2()) {
+        if (!rk.k.fitq2.loaded) return error.MissingKernelModule;
+        const args = abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_va,
+            .sign_in_va = vh.fitq_desc0.sign_in_va,
+            .out_i8_va = out_i8_va,
+            .out_sc_va = out_sc_va,
+            .out_sum_va = out_sum_va,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .rot_in = vh.fitq_desc0.rot_in,
+            .x_stride = x_stride,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.fitq2.quant_a8_blk128, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        return;
+    }
     if (!rk.k.fitq.loaded) return error.MissingKernelModule;
     const args = abi.Hix2FitqQuantA8Args{
         .x_va = x_va,
@@ -645,21 +725,20 @@ fn submitFitqMoeMatmul(
     opts: hal.DispatchOpts,
 ) !void {
     if (pairs == 0) return;
-    if (!rk.k.fitq.loaded) return error.MissingKernelModule;
+    const is_v2 = vh.isFitq2();
+    if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
     const fd0 = vh.fitq_desc0;
     const g_r = (fd0.r_total + 63) / 64;
     const use_sk4 = canUseGgmlCtaSk4(pairs, fd0.r_total, fd0.k_cols);
     const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
-    const fitq_slc: u32 = if (if (rids_va != 0)
-        arch_spec.useSlcForMoe(spec, pairs / @max(@as(u32, 1), x_src_div), expert_mod, fd0.r_total, fd0.k_cols, 64)
-    else
-        arch_spec.useSlcForMatrix(spec, pairs, 4, fd0.r_total, fd0.k_cols, 64, pairs > 1)) 1 else 0;
-    var mask: u8 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u8, 1) << @intCast(fd0.code));
+    const gemv_m_tok = if (rids_va != 0) pairs / @max(@as(u32, 1), x_src_div) else pairs;
+    var mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(fd0.code));
     var first_launch = true;
     while (mask != 0) {
         const cid: u32 = @ctz(mask);
         mask &= mask - 1;
-        const fk = rk.k.fitq.forCode(cid);
+        const fk = if (is_v2) rk.k.fitq2.forCode(cid) else rk.k.fitq.forCode(cid);
+        const fitq_slc = fitqUseSlc(spec, is_v2, gemv_m_tok, fd0.r_total, fd0.k_cols, cid, expert_mod, rids_va != 0);
         const launch_opts = if (first_launch) opts else q_par;
         first_launch = false;
         switch (mode) {
@@ -914,6 +993,7 @@ pub fn submitV5DenseMatmulGroup(
     var sk_is_v6: [types.v5_splitk_slots]bool = @splat(false);
     var sk_is_ggml: [types.v5_splitk_slots]bool = @splat(false);
     var sk_is_fitq: [types.v5_splitk_slots]bool = @splat(false);
+    var sk_is_fitq2: [types.v5_splitk_slots]bool = @splat(false);
     var any_splitk = false;
     var tp_plans: [types.v5_splitk_slots]?hi2_v6_twopass.TwoPassPlan = @splat(null);
     var any_twopass = false;
@@ -1031,9 +1111,10 @@ pub fn submitV5DenseMatmulGroup(
             continue;
         }
         if (op.vh.isFitq()) {
-            if (!rk.k.fitq.loaded) return error.MissingKernelModule;
+            const is_v2 = op.vh.isFitq2();
+            if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
             const fd0 = op.vh.fitq_desc0;
-            const fk = rk.k.fitq.forCode(fd0.code);
+            const fk = if (is_v2) rk.k.fitq2.forCode(fd0.code) else rk.k.fitq.forCode(fd0.code);
             if (m_tokens <= 4) {
                 const use_sk4 = canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
                 const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
@@ -1049,7 +1130,7 @@ pub fn submitV5DenseMatmulGroup(
                     .expert_mod = 1,
                     .x_src_div = 1,
                     .out_f32 = @intFromBool(op.out_f32),
-                    .use_slc = if (arch_spec.useSlcForMatrix(fitq_spec, m_tokens, 4, fd0.r_total, fd0.k_cols, 64, m_tokens > 1)) 1 else 0,
+                    .use_slc = fitqUseSlc(fitq_spec, is_v2, m_tokens, fd0.r_total, fd0.k_cols, fd0.code, 1, false),
                 };
                 try self.device.submitKernelEx(
                     rk.q,
@@ -1062,13 +1143,19 @@ pub fn submitV5DenseMatmulGroup(
                     opts,
                 );
             } else {
-                const sk = chooseBlockedDenseSplitK(64, m_tokens, fd0.r_total, fd0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);
-                sks[i] = sk;
-                sk_is_fitq[i] = true;
-                if (sk > 1) any_splitk = true;
                 const is_bm16 = (m_tokens <= 16);
                 const is_bm64 = (m_tokens > 32);
-                const gx: u32 = if (is_bm16) 1 else if (is_bm64) (m_tokens + 63) / 64 else (m_tokens + 31) / 32;
+                const bm: u32 = if (is_bm16) 16 else if (is_bm64) 64 else 32;
+                const bn: u32 = if (is_bm16) 128 else 64;
+                const sk = if (is_v2)
+                    chooseBlockedGemmSplitK(128, bm, bn, m_tokens, fd0.r_total, fd0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS)
+                else
+                    chooseBlockedDenseSplitK(64, m_tokens, fd0.r_total, fd0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);
+                sks[i] = sk;
+                sk_is_fitq[i] = true;
+                sk_is_fitq2[i] = is_v2;
+                if (sk > 1) any_splitk = true;
+                const gx: u32 = (m_tokens + bm - 1) / bm;
                 const gy: u32 = if (is_bm16) (fd0.r_total + 127) / 128 else g_r;
                 const nt: u32 = if (is_bm64) 256 else 128;
                 const kern = if (is_bm16)
@@ -1299,7 +1386,7 @@ pub fn submitV5DenseMatmulGroup(
         const red_args = makeV5SplitKReduceArgs(
             rk.scratch.v5_splitk_partials[i].va,
             if ((sk_is_v6[i] and op.vh.needsPostUnrotRowScale()) or sk_is_ggml[i]) 0 else if (sk_is_fitq[i]) op.vh.fitq_desc0.eff_scale_va else d0.row_scale_va,
-            if (sk_is_ggml[i]) 0 else op.x_sc_va,
+            if (sk_is_ggml[i] or sk_is_fitq2[i]) 0 else op.x_sc_va,
             op.out_va,
             m_tokens,
             d0.r_total,
@@ -1307,7 +1394,9 @@ pub fn submitV5DenseMatmulGroup(
             sk,
             op.out_f32,
         );
-        const red_kern = if (sk_is_fitq[i])
+        const red_kern = if (sk_is_fitq2[i])
+            rk.k.fitq2.splitk_reduce
+        else if (sk_is_fitq[i])
             rk.k.fitq.splitk_reduce
         else if (sk_is_ggml[i])
             rk.k.ggml.splitk_reduce
@@ -1364,7 +1453,8 @@ pub fn submitV5Unrot(
     const d0 = vh.desc0;
     if (d0.rot_out <= 1) return;
     if (vh.isFitq()) {
-        if (!rk.k.fitq.loaded) return error.MissingKernelModule;
+        const is_v2 = vh.isFitq2();
+        if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
         const n_cols = vh.fitq_desc0.r_total;
         const u_fitq = abi.Hix2FitqUnrotOutArgs{
             .y_va = out_va,
@@ -1378,7 +1468,8 @@ pub fn submitV5Unrot(
             .expert_mod = 0,
             .is_f32 = if (out_f32) 1 else 0,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.fitq.unrot_out, .{ (n_cols + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&u_fitq), null, opts);
+        const unrot_k = if (is_v2) rk.k.fitq2.unrot_out else rk.k.fitq.unrot_out;
+        try self.device.submitKernelEx(rk.q, unrot_k, .{ (n_cols + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&u_fitq), null, opts);
         return;
     }
     const eff_stride: u32 = if (out_stride == d0.r_total or m_tokens == 1) 0 else out_stride;
@@ -1755,7 +1846,8 @@ pub fn advanceSharedExpert(
         },
         .fwht_down => {
             if (moe.sh_down.isFitq()) {
-                if (!rk.k.fitq.loaded) return error.MissingKernelModule;
+                const is_v2 = moe.sh_down.isFitq2();
+                if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
                 const sw_args = abi.Hix2FitqSwigluQuantA8Args{
                     .gate_up_va = rk.scratch.sh_gu.va,
                     .w13_descs_va = 0,
@@ -1769,7 +1861,8 @@ pub fn advanceSharedExpert(
                     .expert_mod = 1,
                     .gate_up_stride = 2 * sh_inter,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.fitq.swiglu_quant_a8, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, opts);
+                const sw_k = if (is_v2) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
+                try self.device.submitKernelEx(rk.q, sw_k, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, opts);
             } else if (moe.sh_down.isGgml()) {
                 try submitGgmlQuantA8(self, rk, rk.scratch.sh_gu.va, rk.scratch.sh_x_i8.va, rk.scratch.sh_x_sc.va, rk.scratch.sh_x_sum.va, m, sh_inter, abi.HIX2_ACT_SWIGLU_PLAIN, 2 * sh_inter, opts);
             } else {
@@ -1989,6 +2082,13 @@ fn shouldDeferWaveW2Unrot(rot_out: u32) bool {
     return rot_out > 1;
 }
 
+fn shouldDeferWaveW2UnrotHandle(w2: types.V5WeightHandle) bool {
+    // FITQ/FITQ2 stores per-expert out_signs_va inside evictable VRAM slots,
+    // so W2 unrotation must run per wave while that wave's slots remain pinned.
+    if (w2.isFitq()) return false;
+    return shouldDeferWaveW2Unrot(w2.desc0.rot_out);
+}
+
 fn canDeferW2Unrot(
     w: usize,
     need_sub_batches: bool,
@@ -2068,6 +2168,7 @@ pub fn submitRoutedMoeWave(
 
     const is_ggml_moe = lw.moe.w13.isGgml();
     const is_fitq_moe = lw.moe.w13.isFitq();
+    const is_fitq2_moe = lw.moe.w13.isFitq2() or lw.moe.w2.isFitq2();
     if (!early_fwht_w13) {
         if (is_fitq_moe) {
             try submitFitqQuantA8(self, rk, blk_in_va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tokens, H, H, q_pipe);
@@ -2142,7 +2243,8 @@ pub fn submitRoutedMoeWave(
                     .expert_mod = fitq_ep_mod,
                     .gate_up_stride = 2 * inter,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.fitq.swiglu_quant_a8, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
+                const sw_k = if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
+                try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 try submitFitqMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp_local_q, 0, q_pipe);
             } else {
@@ -2154,7 +2256,16 @@ pub fn submitRoutedMoeWave(
             }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         } else {
-            const tile_bm: u32 = if (pairs <= n_exp * 12) 16 else if (pairs <= n_exp * 32) 32 else 64;
+            const is_rdna2_f = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+            const bm16_max_pairs: u32 = n_exp_local_q * (if (is_fitq2_moe and is_rdna2_f) @as(u32, 2) else 12);
+            const tile_bm: u32 = if (pairs <= bm16_max_pairs)
+                16
+            else if ((is_fitq2_moe or m_tokens >= 256) and (pairs > n_exp_local_q * 12 or (n_exp_local_q == 512 and m_tokens >= 256 and pairs >= n_exp_local_q * 8)))
+                64
+            else if (pairs <= n_exp_local_q * 32)
+                32
+            else
+                64;
             const sa_opts = if (!early_fwht_w13 and sh_state != null) q_par else q_pipe;
             const max_g_mem: u32 = if (n_exp > 0 and n_exp <= 512)
                 @intCast(@min(@as(usize, 32), rk.scratch.gu.size / (@as(usize, n_exp) * 4)))
@@ -2215,7 +2326,8 @@ pub fn submitRoutedMoeWave(
                     .expert_mod = fitq_ep_mod,
                     .gate_up_stride = 2 * inter,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.fitq.swiglu_quant_a8, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
+                const sw_k = if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
+                try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 try submitFitqMoeMatmul(self, rk, lw.moe.w2, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp_local_q, moe_grid_x, q_pipe);
             } else {
@@ -2227,7 +2339,7 @@ pub fn submitRoutedMoeWave(
             }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
-        if (is_fitq_moe and lw.moe.w2.fitq_has_out_rot) {
+        if (!defer_w2_unrot and is_fitq_moe and lw.moe.w2.fitq_has_out_rot) {
             const ur_fitq = abi.Hix2FitqUnrotOutArgs{
                 .y_va = r_out_va,
                 .out_signs_va = 0,
@@ -2240,7 +2352,8 @@ pub fn submitRoutedMoeWave(
                 .expert_mod = fitq_ep_mod,
                 .is_f32 = 0,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.fitq.unrot_out, .{ (H + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_fitq), null, q_pipe);
+            const unrot_k = if (is_fitq2_moe) rk.k.fitq2.unrot_out else rk.k.fitq.unrot_out;
+            try self.device.submitKernelEx(rk.q, unrot_k, .{ (H + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_fitq), null, q_pipe);
         }
         if (sh_state) |ss| {
             while (ss.* != .done) {
@@ -5872,7 +5985,7 @@ fn submitQwen4ExpertWave(
     var ep_r = &(rk.w.expert_pager.?);
     try ep_r.prepareLayerExpertsEx(l, wave_eids, rk.q, true);
     try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(wave_rids));
-    try submitRoutedMoeWave(self, rk, lw, rk.scratch.blk_in.va, rk.scratch.rids.va, rk.scratch.r_out.va, m_tot, pairs, active_pairs, @intCast(wave_eids.len), sh_state, use_early_fwht, shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out), false);
+    try submitRoutedMoeWave(self, rk, lw, rk.scratch.blk_in.va, rk.scratch.rids.va, rk.scratch.r_out.va, m_tot, pairs, active_pairs, @intCast(wave_eids.len), sh_state, use_early_fwht, shouldDeferWaveW2UnrotHandle(lw.moe.w2), false);
     if (wait_after) {
         try self.device.submitBarrier(rk.q, &.{}, rk.sig);
         try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
@@ -6840,6 +6953,7 @@ fn preparePagedLayerExperts(
     l: usize,
     m_tot: u32,
     w: usize,
+    is_verify: bool,
     state: *MoePreRouterState,
 ) !PagedExpertsResult {
     const mc = &self.w.mc;
@@ -6985,7 +7099,7 @@ fn preparePagedLayerExperts(
     const uniq_n = types.dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
     const slot_budget = ep0.layerVramSlots(l);
     if (uniq_n <= slot_budget) {
-        const is_scan = (m_tot > 12);
+        const is_scan = (m_tot > 12) and !is_verify;
         var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
         var started: usize = 0;
         errdefer for (0..started) |ri| self.rankAt(ri).w.expert_pager.?.unpinLayer(l);
@@ -7135,7 +7249,7 @@ fn finishLayerMoePostRouter(
                     }
                     // Restore unmasked router IDs on EP ranks so moe_combine_ep and deferred W2 unrot see all local experts.
                     try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_rids[0..pairs_usize]));
-                    if (shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out)) {
+                    if (shouldDeferWaveW2UnrotHandle(lw.moe.w2)) {
                         const ep_bits: u32 = (@as(u32, rk.w.sh.moe_ep_world) << 8) | (@as(u32, rk.w.sh.moe_ep_rank) << 16);
                         try submitRoutedW2Unrot(self, rk, lw, rk.scratch.rids.va, rk.scratch.r_out.va, pairs, H, ep_bits);
                     }
@@ -7231,7 +7345,7 @@ fn finishLayerMoePostRouter(
                                 @intCast(w_end - w_start),
                                 if (wave_idx == 0) &state.sh_states[r] else null,
                                 (wave_idx == 0) and state.early_fwht_w13[r],
-                                shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out),
+                                shouldDeferWaveW2UnrotHandle(lw.moe.w2),
                                 false,
                             );
                             if (more_waves) {
@@ -7253,8 +7367,13 @@ fn finishLayerMoePostRouter(
                     for (0..w) |r| {
                         const rk = self.rankAt(r);
                         const lw = &rk.w.layers[l];
-                        if (shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out)) {
+                        if (shouldDeferWaveW2UnrotHandle(lw.moe.w2)) {
                             if (lw.moe.w2.isV6() or use_batched_rids) {
+                                if (!use_batched_rids) {
+                                    // Unbatched waves reuse scratch.rids; wait for the last wave before restoring host_rids.
+                                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                                    try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                                }
                                 try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_rids[0..pairs_usize]));
                             }
                             try submitRoutedW2Unrot(self, rk, lw, rk.scratch.rids.va, rk.scratch.r_out.va, pairs, H, 0);
@@ -7432,10 +7551,11 @@ pub fn submitLayerMoe(
     graph0: ?*aql_graph.AqlGraph,
     steer_ctx: SteerStepCtx,
     io_slot: u8,
+    is_verify: bool,
 ) !NextHcReady {
     var state = try submitLayerMoePreRouter(self, l, m_tot, w, emit_phase, graph0, false);
     const paged_res: PagedExpertsResult = if (self.w.expert_pager != null)
-        try preparePagedLayerExperts(self, l, m_tot, w, &state)
+        try preparePagedLayerExperts(self, l, m_tot, w, is_verify, &state)
     else
         .all_resident;
     return finishLayerMoePostRouter(self, l, m_tot, w, sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, graph0, steer_ctx, io_slot, &state, paged_res);
@@ -9498,7 +9618,7 @@ fn forwardBatchImpl(
                     try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .drain_sig, false);
                 }
                 var post_state = MoePreRouterState{};
-                const paged_res = try preparePagedLayerExperts(self, l, m_tot, w, &post_state);
+                const paged_res = try preparePagedLayerExperts(self, l, m_tot, w, verify_opt != null, &post_state);
                 const seg_post = 2 * l + 1;
                 if (paged_res == .all_resident and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], seg_post)) {
                     try replaySplitSegment(self, w, &split_plans, seg_post, patch_data, .none, &submitted_work);
@@ -9529,7 +9649,7 @@ fn forwardBatchImpl(
                 }
                 try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, emit_phase, null, steer_ctx, io_slot);
             } else {
-                next_hc_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot);
+                next_hc_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot, verify_opt != null);
                 try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot);
             }
         }
@@ -9893,8 +10013,34 @@ test "computeV6GemvUseSlc streams cold >96 MiB weights and preserves L3-resident
     try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL, computeV6GemvUseSlcQuantWithMode(gfx1030_target, 4, 248320, 4096, 64, .on));
 }
 
-test "shouldDeferWaveW2Unrot defers unrotation whenever W2 rot_out > 1" {
+test "shouldDeferWaveW2Unrot defers unrotation whenever W2 rot_out > 1 except FITQ" {
     try std.testing.expect(!shouldDeferWaveW2Unrot(0));
     try std.testing.expect(!shouldDeferWaveW2Unrot(1));
     try std.testing.expect(shouldDeferWaveW2Unrot(128));
+
+    var h_v5 = std.mem.zeroes(types.V5WeightHandle);
+    h_v5.desc0.rot_out = 128;
+    try std.testing.expect(shouldDeferWaveW2UnrotHandle(h_v5));
+
+    var h_fitq2 = std.mem.zeroes(types.V5WeightHandle);
+    h_fitq2.version = .fitq;
+    h_fitq2.desc0.rot_out = 128;
+    h_fitq2.fitq_desc0.rot_out = 128;
+    h_fitq2.fitq_desc0.flags = abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_OUT_ROT;
+    h_fitq2.fitq_has_out_rot = true;
+    try std.testing.expect(!shouldDeferWaveW2UnrotHandle(h_fitq2));
+}
+
+test "fitqUseSlc keeps RDNA1 use_slc=0 and enables L3/MALL streaming on RDNA2/RDNA3" {
+    const rdna1 = arch_spec.specFor(.gfx1011);
+    const rdna2 = arch_spec.specFor(.gfx1030);
+    const rdna3 = arch_spec.specFor(.gfx1100);
+
+    try std.testing.expectEqual(@as(u32, 0), fitqUseSlc(rdna1, true, 1, 248320, 4096, abi.HIX2_FITQ_CODE_FQ4, 1, false));
+    try std.testing.expectEqual(@as(u32, 0), fitqUseSlc(rdna1, true, 1, 1024, 2048, abi.HIX2_FITQ_CODE_FQ4, 256, true));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna2, true, 1, 248320, 4096, abi.HIX2_FITQ_CODE_FQ4, 1, false));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 1, 248320, 4096, abi.HIX2_FITQ_CODE_FQ4, 1, false));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna2, true, 1, 1024, 2048, abi.HIX2_FITQ_CODE_FQ4, 256, true));
+    try std.testing.expectEqual(@as(u32, 0), fitqUseSlc(rdna2, true, 4, 4096, 4096, abi.HIX2_FITQ_CODE_FQ2P5, 1, false));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 4, 248320, 4096, abi.HIX2_FITQ_CODE_FQ6, 1, false));
 }

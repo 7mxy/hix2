@@ -110,6 +110,7 @@ pub const FitqSliceLayout = struct {
     rot_in: u32,
     rot_out: u32,
     flags: u32,
+    unit_bits: u32 = 0,
     fixed_sign_in_va: u64 = 0,
     qdata_len: usize,
     eff_scale_len: usize,
@@ -145,6 +146,7 @@ pub const FitqSliceSpec = struct {
     rot_in: u32,
     rot_out: u32,
     flags: u32,
+    unit_bits: u32 = 0,
     fixed_sign_in_va: u64 = 0,
     qdata: []const u8,
     eff_scale: []const f32,
@@ -1472,6 +1474,7 @@ pub const SliceRelMeta = struct {
     blk_k: u32 = 0,
     is_fitq: bool = false,
     fitq_code: u32 = 0,
+    fitq_unit_bits: u32 = 0,
     fitq_fixed_sign_in_va: u64 = 0,
     fitq_sign_in_rel: u64 = 0,
     fitq_sign_in_copy_len: usize = 0,
@@ -1642,7 +1645,7 @@ pub const SliceRelMeta = struct {
 
     fn parseFitq(layout: FitqSliceLayout, base_rel: u64) !SliceRelMeta {
         if (layout.r_total == 0 or layout.k_cols == 0) return error.InvalidBlob;
-        if (layout.code > abi.HIX2_FITQ_CODE_PLAIN8) return error.InvalidBlob;
+        if (layout.code > abi.HIX2_FITQ_CODE_V2_PLAIN8) return error.InvalidBlob;
         if (layout.eff_scale_len != @as(usize, layout.r_total) * 4) return error.InvalidBlob;
         if ((layout.sign_in_len & 3) != 0 or (layout.out_signs_len & 3) != 0) return error.InvalidBlob;
 
@@ -1687,6 +1690,7 @@ pub const SliceRelMeta = struct {
             .row_off = 0,
             .is_fitq = true,
             .fitq_code = layout.code,
+            .fitq_unit_bits = layout.unit_bits,
             .fitq_fixed_sign_in_va = layout.fixed_sign_in_va,
             .fitq_sign_in_rel = si_rel,
             .fitq_sign_in_copy_len = layout.sign_in_len,
@@ -1835,7 +1839,7 @@ pub const SliceRelMeta = struct {
             .rot_in = self.rot_in,
             .rot_out = self.rot_out,
             .flags = self.flags,
-            .pad = .{ 0, 0 },
+            .pad = .{ self.fitq_unit_bits, 0 },
         };
     }
 
@@ -2197,6 +2201,7 @@ const FitqSpecCopyCtx = struct {
             .rot_in = sp.rot_in,
             .rot_out = sp.rot_out,
             .flags = sp.flags,
+            .unit_bits = sp.unit_bits,
             .fixed_sign_in_va = sp.fixed_sign_in_va,
             .qdata_len = sp.qdata.len,
             .eff_scale_len = std.mem.sliceAsBytes(sp.eff_scale).len,
@@ -4522,6 +4527,7 @@ const TestFitqBacking = struct {
             .rot_in = rot_in,
             .rot_out = rot_out,
             .flags = if (rot_out > 1) abi.HIX2_FITQ_FLAG_OUT_ROT else 0,
+            .unit_bits = 0x3F80_0000 +% (tag & 0xFFFF),
             .fixed_sign_in_va = fixed_sign_in_va,
             .qdata = q_buf,
             .eff_scale = eff,
@@ -4620,6 +4626,7 @@ test "MoeExpertPager FITQ mixed-code (t2/t2p5/t3/plain8) staging, eviction/promo
         try std.testing.expectEqual(sp13.rot_in, d13.rot_in);
         try std.testing.expectEqual(sp13.rot_out, d13.rot_out);
         try std.testing.expectEqual(sp13.flags, d13.flags);
+        try std.testing.expectEqual(sp13.unit_bits, d13.pad[0]);
         if (sp13.rot_out > 1) {
             try std.testing.expect(d13.out_signs_va > d13.eff_scale_va);
             try std.testing.expectEqual(sp13.out_signs[0], readU32At(d13.out_signs_va, 0));
@@ -4630,6 +4637,7 @@ test "MoeExpertPager FITQ mixed-code (t2/t2p5/t3/plain8) staging, eviction/promo
         try std.testing.expect(d2.qdata_va > d13.eff_scale_va);
         try std.testing.expect(d2.eff_scale_va > d2.qdata_va);
         try std.testing.expectEqual(sp2.code, d2.code);
+        try std.testing.expectEqual(sp2.unit_bits, d2.pad[0]);
         if (sp2.rot_in > 1) {
             try std.testing.expect(d2.sign_in_va > d2.eff_scale_va);
             try std.testing.expectEqual(sp2.sign_in[0], readU32At(d2.sign_in_va, 0));

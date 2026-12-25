@@ -29,6 +29,10 @@ static inline float kir_metal_wave_sum_f32(float v) {
     return metal::simd_sum(v);
 }
 
+static inline int32_t kir_metal_wave_sum_i32(int32_t v) {
+    return metal::simd_sum(v);
+}
+
 static inline void kir_metal_wave_sum2_f32(thread float& a, thread float& b) {
     a = metal::simd_sum(a);
     b = metal::simd_sum(b);

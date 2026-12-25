@@ -263,6 +263,10 @@ pub const ShardDiskDesc = struct {
     rows: usize,
     i8_file_off: u64,
     scale_file_off: u64,
+    i8_fd: ?util.common.Fd = null,
+    scale_fd: ?util.common.Fd = null,
+    xor_mask: u8 = 0,
+    scale_is_f32: bool = false,
 };
 
 const preadExact = util.common.preadExactFd;
@@ -284,7 +288,7 @@ pub const DiskPleReader = struct {
         if (head_dim == 0) return error.UnsupportedDimensions;
         const i8_buf = try allocator.alloc(u8, BATCH_CAP * head_dim);
         errdefer allocator.free(i8_buf);
-        const sc_buf = try allocator.alloc(u8, BATCH_CAP * 2);
+        const sc_buf = try allocator.alloc(u8, BATCH_CAP * 4);
         errdefer allocator.free(sc_buf);
         const ring: RingType = if (comptime is_linux) (linux.IoUring.init(256, 0) catch null) else null;
         return .{
@@ -338,6 +342,11 @@ pub const DiskPleReader = struct {
 
         var i8_offs: [BATCH_CAP]u64 = undefined;
         var sc_offs: [BATCH_CAP]u64 = undefined;
+        var b_i8_fd: [BATCH_CAP]util.common.Fd = undefined;
+        var b_sc_fd: [BATCH_CAP]util.common.Fd = undefined;
+        var b_sc_sz: [BATCH_CAP]u8 = undefined;
+        var b_xor: [BATCH_CAP]u8 = undefined;
+        var b_f32: [BATCH_CAP]bool = undefined;
         var b_job: [BATCH_CAP]u32 = undefined;
         var b_row: [BATCH_CAP]usize = undefined;
 
@@ -357,8 +366,14 @@ pub const DiskPleReader = struct {
                 if (loc.shard_idx >= j.shards.len) return error.InvalidShardIndex;
                 const sh = j.shards[loc.shard_idx];
                 if (loc.local_row >= sh.rows) return error.InvalidRowIndex;
+                const sc_sz: usize = if (sh.scale_is_f32) 4 else 2;
                 i8_offs[batch] = sh.i8_file_off + @as(u64, loc.local_row) * @as(u64, hd);
-                sc_offs[batch] = sh.scale_file_off + @as(u64, loc.local_row) * 2;
+                sc_offs[batch] = sh.scale_file_off + @as(u64, loc.local_row) * sc_sz;
+                b_i8_fd[batch] = sh.i8_fd orelse self.fd;
+                b_sc_fd[batch] = sh.scale_fd orelse self.fd;
+                b_sc_sz[batch] = @intCast(sc_sz);
+                b_xor[batch] = sh.xor_mask;
+                b_f32[batch] = sh.scale_is_f32;
                 b_job[batch] = @intCast(ji);
                 b_row[batch] = ri;
                 batch += 1;
@@ -370,8 +385,8 @@ pub const DiskPleReader = struct {
                 if (self.ring) |*ring| {
                     for (0..batch) |bi| {
                         const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
-                        _ = try ring.read(@intCast(bi * 2), self.fd, .{ .buffer = self.i8_buf[bi * slot_stride ..][0..hd] }, i8_offs[bi]);
-                        _ = try ring.read(@intCast(bi * 2 + 1), self.fd, .{ .buffer = self.sc_buf[bi * 2 ..][0..2] }, sc_offs[bi]);
+                        _ = try ring.read(@intCast(bi * 2), b_i8_fd[bi], .{ .buffer = self.i8_buf[bi * slot_stride ..][0..hd] }, i8_offs[bi]);
+                        _ = try ring.read(@intCast(bi * 2 + 1), b_sc_fd[bi], .{ .buffer = self.sc_buf[bi * 4 ..][0..b_sc_sz[bi]] }, sc_offs[bi]);
                     }
                     const total_ops: usize = batch * 2;
                     _ = try ring.submit_and_wait(@intCast(total_ops));
@@ -384,19 +399,20 @@ pub const DiskPleReader = struct {
                             const bi = tag >> 1;
                             const is_sc = (tag & 1) != 0;
                             const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
-                            const dst = if (is_sc) self.sc_buf[bi * 2 ..][0..2] else self.i8_buf[bi * slot_stride ..][0..hd];
+                            const fd = if (is_sc) b_sc_fd[bi] else b_i8_fd[bi];
+                            const dst = if (is_sc) self.sc_buf[bi * 4 ..][0..b_sc_sz[bi]] else self.i8_buf[bi * slot_stride ..][0..hd];
                             const foff = if (is_sc) sc_offs[bi] else i8_offs[bi];
                             if (cqe.res < 0) {
                                 const err_no = -cqe.res;
                                 if (err_no == @backingInt(linux.E.INTR)) {
-                                    try preadExact(self.fd, dst, foff);
+                                    try preadExact(fd, dst, foff);
                                 } else {
                                     return error.ReadFailed;
                                 }
                             } else {
                                 const got_bytes: usize = @intCast(cqe.res);
                                 if (got_bytes < dst.len) {
-                                    try preadExact(self.fd, dst[got_bytes..], foff + got_bytes);
+                                    try preadExact(fd, dst[got_bytes..], foff + got_bytes);
                                 }
                             }
                             done_ops += 1;
@@ -405,27 +421,40 @@ pub const DiskPleReader = struct {
                 } else {
                     for (0..batch) |bi| {
                         const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
-                        try preadExact(self.fd, self.i8_buf[bi * slot_stride ..][0..hd], i8_offs[bi]);
-                        try preadExact(self.fd, self.sc_buf[bi * 2 ..][0..2], sc_offs[bi]);
+                        try preadExact(b_i8_fd[bi], self.i8_buf[bi * slot_stride ..][0..hd], i8_offs[bi]);
+                        try preadExact(b_sc_fd[bi], self.sc_buf[bi * 4 ..][0..b_sc_sz[bi]], sc_offs[bi]);
                     }
                 }
             } else {
                 for (0..batch) |bi| {
                     const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
-                    try preadExact(self.fd, self.i8_buf[bi * slot_stride ..][0..hd], i8_offs[bi]);
-                    try preadExact(self.fd, self.sc_buf[bi * 2 ..][0..2], sc_offs[bi]);
+                    try preadExact(b_i8_fd[bi], self.i8_buf[bi * slot_stride ..][0..hd], i8_offs[bi]);
+                    try preadExact(b_sc_fd[bi], self.sc_buf[bi * 4 ..][0..b_sc_sz[bi]], sc_offs[bi]);
                 }
             }
 
             for (0..batch) |bi| {
                 const j = jobs[b_job[bi]];
                 const hd: usize = @intCast(j.spec.head_dim);
-                const sc_bits = std.mem.readInt(u16, self.sc_buf[bi * 2 ..][0..2], .little);
-                const sc: f32 = @floatCast(@as(f16, @bitCast(sc_bits)));
-                const src_row: []const i8 = @as([*]const i8, @ptrCast(self.i8_buf[bi * slot_stride ..].ptr))[0..hd];
+                const sc: f32 = if (b_f32[bi])
+                    @bitCast(std.mem.readInt(u32, self.sc_buf[bi * 4 ..][0..4], .little))
+                else blk_sc: {
+                    const sc_bits = std.mem.readInt(u16, self.sc_buf[bi * 4 ..][0..2], .little);
+                    break :blk_sc @floatCast(@as(f16, @bitCast(sc_bits)));
+                };
+                const raw_row = self.i8_buf[bi * slot_stride ..][0..hd];
                 const dst_row = j.out_f16[b_row[bi] * hd ..][0..hd];
-                for (src_row, dst_row) |qv, *dst| {
-                    dst.* = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(qv)) * sc)));
+                const xm = b_xor[bi];
+                if (xm == 0) {
+                    const src_row: []const i8 = @as([*]const i8, @ptrCast(raw_row.ptr))[0..hd];
+                    for (src_row, dst_row) |qv, *dst| {
+                        dst.* = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(qv)) * sc)));
+                    }
+                } else {
+                    for (raw_row, dst_row) |bv, *dst| {
+                        const qv: i8 = @bitCast(bv ^ xm);
+                        dst.* = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(qv)) * sc)));
+                    }
                 }
             }
         }
@@ -633,6 +662,69 @@ test "gatherInt8ShardsToF16 SIMD path matches scalar for head_dim=133" {
         for (0..hd) |c| {
             const exp: u16 = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(s0_i8[rid * hd + c])) * sc)));
             try std.testing.expectEqual(exp, out[ri * hd + c]);
+        }
+    }
+}
+
+test "DiskPleReader supports per-shard fds, xor_mask=0x80, and F16/F32 scales" {
+    const sizes = [_]i64{ 4, 4 };
+    const spec = computeTableSpec(&sizes, 2, 1, 4);
+    var u8_s0: [4 * 4]u8 = undefined;
+    var u8_s1: [4 * 4]u8 = undefined;
+    var sc_s0_f16: [4]u16 = undefined;
+    var sc_s1_f32: [4]f32 = undefined;
+    for (0..4) |r| {
+        sc_s0_f16[r] = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(r + 1)) * 0.25)));
+        sc_s1_f32[r] = @as(f32, @floatFromInt(r + 1)) * 0.125;
+        for (0..4) |c| {
+            const v0: i8 = @intCast(@as(isize, @intCast((r * 7 + c * 3) % 15)) - 7);
+            const v1: i8 = @intCast(@as(isize, @intCast((r * 5 + c * 11) % 19)) - 9);
+            u8_s0[r * 4 + c] = @as(u8, @bitCast(v0)) ^ 0x80;
+            u8_s1[r * 4 + c] = @as(u8, @bitCast(v1)) ^ 0x80;
+        }
+    }
+
+    const p0: [:0]const u8 = "/tmp/hix2_ngram_ple_multi_0.bin";
+    const p1: [:0]const u8 = "/tmp/hix2_ngram_ple_multi_1.bin";
+    {
+        const w0 = try util.common.openFd(p0, .write_trunc, 0o600);
+        defer util.common.closeFd(w0);
+        try util.common.writeAllFd(w0, &u8_s0);
+        try util.common.writeAllFd(w0, std.mem.sliceAsBytes(&sc_s0_f16));
+    }
+    defer util.common.unlinkZ(p0);
+    {
+        const w1 = try util.common.openFd(p1, .write_trunc, 0o600);
+        defer util.common.closeFd(w1);
+        try util.common.writeAllFd(w1, &u8_s1);
+        try util.common.writeAllFd(w1, std.mem.sliceAsBytes(&sc_s1_f32));
+    }
+    defer util.common.unlinkZ(p1);
+
+    const fd0 = try util.common.openFd(p0, .read, 0);
+    defer util.common.closeFd(fd0);
+    const fd1 = try util.common.openFd(p1, .read, 0);
+    defer util.common.closeFd(fd1);
+
+    const descs = [_]ShardDiskDesc{
+        .{ .rows = 4, .i8_file_off = 0, .scale_file_off = u8_s0.len, .i8_fd = fd0, .scale_fd = fd0, .xor_mask = 0x80, .scale_is_f32 = false },
+        .{ .rows = 4, .i8_file_off = 0, .scale_file_off = u8_s1.len, .i8_fd = fd1, .scale_fd = fd1, .xor_mask = 0x80, .scale_is_f32 = true },
+    };
+    var reader = try DiskPleReader.init(std.testing.allocator, fd0, 4);
+    defer reader.deinit();
+
+    const q_rids = [_]u64{ 1, 6, 3, 4 };
+    var out_f16: [4 * 4]u16 = undefined;
+    try reader.gatherToF16(&q_rids, &descs, spec, &out_f16);
+    for (q_rids, 0..) |rid, ri| {
+        const sh_i = rid / 4;
+        const lr = rid % 4;
+        const sc: f32 = if (sh_i == 0) @floatCast(@as(f16, @bitCast(sc_s0_f16[lr]))) else sc_s1_f32[lr];
+        const row_bytes = if (sh_i == 0) u8_s0[lr * 4 ..][0..4] else u8_s1[lr * 4 ..][0..4];
+        for (0..4) |c| {
+            const qv: i8 = @bitCast(row_bytes[c] ^ 0x80);
+            const exp: u16 = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(qv)) * sc)));
+            try std.testing.expectEqual(exp, out_f16[ri * 4 + c]);
         }
     }
 }

@@ -20,6 +20,13 @@ const hi2_blob = @import("../../loader/hi2_blob.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const model_config = @import("../../loader/model_config.zig");
 const fitq_loader = @import("fitq_loader.zig");
+const fitq2_loader = @import("fitq2_loader.zig");
+
+fn isFitq2Pack(pack_path: []const u8) bool {
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) return false;
+    var threaded = std.Io.Threaded.init_single_threaded;
+    return fitq2_loader.isFitq2Path(threaded.io(), pack_path);
+}
 const pack_qwen4 = @import("pack.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const ngram = @import("ngram.zig");
@@ -100,6 +107,9 @@ pub fn readPackVramInfoEx(
     if (std.mem.endsWith(u8, pack_path, ".fitq")) {
         return try fitq_loader.readFitqVramInfo(allocator, pack_path, tp_world);
     }
+    if (isFitq2Pack(pack_path)) {
+        return try fitq2_loader.readFitq2VramInfo(allocator, pack_path, tp_world);
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
@@ -173,6 +183,9 @@ pub fn readPackPageBytesPerLayer(
     if (std.mem.endsWith(u8, pack_path, ".fitq")) {
         return try fitq_loader.readFitqPageBytesPerLayer(allocator, pack_path, mc, tp_world, tp_rank);
     }
+    if (isFitq2Pack(pack_path)) {
+        return try fitq2_loader.readFitq2PageBytesPerLayer(allocator, pack_path, mc, tp_world, tp_rank);
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     return try Qwen4Weights.measureStreamedPageBytesForConfig(allocator, &stream, null, mc, tp_world, tp_rank);
@@ -192,6 +205,17 @@ pub fn computePackColdRamNoSpillBytes(
     if (mc.n_routed_experts == 0) return null;
     if (std.mem.endsWith(u8, pack_path, ".fitq")) {
         return try fitq_loader.computeFitqColdRamNoSpillBytes(
+            allocator,
+            pack_path,
+            mc,
+            tp_world,
+            moe_offload_vram_mb,
+            min_slots_per_layer,
+            non_inclusive,
+        );
+    }
+    if (isFitq2Pack(pack_path)) {
+        return try fitq2_loader.computeFitq2ColdRamNoSpillBytes(
             allocator,
             pack_path,
             mc,
@@ -328,6 +352,17 @@ pub fn estimateServingVramFromPackTpEx(
             tp_world,
         );
     }
+    if (isFitq2Pack(pack_path)) {
+        return try fitq2_loader.estimateServingVramFromFitq2Tp(
+            allocator,
+            pack_path,
+            max_seq,
+            max_chunk,
+            moe_offload_vram_mb,
+            kv_mode,
+            tp_world,
+        );
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
@@ -347,7 +382,10 @@ pub fn estimateServingVramFromPackTpEx(
 }
 
 pub fn packHasMtp(allocator: std.mem.Allocator, pack_path: []const u8) !bool {
-    if (std.mem.endsWith(u8, pack_path, ".fitq")) return false;
+    if (std.mem.endsWith(u8, pack_path, ".fitq") or isFitq2Pack(pack_path)) {
+        const info = try readPackVramInfo(allocator, pack_path, 1);
+        return info.has_mtp;
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     return stream.getEntry("mtp.fc_embedding") != null;
@@ -431,16 +469,23 @@ pub fn estimateServingVramFromPackTpWithSpec(
     want_mtp: bool,
 ) !types.Qwen4VramEstimate {
     var est = try estimateServingVramFromPackTp(allocator, pack_path, max_seq, max_chunk, moe_offload_vram_mb, kv_mode, tp_world);
-    if (want_mtp and !std.mem.endsWith(u8, pack_path, ".fitq")) {
-        var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
-        defer stream.deinit();
-        const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
-        defer allocator.free(cfg_bytes);
-        const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
-        est.weights_bytes += types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 128 * 1024;
-        const extra = try computeMtpVramExtra(&mc, max_seq, max_chunk, kv_mode, tp_world);
-        est.per_slot_bytes += extra.per_slot_bytes;
-        est.scratch_bytes += extra.scratch_bytes;
+    if (want_mtp) {
+        if (std.mem.endsWith(u8, pack_path, ".fitq") or isFitq2Pack(pack_path)) {
+            const info = try readPackVramInfo(allocator, pack_path, tp_world);
+            const extra = try computeMtpVramExtra(&info.mc, max_seq, max_chunk, kv_mode, tp_world);
+            est.per_slot_bytes += extra.per_slot_bytes;
+            est.scratch_bytes += extra.scratch_bytes;
+        } else {
+            var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+            defer stream.deinit();
+            const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
+            defer allocator.free(cfg_bytes);
+            const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+            est.weights_bytes += types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 128 * 1024;
+            const extra = try computeMtpVramExtra(&mc, max_seq, max_chunk, kv_mode, tp_world);
+            est.per_slot_bytes += extra.per_slot_bytes;
+            est.scratch_bytes += extra.scratch_bytes;
+        }
     }
     return est;
 }
@@ -633,7 +678,7 @@ pub fn resolveSoloSpecMaskTokenId(
             if (solospec_adapter.resolveMaskTokenIdFromTokenizerJson(allocator, tok_bytes)) |id| return id;
         } else |_| {}
     }
-    if (!std.mem.endsWith(u8, pack_path, ".fitq")) {
+    if (!std.mem.endsWith(u8, pack_path, ".fitq") and !isFitq2Pack(pack_path)) {
         if (hix2pack.Hix2PackStream.open(allocator, pack_path, false, false)) |stream_val| {
             var stream = stream_val;
             defer stream.deinit();
@@ -1233,6 +1278,7 @@ pub const Qwen4Weights = struct {
     active_slice_ns: ?*u64 = null,
     ple_storage: ngram.PleStorageMode,
     ple_total_bytes: u64,
+    ple_fds: []util.Fd = &.{},
     weights_arena: arena_mod.VramArena,
     is_real_weights: bool,
     has_vision: bool = false,
@@ -3034,6 +3080,9 @@ pub const Qwen4Weights = struct {
         if (std.mem.endsWith(u8, pack_path, ".fitq")) {
             return try fitq_loader.initFromFitqShardedEx(allocator, device, dev_idx, mem_kind, pack_path, cfg, tp_world, tp_rank);
         }
+        if (isFitq2Pack(pack_path)) {
+            return try fitq2_loader.initFromFitq2ShardedEx(allocator, device, dev_idx, mem_kind, pack_path, cfg, tp_world, tp_rank);
+        }
         const t_total0 = util.nowNs();
         const t_open0 = util.nowNs();
         var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
@@ -3838,6 +3887,8 @@ pub const Qwen4Weights = struct {
             self.host_embed_buf = null;
         }
         self.weights_arena.deinit(self.device);
+        for (self.ple_fds) |pfd| util.closeFd(pfd);
+        if (self.ple_fds.len > 0) self.allocator.free(self.ple_fds);
         if (self.stream) |*s| s.deinit();
         if (self.owned_mmap) |mm| {
             hix2pack.Hix2PackStream.munmapReadOnly(mm);
@@ -5015,9 +5066,10 @@ pub fn initRankResources(
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
     const is_ggml = mc.quant_format.isGgml();
     const is_fitq = mc.quant_format.isFitq();
-    const x_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), x_i8_max_cols / 32) else 1;
-    const h_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), H / 32) else 1;
-    const sh_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), @max(H, sh_inter) / 32) else 1;
+    const is_fitq2 = is_fitq and mc.quant_version == 2;
+    const x_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), x_i8_max_cols / 32) else if (is_fitq2) @max(@as(usize, 1), (x_i8_max_cols + 127) / 128) else 1;
+    const h_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), H / 32) else if (is_fitq2) @max(@as(usize, 1), (H + 127) / 128) else 1;
+    const sh_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), @max(H, sh_inter) / 32) else if (is_fitq2) @max(@as(usize, 1), (@max(H, sh_inter) + 127) / 128) else 1;
     const scratch_bytes = types.computeScratchVramBytesTp(mc, max_seq, max_m, cfg.max_active_seqs, tp_world, use_qsa_ws);
 
     var scratch_arena = try arena_mod.VramArena.init(device, dev_idx, scratch_bytes, mem_kind);
@@ -5094,16 +5146,16 @@ pub fn initRankResources(
         .ncta = try scratch_arena.alloc(64, 256),
         .x_i8 = try scratch_arena.alloc(types.xI8ScratchBytes(max_m, max_pairs, H, c_gdn, h_q, D, inter, sh_inter), 256),
         .x_sc = try scratch_arena.alloc(max_pairs * x_sc_cols * 4, 256),
-        .x_sum = try scratch_arena.alloc(if (is_ggml) max_pairs * x_sc_cols * 4 else if (is_fitq) max_pairs * 4 else 64, 256),
+        .x_sum = try scratch_arena.alloc(if (is_ggml or is_fitq2) max_pairs * x_sc_cols * 4 else if (is_fitq) max_pairs * 4 else 64, 256),
         .aux_x_i8_0 = try scratch_arena.alloc(max_m * H, 256),
         .aux_x_i8_1 = try scratch_arena.alloc(max_m * H, 256),
         .aux_x_sc_0 = try scratch_arena.alloc(max_m * h_sc_cols * 4, 256),
         .aux_x_sc_1 = try scratch_arena.alloc(max_m * h_sc_cols * 4, 256),
-        .aux_x_sum_0 = try scratch_arena.alloc(if (is_ggml) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, 256),
-        .aux_x_sum_1 = try scratch_arena.alloc(if (is_ggml) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, 256),
+        .aux_x_sum_0 = try scratch_arena.alloc(if (is_ggml or is_fitq2) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, 256),
+        .aux_x_sum_1 = try scratch_arena.alloc(if (is_ggml or is_fitq2) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, 256),
         .sh_x_i8 = try scratch_arena.alloc(max_m * @max(H, sh_inter), 256),
         .sh_x_sc = try scratch_arena.alloc(max_m * sh_sc_cols * 4, 256),
-        .sh_x_sum = try scratch_arena.alloc(if (is_ggml) max_m * sh_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, 256),
+        .sh_x_sum = try scratch_arena.alloc(if (is_ggml or is_fitq2) max_m * sh_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, 256),
         .gu = try scratch_arena.alloc(max_pairs * 2 * inter * 2, 256),
         .r_out = try scratch_arena.alloc(max_pairs * H * 2, 256),
         .sh_gu = try scratch_arena.alloc(max_m * 2 * sh_inter * 2, 256),

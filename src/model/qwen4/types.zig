@@ -101,6 +101,7 @@ comptime {
     if (@sizeOf(abi.Hix2GgmlGemmA8Args) != 88) @compileError("Hix2GgmlGemmA8Args size mismatch");
     if (@sizeOf(abi.Hix2FitqDesc) != 64) @compileError("Hix2FitqDesc size mismatch");
     if (@sizeOf(abi.Hix2FitqQuantA8Args) != 56) @compileError("Hix2FitqQuantA8Args size mismatch");
+    if (@sizeOf(abi.Hix2FitqQuantA8Blk128Args) != 64) @compileError("Hix2FitqQuantA8Blk128Args size mismatch");
     if (@sizeOf(abi.Hix2FitqSwigluQuantA8Args) != 72) @compileError("Hix2FitqSwigluQuantA8Args size mismatch");
     if (@sizeOf(abi.Hix2FitqUnrotOutArgs) != 56) @compileError("Hix2FitqUnrotOutArgs size mismatch");
     if (@sizeOf(abi.Hix2FitqMoeUnrotReduceArgs) != 88) @compileError("Hix2FitqMoeUnrotReduceArgs size mismatch");
@@ -472,8 +473,9 @@ pub const Qwen4Kernels = struct {
     glp: glp_runtime.GlpKernels,
     // Unified GGML quantized kernels (ggml_quant.hsaco)
     ggml: GgmlKernels,
-    // Native FITQ quantized kernels (fitq_quant.hsaco)
+    // Native FITQ quantized kernels (fitq_quant.hsaco & fitq2_quant.hsaco / fitq2_metal.metallib)
     fitq: FitqKernels,
+    fitq2: Fitq2Kernels,
     // Vocab-weighted variable-bitwidth LM head kernels (vocab_head.hsaco)
     vocab_head: VocabHeadKernels,
     moe_adaptive_skip: ?hal.KernelDesc = null,
@@ -535,6 +537,69 @@ pub const FitqKernels = struct {
                 .gemm_a8_bm16_splitk = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_bm16_splitk"),
                 .gemm_a8_bm64 = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_bm64"),
                 .gemm_a8_bm64_splitk = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_bm64_splitk"),
+            };
+        }
+        return fk;
+    }
+};
+
+pub const Fitq2Kernels = struct {
+    loaded: bool = false,
+    quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    swiglu_quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    unrot_out: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    moe_unrot_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    splitk_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    by_code: [16]FitqCodeKernels = std.mem.zeroes([16]FitqCodeKernels),
+
+    pub fn forCode(self: *const Fitq2Kernels, code_id: u32) FitqCodeKernels {
+        const idx = if (code_id >= abi.HIX2_FITQ_CODE_V2_BASE)
+            @min(code_id - abi.HIX2_FITQ_CODE_V2_BASE, 15)
+        else
+            0;
+        return self.by_code[idx];
+    }
+
+    /// Loads `fitq2_quant.hsaco` (or `fitq2_metal.metallib` on Metal) and resolves all FITQ 2.0 entrypoints.
+    pub fn load(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        hsaco_dir: []const u8,
+    ) !Fitq2Kernels {
+        const mod_name = if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET)
+            "fitq2_metal.metallib"
+        else
+            "fitq2_quant.hsaco";
+        const fitq2_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, mod_name);
+        var fk: Fitq2Kernels = .{
+            .loaded = true,
+            .quant_a8_blk128 = try device.getKernel(fitq2_mod, "hix2_fitq2_quant_a8_blk128"),
+            .swiglu_quant_a8_blk128 = try device.getKernel(fitq2_mod, "hix2_fitq2_swiglu_quant_a8_blk128"),
+            .unrot_out = try device.getKernel(fitq2_mod, "hix2_fitq2_unrot_out"),
+            .moe_unrot_reduce = try device.getKernel(fitq2_mod, "hix2_fitq2_moe_unrot_reduce"),
+            .splitk_reduce = try device.getKernel(fitq2_mod, "hix2_fitq2_splitk_reduce"),
+            .by_code = undefined,
+        };
+        const code_names = [_][:0]const u8{
+            "fq0p5",  "fq0p75", "fq1",   "fq1p25",
+            "fq1p5",  "fq1p75", "fq2",   "fq2p5",
+            "fq3",    "fq3p5",  "fq4",   "fq4p5",
+            "fq5",    "fq5p5",  "fq6",   "v2_plain8",
+        };
+        inline for (code_names, 0..) |sfx, ci| {
+            fk.by_code[ci] = .{
+                .gemv_a8 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8"),
+                .gemv_a8_cta_sk4 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4"),
+                .gemv_a8_grouped = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_grouped"),
+                .gemv_a8_cta_sk4_grouped = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped"),
+                .gemm_a8 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8"),
+                .gemm_a8_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_splitk"),
+                .gemm_a8_bm16 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm16"),
+                .gemm_a8_bm16_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm16_splitk"),
+                .gemm_a8_bm64 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64"),
+                .gemm_a8_bm64_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64_splitk"),
             };
         }
         return fk;
@@ -767,6 +832,7 @@ pub fn loadQwen4KernelsForDevEx(
     } else |_| .{};
 
     const fitq_kernels: FitqKernels = FitqKernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
+    const fitq2_kernels: Fitq2Kernels = Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
@@ -1059,6 +1125,7 @@ pub fn loadQwen4KernelsForDevEx(
         .glp = glp_kernels,
         .ggml = ggml_kernels,
         .fitq = fitq_kernels,
+        .fitq2 = fitq2_kernels,
         .vocab_head = vocab_head_kernels,
         .moe_adaptive_skip = if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "moe_adaptive_kir.hsaco")) |am|
             (device.getKernel(am, "hix2_moe_adaptive_skip_f32") catch null)
@@ -1203,7 +1270,7 @@ pub const V5WeightHandle = struct {
     v6_desc0: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc),
     ggml_desc0: abi.Hix2GgmlDesc = std.mem.zeroes(abi.Hix2GgmlDesc),
     fitq_desc0: abi.Hix2FitqDesc = std.mem.zeroes(abi.Hix2FitqDesc),
-    fitq_code_mask: u8 = 0,
+    fitq_code_mask: u32 = 0,
     fitq_has_out_rot: bool = false,
     ggml_kind: ggml_quant.GgmlKind = .iq4_nl,
     num_slices: u32,
@@ -1219,6 +1286,10 @@ pub const V5WeightHandle = struct {
 
     pub fn isFitq(self: V5WeightHandle) bool {
         return self.version == .fitq;
+    }
+
+    pub fn isFitq2(self: V5WeightHandle) bool {
+        return self.version == .fitq and (self.fitq_desc0.flags & abi.HIX2_FITQ_FLAG_V2) != 0;
     }
 
     pub fn rTotal(self: V5WeightHandle) u32 {
@@ -2281,9 +2352,10 @@ pub fn computeScratchSizesTp(
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
     const is_ggml = mc.quant_format.isGgml();
     const is_fitq = mc.quant_format.isFitq();
-    const x_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), x_i8_max_cols / 32) else 1;
-    const h_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), H / 32) else 1;
-    const sh_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), @max(H, sh_inter) / 32) else 1;
+    const is_fitq2 = is_fitq and mc.quant_version == 2;
+    const x_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), x_i8_max_cols / 32) else if (is_fitq2) @max(@as(usize, 1), (x_i8_max_cols + 127) / 128) else 1;
+    const h_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), H / 32) else if (is_fitq2) @max(@as(usize, 1), (H + 127) / 128) else 1;
+    const sh_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), @max(H, sh_inter) / 32) else if (is_fitq2) @max(@as(usize, 1), (@max(H, sh_inter) + 127) / 128) else 1;
     const num_ple = @max(@as(usize, 1), countPleLayers(mc));
     const max_mrope: usize = @min(max_seq, @as(usize, 65536));
 
@@ -2356,10 +2428,10 @@ pub fn computeScratchSizesTp(
         16 * 1024 * 1024, // dense_sk_partial
         @max(top_k, 8) * 4,
         @max(top_k, 8) * 4,
-        if (is_ggml) max_pairs * x_sc_cols * 4 else if (is_fitq) max_pairs * 4 else 64, // x_sum
-        if (is_ggml) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // aux_x_sum_0
-        if (is_ggml) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // aux_x_sum_1
-        if (is_ggml) max_m * sh_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // sh_x_sum
+        if (is_ggml or is_fitq2) max_pairs * x_sc_cols * 4 else if (is_fitq) max_pairs * 4 else 64, // x_sum
+        if (is_ggml or is_fitq2) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // aux_x_sum_0
+        if (is_ggml or is_fitq2) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // aux_x_sum_1
+        if (is_ggml or is_fitq2) max_m * sh_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // sh_x_sum
     };
 }
 

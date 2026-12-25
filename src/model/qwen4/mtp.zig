@@ -1035,7 +1035,8 @@ pub const MtpRuntime = struct {
         const batch_work = try allocator.alloc(BatchSlotWork, n_slots);
         errdefer allocator.free(batch_work);
 
-        const max_supported_draft: u32 = if (engine.w.mc.quant_format.isHi2V6() and engine.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M)
+        const is_fitq2 = (engine.w.mc.quant_format == .fitq and engine.w.mc.quant_version == 2);
+        const max_supported_draft: u32 = if ((engine.w.mc.quant_format.isHi2V6() or is_fitq2) and engine.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M)
             MAX_MTP_DRAFT
         else
             5;

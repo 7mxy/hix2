@@ -118,6 +118,36 @@ pub fn extractWeightMapFiles(allocator: std.mem.Allocator, index_json_bytes: []c
     return try files.toOwnedSlice(allocator);
 }
 
+/// Extracts unique shard filenames from `fitq_manifest.json`'s `meta.shards` array.
+pub fn extractFitq2ShardFiles(allocator: std.mem.Allocator, manifest_bytes: []const u8) ![][]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, manifest_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.BadShards;
+    const meta = parsed.value.object.get("meta") orelse return error.BadShards;
+    if (meta != .object) return error.BadShards;
+    const shards_val = meta.object.get("shards") orelse return error.BadShards;
+    if (shards_val != .array or shards_val.array.items.len == 0) return error.BadShards;
+
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    var files = std.ArrayList([]u8).empty;
+    errdefer {
+        for (files.items) |f| allocator.free(f);
+        files.deinit(allocator);
+    }
+
+    for (shards_val.array.items) |item| {
+        if (item != .object) return error.BadShards;
+        const fv = item.object.get("file") orelse return error.BadShards;
+        if (fv != .string or fv.string.len == 0) return error.BadShards;
+        if (std.fs.path.isAbsolute(fv.string) or std.mem.indexOf(u8, fv.string, "..") != null) return error.BadShards;
+        if (seen.contains(fv.string)) continue;
+        try seen.put(fv.string, {});
+        try files.append(allocator, try allocator.dupe(u8, fv.string));
+    }
+    return try files.toOwnedSlice(allocator);
+}
+
 fn defaultServedNameForPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
     const base = std.fs.path.basename(trimmed);
@@ -751,6 +781,39 @@ fn ensureDownloadedRepoFile(
     return true;
 }
 
+fn downloadFitq2Snapshot(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    meta: *const hf_hub.RepoMeta,
+    snap_dir: []const u8,
+    token: ?[]const u8,
+    endpoint: []const u8,
+    log_out: anytype,
+) !void {
+    if (!try ensureDownloadedRepoFile(allocator, io, meta, snap_dir, fitq2.manifest_filename, token, endpoint, log_out)) {
+        return error.MissingModelWeights;
+    }
+    const man_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ snap_dir, fitq2.manifest_filename });
+    defer allocator.free(man_path);
+    const man_bytes = try std.Io.Dir.cwd().readFileAlloc(io, man_path, allocator, .limited(256 * 1024 * 1024));
+    defer allocator.free(man_bytes);
+    const shards = try extractFitq2ShardFiles(allocator, man_bytes);
+    defer {
+        for (shards) |s| allocator.free(s);
+        allocator.free(shards);
+    }
+    for (shards) |shard_name| {
+        if (!try ensureDownloadedRepoFile(allocator, io, meta, snap_dir, shard_name, token, endpoint, log_out)) {
+            return error.MissingRemoteShard;
+        }
+    }
+    for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json" }) |tf| {
+        if (meta.findFile(tf) != null) {
+            _ = try ensureDownloadedRepoFile(allocator, io, meta, snap_dir, tf, token, endpoint, log_out);
+        }
+    }
+}
+
 /// Resolves `--model`, `--pack-file`, and/or `--model-dir` into a runnable `.hix2pack` + tokenizer + model name.
 pub fn resolveAndPrepareModel(
     allocator: std.mem.Allocator,
@@ -903,7 +966,11 @@ pub fn resolveAndPrepareModel(
                     else
                         null;
 
-                    if (idx_name_opt) |idx_name| {
+                    if (!is_ds41_hf and meta.findFile(fitq2.manifest_filename) != null) {
+                        try out.print("[hf] downloading FITQ 2.0 manifest & shards...\n", .{});
+                        try out.flush();
+                        try downloadFitq2Snapshot(allocator, io, &meta, snap_dir, token, endpoint, out);
+                    } else if (idx_name_opt) |idx_name| {
                         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, idx_name, token, endpoint, out);
                         const idx_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ snap_dir, idx_name });
                         defer allocator.free(idx_path);
@@ -1006,7 +1073,9 @@ pub fn resolveCompanionSpec(
             _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, mf, token, endpoint, out);
         }
     }
-    if (meta.findFile("model.safetensors") != null) {
+    if (meta.findFile(fitq2.manifest_filename) != null) {
+        try downloadFitq2Snapshot(allocator, io, &meta, snap_dir, token, endpoint, out);
+    } else if (meta.findFile("model.safetensors") != null) {
         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "model.safetensors", token, endpoint, out);
     } else if (try meta.findUniqueFitq()) |fitq_info| {
         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
@@ -1532,4 +1601,19 @@ test "resolveAndPrepareModel auto-detects FITQ 2.0 folder and refuses competing 
     // Adding a competing model.fitq must fail closed with AmbiguousFolder.
     try tmp.dir.writeFile(io, .{ .sub_path = "model.fitq", .data = "FITQ" });
     try std.testing.expectError(error.AmbiguousFolder, resolveAndPrepareModel(allocator, io, &env_map, .{ .model_spec = dir }, &ow));
+}
+
+test "extractFitq2ShardFiles extracts ordered shard filenames cleanly" {
+    const allocator = std.testing.allocator;
+    const json =
+        \\{"format":"FITQ","meta":{"shards":[{"file":"model-00001-of-00002.safetensors"},{"file":"model-00002-of-00002.safetensors"}]},"tensors":{},"tile_order":"input_major","version":2}
+    ;
+    const shards = try extractFitq2ShardFiles(allocator, json);
+    defer {
+        for (shards) |s| allocator.free(s);
+        allocator.free(shards);
+    }
+    try std.testing.expectEqual(@as(usize, 2), shards.len);
+    try std.testing.expectEqualStrings("model-00001-of-00002.safetensors", shards[0]);
+    try std.testing.expectEqualStrings("model-00002-of-00002.safetensors", shards[1]);
 }

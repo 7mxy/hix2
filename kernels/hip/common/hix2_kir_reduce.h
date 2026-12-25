@@ -159,6 +159,34 @@ __device__ __forceinline__ float wave_sum_f32(float v) {
     }
 }
 
+__device__ __forceinline__ int32_t wave_sum_i32_swz(int32_t v) {
+    v += static_cast<int32_t>(shfl_xor_i32_swz<16>(v));
+    v += static_cast<int32_t>(shfl_xor_i32_swz<8>(v));
+    v += static_cast<int32_t>(shfl_xor_i32_swz<4>(v));
+    v += static_cast<int32_t>(shfl_xor_i32_swz<2>(v));
+    v += static_cast<int32_t>(shfl_xor_i32_swz<1>(v));
+    return v;
+}
+
+template <bool UseDpp = true>
+__device__ __forceinline__ int32_t wave_sum_i32(int32_t v) {
+#if defined(HIX2_RDNA)
+    if constexpr (UseDpp) {
+        v += __builtin_amdgcn_update_dpp(
+            v, v, dpp_ctrl::kQuadPerm1032, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
+        v += __builtin_amdgcn_update_dpp(
+            v, v, dpp_ctrl::kQuadPerm2301, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
+        v += __builtin_amdgcn_update_dpp(
+            v, v, dpp_ctrl::kRowHalfMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
+        v += __builtin_amdgcn_update_dpp(
+            v, v, dpp_ctrl::kRowMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
+        v += shfl_xor16_i32_permlane(v);
+        return v;
+    }
+#endif
+    return wave_sum_i32_swz(v);
+}
+
 template <bool UseDpp = true>
 __device__ __forceinline__ void wave_sum2_f32(float& a, float& b) {
     a = wave_sum_f32<UseDpp>(a);

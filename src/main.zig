@@ -50,6 +50,7 @@ const deepseek_engram_mtp_test = @import("model/deepseek41/engram_mtp_test.zig")
 const deepseek41_bench = @import("model/deepseek41/bench.zig");
 const iq4_test = @import("model/iq4_test.zig");
 const fitq_test = @import("model/fitq_test.zig");
+const fitq2_test = @import("model/fitq2_test.zig");
 const qwen4_test = @import("model/qwen4/test_ops.zig");
 const qwen4_runner = @import("model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
@@ -453,12 +454,18 @@ pub fn main(init: std.process.Init) !void {
         try out.print("Error: --spec-suffix {s} is not yet wired into model serve loops (use off)\n", .{@import("spec/spec.zig").suffixSpecModeName(cli.suffix_spec_mode)});
         return error.InvalidArgs;
     }
-    if (active_model_cfg.quant_format == .fitq and active_model_cfg.quant_version == 2 and (cli.run_test_server or cli.isServe())) {
-        try out.print("Error: FITQ 2.0 (fitq_manifest.json) serving is not yet wired into model serve loops\n", .{});
-        return error.UnsupportedPackFormat;
-    }
-
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
+    if (active_model_cfg.quant_format == .fitq and active_model_cfg.quant_version == 2 and (cli.run_test_server or cli.isServe())) {
+        const supported_arch = (active_model_cfg.arch == .qwen4_moe);
+        const supported_backend = switch (cli.backend_kind) {
+            .kfd_aql, .metal => true,
+            else => false,
+        };
+        if (!supported_arch or !supported_backend) {
+            try out.print("Error: FITQ 2.0 (fitq_manifest.json) serving is only wired for qwen4_moe on GPU/Metal backends\n", .{});
+            return error.UnsupportedPackFormat;
+        }
+    }
 
     if (is_modernbert_serve and !cli.run_smoke) {
         if (cli.moe_prefill_act != null) {
@@ -1104,6 +1111,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_test_fitq) {
         try fitq_test.runTestFitq(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
+    if (cli.run_test_fitq2) {
+        try fitq2_test.runTestFitq2(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+    }
     if (cli.run_test_vpage) {
         try vpage_test.runTestVPage(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
@@ -1304,6 +1314,7 @@ test {
     _ = @import("model/qwen4/pack.zig");
     _ = @import("model/qwen4/pack_test.zig");
     _ = @import("model/qwen4/fitq_loader.zig");
+    _ = @import("model/qwen4/fitq2_loader.zig");
     _ = @import("loader/fitq2.zig");
     _ = @import("model/fitq2_test.zig");
     _ = @import("model/qwen4/ngram.zig");

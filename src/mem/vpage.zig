@@ -91,6 +91,25 @@ pub const PoolConfig = struct {
     non_inclusive: bool = false,
 };
 
+pub const RDNA1_SDMA_MIN_BYTES: usize = 4 * 1024 * 1024;
+
+/// When `--sdma` is enabled on RDNA1 (`gfx101x`), route sub-4 MiB H2D transfers
+/// (e.g. single-expert decode misses) through `q_copy` compute blit while keeping
+/// `>= 4 MiB` batches (prefill stages) on SDMA.
+pub fn shouldUseSdmaForH2d(
+    dev: hal.DeviceHAL,
+    dev_idx: u32,
+    lane: hal.SdmaLane,
+    total_bytes: usize,
+    has_q_copy: bool,
+) bool {
+    if (!dev.sdmaSupported(dev_idx, lane)) return false;
+    const tgt = dev.gfxTarget(dev_idx);
+    const is_rdna1 = (tgt >= 100100 and tgt < 100300);
+    if (is_rdna1 and has_q_copy and total_bytes < RDNA1_SDMA_MIN_BYTES) return false;
+    return true;
+}
+
 pub const DISK_ALIGN: usize = 4096;
 
 pub fn alignDiskSize(n: usize) usize {
@@ -1303,7 +1322,7 @@ pub const VirtualPagePool = struct {
 
     fn submitSingleCopy(self: *VirtualPagePool, dev: hal.DeviceHAL, dst_va: u64, src_va: u64, sig: *hal.Signal) !void {
         var sent_sdma = false;
-        if (dev.sdmaSupported(self.cfg.dev_idx, self.cfg.sdma_lane)) {
+        if (shouldUseSdmaForH2d(dev, self.cfg.dev_idx, self.cfg.sdma_lane, self.cfg.page_bytes, self.q_copy != null)) {
             if (dev.submitSdmaCopy(
                 self.cfg.dev_idx,
                 dst_va,
@@ -2142,8 +2161,16 @@ pub const VirtualPagePool = struct {
     ) !void {
         if (descs.len == 0) return;
         const dev = self.device orelse return;
+        var total_bytes: usize = 0;
+        for (descs) |d| total_bytes +|= @intCast(d.nbytes);
 
-        if (dev.sdmaSupported(self.cfg.dev_idx, self.cfg.sdma_lane)) {
+        if (shouldUseSdmaForH2d(
+            dev,
+            self.cfg.dev_idx,
+            self.cfg.sdma_lane,
+            total_bytes,
+            self.q_copy != null and self.blit_desc_buf != null,
+        )) {
             self.scratch_sdma_segs.clearRetainingCapacity();
             for (descs) |d| {
                 try sdma.appendCoalescedSeg(&self.scratch_sdma_segs, self.allocator, d.dst_va, d.src_va, d.nbytes);
@@ -3800,4 +3827,197 @@ test "VirtualPagePool batched parallel stageManyDiskToRam CRC rollback and async
         _ = try pool.prefetchManyH2DEx(&d_ids, true);
     }
     try std.testing.expectEqual(@as(usize, 8), vctx.calls.load(.monotonic));
+}
+
+test "VirtualPagePool routes RDNA1 < 4 MiB H2D via q_copy blit and >= 4 MiB via SDMA" {
+    const allocator = std.testing.allocator;
+    const MockHal = struct {
+        alloc_ctx: std.mem.Allocator,
+        gfx_target: u32 = 100101,
+        sdma_ok: bool = true,
+        single_blit_calls: usize = 0,
+        batch_blit_calls: usize = 0,
+        sdma_list_calls: usize = 0,
+        sig_vals: [16]i64 = @splat(0),
+        next_sig: usize = 0,
+        allocs: std.ArrayList([]align(4096) u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.allocs.items) |buf| self.alloc_ctx.free(buf);
+            self.allocs.deinit(self.alloc_ctx);
+        }
+        fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn deinitFn(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, size: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const buf = self.alloc_ctx.alignedAlloc(u8, .fromByteUnits(4096), @max(size, 4096)) catch return error.OutOfMemory;
+            @memset(buf, 0);
+            self.allocs.append(self.alloc_ctx, buf) catch {
+                self.alloc_ctx.free(buf);
+                return error.OutOfMemory;
+            };
+            return .{ .va = @intFromPtr(buf.ptr), .size = size, .handle = size, .kind = kind, .dev_idx = dev, .host_ptr = buf.ptr };
+        }
+        fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.Unsupported;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn enablePeer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            return 0;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.Unsupported;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: []const u8) hal.Error!hal.KernelDesc {
+            return error.Unsupported;
+        }
+        fn createQueue(_: *anyopaque, dev: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return .{ .dev_idx = dev, .idx = 1 };
+        }
+        fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, sig: ?*hal.Signal) hal.Error!void {
+            if (sig) |s| {
+                if (s.host_ptr) |hp| hp.* = 0;
+            }
+        }
+        fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn submitCopyAsync(ctx: *anyopaque, _: hal.QueueHandle, dst: u64, src: u64, nbytes: usize, sig: ?*hal.Signal) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.single_blit_calls += 1;
+            @memcpy(@as([*]u8, @ptrFromInt(dst))[0..nbytes], @as([*]const u8, @ptrFromInt(src))[0..nbytes]);
+            if (sig) |s| {
+                if (s.host_ptr) |hp| hp.* = 0;
+            }
+        }
+        fn submitCopyBatchAsync(ctx: *anyopaque, _: hal.QueueHandle, descs_va: u64, _: u64, count: u32, sig: ?*hal.Signal) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.batch_blit_calls += 1;
+            const ds: [*]const abi.Hix2BlitDesc = @ptrFromInt(descs_va);
+            for (ds[0..count]) |d| {
+                @memcpy(@as([*]u8, @ptrFromInt(d.dst_va))[0..d.nbytes], @as([*]const u8, @ptrFromInt(d.src_va))[0..d.nbytes]);
+            }
+            if (sig) |s| {
+                if (s.host_ptr) |hp| hp.* = 0;
+            }
+        }
+        fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn allocSignal(ctx: *anyopaque, _: u32) hal.Error!hal.Signal {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.next_sig % self.sig_vals.len;
+            self.next_sig += 1;
+            self.sig_vals[idx] = 1;
+            return .{ .handle_va = 0, .host_ptr = @ptrCast(&self.sig_vals[idx]) };
+        }
+        fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 72;
+        }
+        fn gfxTarget(ctx: *anyopaque, _: u32) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.gfx_target;
+        }
+        fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+        fn sdmaSupported(ctx: *anyopaque, _: u32, lane: hal.SdmaLane) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.sdma_ok and (lane == .prefetch or lane == .bulk);
+        }
+        fn submitSdmaCopyList(ctx: *anyopaque, _: u32, segs: []const hal.SdmaCopySeg, _: []const hal.Signal, sig: ?*hal.Signal, _: hal.SdmaCopyOpts) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sdma_list_calls += 1;
+            for (segs) |sg| {
+                @memcpy(@as([*]u8, @ptrFromInt(sg.dst_va))[0..@intCast(sg.nbytes)], @as([*]const u8, @ptrFromInt(sg.src_va))[0..@intCast(sg.nbytes)]);
+            }
+            if (sig) |s| {
+                if (s.host_ptr) |hp| hp.* = 0;
+            }
+        }
+        const vt = hal.DeviceHAL.VTable{
+            .initDevices = initDevices,
+            .deinit = deinitFn,
+            .allocMem = allocMem,
+            .importDmabuf = importDmabuf,
+            .freeMem = freeMem,
+            .enablePeerAccess = enablePeer,
+            .loadHsaco = loadHsaco,
+            .getKernel = getKernel,
+            .createQueue = createQueue,
+            .destroyQueue = destroyQueue,
+            .submitKernel = submitKernel,
+            .submitKernelEx = submitKernelEx,
+            .flushQueue = flushQueue,
+            .submitBarrier = submitBarrier,
+            .waitSignal = waitSignal,
+            .pollSignal = pollSignal,
+            .submitCopyAsync = submitCopyAsync,
+            .submitCopyBatchAsync = submitCopyBatchAsync,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .allocSignal = allocSignal,
+            .freeSignal = freeSignal,
+            .simdCount = simdCount,
+            .gfxTarget = gfxTarget,
+            .beginGraphCapture = beginGraphCapture,
+            .endGraphCapture = endGraphCapture,
+            .replayGraph = replayGraph,
+            .sdmaSupported = sdmaSupported,
+            .submitSdmaCopyList = submitSdmaCopyList,
+        };
+    };
+
+    var mock = MockHal{ .alloc_ctx = allocator };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockHal.vt };
+    const q = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+    // Threshold helper checks: RDNA1 (< 4 MiB -> false with q_copy, >= 4 MiB -> true), RDNA2 (< 4 MiB -> true).
+    try std.testing.expect(!shouldUseSdmaForH2d(dev, 0, .bulk, 791 * 1024, true));
+    try std.testing.expect(shouldUseSdmaForH2d(dev, 0, .bulk, RDNA1_SDMA_MIN_BYTES, true));
+    try std.testing.expect(shouldUseSdmaForH2d(dev, 0, .bulk, 791 * 1024, false));
+
+    // Pool with 1 MiB pages: 1-page decode miss (< 4 MiB) uses q_copy blit on RDNA1;
+    // 4-page batch (4 MiB >= 4 MiB) uses SDMA on RDNA1.
+    const page_bytes: usize = 1024 * 1024;
+    var pool = try VirtualPagePool.init(allocator, dev, q, .{
+        .page_bytes = page_bytes,
+        .num_pages = 8,
+        .num_vram_slots = 4,
+        .num_ram_slots = 8,
+        .non_inclusive = false,
+        .sdma_lane = .prefetch,
+    });
+    defer pool.deinit();
+    for (0..8) |pid| {
+        const rs = try pool.allocRamSlot();
+        @memset(pool.ramSlotSlice(rs).?, @intCast(0x20 + pid));
+        pool.bindRamPage(@intCast(pid), rs, false);
+    }
+
+    var vas1: [1]u64 = undefined;
+    try pool.ensureManyResident(&.{0}, null, &vas1);
+    try std.testing.expectEqual(@as(usize, 1), mock.batch_blit_calls);
+    try std.testing.expectEqual(@as(usize, 0), mock.sdma_list_calls);
+
+    var vas4: [4]u64 = undefined;
+    try pool.ensureManyResident(&.{ 1, 2, 3, 4 }, null, &vas4);
+    try std.testing.expectEqual(@as(usize, 1), mock.batch_blit_calls);
+    try std.testing.expectEqual(@as(usize, 1), mock.sdma_list_calls);
+
+    // On RDNA2 (100300), sub-4 MiB transfers continue using SDMA directly.
+    mock.gfx_target = 100300;
+    try std.testing.expect(shouldUseSdmaForH2d(dev, 0, .bulk, 791 * 1024, true));
+    var vas_r2: [1]u64 = undefined;
+    try pool.ensureManyResident(&.{5}, null, &vas_r2);
+    try std.testing.expectEqual(@as(usize, 2), mock.sdma_list_calls);
+    try std.testing.expectEqual(@as(usize, 1), mock.batch_blit_calls);
 }

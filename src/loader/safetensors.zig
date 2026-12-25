@@ -526,6 +526,19 @@ pub const SafetensorsFile = struct {
         return self.raw_slice[s..e];
     }
 
+    /// Hint the kernel to read a mmapped tensor range ahead in one batch.
+    /// On network filesystems (NFS) page-fault-driven reads of a cold mapping
+    /// arrive in small synchronous windows; MADV_WILLNEED queues readahead for
+    /// the whole range so the following copy runs at link speed. No-op off Linux.
+    pub fn adviseWillNeed(bytes: []const u8) void {
+        if (comptime !is_linux) return;
+        if (bytes.len == 0) return;
+        const page: usize = std.heap.pageSize();
+        const start = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
+        const end = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
+        _ = linux.madvise(@ptrFromInt(start), end - start, linux.MADV.WILLNEED);
+    }
+
     pub fn countPrefix(self: *const SafetensorsFile, needle: []const u8) usize {
         var n: usize = 0;
         for (self.tensors) |tm| {

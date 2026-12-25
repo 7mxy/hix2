@@ -213,12 +213,14 @@ pub const DeepSeek41Engine = struct {
             // Create every device's transfer queues/modules before the rank threads start. KfdAql
             // appends blit queues and modules to shared lists under its mutex, but dispatch reads
             // those lists without it, so creation must not overlap another rank's uploads.
-            // A small H2D warms the H2D path (SDMA or blit); a small D2H always takes the blit
-            // path, so the blit queue exists even when H2D uses SDMA and later falls back.
+            // The warm-up buffer is plain device VRAM (`.device_cached`, never CPU-mapped, unlike
+            // `.host_vram_bar`), so neither copy can bypass the transfer engines: the H2D warms the
+            // H2D path (SDMA or blit) and the small D2H always takes the blit path, so the blit
+            // queue exists even when H2D uses SDMA or a later allocation falls back to unmapped VRAM.
             {
                 var warm_bytes: [4096]u8 = @splat(0);
                 for (dev_indices) |dev_i| {
-                    const wb = try device.allocMem(dev_i, warm_bytes.len, mem_kind);
+                    const wb = try device.allocMem(dev_i, warm_bytes.len, .device_cached);
                     defer device.freeMem(wb);
                     try device.copyH2D(wb, 0, &warm_bytes);
                     try device.copyD2H(&warm_bytes, wb, 0);

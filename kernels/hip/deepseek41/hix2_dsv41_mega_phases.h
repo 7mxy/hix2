@@ -80,6 +80,10 @@ enum PhaseId : uint32_t {
     kPhLmHeadDense = 24u,
     kPhLmFinish = 25u,
     kPhDone = 26u,
+    kPhArHierHop1 = 27u,
+    kPhArHierHop2 = 28u,
+    kPhArHierHop3 = 29u,
+    kPhAr1Push = 30u,
 };
 
 template <uint32_t MaxM>
@@ -90,7 +94,18 @@ union MegaSmem {
         float red[kWaves];
     } mhc;
     struct {
-        float red[kWaves][16];
+        float red[kWaves][16][(MaxM <= 4u) ? MaxM : 4u]; // <= 2 KiB
+        float acc_hi[kWaves][(MaxM > 4u) ? (MaxM - 4u) : 1u][kWaveSize]; // <= 4 KiB
+        uint32_t m_off[kWaves][16]; // 512 B (16-tile metadata prefetch)
+        uint8_t m_cid[kWaves][16];  // 128 B (16-tile metadata prefetch)
+        uint32_t grp_n;
+        uint32_t grp_max_cnt;
+        uint32_t grp_eid[HIX2_DS41_MEGA_MAX_M * 8u];
+        uint32_t grp_cnt[HIX2_DS41_MEGA_MAX_M * 8u];
+        uint32_t grp_xr_lo[HIX2_DS41_MEGA_MAX_M * 8u];
+        uint32_t grp_xr_hi[HIX2_DS41_MEGA_MAX_M * 8u];
+        uint32_t grp_op_lo[HIX2_DS41_MEGA_MAX_M * 8u];
+        uint32_t grp_op_hi[HIX2_DS41_MEGA_MAX_M * 8u];
     } gemv;
     struct {
         alignas(16) uint2 s_q[32][32]; // 8 KiB
@@ -124,6 +139,9 @@ union MegaSmem {
     struct {
         float s_val[kWaves];
         uint32_t s_idx[kWaves];
+        float acc_hi[kWaves][(MaxM > 4u) ? (MaxM - 4u) : 1u][kWaveSize]; // <= 4 KiB
+        float hi_bv[kWaves][(MaxM > 4u) ? (MaxM - 4u) : 1u];
+        uint32_t hi_bi[kWaves][(MaxM > 4u) ? (MaxM - 4u) : 1u];
         float tp_val[MaxM];
         uint32_t tp_in_idx[MaxM];
         uint32_t tp_out_idx[MaxM];
@@ -159,6 +177,7 @@ struct MegaLoopState {
     uint32_t p2p_seq_ar2;
     uint32_t p2p_ar1_active;
     uint32_t p2p_ar2_active;
+    uint32_t ar_is_ar2;
     uint32_t comp_new_rows;
     uint32_t tokens[HIX2_DS41_MEGA_MAX_M];
 };
@@ -344,8 +363,8 @@ __device__ __forceinline__ void phase_engram_wait_cta0(
                    const_cast<G_PTR(uint64_t)>(&sigs[lay->engram_slot]),
                    __ATOMIC_ACQUIRE,
                    __HIP_MEMORY_SCOPE_SYSTEM) < want) {
-            __builtin_amdgcn_s_sleep(1);
-            if ((++spins & 0xFFu) == 0u) {
+            if (++spins > 8u) __builtin_amdgcn_s_sleep(1);
+            if ((spins & 0xFFu) == 0u) {
                 if ((gpu_wall_clock64() - t0) > timeout_ticks) {
                     asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
                     hix2_store_u32_glc(
@@ -504,6 +523,7 @@ __device__ __forceinline__ void phase_dspark_tap_capture(
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void phase_mhc_proj_part(
     G_CPTR(Hix2Ds41MegaState) st,
     uint64_t fn_va,
@@ -519,49 +539,77 @@ __device__ __forceinline__ void phase_mhc_proj_part(
     const bool aligned = ((dim4 & 3u) == 0u);
     G_CPTR(float) fn = reinterpret_cast<G_CPTR(float)>(fn_va);
     G_PTR(float) part = reinterpret_cast<G_PTR(float)>(st->mhc_part_va);
-    const uint32_t tot_jobs = m_tokens * 25u;
-    for (uint32_t job = cta; job < tot_jobs; job += mega_ctas) {
-        const uint32_t m = job / 25u;
-        const uint32_t r = job - m * 25u;
-        G_CPTR(float) res = reinterpret_cast<G_CPTR(float)>(st->res_va) + static_cast<uint64_t>(m) * dim4;
-        float acc = 0.0f;
+    constexpr uint32_t kTileM = (MaxM <= 4u) ? MaxM : 4u;
+    // Read fn[r] ONCE per <=4-token sub-batch (no dynamic acc[m] -> zero v_movrel/scratch).
+    for (uint32_t r = cta; r < 25u; r += mega_ctas) {
         if (r == 24u) {
-            if (aligned) {
-                G_CPTR(float4) r4 = reinterpret_cast<G_CPTR(float4)>(res);
-                for (uint32_t i = tid; i < dim4_v4; i += kThreads) {
-                    const float4 v = r4[i];
-                    acc = fmaf(v.x, v.x, acc);
-                    acc = fmaf(v.y, v.y, acc);
-                    acc = fmaf(v.z, v.z, acc);
-                    acc = fmaf(v.w, v.w, acc);
+            for (uint32_t m = 0u; m < m_tokens; ++m) {
+                G_CPTR(float) res = reinterpret_cast<G_CPTR(float)>(st->res_va) + static_cast<uint64_t>(m) * dim4;
+                float a = 0.0f;
+                if (aligned) {
+                    G_CPTR(float4) r4 = reinterpret_cast<G_CPTR(float4)>(res);
+                    for (uint32_t i = tid; i < dim4_v4; i += kThreads) {
+                        const float4 v = r4[i];
+                        a = fmaf(v.x, v.x, a);
+                        a = fmaf(v.y, v.y, a);
+                        a = fmaf(v.z, v.z, a);
+                        a = fmaf(v.w, v.w, a);
+                    }
+                } else {
+                    for (uint32_t c = tid; c < dim4; c += kThreads) {
+                        const float v = res[c];
+                        a = fmaf(v, v, a);
+                    }
                 }
-            } else {
-                for (uint32_t c = tid; c < dim4; c += kThreads) {
-                    const float v = res[c];
-                    acc = fmaf(v, v, acc);
-                }
+                const float sum = block_sum_256_safe(a, wave, lane, s_red);
+                if (tid == 0u) part[static_cast<uint64_t>(m) * 25u + r] = sum;
             }
         } else {
             G_CPTR(float) fr = fn + static_cast<uint64_t>(r) * dim4;
-            if (aligned) {
-                G_CPTR(float4) r4 = reinterpret_cast<G_CPTR(float4)>(res);
-                G_CPTR(float4) f4 = reinterpret_cast<G_CPTR(float4)>(fr);
-                for (uint32_t i = tid; i < dim4_v4; i += kThreads) {
-                    const float4 v = r4[i];
-                    const float4 w = f4[i];
-                    acc = fmaf(v.x, w.x, acc);
-                    acc = fmaf(v.y, w.y, acc);
-                    acc = fmaf(v.z, w.z, acc);
-                    acc = fmaf(v.w, w.w, acc);
+            for (uint32_t m_base = 0u; m_base < m_tokens; m_base += kTileM) {
+                float acc[kTileM];
+                #pragma unroll
+                for (uint32_t tm = 0u; tm < kTileM; ++tm) acc[tm] = 0.0f;
+                if (aligned) {
+                    G_CPTR(float4) f4 = reinterpret_cast<G_CPTR(float4)>(fr);
+                    for (uint32_t i = tid; i < dim4_v4; i += kThreads) {
+                        const float4 w = f4[i];
+                        #pragma unroll
+                        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                            const uint32_t m = m_base + tm;
+                            if (m < m_tokens) {
+                                const float4 v = reinterpret_cast<G_CPTR(float4)>(
+                                    reinterpret_cast<G_CPTR(float)>(st->res_va) + static_cast<uint64_t>(m) * dim4)[i];
+                                acc[tm] = fmaf(v.x, w.x, acc[tm]);
+                                acc[tm] = fmaf(v.y, w.y, acc[tm]);
+                                acc[tm] = fmaf(v.z, w.z, acc[tm]);
+                                acc[tm] = fmaf(v.w, w.w, acc[tm]);
+                            }
+                        }
+                    }
+                } else {
+                    for (uint32_t c = tid; c < dim4; c += kThreads) {
+                        const float w = fr[c];
+                        #pragma unroll
+                        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                            const uint32_t m = m_base + tm;
+                            if (m < m_tokens) {
+                                const float v = reinterpret_cast<G_CPTR(float)>(st->res_va)[static_cast<uint64_t>(m) * dim4 + c];
+                                acc[tm] = fmaf(v, w, acc[tm]);
+                            }
+                        }
+                    }
                 }
-            } else {
-                for (uint32_t c = tid; c < dim4; c += kThreads) {
-                    acc = fmaf(res[c], fr[c], acc);
+                #pragma unroll
+                for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                    const uint32_t m = hix2_uniform_u32<false>(m_base + tm);
+                    if (m < m_tokens) {
+                        const float sum = block_sum_256_safe(acc[tm], wave, lane, s_red);
+                        if (tid == 0u) part[static_cast<uint64_t>(m) * 25u + r] = sum;
+                    }
                 }
             }
         }
-        const float sum = block_sum_256_safe(acc, wave, lane, s_red);
-        if (tid == 0u) part[static_cast<uint64_t>(m) * 25u + r] = sum;
     }
 }
 
@@ -832,6 +880,67 @@ __device__ __forceinline__ void phase_fwht_quant_f16_row(
     }
 }
 
+__device__ __forceinline__ void phase_swiglu_fwht_quant_f16_row(
+    uint64_t gate_f16_va,
+    uint64_t up_f16_va,
+    uint64_t out_i8_va,
+    uint64_t out_sc_va,
+    uint32_t dim,
+    uint32_t row_in,
+    uint32_t row_out,
+    uint32_t col_off,
+    uint32_t rot_in,
+    uint32_t seed,
+    float lim,
+    uint32_t tid,
+    uint32_t wave,
+    uint32_t lane,
+    float* s_red,
+    uint32_t row_stride = 0u) {
+    const uint32_t tiles = dim >> 7;
+    const uint32_t st = (row_stride > 0u) ? row_stride : dim;
+    G_CPTR(uint16_t) gr = reinterpret_cast<G_CPTR(uint16_t)>(gate_f16_va) + static_cast<uint64_t>(row_in) * st;
+    G_CPTR(uint16_t) ur = reinterpret_cast<G_CPTR(uint16_t)>(up_f16_va) + static_cast<uint64_t>(row_in) * st;
+    G_PTR(int8_t) oi8 = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + static_cast<uint64_t>(row_out) * st;
+    G_PTR(float) osc = reinterpret_cast<G_PTR(float)>(out_sc_va) + static_cast<uint64_t>(row_out);
+    auto load4 = [&](uint32_t col0, float (&f)[4]) __attribute__((always_inline)) {
+        const uint2 gp = *reinterpret_cast<G_CPTR(uint2)>(gr + col0);
+        const uint2 up = *reinterpret_cast<G_CPTR(uint2)>(ur + col0);
+        float gv[4], uv[4];
+        hix2_unpack_h2_word(gp.x, gv[0], gv[1]);
+        hix2_unpack_h2_word(gp.y, gv[2], gv[3]);
+        hix2_unpack_h2_word(up.x, uv[0], uv[1]);
+        hix2_unpack_h2_word(up.y, uv[2], uv[3]);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float g = gv[i];
+            float u = uv[i];
+            if (lim > 0.0f) {
+                g = fminf(g, lim);
+                u = fminf(fmaxf(u, -lim), lim);
+            }
+            f[i] = hix2_round_f16_f(silu_f32(g) * u) * hix2_rademacher_sign(seed, col_off + col0 + static_cast<uint32_t>(i));
+        }
+    };
+    float local_am = 0.0f;
+    for (uint32_t t = wave; t < tiles; t += kWaves) {
+        float f[4];
+        load4(t * 128u + lane * 4u, f);
+        if (rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
+        local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
+    }
+    const float tok_am = reduce_max_256(local_am, wave, lane, s_red);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+    if (tid == 0u) osc[0] = tok_am * (1.0f / 127.0f);
+    for (uint32_t t = wave; t < tiles; t += kWaves) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        float f[4];
+        load4(col0, f);
+        if (rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
+        *reinterpret_cast<G_PTR(uint32_t)>(oi8 + col0) = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv);
+    }
+}
+
 __device__ __forceinline__ void phase_rope_partial_row(
     uint64_t x_va,
     uint32_t m_tokens,
@@ -871,583 +980,835 @@ __device__ __forceinline__ void phase_rope_partial_row(
 }
 
 // ---------------------------------------------------------------------------
-// SINGLE Unified HI2 v6 Wave32 Evaluator (all 39 CIDs instantiated ONCE!)
+// Batched Wave32-Cooperative HI2 v6 Tile Evaluator (decodes each 16x16 tile ONCE
+// for all m=1..MaxM tokens, coalesced loads, ZERO 16x redundant decodes, ZERO 6x HBM re-reads!)
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ float v6_eval_row_single_site(
-    G_CPTR(Hix2Hi2V6Desc) desc,
-    uint32_t row,
-    G_CPTR(uint32_t) x_u32,
-    float x_sc,
-    uint32_t lane,
-    uint32_t split_k,
-    uint32_t split_id,
-    bool use_slc) {
-    const uint32_t n_kt = desc->k_cols >> 4;
-    const uint32_t rt = row >> 4;
-    const uint32_t ri = row & 15u;
-    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
-    const int u_cid = desc->uniform_cid;
-    const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
-    const bool is_p8 = is_soa && (u_cid == 23) && (desc->blk_scale_va == 0ull);
-    const uint32_t fast_nw = (u_cid == 5) ? 22u : ((u_cid == 6) ? 24u : ((u_cid == 17) ? 26u : 0u));
-    const bool is_fast_soa = is_soa && !has_cb3 && (fast_nw != 0u) && (desc->n_words == fast_nw);
-    float raw = 0.0f;
-    if (is_p8) {
-        const uint32_t k_per = (split_k > 1u) ? ((n_kt + split_k - 1u) / split_k) : n_kt;
-        const uint32_t k0 = split_id * k_per;
-        const uint32_t k1 = ((k0 + k_per) < n_kt) ? (k0 + k_per) : n_kt;
-        const uint32_t w_base = ri * 4u;
-        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) +
-                                 (static_cast<uint64_t>(rt) * 64u) * n_kt;
-        int32_t acc = 0;
-        for (uint32_t kt = k0 + lane; kt < k1; kt += kWaveSize) {
-            const uint4 x4 = *reinterpret_cast<G_CPTR(uint4)>(x_u32 + kt * 4u);
-            uint32_t w0, w1, w2, w3;
-            if (kUseSlcMall && use_slc) {
-                w0 = __builtin_nontemporal_load(codes + static_cast<uint64_t>(w_base + 0u) * n_kt + kt);
-                w1 = __builtin_nontemporal_load(codes + static_cast<uint64_t>(w_base + 1u) * n_kt + kt);
-                w2 = __builtin_nontemporal_load(codes + static_cast<uint64_t>(w_base + 2u) * n_kt + kt);
-                w3 = __builtin_nontemporal_load(codes + static_cast<uint64_t>(w_base + 3u) * n_kt + kt);
-            } else {
-                w0 = codes[static_cast<uint64_t>(w_base + 0u) * n_kt + kt];
-                w1 = codes[static_cast<uint64_t>(w_base + 1u) * n_kt + kt];
-                w2 = codes[static_cast<uint64_t>(w_base + 2u) * n_kt + kt];
-                w3 = codes[static_cast<uint64_t>(w_base + 3u) * n_kt + kt];
-            }
-            acc = sdot4_i8(static_cast<int32_t>(w0), static_cast<int32_t>(x4.x), acc);
-            acc = sdot4_i8(static_cast<int32_t>(w1), static_cast<int32_t>(x4.y), acc);
-            acc = sdot4_i8(static_cast<int32_t>(w2), static_cast<int32_t>(x4.z), acc);
-            acc = sdot4_i8(static_cast<int32_t>(w3), static_cast<int32_t>(x4.w), acc);
-        }
-        raw = hix2_wave_sum_f32(static_cast<float>(acc));
-    } else if (is_fast_soa) {
-        // Fast Wave32 parallel-kt SoA decoder for cid in {5, 6, 17} (!has_cb3):
-        // every lane decodes row `ri` of its own coalesced `kt` tile (32x parallelism vs
-        // the serial 1-tile generic switch). Matches hix2_v6_decode_tile_coop_w32_fn bit-for-bit.
-        const uint32_t k_per = (split_k > 1u) ? ((n_kt + split_k - 1u) / split_k) : n_kt;
-        const uint32_t k0 = split_id * k_per;
-        const uint32_t k1 = ((k0 + k_per) < n_kt) ? (k0 + k_per) : n_kt;
-        const int ks = (u_cid == 5) ? 7 : ((u_cid == 6) ? 8 : 9);
-        const uint32_t wc = (u_cid == 5) ? 14u : ((u_cid == 6) ? 16u : 18u);
-        const int bc = static_cast<int>(wc * 32u);
-        const int s0_raw = static_cast<int>(ri * 4u + 1u) * ks - 24;
-        const int s0 = (s0_raw < 0) ? (s0_raw + bc) : s0_raw;
-        const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
-        const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
-        const uint32_t wi1 = (wi0 + 1u < wc) ? (wi0 + 1u) : 0u;
-        const uint32_t wi2 = (wi0 + 2u < wc) ? (wi0 + 2u) : (wi0 + 2u - wc);
-        const uint32_t wif = wc + (ri >> 1);
-        const uint32_t fsb = (ri & 1u) * 4u;
-        const uint32_t blk_k = desc->blk_k;
-        const uint32_t n_blk = (blk_k > 0u) ? (desc->k_cols / blk_k) : 0u;
-        const bool has_bs = (desc->blk_scale_va != 0ull) && (blk_k > 0u) && (n_blk > 0u);
-        G_CPTR(uint16_t) bs_row = has_bs
-            ? (reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) + static_cast<uint64_t>(row) * n_blk)
-            : nullptr;
-        G_CPTR(uint32_t) codes_rt = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) +
-                                    (static_cast<uint64_t>(rt) * fast_nw) * n_kt;
-        auto ld_soa = [&](uint32_t wi, uint32_t kt) __attribute__((always_inline)) -> uint32_t {
-            G_CPTR(uint32_t) p = codes_rt + static_cast<uint64_t>(wi) * n_kt + kt;
-            return (kUseSlcMall && use_slc) ? __builtin_nontemporal_load(p) : *p;
-        };
-        float acc_f = 0.0f;
-        for (uint32_t kt = k0 + lane; kt < k1; kt += kWaveSize) {
-            const uint32_t w0 = ld_soa(wi0, kt);
-            const uint32_t w1 = ld_soa(wi1, kt);
-            const uint32_t w2 = ld_soa(wi2, kt);
-            const uint32_t f_sh = ld_soa(wif, kt) >> fsb;
-            int32_t d_kt = 0;
-            // Unroll 1 + per-word x load keeps RDNA3 (gfx1100/1102) <= 128 VGPRs with 0v/0s spills.
-            #pragma unroll 1
-            for (int p = 0; p < 4; ++p) {
-                const uint32_t rel = sb0 + static_cast<uint32_t>(p * ks);
-                const uint32_t wt = (rel < 32u) ? w0 : w1;
-                const uint32_t wb = (rel < 32u) ? w1 : w2;
-                const uint32_t sb = rel & 31u;
-                const uint32_t x_win = static_cast<uint32_t>(
-                    ((static_cast<uint64_t>(wt) << 32) | static_cast<uint64_t>(wb)) >> (40u - sb)) & 0xFFFFFFu;
-                const uint32_t k0p = (p == 0) ? kHix2V6U24K0[0]
-                    : ((p == 1) ? kHix2V6U24K0[1] : ((p == 2) ? kHix2V6U24K0[2] : kHix2V6U24K0[3]));
-                uint32_t q;
-                if (u_cid == 5) {
-                    const uint32_t fw8 = (f_sh << static_cast<uint32_t>(3 - p)) & 0x08080808u;
-                    q = hix2_v6_decode_cid5_k_fw8(x_win, fw8, k0p);
-                } else if (u_cid == 6) {
-                    const uint32_t fw1 = (f_sh >> static_cast<uint32_t>(p)) & 0x01010101u;
-                    q = hix2_v6_decode_cid6_k_fw1(x_win, fw1, k0p);
-                } else {
-                    // cid=17: fam=3, cb_idx=0, f_bits=1, delta=16, !has_cb3 (va+vb+fw5-16 in [53..203]).
-                    const uint32_t a = hix2_v6_umul24(x_win, k0p);
-                    const uint32_t ia = (a >> 5) & 0x07070707u;
-                    const uint32_t ib = (a >> 1) & 0x07070707u;
-                    const uint32_t va = hix2_v_perm_u32(kHix2V6P3Lut[1], kHix2V6P3Lut[0], ia);
-                    const uint32_t vb = hix2_v_perm_u32(kHix2V6P3Lut[3], kHix2V6P3Lut[2], ib);
-                    const uint32_t fw5 = ((f_sh >> static_cast<uint32_t>(p)) & 0x01010101u) << 5;
-                    q = ((va + vb + fw5) - 0x10101010u) ^ 0x80808080u;
-                }
-                const uint32_t xw = x_u32[kt * 4u + static_cast<uint32_t>(p)];
-                d_kt = sdot4_i8(static_cast<int32_t>(q), static_cast<int32_t>(xw), d_kt);
-            }
-            const float bs = has_bs ? hix2_h_bits2f(bs_row[(kt * 16u) / blk_k]) : 1.0f;
-            acc_f = fmaf(static_cast<float>(d_kt), bs, acc_f);
-        }
-        raw = hix2_wave_sum_f32(acc_f);
-    } else if (split_id == 0u) {
-        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-        G_CPTR(uint32_t) tile_off = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
-        G_CPTR(uint8_t) tile_cid = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
-        const uint32_t blk_k = desc->blk_k;
-        const uint32_t n_blk = (blk_k > 0u) ? (desc->k_cols / blk_k) : 0u;
-        const bool has_bs = (desc->blk_scale_va != 0ull) && (blk_k > 0u) && (n_blk > 0u);
-        G_CPTR(uint16_t) bs_row = has_bs
-            ? (reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) + static_cast<uint64_t>(row) * n_blk)
-            : nullptr;
-        const uint32_t nw = desc->n_words;
-        const uint32_t tile_stride = is_soa ? n_kt : 1u;
-        float acc_f = 0.0f;
-        for (uint32_t kt = 0u; kt < n_kt; ++kt) {
-            uint32_t q0 = 0u, q1 = 0u;
-            const uint32_t tid_tile = rt * n_kt + kt;
-            G_CPTR(uint32_t) tp = is_soa
-                ? (codes + (static_cast<uint64_t>(rt) * nw) * n_kt + kt)
-                : (codes + tile_off[tid_tile]);
-            const int cid = is_soa ? u_cid : static_cast<int>(tile_cid[tid_tile]);
-            // Single STRIDED=true instantiation (stride=1 for non-SoA) halves decoder I-cache & SGPRs!
-            hix2_v6_decode_tile_coop_w32_fn<false, false, true>(
-                [&]() __attribute__((always_inline)) { return desc; },
-                has_cb3, tp, cid, lane, q0, q1, tile_stride);
-            const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_u32 + kt * 4u + (lane & 1u) * 2u);
-            int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
-            d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
-            const float pair_sum = static_cast<float>(d) + hix2_shfl_xor_f32<1>(static_cast<float>(d));
-            if ((lane >> 1) == ri && (lane & 1u) == 0u) {
-                const float bs = has_bs ? hix2_h_bits2f(bs_row[(kt * 16u) / blk_k]) : 1.0f;
-                acc_f = fmaf(pair_sum, bs, acc_f);
-            }
-        }
-        raw = __shfl(acc_f, static_cast<int>(ri * 2u), kWaveSize);
+// NBIO-friendly P2P push order (matches #315 p2p_allreduce.hip kOff={1,3,2} for world==4).
+__device__ __forceinline__ uint32_t ds41_p2p_push_peer_idx(uint32_t rank, uint32_t world, uint32_t step) {
+    if (world == 4u) {
+        static constexpr uint32_t kOff[3] = { 1u, 3u, 2u };
+        return rank ^ kOff[step - 1u];
     }
-    const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
-    const float rs = (apply_rs && desc->row_scale_va != 0ull)
-        ? reinterpret_cast<G_CPTR(float)>(desc->row_scale_va)[row]
-        : 1.0f;
-    return raw * (x_sc * rs);
+    return ((world & (world - 1u)) == 0u)
+        ? (rank ^ step)
+        : ((rank + step < world) ? (rank + step) : (rank + step - world));
 }
 
-// Unified dispatcher: handles ALL 11 HI2 v6 sites with ONE single `v6_eval_row_single_site` call site!
+__device__ __forceinline__ uint32_t unpack_grp_u8(uint32_t lo, uint32_t hi, uint32_t idx) {
+    const uint32_t w = (idx < 4u) ? lo : hi;
+    return (w >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+__device__ __forceinline__ uint32_t ds41_p2p_hier_topo_cfg(G_CPTR(Hix2Ds41MegaState) st) {
+    return (st->state_flags & HIX2_DS41_ST_HIER_GROUP_MASK) >> (HIX2_DS41_ST_HIER_GROUP_SHIFT - 4u);
+}
+
+__device__ __forceinline__ uint32_t p2p_pick_ar_mode(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t m_tokens) {
+    if (st->p2p_state_va == 0ull) return 0u;
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va);
+    const uint32_t world = ps->world;
+    if (world <= 1u) return 0u;
+    const uint32_t h = st->hidden_size;
+    const uint32_t n_elems = m_tokens * h;
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    const bool aligned8 = ((h & 7u) == 0u) && ((st->delta_va & 15ull) == 0ull);
+    const uint32_t topo_cfg = ds41_p2p_hier_topo_cfg(st);
+    if (!host_mb && aligned8 && topo_cfg != 0u && world >= 4u && (world & 1u) == 0u && n_elems >= 16384u) {
+        const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, ps->rank, topo_cfg);
+        if (topo.group_size >= 2u && (n_elems % (topo.group_size * 8u)) == 0u) {
+            const uint32_t chunk_elems = n_elems / topo.group_size;
+            const uint64_t half_slot = (ps->max_bytes >> 1) & ~15ull;
+            if (static_cast<uint64_t>(chunk_elems) * 4ull <= half_slot) {
+                return 2u; // exact-FP32 3-hop hierarchical P2P AR
+            }
+        }
+    }
+    return 1u; // 1-hop vectorized uint4 flat P2P AR
+}
+
+__device__ __forceinline__ uint32_t pick_waves_per_rt(uint32_t n_rt_jobs, uint32_t n_kt_hint, uint32_t total_waves) {
+    if (n_rt_jobs == 0u || n_kt_hint < 4u) return 1u;
+    uint32_t best_w = 1u;
+    uint32_t best_cost = ((n_rt_jobs + total_waves - 1u) / total_waves) * n_kt_hint;
+    for (uint32_t w = 2u; w <= kWaves && n_kt_hint >= (w << 2); w <<= 1) {
+        const uint32_t rts_per_cta = kWaves / w;
+        const uint32_t eff_rt_slots = (total_waves / kWaves) * rts_per_cta;
+        const uint32_t iters = (n_rt_jobs + eff_rt_slots - 1u) / eff_rt_slots;
+        const uint32_t kt_per_w = (n_kt_hint + w - 1u) / w;
+        const uint32_t cost = iters * kt_per_w;
+        // Require >=6.25% wave-cost win to amortize wpr>1 LDS reduction barriers.
+        if (cost * 16u < best_cost * 15u) {
+            best_cost = cost;
+            best_w = w;
+        }
+    }
+    return best_w;
+}
+
+__device__ __forceinline__ uint32_t ds41_v6_load_u32_slc(G_CPTR(uint32_t) p) {
+#if defined(HIX2_RDNA2) || defined(HIX2_RDNA3)
+    if constexpr (kUseSlcMall) {
+        return __builtin_nontemporal_load(p);
+    }
+#endif
+    return *p;
+}
+
+// Compact DeepSeek-V4.1 HI2-2.8bpw Wave32-cooperative tile decoder.
+// Specializes the hot CID set {1, 2, 5, 6, 17, 33, 23} and drops unused {9,10,18,20,25,27}
+// inline arms so sgpr<=96 / vgpr<=128 stay green without falling into generic nounroll loops.
+__device__ __forceinline__ void ds41_v6_decode_tile_w32(
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    bool has_cb3,
+    bool is_soa,
+    G_CPTR(uint32_t) tile_ptr,
+    int cid,
+    uint32_t lane,
+    uint32_t tile_stride,
+    uint32_t& q0_out,
+    uint32_t& q1_out) {
+    uint32_t ln = lane;
+    asm volatile("" : "+v"(ln));
+    const uint32_t lo_off = is_soa ? (ln * tile_stride) : ln;
+    if (cid == 5) {
+        const uint32_t w_lo = (ln < 22u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid5_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 6) {
+        const uint32_t w_lo = (ln < 24u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid6_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 2) {
+        const uint32_t w_lo = (ln < 20u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid2_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 1) {
+        const uint32_t w_lo = (ln < 16u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid1_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 33) {
+        const uint32_t w_lo = (ln < 18u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid33_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 17 && !has_cb3) {
+        const uint32_t w_lo = (ln < 26u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid17_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 23) {
+        if (is_soa) {
+            q0_out = ds41_v6_load_u32_slc(tile_ptr + static_cast<size_t>(2u * ln) * tile_stride);
+            q1_out = ds41_v6_load_u32_slc(tile_ptr + static_cast<size_t>(2u * ln + 1u) * tile_stride);
+        } else {
+            q0_out = ds41_v6_load_u32_slc(tile_ptr + 2u * ln);
+            q1_out = ds41_v6_load_u32_slc(tile_ptr + 2u * ln + 1u);
+        }
+        return;
+    }
+    const Hix2V6CodeMeta meta = hix2_v6_code_meta(cid);
+    const uint32_t nw = static_cast<uint32_t>(meta.n_words);
+    const uint32_t w_lo = (ln < nw) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+    const uint32_t w_hi = (32u + ln < nw)
+        ? ds41_v6_load_u32_slc(tile_ptr + (is_soa ? (static_cast<size_t>(32u + ln) * tile_stride) : static_cast<size_t>(32u + ln)))
+        : 0u;
+    hix2_v6_decode_tile_coop_w32_generic_w_fn(
+        [&]() __attribute__((always_inline)) { return desc; },
+        has_cb3, cid, ln, w_lo, w_hi, q0_out, q1_out);
+}
+
+template <uint32_t TileM, uint32_t MaxM>
+__device__ __forceinline__ void v6_eval_tile_m(
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    uint32_t rt,
+    G_CPTR(uint32_t) x_base_u32,
+    uint32_t x_stride_u32,
+    uint32_t m_base,
+    uint32_t m_cnt_all,
+    bool is_grouped,
+    uint32_t xr_lo,
+    uint32_t xr_hi,
+    uint32_t wave,
+    uint32_t lane,
+    uint32_t k_step,
+    uint32_t k_off,
+    float (&acc_out)[TileM],
+    MegaSmem<MaxM>& smem) {
+    constexpr uint32_t kExtraM = (MaxM > TileM) ? (MaxM - TileM) : 0u;
+    const uint32_t m_cnt_lo = (m_cnt_all < TileM) ? m_cnt_all : TileM;
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < TileM; ++tm) acc_out[tm] = 0.0f;
+    if constexpr (kExtraM > 0u) {
+        if (m_cnt_all > TileM) {
+            #pragma unroll 1
+            for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
+                if (TileM + ex < m_cnt_all) smem.gemv.acc_hi[wave][ex][lane] = 0.0f;
+            }
+        }
+    }
+
+    const uint32_t n_kt = desc->k_cols >> 4;
+    if (k_off >= n_kt) return;
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
+    const int u_cid = desc->uniform_cid;
+    const uint32_t nw_soa = desc->n_words;
+    const uint32_t tile_stride = is_soa ? n_kt : 1u;
+    const bool has_bs = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u) && (desc->k_cols >= desc->blk_k);
+    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
+
+    // Single-loop 16-tile LDS metadata batch; re-read cold descriptor fields inside
+    // rare branches (slot==0, has_bs) so verify_* keeps sgpr<=92 and 0v/0s on ROCm 7.14.
+    uint32_t slot = 0u;
+    for (uint32_t kt = k_off; kt < n_kt; kt += k_step) {
+        if (!is_soa && slot == 0u) {
+            uint8_t raw_c = 0u;
+            uint32_t raw_o = 0u;
+            if (lane < 16u) {
+                const uint32_t kt_l = kt + lane * k_step;
+                if (kt_l < n_kt) {
+                    const uint32_t tid_l = rt * n_kt + kt_l;
+                    raw_c = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va)[tid_l];
+                    raw_o = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va)[tid_l];
+                }
+            }
+            if (lane < 16u) {
+                smem.gemv.m_cid[wave][lane] = raw_c;
+                smem.gemv.m_off[wave][lane] = raw_o;
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        }
+        const int cid = is_soa ? u_cid : static_cast<int>(smem.gemv.m_cid[wave][slot]);
+        G_CPTR(uint32_t) tp = is_soa
+            ? (codes + (static_cast<uint64_t>(rt) * nw_soa) * n_kt + kt)
+            : (codes + smem.gemv.m_off[wave][slot]);
+        slot = (slot + 1u) & 15u;
+        uint32_t q0 = 0u, q1 = 0u;
+        ds41_v6_decode_tile_w32(desc, has_cb3, is_soa, tp, cid, lane, tile_stride, q0, q1);
+        float bs = 1.0f;
+        if (has_bs) {
+            const uint32_t blk_k_b = desc->blk_k;
+            const uint32_t n_blk_b = desc->k_cols / blk_k_b;
+            const uint32_t row_b = rt * 16u + (lane >> 1);
+            bs = hix2_h_bits2f(
+                reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va)[static_cast<uint64_t>(row_b) * n_blk_b + (kt * 16u) / blk_k_b]);
+        }
+        const uint32_t xk_off = kt * 4u + (lane & 1u) * 2u;
+        #pragma unroll
+        for (uint32_t tm = 0u; tm < TileM; ++tm) {
+            if (tm < m_cnt_lo) {
+                const uint32_t m_abs = m_base + tm;
+                const uint32_t xr = is_grouped ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
+                const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(
+                    x_base_u32 + static_cast<uint64_t>(xr) * x_stride_u32 + xk_off);
+                int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
+                d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                acc_out[tm] = has_bs ? fmaf(static_cast<float>(d), bs, acc_out[tm]) : (acc_out[tm] + static_cast<float>(d));
+            }
+        }
+        if constexpr (kExtraM > 0u) {
+            if (m_cnt_all > TileM) {
+                #pragma unroll 1
+                for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
+                    if (TileM + ex < m_cnt_all) {
+                        const uint32_t m_abs = m_base + TileM + ex;
+                        const uint32_t xr = is_grouped ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
+                        const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(
+                            x_base_u32 + static_cast<uint64_t>(xr) * x_stride_u32 + xk_off);
+                        int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
+                        d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                        const float cur = smem.gemv.acc_hi[wave][ex][lane];
+                        smem.gemv.acc_hi[wave][ex][lane] = has_bs
+                            ? fmaf(static_cast<float>(d), bs, cur)
+                            : (cur + static_cast<float>(d));
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < TileM; ++tm) {
+        if (tm < m_cnt_lo) {
+            acc_out[tm] = hix2_dpp_add_step<1>(acc_out[tm]);
+        }
+    }
+}
+
+template <uint32_t MaxM>
+__device__ __forceinline__ void build_moe_unique_groups(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t m_tokens,
+    MegaSmem<MaxM>& smem) {
+    if (static_cast<uint32_t>(threadIdx.x) == 0u) {
+        const uint32_t tk = st->top_k;
+        const uint32_t pairs = m_tokens * tk;
+        const uint32_t n_exp_loc = st->n_experts_local;
+        G_CPTR(int32_t) rids = reinterpret_cast<G_CPTR(int32_t)>(st->router_ids_va);
+        uint32_t n_grp = 0u;
+        uint32_t max_c = 0u;
+        const uint32_t cap = HIX2_DS41_MEGA_MAX_M * 8u;
+        for (uint32_t p = 0u; p < pairs && n_grp < cap; ++p) {
+            const uint32_t eid = static_cast<uint32_t>(rids[p]);
+            if (eid == kSkipEid || eid >= n_exp_loc) continue;
+            const uint32_t m = p / tk;
+            uint32_t found = kSkipEid;
+            if (pairs <= cap) {
+                for (uint32_t g = 0u; g < n_grp; ++g) {
+                    if (smem.gemv.grp_eid[g] == eid && smem.gemv.grp_cnt[g] < MaxM) {
+                        found = g;
+                        break;
+                    }
+                }
+            }
+            if (found != kSkipEid) {
+                const uint32_t c = smem.gemv.grp_cnt[found];
+                if (c < 4u) {
+                    smem.gemv.grp_xr_lo[found] |= (m << (c * 8u));
+                    smem.gemv.grp_op_lo[found] |= (p << (c * 8u));
+                } else {
+                    smem.gemv.grp_xr_hi[found] |= (m << ((c - 4u) * 8u));
+                    smem.gemv.grp_op_hi[found] |= (p << ((c - 4u) * 8u));
+                }
+                const uint32_t nc = c + 1u;
+                smem.gemv.grp_cnt[found] = nc;
+                if (nc > max_c) max_c = nc;
+            } else {
+                smem.gemv.grp_eid[n_grp] = eid;
+                smem.gemv.grp_cnt[n_grp] = 1u;
+                smem.gemv.grp_xr_lo[n_grp] = m;
+                smem.gemv.grp_xr_hi[n_grp] = 0u;
+                smem.gemv.grp_op_lo[n_grp] = p;
+                smem.gemv.grp_op_hi[n_grp] = 0u;
+                n_grp += 1u;
+                if (max_c == 0u) max_c = 1u;
+            }
+        }
+        smem.gemv.grp_n = n_grp;
+        smem.gemv.grp_max_cnt = max_c;
+    }
+    __syncthreads();
+}
+
+// Unified batched dispatcher: handles ALL HI2 v6 sites with ONE single `v6_eval_tile_m` call site!
+// Each wave cooperates on a 16x16 weight tile ONCE across all m=1..MaxM tokens (or grouped MoE pairs).
 template <bool IsTp, uint32_t MaxM>
 __device__ __forceinline__ void phase_v6_dispatch_site(
     const MegaLoopState& lp,
     MegaSmem<MaxM>& smem) {
-    uint32_t tot_jobs = 0u;
-    uint32_t sub_iters = 1u; // 2 for RoPE pair or w1+w3 fused, 8 for wo_b uint4 NT P2P push!
-    uint32_t split_k = 1u;
-    uint32_t row_div = 1u;
-    uint32_t row_div2 = 1u;
+    constexpr uint32_t kTileM = (MaxM <= 4u) ? MaxM : 4u;
     uint32_t active_jobs_v = 0u;
-    uint32_t eff_loop_n = 1u;
-    uint32_t use_slc_u = 0u;
+    uint32_t sub_iters = 1u;
+    uint32_t wpr = 1u;
     uint32_t is_lm_top1_u = 0u;
+    uint32_t m_inner_lim_u = 0u;
 
     {
         G_CPTR(Hix2Ds41MegaState) st = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
         const uint32_t site = hix2_uniform_u32<false>(lp.v6_site);
         const uint32_t li = hix2_uniform_u32<false>(lp.layer_idx);
         G_CPTR(Hix2Ds41MegaLayerDesc) lay = (site == kSiteLmHead) ? nullptr : layer_ptr(st, li);
-        const uint32_t m_tokens = hix2_uniform_u32<false>(lp.m_tokens);
-        const uint32_t pos_start = hix2_uniform_u32<false>(lp.pos_start);
+        const uint32_t mc_w = hix2_uniform_u32<false>(lp.mega_ctas) * kWaves;
         const uint32_t h = st->hidden_size;
         const uint32_t og = st->o_groups_local;
         const uint32_t o_rank = st->o_lora_rank;
-        const uint32_t tk = st->top_k;
-        const uint32_t pairs = m_tokens * tk;
+        const uint32_t pos_start = hix2_uniform_u32<false>(lp.pos_start);
+        const uint32_t m_tokens = hix2_uniform_u32<false>(lp.m_tokens);
+        uint32_t n_kt_hint = h >> 4;
+        m_inner_lim_u = m_tokens;
 
         if (site == kSiteQkv) {
-            const uint32_t rq = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->wq_a_desc_va)->r_total;
-            const uint32_t rkv = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->wkv_desc_va)->r_total;
-            const uint32_t ridx = ((lay->flags & HIX2_DS41_LAY_IS_INDEX_SOURCE) != 0u && lay->idx_wproj_desc_va != 0ull)
-                ? reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->idx_wproj_desc_va)->r_total
+            const uint32_t n_rt_q = (reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->wq_a_desc_va)->r_total + 15u) >> 4;
+            const uint32_t n_rt_kv = (reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->wkv_desc_va)->r_total + 15u) >> 4;
+            const uint32_t n_rt_idx = ((lay->flags & HIX2_DS41_LAY_IS_INDEX_SOURCE) != 0u && lay->idx_wproj_desc_va != 0ull)
+                ? ((reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->idx_wproj_desc_va)->r_total + 15u) >> 4)
                 : 0u;
-            row_div = rq + rkv + ridx;
-            tot_jobs = m_tokens * row_div;
-            use_slc_u = 1u;
+            active_jobs_v = n_rt_q + n_rt_kv + n_rt_idx;
         } else if (site == kSiteWqB) {
-            row_div = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->wq_b_desc_va)->r_total >> 1;
-            tot_jobs = m_tokens * row_div;
-            sub_iters = 2u;
+            active_jobs_v = (reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->wq_b_desc_va)->r_total + 15u) >> 4;
+            n_kt_hint = st->q_lora_rank >> 4;
         } else if (site == kSiteCompPool) {
-            row_div = st->head_dim;
-            tot_jobs = m_tokens * row_div;
+            active_jobs_v = (st->head_dim + 15u) >> 4;
             sub_iters = ((lay->flags & HIX2_DS41_LAY_HAS_WGATE) != 0u && lay->comp_wgate_desc_va != 0ull) ? 2u : 1u;
         } else if (site == kSiteIdxWk) {
-            row_div = st->indexer_head_dim;
-            tot_jobs = (lay->idx_wk_desc_va != 0ull) ? (lp.comp_new_rows * row_div) : 0u;
+            const uint32_t cn = hix2_uniform_u32<false>(lp.comp_new_rows);
+            active_jobs_v = (lay->idx_wk_desc_va != 0ull && cn > 0u) ? ((st->indexer_head_dim + 15u) >> 4) : 0u;
+            n_kt_hint = st->head_dim >> 4;
+            m_inner_lim_u = cn;
         } else if (site == kSiteIdxWqB) {
             const uint32_t ratio = lay->compress_ratio;
             const uint32_t max_c = (ratio > 0u) ? ((pos_start + m_tokens) / ratio) : 0u;
-            row_div = (lay->idx_wq_b_desc_va != 0ull)
-                ? (reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->idx_wq_b_desc_va)->r_total >> 1)
-                : 1u;
-            tot_jobs = (max_c > 0u && lay->idx_wq_b_desc_va != 0ull) ? (m_tokens * row_div) : 0u;
-            sub_iters = 2u;
+            active_jobs_v = (max_c > 0u && lay->idx_wq_b_desc_va != 0ull)
+                ? ((reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->idx_wq_b_desc_va)->r_total + 15u) >> 4)
+                : 0u;
+            n_kt_hint = st->q_lora_rank >> 4;
         } else if (site == kSiteWoA) {
-            row_div = o_rank;
-            row_div2 = og;
-            tot_jobs = m_tokens * og * o_rank;
-            split_k = 2u;
+            const uint32_t n_rt_q = (o_rank + 15u) >> 4;
+            active_jobs_v = og * n_rt_q;
+            n_kt_hint = ((st->n_heads_local * st->head_dim) / og) >> 4;
         } else if (site == kSiteWoB) {
-            row_div = h >> 3;
-            tot_jobs = m_tokens * row_div;
-            sub_iters = 8u;
-        } else if (site == kSiteSharedW13) {
-            row_div = st->shared_inter_local;
-            tot_jobs = ((lay->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u &&
-                        lay->shared_w1_desc_va != 0ull && lay->shared_w3_desc_va != 0ull)
-                ? (m_tokens * row_div)
+            active_jobs_v = (h + 15u) >> 4;
+            n_kt_hint = (og * o_rank) >> 4;
+        } else if (site == kSiteMoeW13 || site == kSiteSharedW13) {
+            // Flatten shared and routed w1/w3 into one concurrent job grid (fused SwiGLU in kPhMoeQuant).
+            build_moe_unique_groups<MaxM>(st, m_tokens, smem);
+            const uint32_t n_uniq = smem.gemv.grp_n;
+            const uint32_t n_rt_sh = ((lay->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u &&
+                       lay->shared_w1_desc_va != 0ull && lay->shared_w3_desc_va != 0ull)
+                ? ((st->shared_inter_local + 15u) >> 4)
                 : 0u;
-            sub_iters = 2u;
-        } else if (site == kSiteMoeW13) {
-            row_div = st->moe_inter_local;
-            row_div2 = tk;
-            tot_jobs = pairs * row_div;
-            sub_iters = 2u;
+            const uint32_t n_rt_moe = (st->moe_inter_local + 15u) >> 4;
+            active_jobs_v = 2u * n_rt_sh + 2u * n_uniq * n_rt_moe;
+            sub_iters = 1u;
+            m_inner_lim_u = (n_rt_sh > 0u && m_tokens > smem.gemv.grp_max_cnt) ? m_tokens : smem.gemv.grp_max_cnt;
         } else if (site == kSiteMoeW2) {
-            row_div = h;
-            const uint32_t sh_jobs = ((lay->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u && lay->shared_w2_desc_va != 0ull)
-                ? (m_tokens * h)
+            build_moe_unique_groups<MaxM>(st, m_tokens, smem);
+            const uint32_t n_uniq = smem.gemv.grp_n;
+            const uint32_t n_rt_sh = ((lay->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u && lay->shared_w2_desc_va != 0ull)
+                ? ((h + 15u) >> 4)
                 : 0u;
-            tot_jobs = pairs * h + sh_jobs;
+            const uint32_t n_rt_moe = (h + 15u) >> 4;
+            active_jobs_v = n_rt_sh + n_uniq * n_rt_moe;
+            n_kt_hint = st->moe_inter_local >> 4;
+            m_inner_lim_u = (n_rt_sh > 0u && m_tokens > smem.gemv.grp_max_cnt) ? m_tokens : smem.gemv.grp_max_cnt;
         } else if (site == kSiteLmHead) {
-            const uint32_t n_out = hix2_uniform_u32<false>(lp.lm_n_out);
-            tot_jobs = n_out * st->head_vocab_local;
-            use_slc_u = 1u;
+            active_jobs_v = (st->head_vocab_local + 15u) >> 4;
             is_lm_top1_u = 1u;
-            eff_loop_n = n_out;
-            active_jobs_v = st->head_vocab_local;
+            m_inner_lim_u = 1u;
         }
-        if (is_lm_top1_u == 0u) active_jobs_v = tot_jobs;
+        wpr = pick_waves_per_rt(active_jobs_v, n_kt_hint, mc_w);
     }
-    if (row_div == 0u) row_div = 1u;
-    if (row_div2 == 0u) row_div2 = 1u;
-    const bool use_slc = (use_slc_u != 0u);
-    const bool is_lm_top1 = (is_lm_top1_u != 0u);
 
+    const bool is_lm_top1 = (is_lm_top1_u != 0u);
     const uint32_t cta_l = hix2_uniform_u32<false>(lp.cta);
     const uint32_t mc_l = hix2_uniform_u32<false>(lp.mega_ctas);
     const uint32_t wave_l = static_cast<uint32_t>(threadIdx.x) >> 5;
-    const uint32_t job_start = (split_k == 2u) ? (cta_l * 4u + (wave_l >> 1)) : (cta_l * kWaves + wave_l);
-    const uint32_t job_step = (split_k == 2u) ? (mc_l * 4u) : (mc_l * kWaves);
+    const uint32_t lane_l = static_cast<uint32_t>(threadIdx.x) & 31u;
+    const uint32_t ri_l = lane_l >> 1;
+    const uint32_t rts_per_cta = kWaves / wpr;
+    const uint32_t rt_in_cta = wave_l / wpr;
+    const uint32_t sp = wave_l & (wpr - 1u);
+    const uint32_t job_start = cta_l * rts_per_cta + rt_in_cta;
+    const uint32_t job_step = mc_l * rts_per_cta;
     const uint32_t n_iters = (active_jobs_v + job_step - 1u) / job_step;
+    const uint32_t m_outer_lim = is_lm_top1 ? hix2_uniform_u32<false>(lp.lm_n_out) : 1u;
+    const uint32_t m_inner_lim = hix2_uniform_u32<false>(m_inner_lim_u);
 
-    for (uint32_t oi = 0u; oi < eff_loop_n; ++oi) {
-        float lm_bv = -__builtin_huge_valf();
-        uint32_t lm_bi = kSkipEid;
+    for (uint32_t m_outer = 0u; m_outer < m_outer_lim; m_outer += kTileM) {
+    float lm_bv[kTileM];
+    uint32_t lm_bi[kTileM];
+    if (is_lm_top1) {
+        #pragma unroll
+        for (uint32_t tm = 0u; tm < kTileM; ++tm) { lm_bv[tm] = -__builtin_huge_valf(); lm_bi[tm] = kSkipEid; }
+    }
 
-        for (uint32_t it = 0u; it < n_iters; ++it) {
-            const uint32_t job = job_start + it * job_step;
-            const bool job_ok = (job < active_jobs_v);
-            const uint32_t site_i = hix2_uniform_u32<false>(lp.v6_site);
-            const uint32_t sp = (split_k == 2u) ? (static_cast<uint32_t>(threadIdx.x >> 5) & 1u) : 0u;
-            const uint32_t q0_div = job_ok ? (job / row_div) : 0u;
-            const uint32_t r0_div = job_ok ? (job - q0_div * row_div) : 0u;
-            const uint32_t q1_div = (job_ok && (site_i == kSiteWoA || site_i == kSiteMoeW13)) ? (q0_div / row_div2) : 0u;
-            const uint32_t r1_div = (job_ok && (site_i == kSiteWoA || site_i == kSiteMoeW13)) ? (q0_div - q1_div * row_div2) : 0u;
-            uint32_t m_idx = 0u;
-            uint32_t sub_idx = 0u;
-            uint32_t g_idx = 0u;
-            uint32_t r_base = 0u;
-            bool skip_ep = false;
+    for (uint32_t it = 0u; it < n_iters; ++it) {
+        const uint32_t job = job_start + it * job_step;
+        const bool job_ok = (job < active_jobs_v);
 
-            G_CPTR(Hix2Ds41MegaState) st_i = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
-            const uint32_t h_i = st_i->hidden_size;
-            const uint32_t pairs_i = hix2_uniform_u32<false>(lp.m_tokens) * st_i->top_k;
+        for (uint32_t sub = 0u; sub < sub_iters; ++sub) {
+            G_CPTR(Hix2Hi2V6Desc) desc = nullptr;
+            uint32_t rt_local = 0u;
+            G_CPTR(uint32_t) x_base_u32 = nullptr;
+            uint32_t x_stride_u32 = 0u;
+            G_CPTR(float) x_sc_base = nullptr;
+            uint32_t m_cnt = 0u;
+            uint32_t xr_lo = 0u, xr_hi = 0u, op_lo = 0u, op_hi = 0u;
+            // Pack [3:0]=out_tag, [12]=is_grouped to save live VGPRs across v6_eval_tile_m.
+            uint32_t tag_pack = 0u;
+            uint32_t grp_or_g = 0u;
+            bool active = job_ok;
 
-            if (job_ok && site_i == kSiteMoeW13) {
-                r_base = r0_div;
-                const uint32_t eid = static_cast<uint32_t>(reinterpret_cast<G_CPTR(int32_t)>(st_i->router_ids_va)[q0_div]);
-                skip_ep = (eid == kSkipEid || eid >= st_i->n_experts_local);
-                m_idx = q1_div;
-                g_idx = eid;
-                sub_idx = q0_div;
-            } else if (job_ok && site_i == kSiteMoeW2) {
-                const uint32_t routed_jobs = pairs_i * h_i;
-                if (job < routed_jobs) {
-                    r_base = r0_div;
-                    const uint32_t eid = static_cast<uint32_t>(reinterpret_cast<G_CPTR(int32_t)>(st_i->router_ids_va)[q0_div]);
-                    skip_ep = (eid == kSkipEid || eid >= st_i->n_experts_local);
-                    sub_idx = q0_div;
-                    g_idx = eid;
-                    m_idx = 0u; // routed flag
-                } else {
-                    m_idx = q0_div - pairs_i;
-                    r_base = r0_div;
-                    g_idx = 1u; // shared flag encoded via sub_idx = kSkipEid
-                    sub_idx = kSkipEid;
+            if (active) {
+                G_CPTR(Hix2Ds41MegaState) st_d = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
+                const uint32_t site_d = hix2_uniform_u32<false>(lp.v6_site);
+                const uint32_t li_d = hix2_uniform_u32<false>(lp.layer_idx);
+                G_CPTR(Hix2Ds41MegaLayerDesc) lay_d = (site_d == kSiteLmHead) ? nullptr : layer_ptr(st_d, li_d);
+                const uint32_t m_tok_d = hix2_uniform_u32<false>(lp.m_tokens);
+                const uint32_t h_d = st_d->hidden_size;
+                const uint32_t og_d = st_d->o_groups_local;
+
+                if (site_d == kSiteQkv) {
+                    const uint32_t n_rt_q = (reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wq_a_desc_va)->r_total + 15u) >> 4;
+                    const uint32_t n_rt_kv = (reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wkv_desc_va)->r_total + 15u) >> 4;
+                    x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
+                    x_stride_u32 = h_d >> 2;
+                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
+                    m_cnt = m_tok_d;
+                    if (job < n_rt_q) { desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wq_a_desc_va); rt_local = job; tag_pack = 0u; }
+                    else if (job < n_rt_q + n_rt_kv) { desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wkv_desc_va); rt_local = job - n_rt_q; tag_pack = 1u; }
+                    else { desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->idx_wproj_desc_va); rt_local = job - n_rt_q - n_rt_kv; tag_pack = 2u; }
+                } else if (site_d == kSiteWqB || site_d == kSiteIdxWqB) {
+                    desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>((site_d == kSiteWqB) ? lay_d->wq_b_desc_va : lay_d->idx_wq_b_desc_va);
+                    rt_local = job;
+                    x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_alt_va);
+                    x_stride_u32 = st_d->q_lora_rank >> 2;
+                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_alt_va);
+                    m_cnt = m_tok_d;
+                } else if (site_d == kSiteCompPool) {
+                    desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>((sub == 0u) ? lay_d->comp_wkv_desc_va : lay_d->comp_wgate_desc_va);
+                    rt_local = job;
+                    x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
+                    x_stride_u32 = h_d >> 2;
+                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
+                    m_cnt = m_tok_d;
+                } else if (site_d == kSiteIdxWk) {
+                    desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->idx_wk_desc_va);
+                    rt_local = job;
+                    x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
+                    x_stride_u32 = st_d->head_dim >> 2;
+                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
+                    m_cnt = hix2_uniform_u32<false>(lp.comp_new_rows);
+                } else if (site_d == kSiteWoA) {
+                    const uint32_t n_rt_q = (st_d->o_lora_rank + 15u) >> 4;
+                    grp_or_g = job / n_rt_q;
+                    rt_local = job - grp_or_g * n_rt_q;
+                    const uint32_t o_grp_in = (st_d->n_heads_local * st_d->head_dim) / og_d;
+                    desc = &reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wo_a_descs_va)[grp_or_g];
+                    // Token m's group g sits at row m * og + grp_or_g -> x_stride_u32 = og * (o_grp_in / 4)!
+                    x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(grp_or_g) * o_grp_in);
+                    x_stride_u32 = (og_d * o_grp_in) >> 2;
+                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va) + grp_or_g;
+                    m_cnt = m_tok_d;
+                } else if (site_d == kSiteWoB) {
+                    desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wo_b_desc_va);
+                    rt_local = job;
+                    const uint32_t o_tot = og_d * st_d->o_lora_rank;
+                    x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
+                    x_stride_u32 = o_tot >> 2;
+                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
+                    m_cnt = m_tok_d;
+                } else if (site_d == kSiteMoeW13 || site_d == kSiteSharedW13) {
+                    const uint32_t n_rt_sh = ((lay_d->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u &&
+                               lay_d->shared_w1_desc_va != 0ull && lay_d->shared_w3_desc_va != 0ull)
+                        ? ((st_d->shared_inter_local + 15u) >> 4)
+                        : 0u;
+                    const uint32_t n_sh_jobs = 2u * n_rt_sh;
+                    const uint32_t n_rt_moe = (st_d->moe_inter_local + 15u) >> 4;
+                    x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
+                    x_stride_u32 = h_d >> 2;
+                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
+                    if (job < n_sh_jobs) {
+                        const uint32_t is_w3 = job & 1u;
+                        rt_local = job >> 1;
+                        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>((is_w3 == 0u) ? lay_d->shared_w1_desc_va : lay_d->shared_w3_desc_va);
+                        m_cnt = m_tok_d;
+                        tag_pack = 2u + is_w3; // 2=shared w1, 3=shared w3
+                    } else {
+                        const uint32_t mj = job - n_sh_jobs;
+                        const uint32_t is_w3 = mj & 1u;
+                        const uint32_t mj2 = mj >> 1;
+                        const uint32_t gi = mj2 / n_rt_moe;
+                        rt_local = mj2 - gi * n_rt_moe;
+                        const uint32_t eid = smem.gemv.grp_eid[gi];
+                        desc = &reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>((is_w3 == 0u) ? lay_d->moe_w1_descs_va : lay_d->moe_w3_descs_va)[eid];
+                        if (rt_local * 16u >= desc->r_total) {
+                            active = false;
+                        } else {
+                            m_cnt = smem.gemv.grp_cnt[gi];
+                            xr_lo = smem.gemv.grp_xr_lo[gi];
+                            xr_hi = smem.gemv.grp_xr_hi[gi];
+                            op_lo = smem.gemv.grp_op_lo[gi];
+                            op_hi = smem.gemv.grp_op_hi[gi];
+                            tag_pack = is_w3 | (1u << 12); // 0=routed w1, 1=routed w3
+                        }
+                    }
+                } else if (site_d == kSiteMoeW2) {
+                    const uint32_t n_rt_sh = ((lay_d->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u && lay_d->shared_w2_desc_va != 0ull)
+                        ? ((h_d + 15u) >> 4)
+                        : 0u;
+                    const uint32_t n_rt_moe = (h_d + 15u) >> 4;
+                    if (job < n_rt_sh) {
+                        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->shared_w2_desc_va);
+                        rt_local = job;
+                        x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_alt_va);
+                        x_stride_u32 = st_d->shared_inter_local >> 2;
+                        x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_alt_va);
+                        m_cnt = m_tok_d;
+                        tag_pack = 1u; // shared
+                    } else {
+                        const uint32_t mj = job - n_rt_sh;
+                        const uint32_t gi = mj / n_rt_moe;
+                        rt_local = mj - gi * n_rt_moe;
+                        const uint32_t eid = smem.gemv.grp_eid[gi];
+                        desc = &reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->moe_w2_descs_va)[eid];
+                        x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
+                        x_stride_u32 = st_d->moe_inter_local >> 2;
+                        x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
+                        m_cnt = smem.gemv.grp_cnt[gi];
+                        xr_lo = smem.gemv.grp_op_lo[gi]; // for W2, x row IS pair index p!
+                        xr_hi = smem.gemv.grp_op_hi[gi];
+                        op_lo = xr_lo;
+                        op_hi = xr_hi;
+                        tag_pack = (1u << 12); // routed
+                    }
+                } else if (site_d == kSiteLmHead) {
+                    desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(st_d->head_desc_va);
+                    rt_local = job;
+                    x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
+                    x_stride_u32 = h_d >> 2;
+                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
+                    m_cnt = hix2_uniform_u32<false>(lp.lm_n_out);
                 }
             }
 
-            float saved_v0 = 0.0f;
-            uint32_t sk_m = 0u, sk_g = 0u, sk_r = 0u;
-            for (uint32_t sub = 0u; sub < sub_iters; ++sub) {
-                G_CPTR(Hix2Hi2V6Desc) desc = nullptr;
-                uint32_t eval_row = 0u;
-                G_CPTR(uint32_t) x_u32 = nullptr;
-                float x_sc = 1.0f;
-                bool active = job_ok && !skip_ep;
+            uint32_t active_u = active ? 1u : 0u;
+            asm volatile("" : "+v"(active_u));
+            const bool active_e = (active_u != 0u);
+            constexpr uint32_t kExtraM = (MaxM > kTileM) ? (MaxM - kTileM) : 0u;
+            float acc[kTileM];
+            if (active_e) {
+                const uint32_t m_eval_cnt = is_lm_top1
+                    ? ((m_cnt > m_outer) ? ((m_cnt - m_outer < kTileM) ? (m_cnt - m_outer) : kTileM) : 0u)
+                    : m_cnt;
+                if (m_eval_cnt > 0u) {
+                    v6_eval_tile_m<kTileM, MaxM>(
+                        desc, rt_local, x_base_u32, x_stride_u32, is_lm_top1 ? m_outer : 0u, m_eval_cnt,
+                        (tag_pack & (1u << 12)) != 0u, xr_lo, xr_hi,
+                        wave_l, lane_l, wpr, sp, acc, smem);
+                } else {
+                    #pragma unroll
+                    for (uint32_t tm = 0u; tm < kTileM; ++tm) acc[tm] = 0.0f;
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t tm = 0u; tm < kTileM; ++tm) acc[tm] = 0.0f;
+            }
 
-                if (active) {
-                    G_CPTR(Hix2Ds41MegaState) st_d = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
-                    const uint32_t site_d = hix2_uniform_u32<false>(lp.v6_site);
-                    G_CPTR(Hix2Ds41MegaLayerDesc) lay_d = (site_d == kSiteLmHead) ? nullptr : layer_ptr(st_d, hix2_uniform_u32<false>(lp.layer_idx));
-                    const uint32_t h_d = st_d->hidden_size;
-                    const uint32_t og_d = st_d->o_groups_local;
-                    const uint32_t o_rank_d = st_d->o_lora_rank;
-                    if (site_d == kSiteQkv) {
-                        G_CPTR(Hix2Hi2V6Desc) wq = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wq_a_desc_va);
-                        G_CPTR(Hix2Hi2V6Desc) wkv = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wkv_desc_va);
-                        const uint32_t rq = wq->r_total;
-                        const uint32_t rkv = wkv->r_total;
-                        const bool has_idx = (lay_d->flags & HIX2_DS41_LAY_IS_INDEX_SOURCE) != 0u && lay_d->idx_wproj_desc_va != 0ull;
-                        const uint32_t ridx = has_idx ? reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->idx_wproj_desc_va)->r_total : 0u;
-                        const uint32_t m = q0_div;
-                        const uint32_t ri = r0_div;
-                        x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(m) * h_d);
-                        x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va)[m];
-                        if (ri < rq) { desc = wq; eval_row = ri; g_idx = 0u; r_base = m * rq + ri; }
-                        else if (ri < rq + rkv) { desc = wkv; eval_row = ri - rq; g_idx = 1u; r_base = m * rkv + eval_row; }
-                        else { desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->idx_wproj_desc_va); eval_row = ri - rq - rkv; g_idx = 2u; r_base = m * ridx + eval_row; }
-                    } else if (site_d == kSiteWqB || site_d == kSiteIdxWqB) {
-                        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(
-                            (site_d == kSiteWqB) ? lay_d->wq_b_desc_va : lay_d->idx_wq_b_desc_va);
-                        m_idx = q0_div;
-                        r_base = r0_div * 2u;
-                        eval_row = r_base + sub;
-                        x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_alt_va + static_cast<uint64_t>(m_idx) * st_d->q_lora_rank);
-                        x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_alt_va)[m_idx];
-                    } else if (site_d == kSiteCompPool) {
-                        m_idx = q0_div;
-                        eval_row = r0_div;
-                        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(
-                            (sub == 0u) ? lay_d->comp_wkv_desc_va : lay_d->comp_wgate_desc_va);
-                        x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(m_idx) * h_d);
-                        x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va)[m_idx];
-                    } else if (site_d == kSiteIdxWk) {
-                        const uint32_t nr = q0_div;
-                        eval_row = r0_div;
-                        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->idx_wk_desc_va);
-                        x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(nr) * st_d->head_dim);
-                        x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va)[nr];
-                    } else if (site_d == kSiteWoA) {
-                        sk_r = r0_div;
-                        sk_g = r1_div;
-                        sk_m = q1_div;
-                        const uint32_t xr = sk_m * og_d + sk_g;
-                        const uint32_t o_grp_in = (st_d->n_heads_local * st_d->head_dim) / og_d;
-                        desc = &reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wo_a_descs_va)[sk_g];
-                        eval_row = sk_r;
-                        x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(xr) * o_grp_in);
-                        x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va)[xr];
-                    } else if (site_d == kSiteWoB) {
-                        m_idx = q0_div;
-                        r_base = r0_div * 8u;
-                        eval_row = r_base + sub;
-                        const uint32_t o_tot = og_d * o_rank_d;
-                        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wo_b_desc_va);
-                        x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(m_idx) * o_tot);
-                        x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va)[m_idx];
-                    } else if (site_d == kSiteSharedW13) {
-                        m_idx = q0_div;
-                        eval_row = r0_div;
-                        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(
-                            (sub == 0u) ? lay_d->shared_w1_desc_va : lay_d->shared_w3_desc_va);
-                        x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(m_idx) * h_d);
-                        x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va)[m_idx];
-                    } else if (site_d == kSiteMoeW13) {
-                        eval_row = r_base;
-                        desc = &reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(
-                            (sub == 0u) ? lay_d->moe_w1_descs_va : lay_d->moe_w3_descs_va)[g_idx];
-                        if (eval_row >= desc->r_total) {
-                            active = false;
+            const uint32_t m_epi_lim = (!is_lm_top1 && m_inner_lim > kTileM) ? m_inner_lim : 1u;
+            for (uint32_t m_inner = 0u; m_inner < m_epi_lim; m_inner += kTileM) {
+            const uint32_t m_base_eff = is_lm_top1 ? m_outer : m_inner;
+            const uint32_t m_cnt_sub = (active_e && m_base_eff < m_cnt)
+                ? ((m_cnt - m_base_eff < kTileM) ? (m_cnt - m_base_eff) : kTileM)
+                : 0u;
+            const bool eval_active = active_e && (m_cnt_sub > 0u);
+            if constexpr (kExtraM > 0u) {
+                if (!is_lm_top1 && m_inner >= kTileM) {
+                    #pragma unroll
+                    for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                        if (tm < kExtraM && tm < m_cnt_sub) {
+                            acc[tm] = hix2_dpp_add_step<1>(smem.gemv.acc_hi[wave_l][tm][lane_l]);
                         } else {
-                            x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(m_idx) * h_d);
-                            x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va)[m_idx];
+                            acc[tm] = 0.0f;
                         }
-                    } else if (site_d == kSiteMoeW2) {
-                        eval_row = r_base;
-                        if (sub_idx == kSkipEid) {
-                            desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->shared_w2_desc_va);
-                            x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_alt_va + static_cast<uint64_t>(m_idx) * st_d->shared_inter_local);
-                            x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_alt_va)[m_idx];
-                        } else {
-                            desc = &reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->moe_w2_descs_va)[g_idx];
-                            x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(sub_idx) * st_d->moe_inter_local);
-                            x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va)[sub_idx];
-                        }
-                    } else if (site_d == kSiteLmHead) {
-                        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(st_d->head_desc_va);
-                        eval_row = job;
-                        x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(oi) * h_d);
-                        x_sc = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va)[oi];
                     }
                 }
+            }
 
-                // Keep active predicate & lane id in VGPRs across the 39-CID decoder so LLVM
-                // does not spill SGPR exec masks or loop-invariant masks to v93.
-                uint32_t active_u = active ? 1u : 0u;
-                asm volatile("" : "+v"(active_u));
-                const bool active_e = (active_u != 0u);
-                const uint32_t eval_lane = static_cast<uint32_t>(threadIdx.x) & 31u;
-                // === THE SINGLE CALL SITE OF v6_eval_row_single_site ===
-                const float val = active_e
-                    ? v6_eval_row_single_site(desc, eval_row, x_u32, x_sc, eval_lane, split_k, sp, use_slc)
-                    : 0.0f;
+            if (wpr > 1u) {
+                if ((lane_l & 1u) == 0u) {
+                    #pragma unroll
+                    for (uint32_t tm = 0u; tm < kTileM; ++tm) smem.gemv.red[wave_l][ri_l][tm] = acc[tm];
+                }
+                __syncthreads();
+                if (sp == 0u && (lane_l & 1u) == 0u) {
+                    #pragma unroll
+                    for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                        float sum = smem.gemv.red[wave_l][ri_l][tm];
+                        for (uint32_t s = 1u; s < wpr; ++s) sum += smem.gemv.red[wave_l + s][ri_l][tm];
+                        acc[tm] = sum;
+                    }
+                }
+                __syncthreads();
+            }
 
-                // Reload read-only dispatch metadata from LDS/global so LLVM does not pin
-                // 20+ SGPRs across the 39-CID decoder loop (keeps 0s spills & sgpr <= 96).
-                G_CPTR(Hix2Ds41MegaState) st_e = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(
-                    hix2_uniform_u64<false>(lp.state_va));
+            if (eval_active && sp == 0u) {
+                G_CPTR(Hix2Ds41MegaState) st_e = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
                 const uint32_t site_e = hix2_uniform_u32<false>(lp.v6_site);
                 const uint32_t li_e = hix2_uniform_u32<false>(lp.layer_idx);
-                G_CPTR(Hix2Ds41MegaLayerDesc) lay_e = (site_e == kSiteLmHead)
-                    ? nullptr
-                    : reinterpret_cast<G_CPTR(Hix2Ds41MegaLayerDesc)>(
-                          hix2_uniform_u64<false>(st_e->layers_va + static_cast<uint64_t>(li_e) * sizeof(Hix2Ds41MegaLayerDesc)));
-                const uint32_t h_e = st_e->hidden_size;
+                G_CPTR(Hix2Ds41MegaLayerDesc) lay_e = (site_e == kSiteLmHead) ? nullptr : layer_ptr(st_e, li_e);
+                const uint32_t row_e = rt_local * 16u + ri_l;
+                const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
+                const float rs = (apply_rs && desc->row_scale_va != 0ull && row_e < desc->r_total)
+                    ? reinterpret_cast<G_CPTR(float)>(desc->row_scale_va)[row_e]
+                    : 1.0f;
                 const uint32_t og_e = st_e->o_groups_local;
-                const uint32_t o_rank_e = st_e->o_lora_rank;
+                const uint32_t h_e = st_e->hidden_size;
                 const uint32_t pos_e = hix2_uniform_u32<false>(lp.pos_start);
                 const uint32_t v_loc_e = st_e->head_vocab_local;
-                const uint32_t tid_e = static_cast<uint32_t>(threadIdx.x);
-                const uint32_t wave_e = tid_e >> 5;
-                const uint32_t lane_e = tid_e & 31u;
-                const uint32_t pair_wave_e = wave_e >> 1;
-                const uint32_t sp_e = (site_e == kSiteWoA) ? (wave_e & 1u) : 0u;
 
-                if (site_e == kSiteWoA) {
-                    if (lane_e == 0u) smem.gemv.red[pair_wave_e][sp_e] = val;
-                    __syncthreads();
-                    if (active_e && sp_e == 0u && lane_e == 0u) {
-                        const float sum = smem.gemv.red[pair_wave_e][0] + smem.gemv.red[pair_wave_e][1];
-                        reinterpret_cast<G_PTR(uint16_t)>(st_e->grouped_va)[(static_cast<uint64_t>(sk_m) * og_e + sk_g) * o_rank_e + sk_r] =
-                            hix2_f2h_bits(sum);
-                    }
-                    __syncthreads();
-                } else if (active_e && site_e == kSiteQkv) {
-                    if (lane_e == 0u) {
-                        const uint64_t ova = (g_idx == 0u) ? st_e->qr_va : ((g_idx == 1u) ? st_e->kv_va : st_e->w_idx_va);
-                        reinterpret_cast<G_PTR(uint16_t)>(ova)[r_base] = hix2_f2h_bits(val);
-                    }
-                } else if (active_e && (site_e == kSiteWqB || site_e == kSiteIdxWqB)) {
-                    if (sub == 0u) {
-                        saved_v0 = val;
-                    } else if (lane_e == 0u) {
-                        const uint32_t d_hd = (site_e == kSiteWqB) ? st_e->head_dim : st_e->indexer_head_dim;
-                        const uint32_t rd = st_e->qk_rope_head_dim;
-                        const bool comp = (site_e == kSiteIdxWqB) || (lay_e->compress_ratio != 0u);
-                        float v0 = saved_v0, v1 = val;
-                        const uint32_t d_in_h = r_base % d_hd;
-                        if (d_in_h >= d_hd - rd) {
-                            const float theta = comp ? st_e->compress_rope_theta : st_e->rope_theta;
-                            const uint32_t orig_max = comp ? st_e->rope_compress_orig_max_pos : 0u;
-                            const float freq = rope_freq(
-                                (d_in_h - (d_hd - rd)) >> 1, rd, theta, orig_max,
-                                st_e->rope_compress_factor, st_e->rope_compress_beta_fast, st_e->rope_compress_beta_slow, comp);
-                            float s = 0.0f, c = 0.0f;
-                            sincosf(static_cast<float>(pos_e + m_idx) * freq, &s, &c);
-                            const float o0 = v0 * c - v1 * s;
-                            const float o1 = v0 * s + v1 * c;
-                            v0 = o0; v1 = o1;
+                if (site_e == kSiteWqB || site_e == kSiteIdxWqB) {
+                    const uint32_t d_hd = (site_e == kSiteWqB) ? st_e->head_dim : st_e->indexer_head_dim;
+                    const uint32_t rd = st_e->qk_rope_head_dim;
+                    const bool comp = (site_e == kSiteIdxWqB) || (lay_e->compress_ratio != 0u);
+                    const uint32_t d_in_h = row_e % d_hd;
+                    const bool do_rope = (d_in_h >= d_hd - rd);
+                    const float freq = do_rope
+                        ? rope_freq(
+                              (d_in_h - (d_hd - rd)) >> 1, rd,
+                              comp ? st_e->compress_rope_theta : st_e->rope_theta,
+                              comp ? st_e->rope_compress_orig_max_pos : 0u,
+                              st_e->rope_compress_factor, st_e->rope_compress_beta_fast, st_e->rope_compress_beta_slow, comp)
+                        : 0.0f;
+                    const uint64_t ova = (site_e == kSiteWqB) ? st_e->q_va : st_e->q_idx_va;
+                    #pragma unroll
+                    for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                        if (tm < m_cnt_sub) {
+                            const uint32_t m_abs = m_base_eff + tm;
+                            const float sc = x_sc_base[m_abs] * rs;
+                            const float v_me = acc[tm] * sc;
+                            // Exchange adjacent even/odd rows (ri ^ 1) directly via lane ^ 2 shuffle!
+                            const float v_nb = hix2_shfl_xor_f32<2>(v_me);
+                            if ((lane_l & 1u) == 0u && row_e < desc->r_total) {
+                                float v_out = v_me;
+                                if (do_rope) {
+                                    float s = 0.0f, c = 0.0f;
+                                    sincosf(static_cast<float>(pos_e + m_abs) * freq, &s, &c);
+                                    v_out = ((ri_l & 1u) == 0u) ? (v_me * c - v_nb * s) : (v_nb * s + v_me * c);
+                                }
+                                reinterpret_cast<G_PTR(uint16_t)>(ova)[static_cast<uint64_t>(m_abs) * desc->r_total + row_e] = hix2_f2h_bits(v_out);
+                            }
                         }
-                        const uint64_t ova = (site_e == kSiteWqB) ? st_e->q_va : st_e->q_idx_va;
-                        const uint64_t off = static_cast<uint64_t>(m_idx) * desc->r_total + r_base;
-                        reinterpret_cast<G_PTR(uint16_t)>(ova)[off + 0u] = hix2_f2h_bits(v0);
-                        reinterpret_cast<G_PTR(uint16_t)>(ova)[off + 1u] = hix2_f2h_bits(v1);
                     }
-                } else if (active_e && site_e == kSiteCompPool) {
-                    if (lane_e == 0u) {
+                } else if (site_e == kSiteWoB) {
+                    #pragma unroll
+                    for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                        if (tm < m_cnt_sub) {
+                            const uint32_t m_abs = m_base_eff + tm;
+                            const float v_me = acc[tm] * (x_sc_base[m_abs] * rs);
+                            const uint32_t h_me = static_cast<uint32_t>(hix2_f2h_bits(v_me));
+                            const uint32_t h_nb = hix2_shfl_xor_u32<2>(h_me);
+                            const uint32_t p32 = ((ri_l & 1u) == 0u) ? (h_me | (h_nb << 16)) : 0u;
+                            const uint32_t w0 = p32;
+                            const uint32_t w1 = hix2_shfl_xor_u32<4>(p32);
+                            const uint32_t w2 = hix2_shfl_xor_u32<8>(p32);
+                            const uint32_t w3 = hix2_shfl_xor_u32<8>(w1);
+                            if ((lane_l == 0u || lane_l == 16u) && (row_e + 7u < h_e)) {
+                                const uint4 pk = make_uint4(w0, w1, w2, w3);
+                                const uint32_t u4_idx = (m_abs * h_e + row_e) >> 3;
+                                reinterpret_cast<G_PTR(uint4)>(st_e->delta_va)[u4_idx] = pk;
+                            }
+                        }
+                    }
+                } else if ((lane_l & 1u) == 0u && row_e < desc->r_total) {
+                    if (site_e == kSiteQkv) {
+                        const uint32_t out_tag_e = tag_pack & 0xFu;
+                        const uint64_t ova = (out_tag_e == 0u) ? st_e->qr_va : ((out_tag_e == 1u) ? st_e->kv_va : st_e->w_idx_va);
+                        #pragma unroll
+                        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                            if (tm < m_cnt_sub) {
+                                const uint32_t m_abs = m_base_eff + tm;
+                                reinterpret_cast<G_PTR(uint16_t)>(ova)[static_cast<uint64_t>(m_abs) * desc->r_total + row_e] =
+                                    hix2_f2h_bits(acc[tm] * (x_sc_base[m_abs] * rs));
+                            }
+                        }
+                    } else if (site_e == kSiteCompPool) {
                         const uint64_t ova = (sub == 0u) ? st_e->comp_kv_tmp_va : st_e->comp_gate_tmp_va;
-                        reinterpret_cast<G_PTR(uint16_t)>(ova)[job] = hix2_f2h_bits(val);
-                    }
-                } else if (active_e && site_e == kSiteIdxWk) {
-                    if (lane_e == 0u) {
+                        #pragma unroll
+                        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                            if (tm < m_cnt_sub) {
+                                const uint32_t m_abs = m_base_eff + tm;
+                                reinterpret_cast<G_PTR(uint16_t)>(ova)[static_cast<uint64_t>(m_abs) * st_e->head_dim + row_e] =
+                                    hix2_f2h_bits(acc[tm] * (x_sc_base[m_abs] * rs));
+                            }
+                        }
+                    } else if (site_e == kSiteIdxWk) {
                         const uint32_t row_start = pos_e / lay_e->compress_ratio;
                         const uint64_t idx_dst = st_e->index_k_vas[lay_e->kv_source_slot] +
                                                  static_cast<uint64_t>(row_start) * st_e->indexer_head_dim * 2ull;
-                        reinterpret_cast<G_PTR(uint16_t)>(idx_dst)[job] = hix2_f2h_bits(val);
-                    }
-                } else if (active_e && site_e == kSiteWoB) {
-                    if (lane_e == 0u) smem.gemv.red[wave_e][sub] = val;
-                    if (sub == 7u && lane_e == 0u) {
-                        const uint4 pk = make_uint4(
-                            hix2_pack_h2_bits(smem.gemv.red[wave_e][0], smem.gemv.red[wave_e][1]),
-                            hix2_pack_h2_bits(smem.gemv.red[wave_e][2], smem.gemv.red[wave_e][3]),
-                            hix2_pack_h2_bits(smem.gemv.red[wave_e][4], smem.gemv.red[wave_e][5]),
-                            hix2_pack_h2_bits(smem.gemv.red[wave_e][6], smem.gemv.red[wave_e][7]));
-                        reinterpret_cast<G_PTR(uint4)>(st_e->delta_va)[job] = pk;
-                        if constexpr (IsTp) {
-                            if (lp.p2p_ar1_active != 0u && st_e->p2p_state_va != 0ull) {
-                                G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st_e->p2p_state_va);
-                                const uint32_t rank = ps->rank;
-                                const uint32_t world = ps->world;
-                                const uint64_t max_u4 = ps->max_bytes >> 4;
-                                const uint64_t dst_off4 = (static_cast<uint64_t>(lp.p2p_seq_ar1 & 1u) * world + rank) * max_u4;
-                                for (uint32_t k = 1u; k < world; ++k) {
-                                    const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
-                                    G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
-                                    store_nt_u4(&peer4[job], pk);
+                        #pragma unroll
+                        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                            if (tm < m_cnt_sub) {
+                                const uint32_t m_abs = m_base_eff + tm;
+                                reinterpret_cast<G_PTR(uint16_t)>(idx_dst)[static_cast<uint64_t>(m_abs) * st_e->indexer_head_dim + row_e] =
+                                    hix2_f2h_bits(acc[tm] * (x_sc_base[m_abs] * rs));
+                            }
+                        }
+                    } else if (site_e == kSiteWoA) {
+                        const uint32_t o_rank_e = st_e->o_lora_rank;
+                        const uint32_t o_tot_e = og_e * o_rank_e;
+                        #pragma unroll
+                        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                            if (tm < m_cnt_sub) {
+                                const uint32_t m_abs = m_base_eff + tm;
+                                const float sc = x_sc_base[static_cast<uint64_t>(m_abs) * og_e] * rs;
+                                reinterpret_cast<G_PTR(uint16_t)>(st_e->grouped_va)[
+                                    (static_cast<uint64_t>(m_abs) * o_tot_e) + grp_or_g * o_rank_e + row_e] = hix2_f2h_bits(acc[tm] * sc);
+                            }
+                        }
+                    } else if (site_e == kSiteMoeW13 || site_e == kSiteSharedW13) {
+                        const uint32_t out_tag_e = tag_pack & 0xFu;
+                        const bool is_sh = (out_tag_e >= 2u);
+                        const uint32_t is_w3 = out_tag_e & 1u;
+                        G_PTR(uint16_t) ova = reinterpret_cast<G_PTR(uint16_t)>(
+                            is_sh
+                                ? ((is_w3 == 0u) ? st_e->delta_va : st_e->shared_out_va)
+                                : ((is_w3 == 0u) ? st_e->gate_buf_va : st_e->up_buf_va));
+                        const uint32_t out_st = is_sh ? st_e->shared_inter_local : st_e->moe_inter_local;
+                        const bool is_grouped_e = (tag_pack & (1u << 12)) != 0u;
+                        #pragma unroll
+                        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                            if (tm < m_cnt_sub) {
+                                const uint32_t m_abs = m_base_eff + tm;
+                                const uint32_t xr = is_grouped_e ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
+                                const uint32_t op = is_grouped_e ? unpack_grp_u8(op_lo, op_hi, m_abs) : m_abs;
+                                ova[static_cast<uint64_t>(op) * out_st + row_e] = hix2_f2h_bits(acc[tm] * (x_sc_base[xr] * rs));
+                            }
+                        }
+                    } else if (site_e == kSiteMoeW2) {
+                        const bool is_sh = ((tag_pack & 0xFu) != 0u);
+                        const bool is_grouped_e = (tag_pack & (1u << 12)) != 0u;
+                        G_PTR(uint16_t) ova = reinterpret_cast<G_PTR(uint16_t)>(is_sh ? st_e->shared_out_va : st_e->routed_out_va);
+                        #pragma unroll
+                        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                            if (tm < m_cnt_sub) {
+                                const uint32_t m_abs = m_base_eff + tm;
+                                const uint32_t xr = is_grouped_e ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
+                                const uint32_t op = is_grouped_e ? unpack_grp_u8(op_lo, op_hi, m_abs) : m_abs;
+                                ova[static_cast<uint64_t>(op) * h_e + row_e] = hix2_f2h_bits(acc[tm] * (x_sc_base[xr] * rs));
+                            }
+                        }
+                    } else if (site_e == kSiteLmHead) {
+                        const uint32_t g_vid = st_e->head_vocab_offset + row_e;
+                        #pragma unroll
+                        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                            if (tm < m_cnt_sub) {
+                                const uint32_t m_abs = m_base_eff + tm;
+                                const float val = acc[tm] * (x_sc_base[m_abs] * rs);
+                                if (lp.need_full_logits != 0u) {
+                                    reinterpret_cast<G_PTR(float)>(st_e->logits_va)[static_cast<uint64_t>(m_abs) * v_loc_e + row_e] = val;
+                                }
+                                if (val > lm_bv[tm] || (val == lm_bv[tm] && g_vid < lm_bi[tm])) {
+                                    lm_bv[tm] = val;
+                                    lm_bi[tm] = g_vid;
                                 }
                             }
                         }
                     }
-                } else if (active_e && (site_e == kSiteSharedW13 || site_e == kSiteMoeW13)) {
-                    if (sub == 0u) {
-                        saved_v0 = val;
-                    } else if (lane_e == 0u) {
-                        float g = saved_v0, u = val;
-                        const float lim = st_e->swiglu_limit;
-                        if (lim > 0.0f) {
-                            g = fminf(g, lim);
-                            u = fminf(fmaxf(u, -lim), lim);
-                        }
-                        const uint64_t ova = (site_e == kSiteSharedW13) ? st_e->up_buf_va : st_e->gate_buf_va;
-                        reinterpret_cast<G_PTR(uint16_t)>(ova)[job] = hix2_f2h_bits(silu_f32(g) * u);
-                    }
-                } else if (active_e && site_e == kSiteMoeW2) {
-                    if (lane_e == 0u) {
-                        if (sub_idx == kSkipEid) {
-                            reinterpret_cast<G_PTR(uint16_t)>(st_e->shared_out_va)[m_idx * h_e + r_base] = hix2_f2h_bits(val);
-                        } else {
-                            reinterpret_cast<G_PTR(uint16_t)>(st_e->routed_out_va)[job] = hix2_f2h_bits(val);
-                        }
-                    }
-                } else if (active_e && site_e == kSiteLmHead && lane_e == 0u) {
-                    if (lp.need_full_logits != 0u) {
-                        reinterpret_cast<G_PTR(float)>(st_e->logits_va)[static_cast<uint64_t>(oi) * v_loc_e + job] = val;
-                    }
-                    const uint32_t g_vid = st_e->head_vocab_offset + job;
-                    if (val > lm_bv || (val == lm_bv && g_vid < lm_bi)) {
-                        lm_bv = val;
-                        lm_bi = g_vid;
-                    }
                 }
             }
-        }
-        if (is_lm_top1) {
-            const uint32_t lm_tid = static_cast<uint32_t>(threadIdx.x);
-            const float lane_bv = ((lm_tid & 31u) == 0u) ? lm_bv : -__builtin_huge_valf();
-            const uint32_t lane_bi = ((lm_tid & 31u) == 0u) ? lm_bi : kSkipEid;
-            hix2_block_argmax_256(lane_bv, lane_bi, lm_tid, smem.lm.s_val, smem.lm.s_idx);
-            if (lm_tid == 0u) {
-                G_CPTR(Hix2Ds41MegaState) st_lm = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
-                const uint32_t mc_lm = hix2_uniform_u32<false>(lp.mega_ctas);
-                const uint32_t cta_lm = hix2_uniform_u32<false>(lp.cta);
-                reinterpret_cast<G_PTR(float)>(st_lm->argmax_val_va)[static_cast<uint64_t>(oi) * mc_lm + cta_lm] = smem.lm.s_val[0];
-                reinterpret_cast<G_PTR(uint32_t)>(st_lm->argmax_idx_va)[static_cast<uint64_t>(oi) * mc_lm + cta_lm] = smem.lm.s_idx[0];
-            }
-            __syncthreads();
+            } // m_inner
         }
     }
+
+    if (is_lm_top1) {
+        const uint32_t lm_tid = static_cast<uint32_t>(threadIdx.x);
+        const uint32_t n_out = hix2_uniform_u32<false>(lp.lm_n_out);
+        #pragma unroll
+        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+            const uint32_t oi = hix2_uniform_u32<false>(m_outer + tm);
+            if (oi < n_out) {
+                const float lane_bv = (sp == 0u && (lm_tid & 1u) == 0u) ? lm_bv[tm] : -__builtin_huge_valf();
+                const uint32_t lane_bi = (sp == 0u && (lm_tid & 1u) == 0u) ? lm_bi[tm] : kSkipEid;
+                hix2_block_argmax_256(lane_bv, lane_bi, lm_tid, smem.lm.s_val, smem.lm.s_idx);
+                if (lm_tid == 0u) {
+                    G_CPTR(Hix2Ds41MegaState) st_lm = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
+                    const uint32_t mc_lm = hix2_uniform_u32<false>(lp.mega_ctas);
+                    const uint32_t cta_lm = hix2_uniform_u32<false>(lp.cta);
+                    reinterpret_cast<G_PTR(float)>(st_lm->argmax_val_va)[static_cast<uint64_t>(oi) * mc_lm + cta_lm] = smem.lm.s_val[0];
+                    reinterpret_cast<G_PTR(uint32_t)>(st_lm->argmax_idx_va)[static_cast<uint64_t>(oi) * mc_lm + cta_lm] = smem.lm.s_idx[0];
+                }
+                __syncthreads();
+            }
+        }
+    }
+    } // m_outer
 }
 
 // ---------------------------------------------------------------------------
@@ -1948,8 +2309,8 @@ __device__ __forceinline__ void phase_mla_splitk_mqa8(
                         hix2_unpack_h2_word(qp[b].y, q2, q3);
                         float fsum_unused = 0.0f;
                         const float amax = __builtin_bit_cast(float, hix2_group8_absmax_and_sum(q0, q1, q2, q3, fsum_unused));
-                        q_sc[b] = amax * (1.0f / 127.0f);
-                        q_lane_sum[b] = (q0 + q1) + (q2 + q3);
+                        q_sc[b] = amax * (1.0f / 127.0f) * st->mla_scale;
+                        q_lane_sum[b] = ((q0 + q1) + (q2 + q3)) * st->mla_scale;
                         const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
                         q_i8[b] = static_cast<int32_t>(hix2_pack_i8x4_from_f(q0, q1, q2, q3, inv));
                     }
@@ -2013,7 +2374,7 @@ __device__ __forceinline__ void phase_mla_splitk_mqa8(
                                         d_acc = fmaf(k_zp, q_lane_sum[b], fmaf(q_sc[b] * k_sc, static_cast<float>(gd), d_acc));
                                     }
                                 }
-                                const float score_v = hix2_wave_sum_f32(d_acc) * st->mla_scale;
+                                const float score_v = hix2_wave_sum_f32(d_acc);
                                 const float score = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, score_v)));
                                 tile_scores[s] = score;
                                 tile_high = fmaxf(tile_high, score);
@@ -2225,13 +2586,183 @@ __device__ __forceinline__ void phase_mla_reduce_invrope_fwht(
 // Fused AR + mhc_combine, Vectorized float4 router + EP filter, MoE accum, LM head
 // ---------------------------------------------------------------------------
 
+// Exact-FP32 3-hop hierarchical 4+4 PLX P2P AR split into disjoint phase helpers so
+// Hop 1/2/3 pointers and topo masks are never kept live across hix2_mega_p2p_sync_mask_fused.
+__device__ __forceinline__ uint32_t phase_ar_hier_hop1(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t m_tokens,
+    uint32_t seq_base,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid) {
+    G_CPTR(Hix2P2pState) ps = (st->p2p_state_va != 0ull)
+        ? reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va)
+        : nullptr;
+    if (ps == nullptr) return 0u;
+    const uint32_t tot_elems = m_tokens * st->hidden_size;
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint32_t topo_cfg = ds41_p2p_hier_topo_cfg(st);
+    if (topo_cfg == 0u) return 0u;
+    const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, topo_cfg);
+    const uint32_t G = topo.group_size;
+    if (G < 2u) return 0u;
+    const uint32_t chunk_elems = (((tot_elems + G - 1u) / G) + 7u) & ~7u;
+    const uint64_t max_bytes = ps->max_bytes;
+    const uint32_t p1 = (seq_base + 1u) & 1u;
+    const uint32_t gid = cta * kThreads + tid;
+    const uint32_t gstride = mega_ctas * kThreads;
+    G_CPTR(uint4) self4 = reinterpret_cast<G_CPTR(uint4)>(st->delta_va);
+    for (uint32_t k = 1u; k < G; ++k) {
+        const uint32_t lj = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
+        const uint32_t peer = topo.group_base + lj;
+        const uint32_t j_start = (lj * chunk_elems < tot_elems) ? (lj * chunk_elems) : tot_elems;
+        const uint32_t j_end = ((lj + 1u) * chunk_elems < tot_elems) ? ((lj + 1u) * chunk_elems) : tot_elems;
+        const uint32_t n4 = (j_end - j_start) >> 3;
+        const uint32_t s4_off = j_start >> 3;
+        G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(
+            reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[peer]) +
+            (static_cast<uint64_t>(p1) * world + rank) * max_bytes);
+        for (uint32_t i = gid; i < n4; i += gstride) {
+            store_nt_u4(&dst4[i], self4[s4_off + i]);
+        }
+    }
+    return topo.group_peer_mask;
+}
+
+__device__ __forceinline__ uint32_t phase_ar_hier_hop2(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t m_tokens,
+    uint32_t seq_base,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid) {
+    G_CPTR(Hix2P2pState) ps = (st->p2p_state_va != 0ull)
+        ? reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va)
+        : nullptr;
+    if (ps == nullptr) return 0u;
+    const uint32_t tot_elems = m_tokens * st->hidden_size;
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint32_t topo_cfg = ds41_p2p_hier_topo_cfg(st);
+    if (topo_cfg == 0u) return 0u;
+    const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, topo_cfg);
+    const uint32_t G = topo.group_size;
+    if (G < 2u) return 0u;
+    const uint32_t chunk_elems = (((tot_elems + G - 1u) / G) + 7u) & ~7u;
+    const uint64_t max_bytes = ps->max_bytes;
+    const uint64_t half_slot = (max_bytes >> 1) & ~15ull;
+    const uint32_t p1 = (seq_base + 1u) & 1u;
+    const uint32_t p2 = (seq_base + 2u) & 1u;
+    const uint32_t gid = cta * kThreads + tid;
+    const uint32_t gstride = mega_ctas * kThreads;
+    const uint32_t my_start = (topo.local_rank * chunk_elems < tot_elems) ? (topo.local_rank * chunk_elems) : tot_elems;
+    const uint32_t my_end = ((topo.local_rank + 1u) * chunk_elems < tot_elems) ? ((topo.local_rank + 1u) * chunk_elems) : tot_elems;
+    const uint32_t my_n4f = (my_end - my_start) >> 2;
+    const uint32_t my_u2_off = my_start >> 2;
+    G_CPTR(uint8_t) mine_p1 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
+                              static_cast<uint64_t>(p1) * world * max_bytes;
+    G_CPTR(uint2) self2 = reinterpret_cast<G_CPTR(uint2)>(st->delta_va);
+    G_PTR(uint4) self_p2 = reinterpret_cast<G_PTR(uint4)>(
+        reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[rank]) +
+        (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot);
+    for (uint32_t i = gid; i < my_n4f; i += gstride) {
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+        for (uint32_t lj = 0u; lj < G; ++lj) {
+            uint2 v2;
+            if (lj == topo.local_rank) {
+                v2 = self2[my_u2_off + i];
+            } else {
+                v2 = reinterpret_cast<G_CPTR(uint2)>(mine_p1 + static_cast<uint64_t>(topo.group_base + lj) * max_bytes)[i];
+            }
+            float f0, f1, f2, f3;
+            hix2_unpack_h2_word(v2.x, f0, f1);
+            hix2_unpack_h2_word(v2.y, f2, f3);
+            s0 += f0; s1 += f1; s2 += f2; s3 += f3;
+        }
+        const uint4 pk_f4 = make_uint4(
+            __builtin_bit_cast(uint32_t, s0), __builtin_bit_cast(uint32_t, s1),
+            __builtin_bit_cast(uint32_t, s2), __builtin_bit_cast(uint32_t, s3));
+        self_p2[i] = pk_f4;
+        uint32_t cm = topo.cross_peer_mask;
+        while (cm != 0u) {
+            const uint32_t cp = static_cast<uint32_t>(__builtin_ctz(cm));
+            cm &= (cm - 1u);
+            G_PTR(uint4) dst_cp = reinterpret_cast<G_PTR(uint4)>(
+                reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[cp]) +
+                (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot);
+            store_nt_u4(&dst_cp[i], pk_f4);
+        }
+    }
+    return topo.cross_peer_mask;
+}
+
+__device__ __forceinline__ uint32_t phase_ar_hier_hop3(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t m_tokens,
+    uint32_t seq_base,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid) {
+    G_CPTR(Hix2P2pState) ps = (st->p2p_state_va != 0ull)
+        ? reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va)
+        : nullptr;
+    if (ps == nullptr) return 0u;
+    const uint32_t tot_elems = m_tokens * st->hidden_size;
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint32_t topo_cfg = ds41_p2p_hier_topo_cfg(st);
+    if (topo_cfg == 0u) return 0u;
+    const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, topo_cfg);
+    const uint32_t G = topo.group_size;
+    if (G < 2u) return 0u;
+    const uint32_t chunk_elems = (((tot_elems + G - 1u) / G) + 7u) & ~7u;
+    const uint64_t max_bytes = ps->max_bytes;
+    const uint64_t half_slot = (max_bytes >> 1) & ~15ull;
+    const uint32_t p2 = (seq_base + 2u) & 1u;
+    const uint32_t p3 = (seq_base + 1u) & 1u;
+    const uint32_t gid = cta * kThreads + tid;
+    const uint32_t gstride = mega_ctas * kThreads;
+    const uint32_t my_start = (topo.local_rank * chunk_elems < tot_elems) ? (topo.local_rank * chunk_elems) : tot_elems;
+    const uint32_t my_end = ((topo.local_rank + 1u) * chunk_elems < tot_elems) ? ((topo.local_rank + 1u) * chunk_elems) : tot_elems;
+    const uint32_t my_n4h = (my_end - my_start) >> 3;
+    const uint32_t my_u4_off = my_start >> 3;
+    G_CPTR(uint8_t) mine_p2 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
+                              static_cast<uint64_t>(p2) * world * max_bytes + half_slot;
+    G_PTR(uint4) self_delta4 = reinterpret_cast<G_PTR(uint4)>(st->delta_va);
+    for (uint32_t i = gid; i < my_n4h; i += gstride) {
+        float a[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        for (uint32_t isl = 0u; isl < topo.n_islands; ++isl) {
+            const uint32_t sr = isl * G + topo.local_rank;
+            G_CPTR(float4) sf = reinterpret_cast<G_CPTR(float4)>(mine_p2 + static_cast<uint64_t>(sr) * max_bytes);
+            const float4 f0 = sf[i * 2u + 0u];
+            const float4 f1 = sf[i * 2u + 1u];
+            a[0] += f0.x; a[1] += f0.y; a[2] += f0.z; a[3] += f0.w;
+            a[4] += f1.x; a[5] += f1.y; a[6] += f1.z; a[7] += f1.w;
+        }
+        const uint4 pk_h = make_uint4(
+            hix2_pack_h2_bits(a[0], a[1]), hix2_pack_h2_bits(a[2], a[3]),
+            hix2_pack_h2_bits(a[4], a[5]), hix2_pack_h2_bits(a[6], a[7]));
+        self_delta4[my_u4_off + i] = pk_h;
+        for (uint32_t k = 1u; k < G; ++k) {
+            const uint32_t lj = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
+            const uint32_t peer = topo.group_base + lj;
+            G_PTR(uint4) dst_ag = reinterpret_cast<G_PTR(uint4)>(
+                reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[peer]) +
+                (static_cast<uint64_t>(p3) * world + rank) * max_bytes + half_slot);
+            store_nt_u4(&dst_ag[i], pk_h);
+        }
+    }
+    return topo.group_peer_mask;
+}
+
 template <bool IsTp>
 __device__ __forceinline__ void phase_ar_mhc_combine_fused(
     G_CPTR(Hix2Ds41MegaState) st,
     uint64_t gates_va,
     uint32_t m_tokens,
-    uint32_t p2p_seq,
-    bool do_p2p,
+    uint32_t p2p_seq_or_base,
+    uint32_t p2p_ar_mode,
     uint32_t cta,
     uint32_t mega_ctas,
     uint32_t tid) {
@@ -2241,25 +2772,134 @@ __device__ __forceinline__ void phase_ar_mhc_combine_fused(
     G_CPTR(uint16_t) self_d = reinterpret_cast<G_CPTR(uint16_t)>(st->delta_va);
     G_PTR(float) res_base = reinterpret_cast<G_PTR(float)>(st->res_va);
     G_CPTR(float) g_base = reinterpret_cast<G_CPTR(float)>(gates_va);
-    G_CPTR(Hix2P2pState) ps = (IsTp && do_p2p && st->p2p_state_va != 0ull)
+    G_CPTR(Hix2P2pState) ps = (IsTp && p2p_ar_mode != 0u && st->p2p_state_va != 0ull)
         ? reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va)
         : nullptr;
+    const uint32_t gid = cta * kThreads + tid;
+    const uint32_t gstride = mega_ctas * kThreads;
+
+    auto combine_u4 = [&](uint32_t idx8, uint4 dv_pk) __attribute__((always_inline)) {
+        const uint32_t idx = idx8 * 8u;
+        const uint32_t m = idx / h;
+        const uint32_t d = idx - m * h;
+        G_CPTR(float) g = g_base + static_cast<uint64_t>(m) * 24u;
+        G_PTR(float) res = res_base + static_cast<uint64_t>(m) * hc * h + d;
+        float dv[8];
+        hix2_unpack_h2_word(dv_pk.x, dv[0], dv[1]);
+        hix2_unpack_h2_word(dv_pk.y, dv[2], dv[3]);
+        hix2_unpack_h2_word(dv_pk.z, dv[4], dv[5]);
+        hix2_unpack_h2_word(dv_pk.w, dv[6], dv[7]);
+        #pragma unroll
+        for (uint32_t half = 0u; half < 2u; ++half) {
+            const uint32_t off = half * 4u;
+            float4 r0 = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 r1 = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 r2 = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 r3 = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (hc > 0u) r0 = *reinterpret_cast<G_CPTR(float4)>(res + off);
+            if (hc > 1u) r1 = *reinterpret_cast<G_CPTR(float4)>(res + h + off);
+            if (hc > 2u) r2 = *reinterpret_cast<G_CPTR(float4)>(res + static_cast<uint64_t>(2u) * h + off);
+            if (hc > 3u) r3 = *reinterpret_cast<G_CPTR(float4)>(res + static_cast<uint64_t>(3u) * h + off);
+            for (uint32_t j = 0u; j < hc && j < 4u; ++j) {
+                const float gj_d = g[4u + j];
+                const float g0 = g[8u + 0u + j], g1 = g[8u + 4u + j], g2 = g[8u + 8u + j], g3 = g[8u + 12u + j];
+                float4 o;
+                o.x = fmaf(g3, r3.x, fmaf(g2, r2.x, fmaf(g1, r1.x, fmaf(g0, r0.x, gj_d * dv[off + 0u]))));
+                o.y = fmaf(g3, r3.y, fmaf(g2, r2.y, fmaf(g1, r1.y, fmaf(g0, r0.y, gj_d * dv[off + 1u]))));
+                o.z = fmaf(g3, r3.z, fmaf(g2, r2.z, fmaf(g1, r1.z, fmaf(g0, r0.z, gj_d * dv[off + 2u]))));
+                o.w = fmaf(g3, r3.w, fmaf(g2, r2.w, fmaf(g1, r1.w, fmaf(g0, r0.w, gj_d * dv[off + 3u]))));
+                *reinterpret_cast<G_PTR(float4)>(res + static_cast<uint64_t>(j) * h + off) = o;
+            }
+        }
+    };
+
+    if constexpr (IsTp) {
+        if (ps != nullptr && p2p_ar_mode == 2u) {
+            // Final fused float4 mHC combine from own delta_va + intra-island AG chunks (after Hop 1..3).
+            const uint32_t rank = ps->rank;
+            const uint32_t world = ps->world;
+            const uint32_t topo_cfg = ds41_p2p_hier_topo_cfg(st);
+            if (topo_cfg == 0u) return;
+            const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, topo_cfg);
+            const uint32_t G = topo.group_size;
+            if (G < 2u) return;
+            const uint32_t chunk_elems = (((tot_elems + G - 1u) / G) + 7u) & ~7u;
+            const uint64_t max_bytes = ps->max_bytes;
+            const uint64_t half_slot = (max_bytes >> 1) & ~15ull;
+            const uint32_t p3 = (p2p_seq_or_base + 1u) & 1u;
+            G_CPTR(uint4) self_delta4 = reinterpret_cast<G_CPTR(uint4)>(st->delta_va);
+            G_CPTR(uint8_t) mine_p3 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
+                                      static_cast<uint64_t>(p3) * world * max_bytes + half_slot;
+            const uint32_t tot_u4 = tot_elems >> 3;
+            for (uint32_t idx8 = gid; idx8 < tot_u4; idx8 += gstride) {
+                const uint32_t owner_l = (idx8 * 8u) / chunk_elems;
+                const uint32_t loc_i = idx8 - (owner_l * (chunk_elems >> 3));
+                uint4 dv_pk;
+                if (owner_l == topo.local_rank) {
+                    dv_pk = self_delta4[idx8];
+                } else {
+                    dv_pk = reinterpret_cast<G_CPTR(uint4)>(mine_p3 + static_cast<uint64_t>(topo.group_base + owner_l) * max_bytes)[loc_i];
+                }
+                combine_u4(idx8, dv_pk);
+            }
+            return;
+        }
+    }
+
     const uint32_t rank = (ps != nullptr) ? ps->rank : 0u;
     const uint32_t world = (ps != nullptr) ? ps->world : 1u;
+    if ((h & 7u) == 0u && ((st->delta_va & 15ull) == 0ull)) {
+        const uint32_t tot_u4 = tot_elems >> 3;
+        const uint64_t max_u4 = (ps != nullptr) ? (ps->max_bytes >> 4) : 0ull;
+        G_CPTR(uint4) self4 = reinterpret_cast<G_CPTR(uint4)>(self_d);
+        G_CPTR(uint4) mine4 = (ps != nullptr)
+            ? (reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[rank]) +
+               static_cast<uint64_t>(p2p_seq_or_base & 1u) * world * max_u4)
+            : nullptr;
+        for (uint32_t idx8 = gid; idx8 < tot_u4; idx8 += gstride) {
+            float a[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+            if (IsTp && ps != nullptr) {
+                for (uint32_t j = 0u; j < world; ++j) {
+                    uint4 v4;
+                    if (j == rank) {
+                        v4 = self4[idx8];
+                    } else {
+                        v4 = mine4[static_cast<uint64_t>(j) * max_u4 + idx8];
+                    }
+                    float f0, f1;
+                    hix2_unpack_h2_word(v4.x, f0, f1); a[0] += f0; a[1] += f1;
+                    hix2_unpack_h2_word(v4.y, f0, f1); a[2] += f0; a[3] += f1;
+                    hix2_unpack_h2_word(v4.z, f0, f1); a[4] += f0; a[5] += f1;
+                    hix2_unpack_h2_word(v4.w, f0, f1); a[6] += f0; a[7] += f1;
+                }
+            } else {
+                const uint4 v4 = self4[idx8];
+                hix2_unpack_h2_word(v4.x, a[0], a[1]);
+                hix2_unpack_h2_word(v4.y, a[2], a[3]);
+                hix2_unpack_h2_word(v4.z, a[4], a[5]);
+                hix2_unpack_h2_word(v4.w, a[6], a[7]);
+            }
+            const uint4 dv_pk = make_uint4(
+                hix2_pack_h2_bits(a[0], a[1]), hix2_pack_h2_bits(a[2], a[3]),
+                hix2_pack_h2_bits(a[4], a[5]), hix2_pack_h2_bits(a[6], a[7]));
+            combine_u4(idx8, dv_pk);
+        }
+        return;
+    }
+
     const uint64_t max_u16 = (ps != nullptr) ? (ps->max_bytes >> 1) : 0ull;
     G_CPTR(uint16_t) mine = (ps != nullptr)
         ? (reinterpret_cast<G_CPTR(uint16_t)>(ps->peer_stage_va[rank]) +
-           static_cast<uint64_t>(p2p_seq & 1u) * world * max_u16)
+           static_cast<uint64_t>(p2p_seq_or_base & 1u) * world * max_u16)
         : nullptr;
-
-    const uint32_t gstride = mega_ctas * kThreads;
-    for (uint32_t idx = cta * kThreads + tid; idx < tot_elems; idx += gstride) {
-        float dv = hix2_h_bits2f(self_d[idx]);
+    for (uint32_t idx = gid; idx < tot_elems; idx += gstride) {
+        float dv = 0.0f;
         if (IsTp && ps != nullptr) {
             for (uint32_t j = 0u; j < world; ++j) {
-                if (j == rank) continue;
-                dv += hix2_h_bits2f(mine[static_cast<uint64_t>(j) * max_u16 + idx]);
+                dv += hix2_h_bits2f((j == rank) ? self_d[idx] : mine[static_cast<uint64_t>(j) * max_u16 + idx]);
             }
+        } else {
+            dv = hix2_h_bits2f(self_d[idx]);
         }
         const uint32_t m = idx / h;
         const uint32_t d = idx - m * h;
@@ -2280,6 +2920,7 @@ __device__ __forceinline__ void phase_ar_mhc_combine_fused(
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void phase_router_score_f4(
     G_CPTR(Hix2Ds41MegaState) st,
     G_CPTR(Hix2Ds41MegaLayerDesc) lay,
@@ -2296,43 +2937,59 @@ __device__ __forceinline__ void phase_router_score_f4(
     G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(st->router_sc_va);
     G_PTR(float) out_ch = reinterpret_cast<G_PTR(float)>(st->router_ch_va);
     const uint32_t k_vec = h & ~7u;
-    const uint32_t tot_jobs = m_tokens * ne;
     const uint32_t gw = cta * kWaves + wave;
     const uint32_t tw = mega_ctas * kWaves;
-    for (uint32_t job = gw; job < tot_jobs; job += tw) {
-        const uint32_t m = job / ne;
-        const uint32_t e = job - m * ne;
-        G_CPTR(uint16_t) x = reinterpret_cast<G_CPTR(uint16_t)>(st->norm_out_va) + static_cast<uint64_t>(m) * h;
+    constexpr uint32_t kTileM = (MaxM <= 4u) ? MaxM : 4u;
+    // Read gate_w[e] ONCE per <=4-token sub-batch (no dynamic dots[m] -> zero v_movrel/scratch).
+    for (uint32_t e = gw; e < ne; e += tw) {
         G_CPTR(uint16_t) wr = reinterpret_cast<G_CPTR(uint16_t)>(lay->gate_w_va) + static_cast<uint64_t>(e) * h;
-        float dot = 0.0f;
-        for (uint32_t k = lane * 8u; k < k_vec; k += 256u) {
-            const float4 xv4 = *reinterpret_cast<G_CPTR(float4)>(x + k);
-            const float4 wv4 = *reinterpret_cast<G_CPTR(float4)>(wr + k);
-            const uint32_t xp[4] = {
-                __builtin_bit_cast(uint32_t, xv4.x), __builtin_bit_cast(uint32_t, xv4.y),
-                __builtin_bit_cast(uint32_t, xv4.z), __builtin_bit_cast(uint32_t, xv4.w),
-            };
-            const uint32_t wp[4] = {
-                __builtin_bit_cast(uint32_t, wv4.x), __builtin_bit_cast(uint32_t, wv4.y),
-                __builtin_bit_cast(uint32_t, wv4.z), __builtin_bit_cast(uint32_t, wv4.w),
-            };
+        const float b_e = (bias != nullptr) ? bias[e] : 0.0f;
+        for (uint32_t m_base = 0u; m_base < m_tokens; m_base += kTileM) {
+            float dots[kTileM];
             #pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                if (w_bf16) {
-                    float x0, x1;
-                    hix2_unpack_h2_word(xp[j], x0, x1);
-                    dot = fmaf(x0, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] & 0xFFFFu)), dot);
-                    dot = fmaf(x1, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] >> 16)), dot);
-                } else {
-                    dot = hix2_dot2_u32(xp[j], wp[j], dot);
+            for (uint32_t tm = 0u; tm < kTileM; ++tm) dots[tm] = 0.0f;
+            for (uint32_t k = lane * 8u; k < k_vec; k += 256u) {
+                const float4 wv4 = *reinterpret_cast<G_CPTR(float4)>(wr + k);
+                const uint32_t wp[4] = {
+                    __builtin_bit_cast(uint32_t, wv4.x), __builtin_bit_cast(uint32_t, wv4.y),
+                    __builtin_bit_cast(uint32_t, wv4.z), __builtin_bit_cast(uint32_t, wv4.w),
+                };
+                #pragma unroll
+                for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                    const uint32_t m = m_base + tm;
+                    if (m < m_tokens) {
+                        G_CPTR(uint16_t) x = reinterpret_cast<G_CPTR(uint16_t)>(st->norm_out_va) + static_cast<uint64_t>(m) * h;
+                        const float4 xv4 = *reinterpret_cast<G_CPTR(float4)>(x + k);
+                        const uint32_t xp[4] = {
+                            __builtin_bit_cast(uint32_t, xv4.x), __builtin_bit_cast(uint32_t, xv4.y),
+                            __builtin_bit_cast(uint32_t, xv4.z), __builtin_bit_cast(uint32_t, xv4.w),
+                        };
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 4u; ++j) {
+                            if (w_bf16) {
+                                float x0, x1;
+                                hix2_unpack_h2_word(xp[j], x0, x1);
+                                dots[tm] = fmaf(x0, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] & 0xFFFFu)), dots[tm]);
+                                dots[tm] = fmaf(x1, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] >> 16)), dots[tm]);
+                            } else {
+                                dots[tm] = hix2_dot2_u32(xp[j], wp[j], dots[tm]);
+                            }
+                        }
+                    }
                 }
             }
-        }
-        dot = hix2_wave_sum_f32(dot);
-        if (lane == 0u) {
-            const float sc = sqrt_sp ? sqrtf(fmaxf(softplus_f32(dot), 1.0e-30f)) : sigmoid_f32(dot);
-            out_sc[job] = sc;
-            out_ch[job] = sc + ((bias != nullptr) ? bias[e] : 0.0f);
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                const uint32_t m = m_base + tm;
+                if (m < m_tokens) {
+                    const float d = hix2_wave_sum_f32(dots[tm]);
+                    if (lane == 0u) {
+                        const float sc = sqrt_sp ? sqrtf(fmaxf(softplus_f32(d), 1.0e-30f)) : sigmoid_f32(d);
+                        out_sc[static_cast<uint64_t>(m) * ne + e] = sc;
+                        out_ch[static_cast<uint64_t>(m) * ne + e] = sc + b_e;
+                    }
+                }
+            }
         }
     }
 }
@@ -2421,11 +3078,79 @@ __device__ __forceinline__ void phase_router_topk_ep_filter(
 }
 
 template <bool IsTp>
+__device__ __forceinline__ void phase_ar1_nt_push(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t m_tokens,
+    uint32_t p2p_seq,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid) {
+    if constexpr (!IsTp) return;
+    if (st->p2p_state_va == 0ull) return;
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va);
+    const uint32_t world = ps->world;
+    if (world <= 1u) return;
+    const uint32_t rank = ps->rank;
+    const uint32_t h = st->hidden_size;
+    const uint32_t gid = cta * kThreads + tid;
+    const uint32_t gstride = mega_ctas * kThreads;
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    if ((h & 7u) == 0u && ((st->delta_va & 15ull) == 0ull)) {
+        const uint32_t tot_u4 = (m_tokens * h) >> 3;
+        const uint64_t max_u4 = ps->max_bytes >> 4;
+        const uint64_t dst_off4 = (static_cast<uint64_t>(p2p_seq & 1u) * world + rank) * max_u4;
+        G_CPTR(uint4) src4 = reinterpret_cast<G_CPTR(uint4)>(st->delta_va);
+        if (tot_u4 <= gstride) {
+            if (gid < tot_u4) {
+                const uint4 pk = src4[gid];
+                if (host_mb) {
+                    G_PTR(uint4) self_st4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[rank]) + dst_off4;
+                    store_nt_u4(&self_st4[gid], pk);
+                } else {
+                    for (uint32_t k = 1u; k < world; ++k) {
+                        const uint32_t j = ds41_p2p_push_peer_idx(rank, world, k);
+                        G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
+                        store_nt_u4(&peer4[gid], pk);
+                    }
+                }
+            }
+            return;
+        }
+        if (host_mb) {
+            G_PTR(uint4) self_st4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[rank]) + dst_off4;
+            for (uint32_t i = gid; i < tot_u4; i += gstride) store_nt_u4(&self_st4[i], src4[i]);
+        } else {
+            for (uint32_t k = 1u; k < world; ++k) {
+                const uint32_t j = ds41_p2p_push_peer_idx(rank, world, k);
+                G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
+                for (uint32_t i = gid; i < tot_u4; i += gstride) store_nt_u4(&peer4[i], src4[i]);
+            }
+        }
+        return;
+    }
+    const uint32_t tot_elems = m_tokens * h;
+    const uint64_t max_u16 = ps->max_bytes >> 1;
+    const uint64_t dst_off = (static_cast<uint64_t>(p2p_seq & 1u) * world + rank) * max_u16;
+    G_CPTR(uint16_t) src = reinterpret_cast<G_CPTR(uint16_t)>(st->delta_va);
+    if (host_mb) {
+        G_PTR(uint16_t) self_st = reinterpret_cast<G_PTR(uint16_t)>(ps->peer_stage_va[rank]) + dst_off;
+        for (uint32_t i = gid; i < tot_elems; i += gstride) store_nt_u16_scalar(&self_st[i], src[i]);
+    } else {
+        for (uint32_t k = 1u; k < world; ++k) {
+            const uint32_t j = ds41_p2p_push_peer_idx(rank, world, k);
+            G_PTR(uint16_t) peer = reinterpret_cast<G_PTR(uint16_t)>(ps->peer_stage_va[j]) + dst_off;
+            for (uint32_t i = gid; i < tot_elems; i += gstride) store_nt_u16_scalar(&peer[i], src[i]);
+        }
+    }
+}
+
+template <bool IsTp>
 __device__ __forceinline__ void phase_moe_accum_nt_push(
     G_CPTR(Hix2Ds41MegaState) st,
     G_CPTR(Hix2Ds41MegaLayerDesc) lay,
     uint32_t m_tokens,
     uint32_t p2p_seq,
+    uint32_t p2p_ar_mode,
     uint32_t cta,
     uint32_t mega_ctas,
     uint32_t tid) {
@@ -2436,17 +3161,87 @@ __device__ __forceinline__ void phase_moe_accum_nt_push(
     G_CPTR(uint16_t) shared = reinterpret_cast<G_CPTR(uint16_t)>(st->shared_out_va);
     G_CPTR(float) wts = reinterpret_cast<G_CPTR(float)>(st->router_wts_va);
     G_PTR(uint16_t) delta = reinterpret_cast<G_PTR(uint16_t)>(st->delta_va);
-    G_CPTR(Hix2P2pState) ps = (IsTp && st->p2p_state_va != 0ull)
+    G_CPTR(Hix2P2pState) ps = (IsTp && p2p_ar_mode == 1u && st->p2p_state_va != 0ull)
         ? reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va)
         : nullptr;
-    const bool do_push = (IsTp && ps != nullptr && ps->world > 1u);
-    const uint32_t rank = do_push ? ps->rank : 0u;
-    const uint32_t world = do_push ? ps->world : 1u;
-    const uint64_t max_u16 = do_push ? (ps->max_bytes >> 1) : 0ull;
-    const uint64_t dst_off = do_push ? ((static_cast<uint64_t>(p2p_seq & 1u) * world + rank) * max_u16) : 0ull;
+    const bool do_push_1hop = (IsTp && ps != nullptr && ps->world > 1u);
+    const uint32_t rank = do_push_1hop ? ps->rank : 0u;
+    const uint32_t world = do_push_1hop ? ps->world : 1u;
     const uint32_t tot_elems = m_tokens * h;
+    const uint32_t gid = cta * kThreads + tid;
     const uint32_t gstride = mega_ctas * kThreads;
-    for (uint32_t idx = cta * kThreads + tid; idx < tot_elems; idx += gstride) {
+
+    if ((h & 7u) == 0u && (((st->routed_out_va | st->shared_out_va | st->delta_va) & 15ull) == 0ull)) {
+        const uint32_t h4 = h >> 3;
+        const uint32_t tot_u4 = tot_elems >> 3;
+        const uint64_t max_u4 = do_push_1hop ? (ps->max_bytes >> 4) : 0ull;
+        const uint64_t dst_off4 = do_push_1hop ? ((static_cast<uint64_t>(p2p_seq & 1u) * world + rank) * max_u4) : 0ull;
+        G_CPTR(uint4) routed4 = reinterpret_cast<G_CPTR(uint4)>(routed);
+        G_CPTR(uint4) shared4 = reinterpret_cast<G_CPTR(uint4)>(shared);
+        G_PTR(uint4) delta4 = reinterpret_cast<G_PTR(uint4)>(delta);
+        for (uint32_t idx8 = gid; idx8 < tot_u4; idx8 += gstride) {
+            const uint32_t m = idx8 / h4;
+            const uint32_t d8 = idx8 - m * h4;
+            G_CPTR(float) mw = wts + static_cast<uint64_t>(m) * tk;
+            float a[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+            for (uint32_t s = 0u; s < tk; ++s) {
+                const float w = mw[s];
+                if (w != 0.0f) {
+                    const uint4 r4 = routed4[static_cast<uint64_t>(m * tk + s) * h4 + d8];
+                    float f0, f1;
+                    hix2_unpack_h2_word(r4.x, f0, f1); a[0] = fmaf(w, f0, a[0]); a[1] = fmaf(w, f1, a[1]);
+                    hix2_unpack_h2_word(r4.y, f0, f1); a[2] = fmaf(w, f0, a[2]); a[3] = fmaf(w, f1, a[3]);
+                    hix2_unpack_h2_word(r4.z, f0, f1); a[4] = fmaf(w, f0, a[4]); a[5] = fmaf(w, f1, a[5]);
+                    hix2_unpack_h2_word(r4.w, f0, f1); a[6] = fmaf(w, f0, a[6]); a[7] = fmaf(w, f1, a[7]);
+                }
+            }
+            if (has_shared) {
+                const uint4 s4 = shared4[idx8];
+                float f0, f1;
+                hix2_unpack_h2_word(s4.x, f0, f1); a[0] += f0; a[1] += f1;
+                hix2_unpack_h2_word(s4.y, f0, f1); a[2] += f0; a[3] += f1;
+                hix2_unpack_h2_word(s4.z, f0, f1); a[4] += f0; a[5] += f1;
+                hix2_unpack_h2_word(s4.w, f0, f1); a[6] += f0; a[7] += f1;
+            }
+            const uint4 pk = make_uint4(
+                hix2_pack_h2_bits(a[0], a[1]), hix2_pack_h2_bits(a[2], a[3]),
+                hix2_pack_h2_bits(a[4], a[5]), hix2_pack_h2_bits(a[6], a[7]));
+            delta4[idx8] = pk;
+            if constexpr (IsTp) {
+                if (do_push_1hop && tot_u4 <= gstride) {
+                    if ((ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u) {
+                        G_PTR(uint4) self_st4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[rank]) + dst_off4;
+                        store_nt_u4(&self_st4[idx8], pk);
+                    } else {
+                        for (uint32_t k = 1u; k < world; ++k) {
+                            const uint32_t j = ds41_p2p_push_peer_idx(rank, world, k);
+                            G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
+                            store_nt_u4(&peer4[idx8], pk);
+                        }
+                    }
+                }
+            }
+        }
+        if constexpr (IsTp) {
+            if (do_push_1hop && tot_u4 > gstride) {
+                if ((ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u) {
+                    G_PTR(uint4) self_st4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[rank]) + dst_off4;
+                    for (uint32_t i = gid; i < tot_u4; i += gstride) store_nt_u4(&self_st4[i], delta4[i]);
+                } else {
+                    for (uint32_t k = 1u; k < world; ++k) {
+                        const uint32_t j = ds41_p2p_push_peer_idx(rank, world, k);
+                        G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
+                        for (uint32_t i = gid; i < tot_u4; i += gstride) store_nt_u4(&peer4[i], delta4[i]);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const uint64_t max_u16 = do_push_1hop ? (ps->max_bytes >> 1) : 0ull;
+    const uint64_t dst_off = do_push_1hop ? ((static_cast<uint64_t>(p2p_seq & 1u) * world + rank) * max_u16) : 0ull;
+    for (uint32_t idx = gid; idx < tot_elems; idx += gstride) {
         const uint32_t m = idx / h;
         const uint32_t d = idx - m * h;
         G_CPTR(float) mw = wts + static_cast<uint64_t>(m) * tk;
@@ -2460,9 +3255,9 @@ __device__ __forceinline__ void phase_moe_accum_nt_push(
         if (has_shared) acc += hix2_h_bits2f(shared[idx]);
         const uint16_t hv = hix2_f2h_bits(acc);
         delta[idx] = hv;
-        if (do_push) {
+        if (do_push_1hop) {
             for (uint32_t k = 1u; k < world; ++k) {
-                const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
+                const uint32_t j = ds41_p2p_push_peer_idx(rank, world, k);
                 G_PTR(uint16_t) peer = reinterpret_cast<G_PTR(uint16_t)>(ps->peer_stage_va[j]) + dst_off;
                 store_nt_u16_scalar(&peer[idx], hv);
             }
@@ -2516,6 +3311,7 @@ __device__ __forceinline__ void phase_final_collapse_norm(
     }
 }
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void phase_lm_head_dense_top1(
     G_CPTR(Hix2Ds41MegaState) st,
     uint32_t n_out,
@@ -2525,8 +3321,7 @@ __device__ __forceinline__ void phase_lm_head_dense_top1(
     uint32_t tid,
     uint32_t wave,
     uint32_t lane,
-    float* s_val,
-    uint32_t* s_idx) {
+    MegaSmem<MaxM>& smem) {
     const uint32_t h = st->hidden_size;
     const uint32_t v_loc = st->head_vocab_local;
     const uint32_t v_off = st->head_vocab_offset;
@@ -2539,45 +3334,150 @@ __device__ __forceinline__ void phase_lm_head_dense_top1(
     const uint32_t gw = cta * kWaves + wave;
     const uint32_t tw = mega_ctas * kWaves;
 
-    for (uint32_t oi = 0u; oi < n_out; ++oi) {
-        G_CPTR(uint16_t) x_f16 = reinterpret_cast<G_CPTR(uint16_t)>(st->final_h_va) + static_cast<uint64_t>(oi) * h;
-        float bv = -__builtin_huge_valf();
-        uint32_t bi = kSkipEid;
-        for (uint32_t v = gw; v < v_loc; v += tw) {
-            float acc = 0.0f;
-            G_CPTR(uint16_t) w = head_w + static_cast<uint64_t>(v) * h;
-            for (uint32_t k = lane * 8u; k < k_vec; k += 256u) {
-                const uint4 x4 = *reinterpret_cast<G_CPTR(uint4)>(x_f16 + k);
-                const uint4 w4 = hix2_load_uint4_slc(reinterpret_cast<G_CPTR(uint4)>(w + k), kUseSlcMall ? 1u : 0u);
-                const uint32_t xp[4] = { x4.x, x4.y, x4.z, x4.w };
-                const uint32_t wp[4] = { w4.x, w4.y, w4.z, w4.w };
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    if (w_bf16) {
-                        float x0, x1;
-                        hix2_unpack_h2_word(xp[j], x0, x1);
-                        acc = fmaf(x0, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] & 0xFFFFu)), acc);
-                        acc = fmaf(x1, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] >> 16)), acc);
-                    } else {
-                        acc = hix2_dot2_u32(xp[j], wp[j], acc);
+    constexpr uint32_t kTileM = (MaxM <= 4u) ? MaxM : 4u;
+    constexpr uint32_t kExtraM = (MaxM > kTileM) ? (MaxM - kTileM) : 0u;
+    float bv[kTileM];
+    uint32_t bi[kTileM];
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+        bv[tm] = -__builtin_huge_valf();
+        bi[tm] = kSkipEid;
+    }
+    if constexpr (kExtraM > 0u) {
+        if (n_out > kTileM && lane == 0u) {
+            #pragma unroll 1
+            for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
+                smem.lm.hi_bv[wave][ex] = -__builtin_huge_valf();
+                smem.lm.hi_bi[wave][ex] = kSkipEid;
+            }
+        }
+    }
+    // Single pass over head_w[v] for all tokens (oi=0..3 in regs, oi>=4 in LDS acc_hi).
+    for (uint32_t v = gw; v < v_loc; v += tw) {
+        float acc[kTileM];
+        #pragma unroll
+        for (uint32_t tm = 0u; tm < kTileM; ++tm) acc[tm] = 0.0f;
+        if constexpr (kExtraM > 0u) {
+            if (n_out > kTileM) {
+                #pragma unroll 1
+                for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
+                    if (kTileM + ex < n_out) smem.lm.acc_hi[wave][ex][lane] = 0.0f;
+                }
+            }
+        }
+        G_CPTR(uint16_t) w = head_w + static_cast<uint64_t>(v) * h;
+        for (uint32_t k = lane * 8u; k < k_vec; k += 256u) {
+            const uint4 w4 = hix2_load_uint4_slc(reinterpret_cast<G_CPTR(uint4)>(w + k), kUseSlcMall ? 1u : 0u);
+            const uint32_t wp[4] = { w4.x, w4.y, w4.z, w4.w };
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                if (tm < n_out) {
+                    const uint4 x4 = *reinterpret_cast<G_CPTR(uint4)>(
+                        reinterpret_cast<G_CPTR(uint16_t)>(st->final_h_va) + static_cast<uint64_t>(tm) * h + k);
+                    const uint32_t xp[4] = { x4.x, x4.y, x4.z, x4.w };
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        if (w_bf16) {
+                            float x0, x1;
+                            hix2_unpack_h2_word(xp[j], x0, x1);
+                            acc[tm] = fmaf(x0, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] & 0xFFFFu)), acc[tm]);
+                            acc[tm] = fmaf(x1, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] >> 16)), acc[tm]);
+                        } else {
+                            acc[tm] = hix2_dot2_u32(xp[j], wp[j], acc[tm]);
+                        }
                     }
                 }
             }
-            acc = hix2_wave_sum_f32(acc);
-            if (lane == 0u) {
-                if (need_full_logits) logits_base[static_cast<uint64_t>(oi) * v_loc + v] = acc;
-                const uint32_t g_vid = v_off + v;
-                if (acc > bv || (acc == bv && g_vid < bi)) { bv = acc; bi = g_vid; }
+            if constexpr (kExtraM > 0u) {
+                if (n_out > kTileM) {
+                    #pragma unroll 1
+                    for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
+                        const uint32_t oi = kTileM + ex;
+                        if (oi < n_out) {
+                            const uint4 x4 = *reinterpret_cast<G_CPTR(uint4)>(
+                                reinterpret_cast<G_CPTR(uint16_t)>(st->final_h_va) + static_cast<uint64_t>(oi) * h + k);
+                            const uint32_t xp[4] = { x4.x, x4.y, x4.z, x4.w };
+                            float a_ex = smem.lm.acc_hi[wave][ex][lane];
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                if (w_bf16) {
+                                    float x0, x1;
+                                    hix2_unpack_h2_word(xp[j], x0, x1);
+                                    a_ex = fmaf(x0, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] & 0xFFFFu)), a_ex);
+                                    a_ex = fmaf(x1, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] >> 16)), a_ex);
+                                } else {
+                                    a_ex = hix2_dot2_u32(xp[j], wp[j], a_ex);
+                                }
+                            }
+                            smem.lm.acc_hi[wave][ex][lane] = a_ex;
+                        }
+                    }
+                }
             }
         }
-        const float lane_bv = (lane == 0u) ? bv : -__builtin_huge_valf();
-        const uint32_t lane_bi = (lane == 0u) ? bi : kSkipEid;
-        hix2_block_argmax_256(lane_bv, lane_bi, tid, s_val, s_idx);
-        if (tid == 0u) {
-            av[static_cast<uint64_t>(oi) * mega_ctas + cta] = s_val[0];
-            ai[static_cast<uint64_t>(oi) * mega_ctas + cta] = s_idx[0];
+        const uint32_t g_vid = v_off + v;
+        #pragma unroll
+        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+            if (tm < n_out) {
+                const float r = hix2_wave_sum_f32(acc[tm]);
+                if (lane == 0u) {
+                    if (need_full_logits) logits_base[static_cast<uint64_t>(tm) * v_loc + v] = r;
+                    if (r > bv[tm] || (r == bv[tm] && g_vid < bi[tm])) { bv[tm] = r; bi[tm] = g_vid; }
+                }
+            }
         }
-        __syncthreads();
+        if constexpr (kExtraM > 0u) {
+            if (n_out > kTileM) {
+                #pragma unroll 1
+                for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
+                    const uint32_t oi = kTileM + ex;
+                    if (oi < n_out) {
+                        const float r = hix2_wave_sum_f32(smem.lm.acc_hi[wave][ex][lane]);
+                        if (lane == 0u) {
+                            if (need_full_logits) logits_base[static_cast<uint64_t>(oi) * v_loc + v] = r;
+                            const float cbv = smem.lm.hi_bv[wave][ex];
+                            const uint32_t cbi = smem.lm.hi_bi[wave][ex];
+                            if (r > cbv || (r == cbv && g_vid < cbi)) {
+                                smem.lm.hi_bv[wave][ex] = r;
+                                smem.lm.hi_bi[wave][ex] = g_vid;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+        const uint32_t oi = hix2_uniform_u32<false>(tm);
+        if (oi < n_out) {
+            const float lane_bv = (lane == 0u) ? bv[tm] : -__builtin_huge_valf();
+            const uint32_t lane_bi = (lane == 0u) ? bi[tm] : kSkipEid;
+            hix2_block_argmax_256(lane_bv, lane_bi, tid, smem.lm.s_val, smem.lm.s_idx);
+            if (tid == 0u) {
+                av[static_cast<uint64_t>(oi) * mega_ctas + cta] = smem.lm.s_val[0];
+                ai[static_cast<uint64_t>(oi) * mega_ctas + cta] = smem.lm.s_idx[0];
+            }
+            __syncthreads();
+        }
+    }
+    if constexpr (kExtraM > 0u) {
+        if (n_out > kTileM) {
+            #pragma unroll 1
+            for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
+                const uint32_t oi = hix2_uniform_u32<false>(kTileM + ex);
+                if (oi < n_out) {
+                    const float lane_bv = (lane == 0u) ? smem.lm.hi_bv[wave][ex] : -__builtin_huge_valf();
+                    const uint32_t lane_bi = (lane == 0u) ? smem.lm.hi_bi[wave][ex] : kSkipEid;
+                    hix2_block_argmax_256(lane_bv, lane_bi, tid, smem.lm.s_val, smem.lm.s_idx);
+                    if (tid == 0u) {
+                        av[static_cast<uint64_t>(oi) * mega_ctas + cta] = smem.lm.s_val[0];
+                        ai[static_cast<uint64_t>(oi) * mega_ctas + cta] = smem.lm.s_idx[0];
+                    }
+                    __syncthreads();
+                }
+            }
+        }
     }
 }
 

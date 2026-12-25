@@ -80,6 +80,9 @@ extern "C" {
 #define HIX2_DS41_ST_MOE_IS_EP             (1u << 6)
 #define HIX2_DS41_ST_ALLOW_NO_ENGRAM       (1u << 7)
 #define HIX2_DS41_ST_MAIN_KV_I8            (1u << 8)
+/* Bits [15:12]: detected hierarchical P2P group size G (0 = flat/disabled, 2..15 = topo_cfg G). */
+#define HIX2_DS41_ST_HIER_GROUP_SHIFT      12u
+#define HIX2_DS41_ST_HIER_GROUP_MASK       (0xFu << HIX2_DS41_ST_HIER_GROUP_SHIFT)
 
 struct Hix2Ds41MegaLayerDesc {
     uint32_t compress_ratio;       /* 0 => SWA only */

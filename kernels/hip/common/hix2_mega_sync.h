@@ -141,7 +141,7 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
                         spins = 0u;
                     }
                 }
-                __builtin_amdgcn_s_sleep(0);
+                if (spins > 8u) __builtin_amdgcn_s_sleep(0);
             }
         }
         *lds_gen = next_lds;
@@ -256,7 +256,7 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
                     }
                     spins = 0u;
                 }
-                __builtin_amdgcn_s_sleep(0);
+                if (spins > 8u) __builtin_amdgcn_s_sleep(0);
             }
         }
         if (inv_vec) {
@@ -333,7 +333,7 @@ __device__ __forceinline__ bool hix2_mega_p2p_wait_peers_bounded(
     uint32_t seq,
     uint64_t timeout_ticks_override) {
     if (timeout_ticks_override == 0ull) {
-        return hix2_p2p_wait_peers_fast<true>(ps, rank, world, seq);
+        return hix2_p2p_wait_peers_fast<false>(ps, rank, world, seq);
     }
     G_CPTR(uint32_t) myflags = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[rank]);
     for (uint32_t j = 0u; j < world; ++j) {
@@ -345,8 +345,8 @@ __device__ __forceinline__ bool hix2_mega_p2p_wait_peers_bounded(
         while (hix2_p2p_before(
             __hip_atomic_load(const_cast<G_PTR(uint32_t)>(&myflags[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM),
             seq)) {
-            __builtin_amdgcn_s_sleep(1);
-            if ((++poll_iter & 255u) != 0u) continue;
+            if (++poll_iter > 8u) __builtin_amdgcn_s_sleep(1);
+            if ((poll_iter & 255u) != 0u) continue;
             const uint64_t now = gpu_wall_clock64();
             const uint64_t raw_wait = ps->wait_ticks;
             const uint64_t wait_ticks = (raw_wait != 0ull && raw_wait < timeout_ticks_override)
@@ -380,7 +380,6 @@ __device__ __forceinline__ bool hix2_mega_p2p_wait_peers_bounded(
             }
         }
     }
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return false;
 }
 
@@ -405,7 +404,7 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_fused(
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
     if (tid == 0u) {
-        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL);
+        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
         uint32_t next_lds = next_gen;
         if (ticket + 1u == next_gen * n_ctas) {
             const uint32_t rank = ps->rank;
@@ -414,9 +413,9 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_fused(
             __hip_atomic_store(
                 reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va),
                 seq,
-                __ATOMIC_RELEASE,
-                __HIP_MEMORY_SCOPE_SYSTEM);
-            hix2_p2p_announce_fast<true>(ps, rank, world, seq);
+                __ATOMIC_RELAXED,
+                __HIP_MEMORY_SCOPE_AGENT);
+            hix2_p2p_announce_fast<false>(ps, rank, world, seq);
             if (hix2_mega_p2p_wait_peers_bounded(ps, rank, world, seq, timeout_ticks_override)) {
                 asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
                 hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
@@ -466,7 +465,156 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_fused(
                     }
                     spins = 0u;
                 }
-                __builtin_amdgcn_s_sleep(0);
+                if (spins > 8u) __builtin_amdgcn_s_sleep(0);
+            }
+        }
+        *lds_gen = next_lds;
+        asm volatile("buffer_gl1_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+    }
+    __syncthreads();
+    asm volatile("buffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    return hix2_mega_sync_aborted(*lds_gen);
+}
+
+__device__ __forceinline__ bool hix2_mega_p2p_wait_mask_bounded(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t rank,
+    uint32_t peer_mask,
+    uint32_t seq,
+    uint64_t timeout_ticks_override) {
+    if (timeout_ticks_override == 0ull) {
+        return hix2_p2p_wait_mask_fast<false>(ps, rank, peer_mask, seq);
+    }
+    G_CPTR(uint32_t) myflags = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[rank]);
+    uint32_t m = peer_mask & ~(1u << rank);
+    while (m != 0u) {
+        const uint32_t j = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= (m - 1u);
+        uint32_t poll_iter = 0u;
+        uint64_t t0 = 0ull;
+        uint64_t next_probe = 0ull;
+        int64_t seen_dt = -1;
+        while (hix2_p2p_before(
+            __hip_atomic_load(const_cast<G_PTR(uint32_t)>(&myflags[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM),
+            seq)) {
+            if (++poll_iter > 8u) __builtin_amdgcn_s_sleep(1);
+            if ((poll_iter & 255u) != 0u) continue;
+            const uint64_t now = gpu_wall_clock64();
+            const uint64_t raw_wait = ps->wait_ticks;
+            const uint64_t wait_ticks = (raw_wait != 0ull && raw_wait < timeout_ticks_override)
+                ? raw_wait
+                : timeout_ticks_override;
+            const uint64_t ticks_per_ms = (ps->ticks_per_ms != 0ull) ? ps->ticks_per_ms : 100000ull;
+            const uint64_t slow_ticks = HIX2_AR_SLOW_MS * ticks_per_ms;
+            if (t0 == 0ull) {
+                t0 = now;
+                next_probe = slow_ticks;
+            }
+            const uint64_t dt = now - t0;
+            G_PTR(uint32_t) tp = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
+            if (__atomic_load_n(tp, __ATOMIC_RELAXED) != 0u) {
+                G_PTR(uint64_t) rp = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
+                const uint32_t live_bit = (seen_dt >= 0) ? 4u : 0u;
+                hix2_p2p_abort_ms(tp, rp, 2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), live_bit | 2u);
+                return true;
+            }
+            if (dt >= next_probe) {
+                next_probe += slow_ticks;
+                if (hix2_p2p_peer_announced(ps, j, seq) && seen_dt < 0) {
+                    seen_dt = static_cast<int64_t>(dt);
+                }
+            }
+            if (dt > wait_ticks) {
+                G_PTR(uint64_t) rp = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
+                const uint32_t live_bit = (seen_dt >= 0) ? 4u : 0u;
+                hix2_p2p_abort_ms(tp, rp, 2u, j, seq, hix2_p2p_ticks_to_ms(dt, ticks_per_ms), live_bit);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+__device__ __forceinline__ bool hix2_mega_p2p_sync_mask_fused(
+    G_PTR(uint32_t) ctr,
+    G_PTR(uint32_t) gen,
+    uint32_t n_ctas,
+    uint32_t* lds_gen,
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t seq,
+    uint32_t peer_mask,
+    uint64_t timeout_ticks_override = 0ull) {
+    const uint32_t cur_lds = *lds_gen;
+    if (__builtin_expect((cur_lds & kHix2MegaAbortBit) != 0u, 0)) {
+        return true;
+    }
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t next_gen = (cur_lds & kHix2MegaGenMask) + 1u;
+
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    __syncthreads();
+    if (tid == 0u) {
+        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
+        uint32_t next_lds = next_gen;
+        if (ticket + 1u == next_gen * n_ctas) {
+            const uint32_t rank = ps->rank;
+            asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
+            __hip_atomic_store(
+                reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va),
+                seq,
+                __ATOMIC_RELAXED,
+                __HIP_MEMORY_SCOPE_AGENT);
+            hix2_p2p_announce_mask_fast<false>(ps, rank, peer_mask, seq);
+            if (hix2_mega_p2p_wait_mask_bounded(ps, rank, peer_mask, seq, timeout_ticks_override)) {
+                asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
+                hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                next_lds = next_gen | kHix2MegaAbortBit;
+            }
+            asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
+            hix2_store_u32_glc(gen, next_gen);
+        } else {
+            uint32_t spins = 0u;
+            uint64_t t0 = 0ull;
+            while (true) {
+                const uint32_t cur_g = hix2_load_u32_glc(gen);
+                if (__builtin_expect(static_cast<int32_t>(cur_g - next_gen) >= 0, 1)) {
+                    if (__builtin_expect(hix2_p2p_is_aborted(ps), 0)) {
+                        next_lds = next_gen | kHix2MegaAbortBit;
+                    }
+                    break;
+                }
+                ++spins;
+                if (__builtin_expect((spins & 0xFFu) == 0u, 0)) {
+                    if (__builtin_expect(hix2_load_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF) != 0u, 0)) {
+                        next_lds = next_gen | kHix2MegaAbortBit;
+                        break;
+                    }
+                    if (timeout_ticks_override != 0ull) {
+                        const uint64_t now = gpu_wall_clock64();
+                        if (t0 == 0ull) {
+                            t0 = now;
+                        } else if ((now - t0) > timeout_ticks_override) {
+                            const bool is_cta0 = (hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x))) == 0u);
+                            if (is_cta0) {
+                                asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
+                                hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                                hix2_g_atomic_store_sys_u32(reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va), 1u);
+                                next_lds = next_gen | kHix2MegaAbortBit;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (__builtin_expect(spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
+                    const bool is_cta0 = (hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x))) == 0u);
+                    if (is_cta0) {
+                        hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                        next_lds = next_gen | kHix2MegaAbortBit;
+                        break;
+                    }
+                    spins = 0u;
+                }
+                if (spins > 8u) __builtin_amdgcn_s_sleep(0);
             }
         }
         *lds_gen = next_lds;

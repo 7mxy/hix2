@@ -2360,9 +2360,15 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_trellismx_output_accum", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_trellismx_decode_i8_csf", .max_vgprs = if (is_rdna3) "96" else "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_trellismx_gemv_grouped", .max_vgprs = if (is_rdna3) "128" else "112", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_trellismx_gemv_grouped_i8", .max_vgprs = "96", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_trellismx_gemv_grouped_k4", .max_vgprs = "96", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_trellismx_moe_gemm", .max_vgprs = if (is_rdna3) "128" else "112", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_trellismx_moe_gemm_i8", .max_vgprs = "112", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_trellismx_moe_gemm_k4", .max_vgprs = if (is_rdna3) "112" else "96", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_quant_i8_row", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_i8_blk64_gemv", .max_vgprs = "64", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_rmsnorm_quant_i8_row", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_clamped_swiglu_quant_i8_row", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/lean_attn_emit.hip", "lean_attn_emit", isa_audit_step, &.{

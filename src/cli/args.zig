@@ -177,6 +177,7 @@ pub const CliConfig = struct {
     run_bench_glimmer_kernels: bool = false,
     run_bench_deepseek41: bool = false,
     run_bench_deepseek41_kernels: bool = false,
+    run_bench_deepseek41_mega: bool = false,
     run_bench_metal_media: bool = false,
     bench_profile: bool = false,
 
@@ -221,7 +222,7 @@ pub const CliConfig = struct {
     pub fn hasAnyBenchSuite(self: *const CliConfig) bool {
         return self.run_bench_attn or self.run_bench_decode_l3 or
             self.run_bench_sched or self.run_bench_16k1k or self.run_bench_lfm3 or
-            self.run_bench_qwen4_kernels or self.run_bench_mistral5_kernels or self.run_bench_glimmer_kernels or self.run_bench_deepseek41 or self.run_bench_deepseek41_kernels or self.run_bench_metal_media;
+            self.run_bench_qwen4_kernels or self.run_bench_mistral5_kernels or self.run_bench_glimmer_kernels or self.run_bench_deepseek41 or self.run_bench_deepseek41_kernels or self.run_bench_deepseek41_mega or self.run_bench_metal_media;
     }
 
     pub fn hasGpuAction(self: *const CliConfig) bool {
@@ -531,6 +532,8 @@ fn applyBenchSuite(c: *CliConfig, name: []const u8) bool {
         c.run_bench_deepseek41 = true;
     } else if (std.mem.eql(u8, name, "deepseek41-kernels")) {
         c.run_bench_deepseek41_kernels = true;
+    } else if (std.mem.eql(u8, name, "deepseek41-mega")) {
+        c.run_bench_deepseek41_mega = true;
     } else if (std.mem.eql(u8, name, "metal-media")) {
         c.run_bench_metal_media = true;
     } else {
@@ -1181,7 +1184,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Usage: hix2 bench <suite...> [options]
             \\
             \\Suites (pass one or more; microbenchmarks are non-qualification, see BENCHMARKING.md):
-            \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels | mistral5-kernels | glimmer-kernels | deepseek41 | deepseek41-kernels
+            \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels | mistral5-kernels | glimmer-kernels | deepseek41 | deepseek41-kernels | deepseek41-mega
             \\
             \\Bench Options (plus hardware/model flags from 'serve'):
             \\  --iters <n>                       Timed iterations (default: 200)

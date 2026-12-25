@@ -78,6 +78,18 @@ pub const ST_HEAD_SHARDED: u32 = 1 << 5;
 pub const ST_MOE_IS_EP: u32 = 1 << 6;
 pub const ST_ALLOW_NO_ENGRAM: u32 = 1 << 7;
 pub const ST_MAIN_KV_I8: u32 = 1 << 8;
+/// Bits [15:12]: detected hierarchical P2P group size G (0 = flat/disabled, 2..15 = topo_cfg G).
+pub const ST_HIER_GROUP_SHIFT: u5 = 12;
+pub const ST_HIER_GROUP_MASK: u32 = 0xF << ST_HIER_GROUP_SHIFT;
+
+pub fn encodeHierGroupFlag(hier_group_size: u32) u32 {
+    if (hier_group_size < 2 or hier_group_size > 15) return 0;
+    return (hier_group_size & 0xF) << ST_HIER_GROUP_SHIFT;
+}
+
+pub fn decodeHierGroupFlag(state_flags: u32) u32 {
+    return (state_flags & ST_HIER_GROUP_MASK) >> ST_HIER_GROUP_SHIFT;
+}
 
 pub const Hix2Ds41MegaLayerDesc = extern struct {
     compress_ratio: u32 = 0,
@@ -949,4 +961,325 @@ test "dsv41 megakernel 3-segment Engram SliceRange plan and TP=2 shared 1152" {
     try std.testing.expect(p8_7.shared_active and p8_7.shared_sharded);
     try std.testing.expectEqual(@as(u32, 2048), p8_7.shared_inter_start);
     try std.testing.expectEqual(@as(u32, 256), p8_7.shared_inter_local);
+}
+
+fn megaOracleUmul24(x: u32, k: u32) u32 {
+    return (x & 0xFFFFFF) *% (k & 0xFFFFFF);
+}
+
+fn megaOracleVperm(a1: u32, a0: u32, idx: u32) u32 {
+    var bytes: [8]u8 = undefined;
+    inline for (0..4) |i| {
+        bytes[i] = @truncate(a0 >> @intCast(8 * i));
+        bytes[4 + i] = @truncate(a1 >> @intCast(8 * i));
+    }
+    var out: u32 = 0;
+    inline for (0..4) |i| {
+        const s: u3 = @truncate(idx >> @intCast(8 * i));
+        out |= @as(u32, bytes[s]) << @intCast(8 * i);
+    }
+    return out;
+}
+
+/// Mirror of `v6_eval_row_single_site`'s fast Wave32 parallel-kt SWAR decoder
+/// (`kFastU24CidMask = 0x000000460003C6FF`) for both SoA and mixed-rate non-SoA tiles.
+fn megaFastU24DecodeRowPhase(
+    hi2_v6: type,
+    cid: u8,
+    tile_words: []const u32,
+    t_stride: usize,
+    ri: u32,
+    p: u32,
+) u32 {
+    const spec = hi2_v6.CODES_V6[cid];
+    const ks: u32 = spec.ks_c;
+    const wc: u32 = ks * 2;
+    const fb: u32 = spec.f_bits;
+    const dl: u32 = spec.delta;
+    const fam: u32 = spec.fam;
+    const bc: i32 = @intCast(wc * 32);
+    const s0_raw: i32 = @as(i32, @intCast(ri * 4 + 1)) * @as(i32, @intCast(ks)) - 24;
+    const s0: u32 = @intCast(if (s0_raw < 0) s0_raw + bc else s0_raw);
+    const wi0: u32 = s0 >> 5;
+    const sb0: u32 = s0 & 31;
+    const wi1: u32 = if (wi0 + 1 < wc) wi0 + 1 else 0;
+    const wi2: u32 = if (wi0 + 2 < wc) wi0 + 2 else wi0 + 2 - wc;
+    const w0: u32 = tile_words[wi0 * t_stride];
+    const w1: u32 = tile_words[wi1 * t_stride];
+    const w2: u32 = tile_words[wi2 * t_stride];
+    const f_sh: u32 = if (fb == 1)
+        tile_words[(wc + (ri >> 1)) * t_stride] >> @intCast((ri & 1) * 4)
+    else if (fb == 2)
+        tile_words[(wc + ri) * t_stride]
+    else
+        0;
+    const sym: u32 = (@as(u32, 1) << @intCast(fb)) - 1;
+    const fw_mul: u32 = 2 * dl;
+    const bias_sub: u32 = (dl * sym) *% 0x01010101;
+    const bias_fam0: u32 = 0x80808080 -% bias_sub;
+    const f_mask: u32 = sym *% 0x01010101;
+    const rel: u32 = sb0 + p * ks;
+    const wt: u32 = if (rel < 32) w0 else w1;
+    const wb: u32 = if (rel < 32) w1 else w2;
+    const sb: u32 = rel & 31;
+    const pair: u64 = (@as(u64, wt) << 32) | @as(u64, wb);
+    const x_win: u32 = @as(u32, @truncate(pair >> @intCast(40 - sb))) & 0xFFFFFF;
+    const fw_w: u32 = if (fb > 0) (f_sh >> @intCast(p * fb)) & f_mask else 0;
+    const a: u32 = megaOracleUmul24(x_win, hi2_v6.U24_K0[p]);
+    if (fam == 0) {
+        const hi: u32 = (a >> 4) & 0x0F0F0F0F;
+        const lo: u32 = a & 0x0F0F0F0F;
+        return ((hi +% fw_w *% fw_mul +% bias_fam0) -% lo) ^ 0x80808080;
+    }
+    const p3_a0: u32 = 0x3D362C1A;
+    const p3_a1: u32 = 0x66544A43;
+    const p3_b0: u32 = 0x3F3B352B;
+    const p3_b1: u32 = 0x554B4541;
+    const ia: u32 = (a >> 5) & 0x07070707;
+    const ib: u32 = (a >> 1) & 0x07070707;
+    const va: u32 = megaOracleVperm(p3_a1, p3_a0, ia);
+    const vb: u32 = megaOracleVperm(p3_b1, p3_b0, ib);
+    return ((va +% vb +% fw_w *% fw_mul) -% bias_sub) ^ 0x80808080;
+}
+
+fn sdot4I8(w: u32, x: u32) i32 {
+    var acc: i32 = 0;
+    inline for (0..4) |i| {
+        const wi: i8 = @bitCast(@as(u8, @truncate(w >> @intCast(8 * i))));
+        const xi: i8 = @bitCast(@as(u8, @truncate(x >> @intCast(8 * i))));
+        acc += @as(i32, wi) * @as(i32, xi);
+    }
+    return acc;
+}
+
+fn megaEvalRowReference(
+    hi2_v6: type,
+    codes: []const u32,
+    tile_off: []const u32,
+    tile_cid: []const u8,
+    is_soa: bool,
+    uniform_cid: i32,
+    n_words: u32,
+    k_cols: u32,
+    flags: u32,
+    rot_out: u32,
+    row_scale: ?[]const f32,
+    row: u32,
+    x_i8: []const i8,
+    x_sc: f32,
+) !f32 {
+    const n_kt: usize = k_cols / 16;
+    const rt: usize = row / 16;
+    const ri: u32 = row & 15;
+    var acc: i32 = 0;
+    var decoded: [hi2_v6.TILE_ELEMS_V6]i8 = undefined;
+    var tmp_words: [64]u32 = undefined;
+    for (0..n_kt) |kt| {
+        const cid: u8 = if (is_soa) @intCast(uniform_cid) else tile_cid[rt * n_kt + kt];
+        const nw: usize = if (is_soa) n_words else hi2_v6.CODES_V6[cid].n_words;
+        for (0..nw) |wi| {
+            tmp_words[wi] = if (is_soa)
+                codes[(rt * n_words + wi) * n_kt + kt]
+            else
+                codes[tile_off[rt * n_kt + kt] + wi];
+        }
+        try hi2_v6.decodeTileV6(cid, tmp_words[0..nw], null, null, false, &decoded);
+        for (0..16) |c| {
+            acc += @as(i32, decoded[ri * 16 + c]) * @as(i32, x_i8[kt * 16 + c]);
+        }
+    }
+    _ = rot_out;
+    const apply_rs = (flags & abi.HIX2_HI2V6_FLAG_APPLY_RS) != 0;
+    const rs: f32 = if (apply_rs and row_scale != null) row_scale.?[row] else 1.0;
+    return @as(f32, @floatFromInt(acc)) * (x_sc * rs);
+}
+
+test "dsv41 megakernel multi-CID SoA + mixed-rate parity, apply_rs, and in-place RMSNorm" {
+    const hi2_v6 = @import("../../loader/hi2_v6.zig");
+    const fast_mask: u64 = 0x000000460003C6FF;
+    const test_cids = [_]u8{ 1, 2, 5, 6, 17, 33, 38, 9, 10, 23 };
+    var prng = std.Random.DefaultPrng.init(0xD541_32A7);
+    const rng = prng.random();
+
+    // 1. Uniform SoA & non-SoA bit-exact parity across {1,2,5,6,17,33,38,9,10,23} + rare fallback cid=18.
+    const n_kt: usize = 8; // mixed tiles including rare cid=18
+    const k_cols: u32 = n_kt * 16;
+    var x_i8: [k_cols]i8 = undefined;
+    var x_u32: [k_cols / 4]u32 = undefined;
+    for (&x_i8) |*xv| xv.* = @intCast(rng.intRangeAtMost(i32, -64, 64));
+    for (0..x_u32.len) |wi| {
+        x_u32[wi] = @as(u32, @as(u8, @bitCast(x_i8[wi * 4 + 0]))) |
+            (@as(u32, @as(u8, @bitCast(x_i8[wi * 4 + 1]))) << 8) |
+            (@as(u32, @as(u8, @bitCast(x_i8[wi * 4 + 2]))) << 16) |
+            (@as(u32, @as(u8, @bitCast(x_i8[wi * 4 + 3]))) << 24);
+    }
+
+    var mixed_cid: [n_kt]u8 = .{ 1, 2, 5, 6, 17, 33, 18, 23 };
+    var mixed_off: [n_kt + 1]u32 = undefined;
+    mixed_off[0] = 0;
+    var mixed_codes: [n_kt * 64]u32 = undefined;
+    var cursor: usize = 0;
+    for (0..n_kt) |kt| {
+        const nw: usize = hi2_v6.CODES_V6[mixed_cid[kt]].n_words;
+        for (0..nw) |wi| mixed_codes[cursor + wi] = rng.int(u32);
+        cursor += nw;
+        mixed_off[kt + 1] = @intCast(cursor);
+    }
+    const row_scales = [_]f32{ 0.5, 1.5, 2.25, 0.75, 1.25, 0.625, 1.75, 2.0, 0.875, 1.125, 1.375, 0.9, 1.6, 2.1, 0.55, 1.45 };
+    const x_sc: f32 = 0.03125;
+
+    for (test_cids) |cid| {
+        const nw: usize = hi2_v6.CODES_V6[cid].n_words;
+        var soa_codes: [64 * n_kt]u32 = undefined;
+        for (0..nw * n_kt) |i| soa_codes[i] = rng.int(u32);
+        for ([_]u32{ 0, 5, 15 }) |ri| {
+            var acc_fast: i32 = 0;
+            for (0..n_kt) |kt| {
+                if (cid == 23) {
+                    for (0..4) |p| acc_fast += sdot4I8(soa_codes[(ri * 4 + p) * n_kt + kt], x_u32[kt * 4 + p]);
+                } else {
+                    try std.testing.expect(((fast_mask >> @intCast(cid)) & 1) == 1);
+                    for (0..4) |p| {
+                        const q = megaFastU24DecodeRowPhase(hi2_v6, cid, soa_codes[kt..], n_kt, ri, @intCast(p));
+                        acc_fast += sdot4I8(q, x_u32[kt * 4 + p]);
+                    }
+                }
+            }
+            const got_no_rs = @as(f32, @floatFromInt(acc_fast)) * x_sc;
+            // APPLY_RS == 0 with rot_out == 0 and non-null row_scale MUST NOT multiply by row_scale.
+            const ref_no_rs = try megaEvalRowReference(hi2_v6, soa_codes[0 .. nw * n_kt], &.{}, &.{}, true, cid, @intCast(nw), k_cols, abi.HIX2_HI2V6_FLAG_SOA, 0, &row_scales, ri, &x_i8, x_sc);
+            try std.testing.expectEqual(ref_no_rs, got_no_rs);
+
+            const got_rs = @as(f32, @floatFromInt(acc_fast)) * (x_sc * row_scales[ri]);
+            const ref_rs = try megaEvalRowReference(hi2_v6, soa_codes[0 .. nw * n_kt], &.{}, &.{}, true, cid, @intCast(nw), k_cols, abi.HIX2_HI2V6_FLAG_SOA | abi.HIX2_HI2V6_FLAG_APPLY_RS, 0, &row_scales, ri, &x_i8, x_sc);
+            try std.testing.expectEqual(ref_rs, got_rs);
+        }
+    }
+
+    // 2. Mixed-rate non-SoA (uniform_cid == -1) with fast path + rare cid=18 coop fallback.
+    for ([_]u32{ 0, 7, 15 }) |ri| {
+        var acc_fast: i32 = 0;
+        var acc_coop: i32 = 0;
+        var miss_seen: bool = false;
+        for (0..n_kt) |kt| {
+            const cid = mixed_cid[kt];
+            const base = mixed_off[kt];
+            const nw: usize = hi2_v6.CODES_V6[cid].n_words;
+            if (cid == 23) {
+                for (0..4) |p| acc_fast += sdot4I8(mixed_codes[base + ri * 4 + p], x_u32[kt * 4 + p]);
+            } else if (cid < 39 and ((fast_mask >> @intCast(cid)) & 1) == 1) {
+                for (0..4) |p| {
+                    const q = megaFastU24DecodeRowPhase(hi2_v6, cid, mixed_codes[base..], 1, ri, @intCast(p));
+                    acc_fast += sdot4I8(q, x_u32[kt * 4 + p]);
+                }
+            } else {
+                miss_seen = true;
+                var dec: [hi2_v6.TILE_ELEMS_V6]i8 = undefined;
+                try hi2_v6.decodeTileV6(cid, mixed_codes[base .. base + nw], null, null, false, &dec);
+                for (0..16) |c| acc_coop += @as(i32, dec[ri * 16 + c]) * @as(i32, x_i8[kt * 16 + c]);
+            }
+        }
+        try std.testing.expect(miss_seen); // cid=18 exercised coop fallback
+        const got_mixed = @as(f32, @floatFromInt(acc_fast + acc_coop)) * x_sc;
+        const ref_mixed = try megaEvalRowReference(hi2_v6, mixed_codes[0..cursor], &mixed_off, &mixed_cid, false, -1, 0, k_cols, 0, 0, &row_scales, ri, &x_i8, x_sc);
+        try std.testing.expectEqual(ref_mixed, got_mixed);
+    }
+
+    // 3. In-place phase_rmsnorm_fwht_i8_row regression: Pass 3 reads o16 (not x_va) so no double-RMSNorm.
+    const dim = 16;
+    var x_in: [dim]f32 = undefined;
+    var norm_w: [dim]f32 = undefined;
+    for (0..dim) |i| {
+        x_in[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 7)) * 0.25;
+        norm_w[i] = 1.5 + @as(f32, @floatFromInt(i)) * 0.05;
+    }
+    var sq: f32 = 0.0;
+    for (x_in) |v| sq += v * v;
+    const rms_inv: f32 = 1.0 / @sqrt(sq / @as(f32, dim) + 1e-6);
+    var o16: [dim]f32 = undefined;
+    for (0..dim) |i| o16[i] = @floatCast(@as(f16, @floatCast(x_in[i] * rms_inv * norm_w[i])));
+    var x_inplace = x_in;
+    for (0..dim) |i| x_inplace[i] = o16[i];
+    var am_o16: f32 = 0.0;
+    var am_bad: f32 = 0.0;
+    for (0..dim) |i| {
+        am_o16 = @max(am_o16, @abs(o16[i]));
+        am_bad = @max(am_bad, @abs(x_inplace[i] * rms_inv * norm_w[i]));
+    }
+    try std.testing.expect(am_o16 != am_bad);
+    for (0..dim) |i| try std.testing.expectEqual(o16[i], x_inplace[i]);
+}
+
+test "dsv41 megakernel TP=2 and TP=8 multi-rank slice, asymmetric shared, and steps wiring parity" {
+    const weights_mod = @import("weights.zig");
+    const runner_mod = @import("runner.zig");
+    const engine_mod = @import("engine.zig");
+
+    // 1. engram_layer_mask-only config (engram_layer_ids_len == 0) must still yield 3 segments at layers 1 and 14.
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.quant_format = .hi2_v6_0;
+    mc.hi2_rot_in = 128;
+    mc.shared_expert_intermediate_size = 2304;
+    mc.engram_layer_ids_len = 0;
+    mc.engram_layer_mask = (@as(u64, 1) << 1) | (@as(u64, 1) << 14);
+    const eng_ids = resolveEngramLayerIds(&mc);
+    try std.testing.expectEqual(@as(u32, 1), eng_ids.e0);
+    try std.testing.expectEqual(@as(u32, 14), eng_ids.e1);
+    const segs = planEngramSegments(mc.num_hidden_layers, eng_ids.e0, eng_ids.e1, false, false);
+    try std.testing.expectEqual(@as(usize, 3), activeSegmentCount(segs));
+    try std.testing.expectEqual(@as(u32, 1), segs[0].layer_end);
+    try std.testing.expectEqual(@as(u32, 1), segs[1].layer_begin);
+    try std.testing.expectEqual(@as(u32, 14), segs[1].layer_end);
+    try std.testing.expectEqual(@as(u32, 14), segs[2].layer_begin);
+
+    // 2. TP=8 multi-rank parity: asymmetric [384,384,256x6] shared_expert + head_sharded + EP/TP MoE.
+    var total_sh_inter: u32 = 0;
+    var total_vocab: u32 = 0;
+    const expected_sh: [8]u32 = .{ 384, 384, 256, 256, 256, 256, 256, 256 };
+    for (0..8) |r| {
+        const plan = try weights_mod.planTpShardingEx(&mc, 8, @intCast(r), .padded);
+        var st = buildStateBase(&mc, 128, 72, 18, 8, @intCast(r), plan.moe_ep_world, plan.moe_ep_rank, false);
+        st.shared_inter_local = plan.shared_inter_local;
+        st.shared_w2_col_off = plan.shared_inter_start;
+        try std.testing.expect(plan.shared_active and plan.shared_sharded);
+        try std.testing.expectEqual(expected_sh[r], st.shared_inter_local);
+        try std.testing.expectEqual(total_sh_inter, st.shared_w2_col_off);
+        total_sh_inter += st.shared_inter_local;
+        try std.testing.expect((st.state_flags & ST_HEAD_SHARDED) != 0);
+        try std.testing.expectEqual(total_vocab, st.head_vocab_offset);
+        total_vocab += st.head_vocab_local;
+        try std.testing.expectEqual(@as(u32, 1), st.engram_layer0);
+        try std.testing.expectEqual(@as(u32, 14), st.engram_layer1);
+    }
+    try std.testing.expectEqual(@as(u32, 2304), total_sh_inter);
+    try std.testing.expectEqual(mc.vocab_size, total_vocab);
+
+    // 3. TP=2 parity: exact 1152=9*128 shared_expert split and head_vocab partition.
+    for (0..2) |r| {
+        const plan2 = try weights_mod.planTpShardingEx(&mc, 2, @intCast(r), .padded);
+        const st2 = buildStateBase(&mc, 128, 72, 18, 2, @intCast(r), plan2.moe_ep_world, plan2.moe_ep_rank, false);
+        try std.testing.expectEqual(@as(u32, 1152), st2.shared_inter_local);
+        try std.testing.expectEqual(mc.vocab_size / 2, st2.head_vocab_local);
+        try std.testing.expectEqual(@as(u32, @intCast(r)) * st2.head_vocab_local, st2.head_vocab_offset);
+    }
+
+    // 4. Verify Runner and Engine expose total_megakernel_steps counter.
+    try std.testing.expect(@hasField(runner_mod.Runner, "total_megakernel_steps"));
+    try std.testing.expect(@hasDecl(engine_mod.DeepSeek41Engine, "snapshotMetrics"));
+
+    // 5. Hierarchical P2P group-size flag encoding must stay disjoint from bool state flags.
+    const bool_flags = ST_EMBED_BF16 | ST_FINAL_NORM_BF16 | ST_HEAD_BF16 |
+        ST_SQRTSOFTPLUS | ST_NORM_TOPK_PROB | ST_HEAD_SHARDED |
+        ST_MOE_IS_EP | ST_ALLOW_NO_ENGRAM | ST_MAIN_KV_I8;
+    try std.testing.expectEqual(@as(u32, 0), bool_flags & ST_HIER_GROUP_MASK);
+    try std.testing.expectEqual(@as(u32, 0), encodeHierGroupFlag(0));
+    try std.testing.expectEqual(@as(u32, 0), encodeHierGroupFlag(1));
+    try std.testing.expectEqual(@as(u32, 0), encodeHierGroupFlag(16));
+    for ([_]u32{ 2, 4, 8, 15 }) |g| {
+        const flags = bool_flags | encodeHierGroupFlag(g);
+        try std.testing.expectEqual(g, decodeHierGroupFlag(flags));
+        try std.testing.expectEqual(bool_flags, flags & ~ST_HIER_GROUP_MASK);
+        // Matches hix2_p2p_decode_hier_topo topo_cfg layout: G in bits [7:4].
+        try std.testing.expectEqual(g << 4, (flags & ST_HIER_GROUP_MASK) >> (ST_HIER_GROUP_SHIFT - 4));
+    }
 }

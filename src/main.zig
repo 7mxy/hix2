@@ -1095,6 +1095,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_bench_deepseek41_kernels) {
         try deepseek41_test.runBenchDeepSeek41Kernels(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
     }
+    if (cli.run_bench_deepseek41_mega) {
+        try deepseek41_test.runBenchDeepSeek41Mega(allocator, io, device, topo, gpu_list, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
+    }
     if (cli.run_test_iq4) {
         try iq4_test.runTestIq4(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
     }

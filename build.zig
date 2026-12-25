@@ -453,6 +453,11 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_solospec_carry_part_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_solospec_carry_final_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_solospec_carry_tp_merge_f32", .max_vgprs = "48", .require_insns = &.{ if (is_rdna3) "buffer_gl0_inv" else "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_solospec_router_shared_topk_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_solospec_litetree_cand_part_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_solospec_litetree_cand_final_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_solospec_litetree_proj_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_solospec_litetree_score_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/kir_spec_ops.hip", "kir_spec_ops", isa_audit_step, &.{
@@ -1350,6 +1355,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_qsa_attn_reduce_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_spotlight_lse_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_qwen4_spotlight_accum_f16", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_qwen4_qsa_attn_tree_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/qwen4/qwen4_qsa_ws.hip", "qwen4_qsa_ws", isa_audit_step, &.{

@@ -700,6 +700,8 @@ pub const CommonServeOpts = struct {
     dflash2_model_spec: ?[]const u8 = null,
     solospec_adapter_spec: ?[]const u8 = null,
     solospec_lossy_topk: u32 = 0,
+    solospec_litetree: spec.LiteTreeMode = .auto,
+    solospec_block: spec.SoloSpecBlockMode = .auto,
     serve_host: []const u8,
     serve_port: u16,
     run_test_server: bool,
@@ -1169,6 +1171,8 @@ pub fn resolveQwen4TestKvMode(
     df2_spec_path: ?[]const u8,
     want_solospec: bool,
     solospec_adapter_spec: ?[]const u8,
+    solospec_litetree: spec.LiteTreeMode,
+    solospec_block: spec.SoloSpecBlockMode,
 ) !kv_conv_pager.KvCacheMode {
     const pack_info = try qwen4_runner.weights.readPackVramInfo(allocator, pack_path, tp_world);
     var df2_extra = qwen4_runner.Qwen4VramEstimate{
@@ -1180,7 +1184,7 @@ pub fn resolveQwen4TestKvMode(
         try qwen4_runner.weights.addDFlash2VramEstimate(allocator, &df2_extra, pack_path, max_seq, target_chunk, tp_world, df2_spec_path);
     }
     if (want_solospec) {
-        try qwen4_runner.weights.addSoloSpecVramEstimate(allocator, io, &df2_extra, &pack_info.mc, tp_world, solospec_adapter_spec);
+        try qwen4_runner.weights.addSoloSpecVramEstimate(allocator, io, &df2_extra, &pack_info.mc, tp_world, solospec_adapter_spec, solospec_litetree, solospec_block);
     }
     const min_est = try qwen4_runner.weights.estimateServingVramFromConfig(
         &pack_info.mc,
@@ -1300,7 +1304,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &df2_extra, pfp, 4096, q4_target_chunk, c.tp_world, df2_spec_path);
     }
     if (want_q4_solospec) {
-        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &df2_extra, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &df2_extra, &pack_info.mc, c.tp_world, c.solospec_adapter_spec, c.solospec_litetree, c.solospec_block);
     }
     const q4_steer_vram: u64 = if (c.steer_file) |sf|
         try glp_runtime.probeFileDeviceVramBytes(
@@ -1443,9 +1447,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &q4_est_off, pfp, q4_max_seq, q4_probe_chunk, c.tp_world, df2_spec_path);
     }
     if (want_q4_solospec) {
-        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_full, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
-        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_512, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
-        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_off, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_full, &pack_info.mc, c.tp_world, c.solospec_adapter_spec, c.solospec_litetree, c.solospec_block);
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_512, &pack_info.mc, c.tp_world, c.solospec_adapter_spec, c.solospec_litetree, c.solospec_block);
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_off, &pack_info.mc, c.tp_world, c.solospec_adapter_spec, c.solospec_litetree, c.solospec_block);
     }
     if (q4_steer_vram > 0) {
         q4_est_full.scratch_bytes +|= q4_steer_vram;
@@ -1905,6 +1909,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .solospec_adapter_path = c.solospec_adapter_spec,
         .solospec_mask_token_id = solospec_mask_tok,
         .solospec_lossy_topk = c.solospec_lossy_topk,
+        .solospec_litetree = c.solospec_litetree,
+        .solospec_block_mode = c.solospec_block,
         .steer_file = c.steer_file,
         .steer_alpha = c.steer_alpha,
         .steer_layers = c.steer_layers,

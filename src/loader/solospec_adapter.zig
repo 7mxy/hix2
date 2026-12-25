@@ -15,10 +15,192 @@ pub const MAX_SNAP_BANKS: usize = 8;
 pub const DEFAULT_CARRY_TOPK: u32 = 8;
 pub const CARRY_PARTS: usize = 64;
 pub const CARRY_TOPK: usize = 8;
+pub const MAX_SHARED_ROUTER_EXPERTS: usize = 512;
+pub const MAX_SOLOSPEC_MOE_TOPK: u32 = 16;
+
+pub const DEFAULT_MOE_SHARED_ROW_VOTES = [32]f32{
+    10.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.5,
+    2.0,  1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    1.0,  1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5,
+    0.5,  0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
+};
+
+pub const SoloSpecMode = enum(u8) {
+    two_pass = 0,
+    onepass = 1,
+
+    pub fn fromStr(s: []const u8) ?SoloSpecMode {
+        if (std.ascii.eqlIgnoreCase(s, "two-pass") or std.ascii.eqlIgnoreCase(s, "two_pass") or std.ascii.eqlIgnoreCase(s, "twopass")) return .two_pass;
+        if (std.ascii.eqlIgnoreCase(s, "onepass") or std.ascii.eqlIgnoreCase(s, "one-pass") or std.ascii.eqlIgnoreCase(s, "one_pass")) return .onepass;
+        return null;
+    }
+};
+
+pub const MoeRoutingMode = enum(u8) {
+    per_token = 0,
+    shared = 1,
+
+    pub fn fromStr(s: []const u8) ?MoeRoutingMode {
+        if (std.ascii.eqlIgnoreCase(s, "shared")) return .shared;
+        if (std.ascii.eqlIgnoreCase(s, "per_token") or std.ascii.eqlIgnoreCase(s, "per-token") or std.ascii.eqlIgnoreCase(s, "token")) return .per_token;
+        return null;
+    }
+};
+
+pub const PleDraftInputMode = enum(u8) {
+    mask = 0,
+    top1_carry_or_mask = 1,
+
+    pub fn fromStr(s: []const u8) ?PleDraftInputMode {
+        if (std.ascii.eqlIgnoreCase(s, "top1_carry_or_mask")) return .top1_carry_or_mask;
+        if (std.ascii.eqlIgnoreCase(s, "mask")) return .mask;
+        return null;
+    }
+};
+
+pub const QsaDraftAttentionMode = enum(u8) {
+    bidirectional_block = 0,
+    causal = 1,
+
+    pub fn fromStr(s: []const u8) ?QsaDraftAttentionMode {
+        if (std.ascii.eqlIgnoreCase(s, "bidirectional_block") or std.ascii.eqlIgnoreCase(s, "bidirectional")) return .bidirectional_block;
+        if (std.ascii.eqlIgnoreCase(s, "causal")) return .causal;
+        return null;
+    }
+};
+
+/// Returns true when SoloSpec drafting should enable bidirectional intra-block QSA attention.
+pub fn isQsaBidirDraftActive(draft_active: bool, mode: QsaDraftAttentionMode) bool {
+    return draft_active and mode == .bidirectional_block;
+}
+
+pub fn defaultMoeSharedRowWeights(block_w: usize) [MAX_SOLOSPEC_BLOCK]f32 {
+    var out: [MAX_SOLOSPEC_BLOCK]f32 = @splat(0.0);
+    const lim = @min(block_w, @as(usize, MAX_SOLOSPEC_BLOCK));
+    for (1..lim) |t| {
+        const vi = @min(t - 1, DEFAULT_MOE_SHARED_ROW_VOTES.len - 1);
+        out[t] = DEFAULT_MOE_SHARED_ROW_VOTES[vi];
+    }
+    return out;
+}
+
+/// Exact host reference of `modeling_solospec.py::_shared_forward` for block-shared MoE draft routing.
+pub fn poolSharedMoeDraftRoutingHost(
+    allocator: std.mem.Allocator,
+    logits: []const f32, // [m_tokens, n_experts]
+    m_tokens: usize,
+    n_experts: usize,
+    top_k: usize,
+    row_weights: ?[]const f32,
+    norm_topk_prob: bool,
+    out_ids: []u32, // [m_tokens, top_k]
+    out_wts: []f32, // [m_tokens, top_k]
+) !void {
+    if (m_tokens == 0 or n_experts == 0 or top_k == 0 or top_k > n_experts) return error.InvalidShape;
+    if (logits.len < m_tokens * n_experts or out_ids.len < m_tokens * top_k or out_wts.len < m_tokens * top_k) return error.InvalidShape;
+
+    const probs = try allocator.alloc(f32, m_tokens * n_experts);
+    defer allocator.free(probs);
+    const pooled = try allocator.alloc(f32, n_experts);
+    defer allocator.free(pooled);
+    @memset(pooled, 0.0);
+
+    const def_votes = defaultMoeSharedRowWeights(m_tokens);
+    for (0..m_tokens) |t| {
+        const row = logits[t * n_experts ..][0..n_experts];
+        const prow = probs[t * n_experts ..][0..n_experts];
+        var mx: f32 = -std.math.inf(f32);
+        for (row) |v| {
+            if (v > mx) mx = v;
+        }
+        var sum_e: f64 = 0.0;
+        for (row, 0..) |v, ei| {
+            const e: f32 = @exp(v - mx);
+            prow[ei] = e;
+            sum_e += e;
+        }
+        const inv: f32 = if (sum_e > 0.0) @floatCast(1.0 / sum_e) else 0.0;
+        const vote: f32 = if (row_weights) |rw| (if (t < rw.len) rw[t] else 0.0) else def_votes[t];
+        for (0..n_experts) |ei| {
+            const p = prow[ei] * inv;
+            prow[ei] = p;
+            pooled[ei] += p * vote;
+        }
+    }
+
+    const picked = try allocator.alloc(u32, top_k);
+    defer allocator.free(picked);
+    const used = try allocator.alloc(bool, n_experts);
+    defer allocator.free(used);
+    @memset(used, false);
+    for (0..top_k) |ki| {
+        var best_v: f32 = -std.math.inf(f32);
+        var best_i: u32 = 0;
+        var found = false;
+        for (0..n_experts) |ei| {
+            if (used[ei]) continue;
+            const pv = pooled[ei];
+            if (!found or pv > best_v) {
+                best_v = pv;
+                best_i = @intCast(ei);
+                found = true;
+            }
+        }
+        used[best_i] = true;
+        picked[ki] = best_i;
+    }
+
+    for (0..m_tokens) |t| {
+        const prow = probs[t * n_experts ..][0..n_experts];
+        var wsum: f32 = 0.0;
+        for (0..top_k) |ki| {
+            const eid = picked[ki];
+            out_ids[t * top_k + ki] = eid;
+            const wt = prow[eid];
+            out_wts[t * top_k + ki] = wt;
+            wsum += wt;
+        }
+        if (norm_topk_prob) {
+            const inv_w = 1.0 / @max(wsum, @as(f32, 1e-9));
+            for (0..top_k) |ki| out_wts[t * top_k + ki] *= inv_w;
+        }
+    }
+}
+
+/// Fill PLE draft input token IDs for positions 1..block_w-1 (`dummy_draft_pad[0..k_draft]`):
+/// `.top1_carry_or_mask` copies `carry_top1` where carried slots exist and falls back to `mask_token_id`.
+pub fn fillPleDraftPad(
+    ple_mode: PleDraftInputMode,
+    mask_token_id: u32,
+    k_draft: usize,
+    has_carry: bool,
+    carry_len: usize,
+    carry_ids: *const [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32,
+    out_pad: []u32,
+) void {
+    std.debug.assert(out_pad.len >= k_draft);
+    @memset(out_pad[0..k_draft], mask_token_id);
+    if (ple_mode == .top1_carry_or_mask and has_carry) {
+        const eff = @min(carry_len, k_draft);
+        for (0..eff) |ci| {
+            out_pad[ci] = carry_ids[ci * CARRY_TOPK];
+        }
+    }
+}
 
 /// Resolve effective draft MoE active top-k (0 or >= full_topk keeps exact full routing).
 pub fn effectiveDraftMoeTopk(full_topk: u32, lossy_topk: u32) u32 {
     if (lossy_topk > 0 and lossy_topk < full_topk) return lossy_topk;
+    return full_topk;
+}
+
+/// Resolve effective draft MoE active top-k, honoring an explicit CLI lossy override first,
+/// then an adapter-configured `moe_top_k`, and otherwise the exact base-model `full_topk`.
+pub fn effectiveDraftMoeTopkWithAdapter(full_topk: u32, lossy_topk: u32, adapter_moe_topk: ?u32) u32 {
+    if (lossy_topk > 0 and lossy_topk < full_topk) return lossy_topk;
+    if (adapter_moe_topk) |ak| {
+        if (ak > 0 and ak < full_topk) return ak;
+    }
     return full_topk;
 }
 
@@ -233,12 +415,51 @@ pub const AdapterConfig = struct {
     lora_alpha: f32,
     scaling: f32,
     use_dora: bool = false,
+    mode: SoloSpecMode = .two_pass,
     block_size: u32 = DEFAULT_SOLOSPEC_BLOCK,
     mask_token_id: ?u32 = null,
     carry_topk: u32 = DEFAULT_CARRY_TOPK,
     lora_off_at_seed: bool = false,
+    moe_routing: MoeRoutingMode = .per_token,
+    moe_top_k: ?u32 = null,
+    moe_shared_row_weights: [MAX_SOLOSPEC_BLOCK]f32 = @splat(0.0),
+    moe_shared_row_weights_len: usize = 0,
+    ple_draft_input_mode: PleDraftInputMode = .mask,
+    qsa_draft_attention: QsaDraftAttentionMode = .bidirectional_block,
     has_litetree: bool = false,
+    litetree_enabled: bool = false,
+    litetree_num_drafts: u32 = 0,
+    litetree_num_candidates: u32 = 0,
+    recommended_tree_nodes: u32 = 0,
+    batched_tree_verification: bool = false,
+    litetree_depth15_path_buf: [128]u8 = @splat(0),
+    litetree_depth15_path_len: usize = 0,
+    litetree_depth31_path_buf: [128]u8 = @splat(0),
+    litetree_depth31_path_len: usize = 0,
     litetree: LiteTreeConfig = .{},
+
+    pub fn litetreeDepth15Path(self: *const AdapterConfig) []const u8 {
+        if (self.litetree_depth15_path_len == 0) return "litetree";
+        return self.litetree_depth15_path_buf[0..self.litetree_depth15_path_len];
+    }
+
+    pub fn litetreeDepth31Path(self: *const AdapterConfig) []const u8 {
+        if (self.litetree_depth31_path_len == 0) return "litetree_depth31/litetree";
+        return self.litetree_depth31_path_buf[0..self.litetree_depth31_path_len];
+    }
+
+    pub fn effectiveRowWeights(self: *const AdapterConfig, block_w: usize) [MAX_SOLOSPEC_BLOCK]f32 {
+        var out = defaultMoeSharedRowWeights(block_w);
+        if (self.moe_shared_row_weights_len > 0) {
+            const lim = @min(block_w, @min(self.moe_shared_row_weights_len, @as(usize, MAX_SOLOSPEC_BLOCK)));
+            for (0..lim) |t| out[t] = self.moe_shared_row_weights[t];
+            if (lim < block_w and self.moe_shared_row_weights_len > 0) {
+                const tail_w = self.moe_shared_row_weights[self.moe_shared_row_weights_len - 1];
+                for (lim..@min(block_w, @as(usize, MAX_SOLOSPEC_BLOCK))) |t| out[t] = tail_w;
+            }
+        }
+        return out;
+    }
 };
 
 pub const LoraPairMeta = struct {
@@ -395,13 +616,19 @@ pub fn parseAdapterConfigJson(allocator: std.mem.Allocator, bytes: []const u8) !
     if (obj.get("mask_token_id")) |mt| {
         if (jsonU32(mt)) |mid| cfg.mask_token_id = mid;
     }
-    if (obj.get("carry_topk")) |ck| {
+    if (obj.get("carry_top_k") orelse obj.get("carry_topk")) |ck| {
         if (jsonU32(ck)) |c| cfg.carry_topk = @max(@as(u32, 1), @min(c, DEFAULT_CARRY_TOPK));
     }
     if (obj.get("lora_off_at_seed")) |ls| {
         if (ls == .bool) cfg.lora_off_at_seed = ls.bool;
     }
     return cfg;
+}
+
+fn copyFixedPath(dst: *[128]u8, out_len: *usize, src: []const u8) !void {
+    if (src.len > dst.len) return error.LiteTreePathTooLong;
+    @memcpy(dst[0..src.len], src);
+    out_len.* = src.len;
 }
 
 pub fn applySoloSpecConfigJson(allocator: std.mem.Allocator, cfg: *AdapterConfig, bytes: []const u8) !void {
@@ -411,6 +638,11 @@ pub fn applySoloSpecConfigJson(allocator: std.mem.Allocator, cfg: *AdapterConfig
         .object => |o| o,
         else => return error.InvalidSoloSpecConfig,
     };
+    if (obj.get("mode")) |mv| {
+        if (mv == .string) {
+            if (SoloSpecMode.fromStr(mv.string)) |m| cfg.mode = m;
+        }
+    }
     if (obj.get("block_size") orelse obj.get("draft_block_size") orelse obj.get("width")) |bs| {
         if (jsonU32(bs)) |b| {
             cfg.block_size = @max(@as(u32, 2), @min(b, MAX_SOLOSPEC_BLOCK));
@@ -419,11 +651,69 @@ pub fn applySoloSpecConfigJson(allocator: std.mem.Allocator, cfg: *AdapterConfig
     if (obj.get("mask_token_id")) |mt| {
         if (jsonU32(mt)) |mid| cfg.mask_token_id = mid;
     }
-    if (obj.get("carry_topk")) |ck| {
+    if (obj.get("carry_top_k") orelse obj.get("carry_topk")) |ck| {
         if (jsonU32(ck)) |c| cfg.carry_topk = @max(@as(u32, 1), @min(c, DEFAULT_CARRY_TOPK));
     }
     if (obj.get("lora_off_at_seed")) |ls| {
         if (ls == .bool) cfg.lora_off_at_seed = ls.bool;
+    }
+    if (obj.get("moe_routing")) |mr| {
+        if (mr == .string) {
+            if (MoeRoutingMode.fromStr(mr.string)) |m| cfg.moe_routing = m;
+        }
+    }
+    if (obj.get("moe_top_k")) |mtk| {
+        const k = jsonU32(mtk) orelse return error.InvalidSoloSpecMoeTopK;
+        if (k == 0 or k > MAX_SOLOSPEC_MOE_TOPK) return error.InvalidSoloSpecMoeTopK;
+        cfg.moe_top_k = k;
+    }
+    if (obj.get("moe_shared_row_weights")) |rwv| {
+        if (rwv == .array) {
+            const n = @min(rwv.array.items.len, @as(usize, MAX_SOLOSPEC_BLOCK));
+            var valid_n: usize = 0;
+            for (0..n) |i| {
+                if (jsonFloat(rwv.array.items[i])) |fv| {
+                    cfg.moe_shared_row_weights[valid_n] = @floatCast(fv);
+                    valid_n += 1;
+                }
+            }
+            cfg.moe_shared_row_weights_len = valid_n;
+        }
+    }
+    if (obj.get("ple_draft_input_mode")) |pm| {
+        if (pm == .string) {
+            if (PleDraftInputMode.fromStr(pm.string)) |m| cfg.ple_draft_input_mode = m;
+        }
+    }
+    if (obj.get("qsa_draft_attention")) |qa| {
+        if (qa == .string) {
+            if (QsaDraftAttentionMode.fromStr(qa.string)) |m| cfg.qsa_draft_attention = m;
+        }
+    }
+    if (obj.get("litetree_enabled")) |le| {
+        if (le == .bool) cfg.litetree_enabled = le.bool;
+    }
+    if (obj.get("litetree_num_drafts")) |ld| {
+        if (jsonU32(ld)) |v| cfg.litetree_num_drafts = v;
+    }
+    if (obj.get("litetree_num_candidates")) |lc| {
+        if (jsonU32(lc)) |v| cfg.litetree_num_candidates = v;
+    }
+    if (obj.get("recommended_tree_nodes")) |rn| {
+        if (jsonU32(rn)) |v| cfg.recommended_tree_nodes = @min(v, MAX_SOLOSPEC_BLOCK);
+    }
+    if (obj.get("batched_tree_verification")) |bt| {
+        if (bt == .bool) cfg.batched_tree_verification = bt.bool;
+    }
+    if (obj.get("litetree_depth15_path")) |p15| {
+        if (p15 == .string and p15.string.len > 0) {
+            try copyFixedPath(&cfg.litetree_depth15_path_buf, &cfg.litetree_depth15_path_len, p15.string);
+        }
+    }
+    if (obj.get("litetree_depth31_path")) |p31| {
+        if (p31 == .string and p31.string.len > 0) {
+            try copyFixedPath(&cfg.litetree_depth31_path_buf, &cfg.litetree_depth31_path_len, p31.string);
+        }
     }
 }
 
@@ -758,6 +1048,31 @@ fn readSafetensorsHeaderPairs(
     }
 }
 
+pub fn loadLiteTreeConfigForBlock(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    adapter_dir: []const u8,
+    cfg: *const AdapterConfig,
+    block_size: u32,
+) !?LiteTreeConfig {
+    const dir = std.mem.trimEnd(u8, adapter_dir, "/");
+    const rel_order = if (block_size > 16)
+        [_][]const u8{ cfg.litetreeDepth31Path(), cfg.litetreeDepth15Path() }
+    else
+        [_][]const u8{ cfg.litetreeDepth15Path(), cfg.litetreeDepth31Path() };
+    for (rel_order) |raw_rel| {
+        const rel = std.mem.trim(u8, raw_rel, "/");
+        if (rel.len == 0) continue;
+        const lt_cfg_path = try std.fmt.allocPrint(allocator, "{s}/{s}/config.json", .{ dir, rel });
+        defer allocator.free(lt_cfg_path);
+        if (try readOptionalFile(allocator, io, lt_cfg_path, 4 * 1024 * 1024)) |lt_bytes| {
+            defer allocator.free(lt_bytes);
+            return try parseLiteTreeConfigJson(allocator, lt_bytes);
+        }
+    }
+    return null;
+}
+
 fn loadAdapterConfigs(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -776,14 +1091,38 @@ fn loadAdapterConfigs(
         try applySoloSpecConfigJson(allocator, &cfg, sc_bytes);
     }
 
-    const lt_cfg_path = try std.fmt.allocPrint(allocator, "{s}/litetree/config.json", .{dir});
-    defer allocator.free(lt_cfg_path);
-    if (try readOptionalFile(allocator, io, lt_cfg_path, 4 * 1024 * 1024)) |lt_bytes| {
-        defer allocator.free(lt_bytes);
-        cfg.litetree = try parseLiteTreeConfigJson(allocator, lt_bytes);
+    if (try loadLiteTreeConfigForBlock(allocator, io, dir, &cfg, cfg.block_size)) |lt_cfg| {
+        cfg.litetree = lt_cfg;
         cfg.has_litetree = true;
     }
     return cfg;
+}
+
+/// Estimate per-rank VRAM needed for LiteTree head weights + scoring scratch.
+pub fn computeSoloSpecLiteTreeVramBytes(lt: LiteTreeConfig, max_block: usize) usize {
+    if (lt.d_embed == 0 or lt.r == 0 or lt.topk == 0 or lt.d_h == 0 or lt.hid == 0 or lt.m_h == 0 or lt.depth == 0) return 0;
+    const de: usize = lt.d_embed;
+    const dh: usize = lt.d_h;
+    const r: usize = lt.r;
+    const mh: usize = lt.m_h;
+    const hid: usize = lt.hid;
+    const depth: usize = @max(@as(usize, 1), @min(max_block -| 1, @as(usize, lt.depth)));
+    const k: usize = lt.topk;
+    const mlp_in: usize = 2 + 2 * mh;
+    const weights_floats = r * de * 2 + de + mh * dh + @as(usize, lt.depth) * mh + hid * mlp_in + hid * 2 + 3;
+    const weights_bytes = weights_floats * 4 + 4096;
+    const scratch_bytes =
+        depth * CARRY_PARTS * k * 8 + // cand part vals + ids
+        depth * CARRY_PARTS * 8 + // cand part ml
+        depth * k * 8 + // cand ids + lp
+        (depth * k + 1) * r * 4 + // u
+        depth * k * r * 4 + // v
+        depth * k * 4 + // unary
+        depth * mh * 4 + // h_feat
+        depth * (k + 1) * k * 4 + // out_scores
+        MAX_SOLOSPEC_BLOCK * 8 + // tree_mask[32] u64
+        16 * 1024;
+    return weights_bytes + scratch_bytes;
 }
 
 /// Read SoloSpec adapter config and LoRA tensor shapes from safetensors JSON headers only (zero weight payload I/O).
@@ -1481,4 +1820,116 @@ test "SoloSpec clampBlockSize, StrideBankSchedule, lossy MoE union, and TP=4 car
         for (0..tk) |k| wsum += cwts[t * CARRY_TOPK + k];
         try std.testing.expectApproxEqAbs(@as(f32, 1.0), wsum, 1e-5);
     }
+}
+
+test "SharkQuant solospec_config.json parsing, PLE top1 carry pad, and shared MoE routing" {
+    const alloc = std.testing.allocator;
+    var cfg = try parseAdapterConfigJson(alloc,
+        \\{"peft_type":"LORA","r":128,"lora_alpha":256,"use_dora":false}
+    );
+    try applySoloSpecConfigJson(alloc, &cfg,
+        \\{
+        \\  "base_model": "ukisai/Swift-Qwen4-35B-A3B",
+        \\  "model_type": "qwen4_moe",
+        \\  "mask_token_id": 248063,
+        \\  "carry_top_k": 8,
+        \\  "block_size": 16,
+        \\  "moe_routing": "shared",
+        \\  "moe_top_k": 8,
+        \\  "moe_shared_row_weights": [0, 10, 8, 7, 6, 5, 4, 3, 2.5, 2, 1.5, 1, 1, 1, 1, 1],
+        \\  "ple_draft_input_mode": "top1_carry_or_mask",
+        \\  "qsa_draft_attention": "bidirectional_block",
+        \\  "litetree_enabled": true,
+        \\  "litetree_num_drafts": 7,
+        \\  "litetree_num_candidates": 20,
+        \\  "batched_tree_verification": true,
+        \\  "recommended_tree_nodes": 12,
+        \\  "litetree_depth15_path": "litetree",
+        \\  "litetree_depth31_path": "litetree_depth31/litetree",
+        \\  "mode": "two-pass"
+        \\}
+    );
+    try std.testing.expectEqual(@as(?u32, 248063), cfg.mask_token_id);
+    try std.testing.expectEqual(@as(u32, 8), cfg.carry_topk);
+    try std.testing.expectEqual(@as(u32, 16), cfg.block_size);
+    try std.testing.expectEqual(SoloSpecMode.two_pass, cfg.mode);
+    try std.testing.expectEqual(MoeRoutingMode.shared, cfg.moe_routing);
+    try std.testing.expectEqual(@as(?u32, 8), cfg.moe_top_k);
+    try std.testing.expectEqual(@as(usize, 16), cfg.moe_shared_row_weights_len);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), cfg.moe_shared_row_weights[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), cfg.moe_shared_row_weights[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), cfg.moe_shared_row_weights[8], 1e-6);
+    try std.testing.expectEqual(PleDraftInputMode.top1_carry_or_mask, cfg.ple_draft_input_mode);
+    try std.testing.expectEqual(QsaDraftAttentionMode.bidirectional_block, cfg.qsa_draft_attention);
+    try std.testing.expect(cfg.litetree_enabled);
+    try std.testing.expectEqual(@as(u32, 7), cfg.litetree_num_drafts);
+    try std.testing.expectEqual(@as(u32, 20), cfg.litetree_num_candidates);
+    try std.testing.expectEqual(@as(u32, 12), cfg.recommended_tree_nodes);
+    try std.testing.expect(cfg.batched_tree_verification);
+    try std.testing.expectEqualStrings("litetree", cfg.litetreeDepth15Path());
+    try std.testing.expectEqualStrings("litetree_depth31/litetree", cfg.litetreeDepth31Path());
+
+    // PLE draft input fill: top1_carry_or_mask uses carry_top1 where valid, else mask_token_id.
+    var cids: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32 = @splat(0);
+    cids[0 * CARRY_TOPK] = 777;
+    cids[1 * CARRY_TOPK] = 888;
+    var pad: [4]u32 = undefined;
+    fillPleDraftPad(.top1_carry_or_mask, 248063, 4, true, 2, &cids, &pad);
+    try std.testing.expectEqualSlices(u32, &.{ 777, 888, 248063, 248063 }, &pad);
+    fillPleDraftPad(.mask, 248063, 4, true, 2, &cids, &pad);
+    try std.testing.expectEqualSlices(u32, &.{ 248063, 248063, 248063, 248063 }, &pad);
+
+    // Block-shared MoE routing ignores row 0 (weight 0), pools rows 1..2, broadcasts identical IDs, renormalizes.
+    const rlogits = [_]f32{
+        20.0, 0.0, 0.0, 0.0, // row 0: weight 0 -> expert 0 must NOT win!
+        0.0, 10.0, 9.0, 0.0, // row 1: weight 10 -> experts 1, 2 dominate
+        0.0, 8.0, 10.0, 0.0, // row 2: weight 8  -> experts 2, 1 dominate
+    };
+    var out_ids: [3 * 2]u32 = undefined;
+    var out_wts: [3 * 2]f32 = undefined;
+    const rw = [_]f32{ 0.0, 10.0, 8.0 };
+    try poolSharedMoeDraftRoutingHost(alloc, &rlogits, 3, 4, 2, &rw, true, &out_ids, &out_wts);
+    // Pooled: row 1 (w=10) ~ [0, 7.31, 2.69, 0] + row 2 (w=8) ~ [0, 0.95, 7.05, 0] => [0, 8.26, 9.74, 0]
+    try std.testing.expectEqual(@as(u32, 2), out_ids[0]);
+    try std.testing.expectEqual(@as(u32, 1), out_ids[1]);
+    try std.testing.expectEqualSlices(u32, out_ids[0..2], out_ids[2..4]);
+    try std.testing.expectEqualSlices(u32, out_ids[0..2], out_ids[4..6]);
+    for (0..3) |t| {
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), out_wts[t * 2] + out_wts[t * 2 + 1], 1e-5);
+    }
+
+    // LiteTree VRAM estimate sanity.
+    const lt_vram = computeSoloSpecLiteTreeVramBytes(.{
+        .d_embed = 2048,
+        .depth = 15,
+        .topk = 20,
+        .r = 256,
+        .d_h = 2048,
+        .hid = 256,
+        .m_h = 32,
+    }, 16);
+    try std.testing.expect(lt_vram > 4 * 1024 * 1024 and lt_vram < 32 * 1024 * 1024);
+
+    // Oversized LiteTree paths (>128 B) must be rejected rather than truncated.
+    var long_path_buf: [129]u8 = @splat('a');
+    const long_p15 = try std.fmt.allocPrint(alloc, "{{\"litetree_depth15_path\":\"{s}\"}}", .{&long_path_buf});
+    defer alloc.free(long_p15);
+    const long_p31 = try std.fmt.allocPrint(alloc, "{{\"litetree_depth31_path\":\"{s}\"}}", .{&long_path_buf});
+    defer alloc.free(long_p31);
+    try std.testing.expectError(error.LiteTreePathTooLong, applySoloSpecConfigJson(alloc, &cfg, long_p15));
+    try std.testing.expectError(error.LiteTreePathTooLong, applySoloSpecConfigJson(alloc, &cfg, long_p31));
+
+    // Adapter moe_top_k validation and precedence against CLI lossy override.
+    try std.testing.expectError(error.InvalidSoloSpecMoeTopK, applySoloSpecConfigJson(alloc, &cfg, "{\"moe_top_k\":0}"));
+    try std.testing.expectError(error.InvalidSoloSpecMoeTopK, applySoloSpecConfigJson(alloc, &cfg, "{\"moe_top_k\":17}"));
+    try std.testing.expectEqual(@as(u32, 4), effectiveDraftMoeTopkWithAdapter(8, 0, 4));
+    try std.testing.expectEqual(@as(u32, 3), effectiveDraftMoeTopkWithAdapter(8, 3, 4));
+    try std.testing.expectEqual(@as(u32, 8), effectiveDraftMoeTopkWithAdapter(8, 0, 12));
+    try std.testing.expectEqual(@as(u32, 8), effectiveDraftMoeTopkWithAdapter(8, 0, null));
+
+    // QSA draft attention mode gating: causal adapters must NOT enable bidir flags.
+    try std.testing.expect(isQsaBidirDraftActive(true, .bidirectional_block));
+    try std.testing.expect(!isQsaBidirDraftActive(true, .causal));
+    try std.testing.expect(!isQsaBidirDraftActive(false, .bidirectional_block));
+    try std.testing.expectEqual(QsaDraftAttentionMode.causal, QsaDraftAttentionMode.fromStr("causal").?);
 }

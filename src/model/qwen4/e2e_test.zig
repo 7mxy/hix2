@@ -1479,7 +1479,7 @@ pub fn runRealQwen4SuiteTp(
     gpu_ids: []const u32,
     out: anytype,
 ) !void {
-    return runRealQwen4SuiteTpWithSpec(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, tokenizer_path, max_seq_len, max_chunk, ple_storage, kv_mode, tp_world, topo, gpu_ids, .auto, null, null, null, out);
+    return runRealQwen4SuiteTpWithSpec(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, tokenizer_path, max_seq_len, max_chunk, ple_storage, kv_mode, tp_world, topo, gpu_ids, .auto, null, null, null, .auto, .auto, out);
 }
 
 pub fn runRealQwen4SuiteTpWithSpec(
@@ -1503,6 +1503,8 @@ pub fn runRealQwen4SuiteTpWithSpec(
     mtp_model_path: ?[]const u8,
     dflash2_model_path: ?[]const u8,
     solospec_adapter_path: ?[]const u8,
+    solospec_litetree: spec.LiteTreeMode,
+    solospec_block_mode: spec.SoloSpecBlockMode,
     out: anytype,
 ) !void {
     const want_solospec = (speculator_mode == .solospec) or (speculator_mode == .auto and solospec_adapter_path != null);
@@ -1521,6 +1523,8 @@ pub fn runRealQwen4SuiteTpWithSpec(
         .dflash2_model_path = dflash2_model_path,
         .solospec_adapter_path = solospec_adapter_path,
         .solospec_mask_token_id = solospec_mask_tok,
+        .solospec_litetree = solospec_litetree,
+        .solospec_block_mode = solospec_block_mode,
     }, tp_world, topo, gpu_ids, null);
     defer eng.deinit();
 

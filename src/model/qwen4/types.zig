@@ -195,6 +195,8 @@ pub const Qwen4EngineConfig = struct {
     solospec_adapter_path: ?[]const u8 = null,
     solospec_mask_token_id: ?u32 = null,
     solospec_lossy_topk: u32 = 0,
+    solospec_litetree: spec.LiteTreeMode = .auto,
+    solospec_block_mode: spec.SoloSpecBlockMode = .auto,
     // weightle.ss GLP (spec_version = 3) steering configuration
     steer_file: ?[]const u8 = null,
     steer_alpha: ?f32 = null,
@@ -288,6 +290,7 @@ pub const Qwen4Kernels = struct {
     qsa_attn_prefill_bm16_p1: hal.KernelDesc,
     qsa_attn_prefill_bm16_p1_split: hal.KernelDesc,
     qsa_attn_reduce: hal.KernelDesc,
+    qsa_attn_tree: ?hal.KernelDesc = null,
     qsa_tail_warmup: hal.KernelDesc,
     qsa_miss_plan: hal.KernelDesc,
     qsa_kv_resolve_meta: hal.KernelDesc,
@@ -637,6 +640,11 @@ pub const SoloSpecKernels = struct {
     carry_part: hal.KernelDesc,
     carry_final: hal.KernelDesc,
     carry_tp_merge: hal.KernelDesc,
+    router_shared_topk: hal.KernelDesc,
+    litetree_cand_part: hal.KernelDesc,
+    litetree_cand_final: hal.KernelDesc,
+    litetree_proj: hal.KernelDesc,
+    litetree_score: hal.KernelDesc,
 };
 
 pub fn loadQwen4KernelsForDev(
@@ -831,6 +839,7 @@ pub fn loadQwen4KernelsForDevEx(
         .qsa_attn_prefill_bm16_p1 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16"),
         .qsa_attn_prefill_bm16_p1_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16"),
         .qsa_attn_reduce = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_reduce_f16"),
+        .qsa_attn_tree = device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_tree_f16") catch null,
         .qsa_spotlight_lse = device.getKernel(qsa_mod, "hix2_qwen4_spotlight_lse_f16") catch null,
         .qsa_spotlight_accum = device.getKernel(qsa_mod, "hix2_qwen4_spotlight_accum_f16") catch null,
         .qsa_tail_warmup = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_tail_union_warmup"),
@@ -1041,6 +1050,11 @@ pub fn loadQwen4KernelsForDevEx(
             .carry_part = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_carry_part_f32") else zero_kern,
             .carry_final = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_carry_final_f32") else zero_kern,
             .carry_tp_merge = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_carry_tp_merge_f32") else zero_kern,
+            .router_shared_topk = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_router_shared_topk_f32") else zero_kern,
+            .litetree_cand_part = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_litetree_cand_part_f32") else zero_kern,
+            .litetree_cand_final = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_litetree_cand_final_f32") else zero_kern,
+            .litetree_proj = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_litetree_proj_f32") else zero_kern,
+            .litetree_score = if (solospec_mod) |sm| try device.getKernel(sm, "hix2_solospec_litetree_score_f32") else zero_kern,
         },
         .glp = glp_kernels,
         .ggml = ggml_kernels,

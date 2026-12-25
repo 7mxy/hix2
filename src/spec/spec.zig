@@ -2,9 +2,16 @@ const std = @import("std");
 const util = @import("util");
 
 pub const suffix_recycle = @import("suffix_recycle.zig");
+pub const litetree = @import("litetree.zig");
 pub const SuffixSpecMode = suffix_recycle.SuffixSpecMode;
+pub const LiteTreeMode = litetree.LiteTreeMode;
+pub const SoloSpecBlockMode = litetree.SoloSpecBlockMode;
 pub const parseSuffixSpecMode = suffix_recycle.parseSuffixSpecMode;
 pub const suffixSpecModeName = suffix_recycle.suffixSpecModeName;
+pub const parseLiteTreeMode = litetree.parseLiteTreeMode;
+pub const liteTreeModeName = litetree.liteTreeModeName;
+pub const parseSoloSpecBlockMode = litetree.parseSoloSpecBlockMode;
+pub const soloSpecBlockModeName = litetree.soloSpecBlockModeName;
 
 /// Speculative decoding backend selection across architectures.
 pub const SpeculatorMode = enum {
@@ -946,4 +953,5 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
 
 test {
     _ = suffix_recycle;
+    _ = litetree;
 }

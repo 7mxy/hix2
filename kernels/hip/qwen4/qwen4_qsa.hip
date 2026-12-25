@@ -952,3 +952,84 @@ void hix2_qwen4_spotlight_accum_f16(Hix2Qwen4SpotlightArgs a) {
         out_scores[out_off] += acc * a.inv_q_total;
     }
 }
+
+// Unified tree-masked QSA attention for SoloSpec/LiteTree verification (m_tokens <= 32).
+// Prefix keys [0..pos_start) follow standard dense/sparse visibility; intra-tree keys
+// [pos_start..pos_start + m_tokens) are masked strictly by u64 tree_mask_va[t] (bit j => node j visible).
+// grid = (m_tokens, num_kv_heads, 1), block = (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_qwen4_qsa_attn_tree_f16(Hix2Qwen4QsaAttnTreeArgs args) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
+    if (t >= args.m_tokens || args.m_tokens > HIX2_SOLOSPEC_MAX_TREE_NODES ||
+        kh >= args.num_kv_heads || args.head_dim != 256u || args.num_kv_heads == 0u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = hix2_readfirst_u32(tid >> 5);
+    const int lane = static_cast<int>(tid & 31u);
+    const uint32_t gqa_ratio = args.num_q_heads / args.num_kv_heads;
+    const uint64_t pool_recs = static_cast<uint64_t>(args.num_kv_heads) * args.block_size;
+    const bool blk16 = (args.block_size == 16u);
+    const bool is_fp16 = (args.kv_mode == HIX2_KV_MODE_FP16);
+    const uint64_t tree_mask = (args.tree_mask_va != 0ull)
+        ? reinterpret_cast<G_CPTR(uint64_t)>(args.tree_mask_va)[t]
+        : ((t < 63u) ? ((1ull << (t + 1u)) - 1ull) : ~0ull);
+    const uint32_t prefix_len = args.pos_start;
+    const uint32_t R = (args.compress_ratio > 0u) ? args.compress_ratio : 1u;
+    const bool is_sp = ((args.use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) != 0u) &&
+                       (args.sel_blocks_va != 0ull) && (args.sel_counts_va != 0ull);
+    const uint32_t n_sel = is_sp ? reinterpret_cast<G_CPTR(uint32_t)>(args.sel_counts_va)[t] : 0u;
+    G_CPTR(uint32_t) sb = is_sp
+        ? (reinterpret_cast<G_CPTR(uint32_t)>(args.sel_blocks_va) + static_cast<uint64_t>(t) * args.max_sel_blocks)
+        : nullptr;
+    const uint32_t sel_items = n_sel * R;
+    const uint32_t tail_start = (prefix_len / R) * R;
+    const uint32_t tail_len = (prefix_len > tail_start) ? (prefix_len - tail_start) : 0u;
+    const uint32_t prefix_items = is_sp ? (sel_items + tail_len) : prefix_len;
+
+    G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va);
+    G_CPTR(uint8_t) kv_pool_bytes = reinterpret_cast<G_CPTR(uint8_t)>(args.kv_pool_va);
+
+    for (uint32_t g_base = 0u; g_base < gqa_ratio; g_base += 8u) {
+        const uint32_t g = g_base + wave;
+        const uint32_t h = kh * gqa_ratio + g;
+        if (g >= gqa_ratio || h >= args.num_q_heads) continue;
+
+        const uint64_t q_off = (static_cast<uint64_t>(t) * args.num_q_heads + h) * 256u;
+        const uint4 q4 = reinterpret_cast<G_CPTR(uint4)>(
+            reinterpret_cast<G_CPTR(uint16_t)>(args.q_va) + q_off)[lane];
+
+        float m_i_log2 = -1.0e30f;
+        float l_i = 0.0f;
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (uint32_t idx = 0u; idx < prefix_items; ++idx) {
+            uint32_t kp = idx;
+            if (is_sp) {
+                if (idx < sel_items) {
+                    const uint32_t si = idx / R;
+                    const uint32_t ri = idx - si * R;
+                    kp = sb[si] * R + ri;
+                    if (kp >= prefix_len) continue;
+                } else {
+                    kp = tail_start + (idx - sel_items);
+                }
+            }
+            hix2_qwen4_qsa_attend_pos_w32<true, false>(
+                kp, kh, lane, args.block_size, blk16, is_fp16, args.attn_scale, q4,
+                pool_recs, blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc, args.kv_res_va);
+        }
+
+        for (uint32_t j = 0u; j < args.m_tokens; ++j) {
+            if (((tree_mask >> j) & 1ull) == 0ull) continue;
+            const uint32_t kp = prefix_len + j;
+            if (kp >= args.seq_len_total) continue;
+            hix2_qwen4_qsa_attend_pos_w32<true, false>(
+                kp, kh, lane, args.block_size, blk16, is_fp16, args.attn_scale, q4,
+                pool_recs, blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc, args.kv_res_va);
+        }
+
+        const float inv_l = (l_i > 0.0f) ? __builtin_amdgcn_rcpf(l_i) : 0.0f;
+        hix2_qwen4_qsa_gate_store_w32(args.gate_va, args.out_va, q_off, lane, inv_l, acc);
+    }
+}

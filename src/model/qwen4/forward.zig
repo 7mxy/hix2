@@ -3126,7 +3126,7 @@ pub fn submitQsaAttnExResGridPatched(
     const i_comp: u32 = mc.indexer_compress_ratio;
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
 
-    const is_bidir: bool = if (comptime @hasField(@TypeOf(self.*), "solospec_draft_active")) self.solospec_draft_active else false;
+    const is_bidir: bool = isSoloSpecBidirActive(self);
     const use_sparse_eff: u32 = (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) |
         (if (is_bidir) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
 
@@ -5316,7 +5316,7 @@ pub fn submitLayerQsa(
 
             const seq_len_total_i: u32 = it.pos_start + len_i;
             if (qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) {
-                const use_tiled_score_gemm = !self.solospec_draft_active and len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8;
+                const use_tiled_score_gemm = len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8;
                 if (!use_tiled_score_gemm) {
                     const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
                     if (graph_cap == null and pad_len_i > q_tile_cap) {
@@ -5338,7 +5338,7 @@ pub fn submitLayerQsa(
                                 .idx_n_heads = i_h,
                                 .idx_head_dim = i_d,
                                 .compress_ratio = i_comp,
-                                .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
+                                .max_sel_blocks = if (isSoloSpecBidirActive(self)) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
                                 .idx_scale = idx_scale_qsa,
                             };
                             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_pipe);
@@ -5367,7 +5367,7 @@ pub fn submitLayerQsa(
                             .idx_n_heads = i_h,
                             .idx_head_dim = i_d,
                             .compress_ratio = i_comp,
-                            .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
+                            .max_sel_blocks = if (isSoloSpecBidirActive(self)) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
                             .idx_scale = idx_scale_qsa,
                         };
                         try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ pad_len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else q_par);
@@ -5383,7 +5383,7 @@ pub fn submitLayerQsa(
             }
         }
 
-        if (!self.solospec_draft_active and graph_cap == null and i_d == 128 and i_h <= 8) {
+        if (graph_cap == null and i_d == 128 and i_h <= 8) {
             const idx_rdna2 = self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
             const idx_bm: u32 = if (idx_rdna2) 64 else 32;
             const idx_bn: u32 = if (idx_rdna2) 128 else 64;
@@ -5411,10 +5411,13 @@ pub fn submitLayerQsa(
                         .idx_n_heads = i_h,
                         .idx_head_dim = i_d,
                         .compress_ratio = i_comp,
-                        .max_sel_blocks = max_sel,
+                        .max_sel_blocks = if (isSoloSpecBidirActive(self)) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
                         .idx_scale = idx_scale_qsa,
                     };
-                    const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (tile_pos + tile_m) / i_comp);
+                    const n_vis_max: u32 = if (isSoloSpecBidirActive(self))
+                        seq_len_total_i / i_comp
+                    else
+                        @min(seq_len_total_i / i_comp, (tile_pos + tile_m) / i_comp);
                     if (n_vis_max > max_sel) {
                         try self.device.submitKernelEx(
                             rk.q,
@@ -5485,7 +5488,9 @@ pub fn submitLayerQsa(
             const attn_res_va: u64 = if (is_stage) 0 else qsa_kv_res_va;
             const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
 
-            if (!self.solospec_draft_active and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+            const use_sparse_eff_pf: u32 = (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) |
+                (if (isSoloSpecBidirActive(self)) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
+            if (len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                 const tile_q_i: u32 = if (len_i >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
                 const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;
                 const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
@@ -5519,7 +5524,7 @@ pub fn submitLayerQsa(
                         len_i,
                         it.pos_start,
                         seq_len_total_i,
-                        use_sparse_i,
+                        use_sparse_eff_pf,
                         max_sel,
                         1,
                         0,
@@ -5561,7 +5566,7 @@ pub fn submitLayerQsa(
                         len_i,
                         it.pos_start,
                         seq_len_total_i,
-                        use_sparse_i,
+                        use_sparse_eff_pf,
                         max_sel,
                         n_splits,
                         split_tok_cursor,
@@ -5622,7 +5627,7 @@ pub fn submitLayerQsa(
                             sub_m,
                             it.pos_start + sub_off,
                             seq_len_total_i,
-                            use_sparse_i,
+                            use_sparse_eff_pf,
                             max_sel,
                             sub_splits,
                             0,
@@ -6484,11 +6489,26 @@ fn computeLayerMoeNextHcReady(
     return .{ .s_hat = fuse_next_norm, .s_hat_i8 = next_prequant, .inj = next_precomp_inj, .s_hat_skip_f16 = next_skip_shat_f16 };
 }
 
+fn isSoloSpecBidirActive(self: anytype) bool {
+    if (comptime !@hasField(@TypeOf(self.*), "solospec_draft_active")) return false;
+    if (!self.solospec_draft_active) return false;
+    if (comptime @hasField(@TypeOf(self.*), "solospec")) {
+        if (self.solospec) |*ss| {
+            return solospec_adapter.isQsaBidirDraftActive(true, ss.cfg.qsa_draft_attention);
+        }
+    }
+    return true;
+}
+
 fn effectiveMoeTopk(self: anytype) u32 {
     const full = self.w.mc.activeMoeTopk();
     if (comptime @hasField(@TypeOf(self.*), "solospec_draft_active") and @hasField(@TypeOf(self.cfg), "solospec_lossy_topk")) {
         if (self.solospec_draft_active) {
-            return solospec_adapter.effectiveDraftMoeTopk(full, self.cfg.solospec_lossy_topk);
+            const adapter_topk: ?u32 = if (comptime @hasField(@TypeOf(self.*), "solospec"))
+                (if (self.solospec) |*ss| ss.cfg.moe_top_k else null)
+            else
+                null;
+            return solospec_adapter.effectiveDraftMoeTopkWithAdapter(full, self.cfg.solospec_lossy_topk, adapter_topk);
         }
     }
     return full;
@@ -6561,6 +6581,16 @@ fn submitLayerMoePreRouter(
         const rk = self.rankAt(r);
         const lw = &rk.w.layers[l];
 
+        const use_solospec_shared_router: bool =
+            self.solospec_draft_active and
+            self.solospec != null and
+            self.solospec.?.cfg.moe_routing == .shared and
+            n_exp <= abi.HIX2_SOLOSPEC_MAX_ROUTER_EXPERTS and
+            m_tot <= abi.HIX2_SOLOSPEC_MAX_BLOCK and
+            top_k <= 16 and
+            (mc.moeRouterAlphaTrainedTopk() orelse 0) <= 64 and
+            @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size;
+
         if (self.w.expert_pager != null) {
             if (n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0)) {
                 if (m_tot <= 32 or (H & 7) != 0) {
@@ -6588,21 +6618,37 @@ fn submitLayerMoePreRouter(
                     }};
                     _ = try submitDenseExSplitK(self, rk, m_tot, H, &rtr_seg, null, q_pipe);
                 }
-                const rs = abi.Hix2Qwen4RouterSelectArgs{
-                    .logits_va = rk.scratch.r_out.va,
-                    .out_ids_va = rk.scratch.rids.va,
-                    .out_weights_va = rk.scratch.rwts.va,
-                    .m_tokens = m_tot,
-                    .num_experts = n_exp,
-                    .top_k = top_k,
-                    .norm_topk_prob = router_norm_flags,
-                    .pad = 0,
-                    .pad2 = 0,
-                };
-                if (m_tot > 4) {
-                    try self.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+                if (use_solospec_shared_router) {
+                    const sr = abi.Hix2SoloSpecSharedRouterArgs{
+                        .logits_va = rk.scratch.r_out.va,
+                        .row_weights_va = self.solospec.?.ranks[r].row_weights_dev.va,
+                        .out_ids_va = rk.scratch.rids.va,
+                        .out_weights_va = rk.scratch.rwts.va,
+                        .m_tokens = m_tot,
+                        .num_experts = n_exp,
+                        .top_k = top_k,
+                        .norm_topk_prob = router_norm_flags,
+                        .pad0 = 0,
+                        .pad1 = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.solospec.router_shared_topk, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sr), null, q_pipe);
                 } else {
-                    try self.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_tot, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+                    const rs = abi.Hix2Qwen4RouterSelectArgs{
+                        .logits_va = rk.scratch.r_out.va,
+                        .out_ids_va = rk.scratch.rids.va,
+                        .out_weights_va = rk.scratch.rwts.va,
+                        .m_tokens = m_tot,
+                        .num_experts = n_exp,
+                        .top_k = top_k,
+                        .norm_topk_prob = router_norm_flags,
+                        .pad = 0,
+                        .pad2 = 0,
+                    };
+                    if (m_tot > 4) {
+                        try self.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+                    } else {
+                        try self.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_tot, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+                    }
                 }
             } else {
                 const ra = abi.Hix2Qwen4RouterTopk8Args{
@@ -6701,7 +6747,21 @@ fn submitLayerMoePreRouter(
                 .pad = 0,
                 .pad2 = 0,
             };
-            if (m_tot > 4) {
+            if (use_solospec_shared_router) {
+                const sr = abi.Hix2SoloSpecSharedRouterArgs{
+                    .logits_va = rk.scratch.r_out.va,
+                    .row_weights_va = self.solospec.?.ranks[r].row_weights_dev.va,
+                    .out_ids_va = rk.scratch.rids.va,
+                    .out_weights_va = rk.scratch.rwts.va,
+                    .m_tokens = m_tot,
+                    .num_experts = n_exp,
+                    .top_k = top_k,
+                    .norm_topk_prob = router_norm_flags,
+                    .pad0 = 0,
+                    .pad1 = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.solospec.router_shared_topk, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sr), null, q_pipe);
+            } else if (m_tot > 4) {
                 try self.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
             } else {
                 try self.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_tot, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);

@@ -2867,6 +2867,482 @@ pub fn emitSoloSpecHip(allocator: std.mem.Allocator) ![]u8 {
         \\    }
         \\}
         \\
+        \\__device__ __forceinline__ float hix2_solospec_block_max_256(float v, uint32_t tid, float* s_val) {
+        \\    v = hix2_wave_max_f32(v);
+        \\    __syncthreads();
+        \\    if ((tid & 31u) == 0u) s_val[tid >> 5] = v;
+        \\    __syncthreads();
+        \\    float hi = s_val[0];
+        \\    #pragma unroll
+        \\    for (uint32_t w = 1u; w < 8u; ++w) {
+        \\        if (s_val[w] > hi) hi = s_val[w];
+        \\    }
+        \\    return hi;
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_solospec_router_shared_topk_f32(Hix2SoloSpecSharedRouterArgs args) {
+        \\    if (blockIdx.x != 0u) return;
+        \\    if (args.m_tokens == 0u || args.m_tokens > HIX2_SOLOSPEC_MAX_BLOCK ||
+        \\        args.num_experts == 0u || args.num_experts > HIX2_SOLOSPEC_MAX_ROUTER_EXPERTS ||
+        \\        args.top_k == 0u || args.top_k > 16u || args.top_k > args.num_experts) return;
+        \\    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+        \\    const uint32_t ne = args.num_experts;
+        \\    G_CPTR(float) logits = reinterpret_cast<G_CPTR(float)>(args.logits_va);
+        \\    G_CPTR(float) rw = (args.row_weights_va != 0ull) ? reinterpret_cast<G_CPTR(float)>(args.row_weights_va) : nullptr;
+        \\    G_PTR(uint32_t) out_ids = reinterpret_cast<G_PTR(uint32_t)>(args.out_ids_va);
+        \\    G_PTR(float) out_wts = reinterpret_cast<G_PTR(float)>(args.out_weights_va);
+        \\
+        \\    __shared__ float s_pooled[HIX2_SOLOSPEC_MAX_ROUTER_EXPERTS];
+        \\    __shared__ float s_row_max[HIX2_SOLOSPEC_MAX_BLOCK];
+        \\    __shared__ float s_row_inv[HIX2_SOLOSPEC_MAX_BLOCK];
+        \\    __shared__ float s_val[8];
+        \\    __shared__ uint32_t s_idx[8];
+        \\    __shared__ uint32_t s_picked[64];
+        \\    __shared__ float s_red[8];
+        \\
+        \\    const bool do_norm = (args.norm_topk_prob & HIX2_QWEN4_ROUTER_NORM_BIT) != 0u;
+        \\    const uint32_t alpha_k_raw =
+        \\        (args.norm_topk_prob & HIX2_QWEN4_ROUTER_ALPHA_K_MASK) >> HIX2_QWEN4_ROUTER_ALPHA_K_SHIFT;
+        \\    const uint32_t alpha_k = (alpha_k_raw > ne) ? ne : alpha_k_raw;
+        \\    const uint32_t sel_k = (alpha_k > args.top_k) ? alpha_k : args.top_k;
+        \\    if (sel_k > 64u) return;
+        \\
+        \\    for (uint32_t e = tid; e < ne; e += 256u) s_pooled[e] = 0.0f;
+        \\    if (tid < 64u) s_picked[tid] = 0xFFFFFFFFu;
+        \\    __syncthreads();
+        \\
+        \\    for (uint32_t t = 0u; t < args.m_tokens; ++t) {
+        \\        G_CPTR(float) row = logits + static_cast<uint64_t>(t) * ne;
+        \\        float local_max = -1.0e30f;
+        \\        for (uint32_t e = tid; e < ne; e += 256u) {
+        \\            const float lv = row[e];
+        \\            if (lv > local_max) local_max = lv;
+        \\        }
+        \\        const float rmax = hix2_solospec_block_max_256(local_max, tid, s_val);
+        \\        float local_sum = 0.0f;
+        \\        for (uint32_t e = tid; e < ne; e += 256u) {
+        \\            local_sum += expf(row[e] - rmax);
+        \\        }
+        \\        const float rsum = hix2_block_sum_256_f32(local_sum, s_red);
+        \\        const float rinv = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+        \\        if (tid == 0u) {
+        \\            s_row_max[t] = rmax;
+        \\            s_row_inv[t] = rinv;
+        \\        }
+        \\        float vote = 0.0f;
+        \\        if (rw != nullptr) {
+        \\            vote = rw[t];
+        \\        } else if (t > 0u) {
+        \\            const uint32_t ri = (t - 1u < 31u) ? (t - 1u) : 31u;
+        \\            if (ri == 0u) vote = 10.0f;
+        \\            else if (ri == 1u) vote = 8.0f;
+        \\            else if (ri == 2u) vote = 7.0f;
+        \\            else if (ri == 3u) vote = 6.0f;
+        \\            else if (ri == 4u) vote = 5.0f;
+        \\            else if (ri == 5u) vote = 4.0f;
+        \\            else if (ri == 6u) vote = 3.0f;
+        \\            else if (ri == 7u) vote = 2.5f;
+        \\            else if (ri == 8u) vote = 2.0f;
+        \\            else if (ri == 9u) vote = 1.5f;
+        \\            else if (ri < 20u) vote = 1.0f;
+        \\            else vote = 0.5f;
+        \\        }
+        \\        if (vote != 0.0f) {
+        \\            for (uint32_t e = tid; e < ne; e += 256u) {
+        \\                s_pooled[e] += expf(row[e] - rmax) * rinv * vote;
+        \\            }
+        \\        }
+        \\        __syncthreads();
+        \\    }
+        \\
+        \\    for (uint32_t k = 0u; k < sel_k; ++k) {
+        \\        float bv = -1.0e30f;
+        \\        uint32_t bi = 0xFFFFFFFFu;
+        \\        for (uint32_t e = tid; e < ne; e += 256u) {
+        \\            bool seen = false;
+        \\            for (uint32_t q = 0u; q < k; ++q) {
+        \\                if (e == s_picked[q]) seen = true;
+        \\            }
+        \\            if (seen) continue;
+        \\            const float pv = s_pooled[e];
+        \\            if (pv > bv || (pv == bv && e < bi)) {
+        \\                bv = pv;
+        \\                bi = e;
+        \\            }
+        \\        }
+        \\        hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+        \\        __syncthreads();
+        \\        if (tid == 0u) s_picked[k] = s_idx[0];
+        \\        __syncthreads();
+        \\    }
+        \\
+        \\    if (tid == 0u) {
+        \\        for (uint32_t t = 0u; t < args.m_tokens; ++t) {
+        \\            G_CPTR(float) row = logits + static_cast<uint64_t>(t) * ne;
+        \\            const float rmax = s_row_max[t];
+        \\            const float rinv = s_row_inv[t];
+        \\            float sum_r = 0.0f;
+        \\            float sum_k = 0.0f;
+        \\            for (uint32_t k = 0u; k < sel_k; ++k) {
+        \\                const uint32_t eid = s_picked[k];
+        \\                const float wt = (eid < ne) ? (expf(row[eid] - rmax) * rinv) : 0.0f;
+        \\                if (k < args.top_k) {
+        \\                    out_ids[static_cast<uint64_t>(t) * args.top_k + k] = eid;
+        \\                    out_wts[static_cast<uint64_t>(t) * args.top_k + k] = wt;
+        \\                    sum_r += wt;
+        \\                }
+        \\                if (k < alpha_k) {
+        \\                    sum_k += wt;
+        \\                }
+        \\            }
+        \\            if (do_norm) {
+        \\                const float denom = (alpha_k > 0u) ? sum_k : sum_r;
+        \\                const float inv_w = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+        \\                for (uint32_t k = 0u; k < args.top_k; ++k) {
+        \\                    out_wts[static_cast<uint64_t>(t) * args.top_k + k] *= inv_w;
+        \\                }
+        \\            } else if (alpha_k > 0u) {
+        \\                const float alpha = (sum_k > 0.0f) ? (sum_r / sum_k) : 1.0f;
+        \\                for (uint32_t k = 0u; k < args.top_k; ++k) {
+        \\                    out_wts[static_cast<uint64_t>(t) * args.top_k + k] *= alpha;
+        \\                }
+        \\            }
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_solospec_litetree_cand_part_f32(Hix2SoloSpecLiteTreeCandPartArgs args) {
+        \\    const uint32_t part = static_cast<uint32_t>(blockIdx.x);
+        \\    const uint32_t d = static_cast<uint32_t>(blockIdx.y);
+        \\    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+        \\    if (part >= args.num_parts || d >= args.m_draft || args.k_cand == 0u ||
+        \\        args.k_cand > HIX2_SOLOSPEC_MAX_LITETREE_K) return;
+        \\
+        \\    __shared__ float s_val[8];
+        \\    __shared__ uint32_t s_idx[8];
+        \\    __shared__ float s_red[8];
+        \\    __shared__ uint32_t s_picked[HIX2_SOLOSPEC_MAX_LITETREE_K];
+        \\    if (tid < args.k_cand) s_picked[tid] = 0xFFFFFFFFu;
+        \\    __syncthreads();
+        \\
+        \\    const uint32_t chunk = (args.vocab_size + args.num_parts - 1u) / args.num_parts;
+        \\    const uint32_t v0 = part * chunk;
+        \\    const uint32_t v1 = (v0 + chunk < args.vocab_size) ? (v0 + chunk) : args.vocab_size;
+        \\    G_CPTR(float) row_logits = reinterpret_cast<G_CPTR(float)>(args.logits_va) +
+        \\                               static_cast<uint64_t>(1u + d) * args.vocab_size;
+        \\    const bool has_softcap = (args.softcap > 0.0f);
+        \\    const float inv_cap = has_softcap ? (1.0f / args.softcap) : 0.0f;
+        \\
+        \\    float lmax = -1.0e30f;
+        \\    for (uint32_t v = v0 + tid; v < v1; v += 256u) {
+        \\        float val = (v == args.mask_token_id) ? -1.0e4f : row_logits[v];
+        \\        if (v != args.mask_token_id && has_softcap) val = tanhf(val * inv_cap) * args.softcap;
+        \\        if (val > lmax) lmax = val;
+        \\    }
+        \\    const float pmax = hix2_solospec_block_max_256(lmax, tid, s_val);
+        \\    float lsum = 0.0f;
+        \\    for (uint32_t v = v0 + tid; v < v1; v += 256u) {
+        \\        float val = (v == args.mask_token_id) ? -1.0e4f : row_logits[v];
+        \\        if (v != args.mask_token_id && has_softcap) val = tanhf(val * inv_cap) * args.softcap;
+        \\        lsum += expf(val - pmax);
+        \\    }
+        \\    const float psum = hix2_block_sum_256_f32(lsum, s_red);
+        \\    if (tid == 0u) {
+        \\        const uint64_t ml_off = (static_cast<uint64_t>(d) * args.num_parts + part) * 2ull;
+        \\        G_PTR(float) pml = reinterpret_cast<G_PTR(float)>(args.part_ml_va) + ml_off;
+        \\        pml[0] = pmax;
+        \\        pml[1] = psum;
+        \\    }
+        \\
+        \\    const uint64_t part_base = (static_cast<uint64_t>(d) * args.num_parts + part) * args.k_cand;
+        \\    G_PTR(float) out_vals = reinterpret_cast<G_PTR(float)>(args.part_vals_va) + part_base;
+        \\    G_PTR(uint32_t) out_ids = reinterpret_cast<G_PTR(uint32_t)>(args.part_ids_va) + part_base;
+        \\    for (uint32_t k = 0u; k < args.k_cand; ++k) {
+        \\        float bv = -1.0e30f;
+        \\        uint32_t bi = 0xFFFFFFFFu;
+        \\        for (uint32_t v = v0 + tid; v < v1; v += 256u) {
+        \\            if (v == args.mask_token_id) continue;
+        \\            bool seen = false;
+        \\            for (uint32_t p = 0u; p < k; ++p) {
+        \\                if (v == s_picked[p]) seen = true;
+        \\            }
+        \\            if (seen) continue;
+        \\            float val = row_logits[v];
+        \\            if (has_softcap) val = tanhf(val * inv_cap) * args.softcap;
+        \\            if (val > bv || (val == bv && v < bi)) {
+        \\                bv = val;
+        \\                bi = v;
+        \\            }
+        \\        }
+        \\        hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+        \\        __syncthreads();
+        \\        if (tid == 0u) {
+        \\            s_picked[k] = s_idx[0];
+        \\            out_vals[k] = s_val[0];
+        \\            out_ids[k] = s_idx[0];
+        \\        }
+        \\        __syncthreads();
+        \\    }
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_solospec_litetree_cand_final_f32(Hix2SoloSpecLiteTreeCandFinalArgs args) {
+        \\    const uint32_t d = static_cast<uint32_t>(blockIdx.x);
+        \\    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+        \\    if (d >= args.m_draft || args.k_cand == 0u || args.k_cand > HIX2_SOLOSPEC_MAX_LITETREE_K) return;
+        \\
+        \\    __shared__ float s_val[8];
+        \\    __shared__ uint32_t s_idx[8];
+        \\    __shared__ float s_red[8];
+        \\    __shared__ uint32_t s_picked[HIX2_SOLOSPEC_MAX_LITETREE_K];
+        \\    __shared__ float s_best_v[HIX2_SOLOSPEC_MAX_LITETREE_K];
+        \\    if (tid < args.k_cand) {
+        \\        s_picked[tid] = 0xFFFFFFFFu;
+        \\        s_best_v[tid] = -1.0e30f;
+        \\    }
+        \\    __syncthreads();
+        \\
+        \\    G_CPTR(float) pml = reinterpret_cast<G_CPTR(float)>(args.part_ml_va) +
+        \\                        static_cast<uint64_t>(d) * args.num_parts * 2ull;
+        \\    float lmax = -1.0e30f;
+        \\    for (uint32_t p = tid; p < args.num_parts; p += 256u) {
+        \\        if (pml[p * 2u + 1u] > 0.0f && pml[p * 2u] > lmax) lmax = pml[p * 2u];
+        \\    }
+        \\    const float gmax = hix2_solospec_block_max_256(lmax, tid, s_val);
+        \\    float lsum = 0.0f;
+        \\    for (uint32_t p = tid; p < args.num_parts; p += 256u) {
+        \\        if (pml[p * 2u + 1u] > 0.0f) lsum += pml[p * 2u + 1u] * expf(pml[p * 2u] - gmax);
+        \\    }
+        \\    const float gsum = hix2_block_sum_256_f32(lsum, s_red);
+        \\    const float lse = gmax + logf(fmaxf(gsum, 1.0e-30f));
+        \\
+        \\    const uint32_t n_cand = args.num_parts * args.k_cand;
+        \\    const uint64_t row_off = static_cast<uint64_t>(d) * n_cand;
+        \\    G_CPTR(float) pvals = reinterpret_cast<G_CPTR(float)>(args.part_vals_va) + row_off;
+        \\    G_CPTR(uint32_t) pids = reinterpret_cast<G_CPTR(uint32_t)>(args.part_ids_va) + row_off;
+        \\    for (uint32_t k = 0u; k < args.k_cand; ++k) {
+        \\        float bv = -1.0e30f;
+        \\        uint32_t bi = 0xFFFFFFFFu;
+        \\        for (uint32_t c = tid; c < n_cand; c += 256u) {
+        \\            const uint32_t cid = pids[c];
+        \\            if (cid == 0xFFFFFFFFu) continue;
+        \\            bool seen = false;
+        \\            for (uint32_t q = 0u; q < k; ++q) {
+        \\                if (cid == s_picked[q]) seen = true;
+        \\            }
+        \\            if (seen) continue;
+        \\            const float val = pvals[c];
+        \\            if (val > bv || (val == bv && cid < bi)) {
+        \\                bv = val;
+        \\                bi = cid;
+        \\            }
+        \\        }
+        \\        hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+        \\        __syncthreads();
+        \\        if (tid == 0u) {
+        \\            s_picked[k] = s_idx[0];
+        \\            s_best_v[k] = s_val[0];
+        \\        }
+        \\        __syncthreads();
+        \\    }
+        \\    if (tid < args.k_cand) {
+        \\        G_PTR(uint32_t) dst_ids = reinterpret_cast<G_PTR(uint32_t)>(args.out_ids_va) + static_cast<uint64_t>(d) * args.k_cand;
+        \\        G_PTR(float) dst_lp = reinterpret_cast<G_PTR(float)>(args.out_lp_va) + static_cast<uint64_t>(d) * args.k_cand;
+        \\        dst_ids[tid] = s_picked[tid];
+        \\        dst_lp[tid] = s_best_v[tid] - lse;
+        \\    }
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_solospec_litetree_proj_f32(Hix2SoloSpecLiteTreeProjArgs args) {
+        \\    const uint32_t idx = static_cast<uint32_t>(blockIdx.x);
+        \\    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+        \\    const uint32_t n_child = args.depth * args.k_cand;
+        \\    if (idx > n_child || args.d_embed == 0u || args.r_dim == 0u || args.r_dim > 512u || args.m_h > 256u) return;
+        \\
+        \\    __shared__ float s_tile[256];
+        \\    __shared__ float s_u[512];
+        \\    __shared__ float s_red[8];
+        \\
+        \\    const bool is_child = (idx < n_child);
+        \\    const uint32_t tok = is_child ? reinterpret_cast<G_CPTR(uint32_t)>(args.cand_ids_va)[idx] : args.root_id;
+        \\    const uint64_t de_u64 = static_cast<uint64_t>(args.d_embed);
+        \\    const float row_sc = (args.embed_is_f16 == 0u && tok < args.vocab_size)
+        \\        ? hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.embed_scale_va)[tok])
+        \\        : 1.0f;
+        \\
+        \\    float sq = 0.0f;
+        \\    if (tok < args.vocab_size) {
+        \\        if (args.embed_is_f16 == 0u) {
+        \\            G_CPTR(int8_t) er = reinterpret_cast<G_CPTR(int8_t)>(args.embed_data_va) + static_cast<uint64_t>(tok) * de_u64;
+        \\            for (uint32_t e = tid; e < args.d_embed; e += 256u) {
+        \\                const float fv = static_cast<float>(er[e]) * row_sc;
+        \\                sq = fmaf(fv, fv, sq);
+        \\            }
+        \\        } else {
+        \\            G_CPTR(uint16_t) er = reinterpret_cast<G_CPTR(uint16_t)>(args.embed_data_va) + static_cast<uint64_t>(tok) * de_u64;
+        \\            for (uint32_t e = tid; e < args.d_embed; e += 256u) {
+        \\                const float fv = hix2_h_bits2f(er[e]);
+        \\                sq = fmaf(fv, fv, sq);
+        \\            }
+        \\        }
+        \\    }
+        \\    const float inv_rms = rsqrtf(hix2_block_sum_256_f32(sq, s_red) / static_cast<float>(args.d_embed) + 1.0e-5f);
+        \\
+        \\    G_CPTR(float) wu = reinterpret_cast<G_CPTR(float)>(args.wu_va);
+        \\    G_CPTR(float) wv = reinterpret_cast<G_CPTR(float)>(args.wv_va);
+        \\    G_CPTR(float) w_un = reinterpret_cast<G_CPTR(float)>(args.w_unary_va);
+        \\    float u0 = 0.0f, u1 = 0.0f, v0 = 0.0f, v1 = 0.0f, un_part = 0.0f;
+        \\    for (uint32_t off = 0u; off < args.d_embed; off += 256u) {
+        \\        const uint32_t e = off + tid;
+        \\        float fv = 0.0f;
+        \\        if (e < args.d_embed && tok < args.vocab_size) {
+        \\            if (args.embed_is_f16 == 0u) {
+        \\                fv = static_cast<float>(reinterpret_cast<G_CPTR(int8_t)>(args.embed_data_va)[static_cast<uint64_t>(tok) * de_u64 + e]) * row_sc * inv_rms;
+        \\            } else {
+        \\                fv = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.embed_data_va)[static_cast<uint64_t>(tok) * de_u64 + e]) * inv_rms;
+        \\            }
+        \\            if (is_child) un_part = fmaf(w_un[e], fv, un_part);
+        \\        }
+        \\        s_tile[tid] = fv;
+        \\        __syncthreads();
+        \\        const uint32_t lim = (args.d_embed - off < 256u) ? (args.d_embed - off) : 256u;
+        \\        if (tid < args.r_dim) {
+        \\            G_CPTR(float) urow = wu + static_cast<uint64_t>(tid) * de_u64 + off;
+        \\            for (uint32_t j = 0u; j < lim; ++j) u0 = fmaf(urow[j], s_tile[j], u0);
+        \\            if (is_child) {
+        \\                G_CPTR(float) vrow = wv + static_cast<uint64_t>(tid) * de_u64 + off;
+        \\                for (uint32_t j = 0u; j < lim; ++j) v0 = fmaf(vrow[j], s_tile[j], v0);
+        \\            }
+        \\        }
+        \\        if (tid + 256u < args.r_dim) {
+        \\            G_CPTR(float) urow1 = wu + static_cast<uint64_t>(tid + 256u) * de_u64 + off;
+        \\            for (uint32_t j = 0u; j < lim; ++j) u1 = fmaf(urow1[j], s_tile[j], u1);
+        \\            if (is_child) {
+        \\                G_CPTR(float) vrow1 = wv + static_cast<uint64_t>(tid + 256u) * de_u64 + off;
+        \\                for (uint32_t j = 0u; j < lim; ++j) v1 = fmaf(vrow1[j], s_tile[j], v1);
+        \\            }
+        \\        }
+        \\        __syncthreads();
+        \\    }
+        \\    if (tid < args.r_dim) s_u[tid] = u0;
+        \\    if (tid + 256u < args.r_dim) s_u[tid + 256u] = u1;
+        \\    __syncthreads();
+        \\
+        \\    float usum = (tid < args.r_dim ? s_u[tid] : 0.0f) + ((tid + 256u < args.r_dim) ? s_u[tid + 256u] : 0.0f);
+        \\    const float mean = hix2_block_sum_256_f32(usum, s_red) / static_cast<float>(args.r_dim);
+        \\    float uvar = 0.0f;
+        \\    if (tid < args.r_dim) { const float df = s_u[tid] - mean; uvar = fmaf(df, df, uvar); }
+        \\    if (tid + 256u < args.r_dim) { const float df = s_u[tid + 256u] - mean; uvar = fmaf(df, df, uvar); }
+        \\    const float inv_std = rsqrtf(hix2_block_sum_256_f32(uvar, s_red) / static_cast<float>(args.r_dim) + 1.0e-5f);
+        \\
+        \\    G_PTR(float) out_u = reinterpret_cast<G_PTR(float)>(args.out_u_va) + static_cast<uint64_t>(idx) * args.r_dim;
+        \\    if (tid < args.r_dim) out_u[tid] = (s_u[tid] - mean) * inv_std;
+        \\    if (tid + 256u < args.r_dim) out_u[tid + 256u] = (s_u[tid + 256u] - mean) * inv_std;
+        \\    if (is_child) {
+        \\        G_PTR(float) out_v = reinterpret_cast<G_PTR(float)>(args.out_v_va) + static_cast<uint64_t>(idx) * args.r_dim;
+        \\        if (tid < args.r_dim) out_v[tid] = v0;
+        \\        if (tid + 256u < args.r_dim) out_v[tid + 256u] = v1;
+        \\        const float unary_tot = hix2_block_sum_256_f32(un_part, s_red);
+        \\        if (tid == 0u) reinterpret_cast<G_PTR(float)>(args.out_unary_va)[idx] = unary_tot;
+        \\    }
+        \\
+        \\    if (idx < args.depth && args.d_h > 0u && args.m_h > 0u) {
+        \\        const uint64_t dh_u64 = static_cast<uint64_t>(args.d_h);
+        \\        G_CPTR(uint16_t) hr = reinterpret_cast<G_CPTR(uint16_t)>(args.hidden_va) + static_cast<uint64_t>(1u + idx) * dh_u64;
+        \\        float hsq = 0.0f;
+        \\        for (uint32_t e = tid; e < args.d_h; e += 256u) {
+        \\            const float hv = hix2_h_bits2f(hr[e]);
+        \\            hsq = fmaf(hv, hv, hsq);
+        \\        }
+        \\        const float hinv = rsqrtf(hix2_block_sum_256_f32(hsq, s_red) / static_cast<float>(args.d_h) + 1.0e-5f);
+        \\        float hacc = 0.0f;
+        \\        G_CPTR(float) wh = reinterpret_cast<G_CPTR(float)>(args.wh_va);
+        \\        for (uint32_t off = 0u; off < args.d_h; off += 256u) {
+        \\            const uint32_t e = off + tid;
+        \\            s_tile[tid] = (e < args.d_h) ? (hix2_h_bits2f(hr[e]) * hinv) : 0.0f;
+        \\            __syncthreads();
+        \\            const uint32_t lim = (args.d_h - off < 256u) ? (args.d_h - off) : 256u;
+        \\            if (tid < args.m_h) {
+        \\                G_CPTR(float) whr = wh + static_cast<uint64_t>(tid) * dh_u64 + off;
+        \\                for (uint32_t j = 0u; j < lim; ++j) hacc = fmaf(whr[j], s_tile[j], hacc);
+        \\            }
+        \\            __syncthreads();
+        \\        }
+        \\        if (tid < args.m_h) {
+        \\            reinterpret_cast<G_PTR(float)>(args.out_hfeat_va)[static_cast<uint64_t>(idx) * args.m_h + tid] = hacc;
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\void hix2_solospec_litetree_score_f32(Hix2SoloSpecLiteTreeScoreArgs args) {
+        \\    const uint32_t d = static_cast<uint32_t>(blockIdx.x);
+        \\    const uint32_t s = static_cast<uint32_t>(blockIdx.y);
+        \\    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+        \\    if (d >= args.depth || s > args.k_cand || args.k_cand == 0u ||
+        \\        args.k_cand > HIX2_SOLOSPEC_MAX_LITETREE_K || args.r_dim == 0u ||
+        \\        args.r_dim > 512u || args.m_h == 0u || args.m_h > 64u) return;
+        \\
+        \\    __shared__ float s_u[512];
+        \\    __shared__ float s_ctx[128];
+        \\    __shared__ float s_logits[HIX2_SOLOSPEC_MAX_LITETREE_K];
+        \\    __shared__ float s_red[8];
+        \\
+        \\    const uint32_t p_idx = (d == 0u || s == args.k_cand) ? (args.depth * args.k_cand) : ((d - 1u) * args.k_cand + s);
+        \\    G_CPTR(float) pu = reinterpret_cast<G_CPTR(float)>(args.u_va) + static_cast<uint64_t>(p_idx) * args.r_dim;
+        \\    for (uint32_t r = tid; r < args.r_dim; r += 256u) s_u[r] = pu[r];
+        \\    if (tid < args.m_h) {
+        \\        s_ctx[tid] = reinterpret_cast<G_CPTR(float)>(args.hfeat_va)[static_cast<uint64_t>(d) * args.m_h + tid];
+        \\        s_ctx[args.m_h + tid] = reinterpret_cast<G_CPTR(float)>(args.pos_emb_va)[static_cast<uint64_t>(d) * args.m_h + tid];
+        \\    }
+        \\    __syncthreads();
+        \\
+        \\    const float scale_lp = reinterpret_cast<G_CPTR(float)>(args.scale_lp_va)[0];
+        \\    const float scale_bi = reinterpret_cast<G_CPTR(float)>(args.scale_bi_va)[0];
+        \\    const float mlp2_b = reinterpret_cast<G_CPTR(float)>(args.mlp2_b_va)[0];
+        \\    const uint32_t ctx_dim = 2u * args.m_h;
+        \\    const uint32_t mlp_in = 2u + ctx_dim;
+        \\    G_CPTR(float) m0w = reinterpret_cast<G_CPTR(float)>(args.mlp0_w_va);
+        \\    G_CPTR(float) m0b = reinterpret_cast<G_CPTR(float)>(args.mlp0_b_va);
+        \\    G_CPTR(float) m2w = reinterpret_cast<G_CPTR(float)>(args.mlp2_w_va);
+        \\
+        \\    for (uint32_t k = 0u; k < args.k_cand; ++k) {
+        \\        const uint32_t ck = d * args.k_cand + k;
+        \\        G_CPTR(float) cv = reinterpret_cast<G_CPTR(float)>(args.v_va) + static_cast<uint64_t>(ck) * args.r_dim;
+        \\        float bi_part = 0.0f;
+        \\        for (uint32_t r = tid; r < args.r_dim; r += 256u) bi_part = fmaf(s_u[r], cv[r], bi_part);
+        \\        const float bi = hix2_block_sum_256_f32(bi_part, s_red) * scale_bi;
+        \\        const float bu = bi + reinterpret_cast<G_CPTR(float)>(args.unary_va)[ck];
+        \\        const float lp = reinterpret_cast<G_CPTR(float)>(args.cand_lp_va)[ck];
+        \\        float d_part = 0.0f;
+        \\        for (uint32_t hi = tid; hi < args.hid_dim; hi += 256u) {
+        \\            G_CPTR(float) row0 = m0w + static_cast<uint64_t>(hi) * mlp_in;
+        \\            float z = fmaf(row0[1], bu, fmaf(row0[0], lp, m0b[hi]));
+        \\            for (uint32_t j = 0u; j < ctx_dim; ++j) z = fmaf(row0[2u + j], s_ctx[j], z);
+        \\            const float act = z / (1.0f + expf(-z));
+        \\            d_part = fmaf(m2w[hi], act, d_part);
+        \\        }
+        \\        const float delta = hix2_block_sum_256_f32(d_part, s_red) + mlp2_b;
+        \\        if (tid == 0u) s_logits[k] = fmaf(scale_lp, lp, bu + delta);
+        \\        __syncthreads();
+        \\    }
+        \\    if (tid == 0u) {
+        \\        float mx = s_logits[0];
+        \\        for (uint32_t k = 1u; k < args.k_cand; ++k) {
+        \\            if (s_logits[k] > mx) mx = s_logits[k];
+        \\        }
+        \\        float sum_e = 0.0f;
+        \\        for (uint32_t k = 0u; k < args.k_cand; ++k) sum_e += expf(s_logits[k] - mx);
+        \\        const float lse = mx + logf(fmaxf(sum_e, 1.0e-30f));
+        \\        G_PTR(float) out_row = reinterpret_cast<G_PTR(float)>(args.out_scores_va) +
+        \\                               static_cast<uint64_t>(d * (args.k_cand + 1u) + s) * args.k_cand;
+        \\        for (uint32_t k = 0u; k < args.k_cand; ++k) out_row[k] = s_logits[k] - lse;
+        \\    }
+        \\}
+        \\
     );
 }
 

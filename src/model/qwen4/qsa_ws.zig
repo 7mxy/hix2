@@ -371,7 +371,16 @@ pub fn runQsaLayerWorkingSet(
     const max_blks_per_wave: u32 = ws.pool.cfg.num_vram_slots;
     const rk0 = self.rankAt(0);
 
-    const is_bidir = if (comptime @hasField(@TypeOf(self.*), "solospec_draft_active")) self.solospec_draft_active else false;
+    const is_bidir = blk_bidir: {
+        if (comptime !@hasField(@TypeOf(self.*), "solospec_draft_active")) break :blk_bidir false;
+        if (!self.solospec_draft_active) break :blk_bidir false;
+        if (comptime @hasField(@TypeOf(self.*), "solospec")) {
+            if (self.solospec) |*ss| {
+                break :blk_bidir @import("../../loader/solospec_adapter.zig").isQsaBidirDraftActive(true, ss.cfg.qsa_draft_attention);
+            }
+        }
+        break :blk_bidir true;
+    };
 
     try self.syncComputeQueue();
 

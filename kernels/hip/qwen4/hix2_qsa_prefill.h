@@ -239,11 +239,12 @@ __device__ __forceinline__ void hix2_qsa_idx_topk_select_impl(
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t lane = tid & 31u;
-    const uint32_t p = args.pos_start + t;
+    const bool bidir = (args.max_sel_blocks & HIX2_QSA_IDX_TOPK_BIDIR_BIT) != 0u;
+    const uint32_t max_sel = args.max_sel_blocks & ~HIX2_QSA_IDX_TOPK_BIDIR_BIT;
+    const uint32_t p = (bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t);
     const uint32_t n_vis_q = (p + 1u) / args.compress_ratio;
     const uint32_t n_vis_tot = args.seq_len_total / args.compress_ratio;
     const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
-    const uint32_t max_sel = args.max_sel_blocks;
 
     G_PTR(uint32_t) sel_blocks = reinterpret_cast<G_PTR(uint32_t)>(args.sel_blocks_va) + static_cast<uint64_t>(t) * max_sel;
     G_PTR(uint32_t) sel_counts = reinterpret_cast<G_PTR(uint32_t)>(args.sel_counts_va);
@@ -730,12 +731,14 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
     const uint32_t t0 = tm * kBM;
     if (t0 >= m_tokens) return;
 
+    const bool bidir = (max_sel_blocks & HIX2_QSA_IDX_TOPK_BIDIR_BIT) != 0u;
+    const uint32_t eff_max_sel = max_sel_blocks & ~HIX2_QSA_IDX_TOPK_BIDIR_BIT;
     const uint32_t ntok = (m_tokens - t0 < kBM) ? (m_tokens - t0) : kBM;
     const uint32_t R = (compress_ratio > 0u) ? compress_ratio : 1u;
     const uint32_t n_vis_tot = seq_len_total / R;
-    const uint32_t p_last = pos_start + t0 + ntok - 1u;
+    const uint32_t p_last = (bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t0 + ntok - 1u);
     const uint32_t n_vis_tile = ((p_last + 1u) / R < n_vis_tot) ? ((p_last + 1u) / R) : n_vis_tot;
-    if (b0 >= n_vis_tile || n_vis_tile <= max_sel_blocks) return;
+    if (b0 >= n_vis_tile || n_vis_tile <= eff_max_sel) return;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     G_CPTR(uint16_t) k_comp = reinterpret_cast<G_CPTR(uint16_t)>(k_comp_va);
@@ -785,7 +788,7 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
                 if (idx_n_heads > 1u && d1 > 0.0f) s += d1;
                 if (idx_n_heads > 2u && d2 > 0.0f) s += d2;
                 if (idx_n_heads > 3u && d3 > 0.0f) s += d3;
-                const uint32_t p = pos_start + t0 + mi;
+                const uint32_t p = (bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t0 + mi);
                 const uint32_t n_vis_q = (p + 1u) / R;
                 const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
                 if (b < n_vis) {
@@ -934,7 +937,7 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
         for (int i = 0; i < 8; ++i) {
             const uint32_t tq = mt * 16u + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
             if (tq >= ntok) continue;
-            const uint32_t p = pos_start + t0 + tq;
+            const uint32_t p = (bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t0 + tq);
             const uint32_t n_vis_q = (p + 1u) / R;
             const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
             if (b < n_vis) {
@@ -1121,7 +1124,7 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
     for (int mi = 0; mi < 4; ++mi) {
         const uint32_t tq = q_base + static_cast<uint32_t>(mi);
         if (tq < ntok) {
-            const uint32_t p = pos_start + t0 + tq;
+            const uint32_t p = (bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t0 + tq);
             const uint32_t n_vis_q = r_pow2 ? ((p + 1u) >> r_shift) : ((p + 1u) / R);
             const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
             const uint32_t b_start = b0 + b_base;
@@ -1264,8 +1267,9 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
     const uint32_t ntok = (m_tokens - t0 < chunk_br_cap) ? (m_tokens - t0) : chunk_br_cap;
     const uint32_t pos_start = pm.pos_start;
     const uint32_t seq_len_total = pm.seq_len_total;
-    const uint32_t p_first = pos_start + t0;
-    const uint32_t p_last = p_first + ntok - 1u;
+    const bool is_bidir = (pm.use_sparse & HIX2_QSA_ATTN_BIDIR_BIT) != 0u;
+    const uint32_t p_first = (is_bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t0);
+    const uint32_t p_last = (is_bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (p_first + ntok - 1u);
     const uint32_t hi_all = (p_last + 1u < seq_len_total) ? (p_last + 1u) : seq_len_total;
     const uint32_t R = (pm.compress_ratio > 0u) ? pm.compress_ratio : 1u;
     const bool r_pow2 = (R & (R - 1u)) == 0u;
@@ -1523,7 +1527,7 @@ __device__ __forceinline__ uint32_t hix2_qsa_next_sparse_tile(
                 const uint32_t b_kp = r_pow2 ? (kp >> r_shift) : (kp / R);
                 const uint32_t b_off = b_kp - n_vis_first;
                 for (uint32_t tq = 0u; tq < ntok; ++tq) {
-                    const uint32_t p_tq = pos_start + t0 + tq;
+                    const uint32_t p_tq = (is_bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t0 + tq);
                     const uint32_t causal_end_tq = (p_tq + 1u < seq_len_total) ? (p_tq + 1u) : seq_len_total;
                     const uint32_t tail_start_tq = (r_pow2 ? ((p_tq + 1u) >> r_shift) : ((p_tq + 1u) / R)) * R;
                     bool in_sel = false;
@@ -1764,8 +1768,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
 
     uint32_t dense_tile = 0u;
     uint32_t dense_hi = 0u;
-    if (pm.use_sparse == 0u) {
-        const uint32_t p_first = pm.pos_start + pm.t0;
+    const bool is_sp_br4 = (pm.use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) != 0u;
+    const bool is_bidir_br4 = (pm.use_sparse & HIX2_QSA_ATTN_BIDIR_BIT) != 0u;
+    if (!is_sp_br4) {
+        const uint32_t p_first = (is_bidir_br4 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
         const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
         const uint32_t n_tiles_dense = (hi_all + kBC - 1u) / kBC;
         dense_tile = IsSplit ? ((pm.sp * n_tiles_dense) / pm.num_splits) : 0u;
@@ -1773,7 +1779,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
     } else {
         if (tid == 0u) s_lds.s_tail_sel_u32 = 0u;
         hix2_lds_barrier();
-        const uint32_t p_first = pm.pos_start + pm.t0;
+        const uint32_t p_first = (is_bidir_br4 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
         const uint32_t R = (pm.compress_ratio > 0u) ? pm.compress_ratio : 1u;
         const uint32_t n_vis_tot = pm.seq_len_total / R;
         const uint32_t n_vis_q0 = (p_first + 1u) / R;
@@ -1799,9 +1805,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
 
     while (true) {
         uint32_t tile_n = 0u;
-        if (pm.use_sparse == 0u) {
+        if (!is_sp_br4) {
             if (dense_tile < dense_hi) {
-                const uint32_t p_first = pm.pos_start + pm.t0;
+                const uint32_t p_first = (is_bidir_br4 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
                 const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
                 const uint8_t full_mask = static_cast<uint8_t>((1u << ntok) - 1u);
                 const uint32_t n0 = dense_tile * kBC;
@@ -1815,7 +1821,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
                         m_kp = full_mask;
                     } else {
                         for (uint32_t tq = 0u; tq < ntok; ++tq) {
-                            const uint32_t p_tq = pm.pos_start + pm.t0 + tq;
+                            const uint32_t p_tq = (is_bidir_br4 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0 + tq);
                             if (kp <= p_tq && kp < pm.seq_len_total) m_kp |= static_cast<uint8_t>(1u << tq);
                         }
                     }
@@ -1838,7 +1844,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
                 &s_lds.s_tail_sel_u32, tid, QsaPrefillBr4Lds::kBR, s_lds.kv_res_va);
         }
         if (tile_n == 0u) break;
-        if (pm.use_sparse == 0u) hix2_lds_barrier();
+        if (!is_sp_br4) hix2_lds_barrier();
 
 #if defined(HIX2_RDNA3)
         hix2_f32x8 s_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -2830,7 +2836,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_impl(
     uint64_t kv_res_va = 0ull) {
     __shared__ QsaPrefillBr4Lds s_lds;
     if (static_cast<uint32_t>(threadIdx.x) == 0u) {
-        const uint32_t p_first = pos_start + t0;
+        const bool is_bidir = (use_sparse & HIX2_QSA_ATTN_BIDIR_BIT) != 0u;
+        const uint32_t p_first = (is_bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t0);
         const uint32_t R = (compress_ratio > 0u) ? compress_ratio : 1u;
         const uint32_t n_vis_tot = seq_len_total / R;
         const uint32_t n_vis_q0 = (p_first + 1u) / R;
@@ -3037,8 +3044,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_core(
 
     uint32_t dense_tile = 0u;
     uint32_t dense_hi = 0u;
-    if (pm.use_sparse == 0u) {
-        const uint32_t p_first = pm.pos_start + pm.t0;
+    const bool is_sp_bm16 = (pm.use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) != 0u;
+    const bool is_bidir_bm16 = (pm.use_sparse & HIX2_QSA_ATTN_BIDIR_BIT) != 0u;
+    if (!is_sp_bm16) {
+        const uint32_t p_first = (is_bidir_bm16 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
         const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
         const uint32_t n_tiles_dense = (hi_all + kBC - 1u) / kBC;
         dense_tile = IsSplit ? ((pm.sp * n_tiles_dense) / pm.num_splits) : 0u;
@@ -3046,7 +3055,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_core(
     } else {
         if (tid < 8u) s_lds.s_tail_sel_u32[tid] = 0u;
         hix2_lds_barrier();
-        const uint32_t p_first = pm.pos_start + pm.t0;
+        const uint32_t p_first = (is_bidir_bm16 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
         const uint32_t R = (pm.compress_ratio > 0u) ? pm.compress_ratio : 1u;
         const uint32_t n_vis_tot = pm.seq_len_total / R;
         const uint32_t n_vis_q0 = (p_first + 1u) / R;
@@ -3072,9 +3081,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_core(
 
     while (true) {
         uint32_t tile_n = 0u;
-        if (pm.use_sparse == 0u) {
+        if (!is_sp_bm16) {
             if (dense_tile < dense_hi) {
-                const uint32_t p_first = pm.pos_start + pm.t0;
+                const uint32_t p_first = (is_bidir_bm16 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
                 const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
                 const uint16_t full_mask = static_cast<uint16_t>((1u << ntok) - 1u);
                 const uint32_t n0 = dense_tile * kBC;
@@ -3088,7 +3097,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_core(
                         m_kp = full_mask;
                     } else {
                         for (uint32_t tq = 0u; tq < ntok; ++tq) {
-                            const uint32_t p_tq = pm.pos_start + pm.t0 + tq;
+                            const uint32_t p_tq = (is_bidir_bm16 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0 + tq);
                             if (kp <= p_tq && kp < pm.seq_len_total) m_kp |= static_cast<uint16_t>(1u << tq);
                         }
                     }
@@ -3109,7 +3118,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_core(
                 s_lds.s_tail_sel_u32, tid, ntok);
         }
         if (tile_n == 0u) break;
-        if (pm.use_sparse == 0u) hix2_lds_barrier();
+        if (!is_sp_bm16) hix2_lds_barrier();
 
         // 2. Load ALL 32 keys x 256 dims into sK_half (and s_k_meta for INT8) in 1 barrier!
         {
@@ -3634,10 +3643,12 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
 
     uint32_t dense_tile = 0u;
     uint32_t dense_hi = 0u;
-    if (pm.use_sparse == 0u) {
+    const bool is_sp_r2 = (pm.use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) != 0u;
+    const bool is_bidir_r2 = (pm.use_sparse & HIX2_QSA_ATTN_BIDIR_BIT) != 0u;
+    if (!is_sp_r2) {
         if (tid < kRows) { /* initialized above */ }
         hix2_lds_barrier();
-        const uint32_t p_first = pm.pos_start + pm.t0;
+        const uint32_t p_first = (is_bidir_r2 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
         const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
         const uint32_t n_tiles_dense = (hi_all + kBC - 1u) / kBC;
         dense_tile = IsSplit ? ((pm.sp * n_tiles_dense) / pm.num_splits) : 0u;
@@ -3645,7 +3656,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
     } else {
         if (tid < 8u) s_lds.s_tail_sel_u32[tid] = 0u;
         hix2_lds_barrier();
-        const uint32_t p_first = pm.pos_start + pm.t0;
+        const uint32_t p_first = (is_bidir_r2 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
         const uint32_t R = (pm.compress_ratio > 0u) ? pm.compress_ratio : 1u;
         const uint32_t n_vis_tot = pm.seq_len_total / R;
         const uint32_t n_vis_q0 = (p_first + 1u) / R;
@@ -3671,9 +3682,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
 
     while (true) {
         uint32_t tile_n = 0u;
-        if (pm.use_sparse == 0u) {
+        if (!is_sp_r2) {
             if (dense_tile < dense_hi) {
-                const uint32_t p_first = pm.pos_start + pm.t0;
+                const uint32_t p_first = (is_bidir_r2 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
                 const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
                 const uint16_t full_mask = static_cast<uint16_t>((1u << ntok) - 1u);
                 const uint32_t n0 = dense_tile * kBC;
@@ -3687,7 +3698,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                         m_kp = full_mask;
                     } else {
                         for (uint32_t tq = 0u; tq < ntok; ++tq) {
-                            const uint32_t p_tq = pm.pos_start + pm.t0 + tq;
+                            const uint32_t p_tq = (is_bidir_r2 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0 + tq);
                             if (kp <= p_tq && kp < pm.seq_len_total) m_kp |= static_cast<uint16_t>(1u << tq);
                         }
                     }
@@ -3708,7 +3719,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                 s_lds.s_tail_sel_u32, tid, chunk_br);
         }
         if (tile_n == 0u) break;
-        if (pm.use_sparse == 0u) hix2_lds_barrier();
+        if (!is_sp_r2) hix2_lds_barrier();
 
         // 2 & 3. QK^T -> sS[rr][0..31] (or direct sv0..sv3 in registers when kMaxPasses == 1 && !is_fp16)
         float sv0 = 0.f, sv1 = 0.f, sv2 = 0.f, sv3 = 0.f;
@@ -4385,9 +4396,11 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
 
     uint32_t dense_tile = 0u;
     uint32_t dense_hi = 0u;
-    if (pm.use_sparse == 0u) {
+    const bool is_sp_p1 = (pm.use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) != 0u;
+    const bool is_bidir_p1 = (pm.use_sparse & HIX2_QSA_ATTN_BIDIR_BIT) != 0u;
+    if (!is_sp_p1) {
         hix2_lds_barrier();
-        const uint32_t p_first = pm.pos_start + pm.t0;
+        const uint32_t p_first = (is_bidir_p1 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
         const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
         const uint32_t n_tiles_dense = (hi_all + kBC - 1u) / kBC;
         if constexpr (IsSplit) {
@@ -4400,7 +4413,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
     } else {
         if (tid < 8u) s_lds.s_tail_sel_u32[tid] = 0u;
         hix2_lds_barrier();
-        const uint32_t p_first = pm.pos_start + pm.t0;
+        const uint32_t p_first = (is_bidir_p1 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
         const uint32_t R = (pm.compress_ratio > 0u) ? pm.compress_ratio : 1u;
         const uint32_t n_vis_tot = pm.seq_len_total / R;
         const uint32_t n_vis_q0 = (p_first + 1u) / R;
@@ -4426,9 +4439,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
 
     while (true) {
         uint32_t tile_n = 0u;
-        if (pm.use_sparse == 0u) {
+        if (!is_sp_p1) {
             if (dense_tile >= dense_hi) break;
-            const uint32_t p_first = pm.pos_start + pm.t0;
+            const uint32_t p_first = (is_bidir_p1 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
             const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
             const uint16_t full_mask = static_cast<uint16_t>((1u << ntok) - 1u);
             const uint32_t n0 = dense_tile * kBC;
@@ -4442,7 +4455,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     m_kp = full_mask;
                 } else {
                     for (uint32_t tq = 0u; tq < ntok; ++tq) {
-                        const uint32_t p_tq = pm.pos_start + pm.t0 + tq;
+                        const uint32_t p_tq = (is_bidir_p1 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0 + tq);
                         if (kp <= p_tq && kp < pm.seq_len_total) m_kp |= static_cast<uint16_t>(1u << tq);
                     }
                 }
@@ -5142,7 +5155,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_impl(
     uint64_t partial_acc_va) {
     const uint32_t R = (compress_ratio > 0u) ? compress_ratio : 1u;
     const uint32_t n_vis_tot = seq_len_total / R;
-    const uint32_t p_first = pos_start + t0;
+    const bool is_bidir = (use_sparse & HIX2_QSA_ATTN_BIDIR_BIT) != 0u;
+    const uint32_t p_first = (is_bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t0);
     const uint32_t n_vis_q0 = (p_first + 1u) / R;
     const uint32_t n_vis_first = (n_vis_q0 < n_vis_tot) ? n_vis_q0 : n_vis_tot;
     const QsaPrefillParams init_params = {

@@ -216,6 +216,8 @@ fn makeCommonServeOpts(
         .dflash2_model_spec = cli.dflash2_model_spec,
         .solospec_adapter_spec = cli.solospec_adapter_spec,
         .solospec_lossy_topk = cli.solospec_lossy_topk,
+        .solospec_litetree = cli.solospec_litetree,
+        .solospec_block = cli.solospec_block,
         .serve_host = cli.serve_host,
         .serve_port = cli.serve_port,
         .run_test_server = cli.run_test_server,
@@ -943,6 +945,8 @@ pub fn main(init: std.process.Init) !void {
             df2_spec_path,
             want_q4_solospec,
             cli.solospec_adapter_spec,
+            cli.solospec_litetree,
+            cli.solospec_block,
         );
         var q4_est_t = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(allocator, pfp, q4_max_seq, q4_chunk, 0, q4_kv_mode, cli.tp_world, want_q4_mtp);
         if (want_q4_df2) {
@@ -950,10 +954,10 @@ pub fn main(init: std.process.Init) !void {
         }
         if (want_q4_solospec) {
             const pinfo_t = try qwen4_runner.weights.readPackVramInfo(allocator, pfp, cli.tp_world);
-            try qwen4_runner.weights.addSoloSpecVramEstimate(allocator, io, &q4_est_t, &pinfo_t.mc, cli.tp_world, cli.solospec_adapter_spec);
+            try qwen4_runner.weights.addSoloSpecVramEstimate(allocator, io, &q4_est_t, &pinfo_t.mc, cli.tp_world, cli.solospec_adapter_spec, cli.solospec_litetree, cli.solospec_block);
         }
         _ = cli_serve.computeMinAvailVram(io, allocator, topo, @intCast(cli.tp_world), cli.gpu_mem_util, q4_est_t.weights_bytes + q4_est_t.scratch_bytes + q4_est_t.per_slot_bytes);
-        try qwen4_e2e_test.runRealQwen4SuiteTpWithSpec(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, .auto, q4_kv_mode, cli.tp_world, topo, gpu_list, cli.speculator_mode, cli.mtp_model_spec, df2_spec_path, cli.solospec_adapter_spec, out);
+        try qwen4_e2e_test.runRealQwen4SuiteTpWithSpec(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, .auto, q4_kv_mode, cli.tp_world, topo, gpu_list, cli.speculator_mode, cli.mtp_model_spec, df2_spec_path, cli.solospec_adapter_spec, cli.solospec_litetree, cli.solospec_block, out);
     }
 
     if (is_mistral5_serve) {

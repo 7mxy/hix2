@@ -12,6 +12,7 @@ const hix2pack = @import("../../loader/hix2pack.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
 const df_weights = @import("../../loader/dflash2_weights.zig");
 const solospec_adapter = @import("../../loader/solospec_adapter.zig");
+const spec_mod = @import("../../spec/spec.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const vocab_head = @import("../../loader/vocab_head.zig");
@@ -505,6 +506,8 @@ pub fn addSoloSpecVramEstimate(
     mc: *const model_config.ModelConfig,
     tp_world: u32,
     adapter_spec: ?[]const u8,
+    litetree_mode: spec_mod.LiteTreeMode,
+    block_mode: spec_mod.SoloSpecBlockMode,
 ) !void {
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(mc, w, 0);
@@ -539,15 +542,43 @@ pub fn addSoloSpecVramEstimate(
     const desc_alloc_bytes = @max(@as(usize, 256), max_snap_descs * @sizeOf(abi.Hix2BatchCopyDesc));
 
     var r_est: u32 = 16;
-    var block_cap_est: usize = solospec_adapter.MAX_SOLOSPEC_BLOCK;
+    var block_cap_est: usize = spec_mod.litetree.resolveEffectiveBlockSize(
+        block_mode,
+        solospec_adapter.MAX_SOLOSPEC_BLOCK,
+        false,
+        abi.HIX2_QWEN4_VERIFY_BANKS,
+        solospec_adapter.MAX_SOLOSPEC_BLOCK,
+    );
     var lora_vram: usize = 4096;
+    var litetree_vram: usize = 0;
     var used_meta = false;
     if (adapter_spec) |dir| {
         if (solospec_adapter.loadAdapterMetaSummary(allocator, io, dir)) |meta_val| {
             var meta = meta_val;
             defer meta.deinit();
             r_est = meta.cfg.r;
-            block_cap_est = @max(@as(usize, 2), @min(@as(usize, meta.cfg.block_size), solospec_adapter.MAX_SOLOSPEC_BLOCK));
+            block_cap_est = spec_mod.litetree.resolveEffectiveBlockSize(
+                block_mode,
+                meta.cfg.block_size,
+                false,
+                abi.HIX2_QWEN4_VERIFY_BANKS,
+                solospec_adapter.MAX_SOLOSPEC_BLOCK,
+            );
+            const want_lt = (litetree_mode == .on) or (litetree_mode == .auto and (meta.cfg.litetree_enabled or meta.cfg.has_litetree));
+            if (want_lt) {
+                const lt_cfg_opt = (solospec_adapter.loadLiteTreeConfigForBlock(
+                    allocator,
+                    io,
+                    dir,
+                    &meta.cfg,
+                    @intCast(block_cap_est),
+                ) catch null) orelse (if (meta.cfg.has_litetree) meta.cfg.litetree else null);
+                if (lt_cfg_opt) |lt_cfg| {
+                    if (litetree_mode == .on or (lt_cfg.d_embed == mc.hidden_size and lt_cfg.d_h == mc.hidden_size)) {
+                        litetree_vram = solospec_adapter.computeSoloSpecLiteTreeVramBytes(lt_cfg, block_cap_est);
+                    }
+                }
+            }
             const num_layers: u32 = mc.num_hidden_layers;
             for (meta.pairs) |p| {
                 if (p.layer_idx >= num_layers) continue;
@@ -587,7 +618,7 @@ pub fn addSoloSpecVramEstimate(
         abi.HIX2_QWEN4_VERIFY_BANKS,
     );
     est.weights_bytes += @intCast(lora_vram);
-    est.scratch_bytes += @intCast(runtime_scratch + desc_alloc_bytes);
+    est.scratch_bytes += @intCast(runtime_scratch + desc_alloc_bytes + litetree_vram);
 }
 
 pub fn resolveSoloSpecMaskTokenId(
@@ -655,11 +686,11 @@ test "computeMtpVramExtra scales per_slot_bytes with context length" {
     var est_ss = try estimateServingVramFromConfig(&mc40, 19_000_000_000, 131072, 768, .int8_per32, 1, false);
     const w_before = est_ss.weights_bytes;
     const s_before = est_ss.scratch_bytes;
-    try addSoloSpecVramEstimate(std.testing.allocator, std.testing.io, &est_ss, &mc40, 1, null);
+    try addSoloSpecVramEstimate(std.testing.allocator, std.testing.io, &est_ss, &mc40, 1, null, .auto, .auto);
     try std.testing.expect(est_ss.weights_bytes > w_before);
     try std.testing.expect(est_ss.scratch_bytes > s_before + 64 * 1024 * 1024);
 
-    // Preflight scratch estimate must follow adapter metadata block_size (8 vs 32 fallback).
+    // Preflight scratch estimate must follow adapter metadata block_size and explicit --solospec-block / --solospec-litetree overrides.
     var tmp_ss = std.testing.tmpDir(.{});
     defer tmp_ss.cleanup();
     const io = std.testing.io;
@@ -667,6 +698,26 @@ test "computeMtpVramExtra scales per_slot_bytes with context length" {
         .sub_path = "adapter_config.json",
         .data = "{\"peft_type\":\"LORA\",\"r\":16,\"lora_alpha\":32,\"block_size\":8}",
     });
+    try tmp_ss.dir.writeFile(io, .{
+        .sub_path = "solospec_config.json",
+        .data = "{\"block_size\":8,\"litetree_enabled\":true,\"litetree_depth15_path\":\"litetree\",\"litetree_depth31_path\":\"litetree_depth31/litetree\"}",
+    });
+    try tmp_ss.dir.createDirPath(io, "litetree");
+    const lt15_cfg = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"d_embed\":{d},\"depth\":15,\"K\":8,\"r\":32,\"d_h\":{d},\"hid\":32,\"m_h\":8}}",
+        .{ mc40.hidden_size, mc40.hidden_size },
+    );
+    defer std.testing.allocator.free(lt15_cfg);
+    try tmp_ss.dir.writeFile(io, .{ .sub_path = "litetree/config.json", .data = lt15_cfg });
+    try tmp_ss.dir.createDirPath(io, "litetree_depth31/litetree");
+    const lt31_cfg = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"d_embed\":{d},\"depth\":31,\"K\":12,\"r\":32,\"d_h\":{d},\"hid\":32,\"m_h\":8}}",
+        .{ mc40.hidden_size, mc40.hidden_size },
+    );
+    defer std.testing.allocator.free(lt31_cfg);
+    try tmp_ss.dir.writeFile(io, .{ .sub_path = "litetree_depth31/litetree/config.json", .data = lt31_cfg });
     const st_hdr = try std.fmt.allocPrint(
         std.testing.allocator,
         "{{\"model.layers.3.self_attn.q_proj.lora_A.weight\":{{\"dtype\":\"F16\",\"shape\":[16,{d}],\"data_offsets\":[0,0]}},\"model.layers.3.self_attn.q_proj.lora_B.weight\":{{\"dtype\":\"F16\",\"shape\":[{d},16],\"data_offsets\":[0,0]}}}}",
@@ -682,13 +733,21 @@ test "computeMtpVramExtra scales per_slot_bytes with context length" {
     try tmp_ss.dir.writeFile(io, .{ .sub_path = "adapter_model.safetensors", .data = st_buf.items });
     var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
     const tmp_len = try tmp_ss.dir.realPath(io, &tmp_buf);
-    var est_ss_b8 = try estimateServingVramFromConfig(&mc40, 19_000_000_000, 131072, 768, .int8_per32, 1, false);
-    try addSoloSpecVramEstimate(std.testing.allocator, io, &est_ss_b8, &mc40, 1, tmp_buf[0..tmp_len]);
+    var est_ss_b8_nolt = try estimateServingVramFromConfig(&mc40, 19_000_000_000, 131072, 768, .int8_per32, 1, false);
+    try addSoloSpecVramEstimate(std.testing.allocator, io, &est_ss_b8_nolt, &mc40, 1, tmp_buf[0..tmp_len], .off, .auto);
+    var est_ss_b8_lt = try estimateServingVramFromConfig(&mc40, 19_000_000_000, 131072, 768, .int8_per32, 1, false);
+    try addSoloSpecVramEstimate(std.testing.allocator, io, &est_ss_b8_lt, &mc40, 1, tmp_buf[0..tmp_len], .auto, .auto);
+    var est_ss_b32_lt = try estimateServingVramFromConfig(&mc40, 19_000_000_000, 131072, 768, .int8_per32, 1, false);
+    try addSoloSpecVramEstimate(std.testing.allocator, io, &est_ss_b32_lt, &mc40, 1, tmp_buf[0..tmp_len], .on, .b32);
     const sh1 = try types.Qwen4ShardingPlan.init(&mc40, 1, 0);
     const saved_bytes = solospec_adapter.computeSoloSpecRuntimeScratchBytesForBlock(32, 16, mc40.hidden_size, @intCast(sh1.vocab_local), 0, 0) -
         solospec_adapter.computeSoloSpecRuntimeScratchBytesForBlock(8, 16, mc40.hidden_size, @intCast(sh1.vocab_local), 0, 0);
-    try std.testing.expectEqual(est_ss.scratch_bytes - @as(u64, saved_bytes), est_ss_b8.scratch_bytes);
-    try std.testing.expect(est_ss_b8.scratch_bytes < est_ss.scratch_bytes);
+    try std.testing.expectEqual(est_ss.scratch_bytes - @as(u64, saved_bytes), est_ss_b8_nolt.scratch_bytes);
+    try std.testing.expect(est_ss_b8_nolt.scratch_bytes < est_ss.scratch_bytes);
+    const lt15_exp = solospec_adapter.computeSoloSpecLiteTreeVramBytes(.{ .d_embed = mc40.hidden_size, .depth = 15, .topk = 8, .r = 32, .d_h = mc40.hidden_size, .hid = 32, .m_h = 8 }, 8);
+    const lt31_exp = solospec_adapter.computeSoloSpecLiteTreeVramBytes(.{ .d_embed = mc40.hidden_size, .depth = 31, .topk = 12, .r = 32, .d_h = mc40.hidden_size, .hid = 32, .m_h = 8 }, 32);
+    try std.testing.expectEqual(est_ss_b8_nolt.scratch_bytes + @as(u64, lt15_exp), est_ss_b8_lt.scratch_bytes);
+    try std.testing.expectEqual(est_ss.scratch_bytes + @as(u64, lt31_exp), est_ss_b32_lt.scratch_bytes);
     // Optional snapshots must not be folded into required scratch_bytes
     try std.testing.expect(est_no_mtp.scratch_bytes < 700 * 1024 * 1024);
     // MTP 3 rollback banks (~185 MiB) must be reflected above non-MTP scratch

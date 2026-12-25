@@ -14,6 +14,7 @@ const RadixMod = @import("../../mem/radix_tree.zig");
 const adapter_mod = @import("../../loader/solospec_adapter.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const spec = @import("../../spec/spec.zig");
+const litetree_mod = spec.litetree;
 const types = @import("types.zig");
 const forward = @import("forward.zig");
 const megakernel = @import("megakernel.zig");
@@ -33,6 +34,15 @@ comptime {
     if (@sizeOf(abi.Hix2SoloSpecLoraDownArgs) != 48) @compileError("Hix2SoloSpecLoraDownArgs size mismatch");
     if (@sizeOf(abi.Hix2SoloSpecLoraUpAddArgs) != 56) @compileError("Hix2SoloSpecLoraUpAddArgs size mismatch");
     if (@sizeOf(abi.Hix2SoloSpecCarryTpMergeArgs) != 72) @compileError("Hix2SoloSpecCarryTpMergeArgs size mismatch");
+    if (@sizeOf(abi.Hix2SoloSpecSharedRouterArgs) != 64) @compileError("Hix2SoloSpecSharedRouterArgs size mismatch");
+    if (@sizeOf(abi.Hix2SoloSpecLiteTreeCandPartArgs) != 56) @compileError("Hix2SoloSpecLiteTreeCandPartArgs size mismatch");
+    if (@sizeOf(abi.Hix2SoloSpecLiteTreeCandFinalArgs) != 56) @compileError("Hix2SoloSpecLiteTreeCandFinalArgs size mismatch");
+    if (@sizeOf(abi.Hix2SoloSpecLiteTreeProjArgs) != 136) @compileError("Hix2SoloSpecLiteTreeProjArgs size mismatch");
+    if (@sizeOf(abi.Hix2SoloSpecLiteTreeScoreArgs) != 128) @compileError("Hix2SoloSpecLiteTreeScoreArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaAttnTreeArgs) != 128) @compileError("Hix2Qwen4QsaAttnTreeArgs size mismatch");
+    if (adapter_mod.MAX_SOLOSPEC_MOE_TOPK != @import("../../loader/model_config.zig").MAX_MOE_TOPK_SUPPORTED) {
+        @compileError("MAX_SOLOSPEC_MOE_TOPK must match model_config.MAX_MOE_TOPK_SUPPORTED");
+    }
 }
 
 pub const LoraSliceDevice = struct {
@@ -114,6 +124,30 @@ pub const SoloSpecRankRuntime = struct {
 
     draft_in_ids_dev: arena_mod.VramSlice,
     draft_in_wts_dev: arena_mod.VramSlice,
+    row_weights_dev: arena_mod.VramSlice,
+
+    lt_wu_va: u64 = 0,
+    lt_wv_va: u64 = 0,
+    lt_w_unary_va: u64 = 0,
+    lt_wh_va: u64 = 0,
+    lt_pos_emb_va: u64 = 0,
+    lt_mlp0_w_va: u64 = 0,
+    lt_mlp0_b_va: u64 = 0,
+    lt_mlp2_w_va: u64 = 0,
+    lt_mlp2_b_va: u64 = 0,
+    lt_scale_lp_va: u64 = 0,
+    lt_scale_bi_va: u64 = 0,
+    lt_part_vals: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    lt_part_ids: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    lt_part_ml: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    lt_cand_ids: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    lt_cand_lp: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    lt_u: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    lt_v: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    lt_unary: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    lt_hfeat: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    lt_scores: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    lt_tree_mask: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
 
     draft_logits: arena_mod.VramSlice,
     draft_preds: arena_mod.VramSlice,
@@ -138,6 +172,12 @@ pub const SoloSpecRankRuntime = struct {
     carry_wts_host: hal.GpuBuf,
 
     draft_snap_pool: arena_mod.VramSlice,
+    kcomp_snap_off: usize = 0,
+    kcomp_snap_slot_bytes: usize = 0,
+    kcomp_compress_ratio: u32 = 0,
+    kcomp_row_bytes: usize = 0,
+    kcomp_saved_blk_start: usize = 0,
+    kcomp_saved_bytes: usize = 0,
     snap_pools: [NUM_BANK_POOLS]arena_mod.VramSlice,
     snap_descs_buf: hal.GpuBuf,
     snap_descs_host: []abi.Hix2BatchCopyDesc,
@@ -151,6 +191,8 @@ pub const SoloSpecRankRuntime = struct {
         sh: types.Qwen4ShardingPlan,
         ref_slot: *const types.Qwen4SeqSlot,
         bundle: *const adapter_mod.AdapterBundleHost,
+        lt_weights: ?*const litetree_mod.LiteTreeWeightsHost,
+        block_cap_override: usize,
     ) !SoloSpecRankRuntime {
         const H: u32 = mc.hidden_size;
         const D: u32 = mc.head_dim;
@@ -182,7 +224,20 @@ pub const SoloSpecRankRuntime = struct {
             lora_vram += std.mem.alignForward(usize, @as(usize, p.r) * dims.in_dim * 2, 256) + 256;
             lora_vram += std.mem.alignForward(usize, @as(usize, dims.out_dim) * p.r * 2, 256) + 256;
         }
-        const block_cap: usize = @max(@as(usize, 2), @min(@as(usize, bundle.cfg.block_size), MAX_SOLOSPEC_BLOCK));
+        const block_cap: usize = @max(@as(usize, 2), @min(block_cap_override, MAX_SOLOSPEC_BLOCK));
+        const kcomp_row_bytes: usize = @as(usize, mc.indexer_head_dim) * 2;
+        const max_kcomp_blks: usize = if (mc.indexer_compress_ratio > 0 and kcomp_row_bytes > 0)
+            ((block_cap + @as(usize, mc.indexer_compress_ratio) - 1) / @as(usize, mc.indexer_compress_ratio)) + 1
+        else
+            0;
+        const kcomp_snap_slot_bytes: usize = if (max_kcomp_blks > 0)
+            std.mem.alignForward(usize, max_kcomp_blks * kcomp_row_bytes, 256)
+        else
+            0;
+        const kcomp_total_bytes: usize = ref_slot.qsa_idx_k_comp.len * kcomp_snap_slot_bytes;
+        if (kcomp_total_bytes > 0) {
+            max_snap_descs += ref_slot.qsa_idx_k_comp.len;
+        }
         const runtime_scratch = adapter_mod.computeSoloSpecRuntimeScratchBytesForBlock(
             block_cap,
             bundle.cfg.r,
@@ -191,7 +246,19 @@ pub const SoloSpecRankRuntime = struct {
             fixed_snap_stride,
             1 + NUM_BANK_POOLS,
         );
-        const total_vram = lora_vram + runtime_scratch;
+        const lt_vram: usize = if (lt_weights) |ltw|
+            adapter_mod.computeSoloSpecLiteTreeVramBytes(.{
+                .d_embed = ltw.cfg.d_embed,
+                .depth = ltw.cfg.depth,
+                .topk = ltw.cfg.topk,
+                .r = ltw.cfg.r,
+                .d_h = ltw.cfg.d_h,
+                .hid = ltw.cfg.hid,
+                .m_h = ltw.cfg.m_h,
+            }, block_cap)
+        else
+            0;
+        const total_vram = lora_vram + runtime_scratch + lt_vram + kcomp_total_bytes + 4096;
 
         var arena = try arena_mod.VramArena.init(device, dev_idx, total_vram, mem_kind);
         errdefer arena.deinit(device);
@@ -240,6 +307,69 @@ pub const SoloSpecRankRuntime = struct {
         const lora_mid = try arena.alloc(sz_mid, 256);
         const draft_in_ids_dev = try arena.alloc(sz_in_ids, 256);
         const draft_in_wts_dev = try arena.alloc(sz_in_wts, 256);
+        const row_weights_dev = try arena.alloc(MAX_SOLOSPEC_BLOCK * 4 + 64, 256);
+        const eff_rw = bundle.cfg.effectiveRowWeights(MAX_SOLOSPEC_BLOCK);
+        try arena.copyIn(device, row_weights_dev, std.mem.sliceAsBytes(&eff_rw));
+
+        var lt_wu_va: u64 = 0;
+        var lt_wv_va: u64 = 0;
+        var lt_w_unary_va: u64 = 0;
+        var lt_wh_va: u64 = 0;
+        var lt_pos_emb_va: u64 = 0;
+        var lt_mlp0_w_va: u64 = 0;
+        var lt_mlp0_b_va: u64 = 0;
+        var lt_mlp2_w_va: u64 = 0;
+        var lt_mlp2_b_va: u64 = 0;
+        var lt_scale_lp_va: u64 = 0;
+        var lt_scale_bi_va: u64 = 0;
+        var lt_part_vals: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+        var lt_part_ids: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+        var lt_part_ml: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+        var lt_cand_ids: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+        var lt_cand_lp: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+        var lt_u: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+        var lt_v: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+        var lt_unary: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+        var lt_hfeat: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+        var lt_scores: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+        var lt_tree_mask: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+        if (lt_weights) |ltw| {
+            const up = struct {
+                fn f32Slice(ar: *arena_mod.VramArena, dev: hal.DeviceHAL, vals: []const f32) !u64 {
+                    const bytes = std.mem.sliceAsBytes(vals);
+                    const s = try ar.alloc(@max(bytes.len, 64), 256);
+                    try ar.copyIn(dev, s, bytes);
+                    return s.va;
+                }
+            };
+            lt_wu_va = try up.f32Slice(&arena, device, ltw.wu);
+            lt_wv_va = try up.f32Slice(&arena, device, ltw.wv);
+            lt_w_unary_va = try up.f32Slice(&arena, device, ltw.w_unary);
+            lt_wh_va = try up.f32Slice(&arena, device, ltw.wh);
+            lt_pos_emb_va = try up.f32Slice(&arena, device, ltw.pos_emb);
+            lt_mlp0_w_va = try up.f32Slice(&arena, device, ltw.mlp0_w);
+            lt_mlp0_b_va = try up.f32Slice(&arena, device, ltw.mlp0_b);
+            lt_mlp2_w_va = try up.f32Slice(&arena, device, ltw.mlp2_w);
+            lt_mlp2_b_va = try up.f32Slice(&arena, device, &.{ltw.mlp2_b});
+            lt_scale_lp_va = try up.f32Slice(&arena, device, &.{ltw.scale_lp});
+            lt_scale_bi_va = try up.f32Slice(&arena, device, &.{ltw.scale_bi});
+
+            const lt_depth: usize = @max(@as(usize, 1), @min(block_cap -| 1, @as(usize, ltw.cfg.depth)));
+            const lt_k: usize = @intCast(ltw.cfg.topk);
+            const lt_r: usize = @intCast(ltw.cfg.r);
+            const lt_mh: usize = @intCast(ltw.cfg.m_h);
+            lt_part_vals = try arena.alloc(lt_depth * CARRY_PARTS * lt_k * 4 + 256, 256);
+            lt_part_ids = try arena.alloc(lt_depth * CARRY_PARTS * lt_k * 4 + 256, 256);
+            lt_part_ml = try arena.alloc(lt_depth * CARRY_PARTS * 8 + 256, 256);
+            lt_cand_ids = try arena.alloc(lt_depth * lt_k * 4 + 256, 256);
+            lt_cand_lp = try arena.alloc(lt_depth * lt_k * 4 + 256, 256);
+            lt_u = try arena.alloc((lt_depth * lt_k + 1) * lt_r * 4 + 256, 256);
+            lt_v = try arena.alloc(lt_depth * lt_k * lt_r * 4 + 256, 256);
+            lt_unary = try arena.alloc(lt_depth * lt_k * 4 + 256, 256);
+            lt_hfeat = try arena.alloc(lt_depth * lt_mh * 4 + 256, 256);
+            lt_scores = try arena.alloc(lt_depth * (lt_k + 1) * lt_k * 4 + 256, 256);
+            lt_tree_mask = try arena.alloc(MAX_SOLOSPEC_BLOCK * 8 + 64, 256);
+        }
         const draft_logits = try arena.alloc(sz_logits, 256);
         const draft_preds = try arena.alloc(sz_preds, 256);
         const verify_final_h = try arena.alloc(sz_vfh, 256);
@@ -253,7 +383,7 @@ pub const SoloSpecRankRuntime = struct {
         const carry_part_ids = try arena.alloc(sz_cpart, 256);
         const carry_ids = try arena.alloc(sz_cvec, 256);
         const carry_wts = try arena.alloc(sz_cvec, 256);
-        const draft_snap_pool = try arena.alloc(@max(fixed_snap_stride, 64), 256);
+        const draft_snap_pool = try arena.alloc(@max(fixed_snap_stride + kcomp_total_bytes, 64), 256);
         var snap_pools: [NUM_BANK_POOLS]arena_mod.VramSlice = undefined;
         for (0..NUM_BANK_POOLS) |bi| {
             snap_pools[bi] = try arena.alloc(@max(fixed_snap_stride, 64), 256);
@@ -286,6 +416,29 @@ pub const SoloSpecRankRuntime = struct {
             .lora_mid = lora_mid,
             .draft_in_ids_dev = draft_in_ids_dev,
             .draft_in_wts_dev = draft_in_wts_dev,
+            .row_weights_dev = row_weights_dev,
+            .lt_wu_va = lt_wu_va,
+            .lt_wv_va = lt_wv_va,
+            .lt_w_unary_va = lt_w_unary_va,
+            .lt_wh_va = lt_wh_va,
+            .lt_pos_emb_va = lt_pos_emb_va,
+            .lt_mlp0_w_va = lt_mlp0_w_va,
+            .lt_mlp0_b_va = lt_mlp0_b_va,
+            .lt_mlp2_w_va = lt_mlp2_w_va,
+            .lt_mlp2_b_va = lt_mlp2_b_va,
+            .lt_scale_lp_va = lt_scale_lp_va,
+            .lt_scale_bi_va = lt_scale_bi_va,
+            .lt_part_vals = lt_part_vals,
+            .lt_part_ids = lt_part_ids,
+            .lt_part_ml = lt_part_ml,
+            .lt_cand_ids = lt_cand_ids,
+            .lt_cand_lp = lt_cand_lp,
+            .lt_u = lt_u,
+            .lt_v = lt_v,
+            .lt_unary = lt_unary,
+            .lt_hfeat = lt_hfeat,
+            .lt_scores = lt_scores,
+            .lt_tree_mask = lt_tree_mask,
             .draft_logits = draft_logits,
             .draft_preds = draft_preds,
             .draft_preds_host = draft_preds_host,
@@ -306,6 +459,10 @@ pub const SoloSpecRankRuntime = struct {
             .carry_ids_host = carry_ids_host,
             .carry_wts_host = carry_wts_host,
             .draft_snap_pool = draft_snap_pool,
+            .kcomp_snap_off = fixed_snap_stride,
+            .kcomp_snap_slot_bytes = kcomp_snap_slot_bytes,
+            .kcomp_compress_ratio = mc.indexer_compress_ratio,
+            .kcomp_row_bytes = kcomp_row_bytes,
             .snap_pools = snap_pools,
             .snap_descs_buf = snap_descs_buf,
             .snap_descs_host = snap_descs_host,
@@ -325,7 +482,31 @@ pub const SoloSpecRankRuntime = struct {
         self.arena.deinit(device);
     }
 
-    pub fn submitPoolStateCopy(
+    fn flushSnapCopyDescs(
+        self: *SoloSpecRankRuntime,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        batch_copy_u32: hal.KernelDesc,
+        n_descs: usize,
+        opts: hal.DispatchOpts,
+    ) !void {
+        if (n_descs == 0) return;
+        const bytes = n_descs * @sizeOf(abi.Hix2BatchCopyDesc);
+        if (self.snap_descs_buf.host_ptr) |hp| {
+            @memcpy(hp[0..bytes], std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+        } else {
+            try device.copyH2D(self.snap_descs_buf, 0, std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
+        }
+        const args = abi.Hix2BatchCopyArgs{
+            .descs_va = self.snap_descs_buf.va,
+            .num_descs = @intCast(n_descs),
+            .pad = 0,
+        };
+        try device.submitKernelEx(q, batch_copy_u32, .{ @intCast(n_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+    }
+
+    pub fn submitPoolStateCopyEx(
         self: *SoloSpecRankRuntime,
         device: hal.DeviceHAL,
         q: hal.QueueHandle,
@@ -333,6 +514,9 @@ pub const SoloSpecRankRuntime = struct {
         sl: *const types.Qwen4SeqSlot,
         pool_va: u64,
         is_save: bool,
+        include_kcomp: bool,
+        kcomp_pos_start: usize,
+        kcomp_span_len: usize,
         opts: hal.DispatchOpts,
     ) !void {
         var n_descs: usize = 0;
@@ -363,20 +547,99 @@ pub const SoloSpecRankRuntime = struct {
                 off += std.mem.alignForward(usize, s.size, 256);
             }
         }
-        if (n_descs == 0) return;
-        const bytes = n_descs * @sizeOf(abi.Hix2BatchCopyDesc);
-        if (self.snap_descs_buf.host_ptr) |hp| {
-            @memcpy(hp[0..bytes], std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
-            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
-        } else {
-            try device.copyH2D(self.snap_descs_buf, 0, std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
+        if (include_kcomp and self.kcomp_snap_slot_bytes > 0 and sl.qsa_idx_k_comp.len > 0) {
+            if (is_save) {
+                var saved_blk: usize = 0;
+                var saved_bytes: usize = 0;
+                for (sl.qsa_idx_k_comp, 0..) |s, qi| {
+                    if (computeKcompSnapRange(
+                        kcomp_pos_start,
+                        kcomp_span_len,
+                        self.kcomp_compress_ratio,
+                        self.kcomp_row_bytes,
+                        s.size,
+                        self.kcomp_snap_slot_bytes,
+                    )) |kr| {
+                        const snap_va = pool_va + self.kcomp_snap_off + qi * self.kcomp_snap_slot_bytes;
+                        self.snap_descs_host[n_descs] = .{
+                            .src_va = s.va + kr.tensor_off,
+                            .dst_va = snap_va,
+                            .count_u32 = @intCast(kr.copy_bytes / 4),
+                            .pad = 0,
+                        };
+                        n_descs += 1;
+                        saved_blk = kr.blk_start;
+                        saved_bytes = kr.copy_bytes;
+                    }
+                }
+                self.kcomp_saved_blk_start = saved_blk;
+                self.kcomp_saved_bytes = saved_bytes;
+            } else if (self.kcomp_saved_bytes > 0) {
+                for (sl.qsa_idx_k_comp, 0..) |s, qi| {
+                    const tensor_off = self.kcomp_saved_blk_start * self.kcomp_row_bytes;
+                    if (s.size <= tensor_off) continue;
+                    const copy_bytes = @min(self.kcomp_saved_bytes, s.size - tensor_off);
+                    if (copy_bytes == 0 or (copy_bytes % 4) != 0) continue;
+                    const snap_va = pool_va + self.kcomp_snap_off + qi * self.kcomp_snap_slot_bytes;
+                    self.snap_descs_host[n_descs] = .{
+                        .src_va = snap_va,
+                        .dst_va = s.va + tensor_off,
+                        .count_u32 = @intCast(copy_bytes / 4),
+                        .pad = 0,
+                    };
+                    n_descs += 1;
+                }
+            }
         }
-        const args = abi.Hix2BatchCopyArgs{
-            .descs_va = self.snap_descs_buf.va,
-            .num_descs = @intCast(n_descs),
-            .pad = 0,
-        };
-        try device.submitKernelEx(q, batch_copy_u32, .{ @intCast(n_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        try self.flushSnapCopyDescs(device, q, batch_copy_u32, n_descs, opts);
+    }
+
+    pub fn submitPoolStateCopy(
+        self: *SoloSpecRankRuntime,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        batch_copy_u32: hal.KernelDesc,
+        sl: *const types.Qwen4SeqSlot,
+        pool_va: u64,
+        is_save: bool,
+        opts: hal.DispatchOpts,
+    ) !void {
+        try self.submitPoolStateCopyEx(device, q, batch_copy_u32, sl, pool_va, is_save, false, 0, 0, opts);
+    }
+
+    pub fn submitKcompRestoreDirty(
+        self: *SoloSpecRankRuntime,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        batch_copy_u32: hal.KernelDesc,
+        sl: *const types.Qwen4SeqSlot,
+        dirty_pos_start: usize,
+        dirty_end_excl: usize,
+        opts: hal.DispatchOpts,
+    ) !void {
+        if (self.kcomp_snap_slot_bytes == 0 or self.kcomp_saved_bytes == 0 or sl.qsa_idx_k_comp.len == 0) return;
+        var n_descs: usize = 0;
+        for (sl.qsa_idx_k_comp, 0..) |s, qi| {
+            if (computeKcompRestoreSlice(
+                self.kcomp_saved_blk_start,
+                self.kcomp_saved_bytes,
+                dirty_pos_start,
+                dirty_end_excl,
+                self.kcomp_compress_ratio,
+                self.kcomp_row_bytes,
+                s.size,
+            )) |rs| {
+                const snap_va = self.draft_snap_pool.va + self.kcomp_snap_off + qi * self.kcomp_snap_slot_bytes;
+                self.snap_descs_host[n_descs] = .{
+                    .src_va = snap_va + rs.snap_rel_off,
+                    .dst_va = s.va + rs.tensor_off,
+                    .count_u32 = @intCast(rs.copy_bytes / 4),
+                    .pad = 0,
+                };
+                n_descs += 1;
+            }
+        }
+        try self.flushSnapCopyDescs(device, q, batch_copy_u32, n_descs, opts);
     }
 
     pub fn submitBankStateCopy(
@@ -457,6 +720,10 @@ pub const SoloSpecRuntime = struct {
     allocator: std.mem.Allocator,
     cfg: adapter_mod.AdapterConfig,
     mask_token_id: u32,
+    litetree_mode: litetree_mod.LiteTreeMode = .auto,
+    block_mode: litetree_mod.SoloSpecBlockMode = .auto,
+    litetree_active: bool = false,
+    litetree_cfg: litetree_mod.LiteTreeConfig = .{},
     ranks: []SoloSpecRankRuntime,
     slots: []SoloSpecSlotState,
     verify_scratch: spec.VerifyScratch = .{},
@@ -471,11 +738,35 @@ pub const SoloSpecRuntime = struct {
         engine: anytype,
         adapter_dir: []const u8,
         cli_mask_token_id: ?u32,
+        litetree_mode: litetree_mod.LiteTreeMode,
+        block_mode: litetree_mod.SoloSpecBlockMode,
     ) !SoloSpecRuntime {
         var bundle = try adapter_mod.loadAdapterDir(allocator, io, adapter_dir);
         defer bundle.deinit();
 
         const mc = &engine.w.mc;
+        if (bundle.cfg.moe_top_k) |ak| {
+            if (ak == 0 or ak > mc.n_routed_experts or ak > adapter_mod.MAX_SOLOSPEC_MOE_TOPK) {
+                return error.InvalidSoloSpecMoeTopK;
+            }
+        }
+        const adapter_block_size = bundle.cfg.block_size;
+        const banked_eligible = isBankedVerifyEligibleForConfig(
+            engine.w.expert_pager != null,
+            engine.qsa_ws != null,
+            engine.w.num_ple_layers,
+            mc.ple_conv_kernel_size,
+            mc.ngram_size,
+            mc.indexer_compress_ratio,
+        );
+        bundle.cfg.block_size = litetree_mod.resolveEffectiveBlockSize(
+            block_mode,
+            adapter_block_size,
+            banked_eligible,
+            NUM_VERIFY_BANKS,
+            MAX_SOLOSPEC_BLOCK,
+        );
+
         const mask_tok_id: u32 = bundle.cfg.mask_token_id orelse cli_mask_token_id orelse blk: {
             // Default Qwen3.5/3.6/3.8 <|fim_pad|> ID when config/tokenizer omitted.
             if (mc.vocab_size > 248077) break :blk 248077;
@@ -484,12 +775,36 @@ pub const SoloSpecRuntime = struct {
         if (mask_tok_id >= mc.vocab_size) return error.InvalidSoloSpecMaskTokenId;
         bundle.cfg.mask_token_id = mask_tok_id;
 
+        var lt_weights_opt: ?litetree_mod.LiteTreeWeightsHost = null;
+        defer if (lt_weights_opt) |*lw| lw.deinit();
+        const want_lt = (litetree_mode == .on) or (litetree_mode == .auto and (bundle.cfg.litetree_enabled or bundle.cfg.has_litetree));
+        if (want_lt) {
+            lt_weights_opt = try litetree_mod.loadLiteTreeWeightsFromAdapterDir(
+                allocator,
+                io,
+                adapter_dir,
+                bundle.cfg.litetreeDepth15Path(),
+                bundle.cfg.litetreeDepth31Path(),
+                @intCast(bundle.cfg.block_size),
+            );
+            if (lt_weights_opt) |*lw| {
+                if (lw.cfg.d_embed != mc.hidden_size or lw.cfg.d_h != mc.hidden_size) {
+                    if (litetree_mode == .on) return error.LiteTreeDimMismatch;
+                    lw.deinit();
+                    lt_weights_opt = null;
+                }
+            } else if (litetree_mode == .on) {
+                return error.MissingLiteTreeWeights;
+            }
+        }
+
         const w: usize = @intCast(engine.tp_world);
         const ranks = try allocator.alloc(SoloSpecRankRuntime, w);
         errdefer allocator.free(ranks);
         var inited: usize = 0;
         errdefer for (ranks[0..inited]) |*rr| rr.deinit(allocator, engine.device);
 
+        const lt_ptr: ?*const litetree_mod.LiteTreeWeightsHost = if (lt_weights_opt) |*lw| lw else null;
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             ranks[r] = try SoloSpecRankRuntime.init(
@@ -501,6 +816,8 @@ pub const SoloSpecRuntime = struct {
                 rk.w.sh,
                 &rk.slots[0],
                 &bundle,
+                lt_ptr,
+                @intCast(bundle.cfg.block_size),
             );
             inited = r + 1;
         }
@@ -510,10 +827,31 @@ pub const SoloSpecRuntime = struct {
         errdefer allocator.free(slots);
         for (slots) |*sl| sl.* = .{};
 
+        const lt_active = (lt_weights_opt != null);
+        const eff_banked_for_block = banked_eligible and (bundle.cfg.block_size <= NUM_VERIFY_BANKS);
+        std.debug.print(
+            "[solospec] block_w={d} (mode={s}, adapter={d}, banked_verify={s}), litetree={s} (mode={s}), moe_routing={s}, ple_draft={s}, qsa_draft={s}\n",
+            .{
+                bundle.cfg.block_size,
+                litetree_mod.soloSpecBlockModeName(block_mode),
+                adapter_block_size,
+                if (eff_banked_for_block) "on" else "off",
+                if (lt_active) "on" else "off",
+                litetree_mod.liteTreeModeName(litetree_mode),
+                @tagName(bundle.cfg.moe_routing),
+                @tagName(bundle.cfg.ple_draft_input_mode),
+                @tagName(bundle.cfg.qsa_draft_attention),
+            },
+        );
+
         return .{
             .allocator = allocator,
             .cfg = bundle.cfg,
             .mask_token_id = mask_tok_id,
+            .litetree_mode = litetree_mode,
+            .block_mode = block_mode,
+            .litetree_active = lt_active,
+            .litetree_cfg = if (lt_weights_opt) |lw| lw.cfg else .{},
             .ranks = ranks,
             .slots = slots,
         };
@@ -804,13 +1142,21 @@ pub const SoloSpecRuntime = struct {
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             const rr = &self.ranks[r];
-            try rr.submitPoolStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], rr.draft_snap_pool.va, true, q_pipe);
+            try rr.submitPoolStateCopyEx(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], rr.draft_snap_pool.va, true, true, pos_before, block_w, q_pipe);
         }
 
-        // Temporarily populate dummy/carry tokens so history matches block_w during Draft+Verify.
+        // Temporarily populate PLE draft tokens (top1 carry or mask) matching adapter training.
         const orig_hist_len = sl.history.items.len;
         var dummy_draft_pad: [MAX_SOLOSPEC_BLOCK]u32 = undefined;
-        @memset(dummy_draft_pad[0..k_draft], self.mask_token_id);
+        adapter_mod.fillPleDraftPad(
+            self.cfg.ple_draft_input_mode,
+            self.mask_token_id,
+            k_draft,
+            ss.has_carry,
+            ss.carry_len,
+            &ss.carry_ids,
+            dummy_draft_pad[0..k_draft],
+        );
         try sl.history.appendSlice(engine.allocator, dummy_draft_pad[0..k_draft]);
         errdefer sl.history.items.len = orig_hist_len;
 
@@ -860,7 +1206,7 @@ pub const SoloSpecRuntime = struct {
                 .tp_val_vas = d_tp_val_vas,
                 .tp_idx_vas = d_tp_idx_vas,
                 .need_full_logits = is_stoch,
-                .solospec_bidir = true,
+                .solospec_bidir = adapter_mod.isQsaBidirDraftActive(true, self.cfg.qsa_draft_attention),
                 .solospec_mask_token_id = self.mask_token_id,
                 .solospec_carry_topk = 1,
                 .solospec_carry_part_vals_vas = if (!is_stoch) d_cpart_v_vas else @splat(0),
@@ -921,11 +1267,41 @@ pub const SoloSpecRuntime = struct {
             }
         }
 
-        // Restore live slot state cleanly to pre-draft `pos_before` before Pass 2 Verify.
+        // Restore live slot state cleanly to pre-draft `pos_before` (including touched k_comp blocks) before Pass 2 Verify.
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             const rr = &self.ranks[r];
-            try rr.submitPoolStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], rr.draft_snap_pool.va, false, q_pipe);
+            try rr.submitPoolStateCopyEx(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], rr.draft_snap_pool.va, false, true, pos_before, block_w, q_pipe);
+        }
+
+        // Optional LiteTree GPU head re-scoring & greedy tree construction (when active & room >= 3).
+        if (self.litetree_active and k_draft >= 2 and
+            self.litetree_cfg.r <= 512 and self.litetree_cfg.m_h <= 64 and
+            self.litetree_cfg.topk <= abi.HIX2_SOLOSPEC_MAX_LITETREE_K)
+        {
+            if (try self.buildLiteTreePlanGpu(engine, anchor_tok, block_w)) |plan| {
+                if (!plan.isDegenerateChain()) {
+                    return try self.runLiteTreeBranchVerify(
+                        engine,
+                        sl,
+                        ss,
+                        &plan,
+                        pos_before,
+                        orig_hist_len,
+                        block_w,
+                        topk,
+                        is_stoch,
+                        req_rng,
+                        snap_sched,
+                    );
+                }
+                // Degenerate chain tree: only replace proposals on greedy decode.
+                // On stochastic decode, verifyStochasticRows reads the original sampled draft
+                // distribution, so replacing sampled tokens with deterministic tree tokens biases output.
+                if (!is_stoch) {
+                    applyDegenerateChainTokens(draft_toks[0..k_draft], &plan);
+                }
+            }
         }
 
         // Update proposal & history for Pass 2 Verify.
@@ -934,13 +1310,17 @@ pub const SoloSpecRuntime = struct {
 
         // --- PASS 2: Verify (LoRA OFF + Causal attention) ---
         const use_banked_verify: bool = (block_w <= NUM_VERIFY_BANKS and
-            engine.w.expert_pager == null and
-            engine.qsa_ws == null and
+            isBankedVerifyEligibleForConfig(
+                engine.w.expert_pager != null,
+                engine.qsa_ws != null,
+                engine.w.num_ple_layers,
+                mc.ple_conv_kernel_size,
+                mc.ngram_size,
+                mc.indexer_compress_ratio,
+            ) and
             sl.mrope_pos.len == 0 and
             sl.vis_emb.len == 0 and
-            sl.rope_delta == 0 and
-            (engine.w.num_ple_layers == 0 or (mc.ple_conv_kernel_size -| 1) * @max(@as(u32, 1), mc.ngram_size) <= 16) and
-            mc.indexer_compress_ratio <= 16);
+            sl.rope_delta == 0);
 
         var base_bank: u8 = 0;
         var snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0));
@@ -1094,6 +1474,15 @@ pub const SoloSpecRuntime = struct {
         if (use_banked_verify) {
             if (commit_n < block_w) {
                 engine.truncateSequenceAllRanks(sl.slot_idx, pos_before + commit_n);
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    try self.ranks[r].submitKcompRestoreDirty(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], pos_before + commit_n, pos_before + block_w, q_pipe);
+                    try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                }
             }
             self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % NUM_VERIFY_BANKS);
         } else if (commit_n < block_w) {
@@ -1108,9 +1497,10 @@ pub const SoloSpecRuntime = struct {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
                 if (snap_bank == 0) {
-                    try rr.submitPoolStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], rr.draft_snap_pool.va, false, q_pipe);
+                    try rr.submitPoolStateCopyEx(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], rr.draft_snap_pool.va, false, true, pos_before, block_w, q_pipe);
                 } else {
                     try rr.submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], @intCast(snap_bank), false, q_pipe);
+                    try rr.submitKcompRestoreDirty(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], pos_before + snap_off, pos_before + block_w, q_pipe);
                 }
                 try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
             }
@@ -1202,7 +1592,555 @@ pub const SoloSpecRuntime = struct {
             out_carry_wts,
         );
     }
+
+    fn buildLiteTreePlanGpu(
+        self: *SoloSpecRuntime,
+        engine: anytype,
+        root_id: u32,
+        block_w: usize,
+    ) !?litetree_mod.TreePlan {
+        const w: usize = @intCast(engine.tp_world);
+        const mc = &engine.w.mc;
+        const depth: u32 = @intCast(@min(block_w -| 1, @as(usize, self.litetree_cfg.depth)));
+        const k_cand: u32 = self.litetree_cfg.topk;
+        if (depth == 0 or k_cand == 0 or k_cand > abi.HIX2_SOLOSPEC_MAX_LITETREE_K) return null;
+        const n_parts: u32 = abi.HIX2_SOLOSPEC_CARRY_PARTS;
+
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            const rr = &self.ranks[r];
+            const v_loc: u32 = rk.w.sh.vocab_local;
+            const local_mask_tok: u32 = if (self.mask_token_id >= rk.w.sh.vocab_start and
+                self.mask_token_id < rk.w.sh.vocab_start + v_loc)
+                self.mask_token_id - rk.w.sh.vocab_start
+            else
+                std.math.maxInt(u32);
+            const cp_args = abi.Hix2SoloSpecLiteTreeCandPartArgs{
+                .logits_va = rr.draft_logits.va,
+                .part_vals_va = rr.lt_part_vals.va,
+                .part_ids_va = rr.lt_part_ids.va,
+                .part_ml_va = rr.lt_part_ml.va,
+                .m_draft = depth,
+                .vocab_size = v_loc,
+                .num_parts = n_parts,
+                .k_cand = k_cand,
+                .mask_token_id = local_mask_tok,
+                .softcap = mc.final_logit_softcapping,
+            };
+            try engine.device.submitKernelEx(rk.q, rk.k.solospec.litetree_cand_part, .{ n_parts, depth, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_args), null, q_pipe);
+        }
+
+        const dk: usize = @as(usize, depth) * @as(usize, k_cand);
+        const cand_ids_host = try self.allocator.alloc(u32, dk);
+        defer self.allocator.free(cand_ids_host);
+        const cand_lp_host = try self.allocator.alloc(f32, dk);
+        defer self.allocator.free(cand_lp_host);
+
+        const rk0 = engine.rankAt(0);
+        const rr0 = &self.ranks[0];
+        if (w == 1) {
+            const cf_args = abi.Hix2SoloSpecLiteTreeCandFinalArgs{
+                .part_vals_va = rr0.lt_part_vals.va,
+                .part_ids_va = rr0.lt_part_ids.va,
+                .part_ml_va = rr0.lt_part_ml.va,
+                .out_ids_va = rr0.lt_cand_ids.va,
+                .out_lp_va = rr0.lt_cand_lp.va,
+                .m_draft = depth,
+                .num_parts = n_parts,
+                .k_cand = k_cand,
+                .pad = 0,
+            };
+            try engine.device.submitKernelEx(rk0.q, rk0.k.solospec.litetree_cand_final, .{ depth, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cf_args), null, q_pipe);
+        } else {
+            // Wait for litetree_cand_part on all TP ranks before reading partial results to host.
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+            }
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+            }
+            // TP>1: merge per-rank part top-K & online log_sum_exp cleanly on host (few hundred KB) and upload to rank 0.
+            const per_rank = dk * n_parts;
+            const ml_per_rank = @as(usize, depth) * n_parts * 2;
+            const all_vals = try self.allocator.alloc(f32, w * per_rank);
+            defer self.allocator.free(all_vals);
+            const all_ids = try self.allocator.alloc(u32, w * per_rank);
+            defer self.allocator.free(all_ids);
+            const all_ml = try self.allocator.alloc(f32, w * ml_per_rank);
+            defer self.allocator.free(all_ml);
+            for (0..w) |r| {
+                const rr = &self.ranks[r];
+                try rr.arena.copyOut(engine.device, std.mem.sliceAsBytes(all_vals[r * per_rank ..][0..per_rank]), .{
+                    .va = rr.lt_part_vals.va,
+                    .offset = rr.lt_part_vals.offset,
+                    .size = per_rank * 4,
+                });
+                try rr.arena.copyOut(engine.device, std.mem.sliceAsBytes(all_ids[r * per_rank ..][0..per_rank]), .{
+                    .va = rr.lt_part_ids.va,
+                    .offset = rr.lt_part_ids.offset,
+                    .size = per_rank * 4,
+                });
+                try rr.arena.copyOut(engine.device, std.mem.sliceAsBytes(all_ml[r * ml_per_rank ..][0..ml_per_rank]), .{
+                    .va = rr.lt_part_ml.va,
+                    .offset = rr.lt_part_ml.offset,
+                    .size = ml_per_rank * 4,
+                });
+            }
+            const rc_n: usize = @as(usize, n_parts) * @as(usize, k_cand);
+            for (0..@as(usize, depth)) |d| {
+                var gmax: f32 = -1.0e30;
+                for (0..w) |r| {
+                    for (0..n_parts) |p| {
+                        const ml = all_ml[r * ml_per_rank + (d * n_parts + p) * 2 ..][0..2];
+                        if (ml[1] > 0.0 and ml[0] > gmax) gmax = ml[0];
+                    }
+                }
+                var gsum: f64 = 0.0;
+                for (0..w) |r| {
+                    for (0..n_parts) |p| {
+                        const ml = all_ml[r * ml_per_rank + (d * n_parts + p) * 2 ..][0..2];
+                        if (ml[1] > 0.0) gsum += @as(f64, ml[1]) * @exp(@as(f64, ml[0] - gmax));
+                    }
+                }
+                const lse: f32 = gmax + @as(f32, @floatCast(@log(@max(gsum, 1e-30))));
+                var best_v: [abi.HIX2_SOLOSPEC_MAX_LITETREE_K]f32 = @splat(-1.0e30);
+                var best_id: [abi.HIX2_SOLOSPEC_MAX_LITETREE_K]u32 = @splat(std.math.maxInt(u32));
+                for (0..w) |r| {
+                    const v_off = engine.rankAt(r).w.sh.vocab_start;
+                    const base = r * per_rank + d * rc_n;
+                    for (0..rc_n) |ci| {
+                        const rid = all_ids[base + ci];
+                        if (rid == std.math.maxInt(u32)) continue;
+                        const gid = rid + v_off;
+                        const val = all_vals[base + ci];
+                        var dup = false;
+                        for (0..@as(usize, k_cand)) |k| {
+                            if (best_id[k] == gid) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) continue;
+                        var ins: ?usize = null;
+                        for (0..@as(usize, k_cand)) |k| {
+                            if (val > best_v[k] or (val == best_v[k] and gid < best_id[k])) {
+                                ins = k;
+                                break;
+                            }
+                        }
+                        if (ins) |pos| {
+                            var j: usize = k_cand - 1;
+                            while (j > pos) : (j -= 1) {
+                                best_v[j] = best_v[j - 1];
+                                best_id[j] = best_id[j - 1];
+                            }
+                            best_v[pos] = val;
+                            best_id[pos] = gid;
+                        }
+                    }
+                }
+                for (0..@as(usize, k_cand)) |k| {
+                    cand_ids_host[d * k_cand + k] = best_id[k];
+                    cand_lp_host[d * k_cand + k] = best_v[k] - lse;
+                }
+            }
+            try rr0.arena.copyIn(engine.device, rr0.lt_cand_ids, std.mem.sliceAsBytes(cand_ids_host));
+            try rr0.arena.copyIn(engine.device, rr0.lt_cand_lp, std.mem.sliceAsBytes(cand_lp_host));
+        }
+
+        const proj_args = abi.Hix2SoloSpecLiteTreeProjArgs{
+            .embed_data_va = rk0.w.embed_row_i8.va,
+            .embed_scale_va = rk0.w.embed_row_scale.va,
+            .hidden_va = rr0.verify_final_h.va,
+            .cand_ids_va = rr0.lt_cand_ids.va,
+            .wu_va = rr0.lt_wu_va,
+            .wv_va = rr0.lt_wv_va,
+            .w_unary_va = rr0.lt_w_unary_va,
+            .wh_va = rr0.lt_wh_va,
+            .out_u_va = rr0.lt_u.va,
+            .out_v_va = rr0.lt_v.va,
+            .out_unary_va = rr0.lt_unary.va,
+            .out_hfeat_va = rr0.lt_hfeat.va,
+            .root_id = root_id,
+            .depth = depth,
+            .k_cand = k_cand,
+            .d_embed = self.litetree_cfg.d_embed,
+            .d_h = self.litetree_cfg.d_h,
+            .r_dim = self.litetree_cfg.r,
+            .m_h = self.litetree_cfg.m_h,
+            .embed_is_f16 = 0,
+            .vocab_size = mc.vocab_size,
+            .pad = 0,
+        };
+        try engine.device.submitKernelEx(rk0.q, rk0.k.solospec.litetree_proj, .{ depth * k_cand + 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&proj_args), null, q_pipe);
+
+        const score_args = abi.Hix2SoloSpecLiteTreeScoreArgs{
+            .u_va = rr0.lt_u.va,
+            .v_va = rr0.lt_v.va,
+            .unary_va = rr0.lt_unary.va,
+            .hfeat_va = rr0.lt_hfeat.va,
+            .pos_emb_va = rr0.lt_pos_emb_va,
+            .cand_lp_va = rr0.lt_cand_lp.va,
+            .mlp0_w_va = rr0.lt_mlp0_w_va,
+            .mlp0_b_va = rr0.lt_mlp0_b_va,
+            .mlp2_w_va = rr0.lt_mlp2_w_va,
+            .mlp2_b_va = rr0.lt_mlp2_b_va,
+            .scale_lp_va = rr0.lt_scale_lp_va,
+            .scale_bi_va = rr0.lt_scale_bi_va,
+            .out_scores_va = rr0.lt_scores.va,
+            .depth = depth,
+            .k_cand = k_cand,
+            .r_dim = self.litetree_cfg.r,
+            .m_h = self.litetree_cfg.m_h,
+            .hid_dim = self.litetree_cfg.hid,
+            .pad = 0,
+        };
+        try engine.device.submitKernelEx(rk0.q, rk0.k.solospec.litetree_score, .{ depth, k_cand + 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&score_args), null, q_pipe);
+        try engine.device.submitBarrier(rk0.q, &.{}, rk0.sig);
+        try engine.device.waitSignal(rk0.q, rk0.sig, 10_000_000_000);
+
+        if (w == 1) {
+            try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(cand_ids_host), .{
+                .va = rr0.lt_cand_ids.va,
+                .offset = rr0.lt_cand_ids.offset,
+                .size = dk * 4,
+            });
+            try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(cand_lp_host), .{
+                .va = rr0.lt_cand_lp.va,
+                .offset = rr0.lt_cand_lp.offset,
+                .size = dk * 4,
+            });
+        }
+        const scores_len: usize = @as(usize, depth) * (@as(usize, k_cand) + 1) * @as(usize, k_cand);
+        const scores_host = try self.allocator.alloc(f32, scores_len);
+        defer self.allocator.free(scores_host);
+        try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(scores_host), .{
+            .va = rr0.lt_scores.va,
+            .offset = rr0.lt_scores.offset,
+            .size = scores_len * 4,
+        });
+
+        const rec_nodes: usize = if (self.cfg.recommended_tree_nodes >= 2)
+            self.cfg.recommended_tree_nodes
+        else
+            litetree_mod.DEFAULT_RECOMMENDED_TREE_NODES;
+        const n_nodes = @min(rec_nodes, block_w);
+        return try litetree_mod.buildGreedyTreePlan(
+            cand_ids_host,
+            cand_lp_host,
+            depth,
+            k_cand,
+            root_id,
+            n_nodes,
+            scores_host,
+            litetree_mod.DEFAULT_STOCK_CANDIDATES,
+        );
+    }
+
+    /// Exact lossless branching tree Pass 2 verification on Qwen4 (GDN + PLE + QSA).
+    /// Because GDN and PLE evolve linear recurrent state along sequence positions, each root-to-leaf
+    /// branch is verified cleanly against `draft_snap_pool` with exact B=1 numerics (matching
+    /// `code_eval_qwen4.py` reference verification with zero batch-invariance drift), then the
+    /// winning longest accepted branch is committed to live slot state along with its prediction carry.
+    fn runLiteTreeBranchVerify(
+        self: *SoloSpecRuntime,
+        engine: anytype,
+        sl: *types.Qwen4SeqSlot,
+        ss: *SoloSpecSlotState,
+        plan: *const litetree_mod.TreePlan,
+        pos_before: usize,
+        orig_hist_len: usize,
+        block_w: usize,
+        topk: usize,
+        is_stoch: bool,
+        req_rng: *u64,
+        snap_sched: adapter_mod.StrideBankSchedule,
+    ) !bool {
+        _ = snap_sched;
+        const w: usize = @intCast(engine.tp_world);
+        const mc = &engine.w.mc;
+        const vocab_size: usize = @intCast(mc.vocab_size);
+        var p_nodes: [litetree_mod.MAX_TREE_NODES * litetree_mod.MAX_TREE_NODES]u32 = undefined;
+        var p_offs: [litetree_mod.MAX_TREE_NODES]usize = undefined;
+        var p_lens: [litetree_mod.MAX_TREE_NODES]usize = undefined;
+        const n_paths = plan.extractLeafPaths(&p_nodes, &p_offs, &p_lens);
+        if (n_paths == 0) return false;
+
+        var v_final_h_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var v_logits_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var v_preds_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var v_ap_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var v_ap_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var v_tp_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var v_tp_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var v_cpart_v_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var v_cpart_i_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var v_cids_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var v_cwts_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..w) |r| {
+            const rr = &self.ranks[r];
+            v_final_h_vas[r] = rr.verify_final_h.va;
+            v_logits_vas[r] = rr.verify_logits.va;
+            v_preds_vas[r] = if (r == 0) rr.verify_preds_host.va else rr.verify_preds.va;
+            v_ap_val_vas[r] = rr.verify_argmax_val.va;
+            v_ap_idx_vas[r] = rr.verify_argmax_idx.va;
+            v_tp_val_vas[r] = rr.verify_tp_val.va;
+            v_tp_idx_vas[r] = rr.verify_tp_idx.va;
+            v_cpart_v_vas[r] = rr.carry_part_vals.va;
+            v_cpart_i_vas[r] = rr.carry_part_ids.va;
+            v_cids_vas[r] = if (r == 0) rr.carry_ids_host.va else rr.carry_ids.va;
+            v_cwts_vas[r] = if (r == 0) rr.carry_wts_host.va else rr.carry_wts.va;
+        }
+
+        const need_p2p_verify = block_w * CARRY_PARTS * topk * 8;
+        const use_gpu_tp_carry_verify: bool = (w > 1) and blk_tpv: {
+            if (engine.tp_group) |*tpg| break :blk_tpv (need_p2p_verify <= tpg.max_bytes);
+            break :blk_tpv false;
+        };
+
+        var best_acc: usize = 0;
+        var best_bonus: u32 = 0;
+        var best_toks: [MAX_SOLOSPEC_BLOCK]u32 = @splat(0);
+        var best_carry_ids: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32 = @splat(self.mask_token_id);
+        var best_carry_wts: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32 = @splat(0.0);
+        var best_path_len: usize = 1;
+        var found_any = false;
+        var seen_nodes: u64 = 0;
+        var node_preds: [litetree_mod.MAX_TREE_NODES]u32 = @splat(0);
+        var branch_buf: []f32 = &.{};
+        defer if (branch_buf.len > 0) self.allocator.free(branch_buf);
+        if (is_stoch) {
+            try self.ensureStochasticHostBuffers(vocab_size);
+            try self.copyRankLogitsToHost(engine, self.draft_logits_host[0 .. block_w * vocab_size], block_w, true);
+            branch_buf = try self.allocator.alloc(f32, block_w * vocab_size);
+        }
+
+        var branch_toks: [MAX_SOLOSPEC_BLOCK]u32 = undefined;
+        for (0..n_paths) |bi| {
+            const plen = @min(p_lens[bi], block_w);
+            if (plen == 0) continue;
+            for (0..plen) |si| branch_toks[si] = plan.tokens[p_nodes[p_offs[bi] + si]];
+
+            // Restore exact pre-draft slot state (including touched k_comp blocks) before verifying branch bi.
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                try rr.submitPoolStateCopyEx(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], rr.draft_snap_pool.va, false, true, pos_before, block_w, q_pipe);
+            }
+            try prepareHistoryForReplay(engine.allocator, &sl.history, orig_hist_len, branch_toks[0..plen]);
+
+            engine.batch_items[0] = .{
+                .sl = sl,
+                .tokens = branch_toks[0..plen],
+                .pos_start = @intCast(pos_before),
+                .do_sample = false,
+                .sampling = sl.sampling,
+            };
+            try forward.forwardBatchVerify(engine, engine.batch_items[0..1], .{
+                .need_full_logits = is_stoch,
+                .final_h_vas = v_final_h_vas,
+                .logits_vas = v_logits_vas,
+                .preds_vas = v_preds_vas,
+                .argmax_part_val_vas = v_ap_val_vas,
+                .argmax_part_idx_vas = v_ap_idx_vas,
+                .tp_val_vas = v_tp_val_vas,
+                .tp_idx_vas = v_tp_idx_vas,
+                .solospec_mask_token_id = self.mask_token_id,
+                .solospec_carry_topk = @intCast(topk),
+                .solospec_carry_part_vals_vas = if (!is_stoch) v_cpart_v_vas else @splat(0),
+                .solospec_carry_part_ids_vas = if (!is_stoch) v_cpart_i_vas else @splat(0),
+                .solospec_carry_ids_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) v_cids_vas else @splat(0),
+                .solospec_carry_wts_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) v_cwts_vas else @splat(0),
+            });
+
+            if (is_stoch) {
+                try self.copyRankLogitsToHost(engine, branch_buf[0 .. plen * vocab_size], plen, false);
+                for (0..plen) |si| {
+                    const nid: usize = p_nodes[p_offs[bi] + si];
+                    if ((seen_nodes & (@as(u64, 1) << @intCast(nid))) == 0) {
+                        @memcpy(
+                            self.target_logits_host[nid * vocab_size ..][0..vocab_size],
+                            branch_buf[si * vocab_size ..][0..vocab_size],
+                        );
+                        seen_nodes |= (@as(u64, 1) << @intCast(nid));
+                    }
+                }
+            } else {
+                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+                const verify_tp_mode = try resolveTpCarryMode(
+                    w,
+                    use_gpu_tp_carry_verify,
+                    if (engine.tp_group) |*tpg| tpg else null,
+                );
+                const p_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].verify_preds_host.host_ptr.?));
+                for (0..plen) |si| {
+                    const nid: usize = p_nodes[p_offs[bi] + si];
+                    if ((seen_nodes & (@as(u64, 1) << @intCast(nid))) == 0) {
+                        node_preds[nid] = p_ptr[si];
+                        seen_nodes |= (@as(u64, 1) << @intCast(nid));
+                    }
+                }
+                var acc: usize = 0;
+                while (acc + 1 < plen) : (acc += 1) {
+                    if (p_ptr[acc] != branch_toks[1 + acc]) break;
+                }
+                if (!found_any or acc > best_acc) {
+                    found_any = true;
+                    best_acc = acc;
+                    best_path_len = plen;
+                    best_bonus = p_ptr[acc];
+                    @memcpy(best_toks[0..plen], branch_toks[0..plen]);
+                    switch (verify_tp_mode) {
+                        .use_gpu_outputs => {
+                            const cid_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].carry_ids_host.host_ptr.?));
+                            const cwt_ptr: [*]const f32 = @ptrCast(@alignCast(self.ranks[0].carry_wts_host.host_ptr.?));
+                            @memcpy(best_carry_ids[0 .. plen * CARRY_TOPK], cid_ptr[0 .. plen * CARRY_TOPK]);
+                            @memcpy(best_carry_wts[0 .. plen * CARRY_TOPK], cwt_ptr[0 .. plen * CARRY_TOPK]);
+                        },
+                        .host_merge => {
+                            try self.mergeTpPartArgmax(engine, plen, topk, null, &best_carry_ids, &best_carry_wts);
+                        },
+                    }
+                }
+            }
+        }
+
+        if (is_stoch) {
+            const outcome = try litetree_mod.verifyTreeStochastic(
+                engine.allocator,
+                &self.verify_scratch,
+                plan,
+                self.draft_logits_host[vocab_size .. block_w * vocab_size],
+                self.target_logits_host[0 .. plan.n_nodes * vocab_size],
+                vocab_size,
+                mc.final_logit_softcapping,
+                @floatCast(sl.sampling.temperature),
+                sl.sampling.top_k,
+                @floatCast(sl.sampling.top_p),
+                self.mask_token_id,
+                req_rng,
+            );
+            best_acc = outcome.n_accepted;
+            best_bonus = outcome.bonus_or_fix_tok;
+            // Reconstruct accepted root-to-node path tokens.
+            var rev_toks: [MAX_SOLOSPEC_BLOCK]u32 = undefined;
+            var rlen: usize = 0;
+            var cur: i32 = @intCast(outcome.accepted_node);
+            while (cur >= 0 and rlen < MAX_SOLOSPEC_BLOCK) {
+                rev_toks[rlen] = plan.tokens[@intCast(cur)];
+                rlen += 1;
+                cur = plan.parents[@intCast(cur)];
+            }
+            for (0..rlen) |si| best_toks[si] = rev_toks[rlen - 1 - si];
+            best_path_len = rlen;
+            extractCarryFromLogitsHost(
+                self.target_logits_host[outcome.accepted_node * vocab_size ..][0..vocab_size],
+                1,
+                vocab_size,
+                mc.final_logit_softcapping,
+                self.mask_token_id,
+                topk,
+                &best_carry_ids,
+                &best_carry_wts,
+            );
+        } else {
+            const g_out = litetree_mod.verifyTreeGreedy(plan, node_preds[0..plan.n_nodes]);
+            _ = g_out;
+        }
+
+        const commit_n = best_acc + 1;
+        engine.total_spec_steps += 1;
+        engine.total_spec_proposed += @max(plan.n_nodes -| 1, best_path_len -| 1);
+        engine.total_spec_accepted += best_acc;
+
+        // Shift winning branch's unverified rows into prediction carry.
+        const next_carry_len = if (best_path_len > commit_n + 1) (best_path_len - commit_n - 1) else 0;
+        ss.has_carry = (next_carry_len > 0);
+        ss.carry_len = next_carry_len;
+        if (next_carry_len > 0) {
+            const src_row_start = commit_n * CARRY_TOPK;
+            const elem_cnt = next_carry_len * CARRY_TOPK;
+            @memcpy(ss.carry_ids[0..elem_cnt], best_carry_ids[src_row_start .. src_row_start + elem_cnt]);
+            @memcpy(ss.carry_wts[0..elem_cnt], best_carry_wts[src_row_start .. src_row_start + elem_cnt]);
+        }
+
+        // Sync live slot state strictly to winning prefix `best_toks[0..commit_n]`.
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            const rr = &self.ranks[r];
+            try rr.submitPoolStateCopyEx(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], rr.draft_snap_pool.va, false, true, pos_before, block_w, q_pipe);
+            try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+        }
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        }
+        engine.truncateSequenceAllRanks(sl.slot_idx, pos_before);
+        if (commit_n > 0) {
+            try prepareHistoryForReplay(engine.allocator, &sl.history, orig_hist_len, best_toks[0..commit_n]);
+            defer sl.history.items.len = orig_hist_len;
+            engine.batch_items[0] = .{
+                .sl = sl,
+                .tokens = best_toks[0..commit_n],
+                .pos_start = @intCast(pos_before),
+                .do_sample = false,
+                .sampling = sl.sampling,
+            };
+            var dummy_out: [1]u32 = .{0};
+            try engine.forwardBatch(engine.batch_items[0..1], &dummy_out);
+        } else {
+            sl.history.items.len = orig_hist_len;
+        }
+
+        sl.processed_pos = pos_before + commit_n;
+        engine.total_decode_steps += commit_n;
+
+        var emit_toks: [MAX_SOLOSPEC_BLOCK]u32 = undefined;
+        @memcpy(emit_toks[0..best_acc], best_toks[1 .. 1 + best_acc]);
+        emit_toks[best_acc] = best_bonus;
+
+        const saved_req_id = ss.last_req_id;
+        for (emit_toks[0..commit_n]) |tok| {
+            try engine.recordGeneratedToken(sl, tok);
+            if (!sl.in_use or sl.req_id != saved_req_id) break;
+        }
+        if (sl.in_use and sl.req_id == saved_req_id) {
+            if (engine.cfg.decode_snapshot_interval > 0 and
+                (sl.processed_pos / engine.cfg.decode_snapshot_interval) > (pos_before / engine.cfg.decode_snapshot_interval))
+            {
+                try engine.captureRadixPrefix(sl);
+            }
+        } else {
+            ss.reset();
+        }
+        return true;
+    }
 };
+
+/// Copy winning degenerate LiteTree chain tokens into draft proposals (greedy path only).
+pub fn applyDegenerateChainTokens(draft_toks: []u32, plan: *const litetree_mod.TreePlan) void {
+    const clen = @min(plan.n_nodes -| 1, draft_toks.len);
+    for (0..clen) |di| draft_toks[di] = plan.tokens[1 + di];
+}
+
+/// Only run single-stream SoloSpec when the engine has exactly one active request
+/// (no concurrent decode batch, no active prefill masked by alternating strict turns,
+/// and no queued requests waiting behind a single slot).
+pub fn shouldRunSoloSpecStep(
+    n_decode: usize,
+    strict_bg_dec: usize,
+    pf_toks_this_step: usize,
+    active_slots: usize,
+    waiting_len: usize,
+) bool {
+    return n_decode == 1 and
+        strict_bg_dec == 1 and
+        pf_toks_this_step == 0 and
+        active_slots == 1 and
+        waiting_len == 0;
+}
 
 pub const TpCarryMode = enum { use_gpu_outputs, host_merge };
 
@@ -1210,6 +2148,93 @@ pub fn resolveTpCarryMode(w: usize, use_gpu_tp_carry: bool, tpg_opt: anytype) !T
     if (w <= 1) return .use_gpu_outputs;
     if (tpg_opt) |tpg| try tpg.checkAbort();
     return if (use_gpu_tp_carry) .use_gpu_outputs else .host_merge;
+}
+
+pub fn isBankedVerifyEligibleForConfig(
+    has_expert_pager: bool,
+    has_qsa_ws: bool,
+    num_ple_layers: usize,
+    ple_conv_kernel_size: u32,
+    ngram_size: u32,
+    indexer_compress_ratio: u32,
+) bool {
+    return !has_expert_pager and
+        !has_qsa_ws and
+        (num_ple_layers == 0 or (ple_conv_kernel_size -| 1) * @max(@as(u32, 1), ngram_size) <= 16) and
+        indexer_compress_ratio <= 16;
+}
+
+/// Ensures `history` holds `[0..orig_hist_len) ++ replay_tokens[1..]` for a replay
+/// `forwardBatch(tokens = replay_tokens, pos_start = orig_hist_len - 1)` so PLE n-gram
+/// lookup never hits `error.OutOfBounds` when `replay_tokens.len >= 2`.
+pub fn prepareHistoryForReplay(
+    allocator: std.mem.Allocator,
+    history: *std.ArrayList(u32),
+    orig_hist_len: usize,
+    replay_tokens: []const u32,
+) !void {
+    if (orig_hist_len > history.items.len) return error.InvalidHistoryLength;
+    history.items.len = orig_hist_len;
+    if (replay_tokens.len > 1) {
+        try history.appendSlice(allocator, replay_tokens[1..]);
+    }
+}
+
+pub const KcompSnapRange = struct {
+    blk_start: usize,
+    tensor_off: usize,
+    copy_bytes: usize,
+};
+
+pub fn computeKcompSnapRange(
+    pos_start: usize,
+    span_len: usize,
+    compress_ratio: u32,
+    row_bytes: usize,
+    tensor_bytes: usize,
+    slot_bytes: usize,
+) ?KcompSnapRange {
+    if (span_len == 0 or compress_ratio == 0 or row_bytes == 0 or tensor_bytes == 0 or slot_bytes == 0) return null;
+    const r: usize = @intCast(compress_ratio);
+    const blk0: usize = pos_start / r;
+    const blk1: usize = (pos_start + span_len - 1) / r;
+    const tensor_off: usize = blk0 * row_bytes;
+    if (tensor_off >= tensor_bytes) return null;
+    const raw_bytes: usize = (blk1 - blk0 + 1) * row_bytes;
+    const copy_bytes: usize = @min(raw_bytes, @min(tensor_bytes - tensor_off, slot_bytes));
+    if (copy_bytes == 0 or (copy_bytes % 4) != 0) return null;
+    return .{ .blk_start = blk0, .tensor_off = tensor_off, .copy_bytes = copy_bytes };
+}
+
+pub const KcompRestoreSlice = struct {
+    tensor_off: usize,
+    snap_rel_off: usize,
+    copy_bytes: usize,
+};
+
+pub fn computeKcompRestoreSlice(
+    saved_blk_start: usize,
+    saved_bytes: usize,
+    dirty_pos_start: usize,
+    dirty_end_excl: usize,
+    compress_ratio: u32,
+    row_bytes: usize,
+    tensor_bytes: usize,
+) ?KcompRestoreSlice {
+    if (saved_bytes == 0 or dirty_end_excl <= dirty_pos_start or compress_ratio == 0 or row_bytes == 0) return null;
+    const r: usize = @intCast(compress_ratio);
+    const d_blk0: usize = dirty_pos_start / r;
+    const d_blk1: usize = (dirty_end_excl - 1) / r;
+    const saved_end_blk: usize = saved_blk_start + (saved_bytes / row_bytes);
+    const lo: usize = @max(saved_blk_start, d_blk0);
+    const hi_excl: usize = @min(saved_end_blk, d_blk1 + 1);
+    if (lo >= hi_excl) return null;
+    const tensor_off: usize = lo * row_bytes;
+    if (tensor_off >= tensor_bytes) return null;
+    const snap_rel_off: usize = (lo - saved_blk_start) * row_bytes;
+    const copy_bytes: usize = @min((hi_excl - lo) * row_bytes, tensor_bytes - tensor_off);
+    if (copy_bytes == 0 or (copy_bytes % 4) != 0) return null;
+    return .{ .tensor_off = tensor_off, .snap_rel_off = snap_rel_off, .copy_bytes = copy_bytes };
 }
 
 pub const prepareDraftInputs = adapter_mod.prepareDraftInputs;
@@ -1348,4 +2373,117 @@ test "resolveTpCarryMode propagates P2P timeout abort instead of consuming shard
 
     // TP>1 without TP group keeps host merge fallback.
     try std.testing.expectEqual(TpCarryMode.host_merge, try resolveTpCarryMode(2, false, @as(?*FakeTpGroup, null)));
+}
+
+test "prepareHistoryForReplay maintains PLE ngram bounds for commit_n >= 1" {
+    const ngram = @import("ngram.zig");
+    var history: std.ArrayList(u32) = .empty;
+    defer history.deinit(std.testing.allocator);
+
+    // Simulate pt=0 (prompt has anchor token 10), stale draft padding [99, 98, 97] appended during Pass 1.
+    try history.append(std.testing.allocator, 10);
+    const orig_hist_len = history.items.len;
+    const pos_before = orig_hist_len - 1;
+    try history.appendSlice(std.testing.allocator, &.{ 99, 98, 97 });
+
+    const mults = [_]i64{ 17, 31, 53 };
+    const vocabs = [_]i64{ 101, 103, 107, 109 };
+    const offs = [_]i64{ 0, 101, 204, 311 };
+    var out_rids: [64]u64 = undefined;
+
+    // Reproducing the old crash: truncating to orig_hist_len before commit_n=2 fails with OutOfBounds.
+    history.items.len = orig_hist_len;
+    try std.testing.expectError(
+        error.OutOfBounds,
+        ngram.computeNgramRowIdsFromHistory(history.items, pos_before, 2, 0, 3, 2, &mults, &vocabs, &offs, out_rids[0..8]),
+    );
+
+    // Fixed invariant across commit_n = 1, 2, 5, 16: replay tokens [1..] are present during forwardBatch,
+    // and caller defers reset back to orig_hist_len afterwards.
+    const best_toks = [_]u32{ 10, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35 };
+    for ([_]usize{ 1, 2, 5, 16 }) |commit_n| {
+        try prepareHistoryForReplay(std.testing.allocator, &history, orig_hist_len, best_toks[0..commit_n]);
+        try std.testing.expectEqual(orig_hist_len + commit_n - 1, history.items.len);
+        try std.testing.expectEqualSlices(u32, best_toks[1..commit_n], history.items[orig_hist_len..]);
+        try ngram.computeNgramRowIdsFromHistory(
+            history.items,
+            pos_before,
+            commit_n,
+            0,
+            3,
+            2,
+            &mults,
+            &vocabs,
+            &offs,
+            out_rids[0 .. commit_n * 4],
+        );
+        history.items.len = orig_hist_len;
+    }
+
+    try std.testing.expectError(error.InvalidHistoryLength, prepareHistoryForReplay(std.testing.allocator, &history, orig_hist_len + 1, best_toks[0..2]));
+}
+
+test "computeKcompSnapRange and computeKcompRestoreSlice cover aligned, unaligned, and partial rollbacks" {
+    const row_bytes: usize = 128 * 2; // 256 B
+    const tensor_bytes: usize = 1024 * row_bytes;
+    const slot_bytes: usize = 9 * row_bytes;
+
+    // Unaligned block start pos=34, span=8 -> covers pos 34..41 -> blocks 8, 9, 10 (3 rows = 768 B).
+    const kr = computeKcompSnapRange(34, 8, 4, row_bytes, tensor_bytes, slot_bytes).?;
+    try std.testing.expectEqual(@as(usize, 8), kr.blk_start);
+    try std.testing.expectEqual(@as(usize, 8 * row_bytes), kr.tensor_off);
+    try std.testing.expectEqual(@as(usize, 3 * row_bytes), kr.copy_bytes);
+
+    // Partial commit of 2 tokens (34, 35) leaves pos 36..41 dirty -> restore blocks 9, 10 only.
+    const rs_partial = computeKcompRestoreSlice(kr.blk_start, kr.copy_bytes, 36, 42, 4, row_bytes, tensor_bytes).?;
+    try std.testing.expectEqual(@as(usize, 9 * row_bytes), rs_partial.tensor_off);
+    try std.testing.expectEqual(@as(usize, 1 * row_bytes), rs_partial.snap_rel_off);
+    try std.testing.expectEqual(@as(usize, 2 * row_bytes), rs_partial.copy_bytes);
+
+    // Partial commit of 1 token (34) leaves pos 35..41 dirty -> block 8 may have been overwritten if end crossed 35, restore 8, 9, 10.
+    const rs_one = computeKcompRestoreSlice(kr.blk_start, kr.copy_bytes, 35, 42, 4, row_bytes, tensor_bytes).?;
+    try std.testing.expectEqual(@as(usize, 8 * row_bytes), rs_one.tensor_off);
+    try std.testing.expectEqual(@as(usize, 0), rs_one.snap_rel_off);
+    try std.testing.expectEqual(@as(usize, 3 * row_bytes), rs_one.copy_bytes);
+
+    // Full commit (empty dirty range) restores nothing.
+    try std.testing.expect(computeKcompRestoreSlice(kr.blk_start, kr.copy_bytes, 42, 42, 4, row_bytes, tensor_bytes) == null);
+    // Degenerate compress_ratio=0 or out-of-bounds offset safely returns null.
+    try std.testing.expect(computeKcompSnapRange(0, 8, 0, row_bytes, tensor_bytes, slot_bytes) == null);
+    try std.testing.expect(computeKcompSnapRange(4096, 8, 4, row_bytes, tensor_bytes, slot_bytes) == null);
+
+    // Banked verify eligibility helper matches Qwen4-35B-A3B constraints.
+    try std.testing.expect(isBankedVerifyEligibleForConfig(false, false, 4, 4, 3, 4));
+    try std.testing.expect(!isBankedVerifyEligibleForConfig(true, false, 4, 4, 3, 4));
+    try std.testing.expect(!isBankedVerifyEligibleForConfig(false, true, 4, 4, 3, 4));
+    try std.testing.expect(!isBankedVerifyEligibleForConfig(false, false, 4, 8, 3, 4));
+    try std.testing.expect(!isBankedVerifyEligibleForConfig(false, false, 4, 4, 3, 32));
+}
+
+test "shouldRunSoloSpecStep bypasses concurrent batches, hidden prefills, and queued waiters" {
+    try std.testing.expect(shouldRunSoloSpecStep(1, 1, 0, 1, 0));
+    // Bypass batched decode (c >= 2)
+    try std.testing.expect(!shouldRunSoloSpecStep(2, 2, 0, 2, 0));
+    try std.testing.expect(!shouldRunSoloSpecStep(4, 4, 0, 4, 0));
+    // Bypass when another slot is prefilling even if strict alternating zeroed pf_toks_this_step
+    try std.testing.expect(!shouldRunSoloSpecStep(1, 1, 0, 2, 0));
+    try std.testing.expect(!shouldRunSoloSpecStep(1, 2, 0, 2, 0));
+    // Bypass when prefill tokens are active in this step
+    try std.testing.expect(!shouldRunSoloSpecStep(1, 1, 64, 1, 0));
+    // Bypass when requests are queued behind a single slot (e.g., max_seqs=1 C4_4K)
+    try std.testing.expect(!shouldRunSoloSpecStep(1, 1, 0, 1, 3));
+    // Bypass when no decode token is scheduled
+    try std.testing.expect(!shouldRunSoloSpecStep(0, 0, 0, 1, 0));
+}
+
+test "applyDegenerateChainTokens replaces greedy proposals only within draft capacity" {
+    var plan = litetree_mod.TreePlan{};
+    plan.n_nodes = 4;
+    plan.tokens[0] = 10;
+    plan.tokens[1] = 20;
+    plan.tokens[2] = 30;
+    plan.tokens[3] = 40;
+    var draft = [_]u32{ 1, 2, 3, 4 };
+    applyDegenerateChainTokens(draft[0..2], &plan);
+    try std.testing.expectEqualSlices(u32, &.{ 20, 30, 3, 4 }, &draft);
 }

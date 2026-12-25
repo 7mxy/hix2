@@ -533,7 +533,7 @@ pub const SafetensorsFile = struct {
     pub fn adviseWillNeed(bytes: []const u8) void {
         if (comptime !is_linux) return;
         if (bytes.len == 0) return;
-        const page: usize = 4096;
+        const page: usize = std.heap.pageSize();
         const start = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
         const end = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
         _ = linux.madvise(@ptrFromInt(start), end - start, linux.MADV.WILLNEED);

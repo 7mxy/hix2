@@ -203,13 +203,27 @@ pub const DeepSeek41Engine = struct {
         }
 
         // TP>1 on GPU backends: load every rank concurrently. Each rank touches only its own
-        // device (per-device staging/SDMA), the HAL serialises shared KFD state, and the
+        // device (per-device staging/SDMA), shared transfer queues are created up front, and the
         // per-rank safetensors reads overlap, so wall-clock load drops from sum(ranks) to
         // max(rank). Per-rank logs are buffered and replayed in rank order.
         // HIX2_DS41_SERIAL_LOAD=1 restores the sequential loop.
         const parallel_load = tp_world > 1 and backend_kind != .metal and backend_kind != .cpu and
             !(if (util.env.getSlice("HIX2_DS41_SERIAL_LOAD")) |v| std.mem.eql(u8, v, "1") else false);
         if (parallel_load) {
+            // Create every device's transfer queues/modules before the rank threads start. KfdAql
+            // appends blit queues and modules to shared lists under its mutex, but dispatch reads
+            // those lists without it, so creation must not overlap another rank's uploads.
+            // A small H2D warms the H2D path (SDMA or blit); a small D2H always takes the blit
+            // path, so the blit queue exists even when H2D uses SDMA and later falls back.
+            {
+                var warm_bytes: [4096]u8 = @splat(0);
+                for (dev_indices) |dev_i| {
+                    const wb = try device.allocMem(dev_i, warm_bytes.len, mem_kind);
+                    defer device.freeMem(wb);
+                    try device.copyH2D(wb, 0, &warm_bytes);
+                    try device.copyD2H(&warm_bytes, wb, 0);
+                }
+            }
             const RankLoad = struct {
                 allocator: std.mem.Allocator,
                 io: std.Io,

@@ -186,13 +186,13 @@ pub const DeepSeek41Engine = struct {
             .moe_offload_pct = cfg.moe_offload_pct,
             .host_embed = cfg.host_embed,
         };
+        var rank_ocfgs: [abi.HIX2_TP_MAX_WORLD]?expert_pager.MoeOffloadConfig = @splat(null);
         for (dev_indices, 0..) |dev_i, ri| {
-            var rank_ocfg: ?expert_pager.MoeOffloadConfig = null;
             if (want_offload) {
                 if (cfg.moe_offload_disk_path) |dp| {
                     disk_paths[ri] = try std.fmt.allocPrint(allocator, "{s}.ds41.r{d}.swap", .{ dp, ri });
                 }
-                rank_ocfg = .{
+                rank_ocfgs[ri] = .{
                     .dev_idx = dev_i,
                     .vram_kind = mem_kind,
                     .vram_budget_mb = cfg.moe_offload_vram_mb,
@@ -200,6 +200,95 @@ pub const DeepSeek41Engine = struct {
                     .disk_path = disk_paths[ri],
                 };
             }
+        }
+
+        // TP>1 on GPU backends: load every rank concurrently. Each rank touches only its own
+        // device (per-device staging/SDMA), the HAL serialises shared KFD state, and the
+        // per-rank safetensors reads overlap, so wall-clock load drops from sum(ranks) to
+        // max(rank). Per-rank logs are buffered and replayed in rank order.
+        // HIX2_DS41_SERIAL_LOAD=1 restores the sequential loop.
+        const parallel_load = tp_world > 1 and backend_kind != .metal and backend_kind != .cpu and
+            !(if (util.env.getSlice("HIX2_DS41_SERIAL_LOAD")) |v| std.mem.eql(u8, v, "1") else false);
+        if (parallel_load) {
+            const RankLoad = struct {
+                allocator: std.mem.Allocator,
+                io: std.Io,
+                device: hal.DeviceHAL,
+                dev_i: u32,
+                mem_kind: hal.MemKind,
+                model_path: []const u8,
+                mc: model_config.ModelConfig,
+                tp_world: u32,
+                rank: u32,
+                ocfg: ?expert_pager.MoeOffloadConfig,
+                opts: ds41_weights.LoadOptions,
+                log: std.Io.Writer.Allocating,
+                result: ?ds41_weights.DeepSeek41Weights = null,
+                err: ?anyerror = null,
+
+                fn run(self: *@This()) void {
+                    self.result = ds41_weights.loadFromPathEx(
+                        self.allocator,
+                        self.io,
+                        self.device,
+                        self.dev_i,
+                        self.mem_kind,
+                        self.model_path,
+                        self.mc,
+                        self.tp_world,
+                        self.rank,
+                        self.ocfg,
+                        self.opts,
+                        &self.log.writer,
+                    ) catch |e| blk: {
+                        self.err = e;
+                        break :blk null;
+                    };
+                }
+            };
+            var jobs: [abi.HIX2_TP_MAX_WORLD]RankLoad = undefined;
+            var threads: [abi.HIX2_TP_MAX_WORLD]?std.Thread = @splat(null);
+            for (dev_indices, 0..) |dev_i, ri| {
+                jobs[ri] = .{
+                    .allocator = allocator,
+                    .io = io,
+                    .device = device,
+                    .dev_i = dev_i,
+                    .mem_kind = mem_kind,
+                    .model_path = model_path,
+                    .mc = mc,
+                    .tp_world = tp_world,
+                    .rank = @intCast(ri),
+                    .ocfg = rank_ocfgs[ri],
+                    .opts = load_opts,
+                    .log = std.Io.Writer.Allocating.init(allocator),
+                };
+            }
+            for (0..tp_world) |ri| {
+                threads[ri] = std.Thread.spawn(.{ .stack_size = 64 * 1024 * 1024 }, RankLoad.run, .{&jobs[ri]}) catch blk: {
+                    jobs[ri].run();
+                    break :blk null;
+                };
+            }
+            for (0..tp_world) |ri| if (threads[ri]) |t| t.join();
+            var first_err: ?anyerror = null;
+            for (0..tp_world) |ri| {
+                out_log.writeAll(jobs[ri].log.written()) catch {};
+                jobs[ri].log.deinit();
+                if (jobs[ri].err) |e| {
+                    if (first_err == null) first_err = e;
+                }
+            }
+            if (first_err) |e| {
+                for (0..tp_world) |ri| if (jobs[ri].result) |*wr| wr.deinit();
+                return e;
+            }
+            for (0..tp_world) |ri| {
+                w_ranks[ri] = jobs[ri].result.?;
+                loaded_ranks += 1;
+            }
+        } else for (dev_indices, 0..) |dev_i, ri| {
+            const rank_ocfg = rank_ocfgs[ri];
             w_ranks[ri] = try ds41_weights.loadFromPathEx(
                 allocator,
                 io,

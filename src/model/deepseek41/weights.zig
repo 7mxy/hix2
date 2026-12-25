@@ -1057,6 +1057,7 @@ fn getTensorView(allocator: std.mem.Allocator, src: TensorSource, name: []const 
     switch (src) {
         .dir => |dir| {
             const res = (try dir.getTensor(name)) orelse return null;
+            st.SafetensorsFile.adviseWillNeed(res.bytes);
             return .{
                 .allocator = allocator,
                 .meta = .{

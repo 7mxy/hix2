@@ -18,6 +18,7 @@ const cfgm = @import("config.zig");
 const a8_sim = @import("a8_sim.zig");
 const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 
 const C = cfgm.Lfm3Config;
 const lfm3_pipe: hal.DispatchOpts = .{ .flush_doorbell = false };
@@ -58,6 +59,7 @@ pub const Hi4Mat = struct {
 pub const Mat = struct {
     f16: u64 = 0,
     hi4: ?Hi4Mat = null,
+    hi2v7: ?hi2_v7_loader.Hi2V7Mat = null,
 };
 
 pub const hi4_max_k: u32 = @max(C.hidden, @max(C.inter, @max(C.n_q * C.head_dim, C.n_kv * C.head_dim)));
@@ -96,6 +98,7 @@ pub const Kernels = struct {
     hi4_gemm_kir: ?hal.KernelDesc = null,
     hi4_act_quant: ?hal.KernelDesc = null,
     hi4_esc_rows_gemm: ?hal.KernelDesc = null,
+    hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
     argmax_rows: hal.KernelDesc,
     sample: hal.KernelDesc,
     gemm: dense_gemm.Kernels,
@@ -165,6 +168,7 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .hi4_gemm_kir = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemm_kir") else null,
         .hi4_act_quant = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_act_quant") else null,
         .hi4_esc_rows_gemm = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_esc_rows_gemm") else null,
+        .hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir),
         .argmax_rows = try device.getKernel(common, "hix2_batched_softcap_argmax"),
         .sample = try device.getKernel(common, "hix2_sample_logits_f32"),
         .gemm = try dense_gemm.Kernels.load(device, gemm),
@@ -321,6 +325,7 @@ pub const Weights = struct {
     embed: arena_mod.VramSlice,
     embed_norm: u64,
     has_hi4: bool = false,
+    has_hi2v7: bool = false,
 };
 
 pub fn upload(
@@ -444,6 +449,7 @@ pub fn loadWeights(
     const H: usize = C.hidden;
     var w: Weights = undefined;
     w.has_hi4 = false;
+    w.has_hi2v7 = false;
     const prefix: []const u8 = if (pack.getEntry("model.language_model.embed_tokens.weight") != null)
         "model.language_model."
     else
@@ -461,6 +467,7 @@ pub fn loadWeights(
             }
             fn mat(a: std.mem.Allocator, d: hal.DeviceHAL, ar: *arena_mod.VramArena, p: *const hix2pack.Hix2PackStream, buf: []u8, pfx: []const u8, idx: usize, suffix: []const u8, rows: usize, cols: usize) !Mat {
                 const base = try std.fmt.bufPrint(buf, "{s}layers.{d}.{s}", .{ pfx, idx, suffix });
+                if (try hi2_v7_loader.loadHi2V7FromPack(a, d, ar, p, base, rows, cols)) |v7| return .{ .hi2v7 = v7 };
                 var nbuf: [320]u8 = undefined;
                 const wname = try std.fmt.bufPrint(&nbuf, "{s}.weight", .{base});
                 if (p.getEntry(wname) != null) return .{ .f16 = (try upload(a, d, ar, p, wname, rows * cols)).va };
@@ -496,6 +503,10 @@ pub fn loadWeights(
             l.in_proj.hi4 != null or l.out_proj.hi4 != null or l.q_proj.hi4 != null or
             l.k_proj.hi4 != null or l.v_proj.hi4 != null or l.o_proj.hi4 != null or
             l.gate_proj.hi4 != null) w.has_hi4 = true;
+        if (l.w1.hi2v7 != null or l.w2.hi2v7 != null or l.w3.hi2v7 != null or
+            l.in_proj.hi2v7 != null or l.out_proj.hi2v7 != null or l.q_proj.hi2v7 != null or
+            l.k_proj.hi2v7 != null or l.v_proj.hi2v7 != null or l.o_proj.hi2v7 != null or
+            l.gate_proj.hi2v7 != null) w.has_hi2v7 = true;
         w.layers[i] = l;
     }
     return w;
@@ -786,6 +797,9 @@ pub const Runner = struct {
     hi4_sa: u64,
     hi4_zp: u64,
     hi4_esc_x: u64,
+    hi2v7_enabled: bool,
+    hi2v7_x_i8: u64,
+    hi2v7_x_sc: u64,
     /// Arena bytes `init` consumes for chunks of up to `max_m` tokens.
     pub fn bytes(max_m: u32, max_batch: u32) usize {
         const per_tok: usize = 2 * (C.hidden * 6 + 3 * C.hidden + 2 * C.n_kv * C.head_dim + C.n_q + 3 * C.inter) + 4;
@@ -863,12 +877,20 @@ pub const Runner = struct {
         r.logits = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4, 256)).va;
         r.out_tok = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * 4 + 256, 256)).va;
         r.hi4_enabled = w.has_hi4;
-        r.hi4_aq = (try arena.alloc(M * (hi4_max_k / 8) * 4 + 256, 256)).va;
-        r.hi4_sa = (try arena.alloc(M * (hi4_max_k / hi4_max_group) * 4 + 256, 256)).va;
-        r.hi4_zp = (try arena.alloc(M * (hi4_max_k / hi4_max_group) * 4 + 256, 256)).va;
-        r.hi4_esc_x = (try arena.alloc(M * hi4_max_esc_cols * 2 + 256, 256)).va;
+        const q_base = (try arena.alloc(hi4ScratchBytes(max_m), 256)).va;
+        const hi4_aq_sz = std.mem.alignForward(usize, M * (hi4_max_k / 8) * 4, 256);
+        const hi4_sa_sz = std.mem.alignForward(usize, M * (hi4_max_k / hi4_max_group) * 4, 256);
+        const hi4_zp_sz = std.mem.alignForward(usize, M * (hi4_max_k / hi4_max_group) * 4, 256);
+        r.hi4_aq = q_base;
+        r.hi4_sa = q_base + hi4_aq_sz;
+        r.hi4_zp = r.hi4_sa + hi4_sa_sz;
+        r.hi4_esc_x = r.hi4_zp + hi4_zp_sz;
+        // HI2 v7 and HI4 never execute concurrently in `proj()`, so reuse the reserved scratch budget.
+        r.hi2v7_enabled = w.has_hi2v7;
+        r.hi2v7_x_i8 = q_base;
+        r.hi2v7_x_sc = q_base + std.mem.alignForward(usize, M * hi4_max_k, 256);
 
-        if (!w.has_hi4 and device.vtable.gpuInfo != null and max_batch <= abi.HIX2_LFM3_MEGA_MAX_B and
+        if (!w.has_hi4 and !w.has_hi2v7 and device.vtable.gpuInfo != null and max_batch <= abi.HIX2_LFM3_MEGA_MAX_B and
             k.decode_mega_b1 != null and k.decode_mega_b4 != null and k.decode_mega_batch != null and !a8SimEnabled())
         {
             const gpu = device.gpuInfo(q.dev_idx);
@@ -1045,6 +1067,15 @@ pub const Runner = struct {
     /// launch for prefill-sized batches, one fused multi-segment batched GEMV below `gemm_min_m`.
     fn proj(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
         if (a8SimEnabled()) try self.a8SimAct(x, m, k_cols);
+        var all_hi2v7 = ps.len != 0;
+        var any_hi2v7 = false;
+        for (ps) |p| {
+            if (p.w.hi2v7 != null) any_hi2v7 = true else all_hi2v7 = false;
+        }
+        if (any_hi2v7) {
+            if (!all_hi2v7) return error.MixedHi2V7Projection;
+            return self.projHi2V7(x, m, k_cols, ps);
+        }
         var all_hi4 = ps.len != 0;
         var any_hi4 = false;
         for (ps) |p| {
@@ -1074,6 +1105,56 @@ pub const Runner = struct {
             null,
             lfm3_pipe,
         );
+    }
+
+    fn projHi2V7(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
+        const kv7 = self.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+        var have_quant = false;
+        var last_rot_in: u16 = 0;
+        var last_ics: u64 = 0;
+        var last_seed: u32 = 0;
+        for (ps) |p| {
+            const v7 = p.w.hi2v7.?;
+            if (v7.cols != k_cols or v7.rows != p.n) return error.InvalidHi2V7Shape;
+            if (!have_quant or v7.rot_in != last_rot_in or v7.inv_col_scale_va != last_ics or v7.col_seed != last_seed) {
+                try hi2_v7_loader.launchFwhtQuantI8(
+                    self.device,
+                    self.q,
+                    kv7,
+                    x,
+                    v7.inv_col_scale_va,
+                    self.hi2v7_x_i8,
+                    self.hi2v7_x_sc,
+                    m,
+                    k_cols,
+                    v7.rot_in,
+                    v7.col_seed,
+                    lfm3_pipe,
+                );
+                have_quant = true;
+                last_rot_in = v7.rot_in;
+                last_ics = v7.inv_col_scale_va;
+                last_seed = v7.col_seed;
+            }
+            try hi2_v7_loader.launchMatmul(
+                self.device,
+                self.q,
+                kv7,
+                v7,
+                self.hi2v7_x_i8,
+                self.hi2v7_x_sc,
+                x,
+                p.out,
+                m,
+                p.n,
+                k_cols,
+                k_cols,
+                false,
+                false,
+                true,
+                lfm3_pipe,
+            );
+        }
     }
 
     fn projHi4(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
@@ -1580,7 +1661,7 @@ pub const Runner = struct {
         if (!normed_in) try self.rms(h, l.ffn_norm, 0, self.n, m);
         const gfx_tgt = self.device.gfxTarget(self.q.dev_idx);
         const is_rdna1 = gfx_tgt >= 100100 and gfx_tgt < 100300;
-        if (!self.w.has_hi4 and !is_rdna1 and gfx_tgt != hal.METAL_GFX_TARGET and self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512 and !a8SimEnabled()) {
+        if (!self.w.has_hi4 and !self.w.has_hi2v7 and !is_rdna1 and gfx_tgt != hal.METAL_GFX_TARGET and self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512 and !a8SimEnabled()) {
             const ntm = (m + 63) / 64;
             const ntn = (C.inter + 63) / 64;
             const ga = abi.Hix2Lfm3MlpSwigluGemmArgs{
@@ -2365,4 +2446,8 @@ test "Lfm3 SWA chunking preserves prior sliding window across ring boundaries" {
         }
         if (tc.start_pos > 0 and tc.m == 4096) try std.testing.expect(chunks >= 2);
     }
+}
+
+test {
+    _ = hi2_v7_loader;
 }

@@ -2,19 +2,26 @@
 
 Hardware scope: **RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1100`)**, **Apple Silicon Metal / NAX**, and **CPU SIMD (`AVX-512` / `AVX2` / `NEON`)**.
 
-## Near-Term Performance & Formats
+## Completed Post-`v0.6.0` Milestones
 
-- **TrellisMX RDNA2 Round 3 (`1,060 → 1,800–2,200+ tok/s` prefill target):** Follow up `#316` (`1,060 tok/s` cold `64K`, `46.6 tok/s` `math512`) by removing EP=8 `moe+ar2` skew, fusing/accelerating `qkv+ffn_sh` (`350 ms` chunk floor), and cutting per-token ALU cost on `m=5` DSpark verify (`51.9–57.1 ms` vs `35.5 ms` `m=1`).
-- **HI2 v7 runtime & kernel support:** Pair `hix2` loader, dequant, and Wave32/Metal kernels with the normative spec and TrellisMX Mk2 / QTIP quantizer in `BlivionIaG/hi2#166` (Draft).
-- **DeepSeek-V4.1 persistent megakernel (`#295`):** Close parity gaps on the RDNA2 megakernel redesign, validate mixed-rate HI2 v6 + fused DSpark on `TP=8`, and promote from opt-in to default once `262K` receipts pass.
+- **TrellisMX RDNA2 Round 3 (`hix2#319`, `50c54c76`):** `COLD_64K=1,102.68 tok/s`, `DEC_math512=49.85 tok/s`, `5/5` needles.
+- **HI2 v7.0 runtime & kernels (`hix2#320`, `ec1617d4`):** Normative `HI2BLOB7` parser/validator + 9 Wave32 HIP (`0v/0s`, `0B` LDS) + 9 Metal 4/NAX kernels (`9/9` PASS on M5U & `par1-cs25`).
+- **Qwen4 RDNA1 TP=2 offload (`hix2#321`, `28b2cb3e`):** `2.51–2.69×` PF default / `2.93–3.28×` `--sdma` (`2,497–3,011 tok/s`), `DEC_math512=97.32` (`+28.4%`), `DEC_code512=87.59` (`+37.0%`), `c4_4k +45.2% agg / -50.8% p95`, `15/15` needles, `ev=0`.
+- **Qwen4 SoloSpec + LiteTree Phase 1/2 (`hix2#325`, `52a630bf`):** `solospec_kir 11/11`, `4/4` `64K..262K` needles, `litetree=on`, banked `block_w=8`, `C4_4K` bypass.
+- **Wave 5B — `dsv41_megakernel` parity + TrellisMX R4 (`hix2#327`, `abb5d235`):** Opt-in `dsv41_megakernel` parity/P2P (`m=1` & `m=6` `6/6` parity) + split pure-`sdot4` `K2/K3` & fused quant (`COLD_64K=1,187.14 [+7.66%]`, `COLD_256K=1,165.55 [+7.17%]`, `DEC_math512=55.07 [+10.5%]`, `C4_4K=21.82 [+4.5%]`, `MIXED=1,040.28/20.07`, `10/10` needles, `ev=0`).
+- **HI2 v7.0 spec + KFC + 6-pillar eval (`BlivionIaG/hi2#166`, `89c7717`):** Normative spec, KFC calibration, and 6-pillar eval harness (`LFM3-1.7B` beat `v6.2` on PPL `37.25 vs 38.58`, `ConfFlip`, `HPFlip`, `max_loop=0`).
 
-## Speculation & Quantization
+## Active & Next-Wave Performance / Formats
 
-- **FITQ 2.0:** Extend the `#257` ABI/loader foundation into full RDNA1/2/3 Wave32 and Metal fused prefill/decode kernels.
+- **SoloSpec One-Pass (Glimmer + Metal/NAX + LFM3):** Wire shared `solospec_core.zig`, One-Pass `[V verify (LoRA OFF) | D draft (LoRA ON)]` in `glimmer/` targeting `Muse-Glimmer-1.5-30B-SoloSpec-MLX`, Metal/NAX kernels, and `LFM3` `conv_all` hook.
+- **`dsv41_megakernel` beat-AQL & default-ON:** Close `m=1` P2P `ar1/2_sync` (`45.28 vs 36.41 ms`) and `m=6` `moe_w13+w2` (`92.25 vs 47.20 ms`) gaps, then flip default ON with `262K` receipts.
+- **HI2 v7 (Full KFC default, validated on `LFM3-1.7B`, `Qwen3.5-9B`, and `Muse-Glimmer-1.5-30B`, `BlivionIaG/hi2#167`):** Beat rate-matched `v6.2` at every bpw tier; wire `HI2BLOB7` into `LFM3` (this PR), then `Glimmer` / `DSV4.1`.
+- **TrellisMX R5 (`1,187 → 1,800+ tok/s` prefill, `55 → 75+ tok/s` decode):** Remove remaining EP skew & `qkv+ffn_sh` floor, cut `m=5` DSpark verify ALU cost.
+- **RDNA1 `--sdma` `<4 MiB` decode blit split:** Follow-up to `#321`.
+- **Native FITQ 2.0 (in progress, post-`#257`, PR TBD):** `fitq2_quant.hsaco` Wave32 RDNA1/2/3 + `fitq2_metal.metallib` Metal 4/NAX + `hix2 test fitq2` + Qwen4 `fitq2_loader.zig` + `MoeExpertPager` offload, followed by Glimmer/Mistral-5 Phase 2 on `Muse-Glimmer-1.5-30B-FITQ2-K6` and `NemoChonk-Flash-422B-FITQ2`.
+
+## Quantization & Compiler Foundations (`hix2-kir`)
+
 - **EXLR8 v5:** Advance `#256` manifest/codebook loading to full v5 runtime kernels and qheal overlay validation.
-- **SoloSpec:** Pair distilled LoRA adapters with Phase 1 (`#236`) sparse-QSA tiled/WMMA drafting to turn verified graph parity into end-to-end decode speedups on RDNA2/3 and Metal.
-
-## Compiler & Backend Foundations (`hix2-kir`)
-
 - **MALL cache-policy & register primitives:** Expose explicit non-temporal/SLC/DLC load hints and register-budget controls in `hix2-kir` so Wave32 kernels across RDNA1/2/3 preserve Infinity Cache residency and `0v/0s` spills without per-kernel inline asm.
-- **Metal / NAX & CPU SIMD parity:** Propagate verified RDNA2/3 kernel, caching, and speculation wins to Apple Silicon (`M4 Pro` / `M5 Ultra` Metal 4 / NAX) and `--backend cpu` (`AVX-512` / `AVX2` / `NEON`).
+- **Metal / NAX & CPU SIMD parity:** Propagate verified RDNA1/2/3 kernel, caching, and speculation wins to Apple Silicon (`M4 Pro` / `M5 Ultra` Metal 4 / NAX) and `--backend cpu` (`AVX-512` / `AVX2` / `NEON`).

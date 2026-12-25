@@ -6,6 +6,10 @@ const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 
 const runner = @import("runner.zig");
+const hi2_v7 = @import("../../quant/hi2_v7.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
+const hi2_v6 = @import("../../loader/hi2_v6.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
 const vision_mod = @import("vision.zig");
 const image_prep = @import("image_prep.zig");
 const audio_mod = @import("audio.zig");
@@ -1312,6 +1316,419 @@ fn testLfm3AudioMel(c: Ctx, io: std.Io, hsaco_dir: []const u8, out: anytype) !vo
     }
 }
 
+fn roundEvenF64(x: f64) f64 {
+    const f = @floor(x);
+    if (x - f == 0.5) {
+        const fi: i64 = @intFromFloat(f);
+        return if ((fi & 1) == 0) f else f + 1.0;
+    }
+    return @round(x);
+}
+
+/// End-to-end synthetic `HI2BLOB7` pack -> `loadHi2V7FromPack` -> `fwht_quant_i8` -> `launchMatmul`
+/// parity check against CPU reference (`hi2_v6.fwhtTileInplaceF64` + `hi2_v7.refGemmI8`).
+fn testHi2V7Lfm3PackParity(c: Ctx, io: std.Io, out: anytype) !void {
+    const kv7 = c.k.hi2_v7 orelse {
+        try out.print("[SKIP] lfm3_hi2v7_pack_parity: hi2_v7 kernels unavailable\n", .{});
+        return;
+    };
+    const a = c.allocator;
+    const rows: u32 = 32;
+    const cols: u32 = 256;
+    const rot_in: u16 = 128;
+    const n_rt: usize = rows / hi2_v7.TILE_H_V7;
+    const n_kt: usize = cols / hi2_v7.TILE_W_V7;
+
+    const cfgs = [_]struct {
+        base: []const u8,
+        cid: u8,
+        is_soa: bool,
+        blk_k: u32,
+        k_out: u16,
+        seed: u32,
+    }{
+        .{ .base = "model.layers.0.feed_forward.w1", .cid = hi2_v7.V7_W4NL_PERM_CODE_ID, .is_soa = false, .blk_k = 32, .k_out = 4, .seed = 0x7101 },
+        .{ .base = "model.layers.0.self_attn.q_proj", .cid = hi2_v7.V7_MXFP_E2M1_K2_CODE_ID, .is_soa = true, .blk_k = 64, .k_out = 0, .seed = 0x7202 },
+        .{ .base = "model.layers.0.self_attn.k_proj", .cid = hi2_v7.V7_DRAFT_U2_CODE_ID, .is_soa = false, .blk_k = 0, .k_out = 0, .seed = 0x7303 },
+    };
+
+    var blobs: [cfgs.len][]align(64) u8 = undefined;
+    var codes_arr: [cfgs.len][]u32 = undefined;
+    var rs_arr: [cfgs.len][]f32 = undefined;
+    var qm_arr: [cfgs.len][]f32 = undefined;
+    var exp_arr: [cfgs.len][]u8 = undefined;
+    var ow_arr: [cfgs.len][]i8 = undefined;
+    var os_arr: [cfgs.len][]u16 = undefined;
+    var ds_arr: [cfgs.len][]u16 = undefined;
+    var dz_arr: [cfgs.len][]u16 = undefined;
+    var name_bufs: [cfgs.len * 4][192]u8 = undefined;
+    const out_idx = [_]u16{ 3, 37, 129, 251 };
+
+    var built_n: usize = 0;
+    defer for (0..built_n) |i| {
+        a.free(blobs[i]);
+        a.free(codes_arr[i]);
+        a.free(rs_arr[i]);
+        a.free(qm_arr[i]);
+        a.free(exp_arr[i]);
+        a.free(ow_arr[i]);
+        a.free(os_arr[i]);
+        a.free(ds_arr[i]);
+        a.free(dz_arr[i]);
+    };
+
+    var items = std.ArrayList(hix2pack.PackWriteItem).empty;
+    defer items.deinit(a);
+
+    const n_grp: usize = cols / hi2_v7.DRAFT_U2_GROUP_SIZE;
+    for (cfgs, 0..) |cfg, idx| {
+        const spec = try hi2_v7.codeSpecV7(cfg.cid);
+        const nw: usize = spec.n_words;
+        const codes = try a.alloc(u32, n_kt * n_rt * nw);
+        codes_arr[idx] = codes;
+        var rng: u32 = cfg.seed;
+        for (0..n_kt) |kt| {
+            for (0..n_rt) |rt| {
+                const tid = hi2_v7.inputMajorTileIndex(rt, kt, n_rt, n_kt);
+                for (0..nw) |w| {
+                    const v = util.common.xs32(&rng);
+                    if (cfg.is_soa) {
+                        codes[hi2_v7.inputMajorSoaWordOffset(rt, kt, w, n_rt, nw)] = v;
+                    } else {
+                        codes[tid * nw + w] = v;
+                    }
+                }
+            }
+        }
+        const rs = try a.alloc(f32, rows);
+        rs_arr[idx] = rs;
+        const qm = try a.alloc(f32, rows);
+        qm_arr[idx] = qm;
+        for (0..rows) |r| {
+            rs[r] = 0.015 + @as(f32, @floatFromInt(util.common.xs32(&rng) % 20)) * 0.002;
+            qm[r] = 0.90 + @as(f32, @floatFromInt(util.common.xs32(&rng) % 21)) * 0.01;
+        }
+        const exp_len: usize = if (cfg.blk_k > 0) @as(usize, rows) * (cols / cfg.blk_k) / 2 else 0;
+        const exp_u4 = try a.alloc(u8, exp_len);
+        exp_arr[idx] = exp_u4;
+        for (exp_u4) |*eb| eb.* = @intCast((util.common.xs32(&rng) % 5) | ((util.common.xs32(&rng) % 5) << 4));
+
+        const ow_len: usize = if (cfg.k_out > 0) @as(usize, rows) * cfg.k_out else 0;
+        const ow = try a.alloc(i8, ow_len);
+        ow_arr[idx] = ow;
+        const os_len: usize = if (cfg.k_out > 0) rows else 0;
+        const os = try a.alloc(u16, os_len);
+        os_arr[idx] = os;
+        if (cfg.k_out > 0) {
+            for (0..rows) |r| {
+                os[r] = @bitCast(@as(f16, 0.125));
+                for (0..cfg.k_out) |j| ow[r * cfg.k_out + j] = @intCast(@as(i32, @intCast(util.common.xs32(&rng) % 61)) - 30);
+            }
+        }
+
+        const is_draft = (cfg.cid == hi2_v7.V7_DRAFT_U2_CODE_ID);
+        const ds_len: usize = if (is_draft) @as(usize, rows) * n_grp else 0;
+        const ds = try a.alloc(u16, ds_len);
+        ds_arr[idx] = ds;
+        const dz = try a.alloc(u16, ds_len);
+        dz_arr[idx] = dz;
+        for (0..ds_len) |i| {
+            ds[i] = @bitCast(@as(f16, @floatCast(0.0625 + @as(f32, @floatFromInt((util.common.xs32(&rng) % 6) + 1)) * 0.025)));
+            dz[i] = @bitCast(@as(f16, @floatCast(-0.25 + @as(f32, @floatFromInt(util.common.xs32(&rng) % 6)) * 0.1)));
+        }
+
+        blobs[idx] = try hi2_v7_loader.buildBlobBytes(a, .{
+            .rows = rows,
+            .cols = cols,
+            .uniform_cid = cfg.cid,
+            .is_soa = cfg.is_soa,
+            .rot_in = rot_in,
+            .blk_k = cfg.blk_k,
+            .codes = codes,
+            .row_scale = rs,
+            .exp_u4 = exp_u4,
+            .out_idx = if (cfg.k_out > 0) &out_idx else &.{},
+            .out_w = ow,
+            .out_scale = os,
+        });
+        built_n = idx + 1;
+
+        const bname = try std.fmt.bufPrint(&name_bufs[idx * 4 + 0], "{s}.hi2v7blob", .{cfg.base});
+        try items.append(a, .{ .name = bname, .dtype = .u8, .shape = &.{blobs[idx].len}, .data = blobs[idx] });
+        const qname = try std.fmt.bufPrint(&name_bufs[idx * 4 + 1], "{s}.hi2v7_scale_mult", .{cfg.base});
+        try items.append(a, .{ .name = qname, .dtype = .f32, .shape = &.{rows}, .data = std.mem.sliceAsBytes(qm) });
+        if (is_draft) {
+            const dsn = try std.fmt.bufPrint(&name_bufs[idx * 4 + 2], "{s}.hi2v7_draft_scale", .{cfg.base});
+            try items.append(a, .{ .name = dsn, .dtype = .f16, .shape = &.{ rows, n_grp }, .data = std.mem.sliceAsBytes(ds) });
+            const dzn = try std.fmt.bufPrint(&name_bufs[idx * 4 + 3], "{s}.hi2v7_draft_zp", .{cfg.base});
+            try items.append(a, .{ .name = dzn, .dtype = .f16, .shape = &.{ rows, n_grp }, .data = std.mem.sliceAsBytes(dz) });
+        }
+    }
+
+    var path_buf: [128]u8 = undefined;
+    const pack_path = try std.fmt.bufPrint(&path_buf, "/tmp/hix2_lfm3_hi2v7_test_{d}.hix2pack", .{std.c.getpid()});
+    _ = try hix2pack.writePackFile(a, pack_path, .{}, items.items);
+    defer std.Io.Dir.cwd().deleteFile(io, pack_path) catch {};
+
+    var pack = try hix2pack.Hix2PackStream.open(a, pack_path, false, true);
+    defer pack.deinit();
+
+    const mark = c.arena.mark();
+    defer c.arena.reset(mark);
+
+    const m_cases = [_]u32{ 1, 6 };
+    for (cfgs, 0..) |cfg, idx| {
+        const mat = (try hi2_v7_loader.loadHi2V7FromPack(a, c.device, c.arena, &pack, cfg.base, rows, cols)) orelse return error.MissingTensor;
+        const is_draft = (cfg.cid == hi2_v7.V7_DRAFT_U2_CODE_ID);
+        for (m_cases) |m_tokens| {
+            const sub_mark = c.arena.mark();
+            defer c.arena.reset(sub_mark);
+
+            const x_h = try a.alloc(u16, @as(usize, m_tokens) * cols);
+            defer a.free(x_h);
+            const x_raw_f32 = try a.alloc(f32, @as(usize, m_tokens) * cols);
+            defer a.free(x_raw_f32);
+            util.common.fillDetF16(x_h, 0x900 + @as(u32, @intCast(idx)) * 16 + m_tokens, 0.04);
+            for (x_h, x_raw_f32) |hv, *fv| fv.* = @floatCast(@as(f16, @bitCast(hv)));
+
+            const x_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(x_h), 256);
+            const x_i8_d = try c.arena.alloc(@as(usize, m_tokens) * cols, 256);
+            const x_sc_d = try c.arena.alloc(@as(usize, m_tokens) * 4, 256);
+            const out_d = try c.arena.alloc(@as(usize, m_tokens) * rows * 2, 256);
+
+            try hi2_v7_loader.launchFwhtQuantI8(c.device, c.q, kv7, x_d.va, mat.inv_col_scale_va, x_i8_d.va, x_sc_d.va, m_tokens, cols, mat.rot_in, mat.col_seed, .{});
+            try hi2_v7_loader.launchMatmul(c.device, c.q, kv7, mat, x_i8_d.va, x_sc_d.va, x_d.va, out_d.va, m_tokens, rows, cols, cols, false, false, true, .{});
+            try c.device.submitBarrier(c.q, &.{}, c.sig);
+            try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
+
+            const got_h = try a.alloc(u16, @as(usize, m_tokens) * rows);
+            defer a.free(got_h);
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_h), out_d);
+
+            // CPU FWHT + i8 quant reference matching `hix2_v5_fwht_quant_i8`.
+            const x_i8_ref = try a.alloc(i8, @as(usize, m_tokens) * cols);
+            defer a.free(x_i8_ref);
+            const x_sc_ref = try a.alloc(f32, m_tokens);
+            defer a.free(x_sc_ref);
+            var tile_buf: [rot_in]f64 = undefined;
+            var x_rot: [cols]f64 = undefined;
+            for (0..m_tokens) |mi| {
+                for (0..cols / rot_in) |t| {
+                    for (0..rot_in) |j| {
+                        const col_i: u32 = @intCast(t * rot_in + j);
+                        tile_buf[j] = util.common.f16BitsToF64(x_h[mi * cols + col_i]) * hi2_v6.pwSgnF64(col_i, hi2_v7.SEED_COL);
+                    }
+                    hi2_v6.fwhtTileInplaceF64(&tile_buf, rot_in);
+                    @memcpy(x_rot[t * rot_in ..][0..rot_in], &tile_buf);
+                }
+                var amax: f64 = 0.0;
+                for (x_rot) |v| amax = @max(amax, @abs(v));
+                const sc: f64 = amax / 127.0;
+                x_sc_ref[mi] = @floatCast(sc);
+                const inv: f64 = if (amax > 0.0) 127.0 / amax else 0.0;
+                for (0..cols) |ci| {
+                    x_i8_ref[mi * cols + ci] = @intFromFloat(std.math.clamp(roundEvenF64(x_rot[ci] * inv), -127.0, 127.0));
+                }
+            }
+
+            const ref_f32 = try a.alloc(f32, @as(usize, m_tokens) * rows);
+            defer a.free(ref_f32);
+            try hi2_v7.refGemmI8(
+                cfg.cid,
+                cfg.is_soa,
+                codes_arr[idx],
+                rs_arr[idx],
+                qm_arr[idx],
+                .{ .blk_k = cfg.blk_k, .packed_u4 = exp_arr[idx] },
+                .{ .k_out = cfg.k_out, .idx = if (cfg.k_out > 0) &out_idx else &.{}, .w = ow_arr[idx], .scale = os_arr[idx] },
+                if (is_draft) ds_arr[idx] else null,
+                if (is_draft) dz_arr[idx] else null,
+                x_i8_ref,
+                x_sc_ref,
+                x_raw_f32,
+                m_tokens,
+                rows,
+                cols,
+                rot_in,
+                null,
+                null,
+                null,
+                true,
+                a,
+                ref_f32,
+            );
+            const ref_f64 = try a.alloc(f64, ref_f32.len);
+            defer a.free(ref_f64);
+            for (ref_f32, ref_f64) |rv, *dv| dv.* = rv;
+            var label_buf: [64]u8 = undefined;
+            const label = try std.fmt.bufPrint(&label_buf, "lfm3_hi2v7_cid{d}_m{d}", .{ cfg.cid, m_tokens });
+            try report(out, label, util.common.compareF16VsF64(got_h, ref_f64), 2e-2);
+        }
+    }
+
+    try testHi2V7OuterSvhUnrotParity(c, io, out);
+}
+
+fn testHi2V7OuterSvhUnrotParity(c: Ctx, io: std.Io, out: anytype) !void {
+    const kv7 = c.k.hi2_v7 orelse return;
+    if (kv7.unrot_out_128 == null) {
+        try out.print("[SKIP] lfm3_hi2v7_outer_svh_rot128: unrot_out_128 kernel unavailable\n", .{});
+        return;
+    }
+    const a = c.allocator;
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+    const rot_in: u16 = 128;
+    const n_rt: usize = rows / hi2_v7.TILE_H_V7;
+    const n_kt: usize = cols / hi2_v7.TILE_W_V7;
+    const spec = try hi2_v7.codeSpecV7(hi2_v7.V7_W4NL_PERM_CODE_ID);
+    const codes = try a.alloc(u32, n_rt * n_kt * spec.n_words);
+    defer a.free(codes);
+    var rng: u32 = 0x7404;
+    for (codes) |*cv| cv.* = util.common.xs32(&rng);
+
+    const rs = try a.alloc(f32, rows);
+    defer a.free(rs);
+    const qm = try a.alloc(f32, rows);
+    defer a.free(qm);
+    const ones = try a.alloc(f32, rows);
+    defer a.free(ones);
+    for (0..rows) |r| {
+        rs[r] = 0.015 + @as(f32, @floatFromInt(util.common.xs32(&rng) % 20)) * 0.002;
+        qm[r] = 0.85 + @as(f32, @floatFromInt(util.common.xs32(&rng) % 31)) * 0.01;
+        ones[r] = 1.0;
+    }
+    const exp_u4 = try a.alloc(u8, @as(usize, rows) * (cols / 32) / 2);
+    defer a.free(exp_u4);
+    for (exp_u4) |*eb| eb.* = @intCast((util.common.xs32(&rng) % 5) | ((util.common.xs32(&rng) % 5) << 4));
+
+    const blob = try hi2_v7_loader.buildBlobBytes(a, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = hi2_v7.V7_W4NL_PERM_CODE_ID,
+        .is_soa = false,
+        .outer_svh = true,
+        .rot_in = rot_in,
+        .rot_out = 128,
+        .blk_k = 32,
+        .codes = codes,
+        .row_scale = rs,
+        .exp_u4 = exp_u4,
+    });
+    defer a.free(blob);
+
+    var path_buf: [128]u8 = undefined;
+    const pack_path = try std.fmt.bufPrint(&path_buf, "/tmp/hix2_lfm3_hi2v7_osvh_{d}.hix2pack", .{std.c.getpid()});
+    const base_no_qm = "model.layers.0.self_attn.o_proj";
+    const base_qm = "model.layers.0.feed_forward.w2";
+    const items = [_]hix2pack.PackWriteItem{
+        .{ .name = base_no_qm ++ ".hi2v7blob", .dtype = .u8, .shape = &.{blob.len}, .data = blob },
+        .{ .name = base_qm ++ ".hi2v7blob", .dtype = .u8, .shape = &.{blob.len}, .data = blob },
+        .{ .name = base_qm ++ ".hi2v7_scale_mult", .dtype = .f32, .shape = &.{rows}, .data = std.mem.sliceAsBytes(qm) },
+    };
+    _ = try hix2pack.writePackFile(a, pack_path, .{}, &items);
+    defer std.Io.Dir.cwd().deleteFile(io, pack_path) catch {};
+
+    var pack = try hix2pack.Hix2PackStream.open(a, pack_path, false, true);
+    defer pack.deinit();
+
+    const mark = c.arena.mark();
+    defer c.arena.reset(mark);
+
+    const cases = [_]struct { base: []const u8, has_qm: bool, tag: []const u8 }{
+        .{ .base = base_no_qm, .has_qm = false, .tag = "noqm" },
+        .{ .base = base_qm, .has_qm = true, .tag = "qm" },
+    };
+    const m_cases = [_]u32{ 1, 6 };
+    for (cases) |tc| {
+        const mat = (try hi2_v7_loader.loadHi2V7FromPack(a, c.device, c.arena, &pack, tc.base, rows, cols)) orelse return error.MissingTensor;
+        for (m_cases) |m_tokens| {
+            const sub_mark = c.arena.mark();
+            defer c.arena.reset(sub_mark);
+
+            const x_h = try a.alloc(u16, @as(usize, m_tokens) * cols);
+            defer a.free(x_h);
+            util.common.fillDetF16(x_h, 0xA00 + m_tokens + @intFromBool(tc.has_qm), 0.04);
+
+            const x_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(x_h), 256);
+            const x_i8_d = try c.arena.alloc(@as(usize, m_tokens) * cols, 256);
+            const x_sc_d = try c.arena.alloc(@as(usize, m_tokens) * 4, 256);
+            const out_d = try c.arena.alloc(@as(usize, m_tokens) * rows * 2, 256);
+
+            try hi2_v7_loader.launchFwhtQuantI8(c.device, c.q, kv7, x_d.va, mat.inv_col_scale_va, x_i8_d.va, x_sc_d.va, m_tokens, cols, mat.rot_in, mat.col_seed, .{});
+            try hi2_v7_loader.launchMatmul(c.device, c.q, kv7, mat, x_i8_d.va, x_sc_d.va, x_d.va, out_d.va, m_tokens, rows, cols, cols, false, false, true, .{});
+            try c.device.submitBarrier(c.q, &.{}, c.sig);
+            try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
+
+            const got_h = try a.alloc(u16, @as(usize, m_tokens) * rows);
+            defer a.free(got_h);
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_h), out_d);
+
+            const x_i8_ref = try a.alloc(i8, @as(usize, m_tokens) * cols);
+            defer a.free(x_i8_ref);
+            const x_sc_ref = try a.alloc(f32, m_tokens);
+            defer a.free(x_sc_ref);
+            var tile_buf: [rot_in]f64 = undefined;
+            for (0..m_tokens) |mi| {
+                for (0..rot_in) |j| {
+                    const col_i: u32 = @intCast(j);
+                    tile_buf[j] = util.common.f16BitsToF64(x_h[mi * cols + col_i]) * hi2_v6.pwSgnF64(col_i, hi2_v7.SEED_COL);
+                }
+                hi2_v6.fwhtTileInplaceF64(&tile_buf, rot_in);
+                var amax: f64 = 0.0;
+                for (tile_buf) |v| amax = @max(amax, @abs(v));
+                x_sc_ref[mi] = @floatCast(amax / 127.0);
+                const inv: f64 = if (amax > 0.0) 127.0 / amax else 0.0;
+                for (0..cols) |ci| {
+                    x_i8_ref[mi * cols + ci] = @intFromFloat(std.math.clamp(roundEvenF64(tile_buf[ci] * inv), -127.0, 127.0));
+                }
+            }
+
+            // Compute pre-scale matmul, then inverse FWHT + row sign, then outer-SVH row_scale (* qad_scale_mult).
+            const ref_pre = try a.alloc(f32, @as(usize, m_tokens) * rows);
+            defer a.free(ref_pre);
+            try hi2_v7.refGemmI8(
+                hi2_v7.V7_W4NL_PERM_CODE_ID,
+                false,
+                codes,
+                ones,
+                null,
+                .{ .blk_k = 32, .packed_u4 = exp_u4 },
+                .{ .k_out = 0, .idx = &.{}, .w = &.{}, .scale = &.{} },
+                null,
+                null,
+                x_i8_ref,
+                x_sc_ref,
+                null,
+                m_tokens,
+                rows,
+                cols,
+                rot_in,
+                null,
+                null,
+                null,
+                true,
+                a,
+                ref_pre,
+            );
+            const ref_f64 = try a.alloc(f64, ref_pre.len);
+            defer a.free(ref_f64);
+            var y_row: [rows]f64 = undefined;
+            for (0..m_tokens) |mi| {
+                for (0..rows) |r| y_row[r] = ref_pre[mi * rows + r];
+                hi2_v6.fwhtTileInplaceF64(&y_row, 128);
+                for (0..rows) |r| {
+                    const sc = @as(f64, rs[r]) * (if (tc.has_qm) @as(f64, qm[r]) else 1.0);
+                    ref_f64[mi * rows + r] = y_row[r] * hi2_v6.pwSgnF64(@intCast(r), hi2_v7.SEED_ROW_V6) * sc;
+                }
+            }
+            var label_buf: [64]u8 = undefined;
+            const label = try std.fmt.bufPrint(&label_buf, "lfm3_hi2v7_osvh_rot128_{s}_m{d}", .{ tc.tag, m_tokens });
+            try report(out, label, util.common.compareF16VsF64(got_h, ref_f64), 2e-2);
+        }
+    }
+}
+
 pub fn runTestLfm3Ops(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1345,5 +1762,6 @@ pub fn runTestLfm3Ops(
     try testD1Attention(c, abi.HIX2_LFM3_D1_MASK_STATE, out);
     try testLfm3VcnAndVisionPrep(c, io, hsaco_dir, topo, out);
     try testLfm3AudioMel(c, io, hsaco_dir, out);
+    try testHi2V7Lfm3PackParity(c, io, out);
     try out.flush();
 }

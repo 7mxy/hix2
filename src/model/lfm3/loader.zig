@@ -11,6 +11,7 @@ const hix2pack = @import("../../loader/hix2pack.zig");
 const st = @import("../../loader/safetensors.zig");
 const cfgm = @import("config.zig");
 const runner = @import("runner.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 
 const C = cfgm.Lfm3Config;
 
@@ -160,6 +161,7 @@ pub fn loadBackboneWeights(
     const H: usize = C.hidden;
     var w: runner.Weights = undefined;
     w.has_hi4 = false;
+    w.has_hi2v7 = false;
 
     var nb: [192]u8 = undefined;
     const emb_name = try std.fmt.bufPrint(&nb, "{s}embed_tokens.weight", .{pfx.str()});
@@ -197,6 +199,7 @@ pub fn loadBackboneWeights(
             cols: usize,
         ) !runner.Mat {
             const base = try formatLayerKey(buf, tp, idx, suffix);
+            if (try hi2_v7_loader.loadHi2V7FromPack(a, d, ar, p, base, rows, cols)) |v7| return .{ .hi2v7 = v7 };
             var nbuf: [320]u8 = undefined;
             const wname = try std.fmt.bufPrint(&nbuf, "{s}.weight", .{base});
             if (p.getEntry(wname) != null) return .{ .f16 = (try runner.upload(a, d, ar, p, wname, rows * cols)).va };
@@ -235,6 +238,10 @@ pub fn loadBackboneWeights(
             l.in_proj.hi4 != null or l.out_proj.hi4 != null or l.q_proj.hi4 != null or
             l.k_proj.hi4 != null or l.v_proj.hi4 != null or l.o_proj.hi4 != null or
             l.gate_proj.hi4 != null) w.has_hi4 = true;
+        if (l.w1.hi2v7 != null or l.w2.hi2v7 != null or l.w3.hi2v7 != null or
+            l.in_proj.hi2v7 != null or l.out_proj.hi2v7 != null or l.q_proj.hi2v7 != null or
+            l.k_proj.hi2v7 != null or l.v_proj.hi2v7 != null or l.o_proj.hi2v7 != null or
+            l.gate_proj.hi2v7 != null) w.has_hi2v7 = true;
         w.layers[i] = l;
     }
     return w;

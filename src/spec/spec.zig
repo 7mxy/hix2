@@ -3,6 +3,7 @@ const util = @import("util");
 
 pub const suffix_recycle = @import("suffix_recycle.zig");
 pub const litetree = @import("litetree.zig");
+pub const solospec_core = @import("solospec_core.zig");
 pub const SuffixSpecMode = suffix_recycle.SuffixSpecMode;
 pub const LiteTreeMode = litetree.LiteTreeMode;
 pub const SoloSpecBlockMode = litetree.SoloSpecBlockMode;

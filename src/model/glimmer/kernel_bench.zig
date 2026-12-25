@@ -320,7 +320,7 @@ pub fn runBenchGlimmerKernels(
     }
 
     try out.print("\n=== 2b. fq4_gemv_k32 (ktile32 uint4 coalesced) ===\n", .{});
-    for ([_]u32{ 1, 4 }) |m| {
+    for ([_]u32{ 1, 4, 8 }) |m| {
         var total_m_ms: f64 = 0.0;
         for (shapes) |sh| {
             var ga = abi.Hix2Fq4GemvA8Args{

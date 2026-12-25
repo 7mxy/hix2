@@ -14,6 +14,7 @@ const RadixMod = @import("../../mem/radix_tree.zig");
 const adapter_mod = @import("../../loader/solospec_adapter.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const spec = @import("../../spec/spec.zig");
+const core = spec.solospec_core;
 const litetree_mod = spec.litetree;
 const types = @import("types.zig");
 const forward = @import("forward.zig");
@@ -22,9 +23,9 @@ const megakernel = @import("megakernel.zig");
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
 
-pub const MAX_SOLOSPEC_BLOCK: usize = adapter_mod.MAX_SOLOSPEC_BLOCK;
-pub const CARRY_TOPK: usize = abi.HIX2_SOLOSPEC_CARRY_TOPK;
-pub const CARRY_PARTS: usize = abi.HIX2_SOLOSPEC_CARRY_PARTS;
+pub const MAX_SOLOSPEC_BLOCK: usize = core.MAX_SOLOSPEC_BLOCK;
+pub const CARRY_TOPK: usize = core.CARRY_TOPK;
+pub const CARRY_PARTS: usize = core.CARRY_PARTS;
 pub const NUM_VERIFY_BANKS: usize = abi.HIX2_QWEN4_VERIFY_BANKS;
 pub const NUM_BANK_POOLS: usize = NUM_VERIFY_BANKS - 1;
 pub const MIN_SNAP_BANKS: usize = @max(@as(usize, 4), NUM_VERIFY_BANKS / 2);
@@ -60,34 +61,7 @@ pub const SoloSpecLayerLora = struct {
     has_any: bool = false,
 };
 
-pub const SoloSpecSlotState = struct {
-    last_req_id: u64 = 0,
-    has_carry: bool = false,
-    carry_len: usize = 0,
-    carry_ids: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32 = @splat(0),
-    carry_wts: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32 = @splat(0.0),
-    prng_state: u64 = 0,
-    prng_inited: bool = false,
-
-    pub fn reset(self: *SoloSpecSlotState) void {
-        self.last_req_id = 0;
-        self.has_carry = false;
-        self.carry_len = 0;
-        @memset(&self.carry_ids, 0);
-        @memset(&self.carry_wts, 0.0);
-        self.prng_state = 0;
-        self.prng_inited = false;
-    }
-
-    pub fn ensurePrng(self: *SoloSpecSlotState, seed: u64) *u64 {
-        if (!self.prng_inited) {
-            const mixed = util.common.splitmix64Mix(seed ^ 0x5010_5EC0_81C3_4E55);
-            self.prng_state = if (mixed != 0) mixed else 0x5010_5EC0_81C3_4E55;
-            self.prng_inited = true;
-        }
-        return &self.prng_state;
-    }
-};
+pub const SoloSpecSlotState = core.SoloSpecSlotState;
 
 fn sliceGdnQkvRowsF16(
     allocator: std.mem.Allocator,
@@ -1414,12 +1388,9 @@ pub const SoloSpecRuntime = struct {
                     try self.mergeTpPartArgmax(engine, block_w, topk, null, &ver_carry_ids, &ver_carry_wts);
                 },
             }
-            var acc: usize = 0;
-            while (acc < k_draft) : (acc += 1) {
-                if (ver_preds[acc] != draft_toks[acc]) break;
-            }
-            n_accepted = acc;
-            bonus_or_fix_tok = ver_preds[n_accepted];
+            const outcome = core.verifyGreedyDrafts(draft_toks[0..k_draft], ver_preds[0..block_w]);
+            n_accepted = outcome.n_accepted;
+            bonus_or_fix_tok = outcome.bonus_or_fix_tok;
         } else {
             const d_logits = self.draft_logits_host[0 .. block_w * vocab_size];
             const t_logits = self.target_logits_host[0 .. block_w * vocab_size];
@@ -2125,22 +2096,7 @@ pub fn applyDegenerateChainTokens(draft_toks: []u32, plan: *const litetree_mod.T
     for (0..clen) |di| draft_toks[di] = plan.tokens[1 + di];
 }
 
-/// Only run single-stream SoloSpec when the engine has exactly one active request
-/// (no concurrent decode batch, no active prefill masked by alternating strict turns,
-/// and no queued requests waiting behind a single slot).
-pub fn shouldRunSoloSpecStep(
-    n_decode: usize,
-    strict_bg_dec: usize,
-    pf_toks_this_step: usize,
-    active_slots: usize,
-    waiting_len: usize,
-) bool {
-    return n_decode == 1 and
-        strict_bg_dec == 1 and
-        pf_toks_this_step == 0 and
-        active_slots == 1 and
-        waiting_len == 0;
-}
+pub const shouldRunSoloSpecStep = core.shouldRunSoloSpecStep;
 
 pub const TpCarryMode = enum { use_gpu_outputs, host_merge };
 
@@ -2241,63 +2197,8 @@ pub const prepareDraftInputs = adapter_mod.prepareDraftInputs;
 pub const mergePartCandidatesHost = adapter_mod.mergePartCandidatesHost;
 pub const extractCarryFromLogitsHost = adapter_mod.extractCarryFromLogitsHost;
 
-fn sampleDraftRowExcludingMask(
-    allocator: std.mem.Allocator,
-    vs: *spec.VerifyScratch,
-    row_logits: []const f32,
-    softcap: f32,
-    temp: f64,
-    top_k: u32,
-    top_p: f64,
-    mask_token_id: u32,
-    rng: *u64,
-) !u32 {
-    const vocab_size = row_logits.len;
-    try vs.ensure(allocator, vocab_size);
-    spec.prepareProbRowFromLogits(
-        row_logits,
-        vs.t_row[0..vocab_size],
-        vs.q[0..vocab_size],
-        vs.tmp_idx[0..vocab_size],
-        softcap,
-        temp,
-        top_k,
-        top_p,
-        mask_token_id,
-    );
-    return spec.sampleCategorical(vs.q[0..vocab_size], rng);
-}
-
-fn verifyStochasticRows(
-    allocator: std.mem.Allocator,
-    vs: *spec.VerifyScratch,
-    draft_tokens: []const u32,
-    draft_logits_k_rows: []const f32,
-    target_logits_k1_rows: []const f32,
-    vocab_size: usize,
-    softcap: f32,
-    temp: f64,
-    top_k: u32,
-    top_p: f64,
-    mask_token_id: u32,
-    rng: *u64,
-) !spec.VerifyResult {
-    const k = draft_tokens.len;
-    return spec.verifyStochasticF32WithMaskAndScratch(
-        allocator,
-        vs,
-        draft_tokens,
-        draft_logits_k_rows,
-        target_logits_k1_rows[0 .. (k + 1) * vocab_size],
-        vocab_size,
-        softcap,
-        temp,
-        top_k,
-        top_p,
-        mask_token_id,
-        rng,
-    );
-}
+const sampleDraftRowExcludingMask = core.sampleDraftRowExcludingMask;
+const verifyStochasticRows = core.verifyStochasticRows;
 
 test "SoloSpec stochastic draft sampling and verification suppress mask_token_id after softcap" {
     var vs = spec.VerifyScratch{};

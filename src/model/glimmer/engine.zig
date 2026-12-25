@@ -19,6 +19,8 @@ const TwoPassPlanner = @import("../../sched/two_pass_planner.zig");
 const types = @import("types.zig");
 const runner_mod = @import("runner.zig");
 const dflash2_mod = @import("dflash2.zig");
+const solospec_mod = @import("solospec.zig");
+const spec = @import("../../spec/spec.zig");
 
 const GlimmerStepPlanner = TwoPassPlanner.Planner(types.max_batch_slots, types.KV_BLOCK_SIZE);
 
@@ -55,6 +57,7 @@ pub const GlimmerEngine = struct {
     cfg: types.EngineConfig,
     rn: runner_mod.Runner,
     df2: ?dflash2_mod.GlimmerDFlash2Runtime = null,
+    solospec: ?solospec_mod.GlimmerSoloSpecRuntime = null,
     radix: ?RadixMod.RadixTree = null,
     has_swa: bool = false,
 
@@ -119,6 +122,21 @@ pub const GlimmerEngine = struct {
             null;
         errdefer if (df2) |*d| d.deinit();
 
+        var solospec_rt: ?solospec_mod.GlimmerSoloSpecRuntime = if (cfg.solospec_adapter_spec) |ss_dir|
+            try solospec_mod.GlimmerSoloSpecRuntime.init(
+                allocator,
+                io,
+                &rn,
+                ss_dir,
+                cfg.solospec_mask_token_id,
+                cfg.solospec_block_mode,
+                cfg.max_active_seqs,
+                mem_kind,
+            )
+        else
+            null;
+        errdefer if (solospec_rt) |*ss| ss.deinit(device);
+
         // Track only the global full-attention layers in RadixTree (SWA-2048 layers recompute cleanly on tail).
         var global_buf: [RadixMod.MAX_TRACKED_LAYERS]usize = undefined;
         var n_global: usize = 0;
@@ -147,6 +165,7 @@ pub const GlimmerEngine = struct {
             .cfg = cfg,
             .rn = rn,
             .df2 = df2,
+            .solospec = solospec_rt,
             .radix = radix,
             .has_swa = has_swa,
             .slots = slots,
@@ -177,6 +196,7 @@ pub const GlimmerEngine = struct {
         for (self.slots) |*sl| sl.history.deinit(self.allocator);
         self.allocator.free(self.slots);
         if (self.radix) |*rt| rt.deinit();
+        if (self.solospec) |*ss| ss.deinit(self.device);
         if (self.df2) |*d| d.deinit();
         self.rn.deinit();
         self.allocator.destroy(self);
@@ -224,6 +244,7 @@ pub const GlimmerEngine = struct {
         }
         self.rn.kv_pager.freeSequence(sl.slot_idx);
         if (self.df2) |*d| d.kv_p.freeSequence(sl.slot_idx);
+        if (self.solospec) |*ss| ss.resetSlot(sl.slot_idx);
         sl.in_use = false;
         sl.pending_first_tok = null;
     }
@@ -289,6 +310,7 @@ pub const GlimmerEngine = struct {
             if (sl.in_use and sl.req_id == req_id) {
                 self.rn.kv_pager.freeSequence(sl.slot_idx);
                 if (self.df2) |*d| d.kv_p.freeSequence(sl.slot_idx);
+                if (self.solospec) |*ss| ss.resetSlot(sl.slot_idx);
                 sl.in_use = false;
                 sl.pending_first_tok = null;
                 self.total_requests_cancelled += 1;
@@ -373,6 +395,10 @@ pub const GlimmerEngine = struct {
             else
                 @as(u64, taken.req_id) *% 0x9e3779b97f4a7c15;
             if (self.df2) |*d| d.slots[sl.slot_idx] = .{ .synced_pos = 0, .last_req_id = taken.req_id };
+            if (self.solospec) |*ss| {
+                ss.resetSlot(sl.slot_idx);
+                ss.slots[sl.slot_idx].last_req_id = taken.req_id;
+            }
         }
     }
 
@@ -434,6 +460,29 @@ pub const GlimmerEngine = struct {
         return null;
     }
 
+    fn solospecBlockLookahead(self: *const GlimmerEngine, sl: *const Slot) ?u32 {
+        const ss = &(self.solospec orelse return null);
+        const rem_ctx = self.cfg.max_seq_len -| sl.history.items.len;
+        const max_span: usize = ss.verify_width + ss.draft_len;
+        if (rem_ctx >= 2) return @intCast(@min(max_span, rem_ctx));
+        return null;
+    }
+
+    pub fn selectDecodeLookahead(
+        dflash_lookahead: ?u32,
+        solospec_lookahead: ?u32,
+        ready_dec_count: usize,
+        active_slot_count: usize,
+        waiting_len: usize,
+    ) u32 {
+        if (ready_dec_count != 1) return 1;
+        if (dflash_lookahead) |dl| return dl;
+        if (spec.solospec_core.shouldRunSoloSpecStep(ready_dec_count, ready_dec_count, 0, active_slot_count, waiting_len)) {
+            if (solospec_lookahead) |sl| return sl;
+        }
+        return 1;
+    }
+
     pub fn ensureDFlashBlocks(
         owned_blocks: usize,
         max_seq_len: u32,
@@ -450,9 +499,44 @@ pub const GlimmerEngine = struct {
         return need_b <= free_b;
     }
 
-    fn runDecodeBatch(self: *GlimmerEngine, dec_slots: []*Slot, allow_dflash: bool) !void {
+    fn runDecodeBatch(self: *GlimmerEngine, dec_slots: []*Slot, allow_dflash: bool, allow_solospec: bool) !void {
         const n = dec_slots.len;
         if (n == 0) return;
+
+        // One-Pass SoloSpec runs strictly when c=1 with zero concurrent/waiting work.
+        if (n == 1 and allow_solospec) {
+            if (self.solospec) |*ss| {
+                const sl = dec_slots[0];
+                const rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
+                const rem_seq: usize = self.cfg.max_seq_len -| sl.history.items.len;
+                const max_room: usize = @min(rem_toks, rem_seq);
+                if (max_room >= 1 and sl.processed_pos + 2 < self.cfg.max_seq_len) {
+                    const anchor_tok = sl.history.items[sl.history.items.len - 1];
+                    const pos_start: u32 = @intCast(sl.history.items.len - 1);
+                    var emitted: [spec.solospec_core.MAX_ONEPASS_BATCH]u32 = undefined;
+                    const count = try ss.runOnePassStep(
+                        &self.rn,
+                        sl.slot_idx,
+                        sl.req_id,
+                        anchor_tok,
+                        pos_start,
+                        sl.sampling,
+                        &sl.prng_state,
+                        sl.sampling.steer_alpha,
+                        max_room,
+                        &emitted,
+                    );
+                    sl.processed_pos += count;
+                    self.total_decode_steps += 1;
+                    self.total_spec_steps += 1;
+                    for (emitted[0..count]) |tok| {
+                        try self.emitToken(sl, tok);
+                        if (!sl.in_use) break;
+                    }
+                    return;
+                }
+            }
+        }
 
         // When DFlash-2 is attached, c=1 decode is running, and enough KV blocks are available,
         // execute speculative block verification.
@@ -553,16 +637,25 @@ pub const GlimmerEngine = struct {
 
         const n_slots = @min(self.slots.len, types.max_batch_slots);
         var ready_dec_count: usize = 0;
+        var active_slot_count: usize = 0;
         for (self.slots[0..n_slots]) |*sl| {
-            if (sl.in_use and sl.processed_pos >= sl.prefill_len) ready_dec_count += 1;
+            if (!sl.in_use) continue;
+            active_slot_count += 1;
+            if (sl.processed_pos >= sl.prefill_len) ready_dec_count += 1;
         }
 
         const gl_opt = self.firstGlobalLayer();
         var slot_views: [types.max_batch_slots]TwoPassPlanner.StepSlotView = undefined;
         for (self.slots[0..n_slots], 0..) |*sl, idx| {
             const is_pf = sl.in_use and (sl.processed_pos < sl.prefill_len);
-            const dec_lookahead: u32 = if (sl.in_use and !is_pf and ready_dec_count == 1)
-                (self.dflashBlockLookahead(sl) orelse 1)
+            const dec_lookahead: u32 = if (sl.in_use and !is_pf)
+                selectDecodeLookahead(
+                    self.dflashBlockLookahead(sl),
+                    self.solospecBlockLookahead(sl),
+                    ready_dec_count,
+                    active_slot_count,
+                    self.waiting.items.len,
+                )
             else
                 1;
             const owned_blocks = self.slotOwnedBlocks(gl_opt, sl);
@@ -630,6 +723,7 @@ pub const GlimmerEngine = struct {
                     });
                     self.rn.kv_pager.freeSequence(victim.slot_idx);
                     if (self.df2) |*d| d.kv_p.freeSequence(victim.slot_idx);
+                    if (self.solospec) |*ss| ss.resetSlot(victim.slot_idx);
                     victim.in_use = false;
                     victim.pending_first_tok = null;
                 } else {
@@ -651,6 +745,13 @@ pub const GlimmerEngine = struct {
         }
 
         if (n_dec > 0 and (!self.prefer_prefill or pf_slot == null)) {
+            const allow_solospec = spec.solospec_core.shouldRunSoloSpecStep(
+                n_dec,
+                ready_dec_count,
+                0,
+                active_slot_count,
+                self.waiting.items.len,
+            );
             const allow_dflash = if (n_dec == 1 and ready_dec_count > 1) blk_df: {
                 const sl = dec_buf[0];
                 const bs = self.dflashBlockLookahead(sl) orelse break :blk_df false;
@@ -658,7 +759,7 @@ pub const GlimmerEngine = struct {
                 const seq_pos: u32 = @intCast(sl.history.items.len -| 1);
                 break :blk_df ensureDFlashBlocks(owned, self.cfg.max_seq_len, seq_pos, bs, EngineKvPool{ .eng = self });
             } else true;
-            try self.runDecodeBatch(dec_buf[0..n_dec], allow_dflash);
+            try self.runDecodeBatch(dec_buf[0..n_dec], allow_dflash, allow_solospec);
             self.prefer_prefill = (pf_slot != null);
         } else if (pf_slot) |pf| {
             const pf_rem: u32 = @intCast(pf.prefill_len -| pf.processed_pos);
@@ -703,8 +804,8 @@ pub const GlimmerEngine = struct {
             .total_prefill_tokens_computed = self.total_prefill_tokens_computed,
             .total_decode_steps = self.total_decode_steps,
             .total_spec_steps = self.total_spec_steps,
-            .total_spec_proposed = if (self.df2) |*d| d.total_drafts_proposed else 0,
-            .total_spec_accepted = if (self.df2) |*d| d.total_drafts_accepted else 0,
+            .total_spec_proposed = if (self.solospec) |*ss| ss.stats.proposed else if (self.df2) |*d| d.total_drafts_proposed else 0,
+            .total_spec_accepted = if (self.solospec) |*ss| ss.stats.accepted else if (self.df2) |*d| d.total_drafts_accepted else 0,
             .total_requests_completed = self.total_requests_completed,
             .total_requests_cancelled = self.total_requests_cancelled,
             .total_radix_hits = self.total_radix_hits,
@@ -785,4 +886,11 @@ test "glimmer two-pass planner reserves DFlash-2 decode blocks before prefill" {
     try std.testing.expect(GlimmerEngine.canRequeueVictim(120, 131_072, 20, 512, 16));
     try std.testing.expect(!GlimmerEngine.canRequeueVictim(120, 131_072, 512, 512, 16));
     try std.testing.expect(!GlimmerEngine.canRequeueVictim(120, 131_072, 20, 512, 3));
+
+    // SoloSpec lookahead is reserved ONLY when SoloSpec is eligible to run (single active slot, no waiters).
+    try std.testing.expectEqual(@as(u32, 8), GlimmerEngine.selectDecodeLookahead(null, 8, 1, 1, 0));
+    try std.testing.expectEqual(@as(u32, 1), GlimmerEngine.selectDecodeLookahead(null, 8, 1, 1, 1));
+    try std.testing.expectEqual(@as(u32, 1), GlimmerEngine.selectDecodeLookahead(null, 8, 1, 2, 0));
+    try std.testing.expectEqual(@as(u32, 1), GlimmerEngine.selectDecodeLookahead(null, 8, 2, 2, 0));
+    try std.testing.expectEqual(@as(u32, 16), GlimmerEngine.selectDecodeLookahead(16, 8, 1, 2, 1));
 }

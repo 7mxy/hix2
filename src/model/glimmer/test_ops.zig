@@ -15,6 +15,8 @@ const glp_runtime = @import("../glp_runtime.zig");
 const cfgm = @import("config.zig");
 const types = @import("types.zig");
 const dflash2_mod = @import("dflash2.zig");
+const solospec_mod = @import("solospec.zig");
+const spec = @import("../../spec/spec.zig");
 
 const Arena = arena_mod.VramArena;
 
@@ -647,16 +649,42 @@ fn testFq4GpuKernels(c: Ctx, wmma_on: bool, out: anytype) !void {
     });
     // Compare via GEMM output so ±1 ULP rounding around half-even is evaluated in output space
     try launch(c, c.k.fq4_gemm_a8_nowmma_m16_k32, .{ N / 32, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
-        .packed_va = k32_desc.packed_va, .scale_va = k32_desc.scale_va, .offset_va = k32_desc.offset_va,
-        .x_i8_va = u_i8.va, .x_sc_va = u_sc.va, .x_gsum_va = u_gs.va,
-        .out_va = m16_nowmma_sl.va, .m_tokens = M16, .n_rows = N, .k_cols = K, .out_stride = N,
-        .group_size = GS, .out_f32 = 1, .use_slc = 0, .out_mult = 1.0, .layout = k32_desc.layout, .split_k = 1,
+        .packed_va = k32_desc.packed_va,
+        .scale_va = k32_desc.scale_va,
+        .offset_va = k32_desc.offset_va,
+        .x_i8_va = u_i8.va,
+        .x_sc_va = u_sc.va,
+        .x_gsum_va = u_gs.va,
+        .out_va = m16_nowmma_sl.va,
+        .m_tokens = M16,
+        .n_rows = N,
+        .k_cols = K,
+        .out_stride = N,
+        .group_size = GS,
+        .out_f32 = 1,
+        .use_slc = 0,
+        .out_mult = 1.0,
+        .layout = k32_desc.layout,
+        .split_k = 1,
     });
     try launch(c, c.k.fq4_gemm_a8_nowmma_m16_k32, .{ N / 32, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
-        .packed_va = k32_desc.packed_va, .scale_va = k32_desc.scale_va, .offset_va = k32_desc.offset_va,
-        .x_i8_va = f_i8.va, .x_sc_va = f_sc.va, .x_gsum_va = f_gs.va,
-        .out_va = m16_wmma_sl.va, .m_tokens = M16, .n_rows = N, .k_cols = K, .out_stride = N,
-        .group_size = GS, .out_f32 = 1, .use_slc = 0, .out_mult = 1.0, .layout = k32_desc.layout, .split_k = 1,
+        .packed_va = k32_desc.packed_va,
+        .scale_va = k32_desc.scale_va,
+        .offset_va = k32_desc.offset_va,
+        .x_i8_va = f_i8.va,
+        .x_sc_va = f_sc.va,
+        .x_gsum_va = f_gs.va,
+        .out_va = m16_wmma_sl.va,
+        .m_tokens = M16,
+        .n_rows = N,
+        .k_cols = K,
+        .out_stride = N,
+        .group_size = GS,
+        .out_f32 = 1,
+        .use_slc = 0,
+        .out_mult = 1.0,
+        .layout = k32_desc.layout,
+        .split_k = 1,
     });
     const unfused_f32 = try c.allocator.alloc(f32, M16 * N);
     defer c.allocator.free(unfused_f32);
@@ -675,27 +703,67 @@ fn testFq4GpuKernels(c: Ctx, wmma_on: bool, out: anytype) !void {
 
     // SwiGLU+Quant parity (using x_sl as gate and x_sl as up)
     try launch(c, c.k.swiglu_quant_fq4, .{ M16, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerSwigluQuantArgs{
-        .gate_va = x_sl.va, .up_va = x_sl.va, .out_i8_va = f_i8.va, .out_sc_va = f_sc.va, .out_gsum_va = f_gs.va,
-        .m_tokens = M16, .hidden = K,
+        .gate_va = x_sl.va,
+        .up_va = x_sl.va,
+        .out_i8_va = f_i8.va,
+        .out_sc_va = f_sc.va,
+        .out_gsum_va = f_gs.va,
+        .m_tokens = M16,
+        .hidden = K,
     });
     try launch(c, c.k.swiglu, .{ (M16 * K + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerSwigluArgs{
-        .gate_va = x_sl.va, .up_va = x_sl.va, .out_va = u_f16.va, .n = M16 * K,
+        .gate_va = x_sl.va,
+        .up_va = x_sl.va,
+        .out_va = u_f16.va,
+        .n = M16 * K,
     });
     try launch(c, c.k.fq4_quant_a8, .{ M16, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4QuantA8Args{
-        .x_va = u_f16.va, .out_i8_va = u_i8.va, .out_sc_va = u_sc.va, .out_gsum_va = u_gs.va,
-        .n_rows = M16, .k_cols = K, .x_stride = 0, .group_size = GS,
+        .x_va = u_f16.va,
+        .out_i8_va = u_i8.va,
+        .out_sc_va = u_sc.va,
+        .out_gsum_va = u_gs.va,
+        .n_rows = M16,
+        .k_cols = K,
+        .x_stride = 0,
+        .group_size = GS,
     });
     try launch(c, c.k.fq4_gemm_a8_nowmma_m16_k32, .{ N / 32, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
-        .packed_va = k32_desc.packed_va, .scale_va = k32_desc.scale_va, .offset_va = k32_desc.offset_va,
-        .x_i8_va = u_i8.va, .x_sc_va = u_sc.va, .x_gsum_va = u_gs.va,
-        .out_va = m16_nowmma_sl.va, .m_tokens = M16, .n_rows = N, .k_cols = K, .out_stride = N,
-        .group_size = GS, .out_f32 = 1, .use_slc = 0, .out_mult = 1.0, .layout = k32_desc.layout, .split_k = 1,
+        .packed_va = k32_desc.packed_va,
+        .scale_va = k32_desc.scale_va,
+        .offset_va = k32_desc.offset_va,
+        .x_i8_va = u_i8.va,
+        .x_sc_va = u_sc.va,
+        .x_gsum_va = u_gs.va,
+        .out_va = m16_nowmma_sl.va,
+        .m_tokens = M16,
+        .n_rows = N,
+        .k_cols = K,
+        .out_stride = N,
+        .group_size = GS,
+        .out_f32 = 1,
+        .use_slc = 0,
+        .out_mult = 1.0,
+        .layout = k32_desc.layout,
+        .split_k = 1,
     });
     try launch(c, c.k.fq4_gemm_a8_nowmma_m16_k32, .{ N / 32, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
-        .packed_va = k32_desc.packed_va, .scale_va = k32_desc.scale_va, .offset_va = k32_desc.offset_va,
-        .x_i8_va = f_i8.va, .x_sc_va = f_sc.va, .x_gsum_va = f_gs.va,
-        .out_va = m16_wmma_sl.va, .m_tokens = M16, .n_rows = N, .k_cols = K, .out_stride = N,
-        .group_size = GS, .out_f32 = 1, .use_slc = 0, .out_mult = 1.0, .layout = k32_desc.layout, .split_k = 1,
+        .packed_va = k32_desc.packed_va,
+        .scale_va = k32_desc.scale_va,
+        .offset_va = k32_desc.offset_va,
+        .x_i8_va = f_i8.va,
+        .x_sc_va = f_sc.va,
+        .x_gsum_va = f_gs.va,
+        .out_va = m16_wmma_sl.va,
+        .m_tokens = M16,
+        .n_rows = N,
+        .k_cols = K,
+        .out_stride = N,
+        .group_size = GS,
+        .out_f32 = 1,
+        .use_slc = 0,
+        .out_mult = 1.0,
+        .layout = k32_desc.layout,
+        .split_k = 1,
     });
     try c.device.copyD2H(std.mem.sliceAsBytes(unfused_f32), c.arena.buf, m16_nowmma_sl.offset);
     try c.device.copyD2H(std.mem.sliceAsBytes(fused_f32), c.arena.buf, m16_wmma_sl.offset);
@@ -914,8 +982,14 @@ fn testFq4MultiTileM139(c: Ctx, wmma_on: bool, out: anytype) !void {
     const xsc_sl = try c.arena.alloc(M * 4, 256);
     const xgs_sl = try c.arena.alloc(M * n_grp * 4, 256);
     try launch(c, c.k.fq4_quant_a8, .{ M, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4QuantA8Args{
-        .x_va = x_sl.va, .out_i8_va = xi8_sl.va, .out_sc_va = xsc_sl.va, .out_gsum_va = xgs_sl.va,
-        .n_rows = M, .k_cols = K, .x_stride = 0, .group_size = GS,
+        .x_va = x_sl.va,
+        .out_i8_va = xi8_sl.va,
+        .out_sc_va = xsc_sl.va,
+        .out_gsum_va = xgs_sl.va,
+        .n_rows = M,
+        .k_cols = K,
+        .x_stride = 0,
+        .group_size = GS,
     });
     const ref_f64 = try c.allocator.alloc(f64, M * N);
     defer c.allocator.free(ref_f64);
@@ -926,10 +1000,23 @@ fn testFq4MultiTileM139(c: Ctx, wmma_on: bool, out: anytype) !void {
     const out_wmma_sl = try c.arena.alloc(M * N * 4, 256);
 
     try launch(c, c.k.fq4_gemm_a8_nowmma_k32, .{ (M + 63) / 64, (N + 63) / 64, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
-        .packed_va = k32_desc.packed_va, .scale_va = k32_desc.scale_va, .offset_va = k32_desc.offset_va,
-        .x_i8_va = xi8_sl.va, .x_sc_va = xsc_sl.va, .x_gsum_va = xgs_sl.va,
-        .out_va = out_nowmma_sl.va, .m_tokens = M, .n_rows = N, .k_cols = K, .out_stride = N,
-        .group_size = GS, .out_f32 = 1, .use_slc = 0, .out_mult = 1.0, .layout = k32_desc.layout, .split_k = 1,
+        .packed_va = k32_desc.packed_va,
+        .scale_va = k32_desc.scale_va,
+        .offset_va = k32_desc.offset_va,
+        .x_i8_va = xi8_sl.va,
+        .x_sc_va = xsc_sl.va,
+        .x_gsum_va = xgs_sl.va,
+        .out_va = out_nowmma_sl.va,
+        .m_tokens = M,
+        .n_rows = N,
+        .k_cols = K,
+        .out_stride = N,
+        .group_size = GS,
+        .out_f32 = 1,
+        .use_slc = 0,
+        .out_mult = 1.0,
+        .layout = k32_desc.layout,
+        .split_k = 1,
     });
     const nowmma_f32 = try c.allocator.alloc(f32, M * N);
     defer c.allocator.free(nowmma_f32);
@@ -940,19 +1027,45 @@ fn testFq4MultiTileM139(c: Ctx, wmma_on: bool, out: anytype) !void {
         const wmma_f32 = try c.allocator.alloc(f32, M * N);
         defer c.allocator.free(wmma_f32);
         try launch(c, c.k.fq4_gemm_a8_wmma_k32, .{ ((M + 63) / 64) * ((N + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
-            .packed_va = k32_desc.packed_va, .scale_va = k32_desc.scale_va, .offset_va = k32_desc.offset_va,
-            .x_i8_va = xi8_sl.va, .x_sc_va = xsc_sl.va, .x_gsum_va = xgs_sl.va,
-            .out_va = out_wmma_sl.va, .m_tokens = M, .n_rows = N, .k_cols = K, .out_stride = N,
-            .group_size = GS, .out_f32 = 1, .use_slc = 1, .out_mult = 1.0, .layout = k32_desc.layout, .split_k = 1,
+            .packed_va = k32_desc.packed_va,
+            .scale_va = k32_desc.scale_va,
+            .offset_va = k32_desc.offset_va,
+            .x_i8_va = xi8_sl.va,
+            .x_sc_va = xsc_sl.va,
+            .x_gsum_va = xgs_sl.va,
+            .out_va = out_wmma_sl.va,
+            .m_tokens = M,
+            .n_rows = N,
+            .k_cols = K,
+            .out_stride = N,
+            .group_size = GS,
+            .out_f32 = 1,
+            .use_slc = 1,
+            .out_mult = 1.0,
+            .layout = k32_desc.layout,
+            .split_k = 1,
         });
         try c.device.copyD2H(std.mem.sliceAsBytes(wmma_f32), c.arena.buf, out_wmma_sl.offset);
         try report(out, "fq4_gemm_a8_k32(m=139,k=1024) WMMA=1 vs WMMA=0", util.common.compareF32(nowmma_f32, wmma_f32), 1.0e-4);
 
         try launch(c, c.k.fq4_gemm_a8_wmma_128x128_k32, .{ ((M + 127) / 128) * ((N + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
-            .packed_va = k32_desc.packed_va, .scale_va = k32_desc.scale_va, .offset_va = k32_desc.offset_va,
-            .x_i8_va = xi8_sl.va, .x_sc_va = xsc_sl.va, .x_gsum_va = xgs_sl.va,
-            .out_va = out_wmma_sl.va, .m_tokens = M, .n_rows = N, .k_cols = K, .out_stride = N,
-            .group_size = GS, .out_f32 = 1, .use_slc = 0, .out_mult = 1.0, .layout = k32_desc.layout, .split_k = 1,
+            .packed_va = k32_desc.packed_va,
+            .scale_va = k32_desc.scale_va,
+            .offset_va = k32_desc.offset_va,
+            .x_i8_va = xi8_sl.va,
+            .x_sc_va = xsc_sl.va,
+            .x_gsum_va = xgs_sl.va,
+            .out_va = out_wmma_sl.va,
+            .m_tokens = M,
+            .n_rows = N,
+            .k_cols = K,
+            .out_stride = N,
+            .group_size = GS,
+            .out_f32 = 1,
+            .use_slc = 0,
+            .out_mult = 1.0,
+            .layout = k32_desc.layout,
+            .split_k = 1,
         });
         try c.device.copyD2H(std.mem.sliceAsBytes(wmma_f32), c.arena.buf, out_wmma_sl.offset);
         try report(out, "fq4_gemm_a8_128x128_k32(m=139,k=1024) WMMA=1 vs WMMA=0", util.common.compareF32(nowmma_f32, wmma_f32), 1.0e-4);
@@ -962,9 +1075,20 @@ fn testFq4MultiTileM139(c: Ctx, wmma_on: bool, out: anytype) !void {
     const sub_off_t32 = [_]u32{ 0, 4, 5, 6 };
     var multi_out_sls: [4]arena_mod.VramSlice = undefined;
     var multi_args = abi.Hix2Fq4Multi4Args{
-        .packed_va = .{ 0, 0, 0, 0 }, .scale_va = .{ 0, 0, 0, 0 }, .offset_va = .{ 0, 0, 0, 0 }, .out_va = .{ 0, 0, 0, 0 },
-        .t32_end = .{ 4, 5, 6, 8 }, .x_i8_va = xi8_sl.va, .x_sc_va = xsc_sl.va, .x_gsum_va = xgs_sl.va,
-        .m_tokens = M, .k_cols = K, .group_size = GS, .out_f32 = 1, .use_slc = 0, .out_mult = 1.0,
+        .packed_va = .{ 0, 0, 0, 0 },
+        .scale_va = .{ 0, 0, 0, 0 },
+        .offset_va = .{ 0, 0, 0, 0 },
+        .out_va = .{ 0, 0, 0, 0 },
+        .t32_end = .{ 4, 5, 6, 8 },
+        .x_i8_va = xi8_sl.va,
+        .x_sc_va = xsc_sl.va,
+        .x_gsum_va = xgs_sl.va,
+        .m_tokens = M,
+        .k_cols = K,
+        .group_size = GS,
+        .out_f32 = 1,
+        .use_slc = 0,
+        .out_mult = 1.0,
     };
     const t32_pk_stride: u64 = @as(u64, n_grp) * 256 * 16;
     const t32_mt_stride: u64 = @as(u64, n_grp) * 32 * 2;
@@ -1410,4 +1534,108 @@ test "glpHookTable suppresses next layer norm fusion and supports all 3 hook poi
     try std.testing.expect((tbl.supported_hooks_mask & glp.HookPoint.ffn_out_pre_residual.bit()) != 0);
     const max_glp_vram = glp_runtime.estimateMaxDeviceVramBytes(mc.num_hidden_layers, mc.hidden_size, 1);
     try std.testing.expect(max_glp_vram > 0 and max_glp_vram < 1024 * 1024 * 1024);
+}
+
+test "Muse-Glimmer-1.5 One-Pass SoloSpec VRAM budget and masked attention parity vs causal AR" {
+    const mc = model_config.defaultsForArch(.muse_glimmer);
+    const ss_vram = solospec_mod.estimateVramBytes(std.testing.allocator, std.testing.io, &mc, "/nonexistent_solospec_dir");
+    // r=64 q/k/v/o across 52L + 32-row packed scratch arena must fit well under 1.5 GiB.
+    try std.testing.expect(ss_vram > 64 * 1024 * 1024 and ss_vram < 1536 * 1024 * 1024);
+
+    // Exact f64 reference check: One-Pass V=3, D=5, M=8 (Muse-Glimmer-1.5-30B-SoloSpec-MLX)
+    // matches causal AR identically on verify rows 0..2, uses drop_p_prime logical RoPE/SWA
+    // positions [base..base+2, base+1..base+5], and respects SWA wrapping at base=2048, window=2048.
+    const prefix_len: usize = 6;
+    const V: usize = 3;
+    const D: usize = 5;
+    const M: usize = V + D;
+    const total_len: usize = prefix_len + M;
+    const hd: usize = 8;
+    const layout = try spec.solospec_core.OnePassBatchLayout.init(V, D, spec.solospec_core.MAX_ONEPASS_BATCH);
+    var masks: [M]u64 = undefined;
+    var positions: [M]u32 = undefined;
+    try layout.buildIntraBlockMasks(&masks);
+    try layout.buildPackedPositions(prefix_len, &positions);
+    try std.testing.expectEqualSlices(u32, &.{ 6, 7, 8, 7, 8, 9, 10, 11 }, &positions);
+
+    var q_mat: [M * hd]f64 = undefined;
+    var k_mat: [total_len * hd]f64 = undefined;
+    var v_mat: [total_len * hd]f64 = undefined;
+    for (0..q_mat.len) |i| q_mat[i] = detF32(0xA1, i, 0.5);
+    for (0..k_mat.len) |i| k_mat[i] = detF32(0xB2, i, 0.5);
+    for (0..v_mat.len) |i| v_mat[i] = detF32(0xC3, i, 0.5);
+
+    const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(hd)));
+    // Verify rows 0..V-1 match standalone causal attention identically.
+    for (0..V) |qr| {
+        var o_mask: [hd]f64 = @splat(0.0);
+        var o_caus: [hd]f64 = @splat(0.0);
+        var m_mask: f64 = -std.math.inf(f64);
+        var m_caus: f64 = -std.math.inf(f64);
+        var s_mask: [total_len]f64 = @splat(-std.math.inf(f64));
+        var s_caus: [total_len]f64 = @splat(-std.math.inf(f64));
+        for (0..total_len) |kp| {
+            var dot: f64 = 0.0;
+            for (0..hd) |d| dot += q_mat[qr * hd + d] * k_mat[kp * hd + d];
+            dot *= scale;
+            if (layout.allowsAttention(&masks, &positions, prefix_len, qr, kp, 0)) {
+                s_mask[kp] = dot;
+                m_mask = @max(m_mask, dot);
+            }
+            if (kp <= prefix_len + qr) {
+                s_caus[kp] = dot;
+                m_caus = @max(m_caus, dot);
+            }
+        }
+        var l_mask: f64 = 0.0;
+        var l_caus: f64 = 0.0;
+        for (0..total_len) |kp| {
+            if (s_mask[kp] > -std.math.inf(f64)) {
+                const w = @exp(s_mask[kp] - m_mask);
+                l_mask += w;
+                for (0..hd) |d| o_mask[d] += w * v_mat[kp * hd + d];
+            }
+            if (s_caus[kp] > -std.math.inf(f64)) {
+                const w = @exp(s_caus[kp] - m_caus);
+                l_caus += w;
+                for (0..hd) |d| o_caus[d] += w * v_mat[kp * hd + d];
+            }
+        }
+        for (0..hd) |d| {
+            try std.testing.expectApproxEqAbs(o_caus[d] / l_caus, o_mask[d] / l_mask, 1e-12);
+        }
+    }
+    // Draft rows V..M-1 strictly attend to the final draft token (kp = total_len - 1).
+    for (V..M) |qr| {
+        try std.testing.expect(layout.allowsAttention(&masks, &positions, prefix_len, qr, total_len - 1, 0));
+    }
+    // SWA wrap check at prefix_len=2048, window=2048: logical draft pos[3]=2049 drops kp=1, keeps kp=2.
+    var swa_pos: [M]u32 = undefined;
+    try layout.buildPackedPositions(2048, &swa_pos);
+    try std.testing.expect(!layout.allowsAttention(&masks, &swa_pos, 2048, 0, 0, 2048));
+    try std.testing.expect(layout.allowsAttention(&masks, &swa_pos, 2048, 0, 1, 2048));
+    try std.testing.expect(!layout.allowsAttention(&masks, &swa_pos, 2048, 3, 1, 2048));
+    try std.testing.expect(layout.allowsAttention(&masks, &swa_pos, 2048, 3, 2, 2048));
+    try std.testing.expect(!layout.allowsAttention(&masks, &swa_pos, 2048, 7, 5, 2048));
+    try std.testing.expect(layout.allowsAttention(&masks, &swa_pos, 2048, 7, 6, 2048));
+
+    // Adapters with drop_p_prime=false require an extra P' row and must be rejected explicitly.
+    const cfg_ok = @import("../../loader/solospec_adapter.zig").AdapterConfig{
+        .r = 64,
+        .lora_alpha = 128.0,
+        .scaling = 2.0,
+        .mode = .onepass,
+        .drop_p_prime = true,
+    };
+    try solospec_mod.validateOnePassAdapterConfig(&cfg_ok);
+    var cfg_bad = cfg_ok;
+    cfg_bad.drop_p_prime = false;
+    try std.testing.expectError(error.UnsupportedDropPPrimeFalse, solospec_mod.validateOnePassAdapterConfig(&cfg_bad));
+    var cfg_two_pass = cfg_ok;
+    cfg_two_pass.mode = .two_pass;
+    try std.testing.expectError(error.UnsupportedSoloSpecMode, solospec_mod.validateOnePassAdapterConfig(&cfg_two_pass));
+    try std.testing.expectEqual(@as(u32, 0), solospec_mod.draftLoraRowStartForConfig(&cfg_ok));
+    var cfg_seed_off = cfg_ok;
+    cfg_seed_off.lora_off_at_seed = true;
+    try std.testing.expectEqual(@as(u32, 1), solospec_mod.draftLoraRowStartForConfig(&cfg_seed_off));
 }

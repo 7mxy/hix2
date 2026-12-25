@@ -2922,15 +2922,21 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     const vinfo = try glimmer_weights.readVramInfo(c.allocator, c.io, pfp);
     const wmma_on = try glimmer_cfg.resolveWmmaEnabled(c.device.gfxTarget(gpu0), c.wmma_mode);
 
+    const want_solospec: bool = (c.speculator_mode == .solospec) or (c.speculator_mode == .auto and c.solospec_adapter_spec != null);
+    if (c.speculator_mode == .solospec and c.solospec_adapter_spec == null) {
+        try out.print("Error: --speculator solospec requires --solospec-adapter <dir>\n", .{});
+        return error.InvalidArgs;
+    }
+    const ss_adapter: ?[]const u8 = if (want_solospec) c.solospec_adapter_spec else null;
     const df2_spec: ?[]const u8 = switch (c.speculator_mode) {
-        .none => null,
+        .none, .solospec => null,
         .dflash2 => c.dflash2_model_spec orelse c.mtp_model_spec orelse {
             try out.print("Error: --speculator dflash2 requires --dflash2-model <dir|file>\n", .{});
             return error.InvalidArgs;
         },
-        .auto => c.dflash2_model_spec,
+        .auto => if (want_solospec) null else c.dflash2_model_spec,
         else => {
-            try out.print("Error: muse_glimmer supports --speculator auto|dflash2|none only\n", .{});
+            try out.print("Error: muse_glimmer supports --speculator auto|dflash2|solospec|none only\n", .{});
             return error.InvalidArgs;
         },
     };
@@ -2961,6 +2967,8 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         .host_embed = eff_host_embed,
         .wmma_mode = c.wmma_mode,
         .dflash2_model_spec = df2_spec,
+        .solospec_adapter_spec = ss_adapter,
+        .solospec_block_mode = c.solospec_block,
         .enforce_zero_eager_decode = true,
         .steer_file = c.steer_file,
         .steer_alpha = c.steer_alpha,
@@ -2974,6 +2982,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         c: CommonServeOpts,
         vinfo: *const @TypeOf(vinfo),
         df2_spec: ?[]const u8,
+        ss_adapter: ?[]const u8,
         max_active: usize,
         eff_host_embed: bool,
         steer_vram: u64,
@@ -2984,6 +2993,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         .c = c,
         .vinfo = &vinfo,
         .df2_spec = df2_spec,
+        .ss_adapter = ss_adapter,
         .max_active = max_active,
         .eff_host_embed = eff_host_embed,
         .steer_vram = steer_vram,
@@ -3006,6 +3016,8 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
                         cfg_try.max_chunk,
                         ctx.max_active,
                     )
+                else if (ctx.ss_adapter) |sd|
+                    @import("../model/glimmer/solospec.zig").estimateVramBytes(ctx.c.allocator, ctx.c.io, &ctx.vinfo.mc, sd)
                 else
                     0;
                 const w_est_override = if (ctx.eff_host_embed) ctx.vinfo.weights_host_embed_bytes else ctx.vinfo.weights_dev_embed_bytes;

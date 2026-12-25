@@ -11,6 +11,7 @@ const ggml_quant = @import("../../loader/ggml_quant.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
+const spec = @import("../../spec/spec.zig");
 
 pub const KV_BLOCK_SIZE: u32 = abi.HIX2_GLIMMER_KV_BLOCK_SIZE;
 pub const KvCacheMode = kv_pager.KvCacheMode;
@@ -96,12 +97,12 @@ pub const EmbedStorage = union(enum) {
 pub const GLIMMER_SWA_RING_MARGIN: u32 = 512;
 
 pub const LayerWeights = struct {
-    input_norm_va: u64,     // float[H] (1+w pre-baked if centered)
+    input_norm_va: u64, // float[H] (1+w pre-baked if centered)
     post_attn_norm_va: u64, // float[H]
-    pre_ffn_norm_va: u64,   // float[H]
-    post_ffn_norm_va: u64,  // float[H]
-    q_norm_va: u64,         // float[head_dim] or 0 (weightless)
-    k_norm_va: u64,         // float[head_dim] or 0 (weightless)
+    pre_ffn_norm_va: u64, // float[H]
+    post_ffn_norm_va: u64, // float[H]
+    q_norm_va: u64, // float[head_dim] or 0 (weightless)
+    k_norm_va: u64, // float[head_dim] or 0 (weightless)
 
     q_proj: Mat,
     k_proj: Mat,
@@ -259,13 +260,43 @@ pub const DFlash2Kernels = struct {
     }
 };
 
+pub const SoloSpecKernels = struct {
+    loaded: bool = false,
+    soft_embed: hal.KernelDesc = undefined,
+    lora_down: hal.KernelDesc = undefined,
+    lora_up_add: hal.KernelDesc = undefined,
+    carry_part: hal.KernelDesc = undefined,
+    carry_final: hal.KernelDesc = undefined,
+
+    pub fn load(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        hsaco_dir: []const u8,
+    ) !SoloSpecKernels {
+        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "solospec_kir.hsaco");
+        return .{
+            .loaded = true,
+            .soft_embed = try device.getKernel(mod, "hix2_solospec_soft_embed_f16"),
+            .lora_down = try device.getKernel(mod, "hix2_solospec_lora_down_f16"),
+            .lora_up_add = try device.getKernel(mod, "hix2_solospec_lora_up_add_f16"),
+            .carry_part = try device.getKernel(mod, "hix2_solospec_carry_part_f32"),
+            .carry_final = try device.getKernel(mod, "hix2_solospec_carry_final_f32"),
+        };
+    }
+};
+
 pub const Kernels = struct {
     // glimmer_ops.hsaco
     rmsnorm: hal.KernelDesc,
     post_add_rmsnorm: hal.KernelDesc,
     qk_prep: hal.KernelDesc,
+    qk_prep_onepass: ?hal.KernelDesc = null,
     attn_split_f16: hal.KernelDesc,
     attn_split_i8: hal.KernelDesc,
+    attn_split_masked_f16: ?hal.KernelDesc = null,
+    attn_split_masked_i8: ?hal.KernelDesc = null,
     attn_combine: hal.KernelDesc,
     attn_tiled_f16: hal.KernelDesc,
     attn_tiled_i8: hal.KernelDesc,
@@ -320,6 +351,7 @@ pub const Kernels = struct {
     fitq: FitqKernels = .{},
     ggml: GgmlKernels = .{},
     dflash2: DFlash2Kernels = .{},
+    solospec: SoloSpecKernels = .{},
     glp: ?glp_runtime.GlpKernels = null,
 };
 
@@ -334,6 +366,21 @@ pub fn loadKernels(
     load_dflash2: bool,
     load_glp: bool,
 ) !Kernels {
+    return loadKernelsEx(allocator, io, device, dev_idx, hsaco_dir, load_fitq, load_ggml, load_dflash2, false, load_glp);
+}
+
+pub fn loadKernelsEx(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    hsaco_dir: []const u8,
+    load_fitq: bool,
+    load_ggml: bool,
+    load_dflash2: bool,
+    load_solospec: bool,
+    load_glp: bool,
+) !Kernels {
     const gl_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "glimmer_ops.hsaco");
     const fq4_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fq4_quant.hsaco");
     const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
@@ -343,8 +390,11 @@ pub fn loadKernels(
         .rmsnorm = try device.getKernel(gl_mod, "hix2_glimmer_rmsnorm_f16"),
         .post_add_rmsnorm = try device.getKernel(gl_mod, "hix2_glimmer_post_add_rmsnorm_f16"),
         .qk_prep = try device.getKernel(gl_mod, "hix2_glimmer_qk_prep_f16"),
+        .qk_prep_onepass = device.getKernel(gl_mod, "hix2_glimmer_qk_prep_onepass_f16") catch null,
         .attn_split_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_split_f16"),
         .attn_split_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_split_i8"),
+        .attn_split_masked_f16 = device.getKernel(gl_mod, "hix2_glimmer_attn_split_masked_f16") catch null,
+        .attn_split_masked_i8 = device.getKernel(gl_mod, "hix2_glimmer_attn_split_masked_i8") catch null,
         .attn_combine = try device.getKernel(gl_mod, "hix2_glimmer_attn_combine_f16"),
         .attn_tiled_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_f16"),
         .attn_tiled_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_i8"),
@@ -393,6 +443,7 @@ pub fn loadKernels(
         .fitq = if (load_fitq) try FitqKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
         .ggml = if (load_ggml) try GgmlKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
         .dflash2 = if (load_dflash2) try DFlash2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
+        .solospec = if (load_solospec) try SoloSpecKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
         .glp = if (load_glp) try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir) else null,
     };
 }
@@ -505,6 +556,9 @@ pub const EngineConfig = struct {
     host_embed: ?bool = null,
     wmma_mode: @import("util").common.WmmaMode = .auto,
     dflash2_model_spec: ?[]const u8 = null,
+    solospec_adapter_spec: ?[]const u8 = null,
+    solospec_mask_token_id: ?u32 = null,
+    solospec_block_mode: spec.SoloSpecBlockMode = .auto,
     enforce_zero_eager_decode: bool = true,
     steer_file: ?[]const u8 = null,
     steer_alpha: ?f32 = null,

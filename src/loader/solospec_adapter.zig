@@ -417,6 +417,10 @@ pub const AdapterConfig = struct {
     use_dora: bool = false,
     mode: SoloSpecMode = .two_pass,
     block_size: u32 = DEFAULT_SOLOSPEC_BLOCK,
+    trained_width: ?u32 = null,
+    recommended_width: ?u32 = null,
+    recommended_draft_width: ?u32 = null,
+    drop_p_prime: bool = true,
     mask_token_id: ?u32 = null,
     carry_topk: u32 = DEFAULT_CARRY_TOPK,
     lora_off_at_seed: bool = false,
@@ -510,12 +514,15 @@ pub const ParsedLoraKey = struct {
     layer_idx: u32,
     proj: ProjectionKind,
     is_lora_b: bool,
+    is_mlx_lower: bool = false,
 };
 
-/// Parse standard HuggingFace PEFT / SoloSpec LoRA tensor names such as:
+/// Parse standard HuggingFace PEFT or MLX SoloSpec LoRA tensor names such as:
 ///   `base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight`
 ///   `base_model.model.layers.12.linear_attn.out_proj.lora_B.default.weight`
 ///   `model.layers.0.mixer.in_proj_qkv.lora_A.weight`
+///   `model.layers.0.self_attn.q_proj.lora_a` (MLX format)
+///   `model.layers.0.self_attn.q_proj.lora_b.weight`
 pub fn parseLoraKey(name: []const u8) ?ParsedLoraKey {
     const marker = "layers.";
     const m_idx = std.mem.indexOf(u8, name, marker) orelse return null;
@@ -538,19 +545,27 @@ pub fn parseLoraKey(name: []const u8) ?ParsedLoraKey {
     const proj = ProjectionKind.fromStr(rest[0..dot3]) orelse return null;
     rest = rest[dot3 + 1 ..];
 
-    const is_lora_b: bool = if (std.mem.startsWith(u8, rest, "lora_A."))
-        false
-    else if (std.mem.startsWith(u8, rest, "lora_B."))
-        true
-    else
+    var is_lora_b = false;
+    var is_mlx_lower = false;
+    if (std.mem.startsWith(u8, rest, "lora_A.")) {
+        if (!std.mem.endsWith(u8, rest, ".weight")) return null;
+    } else if (std.mem.startsWith(u8, rest, "lora_B.")) {
+        if (!std.mem.endsWith(u8, rest, ".weight")) return null;
+        is_lora_b = true;
+    } else if (std.mem.eql(u8, rest, "lora_a") or (std.mem.startsWith(u8, rest, "lora_a.") and std.mem.endsWith(u8, rest, ".weight"))) {
+        is_mlx_lower = true;
+    } else if (std.mem.eql(u8, rest, "lora_b") or (std.mem.startsWith(u8, rest, "lora_b.") and std.mem.endsWith(u8, rest, ".weight"))) {
+        is_lora_b = true;
+        is_mlx_lower = true;
+    } else {
         return null;
-
-    if (!std.mem.endsWith(u8, rest, ".weight")) return null;
+    }
 
     return .{
         .layer_idx = layer_idx,
         .proj = proj,
         .is_lora_b = is_lora_b,
+        .is_mlx_lower = is_mlx_lower,
     };
 }
 
@@ -589,17 +604,37 @@ pub fn parseAdapterConfigJson(allocator: std.mem.Allocator, bytes: []const u8) !
 
     const use_rslora = if (obj.get("use_rslora")) |ur| (ur == .bool and ur.bool) else false;
 
-    const r_val = obj.get("r") orelse return error.InvalidAdapterConfig;
+    const lora_params_obj: ?std.json.ObjectMap = if (obj.get("lora_parameters")) |lp|
+        (if (lp == .object) lp.object else null)
+    else
+        null;
+
+    const r_val = obj.get("r") orelse obj.get("rank") orelse (if (lora_params_obj) |lp| (lp.get("rank") orelse lp.get("r")) else null) orelse return error.InvalidAdapterConfig;
     const r = jsonU32(r_val) orelse return error.InvalidAdapterConfig;
     if (r == 0) return error.InvalidAdapterConfig;
 
-    const alpha_f64: f64 = if (obj.get("lora_alpha")) |la|
-        jsonFloat(la) orelse return error.InvalidAdapterConfig
+    const scale_opt: ?f64 = if (obj.get("scale")) |sv|
+        jsonFloat(sv)
+    else if (lora_params_obj) |lp|
+        (if (lp.get("scale")) |sv| jsonFloat(sv) else null)
     else
-        @floatFromInt(r);
-    const lora_alpha: f32 = @floatCast(alpha_f64);
+        null;
+    const alpha_opt: ?f64 = if (obj.get("lora_alpha")) |la|
+        jsonFloat(la) orelse return error.InvalidAdapterConfig
+    else if (lora_params_obj) |lp|
+        (if (lp.get("alpha") orelse lp.get("lora_alpha")) |la| jsonFloat(la) else null)
+    else
+        null;
+
     const denom: f64 = if (use_rslora) @sqrt(@as(f64, @floatFromInt(r))) else @as(f64, @floatFromInt(r));
-    const scaling: f32 = @floatCast(alpha_f64 / denom);
+    const alpha_f64: f64 = alpha_opt orelse if (scale_opt) |sc| (sc * denom) else @floatFromInt(r);
+    const lora_alpha: f32 = @floatCast(alpha_f64);
+    const scaling: f32 = if (alpha_opt != null)
+        @floatCast(alpha_f64 / denom)
+    else if (scale_opt) |sc|
+        @floatCast(sc)
+    else
+        @floatCast(alpha_f64 / denom);
 
     var cfg = AdapterConfig{
         .r = r,
@@ -608,6 +643,17 @@ pub fn parseAdapterConfigJson(allocator: std.mem.Allocator, bytes: []const u8) !
         .use_dora = false,
     };
 
+    if (obj.get("mode")) |mv| {
+        if (mv == .string) {
+            if (SoloSpecMode.fromStr(mv.string)) |m| cfg.mode = m;
+        }
+    }
+    if (obj.get("trained_width")) |tw| {
+        if (jsonU32(tw)) |w| {
+            cfg.trained_width = w;
+            cfg.block_size = @max(@as(u32, 2), @min(w, MAX_SOLOSPEC_BLOCK));
+        }
+    }
     if (obj.get("block_size") orelse obj.get("draft_block_size") orelse obj.get("width")) |bs| {
         if (jsonU32(bs)) |b| {
             cfg.block_size = @max(@as(u32, 2), @min(b, MAX_SOLOSPEC_BLOCK));
@@ -641,6 +687,12 @@ pub fn applySoloSpecConfigJson(allocator: std.mem.Allocator, cfg: *AdapterConfig
     if (obj.get("mode")) |mv| {
         if (mv == .string) {
             if (SoloSpecMode.fromStr(mv.string)) |m| cfg.mode = m;
+        }
+    }
+    if (obj.get("trained_width")) |tw| {
+        if (jsonU32(tw)) |w| {
+            cfg.trained_width = w;
+            cfg.block_size = @max(@as(u32, 2), @min(w, MAX_SOLOSPEC_BLOCK));
         }
     }
     if (obj.get("block_size") orelse obj.get("draft_block_size") orelse obj.get("width")) |bs| {
@@ -715,6 +767,36 @@ pub fn applySoloSpecConfigJson(allocator: std.mem.Allocator, cfg: *AdapterConfig
             try copyFixedPath(&cfg.litetree_depth31_path_buf, &cfg.litetree_depth31_path_len, p31.string);
         }
     }
+    if (obj.get("recommended_mlx_decode")) |rmd| {
+        if (rmd == .object) {
+            if (rmd.object.get("width")) |wv| {
+                if (jsonU32(wv)) |w| {
+                    if (w >= 2 and w <= MAX_SOLOSPEC_BLOCK) cfg.recommended_width = w;
+                }
+            }
+            if (rmd.object.get("draft_width")) |dwv| {
+                if (jsonU32(dwv)) |dw| {
+                    if (dw >= 1 and dw <= MAX_SOLOSPEC_BLOCK) cfg.recommended_draft_width = dw;
+                }
+            }
+            if (rmd.object.get("drop_p_prime")) |dp| {
+                if (dp == .bool) cfg.drop_p_prime = dp.bool;
+            }
+        }
+    }
+}
+
+fn isSoloSpecAdapterConfigJson(allocator: std.mem.Allocator, bytes: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return false,
+    };
+    if (obj.get("model_type")) |mt| {
+        if (mt == .string and std.mem.indexOf(u8, mt.string, "solospec") != null) return true;
+    }
+    return obj.get("trained_width") != null or obj.get("recommended_mlx_decode") != null;
 }
 
 pub fn parseLiteTreeConfigJson(allocator: std.mem.Allocator, bytes: []const u8) !LiteTreeConfig {
@@ -831,6 +913,16 @@ const PendingPair = struct {
     b_f16: ?[]u16 = null,
 };
 
+fn transposeF16Alloc(allocator: std.mem.Allocator, src: []const u16, rows: u32, cols: u32) ![]u16 {
+    const out = try allocator.alloc(u16, @as(usize, rows) * @as(usize, cols));
+    for (0..@as(usize, rows)) |r| {
+        for (0..@as(usize, cols)) |c| {
+            out[c * @as(usize, rows) + r] = src[r * @as(usize, cols) + c];
+        }
+    }
+    return out;
+}
+
 fn ingestSafetensorsFile(
     allocator: std.mem.Allocator,
     sf: *const st.SafetensorsFile,
@@ -854,20 +946,30 @@ fn ingestSafetensorsFile(
         }
 
         if (!pk.is_lora_b) {
-            if (rows != expected_r) return error.LoraRankMismatch;
             if (gop.value_ptr.a_f16 != null) return error.DuplicateLoraMatrix;
-            const f16_data = try convertTensorToF16Alloc(allocator, sf, tm);
+            const need_transpose = (pk.is_mlx_lower and cols == expected_r) or (rows != expected_r and cols == expected_r);
+            if (!need_transpose and rows != expected_r) return error.LoraRankMismatch;
+            const raw_f16 = try convertTensorToF16Alloc(allocator, sf, tm);
+            const f16_data = if (need_transpose) blk_tr: {
+                defer allocator.free(raw_f16);
+                break :blk_tr try transposeF16Alloc(allocator, raw_f16, rows, cols);
+            } else raw_f16;
             errdefer allocator.free(f16_data);
-            gop.value_ptr.r = rows;
-            gop.value_ptr.in_features = cols;
+            gop.value_ptr.r = expected_r;
+            gop.value_ptr.in_features = if (need_transpose) rows else cols;
             gop.value_ptr.a_f16 = f16_data;
         } else {
-            if (cols != expected_r) return error.LoraRankMismatch;
             if (gop.value_ptr.b_f16 != null) return error.DuplicateLoraMatrix;
-            const f16_data = try convertTensorToF16Alloc(allocator, sf, tm);
+            const need_transpose = (pk.is_mlx_lower and rows == expected_r) or (cols != expected_r and rows == expected_r);
+            if (!need_transpose and cols != expected_r) return error.LoraRankMismatch;
+            const raw_f16 = try convertTensorToF16Alloc(allocator, sf, tm);
+            const f16_data = if (need_transpose) blk_tr: {
+                defer allocator.free(raw_f16);
+                break :blk_tr try transposeF16Alloc(allocator, raw_f16, rows, cols);
+            } else raw_f16;
             errdefer allocator.free(f16_data);
-            gop.value_ptr.r = cols;
-            gop.value_ptr.out_features = rows;
+            gop.value_ptr.r = expected_r;
+            gop.value_ptr.out_features = if (need_transpose) cols else rows;
             gop.value_ptr.b_f16 = f16_data;
         }
     }
@@ -1035,15 +1137,17 @@ fn readSafetensorsHeaderPairs(
             };
         }
         if (!pk.is_lora_b) {
-            if (rows != expected_r) return error.LoraRankMismatch;
+            const need_transpose = (pk.is_mlx_lower and cols == expected_r) or (rows != expected_r and cols == expected_r);
+            if (!need_transpose and rows != expected_r) return error.LoraRankMismatch;
             if (gop.value_ptr.in_features != 0) return error.DuplicateLoraMatrix;
-            gop.value_ptr.r = rows;
-            gop.value_ptr.in_features = cols;
+            gop.value_ptr.r = expected_r;
+            gop.value_ptr.in_features = if (need_transpose) rows else cols;
         } else {
-            if (cols != expected_r) return error.LoraRankMismatch;
+            const need_transpose = (pk.is_mlx_lower and rows == expected_r) or (cols != expected_r and rows == expected_r);
+            if (!need_transpose and cols != expected_r) return error.LoraRankMismatch;
             if (gop.value_ptr.out_features != 0) return error.DuplicateLoraMatrix;
-            gop.value_ptr.r = cols;
-            gop.value_ptr.out_features = rows;
+            gop.value_ptr.r = expected_r;
+            gop.value_ptr.out_features = if (need_transpose) cols else rows;
         }
     }
 }
@@ -1084,11 +1188,27 @@ fn loadAdapterConfigs(
     defer allocator.free(ac_bytes);
     var cfg = try parseAdapterConfigJson(allocator, ac_bytes);
 
+    const sj_path = try std.fmt.allocPrint(allocator, "{s}/solospec.json", .{dir});
+    defer allocator.free(sj_path);
+    if (try readOptionalFile(allocator, io, sj_path, 4 * 1024 * 1024)) |sj_bytes| {
+        defer allocator.free(sj_bytes);
+        try applySoloSpecConfigJson(allocator, &cfg, sj_bytes);
+    }
+
     const sc_path = try std.fmt.allocPrint(allocator, "{s}/solospec_config.json", .{dir});
     defer allocator.free(sc_path);
     if (try readOptionalFile(allocator, io, sc_path, 4 * 1024 * 1024)) |sc_bytes| {
         defer allocator.free(sc_bytes);
         try applySoloSpecConfigJson(allocator, &cfg, sc_bytes);
+    }
+
+    const cj_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{dir});
+    defer allocator.free(cj_path);
+    if (try readOptionalFile(allocator, io, cj_path, 4 * 1024 * 1024)) |cj_bytes| {
+        defer allocator.free(cj_bytes);
+        if (isSoloSpecAdapterConfigJson(allocator, cj_bytes)) {
+            try applySoloSpecConfigJson(allocator, &cfg, cj_bytes);
+        }
     }
 
     if (try loadLiteTreeConfigForBlock(allocator, io, dir, &cfg, cfg.block_size)) |lt_cfg| {
@@ -1125,6 +1245,19 @@ pub fn computeSoloSpecLiteTreeVramBytes(lt: LiteTreeConfig, max_block: usize) us
     return weights_bytes + scratch_bytes;
 }
 
+fn resolveSingleAdapterSafetensorsPath(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
+    const candidates = [_][]const u8{ "adapter_model.safetensors", "adapters.safetensors" };
+    for (candidates) |nm| {
+        const p = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, nm });
+        if (std.Io.Dir.cwd().access(io, p, .{})) |_| {
+            return p;
+        } else |_| {
+            allocator.free(p);
+        }
+    }
+    return try std.fmt.allocPrint(allocator, "{s}/adapter_model.safetensors", .{dir});
+}
+
 /// Read SoloSpec adapter config and LoRA tensor shapes from safetensors JSON headers only (zero weight payload I/O).
 pub fn loadAdapterMetaSummary(
     allocator: std.mem.Allocator,
@@ -1137,8 +1270,6 @@ pub fn loadAdapterMetaSummary(
     var map = std.AutoHashMap(u64, LoraPairMeta).init(allocator);
     defer map.deinit();
 
-    const single_st_path = try std.fmt.allocPrint(allocator, "{s}/adapter_model.safetensors", .{dir});
-    defer allocator.free(single_st_path);
     const index_st_path = try std.fmt.allocPrint(allocator, "{s}/adapter_model.safetensors.index.json", .{dir});
     defer allocator.free(index_st_path);
 
@@ -1166,6 +1297,8 @@ pub fn loadAdapterMetaSummary(
             try readSafetensorsHeaderPairs(allocator, io, shard_path, cfg.r, &map);
         }
     } else {
+        const single_st_path = try resolveSingleAdapterSafetensorsPath(allocator, io, dir);
+        defer allocator.free(single_st_path);
         try readSafetensorsHeaderPairs(allocator, io, single_st_path, cfg.r, &map);
     }
 
@@ -1296,8 +1429,6 @@ pub fn loadAdapterDir(
         map.deinit();
     }
 
-    const single_st_path = try std.fmt.allocPrint(allocator, "{s}/adapter_model.safetensors", .{dir});
-    defer allocator.free(single_st_path);
     const index_st_path = try std.fmt.allocPrint(allocator, "{s}/adapter_model.safetensors.index.json", .{dir});
     defer allocator.free(index_st_path);
 
@@ -1325,6 +1456,8 @@ pub fn loadAdapterDir(
             try openAndIngestSafetensorsPath(allocator, io, shard_path, cfg.r, &map);
         }
     } else {
+        const single_st_path = try resolveSingleAdapterSafetensorsPath(allocator, io, dir);
+        defer allocator.free(single_st_path);
         try openAndIngestSafetensorsPath(allocator, io, single_st_path, cfg.r, &map);
     }
 
@@ -1932,4 +2065,137 @@ test "SharkQuant solospec_config.json parsing, PLE top1 carry pad, and shared Mo
     try std.testing.expect(!isQsaBidirDraftActive(true, .causal));
     try std.testing.expect(!isQsaBidirDraftActive(false, .bidirectional_block));
     try std.testing.expectEqual(QsaDraftAttentionMode.causal, QsaDraftAttentionMode.fromStr("causal").?);
+}
+
+test "MLX One-Pass Glimmer adapter config, lowercase keys, and transposed matrix loading" {
+    const alloc = std.testing.allocator;
+    const cfg_peft = try parseAdapterConfigJson(alloc,
+        \\{"peft_type":"LORA","mode":"onepass","r":64,"lora_alpha":128,"trained_width":16,"mask_token_id":201818}
+    );
+    try std.testing.expectEqual(SoloSpecMode.onepass, cfg_peft.mode);
+    try std.testing.expectEqual(@as(u32, 64), cfg_peft.r);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), cfg_peft.scaling, 1e-6);
+    try std.testing.expectEqual(@as(?u32, 16), cfg_peft.trained_width);
+    try std.testing.expectEqual(@as(u32, 16), cfg_peft.block_size);
+    try std.testing.expectEqual(@as(?u32, 201818), cfg_peft.mask_token_id);
+
+    const cfg_mlx = try parseAdapterConfigJson(alloc,
+        \\{"mode":"onepass","lora_parameters":{"rank":64,"scale":2.0,"dropout":0.0},"trained_width":8,"mask_token_id":201818}
+    );
+    try std.testing.expectEqual(SoloSpecMode.onepass, cfg_mlx.mode);
+    try std.testing.expectEqual(@as(u32, 64), cfg_mlx.r);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), cfg_mlx.scaling, 1e-6);
+    try std.testing.expectEqual(@as(?u32, 8), cfg_mlx.trained_width);
+    try std.testing.expectEqual(@as(?u32, 201818), cfg_mlx.mask_token_id);
+
+    const pk_a = parseLoraKey("model.layers.5.self_attn.q_proj.lora_a").?;
+    try std.testing.expectEqual(@as(u32, 5), pk_a.layer_idx);
+    try std.testing.expectEqual(ProjectionKind.q_proj, pk_a.proj);
+    try std.testing.expect(!pk_a.is_lora_b);
+    try std.testing.expect(pk_a.is_mlx_lower);
+
+    const pk_b = parseLoraKey("model.layers.5.self_attn.q_proj.lora_b.weight").?;
+    try std.testing.expect(pk_b.is_lora_b);
+    try std.testing.expect(pk_b.is_mlx_lower);
+
+    const a_vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const b_vals = [_]f32{ 10, 20, 30, 40, 50, 60 };
+    const hdr =
+        \\{"model.layers.0.self_attn.q_proj.lora_a":{"dtype":"F32","shape":[4,2],"data_offsets":[0,32]},"model.layers.0.self_attn.q_proj.lora_b":{"dtype":"F32","shape":[2,3],"data_offsets":[32,56]}}
+    ;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    var hdr_len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hdr_len_le, @intCast(hdr.len), .little);
+    try buf.appendSlice(alloc, &hdr_len_le);
+    try buf.appendSlice(alloc, hdr);
+    try buf.appendSlice(alloc, std.mem.sliceAsBytes(&a_vals));
+    try buf.appendSlice(alloc, std.mem.sliceAsBytes(&b_vals));
+
+    var bundle = try loadSafetensorsFromSlice(alloc, .{
+        .r = 2,
+        .lora_alpha = 4.0,
+        .scaling = 2.0,
+        .mode = .onepass,
+    }, &.{buf.items});
+    defer bundle.deinit();
+    try std.testing.expectEqual(@as(usize, 1), bundle.pairs.len);
+    const p = bundle.pairs[0];
+    try std.testing.expectEqual(@as(u32, 2), p.r);
+    try std.testing.expectEqual(@as(u32, 4), p.in_features);
+    try std.testing.expectEqual(@as(u32, 3), p.out_features);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), @as(f32, @floatCast(@as(f16, @bitCast(p.a_f16[0])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), @as(f32, @floatCast(@as(f16, @bitCast(p.a_f16[1])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), @as(f32, @floatCast(@as(f16, @bitCast(p.a_f16[4])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), @as(f32, @floatCast(@as(f16, @bitCast(p.b_f16[0])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), @as(f32, @floatCast(@as(f16, @bitCast(p.b_f16[1])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), @as(f32, @floatCast(@as(f16, @bitCast(p.b_f16[4])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 60.0), @as(f32, @floatCast(@as(f16, @bitCast(p.b_f16[5])))), 1e-3);
+}
+
+test "oneiron Muse-Glimmer-1.5-30B-SoloSpec-MLX exact config bundle and PEFT F32 key layout" {
+    const alloc = std.testing.allocator;
+    var cfg = try parseAdapterConfigJson(alloc,
+        \\{"base_model_name_or_path":"meta-models/Muse-Glimmer-1.5-30B-INT4","bias":"none","inference_mode":true,"lora_alpha":128,"lora_dropout":0.0,"peft_type":"LORA","r":64,"target_modules":["self_attn.q_proj","self_attn.k_proj","self_attn.v_proj","self_attn.o_proj"],"task_type":"CAUSAL_LM"}
+    );
+    try applySoloSpecConfigJson(alloc, &cfg,
+        \\{"mask_token_id":201818,"mode":"onepass","width":12}
+    );
+    const cj =
+        \\{"model_type":"muse_glimmer_solospec_adapter","mode":"onepass","dtype":"float32","runtime_dtype":"float16","r":64,"lora_alpha":128,"trained_width":12,"mask_token_id":201818,"recommended_mlx_decode":{"width":3,"draft_width":5,"packed_rows":8,"carry_k":0,"drop_p_prime":true,"compiled":true,"adaptive":true,"tau":1.5}}
+    ;
+    try std.testing.expect(isSoloSpecAdapterConfigJson(alloc, cj));
+    try std.testing.expect(!isSoloSpecAdapterConfigJson(alloc, "{\"model_type\":\"muse_glimmer_text\"}"));
+    try applySoloSpecConfigJson(alloc, &cfg, cj);
+
+    try std.testing.expectEqual(SoloSpecMode.onepass, cfg.mode);
+    try std.testing.expectEqual(@as(u32, 64), cfg.r);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), cfg.scaling, 1e-6);
+    try std.testing.expectEqual(@as(?u32, 12), cfg.trained_width);
+    try std.testing.expectEqual(@as(?u32, 201818), cfg.mask_token_id);
+    try std.testing.expectEqual(@as(?u32, 3), cfg.recommended_width);
+    try std.testing.expectEqual(@as(?u32, 5), cfg.recommended_draft_width);
+    try std.testing.expect(cfg.drop_p_prime);
+
+    // Exact PEFT key prefix and F32 matrix layout for all 4 self_attn projections.
+    const kq = parseLoraKey("base_model.model.model.language_model.layers.51.self_attn.q_proj.lora_A.weight").?;
+    try std.testing.expectEqual(@as(u32, 51), kq.layer_idx);
+    try std.testing.expectEqual(ProjectionKind.q_proj, kq.proj);
+    try std.testing.expect(!kq.is_lora_b);
+    try std.testing.expect(!kq.is_mlx_lower);
+    const kv = parseLoraKey("base_model.model.model.language_model.layers.0.self_attn.v_proj.lora_B.weight").?;
+    try std.testing.expectEqual(ProjectionKind.v_proj, kv.proj);
+    try std.testing.expect(kv.is_lora_b);
+    const ko = parseLoraKey("base_model.model.model.language_model.layers.17.self_attn.o_proj.lora_B.weight").?;
+    try std.testing.expectEqual(ProjectionKind.o_proj, ko.proj);
+    try std.testing.expect(ko.is_lora_b);
+
+    const a_f32 = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }; // [r=2, in=4]
+    const b_f32 = [_]f32{ 9, 10, 11, 12, 13, 14 }; // [out=3, r=2]
+    const hdr =
+        \\{"base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight":{"dtype":"F32","shape":[2,4],"data_offsets":[0,32]},"base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight":{"dtype":"F32","shape":[3,2],"data_offsets":[32,56]}}
+    ;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    var hdr_len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hdr_len_le, @intCast(hdr.len), .little);
+    try buf.appendSlice(alloc, &hdr_len_le);
+    try buf.appendSlice(alloc, hdr);
+    try buf.appendSlice(alloc, std.mem.sliceAsBytes(&a_f32));
+    try buf.appendSlice(alloc, std.mem.sliceAsBytes(&b_f32));
+
+    var bundle = try loadSafetensorsFromSlice(alloc, .{
+        .r = 2,
+        .lora_alpha = 4.0,
+        .scaling = 2.0,
+        .mode = .onepass,
+    }, &.{buf.items});
+    defer bundle.deinit();
+    try std.testing.expectEqual(@as(usize, 1), bundle.pairs.len);
+    try std.testing.expectEqual(@as(u32, 4), bundle.pairs[0].in_features);
+    try std.testing.expectEqual(@as(u32, 3), bundle.pairs[0].out_features);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), @as(f32, @floatCast(@as(f16, @bitCast(bundle.pairs[0].a_f16[0])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), @as(f32, @floatCast(@as(f16, @bitCast(bundle.pairs[0].a_f16[1])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), @as(f32, @floatCast(@as(f16, @bitCast(bundle.pairs[0].b_f16[0])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), @as(f32, @floatCast(@as(f16, @bitCast(bundle.pairs[0].b_f16[1])))), 1e-3);
 }

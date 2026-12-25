@@ -6,7 +6,9 @@
  * Method & adapter specification credited to NVIDIA Research (NVlabs/SoloSpec).
  */
 
+#ifndef __METAL_VERSION__
 #include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {

@@ -1197,8 +1197,11 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_glimmer_rmsnorm_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_glimmer_post_add_rmsnorm_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_glimmer_qk_prep_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_glimmer_qk_prep_onepass_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_glimmer_attn_split_f16", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_glimmer_attn_split_i8", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_glimmer_attn_split_masked_f16", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_glimmer_attn_split_masked_i8", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_glimmer_attn_combine_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_glimmer_attn_tiled_f16", .max_vgprs = "224", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16} },
         .{ .name = "hix2_glimmer_attn_tiled_i8", .max_vgprs = "224", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16} },
@@ -2425,6 +2428,7 @@ fn buildMetalModule(
         "abi/common/hix2_hi2_v7_abi.h",
         "abi/common/hix2_kv_o1_abi.h",
         "abi/common/hix2_spec_abi.h",
+        "abi/common/hix2_solospec_abi.h",
         "abi/lfm3/hix2_lfm3_abi.h",
         "abi/deepseek41/hix2_deepseek41_abi.h",
         "kernels/metal/common/hix2_metal_common.h",
@@ -2462,6 +2466,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/common/blit_copy.metal", .stem = "blit_copy" },
         .{ .src = "kernels/metal/common/common_ops.metal", .stem = "common_ops" },
         .{ .src = "kernels/metal/common/kir_spec_metal.metal", .stem = "kir_spec_ops" },
+        .{ .src = "kernels/metal/common/solospec_metal.metal", .stem = "solospec_ops" },
         .{ .src = "kernels/metal/common/dense_gemm.metal", .stem = "dense_gemm" },
         .{ .src = "kernels/metal/common/lean_attn_metal.metal", .stem = "lean_attn_metal" },
         .{ .src = "kernels/metal/common/grammar_mask_metal.metal", .stem = "grammar_mask_metal" },
@@ -3013,6 +3018,16 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const solospec_core_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spec/solospec_core.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
     const hi2_v6_twopass_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/model/hi2_v6_twopass.zig"),
@@ -3220,6 +3235,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(fitq2_tests).step);
     test_step.dependOn(&b.addRunArtifact(tmac_lut_tests).step);
     test_step.dependOn(&b.addRunArtifact(solospec_adapter_tests).step);
+    test_step.dependOn(&b.addRunArtifact(solospec_core_tests).step);
     test_step.dependOn(&b.addRunArtifact(model_config_tests).step);
     test_step.dependOn(&b.addRunArtifact(glp_tests).step);
     if (target.result.os.tag == .linux) {

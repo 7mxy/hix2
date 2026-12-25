@@ -62,6 +62,19 @@ fn bf16BytesFitFp16(bytes: []const u8) bool {
     return true;
 }
 
+/// Checks whether all BF16 elements fit inside finite FP16 magnitude (<= 65504).
+/// Allows tiny < 2^-24 near-zero weights to flush/round safely to FP16 subnormal/zero
+/// during RNE conversion (unlocks tiled dense_gemm for compressor/indexer weights).
+fn bf16BytesFitFp16Range(bytes: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < bytes.len) : (i += 2) {
+        const bits = std.mem.readInt(u16, bytes[i..][0..2], .little);
+        const mag = bits & 0x7fff;
+        if (mag > 0x477f) return false;
+    }
+    return true;
+}
+
 fn sliceDenseWoAGroup(m: DenseFloatMatrixGpu, g: usize, o_rank: u32, o_grp_in: u32) Ds41Mat {
     const row_bytes: u64 = @as(u64, o_rank) * o_grp_in * 2;
     return .{ .f16_or_bf16 = .{
@@ -141,6 +154,7 @@ pub const I8BlkMatrixGpu = struct {
     rows: u32,
     cols: u32,
     blk_k: u32 = 64,
+    orig_cols: u32 = 0,
 };
 
 pub const Ds41Mat = union(enum) {
@@ -363,14 +377,15 @@ pub fn planTpShardingEx(
     else
         32;
 
+    const sh_quant_align: u32 = if (mc.quant_format == .trellismx) 32 else quant_align;
     const sh_inter: u32 = if (mc.shared_expert_intermediate_size > 0)
         mc.shared_expert_intermediate_size
     else
         mc.intermediate_size;
     const stride_align: u32 = if (mc.hi2_blk_k > 0)
-        (quant_align / std.math.gcd(quant_align, mc.hi2_blk_k)) * mc.hi2_blk_k
+        (sh_quant_align / std.math.gcd(sh_quant_align, mc.hi2_blk_k)) * mc.hi2_blk_k
     else
-        quant_align;
+        sh_quant_align;
 
     var shared_active = true;
     var shared_sharded = false;
@@ -405,7 +420,7 @@ pub fn planTpShardingEx(
         var cand_sh: u32 = tp_world;
         while (cand_sh > 1) : (cand_sh /= 2) {
             if ((tp_world % cand_sh) == 0 and (sh_inter % cand_sh) == 0 and
-                ((sh_inter / cand_sh) % quant_align) == 0 and
+                ((sh_inter / cand_sh) % sh_quant_align) == 0 and
                 (mc.hi2_blk_k == 0 or ((sh_inter / cand_sh) % mc.hi2_blk_k) == 0))
             {
                 sh_groups = cand_sh;
@@ -1146,6 +1161,19 @@ fn uploadDenseConvertedF32(
     }
 }
 
+fn convertBf16ToFp16Bytes(allocator: std.mem.Allocator, bf16_bytes: []const u8) ![]u8 {
+    if ((bf16_bytes.len & 1) != 0) return error.InvalidWeightShape;
+    const out = try allocator.alloc(u8, bf16_bytes.len);
+    var i: usize = 0;
+    while (i + 1 < bf16_bytes.len) : (i += 2) {
+        const bits = std.mem.readInt(u16, bf16_bytes[i..][0..2], .little);
+        const f: f32 = @bitCast(@as(u32, bits) << 16);
+        const h: f16 = @floatCast(f);
+        std.mem.writeInt(u16, out[i..][0..2], @bitCast(h), .little);
+    }
+    return out;
+}
+
 const UploadedTensor = struct { va: u64, is_bf16: bool };
 
 fn uploadNormF16OrBf16(
@@ -1243,6 +1271,43 @@ pub fn quantizeRowsSymI8(
         }
     }
     return .{ .q = q, .sc = sc };
+}
+
+fn permuteRowsBytes(
+    allocator: std.mem.Allocator,
+    src_bytes: []const u8,
+    n_rows: usize,
+    row_bytes: usize,
+    perm: []const u32,
+) ![]u8 {
+    if (perm.len != n_rows or src_bytes.len < n_rows * row_bytes) return error.InvalidShape;
+    const out = try allocator.alloc(u8, n_rows * row_bytes);
+    for (perm, 0..) |old_r, new_r| {
+        @memcpy(out[new_r * row_bytes ..][0..row_bytes], src_bytes[@as(usize, old_r) * row_bytes ..][0..row_bytes]);
+    }
+    return out;
+}
+
+fn permuteDenseConvertedF32(
+    allocator: std.mem.Allocator,
+    src_bytes: []const u8,
+    dtype: st.DType,
+    perm: []const u32,
+) ![]f32 {
+    const out = try allocator.alloc(f32, perm.len);
+    for (perm, 0..) |old_i, new_i| {
+        const i: usize = old_i;
+        out[new_i] = switch (dtype) {
+            .f32 => @bitCast(std.mem.readInt(u32, src_bytes[i * 4 ..][0..4], .little)),
+            .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, src_bytes[i * 2 ..][0..2], .little)))),
+            .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, src_bytes[i * 2 ..][0..2], .little)) << 16),
+            else => {
+                allocator.free(out);
+                return error.UnsupportedDType;
+            },
+        };
+    }
+    return out;
 }
 
 fn uploadRawF16OrBf16(
@@ -1519,8 +1584,21 @@ fn finalizeSlicedMxfpMat(
     arena: *VramArena,
     sl: SlicedMxfpHost,
     convert_i8_blk64: bool,
+    allow_pad_64: bool,
 ) !Ds41Mat {
     if (sl.is_unquantized) {
+        if (convert_i8_blk64 and sl.is_bf16 and bf16BytesFitFp16Range(sl.q_bytes)) {
+            const f16_bytes = try convertBf16ToFp16Bytes(allocator, sl.q_bytes);
+            defer allocator.free(f16_bytes);
+            const s = try arena.allocUpload(device, f16_bytes, 256);
+            return .{ .f16_or_bf16 = .{
+                .va = s.va,
+                .rows = sl.rows,
+                .cols = sl.cols,
+                .is_bf16 = false,
+                .fp16_range_safe = true,
+            } };
+        }
         const s = try arena.allocUpload(device, sl.q_bytes, 256);
         return .{ .f16_or_bf16 = .{
             .va = s.va,
@@ -1530,7 +1608,8 @@ fn finalizeSlicedMxfpMat(
             .fp16_range_safe = if (sl.is_bf16) bf16BytesFitFp16(sl.q_bytes) else true,
         } };
     }
-    if (convert_i8_blk64 and !sl.is_fp4 and (sl.cols % 64) == 0 and sl.group_size > 0 and (64 % sl.group_size) == 0) {
+    const cols_ok = (sl.cols % 64) == 0 or (allow_pad_64 and (sl.cols % 32) == 0);
+    if (convert_i8_blk64 and !sl.is_fp4 and cols_ok and sl.group_size > 0 and (64 % sl.group_size) == 0 and (sl.cols % sl.group_size) == 0) {
         var conv = try trellismx_mod.convertMxfp8ToInt8Blk64(
             allocator,
             sl.q_bytes,
@@ -1549,6 +1628,7 @@ fn finalizeSlicedMxfpMat(
             .rows = conv.rows,
             .cols = conv.cols,
             .blk_k = 64,
+            .orig_cols = if (conv.cols != sl.cols) sl.cols else 0,
         } };
     }
     const q_slice = try arena.allocUpload(device, sl.q_bytes, 256);
@@ -1573,6 +1653,7 @@ fn loadMxfpMatFromSource(
     prefix: []const u8,
     slice_spec: MatrixSliceSpec,
     convert_i8_blk64: bool,
+    allow_pad_64: bool,
 ) !Ds41Mat {
     var lk = try openMxfpMatrix(allocator, src, mc, prefix);
     defer lk.deinit();
@@ -1595,7 +1676,7 @@ fn loadMxfpMatFromSource(
     );
     defer sl.deinit();
 
-    return finalizeSlicedMxfpMat(allocator, device, arena, sl, convert_i8_blk64);
+    return finalizeSlicedMxfpMat(allocator, device, arena, sl, convert_i8_blk64, allow_pad_64);
 }
 
 fn loadHi2BlobSliced(
@@ -1664,6 +1745,27 @@ fn measureEngramLayerBytes(
     return total;
 }
 
+fn loadDs41MatEx(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *VramArena,
+    src: TensorSource,
+    mc: *const model_config.ModelConfig,
+    qmode: QuantMode,
+    is_metal: bool,
+    prefix: []const u8,
+    slice_spec: MatrixSliceSpec,
+    allow_pad_64: bool,
+) !Ds41Mat {
+    if (qmode == .hi2_v6) {
+        if (src != .dir) return error.UnsupportedPackFormat;
+        const blob = try loadHi2BlobSliced(allocator, src.dir, prefix, mc, slice_spec);
+        defer allocator.free(blob);
+        return .{ .hi2v6 = try uploadHi2MatrixFromBlob(device, arena, blob, true) };
+    }
+    return loadMxfpMatFromSource(allocator, device, arena, src, mc, prefix, slice_spec, !is_metal and qmode == .trellismx, allow_pad_64);
+}
+
 fn loadDs41Mat(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -1675,13 +1777,7 @@ fn loadDs41Mat(
     prefix: []const u8,
     slice_spec: MatrixSliceSpec,
 ) !Ds41Mat {
-    if (qmode == .hi2_v6) {
-        if (src != .dir) return error.UnsupportedPackFormat;
-        const blob = try loadHi2BlobSliced(allocator, src.dir, prefix, mc, slice_spec);
-        defer allocator.free(blob);
-        return .{ .hi2v6 = try uploadHi2MatrixFromBlob(device, arena, blob, true) };
-    }
-    return loadMxfpMatFromSource(allocator, device, arena, src, mc, prefix, slice_spec, !is_metal and qmode == .trellismx);
+    return loadDs41MatEx(allocator, device, arena, src, mc, qmode, is_metal, prefix, slice_spec, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -2682,7 +2778,7 @@ pub fn loadFromPathEx(
                         .{ .row_start = g_global * o_rank, .row_count = o_rank },
                     );
                     defer sl.deinit();
-                    wo_a_groups[gl] = try finalizeSlicedMxfpMat(allocator, device, &l_arena, sl, !is_metal and qmode == .trellismx);
+                    wo_a_groups[gl] = try finalizeSlicedMxfpMat(allocator, device, &l_arena, sl, !is_metal and qmode == .trellismx, false);
                 }
             }
         }
@@ -2733,16 +2829,37 @@ pub fn loadFromPathEx(
             defer tv.deinit();
             break :blk try uploadNormF16OrBf16(allocator, device, &l_arena, tv);
         };
+        var expert_perm: ?[]u32 = null;
+        defer if (expert_perm) |p| allocator.free(p);
+        if (qmode == .trellismx and plan.moe_is_ep and tp_world > 1 and src == .dir) {
+            const rates = try trellismx_mod.readLayerExpertRates(allocator, model_path, l, mc.n_routed_experts);
+            defer allocator.free(rates);
+            expert_perm = try trellismx_mod.buildBalancedExpertPerm(allocator, rates, tp_world, l);
+        }
+
         var gate_i8_va: u64 = 0;
         var gate_sc_va: u64 = 0;
         const gate_w = blk: {
             var tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.weight", .{l}));
             defer tv.deinit();
-            const uploaded = try uploadRawF16OrBf16(device, &l_arena, tv);
+            var perm_gate_buf: ?[]u8 = null;
+            defer if (perm_gate_buf) |b| allocator.free(b);
+            const gate_bytes: []const u8 = if (expert_perm) |p| pblk: {
+                if (tv.meta.ndim != 2 or tv.meta.shape[0] != mc.n_routed_experts) break :pblk tv.bytes;
+                if (tv.meta.dtype != .bf16 and tv.meta.dtype != .f16) return error.UnsupportedDType;
+                const row_b: usize = @as(usize, @intCast(tv.meta.shape[1])) * 2;
+                const pb = try permuteRowsBytes(allocator, tv.bytes, p.len, row_b, p);
+                perm_gate_buf = pb;
+                break :pblk pb;
+            } else tv.bytes;
+            const uploaded: UploadedTensor = if (perm_gate_buf != null)
+                .{ .va = (try l_arena.allocUpload(device, gate_bytes, 256)).va, .is_bf16 = (tv.meta.dtype == .bf16) }
+            else
+                try uploadRawF16OrBf16(device, &l_arena, tv);
             if (!is_metal and util.env.getDsv41RouterI8Mode() != .off and tv.meta.ndim == 2) {
                 const n_rows: usize = @intCast(tv.meta.shape[0]);
                 const k_cols: usize = @intCast(tv.meta.shape[1]);
-                const qr = try quantizeRowsSymI8(allocator, tv.bytes, tv.meta.dtype, n_rows, k_cols);
+                const qr = try quantizeRowsSymI8(allocator, gate_bytes, tv.meta.dtype, n_rows, k_cols);
                 defer qr.deinit(allocator);
                 gate_i8_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(qr.q), 256)).va;
                 gate_sc_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(qr.sc), 256)).va;
@@ -2752,6 +2869,13 @@ pub fn loadFromPathEx(
         const gate_bias_va: u64 = if (try getTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.bias", .{l}))) |br| blk: {
             var tv = br;
             defer tv.deinit();
+            if (expert_perm) |p| {
+                if (tv.meta.numel() == mc.n_routed_experts) {
+                    const pf = try permuteDenseConvertedF32(allocator, tv.bytes, tv.meta.dtype, p);
+                    defer allocator.free(pf);
+                    break :blk (try l_arena.allocUpload(device, std.mem.sliceAsBytes(pf), 256)).va;
+                }
+            }
             break :blk try uploadDenseConvertedF32(allocator, device, &l_arena, tv);
         } else 0;
         var sh_w1: ?Ds41Mat = null;
@@ -2782,7 +2906,7 @@ pub fn loadFromPathEx(
                 try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w3", .{l}),
                 .{ .row_start = plan.shared_inter_start, .row_count = plan.shared_inter_local },
             );
-            sh_w2 = try loadDs41Mat(
+            sh_w2 = try loadDs41MatEx(
                 allocator,
                 device,
                 &l_arena,
@@ -2792,6 +2916,7 @@ pub fn loadFromPathEx(
                 is_metal,
                 try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w2", .{l}),
                 .{ .col_start = plan.shared_inter_start, .col_count = plan.shared_inter_local },
+                true,
             );
             if (qmode == .hi2_v6) {
                 shared_w13_has_cb3 = (((sh_w1.?.hi2v6.desc.flags | sh_w3.?.hi2v6.desc.flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0);
@@ -2817,6 +2942,7 @@ pub fn loadFromPathEx(
                 tp_world,
                 tp_rank,
                 plan.moe_is_ep,
+                expert_perm,
             );
             break :blk_trellis .{ .trellismx = tb };
         } else if (qmode == .hi2_v6) blk_hi2: {
@@ -3501,6 +3627,188 @@ test "bf16BytesFitFp16 detects overflow, Inf/NaN, and subnormal underflow + grou
     try std.testing.expectEqual(@as(u64, 0x1000 + 64 * 64 * 2), grp.f16_or_bf16.va);
 }
 
+test "convertBf16ToFp16Bytes converts safe BF16 values bit-exact to FP16" {
+    const safe_bf16 = [_]u16{ 0x0000, 0x8000, 0x3380, 0x3f80, 0xc060, 0x477f, 0xc77f }; // +0, -0, 2^-24, 1.0, -3.5, +65280, -65280
+    var src: [safe_bf16.len * 2]u8 = undefined;
+    for (safe_bf16, 0..) |b, i| std.mem.writeInt(u16, src[i * 2 ..][0..2], b, .little);
+    const dst = try convertBf16ToFp16Bytes(std.testing.allocator, &src);
+    defer std.testing.allocator.free(dst);
+    for (safe_bf16, 0..) |b, i| {
+        const expected_f: f32 = @bitCast(@as(u32, b) << 16);
+        const got_bits = std.mem.readInt(u16, dst[i * 2 ..][0..2], .little);
+        const got_f: f32 = @floatCast(@as(f16, @bitCast(got_bits)));
+        try std.testing.expectEqual(@as(u32, @bitCast(expected_f)), @as(u32, @bitCast(got_f)));
+    }
+    // Tiny near-zero BF16 subnormal (2^-26) passes range check and rounds to <= 6e-8; overflow/Inf still rejected.
+    const tiny = [_]u8{ 0x80, 0x3f, 0x80, 0x32 }; // 1.0, 2^-26
+    try std.testing.expect(bf16BytesFitFp16Range(&tiny));
+    const tiny_dst = try convertBf16ToFp16Bytes(std.testing.allocator, &tiny);
+    defer std.testing.allocator.free(tiny_dst);
+    const tiny_got: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, tiny_dst[2..4], .little))));
+    try std.testing.expect(@abs(tiny_got - @as(f32, @bitCast(@as(u32, 0x3280) << 16))) <= 6e-8);
+    const over = [_]u8{ 0x80, 0x3f, 0x80, 0x47 }; // 1.0, 65536.0
+    try std.testing.expect(!bf16BytesFitFp16Range(&over));
+    const inf_val = [_]u8{ 0x80, 0x7f }; // +Inf
+    try std.testing.expect(!bf16BytesFitFp16Range(&inf_val));
+}
+
+test "finalizeSlicedMxfpMat keeps cols%64==32 as mxfp8 unless allow_pad_64 is true" {
+    const allocator = std.testing.allocator;
+    const MockCtx = struct {
+        allocs: std.ArrayList([]align(256) u8) = .empty,
+        fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            return .{ .backend = .cpu, .num_gpus = 1, .gpus = undefined };
+        }
+        fn deinit(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const buf = std.testing.allocator.alignedAlloc(u8, .fromByteUnits(256), bytes) catch return error.OutOfMemory;
+            self.allocs.append(std.testing.allocator, buf) catch return error.OutOfMemory;
+            return .{ .va = @intFromPtr(buf.ptr), .size = bytes, .handle = @intCast(self.allocs.items.len), .host_ptr = buf.ptr, .kind = kind, .dev_idx = dev };
+        }
+        fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.Unsupported;
+        }
+        fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (buf.handle == 0) return;
+            const idx: usize = @intCast(buf.handle - 1);
+            if (idx < self.allocs.items.len and self.allocs.items[idx].len > 0) {
+                std.testing.allocator.free(self.allocs.items[idx]);
+                self.allocs.items[idx] = &.{};
+            }
+        }
+        fn enablePeerAccess(_: *anyopaque, _: u32, _: u32, buf: hal.GpuBuf) hal.Error!u64 {
+            return buf.va;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.Unsupported;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            return error.Unsupported;
+        }
+        fn createQueue(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return error.Unsupported;
+        }
+        fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn copyH2D(_: *anyopaque, buf: hal.GpuBuf, off: usize, src: []const u8) hal.Error!void {
+            @memcpy(buf.host_ptr.?[off..][0..src.len], src);
+        }
+        fn copyD2H(_: *anyopaque, dst: []u8, buf: hal.GpuBuf, off: usize) hal.Error!void {
+            @memcpy(dst, buf.host_ptr.?[off..][0..dst.len]);
+        }
+        fn allocSignal(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            return error.Unsupported;
+        }
+        fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 1;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 0;
+        }
+        fn gpuInfo(_: *anyopaque, dev: u32) hal.GpuInfo {
+            return .{ .dev_idx = dev, .gpu_id = 0, .drm_render_minor = 0, .simd_count = 1, .gfx_target = 0 };
+        }
+        fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
+    };
+    const vt = hal.DeviceHAL.VTable{
+        .initDevices = MockCtx.initDevices,
+        .deinit = MockCtx.deinit,
+        .allocMem = MockCtx.allocMem,
+        .importDmabuf = MockCtx.importDmabuf,
+        .freeMem = MockCtx.freeMem,
+        .enablePeerAccess = MockCtx.enablePeerAccess,
+        .loadHsaco = MockCtx.loadHsaco,
+        .getKernel = MockCtx.getKernel,
+        .createQueue = MockCtx.createQueue,
+        .destroyQueue = MockCtx.destroyQueue,
+        .submitKernel = MockCtx.submitKernel,
+        .submitKernelEx = MockCtx.submitKernelEx,
+        .flushQueue = MockCtx.flushQueue,
+        .submitBarrier = MockCtx.submitBarrier,
+        .waitSignal = MockCtx.waitSignal,
+        .pollSignal = MockCtx.pollSignal,
+        .submitCopyAsync = MockCtx.submitCopyAsync,
+        .submitCopyBatchAsync = MockCtx.submitCopyBatchAsync,
+        .copyH2D = MockCtx.copyH2D,
+        .copyD2H = MockCtx.copyD2H,
+        .allocSignal = MockCtx.allocSignal,
+        .freeSignal = MockCtx.freeSignal,
+        .simdCount = MockCtx.simdCount,
+        .gfxTarget = MockCtx.gfxTarget,
+        .gpuInfo = MockCtx.gpuInfo,
+        .beginGraphCapture = MockCtx.beginGraphCapture,
+        .endGraphCapture = MockCtx.endGraphCapture,
+        .replayGraph = MockCtx.replayGraph,
+    };
+    var mock = MockCtx{};
+    defer mock.allocs.deinit(allocator);
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &vt };
+    var arena = try VramArena.init(dev, 0, 16 * 1024, .device_cached);
+    defer arena.deinit(dev);
+
+    const rows: u32 = 2;
+    const cols: u32 = 288;
+    const q_bytes = try allocator.alloc(u8, rows * cols);
+    defer allocator.free(q_bytes);
+    @memset(q_bytes, 0x38); // 1.0 in E4M3
+    const sc_bytes = try allocator.alloc(u8, rows * (cols / 32));
+    defer allocator.free(sc_bytes);
+    @memset(sc_bytes, 127); // 1.0 in UE8M0
+    const sl = SlicedMxfpHost{
+        .allocator = allocator,
+        .is_unquantized = false,
+        .is_bf16 = false,
+        .is_fp4 = false,
+        .rows = rows,
+        .cols = cols,
+        .group_size = 32,
+        .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+        .q_bytes = q_bytes,
+        .sc_bytes = sc_bytes,
+    };
+
+    const m_no_pad = try finalizeSlicedMxfpMat(allocator, dev, &arena, sl, true, false);
+    try std.testing.expect(m_no_pad == .mxfp8);
+    try std.testing.expectEqual(@as(u32, 288), m_no_pad.mxfp8.cols);
+
+    const m_pad = try finalizeSlicedMxfpMat(allocator, dev, &arena, sl, true, true);
+    try std.testing.expect(m_pad == .i8_blk);
+    try std.testing.expectEqual(@as(u32, 320), m_pad.i8_blk.cols);
+    try std.testing.expectEqual(@as(u32, 288), m_pad.i8_blk.orig_cols);
+}
+
 test "isMxfp8WeightTensor classifies U8 MXFP8 vs packed MXFP4 accurately" {
     // U8 under mxfp8 checkpoint -> MXFP8 even with [N, K/32]
     try std.testing.expect(mtp_mod.isMxfp8WeightTensor(.u8, 64, 128, 64, 4, .mxfp8));
@@ -4161,7 +4469,7 @@ test "deepseek41 extractSlicedMxfp expands 32x32 tiled MXFP8 scales and slices r
     try std.testing.expectEqualSlices(u8, &.{ 102, 102, 112, 112 }, sliced.sc_bytes);
 }
 
-test "deepseek41 TrellisMX TP=8 sharding keeps 64-element blk_k alignment and EP=8" {
+test "deepseek41 TrellisMX TP=8 sharding keeps 32-element shared alignment (288->320 pad) and EP=8" {
     var mc = model_config.ModelConfig{};
     mc.arch = .deepseek41;
     mc.quant_format = .trellismx;
@@ -4183,12 +4491,13 @@ test "deepseek41 TrellisMX TP=8 sharding keeps 64-element blk_k alignment and EP
     try std.testing.expectEqual(@as(u32, 2304), plan.moe_inter_local);
     try std.testing.expect(plan.shared_active);
     try std.testing.expect(plan.shared_sharded);
-    try std.testing.expectEqual(@as(u32, 576), plan.shared_inter_local);
-    try std.testing.expectEqual(@as(u32, 0), plan.shared_inter_local % 64);
+    try std.testing.expectEqual(@as(u32, 288), plan.shared_inter_local);
+    try std.testing.expectEqual(@as(u32, 0), plan.shared_inter_local % 32);
     try std.testing.expect(plan.head_sharded);
 
     const plan_odd = try planTpSharding(&mc, 8, 3);
-    try std.testing.expect(!plan_odd.shared_active);
+    try std.testing.expect(plan_odd.shared_active);
+    try std.testing.expectEqual(@as(u32, 288), plan_odd.shared_inter_local);
     try std.testing.expectEqual(@as(u32, 48), plan_odd.n_experts_local);
 }
 

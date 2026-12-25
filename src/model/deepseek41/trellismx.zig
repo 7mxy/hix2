@@ -91,8 +91,8 @@ pub const DenseInt8Blk64 = struct {
     }
 };
 
-/// Converts row-major MXFP8 (`rows x cols` E4M3 + UE8M0/K32 scales, `cols % 64 == 0`) to
-/// `w_i8[rows, cols]` + `blk_sc_f16[rows, cols / 64]` at load time for RDNA2 `sdot4` / RDNA3 `WMMA_IU8`.
+/// Converts row-major MXFP8 (`rows x cols` E4M3 + UE8M0/K32 scales, `cols % 32 == 0`, zero-padded to 64) to
+/// `w_i8[rows, cols_pad]` + `blk_sc_f16[rows, cols_pad / 64]` at load time for RDNA2 `sdot4` / RDNA3 `WMMA_IU8`.
 pub fn convertMxfp8ToInt8Blk64(
     allocator: std.mem.Allocator,
     q_bytes: []const u8,
@@ -102,20 +102,22 @@ pub fn convertMxfp8ToInt8Blk64(
     group_size: u32,
     scale_mode: u32,
 ) !DenseInt8Blk64 {
-    if ((cols % 64) != 0 or group_size == 0 or (64 % group_size) != 0) {
+    if ((cols % 32) != 0 or group_size == 0 or (64 % group_size) != 0 or (cols % group_size) != 0) {
         return error.UnsupportedQuantGroupSize;
     }
     const r_usize: usize = rows;
     const c_usize: usize = cols;
+    const cols_pad: u32 = std.mem.alignForward(u32, cols, 64);
+    const c_pad: usize = cols_pad;
     const n_grp: usize = c_usize / group_size;
-    const n_blk: usize = c_usize / 64;
+    const n_blk: usize = c_pad / 64;
     const grps_per_blk: usize = 64 / group_size;
     const sc_elem_b: usize = if (scale_mode == abi.HIX2_MXFP_SCALE_F16_GRP) 2 else 1;
     if (q_bytes.len != r_usize * c_usize or sc_bytes.len != r_usize * n_grp * sc_elem_b) {
         return error.InvalidWeightShape;
     }
 
-    const w_i8 = try allocator.alloc(i8, r_usize * c_usize);
+    const w_i8 = try allocator.alloc(i8, r_usize * c_pad);
     errdefer allocator.free(w_i8);
     const blk_sc_f16 = try allocator.alloc(u16, r_usize * n_blk);
     errdefer allocator.free(blk_sc_f16);
@@ -126,10 +128,12 @@ pub fn convertMxfp8ToInt8Blk64(
         const q_row = q_bytes[r * c_usize ..][0..c_usize];
         const sc_row = sc_bytes[r * n_grp * sc_elem_b ..][0 .. n_grp * sc_elem_b];
         for (0..n_blk) |b| {
-            var vals: [64]f32 = undefined;
+            var vals: [64]f32 = @splat(0.0);
             var amax: f32 = 0.0;
             for (0..grps_per_blk) |sg| {
-                const g_idx = b * grps_per_blk + sg;
+                const col_blk_start = b * 64 + sg * group_size;
+                if (col_blk_start >= c_usize) break;
+                const g_idx = col_blk_start / group_size;
                 const raw_sc: u16 = if (sc_elem_b == 2)
                     std.mem.readInt(u16, sc_row[g_idx * 2 ..][0..2], .little)
                 else
@@ -150,7 +154,7 @@ pub fn convertMxfp8ToInt8Blk64(
             blk_sc_f16[r * n_blk + b] = sc_bits;
             const sc_q: f32 = mxfp.f16BitsToF32(sc_bits);
             const inv_s: f32 = if (sc_q > 0.0) 1.0 / sc_q else 0.0;
-            const dst = w_i8[r * c_usize + b * 64 ..][0..64];
+            const dst = w_i8[r * c_pad + b * 64 ..][0..64];
             for (0..64) |i| {
                 const scaled = std.math.clamp(vals[i] * inv_s, -127.0, 127.0);
                 dst[i] = @intFromFloat(@round(scaled));
@@ -163,7 +167,7 @@ pub fn convertMxfp8ToInt8Blk64(
         .w_i8 = w_i8,
         .blk_sc_f16 = blk_sc_f16,
         .rows = rows,
-        .cols = cols,
+        .cols = cols_pad,
     };
 }
 
@@ -421,6 +425,71 @@ fn readF16SliceOrCopy(src_bytes: []const u8, start: usize, count: usize, dst: []
     @memcpy(dst, src_bytes[start * 2 ..][0 .. count * 2]);
 }
 
+/// Reads `expert_rate_u8[n_experts_global]` from one TrellisMX layer's rank-0 sidecar header/payload.
+pub fn readLayerExpertRates(
+    allocator: std.mem.Allocator,
+    model_path: []const u8,
+    layer: u32,
+    n_experts_global: u32,
+) ![]u8 {
+    const p0 = try std.fmt.allocPrint(allocator, "{s}/trellismx_tp2/layer-{d:0>3}-rank-0.safetensors", .{ model_path, layer });
+    defer allocator.free(p0);
+    var sf0 = try st.SafetensorsFile.openHeaderOnly(allocator, p0);
+    defer sf0.deinit();
+    const rate_tm = sf0.getTensor("expert_rate_u8") orelse return error.MissingTensor;
+    if (rate_tm.numel() != n_experts_global) return error.InvalidShape;
+    const rates = try allocator.alloc(u8, n_experts_global);
+    errdefer allocator.free(rates);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const f0 = try std.Io.Dir.cwd().openFile(io, p0, .{});
+    defer f0.close(io);
+    var pread_n: usize = 0;
+    while (pread_n < rates.len) {
+        const got = try f0.readPositionalAll(io, rates[pread_n..], @as(u64, sf0.payload_start) + rate_tm.data_off_start + pread_n);
+        if (got == 0) return error.UnexpectedEof;
+        pread_n += got;
+    }
+    return rates;
+}
+
+/// Builds a bijective permutation `perm[new_geid] = old_geid` that balances K4/K3/K2 experts
+/// across EP=`tp_world` ranks per layer (`max_k4 - min_k4 <= 1`, `max_k3 - min_k3 <= 1`,
+/// `max_k2 - min_k2 <= 1`) and rotates remainders across layers via `+ layer`.
+pub fn buildBalancedExpertPerm(
+    allocator: std.mem.Allocator,
+    rates: []const u8,
+    tp_world: u32,
+    layer: u32,
+) ![]u32 {
+    const ne = rates.len;
+    const perm = try allocator.alloc(u32, ne);
+    errdefer allocator.free(perm);
+    if (tp_world <= 1 or ne == 0 or (ne % tp_world) != 0) {
+        for (0..ne) |i| perm[i] = @intCast(i);
+        return perm;
+    }
+    const order = try allocator.alloc(u32, ne);
+    defer allocator.free(order);
+    for (0..ne) |i| order[i] = @intCast(i);
+    const SortCtx = struct {
+        rates: []const u8,
+        fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+            const ra = ctx.rates[a];
+            const rb = ctx.rates[b];
+            if (ra != rb) return ra > rb;
+            return a < b;
+        }
+    };
+    std.mem.sort(u32, order, SortCtx{ .rates = rates }, SortCtx.lessThan);
+    const w: usize = tp_world;
+    const l_off: usize = layer;
+    for (order, 0..) |old_geid, s| {
+        const new_geid = (s / w) * w + ((s + l_off) % w);
+        perm[new_geid] = old_geid;
+    }
+    return perm;
+}
+
 /// Estimates exact VRAM bytes for one TrellisMX layer on a given EP/TP rank.
 pub fn measureLayerTrellisBytes(
     allocator: std.mem.Allocator,
@@ -455,6 +524,12 @@ pub fn measureLayerTrellisBytes(
         pread_n += got;
     }
 
+    const perm_opt: ?[]u32 = if (is_ep and tp_world > 1)
+        try buildBalancedExpertPerm(allocator, rates, tp_world, layer)
+    else
+        null;
+    defer if (perm_opt) |p| allocator.free(p);
+
     const ne_loc: usize = if (is_ep) n_experts_global / tp_world else n_experts_global;
     const h: usize = hidden_size;
     const il: usize = moe_inter_local;
@@ -472,7 +547,8 @@ pub fn measureLayerTrellisBytes(
     const w2_bp_b: usize = ((w2_k32 + 31) / 32) * 4;
 
     for (0..ne_loc) |ei_loc| {
-        const geid: usize = if (is_ep) ei_loc * tp_world + tp_rank else ei_loc;
+        const shard_geid: usize = if (is_ep) ei_loc * tp_world + tp_rank else ei_loc;
+        const geid: usize = if (perm_opt) |p| p[shard_geid] else shard_geid;
         const bits: usize = try rateBits(rates[geid]);
         const tile_bytes = bits * 8 * 4; // 8*bits u32
         total += 2 * w13_n_tiles * tile_bytes + w2_n_tiles * tile_bytes + 4096;
@@ -511,7 +587,8 @@ pub fn measureLayerTrellisBytes(
                     p1_rd += got;
                 }
                 for (0..ne_loc) |ei_loc| {
-                    const geid: usize = if (is_ep) ei_loc * tp_world + tp_rank else ei_loc;
+                    const shard_geid: usize = if (is_ep) ei_loc * tp_world + tp_rank else ei_loc;
+                    const geid: usize = if (perm_opt) |p| p[shard_geid] else shard_geid;
                     if (rates[geid] == RATE_K4) continue;
                     const off = geid * h;
                     for (0..h) |rh| {
@@ -545,7 +622,11 @@ pub fn loadLayerTrellisBank(
     tp_world: u32,
     tp_rank: u32,
     is_ep: bool,
+    expert_perm: ?[]const u32,
 ) !TrellisBankGpu {
+    if (expert_perm) |p| {
+        if (p.len != n_experts_global) return error.InvalidShape;
+    }
     const p0 = try std.fmt.allocPrint(allocator, "{s}/trellismx_tp2/layer-{d:0>3}-rank-0.safetensors", .{ model_path, layer });
     defer allocator.free(p0);
     const p1 = try std.fmt.allocPrint(allocator, "{s}/trellismx_tp2/layer-{d:0>3}-rank-1.safetensors", .{ model_path, layer });
@@ -606,7 +687,8 @@ pub fn loadLayerTrellisBank(
     const blocks32 = il / 32;
 
     for (0..ne_loc) |ei_loc| {
-        const geid: usize = if (is_ep) ei_loc * tp_world + tp_rank else ei_loc;
+        const shard_geid: usize = if (is_ep) ei_loc * tp_world + tp_rank else ei_loc;
+        const geid: usize = if (expert_perm) |p| p[shard_geid] else shard_geid;
         const r0_base = geid * 3 * local_tp2 * 2;
         const dst_svh = svh_interleaved[ei_loc * 2 * il * 2 ..][0 .. 2 * il * 2];
         const dst_dsuh = down_suh[ei_loc * il * 2 ..][0 .. il * 2];
@@ -705,6 +787,7 @@ pub fn loadLayerTrellisBank(
         is_ep: bool,
         tp_world: u32,
         tp_rank: u32,
+        expert_perm: ?[]const u32,
         rates: []const u8,
         slot_bytes: []const u8,
         rate_slices: *const [4]RateSlices,
@@ -755,7 +838,8 @@ pub fn loadLayerTrellisBank(
         }
 
         fn processOne(ctx: *@This(), walloc: std.mem.Allocator, ei_loc: usize) !void {
-            const geid: usize = if (ctx.is_ep) ei_loc * ctx.tp_world + ctx.tp_rank else ei_loc;
+            const shard_geid: usize = if (ctx.is_ep) ei_loc * ctx.tp_world + ctx.tp_rank else ei_loc;
+            const geid: usize = if (ctx.expert_perm) |p| p[shard_geid] else shard_geid;
             const rate = ctx.rates[geid];
             if (rate == RATE_K4) ctx.has_k4.store(true, .monotonic);
             if (rate >= 4 or !ctx.rate_slices[rate].valid) {
@@ -851,6 +935,7 @@ pub fn loadLayerTrellisBank(
         .is_ep = is_ep,
         .tp_world = tp_world,
         .tp_rank = tp_rank,
+        .expert_perm = expert_perm,
         .rates = rates,
         .slot_bytes = slot_bytes,
         .rate_slices = &rate_slices,
@@ -1097,6 +1182,126 @@ test "trellismx convertMxfp8ToInt8Blk64 preserves MXFP8 dot product precision" {
     const rel_l2 = @sqrt(err_sq / ref_sq);
     try std.testing.expect(rel_l2 < 0.025);
     try std.testing.expect(@abs(ref_dot - got_dot) / @max(@abs(ref_dot), 1e-6) < 0.025);
+}
+
+test "trellismx convertMxfp8ToInt8Blk64 pads cols%64==32 (288->320) with exact trailing zeros" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 4;
+    const cols: u32 = 288;
+    const n_grp: usize = cols / 32;
+    const q = try alloc.alloc(u8, rows * cols);
+    defer alloc.free(q);
+    const sc = try alloc.alloc(u8, rows * n_grp);
+    defer alloc.free(sc);
+
+    var prng = std.Random.DefaultPrng.init(1337);
+    const rng = prng.random();
+    for (0..rows) |r| {
+        for (0..n_grp) |g| sc[r * n_grp + g] = @intCast(124 + ((r + g) % 4));
+        for (0..cols) |c| {
+            q[r * cols + c] = mxfp.f32ToFp8E4m3((rng.float(f32) * 2.0 - 1.0) * 1.25);
+        }
+    }
+
+    var conv = try convertMxfp8ToInt8Blk64(alloc, q, sc, rows, cols, 32, abi.HIX2_MXFP_SCALE_UE8M0_32);
+    defer conv.deinit();
+
+    try std.testing.expectEqual(@as(u32, 320), conv.cols);
+    try std.testing.expectEqual(@as(usize, rows * 320), conv.w_i8.len);
+    try std.testing.expectEqual(@as(usize, rows * 5), conv.blk_sc_f16.len);
+
+    var err_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    for (0..rows) |r| {
+        for (cols..conv.cols) |c| {
+            try std.testing.expectEqual(@as(i8, 0), conv.w_i8[r * conv.cols + c]);
+        }
+        for (0..cols) |c| {
+            const r_val = mxfp.fp8E4m3ToF32(q[r * cols + c]) * mxfp.ue8m0OcpToF32(sc[r * n_grp + (c / 32)]);
+            const g_val = @as(f32, @floatFromInt(conv.w_i8[r * conv.cols + c])) * mxfp.f16BitsToF32(conv.blk_sc_f16[r * 5 + (c / 64)]);
+            const diff = r_val - g_val;
+            err_sq += diff * diff;
+            ref_sq += r_val * r_val;
+        }
+    }
+    try std.testing.expect(@sqrt(err_sq / ref_sq) < 0.025);
+}
+
+test "trellismx buildBalancedExpertPerm balances K4/K3/K2 per layer and across layers" {
+    const alloc = std.testing.allocator;
+    const ne: usize = 256;
+    const w: u32 = 8;
+    // Skewed distributions matching real par1-cs25 L07 [0,0,0,5,2,6,1,4] and L10 [1,1,8,4,2,3,1,2].
+    const l07_k4 = [8]u8{ 0, 0, 0, 5, 2, 6, 1, 4 };
+    const l10_k4 = [8]u8{ 1, 1, 8, 4, 2, 3, 1, 2 };
+    const cases = [_]struct { layer: u32, dist: [8]u8 }{
+        .{ .layer = 7, .dist = l07_k4 },
+        .{ .layer = 10, .dist = l10_k4 },
+    };
+    for (cases) |tc| {
+        var rates: [ne]u8 = undefined;
+        var k4_left = tc.dist;
+        for (0..ne) |geid| {
+            const r = geid % w;
+            if (k4_left[r] > 0) {
+                rates[geid] = RATE_K4;
+                k4_left[r] -= 1;
+            } else {
+                rates[geid] = if ((geid % 3) == 0) RATE_K3 else RATE_K2;
+            }
+        }
+        const perm = try buildBalancedExpertPerm(alloc, &rates, w, tc.layer);
+        defer alloc.free(perm);
+
+        var seen: [ne]bool = @splat(false);
+        var rank_tot: [w]u32 = @splat(0);
+        var rank_k4: [w]u32 = @splat(0);
+        var rank_k3: [w]u32 = @splat(0);
+        var rank_k2: [w]u32 = @splat(0);
+        for (perm, 0..) |old_g, new_g| {
+            try std.testing.expect(!seen[old_g]);
+            seen[old_g] = true;
+            const rk = new_g % w;
+            rank_tot[rk] += 1;
+            switch (rates[old_g]) {
+                RATE_K4 => rank_k4[rk] += 1,
+                RATE_K3 => rank_k3[rk] += 1,
+                RATE_K2 => rank_k2[rk] += 1,
+                else => unreachable,
+            }
+        }
+        for (rank_tot) |cnt| try std.testing.expectEqual(@as(u32, ne / w), cnt);
+        var min4: u32 = ne;
+        var max4: u32 = 0;
+        var min3: u32 = ne;
+        var max3: u32 = 0;
+        var min2: u32 = ne;
+        var max2: u32 = 0;
+        for (0..w) |rk| {
+            min4 = @min(min4, rank_k4[rk]);
+            max4 = @max(max4, rank_k4[rk]);
+            min3 = @min(min3, rank_k3[rk]);
+            max3 = @max(max3, rank_k3[rk]);
+            min2 = @min(min2, rank_k2[rk]);
+            max2 = @max(max2, rank_k2[rk]);
+        }
+        try std.testing.expect(max4 - min4 <= 1);
+        try std.testing.expect(max3 - min3 <= 1);
+        try std.testing.expect(max2 - min2 <= 1);
+    }
+
+    // Verify "+ layer" rotation balances remainder K4 count identically across 8 layers.
+    var rates_r: [ne]u8 = @splat(RATE_K2);
+    for (0..18) |i| rates_r[i] = RATE_K4; // 18 = 2*8 + 2
+    var total_k4: [w]u32 = @splat(0);
+    for (0..w) |ly| {
+        const perm = try buildBalancedExpertPerm(alloc, &rates_r, w, @intCast(ly));
+        defer alloc.free(perm);
+        for (perm, 0..) |old_g, new_g| {
+            if (rates_r[old_g] == RATE_K4) total_k4[new_g % w] += 1;
+        }
+    }
+    for (total_k4) |c| try std.testing.expectEqual(@as(u32, 18), c);
 }
 
 test "trellismx rateBits and rateTrellisSuffix support pure k2/k3/k4 and reject unsupported p25" {

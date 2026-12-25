@@ -247,6 +247,109 @@ __device__ __forceinline__ void ring3_extract_words_32(
     }
 }
 
+// Precomputed lane-only ring3 geometry (invariant across all K tiles).
+struct Ring3LaneGeom {
+    uint32_t ring_sz;
+    uint32_t span;
+    uint32_t ia;
+    uint32_t im;
+    uint32_t ib;
+    uint32_t s2;
+};
+
+__device__ __forceinline__ Ring3LaneGeom ring3_lane_geom(uint32_t lane, uint32_t bits) {
+    Ring3LaneGeom g;
+    g.ring_sz = 8u * bits;
+    const uint32_t b1 = (8u * lane + 257u) * bits;
+    const uint32_t b0 = b1 - 16u;
+    const uint32_t b2 = b1 + 7u * bits;
+    const uint32_t i0 = b0 >> 5;
+    const uint32_t i2 = (b2 - 1u) >> 5;
+    g.span = i2 - i0;
+    g.ia = (i0 >= g.ring_sz) ? (i0 - g.ring_sz) : i0;
+    g.ib = (i2 >= g.ring_sz) ? (i2 - g.ring_sz) : i2;
+    const uint32_t im_raw = i0 + 1u;
+    g.im = (im_raw >= g.ring_sz) ? (im_raw - g.ring_sz) : im_raw;
+    g.s2 = (i2 + 1u) * 32u - b2;
+    return g;
+}
+
+// Packed lane-only ring3 geometry (1 VGPR instead of 5 across inner K-loops):
+// bits 0..6: ia<<2, 7..13: im<<2, 14..20: ib<<2, 21..25: s2, 26..27: span.
+__device__ __forceinline__ uint32_t ring3_lane_geom_pk(uint32_t lane, uint32_t bits) {
+    const Ring3LaneGeom g = ring3_lane_geom(lane, bits);
+    return (g.ia << 2) | (g.im << 9) | (g.ib << 16) | (g.s2 << 21) | (g.span << 26);
+}
+
+__device__ __forceinline__ uint32_t ring3_load_tw_nt(
+    G_CPTR(uint32_t) tile_u32,
+    uint32_t lane,
+    uint32_t ring_sz,
+    const hix2_kir::KirRawBufferView& view,
+    uint32_t use_slc) {
+    if (lane < ring_sz) {
+        return hix2_kir::kir_load_u32_nt_view(tile_u32 + lane, view, use_slc);
+    }
+    return 0u;
+}
+
+__device__ __forceinline__ void ring3_extract_from_tw_pk(
+    uint32_t tw,
+    G_CPTR(uint32_t) tile_u32,
+    uint32_t r3pk,
+    uint32_t bits,
+    uint32_t wins[8]) {
+    const uint32_t ia_b = r3pk & 0x7Cu;
+    const uint32_t im_b = (r3pk >> 7) & 0x7Cu;
+    const uint32_t ib_b = (r3pk >> 14) & 0x7Cu;
+    const uint32_t s2 = (r3pk >> 21) & 31u;
+    const uint32_t span = r3pk >> 26;
+#if defined(HIX2_RDNA)
+    (void)tile_u32;
+    const uint32_t w_ia = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(ia_b), static_cast<int>(tw)));
+    const uint32_t w_im = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(im_b), static_cast<int>(tw)));
+    const uint32_t w_ib = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(ib_b), static_cast<int>(tw)));
+#else
+    (void)tw;
+    const uint32_t w_ia = tile_u32[ia_b >> 2];
+    const uint32_t w_im = tile_u32[im_b >> 2];
+    const uint32_t w_ib = tile_u32[ib_b >> 2];
+#endif
+    ring3_extract_words_32(w_ia, w_im, w_ib, span, s2, bits, wins);
+}
+
+__device__ __forceinline__ void ring3_extract_from_tw(
+    uint32_t tw,
+    G_CPTR(uint32_t) tile_u32,
+    const Ring3LaneGeom& g,
+    uint32_t bits,
+    uint32_t wins[8]) {
+#if defined(HIX2_RDNA)
+    (void)tile_u32;
+    const uint32_t w_ia = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(g.ia << 2), static_cast<int>(tw)));
+    const uint32_t w_im = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(g.im << 2), static_cast<int>(tw)));
+    const uint32_t w_ib = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(g.ib << 2), static_cast<int>(tw)));
+#else
+    (void)tw;
+    const uint32_t w_ia = tile_u32[g.ia];
+    const uint32_t w_im = tile_u32[g.im];
+    const uint32_t w_ib = tile_u32[g.ib];
+#endif
+    ring3_extract_words_32(w_ia, w_im, w_ib, g.span, g.s2, bits, wins);
+}
+
+__device__ __forceinline__ void ring3_extract_lane_nt_pk(
+    G_CPTR(uint32_t) tile_u32,
+    uint32_t lane,
+    uint32_t r3pk,
+    uint32_t bits,
+    uint32_t wins[8],
+    const hix2_kir::KirRawBufferView& view,
+    uint32_t use_slc) {
+    const uint32_t tw = ring3_load_tw_nt(tile_u32, lane, bits << 3, view, use_slc);
+    ring3_extract_from_tw_pk(tw, tile_u32, r3pk, bits, wins);
+}
+
 // Coalesced Wave32 tile load (1 uint32_t/lane for lanes 0..8*bits-1) + ds_bpermute broadcast.
 // Eliminates 32-lane redundant uncoalesced tile fetches while preserving KirRawBufferView NT hints.
 template <bool UseNtView>
@@ -257,37 +360,14 @@ __device__ __forceinline__ void ring3_extract_lane_shfl_impl(
     uint32_t wins[8],
     const hix2_kir::KirRawBufferView* view,
     uint32_t use_slc) {
-    const uint32_t ring_sz = 8u * bits;
+    const Ring3LaneGeom g = ring3_lane_geom(lane, bits);
     uint32_t tw = 0u;
-    if (lane < ring_sz) {
-        if constexpr (UseNtView) {
-            tw = hix2_kir::kir_load_u32_nt_view(tile_u32 + lane, *view, use_slc);
-        } else {
-            tw = tile_u32[lane];
-        }
+    if constexpr (UseNtView) {
+        tw = ring3_load_tw_nt(tile_u32, lane, g.ring_sz, *view, use_slc);
+    } else if (lane < g.ring_sz) {
+        tw = tile_u32[lane];
     }
-    const uint32_t b1 = (8u * lane + 257u) * bits;
-    const uint32_t b0 = b1 - 16u;
-    const uint32_t b2 = b1 + 7u * bits;
-    const uint32_t i0 = b0 >> 5;
-    const uint32_t i2 = (b2 - 1u) >> 5;
-    const uint32_t span = i2 - i0;
-    const uint32_t ia = (i0 >= ring_sz) ? (i0 - ring_sz) : i0;
-    const uint32_t ib = (i2 >= ring_sz) ? (i2 - ring_sz) : i2;
-    const uint32_t im_raw = i0 + 1u;
-    const uint32_t im = (im_raw >= ring_sz) ? (im_raw - ring_sz) : im_raw;
-    const uint32_t s2 = (i2 + 1u) * 32u - b2;
-
-#if defined(HIX2_RDNA)
-    const uint32_t w_ia = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(ia << 2), static_cast<int>(tw)));
-    const uint32_t w_im = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(im << 2), static_cast<int>(tw)));
-    const uint32_t w_ib = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(ib << 2), static_cast<int>(tw)));
-#else
-    const uint32_t w_ia = tile_u32[ia];
-    const uint32_t w_im = tile_u32[im];
-    const uint32_t w_ib = tile_u32[ib];
-#endif
-    ring3_extract_words_32(w_ia, w_im, w_ib, span, s2, bits, wins);
+    ring3_extract_from_tw(tw, tile_u32, g, bits, wins);
 }
 
 __device__ __forceinline__ void ring3_extract_lane_nt(
@@ -308,15 +388,19 @@ __device__ __forceinline__ void ring3_extract_lane_shfl(
     ring3_extract_lane_shfl_impl<false>(tile_u32, lane, bits, wins, nullptr, 0u);
 }
 
-// Hoisted per-row CSF metadata so inner K-loops avoid redundant base/meta/exc_off loads.
+// Compact per-row CSF metadata (3 VGPRs instead of 9 across inner K-loops):
+// info bits 0..7: base, 8..9: base_shift, 10: has_exc, 11: is_flat.
 struct CsfRowMeta {
-    uint32_t base;
-    uint32_t base_shift;
-    uint32_t has_exc;
-    uint32_t exc_e0;
-    uint32_t exc_e1;
-    G_CPTR(uint32_t) bp_row;
-    G_CPTR(uint8_t) flat_row;
+    uint32_t info;
+    union {
+        G_CPTR(uint32_t) bp_row;
+        G_CPTR(uint8_t) flat_row;
+    } ptr;
+
+    __device__ __forceinline__ uint32_t base() const { return info & 0xFFu; }
+    __device__ __forceinline__ uint32_t base_shift() const { return (info >> 8) & 3u; }
+    __device__ __forceinline__ bool has_exc() const { return (info & (1u << 10)) != 0u; }
+    __device__ __forceinline__ bool is_flat() const { return (info & (1u << 11)) != 0u; }
 };
 
 __device__ __forceinline__ CsfRowMeta csf_load_row_meta(
@@ -324,51 +408,79 @@ __device__ __forceinline__ CsfRowMeta csf_load_row_meta(
     uint32_t row) {
     CsfRowMeta m{};
     G_CPTR(uint8_t) bases = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_base_va);
-    m.base = static_cast<uint32_t>(bases[row]);
+    const uint32_t base = static_cast<uint32_t>(bases[row]);
     if ((desc.flags & HIX2_TRELLIS_FLAG_CSF) == 0u) {
-        m.flat_row = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_meta_va) +
-                     static_cast<uint64_t>(row) * (desc.k_cols >> 5);
+        m.info = base | (1u << 11);
+        m.ptr.flat_row = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_meta_va) +
+                         static_cast<uint64_t>(row) * (desc.k_cols >> 5);
         return m;
     }
     G_CPTR(uint8_t) metas = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_meta_va);
     const uint32_t meta = (metas != nullptr) ? static_cast<uint32_t>(metas[row]) : 0u;
-    m.base_shift = meta & 3u;
-    m.has_exc = ((meta & 0x80u) != 0u && desc.exc_row_off_va != 0ull) ? 1u : 0u;
-    if (m.has_exc != 0u) {
-        G_CPTR(uint32_t) exc_off = reinterpret_cast<G_CPTR(uint32_t)>(desc.exc_row_off_va);
-        m.exc_e0 = exc_off[row];
-        m.exc_e1 = exc_off[row + 1u];
-    }
-    m.bp_row = reinterpret_cast<G_CPTR(uint32_t)>(desc.scale_bp_va) +
-               static_cast<uint64_t>(row) * desc.bp_words;
+    const uint32_t has_exc_bit = ((meta & 0x80u) != 0u && desc.exc_row_off_va != 0ull) ? (1u << 10) : 0u;
+    m.info = base | ((meta & 3u) << 8) | has_exc_bit;
+    m.ptr.bp_row = reinterpret_cast<G_CPTR(uint32_t)>(desc.scale_bp_va) +
+                   static_cast<uint64_t>(row) * desc.bp_words;
     return m;
 }
 
-__device__ __forceinline__ uint32_t csf_block_shift_meta(
+__device__ __forceinline__ uint32_t csf_load_bp_word(const CsfRowMeta& m, uint32_t wi) {
+    return m.is_flat() ? 0u : m.ptr.bp_row[wi];
+}
+
+__device__ __forceinline__ uint32_t csf_block_shift_meta_cached(
     const Hix2Ds41TrellisDesc& desc,
     const CsfRowMeta& m,
-    uint32_t col32) {
-    if (m.flat_row != nullptr) {
-        const uint32_t exp_v = static_cast<uint32_t>(m.flat_row[col32]);
-        return (exp_v >= m.base) ? (exp_v - m.base) : 0u;
+    uint32_t row,
+    uint32_t col32,
+    uint32_t bp_word) {
+    if (m.is_flat()) {
+        const uint32_t exp_v = static_cast<uint32_t>(m.ptr.flat_row[col32]);
+        return (exp_v >= m.base()) ? (exp_v - m.base()) : 0u;
     }
-    if (m.has_exc != 0u) {
+    if (m.has_exc()) {
+        G_CPTR(uint32_t) exc_off = reinterpret_cast<G_CPTR(uint32_t)>(desc.exc_row_off_va);
         G_CPTR(uint16_t) exc_col = reinterpret_cast<G_CPTR(uint16_t)>(desc.exc_col_va);
-        uint32_t lo = m.exc_e0;
-        uint32_t hi = m.exc_e1;
+        uint32_t lo = exc_off[row];
+        uint32_t hi = exc_off[row + 1u];
         while (lo < hi) {
             const uint32_t mid = (lo + hi) >> 1;
             const uint32_t c = static_cast<uint32_t>(exc_col[mid]);
             if (c == col32) {
                 const uint32_t exp_v = static_cast<uint32_t>(reinterpret_cast<G_CPTR(uint8_t)>(desc.exc_exp_va)[mid]);
-                return (exp_v >= m.base) ? (exp_v - m.base) : 0u;
+                return (exp_v >= m.base()) ? (exp_v - m.base()) : 0u;
             }
             if (c < col32) lo = mid + 1u;
             else hi = mid;
         }
     }
-    const uint32_t bit = (m.bp_row[col32 >> 5] >> (col32 & 31u)) & 1u;
-    return m.base_shift + bit;
+    return m.base_shift() + ((bp_word >> (col32 & 31u)) & 1u);
+}
+
+__device__ __forceinline__ uint32_t csf_block_shift_meta_bp(
+    const Hix2Ds41TrellisDesc& desc,
+    const CsfRowMeta& m,
+    uint32_t row,
+    uint32_t col32,
+    uint32_t& bp_idx,
+    uint32_t& bp_word) {
+    if (!m.is_flat()) {
+        const uint32_t wi = col32 >> 5;
+        if (wi != bp_idx) {
+            bp_idx = wi;
+            bp_word = m.ptr.bp_row[wi];
+        }
+    }
+    return csf_block_shift_meta_cached(desc, m, row, col32, bp_word);
+}
+
+__device__ __forceinline__ uint32_t csf_block_shift_meta(
+    const Hix2Ds41TrellisDesc& desc,
+    const CsfRowMeta& m,
+    uint32_t row,
+    uint32_t col32) {
+    const uint32_t bp_word = m.is_flat() ? 0u : m.ptr.bp_row[col32 >> 5];
+    return csf_block_shift_meta_cached(desc, m, row, col32, bp_word);
 }
 
 // Look up CSF shift (exp[r, col32] - eff_base[r]) for k2/k3; falls back to rare CSR exception table only if meta bit 7 is set.

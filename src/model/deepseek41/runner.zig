@@ -16,6 +16,7 @@ const prof_mod = @import("../../sched/prof.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const model_config = @import("../../loader/model_config.zig");
 const ds41_cfg = @import("config.zig");
+const dense_gemm_mod = @import("../dense_gemm.zig");
 const engram_mod = @import("engram.zig");
 pub const megakernel = @import("megakernel.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
@@ -767,6 +768,7 @@ pub const Ds41Kernels = struct {
     moe_accum_vec8_p2p_stage: ?hal.KernelDesc = null,
     dense_bf16_gemv: hal.KernelDesc,
     dense_bf16_gemm: ?hal.KernelDesc = null,
+    dense_gemm: ?dense_gemm_mod.Kernels = null,
     argmax_f32: hal.KernelDesc,
     argmax_pair_f32: ?hal.KernelDesc = null,
     moe_bucket: hal.KernelDesc,
@@ -1041,6 +1043,9 @@ pub const Ds41Kernels = struct {
                 out.trellis_moe_gemm = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm");
                 out.trellis_quant_i8_row = try device.getKernel(tm_mod, "hix2_ds41_quant_i8_row");
                 out.trellis_i8_blk64_gemv = try device.getKernel(tm_mod, "hix2_ds41_i8_blk64_gemv");
+                if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco")) |dm| {
+                    out.dense_gemm = dense_gemm_mod.Kernels.load(device, dm) catch null;
+                } else |_| {}
             }
         } else {
             const mxfp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mxfp_gemm.hsaco");
@@ -1344,7 +1349,7 @@ pub const Runner = struct {
         if (need_i8_act) {
             tot += m * x_i8_elems + 256; // x_i8
             tot += m * x_sc_slots * 4 + 256; // x_sc
-            tot += m * @max(mc.q_lora_rank, @max(inter_loc, sh_inter_loc)) + 256; // x_i8_alt
+            tot += m * @max(mc.q_lora_rank, @max(inter_loc, std.mem.alignForward(usize, sh_inter_loc, 64))) + 256; // x_i8_alt
             tot += m * 4 + 256; // x_sc_alt
         }
         if (is_metal or quant_mode == .hi2_v6) {
@@ -1581,7 +1586,7 @@ pub const Runner = struct {
                 2048 * nax_k;
             const x_i8_va: u64 = if (need_i8_act) (try arena.alloc(m * x_i8_elems, 256)).va else 0;
             const x_sc_va: u64 = if (need_i8_act) (try arena.alloc(m * x_sc_slots * 4, 256)).va else 0;
-            const x_i8_alt_va: u64 = if (need_i8_act) (try arena.alloc(m * @max(mc.q_lora_rank, @max(inter_loc, sh_inter_loc)), 256)).va else 0;
+            const x_i8_alt_va: u64 = if (need_i8_act) (try arena.alloc(m * @max(mc.q_lora_rank, @max(inter_loc, std.mem.alignForward(usize, sh_inter_loc, 64))), 256)).va else 0;
             const x_sc_alt_va: u64 = if (need_i8_act) (try arena.alloc(m * 4, 256)).va else 0;
             const w_i8_pf_va: u64 = if (is_metal or w_r.quant_mode == .hi2_v6) (try arena.alloc(w_i8_pf_bytes, 256)).va else 0;
             const use_w4a4_alloc = (!is_metal and need_i8_act and util.env.getW4A4Prefill());
@@ -2961,6 +2966,10 @@ pub const Runner = struct {
     }
 
     fn quantizeActStrided(self: *const Runner, rk: *const RankState, src_va: u64, n_rows: u32, k_cols: u32, x_stride: u32, dst_i8_va: u64, dst_sc_va: u64) !void {
+        return self.quantizeActPadded(rk, src_va, n_rows, k_cols, x_stride, 0, dst_i8_va, dst_sc_va);
+    }
+
+    fn quantizeActPadded(self: *const Runner, rk: *const RankState, src_va: u64, n_rows: u32, k_cols: u32, x_stride: u32, dst_stride: u32, dst_i8_va: u64, dst_sc_va: u64) !void {
         if (self.is_metal and rk.w.quant_mode == .trellismx) return;
         if (rk.w.quant_mode == .trellismx) {
             try self.sub(rk, rk.k.trellis_quant_i8_row.?, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41QuantI8RowArgs{
@@ -2970,11 +2979,11 @@ pub const Runner = struct {
                 .n_rows = n_rows,
                 .k_cols = k_cols,
                 .x_stride = x_stride,
-                .pad0 = 0,
+                .pad0 = dst_stride,
             });
             return;
         }
-        std.debug.assert(x_stride == 0);
+        std.debug.assert(x_stride == 0 and dst_stride == 0);
         if (rk.w.quant_mode != .hi2_v6) return;
         const qa = abi.Hix2FwhtQuantI8Args{
             .x_va = src_va,
@@ -3489,6 +3498,37 @@ pub const Runner = struct {
                 }
             },
             .f16_or_bf16 => |fm| {
+                if (!self.is_metal and m_tokens > 8 and !fm.is_bf16 and fm.fp16_range_safe and
+                    (fm.cols & 7) == 0 and ((x_f16_va | fm.va | out_va) & 15) == 0)
+                {
+                    if (rk.k.dense_gemm) |dg| {
+                        const seg = [_]abi.Hix2DenseGemmSeg{.{
+                            .x_va = x_f16_va,
+                            .w_va = fm.va,
+                            .out_va = out_va,
+                            .g_begin = 0,
+                            .g_end = 0,
+                            .n_rows = fm.rows,
+                            .ldx = fm.cols,
+                            .ldo = if (out_stride_in > 0) out_stride_in else fm.rows,
+                            .out_f32 = 0,
+                        }};
+                        _ = try dense_gemm_mod.submitExWithSplitK(
+                            self.device,
+                            rk.q,
+                            rk.dev_idx,
+                            dg,
+                            m_tokens,
+                            fm.cols,
+                            &seg,
+                            false,
+                            null,
+                            null,
+                            .{ .flush_doorbell = false },
+                        );
+                        return;
+                    }
+                }
                 if (self.is_metal and m_tokens >= self.rcfg.prefill_nax_min_m and fm.fp16_range_safe) {
                     if (rk.k.dense_bf16_gemm) |gemm_k| {
                         try self.sub(rk, gemm_k, .{ (fm.rows + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{
@@ -3927,12 +3967,13 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .pad = 2,
                     });
-                    const gg1 = abi.Hix2Ds41TrellisGemvGroupedArgs{
+                    // Fused dual-grid w1|w3 (reuses unused lut_e2m1_va=w3_descs_va, lut_e4m3_va=up_buf_va).
+                    const gg13 = abi.Hix2Ds41TrellisGemvGroupedArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
                         .descs_va = tb.w1_descs_va,
-                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
-                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .lut_e2m1_va = tb.w3_descs_va,
+                        .lut_e4m3_va = rk.up_buf_va,
                         .groups_va = rk.moe_groups_va,
                         .num_uniq_va = rk.moe_num_uniq_va,
                         .out_va = rk.gate_buf_va,
@@ -3941,11 +3982,7 @@ pub const Runner = struct {
                         .use_slc = slc1,
                         .pad0 = 0,
                     };
-                    try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ inter_loc / 16, pairs, 1 }, .{ 128, 1, 1 }, gg1);
-                    var gg3 = gg1;
-                    gg3.descs_va = tb.w3_descs_va;
-                    gg3.out_va = rk.up_buf_va;
-                    try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ inter_loc / 16, pairs, 1 }, .{ 128, 1, 1 }, gg3);
+                    try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ 2 * (inter_loc / 16), pairs, 1 }, .{ 128, 1, 1 }, gg13);
 
                     try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
                         .gate_va = rk.gate_buf_va,
@@ -3966,8 +4003,8 @@ pub const Runner = struct {
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
                         .descs_va = tb.w2_descs_va,
-                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
-                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .lut_e2m1_va = 0,
+                        .lut_e4m3_va = 0,
                         .groups_va = rk.moe_groups_va,
                         .num_uniq_va = rk.moe_num_uniq_va,
                         .out_va = rk.routed_out_va,
@@ -3990,12 +4027,12 @@ pub const Runner = struct {
                         .tile_bm = tile_bm,
                     });
                     const max_ctas: u32 = @min(pairs, n_exp_arg) + (pairs + tile_bm - 1) / tile_bm;
-                    const mg1 = abi.Hix2Ds41TrellisMoeGemmArgs{
+                    const mg13 = abi.Hix2Ds41TrellisMoeGemmArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
                         .descs_va = tb.w1_descs_va,
-                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
-                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .lut_e2m1_va = tb.w3_descs_va,
+                        .lut_e4m3_va = rk.up_buf_va,
                         .sorted_ids_va = rk.moe_sorted_ids_va,
                         .cta_info_va = rk.moe_cta_info_va,
                         .num_ctas_va = rk.moe_n_cta_va,
@@ -4005,12 +4042,8 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .use_slc = slc1,
                     };
-                    // N-tile in grid.x keeps concurrent CTAs on the same expert's x_i8 tokens in L2/MALL.
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (inter_loc + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg1);
-                    var mg3 = mg1;
-                    mg3.descs_va = tb.w3_descs_va;
-                    mg3.out_va = rk.up_buf_va;
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (inter_loc + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg3);
+                    // Fused dual-grid w1|w3: N-tile in grid.x keeps both w1 and w3 for an expert hot in L2/MALL.
+                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ 2 * ((inter_loc + 63) / 64), max_ctas, 1 }, .{ 256, 1, 1 }, mg13);
 
                     try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
                         .gate_va = rk.gate_buf_va,
@@ -4031,8 +4064,8 @@ pub const Runner = struct {
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
                         .descs_va = tb.w2_descs_va,
-                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
-                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .lut_e2m1_va = 0,
+                        .lut_e4m3_va = 0,
                         .sorted_ids_va = rk.moe_sorted_ids_va,
                         .cta_info_va = rk.moe_cta_info_va,
                         .num_ctas_va = rk.moe_n_cta_va,
@@ -6807,7 +6840,8 @@ pub const Runner = struct {
                     try self.sub(rk, mtl.?.router_pf_nax.?, .{ (ne + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, rt_args);
                     try self.sub(rk, mtl.?.router_p2_raw.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
                 } else if (use_router_i8_now) {
-                    if (!ffn_fuse_router_i8) {
+                    const reuse_trellis_x_i8 = (rk.w.quant_mode == .trellismx);
+                    if (!ffn_fuse_router_i8 and !reuse_trellis_x_i8) {
                         try self.sub(rk, rk.k.router_quant_x_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
                             .x_va = rk.norm_out_va,
                             .w_va = 0,
@@ -6828,8 +6862,8 @@ pub const Runner = struct {
                         });
                     }
                     try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
-                        .x_i8_va = rk.router_x_i8_va,
-                        .x_sc_va = rk.router_x_sc_va,
+                        .x_i8_va = if (reuse_trellis_x_i8) rk.x_i8_va else rk.router_x_i8_va,
+                        .x_sc_va = if (reuse_trellis_x_i8) rk.x_sc_va else rk.router_x_sc_va,
                         .gate_i8_va = lay.gate_i8_va,
                         .gate_sc_va = lay.gate_sc_va,
                         .gate_bias_va = lay.gate_bias_va,
@@ -6906,7 +6940,11 @@ pub const Runner = struct {
                             .limit = mc.swiglu_limit,
                             .pad0 = 0,
                         });
-                        try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        if (sw2 == .i8_blk and sw2.i8_blk.orig_cols != 0) {
+                            try self.quantizeActPadded(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, 0, sw2.i8_blk.cols, rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        } else {
+                            try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        }
                         try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     } else if (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_clamped_swiglu_fwht_i8 != null and (sh_inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
@@ -6978,7 +7016,11 @@ pub const Runner = struct {
                             .limit = mc.swiglu_limit,
                             .pad0 = 0,
                         });
-                        try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        if (sw2 == .i8_blk and sw2.i8_blk.orig_cols != 0) {
+                            try self.quantizeActPadded(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, 0, sw2.i8_blk.cols, rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        } else {
+                            try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        }
                         try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     }
                 }

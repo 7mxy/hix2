@@ -11,6 +11,7 @@ const prof_mod = @import("../sched/prof.zig");
 const live_autotune = @import("../gpu/live_autotune.zig");
 const ppl = @import("../model/lfm3/ppl.zig");
 const cli_quality = @import("quality.zig");
+const cli_init_config = @import("init_config.zig");
 
 pub const Command = enum {
     help,
@@ -19,6 +20,7 @@ pub const Command = enum {
     @"test",
     bench,
     quality,
+    @"init-config",
 };
 
 pub const DecodeQosMode = enum {
@@ -78,6 +80,14 @@ pub const CliConfig = struct {
     quality_gate_tier: ppl.GateTier = .production,
     quality_bootstrap: usize = 1000,
     quality_min_tokens: usize = 50000,
+
+    // init-config
+    init_config_target: ?cli_init_config.Target = null,
+    init_config_url: []const u8 = cli_init_config.DEFAULT_URL,
+    init_config_model: []const u8 = cli_init_config.DEFAULT_MODEL,
+    init_config_spotlight_url: ?[]const u8 = null,
+    init_config_write: bool = false,
+    init_config_force: bool = false,
 
     // Serve & memory budget
     serve_host: []const u8 = "0.0.0.0",
@@ -335,8 +345,9 @@ fn isKnownOption(s: []const u8) bool {
         "--activation",        "--gate-tier",                 "--bootstrap",
         "--min-tokens",        "--steer-file",                "--steer-alpha",
         "--steer-layers",      "--steer-allow-hook-mismatch", "--host-embed",
-        "--no-host-embed",     "--moe-topk",                  "--moe-token-alpha",
-        "--moe-adaptive-skip",
+        "--host-embed",        "--no-host-embed",             "--moe-topk",
+        "--moe-token-alpha",   "--moe-adaptive-skip",         "--url",
+        "--spotlight-url",     "--write",                     "--force",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -552,6 +563,7 @@ fn parseCommandToken(s: []const u8) ?Command {
     if (std.mem.eql(u8, s, "test")) return .@"test";
     if (std.mem.eql(u8, s, "bench")) return .bench;
     if (std.mem.eql(u8, s, "quality")) return .quality;
+    if (std.mem.eql(u8, s, "init-config")) return .@"init-config";
     return null;
 }
 
@@ -900,7 +912,7 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
     }
 
     c.command = parseCommandToken(first) orelse {
-        try out.print("Unknown command: '{s}' (expected serve, pack, test, bench, or quality; use --help)\n", .{first});
+        try out.print("Unknown command: '{s}' (expected serve, pack, test, bench, quality, or init-config; use --help)\n", .{first});
         return error.InvalidArgs;
     };
 
@@ -1014,11 +1026,52 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 try out.print("Unexpected positional argument for quality: {s}\n", .{arg});
                 return error.InvalidArgs;
             },
+            .@"init-config" => {
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--url")) {
+                    c.init_config_url = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--model")) {
+                    c.init_config_model = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--spotlight-url")) {
+                    c.init_config_spotlight_url = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--write")) {
+                    if (sp.eq_val != null) return error.InvalidArgs;
+                    c.init_config_write = true;
+                } else if (std.mem.eql(u8, sp.flag, "--force")) {
+                    if (sp.eq_val != null) return error.InvalidArgs;
+                    c.init_config_force = true;
+                } else if (std.mem.startsWith(u8, arg, "-")) {
+                    try out.print("Unknown init-config option: {s} (use hix2 init-config --help)\n", .{arg});
+                    return error.InvalidArgs;
+                } else if (c.init_config_target == null) {
+                    c.init_config_target = cli_init_config.Target.parse(arg) orelse {
+                        try out.print("Error: unknown init-config target '{s}' (expected omp or freehand)\n", .{arg});
+                        return error.InvalidArgs;
+                    };
+                } else {
+                    try out.print("Unexpected init-config argument: {s}\n", .{arg});
+                    return error.InvalidArgs;
+                }
+            },
         }
     }
 
     switch (c.command) {
         .help, .serve => {},
+        .@"init-config" => {
+            const tgt = c.init_config_target orelse {
+                try out.print("Error: 'hix2 init-config' requires <omp|freehand> (use hix2 init-config --help)\n", .{});
+                return error.InvalidArgs;
+            };
+            try cli_init_config.validateOptions(.{
+                .target = tgt,
+                .url = c.init_config_url,
+                .model = c.init_config_model,
+                .spotlight_url = c.init_config_spotlight_url,
+                .write = c.init_config_write,
+                .force = c.init_config_force,
+            }, out);
+        },
         .pack => {
             if (c.pack_model_dir == null) {
                 try out.print("Error: 'hix2 pack' requires <model-dir> (use hix2 pack --help)\n", .{});
@@ -1075,6 +1128,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  hix2 bench <suite...> [options]      Run throughput & latency benchmarks
             \\  hix2 quality --base B --quant Q --tokenizer T --text C --gpus N
             \\                                       Run LFM3 PPL/KL/top-1 quality gate
+            \\  hix2 init-config <omp|freehand>      Generate local OMP or FreeHand client config
             \\
             \\Run 'hix2 <command> --help' for command-specific options.
             \\Environment variables: HIX2_MODEL, HIX2_HOST, HIX2_PORT, HIX2_GPUS, HIX2_HSACO_DIR, HF_HUB_OFFLINE, HF_HOME, HF_TOKEN, HF_ENDPOINT.
@@ -1229,6 +1283,21 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  2.75 a16 production 1.10/0.12/0.85 | near 1.06/0.06/0.90
             \\  3.0 a8   production 1.08/0.10/0.88 | near 1.05/0.05/0.92
             \\  2.75 a8  production 1.15/0.18/0.80 | near 1.10/0.10/0.86
+            \\
+        , .{}),
+        .@"init-config" => try out.print(
+            \\Usage: hix2 init-config <omp|freehand> [options]
+            \\
+            \\Arguments:
+            \\  omp | freehand                    Client configuration target
+            \\
+            \\Options:
+            \\  --url <url>                       Server base URL (default: http://127.0.0.1:8000)
+            \\  --model <id>                      Model ID exposed by /v1/models (default: qwen4-35b-a3b)
+            \\  --spotlight-url <url>             Optional Spotlight server URL (omp only; writes spotlight.url + spotlight.model)
+            \\  --write                           Atomically write config file(s) under $HOME (refuses to overwrite without --force)
+            \\  --force                           Overwrite existing config file(s) when used with --write
+            \\  -h, --help                        Show this help message
             \\
         , .{}),
     }
@@ -2288,3 +2357,78 @@ pub const SliceArgIter = struct {
         return v;
     }
 };
+
+test "applyArgs parses init-config subcommand, defaults, flags, and error cases" {
+    var discard_buf: [1024]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "init-config", "omp" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.@"init-config", c.command);
+        try std.testing.expectEqual(@as(?cli_init_config.Target, .omp), c.init_config_target);
+        try std.testing.expectEqualStrings(cli_init_config.DEFAULT_URL, c.init_config_url);
+        try std.testing.expectEqualStrings(cli_init_config.DEFAULT_MODEL, c.init_config_model);
+        try std.testing.expect(c.init_config_spotlight_url == null);
+        try std.testing.expect(!c.init_config_write);
+        try std.testing.expect(!c.init_config_force);
+        try std.testing.expect(!c.hasGpuAction());
+        try std.testing.expect(!c.shouldResolveModel());
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "init-config",
+            "omp",
+            "--url",
+            "http://127.0.0.1:9000",
+            "--model=Mistral-5",
+            "--spotlight-url",
+            "http://127.0.0.1:8001",
+            "--write",
+            "--force",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqualStrings("http://127.0.0.1:9000", c.init_config_url);
+        try std.testing.expectEqualStrings("Mistral-5", c.init_config_model);
+        try std.testing.expectEqualStrings("http://127.0.0.1:8001", c.init_config_spotlight_url.?);
+        try std.testing.expect(c.init_config_write);
+        try std.testing.expect(c.init_config_force);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "init-config", "freehand", "--url", "http://127.0.0.1:8000", "--model", "qwen4-35b-a3b" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(@as(?cli_init_config.Target, .freehand), c.init_config_target);
+    }
+    // Missing target, unknown target, --spotlight-url with freehand, --force without --write, non-loopback http for freehand
+    const bad_cases = [_][]const []const u8{
+        &.{"init-config"},
+        &.{ "init-config", "cursor" },
+        &.{ "init-config", "freehand", "--spotlight-url", "http://127.0.0.1:8001" },
+        &.{ "init-config", "omp", "--force" },
+        &.{ "init-config", "freehand", "--url", "http://192.168.1.84:8000" },
+        &.{ "init-config", "omp", "--write=1" },
+        &.{ "init-config", "omp", "freehand" },
+    };
+    for (bad_cases) |argv| {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = argv };
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+    // Help output lists key options
+    {
+        var hbuf: [2048]u8 = undefined;
+        var hw = std.Io.Writer.fixed(&hbuf);
+        try printUsage(.@"init-config", &hw);
+        const text = hbuf[0..hw.end];
+        for ([_][]const u8{ "omp", "freehand", "--url", "--model", "--spotlight-url", "--write", "--force" }) |tok| {
+            try std.testing.expect(std.mem.indexOf(u8, text, tok) != null);
+        }
+    }
+}

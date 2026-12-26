@@ -2855,7 +2855,7 @@ pub const KfdAql = struct {
         const len = if (src) |s| s.len else dst.?.len;
         if (len == 0) return;
         if (d.blit_poisoned) return error.Timeout;
-        var use_sdma = self.sdma_enabled and (src != null or len > D2H_BLIT_THRESHOLD) and (self.ensureSdmaQueue(buf.dev_idx, .bulk) != null);
+        var use_sdma = shouldUseSdmaForStageTransfer(self.sdma_enabled, d.topo.gfx_target, src != null, len) and (self.ensureSdmaQueue(buf.dev_idx, .bulk) != null);
         if (use_sdma) {
             try self.ensureTransferStageReady(buf.dev_idx);
         } else {
@@ -3597,6 +3597,23 @@ pub const KfdAql = struct {
 };
 
 pub const D2H_BLIT_THRESHOLD: usize = 4096;
+pub const RDNA1_SDMA_MIN_BYTES: usize = sdma.RDNA1_SDMA_MIN_BYTES;
+
+pub fn shouldUseSdmaForStageTransfer(sdma_enabled: bool, gfx_target: u32, is_h2d: bool, len: usize) bool {
+    return sdma.shouldUseSdmaForStageTransfer(sdma_enabled, gfx_target, is_h2d, len, D2H_BLIT_THRESHOLD);
+}
+
+test "shouldUseSdmaForStageTransfer gates RDNA1 staged H2D/D2H at 4 MiB" {
+    try std.testing.expect(!shouldUseSdmaForStageTransfer(true, 100101, true, RDNA1_SDMA_MIN_BYTES - 1));
+    try std.testing.expect(!shouldUseSdmaForStageTransfer(true, 100101, false, RDNA1_SDMA_MIN_BYTES - 1));
+    try std.testing.expect(shouldUseSdmaForStageTransfer(true, 100101, true, RDNA1_SDMA_MIN_BYTES));
+    try std.testing.expect(shouldUseSdmaForStageTransfer(true, 100101, false, RDNA1_SDMA_MIN_BYTES));
+    try std.testing.expect(shouldUseSdmaForStageTransfer(true, 100300, true, 64));
+    try std.testing.expect(!shouldUseSdmaForStageTransfer(true, 100300, false, D2H_BLIT_THRESHOLD));
+    try std.testing.expect(shouldUseSdmaForStageTransfer(true, 100300, false, D2H_BLIT_THRESHOLD + 1));
+    try std.testing.expect(shouldUseSdmaForStageTransfer(true, 110000, true, 64));
+    try std.testing.expect(shouldUseSdmaForStageTransfer(true, 110000, false, D2H_BLIT_THRESHOLD + 1));
+}
 
 /// Routes large reads from WC/VRAM-mapped buffers (> D2H_BLIT_THRESHOLD bytes) through
 /// the GPU blit DMA engine so ReBAR host reads do not stall on uncached PCIe loads.

@@ -1322,3 +1322,68 @@ test "submitPair kicks SDMA1 immediately even when SDMA0 ring is completely full
     try std.testing.expect(h2d_db > 0);
     try std.testing.expectEqual(@as(i64, 1), h2d_s1);
 }
+
+/// Minimum transfer size (4 MiB) for routing staged H2D/D2H transfers onto SDMA
+/// on RDNA1 (`gfx101x`); smaller decode transfers use the compute blit kernel.
+pub const RDNA1_SDMA_MIN_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn isRdna1GfxTarget(gfx_target: u32) bool {
+    return gfx_target >= 100100 and gfx_target < 100300;
+}
+
+/// Selects SDMA vs compute blit for staged H2D/D2H transfers.
+/// - On RDNA1 (`gfx101x`), transfers `< 4 MiB` (both H2D and D2H) use compute blit
+///   while `>= 4 MiB` bulk transfers stay on SDMA.
+/// - On RDNA2 (`gfx1030`) / RDNA3 (`gfx1100`), H2D uses SDMA and D2H uses SDMA
+///   when `len > d2h_blit_threshold`.
+pub fn shouldUseSdmaForStageTransfer(
+    sdma_enabled: bool,
+    gfx_target: u32,
+    is_h2d: bool,
+    len: usize,
+    d2h_blit_threshold: usize,
+) bool {
+    if (!sdma_enabled or len == 0) return false;
+    if (isRdna1GfxTarget(gfx_target)) return len >= RDNA1_SDMA_MIN_BYTES;
+    return is_h2d or len > d2h_blit_threshold;
+}
+
+test "shouldUseSdmaForStageTransfer splits RDNA1 at 4 MiB while preserving RDNA2/RDNA3 policy" {
+    const d2h_thresh: usize = 4096;
+    const min_rdna1: usize = RDNA1_SDMA_MIN_BYTES;
+
+    // Disabled or zero-length transfers never pick SDMA on any arch.
+    for ([_]u32{ 100100, 100101, 100102, 100300, 110000 }) |gfx| {
+        try std.testing.expect(!shouldUseSdmaForStageTransfer(false, gfx, true, min_rdna1, d2h_thresh));
+        try std.testing.expect(!shouldUseSdmaForStageTransfer(false, gfx, false, min_rdna1, d2h_thresh));
+        try std.testing.expect(!shouldUseSdmaForStageTransfer(true, gfx, true, 0, d2h_thresh));
+        try std.testing.expect(!shouldUseSdmaForStageTransfer(true, gfx, false, 0, d2h_thresh));
+    }
+
+    // RDNA1 (gfx1010/1011/1012): < 4 MiB H2D and D2H route to compute blit; >= 4 MiB stay on SDMA.
+    for ([_]u32{ 100100, 100101, 100102 }) |gfx| {
+        try std.testing.expect(isRdna1GfxTarget(gfx));
+        for ([_]bool{ true, false }) |is_h2d| {
+            try std.testing.expect(!shouldUseSdmaForStageTransfer(true, gfx, is_h2d, 1, d2h_thresh));
+            try std.testing.expect(!shouldUseSdmaForStageTransfer(true, gfx, is_h2d, d2h_thresh, d2h_thresh));
+            try std.testing.expect(!shouldUseSdmaForStageTransfer(true, gfx, is_h2d, d2h_thresh + 1, d2h_thresh));
+            try std.testing.expect(!shouldUseSdmaForStageTransfer(true, gfx, is_h2d, min_rdna1 - 1, d2h_thresh));
+            try std.testing.expect(shouldUseSdmaForStageTransfer(true, gfx, is_h2d, min_rdna1, d2h_thresh));
+            try std.testing.expect(shouldUseSdmaForStageTransfer(true, gfx, is_h2d, 16 * 1024 * 1024, d2h_thresh));
+        }
+    }
+
+    // RDNA2 (gfx1030) and RDNA3 (gfx1100): existing policy intact.
+    for ([_]u32{ 100300, 110000 }) |gfx| {
+        try std.testing.expect(!isRdna1GfxTarget(gfx));
+        try std.testing.expect(shouldUseSdmaForStageTransfer(true, gfx, true, 1, d2h_thresh));
+        try std.testing.expect(shouldUseSdmaForStageTransfer(true, gfx, true, d2h_thresh, d2h_thresh));
+        try std.testing.expect(shouldUseSdmaForStageTransfer(true, gfx, true, min_rdna1 - 1, d2h_thresh));
+        try std.testing.expect(shouldUseSdmaForStageTransfer(true, gfx, true, min_rdna1, d2h_thresh));
+        try std.testing.expect(!shouldUseSdmaForStageTransfer(true, gfx, false, 1, d2h_thresh));
+        try std.testing.expect(!shouldUseSdmaForStageTransfer(true, gfx, false, d2h_thresh, d2h_thresh));
+        try std.testing.expect(shouldUseSdmaForStageTransfer(true, gfx, false, d2h_thresh + 1, d2h_thresh));
+        try std.testing.expect(shouldUseSdmaForStageTransfer(true, gfx, false, min_rdna1 - 1, d2h_thresh));
+        try std.testing.expect(shouldUseSdmaForStageTransfer(true, gfx, false, min_rdna1, d2h_thresh));
+    }
+}

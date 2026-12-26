@@ -97,6 +97,7 @@ const cli_suites = @import("cli/suites.zig");
 const cli_serve = @import("cli/serve.zig");
 const cli_graphs_bench = @import("cli/graphs_bench.zig");
 const cli_quality = @import("cli/quality.zig");
+const cli_init_config = @import("cli/init_config.zig");
 
 fn allowDeepSeek41OnBackend(cli: cli_args.CliConfig) bool {
     return cli.backend_kind == .metal or
@@ -295,6 +296,18 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cli.show_help) {
         try cli_args.printUsage(cli.command, out);
+        return;
+    }
+
+    if (cli.command == .@"init-config") {
+        try cli_init_config.run(allocator, io, em.get("HOME"), .{
+            .target = cli.init_config_target.?,
+            .url = cli.init_config_url,
+            .model = cli.init_config_model,
+            .spotlight_url = cli.init_config_spotlight_url,
+            .write = cli.init_config_write,
+            .force = cli.init_config_force,
+        }, out);
         return;
     }
 
@@ -1398,6 +1411,7 @@ test {
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;
+    _ = cli_init_config;
 }
 
 test "allowDeepSeek41OnBackend permits Metal and RDNA serve/bench while rejecting CPU" {

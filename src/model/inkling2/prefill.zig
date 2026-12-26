@@ -60,6 +60,21 @@ const SoftcapArgmaxValArgs = abi.Hix2SoftcapArgmaxValArgs;
 pub const SamplingParams = util.sampling.SamplingParams;
 pub const randU01FromSeed = util.sampling.randU01FromSeed;
 
+pub const SpotlightVisitArgs = struct {
+    rank: usize,
+    visit_idx: usize,
+    seq_idx: usize,
+    q_raw_va: u64,
+    sinks_va: u64,
+    q_m: u32,
+    q_pos_start: u32,
+};
+
+pub const SpotlightHook = struct {
+    ctx: *anyopaque,
+    onVisit: *const fn (ctx: *anyopaque, q: hal.QueueHandle, args: SpotlightVisitArgs) anyerror!void,
+};
+
 pub const Phase3Kernels = struct {
     dense_gemm_128x128: hal.KernelDesc,
     dense_gemm_64x128: hal.KernelDesc,
@@ -280,6 +295,7 @@ pub const PrefillWorkspace = struct {
     max_tiles_dec_w13: u32,
     max_tiles_dec_w2: u32,
     prof: ?*prof_mod.ProfSession = null,
+    spotlight: ?SpotlightHook = null,
 
     pub fn init(device: hal.DeviceHAL, kind: hal.MemKind, max_chunk: usize, m: *const decode.MegaModel) !PrefillWorkspace {
         const H = cfg.hidden_size;
@@ -744,6 +760,7 @@ fn submitVisitPreD1(
     q: hal.QueueHandle,
     k: Phase3Kernels,
     kv_mode: PagerMod.KvCacheMode,
+    rank: usize,
     seq_idx: usize,
     v: usize,
     pos_u32: u32,
@@ -802,6 +819,18 @@ fn submitVisitPreD1(
         .pad = 0,
     };
     try m.device.submitKernelEx(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null, q_pipe);
+
+    if (ws.spotlight) |hook| {
+        try hook.onVisit(hook.ctx, q, .{
+            .rank = rank,
+            .visit_idx = v,
+            .seq_idx = seq_idx,
+            .q_raw_va = ws.q_raw_s.va,
+            .sinks_va = ws.sinks_s.va,
+            .q_m = cur_m_u32,
+            .q_pos_start = pos_u32,
+        });
+    }
 
     // Stage C2+C3: Tiled FlashAttention (Infinity Cache L3 Split-KV for long full-attention contexts)
     const q_tiles: u32 = (cur_m_u32 + 15) / 16;
@@ -1718,7 +1747,7 @@ fn runPrefillChunkMulti(
         const sig_on_commit = wait_this_visit and !want_phases;
 
         for (0..w) |r| {
-            try submitVisitPreD1(models[r], workspaces[r], queues[r], kernels[r], kv_mode, seq_idx, v, pos_u32, cur_m, capture_last, (r == 0) and want_last_taps, (r == 0) and verify_all_taps, &lst[r]);
+            try submitVisitPreD1(models[r], workspaces[r], queues[r], kernels[r], kv_mode, r, seq_idx, v, pos_u32, cur_m, capture_last, (r == 0) and want_last_taps, (r == 0) and verify_all_taps, &lst[r]);
         }
         if (w > 1) {
             try tp_group.?.allReduceF16Async(o_out_vas[0..w], o_out_vas[0..w], cur_m * H, queues[0..w]);

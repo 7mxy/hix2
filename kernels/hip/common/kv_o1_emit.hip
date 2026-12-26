@@ -20,3 +20,23 @@ extern "C" __global__ __launch_bounds__(hix2_kir::kKvO1FwThreads)
 void hix2_kvo1_fw_query_fuse_f16(Hix2KvO1FwQueryFuseArgs args) {
     hix2_kir::kvo1_fw_query_fuse_body(args);
 }
+
+extern "C" __global__ __launch_bounds__(hix2_kir::kKvO1LmUpdateThreads)
+void hix2_kvo1_landmark_update_kv_block(Hix2KvO1LandmarkUpdateArgs args) {
+    hix2_kir::kvo1_landmark_update_kv_block_body(args);
+}
+
+extern "C" __global__ __launch_bounds__(hix2_kir::kKvO1LmScoreThreads)
+void hix2_kvo1_landmark_score_i8(Hix2KvO1LandmarkScoreArgs args) {
+    hix2_kir::kvo1_landmark_score_i8_body(args);
+}
+
+extern "C" __global__ __launch_bounds__(hix2_kir::kKvO1LmTopkThreads)
+void hix2_kvo1_landmark_topk_select(Hix2KvO1LandmarkTopkArgs args) {
+    hix2_kir::kvo1_landmark_topk_select_body(args);
+}
+
+extern "C" __global__ __launch_bounds__(hix2_kir::kKvO1LmMergeThreads)
+void hix2_kvo1_landmark_merge_attn_f16(Hix2KvO1LandmarkMergeArgs args) {
+    hix2_kir::kvo1_landmark_merge_attn_f16_body(args);
+}

@@ -2675,6 +2675,10 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_kvo1_fw_delta_update_f16", .max_vgprs = "80", .max_sgprs = "88", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
         .{ .name = "hix2_kvo1_fw_delta_update_kv_block", .max_vgprs = "96", .max_sgprs = "96", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
         .{ .name = "hix2_kvo1_fw_query_fuse_f16", .max_vgprs = "80", .max_sgprs = "88", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_kvo1_landmark_update_kv_block", .max_vgprs = "64", .max_sgprs = "88", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_kvo1_landmark_score_i8", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_kvo1_landmark_topk_select", .max_vgprs = "64", .max_sgprs = "64", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_kvo1_landmark_merge_attn_f16", .max_vgprs = "64", .max_sgprs = "64", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
     });
 
     // Bootstrap small-BAR GPU blit copy module (embedded in hix2 binary)

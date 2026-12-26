@@ -10,13 +10,27 @@
 const std = @import("std");
 const kv_pager = @import("kv_pager.zig");
 const hal = @import("../hal/hal.zig");
+pub const vram_arbiter = @import("vram_arbiter.zig");
+
+test {
+    _ = vram_arbiter;
+}
 
 pub const VERSION: u32 = 1;
 pub const BLOOM_BYTES: usize = 128;
 pub const BLOOM_BITS: usize = BLOOM_BYTES * 8;
 pub const MAX_HEAD_DIM: usize = 256;
+pub const MAX_TOPK: usize = 64;
+pub const TOPK_INVALID_IDX: u32 = 0xFFFF_FFFF;
 pub const SNAPSHOT_MAGIC: u64 = 0x314F_564B_5849_4831; // "1HIXKVO1" LE
 pub const KV_BLOCK_SIZE: usize = kv_pager.BLOCK_SIZE;
+
+pub const LM_MODE_FULL_INT8: u32 = 0;
+pub const LM_MODE_SKETCH_CALIB: u32 = 1;
+
+pub const LM_FLAG_QUEST_RANGE: u32 = 1 << 0;
+pub const LM_FLAG_CALIB_PROJ: u32 = 1 << 1;
+pub const LM_FLAG_HEAD_SUM: u32 = 1 << 2;
 
 pub const SAL_FLAG_EXT_BOOST: u32 = 1 << 0;
 pub const SAL_FLAG_READ_ONLY_EMA: u32 = 1 << 1;
@@ -107,11 +121,77 @@ pub const FwDeltaKvBlockArgs = extern struct {
     flags: u32 = 0,
 };
 
+/// Matches `struct Hix2KvO1LandmarkUpdateArgs` in `abi/common/hix2_kv_o1_abi.h` (96 bytes).
+pub const LandmarkUpdateArgs = extern struct {
+    k_pool_va: u64 = 0,
+    proj_va: u64 = 0,
+    lm_data_va: u64 = 0,
+    lm_scale_va: u64 = 0,
+    lm_range_data_va: u64 = 0,
+    lm_range_scale_va: u64 = 0,
+    block_idx: u32 = 0,
+    lm_slot_idx: u32 = 0,
+    n_tokens: u32 = 0,
+    block_size: u32 = KV_BLOCK_SIZE,
+    n_kv_heads: u32 = 0,
+    d_k: u32 = 0,
+    d_lm: u32 = 0,
+    d_v: u32 = 0,
+    kv_mode: u32 = KV_MODE_INT8_PER32,
+    lm_mode: u32 = LM_MODE_FULL_INT8,
+    flags: u32 = 0,
+    eps: f32 = 1e-6,
+};
+
+/// Matches `struct Hix2KvO1LandmarkScoreArgs` in `abi/common/hix2_kv_o1_abi.h` (72 bytes).
+pub const LandmarkScoreArgs = extern struct {
+    q_i8_va: u64 = 0,
+    q_scale_va: u64 = 0,
+    lm_data_va: u64 = 0,
+    lm_scale_va: u64 = 0,
+    lm_range_data_va: u64 = 0,
+    lm_range_scale_va: u64 = 0,
+    out_scores_va: u64 = 0,
+    n_blocks: u32 = 0,
+    n_kv_heads: u32 = 0,
+    d_lm: u32 = 0,
+    flags: u32 = 0,
+};
+
+/// Matches `struct Hix2KvO1LandmarkTopkArgs` in `abi/common/hix2_kv_o1_abi.h` (40 bytes).
+pub const LandmarkTopkArgs = extern struct {
+    scores_va: u64 = 0,
+    out_indices_va: u64 = 0,
+    out_scores_va: u64 = 0,
+    n_blocks: u32 = 0,
+    k_select: u32 = 0,
+    flags: u32 = 0,
+    min_score: f32 = -std.math.inf(f32),
+};
+
+/// Matches `struct Hix2KvO1LandmarkMergeArgs` in `abi/common/hix2_kv_o1_abi.h` (64 bytes).
+pub const LandmarkMergeArgs = extern struct {
+    o0_va: u64 = 0,
+    lse0_va: u64 = 0,
+    o1_va: u64 = 0,
+    lse1_va: u64 = 0,
+    out_o_va: u64 = 0,
+    out_lse_va: u64 = 0,
+    n_q_heads: u32 = 0,
+    d_v: u32 = 0,
+    eps: f32 = 1e-6,
+    flags: u32 = 0,
+};
+
 comptime {
     if (@sizeOf(SalienceArgs) != 104) @compileError("SalienceArgs must be 104 bytes");
     if (@sizeOf(FwDeltaArgs) != 80) @compileError("FwDeltaArgs must be 80 bytes");
     if (@sizeOf(FwQueryFuseArgs) != 80) @compileError("FwQueryFuseArgs must be 80 bytes");
     if (@sizeOf(FwDeltaKvBlockArgs) != 88) @compileError("FwDeltaKvBlockArgs must be 88 bytes");
+    if (@sizeOf(LandmarkUpdateArgs) != 96) @compileError("LandmarkUpdateArgs must be 96 bytes");
+    if (@sizeOf(LandmarkScoreArgs) != 72) @compileError("LandmarkScoreArgs must be 72 bytes");
+    if (@sizeOf(LandmarkTopkArgs) != 40) @compileError("LandmarkTopkArgs must be 40 bytes");
+    if (@sizeOf(LandmarkMergeArgs) != 64) @compileError("LandmarkMergeArgs must be 64 bytes");
 }
 
 pub const EscalationDecision = enum(u8) {
@@ -5496,4 +5576,656 @@ test "KirKvO1 planar symmetric INT8 and separate v_pool_va match Mistral-5 DSA l
     try std.testing.expectEqualSlices(f32, s_sep, s_int);
     try std.testing.expectEqualSlices(f32, z_sep, z_int);
     try std.testing.expectEqualSlices(f32, er_sep, er_int);
+}
+
+// ===========================================================================
+// Tier-1 Query-Conditioned Landmark Recall (matches hix2_kvo1_landmark_* kernels)
+// ===========================================================================
+
+pub const Tier1LandmarkMode = enum(u32) {
+    full_int8 = LM_MODE_FULL_INT8,
+    sketch_calib = LM_MODE_SKETCH_CALIB,
+};
+
+fn quantizeSymI8Scalar(v: f32, inv_sc: f32) i8 {
+    if (!std.math.isFinite(v) or !std.math.isFinite(inv_sc)) return 0;
+    const q = @round(v * inv_sc);
+    if (!std.math.isFinite(q)) return 0;
+    const clamped = std.math.clamp(q, -127.0, 127.0);
+    return @intFromFloat(clamped);
+}
+
+fn quantizeNonNegI8Scalar(v: f32, inv_sc: f32) i8 {
+    if (!std.math.isFinite(v) or !std.math.isFinite(inv_sc)) return 0;
+    const q = @round(v * inv_sc);
+    if (!std.math.isFinite(q)) return 0;
+    const clamped = std.math.clamp(q, 0.0, 127.0);
+    return @intFromFloat(clamped);
+}
+
+fn computeSymScaleF16Bits(amax: f32, eps: f32) u16 {
+    const min_pos_f16: f32 = 5.9604644775390625e-8; // 2^-24 (0x0001)
+    const max_pos_f16: f32 = 65504.0; // 0x7BFF
+    if (std.math.isNan(amax) or !(amax > 0.0)) return 0;
+    if (!std.math.isFinite(amax)) return @bitCast(@as(f16, max_pos_f16));
+    const floor_sc = @max(eps * (1.0 / 127.0), min_pos_f16);
+    const sc = @min(@max(amax / 127.0, floor_sc), max_pos_f16);
+    return @bitCast(@as(f16, @floatCast(sc)));
+}
+
+fn absI8Sat(v: i8) i32 {
+    return if (v == -128) 127 else if (v < 0) -@as(i32, v) else @as(i32, v);
+}
+
+/// GPU-resident layout mirror and CPU reference implementation for `KirKvO1`
+/// Tier-1 Landmark Recall (`LM_MODE_FULL_INT8` and `LM_MODE_SKETCH_CALIB`).
+pub const Tier1LandmarkTable = struct {
+    allocator: std.mem.Allocator,
+    mode: Tier1LandmarkMode,
+    n_blocks_cap: usize,
+    n_kv_heads: usize,
+    d_k: usize,
+    d_lm: usize,
+    use_quest_range: bool,
+    eps: f32,
+    /// `[n_blocks_cap, n_kv_heads, d_lm]` symmetric INT8 mean-key landmarks.
+    lm_data: []i8,
+    /// `[n_blocks_cap, n_kv_heads]` f16 scale bits (stored as u16).
+    lm_scale: []u16,
+    /// Optional Quest half-range `(max - min) / 2` in symmetric INT8.
+    lm_range_data: ?[]i8,
+    /// Optional Quest half-range f16 scale bits.
+    lm_range_scale: ?[]u16,
+    /// Optional calibrated `[d_k, d_lm]` row-major f32 projection matrix (`SKETCH_CALIB`).
+    proj: ?[]f32,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        mode: Tier1LandmarkMode,
+        n_blocks_cap: usize,
+        n_kv_heads: usize,
+        d_k: usize,
+        d_lm: usize,
+        use_quest_range: bool,
+    ) !Tier1LandmarkTable {
+        if (n_blocks_cap == 0 or n_kv_heads == 0) return error.InvalidConfig;
+        if (d_k == 0 or d_k > MAX_HEAD_DIM) return error.InvalidConfig;
+        if (d_lm < 4 or d_lm > MAX_HEAD_DIM or (d_lm & 3) != 0) return error.InvalidConfig;
+        if (mode == .full_int8 and d_lm != d_k) return error.InvalidConfig;
+
+        const data_len = try std.math.mul(usize, try std.math.mul(usize, n_blocks_cap, n_kv_heads), d_lm);
+        const scale_len = try std.math.mul(usize, n_blocks_cap, n_kv_heads);
+
+        const lm_data = try allocator.alloc(i8, data_len);
+        errdefer allocator.free(lm_data);
+        const lm_scale = try allocator.alloc(u16, scale_len);
+        errdefer allocator.free(lm_scale);
+        @memset(lm_data, 0);
+        @memset(lm_scale, 0);
+
+        var lm_range_data: ?[]i8 = null;
+        var lm_range_scale: ?[]u16 = null;
+        errdefer if (lm_range_data) |p| allocator.free(p);
+        errdefer if (lm_range_scale) |p| allocator.free(p);
+        if (use_quest_range) {
+            const rd = try allocator.alloc(i8, data_len);
+            errdefer allocator.free(rd);
+            const rs = try allocator.alloc(u16, scale_len);
+            @memset(rd, 0);
+            @memset(rs, 0);
+            lm_range_data = rd;
+            lm_range_scale = rs;
+        }
+
+        var proj: ?[]f32 = null;
+        errdefer if (proj) |p| allocator.free(p);
+        if (mode == .sketch_calib) {
+            const p = try allocator.alloc(f32, d_k * d_lm);
+            @memset(p, 0.0);
+            proj = p;
+        }
+
+        return .{
+            .allocator = allocator,
+            .mode = mode,
+            .n_blocks_cap = n_blocks_cap,
+            .n_kv_heads = n_kv_heads,
+            .d_k = d_k,
+            .d_lm = d_lm,
+            .use_quest_range = use_quest_range,
+            .eps = 1e-6,
+            .lm_data = lm_data,
+            .lm_scale = lm_scale,
+            .lm_range_data = lm_range_data,
+            .lm_range_scale = lm_range_scale,
+            .proj = proj,
+        };
+    }
+
+    pub fn deinit(self: *Tier1LandmarkTable) void {
+        if (self.proj) |p| self.allocator.free(p);
+        if (self.lm_range_scale) |p| self.allocator.free(p);
+        if (self.lm_range_data) |p| self.allocator.free(p);
+        self.allocator.free(self.lm_scale);
+        self.allocator.free(self.lm_data);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *Tier1LandmarkTable) void {
+        @memset(self.lm_data, 0);
+        @memset(self.lm_scale, 0);
+        if (self.lm_range_data) |p| @memset(p, 0);
+        if (self.lm_range_scale) |p| @memset(p, 0);
+    }
+
+    pub fn setProjection(self: *Tier1LandmarkTable, proj_row_major: []const f32) !void {
+        const dst = self.proj orelse return error.ProjectionNotEnabled;
+        if (proj_row_major.len != dst.len) return error.InvalidProjectionShape;
+        @memcpy(dst, proj_row_major);
+    }
+
+    pub fn bytesUsed(self: *const Tier1LandmarkTable) usize {
+        var total: usize = self.lm_data.len + self.lm_scale.len * @sizeOf(u16);
+        if (self.lm_range_data) |p| total += p.len;
+        if (self.lm_range_scale) |p| total += p.len * @sizeOf(u16);
+        if (self.proj) |p| total += p.len * @sizeOf(f32);
+        return total;
+    }
+
+    fn writeHeadStats(
+        self: *Tier1LandmarkTable,
+        slot_idx: usize,
+        head_idx: usize,
+        mean_k: []const f32,
+        half_range_k: ?[]const f32,
+    ) void {
+        const lm_head_idx = slot_idx * self.n_kv_heads + head_idx;
+        const out_mean = self.lm_data[lm_head_idx * self.d_lm ..][0..self.d_lm];
+        var pm: [MAX_HEAD_DIM]f32 = undefined;
+        var pr: [MAX_HEAD_DIM]f32 = undefined;
+
+        if (self.mode == .sketch_calib) {
+            const p = self.proj.?;
+            for (0..self.d_lm) |j| {
+                var am: f32 = 0.0;
+                var ar: f32 = 0.0;
+                for (0..self.d_k) |i| {
+                    const w = p[i * self.d_lm + j];
+                    am = @mulAdd(f32, mean_k[i], w, am);
+                    if (half_range_k) |hr| {
+                        ar = @mulAdd(f32, hr[i], @abs(w), ar);
+                    }
+                }
+                pm[j] = am;
+                pr[j] = ar;
+            }
+        } else {
+            @memcpy(pm[0..self.d_lm], mean_k[0..self.d_lm]);
+            if (half_range_k) |hr| {
+                @memcpy(pr[0..self.d_lm], hr[0..self.d_lm]);
+            }
+        }
+
+        var amax_m: f32 = 0.0;
+        for (0..self.d_lm) |j| amax_m = @max(amax_m, @abs(pm[j]));
+        const sc_m_bits = computeSymScaleF16Bits(amax_m, self.eps);
+        const sc_m: f32 = @floatCast(@as(f16, @bitCast(sc_m_bits)));
+        const inv_m: f32 = if (sc_m > 0.0) (1.0 / sc_m) else 0.0;
+        self.lm_scale[lm_head_idx] = sc_m_bits;
+        for (0..self.d_lm) |j| out_mean[j] = quantizeSymI8Scalar(pm[j], inv_m);
+
+        if (self.use_quest_range and half_range_k != null) {
+            const out_r = self.lm_range_data.?[lm_head_idx * self.d_lm ..][0..self.d_lm];
+            var amax_r: f32 = 0.0;
+            for (0..self.d_lm) |j| amax_r = @max(amax_r, @abs(pr[j]));
+            const sc_r_bits = computeSymScaleF16Bits(amax_r, self.eps);
+            const sc_r: f32 = @floatCast(@as(f16, @bitCast(sc_r_bits)));
+            const inv_r: f32 = if (sc_r > 0.0) (1.0 / sc_r) else 0.0;
+            self.lm_range_scale.?[lm_head_idx] = sc_r_bits;
+            for (0..self.d_lm) |j| out_r[j] = quantizeNonNegI8Scalar(pr[j], inv_r);
+        }
+    }
+
+    /// Updates landmark `slot_idx` from `[n_kv_heads, n_tokens, d_k]` f32 keys.
+    pub fn updateFromKeys(
+        self: *Tier1LandmarkTable,
+        slot_idx: usize,
+        keys_f32: []const f32,
+        n_tokens: usize,
+    ) !void {
+        if (slot_idx >= self.n_blocks_cap) return error.InvalidSlotIndex;
+        if (n_tokens == 0) return error.InvalidTokenCount;
+        if (keys_f32.len < self.n_kv_heads * n_tokens * self.d_k) return error.BufferTooSmall;
+        const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(n_tokens));
+        var mean_k: [MAX_HEAD_DIM]f32 = undefined;
+        var mn_k: [MAX_HEAD_DIM]f32 = undefined;
+        var mx_k: [MAX_HEAD_DIM]f32 = undefined;
+        var hr_k: [MAX_HEAD_DIM]f32 = undefined;
+
+        for (0..self.n_kv_heads) |h| {
+            @memset(mean_k[0..self.d_k], 0.0);
+            @memset(mn_k[0..self.d_k], std.math.floatMax(f32));
+            @memset(mx_k[0..self.d_k], -std.math.floatMax(f32));
+            for (0..n_tokens) |t| {
+                const row = keys_f32[(h * n_tokens + t) * self.d_k ..][0..self.d_k];
+                for (0..self.d_k) |i| {
+                    const v = row[i];
+                    mean_k[i] += v;
+                    if (self.use_quest_range) {
+                        mn_k[i] = @min(mn_k[i], v);
+                        mx_k[i] = @max(mx_k[i], v);
+                    }
+                }
+            }
+            for (0..self.d_k) |i| {
+                mean_k[i] *= inv_n;
+                if (self.use_quest_range) hr_k[i] = 0.5 * (mx_k[i] - mn_k[i]);
+            }
+            self.writeHeadStats(slot_idx, h, mean_k[0..self.d_k], if (self.use_quest_range) hr_k[0..self.d_k] else null);
+        }
+    }
+
+    /// Updates landmark `slot_idx` directly from a paged KV pool block (`FP16`, `INT8_PER32`, `INT8_PLANAR_SYM`).
+    /// Pass `d_v = 0` for separate K pools, or `d_v > 0` for interleaved `[K|V]` pools.
+    pub fn updateFromKvBlockBytes(
+        self: *Tier1LandmarkTable,
+        slot_idx: usize,
+        k_pool_bytes: []const u8,
+        block_idx: usize,
+        n_tokens: usize,
+        block_size: usize,
+        d_v: usize,
+        kv_mode: u32,
+    ) !void {
+        if (slot_idx >= self.n_blocks_cap) return error.InvalidSlotIndex;
+        if (n_tokens == 0 or block_size == 0 or n_tokens > block_size) return error.InvalidTokenCount;
+        if (kv_mode != KV_MODE_FP16 and kv_mode != KV_MODE_INT8_PER32 and kv_mode != KV_MODE_INT8_PLANAR_SYM) {
+            return error.InvalidKvMode;
+        }
+        if (kv_mode != KV_MODE_FP16 and ((self.d_k & 31) != 0 or (d_v & 31) != 0)) {
+            return error.UnalignedInt8HeadDim;
+        }
+        const is_planar = (kv_mode == KV_MODE_INT8_PLANAR_SYM);
+        const k_groups = self.d_k >> 5;
+        const v_groups = d_v >> 5;
+        const k_rec_bytes: usize = if (kv_mode == KV_MODE_FP16)
+            try std.math.mul(usize, self.d_k, 2)
+        else if (is_planar)
+            self.d_k
+        else
+            try std.math.add(usize, self.d_k, try std.math.mul(usize, k_groups, 4));
+        const v_rec_bytes: usize = if (kv_mode == KV_MODE_FP16)
+            try std.math.mul(usize, d_v, 2)
+        else if (is_planar)
+            d_v
+        else
+            try std.math.add(usize, d_v, try std.math.mul(usize, v_groups, 4));
+        const pool_recs = try std.math.mul(usize, self.n_kv_heads, block_size);
+        const k_data_bytes = try std.math.mul(usize, pool_recs, k_rec_bytes);
+        const k_pool_blk_bytes = if (is_planar)
+            try std.math.add(usize, k_data_bytes, try std.math.mul(usize, pool_recs, try std.math.mul(usize, k_groups, 2)))
+        else
+            k_data_bytes;
+        const v_pool_blk_bytes: usize = if (d_v > 0) blk_v: {
+            const v_data_bytes = try std.math.mul(usize, pool_recs, v_rec_bytes);
+            break :blk_v if (is_planar)
+                try std.math.add(usize, v_data_bytes, try std.math.mul(usize, pool_recs, try std.math.mul(usize, v_groups, 2)))
+            else
+                v_data_bytes;
+        } else 0;
+        const total_blk_bytes = try std.math.add(usize, k_pool_blk_bytes, v_pool_blk_bytes);
+        const k_blk_base = try std.math.mul(usize, block_idx, total_blk_bytes);
+        const k_blk_end = try std.math.add(usize, k_blk_base, k_pool_blk_bytes);
+        if (k_blk_end > k_pool_bytes.len) return error.BufferTooSmall;
+
+        const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(n_tokens));
+        var mean_k: [MAX_HEAD_DIM]f32 = undefined;
+        var mn_k: [MAX_HEAD_DIM]f32 = undefined;
+        var mx_k: [MAX_HEAD_DIM]f32 = undefined;
+        var hr_k: [MAX_HEAD_DIM]f32 = undefined;
+        var row_f32: [MAX_HEAD_DIM]f32 = undefined;
+
+        for (0..self.n_kv_heads) |h| {
+            @memset(mean_k[0..self.d_k], 0.0);
+            @memset(mn_k[0..self.d_k], std.math.floatMax(f32));
+            @memset(mx_k[0..self.d_k], -std.math.floatMax(f32));
+            for (0..n_tokens) |t| {
+                const rec_idx = h * block_size + t;
+                const rec = k_pool_bytes[k_blk_base + rec_idx * k_rec_bytes ..][0..k_rec_bytes];
+                if (kv_mode == KV_MODE_FP16) {
+                    for (0..self.d_k) |i| {
+                        const bits = std.mem.readInt(u16, rec[i * 2 ..][0..2], .little);
+                        row_f32[i] = @floatCast(@as(f16, @bitCast(bits)));
+                    }
+                } else if (is_planar) {
+                    const sc_off = k_blk_base + k_data_bytes + rec_idx * k_groups * 2;
+                    dequantizeInt8PlanarSymF16(rec, k_pool_bytes[sc_off..][0 .. k_groups * 2], row_f32[0..self.d_k]);
+                } else {
+                    dequantizeInt8Per32AffineF16(rec, row_f32[0..self.d_k]);
+                }
+                for (0..self.d_k) |i| {
+                    const v = row_f32[i];
+                    mean_k[i] += v;
+                    if (self.use_quest_range) {
+                        mn_k[i] = @min(mn_k[i], v);
+                        mx_k[i] = @max(mx_k[i], v);
+                    }
+                }
+            }
+            for (0..self.d_k) |i| {
+                mean_k[i] *= inv_n;
+                if (self.use_quest_range) hr_k[i] = 0.5 * (mx_k[i] - mn_k[i]);
+            }
+            self.writeHeadStats(slot_idx, h, mean_k[0..self.d_k], if (self.use_quest_range) hr_k[0..self.d_k] else null);
+        }
+    }
+
+    /// Quantizes `[n_kv_heads, d_k]` f32 query into `[n_kv_heads, d_lm]` symmetric INT8 + per-head f32 scale.
+    pub fn quantizeQuery(
+        self: *const Tier1LandmarkTable,
+        q_f32: []const f32,
+        q_i8_out: []i8,
+        q_scale_out: []f32,
+    ) !void {
+        if (q_f32.len < self.n_kv_heads * self.d_k) return error.BufferTooSmall;
+        if (q_i8_out.len < self.n_kv_heads * self.d_lm) return error.BufferTooSmall;
+        if (q_scale_out.len < self.n_kv_heads) return error.BufferTooSmall;
+        var pq: [MAX_HEAD_DIM]f32 = undefined;
+
+        for (0..self.n_kv_heads) |h| {
+            const qh = q_f32[h * self.d_k ..][0..self.d_k];
+            if (self.mode == .sketch_calib) {
+                const p = self.proj.?;
+                for (0..self.d_lm) |j| {
+                    var acc: f32 = 0.0;
+                    for (0..self.d_k) |i| {
+                        acc = @mulAdd(f32, qh[i], p[i * self.d_lm + j], acc);
+                    }
+                    pq[j] = acc;
+                }
+            } else {
+                @memcpy(pq[0..self.d_lm], qh[0..self.d_lm]);
+            }
+            var amax: f32 = 0.0;
+            for (0..self.d_lm) |j| amax = @max(amax, @abs(pq[j]));
+            const sc: f32 = if (amax > 0.0) @max(amax / 127.0, 1e-12) else 0.0;
+            const inv_sc: f32 = if (sc > 0.0) (1.0 / sc) else 0.0;
+            q_scale_out[h] = sc;
+            const dst = q_i8_out[h * self.d_lm ..][0..self.d_lm];
+            for (0..self.d_lm) |j| dst[j] = quantizeSymI8Scalar(pq[j], inv_sc);
+        }
+    }
+
+    /// CPU reference matching `hix2_kvo1_landmark_score_i8` bit-for-formula.
+    pub fn scoreAll(
+        self: *const Tier1LandmarkTable,
+        q_i8: []const i8,
+        q_scales: ?[]const f32,
+        n_blocks: usize,
+        use_head_sum: bool,
+        out_scores: []f32,
+    ) !void {
+        if (n_blocks > self.n_blocks_cap) return error.InvalidBlockCount;
+        if (q_i8.len < self.n_kv_heads * self.d_lm) return error.BufferTooSmall;
+        if (out_scores.len < n_blocks) return error.BufferTooSmall;
+
+        const use_quest = self.use_quest_range and self.lm_range_data != null and self.lm_range_scale != null;
+        for (0..n_blocks) |blk| {
+            var agg: f32 = if (use_head_sum) 0.0 else -std.math.floatMax(f32);
+            for (0..self.n_kv_heads) |h| {
+                const bh = blk * self.n_kv_heads + h;
+                const qh = q_i8[h * self.d_lm ..][0..self.d_lm];
+                const lh = self.lm_data[bh * self.d_lm ..][0..self.d_lm];
+                var dot_m: i32 = 0;
+                var dot_r: i32 = 0;
+                if (use_quest) {
+                    const rh = self.lm_range_data.?[bh * self.d_lm ..][0..self.d_lm];
+                    for (0..self.d_lm) |i| {
+                        dot_m += @as(i32, qh[i]) * @as(i32, lh[i]);
+                        dot_r += absI8Sat(qh[i]) * @as(i32, rh[i]);
+                    }
+                } else {
+                    for (0..self.d_lm) |i| {
+                        dot_m += @as(i32, qh[i]) * @as(i32, lh[i]);
+                    }
+                }
+                const q_sc: f32 = if (q_scales) |qs| qs[h] else 1.0;
+                const lm_sc: f32 = @floatCast(@as(f16, @bitCast(self.lm_scale[bh])));
+                var sc = q_sc * lm_sc * @as(f32, @floatFromInt(dot_m));
+                if (use_quest) {
+                    const r_sc: f32 = @floatCast(@as(f16, @bitCast(self.lm_range_scale.?[bh])));
+                    sc += q_sc * r_sc * @as(f32, @floatFromInt(dot_r));
+                }
+                agg = if (use_head_sum) (agg + sc) else @max(agg, sc);
+            }
+            out_scores[blk] = agg;
+        }
+    }
+
+    /// Deterministic top-K matching `hix2_kvo1_landmark_topk_select` (score desc, index asc).
+    /// Any unused trailing slots (up to `min(k_select, MAX_TOPK, out_indices.len)`) are
+    /// filled with `TOPK_INVALID_IDX` (`0xFFFFFFFF`) and `-inf` in `out_scores`.
+    pub fn selectTopK(
+        scores: []const f32,
+        k_select: usize,
+        min_score: f32,
+        out_indices: []u32,
+        out_scores: ?[]f32,
+    ) usize {
+        if (k_select == 0 or out_indices.len == 0) return 0;
+        const out_lim = @min(@min(k_select, MAX_TOPK), out_indices.len);
+        const k_lim = @min(out_lim, scores.len);
+        var has_prev = false;
+        var prev_val: f32 = std.math.inf(f32);
+        var prev_idx: u32 = 0;
+        var selected: usize = 0;
+
+        while (selected < k_lim) : (selected += 1) {
+            var best_val: f32 = -std.math.inf(f32);
+            var best_idx: u32 = TOPK_INVALID_IDX;
+            for (scores, 0..) |s, i_usize| {
+                if (std.math.isNan(s) or s < min_score) continue;
+                const i: u32 = @intCast(i_usize);
+                if (has_prev) {
+                    const after_prev = (s < prev_val) or (s == prev_val and i > prev_idx);
+                    if (!after_prev) continue;
+                }
+                if (s > best_val or (s == best_val and i < best_idx)) {
+                    best_val = s;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == TOPK_INVALID_IDX) break;
+            out_indices[selected] = best_idx;
+            if (out_scores) |os| {
+                if (selected < os.len) os[selected] = best_val;
+            }
+            has_prev = true;
+            prev_val = best_val;
+            prev_idx = best_idx;
+        }
+
+        // Fill unused trailing slots with invalid-index and -inf sentinels.
+        for (selected..out_lim) |slot| {
+            out_indices[slot] = TOPK_INVALID_IDX;
+            if (out_scores) |os| {
+                if (slot < os.len) os[slot] = -std.math.inf(f32);
+            }
+        }
+        return selected;
+    }
+
+    /// Online-softmax LSE merge matching `hix2_kvo1_landmark_merge_attn_f16`.
+    pub fn mergeAttentionF16(
+        o0: []const u16,
+        lse0: f32,
+        o1: []const u16,
+        lse1: f32,
+        out_o: []u16,
+        eps: f32,
+    ) f32 {
+        std.debug.assert(o0.len == o1.len and o0.len == out_o.len);
+        const ok0 = std.math.isFinite(lse0);
+        const ok1 = std.math.isFinite(lse1);
+        if (ok0 and ok1) {
+            const safe_eps = @max(eps, 1e-12);
+            const m = @max(lse0, lse1);
+            const e0 = @exp(lse0 - m);
+            const e1 = @exp(lse1 - m);
+            const denom = @max(e0 + e1, safe_eps);
+            const w0 = e0 / denom;
+            const w1 = e1 / denom;
+            for (o0, o1, out_o) |a_bits, b_bits, *dst| {
+                const a: f32 = @floatCast(@as(f16, @bitCast(a_bits)));
+                const b: f32 = @floatCast(@as(f16, @bitCast(b_bits)));
+                dst.* = @bitCast(@as(f16, @floatCast(w0 * a + w1 * b)));
+            }
+            return m + @log(denom);
+        }
+        if (ok0) {
+            @memcpy(out_o, o0);
+            return lse0;
+        }
+        if (ok1) {
+            @memcpy(out_o, o1);
+            return lse1;
+        }
+        @memset(out_o, 0);
+        return -std.math.inf(f32);
+    }
+};
+
+test "Tier1LandmarkTable ABI sizes, FULL_INT8/SKETCH_CALIB update/score/topk/merge parity" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(LandmarkUpdateArgs));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(LandmarkScoreArgs));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(LandmarkTopkArgs));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(LandmarkMergeArgs));
+    try std.testing.expectEqual(@as(usize, 76), @offsetOf(LandmarkUpdateArgs, "d_v"));
+
+    // FULL_INT8 with Quest half-range on a separate planar-sym INT8 K pool.
+    var tbl = try Tier1LandmarkTable.init(alloc, .full_int8, 4, 2, 64, 64, true);
+    defer tbl.deinit();
+    const n_heads: usize = 2;
+    const bs: usize = 16;
+    const d_k: usize = 64;
+    const n_grp = d_k / 32;
+    const recs = n_heads * bs;
+    const data_bytes = recs * d_k;
+    const blk_bytes = data_bytes + recs * n_grp * 2;
+    const pool = try alloc.alloc(u8, blk_bytes * 2);
+    defer alloc.free(pool);
+    @memset(pool, 0);
+
+    var k_f16: [d_k]u16 = undefined;
+    for (0..n_heads) |h| {
+        for (0..bs) |t| {
+            for (0..d_k) |i| {
+                const v: f32 = if (h == 0 and t == 7 and i == 3) 4.0 else 0.01 * @as(f32, @floatFromInt((i + t) % 7));
+                k_f16[i] = @bitCast(@as(f16, @floatCast(v)));
+            }
+            const rec_idx = h * bs + t;
+            quantizeInt8PlanarSymF16(
+                &k_f16,
+                pool[blk_bytes + rec_idx * d_k ..][0..d_k],
+                pool[blk_bytes + data_bytes + rec_idx * n_grp * 2 ..][0 .. n_grp * 2],
+            );
+        }
+    }
+    try tbl.updateFromKvBlockBytes(1, pool, 1, bs, bs, 0, KV_MODE_INT8_PLANAR_SYM);
+
+    var q_f32: [n_heads * d_k]f32 = @splat(0.0);
+    q_f32[3] = 2.0; // targets head 0 dim 3 spike at slot 7
+    var q_i8: [n_heads * d_k]i8 = undefined;
+    var q_sc: [n_heads]f32 = undefined;
+    try tbl.quantizeQuery(&q_f32, &q_i8, &q_sc);
+
+    var scores: [4]f32 = undefined;
+    try tbl.scoreAll(&q_i8, &q_sc, 4, false, &scores);
+    try std.testing.expect(scores[1] > 4.0); // Quest upper bound covers single-token spike of 4.0 * 2.0
+
+    // Deterministic tie-breaking: lower block index wins.
+    const tied = [_]f32{ 1.0, 5.0, 5.0, 2.0, std.math.nan(f32), 5.0 };
+    var idx: [4]u32 = undefined;
+    var out_s: [4]f32 = undefined;
+    const got = Tier1LandmarkTable.selectTopK(&tied, 4, 0.0, &idx, &out_s);
+    try std.testing.expectEqual(@as(usize, 4), got);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 1, 2, 5, 3 }, &idx);
+    try std.testing.expectEqualSlices(f32, &[_]f32{ 5.0, 5.0, 5.0, 2.0 }, &out_s);
+
+    // SKETCH_CALIB projects [d_k=64 -> d_lm=16] and stays compact.
+    var tbl_sc = try Tier1LandmarkTable.init(alloc, .sketch_calib, 16_384, 4, 64, 16, false);
+    defer tbl_sc.deinit();
+    try std.testing.expect(tbl_sc.bytesUsed() <= 2 * 1024 * 1024);
+
+    // Online-softmax LSE merge + non-finite passthrough.
+    const o0 = [_]u16{ @bitCast(@as(f16, 1.0)), @bitCast(@as(f16, 3.0)) };
+    const o1 = [_]u16{ @bitCast(@as(f16, 5.0)), @bitCast(@as(f16, 7.0)) };
+    var om: [2]u16 = undefined;
+    const lse_same = Tier1LandmarkTable.mergeAttentionF16(&o0, 2.0, &o1, 2.0, &om, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0 + @log(@as(f32, 2.0))), lse_same, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), @as(f32, @floatCast(@as(f16, @bitCast(om[0])))), 1e-2);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), @as(f32, @floatCast(@as(f16, @bitCast(om[1])))), 1e-2);
+    const lse_pass = Tier1LandmarkTable.mergeAttentionF16(&o0, 1.5, &o1, -std.math.inf(f32), &om, 1e-6);
+    try std.testing.expectEqual(@as(f32, 1.5), lse_pass);
+    try std.testing.expectEqualSlices(u16, &o0, &om);
+}
+
+test "Tier1LandmarkTable edge-case hardening: NaN/Inf quantize, f16 scale clamp, masked merge, align/overflow" {
+    // 1. NaN and +/-Inf return 0 in symmetric and non-negative INT8 quantizers.
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        try std.testing.expectEqual(@as(i8, 0), quantizeSymI8Scalar(bad, 1.0));
+        try std.testing.expectEqual(@as(i8, 0), quantizeNonNegI8Scalar(bad, 1.0));
+    }
+    try std.testing.expectEqual(@as(i8, 0), quantizeSymI8Scalar(1.0, std.math.inf(f32)));
+    try std.testing.expectEqual(@as(i8, 0), quantizeNonNegI8Scalar(1.0, std.math.nan(f32)));
+
+    // 2. FP16 landmark scale guards NaN, +Inf, overflow > 65504*127, and subnormal underflow < 3e-6.
+    try std.testing.expectEqual(@as(u16, 0), computeSymScaleF16Bits(0.0, 1e-6));
+    try std.testing.expectEqual(@as(u16, 0), computeSymScaleF16Bits(std.math.nan(f32), 1e-6));
+    try std.testing.expectEqual(@as(u16, 0x7BFF), computeSymScaleF16Bits(std.math.inf(f32), 1e-6));
+    try std.testing.expectEqual(@as(u16, 0x7BFF), computeSymScaleF16Bits(1.0e8, 1e-6)); // > 65504 * 127
+    const tiny_bits = computeSymScaleF16Bits(1.0e-7, 1e-6); // 0 < amax < 3e-6
+    try std.testing.expectEqual(@as(u16, 0x0001), tiny_bits);
+    const tiny_f32: f32 = @floatCast(@as(f16, @bitCast(tiny_bits)));
+    try std.testing.expect(tiny_f32 > 0.0 and std.math.isFinite(tiny_f32));
+
+    // 3. Masked-out tier containing NaN/Inf must NEVER poison active tier output.
+    const nan_h: u16 = 0x7E00;
+    const inf_h: u16 = 0x7C00;
+    const poisoned = [_]u16{ nan_h, inf_h };
+    const clean = [_]u16{ @bitCast(@as(f16, 2.5)), @bitCast(@as(f16, -1.25)) };
+    var out_o: [2]u16 = undefined;
+
+    const l0 = Tier1LandmarkTable.mergeAttentionF16(&clean, 3.0, &poisoned, -std.math.inf(f32), &out_o, 1e-6);
+    try std.testing.expectEqual(@as(f32, 3.0), l0);
+    try std.testing.expectEqualSlices(u16, &clean, &out_o);
+
+    const l1 = Tier1LandmarkTable.mergeAttentionF16(&poisoned, std.math.nan(f32), &clean, -0.5, &out_o, 1e-6);
+    try std.testing.expectEqual(@as(f32, -0.5), l1);
+    try std.testing.expectEqualSlices(u16, &clean, &out_o);
+
+    const l_none = Tier1LandmarkTable.mergeAttentionF16(&poisoned, -std.math.inf(f32), &poisoned, std.math.nan(f32), &out_o, 1e-6);
+    try std.testing.expectEqual(-std.math.inf(f32), l_none);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 0, 0 }, &out_o);
+
+    // 4. INT8 alignment check and checked block_idx multiplication overflow.
+    const alloc = std.testing.allocator;
+    var unaligned_tbl = try Tier1LandmarkTable.init(alloc, .full_int8, 1, 1, 36, 36, false);
+    defer unaligned_tbl.deinit();
+    var dummy: [256]u8 = @splat(0);
+    try std.testing.expectError(
+        error.UnalignedInt8HeadDim,
+        unaligned_tbl.updateFromKvBlockBytes(0, &dummy, 0, 1, 16, 0, KV_MODE_INT8_PER32),
+    );
+    var aligned_tbl = try Tier1LandmarkTable.init(alloc, .full_int8, 1, 1, 32, 32, false);
+    defer aligned_tbl.deinit();
+    try std.testing.expectError(
+        error.UnalignedInt8HeadDim,
+        aligned_tbl.updateFromKvBlockBytes(0, &dummy, 0, 1, 16, 12, KV_MODE_INT8_PLANAR_SYM),
+    );
+    try std.testing.expectError(
+        error.Overflow,
+        aligned_tbl.updateFromKvBlockBytes(0, &dummy, std.math.maxInt(usize), 1, 16, 0, KV_MODE_FP16),
+    );
 }

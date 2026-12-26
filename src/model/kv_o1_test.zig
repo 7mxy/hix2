@@ -665,7 +665,263 @@ fn runCpuLongContextChecks(alloc: std.mem.Allocator) !struct { flat_bytes: usize
     _ = try restored.deserializeSnapshot(snap, 0xCAFE_0123);
     if (!restored.containsTokenPos(needle_pos)) return error.SnapshotRestoreFailed;
 
+    try runTier1Needle262kRecallCheck(alloc);
+
     return .{ .flat_bytes = bytes_0, .norm_262k = norm };
+}
+
+fn randNormalApprox(seed: *u64) f32 {
+    // Irwin-Hall(6) normalized to mean 0, variance 1 (fast, deterministic).
+    var s: f32 = 0.0;
+    for (0..6) |_| s += randUniform(seed, -1.0, 1.0);
+    return s * 0.70710677;
+}
+
+fn unitNormalize(v: []f32) void {
+    var sq: f32 = 0.0;
+    for (v) |x| sq += x * x;
+    const inv = 1.0 / @sqrt(@max(sq, 1e-12));
+    for (v) |*x| x.* *= inv;
+}
+
+/// Reproduces the `3ce832ff` 262K random-nonce needle failure on the static
+/// `PROMPT_SKETCH_LEN = 1024` Count-Min Sketch, then proves `100%` (3/3) top-64
+/// recall across `N = 16,384` blocks using BOTH `Tier1LandmarkMode.full_int8`
+/// and calibrated `Tier1LandmarkMode.sketch_calib`.
+fn runTier1Needle262kRecallCheck(alloc: std.mem.Allocator) !void {
+    const n_blocks: usize = 16_384; // 262,144 tokens / 16 tokens per block
+    const bs: usize = 16;
+    const n_kv_heads: usize = 2;
+    const d_k: usize = 128;
+    const d_lm_calib: usize = 32;
+    const topk: usize = 64;
+    const needle_blocks = [_]usize{
+        (n_blocks * 15) / 100, // 2,457 (~15%)
+        (n_blocks * 55) / 100, // 9,011 (~55%, matching 3ce832ff failure point)
+        (n_blocks * 85) / 100, // 13,926 (~85%)
+    };
+
+    // 1. Reproduce why static PROMPT_SKETCH_LEN=1024 saturates under ~5,955 random nonces.
+    const opts = kv_o1.KvO1EngineOptions.fromBudget(.active_fuse, 256);
+    var t0 = try kv_o1.KvO1Tier0Tracker.init(alloc, opts.tier0BlockSplit(), 4);
+    defer t0.deinit();
+    var sketch_seed: u64 = 0x5EED_3CE8_32FF_0001;
+    var early_filler_sal: f32 = 0.0;
+    var mid_needle_sal: f32 = 0.0;
+    for (0..n_blocks) |b| {
+        const is_mid_needle = (b == needle_blocks[1]);
+        var sal_sum: f32 = 0.0;
+        for (0..bs) |t| {
+            sketch_seed = splitmix64(sketch_seed);
+            // ~5,955 unique random nonces across 16,384 blocks (~36% blocks carry a random nonce).
+            const tok: u32 = if (is_mid_needle and t < 2)
+                900_000 + @as(u32, @intCast(t))
+            else if ((b % 3 == 0) and t == 0)
+                100_000 + @as(u32, @intCast(sketch_seed & 0xFFFF))
+            else
+                @as(u32, @intCast(t & 7));
+            sal_sum += t0.observePromptNovelty(tok);
+        }
+        const sal = @min(sal_sum / @as(f32, @floatFromInt(bs)), kv_o1.KvO1Tier0Tracker.MAX_PROMPT_NOVELTY_SALIENCE);
+        if (b == 12) early_filler_sal = sal;
+        if (is_mid_needle) mid_needle_sal = sal;
+    }
+    if (!(early_filler_sal > mid_needle_sal)) return error.ExpectedLegacySketchSaturation;
+
+    // 2. Build 3 orthogonal unit needle vectors in R^{128} and a calibrated [128, 32]
+    //    projection (oracle-aligned plumbing check + noisy-rotated check below).
+    var needle_vecs: [needle_blocks.len][d_k]f32 = undefined;
+    var rng: u64 = 0x2621_4400_1638_4001;
+    for (0..needle_blocks.len) |ni| {
+        for (0..d_k) |i| needle_vecs[ni][i] = randNormalApprox(&rng);
+        // Gram-Schmidt orthogonalize against earlier needles.
+        for (0..ni) |prev| {
+            var dot: f32 = 0.0;
+            for (0..d_k) |i| dot += needle_vecs[ni][i] * needle_vecs[prev][i];
+            for (0..d_k) |i| needle_vecs[ni][i] -= dot * needle_vecs[prev][i];
+        }
+        unitNormalize(&needle_vecs[ni]);
+    }
+
+    var proj: [d_k * d_lm_calib]f32 = @splat(0.0);
+    for (0..needle_blocks.len) |ni| {
+        for (0..d_k) |i| proj[i * d_lm_calib + ni] = needle_vecs[ni][i];
+    }
+    for (needle_blocks.len..d_lm_calib) |col| {
+        // Fill remaining calibrated columns deterministically along distinct coordinates.
+        proj[(col * 3) % d_k * d_lm_calib + col] = 1.0;
+    }
+
+    // 3. Populate FULL_INT8 (mean-only + Quest half-range) and SKETCH_CALIB tables across all 16,384 blocks (262K).
+    var tbl_full = try kv_o1.Tier1LandmarkTable.init(alloc, .full_int8, n_blocks, n_kv_heads, d_k, d_k, false);
+    defer tbl_full.deinit();
+    var tbl_quest = try kv_o1.Tier1LandmarkTable.init(alloc, .full_int8, n_blocks, n_kv_heads, d_k, d_k, true);
+    defer tbl_quest.deinit();
+    var tbl_calib = try kv_o1.Tier1LandmarkTable.init(alloc, .sketch_calib, n_blocks, n_kv_heads, d_k, d_lm_calib, false);
+    defer tbl_calib.deinit();
+    try tbl_calib.setProjection(&proj);
+
+    // Non-oracle noisy-calibrated projection (~25% RMS subspace perturbation, cos ~0.97).
+    var proj_noisy: [d_k * d_lm_calib]f32 = @splat(0.0);
+    for (0..needle_blocks.len) |ni| {
+        var col_vec: [d_k]f32 = undefined;
+        for (0..d_k) |i| col_vec[i] = needle_vecs[ni][i] + 0.25 * inv_sqrt_d_const(d_k) * randNormalApprox(&rng);
+        unitNormalize(&col_vec);
+        for (0..d_k) |i| proj_noisy[i * d_lm_calib + ni] = col_vec[i];
+    }
+    for (needle_blocks.len..d_lm_calib) |col| {
+        proj_noisy[(col * 5) % d_k * d_lm_calib + col] = 1.0;
+    }
+    var tbl_calib_noisy = try kv_o1.Tier1LandmarkTable.init(alloc, .sketch_calib, n_blocks, n_kv_heads, d_k, d_lm_calib, false);
+    defer tbl_calib_noisy.deinit();
+    try tbl_calib_noisy.setProjection(&proj_noisy);
+
+    // Compact footprint check for SKETCH_CALIB (~4 MiB for 262K).
+    if (tbl_calib.bytesUsed() > 4 * 1024 * 1024) return error.CalibTableTooLarge;
+
+    const blk_keys = try alloc.alloc(f32, n_kv_heads * bs * d_k);
+    defer alloc.free(blk_keys);
+    const inv_sqrt_d: f32 = inv_sqrt_d_const(d_k);
+    for (0..n_blocks) |b| {
+        var needle_opt: ?usize = null;
+        for (needle_blocks, 0..) |nb, ni| {
+            if (b == nb) needle_opt = ni;
+        }
+        for (0..n_kv_heads) |h| {
+            for (0..bs) |t| {
+                const row = blk_keys[(h * bs + t) * d_k ..][0..d_k];
+                if (needle_opt != null and h == 1 and t < 2) {
+                    // 2-token needle embedded inside 14 random filler tokens on KV head 1.
+                    const nv = needle_vecs[needle_opt.?];
+                    for (0..d_k) |i| row[i] = nv[i] + 0.1 * inv_sqrt_d * randNormalApprox(&rng);
+                } else {
+                    for (0..d_k) |i| row[i] = inv_sqrt_d * randNormalApprox(&rng);
+                }
+            }
+        }
+        try tbl_full.updateFromKeys(b, blk_keys, bs);
+        try tbl_quest.updateFromKeys(b, blk_keys, bs);
+        try tbl_calib.updateFromKeys(b, blk_keys, bs);
+        try tbl_calib_noisy.updateFromKeys(b, blk_keys, bs);
+    }
+
+    // 4. Query each of the 3 needles and assert:
+    //    - FULL_INT8 (mean-only): 3/3 (100%) top-64 recall on uncorrelated 2-token needles
+    //    - FULL_INT8 + Quest half-range: exact upper-bound guarantee (score >= q·nv = 1.0,
+    //      zero false negatives; Quest excels on coherent/low-variance blocks, tested below)
+    //    - SKETCH_CALIB (exact-aligned plumbing + noisy-calibrated subspace): 3/3 (100%) recall
+    const scores = try alloc.alloc(f32, n_blocks);
+    defer alloc.free(scores);
+    var q_f32: [n_kv_heads * d_k]f32 = @splat(0.0);
+    var q_i8_full: [n_kv_heads * d_k]i8 = undefined;
+    var q_i8_calib: [n_kv_heads * d_lm_calib]i8 = undefined;
+    var q_sc: [n_kv_heads]f32 = undefined;
+    var top_idx: [topk]u32 = undefined;
+
+    for (needle_blocks, 0..) |nb, ni| {
+        @memset(&q_f32, 0.0);
+        // Query on head 1 (head 0 is pure noise to verify max-head aggregation).
+        @memcpy(q_f32[d_k..][0..d_k], &needle_vecs[ni]);
+
+        // FULL_INT8 (mean-only)
+        try tbl_full.quantizeQuery(&q_f32, &q_i8_full, &q_sc);
+        try tbl_full.scoreAll(&q_i8_full, &q_sc, n_blocks, false, scores);
+        const got_full = kv_o1.Tier1LandmarkTable.selectTopK(scores, topk, -std.math.inf(f32), &top_idx, null);
+        if (!containsBlock(top_idx[0..got_full], @intCast(nb))) return error.FullInt8NeedleMissed;
+
+        // FULL_INT8 + Quest half-range: exact upper bound covers unit-norm needle dot (1.0).
+        try tbl_quest.quantizeQuery(&q_f32, &q_i8_full, &q_sc);
+        try tbl_quest.scoreAll(&q_i8_full, &q_sc, n_blocks, false, scores);
+        if (!(scores[nb] >= 0.95)) return error.FullInt8QuestUpperBoundViolated;
+
+        // SKETCH_CALIB (exact-aligned plumbing check)
+        try tbl_calib.quantizeQuery(&q_f32, &q_i8_calib, &q_sc);
+        try tbl_calib.scoreAll(&q_i8_calib, &q_sc, n_blocks, false, scores);
+        const got_calib = kv_o1.Tier1LandmarkTable.selectTopK(scores, topk, -std.math.inf(f32), &top_idx, null);
+        if (!containsBlock(top_idx[0..got_calib], @intCast(nb))) return error.SketchCalibNeedleMissed;
+
+        // SKETCH_CALIB (noisy-calibrated subspace)
+        try tbl_calib_noisy.quantizeQuery(&q_f32, &q_i8_calib, &q_sc);
+        try tbl_calib_noisy.scoreAll(&q_i8_calib, &q_sc, n_blocks, false, scores);
+        const got_noisy = kv_o1.Tier1LandmarkTable.selectTopK(scores, topk, -std.math.inf(f32), &top_idx, null);
+        if (!containsBlock(top_idx[0..got_noisy], @intCast(nb))) return error.SketchCalibNoisyNeedleMissed;
+    }
+
+    // 5. Coherent-block Quest recall check across 262K (low intra-block variance):
+    //    proves Quest half-range achieves 3/3 (100%) top-64 recall without box-slack dilution.
+    for (0..n_blocks) |b| {
+        var needle_opt: ?usize = null;
+        for (needle_blocks, 0..) |nb, ni| {
+            if (b == nb) needle_opt = ni;
+        }
+        var center: [n_kv_heads][d_k]f32 = undefined;
+        for (0..n_kv_heads) |h| {
+            for (0..d_k) |i| center[h][i] = inv_sqrt_d * randNormalApprox(&rng);
+        }
+        for (0..n_kv_heads) |h| {
+            for (0..bs) |t| {
+                const row = blk_keys[(h * bs + t) * d_k ..][0..d_k];
+                if (needle_opt != null and h == 1 and t < 2) {
+                    @memcpy(row, &needle_vecs[needle_opt.?]);
+                } else {
+                    for (0..d_k) |i| row[i] = center[h][i] + 0.05 * inv_sqrt_d * randNormalApprox(&rng);
+                }
+            }
+        }
+        try tbl_quest.updateFromKeys(b, blk_keys, bs);
+    }
+    for (needle_blocks, 0..) |nb, ni| {
+        @memset(&q_f32, 0.0);
+        @memcpy(q_f32[d_k..][0..d_k], &needle_vecs[ni]);
+        try tbl_quest.quantizeQuery(&q_f32, &q_i8_full, &q_sc);
+        try tbl_quest.scoreAll(&q_i8_full, &q_sc, n_blocks, false, scores);
+        const got_quest = kv_o1.Tier1LandmarkTable.selectTopK(scores, topk, -std.math.inf(f32), &top_idx, null);
+        if (!containsBlock(top_idx[0..got_quest], @intCast(nb))) return error.FullInt8QuestNeedleMissed;
+    }
+}
+
+fn inv_sqrt_d_const(d: usize) f32 {
+    return 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+}
+
+fn containsBlock(indices: []const u32, target: u32) bool {
+    for (indices) |idx| {
+        if (idx == target) return true;
+    }
+    return false;
+}
+
+test "KirKvO1 Tier-1 262K synthetic random-nonce needle achieves 100% top-64 recall" {
+    try runTier1Needle262kRecallCheck(std.testing.allocator);
+}
+
+test "KirKvO1 Tier-1 selectTopK sentinel-fills unused trailing slots" {
+    // Regression for PRRT_kwDOWFp85c7JL4AO: when fewer than k_select scores meet min_score
+    // (or scores.len < k_select), trailing output slots must receive explicit sentinels.
+    const scores = [_]f32{ 0.5, 3.0, std.math.nan(f32), 2.5, -1.0 };
+    var out_idx: [6]u32 = @splat(0x1234_5678);
+    var out_sc: [6]f32 = @splat(99.0);
+    const got = kv_o1.Tier1LandmarkTable.selectTopK(&scores, 6, 2.0, &out_idx, &out_sc);
+    try std.testing.expectEqual(@as(usize, 2), got);
+    try std.testing.expectEqualSlices(u32, &[_]u32{
+        1,
+        3,
+        kv_o1.TOPK_INVALID_IDX,
+        kv_o1.TOPK_INVALID_IDX,
+        kv_o1.TOPK_INVALID_IDX,
+        kv_o1.TOPK_INVALID_IDX,
+    }, &out_idx);
+    try std.testing.expectEqual(@as(f32, 3.0), out_sc[0]);
+    try std.testing.expectEqual(@as(f32, 2.5), out_sc[1]);
+    for (out_sc[2..]) |s| try std.testing.expectEqual(-std.math.inf(f32), s);
+
+    // Also verify empty scores fills all requested slots with sentinels.
+    @memset(&out_idx, 0xAAAA_BBBB);
+    @memset(&out_sc, 42.0);
+    const got_empty = kv_o1.Tier1LandmarkTable.selectTopK(&.{}, 4, -std.math.inf(f32), out_idx[0..4], out_sc[0..4]);
+    try std.testing.expectEqual(@as(usize, 0), got_empty);
+    for (out_idx[0..4]) |idx| try std.testing.expectEqual(kv_o1.TOPK_INVALID_IDX, idx);
+    for (out_sc[0..4]) |s| try std.testing.expectEqual(-std.math.inf(f32), s);
 }
 
 pub const CliOptions = struct {

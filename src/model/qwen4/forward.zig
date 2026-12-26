@@ -3,6 +3,7 @@ const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const solospec_adapter = @import("../../loader/solospec_adapter.zig");
@@ -482,6 +483,30 @@ fn fitqCodeBpwX16(code: u32) u32 {
 const FITQ2_V4_LO_CODE_MASK: u32 = ((@as(u32, 1) << 7) - 1) << abi.HIX2_FITQ_CODE_FQ1P75;
 const FITQ2_V4_HI_CODE_MASK: u32 = ((@as(u32, 1) << 3) - 1) << abi.HIX2_FITQ_CODE_FQ5;
 
+/// Returns dynamic LDS bytes for FITQ 2.0 blk128 activation quant kernels.
+/// `fitq2_metal.metal` declares static `threadgroup float tg_buf[4096]`, so Metal passes 0.
+fn fitq2QuantLdsBytes(is_metal: bool, max_rot: u32) u32 {
+    return if (is_metal) 0 else fitq_loader_common.quantDynLdsBytes(max_rot);
+}
+
+fn fitqUseSlcForTarget(
+    is_metal: bool,
+    spec: arch_spec.ArchSpec,
+    is_v2: bool,
+    m_tokens: u32,
+    tile_bm: u32,
+    r_total: u32,
+    k_cols: u32,
+    code: u32,
+    expert_mod: u32,
+    is_moe: bool,
+    model_vram_bytes: u64,
+) u32 {
+    // Metal lacks AMD Infinity Cache / MALL; `specForGfxTarget(METAL_GFX_TARGET)` falls back to gfx1200.
+    if (is_metal) return 0;
+    return fitqUseSlc(spec, is_v2, m_tokens, tile_bm, r_total, k_cols, code, expert_mod, is_moe, model_vram_bytes);
+}
+
 fn fitqUseSlc(
     spec: arch_spec.ArchSpec,
     is_v2: bool,
@@ -732,7 +757,7 @@ pub fn submitFitqQuantA8(
             .x_stride = x_stride,
             .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
         };
-        const q_lds: u32 = if (vh.fitq_desc0.rot_in > 1024) 16384 else 0;
+        const q_lds: u32 = fitq2QuantLdsBytes(rk.k.is_metal, vh.fitq_desc0.rot_in);
         try self.device.submitKernelEx(rk.q, rk.k.fitq2.quant_a8_blk128, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, q_lds, std.mem.asBytes(&args), null, opts);
         return;
     }
@@ -817,7 +842,7 @@ fn submitFitqMoeMatmul(
             rk.k.fitq2.forCode(cid)
         else
             rk.k.fitq.forCode(cid);
-        const fitq_slc = fitqUseSlc(spec, is_v2, gemv_m_tok, 4, fd0.r_total, fd0.k_cols, cid, expert_mod, rids_va != 0, 0);
+        const fitq_slc = fitqUseSlcForTarget(rk.k.is_metal, spec, is_v2, gemv_m_tok, 4, fd0.r_total, fd0.k_cols, cid, expert_mod, rids_va != 0, 0);
         const launch_opts = if (first_launch) opts else q_par;
         first_launch = false;
         switch (mode) {
@@ -1266,7 +1291,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     .expert_mod = 1,
                     .x_src_div = 1,
                     .out_f32 = @intFromBool(op.out_f32),
-                    .use_slc = fitqUseSlc(fitq_spec, is_v2, m_tokens, eff_tile_bm, fd0.r_total, fd0.k_cols, fd0.code, 1, false, model_vram_est),
+                    .use_slc = fitqUseSlcForTarget(rk.k.is_metal, fitq_spec, is_v2, m_tokens, eff_tile_bm, fd0.r_total, fd0.k_cols, fd0.code, 1, false, model_vram_est),
                 };
                 const dv_kern = if (use_v2_multi)
                     (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
@@ -2097,7 +2122,7 @@ fn advanceSharedExpertEx(
             if (moe.sh_down.isFitq()) {
                 const is_v2 = moe.sh_down.isFitq2();
                 if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
-                const sw_lds: u32 = if (is_v2 and (moe.sh_down.fitq_desc0.rot_in > 1024 or moe.sh_gate.desc0.rot_out > 128 or moe.sh_up.desc0.rot_out > 128)) 16384 else 0;
+                const sw_lds: u32 = if (!rk.k.is_metal and is_v2 and (moe.sh_down.fitq_desc0.rot_in > 1024 or moe.sh_gate.desc0.rot_out > 128 or moe.sh_up.desc0.rot_out > 128)) 16384 else 0;
                 if (fuse_sh_gu_unrot) {
                     const dual_args = abi.Hix2FitqSwigluDualQuantA8Args{
                         .gate_up_va = rk.scratch.sh_gu.va,
@@ -2748,7 +2773,7 @@ pub fn submitRoutedMoeWave(
                     .gate_up_stride = 2 * inter,
                 };
                 const sw_k = if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
-                const sw_lds: u32 = if (is_fitq2_moe and (lw.moe.w2.fitq_desc0.rot_in > 1024 or lw.moe.w13.desc0.rot_out > 128)) 16384 else 0;
+                const sw_lds: u32 = if (!rk.k.is_metal and is_fitq2_moe and (lw.moe.w2.fitq_desc0.rot_in > 1024 or lw.moe.w13.desc0.rot_out > 128)) 16384 else 0;
                 try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 try submitFitqMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, m_tokens, pairs, 1, H, n_exp_local_q, 0, q_pipe);
@@ -2779,7 +2804,9 @@ pub fn submitRoutedMoeWave(
             const pairs_ctas: u32 = (pairs + 255) / 256;
             const cu_count: u32 = deviceCuCount(self.device, rk.dev_idx);
             const g_sort: u32 = @min(pairs_ctas, @min(cu_count, max_g_mem));
-            if (n_exp <= 512 and (g_sort > 1 or is_ep_q)) {
+            if (rk.k.is_metal and n_exp > 512) return error.UnsupportedMetalQwen4MoeExperts;
+            if (rk.k.is_metal and is_ep_q) return error.UnsupportedMetalQwen4Ep;
+            if (!rk.k.is_metal and n_exp <= 512 and (g_sort > 1 or is_ep_q)) {
                 const g_sort_par: u32 = @max(@as(u32, 1), g_sort);
                 const spa = abi.Hix2Qwen4MoeSortParArgs{
                     .router_ids_va = rids_va,
@@ -2832,7 +2859,7 @@ pub fn submitRoutedMoeWave(
                     .gate_up_stride = 2 * inter,
                 };
                 const sw_k = if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
-                const sw_lds: u32 = if (is_fitq2_moe and (lw.moe.w2.fitq_desc0.rot_in > 1024 or lw.moe.w13.desc0.rot_out > 128)) 16384 else 0;
+                const sw_lds: u32 = if (!rk.k.is_metal and is_fitq2_moe and (lw.moe.w2.fitq_desc0.rot_in > 1024 or lw.moe.w13.desc0.rot_out > 128)) 16384 else 0;
                 try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 try submitFitqMoeMatmul(self, rk, lw.moe.w2, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, m_tokens, pairs, 1, H, n_exp_local_q, moe_grid_x, q_pipe);
@@ -10834,6 +10861,18 @@ test "fitqUseSlc keeps RDNA1 use_slc=0 and enables L3/MALL streaming on RDNA2/RD
     try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 4, 4, 248320, 4096, abi.HIX2_FITQ_CODE_FQ6, 1, false, big_model_bytes));
     try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna2, true, 8, 8, 248320, 4096, abi.HIX2_FITQ_CODE_FQ6, 1, false, big_model_bytes));
     try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 8, 8, 248320, 4096, abi.HIX2_FITQ_CODE_FQ6, 1, false, big_model_bytes));
+
+    // Metal 4 has no AMD Infinity Cache / MALL; must stay 0 even though specForGfxTarget falls back to gfx1200.
+    const metal_fallback = arch_spec.specForGfxTarget(hal.METAL_GFX_TARGET);
+    try std.testing.expectEqual(@as(u32, 0), fitqUseSlcForTarget(true, metal_fallback, true, 1, 4, 248320, 4096, abi.HIX2_FITQ_CODE_FQ6, 1, false, big_model_bytes));
+    try std.testing.expectEqual(@as(u32, 0), fitqUseSlcForTarget(true, metal_fallback, true, 1, 4, 1024, 2048, abi.HIX2_FITQ_CODE_FQ4, 256, true, 0));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlcForTarget(false, rdna2, true, 1, 4, 248320, 4096, abi.HIX2_FITQ_CODE_FQ4, 1, false, 0));
+
+    // Metal 4 fitq2_metal.metal declares static threadgroup tg_buf[4096], so dynamic LDS must be 0.
+    try std.testing.expectEqual(@as(u32, 0), fitq2QuantLdsBytes(true, 128));
+    try std.testing.expectEqual(@as(u32, 0), fitq2QuantLdsBytes(true, 2048));
+    try std.testing.expectEqual(@as(u32, 0), fitq2QuantLdsBytes(false, 1024));
+    try std.testing.expectEqual(@as(u32, 16384), fitq2QuantLdsBytes(false, 2048));
 }
 
 test "canUseGgmlCtaSk4 allows g_r >= 4 and V4 split masks partition fq1p75..fq6" {

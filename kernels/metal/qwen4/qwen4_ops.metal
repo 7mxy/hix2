@@ -11,6 +11,7 @@
 // - MoE routing & combine (`router_topk8`, `router_logits`, `router_select`, `moe_combine`)
 
 #include "hix2_metal_common.h"
+#include "hix2_metal_moe_sort.h"
 
 #ifndef HIX2_KV_MODE_FP16
 #define HIX2_KV_MODE_FP16 0u
@@ -1076,4 +1077,52 @@ kernel void hix2_qwen4_moe_combine_f16(
         }
         out[i] = hix2_f2h_bits(acc);
     }
+}
+
+// ---------------------------------------------------------------------------
+// MoE small-M unique grouping & 1-CTA tile sorting (via hix2_metal_moe_sort.h)
+// ---------------------------------------------------------------------------
+
+struct Hix2Qwen4MoeGroupSmallMArgs {
+    uint64_t router_ids_va;
+    uint64_t groups_va;
+    uint64_t num_uniq_va;
+    uint32_t pairs;
+    uint32_t top_k;
+    uint32_t expert_mod;
+    uint32_t pad;
+};
+
+static_assert(sizeof(Hix2Qwen4MoeGroupSmallMArgs) == 40, "Hix2Qwen4MoeGroupSmallMArgs size");
+
+kernel void hix2_qwen4_moe_sort_tiles_1cta(
+    constant Hix2MoeSortTilesArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint32_t w_buf[8 * 512];
+    threadgroup uint32_t s_wave_e[8];
+    threadgroup uint32_t s_wave_t[8];
+    hix2_metal_moe_sort_tiles_1cta_impl(args, bg.x, tid, w_buf, s_wave_e, s_wave_t);
+}
+
+kernel void hix2_qwen4_moe_group_small_m(
+    constant Hix2Qwen4MoeGroupSmallMArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint3 tg_size [[threads_per_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup Hix2MoeUniqueGroup s_groups[128];
+    threadgroup uint32_t s_keys[128];
+    hix2_metal_moe_group_small_m_impl(
+        args.router_ids_va,
+        args.groups_va,
+        args.num_uniq_va,
+        args.pairs,
+        args.top_k,
+        args.expert_mod,
+        args.pad,
+        bg.x,
+        tg_size.x,
+        tid,
+        s_groups,
+        s_keys);
 }

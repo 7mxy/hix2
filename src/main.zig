@@ -243,6 +243,16 @@ fn makeCommonServeOpts(
         .moe_adaptive_skip = cli.moe_adaptive_skip,
         .cpu_threads = cli.cpu_threads,
         .prefill_chunk_opt = cli.prefill_chunk_opt,
+        .ds41_offload = .{
+            .gtt_cold = cli.moe_gtt_cold,
+            .expert_order_path = cli.moe_expert_order,
+            .decode_stage_slots = cli.moe_decode_stage,
+            .expert_cache_slots = cli.moe_expert_cache,
+            .prefill_ring_lead = cli.moe_prefill_ring,
+            .prefill_ring_lanes = cli.moe_prefill_ring_lanes,
+            .prompt_tail = cli.prompt_tail,
+            .engram_io_threads = cli.engram_io_threads,
+        },
     };
 }
 
@@ -285,9 +295,6 @@ fn makeModernBertServeOpts(
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
-    if (util_mod.env.getSlice("HIX2_DS41_LOADBENCH")) |mp| {
-        return @import("model/deepseek41/weights.zig").runLoadBenchCpu(allocator, io, mp);
-    }
 
     var stdout_buf: [4096]u8 = undefined;
     var stdout_w = std.Io.File.stdout().writerStreaming(io, &stdout_buf);

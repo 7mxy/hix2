@@ -1063,6 +1063,8 @@ pub const EngramNvmeStore = struct {
     /// One row-read pool per Engram layer, so the layers of one step can be gathered at the same
     /// time (`gatherRowsMulti`). A pool runs one job at a time.
     io_pools: [MAX_ENGRAM_LAYERS]?*pool_mod.ThreadPool = @splat(null),
+    /// Row-read threads for the first gather (`--engram-io-threads`); 0 = default.
+    io_threads: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) EngramNvmeStore {
         return .{ .allocator = allocator };
@@ -1137,13 +1139,9 @@ pub const EngramNvmeStore = struct {
         if (self.io_pools[slot] == null and row_ids.len >= 2) {
             const cpus = std.Thread.getCpuCount() catch 8;
             const def_threads = @min(@as(usize, 16), @max(@as(usize, 8), cpus / 2));
-            // HIX2_DS41_ENGRAM_IO_THREADS: more preads in flight when the tables sit on
+            // --engram-io-threads: more preads in flight when the tables sit on
             // high-latency storage (NFS). Same rows, same bytes, so output is unchanged.
-            const n_threads: usize = blk: {
-                const env_s = @import("util").env.getSlice("HIX2_DS41_ENGRAM_IO_THREADS") orelse break :blk def_threads;
-                const v = std.fmt.parseInt(usize, env_s, 10) catch break :blk def_threads;
-                break :blk std.math.clamp(v, 1, 128);
-            };
+            const n_threads: usize = if (self.io_threads > 0) std.math.clamp(self.io_threads, 1, 128) else def_threads;
             self.io_pools[slot] = pool_mod.ThreadPool.init(self.allocator, n_threads) catch null;
         }
         try tbl.gatherRowsWithPool(row_ids, out_q, out_sc, self.io_pools[slot]);

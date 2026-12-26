@@ -40,18 +40,19 @@ did not make repeated runs identical (see "Determinism" below).
 
 ## PR 2: Draft wave PR, one revertible commit per feature
 
-All switches off by default. Numerics unchanged by design.
+All switches off by default. Numerics unchanged by design. They are `hix2 serve` flags (no new
+`HIX2_*` env vars) and apply only when the MoE pager is active (automatic when the experts do not fit in VRAM, or `--moe-offload-pct`).
 
-| commit | switch | what it does |
+| commit | flag | what it does |
 |---|---|---|
-| GTT-cold experts | `HIX2_DS41_GTT_COLD=1` | cold experts stay in pinned host RAM, read in place; no host sync per layer |
+| GTT-cold experts | `--moe-gtt-cold` | cold experts stay in pinned host RAM, read in place; no host sync per layer |
 | shard-only repack | (load path) | each rank repacks only its own HI2 v6 expert shard, in a parallel pool |
-| hot-expert order | `HIX2_DS41_EXPERT_ORDER=<json>` | which experts get VRAM slots |
-| decode stage | `HIX2_DS41_DECODE_STAGE=1` | copies a step's routed cold experts into a VRAM scratch ring |
-| prefill ring | `HIX2_DS41_PREFILL_RING=1`, `_LANES=2` | stages the next layers' cold experts during prefill, optionally on both SDMA engines |
-| prompt tail | `HIX2_DS41_PROMPT_TAIL=1` | long cold prompts: early chunks run only the layers whose output later tokens read (see below) |
-| Engram IO threads | `HIX2_DS41_ENGRAM_IO_THREADS=N` | Engram row-read pool size |
-| expert cache | `HIX2_DS41_EXPERT_CACHE=N` | per-layer LRU of cold experts in VRAM, filled by the decode stage, in `Ds41MoePager` |
+| hot-expert order | `--moe-expert-order <json>` | which experts get VRAM slots |
+| decode stage | `--moe-decode-stage <slots>` | copies a step's routed cold experts into a VRAM scratch ring |
+| prefill ring | `--moe-prefill-ring <lead>`, `--moe-prefill-ring-lanes 2` | stages the next layers' cold experts during prefill, optionally on both SDMA engines |
+| prompt tail | `--prompt-tail` | long cold prompts: early chunks run only the layers whose output later tokens read (see below) |
+| Engram IO threads | `--engram-io-threads N` | Engram row-read pool size |
+| expert cache | `--moe-expert-cache N` | per-layer LRU of cold experts in VRAM, filled by the decode stage, in `Ds41MoePager` |
 | `serve --prefill-chunk` | CLI | `serve` accepts `--prefill-chunk` (it was only parsed for `test`) |
 
 ### Prompt tail is exact (not approximate layer dropping)
@@ -83,21 +84,21 @@ not yet repeat-deterministic (see below).
 - Cold 64K and 128K prefill with needle PASS; 64K is the headline. 200K only if it fits in VRAM.
 - c=1 512-token math and code decode, `--speculator auto` and `--speculator none`.
 - Loopback 127.0.0.1, `env -u HIX2_MTP_PROF`, `kfd_evicted_ms_delta == 0`, `zero_rocm_maps=true`,
-  fixed 180 W power caps.
+  fixed power caps (175 W on the 8-card `par1-cs25` host, 180 W on our 4-card host).
 - Token-exact: greedy hashes with all switches off vs on.
 - ABBA: switches off vs on.
 
 On 4 cards `main` cannot decode DS4.1 without offload, so "base" for PR 2 is the same binary with
-the PR 2 switches off except `HIX2_DS41_GTT_COLD=1`.
+the PR 2 switches off except `--moe-gtt-cold`.
 
 ## Measurements on 4x V620 (2026-12-25)
 
-180 W caps, c=1, greedy, `--max-active-seqs 1`, TP=4 `--backend kfd --sdma`, HI2 v6 2.8 bpw
+180 W caps (our 4-card host; `par1-cs25` runs 175 W), c=1, greedy, `--max-active-seqs 1`, TP=4 `--backend kfd --sdma`, HI2 v6 2.8 bpw
 with Engram on NFS. Single runs, not ABBA.
 
 ### Expert cache (real code-review chat prompts, DSpark auto, prefill / decode tok/s)
 
-| case | all switches, cache off | + `HIX2_DS41_EXPERT_CACHE=8` (1.3 GiB/card) |
+| case | all switches, cache off | + `--moe-expert-cache 8` (1.3 GiB/card) |
 |---|---|---|
 | 8K (6,956 tok) | 169 / 16.3 | 177 / 19.4 |
 | 32K (26,935 tok) | 316 / 17.8 | 339 / 21.2 |

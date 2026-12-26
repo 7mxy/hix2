@@ -6,8 +6,6 @@
 
 const std = @import("std");
 const abi = @import("abi");
-var g_stage_stats_every: ?u64 = null;
-var g_stage_stats_step: u64 = 0;
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const kernel_bundle = @import("../../hal/kernel_bundle.zig");
@@ -44,6 +42,8 @@ pub const RunnerConfig = struct {
     kv_i8: bool = false,
     enforce_zero_eager_decode: bool = false,
     min_verify_logits_cap: u32 = 1,
+    /// DeepSeek-V4.1 GTT-cold prefill staging ring (`--moe-prefill-ring`); null = off.
+    prefill_ring: ?prefill_ring.Config = null,
 };
 
 pub fn resolveIndexerSubChunk(
@@ -1348,6 +1348,9 @@ pub const Runner = struct {
     is_metal: bool,
     rcfg: RunnerConfig,
     prof_phases: bool = false,
+    /// Expert stage/cache counters are printed every this many steps (0 = off).
+    expert_stats_every: u64 = 0,
+    expert_stats_step: u64 = 0,
     prof_prefill: bool = false,
     prof_sys_freq: u64 = 100_000_000,
     prof_ts_sigs: []hal.Signal = &.{},
@@ -1374,7 +1377,7 @@ pub const Runner = struct {
     dspark_taps_va: u64 = 0,
     rank_dspark_taps_va: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     verify_logits_cap: usize = 1,
-    /// HIX2_DS41_PREFILL_RING: per-rank layer-ahead staging of GTT-cold experts (off by default).
+    /// `--moe-prefill-ring`: per-rank layer-ahead staging of GTT-cold experts (off by default).
     prefill_rings: []?prefill_ring.RankRing = &.{},
     prefill_ring_tried: bool = false,
 
@@ -2059,6 +2062,7 @@ pub const Runner = struct {
             .is_metal = is_metal,
             .rcfg = rcfg,
             .prof_phases = prof_phases,
+            .expert_stats_every = if (cli_prof_mode != .off) 64 else 0,
             .prof_prefill = prof_prefill,
             .prof_sys_freq = prof_sys_freq,
             .prof_ts_sigs = prof_ts_sigs,
@@ -4269,7 +4273,7 @@ pub const Runner = struct {
                     };
                     try self.sub(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, ga);
                     if (eb.ecache_slots > 0 and eb.stage_list_va != 0 and rk.k.ecache_setup != null and rk.k.ecache_copy != null) {
-                        // Persistent expert cache (HIX2_DS41_EXPERT_CACHE): routed cold experts stay in
+                        // Persistent expert cache (--moe-expert-cache): routed cold experts stay in
                         // this layer's cache slots; only overflow uses the scratch ring.
                         const ca = abi.Hix2Ds41ExpertCacheArgs{
                             .groups_va = rk.moe_groups_va,
@@ -5829,7 +5833,7 @@ pub const Runner = struct {
     /// Builds the per-rank prefill rings on first use, then arms them for this step.
     fn prefillRingBegin(self: *Runner, m_tokens: u32, in_graph: bool, layer_count: usize) !void {
         if (!self.prefill_ring_tried) {
-            const cfg = prefill_ring.configFromEnv() orelse {
+            const cfg = self.rcfg.prefill_ring orelse {
                 self.prefill_ring_tried = true;
                 return;
             };
@@ -8142,7 +8146,7 @@ pub const Runner = struct {
                                 lay_ring.experts.hi2v6.w1_descs_va = d.w1;
                                 lay_ring.experts.hi2v6.w3_descs_va = d.w3;
                                 lay_ring.experts.hi2v6.w2_descs_va = d.w2;
-                                // Decode stage (HIX2_DS41_DECODE_STAGE) keeps its own staged-descriptor list
+                                // Decode stage (--moe-decode-stage) keeps its own staged-descriptor list
                                 // for the pager's table. Restore that table here, on the pager's own VAs, and
                                 // keep the dispatch from running the restore on the ring table instead.
                                 const eb0 = lay.experts.hi2v6;
@@ -9107,18 +9111,6 @@ pub const Runner = struct {
         return true;
     }
 
-    /// HIX2_DSV41_PROF_TOGGLE=<path>: phase profiling follows the existence of <path>,
-    /// checked once per step, so one loaded server can be measured with and without
-    /// profiling (profiling forces the eager path).
-    fn refreshProfToggle(self: *Runner) void {
-        const raw = std.c.getenv("HIX2_DSV41_PROF_TOGGLE") orelse return;
-        const on = std.c.access(raw, 0) == 0;
-        if (on != self.prof_phases) {
-            self.prof_phases = on;
-            std.debug.print("[dsv41-prof] phase profiling {s}\n", .{if (on) "ON" else "OFF"});
-        }
-    }
-
     pub fn forwardStep(
         self: *Runner,
         kv: *KvState,
@@ -9169,18 +9161,14 @@ pub const Runner = struct {
         _ = try self.forwardStepImpl(kv, tokens, start_pos, ngram_opt, false, next_prefetch, prefix_layers);
     }
 
-    /// HIX2_DS41_STAGE_STATS=N: every N forward/verify steps, print rank 0's decode-stage and
-    /// expert-cache hit counters (static hit rate with the cache off, effective with it on).
+    /// With `--profile` (or HIX2_PROF) on, every 64 forward/verify steps print rank 0's
+    /// decode-stage and expert-cache counters (static hit rate with the cache off,
+    /// effective with it on).
     fn maybeLogExpertStats(self: *Runner) void {
-        if (g_stage_stats_every == null) {
-            g_stage_stats_every = if (util.env.getSlice("HIX2_DS41_STAGE_STATS")) |v| (std.fmt.parseInt(u64, v, 10) catch 0) else 0;
-        }
-        const every = g_stage_stats_every.?;
-        if (every == 0) return;
-        g_stage_stats_step += 1;
-        if (g_stage_stats_step % every != 0) return;
-        if (self.ranks.len == 0) return;
-        if (self.ranks[0].w.expert_pager) |ep| ep.logDecodeStats(g_stage_stats_step);
+        if (self.expert_stats_every == 0 or self.ranks.len == 0) return;
+        self.expert_stats_step += 1;
+        if (self.expert_stats_step % self.expert_stats_every != 0) return;
+        if (self.ranks[0].w.expert_pager) |ep| ep.logDecodeStats(self.expert_stats_step);
     }
 
     fn forwardStepImpl(
@@ -9193,7 +9181,6 @@ pub const Runner = struct {
         next_prefetch: ?EngramPrefetchHint,
         prefix_layers: ?usize,
     ) !?u32 {
-        self.refreshProfToggle();
         self.maybeLogExpertStats();
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
@@ -9330,7 +9317,6 @@ pub const Runner = struct {
         out_greedy: []u32,
         capture_dspark_taps: bool,
     ) !void {
-        self.refreshProfToggle();
         if (slots.len == 0 or slots.len != tokens.len or out_greedy.len != slots.len or
             slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk)
         {
@@ -9384,7 +9370,6 @@ pub const Runner = struct {
         out_logits_rows: ?[]f32,
         out_argmax: []u32,
     ) !void {
-        self.refreshProfToggle();
         self.maybeLogExpertStats();
         const rk0 = &self.ranks[0];
         if (tokens.len == 0 or tokens.len > self.verify_logits_cap or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;

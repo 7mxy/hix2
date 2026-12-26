@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU check of the HIX2_DS41_EXPERT_CACHE kernels (hix2_ds41_ecache_setup/_copy).
+"""CPU check of the expert-cache kernels (hix2_ds41_ecache_setup/_copy).
 
 Extracts the two kernels (and the descriptor rebase helper) from dsv41_moe.hip, compiles them
 for the host with single-thread shims (blockDim = 1, so every tid-strided loop covers all

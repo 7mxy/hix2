@@ -29,6 +29,9 @@ pub const MoeOffloadConfig = struct {
     /// DeepSeek-V4.1: optional per-layer permutation of rank-local expert IDs, hottest
     /// first (`n_layers * n_experts`). The first `slots` entries start VRAM-resident.
     ds41_expert_order: ?[]const u32 = null,
+    /// DeepSeek-V4.1: JSON `[layer][expert]` routing-count file that the loader turns into
+    /// `ds41_expert_order` for each rank (`--moe-expert-order`).
+    ds41_expert_order_path: ?[]const u8 = null,
     /// DeepSeek-V4.1: keep cold experts in GPU-mapped pinned host memory (GTT) and point
     /// their descriptors there, so the routed-MoE kernels read them over PCIe in place.
     /// No per-layer host sync, no demand paging; decode can use AQL graphs.
@@ -38,7 +41,7 @@ pub const MoeOffloadConfig = struct {
     /// Descriptor tables move to VRAM. 0 = off; else number of scratch slots.
     ds41_decode_stage_slots: u32 = 0,
     /// DeepSeek-V4.1 (requires the decode stage): per-layer persistent VRAM cache slots for
-    /// routed cold experts (HIX2_DS41_EXPERT_CACHE). 0 = off.
+    /// routed cold experts (--moe-expert-cache). 0 = off.
     ds41_expert_cache_slots: u32 = 0,
     min_slots_per_layer: usize = 8,
     protected_ratio_pct: u8 = 75,
@@ -3999,7 +4002,7 @@ pub const Ds41MoePager = struct {
     stage_scratch_buf: ?hal.GpuBuf = null,
     stage_slot_stride: u32 = 0,
     ecache_slots: u32 = 0,
-    /// Previous totals for HIX2_DS41_STAGE_STATS deltas: uniq, cold, overflow, hits, installs, evictions.
+    /// Previous totals for the stage-stats deltas: uniq, cold, overflow, hits, installs, evictions.
     stats_prev: [6]u64 = .{ 0, 0, 0, 0, 0, 0 },
     stats_calls: u64 = 0,
 
@@ -4120,6 +4123,48 @@ pub const Ds41MoePager = struct {
             slots_per_layer[l] = @min(n_experts, min_floor + bonus_out[l]);
         }
         return slots_per_layer;
+    }
+
+    /// Per-rank VRAM that the GTT-cold features allocate outside the expert slot pool:
+    /// device-resident descriptor tables, backups and per-layer state for the decode stage,
+    /// its scratch ring, the expert cache slots, and the prefill staging ring. The prefill
+    /// ring is sized for the worst case (every local expert of a layer cold), because the
+    /// real size depends on the VRAM slot plan this budget feeds.
+    pub fn computeGttExtraVramBytes(
+        n_layers: usize,
+        n_experts_local: usize,
+        max_slot_stride: u64,
+        decode_stage_slots: u32,
+        expert_cache_slots: u32,
+        prefill_ring_lead: u32,
+    ) u64 {
+        const page: u64 = 64 * 1024;
+        const r = struct {
+            fn up(n: u64, a: u64) u64 {
+                return (n + a - 1) / a * a;
+            }
+        }.up;
+        const one_tbl: u64 = ds41Align256(n_experts_local * @sizeOf(abi.Hix2Hi2V6Desc));
+        var total: u64 = 0;
+        if (decode_stage_slots > 0) {
+            const per_layer = r(3 * one_tbl, page) * 2 + // live tables move to VRAM + backup
+                r(ds41Align256(n_experts_local * @sizeOf(abi.Hix2Ds41StageCold)), page) +
+                r(ds41Align256((4 + @as(u64, decode_stage_slots)) * 4), page);
+            total +|= per_layer * n_layers;
+            total +|= @as(u64, decode_stage_slots) * max_slot_stride;
+            if (expert_cache_slots > 0) {
+                const nc: u64 = expert_cache_slots;
+                const st_words = 8 + 2 * nc;
+                const cp_words = 1 + 3 * (nc + decode_stage_slots);
+                const cache_layer = r(nc * max_slot_stride, page) + r(ds41Align256(st_words * 4), page) + r(ds41Align256(cp_words * 4), page);
+                total +|= cache_layer * n_layers;
+            }
+        }
+        if (prefill_ring_lead > 0) {
+            const slot = r(@as(u64, n_experts_local) * max_slot_stride, 4096);
+            total +|= @as(u64, prefill_ring_lead) * slot;
+        }
+        return total;
     }
 
     pub fn computeColdBackingBytes(
@@ -4268,6 +4313,11 @@ pub const Ds41MoePager = struct {
             var st_backup: ?hal.GpuBuf = null;
             var st_cold: ?hal.GpuBuf = null;
             var st_list: ?hal.GpuBuf = null;
+            errdefer if (device) |dev| {
+                if (st_backup) |b| dev.freeMem(b);
+                if (st_cold) |b| dev.freeMem(b);
+                if (st_list) |b| dev.freeMem(b);
+            };
             if (format == .hi2v6 and cfg.ds41_gtt_cold and cfg.ds41_decode_stage_slots > 0) {
                 if (device) |dev| {
                     const one_tbl = ds41Align256(n_experts * desc_sz);
@@ -4319,6 +4369,7 @@ pub const Ds41MoePager = struct {
 
         var stage_slots: u32 = 0;
         var stage_scratch: ?hal.GpuBuf = null;
+        errdefer if (stage_scratch) |b| device.?.freeMem(b);
         if (format == .hi2v6 and cfg.ds41_gtt_cold and cfg.ds41_decode_stage_slots > 0) {
             if (device) |dev| {
                 stage_scratch = try dev.allocMem(cfg.dev_idx, @as(usize, cfg.ds41_decode_stage_slots) * max_slot_stride, .device_cached);
@@ -4477,7 +4528,7 @@ pub const Ds41MoePager = struct {
     }
 
     /// True once every expert of every layer has a fixed home (VRAM slot or GTT) and the
-    /// HIX2_DS41_STAGE_STATS: read the decode-stage and expert-cache counters of every layer
+    /// Expert stage stats (`--profile`): read the decode-stage and expert-cache counters of every layer
     /// (small D2H copies; call between steps) and print totals and deltas since the last call.
     /// static_hit = routed experts that were VRAM-resident at load; eff_hit adds cache hits.
     pub fn logDecodeStats(self: *Ds41MoePager, step: u64) void {
@@ -4509,12 +4560,12 @@ pub const Ds41MoePager = struct {
             }
         }.f;
         std.debug.print("[dsv41-ecache] step={d} slots/layer={d} delta: uniq={d} cold={d} static_hit={d:.1}% cache_hits={d} eff_hit={d:.1}% installs={d} evict={d} overflow={d} | total: uniq={d} static_hit={d:.1}% eff_hit={d:.1}%\n", .{
-            step,                       self.ecache_slots,
-            d[0],                       d[1],
-            100.0 - pct(d[1], d[0]),    d[3],
-            100.0 - pct(d[1] -| d[3], d[0]), d[4],
-            d[5],                       d[2],
-            tot[0],                     100.0 - pct(tot[1], tot[0]),
+            step,                                  self.ecache_slots,
+            d[0],                                  d[1],
+            100.0 - pct(d[1], d[0]),               d[3],
+            100.0 - pct(d[1] -| d[3], d[0]),       d[4],
+            d[5],                                  d[2],
+            tot[0],                                100.0 - pct(tot[1], tot[0]),
             100.0 - pct(tot[1] -| tot[3], tot[0]),
         });
     }

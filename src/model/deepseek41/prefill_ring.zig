@@ -1,6 +1,6 @@
 //! DS41 prefill layer-ahead staging ring (off by default).
 //!
-//! With `HIX2_DS41_GTT_COLD=1` the cold (non-VRAM) experts of every layer live
+//! With `--moe-gtt-cold` the cold (non-VRAM) experts of every layer live
 //! in pinned host memory for good and the MoE GEMMs read them in place over
 //! PCIe. A large prefill chunk touches nearly every expert of every layer, and
 //! the GEMM tiles re-read the same weight bytes once per M-tile, so the same
@@ -12,9 +12,9 @@
 //! verbatim from the pager's own table. Bytes and kernels are unchanged, only
 //! the addresses differ, so the output is identical to the ring-off path.
 //!
-//! Enable: HIX2_DS41_PREFILL_RING=1 (needs HIX2_DS41_GTT_COLD=1).
-//!   HIX2_DS41_PREFILL_RING_LEAD     ring depth in layers (2..8, default 2)
-//!   HIX2_DS41_PREFILL_RING_MIN_ROWS smallest chunk that uses the ring (default 1024)
+//! Enable: `--moe-prefill-ring <lead>` (ring depth in layers, 2..8; needs `--moe-gtt-cold`),
+//! `--moe-prefill-ring-lanes 2` to split each copy over both SDMA engines. Chunks smaller
+//! than 1024 rows do not use the ring.
 //!
 //! Sync, per rank and per step (one prefill chunk):
 //!   begin: host waits for the compute queue to drain (step barrier) and for
@@ -26,9 +26,10 @@
 //!          p+lead into slot (p+lead)%lead == p%lead after moe_done[p].
 //! Every SDMA list waits only on barriers that were already submitted, so the
 //! chain cannot deadlock even if the forward skips a layer's MoE.
+//! Graph capture: the runner quiesces every ring before capture begins, and a captured
+//! step leaves the ring off (nothing submitted or waited on).
 const std = @import("std");
 const abi = @import("abi");
-const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 
@@ -44,20 +45,12 @@ pub const Config = struct {
     lanes: u32 = 1,
 };
 
-fn parseU32(key: [*:0]const u8, def: u32, lo: u32, hi: u32) u32 {
-    const s = util.env.getSlice(key) orelse return def;
-    const v = std.fmt.parseInt(u32, s, 10) catch return def;
-    return std.math.clamp(v, lo, hi);
-}
-
-/// Returns null unless HIX2_DS41_PREFILL_RING=1.
-pub fn configFromEnv() ?Config {
-    const s = util.env.getSlice("HIX2_DS41_PREFILL_RING") orelse return null;
-    if (!std.mem.eql(u8, s, "1")) return null;
+/// `--moe-prefill-ring <lead>` / `--moe-prefill-ring-lanes`: null (off) when lead is 0.
+pub fn configFromOptions(lead: u32, lanes: u32) ?Config {
+    if (lead == 0) return null;
     return .{
-        .lead = parseU32("HIX2_DS41_PREFILL_RING_LEAD", 2, 2, 8),
-        .min_rows = parseU32("HIX2_DS41_PREFILL_RING_MIN_ROWS", 1024, 1, 1 << 20),
-        .lanes = parseU32("HIX2_DS41_PREFILL_RING_LANES", 1, 1, 2),
+        .lead = std.math.clamp(lead, 2, 8),
+        .lanes = std.math.clamp(lanes, 1, 2),
     };
 }
 
@@ -303,8 +296,11 @@ pub const RankRing = struct {
         }
         const sdma_done_b = try allocator.alloc(hal.Signal, n_pos);
         errdefer allocator.free(sdma_done_b);
-        for (sdma_done_b) |*sg| sg.* = try dev.allocSignal(pager.dev_idx);
+        var n_sig_b: usize = 0;
+        errdefer for (sdma_done_b[0..n_sig_b]) |sg| dev.freeSignal(pager.dev_idx, sg);
+        while (n_sig_b < n_pos) : (n_sig_b += 1) sdma_done_b[n_sig_b] = try dev.allocSignal(pager.dev_idx);
         const step_sig = try dev.allocSignal(pager.dev_idx);
+        errdefer dev.freeSignal(pager.dev_idx, step_sig);
         const issued = try allocator.alloc(bool, n_pos);
         @memset(issued, false);
 

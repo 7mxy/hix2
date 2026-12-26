@@ -258,6 +258,27 @@ pub fn dsparkTargetSlotForLayer(mc: *const model_config.ModelConfig, layer_idx: 
     return null;
 }
 
+/// DeepSeek-V4.1 TP=N host-RAM expert offload options (`hix2 serve --moe-*`, `--prompt-tail`,
+/// `--engram-io-threads`). Every option is off by default; they only apply with the MoE pager.
+pub const Ds41OffloadOptions = struct {
+    /// Cold experts live in GPU-mapped host memory (GTT) and the kernels read them in place.
+    gtt_cold: bool = false,
+    /// JSON `[layer][expert]` routing counts; the hottest experts take the VRAM slots.
+    expert_order_path: ?[]const u8 = null,
+    /// Decode: VRAM scratch slots for this step's routed GTT-cold experts (0 = off, needs gtt_cold).
+    decode_stage_slots: u32 = 0,
+    /// Decode: persistent per-layer VRAM cache slots (0 = off, needs decode_stage_slots).
+    expert_cache_slots: u32 = 0,
+    /// Prefill: layers staged ahead into the VRAM ring (0 = off, needs gtt_cold).
+    prefill_ring_lead: u32 = 0,
+    /// Prefill ring copy engines (1 or 2 SDMA lanes).
+    prefill_ring_lanes: u32 = 1,
+    /// Cold prompts: early chunks skip the upper layers no later token reads.
+    prompt_tail: bool = false,
+    /// Engram row-read threads (0 = default).
+    engram_io_threads: u32 = 0,
+};
+
 pub const PromptTailPlan = struct {
     prefix_layers: usize,
     full_tail_rows: usize,

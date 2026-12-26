@@ -112,6 +112,15 @@ pub const CliConfig = struct {
     host_embed_opt: ?bool = null,
     spill_dir: ?[]const u8 = null,
     moe_ssd_cache: ?[]const u8 = null,
+    /// DeepSeek-V4.1 TP host-RAM expert offload (`--moe-gtt-cold` and friends).
+    moe_gtt_cold: bool = false,
+    moe_expert_order: ?[]const u8 = null,
+    moe_decode_stage: u32 = 0,
+    moe_expert_cache: u32 = 0,
+    moe_prefill_ring: u32 = 0,
+    moe_prefill_ring_lanes: u32 = 1,
+    prompt_tail: bool = false,
+    engram_io_threads: u32 = 0,
     speculator_mode: spec.SpeculatorMode = .auto,
     suffix_spec_mode: spec.SuffixSpecMode = .off,
     mtp_steps: spec.MtpStepsMode = .auto,
@@ -352,7 +361,11 @@ fn isKnownOption(s: []const u8) bool {
         "--kv-o1-budget",      "--gpu-memory-utilization",
         "--ram-budget-mb",     "--moe-offload-pct",           "--spill-dir",
         "--moe-ssd-cache",     "--speculator",                "--spec-suffix",
-        "--mtp-steps",         "--no-vision",                 "--lm-head-i8",                "--spotlight",
+        "--moe-gtt-cold",      "--moe-expert-order",          "--moe-decode-stage",
+        "--moe-expert-cache",  "--moe-prefill-ring",          "--moe-prefill-ring-lanes",
+        "--prompt-tail",       "--engram-io-threads",
+        "--mtp-steps",         "--no-vision",                 "--lm-head-i8",
+        "--spotlight",
         "--spotlight-head",    "--allow-no-engram",           "--mtp-model",
         "--dflash2-model",     "--solospec-adapter",          "--solospec-lossy-topk",
         "--solospec-litetree", "--solospec-block",            "--prune-safetensors",
@@ -765,6 +778,29 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.spill_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--moe-ssd-cache")) {
         c.moe_ssd_cache = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--moe-gtt-cold")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.moe_gtt_cold = true;
+    } else if (std.mem.eql(u8, sp.flag, "--moe-expert-order")) {
+        c.moe_expert_order = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--moe-decode-stage")) {
+        c.moe_decode_stage = try parseIntRange(u32, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 128);
+    } else if (std.mem.eql(u8, sp.flag, "--moe-expert-cache")) {
+        c.moe_expert_cache = try parseIntRange(u32, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 256);
+    } else if (std.mem.eql(u8, sp.flag, "--moe-prefill-ring")) {
+        const lead = try parseIntRange(u32, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 8);
+        if (lead == 1) {
+            try out.print("Error: --moe-prefill-ring takes 0 (off) or a depth of 2..8 layers\n", .{});
+            return error.InvalidArgs;
+        }
+        c.moe_prefill_ring = lead;
+    } else if (std.mem.eql(u8, sp.flag, "--moe-prefill-ring-lanes")) {
+        c.moe_prefill_ring_lanes = try parseIntRange(u32, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 1, 2);
+    } else if (std.mem.eql(u8, sp.flag, "--prompt-tail")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.prompt_tail = true;
+    } else if (std.mem.eql(u8, sp.flag, "--engram-io-threads")) {
+        c.engram_io_threads = try parseIntRange(u32, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 128);
     } else if (std.mem.eql(u8, sp.flag, "--speculator")) {
         const sm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.speculator_mode = spec.parseSpeculatorMode(sm_s) catch {
@@ -1250,6 +1286,14 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --kv-o1-budget <tokens>           Tier-0 exact VRAM KV token budget per seq when --kv-o1 != off (min: 256, default: 4096)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --moe-ssd-cache <dir>             NVMe/SSD cold MoE expert cache dir (auto-enables 4KiB O_DIRECT + io_uring + P2PDMA probe; default: off)
+            \\  --moe-gtt-cold                    DeepSeek-V4.1 offload: cold experts stay in GPU-mapped host RAM, read in place (default: off)
+            \\  --moe-expert-order <json>         DeepSeek-V4.1 offload: [layer][expert] routing counts; hottest experts take VRAM slots
+            \\  --moe-decode-stage <0..128>       DeepSeek-V4.1 offload: VRAM scratch slots for a step's routed cold experts (needs --moe-gtt-cold; default: 0)
+            \\  --moe-expert-cache <0..256>       DeepSeek-V4.1 offload: per-layer VRAM LRU slots for cold experts (needs --moe-decode-stage; default: 0)
+            \\  --moe-prefill-ring <0|2..8>       DeepSeek-V4.1 offload: prefill stages cold experts this many layers ahead (needs --moe-gtt-cold; default: 0)
+            \\  --moe-prefill-ring-lanes <1|2>    DeepSeek-V4.1 offload: SDMA engines per prefill-ring copy (default: 1)
+            \\  --prompt-tail                     DeepSeek-V4.1: cold prompts skip upper layers no later token reads (exact; default: off)
+            \\  --engram-io-threads <n>           DeepSeek-V4.1 Engram row-read threads (0 = auto, default: 0)
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
             \\  --spec-suffix <auto|on|off>       Zero-VRAM suffix automaton + token recycling cascade (default: off; serve wiring pending)
@@ -1452,6 +1496,37 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try applyArgs(&c, &it, &dw);
         try std.testing.expectEqual(Command.help, c.command);
         try std.testing.expect(c.show_help);
+    }
+
+    // DeepSeek-V4.1 offload flags
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "serve",                     "/models/ds41",
+            "--moe-gtt-cold",            "--moe-expert-order",
+            "/tmp/order.json",           "--moe-decode-stage",
+            "32",                        "--moe-expert-cache=8",
+            "--moe-prefill-ring",        "2",
+            "--moe-prefill-ring-lanes",  "2",
+            "--prompt-tail",             "--engram-io-threads",
+            "32",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expect(c.moe_gtt_cold);
+        try std.testing.expectEqualStrings("/tmp/order.json", c.moe_expert_order.?);
+        try std.testing.expectEqual(@as(u32, 32), c.moe_decode_stage);
+        try std.testing.expectEqual(@as(u32, 8), c.moe_expert_cache);
+        try std.testing.expectEqual(@as(u32, 2), c.moe_prefill_ring);
+        try std.testing.expectEqual(@as(u32, 2), c.moe_prefill_ring_lanes);
+        try std.testing.expect(c.prompt_tail);
+        try std.testing.expectEqual(@as(u32, 32), c.engram_io_threads);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/models/ds41", "--moe-prefill-ring", "1" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
     }
 
     // serve with positional model + minimal flags

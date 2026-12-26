@@ -699,6 +699,8 @@ pub const CommonServeOpts = struct {
     gpu_mem_util: f64,
     max_seq_len_opt: ?usize,
     prefill_chunk_opt: ?usize = null,
+    /// DeepSeek-V4.1 TP host-RAM expert offload options (`--moe-gtt-cold` and friends).
+    ds41_offload: ds41_engine.Ds41OffloadOptions = .{},
     max_active_seqs: usize,
     ram_budget_mb: usize = 0,
     moe_offload_pct: ?u8 = null,
@@ -2598,8 +2600,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .host_embed = (c.host_embed_opt == @as(?bool, true)),
         .kv_resident_tokens = dsv41_kv_ring,
         .kv_i8 = dsv41_kv_i8,
-        // HIX2_DS41_ALLOW_EAGER=1: allow eager decode (needed when the MoE pager disables AQL graphs).
-        .enforce_zero_eager_decode = (c.topo.backend != .metal) and !std.mem.eql(u8, util_mod.env.getSlice("HIX2_DS41_ALLOW_EAGER") orelse "0", "1"),
+        .enforce_zero_eager_decode = (c.topo.backend != .metal),
+        .ds41_offload = c.ds41_offload,
     };
 
     var spill = SpillPaths{ .allocator = c.allocator };
@@ -2746,13 +2748,29 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         const full_weights: u64 = if (ecfg.host_embed) base_full_weights -| fp.embed_bytes else base_full_weights;
         const off_weights: u64 = if (ecfg.host_embed) base_off_weights -| fp.embed_bytes else base_off_weights;
 
+        // GTT-cold extras live outside the expert slot pool, so the pool must leave room.
+        const ds41_gtt_extra: u64 = if (ecfg.ds41_offload.gtt_cold) blk_gx: {
+            const stage = ecfg.ds41_offload.decode_stage_slots;
+            break :blk_gx expert_pager.Ds41MoePager.computeGttExtraVramBytes(
+                fp.layer_geoms.len,
+                fp.tp_plan.n_experts_local,
+                max_pb,
+                stage,
+                if (stage > 0) ecfg.ds41_offload.expert_cache_slots else 0,
+                ecfg.ds41_offload.prefill_ring_lead,
+            );
+        } else 0;
+        if (ds41_gtt_extra > 0) {
+            try out.print("[hix2-serve] deepseek41 GTT-cold offload reserves {d} MiB/rank VRAM for stage/cache/ring\n", .{ds41_gtt_extra >> 20});
+        }
+
         if (!offload_plan.can_fit) {
             ecfg.max_chunk = dsv41_chunk;
             while (true) {
                 const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
                 kv_per_slot = fl.kv;
                 scratch_b = fl.scratch;
-                const fixed_floor = fl.floor;
+                const fixed_floor = fl.floor +| ds41_gtt_extra;
                 const desired_kv_floor = scratch_b +| mtp_fp.runtimeBytes() +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot);
                 wait_target = if (explicit_moe_mb) |mb|
                     (if (mb > 0) off_weights +| fixed_floor +| (@as(u64, mb) * 1024 * 1024) else full_weights +| fixed_floor)
@@ -2800,13 +2818,16 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                     .min_slots_per_layer = min_vram_slots,
                 },
             );
+            // GTT-cold experts are pinned host memory in 1 GiB chunks and cannot spill to disk.
+            const gtt_cold = ecfg.ds41_offload.gtt_cold;
+            const cold_backing_bytes: u64 = if (gtt_cold) per_rank_cold_bytes +| (1024 * 1024 * 1024) else per_rank_cold_bytes;
             const ram_check = resolveDs41HostRamCheck(
                 mem_avail,
                 c.ram_budget_mb,
                 c.tp_world,
-                per_rank_cold_bytes,
+                cold_backing_bytes,
                 active_host_embed_bytes,
-                c.spill_dir != null,
+                c.spill_dir != null and !gtt_cold,
             );
             if (!ram_check.ok) {
                 try out.print(

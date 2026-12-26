@@ -1954,7 +1954,7 @@ void hix2_ds41_clamped_swiglu_fwht_i8_cta(Hix2Ds41ClampedSwigluFwhtCtaArgs a) {
         wave, lane, tid, a.gate_va, a.up_va, a.out_i8_va, a.out_sc_va, s_red);
 }
 
-/* ---- Decode stage of cold GTT experts into a VRAM scratch ring (HIX2_DS41_DECODE_STAGE) ---- */
+/* ---- Decode stage of cold GTT experts into a VRAM scratch ring (--moe-decode-stage) ---- */
 /* Descriptors are copied as 13 aligned 64-bit words, not as a struct value: a 104-byte struct
  * temporary is kept in private memory (scratch) by the gfx1011 backend. */
 static_assert(sizeof(Hix2Hi2V6Desc) == 13u * sizeof(uint64_t), "Hix2Hi2V6Desc word copy");
@@ -2059,7 +2059,7 @@ void hix2_ds41_decode_stage_copy(Hix2Ds41DecodeStageArgs a) {
     }
 }
 
-/* ---- Persistent decode expert cache (HIX2_DS41_EXPERT_CACHE) ----
+/* ---- Persistent decode expert cache (--moe-expert-cache) ----
  * Like hix2_ds41_decode_stage_setup, but routed cold experts are installed into this layer's
  * cache slots and stay there (descriptors keep pointing at the cache) until evicted by a
  * least-recently-used choice among slots not used in this step. Only overflow goes to the

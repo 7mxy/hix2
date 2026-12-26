@@ -23,6 +23,7 @@ const mla_kvstream = @import("mla_kvstream.zig");
 const mtp_mod = @import("mtp.zig");
 const ds41_weights = @import("weights.zig");
 const ds41_runner = @import("runner.zig");
+const prefill_ring = @import("prefill_ring.zig");
 
 const SPOTLIGHT_MLA_KV_FP16: u32 = 0;
 const SPOTLIGHT_MLA_KV_INT8_G32: u32 = 1;
@@ -37,6 +38,8 @@ pub fn maxBatchSlotsFor(
 ) usize {
     return @min(max_batch_slots, mla_kvstream.deriveMaxBatchSlots(target_spec, mc, active_elem_bytes, vram_ring_budget_bytes));
 }
+
+pub const Ds41OffloadOptions = ds41_cfg.Ds41OffloadOptions;
 
 pub const EngineConfig = struct {
     max_seq_len: u32 = 262_144,
@@ -58,6 +61,8 @@ pub const EngineConfig = struct {
     kv_i8: bool = false,
     enforce_zero_eager_decode: bool = false,
     spotlight_head_path: ?[]const u8 = null,
+    /// TP host-RAM expert offload options (`--moe-gtt-cold` and friends); all off by default.
+    ds41_offload: ds41_cfg.Ds41OffloadOptions = .{},
 };
 
 pub const SpotlightMlaKernels = struct {
@@ -231,6 +236,7 @@ pub const DeepSeek41Engine = struct {
             .speculator_mode = cfg.speculator_mode,
             .moe_offload_pct = cfg.moe_offload_pct,
             .host_embed = cfg.host_embed,
+            .engram_io_threads = cfg.ds41_offload.engram_io_threads,
         };
         var rank_ocfgs: [abi.HIX2_TP_MAX_WORLD]?expert_pager.MoeOffloadConfig = @splat(null);
         for (dev_indices, 0..) |dev_i, ri| {
@@ -244,6 +250,10 @@ pub const DeepSeek41Engine = struct {
                     .vram_budget_mb = cfg.moe_offload_vram_mb,
                     .ram_budget_mb = cfg.moe_offload_ram_mb,
                     .disk_path = disk_paths[ri],
+                    .ds41_expert_order_path = cfg.ds41_offload.expert_order_path,
+                    .ds41_gtt_cold = cfg.ds41_offload.gtt_cold,
+                    .ds41_decode_stage_slots = cfg.ds41_offload.decode_stage_slots,
+                    .ds41_expert_cache_slots = cfg.ds41_offload.expert_cache_slots,
                 };
             }
         }
@@ -383,6 +393,10 @@ pub const DeepSeek41Engine = struct {
             .kv_resident_tokens = eff_kv_ring,
             .kv_i8 = eff_kv_i8,
             .enforce_zero_eager_decode = cfg.enforce_zero_eager_decode and (backend_kind != .metal and backend_kind != .cpu),
+            .prefill_ring = if (cfg.ds41_offload.gtt_cold)
+                prefill_ring.configFromOptions(cfg.ds41_offload.prefill_ring_lead, cfg.ds41_offload.prefill_ring_lanes)
+            else
+                null,
         };
         var rn = try ds41_runner.Runner.initEx(
             allocator,
@@ -517,7 +531,7 @@ pub const DeepSeek41Engine = struct {
         else
             false;
         var prompt_tail: ?ds41_cfg.PromptTailPlan = null;
-        if (util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_prompt_tail) orelse "0")) {
+        if (cfg.ds41_offload.prompt_tail) {
             if (backend_kind == .kfd_aql and w_ranks[0].quant_mode == .hi2_v6) {
                 const draft_block = if (mtp_rt_opt) |mr| mr.mw.block_size else 0;
                 prompt_tail = ds41_cfg.PromptTailPlan.forModel(&w_ranks[0].mc, draft_block);

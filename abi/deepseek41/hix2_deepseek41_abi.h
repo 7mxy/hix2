@@ -128,7 +128,7 @@ struct Hix2Ds41DecodeStageArgs {
     uint32_t slot_stride;   /* bytes, multiple of 256 */
 };
 
-/* Persistent decode expert cache (HIX2_DS41_EXPERT_CACHE, needs the decode stage).
+/* Persistent decode expert cache (--moe-expert-cache, needs the decode stage).
  * cstate = uint32_t[8 + 2*n_cache]: {clock, cum_hits, cum_installs, cum_evictions, 0,0,0,0,
  *          tag[n_cache] (eid or 0xffffffff), last[n_cache] (clock of last use)}.
  * copy   = uint32_t[1 + 3*(n_cache + n_scratch)]: {n, {eid, dst_lo, dst_hi}...}. */

@@ -9,6 +9,7 @@
 //!   6. `v_dual_*` VOPD dual-issue VALU ratio report (with optional `--min-vopd-pct`)
 
 const std = @import("std");
+pub const occupancy_ratchet = @import("occupancy_ratchet.zig");
 
 pub const Severity = enum {
     warn,
@@ -817,6 +818,61 @@ fn writeJsonStr(w: anytype, s: []const u8) !void {
     try w.writeByte('"');
 }
 
+pub fn runSourceCeilingRatchet(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    report: *LintReport,
+) !occupancy_ratchet.SourceRatchetReport {
+    var src_rep = try occupancy_ratchet.scanHipDirAgainstCeilings(
+        allocator,
+        io,
+        root,
+        &occupancy_ratchet.BASELINE_SOURCE_CEILINGS,
+    );
+    errdefer src_rep.deinit(allocator);
+
+    report.files_scanned += src_rep.files_scanned;
+    for (src_rep.violations.items) |v| {
+        const rule = if (v.is_new_file) "source_new_raw_intrinsic" else "source_ceiling_regression";
+        var buf: [256]u8 = undefined;
+        const msg = try std.fmt.bufPrint(
+            &buf,
+            "{s}: {d} > ceiling {d}",
+            .{ v.kind.label(), v.actual, v.ceiling },
+        );
+        try addFinding(allocator, report, .err, rule, v.path, 0, msg);
+    }
+    return src_rep;
+}
+
+pub fn runOccupancyLogRatchet(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    log_path: []const u8,
+    default_mcpu: []const u8,
+    report: *LintReport,
+) !occupancy_ratchet.OccupancyRatchetReport {
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, log_path, allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(data);
+
+    var occ_rep = try occupancy_ratchet.checkIsaOutputAgainstBaselines(
+        allocator,
+        data,
+        default_mcpu,
+        &occupancy_ratchet.GOLDEN_OCCUPANCY_BASELINES,
+    );
+    errdefer occ_rep.deinit(allocator);
+
+    report.files_scanned += 1;
+    for (occ_rep.violations.items) |v| {
+        var path_buf: [192]u8 = undefined;
+        const loc = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ v.arch, v.kernel });
+        try addFinding(allocator, report, .err, v.kind.label(), loc, 0, v.detail);
+    }
+    return occ_rep;
+}
+
 pub fn runCli(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -831,6 +887,9 @@ pub fn runCli(
     var strict = false;
     var warn_only = false;
     var min_vopd_pct: ?f64 = null;
+    var check_source_ceilings = false;
+    var occupancy_log_path: ?[]const u8 = null;
+    var mcpu: []const u8 = "gfx1030";
 
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--root")) {
@@ -850,6 +909,18 @@ pub fn runCli(
                 return 2;
             };
             min_vopd_pct = std.fmt.parseFloat(f64, v) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--check-source-ceilings")) {
+            check_source_ceilings = true;
+        } else if (std.mem.eql(u8, arg, "--check-occupancy-log")) {
+            occupancy_log_path = it.next() orelse {
+                try err_w.writeAll("lint-sched: missing value for --check-occupancy-log\n");
+                return 2;
+            };
+        } else if (std.mem.eql(u8, arg, "--mcpu")) {
+            mcpu = it.next() orelse {
+                try err_w.writeAll("lint-sched: missing value for --mcpu\n");
+                return 2;
+            };
         } else if (std.mem.eql(u8, arg, "--strict")) {
             strict = true;
         } else if (std.mem.eql(u8, arg, "--warn-only")) {
@@ -857,7 +928,7 @@ pub fn runCli(
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir lint-sched [--root <dir>] [--path <file-or-dir> ...] [--min-vopd-pct <pct>] [--strict] [--warn-only] [--json]\n");
+            try out.writeAll("Usage: kir lint-sched [--root <dir>] [--path <file-or-dir> ...] [--min-vopd-pct <pct>] [--check-source-ceilings] [--check-occupancy-log <path>] [--mcpu <arch>] [--strict] [--warn-only] [--json]\n");
             return 0;
         } else {
             try err_w.print("Unknown lint-sched flag: {s}\n", .{arg});
@@ -868,21 +939,36 @@ pub fn runCli(
     var report = LintReport{};
     defer report.deinit(allocator);
 
-    if (paths.items.len == 0) {
-        const default_dir = try std.fmt.allocPrint(allocator, "{s}/kernels/hip", .{root});
-        defer allocator.free(default_dir);
-        try lintDirRecursive(allocator, io, &report, default_dir);
-    } else {
-        for (paths.items) |p| {
-            const st = try std.Io.Dir.cwd().statFile(io, p, .{});
-            if (st.kind == .directory) {
-                try lintDirRecursive(allocator, io, &report, p);
-            } else {
-                const data = try std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(16 * 1024 * 1024));
-                defer allocator.free(data);
-                try lintText(allocator, &report, p, data);
+    const ratchet_only = (check_source_ceilings or occupancy_log_path != null) and paths.items.len == 0;
+    if (!ratchet_only) {
+        if (paths.items.len == 0) {
+            const default_dir = try std.fmt.allocPrint(allocator, "{s}/kernels/hip", .{root});
+            defer allocator.free(default_dir);
+            try lintDirRecursive(allocator, io, &report, default_dir);
+        } else {
+            for (paths.items) |p| {
+                const st = try std.Io.Dir.cwd().statFile(io, p, .{});
+                if (st.kind == .directory) {
+                    try lintDirRecursive(allocator, io, &report, p);
+                } else {
+                    const data = try std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(16 * 1024 * 1024));
+                    defer allocator.free(data);
+                    try lintText(allocator, &report, p, data);
+                }
             }
         }
+    }
+
+    var src_rep_opt: ?occupancy_ratchet.SourceRatchetReport = null;
+    defer if (src_rep_opt) |*sr| sr.deinit(allocator);
+    if (check_source_ceilings) {
+        src_rep_opt = try runSourceCeilingRatchet(allocator, io, root, &report);
+    }
+
+    var occ_rep_opt: ?occupancy_ratchet.OccupancyRatchetReport = null;
+    defer if (occ_rep_opt) |*orr| orr.deinit(allocator);
+    if (occupancy_log_path) |log_path| {
+        occ_rep_opt = try runOccupancyLogRatchet(allocator, io, log_path, mcpu, &report);
     }
 
     var vopd_failed = false;
@@ -957,6 +1043,12 @@ pub fn runCli(
             );
         }
         try out.writeByte('\n');
+        if (src_rep_opt) |sr| {
+            try occupancy_ratchet.formatSourceRatchetReport(out, sr);
+        }
+        if (occ_rep_opt) |orr| {
+            try occupancy_ratchet.formatOccupancyRatchetReport(out, orr);
+        }
     }
 
     if (warn_only) return 0;
@@ -1123,4 +1215,56 @@ test "lint-sched flags raw nontemporal builtins outside hix2_kir_*.h and counts 
     try std.testing.expectEqual(@as(usize, 2), asm_rep.mall.load_dlc);
     try std.testing.expectEqual(@as(usize, 1), asm_rep.mall.load_glc);
     try std.testing.expectEqual(@as(usize, 1), asm_rep.mall.store_slc);
+}
+
+test "lint-sched wires live source-ceiling and occupancy-log ratchets" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Live source-ceiling ratchet against repo kernels/hip/ passes with 0 findings.
+    var src_lint = LintReport{};
+    defer src_lint.deinit(allocator);
+    var src_rep = try runSourceCeilingRatchet(allocator, io, ".", &src_lint);
+    defer src_rep.deinit(allocator);
+    try std.testing.expect(src_rep.passed());
+    try std.testing.expectEqual(@as(usize, 0), src_lint.errorCount(false));
+
+    // 2. Occupancy-log ratchet catches a real GOLDEN_OCCUPANCY_BASELINES regression from a log file.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_text =
+        \\[ISA-AUDIT PASS] hix2_dense_gemv_f16_smalln: wave=32 vgpr=65/65 (kd=65, 16w/simd) sgpr=40 spill=0v/0s lds=0B scratch=0B
+        \\{"kernel":"hix2_dense_gemv_f16","mcpu":"gfx1011","vgpr":48,"kd_vgpr":48,"sgpr":32,"lds_bytes":0,"scratch_bytes":0,"vgpr_spill":0,"sgpr_spill":0,"vgpr_waves_per_simd":20,"lds_waves_per_simd":null,"effective_waves_per_simd":20}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "check_isa.log", .data = log_text });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const log_path = try std.fmt.allocPrint(allocator, "{s}/check_isa.log", .{path_buf[0..tmp_len]});
+    defer allocator.free(log_path);
+
+    var occ_lint = LintReport{};
+    defer occ_lint.deinit(allocator);
+    var occ_rep = try runOccupancyLogRatchet(allocator, io, log_path, "gfx1030", &occ_lint);
+    defer occ_rep.deinit(allocator);
+    try std.testing.expect(!occ_rep.passed());
+    try std.testing.expectEqual(@as(usize, 1), occ_lint.errorCount(false));
+    try std.testing.expectEqualStrings("occupancy_drop", occ_lint.findings.items[0].rule);
+
+    // 3. Empty / error-only occupancy log fails closed with no_metrics.
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty_err.log", .data = "[ISA-AUDIT FAIL] k: broken hsaco\n" });
+    const empty_log_path = try std.fmt.allocPrint(allocator, "{s}/empty_err.log", .{path_buf[0..tmp_len]});
+    defer allocator.free(empty_log_path);
+
+    var empty_lint = LintReport{};
+    defer empty_lint.deinit(allocator);
+    var empty_rep = try runOccupancyLogRatchet(allocator, io, empty_log_path, "gfx1030", &empty_lint);
+    defer empty_rep.deinit(allocator);
+    try std.testing.expect(!empty_rep.passed());
+    try std.testing.expectEqual(@as(usize, 1), empty_lint.errorCount(false));
+    try std.testing.expectEqualStrings("no_metrics", empty_lint.findings.items[0].rule);
+}
+
+test {
+    _ = occupancy_ratchet;
+    std.testing.refAllDecls(occupancy_ratchet);
 }

@@ -33,6 +33,7 @@ const MarkerKind = enum {
 
 const Marker = struct {
     index: usize,
+    len: usize,
     kind: MarkerKind,
 };
 
@@ -46,6 +47,10 @@ const Marker = struct {
 pub const Parser = struct {
     allocator: std.mem.Allocator,
     enabled: bool,
+    think_open_marker: []const u8 = think_open,
+    think_close_marker: []const u8 = think_close,
+    tool_open_marker: []const u8 = tool_call_marker,
+    extra_tool_markers: []const []const u8 = &.{},
     in_reasoning: bool = false,
     saw_reasoning: bool = false,
     tool_calls_started: bool = false,
@@ -54,6 +59,24 @@ pub const Parser = struct {
 
     pub fn init(allocator: std.mem.Allocator, enabled: bool) Parser {
         return .{ .allocator = allocator, .enabled = enabled };
+    }
+
+    pub fn initWithMarkers(
+        allocator: std.mem.Allocator,
+        enabled: bool,
+        think_open_marker: []const u8,
+        think_close_marker: []const u8,
+        tool_open_marker: []const u8,
+        extra_tool_markers: []const []const u8,
+    ) Parser {
+        return .{
+            .allocator = allocator,
+            .enabled = enabled,
+            .think_open_marker = think_open_marker,
+            .think_close_marker = think_close_marker,
+            .tool_open_marker = tool_open_marker,
+            .extra_tool_markers = extra_tool_markers,
+        };
     }
 
     pub fn deinit(self: *Parser) void {
@@ -90,16 +113,22 @@ pub const Parser = struct {
     }
 
     fn markerAt(self: *const Parser, text: []const u8) ?Marker {
-        const open_idx = std.mem.indexOf(u8, text, think_open);
-        const close_idx = std.mem.indexOf(u8, text, think_close);
-        const tool_idx = if (self.tools_enabled) std.mem.indexOf(u8, text, tool_call_marker) else null;
         var found: ?Marker = null;
-        if (open_idx) |index| found = .{ .index = index, .kind = .think_open };
-        if (close_idx) |index| {
-            if (found == null or index < found.?.index) found = .{ .index = index, .kind = .think_close };
+        if (std.mem.indexOf(u8, text, self.think_open_marker)) |index| {
+            found = .{ .index = index, .len = self.think_open_marker.len, .kind = .think_open };
         }
-        if (tool_idx) |index| {
-            if (found == null or index < found.?.index) found = .{ .index = index, .kind = .tool_calls };
+        if (std.mem.indexOf(u8, text, self.think_close_marker)) |index| {
+            if (found == null or index < found.?.index) found = .{ .index = index, .len = self.think_close_marker.len, .kind = .think_close };
+        }
+        if (self.tools_enabled) {
+            if (std.mem.indexOf(u8, text, self.tool_open_marker)) |index| {
+                if (found == null or index < found.?.index) found = .{ .index = index, .len = self.tool_open_marker.len, .kind = .tool_calls };
+            }
+            for (self.extra_tool_markers) |extra| {
+                if (std.mem.indexOf(u8, text, extra)) |index| {
+                    if (found == null or index < found.?.index) found = .{ .index = index, .len = extra.len, .kind = .tool_calls };
+                }
+            }
         }
         return found;
     }
@@ -107,10 +136,11 @@ pub const Parser = struct {
     /// Length of the longest suffix which could become a marker when more
     /// input arrives. Full markers are handled by `markerAt` before this call.
     fn partialMarkerSuffixLen(self: *const Parser, text: []const u8) usize {
-        const markers = [_][]const u8{ think_open, think_close, tool_call_marker };
-        const marker_count: usize = if (self.tools_enabled) markers.len else 2;
         var best: usize = 0;
-        for (markers[0..marker_count]) |marker| {
+        const base = [_][]const u8{ self.think_open_marker, self.think_close_marker, self.tool_open_marker };
+        const count: usize = if (self.tools_enabled) base.len else 2;
+        for (base[0..count]) |marker| {
+            if (marker.len <= 1) continue;
             const max_len = @min(marker.len - 1, text.len);
             var len = max_len;
             while (len > 0) : (len -= 1) {
@@ -121,15 +151,21 @@ pub const Parser = struct {
                 if (len == 1) break;
             }
         }
+        if (self.tools_enabled) {
+            for (self.extra_tool_markers) |marker| {
+                if (marker.len <= 1) continue;
+                const max_len = @min(marker.len - 1, text.len);
+                var len = max_len;
+                while (len > 0) : (len -= 1) {
+                    if (std.mem.eql(u8, text[text.len - len ..], marker[0..len])) {
+                        best = @max(best, len);
+                        break;
+                    }
+                    if (len == 1) break;
+                }
+            }
+        }
         return best;
-    }
-
-    fn markerLen(kind: MarkerKind) usize {
-        return switch (kind) {
-            .think_open => think_open.len,
-            .think_close => think_close.len,
-            .tool_calls => tool_call_marker.len,
-        };
     }
 
     fn compactPending(self: *Parser, consumed: usize) void {
@@ -169,7 +205,7 @@ pub const Parser = struct {
             const remaining = self.pending.items[consumed..];
             if (self.markerAt(remaining)) |marker| {
                 try appendSegment(&segments, self.allocator, if (self.in_reasoning) .reasoning else .content, remaining[0..marker.index]);
-                const len = markerLen(marker.kind);
+                const len = marker.len;
                 if (marker.kind == .tool_calls) {
                     // Close any open reasoning block and forward the complete
                     // tool envelope, including its arguments, unchanged.

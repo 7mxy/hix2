@@ -7,6 +7,7 @@ const video_container = @import("video_container.zig");
 const vcn = @import("../hal/vcn.zig");
 const telemetry = @import("../gpu/telemetry.zig");
 const mistral5_tools = @import("../model/mistral5/tools.zig");
+const tool_calls_mod = @import("tool_calls.zig");
 
 pub const SamplingParams = util.sampling.SamplingParams;
 pub const ChatTemplate = model_config.ChatTemplateKind;
@@ -28,6 +29,7 @@ pub const RouteKind = enum {
     spotlight,
     decisions_probe,
     decisions,
+    cors_preflight,
     not_found,
 };
 
@@ -85,6 +87,7 @@ pub const ParsedApiRequest = struct {
     sampling: SamplingParams,
     include_usage: bool = false,
     allow_native_tools: bool = false,
+    emit_anthropic_thinking: bool = false,
 
     pub fn deinit(self: *ParsedApiRequest) void {
         self.allocator.free(self.model_name);
@@ -94,9 +97,27 @@ pub const ParsedApiRequest = struct {
     }
 };
 
+fn isDecisionPath(path: []const u8) bool {
+    return std.mem.eql(u8, path, "/v1/decisions") or
+        std.mem.eql(u8, path, "/decisions/v1/systemone") or
+        std.mem.eql(u8, path, "/v1/systemone") or
+        std.mem.eql(u8, path, "/alpha/decisions");
+}
+
+fn isCorsPath(path: []const u8) bool {
+    return std.mem.eql(u8, path, "/v1/spotlight") or
+        isDecisionPath(path) or
+        std.mem.eql(u8, path, "/v1/chat/completions") or
+        std.mem.eql(u8, path, "/v1/completions") or
+        std.mem.eql(u8, path, "/v1/messages") or
+        std.mem.eql(u8, path, "/v1/models") or
+        std.mem.eql(u8, path, "/health");
+}
+
 pub fn matchRoute(method: []const u8, target: []const u8) RouteKind {
     const q = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
     const path = target[0..q];
+    if (std.mem.eql(u8, method, "OPTIONS") and isCorsPath(path)) return .cors_preflight;
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) return .health;
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models")) return .models;
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/metrics")) return .metrics;
@@ -106,8 +127,8 @@ pub fn matchRoute(method: []const u8, target: []const u8) RouteKind {
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/messages")) return .anthropic_messages;
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/spotlight")) return .spotlight_probe;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/spotlight")) return .spotlight;
-    if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/decisions") or std.mem.eql(u8, path, "/decisions/v1/systemone"))) return .decisions_probe;
-    if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/decisions") or std.mem.eql(u8, path, "/decisions/v1/systemone"))) return .decisions;
+    if (std.mem.eql(u8, method, "GET") and isDecisionPath(path)) return .decisions_probe;
+    if (std.mem.eql(u8, method, "POST") and isDecisionPath(path)) return .decisions;
     return .not_found;
 }
 
@@ -434,7 +455,186 @@ fn appendChatTurn(
     return appendChatTurnEx(allocator, prompt, role, content_val, images, opts, null, null, null);
 }
 
-fn appendChatTurnEx(
+fn extractReasoningText(reasoning_content: ?std.json.Value, reasoning: ?std.json.Value) !?[]const u8 {
+    if (reasoning_content) |rc| {
+        if (rc != .null) {
+            if (rc != .string) return error.InvalidJsonBody;
+            return rc.string;
+        }
+    }
+    if (reasoning) |r| {
+        if (r != .null) {
+            if (r != .string) return error.InvalidJsonBody;
+            return r.string;
+        }
+    }
+    return null;
+}
+
+/// Resolve the tool name for a `tool` / `tool_result` message by checking an explicit
+/// `name` field first, then matching `tool_call_id` / `tool_use_id` against prior assistant
+/// `tool_calls` (OpenAI) or `tool_use` content blocks (Anthropic).
+fn resolveToolName(messages: []const std.json.Value, explicit_name: ?[]const u8, call_id: ?[]const u8) []const u8 {
+    if (explicit_name) |n| if (n.len > 0) return n;
+    if (call_id) |cid| if (cid.len > 0) {
+        for (messages) |mv| {
+            const mo = switch (mv) {
+                .object => |o| o,
+                else => continue,
+            };
+            if (mo.get("tool_calls")) |tcv| {
+                if (tcv == .array) {
+                    for (tcv.array.items) |item| {
+                        if (item != .object) continue;
+                        const id_v = item.object.get("id") orelse continue;
+                        if (id_v != .string or !std.mem.eql(u8, id_v.string, cid)) continue;
+                        const fn_obj = if (item.object.get("function")) |fv| (if (fv == .object) fv.object else continue) else item.object;
+                        if (fn_obj.get("name")) |nv| if (nv == .string and nv.string.len > 0) return nv.string;
+                    }
+                }
+            }
+            if (mo.get("content")) |cv| {
+                if (cv == .array) {
+                    for (cv.array.items) |part| {
+                        if (part != .object) continue;
+                        const pt = if (part.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                        if (!std.mem.eql(u8, pt, "tool_use")) continue;
+                        const id_v = part.object.get("id") orelse continue;
+                        if (id_v != .string or !std.mem.eql(u8, id_v.string, cid)) continue;
+                        if (part.object.get("name")) |nv| if (nv == .string and nv.string.len > 0) return nv.string;
+                    }
+                }
+            }
+        }
+        return cid;
+    };
+    return "";
+}
+
+fn hasToolHistory(messages: []const std.json.Value) bool {
+    for (messages) |mv| {
+        const mo = switch (mv) {
+            .object => |o| o,
+            else => continue,
+        };
+        if (mo.get("role")) |rv| if (rv == .string and std.mem.eql(u8, rv.string, "tool")) return true;
+        if (mo.get("tool_calls")) |tcv| if (tcv == .array and tcv.array.items.len > 0) return true;
+        if (mo.get("reasoning_content")) |rc| if (rc == .string and rc.string.len > 0) return true;
+        if (mo.get("content")) |cv| if (cv == .array) {
+            for (cv.array.items) |part| {
+                if (part != .object) continue;
+                const pt = if (part.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                if (std.mem.eql(u8, pt, "tool_use") or std.mem.eql(u8, pt, "tool_result") or std.mem.eql(u8, pt, "thinking")) return true;
+            }
+        };
+    }
+    return false;
+}
+
+fn appendReasoningHistory(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), tpl: ChatTemplate, text: []const u8) !void {
+    if (text.len == 0) return;
+    switch (tpl) {
+        .mistral5 => {
+            try prompt.appendSlice(allocator, "[THINK]");
+            try prompt.appendSlice(allocator, text);
+            try prompt.appendSlice(allocator, "[/THINK]");
+        },
+        .chatml, .lfm3, .deepseek41 => {
+            try prompt.appendSlice(allocator, "<think>");
+            try prompt.appendSlice(allocator, text);
+            try prompt.appendSlice(allocator, "</think>");
+        },
+        .muse_glimmer => {
+            try prompt.appendSlice(allocator, "<|start|>assistant to=self<|message|>");
+            try prompt.appendSlice(allocator, text);
+            try prompt.appendSlice(allocator, "<|eom|>");
+        },
+        .inkling2 => {
+            try prompt.appendSlice(allocator, tool_calls_mod.inkling_msg_model);
+            try prompt.appendSlice(allocator, tool_calls_mod.inkling_content_thinking);
+            try prompt.appendSlice(allocator, text);
+            try prompt.appendSlice(allocator, tool_calls_mod.inkling_end_message);
+        },
+    }
+}
+
+fn appendAnthropicContentPart(
+    allocator: std.mem.Allocator,
+    prompt: *std.ArrayList(u8),
+    role: []const u8,
+    content_val: std.json.Value,
+    images: *std.ArrayList(mm.DecodedImage),
+    opts: ParseOpts,
+    msgs: []const std.json.Value,
+    structured_tools: bool,
+    reasoning_text: ?[]const u8,
+    tool_calls: ?std.json.Value,
+) !void {
+    // Handle Anthropic array content containing `thinking`, `tool_use`, or `tool_result` blocks.
+    var has_anthropic_blocks = false;
+    if (content_val == .array) {
+        for (content_val.array.items) |part| {
+            if (part != .object) continue;
+            const pt = if (part.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+            if (std.mem.eql(u8, pt, "thinking") or std.mem.eql(u8, pt, "tool_use") or std.mem.eql(u8, pt, "tool_result")) {
+                has_anthropic_blocks = true;
+                break;
+            }
+        }
+    }
+    if (!has_anthropic_blocks) {
+        return appendChatTurnWithTools(allocator, prompt, role, content_val, images, opts, tool_calls, reasoning_text, "", structured_tools);
+    }
+
+    if (std.mem.eql(u8, role, "assistant")) {
+        var thinking_buf = std.ArrayList(u8).empty;
+        defer thinking_buf.deinit(allocator);
+        var text_buf = std.ArrayList(u8).empty;
+        defer text_buf.deinit(allocator);
+        var tool_uses = std.json.Array.init(allocator);
+        defer tool_uses.deinit();
+
+        if (reasoning_text) |rt| try thinking_buf.appendSlice(allocator, rt);
+        for (content_val.array.items) |part| {
+            if (part != .object) continue;
+            const pt = if (part.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+            if (std.mem.eql(u8, pt, "thinking")) {
+                if (part.object.get("thinking")) |th| if (th == .string) try thinking_buf.appendSlice(allocator, th.string);
+            } else if (std.mem.eql(u8, pt, "text")) {
+                if (part.object.get("text")) |tx| if (tx == .string) try text_buf.appendSlice(allocator, tx.string);
+            } else if (std.mem.eql(u8, pt, "tool_use")) {
+                try tool_uses.append(part);
+            }
+        }
+        const tv: ?std.json.Value = if (tool_uses.items.len > 0) .{ .array = tool_uses } else tool_calls;
+        const cv: ?std.json.Value = if (text_buf.items.len > 0) .{ .string = text_buf.items } else null;
+        return appendChatTurnWithTools(allocator, prompt, "assistant", cv, images, opts, tv, if (thinking_buf.items.len > 0) thinking_buf.items else null, "", structured_tools);
+    }
+
+    // User turn with mixed `tool_result` and `text`/`image` blocks.
+    var trailing_parts = std.json.Array.init(allocator);
+    defer trailing_parts.deinit();
+    for (content_val.array.items) |part| {
+        if (part != .object) continue;
+        const pt = if (part.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+        if (std.mem.eql(u8, pt, "tool_result")) {
+            if (trailing_parts.items.len > 0) {
+                try appendChatTurnWithTools(allocator, prompt, "user", .{ .array = trailing_parts }, images, opts, null, null, "", structured_tools);
+                trailing_parts.clearRetainingCapacity();
+            }
+            const tuid = if (part.object.get("tool_use_id")) |iv| (if (iv == .string) iv.string else null) else null;
+            const tname = resolveToolName(msgs, null, tuid);
+            try appendChatTurnWithTools(allocator, prompt, "tool", part.object.get("content"), images, opts, null, null, tname, structured_tools);
+        } else {
+            try trailing_parts.append(part);
+        }
+    }
+    if (trailing_parts.items.len > 0) {
+        try appendChatTurnWithTools(allocator, prompt, "user", .{ .array = trailing_parts }, images, opts, null, null, "", structured_tools);
+    }
+}
+
+fn appendChatTurnWithTools(
     allocator: std.mem.Allocator,
     prompt: *std.ArrayList(u8),
     role: []const u8,
@@ -442,8 +642,9 @@ fn appendChatTurnEx(
     images: *std.ArrayList(mm.DecodedImage),
     opts: ParseOpts,
     tool_calls: ?std.json.Value,
-    reasoning_content: ?std.json.Value,
-    reasoning: ?std.json.Value,
+    reasoning_text: ?[]const u8,
+    tool_name: []const u8,
+    structured_tools: bool,
 ) !void {
     if (opts.template == .mistral5) {
         if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
@@ -451,37 +652,14 @@ fn appendChatTurnEx(
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
             try prompt.appendSlice(allocator, "[/SYSTEM_PROMPT]");
         } else if (std.mem.eql(u8, role, "assistant")) {
-            var reasoning_text: ?[]const u8 = null;
-            if (reasoning_content) |rc| {
-                if (rc != .null) {
-                    if (rc != .string) return error.InvalidJsonBody;
-                    reasoning_text = rc.string;
-                } else if (reasoning) |r| {
-                    if (r != .null) {
-                        if (r != .string) return error.InvalidJsonBody;
-                        reasoning_text = r.string;
-                    }
-                }
-            } else if (reasoning) |r| {
-                if (r != .null) {
-                    if (r != .string) return error.InvalidJsonBody;
-                    reasoning_text = r.string;
-                }
-            }
-            if (reasoning_text) |rt| {
-                if (rt.len > 0) {
-                    try prompt.appendSlice(allocator, "[THINK]");
-                    try prompt.appendSlice(allocator, rt);
-                    try prompt.appendSlice(allocator, "[/THINK]");
-                }
-            }
+            if (reasoning_text) |rt| try appendReasoningHistory(allocator, prompt, .mistral5, rt);
             if (content_val) |cv| try appendContentValueEx(allocator, cv, prompt, images, opts, true);
-            if (tool_calls) |tc| try mistral5_tools.appendToolCallHistory(allocator, prompt, tc);
+            if (tool_calls) |tc| try tool_calls_mod.appendToolCallHistory(allocator, prompt, .mistral5, tc);
             try prompt.appendSlice(allocator, "</s>");
         } else if (std.mem.eql(u8, role, "tool")) {
-            try prompt.appendSlice(allocator, "[TOOL_RESULTS]");
+            try tool_calls_mod.appendToolResultOpen(allocator, prompt, .mistral5, tool_name);
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
-            try prompt.appendSlice(allocator, "[/TOOL_RESULTS]");
+            try tool_calls_mod.appendToolResultClose(allocator, prompt, .mistral5);
         } else {
             try prompt.appendSlice(allocator, "[INST]");
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
@@ -495,8 +673,14 @@ fn appendChatTurnEx(
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
         } else if (std.mem.eql(u8, role, "assistant")) {
             try prompt.appendSlice(allocator, "<｜Assistant｜>");
+            if (reasoning_text) |rt| try appendReasoningHistory(allocator, prompt, .deepseek41, rt);
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            if (tool_calls) |tc| try tool_calls_mod.appendToolCallHistory(allocator, prompt, .deepseek41, tc);
             try prompt.appendSlice(allocator, "<｜end▁of▁sentence｜>");
+        } else if (std.mem.eql(u8, role, "tool")) {
+            try tool_calls_mod.appendToolResultOpen(allocator, prompt, .deepseek41, tool_name);
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try tool_calls_mod.appendToolResultClose(allocator, prompt, .deepseek41);
         } else {
             try prompt.appendSlice(allocator, "<｜User｜>");
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
@@ -504,6 +688,30 @@ fn appendChatTurnEx(
         return;
     }
     if (opts.template == .muse_glimmer) {
+        if (std.mem.eql(u8, role, "tool")) {
+            try tool_calls_mod.appendToolResultOpen(allocator, prompt, .muse_glimmer, tool_name);
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try tool_calls_mod.appendToolResultClose(allocator, prompt, .muse_glimmer);
+            return;
+        }
+        if (std.mem.eql(u8, role, "assistant") and (structured_tools or reasoning_text != null or (tool_calls != null and tool_calls.? == .array and tool_calls.?.array.items.len > 0))) {
+            if (reasoning_text) |rt| try appendReasoningHistory(allocator, prompt, .muse_glimmer, rt);
+            if (content_val) |cv| {
+                const start_len = prompt.items.len;
+                var tmp = std.ArrayList(u8).empty;
+                defer tmp.deinit(allocator);
+                try appendContentValue(allocator, cv, &tmp, images, opts);
+                if (tmp.items.len > 0) {
+                    const has_tc = tool_calls != null and tool_calls.? == .array and tool_calls.?.array.items.len > 0;
+                    try prompt.appendSlice(allocator, if (has_tc) "<|start|>assistant to=commentary<|message|>" else "<|start|>assistant to=user<|message|>");
+                    try prompt.appendSlice(allocator, tmp.items);
+                    try prompt.appendSlice(allocator, if (has_tc) "<|eom|>" else "<|eot|>");
+                }
+                _ = start_len;
+            }
+            if (tool_calls) |tc| try tool_calls_mod.appendToolCallHistory(allocator, prompt, .muse_glimmer, tc);
+            return;
+        }
         try prompt.appendSlice(allocator, "<|start|>");
         try prompt.appendSlice(allocator, role);
         try prompt.appendSlice(allocator, "<|message|>");
@@ -511,6 +719,44 @@ fn appendChatTurnEx(
             try appendContentValue(allocator, cv, prompt, images, opts);
         }
         try prompt.appendSlice(allocator, "<|eot|>");
+        return;
+    }
+    if (opts.template == .inkling2 and structured_tools) {
+        if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
+            try prompt.appendSlice(allocator, tool_calls_mod.inkling_msg_system);
+            try prompt.appendSlice(allocator, tool_calls_mod.inkling_content_text);
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, tool_calls_mod.inkling_end_message);
+        } else if (std.mem.eql(u8, role, "assistant")) {
+            if (reasoning_text) |rt| try appendReasoningHistory(allocator, prompt, .inkling2, rt);
+            if (content_val) |cv| {
+                var tmp = std.ArrayList(u8).empty;
+                defer tmp.deinit(allocator);
+                try appendContentValue(allocator, cv, &tmp, images, opts);
+                if (tmp.items.len > 0) {
+                    try prompt.appendSlice(allocator, tool_calls_mod.inkling_msg_model);
+                    try prompt.appendSlice(allocator, tool_calls_mod.inkling_content_text);
+                    try prompt.appendSlice(allocator, tmp.items);
+                    try prompt.appendSlice(allocator, tool_calls_mod.inkling_end_message);
+                }
+            }
+            if (tool_calls) |tc| try tool_calls_mod.appendToolCallHistory(allocator, prompt, .inkling2, tc);
+        } else if (std.mem.eql(u8, role, "tool")) {
+            try tool_calls_mod.appendToolResultOpen(allocator, prompt, .inkling2, tool_name);
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try tool_calls_mod.appendToolResultClose(allocator, prompt, .inkling2);
+        } else {
+            try prompt.appendSlice(allocator, tool_calls_mod.inkling_msg_user);
+            try prompt.appendSlice(allocator, tool_calls_mod.inkling_content_text);
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, tool_calls_mod.inkling_end_message);
+        }
+        return;
+    }
+    if (std.mem.eql(u8, role, "tool") and (opts.template == .chatml or opts.template == .lfm3)) {
+        try tool_calls_mod.appendToolResultOpen(allocator, prompt, opts.template, tool_name);
+        if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+        try tool_calls_mod.appendToolResultClose(allocator, prompt, opts.template);
         return;
     }
     const start_tag = switch (opts.template) {
@@ -526,10 +772,31 @@ fn appendChatTurnEx(
     try prompt.appendSlice(allocator, start_tag);
     try prompt.appendSlice(allocator, role);
     try prompt.append(allocator, '\n');
+    if (std.mem.eql(u8, role, "assistant")) {
+        if (reasoning_text) |rt| try appendReasoningHistory(allocator, prompt, opts.template, rt);
+    }
     if (content_val) |cv| {
         try appendContentValue(allocator, cv, prompt, images, opts);
     }
+    if (std.mem.eql(u8, role, "assistant")) {
+        if (tool_calls) |tc| try tool_calls_mod.appendToolCallHistory(allocator, prompt, opts.template, tc);
+    }
     try prompt.appendSlice(allocator, end_tag);
+}
+
+fn appendChatTurnEx(
+    allocator: std.mem.Allocator,
+    prompt: *std.ArrayList(u8),
+    role: []const u8,
+    content_val: ?std.json.Value,
+    images: *std.ArrayList(mm.DecodedImage),
+    opts: ParseOpts,
+    tool_calls: ?std.json.Value,
+    reasoning_content: ?std.json.Value,
+    reasoning: ?std.json.Value,
+) !void {
+    const rt = try extractReasoningText(reasoning_content, reasoning);
+    return appendChatTurnWithTools(allocator, prompt, role, content_val, images, opts, tool_calls, rt, "", false);
 }
 
 fn appendMistralModelSettings(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), effort: []const u8) !void {
@@ -538,17 +805,38 @@ fn appendMistralModelSettings(allocator: std.mem.Allocator, prompt: *std.ArrayLi
     try prompt.appendSlice(allocator, "\"}[/MODEL_SETTINGS]");
 }
 
-fn appendChatAssistantPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), template: ChatTemplate) !void {
-    try prompt.appendSlice(allocator, switch (template) {
-        .inkling2 => "<|start|>assistant\n",
-        .chatml => "<|im_start|>assistant\n",
-        // LFM3 is non-reasoning: every assistant turn opens with an empty think block.
-        .lfm3 => "<|im_start|>assistant\n<think></think>",
+fn appendChatAssistantPrefixOpts(
+    allocator: std.mem.Allocator,
+    prompt: *std.ArrayList(u8),
+    template: ChatTemplate,
+    structured_tools: bool,
+    enable_thinking: ?bool,
+) !void {
+    switch (template) {
+        .inkling2 => try prompt.appendSlice(allocator, if (structured_tools) tool_calls_mod.inkling_msg_model else "<|start|>assistant\n"),
+        .chatml => {
+            try prompt.appendSlice(allocator, "<|im_start|>assistant\n");
+            if (enable_thinking) |et| try prompt.appendSlice(allocator, if (et) "<think>" else "<think></think>");
+        },
+        .lfm3 => {
+            if (enable_thinking) |et| {
+                try prompt.appendSlice(allocator, if (et) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>");
+            } else {
+                // Default LFM3 behavior: every assistant turn opens with an empty think block.
+                try prompt.appendSlice(allocator, "<|im_start|>assistant\n<think></think>");
+            }
+        },
         // Mistral-5 begins generation immediately after `[/INST]`.
-        .mistral5 => "",
-        .muse_glimmer => "<|start|>assistant to=user<|message|>",
-        .deepseek41 => "<｜Assistant｜><think>",
-    });
+        .mistral5 => {},
+        .muse_glimmer => try prompt.appendSlice(allocator, if (structured_tools) "<|start|>assistant" else "<|start|>assistant to=user<|message|>"),
+        .deepseek41 => {
+            if (enable_thinking) |et| {
+                try prompt.appendSlice(allocator, if (et) "<｜Assistant｜><think>" else "<｜Assistant｜></think>");
+            } else {
+                try prompt.appendSlice(allocator, "<｜Assistant｜><think>");
+            }
+        },
+    }
 }
 
 /// Text emitted once before the first turn (LFM3/Mistral-5/Glimmer templates start with their BOS token).
@@ -624,9 +912,11 @@ pub fn parseApiRequestWithOpts(
     var sampling = SamplingParams{ .max_tokens = DEFAULT_API_MAX_TOKENS, .seed = 0x1234_5678_9ABC_DEF0 };
     var include_usage = false;
     var allow_native_tools = false;
+    var emit_anthropic_thinking = false;
+    var enable_thinking_opt: ?bool = null;
     var mistral_reasoning_effort: []const u8 = "high";
     var mistral_thinking_disabled = false;
-    if (route == .health or route == .models or route == .metrics or route == .debug_profile or route == .spotlight_probe or route == .spotlight or route == .decisions_probe or route == .decisions or route == .not_found or body.len == 0) {
+    if (route == .health or route == .models or route == .metrics or route == .debug_profile or route == .spotlight_probe or route == .spotlight or route == .decisions_probe or route == .decisions or route == .cors_preflight or route == .not_found or body.len == 0) {
         return .{
             .allocator = allocator,
             .route = route,
@@ -703,30 +993,109 @@ pub fn parseApiRequestWithOpts(
             }
         }
     }
-    if (template == .mistral5 and (route == .chat_completions or route == .anthropic_messages)) {
-        if (root.get("reasoning_effort")) |effort_value| {
-            if (effort_value != .null) {
-                if (effort_value != .string) return error.InvalidJsonBody;
-                const effort = effort_value.string;
-                if (std.mem.eql(u8, effort, "low") or std.mem.eql(u8, effort, "minimal")) {
-                    mistral_reasoning_effort = "low";
-                } else if (std.mem.eql(u8, effort, "high") or std.mem.eql(u8, effort, "medium")) {
-                    mistral_reasoning_effort = "high";
-                } else if (std.mem.eql(u8, effort, "max") or std.mem.eql(u8, effort, "xhigh")) {
-                    mistral_reasoning_effort = "max";
-                } else if (std.mem.eql(u8, effort, "none")) {
-                    mistral_reasoning_effort = "low";
-                    mistral_thinking_disabled = true;
-                } else {
-                    return error.InvalidJsonBody;
+    if (route == .chat_completions or route == .anthropic_messages) {
+        if (root.get("enable_thinking")) |enable_value| {
+            if (enable_value != .bool) return error.InvalidJsonBody;
+            enable_thinking_opt = enable_value.bool;
+            if (template == .mistral5 and !enable_value.bool) {
+                mistral_reasoning_effort = "low";
+                mistral_thinking_disabled = true;
+            }
+        }
+        if (route == .anthropic_messages) {
+            if (root.get("thinking")) |tv| {
+                if (tv == .object) {
+                    if (tv.object.get("type")) |tt| {
+                        if (tt == .string and (std.mem.eql(u8, tt.string, "enabled") or std.mem.eql(u8, tt.string, "adaptive"))) {
+                            emit_anthropic_thinking = true;
+                            if (enable_thinking_opt == null) enable_thinking_opt = true;
+                        } else if (tt == .string and std.mem.eql(u8, tt.string, "disabled")) {
+                            enable_thinking_opt = false;
+                            if (template == .mistral5) {
+                                mistral_reasoning_effort = "low";
+                                mistral_thinking_disabled = true;
+                            }
+                        }
+                    }
                 }
             }
         }
-        if (root.get("enable_thinking")) |enable_value| {
-            if (enable_value != .bool) return error.InvalidJsonBody;
-            if (!enable_value.bool) {
-                mistral_reasoning_effort = "low";
-                mistral_thinking_disabled = true;
+        if (template == .mistral5) {
+            if (root.get("reasoning_effort")) |effort_value| {
+                if (effort_value != .null) {
+                    if (effort_value != .string) return error.InvalidJsonBody;
+                    const effort = effort_value.string;
+                    if (std.mem.eql(u8, effort, "low") or std.mem.eql(u8, effort, "minimal")) {
+                        mistral_reasoning_effort = "low";
+                    } else if (std.mem.eql(u8, effort, "high") or std.mem.eql(u8, effort, "medium")) {
+                        mistral_reasoning_effort = "high";
+                    } else if (std.mem.eql(u8, effort, "max") or std.mem.eql(u8, effort, "xhigh")) {
+                        mistral_reasoning_effort = "max";
+                    } else if (std.mem.eql(u8, effort, "none")) {
+                        mistral_reasoning_effort = "low";
+                        mistral_thinking_disabled = true;
+                    } else {
+                        return error.InvalidJsonBody;
+                    }
+                }
+            }
+        }
+    }
+
+    var active_tools: ?std.json.Value = null;
+    var tool_choice_hint_buf: [256]u8 = undefined;
+    var tool_choice_hint: ?[]const u8 = null;
+    if (route == .chat_completions or route == .anthropic_messages) {
+        var tools_disabled = false;
+        if (root.get("tool_choice")) |choice| {
+            switch (choice) {
+                .null => {},
+                .string => |s| {
+                    if (std.mem.eql(u8, s, "none")) {
+                        tools_disabled = true;
+                    } else if (std.mem.eql(u8, s, "auto")) {
+                        // default
+                    } else if (std.mem.eql(u8, s, "required") or std.mem.eql(u8, s, "any")) {
+                        if (template == .mistral5) return error.InvalidJsonBody;
+                        tool_choice_hint = "You must call at least one tool in your response.";
+                    } else {
+                        return error.InvalidJsonBody;
+                    }
+                },
+                .object => |co| {
+                    const ct = if (co.get("type")) |tv| (if (tv == .string) tv.string else return error.InvalidJsonBody) else return error.InvalidJsonBody;
+                    if (std.mem.eql(u8, ct, "none")) {
+                        tools_disabled = true;
+                    } else if (std.mem.eql(u8, ct, "auto")) {
+                        // default
+                    } else if (template == .mistral5) {
+                        return error.InvalidJsonBody;
+                    } else if (std.mem.eql(u8, ct, "any")) {
+                        tool_choice_hint = "You must call at least one tool in your response.";
+                    } else if (std.mem.eql(u8, ct, "tool")) {
+                        const nv = co.get("name") orelse return error.InvalidJsonBody;
+                        if (nv != .string or nv.string.len == 0) return error.InvalidJsonBody;
+                        tool_choice_hint = std.fmt.bufPrint(&tool_choice_hint_buf, "You must call the tool \"{s}\".", .{nv.string}) catch null;
+                    } else if (std.mem.eql(u8, ct, "function")) {
+                        const fv = co.get("function") orelse return error.InvalidJsonBody;
+                        if (fv != .object) return error.InvalidJsonBody;
+                        const nv = fv.object.get("name") orelse return error.InvalidJsonBody;
+                        if (nv != .string or nv.string.len == 0) return error.InvalidJsonBody;
+                        tool_choice_hint = std.fmt.bufPrint(&tool_choice_hint_buf, "You must call the tool \"{s}\".", .{nv.string}) catch null;
+                    } else {
+                        return error.InvalidJsonBody;
+                    }
+                },
+                else => return error.InvalidJsonBody,
+            }
+        }
+        if (root.get("tools")) |tools_value| {
+            if (tools_value != .null) {
+                if (tools_value != .array) return error.InvalidJsonBody;
+                if (!tools_disabled and tools_value.array.items.len > 0) {
+                    active_tools = tools_value;
+                    allow_native_tools = true;
+                }
             }
         }
     }
@@ -743,8 +1112,6 @@ pub fn parseApiRequestWithOpts(
         },
         .chat_completions => {
             try appendChatPromptPrefix(allocator, &prompt, template);
-            // Speech output (LFM3-Omni): `modalities` ["text","audio"] = interleaved, ["audio"] = TTS; the system prompt
-            // and an opening marker token select the mode (modeling_lfm3_omni `generate`).
             var speech_sys: []const u8 = "";
             var speech_marker: []const u8 = "";
             if (template == .lfm3) {
@@ -766,33 +1133,41 @@ pub fn parseApiRequestWithOpts(
                     }
                 };
             }
-            var mistral_tools: ?std.json.Value = null;
-            var mistral_tools_emitted = false;
-            if (template == .mistral5) {
-                var tools_disabled = false;
-                if (root.get("tool_choice")) |choice| {
-                    switch (choice) {
-                        .null => {},
-                        .string => |s| {
-                            if (std.mem.eql(u8, s, "none")) {
-                                tools_disabled = true;
-                            } else if (!std.mem.eql(u8, s, "auto")) {
-                                return error.InvalidJsonBody;
+            const msgs_slice: []const std.json.Value = if (root.get("messages")) |mv| (if (mv == .array) mv.array.items else &.{}) else &.{};
+            const structured_tools = allow_native_tools or (msgs_slice.len > 0 and hasToolHistory(msgs_slice));
+            var tools_emitted = false;
+            var mistral_settings_emitted = false;
+
+            // For non-Mistral/non-Inkling families without a leading system turn, inject tools in a synthetic system block.
+            const has_system_msg = msgs_slice.len > 0 and msgs_slice[0] == .object and blk: {
+                const rv = msgs_slice[0].object.get("role") orelse break :blk false;
+                break :blk rv == .string and (std.mem.eql(u8, rv.string, "system") or std.mem.eql(u8, rv.string, "developer"));
+            };
+            if (active_tools) |tv| {
+                if (template == .inkling2) {
+                    try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .inkling2, tv, tool_choice_hint);
+                    tools_emitted = true;
+                } else if (!has_system_msg and template != .mistral5 and template != .muse_glimmer) {
+                    switch (template) {
+                        .chatml, .lfm3 => {
+                            try prompt.appendSlice(allocator, "<|im_start|>system\n");
+                            if (speech_sys.len > 0) {
+                                try prompt.appendSlice(allocator, speech_sys);
+                                try prompt.appendSlice(allocator, "\n\n");
                             }
+                            try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, template, tv, tool_choice_hint);
+                            try prompt.appendSlice(allocator, "<|im_end|>\n");
                         },
-                        else => return error.InvalidJsonBody,
+                        .deepseek41 => {
+                            try prompt.appendSlice(allocator, "<｜System｜>");
+                            try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
+                        },
+                        else => unreachable,
                     }
-                }
-                if (root.get("tools")) |tools_value| {
-                    if (tools_value != .null) {
-                        if (tools_value != .array) return error.InvalidJsonBody;
-                        if (!tools_disabled and tools_value.array.items.len > 0) {
-                            mistral_tools = tools_value;
-                            allow_native_tools = true;
-                        }
-                    }
+                    tools_emitted = true;
                 }
             }
+
             if (root.get("messages")) |msgs_v| {
                 if (msgs_v == .array) {
                     var first = true;
@@ -802,12 +1177,17 @@ pub fn parseApiRequestWithOpts(
                             else => continue,
                         };
                         const role = if (m_obj.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
-                        if (first and speech_sys.len > 0) {
+                        if (first and speech_sys.len > 0 and !tools_emitted) {
                             if (std.mem.eql(u8, role, "system") and m_obj.get("content") != null and m_obj.get("content").? == .string) {
                                 try prompt.appendSlice(allocator, "<|im_start|>system\n");
                                 try prompt.appendSlice(allocator, m_obj.get("content").?.string);
                                 try prompt.append(allocator, '\n');
                                 try prompt.appendSlice(allocator, speech_sys);
+                                if (active_tools) |tv| {
+                                    try prompt.appendSlice(allocator, "\n\n");
+                                    try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, template, tv, tool_choice_hint);
+                                    tools_emitted = true;
+                                }
                                 try prompt.appendSlice(allocator, "<|im_end|>\n");
                                 first = false;
                                 continue;
@@ -816,25 +1196,76 @@ pub fn parseApiRequestWithOpts(
                             try prompt.appendSlice(allocator, speech_sys);
                             try prompt.appendSlice(allocator, "<|im_end|>\n");
                         }
+                        if (first and !tools_emitted and active_tools != null and (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer"))) {
+                            const tv = active_tools.?;
+                            if (template == .chatml or template == .lfm3) {
+                                try prompt.appendSlice(allocator, "<|im_start|>system\n");
+                                if (m_obj.get("content")) |cv| try appendContentValue(allocator, cv, &prompt, &images, opts);
+                                try prompt.appendSlice(allocator, "\n\n");
+                                try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, template, tv, tool_choice_hint);
+                                try prompt.appendSlice(allocator, "<|im_end|>\n");
+                                tools_emitted = true;
+                                first = false;
+                                continue;
+                            } else if (template == .deepseek41) {
+                                try prompt.appendSlice(allocator, "<｜System｜>");
+                                if (m_obj.get("content")) |cv| try appendContentValue(allocator, cv, &prompt, &images, opts);
+                                try prompt.appendSlice(allocator, "\n\n");
+                                try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
+                                tools_emitted = true;
+                                first = false;
+                                continue;
+                            } else if (template == .muse_glimmer) {
+                                try prompt.appendSlice(allocator, "<|start|>system<|message|>");
+                                if (m_obj.get("content")) |cv| try appendContentValue(allocator, cv, &prompt, &images, opts);
+                                try prompt.appendSlice(allocator, "\n\n");
+                                try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .muse_glimmer, tv, tool_choice_hint);
+                                try prompt.appendSlice(allocator, "\n\n");
+                                try tool_calls_mod.appendMuseValidRecipients(allocator, &prompt, tv);
+                                try prompt.appendSlice(allocator, "<|eot|>");
+                                tools_emitted = true;
+                                first = false;
+                                continue;
+                            }
+                        }
                         first = false;
-                        if (template == .mistral5 and !mistral_tools_emitted and std.mem.eql(u8, role, "user")) {
-                            if (mistral_tools) |tools_value| try mistral5_tools.appendAvailableTools(allocator, &prompt, tools_value);
+                        if (template == .mistral5 and !mistral_settings_emitted and std.mem.eql(u8, role, "user")) {
+                            if (active_tools) |tv| {
+                                try tool_calls_mod.appendMistralAvailableToolsAny(allocator, &prompt, tv);
+                                tools_emitted = true;
+                            }
                             try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
-                            mistral_tools_emitted = true;
+                            mistral_settings_emitted = true;
                         }
                         if (template == .muse_glimmer and prompt.items.len == "<|begin_of_text|>".len and
                             !std.mem.eql(u8, role, "system") and !std.mem.eql(u8, role, "developer"))
                         {
-                            try prompt.appendSlice(allocator, muse_glimmer_default_system_turn);
+                            if (active_tools) |tv| {
+                                try prompt.appendSlice(allocator, "<|start|>system<|message|>You are a helpful AI assistant.\n\n");
+                                try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .muse_glimmer, tv, tool_choice_hint);
+                                try prompt.appendSlice(allocator, "\n\n");
+                                try tool_calls_mod.appendMuseValidRecipients(allocator, &prompt, tv);
+                                try prompt.appendSlice(allocator, "<|eot|>");
+                                tools_emitted = true;
+                            } else {
+                                try prompt.appendSlice(allocator, muse_glimmer_default_system_turn);
+                            }
                         }
-                        try appendChatTurnEx(allocator, &prompt, role, m_obj.get("content"), &images, opts, m_obj.get("tool_calls"), m_obj.get("reasoning_content"), m_obj.get("reasoning"));
+                        const rt = try extractReasoningText(m_obj.get("reasoning_content"), m_obj.get("reasoning"));
+                        const explicit_name = if (m_obj.get("name")) |nv| (if (nv == .string) nv.string else null) else null;
+                        const call_id = if (m_obj.get("tool_call_id")) |iv| (if (iv == .string) iv.string else null) else null;
+                        const tname = if (std.mem.eql(u8, role, "tool")) resolveToolName(msgs_slice, explicit_name, call_id) else "";
+                        try appendChatTurnWithTools(allocator, &prompt, role, m_obj.get("content"), &images, opts, m_obj.get("tool_calls"), rt, tname, structured_tools);
                     }
-                    if (template == .mistral5 and !mistral_tools_emitted) {
-                        if (mistral_tools) |tools_value| try mistral5_tools.appendAvailableTools(allocator, &prompt, tools_value);
+                    if (template == .mistral5 and !mistral_settings_emitted) {
+                        if (active_tools) |tv| {
+                            try tool_calls_mod.appendMistralAvailableToolsAny(allocator, &prompt, tv);
+                            tools_emitted = true;
+                        }
                         try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
-                        mistral_tools_emitted = true;
+                        mistral_settings_emitted = true;
                     }
-                    try appendChatAssistantPrefix(allocator, &prompt, template);
+                    try appendChatAssistantPrefixOpts(allocator, &prompt, template, structured_tools, enable_thinking_opt);
                     if (template == .mistral5 and mistral_thinking_disabled) try prompt.appendSlice(allocator, "[THINK][/THINK]");
                     try prompt.appendSlice(allocator, speech_marker);
                 }
@@ -842,10 +1273,51 @@ pub fn parseApiRequestWithOpts(
         },
         .anthropic_messages => {
             try appendChatPromptPrefix(allocator, &prompt, template);
-            if (root.get("system")) |sys_v| {
-                try appendChatTurn(allocator, &prompt, "system", sys_v, &images, opts);
+            const msgs_slice: []const std.json.Value = if (root.get("messages")) |mv| (if (mv == .array) mv.array.items else &.{}) else &.{};
+            const structured_tools = allow_native_tools or (msgs_slice.len > 0 and hasToolHistory(msgs_slice));
+            const sys_v = root.get("system");
+            if (template == .inkling2) {
+                if (active_tools) |tv| try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .inkling2, tv, tool_choice_hint);
+                if (sys_v) |sv| try appendChatTurnWithTools(allocator, &prompt, "system", sv, &images, opts, null, null, "", structured_tools);
+            } else if (template == .mistral5) {
+                if (sys_v) |sv| try appendChatTurnWithTools(allocator, &prompt, "system", sv, &images, opts, null, null, "", structured_tools);
             } else if (template == .muse_glimmer) {
-                try prompt.appendSlice(allocator, muse_glimmer_default_system_turn);
+                if (active_tools) |tv| {
+                    try prompt.appendSlice(allocator, "<|start|>system<|message|>");
+                    if (sys_v) |sv| {
+                        try appendContentValue(allocator, sv, &prompt, &images, opts);
+                    } else {
+                        try prompt.appendSlice(allocator, "You are a helpful AI assistant.");
+                    }
+                    try prompt.appendSlice(allocator, "\n\n");
+                    try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .muse_glimmer, tv, tool_choice_hint);
+                    try prompt.appendSlice(allocator, "\n\n");
+                    try tool_calls_mod.appendMuseValidRecipients(allocator, &prompt, tv);
+                    try prompt.appendSlice(allocator, "<|eot|>");
+                } else if (sys_v) |sv| {
+                    try appendChatTurn(allocator, &prompt, "system", sv, &images, opts);
+                } else {
+                    try prompt.appendSlice(allocator, muse_glimmer_default_system_turn);
+                }
+            } else if (template == .chatml or template == .lfm3) {
+                if (sys_v != null or active_tools != null) {
+                    try prompt.appendSlice(allocator, "<|im_start|>system\n");
+                    if (sys_v) |sv| try appendContentValue(allocator, sv, &prompt, &images, opts);
+                    if (active_tools) |tv| {
+                        if (sys_v != null) try prompt.appendSlice(allocator, "\n\n");
+                        try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, template, tv, tool_choice_hint);
+                    }
+                    try prompt.appendSlice(allocator, "<|im_end|>\n");
+                }
+            } else if (template == .deepseek41) {
+                if (sys_v != null or active_tools != null) {
+                    try prompt.appendSlice(allocator, "<｜System｜>");
+                    if (sys_v) |sv| try appendContentValue(allocator, sv, &prompt, &images, opts);
+                    if (active_tools) |tv| {
+                        if (sys_v != null) try prompt.appendSlice(allocator, "\n\n");
+                        try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
+                    }
+                }
             }
             var mistral_settings_emitted = false;
             if (root.get("messages")) |msgs_v| {
@@ -857,16 +1329,23 @@ pub fn parseApiRequestWithOpts(
                         };
                         const role = if (m_obj.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
                         if (template == .mistral5 and !mistral_settings_emitted and std.mem.eql(u8, role, "user")) {
+                            if (active_tools) |tv| try tool_calls_mod.appendMistralAvailableToolsAny(allocator, &prompt, tv);
                             try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
                             mistral_settings_emitted = true;
                         }
-                        try appendChatTurnEx(allocator, &prompt, role, m_obj.get("content"), &images, opts, m_obj.get("tool_calls"), m_obj.get("reasoning_content"), m_obj.get("reasoning"));
+                        const rt = try extractReasoningText(m_obj.get("reasoning_content"), m_obj.get("reasoning"));
+                        if (m_obj.get("content")) |cv| {
+                            try appendAnthropicContentPart(allocator, &prompt, role, cv, &images, opts, msgs_slice, structured_tools, rt, m_obj.get("tool_calls"));
+                        } else {
+                            try appendChatTurnWithTools(allocator, &prompt, role, null, &images, opts, m_obj.get("tool_calls"), rt, "", structured_tools);
+                        }
                     }
                     if (template == .mistral5 and !mistral_settings_emitted) {
+                        if (active_tools) |tv| try tool_calls_mod.appendMistralAvailableToolsAny(allocator, &prompt, tv);
                         try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
                         mistral_settings_emitted = true;
                     }
-                    try appendChatAssistantPrefix(allocator, &prompt, template);
+                    try appendChatAssistantPrefixOpts(allocator, &prompt, template, structured_tools, enable_thinking_opt);
                     if (template == .mistral5 and mistral_thinking_disabled) try prompt.appendSlice(allocator, "[THINK][/THINK]");
                 }
             }
@@ -884,6 +1363,7 @@ pub fn parseApiRequestWithOpts(
         .sampling = sampling,
         .include_usage = include_usage,
         .allow_native_tools = allow_native_tools,
+        .emit_anthropic_thinking = emit_anthropic_thinking,
     };
 }
 
@@ -914,6 +1394,61 @@ pub fn appendJsonEscaped(allocator: std.mem.Allocator, out: *std.ArrayList(u8), 
 
 pub fn formatHealthJson(allocator: std.mem.Allocator) ![]u8 {
     return try allocator.dupe(u8, "{\"status\":\"ok\",\"engine\":\"hix2\",\"backend\":\"kfd_aql\",\"zero_rocm\":true}\n");
+}
+
+pub const ModelCapabilities = struct {
+    tools: bool = true,
+    reasoning: bool = true,
+    vision: bool = false,
+    audio: bool = false,
+    spotlight: bool = false,
+    decisions: bool = false,
+    moe_topk_active: u32 = 0,
+    moe_topk_trained: u32 = 0,
+    moe_token_alpha_active: bool = false,
+};
+
+pub fn formatModelsJsonWithInfo(
+    allocator: std.mem.Allocator,
+    model_id: []const u8,
+    max_model_len: usize,
+    caps: ModelCapabilities,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":");
+    try appendJsonEscaped(allocator, &out, model_id);
+    const max_out: usize = if (max_model_len > 0) @min(max_model_len, DEFAULT_API_MAX_TOKENS) else DEFAULT_API_MAX_TOKENS;
+    const base_suffix = try std.fmt.allocPrint(
+        allocator,
+        ",\"object\":\"model\",\"owned_by\":\"hix2\",\"max_model_len\":{d},\"context_window\":{d},\"max_output_tokens\":{d},\"reasoning\":{s},\"tools\":{s},\"capabilities\":{{\"tools\":{s},\"reasoning\":{s},\"vision\":{s},\"audio\":{s},\"spotlight\":{s},\"decisions\":{s}}}",
+        .{
+            max_model_len,
+            max_model_len,
+            max_out,
+            if (caps.reasoning) "true" else "false",
+            if (caps.tools) "true" else "false",
+            if (caps.tools) "true" else "false",
+            if (caps.reasoning) "true" else "false",
+            if (caps.vision) "true" else "false",
+            if (caps.audio) "true" else "false",
+            if (caps.spotlight) "true" else "false",
+            if (caps.decisions) "true" else "false",
+        },
+    );
+    defer allocator.free(base_suffix);
+    try out.appendSlice(allocator, base_suffix);
+    if (caps.moe_topk_active > 0 and (caps.moe_topk_active != caps.moe_topk_trained or caps.moe_token_alpha_active)) {
+        const moe_suffix = try std.fmt.allocPrint(
+            allocator,
+            ",\"moe_topk\":{d},\"moe_topk_trained\":{d},\"moe_token_alpha\":\"{s}\"",
+            .{ caps.moe_topk_active, caps.moe_topk_trained, if (caps.moe_token_alpha_active) "on" else "off" },
+        );
+        defer allocator.free(moe_suffix);
+        try out.appendSlice(allocator, moe_suffix);
+    }
+    try out.appendSlice(allocator, "}]}\n");
+    return try out.toOwnedSlice(allocator);
 }
 
 pub fn formatModelsJson(allocator: std.mem.Allocator, model_id: []const u8, max_model_len: usize) ![]u8 {
@@ -1349,12 +1884,13 @@ fn appendBase64(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []
     _ = std.base64.standard.Encoder.encode(out.items[start..], bytes);
 }
 
-/// Chat completion with spoken output: `message.audio` carries the transcript and the base64 WAV (24 kHz mono).
-pub fn formatChatCompletionAudioJson(
+/// Chat completion with spoken output and optional reasoning trace: `message.audio` carries the transcript and base64 WAV (24 kHz mono).
+pub fn formatChatCompletionAudioJsonWithReasoning(
     allocator: std.mem.Allocator,
     req_id: u64,
     model_name: []const u8,
     text: []const u8,
+    reasoning_content: ?[]const u8,
     pcm16: []const u8,
     prompt_tokens: usize,
     completion_tokens: usize,
@@ -1368,6 +1904,10 @@ pub fn formatChatCompletionAudioJson(
     try appendJsonEscaped(allocator, &out, model_name);
     try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
     try appendJsonEscaped(allocator, &out, text);
+    if (reasoning_content) |reasoning| {
+        try out.appendSlice(allocator, ",\"reasoning_content\":");
+        try appendJsonEscaped(allocator, &out, reasoning);
+    }
     try out.appendSlice(allocator, ",\"audio\":{\"format\":\"wav\",\"sample_rate\":24000,\"transcript\":");
     try appendJsonEscaped(allocator, &out, text);
     try out.appendSlice(allocator, ",\"data\":\"");
@@ -1381,6 +1921,20 @@ pub fn formatChatCompletionAudioJson(
     try appendUsageJson(allocator, &out, prompt_tokens, completion_tokens, cached_prompt_tokens);
     try out.appendSlice(allocator, "}\n");
     return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatChatCompletionAudioJson(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    pcm16: []const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+    finish_reason: []const u8,
+) ![]u8 {
+    return formatChatCompletionAudioJsonWithReasoning(allocator, req_id, model_name, text, null, pcm16, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
 }
 
 /// Shared helper for System One / Decision media items (`{"type":"image"|"audio"|"video", ...}` or data URI),
@@ -1729,11 +2283,13 @@ pub fn appendOpenAiSseUsageEscaped(
     try out.appendSlice(allocator, "}\n\n");
 }
 
-pub fn formatAnthropicMessageJson(
+pub fn formatAnthropicMessageJsonWithBlocks(
     allocator: std.mem.Allocator,
     req_id: u64,
     model_name: []const u8,
+    reasoning_text: ?[]const u8,
     text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
     input_tokens: usize,
     output_tokens: usize,
     stop_reason: []const u8,
@@ -1743,14 +2299,65 @@ pub fn formatAnthropicMessageJson(
     var buf: [256]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"id\":\"msg_hix2_{d}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":", .{req_id}));
     try appendJsonEscaped(allocator, &out, model_name);
-    try out.appendSlice(allocator, ",\"content\":[{\"type\":\"text\",\"text\":");
-    try appendJsonEscaped(allocator, &out, text);
+    try out.appendSlice(allocator, ",\"content\":[");
+
+    var emitted_any = false;
+    if (reasoning_text) |rt| {
+        if (rt.len > 0) {
+            try out.appendSlice(allocator, "{\"type\":\"thinking\",\"thinking\":");
+            try appendJsonEscaped(allocator, &out, rt);
+            try out.append(allocator, '}');
+            emitted_any = true;
+        }
+    }
+    if (text.len > 0 or (!emitted_any and tool_calls.len == 0)) {
+        if (emitted_any) try out.append(allocator, ',');
+        try out.appendSlice(allocator, "{\"type\":\"text\",\"text\":");
+        try appendJsonEscaped(allocator, &out, text);
+        try out.append(allocator, '}');
+        emitted_any = true;
+    }
+    for (tool_calls) |call| {
+        if (emitted_any) try out.append(allocator, ',');
+        try out.appendSlice(allocator, "{\"type\":\"tool_use\",\"id\":");
+        try appendJsonEscaped(allocator, &out, call.id);
+        try out.appendSlice(allocator, ",\"name\":");
+        try appendJsonEscaped(allocator, &out, call.name);
+        try out.appendSlice(allocator, ",\"input\":");
+        // Embed valid JSON object/array verbatim; fall back to `{}` if unparseable.
+        var valid_json = false;
+        const trimmed = std.mem.trim(u8, call.arguments, " \t\r\n");
+        if (trimmed.len > 0 and (trimmed[0] == '{' or trimmed[0] == '[')) {
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            if (std.json.parseFromSlice(std.json.Value, arena.allocator(), trimmed, .{ .parse_numbers = false })) |_| {
+                try out.appendSlice(allocator, trimmed);
+                valid_json = true;
+            } else |_| {}
+        }
+        if (!valid_json) try out.appendSlice(allocator, "{}");
+        try out.append(allocator, '}');
+        emitted_any = true;
+    }
+
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        "}}],\"stop_reason\":\"{s}\",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}}}}}\n",
+        "],\"stop_reason\":\"{s}\",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}}}}}\n",
         .{ stop_reason, input_tokens, output_tokens },
     ));
     return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatAnthropicMessageJson(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    input_tokens: usize,
+    output_tokens: usize,
+    stop_reason: []const u8,
+) ![]u8 {
+    return formatAnthropicMessageJsonWithBlocks(allocator, req_id, model_name, null, text, &.{}, input_tokens, output_tokens, stop_reason);
 }
 
 /// Appends an OpenAI SSE delta directly into `out` using a pre-escaped `model` JSON literal.
@@ -1881,11 +2488,88 @@ pub fn formatAnthropicSseStart(
     return try out.toOwnedSlice(allocator);
 }
 
-/// Appends an Anthropic `content_block_delta` SSE event directly into `out`.
-pub fn appendAnthropicSseDelta(allocator: std.mem.Allocator, out: *std.ArrayList(u8), delta_text: []const u8) !void {
-    try out.appendSlice(allocator, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":");
+pub fn appendAnthropicSseMessageStartEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    input_tokens: usize,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_hix2_{d}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":",
+        .{req_id},
+    ));
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        ",\"content\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}}}\n\n",
+        .{input_tokens},
+    ));
+}
+
+pub fn appendAnthropicSseBlockStart(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, block_type: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    if (std.mem.eql(u8, block_type, "thinking")) {
+        try out.appendSlice(allocator, try std.fmt.bufPrint(
+            &buf,
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}\n\n",
+            .{index},
+        ));
+    } else {
+        try out.appendSlice(allocator, try std.fmt.bufPrint(
+            &buf,
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+            .{index},
+        ));
+    }
+}
+
+pub fn appendAnthropicSseThinkingDeltaAt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, delta_text: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":", .{index}));
     try appendJsonEscaped(allocator, out, delta_text);
     try out.appendSlice(allocator, "}}\n\n");
+}
+
+pub fn appendAnthropicSseTextDeltaAt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, delta_text: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"text_delta\",\"text\":", .{index}));
+    try appendJsonEscaped(allocator, out, delta_text);
+    try out.appendSlice(allocator, "}}\n\n");
+}
+
+pub fn appendAnthropicSseToolUseBlock(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, call: mistral5_tools.ToolCall) !void {
+    var buf: [128]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":", .{index}));
+    try appendJsonEscaped(allocator, out, call.id);
+    try out.appendSlice(allocator, ",\"name\":");
+    try appendJsonEscaped(allocator, out, call.name);
+    try out.appendSlice(allocator, ",\"input\":{}}}}\n\n");
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":", .{index}));
+    try appendJsonEscaped(allocator, out, call.arguments);
+    try out.appendSlice(allocator, "}}\n\n");
+    try appendAnthropicSseBlockStop(allocator, out, index);
+}
+
+pub fn appendAnthropicSseBlockStop(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize) !void {
+    var buf: [128]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index}));
+}
+
+pub fn appendAnthropicSseMessageEnd(allocator: std.mem.Allocator, out: *std.ArrayList(u8), output_tokens: usize, stop_reason: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        .{ stop_reason, output_tokens },
+    ));
+}
+
+/// Appends an Anthropic `content_block_delta` SSE event directly into `out`.
+pub fn appendAnthropicSseDelta(allocator: std.mem.Allocator, out: *std.ArrayList(u8), delta_text: []const u8) !void {
+    return appendAnthropicSseTextDeltaAt(allocator, out, 0, delta_text);
 }
 
 pub fn formatAnthropicSseDelta(allocator: std.mem.Allocator, delta_text: []const u8) ![]u8 {
@@ -2426,4 +3110,152 @@ test "HTTP API defaults max_tokens when omitted or null and honors explicit valu
     var huge = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", huge_body, "mistral5", .mistral5);
     defer huge.deinit();
     try std.testing.expectEqual(std.math.maxInt(u32), huge.sampling.max_tokens);
+}
+
+test "OMP and FreeHand routes, CORS preflight, and /v1/models capability metadata" {
+    const allocator = std.testing.allocator;
+    _ = tool_calls_mod;
+
+    try std.testing.expectEqual(RouteKind.decisions_probe, matchRoute("GET", "/v1/systemone"));
+    try std.testing.expectEqual(RouteKind.decisions, matchRoute("POST", "/v1/systemone"));
+    try std.testing.expectEqual(RouteKind.decisions_probe, matchRoute("GET", "/alpha/decisions"));
+    try std.testing.expectEqual(RouteKind.decisions, matchRoute("POST", "/alpha/decisions"));
+    try std.testing.expectEqual(RouteKind.cors_preflight, matchRoute("OPTIONS", "/v1/spotlight"));
+    try std.testing.expectEqual(RouteKind.cors_preflight, matchRoute("OPTIONS", "/v1/systemone"));
+    try std.testing.expectEqual(RouteKind.cors_preflight, matchRoute("OPTIONS", "/alpha/decisions"));
+    try std.testing.expectEqual(RouteKind.cors_preflight, matchRoute("OPTIONS", "/v1/chat/completions"));
+    try std.testing.expectEqual(RouteKind.cors_preflight, matchRoute("OPTIONS", "/v1/messages"));
+
+    const models_json = try formatModelsJsonWithInfo(allocator, "Qwen/Qwen4-35B-A3B", 262_144, .{
+        .tools = true,
+        .reasoning = true,
+        .vision = true,
+        .audio = false,
+        .spotlight = true,
+        .decisions = false,
+        .moe_topk_active = 16,
+        .moe_topk_trained = 8,
+        .moe_token_alpha_active = true,
+    });
+    defer allocator.free(models_json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, models_json, .{});
+    defer parsed.deinit();
+    const m = parsed.value.object.get("data").?.array.items[0].object;
+    try std.testing.expectEqual(@as(i64, 262_144), m.get("context_window").?.integer);
+    try std.testing.expectEqual(@as(i64, DEFAULT_API_MAX_TOKENS), m.get("max_output_tokens").?.integer);
+    try std.testing.expect(m.get("reasoning").?.bool);
+    try std.testing.expect(m.get("tools").?.bool);
+    const caps = m.get("capabilities").?.object;
+    try std.testing.expect(caps.get("vision").?.bool);
+    try std.testing.expect(caps.get("spotlight").?.bool);
+    try std.testing.expect(!caps.get("decisions").?.bool);
+    try std.testing.expectEqual(@as(i64, 16), m.get("moe_topk").?.integer);
+}
+
+test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trips" {
+    const allocator = std.testing.allocator;
+    const oai_body =
+        \\{"model":"m","stream":true,"stream_options":{"include_usage":true},"tools":[{"type":"function","function":{"name":"bash","description":"Run shell","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}],"messages":[{"role":"user","content":"uname"},{"role":"assistant","reasoning_content":"check os","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"uname -a\"}"}}]},{"role":"tool","tool_call_id":"c1","content":"Linux"}]}
+    ;
+    const anth_body =
+        \\{"model":"m","stream":true,"thinking":{"type":"enabled"},"tools":[{"name":"bash","description":"Run shell","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],"messages":[{"role":"user","content":"uname"},{"role":"assistant","content":[{"type":"thinking","thinking":"check os"},{"type":"tool_use","id":"tu1","name":"bash","input":{"command":"uname -a"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"Linux"}]}]}
+    ;
+
+    const templates = [_]ChatTemplate{ .mistral5, .chatml, .lfm3, .deepseek41, .muse_glimmer, .inkling2 };
+    for (templates) |tpl| {
+        var oai_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "m", tpl);
+        defer oai_req.deinit();
+        try std.testing.expect(oai_req.allow_native_tools);
+        try std.testing.expect(oai_req.include_usage);
+        try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "bash") != null);
+        try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "check os") != null);
+        try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "Linux") != null);
+
+        var anth_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", anth_body, "m", tpl);
+        defer anth_req.deinit();
+        try std.testing.expect(anth_req.allow_native_tools);
+        try std.testing.expect(anth_req.emit_anthropic_thinking);
+        try std.testing.expect(std.mem.indexOf(u8, anth_req.prompt_text, "bash") != null);
+        try std.testing.expect(std.mem.indexOf(u8, anth_req.prompt_text, "check os") != null);
+        try std.testing.expect(std.mem.indexOf(u8, anth_req.prompt_text, "Linux") != null);
+
+        // Verify key template-specific markers on real round-trips.
+        switch (tpl) {
+            .mistral5 => {
+                try std.testing.expect(std.mem.indexOf(u8, anth_req.prompt_text, "[AVAILABLE_TOOLS]") != null);
+                try std.testing.expect(std.mem.indexOf(u8, anth_req.prompt_text, "[TOOL_CALLS]bash[ARGS]") != null);
+                try std.testing.expect(std.mem.indexOf(u8, anth_req.prompt_text, "[TOOL_RESULTS]Linux[/TOOL_RESULTS]") != null);
+            },
+            .chatml => {
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<tools>") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<function=bash>") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|im_start|>user\n<tool_response>") != null);
+            },
+            .lfm3 => {
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<tools>") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|im_start|>tool\n<tool_response>") != null);
+            },
+            .deepseek41 => {
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<｜DSML｜ calls>") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<｜tool▁output▁begin｜>Linux<｜tool▁output▁end｜>") != null);
+            },
+            .muse_glimmer => {
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<atem:invoke name=\"bash\">") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|start|>tool bash<|message|><tool_output name=\"bash\">") != null);
+                try std.testing.expect(std.mem.endsWith(u8, oai_req.prompt_text, "<|start|>assistant"));
+            },
+            .inkling2 => {
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|message_system|>tool_declare<|content_xml|>") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|content_invoke_tool_json|>{\"args\":") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|message_tool|>bash<|content_text|>Linux<|end_message|>") != null);
+                try std.testing.expect(std.mem.endsWith(u8, oai_req.prompt_text, "<|message_model|>"));
+            },
+        }
+    }
+
+    // Anthropic tool_use response formatting (non-stream + SSE).
+    const tc_id = try allocator.dupe(u8, "call_9_0");
+    defer allocator.free(tc_id);
+    const tc_name = try allocator.dupe(u8, "bash");
+    defer allocator.free(tc_name);
+    const tc_args = try allocator.dupe(u8, "{\"command\":\"pwd\"}");
+    defer allocator.free(tc_args);
+    const calls = [_]mistral5_tools.ToolCall{.{ .id = tc_id, .name = tc_name, .arguments = tc_args }};
+    const resp = try formatAnthropicMessageJsonWithBlocks(allocator, 9, "qwen4", "thinking...", "ok", &calls, 10, 5, "tool_use");
+    defer allocator.free(resp);
+    const doc = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+    defer doc.deinit();
+    try std.testing.expectEqualStrings("tool_use", doc.value.object.get("stop_reason").?.string);
+    const blocks = doc.value.object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), blocks.len);
+    try std.testing.expectEqualStrings("thinking", blocks[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("text", blocks[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("tool_use", blocks[2].object.get("type").?.string);
+    try std.testing.expectEqualStrings("pwd", blocks[2].object.get("input").?.object.get("command").?.string);
+
+    var sse = std.ArrayList(u8).empty;
+    defer sse.deinit(allocator);
+    try appendAnthropicSseToolUseBlock(allocator, &sse, 1, calls[0]);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"tool_use\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"input_json_delta\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"partial_json\":\"{\\\"command\\\":\\\"pwd\\\"}\"") != null);
+
+    // Muse Glimmer content-only assistant history inside a tool request must emit `to=user`.
+    const muse_plain_hist =
+        \\{"model":"muse","tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"Hello!"},{"role":"user","content":"run ls"}]}
+    ;
+    var muse_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", muse_plain_hist, "muse", .muse_glimmer);
+    defer muse_req.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, muse_req.prompt_text, "<|start|>assistant to=user<|message|>Hello!<|eot|>") != null);
+
+    // Audio response preserves both `audio` payload and `reasoning_content`.
+    const pcm = [_]u8{ 0, 0, 1, 0 };
+    const audio_json = try formatChatCompletionAudioJsonWithReasoning(allocator, 11, "lfm3-omni", "Hi", "plan", &pcm, 8, 4, 2, "stop");
+    defer allocator.free(audio_json);
+    const audio_doc = try std.json.parseFromSlice(std.json.Value, allocator, audio_json, .{});
+    defer audio_doc.deinit();
+    const audio_msg = audio_doc.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+    try std.testing.expectEqualStrings("plan", audio_msg.get("reasoning_content").?.string);
+    try std.testing.expectEqualStrings("wav", audio_msg.get("audio").?.object.get("format").?.string);
+    try std.testing.expectEqualStrings("Hi", audio_msg.get("audio").?.object.get("transcript").?.string);
 }

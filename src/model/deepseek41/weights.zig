@@ -529,6 +529,126 @@ pub const WoAMxfpContigGpu = struct {
     scale_mode: u32,
 };
 
+/// Convert a hottest-first permutation of global expert IDs into the
+/// rank-local order. Under EP, expert e belongs to rank e % tp_world.
+fn rankExpertOrder(
+    allocator: std.mem.Allocator,
+    rows: []const []const u32,
+    n_layers: usize,
+    n_experts: usize,
+    tp_world: u32,
+    tp_rank: u32,
+    moe_is_ep: bool,
+) ![]u32 {
+    if (rows.len != n_layers or tp_world == 0 or tp_rank >= tp_world) return error.InvalidExpertOrder;
+    if (moe_is_ep and n_experts % tp_world != 0) return error.InvalidExpertOrder;
+    const local_count = if (moe_is_ep) n_experts / tp_world else n_experts;
+    const order = try allocator.alloc(u32, n_layers * local_count);
+    errdefer allocator.free(order);
+    const seen = try allocator.alloc(bool, n_experts);
+    defer allocator.free(seen);
+    for (rows, 0..) |row, layer| {
+        if (row.len != n_experts) return error.InvalidExpertOrder;
+        @memset(seen, false);
+        var pos: usize = 0;
+        for (row) |eid| {
+            if (eid >= n_experts or seen[eid]) return error.InvalidExpertOrder;
+            seen[eid] = true;
+            if (moe_is_ep and eid % tp_world != tp_rank) continue;
+            order[layer * local_count + pos] = if (moe_is_ep) eid / tp_world else eid;
+            pos += 1;
+        }
+        if (pos != local_count) return error.InvalidExpertOrder;
+    }
+    return order;
+}
+
+const ExpertPack = struct {
+    b1: []align(64) u8 = &.{},
+    b3: []align(64) u8 = &.{},
+    b2: []align(64) u8 = &.{},
+    err: ?anyerror = null,
+};
+
+fn freeExpertPacks(allocator: std.mem.Allocator, packs: []ExpertPack) void {
+    for (packs) |pk| {
+        if (pk.b1.len > 0) allocator.free(pk.b1);
+        if (pk.b3.len > 0) allocator.free(pk.b3);
+        if (pk.b2.len > 0) allocator.free(pk.b2);
+    }
+    allocator.free(packs);
+}
+
+/// Worker threads per rank for expert repack (HIX2_DS41_LOAD_THREADS, default 8).
+fn loadPackThreads() usize {
+    if (util.env.getSlice("HIX2_DS41_LOAD_THREADS")) |v| {
+        const n = std.fmt.parseInt(usize, v, 10) catch return 8;
+        return std.math.clamp(n, 1, 64);
+    }
+    return 8;
+}
+
+/// Fetch + HI2 v6 repack + TP slice every routed expert of layer `l` using a small
+/// thread pool. All shards are opened up front so workers only read the directory.
+fn packLayerExpertsParallel(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    mc: *const model_config.ModelConfig,
+    plan: TpShardPlan,
+    l: usize,
+    ne_loc: usize,
+) ![]ExpertPack {
+    const packs = try allocator.alloc(ExpertPack, ne_loc);
+    @memset(packs, .{});
+    errdefer freeExpertPacks(allocator, packs);
+    try dir.openAllShards();
+
+    const Ctx = struct {
+        allocator: std.mem.Allocator,
+        dir: *SafetensorsDir,
+        mc: *const model_config.ModelConfig,
+        plan: TpShardPlan,
+        l: usize,
+        packs: []ExpertPack,
+        next: std.atomic.Value(usize) = .init(0),
+
+        fn packOne(c: *@This(), ei_loc: usize) !void {
+            var nb: [256]u8 = undefined;
+            const geid: usize = if (c.plan.moe_is_ep) ei_loc * c.plan.moe_ep_world + c.plan.moe_ep_rank else ei_loc;
+            const es = planMoeExpertSlice(c.plan, @intCast(ei_loc));
+            const ew1_spec = MatrixSliceSpec{ .row_start = es.start, .row_count = es.count };
+            const ew2_spec = MatrixSliceSpec{ .col_start = es.start, .col_count = es.count };
+            const pk = &c.packs[ei_loc];
+            pk.b1 = try loadHi2BlobSliced(c.allocator, c.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ c.l, geid }), c.mc, ew1_spec);
+            pk.b3 = try loadHi2BlobSliced(c.allocator, c.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ c.l, geid }), c.mc, ew1_spec);
+            pk.b2 = try loadHi2BlobSliced(c.allocator, c.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ c.l, geid }), c.mc, ew2_spec);
+        }
+
+        fn worker(c: *@This()) void {
+            while (true) {
+                const i = c.next.fetchAdd(1, .monotonic);
+                if (i >= c.packs.len) return;
+                c.packOne(i) catch |e| {
+                    c.packs[i].err = e;
+                };
+            }
+        }
+    };
+    var ctx = Ctx{ .allocator = allocator, .dir = dir, .mc = mc, .plan = plan, .l = l, .packs = packs };
+    var threads: [64]?std.Thread = @splat(null);
+    const n_thr = @min(loadPackThreads(), @max(@as(usize, 1), ne_loc));
+    for (1..n_thr) |t| {
+        threads[t] = std.Thread.spawn(.{ .stack_size = 8 * 1024 * 1024 }, Ctx.worker, .{&ctx}) catch null;
+    }
+    Ctx.worker(&ctx);
+    for (1..n_thr) |t| if (threads[t]) |th| th.join();
+    for (packs) |pk| if (pk.err) |e| return e;
+    return packs;
+}
+
+threadlocal var load_prof_blob_ns: i128 = 0;
+threadlocal var load_prof_stage_ns: i128 = 0;
+
 pub const LayerWeights = struct {
     arena: VramArena,
     hc_attn: MhcGpu,
@@ -1680,6 +1800,15 @@ fn loadMxfpMatFromSource(
     return finalizeSlicedMxfpMat(allocator, device, arena, sl, convert_i8_blk64, allow_pad_64);
 }
 
+/// Set by the load benchmark's verify mode to force the reference (full pack + slice) path.
+threadlocal var force_full_pack: bool = false;
+
+/// HIX2_DS41_SHARD_PACK=0 disables the shard-only repack (default on).
+fn shardFastPackEnabled() bool {
+    const v = util.env.getSlice("HIX2_DS41_SHARD_PACK") orelse return true;
+    return !std.mem.eql(u8, v, "0");
+}
+
 fn loadHi2BlobSliced(
     allocator: std.mem.Allocator,
     dir: *SafetensorsDir,
@@ -1687,6 +1816,22 @@ fn loadHi2BlobSliced(
     mc: *const model_config.ModelConfig,
     slice_spec: MatrixSliceSpec,
 ) ![]align(64) u8 {
+    if (!force_full_pack and shardFastPackEnabled() and (slice_spec.row_count > 0 or slice_spec.col_count > 0)) {
+        if (try hi2_blob.packSingleHi2V6BlobShardFastFromDir(
+            allocator,
+            dir,
+            prefix,
+            mc.hi2_rot_in,
+            mc.hi2_rot_out,
+            mc.hi2_outer_svh,
+            mc.hi2_col_seed,
+            mc.hi2_row_seed,
+            slice_spec.row_start,
+            slice_spec.row_count,
+            slice_spec.col_start,
+            slice_spec.col_count,
+        )) |b| return b;
+    }
     const full = try hi2_blob.packSingleHi2V6BlobFromDir(
         allocator,
         dir,
@@ -2288,8 +2433,10 @@ pub fn loadFromPathEx(
     opts: LoadOptions,
     out_log: anytype,
 ) !DeepSeek41Weights {
-    _ = io;
     if (isUnsupportedContainerPath(model_path)) return error.UnsupportedPackFormat;
+    const load_t0 = util.common.nowNs();
+    load_prof_blob_ns = 0;
+    load_prof_stage_ns = 0;
     const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
     const qmode = try QuantMode.fromModelConfig(&mc_in);
 
@@ -2432,6 +2579,24 @@ pub fn loadFromPathEx(
         eff_cfg.dev_idx = dev_idx;
         eff_cfg.vram_kind = mem_kind;
         eff_cfg.min_slots_per_layer = @max(eff_cfg.min_slots_per_layer, mc.num_experts_per_tok);
+        var order_opt: ?[]u32 = null;
+        defer if (order_opt) |order| allocator.free(order);
+        if (util.env.getSlice("HIX2_DS41_EXPERT_ORDER")) |path| {
+            if (path.len > 0) {
+                const contents = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
+                defer allocator.free(contents);
+                const profile = try std.json.parseFromSlice([]const []const u32, allocator, contents, .{});
+                defer profile.deinit();
+                order_opt = try rankExpertOrder(allocator, profile.value, mc.num_hidden_layers, mc.n_routed_experts, tp_world, tp_rank, plan.moe_is_ep);
+                eff_cfg.ds41_expert_order = order_opt.?;
+                try out_log.print("[dsv41-weights] rank={d}/{d} profile-guided expert placement: {d} layers, {d} local experts\n", .{
+                    tp_rank, tp_world, mc.num_hidden_layers, plan.n_experts_local,
+                });
+            }
+        }
+        if (util.env.getSlice("HIX2_DS41_GTT_COLD")) |v| {
+            eff_cfg.ds41_gtt_cold = std.mem.eql(u8, v, "1") and qmode == .hi2_v6 and !is_metal;
+        }
         const ep_ptr = try allocator.create(expert_pager.Ds41MoePager);
         errdefer allocator.destroy(ep_ptr);
         ep_ptr.* = try expert_pager.Ds41MoePager.init(
@@ -2955,17 +3120,18 @@ pub fn loadFromPathEx(
             var w3_cid_mask: u64 = 0;
             var w2_cid_mask: u64 = 0;
             if (pager_opt) |ep| {
-                for (0..ne_loc) |ei_loc| {
-                    const geid: usize = if (plan.moe_is_ep) ei_loc * plan.moe_ep_world + plan.moe_ep_rank else ei_loc;
-                    const es = planMoeExpertSlice(plan, @intCast(ei_loc));
-                    const ew1_spec = MatrixSliceSpec{ .row_start = es.start, .row_count = es.count };
-                    const ew2_spec = MatrixSliceSpec{ .col_start = es.start, .col_count = es.count };
-                    const b1 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ l, geid }), &mc, ew1_spec);
-                    defer allocator.free(b1);
-                    const b3 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ l, geid }), &mc, ew1_spec);
-                    defer allocator.free(b3);
-                    const b2 = try loadHi2BlobSliced(allocator, src.dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ l, geid }), &mc, ew2_spec);
-                    defer allocator.free(b2);
+                // Repack all of this layer's experts in parallel (the full-expert HI2 v6 pack +
+                // TP slice is ~30 ms/expert of single-thread CPU and dominates load time), then
+                // stage them serially in expert order, exactly as before.
+                const tb0 = util.common.nowNs();
+                const packs = try packLayerExpertsParallel(allocator, src.dir, &mc, plan, l, ne_loc);
+                defer freeExpertPacks(allocator, packs);
+                const tb1 = util.common.nowNs();
+                load_prof_blob_ns += tb1 - tb0;
+                for (packs, 0..) |pk, ei_loc| {
+                    const b1 = pk.b1;
+                    const b3 = pk.b3;
+                    const b2 = pk.b2;
                     var r1: [1]abi.Hix2Hi2V6Desc = undefined;
                     var r3: [1]abi.Hix2Hi2V6Desc = undefined;
                     var r2: [1]abi.Hix2Hi2V6Desc = undefined;
@@ -2983,6 +3149,7 @@ pub fn loadFromPathEx(
                     w2_cid_mask |= hi2DescCidMaskBit(r2[0]);
                     try ep.stageHi2Expert(li, ei_loc, b1, b3, b2, r1[0], r3[0], r2[0]);
                 }
+                load_prof_stage_ns += util.common.nowNs() - tb1;
                 const pls = &ep.layers[li];
                 break :blk_hi2 .{ .hi2v6 = .{
                     .w1_descs_va = pls.w1_descs_va,
@@ -3003,7 +3170,7 @@ pub fn loadFromPathEx(
                     .ep_world = plan.moe_ep_world,
                     .desc0_w1 = w1_d0,
                     .desc0_w2 = w2_d0,
-                    .offloaded = (ep.layerVramSlots(li) < ne_loc),
+                    .offloaded = (ep.layerVramSlots(li) < ne_loc) and !ep.isStaticResident(),
                     .moe_all_soa_shfl = false,
                     .w1_cid_mask = w1_cid_mask,
                     .w3_cid_mask = w3_cid_mask,
@@ -3286,9 +3453,16 @@ pub fn loadFromPathEx(
 
         total_vram += l_arena.usedBytes();
         releaseSourceCache(src);
-        if (tp_rank == 0 and ((l + 1) % 5 == 0 or l == 0 or l + 1 == mc.num_hidden_layers)) {
-            try out_log.print("[dsv41-weights] loaded layer {d}/{d} (per-rank vram={d:.2} GiB)\n", .{
-                l + 1, mc.num_hidden_layers, @as(f64, @floatFromInt(total_vram)) / (1024.0 * 1024.0 * 1024.0),
+        if ((l + 1) % 5 == 0 or l == 0 or l + 1 == mc.num_hidden_layers) {
+            const ns_to_s = 1.0e-9;
+            try out_log.print("[dsv41-weights] rank={d} loaded layer {d}/{d} (per-rank vram={d:.2} GiB) t={d:.1}s experts_fetch_pack={d:.1}s experts_stage={d:.1}s\n", .{
+                tp_rank,
+                l + 1,
+                mc.num_hidden_layers,
+                @as(f64, @floatFromInt(total_vram)) / (1024.0 * 1024.0 * 1024.0),
+                @as(f64, @floatFromInt(util.common.nowNs() - load_t0)) * ns_to_s,
+                @as(f64, @floatFromInt(load_prof_blob_ns)) * ns_to_s,
+                @as(f64, @floatFromInt(load_prof_stage_ns)) * ns_to_s,
             });
             try out_log.flush();
         }
@@ -4529,4 +4703,160 @@ test "deepseek41 hi2DescCidMaskBit tracks uniform SoA CIDs and fallback sentinel
     var oob = d;
     oob.uniform_cid = 63;
     try std.testing.expectEqual(@as(u64, 1) << 63, hi2DescCidMaskBit(oob));
+}
+
+// ---------------------------------------------------------------------------
+// CPU-only loader benchmark (no GPU): `HIX2_DS41_LOADBENCH=<model_dir> hix2`
+// Runs the real per-expert fetch + HI2 v6 repack path for every TP rank at once
+// (one thread per rank) over the first HIX2_DS41_LOADBENCH_LAYERS layers
+// (default 2) and reports, per rank: page-touch time (I/O), repack time (CPU,
+// data already cached), staging memcpy/alloc time, and bytes.
+// HIX2_DS41_LOADBENCH_TP sets the rank count (default 4).
+// ---------------------------------------------------------------------------
+const LoadBenchRank = struct {
+    allocator: std.mem.Allocator,
+    model_path: []const u8,
+    mc: model_config.ModelConfig,
+    tp_world: u32,
+    rank: u32,
+    n_layers: u32,
+    touch_ns: i128 = 0,
+    pack_ns: i128 = 0,
+    stage_ns: i128 = 0,
+    bytes: u64 = 0,
+    experts: u64 = 0,
+    verified: u64 = 0,
+    mismatches: u64 = 0,
+    err: ?anyerror = null,
+
+    fn touchPrefix(dir: *SafetensorsDir, prefix: []const u8) !u64 {
+        const sufs = [_][]const u8{ "hi2v6_codes", "hi2v6_row_scale", "hi2v6_tile_code_id", "hi2v6_tile_off", "hi2v6_blk_scale", "hi2v6_cb3_a", "hi2v6_cb3_b" };
+        var nb: [256]u8 = undefined;
+        var n: u64 = 0;
+        var acc: u8 = 0;
+        for (sufs) |sfx| {
+            const name = try std.fmt.bufPrint(&nb, "{s}.{s}", .{ prefix, sfx });
+            if (try dir.getTensor(name)) |res| {
+                var off: usize = 0;
+                while (off < res.bytes.len) : (off += 4096) acc +%= res.bytes[off];
+                n += res.bytes.len;
+            }
+        }
+        std.mem.doNotOptimizeAway(acc);
+        return n;
+    }
+
+    fn run(self: *LoadBenchRank) void {
+        self.runInner() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn runInner(self: *LoadBenchRank) !void {
+        const allocator = self.allocator;
+        var dir = try SafetensorsDir.open(allocator, self.model_path);
+        defer dir.deinit();
+        const src: TensorSource = .{ .dir = &dir };
+        const mc = try resolveEffectiveModelConfig(src, self.mc);
+        const plan = try planTpShardingEx(&mc, self.tp_world, self.rank, sharedShardModeFromEnv(util.env.getDsv41SharedShardMode()));
+        const ne_loc = plan.n_experts_local;
+        var nb: [256]u8 = undefined;
+        for (0..self.n_layers) |l| {
+            const t0 = util.common.nowNs();
+            for (0..ne_loc) |ei_loc| {
+                const geid: usize = if (plan.moe_is_ep) ei_loc * plan.moe_ep_world + plan.moe_ep_rank else ei_loc;
+                for ([_][]const u8{ "w1", "w3", "w2" }) |wn| {
+                    self.bytes += try touchPrefix(&dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.{s}", .{ l, geid, wn }));
+                }
+            }
+            const t1 = util.common.nowNs();
+            const packs = try packLayerExpertsParallel(allocator, &dir, &mc, plan, l, ne_loc);
+            defer freeExpertPacks(allocator, packs);
+            const t2 = util.common.nowNs();
+            if (util.env.getSlice("HIX2_DS41_LOADBENCH_VERIFY")) |_| {
+                // Byte-compare every parallel pack against the old serial path.
+                const MatrixW = [_][]const u8{ "w1", "w3", "w2" };
+                for (packs, 0..) |pk, ei_loc| {
+                    const geid: usize = if (plan.moe_is_ep) ei_loc * plan.moe_ep_world + plan.moe_ep_rank else ei_loc;
+                    const es = planMoeExpertSlice(plan, @intCast(ei_loc));
+                    const specs = [_]MatrixSliceSpec{
+                        .{ .row_start = es.start, .row_count = es.count },
+                        .{ .row_start = es.start, .row_count = es.count },
+                        .{ .col_start = es.start, .col_count = es.count },
+                    };
+                    const got = [_][]const u8{ pk.b1, pk.b3, pk.b2 };
+                    for (MatrixW, 0..) |wn, wi| {
+                        force_full_pack = true;
+                        defer force_full_pack = false;
+                        const ref = try loadHi2BlobSliced(allocator, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.{s}", .{ l, geid, wn }), &mc, specs[wi]);
+                        defer allocator.free(ref);
+                        if (!std.mem.eql(u8, ref, got[wi])) {
+                            std.debug.print("[ds41-loadbench] MISMATCH rank={d} layer={d} expert={d} {s}\n", .{ self.rank, l, geid, wn });
+                            self.mismatches += 1;
+                        }
+                        self.verified += 1;
+                    }
+                }
+            }
+            var stage_buf: ?[]align(4096) u8 = null;
+            defer if (stage_buf) |b| allocator.free(b);
+            for (packs) |pk| {
+                var r1: [1]abi.Hix2Hi2V6Desc = undefined;
+                try hi2_blob.fillV6DescsFromBlob(pk.b1, 0, &r1);
+                const total = std.mem.alignForward(usize, pk.b1.len, 256) + std.mem.alignForward(usize, pk.b3.len, 256) + std.mem.alignForward(usize, pk.b2.len, 256);
+                if (stage_buf == null or stage_buf.?.len < total) {
+                    if (stage_buf) |b| allocator.free(b);
+                    stage_buf = try allocator.alignedAlloc(u8, .fromByteUnits(4096), std.mem.alignForward(usize, total, 4096));
+                }
+                const tmp = stage_buf.?[0..total];
+                @memset(tmp, 0);
+                @memcpy(tmp[0..pk.b1.len], pk.b1);
+                const o3 = std.mem.alignForward(usize, pk.b1.len, 256);
+                @memcpy(tmp[o3 .. o3 + pk.b3.len], pk.b3);
+                const o2 = o3 + std.mem.alignForward(usize, pk.b3.len, 256);
+                @memcpy(tmp[o2 .. o2 + pk.b2.len], pk.b2);
+                const rb = try allocator.alignedAlloc(u8, .fromByteUnits(4096), std.mem.alignForward(usize, total, 4096));
+                @memcpy(rb[0..total], tmp);
+                std.mem.doNotOptimizeAway(rb[total / 2]);
+                allocator.free(rb);
+                self.experts += 1;
+            }
+            const t3 = util.common.nowNs();
+            self.touch_ns += t1 - t0;
+            self.pack_ns += t2 - t1;
+            self.stage_ns += t3 - t2;
+            dir.releaseShards();
+        }
+    }
+};
+
+pub fn runLoadBenchCpu(allocator: std.mem.Allocator, io: std.Io, model_path: []const u8) !void {
+    var mc = (try model_config.loadFromDir(allocator, io, model_path)) orelse return error.MissingConfig;
+    _ = &mc;
+    const n_layers: u32 = if (util.env.getSlice("HIX2_DS41_LOADBENCH_LAYERS")) |v| (std.fmt.parseInt(u32, v, 10) catch 2) else 2;
+    const tp: u32 = if (util.env.getSlice("HIX2_DS41_LOADBENCH_TP")) |v| (std.fmt.parseInt(u32, v, 10) catch 4) else 4;
+    var jobs: [abi.HIX2_TP_MAX_WORLD]LoadBenchRank = undefined;
+    var threads: [abi.HIX2_TP_MAX_WORLD]?std.Thread = @splat(null);
+    const t0 = util.common.nowNs();
+    for (0..tp) |r| {
+        jobs[r] = .{ .allocator = allocator, .model_path = model_path, .mc = mc, .tp_world = tp, .rank = @intCast(r), .n_layers = n_layers };
+        threads[r] = try std.Thread.spawn(.{ .stack_size = 64 * 1024 * 1024 }, LoadBenchRank.run, .{&jobs[r]});
+    }
+    for (0..tp) |r| if (threads[r]) |t| t.join();
+    const wall = @as(f64, @floatFromInt(util.common.nowNs() - t0)) * 1e-9;
+    var tot_bytes: u64 = 0;
+    for (0..tp) |r| {
+        const j = &jobs[r];
+        tot_bytes += j.bytes;
+        std.debug.print("[ds41-loadbench] rank={d} layers={d} experts={d} src={d:.2} GiB touch(io)={d:.2}s repack(cpu)={d:.2}s stage(memcpy+alloc)={d:.2}s verified={d} mismatches={d} err={?}\n", .{
+            r,                                                         n_layers, j.experts,
+            @as(f64, @floatFromInt(j.bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(j.touch_ns)) * 1e-9,                @as(f64, @floatFromInt(j.pack_ns)) * 1e-9,
+            @as(f64, @floatFromInt(j.stage_ns)) * 1e-9,                j.verified, j.mismatches, j.err,
+        });
+    }
+    std.debug.print("[ds41-loadbench] wall={d:.2}s tp={d} layers={d} src_total={d:.2} GiB ({d:.0} MiB/s); projected 40 layers ~{d:.0}s\n", .{
+        wall, tp, n_layers, @as(f64, @floatFromInt(tot_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        @as(f64, @floatFromInt(tot_bytes)) / (1024.0 * 1024.0) / wall, wall * 40.0 / @as(f64, @floatFromInt(n_layers)),
+    });
 }

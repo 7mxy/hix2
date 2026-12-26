@@ -1132,7 +1132,14 @@ pub const EngramNvmeStore = struct {
         const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
         if (self.io_pool == null and row_ids.len >= 2) {
             const cpus = std.Thread.getCpuCount() catch 8;
-            const n_threads = @min(@as(usize, 16), @max(@as(usize, 8), cpus / 2));
+            const def_threads = @min(@as(usize, 16), @max(@as(usize, 8), cpus / 2));
+            // HIX2_DS41_ENGRAM_IO_THREADS: more preads in flight when the tables sit on
+            // high-latency storage (NFS). Same rows, same bytes, so output is unchanged.
+            const n_threads: usize = blk: {
+                const env_s = @import("util").env.getSlice("HIX2_DS41_ENGRAM_IO_THREADS") orelse break :blk def_threads;
+                const v = std.fmt.parseInt(usize, env_s, 10) catch break :blk def_threads;
+                break :blk std.math.clamp(v, 1, 128);
+            };
             self.io_pool = pool_mod.ThreadPool.init(self.allocator, n_threads) catch null;
         }
         try tbl.gatherRowsWithPool(row_ids, out_q, out_sc, self.io_pool);

@@ -225,6 +225,11 @@ pub const Ds41ExpertBank = union(enum) {
         stage_one_tbl: u32 = 0,
         stage_slots: u32 = 0,
         stage_slot_stride: u32 = 0,
+        /// Persistent decode expert cache (HIX2_DS41_EXPERT_CACHE): 0 when off.
+        ecache_va: u64 = 0,
+        ecache_state_va: u64 = 0,
+        ecache_copy_va: u64 = 0,
+        ecache_slots: u32 = 0,
     },
     mxfp: struct {
         is_mxfp8: bool,
@@ -2611,6 +2616,11 @@ pub fn loadFromPathEx(
             eff_cfg.ds41_decode_stage_slots = if (n == 1) 32 else @min(n, 128);
             if (!eff_cfg.ds41_gtt_cold) eff_cfg.ds41_decode_stage_slots = 0;
         }
+        if (util.env.getSlice("HIX2_DS41_EXPERT_CACHE")) |v| {
+            // Persistent per-layer VRAM cache slots for routed cold experts (needs the decode stage).
+            const n = std.fmt.parseInt(u32, v, 10) catch 0;
+            eff_cfg.ds41_expert_cache_slots = if (eff_cfg.ds41_decode_stage_slots > 0) @min(n, 256) else 0;
+        }
         const ep_ptr = try allocator.create(expert_pager.Ds41MoePager);
         errdefer allocator.destroy(ep_ptr);
         ep_ptr.* = try expert_pager.Ds41MoePager.init(
@@ -2622,6 +2632,12 @@ pub fn loadFromPathEx(
             eff_cfg,
         );
         pager_opt = ep_ptr;
+        if (ep_ptr.ecache_slots > 0) {
+            try out_log.print("[dsv41-ecache] rank={d}/{d} expert cache {d} slots/layer x {d} B = {d} MiB\n", .{
+                tp_rank, tp_world, ep_ptr.ecache_slots, ep_ptr.stage_slot_stride,
+                (@as(u64, ep_ptr.ecache_slots) * ep_ptr.stage_slot_stride * mc.num_hidden_layers) >> 20,
+            });
+        }
     }
 
     const layers = try allocator.alloc(LayerWeights, mc.num_hidden_layers);
@@ -3174,6 +3190,10 @@ pub fn loadFromPathEx(
                     .stage_one_tbl = if (st_on) @intCast(pls.w3_descs_va - pls.w1_descs_va) else 0,
                     .stage_slots = if (st_on) ep.stage_slots else 0,
                     .stage_slot_stride = if (st_on) ep.stage_slot_stride else 0,
+                    .ecache_va = if (st_on and pls.ecache_buf != null) pls.ecache_buf.?.va else 0,
+                    .ecache_state_va = if (st_on and pls.ecache_state_buf != null) pls.ecache_state_buf.?.va else 0,
+                    .ecache_copy_va = if (st_on and pls.ecache_copy_buf != null) pls.ecache_copy_buf.?.va else 0,
+                    .ecache_slots = if (st_on and pls.ecache_buf != null) ep.ecache_slots else 0,
                     .w1_descs_va = pls.w1_descs_va,
                     .w3_descs_va = pls.w3_descs_va,
                     .w2_descs_va = pls.w2_descs_va,

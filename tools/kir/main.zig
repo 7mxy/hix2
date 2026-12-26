@@ -9,6 +9,8 @@ const std = @import("std");
 pub const targets = @import("targets.zig");
 pub const planner = @import("planner.zig");
 pub const emit = @import("emit.zig");
+pub const abi_spec = @import("abi_spec.zig");
+pub const abi_emit = @import("abi_emit.zig");
 pub const verify_isa = @import("verify_isa.zig");
 pub const graph_contract = @import("graph_contract.zig");
 pub const lint_sched = @import("lint_sched.zig");
@@ -43,6 +45,7 @@ fn printUsage(w: anytype) !void {
         \\
         \\Subcommands:
         \\  emit          Emit or --check generated KIR artifacts (arch specs, dense/quant wrapper .hip files)
+        \\  emit-abi      Emit or --check declarative single-source ABI headers (C/HIP, Metal 4.0 MSL, Zig) & KernelBundle metadata
         \\  check-isa     Audit .hsaco ELF64 metadata, .kd VGPRs, occupancy cliffs, and required/forbidden ISA patterns
         \\  verify-isa    Run Tier-1 static AMDGCN CFG / divergent barrier / LDS / P2P happens-before verifier
         \\  verify-graph  Verify structural zero-eager decode & VCN vision AQL graph contracts across HIX2-KIR and serve
@@ -703,6 +706,8 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     } else if (std.mem.eql(u8, sub, "emit")) {
         return cmdEmit(allocator, io, &arg_it, out, err_w);
+    } else if (std.mem.eql(u8, sub, "emit-abi")) {
+        return abi_emit.runCli(allocator, io, &arg_it, out, err_w);
     } else if (std.mem.eql(u8, sub, "check-isa")) {
         return cmdCheckIsa(allocator, io, &arg_it, out, err_w);
     } else if (std.mem.eql(u8, sub, "verify-isa")) {
@@ -1381,6 +1386,8 @@ test "Qwen4 fusion kernels: NT GDN stores and DFlash2 Wave32 VGPR occupancy" {
 }
 
 test {
+    _ = abi_spec;
+    _ = abi_emit;
     _ = lint_sched;
     _ = gen_harness;
     _ = sim_mega;

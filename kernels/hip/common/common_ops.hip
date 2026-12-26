@@ -1,6 +1,9 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_kir_chain.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_norm.h"
+#include "hix2_kir_reduce.h"
 #include "hix2_kir_sched.h"
 #include "hix2_kir_w8.h"
 #include "hix2_mega_sample.h"
@@ -16,19 +19,66 @@ __device__ __forceinline__ uint4 hix2_load_uint4_nt_view(
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
+__device__ __forceinline__ void hix2_store_gemv_out(
+    G_PTR(uint16_t) out16_g,
+    G_PTR(float) out32_g,
+    uint32_t m_idx,
+    uint32_t n_rows,
+    uint32_t row,
+    float val) {
+    const uint64_t out_idx = static_cast<uint64_t>(m_idx) * n_rows + row;
+    if (out32_g != nullptr) {
+        out32_g[out_idx] = val;
+    }
+    if (out16_g != nullptr) {
+        out16_g[out_idx] = hix2_kir::f32_to_f16_bits_rn(val);
+    }
+}
+
+__device__ __forceinline__ G_CPTR(uint16_t) hix2_uniform_w_row_f16(
+    uint64_t w_va,
+    uint32_t row,
+    uint32_t k_cols) {
+    const uint64_t w_row_va = w_va + static_cast<uint64_t>(row) * k_cols * 2ull;
+    const uint32_t w_lo = hix2_readfirst_u32(static_cast<uint32_t>(w_row_va));
+    const uint32_t w_hi = hix2_readfirst_u32(static_cast<uint32_t>(w_row_va >> 32));
+    return reinterpret_cast<G_CPTR(uint16_t)>(
+        static_cast<uint64_t>(w_lo) | (static_cast<uint64_t>(w_hi) << 32));
+}
+
+template <uint32_t NM>
+__device__ __forceinline__ void hix2_wave_sum_arr(float (&v)[NM]) {
+    if constexpr (NM == 1u) {
+        v[0] = hix2_kir::wave_sum_f32(v[0]);
+    } else if constexpr (NM == 2u) {
+        hix2_kir::wave_sum2_f32(v[0], v[1]);
+    } else if constexpr (NM == 4u) {
+        hix2_kir::wave_sum4_f32(v[0], v[1], v[2], v[3]);
+    } else if constexpr (NM == 6u) {
+        hix2_kir::wave_sum4_f32(v[0], v[1], v[2], v[3]);
+        hix2_kir::wave_sum2_f32(v[4], v[5]);
+    } else {
+        static_assert(NM == 8u, "hix2_wave_sum_arr expects NM in {1,2,4,6,8}");
+        hix2_kir::wave_sum4_f32(v[0], v[1], v[2], v[3]);
+        hix2_kir::wave_sum4_f32(v[4], v[5], v[6], v[7]);
+    }
+}
+
 __device__ __forceinline__ void softcap_argmax_impl(
     G_PTR(float) __restrict__ logits,
     uint32_t n,
     float softcap,
     G_PTR(float) __restrict__ out_val,
-    G_PTR(uint32_t) __restrict__ out_idx) {
+    G_PTR(uint32_t) __restrict__ out_idx,
+    uint32_t start,
+    uint32_t stride) {
     __shared__ float s_val[8];
     __shared__ uint32_t s_idx[8];
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     float bv = -1.0e30f;
     uint32_t bi = 0xFFFFFFFFu;
-    for (uint32_t i = tid; i < n; i += 256u) {
+    for (uint32_t i = start; i < n; i += stride) {
         float v = logits[i];
         if (softcap > 0.0f) {
             v = tanhf(v / softcap) * softcap;
@@ -39,10 +89,10 @@ __device__ __forceinline__ void softcap_argmax_impl(
             bi = i;
         }
     }
-    hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+    hix2_kir::block_argmax<256>(bv, bi, tid, s_val, s_idx);
     if (tid == 0u) {
-        if (out_val != nullptr) *out_val = s_val[0];
-        if (out_idx != nullptr) *out_idx = s_idx[0];
+        if (out_val != nullptr) *out_val = bv;
+        if (out_idx != nullptr) *out_idx = bi;
     }
 }
 
@@ -103,7 +153,7 @@ void hix2_rms_norm_f32_to_f16(
                 sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
             }
         }
-        const float mean_sq = hix2_block_sum_256_f32(sq, lds_red) / static_cast<float>(hidden_size);
+        const float mean_sq = hix2_kir::block_sum_f32<256>(sq, tid, lds_red) / static_cast<float>(hidden_size);
         const float inv_rms = rsqrtf(mean_sq + eps);
 
         #pragma unroll
@@ -119,7 +169,9 @@ void hix2_rms_norm_f32_to_f16(
                 }
                 if (out_f32 != nullptr) o32_4[h4] = y;
                 if (out_f16 != nullptr) {
-                    o16_2[h4] = make_uint2(hix2_pack_h2_bits(y.x, y.y), hix2_pack_h2_bits(y.z, y.w));
+                    o16_2[h4] = make_uint2(
+                        hix2_kir::pack_h2_bits_rn(y.x, y.y),
+                        hix2_kir::pack_h2_bits_rn(y.z, y.w));
                 }
             }
         }
@@ -134,7 +186,7 @@ void hix2_rms_norm_f32_to_f16(
         }
         sq += v * v;
     }
-    const float mean_sq = hix2_block_sum_256_f32(sq, lds_red) / static_cast<float>(hidden_size);
+    const float mean_sq = hix2_kir::block_sum_f32<256>(sq, tid, lds_red) / static_cast<float>(hidden_size);
     const float inv_rms = rsqrtf(mean_sq + eps);
 
     for (uint32_t h = tid; h < hidden_size; h += 256u) {
@@ -150,7 +202,7 @@ void hix2_rms_norm_f32_to_f16(
             out32_g[off + h] = y;
         }
         if (out_f16 != nullptr) {
-            out16_g[off + h] = hix2_f2h_bits(y);
+            out16_g[off + h] = hix2_kir::f32_to_f16_bits_rn(y);
         }
     }
 }
@@ -225,23 +277,17 @@ void hix2_dense_gemv_f16(
                 true);
             for (uint32_t p = lane; p < n_pairs; p += HIX2_WAVE_SIZE) {
                 const uint32_t wv = hix2_kir::kir_load_u32_nt_view(w_u32 + p, w_view, 1u);
-                acc = __builtin_amdgcn_fdot2(hix2_as_v2h(x_u32[p]), hix2_as_v2h(wv), acc, false);
+                acc = hix2_dot2_u32(x_u32[p], wv, acc);
             }
         } else {
             for (uint32_t p = lane; p < n_pairs; p += HIX2_WAVE_SIZE) {
-                acc = __builtin_amdgcn_fdot2(hix2_as_v2h(x_u32[p]), hix2_as_v2h(w_u32[p]), acc, false);
+                acc = hix2_dot2_u32(x_u32[p], w_u32[p], acc);
             }
         }
     }
-    acc = hix2_wave_sum_f32(acc);
+    acc = hix2_kir::wave_sum_f32(acc);
     if (lane == 0u) {
-        const uint64_t out_idx = static_cast<uint64_t>(t) * n_rows + row;
-        if (out_f32 != nullptr) {
-            out32_g[out_idx] = acc;
-        }
-        if (out_f16 != nullptr) {
-            out16_g[out_idx] = hix2_f2h_bits(acc);
-        }
+        hix2_store_gemv_out(out16_g, out32_g, t, n_rows, row, acc);
     }
 }
 
@@ -275,16 +321,6 @@ __device__ __forceinline__ uint4 hix2_gload_u4_view(
     }
 }
 
-template <bool UseSlc>
-__device__ __forceinline__ uint4 hix2_gload_u4(G_CPTR(uint4) p) {
-    if constexpr (UseSlc) {
-        const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(p));
-        return make_uint4(v[0], v[1], v[2], v[3]);
-    } else {
-        return *p;
-    }
-}
-
 __device__ __forceinline__ float hix2_dot_u4_f16(uint4 a, uint4 b, float s) {
     s = hix2_dot2_u32(a.x, b.x, s);
     s = hix2_dot2_u32(a.y, b.y, s);
@@ -312,7 +348,7 @@ __device__ __forceinline__ void hix2_store_dense_out(
     if (seg.out_f32 != 0u) {
         reinterpret_cast<G_PTR(float)>(seg.out_va)[off] = tot;
     } else {
-        reinterpret_cast<G_PTR(uint16_t)>(seg.out_va)[off] = hix2_f2h_bits(tot);
+        reinterpret_cast<G_PTR(uint16_t)>(seg.out_va)[off] = hix2_kir::f32_to_f16_bits_rn(tot);
     }
 }
 
@@ -345,7 +381,7 @@ __device__ __forceinline__ void hix2_batched_fp16_loop(
             const uint32_t lv4 = idx & 63u;
             const uint32_t gv4 = k_v4_base + lv4;
             x_lds[b][lv4] = (gv4 < n_v4_tot)
-                ? hix2_gload_u4<false>(reinterpret_cast<G_CPTR(uint4)>(x_base + static_cast<uint64_t>(b) * seg.ldx) + gv4)
+                ? hix2_kir::load_uint4<false>(reinterpret_cast<G_CPTR(uint4)>(x_base + static_cast<uint64_t>(b) * seg.ldx) + gv4)
                 : make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
@@ -387,14 +423,14 @@ __device__ __forceinline__ void hix2_batched_fp16_loop(
         if constexpr (BFixed != 0u) {
             #pragma unroll
             for (uint32_t b = 0u; b < BFixed; ++b) {
-                const float tot = hix2_wave_sum_f32(acc[b]);
+                const float tot = hix2_kir::wave_sum_f32(acc[b]);
                 if (lane == 0u) hix2_store_dense_out(seg, b_base, row, b, tot);
             }
         } else {
             #pragma unroll
             for (uint32_t b = 0u; b < HIX2_MAX_BATCH_DECODE; ++b) {
                 if (b < B_dyn) {
-                    const float tot = hix2_wave_sum_f32(acc[b]);
+                    const float tot = hix2_kir::wave_sum_f32(acc[b]);
                     if (lane == 0u) hix2_store_dense_out(seg, b_base, row, b, tot);
                 }
             }
@@ -432,7 +468,7 @@ __device__ __forceinline__ void hix2_batched_w8_loop(
             const uint32_t lv4 = idx & 63u;
             const uint32_t gxv4 = x_v4_base + lv4;
             x_lds[b][lv4] = (gxv4 < n_v4_x)
-                ? hix2_gload_u4<false>(reinterpret_cast<G_CPTR(uint4)>(x_base + static_cast<uint64_t>(b) * seg.ldx) + gxv4)
+                ? hix2_kir::load_uint4<false>(reinterpret_cast<G_CPTR(uint4)>(x_base + static_cast<uint64_t>(b) * seg.ldx) + gxv4)
                 : make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
@@ -461,7 +497,7 @@ __device__ __forceinline__ void hix2_batched_w8_loop(
         #pragma unroll
         for (uint32_t b = 0u; b < HIX2_MAX_BATCH_DECODE; ++b) {
             if (b < B) {
-                const float tot = hix2_wave_sum_f32(acc[b]) * row_sc;
+                const float tot = hix2_kir::wave_sum_f32(acc[b]) * row_sc;
                 if (lane == 0u) hix2_store_dense_out(seg, b_base, row, b, tot);
             }
         }
@@ -519,24 +555,8 @@ __device__ __forceinline__ void hix2_gemv_f16_multi_impl(const Hix2BatchedDenseM
             s0 = hix2_dot_u4_f16(x4_base[gv4], hix2_gload_u4_view<UseSlc>(w_row + gv4, w_view), s0);
         }
     }
-    const float tot = hix2_wave_sum_f32(s0 + s1);
+    const float tot = hix2_kir::wave_sum_f32(s0 + s1);
     if (lane == 0u) hix2_store_dense_out(seg, 0u, row, 0u, tot);
-}
-
-__device__ __forceinline__ void hix2_store_gemv_out(
-    G_PTR(uint16_t) out16_g,
-    G_PTR(float) out32_g,
-    uint32_t m_idx,
-    uint32_t n_rows,
-    uint32_t row,
-    float val) {
-    const uint64_t out_idx = static_cast<uint64_t>(m_idx) * n_rows + row;
-    if (out32_g != nullptr) {
-        out32_g[out_idx] = val;
-    }
-    if (out16_g != nullptr) {
-        out16_g[out_idx] = hix2_f2h_bits(val);
-    }
 }
 
 __device__ __forceinline__ uint4 hix2_load_u4_or_zero(
@@ -640,19 +660,7 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_m8_v4(
     #pragma unroll
     for (uint32_t m = 0u; m < NM; ++m) acc0[m] += acc1[m];
 
-    if constexpr (NM == 1u) {
-        acc0[0] = hix2_wave_sum_f32(acc0[0]);
-    } else if constexpr (NM == 2u) {
-        hix2_wave_sum2_f32(acc0[0], acc0[1]);
-    } else if constexpr (NM == 4u) {
-        hix2_wave_sum4_f32(acc0[0], acc0[1], acc0[2], acc0[3]);
-    } else if constexpr (NM == 6u) {
-        hix2_wave_sum4_f32(acc0[0], acc0[1], acc0[2], acc0[3]);
-        hix2_wave_sum2_f32(acc0[4], acc0[5]);
-    } else {
-        hix2_wave_sum4_f32(acc0[0], acc0[1], acc0[2], acc0[3]);
-        hix2_wave_sum4_f32(acc0[4], acc0[5], acc0[6], acc0[7]);
-    }
+    hix2_wave_sum_arr(acc0);
 
     if (lane == 0u) {
         #pragma unroll
@@ -725,8 +733,8 @@ void hix2_gemv_f16_multi(Hix2BatchedDenseMultiArgs args) {
 // Multi-M FP16 GEMV reading weights once per up to 8 tokens (4 rows/CTA, 1 wave/row):
 //   grid = ((n_rows + 3)/4, (m_tokens + 7)/8, 1)
 //   block = (128, 1, 1)
-#if defined(HIX2_RDNA1)
-extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(12, 20)))
+#if KIR_ARCH_MAX_WAVES_PER_SIMD > 16
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 12)
 #else
 extern "C" __global__ __launch_bounds__(128)
 #endif
@@ -744,11 +752,7 @@ void hix2_dense_gemv_f16_m8(Hix2DenseGemvArgs args) {
 
     const uint32_t eff_slc = (args.use_slc != 0u || static_cast<uint32_t>(gridDim.y) == 1u) ? 1u : 0u;
     G_CPTR(uint16_t) x_base_g = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(m_base) * args.k_cols;
-    const uint64_t w_row_va = args.w_va + static_cast<uint64_t>(row) * args.k_cols * 2ull;
-    const uint32_t w_lo = hix2_readfirst_u32(static_cast<uint32_t>(w_row_va));
-    const uint32_t w_hi = hix2_readfirst_u32(static_cast<uint32_t>(w_row_va >> 32));
-    G_CPTR(uint16_t) w_row_g = reinterpret_cast<G_CPTR(uint16_t)>(
-        static_cast<uint64_t>(w_lo) | (static_cast<uint64_t>(w_hi) << 32));
+    G_CPTR(uint16_t) w_row_g = hix2_uniform_w_row_f16(args.w_va, row, args.k_cols);
     G_PTR(uint16_t) out16_g = reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va);
     G_PTR(float) out32_g = reinterpret_cast<G_PTR(float)>(args.out_f32_va);
 
@@ -784,18 +788,17 @@ void hix2_dense_gemv_f16_m8(Hix2DenseGemvArgs args) {
         }
     } else {
         for (uint32_t p = lane; p < args.k_cols; p += 32u) {
-            const float wv = hix2_h_bits2f(w_row_g[p]);
+            const float wv = hix2_kir::f16_bits_to_f32(w_row_g[p]);
             #pragma unroll
             for (uint32_t m = 0u; m < 8u; ++m) {
                 if (m < rem_m) {
-                    acc[m] += hix2_h_bits2f(x_base_g[static_cast<uint64_t>(m) * args.k_cols + p]) * wv;
+                    acc[m] += hix2_kir::f16_bits_to_f32(x_base_g[static_cast<uint64_t>(m) * args.k_cols + p]) * wv;
                 }
             }
         }
     }
 
-    hix2_wave_sum4_f32(acc[0], acc[1], acc[2], acc[3]);
-    hix2_wave_sum4_f32(acc[4], acc[5], acc[6], acc[7]);
+    hix2_wave_sum_arr(acc);
     if (lane == 0u) {
         #pragma unroll
         for (uint32_t m = 0u; m < 8u; ++m) {
@@ -840,16 +843,7 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_smalln_v4(
         hix2_gemv_m8_dot_step<NM, ExactM>(wv, x4, p, n_v4, rem_m, acc);
     }
 
-    if constexpr (NM == 1u) {
-        acc[0] = hix2_wave_sum_f32(acc[0]);
-    } else if constexpr (NM == 2u) {
-        hix2_wave_sum2_f32(acc[0], acc[1]);
-    } else if constexpr (NM == 4u) {
-        hix2_wave_sum4_f32(acc[0], acc[1], acc[2], acc[3]);
-    } else {
-        hix2_wave_sum4_f32(acc[0], acc[1], acc[2], acc[3]);
-        hix2_wave_sum4_f32(acc[4], acc[5], acc[6], acc[7]);
-    }
+    hix2_wave_sum_arr(acc);
 
     if (lane == 0u) {
         #pragma unroll
@@ -865,16 +859,7 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_smalln_v4(
         for (uint32_t m = 0u; m < NM; ++m) {
             wsum[m] = (lane < 16u && (ExactM || m < rem_m)) ? s_red[lane][m] : 0.0f;
         }
-        if constexpr (NM == 1u) {
-            wsum[0] = hix2_wave_sum_f32(wsum[0]);
-        } else if constexpr (NM == 2u) {
-            hix2_wave_sum2_f32(wsum[0], wsum[1]);
-        } else if constexpr (NM == 4u) {
-            hix2_wave_sum4_f32(wsum[0], wsum[1], wsum[2], wsum[3]);
-        } else {
-            hix2_wave_sum4_f32(wsum[0], wsum[1], wsum[2], wsum[3]);
-            hix2_wave_sum4_f32(wsum[4], wsum[5], wsum[6], wsum[7]);
-        }
+        hix2_wave_sum_arr(wsum);
         if (lane == 0u) {
             #pragma unroll
             for (uint32_t m = 0u; m < NM; ++m) {
@@ -906,11 +891,7 @@ void hix2_dense_gemv_f16_smalln(Hix2DenseGemvArgs args) {
 
     const uint32_t eff_slc = (args.use_slc != 0u || static_cast<uint32_t>(gridDim.y) == 1u) ? 1u : 0u;
     G_CPTR(uint16_t) x_base_g = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(m_base) * args.k_cols;
-    const uint64_t w_row_va = args.w_va + static_cast<uint64_t>(row) * args.k_cols * 2ull;
-    const uint32_t w_lo = hix2_readfirst_u32(static_cast<uint32_t>(w_row_va));
-    const uint32_t w_hi = hix2_readfirst_u32(static_cast<uint32_t>(w_row_va >> 32));
-    G_CPTR(uint16_t) w_row_g = reinterpret_cast<G_CPTR(uint16_t)>(
-        static_cast<uint64_t>(w_lo) | (static_cast<uint64_t>(w_hi) << 32));
+    G_CPTR(uint16_t) w_row_g = hix2_uniform_w_row_f16(args.w_va, row, args.k_cols);
     G_PTR(uint16_t) out16_g = reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va);
     G_PTR(float) out32_g = reinterpret_cast<G_PTR(float)>(args.out_f32_va);
 
@@ -947,16 +928,15 @@ void hix2_dense_gemv_f16_smalln(Hix2DenseGemvArgs args) {
     #pragma unroll
     for (uint32_t m = 0u; m < 8u; ++m) acc[m] = 0.0f;
     for (uint32_t p = tid; p < args.k_cols; p += 512u) {
-        const float wv = hix2_h_bits2f(w_row_g[p]);
+        const float wv = hix2_kir::f16_bits_to_f32(w_row_g[p]);
         #pragma unroll
         for (uint32_t m = 0u; m < 8u; ++m) {
             if (m < rem_m) {
-                acc[m] += hix2_h_bits2f(x_base_g[static_cast<uint64_t>(m) * args.k_cols + p]) * wv;
+                acc[m] += hix2_kir::f16_bits_to_f32(x_base_g[static_cast<uint64_t>(m) * args.k_cols + p]) * wv;
             }
         }
     }
-    hix2_wave_sum4_f32(acc[0], acc[1], acc[2], acc[3]);
-    hix2_wave_sum4_f32(acc[4], acc[5], acc[6], acc[7]);
+    hix2_wave_sum_arr(acc);
     if (lane == 0u) {
         #pragma unroll
         for (uint32_t m = 0u; m < 8u; ++m) {
@@ -970,8 +950,7 @@ void hix2_dense_gemv_f16_smalln(Hix2DenseGemvArgs args) {
         for (uint32_t m = 0u; m < 8u; ++m) {
             wsum[m] = (lane < 16u && m < rem_m) ? s_red[lane][m] : 0.0f;
         }
-        hix2_wave_sum4_f32(wsum[0], wsum[1], wsum[2], wsum[3]);
-        hix2_wave_sum4_f32(wsum[4], wsum[5], wsum[6], wsum[7]);
+        hix2_wave_sum_arr(wsum);
         if (lane == 0u) {
             #pragma unroll
             for (uint32_t m = 0u; m < 8u; ++m) {
@@ -1068,7 +1047,7 @@ void hix2_moe_weighted_accum_f32(
     float acc = 0.0f;
     for (uint32_t k = 0u; k < top_k; ++k) {
         const float w = wts[p_base + k];
-        const float v = hix2_h_bits2f(eo[(p_base + k) * hidden_size + h]);
+        const float v = hix2_kir::f16_bits_to_f32(eo[(p_base + k) * hidden_size + h]);
         acc += w * v;
     }
     dst[idx] = acc;
@@ -1104,7 +1083,7 @@ void hix2_moe_weighted_sum_f32(
             const uint32_t s_base = dm * top_k;
             float s = 0.0f;
             for (uint32_t k = 0u; k < top_k; ++k) {
-                s += s_wts[s_base + k] * hix2_h_bits2f(eo[(p_base + k) * hidden_size + c]);
+                s += s_wts[s_base + k] * hix2_kir::f16_bits_to_f32(eo[(p_base + k) * hidden_size + c]);
             }
             dst[static_cast<uint64_t>(m) * hidden_size + c] = s;
         }
@@ -1115,7 +1094,7 @@ void hix2_moe_weighted_sum_f32(
         const uint64_t p_base = static_cast<uint64_t>(m) * top_k;
         float s = 0.0f;
         for (uint32_t k = 0u; k < top_k; ++k) {
-            s += wts[p_base + k] * hix2_h_bits2f(eo[(p_base + k) * hidden_size + c]);
+            s += wts[p_base + k] * hix2_kir::f16_bits_to_f32(eo[(p_base + k) * hidden_size + c]);
         }
         dst[static_cast<uint64_t>(m) * hidden_size + c] = s;
     }
@@ -1191,7 +1170,9 @@ static __device__ __forceinline__ void hix2_softcap_argmax_f32_body(Hix2SoftcapA
         args.vocab_size,
         args.softcap,
         nullptr,
-        reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va));
+        reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va),
+        static_cast<uint32_t>(threadIdx.x),
+        256u);
 }
 HIX2_KIR_CHAIN_KERNEL(hix2_softcap_argmax_f32, 256, Hix2SoftcapArgmaxArgs, hix2_softcap_argmax_f32_body)
 
@@ -1207,7 +1188,9 @@ void hix2_softcap_argmax_val_f32(
         vocab_size,
         softcap,
         reinterpret_cast<G_PTR(float)>(out_val_va),
-        reinterpret_cast<G_PTR(uint32_t)>(out_idx_va));
+        reinterpret_cast<G_PTR(uint32_t)>(out_idx_va),
+        static_cast<uint32_t>(threadIdx.x),
+        256u);
 }
 
 static __device__ __forceinline__ void hix2_batched_softcap_argmax_body(Hix2BatchedSoftcapArgmaxArgs args) {
@@ -1215,39 +1198,30 @@ static __device__ __forceinline__ void hix2_batched_softcap_argmax_body(Hix2Batc
     if (b < args.m_batch) {
         G_PTR(float) logits = reinterpret_cast<G_PTR(float)>(args.logits_va) + static_cast<uint64_t>(b) * args.vocab_size;
         G_PTR(uint32_t) out_tok = reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) + b;
-        softcap_argmax_impl(logits, args.vocab_size, args.softcap, nullptr, out_tok);
+        softcap_argmax_impl(
+            logits,
+            args.vocab_size,
+            args.softcap,
+            nullptr,
+            out_tok,
+            static_cast<uint32_t>(threadIdx.x),
+            256u);
     }
 }
 HIX2_KIR_CHAIN_KERNEL(hix2_batched_softcap_argmax, 256, Hix2BatchedSoftcapArgmaxArgs, hix2_batched_softcap_argmax_body)
 
 static __device__ __forceinline__ void hix2_softcap_argmax_part_f32_body(Hix2SoftcapArgmaxPartArgs args) {
-    __shared__ float s_val[8];
-    __shared__ uint32_t s_idx[8];
-
     const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t stride_g = static_cast<uint32_t>(gridDim.x) * 256u;
-    const uint32_t n = args.vocab_size;
-    G_PTR(float) logits = reinterpret_cast<G_PTR(float)>(args.logits_va);
-
-    float bv = -1.0e30f;
-    uint32_t bi = 0xFFFFFFFFu;
-    for (uint32_t i = bid * 256u + tid; i < n; i += stride_g) {
-        float v = logits[i];
-        if (args.softcap > 0.0f) {
-            v = tanhf(v / args.softcap) * args.softcap;
-            logits[i] = v;
-        }
-        if (v > bv || (v == bv && i < bi)) {
-            bv = v;
-            bi = i;
-        }
-    }
-    hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
-    if (tid == 0u) {
-        reinterpret_cast<G_PTR(float)>(args.part_val_va)[bid] = s_val[0];
-        reinterpret_cast<G_PTR(uint32_t)>(args.part_idx_va)[bid] = s_idx[0];
-    }
+    softcap_argmax_impl(
+        reinterpret_cast<G_PTR(float)>(args.logits_va),
+        args.vocab_size,
+        args.softcap,
+        reinterpret_cast<G_PTR(float)>(args.part_val_va) + bid,
+        reinterpret_cast<G_PTR(uint32_t)>(args.part_idx_va) + bid,
+        bid * 256u + tid,
+        stride_g);
 }
 HIX2_KIR_CHAIN_KERNEL(hix2_softcap_argmax_part_f32, 256, Hix2SoftcapArgmaxPartArgs, hix2_softcap_argmax_part_f32_body)
 
@@ -1270,11 +1244,11 @@ static __device__ __forceinline__ void hix2_softcap_argmax_final_f32_body(Hix2So
             bi = idx;
         }
     }
-    hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+    hix2_kir::block_argmax<256>(bv, bi, tid, s_val, s_idx);
     if (tid == 0u) {
-        *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = s_idx[0];
+        *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = bi;
         if (args.out_val_va != 0ull) {
-            *reinterpret_cast<G_PTR(float)>(args.out_val_va) = s_val[0];
+            *reinterpret_cast<G_PTR(float)>(args.out_val_va) = bv;
         }
     }
 }

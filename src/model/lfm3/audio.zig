@@ -4,6 +4,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const runner = @import("runner.zig");
@@ -201,14 +202,18 @@ pub const Audio = struct {
         errdefer allocator.free(a.pcm_scratch);
         a.ops = try BlockOps.load(allocator, io, device, q, sig, hsaco_dir);
         const aud = try runner.loadModule(allocator, io, device, hsaco_dir, "lfm3_audio");
-        a.k_mel = try device.getKernel(aud, "hix2_lfm3_mel_f16");
-        a.k_ds_in = try device.getKernel(aud, "hix2_lfm3_ds_in_f16");
-        a.k_ds_dw = try device.getKernel(aud, "hix2_lfm3_ds_dw_f16");
-        a.k_ds_flat = try device.getKernel(aud, "hix2_lfm3_ds_flatten_f16");
-        a.k_qk = try device.getKernel(aud, "hix2_lfm3_aqk_prep_f16");
-        a.k_attn = try device.getKernel(aud, "hix2_lfm3_aattn_f16");
+        try kernel_bundle.loadRequiredInto(&a, device, aud, .{
+            .k_mel = "hix2_lfm3_mel_f16",
+            .k_ds_in = "hix2_lfm3_ds_in_f16",
+            .k_ds_dw = "hix2_lfm3_ds_dw_f16",
+            .k_ds_flat = "hix2_lfm3_ds_flatten_f16",
+            .k_qk = "hix2_lfm3_aqk_prep_f16",
+            .k_attn = "hix2_lfm3_aattn_f16",
+        });
         const blk = try runner.loadModule(allocator, io, device, hsaco_dir, "lfm3_block");
-        a.k_conv = try device.getKernel(blk, "hix2_lfm3_short_conv_f16");
+        try kernel_bundle.loadRequiredInto(&a, device, blk, .{
+            .k_conv = "hix2_lfm3_short_conv_f16",
+        });
 
         const up = struct {
             fn f(al: std.mem.Allocator, d: hal.DeviceHAL, ar: *arena_mod.VramArena, p: *const hix2pack.Hix2PackStream, comptime fmt: []const u8, args: anytype, n: usize) !u64 {

@@ -8,6 +8,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
@@ -141,13 +142,6 @@ pub fn loadModule(
     return device.loadHsacoFile(allocator, io, 0, hsaco_dir, filename);
 }
 
-fn loadOptionalGpuKernel(device: hal.DeviceHAL, mod: hal.ModuleHandle, name: [:0]const u8) !?hal.KernelDesc {
-    return device.getKernel(mod, name) catch |err| {
-        if (err == error.KernelNotFound and (device.vtable.gpuInfo == null or device.gfxTarget(0) == hal.METAL_GFX_TARGET)) return null;
-        return err;
-    };
-}
-
 fn loadOptionalModule(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -165,40 +159,53 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
     const hi4 = loadOptionalModule(allocator, io, device, hsaco_dir, "hi4_gemm");
     const tgt = device.gfxTarget(0);
     const load_fast_attn = device.vtable.gpuInfo != null and tgt != hal.METAL_GFX_TARGET and tgt != hal.CPU_GFX_TARGET and tgt < 110000;
-    return .{
-        .embed_gather = try device.getKernel(blk, "hix2_lfm3_embed_gather_f16"),
-        .rmsnorm = try device.getKernel(blk, "hix2_lfm3_rmsnorm_f16"),
-        .post_add_rmsnorm = try device.getKernel(blk, "hix2_lfm3_post_add_rmsnorm_f16"),
-        .swiglu = try device.getKernel(blk, "hix2_lfm3_swiglu_f16"),
-        .short_conv = try device.getKernel(blk, "hix2_lfm3_short_conv_f16"),
-        .qk_prep = try device.getKernel(blk, "hix2_lfm3_qk_prep_f16"),
-        .attn_split = try device.getKernel(blk, "hix2_lfm3_attn_split_f16"),
-        .attn_combine = try device.getKernel(blk, "hix2_lfm3_attn_combine_f16"),
-        .attn_tiled = try device.getKernel(blk, "hix2_lfm3_attn_tiled_f16"),
-        .attn_tiled_split = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_attn_tiled_split_f16"),
-        .spotlight_lse = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_spotlight_lse_f16"),
-        .spotlight_accum = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_spotlight_accum_f16"),
-        .attn_tiled_fast = if (load_fast_attn) try loadOptionalGpuKernel(device, blk, "hix2_lfm3_attn_tiled_fast_f16") else null,
-        .attn_d1 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_attn_d1_f16"),
-        .attn_d1_split = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_attn_d1_split_f16"),
-        .mlp_swiglu_gemm = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_mlp_swiglu_gemm_64x64"),
-        .decode_mega_b1 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b1_f16"),
-        .decode_mega_b4 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b4_f16"),
-        .decode_mega_batch = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_batch_f16"),
-        .dense_multi = try device.getKernel(common, "hix2_batched_dense_multi"),
-        .gemv_f16_multi = try device.getKernel(common, "hix2_gemv_f16_multi"),
-        .hi4_gemm = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemm") else null,
-        .hi4_gemv = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemv") else null,
-        .hi4_gemm_rows = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemm_rows") else null,
-        .hi4_gemm_kir = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_gemm_kir") else null,
-        .hi4_act_quant = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_act_quant") else null,
-        .hi4_esc_rows_gemm = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_esc_rows_gemm") else null,
-        .hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir),
-        .fitq2 = fitq_loader_common.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir) catch .{},
-        .argmax_rows = try device.getKernel(common, "hix2_batched_softcap_argmax"),
-        .sample = try device.getKernel(common, "hix2_sample_logits_f32"),
-        .gemm = try dense_gemm.Kernels.load(device, gemm),
-    };
+    var k: Kernels = undefined;
+    try kernel_bundle.loadRequiredInto(&k, device, blk, .{
+        .embed_gather = "hix2_lfm3_embed_gather_f16",
+        .rmsnorm = "hix2_lfm3_rmsnorm_f16",
+        .post_add_rmsnorm = "hix2_lfm3_post_add_rmsnorm_f16",
+        .swiglu = "hix2_lfm3_swiglu_f16",
+        .short_conv = "hix2_lfm3_short_conv_f16",
+        .qk_prep = "hix2_lfm3_qk_prep_f16",
+        .attn_split = "hix2_lfm3_attn_split_f16",
+        .attn_combine = "hix2_lfm3_attn_combine_f16",
+        .attn_tiled = "hix2_lfm3_attn_tiled_f16",
+    });
+    try kernel_bundle.loadOptionalInto(&k, device, blk, .{
+        .attn_tiled_split = "hix2_lfm3_attn_tiled_split_f16",
+        .spotlight_lse = "hix2_lfm3_spotlight_lse_f16",
+        .spotlight_accum = "hix2_lfm3_spotlight_accum_f16",
+        .attn_d1 = "hix2_lfm3_attn_d1_f16",
+        .attn_d1_split = "hix2_lfm3_attn_d1_split_f16",
+        .mlp_swiglu_gemm = "hix2_lfm3_mlp_swiglu_gemm_64x64",
+        .decode_mega_b1 = "hix2_lfm3_decode_mega_b1_f16",
+        .decode_mega_b4 = "hix2_lfm3_decode_mega_b4_f16",
+        .decode_mega_batch = "hix2_lfm3_decode_mega_batch_f16",
+    }, .require_on_rocm);
+    k.attn_tiled_fast = null;
+    if (load_fast_attn) {
+        try kernel_bundle.loadOptionalInto(&k, device, blk, .{
+            .attn_tiled_fast = "hix2_lfm3_attn_tiled_fast_f16",
+        }, .require_on_rocm);
+    }
+    try kernel_bundle.loadRequiredInto(&k, device, common, .{
+        .dense_multi = "hix2_batched_dense_multi",
+        .gemv_f16_multi = "hix2_gemv_f16_multi",
+        .argmax_rows = "hix2_batched_softcap_argmax",
+        .sample = "hix2_sample_logits_f32",
+    });
+    try kernel_bundle.loadOptionalInto(&k, device, hi4, .{
+        .hi4_gemm = "hix2_hi4_gemm",
+        .hi4_gemv = "hix2_hi4_gemv",
+        .hi4_gemm_rows = "hix2_hi4_gemm_rows",
+        .hi4_gemm_kir = "hix2_hi4_gemm_kir",
+        .hi4_act_quant = "hix2_hi4_act_quant",
+        .hi4_esc_rows_gemm = "hix2_hi4_esc_rows_gemm",
+    }, .require_on_rocm);
+    k.hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir);
+    k.fitq2 = fitq_loader_common.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir) catch .{};
+    k.gemm = try dense_gemm.Kernels.load(device, gemm);
+    return k;
 }
 
 /// Batches at or above this use tiled attention; GEMMs switch at `gemm_min_m`.

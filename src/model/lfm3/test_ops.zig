@@ -3,6 +3,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const arena_mod = @import("../../mem/arena.zig");
 
 const runner = @import("runner.zig");
@@ -1189,9 +1190,16 @@ fn testLfm3VcnAndVisionPrep(c: Ctx, io: std.Io, hsaco_dir: []const u8, topo: hal
 
 fn testLfm3AudioMel(c: Ctx, io: std.Io, hsaco_dir: []const u8, out: anytype) !void {
     const aud = try runner.loadModule(c.allocator, io, c.device, hsaco_dir, "lfm3_audio");
-    const k_mel = try c.device.getKernel(aud, "hix2_lfm3_mel_f16");
-    const k_repeat = try c.device.getKernel(aud, "hix2_lfm3_repeat_rows_f16");
-    const k_cb_sum = try c.device.getKernel(aud, "hix2_lfm3_codebook_sum_f16");
+    const AudioTestKernels = struct {
+        mel: hal.KernelDesc,
+        repeat: hal.KernelDesc,
+        cb_sum: hal.KernelDesc,
+    };
+    const tk = try kernel_bundle.loadRequired(AudioTestKernels, c.device, aud, .{
+        .mel = "hix2_lfm3_mel_f16",
+        .repeat = "hix2_lfm3_repeat_rows_f16",
+        .cb_sum = "hix2_lfm3_codebook_sum_f16",
+    });
 
     {
         const m = c.arena.mark();
@@ -1216,7 +1224,7 @@ fn testLfm3AudioMel(c: Ctx, io: std.Io, hsaco_dir: []const u8, out: anytype) !vo
         const fb_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(fb), 128);
         const mel_d = try c.arena.alloc(@as(usize, F) * audio_mod.n_mels * 2, 128);
 
-        try launch(c, k_mel, .{ F, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3MelArgs{
+        try launch(c, tk.mel, .{ F, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3MelArgs{
             .pcm_va = pcm_d.va,
             .dft_va = dft_d.va,
             .fb_va = fb_d.va,
@@ -1268,7 +1276,7 @@ fn testLfm3AudioMel(c: Ctx, io: std.Io, hsaco_dir: []const u8, out: anytype) !vo
         util.common.fillDetF16(in_h, 710, 0.05);
         const in_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(in_h), 128);
         const rep_d = try c.arena.alloc(rows * rep * cols * 2, 128);
-        try launch(c, k_repeat, .{ (rows * rep * cols + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3RepeatRowsArgs{
+        try launch(c, tk.repeat, .{ (rows * rep * cols + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3RepeatRowsArgs{
             .in_va = in_d.va,
             .out_va = rep_d.va,
             .rows = rows,
@@ -1295,7 +1303,7 @@ fn testLfm3AudioMel(c: Ctx, io: std.Io, hsaco_dir: []const u8, out: anytype) !vo
         const tab_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(tab), 128);
         const codes_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&codes), 128);
         const sum_d = try c.arena.alloc(hidden * 2, 128);
-        try launch(c, k_cb_sum, .{ (hidden + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3CodebookSumArgs{
+        try launch(c, tk.cb_sum, .{ (hidden + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3CodebookSumArgs{
             .table_va = tab_d.va,
             .codes_va = codes_d.va,
             .out_va = sum_d.va,

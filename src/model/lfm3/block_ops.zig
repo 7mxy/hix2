@@ -3,6 +3,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const runner = @import("runner.zig");
 
@@ -26,19 +27,31 @@ pub const BlockOps = struct {
         const blk = try runner.loadModule(allocator, io, device, hsaco_dir, "lfm3_block");
         const gemm_mod = try runner.loadModule(allocator, io, device, hsaco_dir, "dense_gemm");
         const common = try runner.loadModule(allocator, io, device, hsaco_dir, "common_ops");
-        return .{
+        var ops: BlockOps = .{
             .device = device,
             .q = q,
             .sig = sig,
-            .rmsnorm = try device.getKernel(blk, "hix2_lfm3_rmsnorm_f16"),
-            .swiglu_k = try device.getKernel(blk, "hix2_lfm3_swiglu_f16"),
-            .add_k = try device.getKernel(blk, "hix2_lfm3_add_f16"),
-            .layernorm = try device.getKernel(blk, "hix2_lfm3_layernorm_f16"),
-            .bias_act = try device.getKernel(blk, "hix2_lfm3_bias_act_f16"),
-            .dense_multi = try device.getKernel(common, "hix2_batched_dense_multi"),
-            .gemv_f16_multi = try device.getKernel(common, "hix2_gemv_f16_multi"),
+            .rmsnorm = undefined,
+            .swiglu_k = undefined,
+            .add_k = undefined,
+            .layernorm = undefined,
+            .bias_act = undefined,
+            .dense_multi = undefined,
+            .gemv_f16_multi = undefined,
             .gemm_k = try dense_gemm.Kernels.load(device, gemm_mod),
         };
+        try kernel_bundle.loadRequiredInto(&ops, device, blk, .{
+            .rmsnorm = "hix2_lfm3_rmsnorm_f16",
+            .swiglu_k = "hix2_lfm3_swiglu_f16",
+            .add_k = "hix2_lfm3_add_f16",
+            .layernorm = "hix2_lfm3_layernorm_f16",
+            .bias_act = "hix2_lfm3_bias_act_f16",
+        });
+        try kernel_bundle.loadRequiredInto(&ops, device, common, .{
+            .dense_multi = "hix2_batched_dense_multi",
+            .gemv_f16_multi = "hix2_gemv_f16_multi",
+        });
+        return ops;
     }
 
     pub fn sync(self: *const BlockOps) !void {

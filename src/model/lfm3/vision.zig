@@ -4,6 +4,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const metal_hal = @import("../../hal/metal_hal.zig");
 const metal_media = @import("../../hal/metal_media.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
@@ -57,14 +58,14 @@ pub const Kernels = struct {
 
     pub fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !Kernels {
         const vis = try runner.loadModule(allocator, io, device, hsaco_dir, "lfm3_vision");
-        return .{
-            .vconv = try device.getKernel(vis, "hix2_lfm3_vconv_f16"),
-            .vqk = try device.getKernel(vis, "hix2_lfm3_vqk_prep_f16"),
-            .vattn = try device.getKernel(vis, "hix2_lfm3_vattn_f16"),
-            .nv12 = try device.getKernel(vis, "hix2_lfm3_nv12_to_rgb"),
-            .resize_h = try device.getKernel(vis, "hix2_lfm3_resize_h"),
-            .resize_v = try device.getKernel(vis, "hix2_lfm3_resize_v_patchify"),
-        };
+        return kernel_bundle.loadRequired(Kernels, device, vis, .{
+            .vconv = "hix2_lfm3_vconv_f16",
+            .vqk = "hix2_lfm3_vqk_prep_f16",
+            .vattn = "hix2_lfm3_vattn_f16",
+            .nv12 = "hix2_lfm3_nv12_to_rgb",
+            .resize_h = "hix2_lfm3_resize_h",
+            .resize_v = "hix2_lfm3_resize_v_patchify",
+        });
     }
 };
 

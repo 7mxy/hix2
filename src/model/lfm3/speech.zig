@@ -2,6 +2,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const runner = @import("runner.zig");
@@ -47,7 +48,9 @@ pub const Speech = struct {
         s.codec = try codec_mod.Codec.init(allocator, io, device, q, sig, hsaco_dir, arena, pack);
         s.table = (try runner.upload(allocator, device, arena, pack, "model.codebook_embedding.weight", table_rows * hidden)).va;
         const aud = try runner.loadModule(allocator, io, device, hsaco_dir, "lfm3_audio");
-        s.k_sum = try device.getKernel(aud, "hix2_lfm3_codebook_sum_f16");
+        try kernel_bundle.loadRequiredInto(&s, device, aud, .{
+            .k_sum = "hix2_lfm3_codebook_sum_f16",
+        });
         s.codes_va = (try arena.alloc(64, 256)).va;
         return s;
     }

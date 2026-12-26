@@ -4,6 +4,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const runner = @import("runner.zig");
@@ -86,9 +87,11 @@ pub const Depth = struct {
         d.base = arena.buf;
         d.ops = try BlockOps.load(allocator, io, device, q, sig, hsaco_dir);
         const aud = try runner.loadModule(allocator, io, device, hsaco_dir, "lfm3_audio");
-        d.k_z = try device.getKernel(aud, "hix2_lfm3_depth_z_f16");
-        d.k_qk = try device.getKernel(aud, "hix2_lfm3_aqk_prep_f16");
-        d.k_attn = try device.getKernel(aud, "hix2_lfm3_aattn_f16");
+        try kernel_bundle.loadRequiredInto(&d, device, aud, .{
+            .k_z = "hix2_lfm3_depth_z_f16",
+            .k_qk = "hix2_lfm3_aqk_prep_f16",
+            .k_attn = "hix2_lfm3_aattn_f16",
+        });
         const up = struct {
             fn f(al: std.mem.Allocator, dv: hal.DeviceHAL, ar: *arena_mod.VramArena, p: *const hix2pack.Hix2PackStream, comptime fmt: []const u8, args: anytype, n: usize) !u64 {
                 var nb: [160]u8 = undefined;

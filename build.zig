@@ -3107,6 +3107,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const kernel_bundle_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/kernel_bundle.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const arch_policy_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/arch_policy.zig"),
@@ -3530,6 +3537,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(elf_tests).step);
     test_step.dependOn(&b.addRunArtifact(aql_graph_tests).step);
     test_step.dependOn(&b.addRunArtifact(hal_tests).step);
+    test_step.dependOn(&b.addRunArtifact(kernel_bundle_tests).step);
     test_step.dependOn(&b.addRunArtifact(arch_policy_tests).step);
     test_step.dependOn(&b.addRunArtifact(sdma_tests).step);
     test_step.dependOn(&b.addRunArtifact(init_config_tests).step);

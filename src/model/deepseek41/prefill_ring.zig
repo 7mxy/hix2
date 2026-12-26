@@ -381,8 +381,19 @@ pub const RankRing = struct {
         self.stats.bytes_staged += self.seg_bytes[p];
     }
 
-    /// Call once per forward, before the layer loop.
-    pub fn beginStep(self: *RankRing, q: hal.QueueHandle, m_tokens: u32, layer_count: usize) !void {
+    /// Wait for the ring to go idle. Call outside graph capture only: `drain` submits and waits.
+    pub fn quiesce(self: *RankRing, q: hal.QueueHandle) !void {
+        try self.drain(q);
+    }
+
+    /// Call once per forward, before the layer loop. Inside a graph capture the ring stays
+    /// off and nothing is submitted or waited on; the runner quiesces rings before capture.
+    pub fn beginStep(self: *RankRing, q: hal.QueueHandle, m_tokens: u32, layer_count: usize, in_graph: bool) !void {
+        if (in_graph) {
+            std.debug.assert(!self.active);
+            for (self.sdma_issued) |b| std.debug.assert(!b);
+            return;
+        }
         try self.drain(q);
         if (m_tokens < self.cfg.min_rows) return;
         if (!self.dev.sdmaSupported(self.dev_idx, .bulk)) return;
@@ -720,11 +731,11 @@ fn runProtocolTest(lanes: u32, gap: usize) !void {
 
     const q = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
     // Short chunk: ring stays off.
-    try ring.beginStep(q, 16, ring.layer_pos.len);
+    try ring.beginStep(q, 16, ring.layer_pos.len, false);
     try testing.expect((try ring.enterLayer(q, 0)) == null);
 
     // Long chunk; layer 3 "skips" its leave (MoE not run) to test catch-up.
-    try ring.beginStep(q, 4096, ring.layer_pos.len);
+    try ring.beginStep(q, 4096, ring.layer_pos.len, false);
     for (0..n_layers) |li| {
         const d = try ring.enterLayer(q, li);
         if (li == 2) {
@@ -749,13 +760,20 @@ fn runProtocolTest(lanes: u32, gap: usize) !void {
     try testing.expectEqual(@as(u64, 1), ring.stats.skipped_leaves);
     try testing.expectEqual(@as(u64, 4), ring.stats.layers_staged);
     // Next step drains and re-primes cleanly.
-    try ring.beginStep(q, 4096, ring.layer_pos.len);
+    try ring.beginStep(q, 4096, ring.layer_pos.len, false);
     try testing.expectEqual(@as(u64, 6), ring.stats.layers_staged);
-    try ring.beginStep(q, 4096, 1);
+    try ring.beginStep(q, 4096, 1, false);
     try testing.expect((try ring.enterLayer(q, 0)) != null);
     try ring.leaveLayer(q, 0);
     try testing.expect((try ring.enterLayer(q, 1)) == null);
     try testing.expectEqual(@as(u64, 7), ring.stats.layers_staged);
+    // Graph capture: quiesce first, then a captured step submits nothing and stays off.
+    try ring.quiesce(q);
+    const steps_before = ring.stats.steps;
+    try ring.beginStep(q, 4096, ring.layer_pos.len, true);
+    try testing.expectEqual(steps_before, ring.stats.steps);
+    try testing.expect(!ring.active);
+    try testing.expect((try ring.enterLayer(q, 0)) == null);
 }
 
 test "prefill_ring: splitHalf balances bytes" {

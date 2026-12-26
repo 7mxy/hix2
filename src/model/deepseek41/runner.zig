@@ -5789,12 +5789,33 @@ pub const Runner = struct {
         if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
     }
 
+    /// Waits for every prefill ring to go idle. Must run before any graph capture begins,
+    /// because draining submits a barrier and waits on it.
+    fn prefillRingsQuiesce(self: *Runner) !void {
+        for (self.prefill_rings, 0..) |*pr, ri| {
+            if (pr.*) |*r| try r.quiesce(self.ranks[ri].q);
+        }
+    }
+
     /// Builds the per-rank prefill rings on first use, then arms them for this step.
     fn prefillRingBegin(self: *Runner, m_tokens: u32, in_graph: bool, layer_count: usize) !void {
         if (!self.prefill_ring_tried) {
+            const cfg = prefill_ring.configFromEnv() orelse {
+                self.prefill_ring_tried = true;
+                return;
+            };
+            if (self.is_metal or self.rcfg.max_chunk < cfg.min_rows) {
+                self.prefill_ring_tried = true;
+                return;
+            }
+            // Build the ring only on a step that will use it, never inside a graph capture.
+            if (in_graph or m_tokens < cfg.min_rows) return;
             self.prefill_ring_tried = true;
-            const cfg = prefill_ring.configFromEnv() orelse return;
-            if (self.is_metal or self.rcfg.max_chunk < cfg.min_rows) return;
+            // First use allocates the ring (VRAM + pinned tables) and may create the second
+            // SDMA queue. Do that with every rank's queue idle: creating a KFD queue while
+            // this step's kernels are in flight was the only first-request-only difference
+            // when the first 8K answer came out wrong (2026-12-24, arm D2).
+            try self.syncAll();
             const rings = try self.allocator.alloc(?prefill_ring.RankRing, self.ranks.len);
             @memset(rings, null);
             self.prefill_rings = rings;
@@ -5807,15 +5828,18 @@ pub const Runner = struct {
                     break :blk null;
                 };
                 if (rings[ri]) |*r| {
-                    std.debug.print("[dsv41-prefill-ring] rank={d} positions={d} lead={d} slot={d} MiB min_rows={d}\n", .{
-                        ri, r.n_pos, r.cfg.lead, r.slot_bytes >> 20, r.cfg.min_rows,
+                    // Open both SDMA queues now, while idle, instead of on the first copy.
+                    const bulk_ok = self.device.sdmaSupported(r.dev_idx, .bulk);
+                    const pf_ok = r.cfg.lanes < 2 or self.device.sdmaSupported(r.dev_idx, .prefetch);
+                    std.debug.print("[dsv41-prefill-ring] rank={d} positions={d} lead={d} slot={d} MiB min_rows={d} lanes={d} sdma_bulk={} sdma_prefetch={}\n", .{
+                        ri, r.n_pos, r.cfg.lead, r.slot_bytes >> 20, r.cfg.min_rows, r.cfg.lanes, bulk_ok, pf_ok,
                     });
                 }
             }
         }
         if (self.prefill_rings.len == 0) return;
         for (self.prefill_rings, 0..) |*pr, ri| {
-            if (pr.*) |*r| try r.beginStep(self.ranks[ri].q, if (in_graph) 0 else m_tokens, layer_count);
+            if (pr.*) |*r| try r.beginStep(self.ranks[ri].q, m_tokens, layer_count, in_graph);
         }
     }
 
@@ -9183,6 +9207,7 @@ pub const Runner = struct {
                     }
                     dg.deinit(self.allocator);
                 }
+                try self.prefillRingsQuiesce();
                 const seg0_bytes: usize = if (self.ranks.len == 1 and has_async) 256 * 1024 else 512 * 1024;
                 for (self.ranks, 0..) |*rk, ri| {
                     dg.ranks[ri].segs[0] = try aql_graph.AqlGraph.init(self.allocator, self.device, rk.dev_idx, seg0_bytes);
@@ -9392,6 +9417,7 @@ pub const Runner = struct {
                     }
                     dg.deinit(self.allocator);
                 }
+                try self.prefillRingsQuiesce();
                 const seg0_bytes: usize = if (self.ranks.len == 1 and has_async) 256 * 1024 else 512 * 1024;
                 for (self.ranks, 0..) |*rk, ri| {
                     dg.ranks[ri].segs[0] = try aql_graph.AqlGraph.init(self.allocator, self.device, rk.dev_idx, seg0_bytes);

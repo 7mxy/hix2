@@ -116,6 +116,7 @@ const KNOWN_HIP_GROUPS = [_][]const u8{
     "quant",
     "deepseek41",
     "glimmer",
+    "hy41",
     "inkling2",
     "lfm3",
     "mistral5",
@@ -154,7 +155,7 @@ fn parseOnlyModels(b: *std.Build, raw: []const u8) []const []const u8 {
             std.debug.panic("Empty entry in -Donly-models={s}", .{raw});
         }
         if (!isKnownHipGroup(name)) {
-            std.debug.panic("Unknown model dir '{s}' in -Donly-models={s} (expected comma-separated deepseek41, glimmer, inkling2, lfm3, mistral5, qwen4, common, quant)", .{ name, raw });
+            std.debug.panic("Unknown model dir '{s}' in -Donly-models={s} (expected comma-separated deepseek41, glimmer, hy41, inkling2, lfm3, mistral5, qwen4, common, quant)", .{ name, raw });
         }
         for (list.items) |prev| {
             if (std.mem.eql(u8, prev, name)) {
@@ -247,6 +248,8 @@ fn buildHipHsacoModule(
     s_cmd.addDirectoryArg(b.path("kernels/hip/lfm3"));
     s_cmd.addArg("-I");
     s_cmd.addDirectoryArg(b.path("kernels/hip/mistral5"));
+    s_cmd.addArg("-I");
+    s_cmd.addDirectoryArg(b.path("kernels/hip/hy41"));
     s_cmd.addArg("-Xclang");
     s_cmd.addArg("-dependency-file");
     s_cmd.addArg("-Xclang");
@@ -1442,6 +1445,51 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_spotlight_lse_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_qwen4_spotlight_accum_f16", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_qwen4_qsa_attn_tree_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_fp8_b128.hip", "hy41_fp8_b128", isa_audit_step, &.{
+        .{ .name = "hix2_hy41_fp8_b128_gemv", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_hy41_fp8_b128_gemm", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_hy41_fp8_b128_lmhead", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+    });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_i4_g128.hip", "hy41_i4_g128", isa_audit_step, &.{
+        .{ .name = "hix2_hy41_i4_g128_gemv", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_hy41_i4_g128_moe_gate_up_swiglu", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_hy41_i4_g128_moe_down_accum", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_hy41_moe_router_topk16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_ihc.hip", "hy41_ihc", isa_audit_step, &.{
+        .{ .name = "hix2_hy41_ihc_pre_mix", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_ihc_post_add", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_ihc_head_collapse", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_mla.hip", "hy41_mla", isa_audit_step, &.{
+        .{ .name = "hix2_hy41_mrope_interleaved_tail64", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_mla_absorb_q", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_mla_sparse_attn", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_mla_proj_gate", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_rmsnorm", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_indexer.hip", "hy41_indexer", isa_audit_step, &.{
+        .{ .name = "hix2_hy41_indexer_pool_gated", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_indexer_score_16h", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_indexer_select_groups", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_engram.hip", "hy41_engram", isa_audit_step, &.{
+        .{ .name = "hix2_hy41_engram_head_norm_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_engram_gated_update", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_dfly21.hip", "hy41_dfly21", isa_audit_step, &.{
+        .{ .name = "hix2_hy41_dfly_fuse012", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_dfly_lc_swiglu_i4", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_hy41_dfly_lc_add_logits_i4", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_hy41_dfly_confidence", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/qwen4/qwen4_qsa_ws.hip", "qwen4_qsa_ws", isa_audit_step, &.{
@@ -3535,6 +3583,16 @@ pub fn build(b: *std.Build) void {
     exlr8_tests.use_llvm = true;
     const exlr8_test_step = b.step("exlr8-test", "Run EXLR8 v5 loader, overlay validation, and CPU oracle unit tests");
     exlr8_test_step.dependOn(&b.addRunArtifact(exlr8_tests).step);
+    const hy41_mod = b.createModule(.{
+        .root_source_file = b.path("src/hy41_test_entry.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const hy41_tests = b.addTest(.{ .root_module = hy41_mod });
+    hy41_tests.use_llvm = true;
+    const hy41_test_step = b.step("hy41-test", "Run Hy4.1-Flash-INT4 + DFly2.1 loader, Engram, and CPU oracle unit tests");
+    hy41_test_step.dependOn(&b.addRunArtifact(hy41_tests).step);
+    test_step.dependOn(&b.addRunArtifact(hy41_tests).step);
     const check_isa_tests = b.addSystemCommand(&.{ "python3", "kernels/test_check_isa.py" });
     test_step.dependOn(&check_isa_tests.step);
     test_step.dependOn(&kir_verify_graph.step);

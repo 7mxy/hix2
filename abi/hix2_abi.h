@@ -17,5 +17,6 @@
 #include "deepseek41/hix2_deepseek41_abi.h"
 #include "deepseek41/hix2_dsv41_mega_abi.h"
 #include "deepseek41/hix2_dsv41_kvstream_abi.h"
+#include "hy41/hix2_hy41_abi.h"
 
 #endif /* HIX2_ABI_H */

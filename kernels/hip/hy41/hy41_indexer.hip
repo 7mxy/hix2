@@ -1,0 +1,192 @@
+// HIX2-KIR: Hy4.1-Flash Compressed Indexer (compress_ratio=4, FP32 gated pool,
+// 16-head ReLU-weighted scoring, causal top-511 prior groups + own-group expansion).
+// 100% HIX2-KIR: Wave32, zero #ifdef HIX2_RDNA*, zero raw ISA, zero flat_load_/flat_store_.
+
+#include "hix2_abi.h"
+#include "hix2_common.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_reduce.h"
+
+// FP32 gated pooling of `compress_ratio` token keys -> one compressed group key [head_dim].
+//   values[r] = W_val @ token_k[r], gates[r] = W_gate @ token_k[r] + intra_group_ape[r]
+//   pooled = sum_r (values[r] * softmax_r(gates[r]))
+//   out = key_norm(pooled)
+// Grid: (n_groups, 1, 1), Block: (128, 1, 1) (1 thread per head_dim channel, fixed ratio=4)
+extern "C" __global__ __launch_bounds__(128)
+void hix2_hy41_indexer_pool_gated(Hix2Hy41IndexerArgs a) {
+    const uint32_t g = static_cast<uint32_t>(blockIdx.x);
+    if (g >= a.n_groups) return;
+    const uint32_t d = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = d >> 5;
+    const uint32_t lane = d & 31u;
+    const uint32_t D = a.head_dim;
+    const uint32_t R = a.compress_ratio;
+    if (R == 0u || R > 4u || d >= D) return;
+
+    __shared__ float s_tk[4][129];
+    __shared__ float s_red[4];
+    __shared__ float s_rstd;
+
+    G_CPTR(uint16_t) tk_base = reinterpret_cast<G_CPTR(uint16_t)>(a.token_k_va) +
+        static_cast<uint64_t>(g) * R * D;
+    for (uint32_t r = 0u; r < R && r < 4u; ++r) {
+        s_tk[r][d] = hix2_kir::f16_bits_to_f32(tk_base[static_cast<uint64_t>(r) * D + d]);
+    }
+    __syncthreads();
+
+    G_CPTR(float) wv_row = reinterpret_cast<G_CPTR(float)>(a.val_proj_f32_va) + static_cast<uint64_t>(d) * D;
+    G_CPTR(float) wg_row = reinterpret_cast<G_CPTR(float)>(a.gate_proj_f32_va) + static_cast<uint64_t>(d) * D;
+    G_CPTR(float) ape = reinterpret_cast<G_CPTR(float)>(a.ape_f32_va);
+    G_CPTR(float) knorm = reinterpret_cast<G_CPTR(float)>(a.key_norm_f32_va);
+
+    // Compute per-slot value & gate in scalars (fixed R=4 avoids dynamic array / v_movrel).
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    float g0 = ape[d], g1 = (R > 1u) ? ape[D + d] : -3.402823466e+38f;
+    float g2 = (R > 2u) ? ape[2u * D + d] : -3.402823466e+38f;
+    float g3 = (R > 3u) ? ape[3u * D + d] : -3.402823466e+38f;
+
+    for (uint32_t k = 0u; k < D; ++k) {
+        const float wvk = wv_row[k];
+        const float wgk = wg_row[k];
+        if (R > 0u) { const float x = s_tk[0][k]; v0 = fmaf(wvk, x, v0); g0 = fmaf(wgk, x, g0); }
+        if (R > 1u) { const float x = s_tk[1][k]; v1 = fmaf(wvk, x, v1); g1 = fmaf(wgk, x, g1); }
+        if (R > 2u) { const float x = s_tk[2][k]; v2 = fmaf(wvk, x, v2); g2 = fmaf(wgk, x, g2); }
+        if (R > 3u) { const float x = s_tk[3][k]; v3 = fmaf(wvk, x, v3); g3 = fmaf(wgk, x, g3); }
+    }
+
+    const float gmax = fmaxf(fmaxf(g0, g1), fmaxf(g2, g3));
+    const float e0 = (R > 0u) ? hw_exp2_f32((g0 - gmax) * hix2_kir::kLog2e) : 0.0f;
+    const float e1 = (R > 1u) ? hw_exp2_f32((g1 - gmax) * hix2_kir::kLog2e) : 0.0f;
+    const float e2 = (R > 2u) ? hw_exp2_f32((g2 - gmax) * hix2_kir::kLog2e) : 0.0f;
+    const float e3 = (R > 3u) ? hw_exp2_f32((g3 - gmax) * hix2_kir::kLog2e) : 0.0f;
+    const float inv_s = 1.0f / (e0 + e1 + e2 + e3);
+    const float pooled = (v0 * e0 + v1 * e1 + v2 * e2 + v3 * e3) * inv_s;
+
+    const float w_sq = hix2_kir::wave_sum_f32(pooled * pooled);
+    if (lane == 0u) s_red[wave] = w_sq;
+    __syncthreads();
+    if (d == 0u) {
+        const float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+        s_rstd = rsqrtf(tot / static_cast<float>(D) + a.eps);
+    }
+    __syncthreads();
+
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(a.k_grp_va) + static_cast<uint64_t>(g) * D;
+    out[d] = hix2_kir::f32_to_f16_bits_rn(pooled * s_rstd * knorm[d]);
+}
+
+// 16-head ReLU-weighted compressed group scoring:
+//   score[m, g] = sum_h (head_w[m, h] * scale) * ReLU(dot(q_idx[m, h, :], k_grp[g, :]))
+// Grid: ((n_groups + 3) / 4, m_tokens, 1), Block: (128, 1, 1)
+extern "C" __global__ __launch_bounds__(128)
+void hix2_hy41_indexer_score_16h(Hix2Hy41IndexerArgs a) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
+    const uint32_t m = static_cast<uint32_t>(blockIdx.y);
+    if (g >= a.n_groups || m >= a.m_tokens) return;
+
+    const uint32_t D = a.head_dim;
+    const uint32_t H = a.n_heads;
+    const uint32_t q_pos = a.query_pos_base + m;
+    const uint32_t own_grp = q_pos / a.compress_ratio;
+    G_PTR(float) scores = reinterpret_cast<G_PTR(float)>(a.scores_f32_va) + static_cast<uint64_t>(m) * a.n_groups;
+    if (g >= own_grp) {
+        if (lane == 0u) scores[g] = -3.402823466e+38f;
+        return;
+    }
+
+    const float scale = rsqrtf(static_cast<float>(H)) * rsqrtf(static_cast<float>(D));
+    G_CPTR(uint16_t) kg = reinterpret_cast<G_CPTR(uint16_t)>(a.k_grp_va) + static_cast<uint64_t>(g) * D;
+    G_CPTR(uint16_t) q_base = reinterpret_cast<G_CPTR(uint16_t)>(a.q_idx_va) + static_cast<uint64_t>(m) * H * D;
+    G_CPTR(uint16_t) hw = reinterpret_cast<G_CPTR(uint16_t)>(a.head_w_va) + static_cast<uint64_t>(m) * H;
+
+    float total = 0.0f;
+    for (uint32_t h = 0u; h < H; ++h) {
+        G_CPTR(uint16_t) qh = q_base + static_cast<uint64_t>(h) * D;
+        float dot = 0.0f;
+        for (uint32_t d = lane; d < D; d += 32u) {
+            dot = fmaf(hix2_kir::f16_bits_to_f32(qh[d]), hix2_kir::f16_bits_to_f32(kg[d]), dot);
+        }
+        dot = hix2_kir::wave_sum_f32(dot);
+        if (lane == 0u) {
+            const float r = (dot > 0.0f) ? dot : 0.0f;
+            total = fmaf(hix2_kir::f16_bits_to_f32(hw[h]) * scale, r, total);
+        }
+    }
+    if (lane == 0u) scores[g] = total;
+}
+
+// Causal group top-k selection (prior groups < own_group) expanded to token indices,
+// unconditionally appending all causal tokens in own_group (-1 padded to group_topk * ratio).
+// Grid: (m_tokens, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_indexer_select_groups(Hix2Hy41IndexerArgs a) {
+    const uint32_t m = static_cast<uint32_t>(blockIdx.x);
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const uint32_t q_pos = a.query_pos_base + m;
+    const uint32_t own_grp = q_pos / a.compress_ratio;
+    const uint32_t prior_k = (a.group_topk > 0u) ? (a.group_topk - 1u) : 0u;
+    const uint32_t budget = a.group_topk * a.compress_ratio;
+    const uint32_t valid_prior = (own_grp < a.n_groups) ? own_grp : a.n_groups;
+
+    __shared__ float s_max_v[8];
+    __shared__ uint32_t s_max_i[8];
+
+    G_PTR(float) scores = reinterpret_cast<G_PTR(float)>(a.scores_f32_va) + static_cast<uint64_t>(m) * a.n_groups;
+    G_PTR(int32_t) out = reinterpret_cast<G_PTR(int32_t)>(a.out_idx_i32_va) + static_cast<uint64_t>(m) * budget;
+
+    const uint32_t picks = (prior_k < valid_prior) ? prior_k : valid_prior;
+    for (uint32_t k = 0u; k < picks; ++k) {
+        float best_v = -3.402823466e+38f;
+        uint32_t best_i = 0u;
+        for (uint32_t g = tid; g < valid_prior; g += 256u) {
+            const float sv = scores[g];
+            if (sv > best_v) { best_v = sv; best_i = g; }
+        }
+        float ov16 = hix2_shfl_xor_f32<16>(best_v); uint32_t oi16 = hix2_shfl_xor_u32<16>(best_i);
+        if (ov16 > best_v || (ov16 == best_v && oi16 < best_i)) { best_v = ov16; best_i = oi16; }
+        float ov8 = hix2_shfl_xor_f32<8>(best_v); uint32_t oi8 = hix2_shfl_xor_u32<8>(best_i);
+        if (ov8 > best_v || (ov8 == best_v && oi8 < best_i)) { best_v = ov8; best_i = oi8; }
+        float ov4 = hix2_shfl_xor_f32<4>(best_v); uint32_t oi4 = hix2_shfl_xor_u32<4>(best_i);
+        if (ov4 > best_v || (ov4 == best_v && oi4 < best_i)) { best_v = ov4; best_i = oi4; }
+        float ov2 = hix2_shfl_xor_f32<2>(best_v); uint32_t oi2 = hix2_shfl_xor_u32<2>(best_i);
+        if (ov2 > best_v || (ov2 == best_v && oi2 < best_i)) { best_v = ov2; best_i = oi2; }
+        float ov1 = hix2_shfl_xor_f32<1>(best_v); uint32_t oi1 = hix2_shfl_xor_u32<1>(best_i);
+        if (ov1 > best_v || (ov1 == best_v && oi1 < best_i)) { best_v = ov1; best_i = oi1; }
+        if (lane == 0u) { s_max_v[wave] = best_v; s_max_i[wave] = best_i; }
+        __syncthreads();
+        if (tid == 0u) {
+            float gv = s_max_v[0];
+            uint32_t gi = s_max_i[0];
+            #pragma unroll
+            for (uint32_t w = 1u; w < 8u; ++w) {
+                if (s_max_v[w] > gv || (s_max_v[w] == gv && s_max_i[w] < gi)) {
+                    gv = s_max_v[w];
+                    gi = s_max_i[w];
+                }
+            }
+            const uint32_t base_tok = gi * a.compress_ratio;
+            for (uint32_t r = 0u; r < a.compress_ratio; ++r) {
+                out[k * a.compress_ratio + r] = static_cast<int32_t>(base_tok + r);
+            }
+            scores[gi] = -3.402823466e+38f;
+        }
+        __syncthreads();
+    }
+
+    // Pad unused prior slots with -1.
+    for (uint32_t idx = picks * a.compress_ratio + tid; idx < prior_k * a.compress_ratio; idx += 256u) {
+        out[idx] = -1;
+    }
+    // Always append causal tokens in query's own group.
+    if (tid < a.compress_ratio) {
+        const uint32_t tok = own_grp * a.compress_ratio + tid;
+        out[prior_k * a.compress_ratio + tid] = (tok <= q_pos) ? static_cast<int32_t>(tok) : -1;
+    }
+}

@@ -502,6 +502,7 @@ pub fn runCli(
     var check_only = false;
     var out_dir_opt: ?[]const u8 = null;
     var target: EmitTarget = .all;
+    var pkg_name: []const u8 = "pilot";
 
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--check")) {
@@ -509,6 +510,11 @@ pub fn runCli(
         } else if (std.mem.eql(u8, arg, "--out-dir")) {
             out_dir_opt = it.next() orelse {
                 try err_w.writeAll("Missing value for --out-dir\n");
+                return 2;
+            };
+        } else if (std.mem.eql(u8, arg, "--package")) {
+            pkg_name = it.next() orelse {
+                try err_w.writeAll("Missing value for --package\n");
                 return 2;
             };
         } else if (std.mem.eql(u8, arg, "--target")) {
@@ -521,7 +527,7 @@ pub fn runCli(
                 return 2;
             };
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir emit-abi [--check] [--out-dir <dir>] [--target c|metal|zig|all]\n");
+            try out.writeAll("Usage: kir emit-abi [--package pilot|hy41] [--check] [--out-dir <dir>] [--target c|metal|zig|all]\n");
             return 0;
         } else {
             try err_w.print("Unknown emit-abi flag: {s}\n", .{arg});
@@ -529,8 +535,17 @@ pub fn runCli(
         }
     }
 
+    const pkg = if (std.mem.eql(u8, pkg_name, "pilot"))
+        spec.PILOT_PACKAGE
+    else if (std.mem.eql(u8, pkg_name, "hy41"))
+        spec.HY41_PACKAGE
+    else {
+        try err_w.print("Unknown --package value: {s} (expected pilot|hy41)\n", .{pkg_name});
+        return 2;
+    };
+
     if (out_dir_opt) |out_dir| {
-        const drifts = try writeOrCheck(allocator, io, spec.PILOT_PACKAGE, .{
+        const drifts = try writeOrCheck(allocator, io, pkg, .{
             .out_dir = out_dir,
             .target = target,
             .check_only = check_only,
@@ -565,17 +580,17 @@ pub fn runCli(
 
     // Without --out-dir, emit the requested target (default c for stdout mode, or all concatenated).
     if (target == .c or target == .all) {
-        const c_src = try emitCHeader(allocator, spec.PILOT_PACKAGE);
+        const c_src = try emitCHeader(allocator, pkg);
         defer allocator.free(c_src);
         try out.writeAll(c_src);
     }
     if (target == .metal or target == .all) {
-        const m_src = try emitMetalHeader(allocator, spec.PILOT_PACKAGE);
+        const m_src = try emitMetalHeader(allocator, pkg);
         defer allocator.free(m_src);
         try out.writeAll(m_src);
     }
     if (target == .zig or target == .all) {
-        const z_src = try emitZigSource(allocator, spec.PILOT_PACKAGE);
+        const z_src = try emitZigSource(allocator, pkg);
         defer allocator.free(z_src);
         try out.writeAll(z_src);
     }

@@ -2,6 +2,9 @@
 #include "hix2_common.h"
 #include "hix2_conv2d.h"
 #include "hix2_fwht.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_mma.h"
+#include "hix2_kir_reduce.h"
 #include "hix2_kv_ring.h"
 
 #ifndef HIX2_MOE_SKIP_EID
@@ -21,50 +24,6 @@ __device__ __forceinline__ float m5_softplus_f32(float x) {
 
 __device__ __forceinline__ float m5_silu_f32(float x) {
     return x * m5_sigmoid_f32(x);
-}
-
-__device__ __forceinline__ float m5_block_sum_256(float v, int tid, float* s_red) {
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const float wv = hix2_wave_sum_f32(v);
-    if (lane == 0) s_red[wave] = wv;
-    __syncthreads();
-    if (wave == 0) {
-        float tot = (lane < 8) ? s_red[lane] : 0.0f;
-        tot += hix2_shfl_xor_f32<4>(tot);
-        tot += hix2_shfl_xor_f32<2>(tot);
-        tot += hix2_shfl_xor_f32<1>(tot);
-        if (lane == 0) s_red[0] = tot;
-    }
-    __syncthreads();
-    return s_red[0];
-}
-
-__device__ __forceinline__ float m5_block_sum_128(float v, int tid, float* s_red) {
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const float wv = hix2_wave_sum_f32(v);
-    if (lane == 0) s_red[wave] = wv;
-    __syncthreads();
-    if (wave == 0) {
-        float tot = (lane < 4) ? s_red[lane] : 0.0f;
-        tot += hix2_shfl_xor_f32<2>(tot);
-        tot += hix2_shfl_xor_f32<1>(tot);
-        if (lane == 0) s_red[0] = tot;
-    }
-    __syncthreads();
-    return s_red[0];
-}
-
-__device__ __forceinline__ float m5_block_sum_64(float v, int tid, float* s_red) {
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const float wv = hix2_wave_sum_f32(v);
-    if (lane == 0) s_red[wave] = wv;
-    __syncthreads();
-    const float tot = s_red[0] + s_red[1];
-    __syncthreads();
-    return tot;
 }
 
 __device__ __forceinline__ uint32_t m5_float_to_ord(float f) {
@@ -201,10 +160,10 @@ void hix2_mistral5_wide_read_rmsnorm_f16(Hix2Mistral5WideReadNormArgs args) {
                 const float sw = s_w[s];
                 const uint4 vec = *reinterpret_cast<G_CPTR(uint4)>(st_row + static_cast<uint64_t>(s) * H + d8);
                 float a0, a1, a2, a3, a4, a5, a6, a7;
-                hix2_unpack_h2_word(vec.x, a0, a1);
-                hix2_unpack_h2_word(vec.y, a2, a3);
-                hix2_unpack_h2_word(vec.z, a4, a5);
-                hix2_unpack_h2_word(vec.w, a6, a7);
+                hix2_kir::unpack_h2_word(vec.x, a0, a1);
+                hix2_kir::unpack_h2_word(vec.y, a2, a3);
+                hix2_kir::unpack_h2_word(vec.z, a4, a5);
+                hix2_kir::unpack_h2_word(vec.w, a6, a7);
                 acc[0] += sw * a0; acc[1] += sw * a1; acc[2] += sw * a2; acc[3] += sw * a3;
                 acc[4] += sw * a4; acc[5] += sw * a5; acc[6] += sw * a6; acc[7] += sw * a7;
             }
@@ -217,32 +176,32 @@ void hix2_mistral5_wide_read_rmsnorm_f16(Hix2Mistral5WideReadNormArgs args) {
         if (args.norm_w_va == 0ull) {
             if (v0 < n_vec) {
                 *reinterpret_cast<G_PTR(uint4)>(out_row + v0 * 8u) = make_uint4(
-                    hix2_pack_h2_bits(acc0[0], acc0[1]), hix2_pack_h2_bits(acc0[2], acc0[3]),
-                    hix2_pack_h2_bits(acc0[4], acc0[5]), hix2_pack_h2_bits(acc0[6], acc0[7]));
+                    hix2_kir::pack_h2_bits_rn(acc0[0], acc0[1]), hix2_kir::pack_h2_bits_rn(acc0[2], acc0[3]),
+                    hix2_kir::pack_h2_bits_rn(acc0[4], acc0[5]), hix2_kir::pack_h2_bits_rn(acc0[6], acc0[7]));
             }
             if (v1 < n_vec) {
                 *reinterpret_cast<G_PTR(uint4)>(out_row + v1 * 8u) = make_uint4(
-                    hix2_pack_h2_bits(acc1[0], acc1[1]), hix2_pack_h2_bits(acc1[2], acc1[3]),
-                    hix2_pack_h2_bits(acc1[4], acc1[5]), hix2_pack_h2_bits(acc1[6], acc1[7]));
+                    hix2_kir::pack_h2_bits_rn(acc1[0], acc1[1]), hix2_kir::pack_h2_bits_rn(acc1[2], acc1[3]),
+                    hix2_kir::pack_h2_bits_rn(acc1[4], acc1[5]), hix2_kir::pack_h2_bits_rn(acc1[6], acc1[7]));
             }
             return;
         }
-        const float tot_sq = m5_block_sum_256(sq, tid, s_red);
+        const float tot_sq = hix2_kir::block_sum_f32<256>(sq, tid, s_red);
         const float inv_rms = rsqrtf(tot_sq / static_cast<float>(H) + args.eps);
         G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(args.norm_w_va);
         auto store_norm = [&](uint32_t v_idx, const float (&acc)[8]) __attribute__((always_inline)) {
             const uint32_t d8 = v_idx * 8u;
             const uint4 wv = *reinterpret_cast<G_CPTR(uint4)>(nw + d8);
             float w0, w1, w2, w3, w4, w5, w6, w7;
-            hix2_unpack_h2_word(wv.x, w0, w1);
-            hix2_unpack_h2_word(wv.y, w2, w3);
-            hix2_unpack_h2_word(wv.z, w4, w5);
-            hix2_unpack_h2_word(wv.w, w6, w7);
+            hix2_kir::unpack_h2_word(wv.x, w0, w1);
+            hix2_kir::unpack_h2_word(wv.y, w2, w3);
+            hix2_kir::unpack_h2_word(wv.z, w4, w5);
+            hix2_kir::unpack_h2_word(wv.w, w6, w7);
             *reinterpret_cast<G_PTR(uint4)>(out_row + d8) = make_uint4(
-                hix2_pack_h2_bits((acc[0] * inv_rms) * w0, (acc[1] * inv_rms) * w1),
-                hix2_pack_h2_bits((acc[2] * inv_rms) * w2, (acc[3] * inv_rms) * w3),
-                hix2_pack_h2_bits((acc[4] * inv_rms) * w4, (acc[5] * inv_rms) * w5),
-                hix2_pack_h2_bits((acc[6] * inv_rms) * w6, (acc[7] * inv_rms) * w7));
+                hix2_kir::pack_h2_bits_rn((acc[0] * inv_rms) * w0, (acc[1] * inv_rms) * w1),
+                hix2_kir::pack_h2_bits_rn((acc[2] * inv_rms) * w2, (acc[3] * inv_rms) * w3),
+                hix2_kir::pack_h2_bits_rn((acc[4] * inv_rms) * w4, (acc[5] * inv_rms) * w5),
+                hix2_kir::pack_h2_bits_rn((acc[6] * inv_rms) * w6, (acc[7] * inv_rms) * w7));
         };
         if (v0 < n_vec) store_norm(v0, acc0);
         if (v1 < n_vec) store_norm(v1, acc1);
@@ -262,7 +221,7 @@ void hix2_mistral5_wide_read_rmsnorm_f16(Hix2Mistral5WideReadNormArgs args) {
     }
     if (args.norm_w_va == 0ull) return;
 
-    const float tot_sq = m5_block_sum_256(sq, tid, s_red);
+    const float tot_sq = hix2_kir::block_sum_f32<256>(sq, tid, s_red);
     const float inv_rms = rsqrtf(tot_sq / static_cast<float>(H) + args.eps);
     G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(args.norm_w_va);
 
@@ -368,8 +327,8 @@ void hix2_mistral5_clamped_relu2_fwht_i8(Hix2FwhtQuantI8Args args) {
         const uint32_t base_c = t_idx * 128u + lane * 4u;
         const uint2 v2 = *reinterpret_cast<G_CPTR(uint2)>(x_row + base_c);
         float a0, a1, a2, a3;
-        hix2_unpack_h2_word(v2.x, a0, a1);
-        hix2_unpack_h2_word(v2.y, a2, a3);
+        hix2_kir::unpack_h2_word(v2.x, a0, a1);
+        hix2_kir::unpack_h2_word(v2.y, a2, a3);
         dst[0] = eval_act(a0) * hix2_rademacher_sign(args.seed, args.col_off + base_c + 0u);
         dst[1] = eval_act(a1) * hix2_rademacher_sign(args.seed, args.col_off + base_c + 1u);
         dst[2] = eval_act(a2) * hix2_rademacher_sign(args.seed, args.col_off + base_c + 2u);
@@ -382,7 +341,7 @@ void hix2_mistral5_clamped_relu2_fwht_i8(Hix2FwhtQuantI8Args args) {
     if (tiles > 8u) load_rot_slot(wave + 8u, r1);
     if (tiles > 16u) load_rot_slot(wave + 16u, r2);
 
-    am = hix2_wave_max_f32(am);
+    am = hix2_kir::wave_max_f32(am);
     if (lane == 0u) s_am[wave] = am;
     __syncthreads();
 
@@ -422,14 +381,14 @@ void hix2_mistral5_layernorm_f16(Hix2Mistral5LayerNormArgs args) {
     for (uint32_t d = static_cast<uint32_t>(tid); d < H; d += 256u) {
         sum += hix2_h_bits2f(x_row[d]);
     }
-    const float mean = m5_block_sum_256(sum, tid, s_red) / static_cast<float>(H);
+    const float mean = hix2_kir::block_sum_f32<256>(sum, tid, s_red) / static_cast<float>(H);
 
     float var_sum = 0.0f;
     for (uint32_t d = static_cast<uint32_t>(tid); d < H; d += 256u) {
         const float df = hix2_h_bits2f(x_row[d]) - mean;
         var_sum += df * df;
     }
-    const float inv_std = rsqrtf(m5_block_sum_256(var_sum, tid, s_red) / static_cast<float>(H) + args.eps);
+    const float inv_std = rsqrtf(hix2_kir::block_sum_f32<256>(var_sum, tid, s_red) / static_cast<float>(H) + args.eps);
 
     for (uint32_t d = static_cast<uint32_t>(tid); d < H; d += 256u) {
         const float norm = (hix2_h_bits2f(x_row[d]) - mean) * inv_std;
@@ -464,7 +423,7 @@ void hix2_mistral5_rmsnorm_add_f16(Hix2Mistral5RmsNormAddArgs args) {
         if (out_res != nullptr) out_res[d] = hix2_f2h_bits(v);
     }
     if (out_norm == nullptr) return;
-    const float inv_rms = rsqrtf(m5_block_sum_256(sq, tid, s_red) / static_cast<float>(H) + args.eps);
+    const float inv_rms = rsqrtf(hix2_kir::block_sum_f32<256>(sq, tid, s_red) / static_cast<float>(H) + args.eps);
     for (uint32_t d = static_cast<uint32_t>(tid); d < H; d += 256u) {
         float v;
         if (out_res != nullptr) {
@@ -503,7 +462,7 @@ void hix2_mistral5_mtp_prep_f16(Hix2Mistral5MtpPrepArgs args) {
         const float v = hix2_h_bits2f(src_row[d]);
         sq += v * v;
     }
-    const float inv_rms = rsqrtf(m5_block_sum_256(sq, tid, s_red) / static_cast<float>(H) + args.eps);
+    const float inv_rms = rsqrtf(hix2_kir::block_sum_f32<256>(sq, tid, s_red) / static_cast<float>(H) + args.eps);
     for (uint32_t d = static_cast<uint32_t>(tid); d < H; d += 256u) {
         out_row[d] = hix2_f2h_bits((hix2_h_bits2f(src_row[d]) * inv_rms) * hix2_h_bits2f(nw[d]));
     }
@@ -621,7 +580,7 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
 #pragma unroll 1
         for (uint32_t hh = 0u; hh < 3u; ++hh) {
             const float kf = hix2_h_bits2f(k_p[((static_cast<uint64_t>(t) * args.num_heads + hv) * 3u + hh) * 128u + tid]);
-            const float k_sq = m5_block_sum_128(kf * kf, tid, s_red);
+            const float k_sq = hix2_kir::block_sum_f32<128>(kf * kf, tid, s_red);
             const float kn = kf * rsqrtf(k_sq + args.l2_eps);
             s_vec[tid] = kn;
             __syncthreads();
@@ -637,7 +596,7 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
                            + s_S[dv * 128 + 32 + lane] * s_vec[32 + lane]
                            + s_S[dv * 128 + 64 + lane] * s_vec[64 + lane]
                            + s_S[dv * 128 + 96 + lane] * s_vec[96 + lane];
-                dsum = hix2_wave_sum_f32(dsum);
+                dsum = hix2_kir::wave_sum_f32(dsum);
                 if (lane == 0) s_dot[dv] = dsum;
             }
             __syncthreads();
@@ -655,7 +614,7 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
 
         // Readout y = S @ qn, then per-head RMSNorm + SiLU(z) gate
         const float qf = hix2_h_bits2f(q_p[(static_cast<uint64_t>(t) * args.num_heads + hv) * 128u + tid]);
-        const float q_sq = m5_block_sum_128(qf * qf, tid, s_red);
+        const float q_sq = hix2_kir::block_sum_f32<128>(qf * qf, tid, s_red);
         s_vec[tid] = qf * rsqrtf(q_sq + args.l2_eps) * args.q_scale;
         __syncthreads();
 
@@ -666,13 +625,13 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
                        + s_S[dv * 128 + 32 + lane] * s_vec[32 + lane]
                        + s_S[dv * 128 + 64 + lane] * s_vec[64 + lane]
                        + s_S[dv * 128 + 96 + lane] * s_vec[96 + lane];
-            ysum = hix2_wave_sum_f32(ysum);
+            ysum = hix2_kir::wave_sum_f32(ysum);
             if (lane == 0) s_dot[dv] = ysum;
         }
         __syncthreads();
 
         const float yg = (tid < 64) ? (s_dot[tid] * m5_silu_f32(hix2_h_bits2f(z_p[(static_cast<uint64_t>(t) * args.num_heads + hv) * 64u + tid]))) : 0.0f;
-        const float y_sq = m5_block_sum_128(yg * yg, tid, s_red);
+        const float y_sq = hix2_kir::block_sum_f32<128>(yg * yg, tid, s_red);
         if (tid < 64) {
             const float inv_rms = rsqrtf(y_sq / 64.0f + args.norm_eps);
             const uint64_t o_idx = (static_cast<uint64_t>(t) * args.num_heads + hv) * 64u + tid;
@@ -775,9 +734,9 @@ void hix2_mistral5_gdp_prefill_prep_f32(Hix2Mistral5GdpPrepArgs args) {
     }
 
     float x0, x1, x2, x3;
-    hix2_unpack_h2_word(raw_u2.x, x0, x1);
-    hix2_unpack_h2_word(raw_u2.y, x2, x3);
-    const float sq = hix2_wave_sum_f32(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
+    hix2_kir::unpack_h2_word(raw_u2.x, x0, x1);
+    hix2_kir::unpack_h2_word(raw_u2.y, x2, x3);
+    const float sq = hix2_kir::wave_sum_f32(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
     const float inv = rsqrtf(sq + args.l2_eps) * ((wave == 0u) ? args.q_scale : 1.0f);
     const f32x4 nv = f32x4{x0 * inv, x1 * inv, x2 * inv, x3 * inv};
 
@@ -811,7 +770,7 @@ void hix2_mistral5_gdp_prefill_prep_f32(Hix2Mistral5GdpPrepArgs args) {
         if (wave == 0u) {
             float qk0 = dot4(vq, vk0);
             float qk1 = dot4(vq, vk1);
-            hix2_wave_sum2_f32(qk0, qk1);
+            hix2_kir::wave_sum2_f32(qk0, qk1);
             if (lane == 0u) {
                 s_meta[7] = qk0;
                 s_meta[8] = qk1;
@@ -819,7 +778,7 @@ void hix2_mistral5_gdp_prefill_prep_f32(Hix2Mistral5GdpPrepArgs args) {
         } else if (wave == 1u) {
             float qk2 = dot4(vq, vk2);
             float d01 = dot4(vk0, vk1);
-            hix2_wave_sum2_f32(qk2, d01);
+            hix2_kir::wave_sum2_f32(qk2, d01);
             if (lane == 0u) {
                 s_meta[9] = qk2;
                 s_meta[4] = s_meta[2] * d01;
@@ -827,7 +786,7 @@ void hix2_mistral5_gdp_prefill_prep_f32(Hix2Mistral5GdpPrepArgs args) {
         } else {
             float d02 = dot4(vk0, vk2);
             float d12 = dot4(vk1, vk2);
-            hix2_wave_sum2_f32(d02, d12);
+            hix2_kir::wave_sum2_f32(d02, d12);
             if (lane == 0u) {
                 s_meta[5] = s_meta[3] * d02;
                 s_meta[6] = s_meta[3] * d12;
@@ -905,30 +864,30 @@ __device__ __forceinline__ void m5_gdp_step_prefill_impl(Hix2Mistral5GdpStepPref
         }
 
         if constexpr (DV_ROWS == 2u) {
-            p0[0] += hix2_shfl_xor_f32<16>(p0[0]); p1[0] += hix2_shfl_xor_f32<16>(p1[0]);
-            p2[0] += hix2_shfl_xor_f32<16>(p2[0]); pq[0] += hix2_shfl_xor_f32<16>(pq[0]);
-            p0[1] += hix2_shfl_xor_f32<16>(p0[1]); p1[1] += hix2_shfl_xor_f32<16>(p1[1]);
-            p2[1] += hix2_shfl_xor_f32<16>(p2[1]); pq[1] += hix2_shfl_xor_f32<16>(pq[1]);
-            p0[0] += hix2_shfl_xor_f32<8>(p0[0]);  p1[0] += hix2_shfl_xor_f32<8>(p1[0]);
-            p2[0] += hix2_shfl_xor_f32<8>(p2[0]);  pq[0] += hix2_shfl_xor_f32<8>(pq[0]);
-            p0[1] += hix2_shfl_xor_f32<8>(p0[1]);  p1[1] += hix2_shfl_xor_f32<8>(p1[1]);
-            p2[1] += hix2_shfl_xor_f32<8>(p2[1]);  pq[1] += hix2_shfl_xor_f32<8>(pq[1]);
-            p0[0] += hix2_shfl_xor_f32<4>(p0[0]);  p1[0] += hix2_shfl_xor_f32<4>(p1[0]);
-            p2[0] += hix2_shfl_xor_f32<4>(p2[0]);  pq[0] += hix2_shfl_xor_f32<4>(pq[0]);
-            p0[1] += hix2_shfl_xor_f32<4>(p0[1]);  p1[1] += hix2_shfl_xor_f32<4>(p1[1]);
-            p2[1] += hix2_shfl_xor_f32<4>(p2[1]);  pq[1] += hix2_shfl_xor_f32<4>(pq[1]);
-            p0[0] += hix2_shfl_xor_f32<2>(p0[0]);  p1[0] += hix2_shfl_xor_f32<2>(p1[0]);
-            p2[0] += hix2_shfl_xor_f32<2>(p2[0]);  pq[0] += hix2_shfl_xor_f32<2>(pq[0]);
-            p0[1] += hix2_shfl_xor_f32<2>(p0[1]);  p1[1] += hix2_shfl_xor_f32<2>(p1[1]);
-            p2[1] += hix2_shfl_xor_f32<2>(p2[1]);  pq[1] += hix2_shfl_xor_f32<2>(pq[1]);
-            p0[0] += hix2_shfl_xor_f32<1>(p0[0]);  p1[0] += hix2_shfl_xor_f32<1>(p1[0]);
-            p2[0] += hix2_shfl_xor_f32<1>(p2[0]);  pq[0] += hix2_shfl_xor_f32<1>(pq[0]);
-            p0[1] += hix2_shfl_xor_f32<1>(p0[1]);  p1[1] += hix2_shfl_xor_f32<1>(p1[1]);
-            p2[1] += hix2_shfl_xor_f32<1>(p2[1]);  pq[1] += hix2_shfl_xor_f32<1>(pq[1]);
+            p0[0] += hix2_kir::shfl_xor_f32<16>(p0[0]); p1[0] += hix2_kir::shfl_xor_f32<16>(p1[0]);
+            p2[0] += hix2_kir::shfl_xor_f32<16>(p2[0]); pq[0] += hix2_kir::shfl_xor_f32<16>(pq[0]);
+            p0[1] += hix2_kir::shfl_xor_f32<16>(p0[1]); p1[1] += hix2_kir::shfl_xor_f32<16>(p1[1]);
+            p2[1] += hix2_kir::shfl_xor_f32<16>(p2[1]); pq[1] += hix2_kir::shfl_xor_f32<16>(pq[1]);
+            p0[0] += hix2_kir::shfl_xor_f32<8>(p0[0]);  p1[0] += hix2_kir::shfl_xor_f32<8>(p1[0]);
+            p2[0] += hix2_kir::shfl_xor_f32<8>(p2[0]);  pq[0] += hix2_kir::shfl_xor_f32<8>(pq[0]);
+            p0[1] += hix2_kir::shfl_xor_f32<8>(p0[1]);  p1[1] += hix2_kir::shfl_xor_f32<8>(p1[1]);
+            p2[1] += hix2_kir::shfl_xor_f32<8>(p2[1]);  pq[1] += hix2_kir::shfl_xor_f32<8>(pq[1]);
+            p0[0] += hix2_kir::shfl_xor_f32<4>(p0[0]);  p1[0] += hix2_kir::shfl_xor_f32<4>(p1[0]);
+            p2[0] += hix2_kir::shfl_xor_f32<4>(p2[0]);  pq[0] += hix2_kir::shfl_xor_f32<4>(pq[0]);
+            p0[1] += hix2_kir::shfl_xor_f32<4>(p0[1]);  p1[1] += hix2_kir::shfl_xor_f32<4>(p1[1]);
+            p2[1] += hix2_kir::shfl_xor_f32<4>(p2[1]);  pq[1] += hix2_kir::shfl_xor_f32<4>(pq[1]);
+            p0[0] += hix2_kir::shfl_xor_f32<2>(p0[0]);  p1[0] += hix2_kir::shfl_xor_f32<2>(p1[0]);
+            p2[0] += hix2_kir::shfl_xor_f32<2>(p2[0]);  pq[0] += hix2_kir::shfl_xor_f32<2>(pq[0]);
+            p0[1] += hix2_kir::shfl_xor_f32<2>(p0[1]);  p1[1] += hix2_kir::shfl_xor_f32<2>(p1[1]);
+            p2[1] += hix2_kir::shfl_xor_f32<2>(p2[1]);  pq[1] += hix2_kir::shfl_xor_f32<2>(pq[1]);
+            p0[0] += hix2_kir::shfl_xor_f32<1>(p0[0]);  p1[0] += hix2_kir::shfl_xor_f32<1>(p1[0]);
+            p2[0] += hix2_kir::shfl_xor_f32<1>(p2[0]);  pq[0] += hix2_kir::shfl_xor_f32<1>(pq[0]);
+            p0[1] += hix2_kir::shfl_xor_f32<1>(p0[1]);  p1[1] += hix2_kir::shfl_xor_f32<1>(p1[1]);
+            p2[1] += hix2_kir::shfl_xor_f32<1>(p2[1]);  pq[1] += hix2_kir::shfl_xor_f32<1>(pq[1]);
         } else {
             #pragma unroll
             for (uint32_t r = 0u; r < DV_ROWS; ++r) {
-                hix2_wave_sum4_f32(p0[r], p1[r], p2[r], pq[r]);
+                hix2_kir::wave_sum4_f32(p0[r], p1[r], p2[r], pq[r]);
             }
         }
 
@@ -985,16 +944,16 @@ void hix2_mistral5_gdp_norm_gate_f16(Hix2Mistral5GdpNormGateArgs args) {
     const uint32_t nw = reinterpret_cast<G_CPTR(uint32_t)>(args.norm_w_va + static_cast<uint64_t>(hv) * 128u)[lane];
 
     float z0, z1, n0, n1;
-    hix2_unpack_h2_word(zw, z0, z1);
-    hix2_unpack_h2_word(nw, n0, n1);
+    hix2_kir::unpack_h2_word(zw, z0, z1);
+    hix2_kir::unpack_h2_word(nw, n0, n1);
 
     const float yg0 = yv.x * m5_silu_f32(z0);
     const float yg1 = yv.y * m5_silu_f32(z1);
-    const float sq = hix2_wave_sum_f32(yg0 * yg0 + yg1 * yg1);
+    const float sq = hix2_kir::wave_sum_f32(yg0 * yg0 + yg1 * yg1);
     const float inv_rms = rsqrtf(sq / 64.0f + args.norm_eps);
 
     reinterpret_cast<G_PTR(uint32_t)>(args.out_va + row_off * 2u)[lane] =
-        hix2_pack_h2_bits((yg0 * inv_rms) * n0, (yg1 * inv_rms) * n1);
+        hix2_kir::pack_h2_bits_rn((yg0 * inv_rms) * n0, (yg1 * inv_rms) * n1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,7 +1092,7 @@ __device__ __forceinline__ void m5_dsa_kv_commit_impl(Hix2Mistral5DsaKvCommitArg
         const uint64_t sc_elem_off = static_cast<uint64_t>(off) * groups_per_tok + grp;
 
         const float kv = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.k_in_va)[src_off]);
-        const float k_amax = hix2_wave_max_f32(fabsf(kv));
+        const float k_amax = hix2_kir::wave_max_f32(fabsf(kv));
         const uint16_t k_sc_h = hix2_f2h_bits(k_amax * (1.0f / 127.0f));
         const float k_sc_f = hix2_h_bits2f(k_sc_h);
         const float k_inv = (k_sc_f > 0.0f) ? (1.0f / k_sc_f) : 0.0f;
@@ -1151,7 +1110,7 @@ __device__ __forceinline__ void m5_dsa_kv_commit_impl(Hix2Mistral5DsaKvCommitArg
         }
 
         const float vv = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.v_in_va)[src_off]);
-        const float v_amax = hix2_wave_max_f32(fabsf(vv));
+        const float v_amax = hix2_kir::wave_max_f32(fabsf(vv));
         const uint16_t v_sc_h = hix2_f2h_bits(v_amax * (1.0f / 127.0f));
         const float v_sc_f = hix2_h_bits2f(v_sc_h);
         const float v_inv = (v_sc_f > 0.0f) ? (1.0f / v_sc_f) : 0.0f;
@@ -1175,7 +1134,7 @@ __device__ __forceinline__ void m5_dsa_kv_commit_impl(Hix2Mistral5DsaKvCommitArg
         const uint32_t igroups = args.idx_dim >> 5;
 
         const float ikv = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.idx_k_in_va)[isrc]);
-        const float ik_amax = hix2_wave_max_f32(fabsf(ikv));
+        const float ik_amax = hix2_kir::wave_max_f32(fabsf(ikv));
         const uint16_t ik_sc_h = hix2_f2h_bits(ik_amax * (1.0f / 127.0f));
         const float ik_sc_f = hix2_h_bits2f(ik_sc_h);
         const float ik_inv = (ik_sc_f > 0.0f) ? (1.0f / ik_sc_f) : 0.0f;
@@ -1280,8 +1239,8 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
             float tot = 0.0f;
             for (uint32_t hi = 0u; hi < H; ++hi) {
                 const uint2 qv = *reinterpret_cast<const uint2*>(&sQ[hi][lane * 2u]);
-                float d = hix2_dot2_u32(qv.x, kv.x, hix2_dot2_u32(qv.y, kv.y, 0.0f));
-                d = hix2_wave_sum_f32(d);
+                float d = hix2_kir::kir_dot2_f16(qv.x, kv.x, hix2_kir::kir_dot2_f16(qv.y, kv.y, 0.0f));
+                d = hix2_kir::wave_sum_f32(d);
                 if (d > 0.0f) tot += d * sW[0][hi];
             }
             if (lane == 0u) out_row[kp] = tot;
@@ -1316,7 +1275,7 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
                         for (uint32_t d = lane; d < D; d += 32u) {
                             dot += hix2_h_bits2f(k_row[d]) * hix2_h_bits2f(q_m[static_cast<uint64_t>(h) * D + d]);
                         }
-                        dot = hix2_wave_sum_f32(dot);
+                        dot = hix2_kir::wave_sum_f32(dot);
                         if (lane == 0u && dot > 0.0f) {
                             total += dot * (hix2_h_bits2f(w_m[h]) * args.scale);
                         }
@@ -1334,7 +1293,7 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
                             const float kv = static_cast<float>(k_row[d]) * hix2_h_bits2f(k_sc[d >> 5]);
                             dot += kv * hix2_h_bits2f(q_m[static_cast<uint64_t>(h) * D + d]);
                         }
-                        dot = hix2_wave_sum_f32(dot);
+                        dot = hix2_kir::wave_sum_f32(dot);
                         if (lane == 0u && dot > 0.0f) {
                             total += dot * (hix2_h_bits2f(w_m[h]) * args.scale);
                         }
@@ -1453,16 +1412,16 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
                 for (uint32_t r = 0u; r < 4u; ++r) {
                     const uint4 qw4 = *reinterpret_cast<const uint4*>(&sQ[m_base + r][c4 * 4u]);
                     float a = dot0[r];
-                    a = hix2_dot2_u32(qw4.x, ka.x, a);
-                    a = hix2_dot2_u32(qw4.y, ka.y, a);
-                    a = hix2_dot2_u32(qw4.z, ka.z, a);
-                    a = hix2_dot2_u32(qw4.w, ka.w, a);
+                    a = hix2_kir::kir_dot2_f16(qw4.x, ka.x, a);
+                    a = hix2_kir::kir_dot2_f16(qw4.y, ka.y, a);
+                    a = hix2_kir::kir_dot2_f16(qw4.z, ka.z, a);
+                    a = hix2_kir::kir_dot2_f16(qw4.w, ka.w, a);
                     dot0[r] = a;
                     float b = dot1[r];
-                    b = hix2_dot2_u32(qw4.x, kb.x, b);
-                    b = hix2_dot2_u32(qw4.y, kb.y, b);
-                    b = hix2_dot2_u32(qw4.z, kb.z, b);
-                    b = hix2_dot2_u32(qw4.w, kb.w, b);
+                    b = hix2_kir::kir_dot2_f16(qw4.x, kb.x, b);
+                    b = hix2_kir::kir_dot2_f16(qw4.y, kb.y, b);
+                    b = hix2_kir::kir_dot2_f16(qw4.z, kb.z, b);
+                    b = hix2_kir::kir_dot2_f16(qw4.w, kb.w, b);
                     dot1[r] = b;
                 }
             }
@@ -1891,7 +1850,7 @@ __device__ __forceinline__ void m5_dsa_mqa_decode_splitk_impl(Hix2Mistral5DsaMqa
                    qv[2] * static_cast<float>(static_cast<int8_t>((kw >> 16) & 0xFFu)) +
                    qv[3] * static_cast<float>(static_cast<int8_t>(kw >> 24))) * k_sc;
         }
-        const float score = m5_block_sum_64(dot, tid, s_red);
+        const float score = hix2_kir::block_sum_f32<64>(dot, tid, s_red);
 
         const float new_max = (score > max_l) ? score : max_l;
         const float rescale = (max_l > -1.0e20f) ? expf(max_l - new_max) : 0.0f;
@@ -2096,16 +2055,16 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_impl(Hix2Mistral5DsaMqaPrefil
                 const int32_t id3 = s_ids[base_r + 3u];
                 auto dot_key = [&](uint32_t r) __attribute__((always_inline)) -> float {
                     const uint4 kv = *reinterpret_cast<const uint4*>(&sK[r][lane * 4u]);
-                    float d = hix2_dot2_u32(q_u4.x, kv.x, 0.0f);
-                    d = hix2_dot2_u32(q_u4.y, kv.y, d);
-                    d = hix2_dot2_u32(q_u4.z, kv.z, d);
-                    return hix2_dot2_u32(q_u4.w, kv.w, d);
+                    float d = hix2_kir::kir_dot2_f16(q_u4.x, kv.x, 0.0f);
+                    d = hix2_kir::kir_dot2_f16(q_u4.y, kv.y, d);
+                    d = hix2_kir::kir_dot2_f16(q_u4.z, kv.z, d);
+                    return hix2_kir::kir_dot2_f16(q_u4.w, kv.w, d);
                 };
                 float d0 = dot_key(base_r + 0u);
                 float d1 = dot_key(base_r + 1u);
                 float d2 = dot_key(base_r + 2u);
                 float d3 = dot_key(base_r + 3u);
-                hix2_wave_sum4_f32(d0, d1, d2, d3);
+                hix2_kir::wave_sum4_f32(d0, d1, d2, d3);
 
                 const float sc0 = (id0 >= 0) ? (d0 * args.scale) : -1.0e30f;
                 const float sc1 = (id1 >= 0) ? (d1 * args.scale) : -1.0e30f;
@@ -2124,10 +2083,10 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_impl(Hix2Mistral5DsaMqaPrefil
                         sum_exp += w;
                         const uint4 vv = *reinterpret_cast<const uint4*>(&sV[r][lane * 4u]);
                         float v0, v1, v2, v3, v4, v5, v6, v7;
-                        hix2_unpack_h2_word(vv.x, v0, v1);
-                        hix2_unpack_h2_word(vv.y, v2, v3);
-                        hix2_unpack_h2_word(vv.z, v4, v5);
-                        hix2_unpack_h2_word(vv.w, v6, v7);
+                        hix2_kir::unpack_h2_word(vv.x, v0, v1);
+                        hix2_kir::unpack_h2_word(vv.y, v2, v3);
+                        hix2_kir::unpack_h2_word(vv.z, v4, v5);
+                        hix2_kir::unpack_h2_word(vv.w, v6, v7);
                         acc0 += w * v0; acc1 += w * v1; acc2 += w * v2; acc3 += w * v3;
                         acc4 += w * v4; acc5 += w * v5; acc6 += w * v6; acc7 += w * v7;
                     };
@@ -2147,10 +2106,10 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_impl(Hix2Mistral5DsaMqaPrefil
     if (h_act) {
         const float inv_s = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
         uint4 out_u4;
-        out_u4.x = hix2_pack_h2_bits(acc0 * inv_s, acc1 * inv_s);
-        out_u4.y = hix2_pack_h2_bits(acc2 * inv_s, acc3 * inv_s);
-        out_u4.z = hix2_pack_h2_bits(acc4 * inv_s, acc5 * inv_s);
-        out_u4.w = hix2_pack_h2_bits(acc6 * inv_s, acc7 * inv_s);
+        out_u4.x = hix2_kir::pack_h2_bits_rn(acc0 * inv_s, acc1 * inv_s);
+        out_u4.y = hix2_kir::pack_h2_bits_rn(acc2 * inv_s, acc3 * inv_s);
+        out_u4.z = hix2_kir::pack_h2_bits_rn(acc4 * inv_s, acc5 * inv_s);
+        out_u4.w = hix2_kir::pack_h2_bits_rn(acc6 * inv_s, acc7 * inv_s);
         reinterpret_cast<G_PTR(uint4)>(
             args.out_va + (static_cast<uint64_t>(m) * args.n_q_heads + h) * 512ull)[lane] = out_u4;
     }
@@ -2299,31 +2258,7 @@ void hix2_mistral5_sigmoid_topk_route(Hix2Mistral5RouterArgs args) {
         float best_v = (sel0 >= sel1) ? sel0 : sel1;
         uint32_t best_id = (sel0 >= sel1) ? e0 : e1;
 
-        {
-            const float ov = hix2_shfl_xor_f32<16>(best_v);
-            const uint32_t oid = hix2_shfl_xor_u32<16>(best_id);
-            if (ov > best_v || (ov == best_v && oid < best_id)) { best_v = ov; best_id = oid; }
-        }
-        {
-            const float ov = hix2_shfl_xor_f32<8>(best_v);
-            const uint32_t oid = hix2_shfl_xor_u32<8>(best_id);
-            if (ov > best_v || (ov == best_v && oid < best_id)) { best_v = ov; best_id = oid; }
-        }
-        {
-            const float ov = hix2_shfl_xor_f32<4>(best_v);
-            const uint32_t oid = hix2_shfl_xor_u32<4>(best_id);
-            if (ov > best_v || (ov == best_v && oid < best_id)) { best_v = ov; best_id = oid; }
-        }
-        {
-            const float ov = hix2_shfl_xor_f32<2>(best_v);
-            const uint32_t oid = hix2_shfl_xor_u32<2>(best_id);
-            if (ov > best_v || (ov == best_v && oid < best_id)) { best_v = ov; best_id = oid; }
-        }
-        {
-            const float ov = hix2_shfl_xor_f32<1>(best_v);
-            const uint32_t oid = hix2_shfl_xor_u32<1>(best_id);
-            if (ov > best_v || (ov == best_v && oid < best_id)) { best_v = ov; best_id = oid; }
-        }
+        hix2_kir::wave_argmax_32(best_v, best_id);
         if (lane == 0u) {
             s_wval[wave] = best_v;
             s_wid[wave] = best_id;
@@ -2560,8 +2495,8 @@ void hix2_mistral5_wide_read_rmsnorm_fwht_i8(Hix2Mistral5WideReadNormFwhtArgs ar
             const float sw = s_w[s];
             const uint2 v2 = *reinterpret_cast<G_CPTR(uint2)>(st_row + static_cast<uint64_t>(s) * H + base_c);
             float a0, a1, a2, a3;
-            hix2_unpack_h2_word(v2.x, a0, a1);
-            hix2_unpack_h2_word(v2.y, a2, a3);
+            hix2_kir::unpack_h2_word(v2.x, a0, a1);
+            hix2_kir::unpack_h2_word(v2.y, a2, a3);
             dst[0] += sw * a0; dst[1] += sw * a1; dst[2] += sw * a2; dst[3] += sw * a3;
         }
         sq += dst[0] * dst[0] + dst[1] * dst[1] + dst[2] * dst[2] + dst[3] * dst[3];
@@ -2570,7 +2505,7 @@ void hix2_mistral5_wide_read_rmsnorm_fwht_i8(Hix2Mistral5WideReadNormFwhtArgs ar
     if (tiles > 8u) read_slot(wave + 8u, r1);
     if (tiles > 16u) read_slot(wave + 16u, r2);
 
-    const float tot_sq = m5_block_sum_256(sq, tid, s_red);
+    const float tot_sq = hix2_kir::block_sum_f32<256>(sq, tid, s_red);
     const float inv_rms = (nw != nullptr) ? rsqrtf(tot_sq / static_cast<float>(H) + args.eps) : 1.0f;
 
     float am = 0.0f;
@@ -2580,20 +2515,20 @@ void hix2_mistral5_wide_read_rmsnorm_fwht_i8(Hix2Mistral5WideReadNormFwhtArgs ar
         if (nw != nullptr) {
             const uint2 wv = *reinterpret_cast<G_CPTR(uint2)>(nw + base_c);
             float w0, w1, w2, w3;
-            hix2_unpack_h2_word(wv.x, w0, w1);
-            hix2_unpack_h2_word(wv.y, w2, w3);
+            hix2_kir::unpack_h2_word(wv.x, w0, w1);
+            hix2_kir::unpack_h2_word(wv.y, w2, w3);
             dst[0] = (dst[0] * inv_rms) * w0;
             dst[1] = (dst[1] * inv_rms) * w1;
             dst[2] = (dst[2] * inv_rms) * w2;
             dst[3] = (dst[3] * inv_rms) * w3;
         }
-        const uint32_t h0 = hix2_pack_h2_bits(dst[0], dst[1]);
-        const uint32_t h1 = hix2_pack_h2_bits(dst[2], dst[3]);
+        const uint32_t h0 = hix2_kir::pack_h2_bits_rn(dst[0], dst[1]);
+        const uint32_t h1 = hix2_kir::pack_h2_bits_rn(dst[2], dst[3]);
         if (out_f16 != nullptr) {
             *reinterpret_cast<G_PTR(uint2)>(out_f16 + base_c) = make_uint2(h0, h1);
         }
-        hix2_unpack_h2_word(h0, dst[0], dst[1]);
-        hix2_unpack_h2_word(h1, dst[2], dst[3]);
+        hix2_kir::unpack_h2_word(h0, dst[0], dst[1]);
+        hix2_kir::unpack_h2_word(h1, dst[2], dst[3]);
         dst[0] *= hix2_rademacher_sign(args.seed, args.col_off + base_c + 0u);
         dst[1] *= hix2_rademacher_sign(args.seed, args.col_off + base_c + 1u);
         dst[2] *= hix2_rademacher_sign(args.seed, args.col_off + base_c + 2u);
@@ -2605,7 +2540,7 @@ void hix2_mistral5_wide_read_rmsnorm_fwht_i8(Hix2Mistral5WideReadNormFwhtArgs ar
     if (tiles > 8u) norm_rot_slot(wave + 8u, r1);
     if (tiles > 16u) norm_rot_slot(wave + 16u, r2);
 
-    am = hix2_wave_max_f32(am);
+    am = hix2_kir::wave_max_f32(am);
     if (lane == 0u) s_am[wave] = am;
     __syncthreads();
 
@@ -2652,17 +2587,17 @@ void hix2_mistral5_wide_write_v4_f16(Hix2Mistral5WideWriteArgs args) {
     const uint64_t y_idx = static_cast<uint64_t>(t) * H + d8;
     const uint4 yv0 = *reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(args.y0_va) + y_idx);
     float y[8];
-    hix2_unpack_h2_word(yv0.x, y[0], y[1]);
-    hix2_unpack_h2_word(yv0.y, y[2], y[3]);
-    hix2_unpack_h2_word(yv0.z, y[4], y[5]);
-    hix2_unpack_h2_word(yv0.w, y[6], y[7]);
+    hix2_kir::unpack_h2_word(yv0.x, y[0], y[1]);
+    hix2_kir::unpack_h2_word(yv0.y, y[2], y[3]);
+    hix2_kir::unpack_h2_word(yv0.z, y[4], y[5]);
+    hix2_kir::unpack_h2_word(yv0.w, y[6], y[7]);
     if (args.y1_va != 0ull) {
         const uint4 yv1 = *reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(args.y1_va) + y_idx);
         float b[8];
-        hix2_unpack_h2_word(yv1.x, b[0], b[1]);
-        hix2_unpack_h2_word(yv1.y, b[2], b[3]);
-        hix2_unpack_h2_word(yv1.z, b[4], b[5]);
-        hix2_unpack_h2_word(yv1.w, b[6], b[7]);
+        hix2_kir::unpack_h2_word(yv1.x, b[0], b[1]);
+        hix2_kir::unpack_h2_word(yv1.y, b[2], b[3]);
+        hix2_kir::unpack_h2_word(yv1.z, b[4], b[5]);
+        hix2_kir::unpack_h2_word(yv1.w, b[6], b[7]);
         #pragma unroll
         for (int i = 0; i < 8; ++i) y[i] += b[i];
     }
@@ -2675,15 +2610,15 @@ void hix2_mistral5_wide_write_v4_f16(Hix2Mistral5WideWriteArgs args) {
         G_PTR(uint4) st_ptr = reinterpret_cast<G_PTR(uint4)>(st_row + static_cast<uint64_t>(s) * H);
         const uint4 pv = *st_ptr;
         float p[8];
-        hix2_unpack_h2_word(pv.x, p[0], p[1]);
-        hix2_unpack_h2_word(pv.y, p[2], p[3]);
-        hix2_unpack_h2_word(pv.z, p[4], p[5]);
-        hix2_unpack_h2_word(pv.w, p[6], p[7]);
+        hix2_kir::unpack_h2_word(pv.x, p[0], p[1]);
+        hix2_kir::unpack_h2_word(pv.y, p[2], p[3]);
+        hix2_kir::unpack_h2_word(pv.z, p[4], p[5]);
+        hix2_kir::unpack_h2_word(pv.w, p[6], p[7]);
         *st_ptr = make_uint4(
-            hix2_pack_h2_bits(r_fac * p[0] + w_fac * y[0], r_fac * p[1] + w_fac * y[1]),
-            hix2_pack_h2_bits(r_fac * p[2] + w_fac * y[2], r_fac * p[3] + w_fac * y[3]),
-            hix2_pack_h2_bits(r_fac * p[4] + w_fac * y[4], r_fac * p[5] + w_fac * y[5]),
-            hix2_pack_h2_bits(r_fac * p[6] + w_fac * y[6], r_fac * p[7] + w_fac * y[7]));
+            hix2_kir::pack_h2_bits_rn(r_fac * p[0] + w_fac * y[0], r_fac * p[1] + w_fac * y[1]),
+            hix2_kir::pack_h2_bits_rn(r_fac * p[2] + w_fac * y[2], r_fac * p[3] + w_fac * y[3]),
+            hix2_kir::pack_h2_bits_rn(r_fac * p[4] + w_fac * y[4], r_fac * p[5] + w_fac * y[5]),
+            hix2_kir::pack_h2_bits_rn(r_fac * p[6] + w_fac * y[6], r_fac * p[7] + w_fac * y[7]));
     }
 }
 
@@ -2788,16 +2723,16 @@ void hix2_mistral5_gdp_step_split_f32(Hix2Mistral5GdpStepSplitArgs args) {
             const uint64_t k_off = ((gt * args.num_heads + hv) * 3ull + hh) * 128ull + static_cast<uint64_t>(lane) * 4ull;
             const uint2 kv2 = *reinterpret_cast<G_CPTR(uint2)>(k_p + k_off);
             float kf0, kf1, kf2, kf3;
-            hix2_unpack_h2_word(kv2.x, kf0, kf1);
-            hix2_unpack_h2_word(kv2.y, kf2, kf3);
-            const float k_sq = hix2_wave_sum_f32(kf0 * kf0 + kf1 * kf1 + kf2 * kf2 + kf3 * kf3);
+            hix2_kir::unpack_h2_word(kv2.x, kf0, kf1);
+            hix2_kir::unpack_h2_word(kv2.y, kf2, kf3);
+            const float k_sq = hix2_kir::wave_sum_f32(kf0 * kf0 + kf1 * kf1 + kf2 * kf2 + kf3 * kf3);
             const float k_inv = rsqrtf(k_sq + args.l2_eps);
             const float kn0 = kf0 * k_inv;
             const float kn1 = kf1 * k_inv;
             const float kn2 = kf2 * k_inv;
             const float kn3 = kf3 * k_inv;
 
-            const float dsum = hix2_wave_sum_f32(sv.x * kn0 + sv.y * kn1 + sv.z * kn2 + sv.w * kn3);
+            const float dsum = hix2_kir::wave_sum_f32(sv.x * kn0 + sv.y * kn1 + sv.z * kn2 + sv.w * kn3);
             const float beta = m5_sigmoid_f32(hix2_h_bits2f(b_p[(gt * args.num_heads + hv) * 3ull + hh]));
             const float decay = (hh == 0u) ? decay_t : 1.0f;
             const uint64_t v_idx = ((gt * args.num_heads + hv) * 3ull + hh) * 64ull + dv;
@@ -2812,11 +2747,11 @@ void hix2_mistral5_gdp_step_split_f32(Hix2Mistral5GdpStepSplitArgs args) {
         const uint64_t q_off = (gt * args.num_heads + hv) * 128ull + static_cast<uint64_t>(lane) * 4ull;
         const uint2 qv2 = *reinterpret_cast<G_CPTR(uint2)>(q_p + q_off);
         float qf0, qf1, qf2, qf3;
-        hix2_unpack_h2_word(qv2.x, qf0, qf1);
-        hix2_unpack_h2_word(qv2.y, qf2, qf3);
-        const float q_sq = hix2_wave_sum_f32(qf0 * qf0 + qf1 * qf1 + qf2 * qf2 + qf3 * qf3);
+        hix2_kir::unpack_h2_word(qv2.x, qf0, qf1);
+        hix2_kir::unpack_h2_word(qv2.y, qf2, qf3);
+        const float q_sq = hix2_kir::wave_sum_f32(qf0 * qf0 + qf1 * qf1 + qf2 * qf2 + qf3 * qf3);
         const float q_inv = rsqrtf(q_sq + args.l2_eps) * args.q_scale;
-        const float ysum = hix2_wave_sum_f32(
+        const float ysum = hix2_kir::wave_sum_f32(
             sv.x * (qf0 * q_inv) + sv.y * (qf1 * q_inv) + sv.z * (qf2 * q_inv) + sv.w * (qf3 * q_inv));
         if (lane == 0u) {
             y_raw_p[(gt * args.num_heads + hv) * 64ull + dv] = ysum;
@@ -2914,10 +2849,10 @@ __device__ __forceinline__ void m5_dsa_mqa_decode_4h_impl(Hix2Mistral5DsaMqaDeco
             #pragma unroll
             for (uint32_t hi = 0u; hi < 4u; ++hi) {
                 if (hi < n_qh_loc) {
-                    float d = hix2_dot2_u32(k4.x, s_q[hi][0][lane], 0.0f);
-                    d = hix2_dot2_u32(k4.y, s_q[hi][1][lane], d);
-                    d = hix2_dot2_u32(k4.z, s_q[hi][2][lane], d);
-                    dot[hi] = hix2_dot2_u32(k4.w, s_q[hi][3][lane], d);
+                    float d = hix2_kir::kir_dot2_f16(k4.x, s_q[hi][0][lane], 0.0f);
+                    d = hix2_kir::kir_dot2_f16(k4.y, s_q[hi][1][lane], d);
+                    d = hix2_kir::kir_dot2_f16(k4.z, s_q[hi][2][lane], d);
+                    dot[hi] = hix2_kir::kir_dot2_f16(k4.w, s_q[hi][3][lane], d);
                 }
             }
         } else {
@@ -2938,10 +2873,10 @@ __device__ __forceinline__ void m5_dsa_mqa_decode_4h_impl(Hix2Mistral5DsaMqaDeco
             for (uint32_t hi = 0u; hi < 4u; ++hi) {
                 if (hi < n_qh_loc) {
                     float qf[8];
-                    hix2_unpack_h2_word(s_q[hi][0][lane], qf[0], qf[1]);
-                    hix2_unpack_h2_word(s_q[hi][1][lane], qf[2], qf[3]);
-                    hix2_unpack_h2_word(s_q[hi][2][lane], qf[4], qf[5]);
-                    hix2_unpack_h2_word(s_q[hi][3][lane], qf[6], qf[7]);
+                    hix2_kir::unpack_h2_word(s_q[hi][0][lane], qf[0], qf[1]);
+                    hix2_kir::unpack_h2_word(s_q[hi][1][lane], qf[2], qf[3]);
+                    hix2_kir::unpack_h2_word(s_q[hi][2][lane], qf[4], qf[5]);
+                    hix2_kir::unpack_h2_word(s_q[hi][3][lane], qf[6], qf[7]);
                     float d = 0.0f;
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) d += qf[i] * kf[i];
@@ -2950,7 +2885,7 @@ __device__ __forceinline__ void m5_dsa_mqa_decode_4h_impl(Hix2Mistral5DsaMqaDeco
             }
         }
 
-        hix2_wave_sum4_f32(dot[0], dot[1], dot[2], dot[3]);
+        hix2_kir::wave_sum4_f32(dot[0], dot[1], dot[2], dot[3]);
 
         float w[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         float rescale[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -2972,10 +2907,10 @@ __device__ __forceinline__ void m5_dsa_mqa_decode_4h_impl(Hix2Mistral5DsaMqaDeco
             const uint4 v4 = reinterpret_cast<G_CPTR(uint4)>(
                 v_blk_va + static_cast<uint64_t>(off) * 512ull)[lane];
             float vf[8];
-            hix2_unpack_h2_word(v4.x, vf[0], vf[1]);
-            hix2_unpack_h2_word(v4.y, vf[2], vf[3]);
-            hix2_unpack_h2_word(v4.z, vf[4], vf[5]);
-            hix2_unpack_h2_word(v4.w, vf[6], vf[7]);
+            hix2_kir::unpack_h2_word(v4.x, vf[0], vf[1]);
+            hix2_kir::unpack_h2_word(v4.y, vf[2], vf[3]);
+            hix2_kir::unpack_h2_word(v4.z, vf[4], vf[5]);
+            hix2_kir::unpack_h2_word(v4.w, vf[6], vf[7]);
             #pragma unroll
             for (uint32_t hi = 0u; hi < 4u; ++hi) {
                 if (hi < n_qh_loc) {

@@ -6,6 +6,9 @@
 
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_mma.h"
+#include "hix2_kir_reduce.h"
 #include "hix2_wmma.h"
 #include "../quant/hix2_fq4_quant_util.h"
 
@@ -33,7 +36,7 @@ __device__ __forceinline__ uint32_t glimmer_kv_slot_raw(
 
 // Compute 1/(1+exp(-x)) stably in fp32.
 __device__ __forceinline__ float glimmer_sigmoid_f32(float x) {
-    return 1.0f / (1.0f + hw_exp2_f32(-x * HIX2_LOG2E));
+    return hix2_kir::sigmoid_f32(x);
 }
 
 __device__ __forceinline__ void glimmer_unpack_i8_u32x4(
@@ -49,8 +52,8 @@ __device__ __forceinline__ void glimmer_unpack_i8_u32x4(
         const int32_t q1 = static_cast<int8_t>(static_cast<uint8_t>((pk >> 8) & 0xFFu));
         const int32_t q2 = static_cast<int8_t>(static_cast<uint8_t>((pk >> 16) & 0xFFu));
         const int32_t q3 = static_cast<int8_t>(static_cast<uint8_t>(pk >> 24));
-        out_h2[2u * w + 0u] = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(static_cast<float>(q0) * sc + zp, static_cast<float>(q1) * sc + zp));
-        out_h2[2u * w + 1u] = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(static_cast<float>(q2) * sc + zp, static_cast<float>(q3) * sc + zp));
+        out_h2[2u * w + 0u] = hix2_kir::pack_h2_bits_rtz(static_cast<float>(q0) * sc + zp, static_cast<float>(q1) * sc + zp);
+        out_h2[2u * w + 1u] = hix2_kir::pack_h2_bits_rtz(static_cast<float>(q2) * sc + zp, static_cast<float>(q3) * sc + zp);
     }
 }
 
@@ -72,7 +75,7 @@ __device__ __forceinline__ void glimmer_dequant_kv_group32_from_raw(
     g_u32x4 qv1,
     uint32_t* out_h2 /* 16 words */) {
     float sc = 0.0f, zp = 0.0f;
-    hix2_unpack_h2_word(meta, sc, zp);
+    hix2_kir::unpack_h2_word(meta, sc, zp);
     glimmer_unpack_i8_u32x4(qv0, sc, zp, out_h2);
     glimmer_unpack_i8_u32x4(qv1, sc, zp, out_h2 + 8);
 }
@@ -130,7 +133,7 @@ void hix2_glimmer_rmsnorm_f16(Hix2GlimmerRmsNormArgs a) {
         const float v = hix2_h_bits2f(x[h]);
         sq += v * v;
     }
-    const float inv = rsqrtf(hix2_block_sum_256_f32(sq, s_red) / static_cast<float>(a.hidden) + a.eps);
+    const float inv = rsqrtf(hix2_kir::block_sum_f32<256>(sq, tid, s_red) / static_cast<float>(a.hidden) + a.eps);
 
     for (uint32_t h = tid; h < a.hidden; h += 256u) {
         const float wv = (w != nullptr) ? w[h] : 1.0f;
@@ -167,7 +170,7 @@ void hix2_glimmer_post_add_rmsnorm_f16(Hix2GlimmerPostAddRmsNormArgs a) {
         const float v = hix2_h_bits2f(x[h]);
         sq1 += v * v;
     }
-    const float inv1 = rsqrtf(hix2_block_sum_256_f32(sq1, s_red) / static_cast<float>(a.hidden) + a.eps_post);
+    const float inv1 = rsqrtf(hix2_kir::block_sum_f32<256>(sq1, tid, s_red) / static_cast<float>(a.hidden) + a.eps_post);
 
     float sq2 = 0.0f;
     for (uint32_t h = tid; h < a.hidden; h += 256u) {
@@ -178,7 +181,7 @@ void hix2_glimmer_post_add_rmsnorm_f16(Hix2GlimmerPostAddRmsNormArgs a) {
         const float yf = hix2_h_bits2f(yb);
         sq2 += yf * yf;
     }
-    const float inv2 = rsqrtf(hix2_block_sum_256_f32(sq2, s_red) / static_cast<float>(a.hidden) + a.eps_next);
+    const float inv2 = rsqrtf(hix2_kir::block_sum_f32<256>(sq2, tid, s_red) / static_cast<float>(a.hidden) + a.eps_next);
 
     for (uint32_t h = tid; h < a.hidden; h += 256u) {
         const float wn_v = (wn != nullptr) ? wn[h] : 1.0f;
@@ -222,7 +225,7 @@ __device__ __forceinline__ void glimmer_qk_prep_run(const Hix2GlimmerQkPrepArgs&
 
         const float x0 = hix2_h_bits2f(q_in[idx0]);
         const float x1 = hix2_h_bits2f(q_in[idx1]);
-        const float inv_rms = rsqrtf(hix2_block_sum_64_f32(x0 * x0 + x1 * x1, wave, lane, s_red) / 128.0f + a.eps);
+        const float inv_rms = rsqrtf(hix2_kir::block_sum_f32<64>(x0 * x0 + x1 * x1, tid, s_red) / 128.0f + a.eps);
         const float w0 = (q_nw != nullptr) ? q_nw[idx0] : 1.0f;
         const float w1 = (q_nw != nullptr) ? q_nw[idx1] : 1.0f;
         float r0 = (x0 * inv_rms) * w0 * a.q_scale;
@@ -242,7 +245,7 @@ __device__ __forceinline__ void glimmer_qk_prep_run(const Hix2GlimmerQkPrepArgs&
 
         const float x0 = hix2_h_bits2f(k_in[idx0]);
         const float x1 = hix2_h_bits2f(k_in[idx1]);
-        const float inv_rms = rsqrtf(hix2_block_sum_64_f32(x0 * x0 + x1 * x1, wave, lane, s_red) / 128.0f + a.eps);
+        const float inv_rms = rsqrtf(hix2_kir::block_sum_f32<64>(x0 * x0 + x1 * x1, tid, s_red) / 128.0f + a.eps);
         const float w0 = (k_nw != nullptr) ? k_nw[idx0] : 1.0f;
         const float w1 = (k_nw != nullptr) ? k_nw[idx1] : 1.0f;
         float r0 = (x0 * inv_rms) * w0;
@@ -412,7 +415,7 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
                 #pragma unroll
                 for (uint32_t w = 0u; w < 8u; ++w) {
                     const uint32_t send = even_key ? words[8u + w] : words[w];
-                    const uint32_t recv = hix2_shfl_xor_u32<4>(send);
+                    const uint32_t recv = hix2_kir::shfl_xor_u32<4>(send);
                     const uint32_t ev = even_key ? words[w] : recv;
                     const uint32_t od = even_key ? recv : words[8u + w];
                     const uint32_t p0 = __builtin_amdgcn_perm(od, ev, 0x05040100u);
@@ -437,29 +440,29 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
                 for (uint32_t c = 0u; c < 16u; ++c) {
                     const g_u32x4 qv = *reinterpret_cast<const g_u32x4*>(&Qs[qh_loc * 136u + c * 8u]);
                     const g_u32x4 kv = *reinterpret_cast<const g_u32x4*>(&Ks[lane * 136u + c * 8u]);
-                    s = hix2_dot2_u32(qv[0], kv[0], s);
-                    s = hix2_dot2_u32(qv[1], kv[1], s);
-                    s = hix2_dot2_u32(qv[2], kv[2], s);
-                    s = hix2_dot2_u32(qv[3], kv[3], s);
+                    s = hix2_kir::kir_dot2_f16(qv[0], kv[0], s);
+                    s = hix2_kir::kir_dot2_f16(qv[1], kv[1], s);
+                    s = hix2_kir::kir_dot2_f16(qv[2], kv[2], s);
+                    s = hix2_kir::kir_dot2_f16(qv[3], kv[3], s);
                 }
                 s = valid ? (s * scale_l2) : -INFINITY;
-                const float m_new = fmaxf(m_run[p], hix2_wave_max_f32(s));
+                const float m_new = fmaxf(m_run[p], hix2_kir::wave_max_f32(s));
                 const bool live = (m_new != -INFINITY);
                 const float corr = live ? hw_exp2_f32(m_run[p] - m_new) : 1.0f;
                 const float pw = (valid && live) ? hw_exp2_f32(s - m_new) : 0.0f;
                 const uint32_t ph = static_cast<uint32_t>(hix2_f2h_bits(pw));
-                l_run[p] = l_run[p] * corr + hix2_wave_sum_f32(hix2_h_bits2f(static_cast<uint16_t>(ph)));
+                l_run[p] = l_run[p] * corr + hix2_kir::wave_sum_f32(hix2_h_bits2f(static_cast<uint16_t>(ph)));
                 m_run[p] = m_new;
                 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) acc[p][j] *= corr;
-                const uint32_t ph_peer = hix2_shfl_xor_u32<1>(ph);
+                const uint32_t ph_peer = hix2_kir::shfl_xor_u32<1>(ph);
                 const uint32_t p_pk = ((lane & 1u) == 0u) ? (ph | (ph_peer << 16)) : 0u;
                 #pragma unroll 1
                 for (uint32_t k2 = 0u; k2 < 16u; ++k2) {
                     const uint32_t pp = __builtin_amdgcn_readlane(p_pk, k2 * 2u);
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
-                        acc[p][j] = hix2_dot2_u32(pp, Vs_p2[k2 * 132u + lane + 32u * j], acc[p][j]);
+                        acc[p][j] = hix2_kir::kir_dot2_f16(pp, Vs_p2[k2 * 132u + lane + 32u * j], acc[p][j]);
                     }
                 }
             }
@@ -514,7 +517,7 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
                 #pragma unroll
                 for (uint32_t w = 0u; w < 2u; ++w) {
                     const uint32_t my_w = ev_k ? cur_v[u][2u + w] : cur_v[u][w];
-                    const uint32_t recv = hix2_shfl_xor_u32<16>(my_w);
+                    const uint32_t recv = hix2_kir::shfl_xor_u32<16>(my_w);
                     const uint32_t ev = ev_k ? cur_v[u][w] : recv;
                     const uint32_t od = ev_k ? recv : cur_v[u][2u + w];
                     Vs_p2[k_pair * 132u + d_base + 2u * w + 0u] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
@@ -538,29 +541,29 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
                 for (uint32_t c = 0u; c < 16u; ++c) {
                     const g_u32x4 qv = *reinterpret_cast<const g_u32x4*>(&Qs[qh_loc * 136u + c * 8u]);
                     const g_u32x4 kv = *reinterpret_cast<const g_u32x4*>(&Ks[lane * 136u + c * 8u]);
-                    s = hix2_dot2_u32(qv[0], kv[0], s);
-                    s = hix2_dot2_u32(qv[1], kv[1], s);
-                    s = hix2_dot2_u32(qv[2], kv[2], s);
-                    s = hix2_dot2_u32(qv[3], kv[3], s);
+                    s = hix2_kir::kir_dot2_f16(qv[0], kv[0], s);
+                    s = hix2_kir::kir_dot2_f16(qv[1], kv[1], s);
+                    s = hix2_kir::kir_dot2_f16(qv[2], kv[2], s);
+                    s = hix2_kir::kir_dot2_f16(qv[3], kv[3], s);
                 }
                 s = valid ? (s * scale_l2) : -INFINITY;
-                const float m_new = fmaxf(m_run[p], hix2_wave_max_f32(s));
+                const float m_new = fmaxf(m_run[p], hix2_kir::wave_max_f32(s));
                 const bool live = (m_new != -INFINITY);
                 const float corr = live ? hw_exp2_f32(m_run[p] - m_new) : 1.0f;
                 const float pw = (valid && live) ? hw_exp2_f32(s - m_new) : 0.0f;
                 const uint32_t ph = static_cast<uint32_t>(hix2_f2h_bits(pw));
-                l_run[p] = l_run[p] * corr + hix2_wave_sum_f32(hix2_h_bits2f(static_cast<uint16_t>(ph)));
+                l_run[p] = l_run[p] * corr + hix2_kir::wave_sum_f32(hix2_h_bits2f(static_cast<uint16_t>(ph)));
                 m_run[p] = m_new;
                 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) acc[p][j] *= corr;
-                const uint32_t ph_peer = hix2_shfl_xor_u32<1>(ph);
+                const uint32_t ph_peer = hix2_kir::shfl_xor_u32<1>(ph);
                 const uint32_t p_pk = ((lane & 1u) == 0u) ? (ph | (ph_peer << 16)) : 0u;
                 #pragma unroll 1
                 for (uint32_t k2 = 0u; k2 < 16u; ++k2) {
                     const uint32_t pp = __builtin_amdgcn_readlane(p_pk, k2 * 2u);
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
-                        acc[p][j] = hix2_dot2_u32(pp, Vs_p2[k2 * 132u + lane + 32u * j], acc[p][j]);
+                        acc[p][j] = hix2_kir::kir_dot2_f16(pp, Vs_p2[k2 * 132u + lane + 32u * j], acc[p][j]);
                     }
                 }
             }
@@ -810,10 +813,10 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
                 const float s0 = v0 ? (s_acc[0][i] * scale_l2) : -INFINITY;
                 const float s1 = v1 ? (s_acc[1][i] * scale_l2) : -INFINITY;
                 float mx = fmaxf(s0, s1);
-                mx = fmaxf(mx, hix2_shfl_xor_f32<1>(mx));
-                mx = fmaxf(mx, hix2_shfl_xor_f32<2>(mx));
-                mx = fmaxf(mx, hix2_shfl_xor_f32<4>(mx));
-                mx = fmaxf(mx, hix2_shfl_xor_f32<8>(mx));
+                mx = fmaxf(mx, hix2_kir::shfl_xor_f32<1>(mx));
+                mx = fmaxf(mx, hix2_kir::shfl_xor_f32<2>(mx));
+                mx = fmaxf(mx, hix2_kir::shfl_xor_f32<4>(mx));
+                mx = fmaxf(mx, hix2_kir::shfl_xor_f32<8>(mx));
 
                 uint16_t ph0 = 0u;
                 uint16_t ph1 = 0u;
@@ -825,10 +828,10 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
                     ph0 = hix2_f2h_bits(p0);
                     ph1 = hix2_f2h_bits(p1);
                     float ls = hix2_h_bits2f(ph0) + hix2_h_bits2f(ph1);
-                    ls += hix2_shfl_xor_f32<1>(ls);
-                    ls += hix2_shfl_xor_f32<2>(ls);
-                    ls += hix2_shfl_xor_f32<4>(ls);
-                    ls += hix2_shfl_xor_f32<8>(ls);
+                    ls += hix2_kir::shfl_xor_f32<1>(ls);
+                    ls += hix2_kir::shfl_xor_f32<2>(ls);
+                    ls += hix2_kir::shfl_xor_f32<4>(ls);
+                    ls += hix2_kir::shfl_xor_f32<8>(ls);
                     l_run[i] = l_run[i] * corr + ls;
                     m_run[i] = m_new;
                     #pragma unroll
@@ -937,7 +940,7 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
                     #pragma unroll
                     for (uint32_t w = 0u; w < 8u; ++w) {
                         const uint32_t send = even_key ? words[8u + w] : words[w];
-                        const uint32_t recv = hix2_shfl_xor_u32<4>(send);
+                        const uint32_t recv = hix2_kir::shfl_xor_u32<4>(send);
                         const uint32_t ev = even_key ? words[w] : recv;
                         const uint32_t od = even_key ? recv : words[8u + w];
                         *reinterpret_cast<uint32_t*>(&KV_lds.Vt[(d_base + 2u * w + 0u) * kDV + k_base]) =
@@ -976,7 +979,7 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
                 };
                 auto store_k = [&](const Raw256& src) __attribute__((always_inline)) {
                     float sc = 0.0f, zp = 0.0f;
-                    hix2_unpack_h2_word(src.meta, sc, zp);
+                    hix2_kir::unpack_h2_word(src.meta, sc, zp);
                     uint32_t words[8];
                     glimmer_unpack_i8_u32x4(src.qv, sc, zp, words);
                     #pragma unroll
@@ -988,7 +991,7 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
                 };
                 auto store_vt = [&](const Raw256& src) __attribute__((always_inline)) {
                     float sc = 0.0f, zp = 0.0f;
-                    hix2_unpack_h2_word(src.meta, sc, zp);
+                    hix2_kir::unpack_h2_word(src.meta, sc, zp);
                     uint32_t words[8];
                     glimmer_unpack_i8_u32x4(src.qv, sc, zp, words);
                     const uint32_t d_base = oct * 16u + (even_key ? 0u : 8u);
@@ -996,7 +999,7 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
                     #pragma unroll
                     for (uint32_t w = 0u; w < 4u; ++w) {
                         const uint32_t send = even_key ? words[4u + w] : words[w];
-                        const uint32_t recv = hix2_shfl_xor_u32<8>(send);
+                        const uint32_t recv = hix2_kir::shfl_xor_u32<8>(send);
                         const uint32_t ev = even_key ? words[w] : recv;
                         const uint32_t od = even_key ? recv : words[4u + w];
                         *reinterpret_cast<uint32_t*>(&KV_lds.Vt[(d_base + 2u * w + 0u) * kDV + k_base]) =
@@ -1116,13 +1119,8 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
 #endif
     (void)UseWmma;
     constexpr uint32_t kGQKStride = kGTHd + 8u;
-#if defined(HIX2_RDNA3)
-    constexpr uint32_t kGVtStride = kGTKeys + 8u;
-    constexpr uint32_t kGPStride = kGTKeys + 8u;
-#else
-    constexpr uint32_t kGVtStride = kGTKeys + 2u;
-    constexpr uint32_t kGPStride = kGTKeys + 2u;
-#endif
+    constexpr uint32_t kGVtStride = hix2_kir::kTargetArch.has_wmma_f16 ? (kGTKeys + 8u) : (kGTKeys + 2u);
+    constexpr uint32_t kGPStride = hix2_kir::kTargetArch.has_wmma_f16 ? (kGTKeys + 8u) : (kGTKeys + 2u);
 
     __shared__ __attribute__((aligned(16))) uint16_t Qs[TileRows * kGQKStride];
     __shared__ __attribute__((aligned(16))) uint16_t Ks[kGTKeys * kGQKStride];
@@ -1222,10 +1220,10 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
                 const g_u32x4 kv = *reinterpret_cast<const g_u32x4*>(&Ks[(g + 4u * j) * kGQKStride + c * 8u]);
-                s[j] = hix2_dot2_u32(qv[0], kv[0], s[j]);
-                s[j] = hix2_dot2_u32(qv[1], kv[1], s[j]);
-                s[j] = hix2_dot2_u32(qv[2], kv[2], s[j]);
-                s[j] = hix2_dot2_u32(qv[3], kv[3], s[j]);
+                s[j] = hix2_kir::kir_dot2_f16(qv[0], kv[0], s[j]);
+                s[j] = hix2_kir::kir_dot2_f16(qv[1], kv[1], s[j]);
+                s[j] = hix2_kir::kir_dot2_f16(qv[2], kv[2], s[j]);
+                s[j] = hix2_kir::kir_dot2_f16(qv[3], kv[3], s[j]);
             }
         }
         float mx = -INFINITY;
@@ -1236,8 +1234,8 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
             s[j] = valid ? (s[j] * scale) : -INFINITY;
             mx = fmaxf(mx, s[j]);
         }
-        mx = fmaxf(mx, hix2_shfl_xor_f32<1>(mx));
-        mx = fmaxf(mx, hix2_shfl_xor_f32<2>(mx));
+        mx = fmaxf(mx, hix2_kir::shfl_xor_f32<1>(mx));
+        mx = fmaxf(mx, hix2_kir::shfl_xor_f32<2>(mx));
         const float m_new = fmaxf(m_run, mx);
         const bool live = (m_new != -INFINITY);
         const float corr = live ? hw_exp2_f32((m_run - m_new) * HIX2_LOG2E) : 1.0f;
@@ -1248,8 +1246,8 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
             lsum += hix2_h_bits2f(ph);
             Ps[r * kGPStride + g + 4u * j] = ph;
         }
-        lsum += hix2_shfl_xor_f32<1>(lsum);
-        lsum += hix2_shfl_xor_f32<2>(lsum);
+        lsum += hix2_kir::shfl_xor_f32<1>(lsum);
+        lsum += hix2_kir::shfl_xor_f32<2>(lsum);
         l_run = l_run * corr + lsum;
         m_run = m_new;
         #pragma unroll
@@ -1262,7 +1260,7 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
             #pragma unroll
             for (uint32_t j = 0u; j < 32u; ++j) {
                 const uint32_t vv = *reinterpret_cast<const uint32_t*>(&Vt[(g + 4u * j) * kGVtStride + 2u * i]);
-                acc[j] = hix2_dot2_u32(pp, vv, acc[j]);
+                acc[j] = hix2_kir::kir_dot2_f16(pp, vv, acc[j]);
             }
         }
     }
@@ -1298,18 +1296,14 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
 
 } // namespace
 
-#if defined(HIX2_RDNA3)
-#define HIX2_GLIMMER_TILED_WMMA_BOUNDS __launch_bounds__(128)
-#else
-#define HIX2_GLIMMER_TILED_WMMA_BOUNDS __launch_bounds__(256)
-#endif
+static constexpr int kGlimmerTiledWmmaThreads = hix2_kir::kTargetArch.has_wmma_f16 ? 128 : 256;
 
-extern "C" __global__ HIX2_GLIMMER_TILED_WMMA_BOUNDS
+extern "C" __global__ __launch_bounds__(kGlimmerTiledWmmaThreads)
 void hix2_glimmer_attn_tiled_f16(Hix2GlimmerAttnArgs a) {
     glimmer_attn_tiled_run<false, true, false, 64u>(a);
 }
 
-extern "C" __global__ HIX2_GLIMMER_TILED_WMMA_BOUNDS
+extern "C" __global__ __launch_bounds__(kGlimmerTiledWmmaThreads)
 void hix2_glimmer_attn_tiled_i8(Hix2GlimmerAttnArgs a) {
     glimmer_attn_tiled_run<true, true, false, 64u>(a);
 }
@@ -1324,12 +1318,12 @@ void hix2_glimmer_attn_tiled_nowmma_i8(Hix2GlimmerAttnArgs a) {
     glimmer_attn_tiled_run<true, false, false, 64u>(a);
 }
 
-extern "C" __global__ HIX2_GLIMMER_TILED_WMMA_BOUNDS
+extern "C" __global__ __launch_bounds__(kGlimmerTiledWmmaThreads)
 void hix2_glimmer_attn_tiled_split_f16(Hix2GlimmerAttnArgs a) {
     glimmer_attn_tiled_run<false, true, true, 64u>(a);
 }
 
-extern "C" __global__ HIX2_GLIMMER_TILED_WMMA_BOUNDS
+extern "C" __global__ __launch_bounds__(kGlimmerTiledWmmaThreads)
 void hix2_glimmer_attn_tiled_split_i8(Hix2GlimmerAttnArgs a) {
     glimmer_attn_tiled_run<true, true, true, 64u>(a);
 }
@@ -1346,38 +1340,26 @@ void hix2_glimmer_attn_tiled_split_nowmma_i8(Hix2GlimmerAttnArgs a) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_glimmer_attn_tiled_bq8_f16(Hix2GlimmerAttnArgs a) {
-#if defined(HIX2_RDNA3)
-    glimmer_attn_tiled_run<false, true, false, 128u>(a);
-#else
-    glimmer_attn_tiled_run<false, false, false, 64u>(a);
-#endif
+    constexpr bool kWmma = hix2_kir::kTargetArch.has_wmma_f16;
+    glimmer_attn_tiled_run<false, kWmma, false, kWmma ? 128u : 64u>(a);
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_glimmer_attn_tiled_bq8_i8(Hix2GlimmerAttnArgs a) {
-#if defined(HIX2_RDNA3)
-    glimmer_attn_tiled_run<true, true, false, 128u>(a);
-#else
-    glimmer_attn_tiled_run<true, false, false, 64u>(a);
-#endif
+    constexpr bool kWmma = hix2_kir::kTargetArch.has_wmma_f16;
+    glimmer_attn_tiled_run<true, kWmma, false, kWmma ? 128u : 64u>(a);
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_glimmer_attn_tiled_split_bq8_f16(Hix2GlimmerAttnArgs a) {
-#if defined(HIX2_RDNA3)
-    glimmer_attn_tiled_run<false, true, true, 128u>(a);
-#else
-    glimmer_attn_tiled_run<false, false, true, 64u>(a);
-#endif
+    constexpr bool kWmma = hix2_kir::kTargetArch.has_wmma_f16;
+    glimmer_attn_tiled_run<false, kWmma, true, kWmma ? 128u : 64u>(a);
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_glimmer_attn_tiled_split_bq8_i8(Hix2GlimmerAttnArgs a) {
-#if defined(HIX2_RDNA3)
-    glimmer_attn_tiled_run<true, true, true, 128u>(a);
-#else
-    glimmer_attn_tiled_run<true, false, true, 64u>(a);
-#endif
+    constexpr bool kWmma = hix2_kir::kTargetArch.has_wmma_f16;
+    glimmer_attn_tiled_run<true, kWmma, true, kWmma ? 128u : 64u>(a);
 }
 
 // ---------------------------------------------------------------------------
@@ -1481,8 +1463,8 @@ void hix2_glimmer_rmsnorm_quant_fq4(Hix2GlimmerRmsNormQuantArgs a) {
 
     __shared__ float s_sum[8];
     __shared__ float s_max[8];
-    const float w_sq = hix2_wave_sum_f32(sq);
-    const float w_mx = hix2_wave_max_f32(max_uw);
+    const float w_sq = hix2_kir::wave_sum_f32(sq);
+    const float w_mx = hix2_kir::wave_max_f32(max_uw);
     if (lane == 0u) {
         s_sum[wave] = w_sq;
         s_max[wave] = w_mx;
@@ -1550,7 +1532,7 @@ void hix2_glimmer_post_add_rmsnorm_quant_fq4(Hix2GlimmerPostAddRmsNormQuantArgs 
         #pragma unroll
         for (int i = 0; i < 8; ++i) sq1 += xv[i] * xv[i];
     }
-    const float inv1 = rsqrtf(hix2_block_sum_256_f32(sq1, s_sum) / static_cast<float>(a.hidden) + a.eps_post);
+    const float inv1 = rsqrtf(hix2_kir::block_sum_f32<256>(sq1, tid, s_sum) / static_cast<float>(a.hidden) + a.eps_post);
 
     float sq2 = 0.0f;
     float max_uw2 = 0.0f;
@@ -1566,15 +1548,15 @@ void hix2_glimmer_post_add_rmsnorm_quant_fq4(Hix2GlimmerPostAddRmsNormQuantArgs 
         for (int i = 0; i < 4; ++i) {
             const float y0 = hix2_round_f16_f(xv[i * 2 + 0] * inv1 * wpv[i * 2 + 0] + rv[i * 2 + 0]);
             const float y1 = hix2_round_f16_f(xv[i * 2 + 1] * inv1 * wpv[i * 2 + 1] + rv[i * 2 + 1]);
-            r_pk[i] = hix2_pack_h2_bits(y0, y1);
+            r_pk[i] = hix2_kir::pack_h2_bits_rn(y0, y1);
             sq2 += y0 * y0 + y1 * y1;
             max_uw2 = fmaxf(max_uw2, fmaxf(fabsf(y0 * wnv[i * 2 + 0]), fabsf(y1 * wnv[i * 2 + 1])));
         }
         resid[u4_idx] = make_uint4(r_pk[0], r_pk[1], r_pk[2], r_pk[3]);
     }
 
-    const float w_sq2 = hix2_wave_sum_f32(sq2);
-    const float w_mx2 = hix2_wave_max_f32(max_uw2);
+    const float w_sq2 = hix2_kir::wave_sum_f32(sq2);
+    const float w_mx2 = hix2_kir::wave_max_f32(max_uw2);
     __syncthreads();
     if (lane == 0u) {
         s_sum[wave] = w_sq2;
@@ -1645,7 +1627,7 @@ void hix2_glimmer_swiglu_quant_fq4(Hix2GlimmerSwigluQuantArgs a) {
         }
     }
 
-    const float w_mx = hix2_wave_max_f32(max_abs);
+    const float w_mx = hix2_kir::wave_max_f32(max_abs);
     if (lane == 0u) s_max[wave] = w_mx;
     __syncthreads();
     float row_max = 0.0f;

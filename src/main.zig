@@ -454,7 +454,8 @@ pub fn main(init: std.process.Init) !void {
     const is_glimmer_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .muse_glimmer;
     const is_deepseek41_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .deepseek41;
     const is_modernbert_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .modernbert;
-    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve and !is_deepseek41_serve and !is_modernbert_serve;
+    const is_hy41_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .hy41;
+    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve and !is_deepseek41_serve and !is_modernbert_serve and !is_hy41_serve;
     if ((cli.run_test_server or cli.isServe()) and !is_mistral5_serve) {
         const reject_no_vision = cli.no_vision and is_glimmer_serve;
         const reject_mtp_steps = cli.mtp_steps_explicit and !is_deepseek41_serve;
@@ -489,6 +490,11 @@ pub fn main(init: std.process.Init) !void {
             out,
         );
         return;
+    }
+
+    if (is_hy41_serve) {
+        try out.print("Error: Hy4.1-Flash-INT4 GPU server launch is enabled in PR C (TP=4/EP=4 par1-cs25 qualification)\n", .{});
+        return error.UnsupportedModelArchitecture;
     }
 
     if (!has_gpu_action and cli.run_test_vektor1) {
@@ -1398,6 +1404,13 @@ test {
     _ = @import("model/deepseek41/engine.zig");
     _ = @import("model/deepseek41/test_indexer_fast.zig");
     _ = @import("model/deepseek41/test_w4a4_prefill.zig");
+    _ = @import("model/hy41/config.zig");
+    _ = @import("model/hy41/loader.zig");
+    _ = @import("model/hy41/engram_disk.zig");
+    _ = @import("model/hy41/weights.zig");
+    _ = @import("model/hy41/dfly21.zig");
+    _ = @import("model/hy41/runner.zig");
+    _ = @import("model/hy41/engine.zig");
     _ = deepseek_engram_mtp_test;
     _ = deepseek41_test;
     _ = @import("model/modernbert/test.zig");

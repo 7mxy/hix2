@@ -1492,6 +1492,15 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_hy41_dfly_confidence", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_dense.hip", "hy41_dense", isa_audit_step, &.{
+        .{ .name = "hix2_hy41_bf16_gemv", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_embed_gather_bf16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_swiglu_plain", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_add_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_kv_store", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_argmax_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/qwen4/qwen4_qsa_ws.hip", "qwen4_qsa_ws", isa_audit_step, &.{
         .{ .name = "hix2_qwen4_qsa_tail_union_warmup", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_miss_plan", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -3587,9 +3596,30 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/hy41_test_entry.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "abi", .module = abi_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+            .{ .name = "codebooks", .module = codebooks_mod },
+            .{ .name = "util", .module = util_mod },
+        },
     });
     const hy41_tests = b.addTest(.{ .root_module = hy41_mod });
     hy41_tests.use_llvm = true;
+    if (build_metal) {
+        const objc_flags = [_][]const u8{ "-fobjc-arc", "-O2", "-Wall", "-Wextra" };
+        hy41_mod.addIncludePath(b.path("src"));
+        hy41_mod.addCSourceFiles(.{ .files = &.{ "src/hal/metal_bridge.m", "src/hal/metal_media.m" }, .flags = &objc_flags });
+        hy41_mod.linkFramework("Foundation", .{});
+        hy41_mod.linkFramework("Metal", .{});
+        hy41_mod.linkFramework("IOKit", .{});
+        hy41_mod.linkFramework("VideoToolbox", .{});
+        hy41_mod.linkFramework("CoreMedia", .{});
+        hy41_mod.linkFramework("CoreVideo", .{});
+        hy41_mod.linkFramework("ImageIO", .{});
+        hy41_mod.linkFramework("CoreGraphics", .{});
+        hy41_mod.linkFramework("IOSurface", .{});
+    }
     const hy41_test_step = b.step("hy41-test", "Run Hy4.1-Flash-INT4 + DFly2.1 loader, Engram, and CPU oracle unit tests");
     hy41_test_step.dependOn(&b.addRunArtifact(hy41_tests).step);
     test_step.dependOn(&b.addRunArtifact(hy41_tests).step);

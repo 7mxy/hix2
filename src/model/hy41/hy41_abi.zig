@@ -394,6 +394,96 @@ comptime {
     if (@offsetOf(Hix2Hy41DflyLcArgs, "pad") != 84) @compileError("Hix2Hy41DflyLcArgs.pad offset mismatch");
 }
 
+/// Unquantized BF16 GEMV (optional bias), embed gather, plain SwiGLU, residual add.
+/// Source: `abi/hy41/hix2_hy41_abi.h`
+pub const Hix2Hy41DenseArgs = extern struct {
+    x_va: u64 = 0,
+    w_va: u64 = 0,
+    bias_va: u64 = 0,
+    out_va: u64 = 0,
+    aux_va: u64 = 0,
+    m_tokens: u32 = 0,
+    n_out: u32 = 0,
+    k_in: u32 = 0,
+    out_row_offset: u32 = 0,
+    flags: u32 = 0,
+    aux_u32: u32 = 0,
+    out_stride: u32 = 0,
+    pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Hix2Hy41DenseArgs) != 72) @compileError("Hix2Hy41DenseArgs size mismatch");
+    if (@alignOf(Hix2Hy41DenseArgs) != 8) @compileError("Hix2Hy41DenseArgs align mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "x_va") != 0) @compileError("Hix2Hy41DenseArgs.x_va offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "w_va") != 8) @compileError("Hix2Hy41DenseArgs.w_va offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "bias_va") != 16) @compileError("Hix2Hy41DenseArgs.bias_va offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "out_va") != 24) @compileError("Hix2Hy41DenseArgs.out_va offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "aux_va") != 32) @compileError("Hix2Hy41DenseArgs.aux_va offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "m_tokens") != 40) @compileError("Hix2Hy41DenseArgs.m_tokens offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "n_out") != 44) @compileError("Hix2Hy41DenseArgs.n_out offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "k_in") != 48) @compileError("Hix2Hy41DenseArgs.k_in offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "out_row_offset") != 52) @compileError("Hix2Hy41DenseArgs.out_row_offset offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "flags") != 56) @compileError("Hix2Hy41DenseArgs.flags offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "aux_u32") != 60) @compileError("Hix2Hy41DenseArgs.aux_u32 offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "out_stride") != 64) @compileError("Hix2Hy41DenseArgs.out_stride offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "pad") != 68) @compileError("Hix2Hy41DenseArgs.pad offset mismatch");
+}
+
+/// Store latent KV [kv_lora + qk_rope] into linear or SWA ring (FP16 or INT8).
+/// Source: `abi/hy41/hix2_hy41_abi.h`
+pub const Hix2Hy41KvStoreArgs = extern struct {
+    kv_in_va: u64 = 0,
+    k_rope_va: u64 = 0,
+    cache_va: u64 = 0,
+    scale_va: u64 = 0,
+    m_tokens: u32 = 0,
+    slot_base: u32 = 0,
+    kv_lora: u32 = 0,
+    qk_rope: u32 = 0,
+    ring_cap: u32 = 0,
+    is_int8: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Hix2Hy41KvStoreArgs) != 56) @compileError("Hix2Hy41KvStoreArgs size mismatch");
+    if (@alignOf(Hix2Hy41KvStoreArgs) != 8) @compileError("Hix2Hy41KvStoreArgs align mismatch");
+    if (@offsetOf(Hix2Hy41KvStoreArgs, "kv_in_va") != 0) @compileError("Hix2Hy41KvStoreArgs.kv_in_va offset mismatch");
+    if (@offsetOf(Hix2Hy41KvStoreArgs, "k_rope_va") != 8) @compileError("Hix2Hy41KvStoreArgs.k_rope_va offset mismatch");
+    if (@offsetOf(Hix2Hy41KvStoreArgs, "cache_va") != 16) @compileError("Hix2Hy41KvStoreArgs.cache_va offset mismatch");
+    if (@offsetOf(Hix2Hy41KvStoreArgs, "scale_va") != 24) @compileError("Hix2Hy41KvStoreArgs.scale_va offset mismatch");
+    if (@offsetOf(Hix2Hy41KvStoreArgs, "m_tokens") != 32) @compileError("Hix2Hy41KvStoreArgs.m_tokens offset mismatch");
+    if (@offsetOf(Hix2Hy41KvStoreArgs, "slot_base") != 36) @compileError("Hix2Hy41KvStoreArgs.slot_base offset mismatch");
+    if (@offsetOf(Hix2Hy41KvStoreArgs, "kv_lora") != 40) @compileError("Hix2Hy41KvStoreArgs.kv_lora offset mismatch");
+    if (@offsetOf(Hix2Hy41KvStoreArgs, "qk_rope") != 44) @compileError("Hix2Hy41KvStoreArgs.qk_rope offset mismatch");
+    if (@offsetOf(Hix2Hy41KvStoreArgs, "ring_cap") != 48) @compileError("Hix2Hy41KvStoreArgs.ring_cap offset mismatch");
+    if (@offsetOf(Hix2Hy41KvStoreArgs, "is_int8") != 52) @compileError("Hix2Hy41KvStoreArgs.is_int8 offset mismatch");
+}
+
+/// TP-vocab-shard FP32 greedy argmax returning (max_val, global_idx).
+/// Source: `abi/hy41/hix2_hy41_abi.h`
+pub const Hix2Hy41ArgmaxArgs = extern struct {
+    logits_va: u64 = 0,
+    out_val_va: u64 = 0,
+    out_idx_va: u64 = 0,
+    m_tokens: u32 = 0,
+    n_vocab: u32 = 0,
+    row_offset: u32 = 0,
+    pad0: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Hix2Hy41ArgmaxArgs) != 40) @compileError("Hix2Hy41ArgmaxArgs size mismatch");
+    if (@alignOf(Hix2Hy41ArgmaxArgs) != 8) @compileError("Hix2Hy41ArgmaxArgs align mismatch");
+    if (@offsetOf(Hix2Hy41ArgmaxArgs, "logits_va") != 0) @compileError("Hix2Hy41ArgmaxArgs.logits_va offset mismatch");
+    if (@offsetOf(Hix2Hy41ArgmaxArgs, "out_val_va") != 8) @compileError("Hix2Hy41ArgmaxArgs.out_val_va offset mismatch");
+    if (@offsetOf(Hix2Hy41ArgmaxArgs, "out_idx_va") != 16) @compileError("Hix2Hy41ArgmaxArgs.out_idx_va offset mismatch");
+    if (@offsetOf(Hix2Hy41ArgmaxArgs, "m_tokens") != 24) @compileError("Hix2Hy41ArgmaxArgs.m_tokens offset mismatch");
+    if (@offsetOf(Hix2Hy41ArgmaxArgs, "n_vocab") != 28) @compileError("Hix2Hy41ArgmaxArgs.n_vocab offset mismatch");
+    if (@offsetOf(Hix2Hy41ArgmaxArgs, "row_offset") != 32) @compileError("Hix2Hy41ArgmaxArgs.row_offset offset mismatch");
+    if (@offsetOf(Hix2Hy41ArgmaxArgs, "pad0") != 36) @compileError("Hix2Hy41ArgmaxArgs.pad0 offset mismatch");
+}
+
 pub const KernelEntryMeta = struct {
     field_name: []const u8,
     symbol: []const u8,
@@ -487,6 +577,19 @@ pub const Hy41Dfly21Bundle = BundleMeta{
     .structs = &.{"Hix2Hy41DflyFuseArgs", "Hix2Hy41DflyLcArgs"},
 };
 
+pub const Hy41DenseBundle = BundleMeta{
+    .module = "hy41_dense",
+    .kernels = &.{
+        .{ .field_name = "bf16_gemv", .symbol = "hix2_hy41_bf16_gemv", .required = true },
+        .{ .field_name = "embed_gather_bf16", .symbol = "hix2_hy41_embed_gather_bf16", .required = true },
+        .{ .field_name = "swiglu_plain", .symbol = "hix2_hy41_swiglu_plain", .required = true },
+        .{ .field_name = "add_f16", .symbol = "hix2_hy41_add_f16", .required = true },
+        .{ .field_name = "kv_store", .symbol = "hix2_hy41_kv_store", .required = true },
+        .{ .field_name = "argmax_f32", .symbol = "hix2_hy41_argmax_f32", .required = true },
+    },
+    .structs = &.{"Hix2Hy41DenseArgs", "Hix2Hy41KvStoreArgs", "Hix2Hy41ArgmaxArgs"},
+};
+
 pub const ALL_BUNDLES = [_]BundleMeta{
     Hy41Fp8B128Bundle,
     Hy41I4G128Bundle,
@@ -495,4 +598,5 @@ pub const ALL_BUNDLES = [_]BundleMeta{
     Hy41IndexerBundle,
     Hy41EngramBundle,
     Hy41Dfly21Bundle,
+    Hy41DenseBundle,
 };

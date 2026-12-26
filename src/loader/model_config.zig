@@ -49,6 +49,7 @@ pub const ModelArch = enum {
     mistral5,
     muse_glimmer,
     modernbert,
+    hy41,
 };
 
 pub const D1AttentionKind = enum {
@@ -549,7 +550,7 @@ pub const ModelConfig = struct {
                     return error.UnsupportedModelDimensions;
                 }
             },
-            .deepseek41 => {
+            .deepseek41, .hy41 => {
                 if (self.hidden_size < 128 or
                     (self.hidden_size % 128) != 0 or
                     self.num_hidden_layers < 1 or
@@ -795,6 +796,46 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
             .local_layer_mask = 0,
             .mtp_num_hidden_layers = 1,
         },
+        .hy41 => .{
+            .arch = .hy41,
+            .chat_template = .chatml,
+            .vocab_size = 120_832,
+            .padded_vocab_size = 120_832,
+            .max_position_embeddings = 1_048_576,
+            .hidden_size = 3072,
+            .num_hidden_layers = 42,
+            .num_attention_heads = 32,
+            .num_key_value_heads = 32,
+            .q_lora_rank = 1024,
+            .kv_lora_rank = 512,
+            .qk_nope_head_dim = 192,
+            .qk_rope_head_dim = 64,
+            .v_head_dim = 256,
+            .n_routed_experts = 512,
+            .num_experts_per_tok = 16,
+            .intermediate_size = 13_824,
+            .shared_expert_intermediate_size = 1536,
+            .final_logit_softcapping = 0.0,
+            .mlp_gate_softcap = 0.0,
+            .mlp_up_softcap = 0.0,
+            .route_scale = 1.0,
+            .loop_start = 0,
+            .loop_end = 0,
+            .loop_num_passes = 1,
+            .local_layer_mask = 0,
+            .hc_count = 4,
+            .hc_sinkhorn_iters = 0,
+            .hc_eps = 1.0e-6,
+            .rms_norm_eps = 1.0e-5,
+            .norm_topk_prob = true,
+            .routed_scaling_factor = 3.998,
+            .engram_max_ngram_size = 3,
+            .engram_n_heads = 8,
+            .engram_head_dim = 96,
+            .engram_pad_token_id = 120_002,
+            .eos_token_id = 120_025,
+            .bos_token_id = 120_000,
+        },
         .deepseek41 => .{
             .arch = .deepseek41,
             .chat_template = .deepseek41,
@@ -997,6 +1038,8 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 std.mem.eql(u8, mt.string, "mistral5_nano"))
             {
                 detected_arch = .mistral5;
+            } else if (std.mem.eql(u8, mt.string, "hy_v4_flash")) {
+                detected_arch = .hy41;
             } else if (std.mem.eql(u8, mt.string, "muse_glimmer") or
                 std.mem.eql(u8, mt.string, "muse_glimmer_text"))
             {
@@ -1036,6 +1079,10 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                     std.mem.eql(u8, a.string, "MuseGlimmerForCausalLM"))
                 {
                     detected_arch = .muse_glimmer;
+                } else if (std.mem.eql(u8, a.string, "HYV4FlashForConditionalGeneration") or
+                    std.mem.eql(u8, a.string, "HYV4FlashForCausalLM"))
+                {
+                    detected_arch = .hy41;
                 } else if (std.mem.eql(u8, a.string, "ModernBertForTokenClassification")) {
                     detected_arch = .modernbert;
                 }

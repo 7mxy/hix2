@@ -2,4 +2,5 @@
 
 comptime {
     _ = @import("model/hy41/oracle_test.zig");
+    _ = @import("model/hy41/pr_b_test.zig");
 }

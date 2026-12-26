@@ -418,6 +418,21 @@ fn buildAllHipModulesForArch(
         },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/kir_portable_probe.hip", "kir_portable_probe", isa_audit_step, &.{
+        .{
+            .name = "hix2_kir_portable_i8_sdot4",
+            .max_vgprs = "128",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_kir_portable_i8_auto",
+            .max_vgprs = "128",
+            .require_insns = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+    });
+
     // -----------------------------------------------------------------------
     // 2. Offline minimal HIP-C++ -> .s -> .o -> .hsaco (Phase 0 + 1A + 1B)
     // -----------------------------------------------------------------------
@@ -2964,6 +2979,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const arch_policy_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/arch_policy.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
     const sdma_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/sdma.zig"),
@@ -3380,6 +3402,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(elf_tests).step);
     test_step.dependOn(&b.addRunArtifact(aql_graph_tests).step);
     test_step.dependOn(&b.addRunArtifact(hal_tests).step);
+    test_step.dependOn(&b.addRunArtifact(arch_policy_tests).step);
     test_step.dependOn(&b.addRunArtifact(sdma_tests).step);
     test_step.dependOn(&b.addRunArtifact(init_config_tests).step);
     test_step.dependOn(&b.addRunArtifact(st_tests).step);

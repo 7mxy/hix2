@@ -730,8 +730,8 @@ pub fn main(init: std.process.Init) !u8 {
 // Unit tests
 // ===========================================================================
 
-test "all 11 canonical RDNA targets and vgprFileSpec aliases" {
-    try std.testing.expectEqual(@as(usize, 11), targets.ALL_TARGETS.len);
+test "all 13 canonical RDNA targets and vgprFileSpec aliases" {
+    try std.testing.expectEqual(@as(usize, 13), targets.ALL_TARGETS.len);
     for (targets.ALL_TARGETS) |t| {
         try std.testing.expectEqual(@as(u32, 32), t.wave_size);
         try std.testing.expectEqual(@as(u32, 2), t.simds_per_cu);
@@ -758,10 +758,38 @@ test "all 11 canonical RDNA targets and vgprFileSpec aliases" {
     try std.testing.expectEqual(@as(u32, 0), rdna1.l3_infinity_cache_mb);
     try std.testing.expect(!rdna1.has_dot8_i4);
     try std.testing.expectEqual(targets.ArchId.gfx1030, targets.parseArchName("gfx1032:xnack-").?);
-    try std.testing.expectEqual(targets.ArchId.gfx1101, targets.parseArchName("gfx1102").?);
+    try std.testing.expectEqual(targets.ArchId.gfx1102, targets.parseArchName("gfx1102").?);
+    try std.testing.expectEqual(targets.ArchId.gfx1103, targets.parseArchName("gfx1103").?);
     const navi33 = targets.vgprFileSpec("gfx1102");
     try std.testing.expectEqual(@as(u32, 1024), navi33.vgprs_per_simd);
     try std.testing.expectEqual(@as(u32, 16), navi33.granule);
+    const phoenix = targets.vgprFileSpec("gfx1103");
+    try std.testing.expectEqual(@as(u32, 1024), phoenix.vgprs_per_simd);
+    try std.testing.expectEqual(@as(u32, 16), phoenix.granule);
+    try std.testing.expectEqual(@as(u32, 128), targets.specFor(.gfx1011).defaultMaxVgprs());
+    try std.testing.expectEqual(@as(u32, 128), targets.specFor(.gfx1030).defaultMaxVgprs());
+    try std.testing.expectEqual(@as(u32, 192), targets.specFor(.gfx1100).defaultMaxVgprs());
+    try std.testing.expectEqual(@as(u32, 192), targets.specFor(.gfx1101).defaultMaxVgprs());
+    try std.testing.expectEqual(@as(u32, 128), targets.specFor(.gfx1102).defaultMaxVgprs());
+    try std.testing.expectEqual(@as(u32, 128), targets.specFor(.gfx1103).defaultMaxVgprs());
+    try std.testing.expectEqual(@as(u32, 240), targets.specFor(.gfx1100).vgprBudgetForWaves(6));
+    try std.testing.expectEqual(@as(u32, 216), targets.specFor(.gfx1100).vgprBudgetForWaves(7));
+    try std.testing.expectEqual(@as(u32, 48), targets.specFor(.gfx1011).vgprBudgetForWaves(20));
+    try std.testing.expectEqual(@as(u32, 0), targets.specFor(.gfx1030).vgprBudgetForWaves(17));
+    try std.testing.expectEqual(@as(u32, 0), targets.specFor(.gfx1030).vgprBudgetForWaves(0));
+    try std.testing.expect(!targets.specFor(.gfx1011).hasMall());
+    try std.testing.expect(targets.specFor(.gfx1030).hasMall());
+    try std.testing.expect(targets.specFor(.gfx1100).hasMall());
+    try std.testing.expect(targets.specFor(.gfx1102).hasMall());
+    try std.testing.expect(!targets.specFor(.gfx1103).hasMall());
+    try std.testing.expect(!targets.specFor(.gfx1010).supportsPortableSdot4());
+    try std.testing.expect(!targets.specFor(.gfx1010).supportsPortableFdot2());
+    try std.testing.expect(targets.specFor(.gfx1011).supportsPortableSdot4());
+    try std.testing.expect(targets.specFor(.gfx1030).supportsPortableSdot4());
+    try std.testing.expect(targets.specFor(.gfx1100).supportsPortableSdot4());
+    try std.testing.expect(targets.specFor(.gfx1011).supportsPortableFdot2());
+    try std.testing.expect(targets.specFor(.gfx1030).supportsPortableFdot2());
+    try std.testing.expect(targets.specFor(.gfx1100).supportsPortableFdot2());
     const rdna4 = targets.specFor(.gfx1201);
     try std.testing.expectEqual(targets.ArchFamily.rdna4, rdna4.family);
     try std.testing.expectEqual(@as(u32, 8), rdna4.l2_mb);

@@ -2,7 +2,7 @@
 //! Hardware specs & CU/cache-aware runtime scheduler for RDNA1 / RDNA2 / RDNA3 / RDNA4.
 const std = @import("std");
 
-pub const ArchId = enum { gfx1010, gfx1011, gfx1012, gfx1030, gfx1031, gfx1100, gfx1101, gfx1150, gfx1151, gfx1200, gfx1201 };
+pub const ArchId = enum { gfx1010, gfx1011, gfx1012, gfx1030, gfx1031, gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1200, gfx1201 };
 
 pub const ArchFamily = enum { rdna1, rdna2, rdna3, rdna4 };
 
@@ -52,6 +52,17 @@ pub const ArchSpec = struct {
     pub fn l2Bytes(self: ArchSpec) u64 { return @as(u64, self.l2_mb) * 1024 * 1024; }
     pub fn l3Bytes(self: ArchSpec) u64 { return @as(u64, self.l3_infinity_cache_mb) * 1024 * 1024; }
     pub fn l3StripeBytes(self: ArchSpec) u64 { return self.l3Bytes(); }
+    pub fn vgprBudgetForWaves(self: ArchSpec, min_waves: u32) u32 {
+        if (min_waves == 0 or min_waves > self.max_waves_per_simd) return 0;
+        const gran = @max(@as(u32, 1), self.vgpr_granule);
+        const raw = ((self.vgprs_per_simd / min_waves) / gran) * gran;
+        const hw_max = (@as(u32, 256) / gran) * gran;
+        return @min(raw, hw_max);
+    }
+    pub fn defaultMaxVgprs(self: ArchSpec) u32 { return self.vgprBudgetForWaves(8); }
+    pub fn hasMall(self: ArchSpec) bool { return self.l3_infinity_cache_mb > 0; }
+    pub fn supportsPortableSdot4(self: ArchSpec) bool { return self.wave_size == 32 and self.has_dot4_i8; }
+    pub fn supportsPortableFdot2(self: ArchSpec) bool { return self.wave_size == 32 and self.has_dot2_f16; }
     pub fn llcThresholdBytes(self: ArchSpec) u64 {
         const l3_b = self.l3Bytes();
         const eff_llc: u64 = if (l3_b > 0) l3_b else self.l2Bytes() * 2;
@@ -68,6 +79,8 @@ pub fn specFor(id: ArchId) ArchSpec {
         .gfx1031 => .{ .id = .gfx1031, .family = .rdna2, .default_cus = 40, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1024, .vgpr_granule = 16, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 16, .l1_kb = 128, .l2_mb = 3, .l3_infinity_cache_mb = 96, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = true, .has_dot2_f16 = true, .has_wmma_f16 = false, .has_wmma_bf16 = false, .has_wmma_i8 = false, .has_wmma_i4 = false, .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 }, .vcn = .{ .vcn_major = 3, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = false, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
         .gfx1100 => .{ .id = .gfx1100, .family = .rdna3, .default_cus = 96, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 6, .l3_infinity_cache_mb = 96, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 4, .vcn_minor = 0, .vcn_instances = 2, .jpeg_rings = 2, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
         .gfx1101 => .{ .id = .gfx1101, .family = .rdna3, .default_cus = 60, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 64, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 4, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
+        .gfx1102 => .{ .id = .gfx1102, .family = .rdna3, .default_cus = 32, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1024, .vgpr_granule = 16, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 32, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 4, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
+        .gfx1103 => .{ .id = .gfx1103, .family = .rdna3, .default_cus = 12, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1024, .vgpr_granule = 16, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 2, .l3_infinity_cache_mb = 0, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 4, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
         .gfx1150 => .{ .id = .gfx1150, .family = .rdna3, .default_cus = 16, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1024, .vgpr_granule = 16, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 2, .l3_infinity_cache_mb = 0, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 4, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
         .gfx1151 => .{ .id = .gfx1151, .family = .rdna3, .default_cus = 40, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 32, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 4, .vcn_minor = 0, .vcn_instances = 2, .jpeg_rings = 2, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
         .gfx1200 => .{ .id = .gfx1200, .family = .rdna4, .default_cus = 32, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 32, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 5, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = false, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
@@ -83,6 +96,8 @@ pub fn parseArchName(name: []const u8) ?ArchId {
     if (std.mem.eql(u8, name, "gfx1031")) return .gfx1031;
     if (std.mem.eql(u8, name, "gfx1100")) return .gfx1100;
     if (std.mem.eql(u8, name, "gfx1101")) return .gfx1101;
+    if (std.mem.eql(u8, name, "gfx1102")) return .gfx1102;
+    if (std.mem.eql(u8, name, "gfx1103")) return .gfx1103;
     if (std.mem.eql(u8, name, "gfx1150")) return .gfx1150;
     if (std.mem.eql(u8, name, "gfx1151")) return .gfx1151;
     if (std.mem.eql(u8, name, "gfx1200")) return .gfx1200;
@@ -101,7 +116,9 @@ pub fn archIdFromGfxTarget(gfx_target: u32) ArchId {
         100300, 100302...100306 => .gfx1030,
         100301 => .gfx1031,
         110000 => .gfx1100,
-        110001...110003 => .gfx1101,
+        110001 => .gfx1101,
+        110002 => .gfx1102,
+        110003 => .gfx1103,
         110500 => .gfx1150,
         110501 => .gfx1151,
         120000 => .gfx1200,
@@ -454,6 +471,23 @@ test "all RDNA targets decode with expected wave/cache/mma attributes" {
     try std.testing.expectEqual(@as(u8, 4), s1100.vcn.vcn_major);
     try std.testing.expect(s1100.vcn.unified_queue);
     try std.testing.expect(s1100.vcn.direct_packetj_0x4000);
+
+    const s1102 = specFor(.gfx1102);
+    try std.testing.expectEqual(@as(u32, 1024), s1102.vgprs_per_simd);
+    try std.testing.expectEqual(@as(u32, 16), s1102.vgpr_granule);
+    try std.testing.expectEqual(@as(u32, 128), s1102.defaultMaxVgprs());
+    try std.testing.expect(s1102.hasMall());
+    const s1103 = specFor(.gfx1103);
+    try std.testing.expectEqual(@as(u32, 1024), s1103.vgprs_per_simd);
+    try std.testing.expectEqual(@as(u32, 16), s1103.vgpr_granule);
+    try std.testing.expect(!s1103.hasMall());
+    try std.testing.expectEqual(ArchId.gfx1102, archIdFromGfxTarget(110002));
+    try std.testing.expectEqual(ArchId.gfx1103, archIdFromGfxTarget(110003));
+    try std.testing.expectEqual(@as(u32, 192), s1100.defaultMaxVgprs());
+    try std.testing.expectEqual(@as(u32, 128), s1030.defaultMaxVgprs());
+    try std.testing.expect(!s1011.hasMall() and s1011.supportsPortableSdot4() and s1011.supportsPortableFdot2());
+    try std.testing.expect(!specFor(.gfx1010).supportsPortableSdot4());
+    try std.testing.expect(!specFor(.gfx1010).supportsPortableFdot2());
 
     const s1150 = specFor(.gfx1150);
     try std.testing.expectEqual(@as(u32, 0), s1150.l3_infinity_cache_mb);

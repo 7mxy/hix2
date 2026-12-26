@@ -8,10 +8,12 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "hix2_arch_spec.h"
+
 #if defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
 #define HIX2_HI4_HD __host__ __device__
 #else
-#define HIX2_HI4_HD inline
+#define HIX2_HI4_HD
 #endif
 
 namespace hix2_kir {
@@ -75,32 +77,37 @@ HIX2_HI4_HD inline unsigned int hi4_widen_i4_hi(unsigned int w) {
                          hi4_nibble(w, 6), hi4_nibble(w, 7));
 }
 
-// int4 x int4 -> int32 dot of 8 packed lanes.
-// Device: gfx1030 v_dot8_i32_i4. Host: exact integer reference (same semantics).
-HIX2_HI4_HD inline int hi4_dot8(unsigned int a, unsigned int b, int c) {
-#if defined(__HIP_DEVICE_COMPILE__) && ( \
-    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
-    defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || \
-    defined(__gfx1036__))
-    return __builtin_amdgcn_sdot8(a, b, c, false);
-#else
-    // Host reference and non-RDNA2 targets (v_dot8_i32_i4 is gfx103x-only).
-    // RDNA3/4 never dispatch HI4 (planner gates on has_dot8_i4).
+template <bool HasDot8>
+HIX2_HI4_HD inline int hi4_dot8_impl(unsigned int a, unsigned int b, int c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (HasDot8) {
+        return __builtin_amdgcn_sdot8(a, b, c, false);
+    }
+#endif
     int acc = c;
     for (int j = 0; j < 8; ++j) acc += hi4_nibble(a, j) * hi4_nibble(b, j);
     return acc;
-#endif
 }
 
-// int8 x int8 -> int32 dot of 4 packed lanes (A8 escaped-row path).
-// Device: gfx1030 v_dot4_i32_i8 (sdot4). Host: exact integer reference.
-HIX2_HI4_HD inline int hi4_dot4_i8(unsigned int a, unsigned int b, int c) {
-#if defined(__HIP_DEVICE_COMPILE__) && ( \
-    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
-    defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || \
-    defined(__gfx1036__))
-    return __builtin_amdgcn_sdot4(a, b, c, false);
-#else
+// int4 x int4 -> int32 dot of 8 packed lanes.
+// Dispatches via hix2_kir::kTargetArch.has_dot8_i4 (dependent template keeps
+// unsupported builtins uninstantiated on targets lacking v_dot8_i32_i4).
+HIX2_HI4_HD inline int hi4_dot8(unsigned int a, unsigned int b, int c) {
+    return hi4_dot8_impl<kTargetArch.has_dot8_i4>(a, b, c);
+}
+
+template <bool HasDot4, bool UseSudot4>
+HIX2_HI4_HD inline int hi4_dot4_i8_impl(unsigned int a, unsigned int b, int c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (HasDot4) {
+        if constexpr (UseSudot4) {
+            return __builtin_amdgcn_sudot4(
+                true, static_cast<int>(a), true, static_cast<int>(b), c, false);
+        } else {
+            return __builtin_amdgcn_sdot4(a, b, c, false);
+        }
+    }
+#endif
     int acc = c;
     for (int j = 0; j < 4; ++j) {
         const int av = static_cast<signed char>((a >> (8 * j)) & 0xFFu);
@@ -108,7 +115,15 @@ HIX2_HI4_HD inline int hi4_dot4_i8(unsigned int a, unsigned int b, int c) {
         acc += av * bv;
     }
     return acc;
-#endif
+}
+
+// int8 x int8 -> int32 dot of 4 packed lanes (A8 escaped-row path).
+// Dispatches via hix2_kir::kTargetArch.has_dot4_i8 / has_wmma_i8:
+//   - RDNA1.5/RDNA2 (gfx1011/1012/103x): __builtin_amdgcn_sdot4
+//   - RDNA3+ (gfx11xx/12xx):             __builtin_amdgcn_sudot4 (v_dot4_i32_iu8)
+//   - gfx1010 / host:                    exact integer reference
+HIX2_HI4_HD inline int hi4_dot4_i8(unsigned int a, unsigned int b, int c) {
+    return hi4_dot4_i8_impl<kTargetArch.has_dot4_i8, kTargetArch.has_wmma_i8>(a, b, c);
 }
 
 } // namespace hix2_kir

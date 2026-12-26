@@ -1,5 +1,6 @@
 const std = @import("std");
 pub const aql_graph = @import("aql_graph.zig");
+pub const arch_policy = @import("arch_policy.zig");
 pub const hsaco_bundle = @import("hsaco_bundle.zig");
 pub const AqlGraph = aql_graph.AqlGraph;
 pub const PatchKind = aql_graph.PatchKind;

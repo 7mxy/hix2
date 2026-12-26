@@ -11,10 +11,12 @@ pub const ArchId = enum(usize) {
     gfx1031 = 4,
     gfx1100 = 5,
     gfx1101 = 6,
-    gfx1150 = 7,
-    gfx1151 = 8,
-    gfx1200 = 9,
-    gfx1201 = 10,
+    gfx1102 = 7,
+    gfx1103 = 8,
+    gfx1150 = 9,
+    gfx1151 = 10,
+    gfx1200 = 11,
+    gfx1201 = 12,
 
     pub fn name(self: ArchId) []const u8 {
         return @tagName(self);
@@ -84,6 +86,30 @@ pub const TargetSpec = struct {
 
     pub fn maxVgprsPerWave(self: TargetSpec) u32 {
         return @min(@as(u32, 256), self.vgprs_per_simd / self.simds_per_cu);
+    }
+
+    pub fn vgprBudgetForWaves(self: TargetSpec, min_waves: u32) u32 {
+        if (min_waves == 0 or min_waves > self.max_waves_per_simd) return 0;
+        const gran = @max(@as(u32, 1), self.vgpr_granule);
+        const raw = ((self.vgprs_per_simd / min_waves) / gran) * gran;
+        const hw_max = (@as(u32, 256) / gran) * gran;
+        return @min(raw, hw_max);
+    }
+
+    pub fn defaultMaxVgprs(self: TargetSpec) u32 {
+        return self.vgprBudgetForWaves(8);
+    }
+
+    pub fn hasMall(self: TargetSpec) bool {
+        return self.l3_infinity_cache_mb > 0;
+    }
+
+    pub fn supportsPortableSdot4(self: TargetSpec) bool {
+        return self.wave_size == 32 and self.has_dot4_i8;
+    }
+
+    pub fn supportsPortableFdot2(self: TargetSpec) bool {
+        return self.wave_size == 32 and self.has_dot2_f16;
     }
 
     pub fn l1Bytes(self: TargetSpec) u64 {
@@ -388,6 +414,82 @@ pub const ALL_TARGETS = [_]TargetSpec{
         },
     },
     .{
+        .id = .gfx1102,
+        .family = .rdna3,
+        .default_cus = 32,
+        .wave_size = 32,
+        .simds_per_cu = 2,
+        .vgprs_per_simd = 1024,
+        .vgpr_granule = 16,
+        .max_waves_per_simd = 16,
+        .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 1024,
+        .lds_banks = 32,
+        .l0_kb = 32,
+        .l1_kb = 256,
+        .l2_mb = 4,
+        .l3_infinity_cache_mb = 32,
+        .cache_line_bytes = 128,
+        .has_dot4_i8 = true,
+        .has_dot8_i4 = false,
+        .has_dot2_f16 = true,
+        .has_wmma_f16 = true,
+        .has_wmma_bf16 = true,
+        .has_wmma_i8 = true,
+        .has_wmma_i4 = true,
+        .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 },
+        .vcn = .{
+            .vcn_major = 4,
+            .vcn_minor = 0,
+            .vcn_instances = 1,
+            .jpeg_rings = 1,
+            .unified_queue = true,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = true,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
+    },
+    .{
+        .id = .gfx1103,
+        .family = .rdna3,
+        .default_cus = 12,
+        .wave_size = 32,
+        .simds_per_cu = 2,
+        .vgprs_per_simd = 1024,
+        .vgpr_granule = 16,
+        .max_waves_per_simd = 16,
+        .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 1024,
+        .lds_banks = 32,
+        .l0_kb = 32,
+        .l1_kb = 256,
+        .l2_mb = 2,
+        .l3_infinity_cache_mb = 0,
+        .cache_line_bytes = 128,
+        .has_dot4_i8 = true,
+        .has_dot8_i4 = false,
+        .has_dot2_f16 = true,
+        .has_wmma_f16 = true,
+        .has_wmma_bf16 = true,
+        .has_wmma_i8 = true,
+        .has_wmma_i4 = true,
+        .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 },
+        .vcn = .{
+            .vcn_major = 4,
+            .vcn_minor = 0,
+            .vcn_instances = 1,
+            .jpeg_rings = 1,
+            .unified_queue = true,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = true,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
+    },
+    .{
         .id = .gfx1150,
         .family = .rdna3,
         .default_cus = 16,
@@ -554,6 +656,8 @@ pub fn peakSpecFor(id: ArchId) ArchPeakSpec {
         .gfx1031 => .{ .peak_hbm_gbs = 384.0, .peak_l3_gbs = 1200.0, .peak_fp16_tflops = 13.2 },
         .gfx1100 => .{ .peak_hbm_gbs = 960.0, .peak_l3_gbs = 3500.0, .peak_fp16_tflops = 122.0 },
         .gfx1101 => .{ .peak_hbm_gbs = 624.0, .peak_l3_gbs = 2200.0, .peak_fp16_tflops = 74.0 },
+        .gfx1102 => .{ .peak_hbm_gbs = 288.0, .peak_l3_gbs = 1200.0, .peak_fp16_tflops = 43.5 },
+        .gfx1103 => .{ .peak_hbm_gbs = 89.6, .peak_l3_gbs = 89.6, .peak_fp16_tflops = 16.5 },
         .gfx1150 => .{ .peak_hbm_gbs = 128.0, .peak_l3_gbs = 128.0, .peak_fp16_tflops = 30.0 },
         .gfx1151 => .{ .peak_hbm_gbs = 256.0, .peak_l3_gbs = 1000.0, .peak_fp16_tflops = 60.0 },
         .gfx1200 => .{ .peak_hbm_gbs = 640.0, .peak_l3_gbs = 2200.0, .peak_fp16_tflops = 72.0 },
@@ -587,12 +691,7 @@ pub fn parseArchName(raw_name: []const u8) ?ArchId {
 /// Return (vgprs_per_simd, wave32_occupancy_granularity) matching `check_isa.py`
 /// across both canonical targets and Navi33/Phoenix2 (`gfx1102`/`gfx1103`).
 pub fn vgprFileSpec(mcpu: []const u8) struct { vgprs_per_simd: u32, granule: u32 } {
-    var buf: [64]u8 = undefined;
-    const base = normalizeArchBase(mcpu, &buf);
-    if (std.mem.eql(u8, base, "gfx1102") or std.mem.eql(u8, base, "gfx1103")) {
-        return .{ .vgprs_per_simd = 1024, .granule = 16 };
-    }
-    if (parseArchName(base)) |id| {
+    if (parseArchName(mcpu)) |id| {
         const s = specFor(id);
         return .{ .vgprs_per_simd = s.vgprs_per_simd, .granule = s.vgpr_granule };
     }

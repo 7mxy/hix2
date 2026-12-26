@@ -2276,6 +2276,13 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_mxfp8_wo_a_gemv", .max_vgprs = if (is_rdna3) "80" else "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/exlr8_emit.hip", "exlr8_quant", isa_audit_step, &.{
+        .{ .name = "hix2_exlr8_dequant", .max_vgprs = if (is_rdna3) "96" else "80", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_exlr8_gemv", .max_vgprs = if (is_rdna3) "112" else "96", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_exlr8_gemm", .max_vgprs = if (is_rdna3) "144" else "128", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_exlr8_qheal_apply", .max_vgprs = if (is_rdna3) "96" else "80", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_engram_mtp.hip", "dsv41_engram_mtp", isa_audit_step, &.{
         .{ .name = "hix2_ds41_engram_dequant_f8_to_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_engram_gate_add", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -2546,6 +2553,7 @@ fn buildMetalModule(
         "abi/hix2_abi.h",
         "abi/common/hix2_common_abi.h",
         "abi/common/hix2_quant_abi.h",
+        "abi/common/hix2_exlr8_abi.h",
         "abi/common/hix2_hi2_v7_abi.h",
         "abi/common/hix2_kv_o1_abi.h",
         "abi/common/hix2_spec_abi.h",
@@ -2599,6 +2607,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/quant/fitq2_metal.metal", .stem = "fitq2_metal" },
         .{ .src = "kernels/metal/hi2_v7.metal", .stem = "hi2_v7" },
         .{ .src = "kernels/metal/quant/mxfp_metal.metal", .stem = "mxfp_gemm" },
+        .{ .src = "kernels/metal/quant/exlr8_metal.metal", .stem = "exlr8_metal" },
         .{ .src = "kernels/metal/deepseek41/dsv41_mhc.metal", .stem = "dsv41_mhc" },
         .{ .src = "kernels/metal/deepseek41/dsv41_sparse_mla.metal", .stem = "dsv41_sparse_mla" },
         .{ .src = "kernels/metal/deepseek41/dsv41_moe.metal", .stem = "dsv41_moe" },
@@ -3337,6 +3346,17 @@ pub fn build(b: *std.Build) void {
     modernbert_tests.use_llvm = true;
     const modernbert_test_step = b.step("modernbert-test", "Run ModernBERT / Spotlight Option B unit tests");
     modernbert_test_step.dependOn(&b.addRunArtifact(modernbert_tests).step);
+
+    const exlr8_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/exlr8_test_entry.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    exlr8_tests.use_llvm = true;
+    const exlr8_test_step = b.step("exlr8-test", "Run EXLR8 v5 loader, overlay validation, and CPU oracle unit tests");
+    exlr8_test_step.dependOn(&b.addRunArtifact(exlr8_tests).step);
     const check_isa_tests = b.addSystemCommand(&.{ "python3", "kernels/test_check_isa.py" });
     test_step.dependOn(&check_isa_tests.step);
     test_step.dependOn(&kir_verify_graph.step);
@@ -3400,5 +3420,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(kir_persistent_host_test).step);
     test_step.dependOn(&b.addRunArtifact(spotlight_tests).step);
     test_step.dependOn(&b.addRunArtifact(modernbert_tests).step);
+    test_step.dependOn(&b.addRunArtifact(exlr8_tests).step);
     test_step.dependOn(&b.addRunArtifact(kv_o1_tests).step);
 }

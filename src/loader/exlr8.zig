@@ -835,6 +835,220 @@ pub const OverlayPatch = struct {
     bytes: []const u8,
 };
 
+// ---------------------------------------------------------------------------
+// ABI mirrors (match abi/common/hix2_exlr8_abi.h byte-for-byte)
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 5;
+
+pub const CB_MCG: u32 = 0;
+pub const CB_MUL1: u32 = 1;
+pub const CB_PMCGX: u32 = 2;
+pub const CB_PMUL1X: u32 = 3;
+pub const CB_Q7X: u32 = 4;
+
+pub const LAYOUT_ROW_MAJOR_TILES: u32 = 0;
+pub const LAYOUT_INPUT_MAJOR_TILES: u32 = 1;
+
+pub const FLAG_F16_MODE: u32 = 1 << 0;
+pub const FLAG_OUT_F32: u32 = 1 << 1;
+pub const FLAG_USE_SLC: u32 = 1 << 2;
+pub const FLAG_APPLY_FWHT_IN: u32 = 1 << 3;
+pub const FLAG_APPLY_FWHT_OUT: u32 = 1 << 4;
+pub const FLAG_QHEAL_REPLACE: u32 = 1 << 5;
+pub const FLAG_QHEAL_F16: u32 = 1 << 6;
+pub const FLAG_QHEAL_ADD_MODE: u32 = 1 << 7;
+pub const FLAG_X_F32: u32 = 1 << 8;
+
+pub const MAX_QHEAL_LORA_RANK: u32 = 256;
+
+pub const Hix2Exlr8SparseEntry = extern struct {
+    row: u32,
+    col: u32,
+    value: f32,
+    pad: u32 = 0,
+};
+
+pub const Hix2Exlr8QhealOverlayDesc = extern struct {
+    sparse_va: u64 = 0,
+    lora_a_va: u64 = 0,
+    lora_b_va: u64 = 0,
+    n_rows: u32,
+    k_cols: u32,
+    sparse_count: u32 = 0,
+    lora_rank: u32 = 0,
+    lora_alpha: f32 = 1.0,
+    flags: u32 = 0,
+    pad0: u64 = 0,
+    pad1: u64 = 0,
+};
+
+pub const Hix2Exlr8Desc = extern struct {
+    tiles_va: u64,
+    row_scale_va: u64 = 0,
+    col_scale_va: u64 = 0,
+    tile_scale_va: u64 = 0,
+    n_rows: u32,
+    k_cols: u32,
+    codebook: u32,
+    k_x4: u32,
+    layout: u32 = LAYOUT_ROW_MAJOR_TILES,
+    flags: u32 = 0,
+    scalar_scale: f32 = 1.0,
+    pad0: u32 = 0,
+};
+
+pub const Hix2Exlr8DequantArgs = extern struct {
+    desc_va: u64,
+    out_va: u64,
+    out_stride: u32 = 0,
+    flags: u32 = 0,
+    pad0: u64 = 0,
+};
+
+pub const Hix2Exlr8MatmulArgs = extern struct {
+    desc_va: u64,
+    x_va: u64,
+    out_va: u64,
+    overlay_va: u64 = 0,
+    m_tokens: u32,
+    x_stride: u32 = 0,
+    out_stride: u32 = 0,
+    flags: u32 = 0,
+    split_k: u32 = 1,
+    pad0: u32 = 0,
+    pad1: u64 = 0,
+};
+
+pub const Hix2Exlr8QhealApplyArgs = extern struct {
+    overlay_va: u64,
+    x_va: u64 = 0,
+    dst_va: u64,
+    m_tokens: u32 = 0,
+    x_stride: u32 = 0,
+    dst_stride: u32 = 0,
+    flags: u32 = 0,
+    pad0: u64 = 0,
+    pad1: u64 = 0,
+    pad2: u64 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Hix2Exlr8SparseEntry) == 16);
+    std.debug.assert(@sizeOf(Hix2Exlr8QhealOverlayDesc) == 64);
+    std.debug.assert(@sizeOf(Hix2Exlr8Desc) == 64);
+    std.debug.assert(@sizeOf(Hix2Exlr8DequantArgs) == 32);
+    std.debug.assert(@sizeOf(Hix2Exlr8MatmulArgs) == 64);
+    std.debug.assert(@sizeOf(Hix2Exlr8QhealApplyArgs) == 64);
+}
+
+// ---------------------------------------------------------------------------
+// qheal sparse & low-rank overlay validation
+// ---------------------------------------------------------------------------
+
+pub const QhealSparseOverlay = struct {
+    n_rows: u32,
+    k_cols: u32,
+    entries: []const Hix2Exlr8SparseEntry,
+    replace: bool = false,
+    expected_shape: ?[]const usize = null,
+};
+
+pub const QhealLowRankOverlay = struct {
+    n_rows: u32,
+    k_cols: u32,
+    rank: u32,
+    alpha: f32 = 1.0,
+    dtype: st.DType = .f32,
+    a_shape: []const usize,
+    b_shape: []const usize,
+    a_bytes: []const u8,
+    b_bytes: []const u8,
+    max_rank: u32 = MAX_QHEAL_LORA_RANK,
+};
+
+pub const QhealOverlay = struct {
+    n_rows: u32,
+    k_cols: u32,
+    sparse: ?QhealSparseOverlay = null,
+    low_rank: ?QhealLowRankOverlay = null,
+};
+
+/// Validates a sparse COO `qheal` overlay:
+/// - non-empty target shape (and optional 2D expected shape match)
+/// - `row < n_rows` and `col < k_cols`
+/// - strictly ascending unique `(row, col)` ordering (rejects unsorted & duplicates)
+/// - finite float values (rejects NaN / +-Inf)
+pub fn validateQhealSparseOverlay(ov: QhealSparseOverlay) !void {
+    if (ov.n_rows == 0 or ov.k_cols == 0) return error.OverlayShapeMismatch;
+    if (ov.expected_shape) |shape| {
+        if (shape.len != 2) return error.OverlayRankMismatch;
+        if (shape[0] != ov.n_rows or shape[1] != ov.k_cols) return error.OverlayShapeMismatch;
+    }
+
+    var prev_row: u32 = 0;
+    var prev_col: u32 = 0;
+    for (ov.entries, 0..) |e, i| {
+        if (e.row >= ov.n_rows or e.col >= ov.k_cols) return error.OverlayIndexOutOfBounds;
+        if (!std.math.isFinite(e.value)) return error.NonFiniteOverlay;
+        if (i > 0) {
+            if (e.row < prev_row or (e.row == prev_row and e.col < prev_col)) {
+                return error.UnsortedOverlayIndex;
+            }
+            if (e.row == prev_row and e.col == prev_col) {
+                return error.DuplicateOverlayIndex;
+            }
+        }
+        prev_row = e.row;
+        prev_col = e.col;
+    }
+}
+
+/// Validates a low-rank `qheal` overlay (`alpha * B[n_rows, rank] @ A[rank, k_cols]`):
+/// - non-empty matrix shape, `1 <= rank <= max_rank`, finite `alpha`
+/// - `.f16` or `.f32` dtype only
+/// - exact 2D shapes `[rank, k_cols]` and `[n_rows, rank]`
+/// - exact overflow-checked byte lengths and all elements finite
+pub fn validateQhealLowRankOverlay(ov: QhealLowRankOverlay) !void {
+    if (ov.n_rows == 0 or ov.k_cols == 0) return error.OverlayShapeMismatch;
+    if (ov.rank == 0 or ov.rank > ov.max_rank) return error.OverlayRankMismatch;
+    if (!std.math.isFinite(ov.alpha)) return error.NonFiniteOverlay;
+
+    const elem_bytes: usize = switch (ov.dtype) {
+        .f16 => 2,
+        .f32 => 4,
+        else => return error.OverlayDTypeMismatch,
+    };
+
+    if (ov.a_shape.len != 2 or ov.b_shape.len != 2) return error.OverlayRankMismatch;
+    if (ov.a_shape[0] != ov.rank or ov.a_shape[1] != ov.k_cols) return error.OverlayShapeMismatch;
+    if (ov.b_shape[0] != ov.n_rows or ov.b_shape[1] != ov.rank) return error.OverlayShapeMismatch;
+
+    const a_elems = std.math.mul(usize, ov.rank, ov.k_cols) catch return error.OverlayShapeMismatch;
+    const b_elems = std.math.mul(usize, ov.n_rows, ov.rank) catch return error.OverlayShapeMismatch;
+    const a_expected_bytes = std.math.mul(usize, a_elems, elem_bytes) catch return error.OverlayShapeMismatch;
+    const b_expected_bytes = std.math.mul(usize, b_elems, elem_bytes) catch return error.OverlayShapeMismatch;
+    if (ov.a_bytes.len != a_expected_bytes or ov.b_bytes.len != b_expected_bytes) {
+        return error.OverlayShapeMismatch;
+    }
+
+    try validateFiniteTensorBytes(ov.dtype, ov.a_bytes);
+    try validateFiniteTensorBytes(ov.dtype, ov.b_bytes);
+}
+
+/// Validates a combined sparse + low-rank `qheal` overlay against target shape `[n_rows, k_cols]`.
+pub fn validateQhealOverlay(ov: QhealOverlay) !void {
+    if (ov.n_rows == 0 or ov.k_cols == 0) return error.OverlayShapeMismatch;
+    if (ov.sparse) |sp| {
+        if (sp.n_rows != ov.n_rows or sp.k_cols != ov.k_cols) return error.OverlayShapeMismatch;
+        try validateQhealSparseOverlay(sp);
+    }
+    if (ov.low_rank) |lr| {
+        if (lr.n_rows != ov.n_rows or lr.k_cols != ov.k_cols) return error.OverlayShapeMismatch;
+        try validateQhealLowRankOverlay(lr);
+    }
+}
+
 /// Enforces the mandatory EXLR8 overlay ordering:
 ///   1) Verify unmodified base `xxhash64` checksums FIRST.
 ///   2) Reject discrete code overrides, bad namespaces, dtype/shape mismatches, and NaN/Inf.

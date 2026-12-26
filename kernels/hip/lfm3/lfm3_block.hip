@@ -228,11 +228,33 @@ __device__ __forceinline__ void lfm3_short_conv_run(
     G_PTR(uint16_t) __restrict__ out,
     uint32_t hidden, uint32_t m_tokens, uint32_t t0, uint32_t t1, uint32_t update_state, uint32_t c) {
     constexpr uint32_t kHist = KSize - 1u;
+    const uint64_t row = 3ull * hidden;
+    if (update_state == 2u) {
+        if (m_tokens == 0u || t0 != 0u) return;
+        const uint32_t keep = (m_tokens < kHist) ? (kHist - m_tokens) : 0u;
+        uint16_t h_new[kHist];
+#pragma unroll
+        for (uint32_t k = 0u; k < kHist; ++k) {
+            if (k < keep) {
+                h_new[k] = state[static_cast<uint64_t>(c) * kHist + (k + m_tokens)];
+            } else {
+                const uint32_t src_t = m_tokens - (kHist - k);
+                const uint64_t base = static_cast<uint64_t>(src_t) * row;
+                const float bv = hix2_h_bits2f(bcx[base + c]);
+                const float xv = hix2_h_bits2f(bcx[base + 2ull * hidden + c]);
+                h_new[k] = hix2_f2h_bits(hix2_round_f16_f(bv * xv));
+            }
+        }
+#pragma unroll
+        for (uint32_t k = 0u; k < kHist; ++k) {
+            state[static_cast<uint64_t>(c) * kHist + k] = h_new[k];
+        }
+        return;
+    }
     float wk[KSize];
     float h[kHist];
 #pragma unroll
     for (uint32_t k = 0; k < KSize; ++k) wk[k] = hix2_h_bits2f(w[static_cast<uint64_t>(c) * KSize + k]);
-    const uint64_t row = 3ull * hidden;
     if (t0 == 0u) {
 #pragma unroll
         for (uint32_t k = 0; k < kHist; ++k) h[k] = hix2_h_bits2f(state[static_cast<uint64_t>(c) * kHist + k]);

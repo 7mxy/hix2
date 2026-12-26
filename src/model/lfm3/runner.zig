@@ -534,12 +534,36 @@ pub const SeqState = struct {
     block_table: u64,
     swa_page_mask: u32 = 0,
 
-    pub const conv_ring_bytes: usize = @as(usize, C.hidden) * (C.conv_k - 1) * 2;
-    pub const conv_bytes: usize = blk: {
+    pub const conv_layer_count: usize = blk: {
         var n: usize = 0;
         for (C.kinds) |kd| n += @intFromBool(kd == .conv);
-        break :blk n * conv_ring_bytes;
+        break :blk n;
     };
+    pub const conv_ring_bytes: usize = @as(usize, C.hidden) * (C.conv_k - 1) * 2;
+    pub const conv_bytes: usize = conv_layer_count * conv_ring_bytes;
+    pub const conv_bcx_row_bytes: usize = 3 * @as(usize, C.hidden) * 2;
+
+    pub fn convLayerIndex(li: usize) ?usize {
+        if (li >= C.layers or C.kinds[li] != .conv) return null;
+        var idx: usize = 0;
+        for (C.kinds[0..li]) |kd| idx += @intFromBool(kd == .conv);
+        return idx;
+    }
+
+    pub fn convLayerOffset(li: usize) ?usize {
+        const idx = convLayerIndex(li) orelse return null;
+        return idx * conv_ring_bytes;
+    }
+
+    pub fn convLayerBcxVa(bcx_stage_va: u64, stride_rows: u32, li: usize) ?u64 {
+        if (bcx_stage_va == 0 or stride_rows == 0) return null;
+        const idx = convLayerIndex(li) orelse return null;
+        return bcx_stage_va + @as(u64, idx) * @as(u64, stride_rows) * conv_bcx_row_bytes;
+    }
+
+    pub fn convBcxStageBytes(stride_rows: u32) usize {
+        return conv_layer_count * @as(usize, stride_rows) * conv_bcx_row_bytes;
+    }
     comptime {
         std.debug.assert(conv_ring_bytes % 256 == 0);
         std.debug.assert(std.math.isPowerOfTwo(swa_ring_pages));
@@ -619,6 +643,8 @@ pub const SeqRef = struct {
     start_pos: u32,
     rows: u32,
     is_decode: bool = true,
+    /// When false, short-conv layers read `conv_all` without mutating it (SoloSpec / speculative verify).
+    update_conv_state: bool = true,
     steer_alpha: ?f32 = null,
     d1_mode: u32 = 0,
     d1_state_len: u32 = 0,
@@ -712,6 +738,7 @@ const Lfm3GraphKey = struct {
     full_splits: u32,
     sliding_splits: u32,
     steer_enabled: bool = false,
+    update_conv_state: bool = true,
 };
 const Lfm3GraphCache = aql_graph.AqlGraphCache(Lfm3GraphKey, 8, 512 * 1024);
 const Lfm3SampleGraphKey = struct {
@@ -770,6 +797,9 @@ pub const Runner = struct {
     mega_state_batch_va: u64 = 0,
     mega_io_buf: ?hal.GpuBuf = null,
     mega_step: u32 = 0,
+    /// Optional SoloSpec staging base `[conv_layer_count][conv_spec_bcx_stride_rows][3*H]` f16.
+    conv_spec_bcx_va: u64 = 0,
+    conv_spec_bcx_stride_rows: u32 = 0,
     /// Host scratch for the env-gated A8 activation simulation (`HIX2_A8_SIM=1`).
     a8_scratch: []f16 = &.{},
     cached_desc_n: usize = 0,
@@ -1442,33 +1472,91 @@ pub const Runner = struct {
         try self.submit(self.k.post_add_rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, &args);
     }
 
+    pub fn setConvSpecBcxStage(self: *Runner, stage_va: u64, stride_rows: u32) void {
+        self.conv_spec_bcx_va = stage_va;
+        self.conv_spec_bcx_stride_rows = if (stage_va != 0) stride_rows else 0;
+    }
+
+    /// Builds commit-only (`update_state = 2`) short-conv args to advance layer `li`'s ring in `conv_all`
+    /// by `kept_rows` accepted tokens from a staged `bcx` buffer. Returns `null` for non-conv layers or `kept_rows == 0`.
+    pub fn makeCommitConvArgs(
+        bcx_stage_va: u64,
+        stride_rows: u32,
+        conv_all_va: u64,
+        li: usize,
+        kept_rows: u32,
+    ) ?abi.Hix2Lfm3ShortConvArgs {
+        if (kept_rows == 0 or kept_rows > stride_rows or conv_all_va == 0) return null;
+        const bcx_va = SeqState.convLayerBcxVa(bcx_stage_va, stride_rows, li) orelse return null;
+        const conv_off = SeqState.convLayerOffset(li) orelse return null;
+        return .{
+            .bcx_va = bcx_va,
+            .w_va = 0,
+            .state_va = conv_all_va + conv_off,
+            .out_va = 0,
+            .hidden = C.hidden,
+            .m_tokens = kept_rows,
+            .ksize = C.conv_k,
+            .update_state = 2,
+            .desc_va = 0,
+            .layer = 0,
+            .pad = 0,
+        };
+    }
+
+    /// Advances every `.conv` ring inside `st.conv_all` by `kept_rows` accepted tokens using staged `bcx`
+    /// buffers written during a speculative/SoloSpec forward pass (`update_conv_state = false`).
+    pub fn commitConvAllFromBcx(
+        self: *Runner,
+        st: *const SeqState,
+        bcx_stage_va: u64,
+        stride_rows: u32,
+        kept_rows: u32,
+    ) !void {
+        if (kept_rows == 0) return;
+        if (bcx_stage_va == 0 or kept_rows > stride_rows) return error.InvalidConvCommit;
+        for (0..C.layers) |li| {
+            const ca = makeCommitConvArgs(bcx_stage_va, stride_rows, st.conv_all.va, li, kept_rows) orelse continue;
+            try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, &ca);
+        }
+    }
+
     fn convLayer(self: *Runner, refs: []const SeqRef, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
+        const use_spec_bcx = (!self.bat_conv and refs.len == 1 and self.conv_spec_bcx_va != 0);
+        if (use_spec_bcx and refs[0].rows > self.conv_spec_bcx_stride_rows) {
+            return error.ConvSpecStageTooSmall;
+        }
+        const bcx_va: u64 = if (use_spec_bcx)
+            SeqState.convLayerBcxVa(self.conv_spec_bcx_va, self.conv_spec_bcx_stride_rows, li) orelse self.bcx
+        else
+            self.bcx;
         if (!normed_in) try self.rms(h, l.op_norm, 0, self.n, m);
-        try self.proj(self.n, m, C.hidden, &.{.{ .w = l.in_proj, .out = self.bcx, .n = 3 * C.hidden }});
+        try self.proj(self.n, m, C.hidden, &.{.{ .w = l.in_proj, .out = bcx_va, .n = 3 * C.hidden }});
         if (self.bat_conv) {
-            const ca = abi.Hix2Lfm3ShortConvArgs{ .bcx_va = self.bcx, .w_va = l.conv_w, .state_va = 0, .out_va = self.t1, .hidden = C.hidden, .m_tokens = 1, .ksize = C.conv_k, .update_state = 1, .desc_va = self.desc_va, .layer = @intCast(li), .pad = 0 };
+            const ca = abi.Hix2Lfm3ShortConvArgs{ .bcx_va = bcx_va, .w_va = l.conv_w, .state_va = 0, .out_va = self.t1, .hidden = C.hidden, .m_tokens = 1, .ksize = C.conv_k, .update_state = 1, .desc_va = self.desc_va, .layer = @intCast(li), .pad = 0 };
             try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, self.batch_n, 1 }, .{ 128, 1, 1 }, &ca);
         }
         var row: u64 = 0;
         for (if (self.bat_conv) refs[0..0] else refs) |r| {
             const tile_y: u32 = if (r.rows > 1) (r.rows + 63) / 64 else 1;
+            const do_update = r.update_conv_state;
             const split_commit = self.device.gfxTarget(0) == hal.METAL_GFX_TARGET and tile_y > 1;
             const ca = abi.Hix2Lfm3ShortConvArgs{
-                .bcx_va = self.bcx + row * 3 * C.hidden * 2,
+                .bcx_va = bcx_va + row * 3 * C.hidden * 2,
                 .w_va = l.conv_w,
                 .state_va = r.st.conv[li].va,
                 .out_va = self.t1 + row * C.hidden * 2,
                 .hidden = C.hidden,
                 .m_tokens = r.rows,
                 .ksize = C.conv_k,
-                .update_state = if (split_commit) 0 else 1,
+                .update_state = if (!do_update or split_commit) 0 else 1,
                 .desc_va = 0,
                 .layer = 0,
                 .pad = 0,
             };
             try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, tile_y, 1 }, .{ 128, 1, 1 }, &ca);
-            if (split_commit) {
+            if (do_update and split_commit) {
                 var ca_commit = ca;
                 ca_commit.update_state = 2;
                 try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, &ca_commit);
@@ -1843,6 +1931,7 @@ pub const Runner = struct {
         var m: u32 = 0;
         var all_decode = refs.len >= 2 and refs.len <= @min(self.max_batch, 16);
         var all_rows_one = refs.len >= 1 and refs.len <= @min(self.max_batch, abi.HIX2_LFM3_MEGA_MAX_B);
+        var all_update_conv = true;
         var has_decode_ref = false;
         var has_d1 = false;
         for (refs) |r| {
@@ -1852,6 +1941,10 @@ pub const Runner = struct {
             }
             if (r.is_decode) has_decode_ref = true;
             if (r.d1_mode != 0) has_d1 = true;
+            if (!r.update_conv_state) {
+                all_update_conv = false;
+                all_decode = false;
+            }
             if (r.rows != 1 or r.d1_mode != 0) {
                 all_decode = false;
                 all_rows_one = false;
@@ -1859,7 +1952,7 @@ pub const Runner = struct {
         }
         std.debug.assert(m <= self.max_m);
         self.batched = all_decode;
-        self.bat_conv = all_decode;
+        self.bat_conv = all_decode and all_update_conv;
         self.bat_attn = all_decode;
 
         const a8_on = a8SimEnabled();
@@ -1896,7 +1989,7 @@ pub const Runner = struct {
         } else {
             self.active_steer_ctx = .{};
         }
-        if (obs == null and !steer_enabled and self.mega_enabled and all_rows_one and !a8_on and self.spotlight == null) {
+        if (obs == null and !steer_enabled and self.mega_enabled and all_rows_one and all_update_conv and self.conv_spec_bcx_va == 0 and !a8_on and self.spotlight == null) {
             if (self.enforce_zero_eager_decode) {
                 const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                 _ = try mega_sink.resolveServeDecodePath(0, abi.HIX2_LFM3_MEGA_MAX_B);
@@ -1906,7 +1999,7 @@ pub const Runner = struct {
         }
 
         const is_decode_step = (obs == null) and all_rows_one and has_decode_ref and !has_d1;
-        const use_graph = (obs == null) and !has_d1 and (refs.len == 1 and refs[0].rows == 1) and !a8_on and self.spotlight == null;
+        const use_graph = (obs == null) and !has_d1 and (refs.len == 1 and refs[0].rows == 1) and !a8_on and self.spotlight == null and self.conv_spec_bcx_va == 0;
         const sink_mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode)
             .strict_zero_eager
         else
@@ -1932,6 +2025,7 @@ pub const Runner = struct {
                 .full_splits = full_splits,
                 .sliding_splits = sliding_splits,
                 .steer_enabled = steer_enabled,
+                .update_conv_state = r0.update_conv_state,
             };
             var hit = false;
             const ent = try self.graph_cache.acquire(self.allocator, self.device, self.q.dev_idx, gkey, &hit);
@@ -2504,6 +2598,39 @@ test "Lfm3 partitionProjs splits mixed HI2 v7, HI4, and f16 groups cleanly" {
     try std.testing.expectEqual(@as(u64, 30), v7_buf[1].out);
     try std.testing.expectEqual(@as(u64, 40), hi4_buf[0].out);
     try std.testing.expectEqual(@as(u64, 20), f16_buf[0].out);
+}
+
+test "Lfm3 SoloSpec conv_all hook indexing, stage sizing, and update_state=2 commit args" {
+    try std.testing.expectEqual(@as(usize, 13), SeqState.conv_layer_count);
+    try std.testing.expectEqual(@as(usize, SeqState.conv_layer_count * SeqState.conv_ring_bytes), SeqState.conv_bytes);
+
+    var seen_conv: usize = 0;
+    for (0..C.layers) |li| {
+        const idx = SeqState.convLayerIndex(li);
+        const off = SeqState.convLayerOffset(li);
+        const args = Runner.makeCommitConvArgs(0x1000_0000, 8, 0x2000_0000, li, 3);
+        if (C.kinds[li] == .conv) {
+            try std.testing.expectEqual(@as(?usize, seen_conv), idx);
+            try std.testing.expectEqual(@as(?usize, seen_conv * SeqState.conv_ring_bytes), off);
+            try std.testing.expect(args != null);
+            const ca = args.?;
+            try std.testing.expectEqual(@as(u32, 2), ca.update_state);
+            try std.testing.expectEqual(@as(u32, 3), ca.m_tokens);
+            try std.testing.expectEqual(@as(u32, C.conv_k), ca.ksize);
+            try std.testing.expectEqual(@as(u64, 0x2000_0000 + seen_conv * SeqState.conv_ring_bytes), ca.state_va);
+            try std.testing.expectEqual(@as(u64, 0x1000_0000 + seen_conv * 8 * SeqState.conv_bcx_row_bytes), ca.bcx_va);
+            seen_conv += 1;
+        } else {
+            try std.testing.expectEqual(@as(?usize, null), idx);
+            try std.testing.expectEqual(@as(?usize, null), off);
+            try std.testing.expectEqual(@as(?abi.Hix2Lfm3ShortConvArgs, null), args);
+        }
+    }
+    try std.testing.expectEqual(SeqState.conv_layer_count, seen_conv);
+    try std.testing.expectEqual(@as(usize, 13 * 8 * 3 * C.hidden * 2), SeqState.convBcxStageBytes(8));
+    try std.testing.expectEqual(@as(?abi.Hix2Lfm3ShortConvArgs, null), Runner.makeCommitConvArgs(0x1000_0000, 8, 0x2000_0000, 0, 0));
+    try std.testing.expectEqual(@as(?abi.Hix2Lfm3ShortConvArgs, null), Runner.makeCommitConvArgs(0x1000_0000, 8, 0x2000_0000, 0, 9));
+    try std.testing.expectEqual(@as(?u64, null), SeqState.convLayerBcxVa(0, 8, 0));
 }
 
 test {

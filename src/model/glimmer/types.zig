@@ -7,7 +7,9 @@ const hal = @import("../../hal/hal.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq.zig");
+const fitq2 = @import("../../loader/fitq2.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
@@ -27,6 +29,10 @@ pub const F16Mat = struct {
 pub const FitqMat = struct {
     desc: abi.Hix2FitqDesc,
     desc_va: u64,
+
+    pub fn isFitq2(self: FitqMat) bool {
+        return (self.desc.flags & abi.HIX2_FITQ_FLAG_V2) != 0;
+    }
 };
 
 pub const GgmlMat = struct {
@@ -37,6 +43,7 @@ pub const GgmlMat = struct {
 pub const Mat = union(enum) {
     fq4: abi.Hix2Fq4Desc,
     fitq: FitqMat,
+    hi2v7: hi2_v7_loader.Hi2V7Mat,
     ggml: GgmlMat,
     f16: F16Mat,
 
@@ -44,6 +51,7 @@ pub const Mat = union(enum) {
         return switch (self) {
             .fq4 => |m| m.n_rows,
             .fitq => |m| m.desc.r_total,
+            .hi2v7 => |m| m.rows,
             .ggml => |m| m.desc.r_total,
             .f16 => |m| m.rows,
         };
@@ -53,9 +61,21 @@ pub const Mat = union(enum) {
         return switch (self) {
             .fq4 => |m| m.k_cols,
             .fitq => |m| m.desc.k_cols,
+            .hi2v7 => |m| m.cols,
             .ggml => |m| m.desc.k_cols,
             .f16 => |m| m.cols,
         };
+    }
+
+    pub fn isFitq2(self: Mat) bool {
+        return switch (self) {
+            .fitq => |fm| fm.isFitq2(),
+            else => false,
+        };
+    }
+
+    pub fn isHi2V7(self: Mat) bool {
+        return self == .hi2v7;
     }
 };
 
@@ -163,6 +183,57 @@ pub const FitqKernels = struct {
 
     pub fn forCode(self: *const FitqKernels, code: u32) FitqCodecKernels {
         return self.codecs[@min(@as(usize, code), self.codecs.len - 1)];
+    }
+};
+
+pub const Fitq2Kernels = struct {
+    loaded: bool = false,
+    quant_a8_blk128: hal.KernelDesc = undefined,
+    unrot_out: hal.KernelDesc = undefined,
+    codecs: [16]FitqCodecKernels = undefined,
+
+    pub fn load(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        hsaco_dir: []const u8,
+    ) !Fitq2Kernels {
+        const mod_name = if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET)
+            "fitq2_metal.metallib"
+        else
+            "fitq2_quant.hsaco";
+        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, mod_name);
+        var out: Fitq2Kernels = .{
+            .loaded = true,
+            .quant_a8_blk128 = try device.getKernel(mod, "hix2_fitq2_quant_a8_blk128"),
+            .unrot_out = try device.getKernel(mod, "hix2_fitq2_unrot_out"),
+            .codecs = undefined,
+        };
+        const names = [_][:0]const u8{
+            "fq0p5", "fq0p75", "fq1", "fq1p25",
+            "fq1p5", "fq1p75", "fq2", "fq2p5",
+            "fq3",   "fq3p5",  "fq4", "fq4p5",
+            "fq5",   "fq5p5",  "fq6", "v2_plain8",
+        };
+        inline for (names, 0..) |nm, idx| {
+            out.codecs[idx] = .{
+                .gemv_a8 = try device.getKernel(mod, "hix2_fitq2_" ++ nm ++ "_gemv_a8"),
+                .gemv_a8_cta_sk4 = try device.getKernel(mod, "hix2_fitq2_" ++ nm ++ "_gemv_a8_cta_sk4"),
+                .gemm_a8 = try device.getKernel(mod, "hix2_fitq2_" ++ nm ++ "_gemm_a8"),
+                .gemm_a8_bm16 = try device.getKernel(mod, "hix2_fitq2_" ++ nm ++ "_gemm_a8_bm16"),
+                .gemm_a8_bm64 = try device.getKernel(mod, "hix2_fitq2_" ++ nm ++ "_gemm_a8_bm64"),
+            };
+        }
+        return out;
+    }
+
+    pub fn forCode(self: *const Fitq2Kernels, code: u32) FitqCodecKernels {
+        const idx = if (code >= abi.HIX2_FITQ_CODE_V2_BASE)
+            @min(@as(usize, code - abi.HIX2_FITQ_CODE_V2_BASE), self.codecs.len - 1)
+        else
+            0;
+        return self.codecs[idx];
     }
 };
 
@@ -349,6 +420,8 @@ pub const Kernels = struct {
 
     // Optional format & speculator modules
     fitq: FitqKernels = .{},
+    fitq2: Fitq2Kernels = .{},
+    hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
     ggml: GgmlKernels = .{},
     dflash2: DFlash2Kernels = .{},
     solospec: SoloSpecKernels = .{},
@@ -366,7 +439,7 @@ pub fn loadKernels(
     load_dflash2: bool,
     load_glp: bool,
 ) !Kernels {
-    return loadKernelsEx(allocator, io, device, dev_idx, hsaco_dir, load_fitq, load_ggml, load_dflash2, false, load_glp);
+    return loadKernelsFull(allocator, io, device, dev_idx, hsaco_dir, load_fitq, false, false, load_ggml, load_dflash2, false, load_glp);
 }
 
 pub fn loadKernelsEx(
@@ -376,6 +449,23 @@ pub fn loadKernelsEx(
     dev_idx: u32,
     hsaco_dir: []const u8,
     load_fitq: bool,
+    load_ggml: bool,
+    load_dflash2: bool,
+    load_solospec: bool,
+    load_glp: bool,
+) !Kernels {
+    return loadKernelsFull(allocator, io, device, dev_idx, hsaco_dir, load_fitq, false, false, load_ggml, load_dflash2, load_solospec, load_glp);
+}
+
+pub fn loadKernelsFull(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    hsaco_dir: []const u8,
+    load_fitq: bool,
+    load_fitq2: bool,
+    load_hi2v7: bool,
     load_ggml: bool,
     load_dflash2: bool,
     load_solospec: bool,
@@ -441,6 +531,8 @@ pub fn loadKernelsEx(
         .sample_logits = try device.getKernel(common_mod, "hix2_sample_logits_f32"),
         .copy_bytes_u32 = try device.getKernel(common_mod, "hix2_copy_bytes_u32"),
         .fitq = if (load_fitq) try FitqKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
+        .fitq2 = if (load_fitq2) try Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
+        .hi2_v7 = if (load_hi2v7) try hi2_v7_loader.Hi2V7Kernels.load(allocator, io, device, hsaco_dir) else null,
         .ggml = if (load_ggml) try GgmlKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
         .dflash2 = if (load_dflash2) try DFlash2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
         .solospec = if (load_solospec) try SoloSpecKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
@@ -651,8 +743,12 @@ pub fn estimateWeightsVramBytes(mc: *const model_config.ModelConfig, host_embed:
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
         },
         .fitq => blk: {
-            // ~4.5 bpw layers + plain8 lm_head + optional BF16/int8row embed
-            const linear_bytes = (L * layer_elems * 9) / 16 + L * (128 * 1024);
+            // FITQ 1.0 ~4.5 bpw, FITQ 2.0 fallback ~6 bpw (e.g. Muse-Glimmer-1.5-30B-FITQ2-K6);
+            // readVramInfo overrides with exact manifest shard sums when available.
+            const linear_bytes = if (mc.quant_version == 2)
+                (L * layer_elems * 3) / 4 + L * (128 * 1024)
+            else
+                (L * layer_elems * 9) / 16 + L * (128 * 1024);
             const head_bytes = V * H + V * 4;
             const emb_bytes = if (host_embed) @as(u64, 0) else (V * H * 2);
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
@@ -810,4 +906,78 @@ test "estimateScratchVramBytes covers all aligned Scratch.alloc allocations thro
         const est = estimateScratchVramBytes(&mc, chunk);
         try std.testing.expect(est >= exact_aligned);
     }
+}
+
+test "FITQ2 and HI2BLOB7 Mat helpers, code routing, and VRAM estimates" {
+    const dummy_v2_desc = abi.Hix2FitqDesc{
+        .qdata_va = 0x1000,
+        .eff_scale_va = 0x2000,
+        .sign_in_va = 0x3000,
+        .out_signs_va = 0,
+        .r_total = 4096,
+        .k_cols = 6656,
+        .code = fitq2.abiCodeFor(.fq6),
+        .rot_in = 128,
+        .rot_out = 1,
+        .flags = abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_INPUT_MAJOR,
+        .pad = .{ @bitCast(fitq2.Code.fq6.spec().unit32()), 0 },
+    };
+    const m_v2: Mat = .{ .fitq = .{ .desc = dummy_v2_desc, .desc_va = 0x4000 } };
+    try std.testing.expect(m_v2.isFitq2());
+    try std.testing.expect(!m_v2.isHi2V7());
+    try std.testing.expectEqual(@as(u32, 4096), m_v2.rows());
+    try std.testing.expectEqual(@as(u32, 6656), m_v2.cols());
+
+    const m_v1: Mat = .{ .fitq = .{ .desc = .{
+        .qdata_va = 0x1000,
+        .eff_scale_va = 0x2000,
+        .sign_in_va = 0,
+        .out_signs_va = 0,
+        .r_total = 256,
+        .k_cols = 512,
+        .code = abi.HIX2_FITQ_CODE_T4,
+        .rot_in = 1,
+        .rot_out = 1,
+        .flags = 0,
+        .pad = .{ 0, 0 },
+    }, .desc_va = 0x5000 } };
+    try std.testing.expect(!m_v1.isFitq2());
+
+    const m_v7: Mat = .{ .hi2v7 = .{
+        .desc_va = 0x6000,
+        .codes_va = 0x7000,
+        .row_scale_va = 0x8000,
+        .rows = 1024,
+        .cols = 6656,
+        .n_words = 64,
+        .flags = 0,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = 0,
+        .uniform_cid = 40,
+        .col_seed = 0,
+        .row_seed = 0,
+    } };
+    try std.testing.expect(m_v7.isHi2V7());
+    try std.testing.expect(!m_v7.isFitq2());
+    try std.testing.expectEqual(@as(u32, 1024), m_v7.rows());
+    try std.testing.expectEqual(@as(u32, 6656), m_v7.cols());
+
+    var fk2: Fitq2Kernels = .{ .loaded = true };
+    for (0..16) |i| {
+        fk2.codecs[i].gemv_a8 = std.mem.zeroes(hal.KernelDesc);
+        fk2.codecs[i].gemv_a8.symbol_ptr = @intCast(100 + i);
+    }
+    try std.testing.expectEqual(@as(u64, 114), fk2.forCode(abi.HIX2_FITQ_CODE_FQ6).gemv_a8.symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 115), fk2.forCode(abi.HIX2_FITQ_CODE_V2_PLAIN8).gemv_a8.symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 100), fk2.forCode(abi.HIX2_FITQ_CODE_FQ0P5).gemv_a8.symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 115), fk2.forCode(999).gemv_a8.symbol_ptr);
+
+    var mc_v1 = model_config.defaultsForArch(.muse_glimmer);
+    mc_v1.quant_format = .fitq;
+    mc_v1.quant_version = 1;
+    var mc_v2 = mc_v1;
+    mc_v2.quant_version = 2;
+    try std.testing.expect(estimateWeightsVramBytes(&mc_v2, true) > estimateWeightsVramBytes(&mc_v1, true));
 }

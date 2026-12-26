@@ -170,13 +170,22 @@ static inline void lfm3_short_conv_run(
     constexpr uint32_t kHist = KSize - 1u;
     const uint64_t row = 3ull * hidden;
     if (update_state == 2u) {
-        if (m_tokens >= kHist) {
-            for (uint32_t k = 0u; k < kHist; ++k) {
-                const uint64_t base = uint64_t(m_tokens - kHist + k) * row;
+        if (m_tokens == 0u || t0 != 0u) return;
+        const uint32_t keep = (m_tokens < kHist) ? (kHist - m_tokens) : 0u;
+        uint16_t h_new[kHist];
+        for (uint32_t k = 0u; k < kHist; ++k) {
+            if (k < keep) {
+                h_new[k] = state[uint64_t(c) * kHist + (k + m_tokens)];
+            } else {
+                const uint32_t src_t = m_tokens - (kHist - k);
+                const uint64_t base = uint64_t(src_t) * row;
                 const float bv = hix2_h_bits2f(bcx[base + c]);
                 const float xv = hix2_h_bits2f(bcx[base + 2ull * hidden + c]);
-                state[uint64_t(c) * kHist + k] = hix2_f2h_bits(hix2_round_f16_f(bv * xv));
+                h_new[k] = hix2_f2h_bits(hix2_round_f16_f(bv * xv));
             }
+        }
+        for (uint32_t k = 0u; k < kHist; ++k) {
+            state[uint64_t(c) * kHist + k] = h_new[k];
         }
         return;
     }

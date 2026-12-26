@@ -767,6 +767,27 @@ pub const Lfm3Engine = struct {
         sl.snap_pos.appendAssumeCapacity(@intCast(pos));
     }
 
+    /// Snapshot all contiguous ShortConv rings (`SeqState.conv_bytes`) from `st.conv_all` into `dst_va` for SoloSpec rollback.
+    pub fn snapshotConvAll(self: *Lfm3Engine, dst_va: u64, st: *const runner.SeqState) !void {
+        try self.copyBytes(dst_va, st.conv_all.va, runner.SeqState.conv_bytes);
+    }
+
+    /// Restore all contiguous ShortConv rings (`SeqState.conv_bytes`) into `st.conv_all` from `src_va`.
+    pub fn restoreConvAll(self: *Lfm3Engine, st: *const runner.SeqState, src_va: u64) !void {
+        try self.copyBytes(st.conv_all.va, src_va, runner.SeqState.conv_bytes);
+    }
+
+    /// Commit `kept_rows` accepted tokens from a staged per-conv-layer `bcx` buffer into `st.conv_all`.
+    pub fn commitConvAllFromBcx(
+        self: *Lfm3Engine,
+        st: *const runner.SeqState,
+        bcx_stage_va: u64,
+        stride_rows: u32,
+        kept_rows: u32,
+    ) !void {
+        try self.rn.commitConvAllFromBcx(st, bcx_stage_va, stride_rows, kept_rows);
+    }
+
     fn admitWaiting(self: *Lfm3Engine) !void {
         while (self.waiting.items.len > 0) {
             const wr0 = self.waiting.items[0];

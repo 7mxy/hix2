@@ -1,5 +1,5 @@
 //! Continuous-batching `EngineBackend` for Muse-Glimmer-1.5 (`30B`):
-//! - Native `fractional_q4` (WMMA ON/OFF), `FITQ 1.0`, and `GGUF`/`GGML` unified runner
+//! - Native `fractional_q4` (WMMA ON/OFF), `HI2BLOB7`, `FITQ 1.0`/`2.0`, and `GGUF`/`GGML` unified runner
 //! - Hybrid 39x SWA-2048 + 13x Global NoPE paged KV cache
 //! - Block-granular Radix prefix caching across the 13 global layers with `SteerCacheSalt`
 //! - AQL-graph batched decode (`c=1..8`) with strict zero-eager enforcement

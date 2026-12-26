@@ -1,10 +1,11 @@
 //! Weight loader and VRAM footprint inspection for Muse-Glimmer-1.5 checkpoints across:
-//! 1. HuggingFace `safetensors` directories (`fractional_q4` uint4 packed and dense BF16/F16)
+//! 1. HuggingFace `safetensors` directories (`fractional_q4` uint4 packed, `HI2BLOB7`, and dense BF16/F16)
 //! 2. `FITQ 1.0` containers (`t2`..`t6`, `plain8`, `int8row`, `exact`)
-//! 3. `GGUF` / `GGML` containers (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `F16`, `BF16`, `F32`)
+//! 3. `FITQ 2.0` sharded directories (`fitq_manifest.json`, `fq0p5`..`fq6`, `plain8`, `int8row`, `exact`)
+//! 4. `GGUF` / `GGML` containers (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `F16`, `BF16`, `F32`)
 //!
 //! Norm scale convention (verified against HF/FITQ/GGUF reference checkpoints):
-//! - Safetensors & FITQ store centered `(w - 1)` weights for the 4 per-layer RMSNorms -> uploaded as `1.0f + w` (`f32`).
+//! - Safetensors & FITQ 1.0/2.0 store centered `(w - 1)` weights for the 4 per-layer RMSNorms -> uploaded as `1.0f + w` (`f32`).
 //! - GGUF pre-adds `+1.0` during conversion -> uploaded verbatim as `f32`.
 //! - Final output norm is uncentered in all formats -> uploaded verbatim as `f32`.
 
@@ -17,9 +18,12 @@ const model_config = @import("../../loader/model_config.zig");
 const st = @import("../../loader/safetensors.zig");
 const SafetensorsDir = @import("../../loader/safetensors_dir.zig").SafetensorsDir;
 const fitq = @import("../../loader/fitq.zig");
+const fitq2 = @import("../../loader/fitq2.zig");
 const gguf = @import("../../loader/gguf.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const fq4_layout = @import("../../loader/fq4_layout.zig");
+const hi2_v7 = @import("../../quant/hi2_v7.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const types = @import("types.zig");
 
 const Arena = arena_mod.VramArena;
@@ -27,6 +31,7 @@ const Arena = arena_mod.VramArena;
 pub const SpecFormat = enum {
     safetensors_dir,
     fitq_file,
+    fitq2_dir,
     gguf_file,
 };
 
@@ -43,6 +48,7 @@ pub const SpecVramInfo = struct {
 pub const HostBacking = struct {
     sf_dir: ?SafetensorsDir = null,
     fitq_file: ?fitq.FitqFile = null,
+    fitq2_container: ?fitq2.Container = null,
     gguf_file: ?gguf.GgufFile = null,
     owned_slices: std.ArrayList([]align(64) u8) = .empty,
 
@@ -51,6 +57,7 @@ pub const HostBacking = struct {
         self.owned_slices.deinit(allocator);
         if (self.sf_dir) |*sd| sd.deinit();
         if (self.fitq_file) |*ff| ff.deinit();
+        if (self.fitq2_container) |*fc| fc.close();
         if (self.gguf_file) |*gf| gf.deinit();
     }
 };
@@ -65,6 +72,8 @@ pub const Weights = struct {
     layers: []types.LayerWeights,
     has_fq4: bool,
     has_fitq: bool,
+    has_fitq2: bool = false,
+    has_hi2v7: bool = false,
     has_ggml: bool,
     host_backing: HostBacking,
 
@@ -81,19 +90,39 @@ pub const Weights = struct {
         spec_path: []const u8,
         host_embed_opt: ?bool,
     ) !Weights {
-        if (std.mem.endsWith(u8, spec_path, ".fitq")) {
-            return try loadFromFitq(allocator, io, device, arena, spec_path, host_embed_opt);
-        }
-        if (std.mem.endsWith(u8, spec_path, ".gguf")) {
-            return try loadFromGguf(allocator, io, device, arena, spec_path, host_embed_opt);
-        }
-        return try loadFromSafetensorsDir(allocator, io, device, arena, spec_path, host_embed_opt);
+        return switch (detectSpecFormatInIo(io, spec_path)) {
+            .fitq_file => try loadFromFitq(allocator, io, device, arena, spec_path, host_embed_opt),
+            .fitq2_dir => try loadFromFitq2(allocator, io, device, arena, spec_path, host_embed_opt),
+            .gguf_file => try loadFromGguf(allocator, io, device, arena, spec_path, host_embed_opt),
+            .safetensors_dir => try loadFromSafetensorsDir(allocator, io, device, arena, spec_path, host_embed_opt),
+        };
     }
 };
+
+/// Extracts the checkpoint folder from either `<dir>` or `<dir>/fitq_manifest.json`.
+pub fn fitq2DirPath(path: []const u8) []const u8 {
+    if (std.mem.eql(u8, path, fitq2.manifest_filename)) return ".";
+    if (std.mem.endsWith(u8, path, "/" ++ fitq2.manifest_filename)) {
+        return std.fs.path.dirname(path) orelse ".";
+    }
+    return path;
+}
 
 pub fn detectSpecFormat(spec_path: []const u8) SpecFormat {
     if (std.mem.endsWith(u8, spec_path, ".fitq")) return .fitq_file;
     if (std.mem.endsWith(u8, spec_path, ".gguf")) return .gguf_file;
+    if (std.mem.eql(u8, spec_path, fitq2.manifest_filename) or
+        std.mem.endsWith(u8, spec_path, "/" ++ fitq2.manifest_filename))
+    {
+        return .fitq2_dir;
+    }
+    return .safetensors_dir;
+}
+
+pub fn detectSpecFormatInIo(io: std.Io, spec_path: []const u8) SpecFormat {
+    const base = detectSpecFormat(spec_path);
+    if (base != .safetensors_dir) return base;
+    if (fitq2.isDir(io, fitq2DirPath(spec_path)) catch false) return .fitq2_dir;
     return .safetensors_dir;
 }
 
@@ -210,7 +239,7 @@ pub fn parseConfigFromGguf(allocator: std.mem.Allocator, io: std.Io, gf: *const 
 }
 
 pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const u8) !SpecVramInfo {
-    const fmt = detectSpecFormat(spec_path);
+    const fmt = detectSpecFormatInIo(io, spec_path);
     switch (fmt) {
         .safetensors_dir => {
             var mc = try loadDirModelConfig(allocator, io, spec_path);
@@ -248,6 +277,23 @@ pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const
                 .weights_dev_embed_bytes = w_dev,
                 .embed_bytes_est = emb_bytes,
                 .host_embed_recommended = true,
+            };
+        },
+        .fitq2_dir => {
+            const dir_path = fitq2DirPath(spec_path);
+            const mc = try resolveFitq2ModelConfig(allocator, io, dir_path);
+            var hdr = try fitq2.readHeader(allocator, io, dir_path, null);
+            defer hdr.deinit();
+            const est = try estimateFitq2DirVram(allocator, &hdr.head, &mc);
+            const host_rec = est.embed_bytes > 1280 * 1024 * 1024;
+            return .{
+                .format = .fitq2_dir,
+                .mc = mc,
+                .weights_bytes_est = if (host_rec) est.host_embed_bytes else est.dev_embed_bytes,
+                .weights_host_embed_bytes = est.host_embed_bytes,
+                .weights_dev_embed_bytes = est.dev_embed_bytes,
+                .embed_bytes_est = est.embed_bytes,
+                .host_embed_recommended = host_rec,
             };
         },
         .gguf_file => {
@@ -363,6 +409,66 @@ fn convertStToF16Bytes(
     }
 }
 
+fn readOptionalDirTyped(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    sd: *SafetensorsDir,
+    name: []const u8,
+    want_dtype: st.DType,
+) !?[]T {
+    const res = (try sd.getTensor(name)) orelse return null;
+    if (res.meta.dtype != want_dtype) return error.UnexpectedDType;
+    const n: usize = @intCast(res.meta.numel());
+    if (res.bytes.len != n * @sizeOf(T)) return error.UnexpectedShape;
+    const out = try allocator.alloc(T, n);
+    @memcpy(std.mem.sliceAsBytes(out), res.bytes);
+    return out;
+}
+
+/// Loads `<prefix>.hi2v7blob` and optional sibling overlays from a multi-shard `SafetensorsDir`.
+/// Returns `null` when `<prefix>.hi2v7blob` is absent.
+fn loadHi2V7FromSafetensorsDir(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    sd: *SafetensorsDir,
+    prefix: []const u8,
+    exp_rows: u32,
+    exp_cols: u32,
+) !?hi2_v7_loader.Hi2V7Mat {
+    var nb: [320]u8 = undefined;
+    const blob_name = try std.fmt.bufPrint(&nb, "{s}.hi2v7blob", .{prefix});
+    const res = (try sd.getTensor(blob_name)) orelse return null;
+    if (res.meta.dtype != .u8 and res.meta.dtype != .i8) return error.UnexpectedDType;
+
+    const blob_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), res.bytes.len);
+    defer allocator.free(blob_buf);
+    @memcpy(blob_buf, res.bytes);
+
+    const sm_name = try std.fmt.bufPrint(&nb, "{s}.hi2v7_scale_mult", .{prefix});
+    const sm_buf = try readOptionalDirTyped(f32, allocator, sd, sm_name, .f32);
+    defer if (sm_buf) |b| allocator.free(b);
+
+    const ds_name = try std.fmt.bufPrint(&nb, "{s}.hi2v7_draft_scale", .{prefix});
+    const ds_buf = try readOptionalDirTyped(u16, allocator, sd, ds_name, .f16);
+    defer if (ds_buf) |b| allocator.free(b);
+
+    const dz_name = try std.fmt.bufPrint(&nb, "{s}.hi2v7_draft_zp", .{prefix});
+    const dz_buf = try readOptionalDirTyped(u16, allocator, sd, dz_name, .f16);
+    defer if (dz_buf) |b| allocator.free(b);
+
+    const ics_name = try std.fmt.bufPrint(&nb, "{s}.hi2v7_inv_col_scale", .{prefix});
+    const ics_buf = try readOptionalDirTyped(u16, allocator, sd, ics_name, .f16);
+    defer if (ics_buf) |b| allocator.free(b);
+
+    return try hi2_v7_loader.uploadHi2V7Blob(device, arena, blob_buf, .{
+        .qad_scale_mult = sm_buf,
+        .draft_scale = ds_buf,
+        .draft_zp = dz_buf,
+        .inv_col_scale = ics_buf,
+    }, exp_rows, exp_cols);
+}
+
 fn loadStMat(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -373,6 +479,9 @@ fn loadStMat(
     exp_cols: u32,
     group_size: u32,
 ) !types.Mat {
+    if (try loadHi2V7FromSafetensorsDir(allocator, device, arena, sd, prefix, exp_rows, exp_cols)) |v7| {
+        return .{ .hi2v7 = v7 };
+    }
     var nb: [256]u8 = undefined;
     const packed_name = try std.fmt.bufPrint(&nb, "{s}.weight_packed", .{prefix});
     if (try sd.getTensor(packed_name)) |pk| {
@@ -543,10 +652,12 @@ fn loadFromSafetensorsDir(
         break :blk_dense .{ .f16 = sl.va };
     };
 
-    const head_prefix: []const u8 = if ((try sd.getTensor("lm_head.weight_packed")) != null or
+    const head_prefix: []const u8 = if ((try sd.getTensor("lm_head.hi2v7blob")) != null or
+        (try sd.getTensor("lm_head.weight_packed")) != null or
         (try sd.getTensor("lm_head.weight")) != null)
         "lm_head"
-    else if ((try sd.getTensor("model.language_model.lm_head.weight_packed")) != null or
+    else if ((try sd.getTensor("model.language_model.lm_head.hi2v7blob")) != null or
+        (try sd.getTensor("model.language_model.lm_head.weight_packed")) != null or
         (try sd.getTensor("model.language_model.lm_head.weight")) != null)
         "model.language_model.lm_head"
     else
@@ -565,6 +676,7 @@ fn loadFromSafetensorsDir(
     errdefer allocator.free(layers);
 
     var has_fq4 = (lm_head == .fq4) or (embed == .fq4);
+    var has_hi2v7 = (lm_head == .hi2v7);
     for (0..mc.num_hidden_layers) |li| {
         var nb: [256]u8 = undefined;
         const in_res = (try sd.getTensor(try std.fmt.bufPrint(&nb, "{s}{d}.input_layernorm.weight", .{ layer_prefix, li }))) orelse return error.MissingNorm;
@@ -584,7 +696,10 @@ fn loadFromSafetensorsDir(
         const mlp_up = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.up_proj", .{ layer_prefix, li }), I, H, gs);
         const mlp_down = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.down_proj", .{ layer_prefix, li }), H, I, gs);
 
-        if (q_proj == .fq4 or mlp_gate == .fq4) has_fq4 = true;
+        for ([_]types.Mat{ q_proj, k_proj, v_proj, gate_proj, o_proj, mlp_gate, mlp_up, mlp_down }) |m| {
+            if (m == .fq4) has_fq4 = true;
+            if (m == .hi2v7) has_hi2v7 = true;
+        }
 
         const is_swa = mc.isSlidingLayer(@intCast(li));
         layers[li] = .{
@@ -627,6 +742,8 @@ fn loadFromSafetensorsDir(
         .layers = layers,
         .has_fq4 = has_fq4,
         .has_fitq = false,
+        .has_fitq2 = false,
+        .has_hi2v7 = has_hi2v7,
         .has_ggml = false,
         .host_backing = backing,
     };
@@ -988,6 +1105,504 @@ fn loadFromFitq(
         .layers = layers,
         .has_fq4 = false,
         .has_fitq = has_fitq,
+        .has_fitq2 = false,
+        .has_hi2v7 = false,
+        .has_ggml = false,
+        .host_backing = backing,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// FITQ 2.0 sharded directory loader (Muse-Glimmer-1.5-30B-FITQ2-K6, etc.)
+// ---------------------------------------------------------------------------
+
+pub fn resolveFitq2ModelConfig(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+) !model_config.ModelConfig {
+    var mc = (try model_config.loadFromDir(allocator, io, dir_path)) orelse return error.MissingConfigJson;
+    if (mc.arch != .muse_glimmer) return error.UnsupportedModelArchitecture;
+    mc.quant_format = .fitq;
+    mc.quant_version = 2;
+    return mc;
+}
+
+fn findFitq2RecordName(idx: fitq2.Index, candidates: []const ?[]const u8) ![]const u8 {
+    for (candidates) |cand_opt| {
+        const cand = cand_opt orelse continue;
+        if (idx.find(cand) != null) return cand;
+    }
+    return error.MissingFitqTensor;
+}
+
+fn decodeFitq2ExactToF32(allocator: std.mem.Allocator, dtype: fitq.ExactDType, data: []const u8, elems: usize) ![]f32 {
+    const bsz = dtype.byteSize();
+    if (data.len < elems * bsz) return error.ShapeMismatch;
+    const out = try allocator.alloc(f32, elems);
+    errdefer allocator.free(out);
+    for (0..elems) |i| {
+        const p = data[i * bsz ..];
+        out[i] = switch (dtype) {
+            .BOOL, .U8 => @floatFromInt(p[0]),
+            .I8 => @floatFromInt(@as(i8, @bitCast(p[0]))),
+            .F8_E4M3 => fitq.f8E4M3ToF32(p[0]),
+            .F8_E5M2 => fitq.f8E5M2ToF32(p[0]),
+            .U16 => @floatFromInt(std.mem.readInt(u16, p[0..2], .little)),
+            .I16 => @floatFromInt(std.mem.readInt(i16, p[0..2], .little)),
+            .F16 => fitq.f16ToF32(std.mem.readInt(u16, p[0..2], .little)),
+            .BF16 => fitq.bf16ToF32(std.mem.readInt(u16, p[0..2], .little)),
+            .U32 => @floatFromInt(std.mem.readInt(u32, p[0..4], .little)),
+            .I32 => @floatFromInt(std.mem.readInt(i32, p[0..4], .little)),
+            .F32 => @bitCast(std.mem.readInt(u32, p[0..4], .little)),
+            .U64 => @floatFromInt(std.mem.readInt(u64, p[0..8], .little)),
+            .I64 => @floatFromInt(std.mem.readInt(i64, p[0..8], .little)),
+            .F64 => @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, p[0..8], .little)))),
+        };
+    }
+    return out;
+}
+
+fn uploadFitq2NormF32(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    idx: fitq2.Index,
+    name: []const u8,
+    expected_len: usize,
+    add_unit_offset: bool,
+) !u64 {
+    const rec = try idx.lookup(name, null);
+    if (rec.kind != .exact) return error.UnsupportedFitqTensorKind;
+    const dtype = rec.dtype orelse return error.UnsupportedNormDtype;
+    const vals = try decodeFitq2ExactToF32(allocator, dtype, rec.parts.data, expected_len);
+    defer allocator.free(vals);
+    if (add_unit_offset) {
+        for (vals) |*v| v.* += 1.0;
+    }
+    const sl = try arena.allocUpload(device, std.mem.sliceAsBytes(vals), 64);
+    return sl.va;
+}
+
+fn uploadFitq2Mat(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    idx: fitq2.Index,
+    sign_in_cache: *std.StringHashMap(u64),
+    name: []const u8,
+    exp_rows: u32,
+    exp_cols: u32,
+) !types.Mat {
+    const rec = try idx.lookup(name, null);
+    if (rec.rank != 2 or rec.shape[0] != exp_rows or rec.shape[1] != exp_cols) {
+        return error.InvalidFitqShape;
+    }
+    switch (rec.kind) {
+        .@"packed", .plain8 => {
+            if (rec.rot_in > 16384 or rec.rot_out > 128) return error.UnsupportedFitqRotation;
+            const q_bytes = if (rec.kind == .@"packed") rec.parts.streams else rec.parts.u8;
+            if (rec.parts.s_row.len != @as(usize, exp_rows) * 4) return error.InvalidFitqShape;
+            const q_sl = try arena.allocUpload(device, q_bytes, 64);
+            const s_sl = try arena.allocUpload(device, rec.parts.s_row, 64);
+            var sign_in_va: u64 = 0;
+            if (rec.rot_in > 1) {
+                const sign_name = rec.sign_in orelse return error.MissingFitqSigns;
+                if (sign_in_cache.get(sign_name)) |cached| {
+                    sign_in_va = cached;
+                } else {
+                    const sg_rec = try idx.lookup(sign_name, null);
+                    if (sg_rec.kind != .signs) return error.InvalidFitqSigns;
+                    const sl = try arena.allocUpload(device, sg_rec.parts.bits, 64);
+                    sign_in_va = sl.va;
+                    try sign_in_cache.put(sign_name, sign_in_va);
+                }
+            }
+            var out_signs_va: u64 = 0;
+            if (rec.rot_out > 1) {
+                if (rec.parts.out_signs.len == 0) return error.MissingFitqOutSigns;
+                const sl = try arena.allocUpload(device, rec.parts.out_signs, 64);
+                out_signs_va = sl.va;
+            }
+            const desc = try rec.makeDesc(q_sl.va, s_sl.va, sign_in_va, out_signs_va);
+            const d_sl = try arena.allocUpload(device, std.mem.asBytes(&desc), 64);
+            return .{ .fitq = .{ .desc = desc, .desc_va = d_sl.va } };
+        },
+        .exact => {
+            const dtype = rec.dtype orelse return error.UnsupportedDtype;
+            const elems = @as(usize, exp_rows) * exp_cols;
+            const vals = try decodeFitq2ExactToF32(allocator, dtype, rec.parts.data, elems);
+            defer allocator.free(vals);
+            const f16_u16 = try allocator.alloc(u16, elems);
+            defer allocator.free(f16_u16);
+            for (vals, 0..) |v, i| f16_u16[i] = @bitCast(@as(f16, @floatCast(v)));
+            const sl = try arena.allocUpload(device, std.mem.sliceAsBytes(f16_u16), 64);
+            return .{ .f16 = .{ .va = sl.va, .rows = exp_rows, .cols = exp_cols } };
+        },
+        else => return error.UnsupportedFitqTensorKind,
+    }
+}
+
+fn estimateFitq2RecordVram(rec: *const fitq2.Record) u64 {
+    return switch (rec.kind) {
+        .@"packed" => blk: {
+            const c2 = rec.code2 orelse return 0;
+            const n: u64 = rec.shape[0];
+            const k: u64 = rec.shape[1];
+            const qbytes = (n / 16) * (k / 16) * @as(u64, c2.spec().W) * 4;
+            const sbytes = n * 4;
+            const osbytes: u64 = if (rec.rot_out > 1) ((n + 31) / 32) * 4 else 0;
+            break :blk qbytes + sbytes + osbytes + 512;
+        },
+        .plain8 => blk: {
+            const n: u64 = rec.shape[0];
+            const k: u64 = rec.shape[1];
+            const osbytes: u64 = if (rec.rot_out > 1) ((n + 31) / 32) * 4 else 0;
+            break :blk n * k + n * 4 + osbytes + 512;
+        },
+        .int8row => blk: {
+            const n: u64 = rec.shape[0];
+            const k: u64 = rec.shape[1];
+            break :blk n * k + n * 4 + 512;
+        },
+        .exact => blk: {
+            var elems: u64 = 1;
+            for (rec.shapeSlice()) |d| elems *= @intCast(d);
+            // Match uploaded runtime representation: 2D exact matrices (including F8_E4M3/F8_E5M2)
+            // expand to F16 in uploadFitq2Mat; 1D exact norm vectors expand to F32 in uploadFitq2NormF32.
+            const bsz: u64 = if (rec.rank == 2)
+                2
+            else if (rec.rank == 1)
+                4
+            else if (rec.dtype) |dt|
+                dt.byteSize()
+            else
+                0;
+            break :blk elems * bsz + 256;
+        },
+        .signs => ((@as(u64, rec.shape[0]) + 31) / 32) * 4 + 128,
+        else => 0,
+    };
+}
+
+fn estimateFitq2DirVram(
+    allocator: std.mem.Allocator,
+    head: *const fitq2.Head,
+    mc: *const model_config.ModelConfig,
+) !StDirEst {
+    const idx = head.index();
+    const names_node = head.meta.get("names");
+    const emb_hint = if (names_node) |nm| (if (nm.get("embedding")) |v| v.string() else null) else null;
+    const head_hint = if (names_node) |nm| (if (nm.get("head")) |v| v.string() else null) else null;
+    const emb_name = findFitq2RecordName(idx, &.{
+        emb_hint,
+        "model.language_model.embed_tokens.weight",
+        "model.embed_tokens.weight",
+        "embed_tokens.weight",
+    }) catch null;
+    const head_name = findFitq2RecordName(idx, &.{
+        head_hint,
+        "lm_head.weight",
+        "model.language_model.lm_head.weight",
+        emb_name,
+    }) catch null;
+
+    var seen_signs = std.StringHashMap(void).init(allocator);
+    defer seen_signs.deinit();
+
+    var non_emb_bytes: u64 = 0;
+    var emb_bytes: u64 = @as(u64, mc.vocab_size) * mc.hidden_size * 2;
+    for (head.records) |*rec| {
+        if (rec.kind == .signs) {
+            if (!seen_signs.contains(rec.name)) {
+                try seen_signs.put(rec.name, {});
+                non_emb_bytes += estimateFitq2RecordVram(rec);
+            }
+            continue;
+        }
+        const is_emb = (emb_name != null and std.mem.eql(u8, rec.name, emb_name.?));
+        const is_head = (head_name != null and std.mem.eql(u8, rec.name, head_name.?));
+        if (is_emb) {
+            emb_bytes = @as(u64, mc.vocab_size) * mc.hidden_size * 2;
+            if (!is_head) continue;
+        }
+        if (std.mem.eql(u8, rec.role, "vision") or std.mem.eql(u8, rec.role, "table") or
+            std.mem.eql(u8, rec.role, "mtp") or std.mem.eql(u8, rec.role, "drafter"))
+        {
+            continue;
+        }
+        non_emb_bytes += estimateFitq2RecordVram(rec);
+    }
+
+    const host_embed_bytes = non_emb_bytes + 64 * 1024 * 1024;
+    return .{
+        .host_embed_bytes = host_embed_bytes,
+        .dev_embed_bytes = host_embed_bytes + emb_bytes,
+        .embed_bytes = emb_bytes,
+        .has_fq4 = false,
+    };
+}
+
+fn loadFromFitq2(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    fitq2_path: []const u8,
+    host_embed_opt: ?bool,
+) !Weights {
+    const dir_path = fitq2DirPath(fitq2_path);
+    const mc = try resolveFitq2ModelConfig(allocator, io, dir_path);
+    var c = try fitq2.open(allocator, io, dir_path, .{
+        .check_config = true,
+        .verify_payload = true,
+    });
+    var transferred_fc = false;
+    errdefer if (!transferred_fc) c.close();
+    var keep_fc_in_backing = false;
+
+    const idx = c.index();
+    var backing = HostBacking{};
+    errdefer backing.deinit(allocator);
+
+    var sign_in_cache = std.StringHashMap(u64).init(allocator);
+    defer sign_in_cache.deinit();
+
+    const H = mc.hidden_size;
+    const I = mc.intermediate_size;
+    const Q_rows = mc.num_attention_heads * mc.head_dim;
+    const KV_rows = mc.num_key_value_heads * mc.head_dim;
+    const V = mc.vocab_size;
+
+    const names_node = c.head.meta.get("names");
+    const emb_hint = if (names_node) |nm| (if (nm.get("embedding")) |v| v.string() else null) else null;
+    const head_hint = if (names_node) |nm| (if (nm.get("head")) |v| v.string() else null) else null;
+    const layers_hint = if (names_node) |nm| (if (nm.get("layers")) |v| v.string() else null) else null;
+
+    const emb_name = try findFitq2RecordName(idx, &.{
+        emb_hint,
+        "model.language_model.embed_tokens.weight",
+        "model.embed_tokens.weight",
+        "embed_tokens.weight",
+    });
+    const emb_rec = try idx.lookup(emb_name, null);
+    if (emb_rec.rank != 2 or emb_rec.shape[0] != V or emb_rec.shape[1] != H) return error.InvalidFitqShape;
+    const emb_bytes_est: u64 = @as(u64, V) * H * 2;
+    const use_host_embed = host_embed_opt orelse (emb_bytes_est > 1280 * 1024 * 1024);
+
+    const embed: types.EmbedStorage = switch (emb_rec.kind) {
+        .exact => blk_ex: {
+            const dtype = emb_rec.dtype orelse return error.UnsupportedEmbedDtype;
+            const raw = emb_rec.parts.data;
+            if (use_host_embed and (dtype == .BF16 or dtype == .F16)) {
+                keep_fc_in_backing = true;
+                const words: []const u16 = @as([*]const u16, @ptrCast(@alignCast(raw.ptr)))[0 .. raw.len / 2];
+                break :blk_ex if (dtype == .BF16)
+                    .{ .host_bf16 = .{ .data = words, .vocab = V, .hidden = H } }
+                else
+                    .{ .host_f16 = .{ .data = words, .vocab = V, .hidden = H } };
+            }
+            const vals = try decodeFitq2ExactToF32(allocator, dtype, raw, @as(usize, V) * H);
+            defer allocator.free(vals);
+            if (use_host_embed) {
+                const raw_owned = try allocator.alignedAlloc(u8, .fromByteUnits(64), vals.len * 2);
+                const out_words: [*]u16 = @ptrCast(@alignCast(raw_owned.ptr));
+                for (vals, 0..) |v, i| out_words[i] = @bitCast(@as(f16, @floatCast(v)));
+                try backing.owned_slices.append(allocator, raw_owned);
+                break :blk_ex .{ .host_f16 = .{ .data = out_words[0..vals.len], .vocab = V, .hidden = H } };
+            }
+            const f16_u16 = try allocator.alloc(u16, vals.len);
+            defer allocator.free(f16_u16);
+            for (vals, 0..) |v, i| f16_u16[i] = @bitCast(@as(f16, @floatCast(v)));
+            const sl = try arena.allocUpload(device, std.mem.sliceAsBytes(f16_u16), 64);
+            break :blk_ex .{ .f16 = sl.va };
+        },
+        .int8row => blk_i8: {
+            const q_bytes = emb_rec.parts.u8;
+            const sc_bytes = emb_rec.parts.scale;
+            const scale_is_f32 = if (sc_bytes.len == @as(usize, V) * 4)
+                true
+            else if (sc_bytes.len == @as(usize, V) * 2)
+                false
+            else
+                return error.InvalidFitqShape;
+            const sc_f32 = try allocator.alignedAlloc(u8, .fromByteUnits(64), @as(usize, V) * 4);
+            const sc_dst: [*]f32 = @ptrCast(@alignCast(sc_f32.ptr));
+            for (0..V) |r| {
+                sc_dst[r] = if (scale_is_f32)
+                    @bitCast(std.mem.readInt(u32, sc_bytes[r * 4 ..][0..4], .little))
+                else
+                    fitq.f16ToF32(std.mem.readInt(u16, sc_bytes[r * 2 ..][0..2], .little));
+            }
+            if (use_host_embed) {
+                try backing.owned_slices.append(allocator, sc_f32);
+                const q_owned = try allocator.alignedAlloc(u8, .fromByteUnits(64), q_bytes.len);
+                const q_i8_dst: [*]i8 = @ptrCast(q_owned.ptr);
+                // FITQ 2.0 int8row stores biased u8 (q = u - 128); convert to signed i8 for host_int8row.
+                for (q_bytes, 0..) |uv, i| q_i8_dst[i] = @intCast(@as(i32, uv) - 128);
+                try backing.owned_slices.append(allocator, q_owned);
+                break :blk_i8 .{ .host_int8row = .{ .q = q_i8_dst[0..q_bytes.len], .scales = sc_dst[0..V], .vocab = V, .hidden = H } };
+            }
+            defer allocator.free(sc_f32);
+            const f16_u16 = try allocator.alloc(u16, @as(usize, V) * H);
+            defer allocator.free(f16_u16);
+            for (0..V) |r| {
+                const s = sc_dst[r];
+                const row_off = r * H;
+                for (0..H) |col| {
+                    const q_i: i32 = @as(i32, q_bytes[row_off + col]) - 128;
+                    f16_u16[row_off + col] = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(q_i)) * s)));
+                }
+            }
+            const sl = try arena.allocUpload(device, std.mem.sliceAsBytes(f16_u16), 64);
+            break :blk_i8 .{ .f16 = sl.va };
+        },
+        .@"packed", .plain8 => blk_dec: {
+            const sign_bits: []const u8 = if (emb_rec.rot_in > 1) blk_sg: {
+                const sname = emb_rec.sign_in orelse return error.MissingFitqSigns;
+                const srec = try idx.lookup(sname, null);
+                if (srec.kind != .signs) return error.InvalidFitqSigns;
+                break :blk_sg srec.parts.bits;
+            } else &.{};
+            const elems = @as(usize, V) * H;
+            const vals = try allocator.alloc(f32, elems);
+            defer allocator.free(vals);
+            const scratch_f64 = try allocator.alloc(f64, elems);
+            defer allocator.free(scratch_f64);
+            const streams_or_u8 = if (emb_rec.kind == .@"packed") emb_rec.parts.streams else emb_rec.parts.u8;
+            fitq2.decodeMatrixOriginal(
+                if (emb_rec.kind == .@"packed") emb_rec.code2 else null,
+                streams_or_u8,
+                emb_rec.parts.s_row,
+                sign_bits,
+                emb_rec.parts.out_signs,
+                V,
+                H,
+                emb_rec.rot_in,
+                emb_rec.rot_out,
+                emb_rec.unit32(),
+                vals,
+                scratch_f64,
+            );
+            if (use_host_embed) {
+                const raw_owned = try allocator.alignedAlloc(u8, .fromByteUnits(64), vals.len * 2);
+                const out_words: [*]u16 = @ptrCast(@alignCast(raw_owned.ptr));
+                for (vals, 0..) |v, i| out_words[i] = @bitCast(@as(f16, @floatCast(v)));
+                try backing.owned_slices.append(allocator, raw_owned);
+                break :blk_dec .{ .host_f16 = .{ .data = out_words[0..vals.len], .vocab = V, .hidden = H } };
+            }
+            const f16_u16 = try allocator.alloc(u16, vals.len);
+            defer allocator.free(f16_u16);
+            for (vals, 0..) |v, i| f16_u16[i] = @bitCast(@as(f16, @floatCast(v)));
+            const sl = try arena.allocUpload(device, std.mem.sliceAsBytes(f16_u16), 64);
+            break :blk_dec .{ .f16 = sl.va };
+        },
+        else => return error.UnsupportedFitqEmbedKind,
+    };
+
+    const head_name = try findFitq2RecordName(idx, &.{
+        head_hint,
+        "lm_head.weight",
+        "model.language_model.lm_head.weight",
+        emb_name,
+    });
+    const lm_head = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, head_name, V, H);
+
+    const fn_name = try findFitq2RecordName(idx, &.{
+        "model.language_model.norm.weight",
+        "model.norm.weight",
+        "norm.weight",
+    });
+    const final_norm_va = try uploadFitq2NormF32(allocator, device, arena, idx, fn_name, H, false);
+
+    var probe_buf: [128]u8 = undefined;
+    const layer_prefix: []const u8 = if (layers_hint != null and idx.find(try std.fmt.bufPrint(&probe_buf, "{s}0.input_layernorm.weight", .{layers_hint.?})) != null)
+        layers_hint.?
+    else if (idx.find("model.language_model.layers.0.input_layernorm.weight") != null)
+        "model.language_model.layers."
+    else
+        "model.layers.";
+
+    const layers = try allocator.alloc(types.LayerWeights, mc.num_hidden_layers);
+    errdefer allocator.free(layers);
+
+    var has_fitq2 = lm_head.isFitq2();
+    for (0..mc.num_hidden_layers) |li| {
+        var nb: [256]u8 = undefined;
+        const in_norm = try uploadFitq2NormF32(allocator, device, arena, idx, try std.fmt.bufPrint(&nb, "{s}{d}.input_layernorm.weight", .{ layer_prefix, li }), H, true);
+        const pa_norm = try uploadFitq2NormF32(allocator, device, arena, idx, try std.fmt.bufPrint(&nb, "{s}{d}.post_attention_layernorm.weight", .{ layer_prefix, li }), H, true);
+        const pre_ffn_norm = try uploadFitq2NormF32(allocator, device, arena, idx, try std.fmt.bufPrint(&nb, "{s}{d}.pre_feedforward_layernorm.weight", .{ layer_prefix, li }), H, true);
+        const post_ffn_norm = try uploadFitq2NormF32(allocator, device, arena, idx, try std.fmt.bufPrint(&nb, "{s}{d}.post_feedforward_layernorm.weight", .{ layer_prefix, li }), H, true);
+
+        var qn_buf: [256]u8 = undefined;
+        var kn_buf: [256]u8 = undefined;
+        const qn_name = try std.fmt.bufPrint(&qn_buf, "{s}{d}.self_attn.q_norm.weight", .{ layer_prefix, li });
+        const kn_name = try std.fmt.bufPrint(&kn_buf, "{s}{d}.self_attn.k_norm.weight", .{ layer_prefix, li });
+        const qn_va: u64 = if (idx.find(qn_name) != null)
+            try uploadFitq2NormF32(allocator, device, arena, idx, qn_name, mc.head_dim, true)
+        else
+            0;
+        const kn_va: u64 = if (idx.find(kn_name) != null)
+            try uploadFitq2NormF32(allocator, device, arena, idx, kn_name, mc.head_dim, true)
+        else
+            0;
+
+        const q_proj = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.q_proj.weight", .{ layer_prefix, li }), Q_rows, H);
+        const k_proj = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.k_proj.weight", .{ layer_prefix, li }), KV_rows, H);
+        const v_proj = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.v_proj.weight", .{ layer_prefix, li }), KV_rows, H);
+        const gate_proj = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.gate_proj.weight", .{ layer_prefix, li }), Q_rows, H);
+        const o_proj = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.o_proj.weight", .{ layer_prefix, li }), H, Q_rows);
+        const mlp_gate = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.gate_proj.weight", .{ layer_prefix, li }), I, H);
+        const mlp_up = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.up_proj.weight", .{ layer_prefix, li }), I, H);
+        const mlp_down = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.down_proj.weight", .{ layer_prefix, li }), H, I);
+
+        for ([_]types.Mat{ q_proj, k_proj, v_proj, gate_proj, o_proj, mlp_gate, mlp_up, mlp_down }) |m| {
+            if (m.isFitq2()) has_fitq2 = true;
+        }
+
+        const is_swa = mc.isSlidingLayer(@intCast(li));
+        layers[li] = .{
+            .input_norm_va = in_norm,
+            .post_attn_norm_va = pa_norm,
+            .pre_ffn_norm_va = pre_ffn_norm,
+            .post_ffn_norm_va = post_ffn_norm,
+            .q_norm_va = qn_va,
+            .k_norm_va = kn_va,
+            .q_proj = q_proj,
+            .k_proj = k_proj,
+            .v_proj = v_proj,
+            .gate_proj = gate_proj,
+            .o_proj = o_proj,
+            .mlp_gate = mlp_gate,
+            .mlp_up = mlp_up,
+            .mlp_down = mlp_down,
+            .is_sliding = is_swa,
+            .window_size = if (is_swa) mc.sliding_window_size else 0,
+            .kv_ring_slots = if (is_swa) types.slidingRingSlots(mc.sliding_window_size) else 0,
+            .rope_theta = mc.glimmerLayerRopeTheta(@intCast(li)),
+        };
+    }
+
+    if (keep_fc_in_backing) {
+        backing.fitq2_container = c;
+        transferred_fc = true;
+    } else {
+        c.close();
+        transferred_fc = true;
+    }
+
+    return .{
+        .allocator = allocator,
+        .format = .fitq2_dir,
+        .mc = mc,
+        .embed = embed,
+        .lm_head = lm_head,
+        .final_norm_va = final_norm_va,
+        .layers = layers,
+        .has_fq4 = false,
+        .has_fitq = false,
+        .has_fitq2 = has_fitq2,
+        .has_hi2v7 = false,
         .has_ggml = false,
         .host_backing = backing,
     };
@@ -1313,6 +1928,7 @@ const StDirEst = struct {
     dev_embed_bytes: u64,
     embed_bytes: u64,
     has_fq4: bool,
+    has_hi2v7: bool = false,
 };
 
 fn stHasPrefixKey(sd: *const SafetensorsDir, key: []const u8) bool {
@@ -1320,14 +1936,47 @@ fn stHasPrefixKey(sd: *const SafetensorsDir, key: []const u8) bool {
 }
 
 fn estimateSafetensorsMatBytes(
-    sd: *const SafetensorsDir,
+    sd: *SafetensorsDir,
     prefix: []const u8,
     rows: u64,
     cols: u64,
     gs: u64,
     has_fq4: *bool,
+    has_hi2v7: *bool,
 ) !u64 {
-    var buf: [256]u8 = undefined;
+    var buf: [320]u8 = undefined;
+    const v7_key = try std.fmt.bufPrint(&buf, "{s}.hi2v7blob", .{prefix});
+    if (stHasPrefixKey(sd, v7_key)) {
+        has_hi2v7.* = true;
+        var extra_bytes: u64 = 0;
+        const sm_key = try std.fmt.bufPrint(&buf, "{s}.hi2v7_scale_mult", .{prefix});
+        if (stHasPrefixKey(sd, sm_key)) extra_bytes += rows * 4 + 256;
+        const ics_key = try std.fmt.bufPrint(&buf, "{s}.hi2v7_inv_col_scale", .{prefix});
+        if (stHasPrefixKey(sd, ics_key)) extra_bytes += cols * 2 + 256;
+        const ds_key = try std.fmt.bufPrint(&buf, "{s}.hi2v7_draft_scale", .{prefix});
+        var has_draft_overlay = stHasPrefixKey(sd, ds_key);
+        if (!has_draft_overlay) {
+            const dz_key = try std.fmt.bufPrint(&buf, "{s}.hi2v7_draft_zp", .{prefix});
+            has_draft_overlay = stHasPrefixKey(sd, dz_key);
+        }
+        const draft_groups = std.math.divCeil(u64, cols, hi2_v7.DRAFT_U2_GROUP_SIZE) catch 0;
+        const draft_pair_bytes = 2 * rows * draft_groups * 2 + 512;
+        const v7_lookup = try std.fmt.bufPrint(&buf, "{s}.hi2v7blob", .{prefix});
+        if (sd.getTensor(v7_lookup) catch null) |res| {
+            if (!has_draft_overlay and res.bytes.len >= @sizeOf(hi2_v7.Hi2V7BlobHeader)) {
+                var hdr: hi2_v7.Hi2V7BlobHeader = undefined;
+                @memcpy(std.mem.asBytes(&hdr), res.bytes[0..@sizeOf(hi2_v7.Hi2V7BlobHeader)]);
+                if (hi2_v7.validateBlobHeader(&hdr)) |_| {
+                    has_draft_overlay = (hdr.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID);
+                } else |_| {}
+            }
+            if (has_draft_overlay) extra_bytes += draft_pair_bytes;
+            // Blob + desc (128B) + row_scale/post_unrot_scale headroom + overlays + alignment.
+            return res.bytes.len + rows * 4 + extra_bytes + 4096;
+        }
+        if (has_draft_overlay) extra_bytes += draft_pair_bytes;
+        return (rows * cols * 9) / 16 + rows * 8 + extra_bytes + 4096;
+    }
     const pk_key = try std.fmt.bufPrint(&buf, "{s}.weight_packed", .{prefix});
     if (stHasPrefixKey(sd, pk_key)) {
         has_fq4.* = true;
@@ -1336,7 +1985,7 @@ fn estimateSafetensorsMatBytes(
     return rows * cols * 2 + 64;
 }
 
-fn estimateSafetensorsDirVram(sd: *const SafetensorsDir, mc: *const model_config.ModelConfig) !StDirEst {
+fn estimateSafetensorsDirVram(sd: *SafetensorsDir, mc: *const model_config.ModelConfig) !StDirEst {
     const H: u64 = mc.hidden_size;
     const I: u64 = mc.intermediate_size;
     const L: u64 = mc.num_hidden_layers;
@@ -1354,18 +2003,21 @@ fn estimateSafetensorsDirVram(sd: *const SafetensorsDir, mc: *const model_config
         "model.language_model.embed_tokens"
     else
         "model.embed_tokens";
-    const head_prefix: []const u8 = if (stHasPrefixKey(sd, "lm_head.weight_packed") or
+    const head_prefix: []const u8 = if (stHasPrefixKey(sd, "lm_head.hi2v7blob") or
+        stHasPrefixKey(sd, "lm_head.weight_packed") or
         stHasPrefixKey(sd, "lm_head.weight"))
         "lm_head"
-    else if (stHasPrefixKey(sd, "model.language_model.lm_head.weight_packed") or
+    else if (stHasPrefixKey(sd, "model.language_model.lm_head.hi2v7blob") or
+        stHasPrefixKey(sd, "model.language_model.lm_head.weight_packed") or
         stHasPrefixKey(sd, "model.language_model.lm_head.weight"))
         "model.language_model.lm_head"
     else
         emb_prefix;
 
     var has_fq4 = false;
-    const embed_bytes = try estimateSafetensorsMatBytes(sd, emb_prefix, V, H, gs, &has_fq4);
-    const head_bytes = try estimateSafetensorsMatBytes(sd, head_prefix, V, H, gs, &has_fq4);
+    var has_hi2v7 = false;
+    const embed_bytes = try estimateSafetensorsMatBytes(sd, emb_prefix, V, H, gs, &has_fq4, &has_hi2v7);
+    const head_bytes = try estimateSafetensorsMatBytes(sd, head_prefix, V, H, gs, &has_fq4, &has_hi2v7);
 
     const ProjSpec = struct { suffix: []const u8, rows: u64, cols: u64 };
     const projs = [_]ProjSpec{
@@ -1384,7 +2036,7 @@ fn estimateSafetensorsDirVram(sd: *const SafetensorsDir, mc: *const model_config
     for (0..L) |li| {
         for (projs) |pr| {
             const pfx = try std.fmt.bufPrint(&pbuf, "{s}{d}.{s}", .{ layer_prefix, li, pr.suffix });
-            linear_bytes += try estimateSafetensorsMatBytes(sd, pfx, pr.rows, pr.cols, gs, &has_fq4);
+            linear_bytes += try estimateSafetensorsMatBytes(sd, pfx, pr.rows, pr.cols, gs, &has_fq4, &has_hi2v7);
         }
     }
 
@@ -1395,6 +2047,7 @@ fn estimateSafetensorsDirVram(sd: *const SafetensorsDir, mc: *const model_config
         .dev_embed_bytes = host_embed_bytes + embed_bytes,
         .embed_bytes = embed_bytes,
         .has_fq4 = has_fq4,
+        .has_hi2v7 = has_hi2v7,
     };
 }
 
@@ -1438,4 +2091,606 @@ test "readVramInfo prices mixed FQ4 and dense safetensors modules accurately" {
     // Dense lm_head [64, 256] and dense k_proj [256, 256] must exceed all-fq4 estimate.
     const all_fq4 = types.estimateWeightsVramBytes(&vram.mc, false);
     try std.testing.expect(vram.weights_dev_embed_bytes > all_fq4);
+}
+
+const GlimmerTestHal = struct {
+    allocs: std.ArrayList([]align(4096) u8) = .empty,
+    allocator: std.mem.Allocator,
+
+    fn deinit(self: *GlimmerTestHal) void {
+        for (self.allocs.items) |buf| self.allocator.free(buf);
+        self.allocs.deinit(self.allocator);
+    }
+    fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+        unreachable;
+    }
+    fn deinitFn(_: *anyopaque) void {}
+    fn allocMem(ctx_p: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+        const self: *GlimmerTestHal = @ptrCast(@alignCast(ctx_p));
+        const buf = self.allocator.alignedAlloc(u8, .fromByteUnits(4096), @max(bytes, 4096)) catch return error.OutOfMemory;
+        @memset(buf, 0);
+        self.allocs.append(self.allocator, buf) catch return error.OutOfMemory;
+        return .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .handle = self.allocs.items.len, .host_ptr = buf.ptr, .kind = kind, .dev_idx = dev };
+    }
+    fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+        return error.Unsupported;
+    }
+    fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+    fn enablePeer(_: *anyopaque, _: u32, _: u32, buf: hal.GpuBuf) hal.Error!u64 {
+        return buf.va;
+    }
+    fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+        return error.Unsupported;
+    }
+    fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+        return error.Unsupported;
+    }
+    fn createQueue(_: *anyopaque, dev: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+        return .{ .dev_idx = dev, .idx = 1 };
+    }
+    fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+    fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+    fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+    fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+    fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+    fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+    fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+        return true;
+    }
+    fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+    fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+    fn copyH2D(_: *anyopaque, buf: hal.GpuBuf, off: usize, src: []const u8) hal.Error!void {
+        const dst: [*]u8 = @ptrFromInt(buf.va);
+        @memcpy(dst[off .. off + src.len], src);
+    }
+    fn copyD2H(_: *anyopaque, dst: []u8, buf: hal.GpuBuf, off: usize) hal.Error!void {
+        const src: [*]const u8 = @ptrFromInt(buf.va);
+        @memcpy(dst, src[off .. off + dst.len]);
+    }
+    fn allocSignal(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+        return .{ .handle_va = 0, .host_ptr = null };
+    }
+    fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+    fn simdCount(_: *anyopaque, _: u32) u32 {
+        return 1;
+    }
+    fn gfxTarget(_: *anyopaque, _: u32) u32 {
+        return 100300;
+    }
+    fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {
+        return error.Unsupported;
+    }
+    fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {
+        return error.Unsupported;
+    }
+    fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {
+        return error.Unsupported;
+    }
+    const vtable: hal.DeviceHAL.VTable = .{
+        .initDevices = initDevices,
+        .deinit = deinitFn,
+        .allocMem = allocMem,
+        .importDmabuf = importDmabuf,
+        .freeMem = freeMem,
+        .enablePeerAccess = enablePeer,
+        .loadHsaco = loadHsaco,
+        .getKernel = getKernel,
+        .createQueue = createQueue,
+        .destroyQueue = destroyQueue,
+        .submitKernel = submitKernel,
+        .submitKernelEx = submitKernelEx,
+        .flushQueue = flushQueue,
+        .submitBarrier = submitBarrier,
+        .waitSignal = waitSignal,
+        .pollSignal = pollSignal,
+        .submitCopyAsync = submitCopyAsync,
+        .submitCopyBatchAsync = submitCopyBatchAsync,
+        .copyH2D = copyH2D,
+        .copyD2H = copyD2H,
+        .allocSignal = allocSignal,
+        .freeSignal = freeSignal,
+        .simdCount = simdCount,
+        .gfxTarget = gfxTarget,
+        .beginGraphCapture = beginGraphCapture,
+        .endGraphCapture = endGraphCapture,
+        .replayGraph = replayGraph,
+    };
+    fn device(self: *GlimmerTestHal) hal.DeviceHAL {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+};
+
+const TestStEntry = struct {
+    name: []const u8,
+    dtype: []const u8,
+    shape: []const usize,
+    data: []const u8,
+};
+
+fn writeTestSafetensors(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    entries: []const TestStEntry,
+) !usize {
+    var hdr: std.Io.Writer.Allocating = .init(allocator);
+    defer hdr.deinit();
+    const w = &hdr.writer;
+    try w.writeByte('{');
+    var off: usize = 0;
+    for (entries, 0..) |e, i| {
+        if (i != 0) try w.writeByte(',');
+        try w.print("\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ e.name, e.dtype });
+        for (e.shape, 0..) |d, di| {
+            if (di != 0) try w.writeByte(',');
+            try w.print("{d}", .{d});
+        }
+        try w.print("],\"data_offsets\":[{d},{d}]}}", .{ off, off + e.data.len });
+        off += e.data.len;
+    }
+    try w.writeByte('}');
+    const hdr_bytes = hdr.written();
+    const data_offset = 8 + hdr_bytes.len;
+    const total = data_offset + off;
+    const file_buf = try allocator.alloc(u8, total);
+    defer allocator.free(file_buf);
+    std.mem.writeInt(u64, file_buf[0..8], hdr_bytes.len, .little);
+    @memcpy(file_buf[8..data_offset], hdr_bytes);
+    var cur: usize = data_offset;
+    for (entries) |e| {
+        @memcpy(file_buf[cur .. cur + e.data.len], e.data);
+        cur += e.data.len;
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = file_buf });
+    return data_offset;
+}
+
+test "estimateFitq2RecordVram prices exact tensors by uploaded runtime dtype" {
+    const f8e4m3_mat: fitq2.Record = .{
+        .name = "m_fp8",
+        .kind = .exact,
+        .layer = 0,
+        .role = "mlp",
+        .rank = 2,
+        .shape = .{ 128, 256, 1, 1, 1, 1, 1, 1 },
+        .dtype = .F8_E4M3,
+    };
+    const f8e5m2_mat: fitq2.Record = .{
+        .name = "m_fp8e5",
+        .kind = .exact,
+        .layer = 0,
+        .role = "mlp",
+        .rank = 2,
+        .shape = .{ 64, 128, 1, 1, 1, 1, 1, 1 },
+        .dtype = .F8_E5M2,
+    };
+    const f32_mat: fitq2.Record = .{
+        .name = "m_f32",
+        .kind = .exact,
+        .layer = 0,
+        .role = "attn",
+        .rank = 2,
+        .shape = .{ 64, 128, 1, 1, 1, 1, 1, 1 },
+        .dtype = .F32,
+    };
+    const f16_norm: fitq2.Record = .{
+        .name = "n_f16",
+        .kind = .exact,
+        .layer = 0,
+        .role = "norms",
+        .rank = 1,
+        .shape = .{ 256, 1, 1, 1, 1, 1, 1, 1 },
+        .dtype = .F16,
+    };
+    try std.testing.expectEqual(@as(u64, 128 * 256 * 2 + 256), estimateFitq2RecordVram(&f8e4m3_mat));
+    try std.testing.expectEqual(@as(u64, 64 * 128 * 2 + 256), estimateFitq2RecordVram(&f8e5m2_mat));
+    try std.testing.expectEqual(@as(u64, 64 * 128 * 2 + 256), estimateFitq2RecordVram(&f32_mat));
+    try std.testing.expectEqual(@as(u64, 256 * 4 + 256), estimateFitq2RecordVram(&f16_norm));
+}
+
+test "estimateSafetensorsMatBytes includes HI2BLOB7 draft_scale and draft_zp overlays" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const rows: u32 = 128;
+    const cols: u32 = 512;
+    const code_spec = try hi2_v7.codeSpecV7(hi2_v7.V7_DRAFT_U2_CODE_ID);
+    const n_words_total: usize = (rows / hi2_v7.TILE_H_V7) * (cols / hi2_v7.TILE_W_V7) * @as(usize, code_spec.n_words);
+    const codes = try alloc.alloc(u32, n_words_total);
+    defer alloc.free(codes);
+    @memset(codes, 0);
+    const row_sc = try alloc.alloc(f32, rows);
+    defer alloc.free(row_sc);
+    @memset(row_sc, 0.25);
+    const blob = try hi2_v7_loader.buildBlobBytes(alloc, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = hi2_v7.V7_DRAFT_U2_CODE_ID,
+        .codes = codes,
+        .row_scale = row_sc,
+        .rot_in = 128,
+        .rot_out = 1,
+    });
+    defer alloc.free(blob);
+
+    const n_grp = cols / hi2_v7.DRAFT_U2_GROUP_SIZE;
+    const draft_ov = try alloc.alloc(u16, @as(usize, rows) * n_grp);
+    defer alloc.free(draft_ov);
+    @memset(draft_ov, @bitCast(@as(f16, 1.0)));
+
+    const st_path = try std.fs.path.join(alloc, &.{ dir_path, "model.safetensors" });
+    defer alloc.free(st_path);
+    const entries = [_]TestStEntry{
+        .{ .name = "p.hi2v7blob", .dtype = "U8", .shape = &.{blob.len}, .data = blob },
+        .{ .name = "p.hi2v7_draft_scale", .dtype = "F16", .shape = &.{ rows, n_grp }, .data = std.mem.sliceAsBytes(draft_ov) },
+        .{ .name = "p.hi2v7_draft_zp", .dtype = "F16", .shape = &.{ rows, n_grp }, .data = std.mem.sliceAsBytes(draft_ov) },
+    };
+    _ = try writeTestSafetensors(alloc, io, st_path, &entries);
+
+    var sd = try SafetensorsDir.open(alloc, dir_path);
+    defer sd.deinit();
+    var has_fq4 = false;
+    var has_hi2v7 = false;
+    const est = try estimateSafetensorsMatBytes(&sd, "p", rows, cols, 64, &has_fq4, &has_hi2v7);
+    const want_draft_bytes: u64 = 2 * @as(u64, rows) * n_grp * 2;
+    try std.testing.expect(has_hi2v7);
+    try std.testing.expect(est >= blob.len + @as(u64, rows) * 4 + want_draft_bytes + 4096);
+
+    // Also verify draft_u2 blob header alone accounts for draft_scale + draft_zp even if sibling keys are absent.
+    var tmp_no_ov = std.testing.tmpDir(.{});
+    defer tmp_no_ov.cleanup();
+    const dir_no_ov = try tmp_no_ov.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_no_ov);
+    const st_no_ov = try std.fs.path.join(alloc, &.{ dir_no_ov, "model.safetensors" });
+    defer alloc.free(st_no_ov);
+    const entries_no_ov = [_]TestStEntry{
+        .{ .name = "p.hi2v7blob", .dtype = "U8", .shape = &.{blob.len}, .data = blob },
+    };
+    _ = try writeTestSafetensors(alloc, io, st_no_ov, &entries_no_ov);
+    var sd_no_ov = try SafetensorsDir.open(alloc, dir_no_ov);
+    defer sd_no_ov.deinit();
+    has_hi2v7 = false;
+    const est_no_ov = try estimateSafetensorsMatBytes(&sd_no_ov, "p", rows, cols, 64, &has_fq4, &has_hi2v7);
+    try std.testing.expect(has_hi2v7);
+    try std.testing.expect(est_no_ov >= blob.len + @as(u64, rows) * 4 + want_draft_bytes + 4096);
+}
+
+test "glimmer format detection, HI2BLOB7 SafetensorsDir load, and FITQ2 directory load" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expectEqual(SpecFormat.fitq2_dir, detectSpecFormat("fitq_manifest.json"));
+    try std.testing.expectEqual(SpecFormat.fitq2_dir, detectSpecFormat("/models/Muse-Glimmer-1.5-30B-FITQ2-K6/fitq_manifest.json"));
+    try std.testing.expectEqual(SpecFormat.fitq_file, detectSpecFormat("/models/m.fitq"));
+    try std.testing.expectEqual(SpecFormat.gguf_file, detectSpecFormat("/models/m.gguf"));
+    try std.testing.expectEqual(SpecFormat.safetensors_dir, detectSpecFormat("/models/glimmer-hf"));
+    try std.testing.expectEqualStrings(".", fitq2DirPath("fitq_manifest.json"));
+    try std.testing.expectEqualStrings("/models/g", fitq2DirPath("/models/g/fitq_manifest.json"));
+
+    const cfg_json =
+        \\{"model_type":"muse_glimmer","architectures":["MuseGlimmerForConditionalGeneration"],"hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":128,"sliding_window":2048}
+    ;
+
+    // 1) Synthetic HI2BLOB7 SafetensorsDir: q_proj has .hi2v7blob + .hi2v7_inv_col_scale.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+        defer alloc.free(dir_path);
+
+        const code_spec = try hi2_v7.codeSpecV7(hi2_v7.V7_W4NL_PERM_CODE_ID);
+        const n_words_total: usize = (128 / hi2_v7.TILE_H_V7) * (128 / hi2_v7.TILE_W_V7) * @as(usize, code_spec.n_words);
+        const codes = try alloc.alloc(u32, n_words_total);
+        defer alloc.free(codes);
+        @memset(codes, 0x01020304);
+        const row_sc = try alloc.alloc(f32, 128);
+        defer alloc.free(row_sc);
+        @memset(row_sc, 0.25);
+        const v7_blob = try hi2_v7_loader.buildBlobBytes(alloc, .{
+            .rows = 128,
+            .cols = 128,
+            .uniform_cid = hi2_v7.V7_W4NL_PERM_CODE_ID,
+            .codes = codes,
+            .row_scale = row_sc,
+            .rot_in = 128,
+            .rot_out = 1,
+        });
+        defer alloc.free(v7_blob);
+
+        const ics_u16 = try alloc.alloc(u16, 128);
+        defer alloc.free(ics_u16);
+        @memset(ics_u16, @bitCast(@as(f16, 1.0)));
+        const dense_mat = try alloc.alloc(u16, 128 * 128);
+        defer alloc.free(dense_mat);
+        @memset(dense_mat, @bitCast(@as(f16, 0.125)));
+        const norm_vec = try alloc.alloc(f32, 128);
+        defer alloc.free(norm_vec);
+        @memset(norm_vec, 0.0);
+
+        const entries = [_]TestStEntry{
+            .{ .name = "model.language_model.embed_tokens.weight", .dtype = "F16", .shape = &.{ 128, 128 }, .data = std.mem.sliceAsBytes(dense_mat) },
+            .{ .name = "lm_head.weight", .dtype = "F16", .shape = &.{ 128, 128 }, .data = std.mem.sliceAsBytes(dense_mat) },
+            .{ .name = "model.language_model.norm.weight", .dtype = "F32", .shape = &.{128}, .data = std.mem.sliceAsBytes(norm_vec) },
+            .{ .name = "model.language_model.layers.0.input_layernorm.weight", .dtype = "F32", .shape = &.{128}, .data = std.mem.sliceAsBytes(norm_vec) },
+            .{ .name = "model.language_model.layers.0.post_attention_layernorm.weight", .dtype = "F32", .shape = &.{128}, .data = std.mem.sliceAsBytes(norm_vec) },
+            .{ .name = "model.language_model.layers.0.pre_feedforward_layernorm.weight", .dtype = "F32", .shape = &.{128}, .data = std.mem.sliceAsBytes(norm_vec) },
+            .{ .name = "model.language_model.layers.0.post_feedforward_layernorm.weight", .dtype = "F32", .shape = &.{128}, .data = std.mem.sliceAsBytes(norm_vec) },
+            .{ .name = "model.language_model.layers.0.self_attn.q_proj.hi2v7blob", .dtype = "U8", .shape = &.{v7_blob.len}, .data = v7_blob },
+            .{ .name = "model.language_model.layers.0.self_attn.q_proj.hi2v7_inv_col_scale", .dtype = "F16", .shape = &.{128}, .data = std.mem.sliceAsBytes(ics_u16) },
+            .{ .name = "model.language_model.layers.0.self_attn.k_proj.weight", .dtype = "F16", .shape = &.{ 128, 128 }, .data = std.mem.sliceAsBytes(dense_mat) },
+            .{ .name = "model.language_model.layers.0.self_attn.v_proj.weight", .dtype = "F16", .shape = &.{ 128, 128 }, .data = std.mem.sliceAsBytes(dense_mat) },
+            .{ .name = "model.language_model.layers.0.self_attn.gate_proj.weight", .dtype = "F16", .shape = &.{ 128, 128 }, .data = std.mem.sliceAsBytes(dense_mat) },
+            .{ .name = "model.language_model.layers.0.self_attn.o_proj.weight", .dtype = "F16", .shape = &.{ 128, 128 }, .data = std.mem.sliceAsBytes(dense_mat) },
+            .{ .name = "model.language_model.layers.0.mlp.gate_proj.weight", .dtype = "F16", .shape = &.{ 128, 128 }, .data = std.mem.sliceAsBytes(dense_mat) },
+            .{ .name = "model.language_model.layers.0.mlp.up_proj.weight", .dtype = "F16", .shape = &.{ 128, 128 }, .data = std.mem.sliceAsBytes(dense_mat) },
+            .{ .name = "model.language_model.layers.0.mlp.down_proj.weight", .dtype = "F16", .shape = &.{ 128, 128 }, .data = std.mem.sliceAsBytes(dense_mat) },
+        };
+        const st_path = try std.fs.path.join(alloc, &.{ dir_path, "model.safetensors" });
+        defer alloc.free(st_path);
+        _ = try writeTestSafetensors(alloc, io, st_path, &entries);
+
+        const vinfo = try readVramInfo(alloc, io, dir_path);
+        try std.testing.expectEqual(SpecFormat.safetensors_dir, vinfo.format);
+        var mhal = GlimmerTestHal{ .allocator = alloc };
+        defer mhal.deinit();
+        var arena = try Arena.init(mhal.device(), 0, 16 * 1024 * 1024, .host_pinned);
+        defer arena.deinit(mhal.device());
+        var w = try Weights.loadFromSpec(alloc, io, mhal.device(), &arena, dir_path, false);
+        defer w.deinit();
+        try std.testing.expect(w.has_hi2v7);
+        try std.testing.expect(!w.has_fitq2);
+        try std.testing.expect(w.layers[0].q_proj.isHi2V7());
+        try std.testing.expectEqual(hi2_v7.V7_W4NL_PERM_CODE_ID, w.layers[0].q_proj.hi2v7.uniform_cid);
+        try std.testing.expect(w.layers[0].q_proj.hi2v7.inv_col_scale_va != 0);
+        try std.testing.expectEqual(@as(u32, 128), w.layers[0].q_proj.rows());
+        try std.testing.expectEqual(@as(u32, 128), w.layers[0].q_proj.cols());
+    }
+
+    // 2) Synthetic canonical signed FITQ 2.0 directory (fq6 input_major + rot_in/rot_out=128 + plain8 + int8row embed).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+        defer alloc.free(dir_path);
+
+        const f2_cfg =
+            \\{"model_type":"muse_glimmer","architectures":["MuseGlimmerForConditionalGeneration"],"hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":128,"sliding_window":2048,"quantization_config":{"quant_method":"fitq","manifest":"fitq_manifest.json","tile_order":"input_major"}}
+        ;
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = f2_cfg });
+
+        const fq6_spec = fitq2.Code.fq6.spec();
+        const fq6_words = (128 / 16) * (128 / 16) * @as(usize, fq6_spec.W);
+        const fq6_streams = try alloc.alloc(u8, fq6_words * 4);
+        defer alloc.free(fq6_streams);
+        @memset(fq6_streams, 0x11);
+        const srow_f32 = try alloc.alloc(u8, 128 * 4);
+        defer alloc.free(srow_f32);
+        for (0..128) |r| std.mem.writeInt(u32, srow_f32[r * 4 ..][0..4], @bitCast(@as(f32, 0.5)), .little);
+        const os_bits = try alloc.alloc(u8, 4 * 4);
+        defer alloc.free(os_bits);
+        @memset(os_bits, 0xAA);
+        const sg_bits = try alloc.alloc(u8, 4 * 4);
+        defer alloc.free(sg_bits);
+        @memset(sg_bits, 0x55);
+        const emb_u8 = try alloc.alloc(u8, 128 * 128);
+        defer alloc.free(emb_u8);
+        @memset(emb_u8, 130);
+        const emb_sc_f32 = try alloc.alloc(u8, 128 * 4);
+        defer alloc.free(emb_sc_f32);
+        for (0..128) |r| std.mem.writeInt(u32, emb_sc_f32[r * 4 ..][0..4], @bitCast(@as(f32, 0.125)), .little);
+        const norm_f32 = try alloc.alloc(u8, 128 * 4);
+        defer alloc.free(norm_f32);
+        @memset(norm_f32, 0);
+
+        const PartDef = struct { st_name: []const u8, dtype: []const u8, shape: []const usize, data: []const u8 };
+        var parts = std.ArrayList(PartDef).empty;
+        defer parts.deinit(alloc);
+        var tjson: std.Io.Writer.Allocating = .init(alloc);
+        defer tjson.deinit();
+        var wtjson: std.Io.Writer.Allocating = .init(alloc);
+        defer wtjson.deinit();
+        var tsjson: std.Io.Writer.Allocating = .init(alloc);
+        defer tsjson.deinit();
+        const tw = &tjson.writer;
+        const wtw = &wtjson.writer;
+        const tsw = &tsjson.writer;
+        try tw.writeByte('{');
+        try wtw.writeByte('{');
+        try tsw.writeByte('{');
+
+        const RecEntry = struct {
+            name: []const u8,
+            kind: enum { exact_norm, int8row_emb, plain8_mat, fq6_mat, signs },
+            layer: i64,
+            role: []const u8,
+        };
+        const recs = [_]RecEntry{
+            .{ .name = "lm_head.weight", .kind = .plain8_mat, .layer = -1, .role = "head" },
+            .{ .name = "model.language_model.embed_tokens.weight", .kind = .int8row_emb, .layer = -1, .role = "embedding" },
+            .{ .name = "model.language_model.layers.0.input_layernorm.weight", .kind = .exact_norm, .layer = 0, .role = "norms" },
+            .{ .name = "model.language_model.layers.0.mlp.down_proj.weight", .kind = .fq6_mat, .layer = 0, .role = "mlp" },
+            .{ .name = "model.language_model.layers.0.mlp.gate_proj.weight", .kind = .fq6_mat, .layer = 0, .role = "mlp" },
+            .{ .name = "model.language_model.layers.0.mlp.up_proj.weight", .kind = .fq6_mat, .layer = 0, .role = "mlp" },
+            .{ .name = "model.language_model.layers.0.post_attention_layernorm.weight", .kind = .exact_norm, .layer = 0, .role = "norms" },
+            .{ .name = "model.language_model.layers.0.post_feedforward_layernorm.weight", .kind = .exact_norm, .layer = 0, .role = "norms" },
+            .{ .name = "model.language_model.layers.0.pre_feedforward_layernorm.weight", .kind = .exact_norm, .layer = 0, .role = "norms" },
+            .{ .name = "model.language_model.layers.0.self_attn.gate_proj.weight", .kind = .fq6_mat, .layer = 0, .role = "attn" },
+            .{ .name = "model.language_model.layers.0.self_attn.k_proj.weight", .kind = .fq6_mat, .layer = 0, .role = "attn" },
+            .{ .name = "model.language_model.layers.0.self_attn.o_proj.weight", .kind = .fq6_mat, .layer = 0, .role = "attn" },
+            .{ .name = "model.language_model.layers.0.self_attn.q_proj.weight", .kind = .fq6_mat, .layer = 0, .role = "attn" },
+            .{ .name = "model.language_model.layers.0.self_attn.v_proj.weight", .kind = .fq6_mat, .layer = 0, .role = "attn" },
+            .{ .name = "model.language_model.norm.weight", .kind = .exact_norm, .layer = -1, .role = "norms" },
+            .{ .name = "sign_in.128", .kind = .signs, .layer = -1, .role = "signs" },
+        };
+        var owned_names = std.ArrayList([]u8).empty;
+        defer {
+            for (owned_names.items) |nm| alloc.free(nm);
+            owned_names.deinit(alloc);
+        }
+        var t_sha_hexes: [recs.len][64]u8 = undefined;
+        for (recs, 0..) |r, ri| {
+            if (ri != 0) {
+                try tw.writeByte(',');
+                try wtw.writeByte(',');
+                try tsw.writeByte(',');
+            }
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            try tw.print("\"{s}\":", .{r.name});
+            try wtw.print("\"{s}\":", .{r.name});
+            switch (r.kind) {
+                .exact_norm => {
+                    const pn = try std.fmt.allocPrint(alloc, "{s}::data", .{r.name});
+                    try owned_names.append(alloc, pn);
+                    h.update(norm_f32);
+                    try parts.append(alloc, .{ .st_name = pn, .dtype = "F32", .shape = &.{128}, .data = norm_f32 });
+                    try tw.print("{{\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":{d},\"parts\":{{\"data\":\"{s}\"}},\"role\":\"{s}\",\"shape\":[128],\"shard\":0}}", .{ r.layer, pn, r.role });
+                    try wtw.print("{{\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":{d},\"role\":\"{s}\",\"shape\":[128]}}", .{ r.layer, r.role });
+                },
+                .int8row_emb => {
+                    const ps = try std.fmt.allocPrint(alloc, "{s}::scale", .{r.name});
+                    const pu = try std.fmt.allocPrint(alloc, "{s}::u8", .{r.name});
+                    try owned_names.append(alloc, ps);
+                    try owned_names.append(alloc, pu);
+                    h.update(emb_sc_f32);
+                    h.update(emb_u8);
+                    try parts.append(alloc, .{ .st_name = ps, .dtype = "F32", .shape = &.{128}, .data = emb_sc_f32 });
+                    try parts.append(alloc, .{ .st_name = pu, .dtype = "U8", .shape = &.{ 128, 128 }, .data = emb_u8 });
+                    try tw.print("{{\"kind\":\"int8row\",\"layer\":{d},\"parts\":{{\"scale\":\"{s}\",\"u8\":\"{s}\"}},\"role\":\"{s}\",\"shape\":[128,128],\"shard\":0}}", .{ r.layer, ps, pu, r.role });
+                    try wtw.print("{{\"kind\":\"int8row\",\"layer\":{d},\"role\":\"{s}\",\"shape\":[128,128]}}", .{ r.layer, r.role });
+                },
+                .plain8_mat => {
+                    const ps = try std.fmt.allocPrint(alloc, "{s}::s_row", .{r.name});
+                    const pu = try std.fmt.allocPrint(alloc, "{s}::u8", .{r.name});
+                    try owned_names.append(alloc, ps);
+                    try owned_names.append(alloc, pu);
+                    h.update(srow_f32);
+                    h.update(emb_u8);
+                    try parts.append(alloc, .{ .st_name = ps, .dtype = "F32", .shape = &.{128}, .data = srow_f32 });
+                    try parts.append(alloc, .{ .st_name = pu, .dtype = "U8", .shape = &.{ 128, 128 }, .data = emb_u8 });
+                    try tw.print("{{\"kind\":\"plain8\",\"layer\":{d},\"parts\":{{\"s_row\":\"{s}\",\"u8\":\"{s}\"}},\"role\":\"{s}\",\"rot_in\":1,\"rot_out\":1,\"shape\":[128,128],\"shard\":0}}", .{ r.layer, ps, pu, r.role });
+                    try wtw.print("{{\"kind\":\"plain8\",\"layer\":{d},\"role\":\"{s}\",\"rot_in\":1,\"rot_out\":1,\"shape\":[128,128]}}", .{ r.layer, r.role });
+                },
+                .fq6_mat => {
+                    const po = try std.fmt.allocPrint(alloc, "{s}::out_signs", .{r.name});
+                    const ps = try std.fmt.allocPrint(alloc, "{s}::s_row", .{r.name});
+                    const pst = try std.fmt.allocPrint(alloc, "{s}::streams", .{r.name});
+                    try owned_names.append(alloc, po);
+                    try owned_names.append(alloc, ps);
+                    try owned_names.append(alloc, pst);
+                    h.update(os_bits);
+                    h.update(srow_f32);
+                    h.update(fq6_streams);
+                    try parts.append(alloc, .{ .st_name = po, .dtype = "U32", .shape = &.{4}, .data = os_bits });
+                    try parts.append(alloc, .{ .st_name = ps, .dtype = "F32", .shape = &.{128}, .data = srow_f32 });
+                    try parts.append(alloc, .{ .st_name = pst, .dtype = "U32", .shape = &.{ 8, 8, fq6_spec.W }, .data = fq6_streams });
+                    const unit_f32: f32 = 0.25;
+                    const unit_bits: u32 = @bitCast(unit_f32);
+                    try tw.print(
+                        "{{\"code\":\"fq6\",\"kind\":\"packed\",\"layer\":{d},\"parts\":{{\"out_signs\":\"{s}\",\"s_row\":\"{s}\",\"streams\":\"{s}\"}},\"role\":\"{s}\",\"rot_in\":128,\"rot_out\":128,\"shape\":[128,128],\"shard\":0,\"sign_in\":\"sign_in.128\",\"unit\":{d}}}",
+                        .{ r.layer, po, ps, pst, r.role, unit_f32 },
+                    );
+                    try wtw.print(
+                        "{{\"code\":\"fq6\",\"kind\":\"packed\",\"layer\":{d},\"role\":\"{s}\",\"rot_in\":128,\"rot_out\":128,\"shape\":[128,128],\"sign_in\":\"sign_in.128\",\"unit\":\"{x:0>8}\"}}",
+                        .{ r.layer, r.role, unit_bits },
+                    );
+                },
+                .signs => {
+                    const pb = try std.fmt.allocPrint(alloc, "{s}::bits", .{r.name});
+                    try owned_names.append(alloc, pb);
+                    h.update(sg_bits);
+                    try parts.append(alloc, .{ .st_name = pb, .dtype = "U32", .shape = &.{4}, .data = sg_bits });
+                    try tw.print("{{\"block\":128,\"kind\":\"signs\",\"layer\":{d},\"n\":128,\"parts\":{{\"bits\":\"{s}\"}},\"role\":\"{s}\",\"shape\":[128],\"shard\":0}}", .{ r.layer, pb, r.role });
+                    try wtw.print("{{\"block\":128,\"kind\":\"signs\",\"layer\":{d},\"n\":128,\"role\":\"{s}\",\"shape\":[128]}}", .{ r.layer, r.role });
+                },
+            }
+            var dig: [32]u8 = undefined;
+            h.final(&dig);
+            t_sha_hexes[ri] = std.fmt.bytesToHex(dig, .lower);
+            try tsw.print("\"{s}\":\"{s}\"", .{ r.name, &t_sha_hexes[ri] });
+        }
+        try tw.writeByte('}');
+        try wtw.writeByte('}');
+        try tsw.writeByte('}');
+
+        const st_entries = try alloc.alloc(TestStEntry, parts.items.len);
+        defer alloc.free(st_entries);
+        for (parts.items, 0..) |p, pi| {
+            st_entries[pi] = .{ .name = p.st_name, .dtype = p.dtype, .shape = p.shape, .data = p.data };
+        }
+        const shard_path = try std.fs.path.join(alloc, &.{ dir_path, "shard-00000.safetensors" });
+        defer alloc.free(shard_path);
+        const data_offset = try writeTestSafetensors(alloc, io, shard_path, st_entries);
+        const shard_bytes = try std.Io.Dir.cwd().readFileAlloc(io, shard_path, alloc, .limited(16 * 1024 * 1024));
+        defer alloc.free(shard_bytes);
+        var shard_dig: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(shard_bytes, &shard_dig, .{});
+        const shard_hex = std.fmt.bytesToHex(shard_dig, .lower);
+
+        const w_canon = try std.fmt.allocPrint(alloc, "{{\"tensor_sha256\":{s},\"tensors\":{s}}}", .{ tsjson.written(), wtjson.written() });
+        defer alloc.free(w_canon);
+        var w_dig: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(w_canon, &w_dig, .{});
+        const w_hex = std.fmt.bytesToHex(w_dig, .lower);
+
+        const zero_sig: [64]u8 = @splat('0');
+        const build_man = struct {
+            fn make(a: std.mem.Allocator, sh_bytes: usize, sh_doff: usize, sh_hex: []const u8, t_sha: []const u8, w_h: []const u8, sig_h: []const u8, tens: []const u8) ![]u8 {
+                return std.fmt.allocPrint(
+                    a,
+                    "{{\"format\":\"FITQ\",\"meta\":{{\"names\":{{\"embedding\":\"model.language_model.embed_tokens.weight\",\"experts\":\"\",\"head\":\"lm_head.weight\",\"layers\":\"model.language_model.layers.\"}},\"shards\":[{{\"bytes\":{d},\"data_offset\":{d},\"file\":\"shard-00000.safetensors\",\"group\":\"all\",\"sha256\":\"{s}\"}}],\"signature\":\"{s}\",\"snapshot\":\"2.0\",\"tensor_sha256\":{s},\"weights_sha256\":\"{s}\"}},\"tensors\":{s},\"tile_order\":\"input_major\",\"version\":2}}",
+                    .{ sh_bytes, sh_doff, sh_hex, sig_h, t_sha, w_h, tens },
+                );
+            }
+        }.make;
+        const placeholder = try build_man(alloc, shard_bytes.len, data_offset, &shard_hex, tsjson.written(), &w_hex, &zero_sig, tjson.written());
+        defer alloc.free(placeholder);
+        var sig_dig: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(placeholder, &sig_dig, .{});
+        const sig_hex = std.fmt.bytesToHex(sig_dig, .lower);
+        const manifest = try build_man(alloc, shard_bytes.len, data_offset, &shard_hex, tsjson.written(), &w_hex, &sig_hex, tjson.written());
+        defer alloc.free(manifest);
+        try tmp.dir.writeFile(io, .{ .sub_path = fitq2.manifest_filename, .data = manifest });
+
+        try std.testing.expectEqual(SpecFormat.fitq2_dir, detectSpecFormatInIo(io, dir_path));
+        const vinfo = try readVramInfo(alloc, io, dir_path);
+        try std.testing.expectEqual(SpecFormat.fitq2_dir, vinfo.format);
+        try std.testing.expectEqual(@as(u32, 2), vinfo.mc.quant_version);
+        try std.testing.expectEqual(model_config.QuantFormat.fitq, vinfo.mc.quant_format);
+
+        var mhal = GlimmerTestHal{ .allocator = alloc };
+        defer mhal.deinit();
+        var arena = try Arena.init(mhal.device(), 0, 16 * 1024 * 1024, .host_pinned);
+        defer arena.deinit(mhal.device());
+        var w = try Weights.loadFromSpec(alloc, io, mhal.device(), &arena, dir_path, true);
+        defer w.deinit();
+
+        try std.testing.expect(w.has_fitq2);
+        try std.testing.expect(!w.has_fitq);
+        try std.testing.expect(!w.has_hi2v7);
+        try std.testing.expect(w.embed == .host_int8row);
+        try std.testing.expectEqual(@as(i8, 2), w.embed.host_int8row.q[0]);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.125), w.embed.host_int8row.scales[0], 1e-6);
+        try std.testing.expect(w.lm_head.isFitq2());
+        try std.testing.expectEqual(abi.HIX2_FITQ_CODE_V2_PLAIN8, w.lm_head.fitq.desc.code);
+        try std.testing.expect(w.layers[0].q_proj.isFitq2());
+        const qd = w.layers[0].q_proj.fitq.desc;
+        try std.testing.expectEqual(abi.HIX2_FITQ_CODE_FQ6, qd.code);
+        try std.testing.expectEqual(abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_INPUT_MAJOR | abi.HIX2_FITQ_FLAG_OUT_ROT, qd.flags);
+        try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 0.25))), qd.pad[0]);
+        try std.testing.expectEqual(@as(u32, 128), qd.rot_in);
+        try std.testing.expectEqual(@as(u32, 128), qd.rot_out);
+        try std.testing.expect(qd.sign_in_va != 0);
+        // Shared sign_in.128 must be uploaded once and reused across q/k/v/o/gate/mlp projections.
+        try std.testing.expectEqual(qd.sign_in_va, w.layers[0].k_proj.fitq.desc.sign_in_va);
+        try std.testing.expectEqual(qd.sign_in_va, w.layers[0].mlp_down.fitq.desc.sign_in_va);
+        // FITQ 2.0 s_row stays FP32 verbatim (0.5, NOT multiplied by unit).
+        const srow_ptr: [*]const f32 = @ptrFromInt(qd.eff_scale_va);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), srow_ptr[0], 1e-6);
+    }
 }

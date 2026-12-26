@@ -10,7 +10,9 @@ const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
+const fitq2 = @import("../../loader/fitq2.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const glp = @import("../../loader/glp.zig");
@@ -219,13 +221,15 @@ pub const Runner = struct {
         );
         errdefer if (!transferred_to_rn) pager.deinit();
 
-        const k = try types.loadKernelsEx(
+        const k = try types.loadKernelsFull(
             allocator,
             io,
             device,
             dev_idx,
             hsaco_dir,
             w.has_fitq,
+            w.has_fitq2,
+            w.has_hi2v7,
             w.has_ggml,
             false,
             ecfg.solospec_adapter_spec != null,
@@ -473,18 +477,53 @@ pub const Runner = struct {
                 try self.submitKernel(self.k.fq4_quant_a8, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &qa, .{ .barrier = true });
             },
             .fitq => |fm| {
-                const qa = abi.Hix2FitqQuantA8Args{
-                    .x_va = x_va,
-                    .sign_in_va = fm.desc.sign_in_va,
-                    .out_i8_va = bufs.i8_va,
-                    .out_sc_va = bufs.sc_va,
-                    .out_sum_va = bufs.sum_va,
-                    .n_rows = m_tokens,
-                    .k_cols = fm.desc.k_cols,
-                    .rot_in = fm.desc.rot_in,
-                    .x_stride = 0,
-                };
-                try self.submitKernel(self.k.fitq.quant_a8, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &qa, .{ .barrier = true });
+                if (fm.isFitq2()) {
+                    if (!self.k.fitq2.loaded) return error.MissingKernelModule;
+                    const qa = abi.Hix2FitqQuantA8Blk128Args{
+                        .x_va = x_va,
+                        .sign_in_va = fm.desc.sign_in_va,
+                        .out_i8_va = bufs.i8_va,
+                        .out_sc_va = bufs.sc_va,
+                        .out_sum_va = bufs.sum_va,
+                        .n_rows = m_tokens,
+                        .k_cols = fm.desc.k_cols,
+                        .rot_in = fm.desc.rot_in,
+                        .x_stride = 0,
+                        .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+                        ._pad = 0,
+                    };
+                    try self.submitKernel(self.k.fitq2.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &qa, .{ .barrier = true });
+                } else {
+                    const qa = abi.Hix2FitqQuantA8Args{
+                        .x_va = x_va,
+                        .sign_in_va = fm.desc.sign_in_va,
+                        .out_i8_va = bufs.i8_va,
+                        .out_sc_va = bufs.sc_va,
+                        .out_sum_va = bufs.sum_va,
+                        .n_rows = m_tokens,
+                        .k_cols = fm.desc.k_cols,
+                        .rot_in = fm.desc.rot_in,
+                        .x_stride = 0,
+                    };
+                    try self.submitKernel(self.k.fitq.quant_a8, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &qa, .{ .barrier = true });
+                }
+            },
+            .hi2v7 => |v7| {
+                const kv7 = self.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+                try hi2_v7_loader.launchFwhtQuantI8(
+                    self.device,
+                    self.q,
+                    kv7,
+                    x_va,
+                    v7.inv_col_scale_va,
+                    bufs.i8_va,
+                    bufs.sc_va,
+                    m_tokens,
+                    v7.cols,
+                    v7.rot_in,
+                    v7.col_seed,
+                    .{ .barrier = true },
+                );
             },
             .ggml => |gm| {
                 const qa = abi.Hix2GgmlQuantA8Args{
@@ -611,10 +650,20 @@ pub const Runner = struct {
             },
             .fitq => |fm| {
                 const fd = fm.desc;
-                const fk = self.k.fitq.forCode(fd.code);
+                const is_v2 = fm.isFitq2();
+                if (if (is_v2) !self.k.fitq2.loaded else !self.k.fitq.loaded) return error.MissingKernelModule;
+                const fk = if (is_v2) self.k.fitq2.forCode(fd.code) else self.k.fitq.forCode(fd.code);
+                const unrot_k = if (is_v2) self.k.fitq2.unrot_out else self.k.fitq.unrot_out;
                 const g_r = (fd.r_total + 63) / 64;
                 if (m_tokens <= 4) {
                     const use_sk4 = (fd.r_total <= 32768 and (fd.r_total % 64) == 0);
+                    const bpw_x16 = fitqBpwX16(is_v2, fd.code);
+                    const use_slc: u32 = if (is_v2 and arch.l3_infinity_cache_mb == 0)
+                        0
+                    else if (arch_spec.useSlcForMatrix(arch, m_tokens, 4, fd.r_total, fd.k_cols, bpw_x16, m_tokens > 1))
+                        1
+                    else
+                        0;
                     const dv = abi.Hix2FitqGemvA8Args{
                         .x_i8_va = bufs.i8_va,
                         .x_sc_va = bufs.sc_va,
@@ -627,7 +676,7 @@ pub const Runner = struct {
                         .expert_mod = 1,
                         .x_src_div = 1,
                         .out_f32 = @intFromBool(out_f32),
-                        .use_slc = if (arch_spec.useSlcForMatrix(arch, m_tokens, 4, fd.r_total, fd.k_cols, 64, m_tokens > 1)) 1 else 0,
+                        .use_slc = use_slc,
                     };
                     try self.submitKernel(
                         if (use_sk4) fk.gemv_a8_cta_sk4 else fk.gemv_a8,
@@ -674,8 +723,33 @@ pub const Runner = struct {
                         .expert_mod = 1,
                         .is_f32 = @intFromBool(out_f32),
                     };
-                    try self.submitKernel(self.k.fitq.unrot_out, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ua, .{ .barrier = true });
+                    try self.submitKernel(unrot_k, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ua, .{ .barrier = true });
                 }
+            },
+            .hi2v7 => |v7| {
+                const kv7 = self.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+                const tile_bm: u32 = if (m_tokens < 4) 4 else 16;
+                const use_slc = arch_spec.useSlcForMatrix(arch, m_tokens, tile_bm, v7.rows, v7.cols, 64, m_tokens > 1);
+                try hi2_v7_loader.launchMatmulWithScratch(
+                    self.device,
+                    self.q,
+                    kv7,
+                    v7,
+                    bufs.i8_va,
+                    bufs.sc_va,
+                    x_f16_va,
+                    out_va,
+                    self.scratch.dense_partial.va,
+                    self.scratch.dense_partial.size,
+                    m_tokens,
+                    v7.rows,
+                    v7.cols,
+                    v7.cols,
+                    out_f32,
+                    false,
+                    use_slc,
+                    opts,
+                );
             },
             .ggml => |gm| {
                 const gd = gm.desc;
@@ -800,11 +874,85 @@ pub const Runner = struct {
         return self.launchMatMulWithBufs(mat, x_va, out_va, m_tokens, out_f32, self.defaultActBufs());
     }
 
-    fn canShareActivationQuant(a: types.Mat, b: types.Mat) bool {
+    pub fn fitqBpwX16(is_v2: bool, code: u32) u32 {
+        if (!is_v2) return 64;
+        if (code >= abi.HIX2_FITQ_CODE_V2_BASE and code < abi.HIX2_FITQ_CODE_V2_PLAIN8) {
+            const c: fitq2.Code = @fromBackingInt(@intCast(@as(u8, @intCast(code - abi.HIX2_FITQ_CODE_V2_BASE))));
+            return @as(u32, c.spec().quarter_bits) * 4;
+        }
+        return 128;
+    }
+
+    pub const MatDispatchRoute = enum {
+        fq4_gemv_k32,
+        fq4_gemv_sk4,
+        fq4_gemv,
+        fq4_gemm_m16,
+        fq4_gemm,
+        fitq1_gemv_sk4,
+        fitq1_gemv,
+        fitq1_gemm_bm16,
+        fitq1_gemm_bm32,
+        fitq1_gemm_bm64,
+        fitq2_gemv_sk4,
+        fitq2_gemv,
+        fitq2_gemm_bm16,
+        fitq2_gemm_bm32,
+        fitq2_gemm_bm64,
+        hi2v7_gemv,
+        hi2v7_gemm,
+        ggml_gemv_sk4,
+        ggml_gemv,
+        ggml_gemm_bm16,
+        ggml_gemm_bm32,
+        ggml_gemm_bm64,
+        f16_gemv,
+        f16_gemm,
+    };
+
+    pub fn selectMatDispatchRoute(mat: types.Mat, m_tokens: u32) MatDispatchRoute {
+        return switch (mat) {
+            .fq4 => |d| blk: {
+                const is_k32 = (d.layout == abi.HIX2_FQ4_LAYOUT_KTILE32 and (d.n_rows & 31) == 0 and (d.k_cols & 255) == 0);
+                if (m_tokens <= 8) {
+                    if (is_k32) break :blk .fq4_gemv_k32;
+                    const use_sk4 = (m_tokens <= 4 and d.n_rows <= 32768 and (d.n_rows & 1) == 0);
+                    break :blk if (use_sk4) .fq4_gemv_sk4 else .fq4_gemv;
+                }
+                break :blk if (is_k32 and m_tokens <= 16) .fq4_gemm_m16 else .fq4_gemm;
+            },
+            .fitq => |fm| blk: {
+                const fd = fm.desc;
+                const is_v2 = fm.isFitq2();
+                if (m_tokens <= 4) {
+                    const use_sk4 = (fd.r_total <= 32768 and (fd.r_total % 64) == 0);
+                    break :blk if (is_v2) (if (use_sk4) .fitq2_gemv_sk4 else .fitq2_gemv) else (if (use_sk4) .fitq1_gemv_sk4 else .fitq1_gemv);
+                }
+                if (m_tokens <= 16) break :blk if (is_v2) .fitq2_gemm_bm16 else .fitq1_gemm_bm16;
+                if (m_tokens <= 32) break :blk if (is_v2) .fitq2_gemm_bm32 else .fitq1_gemm_bm32;
+                break :blk if (is_v2) .fitq2_gemm_bm64 else .fitq1_gemm_bm64;
+            },
+            .hi2v7 => |v7| if (m_tokens < 4 or v7.uniform_cid == @import("../../quant/hi2_v7.zig").V7_DRAFT_U2_CODE_ID) .hi2v7_gemv else .hi2v7_gemm,
+            .ggml => |gm| blk: {
+                const gd = gm.desc;
+                if (m_tokens <= 4) {
+                    const use_sk4 = (gd.r_total <= 32768 and (gd.r_total % 64) == 0);
+                    break :blk if (use_sk4) .ggml_gemv_sk4 else .ggml_gemv;
+                }
+                if (m_tokens <= 16) break :blk .ggml_gemm_bm16;
+                if (m_tokens <= 32) break :blk .ggml_gemm_bm32;
+                break :blk .ggml_gemm_bm64;
+            },
+            .f16 => if (m_tokens <= 8) .f16_gemv else .f16_gemm,
+        };
+    }
+
+    pub fn canShareActivationQuant(a: types.Mat, b: types.Mat) bool {
         if (@as(std.meta.Tag(types.Mat), a) != @as(std.meta.Tag(types.Mat), b)) return false;
         return switch (a) {
             .fq4 => |da| da.k_cols == b.fq4.k_cols and da.group_size == b.fq4.group_size,
-            .fitq => |fa| fa.desc.k_cols == b.fitq.desc.k_cols and fa.desc.rot_in == b.fitq.desc.rot_in and fa.desc.sign_in_va == b.fitq.desc.sign_in_va,
+            .fitq => |fa| fa.isFitq2() == b.fitq.isFitq2() and fa.desc.k_cols == b.fitq.desc.k_cols and fa.desc.rot_in == b.fitq.desc.rot_in and fa.desc.sign_in_va == b.fitq.desc.sign_in_va,
+            .hi2v7 => |va| va.cols == b.hi2v7.cols and va.rot_in == b.hi2v7.rot_in and va.inv_col_scale_va == b.hi2v7.inv_col_scale_va and va.col_seed == b.hi2v7.col_seed,
             .ggml => |ga| ga.desc.k_cols == b.ggml.desc.k_cols,
             .f16 => true,
         };
@@ -1849,4 +1997,74 @@ test "selectTiledAttnLayout picks bq8 with 256 threads only when WMMA enabled an
     try std.testing.expect(!l_small_m.use_bq8);
     try std.testing.expectEqual(@as(u32, 4), l_small_m.bq);
     try std.testing.expectEqual(@as(u32, 128), l_small_m.threads);
+}
+
+test "FITQ2 and HI2BLOB7 dispatch routing, BPW calculation, and activation quant isolation" {
+    const hi2_v7 = @import("../../quant/hi2_v7.zig");
+    try std.testing.expectEqual(@as(u32, 64), Runner.fitqBpwX16(false, abi.HIX2_FITQ_CODE_T4));
+    try std.testing.expectEqual(@as(u32, 96), Runner.fitqBpwX16(true, abi.HIX2_FITQ_CODE_FQ6));
+    try std.testing.expectEqual(@as(u32, 128), Runner.fitqBpwX16(true, abi.HIX2_FITQ_CODE_V2_PLAIN8));
+    try std.testing.expectEqual(@as(u32, 8), Runner.fitqBpwX16(true, abi.HIX2_FITQ_CODE_FQ0P5));
+
+    const m_fitq1: types.Mat = .{ .fitq = .{ .desc = .{
+        .qdata_va = 1,
+        .eff_scale_va = 2,
+        .sign_in_va = 3,
+        .out_signs_va = 0,
+        .r_total = 4096,
+        .k_cols = 6656,
+        .code = abi.HIX2_FITQ_CODE_T4,
+        .rot_in = 128,
+        .rot_out = 1,
+        .flags = 0,
+        .pad = .{ 0, 0 },
+    }, .desc_va = 4 } };
+    const m_fitq2: types.Mat = .{ .fitq = .{ .desc = .{
+        .qdata_va = 1,
+        .eff_scale_va = 2,
+        .sign_in_va = 3,
+        .out_signs_va = 0,
+        .r_total = 4096,
+        .k_cols = 6656,
+        .code = abi.HIX2_FITQ_CODE_FQ6,
+        .rot_in = 128,
+        .rot_out = 1,
+        .flags = abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_INPUT_MAJOR,
+        .pad = .{ @bitCast(fitq2.Code.fq6.spec().unit32()), 0 },
+    }, .desc_va = 5 } };
+    const m_v7_a: types.Mat = .{ .hi2v7 = .{
+        .desc_va = 10,
+        .codes_va = 11,
+        .row_scale_va = 12,
+        .rows = 4096,
+        .cols = 6656,
+        .n_words = 64,
+        .flags = 0,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = 0,
+        .uniform_cid = hi2_v7.V7_W4NL_PERM_CODE_ID,
+        .col_seed = hi2_v7.SEED_COL,
+        .row_seed = hi2_v7.SEED_ROW_V6,
+    } };
+    var m_v7_diff_ics = m_v7_a;
+    m_v7_diff_ics.hi2v7.inv_col_scale_va = 99;
+    var m_v7_draft = m_v7_a;
+    m_v7_draft.hi2v7.uniform_cid = hi2_v7.V7_DRAFT_U2_CODE_ID;
+
+    try std.testing.expect(!Runner.canShareActivationQuant(m_fitq1, m_fitq2));
+    try std.testing.expect(Runner.canShareActivationQuant(m_fitq2, m_fitq2));
+    try std.testing.expect(Runner.canShareActivationQuant(m_v7_a, m_v7_a));
+    try std.testing.expect(!Runner.canShareActivationQuant(m_v7_a, m_v7_diff_ics));
+    try std.testing.expect(!Runner.canShareActivationQuant(m_v7_a, m_fitq2));
+
+    try std.testing.expectEqual(Runner.MatDispatchRoute.fitq1_gemv_sk4, Runner.selectMatDispatchRoute(m_fitq1, 1));
+    try std.testing.expectEqual(Runner.MatDispatchRoute.fitq2_gemv_sk4, Runner.selectMatDispatchRoute(m_fitq2, 1));
+    try std.testing.expectEqual(Runner.MatDispatchRoute.fitq2_gemm_bm16, Runner.selectMatDispatchRoute(m_fitq2, 8));
+    try std.testing.expectEqual(Runner.MatDispatchRoute.fitq2_gemm_bm32, Runner.selectMatDispatchRoute(m_fitq2, 24));
+    try std.testing.expectEqual(Runner.MatDispatchRoute.fitq2_gemm_bm64, Runner.selectMatDispatchRoute(m_fitq2, 128));
+    try std.testing.expectEqual(Runner.MatDispatchRoute.hi2v7_gemv, Runner.selectMatDispatchRoute(m_v7_a, 1));
+    try std.testing.expectEqual(Runner.MatDispatchRoute.hi2v7_gemm, Runner.selectMatDispatchRoute(m_v7_a, 4));
+    try std.testing.expectEqual(Runner.MatDispatchRoute.hi2v7_gemv, Runner.selectMatDispatchRoute(m_v7_draft, 16));
 }

@@ -54,6 +54,23 @@ ldd ./zig-out/bin/hix2-smoke   # no libamdhip64 / libhsa-runtime64 / librocblas 
 - Static `x86_64-linux-musl` builds (`zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3`) must produce a statically linked `hix2` binary and `hix2:distroless` container ([Dockerfile](Dockerfile), `gcr.io/distroless/static-debian13:nonroot`; published to GHCR on `v*` tags via [release.yml](.github/workflows/release.yml)) with zero ROCm libraries.
 - `--backend hip` is strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility until a native `hix2` profiler/debugger exists, and is disabled in static `musl`/distroless builds.
 
+### `hix2-kir` Migration & Dedup Gate
+
+All new and touched non-megakernel GPU ops are governed by the `hix2-kir` migration and deduplication policy (see [AGENTS.md](AGENTS.md) Invariant #5):
+
+- **Authoritative references:** [docs/architecture/kir-migration-audit.md](docs/architecture/kir-migration-audit.md) (file-by-file Category A–E inventory & collision fences), [docs/guides/kir-portability.md](docs/guides/kir-portability.md) (5-rule write-once portability checklist), and [docs/specs/kir.md](docs/specs/kir.md) (Micro-IR spec & architecture).
+- **No new raw arch branches or intrinsics:** Do not introduce new `#ifdef HIX2_RDNA*` guards or raw `dot2` / `sdot4` / `ds_bpermute` calls outside `hix2_kir_*.h` and Category D bespoke kernels (persistent megakernels and Lean-verified sync headers).
+- **Boy-scout migration rule:** PRs modifying any **Category B (hybrid)** or **Category C (unmigrated)** file in [docs/architecture/kir-migration-audit.md](docs/architecture/kir-migration-audit.md) should migrate the touched helpers onto `hix2-kir` (`kTargetArch`, `hix2_kir_*.h`, `hix2_metal_*.h`, and `KernelBundle` / declarative emitters as they land) with **zero perf/occupancy regression** (`wave=32`, `0v/0s` spills, `0B` scratch, `0` `flat_*`, no `kd`/occupancy cliff).
+- **Required ratchet checks:** Run all three checks alongside multi-arch ISA audit (`-Dgpu-arch=gfx1011,gfx1030,gfx1100`):
+  ```bash
+  zig run tools/kir/main.zig -- emit --check
+  zig run tools/kir/main.zig -- verify-graph --root .
+  zig run tools/kir/main.zig -- lint-sched --path <changed-hip-file-or-dir>
+  zig build isa-audit -Dgpu-arch=gfx1011,gfx1030,gfx1100
+  ```
+  Scope `lint-sched` via `--path` to touched HIP files so it passes cleanly on the current tree (for full-tree visibility, run `zig run tools/kir/main.zig -- lint-sched --root . --warn-only`; two pre-existing raw `__builtin_amdgcn_ds_swizzle` hits remain in `kernels/hip/common/hix2_common.h:80` and `kernels/hip/quant/hix2_quant_compute.h:113` until Waves 1–2 migrate them). Automated source-level ceiling checks for raw `#ifdef HIX2_RDNA*` and raw `dot2`/`sdot4`/`ds_bpermute` are **future/in-flight** under Pillar 3 (`kir lint-sched --check-source-ceilings` in `#361`) — they are not yet enforced by current `lintSourceText` or `.hsaco`-based `check-isa`.
+- **5-pillar evolution plan:** Incremental dedup and IR work follows the five pillars documented in [docs/specs/kir.md §8](docs/specs/kir.md#8-next-gen-hix2-kir-evolution-pillars-15) and tracked in [ROADMAP.md](ROADMAP.md#next-gen-hix2-kir-evolution-pillars-15) (single-source ABI + `KernelBundle` emitter, thin Wave32/SIMD32 micro-kernel IR, occupancy-cliff & `#ifdef`/intrinsic ratchets, composable prologue/mainloop/epilogue fusion chains, and Migration Waves 0–5 + `hi2` cross-repo consolidation).
+
 ### 2. Token-Exact Deterministic Gate (Unchanged Numerics)
 
 1. `./zig-out/bin/hix2 test decode contract --backend kfd --gpus <N>` must pass with **0 differing bytes** on:

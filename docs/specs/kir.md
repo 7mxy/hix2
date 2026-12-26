@@ -216,16 +216,29 @@ Full normative contract: **[docs/KIR_GLP_V3_V4_SPEC.md](../KIR_GLP_V3_V4_SPEC.md
 
 ---
 
-## 8. Quick Verification Commands
+## 8. Next-Gen `hix2-kir` Evolution (Pillars 1–5)
+
+Tracked alongside the file-level inventory in [docs/architecture/kir-migration-audit.md](../architecture/kir-migration-audit.md) and [ROADMAP.md](../../ROADMAP.md#next-gen-hix2-kir-evolution-pillars-15), the next generation of `hix2-kir` evolves along five orthogonal pillars:
+
+1. **Pillar 1 — Declarative Single-Source ABI + `KernelBundle` Emitter:** Replace hand-maintained `extern struct` `*Args` definitions and repetitive `loadModule`/`getKernel`/`loadHsaco` glue in Zig (`src/model/`, `src/quant/`) with typed `KernelBundle` structs and ABI headers emitted from a single declarative source in `tools/kir/emit.zig` (targeting `~1.8k–2.6k` Zig LOC saved and eliminating ABI drift / missing-symbol runtime panics).
+2. **Pillar 2 — Thin Wave32 / SIMD32 Micro-Kernel IR (`emit_hip` + `emit_metal`):** Lower shared op descriptions (RMSNorm, RoPE, softmax, SwiGLU, quant unpack, reductions, small dense tiles) through thin dual backends targeting AMD Wave32 AMDGCN HIP and Apple Silicon SIMD32 / NAX Metal 4 so the 28 HIP↔Metal mirror pairs share one semantic contract without adding runtime overhead.
+3. **Pillar 3 — Occupancy-Cliff & `#ifdef`/Raw-Intrinsic Ratchet + Targeted Pinned Inner K-Loops:** Enforce zero new spill, scratch, or `kd`/occupancy-cliff regressions today via `kir emit --check`, `kir verify-graph`, `kir lint-sched` (current `lintSourceText` rules), and multi-arch `kir check-isa` on compiled `.hsaco` files (`gfx1011`/`gfx1030`/`gfx1100`). Automated source-level ceiling checks for raw `#ifdef HIX2_RDNA*` and raw `dot2`/`sdot4`/`ds_bpermute` are **planned / in flight** via `kir lint-sched --check-source-ceilings` (`#361`), not yet enforced by `check-isa` or current `lintSourceText`. Allow narrowly scoped pinned inner K-loops only where silicon measurements prove a win over LLVM codegen.
+4. **Pillar 4 — Composable Prologue/Mainloop/Epilogue Fusion Chains:** Extend `EpilogueDAG` and `KirTileSchedule` into composable prologue → mainloop → epilogue fusion chains (quant decode, FWHT, norm/RoPE, dual-weight SwiGLU/clamped-ReLU², Split-K reduce, residual/bias) to replace copy-pasted fused kernel variants across model families.
+5. **Pillar 5 — Migration Waves 0–5 + `hi2` Cross-Repo Consolidation:** Execute Waves 0–5 from [docs/architecture/kir-migration-audit.md](../architecture/kir-migration-audit.md) — deleting dead code, migrating Category B/C files incrementally under the no-regression boy-scout rule, protecting Category D bespoke persistent megakernels and Lean-verified sync headers, upstreaming `hi2`'s quantizer-owned kernels, and dropping `hi2`'s 71 vendored `hix2` mirror files (`~64.5k` LOC).
+
+---
+
+## 9. Quick Verification Commands
 
 ```bash
-# 1. Check generated KIR artifacts for drift, structural zero-eager graph contract, and host tests
+# 1. Check generated KIR artifacts for drift, structural zero-eager graph contract, schedule lint, and host tests
 zig run tools/kir/main.zig -- emit --check
 zig build verify-graph
+zig run tools/kir/main.zig -- lint-sched --path <changed-hip-file-or-dir>  # full-tree audit: --root . --warn-only (2 pre-existing ds_swizzle hits: hix2_common.h:80, hix2_quant_compute.h:113 until Waves 1-2)
 zig build test
 
-# 2. Build all Wave32 .hsaco kernels & run ISA audit (also runs emit --check and verify-graph)
-zig build -Doptimize=ReleaseFast isa-audit
+# 2. Build Wave32 .hsaco kernels across RDNA1/2/3 & run ISA audit (also runs emit --check and verify-graph)
+zig build -Doptimize=ReleaseFast isa-audit -Dgpu-arch=gfx1011,gfx1030,gfx1100
 
 # 3. Run Tier-1 happens-before verifier or Pareto solver directly via pure-Zig KIR CLI
 #    (build.zig runs kir internally and does not install a standalone kir binary)

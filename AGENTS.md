@@ -20,6 +20,11 @@ Operational rules for agents and contributors modifying, building, and qualifyin
    - **Follow [`BENCHMARKING.md`](./BENCHMARKING.md) for all serving & performance benchmarks:** never use toy `512`–`4K`-only prefill or short bursts as headline results; require **`64K–128K` cold prefill** (unique nonce + needle check), sustained **`512`-tok + long-context (`16K`/`64K`) `c=1` decode**, and **`c=4` + mixed prefill/decode ITL guards** under `env -u HIX2_MTP_PROF`, loopback `127.0.0.1`, and `>= 2` repeats (`ABBA` for perf PRs).
    - Every GPU verification run must pass `kfd_evicted_ms_delta=0 ms`.
    - Never claim `DMESG_CLEAN` without actually running `dmesg` (unprivileged accounts cannot read kernel ring buffers; rely on `evicted_ms` + `ebpf_monitor`).
+5. **`hix2-kir` First, No-Regression Migration & Dedup Policy:**
+   - All new non-megakernel GPU ops **MUST** use `hix2-kir` (`kTargetArch`, `hix2_kir_*.h`, `hix2_metal_*.h`, `KernelBundle`, and declarative ABI/IR emitters as they land). See [`docs/specs/kir.md`](./docs/specs/kir.md) and [`docs/guides/kir-portability.md`](./docs/guides/kir-portability.md).
+   - **No new raw arch guards or intrinsics:** Ban new raw `#ifdef HIX2_RDNA*` or raw `dot2` / `sdot4` / `ds_bpermute` calls outside `hix2_kir_*.h` and Category D bespoke kernels (review-enforced today; automated source-level ceiling checks land with Pillar 3's `kir lint-sched --check-source-ceilings`, in flight in `#361`, not yet covered by current `lintSourceText` or `.hsaco`-based `check-isa`).
+   - **Boy-scout rule (Categories B & C):** When editing any **Category B (hybrid)** or **Category C (unmigrated)** file listed in [`docs/architecture/kir-migration-audit.md`](./docs/architecture/kir-migration-audit.md), migrate the touched helpers onto `hix2-kir` with **zero perf/occupancy regression** (`wave=32`, `0v/0s` spills, `0B` scratch, `0` `flat_*`, no `kd`/occupancy cliff).
+   - **Category D protection:** Keep persistent megakernels and Lean-verified sync headers (`qwen4_megakernel.hip`, `dsv41_megakernel.hip`, `hix2_dsv41_mega_phases.h`, `inkling2_megakernel.hip`, `qwen4_mtp_megakernel.hip`, `qwen4_verify_*.hip`, `hix2_mega_sync.h`, `hix2_p2p_common.h`, probes/blit/doorbell) bespoke unless formally proven VGPR/occupancy-neutral.
 
 ## Test Server & Sync Workflow (`par1-cs25`)
 
@@ -37,8 +42,11 @@ rsync -avz --delete \
 ## Verification Checklist
 
 ```bash
-# 1. ISA audit, native release build, unit tests, and linkage check
-zig build isa-audit
+# 1. KIR ratchets, multi-arch ISA audit, native release build, unit tests, and linkage check
+zig run tools/kir/main.zig -- emit --check
+zig build verify-graph                          # or: zig run tools/kir/main.zig -- verify-graph --root .
+zig run tools/kir/main.zig -- lint-sched --path <changed-hip-file-or-dir>  # full-tree audit: --root . --warn-only (2 pre-existing ds_swizzle hits: hix2_common.h:80, hix2_quant_compute.h:113 until Waves 1-2)
+zig build isa-audit -Dgpu-arch=gfx1011,gfx1030,gfx1100
 zig build -Doptimize=ReleaseFast
 zig build test --summary all
 ldd ./zig-out/bin/hix2-smoke

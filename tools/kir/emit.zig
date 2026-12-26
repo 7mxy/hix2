@@ -1126,15 +1126,11 @@ fn appendV6ArchGemmWrapper(
     buf: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     name: []const u8,
-    rdna3_decl: []const u8,
-    other_decl: []const u8,
+    decl: []const u8,
     call: []const u8,
 ) !void {
-    try buf.appendSlice(allocator, "#if defined(HIX2_RDNA3)\n");
-    try buf.appendSlice(allocator, rdna3_decl);
-    try buf.appendSlice(allocator, "\n#else\n");
-    try buf.appendSlice(allocator, other_decl);
-    try buf.appendSlice(allocator, "\n#endif\nvoid ");
+    try buf.appendSlice(allocator, decl);
+    try buf.appendSlice(allocator, "\nvoid ");
     try buf.appendSlice(allocator, name);
     try buf.appendSlice(allocator, "(Hix2V5GemmA8Args args) {\n    ");
     try buf.appendSlice(allocator, call);
@@ -1424,136 +1420,119 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         &buf,
         allocator,
         "hix2_v6_gemm_a8",
-        "extern \"C\" __global__ __launch_bounds__(128, 2)",
-        "extern \"C\" __global__ __launch_bounds__(64, 4)",
+        "extern \"C\" __global__ __launch_bounds__(hix2_kir::kV6GemmA8Threads, hix2_kir::kV6GemmA8MinBlocks)",
         "v6_gemm_a8_impl<32, false>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_splitk",
-        "extern \"C\" __global__ __launch_bounds__(128, 2)",
-        "extern \"C\" __global__ __launch_bounds__(64, 4)",
+        "extern \"C\" __global__ __launch_bounds__(hix2_kir::kV6GemmA8Threads, hix2_kir::kV6GemmA8MinBlocks)",
         "v6_gemm_a8_impl<32, true>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm16",
-        "extern \"C\" __global__ __launch_bounds__(128, 2)",
-        "extern \"C\" __global__ __launch_bounds__(64, 8)",
+        "extern \"C\" __global__ __launch_bounds__(hix2_kir::kV6GemmA8Threads, hix2_kir::kV6GemmA8Bm16Blocks)",
         "v6_gemm_a8_impl<16, false>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm16_splitk",
-        "extern \"C\" __global__ __launch_bounds__(128, 2)",
-        "extern \"C\" __global__ __launch_bounds__(64, 8)",
+        "extern \"C\" __global__ __launch_bounds__(hix2_kir::kV6GemmA8Threads, hix2_kir::kV6GemmA8Bm16Blocks)",
         "v6_gemm_a8_impl<16, true>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm64",
-        "extern \"C\" __global__ __launch_bounds__(128, 1)",
-        "extern \"C\" __global__ __launch_bounds__(128, 2)",
+        "extern \"C\" __global__ __launch_bounds__(128, hix2_kir::kV6GemmA8Bm64Blocks)",
         "v6_gemm_a8_impl<64, false>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm64_splitk",
-        "extern \"C\" __global__ __launch_bounds__(128, 1)",
-        "extern \"C\" __global__ __launch_bounds__(128, 2)",
+        "extern \"C\" __global__ __launch_bounds__(128, hix2_kir::kV6GemmA8Bm64Blocks)",
         "v6_gemm_a8_impl<64, true>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm64_bn128",
-        "extern \"C\" __global__ __launch_bounds__(256)",
-        "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "extern \"C\" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)",
         "v6_gemm_a8_bm64_bn128_impl<0>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm64_bn128_plain8",
-        "extern \"C\" __global__ __launch_bounds__(256)",
-        "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "extern \"C\" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)",
         "v6_gemm_a8_bm64_bn128_impl<1>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm64_bn128_cid9",
-        "extern \"C\" __global__ __launch_bounds__(256)",
-        "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "extern \"C\" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)",
         "v6_gemm_a8_bm64_bn128_impl<2>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm64_bn128_cid18",
-        "extern \"C\" __global__ __launch_bounds__(256)",
-        "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "extern \"C\" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)",
         "v6_gemm_a8_bm64_bn128_impl<3>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm64_bn128_cid2",
-        "extern \"C\" __global__ __launch_bounds__(256)",
-        "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "extern \"C\" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)",
         "v6_gemm_a8_bm64_bn128_impl<4>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm64_bn128_cid5",
-        "extern \"C\" __global__ __launch_bounds__(256)",
-        "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "extern \"C\" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)",
         "v6_gemm_a8_bm64_bn128_impl<5>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm64_bn128_soa",
-        "extern \"C\" __global__ __launch_bounds__(256)",
-        "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "extern \"C\" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)",
         "v6_gemm_a8_bm64_bn128_impl<6>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm32_bn128",
-        "extern \"C\" __global__ __launch_bounds__(128)",
-        "extern \"C\" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "extern \"C\" __global__ __launch_bounds__(128) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)",
         "v6_gemm_a8_bm32_bn128_impl<0>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm32_bn128_plain8",
-        "extern \"C\" __global__ __launch_bounds__(128)",
-        "extern \"C\" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "extern \"C\" __global__ __launch_bounds__(128) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)",
         "v6_gemm_a8_bm32_bn128_impl<1>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm32_bn128_cid9",
-        "extern \"C\" __global__ __launch_bounds__(128)",
-        "extern \"C\" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "extern \"C\" __global__ __launch_bounds__(128) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)",
         "v6_gemm_a8_bm32_bn128_impl<2>",
     );
     try appendV6ArchGemmWrapper(
         &buf,
         allocator,
         "hix2_v6_gemm_a8_bm32_bn128_soa",
-        "extern \"C\" __global__ __launch_bounds__(128)",
-        "extern \"C\" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))",
+        "extern \"C\" __global__ __launch_bounds__(128) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)",
         "v6_gemm_a8_bm32_bn128_impl<6>",
     );
 
@@ -1578,119 +1557,67 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    hix2_kir::kir_v6_decode_to_i8_soa_coop_impl(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
         \\void hix2_v6_pf_dot4_64x128x64(Hix2V6PfDot4Args args) {
         \\    hix2_kir::kir_v6_pf_dot4_64x128x64_impl<false, false>(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
         \\void hix2_v6_pf_dot4_64x128x64_blk(Hix2V6PfDot4Args args) {
         \\    hix2_kir::kir_v6_pf_dot4_64x128x64_impl<true, false>(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
         \\void hix2_v6_pf_dot4_64x128x64_splitk(Hix2V6PfDot4Args args) {
         \\    hix2_kir::kir_v6_pf_dot4_64x128x64_impl<false, true>(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
         \\void hix2_v6_pf_dot4_64x128x64_blk_splitk(Hix2V6PfDot4Args args) {
         \\    hix2_kir::kir_v6_pf_dot4_64x128x64_impl<true, true>(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
         \\void hix2_v6_pf_dot4_64x128x64_plain8(Hix2V5GemmA8Args args) {
         \\    hix2_kir::kir_v6_pf_dot4_64x128x64_plain8_impl(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
         \\void hix2_v6_pf_dot4_32x128x64_cid2(Hix2V5GemmA8Args args) {
         \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<2>(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
         \\void hix2_v6_pf_dot4_32x128x64_cid5(Hix2V5GemmA8Args args) {
         \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<5>(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
         \\void hix2_v6_pf_dot4_32x128x64_cid6(Hix2V5GemmA8Args args) {
         \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<6>(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
         \\void hix2_v6_pf_dot4_32x128x64_cid17(Hix2V5GemmA8Args args) {
         \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<17>(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 16)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 16)
         \\void hix2_v6_pf_dot4_32x128x64_soa_fast(Hix2V5GemmA8Args args) {
         \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<-2>(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
         \\void hix2_v6_pf_dot4_32x128x64_soa(Hix2V5GemmA8Args args) {
         \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<-1>(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 16)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 16)
         \\void hix2_v6_pf_dot4_32x128x64_soa_fast_dual(Hix2V6GemmA8DualArgs args) {
         \\    hix2_kir::kir_v6_pf_dot4_bm_soa_fast_dual_impl<32>(args);
         \\}
         \\
-        \\#if defined(HIX2_RDNA3)
-        \\extern "C" __global__ __launch_bounds__(256)
-        \\#else
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-        \\#endif
+        \\extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
         \\void hix2_v6_pf_dot4_64x128x64_soa_fast(Hix2V6GemmA8DualArgs args) {
         \\    hix2_kir::kir_v6_pf_dot4_bm_soa_fast_dual_impl<64>(args);
         \\}

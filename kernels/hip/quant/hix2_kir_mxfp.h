@@ -616,6 +616,643 @@ __device__ __forceinline__ void kir_mxfp4_w4a8_gemv_impl(Hix2Mxfp4GemmArgs args)
 //    Zero global atomics; scale applied once per BK=32 block in FP32.
 //    Grid: (ceil(N/64), ceil(M/32), 1), Block: (128) = 4 waves (2x2 WMMA / 4x32-col).
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Unified MXFP accumulator tiles (mirrors KirMmaTile in hix2_kir_mma.h)
+//   - Single #if defined(HIX2_RDNA3) guard for WMMA specialization; all GEMM
+//     bodies dispatch strictly via kTargetArch.has_wmma_f16.
+// ---------------------------------------------------------------------------
+template <bool EnableWmma = kTargetArch.has_wmma_f16>
+struct MxfpTile32x64 {
+    uint32_t tx;
+    uint32_t ty;
+    float acc_r[4][4];
+
+    __device__ __forceinline__ void init(uint32_t tid, uint32_t, uint32_t) {
+        tx = tid & 15u;
+        ty = tid >> 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) acc_r[i][j] = 0.0f;
+    }
+
+    template <int BK, int LDS_PAD>
+    __device__ __forceinline__ void compute_i8(
+        const int8_t (&s_a8)[32][BK + LDS_PAD],
+        const int8_t (&s_b8)[64][BK + LDS_PAD],
+        const float (&s_asc)[32],
+        const float (&s_bsc)[64]) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int32_t t[4] = {0, 0, 0, 0};
+            #pragma nounroll
+            for (int kk = 0; kk < BK; kk += 8) {
+                const uint2 av = *reinterpret_cast<const uint2*>(&s_a8[ty * 4u + i][kk]);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint2 bv = *reinterpret_cast<const uint2*>(&s_b8[tx * 4u + j][kk]);
+                    t[j] = sdot4_i8(static_cast<int32_t>(av.x), static_cast<int32_t>(bv.x), t[j]);
+                    t[j] = sdot4_i8(static_cast<int32_t>(av.y), static_cast<int32_t>(bv.y), t[j]);
+                }
+            }
+            const float as_v = s_asc[ty * 4u + i];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc_r[i][j] += static_cast<float>(t[j]) * (as_v * s_bsc[tx * 4u + j]);
+            }
+        }
+    }
+
+    template <int BK, int LDS_PAD>
+    __device__ __forceinline__ void compute_f16(
+        const uint16_t (&s_a16)[32][BK + LDS_PAD],
+        const uint16_t (&s_b16)[64][BK + LDS_PAD],
+        const float (&s_bsc)[64]) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma nounroll
+            for (int kk = 0; kk < BK; kk += 4) {
+                const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
+                    t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
+                    t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc_r[i][j] += t[j] * s_bsc[tx * 4u + j];
+            }
+        }
+    }
+
+    template <int BK, int LDS_PAD, bool HasAsc, typename AscT>
+    __device__ __forceinline__ void compute_f16_opt_split(
+        const uint16_t (&s_a16)[32][BK + LDS_PAD],
+        const uint16_t (&s_b16)[64][BK + LDS_PAD],
+        const float (&s_bsc)[2][64],
+        const AscT& s_asc,
+        bool split_half) {
+        if (!split_half) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (int kk = 0; kk < BK; kk += 4) {
+                    const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
+                        t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
+                        t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
+                    }
+                }
+                const float asc_v = HasAsc ? s_asc[0][ty * 4u + i] : 1.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc_r[i][j] += HasAsc
+                        ? (t[j] * (s_bsc[0][tx * 4u + j] * asc_v))
+                        : (t[j] * s_bsc[0][tx * 4u + j]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float asc0 = HasAsc ? s_asc[0][ty * 4u + i] : 1.0f;
+                const float asc1 = HasAsc ? s_asc[1][ty * 4u + i] : 1.0f;
+                {
+                    float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    #pragma unroll
+                    for (int kk = 0; kk < 8; kk += 4) {
+                        const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
+                            t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
+                            t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
+                        }
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        acc_r[i][j] += HasAsc
+                            ? (t[j] * (s_bsc[0][tx * 4u + j] * asc0))
+                            : (t[j] * s_bsc[0][tx * 4u + j]);
+                    }
+                }
+                {
+                    float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    #pragma unroll
+                    for (int kk = 8; kk < BK; kk += 4) {
+                        const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
+                            t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
+                            t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
+                        }
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        acc_r[i][j] += HasAsc
+                            ? (t[j] * (s_bsc[1][tx * 4u + j] * asc1))
+                            : (t[j] * s_bsc[1][tx * 4u + j]);
+                    }
+                }
+            }
+        }
+    }
+
+    template <typename ArgsT>
+    __device__ __forceinline__ void store_dense(
+        const ArgsT& args, uint32_t m0, uint32_t n0, uint32_t M, uint32_t N) const {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t r = m0 + ty * 4u + i;
+            if (r < M) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t c = n0 + tx * 4u + j;
+                    if (c < N) {
+                        mxfp_store_out(args.c_va, static_cast<uint64_t>(r) * args.ldc + c, acc_r[i][j], args.out_f32);
+                    }
+                }
+            }
+        }
+    }
+
+    template <typename ArgsT>
+    __device__ __forceinline__ void store_moe(
+        const ArgsT& args,
+        uint32_t n0,
+        uint32_t N,
+        const int32_t (&s_tok_rows)[32],
+        const int32_t (&s_tok_ids)[32],
+        G_CPTR(float) topk_w) const {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t mr = ty * 4u + i;
+            const int32_t tr = s_tok_rows[mr];
+            if (tr >= 0 && static_cast<uint32_t>(tr) < args.size_m) {
+                const int32_t tid_tok = s_tok_ids[mr];
+                const float tw = (args.mul_topk_weight != 0u && args.topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t c = n0 + tx * 4u + j;
+                    if (c < N) {
+                        mxfp_store_moe_out(
+                            args.c_va, tr, tid_tok, N, c, acc_r[i][j] * tw, args.out_f32, args.output_topk);
+                    }
+                }
+            }
+        }
+    }
+};
+
+template <int BM, bool EnableWmma = kTargetArch.has_wmma_f16>
+struct MxfpTileBn128 {
+    static constexpr int ROWS_PER_WAVE = BM / 8;
+    static constexpr int ROWS_STEP = (ROWS_PER_WAVE < 4) ? ROWS_PER_WAVE : 4;
+    uint32_t wave;
+    uint32_t lane;
+    float acc_r[ROWS_PER_WAVE][4];
+
+    __device__ __forceinline__ void init(uint32_t w, uint32_t l) {
+        wave = w;
+        lane = l;
+        #pragma unroll
+        for (int i = 0; i < ROWS_PER_WAVE; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) acc_r[i][j] = 0.0f;
+    }
+
+    __device__ __forceinline__ void compute_f16(
+        const uint32_t (&s_a)[16][BM + 4],
+        const uint32_t (&s_b)[16][128 + 8],
+        const float (&s_bsc)[2][128],
+        bool split_half) {
+        const uint32_t m_w = wave * static_cast<uint32_t>(ROWS_PER_WAVE);
+        const uint32_t n_l = lane * 4u;
+        auto load_a_vec = [&](uint32_t kb, uint32_t r_off) __attribute__((always_inline)) -> uint4 {
+            if constexpr (ROWS_PER_WAVE == 2) {
+                const uint2 v2 = *reinterpret_cast<const uint2*>(&s_a[kb][r_off]);
+                return make_uint4(v2.x, v2.y, 0u, 0u);
+            } else {
+                return *reinterpret_cast<const uint4*>(&s_a[kb][r_off]);
+            }
+        };
+        auto dot2_4x4 = [&](float (&dst)[ROWS_PER_WAVE][4], int r_off, uint4 av, uint4 bv) __attribute__((always_inline)) {
+            #pragma unroll
+            for (int mi = 0; mi < ROWS_STEP; ++mi) {
+                const uint32_t aw = (mi == 0) ? av.x : ((mi == 1) ? av.y : ((mi == 2) ? av.z : av.w));
+                dst[r_off + mi][0] = hix2_dot2_u32(aw, bv.x, dst[r_off + mi][0]);
+                dst[r_off + mi][1] = hix2_dot2_u32(aw, bv.y, dst[r_off + mi][1]);
+                dst[r_off + mi][2] = hix2_dot2_u32(aw, bv.z, dst[r_off + mi][2]);
+                dst[r_off + mi][3] = hix2_dot2_u32(aw, bv.w, dst[r_off + mi][3]);
+            }
+        };
+        auto accum_k_range = [&](int k_beg, uint32_t bsc_half, bool do_scale, float (&t)[ROWS_PER_WAVE][4]) __attribute__((always_inline)) {
+            uint4 bv0 = *reinterpret_cast<const uint4*>(&s_b[k_beg][n_l]);
+            uint4 av0_0 = load_a_vec(static_cast<uint32_t>(k_beg), m_w);
+            uint4 av1_0 = (ROWS_PER_WAVE == 8) ? load_a_vec(static_cast<uint32_t>(k_beg), m_w + 4u) : make_uint4(0u, 0u, 0u, 0u);
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                uint4 bv1, av0_1, av1_1;
+                if (kk + 1 < 8) {
+                    const uint32_t kn = static_cast<uint32_t>(k_beg + kk + 1);
+                    bv1 = *reinterpret_cast<const uint4*>(&s_b[kn][n_l]);
+                    av0_1 = load_a_vec(kn, m_w);
+                    if constexpr (ROWS_PER_WAVE == 8) {
+                        av1_1 = load_a_vec(kn, m_w + 4u);
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                dot2_4x4(t, 0, av0_0, bv0);
+                if constexpr (ROWS_PER_WAVE == 8) dot2_4x4(t, 4, av1_0, bv0);
+                __builtin_amdgcn_sched_barrier(0);
+                if (kk + 1 < 8) {
+                    bv0 = bv1;
+                    av0_0 = av0_1;
+                    if constexpr (ROWS_PER_WAVE == 8) av1_0 = av1_1;
+                }
+            }
+            if (do_scale) {
+                const float bs0 = s_bsc[bsc_half][n_l + 0u];
+                const float bs1 = s_bsc[bsc_half][n_l + 1u];
+                const float bs2 = s_bsc[bsc_half][n_l + 2u];
+                const float bs3 = s_bsc[bsc_half][n_l + 3u];
+                #pragma unroll
+                for (int i = 0; i < ROWS_PER_WAVE; ++i) {
+                    acc_r[i][0] += t[i][0] * bs0;
+                    acc_r[i][1] += t[i][1] * bs1;
+                    acc_r[i][2] += t[i][2] * bs2;
+                    acc_r[i][3] += t[i][3] * bs3;
+                }
+            }
+        };
+
+        float t[ROWS_PER_WAVE][4];
+        #pragma unroll
+        for (int i = 0; i < ROWS_PER_WAVE; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) t[i][j] = 0.0f;
+
+        accum_k_range(0, 0u, split_half, t);
+        if (split_half) {
+            #pragma unroll
+            for (int i = 0; i < ROWS_PER_WAVE; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) t[i][j] = 0.0f;
+        }
+        accum_k_range(8, split_half ? 1u : 0u, true, t);
+    }
+
+    template <bool IS_MOE>
+    __device__ __forceinline__ void store(
+        uint64_t c_va,
+        uint32_t ldc,
+        uint32_t token_block_or_m0,
+        uint32_t n0,
+        uint32_t M,
+        uint32_t N,
+        uint32_t out_f32,
+        uint32_t output_topk,
+        uint32_t mul_topk_weight,
+        uint64_t topk_weights_va,
+        G_CPTR(float) topk_w,
+        const int32_t (&s_tok_rows)[IS_MOE ? BM : 1],
+        const int32_t (&s_tok_ids)[IS_MOE ? BM : 1]) const {
+        #pragma unroll
+        for (int i = 0; i < ROWS_PER_WAVE; ++i) {
+            const uint32_t mr = wave * static_cast<uint32_t>(ROWS_PER_WAVE) + static_cast<uint32_t>(i);
+            if constexpr (IS_MOE) {
+                const int32_t tr = s_tok_rows[mr];
+                if (tr >= 0 && static_cast<uint32_t>(tr) < M) {
+                    const int32_t tid_tok = s_tok_ids[mr];
+                    const float tw = (mul_topk_weight != 0u && topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t c = n0 + lane * 4u + static_cast<uint32_t>(j);
+                        if (c < N) {
+                            mxfp_store_moe_out(c_va, tr, tid_tok, N, c, acc_r[i][j] * tw, out_f32, output_topk);
+                        }
+                    }
+                }
+            } else {
+                const uint32_t r = token_block_or_m0 + mr;
+                if (r < M) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t c = n0 + lane * 4u + static_cast<uint32_t>(j);
+                        if (c < N) {
+                            mxfp_store_out(c_va, static_cast<uint64_t>(r) * ldc + c, acc_r[i][j], out_f32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+#if defined(HIX2_RDNA3)
+template <>
+struct MxfpTile32x64<true> {
+    uint32_t wm;
+    uint32_t wn;
+    uint32_t l16;
+    uint32_t lane;
+    hix2_f32x8 acc_f[2];
+
+    __device__ __forceinline__ void init(uint32_t, uint32_t wave, uint32_t l) {
+        wm = wave >> 1;      // 0..1 (16 rows each)
+        wn = wave & 1u;      // 0..1 (32 cols = 2 x 16)
+        l16 = l & 15u;
+        lane = l;
+        acc_f[0] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+        acc_f[1] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    template <int BK, int LDS_PAD>
+    __device__ __forceinline__ void compute_i8(
+        const int8_t (&s_a8)[32][BK + LDS_PAD],
+        const int8_t (&s_b8)[64][BK + LDS_PAD],
+        const float (&s_asc)[32],
+        const float (&s_bsc)[64]) {
+        hix2_i32x8 t0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        hix2_i32x8 t1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        const uint32_t rm = wm * 16u + l16;
+        const uint32_t rn0 = wn * 32u + l16;
+        const uint32_t rn1 = wn * 32u + 16u + l16;
+        #pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            const uint4 av = *reinterpret_cast<const uint4*>(&s_a8[rm][kk]);
+            const uint4 b0v = *reinterpret_cast<const uint4*>(&s_b8[rn0][kk]);
+            const uint4 b1v = *reinterpret_cast<const uint4*>(&s_b8[rn1][kk]);
+            const hix2_i32x4 af = {static_cast<int>(av.x), static_cast<int>(av.y), static_cast<int>(av.z), static_cast<int>(av.w)};
+            const hix2_i32x4 b0f = {static_cast<int>(b0v.x), static_cast<int>(b0v.y), static_cast<int>(b0v.z), static_cast<int>(b0v.w)};
+            const hix2_i32x4 b1f = {static_cast<int>(b1v.x), static_cast<int>(b1v.y), static_cast<int>(b1v.z), static_cast<int>(b1v.w)};
+            t0 = hix2_wmma_i32_s8(af, b0f, t0);
+            t1 = hix2_wmma_i32_s8(af, b1f, t1);
+        }
+        const uint32_t col0 = wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
+        const uint32_t col1 = col0 + 16u;
+        const float bs0 = s_bsc[col0];
+        const float bs1 = s_bsc[col1];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t r = wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
+            const float asc_v = s_asc[r];
+            acc_f[0][i] += static_cast<float>(t0[i]) * (bs0 * asc_v);
+            acc_f[1][i] += static_cast<float>(t1[i]) * (bs1 * asc_v);
+        }
+    }
+
+    template <int BK, int LDS_PAD>
+    __device__ __forceinline__ void compute_f16(
+        const uint16_t (&s_a16)[32][BK + LDS_PAD],
+        const uint16_t (&s_b16)[64][BK + LDS_PAD],
+        const float (&s_bsc)[64]) {
+        hix2_f32x8 t0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        hix2_f32x8 t1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        const uint32_t rm = wm * 16u + l16;
+        const uint32_t rn0 = wn * 32u + l16;
+        const uint32_t rn1 = wn * 32u + 16u + l16;
+        #pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            const v4u32 alo = *reinterpret_cast<const v4u32*>(&s_a16[rm][kk]);
+            const v4u32 ahi = *reinterpret_cast<const v4u32*>(&s_a16[rm][kk + 8]);
+            const v4u32 b0lo = *reinterpret_cast<const v4u32*>(&s_b16[rn0][kk]);
+            const v4u32 b0hi = *reinterpret_cast<const v4u32*>(&s_b16[rn0][kk + 8]);
+            const v4u32 b1lo = *reinterpret_cast<const v4u32*>(&s_b16[rn1][kk]);
+            const v4u32 b1hi = *reinterpret_cast<const v4u32*>(&s_b16[rn1][kk + 8]);
+            const hix2_f16x16 af = hix2_wmma_pack_f16x16(alo, ahi);
+            const hix2_f16x16 b0f = hix2_wmma_pack_f16x16(b0lo, b0hi);
+            const hix2_f16x16 b1f = hix2_wmma_pack_f16x16(b1lo, b1hi);
+            t0 = hix2_wmma_f32_f16(af, b0f, t0);
+            t1 = hix2_wmma_f32_f16(af, b1f, t1);
+        }
+        const uint32_t col0 = wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
+        const uint32_t col1 = col0 + 16u;
+        const float bs0 = s_bsc[col0];
+        const float bs1 = s_bsc[col1];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc_f[0][i] += t0[i] * bs0;
+            acc_f[1][i] += t1[i] * bs1;
+        }
+    }
+
+    template <int BK, int LDS_PAD, bool HasAsc, typename AscT>
+    __device__ __forceinline__ void compute_f16_opt_split(
+        const uint16_t (&s_a16)[32][BK + LDS_PAD],
+        const uint16_t (&s_b16)[64][BK + LDS_PAD],
+        const float (&s_bsc)[2][64],
+        const AscT& s_asc,
+        bool split_half) {
+        const uint32_t rm = wm * 16u + l16;
+        const uint32_t rn0 = wn * 32u + l16;
+        const uint32_t rn1 = wn * 32u + 16u + l16;
+        const v4u32 alo = *reinterpret_cast<const v4u32*>(&s_a16[rm][0]);
+        const v4u32 ahi = *reinterpret_cast<const v4u32*>(&s_a16[rm][8]);
+        const v4u32 b0lo = *reinterpret_cast<const v4u32*>(&s_b16[rn0][0]);
+        const v4u32 b0hi = *reinterpret_cast<const v4u32*>(&s_b16[rn0][8]);
+        const v4u32 b1lo = *reinterpret_cast<const v4u32*>(&s_b16[rn1][0]);
+        const v4u32 b1hi = *reinterpret_cast<const v4u32*>(&s_b16[rn1][8]);
+        const hix2_f32x8 z0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        const uint32_t col0 = wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
+        const uint32_t col1 = col0 + 16u;
+
+        if (!split_half) {
+            const hix2_f16x16 af = hix2_wmma_pack_f16x16(alo, ahi);
+            const hix2_f16x16 b0f = hix2_wmma_pack_f16x16(b0lo, b0hi);
+            const hix2_f16x16 b1f = hix2_wmma_pack_f16x16(b1lo, b1hi);
+            const hix2_f32x8 t0 = hix2_wmma_f32_f16(af, b0f, z0);
+            const hix2_f32x8 t1 = hix2_wmma_f32_f16(af, b1f, z0);
+            const float bs0 = s_bsc[0][col0];
+            const float bs1 = s_bsc[0][col1];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float asc_v = HasAsc ? s_asc[0][wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i))] : 1.0f;
+                acc_f[0][i] += HasAsc ? (t0[i] * (bs0 * asc_v)) : (t0[i] * bs0);
+                acc_f[1][i] += HasAsc ? (t1[i] * (bs1 * asc_v)) : (t1[i] * bs1);
+            }
+        } else {
+            const v4u32 zvec = {0, 0, 0, 0};
+            const hix2_f16x16 af_lo = hix2_wmma_pack_f16x16(alo, zvec);
+            const hix2_f16x16 b0_lo = hix2_wmma_pack_f16x16(b0lo, zvec);
+            const hix2_f16x16 b1_lo = hix2_wmma_pack_f16x16(b1lo, zvec);
+            const hix2_f32x8 t0_lo = hix2_wmma_f32_f16(af_lo, b0_lo, z0);
+            const hix2_f32x8 t1_lo = hix2_wmma_f32_f16(af_lo, b1_lo, z0);
+
+            const hix2_f16x16 af_hi = hix2_wmma_pack_f16x16(zvec, ahi);
+            const hix2_f16x16 b0_hi = hix2_wmma_pack_f16x16(zvec, b0hi);
+            const hix2_f16x16 b1_hi = hix2_wmma_pack_f16x16(zvec, b1hi);
+            const hix2_f32x8 t0_hi = hix2_wmma_f32_f16(af_hi, b0_hi, z0);
+            const hix2_f32x8 t1_hi = hix2_wmma_f32_f16(af_hi, b1_hi, z0);
+
+            const float bs0_lo = s_bsc[0][col0];
+            const float bs1_lo = s_bsc[0][col1];
+            const float bs0_hi = s_bsc[1][col0];
+            const float bs1_hi = s_bsc[1][col1];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t row_idx = wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
+                const float asc_lo = HasAsc ? s_asc[0][row_idx] : 1.0f;
+                const float asc_hi = HasAsc ? s_asc[1][row_idx] : 1.0f;
+                acc_f[0][i] += HasAsc
+                    ? (t0_lo[i] * (bs0_lo * asc_lo) + t0_hi[i] * (bs0_hi * asc_hi))
+                    : (t0_lo[i] * bs0_lo + t0_hi[i] * bs0_hi);
+                acc_f[1][i] += HasAsc
+                    ? (t1_lo[i] * (bs1_lo * asc_lo) + t1_hi[i] * (bs1_hi * asc_hi))
+                    : (t1_lo[i] * bs1_lo + t1_hi[i] * bs1_hi);
+            }
+        }
+    }
+
+    template <typename ArgsT>
+    __device__ __forceinline__ void store_dense(
+        const ArgsT& args, uint32_t m0, uint32_t n0, uint32_t M, uint32_t N) const {
+        const uint32_t c0 = n0 + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
+        const uint32_t c1 = c0 + 16u;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t r = m0 + wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
+            if (r < M) {
+                if (c0 < N) mxfp_store_out(args.c_va, static_cast<uint64_t>(r) * args.ldc + c0, acc_f[0][i], args.out_f32);
+                if (c1 < N) mxfp_store_out(args.c_va, static_cast<uint64_t>(r) * args.ldc + c1, acc_f[1][i], args.out_f32);
+            }
+        }
+    }
+
+    template <typename ArgsT>
+    __device__ __forceinline__ void store_moe(
+        const ArgsT& args,
+        uint32_t n0,
+        uint32_t N,
+        const int32_t (&s_tok_rows)[32],
+        const int32_t (&s_tok_ids)[32],
+        G_CPTR(float) topk_w) const {
+        const uint32_t c0 = n0 + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
+        const uint32_t c1 = c0 + 16u;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t mr = wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
+            const int32_t tr = s_tok_rows[mr];
+            if (tr >= 0 && static_cast<uint32_t>(tr) < args.size_m) {
+                const int32_t tid_tok = s_tok_ids[mr];
+                const float tw = (args.mul_topk_weight != 0u && args.topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
+                if (c0 < N) {
+                    mxfp_store_moe_out(
+                        args.c_va, tr, tid_tok, N, c0, acc_f[0][i] * tw, args.out_f32, args.output_topk);
+                }
+                if (c1 < N) {
+                    mxfp_store_moe_out(
+                        args.c_va, tr, tid_tok, N, c1, acc_f[1][i] * tw, args.out_f32, args.output_topk);
+                }
+            }
+        }
+    }
+};
+
+template <int BM>
+struct MxfpTileBn128<BM, true> {
+    static constexpr int WMMA_N_TILES = (BM == 64) ? 4 : ((BM == 32) ? 2 : 1);
+    uint32_t wm;
+    uint32_t wn;
+    uint32_t l16;
+    uint32_t lane;
+    hix2_f32x8 acc_f[WMMA_N_TILES];
+
+    __device__ __forceinline__ void init(uint32_t wave, uint32_t l) {
+        wm = (BM == 64) ? (wave >> 1) : ((BM == 32) ? (wave >> 2) : 0u);
+        wn = (BM == 64) ? (wave & 1u) : ((BM == 32) ? (wave & 3u) : wave);
+        l16 = l & 15u;
+        lane = l;
+        #pragma unroll
+        for (int nt = 0; nt < WMMA_N_TILES; ++nt) {
+            acc_f[nt] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+        }
+    }
+
+    __device__ __forceinline__ void compute_f16(
+        const uint32_t (&s_a)[16][BM + 4],
+        const uint32_t (&s_b)[16][128 + 8],
+        const float (&s_bsc)[2][128],
+        bool split_half) {
+        const uint32_t rm = wm * 16u + l16;
+        const hix2_f32x8 z0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        const uint32_t n_off = wn * (WMMA_N_TILES * 16u);
+        #pragma unroll
+        for (int h16 = 0; h16 < 2; ++h16) {
+            const int kb = h16 * 8;
+            const v4u32 alo = {s_a[kb + 0][rm], s_a[kb + 1][rm], s_a[kb + 2][rm], s_a[kb + 3][rm]};
+            const v4u32 ahi = {s_a[kb + 4][rm], s_a[kb + 5][rm], s_a[kb + 6][rm], s_a[kb + 7][rm]};
+            const hix2_f16x16 af = hix2_wmma_pack_f16x16(alo, ahi);
+            const uint32_t bsc_half = split_half ? static_cast<uint32_t>(h16) : 0u;
+            #pragma unroll
+            for (int nt = 0; nt < WMMA_N_TILES; ++nt) {
+                const uint32_t rn = n_off + static_cast<uint32_t>(nt) * 16u + l16;
+                const v4u32 blo = {s_b[kb + 0][rn], s_b[kb + 1][rn], s_b[kb + 2][rn], s_b[kb + 3][rn]};
+                const v4u32 bhi = {s_b[kb + 4][rn], s_b[kb + 5][rn], s_b[kb + 6][rn], s_b[kb + 7][rn]};
+                const hix2_f16x16 bf = hix2_wmma_pack_f16x16(blo, bhi);
+                const hix2_f32x8 t = hix2_wmma_f32_f16(af, bf, z0);
+                const float bs = s_bsc[bsc_half][n_off + static_cast<uint32_t>(nt) * 16u + static_cast<uint32_t>(hix2_wmma_col(lane))];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc_f[nt][i] += t[i] * bs;
+            }
+        }
+    }
+
+    template <bool IS_MOE>
+    __device__ __forceinline__ void store(
+        uint64_t c_va,
+        uint32_t ldc,
+        uint32_t token_block_or_m0,
+        uint32_t n0,
+        uint32_t M,
+        uint32_t N,
+        uint32_t out_f32,
+        uint32_t output_topk,
+        uint32_t mul_topk_weight,
+        uint64_t topk_weights_va,
+        G_CPTR(float) topk_w,
+        const int32_t (&s_tok_rows)[IS_MOE ? BM : 1],
+        const int32_t (&s_tok_ids)[IS_MOE ? BM : 1]) const {
+        const uint32_t col_base = n0 + wn * (WMMA_N_TILES * 16u) + static_cast<uint32_t>(hix2_wmma_col(lane));
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t mr = wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
+            if constexpr (IS_MOE) {
+                const int32_t tr = s_tok_rows[mr];
+                if (tr >= 0 && static_cast<uint32_t>(tr) < M) {
+                    const int32_t tid_tok = s_tok_ids[mr];
+                    const float tw = (mul_topk_weight != 0u && topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
+                    #pragma unroll
+                    for (int nt = 0; nt < WMMA_N_TILES; ++nt) {
+                        const uint32_t c = col_base + static_cast<uint32_t>(nt) * 16u;
+                        if (c < N) {
+                            mxfp_store_moe_out(c_va, tr, tid_tok, N, c, acc_f[nt][i] * tw, out_f32, output_topk);
+                        }
+                    }
+                }
+            } else {
+                const uint32_t r = token_block_or_m0 + mr;
+                if (r < M) {
+                    #pragma unroll
+                    for (int nt = 0; nt < WMMA_N_TILES; ++nt) {
+                        const uint32_t c = col_base + static_cast<uint32_t>(nt) * 16u;
+                        if (c < N) {
+                            mxfp_store_out(c_va, static_cast<uint64_t>(r) * ldc + c, acc_f[nt][i], out_f32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+#endif
+
 template <bool W4A8>
 __device__ __forceinline__ void kir_mxfp4_gemm_impl(Hix2Mxfp4GemmArgs args) {
     constexpr int BM = 32;
@@ -661,27 +1298,8 @@ __device__ __forceinline__ void kir_mxfp4_gemm_impl(Hix2Mxfp4GemmArgs args) {
     auto& s_a8 = lds.i8.a8;
     auto& s_b8 = lds.i8.b8;
 
-#if defined(HIX2_RDNA3)
-    const uint32_t wm = wave >> 1;      // 0..1 (16 rows each)
-    const uint32_t wn = wave & 1u;      // 0..1 (32 cols = 2 x 16)
-    const uint32_t l16 = lane & 15u;
-    hix2_f32x8 acc_f[2];
-    acc_f[0] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-    acc_f[1] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-#else
-    // RDNA2: 128 threads = 16 (M) x 8 (N), each thread computes 2 M rows x 8 N cols = 16 accumulators.
-    // Wait: keeping BM=32, BN=64 with 128 threads:
-    //   tx = tid & 15 (16 N groups * 4 cols = 64 cols)
-    //   ty = tid >> 4  (8 M groups * 4 rows = 32 rows)
-    //   4x4 tile = 16 FP32 accumulators -> very low VGPR!
-    const uint32_t tx = tid & 15u;
-    const uint32_t ty = tid >> 4;
-    float acc_r[4][4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) acc_r[i][j] = 0.0f;
-#endif
+    MxfpTile32x64<> tile;
+    tile.init(tid, wave, lane);
 
     G_CPTR(uint16_t) a16_g = reinterpret_cast<G_CPTR(uint16_t)>(args.a_va);
     G_CPTR(int8_t) a8_g = reinterpret_cast<G_CPTR(int8_t)>(args.a_va);
@@ -748,136 +1366,15 @@ __device__ __forceinline__ void kir_mxfp4_gemm_impl(Hix2Mxfp4GemmArgs args) {
         }
         __syncthreads();
 
-#if defined(HIX2_RDNA3)
         if constexpr (W4A8) {
-            hix2_i32x8 t0 = {0, 0, 0, 0, 0, 0, 0, 0};
-            hix2_i32x8 t1 = {0, 0, 0, 0, 0, 0, 0, 0};
-            const uint32_t rm = wm * 16u + l16;
-            const uint32_t rn0 = wn * 32u + l16;
-            const uint32_t rn1 = wn * 32u + 16u + l16;
-            #pragma unroll
-            for (int kk = 0; kk < BK; kk += 16) {
-                const uint4 av = *reinterpret_cast<const uint4*>(&s_a8[rm][kk]);
-                const uint4 b0v = *reinterpret_cast<const uint4*>(&s_b8[rn0][kk]);
-                const uint4 b1v = *reinterpret_cast<const uint4*>(&s_b8[rn1][kk]);
-                const hix2_i32x4 af = {static_cast<int>(av.x), static_cast<int>(av.y), static_cast<int>(av.z), static_cast<int>(av.w)};
-                const hix2_i32x4 b0f = {static_cast<int>(b0v.x), static_cast<int>(b0v.y), static_cast<int>(b0v.z), static_cast<int>(b0v.w)};
-                const hix2_i32x4 b1f = {static_cast<int>(b1v.x), static_cast<int>(b1v.y), static_cast<int>(b1v.z), static_cast<int>(b1v.w)};
-                t0 = hix2_wmma_i32_s8(af, b0f, t0);
-                t1 = hix2_wmma_i32_s8(af, b1f, t1);
-            }
-            const uint32_t col0 = wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
-            const uint32_t col1 = col0 + 16u;
-            const float bs0 = s_bsc[col0];
-            const float bs1 = s_bsc[col1];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint32_t r = wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
-                const float asc_v = s_asc[r];
-                acc_f[0][i] += static_cast<float>(t0[i]) * (bs0 * asc_v);
-                acc_f[1][i] += static_cast<float>(t1[i]) * (bs1 * asc_v);
-            }
+            tile.compute_i8<BK, LDS_PAD>(s_a8, s_b8, s_asc, s_bsc);
         } else {
-            hix2_f32x8 t0 = {0, 0, 0, 0, 0, 0, 0, 0};
-            hix2_f32x8 t1 = {0, 0, 0, 0, 0, 0, 0, 0};
-            const uint32_t rm = wm * 16u + l16;
-            const uint32_t rn0 = wn * 32u + l16;
-            const uint32_t rn1 = wn * 32u + 16u + l16;
-            #pragma unroll
-            for (int kk = 0; kk < BK; kk += 16) {
-                const v4u32 alo = *reinterpret_cast<const v4u32*>(&s_a16[rm][kk]);
-                const v4u32 ahi = *reinterpret_cast<const v4u32*>(&s_a16[rm][kk + 8]);
-                const v4u32 b0lo = *reinterpret_cast<const v4u32*>(&s_b16[rn0][kk]);
-                const v4u32 b0hi = *reinterpret_cast<const v4u32*>(&s_b16[rn0][kk + 8]);
-                const v4u32 b1lo = *reinterpret_cast<const v4u32*>(&s_b16[rn1][kk]);
-                const v4u32 b1hi = *reinterpret_cast<const v4u32*>(&s_b16[rn1][kk + 8]);
-                const hix2_f16x16 af = hix2_wmma_pack_f16x16(alo, ahi);
-                const hix2_f16x16 b0f = hix2_wmma_pack_f16x16(b0lo, b0hi);
-                const hix2_f16x16 b1f = hix2_wmma_pack_f16x16(b1lo, b1hi);
-                t0 = hix2_wmma_f32_f16(af, b0f, t0);
-                t1 = hix2_wmma_f32_f16(af, b1f, t1);
-            }
-            const uint32_t col0 = wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
-            const uint32_t col1 = col0 + 16u;
-            const float bs0 = s_bsc[col0];
-            const float bs1 = s_bsc[col1];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                acc_f[0][i] += t0[i] * bs0;
-                acc_f[1][i] += t1[i] * bs1;
-            }
+            tile.compute_f16<BK, LDS_PAD>(s_a16, s_b16, s_bsc);
         }
-#else
-        if constexpr (W4A8) {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                int32_t t[4] = {0, 0, 0, 0};
-                #pragma nounroll
-                for (int kk = 0; kk < BK; kk += 8) {
-                    const uint2 av = *reinterpret_cast<const uint2*>(&s_a8[ty * 4u + i][kk]);
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const uint2 bv = *reinterpret_cast<const uint2*>(&s_b8[tx * 4u + j][kk]);
-                        t[j] = sdot4_i8(static_cast<int32_t>(av.x), static_cast<int32_t>(bv.x), t[j]);
-                        t[j] = sdot4_i8(static_cast<int32_t>(av.y), static_cast<int32_t>(bv.y), t[j]);
-                    }
-                }
-                const float as_v = s_asc[ty * 4u + i];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    acc_r[i][j] += static_cast<float>(t[j]) * (as_v * s_bsc[tx * 4u + j]);
-                }
-            }
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                #pragma unroll
-                for (int kk = 0; kk < BK; kk += 4) {
-                    const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
-                        t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
-                        t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
-                    }
-                }
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    acc_r[i][j] += t[j] * s_bsc[tx * 4u + j];
-                }
-            }
-        }
-#endif
         __syncthreads();
     }
 
-#if defined(HIX2_RDNA3)
-    const uint32_t c0 = n0 + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
-    const uint32_t c1 = c0 + 16u;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t r = m0 + wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
-        if (r < M) {
-            if (c0 < N) mxfp_store_out(args.c_va, static_cast<uint64_t>(r) * args.ldc + c0, acc_f[0][i], args.out_f32);
-            if (c1 < N) mxfp_store_out(args.c_va, static_cast<uint64_t>(r) * args.ldc + c1, acc_f[1][i], args.out_f32);
-        }
-    }
-#else
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t r = m0 + ty * 4u + i;
-        if (r < M) {
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t c = n0 + tx * 4u + j;
-                if (c < N) {
-                    mxfp_store_out(args.c_va, static_cast<uint64_t>(r) * args.ldc + c, acc_r[i][j], args.out_f32);
-                }
-            }
-        }
-    }
-#endif
+    tile.store_dense(args, m0, n0, M, N);
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,22 +1546,8 @@ __device__ __forceinline__ void kir_mxfp4_moe_gemm_impl(Hix2Mxfp4MoeArgs args) {
     }
     __syncthreads();
 
-#if defined(HIX2_RDNA3)
-    const uint32_t wm = wave >> 1;
-    const uint32_t wn = wave & 1u;
-    const uint32_t l16 = lane & 15u;
-    hix2_f32x8 acc_f[2];
-    acc_f[0] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-    acc_f[1] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-#else
-    const uint32_t tx = tid & 15u;
-    const uint32_t ty = tid >> 4;
-    float acc_r[4][4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) acc_r[i][j] = 0.0f;
-#endif
+    MxfpTile32x64<> tile;
+    tile.init(tid, wave, lane);
 
     G_CPTR(uint16_t) a16_g = reinterpret_cast<G_CPTR(uint16_t)>(args.a_va);
     G_CPTR(uint4) bq_g = reinterpret_cast<G_CPTR(uint4)>(args.b_q_va) +
@@ -1107,98 +1590,12 @@ __device__ __forceinline__ void kir_mxfp4_moe_gemm_impl(Hix2Mxfp4MoeArgs args) {
         }
         __syncthreads();
 
-#if defined(HIX2_RDNA3)
-        hix2_f32x8 t0 = {0, 0, 0, 0, 0, 0, 0, 0};
-        hix2_f32x8 t1 = {0, 0, 0, 0, 0, 0, 0, 0};
-        const uint32_t rm = wm * 16u + l16;
-        const uint32_t rn0 = wn * 32u + l16;
-        const uint32_t rn1 = wn * 32u + 16u + l16;
-        #pragma unroll
-        for (int kk = 0; kk < BK; kk += 16) {
-            const v4u32 alo = *reinterpret_cast<const v4u32*>(&s_a16[rm][kk]);
-            const v4u32 ahi = *reinterpret_cast<const v4u32*>(&s_a16[rm][kk + 8]);
-            const v4u32 b0lo = *reinterpret_cast<const v4u32*>(&s_b16[rn0][kk]);
-            const v4u32 b0hi = *reinterpret_cast<const v4u32*>(&s_b16[rn0][kk + 8]);
-            const v4u32 b1lo = *reinterpret_cast<const v4u32*>(&s_b16[rn1][kk]);
-            const v4u32 b1hi = *reinterpret_cast<const v4u32*>(&s_b16[rn1][kk + 8]);
-            const hix2_f16x16 af = hix2_wmma_pack_f16x16(alo, ahi);
-            const hix2_f16x16 b0f = hix2_wmma_pack_f16x16(b0lo, b0hi);
-            const hix2_f16x16 b1f = hix2_wmma_pack_f16x16(b1lo, b1hi);
-            t0 = hix2_wmma_f32_f16(af, b0f, t0);
-            t1 = hix2_wmma_f32_f16(af, b1f, t1);
-        }
-        const uint32_t col0 = wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
-        const uint32_t col1 = col0 + 16u;
-        const float bs0 = s_bsc[col0];
-        const float bs1 = s_bsc[col1];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            acc_f[0][i] += t0[i] * bs0;
-            acc_f[1][i] += t1[i] * bs1;
-        }
-#else
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll
-            for (int kk = 0; kk < BK; kk += 4) {
-                const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
-                    t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
-                    t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
-                }
-            }
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                acc_r[i][j] += t[j] * s_bsc[tx * 4u + j];
-            }
-        }
-#endif
+        tile.compute_f16<BK, LDS_PAD>(s_a16, s_b16, s_bsc);
         __syncthreads();
     }
 
     G_CPTR(float) topk_w = reinterpret_cast<G_CPTR(float)>(args.topk_weights_va);
-#if defined(HIX2_RDNA3)
-    const uint32_t c0 = n0 + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
-    const uint32_t c1 = c0 + 16u;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t mr = wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
-        const int32_t tr = s_tok_rows[mr];
-        if (tr >= 0 && static_cast<uint32_t>(tr) < args.size_m) {
-            const int32_t tid_tok = s_tok_ids[mr];
-            const float tw = (args.mul_topk_weight != 0u && args.topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
-            if (c0 < N) {
-                mxfp_store_moe_out(
-                    args.c_va, tr, tid_tok, N, c0, acc_f[0][i] * tw, args.out_f32, args.output_topk);
-            }
-            if (c1 < N) {
-                mxfp_store_moe_out(
-                    args.c_va, tr, tid_tok, N, c1, acc_f[1][i] * tw, args.out_f32, args.output_topk);
-            }
-        }
-    }
-#else
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t mr = ty * 4u + i;
-        const int32_t tr = s_tok_rows[mr];
-        if (tr >= 0 && static_cast<uint32_t>(tr) < args.size_m) {
-            const int32_t tid_tok = s_tok_ids[mr];
-            const float tw = (args.mul_topk_weight != 0u && args.topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t c = n0 + tx * 4u + j;
-                if (c < N) {
-                    mxfp_store_moe_out(
-                        args.c_va, tr, tid_tok, N, c, acc_r[i][j] * tw, args.out_f32, args.output_topk);
-                }
-            }
-        }
-    }
-#endif
+    tile.store_moe(args, n0, N, s_tok_rows, s_tok_ids, topk_w);
 }
 
 // ---------------------------------------------------------------------------
@@ -1416,22 +1813,8 @@ __device__ __forceinline__ void kir_mxfp8_gemm_impl(Hix2Mxfp8GemmArgs args) {
     __shared__ float s_bsc[2][BN];
     __shared__ float s_asc[2][BM];
 
-#if defined(HIX2_RDNA3)
-    const uint32_t wm = wave >> 1;
-    const uint32_t wn = wave & 1u;
-    const uint32_t l16 = lane & 15u;
-    hix2_f32x8 acc_f[2];
-    acc_f[0] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-    acc_f[1] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-#else
-    const uint32_t tx = tid & 15u;
-    const uint32_t ty = tid >> 4;
-    float acc_r[4][4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) acc_r[i][j] = 0.0f;
-#endif
+    MxfpTile32x64<> tile;
+    tile.init(tid, wave, lane);
 
     G_CPTR(uint16_t) a16_g = reinterpret_cast<G_CPTR(uint16_t)>(args.a_va);
     G_CPTR(uint8_t) a8_g = reinterpret_cast<G_CPTR(uint8_t)>(args.a_va);
@@ -1526,153 +1909,11 @@ __device__ __forceinline__ void kir_mxfp8_gemm_impl(Hix2Mxfp8GemmArgs args) {
         }
         __syncthreads();
 
-#if defined(HIX2_RDNA3)
-        const uint32_t rm = wm * 16u + l16;
-        const uint32_t rn0 = wn * 32u + l16;
-        const uint32_t rn1 = wn * 32u + 16u + l16;
-        const v4u32 alo = *reinterpret_cast<const v4u32*>(&s_a16[rm][0]);
-        const v4u32 ahi = *reinterpret_cast<const v4u32*>(&s_a16[rm][8]);
-        const v4u32 b0lo = *reinterpret_cast<const v4u32*>(&s_b16[rn0][0]);
-        const v4u32 b0hi = *reinterpret_cast<const v4u32*>(&s_b16[rn0][8]);
-        const v4u32 b1lo = *reinterpret_cast<const v4u32*>(&s_b16[rn1][0]);
-        const v4u32 b1hi = *reinterpret_cast<const v4u32*>(&s_b16[rn1][8]);
-        const hix2_f32x8 z0 = {0, 0, 0, 0, 0, 0, 0, 0};
-        const uint32_t col0 = wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
-        const uint32_t col1 = col0 + 16u;
-
-        if (!split_half) {
-            const hix2_f16x16 af = hix2_wmma_pack_f16x16(alo, ahi);
-            const hix2_f16x16 b0f = hix2_wmma_pack_f16x16(b0lo, b0hi);
-            const hix2_f16x16 b1f = hix2_wmma_pack_f16x16(b1lo, b1hi);
-            const hix2_f32x8 t0 = hix2_wmma_f32_f16(af, b0f, z0);
-            const hix2_f32x8 t1 = hix2_wmma_f32_f16(af, b1f, z0);
-            const float bs0 = s_bsc[0][col0];
-            const float bs1 = s_bsc[0][col1];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float asc_v = W8A8 ? s_asc[0][wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i))] : 1.0f;
-                acc_f[0][i] += t0[i] * (bs0 * asc_v);
-                acc_f[1][i] += t1[i] * (bs1 * asc_v);
-            }
-        } else {
-            const v4u32 zvec = {0, 0, 0, 0};
-            const hix2_f16x16 af_lo = hix2_wmma_pack_f16x16(alo, zvec);
-            const hix2_f16x16 b0_lo = hix2_wmma_pack_f16x16(b0lo, zvec);
-            const hix2_f16x16 b1_lo = hix2_wmma_pack_f16x16(b1lo, zvec);
-            const hix2_f32x8 t0_lo = hix2_wmma_f32_f16(af_lo, b0_lo, z0);
-            const hix2_f32x8 t1_lo = hix2_wmma_f32_f16(af_lo, b1_lo, z0);
-
-            const hix2_f16x16 af_hi = hix2_wmma_pack_f16x16(zvec, ahi);
-            const hix2_f16x16 b0_hi = hix2_wmma_pack_f16x16(zvec, b0hi);
-            const hix2_f16x16 b1_hi = hix2_wmma_pack_f16x16(zvec, b1hi);
-            const hix2_f32x8 t0_hi = hix2_wmma_f32_f16(af_hi, b0_hi, z0);
-            const hix2_f32x8 t1_hi = hix2_wmma_f32_f16(af_hi, b1_hi, z0);
-
-            const float bs0_lo = s_bsc[0][col0];
-            const float bs1_lo = s_bsc[0][col1];
-            const float bs0_hi = s_bsc[1][col0];
-            const float bs1_hi = s_bsc[1][col1];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint32_t row_idx = wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
-                const float asc_lo = W8A8 ? s_asc[0][row_idx] : 1.0f;
-                const float asc_hi = W8A8 ? s_asc[1][row_idx] : 1.0f;
-                acc_f[0][i] += t0_lo[i] * (bs0_lo * asc_lo) + t0_hi[i] * (bs0_hi * asc_hi);
-                acc_f[1][i] += t1_lo[i] * (bs1_lo * asc_lo) + t1_hi[i] * (bs1_hi * asc_hi);
-            }
-        }
-#else
-        if (!split_half) {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                #pragma unroll
-                for (int kk = 0; kk < BK; kk += 4) {
-                    const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
-                        t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
-                        t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
-                    }
-                }
-                const float asc_v = W8A8 ? s_asc[0][ty * 4u + i] : 1.0f;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    acc_r[i][j] += t[j] * (s_bsc[0][tx * 4u + j] * asc_v);
-                }
-            }
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float asc0 = W8A8 ? s_asc[0][ty * 4u + i] : 1.0f;
-                const float asc1 = W8A8 ? s_asc[1][ty * 4u + i] : 1.0f;
-                {
-                    float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    #pragma unroll
-                    for (int kk = 0; kk < 8; kk += 4) {
-                        const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
-                            t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
-                            t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
-                        }
-                    }
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        acc_r[i][j] += t[j] * (s_bsc[0][tx * 4u + j] * asc0);
-                    }
-                }
-                {
-                    float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    #pragma unroll
-                    for (int kk = 8; kk < BK; kk += 4) {
-                        const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
-                            t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
-                            t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
-                        }
-                    }
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        acc_r[i][j] += t[j] * (s_bsc[1][tx * 4u + j] * asc1);
-                    }
-                }
-            }
-        }
-#endif
+        tile.compute_f16_opt_split<BK, LDS_PAD, W8A8>(s_a16, s_b16, s_bsc, s_asc, split_half);
         __syncthreads();
     }
 
-#if defined(HIX2_RDNA3)
-    const uint32_t c0 = n0 + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
-    const uint32_t c1 = c0 + 16u;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t r = m0 + wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
-        if (r < M) {
-            if (c0 < N) mxfp_store_out(args.c_va, static_cast<uint64_t>(r) * args.ldc + c0, acc_f[0][i], args.out_f32);
-            if (c1 < N) mxfp_store_out(args.c_va, static_cast<uint64_t>(r) * args.ldc + c1, acc_f[1][i], args.out_f32);
-        }
-    }
-#else
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t r = m0 + ty * 4u + i;
-        if (r < M) {
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t c = n0 + tx * 4u + j;
-                if (c < N) {
-                    mxfp_store_out(args.c_va, static_cast<uint64_t>(r) * args.ldc + c, acc_r[i][j], args.out_f32);
-                }
-            }
-        }
-    }
-#endif
+    tile.store_dense(args, m0, n0, M, N);
 }
 
 // ---------------------------------------------------------------------------
@@ -1852,22 +2093,8 @@ __device__ __forceinline__ void kir_mxfp8_moe_gemm_impl(Hix2Mxfp8MoeArgs args) {
     }
     __syncthreads();
 
-#if defined(HIX2_RDNA3)
-    const uint32_t wm = wave >> 1;
-    const uint32_t wn = wave & 1u;
-    const uint32_t l16 = lane & 15u;
-    hix2_f32x8 acc_f[2];
-    acc_f[0] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-    acc_f[1] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-#else
-    const uint32_t tx = tid & 15u;
-    const uint32_t ty = tid >> 4;
-    float acc_r[4][4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) acc_r[i][j] = 0.0f;
-#endif
+    MxfpTile32x64<> tile;
+    tile.init(tid, wave, lane);
 
     G_CPTR(uint16_t) a16_g = reinterpret_cast<G_CPTR(uint16_t)>(args.a_va);
     G_CPTR(uint4) bq_g = reinterpret_cast<G_CPTR(uint4)>(args.b_q_va) +
@@ -1923,160 +2150,12 @@ __device__ __forceinline__ void kir_mxfp8_moe_gemm_impl(Hix2Mxfp8MoeArgs args) {
         }
         __syncthreads();
 
-#if defined(HIX2_RDNA3)
-        const uint32_t rm = wm * 16u + l16;
-        const uint32_t rn0 = wn * 32u + l16;
-        const uint32_t rn1 = wn * 32u + 16u + l16;
-        const v4u32 alo = *reinterpret_cast<const v4u32*>(&s_a16[rm][0]);
-        const v4u32 ahi = *reinterpret_cast<const v4u32*>(&s_a16[rm][8]);
-        const v4u32 b0lo = *reinterpret_cast<const v4u32*>(&s_b16[rn0][0]);
-        const v4u32 b0hi = *reinterpret_cast<const v4u32*>(&s_b16[rn0][8]);
-        const v4u32 b1lo = *reinterpret_cast<const v4u32*>(&s_b16[rn1][0]);
-        const v4u32 b1hi = *reinterpret_cast<const v4u32*>(&s_b16[rn1][8]);
-        const hix2_f32x8 z0 = {0, 0, 0, 0, 0, 0, 0, 0};
-        const uint32_t col0 = wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
-        const uint32_t col1 = col0 + 16u;
-
-        if (!split_half) {
-            const hix2_f16x16 af = hix2_wmma_pack_f16x16(alo, ahi);
-            const hix2_f16x16 b0f = hix2_wmma_pack_f16x16(b0lo, b0hi);
-            const hix2_f16x16 b1f = hix2_wmma_pack_f16x16(b1lo, b1hi);
-            const hix2_f32x8 t0 = hix2_wmma_f32_f16(af, b0f, z0);
-            const hix2_f32x8 t1 = hix2_wmma_f32_f16(af, b1f, z0);
-            const float bs0 = s_bsc[0][col0];
-            const float bs1 = s_bsc[0][col1];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                acc_f[0][i] += t0[i] * bs0;
-                acc_f[1][i] += t1[i] * bs1;
-            }
-        } else {
-            const v4u32 zvec = {0, 0, 0, 0};
-            const hix2_f16x16 af_lo = hix2_wmma_pack_f16x16(alo, zvec);
-            const hix2_f16x16 b0_lo = hix2_wmma_pack_f16x16(b0lo, zvec);
-            const hix2_f16x16 b1_lo = hix2_wmma_pack_f16x16(b1lo, zvec);
-            const hix2_f32x8 t0_lo = hix2_wmma_f32_f16(af_lo, b0_lo, z0);
-            const hix2_f32x8 t1_lo = hix2_wmma_f32_f16(af_lo, b1_lo, z0);
-
-            const hix2_f16x16 af_hi = hix2_wmma_pack_f16x16(zvec, ahi);
-            const hix2_f16x16 b0_hi = hix2_wmma_pack_f16x16(zvec, b0hi);
-            const hix2_f16x16 b1_hi = hix2_wmma_pack_f16x16(zvec, b1hi);
-            const hix2_f32x8 t0_hi = hix2_wmma_f32_f16(af_hi, b0_hi, z0);
-            const hix2_f32x8 t1_hi = hix2_wmma_f32_f16(af_hi, b1_hi, z0);
-
-            const float bs0_lo = s_bsc[0][col0];
-            const float bs1_lo = s_bsc[0][col1];
-            const float bs0_hi = s_bsc[1][col0];
-            const float bs1_hi = s_bsc[1][col1];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                acc_f[0][i] += t0_lo[i] * bs0_lo + t0_hi[i] * bs0_hi;
-                acc_f[1][i] += t1_lo[i] * bs1_lo + t1_hi[i] * bs1_hi;
-            }
-        }
-#else
-        if (!split_half) {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                #pragma unroll
-                for (int kk = 0; kk < BK; kk += 4) {
-                    const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
-                        t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
-                        t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
-                    }
-                }
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    acc_r[i][j] += t[j] * s_bsc[0][tx * 4u + j];
-                }
-            }
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                {
-                    float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    #pragma unroll
-                    for (int kk = 0; kk < 8; kk += 4) {
-                        const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
-                            t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
-                            t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
-                        }
-                    }
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        acc_r[i][j] += t[j] * s_bsc[0][tx * 4u + j];
-                    }
-                }
-                {
-                    float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    #pragma unroll
-                    for (int kk = 8; kk < BK; kk += 4) {
-                        const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const uint2 bv = *reinterpret_cast<const uint2*>(&s_b16[tx * 4u + j][kk]);
-                            t[j] = hix2_dot2_u32(av.x, bv.x, t[j]);
-                            t[j] = hix2_dot2_u32(av.y, bv.y, t[j]);
-                        }
-                    }
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        acc_r[i][j] += t[j] * s_bsc[1][tx * 4u + j];
-                    }
-                }
-            }
-        }
-#endif
+        tile.compute_f16_opt_split<BK, LDS_PAD, false>(s_a16, s_b16, s_bsc, s_bsc, split_half);
         __syncthreads();
     }
 
     G_CPTR(float) topk_w = reinterpret_cast<G_CPTR(float)>(args.topk_weights_va);
-#if defined(HIX2_RDNA3)
-    const uint32_t c0 = n0 + wn * 32u + static_cast<uint32_t>(hix2_wmma_col(lane));
-    const uint32_t c1 = c0 + 16u;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t mr = wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
-        const int32_t tr = s_tok_rows[mr];
-        if (tr >= 0 && static_cast<uint32_t>(tr) < args.size_m) {
-            const int32_t tid_tok = s_tok_ids[mr];
-            const float tw = (args.mul_topk_weight != 0u && args.topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
-            if (c0 < N) {
-                mxfp_store_moe_out(
-                    args.c_va, tr, tid_tok, N, c0, acc_f[0][i] * tw, args.out_f32, args.output_topk);
-            }
-            if (c1 < N) {
-                mxfp_store_moe_out(
-                    args.c_va, tr, tid_tok, N, c1, acc_f[1][i] * tw, args.out_f32, args.output_topk);
-            }
-        }
-    }
-#else
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t mr = ty * 4u + i;
-        const int32_t tr = s_tok_rows[mr];
-        if (tr >= 0 && static_cast<uint32_t>(tr) < args.size_m) {
-            const int32_t tid_tok = s_tok_ids[mr];
-            const float tw = (args.mul_topk_weight != 0u && args.topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t c = n0 + tx * 4u + j;
-                if (c < N) {
-                    mxfp_store_moe_out(
-                        args.c_va, tr, tid_tok, N, c, acc_r[i][j] * tw, args.out_f32, args.output_topk);
-                }
-            }
-        }
-    }
-#endif
+    tile.store_moe(args, n0, N, s_tok_rows, s_tok_ids, topk_w);
 }
 
 // ---------------------------------------------------------------------------
@@ -2142,25 +2221,8 @@ __device__ __forceinline__ void kir_mxfp_bn128_core_impl(
         __syncthreads();
     }
 
-#if defined(HIX2_RDNA3)
-    constexpr int WMMA_N_TILES = (BM == 64) ? 4 : ((BM == 32) ? 2 : 1);
-    const uint32_t wm = (BM == 64) ? (wave >> 1) : ((BM == 32) ? (wave >> 2) : 0u);
-    const uint32_t wn = (BM == 64) ? (wave & 1u) : ((BM == 32) ? (wave & 3u) : wave);
-    const uint32_t l16 = lane & 15u;
-    hix2_f32x8 acc_f[WMMA_N_TILES];
-    #pragma unroll
-    for (int nt = 0; nt < WMMA_N_TILES; ++nt) {
-        acc_f[nt] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-    }
-#else
-    constexpr int ROWS_PER_WAVE = BM / 8;
-    constexpr int ROWS_STEP = (ROWS_PER_WAVE < 4) ? ROWS_PER_WAVE : 4;
-    float acc_r[ROWS_PER_WAVE][4];
-    #pragma unroll
-    for (int i = 0; i < ROWS_PER_WAVE; ++i)
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) acc_r[i][j] = 0.0f;
-#endif
+    MxfpTileBn128<BM> tile;
+    tile.init(wave, lane);
 
     G_CPTR(uint16_t) a16_g = reinterpret_cast<G_CPTR(uint16_t)>(a_va);
     G_CPTR(uint8_t) bsc8_g = reinterpret_cast<G_CPTR(uint8_t)>(b_scale_va);
@@ -2260,171 +2322,13 @@ __device__ __forceinline__ void kir_mxfp_bn128_core_impl(
         }
         __syncthreads();
 
-#if defined(HIX2_RDNA3)
-        const uint32_t rm = wm * 16u + l16;
-        const hix2_f32x8 z0 = {0, 0, 0, 0, 0, 0, 0, 0};
-        const uint32_t n_off = wn * (WMMA_N_TILES * 16u);
-        #pragma unroll
-        for (int h16 = 0; h16 < 2; ++h16) {
-            const int kb = h16 * 8;
-            const v4u32 alo = {s_a[kb + 0][rm], s_a[kb + 1][rm], s_a[kb + 2][rm], s_a[kb + 3][rm]};
-            const v4u32 ahi = {s_a[kb + 4][rm], s_a[kb + 5][rm], s_a[kb + 6][rm], s_a[kb + 7][rm]};
-            const hix2_f16x16 af = hix2_wmma_pack_f16x16(alo, ahi);
-            const uint32_t bsc_half = split_half ? static_cast<uint32_t>(h16) : 0u;
-            #pragma unroll
-            for (int nt = 0; nt < WMMA_N_TILES; ++nt) {
-                const uint32_t rn = n_off + static_cast<uint32_t>(nt) * 16u + l16;
-                const v4u32 blo = {s_b[kb + 0][rn], s_b[kb + 1][rn], s_b[kb + 2][rn], s_b[kb + 3][rn]};
-                const v4u32 bhi = {s_b[kb + 4][rn], s_b[kb + 5][rn], s_b[kb + 6][rn], s_b[kb + 7][rn]};
-                const hix2_f16x16 bf = hix2_wmma_pack_f16x16(blo, bhi);
-                const hix2_f32x8 t = hix2_wmma_f32_f16(af, bf, z0);
-                const float bs = s_bsc[bsc_half][n_off + static_cast<uint32_t>(nt) * 16u + static_cast<uint32_t>(hix2_wmma_col(lane))];
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) acc_f[nt][i] += t[i] * bs;
-            }
-        }
-#else
-        const uint32_t m_w = wave * static_cast<uint32_t>(ROWS_PER_WAVE);
-        const uint32_t n_l = lane * 4u;
-        auto load_a_vec = [&](uint32_t kb, uint32_t r_off) __attribute__((always_inline)) -> uint4 {
-            if constexpr (ROWS_PER_WAVE == 2) {
-                const uint2 v2 = *reinterpret_cast<const uint2*>(&s_a[kb][r_off]);
-                return make_uint4(v2.x, v2.y, 0u, 0u);
-            } else {
-                return *reinterpret_cast<const uint4*>(&s_a[kb][r_off]);
-            }
-        };
-        auto dot2_4x4 = [&](float (&dst)[ROWS_PER_WAVE][4], int r_off, uint4 av, uint4 bv) __attribute__((always_inline)) {
-            #pragma unroll
-            for (int mi = 0; mi < ROWS_STEP; ++mi) {
-                const uint32_t aw = (mi == 0) ? av.x : ((mi == 1) ? av.y : ((mi == 2) ? av.z : av.w));
-                dst[r_off + mi][0] = hix2_dot2_u32(aw, bv.x, dst[r_off + mi][0]);
-                dst[r_off + mi][1] = hix2_dot2_u32(aw, bv.y, dst[r_off + mi][1]);
-                dst[r_off + mi][2] = hix2_dot2_u32(aw, bv.z, dst[r_off + mi][2]);
-                dst[r_off + mi][3] = hix2_dot2_u32(aw, bv.w, dst[r_off + mi][3]);
-            }
-        };
-        auto accum_k_range = [&](int k_beg, uint32_t bsc_half, bool do_scale, float (&t)[ROWS_PER_WAVE][4]) __attribute__((always_inline)) {
-            uint4 bv0 = *reinterpret_cast<const uint4*>(&s_b[k_beg][n_l]);
-            uint4 av0_0 = load_a_vec(static_cast<uint32_t>(k_beg), m_w);
-            uint4 av1_0 = (ROWS_PER_WAVE == 8) ? load_a_vec(static_cast<uint32_t>(k_beg), m_w + 4u) : make_uint4(0u, 0u, 0u, 0u);
-            #pragma unroll
-            for (int kk = 0; kk < 8; ++kk) {
-                uint4 bv1, av0_1, av1_1;
-                if (kk + 1 < 8) {
-                    const uint32_t kn = static_cast<uint32_t>(k_beg + kk + 1);
-                    bv1 = *reinterpret_cast<const uint4*>(&s_b[kn][n_l]);
-                    av0_1 = load_a_vec(kn, m_w);
-                    if constexpr (ROWS_PER_WAVE == 8) {
-                        av1_1 = load_a_vec(kn, m_w + 4u);
-                    }
-                }
-                __builtin_amdgcn_sched_barrier(0);
-                dot2_4x4(t, 0, av0_0, bv0);
-                if constexpr (ROWS_PER_WAVE == 8) dot2_4x4(t, 4, av1_0, bv0);
-                __builtin_amdgcn_sched_barrier(0);
-                if (kk + 1 < 8) {
-                    bv0 = bv1;
-                    av0_0 = av0_1;
-                    if constexpr (ROWS_PER_WAVE == 8) av1_0 = av1_1;
-                }
-            }
-            if (do_scale) {
-                const float bs0 = s_bsc[bsc_half][n_l + 0u];
-                const float bs1 = s_bsc[bsc_half][n_l + 1u];
-                const float bs2 = s_bsc[bsc_half][n_l + 2u];
-                const float bs3 = s_bsc[bsc_half][n_l + 3u];
-                #pragma unroll
-                for (int i = 0; i < ROWS_PER_WAVE; ++i) {
-                    acc_r[i][0] += t[i][0] * bs0;
-                    acc_r[i][1] += t[i][1] * bs1;
-                    acc_r[i][2] += t[i][2] * bs2;
-                    acc_r[i][3] += t[i][3] * bs3;
-                }
-            }
-        };
-
-        float t[ROWS_PER_WAVE][4];
-        #pragma unroll
-        for (int i = 0; i < ROWS_PER_WAVE; ++i)
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) t[i][j] = 0.0f;
-
-        accum_k_range(0, 0u, split_half, t);
-        if (split_half) {
-            #pragma unroll
-            for (int i = 0; i < ROWS_PER_WAVE; ++i)
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) t[i][j] = 0.0f;
-        }
-        accum_k_range(8, split_half ? 1u : 0u, true, t);
-#endif
+        tile.compute_f16(s_a, s_b, s_bsc, split_half);
         __syncthreads();
     }
 
     G_CPTR(float) topk_w = reinterpret_cast<G_CPTR(float)>(topk_weights_va);
-#if defined(HIX2_RDNA3)
-    const uint32_t col_base = n0 + wn * (WMMA_N_TILES * 16u) + static_cast<uint32_t>(hix2_wmma_col(lane));
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t mr = wm * 16u + static_cast<uint32_t>(hix2_wmma_row(lane, i));
-        if constexpr (IS_MOE) {
-            const int32_t tr = s_tok_rows[mr];
-            if (tr >= 0 && static_cast<uint32_t>(tr) < M) {
-                const int32_t tid_tok = s_tok_ids[mr];
-                const float tw = (mul_topk_weight != 0u && topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
-                #pragma unroll
-                for (int nt = 0; nt < WMMA_N_TILES; ++nt) {
-                    const uint32_t c = col_base + static_cast<uint32_t>(nt) * 16u;
-                    if (c < N) {
-                        mxfp_store_moe_out(c_va, tr, tid_tok, N, c, acc_f[nt][i] * tw, out_f32, output_topk);
-                    }
-                }
-            }
-        } else {
-            const uint32_t r = token_block_or_m0 + mr;
-            if (r < M) {
-                #pragma unroll
-                for (int nt = 0; nt < WMMA_N_TILES; ++nt) {
-                    const uint32_t c = col_base + static_cast<uint32_t>(nt) * 16u;
-                    if (c < N) {
-                        mxfp_store_out(c_va, static_cast<uint64_t>(r) * ldc + c, acc_f[nt][i], out_f32);
-                    }
-                }
-            }
-        }
-    }
-#else
-    #pragma unroll
-    for (int i = 0; i < ROWS_PER_WAVE; ++i) {
-        const uint32_t mr = wave * static_cast<uint32_t>(ROWS_PER_WAVE) + static_cast<uint32_t>(i);
-        if constexpr (IS_MOE) {
-            const int32_t tr = s_tok_rows[mr];
-            if (tr >= 0 && static_cast<uint32_t>(tr) < M) {
-                const int32_t tid_tok = s_tok_ids[mr];
-                const float tw = (mul_topk_weight != 0u && topk_weights_va != 0ull) ? topk_w[tid_tok] : 1.0f;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint32_t c = n0 + lane * 4u + static_cast<uint32_t>(j);
-                    if (c < N) {
-                        mxfp_store_moe_out(c_va, tr, tid_tok, N, c, acc_r[i][j] * tw, out_f32, output_topk);
-                    }
-                }
-            }
-        } else {
-            const uint32_t r = token_block_or_m0 + mr;
-            if (r < M) {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint32_t c = n0 + lane * 4u + static_cast<uint32_t>(j);
-                    if (c < N) {
-                        mxfp_store_out(c_va, static_cast<uint64_t>(r) * ldc + c, acc_r[i][j], out_f32);
-                    }
-                }
-            }
-        }
-    }
-#endif
+    tile.template store<IS_MOE>(
+        c_va, ldc, token_block_or_m0, n0, M, N, out_f32, output_topk, mul_topk_weight, topk_weights_va, topk_w, s_tok_rows, s_tok_ids);
 }
 
 template <bool IS_FP8, typename ArgsT>

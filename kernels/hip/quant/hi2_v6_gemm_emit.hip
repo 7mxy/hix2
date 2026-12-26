@@ -255,155 +255,87 @@ void hix2_v6_gemv_a8_plain8_soa_m8(Hix2V5GemvA8Args args) {
     v6_gemv_a8_plain8_soa_dense_impl<8>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(128, 2)
-#else
-extern "C" __global__ __launch_bounds__(64, 4)
-#endif
+extern "C" __global__ __launch_bounds__(hix2_kir::kV6GemmA8Threads, hix2_kir::kV6GemmA8MinBlocks)
 void hix2_v6_gemm_a8(Hix2V5GemmA8Args args) {
     v6_gemm_a8_impl<32, false>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(128, 2)
-#else
-extern "C" __global__ __launch_bounds__(64, 4)
-#endif
+extern "C" __global__ __launch_bounds__(hix2_kir::kV6GemmA8Threads, hix2_kir::kV6GemmA8MinBlocks)
 void hix2_v6_gemm_a8_splitk(Hix2V5GemmA8Args args) {
     v6_gemm_a8_impl<32, true>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(128, 2)
-#else
-extern "C" __global__ __launch_bounds__(64, 8)
-#endif
+extern "C" __global__ __launch_bounds__(hix2_kir::kV6GemmA8Threads, hix2_kir::kV6GemmA8Bm16Blocks)
 void hix2_v6_gemm_a8_bm16(Hix2V5GemmA8Args args) {
     v6_gemm_a8_impl<16, false>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(128, 2)
-#else
-extern "C" __global__ __launch_bounds__(64, 8)
-#endif
+extern "C" __global__ __launch_bounds__(hix2_kir::kV6GemmA8Threads, hix2_kir::kV6GemmA8Bm16Blocks)
 void hix2_v6_gemm_a8_bm16_splitk(Hix2V5GemmA8Args args) {
     v6_gemm_a8_impl<16, true>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(128, 1)
-#else
-extern "C" __global__ __launch_bounds__(128, 2)
-#endif
+extern "C" __global__ __launch_bounds__(128, hix2_kir::kV6GemmA8Bm64Blocks)
 void hix2_v6_gemm_a8_bm64(Hix2V5GemmA8Args args) {
     v6_gemm_a8_impl<64, false>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(128, 1)
-#else
-extern "C" __global__ __launch_bounds__(128, 2)
-#endif
+extern "C" __global__ __launch_bounds__(128, hix2_kir::kV6GemmA8Bm64Blocks)
 void hix2_v6_gemm_a8_bm64_splitk(Hix2V5GemmA8Args args) {
     v6_gemm_a8_impl<64, true>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_gemm_a8_bm64_bn128(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm64_bn128_impl<0>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_gemm_a8_bm64_bn128_plain8(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm64_bn128_impl<1>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_gemm_a8_bm64_bn128_cid9(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm64_bn128_impl<2>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_gemm_a8_bm64_bn128_cid18(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm64_bn128_impl<3>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_gemm_a8_bm64_bn128_cid2(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm64_bn128_impl<4>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_gemm_a8_bm64_bn128_cid5(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm64_bn128_impl<5>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_gemm_a8_bm64_bn128_soa(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm64_bn128_impl<6>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(128)
-#else
-extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(128) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_gemm_a8_bm32_bn128(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm32_bn128_impl<0>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(128)
-#else
-extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(128) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_gemm_a8_bm32_bn128_plain8(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm32_bn128_impl<1>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(128)
-#else
-extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(128) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_gemm_a8_bm32_bn128_cid9(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm32_bn128_impl<2>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(128)
-#else
-extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(128) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_gemm_a8_bm32_bn128_soa(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm32_bn128_impl<6>(args);
 }
@@ -428,119 +360,67 @@ void hix2_v6_decode_to_i8_soa_coop(Hix2V6DecodeToI8Args args) {
     hix2_kir::kir_v6_decode_to_i8_soa_coop_impl(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
 void hix2_v6_pf_dot4_64x128x64(Hix2V6PfDot4Args args) {
     hix2_kir::kir_v6_pf_dot4_64x128x64_impl<false, false>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_pf_dot4_64x128x64_blk(Hix2V6PfDot4Args args) {
     hix2_kir::kir_v6_pf_dot4_64x128x64_impl<true, false>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
 void hix2_v6_pf_dot4_64x128x64_splitk(Hix2V6PfDot4Args args) {
     hix2_kir::kir_v6_pf_dot4_64x128x64_impl<false, true>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_pf_dot4_64x128x64_blk_splitk(Hix2V6PfDot4Args args) {
     hix2_kir::kir_v6_pf_dot4_64x128x64_impl<true, true>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
 void hix2_v6_pf_dot4_64x128x64_plain8(Hix2V5GemmA8Args args) {
     hix2_kir::kir_v6_pf_dot4_64x128x64_plain8_impl(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
 void hix2_v6_pf_dot4_32x128x64_cid2(Hix2V5GemmA8Args args) {
     hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<2>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
 void hix2_v6_pf_dot4_32x128x64_cid5(Hix2V5GemmA8Args args) {
     hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<5>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
 void hix2_v6_pf_dot4_32x128x64_cid6(Hix2V5GemmA8Args args) {
     hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<6>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
 void hix2_v6_pf_dot4_32x128x64_cid17(Hix2V5GemmA8Args args) {
     hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<17>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 16)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 16)
 void hix2_v6_pf_dot4_32x128x64_soa_fast(Hix2V5GemmA8Args args) {
     hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<-2>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_pf_dot4_32x128x64_soa(Hix2V5GemmA8Args args) {
     hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<-1>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 16)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 16)
 void hix2_v6_pf_dot4_32x128x64_soa_fast_dual(Hix2V6GemmA8DualArgs args) {
     hix2_kir::kir_v6_pf_dot4_bm_soa_fast_dual_impl<32>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_pf_dot4_64x128x64_soa_fast(Hix2V6GemmA8DualArgs args) {
     hix2_kir::kir_v6_pf_dot4_bm_soa_fast_dual_impl<64>(args);
 }

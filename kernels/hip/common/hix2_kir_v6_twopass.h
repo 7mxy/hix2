@@ -11,36 +11,29 @@
 
 namespace hix2_kir {
 
-inline constexpr int kV6SchedValu = 0x0002;
-inline constexpr int kV6SchedWmma = 0x0008;
-inline constexpr int kV6SchedDsRead = 0x0100;
-inline constexpr int kV6SchedMma = kTargetArch.has_wmma_f16 ? kV6SchedWmma : kV6SchedValu;
+inline constexpr int kV6SchedValu = kir_sched_mask::kValu;
+inline constexpr int kV6SchedWmma = kir_sched_mask::kWmma;
+inline constexpr int kV6SchedDsRead = kir_sched_mask::kDsRead;
+inline constexpr int kV6SchedMma = kir_mma_sched_mask();
+
+// Capability-driven launch bounds for HI2 v6 A8 GEMM wrappers (RDNA3+ WMMA vs RDNA1/2 dot4).
+inline constexpr int kV6GemmA8Threads = kTargetArch.has_wmma_i8 ? 128 : 64;
+inline constexpr int kV6GemmA8MinBlocks = kTargetArch.has_wmma_i8 ? 2 : 4;
+inline constexpr int kV6GemmA8Bm16Blocks = kTargetArch.has_wmma_i8 ? 2 : 8;
+inline constexpr int kV6GemmA8Bm64Blocks = kTargetArch.has_wmma_i8 ? 1 : 2;
+
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
+#define HIX2_V6_NO_WMMA_WAVES_PER_EU(min_w, max_w) __attribute__((amdgpu_waves_per_eu(min_w, max_w)))
+#else
+#define HIX2_V6_NO_WMMA_WAVES_PER_EU(min_w, max_w)
+#endif
 
 template <int HighPrio = 1>
-struct V6SetPrioScope {
-    __device__ __forceinline__ V6SetPrioScope() {
-#if defined(HIX2_RDNA)
-        if constexpr (HighPrio > 0) {
-            __builtin_amdgcn_s_setprio(static_cast<short>(HighPrio));
-        }
-#endif
-    }
-    __device__ __forceinline__ ~V6SetPrioScope() {
-#if defined(HIX2_RDNA)
-        if constexpr (HighPrio > 0) {
-            __builtin_amdgcn_s_setprio(0);
-        }
-#endif
-    }
-    V6SetPrioScope(const V6SetPrioScope&) = delete;
-    V6SetPrioScope& operator=(const V6SetPrioScope&) = delete;
-};
+using V6SetPrioScope = KirSetPrioScope<HighPrio>;
 
 template <int Mask, int Count, int SyncId = 1>
 __device__ __forceinline__ void v6_sched_group() {
-#if defined(HIX2_RDNA)
-    __builtin_amdgcn_sched_group_barrier(Mask, Count, SyncId);
-#endif
+    kir_sched_group<Mask, Count, SyncId>();
 }
 
 // Pass 1 (non-SoA / mixed CIDs / cb3): cooperative Wave32 tile decode into row-major int8[ns, K].
@@ -2586,38 +2579,22 @@ __device__ __forceinline__ void kir_v6_pf_dot4_bm_soa_fast_dual_impl(Hix2V6GemmA
 } // namespace hix2_kir
 
 #ifndef HIX2_NO_V6_TWOPASS_BM32_WRAPPERS
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
 void hix2_v6_pf_dot4_32x128x64(Hix2V6PfDot4Args args) {
     hix2_kir::kir_v6_pf_dot4_32x128x64_impl<false, false>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_pf_dot4_32x128x64_blk(Hix2V6PfDot4Args args) {
     hix2_kir::kir_v6_pf_dot4_32x128x64_impl<true, false>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 10)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(10, 10)
 void hix2_v6_pf_dot4_32x128x64_splitk(Hix2V6PfDot4Args args) {
     hix2_kir::kir_v6_pf_dot4_32x128x64_impl<false, true>(args);
 }
 
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
-#endif
+extern "C" __global__ __launch_bounds__(256) HIX2_V6_NO_WMMA_WAVES_PER_EU(8, 8)
 void hix2_v6_pf_dot4_32x128x64_blk_splitk(Hix2V6PfDot4Args args) {
     hix2_kir::kir_v6_pf_dot4_32x128x64_impl<true, true>(args);
 }

@@ -663,6 +663,9 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.serve_port = std.fmt.parseInt(u16, raw_port, 10) catch return error.InvalidArgs;
     } else if (std.mem.eql(u8, sp.flag, "--served-model-name")) {
         c.served_model_name_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
+        // serve already passes prefill_chunk_opt to the DS41 engine; the flag was only parsed by `test`.
+        c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
     } else if (std.mem.eql(u8, sp.flag, "--max-seq-len")) {
         c.max_seq_len_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 128, std.math.maxInt(usize));
     } else if (std.mem.eql(u8, sp.flag, "--max-active-seqs")) {
@@ -1229,7 +1232,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --iters <n>                       Iterations for microbenchmarks (default: 200)
             \\  --ref <path>                      Reference tensor/binary path
             \\  --prefill-len <n>                 Prefill test length (default: 16384)
-            \\  --prefill-chunk <32..2048>        Prefill chunk size
+            \\  --prefill-chunk <32..4096>        Prefill chunk size
             \\  --golden-dir <dir>                Golden dir (lfm3; qwen4-vision requires --model <local-hf-checkpoint-dir> with config.json)
             \\  --vision-golden-dir <dir>         LFM3 vision golden directory
             \\  --video-golden-dir <dir>          LFM3 video golden directory

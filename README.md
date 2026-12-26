@@ -118,7 +118,6 @@ Full directory map: [docs/README.md](docs/README.md)
 - [MANUAL.md](docs/MANUAL.md) · [ENV_VARS.md](docs/ENV_VARS.md) — CLI flags, `HIX2_*` env vars, API endpoints, and troubleshooting
 - [OMP_AND_FREEHAND.md](docs/OMP_AND_FREEHAND.md) — OMP (`19.8.12`), FreeHand (`freehand-ai`), and 6-family tool/reasoning setup
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — `DeviceHAL` (`/dev/kfd` AQL, Metal 4/NAX, CPU SIMD), `hix2-kir`, `KirKvO1`, caches, and media
-- [ROADMAP.md](ROADMAP.md) — Post-`v0.6.0` roadmap (RDNA1/2/3, Metal 4/NAX, CPU SIMD)
 - [BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md) — Full receipts, post-`v0.6.0` milestones, and benchmark standard
 - [guides/spotlight-and-decisions.md](docs/guides/spotlight-and-decisions.md) · [architecture/spotlight.md](docs/architecture/spotlight.md) — `/v1/spotlight` and `/v1/decisions`
 - [specs/kir.md](docs/specs/kir.md) · [guides/kir-portability.md](docs/guides/kir-portability.md) · [KIR_GLP_V3_V4_SPEC.md](docs/KIR_GLP_V3_V4_SPEC.md) — HIX2-KIR IR, RDNA1/2/3 portability, and GLP v1–v5 / ASP

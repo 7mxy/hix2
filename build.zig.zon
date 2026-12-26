@@ -13,6 +13,5 @@
         "src",
         "docs",
         "README.md",
-        "ROADMAP.md",
     },
 }

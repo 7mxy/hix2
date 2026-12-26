@@ -189,4 +189,3 @@ Do **not** abstract persistent loop or barrier state machines; allow only surgic
 - [`../specs/kir.md`](../specs/kir.md) — HIX2-KIR Micro-IR, solver invariants, and migration map
 - [`../guides/kir-portability.md`](../guides/kir-portability.md) — 5-rule write-once checklist for Wave32 `hix2-kir` kernels
 - [`../kir_formal_verification.md`](../kir_formal_verification.md) — AMDGCN Wave32 formal verification blueprint
-- [`../../ROADMAP.md`](../../ROADMAP.md) — Tracking for Waves 0–5 and opportunistic dedup guidance

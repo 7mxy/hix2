@@ -36,9 +36,9 @@ flowchart LR
 
 ---
 
-## 1A. Post-`v0.6.0` Verified Milestones (from `ROADMAP.md` / `origin/main`)
+## 1A. Post-`v0.6.0` Verified Milestones (from merged `origin/main` PRs)
 
-Exact numbers recorded in [`ROADMAP.md`](../ROADMAP.md) for merged PRs through `32d4a2b4` (see [`ROADMAP.md`](../ROADMAP.md) for full scope and pending follow-ups):
+Exact numbers recorded for merged `origin/main` PRs through `32d4a2b4`:
 
 | Milestone / PR | Scope | Verified Result |
 |---|---|---|

@@ -10,7 +10,7 @@ Hardware scope: **AMD RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Engine architecture: `DeviceHAL` (`/dev/kfd` AQL, Metal 4/NAX, CPU SIMD), `hix2-kir`, memory/offload/prefix caching, `KirKvO1`, media pipelines, model families, repo layout |
 | [BENCHMARKS.md](BENCHMARKS.md) | Verified hardware receipts, post-`v0.6.0` milestone numbers, parity gates, and concurrency/vision/CPU results |
 | [ENV_VARS.md](ENV_VARS.md) | Complete `HIX2_*` and external (`HF_*`, `HOME`) environment variable inventory |
-| [OMP_AND_FREEHAND.md](OMP_AND_FREEHAND.md) | Integrating `hix2` with OMP (`19.8.12`) and Microsoft FreeHand (`freehand-ai`), plus 6-family native tool/reasoning syntax *(path pinned by `ROADMAP.md`)* |
+| [OMP_AND_FREEHAND.md](OMP_AND_FREEHAND.md) | Integrating `hix2` with OMP (`19.8.12`) and Microsoft FreeHand (`freehand-ai`), plus 6-family native tool/reasoning syntax |
 
 ## Guides (`docs/guides/`)
 
@@ -52,7 +52,6 @@ Generated from AMD machine-readable ISA XMLs via [`tools/query_isa.py`](../tools
 ## Repository-Root Docs
 
 - [../README.md](../README.md) — Overview, quick start, models, formats, and headline numbers
-- [../ROADMAP.md](../ROADMAP.md) — Post-`v0.6.0` completed milestones, active Draft PRs, and remaining targets
 - [../BENCHMARKING.md](../BENCHMARKING.md) — Mandatory `64K–262K+` workload matrix, Stage A/B gates, and validity rules
 - [../CONTRIBUTING.md](../CONTRIBUTING.md) — Contributor workflow, ROCm `10.2.0`/`7.14` toolchain parity, and PR gates
 - [../AGENTS.md](../AGENTS.md) — Repository invariants and hardware operational rules

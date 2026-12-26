@@ -218,7 +218,7 @@ Full normative contract: **[docs/KIR_GLP_V3_V4_SPEC.md](../KIR_GLP_V3_V4_SPEC.md
 
 ## 8. Next-Gen `hix2-kir` Evolution (Pillars 1–5)
 
-Tracked alongside the file-level inventory in [docs/architecture/kir-migration-audit.md](../architecture/kir-migration-audit.md) and [ROADMAP.md](../../ROADMAP.md#next-gen-hix2-kir-evolution-pillars-15), the next generation of `hix2-kir` evolves along five orthogonal pillars:
+Tracked alongside the file-level inventory in [docs/architecture/kir-migration-audit.md](../architecture/kir-migration-audit.md), the next generation of `hix2-kir` evolves along five orthogonal pillars:
 
 1. **Pillar 1 — Declarative Single-Source ABI + `KernelBundle` Emitter:** Replace hand-maintained `extern struct` `*Args` definitions and repetitive `loadModule`/`getKernel`/`loadHsaco` glue in Zig (`src/model/`, `src/quant/`) with typed `KernelBundle` structs and ABI headers emitted from a single declarative source in `tools/kir/emit.zig` (targeting `~1.8k–2.6k` Zig LOC saved and eliminating ABI drift / missing-symbol runtime panics).
 2. **Pillar 2 — Thin Wave32 / SIMD32 Micro-Kernel IR (`emit_hip` + `emit_metal`):** Lower shared op descriptions (RMSNorm, RoPE, softmax, SwiGLU, quant unpack, reductions, small dense tiles) through thin dual backends targeting AMD Wave32 AMDGCN HIP and Apple Silicon SIMD32 / NAX Metal 4 so the 28 HIP↔Metal mirror pairs share one semantic contract without adding runtime overhead.

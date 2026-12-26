@@ -408,6 +408,26 @@ def test_no_runtime_relocs() -> None:
         assert report["passed"] is False and len(rep_errs) == 1 and ".rela.dyn" in rep_errs[0]
 
 
+def test_llvm_version_recording() -> None:
+    assert check_isa.parse_llvm_version("LLVM (http://llvm.org/):\n  LLVM version 24.0.0git\n") == "24.0.0git"
+    assert check_isa.parse_llvm_version("  LLVM version 23.0.0git\n") == "23.0.0git"
+    assert check_isa.parse_llvm_version("AMD clang version 24.0.0git (foo)\n") == "24.0.0git"
+    assert check_isa.parse_llvm_version("no version here\n") == "unknown"
+
+    meta = check_isa.parse_kernel_metadata(make_notes(kernel="ver_k", vgpr=32), "ver_k")
+    report, errs = check_isa.build_audit_report(
+        kernel_name="ver_k",
+        mcpu="gfx1030",
+        meta=meta,
+        kd_vgprs=32,
+        max_vgprs=64,
+        k_dis="0000 <ver_k>:\n    s_endpgm\n",
+        llvm_version="24.0.0git",
+    )
+    assert errs == [] and report["passed"] is True
+    assert report["llvm_version"] == "24.0.0git"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--llvm-bin", type=Path, default=None)
@@ -418,6 +438,7 @@ def main() -> int:
     test_forbid_and_require_insns()
     test_spill_gates()
     test_no_runtime_relocs()
+    test_llvm_version_recording()
     if args.llvm_bin is not None:
         test_llvm_probes(args.llvm_bin, args.rocm_path)
     else:

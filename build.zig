@@ -34,28 +34,33 @@ fn pathExists(b: *std.Build, path: []const u8) bool {
     return true;
 }
 
-fn isRocm72Root(b: *std.Build, root: []const u8) bool {
+fn isRocmVersionPrefix(b: *std.Build, root: []const u8, prefix: []const u8) bool {
     const ver_path = b.fmt("{s}/.info/version", .{root});
     const ver = std.Io.Dir.cwd().readFileAlloc(b.graph.io, ver_path, b.allocator, .limited(64)) catch return false;
     const trimmed = std.mem.trim(u8, ver, " \t\r\n");
-    return std.mem.startsWith(u8, trimmed, "7.2.") and pathExists(b, b.fmt("{s}/llvm/bin/clang", .{root}));
+    return std.mem.startsWith(u8, trimmed, prefix) and pathExists(b, b.fmt("{s}/llvm/bin/clang", .{root}));
 }
 
 fn resolveDefaultRocmPath(b: *std.Build) []const u8 {
-    // Prefer CI-matching ROCm 7.2.x (7.2.4..7.2.1) before falling back to /opt/rocm/core-7.14.
+    // Prefer CI-matching ROCm 10.2.x, then allowed ROCm 7.14.x, then generic /opt/rocm.
     const ci_roots = [_][]const u8{
-        "/opt/rocm-7.2.4",
-        "/opt/rocm-7.2.3",
-        "/opt/rocm-7.2.2",
-        "/opt/rocm-7.2.1",
+        "/opt/rocm/core-10.2",
+        "/opt/rocm-10.2.0",
     };
     for (ci_roots) |root| {
         if (pathExists(b, b.fmt("{s}/llvm/bin/clang", .{root}))) return root;
     }
-    if (isRocm72Root(b, "/opt/rocm")) return "/opt/rocm";
-    if (pathExists(b, "/opt/rocm/core-7.14/llvm/bin/clang")) return "/opt/rocm/core-7.14";
+    if (isRocmVersionPrefix(b, "/opt/rocm", "10.2.")) return "/opt/rocm";
+    const allowed_roots = [_][]const u8{
+        "/opt/rocm/core-7.14",
+        "/opt/rocm-7.14.0",
+    };
+    for (allowed_roots) |root| {
+        if (pathExists(b, b.fmt("{s}/llvm/bin/clang", .{root}))) return root;
+    }
+    if (isRocmVersionPrefix(b, "/opt/rocm", "7.14.")) return "/opt/rocm";
     if (pathExists(b, "/opt/rocm/llvm/bin/clang")) return "/opt/rocm";
-    return "/opt/rocm/core-7.14";
+    return "/opt/rocm/core-10.2";
 }
 
 fn resolveDefaultLlvmBin(b: *std.Build, rocm_path: []const u8) []const u8 {

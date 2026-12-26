@@ -53,12 +53,11 @@ pick_tool() {
     fi
     local candidate
     for candidate in \
-        "/opt/rocm/llvm/bin/${name}" \
+        "/opt/rocm/core-10.2/llvm/bin/${name}" \
+        "/opt/rocm-10.2.0/llvm/bin/${name}" \
         "/opt/rocm/core-7.14/llvm/bin/${name}" \
-        "/opt/rocm-7.2.4/llvm/bin/${name}" \
-        "/opt/rocm-7.2.3/llvm/bin/${name}" \
-        "/opt/rocm-7.2.2/llvm/bin/${name}" \
-        "/opt/rocm-7.2.1/llvm/bin/${name}" \
+        "/opt/rocm-7.14.0/llvm/bin/${name}" \
+        "/opt/rocm/llvm/bin/${name}" \
         "/opt/homebrew/opt/llvm/bin/${name}"; do
         if [[ -x "${candidate}" ]]; then
             printf '%s\n' "${candidate}"

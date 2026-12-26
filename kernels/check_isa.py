@@ -229,21 +229,46 @@ def check_disasm_insns(
 
 
 def default_llvm_bin() -> str:
-    """Prefer CI-matching ROCm 7.2.x LLVM bin dir before falling back to /opt/rocm/core-7.14."""
-    for ver in ("7.2.4", "7.2.3", "7.2.2", "7.2.1"):
-        cand = Path(f"/opt/rocm-{ver}/llvm/bin")
+    """Prefer CI-matching ROCm 10.2.x LLVM bin dir, then allowed 7.14.x, then /opt/rocm."""
+    for cand in (Path("/opt/rocm/core-10.2/llvm/bin"), Path("/opt/rocm-10.2.0/llvm/bin")):
         if (cand / "clang").is_file():
             return str(cand)
     rocm_ver = Path("/opt/rocm/.info/version")
-    if rocm_ver.is_file():
-        ver_text = rocm_ver.read_text(encoding="utf-8", errors="ignore").strip()
-        if ver_text.startswith("7.2.") and Path("/opt/rocm/llvm/bin/clang").is_file():
-            return "/opt/rocm/llvm/bin"
-    if Path("/opt/rocm/core-7.14/llvm/bin/clang").is_file():
-        return "/opt/rocm/core-7.14/llvm/bin"
+    ver_text = rocm_ver.read_text(encoding="utf-8", errors="ignore").strip() if rocm_ver.is_file() else ""
+    if ver_text.startswith("10.2.") and Path("/opt/rocm/llvm/bin/clang").is_file():
+        return "/opt/rocm/llvm/bin"
+    for cand in (Path("/opt/rocm/core-7.14/llvm/bin"), Path("/opt/rocm-7.14.0/llvm/bin")):
+        if (cand / "clang").is_file():
+            return str(cand)
+    if ver_text.startswith("7.14.") and Path("/opt/rocm/llvm/bin/clang").is_file():
+        return "/opt/rocm/llvm/bin"
     if Path("/opt/rocm/llvm/bin/clang").is_file():
         return "/opt/rocm/llvm/bin"
-    return "/opt/rocm/core-7.14/llvm/bin"
+    return "/opt/rocm/core-10.2/llvm/bin"
+
+
+def parse_llvm_version(text: str) -> str:
+    """Extract LLVM/clang version string from `--version` output, or `'unknown'`."""
+    for pat in (r"LLVM version\s+([^\s]+)", r"clang version\s+([^\s]+)"):
+        m = re.search(pat, text)
+        if m:
+            return m.group(1)
+    return "unknown"
+
+
+def detect_llvm_version(llvm_bin: Path) -> str:
+    """Probe `llvm-objdump --version` (falling back to `clang --version`)."""
+    for tool in ("llvm-objdump", "clang"):
+        exe = llvm_bin / tool
+        try:
+            proc = subprocess.run([str(exe), "--version"], capture_output=True, text=True, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0:
+            ver = parse_llvm_version(proc.stdout + "\n" + proc.stderr)
+            if ver != "unknown":
+                return ver
+    return "unknown"
 
 
 def extract_kernel_metadata_block(notes: str, kernel_name: str) -> str:
@@ -320,6 +345,7 @@ def build_audit_report(
     expected_waves_per_simd: int | None = None,
     max_occupancy_delta: int | None = None,
     reloc_errors: list[str] | tuple[str, ...] = (),
+    llvm_version: str | None = None,
 ) -> tuple[dict[str, object], list[str]]:
     """Run metadata, ISA instruction, relocation, and occupancy-delta checks and return (report, errors)."""
     errors: list[str] = list(reloc_errors)
@@ -385,6 +411,8 @@ def build_audit_report(
         "passed": len(errors) == 0,
         "errors": errors,
     }
+    if llvm_version is not None:
+        payload["llvm_version"] = llvm_version
     return payload, errors
 
 
@@ -405,6 +433,7 @@ def main() -> int:
     args = ap.parse_args()
 
     llvm_bin = Path(args.llvm_bin)
+    llvm_ver = detect_llvm_version(llvm_bin)
     notes = run_tool([str(llvm_bin / "llvm-readelf"), "--notes", args.hsaco])
     disasm = run_tool([str(llvm_bin / "llvm-objdump"), f"--mcpu={args.mcpu}", "-d", args.hsaco])
 
@@ -428,6 +457,7 @@ def main() -> int:
         expected_waves_per_simd=args.expected_waves_per_simd,
         max_occupancy_delta=args.max_occupancy_delta,
         reloc_errors=reloc_errors,
+        llvm_version=llvm_ver,
     )
 
     if args.json:
@@ -447,7 +477,8 @@ def main() -> int:
     print(
         f"[ISA-AUDIT PASS] {args.kernel}: wave={wave_sz} vgpr={vgprs}/{args.max_vgprs} "
         f"(kd={kd_vgprs}, {waves_per_simd}w/simd) sgpr={sgprs} "
-        f"spill={vgpr_spill}v/{sgpr_spill}s lds={lds_sz}B scratch={private_sz}B"
+        f"spill={vgpr_spill}v/{sgpr_spill}s lds={lds_sz}B scratch={private_sz}B "
+        f"llvm={llvm_ver}"
     )
     return 0
 

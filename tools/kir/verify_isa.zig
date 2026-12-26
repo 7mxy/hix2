@@ -27,28 +27,45 @@ fn readU64(b: []const u8, off: usize) u64 {
 }
 
 pub fn defaultLlvmBin(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
-    const ci_vers = [_][]const u8{ "7.2.4", "7.2.3", "7.2.2", "7.2.1" };
-    for (ci_vers) |ver| {
-        const cand = try std.fmt.allocPrint(allocator, "/opt/rocm-{s}/llvm/bin/llvm-objdump", .{ver});
+    // Prefer CI-matching ROCm 10.2.x, then allowed ROCm 7.14.x, then generic /opt/rocm.
+    const ci_roots = [_][]const u8{
+        "/opt/rocm/core-10.2",
+        "/opt/rocm-10.2.0",
+    };
+    for (ci_roots) |root| {
+        const cand = try std.fmt.allocPrint(allocator, "{s}/llvm/bin/llvm-objdump", .{root});
         defer allocator.free(cand);
         if (pathExists(io, cand)) {
-            return std.fmt.allocPrint(allocator, "/opt/rocm-{s}/llvm/bin", .{ver});
+            return std.fmt.allocPrint(allocator, "{s}/llvm/bin", .{root});
         }
     }
+    var opt_rocm_ver: ?[]u8 = null;
+    defer if (opt_rocm_ver) |v| allocator.free(v);
     if (std.Io.Dir.cwd().readFileAlloc(io, "/opt/rocm/.info/version", allocator, .limited(64))) |ver_txt| {
-        defer allocator.free(ver_txt);
-        const trimmed = std.mem.trim(u8, ver_txt, " \t\r\n");
-        if (std.mem.startsWith(u8, trimmed, "7.2.") and pathExists(io, "/opt/rocm/llvm/bin/llvm-objdump")) {
-            return allocator.dupe(u8, "/opt/rocm/llvm/bin");
-        }
+        opt_rocm_ver = ver_txt;
     } else |_| {}
-    if (pathExists(io, "/opt/rocm/core-7.14/llvm/bin/llvm-objdump")) {
-        return allocator.dupe(u8, "/opt/rocm/core-7.14/llvm/bin");
+    const trimmed_ver: []const u8 = if (opt_rocm_ver) |v| std.mem.trim(u8, v, " \t\r\n") else "";
+    if (std.mem.startsWith(u8, trimmed_ver, "10.2.") and pathExists(io, "/opt/rocm/llvm/bin/llvm-objdump")) {
+        return allocator.dupe(u8, "/opt/rocm/llvm/bin");
+    }
+    const allowed_roots = [_][]const u8{
+        "/opt/rocm/core-7.14",
+        "/opt/rocm-7.14.0",
+    };
+    for (allowed_roots) |root| {
+        const cand = try std.fmt.allocPrint(allocator, "{s}/llvm/bin/llvm-objdump", .{root});
+        defer allocator.free(cand);
+        if (pathExists(io, cand)) {
+            return std.fmt.allocPrint(allocator, "{s}/llvm/bin", .{root});
+        }
+    }
+    if (std.mem.startsWith(u8, trimmed_ver, "7.14.") and pathExists(io, "/opt/rocm/llvm/bin/llvm-objdump")) {
+        return allocator.dupe(u8, "/opt/rocm/llvm/bin");
     }
     if (pathExists(io, "/opt/rocm/llvm/bin/llvm-objdump")) {
         return allocator.dupe(u8, "/opt/rocm/llvm/bin");
     }
-    return allocator.dupe(u8, "/opt/rocm/core-7.14/llvm/bin");
+    return allocator.dupe(u8, "/opt/rocm/core-10.2/llvm/bin");
 }
 
 fn pathExists(io: std.Io, path: []const u8) bool {

@@ -3420,6 +3420,13 @@ fn shrinkMistral5ForBudget(
     }
 }
 
+fn mistral5CanOffloadMoe(info: *const mistral5_weights.PackVramInfo, full_weights: u64) bool {
+    return (info.quant_mode == .hi2_v6 or info.quant_mode == .fitq2) and
+        info.n_moe > 0 and
+        info.non_moe_weights_bytes_per_rank > 0 and
+        info.non_moe_weights_bytes_per_rank < full_weights;
+}
+
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
@@ -3522,7 +3529,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const full_br_floor = mistral5_engine.estimateVramBreakdown(&info, ecfg_floor, c.tp_world);
     const full_weights = full_br_floor.weights_bytes;
     const fixed_overhead = full_br_floor.total_bytes - full_weights;
-    const can_offload_moe = (info.quant_mode == .hi2_v6 and info.n_moe > 0 and info.non_moe_weights_bytes_per_rank > 0 and info.non_moe_weights_bytes_per_rank < full_weights);
+    const can_offload_moe = mistral5CanOffloadMoe(&info, full_weights);
     var ecfg_off_probe = ecfg_floor;
     ecfg_off_probe.moe_offload_vram_mb = 1;
     const off_weights: u64 = if (can_offload_moe)
@@ -6063,6 +6070,43 @@ test "mistral5 KirKvO1 requiredMistral5PoolBlocks scales by active slots and shr
     try std.testing.expectEqual(@as(usize, 2), m5_cfg.max_active_seqs);
     const fit_blks = mistral5_engine.computePoolBlocksForBudget(&info, m5_cfg, 4, budget_fits_2);
     try std.testing.expect(fit_blks >= requiredMistral5PoolBlocks(m5_cfg, m5_cfg.max_seq_len));
+}
+
+test "mistral5CanOffloadMoe enables hi2_v6 and fitq2 only when MoE shards are offloadable" {
+    var mc = model_config.defaultsForArch(.mistral5);
+    mc.quant_format = .fitq;
+    const base = mistral5_weights.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .fitq2,
+        .weights_bytes_per_rank = 16 * 1024 * 1024 * 1024,
+        .non_moe_weights_bytes_per_rank = 4 * 1024 * 1024 * 1024,
+        .max_moe_page_bytes = 8 * 1024 * 1024,
+        .n_gdp = 27,
+        .n_dsa = 9,
+        .n_moe = 36,
+        .has_mtp = false,
+        .has_vision = false,
+        .vis_weights_bytes = 0,
+    };
+    try std.testing.expect(mistral5CanOffloadMoe(&base, base.weights_bytes_per_rank));
+
+    var v6 = base;
+    v6.quant_mode = .hi2_v6;
+    try std.testing.expect(mistral5CanOffloadMoe(&v6, v6.weights_bytes_per_rank));
+
+    var mxfp = base;
+    mxfp.quant_mode = .mxfp4;
+    try std.testing.expect(!mistral5CanOffloadMoe(&mxfp, mxfp.weights_bytes_per_rank));
+
+    var no_moe = base;
+    no_moe.n_moe = 0;
+    try std.testing.expect(!mistral5CanOffloadMoe(&no_moe, no_moe.weights_bytes_per_rank));
+
+    var zero_non_moe = base;
+    zero_non_moe.non_moe_weights_bytes_per_rank = 0;
+    try std.testing.expect(!mistral5CanOffloadMoe(&zero_non_moe, zero_non_moe.weights_bytes_per_rank));
+
+    try std.testing.expect(!mistral5CanOffloadMoe(&base, base.non_moe_weights_bytes_per_rank));
 }
 
 test {

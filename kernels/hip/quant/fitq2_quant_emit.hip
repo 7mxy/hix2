@@ -13,6 +13,108 @@ void hix2_fitq2_quant_a8_blk128(Hix2FitqQuantA8Blk128Args args) {
     hix2_kir::fitq2_quant_a8_blk128_impl(args);
 }
 
+__device__ __forceinline__ float fitq2_clamped_relu2_scalar(float v, float clamp_scale) {
+    if (v <= 0.0f) return 0.0f;
+    const float z = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(v / clamp_scale)) : v;
+    return z * z;
+}
+
+__device__ __forceinline__ float fitq2_load_clamped_relu2_elem(
+    G_CPTR(uint16_t) xp, G_CPTR(uint32_t) sig, uint32_t col, uint32_t k_cols, float clamp_scale) {
+    if (col >= k_cols) return 0.0f;
+    float v = fitq2_clamped_relu2_scalar(hix2_h_bits2f(xp[col]), clamp_scale);
+    if (sig != nullptr) v = hix2_kir::fitq_apply_sign_word(v, sig[col >> 5], col);
+    return v;
+}
+
+__device__ __forceinline__ void fitq2_load_clamped_relu2_signed4(
+    G_CPTR(uint16_t) xp,
+    G_CPTR(uint32_t) sig,
+    uint32_t col,
+    uint32_t k_cols,
+    bool apply_sign,
+    float clamp_scale,
+    float (&v)[4]) {
+    if (col + 3u < k_cols) {
+        const uint2 xv = hix2_kir::fitq_load_h4_bits(xp + col);
+        hix2_unpack_h2_word(xv.x, v[0], v[1]);
+        hix2_unpack_h2_word(xv.y, v[2], v[3]);
+        const uint32_t sw = (apply_sign && sig != nullptr) ? sig[col >> 5] : 0u;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            float val = fitq2_clamped_relu2_scalar(v[i], clamp_scale);
+            if (apply_sign && sig != nullptr) val = hix2_kir::fitq_apply_sign_word(val, sw, col + i);
+            v[i] = val;
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) v[i] = 0.0f;
+    }
+}
+
+// Fused Mistral-5 clampedReLU^2 + FITQ 2.0 blk128 activation quant (clamp_scale bit-cast in args._pad).
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_clamped_relu2_fitq2_quant_a8_blk128(Hix2FitqQuantA8Blk128Args args) {
+    const uint32_t row = static_cast<uint32_t>(blockIdx.x);
+    if (row >= args.n_rows) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t k_cols = args.k_cols;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+    const uint32_t stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
+    const uint32_t rot_in = (args.rot_in > 1u) ? args.rot_in : 1u;
+    float clamp_scale = 0.0f;
+    static_assert(sizeof(clamp_scale) == sizeof(args._pad), "clamp_scale bit-cast size");
+    __builtin_memcpy(&clamp_scale, &args._pad, sizeof(clamp_scale));
+
+    G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(row) * stride;
+    G_CPTR(uint32_t) sig = (rot_in > 1u && args.sign_in_va != 0ull)
+        ? reinterpret_cast<G_CPTR(uint32_t)>(args.sign_in_va)
+        : nullptr;
+    G_PTR(uint32_t) out_w = reinterpret_cast<G_PTR(uint32_t)>(args.out_i8_va) +
+        (static_cast<uint64_t>(row) * k_cols >> 2);
+    G_PTR(float) out_sc_row = reinterpret_cast<G_PTR(float)>(args.out_sc_va) +
+        static_cast<uint64_t>(row) * k_blk;
+    G_PTR(int32_t) out_sum_row = reinterpret_cast<G_PTR(int32_t)>(args.out_sum_va) +
+        static_cast<uint64_t>(row) * k_blk;
+
+    if (rot_in == 1u || rot_in == 128u) {
+        for (uint32_t kb = wave; kb < k_blk; kb += 8u) {
+            const uint32_t col = kb * 128u + lane * 4u;
+            float v[4];
+            fitq2_load_clamped_relu2_signed4(xp, sig, col, k_cols, rot_in == 128u, clamp_scale, v);
+            if (rot_in == 128u) hix2_kir::fitq_fwht_block_wave32_regs(v, lane, 128u);
+            hix2_kir::fitq2_quantize_blk128_wave32(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
+        }
+        return;
+    }
+
+    if ((rot_in == 256u || rot_in == 512u || rot_in == 1024u) && (k_cols & (rot_in - 1u)) == 0u) {
+        hix2_kir::fitq2_fwht_quant_blk128_wave_cross(
+            [&](uint32_t col_base, uint32_t lane_idx, float (&out4)[4]) {
+                fitq2_load_clamped_relu2_signed4(xp, sig, col_base + lane_idx * 4u, k_cols, true, clamp_scale, out4);
+            },
+            out_w, out_sc_row, out_sum_row, k_cols, k_blk, rot_in, tid);
+        return;
+    }
+
+    extern __shared__ float dyn_lds[];
+    hix2_kir::fitq2_fwht_quant_blk128_driver(
+        [&](uint32_t c0, uint32_t chunk, float* lds_buf) {
+            for (uint32_t i = tid; i < chunk; i += 256u) {
+                lds_buf[i] = fitq2_load_clamped_relu2_elem(xp, sig, c0 + i, k_cols, clamp_scale);
+            }
+        },
+        [&](uint32_t col_base, uint32_t, float (&out4)[4]) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                out4[i] = fitq2_load_clamped_relu2_elem(xp, sig, col_base + i, k_cols, clamp_scale);
+            }
+        },
+        dyn_lds, out_w, out_sc_row, out_sum_row, k_cols, rot_in, true, tid);
+}
+
 extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq2_swiglu_quant_a8_blk128(Hix2FitqSwigluQuantA8Args args) {
     hix2_kir::fitq2_swiglu_quant_a8_blk128_impl(args);

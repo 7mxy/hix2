@@ -1894,6 +1894,44 @@ pub const Runner = struct {
         return self.quantizeInputFitq2Into(rk, x_va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tokens, k_cols, rot_in, sign_in_va);
     }
 
+    fn quantizeClampedRelu2Fitq2(
+        self: *Runner,
+        rk: *RankState,
+        x_va: u64,
+        m_tokens: u32,
+        k_cols: u32,
+        rot_in: u32,
+        sign_in_va: u64,
+        clamp_scale: f32,
+    ) !void {
+        if (rk.k.clamped_relu2_fitq2_quant_a8_blk128) |fused_k| {
+            const qa = abi.Hix2FitqQuantA8Blk128Args{
+                .x_va = x_va,
+                .sign_in_va = sign_in_va,
+                .out_i8_va = rk.scratch.x_i8.va,
+                .out_sc_va = rk.scratch.x_sc.va,
+                .out_sum_va = rk.scratch.x_sum.va,
+                .n_rows = m_tokens,
+                .k_cols = k_cols,
+                .rot_in = rot_in,
+                .x_stride = 0,
+                .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+                ._pad = @bitCast(clamp_scale),
+            };
+            const lds_bytes = fitq_loader_common.quantDynLdsBytes(rot_in);
+            try self.submitKernelLds(rk, fused_k, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, lds_bytes, &qa);
+            return;
+        }
+        const act = abi.Hix2Mistral5ActArgs{
+            .x_va = x_va,
+            .out_va = x_va,
+            .n_elems = m_tokens * k_cols,
+            .clamp_scale = clamp_scale,
+        };
+        try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act);
+        try self.quantizeInputFitq2(rk, x_va, m_tokens, k_cols, rot_in, sign_in_va);
+    }
+
     fn canShareMatQuant(a: types.Mat, b: types.Mat) bool {
         return switch (a) {
             .hi2v6 => b == .hi2v6,
@@ -1949,8 +1987,12 @@ pub const Runner = struct {
             const is_bm16 = (m_tokens <= 16);
             const is_bm64 = (m_tokens > 32);
             const bn_fk = if (is_bm64) rk.k.fitq2.forCodeBm64Bn128(fd.code) else fk;
-            const use_bn128 = is_bm64 and bn_fk.has_bm64_bn128 and fd.r_total >= 128 and (fd.r_total & 127) == 0;
-            fused_unrot = use_bn128 and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (fd.r_total & 3) == 0;
+            const max_partial_elems: usize = rk.scratch.gemm_partial.size / @sizeOf(f32);
+            const plan = planFitq2DenseDispatch(m_tokens, fd.r_total, fd.k_cols, fd.rot_out, bn_fk.has_bm64_bn128, rk.cu_count, max_partial_elems);
+            const sk = plan.split_k;
+            const gx: u32 = (m_tokens + plan.bm - 1) / plan.bm;
+            const gy: u32 = if (is_bm16 or plan.use_bn128) (fd.r_total + 127) / 128 else g_r;
+            const nt: u32 = if (is_bm64) 256 else 128;
             const mm = abi.Hix2FitqGemmA8Args{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -1959,22 +2001,56 @@ pub const Runner = struct {
                 .cta_info_va = 0,
                 .num_ctas_va = 0,
                 .descs_va = fm.desc_va,
-                .out_va = out_va,
+                .out_va = if (sk > 1) rk.scratch.gemm_partial.va else out_va,
                 .pairs = m_tokens,
                 .x_src_div = 1,
                 .out_stride = fd.r_total,
                 .expert_mod = 1,
-                .out_f32 = @intFromBool(out_f32),
-                .split_k = if (fused_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+                .out_f32 = if (sk > 1) 1 else @intFromBool(out_f32),
+                .split_k = if (sk > 1) sk else if (plan.fuse_bm64_bn128_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
             };
-            if (is_bm16) {
-                try self.submitKernel(rk, fk.gemm_a8_bm16, .{ 1, (fd.r_total + 127) / 128, 1 }, .{ 128, 1, 1 }, &mm);
-            } else if (use_bn128) {
-                try self.submitKernel(rk, bn_fk.gemm_a8_bm64_bn128, .{ (m_tokens + 63) / 64, (fd.r_total + 127) / 128, 1 }, .{ 256, 1, 1 }, &mm);
-            } else if (is_bm64) {
-                try self.submitKernel(rk, fk.gemm_a8_bm64, .{ (m_tokens + 63) / 64, g_r, 1 }, .{ 256, 1, 1 }, &mm);
+            const kern = if (is_bm16)
+                (if (sk > 1) fk.gemm_a8_bm16_splitk else fk.gemm_a8_bm16)
+            else if (plan.use_bn128)
+                (if (sk > 1) bn_fk.gemm_a8_bm64_bn128_splitk else bn_fk.gemm_a8_bm64_bn128)
+            else if (is_bm64)
+                (if (sk > 1) fk.gemm_a8_bm64_splitk else fk.gemm_a8_bm64)
+            else
+                (if (sk > 1) fk.gemm_a8_splitk else fk.gemm_a8);
+            try self.submitKernel(rk, kern, .{ gx, gy, if (sk > 1) sk else 1 }, .{ nt, 1, 1 }, &mm);
+            if (sk > 1) {
+                if (plan.can_fuse_unrot) {
+                    const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
+                        .partial_va = rk.scratch.gemm_partial.va,
+                        .eff_scale_va = fd.eff_scale_va,
+                        .out_signs_va = fd.out_signs_va,
+                        .out_va = out_va,
+                        .m_tokens = m_tokens,
+                        .r_total = fd.r_total,
+                        .out_stride = fd.r_total,
+                        .split_k = sk,
+                        .rot_out = fd.rot_out,
+                        .out_f32 = @intFromBool(out_f32),
+                    };
+                    try self.submitKernel(rk, rk.k.fitq2.splitk_reduce_unrot, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ur_args);
+                    fused_unrot = true;
+                } else {
+                    const red_args = abi.Hix2V5SplitKReduceArgs{
+                        .partial_va = rk.scratch.gemm_partial.va,
+                        .row_scale_va = fd.eff_scale_va,
+                        .x_sc_va = 0,
+                        .out_va = out_va,
+                        .m_tokens = m_tokens,
+                        .r_total = fd.r_total,
+                        .out_stride = fd.r_total,
+                        .split_k = sk,
+                        .out_f32 = @intFromBool(out_f32),
+                        .pad = 0,
+                    };
+                    try self.submitKernel(rk, rk.k.fitq2.splitk_reduce, .{ (fd.r_total + 255) / 256, m_tokens, 1 }, .{ 256, 1, 1 }, &red_args);
+                }
             } else {
-                try self.submitKernel(rk, fk.gemm_a8, .{ (m_tokens + 31) / 32, g_r, 1 }, .{ 128, 1, 1 }, &mm);
+                fused_unrot = plan.fuse_bm64_bn128_unrot;
             }
         }
         if (fd.rot_out > 1 and !fused_unrot) {
@@ -2677,6 +2753,10 @@ pub const Runner = struct {
                 };
                 try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &fq_sh);
                 try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, true);
+            } else if (moe.shared_w2 == .fitq2) {
+                const fm2 = moe.shared_w2.fitq2;
+                try self.quantizeClampedRelu2Fitq2(rk, rk.scratch.ffn_h.va, m_tokens, fm2.desc.k_cols, fm2.desc.rot_in, fm2.desc.sign_in_va, mc0.squared_relu_clamp_scale);
+                try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, true);
             } else {
                 const act_sh = abi.Hix2Mistral5ActArgs{
                     .x_va = rk.scratch.ffn_h.va,
@@ -2932,14 +3012,7 @@ pub const Runner = struct {
                     };
                     try self.submitKernel(rk, rk.k.fitq2.unrot_out, .{ (eb.w1_rows_local + 511) / 512, sub_pairs, 1 }, .{ 128, 1, 1 }, &ua1);
                 }
-                const act_m = abi.Hix2Mistral5ActArgs{
-                    .x_va = rk.scratch.moe_slot_w1.va,
-                    .out_va = rk.scratch.moe_slot_w1.va,
-                    .n_elems = sub_pairs * eb.w1_rows_local,
-                    .clamp_scale = mc0.squared_relu_clamp_scale,
-                };
-                try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
-                try self.quantizeInputFitq2(rk, rk.scratch.moe_slot_w1.va, sub_pairs, eb.w2_cols_local, eb.w2_desc0.rot_in, eb.w2_desc0.sign_in_va);
+                try self.quantizeClampedRelu2Fitq2(rk, rk.scratch.moe_slot_w1.va, sub_pairs, eb.w2_cols_local, eb.w2_desc0.rot_in, eb.w2_desc0.sign_in_va, mc0.squared_relu_clamp_scale);
 
                 try self.submitFitq2MoeExpertMat(
                     rk,
@@ -4300,6 +4373,10 @@ pub const Runner = struct {
                                 .seed = rk.w.hi2_col_seed,
                             };
                             try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &fq_dn);
+                            try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, true);
+                        } else if (dn.w2 == .fitq2) {
+                            const fm2 = dn.w2.fitq2;
+                            try self.quantizeClampedRelu2Fitq2(rk, rk.scratch.ffn_h.va, m_tokens, fm2.desc.k_cols, fm2.desc.rot_in, fm2.desc.sign_in_va, mc0.squared_relu_clamp_scale);
                             try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, true);
                         } else {
                             const act = abi.Hix2Mistral5ActArgs{
@@ -6030,4 +6107,118 @@ test "mistral5 KirKvO1 multi-chunk prefill pins rare needle block over repeated 
     try std.testing.expect(t0.containsTokenPos(needle_pos));
     try std.testing.expect(t0.containsTokenPos(total_chunks * chunk_len - 1));
     try std.testing.expect(t0.verifyHeapInvariant());
+}
+
+pub const Fitq2DenseSplitKPlan = struct {
+    bm: u32,
+    bn: u32,
+    use_bn128: bool,
+    split_k: u32,
+    can_fuse_unrot: bool,
+    fuse_bm64_bn128_unrot: bool,
+};
+
+pub fn chooseFitq2DenseSplitK(
+    bm: u32,
+    bn: u32,
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    cu_count: u32,
+    max_partial_elems: usize,
+) u32 {
+    const blk_k: u32 = abi.HIX2_FITQ_A8_BLOCK_SIZE;
+    const n_kb: u32 = k_cols / blk_k;
+    if (n_kb < 4 or k_cols < 512) return 1;
+    const gx: u32 = (m_tokens + bm - 1) / bm;
+    const g_r: u32 = (r_total + bn - 1) / bn;
+    const ctas: u32 = gx * g_r;
+    const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
+    if (ctas == 0 or ctas >= eff_cu) return 1;
+    const target_ctas: u32 = eff_cu * 2;
+    var max_sk: u32 = 1;
+    while (max_sk * 2 <= 8 and ctas * max_sk * 2 <= target_ctas) {
+        max_sk *= 2;
+    }
+    var sk: u32 = max_sk;
+    while (sk > 1) : (sk /= 2) {
+        if (n_kb >= sk * 2 and @as(usize, sk) * @as(usize, m_tokens) * @as(usize, r_total) <= max_partial_elems) {
+            return sk;
+        }
+    }
+    return 1;
+}
+
+pub fn planFitq2DenseDispatch(
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    rot_out: u32,
+    has_bm64_bn128: bool,
+    cu_count: u32,
+    max_partial_elems: usize,
+) Fitq2DenseSplitKPlan {
+    const is_bm16 = (m_tokens <= 16);
+    const is_bm64 = (m_tokens > 32);
+    const use_bn128 = is_bm64 and has_bm64_bn128 and r_total >= 128 and (r_total & 127) == 0;
+    const bm: u32 = if (is_bm16) 16 else if (is_bm64) 64 else 32;
+    const bn: u32 = if (is_bm16 or use_bn128) 128 else 64;
+    const sk = chooseFitq2DenseSplitK(bm, bn, m_tokens, r_total, k_cols, cu_count, max_partial_elems);
+    const can_fuse_unrot = rot_out == 128 and (r_total & 127) == 0 and (r_total & 3) == 0;
+    const fuse_bm64_bn128_unrot = (sk == 1) and !is_bm16 and use_bn128 and can_fuse_unrot;
+    return .{
+        .bm = bm,
+        .bn = bn,
+        .use_bn128 = use_bn128,
+        .split_k = sk,
+        .can_fuse_unrot = can_fuse_unrot,
+        .fuse_bm64_bn128_unrot = fuse_bm64_bn128_unrot,
+    };
+}
+
+test "mistral5 FITQ2 dense split_k and splitk_reduce_unrot dispatch planning" {
+    const max_elems: usize = 1024 * 1024; // 4 MiB gemm_partial (f32)
+
+    // Small-M dense projection with few CTAs triggers split_k + fused splitk_reduce_unrot.
+    const p_bm16 = planFitq2DenseDispatch(16, 2048, 4096, 128, true, 72, max_elems);
+    try std.testing.expectEqual(@as(u32, 16), p_bm16.bm);
+    try std.testing.expectEqual(@as(u32, 128), p_bm16.bn);
+    try std.testing.expect(!p_bm16.use_bn128);
+    try std.testing.expectEqual(@as(u32, 8), p_bm16.split_k);
+    try std.testing.expect(p_bm16.can_fuse_unrot);
+    try std.testing.expect(!p_bm16.fuse_bm64_bn128_unrot);
+
+    // Medium M=64, r=2048, k=4096 with bm64_bn128 (ctas=16 < 72): 8*64*2048 == 1M elems fits -> split_k=8.
+    const p_bm64_sk = planFitq2DenseDispatch(64, 2048, 4096, 128, true, 72, max_elems);
+    try std.testing.expectEqual(@as(u32, 64), p_bm64_sk.bm);
+    try std.testing.expectEqual(@as(u32, 128), p_bm64_sk.bn);
+    try std.testing.expect(p_bm64_sk.use_bn128);
+    try std.testing.expectEqual(@as(u32, 8), p_bm64_sk.split_k);
+    try std.testing.expect(p_bm64_sk.can_fuse_unrot);
+    try std.testing.expect(!p_bm64_sk.fuse_bm64_bn128_unrot);
+
+    // M=128, r=2048, k=4096 (ctas=32 < 72): split_k=8 exceeds 1M elems -> capped at 4.
+    const p_bm64_cap = planFitq2DenseDispatch(128, 2048, 4096, 128, true, 72, max_elems);
+    try std.testing.expectEqual(@as(u32, 64), p_bm64_cap.bm);
+    try std.testing.expectEqual(@as(u32, 128), p_bm64_cap.bn);
+    try std.testing.expect(p_bm64_cap.use_bn128);
+    try std.testing.expectEqual(@as(u32, 4), p_bm64_cap.split_k);
+    try std.testing.expect(p_bm64_cap.can_fuse_unrot);
+    try std.testing.expect(!p_bm64_cap.fuse_bm64_bn128_unrot);
+
+    // Saturated grid (ctas >= cu_count): split_k=1, fuses unrot directly into bm64_bn128 epilogue.
+    const p_sat = planFitq2DenseDispatch(512, 2048, 4096, 128, true, 72, max_elems);
+    try std.testing.expectEqual(@as(u32, 1), p_sat.split_k);
+    try std.testing.expect(p_sat.fuse_bm64_bn128_unrot);
+
+    // No rot_out (rot_out=1): uses plain splitk_reduce instead of splitk_reduce_unrot.
+    const p_no_rot = planFitq2DenseDispatch(32, 2048, 4096, 1, true, 72, max_elems);
+    try std.testing.expectEqual(@as(u32, 32), p_no_rot.bm);
+    try std.testing.expectEqual(@as(u32, 64), p_no_rot.bn);
+    try std.testing.expectEqual(@as(u32, 4), p_no_rot.split_k);
+    try std.testing.expect(!p_no_rot.can_fuse_unrot);
+
+    // Short K (< 512) or tight partial budget falls back to split_k=1.
+    try std.testing.expectEqual(@as(u32, 1), chooseFitq2DenseSplitK(16, 128, 16, 2048, 256, 72, max_elems));
+    try std.testing.expectEqual(@as(u32, 1), chooseFitq2DenseSplitK(16, 128, 16, 2048, 4096, 72, 16 * 2048));
 }

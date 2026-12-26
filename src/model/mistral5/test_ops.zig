@@ -4412,3 +4412,166 @@ pub fn runTestMistral5(
     try runSyntheticOptionC4AndPagerTest(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, out);
     try vision_test.runTestMistral5Vision(allocator, io, device, q, sig, hsaco_dir, topo, gpu_list, mem_kind, out);
 }
+
+fn clampedRelu2ScalarCpu(v: f32, clamp_scale: f32) f32 {
+    if (v <= 0.0) return 0.0;
+    const z: f32 = if (clamp_scale > 0.0) clamp_scale * std.math.tanh(v / clamp_scale) else v;
+    return z * z;
+}
+
+fn fwhtBlockCpu(vals: []f32, block_size: usize) void {
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(block_size)));
+    var off: usize = 0;
+    while (off < vals.len) : (off += block_size) {
+        const blk = vals[off..][0..block_size];
+        var h: usize = 1;
+        while (h < block_size) : (h *= 2) {
+            var i: usize = 0;
+            while (i < block_size) : (i += h * 2) {
+                for (0..h) |j| {
+                    const a = blk[i + j];
+                    const b = blk[i + j + h];
+                    blk[i + j] = a + b;
+                    blk[i + j + h] = a - b;
+                }
+            }
+        }
+        for (blk) |*x| x.* *= scale;
+    }
+}
+
+fn clampedRelu2Fitq2QuantA8Blk128Oracle(
+    x_f16: []const u16,
+    sign_in_words: []const u32,
+    n_rows: usize,
+    k_cols: usize,
+    rot_in: usize,
+    clamp_scale: f32,
+    out_i8: []i8,
+    out_sc: []f32,
+    out_sum: []i32,
+    scratch_row: []f32,
+) void {
+    const k_blk = (k_cols + 127) / 128;
+    for (0..n_rows) |r| {
+        const xr = x_f16[r * k_cols ..][0..k_cols];
+        for (0..k_cols) |c| {
+            const xf: f32 = @floatCast(@as(f16, @bitCast(xr[c])));
+            var v = clampedRelu2ScalarCpu(xf, clamp_scale);
+            if (rot_in > 1 and sign_in_words.len > 0) {
+                const bit = (sign_in_words[c >> 5] >> @intCast(c & 31)) & 1;
+                if (bit != 0) v = -v;
+            }
+            scratch_row[c] = v;
+        }
+        if (rot_in > 1) fwhtBlockCpu(scratch_row[0..k_cols], rot_in);
+        for (0..k_blk) |kb| {
+            const c0 = kb * 128;
+            const c1 = @min(c0 + 128, k_cols);
+            var amax: f32 = 0.0;
+            for (c0..c1) |c| amax = @max(amax, @abs(scratch_row[c]));
+            const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+            var sum: i32 = 0;
+            for (c0..c1) |c| {
+                const q = @as(i32, @intFromFloat(@round(scratch_row[c] * inv)));
+                const cl: i8 = @intCast(std.math.clamp(q, -127, 127));
+                out_i8[r * k_cols + c] = cl;
+                sum += cl;
+            }
+            out_sc[r * k_blk + kb] = sc;
+            out_sum[r * k_blk + kb] = sum;
+        }
+    }
+}
+
+test "mistral5 clamped_relu2_fitq2_quant_a8_blk128 CPU oracle matches unfused activation + FITQ2 quant" {
+    const al = std.testing.allocator;
+    const n_rows: usize = 3;
+    const k_cols: usize = 256;
+    const k_blk: usize = k_cols / 128;
+
+    const x_f16 = try al.alloc(u16, n_rows * k_cols);
+    defer al.free(x_f16);
+    // Row 0: mixed negative/positive/large values; Row 1: all non-positive (zero block); Row 2: moderate values.
+    for (0..k_cols) |c| {
+        const v0: f32 = if ((c % 7) == 0) -3.5 else if ((c % 11) == 0) 64.0 else @as(f32, @floatFromInt(@as(i32, @intCast(c % 19)) - 9)) * 0.75;
+        x_f16[0 * k_cols + c] = @bitCast(@as(f16, @floatCast(v0)));
+        x_f16[1 * k_cols + c] = @bitCast(@as(f16, @floatCast(-@as(f32, @floatFromInt(c + 1)) * 0.1)));
+        x_f16[2 * k_cols + c] = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(c % 13)) * 0.5 - 1.5)));
+    }
+    var signs: [k_cols / 32]u32 = undefined;
+    for (&signs, 0..) |*sw, i| sw.* = 0xA5C3_3C5A +% @as(u32, @intCast(i)) *% 0x9E37_79B9;
+
+    const i8_fused = try al.alloc(i8, n_rows * k_cols);
+    defer al.free(i8_fused);
+    const sc_fused = try al.alloc(f32, n_rows * k_blk);
+    defer al.free(sc_fused);
+    const sum_fused = try al.alloc(i32, n_rows * k_blk);
+    defer al.free(sum_fused);
+    const i8_ref = try al.alloc(i8, n_rows * k_cols);
+    defer al.free(i8_ref);
+    const sc_ref = try al.alloc(f32, n_rows * k_blk);
+    defer al.free(sc_ref);
+    const sum_ref = try al.alloc(i32, n_rows * k_blk);
+    defer al.free(sum_ref);
+    const x_act_f16 = try al.alloc(u16, n_rows * k_cols);
+    defer al.free(x_act_f16);
+    const scratch_row = try al.alloc(f32, k_cols);
+    defer al.free(scratch_row);
+
+    for ([_]f32{ 16.0, 0.0 }) |clamp_scale| {
+        // Build unfused FP16 clamped_relu2 intermediate once per clamp_scale.
+        for (x_f16, 0..) |hx, i| {
+            const xf: f32 = @floatCast(@as(f16, @bitCast(hx)));
+            x_act_f16[i] = @bitCast(@as(f16, @floatCast(clampedRelu2ScalarCpu(xf, clamp_scale))));
+        }
+        for ([_]usize{ 1, 128, 256 }) |rot_in| {
+            clampedRelu2Fitq2QuantA8Blk128Oracle(x_f16, &signs, n_rows, k_cols, rot_in, clamp_scale, i8_fused, sc_fused, sum_fused, scratch_row);
+            // Reference: unfused clamped_relu2 (via f16) followed by identity-act quant.
+            for (0..n_rows) |r| {
+                for (0..k_cols) |c| {
+                    var v: f32 = @floatCast(@as(f16, @bitCast(x_act_f16[r * k_cols + c])));
+                    if (rot_in > 1) {
+                        const bit = (signs[c >> 5] >> @intCast(c & 31)) & 1;
+                        if (bit != 0) v = -v;
+                    }
+                    scratch_row[c] = v;
+                }
+                if (rot_in > 1) fwhtBlockCpu(scratch_row, rot_in);
+                for (0..k_blk) |kb| {
+                    const c0 = kb * 128;
+                    var amax: f32 = 0.0;
+                    for (c0 .. c0 + 128) |c| amax = @max(amax, @abs(scratch_row[c]));
+                    const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+                    const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                    var sum: i32 = 0;
+                    for (c0 .. c0 + 128) |c| {
+                        const q = @as(i32, @intFromFloat(@round(scratch_row[c] * inv)));
+                        const cl: i8 = @intCast(std.math.clamp(q, -127, 127));
+                        i8_ref[r * k_cols + c] = cl;
+                        sum += cl;
+                    }
+                    sc_ref[r * k_blk + kb] = sc;
+                    sum_ref[r * k_blk + kb] = sum;
+                }
+            }
+            // Row 1 (all non-positive) must produce exact zeros.
+            for (0..k_blk) |kb| {
+                try std.testing.expectEqual(@as(f32, 0.0), sc_fused[1 * k_blk + kb]);
+                try std.testing.expectEqual(@as(i32, 0), sum_fused[1 * k_blk + kb]);
+            }
+            // Compare fused vs unfused within 1 i8 LSB (f32 vs f16 intermediate rounding).
+            var max_i8_diff: i32 = 0;
+            for (i8_fused, i8_ref) |a, b| {
+                const d = @as(i32, a) - @as(i32, b);
+                max_i8_diff = @max(max_i8_diff, if (d < 0) -d else d);
+            }
+            try std.testing.expect(max_i8_diff <= 1);
+            // Verify bit-cast clamp_scale round-trips through Hix2FitqQuantA8Blk128Args._pad.
+            const pad_bits: u32 = @bitCast(clamp_scale);
+            const rt_scale: f32 = @bitCast(pad_bits);
+            try std.testing.expectEqual(clamp_scale, rt_scale);
+        }
+    }
+}

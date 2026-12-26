@@ -418,6 +418,7 @@ pub const Kernels = struct {
     qwen4_moe_group_small_m: ?hal.KernelDesc = null,
     vocab_head: VocabHeadKernels = .{},
     fitq2: fitq_loader_common.Fitq2Kernels = .{},
+    clamped_relu2_fitq2_quant_a8_blk128: ?hal.KernelDesc = null,
 
     // mxfp_gemm.hsaco
     mxfp4_quant_act_i8: hal.KernelDesc,
@@ -550,6 +551,8 @@ pub fn loadKernelsEx(
         k.v6_gemm_a8_bm64_bn128_cid5 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm64_bn128_cid5");
     } else {
         k.fitq2 = try fitq_loader_common.Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir);
+        const fitq2_mod = hal.ModuleHandle{ .dev_idx = dev_idx, .idx = k.fitq2.quant_a8_blk128.module_idx };
+        k.clamped_relu2_fitq2_quant_a8_blk128 = device.getKernel(fitq2_mod, "hix2_clamped_relu2_fitq2_quant_a8_blk128") catch null;
     }
     k.qwen4_moe_sort_tiles_1cta = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_sort_tiles_1cta");
     k.qwen4_moe_group_small_m = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_group_small_m");

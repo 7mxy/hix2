@@ -6,6 +6,8 @@
 
 const std = @import("std");
 const abi = @import("abi");
+var g_stage_stats_every: ?u64 = null;
+var g_stage_stats_step: u64 = 0;
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
@@ -731,6 +733,8 @@ pub const Ds41Kernels = struct {
     kv_window_store: hal.KernelDesc,
     decode_stage_setup: ?hal.KernelDesc = null,
     decode_stage_copy: ?hal.KernelDesc = null,
+    ecache_setup: ?hal.KernelDesc = null,
+    ecache_copy: ?hal.KernelDesc = null,
     compress_pool: hal.KernelDesc,
     indexer_score: hal.KernelDesc,
     indexer_score_b8: hal.KernelDesc,
@@ -934,6 +938,8 @@ pub const Ds41Kernels = struct {
             .router_gemm_bf16 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_gemm_bf16") catch null else null,
             .decode_stage_setup = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_decode_stage_setup") catch null else null,
             .decode_stage_copy = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_decode_stage_copy") catch null else null,
+            .ecache_setup = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_ecache_setup") catch null else null,
+            .ecache_copy = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_ecache_copy") catch null else null,
             .router_gemm_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_gemm_i8") catch null else null,
             .router_quant_x_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_quant_x_i8") catch null else null,
             .clamped_swiglu = try device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu"),
@@ -4147,7 +4153,30 @@ pub const Runner = struct {
                         .pad = 2,
                     };
                     try self.sub(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, ga);
-                    if (eb.stage_list_va != 0 and rk.k.decode_stage_setup != null and rk.k.decode_stage_copy != null) {
+                    if (eb.ecache_slots > 0 and eb.stage_list_va != 0 and rk.k.ecache_setup != null and rk.k.ecache_copy != null) {
+                        // Persistent expert cache (HIX2_DS41_EXPERT_CACHE): routed cold experts stay in
+                        // this layer's cache slots; only overflow uses the scratch ring.
+                        const ca = abi.Hix2Ds41ExpertCacheArgs{
+                            .groups_va = rk.moe_groups_va,
+                            .num_uniq_va = rk.moe_num_uniq_va,
+                            .descs_va = eb.w1_descs_va,
+                            .backup_va = eb.stage_backup_va,
+                            .cold_va = eb.stage_cold_va,
+                            .list_va = eb.stage_list_va,
+                            .scratch_va = eb.stage_scratch_va,
+                            .cache_va = eb.ecache_va,
+                            .cstate_va = eb.ecache_state_va,
+                            .copy_va = eb.ecache_copy_va,
+                            .one_tbl = eb.stage_one_tbl,
+                            .n_experts = eb.n_experts_local,
+                            .n_scratch = eb.stage_slots,
+                            .slot_stride = eb.stage_slot_stride,
+                            .n_cache = eb.ecache_slots,
+                            ._pad = 0,
+                        };
+                        try self.sub(rk, rk.k.ecache_setup.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, ca);
+                        try self.sub(rk, rk.k.ecache_copy.?, .{ eb.ecache_slots + eb.stage_slots, 16, 1 }, .{ 256, 1, 1 }, ca);
+                    } else if (eb.stage_list_va != 0 and rk.k.decode_stage_setup != null and rk.k.decode_stage_copy != null) {
                         // Stage this step's routed cold (GTT) experts into the VRAM scratch ring.
                         const sa = abi.Hix2Ds41DecodeStageArgs{
                             .groups_va = rk.moe_groups_va,
@@ -8908,6 +8937,20 @@ pub const Runner = struct {
         _ = try self.forwardStepImpl(kv, tokens, start_pos, ngram_opt, false, next_prefetch, prefix_layers);
     }
 
+    /// HIX2_DS41_STAGE_STATS=N: every N forward/verify steps, print rank 0's decode-stage and
+    /// expert-cache hit counters (static hit rate with the cache off, effective with it on).
+    fn maybeLogExpertStats(self: *Runner) void {
+        if (g_stage_stats_every == null) {
+            g_stage_stats_every = if (util.env.getSlice("HIX2_DS41_STAGE_STATS")) |v| (std.fmt.parseInt(u64, v, 10) catch 0) else 0;
+        }
+        const every = g_stage_stats_every.?;
+        if (every == 0) return;
+        g_stage_stats_step += 1;
+        if (g_stage_stats_step % every != 0) return;
+        if (self.ranks.len == 0) return;
+        if (self.ranks[0].w.expert_pager) |ep| ep.logDecodeStats(g_stage_stats_step);
+    }
+
     fn forwardStepImpl(
         self: *Runner,
         kv: *KvState,
@@ -8919,6 +8962,7 @@ pub const Runner = struct {
         prefix_layers: ?usize,
     ) !?u32 {
         self.refreshProfToggle();
+        self.maybeLogExpertStats();
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
         const allow_graph = !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null or rk0.w.expert_pager.?.isStaticResident()) and (!self.is_metal or self.ranks.len == 1);
@@ -9108,6 +9152,7 @@ pub const Runner = struct {
         out_argmax: []u32,
     ) !void {
         self.refreshProfToggle();
+        self.maybeLogExpertStats();
         const rk0 = &self.ranks[0];
         if (tokens.len == 0 or tokens.len > self.verify_logits_cap or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         if (out_argmax.len != tokens.len) return error.LengthMismatch;

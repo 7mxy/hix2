@@ -128,6 +128,29 @@ struct Hix2Ds41DecodeStageArgs {
     uint32_t slot_stride;   /* bytes, multiple of 256 */
 };
 
+/* Persistent decode expert cache (HIX2_DS41_EXPERT_CACHE, needs the decode stage).
+ * cstate = uint32_t[8 + 2*n_cache]: {clock, cum_hits, cum_installs, cum_evictions, 0,0,0,0,
+ *          tag[n_cache] (eid or 0xffffffff), last[n_cache] (clock of last use)}.
+ * copy   = uint32_t[1 + 3*(n_cache + n_scratch)]: {n, {eid, dst_lo, dst_hi}...}. */
+struct Hix2Ds41ExpertCacheArgs {
+    uint64_t groups_va;     /* Hix2MoeUniqueGroup[] */
+    uint64_t num_uniq_va;   /* uint32_t[1] */
+    uint64_t descs_va;      /* live Hix2Hi2V6Desc tables [w1|w3|w2] */
+    uint64_t backup_va;     /* load-time copy of the live tables */
+    uint64_t cold_va;       /* Hix2Ds41StageCold[n_experts] */
+    uint64_t list_va;       /* decode-stage scratch list, same layout as Hix2Ds41DecodeStageArgs */
+    uint64_t scratch_va;    /* n_scratch * slot_stride bytes (overflow staging) */
+    uint64_t cache_va;      /* n_cache * slot_stride bytes, this layer only */
+    uint64_t cstate_va;
+    uint64_t copy_va;
+    uint32_t one_tbl;
+    uint32_t n_experts;
+    uint32_t n_scratch;
+    uint32_t slot_stride;
+    uint32_t n_cache;
+    uint32_t _pad;
+};
+
 struct Hix2Ds41KvWindowStoreArgs {
     uint64_t kv_va;        /* uint16_t[m_tokens, hidden] */
     uint64_t window_va;    /* uint16_t[window_cap, hidden] */
@@ -1082,6 +1105,7 @@ static_assert(sizeof(struct Hix2Ds41RopeArgs) == 64, "Hix2Ds41RopeArgs size");
 static_assert(sizeof(struct Hix2Ds41KvWindowStoreArgs) == 32, "Hix2Ds41KvWindowStoreArgs size");
 static_assert(sizeof(struct Hix2Ds41StageCold) == 16, "Hix2Ds41StageCold size");
 static_assert(sizeof(struct Hix2Ds41DecodeStageArgs) == 72, "Hix2Ds41DecodeStageArgs size");
+static_assert(sizeof(struct Hix2Ds41ExpertCacheArgs) == 104, "Hix2Ds41ExpertCacheArgs size");
 static_assert(sizeof(struct Hix2Ds41CompressPoolArgs) == 32, "Hix2Ds41CompressPoolArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerScoreArgs) == 80, "Hix2Ds41IndexerScoreArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerTopkArgs) == 56, "Hix2Ds41IndexerTopkArgs size");

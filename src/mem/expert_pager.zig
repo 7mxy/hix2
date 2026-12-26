@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const abi = @import("abi");
+const NONE_U32: u32 = 0xffff_ffff;
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const sdma = @import("../hal/sdma.zig");
@@ -34,6 +35,9 @@ pub const MoeOffloadConfig = struct {
     /// from GTT into a VRAM scratch ring on the GPU before the MoE kernels (no host sync).
     /// Descriptor tables move to VRAM. 0 = off; else number of scratch slots.
     ds41_decode_stage_slots: u32 = 0,
+    /// DeepSeek-V4.1 (requires the decode stage): per-layer persistent VRAM cache slots for
+    /// routed cold experts (HIX2_DS41_EXPERT_CACHE). 0 = off.
+    ds41_expert_cache_slots: u32 = 0,
     min_slots_per_layer: usize = 8,
     protected_ratio_pct: u8 = 75,
     promote_threshold: u8 = 2,
@@ -3226,6 +3230,9 @@ pub const Ds41MoePager = struct {
         stage_backup_buf: ?hal.GpuBuf = null,
         stage_cold_buf: ?hal.GpuBuf = null,
         stage_list_buf: ?hal.GpuBuf = null,
+        ecache_buf: ?hal.GpuBuf = null,
+        ecache_state_buf: ?hal.GpuBuf = null,
+        ecache_copy_buf: ?hal.GpuBuf = null,
         initial_slot: []u32,
         eid_to_slot: []u32,
         slot_to_eid: []u32,
@@ -3259,6 +3266,10 @@ pub const Ds41MoePager = struct {
     stage_slots: u32 = 0,
     stage_scratch_buf: ?hal.GpuBuf = null,
     stage_slot_stride: u32 = 0,
+    ecache_slots: u32 = 0,
+    /// Previous totals for HIX2_DS41_STAGE_STATS deltas: uniq, cold, overflow, hits, installs, evictions.
+    stats_prev: [6]u64 = .{ 0, 0, 0, 0, 0, 0 },
+    stats_calls: u64 = 0,
 
     pub fn computeMxfpLayout(geom: Ds41LayerGeom, slots: usize) MxfpVramLayout {
         const s1q = ds41Align256(geom.w1_q_bytes);
@@ -3582,6 +3593,28 @@ pub const Ds41MoePager = struct {
                 stage_slots = cfg.ds41_decode_stage_slots;
             }
         }
+        var ecache_slots: u32 = 0;
+        if (stage_slots > 0 and cfg.ds41_expert_cache_slots > 0) {
+            if (device) |dev| {
+                const nc: usize = cfg.ds41_expert_cache_slots;
+                const st_words: usize = 8 + 2 * nc;
+                const cp_words: usize = 1 + 3 * (nc + stage_slots);
+                const init_words = try allocator.alloc(u32, @max(st_words, cp_words));
+                defer allocator.free(init_words);
+                for (layers) |*ls| {
+                    if (ls.stage_list_buf == null) continue;
+                    ls.ecache_buf = try dev.allocMem(cfg.dev_idx, nc * max_slot_stride, .device_cached);
+                    ls.ecache_state_buf = try dev.allocMem(cfg.dev_idx, ds41Align256(st_words * 4), .device_cached);
+                    ls.ecache_copy_buf = try dev.allocMem(cfg.dev_idx, ds41Align256(cp_words * 4), .device_cached);
+                    @memset(init_words, 0);
+                    for (init_words[8 .. 8 + nc]) |*t| t.* = NONE_U32;
+                    try dev.copyH2D(ls.ecache_state_buf.?, 0, std.mem.sliceAsBytes(init_words[0..st_words]));
+                    @memset(init_words, 0);
+                    try dev.copyH2D(ls.ecache_copy_buf.?, 0, std.mem.sliceAsBytes(init_words[0..cp_words]));
+                }
+                ecache_slots = cfg.ds41_expert_cache_slots;
+            }
+        }
         const stage_tmp = try allocator.alignedAlloc(u8, .fromByteUnits(4096), std.mem.alignForward(usize, max_slot_stride, 4096));
         errdefer allocator.free(stage_tmp);
 
@@ -3647,6 +3680,7 @@ pub const Ds41MoePager = struct {
             .stage_slots = stage_slots,
             .stage_scratch_buf = stage_scratch,
             .stage_slot_stride = @intCast(max_slot_stride),
+            .ecache_slots = ecache_slots,
         };
     }
 
@@ -3666,6 +3700,9 @@ pub const Ds41MoePager = struct {
             if (ls.stage_backup_buf) |b| dev.freeMem(b);
             if (ls.stage_cold_buf) |b| dev.freeMem(b);
             if (ls.stage_list_buf) |b| dev.freeMem(b);
+            if (ls.ecache_buf) |b| dev.freeMem(b);
+            if (ls.ecache_state_buf) |b| dev.freeMem(b);
+            if (ls.ecache_copy_buf) |b| dev.freeMem(b);
         }
         if (ls.emu_w1_descs) |d| allocator.free(d);
         if (ls.emu_w3_descs) |d| allocator.free(d);
@@ -3708,6 +3745,48 @@ pub const Ds41MoePager = struct {
     }
 
     /// True once every expert of every layer has a fixed home (VRAM slot or GTT) and the
+    /// HIX2_DS41_STAGE_STATS: read the decode-stage and expert-cache counters of every layer
+    /// (small D2H copies; call between steps) and print totals and deltas since the last call.
+    /// static_hit = routed experts that were VRAM-resident at load; eff_hit adds cache hits.
+    pub fn logDecodeStats(self: *Ds41MoePager, step: u64) void {
+        const dev = self.device orelse return;
+        var tot = [6]u64{ 0, 0, 0, 0, 0, 0 };
+        for (self.layers) |*ls| {
+            if (ls.stage_list_buf) |lb| {
+                var h: [4]u32 = undefined;
+                dev.copyD2H(std.mem.asBytes(&h), lb, 0) catch return;
+                tot[0] += h[1];
+                tot[1] += h[2];
+                tot[2] += h[3];
+            }
+            if (ls.ecache_state_buf) |sb| {
+                var c: [4]u32 = undefined;
+                dev.copyD2H(std.mem.asBytes(&c), sb, 0) catch return;
+                tot[3] += c[1];
+                tot[4] += c[2];
+                tot[5] += c[3];
+            }
+        }
+        var d: [6]u64 = undefined;
+        for (0..6) |i| d[i] = tot[i] -% self.stats_prev[i];
+        self.stats_prev = tot;
+        self.stats_calls += 1;
+        const pct = struct {
+            fn f(num: u64, den: u64) f64 {
+                return if (den == 0) 0 else 100.0 * @as(f64, @floatFromInt(num)) / @as(f64, @floatFromInt(den));
+            }
+        }.f;
+        std.debug.print("[dsv41-ecache] step={d} slots/layer={d} delta: uniq={d} cold={d} static_hit={d:.1}% cache_hits={d} eff_hit={d:.1}% installs={d} evict={d} overflow={d} | total: uniq={d} static_hit={d:.1}% eff_hit={d:.1}%\n", .{
+            step,                       self.ecache_slots,
+            d[0],                       d[1],
+            100.0 - pct(d[1], d[0]),    d[3],
+            100.0 - pct(d[1] -| d[3], d[0]), d[4],
+            d[5],                       d[2],
+            tot[0],                     100.0 - pct(tot[1], tot[0]),
+            100.0 - pct(tot[1] -| tot[3], tot[0]),
+        });
+    }
+
     /// descriptor tables are final: the runner can treat MoE as fully resident.
     pub fn isStaticResident(self: *const Ds41MoePager) bool {
         return self.gtt_cold;

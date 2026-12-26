@@ -2579,6 +2579,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_fwht_quant_i8_strided", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_decode_stage_setup", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_decode_stage_copy", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_ecache_setup", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_ecache_copy", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     // Opt-in W4A4 prefill GEMM (HIX2_W4A4_PREFILL=1, default OFF):

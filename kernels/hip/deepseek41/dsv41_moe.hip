@@ -2047,3 +2047,137 @@ void hix2_ds41_decode_stage_copy(Hix2Ds41DecodeStageArgs a) {
         dst[i] = src[i];
     }
 }
+
+/* ---- Persistent decode expert cache (HIX2_DS41_EXPERT_CACHE) ----
+ * Like hix2_ds41_decode_stage_setup, but routed cold experts are installed into this layer's
+ * cache slots and stay there (descriptors keep pointing at the cache) until evicted by a
+ * least-recently-used choice among slots not used in this step. Only overflow goes to the
+ * scratch ring (restored next step). Same bytes, same GEMM kernels: only addresses differ. */
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_ecache_setup(Hix2Ds41ExpertCacheArgs a) {
+    __shared__ uint32_t s_miss[256];
+    __shared__ uint32_t s_nmiss;
+    __shared__ uint32_t s_cold;
+    __shared__ uint32_t s_hits;
+    __shared__ uint32_t s_clock;
+    G_PTR(uint32_t) list = reinterpret_cast<G_PTR(uint32_t)>(a.list_va);
+    G_PTR(uint8_t) live = reinterpret_cast<G_PTR(uint8_t)>(a.descs_va);
+    G_CPTR(uint8_t) bak = reinterpret_cast<G_CPTR(uint8_t)>(a.backup_va);
+    G_CPTR(Hix2Ds41StageCold) cold = reinterpret_cast<G_CPTR(Hix2Ds41StageCold)>(a.cold_va);
+    G_CPTR(Hix2MoeUniqueGroup) groups = reinterpret_cast<G_CPTR(Hix2MoeUniqueGroup)>(a.groups_va);
+    G_PTR(uint32_t) cst = reinterpret_cast<G_PTR(uint32_t)>(a.cstate_va);
+    G_PTR(uint32_t) tag = cst + 8u;
+    G_PTR(uint32_t) last = cst + 8u + a.n_cache;
+    G_PTR(uint32_t) cpy = reinterpret_cast<G_PTR(uint32_t)>(a.copy_va);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t prev_n = list[0];
+    if (tid == 0) { s_nmiss = 0u; s_cold = 0u; s_hits = 0u; s_clock = cst[0] + 1u; }
+    /* Phase 1: restore last step's scratch-staged (overflow) descriptors. Cached ones stay. */
+    for (uint32_t i = tid; i < prev_n && i < a.n_scratch; i += blockDim.x) {
+        const uint32_t eid = list[4u + i];
+        if (eid >= a.n_experts) continue;
+        for (uint32_t t = 0; t < 3u; ++t) {
+            const uint64_t off = static_cast<uint64_t>(t) * a.one_tbl + static_cast<uint64_t>(eid) * sizeof(Hix2Hi2V6Desc);
+            ds41_stage_copy_desc(live + off, bak + off);
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    const uint32_t clock = s_clock;
+    const uint32_t nu = a.groups_va ? *reinterpret_cast<G_CPTR(uint32_t)>(a.num_uniq_va) : 0u;
+    /* Phase 2a: hits refresh their slot; misses are collected. */
+    for (uint32_t u = tid; u < nu; u += blockDim.x) {
+        const uint32_t eid = groups[u].eid;
+        if (eid >= a.n_experts) continue;
+        if (cold[eid].va == 0u) continue;
+        atomicAdd(&s_cold, 1u);
+        uint32_t hit = 0xffffffffu;
+        for (uint32_t j = 0; j < a.n_cache; ++j) {
+            if (tag[j] == eid) { hit = j; break; }
+        }
+        if (hit != 0xffffffffu) {
+            last[hit] = clock;
+            atomicAdd(&s_hits, 1u);
+        } else {
+            const uint32_t k = atomicAdd(&s_nmiss, 1u);
+            if (k < 256u) s_miss[k] = eid;
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    /* Phase 2b: one thread installs misses (deterministic order is not needed for exactness:
+     * every expert's bytes are identical in any slot). */
+    if (tid == 0) {
+        const uint32_t nm = s_nmiss < 256u ? s_nmiss : 256u;
+        uint32_t over = s_nmiss - nm;
+        uint32_t ncopy = 0u, nscr = 0u, inst = 0u, evict = 0u;
+        for (uint32_t i = 0; i < nm; ++i) {
+            const uint32_t eid = s_miss[i];
+            const Hix2Ds41StageCold c = cold[eid];
+            if (c.len > a.slot_stride) { ++over; continue; }
+            uint32_t best = 0xffffffffu, best_last = 0xffffffffu;
+            for (uint32_t j = 0; j < a.n_cache; ++j) {
+                const uint32_t lj = last[j];
+                if (lj != clock && lj < best_last) { best = j; best_last = lj; }
+            }
+            uint64_t dst;
+            if (best != 0xffffffffu) {
+                const uint32_t old = tag[best];
+                if (old < a.n_experts) {
+                    for (uint32_t t = 0; t < 3u; ++t) {
+                        const uint64_t off = static_cast<uint64_t>(t) * a.one_tbl + static_cast<uint64_t>(old) * sizeof(Hix2Hi2V6Desc);
+                        ds41_stage_copy_desc(live + off, bak + off);
+                    }
+                    ++evict;
+                }
+                tag[best] = eid;
+                last[best] = clock;
+                dst = a.cache_va + static_cast<uint64_t>(best) * a.slot_stride;
+                ++inst;
+            } else if (nscr < a.n_scratch) {
+                list[4u + nscr] = eid;
+                dst = a.scratch_va + static_cast<uint64_t>(nscr) * a.slot_stride;
+                ++nscr;
+            } else {
+                ++over;
+                continue;
+            }
+            const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(c.va);
+            for (uint32_t t = 0; t < 3u; ++t) {
+                const uint64_t off = static_cast<uint64_t>(t) * a.one_tbl + static_cast<uint64_t>(eid) * sizeof(Hix2Hi2V6Desc);
+                ds41_stage_rebase_desc(reinterpret_cast<G_PTR(Hix2Hi2V6Desc)>(live + off), reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(bak + off), delta);
+            }
+            cpy[1u + 3u * ncopy] = eid;
+            cpy[2u + 3u * ncopy] = static_cast<uint32_t>(dst & 0xffffffffull);
+            cpy[3u + 3u * ncopy] = static_cast<uint32_t>(dst >> 32);
+            ++ncopy;
+        }
+        cpy[0] = ncopy;
+        list[0] = nscr;
+        list[1] += nu;
+        list[2] += s_cold;
+        list[3] += over;
+        cst[0] = clock;
+        cst[1] += s_hits;
+        cst[2] += inst;
+        cst[3] += evict;
+        __threadfence();
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_ecache_copy(Hix2Ds41ExpertCacheArgs a) {
+    G_CPTR(uint32_t) cpy = reinterpret_cast<G_CPTR(uint32_t)>(a.copy_va);
+    const uint32_t k = blockIdx.x;
+    if (k >= cpy[0]) return;
+    const uint32_t eid = cpy[1u + 3u * k];
+    const uint64_t dst_va = static_cast<uint64_t>(cpy[2u + 3u * k]) | (static_cast<uint64_t>(cpy[3u + 3u * k]) << 32);
+    const Hix2Ds41StageCold c = reinterpret_cast<G_CPTR(Hix2Ds41StageCold)>(a.cold_va)[eid];
+    G_CPTR(uint4) src = reinterpret_cast<G_CPTR(uint4)>(c.va);
+    G_PTR(uint4) dst = reinterpret_cast<G_PTR(uint4)>(dst_va);
+    const uint32_t n16 = (c.len + 15u) >> 4;
+    const uint32_t stride = gridDim.y * blockDim.x;
+    for (uint32_t i = blockIdx.y * blockDim.x + threadIdx.x; i < n16; i += stride) {
+        dst[i] = src[i];
+    }
+}

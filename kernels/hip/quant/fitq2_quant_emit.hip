@@ -205,11 +205,10 @@ void hix2_fitq2_##NAME##_gemv_a8_cta_sk4_grouped_m4(Hix2FitqGemvA8GroupedArgs ar
     hix2_kir::fitq2_gemv_a8_grouped_impl<CODE_ID, 4u, 4u>(args); \
 }
 
-#if defined(HIX2_RDNA3)
-#define HIX2_FITQ2_BM64_BN128_LB __launch_bounds__(256)
-#else
-#define HIX2_FITQ2_BM64_BN128_LB __launch_bounds__(256, 2)
-#endif
+namespace hix2_kir {
+inline constexpr int kFitq2Bm64Bn128MinBlocks = kTargetArch.has_wmma_i8 ? 1 : 2;
+} // namespace hix2_kir
+#define HIX2_FITQ2_BM64_BN128_LB __launch_bounds__(256, hix2_kir::kFitq2Bm64Bn128MinBlocks)
 
 #define HIX2_FITQ2_DEFINE_BM64_BN128_KERNELS(NAME, CODE_ID) \
 extern "C" __global__ HIX2_FITQ2_BM64_BN128_LB \

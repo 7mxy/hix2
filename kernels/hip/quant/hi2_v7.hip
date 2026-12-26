@@ -16,6 +16,8 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_hi2_v6.h"
+#include "hix2_kir_mma.h"
+#include "hix2_kir_reduce.h"
 #include "hix2_kir_sched.h"
 
 namespace {
@@ -40,8 +42,7 @@ __device__ __forceinline__ uint32_t v7_u24_k0(uint32_t phase) {
 }
 
 __device__ __forceinline__ uint32_t v7_bpermute_u32(uint32_t val, uint32_t src_lane) {
-    return static_cast<uint32_t>(
-        __builtin_amdgcn_ds_bpermute(static_cast<int>((src_lane & 31u) << 2), static_cast<int>(val)));
+    return hix2_kir::kir_bpermute_lane(src_lane, val);
 }
 
 __device__ __forceinline__ uint32_t v7_umul24(uint32_t x, uint32_t k) {
@@ -314,8 +315,8 @@ __device__ __forceinline__ void v7_gemm_m_tile_w4nl_impl(Hix2Hi2V7MatmulArgs arg
             if (m < args.m_tokens) {
                 const uint32_t xv0 = x_u32[static_cast<size_t>(m) * x_row_u32 + x_col_u32 + 0u];
                 const uint32_t xv1 = x_u32[static_cast<size_t>(m) * x_row_u32 + x_col_u32 + 1u];
-                int32_t dot = sdot4_i8(static_cast<int32_t>(q03), static_cast<int32_t>(xv0), 0);
-                dot = sdot4_i8(static_cast<int32_t>(q47), static_cast<int32_t>(xv1), dot);
+                int32_t dot = hix2_kir::kir_dot4_i8(q03, xv0, 0);
+                dot = hix2_kir::kir_dot4_i8(q47, xv1, dot);
                 acc[mi] += static_cast<float>(dot) * p2;
             }
         }
@@ -390,8 +391,8 @@ __device__ __forceinline__ void v7_gemm_m_tile_mxfp_impl(Hix2Hi2V7MatmulArgs arg
             if (m < args.m_tokens) {
                 const uint32_t xv0 = x_u32[static_cast<size_t>(m) * x_row_u32 + x_col_u32 + 0u];
                 const uint32_t xv1 = x_u32[static_cast<size_t>(m) * x_row_u32 + x_col_u32 + 1u];
-                int32_t dot = sdot4_i8(static_cast<int32_t>(q03), static_cast<int32_t>(xv0), 0);
-                dot = sdot4_i8(static_cast<int32_t>(q47), static_cast<int32_t>(xv1), dot);
+                int32_t dot = hix2_kir::kir_dot4_i8(q03, xv0, 0);
+                dot = hix2_kir::kir_dot4_i8(q47, xv1, dot);
                 acc[mi] += static_cast<float>(dot) * p2;
             }
         }
@@ -613,8 +614,8 @@ __device__ __forceinline__ void v7_gemm_m_tile_v6_impl(Hix2Hi2V7MatmulArgs args)
             if (m < args.m_tokens) {
                 const uint32_t xv0 = x_u32[static_cast<size_t>(m) * x_row_u32 + x_col_u32 + 0u];
                 const uint32_t xv1 = x_u32[static_cast<size_t>(m) * x_row_u32 + x_col_u32 + 1u];
-                int32_t dot = sdot4_i8(static_cast<int32_t>(q03), static_cast<int32_t>(xv0), 0);
-                dot = sdot4_i8(static_cast<int32_t>(q47), static_cast<int32_t>(xv1), dot);
+                int32_t dot = hix2_kir::kir_dot4_i8(q03, xv0, 0);
+                dot = hix2_kir::kir_dot4_i8(q47, xv1, dot);
                 acc[mi] += static_cast<float>(dot) * p2;
             }
         }
@@ -775,8 +776,8 @@ extern "C" __global__ __launch_bounds__(32) void hix2_v7_gemv_draft_u2(Hix2Hi2V7
             for (uint32_t q = 0u; q < 4u; ++q) {
                 const uint32_t qv = v7_decode_draft_u2_4(w_row, q << 3);
                 const uint32_t xv = x_u32[x_col + q];
-                dot_qx = sdot4_i8(static_cast<int32_t>(qv), static_cast<int32_t>(xv), dot_qx);
-                sum_x = sdot4_i8(0x01010101, static_cast<int32_t>(xv), sum_x);
+                dot_qx = hix2_kir::kir_dot4_i8(qv, xv, dot_qx);
+                sum_x = hix2_kir::kir_dot4_i8(0x01010101u, xv, sum_x);
             }
         }
         dot_qx += hix2_shfl_xor_i32<16>(dot_qx);

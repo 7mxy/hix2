@@ -3,21 +3,9 @@
 
 #include "hix2_abi.h"
 #include "hix2_common.h"
-
-static __device__ __forceinline__ float ds41_e4m3_to_f32(uint8_t b) {
-    const uint32_t mag = static_cast<uint32_t>(b) & 0x7Fu;
-    if (mag == 0x7Fu) {
-        return __uint_as_float(0x7FC00000u | (static_cast<uint32_t>(b & 0x80u) << 24));
-    }
-    const uint16_t raw = static_cast<uint16_t>(((static_cast<uint32_t>(b) & 0x80u) << 8) | (mag << 7));
-    return hix2_h_bits2f(raw) * 256.0f;
-}
-
-static __device__ __forceinline__ float ds41_ue8m0_to_f32(uint8_t e) {
-    if (e == 0xFFu) return __uint_as_float(0x7FC00000u);
-    if (e == 0u) return __uint_as_float(0x00400000u);
-    return __uint_as_float(static_cast<uint32_t>(e) << 23);
-}
+#include "hix2_kir_math.h"
+#include "hix2_kir_mma.h"
+#include "hix2_kir_reduce.h"
 
 // 1. Dequantize gathered NVMe MXFP8 Engram rows [m_tokens * n_hash_cols, head_dim] -> f16
 // Grid: (m_tokens * n_hash_cols, 1, 1), Block: (256, 1, 1)
@@ -38,8 +26,8 @@ void hix2_ds41_engram_dequant_f8_to_f16(Hix2Ds41EngramDequantArgs a) {
         if (!active) {
             out[d] = 0u;
         } else {
-            const float sc = ds41_ue8m0_to_f32(raw_sc[d >> 5]);
-            const float qv = ds41_e4m3_to_f32(raw_q[d]);
+            const float sc = hix2_kir::ue8m0_to_f32(raw_sc[d >> 5]);
+            const float qv = hix2_kir::e4m3_to_f32(raw_q[d]);
             out[d] = hix2_f2h_bits(qv * sc);
         }
     }
@@ -86,9 +74,9 @@ void hix2_ds41_engram_gate_add(Hix2Ds41EngramGateArgs a) {
             k_sq = fmaf(kv, kv, k_sq);
             dot = fmaf(hv * kv, wv, dot);
         }
-        const float sh = hix2_wave_sum_f32(h_sq);
-        const float sk = hix2_wave_sum_f32(k_sq);
-        const float sd = hix2_wave_sum_f32(dot);
+        const float sh = hix2_kir::wave_sum_f32(h_sq);
+        const float sk = hix2_kir::wave_sum_f32(k_sq);
+        const float sd = hix2_kir::wave_sum_f32(dot);
         if (lane == 0u) {
             s_red[wave][0] = sh;
             s_red[wave][1] = sk;
@@ -245,14 +233,14 @@ void hix2_ds41_dspark_sparse_attn(Hix2Ds41DsparkSparseAttnArgs a) {
                 const uint2 qp = *reinterpret_cast<const uint2*>(&s_q[d]);
                 kp_x[b] = kp.x;
                 kp_y[b] = kp.y;
-                dot = hix2_dot2_u32(qp.x, kp.x, dot);
-                dot = hix2_dot2_u32(qp.y, kp.y, dot);
+                dot = hix2_kir::kir_dot2_f16(qp.x, kp.x, dot);
+                dot = hix2_kir::kir_dot2_f16(qp.y, kp.y, dot);
             } else {
                 kp_x[b] = 0u;
                 kp_y[b] = 0u;
             }
         }
-        const float score = hix2_wave_sum_f32(dot) * a.scale;
+        const float score = hix2_kir::wave_sum_f32(dot) * a.scale;
         const float next_high = fmaxf(high, score);
         const float corr = hw_exp2_f32((high - next_high) * HIX2_LOG2E);
         const float p = hw_exp2_f32((score - next_high) * HIX2_LOG2E);
@@ -261,8 +249,8 @@ void hix2_ds41_dspark_sparse_attn(Hix2Ds41DsparkSparseAttnArgs a) {
         #pragma unroll
         for (int b = 0; b < 4; ++b) {
             float k0, k1, k2, k3;
-            hix2_unpack_h2_word(kp_x[b], k0, k1);
-            hix2_unpack_h2_word(kp_y[b], k2, k3);
+            hix2_kir::unpack_h2_word(kp_x[b], k0, k1);
+            hix2_kir::unpack_h2_word(kp_y[b], k2, k3);
             acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0] * corr);
             acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1] * corr);
             acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2] * corr);
@@ -337,7 +325,7 @@ void hix2_ds41_dspark_markov_bias(Hix2Ds41DsparkMarkovArgs a) {
         const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(w_row[r]) : hix2_h_bits2f(w_row[r]);
         acc = fmaf(ev, wv, acc);
     }
-    acc = hix2_wave_sum_f32(acc);
+    acc = hix2_kir::wave_sum_f32(acc);
     if (lane == 0u) {
         reinterpret_cast<G_PTR(float)>(a.logits_va)[v_row] += acc;
     }
@@ -405,7 +393,7 @@ void hix2_ds41_dspark_markov_bias_step(Hix2Ds41DsparkMarkovStepArgs a) {
                     acc = fmaf(s_emb[r + j * 2u + 1u], w1, acc);
                 }
             }
-            const float s = hix2_wave_sum_f32(acc);
+            const float s = hix2_kir::wave_sum_f32(acc);
             if (lane == 0u) logits[v] += s;
         }
         return;
@@ -423,7 +411,7 @@ void hix2_ds41_dspark_markov_bias_step(Hix2Ds41DsparkMarkovStepArgs a) {
             const float hv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(hr[r]) : hix2_h_bits2f(hr[r]);
             acc = fmaf(ev, hv, acc);
         }
-        const float s = hix2_wave_sum_f32(acc);
+        const float s = hix2_kir::wave_sum_f32(acc);
         if (lane == 0u) logits[v] += s;
     }
 }
@@ -450,7 +438,7 @@ void hix2_ds41_dspark_confidence(Hix2Ds41DsparkConfidenceArgs a) {
         const float wv = (a.w_dtype == 2u) ? pw32[i] : ((a.w_dtype == 1u) ? hix2_bf16_bits2f(pw16[i]) : hix2_h_bits2f(pw16[i]));
         acc = fmaf(xv, wv, acc);
     }
-    const float wsum = hix2_wave_sum_f32(acc);
+    const float wsum = hix2_kir::wave_sum_f32(acc);
     __shared__ float s_red[8];
     if (lane == 0u) s_red[wave] = wsum;
     __syncthreads();
@@ -535,7 +523,7 @@ void hix2_ds41_safe_scale_f32_to_f16(Hix2Ds41SafeScaleF32ToF16Args a) {
     for (uint32_t d = tid; d < a.row_elems; d += 256u) {
         local_max = fmaxf(local_max, fabsf(src[d]));
     }
-    const float wmax = hix2_wave_max_f32(local_max);
+    const float wmax = hix2_kir::wave_max_f32(local_max);
     __shared__ float s_max[8];
     if (lane == 0u) s_max[wave] = wmax;
     __syncthreads();

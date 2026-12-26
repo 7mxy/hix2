@@ -87,7 +87,7 @@ pub const CATEGORY_D_BESPOKE_HIP = [_][]const u8{
     "kernels/hip/qwen4/qwen4_verify_moe.hip",
 };
 
-/// Exact baseline ceilings for `kernels/hip/**` as of `origin/main` (`4e3e0077`, incl. `#357`, `#358`, `#359`) + Wave 3B.
+/// Exact baseline ceilings for `kernels/hip/**` as of `origin/main` (`af73d654`) + Wave PR C (Waves 1B, 2B, 3C).
 /// Any unlisted clean/new file has an implicit ceiling of 0 on every metric.
 /// When a file's count drops, lower its ceiling here (or remove once all zero) to lock in the win.
 pub const BASELINE_SOURCE_CEILINGS = [_]SourceCeiling{
@@ -102,7 +102,6 @@ pub const BASELINE_SOURCE_CEILINGS = [_]SourceCeiling{
     .{ .path = "kernels/hip/common/hix2_wmma.h", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/common/p2p_allreduce.hip", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/common/solospec_emit.hip", .arch_ifdef = 4, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
-    .{ .path = "kernels/hip/deepseek41/dsv41_mhc.hip", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/deepseek41/dsv41_moe.hip", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 4, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/deepseek41/dsv41_sparse_mla.hip", .arch_ifdef = 4, .v_dot2 = 0, .sdot4 = 21, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/deepseek41/dsv41_trellismx.hip", .arch_ifdef = 2, .v_dot2 = 0, .sdot4 = 29, .ds_bpermute = 0 },
@@ -112,13 +111,9 @@ pub const BASELINE_SOURCE_CEILINGS = [_]SourceCeiling{
     .{ .path = "kernels/hip/lfm3/lfm3_block.hip", .arch_ifdef = 5, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 1 },
     .{ .path = "kernels/hip/lfm3/lfm3_vision.hip", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/mistral5/mistral5_vision.hip", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
-    .{ .path = "kernels/hip/quant/fitq2_quant_emit.hip", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
-    .{ .path = "kernels/hip/quant/hi2_v6.hip", .arch_ifdef = 8, .v_dot2 = 0, .sdot4 = 150, .ds_bpermute = 34 },
-    .{ .path = "kernels/hip/quant/hi2_v7.hip", .arch_ifdef = 0, .v_dot2 = 0, .sdot4 = 8, .ds_bpermute = 1 },
-    .{ .path = "kernels/hip/quant/hix2_hi2_v5_bn128.h", .arch_ifdef = 0, .v_dot2 = 0, .sdot4 = 8, .ds_bpermute = 0 },
-    .{ .path = "kernels/hip/quant/hix2_hi2_v6.h", .arch_ifdef = 0, .v_dot2 = 0, .sdot4 = 6, .ds_bpermute = 3 },
-    .{ .path = "kernels/hip/quant/mxfp_gemm_emit.hip", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
-    .{ .path = "kernels/hip/quant/w4a4_prefill.hip", .arch_ifdef = 4, .v_dot2 = 0, .sdot4 = 2, .ds_bpermute = 0 },
+    .{ .path = "kernels/hip/quant/hi2_v6.hip", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
+    .{ .path = "kernels/hip/quant/hix2_hi2_v6.h", .arch_ifdef = 0, .v_dot2 = 0, .sdot4 = 1, .ds_bpermute = 0 },
+    .{ .path = "kernels/hip/quant/w4a4_prefill.hip", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/qwen4/hix2_qsa_prefill.h", .arch_ifdef = 14, .v_dot2 = 0, .sdot4 = 46, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/qwen4/hix2_qwen4.h", .arch_ifdef = 9, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/qwen4/qwen4_gdn.hip", .arch_ifdef = 2, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },

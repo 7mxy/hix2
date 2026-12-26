@@ -16,6 +16,7 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_hi4_codec.h"
+#include "hix2_kir_mma.h"
 #include "hix2_wmma.h"
 
 namespace {
@@ -62,15 +63,15 @@ __device__ __forceinline__ void w4a4_store_group32(
 }
 
 __device__ __forceinline__ int w4a4_dot8_portable(uint32_t a, uint32_t b, int acc) {
-#if defined(HIX2_RDNA2)
-    return hix2_kir::hi4_dot8(a, b, acc);
-#else
-    acc = sdot4_i8(static_cast<int32_t>(hix2_kir::hi4_widen_i4_lo(a)),
-                   static_cast<int32_t>(hix2_kir::hi4_widen_i4_lo(b)), acc);
-    acc = sdot4_i8(static_cast<int32_t>(hix2_kir::hi4_widen_i4_hi(a)),
-                   static_cast<int32_t>(hix2_kir::hi4_widen_i4_hi(b)), acc);
-    return acc;
-#endif
+    if constexpr (hix2_kir::kTargetArch.has_dot8_i4) {
+        return hix2_kir::kir_dot8_i4(a, b, acc);
+    } else {
+        acc = hix2_kir::kir_dot4_i8(
+            hix2_kir::hi4_widen_i4_lo(a), hix2_kir::hi4_widen_i4_lo(b), acc);
+        acc = hix2_kir::kir_dot4_i8(
+            hix2_kir::hi4_widen_i4_hi(a), hix2_kir::hi4_widen_i4_hi(b), acc);
+        return acc;
+    }
 }
 
 __device__ __forceinline__ float w4a4_e2m1_to_f32(uint32_t nib) {
@@ -88,6 +89,188 @@ __device__ __forceinline__ float w4a4_e2m1_to_f32(uint32_t nib) {
     }
     return ((nib & 8u) != 0u) ? -v : v;
 }
+
+template <bool EnableWmma = hix2_kir::kTargetArch.has_wmma_i4>
+struct W4a4Tile64x128 {
+    static constexpr uint32_t CG = 4u;
+    static constexpr uint32_t WPAD = 17u;
+    static constexpr uint32_t APAD = 17u;
+    float acc[8][4];
+
+    __device__ __forceinline__ void init(uint32_t, uint32_t) {
+        #pragma unroll
+        for (uint32_t t = 0u; t < 8u; ++t)
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) acc[t][i] = 0.0f;
+    }
+
+    __device__ __forceinline__ void compute(
+        uint32_t ng,
+        uint32_t wave,
+        uint32_t lane,
+        uint32_t row0,
+        uint32_t ns,
+        const uint32_t (&sw)[128 * WPAD],
+        const uint32_t (&sa)[64 * APAD],
+        const float (&sws)[128 * CG],
+        const int16_t (&ssq)[128 * CG],
+        const float (&sas)[64 * CG],
+        const float (&szp)[64 * CG]) {
+        for (uint32_t gl = 0u; gl < ng; ++gl) {
+            const uint32_t aw = gl * 4u;
+            float as[8], az[8];
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                const uint32_t lt = wave * 8u + t;
+                as[t] = sas[lt * CG + gl];
+                az[t] = szp[lt * CG + gl];
+            }
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t lr = lane + i * 32u;
+                if (row0 + lr >= ns) continue;
+                const uint32_t wb = lr * WPAD + aw;
+                const uint32_t w0 = sw[wb + 0u];
+                const uint32_t w1 = sw[wb + 1u];
+                const uint32_t w2 = sw[wb + 2u];
+                const uint32_t w3 = sw[wb + 3u];
+                const float ws = sws[lr * CG + gl];
+                const float sq = static_cast<float>(ssq[lr * CG + gl]);
+                #pragma unroll
+                for (uint32_t t = 0u; t < 8u; ++t) {
+                    const uint32_t ab = (wave * 8u + t) * APAD + aw;
+                    int d = 0;
+                    d = w4a4_dot8_portable(sa[ab + 0u], w0, d);
+                    d = w4a4_dot8_portable(sa[ab + 1u], w1, d);
+                    d = w4a4_dot8_portable(sa[ab + 2u], w2, d);
+                    d = w4a4_dot8_portable(sa[ab + 3u], w3, d);
+                    acc[t][i] = fmaf(ws * as[t], static_cast<float>(d), fmaf(ws * az[t], sq, acc[t][i]));
+                }
+            }
+        }
+    }
+
+    __device__ __forceinline__ void store(
+        const Hix2W4a4GemmArgs& p,
+        uint32_t wave,
+        uint32_t lane,
+        uint32_t row0,
+        uint32_t tok0,
+        bool apply_rs,
+        bool out_f32,
+        G_CPTR(float) rs_g) const {
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t row = row0 + lane + i * 32u;
+            if (row >= p.ns) continue;
+            const float rs = apply_rs ? rs_g[row] : 1.0f;
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                const uint32_t tok = tok0 + wave * 8u + t;
+                if (tok >= p.M) continue;
+                const float v = acc[t][i] * rs;
+                const uint64_t off = static_cast<uint64_t>(tok) * p.out_stride + row;
+                if (out_f32) reinterpret_cast<G_PTR(float)>(p.out_va)[off] = v;
+                else reinterpret_cast<G_PTR(uint16_t)>(p.out_va)[off] = hix2_f2h_bits(v);
+            }
+        }
+    }
+};
+
+#if defined(HIX2_RDNA3)
+template <>
+struct W4a4Tile64x128<true> {
+    static constexpr uint32_t CG = 4u;
+    static constexpr uint32_t WPAD = 17u;
+    static constexpr uint32_t APAD = 17u;
+    uint32_t wm;
+    uint32_t wn;
+    float acc[2][2][8];
+
+    __device__ __forceinline__ void init(uint32_t wave, uint32_t) {
+        wm = wave >> 2;
+        wn = wave & 3u;
+        #pragma unroll
+        for (uint32_t tm = 0u; tm < 2u; ++tm)
+            #pragma unroll
+            for (uint32_t tn = 0u; tn < 2u; ++tn)
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[tm][tn][i] = 0.0f;
+    }
+
+    __device__ __forceinline__ void compute(
+        uint32_t ng,
+        uint32_t,
+        uint32_t lane,
+        uint32_t,
+        uint32_t,
+        const uint32_t (&sw)[128 * WPAD],
+        const uint32_t (&sa)[64 * APAD],
+        const float (&sws)[128 * CG],
+        const int16_t (&ssq)[128 * CG],
+        const float (&sas)[64 * CG],
+        const float (&szp)[64 * CG]) {
+        const hix2_i32x8 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
+        const uint32_t l16 = lane & 15u;
+        for (uint32_t gl = 0u; gl < ng; ++gl) {
+            const uint32_t aw = gl * 4u;
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < 2u; ++tm) {
+                const uint32_t ab = (wm * 32u + tm * 16u + l16) * APAD + aw;
+                const hix2_i32x2 a0 = { static_cast<int>(sa[ab + 0u]), static_cast<int>(sa[ab + 1u]) };
+                const hix2_i32x2 a1 = { static_cast<int>(sa[ab + 2u]), static_cast<int>(sa[ab + 3u]) };
+                #pragma unroll
+                for (uint32_t tn = 0u; tn < 2u; ++tn) {
+                    const uint32_t lr = wn * 32u + tn * 16u + l16;
+                    const uint32_t wb = lr * WPAD + aw;
+                    const hix2_i32x2 b0 = { static_cast<int>(sw[wb + 0u]), static_cast<int>(sw[wb + 1u]) };
+                    const hix2_i32x2 b1 = { static_cast<int>(sw[wb + 2u]), static_cast<int>(sw[wb + 3u]) };
+                    const hix2_i32x8 d = hix2_wmma_i32_s4(a1, b1, hix2_wmma_i32_s4(a0, b0, z8));
+                    const float ws = sws[lr * CG + gl];
+                    const float sq = static_cast<float>(ssq[lr * CG + gl]);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const uint32_t lm = wm * 32u + tm * 16u + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
+                        const float as = sas[lm * CG + gl];
+                        const float az = szp[lm * CG + gl];
+                        acc[tm][tn][i] = fmaf(ws * as, static_cast<float>(d[i]), fmaf(ws * az, sq, acc[tm][tn][i]));
+                    }
+                }
+            }
+        }
+    }
+
+    __device__ __forceinline__ void store(
+        const Hix2W4a4GemmArgs& p,
+        uint32_t,
+        uint32_t lane,
+        uint32_t row0,
+        uint32_t tok0,
+        bool apply_rs,
+        bool out_f32,
+        G_CPTR(float) rs_g) const {
+        const uint32_t l16 = lane & 15u;
+        #pragma unroll
+        for (uint32_t tn = 0u; tn < 2u; ++tn) {
+            const uint32_t row = row0 + wn * 32u + tn * 16u + l16;
+            if (row >= p.ns) continue;
+            const float rs = apply_rs ? rs_g[row] : 1.0f;
+            #pragma unroll
+            for (uint32_t tm = 0u; tm < 2u; ++tm) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t tok = tok0 + wm * 32u + tm * 16u + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
+                    if (tok >= p.M) continue;
+                    const float v = acc[tm][tn][i] * rs;
+                    const uint64_t off = static_cast<uint64_t>(tok) * p.out_stride + row;
+                    if (out_f32) reinterpret_cast<G_PTR(float)>(p.out_va)[off] = v;
+                    else reinterpret_cast<G_PTR(uint16_t)>(p.out_va)[off] = hix2_f2h_bits(v);
+                }
+            }
+        }
+    }
+};
+#endif
 
 } // namespace
 
@@ -242,23 +425,8 @@ void hix2_w4a4_gemm_64x128(Hix2W4a4GemmArgs p) {
     const bool apply_rs = ((p.flags & HIX2_W4A4_FLAG_APPLY_RS) != 0u) && (rs_g != nullptr);
     const bool out_f32 = (p.flags & HIX2_W4A4_FLAG_OUT_F32) != 0u;
 
-#if defined(HIX2_RDNA3)
-    const uint32_t wm = wave >> 2;
-    const uint32_t wn = wave & 3u;
-    float acc[2][2][8];
-    #pragma unroll
-    for (uint32_t tm = 0u; tm < 2u; ++tm)
-        #pragma unroll
-        for (uint32_t tn = 0u; tn < 2u; ++tn)
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) acc[tm][tn][i] = 0.0f;
-#else
-    float acc[8][4];
-    #pragma unroll
-    for (uint32_t t = 0u; t < 8u; ++t)
-        #pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) acc[t][i] = 0.0f;
-#endif
+    W4a4Tile64x128<> tile;
+    tile.init(wave, lane);
 
     for (uint32_t k0 = 0u; k0 < k_words; k0 += CH) {
         for (uint32_t idx = tid; idx < BN * CH; idx += 256u) {
@@ -305,107 +473,9 @@ void hix2_w4a4_gemm_64x128(Hix2W4a4GemmArgs p) {
         __syncthreads();
 
         const uint32_t ng = (k_words - k0 >= CH) ? CG : ((k_words - k0) >> 2);
-#if defined(HIX2_RDNA3)
-        const hix2_i32x8 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
-        const uint32_t l16 = lane & 15u;
-        for (uint32_t gl = 0u; gl < ng; ++gl) {
-            const uint32_t aw = gl * 4u;
-            #pragma unroll
-            for (uint32_t tm = 0u; tm < 2u; ++tm) {
-                const uint32_t ab = (wm * 32u + tm * 16u + l16) * APAD + aw;
-                const hix2_i32x2 a0 = { static_cast<int>(sa[ab + 0u]), static_cast<int>(sa[ab + 1u]) };
-                const hix2_i32x2 a1 = { static_cast<int>(sa[ab + 2u]), static_cast<int>(sa[ab + 3u]) };
-                #pragma unroll
-                for (uint32_t tn = 0u; tn < 2u; ++tn) {
-                    const uint32_t lr = wn * 32u + tn * 16u + l16;
-                    const uint32_t wb = lr * WPAD + aw;
-                    const hix2_i32x2 b0 = { static_cast<int>(sw[wb + 0u]), static_cast<int>(sw[wb + 1u]) };
-                    const hix2_i32x2 b1 = { static_cast<int>(sw[wb + 2u]), static_cast<int>(sw[wb + 3u]) };
-                    const hix2_i32x8 d = hix2_wmma_i32_s4(a1, b1, hix2_wmma_i32_s4(a0, b0, z8));
-                    const float ws = sws[lr * CG + gl];
-                    const float sq = static_cast<float>(ssq[lr * CG + gl]);
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const uint32_t lm = wm * 32u + tm * 16u + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
-                        const float as = sas[lm * CG + gl];
-                        const float az = szp[lm * CG + gl];
-                        acc[tm][tn][i] = fmaf(ws * as, static_cast<float>(d[i]), fmaf(ws * az, sq, acc[tm][tn][i]));
-                    }
-                }
-            }
-        }
-#else
-        for (uint32_t gl = 0u; gl < ng; ++gl) {
-            const uint32_t aw = gl * 4u;
-            float as[8], az[8];
-            #pragma unroll
-            for (uint32_t t = 0u; t < 8u; ++t) {
-                const uint32_t lt = wave * 8u + t;
-                as[t] = sas[lt * CG + gl];
-                az[t] = szp[lt * CG + gl];
-            }
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                const uint32_t lr = lane + i * 32u;
-                if (row0 + lr >= p.ns) continue;
-                const uint32_t wb = lr * WPAD + aw;
-                const uint32_t w0 = sw[wb + 0u];
-                const uint32_t w1 = sw[wb + 1u];
-                const uint32_t w2 = sw[wb + 2u];
-                const uint32_t w3 = sw[wb + 3u];
-                const float ws = sws[lr * CG + gl];
-                const float sq = static_cast<float>(ssq[lr * CG + gl]);
-                #pragma unroll
-                for (uint32_t t = 0u; t < 8u; ++t) {
-                    const uint32_t ab = (wave * 8u + t) * APAD + aw;
-                    int d = 0;
-                    d = w4a4_dot8_portable(sa[ab + 0u], w0, d);
-                    d = w4a4_dot8_portable(sa[ab + 1u], w1, d);
-                    d = w4a4_dot8_portable(sa[ab + 2u], w2, d);
-                    d = w4a4_dot8_portable(sa[ab + 3u], w3, d);
-                    acc[t][i] = fmaf(ws * as[t], static_cast<float>(d), fmaf(ws * az[t], sq, acc[t][i]));
-                }
-            }
-        }
-#endif
+        tile.compute(ng, wave, lane, row0, p.ns, sw, sa, sws, ssq, sas, szp);
         __syncthreads();
     }
 
-#if defined(HIX2_RDNA3)
-    const uint32_t l16 = lane & 15u;
-    #pragma unroll
-    for (uint32_t tn = 0u; tn < 2u; ++tn) {
-        const uint32_t row = row0 + wn * 32u + tn * 16u + l16;
-        if (row >= p.ns) continue;
-        const float rs = apply_rs ? rs_g[row] : 1.0f;
-        #pragma unroll
-        for (uint32_t tm = 0u; tm < 2u; ++tm) {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint32_t tok = tok0 + wm * 32u + tm * 16u + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
-                if (tok >= p.M) continue;
-                const float v = acc[tm][tn][i] * rs;
-                const uint64_t off = static_cast<uint64_t>(tok) * p.out_stride + row;
-                if (out_f32) reinterpret_cast<G_PTR(float)>(p.out_va)[off] = v;
-                else reinterpret_cast<G_PTR(uint16_t)>(p.out_va)[off] = hix2_f2h_bits(v);
-            }
-        }
-    }
-#else
-    #pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        const uint32_t row = row0 + lane + i * 32u;
-        if (row >= p.ns) continue;
-        const float rs = apply_rs ? rs_g[row] : 1.0f;
-        #pragma unroll
-        for (uint32_t t = 0u; t < 8u; ++t) {
-            const uint32_t tok = tok0 + wave * 8u + t;
-            if (tok >= p.M) continue;
-            const float v = acc[t][i] * rs;
-            const uint64_t off = static_cast<uint64_t>(tok) * p.out_stride + row;
-            if (out_f32) reinterpret_cast<G_PTR(float)>(p.out_va)[off] = v;
-            else reinterpret_cast<G_PTR(uint16_t)>(p.out_va)[off] = hix2_f2h_bits(v);
-        }
-    }
-#endif
+    tile.store(p, wave, lane, row0, tok0, apply_rs, out_f32, rs_g);
 }

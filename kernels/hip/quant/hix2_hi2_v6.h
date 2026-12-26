@@ -2,7 +2,9 @@
 
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_mma.h"
 #include "hix2_kir_persistent.h"
+#include "hix2_kir_reduce.h"
 #include "hix2_kir_sched.h"
 
 // Cache hint bits carried inside Hix2V5GemvA8Args::use_slc (zero ABI change):
@@ -141,7 +143,7 @@ __device__ __forceinline__ uint32_t hix2_v6_swar_sub_bias_lt128(uint32_t u, uint
 }
 
 __device__ __forceinline__ int32_t hix2_v6_sdot4(uint32_t w, uint32_t x, int32_t acc) {
-    return sdot4_i8(static_cast<int32_t>(w), static_cast<int32_t>(x), acc);
+    return hix2_kir::kir_dot4_i8(w, x, acc);
 }
 
 __device__ __forceinline__ int hix2_v6_clamp_i8(int v) {
@@ -1275,8 +1277,8 @@ __device__ __forceinline__ void v6_dot_tile_soa_cid6_inreg(
         : 0u;
     uint32_t q0 = 0u, q1 = 0u;
     hix2_v6_decode_cid6_pre(lane, w_lo, q0, q1);
-    acc = hix2_v6_sdot4(q0, x_w0, acc);
-    acc = hix2_v6_sdot4(q1, x_w1, acc);
+    acc = hix2_kir::kir_dot4_i8(q0, x_w0, acc);
+    acc = hix2_kir::kir_dot4_i8(q1, x_w1, acc);
 }
 
 template <int MAX_M, bool USE_SLC = true>
@@ -1295,8 +1297,8 @@ __device__ __forceinline__ void v6_dot_tile_soa_cid6_inreg_m(
     hix2_v6_decode_cid6_pre(lane, w_lo, q0, q1);
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
-        acc[m] = hix2_v6_sdot4(q0, x_pairs[m].x, acc[m]);
-        acc[m] = hix2_v6_sdot4(q1, x_pairs[m].y, acc[m]);
+        acc[m] = hix2_kir::kir_dot4_i8(q0, x_pairs[m].x, acc[m]);
+        acc[m] = hix2_kir::kir_dot4_i8(q1, x_pairs[m].y, acc[m]);
     }
 }
 
@@ -1750,9 +1752,9 @@ struct Hix2V6Pre20_18 {
         bool is20, uint32_t w_lo,
         uint32_t& wa_o, uint32_t& wb_o, uint32_t& fr_o) const {
         const uint32_t addr = is20 ? p9_addr : p18_addr;
-        wa_o = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(addr & 0xFFu), static_cast<int>(w_lo)));
-        wb_o = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>((addr >> 8) & 0xFFu), static_cast<int>(w_lo)));
-        fr_o = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>((addr >> 16) & 0xFFu), static_cast<int>(w_lo)));
+        wa_o = hix2_kir::kir_bpermute_b32(addr & 0xFFu, w_lo);
+        wb_o = hix2_kir::kir_bpermute_b32((addr >> 8) & 0xFFu, w_lo);
+        fr_o = hix2_kir::kir_bpermute_b32((addr >> 16) & 0xFFu, w_lo);
     }
 
     __device__ __forceinline__ void shfl_pair(

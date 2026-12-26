@@ -1,6 +1,9 @@
 // HIX2-KIR: DeepSeek-V4.1 Embed Gather, RMSNorm (1e-20), and Delayed mHC (Sinkhorn-20)
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_reduce.h"
+#include "hix2_kir_sched.h"
 
 __device__ __forceinline__ float ds41_exp_f32(float x) {
     return (x < -88.0f) ? 0.0f : hw_exp2_f32(x * HIX2_LOG2E);
@@ -117,7 +120,7 @@ void hix2_ds41_rmsnorm(Hix2Ds41RmsNormArgs a) {
         const float v = (a.in_is_f32 != 0u) ? x32[h] : hix2_h_bits2f(x16[h]);
         sq = fmaf(v, v, sq);
     }
-    const float inv = rsqrtf(hix2_block_sum_256_f32(sq, s_red) / static_cast<float>(a.hidden) + a.eps);
+    const float inv = rsqrtf(hix2_kir::block_sum_f32<256>(sq, tid, s_red) / static_cast<float>(a.hidden) + a.eps);
 
     G_PTR(uint16_t) o16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * out_stride;
     G_PTR(float) o32 = reinterpret_cast<G_PTR(float)>(a.out_va) + static_cast<uint64_t>(m) * out_stride;
@@ -163,11 +166,11 @@ void hix2_ds41_mhc_gates(Hix2Ds41MhcGatesArgs a) {
         }
     }
 
-    sq = hix2_wave_sum_f32(sq);
+    sq = hix2_kir::wave_sum_f32(sq);
     if (lane == 0u) s_red[wave][24] = sq;
     #pragma unroll
     for (int r = 0; r < 24; ++r) {
-        const float s = hix2_wave_sum_f32(p[r]);
+        const float s = hix2_kir::wave_sum_f32(p[r]);
         if (lane == 0u) s_red[wave][r] = s;
     }
     __syncthreads();
@@ -215,21 +218,21 @@ __device__ __forceinline__ void ds41_mhc_finish_gates_wave32(
     float v = fmaf(p_comb * r_inv, s2, b_comb);
 
     // Initial row-wise softmax across 4-lane rows (xor 1, xor 2).
-    float hi = fmaxf(v, hix2_shfl_xor_f32<1>(v));
-    hi = fmaxf(hi, hix2_shfl_xor_f32<2>(hi));
+    float hi = fmaxf(v, hix2_kir::shfl_xor_f32<1>(v));
+    hi = fmaxf(hi, hix2_kir::shfl_xor_f32<2>(hi));
     float e = ds41_exp_f32(v - hi);
-    float rsum = e + hix2_shfl_xor_f32<1>(e);
-    rsum += hix2_shfl_xor_f32<2>(rsum);
+    float rsum = e + hix2_kir::shfl_xor_f32<1>(e);
+    rsum += hix2_kir::shfl_xor_f32<2>(rsum);
     v = e * (1.0f / rsum) + hc_eps;
 
     for (uint32_t it = 0u; it < sinkhorn_iters; ++it) {
         if (it != 0u) {
-            float rs = v + hix2_shfl_xor_f32<1>(v);
-            rs += hix2_shfl_xor_f32<2>(rs);
+            float rs = v + hix2_kir::shfl_xor_f32<1>(v);
+            rs += hix2_kir::shfl_xor_f32<2>(rs);
             v *= (1.0f / (rs + hc_eps));
         }
-        float cs = v + hix2_shfl_xor_f32<4>(v);
-        cs += hix2_shfl_xor_f32<8>(cs);
+        float cs = v + hix2_kir::shfl_xor_f32<4>(v);
+        cs += hix2_kir::shfl_xor_f32<8>(cs);
         v *= (1.0f / (cs + hc_eps));
     }
     if (tid < 16u) {
@@ -260,8 +263,8 @@ __device__ __forceinline__ void ds41_mhc_p1_vec4_loop(
             v3 = __uint_as_float(rv.w);
         } else {
             const uint2 rp = *reinterpret_cast<G_CPTR(uint2)>(res16 + static_cast<uint64_t>(cv) * 4u);
-            hix2_unpack_h2_word(rp.x, v0, v1);
-            hix2_unpack_h2_word(rp.y, v2, v3);
+            hix2_kir::unpack_h2_word(rp.x, v0, v1);
+            hix2_kir::unpack_h2_word(rp.y, v2, v3);
         }
         sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sq))));
         G_CPTR(uint4) fn_p = reinterpret_cast<G_CPTR(uint4)>(fn + static_cast<uint64_t>(cv) * 4u);
@@ -337,11 +340,11 @@ void hix2_ds41_mhc_gates_p1(Hix2Ds41MhcGatesSplitArgs a) {
         }
     }
 
-    sq = hix2_wave_sum_f32(sq);
+    sq = hix2_kir::wave_sum_f32(sq);
     if (lane == 0u) s_red[wave][24] = sq;
     #pragma unroll
     for (int r = 0; r < 24; ++r) {
-        const float s = hix2_wave_sum_f32(p[r]);
+        const float s = hix2_kir::wave_sum_f32(p[r]);
         if (lane == 0u) s_red[wave][r] = s;
     }
     __syncthreads();
@@ -420,8 +423,8 @@ __device__ __forceinline__ void ds41_mhc_p1_tile_impl(Hix2Ds41MhcGatesSplitArgs 
                         v3 = __uint_as_float(rv.w);
                     } else {
                         const uint2 rp = *reinterpret_cast<G_CPTR(uint2)>(res16_b + static_cast<uint64_t>(t) * dim4 + static_cast<uint64_t>(cv) * 4u);
-                        hix2_unpack_h2_word(rp.x, v0, v1);
-                        hix2_unpack_h2_word(rp.y, v2, v3);
+                        hix2_kir::unpack_h2_word(rp.x, v0, v1);
+                        hix2_kir::unpack_h2_word(rp.y, v2, v3);
                     }
                     if (grp == 0 && r_grp == 0u) {
                         sq[t] = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sq[t]))));
@@ -466,12 +469,12 @@ __device__ __forceinline__ void ds41_mhc_p1_tile_impl(Hix2Ds41MhcGatesSplitArgs 
     for (uint32_t t = 0u; t < Tm; ++t) {
         if (t >= m_cnt) break;
         if (r_grp == 0u) {
-            const float s = hix2_wave_sum_f32(sq[t]);
+            const float s = hix2_kir::wave_sum_f32(sq[t]);
             if (lane == 0u) s_red[wave][t][8] = s;
         }
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            const float s = hix2_wave_sum_f32(p[t][r]);
+            const float s = hix2_kir::wave_sum_f32(p[t][r]);
             if (lane == 0u) s_red[wave][t][r] = s;
         }
     }
@@ -516,11 +519,8 @@ __device__ __forceinline__ uint2 ds41_load_u2_slc(G_CPTR(uint2) __restrict__ p, 
 // and sq accumulated in store_lds (after k4=0..7 completes) so both global loads overlap the FMA loop.
 // `a.pad0 & 1u`: stream res_va with SLC/DLC when res_bytes exceeds LLC so fn stays pinned in L2/L3.
 // Writes exact part_va[m, n_chunks, 25] layout (drop-in compatible with hix2_ds41_mhc_gates_p2).
-#if defined(HIX2_RDNA3)
-extern "C" __global__ __launch_bounds__(256)
-#else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12, 16)))
-#endif
+static constexpr int kDs41MhcP1MinWaves = hix2_kir::kTargetArch.has_wmma_f16 ? 1 : 12;
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(kDs41MhcP1MinWaves, 16)))
 void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
     const uint32_t ch = blockIdx.y;
     const uint32_t m_base = blockIdx.z * 32u;
@@ -598,8 +598,8 @@ void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
                     __uint_as_float(rv_in.z), __uint_as_float(rv_in.w));
             } else {
                 float v0, v1, v2, v3;
-                hix2_unpack_h2_word(rv_in.x, v0, v1);
-                hix2_unpack_h2_word(rv_in.y, v2, v3);
+                hix2_kir::unpack_h2_word(rv_in.x, v0, v1);
+                hix2_kir::unpack_h2_word(rv_in.y, v2, v3);
                 rv_f = make_float4(v0, v1, v2, v3);
             }
             sRes[m_l][r_grp] = rv_f;
@@ -689,9 +689,9 @@ void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
     }
 
     // Reduce sq_acc across the 8 lanes belonging to token m_l (zero LDS, zero barriers).
-    sq_acc += hix2_shfl_xor_f32<1>(sq_acc);
-    sq_acc += hix2_shfl_xor_f32<2>(sq_acc);
-    sq_acc += hix2_shfl_xor_f32<4>(sq_acc);
+    sq_acc += hix2_kir::shfl_xor_f32<1>(sq_acc);
+    sq_acc += hix2_kir::shfl_xor_f32<2>(sq_acc);
+    sq_acc += hix2_kir::shfl_xor_f32<4>(sq_acc);
 
     if (m_valid) {
         G_PTR(float) dst = reinterpret_cast<G_PTR(float)>(a.part_va) +
@@ -764,8 +764,8 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
                     v3 = __uint_as_float(rv.w);
                 } else {
                     const uint2 rp = *reinterpret_cast<G_CPTR(uint2)>(res16 + static_cast<uint64_t>(cv) * 4u);
-                    hix2_unpack_h2_word(rp.x, v0, v1);
-                    hix2_unpack_h2_word(rp.y, v2, v3);
+                    hix2_kir::unpack_h2_word(rp.x, v0, v1);
+                    hix2_kir::unpack_h2_word(rp.y, v2, v3);
                 }
                 sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sq))));
                 const float gs = use_prev ? prev_g[s] : ((s == 0u) ? 1.0f : 0.0f);
@@ -798,8 +798,8 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
                 reinterpret_cast<G_PTR(float4)>(out32)[dv] = make_float4(mix0, mix1, mix2, mix3);
             } else {
                 reinterpret_cast<G_PTR(uint2)>(out16)[dv] = make_uint2(
-                    hix2_pack_h2_bits(mix0, mix1),
-                    hix2_pack_h2_bits(mix2, mix3));
+                    hix2_kir::pack_h2_bits_rn(mix0, mix1),
+                    hix2_kir::pack_h2_bits_rn(mix2, mix3));
             }
         }
     } else {
@@ -828,11 +828,11 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
         }
     }
 
-    sq = hix2_wave_sum_f32(sq);
+    sq = hix2_kir::wave_sum_f32(sq);
     if (lane == 0u) s_red[wave][24] = sq;
     #pragma unroll
     for (int r = 0; r < 24; ++r) {
-        const float s = hix2_wave_sum_f32(p[r]);
+        const float s = hix2_kir::wave_sum_f32(p[r]);
         if (lane == 0u) s_red[wave][r] = s;
     }
     __syncthreads();
@@ -963,7 +963,7 @@ void hix2_ds41_mhc_collapse(Hix2Ds41MhcCollapseArgs a) {
         sq = fmaf(v, v, sq);
     }
     if (a.norm_w_va == 0ull) return;
-    const float inv = rsqrtf(hix2_block_sum_256_f32(sq, s_red) / static_cast<float>(a.hidden) + a.rms_eps);
+    const float inv = rsqrtf(hix2_kir::block_sum_f32<256>(sq, tid, s_red) / static_cast<float>(a.hidden) + a.rms_eps);
     G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(a.norm_w_va);
     for (uint32_t d = tid; d < a.hidden; d += 256u) {
         float v = 0.0f;

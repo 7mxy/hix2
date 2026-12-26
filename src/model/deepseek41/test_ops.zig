@@ -16,6 +16,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
@@ -40,17 +41,11 @@ const Hix2V6UnrotOut128ArgsMetal = extern struct {
     out_stride: u32,
 };
 
-const Hix2Ds41Bf16GemvArgs = extern struct {
-    x_va: u64,
-    w_va: u64,
-    out_va: u64,
-    m_tokens: u32,
-    n_rows: u32,
-    k_cols: u32,
-    w_is_bf16: u32,
-    out_f32: u32,
-    pad0: u32 = 0,
-};
+comptime {
+    if (@sizeOf(abi.Hix2Ds41Bf16GemvArgs) != 48) {
+        @compileError("Hix2Ds41Bf16GemvArgs must be 48 bytes");
+    }
+}
 
 pub const MetalKernels = struct {
     // HI2 v6
@@ -170,123 +165,181 @@ pub const MetalKernels = struct {
         return loadEx(allocator, io, device, hsaco_dir, true);
     }
 
+    fn initDefaults(out: *MetalKernels) void {
+        const zero_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc);
+        const info = @typeInfo(MetalKernels).@"struct";
+        inline for (info.field_names, info.field_types) |fname, FType| {
+            @field(out.*, fname) = if (@typeInfo(FType) == .optional) null else zero_k;
+        }
+    }
+
     pub fn loadEx(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8, is_metal: bool) !MetalKernels {
         const v6_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v6.hsaco");
         const v5_mod = if (!is_metal) try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v5.hsaco") else v6_mod;
         const mhc_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_mhc.hsaco");
         const mla_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_sparse_mla.hsaco");
         const moe_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_moe.hsaco");
-        const zero_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc);
-        return .{
-            .fwht_quant_i8 = try device.getKernel(if (is_metal) v6_mod else v5_mod, "hix2_v5_fwht_quant_i8"),
-            .v6_gemv_a8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8"),
-            .v6_gemv_a8_sk8 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_sk8") else try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cta_sk4"),
-            .v6_gemv_a8_sk16 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_sk16") else zero_k,
-            .v6_gemv_a8_dsv41_sk16 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_sk16") else zero_k,
-            .v6_gemv_a8_dsv41_sk16_h4 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_sk16_h4") else zero_k,
-            .v6_gemv_a8_dsv41_sk8_h4 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_sk8_h4") else zero_k,
-            .v6_gemv_a8_dsv41_soa_u4 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_soa_u4") else zero_k,
-            .v6_gemv_a8_dsv41_c32_h4 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_lds_u4_c32_h4") else zero_k,
-            .v6_gemv_a8_dsv41_soa_mlp = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_soa_mlp") catch null else null,
-            .v6_gemv_a8_dsv41_soa_u4_c32 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_soa_u4_c32") catch null else null,
-            .v6_gemv_a8_dsv41_soa_u4_c32_r2 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_soa_u4_c32_r2") catch null else null,
-            .v6_gemv_a8_dsv41_soa_u4_c32_s16 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_soa_u4_c32_s16") catch null else null,
-            .v6_gemv_a8_dsv41_soa_shfl = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_soa_shfl") catch null else null,
-            .v6_gemv_a8_dsv41_soa_h4 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_soa_h4") catch null else null,
-            .v6_gemv_a8_dsv41_soa_coal = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_soa_coal") catch null else null,
-            .v6_gemv_qkv_soa_coal = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_qkv_soa_coal") catch null else null,
-            .v6_moe_m1_w13_coal = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_m1_w13_coal") catch null else null,
-            .v6_gemv_a8_dsv41_soa_h4_m8 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_soa_h4_m8") catch null else null,
-            .v6_moe_bucketed_soa_h4 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_bucketed_soa_h4") catch null else null,
-            .v6_moe_bucketed_w13_soa_h4 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_bucketed_w13_soa_h4") catch null else null,
-            .v6_moe_bucketed_soa_h4_w4 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_bucketed_soa_h4_w4") catch null else null,
-            .v6_moe_bucketed_w13_soa_h4_opt = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_bucketed_w13_soa_h4_opt") catch null else null,
-            .v6_gemv_a8_dsv41_p8_r4 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_p8_r4") catch null else null,
-            .v6_gemv_a8_dsv41_p8_r4_m8 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_p8_r4_m8") catch null else null,
-            .v6_p8_nax_16x64 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_p8_nax_16x64") catch null else null,
-            .v6_gemv_qkv_p8_r4 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_qkv_p8_r4") catch null else null,
-            .v6_gemv_qkv_soa_h4 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_gemv_qkv_soa_h4") catch null else null,
-            .v6_moe_m1_w13_swiglu = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_m1_w13_swiglu") catch null else null,
-            .ds41_rmsnorm_fwht_i8 = device.getKernel(if (is_metal) v6_mod else moe_mod, "hix2_ds41_rmsnorm_fwht_i8") catch null,
-            .v6_gemv_a8_dsv41_sk8_r2 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_sk8_r2") else zero_k,
-            .v6_gemv_a8_sk16_m8 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_sk16_m8") else zero_k,
-            .v6_gemv_a8_dsv41_sk16_m8 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_sk16_m8") else zero_k,
-            .v6_wo_a_dsv41_sk16_m8 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_wo_a_dsv41_sk16_m8") else zero_k,
-            .v6_wo_a_tg_nax_64x64 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_wo_a_tg_nax_64x64") else zero_k,
-            .v6_wo_a_pf_nax_64x64_2p = if (is_metal) device.getKernel(v6_mod, "hix2_v6_wo_a_pf_nax_64x64_2p") catch null else null,
-            .fwht_quant_i8_grouped = if (is_metal) device.getKernel(v6_mod, "hix2_v5_fwht_quant_i8_grouped") catch null else null,
-            .v6_gemv_a8_bucketed = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_bucketed") else try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m4"),
-            .v6_gemv_a8_dsv41_bucketed_sk16 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_bucketed_sk16") else zero_k,
-            .v6_gemv_a8_dsv41_bucketed_lds_u4 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_gemv_a8_dsv41_bucketed_lds_u4") else zero_k,
-            .v6_moe_nax_bucketed = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_moe_nax_bucketed") else zero_k,
-            .v6_moe_nax_bucketed_bm64 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_moe_nax_bucketed_bm64") else zero_k,
-            .v6_moe_nax_bucketed_bm64_bk128 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_nax_bucketed_bm64_bk128") catch null else null,
-            .v6_moe_nax_bucketed_bm64_bk128_z = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_nax_bucketed_bm64_bk128_z") catch null else null,
-            .v6_moe_nax_bucketed_bm64_bk128_chunked = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_nax_bucketed_bm64_bk128_chunked") catch null else null,
-            .v6_moe_nax_bk128_shfl = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_nax_bk128_shfl") catch null else null,
-            .v6_moe_w13_swiglu_bm64_bk128 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_w13_swiglu_bm64_bk128") catch null else null,
-            .v6_moe_nax_bucketed_bm64_bn128 = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_nax_bucketed_bm64_bn128") catch null else null,
-            .v6_moe_pf_direct_nax = if (is_metal) device.getKernel(v6_mod, "hix2_v6_moe_pf_direct_nax") catch null else null,
-            .moe_gather_x = if (is_metal) try device.getKernel(v6_mod, "hix2_ds41_moe_gather_x") else zero_k,
-            .v6_pf_tg_nax_64x64 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_pf_tg_nax_64x64") else zero_k,
-            .v6_decode_i8_nosoa = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_decode_to_i8_nosoa") else zero_k,
-            .v6_decode_i8_soa = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_decode_to_i8_soa") else zero_k,
-            .v6_decode_i8_soa_u4 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_decode_to_i8_soa_u4") else zero_k,
-            .v6_decode_batch_i8_soa_u4 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_decode_batch_to_i8_soa_u4") else zero_k,
-            .v6_pf_nax_64x32 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_pf_nax_64x32") else zero_k,
-            .v6_pf_nax_64x64 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_pf_nax_64x64") else zero_k,
-            .v6_pf_dot4_32x128x64_soa = if (!is_metal) device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa") catch null else null,
-            .v6_pf_dot4_32x128x64_soa_fast = if (!is_metal) device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa_fast") catch null else null,
-            .v6_mul_row_scale = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_mul_row_scale") else zero_k,
-            .v6_unrot_out_128 = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128"),
-            .embed_gather = try device.getKernel(mhc_mod, "hix2_ds41_embed_gather"),
-            .rmsnorm = try device.getKernel(mhc_mod, "hix2_ds41_rmsnorm"),
-            .mhc_gates = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates"),
-            .mhc_gates_p1 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1"),
-            .mhc_gates_p1_gemm = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_gemm") catch null else null,
-            .mhc_gates_p1_r25 = device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_r25") catch null,
-            .mhc_gates_p2 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p2"),
-            .mhc_gates_pf_nax = device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_pf_nax") catch null,
-            .mhc_gates_pf_sq_p2 = device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_pf_sq_p2") catch null,
-            .mhc_pre_mix = try device.getKernel(mhc_mod, "hix2_ds41_mhc_pre_mix"),
-            .mhc_combine = try device.getKernel(mhc_mod, "hix2_ds41_mhc_combine"),
-            .mhc_collapse = try device.getKernel(mhc_mod, "hix2_ds41_mhc_collapse"),
-            .rope_partial = try device.getKernel(mla_mod, "hix2_ds41_rope_partial"),
-            .kv_window_store = try device.getKernel(mla_mod, "hix2_ds41_kv_window_store"),
-            .compress_pool = try device.getKernel(mla_mod, "hix2_ds41_compress_pool"),
-            .indexer_score = try device.getKernel(mla_mod, "hix2_ds41_indexer_score"),
-            .indexer_score_b8 = try device.getKernel(mla_mod, "hix2_ds41_indexer_score_b8"),
-            .indexer_score_bm32 = if (!is_metal) try device.getKernel(mla_mod, "hix2_ds41_indexer_score_bm32") else zero_k,
-            .indexer_score_m1_nax = if (is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_score_m1_nax") catch null else null,
-            .indexer_score_nax = if (is_metal) try device.getKernel(mla_mod, "hix2_ds41_indexer_score_nax") else zero_k,
-            .indexer_topk = try device.getKernel(mla_mod, "hix2_ds41_indexer_topk"),
-            .indexer_topk_p1 = device.getKernel(mla_mod, "hix2_ds41_indexer_topk_p1") catch null,
-            .indexer_topk_fin = device.getKernel(mla_mod, "hix2_ds41_indexer_topk_fin") catch null,
-            .idx_k_quant_i8 = device.getKernel(mla_mod, "hix2_ds41_idx_k_quant_i8") catch null,
-            .indexer_score_i8_m1_nax = device.getKernel(mla_mod, "hix2_ds41_indexer_score_i8_m1_nax") catch null,
-            .indexer_score_i8_nax = device.getKernel(mla_mod, "hix2_ds41_indexer_score_i8_nax") catch null,
-            .sparse_mla = try device.getKernel(mla_mod, "hix2_ds41_sparse_mla"),
-            .sparse_mla_mqa8 = if (!is_metal) try device.getKernel(mla_mod, "hix2_ds41_sparse_mla_mqa8") else zero_k,
-            .sparse_mla_mqa_nax = if (is_metal) device.getKernel(mla_mod, "hix2_ds41_sparse_mla_mqa_nax") catch null else null,
-            .sparse_mla_mqa_nax_64h = if (is_metal) device.getKernel(mla_mod, "hix2_ds41_sparse_mla_mqa_nax_64h") catch null else null,
-            .kv_quant_i8_g32 = if (is_metal) device.getKernel(mla_mod, "hix2_ds41_kv_quant_i8_g32") catch null else null,
-            .sparse_mla_mqa_i8_nax = if (is_metal) device.getKernel(mla_mod, "hix2_ds41_sparse_mla_mqa_i8_nax") catch null else null,
-            .sparse_mla_mqa_i8_nax_64h = if (is_metal) device.getKernel(mla_mod, "hix2_ds41_sparse_mla_mqa_i8_nax_64h") catch null else null,
-            .sparse_mla_splitk_reduce = if (is_metal) try device.getKernel(mla_mod, "hix2_ds41_sparse_mla_splitk_reduce") else zero_k,
-            .strided_copy_2d = try device.getKernel(mla_mod, "hix2_ds41_strided_copy_2d"),
-            .router = try device.getKernel(moe_mod, "hix2_ds41_router"),
-            .router_p1 = try device.getKernel(moe_mod, "hix2_ds41_router_p1"),
-            .router_p2 = try device.getKernel(moe_mod, "hix2_ds41_router_p2"),
-            .router_pf_nax = device.getKernel(moe_mod, "hix2_ds41_router_pf_nax") catch null,
-            .router_p2_raw = device.getKernel(moe_mod, "hix2_ds41_router_p2_raw") catch null,
-            .clamped_swiglu = try device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu"),
-            .moe_accum = try device.getKernel(moe_mod, "hix2_ds41_moe_accum"),
-            .moe_accum_mhc_combine = device.getKernel(moe_mod, "hix2_ds41_moe_accum_mhc_combine") catch null,
-            .dense_bf16_gemv = try device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemv"),
-            .dense_bf16_gemm = device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemm") catch null,
-            .moe_bucket = try device.getKernel(moe_mod, "hix2_ds41_moe_bucket"),
-            .moe_make_chunks = device.getKernel(moe_mod, "hix2_ds41_moe_make_chunks") catch null,
-        };
+
+        var out: MetalKernels = undefined;
+        initDefaults(&out);
+
+        try kernel_bundle.loadRequiredInto(&out, device, if (is_metal) v6_mod else v5_mod, .{
+            .fwht_quant_i8 = "hix2_v5_fwht_quant_i8",
+        });
+        try kernel_bundle.loadRequiredInto(&out, device, v6_mod, .{
+            .v6_gemv_a8 = "hix2_v6_gemv_a8",
+            .v6_unrot_out_128 = "hix2_v6_unrot_out_128",
+        });
+        try kernel_bundle.loadOptionalInto(&out, device, if (is_metal) v6_mod else moe_mod, .{
+            .ds41_rmsnorm_fwht_i8 = "hix2_ds41_rmsnorm_fwht_i8",
+        }, .allow_missing);
+
+        if (is_metal) {
+            try kernel_bundle.loadRequiredInto(&out, device, v6_mod, .{
+                .v6_gemv_a8_sk8 = "hix2_v6_gemv_a8_sk8",
+                .v6_gemv_a8_sk16 = "hix2_v6_gemv_a8_sk16",
+                .v6_gemv_a8_dsv41_sk16 = "hix2_v6_gemv_a8_dsv41_sk16",
+                .v6_gemv_a8_dsv41_sk16_h4 = "hix2_v6_gemv_a8_dsv41_sk16_h4",
+                .v6_gemv_a8_dsv41_sk8_h4 = "hix2_v6_gemv_a8_dsv41_sk8_h4",
+                .v6_gemv_a8_dsv41_soa_u4 = "hix2_v6_gemv_a8_dsv41_soa_u4",
+                .v6_gemv_a8_dsv41_c32_h4 = "hix2_v6_gemv_a8_dsv41_lds_u4_c32_h4",
+                .v6_gemv_a8_dsv41_sk8_r2 = "hix2_v6_gemv_a8_dsv41_sk8_r2",
+                .v6_gemv_a8_sk16_m8 = "hix2_v6_gemv_a8_sk16_m8",
+                .v6_gemv_a8_dsv41_sk16_m8 = "hix2_v6_gemv_a8_dsv41_sk16_m8",
+                .v6_wo_a_dsv41_sk16_m8 = "hix2_v6_wo_a_dsv41_sk16_m8",
+                .v6_wo_a_tg_nax_64x64 = "hix2_v6_wo_a_tg_nax_64x64",
+                .v6_gemv_a8_bucketed = "hix2_v6_gemv_a8_bucketed",
+                .v6_gemv_a8_dsv41_bucketed_sk16 = "hix2_v6_gemv_a8_dsv41_bucketed_sk16",
+                .v6_gemv_a8_dsv41_bucketed_lds_u4 = "hix2_v6_gemv_a8_dsv41_bucketed_lds_u4",
+                .v6_moe_nax_bucketed = "hix2_v6_moe_nax_bucketed",
+                .v6_moe_nax_bucketed_bm64 = "hix2_v6_moe_nax_bucketed_bm64",
+                .moe_gather_x = "hix2_ds41_moe_gather_x",
+                .v6_pf_tg_nax_64x64 = "hix2_v6_pf_tg_nax_64x64",
+                .v6_decode_i8_nosoa = "hix2_v6_decode_to_i8_nosoa",
+                .v6_decode_i8_soa = "hix2_v6_decode_to_i8_soa",
+                .v6_decode_i8_soa_u4 = "hix2_v6_decode_to_i8_soa_u4",
+                .v6_decode_batch_i8_soa_u4 = "hix2_v6_decode_batch_to_i8_soa_u4",
+                .v6_pf_nax_64x32 = "hix2_v6_pf_nax_64x32",
+                .v6_pf_nax_64x64 = "hix2_v6_pf_nax_64x64",
+                .v6_mul_row_scale = "hix2_v6_mul_row_scale",
+            });
+            try kernel_bundle.loadOptionalInto(&out, device, v6_mod, .{
+                .v6_gemv_a8_dsv41_soa_mlp = "hix2_v6_gemv_a8_dsv41_soa_mlp",
+                .v6_gemv_a8_dsv41_soa_u4_c32 = "hix2_v6_gemv_a8_dsv41_soa_u4_c32",
+                .v6_gemv_a8_dsv41_soa_u4_c32_r2 = "hix2_v6_gemv_a8_dsv41_soa_u4_c32_r2",
+                .v6_gemv_a8_dsv41_soa_u4_c32_s16 = "hix2_v6_gemv_a8_dsv41_soa_u4_c32_s16",
+                .v6_gemv_a8_dsv41_soa_shfl = "hix2_v6_gemv_a8_dsv41_soa_shfl",
+                .v6_gemv_a8_dsv41_soa_h4 = "hix2_v6_gemv_a8_dsv41_soa_h4",
+                .v6_gemv_a8_dsv41_soa_coal = "hix2_v6_gemv_a8_dsv41_soa_coal",
+                .v6_gemv_qkv_soa_coal = "hix2_v6_gemv_qkv_soa_coal",
+                .v6_moe_m1_w13_coal = "hix2_v6_moe_m1_w13_coal",
+                .v6_gemv_a8_dsv41_soa_h4_m8 = "hix2_v6_gemv_a8_dsv41_soa_h4_m8",
+                .v6_moe_bucketed_soa_h4 = "hix2_v6_moe_bucketed_soa_h4",
+                .v6_moe_bucketed_w13_soa_h4 = "hix2_v6_moe_bucketed_w13_soa_h4",
+                .v6_moe_bucketed_soa_h4_w4 = "hix2_v6_moe_bucketed_soa_h4_w4",
+                .v6_moe_bucketed_w13_soa_h4_opt = "hix2_v6_moe_bucketed_w13_soa_h4_opt",
+                .v6_gemv_a8_dsv41_p8_r4 = "hix2_v6_gemv_a8_dsv41_p8_r4",
+                .v6_gemv_a8_dsv41_p8_r4_m8 = "hix2_v6_gemv_a8_dsv41_p8_r4_m8",
+                .v6_p8_nax_16x64 = "hix2_v6_p8_nax_16x64",
+                .v6_gemv_qkv_p8_r4 = "hix2_v6_gemv_qkv_p8_r4",
+                .v6_gemv_qkv_soa_h4 = "hix2_v6_gemv_qkv_soa_h4",
+                .v6_moe_m1_w13_swiglu = "hix2_v6_moe_m1_w13_swiglu",
+                .v6_wo_a_pf_nax_64x64_2p = "hix2_v6_wo_a_pf_nax_64x64_2p",
+                .fwht_quant_i8_grouped = "hix2_v5_fwht_quant_i8_grouped",
+                .v6_moe_nax_bucketed_bm64_bk128 = "hix2_v6_moe_nax_bucketed_bm64_bk128",
+                .v6_moe_nax_bucketed_bm64_bk128_z = "hix2_v6_moe_nax_bucketed_bm64_bk128_z",
+                .v6_moe_nax_bucketed_bm64_bk128_chunked = "hix2_v6_moe_nax_bucketed_bm64_bk128_chunked",
+                .v6_moe_nax_bk128_shfl = "hix2_v6_moe_nax_bk128_shfl",
+                .v6_moe_w13_swiglu_bm64_bk128 = "hix2_v6_moe_w13_swiglu_bm64_bk128",
+                .v6_moe_nax_bucketed_bm64_bn128 = "hix2_v6_moe_nax_bucketed_bm64_bn128",
+                .v6_moe_pf_direct_nax = "hix2_v6_moe_pf_direct_nax",
+            }, .allow_missing);
+        } else {
+            try kernel_bundle.loadRequiredInto(&out, device, v6_mod, .{
+                .v6_gemv_a8_sk8 = "hix2_v6_gemv_a8_cta_sk4",
+                .v6_gemv_a8_bucketed = "hix2_v6_gemv_a8_plain8_soa_m4",
+            });
+            try kernel_bundle.loadOptionalInto(&out, device, v6_mod, .{
+                .v6_pf_dot4_32x128x64_soa = "hix2_v6_pf_dot4_32x128x64_soa",
+                .v6_pf_dot4_32x128x64_soa_fast = "hix2_v6_pf_dot4_32x128x64_soa_fast",
+            }, .allow_missing);
+        }
+
+        try kernel_bundle.loadRequiredInto(&out, device, mhc_mod, .{
+            .embed_gather = "hix2_ds41_embed_gather",
+            .rmsnorm = "hix2_ds41_rmsnorm",
+            .mhc_gates = "hix2_ds41_mhc_gates",
+            .mhc_gates_p1 = "hix2_ds41_mhc_gates_p1",
+            .mhc_gates_p2 = "hix2_ds41_mhc_gates_p2",
+            .mhc_pre_mix = "hix2_ds41_mhc_pre_mix",
+            .mhc_combine = "hix2_ds41_mhc_combine",
+            .mhc_collapse = "hix2_ds41_mhc_collapse",
+        });
+        if (!is_metal) {
+            try kernel_bundle.loadOptionalInto(&out, device, mhc_mod, .{
+                .mhc_gates_p1_gemm = "hix2_ds41_mhc_gates_p1_gemm",
+            }, .allow_missing);
+        }
+        try kernel_bundle.loadOptionalInto(&out, device, mhc_mod, .{
+            .mhc_gates_p1_r25 = "hix2_ds41_mhc_gates_p1_r25",
+            .mhc_gates_pf_nax = "hix2_ds41_mhc_gates_pf_nax",
+            .mhc_gates_pf_sq_p2 = "hix2_ds41_mhc_gates_pf_sq_p2",
+        }, .allow_missing);
+
+        try kernel_bundle.loadRequiredInto(&out, device, mla_mod, .{
+            .rope_partial = "hix2_ds41_rope_partial",
+            .kv_window_store = "hix2_ds41_kv_window_store",
+            .compress_pool = "hix2_ds41_compress_pool",
+            .indexer_score = "hix2_ds41_indexer_score",
+            .indexer_score_b8 = "hix2_ds41_indexer_score_b8",
+            .indexer_topk = "hix2_ds41_indexer_topk",
+            .sparse_mla = "hix2_ds41_sparse_mla",
+            .strided_copy_2d = "hix2_ds41_strided_copy_2d",
+        });
+        try kernel_bundle.loadOptionalInto(&out, device, mla_mod, .{
+            .indexer_topk_p1 = "hix2_ds41_indexer_topk_p1",
+            .indexer_topk_fin = "hix2_ds41_indexer_topk_fin",
+            .idx_k_quant_i8 = "hix2_ds41_idx_k_quant_i8",
+            .indexer_score_i8_m1_nax = "hix2_ds41_indexer_score_i8_m1_nax",
+            .indexer_score_i8_nax = "hix2_ds41_indexer_score_i8_nax",
+        }, .allow_missing);
+        if (is_metal) {
+            try kernel_bundle.loadRequiredInto(&out, device, mla_mod, .{
+                .indexer_score_nax = "hix2_ds41_indexer_score_nax",
+                .sparse_mla_splitk_reduce = "hix2_ds41_sparse_mla_splitk_reduce",
+            });
+            try kernel_bundle.loadOptionalInto(&out, device, mla_mod, .{
+                .indexer_score_m1_nax = "hix2_ds41_indexer_score_m1_nax",
+                .sparse_mla_mqa_nax = "hix2_ds41_sparse_mla_mqa_nax",
+                .sparse_mla_mqa_nax_64h = "hix2_ds41_sparse_mla_mqa_nax_64h",
+                .kv_quant_i8_g32 = "hix2_ds41_kv_quant_i8_g32",
+                .sparse_mla_mqa_i8_nax = "hix2_ds41_sparse_mla_mqa_i8_nax",
+                .sparse_mla_mqa_i8_nax_64h = "hix2_ds41_sparse_mla_mqa_i8_nax_64h",
+            }, .allow_missing);
+        } else {
+            try kernel_bundle.loadRequiredInto(&out, device, mla_mod, .{
+                .indexer_score_bm32 = "hix2_ds41_indexer_score_bm32",
+                .sparse_mla_mqa8 = "hix2_ds41_sparse_mla_mqa8",
+            });
+        }
+
+        try kernel_bundle.loadRequiredInto(&out, device, moe_mod, .{
+            .router = "hix2_ds41_router",
+            .router_p1 = "hix2_ds41_router_p1",
+            .router_p2 = "hix2_ds41_router_p2",
+            .clamped_swiglu = "hix2_ds41_clamped_swiglu",
+            .moe_accum = "hix2_ds41_moe_accum",
+            .dense_bf16_gemv = "hix2_ds41_dense_bf16_gemv",
+            .moe_bucket = "hix2_ds41_moe_bucket",
+        });
+        try kernel_bundle.loadOptionalInto(&out, device, moe_mod, .{
+            .router_pf_nax = "hix2_ds41_router_pf_nax",
+            .router_p2_raw = "hix2_ds41_router_p2_raw",
+            .moe_accum_mhc_combine = "hix2_ds41_moe_accum_mhc_combine",
+            .dense_bf16_gemm = "hix2_ds41_dense_bf16_gemm",
+            .moe_make_chunks = "hix2_ds41_moe_make_chunks",
+        }, .allow_missing);
+        return out;
     }
 };
 
@@ -2568,8 +2621,8 @@ pub fn runTestDeepSeek41(
         const w_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_h), 256);
         const o_ref_d = try arena.alloc(bm * bn * 2, 256);
         const o_got_d = try arena.alloc(bm * bn * 2, 256);
-        const gv_args = Hix2Ds41Bf16GemvArgs{ .x_va = x_d.va, .w_va = w_d.va, .out_va = o_ref_d.va, .m_tokens = bm, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 0, .out_f32 = 0, .pad0 = 0 };
-        const gm_args = Hix2Ds41Bf16GemvArgs{ .x_va = x_d.va, .w_va = w_d.va, .out_va = o_got_d.va, .m_tokens = bm, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 0, .out_f32 = 0, .pad0 = 0 };
+        const gv_args = abi.Hix2Ds41Bf16GemvArgs{ .x_va = x_d.va, .w_va = w_d.va, .out_va = o_ref_d.va, .m_tokens = bm, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 0, .out_f32 = 0, .pad0 = 0 };
+        const gm_args = abi.Hix2Ds41Bf16GemvArgs{ .x_va = x_d.va, .w_va = w_d.va, .out_va = o_got_d.va, .m_tokens = bm, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 0, .out_f32 = 0, .pad0 = 0 };
         try launch(c, c.k.dense_bf16_gemv, .{ (bn + 3) / 4, bm, 1 }, .{ 128, 1, 1 }, gv_args);
         try launch(c, bf_gemm_k, .{ (bn + 63) / 64, (bm + 63) / 64, 1 }, .{ 128, 1, 1 }, gm_args);
         try arena.copyOut(device, std.mem.sliceAsBytes(ref_h), o_ref_d);
@@ -2618,7 +2671,7 @@ pub fn runTestDeepSeek41(
         }
         const x_ext_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_extreme_h), 256);
         const w_ext_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_bf_h), 256);
-        const ext_gv_args = Hix2Ds41Bf16GemvArgs{ .x_va = x_ext_d.va, .w_va = w_ext_d.va, .out_va = o_got_d.va, .m_tokens = bm, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 1, .out_f32 = 0, .pad0 = 0 };
+        const ext_gv_args = abi.Hix2Ds41Bf16GemvArgs{ .x_va = x_ext_d.va, .w_va = w_ext_d.va, .out_va = o_got_d.va, .m_tokens = bm, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 1, .out_f32 = 0, .pad0 = 0 };
         try launch(c, c.k.dense_bf16_gemv, .{ (bn + 3) / 4, bm, 1 }, .{ 128, 1, 1 }, ext_gv_args);
         try arena.copyOut(device, std.mem.sliceAsBytes(got_h), o_got_d);
         const exp_small: f64 = 65504.0 * std.math.ldexp(@as(f64, 1.0), -26);
@@ -2642,7 +2695,7 @@ pub fn runTestDeepSeek41(
         }
         try arena.copyIn(device, x_d, std.mem.sliceAsBytes(x_h));
         try arena.copyIn(device, w_bf_d, std.mem.sliceAsBytes(w_bf_h));
-        const bat_gv_args = Hix2Ds41Bf16GemvArgs{ .x_va = x_d.va, .w_va = w_bf_d.va, .out_va = o_got_d.va, .m_tokens = bm6, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 1, .out_f32 = 0, .pad0 = 1 };
+        const bat_gv_args = abi.Hix2Ds41Bf16GemvArgs{ .x_va = x_d.va, .w_va = w_bf_d.va, .out_va = o_got_d.va, .m_tokens = bm6, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 1, .out_f32 = 0, .pad0 = 1 };
         try launch(c, c.k.dense_bf16_gemv, .{ (bn + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, bat_gv_args);
         try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. bm6 * bn]), .{ .va = o_got_d.va, .offset = o_got_d.offset, .size = bm6 * bn * 2 });
         for (0..bm6) |mi| {

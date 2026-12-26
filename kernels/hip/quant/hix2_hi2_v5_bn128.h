@@ -1,4 +1,5 @@
 #pragma once
+#include "hix2_kir_mma.h"
 // HIX2-KIR HI2 v5.0 High-Occupancy Prefill GEMM (BM=64, BN=128, BK=128 / 32-word chunks).
 // 256 threads (8 waves), 8x1 wave M-tiling (8 M-rows x 128 N-cols -> 32 int32 acc/thread),
 // hybrid A-feed (lanes 0..15 readlane, lanes 16..31 swizzled s_a), bank-conflict-free
@@ -256,10 +257,10 @@ __device__ __forceinline__ void kir_hi2_v5_gemm_bm64_bn128_run(Hix2V5GemmA8Args 
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
             const uint32_t av_m = (mi == 0) ? a_vec.x : ((mi == 1) ? a_vec.y : ((mi == 2) ? a_vec.z : a_vec.w));
-            acc[row_off + mi][0] = sdot4_i8(static_cast<int32_t>(bv.x), static_cast<int32_t>(av_m), acc[row_off + mi][0]);
-            acc[row_off + mi][1] = sdot4_i8(static_cast<int32_t>(bv.y), static_cast<int32_t>(av_m), acc[row_off + mi][1]);
-            acc[row_off + mi][2] = sdot4_i8(static_cast<int32_t>(bv.z), static_cast<int32_t>(av_m), acc[row_off + mi][2]);
-            acc[row_off + mi][3] = sdot4_i8(static_cast<int32_t>(bv.w), static_cast<int32_t>(av_m), acc[row_off + mi][3]);
+            acc[row_off + mi][0] = kir_dot4_i8(bv.x, av_m, acc[row_off + mi][0]);
+            acc[row_off + mi][1] = kir_dot4_i8(bv.y, av_m, acc[row_off + mi][1]);
+            acc[row_off + mi][2] = kir_dot4_i8(bv.z, av_m, acc[row_off + mi][2]);
+            acc[row_off + mi][3] = kir_dot4_i8(bv.w, av_m, acc[row_off + mi][3]);
         }
     };
 
@@ -278,10 +279,10 @@ __device__ __forceinline__ void kir_hi2_v5_gemm_bm64_bn128_run(Hix2V5GemmA8Args 
             }
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                acc[r][0] = sdot4_i8(static_cast<int32_t>(a_lo[r]), static_cast<int32_t>(bv.x), acc[r][0]);
-                acc[r][1] = sdot4_i8(static_cast<int32_t>(a_lo[r]), static_cast<int32_t>(bv.y), acc[r][1]);
-                acc[r][2] = sdot4_i8(static_cast<int32_t>(a_lo[r]), static_cast<int32_t>(bv.z), acc[r][2]);
-                acc[r][3] = sdot4_i8(static_cast<int32_t>(a_lo[r]), static_cast<int32_t>(bv.w), acc[r][3]);
+                acc[r][0] = kir_dot4_i8(a_lo[r], bv.x, acc[r][0]);
+                acc[r][1] = kir_dot4_i8(a_lo[r], bv.y, acc[r][1]);
+                acc[r][2] = kir_dot4_i8(a_lo[r], bv.z, acc[r][2]);
+                acc[r][3] = kir_dot4_i8(a_lo[r], bv.w, acc[r][3]);
             }
             sdot4_4x4(4, bv, av_hi);
         };

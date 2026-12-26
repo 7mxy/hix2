@@ -111,6 +111,21 @@ __device__ __forceinline__ float shfl_xor_f32(float v) {
     return __builtin_bit_cast(float, shfl_xor_i32<Mask>(__builtin_bit_cast(int, v)));
 }
 
+// Exact Wave32 arbitrary lane read via ds_bpermute_b32 (byte_addr = src_lane * 4).
+__device__ __forceinline__ uint32_t kir_bpermute_b32(uint32_t byte_addr, uint32_t val) {
+#if defined(HIX2_RDNA)
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_ds_bpermute(static_cast<int>(byte_addr), static_cast<int>(val)));
+#else
+    (void)byte_addr;
+    return val;
+#endif
+}
+
+__device__ __forceinline__ uint32_t kir_bpermute_lane(uint32_t src_lane, uint32_t val) {
+    return kir_bpermute_b32((src_lane & 31u) << 2, val);
+}
+
 // ---------------------------------------------------------------------------
 // Wave32 Butterfly Reductions (SWZ & zero-LDS DPP + permlanex16)
 // ---------------------------------------------------------------------------

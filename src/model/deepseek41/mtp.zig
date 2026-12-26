@@ -8,6 +8,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const st_dir_mod = @import("../../loader/safetensors_dir.zig");
@@ -986,41 +987,50 @@ pub const MtpKernels = struct {
     pub fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, dev_idx: u32, hsaco_dir: []const u8) !MtpKernels {
         const mxfp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mxfp_gemm.hsaco");
         const em_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_engram_mtp.hsaco");
-        return .{
-            .mxfp8_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv"),
-            .mxfp8_gemv_fast = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_fast") catch null,
-            .mxfp8_gemv_fast_w1 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_fast_w1") catch null,
-            .mxfp8_gemv_m8 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_m8") catch null,
-            .mxfp8_gemv_m8_w1 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_m8_w1") catch null,
-            .mxfp8_gemv_m8_16t = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_m8_16t") catch null,
-            .mxfp8_w13_swiglu_m8 = device.getKernel(mxfp_mod, "hix2_mxfp8_w13_swiglu_m8") catch null,
-            .mxfp8_w13_swiglu_m8_w1 = device.getKernel(mxfp_mod, "hix2_mxfp8_w13_swiglu_m8_w1") catch null,
-            .mxfp8_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm"),
-            .mxfp8_gemm_64 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x64") catch null,
-            .mxfp8_gemm_64x128 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x128") catch null,
-            .mxfp8_w8a8_sdot4_64x128 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a8_sdot4_gemm_64x128") catch null,
-            .mxfp4_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp4_gemv_f16"),
-            .mxfp4_gemv_m8 = device.getKernel(mxfp_mod, "hix2_mxfp4_gemv_f16_m8") catch null,
-            .mxfp4_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp4_gemm_f16"),
-            .mxfp4_gemm_64 = device.getKernel(mxfp_mod, "hix2_mxfp4_gemm_64x64") catch null,
-            .mxfp4_moe_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemv_f16"),
-            .mxfp4_moe_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemm_f16"),
-            .mxfp4_moe_gemm_16x128 = device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemm_16x128_f16") catch null,
-            .mxfp8_moe_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemv"),
-            .mxfp8_moe_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemm"),
-            .mxfp8_moe_gemm_16x128 = device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemm_16x128") catch null,
-            .mxfp8_wo_a_gemv = device.getKernel(mxfp_mod, "hix2_mxfp8_wo_a_gemv") catch null,
-            .mxfp8_wo_a_gemm = device.getKernel(mxfp_mod, "hix2_mxfp8_wo_a_gemm") catch null,
-            .concat_taps = try device.getKernel(em_mod, "hix2_ds41_dspark_concat_taps"),
-            .kv_commit = try device.getKernel(em_mod, "hix2_ds41_dspark_kv_commit"),
-            .sparse_attn = try device.getKernel(em_mod, "hix2_ds41_dspark_sparse_attn"),
-            .sparse_attn_mqa = device.getKernel(em_mod, "hix2_ds41_dspark_sparse_attn_mqa") catch null,
-            .markov_bias = try device.getKernel(em_mod, "hix2_ds41_dspark_markov_bias"),
-            .markov_bias_step = device.getKernel(em_mod, "hix2_ds41_dspark_markov_bias_step") catch null,
-            .confidence = try device.getKernel(em_mod, "hix2_ds41_dspark_confidence"),
-            .mxfp_moe_sort = try device.getKernel(em_mod, "hix2_ds41_mxfp_moe_sort"),
-            .safe_scale_f32_to_f16 = try device.getKernel(em_mod, "hix2_ds41_safe_scale_f32_to_f16"),
-        };
+        var out: MtpKernels = undefined;
+        out.is_rdna = false;
+        try kernel_bundle.loadRequiredInto(&out, device, mxfp_mod, .{
+            .mxfp8_gemv = "hix2_mxfp8_w8a16_gemv",
+            .mxfp8_gemm = "hix2_mxfp8_w8a16_gemm",
+            .mxfp4_gemv = "hix2_mxfp4_gemv_f16",
+            .mxfp4_gemm = "hix2_mxfp4_gemm_f16",
+            .mxfp4_moe_gemv = "hix2_mxfp4_moe_gemv_f16",
+            .mxfp4_moe_gemm = "hix2_mxfp4_moe_gemm_f16",
+            .mxfp8_moe_gemv = "hix2_mxfp8_moe_w8a16_gemv",
+            .mxfp8_moe_gemm = "hix2_mxfp8_moe_w8a16_gemm",
+        });
+        try kernel_bundle.loadOptionalInto(&out, device, mxfp_mod, .{
+            .mxfp8_gemv_fast = "hix2_mxfp8_w8a16_gemv_fast",
+            .mxfp8_gemv_fast_w1 = "hix2_mxfp8_w8a16_gemv_fast_w1",
+            .mxfp8_gemv_m8 = "hix2_mxfp8_w8a16_gemv_m8",
+            .mxfp8_gemv_m8_w1 = "hix2_mxfp8_w8a16_gemv_m8_w1",
+            .mxfp8_gemv_m8_16t = "hix2_mxfp8_w8a16_gemv_m8_16t",
+            .mxfp8_w13_swiglu_m8 = "hix2_mxfp8_w13_swiglu_m8",
+            .mxfp8_w13_swiglu_m8_w1 = "hix2_mxfp8_w13_swiglu_m8_w1",
+            .mxfp8_gemm_64 = "hix2_mxfp8_w8a16_gemm_64x64",
+            .mxfp8_gemm_64x128 = "hix2_mxfp8_w8a16_gemm_64x128",
+            .mxfp8_w8a8_sdot4_64x128 = "hix2_mxfp8_w8a8_sdot4_gemm_64x128",
+            .mxfp4_gemv_m8 = "hix2_mxfp4_gemv_f16_m8",
+            .mxfp4_gemm_64 = "hix2_mxfp4_gemm_64x64",
+            .mxfp4_moe_gemm_16x128 = "hix2_mxfp4_moe_gemm_16x128_f16",
+            .mxfp8_moe_gemm_16x128 = "hix2_mxfp8_moe_w8a16_gemm_16x128",
+            .mxfp8_wo_a_gemv = "hix2_mxfp8_wo_a_gemv",
+            .mxfp8_wo_a_gemm = "hix2_mxfp8_wo_a_gemm",
+        }, .allow_missing);
+        try kernel_bundle.loadRequiredInto(&out, device, em_mod, .{
+            .concat_taps = "hix2_ds41_dspark_concat_taps",
+            .kv_commit = "hix2_ds41_dspark_kv_commit",
+            .sparse_attn = "hix2_ds41_dspark_sparse_attn",
+            .markov_bias = "hix2_ds41_dspark_markov_bias",
+            .confidence = "hix2_ds41_dspark_confidence",
+            .mxfp_moe_sort = "hix2_ds41_mxfp_moe_sort",
+            .safe_scale_f32_to_f16 = "hix2_ds41_safe_scale_f32_to_f16",
+        });
+        try kernel_bundle.loadOptionalInto(&out, device, em_mod, .{
+            .sparse_attn_mqa = "hix2_ds41_dspark_sparse_attn_mqa",
+            .markov_bias_step = "hix2_ds41_dspark_markov_bias_step",
+        }, .allow_missing);
+        return out;
     }
 };
 
@@ -1045,17 +1055,11 @@ pub const BaseDs41Kernels = struct {
     ep_filter_routes: ?hal.KernelDesc = null,
 };
 
-const Hix2Ds41Bf16GemvArgs = extern struct {
-    x_va: u64,
-    w_va: u64,
-    out_va: u64,
-    m_tokens: u32,
-    n_rows: u32,
-    k_cols: u32,
-    w_is_bf16: u32,
-    out_f32: u32,
-    pad0: u32 = 0,
-};
+comptime {
+    if (@sizeOf(abi.Hix2Ds41Bf16GemvArgs) != 48) {
+        @compileError("Hix2Ds41Bf16GemvArgs must be 48 bytes");
+    }
+}
 
 pub fn launchMxfpMatmul(
     device: hal.DeviceHAL,
@@ -3190,7 +3194,7 @@ pub const MtpRuntime = struct {
                 .out_is_f32 = 0,
                 .eps = eps,
             });
-            try self.sub(self.bk.dense_bf16_gemv, .{ (v_loc + 3) / 4, if (lm_batched) 1 else b, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
+            try self.sub(self.bk.dense_bf16_gemv, .{ (v_loc + 3) / 4, if (lm_batched) 1 else b, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{
                 .x_va = self.hidden_norm_va,
                 .w_va = body_head_va,
                 .out_va = self.logits_s.va,
@@ -3229,7 +3233,7 @@ pub const MtpRuntime = struct {
                         .out_is_f32 = 0,
                         .eps = eps,
                     });
-                    try pv.sub(self.device, pv.bk.dense_bf16_gemv, .{ (v_loc + 3) / 4, if (lm_batched) 1 else b, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
+                    try pv.sub(self.device, pv.bk.dense_bf16_gemv, .{ (v_loc + 3) / 4, if (lm_batched) 1 else b, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{
                         .x_va = p.hidden_norm_va,
                         .w_va = peer_head_vas[idx],
                         .out_va = p.logits_s.va,

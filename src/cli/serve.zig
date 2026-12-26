@@ -10,6 +10,7 @@ const model_config = @import("../loader/model_config.zig");
 const moe_adaptive_skip = @import("../model/moe_adaptive_skip.zig");
 const tokenizer = @import("../loader/tokenizer.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
+const kv_o1_mod = @import("../mem/kv_o1.zig");
 const expert_pager = @import("../mem/expert_pager.zig");
 const inkling2_expert_pager = @import("../model/inkling2/expert_pager.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
@@ -2742,6 +2743,7 @@ fn rejectNonQwen4MoeServeOpts(
 pub const Mistral5ServeOpts = struct {
     common: CommonServeOpts,
     kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
+    kv_o1_opts: ?kv_o1_mod.KvO1EngineOptions = null,
     mtp_swap_order: bool = true,
 };
 
@@ -2749,6 +2751,7 @@ pub const GlimmerServeOpts = struct {
     common: CommonServeOpts,
     sig: *hal.Signal,
     kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
+    kv_o1_opts: ?kv_o1_mod.KvO1EngineOptions = null,
 };
 
 const GlimmerBudget = struct {
@@ -2765,8 +2768,8 @@ const GlimmerPlacement = struct {
 };
 
 fn glimmerMinNeed(br: glimmer_types.VramEstimate) u64 {
-    return br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.dflash2_bytes + br.steer_bytes +
-        br.kv_global_per_block_bytes * 64;
+    return br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.kv_o1_bytes + br.dflash2_bytes + br.steer_bytes +
+        br.kv_global_per_block_bytes * @min(@as(u64, 64), br.kv_global_blocks);
 }
 
 fn resolveGlimmerBudget(
@@ -2784,7 +2787,7 @@ fn resolveGlimmerBudget(
     var br = glimmer_types.estimateVramBreakdown(mc, w_est_override, host_embed, df2_est_bytes, ecfg);
     var min_need = glimmerMinNeed(br);
 
-    if (!explicit_max_seq) {
+    if (!explicit_max_seq and !glimmer_types.isKvO1Tier0Active(ecfg.kv_o1)) {
         const min_contract_seq: u32 = @intCast(@min(@as(u32, 131_072), mc.max_position_embeddings));
         while (max_seq > min_contract_seq and br.total_bytes > avail_util) {
             max_seq = @max(min_contract_seq, max_seq / 2);
@@ -2804,7 +2807,10 @@ fn resolveGlimmerBudget(
         @intCast(@max(@as(u64, 64), headroom_budget / br.kv_global_per_block_bytes))
     else
         br.kv_global_blocks;
-    const kv_global_blocks: u32 = @max(br.kv_global_blocks, @min(max_fit_blks, br.kv_global_blocks + 2048));
+    const kv_global_blocks: u32 = if (glimmer_types.isKvO1Tier0Active(ecfg.kv_o1))
+        br.kv_global_blocks
+    else
+        @max(br.kv_global_blocks, @min(max_fit_blks, br.kv_global_blocks + 2048));
     return .{
         .max_seq = max_seq,
         .br = br,
@@ -2961,8 +2967,9 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         try out.print("Error: --speculator solospec requires --solospec-adapter <dir>\n", .{});
         return error.InvalidArgs;
     }
-    const ss_adapter: ?[]const u8 = if (want_solospec) c.solospec_adapter_spec else null;
-    const df2_spec: ?[]const u8 = switch (c.speculator_mode) {
+    const kvo1_tier0_on = opts.kv_o1_opts != null and opts.kv_o1_opts.?.mode == .active_fuse;
+    const ss_adapter_raw: ?[]const u8 = if (want_solospec) c.solospec_adapter_spec else null;
+    const df2_spec_raw: ?[]const u8 = switch (c.speculator_mode) {
         .none, .solospec => null,
         .dflash2 => c.dflash2_model_spec orelse c.mtp_model_spec orelse {
             try out.print("Error: --speculator dflash2 requires --dflash2-model <dir|file>\n", .{});
@@ -2974,6 +2981,11 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
             return error.InvalidArgs;
         },
     };
+    const ss_adapter: ?[]const u8 = if (kvo1_tier0_on) null else ss_adapter_raw;
+    const df2_spec: ?[]const u8 = if (kvo1_tier0_on) null else df2_spec_raw;
+    if (kvo1_tier0_on and (ss_adapter_raw != null or df2_spec_raw != null)) {
+        try out.print("[hix2-serve] muse_glimmer --kv-o1 on skips loading DFlash2/SoloSpec drafters to keep Tier-0 block tables coherent\n", .{});
+    }
     if (is_metal and (df2_spec != null or ss_adapter != null)) {
         try out.print("Error: muse_glimmer speculative drafters (dflash2/solospec) are not yet supported on Metal\n", .{});
         return error.UnsupportedSpeculatorOnMetal;
@@ -3002,6 +3014,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         .max_active_seqs = max_active,
         .served_model_name = c.served_model_name,
         .kv_mode = kv_mode,
+        .kv_o1 = opts.kv_o1_opts,
         .host_embed = eff_host_embed,
         .wmma_mode = c.wmma_mode,
         .dflash2_model_spec = df2_spec,
@@ -3060,8 +3073,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
                     0;
                 const w_est_override = if (ctx.eff_host_embed) ctx.vinfo.weights_host_embed_bytes else ctx.vinfo.weights_dev_embed_bytes;
                 const budget_probe = glimmer_types.estimateVramBreakdown(&ctx.vinfo.mc, w_est_override, ctx.eff_host_embed, df2_est_bytes, cfg_try);
-                const probe_min_need_init = budget_probe.weights_bytes + budget_probe.scratch_bytes + budget_probe.kv_swa_bytes +
-                    budget_probe.dflash2_bytes + budget_probe.steer_bytes + budget_probe.kv_global_per_block_bytes * 64;
+                const probe_min_need_init = glimmerMinNeed(budget_probe);
                 const probe_min_need = if (ctx.c.host_embed_opt == null and !ctx.eff_host_embed) blk_pmn: {
                     var host_ecfg = cfg_try;
                     host_ecfg.host_embed = true;
@@ -3136,8 +3148,13 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         struct {
             fn log(cmn: CommonServeOpts, eng_ptr: *glimmer_engine.GlimmerEngine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const steer_mode_s: []const u8 = if (eng_ptr.rn.steer) |*st| @tagName(st.plan.mode) else "off";
+                const ko_mode_s: []const u8 = if (eng_ptr.cfg.kv_o1) |ko| switch (ko.mode) {
+                    .off => "off",
+                    .shadow_observe => "shadow",
+                    .active_fuse => "on",
+                } else "off";
                 try w.print(
-                    "[hix2-serve] arch=muse_glimmer model={s} format={s} quant={s} wmma={} host_embed={} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} dflash2={} steer={s}",
+                    "[hix2-serve] arch=muse_glimmer model={s} format={s} quant={s} wmma={} host_embed={} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} kv_o1={s} dflash2={} steer={s}",
                     .{
                         cmn.served_model_name,
                         @tagName(eng_ptr.rn.w.format),
@@ -3149,10 +3166,31 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
                         eng_ptr.cfg.max_chunk,
                         eng_ptr.slots.len,
                         @tagName(eng_ptr.cfg.kv_mode),
+                        ko_mode_s,
                         eng_ptr.df2 != null,
                         steer_mode_s,
                     },
                 );
+                if (eng_ptr.cfg.kv_o1) |ko| {
+                    if (ko.mode != .off) {
+                        const full_kv = glimmer_types.estimateKvBytes(&eng_ptr.rn.w.mc, eng_ptr.cfg.kv_mode, eng_ptr.cfg.max_seq_len, eng_ptr.slots.len);
+                        const est_br = glimmer_types.estimateVramBreakdown(&eng_ptr.rn.w.mc, 0, true, 0, eng_ptr.cfg);
+                        const save_mib: i64 = if (ko.mode == .active_fuse)
+                            @divTrunc(@as(i64, @intCast(full_kv.global_bytes)) - @as(i64, @intCast(est_br.kv_global_bytes + est_br.kv_o1_bytes)), 1024 * 1024)
+                        else
+                            -@divTrunc(@as(i64, @intCast(est_br.kv_o1_bytes)), 1024 * 1024);
+                        try w.print(
+                            " kv_o1_budget={d} kv_o1_tier0_mib={d} kv_o1_state_mib={d} kv_o1_full_mib={d} kv_o1_save_mib={d}",
+                            .{
+                                ko.tier0_budget_tokens,
+                                est_br.kv_global_bytes / (1024 * 1024),
+                                est_br.kv_o1_bytes / (1024 * 1024),
+                                full_kv.global_bytes / (1024 * 1024),
+                                save_mib,
+                            },
+                        );
+                    }
+                }
                 try writeAutotuneBannerInfo(at, w);
                 try w.writeAll("\n");
             }
@@ -3351,6 +3389,37 @@ pub fn selectInkling2RuntimePrefillChunk(
     });
 }
 
+fn requiredMistral5PoolBlocks(cfg_try: mistral5_engine.EngineConfig, max_seq_len: u32) u32 {
+    const m5_types = @import("../model/mistral5/types.zig");
+    if (m5_types.isKvO1Tier0Active(cfg_try.kv_o1)) {
+        const per_seq = cfg_try.kv_o1.?.perSeqTier0Blocks(cfg_try.max_chunk);
+        return @intCast(@as(usize, per_seq) * @max(@as(usize, 1), cfg_try.max_active_seqs));
+    }
+    return std.math.divCeil(u32, max_seq_len, m5_types.KV_BLOCK_SIZE) catch unreachable;
+}
+
+fn shrinkMistral5ForBudget(
+    info: *const mistral5_weights.PackVramInfo,
+    ecfg: *mistral5_engine.EngineConfig,
+    tp_world: u32,
+    budget: u64,
+    m5_chunk_auto: bool,
+) void {
+    while (ecfg.max_active_seqs > 1 and
+        mistral5_engine.computePoolBlocksForBudget(info, ecfg.*, tp_world, budget) < requiredMistral5PoolBlocks(ecfg.*, ecfg.max_seq_len))
+    {
+        // When MoE offloading, keep max_active_seqs at <=4 before shrinking chunk below 4096
+        // so long-prefill cold-expert transfer amortization isn't lost to extra decode slots.
+        if (ecfg.moe_offload_vram_mb > 0 and ecfg.max_active_seqs > 4) {
+            ecfg.max_active_seqs -= 1;
+        } else if (ecfg.max_chunk > 512 and m5_chunk_auto) {
+            ecfg.max_chunk = @max(@as(u32, 512), ecfg.max_chunk / 2);
+        } else {
+            ecfg.max_active_seqs -= 1;
+        }
+    }
+}
+
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
@@ -3377,10 +3446,14 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         return error.UnsupportedSpeculator;
     }
     const info = try mistral5_weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
-    const want_mtp: bool = (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
+    const kvo1_tier0_on = opts.kv_o1_opts != null and opts.kv_o1_opts.?.mode == .active_fuse;
+    const want_mtp: bool = !kvo1_tier0_on and (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
     if (c.speculator_mode == .mtp and !info.has_mtp) {
         try out.print("Error: --speculator mtp requested but pack has no mtp.* entries\n", .{});
         return error.MissingMtpWeights;
+    }
+    if (kvo1_tier0_on and (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp) {
+        try out.print("[hix2-serve] mistral5 --kv-o1 on disables MTP rollback to keep compacted Tier-0 block tables coherent\n", .{});
     }
     const m5_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), info.mc.max_position_embeddings));
     const m5_chunk_env = std.c.getenv("HIX2_M5_CHUNK");
@@ -3392,7 +3465,6 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     else
         opts.mtp_swap_order;
     const m5_types = @import("../model/mistral5/types.zig");
-    const min_pool_blocks: u32 = std.math.divCeil(u32, m5_max_seq, m5_types.KV_BLOCK_SIZE) catch unreachable;
     const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
     var kv_mode: m5_types.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
     const req_host_blocks: u32 = if (c.kv_host_tokens > 0)
@@ -3429,6 +3501,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         .steer_vram_bytes = steer_vram_b,
         .kv_pool_blocks = req_host_blocks,
         .kv_resident_tokens = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (c.kv_host_tokens > 0) auto_resident_default else 0,
+        .kv_o1 = opts.kv_o1_opts,
         .use_mtp = want_mtp,
         .mtp_steps = c.mtp_steps,
         .no_vision = c.no_vision,
@@ -3444,7 +3517,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     }
     ecfg_floor.kv_mode = opts.kv_cache_mode_opt orelse .int8_per32;
     if (ecfg_floor.kv_resident_tokens == 0) ecfg_floor.kv_resident_tokens = auto_resident_default;
-    ecfg_floor.kv_pool_blocks = min_pool_blocks;
+    ecfg_floor.kv_pool_blocks = requiredMistral5PoolBlocks(ecfg_floor, m5_max_seq);
 
     const full_br_floor = mistral5_engine.estimateVramBreakdown(&info, ecfg_floor, c.tp_world);
     const full_weights = full_br_floor.weights_bytes;
@@ -3487,7 +3560,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
             probe_hi.max_active_seqs = @min(ecfg.max_active_seqs, @as(usize, 4));
             if (probe_hi.kv_resident_tokens == 0) probe_hi.kv_resident_tokens = auto_resident_default;
             if (opts.kv_cache_mode_opt == null) probe_hi.kv_mode = .int8_per32;
-            if (mistral5_engine.computePoolBlocksForBudget(&info, probe_hi, c.tp_world, budget) >= min_pool_blocks) {
+            if (mistral5_engine.computePoolBlocksForBudget(&info, probe_hi, c.tp_world, budget) >= requiredMistral5PoolBlocks(probe_hi, m5_max_seq)) {
                 break :blk_m5_offload plan_hi;
             }
         }
@@ -3551,18 +3624,16 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         ecfg: mistral5_engine.EngineConfig,
         tp_world: u32,
         budget: u64,
-        min_pool_blocks: u32,
         fn fits(ctx: @This(), chunk: u32) bool {
             var cfg_try = ctx.ecfg;
             cfg_try.max_chunk = chunk;
-            return mistral5_engine.computePoolBlocksForBudget(ctx.info, cfg_try, ctx.tp_world, ctx.budget) >= ctx.min_pool_blocks;
+            return mistral5_engine.computePoolBlocksForBudget(ctx.info, cfg_try, ctx.tp_world, ctx.budget) >= requiredMistral5PoolBlocks(cfg_try, cfg_try.max_seq_len);
         }
         fn resolveChunk(
             info_p: *const mistral5_weights.PackVramInfo,
             cfg_base: mistral5_engine.EngineConfig,
             tp_w: u32,
             b: u64,
-            min_blks: u32,
             auto_chunk: bool,
         ) u32 {
             if (!auto_chunk or cfg_base.max_chunk <= 512) return cfg_base.max_chunk;
@@ -3571,23 +3642,23 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
                 .ecfg = cfg_base,
                 .tp_world = tp_w,
                 .budget = b,
-                .min_pool_blocks = min_blks,
             }, fits);
         }
     };
 
     if (opts.kv_cache_mode_opt == null) {
-        const fp16_chunk = M5FitCtx.resolveChunk(&info, ecfg, c.tp_world, budget, min_pool_blocks, m5_chunk_auto);
+        const fp16_chunk = M5FitCtx.resolveChunk(&info, ecfg, c.tp_world, budget, m5_chunk_auto);
         var fp16_cfg = ecfg;
         fp16_cfg.max_chunk = fp16_chunk;
+        const fp16_need = requiredMistral5PoolBlocks(fp16_cfg, m5_max_seq);
         const fp16_blocks = mistral5_engine.computePoolBlocksForBudget(&info, fp16_cfg, c.tp_world, budget);
-        if (fp16_blocks < min_pool_blocks) {
+        if (fp16_blocks < fp16_need) {
             kv_mode = .int8_per32;
             ecfg.kv_mode = .int8_per32;
             const i8_blocks = mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget);
             try out.print("[hix2-serve] mistral5 auto-selected kv_cache=int8_per32 (fp16 fit {d}/{d}, int8 fit {d} blocks for ctx={d} TP={d} max_seqs={d})\n", .{
                 fp16_blocks,
-                min_pool_blocks,
+                fp16_need,
                 i8_blocks,
                 m5_max_seq,
                 c.tp_world,
@@ -3599,7 +3670,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     }
 
     if (ecfg.kv_resident_tokens == 0 and
-        mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget) < min_pool_blocks)
+        mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget) < requiredMistral5PoolBlocks(ecfg, m5_max_seq))
     {
         const res_candidates = [_]u32{ auto_resident_default, 16_384 };
         for (res_candidates) |cand_res| {
@@ -3608,9 +3679,10 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
             if (stream_cfg.moe_offload_vram_mb > 0 and stream_cfg.max_active_seqs > 4) {
                 stream_cfg.max_active_seqs = 4;
             }
-            stream_cfg.max_chunk = M5FitCtx.resolveChunk(&info, stream_cfg, c.tp_world, budget, min_pool_blocks, m5_chunk_auto);
+            stream_cfg.max_chunk = M5FitCtx.resolveChunk(&info, stream_cfg, c.tp_world, budget, m5_chunk_auto);
+            const stream_need = requiredMistral5PoolBlocks(stream_cfg, m5_max_seq);
             const stream_blocks = mistral5_engine.computePoolBlocksForBudget(&info, stream_cfg, c.tp_world, budget);
-            if (stream_blocks >= min_pool_blocks or cand_res == res_candidates[res_candidates.len - 1] and opts.kv_cache_mode_opt != null) {
+            if (stream_blocks >= stream_need or cand_res == res_candidates[res_candidates.len - 1] and opts.kv_cache_mode_opt != null) {
                 ecfg.kv_resident_tokens = cand_res;
                 try out.print("[hix2-serve] mistral5 auto-enabled dsa_kvstream (resident={d}tok kv_cache={s} ctx={d} TP={d})\n", .{
                     ecfg.kv_resident_tokens,
@@ -3623,24 +3695,13 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         }
     }
 
-    while (ecfg.max_active_seqs > 1 and
-        mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget) < min_pool_blocks)
-    {
-        // When MoE offloading, keep max_active_seqs at <=4 before shrinking chunk below 4096
-        // so long-prefill cold-expert transfer amortization isn't lost to extra decode slots.
-        if (ecfg.moe_offload_vram_mb > 0 and ecfg.max_active_seqs > 4) {
-            ecfg.max_active_seqs -= 1;
-        } else if (ecfg.max_chunk > 512 and m5_chunk_auto) {
-            ecfg.max_chunk = @max(@as(u32, 512), ecfg.max_chunk / 2);
-        } else {
-            ecfg.max_active_seqs -= 1;
-        }
-    }
-    ecfg.max_chunk = M5FitCtx.resolveChunk(&info, ecfg, c.tp_world, budget, min_pool_blocks, m5_chunk_auto);
+    shrinkMistral5ForBudget(&info, &ecfg, c.tp_world, budget, m5_chunk_auto);
+    ecfg.max_chunk = M5FitCtx.resolveChunk(&info, ecfg, c.tp_world, budget, m5_chunk_auto);
+    const req_min_blocks = requiredMistral5PoolBlocks(ecfg, m5_max_seq);
     const fit_blocks = mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget);
-    if (fit_blocks < min_pool_blocks) {
+    if (fit_blocks < req_min_blocks) {
         var fail_cfg = ecfg;
-        fail_cfg.kv_pool_blocks = min_pool_blocks;
+        fail_cfg.kv_pool_blocks = req_min_blocks;
         const br_fail = mistral5_engine.estimateVramBreakdown(&info, fail_cfg, c.tp_world);
         try out.print("Error: insufficient VRAM per rank for mistral5 context={d} TP={d} kv_cache={s} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n>, --kv-cache int8, --kv-resident <tokens>, or more GPUs\n", .{
             ecfg.max_seq_len,
@@ -3651,7 +3712,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         });
         return error.OutOfMemory;
     }
-    ecfg.kv_pool_blocks = if (req_host_blocks > 0) @min(fit_blocks, @max(min_pool_blocks, req_host_blocks)) else fit_blocks;
+    ecfg.kv_pool_blocks = if (req_host_blocks > 0) @min(fit_blocks, @max(req_min_blocks, req_host_blocks)) else fit_blocks;
     const br = mistral5_engine.estimateVramBreakdown(&info, ecfg, c.tp_world);
     if (br.total_bytes > budget) {
         try out.print("Error: insufficient VRAM per rank for mistral5 context={d} TP={d} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n> or more GPUs\n", .{
@@ -3719,6 +3780,20 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
                         @as(u64, est.kv_ring_slots) * @import("../model/mistral5/types.zig").KV_BLOCK_SIZE,
                         est.kv_stream_vram_bytes / (1024 * 1024),
                     });
+                }
+                if (mc.kv_o1) |ko| {
+                    if (ko.mode != .off) {
+                        const ko_mode_s: []const u8 = switch (ko.mode) {
+                            .off => "off",
+                            .shadow_observe => "shadow",
+                            .active_fuse => "on",
+                        };
+                        try w.print(" kv_o1={s} kv_o1_budget={d} kv_o1_state_mib={d}", .{
+                            ko_mode_s,
+                            ko.tier0_budget_tokens,
+                            est.kv_o1_bytes / (1024 * 1024),
+                        });
+                    }
                 }
                 if (mc.moe_offload_vram_mb > 0) {
                     try w.print(" moe_offload_vram_mb={d}", .{mc.moe_offload_vram_mb});
@@ -5946,6 +6021,48 @@ test "resolveGlimmerChunkFallback retries 1024 -> 512 -> 256 before shrinking au
     }, Ctx.eval);
     try std.testing.expectEqual(@as(u32, 1024), sel_1024.chunk);
     try std.testing.expectEqual(@as(u32, 262_144), sel_1024.placement.budget.max_seq);
+}
+
+test "mistral5 KirKvO1 requiredMistral5PoolBlocks scales by active slots and shrinks concurrency" {
+    var mc = model_config.defaultsForArch(.mistral5);
+    mc.quant_format = .hi2_v6_1;
+    const info = mistral5_weights.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .hi2_v6,
+        .weights_bytes_per_rank = 16 * 1024 * 1024 * 1024,
+        .non_moe_weights_bytes_per_rank = 4 * 1024 * 1024 * 1024,
+        .n_gdp = 27,
+        .n_dsa = 9,
+        .n_moe = 36,
+        .has_mtp = true,
+        .has_vision = false,
+        .vis_weights_bytes = 0,
+    };
+
+    const ko_on = kv_o1_mod.KvO1EngineOptions.fromBudget(.active_fuse, 4096);
+    var m5_cfg = mistral5_engine.EngineConfig{
+        .max_seq_len = 262_144,
+        .max_chunk = 512,
+        .max_active_seqs = 4,
+        .kv_mode = .fp16,
+        .kv_o1 = ko_on,
+        .use_mtp = false,
+    };
+    const per_seq = ko_on.perSeqTier0Blocks(512);
+    try std.testing.expectEqual(per_seq * 4, requiredMistral5PoolBlocks(m5_cfg, m5_cfg.max_seq_len));
+
+    // Give enough VRAM for max_active_seqs=2 but NOT max_active_seqs=4.
+    var cfg_2 = m5_cfg;
+    cfg_2.max_active_seqs = 2;
+    const br_2 = mistral5_engine.estimateVramBreakdown(&info, cfg_2, 4);
+    const budget_fits_2 = br_2.total_bytes + 16 * 1024 * 1024;
+    const br_4 = mistral5_engine.estimateVramBreakdown(&info, m5_cfg, 4);
+    try std.testing.expect(budget_fits_2 < br_4.total_bytes);
+
+    shrinkMistral5ForBudget(&info, &m5_cfg, 4, budget_fits_2, false);
+    try std.testing.expectEqual(@as(usize, 2), m5_cfg.max_active_seqs);
+    const fit_blks = mistral5_engine.computePoolBlocksForBudget(&info, m5_cfg, 4, budget_fits_2);
+    try std.testing.expect(fit_blks >= requiredMistral5PoolBlocks(m5_cfg, m5_cfg.max_seq_len));
 }
 
 test {

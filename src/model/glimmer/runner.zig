@@ -61,6 +61,7 @@ const GlimmerGraphKey = struct {
     wmma_enabled: bool,
     kv_mode: types.KvCacheMode,
     kv_o1_mode: u2 = 0,
+    kvo1_tier0_pos: bool = false,
     steer_enabled: bool,
     want_logits: bool,
     sample_all_rows: bool,
@@ -218,8 +219,17 @@ pub const Runner = struct {
 
         var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
         const specs = types.buildKvLayerSpecs(&w.mc, &specs_buf);
-        const kv_est = types.estimateKvBytes(&w.mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs);
-        const eff_global_blocks = @max(kv_est.global_blocks, kv_global_blocks);
+        const is_kvo1_tier0 = types.isKvO1Tier0Active(ecfg.kv_o1);
+        const kv_est = types.estimateKvBytesWithO1(&w.mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
+        const eff_global_blocks: u32 = resolvePagerPoolBlocks(
+            specs,
+            ecfg.max_active_seqs,
+            if (is_kvo1_tier0) kv_est.global_blocks else @max(kv_est.global_blocks, kv_global_blocks),
+        );
+        const pager_max_seq_len: usize = if (is_kvo1_tier0)
+            @as(usize, kv_est.per_seq_global_blocks) * types.KV_BLOCK_SIZE
+        else
+            ecfg.max_seq_len;
         const eff_kv_bytes = kv_est.swa_bytes + @as(u64, eff_global_blocks) * kv_est.global_per_block_bytes + 8 * 1024 * 1024;
         var arena_kv = try Arena.init(device, dev_idx, @intCast(eff_kv_bytes), mem_kind);
         errdefer if (!transferred_to_rn) arena_kv.deinit(device);
@@ -232,7 +242,7 @@ pub const Runner = struct {
             specs,
             ecfg.max_active_seqs,
             eff_global_blocks,
-            ecfg.max_seq_len,
+            pager_max_seq_len,
             w.mc.num_key_value_heads,
             w.mc.head_dim,
         );
@@ -252,6 +262,9 @@ pub const Runner = struct {
             ecfg.solospec_adapter_spec != null,
             ecfg.steer_file != null,
         );
+        if (is_kvo1_tier0 and k.qk_prep_onepass == null) {
+            return error.MissingGlimmerOnePassQkPrepKernel;
+        }
 
         const host_embed_stage = try allocator.alloc(u16, @as(usize, ecfg.max_chunk) * w.mc.hidden_size);
         errdefer if (!transferred_to_rn) allocator.free(host_embed_stage);
@@ -1267,12 +1280,93 @@ pub const Runner = struct {
         try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
     }
 
+    fn ensureKvRangeForStep(
+        self: *Runner,
+        seq_idx: usize,
+        actual_pos_start: u32,
+        tier0_pos_start: u32,
+        m_tokens: u32,
+        use_tier0_pos: bool,
+    ) !void {
+        if (!use_tier0_pos) {
+            try self.kv_pager.ensureRangeAllLayers(seq_idx, actual_pos_start, m_tokens);
+            return;
+        }
+        const bs: usize = kv_pager.BLOCK_SIZE;
+        for (0..self.kv_pager.num_layers) |l| {
+            const base: usize = if (self.kv_pager.layer_specs[l].window > 0) actual_pos_start else tier0_pos_start;
+            const end_pos = base + @as(usize, m_tokens);
+            var pos = base;
+            while (pos < end_pos) {
+                _ = try self.kv_pager.ensureSlot(seq_idx, l, pos);
+                pos = (pos / bs + 1) * bs;
+            }
+        }
+    }
+
+    /// Drains completed 16-token blocks above Tier-0 budget across all tracked global layers:
+    ///   - Active slot: peek victim -> dispatch `hix2_kvo1_fw_delta_update_kv_block` (`.barrier = true`)
+    ///     -> `syncQueue()` -> check `err_ratio`; on pass commit, compact `[sink | pinned | window]`,
+    ///     and release physical block. On breach, escalate without committing the victim into Tier 1.
+    ///   - Escalated slot (`.spill_to_pager`): because pure O(1) mode has no `max_seq_len` backing
+    ///     pool, keep up to `tier0_reserve_blocks` with Tier 1 frozen, then drop oldest eligible
+    ///     blocks without Tier-1 fusion so `ensureSlot` never hits `OutOfMemory`.
+    fn drainKvO1OverflowBlocks(self: *Runner, seq_idx: usize, ko: *kv_o1_mod.KvO1Runtime) !void {
+        const t0 = if (ko.slots[seq_idx].tier0) |*tr| tr else return;
+        const kv_mode_u32: u32 = if (self.kv_mode == .int8_per32) kv_o1_mod.KV_MODE_INT8_PER32 else kv_o1_mod.KV_MODE_FP16;
+        var evicted_any = false;
+        while (ko.isSlotActive(seq_idx)) {
+            const plan = t0.planEviction(ko.cfg.salience_pin_threshold) orelse break;
+            for (0..self.w.layers.len) |li| {
+                const ti = ko.trackedIndexForLayer(li) orelse continue;
+                const max_l = self.kv_pager.maxLogicalBlocksForLayer(li);
+                const phys_blk = self.kv_pager.host_tables[li][seq_idx * max_l + plan.victim_lb];
+                if (phys_blk == kv_pager.TAP_NONE) return error.InvalidArgs;
+                try ko.submitDeltaUpdateKvBlock(
+                    self.q,
+                    seq_idx,
+                    ti,
+                    self.kv_pager.kv_pool_slices[li].va,
+                    phys_blk,
+                    kv_pager.BLOCK_SIZE,
+                    kv_pager.BLOCK_SIZE,
+                    kv_mode_u32,
+                    0,
+                    .{ .barrier = true },
+                );
+            }
+            try self.syncQueue();
+            const esc = try ko.syncEvictionTelemetry(seq_idx, plan.victim_first_token_pos, kv_pager.BLOCK_SIZE, 0);
+            if (esc.decision == .spill_to_pager) break;
+
+            t0.commitEviction(plan);
+            for (0..self.w.layers.len) |li| {
+                if (ko.trackedIndexForLayer(li) == null) continue;
+                _ = try self.kv_pager.evictLogicalBlockAndCompact(li, seq_idx, plan.victim_lb);
+            }
+            if (plan.salient_evicted) {
+                ko.slots[seq_idx].guard.recordEvictedSalientBlock(plan.victim_first_token_pos, kv_pager.BLOCK_SIZE, ko.cfg);
+                const post_esc = ko.slots[seq_idx].guard.evaluateEscalation(ko.cfg, plan.victim_first_token_pos);
+                if (post_esc.decision == .spill_to_pager) {
+                    ko.escalateSlot(seq_idx, plan.victim_first_token_pos);
+                }
+            }
+            evicted_any = true;
+        }
+        const dropped = try ko.dropEscalatedOverflow(&self.kv_pager, seq_idx);
+        if (evicted_any or dropped > 0) {
+            try self.kv_pager.syncTablesToDevice(self.device, &self.arena_kv);
+        }
+    }
+
     fn encodeForwardBody(
         self: *Runner,
         seq_idx: usize,
         is_batched: bool,
         batch_pos_va: u64,
         pos_start: u32,
+        tier0_pos_start: u32,
+        use_tier0_pos: bool,
         m_tokens: u32,
         kv_len_hint: u32,
         want_logits: bool,
@@ -1432,6 +1526,9 @@ pub const Runner = struct {
             }
 
             // 3) QK norm + q_scale + NeoX RoPE / NoPE + KV cache store
+            const layer_use_tier0: bool = use_tier0_pos and !lw.is_sliding and !is_batched and onepass_opt == null;
+            const layer_pos_start: u32 = if (layer_use_tier0) tier0_pos_start else pos_start;
+            const layer_pos_patch: aql_graph.PatchKind = if (layer_use_tier0) .tok_len_u32 else .pos_u32;
             const q_scale: f32 = if (lw.q_norm_va != 0) 1.0 else mc.qk_scale_factor;
             const layer_bt_va: u64 = if (is_batched) 0 else self.kv_pager.blockTableVaForSeq(li, seq_idx);
             const layer_batch_bt_va: u64 = if (is_batched)
@@ -1450,7 +1547,7 @@ pub const Runner = struct {
                 .batch_bt_va = layer_batch_bt_va,
                 .batch_pos_va = batch_pos_va,
                 .m_tokens = m_tokens,
-                .pos_start = pos_start,
+                .pos_start = layer_pos_start,
                 .num_q_heads = Q_heads,
                 .num_kv_heads = KV_heads,
                 .head_dim = hd,
@@ -1462,17 +1559,20 @@ pub const Runner = struct {
                 .q_scale = q_scale,
                 .kv_ring_slots = lw.kv_ring_slots,
             };
-            if (is_onepass_masked) {
-                const op = onepass_opt.?;
+            if (is_onepass_masked or layer_use_tier0) {
+                const rope_va: u64 = if (is_onepass_masked)
+                    onepass_opt.?.rope_pos_va
+                else
+                    self.kv_o1.?.ropePosVa();
                 const qkp_op = abi.Hix2GlimmerQkPrepOnePassArgs{
                     .base = qkp,
-                    .rope_pos_va = op.rope_pos_va,
+                    .rope_pos_va = rope_va,
                     .pad = 0,
                 };
                 try self.submitKernel(self.k.qk_prep_onepass orelse return error.MissingGlimmerOnePassQkPrepKernel, .{ m_tokens, Q_heads + KV_heads, 1 }, .{ 64, 1, 1 }, &qkp_op, .{ .barrier = true });
                 if (capturing and !is_batched) {
                     if (active_graph) |g| {
-                        try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerQkPrepOnePassArgs, "base") + @offsetOf(abi.Hix2GlimmerQkPrepArgs, "pos_start"), .pos_u32);
+                        try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerQkPrepOnePassArgs, "base") + @offsetOf(abi.Hix2GlimmerQkPrepArgs, "pos_start"), layer_pos_patch);
                     }
                 }
             } else {
@@ -1495,7 +1595,7 @@ pub const Runner = struct {
                 .batch_bt_va = layer_batch_bt_va,
                 .batch_pos_va = batch_pos_va,
                 .page_size = types.KV_BLOCK_SIZE,
-                .start_pos = pos_start,
+                .start_pos = layer_pos_start,
                 .n_q = Q_heads,
                 .n_kv = KV_heads,
                 .head_dim = hd,
@@ -1518,7 +1618,7 @@ pub const Runner = struct {
                     try self.submitKernel(tiled_split_k, .{ (m_tokens + attn_layout.bq - 1) / attn_layout.bq, KV_heads, attn_splits }, .{ attn_layout.threads, 1, 1 }, &aa, .{ .barrier = true });
                     if (capturing and !is_batched) {
                         if (active_graph) |g| {
-                            try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), .pos_u32);
+                            try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
                         }
                     }
                     try self.submitKernel(self.k.attn_combine, .{ m_tokens, Q_heads, 1 }, .{ 32, 1, 1 }, &aa, .{ .barrier = true });
@@ -1532,7 +1632,7 @@ pub const Runner = struct {
                     try self.submitKernel(tiled_k, .{ (m_tokens + attn_layout.bq - 1) / attn_layout.bq, KV_heads, 1 }, .{ attn_layout.threads, 1, 1 }, &aa, .{ .barrier = true });
                     if (capturing and !is_batched) {
                         if (active_graph) |g| {
-                            try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), .pos_u32);
+                            try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
                         }
                     }
                 }
@@ -1559,44 +1659,34 @@ pub const Runner = struct {
                 try self.submitKernel(split_k, .{ attn_splits, KV_heads, m_tokens }, .{ 256, 1, 1 }, &aa, .{ .barrier = true });
                 if (capturing and !is_batched) {
                     if (active_graph) |g| {
-                        try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), .pos_u32);
+                        try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
                     }
                 }
                 try self.submitKernel(self.k.attn_combine, .{ m_tokens, Q_heads, 1 }, .{ 32, 1, 1 }, &aa, .{ .barrier = true });
             }
 
-            // 4b) Optional KirKvO1 Tier 1 query fusion (strictly prior tokens) followed by post-fusion delta update
+            // 4b) Optional KirKvO1 Tier 1 query fusion:
+            //   - `.active_fuse`: feed post-RoPE `q_prep` matching post-RoPE `K` stored in `kv_pool_va`.
+            //     NO eager per-token delta update (deltas fire solely via `fw_delta_update_kv_block` on eviction).
+            //   - `.shadow_observe`: unchanged Phase 2 eager per-token delta observation on `k_buf`/`v_buf`.
             if (kvo1_mode != .off and !is_batched and onepass_opt == null) {
                 if (self.kv_o1) |*ko| {
                     if (ko.trackedIndexForLayer(li)) |ti| {
-                        if (kvo1_mode == .active_fuse and ko.opts.fuse_during_prefill and m_tokens > 1) {
-                            try ko.submitFusedDeltaRows(
-                                self.q,
-                                seq_idx,
-                                ti,
-                                self.scratch.q_buf.va,
-                                self.scratch.k_buf.va,
-                                self.scratch.v_buf.va,
-                                self.scratch.attn_out.va,
-                                self.scratch.attn_out.va,
-                                m_tokens,
-                                Q_heads,
-                                .{ .barrier = true },
-                            );
-                        } else {
-                            if (kvo1_mode == .active_fuse and m_tokens == 1) {
+                        if (kvo1_mode == .active_fuse) {
+                            if (m_tokens == 1 or ko.opts.fuse_during_prefill) {
                                 try ko.submitQueryFuseRows(
                                     self.q,
                                     seq_idx,
                                     ti,
-                                    self.scratch.q_buf.va,
+                                    self.scratch.q_prep.va,
                                     self.scratch.attn_out.va,
                                     self.scratch.attn_out.va,
-                                    1,
+                                    m_tokens,
                                     Q_heads,
                                     .{ .barrier = true },
                                 );
                             }
+                        } else {
                             try ko.submitDeltaUpdateLayer(
                                 self.q,
                                 seq_idx,
@@ -1897,6 +1987,26 @@ pub const Runner = struct {
         }
     }
 
+    pub fn resolvePagerPoolBlocks(
+        specs: []const kv_pager.KvLayerSpec,
+        max_active_seqs: usize,
+        global_blocks: u32,
+    ) u32 {
+        var min_swa_blocks: u64 = 0;
+        const seqs: u64 = @max(max_active_seqs, 1);
+        for (specs) |sp| {
+            if (sp.window > 0) {
+                const max_l = std.math.divCeil(u64, sp.window, types.KV_BLOCK_SIZE) catch 1;
+                min_swa_blocks = @max(min_swa_blocks, seqs * max_l);
+            }
+        }
+        return @max(global_blocks, @as(u32, @intCast(min_swa_blocks)));
+    }
+
+    pub fn shouldUseTier0Pos(configured_mode: kv_o1_mod.KvO1Mode) bool {
+        return configured_mode == .active_fuse;
+    }
+
     pub fn resolveKvO1ModeForStep(
         slot_mode: kv_o1_mod.KvO1Mode,
         allow_kvo1: bool,
@@ -1951,8 +2061,18 @@ pub const Runner = struct {
         const m_tokens: u32 = @intCast(toks.len);
         if (m_tokens == 0) return;
 
-        try self.kv_pager.ensureRangeAllLayers(seq_idx, pos_start, m_tokens);
+        // In `.active_fuse` Tier-0 mode there is no `max_seq_len` backing pool, so EVERY step
+        // (including escalated slots and any `capture_aux_vas` DFlash capture) MUST stay on
+        // bounded compact addressing: `drainKvO1OverflowBlocks` keeps up to `tier0_reserve_blocks`
+        // with Tier 1 frozen, then drops oldest eligible blocks without fusion.
+        const use_tier0_pos: bool = shouldUseTier0Pos(if (self.kv_o1) |*ko| ko.opts.mode else .off);
+        const tier0_pos_start: u32 = if (use_tier0_pos) self.kv_o1.?.activeLogicalTokens(seq_idx) else pos_start;
+        try self.ensureKvRangeForStep(seq_idx, pos_start, tier0_pos_start, m_tokens, use_tier0_pos);
         try self.kv_pager.syncTablesToDevice(self.device, &self.arena_kv);
+
+        if (use_tier0_pos) {
+            try self.kv_o1.?.uploadRopePos(pos_start, m_tokens);
+        }
 
         if (self.w.embed == .fq4 or self.w.embed == .f16) {
             try self.device.copyH2D(self.arena_scratch.buf, self.scratch.tok_ids.offset, std.mem.sliceAsBytes(toks));
@@ -1969,7 +2089,10 @@ pub const Runner = struct {
         const eff_kvo1_mode = resolveKvO1ModeForStep(slot_kvo1_mode, allow_kvo1, capture_aux_vas != null);
         const n_logit_rows: u32 = if (want_logits) (if (sample_all_rows) m_tokens else 1) else 0;
 
-        const kv_len_hint: u32 = pos_start + m_tokens;
+        const kv_len_hint: u32 = if (use_tier0_pos)
+            @max(tier0_pos_start + m_tokens, @min(pos_start + m_tokens, self.w.mc.sliding_window_size))
+        else
+            pos_start + m_tokens;
         const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, kv_len_hint, false);
         const can_graph = is_decode_step and m_tokens <= MAX_LOGIT_ROWS;
         const mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode) .strict_zero_eager else .allow_eager_fallback;
@@ -1984,6 +2107,7 @@ pub const Runner = struct {
                     .wmma_enabled = self.wmma_enabled,
                     .kv_mode = self.kv_mode,
                     .kv_o1_mode = @backingInt(eff_kvo1_mode),
+                    .kvo1_tier0_pos = use_tier0_pos,
                     .steer_enabled = steer_ctx_opt != null,
                     .want_logits = want_logits,
                     .sample_all_rows = sample_all_rows,
@@ -2001,6 +2125,8 @@ pub const Runner = struct {
                         false,
                         0,
                         pos_start,
+                        tier0_pos_start,
+                        use_tier0_pos,
                         m_tokens,
                         kv_len_hint,
                         want_logits,
@@ -2017,7 +2143,11 @@ pub const Runner = struct {
                     try self.device.endGraphCapture(self.q);
                 }
                 const pos_arr = [_]u32{pos_start};
-                var pctx = aql_graph.PatchContext{ .pos_per_seq = &pos_arr };
+                const tier0_pos_arr = [_]u32{tier0_pos_start};
+                var pctx = aql_graph.PatchContext{
+                    .pos_per_seq = &pos_arr,
+                    .tok_len_per_seq = if (use_tier0_pos) &tier0_pos_arr else null,
+                };
                 if (steer_ctx_opt) |sc| {
                     pctx.glp_alphas_va = sc.alphas_va;
                     pctx.glp_masks_va = sc.masks_va;
@@ -2029,10 +2159,23 @@ pub const Runner = struct {
                 try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
                 if (is_hit and eff_kvo1_mode != .off) {
                     if (self.kv_o1) |*ko| {
-                        ko.recordGraphReplay(eff_kvo1_mode, m_tokens, want_logits);
+                        ko.recordGraphReplayEx(eff_kvo1_mode, m_tokens, want_logits, use_tier0_pos);
                     }
                 }
-                if (eff_kvo1_mode != .off) {
+                if (use_tier0_pos) {
+                    if (self.kv_o1) |*ko| {
+                        const sal_last: f32 = if (eff_kvo1_mode == .active_fuse)
+                            try ko.syncSalienceOnly(seq_idx, n_logit_rows)
+                        else
+                            0.0;
+                        if (ko.slots[seq_idx].tier0) |*t0| {
+                            t0.advanceChunkWithPromptSalience(@as(u64, pos_start), toks, if (n_logit_rows > 0) sal_last else 0.0);
+                        }
+                        ko.slots[seq_idx].tokens_seen += m_tokens;
+                        ko.total_tokens_observed += m_tokens;
+                        try self.drainKvO1OverflowBlocks(seq_idx, ko);
+                    }
+                } else if (eff_kvo1_mode != .off) {
                     if (self.kv_o1) |*ko| {
                         _ = try ko.syncStepTelemetry(seq_idx, toks, m_tokens, n_logit_rows);
                     }
@@ -2051,8 +2194,10 @@ pub const Runner = struct {
             false,
             0,
             pos_start,
+            tier0_pos_start,
+            use_tier0_pos,
             m_tokens,
-            pos_start + m_tokens,
+            kv_len_hint,
             want_logits,
             sample_all_rows,
             steer_ctx_opt,
@@ -2065,7 +2210,20 @@ pub const Runner = struct {
             eff_kvo1_mode,
         );
         try self.syncQueue();
-        if (eff_kvo1_mode != .off) {
+        if (use_tier0_pos) {
+            if (self.kv_o1) |*ko| {
+                const sal_last: f32 = if (eff_kvo1_mode == .active_fuse)
+                    try ko.syncSalienceOnly(seq_idx, n_logit_rows)
+                else
+                    0.0;
+                if (ko.slots[seq_idx].tier0) |*t0| {
+                    t0.advanceChunkWithPromptSalience(@as(u64, pos_start), toks, if (n_logit_rows > 0) sal_last else 0.0);
+                }
+                ko.slots[seq_idx].tokens_seen += m_tokens;
+                ko.total_tokens_observed += m_tokens;
+                try self.drainKvO1OverflowBlocks(seq_idx, ko);
+            }
+        } else if (eff_kvo1_mode != .off) {
             if (self.kv_o1) |*ko| {
                 _ = try ko.syncStepTelemetry(seq_idx, toks, m_tokens, n_logit_rows);
             }
@@ -2141,6 +2299,8 @@ pub const Runner = struct {
                 true,
                 self.scratch.batch_pos.va,
                 0,
+                0,
+                false,
                 m_tokens,
                 max_pos,
                 true,
@@ -2180,6 +2340,9 @@ pub const Runner = struct {
     ) !void {
         const m_tokens: u32 = @intCast(toks.len);
         if (m_tokens == 0 or m_tokens != op.total_m) return error.InvalidOnePassLayout;
+        if (shouldUseTier0Pos(if (self.kv_o1) |*ko| ko.opts.mode else .off)) {
+            return error.UnsupportedSpeculatorWithKvO1Tier0;
+        }
 
         try self.kv_pager.ensureRangeAllLayers(seq_idx, pos_start, m_tokens);
         try self.kv_pager.syncTablesToDevice(self.device, &self.arena_kv);
@@ -2230,6 +2393,8 @@ pub const Runner = struct {
                 false,
                 0,
                 pos_start,
+                pos_start,
+                false,
                 m_tokens,
                 kv_len_hint,
                 true,
@@ -2399,6 +2564,79 @@ test "Runner resolveKvO1ModeForStep gates off aux capture and disallowed specula
     try std.testing.expectEqual(kv_o1_mod.KvO1Mode.off, Runner.resolveKvO1ModeForStep(.off, true, false));
     try std.testing.expectEqual(kv_o1_mod.KvO1Mode.shadow_observe, Runner.resolveKvO1ModeForStep(.shadow_observe, true, false));
     try std.testing.expectEqual(kv_o1_mod.KvO1Mode.active_fuse, Runner.resolveKvO1ModeForStep(.active_fuse, true, false));
+}
+
+test "glimmer KirKvO1 keeps compact Tier-0 positions for aux captures and floors pager pool to SWA ring" {
+    // Regression for PRRT_kwDOWFp85c7JG9r4: active_fuse keeps compact Tier-0 addressing
+    // regardless of whether capture_aux_vas is populated (e.g. DFlash verify after escalation).
+    try std.testing.expect(Runner.shouldUseTier0Pos(.active_fuse));
+    try std.testing.expect(!Runner.shouldUseTier0Pos(.shadow_observe));
+    try std.testing.expect(!Runner.shouldUseTier0Pos(.off));
+    try std.testing.expectEqual(kv_o1_mod.KvO1Mode.off, Runner.resolveKvO1ModeForStep(.active_fuse, true, true));
+
+    // Regression for PRRT_kwDOWFp85c7JHPTh and PRRT_kwDOWFp85c7JHrfq: --kv-o1-budget 256 with
+    // max_active_seqs=1 and chunk=512 yields only 50 compact Tier-0 global blocks per seq, while
+    // Glimmer SWA-2048 (+512 margin) requires 160 ring blocks/seq. Both the preflight estimator
+    // (`estimateKvBytesWithO1` / `estimateVramBreakdown`) and `resolvePagerPoolBlocks` floor the
+    // shared pool size to the SWA requirement while keeping `per_seq_global_blocks` compact (50).
+    const mc = model_config.defaultsForArch(.muse_glimmer);
+    var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
+    const specs = types.buildKvLayerSpecs(&mc, &specs_buf);
+    const ko_256 = kv_o1_mod.KvO1EngineOptions.fromBudget(.active_fuse, 256);
+    const kv_est = types.estimateKvBytesWithO1(&mc, .int8_per32, 262_144, 1, ko_256, 512);
+    try std.testing.expectEqual(@as(u32, 50), kv_est.per_seq_global_blocks);
+    try std.testing.expectEqual(@as(u32, 160), kv_est.global_blocks);
+    const br_256 = types.estimateVramBreakdown(&mc, 0, true, 0, .{
+        .max_seq_len = 262_144,
+        .max_chunk = 512,
+        .max_active_seqs = 1,
+        .kv_mode = .int8_per32,
+        .kv_o1 = ko_256,
+    });
+    try std.testing.expectEqual(@as(u32, 160), br_256.kv_global_blocks);
+    try std.testing.expectEqual(kv_est.global_bytes, br_256.kv_global_bytes);
+    const floored_1 = Runner.resolvePagerPoolBlocks(specs, 1, kv_est.per_seq_global_blocks);
+    try std.testing.expectEqual(@as(u32, 160), floored_1);
+    const floored_2 = Runner.resolvePagerPoolBlocks(specs, 2, kv_est.per_seq_global_blocks);
+    try std.testing.expectEqual(@as(u32, 320), floored_2);
+    // Larger Tier-0 pools are not shrunk.
+    try std.testing.expectEqual(@as(u32, 400), Runner.resolvePagerPoolBlocks(specs, 1, 400));
+}
+
+test "glimmer KirKvO1 multi-chunk prefill pins rare needle block over repeated filler" {
+    const alloc = std.testing.allocator;
+    const opts = kv_o1_mod.KvO1EngineOptions.fromBudget(.active_fuse, 256); // 16 blocks: sink=4, pinned=4, window=8
+    var t0 = try kv_o1_mod.KvO1Tier0Tracker.init(alloc, opts.tier0BlockSplit(), 4);
+    defer t0.deinit();
+
+    const filler_period: u32 = 32;
+    const total_chunks: usize = 12; // 12 * 64 = 768 tokens (48 blocks > 16 Tier-0 blocks)
+    const chunk_len: usize = 64;
+    const needle_chunk: usize = 5;
+    const needle_pos: u64 = needle_chunk * chunk_len + 16; // middle block of chunk 5 (no logits)
+    var chunk_buf: [chunk_len]u32 = undefined;
+
+    for (0..total_chunks) |ci| {
+        for (0..chunk_len) |ti| {
+            const pos = ci * chunk_len + ti;
+            if (ci == needle_chunk and ti >= 16 and ti < 32) {
+                chunk_buf[ti] = @intCast(50_000 + ti); // rare unique needle tokens
+            } else {
+                chunk_buf[ti] = @intCast(100 + (pos % filler_period));
+            }
+        }
+        // Only the final chunk receives logit salience (0.0 on all earlier chunks).
+        const last_sal: f32 = if (ci + 1 == total_chunks) 0.5 else 0.0;
+        t0.advanceChunkWithPromptSalience(@intCast(ci * chunk_len), &chunk_buf, last_sal);
+        while (t0.planEviction(1.5)) |plan| {
+            try std.testing.expect(!plan.salient_evicted);
+            t0.commitEviction(plan);
+        }
+    }
+    try std.testing.expect(t0.containsTokenPos(0));
+    try std.testing.expect(t0.containsTokenPos(needle_pos));
+    try std.testing.expect(t0.containsTokenPos(total_chunks * chunk_len - 1));
+    try std.testing.expect(t0.verifyHeapInvariant());
 }
 
 fn metalTestDetF32(seed: u64, idx: usize, amp: f32) f32 {

@@ -263,6 +263,95 @@ pub const KvPager = struct {
         return self.free_counts[layer_idx];
     }
 
+    /// Decrements refcount on `phys_blk` for `layer_idx` and returns it to `free_stacks[layer_idx]`
+    /// once the refcount reaches zero.
+    ///
+    /// **CRITICAL GPU BARRIER CONTRACT:** Callers MUST guarantee that every previously submitted
+    /// GPU kernel reading `phys_blk` (e.g. `hix2_kvo1_fw_delta_update_kv_block`) has completed
+    /// (via `waitSignal` / `syncQueue`, or same in-order queue `.barrier = true` before any
+    /// subsequent allocation/write reuses `phys_blk`) before calling this helper.
+    pub fn releasePhysicalBlock(self: *KvPager, layer_idx: usize, phys_blk: u32) void {
+        std.debug.assert(layer_idx < self.num_layers);
+        if (phys_blk == TAP_NONE or phys_blk >= self.ref_counts[layer_idx].len) return;
+        if (self.ref_counts[layer_idx][phys_blk] > 0) {
+            self.ref_counts[layer_idx][phys_blk] -= 1;
+        }
+        if (self.ref_counts[layer_idx][phys_blk] == 0) {
+            const fc = self.free_counts[layer_idx];
+            std.debug.assert(fc < self.free_stacks[layer_idx].len);
+            self.free_stacks[layer_idx][fc] = phys_blk;
+            self.free_counts[layer_idx] = fc + 1;
+        }
+    }
+
+    /// Remaps `logical_idx` of `seq_idx` on `layer_idx` to `new_phys_blk`, returning the previous
+    /// physical block without releasing it (so the caller can wait on GPU readers before calling
+    /// `releasePhysicalBlock`).
+    pub fn remapLogicalBlock(
+        self: *KvPager,
+        layer_idx: usize,
+        seq_idx: usize,
+        logical_idx: usize,
+        new_phys_blk: u32,
+    ) !u32 {
+        std.debug.assert(layer_idx < self.num_layers and seq_idx < self.num_seqs);
+        const max_l = self.maxLogicalBlocksForLayer(layer_idx);
+        if (logical_idx >= max_l) return error.OutOfMemory;
+        if (new_phys_blk != TAP_NONE and new_phys_blk >= self.ref_counts[layer_idx].len) {
+            return error.InvalidArgs;
+        }
+        const tbl_idx = seq_idx * max_l + logical_idx;
+        const old_phys = self.host_tables[layer_idx][tbl_idx];
+        if (old_phys == new_phys_blk) return old_phys;
+        if (new_phys_blk != TAP_NONE) {
+            self.ref_counts[layer_idx][new_phys_blk] += 1;
+            self.noteSlotHighWater(layer_idx, seq_idx, logical_idx);
+        }
+        self.host_tables[layer_idx][tbl_idx] = new_phys_blk;
+        const lb32: u32 = @intCast(logical_idx);
+        if (lb32 < self.dirty_min[layer_idx][seq_idx]) self.dirty_min[layer_idx][seq_idx] = lb32;
+        if (lb32 + 1 > self.dirty_max[layer_idx][seq_idx]) self.dirty_max[layer_idx][seq_idx] = lb32 + 1;
+        return old_phys;
+    }
+
+    /// Pops the victim physical block at `victim_lb` from a global layer's logical block table,
+    /// compacts `[sink | pinned | recent_window]` left by 1 slot, marks dirty span `[victim_lb, hi)`
+    /// (including the cleared trailing `TAP_NONE` slot), decrements `high_water`, and returns the
+    /// victim physical block to `free_stacks[layer_idx]`.
+    ///
+    /// **CRITICAL GPU BARRIER CONTRACT:** NEVER call this before GPU kernels reading the victim
+    /// physical block (specifically `hix2_kvo1_fw_delta_update_kv_block`) have completed execution
+    /// (e.g. `syncQueue()` / `waitSignal()` after `.barrier = true`).
+    pub fn evictLogicalBlockAndCompact(
+        self: *KvPager,
+        layer_idx: usize,
+        seq_idx: usize,
+        victim_lb: usize,
+    ) !u32 {
+        std.debug.assert(layer_idx < self.num_layers and seq_idx < self.num_seqs);
+        if (self.layer_specs[layer_idx].window > 0) return error.InvalidArgs;
+        const max_l = self.maxLogicalBlocksForLayer(layer_idx);
+        const hi = @min(max_l, @as(usize, self.high_water[layer_idx][seq_idx]));
+        if (victim_lb >= hi) return error.InvalidArgs;
+        const row = self.host_tables[layer_idx][seq_idx * max_l ..][0..max_l];
+        const victim_phys = row[victim_lb];
+        if (victim_phys == TAP_NONE) return error.InvalidArgs;
+
+        if (victim_lb + 1 < hi) {
+            std.mem.copyForwards(u32, row[victim_lb .. hi - 1], row[victim_lb + 1 .. hi]);
+        }
+        row[hi - 1] = TAP_NONE;
+
+        const lo32: u32 = @intCast(victim_lb);
+        const hi32: u32 = @intCast(hi);
+        if (lo32 < self.dirty_min[layer_idx][seq_idx]) self.dirty_min[layer_idx][seq_idx] = lo32;
+        if (hi32 > self.dirty_max[layer_idx][seq_idx]) self.dirty_max[layer_idx][seq_idx] = hi32;
+        self.high_water[layer_idx][seq_idx] = @intCast(hi - 1);
+
+        self.releasePhysicalBlock(layer_idx, victim_phys);
+        return victim_phys;
+    }
+
     fn noteSlotHighWater(self: *KvPager, layer_idx: usize, seq_idx: usize, lb: usize) void {
         const hi: u32 = @intCast(lb + 1);
         if (hi > self.high_water[layer_idx][seq_idx]) self.high_water[layer_idx][seq_idx] = hi;
@@ -668,4 +757,53 @@ test "KvPager logicalBlockIndex handles non-power-of-two ring windows" {
     try std.testing.expectEqual(@as(usize, 159), pager.logicalBlockIndex(0, 2559));
     try std.testing.expectEqual(@as(usize, 0), pager.logicalBlockIndex(0, 2560));
     try std.testing.expectEqual(@as(usize, 32), pager.logicalBlockIndex(0, 3072));
+}
+
+test "KvPager evictLogicalBlockAndCompact, remapLogicalBlock, and releasePhysicalBlock preserve invariants" {
+    const specs = [_]KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPager.init(std.testing.allocator, null, null, .int8_per32, &specs, 2, 8, 128, 2, 128);
+    defer pager.deinit();
+
+    // Map 4 logical blocks [b0, b1, b2, b3] -> phys [0, 1, 2, 3].
+    const p0 = try pager.ensureSlot(0, 0, 0 * BLOCK_SIZE);
+    const p1 = try pager.ensureSlot(0, 0, 1 * BLOCK_SIZE);
+    const p2 = try pager.ensureSlot(0, 0, 2 * BLOCK_SIZE);
+    const p3 = try pager.ensureSlot(0, 0, 3 * BLOCK_SIZE);
+    try std.testing.expectEqual(@as(usize, 4), pager.freeBlocksRemaining(0));
+    try std.testing.expectEqual(@as(u32, 4), pager.high_water[0][0]);
+
+    // Share block 0 with seq 1 so refcount(p0) == 2; releasing once keeps p0 off free stack.
+    try pager.sharePrefixBlocks(0, 1, BLOCK_SIZE);
+    try std.testing.expectEqual(@as(u32, 2), pager.ref_counts[0][p0]);
+    const old0 = try pager.evictLogicalBlockAndCompact(0, 0, 0);
+    try std.testing.expectEqual(p0, old0);
+    try std.testing.expectEqual(@as(u32, 1), pager.ref_counts[0][p0]);
+    try std.testing.expectEqual(@as(usize, 4), pager.freeBlocksRemaining(0));
+    try std.testing.expectEqual(@as(u32, 3), pager.high_water[0][0]);
+    try std.testing.expectEqual(p1, pager.host_tables[0][0]);
+    try std.testing.expectEqual(p2, pager.host_tables[0][1]);
+    try std.testing.expectEqual(p3, pager.host_tables[0][2]);
+    try std.testing.expectEqual(TAP_NONE, pager.host_tables[0][3]);
+    try std.testing.expectEqual(@as(u32, 0), pager.dirty_min[0][0]);
+    try std.testing.expectEqual(@as(u32, 4), pager.dirty_max[0][0]);
+
+    // Evicting middle block (lb=1 -> p2) compacts [p1, p3, TAP_NONE] and returns p2 to free stack.
+    const old2 = try pager.evictLogicalBlockAndCompact(0, 0, 1);
+    try std.testing.expectEqual(p2, old2);
+    try std.testing.expectEqual(@as(usize, 5), pager.freeBlocksRemaining(0));
+    try std.testing.expectEqual(@as(u32, 2), pager.high_water[0][0]);
+    try std.testing.expectEqual(p1, pager.host_tables[0][0]);
+    try std.testing.expectEqual(p3, pager.host_tables[0][1]);
+    try std.testing.expectEqual(TAP_NONE, pager.host_tables[0][2]);
+
+    // remapLogicalBlock swaps p3 -> p0 (refcount bump) without freeing p3 until caller releases it.
+    const prev = try pager.remapLogicalBlock(0, 0, 1, p0);
+    try std.testing.expectEqual(p3, prev);
+    try std.testing.expectEqual(@as(u32, 2), pager.ref_counts[0][p0]);
+    try std.testing.expectEqual(@as(usize, 5), pager.freeBlocksRemaining(0));
+    pager.releasePhysicalBlock(0, prev);
+    try std.testing.expectEqual(@as(usize, 6), pager.freeBlocksRemaining(0));
+
+    // Out-of-bounds eviction fails cleanly.
+    try std.testing.expectError(error.InvalidArgs, pager.evictLogicalBlockAndCompact(0, 0, 2));
 }

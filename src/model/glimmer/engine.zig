@@ -80,6 +80,15 @@ pub const GlimmerEngine = struct {
     total_radix_evictions: u64 = 0,
     prof: ?*prof_mod.ProfSession = null,
 
+    pub fn normalizeConfigForKvO1(cfg_in: types.EngineConfig) types.EngineConfig {
+        var cfg = cfg_in;
+        if (types.isKvO1Tier0Active(cfg.kv_o1)) {
+            cfg.dflash2_model_spec = null;
+            cfg.solospec_adapter_spec = null;
+        }
+        return cfg;
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -90,9 +99,10 @@ pub const GlimmerEngine = struct {
         hsaco_dir: []const u8,
         mem_kind: hal.MemKind,
         spec_path: []const u8,
-        cfg: types.EngineConfig,
+        cfg_in: types.EngineConfig,
         kv_global_blocks: u32,
     ) !*GlimmerEngine {
+        const cfg = normalizeConfigForKvO1(cfg_in);
         const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
         if (is_metal and (cfg.dflash2_model_spec != null or cfg.solospec_adapter_spec != null)) {
             return error.UnsupportedSpeculatorOnMetal;
@@ -237,6 +247,10 @@ pub const GlimmerEngine = struct {
         return allow_solospec and canSpeculateWithKvO1(kvo1_slot_active);
     }
 
+    pub fn shouldBlockSpeculationForKvO1(kvo1_slot_active: bool, kvo1_tier0_mode: bool) bool {
+        return kvo1_slot_active or kvo1_tier0_mode;
+    }
+
     pub const KvO1AdmissionPlan = struct {
         kept_prefix: usize,
         kvo1_restored_pos: usize,
@@ -342,13 +356,15 @@ pub const GlimmerEngine = struct {
         }
         if (cached_len >= RadixMod.BLOCK_SIZE and (cached_len % RadixMod.BLOCK_SIZE) == 0) {
             if (self.rn.kv_o1) |*ko| {
-                if (self.kv_o1_snapshots) |*store| {
-                    if (ko.isSlotActive(sl.slot_idx) and ko.slots[sl.slot_idx].tokens_seen == cached_len) {
-                        const ph = kv_o1_mod.computePrefixHash(sl.history.items[0..cached_len], sl.steer_cache_salt);
-                        if (ko.saveSlotSnapshot(self.allocator, sl.slot_idx, ph, cached_len)) |snap| {
-                            defer self.allocator.free(snap);
-                            store.put(ph, sl.steer_cache_salt, snap) catch {};
-                        } else |_| {}
+                if (ko.opts.mode == .shadow_observe or !self.has_swa) {
+                    if (self.kv_o1_snapshots) |*store| {
+                        if (ko.isSlotActive(sl.slot_idx) and ko.slots[sl.slot_idx].tokens_seen == cached_len) {
+                            const ph = kv_o1_mod.computePrefixHash(sl.history.items[0..cached_len], sl.steer_cache_salt);
+                            if (ko.saveSlotSnapshot(self.allocator, sl.slot_idx, ph, cached_len)) |snap| {
+                                defer self.allocator.free(snap);
+                                store.put(ph, sl.steer_cache_salt, snap) catch {};
+                            } else |_| {}
+                        }
                     }
                 }
             }
@@ -451,8 +467,9 @@ pub const GlimmerEngine = struct {
             const prefill_target: usize = if (wr.prior_generated > 0) wr.prompt_tokens.len - 1 else wr.prompt_tokens.len;
             const match_len: usize = if (wr.prior_generated > 0) prefill_target else prefill_target -| 1;
 
+            const is_kvo1_tier0: bool = (self.rn.kv_o1 != null and self.rn.kv_o1.?.opts.mode == .active_fuse);
             var kept_prefix: usize = 0;
-            if (!self.has_swa) {
+            if (!self.has_swa and !is_kvo1_tier0) {
                 if (self.radix) |*rt| {
                     const mr = rt.matchPrefixSalted(wr.prompt_tokens[0..match_len], salt);
                     kept_prefix = (mr.matched_tokens / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
@@ -469,15 +486,24 @@ pub const GlimmerEngine = struct {
             const remaining_ctx = self.cfg.max_seq_len -| wr.prompt_tokens.len;
             const rem_max_toks = wr.sampling.max_tokens -| wr.prior_generated;
             const gen_headroom: usize = @min(remaining_ctx, @min(rem_max_toks, 64) + 16);
-            const need_blks = std.math.divCeil(usize, uncached_toks + gen_headroom, types.KV_BLOCK_SIZE) catch 1;
+            const need_blks = if (is_kvo1_tier0)
+                self.rn.kv_o1.?.opts.perSeqTier0Blocks(self.cfg.max_chunk)
+            else
+                std.math.divCeil(usize, uncached_toks + gen_headroom, types.KV_BLOCK_SIZE) catch 1;
             var reserved_blks: usize = 0;
             for (self.slots) |*act| {
                 if (!act.in_use) continue;
-                const s_rem = @min(act.sampling.max_tokens -| act.generated_count, 64) + 16;
-                const s_target = @min(self.cfg.max_seq_len, @max(act.history.items.len, act.orig_prompt_len) + s_rem);
-                const s_need = std.math.divCeil(usize, s_target, types.KV_BLOCK_SIZE) catch 1;
-                const s_have = std.math.divCeil(usize, act.processed_pos, types.KV_BLOCK_SIZE) catch 0;
-                reserved_blks += (s_need -| s_have);
+                if (is_kvo1_tier0) {
+                    const per_seq = self.rn.kv_o1.?.opts.perSeqTier0Blocks(self.cfg.max_chunk);
+                    const s_have = self.slotOwnedBlocks(self.firstGlobalLayer(), act);
+                    reserved_blks += (per_seq -| s_have);
+                } else {
+                    const s_rem = @min(act.sampling.max_tokens -| act.generated_count, 64) + 16;
+                    const s_target = @min(self.cfg.max_seq_len, @max(act.history.items.len, act.orig_prompt_len) + s_rem);
+                    const s_need = std.math.divCeil(usize, s_target, types.KV_BLOCK_SIZE) catch 1;
+                    const s_have = std.math.divCeil(usize, act.processed_pos, types.KV_BLOCK_SIZE) catch 0;
+                    reserved_blks += (s_need -| s_have);
+                }
             }
             const total_need = need_blks + reserved_blks;
             const free_blks = self.freeGlobalBlocksCount();
@@ -517,7 +543,11 @@ pub const GlimmerEngine = struct {
             }
             if (self.rn.kv_o1) |*ko| {
                 try ko.resetSlot(sl.slot_idx);
-                if (!self.has_swa) {
+                if (ko.opts.mode == .active_fuse) {
+                    // Pure O(1) Tier-0 mode starts cleanly without restoring unbacked Tier-1 snapshots
+                    // (prevents double-counting recomputed prefix tokens into Tier 1).
+                    sl.kvo1_restored_pos = 0;
+                } else if (!self.has_swa) {
                     const restored_ok = if (kept_prefix > 0) blk_rs: {
                         const ph = kv_o1_mod.computePrefixHash(taken.prompt_tokens[0..kept_prefix], salt);
                         const store = if (self.kv_o1_snapshots) |*s| s else break :blk_rs false;
@@ -547,6 +577,11 @@ pub const GlimmerEngine = struct {
         }
     }
 
+    fn isKvO1Tier0Mode(self: *const GlimmerEngine) bool {
+        const ko = if (self.rn.kv_o1) |*k| k else return false;
+        return ko.opts.mode == .active_fuse;
+    }
+
     fn runPrefillChunk(self: *GlimmerEngine, sl: *Slot, chunk_cap: u32) !void {
         const start = sl.processed_pos;
         const rem = sl.prefill_len - start;
@@ -558,7 +593,7 @@ pub const GlimmerEngine = struct {
         const is_last = (start + chunk == sl.prefill_len);
         const emit_first_tok = is_last and (sl.generated_count == 0);
         const kvo1_active = self.isKvO1ActiveForSlot(sl.slot_idx);
-        const need_df_aux: bool = if (canSpeculateWithKvO1(kvo1_active)) (if (self.df2) |*d|
+        const need_df_aux: bool = if (canSpeculateWithKvO1(kvo1_active or self.isKvO1Tier0Mode())) (if (self.df2) |*d|
             (start + chunk > sl.prefill_len -| d.cfg.sliding_window)
         else
             false) else false;
@@ -602,7 +637,7 @@ pub const GlimmerEngine = struct {
     }
 
     fn dflashBlockLookahead(self: *const GlimmerEngine, sl: *const Slot) ?u32 {
-        if (!canSpeculateWithKvO1(self.isKvO1ActiveForSlot(sl.slot_idx))) return null;
+        if (!canSpeculateWithKvO1(self.isKvO1ActiveForSlot(sl.slot_idx) or self.isKvO1Tier0Mode())) return null;
         const df = &(self.df2 orelse return null);
         const rem_ctx = self.cfg.max_seq_len -| sl.history.items.len;
         const df_synced_ok = sl.history.items.len <= df.slots[sl.slot_idx].synced_pos + 1;
@@ -611,7 +646,7 @@ pub const GlimmerEngine = struct {
     }
 
     fn solospecBlockLookahead(self: *const GlimmerEngine, sl: *const Slot) ?u32 {
-        if (!canSpeculateWithKvO1(self.isKvO1ActiveForSlot(sl.slot_idx))) return null;
+        if (!canSpeculateWithKvO1(shouldBlockSpeculationForKvO1(self.isKvO1ActiveForSlot(sl.slot_idx), self.isKvO1Tier0Mode()))) return null;
         const ss = &(self.solospec orelse return null);
         const rem_ctx = self.cfg.max_seq_len -| sl.history.items.len;
         const max_span: usize = ss.verify_width + ss.draft_len;
@@ -656,7 +691,7 @@ pub const GlimmerEngine = struct {
 
         // One-Pass SoloSpec runs strictly when c=1 with zero concurrent/waiting work
         // and KirKvO1 is inactive/escalated (so Tier 1 state never goes stale across accepted tokens).
-        if (n == 1 and shouldRunSoloSpecForSlot(allow_solospec, self.isKvO1ActiveForSlot(dec_slots[0].slot_idx))) {
+        if (n == 1 and shouldRunSoloSpecForSlot(allow_solospec, shouldBlockSpeculationForKvO1(self.isKvO1ActiveForSlot(dec_slots[0].slot_idx), self.isKvO1Tier0Mode()))) {
             if (self.solospec) |*ss| {
                 const sl = dec_slots[0];
                 const rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
@@ -692,7 +727,7 @@ pub const GlimmerEngine = struct {
 
         // When DFlash-2 is attached, c=1 decode is running, and enough KV blocks are available,
         // execute speculative block verification.
-        if (n == 1 and allow_dflash and canSpeculateWithKvO1(self.isKvO1ActiveForSlot(dec_slots[0].slot_idx))) {
+        if (n == 1 and allow_dflash and canSpeculateWithKvO1(shouldBlockSpeculationForKvO1(self.isKvO1ActiveForSlot(dec_slots[0].slot_idx), self.isKvO1Tier0Mode()))) {
             if (self.df2) |*df| {
                 const sl = dec_slots[0];
                 if (self.dflashBlockLookahead(sl) != null) {
@@ -721,14 +756,16 @@ pub const GlimmerEngine = struct {
             }
         }
 
-        // Route active KirKvO1 slots through single-seq AQL graphs (zero cross-slot VA aliasing)
-        // while keeping non-O(1) / escalated slots on the standard batched decode graph.
-        if (self.rn.kv_o1 != null) {
+        // Route active KirKvO1 slots (and ALL slots when `.active_fuse` Tier-0 compaction is enabled,
+        // including escalated slots spilling into reserve) through single-seq AQL graphs so compacted
+        // block tables are never passed to batched linear-pos decode.
+        if (self.rn.kv_o1) |*ko| {
             var active_flags: [types.max_batch_slots]bool = @splat(false);
             var o1_slots: [types.max_batch_slots]*Slot = undefined;
             var batch_slots: [types.max_batch_slots]*Slot = undefined;
+            const force_tier0_single = (ko.opts.mode == .active_fuse);
             for (dec_slots, 0..) |sl, i| {
-                active_flags[i] = self.isKvO1ActiveForSlot(sl.slot_idx);
+                active_flags[i] = force_tier0_single or self.isKvO1ActiveForSlot(sl.slot_idx);
             }
             const part = partitionDecodeSlots(*Slot, dec_slots, active_flags[0..n], &o1_slots, &batch_slots);
             if (part.o1_len > 0) {
@@ -842,6 +879,7 @@ pub const GlimmerEngine = struct {
         }
 
         const gl_opt = self.firstGlobalLayer();
+        const is_kvo1_tier0: bool = (self.rn.kv_o1 != null and self.rn.kv_o1.?.opts.mode == .active_fuse);
         var slot_views: [types.max_batch_slots]TwoPassPlanner.StepSlotView = undefined;
         for (self.slots[0..n_slots], 0..) |*sl, idx| {
             const is_pf = sl.in_use and (sl.processed_pos < sl.prefill_len);
@@ -857,7 +895,10 @@ pub const GlimmerEngine = struct {
                 1;
             const owned_blocks = self.slotOwnedBlocks(gl_opt, sl);
             const seq_pos: u32 = if (sl.in_use)
-                @intCast(if (!is_pf) (sl.history.items.len -| 1) else sl.processed_pos)
+                (if (is_kvo1_tier0)
+                    self.rn.kv_o1.?.activeLogicalTokens(sl.slot_idx)
+                else
+                    @intCast(if (!is_pf) (sl.history.items.len -| 1) else sl.processed_pos))
             else
                 0;
             slot_views[idx] = .{
@@ -963,6 +1004,10 @@ pub const GlimmerEngine = struct {
         } else if (pf_slot) |pf| {
             const pf_rem: u32 = @intCast(pf.prefill_len -| pf.processed_pos);
             const pf_owned = self.slotOwnedBlocks(gl_opt, pf);
+            const pf_seq_pos: u32 = if (is_kvo1_tier0)
+                self.rn.kv_o1.?.activeLogicalTokens(pf.slot_idx)
+            else
+                @intCast(pf.processed_pos);
             const avail_cap = GlimmerStepPlanner.prefillAvailChunkCap(
                 pf_rem,
                 self.cfg.max_chunk,
@@ -970,7 +1015,7 @@ pub const GlimmerEngine = struct {
                 @intCast(self.freeGlobalBlocksCount()),
                 plan.reserved_dec_blocks,
                 pf_owned,
-                @intCast(pf.processed_pos),
+                pf_seq_pos,
             );
             try self.runPrefillChunk(pf, @max(@as(u32, 1), avail_cap));
             self.prefer_prefill = false;
@@ -1122,6 +1167,34 @@ test "glimmer KirKvO1 cache salt isolation, spec gating, and decode slot partiti
     try std.testing.expect(!GlimmerEngine.shouldRunSoloSpecForSlot(false, true));
     try std.testing.expect(!GlimmerEngine.shouldRunSoloSpecForSlot(false, false));
     try std.testing.expect(GlimmerEngine.shouldRunSoloSpecForSlot(true, false));
+    // Escalated .active_fuse Tier-0 slots still run on compact block tables, so both SoloSpec and DFlash2 stay blocked.
+    try std.testing.expect(GlimmerEngine.shouldBlockSpeculationForKvO1(true, false));
+    try std.testing.expect(GlimmerEngine.shouldBlockSpeculationForKvO1(false, true));
+    try std.testing.expect(GlimmerEngine.shouldBlockSpeculationForKvO1(true, true));
+    try std.testing.expect(!GlimmerEngine.shouldBlockSpeculationForKvO1(false, false));
+    try std.testing.expect(!GlimmerEngine.shouldRunSoloSpecForSlot(true, GlimmerEngine.shouldBlockSpeculationForKvO1(false, true)));
+
+    // Regression for PRRT_kwDOWFp85c7JJddg: .active_fuse clears both speculator configs
+    // before preflight/engine initialization so drafters are never priced or allocated.
+    const base_spec_cfg = types.EngineConfig{
+        .dflash2_model_spec = "/tmp/dflash2",
+        .solospec_adapter_spec = "/tmp/solospec",
+    };
+    const off_norm = GlimmerEngine.normalizeConfigForKvO1(base_spec_cfg);
+    try std.testing.expect(off_norm.dflash2_model_spec != null);
+    try std.testing.expect(off_norm.solospec_adapter_spec != null);
+
+    var sh_cfg = base_spec_cfg;
+    sh_cfg.kv_o1 = kv_o1_mod.KvO1EngineOptions.fromBudget(.shadow_observe, 4096);
+    const sh_norm = GlimmerEngine.normalizeConfigForKvO1(sh_cfg);
+    try std.testing.expect(sh_norm.dflash2_model_spec != null);
+    try std.testing.expect(sh_norm.solospec_adapter_spec != null);
+
+    var on_cfg = base_spec_cfg;
+    on_cfg.kv_o1 = kv_o1_mod.KvO1EngineOptions.fromBudget(.active_fuse, 4096);
+    const on_norm = GlimmerEngine.normalizeConfigForKvO1(on_cfg);
+    try std.testing.expectEqual(@as(?[]const u8, null), on_norm.dflash2_model_spec);
+    try std.testing.expectEqual(@as(?[]const u8, null), on_norm.solospec_adapter_spec);
 
     var s0: usize = 0;
     var s1: usize = 1;

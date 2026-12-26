@@ -7,6 +7,7 @@ const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
+const kv_o1_mod = @import("../../mem/kv_o1.zig");
 const model_config = @import("../../loader/model_config.zig");
 const vocab_head = @import("../../loader/vocab_head.zig");
 const dense_gemm = @import("../dense_gemm.zig");
@@ -584,6 +585,21 @@ pub inline fn kvPoolBlockBytes(mode: KvCacheMode, dim: u64) u64 {
     };
 }
 
+pub inline fn isKvO1Tier0Active(kv_o1: ?kv_o1_mod.KvO1EngineOptions) bool {
+    const ko = kv_o1 orelse return false;
+    return ko.mode == .active_fuse;
+}
+
+/// Maps Mistral-5 DSA KV cache mode to `Hix2KvO1FwDeltaKvBlockArgs.kv_mode`.
+/// Note Mistral-5 INT8 uses planar symmetric-f16 (`KV_MODE_INT8_PLANAR_SYM = 2`),
+/// NOT Glimmer's packed affine (`KV_MODE_INT8_PER32 = 1`).
+pub inline fn kvO1BlockMode(kv_mode: KvCacheMode) u32 {
+    return switch (kv_mode) {
+        .fp16 => kv_o1_mod.KV_MODE_FP16,
+        .int8_per32 => kv_o1_mod.KV_MODE_INT8_PLANAR_SYM,
+    };
+}
+
 pub const SeqState = struct {
     max_seq_len: u32,
     n_gdp: u32,
@@ -617,6 +633,7 @@ pub const SeqState = struct {
 pub const SeqSlot = struct {
     ranks: [MAX_TP_WORLD]SeqState = undefined,
     n_ranks: u32 = 1,
+    slot_idx: usize = 0,
     pos: u32 = 0,
     active_bank: u32 = 0,
     has_mtp_pending: bool = false,

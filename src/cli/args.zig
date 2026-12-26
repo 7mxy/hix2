@@ -5,6 +5,7 @@ const cpu_isa = @import("../cpu/isa.zig");
 const model_config = @import("../loader/model_config.zig");
 const moe_adaptive_skip = @import("../model/moe_adaptive_skip.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
+const kv_o1 = @import("../mem/kv_o1.zig");
 const continuous_batch = @import("../model/inkling2/engine.zig");
 const spec = @import("../spec/spec.zig");
 const prof_mod = @import("../sched/prof.zig");
@@ -101,6 +102,8 @@ pub const CliConfig = struct {
     moe_offload_pct: ?u8 = null,
     kv_resident_tokens: u32 = 0,
     kv_host_tokens: usize = 0,
+    kv_o1_mode: kv_o1.KvO1Mode = .off,
+    kv_o1_budget_tokens: u32 = 4096,
     host_embed_opt: ?bool = null,
     spill_dir: ?[]const u8 = null,
     moe_ssd_cache: ?[]const u8 = null,
@@ -265,6 +268,14 @@ fn parseBackendKind(s: []const u8) !hal.BackendKind {
     return error.InvalidArgs;
 }
 
+pub fn parseKvO1Mode(raw: []const u8) ?kv_o1.KvO1Mode {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(t, "off")) return .off;
+    if (std.ascii.eqlIgnoreCase(t, "shadow")) return .shadow_observe;
+    if (std.ascii.eqlIgnoreCase(t, "on")) return .active_fuse;
+    return null;
+}
+
 fn parseKvCacheMode(s: []const u8) !?kv_conv_pager.KvCacheMode {
     if (std.mem.eql(u8, s, "auto")) return null;
     if (std.mem.eql(u8, s, "fp16")) return .fp16;
@@ -329,7 +340,8 @@ fn isKnownOption(s: []const u8) bool {
         "--wmma",              "--no-wmma",                   "--host",
         "--port",              "--served-model-name",         "--max-seq-len",
         "--max-active-seqs",   "--kv-cache",                  "--moe-act",
-        "--kv-resident",       "--kv-host-tokens",            "--gpu-memory-utilization",
+        "--kv-resident",       "--kv-host-tokens",            "--kv-o1",
+        "--kv-o1-budget",      "--gpu-memory-utilization",
         "--ram-budget-mb",     "--moe-offload-pct",           "--spill-dir",
         "--moe-ssd-cache",     "--speculator",                "--spec-suffix",
         "--mtp-steps",         "--no-vision",                 "--spotlight",
@@ -687,6 +699,21 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--kv-host-tokens")) {
         const raw_kh = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.kv_host_tokens = std.fmt.parseInt(usize, raw_kh, 10) catch return error.InvalidArgs;
+    } else if (std.mem.eql(u8, sp.flag, "--kv-o1")) {
+        const raw_ko = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.kv_o1_mode = parseKvO1Mode(raw_ko) orelse {
+            try out.print("Error: unknown --kv-o1 '{s}' (expected off, shadow, or on)\n", .{raw_ko});
+            return error.InvalidArgs;
+        };
+    } else if (std.mem.eql(u8, sp.flag, "--kv-o1-budget")) {
+        const raw_kb = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.kv_o1_budget_tokens = parseIntRange(u32, raw_kb, kv_o1.KvO1EngineOptions.MIN_TIER0_BUDGET_TOKENS, 1_048_576) catch {
+            try out.print("Error: invalid --kv-o1-budget '{s}' (expected integer {d}..1048576)\n", .{
+                raw_kb,
+                kv_o1.KvO1EngineOptions.MIN_TIER0_BUDGET_TOKENS,
+            });
+            return error.InvalidArgs;
+        };
     } else if (std.mem.eql(u8, sp.flag, "--ram-budget-mb")) {
         const raw_ram = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.ram_budget_mb = std.fmt.parseInt(usize, raw_ram, 10) catch return error.InvalidArgs;
@@ -1171,6 +1198,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --moe-offload-pct <0..100>        Percentage of routed MoE experts to offload from VRAM (default: auto)
             \\  --kv-resident <tokens>            VRAM KV ring tokens/layer for Qwen4 QSA / Mistral-5 DSA (0=all-VRAM, host-authoritative streaming when >0)
             \\  --kv-host-tokens <tokens>         Host pinned KV mirror token capacity for Qwen4 QSA / Mistral-5 DSA (0=auto, default: 0)
+            \\  --kv-o1 <off|shadow|on>           KirKvO1 O(1) global KV tiering (Muse-Glimmer/Mistral-5, default: off)
+            \\  --kv-o1-budget <tokens>           Tier-0 exact VRAM KV token budget per seq when --kv-o1 != off (min: 256, default: 4096)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --moe-ssd-cache <dir>             NVMe/SSD cold MoE expert cache dir (auto-enables 4KiB O_DIRECT + io_uring + P2PDMA probe; default: off)
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
@@ -2430,5 +2459,55 @@ test "applyArgs parses init-config subcommand, defaults, flags, and error cases"
         for ([_][]const u8{ "omp", "freehand", "--url", "--model", "--spotlight-url", "--write", "--force" }) |tok| {
             try std.testing.expect(std.mem.indexOf(u8, text, tok) != null);
         }
+    }
+}
+
+test "applyArgs parses --kv-o1 and --kv-o1-budget and rejects invalid values" {
+    var discard_buf: [1024]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+
+    {
+        const c = CliConfig{};
+        try std.testing.expectEqual(kv_o1.KvO1Mode.off, c.kv_o1_mode);
+        try std.testing.expectEqual(@as(u32, 4096), c.kv_o1_budget_tokens);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/g.hix2pack", "--kv-o1", "on", "--kv-o1-budget", "8192" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(kv_o1.KvO1Mode.active_fuse, c.kv_o1_mode);
+        try std.testing.expectEqual(@as(u32, 8192), c.kv_o1_budget_tokens);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/g.hix2pack", "--kv-o1=shadow", "--kv-o1-budget=256" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(kv_o1.KvO1Mode.shadow_observe, c.kv_o1_mode);
+        try std.testing.expectEqual(@as(u32, 256), c.kv_o1_budget_tokens);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/g.hix2pack", "--kv-o1", "off" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(kv_o1.KvO1Mode.off, c.kv_o1_mode);
+    }
+    const bad_cases = [_][]const []const u8{
+        &.{ "serve", "/tmp/g.hix2pack", "--kv-o1", "bogus" },
+        &.{ "serve", "/tmp/g.hix2pack", "--kv-o1=" },
+        &.{ "serve", "/tmp/g.hix2pack", "--kv-o1" },
+        &.{ "serve", "/tmp/g.hix2pack", "--kv-o1-budget", "0" },
+        &.{ "serve", "/tmp/g.hix2pack", "--kv-o1-budget", "128" },
+        &.{ "serve", "/tmp/g.hix2pack", "--kv-o1-budget", "abc" },
+        &.{ "serve", "/tmp/g.hix2pack", "--kv-o1-budget", "2000000" },
+        &.{ "serve", "/tmp/g.hix2pack", "--kv-o1-budget=" },
+    };
+    for (bad_cases) |argv| {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = argv };
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
     }
 }

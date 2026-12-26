@@ -12,6 +12,11 @@ void hix2_kvo1_fw_delta_update_f16(Hix2KvO1FwDeltaArgs args) {
 }
 
 extern "C" __global__ __launch_bounds__(hix2_kir::kKvO1FwThreads)
+void hix2_kvo1_fw_delta_update_kv_block(Hix2KvO1FwDeltaKvBlockArgs args) {
+    hix2_kir::kvo1_fw_delta_update_kv_block_body(args);
+}
+
+extern "C" __global__ __launch_bounds__(hix2_kir::kKvO1FwThreads)
 void hix2_kvo1_fw_query_fuse_f16(Hix2KvO1FwQueryFuseArgs args) {
     hix2_kir::kvo1_fw_query_fuse_body(args);
 }

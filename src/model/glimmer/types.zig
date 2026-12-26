@@ -648,14 +648,23 @@ pub fn buildKvLayerSpecs(mc: *const model_config.ModelConfig, out: []kv_pager.Kv
     return out[0..n];
 }
 
+pub fn isKvO1Tier0Active(kv_o1: ?kv_o1_mod.KvO1EngineOptions) bool {
+    const ko = kv_o1 orelse return false;
+    return ko.mode == .active_fuse;
+}
+
 /// Computes exact per-layer hybrid SWA-2048 + Global KV footprint.
 /// Only the 13 global layers grow with sequence context; all 39 SWA layers are capped at 2048 tokens/seq.
-pub fn estimateKvBytes(
+/// When `kv_o1` is `.active_fuse`, global layers are allocated strictly O(1) for
+/// `max_active_seqs * (tier0_blocks + chunk_headroom + staging_blocks + tier0_reserve_blocks)`.
+pub fn estimateKvBytesWithO1(
     mc: *const model_config.ModelConfig,
     kv_mode: KvCacheMode,
     max_seq_len: u32,
     max_active_seqs: usize,
-) struct { swa_bytes: u64, global_bytes: u64, global_per_block_bytes: u64, global_blocks: u32 } {
+    kv_o1: ?kv_o1_mod.KvO1EngineOptions,
+    max_chunk: u32,
+) struct { swa_bytes: u64, global_bytes: u64, global_per_block_bytes: u64, global_blocks: u32, per_seq_global_blocks: u32 } {
     var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
     const specs = buildKvLayerSpecs(mc, &specs_buf);
 
@@ -670,9 +679,22 @@ pub fn estimateKvBytes(
     const swa_blks_per_seq = std.math.divCeil(u64, swa_ring, KV_BLOCK_SIZE) catch 1;
     const swa_bytes: u64 = n_swa * max_active_seqs * swa_blks_per_seq * blk_bytes + n_swa * 512;
 
-    const global_blks_per_seq: u32 = @intCast(std.math.divCeil(u64, max_seq_len, KV_BLOCK_SIZE) catch 1);
+    const per_seq_global_blocks: u32 = if (isKvO1Tier0Active(kv_o1))
+        kv_o1.?.perSeqTier0Blocks(max_chunk)
+    else
+        @intCast(std.math.divCeil(u64, max_seq_len, KV_BLOCK_SIZE) catch 1);
+    const raw_global_blocks: u32 = if (isKvO1Tier0Active(kv_o1))
+        @intCast(@as(usize, per_seq_global_blocks) * @max(max_active_seqs, 1))
+    else
+        per_seq_global_blocks;
+    // Shared KvPager uses one pool size across global and sliding-window layers;
+    // price the SWA ring floor here so CLI preflight matches Runner.init allocation.
+    const min_swa_pool_blocks: u32 = if (n_swa > 0)
+        @intCast(@max(max_active_seqs, 1) * swa_blks_per_seq)
+    else
+        0;
+    const global_blocks: u32 = @max(raw_global_blocks, min_swa_pool_blocks);
     const global_per_block_bytes: u64 = n_global * blk_bytes;
-    const global_blocks: u32 = @intCast(global_blks_per_seq);
     const global_bytes: u64 = @as(u64, global_blocks) * global_per_block_bytes + n_global * 512;
 
     return .{
@@ -680,6 +702,22 @@ pub fn estimateKvBytes(
         .global_bytes = global_bytes,
         .global_per_block_bytes = global_per_block_bytes,
         .global_blocks = global_blocks,
+        .per_seq_global_blocks = per_seq_global_blocks,
+    };
+}
+
+pub fn estimateKvBytes(
+    mc: *const model_config.ModelConfig,
+    kv_mode: KvCacheMode,
+    max_seq_len: u32,
+    max_active_seqs: usize,
+) struct { swa_bytes: u64, global_bytes: u64, global_per_block_bytes: u64, global_blocks: u32 } {
+    const res = estimateKvBytesWithO1(mc, kv_mode, max_seq_len, max_active_seqs, null, 0);
+    return .{
+        .swa_bytes = res.swa_bytes,
+        .global_bytes = res.global_bytes,
+        .global_per_block_bytes = res.global_per_block_bytes,
+        .global_blocks = res.global_blocks,
     };
 }
 
@@ -766,7 +804,7 @@ pub fn estimateVramBreakdown(
 ) VramEstimate {
     const w_bytes = weights_bytes_override orelse estimateWeightsVramBytes(mc, host_embed);
     const s_bytes = estimateScratchVramBytes(mc, ecfg.max_chunk);
-    const kv = estimateKvBytes(mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs);
+    const kv = estimateKvBytesWithO1(mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
     const steer_bytes: u64 = if (ecfg.steer_file == null)
         0
     else if (ecfg.steer_vram_bytes > 0)
@@ -969,27 +1007,39 @@ test "estimateVramBreakdown prices KirKvO1 strictly on global layers and O(1) ac
     });
     try std.testing.expectEqual(@as(u64, 0), off_est.kv_o1_bytes);
 
-    const ko_opts = kv_o1_mod.KvO1EngineOptions{
-        .mode = .active_fuse,
-        .sink_tokens = 4,
-        .recent_window = 64,
-        .salience_cap = 64,
-        .max_delta_chunk = 512,
-        .max_logit_rows = 16,
-    };
+    const ko_opts = kv_o1_mod.KvO1EngineOptions.fromBudget(.active_fuse, 4096);
     const est_64k = estimateVramBreakdown(&mc, 0, true, 0, .{
         .max_seq_len = 65_536,
         .max_active_seqs = 2,
+        .max_chunk = 512,
         .kv_o1 = ko_opts,
     });
     const est_262k = estimateVramBreakdown(&mc, 0, true, 0, .{
         .max_seq_len = 262_144,
         .max_active_seqs = 2,
+        .max_chunk = 512,
         .kv_o1 = ko_opts,
     });
     const expected_o1 = try kv_o1_mod.estimateDeviceBytes(ko_opts, 13, mc.num_key_value_heads, mc.head_dim, mc.head_dim, 2);
     try std.testing.expectEqual(expected_o1, est_64k.kv_o1_bytes);
     try std.testing.expectEqual(est_64k.kv_o1_bytes, est_262k.kv_o1_bytes);
-    try std.testing.expectEqual(est_262k.kv_o1_bytes, est_262k.total_bytes - off_est.total_bytes);
+    // True O(1) Tier-0 global KV sizing: identical blocks & bytes at 64K and 262K, far smaller than 262K full KV.
+    const expected_global_blks: u32 = 2 * ko_opts.perSeqTier0Blocks(512);
+    try std.testing.expectEqual(expected_global_blks, est_64k.kv_global_blocks);
+    try std.testing.expectEqual(est_64k.kv_global_blocks, est_262k.kv_global_blocks);
+    try std.testing.expectEqual(est_64k.kv_global_bytes, est_262k.kv_global_bytes);
+    try std.testing.expect(est_262k.kv_global_bytes + est_262k.kv_o1_bytes < off_est.kv_global_bytes);
     try std.testing.expect(est_262k.kv_o1_bytes < 8 * 1024 * 1024);
+
+    // Shadow-observe mode retains full max_seq_len global KV sizing.
+    var sh_opts = ko_opts;
+    sh_opts.mode = .shadow_observe;
+    const est_sh = estimateVramBreakdown(&mc, 0, true, 0, .{
+        .max_seq_len = 262_144,
+        .max_active_seqs = 2,
+        .max_chunk = 512,
+        .kv_o1 = sh_opts,
+    });
+    try std.testing.expectEqual(off_est.kv_global_blocks, est_sh.kv_global_blocks);
+    try std.testing.expectEqual(off_est.kv_global_bytes, est_sh.kv_global_bytes);
 }

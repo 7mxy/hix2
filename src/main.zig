@@ -32,6 +32,7 @@ const hazards = @import("mem/hazards.zig");
 const vpage = @import("mem/vpage.zig");
 const vpage_test = @import("mem/vpage_test.zig");
 const kv_offload = @import("mem/kv_offload.zig");
+const kv_o1_mod = @import("mem/kv_o1.zig");
 const kv_offload_test = @import("mem/kv_offload_test.zig");
 const expert_pager = @import("mem/expert_pager.zig");
 const ssd_expert_store = @import("mem/ssd_expert_store.zig");
@@ -983,6 +984,7 @@ pub fn main(init: std.process.Init) !void {
         try cli_serve.runMistral5Serve(.{
             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
             .kv_cache_mode_opt = cli.kv_cache_mode_opt,
+            .kv_o1_opts = if (cli.kv_o1_mode == .off) null else kv_o1_mod.KvO1EngineOptions.fromBudget(cli.kv_o1_mode, cli.kv_o1_budget_tokens),
         }, out);
     }
 
@@ -1006,6 +1008,7 @@ pub fn main(init: std.process.Init) !void {
             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
             .sig = &sig,
             .kv_cache_mode_opt = cli.kv_cache_mode_opt,
+            .kv_o1_opts = if (cli.kv_o1_mode == .off) null else kv_o1_mod.KvO1EngineOptions.fromBudget(cli.kv_o1_mode, cli.kv_o1_budget_tokens),
         }, out);
     }
 

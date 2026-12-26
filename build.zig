@@ -2668,6 +2668,7 @@ fn buildAllHipModulesForArch(
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/kv_o1_emit.hip", "kv_o1_kir", isa_audit_step, &.{
         .{ .name = "hix2_kvo1_salience_score_f32", .max_vgprs = "80", .max_sgprs = "88", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
         .{ .name = "hix2_kvo1_fw_delta_update_f16", .max_vgprs = "80", .max_sgprs = "88", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_kvo1_fw_delta_update_kv_block", .max_vgprs = "96", .max_sgprs = "96", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
         .{ .name = "hix2_kvo1_fw_query_fuse_f16", .max_vgprs = "80", .max_sgprs = "88", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
     });
 

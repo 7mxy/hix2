@@ -2458,3 +2458,72 @@ fn extractStreamBits24(words: []const u32, end_pos_val: usize) u32 {
     }
     return x;
 }
+
+/// Builds the same bytes as `buildHi2V6Blob` (uniform, no cb3, no blk_scale) followed by
+/// `sliceHi2V6BlobRowSharded` (when `row_count > 0`) or `sliceHi2V6BlobKShard` (when `col_count > 0`),
+/// but only touches the requested rows/columns of the source AoS codes. Used by TP loaders so each
+/// rank repacks only its own shard of an expert instead of the whole matrix.
+pub fn buildHi2V6UniformSliceFromAos(
+    allocator: std.mem.Allocator,
+    codes_le: []const u8,
+    n_rt: usize,
+    n_kt: usize,
+    nw: usize,
+    cid: u8,
+    row_scale: []const f32,
+    row_start: u32,
+    row_count: u32,
+    col_start: u32,
+    col_count: u32,
+    rot_in: u16,
+    rot_out: u16,
+    outer_svh: bool,
+    col_seed: u32,
+    row_seed: u32,
+) ![]align(64) u8 {
+    const r_total: u32 = @intCast(n_rt * TILE_H_V6);
+    const k_pad: u32 = @intCast(n_kt * TILE_W_V6);
+    if (codes_le.len < n_rt * n_kt * nw * 4 or row_scale.len != r_total) return error.LengthMismatch;
+    if ((k_pad % rot_in) != 0) return error.UnsupportedHi2Rotation;
+    const src = codes_le;
+    if (row_count > 0) {
+        if ((row_start % TILE_H_V6) != 0 or (row_count % TILE_H_V6) != 0) return error.InvalidHi2V6Shape;
+        if (row_start + row_count > r_total) return error.RowShardOutOfBounds;
+        if (rot_out > 1 and ((row_start % rot_out) != 0 or (row_count % rot_out) != 0)) return error.UnsupportedHi2Rotation;
+        const rt0: usize = row_start / TILE_H_V6;
+        const n_rt_dst: usize = row_count / TILE_H_V6;
+        const out = try allocBlobCommon(allocator, 1, row_count, k_pad, cid, @intCast(nw), true, false, outer_svh, 0, n_rt_dst * n_kt * nw, rot_in, rot_out, col_seed, row_seed, 0, row_start);
+        const out_hdr: *const Hi2V6BlobHeader = @ptrCast(@alignCast(out.ptr));
+        const dst: [*]u32 = @ptrCast(@alignCast(out.ptr + out_hdr.codes_off));
+        for (0..n_rt_dst) |rt| {
+            const s_base = (rt0 + rt) * n_kt * nw;
+            const d_base = rt * nw * n_kt;
+            for (0..n_kt) |kt| {
+                for (0..nw) |w| {
+                    dst[d_base + w * n_kt + kt] = std.mem.readInt(u32, src[(s_base + kt * nw + w) * 4 ..][0..4], .little);
+                }
+            }
+        }
+        const dst_rs: [*]f32 = @ptrCast(@alignCast(out.ptr + out_hdr.row_scale_off));
+        @memcpy(dst_rs[0..row_count], row_scale[row_start..][0..row_count]);
+        return out;
+    }
+    if (col_count == 0 or (col_start % rot_in) != 0 or (col_count % rot_in) != 0) return error.UnsupportedHi2Rotation;
+    if ((col_start % TILE_W_V6) != 0 or (col_count % TILE_W_V6) != 0 or col_start + col_count > k_pad) return error.KShardOutOfBounds;
+    const kt0: usize = col_start / TILE_W_V6;
+    const kt_new: usize = col_count / TILE_W_V6;
+    const out = try allocBlobCommon(allocator, 1, r_total, col_count, cid, @intCast(nw), true, false, outer_svh, 0, n_rt * kt_new * nw, rot_in, rot_out, col_seed, row_seed, col_start, 0);
+    const out_hdr: *const Hi2V6BlobHeader = @ptrCast(@alignCast(out.ptr));
+    const dst: [*]u32 = @ptrCast(@alignCast(out.ptr + out_hdr.codes_off));
+    for (0..n_rt) |rt| {
+        for (0..nw) |w| {
+            const d_base = (rt * nw + w) * kt_new;
+            for (0..kt_new) |j| {
+                dst[d_base + j] = std.mem.readInt(u32, src[((rt * n_kt + kt0 + j) * nw + w) * 4 ..][0..4], .little);
+            }
+        }
+    }
+    const dst_rs: [*]f32 = @ptrCast(@alignCast(out.ptr + out_hdr.row_scale_off));
+    @memcpy(dst_rs[0..r_total], row_scale);
+    return out;
+}

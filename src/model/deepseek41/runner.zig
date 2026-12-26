@@ -8140,7 +8140,7 @@ pub const Runner = struct {
     ) ?megakernel.Hix2Ds41MegaState {
         out_ext_engram.* = false;
         if (self.is_metal or kv.kv_ring_active) return null;
-        if (rk.w.quant_mode != .hi2_v6 or rk.w.has_offloaded_moe or rk.w.expert_pager != null) return null;
+        if (rk.w.quant_mode != .hi2_v6 or rk.w.has_offloaded_moe or (rk.w.expert_pager != null and !rk.w.expert_pager.?.isStaticResident())) return null;
         if (kv.n_owners > megakernel.MEGA_MAX_COMPRESS_LEVELS) return null;
         if (rk.mega_argmax_val_va == 0 or rk.mega_argmax_idx_va == 0) return null;
         if (out_layers.len != rk.w.layers.len or rk.w.layers.len == 0) return null;
@@ -8710,6 +8710,18 @@ pub const Runner = struct {
         return true;
     }
 
+    /// HIX2_DSV41_PROF_TOGGLE=<path>: phase profiling follows the existence of <path>,
+    /// checked once per step, so one loaded server can be measured with and without
+    /// profiling (profiling forces the eager path).
+    fn refreshProfToggle(self: *Runner) void {
+        const raw = std.c.getenv("HIX2_DSV41_PROF_TOGGLE") orelse return;
+        const on = std.c.access(raw, 0) == 0;
+        if (on != self.prof_phases) {
+            self.prof_phases = on;
+            std.debug.print("[dsv41-prof] phase profiling {s}\n", .{if (on) "ON" else "OFF"});
+        }
+    }
+
     pub fn forwardStep(
         self: *Runner,
         kv: *KvState,
@@ -8730,9 +8742,10 @@ pub const Runner = struct {
         capture_dspark_taps: bool,
         next_prefetch: ?EngramPrefetchHint,
     ) !u32 {
+        self.refreshProfToggle();
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
-        const allow_graph = !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1);
+        const allow_graph = !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null or rk0.w.expert_pager.?.isStaticResident()) and (!self.is_metal or self.ranks.len == 1);
         const graph_taps = (self.dspark_taps_va != 0);
         const use_graph = (allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
         const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or ((tokens.len >= 2 or use_graph) and self.ranks.len == 1)));
@@ -8862,6 +8875,7 @@ pub const Runner = struct {
         out_greedy: []u32,
         capture_dspark_taps: bool,
     ) !void {
+        self.refreshProfToggle();
         if (slots.len == 0 or slots.len != tokens.len or out_greedy.len != slots.len or
             slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk)
         {
@@ -8915,6 +8929,7 @@ pub const Runner = struct {
         out_logits_rows: ?[]f32,
         out_argmax: []u32,
     ) !void {
+        self.refreshProfToggle();
         const rk0 = &self.ranks[0];
         if (tokens.len == 0 or tokens.len > self.verify_logits_cap or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         if (out_argmax.len != tokens.len) return error.LengthMismatch;
@@ -8922,7 +8937,7 @@ pub const Runner = struct {
             if (lr.len != tokens.len * rk0.w.mc.vocab_size) return error.LengthMismatch;
         }
         self.cancelPrefetchEngram();
-        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
+        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null or rk0.w.expert_pager.?.isStaticResident()) and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
         const can_async_engram_v = (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null);
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;

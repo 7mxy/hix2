@@ -23,6 +23,13 @@ pub const MoeOffloadConfig = struct {
     ssd_offload: ?bool = null,
     layer_weights: ?[]const f32 = null,
     expert_bytes_per_layer: ?[]const []const usize = null,
+    /// DeepSeek-V4.1: optional per-layer permutation of rank-local expert IDs, hottest
+    /// first (`n_layers * n_experts`). The first `slots` entries start VRAM-resident.
+    ds41_expert_order: ?[]const u32 = null,
+    /// DeepSeek-V4.1: keep cold experts in GPU-mapped pinned host memory (GTT) and point
+    /// their descriptors there, so the routed-MoE kernels read them over PCIe in place.
+    /// No per-layer host sync, no demand paging; decode can use AQL graphs.
+    ds41_gtt_cold: bool = false,
     min_slots_per_layer: usize = 8,
     protected_ratio_pct: u8 = 75,
     promote_threshold: u8 = 2,
@@ -3177,6 +3184,8 @@ pub const Ds41MoePager = struct {
         len_w1: usize = 0,
         len_w3: usize = 0,
         len_w2: usize = 0,
+        /// GTT VA of the packed expert when gtt_cold keeps it in host memory (0 otherwise).
+        gtt_va: u64 = 0,
     };
 
     pub const MxfpVramLayout = struct {
@@ -3210,6 +3219,7 @@ pub const Ds41MoePager = struct {
         w1_descs_va: u64 = 0,
         w3_descs_va: u64 = 0,
         w2_descs_va: u64 = 0,
+        initial_slot: []u32,
         eid_to_slot: []u32,
         slot_to_eid: []u32,
         slot_last_used: []u64,
@@ -3235,6 +3245,10 @@ pub const Ds41MoePager = struct {
     sdma_cursor: usize = 0,
     sdma_seg_len: usize = 0,
     stats: MoeOffloadStats = .{},
+    gtt_cold: bool = false,
+    gtt_chunks: std.ArrayListUnmanaged(hal.GpuBuf) = .empty,
+    gtt_off: usize = 0,
+    gtt_bytes: u64 = 0,
 
     pub fn computeMxfpLayout(geom: Ds41LayerGeom, slots: usize) MxfpVramLayout {
         const s1q = ds41Align256(geom.w1_q_bytes);
@@ -3391,6 +3405,9 @@ pub const Ds41MoePager = struct {
         const slots_per_layer = try planLayerSlots(allocator, layer_geoms, n_experts, cfg);
         defer allocator.free(slots_per_layer);
         const n_layers = layer_geoms.len;
+        if (cfg.ds41_expert_order) |order| {
+            if (order.len != n_layers * n_experts) return error.LengthMismatch;
+        }
 
         const layers = try allocator.alloc(LayerState, n_layers);
         errdefer allocator.free(layers);
@@ -3478,7 +3495,20 @@ pub const Ds41MoePager = struct {
             errdefer allocator.free(slu);
             @memset(slu, 0);
             const exps = try allocator.alloc(ExpertRec, n_experts);
+            errdefer allocator.free(exps);
             @memset(exps, .{});
+
+            const initial_slot = try allocator.alloc(u32, n_experts);
+            errdefer allocator.free(initial_slot);
+            if (cfg.ds41_expert_order) |order| {
+                @memset(initial_slot, NONE);
+                for (order[l * n_experts ..][0..n_experts], 0..) |eid, slot| {
+                    if (eid >= n_experts or initial_slot[eid] != NONE) return error.InvalidExpertOrder;
+                    initial_slot[eid] = if (slots >= n_experts) eid else @intCast(slot);
+                }
+            } else {
+                for (initial_slot, 0..) |*slot, eid| slot.* = @intCast(eid);
+            }
 
             const pinned_slots = layerPinnedCount(slots, n_experts, cfg.min_slots_per_layer);
             layers[l] = .{
@@ -3505,6 +3535,7 @@ pub const Ds41MoePager = struct {
                 .w1_descs_va = w1_dva,
                 .w3_descs_va = w3_dva,
                 .w2_descs_va = w2_dva,
+                .initial_slot = initial_slot,
                 .eid_to_slot = e2s,
                 .slot_to_eid = s2e,
                 .slot_last_used = slu,
@@ -3574,6 +3605,7 @@ pub const Ds41MoePager = struct {
             .sdma_stage_buf = sdma_stage_buf,
             .sdma_sig = sdma_sig,
             .sdma_segs = sdma_segs,
+            .gtt_cold = cfg.ds41_gtt_cold,
         };
     }
 
@@ -3585,6 +3617,7 @@ pub const Ds41MoePager = struct {
         allocator.free(ls.slot_last_used);
         allocator.free(ls.slot_to_eid);
         allocator.free(ls.eid_to_slot);
+        allocator.free(ls.initial_slot);
         if (ls.descs_buf) |db| {
             if (device) |dev| dev.freeMem(db);
         }
@@ -3604,6 +3637,8 @@ pub const Ds41MoePager = struct {
         if (self.stage_tmp) |tmp| self.allocator.free(tmp);
         for (self.layers) |*ls| freeLayerState(self.allocator, self.device, ls);
         self.allocator.free(self.layers);
+        for (self.gtt_chunks.items) |gb| self.device.?.freeMem(gb);
+        self.gtt_chunks.deinit(self.allocator);
         if (self.disk_fd) |fd| util.common.closeFd(fd);
         if (self.disk_path_z) |pz| {
             util.common.unlinkZ(pz.ptr);
@@ -3621,7 +3656,33 @@ pub const Ds41MoePager = struct {
     }
 
     pub fn isExpertPinned(self: *const Ds41MoePager, l: usize, eid: u32) bool {
-        return @as(usize, eid) < self.layers[l].pinned_slots;
+        const ls = &self.layers[l];
+        return eid < self.n_experts and ls.initial_slot[eid] < ls.pinned_slots;
+    }
+
+    /// True once every expert of every layer has a fixed home (VRAM slot or GTT) and the
+    /// descriptor tables are final: the runner can treat MoE as fully resident.
+    pub fn isStaticResident(self: *const Ds41MoePager) bool {
+        return self.gtt_cold;
+    }
+
+    /// Bump-allocate `len` bytes of GPU-mapped pinned host memory (GTT) for a cold expert.
+    fn gttAlloc(self: *Ds41MoePager, len: usize) !struct { buf: hal.GpuBuf, off: usize } {
+        const dev = self.device orelse return error.Unsupported;
+        const need = std.mem.alignForward(usize, len, 4096);
+        const chunk_bytes: usize = 1024 * 1024 * 1024;
+        if (self.gtt_chunks.items.len == 0 or self.gtt_off + need > self.gtt_chunks.items[self.gtt_chunks.items.len - 1].size) {
+            const gb = try dev.allocMem(self.dev_idx, @max(chunk_bytes, need), .host_pinned);
+            errdefer dev.freeMem(gb);
+            if (gb.host_ptr == null) return error.Unsupported;
+            try self.gtt_chunks.append(self.allocator, gb);
+            self.gtt_off = 0;
+        }
+        const cur = self.gtt_chunks.items[self.gtt_chunks.items.len - 1];
+        const off = self.gtt_off;
+        self.gtt_off += need;
+        self.gtt_bytes += need;
+        return .{ .buf = cur, .off = off };
     }
 
     pub fn expertVramSlot(self: *const Ds41MoePager, l: usize, eid: u32) ?u32 {
@@ -3781,17 +3842,30 @@ pub const Ds41MoePager = struct {
         ls.experts[eid].len_w3 = w3_blob.len;
         ls.experts[eid].len_w2 = w2_blob.len;
 
-        const need_backing = (ls.slots < self.n_experts) and (eid >= ls.pinned_slots);
+        const initial_slot = ls.initial_slot[eid];
+        if (self.gtt_cold and initial_slot >= ls.slots) {
+            // Cold expert lives in GTT for good; kernels read it in place.
+            const g = try self.gttAlloc(total);
+            const hp = g.buf.host_ptr.?;
+            @memcpy(hp[g.off .. g.off + total], tmp);
+            asm volatile ("sfence" ::: .{ .memory = true });
+            ls.experts[eid].bytes_len = total;
+            ls.experts[eid].gtt_va = g.buf.va + g.off;
+            var lw: ?LastDescWrite = null;
+            try self.writeHi2DescsForExpert(ls, eid, g.buf.va + g.off, &lw);
+            try flushDescBar(self.device, lw);
+            return;
+        }
+        const need_backing = (ls.slots < self.n_experts) and (initial_slot >= ls.pinned_slots) and !self.gtt_cold;
         if (need_backing) {
             try self.storeBacking(ls, eid, tmp);
         }
-        if (eid < ls.slots) {
-            const slot: u32 = @intCast(eid);
-            const slot_off = eid * ls.geom.slot_stride_bytes;
+        if (initial_slot < ls.slots) {
+            const slot_off = @as(usize, initial_slot) * ls.geom.slot_stride_bytes;
             try self.copyToVram(ls, slot_off, tmp);
-            ls.eid_to_slot[eid] = slot;
-            ls.slot_to_eid[eid] = slot;
-            ls.slot_last_used[eid] = 1;
+            ls.eid_to_slot[eid] = initial_slot;
+            ls.slot_to_eid[initial_slot] = @intCast(eid);
+            ls.slot_last_used[initial_slot] = 1;
             var lw: ?LastDescWrite = null;
             try self.writeHi2DescsForExpert(ls, eid, ls.vram_va + slot_off, &lw);
             try flushDescBar(self.device, lw);
@@ -3819,7 +3893,8 @@ pub const Ds41MoePager = struct {
             return error.LengthMismatch;
         }
         const total = w1_q.len + w1_sc.len + w3_q.len + w3_sc.len + w2_q.len + w2_sc.len;
-        const need_backing = (ls.slots < self.n_experts) and (eid >= ls.pinned_slots);
+        const initial_slot = ls.initial_slot[eid];
+        const need_backing = (ls.slots < self.n_experts) and (initial_slot >= ls.pinned_slots);
         if (need_backing) {
             const tmp = self.stage_tmp.?[0..total];
             var cur: usize = 0;
@@ -3829,17 +3904,17 @@ pub const Ds41MoePager = struct {
             }
             try self.storeBacking(ls, eid, tmp);
         }
-        if (eid < ls.slots) {
-            const slot: u32 = @intCast(eid);
-            try self.copyToVram(ls, ml.w1_q_off + eid * ml.w1_q_stride, w1_q);
-            try self.copyToVram(ls, ml.w1_sc_off + eid * ml.w1_sc_stride, w1_sc);
-            try self.copyToVram(ls, ml.w3_q_off + eid * ml.w3_q_stride, w3_q);
-            try self.copyToVram(ls, ml.w3_sc_off + eid * ml.w3_sc_stride, w3_sc);
-            try self.copyToVram(ls, ml.w2_q_off + eid * ml.w2_q_stride, w2_q);
-            try self.copyToVram(ls, ml.w2_sc_off + eid * ml.w2_sc_stride, w2_sc);
-            ls.eid_to_slot[eid] = slot;
-            ls.slot_to_eid[eid] = slot;
-            ls.slot_last_used[eid] = 1;
+        if (initial_slot < ls.slots) {
+            const slot: usize = initial_slot;
+            try self.copyToVram(ls, ml.w1_q_off + slot * ml.w1_q_stride, w1_q);
+            try self.copyToVram(ls, ml.w1_sc_off + slot * ml.w1_sc_stride, w1_sc);
+            try self.copyToVram(ls, ml.w3_q_off + slot * ml.w3_q_stride, w3_q);
+            try self.copyToVram(ls, ml.w3_sc_off + slot * ml.w3_sc_stride, w3_sc);
+            try self.copyToVram(ls, ml.w2_q_off + slot * ml.w2_q_stride, w2_q);
+            try self.copyToVram(ls, ml.w2_sc_off + slot * ml.w2_sc_stride, w2_sc);
+            ls.eid_to_slot[eid] = initial_slot;
+            ls.slot_to_eid[slot] = @intCast(eid);
+            ls.slot_last_used[slot] = 1;
         }
     }
 

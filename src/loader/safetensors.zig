@@ -243,6 +243,39 @@ pub fn hashFdSha256(fd: Fd, expected_size: u64, buf: []u8) ![32]u8 {
     return h.finalResult();
 }
 
+fn shardPrefetchEnabled() bool {
+    if (comptime !is_linux) return false;
+    const raw = std.c.getenv("HIX2_ST_PREFETCH") orelse return false;
+    return std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1");
+}
+
+/// HIX2_ST_PREFETCH=1: stream the whole shard into the page cache on a detached
+/// thread (sequential POSIX_FADV_WILLNEED readahead) while the loader faults its
+/// tensors in. On NFS, scattered per-expert faults otherwise run latency-bound
+/// (~30-80 MB/s) instead of at link speed. Best effort; failures are ignored.
+fn startShardPrefetch(fd: i32) void {
+    const dup_rc = linux.dup(fd);
+    if (linux.errno(dup_rc) != .SUCCESS) return;
+    const dfd: i32 = @intCast(dup_rc);
+    const t = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, shardPrefetchWorker, .{dfd}) catch {
+        _ = linux.close(dfd);
+        return;
+    };
+    t.detach();
+}
+
+fn shardPrefetchWorker(fd: i32) void {
+    defer _ = linux.close(fd);
+    const chunk: i64 = 64 * 1024 * 1024;
+    var off: i64 = 0;
+    const end_rc = linux.lseek(fd, 0, linux.SEEK.END);
+    if (linux.errno(@as(usize, @intCast(end_rc))) != .SUCCESS) return;
+    const size: i64 = @intCast(end_rc);
+    while (off < size) : (off += chunk) {
+        _ = linux.fadvise(fd, off, @min(chunk, size - off), linux.POSIX_FADV.WILLNEED);
+    }
+}
+
 pub const SafetensorsFile = struct {
     allocator: std.mem.Allocator,
     mapped: ?[]align(4096) const u8,
@@ -280,6 +313,7 @@ pub const SafetensorsFile = struct {
                 0,
             );
             if (linux.errno(map_rc) != .SUCCESS) return error.MmapFailed;
+            if (shardPrefetchEnabled()) startShardPrefetch(fd);
             const mapped_ptr: [*]align(4096) const u8 = @ptrFromInt(map_rc);
             mapped_slice = mapped_ptr[0..file_size];
         } else {

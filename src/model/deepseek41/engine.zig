@@ -205,7 +205,7 @@ pub const DeepSeek41Engine = struct {
         // TP>1 on GPU backends: load every rank concurrently. Each rank touches only its own
         // device (per-device staging/SDMA), shared transfer queues are created up front, and the
         // per-rank safetensors reads overlap, so wall-clock load drops from sum(ranks) to
-        // max(rank). Per-rank logs are buffered and replayed in rank order.
+        // max(rank). Per-rank load logs go straight to stderr (std.debug.print locks).
         // HIX2_DS41_SERIAL_LOAD=1 restores the sequential loop.
         const parallel_load = tp_world > 1 and backend_kind != .metal and backend_kind != .cpu and
             !(if (util.env.getSlice("HIX2_DS41_SERIAL_LOAD")) |v| std.mem.eql(u8, v, "1") else false);
@@ -238,7 +238,7 @@ pub const DeepSeek41Engine = struct {
                 rank: u32,
                 ocfg: ?expert_pager.MoeOffloadConfig,
                 opts: ds41_weights.LoadOptions,
-                log: std.Io.Writer.Allocating,
+                log: LockedStderrLog = .{},
                 result: ?ds41_weights.DeepSeek41Weights = null,
                 err: ?anyerror = null,
 
@@ -255,7 +255,7 @@ pub const DeepSeek41Engine = struct {
                         self.rank,
                         self.ocfg,
                         self.opts,
-                        &self.log.writer,
+                        self.log,
                     ) catch |e| blk: {
                         self.err = e;
                         break :blk null;
@@ -277,7 +277,6 @@ pub const DeepSeek41Engine = struct {
                     .rank = @intCast(ri),
                     .ocfg = rank_ocfgs[ri],
                     .opts = load_opts,
-                    .log = std.Io.Writer.Allocating.init(allocator),
                 };
             }
             for (0..tp_world) |ri| {
@@ -289,8 +288,6 @@ pub const DeepSeek41Engine = struct {
             for (0..tp_world) |ri| if (threads[ri]) |t| t.join();
             var first_err: ?anyerror = null;
             for (0..tp_world) |ri| {
-                out_log.writeAll(jobs[ri].log.written()) catch {};
-                jobs[ri].log.deinit();
                 if (jobs[ri].err) |e| {
                     if (first_err == null) first_err = e;
                 }
@@ -1309,3 +1306,11 @@ test "deepseek41 nextBatchCursor preserves skipped ready MTP slot before wrappin
     // No skipped ready slots: advance past the last batched slot.
     try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.nextBatchCursor(3, null, 2));
 }
+
+/// Thread-safe progress log for the parallel TP rank loader: forwards to locked stderr.
+const LockedStderrLog = struct {
+    pub fn print(_: LockedStderrLog, comptime fmt: []const u8, args: anytype) !void {
+        std.debug.print(fmt, args);
+    }
+    pub fn flush(_: LockedStderrLog) !void {}
+};

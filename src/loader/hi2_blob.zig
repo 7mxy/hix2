@@ -2467,3 +2467,63 @@ test "inferHi2V6BlkScaleShape and readHi2V6BlkScaleAlloc validate v6.1 blk_scale
         try std.testing.expectError(error.InvalidHi2V6BlkScale, readHi2V6BlkScaleAlloc(allocator, valid_res, 16, 256, 128, 128));
     }
 }
+
+/// Fast TP shard pack for a single HI2 v6 matrix: returns the same bytes as
+/// `packSingleHi2V6BlobFromDir` + row/K slicing, but repacks only the shard.
+/// Returns null when the matrix is not eligible (mixed code ids, cb3, blk_scale),
+/// so callers fall back to the full pack.
+pub fn packSingleHi2V6BlobShardFastFromDir(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    rot_out: u16,
+    outer_svh: bool,
+    col_seed: u32,
+    row_seed: u32,
+    row_start: u32,
+    row_count: u32,
+    col_start: u32,
+    col_count: u32,
+) !?[]align(64) u8 {
+    var name_buf: [256]u8 = undefined;
+    if ((try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_blk_scale", .{prefix}))) != null) return null;
+    if ((try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_a", .{prefix}))) != null) return null;
+    if ((try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_b", .{prefix}))) != null) return null;
+    const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const to_res_opt = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}));
+    const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const r_total: usize = rs_res.meta.numel();
+    if (r_total == 0 or (r_total % hi2_v6.TILE_H_V6) != 0) return error.InvalidHi2V6Shape;
+    const n_rt: usize = r_total / hi2_v6.TILE_H_V6;
+    const tc = tc_res.bytes[0..tc_res.meta.numel()];
+    if (tc.len == 0) return null;
+    for (tc) |c| if (c != tc[0]) return null;
+    const spec = try hi2_v6.codeSpec(tc[0]);
+    if (spec.n_words == 0) return null;
+    const nw: usize = spec.n_words;
+    const codes_words: usize = codes_res.meta.numel();
+    if (codes_res.bytes.len < codes_words * 4) return error.LengthMismatch;
+    var n_kt: usize = 0;
+    if (to_res_opt) |to_res| {
+        if ((tc.len % n_rt) != 0 or to_res.meta.numel() != tc.len + 1) return null;
+        n_kt = tc.len / n_rt;
+        // Uniform layout must be dense and in order for the AoS indexing below.
+        for (0..tc.len + 1) |t| {
+            if (std.mem.readInt(u32, to_res.bytes[t * 4 ..][0..4], .little) != t * nw) return null;
+        }
+    } else {
+        if (tc.len != n_rt) return null;
+        if ((codes_words % (n_rt * nw)) != 0) return null;
+        n_kt = codes_words / (n_rt * nw);
+    }
+    if (n_kt == 0 or codes_words != n_rt * n_kt * nw) return null;
+    // Mirror loadHi2BlobSliced: only true row or K shards take this path.
+    if (row_count > 0) {
+        if (row_count >= r_total) return null;
+    } else if (col_count == 0 or col_count >= n_kt * hi2_v6.TILE_W_V6) return null;
+    const row_scale = try readV5RowScale(allocator, rs_res, 0, r_total);
+    defer allocator.free(row_scale);
+    return try hi2_v6.buildHi2V6UniformSliceFromAos(allocator, codes_res.bytes, n_rt, n_kt, nw, tc[0], row_scale, row_start, row_count, col_start, col_count, rot_in, rot_out, outer_svh, col_seed, row_seed);
+}

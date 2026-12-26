@@ -202,6 +202,12 @@ pub const SafetensorsDir = struct {
         }
     }
 
+    /// Map every shard now, so later getTensor() calls are read-only and may run
+    /// concurrently from several threads.
+    pub fn openAllShards(self: *SafetensorsDir) !void {
+        for (0..self.shard_files.items.len) |i| _ = try self.openShard(i);
+    }
+
     pub fn openShard(self: *SafetensorsDir, shard_idx: usize) !*const st.SafetensorsFile {
         if (shard_idx >= self.shard_files.items.len) return error.InvalidShard;
         if (self.shard_files.items[shard_idx] == null) {

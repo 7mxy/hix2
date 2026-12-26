@@ -39,6 +39,9 @@ const DESC_SZ = @sizeOf(abi.Hix2Hi2V6Desc);
 pub const Config = struct {
     lead: u32 = 2,
     min_rows: u32 = 1024,
+    /// 1: one SDMA engine (bulk lane, as first measured). 2: split each layer's
+    /// copy across both engines (bulk + prefetch).
+    lanes: u32 = 1,
 };
 
 fn parseU32(key: [*:0]const u8, def: u32, lo: u32, hi: u32) u32 {
@@ -54,6 +57,7 @@ pub fn configFromEnv() ?Config {
     return .{
         .lead = parseU32("HIX2_DS41_PREFILL_RING_LEAD", 2, 2, 8),
         .min_rows = parseU32("HIX2_DS41_PREFILL_RING_MIN_ROWS", 1024, 1, 1 << 20),
+        .lanes = parseU32("HIX2_DS41_PREFILL_RING_LANES", 1, 1, 2),
     };
 }
 
@@ -147,6 +151,18 @@ pub fn buildSegs(
     return list.toOwnedSlice(allocator);
 }
 
+/// Index that splits `segs` into two halves of about equal bytes (lane a | lane b).
+pub fn splitHalf(segs: []const hal.SdmaCopySeg) usize {
+    var tot: u64 = 0;
+    for (segs) |sg| tot += sg.nbytes;
+    var acc: u64 = 0;
+    for (segs, 0..) |sg, i| {
+        if (acc * 2 >= tot) return i;
+        acc += sg.nbytes;
+    }
+    return segs.len;
+}
+
 pub const Descs = struct { w1: u64, w3: u64, w2: u64 };
 
 pub const Stats = struct {
@@ -172,6 +188,9 @@ pub const RankRing = struct {
     segs: [][]hal.SdmaCopySeg,
     seg_bytes: []u64,
     sdma_done: []hal.Signal,
+    /// Second-lane completion signals (lanes == 2) and the split index per position.
+    sdma_done_b: []hal.Signal,
+    seg_split: []usize,
     moe_done: []hal.Signal,
     sdma_issued: []bool,
     step_sig: hal.Signal,
@@ -235,6 +254,8 @@ pub const RankRing = struct {
         }
         const seg_bytes = try allocator.alloc(u64, n_pos);
         errdefer allocator.free(seg_bytes);
+        const seg_split = try allocator.alloc(usize, n_pos);
+        errdefer allocator.free(seg_split);
 
         // Tables: start from the pager's own table, then patch ring experts.
         const tmp = try allocator.alloc(u8, 3 * one_tbl);
@@ -260,6 +281,7 @@ pub const RankRing = struct {
             var tot: u64 = 0;
             for (segs[p]) |s| tot += s.nbytes;
             seg_bytes[p] = tot;
+            seg_split[p] = if (eff.lanes == 2) splitHalf(segs[p]) else segs[p].len;
         }
         try expert_pager.flushDescBar(dev, last_write);
 
@@ -279,6 +301,9 @@ pub const RankRing = struct {
                 return e;
             };
         }
+        const sdma_done_b = try allocator.alloc(hal.Signal, n_pos);
+        errdefer allocator.free(sdma_done_b);
+        for (sdma_done_b) |*sg| sg.* = try dev.allocSignal(pager.dev_idx);
         const step_sig = try dev.allocSignal(pager.dev_idx);
         const issued = try allocator.alloc(bool, n_pos);
         @memset(issued, false);
@@ -297,6 +322,8 @@ pub const RankRing = struct {
             .segs = segs,
             .seg_bytes = seg_bytes,
             .sdma_done = sdma_done,
+            .sdma_done_b = sdma_done_b,
+            .seg_split = seg_split,
             .moe_done = moe_done,
             .sdma_issued = issued,
             .step_sig = step_sig,
@@ -309,6 +336,9 @@ pub const RankRing = struct {
         self.allocator.free(self.segs);
         self.allocator.free(self.seg_bytes);
         for (self.sdma_done) |s| self.dev.freeSignal(self.dev_idx, s);
+        for (self.sdma_done_b) |s| self.dev.freeSignal(self.dev_idx, s);
+        self.allocator.free(self.sdma_done_b);
+        self.allocator.free(self.seg_split);
         for (self.moe_done) |s| self.dev.freeSignal(self.dev_idx, s);
         self.dev.freeSignal(self.dev_idx, self.step_sig);
         self.allocator.free(self.sdma_done);
@@ -327,14 +357,25 @@ pub const RankRing = struct {
         try self.dev.submitBarrier(q, &.{}, &self.step_sig);
         try self.dev.waitSignal(q, &self.step_sig, 120_000_000_000);
         for (self.sdma_issued, 0..) |*b, p| {
-            if (b.*) try self.dev.waitSignal(q, &self.sdma_done[p], 120_000_000_000);
+            if (b.*) {
+                try self.dev.waitSignal(q, &self.sdma_done[p], 120_000_000_000);
+                if (self.hasLaneB(p)) try self.dev.waitSignal(q, &self.sdma_done_b[p], 120_000_000_000);
+            }
             b.* = false;
         }
         self.active = false;
     }
 
+    fn hasLaneB(self: *const RankRing, p: usize) bool {
+        return self.seg_split[p] < self.segs[p].len;
+    }
+
     fn issueCopy(self: *RankRing, p: usize, wait: []const hal.Signal) !void {
-        try self.dev.submitSdmaCopyList(self.dev_idx, self.segs[p], wait, &self.sdma_done[p], .{ .lane = .bulk, .yield_on_gate = true });
+        const k = self.seg_split[p];
+        try self.dev.submitSdmaCopyList(self.dev_idx, self.segs[p][0..k], wait, &self.sdma_done[p], .{ .lane = .bulk, .yield_on_gate = true });
+        if (self.hasLaneB(p)) {
+            try self.dev.submitSdmaCopyList(self.dev_idx, self.segs[p][k..], wait, &self.sdma_done_b[p], .{ .lane = .prefetch, .yield_on_gate = true });
+        }
         self.sdma_issued[p] = true;
         self.stats.layers_staged += 1;
         self.stats.bytes_staged += self.seg_bytes[p];
@@ -345,6 +386,10 @@ pub const RankRing = struct {
         try self.drain(q);
         if (m_tokens < self.cfg.min_rows) return;
         if (!self.dev.sdmaSupported(self.dev_idx, .bulk)) return;
+        if (self.cfg.lanes == 2 and !self.dev.sdmaSupported(self.dev_idx, .prefetch)) {
+            for (self.seg_split, 0..) |*k, p| k.* = self.segs[p].len;
+            self.cfg.lanes = 1;
+        }
         self.active_positions = 0;
         for (self.layer_pos[0..@min(layer_count, self.layer_pos.len)]) |pos| {
             if (pos >= 0) self.active_positions += 1;
@@ -377,7 +422,11 @@ pub const RankRing = struct {
             try self.leavePos(q, self.next_leave);
         }
         if (!self.sdma_issued[p]) return null;
-        try self.dev.submitBarrierEx(q, &.{self.sdma_done[p]}, null, .{ .barrier = true, .acquire = .system, .release = .agent });
+        if (self.hasLaneB(p)) {
+            try self.dev.submitBarrierEx(q, &.{ self.sdma_done[p], self.sdma_done_b[p] }, null, .{ .barrier = true, .acquire = .system, .release = .agent });
+        } else {
+            try self.dev.submitBarrierEx(q, &.{self.sdma_done[p]}, null, .{ .barrier = true, .acquire = .system, .release = .agent });
+        }
         const base = self.desc_buf.va + @as(u64, @intCast(p)) * 3 * self.one_tbl;
         return .{ .w1 = base, .w3 = base + self.one_tbl, .w2 = base + 2 * self.one_tbl };
     }
@@ -554,8 +603,8 @@ const MockHal = struct {
     fn beginGraph(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
     fn endGraph(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
     fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
-    fn sdmaSupported(_: *anyopaque, _: u32, lane: hal.SdmaLane) bool {
-        return lane == .bulk;
+    fn sdmaSupported(_: *anyopaque, _: u32, _: hal.SdmaLane) bool {
+        return true;
     }
     fn submitSdmaCopyList(ctx: *anyopaque, _: u32, segs: []const hal.SdmaCopySeg, wait: []const hal.Signal, done: ?*hal.Signal, _: hal.SdmaCopyOpts) hal.Error!void {
         const self = me(ctx);
@@ -603,6 +652,14 @@ const MockHal = struct {
 };
 
 test "prefill_ring: ring copies the GTT bytes and the protocol never waits on an unsubmitted signal" {
+    try runProtocolTest(1, 512);
+}
+
+test "prefill_ring: two SDMA lanes with non-contiguous GTT experts" {
+    try runProtocolTest(2, 1024);
+}
+
+fn runProtocolTest(lanes: u32, gap: usize) !void {
     const alloc = testing.allocator;
     var mock = MockHal{ .allocator = alloc };
     defer mock.deinit();
@@ -612,7 +669,7 @@ test "prefill_ring: ring copies the GTT bytes and the protocol never waits on an
     const ne = 4;
     const one = descTableBytes(ne);
     // Fake GTT: 4 experts x 5 layers, 512 bytes each, distinct fill.
-    const gtt = try dev.allocMem(0, n_layers * ne * 512, .host_pinned);
+    const gtt = try dev.allocMem(0, n_layers * ne * gap, .host_pinned);
     var empty_u32 = [_]u32{};
     var empty_u64 = [_]u64{};
     const layers = try alloc.alloc(Pager.LayerState, n_layers);
@@ -621,8 +678,8 @@ test "prefill_ring: ring copies the GTT bytes and the protocol never waits on an
     var ex_all: [n_layers][ne]Pager.ExpertRec = undefined;
     for (0..n_layers) |li| {
         for (0..ne) |e| {
-            const va = gtt.va + (li * ne + e) * 512;
-            @memset(gtt.host_ptr.?[(li * ne + e) * 512 ..][0..512], @intCast(li * 16 + e + 1));
+            const va = gtt.va + (li * ne + e) * gap;
+            @memset(gtt.host_ptr.?[(li * ne + e) * gap ..][0..512], @intCast(li * 16 + e + 1));
             // e0 resident, e1..e3 cold; layer 2 fully resident (no ring position).
             const resident = (e == 0) or (li == 2);
             e2s_all[li][e] = if (resident) @intCast(e) else NONE;
@@ -650,10 +707,16 @@ test "prefill_ring: ring copies the GTT bytes and the protocol never waits on an
     pager.layers = layers;
     pager.dev_idx = 0;
 
-    var ring = (try RankRing.init(alloc, dev, &pager, .{ .lead = 2, .min_rows = 64 })).?;
+    var ring = (try RankRing.init(alloc, dev, &pager, .{ .lead = 2, .min_rows = 64, .lanes = lanes })).?;
     defer ring.deinit(null);
     try testing.expectEqual(@as(usize, 4), ring.n_pos);
     try testing.expectEqual(@as(i32, -1), ring.layer_pos[2]);
+    if (lanes == 2) {
+        try testing.expectEqual(@as(usize, 3), ring.segs[0].len);
+        try testing.expectEqual(@as(usize, 2), ring.seg_split[0]);
+    } else {
+        try testing.expectEqual(@as(usize, 1), ring.segs[0].len);
+    }
 
     const q = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
     // Short chunk: ring stays off.
@@ -693,4 +756,16 @@ test "prefill_ring: ring copies the GTT bytes and the protocol never waits on an
     try ring.leaveLayer(q, 0);
     try testing.expect((try ring.enterLayer(q, 1)) == null);
     try testing.expectEqual(@as(u64, 7), ring.stats.layers_staged);
+}
+
+test "prefill_ring: splitHalf balances bytes" {
+    const segs = [_]hal.SdmaCopySeg{
+        .{ .dst_va = 0, .src_va = 0, .nbytes = 100 },
+        .{ .dst_va = 0, .src_va = 0, .nbytes = 100 },
+        .{ .dst_va = 0, .src_va = 0, .nbytes = 100 },
+        .{ .dst_va = 0, .src_va = 0, .nbytes = 100 },
+    };
+    try testing.expectEqual(@as(usize, 2), splitHalf(&segs));
+    try testing.expectEqual(@as(usize, 1), splitHalf(segs[0..1]));
+    try testing.expectEqual(@as(usize, 0), splitHalf(segs[0..0]));
 }

@@ -1,44 +1,36 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_mma.h"
+#include "hix2_kir_reduce.h"
 
-static constexpr int kWave = 32;
 static constexpr uint32_t kHeadDim = 128u;
 static constexpr uint32_t kRank = HIX2_DSPARK_MARKOV_RANK;
 static constexpr float kAttnScale128 = 0.08838834764831845f;
-static constexpr float kLog2E = 1.4426950408889634f;
 static constexpr float kLn2 = 0.6931471805599453f;
-
-#define bf16_to_f32 hix2_bf16_bits2f
-#define f2h_sat_bits hix2_f2h_sat_bits
-#define pack_h2_sat hix2_pack_h2_sat_bits
-#define block288_sum hix2_block_sum_288_f32
-
-__device__ __forceinline__ uint4 load_u4_slc(G_CPTR(uint4) __restrict__ p) {
-    return hix2_load_uint4_slc(p, 1u);
-}
 
 __device__ __forceinline__ void load8_f16(G_CPTR(uint16_t) p, float (&f)[8]) {
     const uint4 v = *reinterpret_cast<G_CPTR(uint4)>(p);
-    hix2_unpack_h2_word(v.x, f[0], f[1]);
-    hix2_unpack_h2_word(v.y, f[2], f[3]);
-    hix2_unpack_h2_word(v.z, f[4], f[5]);
-    hix2_unpack_h2_word(v.w, f[6], f[7]);
+    hix2_kir::unpack_h2_word(v.x, f[0], f[1]);
+    hix2_kir::unpack_h2_word(v.y, f[2], f[3]);
+    hix2_kir::unpack_h2_word(v.z, f[4], f[5]);
+    hix2_kir::unpack_h2_word(v.w, f[6], f[7]);
 }
 
 __device__ __forceinline__ uint4 pack8_f16_sat(const float (&f)[8]) {
     return make_uint4(
-        pack_h2_sat(f[0], f[1]),
-        pack_h2_sat(f[2], f[3]),
-        pack_h2_sat(f[4], f[5]),
-        pack_h2_sat(f[6], f[7])
+        hix2_pack_h2_sat_bits(f[0], f[1]),
+        hix2_pack_h2_sat_bits(f[2], f[3]),
+        hix2_pack_h2_sat_bits(f[4], f[5]),
+        hix2_pack_h2_sat_bits(f[6], f[7])
     );
 }
 
 __device__ __forceinline__ float dot8_u4(const uint4& a, const uint4& b, float acc) {
-    acc = hix2_dot2_u32(a.x, b.x, acc);
-    acc = hix2_dot2_u32(a.y, b.y, acc);
-    acc = hix2_dot2_u32(a.z, b.z, acc);
-    acc = hix2_dot2_u32(a.w, b.w, acc);
+    acc = hix2_kir::kir_dot2_f16(a.x, b.x, acc);
+    acc = hix2_kir::kir_dot2_f16(a.y, b.y, acc);
+    acc = hix2_kir::kir_dot2_f16(a.z, b.z, acc);
+    acc = hix2_kir::kir_dot2_f16(a.w, b.w, acc);
     return acc;
 }
 
@@ -65,14 +57,14 @@ void hix2_dspark_mix_rms(Hix2DsparkMixRmsArgs args) {
     for (int t = 0; t < 4; ++t) {
         const uint4 v = *reinterpret_cast<G_CPTR(uint4)>(
             taps + (static_cast<uint64_t>(row) * 4u + static_cast<uint64_t>(t)) * H + tid * 8u);
-        x[t][0] = bf16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu));
-        x[t][1] = bf16_to_f32(static_cast<uint16_t>(v.x >> 16));
-        x[t][2] = bf16_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu));
-        x[t][3] = bf16_to_f32(static_cast<uint16_t>(v.y >> 16));
-        x[t][4] = bf16_to_f32(static_cast<uint16_t>(v.z & 0xFFFFu));
-        x[t][5] = bf16_to_f32(static_cast<uint16_t>(v.z >> 16));
-        x[t][6] = bf16_to_f32(static_cast<uint16_t>(v.w & 0xFFFFu));
-        x[t][7] = bf16_to_f32(static_cast<uint16_t>(v.w >> 16));
+        x[t][0] = hix2_bf16_bits2f(static_cast<uint16_t>(v.x & 0xFFFFu));
+        x[t][1] = hix2_bf16_bits2f(static_cast<uint16_t>(v.x >> 16));
+        x[t][2] = hix2_bf16_bits2f(static_cast<uint16_t>(v.y & 0xFFFFu));
+        x[t][3] = hix2_bf16_bits2f(static_cast<uint16_t>(v.y >> 16));
+        x[t][4] = hix2_bf16_bits2f(static_cast<uint16_t>(v.z & 0xFFFFu));
+        x[t][5] = hix2_bf16_bits2f(static_cast<uint16_t>(v.z >> 16));
+        x[t][6] = hix2_bf16_bits2f(static_cast<uint16_t>(v.w & 0xFFFFu));
+        x[t][7] = hix2_bf16_bits2f(static_cast<uint16_t>(v.w >> 16));
     }
 
     float mixed[3][8];
@@ -105,7 +97,7 @@ void hix2_dspark_mix_rms(Hix2DsparkMixRmsArgs args) {
                 mixed[l][j] = m;
                 ls += m * m;
             }
-            ss[l] = hix2_wave_sum_f32(ls);
+            ss[l] = hix2_kir::wave_sum_f32(ls);
         }
     }
 
@@ -158,7 +150,7 @@ void hix2_dspark_embed_block(Hix2DsparkEmbedBlockArgs args) {
         float ls = 0.0f;
         #pragma unroll
         for (int j = 0; j < 8; ++j) ls += e[j] * e[j];
-        const float tot = block288_sum(ls, red);
+        const float tot = hix2_kir::block_sum_f32<288>(ls, tid, red);
         const float inv = rsqrtf(tot / static_cast<float>(H) + args.eps);
         const float4 ew0 = *reinterpret_cast<G_CPTR(float4)>(enw + tid * 8u);
         const float4 ew1 = *reinterpret_cast<G_CPTR(float4)>(enw + tid * 8u + 4u);
@@ -177,7 +169,7 @@ void hix2_dspark_embed_block(Hix2DsparkEmbedBlockArgs args) {
     float ls = 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) ls += x[j] * x[j];
-    const float tot = block288_sum(ls, red);
+    const float tot = hix2_kir::block_sum_f32<288>(ls, tid, red);
     const float inv = rsqrtf(tot / static_cast<float>(H) + args.eps);
 
     float w[8], o[8];
@@ -213,7 +205,7 @@ void hix2_dspark_add_rmsnorm(Hix2DsparkAddRmsNormArgs args) {
     float ls = 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) ls += r[j] * r[j];
-    const float tot = block288_sum(ls, red);
+    const float tot = hix2_kir::block_sum_f32<288>(ls, tid, red);
     const float inv = rsqrtf(tot / static_cast<float>(H) + args.eps);
 
     float w[8], o[8];
@@ -233,13 +225,13 @@ void hix2_dspark_silu_mul(Hix2DsparkSiluMulArgs args) {
 
     float f[8];
     load8_f16(reinterpret_cast<G_CPTR(uint16_t)>(args.gu_va) + static_cast<uint64_t>(i) * 8u, f);
-    float o0 = (f[0] / (1.0f + expf(-f[0]))) * f[1];
-    float o1 = (f[2] / (1.0f + expf(-f[2]))) * f[3];
-    float o2 = (f[4] / (1.0f + expf(-f[4]))) * f[5];
-    float o3 = (f[6] / (1.0f + expf(-f[6]))) * f[7];
+    float o0 = hix2_kir::silu_f32(f[0]) * f[1];
+    float o1 = hix2_kir::silu_f32(f[2]) * f[3];
+    float o2 = hix2_kir::silu_f32(f[4]) * f[5];
+    float o3 = hix2_kir::silu_f32(f[6]) * f[7];
     uint2 v;
-    v.x = pack_h2_sat(o0, o1);
-    v.y = pack_h2_sat(o2, o3);
+    v.x = hix2_pack_h2_sat_bits(o0, o1);
+    v.y = hix2_pack_h2_sat_bits(o2, o3);
     *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(args.out_va) + static_cast<uint64_t>(i) * 4u) = v;
 }
 
@@ -272,7 +264,7 @@ void hix2_dspark_linear(Hix2DsparkLinearArgs args) {
     for (uint32_t c = 0u; c < args.k_cols; c += 256u) {
         const uint32_t col = c + lane * 8u;
         if (col + 8u <= args.k_cols) {
-            const uint4 wv = load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(w_row + col));
+            const uint4 wv = hix2_kir::load_uint4<true>(reinterpret_cast<G_CPTR(uint4)>(w_row + col));
             #pragma unroll
             for (uint32_t m = 0u; m < 8u; m += 2u) {
                 const bool ok0 = (m < m_cnt);
@@ -288,11 +280,11 @@ void hix2_dspark_linear(Hix2DsparkLinearArgs args) {
             }
         } else {
             for (uint32_t col_i = col; col_i < args.k_cols && col_i < c + 256u; col_i += 32u) {
-                const float wv = hix2_h_bits2f(w_row[col_i]);
+                const float wv = hix2_kir::f16_bits_to_f32(w_row[col_i]);
                 #pragma unroll
                 for (uint32_t m = 0u; m < 8u; ++m) {
                     if (m < m_cnt) {
-                        acc[m] += wv * hix2_h_bits2f(x_ptr[static_cast<uint64_t>(m) * args.ldx + col_i]);
+                        acc[m] += wv * hix2_kir::f16_bits_to_f32(x_ptr[static_cast<uint64_t>(m) * args.ldx + col_i]);
                     }
                 }
             }
@@ -302,13 +294,13 @@ void hix2_dspark_linear(Hix2DsparkLinearArgs args) {
     #pragma unroll
     for (uint32_t m = 0u; m < 8u; ++m) {
         if (m < m_cnt) {
-            const float sum = hix2_wave_sum_f32(acc[m]);
+            const float sum = hix2_kir::wave_sum_f32(acc[m]);
             if (lane == 0u) {
                 const uint64_t out_idx = static_cast<uint64_t>(m_base + m) * args.ldo + r;
                 if (args.out_f32 != 0u) {
                     reinterpret_cast<G_PTR(float)>(args.out_va)[out_idx] = sum;
                 } else {
-                    reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[out_idx] = f2h_sat_bits(sum);
+                    reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[out_idx] = hix2_f2h_sat_bits(sum);
                 }
             }
         }
@@ -378,12 +370,12 @@ void hix2_dspark_qkv_prep(Hix2DsparkQkvPrepArgs args) {
         float ss = 0.0f;
         #pragma unroll
         for (uint32_t u = 0u; u < 4u; ++u) {
-            xv[u] = hix2_h_bits2f(src[lane + 32u * u]);
+            xv[u] = hix2_kir::f16_bits_to_f32(src[lane + 32u * u]);
             ss += xv[u] * xv[u];
         }
-        const float inv = rsqrtf(hix2_wave_sum_f32(ss) / static_cast<float>(kHeadDim) + args.eps);
+        const float inv = rsqrtf(hix2_kir::wave_sum_f32(ss) / static_cast<float>(kHeadDim) + args.eps);
         #pragma unroll
-        for (uint32_t u = 0u; u < 4u; ++u) y[u] = xv[u] * inv * hix2_h_bits2f(wt[lane + 32u * u]);
+        for (uint32_t u = 0u; u < 4u; ++u) y[u] = xv[u] * inv * hix2_kir::f16_bits_to_f32(wt[lane + 32u * u]);
 
         const float o0 = y[0] * cs[0] - y[2] * sn[0];
         const float o2 = y[2] * cs[0] + y[0] * sn[0];
@@ -399,10 +391,10 @@ void hix2_dspark_qkv_prep(Hix2DsparkQkvPrepArgs args) {
             const uint64_t kv_off = (((static_cast<uint64_t>(blk) * kvh + h) * 2u + 0u) * blk_sz + off) * kHeadDim;
             dst = kv_cache + kv_off;
         }
-        dst[lane] = f2h_sat_bits(o0);
-        dst[lane + 32u] = f2h_sat_bits(o1);
-        dst[lane + 64u] = f2h_sat_bits(o2);
-        dst[lane + 96u] = f2h_sat_bits(o3);
+        dst[lane] = hix2_f2h_sat_bits(o0);
+        dst[lane + 32u] = hix2_f2h_sat_bits(o1);
+        dst[lane + 64u] = hix2_f2h_sat_bits(o2);
+        dst[lane + 96u] = hix2_f2h_sat_bits(o3);
     }
 }
 
@@ -496,25 +488,25 @@ void hix2_dspark_attn_split(Hix2DsparkAttnSplitArgs args) {
             for (uint32_t t = t_lo; t < t_hi; ++t) {
                 const uint2 ku = *reinterpret_cast<const uint2*>(&sK[t * 64u + lane * 2u]);
                 const uint2 vu = *reinterpret_cast<const uint2*>(&sV[t * 64u + lane * 2u]);
-                const float vf0 = hix2_h_bits2f(static_cast<uint16_t>(vu.x & 0xFFFFu));
-                const float vf1 = hix2_h_bits2f(static_cast<uint16_t>(vu.x >> 16));
-                const float vf2 = hix2_h_bits2f(static_cast<uint16_t>(vu.y & 0xFFFFu));
-                const float vf3 = hix2_h_bits2f(static_cast<uint16_t>(vu.y >> 16));
+                const float vf0 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(vu.x & 0xFFFFu));
+                const float vf1 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(vu.x >> 16));
+                const float vf2 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(vu.y & 0xFFFFu));
+                const float vf3 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(vu.y >> 16));
 
                 float d_part[8];
                 #pragma unroll
                 for (int r = 0; r < 8; r += 2) {
-                    float dp0 = hix2_dot2_u32(q_p0[r], ku.x, 0.0f);
-                    float dp1 = hix2_dot2_u32(q_p1[r + 1], ku.y, 0.0f);
-                    dp0 = hix2_dot2_u32(q_p1[r], ku.y, dp0);
-                    dp1 = hix2_dot2_u32(q_p0[r + 1], ku.x, dp1);
+                    float dp0 = hix2_kir::kir_dot2_f16(q_p0[r], ku.x, 0.0f);
+                    float dp1 = hix2_kir::kir_dot2_f16(q_p1[r + 1], ku.y, 0.0f);
+                    dp0 = hix2_kir::kir_dot2_f16(q_p1[r], ku.y, dp0);
+                    dp1 = hix2_kir::kir_dot2_f16(q_p0[r + 1], ku.x, dp1);
                     d_part[r] = dp0;
                     d_part[r + 1] = dp1;
                 }
                 hix2_wave_sum_n_f32<8>(d_part);
                 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
-                    const float score_l2 = d_part[r] * kAttnScale128 * kLog2E;
+                    const float score_l2 = d_part[r] * kAttnScale128 * hix2_kir::kLog2e;
                     const float new_m = fmaxf(m_max[r], score_l2);
                     const float alpha = (l_sum[r] > 0.0f) ? hw_exp2_f32(m_max[r] - new_m) : 0.0f;
                     const float pv = hw_exp2_f32(score_l2 - new_m);
@@ -539,10 +531,10 @@ void hix2_dspark_attn_split(Hix2DsparkAttnSplitArgs args) {
             const uint64_t row_id = static_cast<uint64_t>(req * 8u + static_cast<uint32_t>(r));
             const uint64_t slot = (row_id * args.num_heads + q_h) * args.max_splits + s_idx;
             if (lane == 0u) {
-                hix2_store_nt_f32(part_m + slot, (l_sum[r] > 0.0f) ? (m_max[r] * kLn2) : -1.0e30f);
-                hix2_store_nt_f32(part_l + slot, l_sum[r]);
+                hix2_kir::store_nt_f32(part_m + slot, (l_sum[r] > 0.0f) ? (m_max[r] * kLn2) : -1.0e30f);
+                hix2_kir::store_nt_f32(part_l + slot, l_sum[r]);
             }
-            hix2_store_nt_f4(part_o + slot * kHeadDim + lane * 4u, o0[r], o1[r], o2[r], o3[r]);
+            hix2_kir::store_nt_f4(part_o + slot * kHeadDim + lane * 4u, o0[r], o1[r], o2[r], o3[r]);
         }
     }
 }
@@ -579,7 +571,7 @@ void hix2_dspark_attn_combine(Hix2DsparkAttnCombineArgs args) {
         m_tot = new_m;
     }
     const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
-    out[head_slot * kHeadDim + d] = f2h_sat_bits(o_tot * inv_l);
+    out[head_slot * kHeadDim + d] = hix2_f2h_sat_bits(o_tot * inv_l);
 }
 
 // ---------------------------------------------------------------------------
@@ -604,7 +596,7 @@ void hix2_dspark_markov_step(Hix2DsparkMarkovStepArgs args) {
 
     const float st_old = (args.first != 0u) ? 0.0f : state[static_cast<uint64_t>(r) * kRank + k];
     xs[k] = st_old;
-    xs[kRank + k] = hix2_h_bits2f(w1[tok * kRank + k]);
+    xs[kRank + k] = hix2_kir::f16_bits_to_f32(w1[tok * kRank + k]);
     __syncthreads();
 
     constexpr uint32_t kGateW = 3u * kRank;
@@ -613,9 +605,9 @@ void hix2_dspark_markov_step(Hix2DsparkMarkovStepArgs args) {
     for (uint32_t c = 0u; c < 2u * kRank; ++c) {
         const float xv = xs[c];
         G_CPTR(uint16_t) wr = wt + static_cast<uint64_t>(c) * kGateW;
-        ag += hix2_h_bits2f(wr[k]) * xv;
-        ac += hix2_h_bits2f(wr[kRank + k]) * xv;
-        ao += hix2_h_bits2f(wr[2u * kRank + k]) * xv;
+        ag += hix2_kir::f16_bits_to_f32(wr[k]) * xv;
+        ac += hix2_kir::f16_bits_to_f32(wr[kRank + k]) * xv;
+        ao += hix2_kir::f16_bits_to_f32(wr[2u * kRank + k]) * xv;
     }
 
     G_CPTR(float) ch = ctx_h + (static_cast<uint64_t>(r) * args.nsteps + args.step) * kGateW;
@@ -624,9 +616,9 @@ void hix2_dspark_markov_step(Hix2DsparkMarkovStepArgs args) {
     ac += bias[kRank + k] + ch[kRank + k] + cf[kRank + k];
     ao += bias[2u * kRank + k] + ch[2u * kRank + k] + cf[2u * kRank + k];
 
-    const float gate = 1.0f / (1.0f + expf(-ag));
+    const float gate = hix2_kir::sigmoid_f32(ag);
     state[static_cast<uint64_t>(r) * kRank + k] = gate * st_old + (1.0f - gate) * tanhf(ac);
-    latent[static_cast<uint64_t>(r) * kRank + k] = f2h_sat_bits(tanhf(ao));
+    latent[static_cast<uint64_t>(r) * kRank + k] = hix2_f2h_sat_bits(tanhf(ao));
 }
 
 // ---------------------------------------------------------------------------
@@ -651,12 +643,12 @@ void hix2_dspark_head_logits(Hix2DsparkHeadLogitsArgs args) {
     if (v >= args.vocab_size) return;
 
     G_CPTR(uint16_t) fold_w = reinterpret_cast<G_CPTR(uint16_t)>(args.fold_w_va) + static_cast<uint64_t>(v) * kRank;
-    const uint4 fw = load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(fold_w + lane * 8u));
+    const uint4 fw = hix2_kir::load_uint4<true>(reinterpret_cast<G_CPTR(uint4)>(fold_w + lane * 8u));
     const uint4 lv = reinterpret_cast<const uint4*>(s_lat)[lane];
-    const float dot_val = hix2_wave_sum_f32(dot8_u4(fw, lv, 0.0f));
+    const float dot_val = hix2_kir::wave_sum_f32(dot8_u4(fw, lv, 0.0f));
 
     if (lane == 0u) {
-        const float b = hix2_h_bits2f(
+        const float b = hix2_kir::f16_bits_to_f32(
             reinterpret_cast<G_CPTR(uint16_t)>(args.base_va)[
                 (static_cast<uint64_t>(r) * args.nsteps + args.step) * args.ld_base + v]);
         const float fb = reinterpret_cast<G_CPTR(float)>(args.fold_b_va)[v];
@@ -664,7 +656,7 @@ void hix2_dspark_head_logits(Hix2DsparkHeadLogitsArgs args) {
         if (args.softcap > 0.0f) {
             x = tanhf(x / args.softcap) * args.softcap;
         }
-        reinterpret_cast<G_PTR(uint16_t)>(args.logits_va)[static_cast<uint64_t>(r) * args.ld_logits + v] = f2h_sat_bits(x);
+        reinterpret_cast<G_PTR(uint16_t)>(args.logits_va)[static_cast<uint64_t>(r) * args.ld_logits + v] = hix2_f2h_sat_bits(x);
     }
 }
 
@@ -684,16 +676,16 @@ void hix2_dspark_argmax(Hix2DsparkArgmaxArgs args) {
     float bv = -1.0e30f;
     uint32_t bi = 0xFFFFFFFFu;
     for (uint32_t i = tid; i < args.vocab_size; i += 256u) {
-        const float v = hix2_h_bits2f(row[i]);
+        const float v = hix2_kir::f16_bits_to_f32(row[i]);
         const float vv = isnan(v) ? -1.0e30f : v;
         if (vv > bv || (vv == bv && i < bi)) {
             bv = vv;
             bi = i;
         }
     }
-    hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+    hix2_kir::block_argmax<256>(bv, bi, tid, s_val, s_idx);
     if (tid == 0u) {
-        const uint32_t local_id = (s_idx[0] == 0xFFFFFFFFu) ? 0u : s_idx[0];
+        const uint32_t local_id = (bi == 0xFFFFFFFFu) ? 0u : bi;
         const uint32_t global_id = (args.vocab_ids_va != 0ull)
             ? reinterpret_cast<G_CPTR(uint32_t)>(args.vocab_ids_va)[local_id]
             : local_id;

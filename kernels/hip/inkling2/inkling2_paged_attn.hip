@@ -1,8 +1,9 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_inkling2_attn.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_reduce.h"
 
-static constexpr int kWave = 32;
 static constexpr int kKvPrepThreads = 128;
 
 extern "C" __global__ __launch_bounds__(kKvPrepThreads)
@@ -35,7 +36,7 @@ void hix2_kv_prep_paged_f16(
         return;
     }
     const uint32_t wave = d >> 5;
-    const uint32_t lane = d & (kWave - 1u);
+    const uint32_t lane = d & (hix2_kir::kWaveSize - 1u);
     const uint32_t channels = num_kv_heads * head_dim;
     const uint32_t ch = kv_h * head_dim + d;
     G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(reinterpret_cast<uint64_t>(block_table));
@@ -54,7 +55,7 @@ void hix2_kv_prep_paged_f16(
 
         for (uint32_t t = 0u; t < m_tokens; ++t) {
             const uint32_t pos = seq_pos + t;
-            const float x0 = hix2_h_bits2f(raw_ptr[static_cast<uint64_t>(t) * channels + ch]);
+            const float x0 = hix2_kir::f16_bits_to_f32(raw_ptr[static_cast<uint64_t>(t) * channels + ch]);
             const uint64_t d_off = (static_cast<uint64_t>(t) * num_kv_heads + kv_h) * 4u;
             hix2_inkling2_kv_prep_step(
                 x0, h1, h2, h3, pos, w_ptr, dyn_ptr, d_off, blk_tbl,
@@ -69,7 +70,7 @@ void hix2_kv_prep_paged_f16(
     }
 }
 
-extern "C" __global__ __launch_bounds__(kWave)
+extern "C" __global__ __launch_bounds__(hix2_kir::kWaveSize)
 void hix2_rel_attn_split_paged(
     const uint16_t* __restrict__ q_raw,
     const float* __restrict__ q_scale,

@@ -1,17 +1,12 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_mma.h"
+#include "hix2_kir_reduce.h"
 
-static constexpr int kWave = 32;
 static constexpr int kGlueThreads = 256;
-static constexpr int kGlueWaves = kGlueThreads / kWave;
+static constexpr int kGlueWaves = kGlueThreads / hix2_kir::kWaveSize;
 static constexpr int kMaxBlocks = 64;
-
-#define as_v2h hix2_as_v2h
-#define f2h_bits hix2_f2h_bits
-#define h_bits2f hix2_h_bits2f
-#define pack_h2_bits hix2_pack_h2_bits
-#define wave_sum hix2_wave_sum_f32
-#define block_sum_256 hix2_block_sum_256_f32
 
 extern "C" __global__ __launch_bounds__(kGlueThreads)
 void hix2_attn_res_f32(
@@ -86,12 +81,12 @@ void hix2_attn_res_f32(
             if (num_queries > 2u) d2 += x * query_g[2u * hidden_size + h];
             if (num_queries > 3u) d3 += x * query_g[3u * hidden_size + h];
         }
-        const float mean_sq = block_sum_256(sq, lds_red) / static_cast<float>(hidden_size);
+        const float mean_sq = hix2_kir::block_sum_f32<kGlueThreads>(sq, tid, lds_red) / static_cast<float>(hidden_size);
         const float inv_rms = rsqrtf(mean_sq + eps);
-        const float s0 = block_sum_256(d0, lds_red) * inv_rms * scaling;
-        const float s1 = (num_queries > 1u) ? (block_sum_256(d1, lds_red) * inv_rms * scaling) : 0.0f;
-        const float s2 = (num_queries > 2u) ? (block_sum_256(d2, lds_red) * inv_rms * scaling) : 0.0f;
-        const float s3 = (num_queries > 3u) ? (block_sum_256(d3, lds_red) * inv_rms * scaling) : 0.0f;
+        const float s0 = hix2_kir::block_sum_f32<kGlueThreads>(d0, tid, lds_red) * inv_rms * scaling;
+        const float s1 = (num_queries > 1u) ? (hix2_kir::block_sum_f32<kGlueThreads>(d1, tid, lds_red) * inv_rms * scaling) : 0.0f;
+        const float s2 = (num_queries > 2u) ? (hix2_kir::block_sum_f32<kGlueThreads>(d2, tid, lds_red) * inv_rms * scaling) : 0.0f;
+        const float s3 = (num_queries > 3u) ? (hix2_kir::block_sum_f32<kGlueThreads>(d3, tid, lds_red) * inv_rms * scaling) : 0.0f;
         if (tid == 0u) {
             lds_inv_rms[s] = inv_rms;
             lds_w[0u * kMaxBlocks + s] = s0;
@@ -139,7 +134,7 @@ void hix2_attn_res_f32(
             sq_out += acc * acc;
         }
         if (norm_w != nullptr && out_f16 != nullptr) {
-            const float inv_out = rsqrtf(block_sum_256(sq_out, lds_red) / static_cast<float>(hidden_size) + eps);
+            const float inv_out = rsqrtf(hix2_kir::block_sum_f32<kGlueThreads>(sq_out, tid, lds_red) / static_cast<float>(hidden_size) + eps);
             for (uint32_t h = tid; h < hidden_size; h += kGlueThreads) {
                 float acc = 0.0f;
                 for (uint32_t s = 0u; s < n_states; ++s) {
@@ -149,7 +144,7 @@ void hix2_attn_res_f32(
                     acc += lds_w[q * kMaxBlocks + s] * st_ptr[h];
                 }
                 const float y = nw_g[q * hidden_size + h] * (acc * inv_out);
-                out16_g[out_off + h] = f2h_bits(y);
+                out16_g[out_off + h] = hix2_kir::f32_to_f16_bits_rn(y);
             }
         }
     }
@@ -186,28 +181,28 @@ void hix2_msg_gate_down_f32(
         sq_h += vh * vh;
         sq_m += vm * vm;
     }
-    const float inv_h = rsqrtf(block_sum_256(sq_h, lds_red) / static_cast<float>(hidden_size) + eps);
-    const float inv_m = rsqrtf(block_sum_256(sq_m, lds_red) / static_cast<float>(hidden_size) + eps);
+    const float inv_h = rsqrtf(hix2_kir::block_sum_f32<kGlueThreads>(sq_h, tid, lds_red) / static_cast<float>(hidden_size) + eps);
+    const float inv_m = rsqrtf(hix2_kir::block_sum_f32<kGlueThreads>(sq_m, tid, lds_red) / static_cast<float>(hidden_size) + eps);
 
     const uint32_t half_h = hidden_size / 2u;
     for (uint32_t p = tid; p < half_h; p += kGlueThreads) {
         const uint32_t c0 = p * 2u;
-        lds_x[p] = pack_h2_bits(hidden_g[off + c0] * inv_h, hidden_g[off + c0 + 1u] * inv_h);
-        lds_x[half_h + p] = pack_h2_bits(msg_g[off + c0] * inv_m, msg_g[off + c0 + 1u] * inv_m);
+        lds_x[p] = hix2_kir::pack_h2_bits_rn(hidden_g[off + c0] * inv_h, hidden_g[off + c0 + 1u] * inv_h);
+        lds_x[half_h + p] = hix2_kir::pack_h2_bits_rn(msg_g[off + c0] * inv_m, msg_g[off + c0 + 1u] * inv_m);
     }
     __syncthreads();
 
-    const uint32_t lane = tid & (kWave - 1u);
+    const uint32_t lane = tid & (hix2_kir::kWaveSize - 1u);
     const uint32_t wave = tid >> 5;
     const uint32_t total_pairs = hidden_size; // (2 * hidden_size) / 2
     G_CPTR(uint32_t) w_u32 = reinterpret_cast<G_CPTR(uint32_t)>(reinterpret_cast<uint64_t>(w_down));
     for (uint32_t r = wave; r < gate_rank; r += kGlueWaves) {
         float acc = 0.0f;
         const uint64_t w_row = static_cast<uint64_t>(r) * total_pairs;
-        for (uint32_t p = lane; p < total_pairs; p += kWave) {
-            acc = __builtin_amdgcn_fdot2(as_v2h(lds_x[p]), as_v2h(w_u32[w_row + p]), acc, false);
+        for (uint32_t p = lane; p < total_pairs; p += hix2_kir::kWaveSize) {
+            acc = hix2_kir::kir_dot2_f16(lds_x[p], w_u32[w_row + p], acc);
         }
-        acc = wave_sum(acc);
+        acc = hix2_kir::wave_sum_f32(acc);
         if (lane == 0u) {
             g_low_g[static_cast<uint64_t>(t) * gate_rank + r] = acc;
         }
@@ -296,7 +291,7 @@ void hix2_sconv_f32(
 
     for (uint32_t t = 0u; t < m_tokens; ++t) {
         const uint64_t idx = static_cast<uint64_t>(t) * channels + c;
-        const float x0 = x_is_f16 ? h_bits2f(x_f16[idx]) : x_f32[idx];
+        const float x0 = x_is_f16 ? hix2_kir::f16_bits_to_f32(x_f16[idx]) : x_f32[idx];
         const uint32_t pos = seq_pos + t;
         const float tap0 = x0;
         const float tap1 = (pos >= 1u) ? h1 : 0.0f;

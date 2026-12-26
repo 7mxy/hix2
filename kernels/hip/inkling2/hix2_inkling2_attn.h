@@ -2,6 +2,34 @@
 
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_mma.h"
+#include "hix2_kir_reduce.h"
+
+__device__ __forceinline__ float hix2_inkling2_sconv4_eval(
+    float x0,
+    float h1,
+    float h2,
+    float h3,
+    uint32_t pos,
+    G_CPTR(float) w_ptr,
+    G_CPTR(float) dyn_ptr,
+    uint64_t d_off,
+    uint32_t channels,
+    uint32_t ch,
+    uint32_t is_dynamic) {
+    const float t1 = (pos >= 1u) ? h1 : 0.0f;
+    const float t2 = (pos >= 2u) ? h2 : 0.0f;
+    const float t3 = (pos >= 3u) ? h3 : 0.0f;
+    if (is_dynamic == 0u) {
+        return (x0 * w_ptr[ch * 4u + 3u] + t1 * w_ptr[ch * 4u + 2u] +
+                t2 * w_ptr[ch * 4u + 1u] + t3 * w_ptr[ch * 4u + 0u] + x0) * rsqrtf(5.0f);
+    }
+    return (x0 * (w_ptr[0u * channels + ch] + dyn_ptr[d_off + 0u]) +
+            t1 * (w_ptr[1u * channels + ch] + dyn_ptr[d_off + 1u]) +
+            t2 * (w_ptr[2u * channels + ch] + dyn_ptr[d_off + 2u]) +
+            t3 * (w_ptr[3u * channels + ch] + dyn_ptr[d_off + 3u]) + x0) * (1.0f / 3.0f);
+}
 
 __device__ __forceinline__ void hix2_inkling2_kv_prep_step(
     float x0,
@@ -30,26 +58,10 @@ __device__ __forceinline__ void hix2_inkling2_kv_prep_step(
     float rms_eps,
     G_PTR(uint8_t) kv_pool,
     float* lds_sq) {
-    const float t1 = (pos >= 1u) ? h1 : 0.0f;
-    const float t2 = (pos >= 2u) ? h2 : 0.0f;
-    const float t3 = (pos >= 3u) ? h3 : 0.0f;
+    const float val = hix2_inkling2_sconv4_eval(
+        x0, h1, h2, h3, pos, w_ptr, dyn_ptr, d_off, channels, ch, is_dynamic);
 
-    float val;
-    if (is_dynamic == 0u) {
-        val = (x0 * w_ptr[ch * 4u + 3u] + t1 * w_ptr[ch * 4u + 2u] +
-               t2 * w_ptr[ch * 4u + 1u] + t3 * w_ptr[ch * 4u + 0u] + x0) * rsqrtf(5.0f);
-    } else {
-        val = (x0 * (w_ptr[0u * channels + ch] + dyn_ptr[d_off + 0u]) +
-               t1 * (w_ptr[1u * channels + ch] + dyn_ptr[d_off + 1u]) +
-               t2 * (w_ptr[2u * channels + ch] + dyn_ptr[d_off + 2u]) +
-               t3 * (w_ptr[3u * channels + ch] + dyn_ptr[d_off + 3u]) + x0) * (1.0f / 3.0f);
-    }
-
-    const float wsum = hix2_wave_sum_f32(val * val);
-    __syncthreads();
-    if (lane == 0u) lds_sq[wave] = wsum;
-    __syncthreads();
-    const float tot_sq = lds_sq[0] + lds_sq[1] + lds_sq[2] + lds_sq[3];
+    const float tot_sq = hix2_kir::block_sum_f32<128>(val * val, d, lds_sq);
     const float mul = (side == 0u)
         ? fminf(1.0f, qk_clip / (sqrtf(tot_sq) + 1.0e-6f))
         : rsqrtf(tot_sq / static_cast<float>(head_dim) + rms_eps);
@@ -61,8 +73,8 @@ __device__ __forceinline__ void hix2_inkling2_kv_prep_step(
     const uint64_t head_slot = ((static_cast<uint64_t>(phys_blk) * block_size + slot) * num_kv_heads + kv_h) * 2u + side;
 
     if (kv_mode == HIX2_KV_MODE_FP16) {
-        const uint32_t h16 = hix2_f2h_bits(norm_val);
-        const uint32_t h16_hi = hix2_shfl_xor_u32<1>(h16);
+        const uint32_t h16 = hix2_kir::f32_to_f16_bits_rn(norm_val);
+        const uint32_t h16_hi = hix2_kir::shfl_xor_u32<1>(h16);
         if ((d & 1u) == 0u) {
             reinterpret_cast<G_PTR(uint32_t)>(kv_pool)[(head_slot * head_dim + d) >> 1] = h16 | (h16_hi << 16);
         }
@@ -127,10 +139,10 @@ __device__ __forceinline__ void hix2_inkling2_rel_attn_split_wave(
     float q_sq = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        qf[i] = hix2_h_bits2f(q_raw[q_off + i]) * q_scale[qs_off + i];
+        qf[i] = hix2_kir::f16_bits_to_f32(q_raw[q_off + i]) * q_scale[qs_off + i];
         q_sq += qf[i] * qf[i];
     }
-    const float q_clip_mul = fminf(1.0f, qk_clip / (sqrtf(hix2_wave_sum_f32(q_sq)) + 1.0e-6f));
+    const float q_clip_mul = fminf(1.0f, qk_clip / (sqrtf(hix2_kir::wave_sum_f32(q_sq)) + 1.0e-6f));
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         float y = hix2_round_f16_f(qf[i] * q_clip_mul);
@@ -140,13 +152,13 @@ __device__ __forceinline__ void hix2_inkling2_rel_attn_split_wave(
 
     const uint64_t r_off = (static_cast<uint64_t>(tok_idx) * num_heads + q_h) * d_rel;
     const uint64_t rs_off = static_cast<uint64_t>(q_h) * d_rel;
-    const float rv = (lane < d_rel) ? (hix2_h_bits2f(rel_raw[r_off + lane]) * rel_scale[rs_off + lane]) : 0.0f;
-    const float r_clip_mul = fminf(1.0f, rel_clip / (sqrtf(hix2_wave_sum_f32(rv * rv)) + 1.0e-6f));
+    const float rv = (lane < d_rel) ? (hix2_kir::f16_bits_to_f32(rel_raw[r_off + lane]) * rel_scale[rs_off + lane]) : 0.0f;
+    const float r_clip_mul = fminf(1.0f, rel_clip / (sqrtf(hix2_kir::wave_sum_f32(rv * rv)) + 1.0e-6f));
     float rv_norm = (lane < d_rel) ? hix2_round_f16_f(rv * r_clip_mul) : 0.0f;
     if (window == 0u && lane < d_rel) rv_norm = hix2_round_f16_f(rv_norm * tau);
-    const float rv_hi = hix2_shfl_xor_f32<1>(rv_norm);
+    const float rv_hi = hix2_kir::shfl_xor_f32<1>(rv_norm);
     if ((lane & 1u) == 0u && (lane >> 1) < 8u) {
-        rel_lds[lane >> 1] = hix2_pack_h2_bits(rv_norm, rv_hi);
+        rel_lds[lane >> 1] = hix2_kir::pack_h2_bits_rn(rv_norm, rv_hi);
     }
     __syncthreads();
 
@@ -158,8 +170,8 @@ __device__ __forceinline__ void hix2_inkling2_rel_attn_split_wave(
     float q_sc_g = 0.0f;
     float q_fsum_g = 0.0f;
     if (kv_mode == HIX2_KV_MODE_FP16) {
-        q_p0 = hix2_pack_h2_bits(qf[0], qf[1]);
-        q_p1 = hix2_pack_h2_bits(qf[2], qf[3]);
+        q_p0 = hix2_kir::pack_h2_bits_rn(qf[0], qf[1]);
+        q_p1 = hix2_kir::pack_h2_bits_rn(qf[2], qf[3]);
     } else {
         const float amax = __builtin_bit_cast(float, hix2_group8_absmax_and_sum(qf[0], qf[1], qf[2], qf[3], q_fsum_g));
         q_sc_g = amax * (1.0f / 127.0f);
@@ -196,22 +208,22 @@ __device__ __forceinline__ void hix2_inkling2_rel_attn_split_wave(
             const uint2 kp = k_u2[lane];
             vp_f16 = v_u2[lane];
             float d_part = 0.0f;
-            d_part = hix2_dot2_u32(q_p0, kp.x, d_part);
-            d_part = hix2_dot2_u32(q_p1, kp.y, d_part);
-            dot_qk = hix2_wave_sum_f32(d_part);
+            d_part = hix2_kir::kir_dot2_f16(q_p0, kp.x, d_part);
+            d_part = hix2_kir::kir_dot2_f16(q_p1, kp.y, d_part);
+            dot_qk = hix2_kir::wave_sum_f32(d_part);
         } else {
             G_CPTR(uint8_t) k_rec = kv_pool + k_head_slot * rec_bytes_i8;
             const int32_t k_i8x4 = reinterpret_cast<G_CPTR(int32_t)>(k_rec)[lane];
             const uint32_t k_meta = *reinterpret_cast<G_CPTR(uint32_t)>(k_rec + head_dim + g_idx * 4u);
             float k_sc, k_zp;
-            hix2_unpack_h2_word(k_meta, k_sc, k_zp);
-            int g_dot = sdot4_i8(q_i8x4, k_i8x4, 0);
+            hix2_kir::unpack_h2_word(k_meta, k_sc, k_zp);
+            int g_dot = hix2_kir::kir_dot4_i8(static_cast<uint32_t>(q_i8x4), static_cast<uint32_t>(k_i8x4), 0);
             g_dot = hix2_dpp_add_i32_step<1>(g_dot);
             g_dot = hix2_dpp_add_i32_step<2>(g_dot);
             g_dot = hix2_dpp_add_i32_step<4>(g_dot);
             const float g_prod = (q_sc_g * k_sc) * static_cast<float>(g_dot);
             const float g_val = (sub_lane == 0u) ? fmaf(k_zp, q_fsum_g, g_prod) : 0.0f;
-            dot_qk = hix2_wave_sum_f32(g_val);
+            dot_qk = hix2_kir::wave_sum_f32(g_val);
         }
 
         float score = dot_qk * attn_scale;
@@ -221,7 +233,7 @@ __device__ __forceinline__ void hix2_inkling2_rel_attn_split_wave(
             if (lane < (d_rel / 2u)) {
                 const uint32_t r_w = rel_lds[lane];
                 const uint32_t p_w = rel_proj_u32[static_cast<uint64_t>(dist) * (d_rel / 2u) + lane];
-                rb_part = hix2_dot2_u32(r_w, p_w, 0.0f);
+                rb_part = hix2_kir::kir_dot2_f16(r_w, p_w, 0.0f);
             }
             rb_part = hix2_dpp_add_step<1>(rb_part);
             rb_part = hix2_dpp_add_step<2>(rb_part);
@@ -230,23 +242,23 @@ __device__ __forceinline__ void hix2_inkling2_rel_attn_split_wave(
         }
 
         const float new_m = fmaxf(m_max, score);
-        const float alpha = (l_sum > 0.0f) ? hw_exp2_f32((m_max - new_m) * HIX2_LOG2E) : 0.0f;
-        const float pv = hw_exp2_f32((score - new_m) * HIX2_LOG2E);
+        const float alpha = (l_sum > 0.0f) ? hw_exp2_f32((m_max - new_m) * hix2_kir::kLog2e) : 0.0f;
+        const float pv = hw_exp2_f32((score - new_m) * hix2_kir::kLog2e);
         l_sum = l_sum * alpha + pv;
 
         if (kv_mode == HIX2_KV_MODE_FP16) {
             const uint32_t vp0 = vp_f16.x;
             const uint32_t vp1 = vp_f16.y;
-            o0 = fmaf(o0, alpha, pv * hix2_h_bits2f(static_cast<uint16_t>(vp0 & 0xFFFFu)));
-            o1 = fmaf(o1, alpha, pv * hix2_h_bits2f(static_cast<uint16_t>(vp0 >> 16)));
-            o2 = fmaf(o2, alpha, pv * hix2_h_bits2f(static_cast<uint16_t>(vp1 & 0xFFFFu)));
-            o3 = fmaf(o3, alpha, pv * hix2_h_bits2f(static_cast<uint16_t>(vp1 >> 16)));
+            o0 = fmaf(o0, alpha, pv * hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(vp0 & 0xFFFFu)));
+            o1 = fmaf(o1, alpha, pv * hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(vp0 >> 16)));
+            o2 = fmaf(o2, alpha, pv * hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(vp1 & 0xFFFFu)));
+            o3 = fmaf(o3, alpha, pv * hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(vp1 >> 16)));
         } else {
             G_CPTR(uint8_t) v_rec = kv_pool + (k_head_slot + 1u) * rec_bytes_i8;
             const uint32_t v_i8x4 = reinterpret_cast<G_CPTR(uint32_t)>(v_rec)[lane];
             const uint32_t v_meta = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + head_dim + g_idx * 4u);
             float v_sc, v_zp;
-            hix2_unpack_h2_word(v_meta, v_sc, v_zp);
+            hix2_kir::unpack_h2_word(v_meta, v_sc, v_zp);
             const float vv0 = static_cast<float>(static_cast<int8_t>(v_i8x4 & 0xFFu)) * v_sc + v_zp;
             const float vv1 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 8) & 0xFFu)) * v_sc + v_zp;
             const float vv2 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 16) & 0xFFu)) * v_sc + v_zp;
@@ -292,14 +304,14 @@ __device__ __forceinline__ void hix2_inkling2_rel_attn_reduce(
         if (l_s <= 0.0f) continue;
         const float m_s = split_m[ss];
         const float new_m = fmaxf(m_tot, m_s);
-        const float a_tot = hw_exp2_f32((m_tot - new_m) * HIX2_LOG2E);
-        const float a_s = hw_exp2_f32((m_s - new_m) * HIX2_LOG2E);
+        const float a_tot = hw_exp2_f32((m_tot - new_m) * hix2_kir::kLog2e);
+        const float a_s = hw_exp2_f32((m_s - new_m) * hix2_kir::kLog2e);
         l_tot = l_tot * a_tot + l_s * a_s;
         o_tot = o_tot * a_tot + split_o[ss * head_dim + d] * a_s;
         m_tot = new_m;
     }
 
     const uint64_t out_idx = head_slot * head_dim + d;
-    const float g = 1.0f / (1.0f + hw_exp2_f32(-hix2_h_bits2f(gate_raw[out_idx]) * HIX2_LOG2E));
-    out[out_idx] = hix2_f2h_bits((o_tot / l_tot) * g);
+    const float g = hix2_kir::sigmoid_f32(hix2_kir::f16_bits_to_f32(gate_raw[out_idx]));
+    out[out_idx] = hix2_kir::f32_to_f16_bits_rn((o_tot / l_tot) * g);
 }

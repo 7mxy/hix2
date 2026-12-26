@@ -1,14 +1,7 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
-
-static constexpr int kWave = 32;
-
-#define f2h_bits hix2_f2h_bits
-#define h_bits2f hix2_h_bits2f
-#define f2bf16_rtne_bits hix2_f2bf16_rtne_bits
-#define shfl_xor_f32 hix2_shfl_xor_f32
-#define wave_sum hix2_wave_sum_f32
-#define cta256_sum hix2_block_sum_256_f32
+#include "hix2_kir_math.h"
+#include "hix2_kir_reduce.h"
 
 // 1. Batched Embed + EmbedNorm -> FP32 hidden[m_tokens, H]
 extern "C" __global__ __launch_bounds__(256)
@@ -26,12 +19,12 @@ void hix2_embed_norm_prefill(Hix2PrefillEmbedArgs args) {
 
     float sq = 0.0f;
     for (uint32_t h = tid; h < H; h += 256u) {
-        const float x = h_bits2f(row[h]);
+        const float x = hix2_kir::f16_bits_to_f32(row[h]);
         sq += x * x;
     }
-    const float inv = rsqrtf(cta256_sum(sq, lds_w) / static_cast<float>(H) + args.rms_eps);
+    const float inv = rsqrtf(hix2_kir::block_sum_f32<256>(sq, tid, lds_w) / static_cast<float>(H) + args.rms_eps);
     for (uint32_t h = tid; h < H; h += 256u) {
-        out[h] = h_bits2f(row[h]) * inv * ew[h];
+        out[h] = hix2_kir::f16_bits_to_f32(row[h]) * inv * ew[h];
     }
 }
 
@@ -88,11 +81,11 @@ void hix2_msg_gate_prep_prefill(Hix2PrefillMsgPrepArgs args) {
         sq_h += x_s[h] * x_s[h];
         sq_m += m_s[h] * m_s[h];
     }
-    const float inv_h = rsqrtf(cta256_sum(sq_h, lds_w) / static_cast<float>(H) + args.rms_eps);
-    const float inv_m = rsqrtf(cta256_sum(sq_m, lds_w) / static_cast<float>(H) + args.rms_eps);
+    const float inv_h = rsqrtf(hix2_kir::block_sum_f32<256>(sq_h, tid, lds_w) / static_cast<float>(H) + args.rms_eps);
+    const float inv_m = rsqrtf(hix2_kir::block_sum_f32<256>(sq_m, tid, lds_w) / static_cast<float>(H) + args.rms_eps);
     for (uint32_t h = tid; h < H; h += 256u) {
-        cat[h] = f2h_bits(x_s[h] * inv_h);
-        cat[H + h] = f2h_bits(m_s[h] * inv_m);
+        cat[h] = hix2_kir::f32_to_f16_bits_rn(x_s[h] * inv_h);
+        cat[H + h] = hix2_kir::f32_to_f16_bits_rn(m_s[h] * inv_m);
     }
 }
 
@@ -141,14 +134,14 @@ void hix2_msg_gate_mix_norm_prefill(Hix2PrefillMsgMixArgs args) {
                 df = wf4.x * g4.x + wf4.y * g4.y + wf4.z * g4.z + wf4.w * g4.w;
                 dm = wg4.x * g4.x + wg4.y * g4.y + wg4.z * g4.z + wg4.w * g4.w;
             }
-            df += shfl_xor_f32<1>(df);
-            df += shfl_xor_f32<2>(df);
-            df += shfl_xor_f32<4>(df);
-            df += shfl_xor_f32<8>(df);
-            dm += shfl_xor_f32<1>(dm);
-            dm += shfl_xor_f32<2>(dm);
-            dm += shfl_xor_f32<4>(dm);
-            dm += shfl_xor_f32<8>(dm);
+            df += hix2_kir::shfl_xor_f32<1>(df);
+            df += hix2_kir::shfl_xor_f32<2>(df);
+            df += hix2_kir::shfl_xor_f32<4>(df);
+            df += hix2_kir::shfl_xor_f32<8>(df);
+            dm += hix2_kir::shfl_xor_f32<1>(dm);
+            dm += hix2_kir::shfl_xor_f32<2>(dm);
+            dm += hix2_kir::shfl_xor_f32<4>(dm);
+            dm += hix2_kir::shfl_xor_f32<8>(dm);
             if (sub_col == 0u && h < H) {
                 const float gv = (1.0f - tanhf(df)) * x_s[h] + tanhf(dm) * m_s[h];
                 s_gv[h] = gv;
@@ -160,13 +153,13 @@ void hix2_msg_gate_mix_norm_prefill(Hix2PrefillMsgMixArgs args) {
             G_CPTR(float) wfr = wf_s + static_cast<uint64_t>(h) * rank;
             G_CPTR(float) wgr = wg_s + static_cast<uint64_t>(h) * rank;
             float df = 0.0f, dm = 0.0f;
-            for (uint32_t r = lane; r < rank; r += kWave) {
+            for (uint32_t r = lane; r < rank; r += hix2_kir::kWaveSize) {
                 const float g = s_glow[r];
                 df += wfr[r] * g;
                 dm += wgr[r] * g;
             }
-            df = wave_sum(df);
-            dm = wave_sum(dm);
+            df = hix2_kir::wave_sum_f32(df);
+            dm = hix2_kir::wave_sum_f32(dm);
             if (lane == 0u) {
                 const float gv = (1.0f - tanhf(df)) * x_s[h] + tanhf(dm) * m_s[h];
                 s_gv[h] = gv;
@@ -174,7 +167,7 @@ void hix2_msg_gate_mix_norm_prefill(Hix2PrefillMsgMixArgs args) {
             }
         }
     }
-    const float inv_g = rsqrtf(cta256_sum(sq_sum, lds_w) / static_cast<float>(H) + args.rms_eps);
+    const float inv_g = rsqrtf(hix2_kir::block_sum_f32<256>(sq_sum, tid, lds_w) / static_cast<float>(H) + args.rms_eps);
     if ((H & 3u) == 0u && ((reinterpret_cast<uint64_t>(nw) & 15ull) == 0ull) && ((reinterpret_cast<uint64_t>(dst) & 7ull) == 0ull)) {
         const uint32_t h4_cnt = H >> 2;
         G_CPTR(float4) nw4 = reinterpret_cast<G_CPTR(float4)>(nw);
@@ -182,13 +175,13 @@ void hix2_msg_gate_mix_norm_prefill(Hix2PrefillMsgMixArgs args) {
         for (uint32_t h4 = tid; h4 < h4_cnt; h4 += 256u) {
             const float4 w = nw4[h4];
             const uint32_t h = h4 * 4u;
-            const uint32_t p01 = hix2_pack_h2_bits(s_gv[h + 0u] * inv_g * w.x, s_gv[h + 1u] * inv_g * w.y);
-            const uint32_t p23 = hix2_pack_h2_bits(s_gv[h + 2u] * inv_g * w.z, s_gv[h + 3u] * inv_g * w.w);
+            const uint32_t p01 = hix2_kir::pack_h2_bits_rn(s_gv[h + 0u] * inv_g * w.x, s_gv[h + 1u] * inv_g * w.y);
+            const uint32_t p23 = hix2_kir::pack_h2_bits_rn(s_gv[h + 2u] * inv_g * w.z, s_gv[h + 3u] * inv_g * w.w);
             dst2[h4] = make_uint2(p01, p23);
         }
     } else {
         for (uint32_t h = tid; h < H; h += 256u) {
-            dst[h] = f2h_bits(s_gv[h] * inv_g * nw[h]);
+            dst[h] = hix2_kir::f32_to_f16_bits_rn(s_gv[h] * inv_g * nw[h]);
         }
     }
 }
@@ -335,12 +328,12 @@ void hix2_msg_gate_norm_f16_prefill(Hix2PrefillMsgNormArgs args) {
             const float4 v = src4[h4];
             sq_sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
-        const float inv_g = rsqrtf(cta256_sum(sq_sum, lds_w) / static_cast<float>(H) + args.rms_eps);
+        const float inv_g = rsqrtf(hix2_kir::block_sum_f32<256>(sq_sum, tid, lds_w) / static_cast<float>(H) + args.rms_eps);
         for (uint32_t h4 = tid; h4 < h4_cnt; h4 += 256u) {
             const float4 v = src4[h4];
             const float4 w = nw4[h4];
-            const uint32_t p01 = hix2_pack_h2_bits(v.x * inv_g * w.x, v.y * inv_g * w.y);
-            const uint32_t p23 = hix2_pack_h2_bits(v.z * inv_g * w.z, v.w * inv_g * w.w);
+            const uint32_t p01 = hix2_kir::pack_h2_bits_rn(v.x * inv_g * w.x, v.y * inv_g * w.y);
+            const uint32_t p23 = hix2_kir::pack_h2_bits_rn(v.z * inv_g * w.z, v.w * inv_g * w.w);
             dst2[h4] = make_uint2(p01, p23);
         }
     } else {
@@ -348,9 +341,9 @@ void hix2_msg_gate_norm_f16_prefill(Hix2PrefillMsgNormArgs args) {
             const float v = src[h];
             sq_sum += v * v;
         }
-        const float inv_g = rsqrtf(cta256_sum(sq_sum, lds_w) / static_cast<float>(H) + args.rms_eps);
+        const float inv_g = rsqrtf(hix2_kir::block_sum_f32<256>(sq_sum, tid, lds_w) / static_cast<float>(H) + args.rms_eps);
         for (uint32_t h = tid; h < H; h += 256u) {
-            dst[h] = f2h_bits(src[h] * inv_g * nw[h]);
+            dst[h] = hix2_kir::f32_to_f16_bits_rn(src[h] * inv_g * nw[h]);
         }
     }
 }
@@ -361,7 +354,7 @@ __device__ __forceinline__ float load_sconv_src(G_CPTR(SrcT) p, uint64_t idx);
 
 template <>
 __device__ __forceinline__ float load_sconv_src<uint16_t>(G_CPTR(uint16_t) p, uint64_t idx) {
-    return h_bits2f(p[idx]);
+    return hix2_kir::f16_bits_to_f32(p[idx]);
 }
 
 template <>
@@ -476,7 +469,7 @@ void hix2_moe_accum_prefill(Hix2PrefillMoeAccumArgs args) {
         const uint64_t p_base = static_cast<uint64_t>(tok) * args.top_k;
         float s = 0.0f;
         for (uint32_t k = 0u; k < args.top_k; ++k) {
-            s += wts[p_base + k] * h_bits2f(eo[(p_base + k) * H + c]);
+            s += wts[p_base + k] * hix2_kir::f16_bits_to_f32(eo[(p_base + k) * H + c]);
         }
         return s;
     };
@@ -509,7 +502,7 @@ void hix2_moe_state_commit(uint64_t expert_outs_va, uint64_t router_wts_va, uint
         const uint64_t p_base = static_cast<uint64_t>(tok) * top_k;
         float s = 0.0f;
         for (uint32_t k = 0u; k < top_k; ++k) {
-            s += wts[p_base + k] * h_bits2f(eo[(p_base + k) * hidden_size + c]);
+            s += wts[p_base + k] * hix2_kir::f16_bits_to_f32(eo[(p_base + k) * hidden_size + c]);
         }
         return s;
     };
@@ -529,7 +522,7 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_capture_tap_bf16(uint64_t src_f32_va, uint64_t dst_bf16_va, uint32_t hidden_size) {
     const uint32_t h = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (h < hidden_size) {
-        reinterpret_cast<G_PTR(uint16_t)>(dst_bf16_va)[h] = f2bf16_rtne_bits(reinterpret_cast<G_CPTR(float)>(src_f32_va)[h]);
+        reinterpret_cast<G_PTR(uint16_t)>(dst_bf16_va)[h] = hix2_f2bf16_rtne_bits(reinterpret_cast<G_CPTR(float)>(src_f32_va)[h]);
     }
 }
 
@@ -550,13 +543,13 @@ void hix2_final_norm_tap_prefill(Hix2PrefillFinalNormArgs args) {
         const float v = src[h];
         sq += v * v;
     }
-    const float inv = rsqrtf(cta256_sum(sq, lds_w) / static_cast<float>(H) + args.rms_eps);
+    const float inv = rsqrtf(hix2_kir::block_sum_f32<256>(sq, tid, lds_w) / static_cast<float>(H) + args.rms_eps);
     for (uint32_t h = tid; h < H; h += 256u) {
         const float y = src[h] * inv * nw[h];
         if (m == 0u && args.write_tap != 0u && tap != nullptr) {
-            tap[h] = f2bf16_rtne_bits(y);
+            tap[h] = hix2_f2bf16_rtne_bits(y);
         }
-        dst16[h] = f2h_bits(y);
+        dst16[h] = hix2_kir::f32_to_f16_bits_rn(y);
     }
 }
 

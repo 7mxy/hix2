@@ -2366,6 +2366,8 @@ fn shouldDeferWaveW2Unrot(rot_out: u32) bool {
 }
 
 fn shouldDeferWaveW2UnrotHandle(w2: types.V5WeightHandle) bool {
+    // HI2BLOB7 executes per-expert unrotation immediately inside `submitRoutedMoeHi2V7`.
+    if (w2.isV7()) return false;
     // When FITQ out_signs live inside evictable VRAM slots, W2 unrotation must run per wave.
     // Once W2 out_signs are resident in permanent VRAM, deferral & moe_unrot_reduce are safe.
     if (w2.isFitq() and !w2.fitq_out_signs_resident) return false;
@@ -2430,7 +2432,7 @@ fn canDeferW2Unrot(
     top_k: u32,
 ) bool {
     return w > 1 and !need_sub_batches and rk.w.sh.moe_ep and
-        !lw.moe.w2.isFitq() and !lw.moe.w2.isGgml() and
+        !lw.moe.w2.isFitq() and !lw.moe.w2.isGgml() and !lw.moe.w2.isV7() and
         lw.moe.w2.desc0.rot_out == 128 and
         (H & 127) == 0 and top_k <= 16;
 }
@@ -2472,6 +2474,41 @@ fn mcExpertCountOrFallback(rk: Qwen4RankView) u32 {
     return if (rk.w.sh.moe_ep) rk.w.sh.n_routed_experts_local else rk.w.mc.n_routed_experts;
 }
 
+fn findLayerIndex(rk: Qwen4RankView, lw: *const types.LayerWeights) ?usize {
+    if (rk.w.layers.len == 0) return null;
+    const base = @intFromPtr(rk.w.layers.ptr);
+    const addr = @intFromPtr(lw);
+    const stride = @sizeOf(types.LayerWeights);
+    if (addr < base) return null;
+    const diff = addr - base;
+    if ((diff % stride) != 0) return null;
+    const idx = diff / stride;
+    return if (idx < rk.w.layers.len) idx else null;
+}
+
+fn resolveHi2V7ExpertMats(
+    rk: Qwen4RankView,
+    lw: *const types.LayerWeights,
+    eid: u32,
+) !struct { e13: hi2_v7_loader.Hi2V7Mat, e2: hi2_v7_loader.Hi2V7Mat } {
+    if (lw.moe.v7_w13) |e13_list| {
+        const e2_list = lw.moe.v7_w2 orelse return error.MissingHi2V7Mat;
+        if (eid >= e13_list.len or eid >= e2_list.len) return error.InvalidExpertId;
+        return .{ .e13 = e13_list[eid], .e2 = e2_list[eid] };
+    }
+    const ep: *const expert_pager.MoeExpertPager = if (rk.w.expert_pager) |*p| p else return error.MissingHi2V7Mat;
+    const layer_idx = findLayerIndex(rk, lw) orelse return error.InvalidLayerIndex;
+    if (eid >= ep.core.num_experts) return error.InvalidExpertId;
+    const slot_va = ep.getExpertActiveSlotVa(layer_idx, eid) orelse return error.ExpertNotResident;
+    const meta = ep.getExpertMeta(layer_idx, eid);
+    const d13_va = lw.moe.w13.descs.va + @as(u64, eid) * @sizeOf(abi.Hix2Hi2V7Desc);
+    const d2_va = lw.moe.w2.descs.va + @as(u64, eid) * @sizeOf(abi.Hix2Hi2V7Desc);
+    return .{
+        .e13 = meta.makeHi2V7MatW13(slot_va, d13_va),
+        .e2 = meta.makeHi2V7MatW2(slot_va, d2_va),
+    };
+}
+
 fn submitRoutedMoeHi2V7(
     self: anytype,
     rk: Qwen4RankView,
@@ -2485,8 +2522,9 @@ fn submitRoutedMoeHi2V7(
     inter: u32,
 ) !void {
     const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
-    const e13_list = lw.moe.v7_w13 orelse return error.MissingHi2V7Mat;
-    const e2_list = lw.moe.v7_w2 orelse return error.MissingHi2V7Mat;
+    if (lw.moe.v7_w13 == null and (rk.w.expert_pager == null or !lw.moe.w13.isV7() or !lw.moe.w2.isV7())) {
+        return error.MissingHi2V7Mat;
+    }
     if (pairs == 0) return;
 
     // Drain queued router write before reading active expert IDs back to host.
@@ -2515,11 +2553,12 @@ fn submitRoutedMoeHi2V7(
     };
 
     for (0..pairs) |p| {
+        const raw_eid: u32 = rids_host[p];
+        if (raw_eid == abi.HIX2_MOE_SKIP_EID) continue;
         const t: u32 = @intCast(p / top_k);
-        const eid: usize = @intCast(rids_host[p]);
-        if (eid >= e13_list.len or eid >= e2_list.len) return error.InvalidExpertId;
-        const e13 = e13_list[eid];
-        const e2 = e2_list[eid];
+        const mats = try resolveHi2V7ExpertMats(rk, lw, raw_eid);
+        const e13 = mats.e13;
+        const e2 = mats.e2;
         const x_raw_va = blk_in_va + @as(u64, t) * @as(u64, H) * 2;
         const out_p_va = r_out_va + @as(u64, p) * @as(u64, H) * 2;
 
@@ -2616,7 +2655,12 @@ pub fn submitRoutedMoeWave(
     const top_k: u32 = mc.activeMoeTopk();
     const n_exp: u32 = mc.n_routed_experts;
     const inter: u32 = lw.moe.inter_local;
-    if (lw.moe.v7_w13 != null and lw.moe.v7_w2 != null) {
+    if ((lw.moe.v7_w13 != null and lw.moe.v7_w2 != null) or (lw.moe.w13.isV7() and lw.moe.w2.isV7())) {
+        if (sh_state) |ss| {
+            while (ss.* != .done) {
+                try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_pipe);
+            }
+        }
         try submitRoutedMoeHi2V7(self, rk, lw, blk_in_va, rids_va, r_out_va, pairs, top_k, H, inter);
         return;
     }
@@ -6727,7 +6771,8 @@ fn trySubmitHybridCpuTailLayer(
 
     if (m_tot == 0 or m_tot > ct.config.max_m or pairs == 0 or pairs > 128 or pairs > ct.max_pairs) return false;
     if (self.w.layers[l].moe.w13.isGgml() or self.w.layers[l].moe.w2.isGgml() or
-        self.w.layers[l].moe.w13.isFitq() or self.w.layers[l].moe.w2.isFitq()) return false;
+        self.w.layers[l].moe.w13.isFitq() or self.w.layers[l].moe.w2.isFitq() or
+        self.w.layers[l].moe.w13.isV7() or self.w.layers[l].moe.w2.isV7()) return false;
 
     const is_ep = self.w.sh.moe_ep;
     const ep_w: u32 = if (is_ep) self.w.sh.moe_ep_world else 1;
@@ -7389,7 +7434,7 @@ fn submitLayerMoePreRouter(
                 try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
                 if (sh_matches_w13) {
                     state.early_fwht_w13[r] = true;
-                } else if (!lw.moe.w13.needs_pair_quant) {
+                } else if (shouldRunPreRouterW13Quant(lw.moe.w13)) {
                     if (lw.moe.w13.isFitq()) {
                         try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
                     } else if (lw.moe.w13.isGgml()) {
@@ -7435,7 +7480,7 @@ fn submitLayerMoePreRouter(
             try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
             if (sh_matches_w13) {
                 state.early_fwht_w13[r] = true;
-            } else if (!lw.moe.w13.needs_pair_quant) {
+            } else if (shouldRunPreRouterW13Quant(lw.moe.w13)) {
                 if (lw.moe.w13.isFitq()) {
                     try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
                 } else if (lw.moe.w13.isGgml()) {
@@ -7496,7 +7541,7 @@ fn submitLayerMoePreRouter(
             try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
             if (sh_matches_w13) {
                 state.early_fwht_w13[r] = true;
-            } else if (!lw.moe.w13.needs_pair_quant) {
+            } else if (shouldRunPreRouterW13Quant(lw.moe.w13)) {
                 if (lw.moe.w13.isFitq()) {
                     try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
                 } else if (lw.moe.w13.isGgml()) {
@@ -7509,6 +7554,10 @@ fn submitLayerMoePreRouter(
         }
     }
     return state;
+}
+
+fn shouldRunPreRouterW13Quant(w13: types.V5WeightHandle) bool {
+    return !w13.needs_pair_quant and !w13.isV7();
 }
 
 fn shouldUseMoeLookahead(self: anytype, l: usize, m_tot: u32) bool {
@@ -7579,7 +7628,7 @@ fn preparePagedLayerExperts(
     const try_hybrid = (!self.cfg.enforce_zero_eager_decode) and (self.cpu_tail == null) and (w == 1) and (m_tot == 1) and (top_k <= 16) and
         (self.moe_cpu_pool != null) and (self.moe_cpu_vt != null) and
         (self.moe_cold_ws != null) and (self.moe_hybrid_host_buf != null) and
-        (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml()) and (!self.rankAt(0).w.layers[l].moe.w13.isFitq());
+        (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isV7()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml()) and (!self.rankAt(0).w.layers[l].moe.w13.isFitq());
 
     if (try_hybrid) {
         const rk = self.rankAt(0);
@@ -9537,9 +9586,9 @@ fn forwardBatchImpl(
         }
     }
 
-    const can_use_graph = (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    const can_use_graph = (!self.w.has_hi2v7) and (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
-    const graph_eligible = (self.spotlight == null) and isForwardGraphRequired(self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    const graph_eligible = (!self.w.has_hi2v7) and (self.spotlight == null) and isForwardGraphRequired(self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
         .strict_zero_eager
     else
@@ -10731,6 +10780,41 @@ test "shouldDeferWaveW2Unrot defers unrotation whenever W2 rot_out > 1 except FI
 
     h_fitq2.fitq_out_signs_resident = true;
     try std.testing.expect(shouldDeferWaveW2UnrotHandle(h_fitq2));
+
+    var h_v7 = std.mem.zeroes(types.V5WeightHandle);
+    h_v7.version = .v7;
+    h_v7.desc0.rot_out = 128;
+    h_v7.v7_desc0.rot_out = 128;
+    try std.testing.expect(!shouldDeferWaveW2UnrotHandle(h_v7));
+
+    var mock_w: weights.Qwen4Weights = undefined;
+    mock_w.sh = std.mem.zeroes(types.Qwen4ShardingPlan);
+    mock_w.sh.moe_ep = true;
+    var mock_lw: types.LayerWeights = undefined;
+    mock_lw.moe.w2 = h_v7;
+    var mock_rk: Qwen4RankView = undefined;
+    mock_rk.w = &mock_w;
+    try std.testing.expect(!canDeferW2Unrot(2, false, mock_rk, &mock_lw, 2048, 8));
+}
+
+test "shouldRunPreRouterW13Quant skips V7 for both resident and paged handles" {
+    var h_v5 = std.mem.zeroes(types.V5WeightHandle);
+    h_v5.version = .v5;
+    h_v5.needs_pair_quant = false;
+    try std.testing.expect(shouldRunPreRouterW13Quant(h_v5));
+
+    h_v5.needs_pair_quant = true;
+    try std.testing.expect(!shouldRunPreRouterW13Quant(h_v5));
+
+    var h_v7_paged = std.mem.zeroes(types.V5WeightHandle);
+    h_v7_paged.version = .v7;
+    h_v7_paged.needs_pair_quant = false;
+    h_v7_paged.v7_mat0 = null;
+    try std.testing.expect(!shouldRunPreRouterW13Quant(h_v7_paged));
+
+    var h_v7_res = h_v7_paged;
+    h_v7_res.v7_mat0 = std.mem.zeroes(hi2_v7_loader.Hi2V7Mat);
+    try std.testing.expect(!shouldRunPreRouterW13Quant(h_v7_res));
 }
 
 test "fitqUseSlc keeps RDNA1 use_slc=0 and enables L3/MALL streaming on RDNA2/RDNA3" {

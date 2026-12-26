@@ -6,6 +6,8 @@ const hal = @import("../hal/hal.zig");
 const sdma = @import("../hal/sdma.zig");
 const hi2_v5 = @import("../loader/hi2_v5.zig");
 const hi2_v6 = @import("../loader/hi2_v6.zig");
+const hi2_v7 = @import("../quant/hi2_v7.zig");
+const hi2_v7_loader = @import("../quant/hi2_v7_loader.zig");
 const ggml_quant = @import("../loader/ggml_quant.zig");
 const vpage = @import("vpage.zig");
 const ssd_expert_store = @import("ssd_expert_store.zig");
@@ -179,6 +181,244 @@ pub fn computeFitqLayerPageBytes(experts: []const FitqExpertLayout) !usize {
     return max_slab;
 }
 
+pub const Hi2V7SliceLayout = struct {
+    rows: u32,
+    cols: u32,
+    n_words: u32,
+    flags: u32,
+    blk_k: u32 = 0,
+    rot_in: u16 = 128,
+    rot_out: u16 = 1,
+    k_out: u16 = 0,
+    uniform_cid: u8,
+    tile_order: u8 = 0,
+    col_seed: u32 = hi2_v7.SEED_COL,
+    row_seed: u32 = hi2_v7.SEED_ROW_V6,
+    w4nl_lut_words: [4]u32 = hi2_v7.packLut16Words(hi2_v7.DEFAULT_W4NL_LUT),
+    codes_len: usize,
+    row_scale_len: usize,
+    qad_scale_mult_len: usize = 0,
+    exp_u4_len: usize = 0,
+    out_idx_len: usize = 0,
+    out_w_len: usize = 0,
+    out_scale_len: usize = 0,
+    draft_scale_len: usize = 0,
+    draft_zp_len: usize = 0,
+    inv_col_scale_len: usize = 0,
+    fixed_row_scale_va: u64 = 0,
+    fixed_qad_scale_mult_va: u64 = 0,
+    fixed_post_unrot_scale_va: u64 = 0,
+    fixed_exp_u4_va: u64 = 0,
+    fixed_out_idx_va: u64 = 0,
+    fixed_out_w_va: u64 = 0,
+    fixed_out_scale_va: u64 = 0,
+    fixed_draft_scale_va: u64 = 0,
+    fixed_draft_zp_va: u64 = 0,
+    fixed_inv_col_scale_va: u64 = 0,
+};
+
+pub const Hi2V7ExpertLayout = struct {
+    w13: Hi2V7SliceLayout,
+    w2: Hi2V7SliceLayout,
+};
+
+pub const Hi2V7SliceDst = struct {
+    codes: []u8,
+    row_scale: []u8,
+    qad_scale_mult: []u8 = &.{},
+    post_unrot_scale: []u8 = &.{},
+    exp_u4: []u8 = &.{},
+    out_idx: []u8 = &.{},
+    out_w: []u8 = &.{},
+    out_scale: []u8 = &.{},
+    draft_scale: []u8 = &.{},
+    draft_zp: []u8 = &.{},
+    inv_col_scale: []u8 = &.{},
+};
+
+pub const Hi2V7CopySliceFn = *const fn (
+    ctx: *const anyopaque,
+    eid: usize,
+    is_w13: bool,
+    dst: Hi2V7SliceDst,
+) anyerror!void;
+
+pub const Hi2V7LayerSource = struct {
+    experts: []const Hi2V7ExpertLayout,
+    copy_ctx: *const anyopaque,
+    copy_fn: Hi2V7CopySliceFn,
+};
+
+pub const Hi2V7SliceSpec = struct {
+    blob: []const u8,
+    qad_scale_mult: ?[]const f32 = null,
+    draft_scale: ?[]const u16 = null,
+    draft_zp: ?[]const u16 = null,
+    inv_col_scale: ?[]const u16 = null,
+    fixed_row_scale_va: u64 = 0,
+    fixed_qad_scale_mult_va: u64 = 0,
+    fixed_post_unrot_scale_va: u64 = 0,
+    fixed_exp_u4_va: u64 = 0,
+    fixed_out_idx_va: u64 = 0,
+    fixed_out_w_va: u64 = 0,
+    fixed_out_scale_va: u64 = 0,
+    fixed_draft_scale_va: u64 = 0,
+    fixed_draft_zp_va: u64 = 0,
+    fixed_inv_col_scale_va: u64 = 0,
+};
+
+pub const Hi2V7ExpertSpec = struct {
+    w13: Hi2V7SliceSpec,
+    w2: Hi2V7SliceSpec,
+};
+
+pub const Hi2V7SliceRel = struct {
+    n_words: u32,
+    blk_k: u32,
+    k_out: u16,
+    uniform_cid: u8,
+    tile_order: u8,
+    col_seed: u32,
+    row_seed: u32,
+    w4nl_lut_words: [4]u32,
+    outer_svh_post_unrot: bool,
+    codes_rel: u64,
+    codes_len: usize,
+    row_scale_rel: u64,
+    row_scale_len: usize,
+    qad_scale_mult_rel: u64,
+    qad_scale_mult_len: usize,
+    post_unrot_scale_rel: u64,
+    post_unrot_scale_len: usize,
+    exp_u4_rel: u64,
+    exp_u4_len: usize,
+    out_idx_rel: u64,
+    out_idx_len: usize,
+    out_w_rel: u64,
+    out_w_len: usize,
+    out_scale_rel: u64,
+    out_scale_len: usize,
+    draft_scale_rel: u64,
+    draft_scale_len: usize,
+    draft_zp_rel: u64,
+    draft_zp_len: usize,
+    inv_col_scale_rel: u64,
+    inv_col_scale_len: usize,
+    fixed_row_scale_va: u64 = 0,
+    fixed_qad_scale_mult_va: u64 = 0,
+    fixed_post_unrot_scale_va: u64 = 0,
+    fixed_exp_u4_va: u64 = 0,
+    fixed_out_idx_va: u64 = 0,
+    fixed_out_w_va: u64 = 0,
+    fixed_out_scale_va: u64 = 0,
+    fixed_draft_scale_va: u64 = 0,
+    fixed_draft_zp_va: u64 = 0,
+    fixed_inv_col_scale_va: u64 = 0,
+};
+
+fn hi2V7ValidateRotOut(rot_out: u16, rows: u32, k_out: u16, outer_svh: bool, uniform_cid: u8) !void {
+    if (rot_out == 1) return;
+    if (rot_out == 128 and (rows % 128) == 0 and k_out == 0) {
+        if (outer_svh and uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID) return error.UnsupportedHi2V7Rotation;
+        return;
+    }
+    return error.UnsupportedHi2V7Rotation;
+}
+
+fn hi2V7ResolveVa(fixed_va: u64, rel: u64, len: usize, slot_va: u64) u64 {
+    if (fixed_va != 0) return fixed_va;
+    if (len > 0) return slot_va + rel;
+    return 0;
+}
+
+pub fn hi2V7LayoutFromHeader(
+    hdr: *const hi2_v7.Hi2V7BlobHeader,
+    w4nl_lut: ?[16]i8,
+    qad_scale_mult_len: usize,
+    draft_scale_len: usize,
+    draft_zp_len: usize,
+    inv_col_scale_len: usize,
+) !Hi2V7SliceLayout {
+    _ = try hi2_v7.validateBlobHeader(hdr);
+    if (hdr.num_slices != 1) return error.UnsupportedHi2V7Slices;
+    const rows: usize = hdr.r_slice;
+    const cols: usize = hdr.k_pad;
+    const outer_svh = (hdr.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0;
+    try hi2V7ValidateRotOut(hdr.rot_out, hdr.r_slice, hdr.k_out, outer_svh, hdr.uniform_cid);
+
+    const n_rt: usize = rows / hi2_v7.TILE_H_V7;
+    const n_kt: usize = cols / hi2_v7.TILE_W_V7;
+    const expected_words = n_rt * n_kt * @as(usize, hdr.n_words);
+    if (hdr.total_words != expected_words) return error.InvalidHi2V7TotalWords;
+
+    const exp_u4_len: usize = if ((hdr.flags & hi2_v7.BLOB_FLAG_HAS_MICRO_EXP_U4) != 0 or hdr.blk_k > 0) blk_exp: {
+        if (hdr.blk_k == 0) return error.InvalidMicroExpShape;
+        break :blk_exp rows * (cols / hdr.blk_k) / 2;
+    } else 0;
+    const has_out = ((hdr.flags & hi2_v7.BLOB_FLAG_HAS_OUTLIER_STRIP) != 0 or hdr.k_out > 0);
+    const k_out: usize = hdr.k_out;
+    if (has_out and k_out == 0) return error.InvalidOutlierStripShape;
+    if (qad_scale_mult_len != 0 and qad_scale_mult_len != rows * @sizeOf(f32)) return error.UnexpectedShape;
+    if (inv_col_scale_len != 0 and inv_col_scale_len != cols * @sizeOf(u16)) return error.UnexpectedShape;
+    if (hdr.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID) {
+        if ((cols % hi2_v7.DRAFT_U2_GROUP_SIZE) != 0) return error.InvalidDraftU2Params;
+        const want_len = rows * (cols / hi2_v7.DRAFT_U2_GROUP_SIZE) * @sizeOf(u16);
+        if (draft_scale_len != want_len or draft_zp_len != want_len) return error.InvalidDraftU2Params;
+    } else if (draft_scale_len != 0 or draft_zp_len != 0) {
+        return error.UnexpectedDraftU2Params;
+    }
+
+    var flags = hdr.flags;
+    if (qad_scale_mult_len > 0) {
+        flags |= abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT;
+    } else {
+        flags &= ~abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT;
+    }
+
+    return .{
+        .rows = hdr.r_slice,
+        .cols = hdr.k_pad,
+        .n_words = hdr.n_words,
+        .flags = flags,
+        .blk_k = hdr.blk_k,
+        .rot_in = hdr.rot_in,
+        .rot_out = hdr.rot_out,
+        .k_out = hdr.k_out,
+        .uniform_cid = hdr.uniform_cid,
+        .tile_order = hdr.tile_order,
+        .col_seed = hdr.col_seed,
+        .row_seed = hdr.row_seed,
+        .w4nl_lut_words = hi2_v7.packLut16Words(w4nl_lut orelse hi2_v7.DEFAULT_W4NL_LUT),
+        .codes_len = expected_words * @sizeOf(u32),
+        .row_scale_len = rows * @sizeOf(f32),
+        .qad_scale_mult_len = qad_scale_mult_len,
+        .exp_u4_len = exp_u4_len,
+        .out_idx_len = if (has_out) k_out * @sizeOf(u16) else 0,
+        .out_w_len = if (has_out) rows * k_out * @sizeOf(i8) else 0,
+        .out_scale_len = if (has_out) rows * @sizeOf(u16) else 0,
+        .draft_scale_len = draft_scale_len,
+        .draft_zp_len = draft_zp_len,
+        .inv_col_scale_len = inv_col_scale_len,
+    };
+}
+
+pub fn computeHi2V7ExpertSlabBytes(ex: Hi2V7ExpertLayout) !usize {
+    const m13 = try SliceRelMeta.parseHi2V7(ex.w13, 0);
+    const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
+    const m2 = try SliceRelMeta.parseHi2V7(ex.w2, w2_base);
+    const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
+    return std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
+}
+
+pub fn computeHi2V7LayerPageBytes(experts: []const Hi2V7ExpertLayout) !usize {
+    if (experts.len == 0) return error.InvalidArgs;
+    var max_slab: usize = 256;
+    for (experts) |ex| {
+        max_slab = @max(max_slab, try computeHi2V7ExpertSlabBytes(ex));
+    }
+    return max_slab;
+}
+
 var spill_tmp_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 /// Opaque token connecting `beginPrepareLayerExpertsEx` and `finishPrepareLayerExperts`
@@ -200,6 +440,7 @@ pub fn ExpertPager(comptime Format: type) type {
             pool: vpage.VirtualPagePool,
             metas: []Format.ExpertMeta = &.{},
             cached_slot_va: []u64,
+            active_slot_va: []u64,
             outlier_vas: []u64,
             tables: Format.DescTables = .{},
             pinned_eids: std.ArrayList(u32) = .empty,
@@ -847,6 +1088,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     layers[li].pinned_eids.deinit(allocator);
                     layers[li].prefetched_eids.deinit(allocator);
                     allocator.free(layers[li].cached_slot_va);
+                    allocator.free(layers[li].active_slot_va);
                     allocator.free(layers[li].outlier_vas);
                     if (layers[li].metas.len > 0) allocator.free(layers[li].metas);
                     layers[li].pool.deinit();
@@ -881,6 +1123,10 @@ pub fn ExpertPager(comptime Format: type) type {
                 errdefer allocator.free(cached_va);
                 @memset(cached_va, 0);
 
+                const active_va = try allocator.alloc(u64, n_exp);
+                errdefer allocator.free(active_va);
+                @memset(active_va, 0);
+
                 const layer_outliers = try allocator.alloc(u64, n_exp);
                 errdefer allocator.free(layer_outliers);
                 @memset(layer_outliers, 0);
@@ -897,6 +1143,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     .pool = pool,
                     .metas = &.{},
                     .cached_slot_va = cached_va,
+                    .active_slot_va = active_va,
                     .outlier_vas = layer_outliers,
                     .page_bytes = if (use_shared) max_pb else plan.eff_pb[l],
                     .min_slots = @min(plan.normal_exp_per_layer[l], @max(min_floor, (n_v * 92) / 100)),
@@ -1184,6 +1431,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 lp.pinned_eids.deinit(self.allocator);
                 lp.prefetched_eids.deinit(self.allocator);
                 self.allocator.free(lp.cached_slot_va);
+                self.allocator.free(lp.active_slot_va);
                 self.allocator.free(lp.outlier_vas);
                 if (lp.metas.len > 0) self.allocator.free(lp.metas);
                 lp.pool.deinit();
@@ -1318,6 +1566,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     if (lp.cached_slot_va[eid] != ova) {
                         try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid], eid, ova, &last_write);
                         lp.cached_slot_va[eid] = ova;
+                        lp.active_slot_va[eid] = ova;
                         has_desc_writes = true;
                     }
                     lp.pool.stats.hits_vram += 1;
@@ -1361,6 +1610,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 if (lp.cached_slot_va[eid] == slot_va) continue;
                 try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid], eid, slot_va, &last_write);
                 lp.cached_slot_va[eid] = slot_va;
+                lp.active_slot_va[eid] = slot_va;
                 has_desc_writes = true;
             }
             return .{
@@ -1441,6 +1691,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 if (lp.cached_slot_va[eid] == slot_va) continue;
                 try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid], eid, slot_va, &last_write);
                 lp.cached_slot_va[eid] = slot_va;
+                lp.active_slot_va[eid] = slot_va;
             }
             try flushDescBar(self.device, last_write);
             return started_n;
@@ -1478,6 +1729,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 if (lp.cached_slot_va[eid] == slot_va) continue;
                 try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid], eid, slot_va, &last_write);
                 lp.cached_slot_va[eid] = slot_va;
+                lp.active_slot_va[eid] = slot_va;
             }
             try flushDescBar(self.device, last_write);
         }
@@ -1570,6 +1822,7 @@ pub fn ExpertPager(comptime Format: type) type {
                         pe.tier = .ram;
                     }
                     lp.cached_slot_va[peid] = 0;
+                    lp.active_slot_va[peid] = 0;
                 }
                 self.dual_stage_resident = resident_before;
                 self.dual_stage_staged = staged_before;
@@ -1585,6 +1838,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     if (lp.cached_slot_va[eid_u] != outlier_va) {
                         try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, outlier_va, &last_write);
                         lp.cached_slot_va[eid_u] = outlier_va;
+                        lp.active_slot_va[eid_u] = outlier_va;
                     }
                     self.dual_stage_resident += 1;
                     continue;
@@ -1595,6 +1849,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     if (lp.cached_slot_va[eid_u] != slot_va) {
                         try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, slot_va, &last_write);
                         lp.cached_slot_va[eid_u] = slot_va;
+                        lp.active_slot_va[eid_u] = slot_va;
                     }
                     self.dual_stage_resident += 1;
                     continue;
@@ -1614,6 +1869,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     });
                     try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, slot_va, &last_write);
                     lp.cached_slot_va[eid_u] = slot_va;
+                    lp.active_slot_va[eid_u] = slot_va;
                 } else {
                     if (cold_idx >= self.dual_stage_cap) return error.OutOfMemory;
                     const stage_va = self.dual_stage_base_va[bank] + @as(u64, cold_idx) * pb;
@@ -1625,8 +1881,10 @@ pub fn ExpertPager(comptime Format: type) type {
                         .flags = 0,
                     });
                     try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, stage_va, &last_write);
-                    // Force decode promotions to rewrite descs back to permanent VRAM.
+                    // Force decode promotions to rewrite descs back to permanent VRAM, while
+                    // keeping active_slot_va live for formats that construct mat views per dispatch.
                     lp.cached_slot_va[eid_u] = 0;
+                    lp.active_slot_va[eid_u] = stage_va;
                 }
                 self.dual_stage_staged += 1;
                 self.dual_stage_bytes_h2d += copy_nb;
@@ -1719,6 +1977,12 @@ pub fn ExpertPager(comptime Format: type) type {
                     self.dual_stage_sigs_to_free.appendAssumeCapacity(old_fs);
                 }
                 self.dual_stage_free_sig[bank] = free_sig;
+            }
+            const lp = &self.layers[layer_idx];
+            for (0..self.num_experts) |eid_u| {
+                if (lp.cached_slot_va[eid_u] == 0 and lp.outlier_vas[eid_u] == 0) {
+                    lp.active_slot_va[eid_u] = 0;
+                }
             }
             self.dual_stage_active_layer[bank] = null;
         }
@@ -1837,6 +2101,8 @@ pub const SliceRelMeta = struct {
     fitq_out_signs_copy_len: usize = 0,
     is_ggml: bool = false,
     ggml_kind: u32 = 0,
+    is_v7: bool = false,
+    v7: ?Hi2V7SliceRel = null,
 
     fn parse(blob_bytes: []const u8, rec: hi2_v5.Hi2V5BlobRecord, base_rel: u64) !SliceRelMeta {
         const g_r: usize = (rec.r_total + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
@@ -2055,6 +2321,252 @@ pub const SliceRelMeta = struct {
         };
     }
 
+    fn parseHi2V7(layout: Hi2V7SliceLayout, base_rel: u64) !SliceRelMeta {
+        if (layout.rows == 0 or layout.cols == 0) return error.InvalidHi2V7Shape;
+        if ((layout.rows % hi2_v7.TILE_H_V7) != 0 or (layout.cols % hi2_v7.TILE_W_V7) != 0) return error.InvalidHi2V7Shape;
+        if (layout.codes_len == 0 or (layout.codes_len & 3) != 0) return error.InvalidHi2V7TileWords;
+        if (layout.row_scale_len != @as(usize, layout.rows) * @sizeOf(f32)) return error.UnexpectedShape;
+        const outer_svh = (layout.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0;
+        try hi2V7ValidateRotOut(layout.rot_out, layout.rows, layout.k_out, outer_svh, layout.uniform_cid);
+        const outer_svh_post_unrot = (layout.rot_out == 128 and outer_svh);
+
+        var cur: u64 = 0;
+        const codes_rel = base_rel + cur;
+        cur += std.mem.alignForward(u64, layout.codes_len, 64);
+
+        const rs_copy_len: usize = if (layout.fixed_row_scale_va == 0) layout.row_scale_len else 0;
+        const rs_rel = if (rs_copy_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, rs_copy_len, 64);
+
+        const sm_copy_len: usize = if (layout.fixed_qad_scale_mult_va == 0) layout.qad_scale_mult_len else 0;
+        const sm_rel = if (sm_copy_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, sm_copy_len, 64);
+
+        const post_copy_len: usize = if (outer_svh_post_unrot and layout.qad_scale_mult_len > 0 and layout.fixed_post_unrot_scale_va == 0)
+            layout.row_scale_len
+        else
+            0;
+        const post_rel = if (post_copy_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, post_copy_len, 64);
+
+        const exp_copy_len: usize = if (layout.fixed_exp_u4_va == 0) layout.exp_u4_len else 0;
+        const exp_rel = if (exp_copy_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, exp_copy_len, 64);
+
+        const oi_copy_len: usize = if (layout.fixed_out_idx_va == 0) layout.out_idx_len else 0;
+        const oi_rel = if (oi_copy_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, oi_copy_len, 64);
+
+        const ow_copy_len: usize = if (layout.fixed_out_w_va == 0) layout.out_w_len else 0;
+        const ow_rel = if (ow_copy_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, ow_copy_len, 64);
+
+        const os_copy_len: usize = if (layout.fixed_out_scale_va == 0) layout.out_scale_len else 0;
+        const os_rel = if (os_copy_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, os_copy_len, 64);
+
+        const ds_copy_len: usize = if (layout.fixed_draft_scale_va == 0) layout.draft_scale_len else 0;
+        const ds_rel = if (ds_copy_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, ds_copy_len, 64);
+
+        const dz_copy_len: usize = if (layout.fixed_draft_zp_va == 0) layout.draft_zp_len else 0;
+        const dz_rel = if (dz_copy_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, dz_copy_len, 64);
+
+        const ics_copy_len: usize = if (layout.fixed_inv_col_scale_va == 0) layout.inv_col_scale_len else 0;
+        const ics_rel = if (ics_copy_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, ics_copy_len, 64);
+
+        return .{
+            .codes_copy_len = layout.codes_len,
+            .block_off_copy_len = 0,
+            .block_nbits_copy_len = 0,
+            .row_scale_copy_len = rs_copy_len,
+            .inv_col_scale_copy_len = ics_copy_len,
+            .codes_rel = codes_rel,
+            .block_off_rel = 0,
+            .block_nbits_rel = 0,
+            .row_scale_rel = rs_rel,
+            .inv_col_scale_rel = ics_rel,
+            .has_inv_col_scale = ics_copy_len > 0,
+            .total_bytes = @intCast(cur),
+            .codes_src_off = 0,
+            .block_off_src_off = 0,
+            .block_nbits_src_off = 0,
+            .row_scale_src_off = 0,
+            .inv_col_scale_src_off = 0,
+            .cb2_i8 = 0,
+            .cb3_i8_pos = 0,
+            .cb3_i8_neg = 0,
+            .cb4_i8 = .{ 0, 0, 0, 0 },
+            .r_total = layout.rows,
+            .k_cols = layout.cols,
+            .rot_in = layout.rot_in,
+            .rot_out = layout.rot_out,
+            .flags = layout.flags,
+            .col_off = 0,
+            .row_off = 0,
+            .is_v7 = true,
+            .v7 = .{
+                .n_words = layout.n_words,
+                .blk_k = layout.blk_k,
+                .k_out = layout.k_out,
+                .uniform_cid = layout.uniform_cid,
+                .tile_order = layout.tile_order,
+                .col_seed = layout.col_seed,
+                .row_seed = layout.row_seed,
+                .w4nl_lut_words = layout.w4nl_lut_words,
+                .outer_svh_post_unrot = outer_svh_post_unrot,
+                .codes_rel = codes_rel,
+                .codes_len = layout.codes_len,
+                .row_scale_rel = rs_rel,
+                .row_scale_len = rs_copy_len,
+                .qad_scale_mult_rel = sm_rel,
+                .qad_scale_mult_len = sm_copy_len,
+                .post_unrot_scale_rel = post_rel,
+                .post_unrot_scale_len = post_copy_len,
+                .exp_u4_rel = exp_rel,
+                .exp_u4_len = exp_copy_len,
+                .out_idx_rel = oi_rel,
+                .out_idx_len = oi_copy_len,
+                .out_w_rel = ow_rel,
+                .out_w_len = ow_copy_len,
+                .out_scale_rel = os_rel,
+                .out_scale_len = os_copy_len,
+                .draft_scale_rel = ds_rel,
+                .draft_scale_len = ds_copy_len,
+                .draft_zp_rel = dz_rel,
+                .draft_zp_len = dz_copy_len,
+                .inv_col_scale_rel = ics_rel,
+                .inv_col_scale_len = ics_copy_len,
+                .fixed_row_scale_va = layout.fixed_row_scale_va,
+                .fixed_qad_scale_mult_va = layout.fixed_qad_scale_mult_va,
+                .fixed_post_unrot_scale_va = layout.fixed_post_unrot_scale_va,
+                .fixed_exp_u4_va = layout.fixed_exp_u4_va,
+                .fixed_out_idx_va = layout.fixed_out_idx_va,
+                .fixed_out_w_va = layout.fixed_out_w_va,
+                .fixed_out_scale_va = layout.fixed_out_scale_va,
+                .fixed_draft_scale_va = layout.fixed_draft_scale_va,
+                .fixed_draft_zp_va = layout.fixed_draft_zp_va,
+                .fixed_inv_col_scale_va = layout.fixed_inv_col_scale_va,
+            },
+        };
+    }
+
+    fn copyIntoSlabHi2V7(
+        self: *const SliceRelMeta,
+        dst_slab: []u8,
+        copy_ctx: *const anyopaque,
+        copy_fn: Hi2V7CopySliceFn,
+        eid: usize,
+        is_w13: bool,
+    ) !void {
+        const v7 = self.v7 orelse return error.InvalidBlob;
+        const dst = Hi2V7SliceDst{
+            .codes = dst_slab[@intCast(v7.codes_rel)..][0..v7.codes_len],
+            .row_scale = if (v7.row_scale_len > 0) dst_slab[@intCast(v7.row_scale_rel)..][0..v7.row_scale_len] else &.{},
+            .qad_scale_mult = if (v7.qad_scale_mult_len > 0) dst_slab[@intCast(v7.qad_scale_mult_rel)..][0..v7.qad_scale_mult_len] else &.{},
+            .post_unrot_scale = if (v7.post_unrot_scale_len > 0) dst_slab[@intCast(v7.post_unrot_scale_rel)..][0..v7.post_unrot_scale_len] else &.{},
+            .exp_u4 = if (v7.exp_u4_len > 0) dst_slab[@intCast(v7.exp_u4_rel)..][0..v7.exp_u4_len] else &.{},
+            .out_idx = if (v7.out_idx_len > 0) dst_slab[@intCast(v7.out_idx_rel)..][0..v7.out_idx_len] else &.{},
+            .out_w = if (v7.out_w_len > 0) dst_slab[@intCast(v7.out_w_rel)..][0..v7.out_w_len] else &.{},
+            .out_scale = if (v7.out_scale_len > 0) dst_slab[@intCast(v7.out_scale_rel)..][0..v7.out_scale_len] else &.{},
+            .draft_scale = if (v7.draft_scale_len > 0) dst_slab[@intCast(v7.draft_scale_rel)..][0..v7.draft_scale_len] else &.{},
+            .draft_zp = if (v7.draft_zp_len > 0) dst_slab[@intCast(v7.draft_zp_rel)..][0..v7.draft_zp_len] else &.{},
+            .inv_col_scale = if (v7.inv_col_scale_len > 0) dst_slab[@intCast(v7.inv_col_scale_rel)..][0..v7.inv_col_scale_len] else &.{},
+        };
+        try copy_fn(copy_ctx, eid, is_w13, dst);
+    }
+
+    fn toDescV7(self: *const SliceRelMeta, slot_va: u64) abi.Hix2Hi2V7Desc {
+        const v7 = self.v7.?;
+        const rs_va = hi2V7ResolveVa(v7.fixed_row_scale_va, v7.row_scale_rel, v7.row_scale_len, slot_va);
+        const sm_va = hi2V7ResolveVa(v7.fixed_qad_scale_mult_va, v7.qad_scale_mult_rel, v7.qad_scale_mult_len, slot_va);
+        var flags = self.flags;
+        if (sm_va != 0) {
+            flags |= abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT;
+        } else {
+            flags &= ~abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT;
+        }
+        const desc_rs_va: u64 = if (v7.outer_svh_post_unrot) 0 else rs_va;
+        const desc_sm_va: u64 = if (v7.outer_svh_post_unrot) 0 else sm_va;
+        const desc_flags: u32 = if (v7.outer_svh_post_unrot)
+            (flags & ~abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT)
+        else
+            flags;
+        return .{
+            .codes_va = slot_va + v7.codes_rel,
+            .row_scale_va = desc_rs_va,
+            .qad_scale_mult_va = desc_sm_va,
+            .exp_u4_va = hi2V7ResolveVa(v7.fixed_exp_u4_va, v7.exp_u4_rel, v7.exp_u4_len, slot_va),
+            .out_idx_va = hi2V7ResolveVa(v7.fixed_out_idx_va, v7.out_idx_rel, v7.out_idx_len, slot_va),
+            .out_w_va = hi2V7ResolveVa(v7.fixed_out_w_va, v7.out_w_rel, v7.out_w_len, slot_va),
+            .out_scale_va = hi2V7ResolveVa(v7.fixed_out_scale_va, v7.out_scale_rel, v7.out_scale_len, slot_va),
+            .draft_scale_va = hi2V7ResolveVa(v7.fixed_draft_scale_va, v7.draft_scale_rel, v7.draft_scale_len, slot_va),
+            .draft_zp_va = hi2V7ResolveVa(v7.fixed_draft_zp_va, v7.draft_zp_rel, v7.draft_zp_len, slot_va),
+            .w4nl_lut_words = v7.w4nl_lut_words,
+            .r_total = self.r_total,
+            .k_cols = self.k_cols,
+            .n_words = v7.n_words,
+            .flags = desc_flags,
+            .blk_k = v7.blk_k,
+            .rot_in = self.rot_in,
+            .rot_out = self.rot_out,
+            .k_out = v7.k_out,
+            .uniform_cid = v7.uniform_cid,
+            .tile_order = v7.tile_order,
+            .col_seed = v7.col_seed,
+            .row_seed = v7.row_seed,
+            ._pad0 = 0,
+        };
+    }
+
+    fn toHi2V7Mat(self: *const SliceRelMeta, slot_va: u64, desc_va: u64) hi2_v7_loader.Hi2V7Mat {
+        const v7 = self.v7.?;
+        const rs_va = hi2V7ResolveVa(v7.fixed_row_scale_va, v7.row_scale_rel, v7.row_scale_len, slot_va);
+        const sm_va = hi2V7ResolveVa(v7.fixed_qad_scale_mult_va, v7.qad_scale_mult_rel, v7.qad_scale_mult_len, slot_va);
+        var flags = self.flags;
+        if (sm_va != 0) {
+            flags |= abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT;
+        } else {
+            flags &= ~abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT;
+        }
+        const post_unrot_scale_va: u64 = if (v7.outer_svh_post_unrot)
+            if (v7.fixed_post_unrot_scale_va != 0)
+                v7.fixed_post_unrot_scale_va
+            else if (v7.post_unrot_scale_len > 0)
+                slot_va + v7.post_unrot_scale_rel
+            else
+                rs_va
+        else
+            0;
+        return .{
+            .desc_va = desc_va,
+            .codes_va = slot_va + v7.codes_rel,
+            .row_scale_va = rs_va,
+            .qad_scale_mult_va = sm_va,
+            .post_unrot_scale_va = post_unrot_scale_va,
+            .exp_u4_va = hi2V7ResolveVa(v7.fixed_exp_u4_va, v7.exp_u4_rel, v7.exp_u4_len, slot_va),
+            .out_idx_va = hi2V7ResolveVa(v7.fixed_out_idx_va, v7.out_idx_rel, v7.out_idx_len, slot_va),
+            .out_w_va = hi2V7ResolveVa(v7.fixed_out_w_va, v7.out_w_rel, v7.out_w_len, slot_va),
+            .out_scale_va = hi2V7ResolveVa(v7.fixed_out_scale_va, v7.out_scale_rel, v7.out_scale_len, slot_va),
+            .draft_scale_va = hi2V7ResolveVa(v7.fixed_draft_scale_va, v7.draft_scale_rel, v7.draft_scale_len, slot_va),
+            .draft_zp_va = hi2V7ResolveVa(v7.fixed_draft_zp_va, v7.draft_zp_rel, v7.draft_zp_len, slot_va),
+            .inv_col_scale_va = hi2V7ResolveVa(v7.fixed_inv_col_scale_va, v7.inv_col_scale_rel, v7.inv_col_scale_len, slot_va),
+            .rows = self.r_total,
+            .cols = self.k_cols,
+            .n_words = v7.n_words,
+            .flags = flags,
+            .blk_k = v7.blk_k,
+            .rot_in = self.rot_in,
+            .rot_out = self.rot_out,
+            .k_out = v7.k_out,
+            .uniform_cid = v7.uniform_cid,
+            .col_seed = v7.col_seed,
+            .row_seed = v7.row_seed,
+        };
+    }
+
     fn parseGgml(raw: []const u8, eid: usize, base_rel: u64) !SliceRelMeta {
         const n = try ggml_quant.parseGgmlBlobNumDescs(raw);
         if (eid >= n) return error.LengthMismatch;
@@ -2269,11 +2781,32 @@ pub const ExpertRelMeta = struct {
     /// Returns true iff `computeColdExpertsHi2V5KFirst` supports this expert's quant/rotation layout.
     pub fn supportsCpuColdEval(self: *const ExpertRelMeta) bool {
         return !self.w13.is_v6 and !self.w2.is_v6 and
+            !self.w13.is_v7 and !self.w2.is_v7 and
             !self.w13.is_fitq and !self.w2.is_fitq and
             !self.w13.is_ggml and !self.w2.is_ggml and
             self.w13.rot_out <= 1 and self.w2.rot_out <= 1 and
             (self.w13.rot_in == 128 or self.w13.rot_in == 256 or self.w13.rot_in == 512) and
             (self.w2.rot_in == 128 or self.w2.rot_in == 256 or self.w2.rot_in == 512);
+    }
+
+    pub fn makeDescV7W13(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2Hi2V7Desc {
+        return self.w13.toDescV7(slot_va);
+    }
+
+    pub fn makeDescV7W2(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2Hi2V7Desc {
+        return self.w2.toDescV7(slot_va);
+    }
+
+    pub fn makeHi2V7MatW13(self: *const ExpertRelMeta, slot_va: u64, desc_va: u64) hi2_v7_loader.Hi2V7Mat {
+        return self.w13.toHi2V7Mat(slot_va, desc_va);
+    }
+
+    pub fn makeHi2V7MatW2(self: *const ExpertRelMeta, slot_va: u64, desc_va: u64) hi2_v7_loader.Hi2V7Mat {
+        return self.w2.toHi2V7Mat(slot_va, desc_va);
+    }
+
+    pub fn isV7(self: *const ExpertRelMeta) bool {
+        return self.w13.is_v7 or self.w2.is_v7;
     }
 
     pub fn makeDescGgmlW13(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2GgmlDesc {
@@ -2339,6 +2872,8 @@ const Qwen4Format = struct {
         emu_fitq_descs_w2: ?[]abi.Hix2FitqDesc = null,
         emu_ggml_descs_w13: ?[]abi.Hix2GgmlDesc = null,
         emu_ggml_descs_w2: ?[]abi.Hix2GgmlDesc = null,
+        emu_v7_descs_w13: ?[]abi.Hix2Hi2V7Desc = null,
+        emu_v7_descs_w2: ?[]abi.Hix2Hi2V7Desc = null,
     };
     const BlobSet = union(enum) {
         pack: struct {
@@ -2346,11 +2881,16 @@ const Qwen4Format = struct {
             w2_blobs: []const []const u8,
         },
         fitq: []const FitqLayerSource,
+        hi2v7: []const Hi2V7LayerSource,
     };
 
     fn validateAndCount(blobs: BlobSet) !struct { n_layers: usize, n_exp: usize } {
         switch (blobs) {
             .fitq => |layers_src| {
+                if (layers_src.len == 0 or layers_src[0].experts.len == 0) return error.InvalidArgs;
+                return .{ .n_layers = layers_src.len, .n_exp = layers_src[0].experts.len };
+            },
+            .hi2v7 => |layers_src| {
                 if (layers_src.len == 0 or layers_src[0].experts.len == 0) return error.InvalidArgs;
                 return .{ .n_layers = layers_src.len, .n_exp = layers_src[0].experts.len };
             },
@@ -2376,6 +2916,23 @@ const Qwen4Format = struct {
 
     fn parseLayerMetas(allocator: std.mem.Allocator, blobs: BlobSet, l: usize, n_exp: usize) !struct { metas: []ExpertRelMeta, page_bytes: usize } {
         switch (blobs) {
+            .hi2v7 => |layers_src| {
+                const src = layers_src[l];
+                if (src.experts.len != n_exp) return error.LengthMismatch;
+                const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
+                errdefer allocator.free(metas_l);
+                var max_slab_l: usize = 256;
+                for (0..n_exp) |e| {
+                    const m13 = try SliceRelMeta.parseHi2V7(src.experts[e].w13, 0);
+                    const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
+                    const m2 = try SliceRelMeta.parseHi2V7(src.experts[e].w2, w2_base);
+                    const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
+                    const slab_b = std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
+                    metas_l[e] = .{ .w13 = m13, .w2 = m2, .slab_bytes = slab_b };
+                    max_slab_l = @max(max_slab_l, raw_end);
+                }
+                return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
+            },
             .fitq => |layers_src| {
                 const src = layers_src[l];
                 if (src.experts.len != n_exp) return error.LengthMismatch;
@@ -2481,6 +3038,11 @@ const Qwen4Format = struct {
                 try em.w13.copyIntoSlabFitq(dst, src.copy_ctx, src.copy_fn, eid, true);
                 try em.w2.copyIntoSlabFitq(dst, src.copy_ctx, src.copy_fn, eid, false);
             },
+            .hi2v7 => |layers_src| {
+                const src = layers_src[l];
+                try em.w13.copyIntoSlabHi2V7(dst, src.copy_ctx, src.copy_fn, eid, true);
+                try em.w2.copyIntoSlabHi2V7(dst, src.copy_ctx, src.copy_fn, eid, false);
+            },
         }
     }
 
@@ -2492,6 +3054,24 @@ const Qwen4Format = struct {
         slot_va: u64,
         last_write: *?LastDescWrite,
     ) !void {
+        if (em.w13.is_v7) {
+            const d13 = em.makeDescV7W13(slot_va);
+            const d2 = em.makeDescV7W2(slot_va);
+            if (dev_opt) |dev| {
+                if (t.descs_w13_buf) |b13| {
+                    const off = t.descs_w13_offset + @as(usize, eid) * @sizeOf(abi.Hix2Hi2V7Desc);
+                    try writeDescTable(dev, b13, off, std.mem.asBytes(&d13), last_write);
+                }
+                if (t.descs_w2_buf) |b2| {
+                    const off = t.descs_w2_offset + @as(usize, eid) * @sizeOf(abi.Hix2Hi2V7Desc);
+                    try writeDescTable(dev, b2, off, std.mem.asBytes(&d2), last_write);
+                }
+            } else {
+                if (t.emu_v7_descs_w13) |e13| e13[eid] = d13;
+                if (t.emu_v7_descs_w2) |e2| e2[eid] = d2;
+            }
+            return;
+        }
         if (em.w13.is_ggml) {
             const d13 = em.makeDescGgmlW13(slot_va);
             const d2 = em.makeDescGgmlW2(slot_va);
@@ -2611,7 +3191,118 @@ const FitqSpecCopyCtx = struct {
     }
 };
 
-/// 3-tier MoE Expert Weight Pager for Qwen4 (`HI2BLOB2`, `HI2V6`, and `FITQ`), patching device
+const Hi2V7SpecCopyCtx = struct {
+    specs: []const Hi2V7ExpertSpec,
+
+    fn sliceToLayout(sp: Hi2V7SliceSpec) !Hi2V7SliceLayout {
+        const view = try hi2_v7.parseBlob(sp.blob);
+        var layout = try hi2V7LayoutFromHeader(
+            &view.hdr,
+            view.w4nl_lut,
+            if (sp.qad_scale_mult) |qm| std.mem.sliceAsBytes(qm).len else 0,
+            if (sp.draft_scale) |ds| std.mem.sliceAsBytes(ds).len else 0,
+            if (sp.draft_zp) |dz| std.mem.sliceAsBytes(dz).len else 0,
+            if (sp.inv_col_scale) |ics| std.mem.sliceAsBytes(ics).len else 0,
+        );
+        layout.fixed_row_scale_va = sp.fixed_row_scale_va;
+        layout.fixed_qad_scale_mult_va = sp.fixed_qad_scale_mult_va;
+        layout.fixed_post_unrot_scale_va = sp.fixed_post_unrot_scale_va;
+        layout.fixed_exp_u4_va = sp.fixed_exp_u4_va;
+        layout.fixed_out_idx_va = sp.fixed_out_idx_va;
+        layout.fixed_out_w_va = sp.fixed_out_w_va;
+        layout.fixed_out_scale_va = sp.fixed_out_scale_va;
+        layout.fixed_draft_scale_va = sp.fixed_draft_scale_va;
+        layout.fixed_draft_zp_va = sp.fixed_draft_zp_va;
+        layout.fixed_inv_col_scale_va = sp.fixed_inv_col_scale_va;
+        return layout;
+    }
+
+    fn copy(
+        ctx_ptr: *const anyopaque,
+        eid: usize,
+        is_w13: bool,
+        dst: Hi2V7SliceDst,
+    ) anyerror!void {
+        const self: *const @This() = @ptrCast(@alignCast(ctx_ptr));
+        const sp = if (is_w13) self.specs[eid].w13 else self.specs[eid].w2;
+        const view = try hi2_v7.parseBlob(sp.blob);
+        for (view.row_scale) |v| if (!std.math.isFinite(v)) return error.NonFiniteHi2V7Scale;
+
+        const codes_bytes = std.mem.sliceAsBytes(view.codes);
+        if (codes_bytes.len != dst.codes.len) return error.LengthMismatch;
+        @memcpy(dst.codes, codes_bytes);
+
+        if (dst.row_scale.len > 0) {
+            const rs_bytes = std.mem.sliceAsBytes(view.row_scale);
+            if (rs_bytes.len != dst.row_scale.len) return error.LengthMismatch;
+            @memcpy(dst.row_scale, rs_bytes);
+        }
+        if (sp.qad_scale_mult) |qm| {
+            for (qm) |v| if (!std.math.isFinite(v)) return error.NonFiniteHi2V7Scale;
+            if (dst.qad_scale_mult.len > 0) {
+                const sm_bytes = std.mem.sliceAsBytes(qm);
+                if (sm_bytes.len != dst.qad_scale_mult.len) return error.LengthMismatch;
+                @memcpy(dst.qad_scale_mult, sm_bytes);
+            }
+            if (dst.post_unrot_scale.len > 0) {
+                if (dst.post_unrot_scale.len != view.row_scale.len * @sizeOf(f32)) return error.LengthMismatch;
+                for (view.row_scale, qm, 0..) |rs, mult, i| {
+                    const prod = rs * mult;
+                    if (!std.math.isFinite(prod)) return error.NonFiniteHi2V7Scale;
+                    std.mem.writeInt(u32, dst.post_unrot_scale[i * 4 ..][0..4], @bitCast(prod), .little);
+                }
+            }
+        }
+        if (dst.exp_u4.len > 0) {
+            if (view.exp_u4.len != dst.exp_u4.len) return error.LengthMismatch;
+            @memcpy(dst.exp_u4, view.exp_u4);
+        }
+        if (dst.out_idx.len > 0) {
+            const oi_bytes = std.mem.sliceAsBytes(view.out_idx);
+            if (oi_bytes.len != dst.out_idx.len) return error.LengthMismatch;
+            @memcpy(dst.out_idx, oi_bytes);
+        }
+        if (dst.out_w.len > 0) {
+            const ow_bytes = std.mem.sliceAsBytes(view.out_w);
+            if (ow_bytes.len != dst.out_w.len) return error.LengthMismatch;
+            @memcpy(dst.out_w, ow_bytes);
+        }
+        if (dst.out_scale.len > 0) {
+            const os_bytes = std.mem.sliceAsBytes(view.out_scale);
+            if (os_bytes.len != dst.out_scale.len) return error.LengthMismatch;
+            @memcpy(dst.out_scale, os_bytes);
+        }
+        if (dst.draft_scale.len > 0) {
+            const ds = sp.draft_scale orelse return error.MissingDraftU2Params;
+            const dz = sp.draft_zp orelse return error.MissingDraftU2Params;
+            for (ds, dz) |s_bits, z_bits| {
+                const p = hi2_v7.DraftU2GroupParams{ .scale = s_bits, .zp = z_bits };
+                try p.validate();
+            }
+            const ds_bytes = std.mem.sliceAsBytes(ds);
+            if (ds_bytes.len != dst.draft_scale.len) return error.LengthMismatch;
+            @memcpy(dst.draft_scale, ds_bytes);
+        }
+        if (dst.draft_zp.len > 0) {
+            const dz = sp.draft_zp orelse return error.MissingDraftU2Params;
+            const dz_bytes = std.mem.sliceAsBytes(dz);
+            if (dz_bytes.len != dst.draft_zp.len) return error.LengthMismatch;
+            @memcpy(dst.draft_zp, dz_bytes);
+        }
+        if (dst.inv_col_scale.len > 0) {
+            const ics = sp.inv_col_scale orelse return error.LengthMismatch;
+            for (ics) |bits| {
+                const h: f16 = @bitCast(bits);
+                if (!std.math.isFinite(h)) return error.NonFiniteHi2V7Scale;
+            }
+            const ics_bytes = std.mem.sliceAsBytes(ics);
+            if (ics_bytes.len != dst.inv_col_scale.len) return error.LengthMismatch;
+            @memcpy(dst.inv_col_scale, ics_bytes);
+        }
+    }
+};
+
+/// 3-tier MoE Expert Weight Pager for Qwen4 (`HI2BLOB2`, `HI2V6`, `HI2BLOB7`, and `FITQ`), patching device
 /// descriptor pointers on slot moves.
 pub const MoeExpertPager = struct {
     core: ExpertPager(Qwen4Format),
@@ -2663,6 +3354,41 @@ pub const MoeExpertPager = struct {
         errdefer pager.deinit();
         for (0..n_layers) |l| {
             try pager.stageLayerFitqSpecs(l, layers_specs[l]);
+        }
+        return pager;
+    }
+
+    pub fn initFromHi2V7Specs(
+        allocator: std.mem.Allocator,
+        device: ?hal.DeviceHAL,
+        q_copy: ?hal.QueueHandle,
+        layers_specs: []const []const Hi2V7ExpertSpec,
+        cfg: MoeOffloadConfig,
+    ) !MoeExpertPager {
+        if (layers_specs.len == 0 or layers_specs[0].len == 0) return error.InvalidArgs;
+        const n_layers = layers_specs.len;
+        const n_exp = layers_specs[0].len;
+
+        const page_bytes_per_layer = try allocator.alloc(usize, n_layers);
+        defer allocator.free(page_bytes_per_layer);
+        const layouts_buf = try allocator.alloc(Hi2V7ExpertLayout, n_exp);
+        defer allocator.free(layouts_buf);
+
+        for (0..n_layers) |l| {
+            if (layers_specs[l].len != n_exp) return error.LengthMismatch;
+            for (0..n_exp) |e| {
+                layouts_buf[e] = .{
+                    .w13 = try Hi2V7SpecCopyCtx.sliceToLayout(layers_specs[l][e].w13),
+                    .w2 = try Hi2V7SpecCopyCtx.sliceToLayout(layers_specs[l][e].w2),
+                };
+            }
+            page_bytes_per_layer[l] = try computeHi2V7LayerPageBytes(layouts_buf);
+        }
+
+        var pager = try MoeExpertPager.initStaged(allocator, device, q_copy, n_layers, n_exp, page_bytes_per_layer, cfg);
+        errdefer pager.deinit();
+        for (0..n_layers) |l| {
+            try pager.stageLayerHi2V7Specs(l, layers_specs[l]);
         }
         return pager;
     }
@@ -2726,6 +3452,28 @@ pub const MoeExpertPager = struct {
 
     pub fn stageLayerFitq(self: *MoeExpertPager, l: usize, src: FitqLayerSource) !void {
         return self.core.stageLayerFromBlobSet(l, .{ .fitq = &.{src} }, 0);
+    }
+
+    pub fn stageLayerHi2V7(self: *MoeExpertPager, l: usize, src: Hi2V7LayerSource) !void {
+        return self.core.stageLayerFromBlobSet(l, .{ .hi2v7 = &.{src} }, 0);
+    }
+
+    pub fn stageLayerHi2V7Specs(self: *MoeExpertPager, l: usize, specs: []const Hi2V7ExpertSpec) !void {
+        if (specs.len != self.core.num_experts) return error.LengthMismatch;
+        const layouts = try self.core.allocator.alloc(Hi2V7ExpertLayout, specs.len);
+        defer self.core.allocator.free(layouts);
+        for (specs, 0..) |sp, i| {
+            layouts[i] = .{
+                .w13 = try Hi2V7SpecCopyCtx.sliceToLayout(sp.w13),
+                .w2 = try Hi2V7SpecCopyCtx.sliceToLayout(sp.w2),
+            };
+        }
+        const ctx = Hi2V7SpecCopyCtx{ .specs = specs };
+        return self.stageLayerHi2V7(l, .{
+            .experts = layouts,
+            .copy_ctx = &ctx,
+            .copy_fn = Hi2V7SpecCopyCtx.copy,
+        });
     }
 
     pub fn stageLayerFitqSpecs(self: *MoeExpertPager, l: usize, specs: []const FitqExpertSpec) !void {
@@ -2792,6 +3540,30 @@ pub const MoeExpertPager = struct {
     ) void {
         self.core.layers[layer_idx].tables.emu_ggml_descs_w13 = w13_descs;
         self.core.layers[layer_idx].tables.emu_ggml_descs_w2 = w2_descs;
+    }
+
+    pub fn attachHostEmuHi2V7Descs(
+        self: *MoeExpertPager,
+        layer_idx: usize,
+        w13_descs: []abi.Hix2Hi2V7Desc,
+        w2_descs: []abi.Hix2Hi2V7Desc,
+    ) void {
+        self.core.layers[layer_idx].tables.emu_v7_descs_w13 = w13_descs;
+        self.core.layers[layer_idx].tables.emu_v7_descs_w2 = w2_descs;
+    }
+
+    pub fn getExpertActiveSlotVa(self: *const MoeExpertPager, layer_idx: usize, eid: u32) ?u64 {
+        if (layer_idx >= self.core.num_layers or eid >= self.core.num_experts) return null;
+        const lp = &self.core.layers[layer_idx];
+        const ova = lp.outlier_vas[eid];
+        if (ova != 0) return ova;
+        const ava = lp.active_slot_va[eid];
+        if (ava != 0) return ava;
+        const e = lp.pool.entries[eid];
+        if (e.tier == .vram and e.vram_slot != vpage.NONE) {
+            return lp.pool.vramSlotVa(e.vram_slot);
+        }
+        return null;
     }
 
     pub fn layerVramSlots(self: *const MoeExpertPager, layer_idx: usize) usize {
@@ -2942,6 +3714,7 @@ pub const MoeExpertPager = struct {
                     try Qwen4Format.writeExpertDescs(self.core.device, &lp.tables, &lp.metas[eid], eid, slot_va, &last_write);
                     try flushDescBar(self.core.device, last_write);
                     lp.cached_slot_va[eid] = slot_va;
+                    lp.active_slot_va[eid] = slot_va;
                 }
             }
             return true;
@@ -6056,4 +6829,428 @@ test "planStagedLayout trims heterogeneous normal pool to enable shared slab and
     var sum_slots: usize = 0;
     for (plan.vram_slots_per_layer) |s| sum_slots += s;
     try std.testing.expectEqual(plan.total_vram_slots, sum_slots);
+}
+
+test "HI2BLOB7 MoeExpertPager sizing, sidecar copy, eviction/reload, and descriptor rebasing" {
+    const allocator = std.testing.allocator;
+    const n_exp: usize = 8;
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+    const w13_cid: u8 = 38; // u24_p3sum_k3p5 (28 words / tile)
+    const w2_cid: u8 = 10; // u24_tri_f2_k4p25_d2 (34 words / tile)
+    const n_rt: usize = rows / hi2_v7.TILE_H_V7;
+    const n_kt: usize = cols / hi2_v7.TILE_W_V7;
+    const w13_nw: usize = 28;
+    const w2_nw: usize = 34;
+
+    const out_idx = [_]u16{ 1, 7, 33, 95 };
+    const out_w = try allocator.alloc(i8, rows * out_idx.len);
+    defer allocator.free(out_w);
+    for (out_w, 0..) |*v, i| v.* = @intCast((@as(i32, @intCast(i % 13)) - 6));
+    const out_sc = try allocator.alloc(u16, rows);
+    defer allocator.free(out_sc);
+    @memset(out_sc, @bitCast(@as(f16, 0.25)));
+    const exp_u4_len: usize = rows * (cols / 64) / 2;
+    const exp_u4 = try allocator.alloc(u8, exp_u4_len);
+    defer allocator.free(exp_u4);
+    for (exp_u4, 0..) |*v, i| v.* = @truncate((i *% 3) +% 1);
+
+    const w13_rs = try allocator.alloc(f32, rows);
+    defer allocator.free(w13_rs);
+    const w13_sm = try allocator.alloc(f32, rows);
+    defer allocator.free(w13_sm);
+    const w2_rs = try allocator.alloc(f32, rows);
+    defer allocator.free(w2_rs);
+    const w2_sm = try allocator.alloc(f32, rows);
+    defer allocator.free(w2_sm);
+    const ics = try allocator.alloc(u16, cols);
+    defer allocator.free(ics);
+    for (0..rows) |r| {
+        w13_rs[r] = 0.01 + @as(f32, @floatFromInt(r)) * 0.001;
+        w13_sm[r] = 1.5 + @as(f32, @floatFromInt(r % 5)) * 0.1;
+        w2_rs[r] = 0.02 + @as(f32, @floatFromInt(r)) * 0.002;
+        w2_sm[r] = 2.0 + @as(f32, @floatFromInt(r % 4)) * 0.25;
+    }
+    for (0..cols) |c| ics[c] = @bitCast(@as(f16, @floatCast(0.5 + @as(f32, @floatFromInt(c % 8)) * 0.0625)));
+
+    var w13_blobs: [n_exp][]align(64) u8 = undefined;
+    var w2_blobs: [n_exp][]align(64) u8 = undefined;
+    var init_e: usize = 0;
+    defer for (0..init_e) |e| {
+        allocator.free(w13_blobs[e]);
+        allocator.free(w2_blobs[e]);
+    };
+    const w13_codes = try allocator.alloc(u32, n_rt * n_kt * w13_nw);
+    defer allocator.free(w13_codes);
+    const w2_codes = try allocator.alloc(u32, n_rt * n_kt * w2_nw);
+    defer allocator.free(w2_codes);
+
+    for (0..n_exp) |e| {
+        for (w13_codes, 0..) |*w, i| w.* = @truncate((e + 1) *% 2654435761 +% i);
+        for (w2_codes, 0..) |*w, i| w.* = @truncate((e + 9) *% 2246822519 +% i);
+        w13_blobs[e] = try hi2_v7_loader.buildBlobBytes(allocator, .{
+            .rows = rows,
+            .cols = cols,
+            .uniform_cid = w13_cid,
+            .is_soa = false,
+            .outer_svh = false,
+            .blk_k = 64,
+            .rot_in = 128,
+            .rot_out = 1,
+            .codes = w13_codes,
+            .row_scale = w13_rs,
+            .exp_u4 = exp_u4,
+            .out_idx = &out_idx,
+            .out_w = out_w,
+            .out_scale = out_sc,
+        });
+        w2_blobs[e] = try hi2_v7_loader.buildBlobBytes(allocator, .{
+            .rows = rows,
+            .cols = cols,
+            .uniform_cid = w2_cid,
+            .is_soa = false,
+            .outer_svh = true,
+            .blk_k = 0,
+            .rot_in = 128,
+            .rot_out = 128,
+            .codes = w2_codes,
+            .row_scale = w2_rs,
+        });
+        init_e += 1;
+    }
+
+    var specs: [n_exp]Hi2V7ExpertSpec = undefined;
+    for (0..n_exp) |e| {
+        specs[e] = .{
+            .w13 = .{
+                .blob = w13_blobs[e],
+                .qad_scale_mult = w13_sm,
+                .inv_col_scale = ics,
+            },
+            .w2 = .{
+                .blob = w2_blobs[e],
+                .qad_scale_mult = w2_sm,
+                .inv_col_scale = ics,
+            },
+        };
+    }
+
+    var pager = try MoeExpertPager.initFromHi2V7Specs(allocator, null, null, &.{&specs}, .{
+        .vram_slots_per_layer = 2,
+        .min_slots_per_layer = 2,
+        .shared_vram_slab = false,
+        .non_inclusive = false,
+    });
+    defer pager.deinit();
+
+    var emu_w13: [n_exp]abi.Hix2Hi2V7Desc = @splat(std.mem.zeroes(abi.Hix2Hi2V7Desc));
+    var emu_w2: [n_exp]abi.Hix2Hi2V7Desc = @splat(std.mem.zeroes(abi.Hix2Hi2V7Desc));
+    pager.attachHostEmuHi2V7Descs(0, &emu_w13, &emu_w2);
+
+    const meta0 = pager.getExpertMeta(0, 0);
+    try std.testing.expect(meta0.isV7());
+    try std.testing.expect(!meta0.supportsCpuColdEval());
+    try std.testing.expect((meta0.w13.codes_rel & 63) == 0);
+    try std.testing.expect((meta0.w13.row_scale_rel & 63) == 0);
+    try std.testing.expect((meta0.w13.v7.?.qad_scale_mult_rel & 63) == 0);
+    try std.testing.expect((meta0.w13.v7.?.exp_u4_rel & 63) == 0);
+    try std.testing.expect((meta0.w13.v7.?.out_idx_rel & 63) == 0);
+    try std.testing.expect((meta0.w13.v7.?.out_w_rel & 63) == 0);
+    try std.testing.expect((meta0.w13.v7.?.out_scale_rel & 63) == 0);
+    try std.testing.expect((meta0.w13.v7.?.inv_col_scale_rel & 63) == 0);
+    try std.testing.expect((meta0.w2.codes_rel & 63) == 0);
+    try std.testing.expect(meta0.w2.v7.?.outer_svh_post_unrot);
+    try std.testing.expectEqual(@as(usize, rows * @sizeOf(f32)), meta0.w2.v7.?.post_unrot_scale_len);
+    try std.testing.expect((meta0.w2.v7.?.post_unrot_scale_rel & 63) == 0);
+    try std.testing.expectEqual(@as(usize, 0), pager.core.layers[0].pool.cfg.page_bytes & 255);
+
+    // Load experts {0, 1}, then force eviction through {2, 3}, {4, 5}, {6, 7}, and reload {0, 1}.
+    try pager.prepareLayerExperts(0, &.{ 0, 1 }, null);
+    const va0_first = pager.getExpertActiveSlotVa(0, 0).?;
+    try std.testing.expectEqual(va0_first + meta0.w13.codes_rel, emu_w13[0].codes_va);
+    try std.testing.expectEqual(va0_first + meta0.w13.row_scale_rel, emu_w13[0].row_scale_va);
+    try std.testing.expectEqual(va0_first + meta0.w13.v7.?.qad_scale_mult_rel, emu_w13[0].qad_scale_mult_va);
+    try std.testing.expect((emu_w13[0].flags & abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT) != 0);
+    try std.testing.expectEqual(va0_first + meta0.w13.v7.?.exp_u4_rel, emu_w13[0].exp_u4_va);
+    try std.testing.expectEqual(va0_first + meta0.w13.v7.?.out_idx_rel, emu_w13[0].out_idx_va);
+    try std.testing.expectEqual(va0_first + meta0.w13.v7.?.out_w_rel, emu_w13[0].out_w_va);
+    try std.testing.expectEqual(va0_first + meta0.w13.v7.?.out_scale_rel, emu_w13[0].out_scale_va);
+
+    // OUTER_SVH + rot_out == 128 zeroes row_scale_va/qad_scale_mult_va in the descriptor
+    // and exposes pre-multiplied row_scale * qad_scale_mult via Hi2V7Mat.post_unrot_scale_va.
+    try std.testing.expectEqual(@as(u64, 0), emu_w2[0].row_scale_va);
+    try std.testing.expectEqual(@as(u64, 0), emu_w2[0].qad_scale_mult_va);
+    try std.testing.expectEqual(@as(u32, 0), emu_w2[0].flags & abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT);
+    const mat2_0 = meta0.makeHi2V7MatW2(va0_first, 0xCAFE_0000);
+    try std.testing.expectEqual(va0_first + meta0.w2.v7.?.post_unrot_scale_rel, mat2_0.post_unrot_scale_va);
+    try std.testing.expectEqual(va0_first + meta0.w2.v7.?.inv_col_scale_rel, mat2_0.inv_col_scale_va);
+
+    // Verify pre-multiplied post_unrot_scale bytes inside the VRAM slot.
+    const slot0_ptr: [*]const u8 = @ptrFromInt(va0_first);
+    const post_off: usize = @intCast(meta0.w2.v7.?.post_unrot_scale_rel);
+    for (0..rows) |r| {
+        const got: f32 = @bitCast(std.mem.readInt(u32, slot0_ptr[post_off + r * 4 ..][0..4], .little));
+        try std.testing.expectApproxEqAbs(w2_rs[r] * w2_sm[r], got, 1e-6);
+    }
+
+    // Evict experts {0, 1} by paging through all remaining experts; reload {1, 0} swapped into slots.
+    try pager.prepareLayerExperts(0, &.{ 2, 3 }, null);
+    try pager.prepareLayerExperts(0, &.{ 4, 5 }, null);
+    try pager.prepareLayerExperts(0, &.{ 6, 7 }, null);
+    try pager.prepareLayerExperts(0, &.{ 1, 0 }, null);
+
+    const va0_second = pager.getExpertActiveSlotVa(0, 0).?;
+    const va1_second = pager.getExpertActiveSlotVa(0, 1).?;
+    try std.testing.expect(va0_second != va1_second);
+    try std.testing.expectEqual(va0_second + meta0.w13.codes_rel, emu_w13[0].codes_va);
+    try std.testing.expectEqual(va0_second + meta0.w13.v7.?.out_w_rel, emu_w13[0].out_w_va);
+    try std.testing.expectEqual(va0_second + meta0.w2.codes_rel, emu_w2[0].codes_va);
+    const meta1 = pager.getExpertMeta(0, 1);
+    const mat1_13 = meta1.makeHi2V7MatW13(va1_second, 0xBEEF_0000);
+    try std.testing.expectEqual(va1_second + meta1.w13.v7.?.inv_col_scale_rel, mat1_13.inv_col_scale_va);
+    try std.testing.expectEqual(va1_second + meta1.w13.v7.?.qad_scale_mult_rel, mat1_13.qad_scale_mult_va);
+    // Verify reloaded expert 0 codes match original bit-for-bit.
+    const slot0_reloaded: [*]const u8 = @ptrFromInt(va0_second);
+    const v0_parsed = try hi2_v7.parseBlob(w13_blobs[0]);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(v0_parsed.codes), slot0_reloaded[0..meta0.w13.v7.?.codes_len]);
+    try std.testing.expect(pager.snapshotStats().evictions_clean >= 4);
+}
+
+test "HI2BLOB7 MoeExpertPager preserves fixed resident sidecars across eviction/reload" {
+    const allocator = std.testing.allocator;
+    const n_exp: usize = 4;
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+    const n_rt: usize = rows / hi2_v7.TILE_H_V7;
+    const n_kt: usize = cols / hi2_v7.TILE_W_V7;
+    const nw: usize = 28; // cid=38
+
+    const codes = try allocator.alloc(u32, n_rt * n_kt * nw);
+    defer allocator.free(codes);
+    @memset(codes, 0x12345678);
+    const rs: [rows]f32 = @splat(0.125);
+    const sm: [rows]f32 = @splat(1.25);
+    const ics: [cols]u16 = @splat(@bitCast(@as(f16, 1.0)));
+    const out_idx = [_]u16{ 0, 4, 8, 12 };
+    const out_w: [rows * 4]i8 = @splat(3);
+    const out_sc: [rows]u16 = @splat(@bitCast(@as(f16, 0.5)));
+    const exp_u4: [rows * (cols / 64) / 2]u8 = @splat(0x22);
+
+    const b13 = try hi2_v7_loader.buildBlobBytes(allocator, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = 38,
+        .blk_k = 64,
+        .rot_in = 128,
+        .rot_out = 1,
+        .codes = codes,
+        .row_scale = &rs,
+        .exp_u4 = &exp_u4,
+        .out_idx = &out_idx,
+        .out_w = &out_w,
+        .out_scale = &out_sc,
+    });
+    defer allocator.free(b13);
+    const b2 = try hi2_v7_loader.buildBlobBytes(allocator, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = 38,
+        .outer_svh = true,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 128,
+        .codes = codes,
+        .row_scale = &rs,
+    });
+    defer allocator.free(b2);
+
+    const fixed_rs: u64 = 0x1111_0000;
+    const fixed_sm: u64 = 0x2222_0000;
+    const fixed_post: u64 = 0x3333_0000;
+    const fixed_exp: u64 = 0x4444_0000;
+    const fixed_oi: u64 = 0x5555_0000;
+    const fixed_ow: u64 = 0x6666_0000;
+    const fixed_os: u64 = 0x7777_0000;
+    const fixed_ics: u64 = 0x8888_0000;
+
+    var specs_pinned: [n_exp]Hi2V7ExpertSpec = undefined;
+    var specs_paged: [n_exp]Hi2V7ExpertSpec = undefined;
+    for (0..n_exp) |e| {
+        const off = @as(u64, e) * 0x100;
+        specs_pinned[e] = .{
+            .w13 = .{
+                .blob = b13,
+                .qad_scale_mult = &sm,
+                .inv_col_scale = &ics,
+                .fixed_row_scale_va = fixed_rs + off,
+                .fixed_qad_scale_mult_va = fixed_sm + off,
+                .fixed_exp_u4_va = fixed_exp + off,
+                .fixed_out_idx_va = fixed_oi + off,
+                .fixed_out_w_va = fixed_ow + off,
+                .fixed_out_scale_va = fixed_os + off,
+                .fixed_inv_col_scale_va = fixed_ics + off,
+            },
+            .w2 = .{
+                .blob = b2,
+                .qad_scale_mult = &sm,
+                .inv_col_scale = &ics,
+                .fixed_row_scale_va = fixed_rs + 0x1000 + off,
+                .fixed_qad_scale_mult_va = fixed_sm + 0x1000 + off,
+                .fixed_post_unrot_scale_va = fixed_post + off,
+                .fixed_inv_col_scale_va = fixed_ics + 0x1000 + off,
+            },
+        };
+        specs_paged[e] = .{
+            .w13 = .{ .blob = b13, .qad_scale_mult = &sm, .inv_col_scale = &ics },
+            .w2 = .{ .blob = b2, .qad_scale_mult = &sm, .inv_col_scale = &ics },
+        };
+    }
+
+    const l_pinned = try Hi2V7SpecCopyCtx.sliceToLayout(specs_pinned[0].w13);
+    const l_paged = try Hi2V7SpecCopyCtx.sliceToLayout(specs_paged[0].w13);
+    const m_pinned = try SliceRelMeta.parseHi2V7(l_pinned, 0);
+    const m_paged = try SliceRelMeta.parseHi2V7(l_paged, 0);
+    try std.testing.expect(m_pinned.total_bytes < m_paged.total_bytes);
+
+    var pager = try MoeExpertPager.initFromHi2V7Specs(allocator, null, null, &.{&specs_pinned}, .{
+        .vram_slots_per_layer = 2,
+        .min_slots_per_layer = 2,
+        .shared_vram_slab = false,
+        .non_inclusive = false,
+    });
+    defer pager.deinit();
+
+    var emu_w13: [n_exp]abi.Hix2Hi2V7Desc = @splat(std.mem.zeroes(abi.Hix2Hi2V7Desc));
+    var emu_w2: [n_exp]abi.Hix2Hi2V7Desc = @splat(std.mem.zeroes(abi.Hix2Hi2V7Desc));
+    pager.attachHostEmuHi2V7Descs(0, &emu_w13, &emu_w2);
+
+    try pager.prepareLayerExperts(0, &.{ 0, 1 }, null);
+    try pager.prepareLayerExperts(0, &.{ 2, 3 }, null);
+    try pager.prepareLayerExperts(0, &.{ 0, 1 }, null);
+
+    try std.testing.expectEqual(fixed_rs, emu_w13[0].row_scale_va);
+    try std.testing.expectEqual(fixed_sm, emu_w13[0].qad_scale_mult_va);
+    try std.testing.expectEqual(fixed_exp, emu_w13[0].exp_u4_va);
+    try std.testing.expectEqual(fixed_oi, emu_w13[0].out_idx_va);
+    try std.testing.expectEqual(fixed_ow, emu_w13[0].out_w_va);
+    try std.testing.expectEqual(fixed_os, emu_w13[0].out_scale_va);
+
+    const va0 = pager.getExpertActiveSlotVa(0, 0).?;
+    const mat13 = pager.getExpertMeta(0, 0).makeHi2V7MatW13(va0, 0xAAAA);
+    const mat2 = pager.getExpertMeta(0, 0).makeHi2V7MatW2(va0, 0xBBBB);
+    try std.testing.expectEqual(fixed_ics, mat13.inv_col_scale_va);
+    try std.testing.expectEqual(fixed_post, mat2.post_unrot_scale_va);
+    try std.testing.expectEqual(fixed_ics + 0x1000, mat2.inv_col_scale_va);
+    try std.testing.expectEqual(@as(u64, 0), emu_w2[0].row_scale_va);
+    try std.testing.expectEqual(@as(u64, 0), emu_w2[0].qad_scale_mult_va);
+}
+
+test "HI2BLOB7 layout validation rejects invalid draft_u2 and multi-slice headers" {
+    const allocator = std.testing.allocator;
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+    const codes = try allocator.alloc(u32, (rows / 16) * (cols / 16) * 16);
+    defer allocator.free(codes);
+    @memset(codes, 0);
+    const rs: [rows]f32 = @splat(1.0);
+    const draft_blob = try hi2_v7_loader.buildBlobBytes(allocator, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = hi2_v7.V7_DRAFT_U2_CODE_ID,
+        .outer_svh = false,
+        .rot_in = 128,
+        .rot_out = 1,
+        .codes = codes,
+        .row_scale = &rs,
+    });
+    defer allocator.free(draft_blob);
+    const view = try hi2_v7.parseBlob(draft_blob);
+
+    // Missing draft_scale / draft_zp must fail.
+    try std.testing.expectError(error.InvalidDraftU2Params, hi2V7LayoutFromHeader(&view.hdr, null, 0, 0, 0, 0));
+
+    // OUTER_SVH + rot_out == 128 on draft_u2 must fail.
+    var bad_hdr = view.hdr;
+    bad_hdr.flags |= hi2_v7.BLOB_FLAG_OUTER_SVH;
+    bad_hdr.rot_out = 128;
+    try std.testing.expectError(error.UnsupportedHi2V7Rotation, hi2V7LayoutFromHeader(&bad_hdr, null, 0, rows * 2, rows * 2, 0));
+
+    // num_slices != 1 must fail.
+    var multi_hdr = view.hdr;
+    multi_hdr.num_slices = 2;
+    try std.testing.expectError(error.UnsupportedHi2V7Slices, hi2V7LayoutFromHeader(&multi_hdr, null, 0, rows * 2, rows * 2, 0));
+}
+
+test "HI2BLOB7 dual-stage prefill tracks active_slot_va and clears non-cached entries on release" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 4;
+    const n_exp: usize = 8;
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+    const codes = try allocator.alloc(u32, (rows / 16) * (cols / 16) * 28);
+    defer allocator.free(codes);
+    @memset(codes, 0x5A5A5A5A);
+    const rs: [rows]f32 = @splat(0.5);
+    const sm: [rows]f32 = @splat(2.0);
+    const blob = try hi2_v7_loader.buildBlobBytes(allocator, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = 38,
+        .outer_svh = true,
+        .rot_in = 128,
+        .rot_out = 128,
+        .codes = codes,
+        .row_scale = &rs,
+    });
+    defer allocator.free(blob);
+
+    var specs: [n_layers][n_exp]Hi2V7ExpertSpec = undefined;
+    var spec_slices: [n_layers][]const Hi2V7ExpertSpec = undefined;
+    for (0..n_layers) |l| {
+        for (0..n_exp) |e| {
+            specs[l][e] = .{
+                .w13 = .{ .blob = blob, .qad_scale_mult = &sm },
+                .w2 = .{ .blob = blob, .qad_scale_mult = &sm },
+            };
+        }
+        spec_slices[l] = &specs[l];
+    }
+
+    var mock = TestMockEpHal{ .allocator = allocator, .sdma_ok = true };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &TestMockEpHal.vtable };
+    const qc = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+    var pager = try MoeExpertPager.initFromHi2V7Specs(allocator, dev, qc, &spec_slices, .{
+        .vram_slots_total = 28,
+        .min_slots_per_layer = 2,
+        .shared_vram_slab = true,
+        .non_inclusive = false,
+    });
+    defer pager.deinit();
+    try std.testing.expect(pager.canUsePrefillDualStage());
+
+    const d13_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2Hi2V7Desc), .host_pinned);
+    const d2_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2Hi2V7Desc), .host_pinned);
+    for (0..n_layers) |l| pager.attachLayerDescTables(l, d13_buf, 0, d2_buf, 0);
+
+    try pager.drainAllPoolsAndUnpin();
+    try pager.beginPrefillColdStage(0);
+    // Every expert in layer 0 must have a live active_slot_va during prefill stage.
+    const dev_w2_descs: [*]const abi.Hix2Hi2V7Desc = @ptrCast(@alignCast(d2_buf.host_ptr.?));
+    for (0..n_exp) |e| {
+        const va = pager.getExpertActiveSlotVa(0, @intCast(e)).?;
+        try std.testing.expectEqual(va + pager.getExpertMeta(0, @intCast(e)).w2.codes_rel, dev_w2_descs[e].codes_va);
+        try std.testing.expectEqual(@as(u64, 0), dev_w2_descs[e].row_scale_va);
+    }
+    try pager.waitPrefillColdStage(0, qc);
+    try pager.releasePrefillColdStage(0, qc);
+    try pager.drainPrefillColdStage(qc);
+
+    // Non-permanent-resident experts (cached_slot_va == 0) must clear active_slot_va after release.
+    for (0..n_exp) |e| {
+        if (pager.core.layers[0].cached_slot_va[e] == 0) {
+            try std.testing.expectEqual(@as(?u64, null), pager.getExpertActiveSlotVa(0, @intCast(e)));
+        }
+    }
 }

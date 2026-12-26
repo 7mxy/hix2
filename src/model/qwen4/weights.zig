@@ -9,6 +9,7 @@ const KvPagerMod = @import("../../mem/kv_pager.zig");
 const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
+const safetensors = @import("../../loader/safetensors.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
 const df_weights = @import("../../loader/dflash2_weights.zig");
 const solospec_adapter = @import("../../loader/solospec_adapter.zig");
@@ -125,19 +126,36 @@ pub fn readPackVramInfoEx(
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
     const vis_bytes = visionVramBytes(&mc, !no_vision and stream.getEntry("vis.patch_w") != null);
     const hc_i8_bytes = computeHcI8Overhead(&mc, sh);
-    const min_moe_pool_per_slot_bytes: u64 = if (w == 1 and mc.quant_format == .hi2_v5_0 and mc.n_routed_experts > 0) blk_min: {
-        if (try Qwen4Weights.measureStreamedV5PageBytesFromStream(
-            allocator,
-            &stream,
-            null,
-            @intCast(mc.num_hidden_layers),
-            @intCast(mc.n_routed_experts),
-            "hi2v5blob",
-        )) |pb_per_layer| {
-            defer allocator.free(pb_per_layer);
-            var max_pb: u64 = 0;
-            for (pb_per_layer) |pb| max_pb = @max(max_pb, pb);
-            break :blk_min @as(u64, pb_per_layer.len) * max_pb;
+    const min_moe_pool_per_slot_bytes: u64 = if (w == 1 and mc.n_routed_experts > 0) blk_min: {
+        if (has_v7_pack) {
+            if (try Qwen4Weights.measureStreamedHi2V7PageBytesFromStream(
+                allocator,
+                &stream,
+                null,
+                @intCast(mc.num_hidden_layers),
+                @intCast(mc.n_routed_experts),
+            )) |pb_per_layer| {
+                defer allocator.free(pb_per_layer);
+                var max_pb: u64 = 0;
+                for (pb_per_layer) |pb| max_pb = @max(max_pb, pb);
+                break :blk_min @as(u64, pb_per_layer.len) * max_pb;
+            }
+            break :blk_min 0;
+        }
+        if (mc.quant_format == .hi2_v5_0) {
+            if (try Qwen4Weights.measureStreamedV5PageBytesFromStream(
+                allocator,
+                &stream,
+                null,
+                @intCast(mc.num_hidden_layers),
+                @intCast(mc.n_routed_experts),
+                "hi2v5blob",
+            )) |pb_per_layer| {
+                defer allocator.free(pb_per_layer);
+                var max_pb: u64 = 0;
+                for (pb_per_layer) |pb| max_pb = @max(max_pb, pb);
+                break :blk_min @as(u64, pb_per_layer.len) * max_pb;
+            }
         }
         break :blk_min 0;
     } else 0;
@@ -2925,6 +2943,226 @@ pub const Qwen4Weights = struct {
         return true;
     }
 
+    const Hi2V7PackLayerCopyCtx = struct {
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        layer_idx: usize,
+
+        fn readOptionalTypedBytes(
+            self: *const @This(),
+            base: []const u8,
+            suffix: []const u8,
+            want_dtype: safetensors.DType,
+            elem_bytes: usize,
+        ) !?[]u8 {
+            var nbuf: [320]u8 = undefined;
+            const name = try std.fmt.bufPrint(&nbuf, "{s}{s}", .{ base, suffix });
+            const ent = self.sref.getEntry(name) orelse return null;
+            if (ent.dtype != want_dtype) return error.UnexpectedDType;
+            const nbytes: usize = @intCast(ent.byte_len);
+            if ((nbytes % elem_bytes) != 0) return error.UnexpectedShape;
+            const buf = try self.allocator.alloc(u8, nbytes);
+            errdefer self.allocator.free(buf);
+            try loadStreamRange(self.sref, self.mm_opt, ent, 0, buf);
+            return buf;
+        }
+
+        fn copy(
+            ctx_ptr: *const anyopaque,
+            eid: usize,
+            is_w13: bool,
+            dst: expert_pager.Hi2V7SliceDst,
+        ) anyerror!void {
+            const self: *const @This() = @ptrCast(@alignCast(ctx_ptr));
+            var bbuf: [256]u8 = undefined;
+            var nbuf: [320]u8 = undefined;
+            const base = try std.fmt.bufPrint(&bbuf, "L{d}.moe.e{d}.{s}", .{
+                self.layer_idx,
+                eid,
+                if (is_w13) "w13" else "w2",
+            });
+            const blob_name = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7blob", .{base});
+            const ent = self.sref.getEntry(blob_name) orelse return error.MissingPackEntry;
+            if (ent.dtype != .u8 and ent.dtype != .i8) return error.UnexpectedDType;
+            const blob_buf = try self.allocator.alignedAlloc(u8, .fromByteUnits(64), @intCast(ent.byte_len));
+            defer self.allocator.free(blob_buf);
+            try loadStreamRange(self.sref, self.mm_opt, ent, 0, blob_buf);
+
+            const view = try hi2_v7.parseBlob(blob_buf);
+            for (view.row_scale) |v| if (!std.math.isFinite(v)) return error.NonFiniteHi2V7Scale;
+
+            const codes_bytes = std.mem.sliceAsBytes(view.codes);
+            if (codes_bytes.len != dst.codes.len) return error.LengthMismatch;
+            @memcpy(dst.codes, codes_bytes);
+
+            if (dst.row_scale.len > 0) {
+                const rs_bytes = std.mem.sliceAsBytes(view.row_scale);
+                if (rs_bytes.len != dst.row_scale.len) return error.LengthMismatch;
+                @memcpy(dst.row_scale, rs_bytes);
+            }
+            if (dst.qad_scale_mult.len > 0 or dst.post_unrot_scale.len > 0) {
+                const sm_buf = (try self.readOptionalTypedBytes(base, ".hi2v7_scale_mult", .f32, @sizeOf(f32))) orelse return error.MissingPackEntry;
+                defer self.allocator.free(sm_buf);
+                const n_rows = sm_buf.len / @sizeOf(f32);
+                if (n_rows != view.row_scale.len) return error.UnexpectedShape;
+                for (0..n_rows) |i| {
+                    const mult: f32 = @bitCast(std.mem.readInt(u32, sm_buf[i * 4 ..][0..4], .little));
+                    if (!std.math.isFinite(mult)) return error.NonFiniteHi2V7Scale;
+                    if (dst.post_unrot_scale.len > 0) {
+                        const prod = view.row_scale[i] * mult;
+                        if (!std.math.isFinite(prod)) return error.NonFiniteHi2V7Scale;
+                        std.mem.writeInt(u32, dst.post_unrot_scale[i * 4 ..][0..4], @bitCast(prod), .little);
+                    }
+                }
+                if (dst.qad_scale_mult.len > 0) {
+                    if (sm_buf.len != dst.qad_scale_mult.len) return error.LengthMismatch;
+                    @memcpy(dst.qad_scale_mult, sm_buf);
+                }
+            }
+            if (dst.exp_u4.len > 0) {
+                if (view.exp_u4.len != dst.exp_u4.len) return error.LengthMismatch;
+                @memcpy(dst.exp_u4, view.exp_u4);
+            }
+            if (dst.out_idx.len > 0) {
+                const oi_bytes = std.mem.sliceAsBytes(view.out_idx);
+                if (oi_bytes.len != dst.out_idx.len) return error.LengthMismatch;
+                @memcpy(dst.out_idx, oi_bytes);
+            }
+            if (dst.out_w.len > 0) {
+                const ow_bytes = std.mem.sliceAsBytes(view.out_w);
+                if (ow_bytes.len != dst.out_w.len) return error.LengthMismatch;
+                @memcpy(dst.out_w, ow_bytes);
+            }
+            if (dst.out_scale.len > 0) {
+                const os_bytes = std.mem.sliceAsBytes(view.out_scale);
+                if (os_bytes.len != dst.out_scale.len) return error.LengthMismatch;
+                @memcpy(dst.out_scale, os_bytes);
+            }
+            if (dst.draft_scale.len > 0 or dst.draft_zp.len > 0) {
+                const ds_buf = (try self.readOptionalTypedBytes(base, ".hi2v7_draft_scale", .f16, @sizeOf(u16))) orelse return error.MissingDraftU2Params;
+                defer self.allocator.free(ds_buf);
+                const dz_buf = (try self.readOptionalTypedBytes(base, ".hi2v7_draft_zp", .f16, @sizeOf(u16))) orelse return error.MissingDraftU2Params;
+                defer self.allocator.free(dz_buf);
+                if (ds_buf.len != dz_buf.len) return error.InvalidDraftU2Params;
+                const n_p = ds_buf.len / @sizeOf(u16);
+                for (0..n_p) |i| {
+                    const p = hi2_v7.DraftU2GroupParams{
+                        .scale = std.mem.readInt(u16, ds_buf[i * 2 ..][0..2], .little),
+                        .zp = std.mem.readInt(u16, dz_buf[i * 2 ..][0..2], .little),
+                    };
+                    try p.validate();
+                }
+                if (dst.draft_scale.len > 0) {
+                    if (ds_buf.len != dst.draft_scale.len) return error.LengthMismatch;
+                    @memcpy(dst.draft_scale, ds_buf);
+                }
+                if (dst.draft_zp.len > 0) {
+                    if (dz_buf.len != dst.draft_zp.len) return error.LengthMismatch;
+                    @memcpy(dst.draft_zp, dz_buf);
+                }
+            }
+            if (dst.inv_col_scale.len > 0) {
+                const ics_buf = (try self.readOptionalTypedBytes(base, ".hi2v7_inv_col_scale", .f16, @sizeOf(u16))) orelse return error.MissingPackEntry;
+                defer self.allocator.free(ics_buf);
+                const n_c = ics_buf.len / @sizeOf(u16);
+                for (0..n_c) |i| {
+                    const h: f16 = @bitCast(std.mem.readInt(u16, ics_buf[i * 2 ..][0..2], .little));
+                    if (!std.math.isFinite(h)) return error.NonFiniteHi2V7Scale;
+                }
+                if (ics_buf.len != dst.inv_col_scale.len) return error.LengthMismatch;
+                @memcpy(dst.inv_col_scale, ics_buf);
+            }
+        }
+    };
+
+    fn readHi2V7ExpertSliceLayoutFromStream(
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        layer_idx: usize,
+        eid: usize,
+        is_w13: bool,
+    ) !?expert_pager.Hi2V7SliceLayout {
+        var bbuf: [256]u8 = undefined;
+        var nbuf: [320]u8 = undefined;
+        const base = try std.fmt.bufPrint(&bbuf, "L{d}.moe.e{d}.{s}", .{
+            layer_idx,
+            eid,
+            if (is_w13) "w13" else "w2",
+        });
+        const ent = sref.getEntry(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7blob", .{base})) orelse return null;
+        if (ent.dtype != .u8 and ent.dtype != .i8) return error.UnexpectedDType;
+        if (ent.byte_len < @sizeOf(hi2_v7.Hi2V7BlobHeader)) return error.TruncatedHi2V7Blob;
+
+        var hdr_bytes: [@sizeOf(hi2_v7.Hi2V7BlobHeader)]u8 = undefined;
+        try loadStreamRange(sref, mm_opt, ent, 0, &hdr_bytes);
+        var hdr: hi2_v7.Hi2V7BlobHeader = undefined;
+        @memcpy(std.mem.asBytes(&hdr), &hdr_bytes);
+
+        var lut_opt: ?[16]i8 = null;
+        if ((hdr.flags & hi2_v7.BLOB_FLAG_HAS_W4NL_LUT) != 0) {
+            if (hdr.w4nl_lut_off < @sizeOf(hi2_v7.Hi2V7BlobHeader) or
+                (hdr.w4nl_lut_off & 63) != 0 or
+                hdr.w4nl_lut_off + 16 > ent.byte_len)
+            {
+                return error.InvalidBlobSectionOffset;
+            }
+            var lut_bytes: [16]u8 = undefined;
+            try loadStreamRange(sref, mm_opt, ent, hdr.w4nl_lut_off, &lut_bytes);
+            const lut: [16]i8 = @bitCast(lut_bytes);
+            try hi2_v7.validateW4nlLut(lut);
+            lut_opt = lut;
+        }
+
+        const sm_len: usize = if (sref.getEntry(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_scale_mult", .{base}))) |e| blk: {
+            if (e.dtype != .f32) return error.UnexpectedDType;
+            break :blk @intCast(e.byte_len);
+        } else 0;
+        const ds_len: usize = if (sref.getEntry(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_draft_scale", .{base}))) |e| blk: {
+            if (e.dtype != .f16) return error.UnexpectedDType;
+            break :blk @intCast(e.byte_len);
+        } else 0;
+        const dz_len: usize = if (sref.getEntry(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_draft_zp", .{base}))) |e| blk: {
+            if (e.dtype != .f16) return error.UnexpectedDType;
+            break :blk @intCast(e.byte_len);
+        } else 0;
+        const ics_len: usize = if (sref.getEntry(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_inv_col_scale", .{base}))) |e| blk: {
+            if (e.dtype != .f16) return error.UnexpectedDType;
+            break :blk @intCast(e.byte_len);
+        } else 0;
+
+        return try expert_pager.hi2V7LayoutFromHeader(&hdr, lut_opt, sm_len, ds_len, dz_len, ics_len);
+    }
+
+    pub fn measureStreamedHi2V7PageBytesFromStream(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        num_layers: usize,
+        n_exp: usize,
+    ) !?[]usize {
+        if (num_layers == 0 or n_exp == 0) return null;
+        const pb_per_layer = try allocator.alloc(usize, num_layers);
+        errdefer allocator.free(pb_per_layer);
+        for (0..num_layers) |l| {
+            var max_slab_l: usize = 256;
+            for (0..n_exp) |e| {
+                const l13 = (try readHi2V7ExpertSliceLayoutFromStream(sref, mm_opt, l, e, true)) orelse {
+                    allocator.free(pb_per_layer);
+                    return null;
+                };
+                const l2 = (try readHi2V7ExpertSliceLayoutFromStream(sref, mm_opt, l, e, false)) orelse {
+                    allocator.free(pb_per_layer);
+                    return null;
+                };
+                const sb = try expert_pager.computeHi2V7ExpertSlabBytes(.{ .w13 = l13, .w2 = l2 });
+                max_slab_l = @max(max_slab_l, sb);
+            }
+            pb_per_layer[l] = max_slab_l;
+        }
+        return pb_per_layer;
+    }
+
     pub fn measureStreamedPageBytesForConfig(
         allocator: std.mem.Allocator,
         sref: *const hix2pack.Hix2PackStream,
@@ -2936,6 +3174,16 @@ pub const Qwen4Weights = struct {
         if (mc.n_routed_experts == 0) return null;
         const w: u32 = @max(@as(u32, 1), tp_world);
         if (tp_rank >= w) return error.InvalidTpRank;
+        if (sref.getEntry("lm_head.hi2v7blob") != null) {
+            if (w > 1) return null;
+            return try measureStreamedHi2V7PageBytesFromStream(
+                allocator,
+                sref,
+                mm_opt,
+                @intCast(mc.num_hidden_layers),
+                @intCast(mc.n_routed_experts),
+            );
+        }
         const is_v6 = mc.quant_format.isHi2V6();
         const is_ggml = mc.quant_format.isGgml();
         const blob_ext: []const u8 = if (is_ggml) "ggmlblob" else if (is_v6) "hi2v6blob" else "hi2v5blob";
@@ -3213,8 +3461,8 @@ pub const Qwen4Weights = struct {
             "hi2v5blob";
 
         const offload_moe = cfg.moeOffloadEnabled();
-        if (has_v7_pack and offload_moe) {
-            return error.UnsupportedHi2V7Offload;
+        if (has_v7_pack and offload_moe and tp_world > 1) {
+            return error.UnsupportedHi2V7TpSharding;
         }
         const gfx_tgt = device.gfxTarget(dev_idx);
         const is_rdna1 = (gfx_tgt >= 100100 and gfx_tgt < 100300);
@@ -3237,18 +3485,28 @@ pub const Qwen4Weights = struct {
         }
 
         const num_layers: usize = @intCast(mc.num_hidden_layers);
-        const stream_moe = offload_moe and tp_world == 1 and mc.quant_format == .hi2_v5_0;
-        const streamed_pb_per_layer: ?[]usize = if (stream_moe)
-            (try measureStreamedV5PageBytesFromStream(
+        const has_v7_experts_pack = has_v7_pack and mc.n_routed_experts > 0 and
+            (stream.getEntry("L0.moe.e0.w13.hi2v7blob") != null);
+        const stream_moe = offload_moe and tp_world == 1 and (has_v7_experts_pack or mc.quant_format == .hi2_v5_0);
+        const streamed_pb_per_layer: ?[]usize = if (stream_moe) blk_pb: {
+            if (has_v7_experts_pack) {
+                break :blk_pb (try measureStreamedHi2V7PageBytesFromStream(
+                    allocator,
+                    &stream,
+                    mapped_pack,
+                    num_layers,
+                    @intCast(mc.n_routed_experts),
+                )) orelse return error.InvalidBlob;
+            }
+            break :blk_pb (try measureStreamedV5PageBytesFromStream(
                 allocator,
                 &stream,
                 mapped_pack,
                 num_layers,
                 @intCast(mc.n_routed_experts),
                 blob_ext,
-            )) orelse return error.InvalidBlob
-        else
-            null;
+            )) orelse return error.InvalidBlob;
+        } else null;
         defer if (streamed_pb_per_layer) |pb| allocator.free(pb);
 
         const pager_cfg_plan = expert_pager.MoeOffloadConfig{
@@ -3731,7 +3989,78 @@ pub const Qwen4Weights = struct {
                 if (v7_w2_opt) |sl| allocator.free(sl);
             }
 
-            const w13_res: V5DescsOnlyRes = if (has_v7_experts) blk_v7_13: {
+            var v7_paged_w13: ?V5DescsOnlyRes = null;
+            var v7_paged_w2: ?V5DescsOnlyRes = null;
+            if (has_v7_experts and self.expert_pager != null) {
+                if (tp_world > 1) return error.UnsupportedHi2V7TpSharding;
+                const n_e: usize = @intCast(mc.n_routed_experts);
+                const layouts = try allocator.alloc(expert_pager.Hi2V7ExpertLayout, n_e);
+                defer allocator.free(layouts);
+                for (0..n_e) |e| {
+                    const l13 = (try readHi2V7ExpertSliceLayoutFromStream(&(self.stream.?), self.mapped_pack, l, e, true)) orelse return error.MissingPackEntry;
+                    const l2 = (try readHi2V7ExpertSliceLayoutFromStream(&(self.stream.?), self.mapped_pack, l, e, false)) orelse return error.MissingPackEntry;
+                    layouts[e] = .{ .w13 = l13, .w2 = l2 };
+                }
+                const desc_tbl_bytes = n_e * @sizeOf(abi.Hix2Hi2V7Desc);
+                const descs13_sl = try self.weights_arena.alloc(desc_tbl_bytes, 256);
+                const descs2_sl = try self.weights_arena.alloc(desc_tbl_bytes, 256);
+                const zero_descs = try allocator.alloc(u8, desc_tbl_bytes);
+                defer allocator.free(zero_descs);
+                @memset(zero_descs, 0);
+                try self.device.copyH2D(self.weights_arena.buf, descs13_sl.offset, zero_descs);
+                try self.device.copyH2D(self.weights_arena.buf, descs2_sl.offset, zero_descs);
+
+                const pack_ctx = Hi2V7PackLayerCopyCtx{
+                    .allocator = allocator,
+                    .sref = &(self.stream.?),
+                    .mm_opt = self.mapped_pack,
+                    .layer_idx = l,
+                };
+                var ep = &(self.expert_pager.?);
+                try ep.stageLayerHi2V7(l, .{
+                    .experts = layouts,
+                    .copy_ctx = &pack_ctx,
+                    .copy_fn = Hi2V7PackLayerCopyCtx.copy,
+                });
+                ep.attachLayerDescTables(
+                    l,
+                    self.weights_arena.buf,
+                    descs13_sl.offset,
+                    self.weights_arena.buf,
+                    descs2_sl.offset,
+                );
+
+                const d0_13 = ep.getExpertMeta(l, 0).makeDescV7W13(0);
+                const d0_2 = ep.getExpertMeta(l, 0).makeDescV7W2(0);
+                v7_paged_w13 = .{
+                    .handle = .{
+                        .version = .v7,
+                        .blob = .{ .va = 0, .offset = 0, .size = 0 },
+                        .descs = descs13_sl,
+                        .desc0 = v5MirrorFromV7Desc(d0_13),
+                        .v7_desc0 = d0_13,
+                        .num_slices = @intCast(n_e),
+                        .needs_pair_quant = false,
+                    },
+                    .blob_bytes = &.{},
+                };
+                v7_paged_w2 = .{
+                    .handle = .{
+                        .version = .v7,
+                        .blob = .{ .va = 0, .offset = 0, .size = 0 },
+                        .descs = descs2_sl,
+                        .desc0 = v5MirrorFromV7Desc(d0_2),
+                        .v7_desc0 = d0_2,
+                        .num_slices = @intCast(n_e),
+                        .needs_pair_quant = false,
+                    },
+                    .blob_bytes = &.{},
+                };
+            }
+
+            const w13_res: V5DescsOnlyRes = if (v7_paged_w13) |r|
+                r
+            else if (has_v7_experts) blk_v7_13: {
                 if (tp_world > 1) return error.UnsupportedHi2V7TpSharding;
                 const n_e: usize = @intCast(mc.n_routed_experts);
                 const list = try allocator.alloc(hi2_v7_loader.Hi2V7Mat, n_e);
@@ -3806,7 +4135,9 @@ pub const Qwen4Weights = struct {
             };
             defer if (moe_w13_blobs == null and w13_res.blob_bytes.len > 0) allocator.free(w13_res.blob_bytes);
 
-            const w2_res: V5DescsOnlyRes = if (has_v7_experts) blk_v7_2: {
+            const w2_res: V5DescsOnlyRes = if (v7_paged_w2) |r|
+                r
+            else if (has_v7_experts) blk_v7_2: {
                 const n_e: usize = @intCast(mc.n_routed_experts);
                 const list = try allocator.alloc(hi2_v7_loader.Hi2V7Mat, n_e);
                 for (0..n_e) |e| {
@@ -3881,14 +4212,16 @@ pub const Qwen4Weights = struct {
             defer if (moe_w2_blobs == null and w2_res.blob_bytes.len > 0) allocator.free(w2_res.blob_bytes);
 
             if (self.expert_pager) |*ep| {
-                try ep.stageLayer(l, w13_res.blob_bytes, w2_res.blob_bytes);
-                ep.attachLayerDescTables(
-                    l,
-                    self.weights_arena.buf,
-                    w13_res.handle.descs.offset,
-                    self.weights_arena.buf,
-                    w2_res.handle.descs.offset,
-                );
+                if (!has_v7_experts) {
+                    try ep.stageLayer(l, w13_res.blob_bytes, w2_res.blob_bytes);
+                    ep.attachLayerDescTables(
+                        l,
+                        self.weights_arena.buf,
+                        w13_res.handle.descs.offset,
+                        self.weights_arena.buf,
+                        w2_res.handle.descs.offset,
+                    );
+                }
             }
 
             if (has_v7_pack) self.has_hi2v7 = true;
@@ -5517,4 +5850,144 @@ test "sliceQuantBlob(.full) uploads dense HI2BLOB7 with parsed blob dimensions" 
     try std.testing.expect(vh.v7_mat0 != null);
     try std.testing.expectEqual(rows, vh.v7_mat0.?.rows);
     try std.testing.expectEqual(cols, vh.v7_mat0.?.cols);
+}
+
+test "HI2BLOB7 pack measurement, copy round-trip, and computeWeightVramBytesTpEx sidecar exclusion" {
+    const a = std.testing.allocator;
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+    const n_exp: usize = 2;
+    const n_rt: usize = rows / hi2_v7.TILE_H_V7;
+    const n_kt: usize = cols / hi2_v7.TILE_W_V7;
+    const codes = try a.alloc(u32, n_rt * n_kt * 28); // cid=38
+    defer a.free(codes);
+    for (codes, 0..) |*c, i| c.* = @truncate(i *% 2654435761 +% 3);
+    const rs: [rows]f32 = @splat(0.25);
+    const sm: [rows]f32 = @splat(1.5);
+    const ics: [cols]u16 = @splat(@bitCast(@as(f16, 0.75)));
+    const out_idx = [_]u16{ 2, 6, 10, 14 };
+    const out_w: [rows * 4]i8 = @splat(2);
+    const out_sc: [rows]u16 = @splat(@bitCast(@as(f16, 0.5)));
+
+    const b13 = try hi2_v7_loader.buildBlobBytes(a, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = 38,
+        .rot_in = 128,
+        .rot_out = 1,
+        .codes = codes,
+        .row_scale = &rs,
+        .out_idx = &out_idx,
+        .out_w = &out_w,
+        .out_scale = &out_sc,
+    });
+    defer a.free(b13);
+    const b2 = try hi2_v7_loader.buildBlobBytes(a, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = 38,
+        .outer_svh = true,
+        .rot_in = 128,
+        .rot_out = 128,
+        .codes = codes,
+        .row_scale = &rs,
+    });
+    defer a.free(b2);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &pbuf);
+    const pack_path = try std.fmt.allocPrintSentinel(a, "{s}/hi2v7_offload_test.hix2pack", .{pbuf[0..dir_len]}, 0);
+    defer a.free(pack_path);
+
+    var specs = std.ArrayList(@import("../pack.zig").PlanSpec).empty;
+    defer @import("../pack.zig").deinitPlanSpecs(a, &specs);
+    var nbuf: [256]u8 = undefined;
+    for (0..n_exp) |e| {
+        try @import("../pack.zig").pushPlanSpec(a, &specs, try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w13.hi2v7blob", .{e}), .u8, &.{b13.len});
+        try @import("../pack.zig").pushPlanSpec(a, &specs, try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w13.hi2v7_scale_mult", .{e}), .f32, &.{rows});
+        try @import("../pack.zig").pushPlanSpec(a, &specs, try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w13.hi2v7_inv_col_scale", .{e}), .f16, &.{cols});
+        try @import("../pack.zig").pushPlanSpec(a, &specs, try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w2.hi2v7blob", .{e}), .u8, &.{b2.len});
+        try @import("../pack.zig").pushPlanSpec(a, &specs, try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w2.hi2v7_scale_mult", .{e}), .f32, &.{rows});
+        try @import("../pack.zig").pushPlanSpec(a, &specs, try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w2.hi2v7_inv_col_scale", .{e}), .f16, &.{cols});
+    }
+    const items = try @import("../pack.zig").allocPlanItems(a, specs.items);
+    defer a.free(items);
+    var sw = try hix2pack.PackStreamWriter.beginExclusive(a, pack_path, .{
+        .tp_world = 1,
+        .tp_rank = 0,
+        .hidden_size = cols,
+        .num_layers = 1,
+        .vocab_size = 128,
+        .n_experts = n_exp,
+        .intermediate_size = rows / 2,
+        .flags = hix2pack.PACK_FLAG_ARCH_QWEN4,
+    }, items);
+    defer sw.deinit();
+    for (0..n_exp) |e| {
+        try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w13.hi2v7blob", .{e}), b13);
+        try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w13.hi2v7_scale_mult", .{e}), std.mem.sliceAsBytes(&sm));
+        try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w13.hi2v7_inv_col_scale", .{e}), std.mem.sliceAsBytes(&ics));
+        try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w2.hi2v7blob", .{e}), b2);
+        try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w2.hi2v7_scale_mult", .{e}), std.mem.sliceAsBytes(&sm));
+        try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L0.moe.e{d}.w2.hi2v7_inv_col_scale", .{e}), std.mem.sliceAsBytes(&ics));
+    }
+    _ = try sw.finish();
+
+    var stream = try hix2pack.Hix2PackStream.open(a, pack_path, false, false);
+    defer stream.deinit();
+
+    // Under offload_moe=true, computeWeightVramBytesTpEx must exclude both blobs and sidecars,
+    // keeping only descriptor reservations.
+    const full_bytes = types.computeWeightVramBytesTpEx(stream.entries, n_exp, false, 1, false, false);
+    const off_bytes = types.computeWeightVramBytesTpEx(stream.entries, n_exp, true, 1, false, false);
+    try std.testing.expect(off_bytes < full_bytes);
+    const expected_off = 64 * 1024 + (2 * n_exp) * (std.mem.alignForward(usize, @sizeOf(abi.Hix2Hi2V7Desc), 128) + 256);
+    try std.testing.expectEqual(expected_off, off_bytes);
+
+    // Streamed measurement must match pager staging end-to-end.
+    const pb = (try Qwen4Weights.measureStreamedHi2V7PageBytesFromStream(a, &stream, null, 1, n_exp)).?;
+    defer a.free(pb);
+    var pager = try expert_pager.MoeExpertPager.initStaged(a, null, null, 1, n_exp, pb, .{
+        .vram_slots_per_layer = 1,
+        .min_slots_per_layer = 1,
+        .shared_vram_slab = false,
+        .non_inclusive = false,
+    });
+    defer pager.deinit();
+
+    var layouts: [n_exp]expert_pager.Hi2V7ExpertLayout = undefined;
+    for (0..n_exp) |e| {
+        layouts[e] = .{
+            .w13 = (try Qwen4Weights.readHi2V7ExpertSliceLayoutFromStream(&stream, null, 0, e, true)).?,
+            .w2 = (try Qwen4Weights.readHi2V7ExpertSliceLayoutFromStream(&stream, null, 0, e, false)).?,
+        };
+    }
+    const ctx = Qwen4Weights.Hi2V7PackLayerCopyCtx{
+        .allocator = a,
+        .sref = &stream,
+        .mm_opt = null,
+        .layer_idx = 0,
+    };
+    try pager.stageLayerHi2V7(0, .{
+        .experts = &layouts,
+        .copy_ctx = &ctx,
+        .copy_fn = Qwen4Weights.Hi2V7PackLayerCopyCtx.copy,
+    });
+
+    var emu_w13: [n_exp]abi.Hix2Hi2V7Desc = @splat(std.mem.zeroes(abi.Hix2Hi2V7Desc));
+    var emu_w2: [n_exp]abi.Hix2Hi2V7Desc = @splat(std.mem.zeroes(abi.Hix2Hi2V7Desc));
+    pager.attachHostEmuHi2V7Descs(0, &emu_w13, &emu_w2);
+
+    try pager.prepareLayerExperts(0, &.{0}, null);
+    try pager.prepareLayerExperts(0, &.{1}, null);
+    const va1 = pager.getExpertActiveSlotVa(0, 1).?;
+    const m1 = pager.getExpertMeta(0, 1);
+    try std.testing.expectEqual(va1 + m1.w13.codes_rel, emu_w13[1].codes_va);
+    try std.testing.expectEqual(@as(u64, 0), emu_w2[1].row_scale_va);
+    const slot1_ptr: [*]const u8 = @ptrFromInt(va1);
+    const post_off: usize = @intCast(m1.w2.v7.?.post_unrot_scale_rel);
+    const got_post: f32 = @bitCast(std.mem.readInt(u32, slot1_ptr[post_off..][0..4], .little));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25 * 1.5), got_post, 1e-6);
 }

@@ -2151,6 +2151,14 @@ fn isV7ExpertBlobEntry(name: []const u8) bool {
         (std.mem.endsWith(u8, name, ".w13.hi2v7blob") or std.mem.endsWith(u8, name, ".w2.hi2v7blob"));
 }
 
+fn isV7ExpertSidecarEntry(name: []const u8) bool {
+    if (std.mem.indexOf(u8, name, ".moe.e") == null) return false;
+    return std.mem.endsWith(u8, name, ".hi2v7_scale_mult") or
+        std.mem.endsWith(u8, name, ".hi2v7_inv_col_scale") or
+        std.mem.endsWith(u8, name, ".hi2v7_draft_scale") or
+        std.mem.endsWith(u8, name, ".hi2v7_draft_zp");
+}
+
 fn isHcDownUpEntry(name: []const u8) bool {
     return std.mem.eql(u8, name, "final_hc.down") or
         std.mem.eql(u8, name, "final_hc.up") or
@@ -2232,7 +2240,10 @@ pub fn computeWeightVramBytesTpEx(
             continue;
         }
         const is_routed_moe = offload_moe and
-            (endsWithQuantBlobSub(ent.name, ".moe.w13") or endsWithQuantBlobSub(ent.name, ".moe.w2") or isV7ExpertBlobEntry(ent.name));
+            (endsWithQuantBlobSub(ent.name, ".moe.w13") or
+                endsWithQuantBlobSub(ent.name, ".moe.w2") or
+                isV7ExpertBlobEntry(ent.name) or
+                isV7ExpertSidecarEntry(ent.name));
         if (!is_routed_moe) {
             const raw_len: usize = @intCast(ent.byte_len);
             const eff_len: usize = if (w > 1 and isEntryShardedForTpEx(ent.name, shard_qsa_kv, hc_sharded)) blk: {

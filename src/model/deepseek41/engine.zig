@@ -1975,6 +1975,7 @@ test "deepseek41 finishSlot emits zero-token completion when tok is null" {
     var eng: DeepSeek41Engine = undefined;
     eng.allocator = allocator;
     eng.tick = 1;
+    eng.spec_prior = .{};
     eng.total_requests_completed = 0;
     eng.spec_prior = .{};
     eng.deltas = .empty;

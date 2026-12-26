@@ -40,10 +40,22 @@ pub const VopdStats = struct {
     }
 };
 
+pub const MallStats = struct {
+    load_slc: usize = 0,
+    load_dlc: usize = 0,
+    load_glc: usize = 0,
+    store_slc: usize = 0,
+
+    pub fn total(self: MallStats) usize {
+        return self.load_slc + self.load_dlc + self.load_glc + self.store_slc;
+    }
+};
+
 pub const LintReport = struct {
     files_scanned: usize = 0,
     findings: std.ArrayList(Finding) = .empty,
     vopd: VopdStats = .{},
+    mall: MallStats = .{},
 
     pub fn deinit(self: *LintReport, allocator: std.mem.Allocator) void {
         for (self.findings.items) |f| {
@@ -404,6 +416,25 @@ fn countLineVopd(vopd: *VopdStats, line: []const u8) void {
     }
 }
 
+fn hasModToken(line: []const u8, token: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, line, " \t,");
+    while (it.next()) |tok| {
+        if (std.mem.eql(u8, tok, token)) return true;
+    }
+    return false;
+}
+
+fn countLineMall(mall: *MallStats, line: []const u8) void {
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    if (std.mem.startsWith(u8, trimmed, "global_load_")) {
+        if (hasModToken(trimmed, "slc")) mall.load_slc += 1;
+        if (hasModToken(trimmed, "dlc")) mall.load_dlc += 1;
+        if (hasModToken(trimmed, "glc")) mall.load_glc += 1;
+    } else if (std.mem.startsWith(u8, trimmed, "global_store_")) {
+        if (hasModToken(trimmed, "slc")) mall.store_slc += 1;
+    }
+}
+
 fn parseDsOffset(line: []const u8) ?struct { base: []const u8, off: i64 } {
     const trimmed = std.mem.trimStart(u8, line, " \t");
     if (!std.mem.startsWith(u8, trimmed, "ds_read_") and !std.mem.startsWith(u8, trimmed, "ds_write_")) return null;
@@ -509,6 +540,7 @@ fn lintAsmText(
         if (code.len == 0) continue;
 
         countLineVopd(&report.vopd, code);
+        countLineMall(&report.mall, code);
 
         if (!allow_arch_lit and containsCaseInsensitive(code, "0x31014000")) {
             try addFinding(allocator, report, .err, "raw_buffer_rsrc_flags_literal", path, line_no, "raw 0x31014000 literal outside hix2_arch_spec.h");
@@ -611,6 +643,20 @@ fn lintSourceText(
         }
         if (!allow_kir_prim and std.mem.indexOf(u8, code, "__builtin_amdgcn_make_buffer_rsrc") != null) {
             try addFinding(allocator, report, .err, "raw_make_buffer_rsrc", path, line_no, "raw make_buffer_rsrc outside hix2_kir_*.h");
+        }
+        if (!allow_kir_prim and
+            (std.mem.indexOf(u8, code, "__builtin_nontemporal_load(") != null or
+                std.mem.indexOf(u8, code, "__builtin_nontemporal_store(") != null))
+        {
+            try addFinding(
+                allocator,
+                report,
+                .warn,
+                "raw_nontemporal_builtin",
+                path,
+                line_no,
+                "use hix2_kir_mall.h (kir_load_u32*_slc / kir_store_u32_nt) so LLVM 23/24 preserves slc",
+            );
         }
 
         try checkStaticLdsDecl(allocator, report, path, line_no, code);
@@ -868,6 +914,13 @@ pub fn runCli(
         } else {
             try out.writeAll("null");
         }
+        try out.writeAll("},\"mall\":{\"load_slc\":");
+        try out.print("{d},\"load_dlc\":{d},\"load_glc\":{d},\"store_slc\":{d}", .{
+            report.mall.load_slc,
+            report.mall.load_dlc,
+            report.mall.load_glc,
+            report.mall.store_slc,
+        });
         try out.writeAll("},\"findings\":[");
         for (report.findings.items, 0..) |f, i| {
             if (i > 0) try out.writeByte(',');
@@ -888,15 +941,22 @@ pub fn runCli(
         }
         if (report.vopd.ratioPct()) |pct| {
             try out.print(
-                "kir lint-sched: {d} files, {d} errors, {d} warnings, vopd={d}/{d} ({d:.2}% dual)\n",
+                "kir lint-sched: {d} files, {d} errors, {d} warnings, vopd={d}/{d} ({d:.2}% dual)",
                 .{ report.files_scanned, errs, warns, report.vopd.dual_insns, report.vopd.valu_insns, pct },
             );
         } else {
             try out.print(
-                "kir lint-sched: {d} files, {d} errors, {d} warnings, vopd=n/a (0 VALU insns)\n",
+                "kir lint-sched: {d} files, {d} errors, {d} warnings, vopd=n/a (0 VALU insns)",
                 .{ report.files_scanned, errs, warns },
             );
         }
+        if (report.mall.total() > 0) {
+            try out.print(
+                ", mall(load_slc={d},load_dlc={d},load_glc={d},store_slc={d})",
+                .{ report.mall.load_slc, report.mall.load_dlc, report.mall.load_glc, report.mall.store_slc },
+            );
+        }
+        try out.writeByte('\n');
     }
 
     if (warn_only) return 0;
@@ -1023,4 +1083,44 @@ test "lint-sched continues scanning code after same-line block comments" {
     }
     try std.testing.expect(saw_wait);
     try std.testing.expect(saw_prio);
+}
+
+test "lint-sched flags raw nontemporal builtins outside hix2_kir_*.h and counts asm MALL ops" {
+    const allocator = std.testing.allocator;
+    const raw_src =
+        \\__device__ uint32_t f(const uint32_t* p, uint32_t* q) {
+        \\    uint32_t v = __builtin_nontemporal_load(p);
+        \\    __builtin_nontemporal_store(v, q);
+        \\    return v;
+        \\}
+    ;
+    var bad_rep = LintReport{};
+    defer bad_rep.deinit(allocator);
+    try lintText(allocator, &bad_rep, "kernels/hip/custom/raw_nt.hip", raw_src);
+    var raw_nt_warns: usize = 0;
+    for (bad_rep.findings.items) |f| {
+        if (std.mem.eql(u8, f.rule, "raw_nontemporal_builtin") and f.severity == .warn) raw_nt_warns += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), raw_nt_warns);
+
+    var mall_rep = LintReport{};
+    defer mall_rep.deinit(allocator);
+    try lintText(allocator, &mall_rep, "kernels/hip/common/hix2_kir_mall.h", raw_src);
+    try std.testing.expectEqual(@as(usize, 0), mall_rep.findings.items.len);
+
+    const asm_src =
+        \\hix2_probe_mall_policy:
+        \\        global_load_dword v0, v[1:2], off slc
+        \\        global_load_b32 v1, v[3:4], off slc dlc
+        \\        global_load_b32 v2, v[5:6], off glc dlc
+        \\        global_store_b32 v[7:8], v0, off slc
+        \\        s_endpgm
+    ;
+    var asm_rep = LintReport{};
+    defer asm_rep.deinit(allocator);
+    try lintText(allocator, &asm_rep, "mall.s", asm_src);
+    try std.testing.expectEqual(@as(usize, 2), asm_rep.mall.load_slc);
+    try std.testing.expectEqual(@as(usize, 2), asm_rep.mall.load_dlc);
+    try std.testing.expectEqual(@as(usize, 1), asm_rep.mall.load_glc);
+    try std.testing.expectEqual(@as(usize, 1), asm_rep.mall.store_slc);
 }

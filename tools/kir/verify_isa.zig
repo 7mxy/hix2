@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const planner = @import("planner.zig");
+const targets = @import("targets.zig");
 
 pub const SCHEMA_VERSION = "hix2_isa_verify_v1";
 
@@ -13,6 +14,95 @@ pub const SHT_DYNSYM: u32 = 11;
 pub const NT_AMDGPU_METADATA: u32 = 32;
 
 pub const DEFAULT_FORBID_INSNS = planner.DEFAULT_FORBID_INSNS;
+pub const MALL_LOAD_SLC_PATTERN = "global_load_.*slc";
+pub const MALL_STORE_SLC_PATTERN = "global_store_.*slc";
+
+/// Hardware VGPR allocation granule for `mcpu` (16 on RDNA1/2, 24 on RDNA3).
+pub fn archVgprGranule(mcpu: []const u8) u32 {
+    return targets.vgprFileSpec(mcpu).granule;
+}
+
+/// Default per-wave VGPR ceiling matching `hix2_kir_mall.h` (128 RDNA1/2 @ 8w/SIMD, 144 RDNA3 @ 10w/SIMD).
+pub fn archDefaultMaxVgprs(mcpu: []const u8) u32 {
+    const file = targets.vgprFileSpec(mcpu);
+    const min_waves: u32 = if (file.vgprs_per_simd >= 1536) 10 else 8;
+    const raw = ((file.vgprs_per_simd / min_waves) / file.granule) * file.granule;
+    return @min(@as(u32, 256), raw);
+}
+
+pub const MallIsaContract = struct {
+    require_load_slc: bool = true,
+    require_store_slc: bool = true,
+    max_vgprs: ?u32 = null,
+};
+
+pub const MallIsaReport = struct {
+    has_load_slc: bool,
+    has_store_slc: bool,
+    arch_max_vgprs: u32,
+    arch_vgpr_granule: u32,
+    vgprs_ok: bool,
+    passed: bool,
+    errors: [][]u8,
+
+    pub fn deinit(self: *MallIsaReport, allocator: std.mem.Allocator) void {
+        for (self.errors) |e| allocator.free(e);
+        allocator.free(self.errors);
+    }
+};
+
+/// Verify MALL SLC/NT load/store ISA emission and Wave32 VGPR budget for `mcpu`.
+pub fn checkMallIsaContract(
+    allocator: std.mem.Allocator,
+    mcpu: []const u8,
+    vgpr_count: u32,
+    k_dis: []const u8,
+    contract: MallIsaContract,
+) !MallIsaReport {
+    var errors: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (errors.items) |e| allocator.free(e);
+        errors.deinit(allocator);
+    }
+
+    const has_load_slc = matchDisasmPattern(k_dis, MALL_LOAD_SLC_PATTERN);
+    const has_store_slc = matchDisasmPattern(k_dis, MALL_STORE_SLC_PATTERN);
+    const gran = archVgprGranule(mcpu);
+    const limit = contract.max_vgprs orelse archDefaultMaxVgprs(mcpu);
+    const vgprs_ok = vgpr_count <= limit;
+
+    if (contract.require_load_slc and !has_load_slc) {
+        try errors.append(allocator, try std.fmt.allocPrint(
+            allocator,
+            "{s}: missing required MALL SLC load matching '{s}'",
+            .{ mcpu, MALL_LOAD_SLC_PATTERN },
+        ));
+    }
+    if (contract.require_store_slc and !has_store_slc) {
+        try errors.append(allocator, try std.fmt.allocPrint(
+            allocator,
+            "{s}: missing required MALL NT/SLC store matching '{s}'",
+            .{ mcpu, MALL_STORE_SLC_PATTERN },
+        ));
+    }
+    if (!vgprs_ok) {
+        try errors.append(allocator, try std.fmt.allocPrint(
+            allocator,
+            "{s}: vgpr_count={d} exceeds budget {d} (granule={d})",
+            .{ mcpu, vgpr_count, limit, gran },
+        ));
+    }
+
+    return .{
+        .has_load_slc = has_load_slc,
+        .has_store_slc = has_store_slc,
+        .arch_max_vgprs = limit,
+        .arch_vgpr_granule = gran,
+        .vgprs_ok = vgprs_ok,
+        .passed = errors.items.len == 0,
+        .errors = try errors.toOwnedSlice(allocator),
+    };
+}
 
 fn readU16(b: []const u8, off: usize) u16 {
     return std.mem.readInt(u16, b[off..][0..2], .little);
@@ -1591,9 +1681,9 @@ pub fn buildCfg(alloc: std.mem.Allocator, kernel: ParsedKernel) !KernelCfg {
 fn isSaveexec(mnem: []const u8) bool {
     if (!std.mem.startsWith(u8, mnem, "s_")) return false;
     const ops = [_][]const u8{
-        "and_saveexec_", "or_saveexec_", "xor_saveexec_",
+        "and_saveexec_",   "or_saveexec_",   "xor_saveexec_",
         "andn2_saveexec_", "orn2_saveexec_", "nand_saveexec_",
-        "nor_saveexec_", "xnor_saveexec_",
+        "nor_saveexec_",   "xnor_saveexec_",
     };
     for (ops) |op| {
         const prefix = mnem[2..];
@@ -1853,8 +1943,8 @@ fn isDsWrite(mnem: []const u8) bool {
     if (isDsShuffle(mnem)) return false;
     if (std.mem.startsWith(u8, mnem, "ds_write")) return true;
     const atomics = [_][]const u8{
-        "ds_add", "ds_sub", "ds_rsub", "ds_inc", "ds_dec", "ds_min", "ds_max",
-        "ds_and", "ds_or", "ds_xor", "ds_cmpswap", "ds_wrxchg", "ds_mskor", "ds_condxchg",
+        "ds_add", "ds_sub", "ds_rsub", "ds_inc",     "ds_dec",    "ds_min",   "ds_max",
+        "ds_and", "ds_or",  "ds_xor",  "ds_cmpswap", "ds_wrxchg", "ds_mskor", "ds_condxchg",
     };
     for (atomics) |p| {
         if (std.mem.startsWith(u8, mnem, p)) return true;
@@ -2843,4 +2933,67 @@ test "buildAuditReport enforces optional max_sgprs ceiling" {
     try std.testing.expect(!bad_rep.passed);
     try std.testing.expectEqual(@as(usize, 1), bad_rep.errors.len);
     try std.testing.expect(std.mem.indexOf(u8, bad_rep.errors[0], "sgpr_count=97 exceeds max 96") != null);
+}
+
+test "checkMallIsaContract verifies RDNA1/2/3 SLC load/store and VGPR budgets" {
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(u32, 16), archVgprGranule("gfx1011"));
+    try std.testing.expectEqual(@as(u32, 16), archVgprGranule("gfx1030"));
+    try std.testing.expectEqual(@as(u32, 24), archVgprGranule("gfx1100"));
+    try std.testing.expectEqual(@as(u32, 128), archDefaultMaxVgprs("gfx1011"));
+    try std.testing.expectEqual(@as(u32, 128), archDefaultMaxVgprs("gfx1030"));
+    try std.testing.expectEqual(@as(u32, 144), archDefaultMaxVgprs("gfx1100"));
+
+    const rdna2_ok =
+        \\0000 <hix2_probe_mall_policy>:
+        \\    global_load_dword v0, v[1:2], off slc
+        \\    global_load_dwordx2 v[2:3], v[4:5], off slc
+        \\    global_load_dwordx4 v[4:7], v[6:7], off slc
+        \\    global_store_dword v[8:9], v0, off slc
+        \\    s_endpgm
+    ;
+    for ([_][]const u8{ "gfx1011", "gfx1030" }) |mcpu| {
+        var rep = try checkMallIsaContract(allocator, mcpu, 128, rdna2_ok, .{});
+        defer rep.deinit(allocator);
+        try std.testing.expect(rep.passed);
+        try std.testing.expect(rep.has_load_slc);
+        try std.testing.expect(rep.has_store_slc);
+        try std.testing.expectEqual(@as(u32, 128), rep.arch_max_vgprs);
+        try std.testing.expectEqual(@as(u32, 16), rep.arch_vgpr_granule);
+    }
+
+    const rdna3_ok =
+        \\0000 <hix2_probe_mall_policy>:
+        \\    global_load_b32 v0, v[1:2], off slc dlc
+        \\    global_store_b32 v[4:5], v0, off slc
+        \\    s_endpgm
+    ;
+    var r3_ok = try checkMallIsaContract(allocator, "gfx1100", 144, rdna3_ok, .{});
+    defer r3_ok.deinit(allocator);
+    try std.testing.expect(r3_ok.passed);
+    try std.testing.expectEqual(@as(u32, 144), r3_ok.arch_max_vgprs);
+    try std.testing.expectEqual(@as(u32, 24), r3_ok.arch_vgpr_granule);
+
+    // LLVM 23/24 regression: dropped `slc` on load and store + VGPR budget overrun.
+    const rdna3_bad =
+        \\0000 <hix2_probe_mall_policy>:
+        \\    global_load_b32 v0, v[1:2], off
+        \\    global_store_b32 v[4:5], v0, off
+        \\    s_endpgm
+    ;
+    var r3_bad = try checkMallIsaContract(allocator, "gfx1100", 145, rdna3_bad, .{});
+    defer r3_bad.deinit(allocator);
+    try std.testing.expect(!r3_bad.passed);
+    try std.testing.expect(!r3_bad.has_load_slc);
+    try std.testing.expect(!r3_bad.has_store_slc);
+    try std.testing.expect(!r3_bad.vgprs_ok);
+    try std.testing.expectEqual(@as(usize, 3), r3_bad.errors.len);
+
+    // RDNA2 VGPR overrun (129 > 128) caught cleanly.
+    var r2_vgpr = try checkMallIsaContract(allocator, "gfx1030", 129, rdna2_ok, .{});
+    defer r2_vgpr.deinit(allocator);
+    try std.testing.expect(!r2_vgpr.passed);
+    try std.testing.expect(!r2_vgpr.vgprs_ok);
+    try std.testing.expectEqual(@as(usize, 1), r2_vgpr.errors.len);
 }

@@ -1,3 +1,4 @@
+#include "hix2_kir_mall.h"
 #include "hix2_rdna.h"
 #include <stdint.h>
 
@@ -179,4 +180,33 @@ void hix2_probe_pcie_bar_atomic(Hix2HwProbeArgs args) {
     out[1] = t2 - t1;
     out[2] = static_cast<uint64_t>(first_old);
     out[3] = static_cast<uint64_t>(last_old);
+}
+
+// Probe 5: Canonical hix2_kir_mall.h SLC/DLC/GLC load, NT store & Wave32 register-budget probe.
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(64, 4)
+void hix2_probe_mall_policy(Hix2HwProbeArgs args) {
+    if (blockIdx.x != 0u || threadIdx.x != 0u ||
+        args.out_va == 0ull || args.buf_a_va == 0ull || args.buf_b_va == 0ull) return;
+    static_assert(KIR_ARCH_MAX_VGPRS == 128 || KIR_ARCH_MAX_VGPRS == 144, "unexpected KIR_ARCH_MAX_VGPRS");
+    static_assert(KIR_ARCH_VGPR_GRAN == 16 || KIR_ARCH_VGPR_GRAN == 24, "unexpected KIR_ARCH_VGPR_GRAN");
+
+    G_PTR(uint64_t) out = reinterpret_cast<G_PTR(uint64_t)>(args.out_va);
+    G_CPTR(uint32_t) src32 = reinterpret_cast<G_CPTR(uint32_t)>(args.buf_a_va);
+    G_CPTR(hix2_kir::kir_u32x2) src2 = reinterpret_cast<G_CPTR(hix2_kir::kir_u32x2)>(args.buf_a_va + 16ull);
+    G_CPTR(hix2_kir::kir_u32x4) src4 = reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(args.buf_a_va + 32ull);
+    G_PTR(uint32_t) dst32 = reinterpret_cast<G_PTR(uint32_t)>(args.buf_b_va);
+
+    const uint32_t v1 = hix2_kir::kir_load_u32_slc(src32);
+    const hix2_kir::kir_u32x2 v2 = hix2_kir::kir_load_u32x2_slc(src2);
+    const hix2_kir::kir_u32x4 v4 = hix2_kir::kir_load_u32x4_slc(src4);
+    const uint32_t vd = hix2_kir::kir_load_u32_dlc(src32 + 12u);
+    const uint32_t vg = hix2_kir::kir_load_u32_glc(src32 + 13u);
+
+    const uint32_t acc = v1 ^ v2[0] ^ v2[1] ^ v4[0] ^ v4[1] ^ v4[2] ^ v4[3] ^ vd ^ vg;
+    hix2_kir::kir_store_u32_nt(dst32, acc);
+
+    out[0] = 0x4D414C4Cull; // "MALL" OK sentinel
+    out[1] = static_cast<uint64_t>(acc);
+    out[2] = static_cast<uint64_t>(KIR_ARCH_MAX_VGPRS);
+    out[3] = static_cast<uint64_t>(KIR_ARCH_VGPR_GRAN);
 }

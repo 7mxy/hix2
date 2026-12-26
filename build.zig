@@ -406,6 +406,16 @@ fn buildAllHipModulesForArch(
             .require_insns = &.{ "global_atomic_", if (is_rdna3) "global_store_b32" else "global_store_dword" },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
+        .{
+            .name = "hix2_probe_mall_policy",
+            .max_vgprs = "48",
+            .require_insns = &.{
+                "global_load_.*slc",
+                "global_store_.*slc",
+                if (is_rdna3) "global_load_b32.*glc" else "global_load_dword.*glc",
+            },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
     });
 
     // -----------------------------------------------------------------------
@@ -2130,10 +2140,10 @@ fn buildAllHipModulesForArch(
         .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_" },
     };
     const fitq2_codecs = [_][]const u8{
-        "fq0p5",  "fq0p75", "fq1",   "fq1p25",
-        "fq1p5",  "fq1p75", "fq2",   "fq2p5",
-        "fq3",    "fq3p5",  "fq4",   "fq4p5",
-        "fq5",    "fq5p5",  "fq6",   "v2_plain8",
+        "fq0p5", "fq0p75", "fq1", "fq1p25",
+        "fq1p5", "fq1p75", "fq2", "fq2p5",
+        "fq3",   "fq3p5",  "fq4", "fq4p5",
+        "fq5",   "fq5p5",  "fq6", "v2_plain8",
     };
     inline for (fitq2_codecs, 0..) |fc, fi| {
         const base = 5 + fi * 10;

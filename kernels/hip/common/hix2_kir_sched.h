@@ -1,6 +1,7 @@
 #pragma once
 // HIX2-KIR Header-Only Scheduling, Buffer Load, Rasterization & Double-Buffer Primitives
 
+#include "hix2_kir_mall.h"
 #include "hix2_kir_tiles.h"
 #include "hix2_arch_spec.h"
 #include "hix2_common.h"
@@ -252,37 +253,10 @@ __device__ __forceinline__ void kir_wait_vmcnt_lgkmcnt() {
 
 // ---------------------------------------------------------------------------
 // DLC-only BYPASS_MALL_KEEP_L2 Global Loads (keeps L2 coalescing, protects L3/MALL)
-//   Use for single-use m=1 cold weights when kTargetArch.l3_infinity_cache_mb > 0.
-//   Degrades cleanly to cached loads on RDNA1 (no L3/MALL) and host stubs.
-//   Inline-asm branches declare volatile + "memory" and drain vmcnt(0) so standalone
-//   callers never read uncompleted registers or suffer CSE across stores; hot loops
-//   needing issue-ahead overlap should use kir_gl::try_make_srsrc() +
+//   kir_load_u32_dlc() is defined canonically in hix2_kir_mall.h.
+//   Hot loops needing issue-ahead overlap should use kir_gl::try_make_srsrc() +
 //   kir_raw_buffer_load_{b32,b128}<KirCoherency::BYPASS_MALL_KEEP_L2>().
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ uint32_t kir_load_u32_dlc(G_CPTR(uint32_t) p) {
-#if defined(HIX2_RDNA2)
-    if constexpr (kTargetArch.l3_infinity_cache_mb > 0) {
-        uint32_t v;
-        asm volatile(
-            "global_load_dword %0, %1, off dlc\n\ts_waitcnt vmcnt(0)"
-            : "=v"(v) : "v"(p) : "memory");
-        return v;
-    }
-    return *p;
-#elif defined(HIX2_RDNA3)
-    if constexpr (kTargetArch.l3_infinity_cache_mb > 0) {
-        uint32_t v;
-        asm volatile(
-            "global_load_b32 %0, %1, off dlc\n\ts_waitcnt vmcnt(0)"
-            : "=v"(v) : "v"(p) : "memory");
-        return v;
-    }
-    return *p;
-#else
-    return *p;
-#endif
-}
-
 __device__ __forceinline__ kir_u32x4 kir_load_u4_dlc(G_CPTR(kir_u32x4) p) {
 #if defined(HIX2_RDNA2)
     if constexpr (kTargetArch.l3_infinity_cache_mb > 0) {

@@ -729,6 +729,8 @@ pub const Ds41Kernels = struct {
     mhc_collapse: hal.KernelDesc,
     rope_partial: hal.KernelDesc,
     kv_window_store: hal.KernelDesc,
+    decode_stage_setup: ?hal.KernelDesc = null,
+    decode_stage_copy: ?hal.KernelDesc = null,
     compress_pool: hal.KernelDesc,
     indexer_score: hal.KernelDesc,
     indexer_score_b8: hal.KernelDesc,
@@ -930,6 +932,8 @@ pub const Ds41Kernels = struct {
             .router_p1 = try device.getKernel(moe_mod, "hix2_ds41_router_p1"),
             .router_p2 = try device.getKernel(moe_mod, "hix2_ds41_router_p2"),
             .router_gemm_bf16 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_gemm_bf16") catch null else null,
+            .decode_stage_setup = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_decode_stage_setup") catch null else null,
+            .decode_stage_copy = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_decode_stage_copy") catch null else null,
             .router_gemm_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_gemm_i8") catch null else null,
             .router_quant_x_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_quant_x_i8") catch null else null,
             .clamped_swiglu = try device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu"),
@@ -4143,6 +4147,24 @@ pub const Runner = struct {
                         .pad = 2,
                     };
                     try self.sub(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, ga);
+                    if (eb.stage_list_va != 0 and rk.k.decode_stage_setup != null and rk.k.decode_stage_copy != null) {
+                        // Stage this step's routed cold (GTT) experts into the VRAM scratch ring.
+                        const sa = abi.Hix2Ds41DecodeStageArgs{
+                            .groups_va = rk.moe_groups_va,
+                            .num_uniq_va = rk.moe_num_uniq_va,
+                            .descs_va = eb.w1_descs_va,
+                            .backup_va = eb.stage_backup_va,
+                            .cold_va = eb.stage_cold_va,
+                            .list_va = eb.stage_list_va,
+                            .scratch_va = eb.stage_scratch_va,
+                            .one_tbl = eb.stage_one_tbl,
+                            .n_experts = eb.n_experts_local,
+                            .n_scratch = eb.stage_slots,
+                            .slot_stride = eb.stage_slot_stride,
+                        };
+                        try self.sub(rk, rk.k.decode_stage_setup.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, sa);
+                        try self.sub(rk, rk.k.decode_stage_copy.?, .{ eb.stage_slots, 16, 1 }, .{ 256, 1, 1 }, sa);
+                    }
                     const k_fast_grp_mask: u64 = (@as(u64, 1) << 1) | (@as(u64, 1) << 2) | (@as(u64, 1) << 5) |
                         (@as(u64, 1) << 6) | (@as(u64, 1) << 17) | (@as(u64, 1) << 33);
                     const k_skip_fast_shard_bit: u32 = 1 << 4;
@@ -4330,6 +4352,22 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .tile_bm = tile_bm,
                     };
+                    if (eb.stage_list_va != 0 and rk.k.decode_stage_setup != null) {
+                        // Point any descriptors still staged by the last decode step back at GTT.
+                        try self.sub(rk, rk.k.decode_stage_setup.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DecodeStageArgs{
+                            .groups_va = 0,
+                            .num_uniq_va = 0,
+                            .descs_va = eb.w1_descs_va,
+                            .backup_va = eb.stage_backup_va,
+                            .cold_va = eb.stage_cold_va,
+                            .list_va = eb.stage_list_va,
+                            .scratch_va = eb.stage_scratch_va,
+                            .one_tbl = eb.stage_one_tbl,
+                            .n_experts = eb.n_experts_local,
+                            .n_scratch = eb.stage_slots,
+                            .slot_stride = eb.stage_slot_stride,
+                        });
+                    }
                     try self.sub(rk, rk.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, sa);
 
                     const max_ctas: u32 = @min(pairs, n_exp_arg) + (pairs + tile_bm - 1) / tile_bm;
@@ -7827,6 +7865,26 @@ pub const Runner = struct {
                                 lay_ring.experts.hi2v6.w1_descs_va = d.w1;
                                 lay_ring.experts.hi2v6.w3_descs_va = d.w3;
                                 lay_ring.experts.hi2v6.w2_descs_va = d.w2;
+                                // Decode stage (HIX2_DS41_DECODE_STAGE) keeps its own staged-descriptor list
+                                // for the pager's table. Restore that table here, on the pager's own VAs, and
+                                // keep the dispatch from running the restore on the ring table instead.
+                                const eb0 = lay.experts.hi2v6;
+                                if (eb0.stage_list_va != 0 and rk.k.decode_stage_setup != null) {
+                                    try self.sub(rk, rk.k.decode_stage_setup.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DecodeStageArgs{
+                                        .groups_va = 0,
+                                        .num_uniq_va = 0,
+                                        .descs_va = eb0.w1_descs_va,
+                                        .backup_va = eb0.stage_backup_va,
+                                        .cold_va = eb0.stage_cold_va,
+                                        .list_va = eb0.stage_list_va,
+                                        .scratch_va = eb0.stage_scratch_va,
+                                        .one_tbl = eb0.stage_one_tbl,
+                                        .n_experts = eb0.n_experts_local,
+                                        .n_scratch = eb0.stage_slots,
+                                        .slot_stride = eb0.stage_slot_stride,
+                                    });
+                                }
+                                lay_ring.experts.hi2v6.stage_list_va = 0;
                                 lay_use = &lay_ring;
                                 ring_ref = pr;
                             }

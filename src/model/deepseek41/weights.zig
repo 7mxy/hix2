@@ -217,6 +217,14 @@ pub const Ds41ExpertBank = union(enum) {
         w1_cid_mask: u64 = 0,
         w3_cid_mask: u64 = 0,
         w2_cid_mask: u64 = 0,
+        /// Decode stage (HIX2_DS41_DECODE_STAGE): 0 when off.
+        stage_backup_va: u64 = 0,
+        stage_cold_va: u64 = 0,
+        stage_list_va: u64 = 0,
+        stage_scratch_va: u64 = 0,
+        stage_one_tbl: u32 = 0,
+        stage_slots: u32 = 0,
+        stage_slot_stride: u32 = 0,
     },
     mxfp: struct {
         is_mxfp8: bool,
@@ -2597,6 +2605,12 @@ pub fn loadFromPathEx(
         if (util.env.getSlice("HIX2_DS41_GTT_COLD")) |v| {
             eff_cfg.ds41_gtt_cold = std.mem.eql(u8, v, "1") and qmode == .hi2_v6 and !is_metal;
         }
+        if (util.env.getSlice("HIX2_DS41_DECODE_STAGE")) |v| {
+            const n = std.fmt.parseInt(u32, v, 10) catch 0;
+            // "1" means the default ring size.
+            eff_cfg.ds41_decode_stage_slots = if (n == 1) 32 else @min(n, 128);
+            if (!eff_cfg.ds41_gtt_cold) eff_cfg.ds41_decode_stage_slots = 0;
+        }
         const ep_ptr = try allocator.create(expert_pager.Ds41MoePager);
         errdefer allocator.destroy(ep_ptr);
         ep_ptr.* = try expert_pager.Ds41MoePager.init(
@@ -3151,7 +3165,15 @@ pub fn loadFromPathEx(
                 }
                 load_prof_stage_ns += util.common.nowNs() - tb1;
                 const pls = &ep.layers[li];
+                const st_on = ep.stage_slots > 0 and pls.stage_list_buf != null;
                 break :blk_hi2 .{ .hi2v6 = .{
+                    .stage_backup_va = if (st_on) pls.stage_backup_buf.?.va else 0,
+                    .stage_cold_va = if (st_on) pls.stage_cold_buf.?.va else 0,
+                    .stage_list_va = if (st_on) pls.stage_list_buf.?.va else 0,
+                    .stage_scratch_va = if (st_on) ep.stage_scratch_buf.?.va else 0,
+                    .stage_one_tbl = if (st_on) @intCast(pls.w3_descs_va - pls.w1_descs_va) else 0,
+                    .stage_slots = if (st_on) ep.stage_slots else 0,
+                    .stage_slot_stride = if (st_on) ep.stage_slot_stride else 0,
                     .w1_descs_va = pls.w1_descs_va,
                     .w3_descs_va = pls.w3_descs_va,
                     .w2_descs_va = pls.w2_descs_va,

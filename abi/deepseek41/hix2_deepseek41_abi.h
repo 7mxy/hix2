@@ -102,6 +102,32 @@ struct Hix2Ds41RopeArgs {
     uint32_t pad0;
 };
 
+/* Decode stage of cold (GTT-resident) HI2 v6 experts into a VRAM scratch ring.
+ * setup (1 WG): restores the previous step's descriptors from backup, then for each routed cold expert
+ * (from Hix2MoeUniqueGroup[num_uniq]) assigns a scratch slot and writes descriptors rebased to it.
+ * copy (grid n_scratch x N): streams each staged expert's bytes from GTT into its slot.
+ * cold_va: Hix2Ds41StageCold[n_experts] (va == 0 -> resident). list: uint32_t[4 + n_scratch]
+ * = {count, cum_uniq, cum_cold, cum_overflow, eid[n_scratch]}. */
+struct Hix2Ds41StageCold {
+    uint64_t va;
+    uint32_t len;
+    uint32_t _pad;
+};
+
+struct Hix2Ds41DecodeStageArgs {
+    uint64_t groups_va;     /* Hix2MoeUniqueGroup[] */
+    uint64_t num_uniq_va;   /* uint32_t[1] */
+    uint64_t descs_va;      /* live Hix2Hi2V6Desc tables [w1|w3|w2], each one_tbl bytes */
+    uint64_t backup_va;     /* load-time copy of the live tables */
+    uint64_t cold_va;       /* Hix2Ds41StageCold[n_experts] */
+    uint64_t list_va;       /* uint32_t[4 + n_scratch] */
+    uint64_t scratch_va;    /* n_scratch * slot_stride bytes */
+    uint32_t one_tbl;       /* bytes per desc table */
+    uint32_t n_experts;
+    uint32_t n_scratch;
+    uint32_t slot_stride;   /* bytes, multiple of 256 */
+};
+
 struct Hix2Ds41KvWindowStoreArgs {
     uint64_t kv_va;        /* uint16_t[m_tokens, hidden] */
     uint64_t window_va;    /* uint16_t[window_cap, hidden] */
@@ -1054,6 +1080,8 @@ static_assert(sizeof(struct Hix2Ds41MhcCombineArgs) == 40, "Hix2Ds41MhcCombineAr
 static_assert(sizeof(struct Hix2Ds41MhcCollapseArgs) == 56, "Hix2Ds41MhcCollapseArgs size");
 static_assert(sizeof(struct Hix2Ds41RopeArgs) == 64, "Hix2Ds41RopeArgs size");
 static_assert(sizeof(struct Hix2Ds41KvWindowStoreArgs) == 32, "Hix2Ds41KvWindowStoreArgs size");
+static_assert(sizeof(struct Hix2Ds41StageCold) == 16, "Hix2Ds41StageCold size");
+static_assert(sizeof(struct Hix2Ds41DecodeStageArgs) == 72, "Hix2Ds41DecodeStageArgs size");
 static_assert(sizeof(struct Hix2Ds41CompressPoolArgs) == 32, "Hix2Ds41CompressPoolArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerScoreArgs) == 80, "Hix2Ds41IndexerScoreArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerTopkArgs) == 56, "Hix2Ds41IndexerTopkArgs size");

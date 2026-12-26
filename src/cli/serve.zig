@@ -2102,7 +2102,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .host_embed = (c.host_embed_opt == @as(?bool, true)),
         .kv_resident_tokens = dsv41_kv_ring,
         .kv_i8 = dsv41_kv_i8,
-        .enforce_zero_eager_decode = (c.topo.backend != .metal),
+        // HIX2_DS41_ALLOW_EAGER=1: allow eager decode (needed when the MoE pager disables AQL graphs).
+        .enforce_zero_eager_decode = (c.topo.backend != .metal) and !std.mem.eql(u8, util_mod.env.getSlice("HIX2_DS41_ALLOW_EAGER") orelse "0", "1"),
     };
 
     var spill = SpillPaths{ .allocator = c.allocator };

@@ -1953,3 +1953,97 @@ void hix2_ds41_clamped_swiglu_fwht_i8_cta(Hix2Ds41ClampedSwigluFwhtCtaArgs a) {
         r, inter_dim, in_st, inter_dim, a.rot_in, a.col_off, a.seed, a.limit, tiles,
         wave, lane, tid, a.gate_va, a.up_va, a.out_i8_va, a.out_sc_va, s_red);
 }
+
+/* ---- Decode stage of cold GTT experts into a VRAM scratch ring (HIX2_DS41_DECODE_STAGE) ---- */
+/* Descriptors are copied as 13 aligned 64-bit words, not as a struct value: a 104-byte struct
+ * temporary is kept in private memory (scratch) by the gfx1011 backend. */
+static_assert(sizeof(Hix2Hi2V6Desc) == 13u * sizeof(uint64_t), "Hix2Hi2V6Desc word copy");
+static_assert(offsetof(Hix2Hi2V6Desc, blk_scale_va) == 11u * sizeof(uint64_t), "Hix2Hi2V6Desc blk_scale_va word");
+__device__ __forceinline__ void ds41_stage_rebase_desc(G_PTR(Hix2Hi2V6Desc) dst, G_CPTR(Hix2Hi2V6Desc) src, int64_t delta) {
+    G_PTR(uint64_t) d = reinterpret_cast<G_PTR(uint64_t)>(dst);
+    G_CPTR(uint64_t) s = reinterpret_cast<G_CPTR(uint64_t)>(src);
+#pragma unroll
+    for (uint32_t w = 0; w < 13u; ++w) {
+        const uint64_t v = s[w];
+        /* Words 0..3 = codes/tile_off/tile_cid/row_scale VAs, word 11 = blk_scale_va; 0 stays 0. */
+        const bool is_va = w < 4u || w == 11u;
+        d[w] = (is_va && v != 0ull) ? static_cast<uint64_t>(static_cast<int64_t>(v) + delta) : v;
+    }
+}
+
+__device__ __forceinline__ void ds41_stage_copy_desc(G_PTR(uint8_t) dst, G_CPTR(uint8_t) src) {
+    G_PTR(uint64_t) d = reinterpret_cast<G_PTR(uint64_t)>(dst);
+    G_CPTR(uint64_t) s = reinterpret_cast<G_CPTR(uint64_t)>(src);
+#pragma unroll
+    for (uint32_t w = 0; w < 13u; ++w) d[w] = s[w];
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_decode_stage_setup(Hix2Ds41DecodeStageArgs a) {
+    __shared__ uint32_t s_count;
+    __shared__ uint32_t s_cold;
+    __shared__ uint32_t s_over;
+    G_PTR(uint32_t) list = reinterpret_cast<G_PTR(uint32_t)>(a.list_va);
+    G_PTR(uint8_t) live = reinterpret_cast<G_PTR(uint8_t)>(a.descs_va);
+    G_CPTR(uint8_t) bak = reinterpret_cast<G_CPTR(uint8_t)>(a.backup_va);
+    G_CPTR(Hix2Ds41StageCold) cold = reinterpret_cast<G_CPTR(Hix2Ds41StageCold)>(a.cold_va);
+    G_CPTR(Hix2MoeUniqueGroup) groups = reinterpret_cast<G_CPTR(Hix2MoeUniqueGroup)>(a.groups_va);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t prev_n = list[0];
+    if (tid == 0) { s_count = 0u; s_cold = 0u; s_over = 0u; }
+    /* Phase 1: restore last step's staged descriptors. */
+    for (uint32_t i = tid; i < prev_n && i < a.n_scratch; i += blockDim.x) {
+        const uint32_t eid = list[4u + i];
+        if (eid >= a.n_experts) continue;
+        for (uint32_t t = 0; t < 3u; ++t) {
+            const uint64_t off = static_cast<uint64_t>(t) * a.one_tbl + static_cast<uint64_t>(eid) * sizeof(Hix2Hi2V6Desc);
+            ds41_stage_copy_desc(live + off, bak + off);
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    /* Phase 2: stage this step's routed cold experts. */
+    /* groups_va == 0: restore-only (used before large-m MoE paths that do not stage). */
+    const uint32_t nu = a.groups_va ? *reinterpret_cast<G_CPTR(uint32_t)>(a.num_uniq_va) : 0u;
+    for (uint32_t u = tid; u < nu; u += blockDim.x) {
+        const uint32_t eid = groups[u].eid;
+        if (eid >= a.n_experts) continue;
+        const Hix2Ds41StageCold c = cold[eid];
+        if (c.va == 0u) continue;
+        atomicAdd(&s_cold, 1u);
+        if (c.len > a.slot_stride) { atomicAdd(&s_over, 1u); continue; }
+        const uint32_t k = atomicAdd(&s_count, 1u);
+        if (k >= a.n_scratch) { atomicAdd(&s_over, 1u); continue; }
+        list[4u + k] = eid;
+        const uint64_t dst = a.scratch_va + static_cast<uint64_t>(k) * a.slot_stride;
+        const int64_t delta = static_cast<int64_t>(dst) - static_cast<int64_t>(c.va);
+        for (uint32_t t = 0; t < 3u; ++t) {
+            const uint64_t off = static_cast<uint64_t>(t) * a.one_tbl + static_cast<uint64_t>(eid) * sizeof(Hix2Hi2V6Desc);
+            ds41_stage_rebase_desc(reinterpret_cast<G_PTR(Hix2Hi2V6Desc)>(live + off), reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(bak + off), delta);
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        list[0] = s_count < a.n_scratch ? s_count : a.n_scratch;
+        list[1] += nu;
+        list[2] += s_cold;
+        list[3] += s_over;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_decode_stage_copy(Hix2Ds41DecodeStageArgs a) {
+    G_CPTR(uint32_t) list = reinterpret_cast<G_CPTR(uint32_t)>(a.list_va);
+    const uint32_t k = blockIdx.x;
+    if (k >= list[0]) return;
+    const uint32_t eid = list[4u + k];
+    const Hix2Ds41StageCold c = reinterpret_cast<G_CPTR(Hix2Ds41StageCold)>(a.cold_va)[eid];
+    G_CPTR(uint4) src = reinterpret_cast<G_CPTR(uint4)>(c.va);
+    G_PTR(uint4) dst = reinterpret_cast<G_PTR(uint4)>(a.scratch_va + static_cast<uint64_t>(k) * a.slot_stride);
+    const uint32_t n16 = (c.len + 15u) >> 4;
+    const uint32_t stride = gridDim.y * blockDim.x;
+    for (uint32_t i = blockIdx.y * blockDim.x + threadIdx.x; i < n16; i += stride) {
+        dst[i] = src[i];
+    }
+}

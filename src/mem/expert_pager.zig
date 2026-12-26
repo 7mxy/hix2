@@ -30,6 +30,10 @@ pub const MoeOffloadConfig = struct {
     /// their descriptors there, so the routed-MoE kernels read them over PCIe in place.
     /// No per-layer host sync, no demand paging; decode can use AQL graphs.
     ds41_gtt_cold: bool = false,
+    /// DeepSeek-V4.1 (requires ds41_gtt_cold): decode copies each layer's routed cold experts
+    /// from GTT into a VRAM scratch ring on the GPU before the MoE kernels (no host sync).
+    /// Descriptor tables move to VRAM. 0 = off; else number of scratch slots.
+    ds41_decode_stage_slots: u32 = 0,
     min_slots_per_layer: usize = 8,
     protected_ratio_pct: u8 = 75,
     promote_threshold: u8 = 2,
@@ -3219,6 +3223,9 @@ pub const Ds41MoePager = struct {
         w1_descs_va: u64 = 0,
         w3_descs_va: u64 = 0,
         w2_descs_va: u64 = 0,
+        stage_backup_buf: ?hal.GpuBuf = null,
+        stage_cold_buf: ?hal.GpuBuf = null,
+        stage_list_buf: ?hal.GpuBuf = null,
         initial_slot: []u32,
         eid_to_slot: []u32,
         slot_to_eid: []u32,
@@ -3249,6 +3256,9 @@ pub const Ds41MoePager = struct {
     gtt_chunks: std.ArrayListUnmanaged(hal.GpuBuf) = .empty,
     gtt_off: usize = 0,
     gtt_bytes: u64 = 0,
+    stage_slots: u32 = 0,
+    stage_scratch_buf: ?hal.GpuBuf = null,
+    stage_slot_stride: u32 = 0,
 
     pub fn computeMxfpLayout(geom: Ds41LayerGeom, slots: usize) MxfpVramLayout {
         const s1q = ds41Align256(geom.w1_q_bytes);
@@ -3462,7 +3472,8 @@ pub const Ds41MoePager = struct {
             if (format == .hi2v6) {
                 const one_tbl = ds41Align256(n_experts * desc_sz);
                 if (device) |dev| {
-                    const db = try dev.allocMem(cfg.dev_idx, 3 * one_tbl, .host_pinned);
+                    const stage_on = cfg.ds41_gtt_cold and cfg.ds41_decode_stage_slots > 0;
+                    const db = try dev.allocMem(cfg.dev_idx, 3 * one_tbl, if (stage_on) .device_cached else .host_pinned);
                     descs_buf_opt = db;
                     w1_dva = db.va;
                     w3_dva = db.va + one_tbl;
@@ -3511,7 +3522,26 @@ pub const Ds41MoePager = struct {
             }
 
             const pinned_slots = layerPinnedCount(slots, n_experts, cfg.min_slots_per_layer);
+            var st_backup: ?hal.GpuBuf = null;
+            var st_cold: ?hal.GpuBuf = null;
+            var st_list: ?hal.GpuBuf = null;
+            if (format == .hi2v6 and cfg.ds41_gtt_cold and cfg.ds41_decode_stage_slots > 0) {
+                if (device) |dev| {
+                    const one_tbl = ds41Align256(n_experts * desc_sz);
+                    st_backup = try dev.allocMem(cfg.dev_idx, 3 * one_tbl, .device_cached);
+                    st_cold = try dev.allocMem(cfg.dev_idx, ds41Align256(n_experts * @sizeOf(abi.Hix2Ds41StageCold)), .device_cached);
+                    st_list = try dev.allocMem(cfg.dev_idx, ds41Align256((4 + @as(usize, cfg.ds41_decode_stage_slots)) * 4), .device_cached);
+                    const zeros = try allocator.alloc(u8, @max(st_cold.?.size, st_list.?.size));
+                    defer allocator.free(zeros);
+                    @memset(zeros, 0);
+                    try dev.copyH2D(st_cold.?, 0, zeros[0..st_cold.?.size]);
+                    try dev.copyH2D(st_list.?, 0, zeros[0..st_list.?.size]);
+                }
+            }
             layers[l] = .{
+                .stage_backup_buf = st_backup,
+                .stage_cold_buf = st_cold,
+                .stage_list_buf = st_list,
                 .geom = .{
                     .slot_stride_bytes = stride,
                     .total_expert_bytes = if (g.total_expert_bytes > 0) g.total_expert_bytes else n_experts * stride,
@@ -3544,6 +3574,14 @@ pub const Ds41MoePager = struct {
             inited += 1;
         }
 
+        var stage_slots: u32 = 0;
+        var stage_scratch: ?hal.GpuBuf = null;
+        if (format == .hi2v6 and cfg.ds41_gtt_cold and cfg.ds41_decode_stage_slots > 0) {
+            if (device) |dev| {
+                stage_scratch = try dev.allocMem(cfg.dev_idx, @as(usize, cfg.ds41_decode_stage_slots) * max_slot_stride, .device_cached);
+                stage_slots = cfg.ds41_decode_stage_slots;
+            }
+        }
         const stage_tmp = try allocator.alignedAlloc(u8, .fromByteUnits(4096), std.mem.alignForward(usize, max_slot_stride, 4096));
         errdefer allocator.free(stage_tmp);
 
@@ -3606,6 +3644,9 @@ pub const Ds41MoePager = struct {
             .sdma_sig = sdma_sig,
             .sdma_segs = sdma_segs,
             .gtt_cold = cfg.ds41_gtt_cold,
+            .stage_slots = stage_slots,
+            .stage_scratch_buf = stage_scratch,
+            .stage_slot_stride = @intCast(max_slot_stride),
         };
     }
 
@@ -3620,6 +3661,11 @@ pub const Ds41MoePager = struct {
         allocator.free(ls.initial_slot);
         if (ls.descs_buf) |db| {
             if (device) |dev| dev.freeMem(db);
+        }
+        if (device) |dev| {
+            if (ls.stage_backup_buf) |b| dev.freeMem(b);
+            if (ls.stage_cold_buf) |b| dev.freeMem(b);
+            if (ls.stage_list_buf) |b| dev.freeMem(b);
         }
         if (ls.emu_w1_descs) |d| allocator.free(d);
         if (ls.emu_w3_descs) |d| allocator.free(d);
@@ -3638,6 +3684,7 @@ pub const Ds41MoePager = struct {
         for (self.layers) |*ls| freeLayerState(self.allocator, self.device, ls);
         self.allocator.free(self.layers);
         for (self.gtt_chunks.items) |gb| self.device.?.freeMem(gb);
+        if (self.stage_scratch_buf) |sb| self.device.?.freeMem(sb);
         self.gtt_chunks.deinit(self.allocator);
         if (self.disk_fd) |fd| util.common.closeFd(fd);
         if (self.disk_path_z) |pz| {
@@ -3771,6 +3818,11 @@ pub const Ds41MoePager = struct {
             try writeDescTable(dev, db, off_in_tbl, std.mem.asBytes(&d1), last_write);
             try writeDescTable(dev, db, one_tbl + off_in_tbl, std.mem.asBytes(&d3), last_write);
             try writeDescTable(dev, db, 2 * one_tbl + off_in_tbl, std.mem.asBytes(&d2), last_write);
+            if (ls.stage_backup_buf) |bb| {
+                try dev.copyH2D(bb, off_in_tbl, std.mem.asBytes(&d1));
+                try dev.copyH2D(bb, one_tbl + off_in_tbl, std.mem.asBytes(&d3));
+                try dev.copyH2D(bb, 2 * one_tbl + off_in_tbl, std.mem.asBytes(&d2));
+            }
         } else {
             ls.emu_w1_descs.?[eid] = d1;
             ls.emu_w3_descs.?[eid] = d3;
@@ -3851,6 +3903,10 @@ pub const Ds41MoePager = struct {
             asm volatile ("sfence" ::: .{ .memory = true });
             ls.experts[eid].bytes_len = total;
             ls.experts[eid].gtt_va = g.buf.va + g.off;
+            if (ls.stage_cold_buf) |cb| {
+                const rec = abi.Hix2Ds41StageCold{ .va = g.buf.va + g.off, .len = @intCast(total), ._pad = 0 };
+                try self.device.?.copyH2D(cb, eid * @sizeOf(abi.Hix2Ds41StageCold), std.mem.asBytes(&rec));
+            }
             var lw: ?LastDescWrite = null;
             try self.writeHi2DescsForExpert(ls, eid, g.buf.va + g.off, &lw);
             try flushDescBar(self.device, lw);

@@ -3,6 +3,51 @@
 const std = @import("std");
 const hal = @import("../hal/hal.zig");
 const vcn = @import("../hal/vcn.zig");
+const mm = @import("../server/multimodal_decode.zig");
+
+pub const DecodedJpeg = union(enum) {
+    nv12: Nv12Frame,
+    rgb: mm.DecodedImage,
+
+    pub fn deinit(self: *DecodedJpeg) void {
+        switch (self.*) {
+            .nv12 => {},
+            .rgb => |*d| d.deinit(),
+        }
+    }
+};
+
+/// Submit + finish a baseline JPEG on VCN, falling back to CPU decoding if VCN is
+/// unavailable or fails at runtime (submit/wait/import error).
+pub fn decodeJpegWithCpuFallback(
+    allocator: std.mem.Allocator,
+    pool_opt: ?*VcnVisionPool,
+    vctx_opt: ?*vcn.VcnContext,
+    q_opt: ?hal.QueueHandle,
+    slot_idx: usize,
+    jpeg_bytes: []const u8,
+) !DecodedJpeg {
+    if (pool_opt) |pool| {
+        if (vctx_opt) |vc| {
+            if (q_opt) |q| {
+                if (vc.hasHardwareJpeg()) {
+                    const hw_frame = pool.submitJpeg(vc, q, slot_idx, jpeg_bytes) catch |err| blk: {
+                        std.log.warn("vcn: JPEG submit failed ({s}); retrying on CPU", .{@errorName(err)});
+                        break :blk null;
+                    };
+                    if (hw_frame) |job| {
+                        const frame = pool.finishJpeg(vc, job) catch |err| blk: {
+                            std.log.warn("vcn: JPEG finish failed ({s}); retrying on CPU", .{@errorName(err)});
+                            break :blk null;
+                        };
+                        if (frame) |f| return .{ .nv12 = f };
+                    }
+                }
+            }
+        }
+    }
+    return .{ .rgb = try mm.decodeBaselineJpegRgb(allocator, jpeg_bytes) };
+}
 
 pub const Nv12Frame = struct {
     y_va: u64,
@@ -152,3 +197,15 @@ pub const VcnVisionPool = struct {
         self.q1_pending[slot_idx] = true;
     }
 };
+
+test "decodeJpegWithCpuFallback falls back cleanly when VCN unavailable" {
+    var dec = try decodeJpegWithCpuFallback(std.testing.allocator, null, null, null, 0, &vcn.TEST_JPEG_64X64);
+    defer dec.deinit();
+    switch (dec) {
+        .rgb => |img| {
+            try std.testing.expectEqual(@as(u32, 64), img.width);
+            try std.testing.expectEqual(@as(u32, 64), img.height);
+        },
+        .nv12 => return error.TestUnexpectedResult,
+    }
+}

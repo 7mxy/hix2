@@ -2432,23 +2432,24 @@ pub const Qwen4Engine = struct {
                     defer self.allocator.free(rgb_tmp);
                     _ = try vis.encodeImage(.{ .rgb_u8 = rgb_tmp }, im.width, im.height, mt.grid);
                 } else if (im.jpeg_bytes) |jb| {
-                    if (self.jpegAvailable() and self.vcn_pool != null) {
-                        const pool = &(self.vcn_pool.?);
-                        const vctx = &(self.vcn_ctx.?);
-                        const job = try pool.submitJpeg(vctx, self.q, slot_id, jb);
-                        const frame = try pool.finishJpeg(vctx, job);
-                        _ = try vis.encodeImage(.{ .nv12_va = .{
-                            .y = frame.y_va,
-                            .uv = frame.uv_va,
-                            .y_pitch = frame.y_pitch,
-                            .uv_pitch = frame.uv_pitch,
-                            .is_gray = frame.is_gray,
-                        } }, frame.width, frame.height, mt.grid);
-                        try pool.markSlotGpuBusy(self.q, slot_id);
-                    } else {
-                        var dec = try mm.decodeBaselineJpegRgb(self.allocator, jb);
-                        defer dec.deinit();
-                        _ = try vis.encodeImage(.{ .rgb_u8 = dec.rgb }, dec.width, dec.height, mt.grid);
+                    const pool_opt: ?*vcn_pool_mod.VcnVisionPool = if (self.vcn_pool != null) &(self.vcn_pool.?) else null;
+                    const vctx_opt: ?*vcn.VcnContext = if (self.vcn_ctx != null) &(self.vcn_ctx.?) else null;
+                    var dec = try vcn_pool_mod.decodeJpegWithCpuFallback(self.allocator, pool_opt, vctx_opt, self.q, slot_id, jb);
+                    defer dec.deinit();
+                    switch (dec) {
+                        .nv12 => |frame| {
+                            _ = try vis.encodeImage(.{ .nv12_va = .{
+                                .y = frame.y_va,
+                                .uv = frame.uv_va,
+                                .y_pitch = frame.y_pitch,
+                                .uv_pitch = frame.uv_pitch,
+                                .is_gray = frame.is_gray,
+                            } }, frame.width, frame.height, mt.grid);
+                            try pool_opt.?.markSlotGpuBusy(self.q, slot_id);
+                        },
+                        .rgb => |rgb_img| {
+                            _ = try vis.encodeImage(.{ .rgb_u8 = rgb_img.rgb }, rgb_img.width, rgb_img.height, mt.grid);
+                        },
                     }
                 } else {
                     return error.UnsupportedImageFormat;

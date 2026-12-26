@@ -12,6 +12,7 @@ const dspark = @import("dspark.zig");
 const spec = @import("../../spec/spec.zig");
 const vision = @import("vision.zig");
 const mm = @import("../../server/multimodal_decode.zig");
+const vcn_pool_mod = @import("../vcn_vision_pool.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const backend_mod = @import("../backend.zig");
 const spotlight_head_mod = @import("../spotlight_head.zig");
@@ -2577,11 +2578,21 @@ pub const ContinuousBatchEngine = struct {
             var pool = &(self.vcn_pool orelse return error.Unsupported);
             const vctx_ptr: ?*vcn.VcnContext = if (self.vcn_ctx) |*vc| vc else null;
             if (all_imgs.items.len == 1 and all_imgs.items[0].jpeg_bytes != null and hw_vcn_ok) {
-                const job = try pool.base.submitJpeg(vctx_ptr, q1, 0, all_imgs.items[0].jpeg_bytes.?);
-                const frame = try pool.base.finishJpeg(vctx_ptr, job);
-                try vm.encodeNv12GraphAsync(q1, vk, frame, &plan, pool.base.slotDoneSignal(0));
-                pool.base.noteSlotGpuSubmitted(0);
-                self.total_vcn_decodes += 1;
+                var dec = try vcn_pool_mod.decodeJpegWithCpuFallback(self.allocator, &pool.base, vctx_ptr, q1, 0, all_imgs.items[0].jpeg_bytes.?);
+                defer dec.deinit();
+                switch (dec) {
+                    .nv12 => |frame| {
+                        try vm.encodeNv12GraphAsync(q1, vk, frame, &plan, pool.base.slotDoneSignal(0));
+                        pool.base.noteSlotGpuSubmitted(0);
+                        self.total_vcn_decodes += 1;
+                    },
+                    .rgb => |rgb_img| {
+                        try vm.uploadPlanTables(&plan);
+                        const tmp_imgs = [_]mm.DecodedImage{rgb_img};
+                        _ = try pool.ingestImagesAsync(vctx_ptr, vm, q1, vk, &tmp_imgs, grids);
+                        try vm.encodeDeviceAsync(q1, vk, &plan, null);
+                    },
+                }
             } else {
                 try vm.uploadPlanTables(&plan);
                 self.total_vcn_decodes += try pool.ingestImagesAsync(vctx_ptr, vm, q1, vk, all_imgs.items, grids);

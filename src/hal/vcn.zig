@@ -411,10 +411,10 @@ pub const VcnProbeInfo = struct {
         return self.vcn_dec_rings == 0 and self.vcn_enc_rings != 0;
     }
 
-    /// Direct PACKETJ register offsets (0x4000..0x40e3) match across VCN 3.x (RDNA 2)
-    /// and VCN 4.x (RDNA 3).
+    /// Direct PACKETJ register offsets (0x4000..0x40e3) match across VCN 2.x (RDNA 1),
+    /// VCN 3.x (RDNA 2), and VCN 4.x (RDNA 3).
     pub fn hasHardwareJpeg(self: *const VcnProbeInfo) bool {
-        return self.vcn_jpeg_rings != 0 and self.vcn_jpeg_major >= 3 and self.vcn_jpeg_major <= 4;
+        return self.vcn_jpeg_rings != 0 and self.vcn_jpeg_major >= 2 and self.vcn_jpeg_major <= 4;
     }
 
     pub fn hasHardwareVideoDecode(self: *const VcnProbeInfo) bool {
@@ -880,7 +880,7 @@ pub const VcnContext = struct {
             }
         }.reg;
 
-        // Bitstream direct command sequence (VCN 3.0 / 4.0 PACKETJ)
+        // Bitstream direct command sequence (VCN 2.0 / 3.0 / 4.0 PACKETJ)
         emit(ib_u32, &n, VCNIP_UVD_JPEG_DEC_SOFT_RST, 0, 0, 1);
         emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_COND_RD_TIMER, 0, 0, 0x01400200);
         emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_REF_DATA, 0, 0, 1 << 16);
@@ -1463,7 +1463,30 @@ test "DRM AMDGPU VCN ioctl struct sizes, JPEG parser, MJPEG splitter, PACKETJ, a
     defer allocator.free(rgb64);
     try std.testing.expectEqual(@as(usize, 64 * 64 * 3), rgb64.len);
 
-    // VCN 3.0 (gfx1030 separate dec/enc + jpeg) vs VCN 4.0 (gfx1100 unified enc queue + jpeg)
+    // VCN 2.0 (gfx1011 separate dec/enc + jpeg), VCN 3.0 (gfx1030 separate dec/enc + jpeg),
+    // and VCN 4.0 (gfx1100 unified enc queue + jpeg).
+    const vcn2 = VcnProbeInfo{
+        .drm_render_minor = 128,
+        .vcn_dec_major = 2,
+        .vcn_dec_rings = 0x1,
+        .vcn_enc_major = 2,
+        .vcn_enc_rings = 0x1,
+        .vcn_jpeg_major = 2,
+        .vcn_jpeg_rings = 0x1,
+        .vcn_instances = 1,
+        .vcn_jpeg_ip_count = 1,
+    };
+    try std.testing.expect(!vcn2.isUnifiedQueue());
+    try std.testing.expect(vcn2.hasHardwareJpeg());
+    try std.testing.expect(vcn2.hasHardwareVideoDecode());
+    try std.testing.expect(vcn2.hasHardwareMedia());
+
+    // Harvested / disabled VCN 2.0 (rings == 0) and missing IP / EINVAL (major == 0)
+    const vcn2_harvested = VcnProbeInfo{ .drm_render_minor = 129, .vcn_jpeg_major = 2, .vcn_jpeg_rings = 0 };
+    try std.testing.expect(!vcn2_harvested.hasHardwareJpeg());
+    const vcn_missing = VcnProbeInfo{ .drm_render_minor = 129, .vcn_jpeg_major = 0, .vcn_jpeg_rings = 0 };
+    try std.testing.expect(!vcn_missing.hasHardwareJpeg());
+
     const vcn3 = VcnProbeInfo{
         .drm_render_minor = 128,
         .vcn_dec_major = 3,

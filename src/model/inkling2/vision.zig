@@ -961,8 +961,47 @@ pub const VcnVisionPool = struct {
         return self.base.ensureKfdImport(s, view);
     }
 
+    fn packRgbToCells(
+        self: *VcnVisionPool,
+        vm: *const VisionModel,
+        q1: hal.QueueHandle,
+        vk: VisionKernels,
+        rgb: []const u8,
+        width: u32,
+        height: u32,
+        cell_base: u32,
+        rows: u32,
+        cols: u32,
+    ) !void {
+        if (rgb.len == 0) return;
+        if (self.base.rgb_pending) {
+            try self.base.device.waitSignal(q1, &self.base.rgb_sig, 5_000_000_000);
+            self.base.rgb_pending = false;
+        }
+        const stage = try self.base.ensureRgbStage(rgb.len);
+        try self.base.device.copyH2D(stage, 0, rgb);
+        try vm.packRgbToCellsAsync(q1, vk, stage.va, width, height, width, cell_base, rows, cols, &self.base.rgb_sig);
+        self.base.rgb_pending = true;
+    }
+
+    fn packCpuFallbackJpeg(
+        self: *VcnVisionPool,
+        vm: *const VisionModel,
+        q1: hal.QueueHandle,
+        vk: VisionKernels,
+        jpeg_bytes: []const u8,
+        cell_base: u32,
+        rows: u32,
+        cols: u32,
+    ) !void {
+        var cpu_img = try mm.decodeBaselineJpegRgb(vm.allocator, jpeg_bytes);
+        defer cpu_img.deinit();
+        try self.packRgbToCells(vm, q1, vk, cpu_img.rgb, cpu_img.width, cpu_img.height, cell_base, rows, cols);
+    }
+
     /// Double-buffered VCN JPEG -> PRIME dma-buf -> KFD NV12 cell packing + pooled RGB ingest.
     /// Leaves final Queue 1 dispatches asynchronous so callers can chain `vm.encodeDeviceAsync`.
+    /// Falls back cleanly to CPU JPEG decode when VCN is unavailable or fails at runtime.
     pub fn ingestImagesAsync(
         self: *VcnVisionPool,
         vctx_opt: ?*vcn.VcnContext,
@@ -977,15 +1016,33 @@ pub const VcnVisionPool = struct {
         var i: usize = 0;
         while (i < images.len) {
             if (images[i].jpeg_bytes != null) {
-                const vctx = vctx_opt orelse return error.Unsupported;
-                if (!vctx.hasHardwareJpeg()) return error.Unsupported;
+                const vctx = vctx_opt orelse {
+                    try self.packCpuFallbackJpeg(vm, q1, vk, images[i].jpeg_bytes.?, cell_base, grids[i][0], grids[i][1]);
+                    cell_base += grids[i][0] * grids[i][1];
+                    i += 1;
+                    continue;
+                };
+                if (!vctx.hasHardwareJpeg()) {
+                    try self.packCpuFallbackJpeg(vm, q1, vk, images[i].jpeg_bytes.?, cell_base, grids[i][0], grids[i][1]);
+                    cell_base += grids[i][0] * grids[i][1];
+                    i += 1;
+                    continue;
+                }
 
                 var run_end: usize = i + 1;
                 while (run_end < images.len and images[run_end].jpeg_bytes != null) : (run_end += 1) {}
                 const run_len = run_end - i;
 
-                try self.base.waitSlotGpu(q1, 0);
-                var cur_view = try vctx.submitJpegToSlot(&self.base.vcn_slots[0], images[i].jpeg_bytes.?);
+                var cur_view_opt: ?vcn.DecodedFrameView = blk: {
+                    self.base.waitSlotGpu(q1, 0) catch |err| {
+                        std.log.warn("vcn: Inkling2 waitSlotGpu(0) failed ({s}); retrying on CPU", .{@errorName(err)});
+                        break :blk null;
+                    };
+                    break :blk vctx.submitJpegToSlot(&self.base.vcn_slots[0], images[i].jpeg_bytes.?) catch |err| {
+                        std.log.warn("vcn: Inkling2 JPEG submit failed ({s}); retrying on CPU", .{@errorName(err)});
+                        break :blk null;
+                    };
+                };
 
                 for (0..run_len) |k| {
                     const cur = k & 1;
@@ -993,50 +1050,62 @@ pub const VcnVisionPool = struct {
                     const rows = grids[img_idx][0];
                     const cols = grids[img_idx][1];
 
-                    var next_view: vcn.DecodedFrameView = undefined;
+                    var next_view_opt: ?vcn.DecodedFrameView = null;
                     if (k + 1 < run_len) {
                         const nxt = (k + 1) & 1;
-                        try self.base.waitSlotGpu(q1, nxt);
-                        next_view = try vctx.submitJpegToSlot(&self.base.vcn_slots[nxt], images[img_idx + 1].jpeg_bytes.?);
+                        next_view_opt = blk: {
+                            self.base.waitSlotGpu(q1, nxt) catch |err| {
+                                std.log.warn("vcn: Inkling2 waitSlotGpu({d}) failed ({s}); retrying on CPU", .{ nxt, @errorName(err) });
+                                break :blk null;
+                            };
+                            break :blk vctx.submitJpegToSlot(&self.base.vcn_slots[nxt], images[img_idx + 1].jpeg_bytes.?) catch |err| {
+                                std.log.warn("vcn: Inkling2 JPEG submit failed ({s}); retrying on CPU", .{@errorName(err)});
+                                break :blk null;
+                            };
+                        };
                     }
 
-                    try vctx.waitSlot(&self.base.vcn_slots[cur]);
-                    const kfd_buf = try self.base.ensureKfdImport(cur, cur_view);
-                    try vm.packNv12ToCellsAsync(
-                        q1,
-                        vk,
-                        kfd_buf.va,
-                        kfd_buf.va + cur_view.uv_offset,
-                        cur_view.width,
-                        cur_view.height,
-                        cur_view.y_pitch,
-                        cur_view.uv_pitch,
-                        cur_view.is_gray,
-                        cell_base,
-                        rows,
-                        cols,
-                        &self.base.q1_sigs[cur],
-                    );
-                    self.base.q1_pending[cur] = true;
-                    vcn_count += 1;
+                    var used_vcn = false;
+                    if (cur_view_opt) |cur_view| {
+                        if (vctx.waitSlot(&self.base.vcn_slots[cur])) {
+                            if (self.base.ensureKfdImport(cur, cur_view)) |kfd_buf| {
+                                try vm.packNv12ToCellsAsync(
+                                    q1,
+                                    vk,
+                                    kfd_buf.va,
+                                    kfd_buf.va + cur_view.uv_offset,
+                                    cur_view.width,
+                                    cur_view.height,
+                                    cur_view.y_pitch,
+                                    cur_view.uv_pitch,
+                                    cur_view.is_gray,
+                                    cell_base,
+                                    rows,
+                                    cols,
+                                    &self.base.q1_sigs[cur],
+                                );
+                                self.base.q1_pending[cur] = true;
+                                vcn_count += 1;
+                                used_vcn = true;
+                            } else |err| {
+                                std.log.warn("vcn: Inkling2 ensureKfdImport failed ({s}); retrying on CPU", .{@errorName(err)});
+                            }
+                        } else |err| {
+                            std.log.warn("vcn: Inkling2 waitSlot failed ({s}); retrying on CPU", .{@errorName(err)});
+                        }
+                    }
+                    if (!used_vcn) {
+                        try self.packCpuFallbackJpeg(vm, q1, vk, images[img_idx].jpeg_bytes.?, cell_base, rows, cols);
+                    }
                     cell_base += rows * cols;
-                    if (k + 1 < run_len) cur_view = next_view;
+                    if (k + 1 < run_len) cur_view_opt = next_view_opt;
                 }
                 i = run_end;
             } else {
                 const img = images[i];
                 const rows = grids[i][0];
                 const cols = grids[i][1];
-                if (img.rgb.len > 0) {
-                    if (self.base.rgb_pending) {
-                        try self.base.device.waitSignal(q1, &self.base.rgb_sig, 5_000_000_000);
-                        self.base.rgb_pending = false;
-                    }
-                    const stage = try self.base.ensureRgbStage(img.rgb.len);
-                    try self.base.device.copyH2D(stage, 0, img.rgb);
-                    try vm.packRgbToCellsAsync(q1, vk, stage.va, img.width, img.height, img.width, cell_base, rows, cols, &self.base.rgb_sig);
-                    self.base.rgb_pending = true;
-                }
+                try self.packRgbToCells(vm, q1, vk, img.rgb, img.width, img.height, cell_base, rows, cols);
                 cell_base += rows * cols;
                 i += 1;
             }

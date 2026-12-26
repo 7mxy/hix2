@@ -495,10 +495,36 @@ pub const Lfm3Engine = struct {
             break :blk_g try prep.smartResize(cap.h, cap.w);
         } else try prep.smartResize(img.height, img.width);
         if (img.second) |sec| {
-            const ja: ?VcnJob = if (img.jpeg_bytes) |jb| try self.submitVcn(0, jb) else null;
-            const jb_job: ?VcnJob = if (sec.jpeg_bytes) |jb2| try self.submitVcn(1, jb2) else null;
-            const fa: vision_mod.Vision.Frame = if (ja) |j| try self.finishVcn(j) else .{ .src = .{ .rgb = img.rgb }, .width = img.width, .height = img.height };
-            const fb: vision_mod.Vision.Frame = if (jb_job) |j| try self.finishVcn(j) else .{ .src = .{ .rgb = sec.rgb }, .width = sec.width, .height = sec.height };
+            var ja: ?VcnJob = if (img.jpeg_bytes) |jb| self.submitVcn(0, jb) catch |err| blk: {
+                std.log.warn("vcn: LFM3 pair[0] JPEG submit failed ({s}); retrying on CPU", .{@errorName(err)});
+                break :blk null;
+            } else null;
+            var jb_job: ?VcnJob = if (sec.jpeg_bytes) |jb2| self.submitVcn(1, jb2) catch |err| blk: {
+                std.log.warn("vcn: LFM3 pair[1] JPEG submit failed ({s}); retrying on CPU", .{@errorName(err)});
+                break :blk null;
+            } else null;
+            var cpu_a: ?mm.DecodedImage = null;
+            defer if (cpu_a) |*d| d.deinit();
+            var cpu_b: ?mm.DecodedImage = null;
+            defer if (cpu_b) |*d| d.deinit();
+            const fa: vision_mod.Vision.Frame = if (ja) |j| self.finishVcn(j) catch |err| blk: {
+                std.log.warn("vcn: LFM3 pair[0] JPEG finish failed ({s}); retrying on CPU", .{@errorName(err)});
+                ja = null;
+                cpu_a = try mm.decodeBaselineJpegRgb(self.allocator, img.jpeg_bytes.?);
+                break :blk .{ .src = .{ .rgb = cpu_a.?.rgb }, .width = cpu_a.?.width, .height = cpu_a.?.height };
+            } else if (img.jpeg_bytes) |jb| blk: {
+                cpu_a = try mm.decodeBaselineJpegRgb(self.allocator, jb);
+                break :blk .{ .src = .{ .rgb = cpu_a.?.rgb }, .width = cpu_a.?.width, .height = cpu_a.?.height };
+            } else .{ .src = .{ .rgb = img.rgb }, .width = img.width, .height = img.height };
+            const fb: vision_mod.Vision.Frame = if (jb_job) |j| self.finishVcn(j) catch |err| blk: {
+                std.log.warn("vcn: LFM3 pair[1] JPEG finish failed ({s}); retrying on CPU", .{@errorName(err)});
+                jb_job = null;
+                cpu_b = try mm.decodeBaselineJpegRgb(self.allocator, sec.jpeg_bytes.?);
+                break :blk .{ .src = .{ .rgb = cpu_b.?.rgb }, .width = cpu_b.?.width, .height = cpu_b.?.height };
+            } else if (sec.jpeg_bytes) |jb2| blk: {
+                cpu_b = try mm.decodeBaselineJpegRgb(self.allocator, jb2);
+                break :blk .{ .src = .{ .rgb = cpu_b.?.rgb }, .width = cpu_b.?.width, .height = cpu_b.?.height };
+            } else .{ .src = .{ .rgb = sec.rgb }, .width = sec.width, .height = sec.height };
             const va = try vis.encodePairDualAsync(fa, fb, grid);
             if (ja != null) {
                 try self.markVcnSlotGpuBusy(0);
@@ -511,13 +537,20 @@ pub const Lfm3Engine = struct {
             return va;
         }
         if (img.jpeg_bytes) |jb| {
-            const j = try self.submitVcn(0, jb);
-            const fa = try self.finishVcn(j);
-            const slot_sig = self.vcn_pool.?.slotDoneSignal(0);
-            const va = try vis.encodeImageAsyncWithSig(fa.src, fa.width, fa.height, grid, slot_sig);
-            self.vcn_pool.?.noteSlotGpuSubmitted(0);
-            self.total_vcn_decodes += 1;
-            return va;
+            const pool_opt: ?*vcn_pool_mod.VcnVisionPool = if (self.vcn_pool != null) &(self.vcn_pool.?) else null;
+            const vctx_opt: ?*vcn.VcnContext = if (self.vcn_ctx != null) &(self.vcn_ctx.?) else null;
+            var dec = try vcn_pool_mod.decodeJpegWithCpuFallback(self.allocator, pool_opt, vctx_opt, self.rn.q, 0, jb);
+            defer dec.deinit();
+            switch (dec) {
+                .nv12 => |f| {
+                    const slot_sig = pool_opt.?.slotDoneSignal(0);
+                    const va = try vis.encodeImageAsyncWithSig(.{ .nv12 = .{ .y_va = f.y_va, .uv_va = f.uv_va, .y_pitch = f.y_pitch, .uv_pitch = f.uv_pitch, .is_gray = f.is_gray } }, f.width, f.height, grid, slot_sig);
+                    pool_opt.?.noteSlotGpuSubmitted(0);
+                    self.total_vcn_decodes += 1;
+                    return va;
+                },
+                .rgb => |rgb_img| return try vis.encodeImageAsync(.{ .rgb = rgb_img.rgb }, rgb_img.width, rgb_img.height, grid),
+            }
         }
         return try vis.encodeImageAsync(.{ .rgb = img.rgb }, img.width, img.height, grid);
     }

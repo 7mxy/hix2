@@ -63,9 +63,9 @@ struct ArchSpec {
     }
 };
 
-inline constexpr ArchSpec kArch_gfx1010 = {32, 2, 1024, 16, 20, 65536, 512, 32, 16, 128, 4, 0, 128, false, false, false, false, false, false, false, 0, 0, 0, {2, 0, 1, 1, false, true, false, 256, 16, 16384}};
-inline constexpr ArchSpec kArch_gfx1011 = {32, 2, 1024, 16, 20, 65536, 512, 32, 16, 128, 4, 0, 128, true, false, true, false, false, false, false, 0, 0, 0, {2, 0, 1, 1, false, true, false, 256, 16, 16384}};
-inline constexpr ArchSpec kArch_gfx1012 = {32, 2, 1024, 16, 20, 65536, 512, 32, 16, 128, 4, 0, 128, true, false, true, false, false, false, false, 0, 0, 0, {2, 0, 1, 1, false, true, false, 256, 16, 16384}};
+inline constexpr ArchSpec kArch_gfx1010 = {32, 2, 1024, 16, 20, 65536, 512, 32, 16, 128, 4, 0, 128, false, false, false, false, false, false, false, 0, 0, 0, {2, 0, 1, 1, false, true, true, 256, 16, 16384}};
+inline constexpr ArchSpec kArch_gfx1011 = {32, 2, 1024, 16, 20, 65536, 512, 32, 16, 128, 4, 0, 128, true, false, true, false, false, false, false, 0, 0, 0, {2, 0, 1, 1, false, true, true, 256, 16, 16384}};
+inline constexpr ArchSpec kArch_gfx1012 = {32, 2, 1024, 16, 20, 65536, 512, 32, 16, 128, 4, 0, 128, true, false, true, false, false, false, false, 0, 0, 0, {2, 0, 1, 1, false, true, true, 256, 16, 16384}};
 inline constexpr ArchSpec kArch_gfx1030 = {32, 2, 1024, 16, 16, 65536, 1024, 32, 16, 128, 4, 128, 128, true, true, true, false, false, false, false, 0, 0, 0, {3, 0, 2, 2, false, true, true, 256, 16, 16384}};
 inline constexpr ArchSpec kArch_gfx1031 = {32, 2, 1024, 16, 16, 65536, 1024, 32, 16, 128, 3, 96, 128, true, true, true, false, false, false, false, 0, 0, 0, {3, 0, 1, 1, false, true, true, 256, 16, 16384}};
 inline constexpr ArchSpec kArch_gfx1100 = {32, 2, 1536, 24, 16, 65536, 1024, 32, 32, 256, 6, 96, 128, true, false, true, true, true, true, true, 16, 16, 16, {4, 0, 2, 2, true, true, true, 256, 16, 16384}};

@@ -330,6 +330,47 @@ pub const KirGraphContract = struct {
                 "flat_store_",
             },
         },
+        .{
+            .name = "kir_glp_metal_parity_and_act_prog",
+            .rel_path = "kernels/metal/common/glp_common.metal",
+            .required_tokens = &.{
+                "hix2_glp_abi.h",
+                "hix2_kir_glp_add_f16",
+                "hix2_kir_glp_project_f16",
+                "hix2_kir_glp_basis_f16",
+                "hix2_kir_glp_basis_f32",
+                "hix2_kir_glp_basis_bf16",
+                "hix2_kir_act_prog_f16",
+                "hix2_kir_act_prog_f32",
+                "hix2_kir_act_prog_bf16",
+            },
+        },
+        .{
+            .name = "kir_act_prog_hip_uses_shared_abi_and_uniform_exits",
+            .rel_path = "kernels/hip/common/hix2_kir_glp.h",
+            .required_tokens = &.{
+                "hix2_glp_abi.h",
+                "hix2_glp_uniform_u32",
+                "hix2_glp_uniform_u64",
+                "hix2_kir_glp_basis_impl",
+                "hix2_kir_act_prog_impl",
+                "HIX2_ACT_OP_NORM_PRESERVE",
+                "HIX2_ACT_OP_SET_BASIS",
+            },
+            .forbidden_tokens = &.{
+                "flat_load_",
+                "flat_store_",
+            },
+        },
+        .{
+            .name = "kir_glp_metal_metallib_registered",
+            .rel_path = "build.zig",
+            .required_tokens = &.{
+                "kernels/metal/common/glp_common.metal",
+                "hix2_kir_glp_basis_f16",
+                "hix2_kir_act_prog_f16",
+            },
+        },
     };
 };
 

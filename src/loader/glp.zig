@@ -7,14 +7,98 @@
 
 const std = @import("std");
 
-pub const ATTRIBUTION = "weightle.ss GLP spec_version 1..4 by Matt Suiche (@msuiche) & Duncan Ogilvie (@mrexodia) - https://github.com/msuiche/weightless";
+pub const ATTRIBUTION = "weightle.ss GLP spec_version 1..5 by Matt Suiche (@msuiche) & Duncan Ogilvie (@mrexodia) - https://github.com/msuiche/weightless";
 pub const MAX_LAYERS: u32 = 128;
 pub const MAX_RANK: u32 = 64;
+
+pub const ACT_PROG_MAX_REGS: u32 = 64;
+pub const ACT_PROG_MAX_VECS: u32 = 128;
+pub const ACT_PROG_MAX_INSTS: u32 = 512;
 
 pub const Mode = enum(u32) {
     add = 0,
     project = 1,
+    set = 2,
+    basis = 3,
+
+    pub fn isV5(self: Mode) bool {
+        return self == .set or self == .basis;
+    }
 };
+
+pub const Gate = enum(u32) {
+    none = 0,
+    linear = 1,
+
+    pub fn fromStr(s: []const u8) !Gate {
+        if (std.mem.eql(u8, s, "none")) return .none;
+        if (std.mem.eql(u8, s, "linear")) return .linear;
+        return error.GlpUnsupportedGate;
+    }
+};
+
+pub const GateActivation = enum(u32) {
+    identity = 0,
+    sigmoid = 1,
+    relu = 2,
+
+    pub fn fromStr(s: []const u8) !GateActivation {
+        if (std.mem.eql(u8, s, "identity")) return .identity;
+        if (std.mem.eql(u8, s, "sigmoid")) return .sigmoid;
+        if (std.mem.eql(u8, s, "relu")) return .relu;
+        return error.GlpUnsupportedGateActivation;
+    }
+};
+
+pub const ActProgOpcode = enum(u8) {
+    nop = 0,
+    read_probe = 1,
+    gate = 2,
+    const_val = 3,
+    add_reg = 4,
+    sub_reg = 5,
+    mul_reg = 6,
+    min_reg = 7,
+    max_reg = 8,
+    add = 9,
+    project = 10,
+    set_basis = 11,
+    norm_preserve = 12,
+    clamp_norm = 13,
+};
+
+pub const ActGateFn = enum(u32) {
+    step = 0,
+    relu = 1,
+    sigmoid = 2,
+    clamp = 3,
+    band = 4,
+};
+
+pub const ACT_FLAG_GATE_MASK: u32 = 0x000F;
+pub const ACT_FLAG_EXPORT_PROBE: u32 = 0x0010;
+pub const ACT_FLAG_UNIT_CLAMP: u32 = 0x0020;
+pub const ACT_FLAG_IGNORE_ALPHA: u32 = 0x0040;
+pub const ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA: u32 = 0x0001;
+
+/// Pure-Zig mirror of `abi/common/hix2_glp_abi.h::Hix2ActProgInst` (20 bytes).
+pub const ActProgInst = extern struct {
+    opcode: u8 = 0,
+    dst_reg: u8 = 0,
+    src_reg_a: u8 = 0,
+    src_reg_b: u8 = 0,
+    vec_idx: u16 = 0,
+    aux_idx: u16 = 0,
+    param0: f32 = 0.0,
+    param1: f32 = 0.0,
+    flags: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(ActProgInst) != 20) {
+        @compileError("ActProgInst ABI size mismatch (expected 20 B)");
+    }
+}
 
 pub const Clamp = enum(u32) {
     none = 0,
@@ -88,7 +172,7 @@ pub const HookPoint = enum(u32) {
     }
 
     pub fn bit(self: HookPoint) u8 {
-        return @as(u8, 1) << @intCast(@intFromEnum(self));
+        return @as(u8, 1) << @intCast(@backingInt(self));
     }
 };
 
@@ -143,6 +227,17 @@ pub const SteeringPlan = struct {
     dir_layer_biases: []f32,
     /// Dense per-(layer, component) clamp thresholds [num_layers, rank] (>= 0.0).
     dir_layer_taus: []f32,
+    /// GLP v5 target anchors [num_layers, rank] (empty for v1-v4).
+    targets_pos: []f32 = &.{},
+    targets_neg: []f32 = &.{},
+    /// GLP v5 basis mix [num_layers, rank] (empty means all 1.0).
+    basis_mix: []f32 = &.{},
+    /// GLP v5 linear-gate weights [num_layers, rank, hidden_size] (empty for gate none).
+    gate_w: []f32 = &.{},
+    gate_b: []f32 = &.{},
+    gate: Gate = .none,
+    gate_activation: GateActivation = .identity,
+    enabled: bool = true,
     /// Per-layer boolean indicating whether layer L has any active direction.
     layer_active: []bool,
     /// Canonical 128-layer bitmask (bit L in word L>>6 => layer L active).
@@ -157,6 +252,11 @@ pub const SteeringPlan = struct {
         self.allocator.free(self.dir_layer_scales);
         self.allocator.free(self.dir_layer_biases);
         self.allocator.free(self.dir_layer_taus);
+        if (self.targets_pos.len > 0) self.allocator.free(self.targets_pos);
+        if (self.targets_neg.len > 0) self.allocator.free(self.targets_neg);
+        if (self.basis_mix.len > 0) self.allocator.free(self.basis_mix);
+        if (self.gate_w.len > 0) self.allocator.free(self.gate_w);
+        if (self.gate_b.len > 0) self.allocator.free(self.gate_b);
         self.allocator.free(self.layer_active);
         for (self.warnings) |w| self.allocator.free(w);
         self.allocator.free(self.warnings);
@@ -201,7 +301,8 @@ pub const SteeringPlan = struct {
     }
 
     pub fn cacheSalt(self: *const SteeringPlan, alpha_eff: f32, req_layer_mask: ?[2]u64) u128 {
-        if (alpha_eff == 0.0) return 0;
+        if (!self.enabled) return 0;
+        if (alpha_eff == 0.0 and !self.mode.isV5()) return 0;
         const eff_mask: [2]u64 = if (req_layer_mask) |rm|
             .{ self.layer_mask_words[0] & rm[0], self.layer_mask_words[1] & rm[1] }
         else
@@ -308,6 +409,13 @@ const Reader = struct {
 const TensorKind = enum(u8) {
     direction = 0,
     probe = 1,
+    target_pos = 2,
+    target_neg = 3,
+    basis_target_pos = 4,
+    basis_target_neg = 5,
+    basis_mix = 6,
+    gate_w = 7,
+    gate_b = 8,
 };
 
 const TensorEntry = struct {
@@ -315,7 +423,17 @@ const TensorEntry = struct {
     layer: u32,
     comp: u32,
     offset: u64,
+    n_elems: u32,
 };
+
+fn parseLayerOnly(prefix: []const u8, name: []const u8) !u32 {
+    if (!std.mem.startsWith(u8, name, prefix)) return error.GlpUnexpectedTensorName;
+    const rest = name[prefix.len..];
+    if (rest.len == 0 or std.mem.indexOfScalar(u8, rest, '.') != null) {
+        return error.GlpUnexpectedTensorName;
+    }
+    return std.fmt.parseInt(u32, rest, 10) catch error.GlpUnexpectedTensorName;
+}
 
 fn parseLayerCompToken(prefix: []const u8, name: []const u8) !struct { layer: u32, comp: u32 } {
     if (!std.mem.startsWith(u8, name, prefix)) return error.GlpUnexpectedTensorName;
@@ -341,6 +459,33 @@ fn parseTensorName(name: []const u8) !struct { kind: TensorKind, layer: u32, com
     if (std.mem.startsWith(u8, name, "probe.")) {
         const p = try parseLayerCompToken("probe.", name);
         return .{ .kind = .probe, .layer = p.layer, .comp = p.comp };
+    }
+    if (std.mem.startsWith(u8, name, "basis.Q.")) {
+        const p = try parseLayerCompToken("basis.Q.", name);
+        return .{ .kind = .direction, .layer = p.layer, .comp = p.comp };
+    }
+    if (std.mem.startsWith(u8, name, "basis.target.pos.")) {
+        return .{ .kind = .basis_target_pos, .layer = try parseLayerOnly("basis.target.pos.", name), .comp = 0 };
+    }
+    if (std.mem.startsWith(u8, name, "basis.target.neg.")) {
+        return .{ .kind = .basis_target_neg, .layer = try parseLayerOnly("basis.target.neg.", name), .comp = 0 };
+    }
+    if (std.mem.startsWith(u8, name, "basis.mix.")) {
+        return .{ .kind = .basis_mix, .layer = try parseLayerOnly("basis.mix.", name), .comp = 0 };
+    }
+    if (std.mem.startsWith(u8, name, "target.pos.")) {
+        return .{ .kind = .target_pos, .layer = try parseLayerOnly("target.pos.", name), .comp = 0 };
+    }
+    if (std.mem.startsWith(u8, name, "target.neg.")) {
+        return .{ .kind = .target_neg, .layer = try parseLayerOnly("target.neg.", name), .comp = 0 };
+    }
+    if (std.mem.startsWith(u8, name, "gate.w.")) {
+        const p = try parseLayerCompToken("gate.w.", name);
+        return .{ .kind = .gate_w, .layer = p.layer, .comp = p.comp };
+    }
+    if (std.mem.startsWith(u8, name, "gate.b.")) {
+        const p = try parseLayerCompToken("gate.b.", name);
+        return .{ .kind = .gate_b, .layer = p.layer, .comp = p.comp };
     }
     return error.GlpUnexpectedTensorName;
 }
@@ -540,7 +685,7 @@ pub fn parseLayerFilter(allocator: std.mem.Allocator, spec: []const u8, num_laye
             const lo = std.fmt.parseInt(u32, lo_s, 10) catch return error.InvalidSteerLayers;
             const hi = std.fmt.parseInt(u32, hi_s, 10) catch return error.InvalidSteerLayers;
             if (lo > hi or hi >= num_layers) return error.InvalidSteerLayers;
-            for (lo .. hi + 1) |l| {
+            for (lo..hi + 1) |l| {
                 mask[l] = true;
             }
             any = true;
@@ -609,6 +754,9 @@ pub fn parseAndValidate(
     var layer_taus_opt: ?[]const u8 = null;
     var stream_conv_opt: ?[]const u8 = null;
     var layer_biases_opt: ?[]const u8 = null;
+    var gate_opt: ?[]const u8 = null;
+    var gate_activation_opt: ?[]const u8 = null;
+    var enabled: bool = true;
 
     var kv_i: u64 = 0;
     while (kv_i < kv_count) : (kv_i += 1) {
@@ -639,7 +787,7 @@ pub fn parseAndValidate(
                 },
                 .u64_t => blk: {
                     const v = try rd.readInt(u64);
-                    if (v > 4) return error.GlpUnsupportedSpecVersion;
+                    if (v > 5) return error.GlpUnsupportedSpecVersion;
                     break :blk @intCast(v);
                 },
                 else => return error.GlpUnsupportedSpecVersion,
@@ -725,6 +873,15 @@ pub fn parseAndValidate(
         } else if (std.mem.eql(u8, key, "glp.layer_biases")) {
             if (vt != .string_t) return error.GlpInvalidLayerBiases;
             layer_biases_opt = try rd.readStr();
+        } else if (std.mem.eql(u8, key, "glp.gate")) {
+            if (vt != .string_t) return error.GlpUnsupportedGate;
+            gate_opt = try rd.readStr();
+        } else if (std.mem.eql(u8, key, "glp.gate.activation")) {
+            if (vt != .string_t) return error.GlpUnsupportedGateActivation;
+            gate_activation_opt = try rd.readStr();
+        } else if (std.mem.eql(u8, key, "glp.enabled")) {
+            if (vt != .bool_t) return error.GlpInvalidEnabled;
+            enabled = rd.readBool() catch return error.GlpInvalidEnabled;
         } else {
             // Optional provenance and informational keys (glp.dose_cos, glp.resid_norm_median, etc.)
             try rd.skipType(vt, 0);
@@ -735,11 +892,35 @@ pub fn parseAndValidate(
     const mode: Mode = if (mode_opt) |ms| blk: {
         if (std.mem.eql(u8, ms, "add")) break :blk .add;
         if (std.mem.eql(u8, ms, "project")) break :blk .project;
+        if (std.mem.eql(u8, ms, "set")) break :blk .set;
+        if (std.mem.eql(u8, ms, "basis")) break :blk .basis;
         return error.GlpUnsupportedMode;
     } else .add;
 
-    // spec_version 1..4 validation and feature gates
-    if (spec_version == 0 or spec_version > 4) return error.GlpUnsupportedSpecVersion;
+    // spec_version 1..5 validation and feature gates
+    if (spec_version == 0 or spec_version > 5) return error.GlpUnsupportedSpecVersion;
+    const gate: Gate = if (gate_opt) |gs| try Gate.fromStr(gs) else .none;
+    const gate_activation: GateActivation = if (gate_activation_opt) |gs|
+        try GateActivation.fromStr(gs)
+    else
+        .identity;
+    if (spec_version < 5 and (gate_opt != null or gate_activation_opt != null or !enabled)) {
+        return error.GlpFeatureRequiresSpecV5;
+    }
+    if (gate_activation_opt != null and gate == .none) {
+        return error.GlpGateActivationRequiresGate;
+    }
+    if (mode.isV5()) {
+        if (spec_version < 5) return error.GlpFeatureRequiresSpecV5;
+        if (mode == .set and rank != 1) return error.GlpV5SetRequiresRank1;
+        if (clamp_opt != null or layer_biases_opt != null or probe_sha_opt != null or
+            dir_scales_opt != null or layer_scales_opt != null)
+        {
+            return error.GlpV5UnsupportedOption;
+        }
+    } else if (spec_version == 5 and gate != .none) {
+        return error.GlpV5GateRequiresSetOrBasis;
+    }
     if (spec_version == 1 and (rank > 1 or dir_scales_opt != null or layer_scales_opt != null)) {
         return error.GlpFeatureRequiresSpecV2;
     }
@@ -825,41 +1006,72 @@ pub fn parseAndValidate(
     var plan_hidden_size: u32 = opts.hidden_size;
     var resolved_stream_conv: StreamConvention = explicit_stream_conv orelse
         if (site_hc > 1) .mean else .single;
+    if (mode.isV5()) {
+        if (explicit_stream_conv) |sc| {
+            if (sc == .concat and !site_is_stream and eff_hc > 1) return error.GlpUnsupportedStreamConvention;
+            const expected_w: u64 = switch (sc) {
+                .concat => if (site_is_stream) @as(u64, opts.hidden_size) * @as(u64, site_hc) else @as(u64, opts.hidden_size),
+                .single, .mean, .per_stream => @as(u64, opts.hidden_size),
+            };
+            plan_hidden_size = @intCast(expected_w);
+            resolved_stream_conv = sc;
+        }
+    }
     var any_probe = false;
     var t_i: usize = 0;
     while (t_i < tensor_count) : (t_i += 1) {
         const name = try rd.readStr();
+        const parsed = try parseTensorName(name);
         const n_dims = try rd.readInt(u32);
         if (n_dims != 1) return error.GlpInvalidTensorRank;
         const d0 = try rd.readInt(u64);
-        if (t_i == 0) {
-            if (explicit_stream_conv) |sc| {
-                const expected_w: u64 = switch (sc) {
-                    .concat => if (site_is_stream) @as(u64, opts.hidden_size) * @as(u64, site_hc) else @as(u64, opts.hidden_size),
-                    .single, .mean, .per_stream => @as(u64, opts.hidden_size),
-                };
-                if (sc == .concat and !site_is_stream and eff_hc > 1) return error.GlpUnsupportedStreamConvention;
-                if (d0 != expected_w) return error.GlpHiddenSizeMismatch;
-                plan_hidden_size = @intCast(expected_w);
-                resolved_stream_conv = sc;
-            } else if (spec_version >= 4) {
-                if (d0 != opts.hidden_size) return error.GlpStreamConventionRequired;
-                plan_hidden_size = opts.hidden_size;
-                resolved_stream_conv = if (site_hc > 1) .mean else .single;
-            } else {
-                if (hook_point == .residual_stream_post_layer and opts.is_hc_model and eff_hc > 1 and
-                    d0 == @as(u64, opts.hidden_size) * @as(u64, eff_hc))
-                {
-                    plan_hidden_size = @intCast(d0);
-                    resolved_stream_conv = .concat;
-                } else {
-                    if (d0 != opts.hidden_size) return error.GlpHiddenSizeMismatch;
+        if (mode.isV5()) {
+            switch (parsed.kind) {
+                .direction, .probe => {},
+                .target_pos, .target_neg => if (mode != .set) return error.GlpV5UnsupportedOption,
+                .basis_target_pos, .basis_target_neg, .basis_mix => if (mode != .basis) return error.GlpV5UnsupportedOption,
+                .gate_w, .gate_b => if (gate != .linear) return error.GlpV5UnexpectedGate,
+            }
+            const expected_width: u64 = switch (parsed.kind) {
+                .direction, .probe, .gate_w => plan_hidden_size,
+                .basis_target_pos, .basis_target_neg, .basis_mix => rank,
+                .target_pos, .target_neg, .gate_b => 1,
+            };
+            if (d0 != expected_width) return error.GlpHiddenSizeMismatch;
+        } else {
+            switch (parsed.kind) {
+                .direction, .probe => {},
+                else => return error.GlpFeatureRequiresSpecV5,
+            }
+            if (t_i == 0) {
+                if (explicit_stream_conv) |sc| {
+                    const expected_w: u64 = switch (sc) {
+                        .concat => if (site_is_stream) @as(u64, opts.hidden_size) * @as(u64, site_hc) else @as(u64, opts.hidden_size),
+                        .single, .mean, .per_stream => @as(u64, opts.hidden_size),
+                    };
+                    if (sc == .concat and !site_is_stream and eff_hc > 1) return error.GlpUnsupportedStreamConvention;
+                    if (d0 != expected_w) return error.GlpHiddenSizeMismatch;
+                    plan_hidden_size = @intCast(expected_w);
+                    resolved_stream_conv = sc;
+                } else if (spec_version >= 4) {
+                    if (d0 != opts.hidden_size) return error.GlpStreamConventionRequired;
                     plan_hidden_size = opts.hidden_size;
                     resolved_stream_conv = if (site_hc > 1) .mean else .single;
+                } else {
+                    if (hook_point == .residual_stream_post_layer and opts.is_hc_model and eff_hc > 1 and
+                        d0 == @as(u64, opts.hidden_size) * @as(u64, eff_hc))
+                    {
+                        plan_hidden_size = @intCast(d0);
+                        resolved_stream_conv = .concat;
+                    } else {
+                        if (d0 != opts.hidden_size) return error.GlpHiddenSizeMismatch;
+                        plan_hidden_size = opts.hidden_size;
+                        resolved_stream_conv = if (site_hc > 1) .mean else .single;
+                    }
                 }
+            } else {
+                if (d0 != plan_hidden_size) return error.GlpHiddenSizeMismatch;
             }
-        } else {
-            if (d0 != plan_hidden_size) return error.GlpHiddenSizeMismatch;
         }
 
         const ggml_type = try rd.readInt(u32);
@@ -867,7 +1079,6 @@ pub fn parseAndValidate(
         const off = try rd.readInt(u64);
         if ((off % alignment) != 0) return error.GlpMisalignedTensorOffset;
 
-        const parsed = try parseTensorName(name);
         if (parsed.kind == .probe) {
             if (spec_version < 4) return error.GlpFeatureRequiresSpecV4;
             if (mode != .project) return error.GlpProbeRequiresProjectMode;
@@ -896,6 +1107,7 @@ pub fn parseAndValidate(
             .layer = parsed.layer,
             .comp = parsed.comp,
             .offset = off,
+            .n_elems = @intCast(d0),
         };
     }
 
@@ -931,9 +1143,41 @@ pub fn parseAndValidate(
     defer allocator.free(probe_offsets);
     @memset(probe_offsets, 0);
 
+    const target_pos_present = try allocator.alloc(bool, n_l);
+    defer allocator.free(target_pos_present);
+    @memset(target_pos_present, false);
+    const target_neg_present = try allocator.alloc(bool, n_l);
+    defer allocator.free(target_neg_present);
+    @memset(target_neg_present, false);
+    const mix_present = try allocator.alloc(bool, n_l);
+    defer allocator.free(mix_present);
+    @memset(mix_present, false);
+    const target_pos_off = try allocator.alloc(u64, n_l);
+    defer allocator.free(target_pos_off);
+    @memset(target_pos_off, 0);
+    const target_neg_off = try allocator.alloc(u64, n_l);
+    defer allocator.free(target_neg_off);
+    @memset(target_neg_off, 0);
+    const mix_off = try allocator.alloc(u64, n_l);
+    defer allocator.free(mix_off);
+    @memset(mix_off, 0);
+    const gate_w_present = try allocator.alloc(bool, n_l * n_r);
+    defer allocator.free(gate_w_present);
+    @memset(gate_w_present, false);
+    const gate_b_present = try allocator.alloc(bool, n_l * n_r);
+    defer allocator.free(gate_b_present);
+    @memset(gate_b_present, false);
+    const gate_w_off = try allocator.alloc(u64, n_l * n_r);
+    defer allocator.free(gate_w_off);
+    @memset(gate_w_off, 0);
+    const gate_b_off = try allocator.alloc(u64, n_l * n_r);
+    defer allocator.free(gate_b_off);
+    @memset(gate_b_off, 0);
+
     const tensor_byte_len = n_h * @sizeOf(f32);
     for (entries) |ent| {
-        if (ent.offset > tensor_data.len or tensor_byte_len > tensor_data.len - ent.offset) {
+        const tensor_bytes = @as(usize, ent.n_elems) * @sizeOf(f32);
+        if (ent.offset > tensor_data.len or tensor_bytes > tensor_data.len - ent.offset) {
             return error.UnexpectedEof;
         }
         const slot = @as(usize, ent.layer) * n_r + @as(usize, ent.comp);
@@ -944,9 +1188,38 @@ pub fn parseAndValidate(
                 dir_offsets[slot] = ent.offset;
             },
             .probe => {
+                if (mode.isV5()) return error.GlpV5UnsupportedOption;
                 if (probe_present[slot]) return error.GlpDuplicateTensor;
                 probe_present[slot] = true;
                 probe_offsets[slot] = ent.offset;
+            },
+            .target_pos, .basis_target_pos => {
+                const l = @as(usize, ent.layer);
+                if (target_pos_present[l]) return error.GlpDuplicateTensor;
+                target_pos_present[l] = true;
+                target_pos_off[l] = ent.offset;
+            },
+            .target_neg, .basis_target_neg => {
+                const l = @as(usize, ent.layer);
+                if (target_neg_present[l]) return error.GlpDuplicateTensor;
+                target_neg_present[l] = true;
+                target_neg_off[l] = ent.offset;
+            },
+            .basis_mix => {
+                const l = @as(usize, ent.layer);
+                if (mix_present[l]) return error.GlpDuplicateTensor;
+                mix_present[l] = true;
+                mix_off[l] = ent.offset;
+            },
+            .gate_w => {
+                if (gate_w_present[slot]) return error.GlpDuplicateTensor;
+                gate_w_present[slot] = true;
+                gate_w_off[slot] = ent.offset;
+            },
+            .gate_b => {
+                if (gate_b_present[slot]) return error.GlpDuplicateTensor;
+                gate_b_present[slot] = true;
+                gate_b_off[slot] = ent.offset;
             },
         }
     }
@@ -1028,6 +1301,97 @@ pub fn parseAndValidate(
     } else &.{};
     errdefer if (probes_f32.len > 0) allocator.free(probes_f32);
 
+    const targets_pos: []f32 = if (mode.isV5()) blk: {
+        const out = try allocator.alloc(f32, n_l * n_r);
+        errdefer allocator.free(out);
+        @memset(out, 0.0);
+        for (0..n_l) |l| {
+            if (!target_pos_present[l]) continue;
+            const off: usize = @intCast(target_pos_off[l]);
+            const count: usize = if (mode == .set) 1 else n_r;
+            for (0..count) |j| {
+                const bits = std.mem.readInt(u32, tensor_data[off + j * 4 ..][0..4], .little);
+                const v: f32 = @bitCast(bits);
+                if (!std.math.isFinite(v)) return error.GlpNonFiniteTensorValue;
+                out[l * n_r + j] = v;
+            }
+        }
+        break :blk out;
+    } else &.{};
+    errdefer if (targets_pos.len > 0) allocator.free(targets_pos);
+
+    const targets_neg: []f32 = if (mode.isV5()) blk: {
+        const out = try allocator.alloc(f32, n_l * n_r);
+        errdefer allocator.free(out);
+        @memset(out, 0.0);
+        for (0..n_l) |l| {
+            if (!target_neg_present[l]) continue;
+            const off: usize = @intCast(target_neg_off[l]);
+            const count: usize = if (mode == .set) 1 else n_r;
+            for (0..count) |j| {
+                const bits = std.mem.readInt(u32, tensor_data[off + j * 4 ..][0..4], .little);
+                const v: f32 = @bitCast(bits);
+                if (!std.math.isFinite(v)) return error.GlpNonFiniteTensorValue;
+                out[l * n_r + j] = v;
+            }
+        }
+        break :blk out;
+    } else &.{};
+    errdefer if (targets_neg.len > 0) allocator.free(targets_neg);
+
+    const basis_mix: []f32 = if (mode.isV5()) blk: {
+        const out = try allocator.alloc(f32, n_l * n_r);
+        errdefer allocator.free(out);
+        @memset(out, 1.0);
+        for (0..n_l) |l| {
+            if (!mix_present[l]) continue;
+            const off: usize = @intCast(mix_off[l]);
+            const count: usize = if (mode == .set) 1 else n_r;
+            for (0..count) |j| {
+                const bits = std.mem.readInt(u32, tensor_data[off + j * 4 ..][0..4], .little);
+                const v: f32 = @bitCast(bits);
+                if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return error.GlpInvalidMix;
+                out[l * n_r + j] = v;
+            }
+        }
+        break :blk out;
+    } else &.{};
+    errdefer if (basis_mix.len > 0) allocator.free(basis_mix);
+
+    const gate_w: []f32 = if (mode.isV5() and gate == .linear) blk: {
+        const out = try allocator.alloc(f32, n_l * n_r * n_h);
+        errdefer allocator.free(out);
+        @memset(out, 0.0);
+        for (0..n_l * n_r) |slot| {
+            if (!gate_w_present[slot]) continue;
+            const off: usize = @intCast(gate_w_off[slot]);
+            for (0..n_h) |hi| {
+                const bits = std.mem.readInt(u32, tensor_data[off + hi * 4 ..][0..4], .little);
+                const v: f32 = @bitCast(bits);
+                if (!std.math.isFinite(v)) return error.GlpNonFiniteTensorValue;
+                out[slot * n_h + hi] = v;
+            }
+        }
+        break :blk out;
+    } else &.{};
+    errdefer if (gate_w.len > 0) allocator.free(gate_w);
+
+    const gate_b: []f32 = if (mode.isV5() and gate == .linear) blk: {
+        const out = try allocator.alloc(f32, n_l * n_r);
+        errdefer allocator.free(out);
+        @memset(out, 0.0);
+        for (0..n_l * n_r) |slot| {
+            if (!gate_b_present[slot]) continue;
+            const off: usize = @intCast(gate_b_off[slot]);
+            const bits = std.mem.readInt(u32, tensor_data[off..][0..4], .little);
+            const v: f32 = @bitCast(bits);
+            if (!std.math.isFinite(v)) return error.GlpNonFiniteTensorValue;
+            out[slot] = v;
+        }
+        break :blk out;
+    } else &.{};
+    errdefer if (gate_b.len > 0) allocator.free(gate_b);
+
     const layer_has_dir = try allocator.alloc(bool, n_l);
     defer allocator.free(layer_has_dir);
     @memset(layer_has_dir, false);
@@ -1045,8 +1409,31 @@ pub fn parseAndValidate(
         if (count_present != n_r) return error.GlpMissingRankComponent;
         layer_has_dir[l] = true;
 
-        // Validate orthonormality on rank > 1 and unit norm on rank-1 project in f64
-        if (n_r > 1 or mode == .project) {
+        if (mode.isV5()) {
+            if (!enabled) {
+                layer_active[l] = false;
+                continue;
+            }
+            if (!target_pos_present[l] or !target_neg_present[l]) {
+                return error.GlpV5MissingTarget;
+            }
+            if (gate == .linear) {
+                for (0..n_r) |j| {
+                    if (!gate_w_present[l * n_r + j] or !gate_b_present[l * n_r + j]) {
+                        return error.GlpV5MissingGate;
+                    }
+                }
+            } else {
+                for (0..n_r) |j| {
+                    if (gate_w_present[l * n_r + j] or gate_b_present[l * n_r + j]) {
+                        return error.GlpV5UnexpectedGate;
+                    }
+                }
+            }
+        }
+
+        // Validate orthonormality on rank > 1 and unit norm on rank-1 project/set/basis in f64
+        if (n_r > 1 or mode == .project or mode.isV5()) {
             for (0..n_r) |i| {
                 const di = dirs_f32[(l * n_r + i) * n_h .. (l * n_r + i + 1) * n_h];
                 for (i..n_r) |j| {
@@ -1168,10 +1555,10 @@ pub fn parseAndValidate(
     static_hasher.update("hix2.glp.static_salt.v1");
     var hdr_buf: [40]u8 = undefined;
     std.mem.writeInt(u32, hdr_buf[0..4], spec_version, .little);
-    std.mem.writeInt(u32, hdr_buf[4..8], @intFromEnum(mode), .little);
-    std.mem.writeInt(u32, hdr_buf[8..12], @intFromEnum(hook_point), .little);
-    std.mem.writeInt(u32, hdr_buf[12..16], @intFromEnum(clamp), .little);
-    std.mem.writeInt(u32, hdr_buf[16..20], @intFromEnum(resolved_stream_conv), .little);
+    std.mem.writeInt(u32, hdr_buf[4..8], @backingInt(mode), .little);
+    std.mem.writeInt(u32, hdr_buf[8..12], @backingInt(hook_point), .little);
+    std.mem.writeInt(u32, hdr_buf[12..16], @backingInt(clamp), .little);
+    std.mem.writeInt(u32, hdr_buf[16..20], @backingInt(resolved_stream_conv), .little);
     std.mem.writeInt(u32, hdr_buf[20..24], canonicalF32Bits(clamp_tau_default), .little);
     std.mem.writeInt(u32, hdr_buf[24..28], rank, .little);
     std.mem.writeInt(u32, hdr_buf[28..32], plan_hidden_size, .little);
@@ -1179,13 +1566,26 @@ pub fn parseAndValidate(
     std.mem.writeInt(u32, hdr_buf[36..40], eff_hc, .little);
     static_hasher.update(&hdr_buf);
     static_hasher.update(&computed_payload_sha256);
+    if (targets_pos.len > 0) {
+        var v5_hdr: [16]u8 = undefined;
+        std.mem.writeInt(u32, v5_hdr[0..4], @backingInt(gate), .little);
+        std.mem.writeInt(u32, v5_hdr[4..8], @backingInt(gate_activation), .little);
+        std.mem.writeInt(u32, v5_hdr[8..12], @intFromBool(enabled), .little);
+        std.mem.writeInt(u32, v5_hdr[12..16], rank, .little);
+        static_hasher.update(&v5_hdr);
+        static_hasher.update(std.mem.sliceAsBytes(targets_pos));
+        static_hasher.update(std.mem.sliceAsBytes(targets_neg));
+        static_hasher.update(std.mem.sliceAsBytes(basis_mix));
+        static_hasher.update(std.mem.sliceAsBytes(gate_w));
+        static_hasher.update(std.mem.sliceAsBytes(gate_b));
+    }
 
     for (0..n_l) |l| {
         for (0..n_r) |j| {
             const slot = l * n_r + j;
             if (dir_present[slot]) {
                 var coord: [9]u8 = undefined;
-                coord[0] = @intFromEnum(TensorKind.direction);
+                coord[0] = @backingInt(TensorKind.direction);
                 std.mem.writeInt(u32, coord[1..5], @intCast(l), .little);
                 std.mem.writeInt(u32, coord[5..9], @intCast(j), .little);
                 static_hasher.update(&coord);
@@ -1198,7 +1598,7 @@ pub fn parseAndValidate(
                 const slot = l * n_r + j;
                 if (probe_present[slot]) {
                     var coord: [9]u8 = undefined;
-                    coord[0] = @intFromEnum(TensorKind.probe);
+                    coord[0] = @backingInt(TensorKind.probe);
                     std.mem.writeInt(u32, coord[1..5], @intCast(l), .little);
                     std.mem.writeInt(u32, coord[5..9], @intCast(j), .little);
                     static_hasher.update(&coord);
@@ -1242,6 +1642,14 @@ pub fn parseAndValidate(
         .clamp_tau_default = clamp_tau_default,
         .rank = rank,
         .orthonormal = orthonormal_val,
+        .targets_pos = targets_pos,
+        .targets_neg = targets_neg,
+        .basis_mix = basis_mix,
+        .gate_w = gate_w,
+        .gate_b = gate_b,
+        .gate = gate,
+        .gate_activation = gate_activation,
+        .enabled = enabled,
         .has_probes = any_probe,
         .has_biases = (layer_biases_opt != null),
         .has_taus = (clamp_tau_opt != null or layer_taus_opt != null),
@@ -1281,7 +1689,8 @@ pub fn applySteerHostStreams(
     const expected_len: usize = if (plan.stream_conv == .concat) d_len else d_len * hc;
     std.debug.assert(vec.len == expected_len);
     const l_idx: usize = @intCast(layer);
-    if (!plan.layer_active[l_idx] or alpha_eff == 0.0) return;
+    if (!plan.layer_active[l_idx]) return;
+    if (alpha_eff == 0.0 and !plan.mode.isV5()) return;
 
     const r: usize = @intCast(plan.rank);
     const dirs = plan.layerDirs(layer);
@@ -1301,6 +1710,61 @@ pub fn applySteerHostStreams(
                     const d = dirs[j * d_len .. (j + 1) * d_len];
                     for (0..d_len) |hi| {
                         row[hi] += eff * d[hi];
+                    }
+                }
+            }
+        },
+        .set, .basis => {
+            const n_passes: usize = if (plan.stream_conv == .per_stream) hc else 1;
+            const n_mean_rows: usize = if (plan.stream_conv == .mean) hc else 1;
+            const inv_hc: f64 = if (plan.stream_conv == .mean) 1.0 / @as(f64, @floatFromInt(hc)) else 1.0;
+            const slot = l_idx * r;
+            for (0..n_passes) |pass| {
+                const row_start: usize = if (plan.stream_conv == .per_stream) pass * d_len else 0;
+                var coeffs: [MAX_RANK]f64 = undefined;
+                for (0..r) |j| {
+                    const d = dirs[j * d_len .. (j + 1) * d_len];
+                    var q: f64 = 0.0;
+                    var g_raw: f64 = 0.0;
+                    for (0..d_len) |hi| {
+                        var s: f64 = 0.0;
+                        for (0..n_mean_rows) |c| s += @as(f64, vec[row_start + c * d_len + hi]);
+                        const xv = s * inv_hc;
+                        q += xv * @as(f64, d[hi]);
+                        if (plan.gate == .linear) {
+                            const gw = plan.gate_w[(slot + j) * d_len + hi];
+                            g_raw += xv * @as(f64, gw);
+                        }
+                    }
+                    var g: f64 = 1.0;
+                    if (plan.gate == .linear) {
+                        const z = g_raw + @as(f64, plan.gate_b[slot + j]);
+                        g = switch (plan.gate_activation) {
+                            .identity => z,
+                            .sigmoid => 1.0 / (1.0 + @exp(-z)),
+                            .relu => @max(0.0, z),
+                        };
+                        g = std.math.clamp(g, 0.0, 1.0);
+                    }
+                    const m = @as(f64, plan.basis_mix[slot + j]);
+                    const pos = @as(f64, plan.targets_pos[slot + j]);
+                    const neg = @as(f64, plan.targets_neg[slot + j]);
+                    const target = ((1.0 + @as(f64, alpha_eff)) * 0.5) * pos +
+                        ((1.0 - @as(f64, alpha_eff)) * 0.5) * neg;
+                    const wanted = (1.0 - m) * q + m * target;
+                    coeffs[j] = g * (wanted - q);
+                }
+                for (0..d_len) |hi| {
+                    var delta: f64 = 0.0;
+                    for (0..r) |j| {
+                        if (coeffs[j] == 0.0) continue;
+                        const d = dirs[j * d_len .. (j + 1) * d_len];
+                        delta += coeffs[j] * @as(f64, d[hi]);
+                    }
+                    if (delta == 0.0) continue;
+                    for (0..n_mean_rows) |c| {
+                        const idx = row_start + c * d_len + hi;
+                        vec[idx] = @floatCast(@as(f64, vec[idx]) + delta);
                     }
                 }
             }
@@ -1472,7 +1936,7 @@ fn buildTestGguf(
         defer alloc.free(items);
         for (tensors, 0..) |t, ti| {
             const p = try parseTensorName(t.name);
-            items[ti] = .{ .kind = @intFromEnum(p.kind), .layer = p.layer, .comp = p.comp, .data = t.data };
+            items[ti] = .{ .kind = @backingInt(p.kind), .layer = p.layer, .comp = p.comp, .data = t.data };
         }
         std.mem.sort(CanonItem, items, {}, struct {
             fn lessThan(_: void, a: CanonItem, b: CanonItem) bool {
@@ -1507,26 +1971,26 @@ fn buildTestGguf(
         try appendGgufStr(&out, alloc, kv.key);
         switch (kv.val) {
             .u32_v => |v| {
-                try appendInt(&out, alloc, u32, @intFromEnum(GgufValType.u32_t));
+                try appendInt(&out, alloc, u32, @backingInt(GgufValType.u32_t));
                 try appendInt(&out, alloc, u32, v);
             },
             .f32_v => |v| {
-                try appendInt(&out, alloc, u32, @intFromEnum(GgufValType.f32_t));
+                try appendInt(&out, alloc, u32, @backingInt(GgufValType.f32_t));
                 try appendInt(&out, alloc, u32, @bitCast(v));
             },
             .bool_v => |v| {
-                try appendInt(&out, alloc, u32, @intFromEnum(GgufValType.bool_t));
+                try appendInt(&out, alloc, u32, @backingInt(GgufValType.bool_t));
                 try out.append(alloc, if (v) 1 else 0);
             },
             .str => |s| {
-                try appendInt(&out, alloc, u32, @intFromEnum(GgufValType.string_t));
+                try appendInt(&out, alloc, u32, @backingInt(GgufValType.string_t));
                 try appendGgufStr(&out, alloc, s);
             },
         }
     }
     if (add_valid_sha256) {
         try appendGgufStr(&out, alloc, "glp.content_sha256");
-        try appendInt(&out, alloc, u32, @intFromEnum(GgufValType.string_t));
+        try appendInt(&out, alloc, u32, @backingInt(GgufValType.string_t));
         try appendGgufStr(&out, alloc, &sha_hex);
     }
 
@@ -1670,10 +2134,25 @@ test "GLP conformance rejects layer-0 for hc_fold_pre_engram, bad SHA, bad mode,
         }));
     }
 
-    // 5. spec_version = 5 rejected, and hc_fold_pre_engram rejected on non-HC model
+    // 5. spec_version = 5 is accepted, spec_version = 6 rejected, and hc_fold_pre_engram rejected on non-HC model
     {
         const kvs = [_]TestKvEntry{
             .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+        };
+        const tensors = [_]TestTensor{.{ .name = "direction.1", .data = &d0 }};
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        var plan = try parseAndValidate(alloc, raw, .{
+            .num_layers = 2,
+            .hidden_size = 4,
+            .is_hc_model = true,
+        });
+        defer plan.deinit();
+        try std.testing.expectEqual(@as(u32, 5), plan.spec_version);
+    }
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 6 } },
         };
         const tensors = [_]TestTensor{.{ .name = "direction.1", .data = &d0 }};
         const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
@@ -1907,7 +2386,7 @@ test "GLP conformance: rank-1 unit norm, unpadded canonical SHA256, v1 gate, con
         try appendInt(&raw_list, alloc, u64, 0);
         try appendInt(&raw_list, alloc, u64, 1);
         try appendGgufStr(&raw_list, alloc, "glp.orthonormal");
-        try appendInt(&raw_list, alloc, u32, @intFromEnum(GgufValType.bool_t));
+        try appendInt(&raw_list, alloc, u32, @backingInt(GgufValType.bool_t));
         try raw_list.append(alloc, 2);
         try std.testing.expectError(error.GlpInvalidOrthonormalFlag, parseAndValidate(alloc, raw_list.items, .{
             .num_layers = 2,
@@ -1924,14 +2403,14 @@ test "GLP conformance: rank-1 unit norm, unpadded canonical SHA256, v1 gate, con
         try appendInt(&raw_list, alloc, u64, 0);
         try appendInt(&raw_list, alloc, u64, 1);
         try appendGgufStr(&raw_list, alloc, "custom.nested");
-        try appendInt(&raw_list, alloc, u32, @intFromEnum(GgufValType.array_t));
+        try appendInt(&raw_list, alloc, u32, @backingInt(GgufValType.array_t));
         var d: usize = 0;
         while (d < 35) : (d += 1) {
             if (d + 1 < 35) {
-                try appendInt(&raw_list, alloc, u32, @intFromEnum(GgufValType.array_t));
+                try appendInt(&raw_list, alloc, u32, @backingInt(GgufValType.array_t));
                 try appendInt(&raw_list, alloc, u64, 1);
             } else {
-                try appendInt(&raw_list, alloc, u32, @intFromEnum(GgufValType.u32_t));
+                try appendInt(&raw_list, alloc, u32, @backingInt(GgufValType.u32_t));
                 try appendInt(&raw_list, alloc, u64, 1);
                 try appendInt(&raw_list, alloc, u32, 42);
             }
@@ -2291,5 +2770,1023 @@ test "GLP omitted glp.hook_point honors default_hook_point for v3+ and preserves
         });
         defer plan.deinit();
         try std.testing.expectEqual(HookPoint.residual_stream_post_layer, plan.hook_point);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Activation-Space Programming (ASP): Builder, Validator, Oracle & Lowering
+// ---------------------------------------------------------------------------
+
+pub const ActProg = struct {
+    allocator: std.mem.Allocator,
+    insts: []ActProgInst,
+    vecs: []f32,
+    n_vecs: u32,
+    hidden_size: u32,
+    stream_conv: StreamConvention = .single,
+    hc_count: u32 = 1,
+    flags: u32 = 0,
+
+    pub fn deinit(self: *ActProg) void {
+        if (self.insts.len > 0) self.allocator.free(self.insts);
+        if (self.vecs.len > 0) self.allocator.free(self.vecs);
+        self.insts = &.{};
+        self.vecs = &.{};
+        self.n_vecs = 0;
+    }
+};
+
+pub const ActProgBuilder = struct {
+    allocator: std.mem.Allocator,
+    hidden_size: u32,
+    stream_conv: StreamConvention = .single,
+    hc_count: u32 = 1,
+    flags: u32 = 0,
+    insts: std.ArrayListUnmanaged(ActProgInst) = .empty,
+    vecs: std.ArrayListUnmanaged(f32) = .empty,
+    n_vecs: u32 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, hidden_size: u32) ActProgBuilder {
+        return .{ .allocator = allocator, .hidden_size = hidden_size };
+    }
+
+    pub fn deinit(self: *ActProgBuilder) void {
+        self.insts.deinit(self.allocator);
+        self.vecs.deinit(self.allocator);
+    }
+
+    pub fn addVec(self: *ActProgBuilder, v: []const f32) !u16 {
+        if (self.hidden_size == 0 or v.len != self.hidden_size) return error.ActProgVecWidthMismatch;
+        if (self.n_vecs >= ACT_PROG_MAX_VECS) return error.ActProgTooManyVecs;
+        for (v) |x| if (!std.math.isFinite(x)) return error.ActProgNonFiniteParam;
+        const idx: u16 = @intCast(self.n_vecs);
+        try self.vecs.appendSlice(self.allocator, v);
+        self.n_vecs += 1;
+        return idx;
+    }
+
+    pub fn emit(self: *ActProgBuilder, inst: ActProgInst) !void {
+        if (self.insts.items.len >= ACT_PROG_MAX_INSTS) return error.ActProgTooManyInsts;
+        try self.insts.append(self.allocator, inst);
+    }
+
+    pub fn emitReadProbe(self: *ActProgBuilder, dst_reg: u8, vec_idx: u16, bias: f32, export_probe: bool) !void {
+        try self.emit(.{
+            .opcode = @backingInt(ActProgOpcode.read_probe),
+            .dst_reg = dst_reg,
+            .vec_idx = vec_idx,
+            .param0 = bias,
+            .flags = if (export_probe) ACT_FLAG_EXPORT_PROBE else 0,
+        });
+    }
+
+    pub fn emitGate(self: *ActProgBuilder, dst_reg: u8, src_reg_a: u8, gate_fn: ActGateFn, tau: f32, margin: f32, unit_clamp: bool) !void {
+        try self.emit(.{
+            .opcode = @backingInt(ActProgOpcode.gate),
+            .dst_reg = dst_reg,
+            .src_reg_a = src_reg_a,
+            .param0 = tau,
+            .param1 = margin,
+            .flags = @backingInt(gate_fn) | (if (unit_clamp) ACT_FLAG_UNIT_CLAMP else 0),
+        });
+    }
+
+    pub fn emitConst(self: *ActProgBuilder, dst_reg: u8, val: f32) !void {
+        try self.emit(.{ .opcode = @backingInt(ActProgOpcode.const_val), .dst_reg = dst_reg, .param0 = val });
+    }
+
+    pub fn emitRegOp(self: *ActProgBuilder, op: ActProgOpcode, dst_reg: u8, src_reg_a: u8, src_reg_b: u8) !void {
+        try self.emit(.{
+            .opcode = @backingInt(op),
+            .dst_reg = dst_reg,
+            .src_reg_a = src_reg_a,
+            .src_reg_b = src_reg_b,
+        });
+    }
+
+    pub fn emitAdd(self: *ActProgBuilder, src_reg_a: u8, vec_idx: u16, scale: f32, ignore_alpha: bool) !void {
+        try self.emit(.{
+            .opcode = @backingInt(ActProgOpcode.add),
+            .src_reg_a = src_reg_a,
+            .vec_idx = vec_idx,
+            .param0 = scale,
+            .flags = if (ignore_alpha) ACT_FLAG_IGNORE_ALPHA else 0,
+        });
+    }
+
+    pub fn emitProject(self: *ActProgBuilder, src_reg_a: u8, vec_idx: u16, aux_idx: u16, scale: f32, bias: f32, ignore_alpha: bool) !void {
+        try self.emit(.{
+            .opcode = @backingInt(ActProgOpcode.project),
+            .src_reg_a = src_reg_a,
+            .vec_idx = vec_idx,
+            .aux_idx = aux_idx,
+            .param0 = scale,
+            .param1 = bias,
+            .flags = if (ignore_alpha) ACT_FLAG_IGNORE_ALPHA else 0,
+        });
+    }
+
+    pub fn emitSetBasis(self: *ActProgBuilder, src_reg_a: u8, vec_idx: u16, aux_idx: u16, mix: f32, target: f32, ignore_alpha: bool) !void {
+        try self.emit(.{
+            .opcode = @backingInt(ActProgOpcode.set_basis),
+            .src_reg_a = src_reg_a,
+            .vec_idx = vec_idx,
+            .aux_idx = aux_idx,
+            .param0 = mix,
+            .param1 = target,
+            .flags = if (ignore_alpha) ACT_FLAG_IGNORE_ALPHA else 0,
+        });
+    }
+
+    pub fn emitNormPreserve(self: *ActProgBuilder) !void {
+        try self.emit(.{ .opcode = @backingInt(ActProgOpcode.norm_preserve) });
+    }
+
+    pub fn emitClampNorm(self: *ActProgBuilder, max_norm: f32) !void {
+        try self.emit(.{ .opcode = @backingInt(ActProgOpcode.clamp_norm), .param0 = max_norm });
+    }
+
+    pub fn finish(self: *ActProgBuilder) !ActProg {
+        try validateActProg(self.insts.items, self.vecs.items, self.n_vecs, self.hidden_size);
+        const insts = try self.insts.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(insts);
+        const vecs = try self.vecs.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(vecs);
+        const n_vecs = self.n_vecs;
+        self.n_vecs = 0;
+        return .{
+            .allocator = self.allocator,
+            .insts = insts,
+            .vecs = vecs,
+            .n_vecs = n_vecs,
+            .hidden_size = self.hidden_size,
+            .stream_conv = self.stream_conv,
+            .hc_count = self.hc_count,
+            .flags = self.flags,
+        };
+    }
+};
+
+pub fn validateActProg(
+    insts: []const ActProgInst,
+    vecs: []const f32,
+    n_vecs: u32,
+    hidden_size: u32,
+) !void {
+    if (hidden_size == 0) return error.ActProgInvalidHiddenSize;
+    if (insts.len == 0 or insts.len > ACT_PROG_MAX_INSTS) return error.ActProgInvalidLength;
+    if (n_vecs > ACT_PROG_MAX_VECS) return error.ActProgTooManyVecs;
+    const expected_vec_len = @as(usize, n_vecs) * @as(usize, hidden_size);
+    if (vecs.len != expected_vec_len) return error.ActProgVecWidthMismatch;
+    for (vecs) |v| if (!std.math.isFinite(v)) return error.ActProgNonFiniteParam;
+
+    for (insts) |inst| {
+        if (!std.math.isFinite(inst.param0) or !std.math.isFinite(inst.param1)) {
+            return error.ActProgNonFiniteParam;
+        }
+        const op = std.enums.fromInt(ActProgOpcode, inst.opcode) orelse return error.ActProgInvalidOpcode;
+        switch (op) {
+            .nop, .norm_preserve => {},
+            .clamp_norm => {
+                if (inst.param0 < 0.0) return error.ActProgInvalidNormCap;
+            },
+            .const_val => {
+                if (inst.dst_reg >= ACT_PROG_MAX_REGS) return error.ActProgRegOutOfBounds;
+            },
+            .read_probe => {
+                if (inst.dst_reg >= ACT_PROG_MAX_REGS) return error.ActProgRegOutOfBounds;
+                if (inst.vec_idx >= n_vecs) return error.ActProgVecOutOfBounds;
+            },
+            .gate => {
+                if (inst.dst_reg >= ACT_PROG_MAX_REGS or inst.src_reg_a >= ACT_PROG_MAX_REGS) {
+                    return error.ActProgRegOutOfBounds;
+                }
+                const gfn = std.enums.fromInt(ActGateFn, inst.flags & ACT_FLAG_GATE_MASK) orelse
+                    return error.ActProgInvalidGateFn;
+                if ((gfn == .clamp or gfn == .band) and inst.param0 > inst.param1) {
+                    return error.ActProgInvalidGateRange;
+                }
+            },
+            .add_reg, .sub_reg, .mul_reg, .min_reg, .max_reg => {
+                if (inst.dst_reg >= ACT_PROG_MAX_REGS or
+                    inst.src_reg_a >= ACT_PROG_MAX_REGS or
+                    inst.src_reg_b >= ACT_PROG_MAX_REGS)
+                {
+                    return error.ActProgRegOutOfBounds;
+                }
+            },
+            .add => {
+                if (inst.src_reg_a >= ACT_PROG_MAX_REGS) return error.ActProgRegOutOfBounds;
+                if (inst.vec_idx >= n_vecs) return error.ActProgVecOutOfBounds;
+            },
+            .project, .set_basis => {
+                if (inst.src_reg_a >= ACT_PROG_MAX_REGS) return error.ActProgRegOutOfBounds;
+                if (inst.vec_idx >= n_vecs or inst.aux_idx >= n_vecs) return error.ActProgVecOutOfBounds;
+            },
+        }
+    }
+}
+
+fn evalActGateF64(x: f64, tau: f64, margin: f64, flags: u32) f64 {
+    const gfn: ActGateFn = std.enums.fromInt(ActGateFn, flags & ACT_FLAG_GATE_MASK) orelse return 0.0;
+    var g: f64 = switch (gfn) {
+        .step => if (x > tau) 1.0 else 0.0,
+        .relu => @max(0.0, x - tau),
+        .sigmoid => blk: {
+            const scale: f64 = if (margin == 0.0) 1.0 else margin;
+            break :blk 1.0 / (1.0 + @exp(-((x - tau) * scale)));
+        },
+        .clamp => std.math.clamp(x, tau, margin),
+        .band => if (x >= tau and x <= margin) 1.0 else 0.0,
+    };
+    if ((flags & ACT_FLAG_UNIT_CLAMP) != 0) {
+        g = std.math.clamp(g, 0.0, 1.0);
+    }
+    return g;
+}
+
+/// CPU `f64` oracle matching `hix2_kir_act_prog_{f16,f32,bf16}` semantics across
+/// all stream conventions (`single`, `mean`, `per_stream`, `concat`).
+pub fn applyActProgHostStreams(
+    prog: *const ActProg,
+    alpha_eff: f32,
+    vec: []f32,
+    probe_out: ?[]f32,
+) !void {
+    try validateActProg(prog.insts, prog.vecs, prog.n_vecs, prog.hidden_size);
+    const allow_zero = (prog.flags & ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA) != 0;
+    if (!allow_zero and alpha_eff == 0.0) return;
+
+    const d_len: usize = @intCast(prog.hidden_size);
+    const eff_hc: usize = @intCast(@max(@as(u32, 1), prog.hc_count));
+    const expected_len: usize = if (prog.stream_conv == .concat) d_len else d_len * eff_hc;
+    std.debug.assert(vec.len == expected_len);
+
+    const n_passes: usize = if (prog.stream_conv == .per_stream) eff_hc else 1;
+    const n_mean_rows: usize = if (prog.stream_conv == .mean) eff_hc else 1;
+    const inv_hc: f64 = if (prog.stream_conv == .mean) 1.0 / @as(f64, @floatFromInt(eff_hc)) else 1.0;
+
+    var need_init_norm = false;
+    for (prog.insts) |inst| {
+        if (inst.opcode == @backingInt(ActProgOpcode.norm_preserve)) {
+            need_init_norm = true;
+            break;
+        }
+    }
+
+    for (0..n_passes) |pass| {
+        var regs: [ACT_PROG_MAX_REGS]f64 = @splat(0.0);
+        const row_start: usize = if (prog.stream_conv == .per_stream) pass * d_len else 0;
+
+        var init_norm_sq: f64 = 0.0;
+        if (need_init_norm) {
+            for (0..d_len) |d| {
+                var s: f64 = 0.0;
+                for (0..n_mean_rows) |c| s += @as(f64, vec[row_start + c * d_len + d]);
+                const xv = s * inv_hc;
+                init_norm_sq += xv * xv;
+            }
+        }
+
+        for (prog.insts, 0..) |inst, pc| {
+            const op: ActProgOpcode = @fromBackingInt(@intCast(inst.opcode));
+            switch (op) {
+                .nop => {},
+                .read_probe => {
+                    const v_base = @as(usize, inst.vec_idx) * d_len;
+                    var dot: f64 = 0.0;
+                    for (0..d_len) |d| {
+                        var s: f64 = 0.0;
+                        for (0..n_mean_rows) |c| s += @as(f64, vec[row_start + c * d_len + d]);
+                        dot += (s * inv_hc) * @as(f64, prog.vecs[v_base + d]);
+                    }
+                    const val = dot + @as(f64, inst.param0);
+                    regs[inst.dst_reg] = val;
+                    if ((inst.flags & ACT_FLAG_EXPORT_PROBE) != 0) {
+                        if (probe_out) |po| {
+                            const out_idx = pass * prog.insts.len + pc;
+                            if (out_idx < po.len) po[out_idx] = @floatCast(val);
+                        }
+                    }
+                },
+                .gate => {
+                    regs[inst.dst_reg] = evalActGateF64(regs[inst.src_reg_a], inst.param0, inst.param1, inst.flags);
+                },
+                .const_val => regs[inst.dst_reg] = inst.param0,
+                .add_reg => regs[inst.dst_reg] = regs[inst.src_reg_a] + regs[inst.src_reg_b],
+                .sub_reg => regs[inst.dst_reg] = regs[inst.src_reg_a] - regs[inst.src_reg_b],
+                .mul_reg => regs[inst.dst_reg] = regs[inst.src_reg_a] * regs[inst.src_reg_b],
+                .min_reg => regs[inst.dst_reg] = @min(regs[inst.src_reg_a], regs[inst.src_reg_b]),
+                .max_reg => regs[inst.dst_reg] = @max(regs[inst.src_reg_a], regs[inst.src_reg_b]),
+                .add => {
+                    const am: f64 = if ((inst.flags & ACT_FLAG_IGNORE_ALPHA) != 0) 1.0 else alpha_eff;
+                    const coeff = am * regs[inst.src_reg_a] * @as(f64, inst.param0);
+                    if (coeff != 0.0) {
+                        const v_base = @as(usize, inst.vec_idx) * d_len;
+                        for (0..d_len) |d| {
+                            const delta = coeff * @as(f64, prog.vecs[v_base + d]);
+                            for (0..n_mean_rows) |c| {
+                                const idx = row_start + c * d_len + d;
+                                vec[idx] = @floatCast(@as(f64, vec[idx]) + delta);
+                            }
+                        }
+                    }
+                },
+                .project, .set_basis => {
+                    const aux_base = @as(usize, inst.aux_idx) * d_len;
+                    var dot: f64 = 0.0;
+                    for (0..d_len) |d| {
+                        var s: f64 = 0.0;
+                        for (0..n_mean_rows) |c| s += @as(f64, vec[row_start + c * d_len + d]);
+                        dot += (s * inv_hc) * @as(f64, prog.vecs[aux_base + d]);
+                    }
+                    const am: f64 = if ((inst.flags & ACT_FLAG_IGNORE_ALPHA) != 0) 1.0 else alpha_eff;
+                    const term: f64 = if (op == .project) -(dot + @as(f64, inst.param1)) else (@as(f64, inst.param1) - dot);
+                    const coeff = am * regs[inst.src_reg_a] * term * @as(f64, inst.param0);
+                    if (coeff != 0.0) {
+                        const v_base = @as(usize, inst.vec_idx) * d_len;
+                        for (0..d_len) |d| {
+                            const delta = coeff * @as(f64, prog.vecs[v_base + d]);
+                            for (0..n_mean_rows) |c| {
+                                const idx = row_start + c * d_len + d;
+                                vec[idx] = @floatCast(@as(f64, vec[idx]) + delta);
+                            }
+                        }
+                    }
+                },
+                .norm_preserve, .clamp_norm => {
+                    var cur_sq: f64 = 0.0;
+                    for (0..d_len) |d| {
+                        var s: f64 = 0.0;
+                        for (0..n_mean_rows) |c| s += @as(f64, vec[row_start + c * d_len + d]);
+                        const xv = s * inv_hc;
+                        cur_sq += xv * xv;
+                    }
+                    var scale: f64 = 1.0;
+                    if (op == .norm_preserve) {
+                        if (init_norm_sq == 0.0) {
+                            scale = if (cur_sq > 0.0) 0.0 else 1.0;
+                        } else if (cur_sq > 0.0) {
+                            scale = @sqrt(init_norm_sq / cur_sq);
+                        }
+                    } else if (inst.param0 == 0.0) {
+                        scale = if (cur_sq > 0.0) 0.0 else 1.0;
+                    } else {
+                        const max_n: f64 = inst.param0;
+                        if (cur_sq > max_n * max_n) scale = max_n / @sqrt(cur_sq);
+                    }
+                    if (scale != 1.0) {
+                        for (0..d_len) |d| {
+                            for (0..n_mean_rows) |c| {
+                                const idx = row_start + c * d_len + d;
+                                vec[idx] = @floatCast(@as(f64, vec[idx]) * scale);
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Lowers any validated GLP v1–v5 `SteeringPlan` layer into a native `ActProg`
+/// with exact simultaneous read-before-write semantics (v1–v4 and v5 `rank <= 31`;
+/// v5 `rank = 32..64` uses orthonormal sequential `SET_BASIS`).
+/// For v1–v4, `alpha_eff` is ignored during lowering and supplied live at runtime;
+/// for v5, `alpha_eff` selects the target anchor blend `(1+alpha)/2*pos + (1-alpha)/2*neg`.
+pub fn lowerGlpPlanToActProg(
+    allocator: std.mem.Allocator,
+    plan: *const SteeringPlan,
+    layer: u32,
+    alpha_eff: f32,
+) !ActProg {
+    if (layer >= plan.num_layers) return error.GlpLayerOutOfRange;
+    var b = ActProgBuilder.init(allocator, plan.hidden_size);
+    errdefer b.deinit();
+    b.stream_conv = plan.stream_conv;
+    b.hc_count = plan.hc_count;
+
+    if (!plan.layer_active[layer] or !plan.enabled) {
+        try b.emit(.{ .opcode = @backingInt(ActProgOpcode.nop) });
+        return b.finish();
+    }
+
+    const r: usize = @intCast(plan.rank);
+    const d_len: usize = @intCast(plan.hidden_size);
+    const dirs = plan.layerDirs(layer);
+    const scales = plan.layerScales(layer);
+
+    switch (plan.mode) {
+        .add => {
+            try b.emitConst(0, 1.0);
+            for (0..r) |j| {
+                const v_idx = try b.addVec(dirs[j * d_len .. (j + 1) * d_len]);
+                try b.emitAdd(0, v_idx, scales[j], false);
+            }
+        },
+        .project => {
+            const probes = plan.layerProbes(layer);
+            const biases = plan.layerBiases(layer);
+            const taus = plan.layerTaus(layer);
+            for (0..r) |j| {
+                _ = try b.addVec(dirs[j * d_len .. (j + 1) * d_len]);
+            }
+            if (plan.has_probes) {
+                for (0..r) |j| {
+                    _ = try b.addVec(probes[j * d_len .. (j + 1) * d_len]);
+                }
+            }
+            for (0..r) |j| {
+                const w_idx: u16 = @intCast(if (plan.has_probes) r + j else j);
+                const reg: u8 = @intCast(j);
+                try b.emitReadProbe(reg, w_idx, -biases[j], false);
+                if (plan.clamp == .relu) {
+                    try b.emitGate(reg, reg, .relu, taus[j], 0.0, false);
+                }
+            }
+            for (0..r) |j| {
+                const reg: u8 = @intCast(j);
+                try b.emitAdd(reg, @intCast(j), -scales[j], false);
+            }
+        },
+        .set, .basis => {
+            b.flags |= ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA;
+            const slot = @as(usize, layer) * r;
+            for (0..r) |j| {
+                _ = try b.addVec(dirs[j * d_len .. (j + 1) * d_len]);
+            }
+            if (plan.gate == .linear) {
+                for (0..r) |j| {
+                    const gw_off = (slot + j) * d_len;
+                    _ = try b.addVec(plan.gate_w[gw_off .. gw_off + d_len]);
+                }
+            }
+            const gfn: ActGateFn = switch (plan.gate_activation) {
+                .identity => .clamp,
+                .sigmoid => .sigmoid,
+                .relu => .relu,
+            };
+            const g_tau: f32 = 0.0;
+            const g_margin: f32 = 1.0;
+
+            if (r <= 31) {
+                for (0..r) |j| {
+                    try b.emitReadProbe(@intCast(j), @intCast(j), 0.0, false);
+                }
+                if (plan.gate == .linear) {
+                    for (0..r) |j| {
+                        const greg: u8 = @intCast(32 + j);
+                        try b.emitReadProbe(greg, @intCast(r + j), plan.gate_b[slot + j], false);
+                        try b.emitGate(greg, greg, gfn, g_tau, g_margin, true);
+                    }
+                } else {
+                    try b.emitConst(32, 1.0);
+                }
+                for (0..r) |j| {
+                    const pos = plan.targets_pos[slot + j];
+                    const neg = plan.targets_neg[slot + j];
+                    const target: f32 = @floatCast(((1.0 + @as(f64, alpha_eff)) * 0.5) * pos +
+                        ((1.0 - @as(f64, alpha_eff)) * 0.5) * neg);
+                    const qreg: u8 = @intCast(j);
+                    const greg: u8 = if (plan.gate == .linear) @intCast(32 + j) else 32;
+                    try b.emitConst(63, target);
+                    try b.emitRegOp(.sub_reg, qreg, 63, qreg);
+                    try b.emitRegOp(.mul_reg, qreg, greg, qreg);
+                    try b.emitAdd(qreg, @intCast(j), plan.basis_mix[slot + j], true);
+                }
+            } else {
+                if (plan.gate == .linear) {
+                    for (0..r) |j| {
+                        const greg: u8 = @intCast(j);
+                        try b.emitReadProbe(greg, @intCast(r + j), plan.gate_b[slot + j], false);
+                        try b.emitGate(greg, greg, gfn, g_tau, g_margin, true);
+                    }
+                } else {
+                    try b.emitConst(0, 1.0);
+                }
+                for (0..r) |j| {
+                    const pos = plan.targets_pos[slot + j];
+                    const neg = plan.targets_neg[slot + j];
+                    const target: f32 = @floatCast(((1.0 + @as(f64, alpha_eff)) * 0.5) * pos +
+                        ((1.0 - @as(f64, alpha_eff)) * 0.5) * neg);
+                    const greg: u8 = if (plan.gate == .linear) @intCast(j) else 0;
+                    try b.emitSetBasis(greg, @intCast(j), @intCast(j), plan.basis_mix[slot + j], target, true);
+                }
+            }
+        },
+    }
+    return b.finish();
+}
+
+test "GLP v5 basis rank-2 parses and applies target/gate" {
+    const alloc = std.testing.allocator;
+    const kvs = [_]TestKvEntry{
+        .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+        .{ .key = "glp.mode", .val = .{ .str = "basis" } },
+        .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+        .{ .key = "glp.rank", .val = .{ .u32_v = 2 } },
+        .{ .key = "glp.orthonormal", .val = .{ .bool_v = true } },
+        .{ .key = "glp.gate", .val = .{ .str = "linear" } },
+        .{ .key = "glp.gate.activation", .val = .{ .str = "sigmoid" } },
+        .{ .key = "glp.alpha_default", .val = .{ .f32_v = 0.0 } },
+    };
+    const q0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const q1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const pos = [_]f32{ 3.0, 1.0 };
+    const neg = [_]f32{ 1.0, -1.0 };
+    const mix = [_]f32{ 1.0, 1.0 };
+    const gw0 = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    const gw1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const zero = [_]f32{0.0};
+    const ten = [_]f32{10.0};
+    const tensors = [_]TestTensor{
+        .{ .name = "basis.Q.0.0", .data = &q0 },
+        .{ .name = "basis.Q.0.1", .data = &q1 },
+        .{ .name = "basis.target.pos.0", .data = &pos },
+        .{ .name = "basis.target.neg.0", .data = &neg },
+        .{ .name = "basis.mix.0", .data = &mix },
+        .{ .name = "gate.w.0.0", .data = &gw0 },
+        .{ .name = "gate.b.0.0", .data = &ten },
+        .{ .name = "gate.w.0.1", .data = &gw1 },
+        .{ .name = "gate.b.0.1", .data = &zero },
+    };
+    const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+    defer alloc.free(raw);
+    var plan = try parseAndValidate(alloc, raw, .{ .num_layers = 1, .hidden_size = 4 });
+    defer plan.deinit();
+    try std.testing.expectEqual(Mode.basis, plan.mode);
+    try std.testing.expectEqual(@as(u32, 2), plan.rank);
+    try std.testing.expectEqual(Gate.linear, plan.gate);
+    try std.testing.expectEqual(GateActivation.sigmoid, plan.gate_activation);
+
+    var x = [_]f32{ 0.5, 0.5, 0.0, 0.0 };
+    applySteerHostStreams(&plan, 0, 0.0, 1, &x);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), x[0], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.18877), x[1], 1e-4);
+
+    // Lower GLP v5 basis rank-2 to ASP and verify exact parity
+    var prog = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.0);
+    defer prog.deinit();
+    var x_asp = [_]f32{ 0.5, 0.5, 0.0, 0.0 };
+    try applyActProgHostStreams(&prog, 0.0, &x_asp, null);
+    for (x, x_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+}
+
+test "GLP v5 basis rank-3 parses three orthogonal axes and gates" {
+    const alloc = std.testing.allocator;
+    const kvs = [_]TestKvEntry{
+        .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+        .{ .key = "glp.mode", .val = .{ .str = "basis" } },
+        .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+        .{ .key = "glp.rank", .val = .{ .u32_v = 3 } },
+        .{ .key = "glp.orthonormal", .val = .{ .bool_v = true } },
+        .{ .key = "glp.gate", .val = .{ .str = "linear" } },
+        .{ .key = "glp.gate.activation", .val = .{ .str = "sigmoid" } },
+        .{ .key = "glp.alpha_default", .val = .{ .f32_v = 0.0 } },
+    };
+    const q0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const q1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const q2 = [_]f32{ 0.0, 0.0, 1.0, 0.0 };
+    const pos = [_]f32{ 3.0, 1.0, 2.0 };
+    const neg = [_]f32{ 1.0, -1.0, 0.0 };
+    const mix = [_]f32{ 1.0, 1.0, 1.0 };
+    const gw0 = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    const gw1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const gw2 = [_]f32{ 0.0, 0.0, 1.0, 0.0 };
+    const zero = [_]f32{0.0};
+    const ten = [_]f32{10.0};
+    const tensors = [_]TestTensor{
+        .{ .name = "basis.Q.0.0", .data = &q0 },
+        .{ .name = "basis.Q.0.1", .data = &q1 },
+        .{ .name = "basis.Q.0.2", .data = &q2 },
+        .{ .name = "basis.target.pos.0", .data = &pos },
+        .{ .name = "basis.target.neg.0", .data = &neg },
+        .{ .name = "basis.mix.0", .data = &mix },
+        .{ .name = "gate.w.0.0", .data = &gw0 },
+        .{ .name = "gate.b.0.0", .data = &ten },
+        .{ .name = "gate.w.0.1", .data = &gw1 },
+        .{ .name = "gate.b.0.1", .data = &zero },
+        .{ .name = "gate.w.0.2", .data = &gw2 },
+        .{ .name = "gate.b.0.2", .data = &zero },
+    };
+    const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+    defer alloc.free(raw);
+    var plan = try parseAndValidate(alloc, raw, .{ .num_layers = 1, .hidden_size = 4 });
+    defer plan.deinit();
+    try std.testing.expectEqual(Mode.basis, plan.mode);
+    try std.testing.expectEqual(@as(u32, 3), plan.rank);
+    try std.testing.expectEqual(Gate.linear, plan.gate);
+
+    var x = [_]f32{ 0.5, 0.5, 0.5, 0.0 };
+    applySteerHostStreams(&plan, 0, 0.0, 1, &x);
+    for (x) |v| try std.testing.expect(std.math.isFinite(v));
+    try std.testing.expect(@abs(x[0] - 0.5) > 1e-3);
+
+    var prog = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.7);
+    defer prog.deinit();
+    var x_ref = [_]f32{ 0.5, 0.5, 0.5, 0.0 };
+    var x_asp = x_ref;
+    applySteerHostStreams(&plan, 0, 0.7, 1, &x_ref);
+    try applyActProgHostStreams(&prog, 0.7, &x_asp, null);
+    for (x_ref, x_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+}
+
+test "ASP builder validates bounds and oracle executes all opcodes and stream modes" {
+    const alloc = std.testing.allocator;
+    const e0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const e1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+
+    // Validator rejections
+    try std.testing.expectError(error.ActProgInvalidLength, validateActProg(&.{}, &.{}, 0, 4));
+    try std.testing.expectError(
+        error.ActProgRegOutOfBounds,
+        validateActProg(&.{.{ .opcode = @backingInt(ActProgOpcode.const_val), .dst_reg = 64 }}, &.{}, 0, 4),
+    );
+    try std.testing.expectError(
+        error.ActProgVecOutOfBounds,
+        validateActProg(&.{.{ .opcode = @backingInt(ActProgOpcode.read_probe), .dst_reg = 0, .vec_idx = 1 }}, &e0, 1, 4),
+    );
+    try std.testing.expectError(
+        error.ActProgInvalidGateRange,
+        validateActProg(&.{.{
+            .opcode = @backingInt(ActProgOpcode.gate),
+            .dst_reg = 0,
+            .src_reg_a = 0,
+            .param0 = 2.0,
+            .param1 = 1.0,
+            .flags = @backingInt(ActGateFn.band),
+        }}, &.{}, 0, 4),
+    );
+    try std.testing.expectError(
+        error.ActProgInvalidNormCap,
+        validateActProg(&.{.{
+            .opcode = @backingInt(ActProgOpcode.clamp_norm),
+            .param0 = -1.0,
+        }}, &.{}, 0, 4),
+    );
+    try std.testing.expectError(
+        error.ActProgNonFiniteParam,
+        validateActProg(&.{.{
+            .opcode = @backingInt(ActProgOpcode.const_val),
+            .param0 = std.math.nan(f32),
+        }}, &.{}, 0, 4),
+    );
+
+    // Full opcode exercise: READ_PROBE(+export), GATE(step/relu/sigmoid/clamp/band),
+    // CONST, ADD/SUB/MUL/MIN/MAX_REG, ADD, PROJECT, SET_BASIS, NORM_PRESERVE, CLAMP_NORM
+    var b = ActProgBuilder.init(alloc, 4);
+    defer b.deinit();
+    const v0 = try b.addVec(&e0);
+    const v1 = try b.addVec(&e1);
+    try b.emitReadProbe(0, v0, 0.5, true); // reg0 = 2.5
+    try b.emitGate(1, 0, .step, 2.0, 0.0, false); // reg1 = 1.0
+    try b.emitGate(2, 0, .relu, 1.0, 0.0, false); // reg2 = 1.5
+    try b.emitGate(3, 0, .sigmoid, 2.5, 0.0, true); // reg3 = 0.5
+    try b.emitGate(4, 0, .clamp, 0.0, 1.25, false); // reg4 = 1.25
+    try b.emitGate(5, 0, .band, 2.0, 3.0, false); // reg5 = 1.0
+    try b.emitConst(6, 2.0);
+    try b.emitRegOp(.add_reg, 7, 1, 5); // 2.0
+    try b.emitRegOp(.sub_reg, 8, 7, 3); // 1.5
+    try b.emitRegOp(.mul_reg, 9, 8, 6); // 3.0
+    try b.emitRegOp(.min_reg, 10, 9, 4); // 1.25
+    try b.emitRegOp(.max_reg, 11, 10, 2); // 1.5
+    try b.emitAdd(1, v1, 2.0, false); // x[1] += alpha * 1.0 * 2.0
+    try b.emitProject(1, v0, v0, 1.0, -0.5, false); // x[0] -= alpha * (x[0] - 0.5)
+    try b.emitSetBasis(1, v1, v1, 1.0, 4.0, false); // x[1] += alpha * (4.0 - x[1])
+    try b.emitNormPreserve();
+    try b.emitClampNorm(2.0);
+    var prog = try b.finish();
+    defer prog.deinit();
+
+    // alpha = 0 bit-exact no-op
+    var x_zero = [_]f32{ 2.0, 1.0, 0.0, 0.0 };
+    try applyActProgHostStreams(&prog, 0.0, &x_zero, null);
+    try std.testing.expectEqualSlices(f32, &.{ 2.0, 1.0, 0.0, 0.0 }, &x_zero);
+
+    // alpha = 1
+    var x = [_]f32{ 2.0, 1.0, 0.0, 0.0 };
+    var probes: [32]f32 = @splat(0.0);
+    try applyActProgHostStreams(&prog, 1.0, &x, &probes);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), probes[0], 1e-6);
+    const norm = @sqrt(@as(f64, x[0]) * x[0] + @as(f64, x[1]) * x[1] + @as(f64, x[2]) * x[2] + @as(f64, x[3]) * x[3]);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), norm, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5 / @sqrt(0.25 + 16.0) * 2.0), x[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0 / @sqrt(0.25 + 16.0) * 2.0), x[1], 1e-5);
+
+    // per_stream executes independently per HC row
+    var bp = ActProgBuilder.init(alloc, 4);
+    defer bp.deinit();
+    bp.stream_conv = .per_stream;
+    bp.hc_count = 2;
+    const pv0 = try bp.addVec(&e0);
+    try bp.emitReadProbe(0, pv0, 0.0, true);
+    try bp.emitGate(1, 0, .step, 1.0, 0.0, false);
+    try bp.emitProject(1, pv0, pv0, 1.0, 0.0, false);
+    var pprog = try bp.finish();
+    defer pprog.deinit();
+    var xs = [_]f32{
+        2.0, 0.0, 0.0, 0.0, // stream 0 > 1.0 -> nullified
+        0.5, 0.0, 0.0, 0.0, // stream 1 <= 1.0 -> untouched
+    };
+    var p_out: [6]f32 = @splat(0.0);
+    try applyActProgHostStreams(&pprog, 1.0, &xs, &p_out);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), xs[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), xs[4], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), p_out[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), p_out[3], 1e-6);
+}
+
+test "GLP v4 oblique relu lowers to ASP with exact parity" {
+    const alloc = std.testing.allocator;
+    const d0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const d1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const w0 = [_]f32{ 1.0, 0.0, 0.5, 0.0 };
+    const w1 = [_]f32{ 0.0, 1.0, 0.0, 0.25 };
+    const kvs = [_]TestKvEntry{
+        .{ .key = "glp.spec_version", .val = .{ .u32_v = 4 } },
+        .{ .key = "glp.mode", .val = .{ .str = "project" } },
+        .{ .key = "glp.rank", .val = .{ .u32_v = 2 } },
+        .{ .key = "glp.orthonormal", .val = .{ .bool_v = true } },
+        .{ .key = "glp.clamp", .val = .{ .str = "relu" } },
+        .{ .key = "glp.orientation_margin", .val = .{ .str = "0.0:1.0,0.1:1.0" } },
+        .{ .key = "glp.layer_biases", .val = .{ .str = "0.0:0.25,0.1:-0.5" } },
+        .{ .key = "glp.layer_taus", .val = .{ .str = "0.0:0.1,0.1:0.2" } },
+        .{ .key = "glp.dir_scales", .val = .{ .str = "1.0,0.75" } },
+        .{ .key = "glp.stream_convention", .val = .{ .str = "mean" } },
+    };
+    const tensors = [_]TestTensor{
+        .{ .name = "direction.0", .data = &d0 },
+        .{ .name = "direction.0.1", .data = &d1 },
+        .{ .name = "probe.0", .data = &w0 },
+        .{ .name = "probe.0.1", .data = &w1 },
+    };
+    const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+    defer alloc.free(raw);
+    var plan = try parseAndValidate(alloc, raw, .{ .num_layers = 1, .hidden_size = 4, .hc_count = 2, .is_hc_model = true });
+    defer plan.deinit();
+
+    var prog = try lowerGlpPlanToActProg(alloc, &plan, 0, 1.0);
+    defer prog.deinit();
+    var x_ref = [_]f32{ 1.0, 0.2, 0.4, 0.8, 1.4, -0.1, 0.2, 0.0 };
+    var x_asp = x_ref;
+    applySteerHostStreams(&plan, 0, 1.35, 2, &x_ref);
+    try applyActProgHostStreams(&prog, 1.35, &x_asp, null);
+    for (x_ref, x_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+}
+
+test "GLP v5 basis honors hc_count=4 mean, per_stream, and single conventions" {
+    const alloc = std.testing.allocator;
+    const kvs = [_]TestKvEntry{
+        .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+        .{ .key = "glp.mode", .val = .{ .str = "basis" } },
+        .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+        .{ .key = "glp.rank", .val = .{ .u32_v = 2 } },
+        .{ .key = "glp.orthonormal", .val = .{ .bool_v = true } },
+        .{ .key = "glp.gate", .val = .{ .str = "linear" } },
+        .{ .key = "glp.gate.activation", .val = .{ .str = "sigmoid" } },
+        .{ .key = "glp.alpha_default", .val = .{ .f32_v = 0.0 } },
+    };
+    const q0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const q1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const pos = [_]f32{ 3.0, 1.0 };
+    const neg = [_]f32{ 1.0, -1.0 };
+    const mix = [_]f32{ 1.0, 1.0 };
+    const gw0 = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    const gw1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const zero = [_]f32{0.0};
+    const ten = [_]f32{10.0};
+    const tensors = [_]TestTensor{
+        .{ .name = "basis.Q.0.0", .data = &q0 },
+        .{ .name = "basis.Q.0.1", .data = &q1 },
+        .{ .name = "basis.target.pos.0", .data = &pos },
+        .{ .name = "basis.target.neg.0", .data = &neg },
+        .{ .name = "basis.mix.0", .data = &mix },
+        .{ .name = "gate.w.0.0", .data = &gw0 },
+        .{ .name = "gate.b.0.0", .data = &ten },
+        .{ .name = "gate.w.0.1", .data = &gw1 },
+        .{ .name = "gate.b.0.1", .data = &zero },
+    };
+    const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+    defer alloc.free(raw);
+    var plan = try parseAndValidate(alloc, raw, .{ .num_layers = 1, .hidden_size = 4, .hc_count = 4, .is_hc_model = true });
+    defer plan.deinit();
+    try std.testing.expectEqual(StreamConvention.mean, plan.stream_conv);
+
+    const init_hc = [_]f32{
+        0.2, 0.0, 1.0, 0.0,
+        0.4, 0.5, 2.0, 0.0,
+        0.6, 1.0, 3.0, 0.0,
+        0.8, 0.5, 4.0, 0.0,
+    };
+
+    // mean: updates all 4 HC rows by the same delta from the mean [0.5, 0.5, 2.5, 0.0]
+    var x_mean = init_hc;
+    var x_mean_asp = init_hc;
+    applySteerHostStreams(&plan, 0, 0.0, 4, &x_mean);
+    var prog_mean = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.0);
+    defer prog_mean.deinit();
+    try applyActProgHostStreams(&prog_mean, 0.0, &x_mean_asp, null);
+    for (x_mean, x_mean_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+    for (0..4) |c| {
+        try std.testing.expectApproxEqAbs(x_mean[c * 4 + 0] - init_hc[c * 4 + 0], 1.5, 1e-3);
+        try std.testing.expectApproxEqAbs(x_mean[c * 4 + 1] - init_hc[c * 4 + 1], -0.31123, 1e-4);
+        try std.testing.expectEqual(init_hc[c * 4 + 2], x_mean[c * 4 + 2]);
+    }
+
+    // per_stream: each HC row updated independently
+    plan.stream_conv = .per_stream;
+    var x_ps = init_hc;
+    var x_ps_asp = init_hc;
+    applySteerHostStreams(&plan, 0, 0.0, 4, &x_ps);
+    var prog_ps = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.0);
+    defer prog_ps.deinit();
+    try applyActProgHostStreams(&prog_ps, 0.0, &x_ps_asp, null);
+    for (x_ps, x_ps_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+    for (0..4) |c| {
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), x_ps[c * 4 + 0], 1e-3);
+    }
+
+    // single: updates only stream 0; streams 1..3 untouched
+    plan.stream_conv = .single;
+    var x_s = init_hc;
+    var x_s_asp = init_hc;
+    applySteerHostStreams(&plan, 0, 0.0, 4, &x_s);
+    var prog_s = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.0);
+    defer prog_s.deinit();
+    try applyActProgHostStreams(&prog_s, 0.0, &x_s_asp, null);
+    for (x_s, x_s_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), x_s[0], 1e-3);
+    for (4..16) |idx| try std.testing.expectEqual(init_hc[idx], x_s[idx]);
+}
+
+test "GLP v5 rank-1 set and basis reject non-unit axis vector" {
+    const alloc = std.testing.allocator;
+    const bad_q = [_]f32{ 2.0, 0.0, 0.0, 0.0 };
+    const pos = [_]f32{3.0};
+    const neg = [_]f32{1.0};
+    inline for (.{
+        .{ .mode = "set", .q_name = "direction.0", .pos_name = "target.pos.0", .neg_name = "target.neg.0" },
+        .{ .mode = "basis", .q_name = "basis.Q.0.0", .pos_name = "basis.target.pos.0", .neg_name = "basis.target.neg.0" },
+    }) |cfg| {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+            .{ .key = "glp.mode", .val = .{ .str = cfg.mode } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+            .{ .key = "glp.rank", .val = .{ .u32_v = 1 } },
+        };
+        const tensors = [_]TestTensor{
+            .{ .name = cfg.q_name, .data = &bad_q },
+            .{ .name = cfg.pos_name, .data = &pos },
+            .{ .name = cfg.neg_name, .data = &neg },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        try std.testing.expectError(error.GlpNonOrthonormalBasis, parseAndValidate(alloc, raw, .{
+            .num_layers = 1,
+            .hidden_size = 4,
+        }));
+    }
+}
+
+test "GLP v5 set and basis accept explicit stream_convention per_stream and concat" {
+    const alloc = std.testing.allocator;
+    const init_hc = [_]f32{
+        0.2, 0.0, 1.0, 0.0,
+        0.4, 0.5, 2.0, 0.0,
+        0.6, 1.0, 3.0, 0.0,
+        0.8, 0.5, 4.0, 0.0,
+    };
+
+    // 1. basis + per_stream (width H=4)
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+            .{ .key = "glp.mode", .val = .{ .str = "basis" } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "per_stream" } },
+            .{ .key = "glp.rank", .val = .{ .u32_v = 2 } },
+            .{ .key = "glp.orthonormal", .val = .{ .bool_v = true } },
+            .{ .key = "glp.gate", .val = .{ .str = "linear" } },
+            .{ .key = "glp.gate.activation", .val = .{ .str = "sigmoid" } },
+        };
+        const q0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+        const q1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+        const pos = [_]f32{ 3.0, 1.0 };
+        const neg = [_]f32{ 1.0, -1.0 };
+        const gw0 = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+        const gw1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+        const ten = [_]f32{10.0};
+        const zero = [_]f32{0.0};
+        const tensors = [_]TestTensor{
+            .{ .name = "basis.Q.0.0", .data = &q0 },
+            .{ .name = "basis.Q.0.1", .data = &q1 },
+            .{ .name = "basis.target.pos.0", .data = &pos },
+            .{ .name = "basis.target.neg.0", .data = &neg },
+            .{ .name = "gate.w.0.0", .data = &gw0 },
+            .{ .name = "gate.b.0.0", .data = &ten },
+            .{ .name = "gate.w.0.1", .data = &gw1 },
+            .{ .name = "gate.b.0.1", .data = &zero },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        var plan = try parseAndValidate(alloc, raw, .{ .num_layers = 1, .hidden_size = 4, .hc_count = 4, .is_hc_model = true });
+        defer plan.deinit();
+        try std.testing.expectEqual(StreamConvention.per_stream, plan.stream_conv);
+        try std.testing.expectEqual(@as(u32, 4), plan.hidden_size);
+
+        var x_ref = init_hc;
+        var x_asp = init_hc;
+        applySteerHostStreams(&plan, 0, 0.0, 4, &x_ref);
+        var prog = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.0);
+        defer prog.deinit();
+        try applyActProgHostStreams(&prog, 0.0, &x_asp, null);
+        for (x_ref, x_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+        for (0..4) |c| try std.testing.expectApproxEqAbs(@as(f32, 2.0), x_ref[c * 4 + 0], 1e-3);
+    }
+
+    // 2. set + concat (width S*H=16, including gate.w width S*H=16)
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+            .{ .key = "glp.mode", .val = .{ .str = "set" } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "concat" } },
+            .{ .key = "glp.rank", .val = .{ .u32_v = 1 } },
+            .{ .key = "glp.gate", .val = .{ .str = "linear" } },
+            .{ .key = "glp.gate.activation", .val = .{ .str = "sigmoid" } },
+        };
+        var q_cat: [16]f32 = @splat(0.0);
+        q_cat[12] = 1.0; // acts on stream 3, dim 0
+        var gw_cat: [16]f32 = @splat(0.0);
+        const gb = [_]f32{10.0};
+        const pos = [_]f32{5.0};
+        const neg = [_]f32{1.0};
+        const tensors = [_]TestTensor{
+            .{ .name = "direction.0", .data = &q_cat },
+            .{ .name = "target.pos.0", .data = &pos },
+            .{ .name = "target.neg.0", .data = &neg },
+            .{ .name = "gate.w.0.0", .data = &gw_cat },
+            .{ .name = "gate.b.0.0", .data = &gb },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        var plan = try parseAndValidate(alloc, raw, .{ .num_layers = 1, .hidden_size = 4, .hc_count = 4, .is_hc_model = true });
+        defer plan.deinit();
+        try std.testing.expectEqual(StreamConvention.concat, plan.stream_conv);
+        try std.testing.expectEqual(@as(u32, 16), plan.hidden_size);
+
+        var x_ref = init_hc;
+        var x_asp = init_hc;
+        applySteerHostStreams(&plan, 0, 0.0, 4, &x_ref);
+        var prog = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.0);
+        defer prog.deinit();
+        try applyActProgHostStreams(&prog, 0.0, &x_asp, null);
+        for (x_ref, x_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 3.0), x_ref[12], 1e-3);
+        try std.testing.expectEqual(init_hc[0], x_ref[0]);
+
+        // Reject concat on non-stream site with hc_count > 1
+        const bad_kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+            .{ .key = "glp.mode", .val = .{ .str = "set" } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "attn_out_pre_residual" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "concat" } },
+            .{ .key = "glp.rank", .val = .{ .u32_v = 1 } },
+        };
+        const bad_raw = try buildTestGguf(alloc, &bad_kvs, &tensors, false);
+        defer alloc.free(bad_raw);
+        try std.testing.expectError(error.GlpUnsupportedStreamConvention, parseAndValidate(alloc, bad_raw, .{
+            .num_layers = 1,
+            .hidden_size = 4,
+            .hc_count = 4,
+            .is_hc_model = true,
+        }));
+    }
+
+    // 3. basis + concat rejects H-wide tensor (must be S*H=16)
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+            .{ .key = "glp.mode", .val = .{ .str = "basis" } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "concat" } },
+            .{ .key = "glp.rank", .val = .{ .u32_v = 1 } },
+        };
+        const bad_q = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+        const pos = [_]f32{2.0};
+        const neg = [_]f32{0.0};
+        const tensors = [_]TestTensor{
+            .{ .name = "basis.Q.0.0", .data = &bad_q },
+            .{ .name = "basis.target.pos.0", .data = &pos },
+            .{ .name = "basis.target.neg.0", .data = &neg },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        try std.testing.expectError(error.GlpHiddenSizeMismatch, parseAndValidate(alloc, raw, .{
+            .num_layers = 1,
+            .hidden_size = 4,
+            .hc_count = 4,
+            .is_hc_model = true,
+        }));
     }
 }

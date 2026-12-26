@@ -199,8 +199,8 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 | `--profile <mode>` | `HIX2_PROF` | `off` | `off` \| `step` \| `phase` \| `full` | Opt-in zero-ROCm AQL/KFD/USDT profiler & `/debug/profile` (`0.00%` overhead when `off`) |
 | `--autotune <mode>` | `HIX2_AUTOTUNE` | `off` | `off` \| `calibrate` \| `bandit` | Opt-in pre-compiled kernel variant autotuner |
 | `--tune-cache-dir <dir>` | `HIX2_TUNE_CACHE_DIR` | `~/.cache/hix2` | directory path | Autotune SKU JSON cache directory |
-| `--steer-file <path.gguf>` | — | `null` | GGUF v3 file | Load weightle.ss GLP (`spec_version = 1–4`) steering directions (`qwen4_moe`, `mistral5`, `lfm3_omni`, `muse_glimmer`; zero overhead when unset) |
-| `--steer-alpha <f32>` | — | `null` | finite float | Override GLP `glp.alpha_default` (`0.0` = no-op; default: file metadata or `1.0`) |
+| `--steer-file <path.gguf>` | — | `null` | GGUF v3 file | Load weightle.ss GLP (`spec_version = 1–5`) steering directions (`qwen4_moe`, `mistral5`, `lfm3_omni`, `muse_glimmer`; zero overhead when unset) |
+| `--steer-alpha <f32>` | — | `null` | finite float | Override GLP `glp.alpha_default` (`0.0` = no-op for `spec_version = 1–4` only; for v5 `set`/`basis`, `0.0` selects the midpoint of the positive and negative targets and still steers; default: file metadata or `1.0`) |
 | `--steer-layers <spec>` | — | `null` | e.g. `12-24` or `10,12,14` | Filter active steering layers |
 | `--steer-allow-hook-mismatch` | — | `false` | flag | Explicit opt-in to override `glp.hook_point` / `direction.0` conformance checks |
 | `--spotlight` | — | `false` | flag | Spotlight-only mode on LFM3-Omni (skips vision/audio/speech towers for minimal VRAM) |
@@ -223,7 +223,7 @@ This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, wi
 - `GET /metrics`: Exports Prometheus gauges and counters (`text/plain; version=0.0.4`).
 - `GET /debug/profile`: Opt-in JSON telemetry (per-request timelines, concurrency/async overlap, non-stalling AQL phase GPU durations, live/peak subsystem memory & radix context attribution, KFD SMI events, `io_uring` & TP skew). Returns `404 Not Found` unless started with `--profile <step|phase|full>` or `HIX2_PROF=step|phase|full`.
 - `GET /v1/models`: Returns the active served model ID in OpenAI list format.
-- `POST /v1/completions`: OpenAI text completions (`stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>` per-request override (`0.0` disables GLP steering for that request).
+- `POST /v1/completions`: OpenAI text completions (`stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>` per-request override (`0.0` disables GLP steering for `spec_version = 1–4` only; for v5 `set`/`basis`, `0.0` selects the midpoint of the positive and negative targets and still steers).
 - `POST /v1/chat/completions`: OpenAI chat completions (`stream: false | true` SSE, multimodal text, image, video, and audio). Accepts optional `"steer_alpha": <float|null>`.
 - `POST /v1/messages`: Anthropic Messages API (`system`, text, base64 `image` blocks, `stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>`.
 - `GET /v1/spotlight`: Capability probe (`204 No Content` when Spotlight is supported by the loaded engine, `501 Not Implemented` otherwise).

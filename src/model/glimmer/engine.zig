@@ -4,7 +4,7 @@
 //! - Block-granular Radix prefix caching across the 13 global layers with `SteerCacheSalt`
 //! - AQL-graph batched decode (`c=1..8`) with strict zero-eager enforcement
 //! - Optional native `DFlash-2` (`block_size=16`, `max_draft=15`) speculative decoding
-//! - Mandatory GLP v1-v4 steering runtime compatibility
+//! - Mandatory GLP v1-v5 steering runtime compatibility
 
 const std = @import("std");
 const abi = @import("abi");

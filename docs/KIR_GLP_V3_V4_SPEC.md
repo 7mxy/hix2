@@ -428,3 +428,38 @@ Every new model family added to `hix2` (both ROCm `HIX2-KIR` and Apple Silicon `
 5. **Salt Prefix / Radix Caches:** Thread full `SteerCacheSalt` into the model's `RadixTree` / prefix snapshot matching and admission logic.
 6. **Zero-Eager Graph Preservation:** Verify `serve` decode remains `.strict_zero_eager` (`AqlGraphCache` on ROCm, `MetalHal.replayGraph` / ICB on Metal) with `--steer-file` enabled — and if the model uses a persistent megakernel, either execute `kir.glp_*` inline or cleanly route steered runs through `AqlGraphCache` (never eager fallback).
 7. **Parity & Conformance Receipt:** Run `test` parity comparing GPU (`HIX2-KIR` / `HIX2-KIR-Metal`) against `glp.applySteerHost` for v1–v4 (rank-k, `clamp = relu`, oblique `probe.*` + `layer_biases`, all applicable `stream_convention`s, and `alpha = 0` bit-identity).
+
+---
+
+## 7. GLP v5 (`spec_version = 5`) & Native Activation-Space Programming (ASP)
+
+`glp_common.{hsaco,metallib}` unifies GLP v1–v5 and native Activation-Space Programming across `HIX2-KIR` (RDNA1/2/3 Wave32, `<= 32` VGPRs on `glp_add`/`glp_project`, `<= 48` VGPRs on `glp_basis`/`act_prog`, `0v/0s` spills, zero `flat_load_`/`flat_store_`) and `HIX2-KIR-Metal` (Apple Silicon SIMD32, unified-memory VA lowering, `<= 296 B` threadgroup memory).
+
+### 7.1 GLP v5 (`set` / `basis` + Linear Gates)
+
+- **Modes & Metadata:** `glp.spec_version = 5` adds `glp.mode = "set" | "basis"`, `glp.gate = "none" | "linear"`, `glp.gate.activation = "identity" | "sigmoid" | "relu"`, and `glp.enabled` (`bool`). Unsupported v5 option combinations fail closed.
+- **Tensors:** `basis.Q.<L>.<j>` (or `direction.<L>.<j>`), `target.{pos,neg}.<L>` (`set`, width 1) or `basis.target.{pos,neg}.<L>` (`basis`, width `rank`), optional `basis.mix.<L>` (default `1.0`, clamped `[0, 1]`), and `gate.w.<L>.<j>` / `gate.b.<L>.<j>` when `glp.gate = "linear"`.
+- **Update Equation:** For each axis $j \in [0, k)$ with $q_j = h \cdot Q_j$, $t_j = \frac{1 + \alpha}{2}\,\text{pos}_j + \frac{1 - \alpha}{2}\,\text{neg}_j$, $g_j = \text{clamp}(\sigma(w_j \cdot h + b_j), 0, 1)$ (`1.0` when `gate = none`), and $w^{\star}_j = (1 - m_j) q_j + m_j t_j$:
+  $$h \leftarrow h + \sum_{j=0}^{k-1} g_j (w^{\star}_j - q_j) Q_j$$
+- **ABI & Kernels:** `Hix2GlpV5Args` (`120 B`, including `hc_count` and `stream_conv` across `single`, `mean`, `per_stream`, and `concat`), kernels `hix2_kir_glp_basis_{f16,f32,bf16}` in both `glp_common.hip` and `glp_common.metal`. `alpha = 0` is **not** a no-op in v5 (it selects the midpoint `0.5 * (pos + neg)`); `glp.enabled = false` or `g_j = 0` produces zero change.
+
+### 7.2 Native Activation-Space Programming (`hix2_kir_act_prog_{f16,f32,bf16}`)
+
+Shared fixed-size ABI in `abi/common/hix2_glp_abi.h`:
+- `Hix2ActProgInst` (`20 B`, zero padding): `opcode`, `dst_reg`, `src_reg_a`, `src_reg_b`, `vec_idx`, `aux_idx`, `param0`, `param1`, `flags`.
+- `Hix2ActProgArgs` (`88 B`): `x_io_va`, `insts_va`, `vecs_va`, `tok_alphas_va`, `tok_layer_masks_va`, `probe_out_va`, `n_insts`, `n_vecs`, `alpha`, `m_tokens`, `hidden_size`, `hc_count`, `stream_conv`, `layer_idx`, `flags`.
+- Limits: `HIX2_ACT_PROG_MAX_REGS = 64`, `HIX2_ACT_PROG_MAX_VECS = 128`, `HIX2_ACT_PROG_MAX_INSTS = 512`.
+
+| Opcode | Semantics |
+|---|---|
+| `READ_PROBE` (`1`) | `reg[dst] = dot(r(h), vec[vec_idx]) + param0`; if `HIX2_ACT_FLAG_EXPORT_PROBE`, writes `probe_out[(tok * n_passes + pass) * n_insts + pc]`. |
+| `GATE` (`2`) | `reg[dst] = gate_fn(reg[src_a], tau=param0, margin=param1)` with `fn ∈ {step, relu, sigmoid, clamp, band}` in `flags[3:0]`; `sigmoid` uses scale `(margin == 0) ? 1 : margin`; optional `HIX2_ACT_FLAG_UNIT_CLAMP` clamps to `[0, 1]`. |
+| `CONST` (`3`) | `reg[dst] = param0`. |
+| `ADD_REG` / `SUB_REG` / `MUL_REG` / `MIN_REG` / `MAX_REG` (`4..8`) | Scalar register combine `reg[dst] = op(reg[src_a], reg[src_b])`. |
+| `ADD` (`9`) | `h += am * reg[src_a] * param0 * vec[vec_idx]` (`am = ignore_alpha ? 1 : alpha_t`). |
+| `PROJECT` (`10`) | `h -= am * reg[src_a] * (dot(r(h), vec[aux_idx]) + param1) * param0 * vec[vec_idx]`. |
+| `SET_BASIS` (`11`) | `h += am * reg[src_a] * (param1 - dot(r(h), vec[aux_idx])) * param0 * vec[vec_idx]`. |
+| `NORM_PRESERVE` (`12`) | Rescales `h` so `||r(h')|| == ||r(h_init)||` (zeros if `||h_init|| == 0`; leaves zero if `||h'|| == 0`). |
+| `CLAMP_NORM` (`13`) | Rescales `h` so `||r(h')|| <= param0` (`param0 >= 0`). |
+
+- **Deduplication & Interop:** `hix2_kir_glp_basis_impl` and `hix2_kir_act_prog_impl` reuse the shared element load/store, 256-thread block reduction, token/mask/alpha prepare, sigmoid, and stream-convention helpers (`single`, `mean`, `per_stream`, `concat`). `src/loader/glp.zig` provides `ActProgBuilder`, `validateActProg`, `applyActProgHostStreams`, and `lowerGlpPlanToActProg`; `src/model/glp_runtime.zig` mirrors the ABI structs (with `comptime` offset/size checks), loads all 12 kernels from `glp_common.{hsaco,metallib}`, and provides `ActProgRuntime`.

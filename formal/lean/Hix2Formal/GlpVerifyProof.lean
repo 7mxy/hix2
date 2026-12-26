@@ -645,7 +645,85 @@ theorem orthoProjK_idempotent (α : Type) [ExactRing α] (n k : Nat)
   obliqueProjK_idempotent α n k v v (fun _ => ExactRing.zero) x h_ortho t
 
 
+/-! ## 5. GLP v5 & Activation-Space Programming (ASP) Identities and ABI Sizes -/
+
+def kActProgMaxRegs : Nat := 64
+def kActProgMaxVecs : Nat := 128
+def kActProgMaxInsts : Nat := 512
+
+def glpV5BasisStep (n : Nat) (gate mix target : Int) (q x : Nat → Int) : Nat → Int :=
+  let q_dot := dotN n q x
+  let wanted := (1 - mix) * q_dot + mix * target
+  fun i => x i + (gate * (wanted - q_dot)) * q i
+
+def actProgAdd (alpha gate scale : Int) (v x : Nat → Int) : Nat → Int :=
+  fun i => x i + (alpha * gate * scale) * v i
+
+def actProgProj (n : Nat) (alpha gate scale bias : Int) (w v x : Nat → Int) : Nat → Int :=
+  let coeff := alpha * gate * (dotN n w x + bias) * scale
+  fun i => x i - coeff * v i
+
+def actProgSetBasis (n : Nat) (alpha gate scale target : Int) (w v x : Nat → Int) : Nat → Int :=
+  let coeff := alpha * gate * (target - dotN n w x) * scale
+  fun i => x i + coeff * v i
+
+theorem glpV5_gate_zero_identity (n : Nat) (mix target : Int) (q x : Nat → Int) (i : Nat) :
+    glpV5BasisStep n 0 mix target q x i = x i := by
+  simp [glpV5BasisStep]
+
+theorem glpV5_mix_zero_identity (n : Nat) (gate target : Int) (q x : Nat → Int) (i : Nat) :
+    glpV5BasisStep n gate 0 target q x i = x i := by
+  simp [glpV5BasisStep]
+
+theorem actProgAdd_alpha_zero (gate scale : Int) (v x : Nat → Int) (i : Nat) :
+    actProgAdd 0 gate scale v x i = x i := by
+  simp [actProgAdd]
+
+theorem actProgAdd_gate_zero (alpha scale : Int) (v x : Nat → Int) (i : Nat) :
+    actProgAdd alpha 0 scale v x i = x i := by
+  simp [actProgAdd]
+
+theorem actProgProj_alpha_zero (n : Nat) (gate scale bias : Int) (w v x : Nat → Int) (i : Nat) :
+    actProgProj n 0 gate scale bias w v x i = x i := by
+  simp [actProgProj]
+
+theorem actProgProj_gate_zero (n : Nat) (alpha scale bias : Int) (w v x : Nat → Int) (i : Nat) :
+    actProgProj n alpha 0 scale bias w v x i = x i := by
+  simp [actProgProj]
+
+theorem actProgSetBasis_alpha_zero (n : Nat) (gate scale target : Int) (w v x : Nat → Int) (i : Nat) :
+    actProgSetBasis n 0 gate scale target w v x i = x i := by
+  simp [actProgSetBasis]
+
+theorem actProgSetBasis_gate_zero (n : Nat) (alpha scale target : Int) (w v x : Nat → Int) (i : Nat) :
+    actProgSetBasis n alpha 0 scale target w v x i = x i := by
+  simp [actProgSetBasis]
+
+theorem actProgSetBasis_achieves_target (n : Nat) (target : Int) (q x : Nat → Int)
+    (h_unit : dotN n q q = 1) :
+    dotN n q (actProgSetBasis n 1 1 1 target q q x) = target := by
+  simp only [actProgSetBasis, Int.one_mul, Int.mul_one]
+  rw [dotN_add, h_unit, Int.mul_one]
+  omega
+
+theorem actProg_reg_in_bounds (r : Nat) (hr : r < kActProgMaxRegs) : r < 64 := by
+  unfold kActProgMaxRegs at hr
+  exact hr
+
+theorem actProg_vec_in_bounds (v n_vecs : Nat) (hv : v < n_vecs) (hn : n_vecs ≤ kActProgMaxVecs) :
+    v < 128 := by
+  unfold kActProgMaxVecs at hn
+  omega
+
+theorem actProg_inst_in_bounds (pc n_insts : Nat) (hp : pc < n_insts) (hn : n_insts ≤ kActProgMaxInsts) :
+    pc < 512 := by
+  unfold kActProgMaxInsts at hn
+  omega
+
 theorem hix2_glp_args_bytes : 8 * 8 + 10 * 4 = 104 := by decide
 theorem hix2_glp_slot_control_bytes : 4 + 4 + 64 * 4 + 64 * 2 * 8 = 1288 := by decide
+theorem hix2_glp_v5_args_bytes : 9 * 8 + 11 * 4 + 4 = 120 := by decide
+theorem hix2_act_prog_inst_bytes : 4 * 1 + 2 * 2 + 2 * 4 + 4 = 20 := by decide
+theorem hix2_act_prog_args_bytes : 6 * 8 + 9 * 4 + 4 = 88 := by decide
 
 end Hix2Formal.GlpVerify

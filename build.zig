@@ -1190,6 +1190,12 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_kir_glp_project_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_kir_glp_project_f32", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_kir_glp_project_bf16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_kir_glp_basis_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_kir_glp_basis_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_kir_glp_basis_bf16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_kir_act_prog_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_kir_act_prog_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_kir_act_prog_bf16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     const lfm3_block_base_specs = [_]KernelAuditSpec{
@@ -2619,6 +2625,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/common/vision_media.metal", .stem = "vision_media" },
         .{ .src = "kernels/metal/common/blit_copy.metal", .stem = "blit_copy" },
         .{ .src = "kernels/metal/common/common_ops.metal", .stem = "common_ops" },
+        .{ .src = "kernels/metal/common/glp_common.metal", .stem = "glp_common" },
         .{ .src = "kernels/metal/common/kir_spec_metal.metal", .stem = "kir_spec_ops" },
         .{ .src = "kernels/metal/common/solospec_metal.metal", .stem = "solospec_ops" },
         .{ .src = "kernels/metal/common/dense_gemm.metal", .stem = "dense_gemm" },

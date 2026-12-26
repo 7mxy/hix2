@@ -803,6 +803,8 @@ struct Hix2FitqGemvA8GroupedArgs {
     uint32_t x_is_pid;
 };
 
+#define HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT 0x80000000u /* non-splitk bm64_bn128: apply rot_out==128 + out_signs */
+
 struct Hix2FitqGemmA8Args {
     uint64_t x_i8_va;
     uint64_t x_sc_va;
@@ -818,6 +820,33 @@ struct Hix2FitqGemmA8Args {
     uint32_t expert_mod;
     uint32_t out_f32;
     uint32_t split_k;
+};
+
+struct Hix2FitqSplitKReduceUnrotArgs {
+    uint64_t partial_va;   /* float[split_k, m_tokens, r_total] */
+    uint64_t eff_scale_va; /* float[r_total], or 0 => 1.0 */
+    uint64_t out_signs_va; /* uint32_t[ceil(r_total/32)], or 0 */
+    uint64_t out_va;       /* uint16_t or float [m_tokens, out_stride] */
+    uint32_t m_tokens;
+    uint32_t r_total;
+    uint32_t out_stride;
+    uint32_t split_k;
+    uint32_t rot_out;      /* power of 2 in [1..128] */
+    uint32_t out_f32;
+};
+
+struct Hix2FitqSwigluDualQuantA8Args {
+    uint64_t gate_up_va;     /* uint16_t[n_pairs, gate_up_stride] */
+    uint64_t gate_desc_va;   /* Hix2FitqDesc* for gate output unrot (optional, 0 if rot_out <= 1) */
+    uint64_t up_desc_va;     /* Hix2FitqDesc* for up output unrot (optional, 0 if rot_out <= 1) */
+    uint64_t w2_desc_va;     /* Hix2FitqDesc* for w2/sh_down input rotation (optional, 0 if rot_in <= 1) */
+    uint64_t out_i8_va;      /* int8_t[n_pairs, k_cols] */
+    uint64_t out_sc_va;      /* float[n_pairs, k_blk] */
+    uint64_t out_sum_va;     /* int32_t[n_pairs, k_blk] */
+    uint32_t n_pairs;
+    uint32_t k_cols;
+    uint32_t gate_up_stride; /* 0 => 2 * k_cols */
+    uint32_t _pad;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -1107,6 +1136,8 @@ static_assert(sizeof(struct Hix2FitqMoeUnrotReduceArgs) == 88, "Hix2FitqMoeUnrot
 static_assert(sizeof(struct Hix2FitqGemvA8Args) == 72, "Hix2FitqGemvA8Args size");
 static_assert(sizeof(struct Hix2FitqGemvA8GroupedArgs) == 72, "Hix2FitqGemvA8GroupedArgs size");
 static_assert(sizeof(struct Hix2FitqGemmA8Args) == 88, "Hix2FitqGemmA8Args size");
+static_assert(sizeof(struct Hix2FitqSplitKReduceUnrotArgs) == 56, "Hix2FitqSplitKReduceUnrotArgs size");
+static_assert(sizeof(struct Hix2FitqSwigluDualQuantA8Args) == 72, "Hix2FitqSwigluDualQuantA8Args size");
 static_assert(sizeof(struct Hix2VocabHeadClassDesc) == 56, "Hix2VocabHeadClassDesc size");
 static_assert(sizeof(struct Hix2VocabHeadQuantArgs) == 56, "Hix2VocabHeadQuantArgs size");
 static_assert(sizeof(struct Hix2VocabHeadGemmArgs) == 80, "Hix2VocabHeadGemmArgs size");

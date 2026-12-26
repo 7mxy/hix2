@@ -22,6 +22,7 @@ pub const MoeOffloadConfig = struct {
     ssd_cache_dir: ?[]const u8 = null,
     ssd_offload: ?bool = null,
     layer_weights: ?[]const f32 = null,
+    expert_bytes_per_layer: ?[]const []const usize = null,
     min_slots_per_layer: usize = 8,
     protected_ratio_pct: u8 = 75,
     promote_threshold: u8 = 2,
@@ -112,6 +113,7 @@ pub const FitqSliceLayout = struct {
     flags: u32,
     unit_bits: u32 = 0,
     fixed_sign_in_va: u64 = 0,
+    fixed_out_signs_va: u64 = 0,
     qdata_len: usize,
     eff_scale_len: usize,
     sign_in_len: usize = 0,
@@ -148,6 +150,7 @@ pub const FitqSliceSpec = struct {
     flags: u32,
     unit_bits: u32 = 0,
     fixed_sign_in_va: u64 = 0,
+    fixed_out_signs_va: u64 = 0,
     qdata: []const u8,
     eff_scale: []const f32,
     sign_in: []const u32 = &.{},
@@ -159,16 +162,21 @@ pub const FitqExpertSpec = struct {
     w2: FitqSliceSpec,
 };
 
+pub fn computeFitqExpertSlabBytes(ex: FitqExpertLayout) !usize {
+    const m13 = try SliceRelMeta.parseFitq(ex.w13, 0);
+    const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
+    const m2 = try SliceRelMeta.parseFitq(ex.w2, w2_base);
+    const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
+    return std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
+}
+
 pub fn computeFitqLayerPageBytes(experts: []const FitqExpertLayout) !usize {
     if (experts.len == 0) return error.InvalidArgs;
     var max_slab: usize = 256;
     for (experts) |ex| {
-        const m13 = try SliceRelMeta.parseFitq(ex.w13, 0);
-        const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
-        const m2 = try SliceRelMeta.parseFitq(ex.w2, w2_base);
-        max_slab = @max(max_slab, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+        max_slab = @max(max_slab, try computeFitqExpertSlabBytes(ex));
     }
-    return std.mem.alignForward(usize, max_slab, 256);
+    return max_slab;
 }
 
 var spill_tmp_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
@@ -178,6 +186,7 @@ var spill_tmp_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 pub const PrepareHandle = struct {
     layer_idx: usize,
     n_pin: usize,
+    has_desc_writes: bool = false,
     last_write: ?LastDescWrite = null,
 };
 
@@ -191,6 +200,7 @@ pub fn ExpertPager(comptime Format: type) type {
             pool: vpage.VirtualPagePool,
             metas: []Format.ExpertMeta = &.{},
             cached_slot_va: []u64,
+            outlier_vas: []u64,
             tables: Format.DescTables = .{},
             pinned_eids: std.ArrayList(u32) = .empty,
             prefetched_eids: std.ArrayList(u32) = .empty,
@@ -210,6 +220,8 @@ pub fn ExpertPager(comptime Format: type) type {
         shared_vram_buf: ?hal.GpuBuf = null,
         shared_emu_slab: ?[]u8 = null,
         shared_slot_stride: usize = 0,
+        outlier_vram_buf: ?hal.GpuBuf = null,
+        outlier_emu_slab: ?[]u8 = null,
         stage_slab_buf: []align(vpage.DISK_ALIGN) u8 = &.{},
         rebalance_interval: u32 = 32,
         rebalance_step_ctr: u32 = 0,
@@ -244,6 +256,9 @@ pub fn ExpertPager(comptime Format: type) type {
             eff_pb: []usize,
             vram_slots_per_layer: []usize,
             ram_slots_per_layer: []usize,
+            normal_exp_per_layer: []usize,
+            outlier_offs: ?[]u64 = null,
+            outlier_total_bytes: usize = 0,
             total_vram_slots: usize,
             min_floor: usize,
             min_pb: usize,
@@ -256,8 +271,123 @@ pub fn ExpertPager(comptime Format: type) type {
                 allocator.free(self.eff_pb);
                 allocator.free(self.vram_slots_per_layer);
                 allocator.free(self.ram_slots_per_layer);
+                allocator.free(self.normal_exp_per_layer);
+                if (self.outlier_offs) |oo| allocator.free(oo);
             }
         };
+
+        fn planOutliers(
+            allocator: std.mem.Allocator,
+            n_layers: usize,
+            n_exp: usize,
+            eff_pb: []usize,
+            cfg: MoeOffloadConfig,
+        ) !struct { offs: ?[]u64, total_bytes: usize, normal_exp: []usize } {
+            const normal_exp = try allocator.alloc(usize, n_layers);
+            errdefer allocator.free(normal_exp);
+            @memset(normal_exp, n_exp);
+
+            const ebl = cfg.expert_bytes_per_layer orelse return .{ .offs = null, .total_bytes = 0, .normal_exp = normal_exp };
+            if (ebl.len != n_layers or cfg.vram_slots_per_layer > 0 or cfg.vram_slots_total > 0 or cfg.vram_budget_mb == 0 or n_exp < 16) {
+                return .{ .offs = null, .total_bytes = 0, .normal_exp = normal_exp };
+            }
+            const budget_bytes = cfg.vram_budget_mb * 1024 * 1024;
+            const total_exps = n_layers * n_exp;
+            const use_ssd_store = cfg.resolveSsdOffload();
+            const min_floor = @min(n_exp, @max(@as(usize, 1), cfg.min_slots_per_layer));
+
+            var raw_max_pb: usize = 256;
+            const sorted = try allocator.alloc(usize, total_exps);
+            defer allocator.free(sorted);
+            var si: usize = 0;
+            for (0..n_layers) |l| {
+                if (ebl[l].len != n_exp) return error.LengthMismatch;
+                for (0..n_exp) |e| {
+                    const eb_al = std.mem.alignForward(usize, @max(@as(usize, 256), ebl[l][e]), 256);
+                    const eb_eff = if (use_ssd_store) vpage.alignDiskSize(eb_al) else eb_al;
+                    sorted[si] = eb_eff;
+                    raw_max_pb = @max(raw_max_pb, eb_eff);
+                    si += 1;
+                }
+            }
+            std.mem.sort(usize, sorted, {}, std.sort.asc(usize));
+
+            const slots_before = budget_bytes / raw_max_pb;
+            const ds_before = slots_before < total_exps and slots_before > 2 * n_exp and
+                n_layers >= 4 and ((slots_before - 2 * n_exp) / (n_layers - 2)) >= min_floor + 4;
+
+            var best_pb: usize = 0;
+            var best_out_bytes: usize = 0;
+            var best_score: usize = 0;
+            var best_unlocks_ds = false;
+            const pcts = [_]usize{ 75, 85, 90, 92, 94, 95, 96, 97, 98, 99 };
+            for (pcts) |pct| {
+                const cand_pb = sorted[(total_exps * pct) / 100];
+                if (cand_pb >= raw_max_pb) continue;
+
+                var out_bytes: usize = 0;
+                var out_cnt: usize = 0;
+                var min_norm_l: usize = n_exp;
+                for (0..n_layers) |l| {
+                    var norm_l: usize = 0;
+                    for (0..n_exp) |e| {
+                        const eb_al = std.mem.alignForward(usize, @max(@as(usize, 256), ebl[l][e]), 256);
+                        const eb_eff = if (use_ssd_store) vpage.alignDiskSize(eb_al) else eb_al;
+                        if (eb_eff > cand_pb) {
+                            out_bytes += eb_al;
+                            out_cnt += 1;
+                        } else {
+                            norm_l += 1;
+                        }
+                    }
+                    min_norm_l = @min(min_norm_l, norm_l);
+                }
+                if (out_cnt == 0 or out_bytes == 0) continue;
+                if (out_bytes > (budget_bytes * 45) / 100) continue;
+                if (min_norm_l == 0) continue;
+                const rem_budget = budget_bytes - out_bytes;
+                const total_norm = total_exps - out_cnt;
+                const slots_after = rem_budget / cand_pb;
+                if (slots_after < n_layers * @min(min_floor, min_norm_l)) continue;
+
+                const ds_after = slots_after < total_norm and slots_after > 2 * n_exp and
+                    n_layers >= 4 and ((slots_after - 2 * n_exp) / (n_layers - 2)) >= min_floor + 4;
+                const unlocks_ds = ds_after and !ds_before;
+                const score = slots_after + out_cnt;
+                if (!unlocks_ds and score <= slots_before + n_layers) continue;
+                if (best_pb == 0 or (unlocks_ds and !best_unlocks_ds) or (unlocks_ds == best_unlocks_ds and score > best_score)) {
+                    best_pb = cand_pb;
+                    best_out_bytes = out_bytes;
+                    best_score = score;
+                    best_unlocks_ds = unlocks_ds;
+                }
+            }
+
+            if (best_pb == 0) return .{ .offs = null, .total_bytes = 0, .normal_exp = normal_exp };
+
+            const offs = try allocator.alloc(u64, total_exps);
+            errdefer allocator.free(offs);
+            @memset(offs, std.math.maxInt(u64));
+            var cur_off: usize = 0;
+            for (0..n_layers) |l| {
+                var norm_pb_l: usize = 256;
+                var norm_cnt_l: usize = 0;
+                for (0..n_exp) |e| {
+                    const eb_al = std.mem.alignForward(usize, @max(@as(usize, 256), ebl[l][e]), 256);
+                    const eb_eff = if (use_ssd_store) vpage.alignDiskSize(eb_al) else eb_al;
+                    if (eb_eff > best_pb) {
+                        offs[l * n_exp + e] = @intCast(cur_off);
+                        cur_off += eb_al;
+                    } else {
+                        norm_pb_l = @max(norm_pb_l, eb_eff);
+                        norm_cnt_l += 1;
+                    }
+                }
+                normal_exp[l] = norm_cnt_l;
+                eff_pb[l] = norm_pb_l;
+            }
+            return .{ .offs = offs, .total_bytes = cur_off, .normal_exp = normal_exp };
+        }
 
         fn planStagedLayout(
             allocator: std.mem.Allocator,
@@ -273,12 +403,22 @@ pub fn ExpertPager(comptime Format: type) type {
             for (0..n_layers) |l| {
                 eff_pb[l] = if (use_ssd_store) vpage.alignDiskSize(page_bytes_per_layer[l]) else page_bytes_per_layer[l];
             }
+            const out_plan = try planOutliers(allocator, n_layers, n_exp, eff_pb, cfg);
+            const normal_exp = out_plan.normal_exp;
+            errdefer allocator.free(normal_exp);
+            const outlier_offs = out_plan.offs;
+            errdefer if (outlier_offs) |oo| allocator.free(oo);
+            const outlier_total_bytes = out_plan.total_bytes;
 
             // Compute non-uniform VRAM slot allocation via `vpage.allocateLayerSlots`.
             const min_floor = @min(n_exp, @max(@as(usize, 1), cfg.min_slots_per_layer));
             const vram_slots_per_layer = try allocator.alloc(usize, n_layers);
             errdefer allocator.free(vram_slots_per_layer);
             var total_vram_slots: usize = 0;
+            const vram_budget_rem_mb: usize = if (outlier_total_bytes > 0)
+                (cfg.vram_budget_mb * 1024 * 1024 -| outlier_total_bytes) / (1024 * 1024)
+            else
+                cfg.vram_budget_mb;
             if (cfg.vram_slots_per_layer > 0) {
                 const per = @min(n_exp, @max(min_floor, cfg.vram_slots_per_layer));
                 @memset(vram_slots_per_layer, per);
@@ -287,7 +427,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 var pb_sum: usize = 0;
                 for (eff_pb) |pb| pb_sum += pb;
                 const avg_pb = @max(@as(usize, 256), pb_sum / n_layers);
-                const budget_bytes = cfg.vram_budget_mb * 1024 * 1024;
+                const budget_bytes = cfg.vram_budget_mb * 1024 * 1024 -| outlier_total_bytes;
                 const raw_total_slots = if (cfg.vram_slots_total > 0)
                     @max(n_layers * min_floor, cfg.vram_slots_total)
                 else
@@ -301,7 +441,8 @@ pub fn ExpertPager(comptime Format: type) type {
                 const default_weights = try allocator.alloc(f32, n_layers);
                 defer allocator.free(default_weights);
                 for (0..n_layers) |l| {
-                    bonus_caps[l] = n_exp - min_floor;
+                    const nl = normal_exp[l];
+                    bonus_caps[l] = nl -| @min(nl, min_floor);
                     default_weights[l] = 1.0;
                 }
                 const weights = if (cfg.layer_weights) |lw| blk: {
@@ -316,9 +457,10 @@ pub fn ExpertPager(comptime Format: type) type {
                 if (cfg.vram_slots_total == 0 and cfg.vram_budget_mb > 0) {
                     var cur_bytes: u64 = 0;
                     for (0..n_layers) |l| {
-                        cur_bytes +|= @as(u64, min_floor + bonus_out[l]) * @as(u64, eff_pb[l]);
+                        const floor_l = @min(normal_exp[l], min_floor);
+                        cur_bytes +|= @as(u64, floor_l + bonus_out[l]) * @as(u64, eff_pb[l]);
                     }
-                    const cap_bytes: u64 = @as(u64, cfg.vram_budget_mb) * 1024 * 1024;
+                    const cap_bytes: u64 = @as(u64, budget_bytes);
                     while (cur_bytes > cap_bytes) {
                         var trim_l: ?usize = null;
                         var best_score: f64 = -1.0;
@@ -340,7 +482,8 @@ pub fn ExpertPager(comptime Format: type) type {
                 }
 
                 for (0..n_layers) |l| {
-                    vram_slots_per_layer[l] = min_floor + bonus_out[l];
+                    const floor_l = @min(normal_exp[l], min_floor);
+                    vram_slots_per_layer[l] = floor_l + bonus_out[l];
                     total_vram_slots += vram_slots_per_layer[l];
                 }
             }
@@ -355,9 +498,31 @@ pub fn ExpertPager(comptime Format: type) type {
             const budget_limit = if (cfg.vram_slots_total > 0)
                 total_vram_slots * max_pb
             else if (cfg.vram_budget_mb > 0)
-                cfg.vram_budget_mb * 1024 * 1024
+                vram_budget_rem_mb * 1024 * 1024
             else
                 std.math.maxInt(usize);
+            if (cfg.shared_vram_slab and cfg.vram_slots_per_layer == 0 and cfg.vram_slots_total == 0 and cfg.vram_budget_mb > 0 and min_pb != max_pb and total_vram_slots * max_pb > budget_limit) {
+                var max_norm_exp: usize = 0;
+                for (normal_exp) |nl| max_norm_exp = @max(max_norm_exp, nl);
+                const max_shared_slots = budget_limit / max_pb;
+                if (max_shared_slots >= 2 * max_norm_exp + n_layers * (min_floor + 4)) {
+                    while (total_vram_slots > max_shared_slots) {
+                        var trim_l: ?usize = null;
+                        var best_excess: usize = 0;
+                        for (0..n_layers) |l| {
+                            const floor_l = @min(normal_exp[l], min_floor);
+                            const excess = vram_slots_per_layer[l] -| floor_l;
+                            if (excess > best_excess) {
+                                best_excess = excess;
+                                trim_l = l;
+                            }
+                        }
+                        const tl = trim_l orelse break;
+                        vram_slots_per_layer[tl] -= 1;
+                        total_vram_slots -= 1;
+                    }
+                }
+            }
             const use_shared = cfg.shared_vram_slab and cfg.vram_slots_per_layer == 0 and
                 (min_pb == max_pb or total_vram_slots * max_pb <= budget_limit);
 
@@ -368,40 +533,41 @@ pub fn ExpertPager(comptime Format: type) type {
             var need_disk = false;
             if (cfg.ram_slots_per_layer > 0) {
                 for (0..n_layers) |l| {
-                    ram_slots_per_layer[l] = @min(n_exp, cfg.ram_slots_per_layer);
+                    const nl = normal_exp[l];
+                    ram_slots_per_layer[l] = @min(nl, cfg.ram_slots_per_layer);
                     const total_cap = if (non_inclusive) vram_slots_per_layer[l] + ram_slots_per_layer[l] else ram_slots_per_layer[l];
-                    if (total_cap < n_exp) need_disk = true;
+                    if (total_cap < nl) need_disk = true;
                 }
             } else if (cfg.ram_budget_mb > 0) {
                 const ram_budget_bytes = cfg.ram_budget_mb * 1024 * 1024;
                 if (non_inclusive) {
-                    const cold_exp_bytes = computeColdExpBytesForPlan(n_layers, n_exp, eff_pb, vram_slots_per_layer, use_shared, max_pb, true);
+                    const cold_exp_bytes = computeColdExpBytesForPlan(n_layers, normal_exp, eff_pb, vram_slots_per_layer, use_shared, max_pb, true);
                     var rebal_exp_bytes: usize = 0;
                     var pb_sum: usize = 0;
                     for (0..n_layers) |l| {
                         const slot_pb = if (use_shared) max_pb else eff_pb[l];
-                        const min_s = @min(n_exp, @max(min_floor, (vram_slots_per_layer[l] * 92) / 100));
+                        const min_s = @min(normal_exp[l], @max(min_floor, (vram_slots_per_layer[l] * 92) / 100));
                         pb_sum += slot_pb;
-                        rebal_exp_bytes += (n_exp -| (if (use_shared) min_s else vram_slots_per_layer[l])) * slot_pb;
+                        rebal_exp_bytes += (normal_exp[l] -| (if (use_shared) min_s else vram_slots_per_layer[l])) * slot_pb;
                     }
                     if (ram_budget_bytes < cold_exp_bytes) {
                         need_disk = true;
                         const avg_pb = @max(@as(usize, 256), pb_sum / n_layers);
                         const per_l = @max(@as(usize, 1), (ram_budget_bytes / avg_pb) / n_layers);
                         for (0..n_layers) |l| {
-                            const cold_cap = n_exp -| vram_slots_per_layer[l];
+                            const cold_cap = normal_exp[l] -| vram_slots_per_layer[l];
                             ram_slots_per_layer[l] = if (cold_cap == 0) 0 else @min(cold_cap, per_l);
                         }
                     } else {
                         const use_rebal_headroom = use_shared and (ram_budget_bytes >= rebal_exp_bytes);
                         for (0..n_layers) |l| {
-                            const min_s = @min(n_exp, @max(min_floor, (vram_slots_per_layer[l] * 92) / 100));
+                            const min_s = @min(normal_exp[l], @max(min_floor, (vram_slots_per_layer[l] * 92) / 100));
                             const keep_in_vram = if (use_rebal_headroom) min_s else vram_slots_per_layer[l];
-                            ram_slots_per_layer[l] = n_exp -| keep_in_vram;
+                            ram_slots_per_layer[l] = normal_exp[l] -| keep_in_vram;
                         }
                     }
                 } else {
-                    const total_exp_bytes = computeColdExpBytesForPlan(n_layers, n_exp, eff_pb, vram_slots_per_layer, use_shared, max_pb, false);
+                    const total_exp_bytes = computeColdExpBytesForPlan(n_layers, normal_exp, eff_pb, vram_slots_per_layer, use_shared, max_pb, false);
                     if (ram_budget_bytes < total_exp_bytes) {
                         need_disk = true;
                         var pb_sum: usize = 0;
@@ -409,26 +575,30 @@ pub fn ExpertPager(comptime Format: type) type {
                         const avg_pb = @max(@as(usize, 256), pb_sum / n_layers);
                         const per_l = @max(@as(usize, 1), (ram_budget_bytes / avg_pb) / n_layers);
                         for (0..n_layers) |l| {
-                            ram_slots_per_layer[l] = @min(n_exp, @max(per_l, @min(n_exp, vram_slots_per_layer[l])));
+                            ram_slots_per_layer[l] = @min(normal_exp[l], @max(per_l, @min(normal_exp[l], vram_slots_per_layer[l])));
                         }
                     } else {
-                        @memset(ram_slots_per_layer, n_exp);
+                        @memset(ram_slots_per_layer, 0);
+                        for (0..n_layers) |l| ram_slots_per_layer[l] = normal_exp[l];
                     }
                 }
             } else if (non_inclusive) {
                 for (0..n_layers) |l| {
-                    const min_s = @min(n_exp, @max(min_floor, (vram_slots_per_layer[l] * 92) / 100));
+                    const min_s = @min(normal_exp[l], @max(min_floor, (vram_slots_per_layer[l] * 92) / 100));
                     const keep_in_vram = if (use_shared) min_s else vram_slots_per_layer[l];
-                    ram_slots_per_layer[l] = n_exp -| keep_in_vram;
+                    ram_slots_per_layer[l] = normal_exp[l] -| keep_in_vram;
                 }
             } else {
-                @memset(ram_slots_per_layer, n_exp);
+                for (0..n_layers) |l| ram_slots_per_layer[l] = normal_exp[l];
             }
 
             return .{
                 .eff_pb = eff_pb,
                 .vram_slots_per_layer = vram_slots_per_layer,
                 .ram_slots_per_layer = ram_slots_per_layer,
+                .normal_exp_per_layer = normal_exp,
+                .outlier_offs = outlier_offs,
+                .outlier_total_bytes = outlier_total_bytes,
                 .total_vram_slots = total_vram_slots,
                 .min_floor = min_floor,
                 .min_pb = min_pb,
@@ -442,7 +612,7 @@ pub fn ExpertPager(comptime Format: type) type {
         /// Returns the host RAM bytes that `initStaged` will allocate for `cfg`.
         fn computeColdExpBytesForPlan(
             n_layers: usize,
-            n_exp: usize,
+            normal_exp_per_layer: []const usize,
             page_bytes_per_layer: []const usize,
             vram_slots_per_layer: []const usize,
             use_shared: bool,
@@ -452,7 +622,7 @@ pub fn ExpertPager(comptime Format: type) type {
             var total: u64 = 0;
             for (0..n_layers) |l| {
                 const slot_pb: u64 = if (non_inclusive and use_shared) max_pb else page_bytes_per_layer[l];
-                const cold_slots: u64 = if (non_inclusive) (n_exp -| vram_slots_per_layer[l]) else n_exp;
+                const cold_slots: u64 = if (non_inclusive) (normal_exp_per_layer[l] -| vram_slots_per_layer[l]) else normal_exp_per_layer[l];
                 total +|= cold_slots * slot_pb;
             }
             return total;
@@ -471,7 +641,7 @@ pub fn ExpertPager(comptime Format: type) type {
             defer plan.deinit(allocator);
             return computeColdExpBytesForPlan(
                 n_layers,
-                n_exp,
+                plan.normal_exp_per_layer,
                 plan.eff_pb,
                 plan.vram_slots_per_layer,
                 plan.use_shared,
@@ -572,32 +742,56 @@ pub fn ExpertPager(comptime Format: type) type {
 
             var dual_stage_cap: usize = 0;
             var perm_total_slots: usize = total_vram_slots;
+            var total_norm_exps: usize = 0;
+            var max_norm_exp: usize = 0;
+            for (plan.normal_exp_per_layer) |nl| {
+                total_norm_exps += nl;
+                max_norm_exp = @max(max_norm_exp, nl);
+            }
             const can_dual_stage = (@hasDecl(Format, "supports_prefill_dual_stage") and Format.supports_prefill_dual_stage) and
                 use_shared and device != null and
                 cfg.layer_weights == null and cfg.vram_slots_per_layer == 0 and
                 !need_disk and disk_fd_opt == null and n_layers >= 4 and
-                total_vram_slots < n_layers * n_exp and total_vram_slots > 2 * n_exp;
+                total_vram_slots < total_norm_exps and total_vram_slots > 2 * max_norm_exp;
             if (can_dual_stage) {
-                const perm_s = (total_vram_slots - 2 * n_exp) / (n_layers - 2);
-                const rem_s = (total_vram_slots - 2 * n_exp) % (n_layers - 2);
+                const perm_s = (total_vram_slots - 2 * max_norm_exp) / (n_layers - 2);
+                const rem_s = (total_vram_slots - 2 * max_norm_exp) % (n_layers - 2);
                 const cand_perm_total = n_layers * perm_s + rem_s;
-                const cold_total = n_layers * n_exp - cand_perm_total;
+                const cold_total = total_norm_exps -| cand_perm_total;
                 const ram_ok = !non_inclusive or cfg.ram_budget_mb == 0 or
                     (@as(u64, cfg.ram_budget_mb) * 1024 * 1024 >= @as(u64, cold_total) * max_pb);
-                if (perm_s >= min_floor + 4 and perm_s < n_exp and ram_ok) {
-                    dual_stage_cap = n_exp - perm_s;
+                if (perm_s >= min_floor + 4 and perm_s < max_norm_exp and ram_ok) {
+                    dual_stage_cap = max_norm_exp - perm_s;
                     perm_total_slots = cand_perm_total;
                     for (0..n_layers) |l| {
-                        vram_slots_per_layer[l] = perm_s + (if (l < rem_s) @as(usize, 1) else 0);
+                        vram_slots_per_layer[l] = @min(plan.normal_exp_per_layer[l], perm_s + (if (l < rem_s) @as(usize, 1) else 0));
                         if (non_inclusive) {
-                            const perm_ram_need = n_exp - vram_slots_per_layer[l];
+                            const perm_ram_need = plan.normal_exp_per_layer[l] -| vram_slots_per_layer[l];
                             if (ram_slots_per_layer[l] < perm_ram_need) {
                                 ram_slots_per_layer[l] = perm_ram_need;
                             } else if (cfg.ram_budget_mb == 0) {
-                                ram_slots_per_layer[l] = @min(n_exp, @max(ram_slots_per_layer[l], perm_ram_need + min_floor));
+                                ram_slots_per_layer[l] = @min(plan.normal_exp_per_layer[l], @max(ram_slots_per_layer[l], perm_ram_need + min_floor));
                             }
                         }
                     }
+                }
+            }
+
+            var outlier_vram_buf: ?hal.GpuBuf = null;
+            var outlier_emu_slab: ?[]u8 = null;
+            var outlier_base_va: u64 = 0;
+            errdefer {
+                if (outlier_vram_buf) |ob| device.?.freeMem(ob);
+                if (outlier_emu_slab) |oe| allocator.free(oe);
+            }
+            if (plan.outlier_total_bytes > 0) {
+                if (device) |dev| {
+                    outlier_vram_buf = try dev.allocMem(cfg.dev_idx, plan.outlier_total_bytes, cfg.vram_kind);
+                    outlier_base_va = outlier_vram_buf.?.va;
+                } else {
+                    outlier_emu_slab = try allocator.alloc(u8, plan.outlier_total_bytes);
+                    @memset(outlier_emu_slab.?, 0);
+                    outlier_base_va = @intFromPtr(outlier_emu_slab.?.ptr);
                 }
             }
 
@@ -633,9 +827,13 @@ pub fn ExpertPager(comptime Format: type) type {
                 }
             }
 
+            var max_slab_stage: usize = if (use_shared) max_pb else 256;
+            if (!use_shared) {
+                for (plan.eff_pb) |epb| max_slab_stage = @max(max_slab_stage, epb);
+            }
             const stage_batch = @min(n_exp, 16);
             const stage_slab_buf: []align(vpage.DISK_ALIGN) u8 = if (disk_fd_opt != null)
-                try allocator.alignedAlloc(u8, .fromByteUnits(vpage.DISK_ALIGN), stage_batch * max_pb)
+                try allocator.alignedAlloc(u8, .fromByteUnits(vpage.DISK_ALIGN), stage_batch * max_slab_stage)
             else
                 &.{};
             errdefer if (stage_slab_buf.len > 0) allocator.free(stage_slab_buf);
@@ -649,6 +847,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     layers[li].pinned_eids.deinit(allocator);
                     layers[li].prefetched_eids.deinit(allocator);
                     allocator.free(layers[li].cached_slot_va);
+                    allocator.free(layers[li].outlier_vas);
                     if (layers[li].metas.len > 0) allocator.free(layers[li].metas);
                     layers[li].pool.deinit();
                 }
@@ -661,8 +860,8 @@ pub fn ExpertPager(comptime Format: type) type {
                     .dev_idx = cfg.dev_idx,
                     .page_bytes = if (use_shared) max_pb else plan.eff_pb[l],
                     .num_pages = n_exp,
-                    .num_vram_slots = n_v,
-                    .max_vram_slots = if (use_shared) n_exp else n_v,
+                    .num_vram_slots = @max(@as(usize, 1), n_v),
+                    .max_vram_slots = if (use_shared) n_exp else @max(@as(usize, 1), n_v),
                     .num_ram_slots = ram_slots_per_layer[l],
                     .protected_ratio_pct = cfg.protected_ratio_pct,
                     .promote_threshold = cfg.promote_threshold,
@@ -682,14 +881,40 @@ pub fn ExpertPager(comptime Format: type) type {
                 errdefer allocator.free(cached_va);
                 @memset(cached_va, 0);
 
+                const layer_outliers = try allocator.alloc(u64, n_exp);
+                errdefer allocator.free(layer_outliers);
+                @memset(layer_outliers, 0);
+                if (plan.outlier_offs) |oo| {
+                    for (0..n_exp) |e| {
+                        const off = oo[l * n_exp + e];
+                        if (off != std.math.maxInt(u64)) {
+                            layer_outliers[e] = outlier_base_va + off;
+                        }
+                    }
+                }
+
                 layers[l] = .{
                     .pool = pool,
                     .metas = &.{},
                     .cached_slot_va = cached_va,
-                    .page_bytes = page_bytes_per_layer[l],
-                    .min_slots = @min(n_exp, @max(min_floor, (n_v * 92) / 100)),
+                    .outlier_vas = layer_outliers,
+                    .page_bytes = if (use_shared) max_pb else plan.eff_pb[l],
+                    .min_slots = @min(plan.normal_exp_per_layer[l], @max(min_floor, (n_v * 92) / 100)),
                 };
                 inited_layers = l + 1;
+            }
+
+            if (device != null and cfg.dev_idx == 0) {
+                var n_outliers: usize = 0;
+                if (plan.outlier_offs) |oo| {
+                    for (oo) |off_val| {
+                        if (off_val != std.math.maxInt(u64)) n_outliers += 1;
+                    }
+                }
+                std.log.info(
+                    "moe_pager init: layers={d} n_exp={d} max_pb={d} min_pb={d} vram_slots={d} n_outliers={d} outlier_bytes={d} dual_stage_cap={d} need_disk={} use_ssd={} ram_mb={d}",
+                    .{ n_layers, n_exp, max_pb, plan.min_pb, total_vram_slots, n_outliers, plan.outlier_total_bytes, dual_stage_cap, need_disk, plan.use_ssd_store, cfg.ram_budget_mb },
+                );
             }
 
             return .{
@@ -703,6 +928,8 @@ pub fn ExpertPager(comptime Format: type) type {
                 .shared_vram_buf = shared_vram_buf,
                 .shared_emu_slab = shared_emu_slab,
                 .shared_slot_stride = if (use_shared) max_pb else 0,
+                .outlier_vram_buf = outlier_vram_buf,
+                .outlier_emu_slab = outlier_emu_slab,
                 .stage_slab_buf = stage_slab_buf,
                 .rebalance_interval = cfg.rebalance_interval,
                 .lookahead_stage_disk = cfg.lookahead_stage_disk,
@@ -733,6 +960,13 @@ pub fn ExpertPager(comptime Format: type) type {
             lp.pool.bindVramPage(eid, vslot);
         }
 
+        fn expertMetaSlabBytes(meta: anytype, fallback_pb: usize) usize {
+            if (@hasDecl(@TypeOf(meta.*), "slabBytes")) {
+                return meta.slabBytes(fallback_pb);
+            }
+            return fallback_pb;
+        }
+
         pub fn stageLayerFromBlobSet(
             self: *Self,
             l: usize,
@@ -745,7 +979,17 @@ pub fn ExpertPager(comptime Format: type) type {
             const parsed = try Format.parseLayerMetas(self.allocator, blobs, blob_layer_idx, self.num_experts);
             var metas_owned = true;
             errdefer if (metas_owned) self.allocator.free(parsed.metas);
-            if (parsed.page_bytes > lp.pool.cfg.page_bytes) return error.SlabTooSmall;
+            var max_norm_slab: usize = 256;
+            var max_out_slab: usize = 0;
+            for (0..self.num_experts) |eid| {
+                const sb = expertMetaSlabBytes(&parsed.metas[eid], lp.pool.cfg.page_bytes);
+                if (lp.outlier_vas[eid] != 0) {
+                    max_out_slab = @max(max_out_slab, sb);
+                } else {
+                    max_norm_slab = @max(max_norm_slab, sb);
+                }
+            }
+            if (max_norm_slab > lp.pool.cfg.page_bytes) return error.SlabTooSmall;
 
             const disk_start_off = self.disk_next_off;
             errdefer {
@@ -764,13 +1008,60 @@ pub fn ExpertPager(comptime Format: type) type {
                 }
             }
 
+            const copy_lens = try self.allocator.alloc(usize, self.num_experts);
+            defer self.allocator.free(copy_lens);
+            @memset(copy_lens, 0);
+
+            const outlier_tmp: []u8 = if (max_out_slab > 0) try self.allocator.alloc(u8, max_out_slab) else &.{};
+            defer if (outlier_tmp.len > 0) self.allocator.free(outlier_tmp);
+            const outlier_base_va: u64 = if (self.outlier_vram_buf) |ob|
+                ob.va
+            else if (self.outlier_emu_slab) |oe|
+                @intFromPtr(oe.ptr)
+            else
+                0;
+
+            const stageOutlier = struct {
+                fn run(
+                    pager: *Self,
+                    lp_arg: *LayerPool,
+                    blobs_arg: Format.BlobSet,
+                    blob_l: usize,
+                    eid: usize,
+                    meta: *const Format.ExpertMeta,
+                    tmp: []u8,
+                    out_base_va: u64,
+                ) !void {
+                    const sb = expertMetaSlabBytes(meta, lp_arg.pool.cfg.page_bytes);
+                    const sl_out = tmp[0..sb];
+                    @memset(sl_out, 0);
+                    try Format.stageExpertSlab(meta, sl_out, blobs_arg, blob_l, eid);
+                    const ova = lp_arg.outlier_vas[eid];
+                    const off: usize = @intCast(ova - out_base_va);
+                    if (pager.device) |dev| {
+                        try dev.copyH2D(pager.outlier_vram_buf.?, off, sl_out);
+                    } else if (pager.outlier_emu_slab) |oe| {
+                        @memcpy(oe[off .. off + sb], sl_out);
+                    } else {
+                        return error.Unsupported;
+                    }
+                    lp_arg.pool.entries[eid] = .{};
+                }
+            }.run;
+
             const pb = lp.pool.cfg.page_bytes;
             if (self.ssd_store) |ss| {
                 const sl = self.stage_slab_buf[0..pb];
                 for (0..self.num_experts) |eid| {
+                    if (lp.outlier_vas[eid] != 0) {
+                        try stageOutlier(self, lp, blobs, blob_layer_idx, eid, &parsed.metas[eid], outlier_tmp, outlier_base_va);
+                        continue;
+                    }
+                    const sb = expertMetaSlabBytes(&parsed.metas[eid], pb);
+                    copy_lens[eid] = sb;
                     @memset(sl, 0);
                     try Format.stageExpertSlab(&parsed.metas[eid], sl, blobs, blob_layer_idx, eid);
-                    const off = try ss.writeExpert(l, eid, sl[0..parsed.page_bytes]);
+                    const off = try ss.writeExpert(l, eid, sl[0..sb]);
                     lp.pool.bindDiskPage(@intCast(eid), off);
                     if (self.non_inclusive and lp.pool.vram_free_len > 0) {
                         try self.stageExpertIntoVramSlot(lp, @intCast(eid), sl);
@@ -784,27 +1075,36 @@ pub fn ExpertPager(comptime Format: type) type {
             } else if (self.disk_fd) |dfd| {
                 const batch_cap = self.stage_slab_buf.len / pb;
                 std.debug.assert(batch_cap >= 1);
-                var e: usize = 0;
-                while (e < self.num_experts) {
-                    const take = @min(batch_cap, self.num_experts - e);
-                    const chunk = self.stage_slab_buf[0 .. take * pb];
-                    @memset(chunk, 0);
-                    for (0..take) |bi| {
-                        const eid = e + bi;
-                        const sl = chunk[bi * pb ..][0..pb];
-                        try Format.stageExpertSlab(&parsed.metas[eid], sl, blobs, blob_layer_idx, eid);
-                        lp.pool.bindDiskPage(@intCast(eid), self.disk_next_off + @as(u64, bi) * pb);
-                        if (self.non_inclusive and lp.pool.vram_free_len > 0) {
-                            try self.stageExpertIntoVramSlot(lp, @intCast(eid), sl);
-                        } else if (lp.pool.ram_free_len > 0) {
-                            const rs = try lp.pool.allocRamSlot();
-                            @memcpy(lp.pool.ramSlotSlice(rs).?, sl);
-                            lp.pool.bindRamPage(@intCast(eid), rs, false);
-                        }
+                var bi: usize = 0;
+                for (0..self.num_experts) |eid| {
+                    if (lp.outlier_vas[eid] != 0) {
+                        try stageOutlier(self, lp, blobs, blob_layer_idx, eid, &parsed.metas[eid], outlier_tmp, outlier_base_va);
+                        continue;
                     }
+                    copy_lens[eid] = expertMetaSlabBytes(&parsed.metas[eid], pb);
+                    const sl = self.stage_slab_buf[bi * pb ..][0..pb];
+                    @memset(sl, 0);
+                    try Format.stageExpertSlab(&parsed.metas[eid], sl, blobs, blob_layer_idx, eid);
+                    lp.pool.bindDiskPage(@intCast(eid), self.disk_next_off + @as(u64, bi) * pb);
+                    if (self.non_inclusive and lp.pool.vram_free_len > 0) {
+                        try self.stageExpertIntoVramSlot(lp, @intCast(eid), sl);
+                    } else if (lp.pool.ram_free_len > 0) {
+                        const rs = try lp.pool.allocRamSlot();
+                        @memcpy(lp.pool.ramSlotSlice(rs).?, sl);
+                        lp.pool.bindRamPage(@intCast(eid), rs, false);
+                    }
+                    bi += 1;
+                    if (bi == batch_cap) {
+                        const chunk = self.stage_slab_buf[0 .. bi * pb];
+                        try vpage.pwriteExactFd(dfd, chunk, self.disk_next_off);
+                        self.disk_next_off += @as(u64, bi) * pb;
+                        bi = 0;
+                    }
+                }
+                if (bi > 0) {
+                    const chunk = self.stage_slab_buf[0 .. bi * pb];
                     try vpage.pwriteExactFd(dfd, chunk, self.disk_next_off);
-                    self.disk_next_off += @as(u64, take) * pb;
-                    e += take;
+                    self.disk_next_off += @as(u64, bi) * pb;
                 }
             } else if (self.non_inclusive) {
                 const tmp_vram_stage: ?[]u8 = if (lp.pool.vram_free_len > 0)
@@ -813,6 +1113,11 @@ pub fn ExpertPager(comptime Format: type) type {
                     null;
                 defer if (tmp_vram_stage) |ts| self.allocator.free(ts);
                 for (0..self.num_experts) |e| {
+                    if (lp.outlier_vas[e] != 0) {
+                        try stageOutlier(self, lp, blobs, blob_layer_idx, e, &parsed.metas[e], outlier_tmp, outlier_base_va);
+                        continue;
+                    }
+                    copy_lens[e] = expertMetaSlabBytes(&parsed.metas[e], pb);
                     if (lp.pool.vram_free_len > 0) {
                         const dst = tmp_vram_stage.?;
                         @memset(dst, 0);
@@ -828,6 +1133,11 @@ pub fn ExpertPager(comptime Format: type) type {
                 }
             } else {
                 for (0..self.num_experts) |e| {
+                    if (lp.outlier_vas[e] != 0) {
+                        try stageOutlier(self, lp, blobs, blob_layer_idx, e, &parsed.metas[e], outlier_tmp, outlier_base_va);
+                        continue;
+                    }
+                    copy_lens[e] = expertMetaSlabBytes(&parsed.metas[e], pb);
                     const rs = try lp.pool.allocRamSlot();
                     errdefer lp.pool.freeRamSlot(rs);
                     const dst = lp.pool.ramSlotSlice(rs).?;
@@ -836,8 +1146,9 @@ pub fn ExpertPager(comptime Format: type) type {
                     lp.pool.bindRamPage(@intCast(e), rs, false);
                 }
             }
+            try lp.pool.setPageCopyBytes(copy_lens);
             lp.metas = parsed.metas;
-            lp.page_bytes = parsed.page_bytes;
+            lp.page_bytes = max_norm_slab;
             metas_owned = false;
         }
 
@@ -873,6 +1184,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 lp.pinned_eids.deinit(self.allocator);
                 lp.prefetched_eids.deinit(self.allocator);
                 self.allocator.free(lp.cached_slot_va);
+                self.allocator.free(lp.outlier_vas);
                 if (lp.metas.len > 0) self.allocator.free(lp.metas);
                 lp.pool.deinit();
             }
@@ -892,6 +1204,10 @@ pub fn ExpertPager(comptime Format: type) type {
             self.dual_stage_blit_descs.deinit(self.allocator);
             self.dual_stage_perm_eids.deinit(self.allocator);
             self.dual_stage_sigs_to_free.deinit(self.allocator);
+            if (self.outlier_vram_buf) |ob| {
+                if (self.device) |dev| dev.freeMem(ob);
+            }
+            if (self.outlier_emu_slab) |oe| self.allocator.free(oe);
             if (self.shared_vram_buf) |vb| {
                 if (self.device) |dev| dev.freeMem(vb);
             }
@@ -952,11 +1268,13 @@ pub fn ExpertPager(comptime Format: type) type {
         }
 
         pub fn isExpertResidentInVram(self: *const Self, layer_idx: usize, eid: u32) bool {
-            return self.layers[layer_idx].pool.isResidentInVram(eid);
+            const lp = &self.layers[layer_idx];
+            return lp.outlier_vas[eid] != 0 or lp.pool.isResidentInVram(eid);
         }
 
         pub fn hasExpertHostRamSlab(self: *const Self, layer_idx: usize, eid: u32) bool {
-            return self.layers[layer_idx].pool.hasHostRamSlab(eid);
+            const lp = &self.layers[layer_idx];
+            return lp.outlier_vas[eid] == 0 and lp.pool.hasHostRamSlab(eid);
         }
 
         pub fn getExpertRamSlabSlice(self: *Self, layer_idx: usize, eid: u32) ?[]u8 {
@@ -991,8 +1309,20 @@ pub fn ExpertPager(comptime Format: type) type {
             errdefer self.unpinLayer(layer_idx);
 
             const cap_v = lp.pool.activeVramSlots();
+            var last_write: ?LastDescWrite = null;
+            var has_desc_writes = false;
             for (expert_ids) |eid| {
                 if (eid >= self.num_experts) return error.InvalidExpertId;
+                const ova = lp.outlier_vas[eid];
+                if (ova != 0) {
+                    if (lp.cached_slot_va[eid] != ova) {
+                        try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid], eid, ova, &last_write);
+                        lp.cached_slot_va[eid] = ova;
+                        has_desc_writes = true;
+                    }
+                    lp.pool.stats.hits_vram += 1;
+                    continue;
+                }
                 if (containsU32(lp.pinned_eids.items, eid)) continue;
                 if (lp.pinned_eids.items.len >= cap_v) return error.TooManyActiveExperts;
                 lp.pool.pin(eid);
@@ -1004,7 +1334,12 @@ pub fn ExpertPager(comptime Format: type) type {
             lp.prefetched_eids.clearRetainingCapacity();
 
             const n_pin = lp.pinned_eids.items.len;
-            if (n_pin == 0) return .{ .layer_idx = layer_idx, .n_pin = 0 };
+            if (n_pin == 0) return .{
+                .layer_idx = layer_idx,
+                .n_pin = 0,
+                .has_desc_writes = has_desc_writes,
+                .last_write = last_write,
+            };
 
             var stack_vas: [128]u64 = undefined;
             const heap_vas: ?[]u64 = if (n_pin > stack_vas.len) try self.allocator.alloc(u64, n_pin) else null;
@@ -1021,14 +1356,19 @@ pub fn ExpertPager(comptime Format: type) type {
                 lp.hit_ema_q8 = (lp.hit_ema_q8 * 15 + @as(u32, @intCast(@min(d_hit, 255))) * 256) >> 4;
             }
 
-            var last_write: ?LastDescWrite = null;
             for (lp.pinned_eids.items, 0..) |eid, i| {
                 const slot_va = slot_vas[i];
                 if (lp.cached_slot_va[eid] == slot_va) continue;
                 try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid], eid, slot_va, &last_write);
                 lp.cached_slot_va[eid] = slot_va;
+                has_desc_writes = true;
             }
-            return .{ .layer_idx = layer_idx, .n_pin = n_pin, .last_write = last_write };
+            return .{
+                .layer_idx = layer_idx,
+                .n_pin = n_pin,
+                .has_desc_writes = has_desc_writes,
+                .last_write = last_write,
+            };
         }
 
         pub fn finishPrepareLayerExperts(
@@ -1036,10 +1376,12 @@ pub fn ExpertPager(comptime Format: type) type {
             handle: PrepareHandle,
             q_compute: ?hal.QueueHandle,
         ) !void {
-            if (handle.n_pin == 0) return;
+            if (!handle.has_desc_writes and handle.n_pin == 0) return;
             try flushDescBar(self.device, handle.last_write);
-            const lp = &self.layers[handle.layer_idx];
-            try lp.pool.collectWaitSignals(lp.pinned_eids.items, q_compute);
+            if (handle.n_pin > 0) {
+                const lp = &self.layers[handle.layer_idx];
+                try lp.pool.collectWaitSignals(lp.pinned_eids.items, q_compute);
+            }
         }
 
         pub fn prepareLayerExpertsEx(
@@ -1075,6 +1417,7 @@ pub fn ExpertPager(comptime Format: type) type {
 
             for (next_wave_ids) |eid| {
                 if (eid >= self.num_experts) continue;
+                if (lp.outlier_vas[eid] != 0) continue;
                 if (containsU32(lp.pinned_eids.items, eid)) continue;
                 if (containsU32(lp.prefetched_eids.items, eid)) continue;
                 const e = lp.pool.entries[eid];
@@ -1115,6 +1458,7 @@ pub fn ExpertPager(comptime Format: type) type {
             const cap_v = lp.pool.activeVramSlots();
             for (pred_ids) |eid| {
                 if (eid >= self.num_experts) continue;
+                if (lp.outlier_vas[eid] != 0) continue;
                 const e = lp.pool.entries[eid];
                 if (e.tier == .vram or e.transfer == .h2d or e.disk_loading or (!self.lookahead_stage_disk and e.ram_slot == vpage.NONE)) continue;
                 if (containsU32(lp.prefetched_eids.items, eid)) continue;
@@ -1236,6 +1580,15 @@ pub fn ExpertPager(comptime Format: type) type {
             var cold_idx: usize = 0;
             for (0..self.num_experts) |eid_u| {
                 const eid: u32 = @intCast(eid_u);
+                const outlier_va = lp.outlier_vas[eid_u];
+                if (outlier_va != 0) {
+                    if (lp.cached_slot_va[eid_u] != outlier_va) {
+                        try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, outlier_va, &last_write);
+                        lp.cached_slot_va[eid_u] = outlier_va;
+                    }
+                    self.dual_stage_resident += 1;
+                    continue;
+                }
                 const e = &lp.pool.entries[eid_u];
                 if (e.tier == .vram and e.transfer == .idle) {
                     const slot_va = lp.pool.vramSlotVa(e.vram_slot);
@@ -1247,6 +1600,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     continue;
                 }
                 if (e.ram_slot == vpage.NONE or e.transfer != .idle) return error.InvalidArgs;
+                const copy_nb = expertMetaSlabBytes(&lp.metas[eid_u], pb);
                 if (lp.pool.vram_free_len > 0) {
                     const vslot = try lp.pool.allocFreeVramSlot();
                     const slot_va = lp.pool.vramSlotVa(vslot);
@@ -1255,7 +1609,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     try self.dual_stage_blit_descs.append(self.allocator, .{
                         .dst_va = slot_va,
                         .src_va = lp.pool.ramSlotVa(e.ram_slot),
-                        .nbytes = pb,
+                        .nbytes = @intCast(copy_nb),
                         .flags = 0,
                     });
                     try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, slot_va, &last_write);
@@ -1267,7 +1621,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     try self.dual_stage_blit_descs.append(self.allocator, .{
                         .dst_va = stage_va,
                         .src_va = lp.pool.ramSlotVa(e.ram_slot),
-                        .nbytes = pb,
+                        .nbytes = @intCast(copy_nb),
                         .flags = 0,
                     });
                     try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, stage_va, &last_write);
@@ -1275,7 +1629,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     lp.cached_slot_va[eid_u] = 0;
                 }
                 self.dual_stage_staged += 1;
-                self.dual_stage_bytes_h2d += pb;
+                self.dual_stage_bytes_h2d += copy_nb;
             }
 
             if (self.dual_stage_blit_descs.items.len > 0) {
@@ -1476,6 +1830,7 @@ pub const SliceRelMeta = struct {
     fitq_code: u32 = 0,
     fitq_unit_bits: u32 = 0,
     fitq_fixed_sign_in_va: u64 = 0,
+    fitq_fixed_out_signs_va: u64 = 0,
     fitq_sign_in_rel: u64 = 0,
     fitq_sign_in_copy_len: usize = 0,
     fitq_out_signs_rel: u64 = 0,
@@ -1692,6 +2047,7 @@ pub const SliceRelMeta = struct {
             .fitq_code = layout.code,
             .fitq_unit_bits = layout.unit_bits,
             .fitq_fixed_sign_in_va = layout.fixed_sign_in_va,
+            .fitq_fixed_out_signs_va = layout.fixed_out_signs_va,
             .fitq_sign_in_rel = si_rel,
             .fitq_sign_in_copy_len = layout.sign_in_len,
             .fitq_out_signs_rel = os_rel,
@@ -1824,7 +2180,9 @@ pub const SliceRelMeta = struct {
             slot_va + self.fitq_sign_in_rel
         else
             0;
-        const out_signs_va: u64 = if (self.fitq_out_signs_copy_len > 0)
+        const out_signs_va: u64 = if (self.fitq_fixed_out_signs_va != 0)
+            self.fitq_fixed_out_signs_va
+        else if (self.fitq_out_signs_copy_len > 0)
             slot_va + self.fitq_out_signs_rel
         else
             0;
@@ -1894,6 +2252,11 @@ pub const SliceRelMeta = struct {
 pub const ExpertRelMeta = struct {
     w13: SliceRelMeta,
     w2: SliceRelMeta,
+    slab_bytes: usize = 0,
+
+    pub inline fn slabBytes(self: *const ExpertRelMeta, fallback_pb: usize) usize {
+        return if (self.slab_bytes > 0) self.slab_bytes else fallback_pb;
+    }
 
     pub fn makeDescW13(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2Hi2V5Desc {
         return self.w13.toDesc(slot_va);
@@ -2023,8 +2386,10 @@ const Qwen4Format = struct {
                     const m13 = try SliceRelMeta.parseFitq(src.experts[e].w13, 0);
                     const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
                     const m2 = try SliceRelMeta.parseFitq(src.experts[e].w2, w2_base);
-                    metas_l[e] = .{ .w13 = m13, .w2 = m2 };
-                    max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+                    const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
+                    const slab_b = std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
+                    metas_l[e] = .{ .w13 = m13, .w2 = m2, .slab_bytes = slab_b };
+                    max_slab_l = @max(max_slab_l, raw_end);
                 }
                 return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
             },
@@ -2043,8 +2408,10 @@ const Qwen4Format = struct {
                         const m13 = try SliceRelMeta.parseGgml(b13, e, 0);
                         const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
                         const m2 = try SliceRelMeta.parseGgml(b2, e, w2_base);
-                        metas_l[e] = .{ .w13 = m13, .w2 = m2 };
-                        max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+                        const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
+                        const slab_b = std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
+                        metas_l[e] = .{ .w13 = m13, .w2 = m2, .slab_bytes = slab_b };
+                        max_slab_l = @max(max_slab_l, raw_end);
                     }
                     return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
                 }
@@ -2060,8 +2427,10 @@ const Qwen4Format = struct {
                         const m13 = try SliceRelMeta.parseV6(b13, h13, e, 0);
                         const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
                         const m2 = try SliceRelMeta.parseV6(b2, h2, e, w2_base);
-                        metas_l[e] = .{ .w13 = m13, .w2 = m2 };
-                        max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+                        const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
+                        const slab_b = std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
+                        metas_l[e] = .{ .w13 = m13, .w2 = m2, .slab_bytes = slab_b };
+                        max_slab_l = @max(max_slab_l, raw_end);
                     }
                     return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
                 }
@@ -2091,8 +2460,10 @@ const Qwen4Format = struct {
                     const m13 = try SliceRelMeta.parse(b13, recs13[e], 0);
                     const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
                     const m2 = try SliceRelMeta.parse(b2, recs2[e], w2_base);
-                    metas_l[e] = .{ .w13 = m13, .w2 = m2 };
-                    max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+                    const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
+                    const slab_b = std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
+                    metas_l[e] = .{ .w13 = m13, .w2 = m2, .slab_bytes = slab_b };
+                    max_slab_l = @max(max_slab_l, raw_end);
                 }
                 return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
             },
@@ -2203,10 +2574,11 @@ const FitqSpecCopyCtx = struct {
             .flags = sp.flags,
             .unit_bits = sp.unit_bits,
             .fixed_sign_in_va = sp.fixed_sign_in_va,
+            .fixed_out_signs_va = sp.fixed_out_signs_va,
             .qdata_len = sp.qdata.len,
             .eff_scale_len = std.mem.sliceAsBytes(sp.eff_scale).len,
             .sign_in_len = if (sp.fixed_sign_in_va == 0) std.mem.sliceAsBytes(sp.sign_in).len else 0,
-            .out_signs_len = std.mem.sliceAsBytes(sp.out_signs).len,
+            .out_signs_len = if (sp.fixed_out_signs_va == 0) std.mem.sliceAsBytes(sp.out_signs).len else 0,
         };
     }
 
@@ -5529,4 +5901,159 @@ test "MoeExpertPager dual-bank prefill cold stage works in non_inclusive mode wi
     try std.testing.expectEqual(@as(u64, 0), st_ni.bytes_h2d);
     try std.testing.expect(st_ni.dual_stage_staged > 0);
     try std.testing.expectEqual(st_ni.dual_stage_staged * parsed.page_bytes, st_ni.dual_stage_bytes_h2d);
+}
+
+test "MoeExpertPager copies exact slab_bytes per expert and isolates outlier experts with fixed_out_signs_va" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 4;
+    const n_exp: usize = 16;
+
+    const normal_qd_len: usize = 16 * 1024;
+    const med_qd_len: usize = 20 * 1024;
+    const outlier_qd_len: usize = 160 * 1024;
+    const r_total: u32 = 16;
+    const k_cols: u32 = 128;
+
+    const qd_norm = try allocator.alloc(u8, normal_qd_len);
+    defer allocator.free(qd_norm);
+    @memset(qd_norm, 0x11);
+    const qd_med = try allocator.alloc(u8, med_qd_len);
+    defer allocator.free(qd_med);
+    @memset(qd_med, 0x22);
+    const qd_out = try allocator.alloc(u8, outlier_qd_len);
+    defer allocator.free(qd_out);
+    @memset(qd_out, 0x77);
+    const eff_sc: [r_total]f32 = @splat(1.0);
+    const fixed_out_base: u64 = 0xDEADBEEF_00001000;
+
+    var specs: [n_layers][n_exp]FitqExpertSpec = undefined;
+    const sl_bytes = try allocator.alloc([]usize, n_layers);
+    defer {
+        for (sl_bytes) |row| allocator.free(row);
+        allocator.free(sl_bytes);
+    }
+    for (0..n_layers) |l| {
+        sl_bytes[l] = try allocator.alloc(usize, n_exp);
+        for (0..n_exp) |e| {
+            const qd: []const u8 = if (e == 0) qd_out else if (e < 8) qd_norm else qd_med;
+            specs[l][e] = .{
+                .w13 = .{
+                    .r_total = r_total,
+                    .k_cols = k_cols,
+                    .code = 4,
+                    .rot_in = 128,
+                    .rot_out = 1,
+                    .flags = 0,
+                    .unit_bits = 4,
+                    .fixed_sign_in_va = 0xAAA0,
+                    .qdata = qd,
+                    .eff_scale = &eff_sc,
+                },
+                .w2 = .{
+                    .r_total = r_total,
+                    .k_cols = k_cols,
+                    .code = 4,
+                    .rot_in = 128,
+                    .rot_out = 128,
+                    .flags = 0,
+                    .unit_bits = 4,
+                    .fixed_out_signs_va = fixed_out_base + @as(u64, l * n_exp + e) * 64,
+                    .qdata = qd,
+                    .eff_scale = &eff_sc,
+                },
+            };
+            const l13 = FitqSpecCopyCtx.sliceToLayout(specs[l][e].w13);
+            const l2 = FitqSpecCopyCtx.sliceToLayout(specs[l][e].w2);
+            const m13 = try SliceRelMeta.parseFitq(l13, 0);
+            const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
+            const m2 = try SliceRelMeta.parseFitq(l2, w2_base);
+            sl_bytes[l][e] = std.mem.alignForward(usize, @max(@as(usize, 256), @as(usize, @intCast(w2_base)) + m2.total_bytes), 256);
+        }
+    }
+
+    var spec_slices: [n_layers][]const FitqExpertSpec = undefined;
+    for (0..n_layers) |l| spec_slices[l] = &specs[l];
+
+    // Budget sized so outlier-excluded normal pool fits dual-stage (>= 4*2=8 per layer + 2*16 cold),
+    // while unsplit raw_max_pb (~320 KiB) would only fit ~32 total slots (< 2*16 + 4*4 -> no dual-stage).
+    const cfg = MoeOffloadConfig{
+        .vram_budget_mb = 3,
+        .min_slots_per_layer = 2,
+        .shared_vram_slab = true,
+        .non_inclusive = false,
+        .expert_bytes_per_layer = sl_bytes,
+    };
+
+    var mock = TestMockEpHal{ .allocator = allocator, .sdma_ok = true };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &TestMockEpHal.vtable };
+    const qc = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+    var pager = try MoeExpertPager.initFromFitqSpecs(allocator, dev, qc, &spec_slices, cfg);
+    defer pager.deinit();
+
+    // Outlier expert 0 must be permanently resident in outlier_vram_buf and excluded from pool.
+    try std.testing.expect(pager.core.outlier_vram_buf != null);
+    for (0..n_layers) |l| {
+        try std.testing.expect(pager.isExpertResidentInVram(l, 0));
+        try std.testing.expect(!pager.hasExpertHostRamSlab(l, 0));
+        try std.testing.expectEqual(@as(usize, n_exp - 1), pager.core.layers[l].pool.cfg.num_ram_slots);
+    }
+    try std.testing.expect(pager.canUsePrefillDualStage());
+
+    const d13_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2FitqDesc), .host_pinned);
+    const d2_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2FitqDesc), .host_pinned);
+    for (0..n_layers) |l| {
+        pager.attachLayerDescTables(l, d13_buf, 0, d2_buf, 0);
+    }
+    const dev_w2_descs: [*]const abi.Hix2FitqDesc = @ptrCast(@alignCast(d2_buf.host_ptr.?));
+
+    // Prepare outlier-only and mixed active sets.
+    const h0 = try pager.core.beginPrepareLayerExpertsEx(0, &.{0}, false);
+    try std.testing.expect(h0.has_desc_writes);
+    try std.testing.expectEqual(@as(usize, 0), h0.n_pin);
+    try pager.core.finishPrepareLayerExperts(h0, qc);
+    try std.testing.expectEqual(fixed_out_base, dev_w2_descs[0].out_signs_va);
+
+    try pager.prepareLayerExperts(0, &.{ 0, 1, 8 }, qc);
+    try std.testing.expectEqual(fixed_out_base, dev_w2_descs[0].out_signs_va);
+    try std.testing.expectEqual(fixed_out_base + 1 * 64, dev_w2_descs[1].out_signs_va);
+    try std.testing.expectEqual(fixed_out_base + 8 * 64, dev_w2_descs[8].out_signs_va);
+    pager.unpinLayer(0);
+
+    // Cold stage should copy exact slab_bytes per non-resident normal expert (< page_bytes for e < 8).
+    try pager.drainAllPoolsAndUnpin();
+    try pager.beginPrefillColdStage(0);
+    try pager.waitPrefillColdStage(0, qc);
+    try pager.releasePrefillColdStage(0, qc);
+    try pager.drainPrefillColdStage(qc);
+    const st = pager.snapshotStats();
+    try std.testing.expect(st.dual_stage_staged > 0);
+    try std.testing.expect(st.dual_stage_bytes_h2d < st.dual_stage_staged * pager.core.layers[0].pool.cfg.page_bytes);
+}
+
+test "planStagedLayout trims heterogeneous normal pool to enable shared slab and dual_stage" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 40;
+    const n_exp: usize = 256;
+    const eff_pb = try allocator.alloc(usize, n_layers);
+    defer allocator.free(eff_pb);
+    for (0..n_layers) |l| {
+        eff_pb[l] = if (l == 0) 698_624 else 796_928;
+    }
+    // 3680 MiB budget leaves avg_pb slots (4914) * max_pb (796928) > budget_limit (3,858,759,680 B),
+    // but trimming ~70 slots to budget_limit / max_pb (4842) keeps well above 2*256 + 40*20 = 1312.
+    const cfg = MoeOffloadConfig{
+        .vram_budget_mb = 3680,
+        .min_slots_per_layer = 16,
+        .shared_vram_slab = true,
+        .non_inclusive = false,
+    };
+    const plan = try ExpertPager(Qwen4Format).planStagedLayout(allocator, n_layers, n_exp, eff_pb, cfg);
+    defer plan.deinit(allocator);
+    try std.testing.expect(plan.use_shared);
+    try std.testing.expect(plan.total_vram_slots * plan.max_pb <= cfg.vram_budget_mb * 1024 * 1024);
+    var sum_slots: usize = 0;
+    for (plan.vram_slots_per_layer) |s| sum_slots += s;
+    try std.testing.expectEqual(plan.total_vram_slots, sum_slots);
 }

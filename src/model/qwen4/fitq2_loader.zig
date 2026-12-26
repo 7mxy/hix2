@@ -1439,3 +1439,29 @@ test "fitq_common TP=2 input_major k_shard & split_half_row_shard numerical pari
         try std.testing.expect(cos > 0.9999);
     }
 }
+
+test "fitq_common.estimateArenaBytes gates MTP allocation and removes redundant bloat" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const tmp_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_dir);
+    try writeCanonicalManifestAndShard(allocator, io, tmp_dir, .{ .with_ple_and_mtp = true });
+
+    var c = try fitq2.open(allocator, io, tmp_dir, .{ .check_config = true, .verify_payload = false });
+    defer c.close();
+    const mc = (try model_config.loadFromDir(allocator, io, tmp_dir)).?;
+    const src = Fitq2Source{ .head = &c.head, .c_opt = &c, .dir_path = tmp_dir };
+    const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, 1, 0, .{ .allow_hc_shard = true, .allow_moe_ep = false });
+
+    const without_mtp = try fitq_common.estimateArenaBytes(Fitq2Source, &src, &mc, sh, 1, true, false, v2_codec_opts);
+    const with_mtp = try fitq_common.estimateArenaBytes(Fitq2Source, &src, &mc, sh, 1, true, true, v2_codec_opts);
+    const expected_mtp = types.Qwen4MtpWeights.computeWeightVramBytes(&mc, 1) + 128 * 1024;
+    try std.testing.expectEqual(without_mtp + expected_mtp, with_mtp);
+
+    const sh2 = try types.Qwen4ShardingPlan.initWithOptions(&mc, 2, 0, .{ .allow_hc_shard = false, .allow_moe_ep = true });
+    const full_tp1 = try fitq_common.estimateArenaBytes(Fitq2Source, &src, &mc, sh, 1, false, false, v2_codec_opts);
+    const full_tp2 = try fitq_common.estimateArenaBytes(Fitq2Source, &src, &mc, sh2, 2, false, false, v2_codec_opts);
+    try std.testing.expect(full_tp2 <= full_tp1);
+}

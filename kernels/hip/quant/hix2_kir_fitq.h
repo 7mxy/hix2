@@ -534,10 +534,16 @@ __device__ __forceinline__ void fitq_load_swiglu_chunk(
     uint32_t c0,
     uint32_t chunk,
     float* lds_buf,
-    uint32_t tid) {
+    uint32_t tid,
+    G_CPTR(uint32_t) up_osig_ovr = nullptr,
+    uint32_t up_rot_out_ovr = 0u,
+    bool up_separate = false) {
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t n_tiles = (chunk + 127u) >> 7;
+    const uint32_t eff_up_rot_out = up_separate ? up_rot_out_ovr : w13_rot_out;
+    G_CPTR(uint32_t) eff_up_osig = up_separate ? up_osig_ovr : w13_osig;
+    const uint32_t up_bit_off = up_separate ? 0u : k_cols;
     for (uint32_t tile = wave; tile < n_tiles; tile += 8u) {
         const uint32_t loc = tile * 128u + lane * 4u;
         const uint32_t col = c0 + loc;
@@ -553,14 +559,22 @@ __device__ __forceinline__ void fitq_load_swiglu_chunk(
         }
         if (w13_rot_out > 1u) {
             fitq_fwht_block_wave32_regs(g, lane, w13_rot_out);
-            fitq_fwht_block_wave32_regs(u, lane, w13_rot_out);
             if (w13_osig != nullptr && loc < chunk && col < k_cols) {
                 const uint32_t gs = w13_osig[col >> 5];
-                const uint32_t us = w13_osig[(k_cols + col) >> 5];
                 #pragma unroll
                 for (uint32_t i = 0u; i < 4u; ++i) {
                     g[i] = fitq_apply_sign_word(g[i], gs, col + i);
-                    u[i] = fitq_apply_sign_word(u[i], us, k_cols + col + i);
+                }
+            }
+        }
+        if (eff_up_rot_out > 1u) {
+            fitq_fwht_block_wave32_regs(u, lane, eff_up_rot_out);
+            if (eff_up_osig != nullptr && loc < chunk && col < k_cols) {
+                const uint32_t ucol = up_bit_off + col;
+                const uint32_t us = eff_up_osig[ucol >> 5];
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    u[i] = fitq_apply_sign_word(u[i], us, ucol + i);
                 }
             }
         }
@@ -761,13 +775,10 @@ __device__ __forceinline__ void fitq_moe_unrot_reduce_impl(const Hix2FitqMoeUnro
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint64_t t_base = static_cast<uint64_t>(tok) * args.top_k;
     for (uint32_t k = 0u; k < args.top_k; ++k) {
-        const int32_t pid = sids[t_base + k];
-        const int32_t eid_raw = eids[t_base + k];
-        if (pid < 0 || eid_raw < 0) continue;
+        const int32_t pid = (sids != nullptr) ? sids[t_base + k] : static_cast<int32_t>(t_base + k);
+        const int32_t eid = fitq_resolve_local_eid(eids[t_base + k], args.expert_mod);
+        if (pid < 0 || eid < 0) continue;
         const float wt = wts[t_base + k];
-        const uint32_t eid = (args.expert_mod > 0u)
-            ? (static_cast<uint32_t>(eid_raw) % args.expert_mod)
-            : static_cast<uint32_t>(eid_raw);
         const Hix2FitqDesc desc = descs[eid];
         const uint64_t p_off = static_cast<uint64_t>(pid) * y_stride + col;
 
@@ -952,11 +963,12 @@ __device__ __forceinline__ void fitq_gemv_a8_impl(const Hix2FitqGemvA8Args& args
     G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.desc_va);
     uint32_t xrow = pid;
     if (args.router_ids_va != 0ull) {
-        const uint32_t raw_eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid];
-        if (raw_eid == HIX2_MOE_SKIP_EID) return;
-        const uint32_t eid = raw_eid % args.expert_mod;
-        desc = &desc[eid];
-        xrow = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+        const int32_t raw_eid = static_cast<int32_t>(
+            hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid]));
+        const int32_t eid = fitq_resolve_local_eid(raw_eid, args.expert_mod);
+        if (eid < 0) return;
+        desc = &desc[static_cast<uint32_t>(eid)];
+        xrow = hix2_readfirst_u32((args.x_src_div > 1u) ? (pid / args.x_src_div) : pid);
     }
     if (desc->code != CodeId) return;
     if (rt >= ((desc->r_total + 63u) >> 6)) return;

@@ -472,6 +472,7 @@ pub fn estimateServingVramFromPackTpWithSpec(
     if (want_mtp) {
         if (std.mem.endsWith(u8, pack_path, ".fitq") or isFitq2Pack(pack_path)) {
             const info = try readPackVramInfo(allocator, pack_path, tp_world);
+            est.weights_bytes += types.Qwen4MtpWeights.computeWeightVramBytes(&info.mc, tp_world) + 128 * 1024;
             const extra = try computeMtpVramExtra(&info.mc, max_seq, max_chunk, kv_mode, tp_world);
             est.per_slot_bytes += extra.per_slot_bytes;
             est.scratch_bytes += extra.scratch_bytes;

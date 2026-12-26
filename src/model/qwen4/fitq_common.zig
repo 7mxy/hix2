@@ -256,7 +256,12 @@ pub const ResolvedMatrixPlan = struct {
         return if (self.rot_out > 1) ((@as(usize, self.r_out) + 31) / 32) * 4 else 0;
     }
 
-    pub fn toPagerLayout(self: *const ResolvedMatrixPlan, fixed_sign_in_va: u64, omit_slab_sign_in: bool) expert_pager.FitqSliceLayout {
+    pub fn toPagerLayout(
+        self: *const ResolvedMatrixPlan,
+        fixed_sign_in_va: u64,
+        fixed_out_signs_va: u64,
+        omit_slab_sign_in: bool,
+    ) expert_pager.FitqSliceLayout {
         return .{
             .r_total = self.r_out,
             .k_cols = self.k_out,
@@ -266,10 +271,11 @@ pub const ResolvedMatrixPlan = struct {
             .flags = self.flags,
             .unit_bits = self.unit_bits,
             .fixed_sign_in_va = fixed_sign_in_va,
+            .fixed_out_signs_va = fixed_out_signs_va,
             .qdata_len = self.qdataLen(),
             .eff_scale_len = self.effScaleLen(),
             .sign_in_len = if (omit_slab_sign_in) 0 else self.signInLen(),
-            .out_signs_len = self.outSignsLen(),
+            .out_signs_len = if (fixed_out_signs_va != 0) 0 else self.outSignsLen(),
         };
     }
 
@@ -577,25 +583,43 @@ pub fn isRoutedExpertRecord(names: *const ModelNames, rec: RecordMeta) bool {
     return false;
 }
 
-pub fn measurePageBytesPerLayer(
+pub fn freeSlabBytesPerLayer(allocator: std.mem.Allocator, slabs: [][]usize) void {
+    for (slabs) |row| allocator.free(row);
+    allocator.free(slabs);
+}
+
+pub fn measureOffloadLayoutSizes(
     comptime SourceT: type,
     allocator: std.mem.Allocator,
     src: *const SourceT,
     mc: *const model_config.ModelConfig,
     sh: types.Qwen4ShardingPlan,
     opts: CodecOptions,
-) ![]usize {
+    collect_slabs: bool,
+) !struct { pb_per_layer: []usize, slabs_per_layer: ?[][]usize } {
     const nm = try src.names();
     const num_layers: usize = @intCast(mc.num_hidden_layers);
     const n_exp: usize = @intCast(mc.n_routed_experts);
     const pb_per_layer = try allocator.alloc(usize, num_layers);
     errdefer allocator.free(pb_per_layer);
+    const slabs_per_layer: ?[][]usize = if (collect_slabs) try allocator.alloc([]usize, num_layers) else null;
+    var alloc_rows: usize = 0;
+    errdefer if (slabs_per_layer) |sl| {
+        for (sl[0..alloc_rows]) |row| allocator.free(row);
+        allocator.free(sl);
+    };
     const layouts = try allocator.alloc(expert_pager.FitqExpertLayout, n_exp);
     defer allocator.free(layouts);
 
     var nbuf: [256]u8 = undefined;
     for (0..num_layers) |l| {
+        const slabs_row: ?[]usize = if (slabs_per_layer) |sl| blk: {
+            sl[l] = try allocator.alloc(usize, n_exp);
+            alloc_rows = l + 1;
+            break :blk sl[l];
+        } else null;
         const shards = fitqMoeShardsForLayer(mc, sh, l);
+        var max_slab: usize = 256;
         for (0..n_exp) |e| {
             const name13 = try std.fmt.bufPrint(&nbuf, "{s}{d}.{s}.{d}.gate_up", .{ nm.layers, l, nm.experts, e });
             const meta13 = try src.lookupMeta(name13);
@@ -605,18 +629,180 @@ pub fn measurePageBytesPerLayer(
             const meta2 = try src.lookupMeta(name2);
             const plan2 = try ResolvedMatrixPlan.resolve(meta2, shards.w2, opts);
 
-            layouts[e] = .{
-                .w13 = plan13.toPagerLayout(0, true),
-                .w2 = plan2.toPagerLayout(0, false),
+            const os_va_hint: u64 = if (plan2.rot_out > 1) 1 else 0;
+            const ex_layout = expert_pager.FitqExpertLayout{
+                .w13 = plan13.toPagerLayout(0, 0, true),
+                .w2 = plan2.toPagerLayout(0, os_va_hint, false),
             };
+            layouts[e] = ex_layout;
+            const sb = try expert_pager.computeFitqExpertSlabBytes(ex_layout);
+            if (slabs_row) |sr| sr[e] = sb;
+            max_slab = @max(max_slab, sb);
         }
-        pb_per_layer[l] = try expert_pager.computeFitqLayerPageBytes(layouts);
+        pb_per_layer[l] = max_slab;
     }
-    return pb_per_layer;
+    return .{ .pb_per_layer = pb_per_layer, .slabs_per_layer = slabs_per_layer };
+}
+
+pub fn measurePageBytesPerLayer(
+    comptime SourceT: type,
+    allocator: std.mem.Allocator,
+    src: *const SourceT,
+    mc: *const model_config.ModelConfig,
+    sh: types.Qwen4ShardingPlan,
+    opts: CodecOptions,
+) ![]usize {
+    const res = try measureOffloadLayoutSizes(SourceT, allocator, src, mc, sh, opts, false);
+    return res.pb_per_layer;
 }
 
 pub fn hasMtpRecords(comptime SourceT: type, src: *const SourceT) bool {
     return src.hasRecord("mtp.fc_embedding.weight") or src.hasRecord("mtp.fc_embedding");
+}
+
+fn isPleHostOnlyRecord(name: []const u8) bool {
+    if (std.mem.indexOf(u8, name, ".ple.ple_embedding.ngram_embedding.shard_") != null) return true;
+    if (std.mem.indexOf(u8, name, ".ple.ngram.") != null) return true;
+    return std.mem.endsWith(u8, name, ".ple.ple_embedding.layer_multipliers") or
+        std.mem.endsWith(u8, name, ".ple.ple_embedding.ngram_heads_offsets") or
+        std.mem.endsWith(u8, name, ".ple.ple_embedding.ngram_heads_vocab_sizes");
+}
+
+fn isShardedArenaRecord(nm: *const ModelNames, name: []const u8, sh: types.Qwen4ShardingPlan, is_exp: bool) bool {
+    if (is_exp) return true;
+    if (std.mem.eql(u8, name, nm.head)) return true;
+    if (std.mem.indexOf(u8, name, "self_attn.q_proj.") != null or
+        std.mem.indexOf(u8, name, "self_attn.o_proj.") != null)
+    {
+        return true;
+    }
+    if (sh.shard_qsa_kv and
+        (std.mem.indexOf(u8, name, "self_attn.k_proj.") != null or
+            std.mem.indexOf(u8, name, "self_attn.v_proj.") != null))
+    {
+        return true;
+    }
+    if (std.mem.indexOf(u8, name, "linear_attn.in_proj_qkv.") != null or
+        std.mem.indexOf(u8, name, "linear_attn.in_proj_z.") != null or
+        std.mem.indexOf(u8, name, "linear_attn.out_proj.") != null or
+        std.mem.indexOf(u8, name, "linear_attn.in_proj_a.") != null or
+        std.mem.indexOf(u8, name, "linear_attn.in_proj_b.") != null or
+        std.mem.indexOf(u8, name, "linear_attn.conv1d.") != null or
+        std.mem.endsWith(u8, name, "linear_attn.A_log") or
+        std.mem.endsWith(u8, name, "linear_attn.dt_bias"))
+    {
+        return true;
+    }
+    if (std.mem.indexOf(u8, name, "mlp.shared_expert.gate_proj.") != null or
+        std.mem.indexOf(u8, name, "mlp.shared_expert.up_proj.") != null or
+        std.mem.indexOf(u8, name, "mlp.shared_expert.down_proj.") != null)
+    {
+        return true;
+    }
+    if (sh.hc_sharded and
+        (std.mem.indexOf(u8, name, ".input_mix_weight_down.") != null or
+            std.mem.indexOf(u8, name, ".input_mix_weight_up.") != null))
+    {
+        return true;
+    }
+    return false;
+}
+
+fn isUploadedAsF16InArena(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, ".input_mix_weight_down") != null or
+        std.mem.indexOf(u8, name, ".input_mix_weight_up") != null or
+        std.mem.indexOf(u8, name, ".block_inject_weight") != null or
+        std.mem.indexOf(u8, name, ".hc_norm") != null or
+        std.mem.eql(u8, name, "final_hc.down") or
+        std.mem.eql(u8, name, "final_hc.up") or
+        std.mem.eql(u8, name, "final_hc.norm") or
+        std.mem.indexOf(u8, name, ".ple.key_proj") != null or
+        std.mem.indexOf(u8, name, ".ple.value_proj") != null or
+        std.mem.indexOf(u8, name, ".ple.norm_") != null or
+        std.mem.indexOf(u8, name, ".ple.conv1d") != null or
+        std.mem.indexOf(u8, name, "linear_attn.in_proj_a") != null or
+        std.mem.indexOf(u8, name, "linear_attn.in_proj_b") != null or
+        std.mem.indexOf(u8, name, "linear_attn.conv1d") != null or
+        std.mem.indexOf(u8, name, "linear_attn.dt_bias") != null or
+        std.mem.indexOf(u8, name, "linear_attn.norm") != null or
+        std.mem.indexOf(u8, name, "self_attn.q_norm") != null or
+        std.mem.indexOf(u8, name, "self_attn.k_norm") != null or
+        std.mem.indexOf(u8, name, "indexer.index_qk_proj") != null or
+        std.mem.indexOf(u8, name, "indexer.q_layernorm") != null or
+        std.mem.indexOf(u8, name, "indexer.k_layernorm") != null or
+        std.mem.indexOf(u8, name, "mlp.gate.weight") != null or
+        std.mem.indexOf(u8, name, "mlp.shared_expert_gate") != null;
+}
+
+fn parseLayerIdx(nm: *const ModelNames, name: []const u8) ?usize {
+    if (!std.mem.startsWith(u8, name, nm.layers)) return null;
+    const rest = name[nm.layers.len..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    return std.fmt.parseInt(usize, rest[0..dot], 10) catch null;
+}
+
+fn gdnQkvRowRanges(sh: types.Qwen4ShardingPlan) [3]QuantBlobShard.RowRange {
+    return .{
+        .{ .row_start = sh.gdn_q_row_off, .row_count = sh.k_dim_local },
+        .{ .row_start = sh.gdn_k_row_off, .row_count = sh.k_dim_local },
+        .{ .row_start = sh.gdn_v_row_off, .row_count = sh.v_dim_local },
+    };
+}
+
+fn shardForArenaRecord(
+    nm: *const ModelNames,
+    rec: RecordMeta,
+    mc: *const model_config.ModelConfig,
+    sh: types.Qwen4ShardingPlan,
+    is_exp: bool,
+    qkv_buf: *[3]QuantBlobShard.RowRange,
+) QuantBlobShard {
+    if (sh.tp_world <= 1 or !isShardedArenaRecord(nm, rec.name, sh, is_exp)) return .full;
+    if (is_exp) {
+        const l = parseLayerIdx(nm, rec.name) orelse 0;
+        const shards = fitqMoeShardsForLayer(mc, sh, l);
+        return if (std.mem.endsWith(u8, rec.name, ".down")) shards.w2 else shards.w13;
+    }
+    if (std.mem.eql(u8, rec.name, nm.head)) {
+        return .{ .row_shard = .{ .row_lo = sh.lm_block_lo * 64, .row_count = sh.vocab_local } };
+    }
+    if (std.mem.indexOf(u8, rec.name, "self_attn.q_proj.") != null) {
+        return .{ .row_shard = .{ .row_lo = sh.qsa_q_row_off, .row_count = sh.qsa_q_rows_local } };
+    }
+    if (std.mem.indexOf(u8, rec.name, "self_attn.k_proj.") != null or
+        std.mem.indexOf(u8, rec.name, "self_attn.v_proj.") != null)
+    {
+        return if (sh.shard_qsa_kv)
+            .{ .row_shard = .{ .row_lo = sh.qsa_kv_row_off, .row_count = sh.qsa_kv_rows_local } }
+        else
+            .full;
+    }
+    if (std.mem.indexOf(u8, rec.name, "self_attn.o_proj.") != null) {
+        return .{ .k_shard = .{ .k_lo = sh.qsa_o_k_lo, .k_slice = sh.qsa_o_k_slice } };
+    }
+    if (std.mem.indexOf(u8, rec.name, "linear_attn.in_proj_qkv.") != null) {
+        qkv_buf.* = gdnQkvRowRanges(sh);
+        return .{ .row_ranges = qkv_buf };
+    }
+    if (std.mem.indexOf(u8, rec.name, "linear_attn.in_proj_z.") != null) {
+        return .{ .row_shard = .{ .row_lo = sh.gdn_z_row_off, .row_count = sh.v_dim_local } };
+    }
+    if (std.mem.indexOf(u8, rec.name, "linear_attn.out_proj.") != null) {
+        return .{ .k_shard = .{ .k_lo = sh.gdn_out_k_lo, .k_slice = sh.v_dim_local } };
+    }
+    if (std.mem.indexOf(u8, rec.name, "mlp.shared_expert.gate_proj.") != null or
+        std.mem.indexOf(u8, rec.name, "mlp.shared_expert.up_proj.") != null)
+    {
+        const l = parseLayerIdx(nm, rec.name) orelse 0;
+        const s_sh = sh.shShardForLayer(mc, l);
+        return .{ .row_shard = .{ .row_lo = s_sh.off, .row_count = s_sh.len } };
+    }
+    if (std.mem.indexOf(u8, rec.name, "mlp.shared_expert.down_proj.") != null) {
+        const l = parseLayerIdx(nm, rec.name) orelse 0;
+        const s_sh = sh.shShardForLayer(mc, l);
+        return .{ .k_shard = .{ .k_lo = s_sh.off, .k_slice = s_sh.len } };
+    }
+    return .full;
 }
 
 pub fn estimateArenaBytes(
@@ -626,43 +812,113 @@ pub fn estimateArenaBytes(
     sh: types.Qwen4ShardingPlan,
     tp_world: u32,
     offload_moe: bool,
+    load_mtp: bool,
     opts: CodecOptions,
 ) !u64 {
     const nm = try src.names();
-    var payload_sum: u64 = 0;
-    var row_scale_f32_extra: u64 = 0;
-    var n_matrices: u64 = 0;
+    const w: u64 = @max(@as(u64, 1), tp_world);
+    const h_kv: u64 = @max(@as(u64, 1), mc.num_key_value_heads);
+    const h_kv_loc: u64 = @min(h_kv, @max(@as(u64, 1), sh.h_kv_local));
+    var sharded_sum: u64 = 0;
+    var sharded_qsa_kv_sum: u64 = 0;
+    var reencoded_local_sum: u64 = 0;
+    var replicated_sum: u64 = 0;
+    var sharded_mats: u64 = 0;
+    var replicated_mats: u64 = 0;
+    var sign_bytes: u64 = @as(u64, mc.hidden_size) / 4 * 256;
+
     const count = src.recordCount();
     for (0..count) |ri| {
         const rec = src.recordMetaAt(ri);
-        if (rec.skip_in_arena or rec.is_vision_or_table) continue;
+        if (rec.skip_in_arena or rec.is_vision_or_table or isPleHostOnlyRecord(rec.name)) continue;
         const is_exp = isRoutedExpertRecord(&nm, rec);
         if (offload_moe and is_exp) continue;
-        const rec_bytes = rec.payload_bytes;
-        if (rec.kind == .@"packed" and rec.rank == 2 and
-            (rec.rot_in > opts.max_rot_in or rec.rot_out > opts.max_rot_out or (tp_world > 1 and !sh.moe_ep and is_exp)))
-        {
-            const exp_bytes = @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) + @as(u64, rec.shape[0]) * 4;
-            payload_sum += @max(rec_bytes, exp_bytes);
-        } else {
-            payload_sum += rec_bytes;
+
+        if (std.mem.eql(u8, rec.name, nm.embedding)) {
+            const rows: u64 = rec.shape[0];
+            const cols: u64 = rec.shape[1];
+            replicated_sum += rows * cols + rows * 4 + 512;
+            continue;
         }
-        if (rec.kind == .@"packed" or rec.kind == .plain8) {
-            if (!opts.scale_is_f32) row_scale_f32_extra += @intCast(rec.shape[0] * 4);
-            n_matrices += 1;
+        if (rec.kind == .signs) {
+            sign_bytes += std.mem.alignForward(u64, @max(rec.payload_bytes, 64), 64);
+            continue;
+        }
+
+        const is_sharded = (w > 1) and isShardedArenaRecord(&nm, rec.name, sh, is_exp);
+        var qkv_buf: [3]QuantBlobShard.RowRange = undefined;
+        const shard = shardForArenaRecord(&nm, rec, mc, sh, is_exp, &qkv_buf);
+
+        var rec_bytes: u64 = rec.payload_bytes;
+        if (isUploadedAsF16InArena(rec.name)) {
+            var elems: u64 = 1;
+            for (0..rec.rank) |di| elems *= @as(u64, rec.shape[di]);
+            const f16_sz = elems * 2 + if (rec.rank == 2) @as(u64, rec.shape[0]) * 4 else 0;
+            rec_bytes = @max(rec_bytes, f16_sz);
+        } else if (rec.kind == .@"packed" and rec.rank == 2) {
+            const plan_opt = ResolvedMatrixPlan.resolve(rec, shard, opts) catch null;
+            const needs_reencode = if (plan_opt) |p|
+                p.needs_reencode_plain8
+            else
+                (rec.rot_in > opts.max_rot_in or rec.rot_out > opts.max_rot_out);
+            if (needs_reencode) {
+                if (plan_opt) |p| {
+                    const p_bytes: u64 = @as(u64, p.qdataLen()) + @as(u64, p.effScaleLen());
+                    if (is_sharded and shard != .full and shard != .expert_shard) {
+                        reencoded_local_sum += p_bytes;
+                        sharded_mats += 1;
+                        continue;
+                    }
+                    rec_bytes = p_bytes;
+                } else {
+                    rec_bytes = @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) + @as(u64, rec.shape[0]) * 4;
+                }
+            } else {
+                if (!opts.scale_is_f32) rec_bytes += @as(u64, rec.shape[0]) * 4;
+                if (rec.rot_out > 1) rec_bytes += std.mem.alignForward(u64, ((@as(u64, rec.shape[0]) + 31) / 32) * 4, 64);
+            }
+        } else if (rec.kind == .plain8) {
+            if (!opts.scale_is_f32 and rec.rank == 2) rec_bytes += @as(u64, rec.shape[0]) * 4;
+            if (rec.rot_out > 1 and rec.rank == 2) rec_bytes += std.mem.alignForward(u64, ((@as(u64, rec.shape[0]) + 31) / 32) * 4, 64);
         } else if (rec.kind == .exact and rec.rank == 2) {
-            row_scale_f32_extra += @intCast(rec.shape[0] * 4);
-            n_matrices += 1;
+            rec_bytes = @max(rec_bytes, @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) * 2) + @as(u64, rec.shape[0]) * 4;
+        }
+
+        const is_mat = (rec.rank == 2) and (rec.kind == .@"packed" or rec.kind == .plain8 or rec.kind == .exact);
+        if (is_sharded) {
+            const is_qsa_kv = sh.shard_qsa_kv and
+                (std.mem.indexOf(u8, rec.name, "self_attn.k_proj.") != null or
+                    std.mem.indexOf(u8, rec.name, "self_attn.v_proj.") != null);
+            if (is_qsa_kv) {
+                sharded_qsa_kv_sum += rec_bytes;
+            } else {
+                sharded_sum += rec_bytes;
+            }
+            if (is_mat) sharded_mats += 1;
+        } else {
+            replicated_sum += rec_bytes;
+            if (is_mat) replicated_mats += 1;
         }
     }
-    const w: u64 = @max(@as(u64, 1), tp_world);
-    const base_tp = (payload_sum + row_scale_f32_extra) / w + payload_sum / 4;
-    const hc_bytes = @as(u64, mc.num_hidden_layers) * 2 * @as(u64, mc.hc_count) * @as(u64, mc.hidden_size) * @as(u64, mc.hc_lowrank) * 4;
-    const emb_extra = @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4;
-    const sign_bytes: u64 = @as(u64, mc.hidden_size) / 4 * 256;
-    const desc_bytes: u64 = (n_matrices + @as(u64, mc.num_hidden_layers) * @as(u64, mc.n_routed_experts) * 2 + 64) * 128;
-    const mtp_bytes: u64 = if (hasMtpRecords(SourceT, src)) types.Qwen4MtpWeights.computeWeightVramBytes(mc, @max(@as(u32, 1), tp_world)) + 64 * 1024 else 0;
-    return @max(base_tp + hc_bytes + emb_extra + sign_bytes + desc_bytes + mtp_bytes + 64 * 1024 * 1024, 64 * 1024 * 1024);
+
+    const qsa_kv_sharded: u64 = (sharded_qsa_kv_sum * h_kv_loc + h_kv - 1) / h_kv;
+    const tp_sharded: u64 = (sharded_sum + w - 1) / w + qsa_kv_sharded + reencoded_local_sum;
+    const shard_slack: u64 = if (w > 1) sharded_mats * 4096 + tp_sharded / 64 else sharded_mats * 512;
+    const align_slack: u64 = (sharded_mats + replicated_mats) * 512;
+    const hc_i8_bytes: u64 = @as(u64, mc.num_hidden_layers) * 2 *
+        (@as(u64, sh.hc_r_local) * @as(u64, mc.hc_count) * @as(u64, mc.hidden_size) +
+            @as(u64, mc.hc_count) * @as(u64, sh.hc_h_local) * @as(u64, mc.hc_lowrank) + 512);
+    const desc_bytes: u64 = (sharded_mats + replicated_mats + @as(u64, mc.num_hidden_layers) * @as(u64, mc.n_routed_experts) * 2 + 64) * 128;
+    const out_signs_stride: u64 = std.mem.alignForward(u64, ((@as(u64, mc.hidden_size) + 31) / 32) * 4, 64);
+    const w2_out_signs_bytes: u64 = if (offload_moe)
+        @as(u64, mc.num_hidden_layers) * (@as(u64, mc.n_routed_experts) * out_signs_stride + 256)
+    else
+        0;
+    const mtp_bytes: u64 = if (load_mtp)
+        types.Qwen4MtpWeights.computeWeightVramBytes(mc, @max(@as(u32, 1), tp_world)) + 128 * 1024
+    else
+        0;
+    return replicated_sum + tp_sharded + shard_slack + align_slack + hc_i8_bytes + sign_bytes + desc_bytes + w2_out_signs_bytes + mtp_bytes + 8 * 1024 * 1024;
 }
 
 pub fn readVramInfoFromSource(
@@ -683,8 +939,8 @@ pub fn readVramInfoFromSource(
         .allow_hc_shard = true,
         .allow_moe_ep = false,
     });
-    const full_bytes = try estimateArenaBytes(SourceT, src, mc, sh_full, w, false, opts);
-    const off_bytes = @min(full_bytes, try estimateArenaBytes(SourceT, src, mc, sh_off, w, true, opts));
+    const full_bytes = try estimateArenaBytes(SourceT, src, mc, sh_full, w, false, false, opts);
+    const off_bytes = @min(full_bytes, try estimateArenaBytes(SourceT, src, mc, sh_off, w, true, false, opts));
     const min_moe_pool_per_slot_bytes: u64 = if (mc.n_routed_experts > 0) blk_min: {
         const pb_per_layer = measurePageBytesPerLayer(SourceT, allocator, src, mc, sh_off, opts) catch break :blk_min 0;
         defer allocator.free(pb_per_layer);
@@ -723,17 +979,19 @@ pub fn computeColdRamNoSpillBytesFromSource(
             .allow_hc_shard = true,
             .allow_moe_ep = false,
         });
-        const pb_per_layer = try measurePageBytesPerLayer(SourceT, allocator, src, mc, sh_off, opts);
-        defer allocator.free(pb_per_layer);
+        const sizes = try measureOffloadLayoutSizes(SourceT, allocator, src, mc, sh_off, opts, true);
+        defer allocator.free(sizes.pb_per_layer);
+        defer if (sizes.slabs_per_layer) |sl| freeSlabBytesPerLayer(allocator, sl);
         const rank_cold = try expert_pager.MoeExpertPager.computeColdRamNoSpillBytes(
             allocator,
-            pb_per_layer.len,
+            sizes.pb_per_layer.len,
             @intCast(mc.n_routed_experts),
-            pb_per_layer,
+            sizes.pb_per_layer,
             .{
                 .vram_budget_mb = moe_offload_vram_mb,
                 .min_slots_per_layer = @max(@as(usize, 1), min_slots_per_layer),
                 .non_inclusive = non_inclusive,
+                .expert_bytes_per_layer = sizes.slabs_per_layer,
             },
         );
         max_cold_bytes = if (max_cold_bytes) |cur| @max(cur, rank_cold) else rank_cold;
@@ -759,7 +1017,7 @@ pub fn estimateServingVramFromSourceTp(
         .allow_hc_shard = offload_moe,
         .allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(mc, w),
     });
-    const w_bytes = (try estimateArenaBytes(SourceT, src, mc, sh, w, offload_moe, opts)) +
+    const w_bytes = (try estimateArenaBytes(SourceT, src, mc, sh, w, offload_moe, false, opts)) +
         (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
     return try weights.estimateServingVramFromConfig(mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
 }
@@ -921,24 +1179,30 @@ pub fn loadQwen4WeightsFromSource(
 
     const nm = try src.names();
     const num_layers: usize = @intCast(mc.num_hidden_layers);
-    const pb_per_layer: ?[]usize = if (offload_moe)
-        try measurePageBytesPerLayer(SourceT, allocator, src, &mc, sh, opts)
+    const offload_sizes = if (offload_moe)
+        try measureOffloadLayoutSizes(SourceT, allocator, src, &mc, sh, opts, true)
     else
         null;
-    defer if (pb_per_layer) |pb| allocator.free(pb);
+    defer if (offload_sizes) |os| {
+        allocator.free(os.pb_per_layer);
+        if (os.slabs_per_layer) |sl| freeSlabBytesPerLayer(allocator, sl);
+    };
 
-    const pager_cfg_plan = buildFitqMoeOffloadConfig(
+    var pager_cfg_plan = buildFitqMoeOffloadConfig(
         dev_idx,
         mem_kind,
         cfg,
         @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
     );
-    const moe_planned_ram_bytes: u64 = if (pb_per_layer) |pb|
+    if (offload_sizes) |os| {
+        pager_cfg_plan.expert_bytes_per_layer = os.slabs_per_layer;
+    }
+    const moe_planned_ram_bytes: u64 = if (offload_sizes) |os|
         try expert_pager.MoeExpertPager.computePlannedRamBytes(
             allocator,
             num_layers,
             @intCast(mc.n_routed_experts),
-            pb,
+            os.pb_per_layer,
             pager_cfg_plan,
         )
     else
@@ -968,7 +1232,7 @@ pub fn loadQwen4WeightsFromSource(
         @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4
     else
         0;
-    const vram_bytes = (try estimateArenaBytes(SourceT, src, &mc, sh, tp_world, offload_moe, opts)) -| emb_fitq_bytes;
+    const vram_bytes = (try estimateArenaBytes(SourceT, src, &mc, sh, tp_world, offload_moe, load_mtp, opts)) -| emb_fitq_bytes;
     var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
     errdefer weights_arena.deinit(device);
 
@@ -978,7 +1242,7 @@ pub fn loadQwen4WeightsFromSource(
         if (ep_opt) |*ep| ep.deinit();
         if (q_copy) |qc| device.destroyQueue(qc);
     }
-    if (pb_per_layer) |pb| {
+    if (offload_sizes) |os| {
         const qc = try device.createQueue(dev_idx, .normal);
         q_copy = qc;
         ep_opt = try expert_pager.MoeExpertPager.initStaged(
@@ -987,7 +1251,7 @@ pub fn loadQwen4WeightsFromSource(
             qc,
             num_layers,
             @intCast(mc.n_routed_experts),
-            pb,
+            os.pb_per_layer,
             pager_cfg_plan,
         );
     }
@@ -1316,6 +1580,11 @@ pub fn loadQwen4WeightsFromSource(
             var shared_w13_sign_in_bytes: []const u8 = &.{};
             var shared_w13_k_lo: u32 = 0;
             var shared_w13_k_out: u32 = 0;
+            const os_bytes_per_exp: usize = (((@as(usize, @intCast(exp_r)) + 31) / 32) * 4);
+            const os_stride: usize = std.mem.alignForward(usize, os_bytes_per_exp, 64);
+            const w2_os_host: ?[]u8 = if (!is_w13) try self.allocator.alloc(u8, exp_count * os_stride) else null;
+            defer if (w2_os_host) |ob| self.allocator.free(ob);
+            if (w2_os_host) |ob| @memset(ob, 0);
             var nbuf: [256]u8 = undefined;
             for (0..exp_count) |i| {
                 const ename = try self.expertName(&nbuf, layer_idx, i, is_w13);
@@ -1352,7 +1621,13 @@ pub fn loadQwen4WeightsFromSource(
                     }
                     break :blk_si shared_w13_sign_in_va;
                 } else 0;
-                if (plan.rot_out > 1) has_out_rot = true;
+                if (plan.rot_out > 1) {
+                    has_out_rot = true;
+                    if (!is_w13) {
+                        const ob = w2_os_host.?;
+                        try plan.copyOutSignsBytes(self.allocator, ob[i * os_stride ..][0..os_bytes_per_exp]);
+                    }
+                }
                 host_descs[i] = .{
                     .qdata_va = 0,
                     .eff_scale_va = 0,
@@ -1368,9 +1643,20 @@ pub fn loadQwen4WeightsFromSource(
                 };
                 code_mask |= @as(u32, 1) << @intCast(plan.code_id);
                 if (is_w13) {
-                    layouts[i].w13 = plan.toPagerLayout(sign_in_va, true);
+                    layouts[i].w13 = plan.toPagerLayout(sign_in_va, 0, true);
                 } else {
-                    layouts[i].w2 = plan.toPagerLayout(0, false);
+                    layouts[i].w2 = plan.toPagerLayout(0, 0, false);
+                }
+            }
+            if (!is_w13 and has_out_rot) {
+                const w2_os_sl = try self.uploadSlice(w2_os_host.?, 64);
+                for (0..exp_count) |i| {
+                    if (host_descs[i].rot_out > 1) {
+                        const os_va = w2_os_sl.va + @as(u64, i) * os_stride;
+                        host_descs[i].out_signs_va = os_va;
+                        layouts[i].w2.fixed_out_signs_va = os_va;
+                        layouts[i].w2.out_signs_len = 0;
+                    }
                 }
             }
             const descs_sl = try self.uploadSlice(std.mem.sliceAsBytes(host_descs), 64);
@@ -1383,6 +1669,7 @@ pub fn loadQwen4WeightsFromSource(
                 .fitq_desc0 = d0,
                 .fitq_code_mask = code_mask,
                 .fitq_has_out_rot = has_out_rot,
+                .fitq_out_signs_resident = (!is_w13 and has_out_rot),
                 .num_slices = @intCast(exp_count),
                 .needs_pair_quant = false,
             };
@@ -1436,6 +1723,7 @@ pub fn loadQwen4WeightsFromSource(
                 .fitq_desc0 = d0,
                 .fitq_code_mask = code_mask,
                 .fitq_has_out_rot = has_out_rot,
+                .fitq_out_signs_resident = !is_w13 and has_out_rot,
                 .num_slices = exp_count,
                 .needs_pair_quant = false,
             };
@@ -1953,11 +2241,7 @@ pub fn loadQwen4WeightsFromSource(
         if (!mc.isFullAttnLayer(@intCast(l))) {
             const gdn_k_dim = mc.linear_num_key_heads * mc.linear_key_head_dim;
             const gdn_v_dim = mc.linear_num_value_heads * mc.linear_value_head_dim;
-            const qkv_ranges = [_]QuantBlobShard.RowRange{
-                .{ .row_start = sh.gdn_q_row_off, .row_count = sh.k_dim_local },
-                .{ .row_start = sh.gdn_k_row_off, .row_count = sh.k_dim_local },
-                .{ .row_start = sh.gdn_v_row_off, .row_count = sh.v_dim_local },
-            };
+            const qkv_ranges = gdnQkvRowRanges(sh);
             const hv_off: usize = sh.gdn_hv_lo;
             const hv_loc: usize = sh.h_v_local;
             lw.attn = .{ .gdn = .{
@@ -2094,4 +2378,203 @@ pub fn loadQwen4WeightsFromSource(
         .num_gdn_layers = num_gdn_layers,
         .num_qsa_layers = num_qsa_layers,
     };
+}
+
+test "fitq_common.estimateArenaBytes budgets plain8 on TP shard rot_in/rot_out straddle" {
+    const MockSource = struct {
+        recs: []const RecordMeta,
+        pub fn names(_: *const @This()) !ModelNames {
+            return .{
+                .layers = "model.language_model.layers.",
+                .experts = "mlp.experts",
+                .embedding = "model.language_model.embed_tokens.weight",
+                .head = "lm_head.weight",
+            };
+        }
+        pub fn recordCount(self: *const @This()) usize {
+            return self.recs.len;
+        }
+        pub fn recordMetaAt(self: *const @This(), idx: usize) RecordMeta {
+            return self.recs[idx];
+        }
+        pub fn hasRecord(_: *const @This(), _: []const u8) bool {
+            return false;
+        }
+    };
+
+    var mc = std.mem.zeroes(model_config.ModelConfig);
+    mc.hidden_size = 512;
+    mc.num_hidden_layers = 4;
+    mc.full_attention_interval = 4;
+    mc.num_attention_heads = 4;
+    mc.num_key_value_heads = 2;
+    mc.head_dim = 128;
+    mc.linear_num_key_heads = 4;
+    mc.linear_num_value_heads = 4;
+    mc.linear_key_head_dim = 64;
+    mc.linear_value_head_dim = 128;
+    mc.linear_conv_kernel_dim = 4;
+    mc.intermediate_size = 512;
+    mc.shared_expert_intermediate_size = 512;
+    mc.n_routed_experts = 4;
+    mc.vocab_size = 1024;
+    mc.hc_count = 1;
+    mc.hc_lowrank = 64;
+    mc.hi2_rot_in = 128;
+    mc.hi2_blk_k = 128;
+    mc.quant_format = .fitq;
+
+    const opts = CodecOptions{
+        .plain8_code_id = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+        .max_rot_in = 256,
+        .max_rot_out = 256,
+        .scale_is_f32 = true,
+    };
+
+    // o_proj [512, 512] packed 2bpw with rot_in=256 (within max_rot_in=256).
+    // At tp_world=2, qsa_o_k_slice=256 aligns; at tp_world=4, qsa_o_k_slice=128 straddles rot_in=256 -> plain8.
+    const packed_o = RecordMeta{
+        .name = "model.language_model.layers.3.self_attn.o_proj.weight",
+        .kind = .@"packed",
+        .role = "proj",
+        .rank = 2,
+        .shape = .{ 512, 512, 0, 0, 0, 0, 0, 0 },
+        .w_words = 16,
+        .rot_in = 256,
+        .rot_out = 1,
+        .payload_bytes = (512 / 16) * (512 / 16) * 16 * 4,
+    };
+    const aligned_o = RecordMeta{
+        .name = "model.language_model.layers.3.self_attn.o_proj.weight",
+        .kind = .@"packed",
+        .role = "proj",
+        .rank = 2,
+        .shape = .{ 512, 512, 0, 0, 0, 0, 0, 0 },
+        .w_words = 16,
+        .rot_in = 128,
+        .rot_out = 1,
+        .payload_bytes = (512 / 16) * (512 / 16) * 16 * 4,
+    };
+
+    const src_straddle = MockSource{ .recs = &.{packed_o} };
+    const src_aligned = MockSource{ .recs = &.{aligned_o} };
+    const sh4 = try types.Qwen4ShardingPlan.initWithOptions(&mc, 4, 0, .{ .allow_hc_shard = false, .allow_moe_ep = false });
+
+    const est_straddle = try estimateArenaBytes(MockSource, &src_straddle, &mc, sh4, 4, false, false, opts);
+    const est_aligned = try estimateArenaBytes(MockSource, &src_aligned, &mc, sh4, 4, false, false, opts);
+    // Straddled plain8 slice: 512 * 128 + 512*4 = 67584 B vs packed quarter: 65536/4 = 16384 B (+51200 B).
+    try std.testing.expect(est_straddle > est_aligned + 48 * 1024);
+
+    // Also verify out_rot_straddle (gdn.z [512, 512] with rot_out=256 sharded into 128 rows at tp_world=4).
+    const packed_z = RecordMeta{
+        .name = "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+        .kind = .@"packed",
+        .role = "proj",
+        .rank = 2,
+        .shape = .{ 512, 512, 0, 0, 0, 0, 0, 0 },
+        .w_words = 16,
+        .rot_in = 1,
+        .rot_out = 256,
+        .payload_bytes = (512 / 16) * (512 / 16) * 16 * 4,
+    };
+    const unrot_z = RecordMeta{
+        .name = "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+        .kind = .@"packed",
+        .role = "proj",
+        .rank = 2,
+        .shape = .{ 512, 512, 0, 0, 0, 0, 0, 0 },
+        .w_words = 16,
+        .rot_in = 1,
+        .rot_out = 1,
+        .payload_bytes = (512 / 16) * (512 / 16) * 16 * 4,
+    };
+    const src_z_straddle = MockSource{ .recs = &.{packed_z} };
+    const src_z_unrot = MockSource{ .recs = &.{unrot_z} };
+    const est_z_straddle = try estimateArenaBytes(MockSource, &src_z_straddle, &mc, sh4, 4, false, false, opts);
+    const est_z_unrot = try estimateArenaBytes(MockSource, &src_z_unrot, &mc, sh4, 4, false, false, opts);
+    // Straddled plain8 slice: 128 * 512 + 128*4 = 66048 B vs packed quarter: 65536/4 = 16384 B (+49664 B).
+    try std.testing.expect(est_z_straddle > est_z_unrot + 44 * 1024);
+}
+
+test "fitq_common.estimateArenaBytes budgets exact TP-replicated KV head fraction" {
+    const MockSource = struct {
+        recs: []const RecordMeta,
+        pub fn names(_: *const @This()) !ModelNames {
+            return .{
+                .layers = "model.language_model.layers.",
+                .experts = "mlp.experts",
+                .embedding = "model.language_model.embed_tokens.weight",
+                .head = "lm_head.weight",
+            };
+        }
+        pub fn recordCount(self: *const @This()) usize {
+            return self.recs.len;
+        }
+        pub fn recordMetaAt(self: *const @This(), idx: usize) RecordMeta {
+            return self.recs[idx];
+        }
+        pub fn hasRecord(_: *const @This(), _: []const u8) bool {
+            return false;
+        }
+    };
+
+    var mc = std.mem.zeroes(model_config.ModelConfig);
+    mc.hidden_size = 512;
+    mc.num_hidden_layers = 4;
+    mc.full_attention_interval = 4;
+    mc.num_attention_heads = 4;
+    mc.num_key_value_heads = 1;
+    mc.head_dim = 128;
+    mc.linear_num_key_heads = 4;
+    mc.linear_num_value_heads = 4;
+    mc.linear_key_head_dim = 64;
+    mc.linear_value_head_dim = 128;
+    mc.linear_conv_kernel_dim = 4;
+    mc.intermediate_size = 512;
+    mc.shared_expert_intermediate_size = 512;
+    mc.n_routed_experts = 4;
+    mc.vocab_size = 1024;
+    mc.hc_count = 1;
+    mc.hc_lowrank = 64;
+    mc.hi2_rot_in = 128;
+    mc.hi2_blk_k = 128;
+    mc.quant_format = .fitq;
+
+    const opts = CodecOptions{
+        .plain8_code_id = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+        .max_rot_in = 128,
+        .max_rot_out = 128,
+        .scale_is_f32 = true,
+    };
+
+    const kv_sz: u64 = 4 * 1024 * 1024;
+    const kv_k = RecordMeta{
+        .name = "model.language_model.layers.3.self_attn.k_proj.weight",
+        .kind = .plain8,
+        .role = "proj",
+        .rank = 2,
+        .shape = .{ 128, 512, 0, 0, 0, 0, 0, 0 },
+        .rot_in = 1,
+        .rot_out = 1,
+        .payload_bytes = kv_sz,
+    };
+    const kv_v = RecordMeta{
+        .name = "model.language_model.layers.3.self_attn.v_proj.weight",
+        .kind = .plain8,
+        .role = "proj",
+        .rank = 2,
+        .shape = .{ 128, 512, 0, 0, 0, 0, 0, 0 },
+        .rot_in = 1,
+        .rot_out = 1,
+        .payload_bytes = kv_sz,
+    };
+
+    const src_kv = MockSource{ .recs = &.{ kv_k, kv_v } };
+    const src_empty = MockSource{ .recs = &.{} };
+
+    // When num_key_value_heads == 1 and tp_world == 4, every rank replicates the full KV projections (2 * kv_sz).
+    const sh4 = try types.Qwen4ShardingPlan.initWithOptions(&mc, 4, 0, .{ .allow_hc_shard = false, .allow_moe_ep = false });
+    const est_with_kv = try estimateArenaBytes(MockSource, &src_kv, &mc, sh4, 4, false, false, opts);
+    const est_empty = try estimateArenaBytes(MockSource, &src_empty, &mc, sh4, 4, false, false, opts);
+    try std.testing.expect(est_with_kv - est_empty >= 2 * kv_sz);
 }

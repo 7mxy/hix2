@@ -154,8 +154,11 @@ __device__ __forceinline__ void moe_combine_impl(
 
     G_CPTR(uint16_t) routed = reinterpret_cast<G_CPTR(uint16_t)>(routed_outs_va) + static_cast<uint64_t>(t) * K * H;
     G_CPTR(uint16_t) shared = reinterpret_cast<G_CPTR(uint16_t)>(shared_out_va) + static_cast<uint64_t>(t) * H;
-    G_CPTR(float) rw = reinterpret_cast<G_CPTR(float)>(router_wts_va) + static_cast<uint64_t>(t) * K;
-    G_CPTR(uint32_t) rids = IsEP ? (reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va) + static_cast<uint64_t>(t) * K) : nullptr;
+    const bool has_rw = (router_wts_va != 0ull);
+    G_CPTR(float) rw = has_rw ? (reinterpret_cast<G_CPTR(float)>(router_wts_va) + static_cast<uint64_t>(t) * K) : nullptr;
+    G_CPTR(uint32_t) rids = (IsEP && router_ids_va != 0ull)
+        ? (reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va) + static_cast<uint64_t>(t) * K)
+        : nullptr;
 
     if constexpr (IsUnrot) {
         __shared__ float s_rw[16];
@@ -241,7 +244,7 @@ __device__ __forceinline__ void moe_combine_impl(
                 s_alpha[tid] = 2.0f / (1.0f + hw_exp2_f32(-inj_v * kLog2E));
             }
             if (K <= 16u && tid < K) {
-                s_rw[tid] = rw[tid];
+                s_rw[tid] = has_rw ? rw[tid] : 1.0f;
             }
             __syncthreads();
         }
@@ -249,10 +252,14 @@ __device__ __forceinline__ void moe_combine_impl(
         if ((H & 7u) == 0u && K <= 16u && ((routed_outs_va | shared_out_va | out_va) & 15ull) == 0ull) {
             if constexpr (!IsHC) {
                 if (tid < K) {
-                    s_rw[tid] = rw[tid];
+                    s_rw[tid] = has_rw ? rw[tid] : 1.0f;
                     if constexpr (IsEP) {
-                        const uint32_t eid = rids[tid] % emod;
-                        s_owned[tid] = ((ep_w == 1u) || ((eid % ep_w) == ep_r)) ? 1u : 0u;
+                        if (rids != nullptr) {
+                            const uint32_t eid = rids[tid] % emod;
+                            s_owned[tid] = ((ep_w == 1u) || ((eid % ep_w) == ep_r)) ? 1u : 0u;
+                        } else {
+                            s_owned[tid] = 1u;
+                        }
                     }
                 }
                 __syncthreads();
@@ -291,10 +298,12 @@ __device__ __forceinline__ void moe_combine_impl(
             float acc = sg * hix2_h_bits2f(shared[i]);
             for (uint32_t k = 0u; k < K; ++k) {
                 if constexpr (IsEP) {
-                    const uint32_t eid = rids[k] % emod;
-                    if (ep_w != 1u && (eid % ep_w) != ep_r) continue;
+                    if (rids != nullptr) {
+                        const uint32_t eid = rids[k] % emod;
+                        if (ep_w != 1u && (eid % ep_w) != ep_r) continue;
+                    }
                 }
-                const float w = rw[k];
+                const float w = has_rw ? rw[k] : 1.0f;
                 if (w == 0.0f) continue;
                 acc += w * hix2_h_bits2f(routed[static_cast<uint64_t>(k) * H + i]);
             }
@@ -350,7 +359,7 @@ __device__ __forceinline__ void hc_combine_norm_scalar_stream(
     for (uint32_t i = tid; i < H; i += 256u) {
         float acc = sg * hix2_h_bits2f(shared[i]);
         for (uint32_t k = 0u; k < K; ++k) {
-            const float w = (s_rw != nullptr && K <= 16u) ? s_rw[k] : rw[k];
+            const float w = (rw == nullptr) ? 1.0f : ((s_rw != nullptr && K <= 16u) ? s_rw[k] : rw[k]);
             if (w == 0.0f) continue;
             acc += w * hix2_h_bits2f(routed[static_cast<uint64_t>(k) * H + i]);
         }

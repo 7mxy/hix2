@@ -3147,6 +3147,8 @@ fn testGdnBatchedFusedSuite(
         .seed = abi.HIX2_SEED_COL,
         .eps = 1.0e-6,
         .pad = 0,
+        .fitq_sign_in_va = 0,
+        .out_sum_va = 0,
     };
     try device.submitKernel(q, k.gdn_norm_gate_fwht, .{ M_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gnfa), null);
 
@@ -3205,6 +3207,8 @@ fn testGdnBatchedFusedSuite(
         .seed = abi.HIX2_SEED_COL,
         .eps = 1.0e-6,
         .q_scale = 1.0 / @sqrt(@as(f32, D)),
+        .fitq_sign_in_va = 0,
+        .out_sum_va = 0,
     };
     try device.submitKernel(q, k.gdn_rec_norm_gate_fwht, .{ H_v, 4, B }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa), sig);
     try device.waitSignal(q, sig, 5_000_000_000);

@@ -573,6 +573,8 @@ struct Hix2Qwen4GdnNormGateFwhtArgs {
     uint32_t seed;
     float eps;
     uint32_t pad;
+    uint64_t fitq_sign_in_va;
+    uint64_t out_sum_va;
 };
 
 struct Hix2Qwen4GdnRecurrenceBatchedArgs {
@@ -621,6 +623,8 @@ struct Hix2Qwen4GdnRecNormGateFwhtArgs {
     uint32_t seed;
     float eps;
     float q_scale;
+    uint64_t fitq_sign_in_va;
+    uint64_t out_sum_va;
 };
 
 struct Hix2Qwen4GdnConvSilu2dArgs {
@@ -1607,6 +1611,8 @@ struct Hix2Qwen4GdnRecNormGateFwhtBankedArgs {
     float eps;
     float q_scale;
     uint32_t pad;
+    uint64_t fitq_sign_in_va;
+    uint64_t out_sum_va;
 };
 
 struct Hix2Qwen4GdnRecurrenceBankedArgs {
@@ -2066,9 +2072,9 @@ static_assert(sizeof(struct Hix2Qwen4HcUpGateMixI8Args) == 80, "Hix2Qwen4HcUpGat
 static_assert(sizeof(struct Hix2Qwen4MoeHcCombineArgs) == 80, "Hix2Qwen4MoeHcCombineArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceArgs) == 88, "Hix2Qwen4GdnRecurrenceArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnNormGateArgs) == 56, "Hix2Qwen4GdnNormGateArgs size");
-static_assert(sizeof(struct Hix2Qwen4GdnNormGateFwhtArgs) == 80, "Hix2Qwen4GdnNormGateFwhtArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnNormGateFwhtArgs) == 96, "Hix2Qwen4GdnNormGateFwhtArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceBatchedArgs) == 144, "Hix2Qwen4GdnRecurrenceBatchedArgs size");
-static_assert(sizeof(struct Hix2Qwen4GdnRecNormGateFwhtArgs) == 200, "Hix2Qwen4GdnRecNormGateFwhtArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnRecNormGateFwhtArgs) == 216, "Hix2Qwen4GdnRecNormGateFwhtArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaAttnSplitArgs) == 120, "Hix2Qwen4QsaAttnSplitArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaAttnReduceArgs) == 48, "Hix2Qwen4QsaAttnReduceArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaTailWarmupArgs) == 56, "Hix2Qwen4QsaTailWarmupArgs size");
@@ -2117,7 +2123,7 @@ static_assert(sizeof(struct Hix2Qwen4MtpMegaState) == 784, "Hix2Qwen4MtpMegaStat
 static_assert(sizeof(struct Hix2Qwen4MtpMegaStepArgs) == 72, "Hix2Qwen4MtpMegaStepArgs size");
 static_assert(sizeof(struct Hix2Qwen4PleConvAddBankedArgs) == 120, "Hix2Qwen4PleConvAddBankedArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnConvSiluBankedArgs) == 104, "Hix2Qwen4GdnConvSiluBankedArgs size");
-static_assert(sizeof(struct Hix2Qwen4GdnRecNormGateFwhtBankedArgs) == 208, "Hix2Qwen4GdnRecNormGateFwhtBankedArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnRecNormGateFwhtBankedArgs) == 224, "Hix2Qwen4GdnRecNormGateFwhtBankedArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceBankedArgs) == 144, "Hix2Qwen4GdnRecurrenceBankedArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaIdxRingCommitBankedArgs) == 104, "Hix2Qwen4QsaIdxRingCommitBankedArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeGroupSmallMArgs) == 40, "Hix2Qwen4MoeGroupSmallMArgs size");

@@ -432,6 +432,7 @@ pub const VirtualPagePool = struct {
     async_disk_job: ?*AsyncDiskPrefetch = null,
 
     entries: []PageEntry,
+    page_copy_bytes: ?[]u32 = null,
     vram_slots: []VramSlotMeta,
     slot_vas: []u64,
     vram_free: []u32,
@@ -615,6 +616,7 @@ pub const VirtualPagePool = struct {
             if (self.host_vram_emu) |hv| self.allocator.free(hv);
         }
         self.allocator.free(self.entries);
+        if (self.page_copy_bytes) |pcb| self.allocator.free(pcb);
         self.allocator.free(self.vram_slots);
         self.allocator.free(self.slot_vas);
         self.allocator.free(self.vram_free);
@@ -1320,14 +1322,35 @@ pub const VirtualPagePool = struct {
         swapped: bool,
     };
 
-    fn submitSingleCopy(self: *VirtualPagePool, dev: hal.DeviceHAL, dst_va: u64, src_va: u64, sig: *hal.Signal) !void {
+    pub fn setPageCopyBytes(self: *VirtualPagePool, copy_bytes: []const usize) !void {
+        if (copy_bytes.len != self.cfg.num_pages) return error.LengthMismatch;
+        const dst = self.page_copy_bytes orelse blk: {
+            const alloc = try self.allocator.alloc(u32, self.cfg.num_pages);
+            self.page_copy_bytes = alloc;
+            break :blk alloc;
+        };
+        for (copy_bytes, 0..) |cb, i| {
+            const aligned = std.mem.alignForward(usize, @max(@as(usize, 256), cb), 256);
+            dst[i] = @intCast(@min(self.cfg.page_bytes, aligned));
+        }
+    }
+
+    inline fn pageCopyBytes(self: *const VirtualPagePool, pid: PageId) usize {
+        if (self.page_copy_bytes) |pcb| {
+            const b: usize = @intCast(pcb[pid]);
+            if (b > 0 and b < self.cfg.page_bytes) return b;
+        }
+        return self.cfg.page_bytes;
+    }
+
+    fn submitSingleCopy(self: *VirtualPagePool, dev: hal.DeviceHAL, dst_va: u64, src_va: u64, nbytes: usize, sig: *hal.Signal) !void {
         var sent_sdma = false;
-        if (shouldUseSdmaForH2d(dev, self.cfg.dev_idx, self.cfg.sdma_lane, self.cfg.page_bytes, self.q_copy != null)) {
+        if (shouldUseSdmaForH2d(dev, self.cfg.dev_idx, self.cfg.sdma_lane, nbytes, self.q_copy != null)) {
             if (dev.submitSdmaCopy(
                 self.cfg.dev_idx,
                 dst_va,
                 src_va,
-                self.cfg.page_bytes,
+                nbytes,
                 &.{},
                 sig,
                 .{ .lane = self.cfg.sdma_lane, .yield_on_gate = true },
@@ -1340,7 +1363,7 @@ pub const VirtualPagePool = struct {
         }
         if (!sent_sdma) {
             const q = self.q_copy orelse return error.InvalidGpu;
-            try dev.submitCopyAsync(q, dst_va, src_va, self.cfg.page_bytes, sig);
+            try dev.submitCopyAsync(q, dst_va, src_va, nbytes, sig);
         }
     }
 
@@ -1389,7 +1412,7 @@ pub const VirtualPagePool = struct {
             // page metadata intact until Copy 2 begins; if waitSignal fails after submit,
             // keep `swap_sig` tracked on `self` instead of freeing an in-flight signal.
             var sig = try dev.allocSignal(self.cfg.dev_idx);
-            self.submitSingleCopy(dev, sb.va, self.vramSlotVa(victim_vslot), &sig) catch |err| {
+            self.submitSingleCopy(dev, sb.va, self.vramSlotVa(victim_vslot), self.pageCopyBytes(victim_pid), &sig) catch |err| {
                 dev.freeSignal(self.cfg.dev_idx, sig);
                 return err;
             };
@@ -1402,7 +1425,7 @@ pub const VirtualPagePool = struct {
             // on `promote_pid` with `swap_pending` so a wait failure neither leaks `sig2`
             // nor exposes stale victim metadata in `victim_vslot`.
             var sig2 = try dev.allocSignal(self.cfg.dev_idx);
-            self.submitSingleCopy(dev, self.vramSlotVa(victim_vslot), self.ramSlotVa(rslot), &sig2) catch |err| {
+            self.submitSingleCopy(dev, self.vramSlotVa(victim_vslot), self.ramSlotVa(rslot), self.pageCopyBytes(promote_pid), &sig2) catch |err| {
                 dev.freeSignal(self.cfg.dev_idx, sig2);
                 return err;
             };
@@ -1551,7 +1574,7 @@ pub const VirtualPagePool = struct {
             errdefer if (!committed) dev.freeSignal(self.cfg.dev_idx, sig);
 
             try self.inflight_pages.ensureUnusedCapacity(self.allocator, 1);
-            try self.submitSingleCopy(dev, self.ramSlotVa(rslot), self.vramSlotVa(vslot), &sig);
+            try self.submitSingleCopy(dev, self.ramSlotVa(rslot), self.vramSlotVa(vslot), self.pageCopyBytes(page_id), &sig);
 
             // Once submitSingleCopy succeeds the D2H write into `rslot` is in
             // flight; keep `rslot` and `sig` attached to `e` even if a later
@@ -1887,21 +1910,22 @@ pub const VirtualPagePool = struct {
             self.vram_free_len += 1;
         }
 
+        const nbytes = self.pageCopyBytes(page_id);
         e.vram_slot = vslot;
         self.vram_slots[vslot].page_id = page_id;
         self.stats.misses_h2d += 1;
         self.stats.prefetches_issued += 1;
-        self.stats.bytes_h2d += self.cfg.page_bytes;
+        self.stats.bytes_h2d += nbytes;
 
         if (self.device) |dev| {
             var sig = try dev.allocSignal(self.cfg.dev_idx);
             errdefer dev.freeSignal(self.cfg.dev_idx, sig);
-            try self.submitSingleCopy(dev, self.vramSlotVa(vslot), self.ramSlotVa(e.ram_slot), &sig);
+            try self.submitSingleCopy(dev, self.vramSlotVa(vslot), self.ramSlotVa(e.ram_slot), nbytes, &sig);
             e.transfer = .h2d;
             e.inflight_sig = sig;
             try self.inflight_pages.append(self.allocator, page_id);
         } else {
-            @memcpy(self.vramSlotEmuSlice(vslot).?, self.ramSlotSlice(e.ram_slot).?);
+            @memcpy(self.vramSlotEmuSlice(vslot).?[0..nbytes], self.ramSlotSlice(e.ram_slot).?[0..nbytes]);
             self.finishH2dPage(page_id);
         }
         return true;
@@ -2433,6 +2457,7 @@ pub const VirtualPagePool = struct {
                 continue;
             }
             const vslot = alloc_res.vslot;
+            const nbytes = self.pageCopyBytes(pid);
             if (self.device != null) {
                 errdefer {
                     self.vram_slots[vslot] = .{};
@@ -2444,13 +2469,13 @@ pub const VirtualPagePool = struct {
                 self.scratch_miss_descs.appendAssumeCapacity(.{
                     .dst_va = self.vramSlotVa(vslot),
                     .src_va = self.ramSlotVa(e.ram_slot),
-                    .nbytes = self.cfg.page_bytes,
+                    .nbytes = nbytes,
                     .flags = 0,
                 });
                 e.vram_slot = vslot;
                 self.vram_slots[vslot].page_id = pid;
             } else {
-                @memcpy(self.vramSlotEmuSlice(vslot).?, self.ramSlotSlice(e.ram_slot).?);
+                @memcpy(self.vramSlotEmuSlice(vslot).?[0..nbytes], self.ramSlotSlice(e.ram_slot).?[0..nbytes]);
                 e.vram_slot = vslot;
                 self.vram_slots[vslot].page_id = pid;
                 self.finishH2dPage(pid);
@@ -2460,7 +2485,7 @@ pub const VirtualPagePool = struct {
             }
             self.stats.demand_misses += 1;
             self.stats.misses_h2d += 1;
-            self.stats.bytes_h2d += self.cfg.page_bytes;
+            self.stats.bytes_h2d += nbytes;
             out_vas[i] = self.vramSlotVa(vslot);
         }
 
@@ -2551,6 +2576,7 @@ pub const VirtualPagePool = struct {
                 continue;
             }
             const vslot = alloc_res.vslot;
+            const nbytes = self.pageCopyBytes(pid);
             if (self.device != null) {
                 errdefer {
                     self.vram_slots[vslot] = .{};
@@ -2562,20 +2588,20 @@ pub const VirtualPagePool = struct {
                 self.scratch_miss_descs.appendAssumeCapacity(.{
                     .dst_va = self.vramSlotVa(vslot),
                     .src_va = self.ramSlotVa(e.ram_slot),
-                    .nbytes = self.cfg.page_bytes,
+                    .nbytes = nbytes,
                     .flags = 0,
                 });
                 e.vram_slot = vslot;
                 self.vram_slots[vslot].page_id = pid;
             } else {
-                @memcpy(self.vramSlotEmuSlice(vslot).?, self.ramSlotSlice(e.ram_slot).?);
+                @memcpy(self.vramSlotEmuSlice(vslot).?[0..nbytes], self.ramSlotSlice(e.ram_slot).?[0..nbytes]);
                 e.vram_slot = vslot;
                 self.vram_slots[vslot].page_id = pid;
                 self.finishH2dPage(pid);
             }
             self.stats.misses_h2d += 1;
             self.stats.prefetches_issued += 1;
-            self.stats.bytes_h2d += self.cfg.page_bytes;
+            self.stats.bytes_h2d += nbytes;
         }
 
         if (self.scratch_miss_descs.items.len > 0) {

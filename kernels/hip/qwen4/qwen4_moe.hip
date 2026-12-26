@@ -269,9 +269,10 @@ void hix2_qwen4_moe_hc_combine_norm_f16(Hix2Qwen4MoeHcCombineNormArgs args) {
         reinterpret_cast<G_CPTR(uint16_t)>(args.inj_logits_va)[static_cast<uint64_t>(t) * HC + c]) * args.inv_hc;
     const float alpha = 2.0f / (1.0f + hw_exp2_f32(-inj_v * kLog2E));
 
-    G_CPTR(float) rw = reinterpret_cast<G_CPTR(float)>(args.router_wts_va) + static_cast<uint64_t>(t) * K;
+    const bool has_rw = (args.router_wts_va != 0ull);
+    G_CPTR(float) rw = has_rw ? (reinterpret_cast<G_CPTR(float)>(args.router_wts_va) + static_cast<uint64_t>(t) * K) : nullptr;
     if (K <= 16u && tid < K) {
-        s_rw[tid] = rw[tid];
+        s_rw[tid] = has_rw ? rw[tid] : 1.0f;
     }
     if (K <= 16u) __syncthreads();
 
@@ -350,9 +351,10 @@ void hix2_qwen4_moe_hc_combine_norm_prefill_f16(Hix2Qwen4MoeHcCombineNormArgs ar
     const float sg_dot = hix2_qwen4_shared_gate_dot(x_row, sg_w, H, tid);
 
     constexpr float kLog2E = 1.4426950408889634f;
-    G_CPTR(float) rw = reinterpret_cast<G_CPTR(float)>(args.router_wts_va) + static_cast<uint64_t>(t) * K;
+    const bool has_rw = (args.router_wts_va != 0ull);
+    G_CPTR(float) rw = has_rw ? (reinterpret_cast<G_CPTR(float)>(args.router_wts_va) + static_cast<uint64_t>(t) * K) : nullptr;
     if (K <= 16u && tid < K) {
-        s_rw[tid] = rw[tid];
+        s_rw[tid] = has_rw ? rw[tid] : 1.0f;
     }
     if (HC <= 4u && tid < HC) {
         const float inj_v = hix2_h_bits2f(

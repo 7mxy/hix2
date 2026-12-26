@@ -660,8 +660,10 @@ __device__ __forceinline__ void hix2_qwen4_gdn_norm_gate_fwht_tok_256(
     uint64_t z_va,
     uint64_t norm_w_va,
     uint64_t inv_col_scale_va,
+    uint64_t fitq_sign_in_va,
     uint64_t out_i8_va,
     uint64_t out_sc_va,
+    uint64_t out_sum_va,
     float* lds_tiles,
     float* s_am) {
     const uint32_t wave = tid >> 5;
@@ -672,8 +674,11 @@ __device__ __forceinline__ void hix2_qwen4_gdn_norm_gate_fwht_tok_256(
     G_CPTR(uint16_t) z_t = reinterpret_cast<G_CPTR(uint16_t)>(z_va) + tok_off;
     G_CPTR(uint16_t) nw_p = reinterpret_cast<G_CPTR(uint16_t)>(norm_w_va);
     G_CPTR(uint16_t) ics = reinterpret_cast<G_CPTR(uint16_t)>(inv_col_scale_va);
+    G_CPTR(uint32_t) sig = (fitq_sign_in_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(fitq_sign_in_va) : nullptr;
     G_PTR(int8_t) out_i8_t = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + tok_off;
     G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(out_sc_va);
+    G_PTR(int32_t) out_sum = (out_sum_va != 0ull) ? reinterpret_cast<G_PTR(int32_t)>(out_sum_va) : nullptr;
+    const bool is_blk128 = (out_sum != nullptr);
 
     const uint2 nw_u2 = *reinterpret_cast<G_CPTR(uint2)>(nw_p + lane * 4u);
     const uint16_t* nw_h = reinterpret_cast<const uint16_t*>(&nw_u2);
@@ -692,6 +697,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_norm_gate_fwht_tok_256(
 
         const uint2 z_u2 = *reinterpret_cast<G_CPTR(uint2)>(z_t + base_c);
         const uint16_t* z_h = reinterpret_cast<const uint16_t*>(&z_u2);
+        const uint32_t sw = (sig != nullptr) ? sig[base_c >> 5] : 0u;
         const float y_arr[4] = { y4.x, y4.y, y4.z, y4.w };
         float tmp[4];
         #pragma unroll
@@ -700,14 +706,43 @@ __device__ __forceinline__ void hix2_qwen4_gdn_norm_gate_fwht_tok_256(
                 y_arr[i], inv_rms_y, nw4[i], hix2_h_bits2f(z_h[i]), output_gate_type);
             float v = hix2_h_bits2f(out_h);
             const uint32_t c = base_c + static_cast<uint32_t>(i);
-            if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
-            tmp[i] = v * hix2_rademacher_sign(seed, col_off + c);
+            if (is_blk128) {
+                if (sig != nullptr && ((sw >> (c & 31u)) & 1u) != 0u) v = -v;
+                tmp[i] = v;
+            } else {
+                if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
+                tmp[i] = v * hix2_rademacher_sign(seed, col_off + c);
+            }
         }
         hix2_fwht128_wave32_regs(tmp, lane);
-        *reinterpret_cast<float4*>(lds_tiles + base_c) = make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(tmp[i]));
+        if (is_blk128) {
+            float h_am = fmaxf(fmaxf(fabsf(tmp[0]), fabsf(tmp[1])), fmaxf(fabsf(tmp[2]), fabsf(tmp[3])));
+            h_am = hix2_wave_max_f32(h_am);
+            const float inv = (h_am > 0.0f) ? (127.0f / h_am) : 0.0f;
+            const uint32_t q4 = hix2_v5_pack_i8x4(tmp[0], tmp[1], tmp[2], tmp[3], inv);
+            *reinterpret_cast<G_PTR(uint32_t)>(out_i8_t + base_c) = q4;
+            int32_t sloc =
+                static_cast<int32_t>(static_cast<int8_t>(q4)) +
+                static_cast<int32_t>(static_cast<int8_t>(q4 >> 8)) +
+                static_cast<int32_t>(static_cast<int8_t>(q4 >> 16)) +
+                static_cast<int32_t>(static_cast<int8_t>(q4 >> 24));
+            sloc = hix2_dpp_add_i32_step<1>(sloc);
+            sloc = hix2_dpp_add_i32_step<2>(sloc);
+            sloc = hix2_dpp_add_i32_step<4>(sloc);
+            sloc = hix2_dpp_add_i32_step<8>(sloc);
+            sloc = hix2_dpp_add_i32_step<16>(sloc);
+            if (lane == 0u) {
+                const uint64_t blk_idx = static_cast<uint64_t>(t) * h_v + hv;
+                out_sc[blk_idx] = h_am * (1.0f / 127.0f);
+                out_sum[blk_idx] = sloc;
+            }
+        } else {
+            *reinterpret_cast<float4*>(lds_tiles + base_c) = make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(tmp[i]));
+        }
     }
+    if (is_blk128) return;
     am = hix2_wave_max_f32(am);
     if (lane == 0u) s_am[wave] = am;
     __syncthreads();
@@ -737,8 +772,8 @@ void hix2_qwen4_gdn_norm_gate_fwht_i8(Hix2Qwen4GdnNormGateFwhtArgs args) {
     hix2_qwen4_gdn_norm_gate_fwht_tok_256(
         t, static_cast<uint32_t>(threadIdx.x),
         args.num_v_heads, args.output_gate_type, args.col_off, args.seed, args.eps,
-        args.y_raw_va, args.z_va, args.norm_w_va, args.inv_col_scale_va,
-        args.out_i8_va, args.out_sc_va, lds_tiles, s_am);
+        args.y_raw_va, args.z_va, args.norm_w_va, args.inv_col_scale_va, args.fitq_sign_in_va,
+        args.out_i8_va, args.out_sc_va, args.out_sum_va, lds_tiles, s_am);
 }
 
 template <bool Banked, bool NtState>
@@ -760,8 +795,10 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
     uint64_t z_va,
     uint64_t norm_w_va,
     uint64_t inv_col_scale_va,
+    uint64_t fitq_sign_in_va,
     uint64_t out_i8_va,
     uint64_t out_sc_va,
+    uint64_t out_sum_va,
     uint64_t arrive_ctr_va,
     uint32_t num_k_heads,
     uint32_t num_v_heads,
@@ -912,8 +949,8 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
         hix2_qwen4_gdn_norm_gate_fwht_tok_256(
             static_cast<uint32_t>(toff_b) + ti, tid,
             num_v_heads, output_gate_type, col_off, seed, eps,
-            y_raw_va, z_va, norm_w_va, inv_col_scale_va,
-            out_i8_va, out_sc_va, smem.fwht.lds_tiles, smem.fwht.s_am);
+            y_raw_va, z_va, norm_w_va, inv_col_scale_va, fitq_sign_in_va,
+            out_i8_va, out_sc_va, out_sum_va, smem.fwht.lds_tiles, smem.fwht.s_am);
         if (ti + 1u < m_b) __syncthreads();
     }
     if constexpr (Banked) {
@@ -922,7 +959,15 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
             for (uint32_t h = tid >> 5; h < num_v_heads; h += 8u) {
                 *reinterpret_cast<G_PTR(uint32_t)>(out_i8_va + tok_off + static_cast<uint64_t>(h) * 128u + static_cast<uint64_t>(tid & 31u) * 4u) = 0u;
             }
-            if (tid == 0u) reinterpret_cast<G_PTR(float)>(out_sc_va)[ti] = 0.0f;
+            if (out_sum_va != 0ull) {
+                if (tid < num_v_heads) {
+                    const uint64_t bi_h = static_cast<uint64_t>(ti) * num_v_heads + tid;
+                    reinterpret_cast<G_PTR(float)>(out_sc_va)[bi_h] = 0.0f;
+                    reinterpret_cast<G_PTR(int32_t)>(out_sum_va)[bi_h] = 0;
+                }
+            } else {
+                if (tid == 0u) reinterpret_cast<G_PTR(float)>(out_sc_va)[ti] = 0.0f;
+            }
         }
     }
 }
@@ -943,8 +988,8 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_launch(Hix2Qwe
         hv, by, bi, m_b, static_cast<uint64_t>(args.tok_offs[bi]),
         0u, 1u, args.state_io_vas,
         args.qkv_va, args.a_va, args.b_va, args.a_log_va, args.dt_bias_va,
-        args.y_raw_va, args.z_va, args.norm_w_va, args.inv_col_scale_va,
-        args.out_i8_va, args.out_sc_va, args.arrive_ctr_va,
+        args.y_raw_va, args.z_va, args.norm_w_va, args.inv_col_scale_va, args.fitq_sign_in_va,
+        args.out_i8_va, args.out_sc_va, args.out_sum_va, args.arrive_ctr_va,
         args.num_k_heads, args.num_v_heads, args.update_state, args.output_gate_type,
         args.col_off, args.seed, args.eps, args.q_scale);
 }
@@ -972,8 +1017,8 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_banked_launch(
         hv, by, 0u, args.m_tokens, 0ull,
         args.base_bank, args.num_banks, args.state_bank_vas,
         args.qkv_va, args.a_va, args.b_va, args.a_log_va, args.dt_bias_va,
-        args.y_raw_va, args.z_va, args.norm_w_va, args.inv_col_scale_va,
-        args.out_i8_va, args.out_sc_va, args.arrive_ctr_va,
+        args.y_raw_va, args.z_va, args.norm_w_va, args.inv_col_scale_va, args.fitq_sign_in_va,
+        args.out_i8_va, args.out_sc_va, args.out_sum_va, args.arrive_ctr_va,
         args.num_k_heads, args.num_v_heads, HIX2_QWEN4_GDN_UPDATE_BIT, args.output_gate_type,
         args.col_off, args.seed, args.eps, args.q_scale, padded_m);
 }

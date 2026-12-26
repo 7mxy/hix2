@@ -1395,6 +1395,7 @@ test {
     _ = @import("model/deepseek41/trellismx.zig");
     _ = @import("model/deepseek41/weights.zig");
     _ = @import("model/deepseek41/runner.zig");
+    _ = @import("model/deepseek41/prefill_ring.zig");
     _ = @import("model/deepseek41/engine.zig");
     _ = @import("model/deepseek41/test_indexer_fast.zig");
     _ = @import("model/deepseek41/test_w4a4_prefill.zig");

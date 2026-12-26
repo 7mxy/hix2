@@ -22,6 +22,7 @@ pub const megakernel = @import("megakernel.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
 const mtp_mod = @import("mtp.zig");
 const weights_mod = @import("weights.zig");
+const prefill_ring = @import("prefill_ring.zig");
 const trellismx_mod = @import("trellismx.zig");
 const test_ops = @import("test_ops.zig");
 
@@ -1261,6 +1262,9 @@ pub const Runner = struct {
     dspark_taps_va: u64 = 0,
     rank_dspark_taps_va: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     verify_logits_cap: usize = 1,
+    /// HIX2_DS41_PREFILL_RING: per-rank layer-ahead staging of GTT-cold experts (off by default).
+    prefill_rings: []?prefill_ring.RankRing = &.{},
+    prefill_ring_tried: bool = false,
 
     // Kept for rank-0 scratch accounting compatibility
     scratch_arena: VramArena,
@@ -1972,6 +1976,12 @@ pub const Runner = struct {
 
     pub fn deinit(self: *Runner) void {
         self.cancelPrefetchEngram();
+        if (self.prefill_rings.len > 0) {
+            for (self.prefill_rings, 0..) |*pr, ri| {
+                if (pr.*) |*r| r.deinit(self.ranks[ri].q);
+            }
+            self.allocator.free(self.prefill_rings);
+        }
         for (&self.engram_async_slots) |*st| st.deinit();
         for (&self.decode_graphs) |*gs| gs.deinit(self.allocator);
         for (&self.verify_graphs) |*gs| gs.deinit(self.allocator);
@@ -5517,6 +5527,36 @@ pub const Runner = struct {
         if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
     }
 
+    /// Builds the per-rank prefill rings on first use, then arms them for this step.
+    fn prefillRingBegin(self: *Runner, m_tokens: u32, in_graph: bool) !void {
+        if (!self.prefill_ring_tried) {
+            self.prefill_ring_tried = true;
+            const cfg = prefill_ring.configFromEnv() orelse return;
+            if (self.is_metal or self.rcfg.max_chunk < cfg.min_rows) return;
+            const rings = try self.allocator.alloc(?prefill_ring.RankRing, self.ranks.len);
+            @memset(rings, null);
+            self.prefill_rings = rings;
+            var log_buf: [256]u8 = undefined;
+            for (self.ranks, 0..) |*rk, ri| {
+                const pg = rk.w.expert_pager orelse continue;
+                rings[ri] = prefill_ring.RankRing.init(self.allocator, self.device, pg, cfg) catch |err| blk: {
+                    const msg = std.fmt.bufPrint(&log_buf, "[dsv41-prefill-ring] rank={d} disabled: {s}\n", .{ ri, @errorName(err) }) catch "";
+                    std.debug.print("{s}", .{msg});
+                    break :blk null;
+                };
+                if (rings[ri]) |*r| {
+                    std.debug.print("[dsv41-prefill-ring] rank={d} positions={d} lead={d} slot={d} MiB min_rows={d}\n", .{
+                        ri, r.n_pos, r.cfg.lead, r.slot_bytes >> 20, r.cfg.min_rows,
+                    });
+                }
+            }
+        }
+        if (self.prefill_rings.len == 0) return;
+        for (self.prefill_rings, 0..) |*pr, ri| {
+            if (pr.*) |*r| try r.beginStep(self.ranks[ri].q, if (in_graph) 0 else m_tokens);
+        }
+    }
+
     fn runForwardImpl(
         self: *Runner,
         kv: *KvState,
@@ -5618,6 +5658,7 @@ pub const Runner = struct {
             cur_prev_gates_vas[ri] = rk.prev_gates_va;
         }
         var engram_wkv_prelaunched_li: ?usize = null;
+        try self.prefillRingBegin(m_tokens, parity_graph != null);
         for (0..mc.num_hidden_layers) |li| {
             const l_u32: u32 = @intCast(li);
             // Non-blocking pre-launch of upcoming Engram dequant + sharded wkv once NVMe pread finishes.
@@ -7737,7 +7778,7 @@ pub const Runner = struct {
                     },
                 }
             } else if (!need_wave_host) {
-                for (self.ranks) |*rk| {
+                for (self.ranks, 0..) |*rk, ri| {
                     const lay = &rk.w.layers[li];
                     const n_exp_arg: u32 = switch (lay.experts) {
                         .hi2v6 => |eb| eb.n_experts_local,
@@ -7773,7 +7814,24 @@ pub const Runner = struct {
                         });
                         rids_va = rk.wave_eids_va;
                     }
-                    try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs);
+                    // Prefill ring: same kernels, cold experts read from a VRAM copy.
+                    var ring_ref: ?*prefill_ring.RankRing = null;
+                    var lay_ring: weights_mod.LayerWeights = undefined;
+                    var lay_use = lay;
+                    if (ri < self.prefill_rings.len and lay.experts == .hi2v6) {
+                        if (self.prefill_rings[ri]) |*pr| {
+                            if (try pr.enterLayer(rk.q, li)) |d| {
+                                lay_ring = lay.*;
+                                lay_ring.experts.hi2v6.w1_descs_va = d.w1;
+                                lay_ring.experts.hi2v6.w3_descs_va = d.w3;
+                                lay_ring.experts.hi2v6.w2_descs_va = d.w2;
+                                lay_use = &lay_ring;
+                                ring_ref = pr;
+                            }
+                        }
+                    }
+                    try self.submitRdnaRoutedMoeDispatch(rk, lay_use, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs);
+                    if (ring_ref) |pr| try pr.leaveLayer(rk.q, li);
                 }
             } else {
                 // Offloaded or EP wave-partitioned dispatch across ranks.

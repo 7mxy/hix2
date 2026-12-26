@@ -103,6 +103,7 @@ pub const Names = struct {
     pub const p2p_hier_prefill_mode: [:0]const u8 = "HIX2_P2P_HIER_PREFILL_MODE";
     pub const dsv41_i8_idx: [:0]const u8 = "HIX2_DSV41_I8_IDX";
     pub const dsv41_kv_i8: [:0]const u8 = "HIX2_DSV41_KV_I8";
+    pub const ds41_prompt_tail: [:0]const u8 = "HIX2_DS41_PROMPT_TAIL";
     pub const dsv41_mega: [:0]const u8 = "HIX2_DSV41_MEGA";
     pub const kir_prefetch: [:0]const u8 = "HIX2_KIR_PREFETCH";
     pub const dsv41_prefill_profile: [:0]const u8 = "HIX2_DSV41_PREFILL_PROFILE";
@@ -178,6 +179,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.p2p_hier_prefill_mode, .subsystem = .sched, .values = "auto|raw", .default_value = "auto", .description = "Cross-island wire encoding for hierarchical prefill AllReduce (auto=FP16 cross-island wire with FP32 accumulation and a per-vector overflow ballot mask (scaled FP16 values), mode=3; raw|f32=strict FP32 cross-island wire mode=2; coded_u4 and int8_g32 excluded from runtime TP)" },
     .{ .name = Names.dsv41_i8_idx, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 sdot4 BM64 indexer scoring on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_kv_i8, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 per-32 compressed main KV + split-K MQA8 MLA on DeepSeek-V4.1 RDNA (A/B toggle)" },
+    .{ .name = Names.ds41_prompt_tail, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Stop cold DeepSeek-V4.1 prefill chunks after the last shared KV owner when a full-depth prompt tail follows (RDNA A/B toggle)" },
     .{ .name = Names.dsv41_mega, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Persistent Wave32 decode megakernel on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_prefill_profile, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Print per-phase chunk latency breakdown (incl. AR1/AR2) for prefill chunks m>=16 (opt-in)" },
     .{ .name = Names.w4a4_prefill, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Opt-in W4A4 prefill GEMM (v_dot8_i32_i4 on gfx1030, v_wmma_iu4 on gfx1100; default OFF)" },

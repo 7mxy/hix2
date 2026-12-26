@@ -5528,7 +5528,7 @@ pub const Runner = struct {
     }
 
     /// Builds the per-rank prefill rings on first use, then arms them for this step.
-    fn prefillRingBegin(self: *Runner, m_tokens: u32, in_graph: bool) !void {
+    fn prefillRingBegin(self: *Runner, m_tokens: u32, in_graph: bool, layer_count: usize) !void {
         if (!self.prefill_ring_tried) {
             self.prefill_ring_tried = true;
             const cfg = prefill_ring.configFromEnv() orelse return;
@@ -5553,7 +5553,7 @@ pub const Runner = struct {
         }
         if (self.prefill_rings.len == 0) return;
         for (self.prefill_rings, 0..) |*pr, ri| {
-            if (pr.*) |*r| try r.beginStep(self.ranks[ri].q, if (in_graph) 0 else m_tokens);
+            if (pr.*) |*r| try r.beginStep(self.ranks[ri].q, if (in_graph) 0 else m_tokens, layer_count);
         }
     }
 
@@ -5570,6 +5570,7 @@ pub const Runner = struct {
         engram_async: ?*const AsyncEngramState,
         allow_engram_prelaunch: bool,
         batch_slots_opt: ?[]const BatchSlotRef,
+        prefix_layers: ?usize,
     ) !void {
         var cur_seg: u8 = 0;
         var seg_splits: [2]usize = .{ 0, 0 };
@@ -5658,15 +5659,16 @@ pub const Runner = struct {
             cur_prev_gates_vas[ri] = rk.prev_gates_va;
         }
         var engram_wkv_prelaunched_li: ?usize = null;
-        try self.prefillRingBegin(m_tokens, parity_graph != null);
-        for (0..mc.num_hidden_layers) |li| {
+        const layer_count = prefix_layers orelse mc.num_hidden_layers;
+        try self.prefillRingBegin(m_tokens, parity_graph != null, layer_count);
+        for (0..layer_count) |li| {
             const l_u32: u32 = @intCast(li);
             // Non-blocking pre-launch of upcoming Engram dequant + sharded wkv once NVMe pread finishes.
             // Keeps allGatherRowsF16Async and engram_gate_k strictly at the Engram layer itself.
             if (engram_wkv_prelaunched_li == null and allow_engram_prelaunch and !self.is_metal and !self.rcfg.allow_no_engram and self.ranks[0].w.layers[li].engram == null) {
                 prelaunch: {
                     var cand_opt: ?usize = null;
-                    for (li + 1..mc.num_hidden_layers) |cli| {
+                    for (li + 1..layer_count) |cli| {
                         if (self.ranks[0].w.layers[cli].engram != null) {
                             cand_opt = cli;
                             break;
@@ -8012,6 +8014,8 @@ pub const Runner = struct {
             has_prev = true;
         }
 
+        if (prefix_layers != null) return;
+
         // Collapse 4 streams (last token or all verify tokens) + final norm + LM head + greedy argmax
         const rk0 = &self.ranks[0];
         const n_out: u32 = if (want_all_logits) m_tokens else 1;
@@ -8800,12 +8804,52 @@ pub const Runner = struct {
         capture_dspark_taps: bool,
         next_prefetch: ?EngramPrefetchHint,
     ) !u32 {
+        return (try self.forwardStepImpl(kv, tokens, start_pos, ngram_opt, capture_dspark_taps, next_prefetch, null)).?;
+    }
+
+    pub fn forwardPromptPrefix(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        next_prefetch: ?EngramPrefetchHint,
+        prefix_layers: usize,
+    ) !void {
+        const mc = &self.ranks[0].w.mc;
+        if (prefix_layers == 0 or prefix_layers >= mc.num_hidden_layers) return error.InvalidArgs;
+        if (start_pos == 0) {
+            // The first full-depth chunk can read these windows while rebuilding them.
+            const layer_bytes = @as(usize, kv.window_cap) * mc.head_dim * @sizeOf(u16);
+            const size = (mc.num_hidden_layers - prefix_layers) * layer_bytes;
+            for (kv.ranks[0..kv.n_ranks]) |*rkv| {
+                const va = rkv.window_va + prefix_layers * layer_bytes;
+                try rkv.arena.zeroSlice(self.allocator, self.device, .{
+                    .va = va,
+                    .offset = @intCast(va - rkv.arena.buf.va),
+                    .size = size,
+                });
+            }
+        }
+        _ = try self.forwardStepImpl(kv, tokens, start_pos, ngram_opt, false, next_prefetch, prefix_layers);
+    }
+
+    fn forwardStepImpl(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        capture_dspark_taps: bool,
+        next_prefetch: ?EngramPrefetchHint,
+        prefix_layers: ?usize,
+    ) !?u32 {
         self.refreshProfToggle();
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
         const allow_graph = !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null or rk0.w.expert_pager.?.isStaticResident()) and (!self.is_metal or self.ranks.len == 1);
         const graph_taps = (self.dspark_taps_va != 0);
-        const use_graph = (allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
+        const use_graph = (prefix_layers == null and allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
         const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or ((tokens.len >= 2 or use_graph) and self.ranks.len == 1)));
         var active_buf: u1 = 0;
         var has_async = false;
@@ -8835,7 +8879,7 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
 
-        if (tokens.len == 1 and self.isMegaEnabled(kv)) {
+        if (prefix_layers == null and tokens.len == 1 and self.isMegaEnabled(kv)) {
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -8864,7 +8908,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null, null);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -8895,10 +8939,10 @@ pub const Runner = struct {
                 if (self.tp_group) |*tp| try tp.checkAbort();
             }
         } else {
-            if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
+            if (prefix_layers == null and self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
                 return error.EagerDecodeForbidden;
             }
-            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null);
+            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, prefix_layers);
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -8916,6 +8960,8 @@ pub const Runner = struct {
                 try self.syncAll();
             }
         }
+
+        if (prefix_layers != null) return null;
 
         var next_tok: u32 = 0;
         try rk0.scratch_arena.copyOut(self.device, std.mem.asBytes(&next_tok), .{
@@ -8961,7 +9007,7 @@ pub const Runner = struct {
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
-        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots);
+        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, null);
         if (has_async) {
             if (async_ptr) |ap| ap.waitIdle();
             has_async = false;
@@ -9071,7 +9117,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null, null);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -9105,7 +9151,7 @@ pub const Runner = struct {
             if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
-            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null);
+            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null, null);
             if (self.ranks.len == 1) {
                 try self.syncRank(rk0);
             } else {

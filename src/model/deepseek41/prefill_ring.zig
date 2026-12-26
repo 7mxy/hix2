@@ -176,6 +176,7 @@ pub const RankRing = struct {
     sdma_issued: []bool,
     step_sig: hal.Signal,
     active: bool = false,
+    active_positions: usize = 0,
     next_leave: usize = 0,
     stats: Stats = .{},
 
@@ -340,21 +341,26 @@ pub const RankRing = struct {
     }
 
     /// Call once per forward, before the layer loop.
-    pub fn beginStep(self: *RankRing, q: hal.QueueHandle, m_tokens: u32) !void {
+    pub fn beginStep(self: *RankRing, q: hal.QueueHandle, m_tokens: u32, layer_count: usize) !void {
         try self.drain(q);
         if (m_tokens < self.cfg.min_rows) return;
         if (!self.dev.sdmaSupported(self.dev_idx, .bulk)) return;
+        self.active_positions = 0;
+        for (self.layer_pos[0..@min(layer_count, self.layer_pos.len)]) |pos| {
+            if (pos >= 0) self.active_positions += 1;
+        }
+        if (self.active_positions == 0) return;
         self.active = true;
         self.next_leave = 0;
         self.stats.steps += 1;
-        const prime = @min(self.cfg.lead, self.n_pos);
+        const prime = @min(self.cfg.lead, self.active_positions);
         for (0..prime) |p| try self.issueCopy(p, &.{});
     }
 
     fn leavePos(self: *RankRing, q: hal.QueueHandle, p: usize) !void {
         try self.dev.submitBarrierEx(q, &.{}, &self.moe_done[p], .{ .barrier = true, .acquire = .agent, .release = .system });
         const nxt = p + self.cfg.lead;
-        if (nxt < self.n_pos) try self.issueCopy(nxt, &.{self.moe_done[p]});
+        if (nxt < self.active_positions) try self.issueCopy(nxt, &.{self.moe_done[p]});
         self.next_leave = p + 1;
     }
 
@@ -365,7 +371,7 @@ pub const RankRing = struct {
         const pi = self.layer_pos[li];
         if (pi < 0) return null;
         const p: usize = @intCast(pi);
-        if (p < self.next_leave) return null; // already closed (out-of-order call)
+        if (p < self.next_leave or p >= self.active_positions) return null;
         while (self.next_leave < p) {
             self.stats.skipped_leaves += 1;
             try self.leavePos(q, self.next_leave);
@@ -651,11 +657,11 @@ test "prefill_ring: ring copies the GTT bytes and the protocol never waits on an
 
     const q = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
     // Short chunk: ring stays off.
-    try ring.beginStep(q, 16);
+    try ring.beginStep(q, 16, ring.layer_pos.len);
     try testing.expect((try ring.enterLayer(q, 0)) == null);
 
     // Long chunk; layer 3 "skips" its leave (MoE not run) to test catch-up.
-    try ring.beginStep(q, 4096);
+    try ring.beginStep(q, 4096, ring.layer_pos.len);
     for (0..n_layers) |li| {
         const d = try ring.enterLayer(q, li);
         if (li == 2) {
@@ -680,6 +686,11 @@ test "prefill_ring: ring copies the GTT bytes and the protocol never waits on an
     try testing.expectEqual(@as(u64, 1), ring.stats.skipped_leaves);
     try testing.expectEqual(@as(u64, 4), ring.stats.layers_staged);
     // Next step drains and re-primes cleanly.
-    try ring.beginStep(q, 4096);
+    try ring.beginStep(q, 4096, ring.layer_pos.len);
     try testing.expectEqual(@as(u64, 6), ring.stats.layers_staged);
+    try ring.beginStep(q, 4096, 1);
+    try testing.expect((try ring.enterLayer(q, 0)) != null);
+    try ring.leaveLayer(q, 0);
+    try testing.expect((try ring.enterLayer(q, 1)) == null);
+    try testing.expectEqual(@as(u64, 7), ring.stats.layers_staged);
 }

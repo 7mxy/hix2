@@ -2353,15 +2353,27 @@ pub const Runner = struct {
         try self.computeEngramRowIds(er, tokens, start_pos, ngram_opt, batch_slots_opt, 0, slot_stride);
         const ea0 = rk0.engram_arena orelse return error.MissingHostPtr;
         const ea0_host = ea0.buf.host_ptr orelse return error.MissingHostPtr;
-        for (0..er.layout.n_layers) |es| {
+        // All Engram layers' rows in one round (one storage round trip, not one per layer).
+        var reqs: [engram_mod.MAX_ENGRAM_LAYERS]engram_mod.EngramNvmeStore.GatherReq = undefined;
+        const n_eng = @min(er.layout.n_layers, engram_mod.MAX_ENGRAM_LAYERS);
+        for (0..n_eng) |es| {
             const tbl = er.nvme.tables[es] orelse return error.MissingEngramWeights;
             const n_cols = er.layout.layers[es].n_hash_cols;
-            const row_ids = self.engram_row_ids_host[es * slot_stride ..][0 .. m_tokens * n_cols];
             const q_buf = ea0_host + rk0.engram_raw_q_s[0][es].offset;
             const sc_buf = ea0_host + rk0.engram_raw_sc_s[0][es].offset;
-            const q_bytes = m_tokens * n_cols * tbl.head_dim;
-            const sc_bytes = m_tokens * n_cols * tbl.n_scales;
-            try er.nvme.gatherRows(es, row_ids, q_buf[0..q_bytes], sc_buf[0..sc_bytes]);
+            reqs[es] = .{
+                .slot = es,
+                .row_ids = self.engram_row_ids_host[es * slot_stride ..][0 .. m_tokens * n_cols],
+                .out_q = q_buf[0 .. m_tokens * n_cols * tbl.head_dim],
+                .out_sc = sc_buf[0 .. m_tokens * n_cols * tbl.n_scales],
+            };
+        }
+        try er.nvme.gatherRowsMulti(reqs[0..n_eng]);
+        for (0..n_eng) |es| {
+            const q_buf = reqs[es].out_q.ptr;
+            const sc_buf = reqs[es].out_sc.ptr;
+            const q_bytes = reqs[es].out_q.len;
+            const sc_bytes = reqs[es].out_sc.len;
             for (self.ranks[1..]) |*rk| {
                 const ea = rk.engram_arena orelse return error.MissingHostPtr;
                 const ea_host = ea.buf.host_ptr orelse return error.MissingHostPtr;

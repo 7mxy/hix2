@@ -518,6 +518,11 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_moe_adaptive_skip_f32", .max_vgprs = "48", .require_insns = &.{"v_permlanex16_b32"}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/spotlight_gqa_kir.hip", "spotlight_gqa_kir", isa_audit_step, &.{
+        .{ .name = "hix2_spotlight_gqa_lse_f16", .max_vgprs = "80", .max_sgprs = "96", .require_insns = &.{ DOT2_F16, "v_permlanex16_b32" }, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_spotlight_gqa_accum_f16", .max_vgprs = "80", .max_sgprs = "96", .require_insns = &.{ DOT2_F16, "v_permlanex16_b32" }, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/hi2_gemv.hip", "hi2_gemv", isa_audit_step, &.{
         .{
             .name = "hix2_hi2_gemv_f16",

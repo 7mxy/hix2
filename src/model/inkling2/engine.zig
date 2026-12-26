@@ -14,6 +14,7 @@ const vision = @import("vision.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const backend_mod = @import("../backend.zig");
+const spotlight_head_mod = @import("../spotlight_head.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const PagerMod = @import("kv_conv_pager.zig");
 const ArenaMod = @import("../../mem/arena.zig");
@@ -33,6 +34,143 @@ pub const MAX_SNAPSHOTS_LIMIT: usize = 128;
 pub const MAX_SEQ_LEN_LIMIT: usize = 1_048_576;
 pub const TokenDelta = backend_mod.TokenDelta;
 pub const VIS_OUT_SLOTS: usize = 4;
+
+pub const SPOTLIGHT_NUM_FULL_VISITS: usize = PagerMod.FULL_VISIT_INDICES.len;
+pub const SPOTLIGHT_NUM_Q_HEADS: usize = cfg.num_attention_heads;
+
+comptime {
+    if (@sizeOf(abi.Hix2SpotlightGqaArgs) != 160) {
+        @compileError("Hix2SpotlightGqaArgs size mismatch with abi/common/hix2_spotlight_gqa_abi.h");
+    }
+}
+
+pub const SpotlightGqaKernels = struct {
+    lse_f16: hal.KernelDesc,
+    accum_f16: hal.KernelDesc,
+};
+
+pub const SpotlightGqaLayerParams = struct {
+    visit_idx: usize,
+    q_va: u64,
+    q_scale_va: u64 = 0,
+    kv_pool_va: u64,
+    kv_host_pool_va: u64 = 0,
+    kv_res_va: u64 = 0,
+    kv_res_count: u32 = 0,
+    block_table_va: u64,
+    lse_l2_va: u64,
+    head_weights_va: u64 = 0,
+    head_inv_temps_va: u64 = 0,
+    sinks_va: u64 = 0,
+    out_scores_va: u64,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    kv_mode: PagerMod.KvCacheMode,
+    q_m: u32,
+    q_pos_start: u32,
+    ctx_start: u32,
+    ctx_len: u32,
+    inv_q_total: f32,
+};
+
+pub fn loadSpotlightGqaKernelsForDev(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    dev_idx: u32,
+) !SpotlightGqaKernels {
+    const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "spotlight_gqa_kir.hsaco");
+    return .{
+        .lse_f16 = try device.getKernel(mod, "hix2_spotlight_gqa_lse_f16"),
+        .accum_f16 = try device.getKernel(mod, "hix2_spotlight_gqa_accum_f16"),
+    };
+}
+
+pub fn validateSpotlightHeadShape(sh: *const spotlight_head_mod.SpotlightHead) !void {
+    if (sh.n_global_layers != SPOTLIGHT_NUM_FULL_VISITS or sh.n_q_heads != SPOTLIGHT_NUM_Q_HEADS) {
+        return error.InvalidSpotlightHeadShape;
+    }
+}
+
+pub fn validateSpotlightKvMode(kv_mode: PagerMod.KvCacheMode) !void {
+    switch (kv_mode) {
+        .fp16, .int8_per32 => {},
+    }
+}
+
+pub fn fullVisitSubIdx(visit_idx: usize) ?usize {
+    for (PagerMod.FULL_VISIT_INDICES, 0..) |fv, sub_i| {
+        if (fv == visit_idx) return sub_i;
+    }
+    return null;
+}
+
+pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaArgs {
+    if (fullVisitSubIdx(p.visit_idx) == null) return error.InvalidSpotlightRequest;
+    try validateSpotlightKvMode(p.kv_mode);
+    if (p.num_q_heads == 0 or p.num_kv_heads == 0 or (p.num_q_heads % p.num_kv_heads) != 0) {
+        return error.InvalidSpotlightRequest;
+    }
+    if (p.q_m == 0 or p.ctx_len == 0 or p.q_va == 0 or p.kv_pool_va == 0 or p.lse_l2_va == 0 or p.out_scores_va == 0) {
+        return error.InvalidSpotlightRequest;
+    }
+    if (!std.math.isFinite(p.inv_q_total) or p.inv_q_total <= 0.0) {
+        return error.InvalidSpotlightRequest;
+    }
+    return .{
+        .q_va = p.q_va,
+        .q_scale_va = p.q_scale_va,
+        .kv_pool_va = p.kv_pool_va,
+        .kv_host_pool_va = p.kv_host_pool_va,
+        .kv_res_va = p.kv_res_va,
+        .block_table_va = p.block_table_va,
+        .lse_l2_va = p.lse_l2_va,
+        .head_weights_va = p.head_weights_va,
+        .head_inv_temps_va = p.head_inv_temps_va,
+        .sinks_va = p.sinks_va,
+        .out_scores_va = p.out_scores_va,
+        .num_q_heads = p.num_q_heads,
+        .num_kv_heads = p.num_kv_heads,
+        .head_dim = cfg.head_dim,
+        .block_size = PagerMod.BLOCK_SIZE,
+        .kv_mode = switch (p.kv_mode) {
+            .fp16 => abi.HIX2_SPOTLIGHT_GQA_KV_MODE_FP16,
+            .int8_per32 => abi.HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PER32,
+        },
+        .kv_layout = abi.HIX2_SPOTLIGHT_GQA_KV_TOKEN_MAJOR,
+        .window = 0,
+        .q_m = p.q_m,
+        .q_pos_start = p.q_pos_start,
+        .ctx_start = p.ctx_start,
+        .ctx_len = p.ctx_len,
+        .kv_res_count = p.kv_res_count,
+        .attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim))),
+        .qk_clip = cfg.qk_l2_clip_threshold,
+        .q_log_alpha = cfg.log_scaling_alpha,
+        .q_log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+        .inv_q_total = p.inv_q_total,
+        .pad = 0,
+    };
+}
+
+pub fn submitSpotlightGqaLayer(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sk: SpotlightGqaKernels,
+    args: *const abi.Hix2SpotlightGqaArgs,
+    opts: hal.DispatchOpts,
+) !void {
+    const weighted = (args.head_weights_va != 0);
+    const lse_grid: [3]u32 = .{ args.q_m, args.num_q_heads, 1 };
+    const accum_grid: [3]u32 = .{ args.ctx_len, if (weighted) 1 else args.num_q_heads, 1 };
+    const block: [3]u32 = .{ 32, 1, 1 };
+    try device.submitKernelEx(q, sk.lse_f16, lse_grid, block, 0, std.mem.asBytes(args), null, opts);
+    try device.submitKernelEx(q, sk.accum_f16, accum_grid, block, 0, std.mem.asBytes(args), null, .{
+        .barrier = true,
+        .flush_doorbell = opts.flush_doorbell,
+    });
+}
 
 pub const DenseMode = enum {
     auto,
@@ -340,6 +478,10 @@ pub const ContinuousBatchEngine = struct {
     tp: ?TpRuntime = null,
     mixed_policy: chunk_policy.MixedBatchPolicy,
     prof: ?*prof_mod.ProfSession = null,
+    // Host-only optional Spotlight sidecar head (~80 KB, 0 VRAM during chat).
+    spotlight_head: ?spotlight_head_mod.SpotlightHead = null,
+    // Lazily loaded shared Wave32 GQA Spotlight kernels (`spotlight_gqa_kir.hsaco`).
+    spotlight_k: [abi.HIX2_TP_MAX_WORLD]?SpotlightGqaKernels = @splat(null),
 
     fn allocEngineSlices(allocator: std.mem.Allocator, max_active_seqs: usize, max_snapshots: usize) !struct {
         slots: []ActiveRequest,
@@ -883,6 +1025,10 @@ pub const ContinuousBatchEngine = struct {
             self.prof = null;
         }
         self.clearRadixCache();
+        if (self.spotlight_head) |*sh| {
+            sh.deinit();
+            self.spotlight_head = null;
+        }
         for (&self.conv_zero_descs) |*cz_opt| {
             if (cz_opt.*) |buf| {
                 self.device.freeMem(buf);
@@ -1018,6 +1164,150 @@ pub const ContinuousBatchEngine = struct {
 
     pub fn backend(self: *ContinuousBatchEngine) backend_mod.EngineBackend {
         return backend_mod.EngineBackend.from(@This(), self);
+    }
+
+    pub fn setSpotlightHead(self: *ContinuousBatchEngine, sh: spotlight_head_mod.SpotlightHead) !void {
+        try validateSpotlightHeadShape(&sh);
+        if (self.spotlight_head) |*old| old.deinit();
+        self.spotlight_head = sh;
+    }
+
+    pub fn loadSpotlightHead(self: *ContinuousBatchEngine, io: std.Io, path: []const u8) !void {
+        var sh = try spotlight_head_mod.SpotlightHead.loadFromFileForShape(
+            self.allocator,
+            io,
+            path,
+            SPOTLIGHT_NUM_FULL_VISITS,
+            SPOTLIGHT_NUM_Q_HEADS,
+        );
+        errdefer sh.deinit();
+        try self.setSpotlightHead(sh);
+    }
+
+    pub fn loadSpotlightHeadFromSlice(self: *ContinuousBatchEngine, data: []const u8) !void {
+        var sh = try spotlight_head_mod.SpotlightHead.loadFromSliceForShape(
+            self.allocator,
+            data,
+            SPOTLIGHT_NUM_FULL_VISITS,
+            SPOTLIGHT_NUM_Q_HEADS,
+        );
+        errdefer sh.deinit();
+        try self.setSpotlightHead(sh);
+    }
+
+    pub fn loadSpotlightKernels(self: *ContinuousBatchEngine, io: std.Io, hsaco_dir: []const u8) !void {
+        try validateSpotlightKvMode(self.kv_mode);
+        const k0 = try loadSpotlightGqaKernelsForDev(self.allocator, io, self.device, hsaco_dir, self.q.dev_idx);
+        var loaded: [abi.HIX2_TP_MAX_WORLD]?SpotlightGqaKernels = @splat(null);
+        loaded[0] = k0;
+        if (self.tp) |*tp| {
+            const w: usize = @intCast(tp.world);
+            for (1..w) |r| {
+                loaded[r] = try loadSpotlightGqaKernelsForDev(self.allocator, io, self.device, hsaco_dir, @intCast(r));
+            }
+        }
+        self.spotlight_k = loaded;
+    }
+
+    pub fn supportsSpotlight(self: *const ContinuousBatchEngine) bool {
+        _ = self;
+        // Follow-up `prefill.zig` PR wires `spotlightScore()` via `scoreQueryVisitQ` and enables this.
+        return false;
+    }
+
+    pub fn validateSpotlightRequest(self: *const ContinuousBatchEngine, req: backend_mod.SpotlightRequest) !void {
+        try validateSpotlightKvMode(self.kv_mode);
+        if (self.spotlight_head) |*sh| {
+            try validateSpotlightHeadShape(sh);
+        }
+        const prefix_len = req.prefix_tokens.len;
+        if (prefix_len == 0 or req.queries.len == 0 or
+            req.ctx_tok_end <= req.ctx_tok_start or
+            req.ctx_tok_end > prefix_len or
+            req.heads.len > backend_mod.MAX_SPOTLIGHT_HEADS)
+        {
+            return error.InvalidSpotlightRequest;
+        }
+        const max_seq = self.m.pager.max_seq_len;
+        for (req.queries) |qr| {
+            const q_end = qr.resolvedEnd();
+            if (qr.tokens.len == 0 or qr.probe_start >= q_end or q_end > qr.tokens.len or
+                prefix_len + qr.tokens.len > max_seq)
+            {
+                return error.InvalidSpotlightRequest;
+            }
+        }
+        const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
+        if (self.spotlight_head != null and req.heads.len == 0) {
+            try self.spotlight_head.?.validateContextLimitForMaxSeq(ctx_len, req.num_lines, max_seq);
+        }
+        if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
+            return error.InvalidSpotlightRequest;
+        }
+    }
+
+    /// Launches shared `hix2-kir` GQA Spotlight LSE + accum kernels for one Inkling-2
+    /// full-attention visit (`v in PagerMod.FULL_VISIT_INDICES`). Requires caller to
+    /// supply the visit's `q_raw_va` (e.g. from the forthcoming `prefill.zig` visit hook).
+    pub fn scoreQueryVisitQ(
+        self: *ContinuousBatchEngine,
+        rank: usize,
+        q_handle: hal.QueueHandle,
+        visit_idx: usize,
+        seq_idx: usize,
+        q_raw_va: u64,
+        q_m: u32,
+        q_pos_start: u32,
+        ctx_start: u32,
+        ctx_len: u32,
+        lse_l2_va: u64,
+        head_weights_va: u64,
+        head_inv_temps_va: u64,
+        sinks_va: u64,
+        out_scores_va: u64,
+        inv_q_total: f32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const sk = self.spotlight_k[rank] orelse return error.SpotlightNotSupported;
+        const m_ptr: *const decode.MegaModel = if (rank == 0) &self.m else blk: {
+            const tp = if (self.tp) |*t| t else return error.InvalidArgs;
+            if (rank >= @as(usize, @intCast(tp.world))) return error.InvalidArgs;
+            break :blk &tp.models[rank];
+        };
+        const ve = PagerMod.VISIT_TABLE[visit_idx];
+        const lay = &m_ptr.layer_descs[ve.layer_idx];
+        const args = try buildSpotlightGqaArgs(.{
+            .visit_idx = visit_idx,
+            .q_va = q_raw_va,
+            .q_scale_va = lay.q_scale_va,
+            .kv_pool_va = m_ptr.visit_descs[visit_idx].kv_pool_va,
+            .block_table_va = m_ptr.pager.blockTableVaForSeq(visit_idx, seq_idx),
+            .lse_l2_va = lse_l2_va,
+            .head_weights_va = head_weights_va,
+            .head_inv_temps_va = head_inv_temps_va,
+            .sinks_va = sinks_va,
+            .out_scores_va = out_scores_va,
+            .num_q_heads = m_ptr.num_heads,
+            .num_kv_heads = m_ptr.num_kv_heads,
+            .kv_mode = self.kv_mode,
+            .q_m = q_m,
+            .q_pos_start = q_pos_start,
+            .ctx_start = ctx_start,
+            .ctx_len = ctx_len,
+            .inv_q_total = inv_q_total,
+        });
+        try submitSpotlightGqaLayer(self.device, q_handle, sk, &args, opts);
+    }
+
+    pub fn spotlightScore(
+        self: *ContinuousBatchEngine,
+        allocator: std.mem.Allocator,
+        req: backend_mod.SpotlightRequest,
+    ) anyerror!backend_mod.SpotlightResult {
+        _ = allocator;
+        try self.validateSpotlightRequest(req);
+        // Fail-closed until the follow-up `prefill.zig` PR wires the per-visit Q capture hook.
+        return error.SpotlightNotSupported;
     }
 
     pub fn hasActiveWork(self: *const ContinuousBatchEngine) bool {
@@ -3327,4 +3617,91 @@ test "Inkling2 clamps KV ensure lookahead at block-aligned max_seq_len and check
     const pos_before: usize = 4094;
     try std.testing.expect(!ContinuousBatchEngine.isTokenLengthLimitReached(1, 16384, pos_before + 1, 4096));
     try std.testing.expect(ContinuousBatchEngine.isTokenLengthLimitReached(2, 16384, pos_before + 2, 4096));
+}
+
+test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 160), @sizeOf(abi.Hix2SpotlightGqaArgs));
+    try std.testing.expectEqual(@as(usize, 8), SPOTLIGHT_NUM_FULL_VISITS);
+    try std.testing.expectEqual(@as(usize, 24), SPOTLIGHT_NUM_Q_HEADS);
+
+    // Full-visit mapping matches Inkling-2's 8 global attention visits only.
+    try std.testing.expectEqual(@as(?usize, 0), fullVisitSubIdx(5));
+    try std.testing.expectEqual(@as(?usize, 7), fullVisitSubIdx(47));
+    try std.testing.expectEqual(@as(?usize, null), fullVisitSubIdx(0));
+    try std.testing.expectEqual(@as(?usize, null), fullVisitSubIdx(10));
+
+    // Reject sliding-layer visit index and invalid shapes fail-closed.
+    try std.testing.expectError(error.InvalidSpotlightRequest, buildSpotlightGqaArgs(.{
+        .visit_idx = 0,
+        .q_va = 0x1000,
+        .kv_pool_va = 0x2000,
+        .block_table_va = 0x3000,
+        .lse_l2_va = 0x4000,
+        .sinks_va = 0x4800,
+        .out_scores_va = 0x5000,
+        .num_q_heads = 24,
+        .num_kv_heads = 8,
+        .kv_mode = .int8_per32,
+        .q_m = 4,
+        .q_pos_start = 100,
+        .ctx_start = 0,
+        .ctx_len = 64,
+        .inv_q_total = 0.25,
+    }));
+
+    const args = try buildSpotlightGqaArgs(.{
+        .visit_idx = 47,
+        .q_va = 0x1000,
+        .q_scale_va = 0x1500,
+        .kv_pool_va = 0x2000,
+        .block_table_va = 0x3000,
+        .lse_l2_va = 0x4000,
+        .sinks_va = 0x4800,
+        .out_scores_va = 0x5000,
+        .num_q_heads = 24,
+        .num_kv_heads = 8,
+        .kv_mode = .int8_per32,
+        .q_m = 4,
+        .q_pos_start = 100,
+        .ctx_start = 0,
+        .ctx_len = 64,
+        .inv_q_total = 0.25,
+    });
+    try std.testing.expectEqual(abi.HIX2_SPOTLIGHT_GQA_KV_TOKEN_MAJOR, args.kv_layout);
+    try std.testing.expectEqual(abi.HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PER32, args.kv_mode);
+    try std.testing.expectEqual(@as(u64, 0x4800), args.sinks_va);
+    try std.testing.expectEqual(cfg.head_dim, args.head_dim);
+    try std.testing.expectEqual(@as(u32, 0), args.window);
+    try std.testing.expectApproxEqAbs(cfg.log_scaling_alpha, args.q_log_alpha, 1e-6);
+    try std.testing.expectApproxEqAbs(cfg.qk_l2_clip_threshold, args.qk_clip, 1e-4);
+
+    // Mismatched adapter shape [6, 16] fails closed; exact [8, 24] passes.
+    var bad_hw: [6 * 16]f32 = @splat(1.0 / 96.0);
+    const bad_st = try spotlight_head_mod.appendTestSafetensors(a, &.{
+        .{ .name = "head_weights", .shape = &.{ 6, 16 }, .vals = &bad_hw },
+    });
+    defer a.free(bad_st);
+    var bad_sh = try spotlight_head_mod.SpotlightHead.loadFromSliceForShape(a, bad_st, 6, 16);
+    defer bad_sh.deinit();
+    try std.testing.expectError(error.InvalidSpotlightHeadShape, validateSpotlightHeadShape(&bad_sh));
+
+    var good_hw: [SPOTLIGHT_NUM_FULL_VISITS * SPOTLIGHT_NUM_Q_HEADS]f32 = @splat(1.0 / 192.0);
+    const good_st = try spotlight_head_mod.appendTestSafetensors(a, &.{
+        .{ .name = "head_weights", .shape = &.{ SPOTLIGHT_NUM_FULL_VISITS, SPOTLIGHT_NUM_Q_HEADS }, .vals = &good_hw },
+    });
+    defer a.free(good_st);
+    var good_sh = try spotlight_head_mod.SpotlightHead.loadFromSliceForShape(a, good_st, SPOTLIGHT_NUM_FULL_VISITS, SPOTLIGHT_NUM_Q_HEADS);
+    defer good_sh.deinit();
+    try validateSpotlightHeadShape(&good_sh);
+
+    // Compile-check EngineBackend vtable exports and confirm fail-closed reporting.
+    _ = &ContinuousBatchEngine.supportsSpotlight;
+    _ = &ContinuousBatchEngine.spotlightScore;
+    _ = &ContinuousBatchEngine.loadSpotlightKernels;
+    _ = &ContinuousBatchEngine.scoreQueryVisitQ;
+    var dummy_eng: ContinuousBatchEngine = undefined;
+    dummy_eng.spotlight_k = @splat(null);
+    dummy_eng.spotlight_head = null;
+    try std.testing.expect(!dummy_eng.supportsSpotlight());
 }

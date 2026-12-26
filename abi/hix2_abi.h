@@ -8,6 +8,7 @@
 #include "common/hix2_hi2_v7_abi.h"
 #include "common/hix2_solospec_abi.h"
 #include "common/hix2_spec_abi.h"
+#include "common/hix2_spotlight_gqa_abi.h"
 #include "glimmer/hix2_glimmer_abi.h"
 #include "inkling2/hix2_inkling2_abi.h"
 #include "qwen4/hix2_qwen4_abi.h"

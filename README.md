@@ -7,7 +7,7 @@ Serves text, vision, video, audio, speech, context-pruning, and decision models 
 
 - **No ROCm runtime:** Talks directly to Linux `/dev/kfd` and ships as a `17 MB` static binary or `28.9 MB` distroless image.
 - **Fast native execution:** Ahead-of-time Wave32 `HIX2-KIR` kernels, persistent decode megakernels, zero-eager AQL graphs, P2P `TP=1, 2, 4, 8`, and Metal 4 / NAX (`M4 Pro`, `M5 Ultra`).
-- **Quantization:** `HI2 v4.1/v5/v6/v7` (`HI2BLOB7`), `FITQ` / `FITQ 2.0`, `TrellisMX`, `EXLR8 v5` (runtime kernels & overlay validator), `GGUF`, and `HI4 v0`.
+- **Quantization:** `HI2 v4.1/v5/v6/v7` (`HI2BLOB7`), `FITQ` / `FITQ 2.0`, `TrellisMX`, `EXLR8 v5` (runtime kernels & overlay validator), `GGUF`, and `HI4`.
 - **Speculation:** `MTP`, `DFlash-2`, `DFly2.1`, `DSpark`, and `SoloSpec` + `LiteTree`.
 - **Caching, steering & hardware media:** RadixTree prefix caching, clean-room `O(1)` `KirKvO1` KV-cache, NVMe/RAM MoE offload, unified `GLP v1–v5` + native Activation-Space Programming (ASP), AMD VCN 3.0/4.0, and Apple Silicon `VideoToolbox` / `ImageIO` / `IOSurface` zero-copy vision.
 - **CPU SIMD, tooling & observability:** Built-in `--backend cpu` (`AVX-512` / `AVX2` / `NEON`), `hix2 init-config <omp|freehand>`, `hix2 quality`, opt-in `--profile` / `/debug/profile`, and zero-overhead eBPF KFD watchdog.
@@ -29,7 +29,7 @@ Component layout, execution flow, caches, speculators, and media pipelines are d
 | **Muse-Glimmer-1.5** (`30B`) | `HI2 v7.0`, `FITQ` / `FITQ 2.0` | RDNA2/3 (1 GPU) | Text, `DFlash-2`, `SoloSpec`, `KirKvO1`, Spotlight |
 | **Qwen4** | `HI2 v5/v6/v7`, `FITQ` / `FITQ 2.0`, `GGUF IQ4` | RDNA1/2/3 (`TP=1, 2, 4`), Metal (`M5 Ultra`) | Text, Image, MJPEG (`HI2`); `MTP` / `DFlash-2` / `SoloSpec` + `LiteTree`, Spotlight *(Metal: text only, no spec/Spotlight)* |
 | **Inkling-2-Mini** | `HI2 v4.1` | RDNA1/2/3 (`TP=1, 2, 4`) | Text, Image, MJPEG, `DSpark`, Spotlight |
-| **LFM3-Omni / LFM3-2B** | `FP16`, `HI2 v7.0`, `HI4 v0` | RDNA1/2/3, Metal (1 GPU) | Text, Image, Video, Audio, Speech; `256K` SWA, `SoloSpec`, Spotlight; CPU `serve`/test |
+| **LFM3-Omni / LFM3-2B** | `FP16`, `HI2 v7.0`, `HI4` | RDNA1/2/3, Metal (1 GPU) | Text, Image, Video, Audio, Speech; `256K` SWA, `SoloSpec`, Spotlight; CPU `serve`/test |
 | **LiquidAI `d1-Omni-2B` / `d1-2B`** | `FP16` | RDNA1/2/3, Metal (1 GPU) | Text, Image, Video, Audio (`d1-Omni-2B`); `/v1/decisions`; CPU `serve`/test |
 | **`ctxprune-small`** (ModernBERT) | Unquantized | CPU SIMD (auto) | Text; `/v1/spotlight`; CPU `serve`/test |
 

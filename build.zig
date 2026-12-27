@@ -2000,59 +2000,6 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_dense_gemm_sk_reduce", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
-    // HI4 v0 (W4A4, g32 E4M3 stage-2) uses v_dot8_i32_i4, which only gfx103x
-    // exposes. RDNA1 (gfx101x) and RDNA3/4 never dispatch HI4.
-    if (std.mem.startsWith(u8, gpu_arch, "gfx103")) {
-        _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/hi4_gemm.hip", "hi4_gemm", isa_audit_step, &.{
-            .{
-                .name = "hix2_hi4_gemm",
-                .max_vgprs = "128",
-                .require_insns = &.{DOT8_I4},
-                .forbid_insns = &.{"flat_load_|flat_store_"},
-            },
-            .{
-                .name = "hix2_hi4_gemv",
-                .max_vgprs = "128",
-                .require_insns = &.{DOT8_I4},
-                .forbid_insns = &.{"flat_load_|flat_store_"},
-            },
-            .{
-                .name = "hix2_hi4_gemm_rows",
-                .max_vgprs = "128",
-                .require_insns = &.{DOT8_I4},
-                .forbid_insns = &.{"flat_load_|flat_store_"},
-            },
-            .{
-                .name = "hix2_hi4_gemm_kir",
-                .max_vgprs = "128",
-                .require_insns = &.{DOT8_I4},
-                .forbid_insns = &.{"flat_load_|flat_store_"},
-            },
-            .{
-                .name = "hix2_hi4_esc_rows_gemm",
-                .max_vgprs = "128",
-                .require_insns = &.{DOT4_I8},
-                .forbid_insns = &.{"flat_load_|flat_store_"},
-            },
-            .{
-                .name = "hix2_hi4_prep_esc_sums",
-                .max_vgprs = "48",
-                .forbid_insns = &.{"flat_load_|flat_store_"},
-            },
-            .{
-                .name = "hix2_hi4_prep_sums",
-                .max_vgprs = "48",
-                .forbid_insns = &.{"flat_load_|flat_store_"},
-            },
-            .{
-                .name = "hix2_hi4_act_quant",
-                .max_vgprs = "96",
-                .require_insns = &.{"v_rndne_f32"},
-                .forbid_insns = &.{"flat_load_|flat_store_"},
-            },
-        });
-    }
-
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/hi2_prefill_a8.hip", "hi2_prefill_a8", isa_audit_step, &.{
         .{ .name = "hix2_moe_router_topk8_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_moe_router_logits_prefill", .max_vgprs = "48" },
@@ -2727,18 +2674,18 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
     });
-    // HI4 v2 2-kernel fused RDNA3/RDNA2 runtime pipeline (docs/specs/hi4.md, hi2#176 contract).
-    const hi4v2_max_vgprs = if (vgpr_file.vgprs_per_simd >= 1536) "144" else "128";
+    // Canonical unified HI4 2-kernel fused RDNA3/RDNA2/RDNA1 runtime pipeline.
+    const hi4_max_vgprs = if (vgpr_file.vgprs_per_simd >= 1536) "144" else "128";
     // PAD20 (43 KB LDS) caps gfx1100 g128 at 2 WGs/WGP (8 w/simd, 192 VGPR ceiling); 160 holds 156 VGPRs with 0 spills.
-    const hi4v2_g128_max_vgprs = if (vgpr_file.vgprs_per_simd >= 1536) "160" else "128";
-    const hi4v2_req_insn = if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else if (is_rdna3) "v_wmma_i32_16x16x16_iu4" else DOT4_I8;
-    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/hi4_v2_fused.hip", "hi4_v2_fused", isa_audit_step, &.{
-        .{ .name = "hix2_hi4_v2_fused_act_prep", .max_vgprs = "64", .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"} },
-        .{ .name = "hix2_hi4_v2_gemm_g32_fused_epilogue", .max_vgprs = hi4v2_max_vgprs, .require_insns = &.{hi4v2_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_hi4_v2_gemm_g32_asym_fused_epilogue", .max_vgprs = hi4v2_max_vgprs, .require_insns = &.{hi4v2_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_hi4_v2_gemm_g128_fused_epilogue", .max_vgprs = hi4v2_g128_max_vgprs, .require_insns = &.{hi4v2_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_hi4_v2_gemm_g128_asym_fused_epilogue", .max_vgprs = hi4v2_max_vgprs, .require_insns = &.{hi4v2_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_hi4_v2_gemm_g128_128x128_fused_epilogue", .max_vgprs = hi4v2_g128_max_vgprs, .require_insns = &.{hi4v2_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+    const hi4_g128_max_vgprs = if (vgpr_file.vgprs_per_simd >= 1536) "160" else "128";
+    const hi4_req_insn = if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else if (is_rdna3) "v_wmma_i32_16x16x16_iu4" else DOT4_I8;
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/hi4_fused.hip", "hi4_fused", isa_audit_step, &.{
+        .{ .name = "hix2_hi4_fused_act_prep", .max_vgprs = "64", .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_gemm_g32_fused_epilogue", .max_vgprs = hi4_max_vgprs, .require_insns = &.{hi4_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_gemm_g32_asym_fused_epilogue", .max_vgprs = hi4_max_vgprs, .require_insns = &.{hi4_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_gemm_g128_fused_epilogue", .max_vgprs = hi4_g128_max_vgprs, .require_insns = &.{hi4_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_gemm_g128_asym_fused_epilogue", .max_vgprs = hi4_max_vgprs, .require_insns = &.{hi4_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_gemm_g128_128x128_fused_epilogue", .max_vgprs = hi4_g128_max_vgprs, .require_insns = &.{hi4_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_trellismx.hip", "dsv41_trellismx", isa_audit_step, &.{
         .{ .name = "hix2_ds41_trellismx_input_boundary_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },

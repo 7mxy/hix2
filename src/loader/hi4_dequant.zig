@@ -1,30 +1,22 @@
-//! HI4 v0/v1/v2 -> FP16 dequantization for the pack-time fallback path.
+//! Canonical unified HI4 -> FP16 dequantization for the pack-time fallback path.
 //!
-//! The native HI4 W4A4 kernels live in `kernels/hip/quant/hi4_gemm.hip`
-//! and `kernels/hip/quant/hi4_v2_fused.hip`.
-//! Supports:
-//! - `hi4-v0` (default): `twos16 [-8, 7]`, post-FWHT `esc_cols`, `H_128`.
-//! - `hi4-v1`: `twos16 [-8, 7]`, pre-FWHT `esc_cols` overwrite, `H_128`.
-//! - `hi4-v2`: `midrise16 (q + 0.5)`, pre-FWHT `esc_cols` overwrite,
-//!   block-aligned FWHT (`had_block` in `{32, 64, 128}`, ICML 2026 arXiv:2511.04214).
+//! The native HI4 W4A4 kernels live in `kernels/hip/quant/hi4_fused.hip`.
+//! Canonical HI4 contract (single version):
+//! - `midrise16` (`q + 0.5`, stored nibble `q` in `[-8, 7]`).
+//! - `group_size` in `{32, 128}`.
+//! - `had_block` in `{32, 64, 128}` block-aligned Sylvester FWHT.
+//! - Pre-FWHT `esc_cols` overwrite (`<= max_esc_cols`, strictly ascending in `[0, cols)`).
+//! - No `esc_rows`.
 
 const std = @import("std");
 const fwht_host = @import("fwht_host.zig");
-
-pub const Version = enum {
-    v0,
-    v1,
-    v2,
-};
 
 pub const Params = struct {
     rows: usize,
     cols: usize,
     group: usize,
     rotation: bool,
-    version: Version = .v0,
     had_block: usize = 128,
-    midrise16: ?bool = null,
 };
 
 pub const Parts = struct {
@@ -32,14 +24,16 @@ pub const Parts = struct {
     row_scale: []const u8,
     group_scale: []const u8,
     rot_signs: ?[]const u8 = null,
-    esc_rows: ?[]const u8 = null,
-    esc_weight8: ?[]const u8 = null,
     esc_cols: ?[]const u8 = null,
     esc_col_weight8: ?[]const u8 = null,
     esc_col_scale: ?[]const u8 = null,
 };
 
-fn isSupportedHadBlock(had_block: usize) bool {
+pub fn isSupportedGroup(group: usize) bool {
+    return group == 32 or group == 128;
+}
+
+pub fn isSupportedHadBlock(had_block: usize) bool {
     return had_block == 32 or had_block == 64 or had_block == 128;
 }
 
@@ -72,16 +66,16 @@ fn i32At(bytes: []const u8, idx: usize) i32 {
     return std.mem.readInt(i32, bytes[idx * 4 ..][0..4], .little);
 }
 
-/// Maximum number of `hi4_esc_cols` supported by the fused HI4-v2 pipeline.
-pub const max_v2_esc_cols: usize = 16;
+/// Maximum number of `hi4_esc_cols` supported by the fused HI4 pipeline.
+pub const max_esc_cols: usize = 16;
 
 /// Validates that `hi4_esc_cols` (`int32[k_out]`) is strictly ascending and in `[0, cols)`,
-/// and (when `max_esc_cols` is set) does not exceed the format limit.
-/// Required by `hi4.md` §2.3 and relied on by the wave-range shortcut in `hi4_v2_fused.hip`.
-pub fn validateEscColsBytes(raw: []const u8, cols: usize, max_esc_cols: ?usize) !void {
+/// and does not exceed `max_esc_cols` when `limit` is provided.
+/// Relied on by the wave-range shortcut in `hi4_fused.hip`.
+pub fn validateEscColsBytes(raw: []const u8, cols: usize, max_cols: ?usize) !void {
     if (raw.len % 4 != 0) return error.InvalidHi4EscCols;
     const n = raw.len / 4;
-    if (max_esc_cols) |limit| {
+    if (max_cols) |limit| {
         if (n > limit) return error.TooManyHi4EscCols;
     }
     var prev: i32 = -1;
@@ -149,9 +143,7 @@ pub fn dequantize(allocator: std.mem.Allocator, p: Params, parts: Parts) ![]u8 {
     if (p.rows == 0 or p.cols == 0) return error.InvalidHi4Tensor;
     if (!isSupportedHadBlock(p.had_block)) return error.InvalidHi4HadBlock;
     if (p.cols % p.had_block != 0) return error.InvalidHi4Tensor;
-    if (p.group == 0 or p.cols % p.group != 0) return error.InvalidHi4Tensor;
-    const use_midrise = p.midrise16 orelse (p.version == .v2);
-    const pre_fwht_esc = p.version == .v1 or p.version == .v2;
+    if (!isSupportedGroup(p.group) or p.cols % p.group != 0) return error.UnsupportedHi4Group;
     const words_per_row = p.cols / 8;
     const groups_per_row = p.cols / p.group;
     try checkLen("hi4_weight", parts.weight.len, p.rows * words_per_row * 4);
@@ -162,36 +154,13 @@ pub fn dequantize(allocator: std.mem.Allocator, p: Params, parts: Parts) ![]u8 {
         try checkLen("hi4_rot_signs", signs.len, p.cols);
     }
 
-    var row_esc = try allocator.alloc(i32, p.rows);
-    defer allocator.free(row_esc);
-    @memset(row_esc, -1);
-    var col_esc = try allocator.alloc(i32, p.cols);
-    defer allocator.free(col_esc);
-    @memset(col_esc, -1);
-
-    const n_er: usize = if (parts.esc_rows) |b| b.len / 4 else 0;
-    if (parts.esc_rows) |b| {
-        if (b.len % 4 != 0) return error.InvalidHi4Tensor;
-        const ew = parts.esc_weight8 orelse return error.InvalidHi4Tensor;
-        try checkLen("hi4_esc_weight8", ew.len, n_er * p.cols);
-        for (0..n_er) |i| {
-            const r = i32At(b, i);
-            if (r < 0 or @as(usize, @intCast(r)) >= p.rows) return error.InvalidHi4Tensor;
-            row_esc[@intCast(r)] = @intCast(i);
-        }
-    }
     const n_ec: usize = if (parts.esc_cols) |b| b.len / 4 else 0;
     if (parts.esc_cols) |b| {
-        if (b.len % 4 != 0) return error.InvalidHi4Tensor;
+        try validateEscColsBytes(b, p.cols, max_esc_cols);
         const cw = parts.esc_col_weight8 orelse return error.InvalidHi4Tensor;
         const cs = parts.esc_col_scale orelse return error.InvalidHi4Tensor;
         try checkLen("hi4_esc_col_weight8", cw.len, p.rows * n_ec);
         try checkLen("hi4_esc_col_scale", cs.len, n_ec * 2);
-        for (0..n_ec) |i| {
-            const c = i32At(b, i);
-            if (c < 0 or @as(usize, @intCast(c)) >= p.cols) return error.InvalidHi4Tensor;
-            col_esc[@intCast(c)] = @intCast(i);
-        }
     }
 
     const out = try allocator.alloc(u8, p.rows * p.cols * 2);
@@ -202,38 +171,19 @@ pub fn dequantize(allocator: std.mem.Allocator, p: Params, parts: Parts) ![]u8 {
     var r: usize = 0;
     while (r < p.rows) : (r += 1) {
         const s1 = f16At(parts.row_scale, r);
-        const row_escape_idx = row_esc[r];
-        const is_row_escaped = row_escape_idx >= 0;
         for (0..p.cols) |c| {
-            var val: f32 = undefined;
-            if (is_row_escaped) {
-                const idx = @as(usize, @intCast(row_escape_idx)) * p.cols + c;
-                val = @floatFromInt(i8At(parts.esc_weight8.?, idx));
-            } else {
-                const qf: f32 = @floatFromInt(int4At(parts.weight, words_per_row, r, c));
-                // hi4-v2 midrise16: stored nibble q in [-8, 7] represents q + 0.5.
-                val = if (use_midrise) qf + 0.5 else qf;
-            }
+            const qf: f32 = @floatFromInt(int4At(parts.weight, words_per_row, r, c));
+            // Canonical HI4 midrise16: stored nibble q in [-8, 7] represents q + 0.5.
             const g = e4m3ToF32(parts.group_scale[r * groups_per_row + c / p.group]);
-            val *= s1 * g;
-            if (!pre_fwht_esc and !is_row_escaped) {
-                const ce = col_esc[c];
-                if (ce >= 0) {
-                    const e: usize = @intCast(ce);
-                    const cw = parts.esc_col_weight8.?;
-                    const cs = parts.esc_col_scale.?;
-                    val = @as(f32, @floatFromInt(i8At(cw, r * n_ec + e))) * f16At(cs, e);
-                }
-            }
-            row_buf[c] = val;
+            row_buf[c] = (qf + 0.5) * s1 * g;
         }
         if (p.rotation) applyRotationBlock(row_buf, parts.rot_signs.?, p.had_block);
-        if (pre_fwht_esc and !is_row_escaped and n_ec > 0) {
+        if (n_ec > 0) {
             const cw = parts.esc_col_weight8.?;
             const cs = parts.esc_col_scale.?;
             for (0..n_ec) |e| {
                 const c: usize = @intCast(i32At(parts.esc_cols.?, e));
-                // Overwrite (not +=) so FWHT quantization leakage never
+                // Pre-FWHT overwrite (not +=) so FWHT quantization leakage never
                 // multiplies onto massive outlier activations.
                 row_buf[c] = @as(f32, @floatFromInt(i8At(cw, r * n_ec + e))) * f16At(cs, e);
             }

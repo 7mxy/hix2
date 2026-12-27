@@ -34,7 +34,7 @@ Hardware scope: **AMD RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1
 | [KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md) | GLP v1–v4 normative contract + §7 shipped GLP v5 (`set`/`basis`) and native Activation-Space Programming (ASP) *(path pinned by `formal/lean/Hix2Formal/GlpVerifyProof.lean`)* |
 | [kir_formal_verification.md](kir_formal_verification.md) | AMDGCN Wave32 formal verification & CompileIQ schedule-search blueprint *(path pinned by `formal/lean/Hix2Formal/Wave32Model.lean`)* |
 | [specs/hi2-v6.md](specs/hi2-v6.md) | HI2 v6.0 / v6.1 (`HI2BLOB3`) normative tile-codec and binary layout specification *(HI2 v7.0 `HI2BLOB7` currently lives in `abi/common/hix2_hi2_v7_abi.h` and `src/quant/hi2_v7.zig`)* |
-| [specs/lfm3-omni.md](specs/lfm3-omni.md) | LFM3-Omni-2B architecture, HI4 v0 export, and multimodal stack design |
+| [specs/lfm3-omni.md](specs/lfm3-omni.md) | LFM3-Omni-2B architecture, HI4 export, and multimodal stack design |
 | [specs/lfm3-audio-in.md](specs/lfm3-audio-in.md) | LFM3-Omni-2B log-mel, downsampler, 17-layer audio encoder, and projector specification |
 | [specs/lfm3-speech-out.md](specs/lfm3-speech-out.md) | LFM3-Omni-2B Depthformer/MaskGIT, feedback embeddings, and LiquidCodec vocoder specification |
 

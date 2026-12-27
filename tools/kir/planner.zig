@@ -1157,11 +1157,11 @@ const HI2_V6_KERNELS = [_]QuantKernelDef{
 };
 
 const HI4_KERNELS = [_]QuantKernelDef{
-    .{ .name = "hix2_hi4_gemm_kir", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 128, .tm = 4, .tn = 8, .lds_bytes = 19200, .base_vgprs = 116, .decoder = HI4_DECODER },
-    .{ .name = "hix2_hi4_gemm_rows", .kind = .gemm, .threads = 256, .bm = 32, .bn = 8, .bk = 128, .tm = 1, .tn = 1, .base_vgprs = 116, .decoder = HI4_DECODER },
-    .{ .name = "hix2_hi4_gemv", .kind = .gemv, .threads = 256, .bm = 8, .bn = 8, .bk = 128, .tm = 1, .tn = 1, .base_vgprs = 116, .decoder = HI4_DECODER },
-    .{ .name = "hix2_hi4_gemm", .kind = .gemm, .threads = 256, .bm = 32, .bn = 32, .bk = 128, .tm = 2, .tn = 2, .base_vgprs = 116, .decoder = HI4_DECODER },
-    .{ .name = "hix2_hi4_esc_rows_gemm", .kind = .gemm, .threads = 256, .bm = 32, .bn = 32, .bk = 128, .tm = 2, .tn = 2, .base_vgprs = 116, .decoder = HI4_DECODER },
+    .{ .name = "hix2_hi4_gemm_g32_fused_epilogue", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 128, .tm = 4, .tn = 8, .lds_bytes = 24576, .base_vgprs = 128, .decoder = HI4_DECODER },
+    .{ .name = "hix2_hi4_gemm_g32_asym_fused_epilogue", .kind = .gemm, .threads = 256, .bm = 64, .bn = 128, .bk = 128, .tm = 4, .tn = 8, .lds_bytes = 26624, .base_vgprs = 128, .decoder = HI4_DECODER },
+    .{ .name = "hix2_hi4_gemm_g128_fused_epilogue", .kind = .gemm, .threads = 256, .threads_rdna3 = 512, .bm = 64, .bn = 128, .bk = 128, .tm = 4, .tn = 8, .lds_bytes = 24576, .lds_rdna3_bytes = 44032, .base_vgprs = 128, .decoder = HI4_DECODER },
+    .{ .name = "hix2_hi4_gemm_g128_asym_fused_epilogue", .kind = .gemm, .threads = 256, .threads_rdna3 = 512, .bm = 64, .bn = 128, .bk = 128, .tm = 4, .tn = 8, .lds_bytes = 26624, .lds_rdna3_bytes = 44032, .base_vgprs = 128, .decoder = HI4_DECODER },
+    .{ .name = "hix2_hi4_gemm_g128_128x128_fused_epilogue", .kind = .gemm, .threads = 256, .threads_rdna3 = 512, .bm = 128, .bn = 128, .bk = 128, .tm = 4, .tn = 8, .lds_bytes = 24576, .lds_rdna3_bytes = 44032, .base_vgprs = 128, .decoder = HI4_DECODER },
 };
 
 const FITQ_KERNELS = blk: {
@@ -1281,7 +1281,7 @@ pub fn enumerateQuantCandidates(
 
     for (defs) |def| {
         enumerated += 1;
-        if (op == .hi4 and !target.has_dot8_i4) continue;
+        if (op == .hi4 and !target.has_dot8_i4 and !target.has_wmma_i4) continue;
 
         const is_rdna34 = (target.family == .rdna3 or target.family == .rdna4);
         const threads = if (is_rdna34 and def.threads_rdna3 != 0) def.threads_rdna3 else def.threads;

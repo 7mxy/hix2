@@ -1,9 +1,10 @@
 #pragma once
-// HIX2-KIR HI4 v0 codec primitives (pure host/device, no HIP runtime deps).
+// HIX2-KIR unified HI4 codec primitives (pure host/device, no HIP runtime deps).
 //
-// Wire contract: v62-study/docs/specs/hi4-v0.md §3, §5, §7.
-// These helpers are the single reference used by the device kernels and by the
-// build-time conformance test (kernels/ir/test_hi4_codec.py).
+// Canonical HI4 contract: midrise16 (q + 0.5) x sym15 (or opt-in asym16),
+// stage-2 E4M3FN scales with group_size in {32, 128}, block-aligned FWHT
+// had_block in {32, 64, 128}, pre-FWHT esc_cols (K_out <= 16).
+// These helpers are the single reference used by the device kernels.
 
 #include <math.h>
 #include <stdint.h>
@@ -46,32 +47,25 @@ HIX2_HI4_HD inline int hi4_word_sum(unsigned int w) {
            hi4_nibble(w, 4) + hi4_nibble(w, 5) + hi4_nibble(w, 6) + hi4_nibble(w, 7);
 }
 
-// Dequantized weight reference: s1 * round_e4m3(s2) * q.
+// Canonical HI4 midrise16 effective weight value: q in [-8, 7] -> q + 0.5.
+HIX2_HI4_HD inline float hi4_weight_val(int q) {
+    return static_cast<float>(q) + 0.5f;
+}
+
+// Dequantized weight reference: s1 * round_e4m3(s2) * (q + 0.5).
 HIX2_HI4_HD inline float hi4_dequant(float s1, unsigned char s2, int q) {
-    return s1 * hi4_e4m3_to_f32(s2) * static_cast<float>(q);
+    return s1 * hi4_e4m3_to_f32(s2) * hi4_weight_val(q);
 }
 
-// One group contribution: s1*s2*(sa*acc + zp*sumq), with a float grid
-// offset zp (reconstruction sa*q + zp).
+// Canonical HI4 activation sum bias term stored in half2(sa, sa_sum): 0.5 * sum_a * sa.
+HIX2_HI4_HD inline float hi4_sa_sum(float sa, int sum_a) {
+    return 0.5f * static_cast<float>(sum_a) * sa;
+}
+
+// Canonical HI4 group contribution (without hoisted row scale s1):
+//   sum (q_w + 0.5) * (sa * q_a + zp) = sa * acc + sa_sum + zp * (sum_w + 0.5 * G)
+// where sa_sum = 0.5 * sa * sum_a.
 HIX2_HI4_HD inline float hi4_group_out(
-    float s1, float s2, float sa, float zp, int sumq, int acc) {
-    return s1 * s2 * (sa * static_cast<float>(acc) + zp * static_cast<float>(sumq));
-}
-
-// hi4-v2 midrise16 effective weight value: q in [-8, 7] -> q + 0.5 when midrise16.
-HIX2_HI4_HD inline float hi4_v2_weight_val(int q, bool midrise16) {
-    return static_cast<float>(q) + (midrise16 ? 0.5f : 0.0f);
-}
-
-// hi4-v2 activation sum bias term stored in half2(sa, sa_sum): 0.5 * sum_a * sa.
-HIX2_HI4_HD inline float hi4_v2_sa_sum(float sa, int sum_a, bool midrise16) {
-    return midrise16 ? (0.5f * static_cast<float>(sum_a) * sa) : 0.0f;
-}
-
-// hi4-v2 group contribution (without hoisted row scale s1):
-//   sum (q_w + m) * (sa * q_a + zp) = sa * acc + sa_sum + zp * (sum_w + m * G)
-// where m = 0.5 when midrise16 else 0.0, sa_sum = m * sa * sum_a.
-HIX2_HI4_HD inline float hi4_v2_group_out(
     float s2,
     float sa,
     float sa_sum,
@@ -79,11 +73,10 @@ HIX2_HI4_HD inline float hi4_v2_group_out(
     int sum_w,
     int group,
     int acc,
-    bool midrise16,
     bool use_asym_zp) {
     float term = sa * static_cast<float>(acc) + sa_sum;
     if (use_asym_zp) {
-        const float sw_eff = static_cast<float>(sum_w) + (midrise16 ? (0.5f * static_cast<float>(group)) : 0.0f);
+        const float sw_eff = static_cast<float>(sum_w) + (0.5f * static_cast<float>(group));
         term += zp * sw_eff;
     }
     return s2 * term;
@@ -148,7 +141,7 @@ HIX2_HI4_HD inline int hi4_dot4_i8_impl(unsigned int a, unsigned int b, int c) {
     return acc;
 }
 
-// int8 x int8 -> int32 dot of 4 packed lanes (A8 escaped-row path).
+// int8 x int8 -> int32 dot of 4 packed lanes.
 // Dispatches via hix2_kir::kTargetArch.has_dot4_i8 / has_wmma_i8:
 //   - RDNA1.5/RDNA2 (gfx1011/1012/103x): __builtin_amdgcn_sdot4
 //   - RDNA3+ (gfx11xx/12xx):             __builtin_amdgcn_sudot4 (v_dot4_i32_iu8)

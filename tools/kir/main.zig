@@ -1021,7 +1021,7 @@ test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and g
         }
         var hi4_pool = try planner.enumerateQuantCandidates(std.testing.allocator, tgt, .hi4, 64, 4096, 4096, null);
         defer hi4_pool.deinit(std.testing.allocator);
-        if (tgt.has_dot8_i4) {
+        if (tgt.has_dot8_i4 or tgt.has_wmma_i4) {
             try std.testing.expect(hi4_pool.schedules.len > 0);
             for (hi4_pool.schedules) |sc| {
                 try std.testing.expectEqual(planner.QuantScheme.i4, sc.quant.scheme);

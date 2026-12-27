@@ -118,7 +118,7 @@ flowchart TD
 - **`FITQ` / `FITQ 2.0`:** [`src/loader/fitq.zig`](../src/loader/fitq.zig), [`src/loader/fitq2.zig`](../src/loader/fitq2.zig), shared [`src/loader/fitq_loader_common.zig`](../src/loader/fitq_loader_common.zig), [`kernels/hip/quant/fitq2_quant.hip`](../kernels/hip/quant/fitq2_quant.hip), [`kernels/metal/quant/fitq2_metal.metal`](../kernels/metal/quant/fitq2_metal.metal) (`Qwen4`, `Muse-Glimmer-1.5`, `Mistral-5`).
 - **`TrellisMX` & `MXFP4/MXFP8`:** [`src/quant/mxfp.zig`](../src/quant/mxfp.zig), [`kernels/hip/deepseek41/dsv41_trellismx.hip`](../kernels/hip/deepseek41/dsv41_trellismx.hip), [`kernels/metal/deepseek41/dsv41_trellismx_metal.metal`](../kernels/metal/deepseek41/dsv41_trellismx_metal.metal) (`DeepSeek-V4.1`).
 - **`EXLR8 v5`:** [`src/loader/exlr8.zig`](../src/loader/exlr8.zig), [`kernels/hip/quant/exlr8_emit.hip`](../kernels/hip/quant/exlr8_emit.hip), [`kernels/metal/quant/exlr8_metal.metal`](../kernels/metal/quant/exlr8_metal.metal) (runtime kernels, `qheal` overlay validation, and CPU oracle tests; CLI/serve integration pending).
-- **`GGUF` / `IQ4` & `HI4 v0`:** [`src/loader/gguf.zig`](../src/loader/gguf.zig), [`src/loader/iq4.zig`](../src/loader/iq4.zig), [`src/loader/hi4_dequant.zig`](../src/loader/hi4_dequant.zig) (`Qwen4`, `LFM3` W4A4).
+- **`GGUF` / `IQ4` & `HI4`:** [`src/loader/gguf.zig`](../src/loader/gguf.zig), [`src/loader/iq4.zig`](../src/loader/iq4.zig), [`src/loader/hi4_dequant.zig`](../src/loader/hi4_dequant.zig) (`Qwen4`, `LFM3` W4A4).
 
 ### 3.3 Unified GLP v1–v5 & Activation-Space Programming (ASP)
 
@@ -154,7 +154,7 @@ flowchart LR
 | **Muse-Glimmer-1.5** (`muse_glimmer`) | `HI2 v7.0` (`HI2BLOB7`), `FITQ` / `FITQ 2.0`, `DFlash-2`, `SoloSpec`, live `KirKvO1` Phase 2 (`kv_o1` + QSA bridge) | 1 GPU (`gfx1030`, `gfx1100`) |
 | **Qwen4** (`qwen4_moe`) | `HI2 v5/v6`, `FITQ` / `FITQ 2.0`, `GGUF IQ4`, GDN + QSA (`qsa_kvstream` / `qsa_ws`), async PLE, megakernels, MTP / `DFlash-2` / `SoloSpec` + `LiteTree`, 27L ViT, `/v1/spotlight` | `TP=1, 2, 4` (`RDNA1/2/3`) |
 | **Inkling-2-Mini** (`inkling2_loop`) | 48-visit looped core, `HI2 v4.1`, persistent megakernel, L3 MQ decode, 23L ViT, DSpark | `TP=1, 2, 4` (`RDNA1/2/3`) |
-| **LFM3-Omni / LFM3-2B** (`lfm3`) | 24L hybrid backbone, `HI2 v7.0`, `HI4 v0` W4A4, `SoloSpec` `conv_all` hook, vision + audio + Depthformer/LiquidCodec, `/v1/spotlight` sidecar head | 1 GPU (`RDNA1/2/3`, Metal), CPU SIMD |
+| **LFM3-Omni / LFM3-2B** (`lfm3`) | 24L hybrid backbone, `HI2 v7.0`, `HI4` W4A4, `SoloSpec` `conv_all` hook, vision + audio + Depthformer/LiquidCodec, `/v1/spotlight` sidecar head | 1 GPU (`RDNA1/2/3`, Metal), CPU SIMD |
 | **`d1-Omni-2B` / `d1-2B`** (`d1`) | Shared `LFM3` backbone + single-forward-pass System One `/v1/decisions` API (`noul`, `choice`, `score`, `text`, `number`, `date`, `box`, `boxes`) | 1 GPU (`RDNA1/2/3`, Metal), CPU SIMD |
 | **`ctxprune-small`** (`modernbert`) | `ModernBertForTokenClassification` bidirectional encoder (`8,192`-tok sliding windows, `1,024` overlap) for `/v1/spotlight` | Auto CPU SIMD (Linux & macOS) |
 | **Vektor-1** (`vektor1`) | 12L CPU SIMD self-test runner | `test vektor1 --backend cpu` |

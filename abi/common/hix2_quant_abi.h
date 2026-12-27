@@ -457,104 +457,48 @@ struct Hix2W4a4GemmArgs {
     uint32_t pad0;
 };
 
-/* HI4 v0: W4A4 uniform int4, stage-2 E4M3 groups of g in {16,32},          */
-/* per-row fp16 stage-1, asymmetric per-token int4 activations,             */
-/* signed-Hadamard-128 rotation. Decoded by v_dot8_i32_i4 (gfx103x only).   */
+/* Canonical unified HI4: W4A4 midrise16 (q + 0.5) x sym15 (or opt-in asym16),
+ * stage-2 E4M3 groups of G in {32, 128}, per-row fp16 stage-1,
+ * block-aligned FWHT (had_block in {32, 64, 128}), pre-FWHT esc_cols (K_out <= 16).
+ * Dispatches via v_wmma_i32_16x16x16_iu4 (RDNA3) / v_dot8_i32_i4 (RDNA2) / sdot4 (RDNA1). */
+#define HIX2_HI4_FLAG_MIDRISE16 (1u << 0)
+#define HIX2_HI4_FLAG_ASYM_ZP   (1u << 1)
+#define HIX2_HI4_FLAG_OUT_F32   (1u << 2)
+
+struct Hix2Hi4ActPrepArgs {
+    uint64_t x_va;          /* const __half[M, K] (16B aligned) */
+    uint64_t rot_signs_va;  /* const int8_t[K] (+/-1), or 0 => no sign flip */
+    uint64_t esc_cols_va;   /* const int32_t[K_out] strictly ascending, or 0 */
+    uint64_t aq_va;         /* uint32_t[M, K/8] packed LE signed int4 out (16B aligned) */
+    uint64_t sa_sum_va;     /* uint32_t (half2)[M, K/G] = (sa, 0.5*sum_a*sa) out */
+    uint64_t zp_va;         /* __half[M, K/G] opt-in asym zero point out (or 0) */
+    uint64_t x_out_va;      /* __half[M, K_out] pre-FWHT outlier values out (or 0) */
+    uint32_t M;
+    uint32_t K;             /* multiple of 256 */
+    uint32_t had_block;     /* 32, 64, or 128 */
+    uint32_t group_size;    /* 32 or 128 */
+    uint32_t k_out;         /* 0..16 */
+    uint32_t flags;         /* HIX2_HI4_FLAG_MIDRISE16 | ASYM_ZP */
+};
+
 struct Hix2Hi4GemmArgs {
-    uint64_t wq_va;        /* int32 [n_rows, k_cols/8] */
-    uint64_t s1_va;        /* f16   [n_rows] */
-    uint64_t s2_va;        /* e4m3  [n_rows, k_cols/group] */
-    uint64_t sumq_va;      /* int32 [n_rows, k_cols/group] */
-    uint64_t aq_va;        /* int32 [m_tokens, k_cols/8] */
-    uint64_t sa_va;        /* f32   [m_tokens, k_cols/group] */
-    uint64_t zp_va;        /* int32 [m_tokens, k_cols/group] */
-    uint64_t out_va;
-    uint64_t esc_x_va;     /* f16 [m_tokens, n_esc_cols], or 0 */
-    uint64_t esc_w8_va;    /* int8 [n_rows, n_esc_cols], or 0 */
-    uint64_t esc_scale_va; /* f16 [n_esc_cols], or 0 */
-    uint32_t m_tokens;
-    uint32_t n_rows;
-    uint32_t k_cols;
-    uint32_t ldo;
-    uint32_t out_f32;
-    uint32_t group;        /* 16 or 32 */
-    uint32_t n_esc_cols;
-    uint32_t _pad;
-};
-
-struct Hix2Hi4GemvArgs {
-    uint64_t wq_va;
-    uint64_t s1_va;
-    uint64_t s2_va;
-    uint64_t sumq_va;
-    uint64_t aq_va;
-    uint64_t sa_va;
-    uint64_t zp_va;
-    uint64_t out_va;
-    uint32_t m_tokens;
-    uint32_t n_rows;
-    uint32_t k_cols;
-    uint32_t ldo;
-    uint32_t group;
-    uint32_t out_f32;
-    uint32_t _pad0;
-    uint32_t _pad1;
-};
-
-struct Hix2Hi4PrepSumsArgs {
-    uint64_t wq_va;    /* int32 [n_rows, k_cols/8] */
-    uint64_t sumq_va;  /* int32 [n_rows, k_cols/group] out */
-    uint32_t n_rows;
-    uint32_t k_cols;
-    uint32_t group;    /* 16 or 32 */
-    uint32_t _pad1;
-};
-
-struct Hix2Hi4ActQuantArgs {
-    uint64_t x_va;      /* f16 [m_tokens, k_cols] */
-    uint64_t signs_va;  /* int8 [k_cols/128, 128], or 0 */
-    uint64_t aq_va;     /* int32 [m_tokens, k_cols/8] out */
-    uint64_t sa_va;     /* f32 [m_tokens, k_cols/group] out */
-    uint64_t zp_va;     /* int32 [m_tokens, k_cols/group] out */
-    uint32_t m_tokens;
-    uint32_t k_cols;
-    uint32_t n_blocks;
-    uint32_t group;     /* 16 or 32 */
-    uint32_t qad;       /* 0 or 1 */
-    uint32_t n_esc_cols;
-    uint32_t _pad0;
-    uint32_t _pad1;
-    uint64_t esc_cols_va; /* int32 [n_esc_cols], or 0 */
-    uint64_t esc_x_va;    /* f16 [m_tokens, n_esc_cols] out, or 0 */
-};
-
-struct Hix2Hi4EscRowsGemmArgs {
-    uint64_t esc_rows_va;  /* int32 [n_esc_rows] */
-    uint64_t esc_w8_va;    /* int8  [n_esc_rows, k_cols] */
-    uint64_t esc_sumq_va;  /* int32 [n_esc_rows, k_cols/group] */
-    uint64_t s1_va;        /* f16   [n_rows] */
-    uint64_t s2_va;        /* e4m3  [n_rows, k_cols/group] */
-    uint64_t aq_va;        /* int32 [m_tokens, k_cols/8] */
-    uint64_t sa_va;        /* f32   [m_tokens, k_cols/group] */
-    uint64_t zp_va;        /* int32 [m_tokens, k_cols/group] */
-    uint64_t out_va;
-    uint32_t m_tokens;
-    uint32_t n_esc_rows;
-    uint32_t n_rows;
-    uint32_t k_cols;
-    uint32_t ldo;
-    uint32_t out_f32;
-    uint32_t group;
-    uint32_t _pad;
-};
-
-struct Hix2Hi4PrepEscSumsArgs {
-    uint64_t esc_w8_va;    /* int8  [n_esc_rows, k_cols] */
-    uint64_t esc_sumq_va;  /* int32 [n_esc_rows, k_cols/group] out */
-    uint32_t n_esc_rows;
-    uint32_t k_cols;
-    uint32_t group;
-    uint32_t _pad;
+    uint64_t aq_va;         /* const uint32_t[M, K/8] (16B aligned) */
+    uint64_t sa_sum_va;     /* const uint32_t (half2)[M, K/G] = (sa, 0.5*sum_a*sa) */
+    uint64_t zp_va;         /* const __half[M, K/G] opt-in asym zp (or 0) */
+    uint64_t wq_va;         /* const uint32_t[N, K/8] (16B aligned) */
+    uint64_t s1_va;         /* const __half[N] per-row fp16 scale */
+    uint64_t s2_va;         /* const uint8_t[N, K/G] per-(row, g) E4M3FN scale */
+    uint64_t sumq_va;       /* const int32_t[N, K/G] sum of signed int4 codes (for ASYM_ZP) */
+    uint64_t x_out_va;      /* const __half[M, K_out] pre-FWHT outliers (or 0) */
+    uint64_t esc_cw8_va;    /* const int8_t[N, K_out] outlier weights (or 0) */
+    uint64_t esc_cs_va;     /* const __half[K_out] outlier scales (or 0) */
+    uint64_t out_va;        /* __half or float [M, out_stride] */
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;             /* multiple of 128 */
+    uint32_t out_stride;
+    uint32_t k_out;         /* 0..16 */
+    uint32_t flags;         /* HIX2_HI4_FLAG_MIDRISE16 | ASYM_ZP | OUT_F32 */
 };
 
 /* -------------------------------------------------------------------------
@@ -1116,12 +1060,8 @@ static_assert(sizeof(struct Hix2V6PfDot4Args) == 80, "Hix2V6PfDot4Args size");
 static_assert(sizeof(struct Hix2W4a4PackActArgs) == 48, "Hix2W4a4PackActArgs size");
 static_assert(sizeof(struct Hix2W4a4PackWArgs) == 56, "Hix2W4a4PackWArgs size");
 static_assert(sizeof(struct Hix2W4a4GemmArgs) == 88, "Hix2W4a4GemmArgs size");
-static_assert(sizeof(struct Hix2Hi4GemmArgs) == 120, "Hix2Hi4GemmArgs size");
-static_assert(sizeof(struct Hix2Hi4GemvArgs) == 96, "Hix2Hi4GemvArgs size");
-static_assert(sizeof(struct Hix2Hi4PrepSumsArgs) == 32, "Hix2Hi4PrepSumsArgs size");
-static_assert(sizeof(struct Hix2Hi4ActQuantArgs) == 88, "Hix2Hi4ActQuantArgs size");
-static_assert(sizeof(struct Hix2Hi4EscRowsGemmArgs) == 104, "Hix2Hi4EscRowsGemmArgs size");
-static_assert(sizeof(struct Hix2Hi4PrepEscSumsArgs) == 32, "Hix2Hi4PrepEscSumsArgs size");
+static_assert(sizeof(struct Hix2Hi4ActPrepArgs) == 80, "Hix2Hi4ActPrepArgs size");
+static_assert(sizeof(struct Hix2Hi4GemmArgs) == 112, "Hix2Hi4GemmArgs size");
 static_assert(sizeof(struct Hix2GgmlDesc) == 64, "Hix2GgmlDesc size");
 static_assert(sizeof(struct Hix2GgmlQuantA8Args) == 48, "Hix2GgmlQuantA8Args size");
 static_assert(sizeof(struct Hix2GgmlGemvA8Args) == 72, "Hix2GgmlGemvA8Args size");

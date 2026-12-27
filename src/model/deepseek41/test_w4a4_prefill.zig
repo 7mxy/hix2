@@ -243,48 +243,15 @@ test "W4A4 ABI sizes match C headers" {
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Hi2V7StripOutliersArgs));
 }
 
-pub const Hix2Hi4V2ActPrepArgs = extern struct {
-    x_va: u64,
-    rot_signs_va: u64,
-    esc_cols_va: u64,
-    aq_va: u64,
-    sa_sum_va: u64,
-    zp_va: u64,
-    x_out_va: u64,
-    M: u32,
-    K: u32,
-    had_block: u32,
-    group_size: u32,
-    k_out: u32,
-    flags: u32,
-};
-
-pub const Hix2Hi4V2GemmArgs = extern struct {
-    aq_va: u64,
-    sa_sum_va: u64,
-    zp_va: u64,
-    wq_va: u64,
-    s1_va: u64,
-    s2_va: u64,
-    sumq_va: u64,
-    x_out_va: u64,
-    esc_cw8_va: u64,
-    esc_cs_va: u64,
-    out_va: u64,
-    M: u32,
-    N: u32,
-    K: u32,
-    out_stride: u32,
-    k_out: u32,
-    flags: u32,
-};
+pub const Hix2Hi4ActPrepArgs = abi.Hix2Hi4ActPrepArgs;
+pub const Hix2Hi4GemmArgs = abi.Hix2Hi4GemmArgs;
 
 comptime {
-    if (@sizeOf(Hix2Hi4V2ActPrepArgs) != 80) @compileError("Hix2Hi4V2ActPrepArgs size mismatch");
-    if (@sizeOf(Hix2Hi4V2GemmArgs) != 112) @compileError("Hix2Hi4V2GemmArgs size mismatch");
+    if (@sizeOf(Hix2Hi4ActPrepArgs) != 80) @compileError("Hix2Hi4ActPrepArgs size mismatch");
+    if (@sizeOf(Hix2Hi4GemmArgs) != 112) @compileError("Hix2Hi4GemmArgs size mismatch");
 }
 
-fn hi4V2FwhtBlock(v: []f32) void {
+fn hi4FwhtBlock(v: []f32) void {
     const n = v.len;
     var step: usize = 1;
     while (step < n) : (step <<= 1) {
@@ -302,7 +269,7 @@ fn hi4V2FwhtBlock(v: []f32) void {
     for (v) |*x| x.* *= norm;
 }
 
-test "HI4 v2 fused 2-kernel math matches exact midrise16 x sym15/asym16 across had_block/G/K_out" {
+test "HI4 fused 2-kernel math matches exact midrise16 x sym15/asym16 across had_block/G/K_out" {
     const alloc = std.testing.allocator;
     const hi4_dequant = @import("../../loader/hi4_dequant.zig");
     const M: usize = 4;
@@ -360,9 +327,7 @@ test "HI4 v2 fused 2-kernel math matches exact midrise16 x sym15/asym16 across h
                         .cols = K,
                         .group = group_size,
                         .rotation = true,
-                        .version = .v2,
                         .had_block = had_block,
-                        .midrise16 = true,
                     }, .{
                         .weight = std.mem.sliceAsBytes(wq),
                         .row_scale = std.mem.sliceAsBytes(&s1_f16),
@@ -391,7 +356,7 @@ test "HI4 v2 fused 2-kernel math matches exact midrise16 x sym15/asym16 across h
                         }
                         for (0..K) |c| row[c] *= @floatFromInt(signs[c]);
                         var b: usize = 0;
-                        while (b < K) : (b += had_block) hi4V2FwhtBlock(row[b..][0..had_block]);
+                        while (b < K) : (b += had_block) hi4FwhtBlock(row[b..][0..had_block]);
 
                         for (0..groups) |g| {
                             const slice = row[g * group_size ..][0..group_size];

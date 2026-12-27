@@ -1,78 +1,44 @@
 # LFM3-Omni-2B Support & Design Spec
 
 - **Source checkpoint:** Stock `LiquidAI/LFM3-Omni-2B` BF16 safetensors (`665` tensors in `model.safetensors`, `203` in `audio_tokenizer/model.safetensors`; all BF16 except `decoder.istft.window` F32).
-- **Runtime precision:** Convert BF16 to FP16 at `.hix2pack` pack time for `gfx1030` FP16 execution. Stock checkpoints are unquantized. **HI4 v0** checkpoints dispatch to native `v_dot8_i32_i4` W4A4 kernels (see below), and **HI2 v7.0 (`HI2BLOB7`)** checkpoints are supported via `src/quant/hi2_v7_loader.zig` (`#330`), alongside the `SoloSpec` `conv_all` hook (`#342`).
+- **Runtime precision:** Convert BF16 to FP16 at `.hix2pack` pack time for `gfx1030` FP16 execution. Stock checkpoints are unquantized. **HI4** checkpoints dispatch to the unified 2-kernel fused W4A4 pipeline (`hi4_fused.hip`), and **HI2 v7.0 (`HI2BLOB7`)** checkpoints are supported via `src/quant/hi2_v7_loader.zig` (`#330`), alongside the `SoloSpec` `conv_all` hook (`#342`).
 - **Companion specs:** [Audio Input Spec](lfm3-audio-in.md) · [Speech Output Spec](lfm3-speech-out.md) · [Operator Manual](../MANUAL.md)
 
-## HI4 v0 Checkpoints (native W4A4)
+## HI4 Checkpoints (unified fused W4A4)
 
 `hix2 pack` recognizes a `quantization_config.quant_method == "hi4"` LFM3
-checkpoint and stores the native fields (`hi4_weight`, `hi4_row_scale`,
-`hi4_group_scale`, `hi4_rot_signs`) plus a pack-derived `hi4_sumq` zero-point
-term. It does **not** materialize FP16 weights for quantized linears.
+checkpoint (`version: "hi4"`, omitted, or read-only backwards-compatibility
+alias `"hi4-v2"`; legacy `"hi4-v0"` and `"hi4-v1"` are rejected fail-closed)
+and stores the canonical fields (`hi4_weight`, `hi4_row_scale`,
+`hi4_group_scale`, `hi4_rot_signs`, optional pre-FWHT `hi4_esc_cols` with
+`K_out <= 16`) plus pack-derived `hi4_sumq` (`int32_t`) and `hi4_meta`
+sidecar (loader also accepts existing `.hi4_v2_meta` packs as a read-only
+alias). Escaped rows (`hi4_esc_rows` / `hi4_esc_weight8`) and `group_size=16`
+are removed. It does **not** materialize FP16 weights for quantized linears.
 
 ### Calibration and production export
 
-Production HI4 export is calibrated (GPTQ + act-order + LWC + QAD), not
-data-free RTN. Capture rotated input Hessians for every eligible linear with
-the HF calibration helper (pinned to `kir.rot1dSeed`: FWHT-128 + column signs,
-seed `0x12345678`, `col_off=0`; raw f32 `[K, K]` files named
-`<tensor_name>.hi4_hessian.f32`, with provenance in `manifest.json`):
+Production HI4 export is produced by `BlivionIaG/hi2` (`zig/tools/quantizer/`):
 
 ```bash
-# Quantizer lives in BlivionIaG/hi2 (zig/tools/quantizer/); historical hix2 port
-# used calibrate_hi4_hessian.py and verify-hi4 (removed from hix2 with tools/quantizer/).
 cd <hi2>/zig/tools/quantizer
 zig build -Doptimize=ReleaseFast
 ./zig-out/bin/hi2-zig quantize-model <src_hf_dir> <dst_dir> \
-  --format hi4 --qad=1 --group 32 --hessian-dir <calib_dir>/hessians \
-  --shard-bytes 1073741824
+  --format hi4 --qad=1 --group 128 --had-block 128
 <hix2>/zig-out/bin/hix2 pack <dst_dir> <out.hix2pack>
 ```
 
-`--hessian-dir` requires one file for every eligible linear, rejects missing,
-extra or shape-mismatched Hessians, and never falls back to RTN. A production
-`--group 16` is supported for a +0.25 bpw quality step; `--group 32` is the
-shipping default. HI4 export without `--hessian-dir` (or a single `--hessian` map) is refused
-unless `--allow-nonproduction` is passed. `gptq=true` and `act_order_gptq=true`
-are written only when all Hessians were used; `verify-hi4` rejects production
-checkpoints with either flag false or absent.
-
-The source is the full HF snapshot directory, including `audio_tokenizer/`;
-the output gets merged `config.json` (`quantization_config.quant_method: hi4`,
-`version: hi4-v0`, `group_size: 32`, `activation_quant: per_token_asym_int4`,
-`activation_qad: true`, `qad: true`, `gptq: true`, `act_order_gptq: true`,
-`rotation: had`), sharded `model-*.safetensors` + `model.safetensors.index.json`
-when `--shard-bytes` is set, `hi4_report.json`, and all auxiliary files
-(`audio_tokenizer/model.safetensors` is copied unchanged). Only the
-runtime-wired `model.language_model.*` linear weights are quantized;
-embeddings, norms, vision/audio towers, projectors, depthformer and the audio
-codec are copied through (pack converts BF16 to FP16).
-
-- Covered: HI4 v0 int4 weight + FP16 row scale + E4M3 group scale (g16/g32),
-  FWHT-128 rotation/signs, A8 row escapes and A8 column escapes.
-- LFM3 dispatch:
-  - decode (`m <= 8`): `hix2_hi4_act_quant` + `hix2_hi4_gemv`,
-    one warp per output row with the row's weights reused across all tokens.
-  - prefill (`m >= 64`, g32, no escapes): `hix2_hi4_act_quant` +
-    `hix2_hi4_gemm_kir` (HIX2-KIR 64-token x 128-row LDS tile, 32 dot8
-    accumulators/thread, scales staged in shared memory).
-  - smaller prefill (`9 <= m < 64`): `hix2_hi4_gemm_rows` (one warp per row,
-    32-token weight-reuse tile).
-  - escaped rows/columns still use `hix2_hi4_gemm` + `hix2_hi4_esc_rows_gemm`.
-- Verified 2026-12-14 on one V620 (`--gpus 4`), `LFM3-Omni-2B` HI4:
-  - native pack 2.34 GiB / 1,483 entries, vs 4.17 GiB FP16 fallback pack.
-  - decode e2e at 2,048 ctx: **119.3 tok/s**, 8.38 ms/step (FP16 fallback:
-    96.8 tok/s, 10.33 ms).
-  - prefill 2,048 tok: **6,807 tok/s** with the KIR tile
-    (row fallback: 3,310 tok/s; FP16 fallback: 7,742 tok/s).
-  - greedy outputs coherent (`Paris`, `2 + 2 = 4`, a correct sky-blue
-    explanation); KFD evictions 0.
-- Prefill is now within ~12 % of the FP16 path (6.8k vs 7.7k tok/s) with the
-  KIR tile; decode already wins on both memory and step time. Remaining KIR
-  headroom is in the per-group epilogue and weight-tile bank/ILP scheduling.
-  The older hand LDS variants were slower than the row schedule and are not
-  dispatched.
+Canonical contract:
+- Always `midrise16` (`q + 0.5`), `group_size` in `{32, 128}`, `had_block` in `{32, 64, 128}`.
+- Pre-FWHT `esc_cols` (`<= 16`, strictly ascending unique in `[0, K)`).
+- Unified 2-kernel fused runtime (`kernels/hip/quant/hi4_fused.hip`):
+  - Kernel 1: `hix2_hi4_fused_act_prep`
+  - Kernel 2: `hix2_hi4_gemm_{g32,g128}[_asym][_128x128]_fused_epilogue`
+  - Targets RDNA3 (`v_wmma_i32_16x16x16_iu4`), RDNA2 (`v_dot8_i32_i4`), and RDNA1 (`sdot4`).
+- `config.json` emits `quantization_config.quant_method: "hi4"`, `version: "hi4"`.
+- Only the runtime-wired `model.language_model.*` linear weights are quantized;
+  embeddings, norms, vision/audio towers, projectors, depthformer and the audio
+  codec are copied through (pack converts BF16 to FP16).
 
 Derived from the HuggingFace reference (`modeling_lfm3*.py`, `processing_lfm3_omni.py`, `feature_extraction_lfm3_omni.py`, `modeling_liquid_codec.py`) and verified tensor shapes. Items marked `UNVERIFIED` require checks against the reference implementation before relying on edge behavior.
 

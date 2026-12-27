@@ -126,7 +126,7 @@ fn loadHi4Mat(
     const gshape = ge.shapeSlice();
     if (gshape.len != 2 or gshape[0] != rows or gshape[1] == 0) return error.InvalidHi4Shape;
     const group: u32 = @intCast(cols / gshape[1]);
-    if (group != 16 and group != 32 and group != 128) return error.UnsupportedHi4Group;
+    if (group != 32 and group != 128) return error.UnsupportedHi4Group;
     out.group = group;
     out.s2 = try uploadEntry(allocator, device, arena, pack, gsname);
 
@@ -141,18 +141,7 @@ fn loadHi4Mat(
 
     var b2: [320]u8 = undefined;
     const ern = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_rows", .{base});
-    if (pack.getEntry(ern) != null) {
-        const er = pack.getEntry(ern).?;
-        out.esc_rows = try uploadEntry(allocator, device, arena, pack, ern);
-        const ers = er.shapeSlice();
-        var n_esc: usize = 1;
-        for (ers) |d| n_esc *= d;
-        out.n_esc_rows = @intCast(n_esc);
-        const ewn = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_weight8", .{base});
-        out.esc_w8 = try uploadEntry(allocator, device, arena, pack, ewn);
-        const esqn = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_sumq", .{base});
-        out.esc_sumq = try uploadEntry(allocator, device, arena, pack, esqn);
-    }
+    if (pack.getEntry(ern) != null) return error.UnsupportedHi4EscRows;
     const ecn = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_cols", .{base});
     if (pack.getEntry(ecn) != null) {
         const ece = pack.getEntry(ecn).?;
@@ -167,7 +156,7 @@ fn loadHi4Mat(
         out.esc_scale = try uploadEntry(allocator, device, arena, pack, ecs);
         if (out.n_esc_cols > runner.hi4_max_esc_cols) return error.TooManyHi4EscCols;
     }
-    try runner.loadHi4V2Meta(allocator, pack, base, &out);
+    try runner.loadHi4Meta(allocator, pack, base, &out);
     return out;
 }
 

@@ -20,7 +20,7 @@ pub const CODEC_PREFIX = "audio_tokenizer.";
 /// Largest finite FP16 magnitude. A BF16 weight above this would become +/-inf.
 const F16_MAX: f32 = 65504.0;
 
-const ItemKind = enum { tensor, sumq, hi4_v2_meta };
+const ItemKind = enum { tensor, sumq, hi4_meta };
 
 const Item = struct {
     dir: *st_dir.SafetensorsDir,
@@ -32,12 +32,11 @@ const Item = struct {
     rows: usize = 0,
     cols: usize = 0,
     group: usize = 0,
-    escape_sumq: bool = false,
-    meta_v2: [4]u32 = .{ 0, 0, 0, 0 },
+    meta: [4]u32 = .{ 0, 0, 0, 0 },
 };
 
-fn isAllowedHi4Group(quant_version: u32, group: usize) bool {
-    return if (quant_version == 2) (group == 32 or group == 128) else (group == 16 or group == 32);
+fn isAllowedHi4Group(group: usize) bool {
+    return group == 32 or group == 128;
 }
 
 fn inferHi4Group(
@@ -47,7 +46,6 @@ fn inferHi4Group(
     rows: usize,
     cols: usize,
     default_group: usize,
-    quant_version: u32,
 ) !usize {
     const gs_key = try std.fmt.allocPrint(allocator, "{s}.hi4_group_scale", .{base});
     defer allocator.free(gs_key);
@@ -57,10 +55,10 @@ fn inferHi4Group(
             return error.InvalidHi4Tensor;
         }
         const g = cols / gshape[1];
-        if (!isAllowedHi4Group(quant_version, g)) return error.InvalidHi4Tensor;
+        if (!isAllowedHi4Group(g)) return error.UnsupportedHi4Group;
         return g;
     }
-    if (!isAllowedHi4Group(quant_version, default_group)) return error.InvalidHi4Tensor;
+    if (!isAllowedHi4Group(default_group)) return error.UnsupportedHi4Group;
     return default_group;
 }
 
@@ -94,7 +92,7 @@ fn addDirItems(
                 const shape = res.meta.shapeSlice();
                 if (shape.len != 2 or shape[1] == 0) return error.InvalidHi4Tensor;
                 const cols = shape[1] * 8;
-                const group = try inferHi4Group(allocator, dir, base, shape[0], cols, mc.hi4_group_size, mc.quant_version);
+                const group = try inferHi4Group(allocator, dir, base, shape[0], cols, mc.hi4_group_size);
                 const group_words = group / 8;
                 if (shape[1] % group_words != 0) return error.InvalidHi4Tensor;
                 try list.append(allocator, .{
@@ -107,38 +105,22 @@ fn addDirItems(
                     .cols = cols,
                     .group = group,
                 });
-                if (mc.quant_version == 2) {
-                    const flags: u32 = (if (mc.hi4_midrise16) @as(u32, 1) else 0) |
-                        (if (mc.hi4_use_asym_zp) @as(u32, 2) else 0);
-                    try list.append(allocator, .{
-                        .dir = dir,
-                        .prefix = prefix,
-                        .key = base,
-                        .name = try std.fmt.allocPrint(allocator, "{s}{s}.hi4_v2_meta", .{ prefix, base }),
-                        .kind = .hi4_v2_meta,
-                        .group = group,
-                        .meta_v2 = .{ 2, flags, mc.hi4_had_block, @intCast(group) },
-                    });
-                }
-            } else if (std.mem.endsWith(u8, k, ".hi4_esc_rows")) {
-                if (mc.quant_version == 2) return error.UnsupportedHi4EscRows;
-                const base = k[0 .. k.len - ".hi4_esc_rows".len];
-                const er = (try dir.getTensor(k)) orelse return error.MissingTensor;
-                const ek = try std.fmt.allocPrint(allocator, "{s}.hi4_esc_weight8", .{base});
-                const ew = (try dir.getTensor(ek)) orelse return error.MissingTensor;
-                const shape = ew.meta.shapeSlice();
-                if (shape.len != 2 or shape[1] % mc.hi4_group_size != 0) return error.InvalidHi4Tensor;
+                const flags: u32 = abi_hi4_flag_midrise16 |
+                    (if (mc.hi4_use_asym_zp) abi_hi4_flag_asym_zp else 0);
                 try list.append(allocator, .{
                     .dir = dir,
                     .prefix = prefix,
                     .key = base,
-                    .name = try std.fmt.allocPrint(allocator, "{s}{s}.hi4_esc_sumq", .{ prefix, base }),
-                    .kind = .sumq,
-                    .rows = er.meta.numel(),
-                    .cols = shape[1],
-                    .group = mc.hi4_group_size,
-                    .escape_sumq = true,
+                    .name = try std.fmt.allocPrint(allocator, "{s}{s}.hi4_meta", .{ prefix, base }),
+                    .kind = .hi4_meta,
+                    .group = group,
+                    .meta = .{ 2, flags, mc.hi4_had_block, @intCast(group) },
                 });
+            } else if (std.mem.endsWith(u8, k, ".hi4_esc_rows") or
+                std.mem.endsWith(u8, k, ".hi4_esc_weight8") or
+                std.mem.endsWith(u8, k, ".hi4_esc_sumq"))
+            {
+                return error.UnsupportedHi4EscRows;
             }
             continue;
         }
@@ -161,37 +143,28 @@ fn nibbleSum(word: u32) i32 {
     return s;
 }
 
+const abi_hi4_flag_midrise16: u32 = 1 << 0;
+const abi_hi4_flag_asym_zp: u32 = 1 << 1;
+
 /// Pack-derived zero-point terms: sum of the int4 codes per group.
 fn computeSumq(allocator: std.mem.Allocator, item: Item) ![]u8 {
-    const suffix = if (item.escape_sumq) ".hi4_esc_weight8" else ".hi4_weight";
-    const key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ item.key, suffix });
+    const key = try std.fmt.allocPrint(allocator, "{s}.hi4_weight", .{item.key});
     defer allocator.free(key);
     const res = (try item.dir.getTensor(key)) orelse return error.MissingTensor;
     const groups = item.cols / item.group;
     if (item.rows * groups == 0) return error.InvalidHi4Tensor;
     const out = try allocator.alloc(u8, item.rows * groups * 4);
     errdefer allocator.free(out);
-    if (item.escape_sumq) {
-        for (0..item.rows) |r| {
-            for (0..groups) |g| {
-                var s: i32 = 0;
-                const base = r * item.cols + g * item.group;
-                for (0..item.group) |j| s += @as(i8, @bitCast(res.bytes[base + j]));
-                std.mem.writeInt(i32, out[(r * groups + g) * 4 ..][0..4], s, .little);
+    const gw = item.group / 8;
+    for (0..item.rows) |r| {
+        for (0..groups) |g| {
+            var s: i32 = 0;
+            const base = r * (item.cols / 8) + g * gw;
+            for (0..gw) |j| {
+                const word = std.mem.readInt(u32, res.bytes[(base + j) * 4 ..][0..4], .little);
+                s += nibbleSum(word);
             }
-        }
-    } else {
-        const gw = item.group / 8;
-        for (0..item.rows) |r| {
-            for (0..groups) |g| {
-                var s: i32 = 0;
-                const base = r * (item.cols / 8) + g * gw;
-                for (0..gw) |j| {
-                    const word = std.mem.readInt(u32, res.bytes[(base + j) * 4 ..][0..4], .little);
-                    s += nibbleSum(word);
-                }
-                std.mem.writeInt(i32, out[(r * groups + g) * 4 ..][0..4], s, .little);
-            }
+            std.mem.writeInt(i32, out[(r * groups + g) * 4 ..][0..4], s, .little);
         }
     }
     return out;
@@ -264,23 +237,19 @@ fn requireHi4Tensor(
     if (!std.mem.eql(usize, res.meta.shapeSlice(), want_shape)) return error.InvalidHi4FieldShape;
 }
 
-pub fn validateHi4WeightAlignment(quant_version: u32, cols: usize) !void {
-    if (cols == 0 or (cols % 128) != 0) return error.InvalidHi4Tensor;
-    // HI4-v2 fused act_prep requires K % 256 == 0 (matches Runner.canUseHi4V2Fused).
-    if (quant_version == 2 and (cols % 256) != 0) return error.InvalidHi4Tensor;
+pub fn validateHi4WeightAlignment(cols: usize) !void {
+    // Canonical HI4 fused act_prep requires K % 256 == 0.
+    if (cols == 0 or (cols % 256) != 0) return error.InvalidHi4Tensor;
 }
 
-pub fn validateHi4EscColsForVersion(quant_version: u32, raw: []const u8, cols: usize) !void {
-    const max_esc: ?usize = if (quant_version == 2) hi4_dequant.max_v2_esc_cols else null;
-    try hi4_dequant.validateEscColsBytes(raw, cols, max_esc);
+pub fn validateHi4EscCols(raw: []const u8, cols: usize) !void {
+    try hi4_dequant.validateEscColsBytes(raw, cols, hi4_dequant.max_esc_cols);
 }
 
-pub fn validateHi4FieldForVersion(quant_version: u32, suffix: []const u8) !void {
-    // HI4-v2 fused pipeline does not support escaped rows (matches Runner.canUseHi4V2Fused).
-    if (quant_version == 2 and
-        (std.mem.eql(u8, suffix, "esc_rows") or
-            std.mem.eql(u8, suffix, "esc_weight8") or
-            std.mem.eql(u8, suffix, "esc_sumq")))
+pub fn validateHi4Field(suffix: []const u8) !void {
+    if (std.mem.eql(u8, suffix, "esc_rows") or
+        std.mem.eql(u8, suffix, "esc_weight8") or
+        std.mem.eql(u8, suffix, "esc_sumq"))
     {
         return error.UnsupportedHi4EscRows;
     }
@@ -295,7 +264,7 @@ fn validateHi4Items(
     for (items) |item| {
         switch (item.kind) {
             .sumq => stats.sumq_entries += 1,
-            .hi4_v2_meta => {},
+            .hi4_meta => {},
             .tensor => {
                 if (std.mem.indexOf(u8, item.key, ".hi4_") == null) {
                     stats.copied_tensors += 1;
@@ -308,18 +277,18 @@ fn validateHi4Items(
                 const pos = std.mem.lastIndexOf(u8, item.key, ".hi4_") orelse return error.InvalidHi4Tensor;
                 const base = item.key[0..pos];
                 const suffix = item.key[pos + ".hi4_".len ..];
-                try validateHi4FieldForVersion(mc.quant_version, suffix);
+                try validateHi4Field(suffix);
                 if (std.mem.eql(u8, suffix, "weight")) {
                     stats.weight_fields += 1;
                     if (res.meta.ndim != 2 or res.meta.dtype != .i32) return error.InvalidHi4Tensor;
                     const shape = res.meta.shapeSlice();
                     if (shape[0] == 0 or shape[1] == 0) return error.InvalidHi4Tensor;
                     const cols = try std.math.mul(usize, shape[1], 8);
-                    const group = try inferHi4Group(allocator, item.dir, base, shape[0], cols, mc.hi4_group_size, mc.quant_version);
+                    const group = try inferHi4Group(allocator, item.dir, base, shape[0], cols, mc.hi4_group_size);
                     const group_words = group / 8;
                     if (shape[1] % group_words != 0) return error.InvalidHi4Tensor;
-                    try validateHi4WeightAlignment(mc.quant_version, cols);
-                    const had_block: usize = if (mc.quant_version == 2) mc.hi4_had_block else 128;
+                    try validateHi4WeightAlignment(cols);
+                    const had_block: usize = mc.hi4_had_block;
                     if (had_block != 32 and had_block != 64 and had_block != 128) return error.InvalidHi4Tensor;
                     if (mc.hi4_rotation and cols % had_block != 0) return error.InvalidHi4Tensor;
 
@@ -345,7 +314,7 @@ fn validateHi4Items(
                     const esc_cols_name = try std.fmt.allocPrint(allocator, "{s}.hi4_esc_cols", .{base});
                     if (try item.dir.getTensor(esc_cols_name)) |ec| {
                         if (ec.meta.dtype != .i32 or ec.meta.ndim != 1) return error.InvalidHi4EscCols;
-                        try validateHi4EscColsForVersion(mc.quant_version, ec.bytes, cols);
+                        try validateHi4EscCols(ec.bytes, cols);
                         const n_ec = ec.meta.numel();
                         if (n_ec > 0) {
                             const ecw_shape = try allocator.alloc(usize, 2);
@@ -424,7 +393,7 @@ pub fn packLfm3CheckpointAtomicEx(
 
     const hi4_stats = try validateHi4Items(arena, items.items, mc);
     const has_hi4_tensors = hi4_stats.native_fields != 0;
-    if (mc.quant_format == .hi4_v0) {
+    if (mc.quant_format == .hi4) {
         if (!has_hi4_tensors) return error.NoHi4Tensors;
         if (hi4_stats.quantized_layers == 0 or hi4_stats.weights == 0) return error.NoHi4QuantizedLayers;
     } else if (has_hi4_tensors) {
@@ -454,7 +423,7 @@ pub fn packLfm3CheckpointAtomicEx(
                 shape = try arena.dupe(usize, &.{ item.rows, item.cols / item.group });
                 byte_len = item.rows * (item.cols / item.group) * 4;
             },
-            .hi4_v2_meta => {
+            .hi4_meta => {
                 dt = .u32;
                 shape = try arena.dupe(usize, &.{4});
                 byte_len = 16;
@@ -531,10 +500,10 @@ pub fn packLfm3CheckpointAtomicEx(
                 defer allocator.free(buf);
                 try sw.writeNextEntry(item.name, buf);
             },
-            .hi4_v2_meta => {
+            .hi4_meta => {
                 var buf: [16]u8 = undefined;
                 inline for (0..4) |i| {
-                    std.mem.writeInt(u32, buf[i * 4 ..][0..4], item.meta_v2[i], .little);
+                    std.mem.writeInt(u32, buf[i * 4 ..][0..4], item.meta[i], .little);
                 }
                 try sw.writeNextEntry(item.name, &buf);
             },
@@ -558,35 +527,27 @@ pub fn packLfm3CheckpointAtomicEx(
     return hdr;
 }
 
-test "validateHi4WeightAlignment rejects K % 256 != 0 for hi4-v2" {
-    try validateHi4WeightAlignment(2, 256);
-    try validateHi4WeightAlignment(2, 512);
-    try std.testing.expectError(error.InvalidHi4Tensor, validateHi4WeightAlignment(2, 384));
-    try std.testing.expectError(error.InvalidHi4Tensor, validateHi4WeightAlignment(2, 128));
-    // Legacy v0/v1 continue accepting K % 128 == 0.
-    try validateHi4WeightAlignment(0, 384);
-    try validateHi4WeightAlignment(1, 384);
-    try std.testing.expectError(error.InvalidHi4Tensor, validateHi4WeightAlignment(1, 192));
+test "validateHi4WeightAlignment rejects K % 256 != 0" {
+    try validateHi4WeightAlignment(256);
+    try validateHi4WeightAlignment(512);
+    try std.testing.expectError(error.InvalidHi4Tensor, validateHi4WeightAlignment(384));
+    try std.testing.expectError(error.InvalidHi4Tensor, validateHi4WeightAlignment(128));
+    try std.testing.expectError(error.InvalidHi4Tensor, validateHi4WeightAlignment(192));
 }
 
-test "validateHi4EscColsForVersion enforces max_v2_esc_cols for hi4-v2 only" {
+test "validateHi4EscCols enforces max_esc_cols" {
     var raw17: [17 * 4]u8 = undefined;
     for (0..17) |i| {
         std.mem.writeInt(i32, raw17[i * 4 ..][0..4], @intCast(i * 4), .little);
     }
-    try validateHi4EscColsForVersion(2, raw17[0 .. 16 * 4], 512);
-    try std.testing.expectError(error.TooManyHi4EscCols, validateHi4EscColsForVersion(2, &raw17, 512));
-    // Legacy v0/v1 are not capped at 16 escaped columns.
-    try validateHi4EscColsForVersion(0, &raw17, 512);
-    try validateHi4EscColsForVersion(1, &raw17, 512);
+    try validateHi4EscCols(raw17[0 .. 16 * 4], 512);
+    try std.testing.expectError(error.TooManyHi4EscCols, validateHi4EscCols(&raw17, 512));
 }
 
-test "validateHi4FieldForVersion rejects esc_rows tensors for hi4-v2 only" {
+test "validateHi4Field rejects esc_rows tensors" {
     inline for (.{ "esc_rows", "esc_weight8", "esc_sumq" }) |suffix| {
-        try std.testing.expectError(error.UnsupportedHi4EscRows, validateHi4FieldForVersion(2, suffix));
-        try validateHi4FieldForVersion(0, suffix);
-        try validateHi4FieldForVersion(1, suffix);
+        try std.testing.expectError(error.UnsupportedHi4EscRows, validateHi4Field(suffix));
     }
-    try validateHi4FieldForVersion(2, "weight");
-    try validateHi4FieldForVersion(2, "esc_cols");
+    try validateHi4Field("weight");
+    try validateHi4Field("esc_cols");
 }

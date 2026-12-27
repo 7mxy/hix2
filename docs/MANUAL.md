@@ -73,7 +73,7 @@ If the default exceeds available VRAM, `hix2` reports the shortfall and prompts 
 | **Muse-Glimmer-1.5** (`muse_glimmer`) | 1 GPU (`gfx1030`, `gfx1100`) | No | Text (`HI2 v7.0`, `FITQ` / `FITQ 2.0`, `DFlash-2`, `SoloSpec`, `KirKvO1`) | No (rejected; supports `--host-embed`) | `int8` |
 | **Inkling-2-Mini** (`inkling2_loop`) | 1–8 GPUs (`RDNA1/2/3`, `TP=1, 2, 4` P2P) | No | Text, Image, MJPEG | Yes (KV + MoE + `--host-embed`) | `int8` |
 | **Qwen4** (`qwen4_moe`) | 1, 2, or 4 GPUs (`RDNA1/2/3`) | No | Text, Image, MJPEG, `/v1/spotlight` (`HI2 v5/v6`, `FITQ` / `FITQ 2.0`, `GGUF`, `SoloSpec`) | Yes (KV + MoE + `qsa_kvstream` + `--host-embed`) | dynamic (`fp16` / `int8` by VRAM & ctx fit) |
-| **LFM3-Omni / LFM3-2B** (`lfm3_omni`, `lfm3`) | 1 GPU (`RDNA1/2/3`, Metal) | Yes (`AVX-512` / `AVX2` / ARM64 `NEON`) | Text, Image, Video, Audio, Speech, `/v1/spotlight` (`HI2 v7.0`, `HI4 v0`, `SoloSpec`) | No (rejected) | `fp16` |
+| **LFM3-Omni / LFM3-2B** (`lfm3_omni`, `lfm3`) | 1 GPU (`RDNA1/2/3`, Metal) | Yes (`AVX-512` / `AVX2` / ARM64 `NEON`) | Text, Image, Video, Audio, Speech, `/v1/spotlight` (`HI2 v7.0`, `HI4`, `SoloSpec`) | No (rejected) | `fp16` |
 | **LiquidAI `d1-Omni-2B` / `d1-2B`** (`D1Model`: `lfm3_omni`, `lfm3_vl`) | 1 GPU (`gfx1011`, `gfx1030`, `gfx1100`, Metal) | Yes (`AVX-512` / `AVX2` / ARM64 `NEON`) | Text, Image/Video (`VCN`), Audio (`d1-Omni-2B`), `/v1/decisions` | No (rejected) | `fp16` |
 | **ctxprune-small** (`modernbert`) | CPU SIMD only (auto-selected on Linux & macOS) | Yes (`--cpu-threads`) | Text (`/v1/spotlight`) | N/A | — |
 | **Vektor-1** (`vektor1`) | No (`test` only) | `test vektor1` only | Text self-test | No | — |

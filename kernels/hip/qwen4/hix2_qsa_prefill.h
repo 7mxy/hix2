@@ -2,6 +2,8 @@
 
 #include "hix2_arch_spec.h"
 #include "hix2_common.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_mma.h"
 #include "hix2_kir_sched.h"
 #include "hix2_qwen4.h"
 #include "hix2_wmma.h"
@@ -29,11 +31,9 @@ __device__ __forceinline__ uint16_t hix2_nonneg_f32_to_u16(float v) {
 __device__ __forceinline__ uint32_t hix2_nonneg_f32x2_to_u32_pk(float v0, float v1) {
     const float c0 = (v0 > 0.0f) ? ((v0 > 65504.0f) ? 65504.0f : v0) : 0.0f;
     const float c1 = (v1 > 0.0f) ? ((v1 > 65504.0f) ? 65504.0f : v1) : 0.0f;
-#if defined(HIX2_RDNA3)
-    return hix2_pack_h2_bits(c0, c1);
-#else
-    return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(c0, c1));
-#endif
+    return hix2_kir::kTargetArch.has_wmma_f16
+        ? hix2_kir::pack_h2_bits_rn(c0, c1)
+        : hix2_kir::pack_h2_bits_rtz(c0, c1);
 }
 
 // Shared per-row uint16_t score scratch stride (8 elements = 16B aligned).
@@ -123,12 +123,6 @@ __device__ __forceinline__ uint32_t hix2_qsa_dpp_row_xor_u32(uint32_t v) {
 }
 
 #if !defined(HIX2_RDNA3)
-__device__ __forceinline__ int32_t hix2_qsa_sdot4_init(int32_t a, int32_t b) {
-    int32_t dst;
-    asm("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(dst) : "v"(a), "v"(b));
-    return dst;
-}
-
 template <int Mask>
 __device__ __forceinline__ float hix2_qsa_dpp_row_max_f32(float v) {
     static_assert(Mask == 1 || Mask == 2 || Mask == 4 || Mask == 8, "row_xmask 1/2/4/8");
@@ -715,15 +709,9 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
     uint32_t max_sel_blocks,
     float idx_scale) {
     constexpr uint32_t kID = 128u;
-#if defined(HIX2_RDNA3)
-    constexpr uint32_t kBM = 32u;
-    constexpr uint32_t kBN = 64u;
-    constexpr uint32_t kThreads = 128u;
-#else
-    constexpr uint32_t kBM = 64u;
-    constexpr uint32_t kBN = 128u;
-    constexpr uint32_t kThreads = 256u;
-#endif
+    constexpr uint32_t kBM = hix2_kir::kTargetArch.has_wmma_f16 ? 32u : 64u;
+    constexpr uint32_t kBN = hix2_kir::kTargetArch.has_wmma_f16 ? 64u : 128u;
+    constexpr uint32_t kThreads = hix2_kir::kTargetArch.has_wmma_f16 ? 128u : 256u;
 
     uint32_t tm = 0u, tn = 0u;
     hix2_qsa_swizzle_idx_grid<kQsaIdxRastQ>(tm, tn);
@@ -1073,7 +1061,7 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
             for (int mi = 0; mi < 4; ++mi) {
                 #pragma unroll
                 for (int ni = 0; ni < 8; ++ni) {
-                    id[mi][ni] = sdot4_i8(static_cast<int32_t>(qa[mi]), static_cast<int32_t>(ka[ni]), id[mi][ni]);
+                    id[mi][ni] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(qa[mi]), static_cast<int32_t>(ka[ni]), id[mi][ni]);
                 }
             }
         };
@@ -1590,18 +1578,13 @@ struct alignas(16) QsaPrefillBr4Lds {
     static constexpr uint32_t kWinBlks = 4096u;
     static constexpr uint32_t kStepBlks = 256u;
     static constexpr uint32_t kCompCap = 264u;
-#if defined(HIX2_RDNA3)
-    static constexpr uint32_t kWaves = 4u;
-    static constexpr uint32_t kThreads = 128u;
+    static constexpr uint32_t kWaves = hix2_kir::kTargetArch.has_wmma_f16 ? 4u : 8u;
+    static constexpr uint32_t kThreads = hix2_kir::kTargetArch.has_wmma_f16 ? 128u : 256u;
     static constexpr uint32_t kVtStride = 40u;
     static constexpr uint32_t kPStride = 40u;
-#else
-    static constexpr uint32_t kWaves = 8u;
-    static constexpr uint32_t kThreads = 256u;
     static constexpr uint32_t kVHalfStride = 136u;
     static constexpr uint32_t kKI8StrideU32 = 68u;
     static constexpr uint32_t kVI8StrideU32 = 20u;
-#endif
     alignas(16) uint16_t sQ[kRows * kQKStride];
 #if defined(HIX2_RDNA3)
     union {
@@ -3843,10 +3826,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                         const uint32_t q1 = q_i8[p][u * 4u + 1u];
                         const uint32_t q2 = q_i8[p][u * 4u + 2u];
                         const uint32_t q3 = q_i8[p][u * 4u + 3u];
-                        idot[j] = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(kv_cur.x), idot[j]);
-                        idot[j] = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(kv_cur.y), idot[j]);
-                        idot[j] = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(kv_cur.z), idot[j]);
-                        idot[j] = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(kv_cur.w), idot[j]);
+                        idot[j] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(kv_cur.x), idot[j]);
+                        idot[j] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(kv_cur.y), idot[j]);
+                        idot[j] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(kv_cur.z), idot[j]);
+                        idot[j] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(kv_cur.w), idot[j]);
                         kv_cur = kv_next;
                         if ((step & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
                     }
@@ -4130,14 +4113,14 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                                 v1_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_i + 1u][kg_p][4u ^ q_off]);
                             }
                             int32_t idot = 0;
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[0]), static_cast<int32_t>(v0.x), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[1]), static_cast<int32_t>(v0.y), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[2]), static_cast<int32_t>(v0.z), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[3]), static_cast<int32_t>(v0.w), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[4]), static_cast<int32_t>(v1.x), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[5]), static_cast<int32_t>(v1.y), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[6]), static_cast<int32_t>(v1.z), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[7]), static_cast<int32_t>(v1.w), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[0]), static_cast<int32_t>(v0.x), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[1]), static_cast<int32_t>(v0.y), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[2]), static_cast<int32_t>(v0.z), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[3]), static_cast<int32_t>(v0.w), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[4]), static_cast<int32_t>(v1.x), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[5]), static_cast<int32_t>(v1.y), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[6]), static_cast<int32_t>(v1.z), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[7]), static_cast<int32_t>(v1.w), idot);
                             const uint32_t d_grp = d_i >> 2;
                             const uint32_t d_sub = d_i & 3u;
                             o_acc[p][d_grp][d_sub] = fmaf(
@@ -4197,14 +4180,14 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_pass(
                                 v1_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_i + 1u][kg_p][4u ^ q_off]);
                             }
                             int32_t idot = 0;
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[0]), static_cast<int32_t>(v0.x), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[1]), static_cast<int32_t>(v0.y), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[2]), static_cast<int32_t>(v0.z), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[3]), static_cast<int32_t>(v0.w), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[4]), static_cast<int32_t>(v1.x), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[5]), static_cast<int32_t>(v1.y), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[6]), static_cast<int32_t>(v1.z), idot);
-                            idot = sdot4_i8(static_cast<int32_t>(p_i8[7]), static_cast<int32_t>(v1.w), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[0]), static_cast<int32_t>(v0.x), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[1]), static_cast<int32_t>(v0.y), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[2]), static_cast<int32_t>(v0.z), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[3]), static_cast<int32_t>(v0.w), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[4]), static_cast<int32_t>(v1.x), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[5]), static_cast<int32_t>(v1.y), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[6]), static_cast<int32_t>(v1.z), idot);
+                            idot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p_i8[7]), static_cast<int32_t>(v1.w), idot);
                             const uint32_t d_grp = d_i >> 2;
                             const uint32_t d_sub = d_i & 3u;
                             o_acc[p][d_grp][d_sub] = fmaf(
@@ -4640,14 +4623,14 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                             kv_next = reinterpret_cast<const uint4*>(
                                 &sKV.sK_i8[(kb * 8u + j + 1u) * LdsT::kKI8StrideU32 + grp_q * 8u])[half16_q];
                         }
-                        int32_t idot0 = hix2_qsa_sdot4_init(static_cast<int32_t>(q_i8[0][0]), static_cast<int32_t>(kv_cur.x));
-                        idot0 = sdot4_i8(static_cast<int32_t>(q_i8[0][1]), static_cast<int32_t>(kv_cur.y), idot0);
-                        idot0 = sdot4_i8(static_cast<int32_t>(q_i8[0][2]), static_cast<int32_t>(kv_cur.z), idot0);
-                        idot0 = sdot4_i8(static_cast<int32_t>(q_i8[0][3]), static_cast<int32_t>(kv_cur.w), idot0);
-                        int32_t idot1 = hix2_qsa_sdot4_init(static_cast<int32_t>(q_i8[1][0]), static_cast<int32_t>(kv_cur.x));
-                        idot1 = sdot4_i8(static_cast<int32_t>(q_i8[1][1]), static_cast<int32_t>(kv_cur.y), idot1);
-                        idot1 = sdot4_i8(static_cast<int32_t>(q_i8[1][2]), static_cast<int32_t>(kv_cur.z), idot1);
-                        idot1 = sdot4_i8(static_cast<int32_t>(q_i8[1][3]), static_cast<int32_t>(kv_cur.w), idot1);
+                        int32_t idot0 = hix2_kir::kir_dot4_i8(static_cast<uint32_t>(q_i8[0][0]), static_cast<uint32_t>(kv_cur.x), 0);
+                        idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[0][1]), static_cast<int32_t>(kv_cur.y), idot0);
+                        idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[0][2]), static_cast<int32_t>(kv_cur.z), idot0);
+                        idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[0][3]), static_cast<int32_t>(kv_cur.w), idot0);
+                        int32_t idot1 = hix2_kir::kir_dot4_i8(static_cast<uint32_t>(q_i8[1][0]), static_cast<uint32_t>(kv_cur.x), 0);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[1][1]), static_cast<int32_t>(kv_cur.y), idot1);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[1][2]), static_cast<int32_t>(kv_cur.z), idot1);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[1][3]), static_cast<int32_t>(kv_cur.w), idot1);
                         const int32_t my_id = (half16_q == 0u) ? idot0 : idot1;
                         const int32_t oth_id = (half16_q == 0u) ? idot1 : idot0;
                         const int32_t idot_grp = my_id + hix2_qsa_dpp_row_xor_i32<1>(oth_id);
@@ -5030,22 +5013,22 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                             v0_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base + d_i + 1u][grp_p][q_off]);
                             v1_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base + d_i + 1u][grp_p][4u ^ q_off]);
                         }
-                        int32_t idot0 = hix2_qsa_sdot4_init(static_cast<int32_t>(p0_i8[0]), static_cast<int32_t>(v0.x));
-                        int32_t idot1 = hix2_qsa_sdot4_init(static_cast<int32_t>(p1_i8[0]), static_cast<int32_t>(v0.x));
-                        idot0 = sdot4_i8(static_cast<int32_t>(p0_i8[1]), static_cast<int32_t>(v0.y), idot0);
-                        idot1 = sdot4_i8(static_cast<int32_t>(p1_i8[1]), static_cast<int32_t>(v0.y), idot1);
-                        idot0 = sdot4_i8(static_cast<int32_t>(p0_i8[2]), static_cast<int32_t>(v0.z), idot0);
-                        idot1 = sdot4_i8(static_cast<int32_t>(p1_i8[2]), static_cast<int32_t>(v0.z), idot1);
-                        idot0 = sdot4_i8(static_cast<int32_t>(p0_i8[3]), static_cast<int32_t>(v0.w), idot0);
-                        idot1 = sdot4_i8(static_cast<int32_t>(p1_i8[3]), static_cast<int32_t>(v0.w), idot1);
-                        idot0 = sdot4_i8(static_cast<int32_t>(p0_i8[4]), static_cast<int32_t>(v1.x), idot0);
-                        idot1 = sdot4_i8(static_cast<int32_t>(p1_i8[4]), static_cast<int32_t>(v1.x), idot1);
-                        idot0 = sdot4_i8(static_cast<int32_t>(p0_i8[5]), static_cast<int32_t>(v1.y), idot0);
-                        idot1 = sdot4_i8(static_cast<int32_t>(p1_i8[5]), static_cast<int32_t>(v1.y), idot1);
-                        idot0 = sdot4_i8(static_cast<int32_t>(p0_i8[6]), static_cast<int32_t>(v1.z), idot0);
-                        idot1 = sdot4_i8(static_cast<int32_t>(p1_i8[6]), static_cast<int32_t>(v1.z), idot1);
-                        idot0 = sdot4_i8(static_cast<int32_t>(p0_i8[7]), static_cast<int32_t>(v1.w), idot0);
-                        idot1 = sdot4_i8(static_cast<int32_t>(p1_i8[7]), static_cast<int32_t>(v1.w), idot1);
+                        int32_t idot0 = hix2_kir::kir_dot4_i8(static_cast<uint32_t>(p0_i8[0]), static_cast<uint32_t>(v0.x), 0);
+                        int32_t idot1 = hix2_kir::kir_dot4_i8(static_cast<uint32_t>(p1_i8[0]), static_cast<uint32_t>(v0.x), 0);
+                        idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[1]), static_cast<int32_t>(v0.y), idot0);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p1_i8[1]), static_cast<int32_t>(v0.y), idot1);
+                        idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[2]), static_cast<int32_t>(v0.z), idot0);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p1_i8[2]), static_cast<int32_t>(v0.z), idot1);
+                        idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[3]), static_cast<int32_t>(v0.w), idot0);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p1_i8[3]), static_cast<int32_t>(v0.w), idot1);
+                        idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[4]), static_cast<int32_t>(v1.x), idot0);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p1_i8[4]), static_cast<int32_t>(v1.x), idot1);
+                        idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[5]), static_cast<int32_t>(v1.y), idot0);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p1_i8[5]), static_cast<int32_t>(v1.y), idot1);
+                        idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[6]), static_cast<int32_t>(v1.z), idot0);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p1_i8[6]), static_cast<int32_t>(v1.z), idot1);
+                        idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[7]), static_cast<int32_t>(v1.w), idot0);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p1_i8[7]), static_cast<int32_t>(v1.w), idot1);
                         const uint32_t d_grp = d_i >> 2;
                         const uint32_t d_sub = d_i & 3u;
                         o_acc[0][d_grp][d_sub] = fmaf(static_cast<float>(idot0), p0_dn, o_acc[0][d_grp][d_sub]);

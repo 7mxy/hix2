@@ -2,6 +2,7 @@
 #include "hix2_abi.h"
 #include "hix2_arch_spec.h"
 #include "hix2_common.h"
+#include "hix2_kir_mma.h"
 #include "hix2_kir_sched.h"
 
 namespace {
@@ -53,35 +54,6 @@ static_assert((kDs41IdxK4 * kDs41IdxFastBN + kDs41IdxFastHTile * kDs41IdxK4 * kD
               + kDs41IdxFastBM * (kDs41IdxFastBN / 32u) * sizeof(uint32_t) + sizeof(uint32_t)
               <= static_cast<uint32_t>(hix2_kir::kTargetArch.lds_per_cu_bytes) / 2u,
               "indexer BM32xBN64 H4 LDS exceeds 1/2 CU budget");
-
-// Portable #244-compatible Wave32 scheduling & SOPP s_setprio guards (zero GFX1250 encodings).
-namespace ds41_sched_mask {
-inline constexpr int kValu = 0x0002;
-inline constexpr int kDsRead = 0x0100;
-} // namespace ds41_sched_mask
-
-template <int Mask, int Count, int SyncId = 0>
-__device__ __forceinline__ void ds41_sched_group() {
-#if defined(HIX2_RDNA)
-    __builtin_amdgcn_sched_group_barrier(Mask, Count, SyncId);
-#endif
-}
-
-template <int HighPrio = 1>
-struct Ds41SetPrioScope {
-    __device__ __forceinline__ Ds41SetPrioScope() {
-#if defined(HIX2_RDNA)
-        if constexpr (HighPrio > 0) __builtin_amdgcn_s_setprio(static_cast<short>(HighPrio));
-#endif
-    }
-    __device__ __forceinline__ ~Ds41SetPrioScope() {
-#if defined(HIX2_RDNA)
-        if constexpr (HighPrio > 0) __builtin_amdgcn_s_setprio(0);
-#endif
-    }
-    Ds41SetPrioScope(const Ds41SetPrioScope&) = delete;
-    Ds41SetPrioScope& operator=(const Ds41SetPrioScope&) = delete;
-};
 
 // Sparse MLA MQA wave-tiled limits (bounded by ABI head_dim <= 512).
 constexpr uint32_t kDs41MlaMaxHeadDim = 512u;
@@ -1890,10 +1862,10 @@ void hix2_ds41_indexer_score_i8_bm64(Hix2Ds41IndexerScoreI8Args a) {
                     const uint4 wr = *reinterpret_cast<const uint4*>(&sK[kk][n_swz0]);
                     #pragma unroll
                     for (int r = 0; r < 4; ++r) {
-                        tmp[r][0] = sdot4_i8(static_cast<int32_t>(wr.x), av[r], tmp[r][0]);
-                        tmp[r][1] = sdot4_i8(static_cast<int32_t>(wr.y), av[r], tmp[r][1]);
-                        tmp[r][2] = sdot4_i8(static_cast<int32_t>(wr.z), av[r], tmp[r][2]);
-                        tmp[r][3] = sdot4_i8(static_cast<int32_t>(wr.w), av[r], tmp[r][3]);
+                        tmp[r][0] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wr.x), av[r], tmp[r][0]);
+                        tmp[r][1] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wr.y), av[r], tmp[r][1]);
+                        tmp[r][2] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wr.z), av[r], tmp[r][2]);
+                        tmp[r][3] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wr.w), av[r], tmp[r][3]);
                     }
                 }
                 {
@@ -1901,10 +1873,10 @@ void hix2_ds41_indexer_score_i8_bm64(Hix2Ds41IndexerScoreI8Args a) {
                     const uint4 wr = *reinterpret_cast<const uint4*>(&sK[kk][n_swz0 + 4u]);
                     #pragma unroll
                     for (int r = 0; r < 4; ++r) {
-                        tmp[r][4] = sdot4_i8(static_cast<int32_t>(wr.x), av[r], tmp[r][4]);
-                        tmp[r][5] = sdot4_i8(static_cast<int32_t>(wr.y), av[r], tmp[r][5]);
-                        tmp[r][6] = sdot4_i8(static_cast<int32_t>(wr.z), av[r], tmp[r][6]);
-                        tmp[r][7] = sdot4_i8(static_cast<int32_t>(wr.w), av[r], tmp[r][7]);
+                        tmp[r][4] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wr.x), av[r], tmp[r][4]);
+                        tmp[r][5] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wr.y), av[r], tmp[r][5]);
+                        tmp[r][6] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wr.z), av[r], tmp[r][6]);
+                        tmp[r][7] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wr.w), av[r], tmp[r][7]);
                     }
                 }
             }
@@ -2204,27 +2176,29 @@ void hix2_ds41_indexer_score_i8_bm32_bn64_h4(Hix2Ds41IndexerScoreI8Args a) {
         for (uint32_t hi = 0u; hi < h_cnt; ++hi) {
             int32_t tmp[4][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
             {
-                Ds41SetPrioScope<1> prio_idx_fast;
-#if defined(HIX2_RDNA3)
-                #pragma unroll 2
-#else
-                #pragma unroll 4
-#endif
-                for (uint32_t kk = 0u; kk < 32u; ++kk) {
+                hix2_kir::KirSetPrioScope<1> prio_idx_fast;
+                auto idx_kk_step = [&](uint32_t kk) __attribute__((always_inline)) {
                     const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sQ[hi][kk][swz_q(kk, m_lds)]);
                     const uint2 wr = *reinterpret_cast<const uint2*>(&sK[kk][swz_k(kk, n_lds)]);
-                    ds41_sched_group<ds41_sched_mask::kDsRead, 2, 1>();
+                    hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kDsRead, 2, 1>();
                     const int32_t wx = static_cast<int32_t>(wr.x);
                     const int32_t wy = static_cast<int32_t>(wr.y);
-                    tmp[0][0] = sdot4_i8(wx, static_cast<int32_t>(ar_cur.x), tmp[0][0]);
-                    tmp[0][1] = sdot4_i8(wy, static_cast<int32_t>(ar_cur.x), tmp[0][1]);
-                    tmp[1][0] = sdot4_i8(wx, static_cast<int32_t>(ar_cur.y), tmp[1][0]);
-                    tmp[1][1] = sdot4_i8(wy, static_cast<int32_t>(ar_cur.y), tmp[1][1]);
-                    tmp[2][0] = sdot4_i8(wx, static_cast<int32_t>(ar_cur.z), tmp[2][0]);
-                    tmp[2][1] = sdot4_i8(wy, static_cast<int32_t>(ar_cur.z), tmp[2][1]);
-                    tmp[3][0] = sdot4_i8(wx, static_cast<int32_t>(ar_cur.w), tmp[3][0]);
-                    tmp[3][1] = sdot4_i8(wy, static_cast<int32_t>(ar_cur.w), tmp[3][1]);
-                    ds41_sched_group<ds41_sched_mask::kValu, 8, 1>();
+                    tmp[0][0] = hix2_kir::kir_dot4_i8(wx, static_cast<int32_t>(ar_cur.x), tmp[0][0]);
+                    tmp[0][1] = hix2_kir::kir_dot4_i8(wy, static_cast<int32_t>(ar_cur.x), tmp[0][1]);
+                    tmp[1][0] = hix2_kir::kir_dot4_i8(wx, static_cast<int32_t>(ar_cur.y), tmp[1][0]);
+                    tmp[1][1] = hix2_kir::kir_dot4_i8(wy, static_cast<int32_t>(ar_cur.y), tmp[1][1]);
+                    tmp[2][0] = hix2_kir::kir_dot4_i8(wx, static_cast<int32_t>(ar_cur.z), tmp[2][0]);
+                    tmp[2][1] = hix2_kir::kir_dot4_i8(wy, static_cast<int32_t>(ar_cur.z), tmp[2][1]);
+                    tmp[3][0] = hix2_kir::kir_dot4_i8(wx, static_cast<int32_t>(ar_cur.w), tmp[3][0]);
+                    tmp[3][1] = hix2_kir::kir_dot4_i8(wy, static_cast<int32_t>(ar_cur.w), tmp[3][1]);
+                    hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kValu, 8, 1>();
+                };
+                if constexpr (hix2_kir::kTargetArch.has_wmma_f16) {
+                    #pragma unroll 2
+                    for (uint32_t kk = 0u; kk < 32u; ++kk) idx_kk_step(kk);
+                } else {
+                    #pragma unroll 4
+                    for (uint32_t kk = 0u; kk < 32u; ++kk) idx_kk_step(kk);
                 }
             }
             const float4 qw4 = *reinterpret_cast<const float4*>(&s_qw[hi][m_lds]);
@@ -2378,18 +2352,18 @@ void hix2_ds41_indexer_score_i8_compact(Hix2Ds41IndexerScoreI8CompactArgs a) {
         if (a.n_heads > 0u) {
             const uint32_t kw_off = lane_k * 4u;
             uint4 q_cur = *reinterpret_cast<const uint4*>(&sQ[0][kw_off]);
-            Ds41SetPrioScope<1> prio_compact;
+            hix2_kir::KirSetPrioScope<1> prio_compact;
             for (uint32_t h = 0u; h < a.n_heads; ++h) {
                 uint4 q_nxt;
                 if (h + 1u < a.n_heads) {
                     q_nxt = *reinterpret_cast<const uint4*>(&sQ[h + 1u][kw_off]);
-                    ds41_sched_group<ds41_sched_mask::kDsRead, 1, 1>();
+                    hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kDsRead, 1, 1>();
                 }
-                int32_t d = sdot4_i8(static_cast<int32_t>(kv_cur.x), static_cast<int32_t>(q_cur.x), 0);
-                d = sdot4_i8(static_cast<int32_t>(kv_cur.y), static_cast<int32_t>(q_cur.y), d);
-                d = sdot4_i8(static_cast<int32_t>(kv_cur.z), static_cast<int32_t>(q_cur.z), d);
-                d = sdot4_i8(static_cast<int32_t>(kv_cur.w), static_cast<int32_t>(q_cur.w), d);
-                ds41_sched_group<ds41_sched_mask::kValu, 4, 1>();
+                int32_t d = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv_cur.x), static_cast<int32_t>(q_cur.x), 0);
+                d = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv_cur.y), static_cast<int32_t>(q_cur.y), d);
+                d = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv_cur.z), static_cast<int32_t>(q_cur.z), d);
+                d = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv_cur.w), static_cast<int32_t>(q_cur.w), d);
+                hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kValu, 4, 1>();
                 d += hix2_shfl_xor_i32<4>(d);
                 d += hix2_shfl_xor_i32<2>(d);
                 d += hix2_shfl_xor_i32<1>(d);
@@ -3115,7 +3089,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                             if (d + 3u < head_dim) {
                                 const uint32_t kw = s_m.u.i8.k_i8[cur_buf][kt][static_cast<uint32_t>(b) * 32u + lane];
                                 const float2 ksz = s_m.u.i8.k_sc_zp[cur_buf][kt][static_cast<uint32_t>(b) * 4u + g_in_b];
-                                const int32_t gd = sdot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
+                                const int32_t gd = hix2_kir::kir_dot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
                                 d_acc = fmaf(ksz.y, q_lane_sum[b], fmaf(q_sc[b] * ksz.x, static_cast<float>(gd), d_acc));
                             }
                         }

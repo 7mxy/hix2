@@ -523,13 +523,8 @@ constexpr uint32_t kTRows = 32u;   // rows per block
 constexpr uint32_t kTKeys = 32u;   // keys per tile
 constexpr uint32_t kTHd = 128u;
 constexpr uint32_t kQKStride = kTHd + 8u;   // halves; 272 B keeps b128 alignment and spreads banks
-#if defined(HIX2_RDNA3)
-constexpr uint32_t kVtStride = kTKeys + 8u; // halves; 16B aligned for v4u32 WMMA B loads
-constexpr uint32_t kPStride = kTKeys + 8u;
-#else
-constexpr uint32_t kVtStride = kTKeys + 2u; // halves per transposed V row (17 dwords)
-constexpr uint32_t kPStride = kTKeys + 2u;
-#endif
+constexpr uint32_t kVtStride = hix2_kir::kTargetArch.has_wmma_f16 ? (kTKeys + 8u) : (kTKeys + 2u);
+constexpr uint32_t kPStride = hix2_kir::kTargetArch.has_wmma_f16 ? (kTKeys + 8u) : (kTKeys + 2u);
 
 } // namespace
 
@@ -562,10 +557,8 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
     __shared__ __attribute__((aligned(16))) uint16_t Ps[kTRows * kPStride];
     __shared__ int32_t Qgrp[D1Mask ? kTRows : 1];
     __shared__ int32_t Kgrp[D1Mask ? kTKeys : 1];
-#if defined(HIX2_RDNA3)
-    __shared__ float s_mx[kTRows][2];
-    __shared__ float s_lsum[kTRows][2];
-#endif
+    __shared__ float s_mx[hix2_kir::kTargetArch.has_wmma_f16 ? kTRows : 1][hix2_kir::kTargetArch.has_wmma_f16 ? 2 : 1];
+    __shared__ float s_lsum[hix2_kir::kTargetArch.has_wmma_f16 ? kTRows : 1][hix2_kir::kTargetArch.has_wmma_f16 ? 2 : 1];
 
     for (uint32_t c = tid; c < kTRows * 16u; c += 128u) {
         const uint32_t row = c >> 4, ch = c & 15u;
@@ -1197,12 +1190,10 @@ void hix2_lfm3_mlp_swiglu_gemm_64x64(Hix2Lfm3MlpSwigluGemmArgs p) {
     const int l16 = lane & 15;
     const int wm = wave / P::NWAVES;
     const int wn = wave % P::NWAVES;
-#if defined(HIX2_RDNA3)
-    const bool wave_live = (m0 + wm * (P::BM / P::MWAVES) < M) && (n0 + wn * (P::BN / P::NWAVES) < N);
-#else
     const int w0 = __builtin_amdgcn_readfirstlane(tid) & ~31;
-    const bool wave_live = (m0 + w0 / P::TX < M) && (n0 + ((P::TX >= 32) ? (w0 % P::TX) : 0) < N);
-#endif
+    const bool wave_live = hix2_kir::kTargetArch.has_wmma_f16
+        ? ((m0 + wm * (P::BM / P::MWAVES) < M) && (n0 + wn * (P::BN / P::NWAVES) < N))
+        : ((m0 + w0 / P::TX < M) && (n0 + ((P::TX >= 32) ? (w0 % P::TX) : 0) < N));
 
     const int nk = (K + P::BK - 1) / P::BK;
     const bool k_tail = (K & (P::BK - 1)) != 0;

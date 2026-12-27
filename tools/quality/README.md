@@ -49,7 +49,6 @@ tree:
 ```bash
 rsync -avz --delete \
   --exclude='.git/' --exclude='.zig-cache/' --exclude='zig-out/' \
-  --exclude='tools/quantizer/.zig-cache/' --exclude='tools/quantizer/zig-out/' \
   -e "ssh -i ~/.ssh/id_ed25519_ansible -o BatchMode=yes" \
   <local-hix2-wt-quantizer>/ \
   chenco_adm@par1-cs25:/home/chenco_adm/hix2-quality/
@@ -111,12 +110,14 @@ directly; dequantize to a model dir first):
 | 2.75 bpw sigma | `/Users/kletorch/Models/LFM3-1.7B-HI2-2.75-sigma/` | `1,031,521,603` B, sha256 `fff9952bb7d894634594e45939bfe5292138079041cd987bb856aa4b0f5f37d0` | includes `/Users/kletorch/Models/LFM3-1.7B-HI2-2.75-sigma/tokenizer.json` (sha256 `7e226e34...`) |
 | 3.0 bpw sigma | `/Users/kletorch/Models/LFM3-1.7B-HI2-3.0-sigma/` | `1,100,271,599` B, sha256 `9ed4ac9f405eef7e3a56314fc034a790bf3c65e125abeb1d25cd80c46fde043e` | has `blk_scale`; only `config.json` + `model.safetensors`, use the shared LFM3-1.7B tokenizer |
 
-The tree contains `tools/quantizer` with the `dequant-model` CLI:
+The quantizer lives in `BlivionIaG/hi2` (`zig/tools/quantizer/`), which
+provides the `hi2-zig dequant-model` CLI:
 `hi2-zig dequant-model <quant-dir>/model.safetensors <out-dir>` writes FP16
 `model.safetensors` plus copies of the sidecar files present beside the
 checkpoint (`config.json`, `generation_config.json`, `tokenizer*`). The
 pre-existing `hi2-zig` on M5 predates `dequant-model` (`usage: hi2-zig selftest`),
-so rebuild `tools/quantizer` from the synced tree before dequantizing. Run it
+so rebuild `hi2-zig` from `BlivionIaG/hi2` (`cd zig/tools/quantizer && zig build`)
+before dequantizing. Run it
 where the quantized checkpoints live (M5), then place each resulting model dir
 on par1-cs25 under a persistent path before invoking `prepare_runtime.sh`.
 The dequantized `config.json` still carries `quantization_config`; `hix2 pack`
@@ -247,8 +248,9 @@ helper (`hix2` KFD itself uses `--gpus`/`HIX2_GPUS`).
 
 ## Next steps (not run yet)
 
-1. Rebuild `hi2-zig` on M5 from the synced `tools/quantizer` tree and dequantize
-   the M5 2.75-sigma and 3.0-sigma checkpoints into persistent model dirs, e.g.
+1. Rebuild `hi2-zig` on M5 from `BlivionIaG/hi2` (`zig/tools/quantizer/`) and
+   dequantize the M5 2.75-sigma and 3.0-sigma checkpoints into persistent model
+   dirs, e.g.
    `/Users/kletorch/Models/LFM3-1.7B-HI2-2.75-sigma-dequant/` and
    `/Users/kletorch/Models/LFM3-1.7B-HI2-3.0-sigma-dequant/`. Copy the dequant
    dirs to par1-cs25 (e.g. `/home/chenco_adm/w4a8_runs/quality-proof/quant/`).
@@ -280,8 +282,7 @@ every run.
 - **Path ordering:** files are sorted lexicographically by repository-relative
   path (`LC_ALL=C`).
 - **Exclusion rule:** exclude VCS/cache/build artifacts (`.git`,
-  `.zig-cache`, `zig-out`, `tools/quantizer/.zig-cache`,
-  `tools/quantizer/zig-out`, `__pycache__`) and the entire `tools/quality/`
+  `.zig-cache`, `zig-out`, `__pycache__`) and the entire `tools/quality/`
   directory so quality reports, the legacy corpus, and this generated corpus
   never feed into themselves. No quantizer calibration data, model snapshots,
   or generated binary artifacts are used.

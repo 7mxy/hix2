@@ -20,8 +20,6 @@ trap 'rm -f "$tmp_body" "$tmp_list"' EXIT HUP INT TERM
   cd "$repo_root"
   find . \
     \( -path './.git' -o -path './.zig-cache' -o -path './zig-out' \
-       -o -path './tools/quantizer/.zig-cache' \
-       -o -path './tools/quantizer/zig-out' \
        -o -path './tools/quality' \
        -o -path '*/__pycache__' \) -prune -o \
     -type f \( -iname '*.md' -o -iname '*.h' -o -iname '*.hpp' \

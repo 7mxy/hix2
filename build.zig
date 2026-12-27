@@ -2831,7 +2831,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/qwen4/qwen4_ops.metal", .stem = "qwen4_ops" },
         .{ .src = "kernels/metal/quant/hi2_v6_metal.metal", .stem = "hi2_v6" },
         .{ .src = "kernels/metal/quant/fitq2_metal.metal", .stem = "fitq2_metal" },
-        .{ .src = "kernels/metal/hi2_v7.metal", .stem = "hi2_v7" },
+        .{ .src = "kernels/metal/quant/hi2_v7.metal", .stem = "hi2_v7" },
         .{ .src = "kernels/metal/quant/mxfp_metal.metal", .stem = "mxfp_gemm" },
         .{ .src = "kernels/metal/quant/exlr8_metal.metal", .stem = "exlr8_metal" },
         .{ .src = "kernels/metal/deepseek41/dsv41_mhc.metal", .stem = "dsv41_mhc" },

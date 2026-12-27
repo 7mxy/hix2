@@ -17,7 +17,7 @@
 #include "common/hix2_hi2_v7_abi.h"
 #include "hix2_metal_nax.h"
 #include "hix2_metal_u24_k0.h"
-#include "quant/hix2_metal_hi2_v6.h"
+#include "hix2_metal_hi2_v6.h"
 
 constant uint32_t kHix2V7U24K0[4] = HIX2_U24_K0_INIT;
 

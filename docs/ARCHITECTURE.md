@@ -178,7 +178,7 @@ flowchart LR
 │   ├── hip/{common,quant,deepseek41,glimmer,inkling2,lfm3,mistral5,qwen4}/
 │   └── metal/{common,quant,deepseek41,lfm3}/
 ├── specs/                         # Official AMD RDNA ISA XML/PDF manifest (see specs/README.md)
-├── tools/                         # kir, kir-metal, quantizer, query_isa, check_cpu_isa, quality, lfm3, pr_receipt
+├── tools/                         # kir, kir-metal, query_isa, check_cpu_isa, quality, lfm3, pr_receipt
 └── src/
     ├── main.zig                   # CLI entry (serve, pack, test, bench, quality, init-config)
     ├── cli/                       # Arg parsing, HF/local resolution, serve sizing, init-config, test/bench suites
@@ -190,7 +190,6 @@ flowchart LR
     ├── mem/                       # VramArena, Hazards, RadixTree, KvPager, KirKvO1, KV/MoE/SSD offload
     ├── model/                     # backend vtable, glp_runtime, d1, deepseek41, glimmer, inkling2, lfm3, mistral5, modernbert, qwen4, vektor1
     ├── quant/                     # HI2 v7.0 parser/loader, MXFP helpers
-    ├── quantizer/                 # Embedded quantizer port
     ├── sched/                     # P2P TP, step pipeline, chunk policy, eBPF monitor, profiler/USDT
     ├── server/                    # io_uring HTTP/SSE, OpenAI/Anthropic, Spotlight, System One, tool/reasoning recovery, media
     ├── spec/                      # Shared speculative core (verify, rollback, depth controller, SoloSpec, LiteTree)

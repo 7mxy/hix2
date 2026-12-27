@@ -33,10 +33,10 @@ MSE 0.768 vs Python CPU beam16 0.939 on the same tile
 
 ## M5u 3.0bpw Metal path
 
-Build and run the Zig quantizer on macOS:
+Build and run the Zig quantizer on macOS from `BlivionIaG/hi2` (`zig/tools/quantizer/`):
 
 ```bash
-cd tools/quantizer
+cd <hi2>/zig/tools/quantizer
 zig build
 HI2_METAL=1 \
 HI2_METAL_MSL=../../kernels/metal/quant/viterbi_u24_k2p5.metal \

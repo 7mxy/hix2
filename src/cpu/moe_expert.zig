@@ -4,7 +4,7 @@ const isa = @import("isa.zig");
 const kernels_isa = @import("kernels_isa.zig");
 const codebooks = kernels_isa.codebooks;
 const pool_mod = @import("pool.zig");
-const kir = @import("../quantizer/kir_compute.zig");
+const kir = @import("kir_compute.zig");
 const hi2_v5 = @import("../loader/hi2_v5.zig");
 
 pub const ThreadPool = pool_mod.ThreadPool;

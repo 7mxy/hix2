@@ -20,16 +20,14 @@ seed `0x12345678`, `col_off=0`; raw f32 `[K, K]` files named
 `<tensor_name>.hi4_hessian.f32`, with provenance in `manifest.json`):
 
 ```bash
-cd hix2-wt-quantizer/tools/quantizer
+# Quantizer lives in BlivionIaG/hi2 (zig/tools/quantizer/); historical hix2 port
+# used calibrate_hi4_hessian.py and verify-hi4 (removed from hix2 with tools/quantizer/).
+cd <hi2>/zig/tools/quantizer
 zig build -Doptimize=ReleaseFast
-python3 calibrate_hi4_hessian.py --model <src_hf_dir> \
-  --corpus <calib_qad.txt> --tokens 131072 --seq-len 512 \
-  --out-dir <calib_dir>/hessians --manifest <calib_dir>/manifest.json
 ./zig-out/bin/hi2-zig quantize-model <src_hf_dir> <dst_dir> \
   --format hi4 --qad=1 --group 32 --hessian-dir <calib_dir>/hessians \
   --shard-bytes 1073741824
-./zig-out/bin/hi2-zig verify-hi4 <dst_dir> --source <src_hf_dir>
-../../zig-out/bin/hix2 pack <dst_dir> <out.hix2pack>
+<hix2>/zig-out/bin/hix2 pack <dst_dir> <out.hix2pack>
 ```
 
 `--hessian-dir` requires one file for every eligible linear, rejects missing,

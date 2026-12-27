@@ -243,6 +243,243 @@ test "W4A4 ABI sizes match C headers" {
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Hi2V7StripOutliersArgs));
 }
 
+pub const Hix2Hi4V2ActPrepArgs = extern struct {
+    x_va: u64,
+    rot_signs_va: u64,
+    esc_cols_va: u64,
+    aq_va: u64,
+    sa_sum_va: u64,
+    zp_va: u64,
+    x_out_va: u64,
+    M: u32,
+    K: u32,
+    had_block: u32,
+    group_size: u32,
+    k_out: u32,
+    flags: u32,
+};
+
+pub const Hix2Hi4V2GemmArgs = extern struct {
+    aq_va: u64,
+    sa_sum_va: u64,
+    zp_va: u64,
+    wq_va: u64,
+    s1_va: u64,
+    s2_va: u64,
+    sumq_va: u64,
+    x_out_va: u64,
+    esc_cw8_va: u64,
+    esc_cs_va: u64,
+    out_va: u64,
+    M: u32,
+    N: u32,
+    K: u32,
+    out_stride: u32,
+    k_out: u32,
+    flags: u32,
+};
+
+comptime {
+    if (@sizeOf(Hix2Hi4V2ActPrepArgs) != 80) @compileError("Hix2Hi4V2ActPrepArgs size mismatch");
+    if (@sizeOf(Hix2Hi4V2GemmArgs) != 112) @compileError("Hix2Hi4V2GemmArgs size mismatch");
+}
+
+fn hi4V2FwhtBlock(v: []f32) void {
+    const n = v.len;
+    var step: usize = 1;
+    while (step < n) : (step <<= 1) {
+        var i: usize = 0;
+        while (i < n) : (i += 2 * step) {
+            for (0..step) |j| {
+                const a = v[i + j];
+                const b = v[i + j + step];
+                v[i + j] = a + b;
+                v[i + j + step] = a - b;
+            }
+        }
+    }
+    const norm: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(n)));
+    for (v) |*x| x.* *= norm;
+}
+
+test "HI4 v2 fused 2-kernel math matches exact midrise16 x sym15/asym16 across had_block/G/K_out" {
+    const alloc = std.testing.allocator;
+    const hi4_dequant = @import("../../loader/hi4_dequant.zig");
+    const M: usize = 4;
+    const N: usize = 16;
+    const K: usize = 256;
+
+    var rng = std.Random.DefaultPrng.init(0x4142_F00D);
+    const rand = rng.random();
+
+    const w_words = K / 8;
+    const wq = try alloc.alloc(u32, N * w_words);
+    defer alloc.free(wq);
+    for (wq) |*w| w.* = rand.int(u32);
+
+    var s1_f16: [N]u16 = undefined;
+    for (0..N) |r| s1_f16[r] = @bitCast(@as(f16, @floatCast(0.05 + rand.float(f32) * 0.1)));
+
+    var signs: [K]i8 = undefined;
+    for (&signs) |*s| s.* = if (rand.boolean()) 1 else -1;
+
+    var x_raw: [M * K]f32 = undefined;
+    for (&x_raw) |*x| x.* = (rand.float(f32) + rand.float(f32) - 1.0) * 1.1;
+
+    for ([_]usize{ 32, 128 }) |had_block| {
+        for ([_]usize{ 32, 128 }) |group_size| {
+            const groups = K / group_size;
+            const s2 = try alloc.alloc(u8, N * groups);
+            defer alloc.free(s2);
+            const sumq = try alloc.alloc(i16, N * groups);
+            defer alloc.free(sumq);
+            for (0..N) |r| {
+                for (0..groups) |g| {
+                    s2[r * groups + g] = @intCast(rand.intRangeAtMost(u8, 0x28, 0x3F));
+                    var sw: i32 = 0;
+                    for (0..group_size) |i| {
+                        const word = wq[r * w_words + (g * group_size + i) / 8];
+                        sw += nibbleSigned(word, @intCast(i & 7));
+                    }
+                    sumq[r * groups + g] = @intCast(sw);
+                }
+            }
+
+            for ([_]usize{ 0, 8, 16 }) |k_out| {
+                var esc_cols: [16]i32 = undefined;
+                for (0..k_out) |j| esc_cols[j] = @intCast(j * 13 + 3);
+                const esc_cw8 = try alloc.alloc(i8, N * k_out);
+                defer alloc.free(esc_cw8);
+                var esc_cs: [16]u16 = undefined;
+                for (0..k_out) |j| esc_cs[j] = @bitCast(@as(f16, 0.25));
+                for (esc_cw8) |*cw| cw.* = @intCast(rand.intRangeAtMost(i32, -64, 64));
+
+                for ([_]bool{ false, true }) |use_asym| {
+                    const w_dq_base = try hi4_dequant.dequantize(alloc, .{
+                        .rows = N,
+                        .cols = K,
+                        .group = group_size,
+                        .rotation = true,
+                        .version = .v2,
+                        .had_block = had_block,
+                        .midrise16 = true,
+                    }, .{
+                        .weight = std.mem.sliceAsBytes(wq),
+                        .row_scale = std.mem.sliceAsBytes(&s1_f16),
+                        .group_scale = s2,
+                        .rot_signs = std.mem.sliceAsBytes(&signs),
+                    });
+                    defer alloc.free(w_dq_base);
+
+                    const aq = try alloc.alloc(u32, M * w_words);
+                    defer alloc.free(aq);
+                    const sa_arr = try alloc.alloc(f32, M * groups);
+                    defer alloc.free(sa_arr);
+                    const sa_sum_arr = try alloc.alloc(f32, M * groups);
+                    defer alloc.free(sa_sum_arr);
+                    const zp_arr = try alloc.alloc(f32, M * groups);
+                    defer alloc.free(zp_arr);
+                    var x_out: [M * 16]f32 = @splat(0.0);
+
+                    for (0..M) |m| {
+                        var row: [K]f32 = undefined;
+                        @memcpy(&row, x_raw[m * K ..][0..K]);
+                        for (0..k_out) |j| {
+                            const c: usize = @intCast(esc_cols[j]);
+                            x_out[m * 16 + j] = row[c];
+                            row[c] = 0.0;
+                        }
+                        for (0..K) |c| row[c] *= @floatFromInt(signs[c]);
+                        var b: usize = 0;
+                        while (b < K) : (b += had_block) hi4V2FwhtBlock(row[b..][0..had_block]);
+
+                        for (0..groups) |g| {
+                            const slice = row[g * group_size ..][0..group_size];
+                            @memset(aq[m * w_words + g * (group_size / 8) ..][0 .. group_size / 8], 0);
+                            var sa: f32 = 0.0;
+                            var zp: f32 = 0.0;
+                            var sum_a: i32 = 0;
+                            if (use_asym) {
+                                var vmin = slice[0];
+                                var vmax = slice[0];
+                                for (slice[1..]) |xv| {
+                                    vmin = @min(vmin, xv);
+                                    vmax = @max(vmax, xv);
+                                }
+                                const span = vmax - vmin;
+                                if (span > 0.0) {
+                                    sa = f32ToF16Round(@min(span / 15.0, 65504.0));
+                                    if (sa > 0.0) zp = f32ToF16Round(vmin + 8.0 * sa);
+                                }
+                                for (0..group_size) |i| {
+                                    const q = if (sa > 0.0) clampI4(@intFromFloat(@round((slice[i] - zp) / sa))) else 0;
+                                    sum_a += q;
+                                    aq[m * w_words + g * (group_size / 8) + (i >> 3)] |= (@as(u32, @bitCast(q)) & 0xF) << @intCast((i & 7) * 4);
+                                }
+                            } else {
+                                var amax: f32 = 0.0;
+                                for (slice) |xv| amax = @max(amax, @abs(xv));
+                                if (amax > 0.0) sa = f32ToF16Round(@min(amax / 7.0, 65504.0));
+                                for (0..group_size) |i| {
+                                    var q: i32 = if (sa > 0.0) @intFromFloat(@round(slice[i] / sa)) else 0;
+                                    q = std.math.clamp(q, -7, 7);
+                                    sum_a += q;
+                                    aq[m * w_words + g * (group_size / 8) + (i >> 3)] |= (@as(u32, @bitCast(q)) & 0xF) << @intCast((i & 7) * 4);
+                                }
+                            }
+                            sa_arr[m * groups + g] = sa;
+                            sa_sum_arr[m * groups + g] = f32ToF16Round(0.5 * @as(f32, @floatFromInt(sum_a)) * sa);
+                            zp_arr[m * groups + g] = zp;
+                        }
+                    }
+
+                    for (0..M) |m| {
+                        for (0..N) |r| {
+                            const s1: f32 = @floatCast(@as(f16, @bitCast(s1_f16[r])));
+                            var acc_k2: f32 = 0.0;
+                            var acc_ref: f64 = 0.0;
+                            for (0..groups) |g| {
+                                const s2_f = hi4_dequant.e4m3ToF32(s2[r * groups + g]);
+                                const sa = sa_arr[m * groups + g];
+                                const sa_sum = sa_sum_arr[m * groups + g];
+                                const zp = zp_arr[m * groups + g];
+                                var d: i32 = 0;
+                                for (0..group_size / 8) |wi| {
+                                    d = dot8I4Ref(
+                                        aq[m * w_words + g * (group_size / 8) + wi],
+                                        wq[r * w_words + g * (group_size / 8) + wi],
+                                        d,
+                                    );
+                                }
+                                var term = sa * @as(f32, @floatFromInt(d)) + sa_sum;
+                                if (use_asym) term += zp * (@as(f32, @floatFromInt(sumq[r * groups + g])) + 0.5 * @as(f32, @floatFromInt(group_size)));
+                                acc_k2 += s2_f * term;
+
+                                for (0..group_size) |i| {
+                                    const aw = aq[m * w_words + g * (group_size / 8) + (i >> 3)];
+                                    const ww = wq[r * w_words + g * (group_size / 8) + (i >> 3)];
+                                    const w_eff = @as(f64, @floatFromInt(nibbleSigned(ww, @intCast(i & 7)))) + 0.5;
+                                    const a_eff = @as(f64, sa) * @as(f64, @floatFromInt(nibbleSigned(aw, @intCast(i & 7)))) + @as(f64, zp);
+                                    acc_ref += @as(f64, s2_f) * w_eff * a_eff;
+                                }
+                            }
+                            var y_k2 = acc_k2 * s1;
+                            var y_ref = acc_ref * @as(f64, s1);
+                            for (0..k_out) |j| {
+                                const cs: f32 = @floatCast(@as(f16, @bitCast(esc_cs[j])));
+                                const ew = @as(f32, @floatFromInt(esc_cw8[r * k_out + j])) * cs;
+                                y_k2 += x_out[m * 16 + j] * ew;
+                                y_ref += @as(f64, x_out[m * 16 + j]) * @as(f64, ew);
+                            }
+                            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(y_ref)), y_k2, 0.05);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn fwht128InPlaceF32(v: []f32) void {
     var step: usize = 1;
     while (step < 128) : (step <<= 1) {

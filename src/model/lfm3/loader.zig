@@ -126,7 +126,7 @@ fn loadHi4Mat(
     const gshape = ge.shapeSlice();
     if (gshape.len != 2 or gshape[0] != rows or gshape[1] == 0) return error.InvalidHi4Shape;
     const group: u32 = @intCast(cols / gshape[1]);
-    if (group != 16 and group != 32) return error.UnsupportedHi4Group;
+    if (group != 16 and group != 32 and group != 128) return error.UnsupportedHi4Group;
     out.group = group;
     out.s2 = try uploadEntry(allocator, device, arena, pack, gsname);
 
@@ -167,6 +167,7 @@ fn loadHi4Mat(
         out.esc_scale = try uploadEntry(allocator, device, arena, pack, ecs);
         if (out.n_esc_cols > runner.hi4_max_esc_cols) return error.TooManyHi4EscCols;
     }
+    try runner.loadHi4V2Meta(allocator, pack, base, &out);
     return out;
 }
 

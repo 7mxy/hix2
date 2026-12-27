@@ -2727,6 +2727,19 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
     });
+    // HI4 v2 2-kernel fused RDNA3/RDNA2 runtime pipeline (docs/specs/hi4.md, hi2#176 contract).
+    const hi4v2_max_vgprs = if (vgpr_file.vgprs_per_simd >= 1536) "144" else "128";
+    // PAD20 (43 KB LDS) caps gfx1100 g128 at 2 WGs/WGP (8 w/simd, 192 VGPR ceiling); 160 holds 156 VGPRs with 0 spills.
+    const hi4v2_g128_max_vgprs = if (vgpr_file.vgprs_per_simd >= 1536) "160" else "128";
+    const hi4v2_req_insn = if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else if (is_rdna3) "v_wmma_i32_16x16x16_iu4" else DOT4_I8;
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/hi4_v2_fused.hip", "hi4_v2_fused", isa_audit_step, &.{
+        .{ .name = "hix2_hi4_v2_fused_act_prep", .max_vgprs = "64", .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_v2_gemm_g32_fused_epilogue", .max_vgprs = hi4v2_max_vgprs, .require_insns = &.{hi4v2_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_v2_gemm_g32_asym_fused_epilogue", .max_vgprs = hi4v2_max_vgprs, .require_insns = &.{hi4v2_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_v2_gemm_g128_fused_epilogue", .max_vgprs = hi4v2_g128_max_vgprs, .require_insns = &.{hi4v2_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_v2_gemm_g128_asym_fused_epilogue", .max_vgprs = hi4v2_max_vgprs, .require_insns = &.{hi4v2_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_v2_gemm_g128_128x128_fused_epilogue", .max_vgprs = hi4v2_g128_max_vgprs, .require_insns = &.{hi4v2_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_trellismx.hip", "dsv41_trellismx", isa_audit_step, &.{
         .{ .name = "hix2_ds41_trellismx_input_boundary_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_trellismx_inter_boundary_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },

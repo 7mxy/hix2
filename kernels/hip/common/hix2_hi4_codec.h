@@ -58,6 +58,37 @@ HIX2_HI4_HD inline float hi4_group_out(
     return s1 * s2 * (sa * static_cast<float>(acc) + zp * static_cast<float>(sumq));
 }
 
+// hi4-v2 midrise16 effective weight value: q in [-8, 7] -> q + 0.5 when midrise16.
+HIX2_HI4_HD inline float hi4_v2_weight_val(int q, bool midrise16) {
+    return static_cast<float>(q) + (midrise16 ? 0.5f : 0.0f);
+}
+
+// hi4-v2 activation sum bias term stored in half2(sa, sa_sum): 0.5 * sum_a * sa.
+HIX2_HI4_HD inline float hi4_v2_sa_sum(float sa, int sum_a, bool midrise16) {
+    return midrise16 ? (0.5f * static_cast<float>(sum_a) * sa) : 0.0f;
+}
+
+// hi4-v2 group contribution (without hoisted row scale s1):
+//   sum (q_w + m) * (sa * q_a + zp) = sa * acc + sa_sum + zp * (sum_w + m * G)
+// where m = 0.5 when midrise16 else 0.0, sa_sum = m * sa * sum_a.
+HIX2_HI4_HD inline float hi4_v2_group_out(
+    float s2,
+    float sa,
+    float sa_sum,
+    float zp,
+    int sum_w,
+    int group,
+    int acc,
+    bool midrise16,
+    bool use_asym_zp) {
+    float term = sa * static_cast<float>(acc) + sa_sum;
+    if (use_asym_zp) {
+        const float sw_eff = static_cast<float>(sum_w) + (midrise16 ? (0.5f * static_cast<float>(group)) : 0.0f);
+        term += zp * sw_eff;
+    }
+    return s2 * term;
+}
+
 // Pack four signed 8-bit values as little-endian bytes.
 HIX2_HI4_HD inline unsigned int hi4_pack_i8x4(int q0, int q1, int q2, int q3) {
     const unsigned int a0 = static_cast<unsigned char>(static_cast<signed char>(q0));

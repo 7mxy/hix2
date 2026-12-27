@@ -435,6 +435,87 @@ struct Hix2Lfm3DecodeMegaArgs {
     uint32_t start_pos[HIX2_LFM3_MEGA_MAX_B];
 };
 
+#define HIX2_LFM3_HI4_PROJ_MIDRISE16 (1u << 0)
+#define HIX2_LFM3_HI4_PROJ_ASYM_ZP   (1u << 1)
+#define HIX2_LFM3_HI4_PROJ_IS_HI4    (1u << 2)
+
+struct Hix2Lfm3Hi4ProjDesc {
+    uint64_t wq;
+    uint64_t s1;
+    uint64_t s2;
+    uint64_t sumq;
+    uint64_t signs;
+    uint64_t esc_cols;
+    uint64_t esc_cw8;
+    uint64_t esc_cs;
+    uint32_t group;
+    uint32_t had_block;
+    uint32_t k_out;
+    uint32_t flags;
+};
+
+struct Hix2Lfm3Hi4LayerDesc {
+    uint64_t op_norm;
+    uint64_t post_op_norm;
+    uint64_t ffn_norm;
+    uint64_t post_ffn_norm;
+    uint64_t conv_w;
+    uint64_t gate_proj; /* FP16 [n_q, hidden] */
+    uint64_t q_norm;
+    uint64_t k_norm;
+    struct Hix2Lfm3Hi4ProjDesc in_proj;
+    struct Hix2Lfm3Hi4ProjDesc out_proj;
+    struct Hix2Lfm3Hi4ProjDesc q_proj;
+    struct Hix2Lfm3Hi4ProjDesc k_proj;
+    struct Hix2Lfm3Hi4ProjDesc v_proj;
+    struct Hix2Lfm3Hi4ProjDesc o_proj;
+    struct Hix2Lfm3Hi4ProjDesc w1;
+    struct Hix2Lfm3Hi4ProjDesc w3;
+    struct Hix2Lfm3Hi4ProjDesc w2;
+    uint32_t kind;        /* 0=conv, 1=full_attn, 2=sliding_attn */
+    uint32_t window;      /* 0 or 256 */
+    uint32_t rope_angles; /* 32 or 64 */
+    float rope_theta;     /* 1e6 or 1e4 */
+};
+
+struct Hix2Lfm3Hi4MegaState {
+    uint64_t layers_va;        /* Hix2Lfm3Hi4LayerDesc[24] */
+    uint64_t embed_va;         /* [vocab, hidden] f16 */
+    uint64_t embed_norm_va;    /* [hidden] f16 */
+    uint64_t lm_head_i8_va;    /* optional [vocab, hidden] int8 shadow copy (0 = FP16 embed_va) */
+    uint64_t lm_head_i8_sc_va; /* optional [vocab] f16 per-row scales */
+    uint64_t n_va;
+    uint64_t t1_va;
+    uint64_t bcx_va;
+    uint64_t qb_va;
+    uint64_t kb_va;
+    uint64_t vb_va;
+    uint64_t gate_va;
+    uint64_t qo_va;
+    uint64_t ao_va;
+    uint64_t ma_va;
+    uint64_t ms_va;
+    uint64_t attn_partial_va;
+    uint64_t argmax_val_va;
+    uint64_t argmax_idx_va;
+    uint64_t logits_va;
+    uint64_t out_tok_va;
+    uint64_t barrier_ctr_va;
+    uint64_t barrier_gen_va;
+    uint32_t mega_ctas;
+    uint32_t hidden;
+    uint32_t inter;
+    uint32_t vocab_size;
+    uint32_t n_q;
+    uint32_t n_kv;
+    uint32_t head_dim;
+    uint32_t conv_k;
+    uint32_t page_size;
+    uint32_t max_attn_splits;
+    float eps;
+    uint32_t pad;
+};
+
 struct Hix2Lfm3SpotlightArgs {
     uint64_t q_va;
     uint64_t k_cache_va;

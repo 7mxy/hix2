@@ -49,16 +49,28 @@ __device__ __forceinline__ int hi4_group_sum(int v, uint32_t g) {
     return v;
 }
 
+__device__ __forceinline__ uint32_t hi4_sext_i4x4_to_i8x4(uint32_t u) {
+    // Sign-extend 4 low-nibble values in each byte without carry/borrow (0x08 * 0x1E == 0xF0).
+    return u | ((u & 0x08080808u) * 0x1Eu);
+}
+
 __device__ __forceinline__ int hi4_dot8_portable(uint32_t a, uint32_t b, int acc) {
     if constexpr (hix2_kir::kTargetArch.has_dot8_i4) {
         return hix2_kir::kir_dot8_i4(a, b, acc);
     } else {
-        acc = hix2_kir::kir_dot4_i8(
-            hix2_kir::hi4_widen_i4_lo(a), hix2_kir::hi4_widen_i4_lo(b), acc);
-        acc = hix2_kir::kir_dot4_i8(
-            hix2_kir::hi4_widen_i4_hi(a), hix2_kir::hi4_widen_i4_hi(b), acc);
+        const uint32_t ae = hi4_sext_i4x4_to_i8x4(a & 0x0F0F0F0Fu);
+        const uint32_t be = hi4_sext_i4x4_to_i8x4(b & 0x0F0F0F0Fu);
+        const uint32_t ao = hi4_sext_i4x4_to_i8x4((a >> 4) & 0x0F0F0F0Fu);
+        const uint32_t bo = hi4_sext_i4x4_to_i8x4((b >> 4) & 0x0F0F0F0Fu);
+        acc = hix2_kir::kir_dot4_i8(ae, be, acc);
+        acc = hix2_kir::kir_dot4_i8(ao, bo, acc);
         return acc;
     }
+}
+
+__device__ __forceinline__ uint4 hi4_load_u4_nt(G_CPTR(uint4) p) {
+    const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
 __device__ __forceinline__ float hi4_unpack_f16_lo(uint32_t p) {
@@ -966,11 +978,148 @@ __device__ __forceinline__ void hi4_gemm_db_impl(const hix2_kir::Hix2Hi4GemmArgs
     }
 }
 
+// ---------------------------------------------------------------------------
+// Kernel 3: Zero-LDS Wave32 HI4 GEMV (M = 1..8)
+//   Grid: (ceil(N / 4), ceil(M / 4), 1), Block: (128, 1, 1) (4 Wave32s = 4 rows/CTA)
+//   Each lane loads 1 uint4 (16B = 32 int4 elems = 1 full g=32 group; 4 lanes = 1 g=128 group).
+//   Weight rows are 100% coalesced (512B/wave), 2x unrolled for DRAM latency hiding,
+//   and shared across up to 4 tokens in registers.
+// ---------------------------------------------------------------------------
+template <uint32_t G, bool ASYM>
+__device__ __forceinline__ void hi4_gemv_impl(const hix2_kir::Hix2Hi4GemmArgs& p) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.y) * 4u;
+    if (r >= p.N || m0 >= p.M || (p.K & 127u) != 0u) return;
+
+    const uint32_t mb = (p.M - m0 < 4u) ? (p.M - m0) : 4u;
+    const uint32_t k_v4 = p.K >> 5;
+    const uint32_t groups = (G == 128u) ? (p.K >> 7) : (p.K >> 5);
+    const bool midrise16 = (p.flags & HIX2_HI4_FLAG_MIDRISE16) != 0u;
+    const float mid_bias = midrise16 ? (0.5f * static_cast<float>(G)) : 0.0f;
+
+    G_CPTR(uint4) wq4_row = reinterpret_cast<G_CPTR(uint4)>(p.wq_va) + static_cast<uint64_t>(r) * k_v4;
+    G_CPTR(uint8_t) s2_row = reinterpret_cast<G_CPTR(uint8_t)>(p.s2_va) + static_cast<uint64_t>(r) * groups;
+    G_CPTR(int32_t) sumq_row = ASYM ? (reinterpret_cast<G_CPTR(int32_t)>(p.sumq_va) + static_cast<uint64_t>(r) * groups) : nullptr;
+    G_CPTR(uint4) aq4 = reinterpret_cast<G_CPTR(uint4)>(p.aq_va) + static_cast<uint64_t>(m0) * k_v4;
+    G_CPTR(uint32_t) ss_g = reinterpret_cast<G_CPTR(uint32_t)>(p.sa_sum_va) + static_cast<uint64_t>(m0) * groups;
+    G_CPTR(uint16_t) zp_g = ASYM ? (reinterpret_cast<G_CPTR(uint16_t)>(p.zp_va) + static_cast<uint64_t>(m0) * groups) : nullptr;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    auto accum_one = [&](uint32_t gv, uint32_t gi, bool add_bias, uint4 wv, float s2, float swe, uint32_t m, float& a_dst) {
+        const uint4 av = aq4[static_cast<uint64_t>(m) * k_v4 + gv];
+        int d = hi4_dot8_portable(av.x, wv.x, 0);
+        d = hi4_dot8_portable(av.y, wv.y, d);
+        d = hi4_dot8_portable(av.z, wv.z, d);
+        d = hi4_dot8_portable(av.w, wv.w, d);
+        const uint64_t mgi = static_cast<uint64_t>(m) * groups + gi;
+        const uint32_t hp = ss_g[mgi];
+        const float as = hi4_unpack_f16_lo(hp);
+        const float asum = add_bias ? hi4_unpack_f16_hi(hp) : 0.0f;
+        float term = fmaf(as, static_cast<float>(d), asum);
+        if constexpr (ASYM) {
+            if (add_bias) term = fmaf(hix2_h_bits2f(zp_g[mgi]), swe, term);
+        }
+        a_dst = fmaf(s2, term, a_dst);
+    };
+
+    auto body = [&](uint32_t gv, uint4 wv, float s2) {
+        const uint32_t gi = (G == 128u) ? (gv >> 2) : gv;
+        const bool add_bias = (G == 128u) ? ((gv & 3u) == 0u) : true;
+        const float swe = (ASYM && add_bias && sumq_row != nullptr)
+            ? (static_cast<float>(sumq_row[gi]) + mid_bias)
+            : 0.0f;
+        accum_one(gv, gi, add_bias, wv, s2, swe, 0u, acc0);
+        if (mb > 1u) accum_one(gv, gi, add_bias, wv, s2, swe, 1u, acc1);
+        if (mb > 2u) accum_one(gv, gi, add_bias, wv, s2, swe, 2u, acc2);
+        if (mb > 3u) accum_one(gv, gi, add_bias, wv, s2, swe, 3u, acc3);
+    };
+
+    uint32_t pv = 0u;
+    if constexpr (!ASYM && G == 32u) {
+        for (; pv + 64u <= k_v4; pv += 64u) {
+            const uint32_t gv0 = pv + lane;
+            const uint32_t gv1 = gv0 + 32u;
+            const uint4 w0 = hi4_load_u4_nt(&wq4_row[gv0]);
+            const uint4 w1 = hi4_load_u4_nt(&wq4_row[gv1]);
+            const float s2_0 = hix2_kir::hi4_e4m3_to_f32(s2_row[gv0]);
+            const float s2_1 = hix2_kir::hi4_e4m3_to_f32(s2_row[gv1]);
+            body(gv0, w0, s2_0);
+            __builtin_amdgcn_sched_barrier(0);
+            body(gv1, w1, s2_1);
+        }
+    }
+    for (; pv + lane < k_v4; pv += 32u) {
+        const uint32_t gv = pv + lane;
+        const uint4 w0 = hi4_load_u4_nt(&wq4_row[gv]);
+        const uint32_t gi0 = (G == 128u) ? (gv >> 2) : gv;
+        const float s2_0 = hix2_kir::hi4_e4m3_to_f32(s2_row[gi0]);
+        body(gv, w0, s2_0);
+    }
+
+    acc0 = hix2_wave_sum_f32(acc0);
+    if (mb > 1u) acc1 = hix2_wave_sum_f32(acc1);
+    if (mb > 2u) acc2 = hix2_wave_sum_f32(acc2);
+    if (mb > 3u) acc3 = hix2_wave_sum_f32(acc3);
+
+    if (lane == 0u) {
+        G_CPTR(uint16_t) s1_g = reinterpret_cast<G_CPTR(uint16_t)>(p.s1_va);
+        G_CPTR(uint16_t) x_out_g = reinterpret_cast<G_CPTR(uint16_t)>(p.x_out_va);
+        G_CPTR(int8_t) esc_cw_g = reinterpret_cast<G_CPTR(int8_t)>(p.esc_cw8_va);
+        G_CPTR(uint16_t) esc_cs_g = reinterpret_cast<G_CPTR(uint16_t)>(p.esc_cs_va);
+        const bool out_f32 = (p.flags & HIX2_HI4_FLAG_OUT_F32) != 0u;
+        const bool has_out = (p.k_out > 0u && p.k_out <= 16u && x_out_g != nullptr && esc_cw_g != nullptr && esc_cs_g != nullptr);
+        const float s1 = (s1_g != nullptr) ? hix2_h_bits2f(s1_g[r]) : 1.0f;
+        const size_t w_base = static_cast<size_t>(r) * p.k_out;
+
+        auto finish_one = [&](uint32_t m, float v_acc) {
+            float v = v_acc * s1;
+            if (has_out) {
+                const size_t x_base = static_cast<size_t>(m0 + m) * p.k_out;
+                for (uint32_t j = 0u; j < p.k_out; ++j) {
+                    const float ew = static_cast<float>(esc_cw_g[w_base + j]) * hix2_h_bits2f(esc_cs_g[j]);
+                    v = fmaf(hix2_h_bits2f(x_out_g[x_base + j]), ew, v);
+                }
+            }
+            const uint64_t off = static_cast<uint64_t>(m0 + m) * p.out_stride + r;
+            if (out_f32) reinterpret_cast<G_PTR(float)>(p.out_va)[off] = v;
+            else reinterpret_cast<G_PTR(uint16_t)>(p.out_va)[off] = hix2_f2h_bits(v);
+        };
+        finish_one(0u, acc0);
+        if (mb > 1u) finish_one(1u, acc1);
+        if (mb > 2u) finish_one(2u, acc2);
+        if (mb > 3u) finish_one(3u, acc3);
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
 // Exported Kernels
 // ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(128)
+void hix2_hi4_gemv_g32_fused_epilogue(hix2_kir::Hix2Hi4GemmArgs p) {
+    hi4_gemv_impl<32u, false>(p);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_hi4_gemv_g32_asym_fused_epilogue(hix2_kir::Hix2Hi4GemmArgs p) {
+    hi4_gemv_impl<32u, true>(p);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_hi4_gemv_g128_fused_epilogue(hix2_kir::Hix2Hi4GemmArgs p) {
+    hi4_gemv_impl<128u, false>(p);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_hi4_gemv_g128_asym_fused_epilogue(hix2_kir::Hix2Hi4GemmArgs p) {
+    hi4_gemv_impl<128u, true>(p);
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_hi4_fused_act_prep(hix2_kir::Hix2Hi4ActPrepArgs a) {
     hi4_act_prep_impl(a);

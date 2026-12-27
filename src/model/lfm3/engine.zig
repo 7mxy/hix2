@@ -61,6 +61,7 @@ pub const EngineConfig = struct {
     /// Load the speech decoder (depthformer + LiquidCodec) when the pack has one.
     speech: bool = true,
     enforce_zero_eager_decode: bool = false,
+    lm_head_i8: bool = false,
     steer_file: ?[]const u8 = null,
     steer_alpha: ?f32 = null,
     steer_layers: ?[]const u8 = null,
@@ -275,6 +276,7 @@ pub const Lfm3Engine = struct {
             eng.rn = try runner.Runner.init(allocator, device, q, sig, k, w, &eng.arena, cfg.max_chunk, @intCast(cfg.max_active_seqs));
             rn_ready = true;
             eng.rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
+            if (cfg.lm_head_i8) try eng.rn.setLmHeadI8(true);
             if (cfg.steer_file) |sf| {
                 try eng.rn.attachSteer(io, hsaco_dir, sf, cfg.steer_alpha, cfg.steer_layers, cfg.steer_allow_hook_mismatch);
             }
@@ -293,6 +295,7 @@ pub const Lfm3Engine = struct {
             eng.rn = try runner.Runner.init(allocator, device, q, sig, k, w, &eng.arena, cfg.max_chunk, @intCast(cfg.max_active_seqs));
             rn_ready = true;
             eng.rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
+            if (cfg.lm_head_i8) try eng.rn.setLmHeadI8(true);
             if (cfg.steer_file) |sf| {
                 try eng.rn.attachSteer(io, hsaco_dir, sf, cfg.steer_alpha, cfg.steer_layers, cfg.steer_allow_hook_mismatch);
             }
@@ -984,7 +987,7 @@ pub const Lfm3Engine = struct {
         var n_refs: usize = n;
 
         const ts0 = util.common.nowNs();
-        if (pf_opt == null and !all_speaking and self.rn.mega_enabled and n >= 1 and n <= 16) {
+        if (pf_opt == null and !all_speaking and self.rn.canMegaDecode(n)) {
             var embed_mask: u32 = 0;
             for (batch, 0..) |sl, i| {
                 if (sl.fb_pending) {
@@ -1006,7 +1009,7 @@ pub const Lfm3Engine = struct {
             const pf_h_va = self.h.va + @as(u64, n) * C.hidden * 2;
             const pf_sample_cpu = pf_want_tok and !slotIsSpeaking(pf);
 
-            if (!all_speaking and self.rn.mega_enabled and n <= 16) {
+            if (!all_speaking and self.rn.canMegaDecode(n)) {
                 var embed_mask: u32 = 0;
                 for (batch, 0..) |sl, i| {
                     if (sl.fb_pending) {

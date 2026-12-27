@@ -65,6 +65,7 @@ const lfm3_vision_test = @import("model/lfm3/vision_test.zig");
 const lfm3_audio_test = @import("model/lfm3/audio_test.zig");
 const lfm3_speech_test = @import("model/lfm3/speech_test.zig");
 const lfm3_bench = @import("model/lfm3/bench.zig");
+const hi4_bench = @import("model/lfm3/bench_hi4.zig");
 const lfm3_engine = @import("model/lfm3/engine.zig");
 const mistral5_test = @import("model/mistral5/test_ops.zig");
 const mistral5_vision_test = @import("model/mistral5/vision_test.zig");
@@ -213,6 +214,7 @@ fn makeCommonServeOpts(
         .mtp_steps = cli.mtp_steps,
         .mtp_steps_explicit = cli.mtp_steps_explicit,
         .no_vision = cli.no_vision,
+        .lm_head_i8 = cli.lm_head_i8,
         .spotlight = cli.spotlight,
         .spotlight_head_path = cli.spotlight_head_path,
         .allow_no_engram = cli.allow_no_engram,
@@ -260,6 +262,7 @@ fn makeModernBertServeOpts(
         .active_model_cfg = active_model_cfg,
         .default_eos_id = default_eos_id,
         .no_vision = cli.no_vision,
+        .lm_head_i8 = cli.lm_head_i8,
         .mtp_steps_explicit = cli.mtp_steps_explicit,
         .steer_file = cli.steer_file,
         .moe_topk = cli.moe_topk,
@@ -1224,6 +1227,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_bench_lfm3) {
         try lfm3_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, @intCast(cli.prefill_len), cli.iters, cli.bench_profile, out);
     }
+    if (cli.run_bench_hi4) {
+        try hi4_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
+    }
     if (cli.command == .quality) {
         _ = try cli_quality.run(
             allocator,
@@ -1421,6 +1427,7 @@ test {
     _ = lfm3_speech_test;
     _ = @import("model/lfm3/codec.zig");
     _ = lfm3_bench;
+    _ = hi4_bench;
     _ = lfm3_engine;
     _ = mistral5_test;
     _ = mistral5_vision_test;

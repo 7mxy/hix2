@@ -1281,6 +1281,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_lfm3_attn_d1_split_f16", .max_vgprs = "208", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16} },
         .{ .name = "hix2_lfm3_mlp_swiglu_gemm_64x64", .max_vgprs = "256", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16} },
         .{ .name = "hix2_lfm3_decode_mega_b1_f16", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_lfm3_decode_mega_b1_hi4v2", .max_vgprs = if (is_rdna3) "144" else "128", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else DOT4_I8} },
+        .{ .name = "hix2_lfm3_quant_rows_i8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_lfm3_decode_mega_b4_f16", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_lfm3_decode_mega_batch_f16", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_lfm3_spotlight_lse_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
@@ -2679,8 +2681,13 @@ fn buildAllHipModulesForArch(
     // PAD20 (43 KB LDS) caps gfx1100 g128 at 2 WGs/WGP (8 w/simd, 192 VGPR ceiling); 160 holds 156 VGPRs with 0 spills.
     const hi4_g128_max_vgprs = if (vgpr_file.vgprs_per_simd >= 1536) "160" else "128";
     const hi4_req_insn = if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else if (is_rdna3) "v_wmma_i32_16x16x16_iu4" else DOT4_I8;
+    const hi4_gemv_req_insn = if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else DOT4_I8;
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/hi4_fused.hip", "hi4_fused", isa_audit_step, &.{
         .{ .name = "hix2_hi4_fused_act_prep", .max_vgprs = "64", .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_gemv_g32_fused_epilogue", .max_vgprs = "80", .require_insns = &.{hi4_gemv_req_insn}, .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_gemv_g32_asym_fused_epilogue", .max_vgprs = "80", .require_insns = &.{hi4_gemv_req_insn}, .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_gemv_g128_fused_epilogue", .max_vgprs = "80", .require_insns = &.{hi4_gemv_req_insn}, .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"} },
+        .{ .name = "hix2_hi4_gemv_g128_asym_fused_epilogue", .max_vgprs = "80", .require_insns = &.{hi4_gemv_req_insn}, .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"} },
         .{ .name = "hix2_hi4_gemm_g32_fused_epilogue", .max_vgprs = hi4_max_vgprs, .require_insns = &.{hi4_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hi4_gemm_g32_asym_fused_epilogue", .max_vgprs = hi4_max_vgprs, .require_insns = &.{hi4_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hi4_gemm_g128_fused_epilogue", .max_vgprs = hi4_g128_max_vgprs, .require_insns = &.{hi4_req_insn}, .forbid_insns = &.{"flat_load_|flat_store_"} },

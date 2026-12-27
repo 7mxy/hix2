@@ -119,11 +119,17 @@ pub const Kernels = struct {
     attn_d1_split: ?hal.KernelDesc = null,
     mlp_swiglu_gemm: ?hal.KernelDesc,
     decode_mega_b1: ?hal.KernelDesc,
+    decode_mega_b1_hi4v2: ?hal.KernelDesc = null,
+    quant_rows_i8: ?hal.KernelDesc = null,
     decode_mega_b4: ?hal.KernelDesc,
     decode_mega_batch: ?hal.KernelDesc,
     dense_multi: hal.KernelDesc,
     gemv_f16_multi: hal.KernelDesc,
     hi4_act_prep: ?hal.KernelDesc = null,
+    hi4_gemv_g32: ?hal.KernelDesc = null,
+    hi4_gemv_g32_asym: ?hal.KernelDesc = null,
+    hi4_gemv_g128: ?hal.KernelDesc = null,
+    hi4_gemv_g128_asym: ?hal.KernelDesc = null,
     hi4_gemm_g32: ?hal.KernelDesc = null,
     hi4_gemm_g32_asym: ?hal.KernelDesc = null,
     hi4_gemm_g128: ?hal.KernelDesc = null,
@@ -185,6 +191,8 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .attn_d1_split = "hix2_lfm3_attn_d1_split_f16",
         .mlp_swiglu_gemm = "hix2_lfm3_mlp_swiglu_gemm_64x64",
         .decode_mega_b1 = "hix2_lfm3_decode_mega_b1_f16",
+        .decode_mega_b1_hi4v2 = "hix2_lfm3_decode_mega_b1_hi4v2",
+        .quant_rows_i8 = "hix2_lfm3_quant_rows_i8",
         .decode_mega_b4 = "hix2_lfm3_decode_mega_b4_f16",
         .decode_mega_batch = "hix2_lfm3_decode_mega_batch_f16",
     }, .require_on_rocm);
@@ -202,6 +210,10 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
     });
     try kernel_bundle.loadOptionalInto(&k, device, hi4, .{
         .hi4_act_prep = "hix2_hi4_fused_act_prep",
+        .hi4_gemv_g32 = "hix2_hi4_gemv_g32_fused_epilogue",
+        .hi4_gemv_g32_asym = "hix2_hi4_gemv_g32_asym_fused_epilogue",
+        .hi4_gemv_g128 = "hix2_hi4_gemv_g128_fused_epilogue",
+        .hi4_gemv_g128_asym = "hix2_hi4_gemv_g128_asym_fused_epilogue",
         .hi4_gemm_g32 = "hix2_hi4_gemm_g32_fused_epilogue",
         .hi4_gemm_g32_asym = "hix2_hi4_gemm_g32_asym_fused_epilogue",
         .hi4_gemm_g128 = "hix2_hi4_gemm_g128_fused_epilogue",
@@ -897,6 +909,15 @@ pub const Runner = struct {
     batch_max_ctx: u32,
     is_rdna3: bool = false,
     mega_enabled: bool = false,
+    mega_hi4_enabled: bool = false,
+    mega_hi4_available: bool = false,
+    mega_hi4_ctas: u32 = 0,
+    mega_hi4_state_va: u64 = 0,
+    mega_hi4_state_off: usize = 0,
+    mega_hi4_state_cpu: abi.Hix2Lfm3Hi4MegaState = std.mem.zeroes(abi.Hix2Lfm3Hi4MegaState),
+    mega_hi4_lm_i8_buf: ?hal.GpuBuf = null,
+    mega_hi4_lm_sc_buf: ?hal.GpuBuf = null,
+    lm_head_i8_active: bool = false,
     mega_ctas_b1: u32 = 0,
     mega_ctas_batch: u32 = 0,
     mega_state_b1_va: u64 = 0,
@@ -945,7 +966,9 @@ pub const Runner = struct {
         const per_tok: usize = 2 * (C.hidden * 6 + 3 * C.hidden + 2 * C.n_kv * C.head_dim + C.n_q + 3 * C.inter) + 4;
         const mega_bytes: usize = gemm_partial_bytes +
             C.layers * @sizeOf(abi.Hix2Lfm3MegaLayerDesc) +
+            C.layers * @sizeOf(abi.Hix2Lfm3Hi4LayerDesc) +
             2 * @sizeOf(abi.Hix2Lfm3MegaState) +
+            @sizeOf(abi.Hix2Lfm3Hi4MegaState) +
             4096 +
             @as(usize, mega_max_ctas) * @max(@as(usize, 1), max_batch) * 8 +
             4096;
@@ -991,6 +1014,15 @@ pub const Runner = struct {
         r.batch_max_ctx = 0;
         r.is_rdna3 = false;
         r.mega_enabled = false;
+        r.mega_hi4_enabled = false;
+        r.mega_hi4_available = false;
+        r.mega_hi4_ctas = 0;
+        r.mega_hi4_state_va = 0;
+        r.mega_hi4_state_off = 0;
+        r.mega_hi4_state_cpu = std.mem.zeroes(abi.Hix2Lfm3Hi4MegaState);
+        r.mega_hi4_lm_i8_buf = null;
+        r.mega_hi4_lm_sc_buf = null;
+        r.lm_head_i8_active = false;
         r.mega_ctas_b1 = 0;
         r.mega_ctas_batch = 0;
         r.mega_state_b1_va = 0;
@@ -1161,6 +1193,150 @@ pub const Runner = struct {
                 r.mega_enabled = true;
             }
         }
+        if (w.has_hi4 and !w.has_hi2v7 and !w.has_fitq2 and device.vtable.gpuInfo != null and
+            k.decode_mega_b1_hi4v2 != null and !a8SimEnabled())
+        {
+            const gpu = device.gpuInfo(q.dev_idx);
+            r.is_rdna3 = gpu.gfx_target >= 110000 and gpu.gfx_target != hal.CPU_GFX_TARGET;
+            const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
+            const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
+            const res_b1 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b1_hi4v2.?);
+            var ctas_b1 = @min(@min(cu_count * 2, res_b1), mega_max_ctas);
+            if (ctas_b1 >= 4) ctas_b1 = (ctas_b1 / 4) * 4;
+            const projEligible = struct {
+                fn f(m: Mat) bool {
+                    const hm = m.hi4 orelse return false;
+                    return (hm.group == 32 or hm.group == 128) and
+                        (hm.had_block == 32 or hm.had_block == 64 or hm.had_block == 128) and
+                        hm.n_esc_cols <= hi4_dequant.max_esc_cols;
+                }
+            }.f;
+            var all_ok = (ctas_b1 >= cu_count);
+            for (0..C.layers) |li| {
+                const lw = w.layers[li];
+                if (!projEligible(lw.w1) or !projEligible(lw.w3) or !projEligible(lw.w2)) all_ok = false;
+                switch (C.kinds[li]) {
+                    .conv => {
+                        if (!projEligible(lw.in_proj) or !projEligible(lw.out_proj)) all_ok = false;
+                    },
+                    .full_attn, .sliding_attn => {
+                        if (!projEligible(lw.q_proj) or !projEligible(lw.k_proj) or
+                            !projEligible(lw.v_proj) or !projEligible(lw.o_proj) or lw.gate_proj.f16 == 0)
+                            all_ok = false;
+                    },
+                }
+            }
+            if (all_ok) {
+                const packProj = struct {
+                    fn f(m: Mat) abi.Hix2Lfm3Hi4ProjDesc {
+                        const hm = m.hi4 orelse return std.mem.zeroes(abi.Hix2Lfm3Hi4ProjDesc);
+                        const flags: u32 = abi.HIX2_LFM3_HI4_PROJ_IS_HI4 |
+                            abi.HIX2_LFM3_HI4_PROJ_MIDRISE16 |
+                            (if (hm.use_asym_zp) abi.HIX2_LFM3_HI4_PROJ_ASYM_ZP else 0);
+                        return .{
+                            .wq = hm.wq,
+                            .s1 = hm.s1,
+                            .s2 = hm.s2,
+                            .sumq = if (hm.use_asym_zp) hm.sumq else 0,
+                            .signs = hm.signs,
+                            .esc_cols = if (hm.n_esc_cols != 0) hm.esc_cols else 0,
+                            .esc_cw8 = if (hm.n_esc_cols != 0) hm.esc_col_w8 else 0,
+                            .esc_cs = if (hm.n_esc_cols != 0) hm.esc_scale else 0,
+                            .group = hm.group,
+                            .had_block = hm.had_block,
+                            .k_out = hm.n_esc_cols,
+                            .flags = flags,
+                        };
+                    }
+                }.f;
+                var h_layers: [C.layers]abi.Hix2Lfm3Hi4LayerDesc = undefined;
+                for (0..C.layers) |li| {
+                    const lw = w.layers[li];
+                    const kd = C.kinds[li];
+                    h_layers[li] = .{
+                        .op_norm = lw.op_norm,
+                        .post_op_norm = lw.post_op_norm,
+                        .ffn_norm = lw.ffn_norm,
+                        .post_ffn_norm = lw.post_ffn_norm,
+                        .conv_w = lw.conv_w,
+                        .gate_proj = lw.gate_proj.f16,
+                        .q_norm = lw.q_norm,
+                        .k_norm = lw.k_norm,
+                        .in_proj = packProj(lw.in_proj),
+                        .out_proj = packProj(lw.out_proj),
+                        .q_proj = packProj(lw.q_proj),
+                        .k_proj = packProj(lw.k_proj),
+                        .v_proj = packProj(lw.v_proj),
+                        .o_proj = packProj(lw.o_proj),
+                        .w1 = packProj(lw.w1),
+                        .w3 = packProj(lw.w3),
+                        .w2 = packProj(lw.w2),
+                        .kind = switch (kd) {
+                            .conv => 0,
+                            .full_attn => 1,
+                            .sliding_attn => 2,
+                        },
+                        .window = if (kd == .sliding_attn) C.sliding_window else 0,
+                        .rope_angles = if (kd == .sliding_attn) C.sliding_rope_angles else C.full_rope_angles,
+                        .rope_theta = if (kd == .sliding_attn) C.sliding_theta else C.full_theta,
+                    };
+                }
+                const layers_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(&h_layers), 256);
+                const bctr_sl = try arena.alloc(2 * 1024, 256);
+                const bgen_sl = try arena.alloc(2 * 1024, 256);
+                try arena.zeroSlice(allocator, device, bctr_sl);
+                try arena.zeroSlice(allocator, device, bgen_sl);
+                const aval_sl = try arena.alloc(@as(usize, ctas_b1) * @max(@as(usize, 1), max_batch) * 4, 256);
+                const aidx_sl = try arena.alloc(@as(usize, ctas_b1) * @max(@as(usize, 1), max_batch) * 4, 256);
+                const io_buf = try device.allocMem(q.dev_idx, 4096, .host_pinned);
+                errdefer device.freeMem(io_buf);
+                const st_hi4 = abi.Hix2Lfm3Hi4MegaState{
+                    .layers_va = layers_sl.va,
+                    .embed_va = w.embed.va,
+                    .embed_norm_va = w.embed_norm,
+                    .lm_head_i8_va = 0,
+                    .lm_head_i8_sc_va = 0,
+                    .n_va = r.n,
+                    .t1_va = r.t1,
+                    .bcx_va = r.bcx,
+                    .qb_va = r.qb,
+                    .kb_va = r.kb,
+                    .vb_va = r.vb,
+                    .gate_va = r.gate,
+                    .qo_va = r.qo,
+                    .ao_va = r.ao,
+                    .ma_va = r.ma,
+                    .ms_va = r.ms,
+                    .attn_partial_va = r.attn_partial,
+                    .argmax_val_va = aval_sl.va,
+                    .argmax_idx_va = aidx_sl.va,
+                    .logits_va = r.logits,
+                    .out_tok_va = io_buf.va,
+                    .barrier_ctr_va = bctr_sl.va,
+                    .barrier_gen_va = bgen_sl.va,
+                    .mega_ctas = ctas_b1,
+                    .hidden = C.hidden,
+                    .inter = C.inter,
+                    .vocab_size = C.vocab_size,
+                    .n_q = C.n_q,
+                    .n_kv = C.n_kv,
+                    .head_dim = C.head_dim,
+                    .conv_k = C.conv_k,
+                    .page_size = page_size,
+                    .max_attn_splits = 96,
+                    .eps = C.eps,
+                    .pad = @intCast(SeqState.swa_ring_pages - 1),
+                };
+                const st_sl = try arena.allocUpload(device, std.mem.asBytes(&st_hi4), 256);
+                r.mega_hi4_state_va = st_sl.va;
+                r.mega_hi4_state_off = @intCast(st_sl.va - arena.buf.va);
+                r.mega_hi4_state_cpu = st_hi4;
+                r.mega_io_buf = io_buf;
+                r.mega_hi4_ctas = ctas_b1;
+                r.mega_hi4_available = true;
+                r.mega_hi4_enabled = true;
+            }
+        }
         return r;
     }
 
@@ -1174,6 +1350,14 @@ pub const Runner = struct {
             if (self.steer) |*st| {
                 st.deinit();
                 self.steer = null;
+            }
+            if (self.mega_hi4_lm_i8_buf) |b| {
+                self.device.freeMem(b);
+                self.mega_hi4_lm_i8_buf = null;
+            }
+            if (self.mega_hi4_lm_sc_buf) |b| {
+                self.device.freeMem(b);
+                self.mega_hi4_lm_sc_buf = null;
             }
             if (self.mega_io_buf) |b| {
                 self.device.freeMem(b);
@@ -1547,13 +1731,32 @@ pub const Runner = struct {
     pub const Hi4Selection = struct {
         kern: hal.KernelDesc,
         bm: u32,
+        bn: u32 = 128,
         threads: u32,
+        tag: []const u8 = "gemm",
+
+        pub fn grid(self: Hi4Selection, n_rows: u32, m: u32) [3]u32 {
+            return .{ (n_rows + self.bn - 1) / self.bn, (m + self.bm - 1) / self.bm, 1 };
+        }
     };
 
+    pub const hi4_gemv_max_m: u32 = 8;
+
     pub fn selectHi4GemmKernel(k: *const Kernels, h: Hi4Mat, m: u32, is_rdna3: bool) ?Hi4Selection {
+        if (m <= hi4_gemv_max_m) {
+            if (h.group == 32) {
+                if (if (h.use_asym_zp) k.hi4_gemv_g32_asym else k.hi4_gemv_g32) |gk| {
+                    return .{ .kern = gk, .bm = 4, .bn = 4, .threads = 128, .tag = if (h.use_asym_zp) "gemv_g32_asym" else "gemv_g32" };
+                }
+            } else if (h.group == 128) {
+                if (if (h.use_asym_zp) k.hi4_gemv_g128_asym else k.hi4_gemv_g128) |gk| {
+                    return .{ .kern = gk, .bm = 4, .bn = 4, .threads = 128, .tag = if (h.use_asym_zp) "gemv_g128_asym" else "gemv_g128" };
+                }
+            }
+        }
         if (h.group == 32) {
             const kern = (if (h.use_asym_zp) k.hi4_gemm_g32_asym else k.hi4_gemm_g32) orelse return null;
-            return .{ .kern = kern, .bm = 64, .threads = 256 };
+            return .{ .kern = kern, .bm = 64, .bn = 128, .threads = 256, .tag = "g32_64x128" };
         }
         if (h.group == 128) {
             const bm: u32 = if (is_rdna3) 128 else 64;
@@ -1564,7 +1767,7 @@ pub const Runner = struct {
                 k.hi4_gemm_g128_128x128 orelse k.hi4_gemm_g128
             else
                 k.hi4_gemm_g128) orelse return null;
-            return .{ .kern = kern, .bm = bm, .threads = threads };
+            return .{ .kern = kern, .bm = bm, .bn = 128, .threads = threads, .tag = if (is_rdna3) "g128_128x128" else "g128_64x128" };
         }
         return null;
     }
@@ -1628,7 +1831,7 @@ pub const Runner = struct {
             .k_out = h.n_esc_cols,
             .flags = flags,
         };
-        try self.submit(sel.kern, .{ (n_rows + 127) / 128, (m + sel.bm - 1) / sel.bm, 1 }, .{ sel.threads, 1, 1 }, &args);
+        try self.submit(sel.kern, sel.grid(n_rows, m), .{ sel.threads, 1, 1 }, &args);
     }
 
     fn projHi4(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
@@ -2126,7 +2329,53 @@ pub const Runner = struct {
         try self.device.copyH2D(self.buf, @intCast(self.desc_va - self.buf.va), std.mem.sliceAsBytes(descs[0..refs.len]));
     }
 
-    fn submitMegaDecode(
+    pub fn canMegaDecode(self: *const Runner, n: usize) bool {
+        return (self.mega_enabled and n >= 1 and n <= abi.HIX2_LFM3_MEGA_MAX_B) or
+            (self.mega_hi4_enabled and n == 1);
+    }
+
+    pub fn setMegaHi4Enabled(self: *Runner, enabled: bool) void {
+        self.mega_hi4_enabled = enabled and self.mega_hi4_available;
+    }
+
+    /// Lazily creates or toggles a load-time per-row symmetric INT8 shadow copy of `lm_head`
+    /// (`embed_tokens` stays FP16 for embedding gathers). Only active inside `decode_mega_b1_hi4v2`.
+    pub fn setLmHeadI8(self: *Runner, enabled: bool) !void {
+        if (!self.mega_hi4_available) return;
+        if (enabled and self.mega_hi4_lm_i8_buf == null) {
+            const qk = self.k.quant_rows_i8 orelse return error.MissingKernelModule;
+            const i8_bytes: usize = @as(usize, C.vocab_size) * C.hidden;
+            const sc_bytes: usize = @as(usize, C.vocab_size) * 2;
+            const i8_buf = try self.device.allocMem(self.q.dev_idx, i8_bytes, .device_cached);
+            errdefer self.device.freeMem(i8_buf);
+            const sc_buf = try self.device.allocMem(self.q.dev_idx, sc_bytes, .device_cached);
+            errdefer self.device.freeMem(sc_buf);
+            const QuantArgs = extern struct {
+                src_va: u64,
+                dst_va: u64,
+                sc_va: u64,
+                rows: u32,
+                cols: u32,
+            };
+            const qa = QuantArgs{
+                .src_va = self.w.embed.va,
+                .dst_va = i8_buf.va,
+                .sc_va = sc_buf.va,
+                .rows = C.vocab_size,
+                .cols = C.hidden,
+            };
+            try self.submit(qk, .{ C.vocab_size, 1, 1 }, .{ 256, 1, 1 }, &qa);
+            try self.sync();
+            self.mega_hi4_lm_i8_buf = i8_buf;
+            self.mega_hi4_lm_sc_buf = sc_buf;
+        }
+        self.mega_hi4_state_cpu.lm_head_i8_va = if (enabled) self.mega_hi4_lm_i8_buf.?.va else 0;
+        self.mega_hi4_state_cpu.lm_head_i8_sc_va = if (enabled) self.mega_hi4_lm_sc_buf.?.va else 0;
+        try self.device.copyH2D(self.buf, self.mega_hi4_state_off, std.mem.asBytes(&self.mega_hi4_state_cpu));
+        self.lm_head_i8_active = enabled;
+    }
+
+    pub fn submitMegaDecode(
         self: *Runner,
         refs: []const SeqRef,
         h: u64,
@@ -2138,8 +2387,9 @@ pub const Runner = struct {
         try self.ensureSeqDescs(refs);
         const slot = self.mega_step & 1;
         self.mega_step +%= 1;
+        const use_hi4_mega = (refs.len == 1 and self.mega_hi4_enabled);
         var args = abi.Hix2Lfm3DecodeMegaArgs{
-            .state_va = if (refs.len == 1) self.mega_state_b1_va else self.mega_state_batch_va,
+            .state_va = if (use_hi4_mega) self.mega_hi4_state_va else if (refs.len == 1) self.mega_state_b1_va else self.mega_state_batch_va,
             .seq_desc_va = self.desc_va,
             .h_va = h,
             .batch_n = @intCast(refs.len),
@@ -2155,8 +2405,16 @@ pub const Runner = struct {
             args.start_pos[i] = r.start_pos;
             if (i < in_toks.len) args.in_tok[i] = in_toks[i];
         }
-        const kern = (if (refs.len == 1) self.k.decode_mega_b1 else if (refs.len <= 4) self.k.decode_mega_b4 else self.k.decode_mega_batch).?;
-        const ctas = if (refs.len == 1) self.mega_ctas_b1 else self.mega_ctas_batch;
+        const kern = if (use_hi4_mega)
+            self.k.decode_mega_b1_hi4v2.?
+        else
+            (if (refs.len == 1) self.k.decode_mega_b1 else if (refs.len <= 4) self.k.decode_mega_b4 else self.k.decode_mega_batch).?;
+        const ctas = if (use_hi4_mega)
+            self.mega_hi4_ctas
+        else if (refs.len == 1)
+            self.mega_ctas_b1
+        else
+            self.mega_ctas_batch;
         try self.submit(kern, .{ ctas, 1, 1 }, .{ 256, 1, 1 }, &args);
     }
 
@@ -2172,7 +2430,7 @@ pub const Runner = struct {
         out_toks: []u32,
     ) !void {
         const n = refs.len;
-        std.debug.assert(self.mega_enabled and n >= 1 and n <= abi.HIX2_LFM3_MEGA_MAX_B and sps.len == n and rand_u01.len == n and out_toks.len == n);
+        std.debug.assert(self.canMegaDecode(n) and sps.len == n and rand_u01.len == n and out_toks.len == n);
         var all_greedy = true;
         for (sps) |sp| {
             if (sp.temperature > 0.0) {
@@ -2256,7 +2514,7 @@ pub const Runner = struct {
             if (a8_on) return error.EagerDecodeForbidden;
             if (refs.len == 1) {
                 if (!all_rows_one) return error.EagerDecodeForbidden;
-            } else if (!all_rows_one or steer_enabled or !self.mega_enabled) {
+            } else if (!all_rows_one or steer_enabled or !self.canMegaDecode(refs.len)) {
                 try validateZeroEagerMixedRefs(refs);
                 var i: usize = 0;
                 var h_cur = h;
@@ -2284,7 +2542,7 @@ pub const Runner = struct {
         } else {
             self.active_steer_ctx = .{};
         }
-        if (obs == null and !steer_enabled and self.mega_enabled and all_rows_one and all_update_conv and self.conv_spec_bcx_va == 0 and !a8_on and self.spotlight == null) {
+        if (obs == null and !steer_enabled and self.canMegaDecode(refs.len) and all_rows_one and all_update_conv and self.conv_spec_bcx_va == 0 and !a8_on and self.spotlight == null) {
             if (self.enforce_zero_eager_decode) {
                 const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                 _ = try mega_sink.resolveServeDecodePath(0, abi.HIX2_LFM3_MEGA_MAX_B);
@@ -3392,6 +3650,24 @@ test "lfm3 unified hi4 fused dispatch selects exact kernel and geometry" {
 
     h.use_asym_zp = true;
     try std.testing.expectEqual(@as(u64, 3), Runner.selectHi4GemmKernel(&k, h, 64, true).?.kern.symbol_ptr);
+
+    k.hi4_gemv_g32 = testKernelDesc(12);
+    k.hi4_gemv_g32_asym = testKernelDesc(13);
+    k.hi4_gemv_g128 = testKernelDesc(14);
+    k.hi4_gemv_g128_asym = testKernelDesc(15);
+    h.use_asym_zp = false;
+    const sel_gemv_g32 = Runner.selectHi4GemmKernel(&k, h, 4, true).?;
+    try std.testing.expectEqual(@as(u32, 4), sel_gemv_g32.bm);
+    try std.testing.expectEqual(@as(u32, 4), sel_gemv_g32.bn);
+    try std.testing.expectEqual(@as(u32, 128), sel_gemv_g32.threads);
+    try std.testing.expectEqual(@as(u64, 12), sel_gemv_g32.kern.symbol_ptr);
+    h.use_asym_zp = true;
+    try std.testing.expectEqual(@as(u64, 13), Runner.selectHi4GemmKernel(&k, h, 1, true).?.kern.symbol_ptr);
+    h.group = 128;
+    try std.testing.expectEqual(@as(u64, 15), Runner.selectHi4GemmKernel(&k, h, 8, true).?.kern.symbol_ptr);
+    h.use_asym_zp = false;
+    try std.testing.expectEqual(@as(u64, 14), Runner.selectHi4GemmKernel(&k, h, 1, false).?.kern.symbol_ptr);
+    h.group = 32;
 
     // Unsupported K_out > 16, K % 256 != 0, group=16, or missing kernels fail closed.
     h.n_esc_cols = 17;

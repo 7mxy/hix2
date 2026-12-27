@@ -10,6 +10,7 @@ const model_config = @import("../../loader/model_config.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const spec = @import("../../spec/spec.zig");
+const spec_common = @import("spec_common.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const types = @import("types.zig");
@@ -152,12 +153,12 @@ pub const MtpSlotState = struct {
     }
 
     pub fn effectiveProbeInterval(self: *const MtpSlotState) u32 {
-        if (self.alpha_cooldown_interval == 0) return 0;
-        if (self.alpha_backoff_max == 0 or self.alpha_backoff_shift == 0) {
-            return self.alpha_cooldown_interval;
-        }
-        const shifted: u64 = @as(u64, self.alpha_cooldown_interval) << self.alpha_backoff_shift;
-        return @intCast(@min(shifted, @as(u64, @max(self.alpha_cooldown_interval, self.max_probe_interval))));
+        return spec.driver.effectiveProbeInterval(
+            self.alpha_cooldown_interval,
+            self.alpha_backoff_shift,
+            self.alpha_backoff_max,
+            self.max_probe_interval,
+        );
     }
 
     /// Updates per-token conditional acceptance EMA using the exact renewal identity
@@ -166,17 +167,16 @@ pub const MtpSlotState = struct {
         if (drafted == 0) return;
         const trials: u32 = if (accepted < drafted) accepted + 1 else drafted;
         const step_alpha = @as(f64, @floatFromInt(accepted)) / @as(f64, @floatFromInt(trials));
-        const was_disabled = self.token_alpha_ema < self.min_alpha;
-        self.token_alpha_ema = self.alpha_decay * self.token_alpha_ema + (1.0 - self.alpha_decay) * step_alpha;
-        if (was_disabled and step_alpha >= self.min_alpha) {
-            self.token_alpha_ema = @max(self.token_alpha_ema, self.min_alpha);
-        }
-        self.verify_steps +|= 1;
-        self.alpha_cooldown_steps = 0;
-        if (self.token_alpha_ema >= self.min_alpha) {
-            self.depth0_bypass = false;
-            self.alpha_backoff_shift = 0;
-        }
+        spec.driver.observeEmaWithBypass(
+            &self.token_alpha_ema,
+            &self.verify_steps,
+            &self.alpha_cooldown_steps,
+            &self.depth0_bypass,
+            &self.alpha_backoff_shift,
+            step_alpha,
+            self.alpha_decay,
+            self.min_alpha,
+        );
         self.sched.observe(accepted, drafted);
     }
 
@@ -686,7 +686,7 @@ pub const MtpRankRuntime = struct {
         if (self.aux_descs_buf.host_ptr) |hp| {
             @memcpy(hp[off .. off + @sizeOf(abi.Hix2BatchCopyDesc)], std.mem.asBytes(&desc));
             if (do_sfence) {
-                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+                spec.driver.releaseHostFence();
             }
         } else {
             try device.copyH2D(self.aux_descs_buf, off, std.mem.asBytes(&desc));
@@ -714,7 +714,7 @@ pub const MtpRankRuntime = struct {
         if (self.aux_descs_buf.host_ptr) |hp| {
             @memcpy(hp[off .. off + @sizeOf(abi.Hix2BatchCopyDesc)], std.mem.asBytes(&desc));
             if (do_sfence) {
-                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+                spec.driver.releaseHostFence();
             }
         } else {
             try device.copyH2D(self.aux_descs_buf, off, std.mem.asBytes(&desc));
@@ -834,7 +834,7 @@ pub const MtpRankRuntime = struct {
         const bytes = n_descs * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.snap_descs_buf.host_ptr) |hp| {
             @memcpy(hp[desc_off .. desc_off + bytes], std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
-            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+            spec.driver.releaseHostFence();
         } else {
             try device.copyH2D(self.snap_descs_buf, desc_off, std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
         }
@@ -896,80 +896,7 @@ pub const MtpRankRuntime = struct {
         kv_pager_opt: *const ?KvPagerMod.KvPager,
         out: []megakernel.SlotLayerStateInput,
     ) void {
-        const num_layers = layers.len;
-        std.debug.assert(out.len == slots.len * num_layers);
-        std.debug.assert(bank == 0 or bank - 1 < self.snap_pools.len);
-        if (bank == 0) {
-            for (slots, 0..) |*sl, si| {
-                for (layers, 0..) |*lw, l| {
-                    const is_qsa = (lw.attn == .qsa);
-                    const bt_va: u64 = if (is_qsa) blk: {
-                        if (kv_pager_opt.*) |*kp| {
-                            const max_blks: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
-                            break :blk kp.block_table_slices[lw.sub_idx].va + @as(u64, sl.slot_idx) * max_blks * 4;
-                        }
-                        break :blk 0;
-                    } else 0;
-                    out[si * num_layers + l] = .{
-                        .ple_conv_state_va = if (lw.ple != null) sl.ple_conv_state[lw.ple_idx].va else 0,
-                        .gdn_conv_state_va = if (!is_qsa) sl.gdn_conv_state[lw.sub_idx].va else 0,
-                        .gdn_rec_state_va = if (!is_qsa) sl.gdn_rec_state[lw.sub_idx].va else 0,
-                        .qsa_block_table_va = bt_va,
-                        .qsa_idx_k_ring_va = if (is_qsa) sl.qsa_idx_k_ring[lw.sub_idx].va else 0,
-                        .qsa_idx_k_comp_va = if (is_qsa) sl.qsa_idx_k_comp[lw.sub_idx].va else 0,
-                    };
-                }
-            }
-            return;
-        }
-
-        const pool_va = self.snap_pools[bank - 1].va;
-        const ref_sl = &slots[0];
-        var cur_off: usize = 0;
-        const ple_off: usize = cur_off;
-        for (ref_sl.ple_conv_state) |s| cur_off += std.mem.alignForward(usize, s.size, 256);
-        const gdn_conv_off: usize = cur_off;
-        for (ref_sl.gdn_conv_state) |s| cur_off += std.mem.alignForward(usize, s.size, 256);
-        const gdn_rec_off: usize = cur_off;
-        for (ref_sl.gdn_rec_state) |s| cur_off += std.mem.alignForward(usize, s.size, 256);
-        const qsa_ring_off: usize = cur_off;
-
-        for (slots, 0..) |*sl, si| {
-            for (layers, 0..) |*lw, l| {
-                const is_qsa = (lw.attn == .qsa);
-                const bt_va: u64 = if (is_qsa) blk: {
-                    if (kv_pager_opt.*) |*kp| {
-                        const max_blks: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
-                        break :blk kp.block_table_slices[lw.sub_idx].va + @as(u64, sl.slot_idx) * max_blks * 4;
-                    }
-                    break :blk 0;
-                } else 0;
-                out[si * num_layers + l] = .{
-                    .ple_conv_state_va = if (lw.ple != null) blk: {
-                        var o = ple_off;
-                        for (ref_sl.ple_conv_state[0..lw.ple_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
-                        break :blk pool_va + o;
-                    } else 0,
-                    .gdn_conv_state_va = if (!is_qsa) blk: {
-                        var o = gdn_conv_off;
-                        for (ref_sl.gdn_conv_state[0..lw.sub_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
-                        break :blk pool_va + o;
-                    } else 0,
-                    .gdn_rec_state_va = if (!is_qsa) blk: {
-                        var o = gdn_rec_off;
-                        for (ref_sl.gdn_rec_state[0..lw.sub_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
-                        break :blk pool_va + o;
-                    } else 0,
-                    .qsa_block_table_va = bt_va,
-                    .qsa_idx_k_ring_va = if (is_qsa) blk: {
-                        var o = qsa_ring_off;
-                        for (ref_sl.qsa_idx_k_ring[0..lw.sub_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
-                        break :blk pool_va + o;
-                    } else 0,
-                    .qsa_idx_k_comp_va = if (is_qsa) sl.qsa_idx_k_comp[lw.sub_idx].va else 0,
-                };
-            }
-        }
+        spec_common.populateVerifyBankLayerStates(self.snap_pools, slots, layers, bank, kv_pager_opt, out);
     }
 };
 
@@ -991,8 +918,7 @@ pub const MtpRuntime = struct {
     batch_spec_enabled: bool = true,
     max_draft_cap: u32 = MAX_MTP_DRAFT,
     max_verify_rows_cap: usize = MAX_VERIFY_ROWS,
-    active_bank_slot: ?usize = null,
-    active_bank: u8 = 0,
+    bank_sync: spec.driver.BankSyncState = .{},
     prior: spec.SpecPriorTracker = .{
         .default_prior = 0.72,
         .ema_prior = 0.72,
@@ -1123,12 +1049,7 @@ pub const MtpRuntime = struct {
     }
 
     fn resetSlotEx(self: *MtpRuntime, sl_idx: usize, record_prior: bool) void {
-        if (self.active_bank_slot) |abs| {
-            if (abs == sl_idx) {
-                self.active_bank_slot = null;
-                self.active_bank = 0;
-            }
-        }
+        self.bank_sync.clearSlot(sl_idx);
         if (sl_idx < self.slots.len) {
             const ms = &self.slots[sl_idx];
             if (record_prior and ms.last_req_id != 0 and ms.verify_steps > 0) {
@@ -1157,33 +1078,11 @@ pub const MtpRuntime = struct {
 
     pub fn syncSlotBankToLive(self: *MtpRuntime, engine: anytype, sl_idx: usize) !void {
         try self.drainAsyncPrefill(engine);
-        if (self.active_bank_slot) |abs| {
-            if (abs == sl_idx and self.active_bank != 0) {
-                engine.stopMegaWorker();
-                engine.stopVerifyMegaWorker();
-                const bank = self.active_bank;
-                const w: usize = @intCast(engine.tp_world);
-                for (0..w) |r| {
-                    const rk = engine.rankAt(r);
-                    const rr = &self.ranks[r];
-                    try rr.submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl_idx], bank, false, q_pipe);
-                    try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
-                }
-                for (0..w) |r| {
-                    const rk = engine.rankAt(r);
-                    try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-                }
-                self.active_bank = 0;
-            }
-        }
+        try self.bank_sync.syncSlot(engine, self.ranks, sl_idx, q_pipe, true, false, false);
     }
 
     pub fn syncAllDirtyBankToLive(self: *MtpRuntime, engine: anytype) !void {
-        if (self.active_bank_slot) |abs| {
-            if (self.active_bank != 0) {
-                try self.syncSlotBankToLive(engine, abs);
-            }
-        }
+        try self.bank_sync.syncAll(engine, self.ranks, q_pipe, true, false, false);
     }
 
     fn ensureStochasticHostBuffers(
@@ -1195,18 +1094,9 @@ pub const MtpRuntime = struct {
         const need_draft = @max(@as(usize, MAX_MTP_DRAFT), need_draft_rows) * vocab_size;
         const need_target = @max(@as(usize, MAX_VERIFY_ROWS), need_target_rows) * vocab_size;
         const need_slot_d0 = @max(@as(usize, 1), self.slots.len) * vocab_size;
-        if (self.draft_logits_host.len < need_draft) {
-            if (self.draft_logits_host.len > 0) self.allocator.free(self.draft_logits_host);
-            self.draft_logits_host = try self.allocator.alloc(f32, need_draft);
-        }
-        if (self.target_logits_host.len < need_target) {
-            if (self.target_logits_host.len > 0) self.allocator.free(self.target_logits_host);
-            self.target_logits_host = try self.allocator.alloc(f32, need_target);
-        }
-        if (self.slot_d0_logits_host.len < need_slot_d0) {
-            if (self.slot_d0_logits_host.len > 0) self.allocator.free(self.slot_d0_logits_host);
-            self.slot_d0_logits_host = try self.allocator.alloc(f32, need_slot_d0);
-        }
+        try spec.driver.ensureHostF32Buf(self.allocator, &self.draft_logits_host, need_draft);
+        try spec.driver.ensureHostF32Buf(self.allocator, &self.target_logits_host, need_target);
+        try spec.driver.ensureHostF32Buf(self.allocator, &self.slot_d0_logits_host, need_slot_d0);
     }
 
     fn saveSlotD0Logits(self: *MtpRuntime, sl_idx: usize, vocab_size: usize, src: []const f32) void {
@@ -1221,37 +1111,7 @@ pub const MtpRuntime = struct {
         dst_full: []f32,
         m_rows: usize,
     ) !void {
-        const vocab_size: usize = @intCast(engine.w.mc.vocab_size);
-        std.debug.assert(dst_full.len >= m_rows * vocab_size);
-        if (engine.tp_world == 1) {
-            const v_loc: usize = engine.w.sh.vocab_local;
-            const rr = &self.ranks[0];
-            const sl = arena_mod.VramSlice{
-                .va = rr.verify_logits.va,
-                .offset = rr.verify_logits.offset,
-                .size = m_rows * v_loc * 4,
-            };
-            try rr.arena.copyOut(engine.device, std.mem.sliceAsBytes(dst_full[0 .. m_rows * v_loc]), sl);
-            return;
-        }
-        const row_buf = try self.allocator.alloc(f32, vocab_size);
-        defer self.allocator.free(row_buf);
-        for (0..engine.tp_world) |r| {
-            const rk = engine.rankAt(r);
-            const rr = &self.ranks[r];
-            const v_start: usize = rk.w.sh.vocab_start;
-            const v_loc: usize = rk.w.sh.vocab_local;
-            const tmp = row_buf[0..v_loc];
-            for (0..m_rows) |row| {
-                const sl = arena_mod.VramSlice{
-                    .va = rr.verify_logits.va + row * v_loc * 4,
-                    .offset = rr.verify_logits.offset + row * v_loc * 4,
-                    .size = v_loc * 4,
-                };
-                try rr.arena.copyOut(engine.device, std.mem.sliceAsBytes(tmp), sl);
-                @memcpy(dst_full[row * vocab_size + v_start ..][0..v_loc], tmp);
-            }
-        }
+        try spec.driver.copyShardedLogitsToHost(self.allocator, engine.device, engine, self.ranks, "verify_logits", dst_full, m_rows);
     }
 
     fn submitMtpDenseW8(
@@ -2263,7 +2123,7 @@ pub const MtpRuntime = struct {
         }
         if (src_mode == 255) src_is_graphable = false;
         if (need_sfence) {
-            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+            spec.driver.releaseHostFence();
         }
         if (mtp_stage_active) {
             for (0..w) |r| {
@@ -2804,14 +2664,14 @@ pub const MtpRuntime = struct {
             const rk0 = engine.rankAt(0);
             const rr0 = &self.ranks[0];
             if (rr0.out_tok_host.host_ptr != null and n_sample <= self.max_verify_rows_cap) {
-                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+                spec.driver.acquireHostFence();
                 const ptr: [*]const u32 = @ptrCast(@alignCast(rr0.out_tok_host.host_ptr.?));
                 @memcpy(out_tokens[0..n_sample], ptr[0..n_sample]);
                 return;
             }
             if (engine.step_io_bufs[0]) |io_buf| {
                 if (io_buf.host_ptr) |hp| {
-                    if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+                    spec.driver.acquireHostFence();
                     const ptr: [*]const u32 = @ptrCast(@alignCast(hp + engine.step_io_out_off));
                     @memcpy(out_tokens[0..n_sample], ptr[0..n_sample]);
                     return;
@@ -2837,7 +2697,7 @@ pub const MtpRuntime = struct {
             try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
         }
         if (all_mtp_staged) {
-            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+            spec.driver.acquireHostFence();
         }
         const lg_rows = out_logits_rows orelse blk_fallback: {
             try self.ensureStochasticHostBuffers(vocab_size, n_sample, n_sample);
@@ -3043,9 +2903,7 @@ pub const MtpRuntime = struct {
             // (`pos_start > 0`) start cleanly at local MTP position 0 with shift-invariant RoPE.
             ms.pos_offset = pos_start;
             ms.synced_pos = pos_start;
-            if (self.active_bank_slot) |abs| {
-                if (abs == sl.slot_idx) self.active_bank = 0;
-            }
+            self.bank_sync.resetBankForSlot(sl.slot_idx);
             for (self.ranks) |*rr| rr.kv_pager.freeSequence(sl.slot_idx);
         }
         if (self.force_k0_verify and engine.supportsVerifyMegakernelForSlot(sl, 1)) {
@@ -3152,7 +3010,7 @@ pub const MtpRuntime = struct {
                 if (rr.aux_descs_buf.host_ptr != null) need_sfence = true;
             }
             if (need_sfence) {
-                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+                spec.driver.releaseHostFence();
             }
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
@@ -3578,7 +3436,7 @@ pub const MtpRuntime = struct {
             try rr.kv_pager.ensureRangeAllLayers(sl_idx, pos_start, total_steps);
             try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
         }
-        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+        spec.driver.releaseHostFence();
 
         const i_comp: u32 = mc.indexer_compress_ratio;
         const eff_budget: u32 = engine.effectiveIndexerBudget();
@@ -3620,7 +3478,7 @@ pub const MtpRuntime = struct {
             const rk = engine.rankAt(r);
             try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
         }
-        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+        spec.driver.acquireHostFence();
         const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
         @memcpy(out_toks[0..next_k], out_ptr[tokens.len - 1 .. tokens.len - 1 + next_k]);
         return true;
@@ -3662,7 +3520,7 @@ pub const MtpRuntime = struct {
             try rr.kv_pager.ensureRangeAllLayers(sl_idx, pos_start, tokens.len);
             try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
         }
-        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+        spec.driver.releaseHostFence();
 
         const i_comp: u32 = mc.indexer_compress_ratio;
         const eff_budget: u32 = engine.effectiveIndexerBudget();
@@ -3704,7 +3562,7 @@ pub const MtpRuntime = struct {
             const rk = engine.rankAt(r);
             try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
         }
-        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+        spec.driver.acquireHostFence();
         const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
         out_tok.* = out_ptr[tokens.len - 1];
         return true;
@@ -3783,7 +3641,7 @@ pub const MtpRuntime = struct {
             const rk0_m = engine.rankAt(0);
             const rr0_m = &self.ranks[0];
             if (rr0_m.out_tok_host.host_ptr) |hp| {
-                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+                spec.driver.acquireHostFence();
                 const ptr: [*]const u32 = @ptrCast(@alignCast(hp));
                 @memcpy(out_toks[0..n_steps], ptr[0..n_steps]);
             } else {
@@ -3869,7 +3727,7 @@ pub const MtpRuntime = struct {
             if (rr.aux_descs_buf.host_ptr != null) need_sfence = true;
         }
         if (need_sfence) {
-            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+            spec.driver.releaseHostFence();
         }
 
         var caches_g: [abi.HIX2_TP_MAX_WORLD]*MtpChainGraphCache = undefined;
@@ -4088,7 +3946,7 @@ pub const MtpRuntime = struct {
         const rk0 = engine.rankAt(0);
         const rr0 = &self.ranks[0];
         if (rr0.out_tok_host.host_ptr) |hp| {
-            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+            spec.driver.acquireHostFence();
             const ptr: [*]const u32 = @ptrCast(@alignCast(hp));
             @memcpy(out_toks[0..n_steps], ptr[0..n_steps]);
         } else {
@@ -4145,16 +4003,7 @@ pub const MtpRuntime = struct {
 
         if (k_draft == 0 and !k0_verify and !can_k0_verify_tail) {
             const pos_before = sl.processed_pos;
-            if (engine.kv_pager) |_| {
-                const cur_blks = (pos_before + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-                const end_blks = (pos_before + 1 + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-                const need = end_blks -| cur_blks;
-                if (need > 0) {
-                    const ok = try engine.ensureKvBudgetForSlot(need, sl.slot_idx);
-                    if (!ok) return false;
-                    try engine.ensureRangeAllRanks(sl.slot_idx, pos_before, 1);
-                }
-            }
+            if (!try spec_common.ensureKvBudgetForRange(engine, sl.slot_idx, pos_before, 1, false)) return false;
             const prev_tok = sl.history.items[sl.history.items.len - 1 .. sl.history.items.len];
             var out_tok: [1]u32 = .{0};
             const use_solo_mega_cd = engine.supportsDecodeMegakernel();
@@ -4330,16 +4179,7 @@ pub const MtpRuntime = struct {
 
         // Ensure target KV capacity for `ver_n = k_draft + 1` tokens before mutating draft state/ring.
         const ver_n: usize = k_draft + 1;
-        if (engine.kv_pager) |_| {
-            const cur_blks = (pos_before + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-            const end_blks = (pos_before + ver_n + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-            const need = end_blks -| cur_blks;
-            if (need > 0) {
-                const ok = try engine.ensureKvBudgetForSlot(need, sl.slot_idx);
-                if (!ok) return false;
-                try engine.ensureRangeAllRanks(sl.slot_idx, pos_before, ver_n);
-            }
-        }
+        if (!try spec_common.ensureKvBudgetForRange(engine, sl.slot_idx, pos_before, ver_n, false)) return false;
 
         const use_chain_graph = (k_draft > 1) and engine.cfg.enable_graphs and !is_stoch and
             (self.ranks[0].qsa_kvstream == null) and (k_draft - 1 <= MAX_MTP_DRAFT);
@@ -4442,13 +4282,13 @@ pub const MtpRuntime = struct {
         var target_s_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
 
         if (use_verify_mega) {
-            if (self.active_bank_slot) |abs| {
-                if (abs != sl.slot_idx or self.active_bank >= abi.HIX2_QWEN4_VERIFY_BANKS) {
+            if (self.bank_sync.active_slot) |abs| {
+                if (abs != sl.slot_idx or self.bank_sync.active_bank >= abi.HIX2_QWEN4_VERIFY_BANKS) {
                     try self.syncSlotBankToLive(engine, abs);
                 }
             }
-            self.active_bank_slot = sl.slot_idx;
-            const base_bank = self.active_bank;
+            self.bank_sync.active_slot = sl.slot_idx;
+            const base_bank = self.bank_sync.active_bank;
             prof_bb = base_bank;
 
             t_after_save = if (prof_mtp) util.common.nowNs() else 0;
@@ -4566,12 +4406,9 @@ pub const MtpRuntime = struct {
 
             if (!is_stoch) {
                 for (0..ver_n) |ti| ver_preds[ti] = vres_mega.preds[ti];
-                var acc: usize = 0;
-                while (acc < k_draft) : (acc += 1) {
-                    if (ver_preds[acc] != draft_toks[acc]) break;
-                }
-                n_accepted = acc;
-                bonus_or_fix_tok = ver_preds[n_accepted];
+                const vr = spec.driver.verifyGreedyPreds(draft_toks[0..k_draft], ver_preds[0..ver_n]);
+                n_accepted = vr.n_accepted;
+                bonus_or_fix_tok = vr.bonus_or_fix_tok;
             } else {
                 const t_logits = self.target_logits_host[0 .. ver_n * vocab_size];
                 try self.copyVerifyLogits(engine, t_logits, @intCast(ver_n));
@@ -4595,10 +4432,7 @@ pub const MtpRuntime = struct {
             commit_n = n_accepted + 1;
             t_after_vhead = if (prof_mtp) util.common.nowNs() else 0;
             if (k_draft > 0) {
-                engine.total_spec_steps += 1;
-                engine.total_spec_proposed += k_draft;
-                engine.total_spec_accepted += n_accepted;
-                if (engine.prof) |p| p.onSpecStep(sl.req_id, k_draft, n_accepted);
+                spec.driver.recordSpecStep(engine, sl.req_id, k_draft, n_accepted);
                 ms.observeTokenAlpha(@intCast(n_accepted), @intCast(k_draft));
             }
 
@@ -4610,7 +4444,7 @@ pub const MtpRuntime = struct {
             if (commit_n < ver_n) {
                 engine.truncateSequenceAllRanks(sl.slot_idx, pos_before + commit_n);
             }
-            self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % abi.HIX2_QWEN4_VERIFY_BANKS);
+            self.bank_sync.advance(base_bank, n_accepted, abi.HIX2_QWEN4_VERIFY_BANKS);
             sl.history.items.len = orig_hist_len;
             t_after_rerun = if (prof_mtp) util.common.nowNs() else 0;
         } else {
@@ -4619,13 +4453,13 @@ pub const MtpRuntime = struct {
             var base_bank: u8 = 0;
             var snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0));
             if (use_banked_verify) {
-                if (self.active_bank_slot) |abs| {
-                    if (abs != sl.slot_idx or self.active_bank >= NUM_VERIFY_BANKS) {
+                if (self.bank_sync.active_slot) |abs| {
+                    if (abs != sl.slot_idx or self.bank_sync.active_bank >= NUM_VERIFY_BANKS) {
                         try self.syncSlotBankToLive(engine, abs);
                     }
                 }
-                self.active_bank_slot = sl.slot_idx;
-                base_bank = self.active_bank;
+                self.bank_sync.active_slot = sl.slot_idx;
+                base_bank = self.bank_sync.active_bank;
                 prof_bb = base_bank;
                 for (0..w) |r| {
                     const rr = &self.ranks[r];
@@ -4661,32 +4495,16 @@ pub const MtpRuntime = struct {
                 .do_sample = false,
                 .sampling = sl.sampling,
             };
-            var v_preds_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_final_h_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_logits_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_ap_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_ap_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_tp_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_tp_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            for (0..w) |r| {
-                const rr = &self.ranks[r];
-                v_preds_vas[r] = if (r == 0 and rr.verify_preds_host.host_ptr != null) rr.verify_preds_host.va else rr.verify_preds.va;
-                v_final_h_vas[r] = rr.verify_final_h.va;
-                v_logits_vas[r] = rr.verify_logits.va;
-                v_ap_val_vas[r] = rr.verify_argmax_val.va;
-                v_ap_idx_vas[r] = rr.verify_argmax_idx.va;
-                v_tp_val_vas[r] = rr.verify_tp_val.va;
-                v_tp_idx_vas[r] = rr.verify_tp_idx.va;
-            }
+            const vio = spec_common.fillVerifyIoVas(self.ranks, w, true);
             try forward.forwardBatchVerify(engine, engine.batch_items[0..1], .{
                 .need_full_logits = is_stoch,
-                .preds_vas = v_preds_vas,
-                .final_h_vas = v_final_h_vas,
-                .logits_vas = v_logits_vas,
-                .argmax_part_val_vas = v_ap_val_vas,
-                .argmax_part_idx_vas = v_ap_idx_vas,
-                .tp_val_vas = v_tp_val_vas,
-                .tp_idx_vas = v_tp_idx_vas,
+                .preds_vas = vio.preds_vas,
+                .final_h_vas = vio.final_h_vas,
+                .logits_vas = vio.logits_vas,
+                .argmax_part_val_vas = vio.argmax_part_val_vas,
+                .argmax_part_idx_vas = vio.argmax_part_idx_vas,
+                .tp_val_vas = vio.tp_val_vas,
+                .tp_idx_vas = vio.tp_idx_vas,
                 .base_bank = base_bank,
                 .num_banks = if (use_banked_verify) @as(u8, @intCast(NUM_VERIFY_BANKS)) else 0,
                 .snap_pool_vas = snap_pool_vas,
@@ -4694,24 +4512,10 @@ pub const MtpRuntime = struct {
             t_after_vfwd = if (prof_mtp) util.common.nowNs() else 0;
 
             if (!is_stoch) {
-                const rr0 = &self.ranks[0];
-                if (rr0.verify_preds_host.host_ptr) |hp| {
-                    if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
-                    const p_ptr: [*]const u32 = @ptrCast(@alignCast(hp));
-                    @memcpy(ver_preds[0..ver_n], p_ptr[0..ver_n]);
-                } else {
-                    try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(ver_preds[0..ver_n]), .{
-                        .va = rr0.verify_preds.va,
-                        .offset = rr0.verify_preds.offset,
-                        .size = ver_n * 4,
-                    });
-                }
-                var acc: usize = 0;
-                while (acc < k_draft) : (acc += 1) {
-                    if (ver_preds[acc] != draft_toks[acc]) break;
-                }
-                n_accepted = acc;
-                bonus_or_fix_tok = ver_preds[n_accepted];
+                try spec.driver.readVerifyPreds(engine.device, &self.ranks[0], ver_preds[0..ver_n]);
+                const vr = spec.driver.verifyGreedyPreds(draft_toks[0..k_draft], ver_preds[0..ver_n]);
+                n_accepted = vr.n_accepted;
+                bonus_or_fix_tok = vr.bonus_or_fix_tok;
             } else {
                 const t_logits = self.target_logits_host[0 .. ver_n * vocab_size];
                 try self.copyVerifyLogits(engine, t_logits, @intCast(ver_n));
@@ -4735,10 +4539,7 @@ pub const MtpRuntime = struct {
             commit_n = n_accepted + 1;
             t_after_vhead = if (prof_mtp) util.common.nowNs() else 0;
             if (k_draft > 0) {
-                engine.total_spec_steps += 1;
-                engine.total_spec_proposed += k_draft;
-                engine.total_spec_accepted += n_accepted;
-                if (engine.prof) |p| p.onSpecStep(sl.req_id, k_draft, n_accepted);
+                spec.driver.recordSpecStep(engine, sl.req_id, k_draft, n_accepted);
                 ms.observeTokenAlpha(@intCast(n_accepted), @intCast(k_draft));
             }
 
@@ -4748,7 +4549,7 @@ pub const MtpRuntime = struct {
                 if (commit_n < ver_n) {
                     engine.truncateSequenceAllRanks(sl.slot_idx, pos_before + commit_n);
                 }
-                self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % NUM_VERIFY_BANKS);
+                self.bank_sync.advance(base_bank, n_accepted, NUM_VERIFY_BANKS);
             } else if (commit_n == ver_n) {
                 target_s_vas = try self.stageTargetSFromScratch(engine, 0, commit_n);
                 sl.processed_pos = pos_before + commit_n;
@@ -4785,14 +4586,8 @@ pub const MtpRuntime = struct {
         engine.total_decode_steps += commit_n;
 
         var emit_toks: [MAX_VERIFY_ROWS]u32 = undefined;
-        @memcpy(emit_toks[0..n_accepted], draft_toks[0..n_accepted]);
-        emit_toks[n_accepted] = bonus_or_fix_tok;
-
         const saved_req_id = ms.last_req_id;
-        for (emit_toks[0..commit_n]) |tok| {
-            try engine.recordGeneratedToken(sl, tok);
-            if (!sl.in_use or sl.req_id != saved_req_id) break;
-        }
+        const slot_alive = try spec.driver.emitAndRecordTokens(engine, sl, saved_req_id, draft_toks[0..k_draft], n_accepted, bonus_or_fix_tok, &emit_toks);
 
         if (k_draft > 1) {
             for (0..w) |r| {
@@ -4813,7 +4608,7 @@ pub const MtpRuntime = struct {
         }
         for (self.ranks) |*rr| rr.kv_pager.truncateSequence(sl.slot_idx, local_pos_before);
 
-        if (sl.in_use and sl.req_id == saved_req_id) {
+        if (slot_alive) {
             if (!k0_verify and !can_k0_verify_tail) {
                 var d0: u32 = 0;
                 var advanced_mega = false;
@@ -4906,11 +4701,7 @@ pub const MtpRuntime = struct {
             } else if (can_k0_verify_tail) {
                 ms.next_draft_valid = false;
             }
-            if (engine.cfg.decode_snapshot_interval > 0 and
-                (sl.processed_pos / engine.cfg.decode_snapshot_interval) > (pos_before / engine.cfg.decode_snapshot_interval))
-            {
-                try engine.captureRadixPrefix(sl);
-            }
+            try spec.driver.maybeCaptureRadixSnapshot(engine, sl, pos_before, sl.processed_pos);
         } else {
             ms.reset();
         }
@@ -5291,35 +5082,19 @@ pub const MtpRuntime = struct {
             }
         }
 
-        var v_preds_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_final_h_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_logits_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_ap_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_ap_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_tp_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_tp_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        for (0..w) |r| {
-            const rr = &self.ranks[r];
-            v_preds_vas[r] = if (r == 0 and rr.verify_preds_host.host_ptr != null) rr.verify_preds_host.va else rr.verify_preds.va;
-            v_final_h_vas[r] = rr.verify_final_h.va;
-            v_logits_vas[r] = rr.verify_logits.va;
-            v_ap_val_vas[r] = rr.verify_argmax_val.va;
-            v_ap_idx_vas[r] = rr.verify_argmax_idx.va;
-            v_tp_val_vas[r] = rr.verify_tp_val.va;
-            v_tp_idx_vas[r] = rr.verify_tp_idx.va;
-        }
+        const vio = spec_common.fillVerifyIoVas(self.ranks, w, true);
 
         engine.mtp_capture_sync = true;
         errdefer engine.mtp_capture_sync = false;
         try forward.forwardBatchVerify(engine, engine.batch_items[0..B], .{
             .need_full_logits = any_stoch,
-            .preds_vas = v_preds_vas,
-            .final_h_vas = v_final_h_vas,
-            .logits_vas = v_logits_vas,
-            .argmax_part_val_vas = v_ap_val_vas,
-            .argmax_part_idx_vas = v_ap_idx_vas,
-            .tp_val_vas = v_tp_val_vas,
-            .tp_idx_vas = v_tp_idx_vas,
+            .preds_vas = vio.preds_vas,
+            .final_h_vas = vio.final_h_vas,
+            .logits_vas = vio.logits_vas,
+            .argmax_part_val_vas = vio.argmax_part_val_vas,
+            .argmax_part_idx_vas = vio.argmax_part_idx_vas,
+            .tp_val_vas = vio.tp_val_vas,
+            .tp_idx_vas = vio.tp_idx_vas,
             .base_bank = 0,
             .num_banks = if (use_banked_batch) @intCast(bucket_ver_n) else 0,
             .snap_pool_vas = @splat(@splat(0)),
@@ -5330,18 +5105,7 @@ pub const MtpRuntime = struct {
         // 4. Verify each slot in the batch and collect acceptance + replay set.
         var all_preds: [MAX_BATCH_SPEC * MAX_VERIFY_ROWS]u32 = @splat(0);
         if (!any_stoch) {
-            const rr0 = &self.ranks[0];
-            if (rr0.verify_preds_host.host_ptr) |hp| {
-                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
-                const p_ptr: [*]const u32 = @ptrCast(@alignCast(hp));
-                @memcpy(all_preds[0..m_verify_tot], p_ptr[0..m_verify_tot]);
-            } else {
-                try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(all_preds[0..m_verify_tot]), .{
-                    .va = rr0.verify_preds.va,
-                    .offset = rr0.verify_preds.offset,
-                    .size = m_verify_tot * 4,
-                });
-            }
+            try spec.driver.readVerifyPreds(engine.device, &self.ranks[0], all_preds[0..m_verify_tot]);
         } else {
             try self.copyVerifyLogits(engine, self.target_logits_host[0 .. m_verify_tot * vocab_size], @intCast(m_verify_tot));
         }
@@ -5352,12 +5116,9 @@ pub const MtpRuntime = struct {
             const ms = &self.slots[bw.sl.slot_idx];
             if (!any_stoch) {
                 @memcpy(bw.ver_preds[0..bw.ver_n], all_preds[bw.verify_tok_off .. bw.verify_tok_off + bw.ver_n]);
-                var acc: usize = 0;
-                while (acc < bw.k_draft) : (acc += 1) {
-                    if (bw.ver_preds[acc] != bw.draft_toks[acc]) break;
-                }
-                bw.n_accepted = acc;
-                bw.bonus_or_fix_tok = bw.ver_preds[bw.n_accepted];
+                const vr = spec.driver.verifyGreedyPreds(bw.draft_toks[0..bw.k_draft], bw.ver_preds[0..bw.ver_n]);
+                bw.n_accepted = vr.n_accepted;
+                bw.bonus_or_fix_tok = vr.bonus_or_fix_tok;
             } else {
                 const t_logits = self.target_logits_host[bw.verify_tok_off * vocab_size ..][0 .. bw.ver_n * vocab_size];
                 if (bw.sl.sampling.temperature > 0.0) {
@@ -5399,10 +5160,7 @@ pub const MtpRuntime = struct {
             if (bw.commit_n < bw.ver_n) n_mismatch += 1;
 
             if (bw.k_draft > 0) {
-                engine.total_spec_steps += 1;
-                engine.total_spec_proposed += bw.k_draft;
-                engine.total_spec_accepted += bw.n_accepted;
-                if (engine.prof) |p| p.onSpecStep(bw.sl.req_id, bw.k_draft, bw.n_accepted);
+                spec.driver.recordSpecStep(engine, bw.sl.req_id, bw.k_draft, bw.n_accepted);
                 ms.observeTokenAlpha(@intCast(bw.n_accepted), @intCast(bw.k_draft));
             }
             if (bw.n_accepted > 0) {
@@ -5572,11 +5330,7 @@ pub const MtpRuntime = struct {
                 if (surv_stoch and bw.sl.sampling.temperature > 0.0) {
                     self.saveSlotD0Logits(bw.sl.slot_idx, vocab_size, out_lg_rows.?[si * vocab_size ..][0..vocab_size]);
                 }
-                if (engine.cfg.decode_snapshot_interval > 0 and
-                    (bw.sl.processed_pos / engine.cfg.decode_snapshot_interval) > (bw.pos_before / engine.cfg.decode_snapshot_interval))
-                {
-                    try engine.captureRadixPrefix(bw.sl);
-                }
+                try spec.driver.maybeCaptureRadixSnapshot(engine, bw.sl, bw.pos_before, bw.sl.processed_pos);
             }
         }
         return true;

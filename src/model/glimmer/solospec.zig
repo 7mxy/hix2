@@ -500,20 +500,14 @@ pub const GlimmerSoloSpecRuntime = struct {
 
     fn ensureStochasticBuffers(self: *GlimmerSoloSpecRuntime, vocab_size: usize) !void {
         const cur_need = core.MAX_ONEPASS_BATCH * vocab_size;
-        if (self.cur_logits_host.len < cur_need) {
-            if (self.cur_logits_host.len > 0) self.allocator.free(self.cur_logits_host);
-            self.cur_logits_host = try self.allocator.alloc(f32, cur_need);
-        }
+        try spec.driver.ensureHostF32Buf(self.allocator, &self.cur_logits_host, cur_need);
         if (self.prev_draft_logits_host.len == 0) {
             self.prev_draft_logits_host = try self.allocator.alloc([]f32, self.slots.len);
             for (self.prev_draft_logits_host) |*p| p.* = &.{};
         }
         const prev_need = @max(self.draft_len, self.verify_width -| 1) * vocab_size;
         for (self.prev_draft_logits_host) |*p| {
-            if (p.len < prev_need) {
-                if (p.len > 0) self.allocator.free(p.*);
-                p.* = try self.allocator.alloc(f32, prev_need);
-            }
+            try spec.driver.ensureHostF32Buf(self.allocator, p, prev_need);
         }
     }
 

@@ -9,6 +9,7 @@ const RadixMod = @import("../../mem/radix_tree.zig");
 const df_weights = @import("../../loader/dflash2_weights.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const spec = @import("../../spec/spec.zig");
+const spec_common = @import("spec_common.zig");
 const types = @import("types.zig");
 const forward = @import("forward.zig");
 const megakernel = @import("megakernel.zig");
@@ -385,7 +386,7 @@ pub const DFlash2RankRuntime = struct {
         const bytes = n_descs * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.snap_descs_buf.host_ptr) |hp| {
             @memcpy(hp[0..bytes], std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
-            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+            spec.driver.releaseHostFence();
         } else {
             try device.copyH2D(self.snap_descs_buf, 0, std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
         }
@@ -405,80 +406,7 @@ pub const DFlash2RankRuntime = struct {
         kv_pager_opt: *const ?KvPagerMod.KvPager,
         out: []megakernel.SlotLayerStateInput,
     ) void {
-        const num_layers = layers.len;
-        std.debug.assert(out.len == slots.len * num_layers);
-        std.debug.assert(bank == 0 or bank - 1 < self.snap_pools.len);
-        if (bank == 0) {
-            for (slots, 0..) |*sl, si| {
-                for (layers, 0..) |*lw, l| {
-                    const is_qsa = (lw.attn == .qsa);
-                    const bt_va: u64 = if (is_qsa) blk: {
-                        if (kv_pager_opt.*) |*kp| {
-                            const max_blks: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
-                            break :blk kp.block_table_slices[lw.sub_idx].va + @as(u64, sl.slot_idx) * max_blks * 4;
-                        }
-                        break :blk 0;
-                    } else 0;
-                    out[si * num_layers + l] = .{
-                        .ple_conv_state_va = if (lw.ple != null) sl.ple_conv_state[lw.ple_idx].va else 0,
-                        .gdn_conv_state_va = if (!is_qsa) sl.gdn_conv_state[lw.sub_idx].va else 0,
-                        .gdn_rec_state_va = if (!is_qsa) sl.gdn_rec_state[lw.sub_idx].va else 0,
-                        .qsa_block_table_va = bt_va,
-                        .qsa_idx_k_ring_va = if (is_qsa) sl.qsa_idx_k_ring[lw.sub_idx].va else 0,
-                        .qsa_idx_k_comp_va = if (is_qsa) sl.qsa_idx_k_comp[lw.sub_idx].va else 0,
-                    };
-                }
-            }
-            return;
-        }
-
-        const pool_va = self.snap_pools[bank - 1].va;
-        const ref_sl = &slots[0];
-        var cur_off: usize = 0;
-        const ple_off: usize = cur_off;
-        for (ref_sl.ple_conv_state) |s| cur_off += std.mem.alignForward(usize, s.size, 256);
-        const gdn_conv_off: usize = cur_off;
-        for (ref_sl.gdn_conv_state) |s| cur_off += std.mem.alignForward(usize, s.size, 256);
-        const gdn_rec_off: usize = cur_off;
-        for (ref_sl.gdn_rec_state) |s| cur_off += std.mem.alignForward(usize, s.size, 256);
-        const qsa_ring_off: usize = cur_off;
-
-        for (slots, 0..) |*sl, si| {
-            for (layers, 0..) |*lw, l| {
-                const is_qsa = (lw.attn == .qsa);
-                const bt_va: u64 = if (is_qsa) blk: {
-                    if (kv_pager_opt.*) |*kp| {
-                        const max_blks: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
-                        break :blk kp.block_table_slices[lw.sub_idx].va + @as(u64, sl.slot_idx) * max_blks * 4;
-                    }
-                    break :blk 0;
-                } else 0;
-                out[si * num_layers + l] = .{
-                    .ple_conv_state_va = if (lw.ple != null) blk: {
-                        var o = ple_off;
-                        for (ref_sl.ple_conv_state[0..lw.ple_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
-                        break :blk pool_va + o;
-                    } else 0,
-                    .gdn_conv_state_va = if (!is_qsa) blk: {
-                        var o = gdn_conv_off;
-                        for (ref_sl.gdn_conv_state[0..lw.sub_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
-                        break :blk pool_va + o;
-                    } else 0,
-                    .gdn_rec_state_va = if (!is_qsa) blk: {
-                        var o = gdn_rec_off;
-                        for (ref_sl.gdn_rec_state[0..lw.sub_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
-                        break :blk pool_va + o;
-                    } else 0,
-                    .qsa_block_table_va = bt_va,
-                    .qsa_idx_k_ring_va = if (is_qsa) blk: {
-                        var o = qsa_ring_off;
-                        for (ref_sl.qsa_idx_k_ring[0..lw.sub_idx]) |s| o += std.mem.alignForward(usize, s.size, 256);
-                        break :blk pool_va + o;
-                    } else 0,
-                    .qsa_idx_k_comp_va = if (is_qsa) sl.qsa_idx_k_comp[lw.sub_idx].va else 0,
-                };
-            }
-        }
+        spec_common.populateVerifyBankLayerStates(&self.snap_pools, slots, layers, bank, kv_pager_opt, out);
     }
 };
 
@@ -492,8 +420,7 @@ pub const DFlash2Runtime = struct {
     prng_state: u64 = 0xD71A_5420_91C3_4E55,
     prof_dflash2: bool = false,
     force_k0_ref: bool = false,
-    active_bank_slot: ?usize = null,
-    active_bank: u8 = 0,
+    bank_sync: spec.driver.BankSyncState = .{},
     prior: spec.SpecPriorTracker = .{
         .default_prior = 0.78,
         .ema_prior = 0.78,
@@ -600,12 +527,7 @@ pub const DFlash2Runtime = struct {
     }
 
     fn resetSlotEx(self: *DFlash2Runtime, sl_idx: usize, record_prior: bool) void {
-        if (self.active_bank_slot) |abs| {
-            if (abs == sl_idx) {
-                self.active_bank_slot = null;
-                self.active_bank = 0;
-            }
-        }
+        self.bank_sync.clearSlot(sl_idx);
         if (sl_idx < self.slots.len) {
             const ds = &self.slots[sl_idx];
             if (record_prior and ds.last_req_id != 0 and ds.sched.verify_steps > 0) {
@@ -619,73 +541,19 @@ pub const DFlash2Runtime = struct {
     }
 
     pub fn syncSlotBankToLive(self: *DFlash2Runtime, engine: anytype, sl_idx: usize) !void {
-        if (self.active_bank_slot) |abs| {
-            if (abs == sl_idx and self.active_bank != 0) {
-                engine.stopMegaWorker();
-                engine.stopVerifyMegaWorker();
-                const bank = self.active_bank;
-                const w: usize = @intCast(engine.tp_world);
-                for (0..w) |r| {
-                    const rk = engine.rankAt(r);
-                    const rr = &self.ranks[r];
-                    try rr.submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl_idx], bank, false, q_pipe);
-                    try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
-                }
-                for (0..w) |r| {
-                    const rk = engine.rankAt(r);
-                    try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-                }
-                self.active_bank = 0;
-            }
-        }
+        try self.bank_sync.syncSlot(engine, self.ranks, sl_idx, q_pipe, true, false, false);
     }
 
     pub fn syncAllDirtyBankToLive(self: *DFlash2Runtime, engine: anytype) !void {
-        if (self.active_bank_slot) |abs| {
-            if (self.active_bank != 0) {
-                try self.syncSlotBankToLive(engine, abs);
-            }
-        }
+        try self.bank_sync.syncAll(engine, self.ranks, q_pipe, true, false, false);
     }
 
     fn ensureStochasticHostBuffer(self: *DFlash2Runtime, vocab_size: usize) !void {
-        const need = MAX_DFLASH2_VERIFY * vocab_size;
-        if (self.target_logits_host.len < need) {
-            if (self.target_logits_host.len > 0) self.allocator.free(self.target_logits_host);
-            self.target_logits_host = try self.allocator.alloc(f32, need);
-        }
+        try spec.driver.ensureHostF32Buf(self.allocator, &self.target_logits_host, MAX_DFLASH2_VERIFY * vocab_size);
     }
 
     fn copyVerifyLogits(self: *DFlash2Runtime, engine: anytype, dst_full: []f32, m_rows: usize) !void {
-        const vocab_size: usize = @intCast(engine.w.mc.vocab_size);
-        std.debug.assert(dst_full.len >= m_rows * vocab_size);
-        if (engine.tp_world == 1) {
-            const v_loc: usize = engine.w.sh.vocab_local;
-            const rr = &self.ranks[0];
-            try rr.arena.copyOut(engine.device, std.mem.sliceAsBytes(dst_full[0 .. m_rows * v_loc]), .{
-                .va = rr.verify_logits.va,
-                .offset = rr.verify_logits.offset,
-                .size = m_rows * v_loc * 4,
-            });
-            return;
-        }
-        const row_buf = try self.allocator.alloc(f32, vocab_size);
-        defer self.allocator.free(row_buf);
-        for (0..engine.tp_world) |r| {
-            const rk = engine.rankAt(r);
-            const rr = &self.ranks[r];
-            const v_start: usize = rk.w.sh.vocab_start;
-            const v_loc: usize = rk.w.sh.vocab_local;
-            const tmp = row_buf[0..v_loc];
-            for (0..m_rows) |row| {
-                try rr.arena.copyOut(engine.device, std.mem.sliceAsBytes(tmp), .{
-                    .va = rr.verify_logits.va + row * v_loc * 4,
-                    .offset = rr.verify_logits.offset + row * v_loc * 4,
-                    .size = v_loc * 4,
-                });
-                @memcpy(dst_full[row * vocab_size + v_start ..][0..v_loc], tmp);
-            }
-        }
+        try spec.driver.copyShardedLogitsToHost(self.allocator, engine.device, engine, self.ranks, "verify_logits", dst_full, m_rows);
     }
 
     fn chainOpts(base: hal.DispatchOpts, chain_k: ?hal.KernelDesc, m_tokens: u32) hal.DispatchOpts {
@@ -915,12 +783,7 @@ pub const DFlash2Runtime = struct {
         const ds = &self.slots[sl.slot_idx];
         if (ds.last_req_id != sl.req_id) {
             try self.drainAsyncCtxKv(engine);
-            if (self.active_bank_slot) |abs| {
-                if (abs == sl.slot_idx) {
-                    self.active_bank_slot = null;
-                    self.active_bank = 0;
-                }
-            }
+            self.bank_sync.clearSlot(sl.slot_idx);
             ds.last_req_id = sl.req_id;
             ds.sched.seedFromPrior(&self.prior);
             ds.reset();
@@ -1506,7 +1369,7 @@ pub const DFlash2Runtime = struct {
 
         if (!is_stoch) {
             if (rr0.draft_toks_host) |b| {
-                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+                spec.driver.acquireHostFence();
                 const ptr: [*]const u32 = @ptrCast(@alignCast(b.host_ptr.?));
                 @memcpy(out_draft_toks[0..K], ptr[0..K]);
             } else {
@@ -1570,16 +1433,7 @@ pub const DFlash2Runtime = struct {
         if (k_sched == 0) {
             try self.drainAsyncCtxKv(engine);
             const pos_before = sl.processed_pos;
-            if (engine.kv_pager) |_| {
-                const cur_blks = (pos_before + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-                const end_blks = (pos_before + 1 + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-                const need = end_blks -| cur_blks;
-                if (need > 0) {
-                    const ok = try engine.ensureKvBudgetForSlot(need, sl.slot_idx);
-                    if (!ok) return false;
-                }
-                try engine.ensureRangeAllRanks(sl.slot_idx, pos_before, 1);
-            }
+            if (!try spec_common.ensureKvBudgetForRange(engine, sl.slot_idx, pos_before, 1, true)) return false;
             const prev_tok = sl.history.items[sl.history.items.len - 1 .. sl.history.items.len];
             var out_tok: [1]u32 = .{0};
             engine.dflash2_capture_active = true;
@@ -1630,16 +1484,7 @@ pub const DFlash2Runtime = struct {
         );
         const t_after_draft = if (self.prof_dflash2) util.common.nowNs() else 0;
 
-        if (engine.kv_pager) |_| {
-            const cur_blks = (pos_before + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-            const end_blks = (pos_before + ver_n + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-            const need = end_blks -| cur_blks;
-            if (need > 0) {
-                const ok = try engine.ensureKvBudgetForSlot(need, sl.slot_idx);
-                if (!ok) return false;
-            }
-            try engine.ensureRangeAllRanks(sl.slot_idx, pos_before, ver_n);
-        }
+        if (!try spec_common.ensureKvBudgetForRange(engine, sl.slot_idx, pos_before, ver_n, true)) return false;
 
         const mc = &engine.w.mc;
         const use_verify_mega: bool = engine.supportsVerifyMegakernelForSlot(sl, ver_n) and ver_n >= 2;
@@ -1659,13 +1504,13 @@ pub const DFlash2Runtime = struct {
         var t_after_replay: i128 = 0;
 
         if (use_verify_mega) {
-            if (self.active_bank_slot) |abs| {
-                if (abs != sl.slot_idx or self.active_bank >= abi.HIX2_QWEN4_VERIFY_BANKS) {
+            if (self.bank_sync.active_slot) |abs| {
+                if (abs != sl.slot_idx or self.bank_sync.active_bank >= abi.HIX2_QWEN4_VERIFY_BANKS) {
                     try self.syncSlotBankToLive(engine, abs);
                 }
             }
-            self.active_bank_slot = sl.slot_idx;
-            const base_bank = self.active_bank;
+            self.bank_sync.active_slot = sl.slot_idx;
+            const base_bank = self.bank_sync.active_bank;
 
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
@@ -1783,12 +1628,9 @@ pub const DFlash2Runtime = struct {
 
             if (!is_stoch) {
                 for (0..ver_n) |ti| ver_preds[ti] = vres_mega.preds[ti];
-                var acc: usize = 0;
-                while (acc < k_draft) : (acc += 1) {
-                    if (ver_preds[acc] != draft_toks[acc]) break;
-                }
-                n_accepted = acc;
-                bonus_or_fix_tok = ver_preds[n_accepted];
+                const vr = spec.driver.verifyGreedyPreds(draft_toks[0..k_draft], ver_preds[0..ver_n]);
+                n_accepted = vr.n_accepted;
+                bonus_or_fix_tok = vr.bonus_or_fix_tok;
             } else {
                 const top_k: usize = self.weights.cfg.selector_top_k;
                 const t_logits = self.target_logits_host[0 .. ver_n * vocab_size];
@@ -1813,16 +1655,13 @@ pub const DFlash2Runtime = struct {
             }
 
             commit_n = n_accepted + 1;
-            engine.total_spec_steps += 1;
-            engine.total_spec_proposed += k_draft;
-            engine.total_spec_accepted += n_accepted;
-            if (engine.prof) |p| p.onSpecStep(sl.req_id, k_draft, n_accepted);
+            spec.driver.recordSpecStep(engine, sl.req_id, k_draft, n_accepted);
             ds.sched.observe(@intCast(n_accepted), @intCast(k_draft));
 
             if (commit_n < ver_n) {
                 engine.truncateSequenceAllRanks(sl.slot_idx, pos_before + commit_n);
             }
-            self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % NUM_VERIFY_BANKS);
+            self.bank_sync.advance(base_bank, n_accepted, NUM_VERIFY_BANKS);
             t_after_replay = if (self.prof_dflash2) util.common.nowNs() else 0;
         } else {
             const use_banked_verify: bool = (ver_n <= NUM_VERIFY_BANKS and
@@ -1835,13 +1674,13 @@ pub const DFlash2Runtime = struct {
             var base_bank: u8 = 0;
             var snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0));
             if (use_banked_verify) {
-                if (self.active_bank_slot) |abs| {
+                if (self.bank_sync.active_slot) |abs| {
                     if (abs != sl.slot_idx) {
                         try self.syncSlotBankToLive(engine, abs);
                     }
                 }
-                self.active_bank_slot = sl.slot_idx;
-                base_bank = self.active_bank;
+                self.bank_sync.active_slot = sl.slot_idx;
+                base_bank = self.bank_sync.active_bank;
                 for (0..w) |r| {
                     const rr = &self.ranks[r];
                     for (0..NUM_BANK_POOLS) |bi| {
@@ -1866,32 +1705,16 @@ pub const DFlash2Runtime = struct {
                 .do_sample = false,
                 .sampling = sl.sampling,
             };
-            var v_preds_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_final_h_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_logits_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_ap_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_ap_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_tp_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            var v_tp_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-            for (0..w) |r| {
-                const rr = &self.ranks[r];
-                v_preds_vas[r] = if (r == 0 and rr.verify_preds_host.host_ptr != null) rr.verify_preds_host.va else rr.verify_preds.va;
-                v_final_h_vas[r] = rr.verify_final_h.va;
-                v_logits_vas[r] = rr.verify_logits.va;
-                v_ap_val_vas[r] = rr.verify_argmax_val.va;
-                v_ap_idx_vas[r] = rr.verify_argmax_idx.va;
-                v_tp_val_vas[r] = rr.verify_tp_val.va;
-                v_tp_idx_vas[r] = rr.verify_tp_idx.va;
-            }
+            const vio = spec_common.fillVerifyIoVas(self.ranks, w, true);
             try forward.forwardBatchVerify(engine, engine.batch_items[0..1], .{
                 .need_full_logits = is_stoch,
-                .preds_vas = v_preds_vas,
-                .final_h_vas = v_final_h_vas,
-                .logits_vas = v_logits_vas,
-                .argmax_part_val_vas = v_ap_val_vas,
-                .argmax_part_idx_vas = v_ap_idx_vas,
-                .tp_val_vas = v_tp_val_vas,
-                .tp_idx_vas = v_tp_idx_vas,
+                .preds_vas = vio.preds_vas,
+                .final_h_vas = vio.final_h_vas,
+                .logits_vas = vio.logits_vas,
+                .argmax_part_val_vas = vio.argmax_part_val_vas,
+                .argmax_part_idx_vas = vio.argmax_part_idx_vas,
+                .tp_val_vas = vio.tp_val_vas,
+                .tp_idx_vas = vio.tp_idx_vas,
                 .base_bank = base_bank,
                 .num_banks = if (use_banked_verify) NUM_VERIFY_BANKS else 0,
                 .snap_pool_vas = snap_pool_vas,
@@ -1899,24 +1722,10 @@ pub const DFlash2Runtime = struct {
             t_after_verify = if (self.prof_dflash2) util.common.nowNs() else 0;
 
             if (!is_stoch) {
-                const rr0 = &self.ranks[0];
-                if (rr0.verify_preds_host.host_ptr) |hp| {
-                    if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
-                    const p_ptr: [*]const u32 = @ptrCast(@alignCast(hp));
-                    @memcpy(ver_preds[0..ver_n], p_ptr[0..ver_n]);
-                } else {
-                    try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(ver_preds[0..ver_n]), .{
-                        .va = rr0.verify_preds.va,
-                        .offset = rr0.verify_preds.offset,
-                        .size = ver_n * 4,
-                    });
-                }
-                var acc: usize = 0;
-                while (acc < k_draft) : (acc += 1) {
-                    if (ver_preds[acc] != draft_toks[acc]) break;
-                }
-                n_accepted = acc;
-                bonus_or_fix_tok = ver_preds[n_accepted];
+                try spec.driver.readVerifyPreds(engine.device, &self.ranks[0], ver_preds[0..ver_n]);
+                const vr = spec.driver.verifyGreedyPreds(draft_toks[0..k_draft], ver_preds[0..ver_n]);
+                n_accepted = vr.n_accepted;
+                bonus_or_fix_tok = vr.bonus_or_fix_tok;
             } else {
                 const top_k: usize = self.weights.cfg.selector_top_k;
                 const t_logits = self.target_logits_host[0 .. ver_n * vocab_size];
@@ -1941,17 +1750,14 @@ pub const DFlash2Runtime = struct {
             }
 
             commit_n = n_accepted + 1;
-            engine.total_spec_steps += 1;
-            engine.total_spec_proposed += k_draft;
-            engine.total_spec_accepted += n_accepted;
-            if (engine.prof) |p| p.onSpecStep(sl.req_id, k_draft, n_accepted);
+            spec.driver.recordSpecStep(engine, sl.req_id, k_draft, n_accepted);
             ds.sched.observe(@intCast(n_accepted), @intCast(k_draft));
 
             if (use_banked_verify) {
                 if (commit_n < ver_n) {
                     engine.truncateSequenceAllRanks(sl.slot_idx, pos_before + commit_n);
                 }
-                self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % NUM_VERIFY_BANKS);
+                self.bank_sync.advance(base_bank, n_accepted, NUM_VERIFY_BANKS);
             } else if (commit_n < ver_n) {
                 sl.history.items.len = orig_hist_len + n_accepted;
                 for (0..w) |r| {
@@ -1984,23 +1790,11 @@ pub const DFlash2Runtime = struct {
 
         engine.total_decode_steps += commit_n;
         var emit_toks: [MAX_DFLASH2_VERIFY]u32 = undefined;
-        @memcpy(emit_toks[0..n_accepted], draft_toks[0..n_accepted]);
-        emit_toks[n_accepted] = bonus_or_fix_tok;
-
         const saved_req_id = ds.last_req_id;
-        for (emit_toks[0..commit_n]) |tok| {
-            try engine.recordGeneratedToken(sl, tok);
-            if (!sl.in_use or sl.req_id != saved_req_id) break;
-        }
-
-        if (sl.in_use and sl.req_id == saved_req_id) {
+        if (try spec.driver.emitAndRecordTokens(engine, sl, saved_req_id, draft_toks[0..k_draft], n_accepted, bonus_or_fix_tok, &emit_toks)) {
             try self.precomputeContextKv(engine, sl.slot_idx, 0, @intCast(pos_before), commit_n, false);
             ds.synced_pos = pos_before + commit_n;
-            if (engine.cfg.decode_snapshot_interval > 0 and
-                (sl.processed_pos / engine.cfg.decode_snapshot_interval) > (pos_before / engine.cfg.decode_snapshot_interval))
-            {
-                try engine.captureRadixPrefix(sl);
-            }
+            try spec.driver.maybeCaptureRadixSnapshot(engine, sl, pos_before, sl.processed_pos);
             if (self.prof_dflash2) {
                 const t_end = util.common.nowNs();
                 std.debug.print(

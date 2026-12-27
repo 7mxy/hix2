@@ -974,13 +974,9 @@ pub const GlimmerDFlash2Runtime = struct {
         var accepted: usize = 0;
         var bonus_tok: u32 = target_preds[0];
         if (sampling.temperature <= 0.0) {
-            while (accepted < k_draft) : (accepted += 1) {
-                if (target_preds[accepted] != draft_toks[accepted]) {
-                    bonus_tok = target_preds[accepted];
-                    break;
-                }
-            }
-            if (accepted == k_draft) bonus_tok = target_preds[k_draft];
+            const vr = spec.driver.verifyGreedyPreds(draft_toks[0..k_draft], target_preds[0..m_verify]);
+            accepted = vr.n_accepted;
+            bonus_tok = vr.bonus_or_fix_tok;
         } else {
             // Sample target token step-by-step against draft tokens under stochastic decoding.
             var step_idx: usize = 0;

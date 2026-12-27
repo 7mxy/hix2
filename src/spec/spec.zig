@@ -4,6 +4,7 @@ const util = @import("util");
 pub const suffix_recycle = @import("suffix_recycle.zig");
 pub const litetree = @import("litetree.zig");
 pub const solospec_core = @import("solospec_core.zig");
+pub const driver = @import("driver.zig");
 pub const SuffixSpecMode = suffix_recycle.SuffixSpecMode;
 pub const LiteTreeMode = litetree.LiteTreeMode;
 pub const SoloSpecBlockMode = litetree.SoloSpecBlockMode;
@@ -608,12 +609,12 @@ pub const AdaptiveSpecSchedule = struct {
     k2_ema: f64 = 0.35,
 
     pub fn effectiveProbeInterval(self: *const AdaptiveSpecSchedule) u32 {
-        if (self.cooldown_interval == 0) return 0;
-        if (self.probe_backoff_max == 0 or self.probe_backoff_shift == 0) {
-            return self.cooldown_interval;
-        }
-        const shifted: u64 = @as(u64, self.cooldown_interval) << self.probe_backoff_shift;
-        return @intCast(@min(shifted, @as(u64, @max(self.cooldown_interval, self.max_probe_interval))));
+        return driver.effectiveProbeInterval(
+            self.cooldown_interval,
+            self.probe_backoff_shift,
+            self.probe_backoff_max,
+            self.max_probe_interval,
+        );
     }
 
     pub fn selectK(self: *const AdaptiveSpecSchedule, batch_size: u32) u32 {
@@ -665,17 +666,16 @@ pub const AdaptiveSpecSchedule = struct {
     pub fn observe(self: *AdaptiveSpecSchedule, accepted: u32, drafted: u32) void {
         if (drafted == 0) return;
         const rate = @as(f64, @floatFromInt(accepted)) / @as(f64, @floatFromInt(drafted));
-        const was_disabled = self.ema_accept < self.min_ema;
-        self.ema_accept = self.decay * self.ema_accept + (1.0 - self.decay) * rate;
-        if (was_disabled and rate >= self.min_ema) {
-            self.ema_accept = @max(self.ema_accept, self.min_ema);
-        }
-        self.verify_steps +|= 1;
-        self.cooldown_steps = 0;
-        if (self.ema_accept >= self.min_ema) {
-            self.depth0_bypass = false;
-            self.probe_backoff_shift = 0;
-        }
+        driver.observeEmaWithBypass(
+            &self.ema_accept,
+            &self.verify_steps,
+            &self.cooldown_steps,
+            &self.depth0_bypass,
+            &self.probe_backoff_shift,
+            rate,
+            self.decay,
+            self.min_ema,
+        );
     }
 
     pub fn resetForRequest(self: *AdaptiveSpecSchedule) void {
@@ -955,4 +955,5 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
 test {
     _ = suffix_recycle;
     _ = litetree;
+    _ = driver;
 }

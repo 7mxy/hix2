@@ -10,12 +10,12 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const arena_mod = @import("../../mem/arena.zig");
-const RadixMod = @import("../../mem/radix_tree.zig");
 const adapter_mod = @import("../../loader/solospec_adapter.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const spec = @import("../../spec/spec.zig");
 const core = spec.solospec_core;
 const litetree_mod = spec.litetree;
+const spec_common = @import("spec_common.zig");
 const types = @import("types.zig");
 const forward = @import("forward.zig");
 const megakernel = @import("megakernel.zig");
@@ -468,7 +468,7 @@ pub const SoloSpecRankRuntime = struct {
         const bytes = n_descs * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.snap_descs_buf.host_ptr) |hp| {
             @memcpy(hp[0..bytes], std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
-            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+            spec.driver.releaseHostFence();
         } else {
             try device.copyH2D(self.snap_descs_buf, 0, std.mem.sliceAsBytes(self.snap_descs_host[0..n_descs]));
         }
@@ -703,8 +703,7 @@ pub const SoloSpecRuntime = struct {
     verify_scratch: spec.VerifyScratch = .{},
     draft_logits_host: []f32 = &.{},
     target_logits_host: []f32 = &.{},
-    active_bank_slot: ?usize = null,
-    active_bank: u8 = 0,
+    bank_sync: spec.driver.BankSyncState = .{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -842,102 +841,28 @@ pub const SoloSpecRuntime = struct {
 
     pub fn resetSlot(self: *SoloSpecRuntime, slot_idx: usize) void {
         if (slot_idx < self.slots.len) self.slots[slot_idx].reset();
-        if (self.active_bank_slot) |abs| {
-            if (abs == slot_idx) {
-                self.active_bank_slot = null;
-                self.active_bank = 0;
-            }
-        }
+        self.bank_sync.clearSlot(slot_idx);
     }
 
     pub fn syncSlotBankToLive(self: *SoloSpecRuntime, engine: anytype, slot_idx: usize) !void {
-        const abs = self.active_bank_slot orelse return;
-        if (abs != slot_idx) return;
-        const bank = self.active_bank;
-        if (bank == 0) {
-            self.active_bank_slot = null;
-            self.active_bank = 0;
-            return;
-        }
-
-        const w: usize = @intCast(engine.tp_world);
-        var barriers_submitted: usize = 0;
-        errdefer {
-            for (0..barriers_submitted) |r| {
-                const rk = engine.rankAt(r);
-                engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000) catch {};
-            }
-        }
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            try self.ranks[r].submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[slot_idx], bank, false, q_pipe);
-            try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
-            barriers_submitted = r + 1;
-        }
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-        }
-        self.active_bank_slot = null;
-        self.active_bank = 0;
+        try self.bank_sync.syncSlot(engine, self.ranks, slot_idx, q_pipe, false, true, true);
     }
 
     pub fn syncAllDirtyBankToLive(self: *SoloSpecRuntime, engine: anytype) !void {
-        const abs = self.active_bank_slot orelse return;
-        try self.syncSlotBankToLive(engine, abs);
+        try self.bank_sync.syncAll(engine, self.ranks, q_pipe, false, true, true);
     }
 
     fn ensureStochasticHostBuffers(self: *SoloSpecRuntime, vocab_size: usize) !void {
         const need = MAX_SOLOSPEC_BLOCK * vocab_size;
-        if (self.draft_logits_host.len < need) {
-            if (self.draft_logits_host.len > 0) self.allocator.free(self.draft_logits_host);
-            self.draft_logits_host = try self.allocator.alloc(f32, need);
-        }
-        if (self.target_logits_host.len < need) {
-            if (self.target_logits_host.len > 0) self.allocator.free(self.target_logits_host);
-            self.target_logits_host = try self.allocator.alloc(f32, need);
-        }
+        try spec.driver.ensureHostF32Buf(self.allocator, &self.draft_logits_host, need);
+        try spec.driver.ensureHostF32Buf(self.allocator, &self.target_logits_host, need);
     }
 
     fn copyRankLogitsToHost(self: *const SoloSpecRuntime, engine: anytype, out: []f32, m_tokens: usize, is_draft: bool) !void {
-        const w: usize = @intCast(engine.tp_world);
-        const vocab_size: usize = engine.w.mc.vocab_size;
-        std.debug.assert(out.len >= m_tokens * vocab_size);
-
-        if (w == 1) {
-            const rr0 = &self.ranks[0];
-            const src = if (is_draft) rr0.draft_logits else rr0.verify_logits;
-            try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(out[0 .. m_tokens * vocab_size]), .{
-                .va = src.va,
-                .offset = src.offset,
-                .size = m_tokens * vocab_size * 4,
-            });
-            return;
-        }
-
-        const max_v_loc = blk: {
-            var mv: usize = 0;
-            for (0..w) |r| mv = @max(mv, engine.rankAt(r).w.sh.vocab_local);
-            break :blk mv;
-        };
-        const stage = try self.allocator.alloc(f32, m_tokens * max_v_loc);
-        defer self.allocator.free(stage);
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            const rr = &self.ranks[r];
-            const v_loc: usize = rk.w.sh.vocab_local;
-            const v_start: usize = rk.w.sh.vocab_start;
-            const src = if (is_draft) rr.draft_logits else rr.verify_logits;
-            try rr.arena.copyOut(engine.device, std.mem.sliceAsBytes(stage[0 .. m_tokens * v_loc]), .{
-                .va = src.va,
-                .offset = src.offset,
-                .size = m_tokens * v_loc * 4,
-            });
-            for (0..m_tokens) |row| {
-                const s_row = stage[row * v_loc ..][0..v_loc];
-                const d_row = out[row * vocab_size + v_start ..][0..v_loc];
-                @memcpy(d_row, s_row);
-            }
+        if (is_draft) {
+            try spec.driver.copyShardedLogitsToHost(self.allocator, engine.device, engine, self.ranks, "draft_logits", out, m_tokens);
+        } else {
+            try spec.driver.copyShardedLogitsToHost(self.allocator, engine.device, engine, self.ranks, "verify_logits", out, m_tokens);
         }
     }
 
@@ -1085,16 +1010,7 @@ pub const SoloSpecRuntime = struct {
         const pos_before = sl.processed_pos;
         const anchor_tok = sl.history.items[sl.history.items.len - 1];
 
-        if (engine.kv_pager) |_| {
-            const cur_blks = (pos_before + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-            const end_blks = (pos_before + block_w + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-            const need = end_blks -| cur_blks;
-            if (need > 0) {
-                const ok = try engine.ensureKvBudgetForSlot(need, sl.slot_idx);
-                if (!ok) return false;
-            }
-            try engine.ensureRangeAllRanks(sl.slot_idx, pos_before, block_w);
-        }
+        if (!try spec_common.ensureKvBudgetForRange(engine, sl.slot_idx, pos_before, block_w, true)) return false;
 
         // Prepare soft embedding inputs [anchor_tok, carried tail | masks...]
         var in_ids: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32 = undefined;
@@ -1201,7 +1117,7 @@ pub const SoloSpecRuntime = struct {
 
         var draft_toks: [MAX_SOLOSPEC_BLOCK]u32 = @splat(0);
         if (!is_stoch) {
-            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+            spec.driver.acquireHostFence();
             const draft_tp_mode = try resolveTpCarryMode(
                 w,
                 use_gpu_tp_carry_draft,
@@ -1299,8 +1215,8 @@ pub const SoloSpecRuntime = struct {
         var base_bank: u8 = 0;
         var snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0));
         if (use_banked_verify) {
-            self.active_bank_slot = sl.slot_idx;
-            base_bank = self.active_bank;
+            self.bank_sync.active_slot = sl.slot_idx;
+            base_bank = self.bank_sync.active_bank;
             for (0..w) |r| {
                 const rr = &self.ranks[r];
                 for (0..NUM_BANK_POOLS) |bi| {
@@ -1309,26 +1225,13 @@ pub const SoloSpecRuntime = struct {
             }
         }
 
-        var v_final_h_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_logits_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_preds_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_ap_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_ap_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_tp_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_tp_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        const vio = spec_common.fillVerifyIoVas(self.ranks, w, false);
         var v_cpart_v_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var v_cpart_i_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var v_cids_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var v_cwts_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         for (0..w) |r| {
             const rr = &self.ranks[r];
-            v_final_h_vas[r] = rr.verify_final_h.va;
-            v_logits_vas[r] = rr.verify_logits.va;
-            v_preds_vas[r] = if (r == 0) rr.verify_preds_host.va else rr.verify_preds.va;
-            v_ap_val_vas[r] = rr.verify_argmax_val.va;
-            v_ap_idx_vas[r] = rr.verify_argmax_idx.va;
-            v_tp_val_vas[r] = rr.verify_tp_val.va;
-            v_tp_idx_vas[r] = rr.verify_tp_idx.va;
             v_cpart_v_vas[r] = rr.carry_part_vals.va;
             v_cpart_i_vas[r] = rr.carry_part_ids.va;
             v_cids_vas[r] = if (r == 0) rr.carry_ids_host.va else rr.carry_ids.va;
@@ -1344,13 +1247,13 @@ pub const SoloSpecRuntime = struct {
         };
         try forward.forwardBatchVerify(engine, engine.batch_items[0..1], .{
             .need_full_logits = is_stoch,
-            .final_h_vas = v_final_h_vas,
-            .logits_vas = v_logits_vas,
-            .preds_vas = v_preds_vas,
-            .argmax_part_val_vas = v_ap_val_vas,
-            .argmax_part_idx_vas = v_ap_idx_vas,
-            .tp_val_vas = v_tp_val_vas,
-            .tp_idx_vas = v_tp_idx_vas,
+            .final_h_vas = vio.final_h_vas,
+            .logits_vas = vio.logits_vas,
+            .preds_vas = vio.preds_vas,
+            .argmax_part_val_vas = vio.argmax_part_val_vas,
+            .argmax_part_idx_vas = vio.argmax_part_idx_vas,
+            .tp_val_vas = vio.tp_val_vas,
+            .tp_idx_vas = vio.tp_idx_vas,
             .base_bank = base_bank,
             .num_banks = if (use_banked_verify) @intCast(NUM_VERIFY_BANKS) else 0,
             .snap_pool_vas = snap_pool_vas,
@@ -1369,7 +1272,7 @@ pub const SoloSpecRuntime = struct {
         var bonus_or_fix_tok: u32 = 0;
 
         if (!is_stoch) {
-            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+            spec.driver.acquireHostFence();
             const verify_tp_mode = try resolveTpCarryMode(
                 w,
                 use_gpu_tp_carry_verify,
@@ -1427,9 +1330,7 @@ pub const SoloSpecRuntime = struct {
         }
 
         const commit_n = n_accepted + 1;
-        engine.total_spec_steps += 1;
-        engine.total_spec_proposed += k_draft;
-        engine.total_spec_accepted += n_accepted;
+        spec.driver.recordSpecStep(engine, null, k_draft, n_accepted);
 
         // Shift unverified rows [commit_n .. block_w - 2] into prediction carry for the next block.
         const next_carry_len = if (block_w > commit_n + 1) (block_w - commit_n - 1) else 0;
@@ -1455,7 +1356,7 @@ pub const SoloSpecRuntime = struct {
                     try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
                 }
             }
-            self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % NUM_VERIFY_BANKS);
+            self.bank_sync.advance(base_bank, n_accepted, NUM_VERIFY_BANKS);
         } else if (commit_n < block_w) {
             // Bank 0 (`draft_snap_pool`) is always populated; banks 1..num_banks-1 are enabled
             // once per-layer stride-snapshot hooks populate them (bounded 0..3 tok replay at S<=32).
@@ -1499,20 +1400,9 @@ pub const SoloSpecRuntime = struct {
         engine.total_decode_steps += commit_n;
 
         var emit_toks: [MAX_SOLOSPEC_BLOCK]u32 = undefined;
-        @memcpy(emit_toks[0..n_accepted], draft_toks[0..n_accepted]);
-        emit_toks[n_accepted] = bonus_or_fix_tok;
-
         const saved_req_id = ss.last_req_id;
-        for (emit_toks[0..commit_n]) |tok| {
-            try engine.recordGeneratedToken(sl, tok);
-            if (!sl.in_use or sl.req_id != saved_req_id) break;
-        }
-        if (sl.in_use and sl.req_id == saved_req_id) {
-            if (engine.cfg.decode_snapshot_interval > 0 and
-                (sl.processed_pos / engine.cfg.decode_snapshot_interval) > (pos_before / engine.cfg.decode_snapshot_interval))
-            {
-                try engine.captureRadixPrefix(sl);
-            }
+        if (try spec.driver.emitAndRecordTokens(engine, sl, saved_req_id, draft_toks[0..k_draft], n_accepted, bonus_or_fix_tok, &emit_toks)) {
+            try spec.driver.maybeCaptureRadixSnapshot(engine, sl, pos_before, sl.processed_pos);
         } else {
             ss.reset();
         }
@@ -1839,26 +1729,13 @@ pub const SoloSpecRuntime = struct {
         const n_paths = plan.extractLeafPaths(&p_nodes, &p_offs, &p_lens);
         if (n_paths == 0) return false;
 
-        var v_final_h_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_logits_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_preds_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_ap_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_ap_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_tp_val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_tp_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        const vio = spec_common.fillVerifyIoVas(self.ranks, w, false);
         var v_cpart_v_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var v_cpart_i_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var v_cids_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var v_cwts_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         for (0..w) |r| {
             const rr = &self.ranks[r];
-            v_final_h_vas[r] = rr.verify_final_h.va;
-            v_logits_vas[r] = rr.verify_logits.va;
-            v_preds_vas[r] = if (r == 0) rr.verify_preds_host.va else rr.verify_preds.va;
-            v_ap_val_vas[r] = rr.verify_argmax_val.va;
-            v_ap_idx_vas[r] = rr.verify_argmax_idx.va;
-            v_tp_val_vas[r] = rr.verify_tp_val.va;
-            v_tp_idx_vas[r] = rr.verify_tp_idx.va;
             v_cpart_v_vas[r] = rr.carry_part_vals.va;
             v_cpart_i_vas[r] = rr.carry_part_ids.va;
             v_cids_vas[r] = if (r == 0) rr.carry_ids_host.va else rr.carry_ids.va;
@@ -1911,13 +1788,13 @@ pub const SoloSpecRuntime = struct {
             };
             try forward.forwardBatchVerify(engine, engine.batch_items[0..1], .{
                 .need_full_logits = is_stoch,
-                .final_h_vas = v_final_h_vas,
-                .logits_vas = v_logits_vas,
-                .preds_vas = v_preds_vas,
-                .argmax_part_val_vas = v_ap_val_vas,
-                .argmax_part_idx_vas = v_ap_idx_vas,
-                .tp_val_vas = v_tp_val_vas,
-                .tp_idx_vas = v_tp_idx_vas,
+                .final_h_vas = vio.final_h_vas,
+                .logits_vas = vio.logits_vas,
+                .preds_vas = vio.preds_vas,
+                .argmax_part_val_vas = vio.argmax_part_val_vas,
+                .argmax_part_idx_vas = vio.argmax_part_idx_vas,
+                .tp_val_vas = vio.tp_val_vas,
+                .tp_idx_vas = vio.tp_idx_vas,
                 .solospec_mask_token_id = self.mask_token_id,
                 .solospec_carry_topk = @intCast(topk),
                 .solospec_carry_part_vals_vas = if (!is_stoch) v_cpart_v_vas else @splat(0),
@@ -1939,7 +1816,7 @@ pub const SoloSpecRuntime = struct {
                     }
                 }
             } else {
-                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+                spec.driver.acquireHostFence();
                 const verify_tp_mode = try resolveTpCarryMode(
                     w,
                     use_gpu_tp_carry_verify,
@@ -2022,9 +1899,7 @@ pub const SoloSpecRuntime = struct {
         }
 
         const commit_n = best_acc + 1;
-        engine.total_spec_steps += 1;
-        engine.total_spec_proposed += @max(plan.n_nodes -| 1, best_path_len -| 1);
-        engine.total_spec_accepted += best_acc;
+        spec.driver.recordSpecStep(engine, null, @max(plan.n_nodes -| 1, best_path_len -| 1), best_acc);
 
         // Shift winning branch's unverified rows into prediction carry.
         const next_carry_len = if (best_path_len > commit_n + 1) (best_path_len - commit_n - 1) else 0;
@@ -2069,20 +1944,9 @@ pub const SoloSpecRuntime = struct {
         engine.total_decode_steps += commit_n;
 
         var emit_toks: [MAX_SOLOSPEC_BLOCK]u32 = undefined;
-        @memcpy(emit_toks[0..best_acc], best_toks[1 .. 1 + best_acc]);
-        emit_toks[best_acc] = best_bonus;
-
         const saved_req_id = ss.last_req_id;
-        for (emit_toks[0..commit_n]) |tok| {
-            try engine.recordGeneratedToken(sl, tok);
-            if (!sl.in_use or sl.req_id != saved_req_id) break;
-        }
-        if (sl.in_use and sl.req_id == saved_req_id) {
-            if (engine.cfg.decode_snapshot_interval > 0 and
-                (sl.processed_pos / engine.cfg.decode_snapshot_interval) > (pos_before / engine.cfg.decode_snapshot_interval))
-            {
-                try engine.captureRadixPrefix(sl);
-            }
+        if (try spec.driver.emitAndRecordTokens(engine, sl, saved_req_id, best_toks[1 .. 1 + best_acc], best_acc, best_bonus, &emit_toks)) {
+            try spec.driver.maybeCaptureRadixSnapshot(engine, sl, pos_before, sl.processed_pos);
         } else {
             ss.reset();
         }

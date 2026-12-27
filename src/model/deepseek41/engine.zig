@@ -875,8 +875,9 @@ pub const DeepSeek41Engine = struct {
                             var n_acc: usize = 0;
                             var tail_tok: u32 = verify_argmax[0];
                             if (greedy_req) {
-                                while (n_acc < eff_k and verify_argmax[n_acc] == draft_out.tokens[n_acc]) : (n_acc += 1) {}
-                                tail_tok = verify_argmax[n_acc];
+                                const vr = spec.driver.verifyGreedyPreds(draft_out.tokens[0..eff_k], verify_argmax[0..m_ver]);
+                                n_acc = vr.n_accepted;
+                                tail_tok = vr.bonus_or_fix_tok;
                             } else {
                                 const top_k_u32: u32 = if (sl.sampling.top_k <= 0) 0 else @intCast(sl.sampling.top_k);
                                 const vr = try spec.verifyStochasticF32WithScratch(

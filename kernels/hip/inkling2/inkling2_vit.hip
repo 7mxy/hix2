@@ -1,5 +1,8 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_mma.h"
+#include "hix2_kir_reduce.h"
 #include "hix2_kir_vision.h"
 #include "hix2_rdna.h"
 #include "hix2_wmma.h"
@@ -97,11 +100,7 @@ void hix2_vit_gather_patches(Hix2VitGatherArgs args) {
 }
 
 namespace vit_gemm {
-#if defined(HIX2_RDNA3)
-static constexpr int SRP = 2;
-#else
-static constexpr int SRP = 4;
-#endif
+static constexpr int SRP = hix2_kir::kTargetArch.has_wmma_f16 ? 2 : 4;
 using Design = hix2_gemm_detail::GemmDesign<64, 128, 32, 4, 8, 2, 0, 4, true, 1, SRP>;
 } // namespace vit_gemm
 
@@ -151,7 +150,7 @@ __device__ __forceinline__ void layer_norm_row_inplace(
 #pragma unroll
     for (int v = 0; v < NV; ++v)
         if (v < nv) s += (x[v][0] + x[v][1]) + (x[v][2] + x[v][3]);
-    s = hix2_wave_sum_f32(s);
+    s = hix2_kir::wave_sum_f32(s);
     const float mean = s / static_cast<float>(D);
     float q = 0.0f;
 #pragma unroll
@@ -160,7 +159,7 @@ __device__ __forceinline__ void layer_norm_row_inplace(
             const float a = x[v][0] - mean, c = x[v][1] - mean, d = x[v][2] - mean, e = x[v][3] - mean;
             q += (a * a + c * c) + (d * d + e * e);
         }
-    q = hix2_wave_sum_f32(q);
+    q = hix2_kir::wave_sum_f32(q);
     const float rstd = rsqrtf(q / static_cast<float>(D) + eps);
 #pragma unroll
     for (int v = 0; v < NV; ++v)
@@ -336,26 +335,22 @@ void hix2_vit_pool(Hix2VitPoolArgs args) {
 
 namespace vit_attn {
 static constexpr int BQ = 64, BKV = 32, THREADS = 128;
-#if defined(HIX2_RDNA3)
-static constexpr int QP = 36, KP = 36, PP = 20, VP = 20;
-#else
-static constexpr int QP = 34, KP = 34, PP = 18, VP = 64;
-#endif
+static constexpr int QP = hix2_kir::kTargetArch.has_wmma_f16 ? 36 : 34;
+static constexpr int KP = hix2_kir::kTargetArch.has_wmma_f16 ? 36 : 34;
+static constexpr int PP = hix2_kir::kTargetArch.has_wmma_f16 ? 20 : 18;
+static constexpr int VP = hix2_kir::kTargetArch.has_wmma_f16 ? 20 : 64;
 } // namespace vit_attn
 
+static constexpr int kVitAttnMinWaves = hix2_kir::kTargetArch.has_wmma_f16 ? 1 : 2;
+static constexpr int kVitAttnMaxWaves = hix2_kir::kTargetArch.has_wmma_f16 ? hix2_kir::kTargetArch.max_waves_per_simd : 4;
+
 extern "C" __global__ __launch_bounds__(128)
-#if !defined(HIX2_RDNA3)
-__attribute__((amdgpu_waves_per_eu(2, 4)))
-#endif
+__attribute__((amdgpu_waves_per_eu(kVitAttnMinWaves, kVitAttnMaxWaves)))
 void hix2_vit_attention(Hix2VitAttnArgs args) {
     using namespace vit_attn;
     __shared__ __attribute__((aligned(16))) unsigned sQ[BQ * QP];
     __shared__ __attribute__((aligned(16))) unsigned sK[BKV * KP];
-#if defined(HIX2_RDNA3)
-    __shared__ __attribute__((aligned(16))) unsigned sV[kHeadDim * VP];
-#else
-    __shared__ __attribute__((aligned(16))) unsigned sV[16 * VP];
-#endif
+    __shared__ __attribute__((aligned(16))) unsigned sV[(hix2_kir::kTargetArch.has_wmma_f16 ? kHeadDim : 16) * VP];
     __shared__ __attribute__((aligned(16))) unsigned sP[BQ * PP];
 
     const auto qkv = reinterpret_cast<G_CPTR(_Float16)>(args.qkv_va);
@@ -368,9 +363,7 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
     const float cs = args.scale;
 
     const int tid = threadIdx.x;
-#if !defined(HIX2_RDNA3)
-    const int tx = tid & 7, ty = tid >> 3;
-#endif
+    [[maybe_unused]] const int tx = tid & 7, ty = tid >> 3;
     const int head = blockIdx.x / nq_total;
     const int qbg = blockIdx.x - head * nq_total;
     int lo = 0, hi = n_img - 1;
@@ -430,16 +423,16 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
                                __builtin_amdgcn_perm(b[2], a[2], 0x07060302u),
                                __builtin_amdgcn_perm(b[3], a[3], 0x05040100u),
                                __builtin_amdgcn_perm(b[3], a[3], 0x07060302u)};
-#if defined(HIX2_RDNA3)
+            if constexpr (hix2_kir::kTargetArch.has_wmma_f16) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                sV[(cc * 8 + i) * VP + tp] = lo4[i];
-                sV[(cc * 8 + 4 + i) * VP + tp] = hi4[i];
+                for (int i = 0; i < 4; ++i) {
+                    sV[(cc * 8 + i) * VP + tp] = lo4[i];
+                    sV[(cc * 8 + 4 + i) * VP + tp] = hi4[i];
+                }
+            } else {
+                *reinterpret_cast<u32x4*>(&sV[tp * VP + cc * 8]) = lo4;
+                *reinterpret_cast<u32x4*>(&sV[tp * VP + cc * 8 + 4]) = hi4;
             }
-#else
-            *reinterpret_cast<u32x4*>(&sV[tp * VP + cc * 8]) = lo4;
-            *reinterpret_cast<u32x4*>(&sV[tp * VP + cc * 8 + 4]) = hi4;
-#endif
         }
     };
 
@@ -492,10 +485,10 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
             const float s0 = (kcol0 < L) ? (s_acc[0][i] * cs) : -INFINITY;
             const float s1 = (kcol0 + 16 < L) ? (s_acc[1][i] * cs) : -INFINITY;
             float mx = fmaxf(s0, s1);
-            mx = fmaxf(mx, hix2_shfl_xor_f32<1>(mx));
-            mx = fmaxf(mx, hix2_shfl_xor_f32<2>(mx));
-            mx = fmaxf(mx, hix2_shfl_xor_f32<4>(mx));
-            mx = fmaxf(mx, hix2_shfl_xor_f32<8>(mx));
+            mx = fmaxf(mx, hix2_kir::shfl_xor_f32<1>(mx));
+            mx = fmaxf(mx, hix2_kir::shfl_xor_f32<2>(mx));
+            mx = fmaxf(mx, hix2_kir::shfl_xor_f32<4>(mx));
+            mx = fmaxf(mx, hix2_kir::shfl_xor_f32<8>(mx));
             const float m_new = fmaxf(m_run[i], mx);
             const float alpha = hw_exp2_f32(m_run[i] - m_new);
             const float p0 = hw_exp2_f32(s0 - m_new);
@@ -591,7 +584,7 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
                     &sK[(2 * tx + 16 * (j >> 1) + (j & 1)) * KP + 2 * kk]);
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
-                    s[i][j] = hix2_dot2_u32(qa[i][1], kb[1], hix2_dot2_u32(qa[i][0], kb[0], s[i][j]));
+                    s[i][j] = hix2_kir::kir_dot2_f16(qa[i][1], kb[1], hix2_kir::kir_dot2_f16(qa[i][0], kb[0], s[i][j]));
             }
         }
 
@@ -605,9 +598,9 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
                 s[i][j] = valid ? s[i][j] * cs : -INFINITY;
                 mx = fmaxf(mx, s[i][j]);
             }
-            mx = fmaxf(mx, hix2_shfl_xor_f32<1>(mx));
-            mx = fmaxf(mx, hix2_shfl_xor_f32<2>(mx));
-            mx = fmaxf(mx, hix2_shfl_xor_f32<4>(mx));
+            mx = fmaxf(mx, hix2_kir::shfl_xor_f32<1>(mx));
+            mx = fmaxf(mx, hix2_kir::shfl_xor_f32<2>(mx));
+            mx = fmaxf(mx, hix2_kir::shfl_xor_f32<4>(mx));
             const float m_new = fmaxf(m[i], mx);
             const float alpha = hw_exp2_f32(m[i] - m_new);
             float rs = 0.0f;
@@ -640,8 +633,8 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const unsigned pk = tt ? pa[i][1] : pa[i][0];
-                        o[i][2 * u] = hix2_dot2_u32(pk, vv[0], o[i][2 * u]);
-                        o[i][2 * u + 1] = hix2_dot2_u32(pk, vv[1], o[i][2 * u + 1]);
+                        o[i][2 * u] = hix2_kir::kir_dot2_f16(pk, vv[0], o[i][2 * u]);
+                        o[i][2 * u + 1] = hix2_kir::kir_dot2_f16(pk, vv[1], o[i][2 * u + 1]);
                     }
                     __builtin_amdgcn_sched_barrier(0);
                 }

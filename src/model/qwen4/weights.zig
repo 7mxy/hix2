@@ -4023,6 +4023,8 @@ pub const Qwen4Weights = struct {
                 (self.stream.?.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.e0.w13.hi2v7blob", .{l})) != null);
             var v7_w13_opt: ?[]hi2_v7_loader.Hi2V7Mat = null;
             var v7_w2_opt: ?[]hi2_v7_loader.Hi2V7Mat = null;
+            var v7_w13_tbl: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
+            var v7_w2_tbl: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 };
             errdefer {
                 if (v7_w13_opt) |sl| allocator.free(sl);
                 if (v7_w2_opt) |sl| allocator.free(sl);
@@ -4116,6 +4118,17 @@ pub const Qwen4Weights = struct {
                     )) orelse return error.MissingPackEntry;
                 }
                 v7_w13_opt = list;
+                const tbl = try allocator.alloc(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry, n_e);
+                defer allocator.free(tbl);
+                for (list, 0..) |m, e| {
+                    tbl[e] = .{
+                        .desc_va = m.desc_va,
+                        .inv_col_scale_va = m.inv_col_scale_va,
+                        .post_unrot_scale_va = m.post_unrot_scale_va,
+                        .pad0 = 0,
+                    };
+                }
+                v7_w13_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl), 256);
                 const m0 = list[0];
                 break :blk_v7_13 .{
                     .handle = .{
@@ -4192,6 +4205,17 @@ pub const Qwen4Weights = struct {
                     )) orelse return error.MissingPackEntry;
                 }
                 v7_w2_opt = list;
+                const tbl = try allocator.alloc(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry, n_e);
+                defer allocator.free(tbl);
+                for (list, 0..) |m, e| {
+                    tbl[e] = .{
+                        .desc_va = m.desc_va,
+                        .inv_col_scale_va = m.inv_col_scale_va,
+                        .post_unrot_scale_va = m.post_unrot_scale_va,
+                        .pad0 = 0,
+                    };
+                }
+                v7_w2_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl), 256);
                 const m0 = list[0];
                 break :blk_v7_2 .{
                     .handle = .{
@@ -4271,6 +4295,8 @@ pub const Qwen4Weights = struct {
                 .w2 = w2_res.handle,
                 .v7_w13 = v7_w13_opt,
                 .v7_w2 = v7_w2_opt,
+                .v7_w13_tbl = v7_w13_tbl,
+                .v7_w2_tbl = v7_w2_tbl,
                 .sh_gate = try self.sliceQuantBlob(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.{s}", .{ l, blob_ext }),
                     .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } },

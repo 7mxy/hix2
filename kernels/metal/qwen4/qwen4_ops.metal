@@ -11,6 +11,7 @@
 // - MoE routing & combine (`router_topk8`, `router_logits`, `router_select`, `moe_combine`)
 
 #include "hix2_metal_common.h"
+#include "hix2_metal_epilogue.h"
 #include "hix2_metal_moe_sort.h"
 #include "hix2_metal_reduce.h"
 #include "qwen4_qsa_idx_abi_metal.h"
@@ -369,7 +370,7 @@ struct Hix2Qwen4MoeCombineArgs {
 };
 
 static inline float q4_silu(float v) {
-    return v / (1.0f + exp(-v));
+    return hix2_metal::kir_metal_silu_exact_f32(v);
 }
 
 static inline void q4_neox_rope_128(

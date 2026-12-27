@@ -25,6 +25,12 @@ static inline uint32_t kir_metal_shfl_xor_u32(uint32_t v) {
     return metal::simd_shuffle_xor(v, Mask);
 }
 
+template <ushort Mask>
+static inline int32_t kir_metal_shfl_xor_i32(int32_t v) {
+    static_assert(Mask >= 1 && Mask < kReduceSimdWidth && ((Mask & (Mask - 1)) == 0), "Mask must be pow2 < 32");
+    return metal::simd_shuffle_xor(v, Mask);
+}
+
 static inline float kir_metal_wave_sum_f32(float v) {
     return metal::simd_sum(v);
 }

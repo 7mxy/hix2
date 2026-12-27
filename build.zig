@@ -2810,12 +2810,14 @@ fn buildMetalModule(
         "abi/deepseek41/hix2_deepseek41_abi.h",
         "kernels/metal/common/hix2_metal_common.h",
         "kernels/metal/common/hix2_metal_epilogue.h",
+        "kernels/metal/common/hix2_metal_fwht.h",
         "kernels/metal/common/hix2_metal_moe_sort.h",
         "kernels/metal/common/hix2_metal_nax.h",
         "kernels/metal/common/hix2_metal_reduce.h",
         "kernels/metal/common/hix2_metal_tiles.h",
         "kernels/metal/common/hix2_metal_u24_k0.h",
         "kernels/metal/quant/hix2_metal_hi2_v6.h",
+        "kernels/metal/qwen4/qwen4_hi2v7_moe_abi_metal.h",
     };
     for (dep_headers) |hdr| {
         air_cmd.addFileInput(b.path(hdr));

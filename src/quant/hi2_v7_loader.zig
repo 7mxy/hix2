@@ -93,6 +93,9 @@ pub const Hi2V7Kernels = struct {
     strip_outliers: ?hal.KernelDesc = null,
     w4a4_pack_act: ?hal.KernelDesc = null,
     w4a4_gemm_64x128: ?hal.KernelDesc = null,
+    moe_fwht_i8: ?hal.KernelDesc = null,
+    moe_gemv_pair: ?hal.KernelDesc = null,
+    moe_gemv_pair_unrot128: ?hal.KernelDesc = null,
     dev_idx: u32 = 0,
     is_metal: bool,
 
@@ -123,6 +126,9 @@ pub const Hi2V7Kernels = struct {
         const w4_mod = if (!is_metal) device.loadHsacoFile(allocator, io, 0, hsaco_dir, "w4a4_prefill.hsaco") catch null else null;
         const w4a4_pack_act = if (w4_mod) |m| device.getKernel(m, "hix2_w4a4_pack_act_i8_to_i4") catch null else null;
         const w4a4_gemm_64x128 = if (w4_mod) |m| device.getKernel(m, "hix2_w4a4_gemm_64x128") catch null else null;
+        const moe_fwht_i8 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_fwht_i8") catch null else null;
+        const moe_gemv_pair = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair") catch null else null;
+        const moe_gemv_pair_unrot128 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128") catch null else null;
         return .{
             .decode_to_i8 = try device.getKernel(v7_mod, "hix2_v7_decode_to_i8"),
             .gemv_w4nl_perm = try device.getKernel(v7_mod, "hix2_v7_gemv_w4nl_perm"),
@@ -146,6 +152,9 @@ pub const Hi2V7Kernels = struct {
             .strip_outliers = strip_outliers,
             .w4a4_pack_act = w4a4_pack_act,
             .w4a4_gemm_64x128 = w4a4_gemm_64x128,
+            .moe_fwht_i8 = moe_fwht_i8,
+            .moe_gemv_pair = moe_gemv_pair,
+            .moe_gemv_pair_unrot128 = moe_gemv_pair_unrot128,
             .is_metal = is_metal,
         };
     }

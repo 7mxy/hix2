@@ -24,6 +24,10 @@ static inline float kir_metal_silu_f32(float x) {
     return x * kir_metal_sigmoid_f32(x);
 }
 
+static inline float kir_metal_silu_exact_f32(float x) {
+    return x / (1.0f + metal::exp(-x));
+}
+
 static inline float kir_metal_softplus_f32(float x) {
     if (x > 20.0f) return x;
     const float u = metal::exp(x);
@@ -75,6 +79,10 @@ struct KirMetalResidualAdd {
 
 struct KirMetalSilu {
     inline float apply(float v, int, int) const { return kir_metal_silu_f32(v); }
+};
+
+struct KirMetalSiluExact {
+    inline float apply(float v, int, int) const { return kir_metal_silu_exact_f32(v); }
 };
 
 struct KirMetalGeluErf {

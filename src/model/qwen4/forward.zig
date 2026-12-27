@@ -2568,6 +2568,142 @@ fn resolveHi2V7ExpertMats(
     };
 }
 
+fn validGroupedHi2V7RotIn(mat: hi2_v7_loader.Hi2V7Mat) bool {
+    return (mat.rot_in == 128 or mat.rot_in == 256 or mat.rot_in == 512) and
+        mat.cols > 0 and (mat.cols % mat.rot_in) == 0;
+}
+
+pub fn canUseGroupedHi2V7Moe(
+    rk: Qwen4RankView,
+    lw: *const types.LayerWeights,
+    pairs: u32,
+    H: u32,
+    inter: u32,
+) bool {
+    if (!rk.k.is_metal) return false;
+    const kv7 = rk.k.hi2_v7 orelse return false;
+    if (kv7.moe_fwht_i8 == null or kv7.moe_gemv_pair == null or kv7.moe_gemv_pair_unrot128 == null) return false;
+    const e13_list = lw.moe.v7_w13 orelse return false;
+    const e2_list = lw.moe.v7_w2 orelse return false;
+    if (lw.moe.v7_w13_tbl.va == 0 or lw.moe.v7_w2_tbl.va == 0) return false;
+    if (e13_list.len == 0 or e13_list.len != e2_list.len) return false;
+    if (pairs == 0 or pairs > 65535) return false;
+    if (H == 0 or (H % 128) != 0 or inter == 0 or (inter % 128) != 0) return false;
+
+    const p_usize: usize = @intCast(pairs);
+    if (p_usize * @as(usize, @max(H, inter)) > rk.scratch.x_i8.size) return false;
+    if (p_usize * @sizeOf(f32) > rk.scratch.x_sc.size) return false;
+    if (p_usize * @as(usize, 2 * inter) * @sizeOf(u16) > rk.scratch.gu.size) return false;
+    if (p_usize * @as(usize, H) * @sizeOf(u16) > rk.scratch.r_out.size) return false;
+
+    for (e13_list) |m13| {
+        if (!hi2_v7_loader.isGpuDirectCodec(m13.uniform_cid)) return false;
+        if ((m13.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0) return false;
+        if (m13.rot_out != 1) return false;
+        if (!validGroupedHi2V7RotIn(m13)) return false;
+    }
+    for (e2_list) |m2| {
+        if (!hi2_v7_loader.isGpuDirectCodec(m2.uniform_cid)) return false;
+        if ((m2.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0) return false;
+        if (m2.k_out != 0) return false;
+        if (m2.rot_out != 1 and m2.rot_out != 128) return false;
+        if (m2.rot_out == 128 and (m2.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m2.post_unrot_scale_va == 0) {
+            return false;
+        }
+        if (!validGroupedHi2V7RotIn(m2)) return false;
+    }
+    return true;
+}
+
+fn submitRoutedMoeHi2V7Grouped(
+    self: anytype,
+    rk: Qwen4RankView,
+    lw: *const types.LayerWeights,
+    blk_in_va: u64,
+    rids_va: u64,
+    r_out_va: u64,
+    pairs: u32,
+    top_k: u32,
+    H: u32,
+    inter: u32,
+) !void {
+    const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+    const k_fwht = kv7.moe_fwht_i8 orelse return error.MissingHi2V7Kernels;
+    const k_gemv = kv7.moe_gemv_pair orelse return error.MissingHi2V7Kernels;
+    const k_gemv_ur = kv7.moe_gemv_pair_unrot128 orelse return error.MissingHi2V7Kernels;
+    const n_exp: u32 = @intCast(lw.moe.v7_w13.?.len);
+
+    // 1. Batched w13 FWHT + int8 quantization across all active pairs (zero host sync).
+    const fw13_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+        .x_va = blk_in_va,
+        .expert_tbl_va = lw.moe.v7_w13_tbl.va,
+        .router_ids_va = rids_va,
+        .out_i8_va = rk.scratch.x_i8.va,
+        .out_sc_va = rk.scratch.x_sc.va,
+        .pairs = pairs,
+        .x_src_div = top_k,
+        .x_stride = H,
+        .k_cols = H,
+        .expert_mod = n_exp,
+        .swiglu_mode = 0,
+    };
+    try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13_args), null, q_pipe);
+
+    // 2. Batched w13 GEMV across all active pairs and 16-row output tiles.
+    const w13_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeGemvArgs{
+        .x_i8_va = rk.scratch.x_i8.va,
+        .x_sc_va = rk.scratch.x_sc.va,
+        .x_raw_va = blk_in_va,
+        .expert_tbl_va = lw.moe.v7_w13_tbl.va,
+        .router_ids_va = rids_va,
+        .out_va = rk.scratch.gu.va,
+        .pairs = pairs,
+        .x_src_div = top_k,
+        .out_stride = 2 * inter,
+        .x_stride = H,
+        .x_raw_stride = H,
+        .expert_mod = n_exp,
+        .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
+        .pad0 = 0,
+    };
+    try self.device.submitKernelEx(rk.q, k_gemv, .{ (2 * inter) / 64, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
+
+    // 3. Batched w2 fused SwiGLU + FWHT + int8 quantization (no separate mtp_swiglu launch).
+    const fw2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+        .x_va = rk.scratch.gu.va,
+        .expert_tbl_va = lw.moe.v7_w2_tbl.va,
+        .router_ids_va = rids_va,
+        .out_i8_va = rk.scratch.x_i8.va,
+        .out_sc_va = rk.scratch.x_sc.va,
+        .pairs = pairs,
+        .x_src_div = 1,
+        .x_stride = 2 * inter,
+        .k_cols = inter,
+        .expert_mod = n_exp,
+        .swiglu_mode = 1,
+    };
+    try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2_args), null, q_pipe);
+
+    // 4. Batched w2 GEMV + fused in-register FWHT-128 unrotation + OUTER_SVH post_unrot_scale.
+    const w2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeGemvArgs{
+        .x_i8_va = rk.scratch.x_i8.va,
+        .x_sc_va = rk.scratch.x_sc.va,
+        .x_raw_va = 0,
+        .expert_tbl_va = lw.moe.v7_w2_tbl.va,
+        .router_ids_va = rids_va,
+        .out_va = r_out_va,
+        .pairs = pairs,
+        .x_src_div = 1,
+        .out_stride = H,
+        .x_stride = inter,
+        .x_raw_stride = 0,
+        .expert_mod = n_exp,
+        .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
+        .pad0 = 0,
+    };
+    try self.device.submitKernelEx(rk.q, k_gemv_ur, .{ H / 128, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
+}
+
 fn submitRoutedMoeHi2V7(
     self: anytype,
     rk: Qwen4RankView,
@@ -2720,7 +2856,11 @@ pub fn submitRoutedMoeWave(
                 try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_pipe);
             }
         }
-        try submitRoutedMoeHi2V7(self, rk, lw, blk_in_va, rids_va, r_out_va, pairs, top_k, H, inter);
+        if (canUseGroupedHi2V7Moe(rk, lw, pairs, H, inter)) {
+            try submitRoutedMoeHi2V7Grouped(self, rk, lw, blk_in_va, rids_va, r_out_va, pairs, top_k, H, inter);
+        } else {
+            try submitRoutedMoeHi2V7(self, rk, lw, blk_in_va, rids_va, r_out_va, pairs, top_k, H, inter);
+        }
         return;
     }
     const gr13: u32 = (2 * inter + 63) / 64;
@@ -11654,4 +11794,143 @@ test "Metal Qwen4 forward fail-closed guards reject unsupported TP, async, verif
     // Plain TP=1 FP16 text decode/prefill passes all Metal guards.
     sl.vis_dst_pos = &.{};
     try checkMetalBatchGuards(&s, &items, false, false);
+}
+
+test "canUseGroupedHi2V7Moe gates shapes, descriptors, tables, and fallback cleanly" {
+    const k_stub = hal.KernelDesc{
+        .module_idx = 0,
+        .symbol_ptr = 1,
+        .kernarg_size = 64,
+        .group_segment_size = 0,
+        .private_segment_size = 0,
+        .hidden_offset = null,
+    };
+    var kv7 = std.mem.zeroes(hi2_v7_loader.Hi2V7Kernels);
+    kv7.is_metal = true;
+    kv7.moe_fwht_i8 = k_stub;
+    kv7.moe_gemv_pair = k_stub;
+    kv7.moe_gemv_pair_unrot128 = k_stub;
+
+    var qk = std.mem.zeroes(types.Qwen4Kernels);
+    qk.is_metal = true;
+    qk.hi2_v7 = kv7;
+
+    var sc = std.mem.zeroes(types.Qwen4Scratch);
+    sc.x_i8 = .{ .va = 0x1000, .offset = 0, .size = 64 * 2048 };
+    sc.x_sc = .{ .va = 0x2000, .offset = 0, .size = 64 * 4 };
+    sc.gu = .{ .va = 0x3000, .offset = 0, .size = 64 * 2 * 512 * 2 };
+    sc.r_out = .{ .va = 0x4000, .offset = 0, .size = 64 * 2048 * 2 };
+
+    var m13 = [_]hi2_v7_loader.Hi2V7Mat{.{
+        .desc_va = 0x100,
+        .codes_va = 0x200,
+        .row_scale_va = 0x300,
+        .rows = 1024,
+        .cols = 2048,
+        .n_words = 28,
+        .flags = 0,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = 4,
+        .uniform_cid = 38,
+        .col_seed = 0x12345678,
+        .row_seed = 0x9E3779B9,
+    }};
+    var m2 = [_]hi2_v7_loader.Hi2V7Mat{.{
+        .desc_va = 0x400,
+        .codes_va = 0x500,
+        .row_scale_va = 0x600,
+        .post_unrot_scale_va = 0x700,
+        .rows = 2048,
+        .cols = 512,
+        .n_words = 34,
+        .flags = abi.HIX2_HI2V7_FLAG_OUTER_SVH,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 128,
+        .k_out = 0,
+        .uniform_cid = 10,
+        .col_seed = 0x12345678,
+        .row_seed = 0x9E3779B9,
+    }};
+
+    var lw: types.LayerWeights = undefined;
+    lw.moe = std.mem.zeroes(types.LayerMoeWeights);
+    lw.moe.v7_w13 = &m13;
+    lw.moe.v7_w2 = &m2;
+    lw.moe.v7_w13_tbl = .{ .va = 0x8000, .offset = 0, .size = 32 };
+    lw.moe.v7_w2_tbl = .{ .va = 0x9000, .offset = 0, .size = 32 };
+
+    const base_rk = Qwen4RankView{
+        .rank = 0,
+        .dev_idx = 0,
+        .q = undefined,
+        .sig = undefined,
+        .drain_sig = undefined,
+        .k = &qk,
+        .w = undefined,
+        .state_arena = undefined,
+        .scratch_arena = undefined,
+        .kv_pager = undefined,
+        .qsa_kvstream = undefined,
+        .radix = undefined,
+        .kv_offload = undefined,
+        .vram_snap = undefined,
+        .tp_logits_stage = null,
+        .scratch = &sc,
+        .slots = undefined,
+        .zero_descs_buf = undefined,
+    };
+
+    try std.testing.expect(canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+
+    // Non-Metal falls back cleanly.
+    qk.is_metal = false;
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+    qk.is_metal = true;
+
+    // Missing optional grouped kernel falls back cleanly.
+    qk.hi2_v7.?.moe_gemv_pair_unrot128 = null;
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+    qk.hi2_v7.?.moe_gemv_pair_unrot128 = k_stub;
+
+    // Missing expert table (e.g., paged mode) falls back cleanly.
+    lw.moe.v7_w13_tbl.va = 0;
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+    lw.moe.v7_w13_tbl.va = 0x8000;
+
+    // Unsupported shapes fall back cleanly.
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 0, 2048, 512));
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 65536, 2048, 512));
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2000, 512));
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 500));
+
+    // Undersized scratch falls back cleanly.
+    sc.x_i8.size = 1024;
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+    sc.x_i8.size = 64 * 2048;
+
+    // w2 outlier strip or missing OUTER_SVH post_unrot_scale_va falls back cleanly.
+    m2[0].k_out = 4;
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+    m2[0].k_out = 0;
+    m2[0].post_unrot_scale_va = 0;
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+    m2[0].post_unrot_scale_va = 0x700;
+
+    // w13 rot_out != 1 or unsupported rot_in falls back cleanly.
+    m13[0].rot_out = 128;
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+    m13[0].rot_out = 1;
+    m13[0].rot_in = 64;
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+    m13[0].rot_in = 128;
+
+    // HAS_CB3 falls back cleanly.
+    m13[0].flags = abi.HIX2_HI2V7_FLAG_HAS_CB3;
+    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+    m13[0].flags = 0;
+
+    try std.testing.expect(canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
 }

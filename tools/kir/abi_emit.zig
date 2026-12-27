@@ -527,7 +527,7 @@ pub fn runCli(
                 return 2;
             };
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir emit-abi [--package pilot|hy41|qwen4] [--check] [--out-dir <dir>] [--target c|metal|zig|all]\n");
+            try out.writeAll("Usage: kir emit-abi [--package pilot|hy41|qwen4|qwen4_hi2v7_moe] [--check] [--out-dir <dir>] [--target c|metal|zig|all]\n");
             return 0;
         } else {
             try err_w.print("Unknown emit-abi flag: {s}\n", .{arg});
@@ -541,8 +541,10 @@ pub fn runCli(
         spec.HY41_PACKAGE
     else if (std.mem.eql(u8, pkg_name, "qwen4"))
         spec.QWEN4_QSA_IDX_PACKAGE
+    else if (std.mem.eql(u8, pkg_name, "qwen4_hi2v7_moe"))
+        spec.QWEN4_HI2V7_MOE_PACKAGE
     else {
-        try err_w.print("Unknown --package value: {s} (expected pilot|hy41|qwen4)\n", .{pkg_name});
+        try err_w.print("Unknown --package value: {s} (expected pilot|hy41|qwen4|qwen4_hi2v7_moe)\n", .{pkg_name});
         return 2;
     };
 

@@ -1005,8 +1005,84 @@ pub const QWEN4_QSA_IDX_PACKAGE = AbiPackageSpec{
     .bundles = &QWEN4_QSA_IDX_BUNDLES,
 };
 
+pub const QWEN4_HI2V7_MOE_STRUCTS = [_]StructSpec{
+    .{
+        .name = "Hix2Hi2V7MoeExpertEntry",
+        .expected_size = 32,
+        .source_header = "abi/common/hix2_hi2_v7_abi.h",
+        .doc = "Per-expert GPU table entry for batched/grouped HI2 v7 MoE dispatch.",
+        .fields = &.{
+            .{ .name = "desc_va", .ty = .u64 },
+            .{ .name = "inv_col_scale_va", .ty = .u64 },
+            .{ .name = "post_unrot_scale_va", .ty = .u64 },
+            .{ .name = "pad0", .ty = .u64 },
+        },
+    },
+    .{
+        .name = "Hix2Qwen4Hi2V7MoeFwhtArgs",
+        .expected_size = 64,
+        .source_header = "abi/qwen4/hix2_qwen4_abi.h",
+        .doc = "Batched HI2 v7 MoE FWHT+int8 quant args (with optional fused SwiGLU).",
+        .fields = &.{
+            .{ .name = "x_va", .ty = .u64 },
+            .{ .name = "expert_tbl_va", .ty = .u64 },
+            .{ .name = "router_ids_va", .ty = .u64 },
+            .{ .name = "out_i8_va", .ty = .u64 },
+            .{ .name = "out_sc_va", .ty = .u64 },
+            .{ .name = "pairs", .ty = .u32 },
+            .{ .name = "x_src_div", .ty = .u32 },
+            .{ .name = "x_stride", .ty = .u32 },
+            .{ .name = "k_cols", .ty = .u32 },
+            .{ .name = "expert_mod", .ty = .u32 },
+            .{ .name = "swiglu_mode", .ty = .u32 },
+        },
+    },
+    .{
+        .name = "Hix2Qwen4Hi2V7MoeGemvArgs",
+        .expected_size = 80,
+        .source_header = "abi/qwen4/hix2_qwen4_abi.h",
+        .doc = "Batched/grouped HI2 v7 MoE GEMV args (optional fused FWHT-128 unrotation).",
+        .fields = &.{
+            .{ .name = "x_i8_va", .ty = .u64 },
+            .{ .name = "x_sc_va", .ty = .u64 },
+            .{ .name = "x_raw_va", .ty = .u64 },
+            .{ .name = "expert_tbl_va", .ty = .u64 },
+            .{ .name = "router_ids_va", .ty = .u64 },
+            .{ .name = "out_va", .ty = .u64 },
+            .{ .name = "pairs", .ty = .u32 },
+            .{ .name = "x_src_div", .ty = .u32 },
+            .{ .name = "out_stride", .ty = .u32 },
+            .{ .name = "x_stride", .ty = .u32 },
+            .{ .name = "x_raw_stride", .ty = .u32 },
+            .{ .name = "expert_mod", .ty = .u32 },
+            .{ .name = "flags", .ty = .u32 },
+            .{ .name = "pad0", .ty = .u32 },
+        },
+    },
+};
+
+pub const QWEN4_HI2V7_MOE_BUNDLES = [_]BundleSpec{
+    .{
+        .module = "hi2_v7",
+        .structs = &.{ "Hix2Hi2V7MoeExpertEntry", "Hix2Qwen4Hi2V7MoeFwhtArgs", "Hix2Qwen4Hi2V7MoeGemvArgs" },
+        .kernels = &.{
+            .{ .field_name = "moe_fwht_i8", .symbol = "hix2_qwen4_hi2v7_moe_fwht_i8", .required = false },
+            .{ .field_name = "moe_gemv_pair", .symbol = "hix2_qwen4_hi2v7_moe_gemv_pair", .required = false },
+            .{ .field_name = "moe_gemv_pair_unrot128", .symbol = "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128", .required = false },
+        },
+    },
+};
+
+pub const QWEN4_HI2V7_MOE_PACKAGE = AbiPackageSpec{
+    .name = "qwen4_hi2v7_moe_abi",
+    .include_guard = "HIX2_QWEN4_HI2V7_MOE_ABI_H",
+    .structs = &QWEN4_HI2V7_MOE_STRUCTS,
+    .bundles = &QWEN4_HI2V7_MOE_BUNDLES,
+};
+
 comptime {
     comptimeValidatePackage(PILOT_PACKAGE);
     comptimeValidatePackage(HY41_PACKAGE);
     comptimeValidatePackage(QWEN4_QSA_IDX_PACKAGE);
+    comptimeValidatePackage(QWEN4_HI2V7_MOE_PACKAGE);
 }

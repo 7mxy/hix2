@@ -3,6 +3,7 @@ const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
 const kb = @import("../../hal/kernel_bundle.zig");
 pub const qsa_idx_abi = @import("qwen4_qsa_idx_abi.zig");
+pub const hi2v7_moe_abi = @import("qwen4_hi2v7_moe_abi.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
@@ -1566,6 +1567,9 @@ pub const LayerMoeWeights = struct {
     /// Null for v5/v6/ggml/fitq checkpoints.
     v7_w13: ?[]hi2_v7_loader.Hi2V7Mat = null,
     v7_w2: ?[]hi2_v7_loader.Hi2V7Mat = null,
+    /// GPU-resident `Hix2Hi2V7MoeExpertEntry[n_experts]` tables for batched/grouped Metal HI2 v7 MoE.
+    v7_w13_tbl: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    v7_w2_tbl: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     sh_gate: V5WeightHandle,
     sh_up: V5WeightHandle,
     sh_down: V5WeightHandle,
@@ -2332,6 +2336,14 @@ pub fn computeWeightVramBytesTpExStage(
                     @sizeOf(abi.Hix2Hi2V5Desc);
                 const desc_bytes = (if (isV7ExpertBlobEntry(ent.name)) @as(usize, 1) else @as(usize, n_routed_experts)) * desc_sz;
                 vram_bytes += std.mem.alignForward(usize, @max(desc_bytes, 64), 128) + 256;
+                if (!offload_moe and isV7ExpertBlobEntry(ent.name)) {
+                    vram_bytes += @sizeOf(hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry);
+                    if (std.mem.endsWith(u8, ent.name, ".e0.w13.hi2v7blob") or
+                        std.mem.endsWith(u8, ent.name, ".e0.w2.hi2v7blob"))
+                    {
+                        vram_bytes += 256;
+                    }
+                }
             }
         }
     }
@@ -3318,6 +3330,10 @@ test "Qwen4 Metal 4 kernel loader initializes qwen4_ops, common_ops, dense_gemm,
     try std.testing.expect(k.hi2_v7 != null);
     try std.testing.expect(k.hi2_v7.?.is_metal);
     try std.testing.expect(k.hi2_v7.?.unrot_out_128 != null);
+    try std.testing.expect(k.hi2_v7.?.moe_fwht_i8 != null);
+    try std.testing.expect(k.hi2_v7.?.moe_gemv_pair != null);
+    try std.testing.expect(k.hi2_v7.?.moe_gemv_pair_unrot128 != null);
+    try std.testing.expectEqual(@as(usize, 3), hi2v7_moe_abi.Hi2V7Bundle.kernels.len);
     try std.testing.expect(k.hc_norm.symbol_ptr != 0);
     try std.testing.expect(k.ple_gate.symbol_ptr != 0);
     try std.testing.expect(k.gdn_step.symbol_ptr != 0);

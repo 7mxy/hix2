@@ -24,6 +24,8 @@ const hi2_v7 = @import("../../quant/hi2_v7.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const model_config = @import("../../loader/model_config.zig");
 const model_pack = @import("../pack.zig");
+const qwen4_pack = @import("pack.zig");
+const types = @import("types.zig");
 
 pub const QAD_QWEN4_SCHEMA: []const u8 = "qad_qwen4_run_v1";
 
@@ -443,6 +445,162 @@ fn loadConfigForQadRun(allocator: std.mem.Allocator, model_dir: []const u8) !str
     }
 }
 
+const CompanionShards = struct {
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    shard_names: std.ArrayList([]u8) = .empty,
+    shard_files: std.ArrayList(st.SafetensorsFile) = .empty,
+    key_to_shard: std.StringHashMap(usize),
+
+    fn isCompanionKey(key: []const u8) bool {
+        return std.mem.startsWith(u8, key, "model.visual.") or
+            std.mem.startsWith(u8, key, "visual.") or
+            std.mem.startsWith(u8, key, "mtp.");
+    }
+
+    fn open(allocator: std.mem.Allocator, dir_path: []const u8) !CompanionShards {
+        var self = CompanionShards{
+            .allocator = allocator,
+            .dir_path = dir_path,
+            .key_to_shard = std.StringHashMap(usize).init(allocator),
+        };
+        errdefer self.deinit();
+
+        var name_to_idx = std.StringHashMap(usize).init(allocator);
+        defer name_to_idx.deinit();
+
+        const fixed_names = [_][]const u8{ "vision.safetensors", "mtp.safetensors" };
+        for (fixed_names) |fname| {
+            _ = try self.addShardIfPresent(&name_to_idx, fname, true);
+        }
+
+        const idx_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{dir_path});
+        defer allocator.free(idx_path);
+        if (std.Io.Dir.cwd().statFile(std.Io.Threaded.global_single_threaded.io(), idx_path, .{})) |_| {
+            const idx_bytes = try readFileAllocPath(allocator, idx_path, 64 * 1024 * 1024);
+            defer allocator.free(idx_bytes);
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{});
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                if (parsed.value.object.get("weight_map")) |wm_val| {
+                    if (wm_val == .object) {
+                        var it = wm_val.object.iterator();
+                        while (it.next()) |entry| {
+                            if (!isCompanionKey(entry.key_ptr.*)) continue;
+                            if (entry.value_ptr.* != .string) return error.InvalidSafetensorsIndex;
+                            const srel = entry.value_ptr.string;
+                            if (name_to_idx.contains(srel)) continue;
+                            _ = try self.addShardIfPresent(&name_to_idx, srel, false);
+                        }
+                    }
+                }
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
+        return self;
+    }
+
+    fn addShardIfPresent(
+        self: *CompanionShards,
+        name_to_idx: *std.StringHashMap(usize),
+        rel_name: []const u8,
+        optional: bool,
+    ) !bool {
+        if (name_to_idx.contains(rel_name)) return true;
+        const full_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.dir_path, rel_name });
+        defer self.allocator.free(full_path);
+        _ = std.Io.Dir.cwd().statFile(std.Io.Threaded.global_single_threaded.io(), full_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => if (optional) return false else return err,
+            else => return err,
+        };
+        const sf = try st.SafetensorsFile.open(self.allocator, full_path);
+        var sf_owned = sf;
+        var sf_moved = false;
+        errdefer if (!sf_moved) sf_owned.deinit();
+
+        const name_dup = try self.allocator.dupe(u8, rel_name);
+        var name_moved = false;
+        errdefer if (!name_moved) self.allocator.free(name_dup);
+
+        const s_idx = self.shard_names.items.len;
+        try self.shard_names.append(self.allocator, name_dup);
+        name_moved = true;
+        try self.shard_files.append(self.allocator, sf_owned);
+        sf_moved = true;
+        try name_to_idx.put(name_dup, s_idx);
+
+        for (self.shard_files.items[s_idx].tensors) |tm| {
+            if (!isCompanionKey(tm.name)) continue;
+            if (self.key_to_shard.contains(tm.name)) continue;
+            const k_dup = try self.allocator.dupe(u8, tm.name);
+            errdefer self.allocator.free(k_dup);
+            try self.key_to_shard.put(k_dup, s_idx);
+        }
+        return true;
+    }
+
+    fn deinit(self: *CompanionShards) void {
+        var it = self.key_to_shard.keyIterator();
+        while (it.next()) |kp| self.allocator.free(kp.*);
+        self.key_to_shard.deinit();
+        for (self.shard_files.items) |*sf| sf.deinit();
+        self.shard_files.deinit(self.allocator);
+        for (self.shard_names.items) |sn| self.allocator.free(sn);
+        self.shard_names.deinit(self.allocator);
+    }
+
+    fn lookup(self: *const CompanionShards, name: []const u8) ?struct { sf: *const st.SafetensorsFile, tm: *const st.TensorMeta } {
+        if (self.key_to_shard.get(name)) |s_idx| {
+            const sf = &self.shard_files.items[s_idx];
+            if (sf.getTensor(name)) |tm| return .{ .sf = sf, .tm = tm };
+        }
+        if (std.mem.startsWith(u8, name, "model.visual.")) {
+            const alt = name["model.".len..];
+            if (self.key_to_shard.get(alt)) |s_idx| {
+                const sf = &self.shard_files.items[s_idx];
+                if (sf.getTensor(alt)) |tm| return .{ .sf = sf, .tm = tm };
+            }
+        }
+        return null;
+    }
+
+    fn hasTensor(self: *const CompanionShards, name: []const u8) bool {
+        return self.lookup(name) != null;
+    }
+
+    fn hashInto(self: *const CompanionShards, h: *std.crypto.hash.sha2.Sha256) !void {
+        for (self.shard_names.items) |sname| {
+            h.update(sname);
+            h.update("\x00");
+            const sp = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ self.dir_path, sname }, 0);
+            defer self.allocator.free(sp);
+            const fd = try util.common.openFd(sp.ptr, .read, 0);
+            defer util.common.closeFd(fd);
+            _ = try qwen4_pack.hashFileSample(h, fd);
+        }
+    }
+};
+
+fn writeCompanionTensorConv(
+    allocator: std.mem.Allocator,
+    writer: *hix2pack.PackStreamWriter,
+    companions: *const CompanionShards,
+    src_k: []const u8,
+    dst_k: []const u8,
+    dt: st.DType,
+    expected_shape: []const usize,
+) !void {
+    if (dt != .f16) return error.UnsupportedDType;
+    const hit = companions.lookup(src_k) orelse return error.MissingPackEntry;
+    if (!qwen4_pack.shapeMatches(hit.tm.shapeSlice(), expected_shape)) return error.ShapeMismatch;
+    const b = try convertTensorToF16Bytes(allocator, hit.sf, hit.tm);
+    defer allocator.free(b);
+    try writer.writeNextEntry(dst_k, b);
+}
+
 /// Atomically repacks a `qad_qwen4_run_v1` output directory into a canonical `.hix2pack`
 /// with single-slice 64B-aligned `HI2BLOB7` entries (`L{l}.moe.e{e}.{w13,w2}.hi2v7blob`
 /// and `plain8` `HI2BLOB7` dense projections).
@@ -490,6 +648,8 @@ pub fn packQadQwen4RunAtomic(
     defer ple_sf.deinit();
     var head_sf = try st.SafetensorsFile.open(allocator, head_path);
     defer head_sf.deinit();
+    var companions = try CompanionShards.open(allocator, model_dir);
+    defer companions.deinit();
 
     var specs = std.ArrayList(model_pack.PlanSpec).empty;
     defer model_pack.deinitPlanSpecs(allocator, &specs);
@@ -585,8 +745,25 @@ pub fn packQadQwen4RunAtomic(
         }
     }
 
+    const has_vision = companions.hasTensor("model.visual.patch_embed.proj.weight");
+    if (has_vision) {
+        try qwen4_pack.planVisionEntries(allocator, &specs, &mc);
+    }
+    const has_mtp = companions.hasTensor("mtp.fc_embedding.weight");
+    if (has_mtp) {
+        try qwen4_pack.planMtpEntries(allocator, &specs, &mc);
+    }
+
     var src_id: [32]u8 = @splat(0);
-    std.crypto.hash.sha2.Sha256.hash(cfgs.cfg_json, &src_id, .{});
+    {
+        var sh = std.crypto.hash.sha2.Sha256.init(.{});
+        sh.update(cfgs.cfg_json);
+        sh.update("\x00");
+        if (cfgs.gen_json) |gb| sh.update(gb);
+        sh.update("\x00");
+        try companions.hashInto(&sh);
+        sh.final(&src_id);
+    }
     try addPlan(allocator, &specs, "meta.config_json", .u8, &.{cfgs.cfg_json.len});
     try addPlan(allocator, &specs, "meta.source_id", .u8, &.{src_id.len});
     if (cfgs.gen_json) |gb| try addPlan(allocator, &specs, "meta.generation_config_json", .u8, &.{gb.len});
@@ -725,6 +902,13 @@ pub fn packQadQwen4RunAtomic(
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w2.hi2v7blob", .{ l, e }), b2);
             try writeExpertSidecars(&sw, &lsf, p2, H, inter);
         }
+    }
+
+    if (has_vision) {
+        try qwen4_pack.writeVisionEntries(allocator, &sw, &companions, &mc, writeCompanionTensorConv);
+    }
+    if (has_mtp) {
+        try qwen4_pack.writeMtpEntries(allocator, &sw, &companions, &mc, writeCompanionTensorConv);
     }
 
     try sw.writeNextEntry("meta.config_json", cfgs.cfg_json);
@@ -966,4 +1150,410 @@ test "hi2_v7_pack preserves optional hi2v7_scale_mult and hi2v7_inv_col_scale si
     defer bad_sf.deinit();
     try std.testing.expectError(error.InvalidHi2V7DType, planExpertSidecars(a, &specs, &bad_sf, "L0.moe.e0.w13", rows, cols));
     try std.testing.expectError(error.ShapeMismatch, planExpertSidecars(a, &specs, &sf, "L0.moe.e0.w13", rows + 16, cols));
+}
+
+fn appendBf16Tensor(
+    allocator: std.mem.Allocator,
+    hdr: *std.ArrayList(u8),
+    payload: *std.ArrayList(u8),
+    first: *bool,
+    name: []const u8,
+    shape: []const usize,
+    fill_seed: u32,
+) !void {
+    if (!first.*) try hdr.append(allocator, ',');
+    first.* = false;
+    var n_elem: usize = 1;
+    for (shape) |d| n_elem *= d;
+    const off0 = payload.items.len;
+    for (0..n_elem) |i| {
+        const val: f32 = @sin(@as(f32, @floatFromInt(i + fill_seed)) * 0.17) * 0.5;
+        const bits: u32 = @bitCast(val);
+        const bf: u16 = @truncate(bits >> 16);
+        var b: [2]u8 = undefined;
+        std.mem.writeInt(u16, &b, bf, .little);
+        try payload.appendSlice(allocator, &b);
+    }
+    const off1 = payload.items.len;
+    try hdr.print(allocator, "\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[", .{name});
+    for (shape, 0..) |d, idx| {
+        if (idx > 0) try hdr.append(allocator, ',');
+        try hdr.print(allocator, "{d}", .{d});
+    }
+    try hdr.print(allocator, "],\"data_offsets\":[{d},{d}]}}", .{ off0, off1 });
+}
+
+fn writeSafetensorsFile(
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    rel_name: []const u8,
+    hdr_body: []const u8,
+    payload: []const u8,
+) !void {
+    var full = std.ArrayList(u8).empty;
+    defer full.deinit(allocator);
+    var hlen_le: [8]u8 = undefined;
+    const hlen: u64 = hdr_body.len + 2;
+    std.mem.writeInt(u64, &hlen_le, hlen, .little);
+    try full.appendSlice(allocator, &hlen_le);
+    try full.append(allocator, '{');
+    try full.appendSlice(allocator, hdr_body);
+    try full.append(allocator, '}');
+    try full.appendSlice(allocator, payload);
+    try dir.writeFile(std.testing.io, .{ .sub_path = rel_name, .data = full.items });
+}
+
+fn writeSyntheticQadQwen4RunDir(
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    use_indexed_companions: bool,
+    vision_prefix: []const u8,
+    mtp_seed: u32,
+) !void {
+    const H: usize = 128;
+    const HC: usize = 2;
+    const HCH: usize = HC * H;
+    const R_hc: usize = 16;
+    const vocab: usize = 128;
+    const inter: usize = 128;
+    const sh_inter: usize = 128;
+    const h_k: usize = 1;
+    const d_k: usize = 128;
+    const h_v: usize = 1;
+    const d_v: usize = 128;
+    const c_gdn: usize = 2 * h_k * d_k + h_v * d_v;
+    const vdim: usize = h_v * d_v;
+    const vh: usize = 16;
+    const vmlp: usize = 32;
+    const vod: usize = H;
+    const vpe: usize = 4;
+    const vp: usize = 2;
+    const vpt: usize = 1;
+    const vmg: usize = 2;
+    const vm_in: usize = vh * vmg * vmg;
+
+    const cfg_json =
+        \\{
+        \\  "architectures": ["Qwen4ExpForConditionalGeneration"],
+        \\  "model_type": "qwen4_exp",
+        \\  "quantization_config": {
+        \\    "quant_method": "hi2",
+        \\    "format_version": "7.0",
+        \\    "recipe": "3.9bpw",
+        \\    "has_vision": true,
+        \\    "has_mtp": true
+        \\  },
+        \\  "text_config": {
+        \\    "vocab_size": 128,
+        \\    "hidden_size": 128,
+        \\    "num_hidden_layers": 1,
+        \\    "num_experts": 1,
+        \\    "num_experts_per_tok": 1,
+        \\    "moe_intermediate_size": 128,
+        \\    "shared_expert_intermediate_size": 128,
+        \\    "hc_count": 2,
+        \\    "hc_lowrank": 16,
+        \\    "num_attention_heads": 2,
+        \\    "num_key_value_heads": 1,
+        \\    "head_dim": 64,
+        \\    "full_attention_interval": 4,
+        \\    "indexer_budget": 256,
+        \\    "indexer_compress_ratio": 4,
+        \\    "indexer_head_dim": 32,
+        \\    "indexer_kv_heads": 1,
+        \\    "indexer_n_heads": 2,
+        \\    "linear_conv_kernel_dim": 4,
+        \\    "linear_key_head_dim": 128,
+        \\    "linear_num_key_heads": 1,
+        \\    "linear_num_value_heads": 1,
+        \\    "linear_value_head_dim": 128,
+        \\    "ple_layer_id": 99
+        \\  },
+        \\  "vision_config": {
+        \\    "hidden_size": 16,
+        \\    "intermediate_size": 32,
+        \\    "out_hidden_size": 128,
+        \\    "num_position_embeddings": 4,
+        \\    "patch_size": 2,
+        \\    "temporal_patch_size": 1,
+        \\    "spatial_merge_size": 2,
+        \\    "depth": 1
+        \\  }
+        \\}
+    ;
+    try dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = cfg_json });
+    try dir.writeFile(std.testing.io, .{ .sub_path = "qad.json", .data = "{\"schema\":\"qad_qwen4_run_v1\",\"layers\":1}\n" });
+
+    // ple_static.safetensors
+    {
+        var hdr = std.ArrayList(u8).empty;
+        defer hdr.deinit(allocator);
+        var pay = std.ArrayList(u8).empty;
+        defer pay.deinit(allocator);
+        const emb = try allocator.alloc(i8, vocab * H);
+        defer allocator.free(emb);
+        @memset(emb, 1);
+        const sc = try allocator.alloc(u16, vocab);
+        defer allocator.free(sc);
+        @memset(sc, @bitCast(@as(f16, 0.25)));
+        const o0: usize = 0;
+        const o1: usize = emb.len;
+        const o2: usize = o1 + sc.len * 2;
+        try hdr.print(allocator, "\"embed.row_i8\":{{\"dtype\":\"I8\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}},\"embed.row_scale\":{{\"dtype\":\"F16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ vocab, H, o0, o1, vocab, o1, o2 });
+        try pay.appendSlice(allocator, std.mem.sliceAsBytes(emb));
+        try pay.appendSlice(allocator, std.mem.sliceAsBytes(sc));
+        try writeSafetensorsFile(allocator, dir, "ple_static.safetensors", hdr.items, pay.items);
+    }
+
+    // head.safetensors
+    {
+        var hdr = std.ArrayList(u8).empty;
+        defer hdr.deinit(allocator);
+        var pay = std.ArrayList(u8).empty;
+        defer pay.deinit(allocator);
+        var first = true;
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "final_hc.norm", &.{HCH}, 1);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "final_hc.down", &.{ R_hc, HCH }, 2);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "final_hc.up", &.{ HCH, R_hc }, 3);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "lm_head.weight", &.{ vocab, H }, 4);
+        try writeSafetensorsFile(allocator, dir, "head.safetensors", hdr.items, pay.items);
+    }
+
+    // layer_00.safetensors
+    {
+        var hdr = std.ArrayList(u8).empty;
+        defer hdr.deinit(allocator);
+        var pay = std.ArrayList(u8).empty;
+        defer pay.deinit(allocator);
+        var first = true;
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight", &.{HCH}, 10);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight", &.{ R_hc, HCH }, 11);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight", &.{ HCH, R_hc }, 12);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight", &.{ HC, HCH }, 13);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight", &.{HCH}, 14);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", &.{ R_hc, HCH }, 15);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", &.{ HCH, R_hc }, 16);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.mlp_hyper_connection.block_inject_weight.weight", &.{ HC, HCH }, 17);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.in_proj_qkv.weight", &.{ c_gdn, H }, 18);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.in_proj_z.weight", &.{ vdim, H }, 19);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.out_proj.weight", &.{ H, vdim }, 20);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.in_proj_a.weight", &.{ h_v, H }, 21);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.in_proj_b.weight", &.{ h_v, H }, 22);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.conv1d.weight", &.{ c_gdn, 4 }, 23);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.A_log", &.{h_v}, 24);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.dt_bias", &.{h_v}, 25);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.norm.weight", &.{d_v}, 26);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.mlp.gate.weight", &.{ 1, H }, 27);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.mlp.shared_expert_gate.weight", &.{H}, 28);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight", &.{ sh_inter, H }, 29);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.mlp.shared_expert.up_proj.weight", &.{ sh_inter, H }, 30);
+        try appendBf16Tensor(allocator, &hdr, &pay, &first, "model.language_model.layers.0.mlp.shared_expert.down_proj.weight", &.{ H, sh_inter }, 31);
+
+        // Expert 0 w13 & w2 (cid=38 -> 28 words/tile)
+        const n_w13_codes = ((2 * inter) / 16) * (H / 16) * 28;
+        const w13_codes = try allocator.alloc(u32, n_w13_codes);
+        defer allocator.free(w13_codes);
+        @memset(w13_codes, 0x01020304);
+        const w13_rs = try allocator.alloc(u16, 2 * inter);
+        defer allocator.free(w13_rs);
+        @memset(w13_rs, @bitCast(@as(f16, 0.125)));
+        const n_w2_codes = (H / 16) * (inter / 16) * 28;
+        const w2_codes = try allocator.alloc(u32, n_w2_codes);
+        defer allocator.free(w2_codes);
+        @memset(w2_codes, 0x05060708);
+        const w2_rs = try allocator.alloc(u16, H);
+        defer allocator.free(w2_rs);
+        @memset(w2_rs, @bitCast(@as(f16, 0.25)));
+
+        const eo0 = pay.items.len;
+        try pay.appendSlice(allocator, std.mem.sliceAsBytes(w13_codes));
+        const eo1 = pay.items.len;
+        try pay.appendSlice(allocator, std.mem.sliceAsBytes(w13_rs));
+        const eo2 = pay.items.len;
+        try pay.appendSlice(allocator, std.mem.sliceAsBytes(w2_codes));
+        const eo3 = pay.items.len;
+        try pay.appendSlice(allocator, std.mem.sliceAsBytes(w2_rs));
+        const eo4 = pay.items.len;
+        try hdr.print(
+            allocator,
+            ",\"L0.moe.e0.w13.hi2v7_codes\":{{\"dtype\":\"U32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+                "\"L0.moe.e0.w13.hi2v7_row_scale\":{{\"dtype\":\"F16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+                "\"L0.moe.e0.w2.hi2v7_codes\":{{\"dtype\":\"U32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+                "\"L0.moe.e0.w2.hi2v7_row_scale\":{{\"dtype\":\"F16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}",
+            .{ n_w13_codes, eo0, eo1, 2 * inter, eo1, eo2, n_w2_codes, eo2, eo3, H, eo3, eo4 },
+        );
+        try writeSafetensorsFile(allocator, dir, "layer_00.safetensors", hdr.items, pay.items);
+    }
+
+    const vis_file = if (use_indexed_companions) "companion_extra.safetensors" else "vision.safetensors";
+    var idx_wm = std.ArrayList(u8).empty;
+    defer idx_wm.deinit(allocator);
+    var idx_first = true;
+
+    const addIdx = struct {
+        fn go(al: std.mem.Allocator, wm: *std.ArrayList(u8), f: *bool, key: []const u8, file: []const u8) !void {
+            if (!f.*) try wm.append(al, ',');
+            f.* = false;
+            try wm.print(al, "\"{s}\":\"{s}\"", .{ key, file });
+        }
+    }.go;
+
+    // Vision + MTP companion shards
+    {
+        var vhdr = std.ArrayList(u8).empty;
+        defer vhdr.deinit(allocator);
+        var vpay = std.ArrayList(u8).empty;
+        defer vpay.deinit(allocator);
+        var vfirst = true;
+        var kbuf: [160]u8 = undefined;
+
+        const vis_specs = [_]struct { suffix: []const u8, shape: []const usize, seed: u32 }{
+            .{ .suffix = "patch_embed.proj.weight", .shape = &.{ vh, 3, vpt, vp, vp }, .seed = 100 },
+            .{ .suffix = "patch_embed.proj.bias", .shape = &.{vh}, .seed = 101 },
+            .{ .suffix = "pos_embed.weight", .shape = &.{ vpe, vh }, .seed = 102 },
+            .{ .suffix = "merger.norm.weight", .shape = &.{vh}, .seed = 103 },
+            .{ .suffix = "merger.norm.bias", .shape = &.{vh}, .seed = 104 },
+            .{ .suffix = "merger.linear_fc1.weight", .shape = &.{ vm_in, vm_in }, .seed = 105 },
+            .{ .suffix = "merger.linear_fc1.bias", .shape = &.{vm_in}, .seed = 106 },
+            .{ .suffix = "merger.linear_fc2.weight", .shape = &.{ vod, vm_in }, .seed = 107 },
+            .{ .suffix = "merger.linear_fc2.bias", .shape = &.{vod}, .seed = 108 },
+            .{ .suffix = "blocks.0.norm1.weight", .shape = &.{vh}, .seed = 109 },
+            .{ .suffix = "blocks.0.norm1.bias", .shape = &.{vh}, .seed = 110 },
+            .{ .suffix = "blocks.0.attn.qkv.weight", .shape = &.{ 3 * vh, vh }, .seed = 111 },
+            .{ .suffix = "blocks.0.attn.qkv.bias", .shape = &.{3 * vh}, .seed = 112 },
+            .{ .suffix = "blocks.0.attn.proj.weight", .shape = &.{ vh, vh }, .seed = 113 },
+            .{ .suffix = "blocks.0.attn.proj.bias", .shape = &.{vh}, .seed = 114 },
+            .{ .suffix = "blocks.0.norm2.weight", .shape = &.{vh}, .seed = 115 },
+            .{ .suffix = "blocks.0.norm2.bias", .shape = &.{vh}, .seed = 116 },
+            .{ .suffix = "blocks.0.mlp.linear_fc1.weight", .shape = &.{ vmlp, vh }, .seed = 117 },
+            .{ .suffix = "blocks.0.mlp.linear_fc1.bias", .shape = &.{vmlp}, .seed = 118 },
+            .{ .suffix = "blocks.0.mlp.linear_fc2.weight", .shape = &.{ vh, vmlp }, .seed = 119 },
+            .{ .suffix = "blocks.0.mlp.linear_fc2.bias", .shape = &.{vh}, .seed = 120 },
+        };
+        for (vis_specs) |vs| {
+            const full_k = try std.fmt.bufPrint(&kbuf, "{s}{s}", .{ vision_prefix, vs.suffix });
+            try appendBf16Tensor(allocator, &vhdr, &vpay, &vfirst, full_k, vs.shape, vs.seed);
+            if (use_indexed_companions) try addIdx(allocator, &idx_wm, &idx_first, full_k, vis_file);
+        }
+
+        if (!use_indexed_companions) {
+            try writeSafetensorsFile(allocator, dir, "vision.safetensors", vhdr.items, vpay.items);
+        }
+
+        var mhdr = std.ArrayList(u8).empty;
+        defer mhdr.deinit(allocator);
+        var mpay = std.ArrayList(u8).empty;
+        defer mpay.deinit(allocator);
+        var mfirst = true;
+        var parsed_mc = try model_config.parseConfigJson(allocator, cfg_json);
+        _ = &parsed_mc;
+        var dims_buf: [4]usize = undefined;
+        for (types.QWEN4_MTP_TENSOR_MAP, 0..) |entry, ei| {
+            const shp = types.mtpExpectedDims(&parsed_mc, entry.shape_kind, &dims_buf);
+            if (use_indexed_companions) {
+                try appendBf16Tensor(allocator, &vhdr, &vpay, &vfirst, entry.hf_name, shp, mtp_seed + @as(u32, @intCast(ei)));
+                try addIdx(allocator, &idx_wm, &idx_first, entry.hf_name, vis_file);
+            } else {
+                try appendBf16Tensor(allocator, &mhdr, &mpay, &mfirst, entry.hf_name, shp, mtp_seed + @as(u32, @intCast(ei)));
+            }
+        }
+        if (use_indexed_companions) {
+            try writeSafetensorsFile(allocator, dir, vis_file, vhdr.items, vpay.items);
+            const idx_json = try std.fmt.allocPrint(allocator, "{{\"metadata\":{{}},\"weight_map\":{{{s}}}}}", .{idx_wm.items});
+            defer allocator.free(idx_json);
+            try dir.writeFile(std.testing.io, .{ .sub_path = "model.safetensors.index.json", .data = idx_json });
+        } else {
+            try writeSafetensorsFile(allocator, dir, "mtp.safetensors", mhdr.items, mpay.items);
+        }
+    }
+}
+
+test "hi2_v7_pack packs vision.safetensors and mtp.safetensors with pack.zig key layout and accepts format_version 7.0" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_p = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir_p);
+
+    try writeSyntheticQadQwen4RunDir(a, tmp.dir, false, "model.visual.", 200);
+    const out_p = try std.fmt.allocPrint(a, "{s}/out.hix2pack", .{dir_p});
+    defer a.free(out_p);
+
+    var sink = std.Io.Writer.Allocating.init(a);
+    defer sink.deinit();
+    const hdr = try packQadQwen4RunAtomic(a, dir_p, out_p, &sink.writer);
+    try std.testing.expectEqual(hix2pack.PACK_FLAG_ARCH_QWEN4 | hix2pack.PACK_FLAG_SINGLE_COPY_MOE, hdr.meta.flags);
+
+    var stream = try hix2pack.Hix2PackStream.open(a, out_p, false, false);
+    defer stream.deinit();
+    const meta_cfg = try stream.readEntryAlloc(a, "meta.config_json");
+    defer a.free(meta_cfg);
+    const mc = try model_config.parseConfigJson(a, meta_cfg);
+    try std.testing.expectEqual(model_config.QuantFormat.hi2_v7_0, mc.quant_format);
+    try std.testing.expectEqual(@as(u32, 7), mc.quant_version);
+
+    const src_id_1 = try stream.readEntryAlloc(a, "meta.source_id");
+    defer a.free(src_id_1);
+
+    // Check vision keys matching pack.zig
+    inline for (.{
+        "vis.patch_w",
+        "vis.patch_b",
+        "vis.pos_embed",
+        "vis.merger.ln_w",
+        "vis.merger.fc2_b",
+        "vis.blk.0.qkv_w",
+        "vis.blk.0.fc2_b",
+    }) |vk| {
+        const e = stream.getEntry(vk) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(st.DType.f16, e.dtype);
+    }
+    const patch_w_bytes = try stream.readEntryAlloc(a, "vis.patch_w");
+    defer a.free(patch_w_bytes);
+    try std.testing.expectEqual(@as(usize, 16 * 3 * 1 * 2 * 2 * 2), patch_w_bytes.len);
+
+    // Check every MTP entry matching types.QWEN4_MTP_TENSOR_MAP
+    var dims_buf: [4]usize = undefined;
+    for (types.QWEN4_MTP_TENSOR_MAP) |entry| {
+        const e = stream.getEntry(entry.pack_name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(st.DType.f16, e.dtype);
+        const shp = types.mtpExpectedDims(&mc, entry.shape_kind, &dims_buf);
+        var exp_n: usize = 1;
+        for (shp) |d| exp_n *= d;
+        try std.testing.expectEqual(exp_n * 2, @as(usize, @intCast(e.byte_len)));
+    }
+
+    // Mutating mtp.safetensors updates meta.source_id
+    try writeSyntheticQadQwen4RunDir(a, tmp.dir, false, "model.visual.", 333);
+    const out_p2 = try std.fmt.allocPrint(a, "{s}/out2.hix2pack", .{dir_p});
+    defer a.free(out_p2);
+    _ = try packQadQwen4RunAtomic(a, dir_p, out_p2, &sink.writer);
+    var stream2 = try hix2pack.Hix2PackStream.open(a, out_p2, false, false);
+    defer stream2.deinit();
+    const src_id_2 = try stream2.readEntryAlloc(a, "meta.source_id");
+    defer a.free(src_id_2);
+    try std.testing.expect(!std.mem.eql(u8, src_id_1, src_id_2));
+}
+
+test "hi2_v7_pack discovers visual.* and mtp.* companion keys via model.safetensors.index.json" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_p = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir_p);
+
+    try writeSyntheticQadQwen4RunDir(a, tmp.dir, true, "visual.", 400);
+    const out_p = try std.fmt.allocPrint(a, "{s}/out_idx.hix2pack", .{dir_p});
+    defer a.free(out_p);
+
+    var sink = std.Io.Writer.Allocating.init(a);
+    defer sink.deinit();
+    _ = try packQadQwen4RunAtomic(a, dir_p, out_p, &sink.writer);
+
+    var stream = try hix2pack.Hix2PackStream.open(a, out_p, false, false);
+    defer stream.deinit();
+    try std.testing.expect(stream.getEntry("vis.patch_w") != null);
+    try std.testing.expect(stream.getEntry("vis.blk.0.fc2_b") != null);
+    try std.testing.expect(stream.getEntry("mtp.fc_embedding") != null);
+    try std.testing.expect(stream.getEntry("mtp.L0.moe.w2") != null);
 }

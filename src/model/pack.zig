@@ -109,7 +109,7 @@ pub fn checkExistingPack(
 pub const PlanSpec = struct {
     name: []u8,
     dtype: st.DType,
-    shape: [4]usize,
+    shape: [8]usize,
     ndim: u8,
     byte_len: u64,
 };
@@ -120,8 +120,9 @@ pub fn deinitPlanSpecs(allocator: std.mem.Allocator, specs: *std.ArrayList(PlanS
 }
 
 pub fn pushPlanSpec(allocator: std.mem.Allocator, list: *std.ArrayList(PlanSpec), name: []const u8, dt: st.DType, shp: []const usize) !void {
+    if (shp.len > 8) return error.UnsupportedShapeRank;
     var el: u64 = 1;
-    var s_arr: [4]usize = .{ 0, 0, 0, 0 };
+    var s_arr: [8]usize = @splat(0);
     for (shp, 0..) |d, i| {
         el *= @intCast(d);
         s_arr[i] = d;

@@ -10,6 +10,8 @@ const test_utils = @import("test_utils.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const inkling2_expert_pager = @import("expert_pager.zig");
+const tp_policy = @import("../../sched/tp_policy.zig");
+pub const sharding = @import("sharding.zig");
 
 pub fn dedupU32ModInto(raw_ids: []const u32, mod_val: u32, out_uniq: []u32) usize {
     var n: usize = 0;
@@ -497,16 +499,21 @@ pub const MegaModel = struct {
         moe_offload: ?inkling2_expert_pager.Inkling2OffloadConfig,
         moe_lookahead: bool,
     ) !MegaModel {
-        if ((tp_world != 1 and tp_world != 2 and tp_world != 4) or tp_rank >= tp_world) {
-            return error.InvalidTpGeometry;
-        }
         const H = cfg.hidden_size;
         const nh_glob = cfg.num_attention_heads;
         const nkv_glob = cfg.num_key_value_heads;
         const inter_glob = cfg.intermediate_size;
-        const nh = nh_glob / tp_world;
-        const nkv = nkv_glob / tp_world;
-        const inter = inter_glob / tp_world;
+        const sh_plan = sharding.Inkling2ShardingPlan.initForKernelAbi(
+            nh_glob,
+            nkv_glob,
+            inter_glob,
+            @as(u32, VOCAB_SIZE),
+            tp_world,
+            tp_rank,
+        ) catch return error.InvalidTpGeometry;
+        const nh = sh_plan.numHeadsLocal();
+        const nkv = sh_plan.numKvHeadsLocal();
+        const inter = sh_plan.interLocal();
         const D = cfg.head_dim;
         const q_ch_glob = nh_glob * D;
         const kv_ch_glob = nkv_glob * D;
@@ -515,10 +522,9 @@ pub const MegaModel = struct {
         const nh_sink_pad: usize = (nh + 3) & ~@as(usize, 3);
         const max_splits: u32 = 256;
 
-        const tp_p = try hi2.computeTpSliceParams(inter_glob, tp_world, tp_rank);
-        const vocab_chunk: u32 = ((@as(u32, VOCAB_SIZE) + tp_world - 1) / tp_world + 3) & ~@as(u32, 3);
-        const vocab_start: u32 = @min(@as(u32, VOCAB_SIZE), tp_rank * vocab_chunk);
-        const vocab_local: u32 = @min(vocab_chunk, @as(u32, VOCAB_SIZE) - vocab_start);
+        const tp_p = sh_plan.inter_tp;
+        const vocab_start: u32 = sh_plan.vocabStart();
+        const vocab_local: u32 = sh_plan.vocabLocal();
 
         const kv_head_rec_bytes: usize = PagerMod.headRecordBytes(kv_mode, D);
         const kv_block_bytes: usize = PagerMod.BLOCK_SIZE * nkv * 2 * kv_head_rec_bytes;
@@ -1437,7 +1443,7 @@ pub const MegaModel = struct {
     }
 
     /// Streaming zero-copy VRAM loader from an aligned `.hix2pack` file produced by `--pack-model`,
-    /// sliced for TP=1, 2, or 4 directly from K-first `.hi2blob` and projection tensors.
+    /// sliced for TP=N (validated by `Inkling2ShardingPlan`) directly from K-first `.hi2blob` and projection tensors.
     pub fn initFromPackSharded(
         allocator: std.mem.Allocator,
         device: hal.DeviceHAL,
@@ -1515,7 +1521,8 @@ pub const MegaModel = struct {
         moe_lookahead: bool,
         host_embed: bool,
     ) !MegaModel {
-        if ((tp_world != 1 and tp_world != 2 and tp_world != 4) or tp_rank >= tp_world) {
+        tp_policy.validateTpWorld(tp_world) catch return error.InvalidTpGeometry;
+        if (tp_world > sharding.MAX_TP_WORLD or tp_rank >= tp_world) {
             return error.InvalidTpGeometry;
         }
         var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, true, verify_sha256);
@@ -1526,9 +1533,18 @@ pub const MegaModel = struct {
         const nh_glob = cfg.num_attention_heads;
         const nkv_glob = cfg.num_key_value_heads;
         const inter_glob: usize = if (meta.intermediate_size > 0) meta.intermediate_size else cfg.intermediate_size;
-        const nh = nh_glob / tp_world;
-        const nkv = nkv_glob / tp_world;
-        const inter = inter_glob / tp_world;
+        const vocab_size: u32 = if (meta.vocab_size > 0) meta.vocab_size else cfg.vocab_size;
+        const sh_plan = sharding.Inkling2ShardingPlan.initForKernelAbi(
+            nh_glob,
+            nkv_glob,
+            @intCast(inter_glob),
+            vocab_size,
+            tp_world,
+            tp_rank,
+        ) catch return error.InvalidTpGeometry;
+        const nh = sh_plan.numHeadsLocal();
+        const nkv = sh_plan.numKvHeadsLocal();
+        const inter: usize = sh_plan.interLocal();
         const D = cfg.head_dim;
         const q_ch_glob = nh_glob * D;
         const kv_ch_glob = nkv_glob * D;
@@ -1536,17 +1552,15 @@ pub const MegaModel = struct {
         const kv_ch = nkv * D;
         const nh_sink_pad: usize = (nh + 3) & ~@as(usize, 3);
         const max_splits: u32 = 256;
-        const vocab_size: u32 = if (meta.vocab_size > 0) meta.vocab_size else cfg.vocab_size;
         const emb_entry = stream.getEntry("embed_tokens.weight") orelse return error.MissingEntry;
         const padded_vocab: u32 = @intCast(emb_entry.shape[0]);
         const n_exp: usize = if (meta.n_experts > 0) meta.n_experts else cfg.n_routed_experts;
         const has_split_w13: bool = (meta.flags & 4) != 0;
         const pack_single_copy: bool = (meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
 
-        const tp_p = try hi2.computeTpSliceParams(@intCast(inter_glob), tp_world, tp_rank);
-        const vocab_chunk: u32 = ((vocab_size + tp_world - 1) / tp_world + 3) & ~@as(u32, 3);
-        const vocab_start: u32 = @min(vocab_size, tp_rank * vocab_chunk);
-        const vocab_local: u32 = @min(vocab_chunk, vocab_size - vocab_start);
+        const tp_p = sh_plan.inter_tp;
+        const vocab_start: u32 = sh_plan.vocabStart();
+        const vocab_local: u32 = sh_plan.vocabLocal();
 
         const arena_bytes = computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_p.k_pad, vocab_local, nkv, !pack_single_copy, moe_offload != null, host_embed);
         var arena = try ArenaMod.VramArena.init(device, dev_idx, arena_bytes, kind);
@@ -2380,4 +2394,8 @@ test "pollRingComplete detects BarrierAborted and KernelFailed statuses" {
 
     pkt.status = 7;
     try std.testing.expectError(error.KernelFailed, pollRingComplete(&pkt, 1, 1_000_000));
+}
+
+test {
+    _ = sharding;
 }

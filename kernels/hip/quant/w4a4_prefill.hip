@@ -16,6 +16,7 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_hi4_codec.h"
+#include "hix2_kir_mall.h"
 #include "hix2_kir_mma.h"
 #include "hix2_wmma.h"
 
@@ -95,7 +96,58 @@ struct W4a4Tile64x128 {
     static constexpr uint32_t CG = 4u;
     static constexpr uint32_t WPAD = 17u;
     static constexpr uint32_t APAD = 17u;
+    static constexpr bool kGroupMajorScales = false;
+    struct ScaleSmem {
+        float ws[128 * CG];
+        int16_t sq[128 * CG];
+        float as[64 * CG];
+        float zp[64 * CG];
+    };
     float acc[8][4];
+
+    __device__ __forceinline__ static void load_scales(
+        ScaleSmem& sc,
+        uint32_t tid,
+        uint32_t row0,
+        uint32_t tok0,
+        uint32_t k0,
+        uint32_t M,
+        uint32_t ns,
+        uint32_t groups,
+        G_CPTR(uint16_t) ws_g,
+        G_CPTR(int16_t) sumq_g,
+        G_CPTR(float) sa_g,
+        G_CPTR(float) zp_g) {
+        for (uint32_t idx = tid; idx < 128u * CG; idx += 256u) {
+            const uint32_t lr = idx >> 2;
+            const uint32_t gg = idx & 3u;
+            const uint32_t row = row0 + lr;
+            const uint32_t g = (k0 >> 2) + gg;
+            float ws = 0.0f;
+            int16_t sq = 0;
+            if (row < ns && g < groups) {
+                const uint64_t gi = static_cast<uint64_t>(row) * groups + g;
+                ws = hix2_h_bits2f(ws_g[gi]);
+                sq = sumq_g[gi];
+            }
+            sc.ws[lr * CG + gg] = ws;
+            sc.sq[lr * CG + gg] = sq;
+        }
+        for (uint32_t idx = tid; idx < 64u * CG; idx += 256u) {
+            const uint32_t lt = idx >> 2;
+            const uint32_t gg = idx & 3u;
+            const uint32_t tok = tok0 + lt;
+            const uint32_t g = (k0 >> 2) + gg;
+            float as = 0.0f, az = 0.0f;
+            if (tok < M && g < groups) {
+                const uint64_t gi = static_cast<uint64_t>(tok) * groups + g;
+                as = sa_g[gi];
+                az = zp_g[gi];
+            }
+            sc.as[lt * CG + gg] = as;
+            sc.zp[lt * CG + gg] = az;
+        }
+    }
 
     __device__ __forceinline__ void init(uint32_t, uint32_t) {
         #pragma unroll
@@ -112,18 +164,15 @@ struct W4a4Tile64x128 {
         uint32_t ns,
         const uint32_t (&sw)[128 * WPAD],
         const uint32_t (&sa)[64 * APAD],
-        const float (&sws)[128 * CG],
-        const int16_t (&ssq)[128 * CG],
-        const float (&sas)[64 * CG],
-        const float (&szp)[64 * CG]) {
+        const ScaleSmem& sc) {
         for (uint32_t gl = 0u; gl < ng; ++gl) {
             const uint32_t aw = gl * 4u;
             float as[8], az[8];
             #pragma unroll
             for (uint32_t t = 0u; t < 8u; ++t) {
                 const uint32_t lt = wave * 8u + t;
-                as[t] = sas[lt * CG + gl];
-                az[t] = szp[lt * CG + gl];
+                as[t] = sc.as[lt * CG + gl];
+                az[t] = sc.zp[lt * CG + gl];
             }
             #pragma unroll
             for (uint32_t i = 0u; i < 4u; ++i) {
@@ -134,8 +183,8 @@ struct W4a4Tile64x128 {
                 const uint32_t w1 = sw[wb + 1u];
                 const uint32_t w2 = sw[wb + 2u];
                 const uint32_t w3 = sw[wb + 3u];
-                const float ws = sws[lr * CG + gl];
-                const float sq = static_cast<float>(ssq[lr * CG + gl]);
+                const float ws = sc.ws[lr * CG + gl];
+                const float sq = static_cast<float>(sc.sq[lr * CG + gl]);
                 #pragma unroll
                 for (uint32_t t = 0u; t < 8u; ++t) {
                     const uint32_t ab = (wave * 8u + t) * APAD + aw;
@@ -181,11 +230,64 @@ struct W4a4Tile64x128 {
 template <>
 struct W4a4Tile64x128<true> {
     static constexpr uint32_t CG = 4u;
-    static constexpr uint32_t WPAD = 17u;
-    static constexpr uint32_t APAD = 17u;
+    static constexpr uint32_t WPAD = 20u; // 16B-aligned (multiple of 4 words) for ds_load_b128
+    static constexpr uint32_t APAD = 20u;
+    static constexpr bool kGroupMajorScales = true;
+    // Group-major layout eliminates 4-way LDS bank conflicts across lanes 0..15;
+    // wsq stores precomputed ws * sumq to save ds_load + cvt + mul inside the K loop.
+    struct ScaleSmem {
+        float ws[CG][128];
+        float wsq[CG][128];
+        float as[CG][64];
+        float zp[CG][64];
+    };
     uint32_t wm;
     uint32_t wn;
     float acc[2][2][8];
+
+    __device__ __forceinline__ static void load_scales(
+        ScaleSmem& sc,
+        uint32_t tid,
+        uint32_t row0,
+        uint32_t tok0,
+        uint32_t k0,
+        uint32_t M,
+        uint32_t ns,
+        uint32_t groups,
+        G_CPTR(uint16_t) ws_g,
+        G_CPTR(int16_t) sumq_g,
+        G_CPTR(float) sa_g,
+        G_CPTR(float) zp_g) {
+        for (uint32_t idx = tid; idx < 128u * CG; idx += 256u) {
+            const uint32_t lr = idx >> 2;
+            const uint32_t gg = idx & 3u;
+            const uint32_t row = row0 + lr;
+            const uint32_t g = (k0 >> 2) + gg;
+            float ws = 0.0f;
+            float wsq = 0.0f;
+            if (row < ns && g < groups) {
+                const uint64_t gi = static_cast<uint64_t>(row) * groups + g;
+                ws = hix2_h_bits2f(ws_g[gi]);
+                wsq = ws * static_cast<float>(sumq_g[gi]);
+            }
+            sc.ws[gg][lr] = ws;
+            sc.wsq[gg][lr] = wsq;
+        }
+        {
+            const uint32_t lt = tid >> 2;
+            const uint32_t gg = tid & 3u;
+            const uint32_t tok = tok0 + lt;
+            const uint32_t g = (k0 >> 2) + gg;
+            float as = 0.0f, az = 0.0f;
+            if (tok < M && g < groups) {
+                const uint64_t gi = static_cast<uint64_t>(tok) * groups + g;
+                as = sa_g[gi];
+                az = zp_g[gi];
+            }
+            sc.as[gg][lt] = as;
+            sc.zp[gg][lt] = az;
+        }
+    }
 
     __device__ __forceinline__ void init(uint32_t wave, uint32_t) {
         wm = wave >> 2;
@@ -206,36 +308,46 @@ struct W4a4Tile64x128<true> {
         uint32_t,
         const uint32_t (&sw)[128 * WPAD],
         const uint32_t (&sa)[64 * APAD],
-        const float (&sws)[128 * CG],
-        const int16_t (&ssq)[128 * CG],
-        const float (&sas)[64 * CG],
-        const float (&szp)[64 * CG]) {
+        const ScaleSmem& sc) {
         const hix2_i32x8 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
         const uint32_t l16 = lane & 15u;
+        const uint32_t row_hi = lane >> 4u;
+        const uint32_t lr0 = wn * 32u + l16;
+        const uint32_t lr1 = lr0 + 16u;
+        #pragma unroll 2
         for (uint32_t gl = 0u; gl < ng; ++gl) {
             const uint32_t aw = gl * 4u;
+            const uint4 bv0 = *reinterpret_cast<const uint4*>(&sw[lr0 * WPAD + aw]);
+            const uint4 bv1 = *reinterpret_cast<const uint4*>(&sw[lr1 * WPAD + aw]);
+            const hix2_i32x2 b00 = { static_cast<int>(bv0.x), static_cast<int>(bv0.y) };
+            const hix2_i32x2 b01 = { static_cast<int>(bv0.z), static_cast<int>(bv0.w) };
+            const hix2_i32x2 b10 = { static_cast<int>(bv1.x), static_cast<int>(bv1.y) };
+            const hix2_i32x2 b11 = { static_cast<int>(bv1.z), static_cast<int>(bv1.w) };
+
+            const float ws0 = sc.ws[gl][lr0];
+            const float ws1 = sc.ws[gl][lr1];
+            const float wsq0 = sc.wsq[gl][lr0];
+            const float wsq1 = sc.wsq[gl][lr1];
+
             #pragma unroll
             for (uint32_t tm = 0u; tm < 2u; ++tm) {
-                const uint32_t ab = (wm * 32u + tm * 16u + l16) * APAD + aw;
-                const hix2_i32x2 a0 = { static_cast<int>(sa[ab + 0u]), static_cast<int>(sa[ab + 1u]) };
-                const hix2_i32x2 a1 = { static_cast<int>(sa[ab + 2u]), static_cast<int>(sa[ab + 3u]) };
+                const uint4 av = *reinterpret_cast<const uint4*>(&sa[(wm * 32u + tm * 16u + l16) * APAD + aw]);
+                const hix2_i32x2 a0 = { static_cast<int>(av.x), static_cast<int>(av.y) };
+                const hix2_i32x2 a1 = { static_cast<int>(av.z), static_cast<int>(av.w) };
+                // Batch all 4 WMMAs for this M-tile back-to-back before FP32 epilogue.
+                hix2_i32x8 d0 = hix2_wmma_i32_s4(a0, b00, z8);
+                hix2_i32x8 d1 = hix2_wmma_i32_s4(a0, b10, z8);
+                d0 = hix2_wmma_i32_s4(a1, b01, d0);
+                d1 = hix2_wmma_i32_s4(a1, b11, d1);
                 #pragma unroll
-                for (uint32_t tn = 0u; tn < 2u; ++tn) {
-                    const uint32_t lr = wn * 32u + tn * 16u + l16;
-                    const uint32_t wb = lr * WPAD + aw;
-                    const hix2_i32x2 b0 = { static_cast<int>(sw[wb + 0u]), static_cast<int>(sw[wb + 1u]) };
-                    const hix2_i32x2 b1 = { static_cast<int>(sw[wb + 2u]), static_cast<int>(sw[wb + 3u]) };
-                    const hix2_i32x8 d = hix2_wmma_i32_s4(a1, b1, hix2_wmma_i32_s4(a0, b0, z8));
-                    const float ws = sws[lr * CG + gl];
-                    const float sq = static_cast<float>(ssq[lr * CG + gl]);
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const uint32_t lm = wm * 32u + tm * 16u + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
-                        const float as = sas[lm * CG + gl];
-                        const float az = szp[lm * CG + gl];
-                        acc[tm][tn][i] = fmaf(ws * as, static_cast<float>(d[i]), fmaf(ws * az, sq, acc[tm][tn][i]));
-                    }
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t lm = wm * 32u + tm * 16u + (static_cast<uint32_t>(i) << 1) + row_hi;
+                    const float as = sc.as[gl][lm];
+                    const float az = sc.zp[gl][lm];
+                    acc[tm][0][i] = fmaf(ws0 * as, static_cast<float>(d0[i]), fmaf(wsq0, az, acc[tm][0][i]));
+                    acc[tm][1][i] = fmaf(ws1 * as, static_cast<float>(d1[i]), fmaf(wsq1, az, acc[tm][1][i]));
                 }
+                __builtin_amdgcn_sched_barrier(0);
             }
         }
     }
@@ -391,20 +503,18 @@ void hix2_w4a4_pack_w_mxfp4_to_i4(Hix2W4a4PackWArgs a) {
 // Opt-in W4A4 tiled GEMM: BM=64 x BN=128, CH=16 words (4 g32 groups = 128 K/tile).
 // Grid: (ceil(ns / 128), ceil(M / 64), 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256)
+__attribute__((amdgpu_waves_per_eu(::hix2_kir::kKirDefaultMinWavesPerSimd, 16)))
 void hix2_w4a4_gemm_64x128(Hix2W4a4GemmArgs p) {
     constexpr uint32_t BM = 64u;
     constexpr uint32_t BN = 128u;
     constexpr uint32_t CH = 16u;
     constexpr uint32_t CG = 4u;
-    constexpr uint32_t WPAD = 17u;
-    constexpr uint32_t APAD = 17u;
+    constexpr uint32_t WPAD = W4a4Tile64x128<>::WPAD;
+    constexpr uint32_t APAD = W4a4Tile64x128<>::APAD;
 
-    __shared__ uint32_t sw[BN * WPAD];
-    __shared__ uint32_t sa[BM * APAD];
-    __shared__ float sws[BN * CG];
-    __shared__ int16_t ssq[BN * CG];
-    __shared__ float sas[BM * CG];
-    __shared__ float szp[BM * CG];
+    __shared__ __attribute__((aligned(16))) uint32_t sw[BN * WPAD];
+    __shared__ __attribute__((aligned(16))) uint32_t sa[BM * APAD];
+    __shared__ typename W4a4Tile64x128<>::ScaleSmem sc_smem;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t lane = tid & 31u;
@@ -428,52 +538,67 @@ void hix2_w4a4_gemm_64x128(Hix2W4a4GemmArgs p) {
     W4a4Tile64x128<> tile;
     tile.init(wave, lane);
 
+    constexpr bool kLdsVec16 = ((WPAD & 3u) == 0u) && ((APAD & 3u) == 0u);
+    const bool vec_ok = kLdsVec16 && (((p.wq_va | p.aq_va) & 15ull) == 0ull);
+    const uint32_t k_v4 = k_words >> 2;
+    G_CPTR(uint4) wq4 = reinterpret_cast<G_CPTR(uint4)>(p.wq_va);
+    G_CPTR(uint4) aq4 = reinterpret_cast<G_CPTR(uint4)>(p.aq_va);
+
     for (uint32_t k0 = 0u; k0 < k_words; k0 += CH) {
-        for (uint32_t idx = tid; idx < BN * CH; idx += 256u) {
-            const uint32_t lr = idx >> 4;
-            const uint32_t cw = idx & 15u;
-            const uint32_t row = row0 + lr;
-            sw[lr * WPAD + cw] = (row < p.ns && k0 + cw < k_words) ? wq[static_cast<uint64_t>(row) * k_words + k0 + cw] : 0u;
-        }
-        for (uint32_t idx = tid; idx < BM * CH; idx += 256u) {
-            const uint32_t lt = idx >> 4;
-            const uint32_t cw = idx & 15u;
-            const uint32_t tok = tok0 + lt;
-            sa[lt * APAD + cw] = (tok < p.M && k0 + cw < k_words) ? aq[static_cast<uint64_t>(tok) * k_words + k0 + cw] : 0u;
-        }
-        for (uint32_t idx = tid; idx < BN * CG; idx += 256u) {
-            const uint32_t lr = idx >> 2;
-            const uint32_t gg = idx & 3u;
-            const uint32_t row = row0 + lr;
-            const uint32_t g = (k0 >> 2) + gg;
-            float ws = 0.0f;
-            int16_t sq = 0;
-            if (row < p.ns && g < groups) {
-                const uint64_t gi = static_cast<uint64_t>(row) * groups + g;
-                ws = hix2_h_bits2f(ws_g[gi]);
-                sq = sumq_g[gi];
+        if constexpr (kLdsVec16) {
+            if (vec_ok) {
+                const uint32_t kv0 = k0 >> 2;
+                #pragma unroll
+                for (uint32_t step = 0u; step < 2u; ++step) {
+                    const uint32_t idx = tid + step * 256u;
+                    const uint32_t lr = idx >> 2;
+                    const uint32_t cg = idx & 3u;
+                    const uint32_t row = row0 + lr;
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (row < p.ns && kv0 + cg < k_v4) v = wq4[static_cast<uint64_t>(row) * k_v4 + kv0 + cg];
+                    *reinterpret_cast<uint4*>(&sw[lr * WPAD + cg * 4u]) = v;
+                }
+                {
+                    const uint32_t lt = tid >> 2;
+                    const uint32_t cg = tid & 3u;
+                    const uint32_t tok = tok0 + lt;
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (tok < p.M && kv0 + cg < k_v4) v = aq4[static_cast<uint64_t>(tok) * k_v4 + kv0 + cg];
+                    *reinterpret_cast<uint4*>(&sa[lt * APAD + cg * 4u]) = v;
+                }
+            } else {
+                for (uint32_t idx = tid; idx < BN * CH; idx += 256u) {
+                    const uint32_t lr = idx >> 4;
+                    const uint32_t cw = idx & 15u;
+                    const uint32_t row = row0 + lr;
+                    sw[lr * WPAD + cw] = (row < p.ns && k0 + cw < k_words) ? wq[static_cast<uint64_t>(row) * k_words + k0 + cw] : 0u;
+                }
+                for (uint32_t idx = tid; idx < BM * CH; idx += 256u) {
+                    const uint32_t lt = idx >> 4;
+                    const uint32_t cw = idx & 15u;
+                    const uint32_t tok = tok0 + lt;
+                    sa[lt * APAD + cw] = (tok < p.M && k0 + cw < k_words) ? aq[static_cast<uint64_t>(tok) * k_words + k0 + cw] : 0u;
+                }
             }
-            sws[lr * CG + gg] = ws;
-            ssq[lr * CG + gg] = sq;
-        }
-        for (uint32_t idx = tid; idx < BM * CG; idx += 256u) {
-            const uint32_t lt = idx >> 2;
-            const uint32_t gg = idx & 3u;
-            const uint32_t tok = tok0 + lt;
-            const uint32_t g = (k0 >> 2) + gg;
-            float as = 0.0f, az = 0.0f;
-            if (tok < p.M && g < groups) {
-                const uint64_t gi = static_cast<uint64_t>(tok) * groups + g;
-                as = sa_g[gi];
-                az = zp_g[gi];
+        } else {
+            for (uint32_t idx = tid; idx < BN * CH; idx += 256u) {
+                const uint32_t lr = idx >> 4;
+                const uint32_t cw = idx & 15u;
+                const uint32_t row = row0 + lr;
+                sw[lr * WPAD + cw] = (row < p.ns && k0 + cw < k_words) ? wq[static_cast<uint64_t>(row) * k_words + k0 + cw] : 0u;
             }
-            sas[lt * CG + gg] = as;
-            szp[lt * CG + gg] = az;
+            for (uint32_t idx = tid; idx < BM * CH; idx += 256u) {
+                const uint32_t lt = idx >> 4;
+                const uint32_t cw = idx & 15u;
+                const uint32_t tok = tok0 + lt;
+                sa[lt * APAD + cw] = (tok < p.M && k0 + cw < k_words) ? aq[static_cast<uint64_t>(tok) * k_words + k0 + cw] : 0u;
+            }
         }
+        W4a4Tile64x128<>::load_scales(sc_smem, tid, row0, tok0, k0, p.M, p.ns, groups, ws_g, sumq_g, sa_g, zp_g);
         __syncthreads();
 
         const uint32_t ng = (k_words - k0 >= CH) ? CG : ((k_words - k0) >> 2);
-        tile.compute(ng, wave, lane, row0, p.ns, sw, sa, sws, ssq, sas, szp);
+        tile.compute(ng, wave, lane, row0, p.ns, sw, sa, sc_smem);
         __syncthreads();
     }
 

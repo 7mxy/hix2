@@ -2696,7 +2696,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_w4a4_pack_w_mxfp4_to_i4", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{
             .name = "hix2_w4a4_gemm_64x128",
-            .max_vgprs = "128",
+            .max_vgprs = if (vgpr_file.vgprs_per_simd >= 1536) "144" else "128",
             .require_insns = &.{if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else if (is_rdna3) "v_wmma_i32_16x16x16_iu4" else DOT4_I8},
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },

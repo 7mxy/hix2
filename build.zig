@@ -1,4 +1,5 @@
 const std = @import("std");
+const kir_targets = @import("tools/kir/targets.zig");
 
 const STD_FORBID_INSNS = [_][]const u8{
     "flat_load_|flat_store_",
@@ -2649,14 +2650,16 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_mla_kv_copy_misses", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    const vgpr_file = kir_targets.vgprFileSpec(gpu_arch);
+    const mega_max_vgprs: []const u8 = if (vgpr_file.vgprs_per_simd >= 1536) "144" else "128";
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_megakernel.hip", "dsv41_megakernel", isa_audit_step, &.{
-        .{ .name = "hix2_dsv41_decode_megakernel_v6", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_dsv41_decode_megakernel_v6_tp", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_dsv41_decode_slice_v6_tp", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_dsv41_verify_megakernel_v6_tp_m6", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_dsv41_verify_megakernel_v6_tp_m8", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_dsv41_verify_slice_v6_tp_m6", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_dsv41_verify_slice_v6_tp_m8", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_decode_megakernel_v6", .max_vgprs = mega_max_vgprs, .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_decode_megakernel_v6_tp", .max_vgprs = mega_max_vgprs, .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_decode_slice_v6_tp", .max_vgprs = mega_max_vgprs, .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_verify_megakernel_v6_tp_m6", .max_vgprs = mega_max_vgprs, .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_verify_megakernel_v6_tp_m8", .max_vgprs = mega_max_vgprs, .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_verify_slice_v6_tp_m6", .max_vgprs = mega_max_vgprs, .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_verify_slice_v6_tp_m8", .max_vgprs = mega_max_vgprs, .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_moe.hip", "dsv41_moe", isa_audit_step, &.{

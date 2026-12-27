@@ -9,21 +9,16 @@
 // Targets:
 //   gfx1030: vgpr <= 128, sgpr <= 96, 0v/0s spills, 0B scratch, 0 flat_*
 //   gfx1100: vgpr <= 144, sgpr <= 96, 0v/0s spills, 0B scratch, 0 flat_*
+//   gfx1102: vgpr <= 128, sgpr <= 96, 0v/0s spills, 0B scratch, 0 flat_*
 //   gfx1011: vgpr <= 128, sgpr <= 96, 0v/0s spills, 0B scratch, 0 flat_*
 
 #include "hix2_dsv41_mega_phases.h"
+#include "hix2_kir_mall.h"
 
-#if defined(HIX2_RDNA3)
 #define HIX2_DS41_MEGA_KERNEL(NAME, ARGS_T, ARG) \
     extern "C" __global__ __launch_bounds__(256) \
-    __attribute__((amdgpu_waves_per_eu(10, 16))) \
+    __attribute__((amdgpu_waves_per_eu(::hix2_kir::kKirDefaultMinWavesPerSimd, 16))) \
     void NAME(ARGS_T ARG)
-#else
-#define HIX2_DS41_MEGA_KERNEL(NAME, ARGS_T, ARG) \
-    extern "C" __global__ __launch_bounds__(256) \
-    __attribute__((amdgpu_waves_per_eu(8, 16))) \
-    void NAME(ARGS_T ARG)
-#endif
 
 namespace {
 

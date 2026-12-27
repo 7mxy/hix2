@@ -2,6 +2,7 @@
 #include "hix2_hi2_v5.h"
 #include "hix2_dense_gemm.h"
 #include "hix2_kir_chain.h"
+#include "hix2_kir_mma.h"
 #include "hix2_kir_norm.h"
 
 using v2u32 = uint32_t __attribute__((ext_vector_type(2)));
@@ -1468,14 +1469,7 @@ void hix2_qwen4_hc_inj_f16(Hix2Qwen4HcDownSiluInjArgs args) {
                 const uint4 v1 = w1[p];
                 const uint4 v2 = w2[p];
                 const uint4 v3 = w3[p];
-                d0 = hix2_dot2_u32(xv.x, v0.x, d0); d0 = hix2_dot2_u32(xv.y, v0.y, d0);
-                d0 = hix2_dot2_u32(xv.z, v0.z, d0); d0 = hix2_dot2_u32(xv.w, v0.w, d0);
-                d1 = hix2_dot2_u32(xv.x, v1.x, d1); d1 = hix2_dot2_u32(xv.y, v1.y, d1);
-                d1 = hix2_dot2_u32(xv.z, v1.z, d1); d1 = hix2_dot2_u32(xv.w, v1.w, d1);
-                d2 = hix2_dot2_u32(xv.x, v2.x, d2); d2 = hix2_dot2_u32(xv.y, v2.y, d2);
-                d2 = hix2_dot2_u32(xv.z, v2.z, d2); d2 = hix2_dot2_u32(xv.w, v2.w, d2);
-                d3 = hix2_dot2_u32(xv.x, v3.x, d3); d3 = hix2_dot2_u32(xv.y, v3.y, d3);
-                d3 = hix2_dot2_u32(xv.z, v3.z, d3); d3 = hix2_dot2_u32(xv.w, v3.w, d3);
+                hix2_kir::kir_dot_u4_quad_f16(xv, v0, v1, v2, v3, d0, d1, d2, d3);
             }
             hix2_wave_sum4_f32(d0, d1, d2, d3);
             if (lane == 0u) {

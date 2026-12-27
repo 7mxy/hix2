@@ -441,13 +441,14 @@ __device__ __forceinline__ void dense_gemv_f16_lds(
                 const uint4 xv1 = xs4[p + lane + 32u];
                 const uint4 wv0 = hix2_load_u4_slc(&w4[p + lane]);
                 const uint4 wv1 = hix2_load_u4_slc(&w4[p + lane + 32u]);
+                // Interleave independent accumulators while preserving bit-exact x,y,z,w order per stream.
                 s0 = hix2_dot2_u32(xv0.x, wv0.x, s0);
-                s0 = hix2_dot2_u32(xv0.y, wv0.y, s0);
-                s0 = hix2_dot2_u32(xv0.z, wv0.z, s0);
-                s0 = hix2_dot2_u32(xv0.w, wv0.w, s0);
                 s1 = hix2_dot2_u32(xv1.x, wv1.x, s1);
+                s0 = hix2_dot2_u32(xv0.y, wv0.y, s0);
                 s1 = hix2_dot2_u32(xv1.y, wv1.y, s1);
+                s0 = hix2_dot2_u32(xv0.z, wv0.z, s0);
                 s1 = hix2_dot2_u32(xv1.z, wv1.z, s1);
+                s0 = hix2_dot2_u32(xv0.w, wv0.w, s0);
                 s1 = hix2_dot2_u32(xv1.w, wv1.w, s1);
             }
             for (; p + lane < n_v4; p += 32u) {
@@ -690,13 +691,14 @@ __device__ __forceinline__ void dense_gemm_f16_lds_m(
                     const uint4 xv1 = xs4[p + lane + 32u];
                     const uint4 wv0 = hix2_load_u4_slc(&w4[p + lane]);
                     const uint4 wv1 = hix2_load_u4_slc(&w4[p + lane + 32u]);
+                    // Interleave independent accumulators while preserving bit-exact x,y,z,w order per stream.
                     s0 = hix2_dot2_u32(xv0.x, wv0.x, s0);
-                    s0 = hix2_dot2_u32(xv0.y, wv0.y, s0);
-                    s0 = hix2_dot2_u32(xv0.z, wv0.z, s0);
-                    s0 = hix2_dot2_u32(xv0.w, wv0.w, s0);
                     s1 = hix2_dot2_u32(xv1.x, wv1.x, s1);
+                    s0 = hix2_dot2_u32(xv0.y, wv0.y, s0);
                     s1 = hix2_dot2_u32(xv1.y, wv1.y, s1);
+                    s0 = hix2_dot2_u32(xv0.z, wv0.z, s0);
                     s1 = hix2_dot2_u32(xv1.z, wv1.z, s1);
+                    s0 = hix2_dot2_u32(xv0.w, wv0.w, s0);
                     s1 = hix2_dot2_u32(xv1.w, wv1.w, s1);
                 }
                 if (p + lane < n_v4) {

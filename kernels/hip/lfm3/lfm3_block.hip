@@ -2,6 +2,7 @@
 // depthformer, vision tower, codec decoder). FP16 activations, FP32 accumulation.
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_mma.h"
 #include "hix2_kir_norm.h"
 #include "hix2_wmma.h"
 #include "hix2_dense_gemm.h"
@@ -813,14 +814,29 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
 #pragma unroll 1
         for (uint32_t c = 0; c < 16u; ++c) {
             const lfm3_u32x4 qv = *reinterpret_cast<const lfm3_u32x4*>(&Qs[r * kQKStride + c * 8u]);
-#pragma unroll
-            for (uint32_t j = 0; j < 8u; ++j) {
-                const lfm3_u32x4 kv = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 4u * j) * kQKStride + c * 8u]);
-                s[j] = hix2_dot2_u32(qv[0], kv[0], s[j]);
-                s[j] = hix2_dot2_u32(qv[1], kv[1], s[j]);
-                s[j] = hix2_dot2_u32(qv[2], kv[2], s[j]);
-                s[j] = hix2_dot2_u32(qv[3], kv[3], s[j]);
-            }
+            const uint4 qv4 = make_uint4(qv[0], qv[1], qv[2], qv[3]);
+            const lfm3_u32x4 k0 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 0u) * kQKStride + c * 8u]);
+            const lfm3_u32x4 k1 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 4u) * kQKStride + c * 8u]);
+            const lfm3_u32x4 k2 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 8u) * kQKStride + c * 8u]);
+            const lfm3_u32x4 k3 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 12u) * kQKStride + c * 8u]);
+            hix2_kir::kir_dot_u4_quad_f16(
+                qv4,
+                make_uint4(k0[0], k0[1], k0[2], k0[3]),
+                make_uint4(k1[0], k1[1], k1[2], k1[3]),
+                make_uint4(k2[0], k2[1], k2[2], k2[3]),
+                make_uint4(k3[0], k3[1], k3[2], k3[3]),
+                s[0], s[1], s[2], s[3]);
+            const lfm3_u32x4 k4 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 16u) * kQKStride + c * 8u]);
+            const lfm3_u32x4 k5 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 20u) * kQKStride + c * 8u]);
+            const lfm3_u32x4 k6 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 24u) * kQKStride + c * 8u]);
+            const lfm3_u32x4 k7 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 28u) * kQKStride + c * 8u]);
+            hix2_kir::kir_dot_u4_quad_f16(
+                qv4,
+                make_uint4(k4[0], k4[1], k4[2], k4[3]),
+                make_uint4(k5[0], k5[1], k5[2], k5[3]),
+                make_uint4(k6[0], k6[1], k6[2], k6[3]),
+                make_uint4(k7[0], k7[1], k7[2], k7[3]),
+                s[4], s[5], s[6], s[7]);
         }
         float mx = -INFINITY;
 #pragma unroll
@@ -1039,22 +1055,13 @@ void hix2_lfm3_attn_tiled_fast_f16(Hix2Lfm3AttnArgs a) {
                 const uint32_t q1 = lfm3_shfl16_u32(q_reg[ri][1], c);
                 const uint32_t q2 = lfm3_shfl16_u32(q_reg[ri][2], c);
                 const uint32_t q3 = lfm3_shfl16_u32(q_reg[ri][3], c);
-                s[ri][0] = hix2_dot2_u32(q0, k0[0], s[ri][0]);
-                s[ri][0] = hix2_dot2_u32(q1, k0[1], s[ri][0]);
-                s[ri][0] = hix2_dot2_u32(q2, k0[2], s[ri][0]);
-                s[ri][0] = hix2_dot2_u32(q3, k0[3], s[ri][0]);
-                s[ri][1] = hix2_dot2_u32(q0, k1[0], s[ri][1]);
-                s[ri][1] = hix2_dot2_u32(q1, k1[1], s[ri][1]);
-                s[ri][1] = hix2_dot2_u32(q2, k1[2], s[ri][1]);
-                s[ri][1] = hix2_dot2_u32(q3, k1[3], s[ri][1]);
-                s[ri][2] = hix2_dot2_u32(q0, k2[0], s[ri][2]);
-                s[ri][2] = hix2_dot2_u32(q1, k2[1], s[ri][2]);
-                s[ri][2] = hix2_dot2_u32(q2, k2[2], s[ri][2]);
-                s[ri][2] = hix2_dot2_u32(q3, k2[3], s[ri][2]);
-                s[ri][3] = hix2_dot2_u32(q0, k3[0], s[ri][3]);
-                s[ri][3] = hix2_dot2_u32(q1, k3[1], s[ri][3]);
-                s[ri][3] = hix2_dot2_u32(q2, k3[2], s[ri][3]);
-                s[ri][3] = hix2_dot2_u32(q3, k3[3], s[ri][3]);
+                hix2_kir::kir_dot_u4_quad_f16(
+                    make_uint4(q0, q1, q2, q3),
+                    make_uint4(k0[0], k0[1], k0[2], k0[3]),
+                    make_uint4(k1[0], k1[1], k1[2], k1[3]),
+                    make_uint4(k2[0], k2[1], k2[2], k2[3]),
+                    make_uint4(k3[0], k3[1], k3[2], k3[3]),
+                    s[ri][0], s[ri][1], s[ri][2], s[ri][3]);
             }
         }
 
@@ -1460,10 +1467,10 @@ __device__ __forceinline__ void lfm3_mega_attn_split_wave(
         const uint2 k1_u2 = reinterpret_cast<G_CPTR(uint2)>(k_cache + b1)[lane];
         const uint2 v1_u2 = reinterpret_cast<G_CPTR(uint2)>(v_cache + b1)[lane];
 
-        float s0 = hix2_dot2_u32(q_u2.x, k0_u2.x, 0.0f);
-        s0 = hix2_dot2_u32(q_u2.y, k0_u2.y, s0);
-        float s1 = hix2_dot2_u32(q_u2.x, k1_u2.x, 0.0f);
-        s1 = hix2_dot2_u32(q_u2.y, k1_u2.y, s1);
+        float s0 = hix2_kir::kir_dot2_f16(q_u2.x, k0_u2.x, 0.0f);
+        float s1 = hix2_kir::kir_dot2_f16(q_u2.y, k1_u2.y, 0.0f);
+        s0 = hix2_kir::kir_dot2_f16(q_u2.y, k0_u2.y, s0);
+        s1 = hix2_kir::kir_dot2_f16(q_u2.x, k1_u2.x, s1);
         hix2_wave_sum2_f32(s0, s1);
         s0 *= scale_l2;
         s1 *= scale_l2;
@@ -2469,8 +2476,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                             for (uint32_t b = 0u; b < 4u; ++b) {
                                 if (b < B) {
                                     const uint4 xv = s_xb[b * 256u + p];
-                                    a_acc[b] = lfm3_mega_dot_u4(xv, wv1, a_acc[b]);
-                                    b_acc[b] = lfm3_mega_dot_u4(xv, wv3, b_acc[b]);
+                                    hix2_kir::kir_dot_u4_pair_f16(xv, wv1, a_acc[b], xv, wv3, b_acc[b]);
                                 }
                             }
                         }
@@ -2516,8 +2522,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                                     for (uint32_t b = 0u; b < 8u; ++b) {
                                         if (b < bc) {
                                             const uint4 xv = s_xb[b * 128u + j + lane];
-                                            a_acc[b] = lfm3_mega_dot_u4(xv, wv1, a_acc[b]);
-                                            b_acc[b] = lfm3_mega_dot_u4(xv, wv3, b_acc[b]);
+                                            hix2_kir::kir_dot_u4_pair_f16(xv, wv1, a_acc[b], xv, wv3, b_acc[b]);
                                         }
                                     }
                                 }

@@ -674,6 +674,71 @@ pub fn matchDisasmPattern(text: []const u8, pattern: []const u8) bool {
 // `check-isa` audit engine
 // ---------------------------------------------------------------------------
 
+pub const VopdReport = struct {
+    dual_packets: u32 = 0,
+    dual_ops: u32 = 0,
+    single_valu_ops: u32 = 0,
+    total_valu_ops: u32 = 0,
+
+    pub fn dualOpRatioPct(self: VopdReport) ?f64 {
+        if (self.total_valu_ops == 0) return null;
+        return (@as(f64, @floatFromInt(self.dual_ops)) * 100.0) / @as(f64, @floatFromInt(self.total_valu_ops));
+    }
+
+    pub fn dualPacketRatioPct(self: VopdReport) ?f64 {
+        const total_pkts = self.single_valu_ops + self.dual_packets;
+        if (total_pkts == 0) return null;
+        return (@as(f64, @floatFromInt(self.dual_packets)) * 100.0) / @as(f64, @floatFromInt(total_pkts));
+    }
+};
+
+fn extractDisasmMnemonic(raw_seg: []const u8) ?[]const u8 {
+    const s = std.mem.trimStart(u8, raw_seg, " \t");
+    if (s.len == 0) return null;
+    if (std.mem.endsWith(u8, s, ":")) return null;
+    var end: usize = 0;
+    while (end < s.len and (std.ascii.isAlphanumeric(s[end]) or s[end] == '_')) : (end += 1) {}
+    if (end == 0) return null;
+    return s[0..end];
+}
+
+/// Count RDNA3 `v_dual_*` VOPD dual-issue packets/ops and total VALU ops in `k_dis`.
+/// Handles `llvm-objdump` lines like:
+///   `v_dual_fmac_f32 v0, v4, v5 :: v_dual_fmac_f32 v1, v6, v7 // 000000000100: ...`
+pub fn countVopdStats(k_dis: []const u8) VopdReport {
+    var rep: VopdReport = .{};
+    var lines = std.mem.splitScalar(u8, k_dis, '\n');
+    while (lines.next()) |raw_line| {
+        const no_cr = std.mem.trimEnd(u8, raw_line, "\r");
+        if (isObjdumpSymbolHeader(no_cr)) continue;
+        const semi = std.mem.indexOfScalar(u8, no_cr, ';');
+        const slash = std.mem.indexOf(u8, no_cr, "//");
+        const cut = if (semi != null and slash != null) @min(semi.?, slash.?) else (semi orelse slash);
+        const code = std.mem.trim(u8, if (cut) |c| no_cr[0..c] else no_cr, " \t");
+        if (code.len == 0) continue;
+        if (std.mem.endsWith(u8, code, ":")) continue;
+        // Skip directive / label prefixes with leading dot.
+        if (code[0] == '.') continue;
+
+        var saw_dual_on_line = false;
+        var segs = std.mem.splitSequence(u8, code, "::");
+        while (segs.next()) |seg| {
+            const mnem = extractDisasmMnemonic(seg) orelse continue;
+            if (!std.mem.startsWith(u8, mnem, "v_")) continue;
+            if (std.mem.eql(u8, mnem, "v_nop")) continue;
+            if (std.mem.startsWith(u8, mnem, "v_dual_")) {
+                rep.dual_ops += 1;
+                saw_dual_on_line = true;
+            } else {
+                rep.single_valu_ops += 1;
+            }
+        }
+        if (saw_dual_on_line) rep.dual_packets += 1;
+    }
+    rep.total_valu_ops = rep.single_valu_ops + rep.dual_ops;
+    return rep;
+}
+
 pub const AuditOptions = struct {
     kernel_name: []const u8,
     mcpu: []const u8 = "gfx1030",
@@ -688,6 +753,7 @@ pub const AuditOptions = struct {
     min_waves_per_simd: ?u32 = null,
     expected_waves_per_simd: ?u32 = null,
     max_occupancy_delta: ?i32 = null,
+    report_vopd: bool = false,
 };
 
 pub const AuditReport = struct {
@@ -707,6 +773,7 @@ pub const AuditReport = struct {
     vgpr_headroom_to_cliff: u32,
     expected_waves_per_simd: ?u32,
     occupancy_delta: ?i32,
+    vopd: ?VopdReport = null,
     passed: bool,
     errors: [][]u8,
 
@@ -847,6 +914,7 @@ pub fn buildAuditReport(allocator: std.mem.Allocator, opts: AuditOptions) !Audit
         .vgpr_headroom_to_cliff = headroom,
         .expected_waves_per_simd = opts.expected_waves_per_simd,
         .occupancy_delta = occ_delta,
+        .vopd = if (opts.report_vopd) countVopdStats(opts.k_dis) else null,
         .passed = errors.items.len == 0,
         .errors = try errors.toOwnedSlice(allocator),
     };
@@ -2996,4 +3064,60 @@ test "checkMallIsaContract verifies RDNA1/2/3 SLC load/store and VGPR budgets" {
     try std.testing.expect(!r2_vgpr.passed);
     try std.testing.expect(!r2_vgpr.vgprs_ok);
     try std.testing.expectEqual(@as(usize, 1), r2_vgpr.errors.len);
+}
+
+test "countVopdStats parses gfx1100 dual-issue packets and ignores v_nop/non-VALU" {
+    const dis =
+        \\0000000000000000 <my_gfx1100_kernel>:
+        \\    s_load_b128 s[0:3], s[4:5], 0x0                  // 000000000000: F4040000
+        \\    global_load_b128 v[0:3], v[4:5], off             // 000000000008: DC500000
+        \\    v_nop                                            // 000000000010: 7E000000
+        \\.LBB0_1:
+        \\    v_dual_fmac_f32 v0, v4, v5 :: v_dual_fmac_f32 v1, v6, v7 // 000000000014: C8000A04
+        \\    v_dual_add_f32 v2, v8, v9 :: v_dual_mov_b32 v3, 0        // 00000000001C: C9121208
+        \\    v_dot2acc_f32_f16 v10, v11, v12                  // 000000000024: 0414170B
+        \\    v_fma_f32 v13, v14, v15, v16                     // 000000000028: D613000D
+        \\    s_endpgm                                         // 00000000002C: BFB00000
+    ;
+    const stats = countVopdStats(dis);
+    try std.testing.expectEqual(@as(u32, 2), stats.dual_packets);
+    try std.testing.expectEqual(@as(u32, 4), stats.dual_ops);
+    try std.testing.expectEqual(@as(u32, 2), stats.single_valu_ops);
+    try std.testing.expectEqual(@as(u32, 6), stats.total_valu_ops);
+    try std.testing.expectApproxEqAbs(@as(f64, 66.6667), stats.dualOpRatioPct().?, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), stats.dualPacketRatioPct().?, 0.01);
+
+    const empty = countVopdStats(
+        \\0000000000000000 <nop_kernel>:
+        \\    s_waitcnt vmcnt(0)
+        \\    v_nop
+        \\    s_endpgm
+    );
+    try std.testing.expectEqual(@as(u32, 0), empty.dual_packets);
+    try std.testing.expectEqual(@as(u32, 0), empty.total_valu_ops);
+    try std.testing.expect(empty.dualOpRatioPct() == null);
+    try std.testing.expect(empty.dualPacketRatioPct() == null);
+
+    var audit = try buildAuditReport(std.testing.allocator, .{
+        .kernel_name = "my_gfx1100_kernel",
+        .mcpu = "gfx1100",
+        .meta = .{
+            .vgpr_count = 64,
+            .sgpr_count = 32,
+            .group_segment_fixed_size = 0,
+            .private_segment_fixed_size = 0,
+            .vgpr_spill_count = 0,
+            .sgpr_spill_count = 0,
+            .wavefront_size = 32,
+        },
+        .kd_vgprs = 72,
+        .max_vgprs = 144,
+        .k_dis = dis,
+        .report_vopd = true,
+    });
+    defer audit.deinit(std.testing.allocator);
+    try std.testing.expect(audit.passed);
+    try std.testing.expect(audit.vopd != null);
+    try std.testing.expectEqual(@as(u32, 2), audit.vopd.?.dual_packets);
+    try std.testing.expectEqual(@as(u32, 6), audit.vopd.?.total_valu_ops);
 }

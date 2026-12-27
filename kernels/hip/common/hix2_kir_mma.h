@@ -43,6 +43,47 @@ __device__ __forceinline__ float kir_dot2_f16(uint32_t a, uint32_t b, float acc)
     }
 }
 
+// Single-row f16x8 dot split across 2 accumulators (halves dependency depth; VOPD-friendly).
+__device__ __forceinline__ float kir_dot_u4_split_f16(uint4 x, uint4 w, float acc) {
+    float s0 = acc;
+    float s1 = 0.0f;
+    s0 = kir_dot2_f16(x.x, w.x, s0);
+    s1 = kir_dot2_f16(x.y, w.y, s1);
+    s0 = kir_dot2_f16(x.z, w.z, s0);
+    s1 = kir_dot2_f16(x.w, w.w, s1);
+    return s0 + s1;
+}
+
+// Checkerboard-paired f16x8 dot: .x/.y/.z/.w on s0 paired with .y/.x/.w/.z on s1.
+// Distinct uint4 VGPR banks (% 4) between OPX and OPY unlock RDNA3 VOPD v_dual_dot2acc_f32_f16.
+__device__ __forceinline__ void kir_dot_u4_pair_f16(
+    uint4 x0, uint4 w0, float& s0,
+    uint4 x1, uint4 w1, float& s1) {
+    s0 = kir_dot2_f16(x0.x, w0.x, s0);
+    s1 = kir_dot2_f16(x1.y, w1.y, s1);
+    s0 = kir_dot2_f16(x0.y, w0.y, s0);
+    s1 = kir_dot2_f16(x1.x, w1.x, s1);
+    s0 = kir_dot2_f16(x0.z, w0.z, s0);
+    s1 = kir_dot2_f16(x1.w, w1.w, s1);
+    s0 = kir_dot2_f16(x0.w, w0.w, s0);
+    s1 = kir_dot2_f16(x1.z, w1.z, s1);
+}
+
+// Shared-x 4-row checkerboard dot for RDNA3 VOPD v_dual_dot2acc_f32_f16.
+__device__ __forceinline__ void kir_dot_u4_quad_f16(
+    uint4 x,
+    uint4 w0, uint4 w1, uint4 w2, uint4 w3,
+    float& a0, float& a1, float& a2, float& a3) {
+    a0 = kir_dot2_f16(x.x, w0.x, a0); a1 = kir_dot2_f16(x.y, w1.y, a1);
+    a2 = kir_dot2_f16(x.x, w2.x, a2); a3 = kir_dot2_f16(x.y, w3.y, a3);
+    a0 = kir_dot2_f16(x.y, w0.y, a0); a1 = kir_dot2_f16(x.x, w1.x, a1);
+    a2 = kir_dot2_f16(x.y, w2.y, a2); a3 = kir_dot2_f16(x.x, w3.x, a3);
+    a0 = kir_dot2_f16(x.z, w0.z, a0); a1 = kir_dot2_f16(x.w, w1.w, a1);
+    a2 = kir_dot2_f16(x.z, w2.z, a2); a3 = kir_dot2_f16(x.w, w3.w, a3);
+    a0 = kir_dot2_f16(x.w, w0.w, a0); a1 = kir_dot2_f16(x.z, w1.z, a1);
+    a2 = kir_dot2_f16(x.w, w2.w, a2); a3 = kir_dot2_f16(x.z, w3.z, a3);
+}
+
 __device__ __forceinline__ int32_t kir_dot8_i4(uint32_t a, uint32_t b, int32_t c) {
     if constexpr (kTargetArch.has_dot8_i4) {
         return hi4_dot8(a, b, c);

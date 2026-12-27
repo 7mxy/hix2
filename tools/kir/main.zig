@@ -157,6 +157,26 @@ fn writeAuditReportJson(w: anytype, rep: verify_isa.AuditReport) !void {
     } else {
         try w.writeAll(",\"occupancy_delta\":null");
     }
+    if (rep.vopd) |vr| {
+        try w.print(",\"vopd\":{{\"dual_packets\":{d},\"dual_ops\":{d},\"single_valu_ops\":{d},\"total_valu_ops\":{d},\"dual_op_ratio_pct\":", .{
+            vr.dual_packets,
+            vr.dual_ops,
+            vr.single_valu_ops,
+            vr.total_valu_ops,
+        });
+        if (vr.dualOpRatioPct()) |pct| {
+            try w.print("{d:.2}", .{pct});
+        } else {
+            try w.writeAll("null");
+        }
+        try w.writeAll(",\"dual_packet_ratio_pct\":");
+        if (vr.dualPacketRatioPct()) |pct| {
+            try w.print("{d:.2}", .{pct});
+        } else {
+            try w.writeAll("null");
+        }
+        try w.writeByte('}');
+    }
     try w.print(",\"passed\":{s},\"errors\":[", .{if (rep.passed) "true" else "false"});
     for (rep.errors, 0..) |e, idx| {
         if (idx > 0) try w.writeByte(',');
@@ -182,6 +202,7 @@ fn cmdCheckIsa(
     var min_waves: ?u32 = null;
     var expected_waves: ?u32 = null;
     var max_occ_delta: ?i32 = null;
+    var report_vopd = false;
     var json_mode = false;
 
     var require_insns: std.ArrayList([]const u8) = .empty;
@@ -220,10 +241,12 @@ fn cmdCheckIsa(
         } else if (std.mem.eql(u8, arg, "--max-occupancy-delta")) {
             const v = try nextArgVal(it, arg, err_w);
             max_occ_delta = std.fmt.parseInt(i32, v, 10) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--report-vopd")) {
+            report_vopd = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [--max-sgprs <n>] [--mcpu <arch>] [--llvm-bin <dir>] [--require-insn <pat>] [--forbid-insn <pat>] [--threads-per-wg <n>] [--min-waves-per-simd <n>] [--expected-waves-per-simd <n>] [--max-occupancy-delta <n>] [--json]\n");
+            try out.writeAll("Usage: kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [--max-sgprs <n>] [--mcpu <arch>] [--llvm-bin <dir>] [--require-insn <pat>] [--forbid-insn <pat>] [--threads-per-wg <n>] [--min-waves-per-simd <n>] [--expected-waves-per-simd <n>] [--max-occupancy-delta <n>] [--report-vopd] [--json]\n");
             return 0;
         } else {
             try err_w.print("Unknown check-isa flag: {s}\n", .{arg});
@@ -275,6 +298,7 @@ fn cmdCheckIsa(
         .min_waves_per_simd = min_waves,
         .expected_waves_per_simd = expected_waves,
         .max_occupancy_delta = max_occ_delta,
+        .report_vopd = report_vopd,
     });
     defer report.deinit(allocator);
 
@@ -291,7 +315,7 @@ fn cmdCheckIsa(
     }
 
     try out.print(
-        "[ISA-AUDIT PASS] {s}: wave={d} vgpr={d}/{d} (kd={d}, {d}w/simd) sgpr={d} spill={d}v/{d}s lds={d}B scratch={d}B\n",
+        "[ISA-AUDIT PASS] {s}: wave={d} vgpr={d}/{d} (kd={d}, {d}w/simd) sgpr={d} spill={d}v/{d}s lds={d}B scratch={d}B",
         .{
             kernel_name,
             meta.wavefront_size,
@@ -306,6 +330,14 @@ fn cmdCheckIsa(
             meta.private_segment_fixed_size,
         },
     );
+    if (report.vopd) |vr| {
+        if (vr.dualOpRatioPct()) |pct| {
+            try out.print(" vopd={d}pkt/{d}/{d}ops ({d:.2}%)", .{ vr.dual_packets, vr.dual_ops, vr.total_valu_ops, pct });
+        } else {
+            try out.writeAll(" vopd=0pkt/0/0ops (n/a)");
+        }
+    }
+    try out.writeByte('\n');
     return 0;
 }
 

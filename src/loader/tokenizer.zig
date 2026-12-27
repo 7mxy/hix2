@@ -1739,6 +1739,7 @@ fn isUnicodeLowerLetter(cp: u21) bool {
 
 fn isUnicodePunctOrSym(cp: u21) bool {
     if (cp < 0x80) return isAsciiPunctForWord(@intCast(cp));
+    if (cp == 0x00D7 or cp == 0x00F7) return true; // Latin-1 multiplication and division signs
     if (cp >= 0x2000 and cp <= 0x2BFF) return true;
     if (cp >= 0x3000 and cp <= 0x303F) return true;
     if (cp >= 0xFE00 and cp <= 0xFE6F) return true;
@@ -1834,6 +1835,25 @@ test "bytelevel BPE encode, decode, special tokens, and streaming UTF-8" {
     const tail = try sd.flush();
     defer allocator.free(tail);
     try std.testing.expectEqualSlices(u8, &.{ 0xE4, 0xBD }, tail);
+}
+
+test "bytelevel BPE merges a leading space with Latin-1 math symbols" {
+    const allocator = std.testing.allocator;
+    const json =
+        \\{
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {"Ġ":0, "Ã":1, "Ĺ":2, "·":3, "ÃĹ":4, "Ã·":5, "ĠÃĹ":6, "ĠÃ·":7},
+        \\    "merges": [["Ã","Ĺ"], ["Ã","·"], ["Ġ","ÃĹ"], ["Ġ","Ã·"]]
+        \\  }
+        \\}
+    ;
+    var tok = try BpeTokenizer.loadFromSlice(allocator, json);
+    defer tok.deinit();
+
+    const ids = try tok.encode(allocator, " × ÷", false);
+    defer allocator.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 6, 7 }, ids);
 }
 
 test "BpeTokenizer recognizes ChatML multi-EOS and Qwen4 image_pad special tokens" {

@@ -23,6 +23,7 @@ const vocab_head = @import("../../loader/vocab_head.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const model_config = @import("../../loader/model_config.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
 const fitq_loader = @import("fitq_loader.zig");
 const fitq2_loader = @import("fitq2_loader.zig");
 
@@ -274,6 +275,10 @@ pub fn computePackColdRamNoSpillBytes(
 }
 
 fn computeHcI8Overhead(mc: *const model_config.ModelConfig, sh: types.Qwen4ShardingPlan) usize {
+    return computeHcI8OverheadForLayers(mc, sh, @intCast(mc.num_hidden_layers));
+}
+
+pub fn computeHcI8OverheadForLayers(mc: *const model_config.ModelConfig, sh: types.Qwen4ShardingPlan, layer_count: usize) usize {
     const H_loc: usize = if (sh.hc_sharded) @intCast(sh.hc_h_local) else @intCast(mc.hidden_size);
     const H: usize = @intCast(mc.hidden_size);
     const HC: usize = @intCast(mc.hc_count);
@@ -286,7 +291,7 @@ fn computeHcI8Overhead(mc: *const model_config.ModelConfig, sh: types.Qwen4Shard
     const up_sc_b = std.mem.alignForward(usize, @max(up_rows * 4, 64), 128) + 256;
     const down_i8_b = std.mem.alignForward(usize, @max(down_rows * HCH, 64), 128) + 256;
     const down_sc_b = std.mem.alignForward(usize, @max(down_rows * 4, 64), 128) + 256;
-    return 2 * @as(usize, @intCast(mc.num_hidden_layers)) * (up_i8_b + up_sc_b + down_i8_b + down_sc_b);
+    return 2 * layer_count * (up_i8_b + up_sc_b + down_i8_b + down_sc_b);
 }
 
 pub fn countLayerKinds(mc: *const model_config.ModelConfig) struct { ple: usize, gdn: usize, qsa: usize } {
@@ -3486,6 +3491,11 @@ pub const Qwen4Weights = struct {
         }
 
         const num_layers: usize = @intCast(mc.num_hidden_layers);
+        const stage = cfg.stage orelse pp_plan.StageSlice.fullModel(@intCast(num_layers));
+        try stage.validate(@intCast(num_layers));
+        if (offload_moe and !stage.isFullModel(@intCast(num_layers))) {
+            return error.Unsupported;
+        }
         const has_v7_experts_pack = has_v7_pack and mc.n_routed_experts > 0 and
             (stream.getEntry("L0.moe.e0.w13.hi2v7blob") != null);
         const stream_moe = offload_moe and tp_world == 1 and (has_v7_experts_pack or mc.quant_format == .hi2_v5_0);
@@ -3553,15 +3563,15 @@ pub const Qwen4Weights = struct {
         const ple_mode = ngram.resolvePleStorageModeEx(cfg.ple_storage, ple_total_bytes, ple_reserved_ram_bytes);
 
         const has_mtp_pack = (stream.getEntry("mtp.fc_embedding") != null);
-        if (cfg.speculator_mode == .mtp and cfg.mtp_model_path == null and !has_mtp_pack) {
+        if (stage.has_head and cfg.speculator_mode == .mtp and cfg.mtp_model_path == null and !has_mtp_pack) {
             return error.MissingMtpWeights;
         }
-        const load_mtp = (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and
+        const load_mtp = stage.has_head and (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and
             (cfg.mtp_model_path != null or has_mtp_pack);
 
-        const embed_vram_bytes: usize = if (cfg.host_embed) @intCast(types.computeEmbedVramBytes(stream.entries)) else 0;
-        const base_vram_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded) +
-            computeHcI8Overhead(&mc, sh) +
+        const embed_vram_bytes: usize = if (stage.has_embed and cfg.host_embed) @intCast(types.computeEmbedVramBytes(stream.entries)) else 0;
+        const base_vram_bytes = types.computeWeightVramBytesTpExStage(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded, cfg.stage) +
+            computeHcI8OverheadForLayers(&mc, sh, @intCast(stage.layerCount())) +
             (if (load_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 64 * 1024 else 0);
         const vram_bytes = base_vram_bytes -| embed_vram_bytes;
 
@@ -3626,7 +3636,7 @@ pub const Qwen4Weights = struct {
             }
         }
         self.profile.open_mmap_ns = elapsedNsSince(t_open0);
-        self.has_vision = (self.stream.?.getEntry("vis.patch_w") != null);
+        self.has_vision = stage.has_embed and (self.stream.?.getEntry("vis.patch_w") != null);
 
         if (streamed_pb_per_layer) |pb_per_layer| {
             const qc = try device.createQueue(dev_idx, .normal);
@@ -3642,63 +3652,76 @@ pub const Qwen4Weights = struct {
             );
         }
 
-        const emb_i8_ent = self.stream.?.getEntry("embed.row_i8") orelse return error.MissingPackEntry;
-        if (emb_i8_ent.ndim != 2 or
-            emb_i8_ent.shape[0] < @as(usize, @intCast(mc.vocab_size)) or
-            emb_i8_ent.shape[1] != @as(usize, @intCast(mc.hidden_size)))
-        {
-            return error.ShapeMismatch;
-        }
-        const emb_scale_ent = self.stream.?.getEntry("embed.row_scale") orelse return error.MissingPackEntry;
-        if (emb_scale_ent.ndim != 1 or emb_scale_ent.shape[0] != emb_i8_ent.shape[0]) {
-            return error.ShapeMismatch;
-        }
-
         const t_emb0 = util.nowNs();
-        if (cfg.host_embed) {
-            const v_i8 = try self.readPackView("embed.row_i8");
-            defer v_i8.deinit(self.allocator);
-            const v_sc = try self.readPackView("embed.row_scale");
-            defer v_sc.deinit(self.allocator);
-            const i8_aligned = std.mem.alignForward(usize, @max(v_i8.bytes.len, 64), 128);
-            const total_host = std.mem.alignForward(usize, i8_aligned + @max(v_sc.bytes.len, 64), 4096);
-            const hbuf = try self.device.allocMem(self.dev_idx, total_host, .host_pinned);
-            errdefer self.device.freeMem(hbuf);
-            try self.device.copyH2D(hbuf, 0, v_i8.bytes);
-            try self.device.copyH2D(hbuf, i8_aligned, v_sc.bytes);
-            self.host_embed_buf = hbuf;
-            self.embed_row_i8 = .{ .va = hbuf.va, .offset = 0, .size = v_i8.bytes.len };
-            self.embed_row_scale = .{ .va = hbuf.va + i8_aligned, .offset = i8_aligned, .size = v_sc.bytes.len };
+        if (stage.has_embed) {
+            const emb_i8_ent = self.stream.?.getEntry("embed.row_i8") orelse return error.MissingPackEntry;
+            if (emb_i8_ent.ndim != 2 or
+                emb_i8_ent.shape[0] < @as(usize, @intCast(mc.vocab_size)) or
+                emb_i8_ent.shape[1] != @as(usize, @intCast(mc.hidden_size)))
+            {
+                return error.ShapeMismatch;
+            }
+            const emb_scale_ent = self.stream.?.getEntry("embed.row_scale") orelse return error.MissingPackEntry;
+            if (emb_scale_ent.ndim != 1 or emb_scale_ent.shape[0] != emb_i8_ent.shape[0]) {
+                return error.ShapeMismatch;
+            }
+
+            if (cfg.host_embed) {
+                const v_i8 = try self.readPackView("embed.row_i8");
+                defer v_i8.deinit(self.allocator);
+                const v_sc = try self.readPackView("embed.row_scale");
+                defer v_sc.deinit(self.allocator);
+                const i8_aligned = std.mem.alignForward(usize, @max(v_i8.bytes.len, 64), 128);
+                const total_host = std.mem.alignForward(usize, i8_aligned + @max(v_sc.bytes.len, 64), 4096);
+                const hbuf = try self.device.allocMem(self.dev_idx, total_host, .host_pinned);
+                errdefer self.device.freeMem(hbuf);
+                try self.device.copyH2D(hbuf, 0, v_i8.bytes);
+                try self.device.copyH2D(hbuf, i8_aligned, v_sc.bytes);
+                self.host_embed_buf = hbuf;
+                self.embed_row_i8 = .{ .va = hbuf.va, .offset = 0, .size = v_i8.bytes.len };
+                self.embed_row_scale = .{ .va = hbuf.va + i8_aligned, .offset = i8_aligned, .size = v_sc.bytes.len };
+            } else {
+                self.embed_row_i8 = try self.uploadEntry("embed.row_i8");
+                self.embed_row_scale = try self.uploadEntry("embed.row_scale");
+            }
         } else {
-            self.embed_row_i8 = try self.uploadEntry("embed.row_i8");
-            self.embed_row_scale = try self.uploadEntry("embed.row_scale");
+            self.embed_row_i8 = .{ .va = 0, .offset = 0, .size = 0 };
+            self.embed_row_scale = .{ .va = 0, .offset = 0, .size = 0 };
         }
         errdefer if (self.host_embed_buf) |hb| {
             self.device.freeMem(hb);
             self.host_embed_buf = null;
         };
-        self.final_hc_norm = try self.uploadEntry("final_hc.norm");
-        self.final_hc_down = (try self.uploadHcProjectionWithI8(.down, "final_hc.down", false)).f16_slice;
-        self.final_hc_up = (try self.uploadHcProjectionWithI8(.up, "final_hc.up", false)).f16_slice;
         var nbuf: [256]u8 = undefined;
-        if (self.stream.?.getEntry("lm_head.vocab_v6blob") != null) {
-            var vhw = try self.uploadVocabHead(sh);
-            const dense_name = try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext});
-            if (self.stream.?.getEntry(dense_name) != null) {
+        if (stage.has_head) {
+            self.final_hc_norm = try self.uploadEntry("final_hc.norm");
+            self.final_hc_down = (try self.uploadHcProjectionWithI8(.down, "final_hc.down", false)).f16_slice;
+            self.final_hc_up = (try self.uploadHcProjectionWithI8(.up, "final_hc.up", false)).f16_slice;
+            if (self.stream.?.getEntry("lm_head.vocab_v6blob") != null) {
+                var vhw = try self.uploadVocabHead(sh);
+                const dense_name = try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext});
+                if (self.stream.?.getEntry(dense_name) != null) {
+                    self.lm_head = try self.sliceQuantBlob(
+                        dense_name,
+                        .{ .row_shard = .{ .row_lo = sh.lm_block_lo * hi2_v5.ROW_GROUP, .row_count = sh.vocab_local } },
+                    );
+                    vhw.has_dense_fallback = true;
+                } else {
+                    self.lm_head = std.mem.zeroes(types.V5WeightHandle);
+                }
+                self.vocab_lm_head = vhw;
+            } else {
                 self.lm_head = try self.sliceQuantBlob(
-                    dense_name,
+                    try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}),
                     .{ .row_shard = .{ .row_lo = sh.lm_block_lo * hi2_v5.ROW_GROUP, .row_count = sh.vocab_local } },
                 );
-                vhw.has_dense_fallback = true;
-            } else {
-                self.lm_head = std.mem.zeroes(types.V5WeightHandle);
+                self.vocab_lm_head = null;
             }
-            self.vocab_lm_head = vhw;
         } else {
-            self.lm_head = try self.sliceQuantBlob(
-                try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}),
-                .{ .row_shard = .{ .row_lo = sh.lm_block_lo * hi2_v5.ROW_GROUP, .row_count = sh.vocab_local } },
-            );
+            self.final_hc_norm = .{ .va = 0, .offset = 0, .size = 0 };
+            self.final_hc_down = .{ .va = 0, .offset = 0, .size = 0 };
+            self.final_hc_up = .{ .va = 0, .offset = 0, .size = 0 };
+            self.lm_head = std.mem.zeroes(types.V5WeightHandle);
             self.vocab_lm_head = null;
         }
         self.profile.embed_lm_ns = elapsedNsSince(t_emb0);
@@ -3718,6 +3741,21 @@ pub const Qwen4Weights = struct {
         const n_parts: usize = @intCast(mc.split_ngram_parts);
         const H: usize = @intCast(mc.hidden_size);
         for (0..num_layers) |l| {
+            if (!stage.containsLayer(@intCast(l))) {
+                self.layers[l] = .{
+                    .ple = null,
+                    .ple_idx = 0,
+                    .attn_hc = std.mem.zeroes(types.LayerHcWeights),
+                    .mlp_hc = std.mem.zeroes(types.LayerHcWeights),
+                    .attn = .{ .gdn = std.mem.zeroes(types.LayerGdnWeights) },
+                    .sub_idx = 0,
+                    .moe = std.mem.zeroes(types.LayerMoeWeights),
+                };
+                self.layers[l].moe.v7_w13 = null;
+                self.layers[l].moe.v7_w2 = null;
+                loaded_layers = l + 1;
+                continue;
+            }
             var lw: types.LayerWeights = undefined;
             lw.ple = null;
             lw.ple_idx = 0;
@@ -4351,6 +4389,7 @@ pub const Qwen4Weights = struct {
             );
             errdefer ep.deinit();
             for (0..num_layers) |l| {
+                if (!stage.containsLayer(@intCast(l))) continue;
                 ep.attachLayerDescTables(
                     l,
                     self.weights_arena.buf,
@@ -5610,7 +5649,7 @@ pub fn initRankResources(
     const x_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), x_i8_max_cols / 32) else if (is_fitq2) @max(@as(usize, 1), (x_i8_max_cols + 127) / 128) else 1;
     const h_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), H / 32) else if (is_fitq2) @max(@as(usize, 1), (H + 127) / 128) else 1;
     const sh_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), @max(H, sh_inter) / 32) else if (is_fitq2) @max(@as(usize, 1), (@max(H, sh_inter) + 127) / 128) else 1;
-    const scratch_bytes = types.computeScratchVramBytesTp(mc, max_seq, max_m, cfg.max_active_seqs, tp_world, use_qsa_ws);
+    const scratch_bytes = types.computeScratchVramBytesTpForPle(mc, max_seq, max_m, cfg.max_active_seqs, tp_world, use_qsa_ws, weights.num_ple_layers);
 
     var scratch_arena = try arena_mod.VramArena.init(device, dev_idx, scratch_bytes, mem_kind);
     errdefer scratch_arena.deinit(device);
@@ -6077,4 +6116,29 @@ test "planQwen4KvArbiterBudget routes saved KV bytes to MoeExpertPager and reser
         error.VramWatermarkExceeded,
         planQwen4KvArbiterBudget(16 * GiB, 1 * GiB, 15 * GiB, 50 * MiB, 0, 0, 2880 * MiB, 64 * MiB),
     );
+}
+
+pub fn sliceStagePageBytes(pb_full: []const usize, stage: pp_plan.StageSlice) []const usize {
+    return pb_full[stage.layer_start..stage.layer_end];
+}
+
+test "computeHcI8OverheadForLayers scales strictly with PP stage layer count" {
+    const mc = @import("config.zig").defaultModelConfig();
+    const sh = try types.Qwen4ShardingPlan.init(&mc, 1, 0);
+    const full = computeHcI8Overhead(&mc, sh);
+    const plan = try pp_plan.planStages(mc.num_hidden_layers, 1, 3, 3, .{}, null);
+    var sum: usize = 0;
+    for (plan.slice()) |st| {
+        const sb = computeHcI8OverheadForLayers(&mc, sh, st.layerCount());
+        try std.testing.expect(sb > 0 and sb < full);
+        sum += sb;
+    }
+    try std.testing.expectEqual(full, sum);
+
+    var pb_full: [40]usize = undefined;
+    for (&pb_full, 0..) |*v, i| v.* = (i + 1) * 1024;
+    const s1 = sliceStagePageBytes(&pb_full, plan.stages[1]);
+    try std.testing.expectEqual(@as(usize, plan.stages[1].layerCount()), s1.len);
+    try std.testing.expectEqual(pb_full[plan.stages[1].layer_start], s1[0]);
+    try std.testing.expectEqual(pb_full[plan.stages[1].layer_end - 1], s1[s1.len - 1]);
 }

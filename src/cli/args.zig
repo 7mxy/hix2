@@ -10,6 +10,7 @@ const continuous_batch = @import("../model/inkling2/engine.zig");
 const spec = @import("../spec/spec.zig");
 const prof_mod = @import("../sched/prof.zig");
 const tp_policy = @import("../sched/tp_policy.zig");
+const pp_plan = @import("../sched/pp_plan.zig");
 const live_autotune = @import("../gpu/live_autotune.zig");
 const ppl = @import("../model/lfm3/ppl.zig");
 const cli_quality = @import("quality.zig");
@@ -52,6 +53,8 @@ pub const CliConfig = struct {
     gpu_idx: u32 = 0,
     tp_world: u32 = 1,
     tp_world_opt: ?u32 = null,
+    pp_world: u32 = 1,
+    pp_splits_csv: ?[]const u8 = null,
     hsaco_dir_opt: ?[]const u8 = null,
     sdma_enabled: bool = false,
     decode_qos_mode: DecodeQosMode = .off,
@@ -336,7 +339,7 @@ fn isKnownOption(s: []const u8) bool {
         "-h",                  "--help",                      "--model",
         "--revision",          "--cache-dir",                 "--hf-token",
         "--offline",           "--tokenizer",                 "--gpus",
-        "--tp",
+        "--tp",                "--pp",                        "--pp-splits",
         "--arch",              "--backend",                   "--cpu-isa",
         "--cpu-threads",       "--hsaco-dir",                 "--sdma",
         "--no-sdma",           "--decode-qos",                "--p2p",
@@ -611,6 +614,24 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
             return error.InvalidArgs;
         };
         c.tp_world_opt = tp;
+    } else if (std.mem.eql(u8, sp.flag, "--pp")) {
+        const raw_pp = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        const pp = std.fmt.parseInt(u32, raw_pp, 10) catch {
+            try out.print("Error: invalid --pp value '{s}' (expected 1..{d})\n", .{ raw_pp, pp_plan.MAX_PP_WORLD });
+            return error.InvalidArgs;
+        };
+        if (pp == 0 or pp > pp_plan.MAX_PP_WORLD) {
+            try out.print("Error: --pp must be in 1..{d} (got {d})\n", .{ pp_plan.MAX_PP_WORLD, pp });
+            return error.InvalidArgs;
+        }
+        c.pp_world = pp;
+    } else if (std.mem.eql(u8, sp.flag, "--pp-splits")) {
+        const raw_sp = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (std.mem.trim(u8, raw_sp, " \t").len == 0) {
+            try out.print("Error: --pp-splits requires a non-empty comma-separated list of layer counts\n", .{});
+            return error.InvalidArgs;
+        }
+        c.pp_splits_csv = raw_sp;
     } else if (std.mem.eql(u8, sp.flag, "--arch")) {
         c.gpu_arch_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--backend")) {
@@ -1191,8 +1212,10 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Hardware & Server:
             \\  --host <ip>                       Listen IP (env: HIX2_HOST, default: 0.0.0.0)
             \\  --port <port>                     Listen port (env: HIX2_PORT, default: 8000)
-            \\  --gpus <id|id,id,...>             GPU index or comma-separated TP GPUs (env: HIX2_GPUS, default: 0)
-            \\  --tp <1..8>                       Explicit Tensor Parallel world size (must match --gpus count)
+            \\  --gpus <id|id,id,...>             GPU index or comma-separated GPUs (env: HIX2_GPUS, default: 0)
+            \\  --tp <1..8>                       Explicit Tensor Parallel world size (must match --gpus / --pp)
+            \\  --pp <n>                          Pipeline parallel stages (TP = num_gpus / PP, default: 1)
+            \\  --pp-splits <csv>                 Explicit per-stage layer counts (e.g. 14,13,13; default: auto-balanced)
             \\  --arch <gfx...>                   Restrict runtime GPU arch selection
             \\  --backend <kfd|hip|metal|cpu>     HAL backend (default: metal on macOS, kfd on Linux)
             \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (default: auto)
@@ -1365,12 +1388,22 @@ pub fn resolveGpuList(c: *CliConfig, allocator: std.mem.Allocator, out: anytype)
             try out.print("Error: --gpus must specify 1..8 GPU indices (got '{s}')\n", .{csv});
             return error.InvalidArgs;
         }
-        const inferred_tp: u32 = @intCast(gpu_list.items.len);
+        const inferred_tp = pp_plan.resolveTpWorld(c.pp_world, gpu_list.items.len) catch {
+            try out.print("Error: --pp {d} does not evenly divide {d} GPU(s) (require TP * PP == gpus.len)\n", .{ c.pp_world, gpu_list.items.len });
+            return error.InvalidArgs;
+        };
         if (c.tp_world_opt) |req_tp| {
             if (req_tp != inferred_tp) {
-                try out.print("Error: --tp {d} does not match --gpus count {d}\n", .{ req_tp, inferred_tp });
+                try out.print("Error: --tp {d} does not match --gpus count {d} for --pp {d}\n", .{ req_tp, gpu_list.items.len, c.pp_world });
                 return error.InvalidArgs;
             }
+        }
+        if (c.pp_splits_csv) |sp_csv| {
+            var tmp_counts: [pp_plan.MAX_PP_WORLD]u32 = @splat(0);
+            pp_plan.parseSplitsCsv(sp_csv, c.pp_world, &tmp_counts) catch |err| {
+                try out.print("Error: invalid --pp-splits '{s}' for --pp {d} ({s})\n", .{ sp_csv, c.pp_world, @errorName(err) });
+                return error.InvalidArgs;
+            };
         }
         c.tp_world = inferred_tp;
         c.gpu_idx = gpu_list.items[0];
@@ -1380,6 +1413,10 @@ pub fn resolveGpuList(c: *CliConfig, allocator: std.mem.Allocator, out: anytype)
                 try out.print("Error: --tp {d} requires explicit --gpus <id,id,...> (or HIX2_GPUS)\n", .{req_tp});
                 return error.InvalidArgs;
             }
+        }
+        if (c.pp_world > 1) {
+            try out.print("Error: --pp {d} requires explicit --gpus <id,id,...> (or HIX2_GPUS)\n", .{c.pp_world});
+            return error.InvalidArgs;
         }
         if (c.run_test_qwen4_tp or c.run_test_tp or c.run_test_p2p) {
             try out.print("Error: multi-GPU suites (tp, p2p, qwen4-tp) require explicit --gpus <id,id,...> (or HIX2_GPUS)\n", .{});
@@ -2576,6 +2613,65 @@ test "applyArgs parses --tp including non-power-of-2 TP=3 and rejects mismatches
         &.{ "serve", "/tmp/q.hix2pack", "--tp", "abc" },
     };
     for (bad_tp) |argv| {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = argv };
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+}
+
+test "applyArgs parses --pp and --pp-splits and enforces TP * PP == gpus.len" {
+    var discard_buf: [512]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q.hix2pack", "--gpus", "1,2,3", "--pp", "3", "--pp-splits", "14,13,13" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(@as(u32, 3), c.pp_world);
+        try std.testing.expectEqualStrings("14,13,13", c.pp_splits_csv.?);
+        const gpus = try resolveGpuList(&c, std.testing.allocator, &dw);
+        defer std.testing.allocator.free(gpus);
+        try std.testing.expectEqual(@as(usize, 3), gpus.len);
+        try std.testing.expectEqual(@as(u32, 1), c.tp_world);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q.hix2pack", "--gpus", "1,2,3,4", "--pp=2" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        const gpus = try resolveGpuList(&c, std.testing.allocator, &dw);
+        defer std.testing.allocator.free(gpus);
+        try std.testing.expectEqual(@as(u32, 2), c.tp_world);
+        try std.testing.expectEqual(@as(u32, 2), c.pp_world);
+    }
+    // Non-divisible TP * PP != gpus.len rejected.
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q.hix2pack", "--gpus", "1,2,3,4", "--pp", "3" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, resolveGpuList(&c, std.testing.allocator, &dw));
+    }
+    // Wrong --pp-splits count rejected at resolve time.
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q.hix2pack", "--gpus", "1,2,3", "--pp", "3", "--pp-splits", "20,20" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, resolveGpuList(&c, std.testing.allocator, &dw));
+    }
+    // Out-of-range --pp rejected.
+    const bad_pp = [_][]const []const u8{
+        &.{ "serve", "/tmp/q.hix2pack", "--pp", "0" },
+        &.{ "serve", "/tmp/q.hix2pack", "--pp", "99" },
+        &.{ "serve", "/tmp/q.hix2pack", "--pp", "abc" },
+        &.{ "serve", "/tmp/q.hix2pack", "--pp-splits", "   " },
+    };
+    for (bad_pp) |argv| {
         var c = CliConfig{};
         var it = SliceArgIter{ .items = argv };
         dw = std.Io.Writer.fixed(&discard_buf);

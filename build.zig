@@ -2619,6 +2619,13 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_p2p_zero_u32", .max_vgprs = "16", .forbid_insns = &.{"flat_load_"} },
     });
 
+    // Pipeline Parallel (PP=N) Wave32 P2P Stage Handoff Module
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/p2p_pp_handoff.hip", "p2p_pp_handoff", isa_audit_step, &.{
+        .{ .name = "hix2_pp_push_act", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "buffer_store_dwordx4|buffer_store_b128" }, .forbid_insns = &.{"flat_load_|flat_store_|v_movrel"} },
+        .{ .name = "hix2_pp_wait_recv", .max_vgprs = "64", .require_insns = &.{"s_sleep"}, .forbid_insns = &.{"flat_load_|flat_store_|v_movrel"} },
+        .{ .name = "hix2_pp_token_writeback", .max_vgprs = "32", .require_insns = &.{ "s_waitcnt_vscnt", "buffer_store_dword|buffer_store_b32" }, .forbid_insns = &.{"flat_load_|flat_store_|v_movrel"} },
+    });
+
     // DeepSeek-V4.1 RDNA kernels
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_mhc.hip", "dsv41_mhc", isa_audit_step, &.{
         .{ .name = "hix2_ds41_embed_gather", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -2786,6 +2793,7 @@ fn buildMetalModule(
     const dep_headers = [_][]const u8{
         "abi/hix2_abi.h",
         "abi/common/hix2_common_abi.h",
+        "abi/common/hix2_pp_abi.h",
         "abi/common/hix2_quant_abi.h",
         "abi/common/hix2_exlr8_abi.h",
         "abi/common/hix2_hi2_v7_abi.h",
@@ -3646,6 +3654,15 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&kir_verify_graph.step);
     test_step.dependOn(&b.addRunArtifact(kir_tests).step);
     test_step.dependOn(&b.addRunArtifact(tp_policy_tests).step);
+    const pp_plan_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/sched/pp_plan.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    pp_plan_tests.use_llvm = true;
+    test_step.dependOn(&b.addRunArtifact(pp_plan_tests).step);
     const main_test_step = b.step("main-test", "Run host main unit tests");
     main_test_step.dependOn(&b.addRunArtifact(main_tests).step);
     if (target.result.os.tag == .linux) {

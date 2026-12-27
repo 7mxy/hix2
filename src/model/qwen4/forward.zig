@@ -24,6 +24,7 @@ const prof_mod = @import("../../sched/prof.zig");
 const cpu_moe = @import("../../cpu/moe_expert.zig");
 const cpu_tail = @import("../../cpu/cpu_tail.zig");
 const step_pipeline = @import("../../sched/step_pipeline.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const moe_adaptive_skip = @import("../moe_adaptive_skip.zig");
 const hi2_cache_hint = @import("../../gpu/hi2_cache_hint.zig");
@@ -8296,7 +8297,138 @@ pub const CapturePatchData = struct {
     base_bank: u32 = 0,
     glp_alphas_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     glp_masks_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    pp_seq: u32 = 0,
+    pp_slot: u32 = 0,
+    pp_in_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    pp_in_flag_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    pp_out_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    pp_out_flag_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
 };
+
+inline fn recordPpHandoffPatches(g: *aql_graph.AqlGraph, is_out: bool, is_wait: bool) !void {
+    const dir_idx: u16 = if (is_out) 1 else 0;
+    try g.recordPatch(0, @offsetOf(abi.Hix2PpHandoffArgs, "seq"), .pp_seq_u32);
+    try g.recordPatch(0, @offsetOf(abi.Hix2PpHandoffArgs, "slot"), .pp_slot_u32);
+    const stage_off: usize = if (is_wait)
+        @offsetOf(abi.Hix2PpHandoffArgs, "src_va")
+    else
+        @offsetOf(abi.Hix2PpHandoffArgs, "dst_stage_va");
+    const flag_off: usize = if (is_wait)
+        @offsetOf(abi.Hix2PpHandoffArgs, "local_flag_va")
+    else
+        @offsetOf(abi.Hix2PpHandoffArgs, "dst_flag_va");
+    try g.recordPatch(dir_idx, stage_off, .pp_stage_va_u64);
+    try g.recordPatch(dir_idx, flag_off, .pp_flag_va_u64);
+}
+
+inline fn hasPeerMappedPpOut0(self: anytype) bool {
+    if (comptime !@hasField(@TypeOf(self.*), "pp_out")) return false;
+    if (self.pp_out[0]) |pp_ret| return pp_ret.peer_mapped;
+    return false;
+}
+
+fn submitPpTokenWritebackIfConfigured(
+    self: anytype,
+    rk0_q: hal.QueueHandle,
+    out_tok_base_va: u64,
+    n_sample: u32,
+    opts: hal.DispatchOpts,
+    active_capture: bool,
+    active_graph0: ?*aql_graph.AqlGraph,
+) !bool {
+    if (comptime !@hasField(@TypeOf(self.*), "pp_out")) return false;
+    if (self.pp_out[0]) |pp_ret| {
+        if (!pp_ret.peer_mapped) return error.Unsupported;
+        const pp_seq_wb: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
+            (if (self.pp_seq == 0) 1 else self.pp_seq)
+        else
+            1;
+        try pp_ret.submitTokenWriteback(rk0_q, pp_seq_wb, out_tok_base_va, n_sample, opts);
+        if (active_capture) {
+            if (active_graph0) |g| try recordPpHandoffPatches(g, true, false);
+        }
+        return true;
+    }
+    return false;
+}
+
+inline fn splitPreSegIndex(l: usize, layer_start: usize) usize {
+    return 2 * (l - layer_start);
+}
+
+const PpChannelPresence = struct {
+    has_in: bool,
+    has_out: bool,
+};
+
+fn validatePpStageChannels(
+    self: anytype,
+    w: usize,
+    pp_stage: pp_plan.StageSlice,
+) !PpChannelPresence {
+    var has_in = false;
+    if (comptime @hasField(@TypeOf(self.*), "pp_in")) {
+        for (0..w) |r| {
+            if (self.pp_in[r] != null) has_in = true;
+        }
+        if (!pp_stage.has_embed) {
+            for (0..w) |r| {
+                if (self.pp_in[r] == null) return error.InvalidTpWorld;
+            }
+            has_in = w > 0;
+        }
+    } else if (!pp_stage.has_embed) {
+        return error.InvalidTpWorld;
+    }
+
+    var has_out = false;
+    if (comptime @hasField(@TypeOf(self.*), "pp_out")) {
+        for (0..w) |r| {
+            if (self.pp_out[r] != null) has_out = true;
+        }
+        if (!pp_stage.has_head) {
+            for (0..w) |r| {
+                if (self.pp_out[r] == null) return error.InvalidTpWorld;
+            }
+            has_out = w > 0;
+        }
+    } else if (!pp_stage.has_head) {
+        return error.InvalidTpWorld;
+    }
+
+    return .{ .has_in = has_in, .has_out = has_out };
+}
+
+fn validatePpTokenReturnMode(
+    self: anytype,
+    w: usize,
+    pp_stage: pp_plan.StageSlice,
+    n_sample: u32,
+    any_stochastic: bool,
+) !void {
+    if (comptime !@hasField(@TypeOf(self.*), "pp_out")) return;
+    if (!pp_stage.has_head) return;
+    if (self.pp_out[0]) |pp_ret| {
+        if (!pp_ret.peer_mapped) return error.Unsupported;
+        if (w > 1 and n_sample > 0 and any_stochastic) return error.Unsupported;
+    }
+}
+
+fn checkPpRecvTimeouts(
+    self: anytype,
+    w: usize,
+    pp_stage: pp_plan.StageSlice,
+    pp_has_in: bool,
+    pp_seq_cur: u32,
+) !void {
+    if (comptime !@hasField(@TypeOf(self.*), "pp_in")) return;
+    if (pp_stage.has_embed or !pp_has_in) return;
+    for (0..w) |r| {
+        if (self.pp_in[r]) |ch_in| {
+            try ch_in.checkWaitTimeout(pp_seq_cur);
+        }
+    }
+}
 
 fn buildRankPatchCtx(self: anytype, r: usize, pd: CapturePatchData) aql_graph.PatchContext {
     const ple_base: u64 = if (pd.ple_async_active) self.ple_worker.ple_stage_vas[r][pd.ple_buf_used] else 0;
@@ -8313,6 +8445,12 @@ fn buildRankPatchCtx(self: anytype, r: usize, pd: CapturePatchData) aql_graph.Pa
         .base_bank = pd.base_bank,
         .glp_alphas_va = pd.glp_alphas_vas[r],
         .glp_masks_va = pd.glp_masks_vas[r],
+        .pp_seq = pd.pp_seq,
+        .pp_slot = pd.pp_slot,
+        .pp_in_stage_va = pd.pp_in_stage_vas[r],
+        .pp_in_flag_va = pd.pp_in_flag_vas[r],
+        .pp_out_stage_va = pd.pp_out_stage_vas[r],
+        .pp_out_flag_va = pd.pp_out_flag_vas[r],
     };
 }
 
@@ -8724,6 +8862,7 @@ fn submitFinalLmHeadAndSample(
                 first_s2 = false;
             }
         }
+        _ = try submitPpTokenWritebackIfConfigured(self, rk.q, out_tok_base_va, n_sample, q_pipe, active_capture.*, active_graphs[0]);
         if (active_capture.*) {
             try finishCapturedGraphsWithSigs(self, 1, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, sig_arr, !use_split_head);
         } else {
@@ -8780,13 +8919,21 @@ fn submitFinalLmHeadAndSample(
         }
         if (active_capture.*) {
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], null);
+            _ = try submitPpTokenWritebackIfConfigured(self, self.rankAt(0).q, out_tok_vas[0], n_sample, q_pipe, true, active_graphs[0]);
             try finishCapturedGraphsWithSigs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, sig_arr, !use_split_head);
+        } else if (hasPeerMappedPpOut0(self)) {
+            try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], null);
+            _ = try submitPpTokenWritebackIfConfigured(self, self.rankAt(0).q, out_tok_vas[0], n_sample, q_pipe, false, null);
+            for (0..w) |r| {
+                try self.device.submitBarrier(self.rankAt(r).q, &.{}, sig_arr[r]);
+            }
         } else {
             var tp_sigs_val: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
             for (0..w) |r| tp_sigs_val[r] = sig_arr[r].*;
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], tp_sigs_val[0..w]);
         }
     } else {
+        if (hasPeerMappedPpOut0(self)) return error.Unsupported;
         if (all_staged) {
             for (0..w) |r| {
                 const rk = self.rankAt(r);
@@ -9836,6 +9983,46 @@ fn forwardBatchImpl(
         }
     }
 
+    const pp_stage: pp_plan.StageSlice = if (comptime @hasField(@TypeOf(self.*), "pp_stage"))
+        (self.pp_stage orelse pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len)))
+    else
+        pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len));
+    const pp_ch = try validatePpStageChannels(self, w, pp_stage);
+    try validatePpTokenReturnMode(self, w, pp_stage, n_sample, any_stochastic);
+    const pp_has_in = pp_ch.has_in;
+    const pp_has_out = pp_ch.has_out;
+    const pp_seq_cur: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
+        (if (self.pp_seq == 0) 1 else self.pp_seq)
+    else
+        1;
+    var pp_seq_used = false;
+    defer if (pp_seq_used) {
+        if (comptime @hasField(@TypeOf(self.*), "pp_seq")) {
+            _ = self.advancePpSeq();
+        }
+    };
+    var pp_in_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var pp_in_flag_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var pp_out_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var pp_out_flag_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    if (comptime @hasField(@TypeOf(self.*), "pp_in")) {
+        for (0..w) |r| {
+            if (self.pp_in[r]) |ch| {
+                pp_in_stage_vas[r] = ch.stageSlotVaLocal(pp_seq_cur);
+                pp_in_flag_vas[r] = ch.flagVaLocal(pp_seq_cur);
+            }
+        }
+    }
+    if (comptime @hasField(@TypeOf(self.*), "pp_out")) {
+        for (0..w) |r| {
+            if (self.pp_out[r]) |ch| {
+                pp_out_stage_vas[r] = ch.stageSlotVaRemote(pp_seq_cur);
+                pp_out_flag_vas[r] = ch.flagVaRemote(pp_seq_cur);
+            }
+        }
+    }
+    const pp_slot_cur: u32 = pp_seq_cur % abi.HIX2_PP_MAX_SLOTS;
+
     const patch_len: usize = if (can_use_graph) items.len else 0;
     const patch_data = CapturePatchData{
         .pos = pos_arr[0..patch_len],
@@ -9843,6 +10030,12 @@ fn forwardBatchImpl(
         .rand = rand_arr[0..patch_len],
         .temp = temp_arr[0..patch_len],
         .top_p = top_p_arr[0..patch_len],
+        .pp_seq = if (pp_has_in or pp_has_out) pp_seq_cur else 0,
+        .pp_slot = pp_slot_cur,
+        .pp_in_stage_vas = pp_in_stage_vas,
+        .pp_in_flag_vas = pp_in_flag_vas,
+        .pp_out_stage_vas = pp_out_stage_vas,
+        .pp_out_flag_vas = pp_out_flag_vas,
         .top_k = top_k_arr[0..patch_len],
         .rope_delta = rope_delta_arr[0..patch_len],
         .ple_async_active = ple_async_active,
@@ -9948,6 +10141,7 @@ fn forwardBatchImpl(
                 }
                 self.graph_hits += 1;
                 graph_replayed = true;
+                if (pp_has_in or pp_has_out) pp_seq_used = true;
                 if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&mrc.entries[0].graph, false);
             } else {
                 const use_chain_for_m = util.env.getAqlChainEnabled() and m_tot >= 1 and m_tot <= hal.MAX_AQL_CHAIN_M;
@@ -9969,7 +10163,7 @@ fn forwardBatchImpl(
     steer_ctx.active_graphs_ptr = &active_graphs;
     steer_ctx.capturing_ptr = &active_capture;
 
-    var can_async_commit = want_async_submit;
+    var can_async_commit = want_async_submit and (pp_stage.has_embed or !pp_has_in);
     if (!graph_replayed) {
         var mrope_src: ?[]const u32 = null;
         var vis_cnt: usize = 0;
@@ -10025,10 +10219,24 @@ fn forwardBatchImpl(
             try beginSplitSegmentCapture(self, w, &split_plans, 0, &active_capture, &tp_capturing, &active_graphs);
             split_any_cap = true;
         }
+        const act_bytes: u32 = @intCast(@as(usize, m_tot) * @as(usize, HC * H) * 2);
+
         if (!seg0_split_hit) {
             for (0..w) |r| {
                 if (!tp_capturing[r]) submitted_work[r] = true;
                 const rk = self.rankAt(r);
+                if (!pp_stage.has_embed) {
+                    if (pp_has_in) {
+                        if (self.pp_in[r]) |ch_in| {
+                            try ch_in.submitWaitRecv(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
+                            pp_seq_used = true;
+                            if (active_capture) {
+                                if (active_graphs[r]) |g| try recordPpHandoffPatches(g, false, true);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (mrope_src) |mp| {
                     const bytes = std.mem.sliceAsBytes(mp);
                     if (bytes.len > rk.scratch.mrope_pos.size) return error.InvalidPromptLength;
@@ -10106,7 +10314,9 @@ fn forwardBatchImpl(
                 try active_graphs[0].?.markPhase(@backingInt(prof_mod.PhaseId.embed_hc));
             }
         }
-        const num_layers = self.w.layers.len;
+        const layer_start: usize = @intCast(pp_stage.layer_start);
+        const layer_end: usize = @intCast(pp_stage.layer_end);
+        const num_layers = layer_end;
         use_dual_stage = (self.w.expert_pager != null) and !use_split_graph and !active_capture and
             (verify_opt == null) and (m_tot >= 128) and !self.rankAt(0).w.sh.moe_ep;
         if (use_dual_stage) {
@@ -10128,7 +10338,7 @@ fn forwardBatchImpl(
                 try self.rankAt(r).w.expert_pager.?.drainAllPoolsAndUnpin();
             }
             for (0..w) |r| {
-                try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(0);
+                try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(layer_start);
             }
         }
         if (m_tot >= 128 and self.w.expert_pager != null) {
@@ -10143,25 +10353,27 @@ fn forwardBatchImpl(
                 });
             }
         }
-        for (0..num_layers) |l| {
+        for (layer_start..layer_end) |l| {
             if (use_dual_stage and l + 1 < num_layers) {
                 for (0..w) |r| {
                     try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(l + 1);
                 }
             }
-            const skip_pre = use_split_graph and ((l == 0 and seg0_split_hit) or (l > 0 and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], 2 * l)));
+            const seg_pre = splitPreSegIndex(l, layer_start);
+            const skip_pre = use_split_graph and ((l == layer_start and seg0_split_hit) or (l > layer_start and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], seg_pre)));
             if (skip_pre) {
-                try replaySplitSegment(self, w, &split_plans, 2 * l, patch_data, .drain_sig, &submitted_work);
+                try replaySplitSegment(self, w, &split_plans, seg_pre, patch_data, .drain_sig, &submitted_work);
+                if (l == layer_start and pp_has_in) pp_seq_used = true;
                 split_any_hit = true;
             } else {
-                if (use_split_graph and l > 0) {
-                    try beginSplitSegmentCapture(self, w, &split_plans, 2 * l, &active_capture, &tp_capturing, &active_graphs);
+                if (use_split_graph and l > layer_start) {
+                    try beginSplitSegmentCapture(self, w, &split_plans, seg_pre, &active_capture, &tp_capturing, &active_graphs);
                     split_any_cap = true;
                 }
                 if (!active_capture) {
                     for (0..w) |r| submitted_work[r] = true;
                 }
-                if (l > 0 and steer_ctx.active and self.steer.?.plan.hook_point == .hc_fold_pre_engram) {
+                if (l > layer_start and steer_ctx.active and self.steer.?.plan.hook_point == .hc_fold_pre_engram) {
                     try submitSteerSite(self, steer_ctx, l - 1, m_tot, w, false, io_slot);
                 }
                 const no_ple = (self.w.layers[l].ple == null);
@@ -10302,7 +10514,7 @@ fn forwardBatchImpl(
                 0
             else if (!is_last_layer and !next_has_ple)
                 self.rankAt(0).w.layers[l + 1].attn_hc.norm.va
-            else if (is_last_layer and verify_opt != null and w == 1)
+            else if (is_last_layer and pp_stage.has_head and verify_opt != null and w == 1)
                 self.rankAt(0).w.final_hc_norm.va
             else
                 0;
@@ -10313,7 +10525,7 @@ fn forwardBatchImpl(
                 }
                 var post_state = MoePreRouterState{};
                 const paged_res = try preparePagedLayerExperts(self, l, m_tot, w, verify_opt != null, &post_state);
-                const seg_post = 2 * l + 1;
+                const seg_post = splitPreSegIndex(l, layer_start) + 1;
                 if (paged_res == .all_resident and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], seg_post)) {
                     try replaySplitSegment(self, w, &split_plans, seg_post, patch_data, .none, &submitted_work);
                     split_any_hit = true;
@@ -10348,6 +10560,63 @@ fn forwardBatchImpl(
             }
         }
 
+        if (!pp_stage.has_head) {
+            var any_host_bounce = false;
+            if (pp_has_out) {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    if (self.pp_out[r]) |ch_out| {
+                        pp_seq_used = true;
+                        if (ch_out.peer_mapped) {
+                            try ch_out.submitPushAct(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
+                            if (active_capture) {
+                                if (active_graphs[r]) |g| try recordPpHandoffPatches(g, true, false);
+                            }
+                        } else {
+                            any_host_bounce = true;
+                        }
+                    }
+                }
+            }
+            if (active_capture) {
+                try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .step_sig, true);
+                if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&tp_entries[0].graph, true);
+            } else {
+                for (0..w) |r| {
+                    submitted_work[r] = true;
+                    const rk = self.rankAt(r);
+                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+            }
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                submitted_work[r] = false;
+                if (!pp_stage.has_embed and pp_has_in) {
+                    if (self.pp_in[r]) |ch_in| {
+                        try ch_in.checkWaitTimeout(pp_seq_cur);
+                    }
+                }
+                if (any_host_bounce) {
+                    if (self.pp_out[r]) |ch_out| {
+                        if (!ch_out.peer_mapped) {
+                            try ch_out.copyViaHostStaging(pp_seq_cur, rk.scratch_arena.buf, rk.scratch.s.offset, act_bytes);
+                        }
+                    }
+                }
+                if (rk.w.expert_pager) |*ep| {
+                    if (use_dual_stage) try ep.drainPrefillColdStage(rk.q);
+                    ep.unpinAllLayers();
+                    try ep.maybeRebalance();
+                }
+            }
+            self.chunk_inflight = .{ false, false };
+            _ = try waitPleTimed(self, &ple_async_active);
+            if (use_split_graph) {
+                try finishSplitGraphStep(self, split_plans[0], &graph_sink_opt, split_any_cap, split_any_hit, &graph_replayed);
+            }
+            return;
+        }
         if (verify_opt) |vo| {
             try submitVerifyHeadAndFinish(
                 self,
@@ -10366,6 +10635,7 @@ fn forwardBatchImpl(
             );
         } else if (n_sample == 0) {
             const can_defer_wait = (!active_capture) and (!self.mtp_capture_sync or self.prefill_mtp_handoff) and (!self.dflash2_capture_active) and
+                (pp_stage.has_embed or !pp_has_in) and
                 (prof_opt == null or !prof_opt.?.wantPhases()) and
                 (self.w.expert_pager == null) and
                 (self.cpu_tail == null) and
@@ -10405,6 +10675,7 @@ fn forwardBatchImpl(
                     try ep.maybeRebalance();
                 }
             }
+            try checkPpRecvTimeouts(self, w, pp_stage, pp_has_in, pp_seq_cur);
             self.chunk_inflight = .{ false, false };
             const ple_ns_chunk = try waitPleTimed(self, &ple_async_active);
             if (use_split_graph) {
@@ -10423,6 +10694,7 @@ fn forwardBatchImpl(
             for (0..w) |r| sync_sig_arr[r] = self.rankAt(r).sig;
             const head_sigs = if (can_async_commit) &async_sig_arr else &sync_sig_arr;
             try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, io_slot, head_sigs, &active_capture, &tp_capturing, &submitted_work, &active_graphs, &split_plans, patch_data, &split_any_hit, &split_any_cap);
+            if (pp_has_out and (w == 1 or !any_stochastic)) pp_seq_used = true;
         }
         if (use_split_graph) {
             try finishSplitGraphStep(self, split_plans[0], &graph_sink_opt, split_any_cap, split_any_hit, &graph_replayed);
@@ -10437,6 +10709,7 @@ fn forwardBatchImpl(
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
             submitted_work[r] = false;
         }
+        try checkPpRecvTimeouts(self, w, pp_stage, pp_has_in, pp_seq_cur);
         self.chunk_inflight = .{ false, false };
         if (ple_async_active) {
             ple_async_active = false;
@@ -10477,6 +10750,7 @@ fn forwardBatchImpl(
     }
 
     try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, io_slot, any_stochastic, &ple_async_active, &submitted_work);
+    try checkPpRecvTimeouts(self, w, pp_stage, pp_has_in, pp_seq_cur);
     if (use_dual_stage) {
         for (0..w) |r| {
             const rk = self.rankAt(r);
@@ -10933,4 +11207,235 @@ test "resolveQsaSpotlightKvArgs routes ws, compacted stage, in-ring stage, ring 
     try std.testing.expectEqual(@as(u64, 0), paged.kv_host_pool_va);
     try std.testing.expectEqual(@as(u64, 0), paged.kv_res_va);
     try std.testing.expectEqual(@as(u64, 0x4000), paged.bt_va);
+}
+
+test "splitPreSegIndex maps each PP stage's first layer to segment 0 so seg0_split_hit replays PP receive" {
+    const plan = try pp_plan.planStages(40, 1, 3, 3, .{}, null);
+    for (plan.slice()) |st| {
+        try std.testing.expectEqual(@as(usize, 0), splitPreSegIndex(st.layer_start, st.layer_start));
+        var l: usize = st.layer_start;
+        var expect_pre: usize = 0;
+        while (l < st.layer_end) : (l += 1) {
+            const pre = splitPreSegIndex(l, st.layer_start);
+            try std.testing.expectEqual(expect_pre, pre);
+            try std.testing.expectEqual(expect_pre + 1, pre + 1);
+            expect_pre += 2;
+        }
+    }
+}
+
+test "buildRankPatchCtx isolates per-rank PP channel VAs across TP ranks" {
+    var pd = CapturePatchData{
+        .pos = &.{},
+        .tok_len = &.{},
+        .rand = &.{},
+        .temp = &.{},
+        .top_p = &.{},
+        .top_k = &.{},
+        .rope_delta = &.{},
+        .ple_async_active = false,
+        .ple_buf_used = 0,
+        .ple_e_stride = 0,
+        .pp_seq = 5,
+        .pp_slot = 1,
+    };
+    pd.pp_in_stage_vas[0] = 0x1000_0000;
+    pd.pp_in_stage_vas[1] = 0x1100_0000;
+    pd.pp_in_flag_vas[0] = 0x2000_0040;
+    pd.pp_in_flag_vas[1] = 0x2100_0040;
+    pd.pp_out_stage_vas[0] = 0x3000_0000;
+    pd.pp_out_stage_vas[1] = 0x3100_0000;
+    pd.pp_out_flag_vas[0] = 0x4000_0040;
+    pd.pp_out_flag_vas[1] = 0x4100_0040;
+
+    const Dummy = struct {
+        ple_worker: struct { ple_stage_vas: [abi.HIX2_TP_MAX_WORLD][2]u64 = @splat(@splat(0)) } = .{},
+    };
+    var dummy = Dummy{};
+    const ctx0 = buildRankPatchCtx(&dummy, 0, pd);
+    const ctx1 = buildRankPatchCtx(&dummy, 1, pd);
+    try std.testing.expectEqual(@as(u64, 0x1000_0000), ctx0.pp_in_stage_va);
+    try std.testing.expectEqual(@as(u64, 0x1100_0000), ctx1.pp_in_stage_va);
+    try std.testing.expectEqual(@as(u64, 0x2000_0040), ctx0.pp_in_flag_va);
+    try std.testing.expectEqual(@as(u64, 0x2100_0040), ctx1.pp_in_flag_va);
+    try std.testing.expectEqual(@as(u64, 0x3000_0000), ctx0.pp_out_stage_va);
+    try std.testing.expectEqual(@as(u64, 0x3100_0000), ctx1.pp_out_stage_va);
+    try std.testing.expectEqual(@as(u64, 0x4000_0040), ctx0.pp_out_flag_va);
+    try std.testing.expectEqual(@as(u64, 0x4100_0040), ctx1.pp_out_flag_va);
+    try std.testing.expect(ctx0.pp_out_stage_va != ctx1.pp_out_stage_va);
+    try std.testing.expect(ctx0.pp_out_flag_va != ctx1.pp_out_flag_va);
+}
+
+test "checkPpRecvTimeouts checks final head stage and skips embed stage" {
+    const FakeChan = struct {
+        fail_seq: u32,
+        checked: bool = false,
+        fn checkWaitTimeout(self: *@This(), seq: u32) !void {
+            self.checked = true;
+            if (seq == self.fail_seq) return error.Timeout;
+        }
+    };
+    const Dummy = struct {
+        pp_in: [abi.HIX2_TP_MAX_WORLD]?*FakeChan = @splat(null),
+    };
+    var ch = FakeChan{ .fail_seq = 7 };
+    var dummy = Dummy{};
+    dummy.pp_in[0] = &ch;
+
+    const embed_stage = pp_plan.StageSlice{
+        .stage_idx = 0,
+        .pp_world = 2,
+        .layer_start = 0,
+        .layer_end = 1,
+        .has_embed = true,
+        .has_head = false,
+    };
+    const head_stage = pp_plan.StageSlice{
+        .stage_idx = 1,
+        .pp_world = 2,
+        .layer_start = 1,
+        .layer_end = 2,
+        .has_embed = false,
+        .has_head = true,
+    };
+
+    try checkPpRecvTimeouts(&dummy, 1, embed_stage, true, 7);
+    try std.testing.expect(!ch.checked);
+    try checkPpRecvTimeouts(&dummy, 1, head_stage, false, 7);
+    try std.testing.expect(!ch.checked);
+    try checkPpRecvTimeouts(&dummy, 1, head_stage, true, 6);
+    try std.testing.expect(ch.checked);
+    try std.testing.expectError(error.Timeout, checkPpRecvTimeouts(&dummy, 1, head_stage, true, 7));
+}
+
+test "validatePpStageChannels requires pp_in on non-embed and pp_out on non-head stages" {
+    const FakeChan = struct {};
+    const Dummy = struct {
+        pp_in: [abi.HIX2_TP_MAX_WORLD]?*FakeChan = @splat(null),
+        pp_out: [abi.HIX2_TP_MAX_WORLD]?*FakeChan = @splat(null),
+    };
+    var ch = FakeChan{};
+
+    const full = pp_plan.StageSlice.fullModel(4);
+    const stage0 = pp_plan.StageSlice{ .stage_idx = 0, .pp_world = 3, .layer_start = 0, .layer_end = 1, .has_embed = true, .has_head = false };
+    const mid = pp_plan.StageSlice{ .stage_idx = 1, .pp_world = 3, .layer_start = 1, .layer_end = 2, .has_embed = false, .has_head = false };
+    const last = pp_plan.StageSlice{ .stage_idx = 2, .pp_world = 3, .layer_start = 2, .layer_end = 4, .has_embed = false, .has_head = true };
+
+    var d = Dummy{};
+    const full_res = try validatePpStageChannels(&d, 2, full);
+    try std.testing.expect(!full_res.has_in and !full_res.has_out);
+
+    // All-null must fail closed for partial stages.
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 1, stage0));
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 1, mid));
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 1, last));
+
+    // Stage 0 with only rank 0 wired fails closed when TP=2.
+    d.pp_out[0] = &ch;
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 2, stage0));
+    const s0_ok = try validatePpStageChannels(&d, 1, stage0);
+    try std.testing.expect(!s0_ok.has_in and s0_ok.has_out);
+
+    // Middle stage needs both pp_in and pp_out across all TP ranks.
+    d.pp_in[0] = &ch;
+    const mid_ok = try validatePpStageChannels(&d, 1, mid);
+    try std.testing.expect(mid_ok.has_in and mid_ok.has_out);
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 2, mid));
+    d.pp_in[1] = &ch;
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 2, mid));
+    d.pp_out[1] = &ch;
+    const mid_tp2_ok = try validatePpStageChannels(&d, 2, mid);
+    try std.testing.expect(mid_tp2_ok.has_in and mid_tp2_ok.has_out);
+
+    // Last stage requires pp_in across all TP ranks, pp_out optional.
+    d.pp_out = @splat(null);
+    const last_ok = try validatePpStageChannels(&d, 2, last);
+    try std.testing.expect(last_ok.has_in and !last_ok.has_out);
+}
+
+test "submitPpTokenWritebackIfConfigured writes back on pp_out[0] for TP>1 head stage" {
+    const FakeOut = struct {
+        peer_mapped: bool,
+        called: bool = false,
+        last_seq: u32 = 0,
+        last_va: u64 = 0,
+        last_n: u32 = 0,
+        fn submitTokenWriteback(
+            self: *@This(),
+            _: hal.QueueHandle,
+            seq: u32,
+            va: u64,
+            n: u32,
+            _: hal.DispatchOpts,
+        ) !void {
+            self.called = true;
+            self.last_seq = seq;
+            self.last_va = va;
+            self.last_n = n;
+        }
+    };
+    const Dummy = struct {
+        pp_out: [abi.HIX2_TP_MAX_WORLD]?*FakeOut = @splat(null),
+        pp_seq: u32 = 9,
+    };
+    var out = FakeOut{ .peer_mapped = true };
+    var d = Dummy{};
+    const q = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+    const opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+
+    try std.testing.expect(!hasPeerMappedPpOut0(&d));
+    try std.testing.expect(!(try submitPpTokenWritebackIfConfigured(&d, q, 0x5000_0000, 2, opts, false, null)));
+
+    d.pp_out[0] = &out;
+    out.peer_mapped = false;
+    try std.testing.expect(!hasPeerMappedPpOut0(&d));
+    try std.testing.expectError(error.Unsupported, submitPpTokenWritebackIfConfigured(&d, q, 0x5000_0000, 2, opts, false, null));
+    try std.testing.expect(!out.called);
+
+    out.peer_mapped = true;
+    try std.testing.expect(hasPeerMappedPpOut0(&d));
+    try std.testing.expect(try submitPpTokenWritebackIfConfigured(&d, q, 0x5000_0000, 2, opts, false, null));
+    try std.testing.expect(out.called);
+    try std.testing.expectEqual(@as(u32, 9), out.last_seq);
+    try std.testing.expectEqual(@as(u64, 0x5000_0000), out.last_va);
+    try std.testing.expectEqual(@as(u32, 2), out.last_n);
+}
+
+test "validatePpTokenReturnMode rejects TP>1 stochastic sampling with peer-mapped pp_out[0]" {
+    const FakeOut = struct { peer_mapped: bool };
+    const Dummy = struct {
+        pp_out: [abi.HIX2_TP_MAX_WORLD]?*FakeOut = @splat(null),
+    };
+    var out = FakeOut{ .peer_mapped = true };
+    var d = Dummy{};
+    const head_stage = pp_plan.StageSlice{
+        .stage_idx = 1,
+        .pp_world = 2,
+        .layer_start = 4,
+        .layer_end = 8,
+        .has_embed = false,
+        .has_head = true,
+    };
+    const mid_stage = pp_plan.StageSlice{
+        .stage_idx = 1,
+        .pp_world = 3,
+        .layer_start = 4,
+        .layer_end = 8,
+        .has_embed = false,
+        .has_head = false,
+    };
+
+    try validatePpTokenReturnMode(&d, 2, head_stage, 1, true);
+    d.pp_out[0] = &out;
+    try std.testing.expectError(error.Unsupported, validatePpTokenReturnMode(&d, 2, head_stage, 1, true));
+    try validatePpTokenReturnMode(&d, 2, head_stage, 1, false);
+    try validatePpTokenReturnMode(&d, 2, head_stage, 0, true);
+    try validatePpTokenReturnMode(&d, 1, head_stage, 1, true);
+    try validatePpTokenReturnMode(&d, 2, mid_stage, 1, true);
+    out.peer_mapped = false;
+    try std.testing.expectError(error.Unsupported, validatePpTokenReturnMode(&d, 2, head_stage, 1, false));
+    try std.testing.expectError(error.Unsupported, validatePpTokenReturnMode(&d, 1, head_stage, 1, false));
+    try std.testing.expectError(error.Unsupported, validatePpTokenReturnMode(&d, 2, head_stage, 1, true));
+    // Non-head stages bounce activations via copyViaHostStaging and remain allowed.
+    try validatePpTokenReturnMode(&d, 2, mid_stage, 1, true);
 }

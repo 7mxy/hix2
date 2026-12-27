@@ -299,6 +299,7 @@ pub fn main(init: std.process.Init) !void {
         try cli_args.printUsage(cli.command, out);
         return;
     }
+    try rejectUnwiredPp(cli.pp_world, cli.pp_splits_csv, cli.run_test_server or cli.isServe() or cli.command == .@"test" or cli.command == .bench or cli.command == .quality, out);
 
     if (cli.command == .@"init-config") {
         try cli_init_config.run(allocator, io, em.get("HOME"), .{
@@ -1251,6 +1252,26 @@ pub fn main(init: std.process.Init) !void {
     _ = elf_hsaco;
 }
 
+fn rejectUnwiredPp(pp_world: u32, pp_splits_csv: ?[]const u8, is_exec_cmd: bool, out: anytype) !void {
+    if (!is_exec_cmd) return;
+    if (pp_world > 1 or pp_splits_csv != null) {
+        try out.print("Error: --pp {d} is not yet wired into multi-stage serve/test execution (omit --pp or use --pp 1 until §10O PR 2 wires the multi-stage coordinator)\n", .{pp_world});
+        return error.InvalidArgs;
+    }
+}
+
+test "rejectUnwiredPp fails closed on --pp > 1 or --pp-splits while allowing default PP=1" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try rejectUnwiredPp(1, null, true, &w);
+    try rejectUnwiredPp(3, "14,13,13", false, &w);
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(3, null, true, &w));
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(1, "40", true, &w));
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(3, "14,13,13", true, &w));
+}
+
 test {
     _ = deepseek_mxfp_moe_test;
     _ = cpu_isa;
@@ -1267,6 +1288,7 @@ test {
     _ = vektor1_test;
     _ = hal;
     _ = hal.aql_graph;
+    _ = @import("hal/p2p_pp.zig");
     _ = hip_thin;
     _ = metal_hal;
     _ = metal_media;
@@ -1316,6 +1338,7 @@ test {
     _ = continuous_batch;
     _ = continuous_batch_bench;
     _ = p2p_tp;
+    _ = @import("sched/pp_plan.zig");
     _ = ebpf_monitor;
     _ = vision;
     _ = vision_test;

@@ -21,6 +21,8 @@ const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
 const megakernel = @import("megakernel.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
+const p2p_pp = @import("../../hal/p2p_pp.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const step_pipeline_mod = @import("../../sched/step_pipeline.zig");
@@ -171,6 +173,10 @@ pub const Qwen4Engine = struct {
     tp_world: u32 = 1,
     tp_group: ?p2p_tp.TpGroup = null,
     owns_tp_group: bool = false,
+    pp_stage: ?pp_plan.StageSlice = null,
+    pp_in: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel = @splat(null),
+    pp_out: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel = @splat(null),
+    pp_seq: u32 = 1,
     peer_ranks: []weights.Qwen4PeerRank = &.{},
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     host_tp_logits: []f32 = &.{},
@@ -313,7 +319,23 @@ pub const Qwen4Engine = struct {
         return if (r == 0) &(self.verify_mega_worker.?) else &(self.peer_verify_mega_workers[r - 1].?);
     }
 
+    pub fn shouldLoadVisionForStage(no_vision: bool, has_vision: bool, stage_opt: ?pp_plan.StageSlice) bool {
+        if (no_vision or !has_vision) return false;
+        if (stage_opt) |st| return st.has_embed;
+        return true;
+    }
+
+    pub fn advancePpSeq(self: *Qwen4Engine) u32 {
+        const cur = if (self.pp_seq == 0) 1 else self.pp_seq;
+        var next = cur +% 1;
+        if (next == 0) next = 1;
+        self.pp_seq = next;
+        return cur;
+    }
+
     pub fn supportsMegakernelModel(self: *const Qwen4Engine) bool {
+        const is_full_pp_stage = if (self.pp_stage) |st| st.isFullModel(@intCast(self.w.layers.len)) else true;
+        if (!is_full_pp_stage) return false;
         const top_k_cap: u32 = if (MEGA_SUPPORTS_HI2_V6) 16 else 8;
         const lm_head_mega_ok = !self.w.useVocabHead(&self.k) and
             (self.w.vocab_lm_head == null or self.w.vocab_lm_head.?.has_dense_fallback);
@@ -1212,6 +1234,7 @@ pub const Qwen4Engine = struct {
             .tp_world = tp_world,
             .tp_group = tp_group_opt,
             .owns_tp_group = owns_tp_group,
+            .pp_stage = eff_cfg.stage,
             .peer_ranks = peer_ranks,
             .tp_queues = tp_queues,
             .host_tp_logits = host_tp_logits,
@@ -1251,7 +1274,7 @@ pub const Qwen4Engine = struct {
         };
         eng.ple_worker.w = &eng.w;
         eng.ple_worker.disk_reader = if (eng.disk_ple_reader) |*dr| dr else null;
-        if (!eff_cfg.no_vision and eng.w.has_vision and !isFitqAnyPath(pack_path)) {
+        if (shouldLoadVisionForStage(eff_cfg.no_vision, eng.w.has_vision, eff_cfg.stage) and !isFitqAnyPath(pack_path)) {
             var vis_stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer vis_stream.deinit();
             eng.vision = try vision_mod.Qwen4Vision.initFromPack(
@@ -5667,6 +5690,7 @@ test "Qwen4Engine capability gates respect comptime TP and HI2 v6 ABI flags" {
     eng.cfg = .{ .enable_megakernel = true, .max_chunk = 256, .qsa_ws_indexer_budget_override = 0 };
     eng.tp_world = 1;
     eng.tp_group = null;
+    eng.pp_stage = null;
     eng.w = undefined;
     eng.w.mc = mc_v6;
     eng.w.mc.moe_topk_override = 16;
@@ -5951,4 +5975,54 @@ test "Qwen4Engine bounds aggregate spotlight pinned bytes while permitting solo 
     try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_1m, bytes_1m, budget));
     try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_1m, bytes_262k, budget));
     try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_262k, std.math.maxInt(usize), budget));
+}
+
+test "Qwen4Engine PP doorbell sequence starts at 1 and skips 0 on wrap" {
+    var eng: Qwen4Engine = undefined;
+    eng.pp_seq = 1;
+    try std.testing.expectEqual(@as(u32, 1), eng.advancePpSeq());
+    try std.testing.expectEqual(@as(u32, 2), eng.advancePpSeq());
+    try std.testing.expectEqual(@as(u32, 3), eng.pp_seq);
+    eng.pp_seq = std.math.maxInt(u32);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), eng.advancePpSeq());
+    try std.testing.expectEqual(@as(u32, 1), eng.pp_seq);
+    eng.pp_seq = 0;
+    try std.testing.expectEqual(@as(u32, 1), eng.advancePpSeq());
+    try std.testing.expectEqual(@as(u32, 2), eng.pp_seq);
+}
+
+test "Qwen4Engine disables full-model megakernel for partial PP stages" {
+    var dummy_layers: [40]types.LayerWeights = undefined;
+    var eng: Qwen4Engine = undefined;
+    eng.cfg = .{ .enable_megakernel = true };
+    eng.w.layers = &dummy_layers;
+    eng.w.has_hi2v7 = false;
+    eng.w.vocab_lm_head = null;
+    eng.w.expert_pager = null;
+    eng.w.mc = qwen4_cfg.defaultModelConfig();
+    eng.w.mc.quant_format = .hi2_v5_0;
+    eng.tp_world = 1;
+    eng.tp_group = null;
+    eng.qsa_ws = null;
+    eng.steer = null;
+    eng.k.vocab_head.loaded = false;
+    eng.pp_stage = pp_plan.StageSlice.fullModel(40);
+    try std.testing.expect(eng.supportsMegakernelModel());
+
+    const plan = try pp_plan.planStages(40, 1, 3, 3, .{}, null);
+    for (plan.slice()) |st| {
+        eng.pp_stage = st;
+        try std.testing.expect(!eng.supportsMegakernelModel());
+    }
+}
+
+test "Qwen4Engine skips vision loading on non-embedding PP stages" {
+    try std.testing.expect(Qwen4Engine.shouldLoadVisionForStage(false, true, null));
+    try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(true, true, null));
+    try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(false, false, null));
+
+    const plan = try pp_plan.planStages(40, 1, 3, 3, .{}, null);
+    try std.testing.expect(Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[0]));
+    try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[1]));
+    try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[2]));
 }

@@ -25,6 +25,10 @@ pub const PatchKind = enum(u8) {
     spec_block_mask_va_u64,
     spec_active_k_u32,
     spec_bank_idx_u32,
+    pp_seq_u32,
+    pp_slot_u32,
+    pp_stage_va_u64,
+    pp_flag_va_u64,
 };
 
 pub const PatchContext = struct {
@@ -46,6 +50,12 @@ pub const PatchContext = struct {
     spec_block_mask_va: ?u64 = null,
     spec_active_k_per_seq: ?[]const u32 = null,
     spec_bank_idx_per_seq: ?[]const u32 = null,
+    pp_seq: u32 = 0,
+    pp_slot: u32 = 0,
+    pp_in_stage_va: u64 = 0,
+    pp_in_flag_va: u64 = 0,
+    pp_out_stage_va: u64 = 0,
+    pp_out_flag_va: u64 = 0,
 };
 
 pub const VisionPlaneVas = struct {
@@ -1195,6 +1205,28 @@ pub fn applyPatchesToSliceWithContext(
                     }
                 }
             },
+            .pp_seq_u32 => {
+                if (ctx.pp_seq != 0) {
+                    std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], ctx.pp_seq, .little);
+                }
+            },
+            .pp_slot_u32 => {
+                if (ctx.pp_seq != 0) {
+                    std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], ctx.pp_slot, .little);
+                }
+            },
+            .pp_stage_va_u64 => {
+                const va = if (si == 1) ctx.pp_out_stage_va else ctx.pp_in_stage_va;
+                if (va != 0) {
+                    std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], va, .little);
+                }
+            },
+            .pp_flag_va_u64 => {
+                const va = if (si == 1) ctx.pp_out_flag_va else ctx.pp_in_flag_va;
+                if (va != 0) {
+                    std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], va, .little);
+                }
+            },
             .y_va_u64, .uv_va_u64 => {},
         }
     }
@@ -2320,6 +2352,32 @@ test "applyPatchesToSliceWithContext patches tok_len_u32 and seq_len_u32 per seq
     try std.testing.expectEqual(@as(u32, 104), std.mem.readInt(u32, ka[8..12], .little));
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, ka[12..16], .little));
     try std.testing.expectEqual(@as(u32, 252), std.mem.readInt(u32, ka[16..20], .little));
+}
+
+test "applyPatchesToSliceWithContext patches PP seq, slot, stage VA, and flag VA dynamically" {
+    var ka: [80]u8 = @splat(0);
+    const patches = [_]PatchSlot{
+        .{ .kernarg_off = 0, .seq_idx = 0, .kind = .pp_stage_va_u64 },
+        .{ .kernarg_off = 8, .seq_idx = 1, .kind = .pp_stage_va_u64 },
+        .{ .kernarg_off = 16, .seq_idx = 0, .kind = .pp_flag_va_u64 },
+        .{ .kernarg_off = 24, .seq_idx = 1, .kind = .pp_flag_va_u64 },
+        .{ .kernarg_off = 32, .seq_idx = 0, .kind = .pp_seq_u32 },
+        .{ .kernarg_off = 36, .seq_idx = 0, .kind = .pp_slot_u32 },
+    };
+    applyPatchesToSliceWithContext(&ka, &patches, &.{}, .{
+        .pp_seq = 7,
+        .pp_slot = 1,
+        .pp_in_stage_va = 0x1111_0000,
+        .pp_out_stage_va = 0x2222_0000,
+        .pp_in_flag_va = 0x3333_0040,
+        .pp_out_flag_va = 0x4444_0040,
+    });
+    try std.testing.expectEqual(@as(u64, 0x1111_0000), std.mem.readInt(u64, ka[0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x2222_0000), std.mem.readInt(u64, ka[8..16], .little));
+    try std.testing.expectEqual(@as(u64, 0x3333_0040), std.mem.readInt(u64, ka[16..24], .little));
+    try std.testing.expectEqual(@as(u64, 0x4444_0040), std.mem.readInt(u64, ka[24..32], .little));
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, ka[32..36], .little));
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, ka[36..40], .little));
 }
 
 test "applyPatchesToSliceWithContext patches all five speculator PatchKind variants" {

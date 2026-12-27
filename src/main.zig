@@ -462,6 +462,7 @@ pub fn main(init: std.process.Init) !void {
         cli.command == .@"test" or cli.command == .bench or cli.command == .quality,
         out,
     );
+    try cli.validateServePrefillChunk(active_model_cfg.arch, out);
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
     const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
     const is_lfm3_serve = cli.isServe() and (active_model_cfg.arch == .lfm3_omni or active_model_cfg.arch == .lfm3_vl or active_model_cfg.arch == .lfm3);

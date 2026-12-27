@@ -217,6 +217,13 @@ pub const CliConfig = struct {
         return self.command == .serve;
     }
 
+    pub fn validateServePrefillChunk(self: *const CliConfig, arch: model_config.ModelArch, out: anytype) !void {
+        if (!self.isServe() or self.prefill_chunk_opt == null) return;
+        if (arch == .deepseek41 or arch == .hy41) return;
+        try out.print("Error: --prefill-chunk is unsupported for {s} serving (supported on deepseek41 and hy41)\n", .{@tagName(arch)});
+        return error.InvalidArgs;
+    }
+
     pub fn qualityOptions(self: *const CliConfig) ppl.Options {
         return .{
             .target_bpw = self.quality_target_bpw,
@@ -1236,7 +1243,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Memory & Capacity (all optimization paths auto-selected):
             \\  --max-seq-len <n>                 Max KV context (default: model max auto-fit to VRAM)
             \\  --max-active-seqs <1..64>         Max concurrent scheduler slots (default: 8)
-            \\  --prefill-chunk <32..4096>        Override prefill chunk size
+            \\  --prefill-chunk <32..4096>        Override prefill chunk size for DeepSeek V4.1 and Hy4.1
             \\  --kv-cache <auto|fp16|int8>       KV cache precision (default: auto)
             \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.94)
@@ -2701,4 +2708,23 @@ test "prefill chunk override uses the same range in serve and test" {
         try applyArgs(&cli, &it, &out);
         try std.testing.expectEqual(@as(?usize, 4096), cli.prefill_chunk_opt);
     }
+}
+
+test "prefill chunk serving rejects architectures without an override" {
+    const supported = [_]model_config.ModelArch{ .deepseek41, .hy41 };
+    const unsupported = [_]model_config.ModelArch{ .qwen4_moe, .inkling2_loop };
+    var cli: CliConfig = .{ .command = .serve, .prefill_chunk_opt = 32 };
+    var buf: [160]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    for (supported) |arch| try cli.validateServePrefillChunk(arch, &out);
+    for (unsupported) |arch| {
+        out = std.Io.Writer.fixed(&buf);
+        try std.testing.expectError(error.InvalidArgs, cli.validateServePrefillChunk(arch, &out));
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), @tagName(arch)) != null);
+    }
+    cli.prefill_chunk_opt = null;
+    try cli.validateServePrefillChunk(.qwen4_moe, &out);
+    cli.command = .@"test";
+    cli.prefill_chunk_opt = 32;
+    try cli.validateServePrefillChunk(.inkling2_loop, &out);
 }

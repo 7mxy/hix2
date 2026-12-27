@@ -34,7 +34,7 @@ We adopt a three-tier cascade (**Option A -> Option B -> Option C**), with **`Qw
 3. **Shared `(state + source + items)` Prefill Across `1..32` Questions**:
    - `buildSpotlightPrompt` tokenizes `(state + source + items)` **once** with byte-exact token spans (`BpeTokenizer.encodeWithSpans`), building a `LineSpanMap` that distributes cross-line token spans proportionally across item byte ranges.
    - `Lfm3Engine.spotlightScore` and `Qwen4Engine.spotlightScore` prefill the shared prefix **once**, snapshot recurrent/conv/KV state at `prefix_len`, and evaluate each question `q_0 .. q_{N-1}` against that single warm prefix (`0` decode tokens).
-4. **Offline Head Calibration (`tools/calibrate_spotlight_heads.py`)**:
+4. **Offline Head Calibration (`BlivionIaG/hi2/tools/spotlight/calibrate_heads.py`)**:
    - Sends multi-depth needle probes with `per_head: true`, ranks `(layer, head)` retrieval accuracy via `MRR * log1p(contrast)`, and exports a weighted `heads` profile for any model family without training.
 
 ### 3. Native Apple Silicon (`hix2-kir-metal`) Support
@@ -55,11 +55,11 @@ Implemented in [`src/model/modernbert/`](../../src/model/modernbert/) and wired 
 
 ## Option C: `LFM3-Omni-2B` Spotlight Head & SWE Distillation Sidecar
 
-Implemented via [`src/model/lfm3/spotlight_head.zig`](../../src/model/lfm3/spotlight_head.zig), [`src/model/lfm3/loader.zig`](../../src/model/lfm3/loader.zig), and [`tools/train_spotlight_lfm3.py`](../../tools/train_spotlight_lfm3.py):
+Implemented via [`src/model/lfm3/spotlight_head.zig`](../../src/model/lfm3/spotlight_head.zig), [`src/model/lfm3/loader.zig`](../../src/model/lfm3/loader.zig), and `BlivionIaG/hi2/tools/spotlight/train_adapter.py`:
 
 1. **Architecture**:
    - Loads `LFM3-Omni-2B`'s 24-layer text backbone (`model.language_model.*`, skipping vision/audio/speech under `--spotlight`) alongside `LFM3-1.7B`/`2B` (`model.*`).
    - Attaches a compact `spotlight_head.safetensors` (`97.9 KiB`) over the 6 global full-attention layers (`[2, 6, 10, 14, 18, 22]` × `16` heads): per-head learned pre-softmax temperatures (`head_inv_temps`), linear weights (`head_weights`), and a 2-layer SiLU MLP over pooled `[mean, max, sum, log1p(100*sum)]` item features -> calibrated `[0.0, 1.0]` probabilities with `0` decode tokens.
-2. **Training & Calibration (`tools/train_spotlight_lfm3.py`)**:
+2. **Training & Calibration (`BlivionIaG/hi2/tools/spotlight/train_adapter.py`)**:
    - Supports `cuda` (ROCm/HIP), `mps` (Apple Silicon), and `cpu`; freezes the text backbone (with optional Q/K LoRA on the 6 global layers) and trains on file-order-unbiased SWE git commits + optional Option A teacher scores (`--swe-jsonl`, `--from-git-repo`, `--option-a-url`).
    - Held-out future-commit SWE validation (`354` train / `98` eval across `hix2`, `vllm`, `radiance`): `hit@1: 0.276 -> 0.694`, `hit@5: 0.520 -> 0.857`, `mrr@10: 0.379 -> 0.767`, `macro_auroc: 0.623 -> 0.853` (`eval_bce: 0.696 -> 0.315`).

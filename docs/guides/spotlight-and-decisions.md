@@ -83,7 +83,7 @@ Legacy responses return `{"object":"spotlight.score","model":...,"prompt_tokens"
 
 Non-200 errors use `{"error":"<code>","message":"<msg>"}`: `400` (`invalid_request`, `invalid_compression`), `413` (`payload_too_large`), `415` (`unsupported_media_type`, `unsupported_encoding`), `501` (`spotlight_not_supported`), `503` (`engine_busy`), `500` (`internal_error`).
 
-See [docs/architecture/spotlight.md](../architecture/spotlight.md) for kernel details and sidecar head training (`tools/train_spotlight_lfm3.py`, `tools/calibrate_spotlight_heads.py`).
+See [docs/architecture/spotlight.md](../architecture/spotlight.md) for kernel details and sidecar head training (`BlivionIaG/hi2/tools/spotlight/train_adapter.py`, `BlivionIaG/hi2/tools/spotlight/calibrate_heads.py`).
 
 ---
 

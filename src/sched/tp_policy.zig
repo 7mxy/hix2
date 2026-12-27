@@ -1,6 +1,134 @@
 const std = @import("std");
 
 pub const MAX_TP_WORLD: usize = 8;
+
+pub const UnitShard = struct {
+    off: u32,
+    len: u32,
+};
+
+pub const TpShardPlan = struct {
+    world: u32,
+    rank: u32,
+    total: u32,
+    unit_align: u32,
+    off: u32,
+    len: u32,
+    max_len: u32,
+};
+
+pub const KvHeadShard = struct {
+    sharded: bool,
+    local_heads: u32,
+    group_idx: u32,
+};
+
+pub const TpPlanError = error{
+    InvalidTpWorld,
+    InvalidTpRank,
+    UnsupportedTpSharding,
+};
+
+/// Validates any TP/EP world size in `1..MAX_TP_WORLD` (including non-power-of-2
+/// worlds such as `TP=3`, `TP=5`, `TP=6`, `TP=7`).
+pub fn validateTpWorld(world: u32) TpPlanError!void {
+    if (world == 0 or world > MAX_TP_WORLD) return error.InvalidTpWorld;
+}
+
+/// Generic aligned balanced remainder sharding matching our PP/TP formal model:
+/// `base = n_units / world`, `rem = n_units % world`; the first `rem` ranks
+/// (cyclically rotated by `rotate_shift % world`) receive `base + 1` units.
+/// Fails closed if `total == 0`, `total % unit_align != 0`, or any rank would be empty.
+pub fn computeBalancedShard(
+    total: u32,
+    world: u32,
+    rank: u32,
+    unit_align_in: u32,
+    rotate_shift: u32,
+) TpPlanError!TpShardPlan {
+    try validateTpWorld(world);
+    if (rank >= world or total == 0) return error.InvalidTpRank;
+    if (world == 1) {
+        return .{
+            .world = 1,
+            .rank = 0,
+            .total = total,
+            .unit_align = @max(@as(u32, 1), unit_align_in),
+            .off = 0,
+            .len = total,
+            .max_len = total,
+        };
+    }
+    const unit_align: u32 = @max(@as(u32, 1), unit_align_in);
+    if ((total % unit_align) != 0) return error.UnsupportedTpSharding;
+    const n_units: u32 = total / unit_align;
+    if (n_units < world) return error.UnsupportedTpSharding;
+    const base: u32 = n_units / world;
+    const rem: u32 = n_units % world;
+    const rot: u32 = rotate_shift % world;
+
+    var off_units: u32 = 0;
+    var my_units: u32 = 0;
+    for (0..world) |ri| {
+        const r_u32: u32 = @intCast(ri);
+        const slot: u32 = (r_u32 + world - rot) % world;
+        const u: u32 = base + @as(u32, if (slot < rem) 1 else 0);
+        if (r_u32 < rank) {
+            off_units += u;
+        } else if (r_u32 == rank) {
+            my_units = u;
+        }
+    }
+    const max_units: u32 = base + @as(u32, if (rem > 0) 1 else 0);
+    return .{
+        .world = world,
+        .rank = rank,
+        .total = total,
+        .unit_align = unit_align,
+        .off = off_units * unit_align,
+        .len = my_units * unit_align,
+        .max_len = max_units * unit_align,
+    };
+}
+
+/// Exact uniform sharding helper for kernels/loaders that require equal shard
+/// sizes across every rank (`total % (world * unit_align) == 0`).
+pub fn computeExactShard(
+    total: u32,
+    world: u32,
+    rank: u32,
+    unit_align_in: u32,
+) TpPlanError!TpShardPlan {
+    const plan = try computeBalancedShard(total, world, rank, unit_align_in, 0);
+    if (world > 1 and (total % (world * plan.unit_align)) != 0) {
+        return error.UnsupportedTpSharding;
+    }
+    return plan;
+}
+
+/// Splits attention heads evenly across `world` ranks (fails closed if indivisible).
+pub fn computeHeadShard(num_heads: u32, world: u32, rank: u32) TpPlanError!TpShardPlan {
+    return computeExactShard(num_heads, world, rank, 1);
+}
+
+/// Computes GQA KV head sharding for any `world >= 1`:
+/// - `num_kv_heads % world == 0`: disjoint shard of `num_kv_heads / world` per rank
+/// - `world % num_kv_heads == 0`: replicated per group (`1` local KV head per rank)
+/// - otherwise: replicate all `num_kv_heads` on every rank (`sharded = false`)
+pub fn computeKvHeadShard(num_kv_heads: u32, world: u32, rank: u32) TpPlanError!KvHeadShard {
+    try validateTpWorld(world);
+    if (rank >= world or num_kv_heads == 0) return error.InvalidTpRank;
+    if (world == 1) {
+        return .{ .sharded = false, .local_heads = num_kv_heads, .group_idx = 0 };
+    }
+    if ((num_kv_heads % world) == 0) {
+        return .{ .sharded = true, .local_heads = num_kv_heads / world, .group_idx = rank };
+    }
+    if ((world % num_kv_heads) == 0) {
+        return .{ .sharded = true, .local_heads = 1, .group_idx = rank / (world / num_kv_heads) };
+    }
+    return .{ .sharded = false, .local_heads = num_kv_heads, .group_idx = 0 };
+}
 pub const CODED_U4_TILE_ELEMS: u32 = 32;
 pub const CODED_U4_TILE_SLOT_BYTES: usize = 68; // 4B header + up to 64B raw spill
 pub const WHT6_TILE_ELEMS: u32 = 64;
@@ -660,4 +788,54 @@ test "autotune rejects candidates that regress decode-sized latency" {
         .{ .prefill_ns = 15_000_000, .decode_ns = 33_000 },
         .{ .prefill_ns = 9_000_000, .decode_ns = 34_000 },
     }));
+}
+
+test "TpShardPlan covers TP=1/2/3/4/5/8 with disjoint remainder balance and alignment checks" {
+    const t = std.testing;
+    const worlds = [_]u32{ 1, 2, 3, 4, 5, 8 };
+    for (worlds) |w| {
+        const total: u32 = 1024; // 16 x 64-elem blocks
+        for (0..w) |rot| {
+            var cursor: u32 = 0;
+            for (0..w) |r| {
+                const p = try computeBalancedShard(total, w, @intCast(r), 64, @intCast(rot));
+                try t.expectEqual(cursor, p.off);
+                try t.expect(p.len > 0 and p.len <= p.max_len);
+                try t.expectEqual(@as(u32, 0), p.off % 64);
+                try t.expectEqual(@as(u32, 0), p.len % 64);
+                cursor += p.len;
+            }
+            try t.expectEqual(total, cursor);
+        }
+    }
+
+    // Specific TP=3 remainder check: 640 / 64 = 10 blocks -> rotated 4/3/3, 3/4/3, 3/3/4.
+    const r0_s0 = try computeBalancedShard(640, 3, 0, 64, 0);
+    const r1_s0 = try computeBalancedShard(640, 3, 1, 64, 0);
+    const r2_s0 = try computeBalancedShard(640, 3, 2, 64, 0);
+    try t.expectEqualSlices(u32, &.{ 256, 192, 192 }, &.{ r0_s0.len, r1_s0.len, r2_s0.len });
+    const r0_s1 = try computeBalancedShard(640, 3, 0, 64, 1);
+    const r1_s1 = try computeBalancedShard(640, 3, 1, 64, 1);
+    const r2_s1 = try computeBalancedShard(640, 3, 2, 64, 1);
+    try t.expectEqualSlices(u32, &.{ 192, 256, 192 }, &.{ r0_s1.len, r1_s1.len, r2_s1.len });
+
+    // Strict rejections.
+    try t.expectError(error.InvalidTpWorld, validateTpWorld(0));
+    try t.expectError(error.InvalidTpWorld, validateTpWorld(MAX_TP_WORLD + 1));
+    try t.expectError(error.InvalidTpRank, computeBalancedShard(768, 3, 3, 64, 0));
+    try t.expectError(error.UnsupportedTpSharding, computeBalancedShard(641, 3, 0, 64, 0)); // unaligned
+    try t.expectError(error.UnsupportedTpSharding, computeBalancedShard(128, 3, 0, 64, 0)); // 2 blocks < 3 ranks
+    try t.expectError(error.UnsupportedTpSharding, computeExactShard(640, 3, 0, 64)); // uneven exact
+    try t.expectEqual(@as(u32, 256), (try computeExactShard(768, 3, 1, 64)).len);
+    try t.expectError(error.UnsupportedTpSharding, computeHeadShard(16, 3, 0));
+    try t.expectEqual(@as(u32, 8), (try computeHeadShard(24, 3, 2)).len);
+
+    // GQA KV head helper on TP=3.
+    const kv_sh = try computeKvHeadShard(3, 3, 2);
+    try t.expect(kv_sh.sharded);
+    try t.expectEqual(@as(u32, 1), kv_sh.local_heads);
+    try t.expectEqual(@as(u32, 2), kv_sh.group_idx);
+    const kv_rep = try computeKvHeadShard(2, 3, 1);
+    try t.expect(!kv_rep.sharded);
+    try t.expectEqual(@as(u32, 2), kv_rep.local_heads);
 }

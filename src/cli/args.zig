@@ -9,6 +9,7 @@ const kv_o1 = @import("../mem/kv_o1.zig");
 const continuous_batch = @import("../model/inkling2/engine.zig");
 const spec = @import("../spec/spec.zig");
 const prof_mod = @import("../sched/prof.zig");
+const tp_policy = @import("../sched/tp_policy.zig");
 const live_autotune = @import("../gpu/live_autotune.zig");
 const ppl = @import("../model/lfm3/ppl.zig");
 const cli_quality = @import("quality.zig");
@@ -50,6 +51,7 @@ pub const CliConfig = struct {
     gpus_csv: ?[]const u8 = null,
     gpu_idx: u32 = 0,
     tp_world: u32 = 1,
+    tp_world_opt: ?u32 = null,
     hsaco_dir_opt: ?[]const u8 = null,
     sdma_enabled: bool = false,
     decode_qos_mode: DecodeQosMode = .off,
@@ -334,6 +336,7 @@ fn isKnownOption(s: []const u8) bool {
         "-h",                  "--help",                      "--model",
         "--revision",          "--cache-dir",                 "--hf-token",
         "--offline",           "--tokenizer",                 "--gpus",
+        "--tp",
         "--arch",              "--backend",                   "--cpu-isa",
         "--cpu-threads",       "--hsaco-dir",                 "--sdma",
         "--no-sdma",           "--decode-qos",                "--p2p",
@@ -597,6 +600,17 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
         c.tokenizer_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--gpus")) {
         c.gpus_csv = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--tp")) {
+        const raw_tp = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        const tp = std.fmt.parseInt(u32, raw_tp, 10) catch {
+            try out.print("Error: invalid --tp value '{s}' (expected 1..{d})\n", .{ raw_tp, tp_policy.MAX_TP_WORLD });
+            return error.InvalidArgs;
+        };
+        tp_policy.validateTpWorld(tp) catch {
+            try out.print("Error: --tp must be in 1..{d} (got {d})\n", .{ tp_policy.MAX_TP_WORLD, tp });
+            return error.InvalidArgs;
+        };
+        c.tp_world_opt = tp;
     } else if (std.mem.eql(u8, sp.flag, "--arch")) {
         c.gpu_arch_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--backend")) {
@@ -1178,6 +1192,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --host <ip>                       Listen IP (env: HIX2_HOST, default: 0.0.0.0)
             \\  --port <port>                     Listen port (env: HIX2_PORT, default: 8000)
             \\  --gpus <id|id,id,...>             GPU index or comma-separated TP GPUs (env: HIX2_GPUS, default: 0)
+            \\  --tp <1..8>                       Explicit Tensor Parallel world size (must match --gpus count)
             \\  --arch <gfx...>                   Restrict runtime GPU arch selection
             \\  --backend <kfd|hip|metal|cpu>     HAL backend (default: metal on macOS, kfd on Linux)
             \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (default: auto)
@@ -1350,9 +1365,22 @@ pub fn resolveGpuList(c: *CliConfig, allocator: std.mem.Allocator, out: anytype)
             try out.print("Error: --gpus must specify 1..8 GPU indices (got '{s}')\n", .{csv});
             return error.InvalidArgs;
         }
-        c.tp_world = @intCast(gpu_list.items.len);
+        const inferred_tp: u32 = @intCast(gpu_list.items.len);
+        if (c.tp_world_opt) |req_tp| {
+            if (req_tp != inferred_tp) {
+                try out.print("Error: --tp {d} does not match --gpus count {d}\n", .{ req_tp, inferred_tp });
+                return error.InvalidArgs;
+            }
+        }
+        c.tp_world = inferred_tp;
         c.gpu_idx = gpu_list.items[0];
     } else {
+        if (c.tp_world_opt) |req_tp| {
+            if (req_tp > 1) {
+                try out.print("Error: --tp {d} requires explicit --gpus <id,id,...> (or HIX2_GPUS)\n", .{req_tp});
+                return error.InvalidArgs;
+            }
+        }
         if (c.run_test_qwen4_tp or c.run_test_tp or c.run_test_p2p) {
             try out.print("Error: multi-GPU suites (tp, p2p, qwen4-tp) require explicit --gpus <id,id,...> (or HIX2_GPUS)\n", .{});
             return error.InvalidArgs;
@@ -2505,6 +2533,49 @@ test "applyArgs parses --kv-o1 and --kv-o1-budget and rejects invalid values" {
         &.{ "serve", "/tmp/g.hix2pack", "--kv-o1-budget=" },
     };
     for (bad_cases) |argv| {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = argv };
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+}
+
+test "applyArgs parses --tp including non-power-of-2 TP=3 and rejects mismatches" {
+    var discard_buf: [512]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q.hix2pack", "--gpus", "1,2,3", "--tp", "3" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        const gpus = try resolveGpuList(&c, std.testing.allocator, &dw);
+        defer std.testing.allocator.free(gpus);
+        try std.testing.expectEqual(@as(u32, 3), c.tp_world);
+        try std.testing.expectEqual(@as(usize, 3), gpus.len);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q.hix2pack", "--gpus", "1,2,3,4", "--tp=3" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, resolveGpuList(&c, std.testing.allocator, &dw));
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q.hix2pack", "--tp", "3" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, resolveGpuList(&c, std.testing.allocator, &dw));
+    }
+    const bad_tp = [_][]const []const u8{
+        &.{ "serve", "/tmp/q.hix2pack", "--tp", "0" },
+        &.{ "serve", "/tmp/q.hix2pack", "--tp", "9" },
+        &.{ "serve", "/tmp/q.hix2pack", "--tp", "abc" },
+    };
+    for (bad_tp) |argv| {
         var c = CliConfig{};
         var it = SliceArgIter{ .items = argv };
         dw = std.Io.Writer.fixed(&discard_buf);

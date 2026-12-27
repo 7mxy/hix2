@@ -929,8 +929,8 @@ pub fn main(init: std.process.Init) !void {
             try out.print("Error: 'hix2 test real-qwen4' requires a qwen4_moe pack/checkpoint\n", .{});
             return error.InvalidArgs;
         }
-        if (cli.tp_world != 1 and cli.tp_world != 2 and cli.tp_world != 4) {
-            try out.print("Error: qwen4_moe supports TP=1, 2, or 4 via --gpus (got {d})\n", .{cli.tp_world});
+        if (cli.tp_world == 0 or cli.tp_world > abi.HIX2_TP_MAX_WORLD) {
+            try out.print("Error: qwen4_moe supports TP=1..{d} via --gpus/--tp (got {d})\n", .{ abi.HIX2_TP_MAX_WORLD, cli.tp_world });
             return error.InvalidArgs;
         }
         const q4_max_seq: u32 = @intCast(cli.max_seq_len_opt orelse @min(@as(usize, 8192), active_model_cfg.max_position_embeddings));

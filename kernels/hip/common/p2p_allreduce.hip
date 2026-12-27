@@ -582,6 +582,8 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_impl(Hix2P2pAllReduceArgs ar
         const uint32_t my_vec = my_len / kVec;
         if (world == 2u) {
             p2p_rs_ag_phase2_vec<T, 2>(in_p, out_p, mine_p1, ps, p1, p2_slot_off, my_start, my_vec, max_elems, rank, gid, gstride);
+        } else if (world == 3u) {
+            p2p_rs_ag_phase2_vec<T, 3>(in_p, out_p, mine_p1, ps, p1, p2_slot_off, my_start, my_vec, max_elems, rank, gid, gstride);
         } else if (world == 4u) {
             p2p_rs_ag_phase2_vec<T, 4>(in_p, out_p, mine_p1, ps, p1, p2_slot_off, my_start, my_vec, max_elems, rank, gid, gstride);
         } else if (world == 8u) {
@@ -743,6 +745,9 @@ __device__ __forceinline__ void p2p_allreduce_impl(Hix2P2pAllReduceArgs args) {
         const uint32_t n_vec = n / kVec;
         if (world == 2u) {
             p2p_sum_vec<T, 2>(in_p, out_p, ps, p, rank, max_elems, n_vec, gid, gstride);
+            done = n_vec * kVec;
+        } else if (world == 3u) {
+            p2p_sum_vec<T, 3>(in_p, out_p, ps, p, rank, max_elems, n_vec, gid, gstride);
             done = n_vec * kVec;
         } else if (world == 4u) {
             p2p_sum_vec<T, 4>(in_p, out_p, ps, p, rank, max_elems, n_vec, gid, gstride);

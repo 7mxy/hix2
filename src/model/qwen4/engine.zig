@@ -653,7 +653,7 @@ pub const Qwen4Engine = struct {
         gpu_ids: []const u32,
         ext_tp_group: ?p2p_tp.TpGroup,
     ) !*Qwen4Engine {
-        if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.InvalidTpWorld;
+        if (tp_world == 0 or tp_world > abi.HIX2_TP_MAX_WORLD) return error.InvalidTpWorld;
         if (tp_world > 1 and gpu_ids.len < tp_world) return error.InvalidGpu;
 
         var eff_cfg = cfg;

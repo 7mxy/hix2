@@ -825,7 +825,7 @@ pub const Runner = struct {
         offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
     ) !Runner {
         const tp_world: u32 = @intCast(dev_indices.len);
-        if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.UnsupportedTpWorld;
+        if (tp_world == 0 or tp_world > abi.HIX2_TP_MAX_WORLD) return error.UnsupportedTpWorld;
 
         const is_fitq2 = fitq_loader_common.isFitq2Path(io, pack_path);
         var pack_opt: ?hix2pack.Hix2PackStream = null;

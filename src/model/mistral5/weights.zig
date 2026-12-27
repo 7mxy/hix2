@@ -15,6 +15,33 @@ const fitq2 = @import("../../loader/fitq2.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const cfgm = @import("config.zig");
 const types = @import("types.zig");
+const tp_policy = @import("../../sched/tp_policy.zig");
+
+pub const Mistral5ShardPlan = struct {
+    tp_world: u32,
+    tp_rank: u32,
+    vocab: tp_policy.TpShardPlan,
+    gdp_v_heads: tp_policy.TpShardPlan,
+    dsa_q_heads: tp_policy.TpShardPlan,
+    moe_inter: tp_policy.TpShardPlan,
+    dense_inter: tp_policy.TpShardPlan,
+    shared_inter: tp_policy.TpShardPlan,
+
+    pub fn init(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32) !Mistral5ShardPlan {
+        try tp_policy.validateTpWorld(tp_world);
+        if (tp_rank >= tp_world) return error.InvalidTpRank;
+        return .{
+            .tp_world = tp_world,
+            .tp_rank = tp_rank,
+            .vocab = try tp_policy.computeExactShard(mc.vocab_size, tp_world, tp_rank, 1),
+            .gdp_v_heads = try tp_policy.computeHeadShard(mc.gdp_n_v_heads, tp_world, tp_rank),
+            .dsa_q_heads = try tp_policy.computeHeadShard(mc.num_attention_heads, tp_world, tp_rank),
+            .moe_inter = try tp_policy.computeExactShard(mc.intermediate_size, tp_world, tp_rank, 1),
+            .dense_inter = try tp_policy.computeExactShard(mc.d_rel, tp_world, tp_rank, 1),
+            .shared_inter = try tp_policy.computeExactShard(mc.shared_expert_intermediate_size, tp_world, tp_rank, 1),
+        };
+    }
+};
 
 const Arena = arena_mod.VramArena;
 const Pack = hix2pack.Hix2PackStream;
@@ -834,7 +861,7 @@ pub fn loadWeightsEx(
     offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
     q_copy_opt: ?hal.QueueHandle,
 ) !types.Weights {
-    if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.UnsupportedTpWorld;
+    tp_policy.validateTpWorld(tp_world) catch return error.UnsupportedTpWorld;
     if (tp_rank >= tp_world) return error.InvalidTpRank;
     if (mc_in.arch != .mistral5) return error.UnsupportedModelArchitecture;
 
@@ -1756,7 +1783,7 @@ pub fn loadWeightsFromFitq2Ex(
     offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
     q_copy_opt: ?hal.QueueHandle,
 ) !types.Weights {
-    if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.UnsupportedTpWorld;
+    tp_policy.validateTpWorld(tp_world) catch return error.UnsupportedTpWorld;
     if (tp_rank >= tp_world) return error.InvalidTpRank;
 
     const opened = try fitq_loader_common.openFitq2ContainerAndConfig(
@@ -2985,4 +3012,47 @@ test "Mistral-5 FITQ 2.0 directory readPackVramInfo, resident TP=1/TP=2, sign_in
             loadWeightsFromFitq2Ex(allocator, io, dev, &arena, bad_dir, 1, 0, null, null),
         );
     }
+}
+
+test "Mistral5ShardPlan supports non-power-of-2 TP=3 and rejects indivisible dimensions" {
+    const t = std.testing;
+    var mc = model_config.ModelConfig{
+        .arch = .mistral5,
+        .quant_format = .hi2_v6_1,
+        .vocab_size = 96_000,
+        .gdp_n_v_heads = 24,
+        .num_attention_heads = 12,
+        .intermediate_size = 768,
+        .d_rel = 1536,
+        .shared_expert_intermediate_size = 384,
+    };
+
+    var sum_v: u32 = 0;
+    var sum_q: u32 = 0;
+    var sum_g: u32 = 0;
+    for (0..3) |r| {
+        const p = try Mistral5ShardPlan.init(&mc, 3, @intCast(r));
+        try t.expectEqual(sum_v, p.vocab.off);
+        try t.expectEqual(@as(u32, 32_000), p.vocab.len);
+        try t.expectEqual(@as(u32, 8), p.gdp_v_heads.len);
+        try t.expectEqual(@as(u32, 4), p.dsa_q_heads.len);
+        try t.expectEqual(@as(u32, 256), p.moe_inter.len);
+        try t.expectEqual(@as(u32, 512), p.dense_inter.len);
+        try t.expectEqual(@as(u32, 128), p.shared_inter.len);
+        sum_v += p.vocab.len;
+        sum_q += p.dsa_q_heads.len;
+        sum_g += p.gdp_v_heads.len;
+    }
+    try t.expectEqual(mc.vocab_size, sum_v);
+    try t.expectEqual(mc.num_attention_heads, sum_q);
+    try t.expectEqual(mc.gdp_n_v_heads, sum_g);
+
+    // Indivisible head count fails closed cleanly.
+    mc.num_attention_heads = 16;
+    try t.expectError(error.UnsupportedTpSharding, Mistral5ShardPlan.init(&mc, 3, 0));
+    mc.num_attention_heads = 12;
+    mc.vocab_size = 100_000;
+    try t.expectError(error.UnsupportedTpSharding, Mistral5ShardPlan.init(&mc, 3, 0));
+    try t.expectError(error.InvalidTpWorld, Mistral5ShardPlan.init(&mc, 0, 0));
+    try t.expectError(error.InvalidTpWorld, Mistral5ShardPlan.init(&mc, 9, 0));
 }

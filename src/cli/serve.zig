@@ -1235,8 +1235,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try out.print("Error: qwen4_moe serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
     };
-    if (c.tp_world != 1 and c.tp_world != 2 and c.tp_world != 4) {
-        try out.print("Error: qwen4_moe supports TP=1, 2, or 4 via --gpus (got {d})\n", .{c.tp_world});
+    if (c.tp_world == 0 or c.tp_world > abi.HIX2_TP_MAX_WORLD) {
+        try out.print("Error: qwen4_moe supports TP=1..{d} via --gpus/--tp (got {d})\n", .{ abi.HIX2_TP_MAX_WORLD, c.tp_world });
         return error.InvalidArgs;
     }
     if (c.topo.num_gpus < c.tp_world or c.gpu_ids.len < c.tp_world) {
@@ -3597,8 +3597,8 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         try out.print("Error: mistral5 serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
     };
-    if (c.tp_world != 1 and c.tp_world != 2 and c.tp_world != 4) {
-        try out.print("Error: mistral5 supports TP=1, 2, or 4 via --gpus (got {d})\n", .{c.tp_world});
+    if (c.tp_world == 0 or c.tp_world > abi.HIX2_TP_MAX_WORLD) {
+        try out.print("Error: mistral5 supports TP=1..{d} via --gpus/--tp (got {d})\n", .{ abi.HIX2_TP_MAX_WORLD, c.tp_world });
         return error.InvalidArgs;
     }
     if (c.topo.num_gpus < c.tp_world or c.gpu_ids.len < c.tp_world) {

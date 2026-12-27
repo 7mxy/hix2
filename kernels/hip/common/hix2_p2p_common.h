@@ -350,6 +350,16 @@ __device__ __forceinline__ float4 hix2_p2p_load_sum_f4(
         const float4 v1 = (rank == 0u) ? pv : self_val;
         return make_float4(v0.x + v1.x, v0.y + v1.y, v0.z + v1.z, v0.w + v1.w);
     }
+    if (world == 3u) {
+        const float4 v0 = (rank == 0u) ? self_val : static_cast<float4>(mine4[0ull * max_elems4 + idx4]);
+        const float4 v1 = (rank == 1u) ? self_val : static_cast<float4>(mine4[1ull * max_elems4 + idx4]);
+        const float4 v2 = (rank == 2u) ? self_val : static_cast<float4>(mine4[2ull * max_elems4 + idx4]);
+        return make_float4(
+            (v0.x + v1.x) + v2.x,
+            (v0.y + v1.y) + v2.y,
+            (v0.z + v1.z) + v2.z,
+            (v0.w + v1.w) + v2.w);
+    }
     if (world == 4u) {
         const float4 v0 = (rank == 0u) ? self_val : static_cast<float4>(mine4[0ull * max_elems4 + idx4]);
         const float4 v1 = (rank == 1u) ? self_val : static_cast<float4>(mine4[1ull * max_elems4 + idx4]);
@@ -387,6 +397,12 @@ __device__ __forceinline__ float hix2_p2p_load_sum_f1(
         const float v0 = (rank == 0u) ? self_val : pv;
         const float v1 = (rank == 0u) ? pv : self_val;
         return v0 + v1;
+    }
+    if (world == 3u) {
+        const float v0 = (rank == 0u) ? self_val : mine[0ull * max_elems + idx];
+        const float v1 = (rank == 1u) ? self_val : mine[1ull * max_elems + idx];
+        const float v2 = (rank == 2u) ? self_val : mine[2ull * max_elems + idx];
+        return (v0 + v1) + v2;
     }
     if (world == 4u) {
         const float v0 = (rank == 0u) ? self_val : mine[0ull * max_elems + idx];

@@ -1255,3 +1255,77 @@ test "HI2 v5 sub-tensor slicing parity: row, K, GDN QKV multi-range, and MoE w13
         }
     }
 }
+
+test "Qwen4ShardingPlan supports TP=3 and EP=3 with rotated remainder shards and rejects indivisible configs" {
+    const t = std.testing;
+    var mc = qwen4_cfg.defaultModelConfig();
+    mc.quant_format = .hi2_v6_1;
+    mc.num_attention_heads = 24;
+    mc.num_key_value_heads = 3;
+    mc.linear_num_key_heads = 12;
+    mc.linear_num_value_heads = 24;
+    mc.intermediate_size = 768;
+    mc.shared_expert_intermediate_size = 384;
+    mc.n_routed_experts = 192;
+    mc.vocab_size = 192_000;
+    mc.hi2_rot_in = 64;
+    mc.hi2_blk_k = 64;
+    mc.hi2_rot_out = 1;
+
+    var sum_q: u32 = 0;
+    var sum_kv: u32 = 0;
+    var sum_v: u32 = 0;
+    var sum_inter: u32 = 0;
+    var sum_vocab: u32 = 0;
+    for (0..3) |r| {
+        const rk: u32 = @intCast(r);
+        const sh = try Qwen4ShardingPlan.initWithOptions(&mc, 3, rk, .{ .allow_hc_shard = false, .allow_moe_ep = true });
+        try t.expectEqual(@as(u32, 3), sh.tp_world);
+        try t.expect(sh.moe_ep);
+        try t.expectEqual(@as(u32, 3), sh.moe_ep_world);
+        try t.expectEqual(@as(u32, 64), sh.n_routed_experts_local);
+        try t.expectEqual(@as(u32, 8), sh.h_q_local);
+        try t.expectEqual(@as(u32, 1), sh.h_kv_local);
+        try t.expectEqual(rk, sh.qsa_kv_row_off / sh.qsa_kv_rows_local);
+        try t.expectEqual(@as(u32, 4), sh.h_k_local);
+        try t.expectEqual(@as(u32, 8), sh.h_v_local);
+        try t.expectEqual(sum_vocab, sh.vocab_start);
+        sum_q += sh.h_q_local;
+        sum_kv += sh.h_kv_local;
+        sum_v += sh.h_v_local;
+        sum_inter += sh.tp_inter_local;
+        sum_vocab += sh.vocab_local;
+    }
+    try t.expectEqual(mc.num_attention_heads, sum_q);
+    try t.expectEqual(mc.num_key_value_heads, sum_kv);
+    try t.expectEqual(mc.linear_num_value_heads, sum_v);
+    try t.expectEqual(mc.intermediate_size, sum_inter);
+    try t.expectEqual(mc.vocab_size, sum_vocab);
+
+    // Uneven rotated inter_size=640 across TP=3 (10 x 64-elem blocks -> 4/3/3, 3/4/3, 3/3/4).
+    mc.intermediate_size = 640;
+    const sh0 = try Qwen4ShardingPlan.initWithOptions(&mc, 3, 0, .{ .allow_hc_shard = false, .allow_moe_ep = false });
+    const sh1 = try Qwen4ShardingPlan.initWithOptions(&mc, 3, 1, .{ .allow_hc_shard = false, .allow_moe_ep = false });
+    const sh2 = try Qwen4ShardingPlan.initWithOptions(&mc, 3, 2, .{ .allow_hc_shard = false, .allow_moe_ep = false });
+    try t.expectEqualSlices(u32, &.{ 256, 192, 192 }, &.{
+        sh0.moeShardForLayer(&mc, 0).len,
+        sh1.moeShardForLayer(&mc, 0).len,
+        sh2.moeShardForLayer(&mc, 0).len,
+    });
+    try t.expectEqualSlices(u32, &.{ 192, 256, 192 }, &.{
+        sh0.moeShardForLayer(&mc, 1).len,
+        sh1.moeShardForLayer(&mc, 1).len,
+        sh2.moeShardForLayer(&mc, 1).len,
+    });
+    try t.expectEqualSlices(u32, &.{ 192, 192, 256 }, &.{
+        sh0.moeShardForLayer(&mc, 2).len,
+        sh1.moeShardForLayer(&mc, 2).len,
+        sh2.moeShardForLayer(&mc, 2).len,
+    });
+
+    // Fail closed when head counts or block counts cannot divide cleanly by TP=3.
+    var bad_mc = qwen4_cfg.defaultModelConfig();
+    try t.expectError(error.InvalidTpWorld, Qwen4ShardingPlan.init(&bad_mc, 3, 0));
+    mc.intermediate_size = 128; // only 2 x 64-elem blocks < 3 ranks
+    try t.expectError(error.InvalidTpWorld, Qwen4ShardingPlan.init(&mc, 3, 0));
+}

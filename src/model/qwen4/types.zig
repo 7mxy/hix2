@@ -22,6 +22,7 @@ const glp_runtime = @import("../glp_runtime.zig");
 const ngram = @import("ngram.zig");
 const moe_routing = @import("moe_routing.zig");
 const moe_adaptive_skip = @import("../moe_adaptive_skip.zig");
+const tp_policy = @import("../../sched/tp_policy.zig");
 
 pub const packQwen4RouterNormFlags = moe_routing.packRouterNormFlags;
 
@@ -1877,31 +1878,16 @@ pub const Qwen4ShardingPlan = struct {
     };
 
     pub fn computeInterShard(total: u32, tp_world: u32, tp_rank: u32, k_align: u32, rotate_shift: u32) !InterShard {
-        if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.InvalidTpWorld;
+        try tp_policy.validateTpWorld(tp_world);
         if (tp_rank >= tp_world or total == 0) return error.InvalidTpRank;
         if (tp_world == 1) {
             return .{ .off = 0, .len = total };
         }
-        if (k_align < 64 or (total % k_align) != 0) return error.InvalidTpWorld;
-        const n_blocks: u32 = total / k_align;
-        if (n_blocks < tp_world) return error.InvalidTpWorld;
-        const base: u32 = n_blocks / tp_world;
-        const rem: u32 = n_blocks % tp_world;
-        const rot: u32 = rotate_shift % tp_world;
-
-        var off_blocks: u32 = 0;
-        var my_blocks: u32 = 0;
-        for (0..tp_world) |ri| {
-            const r_u32: u32 = @intCast(ri);
-            const slot: u32 = (r_u32 + tp_world - rot) % tp_world;
-            const b: u32 = base + (if (slot < rem) @as(u32, 1) else 0);
-            if (r_u32 < tp_rank) {
-                off_blocks += b;
-            } else if (r_u32 == tp_rank) {
-                my_blocks = b;
-            }
-        }
-        return .{ .off = off_blocks * k_align, .len = my_blocks * k_align };
+        if (k_align < 64) return error.InvalidTpWorld;
+        const sp = tp_policy.computeBalancedShard(total, tp_world, tp_rank, k_align, rotate_shift) catch {
+            return error.InvalidTpWorld;
+        };
+        return .{ .off = sp.off, .len = sp.len };
     }
 
     pub fn maxInterShardLen(total: u32, tp_world: u32, k_align: u32) u32 {
@@ -1927,7 +1913,7 @@ pub const Qwen4ShardingPlan = struct {
         block_lo: u32,
         block_hi: u32,
     } {
-        if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.InvalidTpWorld;
+        try tp_policy.validateTpWorld(tp_world);
         if (tp_rank >= tp_world or vocab_size == 0) return error.InvalidTpRank;
         if (tp_world == 1) {
             return .{
@@ -1974,7 +1960,7 @@ pub const Qwen4ShardingPlan = struct {
     }
 
     pub fn initWithOptions(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32, opts: ShardingOptions) !Qwen4ShardingPlan {
-        if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.InvalidTpWorld;
+        try tp_policy.validateTpWorld(tp_world);
         if (tp_rank >= tp_world) return error.InvalidTpRank;
 
         const h_k: u32 = mc.linear_num_key_heads;
@@ -1998,19 +1984,10 @@ pub const Qwen4ShardingPlan = struct {
         const c_gdn_loc = 2 * k_dim_loc + v_dim_loc;
 
         const h_q_loc = h_q / tp_world;
-        const shard_qsa_kv = (tp_world > 1) and (((h_kv % tp_world) == 0) or ((tp_world % h_kv) == 0));
-        const h_kv_loc: u32 = if (!shard_qsa_kv)
-            h_kv
-        else if (h_kv >= tp_world)
-            h_kv / tp_world
-        else
-            1;
-        const kv_group_idx: u32 = if (!shard_qsa_kv)
-            0
-        else if (h_kv >= tp_world)
-            tp_rank
-        else
-            tp_rank / (tp_world / h_kv);
+        const kv_sh = try tp_policy.computeKvHeadShard(h_kv, tp_world, tp_rank);
+        const shard_qsa_kv = kv_sh.sharded;
+        const h_kv_loc: u32 = kv_sh.local_heads;
+        const kv_group_idx: u32 = kv_sh.group_idx;
         const qsa_q_rows_loc = h_q_loc * 2 * d_qsa;
         const qsa_kv_rows_loc = h_kv_loc * d_qsa;
         const qsa_o_k_slice = h_q_loc * d_qsa;

@@ -9,6 +9,10 @@ import Hix2Formal.KirGgmlProof
 import Hix2Formal.DFlash2VerifyProof
 import Hix2Formal.GraphExecProof
 import Hix2Formal.VcnVisionProof
+import Hix2Formal.SpecVerifyProof
+import Hix2Formal.PpHandoffProof
+import Hix2Formal.KvRingArbiterProof
+import Hix2Formal.CodecLayoutProof
 
 /-!
 # HIX2 Formal Verification Suite (`Hix2Formal`)
@@ -29,4 +33,17 @@ Zero-runtime, zero-Mathlib Lean 4 (`v4.36.0`) formal verification suite for `hix
   validity, GDN V-head un-tiling bijection, unsigned-offset `x_sum` dot-product equivalence,
   `x_lds[32][12]` staging alignment & `cta_sk4` split-K coverage (`hix2_kir_ggml.h`,
   `src/loader/ggml_quant.zig`, `src/model/qwen4/pack_gguf.zig`)
+- `Hix2Formal.SpecVerify`: Exact integer/scaled-mass discrete rejection sampling conservation,
+  zero-rejection identity when `q = p`, speculative prefix verification bounds, `lastTargetRow`
+  rollback safety, and confidence-gating shortening invariants
+- `Hix2Formal.PpHandoff`: Monotone 32-bit wraparound `ppSeqBefore`, non-zero initial sequence,
+  double-buffer slot non-aliasing, acyclic `S`-stage pipeline DAG deadlock freedom & progress,
+  contiguous layer partitioning soundness, and balanced `TP=N` remainder sharding
+- `Hix2Formal.KvRingArbiter`: SWA speculative ring anti-aliasing (`C ≥ W + D`) with explicit
+  `C = W` collision counterexample, `KirKvO1` ring & Tier-0/Tier-1 disjointness, and
+  `VramBudgetArbiter` per-class `VramLedger` grant/release/`grantWithReclaim` conservation invariants
+- `Hix2Formal.CodecLayout`: `HI2 v7` / `FITQ 2.0` `input_major` AoS & uniform SoA bijections,
+  Tier-1 `K_out` strictly ascending index uniqueness, signed `int4` 8-nibble `BitVec 32`
+  pack/unpack bijection, and parameterized `W4A4` LDS tile addressing (`WPAD=17`
+  bank-conflict-free + RDNA3 `WPAD=20` 16B-aligned, `BM=64`/`BN=128` staging)
 -/

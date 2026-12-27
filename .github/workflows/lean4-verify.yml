@@ -12,6 +12,31 @@ on:
       - 'kernels/hip/common/p2p_allreduce.hip'
       - 'src/hal/aql_graph.zig'
       - 'src/hal/vcn.zig'
+      - 'src/model/hy41/**'
+      - 'src/model/glimmer/types.zig'
+      - 'src/model/glimmer/weights.zig'
+      - 'kernels/hip/glimmer/glimmer_ops.hip'
+      - 'src/mem/kv_o1.zig'
+      - 'src/mem/vram_arbiter.zig'
+      - 'abi/common/hix2_pp_abi.h'
+      - 'src/hal/p2p_pp.zig'
+      - 'src/sched/pp_plan.zig'
+      - 'src/sched/tp_policy.zig'
+      - 'kernels/hip/common/p2p_pp_handoff.hip'
+      - 'kernels/hip/quant/hi2_v7.hip'
+      - 'kernels/hip/quant/w4a4_prefill.hip'
+      - 'abi/common/hix2_hi2_v7_abi.h'
+      - 'src/quant/hi2_v7*.zig'
+      - 'src/model/qwen4/hi2_v7_pack.zig'
+      - 'src/model/qwen4/forward.zig'
+      - 'kernels/hip/quant/hix2_kir_fitq2.h'
+      - 'kernels/hip/quant/fitq2_quant.hip'
+      - 'kernels/hip/quant/fitq2_quant_emit.hip'
+      - 'src/loader/fitq2.zig'
+      - 'src/model/qwen4/fitq2_loader.zig'
+      - 'src/spec/verify_core.zig'
+      - 'kernels/hip/deepseek41/dsv41_megakernel.hip'
+      - 'src/model/deepseek41/megakernel*.zig'
       - '.github/workflows/lean4-verify.yml'
   push:
     branches:
@@ -24,6 +49,31 @@ on:
       - 'kernels/hip/common/p2p_allreduce.hip'
       - 'src/hal/aql_graph.zig'
       - 'src/hal/vcn.zig'
+      - 'src/model/hy41/**'
+      - 'src/model/glimmer/types.zig'
+      - 'src/model/glimmer/weights.zig'
+      - 'kernels/hip/glimmer/glimmer_ops.hip'
+      - 'src/mem/kv_o1.zig'
+      - 'src/mem/vram_arbiter.zig'
+      - 'abi/common/hix2_pp_abi.h'
+      - 'src/hal/p2p_pp.zig'
+      - 'src/sched/pp_plan.zig'
+      - 'src/sched/tp_policy.zig'
+      - 'kernels/hip/common/p2p_pp_handoff.hip'
+      - 'kernels/hip/quant/hi2_v7.hip'
+      - 'kernels/hip/quant/w4a4_prefill.hip'
+      - 'abi/common/hix2_hi2_v7_abi.h'
+      - 'src/quant/hi2_v7*.zig'
+      - 'src/model/qwen4/hi2_v7_pack.zig'
+      - 'src/model/qwen4/forward.zig'
+      - 'kernels/hip/quant/hix2_kir_fitq2.h'
+      - 'kernels/hip/quant/fitq2_quant.hip'
+      - 'kernels/hip/quant/fitq2_quant_emit.hip'
+      - 'src/loader/fitq2.zig'
+      - 'src/model/qwen4/fitq2_loader.zig'
+      - 'src/spec/verify_core.zig'
+      - 'kernels/hip/deepseek41/dsv41_megakernel.hip'
+      - 'src/model/deepseek41/megakernel*.zig'
       - '.github/workflows/lean4-verify.yml'
   workflow_dispatch:
 
@@ -179,6 +229,108 @@ jobs:
           #print axioms Hix2Formal.GlpVerify.tok_alphas_slot_in_bounds
           #print axioms Hix2Formal.GlpVerify.hix2_glp_args_bytes
           #print axioms Hix2Formal.GlpVerify.hix2_glp_slot_control_bytes
+          #print axioms Hix2Formal.SpecVerify.accept_add_residual_eq
+          #print axioms Hix2Formal.SpecVerify.zero_rejection_when_eq
+          #print axioms Hix2Formal.SpecVerify.sumAccept_add_sumResidual_eq
+          #print axioms Hix2Formal.SpecVerify.sumResidual_eq_sub
+          #print axioms Hix2Formal.SpecVerify.zero_rejection_support
+          #print axioms Hix2Formal.SpecVerify.residual_eq_rejected_draft_mass
+          #print axioms Hix2Formal.SpecVerify.normalized_marginal_eq_target
+          #print axioms Hix2Formal.SpecVerify.scaled_conditional_marginal_eq_target
+          #print axioms Hix2Formal.SpecVerify.normalized_marginal_zero_reject
+          #print axioms Hix2Formal.SpecVerify.verify_accepted_bounds
+          #print axioms Hix2Formal.SpecVerify.last_target_row_safe
+          #print axioms Hix2Formal.SpecVerify.no_rejected_draft_slot_selected
+          #print axioms Hix2Formal.SpecVerify.kv_len_monotone_and_bounded
+          #print axioms Hix2Formal.SpecVerify.rollback_kv_len_exact
+          #print axioms Hix2Formal.SpecVerify.confidence_gate_preserves_invariants
+          #print axioms Hix2Formal.SpecVerify.multi_step_kv_len_bound
+          #print axioms Hix2Formal.PpHandoff.ppSeqInit_nonzero
+          #print axioms Hix2Formal.PpHandoff.ppSeqBefore_forward_step
+          #print axioms Hix2Formal.PpHandoff.ppSeqBefore_wraparound
+          #print axioms Hix2Formal.PpHandoff.ppSlot_u32_succ_ne
+          #print axioms Hix2Formal.PpHandoff.ppSlotAddr_consecutive_seq_disjoint
+          #print axioms Hix2Formal.PpHandoff.stagePred_strict_lt
+          #print axioms Hix2Formal.PpHandoff.stage_dag_no_deadlock
+          #print axioms Hix2Formal.PpHandoff.stage_dag_finishes_in_S_steps
+          #print axioms Hix2Formal.PpHandoff.layer_partition_disjoint
+          #print axioms Hix2Formal.PpHandoff.layer_partition_covers
+          #print axioms Hix2Formal.PpHandoff.layer_partition_count_sum
+          #print axioms Hix2Formal.PpHandoff.balancedBound_strict_mono
+          #print axioms Hix2Formal.PpHandoff.shardStart_end
+          #print axioms Hix2Formal.PpHandoff.shardCount_sum_eq_total
+          #print axioms Hix2Formal.PpHandoff.shard_balanced
+          #print axioms Hix2Formal.PpHandoff.shard_disjoint
+          #print axioms Hix2Formal.PpHandoff.shard_covers
+          #print axioms Hix2Formal.PpHandoff.shard_tp3_example
+          #print axioms Hix2Formal.KvRingArbiter.swa_spec_ring_no_alias
+          #print axioms Hix2Formal.KvRingArbiter.swa_spec_ring_no_alias_prefix
+          #print axioms Hix2Formal.KvRingArbiter.swa_spec_ring_drafts_distinct
+          #print axioms Hix2Formal.KvRingArbiter.swa_spec_ring_collision_when_cap_eq_W
+          #print axioms Hix2Formal.KvRingArbiter.swa_spec_ring_collision_concrete
+          #print axioms Hix2Formal.KvRingArbiter.kirKvO1_window_non_aliasing
+          #print axioms Hix2Formal.KvRingArbiter.tier0_tier1_ranges_disjoint
+          #print axioms Hix2Formal.KvRingArbiter.kirKvO1_tier0_active_addrs_disjoint
+          #print axioms Hix2Formal.KvRingArbiter.VramLedger.total_set_add
+          #print axioms Hix2Formal.KvRingArbiter.VramLedger.total_set_sub
+          #print axioms Hix2Formal.KvRingArbiter.arbiterState_satisfies_inv
+          #print axioms Hix2Formal.KvRingArbiter.tryGrant_rejects_over_budget
+          #print axioms Hix2Formal.KvRingArbiter.tryGrant_updates_exact_class
+          #print axioms Hix2Formal.KvRingArbiter.tryReleaseChecked_rejects_underflow
+          #print axioms Hix2Formal.KvRingArbiter.tryReleaseChecked_updates_exact_class
+          #print axioms Hix2Formal.KvRingArbiter.tryGrantWithReclaim_rejects_expert_pager_when_no_free
+          #print axioms Hix2Formal.KvRingArbiter.tryGrantWithReclaim_rejects_insufficient_reclaim
+          #print axioms Hix2Formal.KvRingArbiter.tryGrantWithReclaim_conserves
+          #print axioms Hix2Formal.KvRingArbiter.expertExpansion_safe
+          #print axioms Hix2Formal.KvRingArbiter.applyTrace_preserves_inv
+          #print axioms Hix2Formal.KvRingArbiter.applyTrace_preserves_limits
+          #print axioms Hix2Formal.CodecLayout.aosTileIdx_lt_total
+          #print axioms Hix2Formal.CodecLayout.aosTile_roundtrip
+          #print axioms Hix2Formal.CodecLayout.aosTileIdx_inv_right
+          #print axioms Hix2Formal.CodecLayout.aosTileIdx_injective
+          #print axioms Hix2Formal.CodecLayout.aosWordIdx_lt_total
+          #print axioms Hix2Formal.CodecLayout.aosWordIdx_roundtrip
+          #print axioms Hix2Formal.CodecLayout.aosWordIdx_injective
+          #print axioms Hix2Formal.CodecLayout.soaWordIdx_lt_total
+          #print axioms Hix2Formal.CodecLayout.soaWordIdx_roundtrip
+          #print axioms Hix2Formal.CodecLayout.soaWordIdx_inv_right
+          #print axioms Hix2Formal.CodecLayout.soaWordIdx_injective
+          #print axioms Hix2Formal.CodecLayout.aos_soa_same_footprint
+          #print axioms Hix2Formal.CodecLayout.strictlyAscending_nodup
+          #print axioms Hix2Formal.CodecLayout.strictlyAscending_get_lt
+          #print axioms Hix2Formal.CodecLayout.strictlyAscending_get_injective
+          #print axioms Hix2Formal.CodecLayout.strictlyAscending_length_le_bound
+          #print axioms Hix2Formal.CodecLayout.decodeI4_in_range
+          #print axioms Hix2Formal.CodecLayout.decode_encode_i4
+          #print axioms Hix2Formal.CodecLayout.encode_decode_i4
+          #print axioms Hix2Formal.CodecLayout.i4_boundary_codes
+          #print axioms Hix2Formal.CodecLayout.pack8_unpack8_roundtrip
+          #print axioms Hix2Formal.CodecLayout.unpack8_pack8_roundtrip
+          #print axioms Hix2Formal.CodecLayout.pack8_unpack8_int_roundtrip
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_idx_in_bounds
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_idx_injective
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_tiled_idx_in_bounds
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_tiled_idx_injective
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_odd_stride_bank_conflict_free
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_mult4_row_aligned16
+          #print axioms Hix2Formal.CodecLayout.wpad17_tile_constants
+          #print axioms Hix2Formal.CodecLayout.wpad17_idx_in_bounds
+          #print axioms Hix2Formal.CodecLayout.wpad17_idx_injective
+          #print axioms Hix2Formal.CodecLayout.wpad17_bank_conflict_free
+          #print axioms Hix2Formal.CodecLayout.wpad17_tiled_idx_in_bounds
+          #print axioms Hix2Formal.CodecLayout.wpad17_tiled_idx_injective
+          #print axioms Hix2Formal.CodecLayout.wpad20_tile_constants
+          #print axioms Hix2Formal.CodecLayout.wpad20_idx_in_bounds
+          #print axioms Hix2Formal.CodecLayout.wpad20_idx_injective
+          #print axioms Hix2Formal.CodecLayout.wpad20_row_aligned16
+          #print axioms Hix2Formal.CodecLayout.wpad20_tiled_idx_in_bounds
+          #print axioms Hix2Formal.CodecLayout.wpad20_tiled_idx_injective
+          #print axioms Hix2Formal.CodecLayout.w4a4_staging_range_safe
+          #print axioms Hix2Formal.CodecLayout.w4a4_staging_range_injective
+          #print axioms Hix2Formal.CodecLayout.wpad17_staging_constants
+          #print axioms Hix2Formal.CodecLayout.wpad20_staging_constants
+          #print axioms Hix2Formal.CodecLayout.wpad17_bm64_bn128_bounds
+          #print axioms Hix2Formal.CodecLayout.wpad20_bm64_bn128_bounds
           EOF
           python3 - <<'PY'
           import re, sys

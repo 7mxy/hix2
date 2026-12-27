@@ -2,7 +2,7 @@
 //! GPU runtime, KV cache (sparse latent + SWA-512 ring + compressed `idx_k`),
 //! and rank-0 disk-Engram gather/broadcast dispatcher.
 //!
-//! Binds all 8 Wave32 `hix2-kir` `.hsaco` modules (31 kernels) via compile-time
+//! Binds all 8 Wave32 `hix2-kir` `.hsaco` modules (38 kernels) via compile-time
 //! checked `src/hal/kernel_bundle.zig`.
 
 const std = @import("std");
@@ -23,6 +23,7 @@ const hy_dfly = @import("dfly21.zig");
 pub const Fp8B128Kernels = struct {
     gemv: hal.KernelDesc,
     gemm: hal.KernelDesc,
+    gemm_bm64n64: hal.KernelDesc,
     lmhead: hal.KernelDesc,
 };
 
@@ -30,6 +31,10 @@ pub const I4G128Kernels = struct {
     gemv: hal.KernelDesc,
     moe_gate_up_swiglu: hal.KernelDesc,
     moe_down_accum: hal.KernelDesc,
+    moe_group_local: hal.KernelDesc,
+    moe_gate_up_grouped: hal.KernelDesc,
+    moe_down_grouped: hal.KernelDesc,
+    moe_down_reduce: hal.KernelDesc,
     moe_router_topk16: hal.KernelDesc,
 };
 
@@ -68,6 +73,7 @@ pub const Dfly21Kernels = struct {
 pub const DenseKernels = struct {
     bf16_gemv: hal.KernelDesc,
     bf16_gemm: hal.KernelDesc,
+    bf16_gemm_bm64n64: hal.KernelDesc,
     embed_gather_bf16: hal.KernelDesc,
     swiglu_plain: hal.KernelDesc,
     add_f16: hal.KernelDesc,
@@ -106,12 +112,17 @@ pub const Hy41KernelSet = struct {
             .fp8 = try kb.loadRequired(Fp8B128Kernels, device, m_fp8, .{
                 .gemv = "hix2_hy41_fp8_b128_gemv",
                 .gemm = "hix2_hy41_fp8_b128_gemm",
+                .gemm_bm64n64 = "hix2_hy41_fp8_b128_gemm_bm64n64",
                 .lmhead = "hix2_hy41_fp8_b128_lmhead",
             }),
             .i4 = try kb.loadRequired(I4G128Kernels, device, m_i4, .{
                 .gemv = "hix2_hy41_i4_g128_gemv",
                 .moe_gate_up_swiglu = "hix2_hy41_i4_g128_moe_gate_up_swiglu",
                 .moe_down_accum = "hix2_hy41_i4_g128_moe_down_accum",
+                .moe_group_local = "hix2_hy41_moe_group_local",
+                .moe_gate_up_grouped = "hix2_hy41_i4_g128_moe_gate_up_grouped",
+                .moe_down_grouped = "hix2_hy41_i4_g128_moe_down_grouped",
+                .moe_down_reduce = "hix2_hy41_i4_g128_moe_down_reduce",
                 .moe_router_topk16 = "hix2_hy41_moe_router_topk16",
             }),
             .ihc = try kb.loadRequired(IhcKernels, device, m_ihc, .{
@@ -144,6 +155,7 @@ pub const Hy41KernelSet = struct {
             .dense = try kb.loadRequired(DenseKernels, device, m_dn, .{
                 .bf16_gemv = "hix2_hy41_bf16_gemv",
                 .bf16_gemm = "hix2_hy41_bf16_gemm",
+                .bf16_gemm_bm64n64 = "hix2_hy41_bf16_gemm_bm64n64",
                 .embed_gather_bf16 = "hix2_hy41_embed_gather_bf16",
                 .swiglu_plain = "hix2_hy41_swiglu_plain",
                 .add_f16 = "hix2_hy41_add_f16",
@@ -280,9 +292,12 @@ pub const RankCtx = struct {
     dense_u: arena_mod.VramSlice = undefined,
     dense_act: arena_mod.VramSlice = undefined,
     moe_lat: arena_mod.VramSlice = undefined,
+    router_logits_f32: arena_mod.VramSlice = undefined,
     topk_idx: arena_mod.VramSlice = undefined,
     topk_w: arena_mod.VramSlice = undefined,
     moe_gu: arena_mod.VramSlice = undefined,
+    moe_group_meta: arena_mod.VramSlice = undefined,
+    moe_down_slot_f32: arena_mod.VramSlice = undefined,
     moe_down_f32: arena_mod.VramSlice = undefined,
     moe_out: arena_mod.VramSlice = undefined,
     sh_g: arena_mod.VramSlice = undefined,
@@ -301,13 +316,13 @@ pub const RankCtx = struct {
     idx_tk: arena_mod.VramSlice = undefined,
     idx_head_w: arena_mod.VramSlice = undefined,
     idx_scores: arena_mod.VramSlice = undefined,
-    idx_grp_pos3d: arena_mod.VramSlice = undefined,
+    idx_grp_pos3d: [hy_cfg.MAX_LAYERS]arena_mod.VramSlice = undefined,
     last_prenorm_h: arena_mod.VramSlice = undefined,
     dfly_target_topk: [hy_cfg.MAX_DFLY_LAYERS]arena_mod.VramSlice = undefined,
     dfly_blocks: arena_mod.VramSlice = undefined,
     dfly_eh_in: arena_mod.VramSlice = undefined,
     dfly_fused: arena_mod.VramSlice = undefined,
-    dfly_indices_i32: arena_mod.VramSlice = undefined,
+    dfly_indices_i32: [hy_cfg.MAX_DFLY_LAYERS]arena_mod.VramSlice = undefined,
     dfly_prev_tok: arena_mod.VramSlice = undefined,
     dfly_prev_emb: arena_mod.VramSlice = undefined,
     dfly_lc_h: arena_mod.VramSlice = undefined,
@@ -398,14 +413,18 @@ pub const Hy41Runtime = struct {
             mb * max_h_local * (cfg.qkHeadDim() * 6 + cfg.kv_lora_rank * 4 + cfg.v_head_dim * 4) +
             mb * cfg.dense_intermediate_size / tp_world * 8 +
             mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4 +
+            (2 * cfg.n_routed_experts + mb * cfg.num_experts_per_tok) * 4 +
+            mb * cfg.num_experts_per_tok * cfg.routed_expert_hidden_size * 4 +
+            mb * cfg.n_routed_experts * 4 +
             mb * cfg.candidate_topk * 4 +
-            mb * cfg.vocab_size * 4 + // logits_f32 (full vocab stride for TP slice)
+            @min(mb, hy_dfly.MAX_BLOCK_SIZE) * cfg.vocab_size * 4 + // logits_f32 (only decode/verify block rows)
             mb * eng_cols * eng_row_b * 8 +
             mb * cfg.index_n_heads * cfg.index_head_dim * 4 +
             sparse_n * (mb + cfg.compress_ratio) * cfg.index_head_dim * 2 +
             mb * ((max_seq_len + cfg.compress_ratio - 1) / cfg.compress_ratio) * 4 +
+            sparse_n * 3 * ((mb + cfg.compress_ratio - 1) / cfg.compress_ratio + 1) * 4 +
             hy_cfg.MAX_DFLY_LAYERS * mb * cfg.candidate_topk * 4 +
-            hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4 +
+            hy_cfg.MAX_DFLY_LAYERS * hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4 +
             96 * 1024 * 1024;
     }
 
@@ -442,6 +461,8 @@ pub const Hy41Runtime = struct {
 
         const max_p2p_bytes = @as(usize, max_batch) * cfg.hc_mult * cfg.hidden_size * 4;
         var tp_group = try p2p_tp.TpGroup.init(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_ids, max_p2p_bytes);
+        // Keep Hy4.1 FP16 async collectives strictly on exact lossless paths (no legacy 6-bit TI8).
+        tp_group.use_ti8 = false;
         errdefer tp_group.deinit();
 
         const ranks = try allocator.alloc(RankCtx, tp_world);
@@ -572,9 +593,12 @@ pub const Hy41Runtime = struct {
             rc.dense_u = try rc.scratch_arena.alloc(mb * plan.local_dense_inter * 2, 256);
             rc.dense_act = try rc.scratch_arena.alloc(mb * plan.local_dense_inter * 2, 256);
             rc.moe_lat = try rc.scratch_arena.alloc(mb * cfg.routed_expert_hidden_size * 2, 256);
+            rc.router_logits_f32 = try rc.scratch_arena.alloc(mb * cfg.n_routed_experts * 4, 256);
             rc.topk_idx = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * 4, 256);
             rc.topk_w = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * 4, 256);
             rc.moe_gu = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 2, 256);
+            rc.moe_group_meta = try rc.scratch_arena.alloc((2 * cfg.n_routed_experts + mb * cfg.num_experts_per_tok) * 4, 256);
+            rc.moe_down_slot_f32 = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * cfg.routed_expert_hidden_size * 4, 256);
             rc.moe_down_f32 = try rc.scratch_arena.alloc(mb * cfg.routed_expert_hidden_size * 4, 256);
             rc.moe_out = try rc.scratch_arena.alloc(mb * H * 2, 256);
             rc.sh_g = try rc.scratch_arena.alloc(mb * plan.local_shared_inter * 2, 256);
@@ -582,7 +606,7 @@ pub const Hy41Runtime = struct {
             rc.sh_act = try rc.scratch_arena.alloc(mb * plan.local_shared_inter * 2, 256);
             rc.sh_out = try rc.scratch_arena.alloc(mb * H * 2, 256);
             rc.indices_i32 = try rc.scratch_arena.alloc(mb * cfg.candidate_topk * 4, 256);
-            rc.logits_f32 = try rc.scratch_arena.alloc(mb * cfg.vocab_size * 4, 256);
+            rc.logits_f32 = try rc.scratch_arena.alloc(@min(mb, hy_dfly.MAX_BLOCK_SIZE) * cfg.vocab_size * 4, 256);
             rc.argmax_v = try rc.scratch_arena.alloc(mb * 4, 256);
             rc.argmax_i = try rc.scratch_arena.alloc(mb * 4, 256);
             for (0..cfg.num_engram_layers) |es| {
@@ -595,9 +619,9 @@ pub const Hy41Runtime = struct {
             rc.idx_tk = try rc.scratch_arena.alloc(mb * cfg.index_head_dim * 2, 256);
             rc.idx_head_w = try rc.scratch_arena.alloc(mb * cfg.index_n_heads * 2, 256);
             rc.idx_scores = try rc.scratch_arena.alloc(mb * ((@as(usize, max_seq_len) + cfg.compress_ratio - 1) / cfg.compress_ratio) * 4, 256);
-            rc.idx_grp_pos3d = try rc.scratch_arena.alloc(3 * ((mb + cfg.compress_ratio - 1) / cfg.compress_ratio + 1) * 4, 256);
             for (0..cfg.num_hidden_layers) |li| {
                 if (cfg.isSparseLayer(li)) {
+                    rc.idx_grp_pos3d[li] = try rc.scratch_arena.alloc(3 * ((mb + cfg.compress_ratio - 1) / cfg.compress_ratio + 1) * 4, 256);
                     rc.idx_recent[li] = try rc.scratch_arena.alloc((mb + cfg.compress_ratio) * cfg.index_head_dim * 2, 256);
                     rc.idx_tail[li] = try rc.scratch_arena.alloc(cfg.compress_ratio * cfg.index_head_dim * 2, 256);
                 }
@@ -609,7 +633,9 @@ pub const Hy41Runtime = struct {
             rc.dfly_blocks = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * H * 2, 256);
             rc.dfly_eh_in = try rc.scratch_arena.alloc(2 * H * 2, 256);
             rc.dfly_fused = try rc.scratch_arena.alloc(H * 2, 256);
-            rc.dfly_indices_i32 = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4, 256);
+            for (0..cfg.dfly.num_hidden_layers) |dl| {
+                rc.dfly_indices_i32[dl] = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4, 256);
+            }
             rc.dfly_prev_tok = try rc.scratch_arena.alloc(4, 256);
             rc.dfly_prev_emb = try rc.scratch_arena.alloc(H * 2, 256);
             rc.dfly_lc_h = try rc.scratch_arena.alloc(H * 2, 256);
@@ -710,12 +736,11 @@ pub const Hy41Runtime = struct {
             self.ar_in_vas[ri] = va;
             self.ar_out_vas[ri] = va;
         }
-        try self.tp_group.allReduceF16(
+        try self.tp_group.allReduceF16Async(
             self.ar_in_vas[0..self.ranks.len],
             self.ar_out_vas[0..self.ranks.len],
             n_elems,
             self.ar_queues[0..self.ranks.len],
-            self.ar_sigs[0..self.ranks.len],
         );
     }
 
@@ -726,12 +751,11 @@ pub const Hy41Runtime = struct {
             self.ar_in_vas[ri] = va;
             self.ar_out_vas[ri] = va;
         }
-        try self.tp_group.allReduceF32(
+        try self.tp_group.allReduceF32Async(
             self.ar_in_vas[0..self.ranks.len],
             self.ar_out_vas[0..self.ranks.len],
             n_elems,
             self.ar_queues[0..self.ranks.len],
-            self.ar_sigs[0..self.ranks.len],
         );
     }
 
@@ -796,7 +820,9 @@ pub const Hy41Runtime = struct {
             .flags = flags,
             .out_stride = out_stride,
         };
-        if (m >= 2) {
+        if (m >= 96) {
+            try self.device.submitKernel(rc.q, rc.kernels.dense.bf16_gemm_bm64n64, .{ (n_out + 63) / 64, (m + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
+        } else if (m >= 2) {
             try self.device.submitKernel(rc.q, rc.kernels.dense.bf16_gemm, .{ (n_out + 3) / 4, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
         } else {
             try self.device.submitKernel(rc.q, rc.kernels.dense.bf16_gemv, .{ (n_out + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
@@ -823,7 +849,9 @@ pub const Hy41Runtime = struct {
             .n_out = n_out,
             .k_in = k_in,
         };
-        if (m >= 2) {
+        if (m >= 32) {
+            try self.device.submitKernel(rc.q, rc.kernels.fp8.gemm_bm64n64, .{ (n_out + 63) / 64, (m + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
+        } else if (m >= 2) {
             try self.device.submitKernel(rc.q, rc.kernels.fp8.gemm, .{ (n_out + 3) / 4, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
         } else {
             try self.device.submitKernel(rc.q, rc.kernels.fp8.gemv, .{ (n_out + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
@@ -1057,10 +1085,10 @@ pub const Hy41Runtime = struct {
                 self.idx_grp_pos3d_host[1 * ng + g] = gp;
                 self.idx_grp_pos3d_host[2 * ng + g] = gp;
             }
-            try self.device.copyH2D(rc.scratch_arena.buf, rc.idx_grp_pos3d.offset, std.mem.sliceAsBytes(self.idx_grp_pos3d_host[0 .. 3 * ng]));
+            try self.device.copyH2D(rc.scratch_arena.buf, rc.idx_grp_pos3d[li].offset, std.mem.sliceAsBytes(self.idx_grp_pos3d_host[0 .. 3 * ng]));
             const mk = hy_abi.Hix2Hy41MropeArgs{
                 .x_va = grp_va,
-                .pos3d_i32_va = rc.idx_grp_pos3d.va,
+                .pos3d_i32_va = rc.idx_grp_pos3d[li].va,
                 .inv_freq_f32_va = rc.inv_freq_sparse.va,
                 .m_tokens = n_new_grps,
                 .n_heads = 1,
@@ -1417,18 +1445,17 @@ pub const Hy41Runtime = struct {
                         self.last_target_k_len[dl] = k_len;
                         self.last_target_idx_stride[dl] = @min(k_len, self.cfg.candidate_topk);
                     }
-                } else {
-                    try self.buildAndUploadIndicesTo(rc, idx_slice, false, m, pos_base, k_len);
                 }
 
                 // Absorbed Q, Sparse/SWA MLA attention with learnable sink, absorbed V + sigmoid gate.
+                // SWA uses zero-upload causal ring addressing on GPU (pad0=ring_cap, ring_start=pos_base).
                 const mla_a = hy_abi.Hix2Hy41MlaArgs{
                     .q_abs_va = rc.q_abs.va,
                     .q_nope_va = rc.q_nope.va,
                     .q_rope_va = rc.q_rope.va,
                     .kv_cache_va = rc.kv_va[li],
                     .kv_b_va = lv.kv_b_proj,
-                    .indices_i32_va = idx_slice.va,
+                    .indices_i32_va = if (is_sp) idx_slice.va else 0,
                     .sink_f32_va = lv.learnable_sink_f32,
                     .gate_va = rc.attn_gate.va,
                     .out_va = rc.attn_read.va,
@@ -1442,9 +1469,12 @@ pub const Hy41Runtime = struct {
                     .v_dim = self.cfg.v_head_dim,
                     .scale = attn_scale,
                     .is_ring = @intFromBool(!is_sp),
+                    .ring_start = if (is_sp) 0 else pos_base,
                     .kv_is_int8 = @intFromBool(self.kv_i8),
+                    .pad0 = if (is_sp) 0 else rc.kv_ring_cap[li],
                 };
-                try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ (self.cfg.kv_lora_rank + 3) / 4, m * local_h, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+                const kv_splits: u32 = (self.cfg.kv_lora_rank + 127) / 128;
+                try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ local_h * kv_splits, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
                 try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn, .{ local_h, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
                 var pg_a = mla_a;
                 pg_a.q_abs_va = rc.attn_read.va;
@@ -1503,9 +1533,10 @@ pub const Hy41Runtime = struct {
                     const mid = self.cfg.moe_intermediate_size;
                     const tk = self.cfg.num_experts_per_tok;
                     try self.launchBf16Gemv(rc, rc.h_norm.va, lv.routed_down_proj, 0, rc.moe_lat.va, m, rdim, H, 0, 0, 0);
+                    try self.launchBf16Gemv(rc, rc.h_norm.va, lv.router_w, 0, rc.router_logits_f32.va, m, self.cfg.n_routed_experts, H, 0, 0, 1);
                     const r_a = hy_abi.Hix2Hy41MoeRouterArgs{
-                        .x_va = rc.h_norm.va,
-                        .w_bf16_va = lv.router_w,
+                        .x_va = rc.router_logits_f32.va,
+                        .w_bf16_va = 0,
                         .bias_f32_va = lv.router_bias_f32,
                         .out_idx_va = rc.topk_idx.va,
                         .out_w_va = rc.topk_w.va,
@@ -1517,36 +1548,92 @@ pub const Hy41Runtime = struct {
                         .norm_topk = @intFromBool(self.cfg.norm_topk_prob),
                     };
                     try self.device.submitKernel(rc.q, rc.kernels.i4.moe_router_topk16, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&r_a), null);
-                    const gu_a = hy_abi.Hix2Hy41I4G128Args{
-                        .w_packed_va = lv.mlp_gate_up_packed,
-                        .w_scale_bf16_va = lv.mlp_gate_up_scale,
-                        .x_va = rc.moe_lat.va,
-                        .out_va = rc.moe_gu.va,
-                        .topk_idx_va = rc.topk_idx.va,
-                        .topk_weight_va = rc.topk_w.va,
-                        .m_tokens = m,
-                        .n_out = mid,
-                        .k_in = rdim,
-                        .top_k = tk,
-                        .ep_expert_start = rc.weights.plan.local_expert_start,
-                        .ep_expert_count = rc.weights.plan.local_expert_count,
-                    };
-                    try self.device.submitKernel(rc.q, rc.kernels.i4.moe_gate_up_swiglu, .{ (mid + 3) / 4, m * tk, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gu_a), null);
-                    const dn_a = hy_abi.Hix2Hy41I4G128Args{
-                        .w_packed_va = lv.mlp_down_packed,
-                        .w_scale_bf16_va = lv.mlp_down_scale,
-                        .x_va = rc.moe_gu.va,
-                        .out_va = rc.moe_down_f32.va,
-                        .topk_idx_va = rc.topk_idx.va,
-                        .topk_weight_va = rc.topk_w.va,
-                        .m_tokens = m,
-                        .n_out = rdim,
-                        .k_in = mid,
-                        .top_k = tk,
-                        .ep_expert_start = rc.weights.plan.local_expert_start,
-                        .ep_expert_count = rc.weights.plan.local_expert_count,
-                    };
-                    try self.device.submitKernel(rc.q, rc.kernels.i4.moe_down_accum, .{ (rdim + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dn_a), null);
+                    const e_cnt = rc.weights.plan.local_expert_count;
+                    if (m >= 64 and e_cnt <= 512) {
+                        const grp_a = hy_abi.Hix2Hy41I4G128Args{
+                            .out_va = rc.moe_group_meta.va,
+                            .topk_idx_va = rc.topk_idx.va,
+                            .m_tokens = m,
+                            .top_k = tk,
+                            .ep_expert_start = rc.weights.plan.local_expert_start,
+                            .ep_expert_count = e_cnt,
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_group_local, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&grp_a), null);
+                        const gu_a = hy_abi.Hix2Hy41I4G128Args{
+                            .w_packed_va = lv.mlp_gate_up_packed,
+                            .w_scale_bf16_va = lv.mlp_gate_up_scale,
+                            .x_va = rc.moe_lat.va,
+                            .out_va = rc.moe_gu.va,
+                            .topk_idx_va = rc.topk_idx.va,
+                            .topk_weight_va = rc.moe_group_meta.va,
+                            .m_tokens = m,
+                            .n_out = mid,
+                            .k_in = rdim,
+                            .top_k = tk,
+                            .ep_expert_start = rc.weights.plan.local_expert_start,
+                            .ep_expert_count = e_cnt,
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_gate_up_grouped, .{ (mid + 127) / 128, e_cnt, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gu_a), null);
+                        const dn_a = hy_abi.Hix2Hy41I4G128Args{
+                            .w_packed_va = lv.mlp_down_packed,
+                            .w_scale_bf16_va = lv.mlp_down_scale,
+                            .x_va = rc.moe_gu.va,
+                            .out_va = rc.moe_down_slot_f32.va,
+                            .topk_idx_va = rc.topk_idx.va,
+                            .topk_weight_va = rc.moe_group_meta.va,
+                            .m_tokens = m,
+                            .n_out = rdim,
+                            .k_in = mid,
+                            .top_k = tk,
+                            .ep_expert_start = rc.weights.plan.local_expert_start,
+                            .ep_expert_count = e_cnt,
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_down_grouped, .{ (rdim + 127) / 128, e_cnt, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dn_a), null);
+                        const rd_a = hy_abi.Hix2Hy41I4G128Args{
+                            .x_va = rc.moe_down_slot_f32.va,
+                            .out_va = rc.moe_down_f32.va,
+                            .topk_idx_va = rc.topk_idx.va,
+                            .topk_weight_va = rc.topk_w.va,
+                            .m_tokens = m,
+                            .n_out = rdim,
+                            .k_in = mid,
+                            .top_k = tk,
+                            .ep_expert_start = rc.weights.plan.local_expert_start,
+                            .ep_expert_count = e_cnt,
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_down_reduce, .{ (rdim + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rd_a), null);
+                    } else {
+                        const gu_a = hy_abi.Hix2Hy41I4G128Args{
+                            .w_packed_va = lv.mlp_gate_up_packed,
+                            .w_scale_bf16_va = lv.mlp_gate_up_scale,
+                            .x_va = rc.moe_lat.va,
+                            .out_va = rc.moe_gu.va,
+                            .topk_idx_va = rc.topk_idx.va,
+                            .topk_weight_va = rc.topk_w.va,
+                            .m_tokens = m,
+                            .n_out = mid,
+                            .k_in = rdim,
+                            .top_k = tk,
+                            .ep_expert_start = rc.weights.plan.local_expert_start,
+                            .ep_expert_count = e_cnt,
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_gate_up_swiglu, .{ (mid + 3) / 4, m * tk, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gu_a), null);
+                        const dn_a = hy_abi.Hix2Hy41I4G128Args{
+                            .w_packed_va = lv.mlp_down_packed,
+                            .w_scale_bf16_va = lv.mlp_down_scale,
+                            .x_va = rc.moe_gu.va,
+                            .out_va = rc.moe_down_f32.va,
+                            .topk_idx_va = rc.topk_idx.va,
+                            .topk_weight_va = rc.topk_w.va,
+                            .m_tokens = m,
+                            .n_out = rdim,
+                            .k_in = mid,
+                            .top_k = tk,
+                            .ep_expert_start = rc.weights.plan.local_expert_start,
+                            .ep_expert_count = e_cnt,
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_down_accum, .{ (rdim + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dn_a), null);
+                    }
                 }
             }
 
@@ -1760,7 +1847,7 @@ pub const Hy41Runtime = struct {
             for (self.ranks) |*rc| {
                 const dv = &rc.weights.dfly.layers[dl];
                 const local_h: u32 = rc.weights.plan.local_dfly_heads;
-                try self.device.copyH2D(rc.scratch_arena.buf, rc.dfly_indices_i32.offset, std.mem.sliceAsBytes(self.dfly_idx_host[0 .. n_spec_usize * k_len_dfly]));
+                try self.device.copyH2D(rc.scratch_arena.buf, rc.dfly_indices_i32[dl].offset, std.mem.sliceAsBytes(self.dfly_idx_host[0 .. n_spec_usize * k_len_dfly]));
 
                 try self.launchRmsNorm(rc, rc.dfly_blocks.va, dv.input_ln, rc.h_norm.va, n_spec, H, self.cfg.dfly.rms_norm_eps);
                 try self.launchBf16Gemv(rc, rc.h_norm.va, dv.q_a_proj, 0, rc.q_lora.va, n_spec, self.cfg.q_lora_rank, H, 0, 0, 0);
@@ -1838,7 +1925,7 @@ pub const Hy41Runtime = struct {
                     .q_rope_va = rc.q_rope.va,
                     .kv_cache_va = rc.kv_va[tl],
                     .kv_b_va = dv.kv_b_proj,
-                    .indices_i32_va = rc.dfly_indices_i32.va,
+                    .indices_i32_va = rc.dfly_indices_i32[dl].va,
                     .sink_f32_va = dv.learnable_sink_f32,
                     .gate_va = rc.attn_gate.va,
                     .out_va = rc.attn_read.va,
@@ -1854,7 +1941,8 @@ pub const Hy41Runtime = struct {
                     .is_ring = 0,
                     .kv_is_int8 = @intFromBool(self.kv_i8),
                 };
-                try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ (self.cfg.kv_lora_rank + 3) / 4, n_spec * local_h, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+                const kv_splits: u32 = (self.cfg.kv_lora_rank + 127) / 128;
+                try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ local_h * kv_splits, (n_spec + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
                 try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn, .{ local_h, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
                 var pg_a = mla_a;
                 pg_a.q_abs_va = rc.attn_read.va;

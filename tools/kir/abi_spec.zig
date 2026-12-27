@@ -848,6 +848,7 @@ pub const HY41_BUNDLES = [_]BundleSpec{
         .kernels = &.{
             .{ .field_name = "gemv", .symbol = "hix2_hy41_fp8_b128_gemv", .required = true },
             .{ .field_name = "gemm", .symbol = "hix2_hy41_fp8_b128_gemm", .required = true },
+            .{ .field_name = "gemm_bm64n64", .symbol = "hix2_hy41_fp8_b128_gemm_bm64n64", .required = true },
             .{ .field_name = "lmhead", .symbol = "hix2_hy41_fp8_b128_lmhead", .required = true },
         },
     },
@@ -858,6 +859,10 @@ pub const HY41_BUNDLES = [_]BundleSpec{
             .{ .field_name = "gemv", .symbol = "hix2_hy41_i4_g128_gemv", .required = true },
             .{ .field_name = "moe_gate_up_swiglu", .symbol = "hix2_hy41_i4_g128_moe_gate_up_swiglu", .required = true },
             .{ .field_name = "moe_down_accum", .symbol = "hix2_hy41_i4_g128_moe_down_accum", .required = true },
+            .{ .field_name = "moe_group_local", .symbol = "hix2_hy41_moe_group_local", .required = true },
+            .{ .field_name = "moe_gate_up_grouped", .symbol = "hix2_hy41_i4_g128_moe_gate_up_grouped", .required = true },
+            .{ .field_name = "moe_down_grouped", .symbol = "hix2_hy41_i4_g128_moe_down_grouped", .required = true },
+            .{ .field_name = "moe_down_reduce", .symbol = "hix2_hy41_i4_g128_moe_down_reduce", .required = true },
             .{ .field_name = "moe_router_topk16", .symbol = "hix2_hy41_moe_router_topk16", .required = true },
         },
     },
@@ -914,6 +919,7 @@ pub const HY41_BUNDLES = [_]BundleSpec{
         .kernels = &.{
             .{ .field_name = "bf16_gemv", .symbol = "hix2_hy41_bf16_gemv", .required = true },
             .{ .field_name = "bf16_gemm", .symbol = "hix2_hy41_bf16_gemm", .required = true },
+            .{ .field_name = "bf16_gemm_bm64n64", .symbol = "hix2_hy41_bf16_gemm_bm64n64", .required = true },
             .{ .field_name = "embed_gather_bf16", .symbol = "hix2_hy41_embed_gather_bf16", .required = true },
             .{ .field_name = "swiglu_plain", .symbol = "hix2_hy41_swiglu_plain", .required = true },
             .{ .field_name = "add_f16", .symbol = "hix2_hy41_add_f16", .required = true },

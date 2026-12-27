@@ -219,6 +219,130 @@ void hix2_hy41_fp8_b128_gemm(Hix2Hy41Fp8B128Args a) {
     }
 }
 
+// True 2D register-tiled FP8 E4M3FN 128x128 GEMM (BM=64 x BN=64, 4x4/thread, K_TILE=32, 8.3 KiB LDS).
+// Uses native Wave32 kir_dot2_f16 outer products, zero wave_sum_f32, block scale applied once per 128 K.
+// Grid: ((n_out + 63) / 64, (m_tokens + 63) / 64, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_fp8_b128_gemm_bm64n64(Hix2Hy41Fp8B128Args a) {
+    constexpr float kE4m3RawScale = 256.0f;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t tm = tid >> 4;   // 0..15 (rows tm*4..tm*4+3)
+    const uint32_t tn = tid & 15u;  // 0..15 (cols tn*4..tn*4+3)
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.y) * 64u;
+    const uint32_t n0 = static_cast<uint32_t>(blockIdx.x) * 64u;
+    const uint32_t k_blocks = (a.k_in + 127u) >> 7;
+    const bool x_bf16 = (a.x_is_bf16 != 0u);
+
+    __shared__ uint32_t s_x_h2[16][65];
+    __shared__ uint32_t s_w_h2[16][65];
+    float acc[4][4];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) acc[i][j] = 0.0f;
+    }
+
+    const uint32_t k_words = a.k_in >> 2;
+    G_CPTR(uint32_t) w_base = reinterpret_cast<G_CPTR(uint32_t)>(a.w_e4m3_va);
+    G_CPTR(uint16_t) sc_row = reinterpret_cast<G_CPTR(uint16_t)>(a.w_scale_bf16_va) + static_cast<uint64_t>(n0 >> 7) * k_blocks;
+    G_CPTR(uint16_t) x_base = reinterpret_cast<G_CPTR(uint16_t)>(a.x_f16_va);
+
+    for (uint32_t kb = 0u; kb < k_blocks; ++kb) {
+        const float blk_scale = hix2_bf16_bits2f(sc_row[kb]) * kE4m3RawScale;
+        float t_acc[4][4];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) t_acc[i][j] = 0.0f;
+        }
+        const uint32_t k_blk_base = kb << 7;
+        const uint32_t k_blk_end = (k_blk_base + 128u < a.k_in) ? (k_blk_base + 128u) : a.k_in;
+
+        for (uint32_t sub = 0u; sub < 4u; ++sub) {
+            const uint32_t k_base = k_blk_base + (sub << 5);
+            if (k_base >= k_blk_end) break;
+
+            // Load X: 64 rows x 16 h2 pairs = 1024 words across 256 threads (4 words/thread).
+            #pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                const uint32_t idx = tid + u * 256u;
+                const uint32_t rm = idx >> 4;   // 0..63
+                const uint32_t kp = idx & 15u;  // 0..15
+                const uint32_t gm = m0 + rm;
+                const uint32_t k = k_base + (kp << 1);
+                uint32_t h2 = 0u;
+                if (gm < a.m_tokens && k < k_blk_end) {
+                    G_CPTR(uint16_t) xr = x_base + static_cast<uint64_t>(gm) * a.k_in;
+                    const float v0 = hy41_load_x_f32(xr, k, x_bf16);
+                    const float v1 = (k + 1u < k_blk_end) ? hy41_load_x_f32(xr, k + 1u, x_bf16) : 0.0f;
+                    h2 = hix2_kir::pack_h2_bits_rn(v0, v1);
+                }
+                s_x_h2[kp][rm] = h2;
+            }
+            // Load W: 64 rows x 8 uint32 (32 e4m3) = 512 words across 256 threads (2 words/thread).
+            #pragma unroll
+            for (uint32_t u = 0u; u < 2u; ++u) {
+                const uint32_t idx = tid + u * 256u;
+                const uint32_t rn = idx >> 3;   // 0..63
+                const uint32_t kw = idx & 7u;   // 0..7
+                const uint32_t gn = n0 + rn;
+                const uint32_t k = k_base + (kw << 2);
+                uint32_t w01 = 0u, w23 = 0u;
+                if (gn < a.n_out && k + 4u <= k_blk_end) {
+                    const uint32_t packed = w_base[static_cast<uint64_t>(gn) * k_words + (k >> 2)];
+                    hix2_kir::e4m3x4_to_raw_h2(packed, w01, w23);
+                }
+                s_w_h2[kw * 2u + 0u][rn] = w01;
+                s_w_h2[kw * 2u + 1u][rn] = w23;
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (uint32_t kp = 0u; kp < 16u; ++kp) {
+                const uint32_t x0 = s_x_h2[kp][tm * 4u + 0u];
+                const uint32_t x1 = s_x_h2[kp][tm * 4u + 1u];
+                const uint32_t x2 = s_x_h2[kp][tm * 4u + 2u];
+                const uint32_t x3 = s_x_h2[kp][tm * 4u + 3u];
+                const uint32_t w0 = s_w_h2[kp][tn * 4u + 0u];
+                const uint32_t w1 = s_w_h2[kp][tn * 4u + 1u];
+                const uint32_t w2 = s_w_h2[kp][tn * 4u + 2u];
+                const uint32_t w3 = s_w_h2[kp][tn * 4u + 3u];
+                t_acc[0][0] = hix2_kir::kir_dot2_f16(x0, w0, t_acc[0][0]); t_acc[0][1] = hix2_kir::kir_dot2_f16(x0, w1, t_acc[0][1]);
+                t_acc[0][2] = hix2_kir::kir_dot2_f16(x0, w2, t_acc[0][2]); t_acc[0][3] = hix2_kir::kir_dot2_f16(x0, w3, t_acc[0][3]);
+                t_acc[1][0] = hix2_kir::kir_dot2_f16(x1, w0, t_acc[1][0]); t_acc[1][1] = hix2_kir::kir_dot2_f16(x1, w1, t_acc[1][1]);
+                t_acc[1][2] = hix2_kir::kir_dot2_f16(x1, w2, t_acc[1][2]); t_acc[1][3] = hix2_kir::kir_dot2_f16(x1, w3, t_acc[1][3]);
+                t_acc[2][0] = hix2_kir::kir_dot2_f16(x2, w0, t_acc[2][0]); t_acc[2][1] = hix2_kir::kir_dot2_f16(x2, w1, t_acc[2][1]);
+                t_acc[2][2] = hix2_kir::kir_dot2_f16(x2, w2, t_acc[2][2]); t_acc[2][3] = hix2_kir::kir_dot2_f16(x2, w3, t_acc[2][3]);
+                t_acc[3][0] = hix2_kir::kir_dot2_f16(x3, w0, t_acc[3][0]); t_acc[3][1] = hix2_kir::kir_dot2_f16(x3, w1, t_acc[3][1]);
+                t_acc[3][2] = hix2_kir::kir_dot2_f16(x3, w2, t_acc[3][2]); t_acc[3][3] = hix2_kir::kir_dot2_f16(x3, w3, t_acc[3][3]);
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) acc[i][j] = fmaf(t_acc[i][j], blk_scale, acc[i][j]);
+        }
+    }
+
+    G_PTR(uint16_t) o16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+    G_PTR(float) o32 = reinterpret_cast<G_PTR(float)>(a.out_va);
+    const bool f32_out = (a.out_is_f32 != 0u);
+    const uint32_t out_stride = (a.out_stride != 0u) ? a.out_stride : a.n_out;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t gm = m0 + tm * 4u + i;
+        if (gm >= a.m_tokens) continue;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t gn = n0 + tn * 4u + j;
+            if (gn < a.n_out) {
+                hy41_store_out(o16, o32, static_cast<uint64_t>(gm) * out_stride + (a.out_row_offset + gn), acc[i][j], f32_out, x_bf16);
+            }
+        }
+    }
+}
+
 // Private DFly2.1 FP8 128x128 LM head (supports TP vocab slice via out_row_offset).
 // Grid: ((n_out + 7) / 8, m_tokens, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256)

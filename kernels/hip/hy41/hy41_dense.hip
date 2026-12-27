@@ -182,6 +182,100 @@ void hix2_hy41_bf16_gemm(Hix2Hy41DenseArgs a) {
     }
 }
 
+// True 2D register-tiled BF16 GEMM (BM=64 x BN=64, 4x4/thread, K_TILE=16, 8.3 KiB LDS).
+// Zero wave_sum_f32! 8x less HBM W traffic vs BM=8, 8x fewer LDS reads vs RN=1.
+// Grid: ((n_out + 63) / 64, (m_tokens + 63) / 64, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_bf16_gemm_bm64n64(Hix2Hy41DenseArgs a) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t tm = tid >> 4;   // 0..15 (rows tm*4..tm*4+3)
+    const uint32_t tn = tid & 15u;  // 0..15 (cols tn*4..tn*4+3)
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.y) * 64u;
+    const uint32_t n0 = static_cast<uint32_t>(blockIdx.x) * 64u;
+
+    const bool out_f32 = (a.flags & 1u) != 0u;
+    const bool x_bf16 = (a.flags & 2u) != 0u;
+    const bool has_bias = (a.flags & 4u) != 0u && a.bias_va != 0ull;
+    const bool x_f32 = (a.flags & 8u) != 0u;
+
+    __shared__ float s_x[16][65];
+    __shared__ float s_w[16][65];
+    float acc[4][4];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) acc[i][j] = 0.0f;
+    }
+
+    G_CPTR(uint16_t) w_base = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va);
+    G_CPTR(uint16_t) x_base16 = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va);
+    G_CPTR(float) x_base32 = reinterpret_cast<G_CPTR(float)>(a.x_va);
+    const uint32_t k_tiles = (a.k_in + 15u) >> 4;
+
+    for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
+        const uint32_t k_base = kt << 4;
+        // Cooperative load: 64 x 16 = 1024 elems across 256 threads (4 elems/thread).
+        #pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            const uint32_t idx = tid + u * 256u;
+            const uint32_t r = idx >> 4;   // 0..63
+            const uint32_t rk = idx & 15u; // 0..15
+            const uint32_t k = k_base + rk;
+            const uint32_t gm = m0 + r;
+            const uint32_t gn = n0 + r;
+            float xv = 0.0f;
+            if (gm < a.m_tokens && k < a.k_in) {
+                const uint64_t off = static_cast<uint64_t>(gm) * a.k_in + k;
+                xv = x_f32 ? x_base32[off] : (x_bf16 ? hix2_bf16_bits2f(x_base16[off]) : hix2_kir::f16_bits_to_f32(x_base16[off]));
+            }
+            s_x[rk][r] = xv;
+            float wv = 0.0f;
+            if (gn < a.n_out && k < a.k_in) {
+                wv = hix2_bf16_bits2f(w_base[static_cast<uint64_t>(gn) * a.k_in + k]);
+            }
+            s_w[rk][r] = wv;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t rk = 0u; rk < 16u; ++rk) {
+            const float x0 = s_x[rk][tm * 4u + 0u];
+            const float x1 = s_x[rk][tm * 4u + 1u];
+            const float x2 = s_x[rk][tm * 4u + 2u];
+            const float x3 = s_x[rk][tm * 4u + 3u];
+            const float w0 = s_w[rk][tn * 4u + 0u];
+            const float w1 = s_w[rk][tn * 4u + 1u];
+            const float w2 = s_w[rk][tn * 4u + 2u];
+            const float w3 = s_w[rk][tn * 4u + 3u];
+            acc[0][0] = fmaf(x0, w0, acc[0][0]); acc[0][1] = fmaf(x0, w1, acc[0][1]); acc[0][2] = fmaf(x0, w2, acc[0][2]); acc[0][3] = fmaf(x0, w3, acc[0][3]);
+            acc[1][0] = fmaf(x1, w0, acc[1][0]); acc[1][1] = fmaf(x1, w1, acc[1][1]); acc[1][2] = fmaf(x1, w2, acc[1][2]); acc[1][3] = fmaf(x1, w3, acc[1][3]);
+            acc[2][0] = fmaf(x2, w0, acc[2][0]); acc[2][1] = fmaf(x2, w1, acc[2][1]); acc[2][2] = fmaf(x2, w2, acc[2][2]); acc[2][3] = fmaf(x2, w3, acc[2][3]);
+            acc[3][0] = fmaf(x3, w0, acc[3][0]); acc[3][1] = fmaf(x3, w1, acc[3][1]); acc[3][2] = fmaf(x3, w2, acc[3][2]); acc[3][3] = fmaf(x3, w3, acc[3][3]);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t out_stride = (a.out_stride != 0u) ? a.out_stride : a.n_out;
+    G_CPTR(uint16_t) bias = reinterpret_cast<G_CPTR(uint16_t)>(a.bias_va);
+    G_PTR(float) o32 = reinterpret_cast<G_PTR(float)>(a.out_va);
+    G_PTR(uint16_t) o16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t gm = m0 + tm * 4u + i;
+        if (gm >= a.m_tokens) continue;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t gn = n0 + tn * 4u + j;
+            if (gn < a.n_out) {
+                const float v = acc[i][j] + (has_bias ? hix2_bf16_bits2f(bias[gn]) : 0.0f);
+                const uint64_t idx = static_cast<uint64_t>(gm) * out_stride + (a.out_row_offset + gn);
+                if (out_f32) o32[idx] = v;
+                else o16[idx] = hix2_kir::f32_to_f16_bits_rn(v);
+            }
+        }
+    }
+}
+
 // Gather BF16 token embeddings into FP16 (optionally broadcast across `aux_u32` iHC streams).
 // aux_va = token_ids (uint32_t[m_tokens]), w_va = embed_table BF16 [vocab, k_in].
 // Grid: ((k_in + 255) / 256, m_tokens, 1), Block: (256, 1, 1)

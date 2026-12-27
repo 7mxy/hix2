@@ -1,6 +1,6 @@
 # Slim offline CI toolchain image for BlivionIaG/hix2:
-# ROCm 10.2.0 LLVM/HIP device compiler + bitcode + headers, host eBPF clang, and Zig 0.17.1.
-# Skips gigabytes of rocBLAS/Tensile/MIOpen/HIP runtime libraries and LLVM static archives.
+# ROCm 10.2.0 LLVM/HIP device compiler + RDNA bitcode + headers, eBPF via Zig cc, and Zig 0.17.1.
+# Skips gigabytes of rocBLAS/Tensile/MIOpen/HIP runtime libraries, duplicate Ubuntu clang, and CDNA-only bitcode.
 FROM rocm/dev-ubuntu-24.04:10.2.0-full AS rocm
 
 FROM ubuntu:24.04
@@ -13,9 +13,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    clang \
     curl \
     libbpf-dev \
+    libstdc++-13-dev \
     linux-libc-dev \
     python3 \
     xz-utils \
@@ -50,6 +50,31 @@ COPY --from=rocm /opt/rocm/core-10.2/.info /opt/rocm/core-10.2/.info
 
 RUN ln -s clang-24 /opt/rocm/core-10.2/lib/llvm/bin/clang \
  && ln -s clang /opt/rocm/core-10.2/lib/llvm/bin/clang++ \
+ && printf '%s\n' \
+    '#!/bin/sh' \
+    'is_bpf=0' \
+    'prev=""' \
+    'i=0; n=$#' \
+    'while [ "$i" -lt "$n" ]; do' \
+    '  a="$1"; shift; i=$((i + 1))' \
+    '  if [ "$prev" = "-target" ] || [ "$prev" = "--target" ]; then' \
+    '    if [ "$a" = "bpf" ]; then a="bpfel-freestanding-none"; is_bpf=1; fi' \
+    '    prev=""' \
+    '  elif [ "$a" = "--target=bpf" ]; then' \
+    '    a="--target=bpfel-freestanding-none"; is_bpf=1' \
+    '  elif [ "$a" = "-target" ] || [ "$a" = "--target" ]; then' \
+    '    prev="$a"' \
+    '  fi' \
+    '  set -- "$@" "$a"' \
+    'done' \
+    'if [ "$is_bpf" = 1 ]; then' \
+    '  export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-/tmp/zig-cache}"' \
+    '  exec /usr/local/bin/zig cc -idirafter /usr/include "$@"' \
+    'fi' \
+    'exec /opt/rocm/core-10.2/lib/llvm/bin/clang-24 "$@"' \
+    > /usr/bin/clang \
+ && chmod 0755 /usr/bin/clang \
+ && ln -s /opt/rocm/core-10.2/lib/llvm/bin/clang++ /usr/bin/clang++ \
  && ln -s lld /opt/rocm/core-10.2/lib/llvm/bin/ld.lld \
  && ln -s llvm-readobj /opt/rocm/core-10.2/lib/llvm/bin/llvm-readelf \
  && ln -s libLLVM.so.24.0git /opt/rocm/core-10.2/lib/llvm/lib/libLLVM.so \
@@ -57,6 +82,7 @@ RUN ln -s clang-24 /opt/rocm/core-10.2/lib/llvm/bin/clang \
  && ln -s libclang-cpp.so.24.0git /opt/rocm/core-10.2/lib/llvm/lib/libclang-cpp.so \
  && ln -s librocm_sysdeps_z.so.1.3.2 /opt/rocm/core-10.2/lib/rocm_sysdeps/lib/librocm_sysdeps_z.so.1 \
  && ln -s librocm_sysdeps_zstd.so.1.5.7 /opt/rocm/core-10.2/lib/rocm_sysdeps/lib/librocm_sysdeps_zstd.so.1 \
+ && rm -f /opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode/oclc_isa_version_9*.bc \
  && ln -s lib/llvm /opt/rocm/core-10.2/llvm \
  && ln -s lib/llvm/amdgcn /opt/rocm/core-10.2/amdgcn \
  && ln -s /opt/rocm/core-10.2/lib/llvm /opt/rocm/llvm \

@@ -97,6 +97,8 @@ jobs:
             set -e
             /opt/rocm/llvm/bin/clang++ --version
             /usr/bin/clang --version
+            /usr/bin/clang -O2 -g -target bpf -D__TARGET_ARCH_x86 -idirafter /usr/include/x86_64-linux-gnu -c ebpf/kfd_watch.bpf.c -o /tmp/kfd_watch.bpf.o
+            rm -f /tmp/kfd_watch.bpf.o
             zig version
             python3 --version
             python3 kernels/test_check_isa.py --llvm-bin /opt/rocm/llvm/bin --rocm-path /opt/rocm

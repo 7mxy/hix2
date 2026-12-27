@@ -92,6 +92,61 @@ static inline void kir_metal_fwht128_norm_reg(
     x3 *= inv_sqrt128;
 }
 
+/// Orthonormal in-register 128-point FWHT matching lanes-first butterfly order.
+static inline void kir_metal_fwht128_norm_lanes_first_reg(
+    uint32_t lane,
+    thread float& x0,
+    thread float& x1,
+    thread float& x2,
+    thread float& x3,
+    float inv_sqrt128) {
+    kir_metal_fwht_bfly_step<1u>(lane, x0, x1, x2, x3);
+    kir_metal_fwht_bfly_step<2u>(lane, x0, x1, x2, x3);
+    kir_metal_fwht_bfly_step<4u>(lane, x0, x1, x2, x3);
+    kir_metal_fwht_bfly_step<8u>(lane, x0, x1, x2, x3);
+    kir_metal_fwht_bfly_step<16u>(lane, x0, x1, x2, x3);
+    const float t0 = x0 + x1;
+    const float t1 = x0 - x1;
+    const float t2 = x2 + x3;
+    const float t3 = x2 - x3;
+    x0 = (t0 + t2) * inv_sqrt128;
+    x1 = (t1 + t3) * inv_sqrt128;
+    x2 = (t0 - t2) * inv_sqrt128;
+    x3 = (t1 - t3) * inv_sqrt128;
+}
+
+/// Variable-width orthonormal in-register FWHT across SIMD32 for rot_b in {1,2,4,8,16,32,64,128}.
+static inline void kir_metal_fwht_block_simd_regs(
+    thread float (&a)[4],
+    uint32_t lane,
+    uint32_t rot_b) {
+    if (rot_b <= 1u) return;
+    const float t0 = a[0] + a[1];
+    const float t1 = a[0] - a[1];
+    const float t2 = a[2] + a[3];
+    const float t3 = a[2] - a[3];
+    if (rot_b == 2u) {
+        constexpr float inv_sqrt2 = 0.7071067811865475f;
+        a[0] = t0 * inv_sqrt2;
+        a[1] = t1 * inv_sqrt2;
+        a[2] = t2 * inv_sqrt2;
+        a[3] = t3 * inv_sqrt2;
+        return;
+    }
+    a[0] = t0 + t2;
+    a[1] = t1 + t3;
+    a[2] = t0 - t2;
+    a[3] = t1 - t3;
+    if (rot_b >= 8u) kir_metal_fwht_bfly_step<1u>(lane, a[0], a[1], a[2], a[3]);
+    if (rot_b >= 16u) kir_metal_fwht_bfly_step<2u>(lane, a[0], a[1], a[2], a[3]);
+    if (rot_b >= 32u) kir_metal_fwht_bfly_step<4u>(lane, a[0], a[1], a[2], a[3]);
+    if (rot_b >= 64u) kir_metal_fwht_bfly_step<8u>(lane, a[0], a[1], a[2], a[3]);
+    if (rot_b >= 128u) kir_metal_fwht_bfly_step<16u>(lane, a[0], a[1], a[2], a[3]);
+    const float inv_sqrt = metal::rsqrt(float(rot_b));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) a[i] *= inv_sqrt;
+}
+
 /// In-place threadgroup FWHT for power-of-2 block lengths (e.g. rot_in = 256 / 512).
 template <int BlockThreads, int MaxCols>
 static inline void kir_metal_fwht_tg_inplace(
@@ -109,6 +164,36 @@ static inline void kir_metal_fwht_tg_inplace(
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
+}
+
+/// Orthonormal in-place chunked threadgroup FWHT for arbitrary chunk_elems / rot_in.
+template <int BlockThreads>
+static inline void kir_metal_fwht_tg_norm_inplace(
+    threadgroup float* tg_buf,
+    uint32_t chunk_elems,
+    uint32_t rot_in,
+    uint32_t tid) {
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    const uint32_t max_rot = (rot_in <= chunk_elems) ? rot_in : chunk_elems;
+    const uint32_t half_n = chunk_elems >> 1;
+    for (uint32_t step = 1u; step < max_rot; step <<= 1u) {
+        const uint32_t low_mask = step - 1u;
+        for (uint32_t p = tid; p < half_n; p += uint32_t(BlockThreads)) {
+            const uint32_t j = p & low_mask;
+            const uint32_t i0 = ((p & ~low_mask) << 1) | j;
+            const uint32_t i1 = i0 | step;
+            const float a = tg_buf[i0];
+            const float b = tg_buf[i1];
+            tg_buf[i0] = a + b;
+            tg_buf[i1] = a - b;
+        }
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    }
+    const float inv_sqrt = metal::rsqrt(float(max_rot));
+    for (uint32_t i = tid; i < chunk_elems; i += uint32_t(BlockThreads)) {
+        tg_buf[i] *= inv_sqrt;
+    }
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 }
 
 } // namespace hix2_metal

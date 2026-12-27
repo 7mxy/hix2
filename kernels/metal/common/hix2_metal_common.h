@@ -8,6 +8,8 @@ using namespace metal;
 #include "common/hix2_quant_abi.h"
 #include "lfm3/hix2_lfm3_abi.h"
 #include "deepseek41/hix2_deepseek41_abi.h"
+#include "hix2_metal_reduce.h"
+#include "hix2_metal_epilogue.h"
 
 constant float HIX2_LOG2E = 1.44269504088896340736f;
 
@@ -65,45 +67,42 @@ static inline float hix2_dot_u4_f16(uint4 a, uint4 b, float s) {
     return hix2_dot2_u32(a.w, b.w, s);
 }
 
-static inline float hix2_silu_f32(float x) {
-    return x / (1.0f + exp2(-x * HIX2_LOG2E));
+static inline uint32_t hix2_metal_alignbit(uint32_t hi, uint32_t lo, uint32_t sh) {
+    const uint32_t s = sh & 31u;
+    return (s == 0u) ? lo : ((lo >> s) | (hi << (32u - s)));
 }
 
-// Accurate erf(x) in Metal (max error ~1.5e-7, Abramowitz & Stegun 7.1.26).
+static inline uint32_t hix2_metal_v_perm_lut(uint32_t hi, uint32_t lo, uint32_t sel) {
+    uint32_t r = 0u;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t s = (sel >> (b * 8)) & 7u;
+        const uint32_t src = (s < 4u) ? lo : hi;
+        const uint32_t sh = (s & 3u) * 8u;
+        r |= ((src >> sh) & 0xFFu) << (b * 8);
+    }
+    return r;
+}
+
+static inline float hix2_silu_f32(float x) {
+    return hix2_metal::kir_metal_silu_f32(x);
+}
+
 static inline float hix2_erf_f32(float x) {
-    const float sign = x < 0.0f ? -1.0f : 1.0f;
-    const float ax = fabs(x);
-    if (ax > 4.2f) return sign;
-    const float t = 1.0f / (1.0f + 0.3275911f * ax);
-    const float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
-    return sign * (1.0f - poly * exp(-ax * ax));
+    return hix2_metal::kir_metal_erf_f32(x);
 }
 
 static inline float hix2_gelu_erf(float x) {
-    return 0.5f * x * (1.0f + hix2_erf_f32(x * 0.70710678118654752f));
+    return hix2_metal::kir_metal_gelu_erf_f32(x);
 }
 
 // Block sum over 256 threads (8 SIMDgroups of 32 threads on Apple Silicon).
 static inline float hix2_block_sum_256_f32(float v, threadgroup float* s_red, uint32_t tid) {
-    v = simd_sum(v);
-    const uint32_t wave = tid >> 5;
-    if ((tid & 31u) == 0u) s_red[wave] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float sum = 0.0f;
-    for (uint32_t i = 0u; i < 8u; ++i) sum += s_red[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return sum;
+    return hix2_metal::kir_metal_block_sum_f32<256>(v, tid, s_red);
 }
 
 static inline void hix2_wave_argmax_32(thread float& bv, thread uint32_t& bi) {
-    for (ushort m = 16u; m >= 1u; m >>= 1) {
-        const float ov = simd_shuffle_xor(bv, m);
-        const uint32_t oi = simd_shuffle_xor(bi, m);
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
+    hix2_metal::kir_metal_wave_argmax_32(bv, bi);
 }
 
 static inline void hix2_block_argmax_256(
@@ -112,27 +111,10 @@ static inline void hix2_block_argmax_256(
     uint32_t tid,
     threadgroup float* s_val,
     threadgroup uint32_t* s_idx) {
-    hix2_wave_argmax_32(bv, bi);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    if (lane == 0u) {
-        s_val[wave] = bv;
-        s_idx[wave] = bi;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    hix2_metal::kir_metal_block_argmax<256>(bv, bi, tid, s_val, s_idx);
     if (tid == 0u) {
-        float gb = s_val[0];
-        uint32_t gi = s_idx[0];
-        for (uint32_t w = 1u; w < 8u; ++w) {
-            const float ov = s_val[w];
-            const uint32_t oi = s_idx[w];
-            if (ov > gb || (ov == gb && oi < gi)) {
-                gb = ov;
-                gi = oi;
-            }
-        }
-        s_val[0] = gb;
-        s_idx[0] = gi;
+        s_val[0] = bv;
+        s_idx[0] = bi;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }

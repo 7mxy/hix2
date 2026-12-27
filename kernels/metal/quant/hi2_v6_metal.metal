@@ -7,6 +7,9 @@
 //   - Direct GEMM (`hix2_v6_gemm_a8`), split-K reduce, `mul_row_scale`, and `unrot_out_128`
 
 #include "hix2_metal_hi2_v6.h"
+#include "hix2_metal_fwht.h"
+#include "hix2_metal_reduce.h"
+#include "hix2_metal_tiles.h"
 
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
 #include <metal_tensor>
@@ -17,55 +20,9 @@ using namespace mpp::tensor_ops;
 #define HIX2_HAS_NAX_TENSOR_OPS 0
 #endif
 
-constant uint32_t HIX2_PW_HASH_MUL = 2654435761u;
 #ifndef HIX2_MOE_SKIP_EID
 #define HIX2_MOE_SKIP_EID 0xFFFFFFFFu
 #endif
-
-static inline float hix2_pw_sign_f(uint32_t idx, uint32_t seed) {
-    const uint32_t h = (seed ^ idx) * HIX2_PW_HASH_MUL;
-    return ((h >> 31) != 0u) ? -1.0f : 1.0f;
-}
-
-static inline uint32_t hix2_pack_i8x4(float v0, float v1, float v2, float v3, float inv) {
-    const int q0 = clamp(int(rint(v0 * inv)), -127, 127);
-    const int q1 = clamp(int(rint(v1 * inv)), -127, 127);
-    const int q2 = clamp(int(rint(v2 * inv)), -127, 127);
-    const int q3 = clamp(int(rint(v3 * inv)), -127, 127);
-    return (static_cast<uint32_t>(static_cast<uint8_t>(int8_t(q0)))) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(int8_t(q1))) << 8) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(int8_t(q2))) << 16) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(int8_t(q3))) << 24);
-}
-
-static inline void hix2_fwht128_reg(
-    uint32_t lane,
-    thread float& x0,
-    thread float& x1,
-    thread float& x2,
-    thread float& x3) {
-    const float t0 = x0 + x1;
-    const float t1 = x0 - x1;
-    const float t2 = x2 + x3;
-    const float t3 = x2 - x3;
-    x0 = t0 + t2;
-    x1 = t1 + t3;
-    x2 = t0 - t2;
-    x3 = t1 - t3;
-    #pragma unroll
-    for (uint32_t b = 0u; b < 5u; ++b) {
-        const uint16_t mask = static_cast<uint16_t>(1u << b);
-        const bool hi = (lane & mask) != 0u;
-        const float p0 = simd_shuffle_xor(x0, mask);
-        const float p1 = simd_shuffle_xor(x1, mask);
-        const float p2 = simd_shuffle_xor(x2, mask);
-        const float p3 = simd_shuffle_xor(x3, mask);
-        x0 = hi ? (p0 - x0) : (x0 + p0);
-        x1 = hi ? (p1 - x1) : (x1 + p1);
-        x2 = hi ? (p2 - x2) : (x2 + p2);
-        x3 = hi ? (p3 - x3) : (x3 + p3);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 1. FWHT-128 (+ 256/512) Activation Quantizer -> int8 + float row_scale
@@ -137,47 +94,34 @@ static inline void hix2_v5_fwht_quant_i8_impl(
                 }
                 f0 = vv[0]; f1 = vv[1]; f2 = vv[2]; f3 = vv[3];
             }
-            f0 *= hix2_pw_sign_f(col_off + col0 + 0u, a.seed);
-            f1 *= hix2_pw_sign_f(col_off + col0 + 1u, a.seed);
-            f2 *= hix2_pw_sign_f(col_off + col0 + 2u, a.seed);
-            f3 *= hix2_pw_sign_f(col_off + col0 + 3u, a.seed);
-            hix2_fwht128_reg(lane, f0, f1, f2, f3);
+            f0 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 0u, a.seed);
+            f1 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 1u, a.seed);
+            f2 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 2u, a.seed);
+            f3 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 3u, a.seed);
+            hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
             local_am = fmax(local_am, fmax(fmax(fabs(f0), fabs(f1)), fmax(fabs(f2), fabs(f3))) * fwht128_norm);
         }
     } else {
         const float fwht_r_norm = rsqrt(float(rot_in));
+        const hix2_metal::KirMetalStView<float, 1, 512> rot_tile(s_rot512);
         for (uint32_t blk = 0u; blk < a.k_cols; blk += rot_in) {
             for (uint32_t i = tid; i < rot_in; i += 256u) {
                 const uint32_t col = blk + i;
                 float v = hix2_h_bits2f(x_ptr[uint64_t(xrow) * a.k_cols + col]);
                 if (ics != nullptr) v *= hix2_h_bits2f(ics[col]);
-                s_rot512[i] = v * hix2_pw_sign_f(col_off + col, a.seed);
+                rot_tile.store_elem(0, int(i), v * hix2_metal::kir_metal_pw_sign_f32(col_off + col, a.seed));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint32_t span = 1u; span < rot_in; span <<= 1) {
-                for (uint32_t k = tid; k < (rot_in >> 1); k += 256u) {
-                    const uint32_t i0 = (k / span) * (span * 2u) + (k & (span - 1u));
-                    const uint32_t i1 = i0 + span;
-                    const float a0 = s_rot512[i0];
-                    const float b0 = s_rot512[i1];
-                    s_rot512[i0] = a0 + b0;
-                    s_rot512[i1] = a0 - b0;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
+            hix2_metal::kir_metal_fwht_tg_inplace<256, 512>(rot_tile, rot_in, tid);
             for (uint32_t i = tid; i < rot_in; i += 256u) {
-                local_am = fmax(local_am, fabs(s_rot512[i] * fwht_r_norm));
+                local_am = fmax(local_am, fabs(rot_tile.load_elem(0, int(i)) * fwht_r_norm));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
-    // Reduce block max
-    local_am = simd_max(local_am);
-    if (lane == 0u) s_red[wave] = local_am;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tok_am = 0.0f;
-    for (uint32_t w = 0u; w < 8u; ++w) tok_am = fmax(tok_am, s_red[w]);
+    // Reduce block max via shared KIR Metal reduction.
+    const float tok_am = hix2_metal::kir_metal_block_max_f32<256>(local_am, tid, s_red);
     const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
     if (tid == 0u) out_sc[dst_pid] = tok_am * (1.0f / 127.0f);
 
@@ -214,12 +158,12 @@ static inline void hix2_v5_fwht_quant_i8_impl(
                 }
                 f0 = vv[0]; f1 = vv[1]; f2 = vv[2]; f3 = vv[3];
             }
-            f0 *= hix2_pw_sign_f(col_off + col0 + 0u, a.seed);
-            f1 *= hix2_pw_sign_f(col_off + col0 + 1u, a.seed);
-            f2 *= hix2_pw_sign_f(col_off + col0 + 2u, a.seed);
-            f3 *= hix2_pw_sign_f(col_off + col0 + 3u, a.seed);
-            hix2_fwht128_reg(lane, f0, f1, f2, f3);
-            const uint32_t pk = hix2_pack_i8x4(
+            f0 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 0u, a.seed);
+            f1 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 1u, a.seed);
+            f2 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 2u, a.seed);
+            f3 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 3u, a.seed);
+            hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
+            const uint32_t pk = hix2_metal::kir_metal_pack_i8x4(
                 f0 * fwht128_norm,
                 f1 * fwht128_norm,
                 f2 * fwht128_norm,
@@ -229,27 +173,18 @@ static inline void hix2_v5_fwht_quant_i8_impl(
         }
     } else {
         const float fwht_r_norm = rsqrt(float(rot_in));
+        const hix2_metal::KirMetalStView<float, 1, 512> rot_tile(s_rot512);
         for (uint32_t blk = 0u; blk < a.k_cols; blk += rot_in) {
             for (uint32_t i = tid; i < rot_in; i += 256u) {
                 const uint32_t col = blk + i;
                 float v = hix2_h_bits2f(x_ptr[uint64_t(xrow) * a.k_cols + col]);
                 if (ics != nullptr) v *= hix2_h_bits2f(ics[col]);
-                s_rot512[i] = v * hix2_pw_sign_f(col_off + col, a.seed);
+                rot_tile.store_elem(0, int(i), v * hix2_metal::kir_metal_pw_sign_f32(col_off + col, a.seed));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint32_t span = 1u; span < rot_in; span <<= 1) {
-                for (uint32_t k = tid; k < (rot_in >> 1); k += 256u) {
-                    const uint32_t i0 = (k / span) * (span * 2u) + (k & (span - 1u));
-                    const uint32_t i1 = i0 + span;
-                    const float a0 = s_rot512[i0];
-                    const float b0 = s_rot512[i1];
-                    s_rot512[i0] = a0 + b0;
-                    s_rot512[i1] = a0 - b0;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
+            hix2_metal::kir_metal_fwht_tg_inplace<256, 512>(rot_tile, rot_in, tid);
             for (uint32_t i = tid; i < rot_in; i += 256u) {
-                const float r = s_rot512[i] * fwht_r_norm;
+                const float r = rot_tile.load_elem(0, int(i)) * fwht_r_norm;
                 out_i8[blk + i] = int8_t(clamp(int(rint(r * inv)), -127, 127));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -368,22 +303,18 @@ kernel void hix2_ds41_rmsnorm_fwht_i8(
                 *reinterpret_cast<device half4*>(o16 + col0) = yh;
             }
             const float4 yf = float4(yh);
-            float f0 = yf.x * hix2_pw_sign_f(a.col_off + col0 + 0u, a.seed);
-            float f1 = yf.y * hix2_pw_sign_f(a.col_off + col0 + 1u, a.seed);
-            float f2 = yf.z * hix2_pw_sign_f(a.col_off + col0 + 2u, a.seed);
-            float f3 = yf.w * hix2_pw_sign_f(a.col_off + col0 + 3u, a.seed);
-            hix2_fwht128_reg(lane, f0, f1, f2, f3);
+            float f0 = yf.x * hix2_metal::kir_metal_pw_sign_f32(a.col_off + col0 + 0u, a.seed);
+            float f1 = yf.y * hix2_metal::kir_metal_pw_sign_f32(a.col_off + col0 + 1u, a.seed);
+            float f2 = yf.z * hix2_metal::kir_metal_pw_sign_f32(a.col_off + col0 + 2u, a.seed);
+            float f3 = yf.w * hix2_metal::kir_metal_pw_sign_f32(a.col_off + col0 + 3u, a.seed);
+            hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
             const float4 rotv = float4(f0, f1, f2, f3) * fwht128_norm;
             rx[ti] = rotv;
             local_am = fmax(local_am, fmax(fmax(fabs(rotv.x), fabs(rotv.y)), fmax(fabs(rotv.z), fabs(rotv.w))));
             ti += 1u;
         }
 
-        local_am = simd_max(local_am);
-        if (lane == 0u) s_red[wave] = local_am;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float tok_am = 0.0f;
-        for (uint32_t wg = 0u; wg < 8u; ++wg) tok_am = fmax(tok_am, s_red[wg]);
+        const float tok_am = hix2_metal::kir_metal_block_max_f32<256>(local_am, tid, s_red);
         const float qinv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
         if (tid == 0u) out_sc[m] = tok_am * (1.0f / 127.0f);
 
@@ -391,7 +322,7 @@ kernel void hix2_ds41_rmsnorm_fwht_i8(
         for (uint32_t t = wave; t < tiles; t += 8u) {
             const uint32_t col0 = t * 128u + lane * 4u;
             const float4 rotv = rx[ti];
-            *reinterpret_cast<device uint32_t*>(out_i8 + col0) = hix2_pack_i8x4(rotv.x, rotv.y, rotv.z, rotv.w, qinv);
+            *reinterpret_cast<device uint32_t*>(out_i8 + col0) = hix2_metal::kir_metal_pack_i8x4(rotv.x, rotv.y, rotv.z, rotv.w, qinv);
             ti += 1u;
         }
         return;
@@ -413,17 +344,13 @@ kernel void hix2_ds41_rmsnorm_fwht_i8(
             const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(w[c]) : hix2_h_bits2f(w[c]);
             const half yh = half(xv * rms_inv * wv);
             if (o16 != nullptr) o16[c] = as_type<uint16_t>(yh);
-            const float fv = float(yh) * hix2_pw_sign_f(a.col_off + c, a.seed);
+            const float fv = float(yh) * hix2_metal::kir_metal_pw_sign_f32(a.col_off + c, a.seed);
             if (p == 0u) f0 = fv; else if (p == 1u) f1 = fv; else if (p == 2u) f2 = fv; else f3 = fv;
         }
-        hix2_fwht128_reg(lane, f0, f1, f2, f3);
+        hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
         local_am = fmax(local_am, fmax(fmax(fabs(f0), fabs(f1)), fmax(fabs(f2), fabs(f3))) * fwht128_norm);
     }
-    local_am = simd_max(local_am);
-    if (lane == 0u) s_red[wave] = local_am;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tok_am = 0.0f;
-    for (uint32_t wg = 0u; wg < 8u; ++wg) tok_am = fmax(tok_am, s_red[wg]);
+    const float tok_am = hix2_metal::kir_metal_block_max_f32<256>(local_am, tid, s_red);
     const float qinv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
     if (tid == 0u) out_sc[m] = tok_am * (1.0f / 127.0f);
     for (uint32_t t = wave; t < tiles; t += 8u) {
@@ -433,11 +360,11 @@ kernel void hix2_ds41_rmsnorm_fwht_i8(
             const uint32_t c = col0 + p;
             const float xv = (a.in_is_f32 != 0u) ? x32[c] : hix2_h_bits2f(x16[c]);
             const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(w[c]) : hix2_h_bits2f(w[c]);
-            const float fv = float(half(xv * rms_inv * wv)) * hix2_pw_sign_f(a.col_off + c, a.seed);
+            const float fv = float(half(xv * rms_inv * wv)) * hix2_metal::kir_metal_pw_sign_f32(a.col_off + c, a.seed);
             if (p == 0u) f0 = fv; else if (p == 1u) f1 = fv; else if (p == 2u) f2 = fv; else f3 = fv;
         }
-        hix2_fwht128_reg(lane, f0, f1, f2, f3);
-        *reinterpret_cast<device uint32_t*>(out_i8 + col0) = hix2_pack_i8x4(
+        hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
+        *reinterpret_cast<device uint32_t*>(out_i8 + col0) = hix2_metal::kir_metal_pack_i8x4(
             f0 * fwht128_norm, f1 * fwht128_norm, f2 * fwht128_norm, f3 * fwht128_norm, qinv);
     }
 }
@@ -3351,41 +3278,27 @@ kernel void hix2_v6_unrot_out_128(
     const uint32_t m = wave_idx / tiles_per_tok;
     const uint32_t tile = wave_idx % tiles_per_tok;
     const uint32_t lane = lid.x & 31u;
-    const uint32_t wave = lid.x >> 5;
-    threadgroup float s_buf[2][128];
 
     const uint32_t col0 = tile * 128u;
     const uint32_t stride = (a.out_stride > 0u) ? a.out_stride : a.n_cols;
     const uint64_t base = uint64_t(m) * stride + col0;
+    const uint32_t i0 = lane * 4u;
+    float fv[4];
     #pragma unroll
     for (uint32_t p = 0u; p < 4u; ++p) {
-        const uint32_t i = lane * 4u + p;
-        s_buf[wave][i] = (a.is_f32 != 0u)
-            ? reinterpret_cast<device const float*>(a.in_va)[base + i]
-            : hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.in_va)[base + i]);
+        fv[p] = (a.is_f32 != 0u)
+            ? reinterpret_cast<device const float*>(a.in_va)[base + i0 + p]
+            : hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.in_va)[base + i0 + p]);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint32_t span = 1u; span < 128u; span <<= 1) {
-        for (uint32_t k = lane; k < 64u; k += 32u) {
-            const uint32_t i0 = (k / span) * (span * 2u) + (k & (span - 1u));
-            const uint32_t i1 = i0 + span;
-            const float a0 = s_buf[wave][i0];
-            const float b0 = s_buf[wave][i1];
-            s_buf[wave][i0] = a0 + b0;
-            s_buf[wave][i1] = a0 - b0;
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const float norm = 1.0f / sqrt(128.0f);
+    hix2_metal::kir_metal_fwht128_norm_reg(lane, fv[0], fv[1], fv[2], fv[3]);
     device const float* rs_ptr = reinterpret_cast<device const float*>(a.row_scale_va);
     #pragma unroll
     for (uint32_t p = 0u; p < 4u; ++p) {
-        const uint32_t i = lane * 4u + p;
-        const uint32_t c = col0 + i;
-        float v = s_buf[wave][i] * norm * hix2_pw_sign_f(a.row_off + c, a.seed);
+        const uint32_t c = col0 + i0 + p;
+        float v = fv[p] * hix2_metal::kir_metal_pw_sign_f32(a.row_off + c, a.seed);
         if (rs_ptr != nullptr) v *= rs_ptr[c];
-        if (a.is_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[base + i] = v;
-        else reinterpret_cast<device uint16_t*>(a.out_va)[base + i] = hix2_f2h_bits(v);
+        if (a.is_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[base + i0 + p] = v;
+        else reinterpret_cast<device uint16_t*>(a.out_va)[base + i0 + p] = hix2_f2h_bits(v);
     }
 }
 

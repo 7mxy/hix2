@@ -5,6 +5,7 @@
 // Mirrors kernels/hip/quant/hix2_kir_exlr8.h & abi/common/hix2_exlr8_abi.h.
 
 #include "hix2_metal_common.h"
+#include "hix2_metal_fwht.h"
 #include "hix2_metal_nax.h"
 #include "common/hix2_exlr8_abi.h"
 
@@ -256,25 +257,7 @@ static inline void exlr8_fwht128_simd32(
     thread float& v2,
     thread float& v3,
     uint32_t lane) {
-    for (ushort stride = 1u; stride <= 16u; stride <<= 1) {
-        const bool hi = (lane & static_cast<uint32_t>(stride)) != 0u;
-        const float o0 = simd_shuffle_xor(v0, stride);
-        const float o1 = simd_shuffle_xor(v1, stride);
-        const float o2 = simd_shuffle_xor(v2, stride);
-        const float o3 = simd_shuffle_xor(v3, stride);
-        v0 = hi ? (o0 - v0) : (v0 + o0);
-        v1 = hi ? (o1 - v1) : (v1 + o1);
-        v2 = hi ? (o2 - v2) : (v2 + o2);
-        v3 = hi ? (o3 - v3) : (v3 + o3);
-    }
-    const float t0 = v0 + v1;
-    const float t1 = v0 - v1;
-    const float t2 = v2 + v3;
-    const float t3 = v2 - v3;
-    v0 = (t0 + t2) * kExlr8InvSqrt128;
-    v1 = (t1 + t3) * kExlr8InvSqrt128;
-    v2 = (t0 - t2) * kExlr8InvSqrt128;
-    v3 = (t1 - t3) * kExlr8InvSqrt128;
+    hix2_metal::kir_metal_fwht128_norm_lanes_first_reg(lane, v0, v1, v2, v3, kExlr8InvSqrt128);
 }
 
 static inline uint32_t exlr8_sparse_lower_bound(

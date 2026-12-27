@@ -104,23 +104,6 @@ static inline int hix2_v6_clamp_i8(int v) {
     return (v < -127) ? -127 : ((v > 127) ? 127 : v);
 }
 
-static inline uint32_t hix2_metal_alignbit(uint32_t hi, uint32_t lo, uint32_t sh) {
-    const uint32_t s = sh & 31u;
-    return (s == 0u) ? lo : ((lo >> s) | (hi << (32u - s)));
-}
-
-static inline uint32_t hix2_metal_v_perm_lut(uint32_t hi, uint32_t lo, uint32_t sel) {
-    uint32_t r = 0u;
-    #pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        const uint32_t s = (sel >> (b * 8)) & 7u;
-        const uint32_t src = (s < 4u) ? lo : hi;
-        const uint32_t sh = (s & 3u) * 8u;
-        r |= ((src >> sh) & 0xFFu) << (b * 8);
-    }
-    return r;
-}
-
 constant uint8_t kHix2V6P3A_u8[8] = { 26u, 44u, 54u, 61u, 67u, 74u, 84u, 102u };
 constant uint8_t kHix2V6P3B_u8[8] = { 43u, 53u, 59u, 63u, 65u, 69u, 75u, 85u };
 

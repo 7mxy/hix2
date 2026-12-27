@@ -35,18 +35,6 @@ static_assert(HIX2_HI2V7_E2M1_LUT_W1 == 0x0C080604u, "E2M1 LUT W1");
 static_assert(HIX2_HI2V7_E2M1_LUT_W2 == 0xFDFEFF00u, "E2M1 LUT W2");
 static_assert(HIX2_HI2V7_E2M1_LUT_W3 == 0xF4F8FAFCu, "E2M1 LUT W3");
 
-static inline uint32_t hix2_v7_perm_lut8(uint32_t hi, uint32_t lo, uint32_t sel) {
-    uint32_t r = 0u;
-    #pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        const uint32_t s = (sel >> (b * 8)) & 7u;
-        const uint32_t src = (s < 4u) ? lo : hi;
-        const uint32_t sh = (s & 3u) * 8u;
-        r |= ((src >> sh) & 0xFFu) << (b * 8);
-    }
-    return r;
-}
-
 static inline void hix2_v7_decode_w4nl_8(
     uint32_t w,
     uint32_t lut0,
@@ -57,29 +45,29 @@ static inline void hix2_v7_decode_w4nl_8(
     thread uint32_t& q47) {
     const uint32_t m_e = w & 0x07070707u;
     const uint32_t s_e = ((w >> 1) & 0x04040404u) | 0x03020100u;
-    const uint32_t q_e = hix2_v7_perm_lut8(
-        hix2_v7_perm_lut8(lut3, lut2, m_e),
-        hix2_v7_perm_lut8(lut1, lut0, m_e),
+    const uint32_t q_e = hix2_metal_v_perm_lut(
+        hix2_metal_v_perm_lut(lut3, lut2, m_e),
+        hix2_metal_v_perm_lut(lut1, lut0, m_e),
         s_e);
 
     const uint32_t m_o = (w >> 4) & 0x07070707u;
     const uint32_t s_o = ((w >> 5) & 0x04040404u) | 0x03020100u;
-    const uint32_t q_o = hix2_v7_perm_lut8(
-        hix2_v7_perm_lut8(lut3, lut2, m_o),
-        hix2_v7_perm_lut8(lut1, lut0, m_o),
+    const uint32_t q_o = hix2_metal_v_perm_lut(
+        hix2_metal_v_perm_lut(lut3, lut2, m_o),
+        hix2_metal_v_perm_lut(lut1, lut0, m_o),
         s_o);
 
-    q03 = hix2_v7_perm_lut8(q_o, q_e, 0x05010400u);
-    q47 = hix2_v7_perm_lut8(q_o, q_e, 0x07030602u);
+    q03 = hix2_metal_v_perm_lut(q_o, q_e, 0x05010400u);
+    q47 = hix2_metal_v_perm_lut(q_o, q_e, 0x07030602u);
 }
 
 static inline uint32_t hix2_v7_decode_mxfp_e2m1_4(uint32_t x24, uint32_t phase) {
     const uint32_t a = mul24(x24 & 0xFFFFFFu, kHix2V7U24K0[phase & 3u]);
     const uint32_t m_sel = (a >> 4) & 0x07070707u;
-    const uint32_t lo = hix2_v7_perm_lut8(HIX2_HI2V7_E2M1_LUT_W1, HIX2_HI2V7_E2M1_LUT_W0, m_sel);
-    const uint32_t hi = hix2_v7_perm_lut8(HIX2_HI2V7_E2M1_LUT_W3, HIX2_HI2V7_E2M1_LUT_W2, m_sel);
+    const uint32_t lo = hix2_metal_v_perm_lut(HIX2_HI2V7_E2M1_LUT_W1, HIX2_HI2V7_E2M1_LUT_W0, m_sel);
+    const uint32_t hi = hix2_metal_v_perm_lut(HIX2_HI2V7_E2M1_LUT_W3, HIX2_HI2V7_E2M1_LUT_W2, m_sel);
     const uint32_t s_sel = ((a >> 5) & 0x04040404u) | 0x03020100u;
-    return hix2_v7_perm_lut8(hi, lo, s_sel);
+    return hix2_metal_v_perm_lut(hi, lo, s_sel);
 }
 
 static inline uint32_t hix2_v7_decode_draft_u2_4(uint32_t w, uint32_t shift_bits) {
@@ -439,12 +427,12 @@ static inline void hix2_v7_gemv_impl(
         uint32_t q03 = 0u, q47 = 0u;
         hix2_v7_decode_tile_pair_for_lane(desc, codes, is_soa, kt, rt, n_rt, lane, cid_rt, q03, q47);
         const uint32_t x_col = (kt << 2) + (khalf << 1);
-        int32_t dot = hix2_dot_i8x4_s16(q03, x_u32[x_col + 0u], 0);
-        dot = hix2_dot_i8x4_s16(q47, x_u32[x_col + 1u], dot);
+        int32_t dot = hix2_metal::kir_metal_dot_i8x4(q03, x_u32[x_col + 0u], 0);
+        dot = hix2_metal::kir_metal_dot_i8x4(q47, x_u32[x_col + 1u], dot);
         acc += float(dot) * hix2_v7_micro_exp_pow2_f32(exp_u4, r, k_cols, blk_k, kt);
     }
 
-    acc += simd_shuffle_xor(acc, ushort(1u));
+    acc += hix2_metal::kir_metal_shfl_xor_f32<1>(acc);
     if (khalf == 0u && r < r_total) {
         device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
         device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
@@ -543,12 +531,12 @@ kernel void hix2_v7_gemv_draft_u2(
             for (uint32_t q = 0u; q < 4u; ++q) {
                 const uint32_t qv = hix2_v7_decode_draft_u2_4(w_row, q << 3);
                 const uint32_t xv = x_u32[x_col + q];
-                dot_qx = hix2_dot_i8x4_s16(qv, xv, dot_qx);
-                sum_x = hix2_dot_i8x4_s16(0x01010101u, xv, sum_x);
+                dot_qx = hix2_metal::kir_metal_dot_i8x4(qv, xv, dot_qx);
+                sum_x = hix2_metal::kir_metal_dot_i8x4(0x01010101u, xv, sum_x);
             }
         }
-        dot_qx += simd_shuffle_xor(dot_qx, ushort(16u));
-        sum_x += simd_shuffle_xor(sum_x, ushort(16u));
+        dot_qx += hix2_metal::kir_metal_shfl_xor_i32<16>(dot_qx);
+        sum_x += hix2_metal::kir_metal_shfl_xor_i32<16>(sum_x);
         if (kh == 0u && r < r_total) {
             const float sc_f = hix2_h_bits2f(draft_sc[uint64_t(r) * n_grp + g]);
             const float zp_f = hix2_h_bits2f(draft_zp[uint64_t(r) * n_grp + g]);
@@ -658,7 +646,7 @@ static inline void hix2_v7_gemm_impl(
             threadgroup const uint32_t* b_w = reinterpret_cast<threadgroup const uint32_t*>(tg_b + ln * kBK);
             #pragma unroll
             for (uint32_t kk = 0u; kk < 8u; ++kk) {
-                sum = hix2_dot_i8x4_s16(b_w[kk], a_w[kk], sum);
+                sum = hix2_metal::kir_metal_dot_i8x4(b_w[kk], a_w[kk], sum);
             }
             tg_c[out_idx] = sum;
         }

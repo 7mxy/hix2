@@ -16,6 +16,7 @@
 //     `gemm_a8_bm64_bn128{,_splitk}`).
 
 #include "hix2_metal_common.h"
+#include "hix2_metal_fwht.h"
 #include "hix2_metal_nax.h"
 #include "hix2_metal_reduce.h"
 
@@ -217,12 +218,6 @@ static inline Fitq2V4Dyn fitq2_make_v4_dyn(uint32_t code) {
     }
 }
 
-static inline uint32_t fitq2_alignbit(uint32_t hi, uint32_t lo, uint32_t shift) {
-    const uint32_t sh = shift & 31u;
-    if (sh == 0u) return lo;
-    return (hi << (32u - sh)) | (lo >> sh);
-}
-
 static inline uint32_t fitq2_nib(uint32_t u) {
     return (u & 0x0F0F0F0Fu) + ((u >> 4) & 0x0F0F0F0Fu);
 }
@@ -238,17 +233,6 @@ static inline void fitq2_store_elem(uint64_t out_va, uint64_t off, uint32_t out_
     } else {
         reinterpret_cast<device uint16_t*>(out_va)[off] = hix2_f2h_bits(v);
     }
-}
-
-static inline uint32_t fitq2_pack_i8x4(float v0, float v1, float v2, float v3, float inv) {
-    const int q0 = clamp(int(rint(v0 * inv)), -127, 127);
-    const int q1 = clamp(int(rint(v1 * inv)), -127, 127);
-    const int q2 = clamp(int(rint(v2 * inv)), -127, 127);
-    const int q3 = clamp(int(rint(v3 * inv)), -127, 127);
-    return (static_cast<uint32_t>(static_cast<uint8_t>(int8_t(q0)))) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(int8_t(q1))) << 8) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(int8_t(q2))) << 16) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(int8_t(q3))) << 24);
 }
 
 static inline uint2 fitq2_load_h4_bits(device const uint16_t* p) {
@@ -420,7 +404,7 @@ static inline void fitq2_decode_tile_row(
     if constexpr (M::V == 16u) {
         const uint32_t pw = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[0]));
         const uint32_t cw = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[1]));
-        const uint32_t x = fitq2_alignbit(pw, cw, plan.rshift[0]);
+        const uint32_t x = hix2_metal_alignbit(pw, cw, plan.rshift[0]);
         const uint32_t a = x * kFitq2CoarseK0[r & 3u];
         const uint32_t src = (M::fam == Fitq2Fam::V16_TERN) ? (a - ((a >> 1) & 0x55555555u)) : a;
         #pragma unroll
@@ -434,7 +418,7 @@ static inline void fitq2_decode_tile_row(
         for (uint32_t s = 0u; s < 2u; ++s) {
             const uint32_t pw = simd_shuffle(wc0, static_cast<ushort>(plan.p_sel[s]));
             const uint32_t cw = simd_shuffle(wc0, static_cast<ushort>(plan.c_sel[s]));
-            const uint32_t x = fitq2_alignbit(pw, cw, plan.rshift[s]);
+            const uint32_t x = hix2_metal_alignbit(pw, cw, plan.rshift[s]);
             const uint32_t a = x * kFitq2CoarseK0[(phase0 + s) & 3u];
             if constexpr (M::fam == Fitq2Fam::U4_V8) {
                 q[2u * s + 0u] = M::sc * (a & 0x0F0F0F0Fu);
@@ -468,9 +452,9 @@ static inline void fitq2_decode_tile_row(
         uint32_t raw_arr[4];
         if constexpr (M::Wc == 16u && M::kS == 8u && M::L == 32u) {
             const uint32_t wc_prev = simd_shuffle(wc0, static_cast<ushort>(plan.prev_lane));
-            raw_arr[0] = fitq2_alignbit(wc_prev, wc0, 24u);
-            raw_arr[1] = fitq2_alignbit(wc_prev, wc0, 16u);
-            raw_arr[2] = fitq2_alignbit(wc_prev, wc0, 8u);
+            raw_arr[0] = hix2_metal_alignbit(wc_prev, wc0, 24u);
+            raw_arr[1] = hix2_metal_alignbit(wc_prev, wc0, 16u);
+            raw_arr[2] = hix2_metal_alignbit(wc_prev, wc0, 8u);
             raw_arr[3] = wc0;
         } else {
             uint32_t w0, w1, w2;
@@ -495,7 +479,7 @@ static inline void fitq2_decode_tile_row(
                 const uint8_t cs = plan.c_sel[p];
                 const uint32_t pw = (ps == 0u) ? w0 : ((ps == 1u) ? w1 : w2);
                 const uint32_t cw = (cs == 0u) ? w0 : ((cs == 1u) ? w1 : w2);
-                raw_arr[p] = fitq2_alignbit(pw, cw, plan.rshift[p]);
+                raw_arr[p] = hix2_metal_alignbit(pw, cw, plan.rshift[p]);
             }
         }
 
@@ -565,9 +549,9 @@ static inline void fitq2_decode_tile_row_v4(
     uint32_t raw_arr[4];
     if (dyn.is_aligned16()) {
         const uint32_t wc_prev = simd_shuffle(wc0, static_cast<ushort>(plan.prev_lane));
-        raw_arr[0] = fitq2_alignbit(wc_prev, wc0, 24u);
-        raw_arr[1] = fitq2_alignbit(wc_prev, wc0, 16u);
-        raw_arr[2] = fitq2_alignbit(wc_prev, wc0, 8u);
+        raw_arr[0] = hix2_metal_alignbit(wc_prev, wc0, 24u);
+        raw_arr[1] = hix2_metal_alignbit(wc_prev, wc0, 16u);
+        raw_arr[2] = hix2_metal_alignbit(wc_prev, wc0, 8u);
         raw_arr[3] = wc0;
     } else {
         uint32_t w0, w1, w2;
@@ -592,7 +576,7 @@ static inline void fitq2_decode_tile_row_v4(
             const uint8_t cs = plan.c_sel[p];
             const uint32_t pw = (ps == 0u) ? w0 : ((ps == 1u) ? w1 : w2);
             const uint32_t cw = (cs == 0u) ? w0 : ((cs == 1u) ? w1 : w2);
-            raw_arr[p] = fitq2_alignbit(pw, cw, plan.rshift[p]);
+            raw_arr[p] = hix2_metal_alignbit(pw, cw, plan.rshift[p]);
         }
     }
 
@@ -661,69 +645,13 @@ static inline void fitq2_decode_tile_row_v4(
 // Shared FWHT + Activation Quantization Helpers
 // ---------------------------------------------------------------------------
 
-static inline void fitq2_fwht_bfly_step(thread float (&a)[4], uint32_t lane, ushort mask) {
-    const bool hi = (lane & mask) != 0u;
-    const float p0 = simd_shuffle_xor(a[0], mask);
-    const float p1 = simd_shuffle_xor(a[1], mask);
-    const float p2 = simd_shuffle_xor(a[2], mask);
-    const float p3 = simd_shuffle_xor(a[3], mask);
-    a[0] = hi ? (p0 - a[0]) : (a[0] + p0);
-    a[1] = hi ? (p1 - a[1]) : (a[1] + p1);
-    a[2] = hi ? (p2 - a[2]) : (a[2] + p2);
-    a[3] = hi ? (p3 - a[3]) : (a[3] + p3);
-}
-
 static inline void fitq2_fwht_block_simd_regs(thread float (&a)[4], uint32_t lane, uint32_t rot_b) {
-    if (rot_b <= 1u) return;
-    const float t0 = a[0] + a[1];
-    const float t1 = a[0] - a[1];
-    const float t2 = a[2] + a[3];
-    const float t3 = a[2] - a[3];
-    if (rot_b == 2u) {
-        constexpr float inv_sqrt2 = 0.7071067811865475f;
-        a[0] = t0 * inv_sqrt2;
-        a[1] = t1 * inv_sqrt2;
-        a[2] = t2 * inv_sqrt2;
-        a[3] = t3 * inv_sqrt2;
-        return;
-    }
-    a[0] = t0 + t2;
-    a[1] = t1 + t3;
-    a[2] = t0 - t2;
-    a[3] = t1 - t3;
-    if (rot_b >= 8u) fitq2_fwht_bfly_step(a, lane, ushort(1u));
-    if (rot_b >= 16u) fitq2_fwht_bfly_step(a, lane, ushort(2u));
-    if (rot_b >= 32u) fitq2_fwht_bfly_step(a, lane, ushort(4u));
-    if (rot_b >= 64u) fitq2_fwht_bfly_step(a, lane, ushort(8u));
-    if (rot_b >= 128u) fitq2_fwht_bfly_step(a, lane, ushort(16u));
-    const float inv_sqrt = rsqrt(float(rot_b));
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) a[i] *= inv_sqrt;
+    hix2_metal::kir_metal_fwht_block_simd_regs(a, lane, rot_b);
 }
 
 static inline void fitq2_tg_fwht_chunk(
     threadgroup float* tg_buf, uint32_t chunk_elems, uint32_t rot_in, uint32_t tid) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint32_t max_rot = (rot_in <= chunk_elems) ? rot_in : chunk_elems;
-    const uint32_t half_n = chunk_elems >> 1;
-    for (uint32_t step = 1u; step < max_rot; step <<= 1u) {
-        const uint32_t low_mask = step - 1u;
-        for (uint32_t p = tid; p < half_n; p += 256u) {
-            const uint32_t j = p & low_mask;
-            const uint32_t i0 = ((p & ~low_mask) << 1) | j;
-            const uint32_t i1 = i0 | step;
-            const float a = tg_buf[i0];
-            const float b = tg_buf[i1];
-            tg_buf[i0] = a + b;
-            tg_buf[i1] = a - b;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const float inv_sqrt = rsqrt(float(max_rot));
-    for (uint32_t i = tid; i < chunk_elems; i += 256u) {
-        tg_buf[i] *= inv_sqrt;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    hix2_metal::kir_metal_fwht_tg_norm_inplace<256>(tg_buf, chunk_elems, rot_in, tid);
 }
 
 static inline void fitq2_quantize_blk128_simd(
@@ -742,7 +670,7 @@ static inline void fitq2_quantize_blk128_simd(
 
     int32_t sum_loc = 0;
     if (col < k_cols) {
-        const uint32_t q4 = fitq2_pack_i8x4(v[0], v[1], v[2], v[3], inv);
+        const uint32_t q4 = hix2_metal::kir_metal_pack_i8x4(v[0], v[1], v[2], v[3], inv);
         out_w[col >> 2] = q4;
         sum_loc = hix2_dot_i8x4_s16(q4, 0x01010101u, 0);
     }

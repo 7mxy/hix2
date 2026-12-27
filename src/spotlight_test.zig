@@ -18,12 +18,14 @@ comptime {
 const OracleKvMode = enum(u32) {
     fp16 = 0,
     int8_per32 = 1,
+    int8_planar_sym = 2,
 };
 
 const OracleKvLayout = enum(u32) {
     token_major = 0,
     block_head_major = 1,
     flat_slot_k = 2,
+    planar_split = 3,
 };
 
 const INVALID_BLOCK: u32 = 0xFFFFFFFF;
@@ -39,6 +41,8 @@ const OracleParams = struct {
     head_weights: ?[]const f32 = null, // [num_q_heads]
     head_inv_temps: ?[]const f32 = null, // [num_q_heads]
     sinks: ?[]const f32 = null, // [q_m, num_q_heads] optional attention sink logits
+    topk_ids: ?[]const i32 = null, // [q_m, topk] optional sparse selected key positions
+    topk: u32 = 0,
     num_q_heads: u32,
     num_kv_heads: u32,
     head_dim: u32,
@@ -61,7 +65,122 @@ fn oracleRecBytes(mode: OracleKvMode, head_dim: u32) usize {
     return switch (mode) {
         .fp16 => @as(usize, head_dim) * 2,
         .int8_per32 => @as(usize, head_dim) + @as(usize, head_dim / 32) * 4,
+        .int8_planar_sym => @as(usize, head_dim) + @as(usize, head_dim / 32) * 2,
     };
+}
+
+fn oraclePlanarBlkBytes(mode: OracleKvMode, head_dim: u32, block_size: u32) usize {
+    const data_bytes = @as(usize, block_size) * head_dim;
+    return switch (mode) {
+        .fp16 => data_bytes * 2,
+        .int8_planar_sym => data_bytes + @as(usize, block_size) * (head_dim / 32) * 2,
+        .int8_per32 => unreachable,
+    };
+}
+
+fn oracleReadPlanarSplitK(p: OracleParams, kp: u32, kvh: u32, out_k: []f32) bool {
+    const hd = p.head_dim;
+    const bs = p.block_size;
+    const eff_pos = oracleEffPos(kp, p.window);
+    var pb: u32 = eff_pos / bs;
+    const slot: u32 = eff_pos - pb * bs;
+    if (p.block_table) |bt| {
+        if (pb >= bt.len) return false;
+        pb = bt[pb];
+        if (pb == INVALID_BLOCK) return false;
+    }
+
+    const blk_bytes = oraclePlanarBlkBytes(p.kv_mode, hd, bs);
+    var pool: []const u8 = p.kv_pool;
+    var blk_off: usize = 0;
+    if (p.kv_res) |res| {
+        const mapped: i32 = if (pb < res.len) res[pb] else -1;
+        if (mapped >= 0) {
+            blk_off = (@as(usize, @intCast(mapped)) * p.num_kv_heads + kvh) * (blk_bytes * 2);
+        } else {
+            pool = p.kv_host_pool orelse return false;
+            blk_off = (@as(usize, pb) * p.num_kv_heads + kvh) * (blk_bytes * 2);
+        }
+    } else {
+        blk_off = (@as(usize, pb) * p.num_kv_heads + kvh) * blk_bytes;
+    }
+    if (blk_off + blk_bytes > pool.len) return false;
+    const k_blk = pool[blk_off .. blk_off + blk_bytes];
+
+    switch (p.kv_mode) {
+        .fp16 => {
+            const tok_off = @as(usize, slot) * hd * 2;
+            for (0..hd) |d| {
+                const bits = std.mem.readInt(u16, k_blk[tok_off + d * 2 ..][0..2], .little);
+                out_k[d] = @floatCast(@as(f16, @bitCast(bits)));
+            }
+        },
+        .int8_planar_sym => {
+            const data_bytes = @as(usize, bs) * hd;
+            const groups_per_tok = @as(usize, hd / 32);
+            const tok_data_off = @as(usize, slot) * hd;
+            const tok_sc_base = data_bytes + @as(usize, slot) * groups_per_tok * 2;
+            for (0..groups_per_tok) |g| {
+                const sc_bits = std.mem.readInt(u16, k_blk[tok_sc_base + g * 2 ..][0..2], .little);
+                const sc: f32 = @floatCast(@as(f16, @bitCast(sc_bits)));
+                for (0..32) |i| {
+                    const q_i8: i8 = @bitCast(k_blk[tok_data_off + g * 32 + i]);
+                    out_k[g * 32 + i] = @as(f32, @floatFromInt(q_i8)) * sc;
+                }
+            }
+        },
+        .int8_per32 => return false,
+    }
+    return true;
+}
+
+fn oracleWritePlanarSplitK(
+    k_blk: []u8,
+    mode: OracleKvMode,
+    head_dim: u32,
+    block_size: u32,
+    slot: u32,
+    vals: []const f32,
+) void {
+    switch (mode) {
+        .fp16 => {
+            const tok_off = @as(usize, slot) * head_dim * 2;
+            for (0..head_dim) |d| {
+                const h: f16 = @floatCast(vals[d]);
+                std.mem.writeInt(u16, k_blk[tok_off + d * 2 ..][0..2], @bitCast(h), .little);
+            }
+        },
+        .int8_planar_sym => {
+            const data_bytes = @as(usize, block_size) * head_dim;
+            const groups_per_tok = @as(usize, head_dim / 32);
+            const tok_data_off = @as(usize, slot) * head_dim;
+            const tok_sc_base = data_bytes + @as(usize, slot) * groups_per_tok * 2;
+            for (0..groups_per_tok) |g| {
+                const base = g * 32;
+                var amax: f32 = 0.0;
+                for (0..32) |i| amax = @max(amax, @abs(vals[base + i]));
+                const sc_h: f16 = @floatCast(amax * (1.0 / 127.0));
+                const sc_f: f32 = @floatCast(sc_h);
+                const inv: f32 = if (sc_f > 0.0) (1.0 / sc_f) else 0.0;
+                std.mem.writeInt(u16, k_blk[tok_sc_base + g * 2 ..][0..2], @bitCast(sc_h), .little);
+                for (0..32) |i| {
+                    const rf = @round(vals[base + i] * inv);
+                    const qi: i32 = @intFromFloat(@max(-127.0, @min(127.0, rf)));
+                    k_blk[tok_data_off + base + i] = @bitCast(@as(i8, @intCast(qi)));
+                }
+            }
+        },
+        .int8_per32 => unreachable,
+    }
+}
+
+fn oracleLoadK(p: OracleParams, kp: u32, kvh: u32, out_k: []f32) bool {
+    if (p.kv_layout == .planar_split) {
+        return oracleReadPlanarSplitK(p, kp, kvh, out_k);
+    }
+    const rec = oracleKRecSlice(p, kp, kvh) orelse return false;
+    oracleReadK(rec, p.kv_mode, p.head_dim, out_k);
+    return true;
 }
 
 fn oracleEffPos(kp: u32, window: u32) u32 {
@@ -113,6 +232,7 @@ fn oracleKRecSlice(p: OracleParams, kp: u32, kvh: u32) ?[]const u8 {
             break :blk @as(usize, pb) * 2 * pool_recs + @as(usize, kvh) * p.block_size + slot;
         },
         .flat_slot_k => (@as(usize, pb) * p.block_size + slot) * p.num_kv_heads + kvh,
+        .planar_split => unreachable,
     };
     const off = rec_idx * rec_bytes;
     if (off + rec_bytes > pool.len) return null;
@@ -141,6 +261,7 @@ fn oracleReadK(rec: []const u8, mode: OracleKvMode, head_dim: u32, out_k: []f32)
                 }
             }
         },
+        .int8_planar_sym => unreachable,
     }
 }
 
@@ -178,6 +299,7 @@ fn oracleWriteK(dst: []u8, mode: OracleKvMode, head_dim: u32, vals: []const f32)
                 }
             }
         },
+        .int8_planar_sym => unreachable,
     }
 }
 
@@ -198,6 +320,9 @@ fn oracleLoadQ(p: OracleParams, qi: u32, h: u32, out_q: []f32) void {
 }
 
 fn oracleRunLseAndAccum(allocator: std.mem.Allocator, p: OracleParams) !struct { lse_l2: []f32, out_scores: []f32 } {
+    if (p.kv_mode == .int8_planar_sym and p.kv_layout != .planar_split) {
+        return error.InvalidSpotlightKvCombo;
+    }
     const hd = p.head_dim;
     const g_ratio = p.num_q_heads / p.num_kv_heads;
     const attn_scale: f32 = if (p.attn_scale > 0.0) p.attn_scale else (1.0 / @sqrt(@as(f32, @floatFromInt(hd))));
@@ -224,12 +349,21 @@ fn oracleRunLseAndAccum(allocator: std.mem.Allocator, p: OracleParams) !struct {
             const eff_scale_l2: f64 = @as(f64, attn_scale) * inv_t * tau * LOG2E;
             oracleLoadQ(p, qi, h, q_buf);
 
+            const use_topk = (p.topk_ids != null and p.topk > 0 and kv_hi > p.topk);
+            const iter_n: u32 = if (use_topk) p.topk else (kv_hi - kv_lo);
+
             var m_l2: f64 = -1.0e30;
             var l_i: f64 = 0.0;
-            var kp: u32 = kv_lo;
-            while (kp < kv_hi) : (kp += 1) {
-                const rec = oracleKRecSlice(p, kp, kvh) orelse continue;
-                oracleReadK(rec, p.kv_mode, hd, k_buf);
+            var idx: u32 = 0;
+            while (idx < iter_n) : (idx += 1) {
+                var kp: u32 = kv_lo + idx;
+                if (use_topk) {
+                    const kp_i = p.topk_ids.?[qi_u * p.topk + idx];
+                    if (kp_i < 0) continue;
+                    kp = @intCast(kp_i);
+                    if (kp < kv_lo or kp >= kv_hi) continue;
+                }
+                if (!oracleLoadK(p, kp, kvh, k_buf)) continue;
                 var dot: f64 = 0.0;
                 for (0..hd) |d| dot += @as(f64, q_buf[d]) * @as(f64, k_buf[d]);
                 const score_l2 = dot * eff_scale_l2;
@@ -275,8 +409,7 @@ fn oracleRunLseAndAccum(allocator: std.mem.Allocator, p: OracleParams) !struct {
             var acc: f64 = 0.0;
             for (0..p.num_kv_heads) |kvh_u| {
                 const kvh: u32 = @intCast(kvh_u);
-                const rec = oracleKRecSlice(p, k_pos, kvh) orelse continue;
-                oracleReadK(rec, p.kv_mode, hd, k_buf);
+                if (!oracleLoadK(p, k_pos, kvh, k_buf)) continue;
                 for (0..g_ratio) |gi| {
                     const h: u32 = @intCast(kvh * g_ratio + gi);
                     const w = p.head_weights.?[h];
@@ -287,6 +420,18 @@ fn oracleRunLseAndAccum(allocator: std.mem.Allocator, p: OracleParams) !struct {
                         const qi: u32 = @intCast(qi_u);
                         const q_pos = p.q_pos_start + qi;
                         if (k_pos > q_pos or k_pos < oracleWindowLo(q_pos, p.window)) continue;
+                        if (p.topk_ids) |tk| {
+                            if (p.topk > 0 and (q_pos + 1) > p.topk) {
+                                var selected = false;
+                                for (0..p.topk) |idx| {
+                                    if (tk[qi_u * p.topk + idx] == @as(i32, @intCast(k_pos))) {
+                                        selected = true;
+                                        break;
+                                    }
+                                }
+                                if (!selected) continue;
+                            }
+                        }
                         const lse_val = lse_l2[qi_u * p.num_q_heads + h];
                         if (lse_val <= -1.0e29) continue;
                         const tau = oracleQueryTau(q_pos, p.q_log_alpha, p.q_log_n_floor);
@@ -303,8 +448,7 @@ fn oracleRunLseAndAccum(allocator: std.mem.Allocator, p: OracleParams) !struct {
             for (0..p.num_q_heads) |h_u| {
                 const h: u32 = @intCast(h_u);
                 const kvh = h / g_ratio;
-                const rec = oracleKRecSlice(p, k_pos, kvh) orelse continue;
-                oracleReadK(rec, p.kv_mode, hd, k_buf);
+                if (!oracleLoadK(p, k_pos, kvh, k_buf)) continue;
                 const inv_t: f32 = if (p.head_inv_temps) |ht| ht[h] else 1.0;
                 const head_scale_l2: f64 = @as(f64, attn_scale) * inv_t * LOG2E;
                 var acc: f64 = 0.0;
@@ -312,6 +456,18 @@ fn oracleRunLseAndAccum(allocator: std.mem.Allocator, p: OracleParams) !struct {
                     const qi: u32 = @intCast(qi_u);
                     const q_pos = p.q_pos_start + qi;
                     if (k_pos > q_pos or k_pos < oracleWindowLo(q_pos, p.window)) continue;
+                    if (p.topk_ids) |tk| {
+                        if (p.topk > 0 and (q_pos + 1) > p.topk) {
+                            var selected = false;
+                            for (0..p.topk) |idx| {
+                                if (tk[qi_u * p.topk + idx] == @as(i32, @intCast(k_pos))) {
+                                    selected = true;
+                                    break;
+                                }
+                            }
+                            if (!selected) continue;
+                        }
+                    }
                     const lse_val = lse_l2[qi_u * p.num_q_heads + h_u];
                     if (lse_val <= -1.0e29) continue;
                     const tau = oracleQueryTau(q_pos, p.q_log_alpha, p.q_log_n_floor);
@@ -611,4 +767,309 @@ test "spotlight_gqa oracle: sink-inclusive LSE reduces context mass proportional
         for (0..ctx_len) |kp| mass += r_sink.out_scores[h * ctx_len + kp];
         try std.testing.expectApproxEqAbs(expected_mass[h], mass, 1e-5);
     }
+}
+
+test "spotlight_gqa oracle: Mistral-5 split-KV PLANAR_SPLIT FP16 and INT8_PLANAR_SYM (resident + streaming)" {
+    const a = std.testing.allocator;
+    const hd: u32 = 256;
+    const bs: u32 = 16;
+    const num_q: u32 = 16;
+    const num_kv: u32 = 1;
+    const n_phys_blks: u32 = 4;
+    const total_toks: u32 = 36;
+    const q_m: u32 = 3;
+    const q_pos_start: u32 = 33;
+    const ctx_len: u32 = 32;
+
+    var prng = std.Random.DefaultPrng.init(0x51a7_2026);
+    const rng = prng.random();
+
+    const q_f16 = try a.alloc(f16, @as(usize, q_m) * num_q * hd);
+    defer a.free(q_f16);
+    for (q_f16) |*x| x.* = @floatCast(rng.floatNorm(f32) * 0.25);
+
+    const k_vals = try a.alloc(f32, @as(usize, total_toks) * hd);
+    defer a.free(k_vals);
+    for (k_vals) |*x| x.* = rng.floatNorm(f32) * 0.35;
+
+    // Logical blocks 0,1,2 -> physical 2,0,3 (non-identity mapping).
+    const block_table = [_]u32{ 2, 0, 3 };
+    const head_w = try a.alloc(f32, num_q);
+    defer a.free(head_w);
+    for (0..num_q) |h| head_w[h] = 1.0 / @as(f32, @floatFromInt(num_q));
+
+    // Verify invalid combo fails closed.
+    try std.testing.expectError(error.InvalidSpotlightKvCombo, oracleRunLseAndAccum(a, .{
+        .q_f16 = q_f16,
+        .kv_pool = &.{},
+        .num_q_heads = num_q,
+        .num_kv_heads = num_kv,
+        .head_dim = hd,
+        .block_size = bs,
+        .kv_mode = .int8_planar_sym,
+        .kv_layout = .token_major,
+        .q_m = q_m,
+        .q_pos_start = q_pos_start,
+        .ctx_start = 0,
+        .ctx_len = ctx_len,
+    }));
+
+    inline for ([_]OracleKvMode{ .fp16, .int8_planar_sym }) |mode| {
+        const blk_bytes = oraclePlanarBlkBytes(mode, hd, bs);
+        // Non-streaming split-KV pool: K-only plane [phys_blk][blk_bytes]
+        const dev_pool = try a.alloc(u8, @as(usize, n_phys_blks) * blk_bytes);
+        defer a.free(dev_pool);
+        @memset(dev_pool, 0);
+
+        // Streaming interleaved [K, V] pools: ring slot 0 holds phys blk 2; host holds phys blks 0,3.
+        const ring_pool = try a.alloc(u8, 1 * blk_bytes * 2);
+        defer a.free(ring_pool);
+        @memset(ring_pool, 0);
+        const host_pool = try a.alloc(u8, @as(usize, n_phys_blks) * blk_bytes * 2);
+        defer a.free(host_pool);
+        @memset(host_pool, 0);
+        const res = [_]i32{ -1, -1, 0, -1 };
+
+        for (0..total_toks) |kp| {
+            const lb = kp / bs;
+            const slot: u32 = @intCast(kp % bs);
+            const pb = block_table[lb];
+            const vals = k_vals[kp * hd ..][0..hd];
+            oracleWritePlanarSplitK(dev_pool[pb * blk_bytes ..][0..blk_bytes], mode, hd, bs, slot, vals);
+            if (res[pb] >= 0) {
+                const rs: usize = @intCast(res[pb]);
+                oracleWritePlanarSplitK(ring_pool[rs * blk_bytes * 2 ..][0..blk_bytes], mode, hd, bs, slot, vals);
+            } else {
+                oracleWritePlanarSplitK(host_pool[pb * blk_bytes * 2 ..][0..blk_bytes], mode, hd, bs, slot, vals);
+            }
+        }
+
+        const r_dev = try oracleRunLseAndAccum(a, .{
+            .q_f16 = q_f16,
+            .kv_pool = dev_pool,
+            .block_table = &block_table,
+            .head_weights = head_w,
+            .num_q_heads = num_q,
+            .num_kv_heads = num_kv,
+            .head_dim = hd,
+            .block_size = bs,
+            .kv_mode = mode,
+            .kv_layout = .planar_split,
+            .q_m = q_m,
+            .q_pos_start = q_pos_start,
+            .ctx_start = 0,
+            .ctx_len = ctx_len,
+            .inv_q_total = 1.0 / @as(f32, @floatFromInt(q_m)),
+        });
+        defer a.free(r_dev.lse_l2);
+        defer a.free(r_dev.out_scores);
+
+        const r_stream = try oracleRunLseAndAccum(a, .{
+            .q_f16 = q_f16,
+            .kv_pool = ring_pool,
+            .kv_host_pool = host_pool,
+            .kv_res = &res,
+            .block_table = &block_table,
+            .head_weights = head_w,
+            .num_q_heads = num_q,
+            .num_kv_heads = num_kv,
+            .head_dim = hd,
+            .block_size = bs,
+            .kv_mode = mode,
+            .kv_layout = .planar_split,
+            .q_m = q_m,
+            .q_pos_start = q_pos_start,
+            .ctx_start = 0,
+            .ctx_len = ctx_len,
+            .inv_q_total = 1.0 / @as(f32, @floatFromInt(q_m)),
+        });
+        defer a.free(r_stream.lse_l2);
+        defer a.free(r_stream.out_scores);
+
+        // Resident and streaming [K, V] paths must agree identically.
+        var mass_sum: f64 = 0.0;
+        for (0..ctx_len) |kp| {
+            try std.testing.expectApproxEqAbs(r_dev.out_scores[kp], r_stream.out_scores[kp], 1e-6);
+            mass_sum += r_dev.out_scores[kp];
+        }
+        try std.testing.expect(mass_sum > 0.0 and mass_sum <= 1.0 + 1e-5);
+        for (0..r_dev.lse_l2.len) |i| {
+            try std.testing.expectApproxEqAbs(r_dev.lse_l2[i], r_stream.lse_l2[i], 1e-6);
+        }
+
+        // Unmapped block (kv_host_pool == null with res < 0) safely skips non-resident blocks.
+        const r_skip = try oracleRunLseAndAccum(a, .{
+            .q_f16 = q_f16,
+            .kv_pool = ring_pool,
+            .kv_host_pool = null,
+            .kv_res = &res,
+            .block_table = &block_table,
+            .head_weights = head_w,
+            .num_q_heads = num_q,
+            .num_kv_heads = num_kv,
+            .head_dim = hd,
+            .block_size = bs,
+            .kv_mode = mode,
+            .kv_layout = .planar_split,
+            .q_m = q_m,
+            .q_pos_start = q_pos_start,
+            .ctx_start = 0,
+            .ctx_len = ctx_len,
+            .inv_q_total = 1.0 / @as(f32, @floatFromInt(q_m)),
+        });
+        defer a.free(r_skip.lse_l2);
+        defer a.free(r_skip.out_scores);
+        var skip_mass: f64 = 0.0;
+        for (0..ctx_len) |kp| {
+            if (kp < bs) {
+                try std.testing.expect(r_skip.out_scores[kp] > 0.0);
+            } else {
+                try std.testing.expectEqual(@as(f32, 0.0), r_skip.out_scores[kp]);
+            }
+            skip_mass += r_skip.out_scores[kp];
+        }
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), skip_mass, 1e-5);
+    }
+}
+
+test "spotlight_gqa oracle: Muse-Glimmer-1.5 BLOCK_HEAD_MAJOR 32Q:2KV (G=16) FP16 and INT8_PER32" {
+    const a = std.testing.allocator;
+    const hd: u32 = 128;
+    const bs: u32 = 16;
+    const num_q: u32 = 32;
+    const num_kv: u32 = 2;
+    const n_phys_blks: u32 = 3;
+    const total_toks: u32 = 20;
+    const q_m: u32 = 2;
+    const q_pos_start: u32 = 18;
+    const ctx_len: u32 = 16;
+
+    var prng = std.Random.DefaultPrng.init(0x611e_2026);
+    const rng = prng.random();
+
+    const q_f16 = try a.alloc(f16, @as(usize, q_m) * num_q * hd);
+    defer a.free(q_f16);
+    for (q_f16) |*x| x.* = @floatCast(rng.floatNorm(f32) * 0.25);
+
+    const k_vals = try a.alloc(f32, @as(usize, total_toks) * num_kv * hd);
+    defer a.free(k_vals);
+    for (k_vals) |*x| x.* = rng.floatNorm(f32) * 0.35;
+
+    const block_table = [_]u32{ 2, 0 };
+    const head_w = try a.alloc(f32, num_q);
+    defer a.free(head_w);
+    for (0..num_q) |h| head_w[h] = 1.0 / @as(f32, @floatFromInt(num_q));
+
+    var res_f16: [ctx_len]f32 = undefined;
+    var res_i8: [ctx_len]f32 = undefined;
+
+    inline for ([_]OracleKvMode{ .fp16, .int8_per32 }) |mode| {
+        const rec_bytes = oracleRecBytes(mode, hd);
+        const pool_recs = @as(usize, num_kv) * bs;
+        const pool = try a.alloc(u8, @as(usize, n_phys_blks) * 2 * pool_recs * rec_bytes);
+        defer a.free(pool);
+        @memset(pool, 0);
+
+        for (0..total_toks) |kp| {
+            const pb = block_table[kp / bs];
+            const slot: u32 = @intCast(kp % bs);
+            for (0..num_kv) |kvh| {
+                const rec_idx = @as(usize, pb) * 2 * pool_recs + kvh * bs + slot;
+                oracleWriteK(pool[rec_idx * rec_bytes ..][0..rec_bytes], mode, hd, k_vals[(kp * num_kv + kvh) * hd ..][0..hd]);
+            }
+        }
+
+        const r = try oracleRunLseAndAccum(a, .{
+            .q_f16 = q_f16,
+            .kv_pool = pool,
+            .block_table = &block_table,
+            .head_weights = head_w,
+            .num_q_heads = num_q,
+            .num_kv_heads = num_kv,
+            .head_dim = hd,
+            .block_size = bs,
+            .kv_mode = mode,
+            .kv_layout = .block_head_major,
+            .q_m = q_m,
+            .q_pos_start = q_pos_start,
+            .ctx_start = 0,
+            .ctx_len = ctx_len,
+            .inv_q_total = 1.0 / @as(f32, @floatFromInt(q_m)),
+        });
+        defer a.free(r.lse_l2);
+        defer a.free(r.out_scores);
+
+        var mass: f64 = 0.0;
+        for (0..ctx_len) |kp| {
+            mass += r.out_scores[kp];
+            if (mode == .fp16) res_f16[kp] = r.out_scores[kp] else res_i8[kp] = r.out_scores[kp];
+        }
+        try std.testing.expect(mass > 0.0 and mass <= 1.0 + 1e-5);
+    }
+
+    // INT8_PER32 closely tracks FP16 attention mass distribution.
+    var max_diff: f32 = 0.0;
+    for (0..ctx_len) |kp| max_diff = @max(max_diff, @abs(res_f16[kp] - res_i8[kp]));
+    try std.testing.expect(max_diff < 5e-3);
+}
+
+test "spotlight_gqa oracle: sparse DSA top-k mask excludes unselected tokens and renormalizes selected mass" {
+    const a = std.testing.allocator;
+    const hd: u32 = 64;
+    const bs: u32 = 16;
+    const num_q: u32 = 4;
+    const num_kv: u32 = 1;
+    const total_toks: u32 = 18;
+    const ctx_len: u32 = 16;
+    const q_m: u32 = 2;
+    const q_pos_start: u32 = 16;
+    const topk: u32 = 4;
+
+    const q_f16 = try a.alloc(f16, @as(usize, q_m) * num_q * hd);
+    defer a.free(q_f16);
+    @memset(q_f16, @as(f16, 0.0));
+
+    const blk_bytes = oraclePlanarBlkBytes(.fp16, hd, bs);
+    const pool = try a.alloc(u8, 2 * blk_bytes);
+    defer a.free(pool);
+    @memset(pool, 0);
+
+    // Query 0 selects {1, 3, 7, 11}; query 1 selects {2, 3, 10, -1} (with invalid sentinel).
+    const topk_ids = [_]i32{ 1, 3, 7, 11, 2, 3, 10, -1 };
+    const head_w = [_]f32{ 0.25, 0.25, 0.25, 0.25 };
+
+    const r = try oracleRunLseAndAccum(a, .{
+        .q_f16 = q_f16,
+        .kv_pool = pool,
+        .head_weights = &head_w,
+        .topk_ids = &topk_ids,
+        .topk = topk,
+        .num_q_heads = num_q,
+        .num_kv_heads = num_kv,
+        .head_dim = hd,
+        .block_size = bs,
+        .kv_mode = .fp16,
+        .kv_layout = .planar_split,
+        .q_m = q_m,
+        .q_pos_start = q_pos_start,
+        .ctx_start = 0,
+        .ctx_len = ctx_len,
+        .inv_q_total = 0.5,
+    });
+    defer a.free(r.lse_l2);
+    defer a.free(r.out_scores);
+
+    _ = total_toks;
+    var mass: f64 = 0.0;
+    for (0..ctx_len) |kp| mass += r.out_scores[kp];
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), mass, 1e-5);
+    // Query 0 contributes 0.5/4 each to {1,3,7,11}; query 1 contributes 0.5/3 each to {2,3,10}.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), r.out_scores[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.125), r.out_scores[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5 / 3.0), r.out_scores[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.125 + 0.5 / 3.0), r.out_scores[3], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), r.out_scores[4], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.125), r.out_scores[7], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5 / 3.0), r.out_scores[10], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.125), r.out_scores[11], 1e-5);
 }

@@ -691,6 +691,30 @@ pub fn resetSeqState(allocator: std.mem.Allocator, device: hal.DeviceHAL, arena:
     try device.copyH2D(arena.buf, st.pos_gpu_va - arena.buf.va, std.mem.asBytes(&zero));
 }
 
+pub const SpotlightDsaArgs = struct {
+    rank: usize,
+    dsa_idx: u32,
+    pool_idx: usize,
+    seq_slot_idx: usize,
+    q_va: u64,
+    q_m: u32,
+    q_pos_start: u32,
+    n_q_heads: u32,
+    k_cache_va: u64,
+    host_kv_va: u64,
+    res_va: u64,
+    res_count: u32,
+    block_table_va: u64,
+    topk_ids_va: u64 = 0,
+    topk: u32 = 0,
+    dispatch_opts: hal.DispatchOpts,
+};
+
+pub const SpotlightHook = struct {
+    ctx: *anyopaque,
+    onDsa: *const fn (ctx: *anyopaque, q: hal.QueueHandle, args: SpotlightDsaArgs) anyerror!void,
+};
+
 pub const Runner = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -730,6 +754,7 @@ pub const Runner = struct {
     last_layer_eids: []u32 = &.{},
     last_layer_eids_len: []u32 = &.{},
     steer: ?types.Mistral5SteerRuntime = null,
+    spotlight: ?SpotlightHook = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -2373,6 +2398,29 @@ pub const Runner = struct {
                 0;
             const seq_q_va = rk.scratch.dsa_q.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2;
             const seq_out_va = rk.scratch.dsa_attn_out.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2;
+
+            if (self.spotlight) |sh| {
+                if (!is_mtp and !is_decode) {
+                    try sh.onDsa(sh.ctx, rk.q, .{
+                        .rank = rk.rank,
+                        .dsa_idx = dsa_idx,
+                        .pool_idx = pool_idx,
+                        .seq_slot_idx = sl.slot_idx,
+                        .q_va = seq_q_va,
+                        .q_m = sm,
+                        .q_pos_start = eff_pos,
+                        .n_q_heads = dsa.n_q_local,
+                        .k_cache_va = mqa_k_va,
+                        .host_kv_va = mqa_host_va,
+                        .res_va = mqa_res_va,
+                        .res_count = if (ds_opt) |ds| @intCast(ds.cfg.n_host_blocks) else 0,
+                        .block_table_va = st.block_table_va,
+                        .topk_ids_va = topk_va,
+                        .topk = mc.dsa_topk,
+                        .dispatch_opts = commit_opts,
+                    });
+                }
+            }
 
             if (is_decode and sm <= MAX_DECODE_M) {
                 const can_4h = self.m5_dsa_4head and (sm <= 2) and (hd == 256);

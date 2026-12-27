@@ -40,7 +40,7 @@ pub const SPOTLIGHT_NUM_FULL_VISITS: usize = PagerMod.FULL_VISIT_INDICES.len;
 pub const SPOTLIGHT_NUM_Q_HEADS: usize = cfg.num_attention_heads;
 
 comptime {
-    if (@sizeOf(abi.Hix2SpotlightGqaArgs) != 160) {
+    if (@sizeOf(abi.Hix2SpotlightGqaArgs) != 168) {
         @compileError("Hix2SpotlightGqaArgs size mismatch with abi/common/hix2_spotlight_gqa_abi.h");
     }
 }
@@ -131,6 +131,7 @@ pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaAr
         .head_inv_temps_va = p.head_inv_temps_va,
         .sinks_va = p.sinks_va,
         .out_scores_va = p.out_scores_va,
+        .topk_ids_va = 0,
         .num_q_heads = p.num_q_heads,
         .num_kv_heads = p.num_kv_heads,
         .head_dim = cfg.head_dim,
@@ -151,7 +152,7 @@ pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaAr
         .q_log_alpha = cfg.log_scaling_alpha,
         .q_log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
         .inv_q_total = p.inv_q_total,
-        .pad = 0,
+        .topk = 0,
     };
 }
 
@@ -4070,7 +4071,7 @@ test "Inkling2 clamps KV ensure lookahead at block-aligned max_seq_len and check
 
 test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
     const a = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 160), @sizeOf(abi.Hix2SpotlightGqaArgs));
+    try std.testing.expectEqual(@as(usize, 168), @sizeOf(abi.Hix2SpotlightGqaArgs));
     try std.testing.expectEqual(@as(usize, 8), SPOTLIGHT_NUM_FULL_VISITS);
     try std.testing.expectEqual(@as(usize, 24), SPOTLIGHT_NUM_Q_HEADS);
 

@@ -144,6 +144,19 @@ pub const Scratch = struct {
     }
 };
 
+pub const SpotlightLayerArgs = struct {
+    layer_idx: usize,
+    seq_idx: usize,
+    q_prep_va: u64,
+    q_m: u32,
+    q_pos_start: u32,
+};
+
+pub const SpotlightHook = struct {
+    ctx: *anyopaque,
+    onLayer: *const fn (ctx: *anyopaque, q: hal.QueueHandle, args: SpotlightLayerArgs) anyerror!void,
+};
+
 pub const Runner = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -176,6 +189,7 @@ pub const Runner = struct {
     arena_steer: ?Arena = null,
 
     last_decode_mode: ?aql_graph.DecodeDispatchMode = null,
+    spotlight: ?SpotlightHook = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1814,6 +1828,18 @@ pub const Runner = struct {
                     if (active_graph) |g| {
                         try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerQkPrepArgs, "pos_start"), .pos_u32);
                     }
+                }
+            }
+
+            if (self.spotlight) |sh| {
+                if (!is_batched and !lw.is_sliding and !capturing and onepass_opt == null) {
+                    try sh.onLayer(sh.ctx, self.q, .{
+                        .layer_idx = li,
+                        .seq_idx = seq_idx,
+                        .q_prep_va = self.scratch.q_prep.va,
+                        .q_m = m_tokens,
+                        .q_pos_start = layer_pos_start,
+                    });
                 }
             }
 

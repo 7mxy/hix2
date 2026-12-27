@@ -17,6 +17,7 @@ const api = @import("../../server/openai_anthropic.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const TwoPassPlanner = @import("../../sched/two_pass_planner.zig");
+const spotlight_head_mod = @import("../spotlight_head.zig");
 const types = @import("types.zig");
 const runner_mod = @import("runner.zig");
 const dflash2_mod = @import("dflash2.zig");
@@ -24,6 +25,154 @@ const solospec_mod = @import("solospec.zig");
 const spec = @import("../../spec/spec.zig");
 
 const GlimmerStepPlanner = TwoPassPlanner.Planner(types.max_batch_slots, types.KV_BLOCK_SIZE);
+
+pub const SpotlightGqaKernels = struct {
+    lse_f16: hal.KernelDesc,
+    accum_f16: hal.KernelDesc,
+};
+
+pub const SpotlightGqaLayerParams = struct {
+    q_va: u64,
+    kv_pool_va: u64,
+    block_table_va: u64,
+    lse_l2_va: u64,
+    head_weights_va: u64 = 0,
+    head_inv_temps_va: u64 = 0,
+    out_scores_va: u64,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    kv_mode: types.KvCacheMode,
+    q_m: u32,
+    q_pos_start: u32,
+    ctx_start: u32,
+    ctx_len: u32,
+    inv_q_total: f32,
+};
+
+pub const SpotlightProbeSlice = struct {
+    q_off: u32,
+    q_m: u32,
+    q_pos_start: u32,
+};
+
+pub fn computeSpotlightProbeSlice(
+    chunk_start: u32,
+    chunk_m: u32,
+    probe_start: u32,
+    probe_end: u32,
+) ?SpotlightProbeSlice {
+    const chunk_end = chunk_start +| chunk_m;
+    const lo = @max(chunk_start, probe_start);
+    const hi = @min(chunk_end, probe_end);
+    if (lo >= hi) return null;
+    return .{
+        .q_off = lo - chunk_start,
+        .q_m = hi - lo,
+        .q_pos_start = lo,
+    };
+}
+
+pub fn loadSpotlightGqaKernelsForDev(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    dev_idx: u32,
+) !SpotlightGqaKernels {
+    const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "spotlight_gqa_kir.hsaco");
+    return .{
+        .lse_f16 = try device.getKernel(mod, "hix2_spotlight_gqa_lse_f16"),
+        .accum_f16 = try device.getKernel(mod, "hix2_spotlight_gqa_accum_f16"),
+    };
+}
+
+pub fn validateSpotlightKvMode(kv_mode: types.KvCacheMode) !void {
+    switch (kv_mode) {
+        .fp16, .int8_per32 => {},
+    }
+}
+
+pub fn validateSpotlightHeadShape(
+    sh: *const spotlight_head_mod.SpotlightHead,
+    expected_layers: usize,
+    expected_heads: usize,
+) !void {
+    if (expected_layers == 0 or expected_heads == 0 or
+        sh.n_global_layers != expected_layers or sh.n_q_heads != expected_heads)
+    {
+        return error.InvalidSpotlightHeadShape;
+    }
+}
+
+pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaArgs {
+    try validateSpotlightKvMode(p.kv_mode);
+    if (p.head_dim != 64 and p.head_dim != 128 and p.head_dim != 256) {
+        return error.InvalidSpotlightRequest;
+    }
+    if (p.num_q_heads == 0 or p.num_kv_heads == 0 or (p.num_q_heads % p.num_kv_heads) != 0) {
+        return error.InvalidSpotlightRequest;
+    }
+    if (p.q_m == 0 or p.ctx_len == 0 or p.q_va == 0 or p.kv_pool_va == 0 or p.lse_l2_va == 0 or p.out_scores_va == 0) {
+        return error.InvalidSpotlightRequest;
+    }
+    if (!std.math.isFinite(p.inv_q_total) or p.inv_q_total <= 0.0) {
+        return error.InvalidSpotlightRequest;
+    }
+    return .{
+        .q_va = p.q_va,
+        .q_scale_va = 0,
+        .kv_pool_va = p.kv_pool_va,
+        .kv_host_pool_va = 0,
+        .kv_res_va = 0,
+        .block_table_va = p.block_table_va,
+        .lse_l2_va = p.lse_l2_va,
+        .head_weights_va = p.head_weights_va,
+        .head_inv_temps_va = p.head_inv_temps_va,
+        .sinks_va = 0,
+        .out_scores_va = p.out_scores_va,
+        .topk_ids_va = 0,
+        .num_q_heads = p.num_q_heads,
+        .num_kv_heads = p.num_kv_heads,
+        .head_dim = p.head_dim,
+        .block_size = types.KV_BLOCK_SIZE,
+        .kv_mode = switch (p.kv_mode) {
+            .fp16 => abi.HIX2_SPOTLIGHT_GQA_KV_MODE_FP16,
+            .int8_per32 => abi.HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PER32,
+        },
+        .kv_layout = abi.HIX2_SPOTLIGHT_GQA_KV_BLOCK_HEAD_MAJOR,
+        .window = 0,
+        .q_m = p.q_m,
+        .q_pos_start = p.q_pos_start,
+        .ctx_start = p.ctx_start,
+        .ctx_len = p.ctx_len,
+        .kv_res_count = 0,
+        .attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(p.head_dim))),
+        .qk_clip = 0.0,
+        .q_log_alpha = 0.0,
+        .q_log_n_floor = 0.0,
+        .inv_q_total = p.inv_q_total,
+        .topk = 0,
+    };
+}
+
+pub fn submitSpotlightGqaLayer(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sk: SpotlightGqaKernels,
+    args: *const abi.Hix2SpotlightGqaArgs,
+    opts: hal.DispatchOpts,
+) !void {
+    const weighted = (args.head_weights_va != 0);
+    const lse_grid: [3]u32 = .{ args.q_m, args.num_q_heads, 1 };
+    const accum_grid: [3]u32 = .{ args.ctx_len, if (weighted) 1 else args.num_q_heads, 1 };
+    const block: [3]u32 = .{ 32, 1, 1 };
+    try device.submitKernelEx(q, sk.lse_f16, lse_grid, block, 0, std.mem.asBytes(args), null, opts);
+    try device.submitKernelEx(q, sk.accum_f16, accum_grid, block, 0, std.mem.asBytes(args), null, .{
+        .barrier = true,
+        .flush_doorbell = opts.flush_doorbell,
+    });
+}
 
 const WaitingReq = struct {
     req_id: u64,
@@ -63,6 +212,8 @@ pub const GlimmerEngine = struct {
     radix: ?RadixMod.RadixTree = null,
     kv_o1_snapshots: ?kv_o1_mod.KvO1SnapshotStore = null,
     has_swa: bool = false,
+    spotlight_k: ?SpotlightGqaKernels = null,
+    spotlight_head: ?spotlight_head_mod.SpotlightHead = null,
 
     slots: []Slot,
     waiting: std.ArrayList(WaitingReq) = .empty,
@@ -202,6 +353,13 @@ pub const GlimmerEngine = struct {
             tmp[cur] = eid;
             eng.eos.set(tmp[0 .. cur + 1]);
         }
+        const kvo1_active = if (eng.rn.kv_o1) |*ko| ko.opts.mode == .active_fuse else false;
+        if (!is_metal and !kvo1_active) {
+            eng.loadSpotlightKernels(io, hsaco_dir) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+        }
 
         const prof_mode = prof_mod.parseProfModeEnv();
         if (prof_mode != .off) {
@@ -221,6 +379,7 @@ pub const GlimmerEngine = struct {
         self.allocator.free(self.slots);
         if (self.kv_o1_snapshots) |*st| st.deinit();
         if (self.radix) |*rt| rt.deinit();
+        if (self.spotlight_head) |*sh| sh.deinit();
         if (self.solospec) |*ss| ss.deinit(self.device);
         if (self.df2) |*d| d.deinit();
         self.rn.deinit();
@@ -1097,6 +1256,515 @@ pub const GlimmerEngine = struct {
     pub fn profSessionOpaque(self: *const GlimmerEngine) ?*anyopaque {
         return if (self.prof) |p| @ptrCast(p) else null;
     }
+
+    pub fn numGlobalLayers(self: *const GlimmerEngine) usize {
+        var count: usize = 0;
+        for (self.rn.w.layers) |lw| {
+            if (!lw.is_sliding) count += 1;
+        }
+        return count;
+    }
+
+    fn globalLayerSubIdx(self: *const GlimmerEngine, layer_idx: usize) ?usize {
+        if (layer_idx >= self.rn.w.layers.len or self.rn.w.layers[layer_idx].is_sliding) return null;
+        var sub_i: usize = 0;
+        for (self.rn.w.layers[0..layer_idx]) |lw| {
+            if (!lw.is_sliding) sub_i += 1;
+        }
+        return sub_i;
+    }
+
+    pub fn loadSpotlightKernels(self: *GlimmerEngine, io: std.Io, hsaco_dir: []const u8) !void {
+        try validateSpotlightKvMode(self.rn.kv_mode);
+        self.spotlight_k = try loadSpotlightGqaKernelsForDev(self.allocator, io, self.device, hsaco_dir, self.rn.dev_idx);
+    }
+
+    pub fn setSpotlightHead(self: *GlimmerEngine, sh: spotlight_head_mod.SpotlightHead) !void {
+        try validateSpotlightHeadShape(&sh, self.numGlobalLayers(), self.rn.w.mc.num_attention_heads);
+        if (self.spotlight_head) |*old| old.deinit();
+        self.spotlight_head = sh;
+    }
+
+    pub fn loadSpotlightHead(self: *GlimmerEngine, io: std.Io, path: []const u8) !void {
+        const sh = try spotlight_head_mod.SpotlightHead.loadFromFileForShape(
+            self.allocator,
+            io,
+            path,
+            self.numGlobalLayers(),
+            self.rn.w.mc.num_attention_heads,
+        );
+        errdefer {
+            var tmp = sh;
+            tmp.deinit();
+        }
+        try self.setSpotlightHead(sh);
+    }
+
+    pub fn loadSpotlightHeadFromSlice(self: *GlimmerEngine, data: []const u8) !void {
+        const sh = try spotlight_head_mod.SpotlightHead.loadFromSliceForShape(
+            self.allocator,
+            data,
+            self.numGlobalLayers(),
+            self.rn.w.mc.num_attention_heads,
+        );
+        errdefer {
+            var tmp = sh;
+            tmp.deinit();
+        }
+        try self.setSpotlightHead(sh);
+    }
+
+    pub fn supportsSpotlight(self: *const GlimmerEngine) bool {
+        if (self.spotlight_k == null) return false;
+        if (self.rn.kv_o1) |*ko| {
+            if (ko.opts.mode == .active_fuse) return false;
+        }
+        const mc = &self.rn.w.mc;
+        if (self.numGlobalLayers() == 0) return false;
+        if (mc.head_dim != 64 and mc.head_dim != 128 and mc.head_dim != 256) return false;
+        return mc.num_attention_heads != 0 and
+            mc.num_key_value_heads != 0 and
+            (mc.num_attention_heads % mc.num_key_value_heads) == 0;
+    }
+
+    pub fn spotlightSidecarNeedsPerHead(
+        use_sidecar: bool,
+        mlp_hidden: usize,
+        num_lines: usize,
+        ctx_len: usize,
+        max_seq_len: usize,
+    ) bool {
+        return use_sidecar and mlp_hidden > 0 and num_lines > 0 and ctx_len <= max_seq_len;
+    }
+
+    pub fn validateSpotlightRequest(self: *const GlimmerEngine, req: backend_mod.SpotlightRequest) !void {
+        try validateSpotlightKvMode(self.rn.kv_mode);
+        const n_glob = self.numGlobalLayers();
+        const n_q = self.rn.w.mc.num_attention_heads;
+        if (self.spotlight_head) |*sh| {
+            try validateSpotlightHeadShape(sh, n_glob, n_q);
+        }
+        const prefix_len = req.prefix_tokens.len;
+        if (prefix_len == 0 or req.queries.len == 0 or
+            req.ctx_tok_end <= req.ctx_tok_start or
+            req.ctx_tok_end > prefix_len or
+            req.heads.len > backend_mod.MAX_SPOTLIGHT_HEADS)
+        {
+            return error.InvalidSpotlightRequest;
+        }
+        const max_seq = self.cfg.max_seq_len;
+        for (req.queries) |qr| {
+            const q_end = qr.resolvedEnd();
+            if (qr.tokens.len == 0 or qr.probe_start >= q_end or q_end > qr.tokens.len or
+                prefix_len + qr.tokens.len > max_seq)
+            {
+                return error.InvalidSpotlightRequest;
+            }
+        }
+        const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
+        if (self.spotlight_head != null and req.heads.len == 0) {
+            try self.spotlight_head.?.validateContextLimitForMaxSeq(ctx_len, req.num_lines, max_seq);
+        }
+        if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
+            return error.InvalidSpotlightRequest;
+        }
+    }
+
+    pub fn scoreQueryLayerQ(
+        self: *GlimmerEngine,
+        q_handle: hal.QueueHandle,
+        layer_idx: usize,
+        seq_idx: usize,
+        q_prep_va: u64,
+        q_m: u32,
+        q_pos_start: u32,
+        ctx_start: u32,
+        ctx_len: u32,
+        lse_l2_va: u64,
+        head_weights_va: u64,
+        head_inv_temps_va: u64,
+        out_scores_va: u64,
+        inv_q_total: f32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const sk = self.spotlight_k orelse return error.SpotlightNotSupported;
+        if (layer_idx >= self.rn.w.layers.len or self.rn.w.layers[layer_idx].is_sliding) {
+            return error.InvalidSpotlightRequest;
+        }
+        const mc = &self.rn.w.mc;
+        const args = try buildSpotlightGqaArgs(.{
+            .q_va = q_prep_va,
+            .kv_pool_va = self.rn.kv_pager.kv_pool_slices[layer_idx].va,
+            .block_table_va = self.rn.kv_pager.blockTableVaForSeq(layer_idx, seq_idx),
+            .lse_l2_va = lse_l2_va,
+            .head_weights_va = head_weights_va,
+            .head_inv_temps_va = head_inv_temps_va,
+            .out_scores_va = out_scores_va,
+            .num_q_heads = mc.num_attention_heads,
+            .num_kv_heads = mc.num_key_value_heads,
+            .head_dim = mc.head_dim,
+            .kv_mode = self.rn.kv_mode,
+            .q_m = q_m,
+            .q_pos_start = q_pos_start,
+            .ctx_start = ctx_start,
+            .ctx_len = ctx_len,
+            .inv_q_total = inv_q_total,
+        });
+        try submitSpotlightGqaLayer(self.device, q_handle, sk, &args, opts);
+    }
+
+    pub const SpotlightCaptureCtx = struct {
+        eng: *GlimmerEngine,
+        ctx_start: u32,
+        ctx_len: u32,
+        query_start: u32,
+        query_end: u32,
+        inv_q_total: f32,
+        per_head: bool,
+        lse_va: u64,
+        out_scores_va: u64,
+        layer_active: []const bool,
+        layer_head_w_va: []const u64,
+        layer_head_inv_temp_va: []const u64,
+
+        pub fn onLayer(ctx_ptr: *anyopaque, q_handle: hal.QueueHandle, args: runner_mod.SpotlightLayerArgs) anyerror!void {
+            const self: *SpotlightCaptureCtx = @ptrCast(@alignCast(ctx_ptr));
+            const sub_i = self.eng.globalLayerSubIdx(args.layer_idx) orelse return;
+            if (!self.layer_active[sub_i]) return;
+            const sl = computeSpotlightProbeSlice(args.q_pos_start, args.q_m, self.query_start, self.query_end) orelse return;
+            const mc = &self.eng.rn.w.mc;
+            const nh: u64 = mc.num_attention_heads;
+            const hd: u64 = mc.head_dim;
+            const q_va = args.q_prep_va + @as(u64, sl.q_off) * nh * hd * @sizeOf(u16);
+            const out_va = if (self.per_head)
+                self.out_scores_va + @as(u64, sub_i) * nh * self.ctx_len * @sizeOf(f32)
+            else
+                self.out_scores_va;
+            try self.eng.scoreQueryLayerQ(
+                q_handle,
+                args.layer_idx,
+                args.seq_idx,
+                q_va,
+                sl.q_m,
+                sl.q_pos_start,
+                self.ctx_start,
+                self.ctx_len,
+                self.lse_va,
+                if (self.per_head) 0 else self.layer_head_w_va[sub_i],
+                self.layer_head_inv_temp_va[sub_i],
+                out_va,
+                self.inv_q_total,
+                .{ .barrier = true, .flush_doorbell = false },
+            );
+        }
+    };
+
+    pub fn spotlightScore(
+        self: *GlimmerEngine,
+        allocator: std.mem.Allocator,
+        req: backend_mod.SpotlightRequest,
+    ) anyerror!backend_mod.SpotlightResult {
+        if (self.hasActiveWork()) return error.EngineBusy;
+        if (!self.supportsSpotlight()) return error.SpotlightNotSupported;
+        try self.validateSpotlightRequest(req);
+
+        const mc = &self.rn.w.mc;
+        const n_glob = self.numGlobalLayers();
+        const n_q: usize = mc.num_attention_heads;
+        const n_total_heads = n_glob * n_q;
+        const prefix_len = req.prefix_tokens.len;
+        const ctx_start: u32 = @intCast(req.ctx_tok_start);
+        const ctx_len: u32 = @intCast(req.ctx_tok_end - req.ctx_tok_start);
+        const use_sidecar = (self.spotlight_head != null and req.heads.len == 0);
+        const sidecar_mlp = if (use_sidecar)
+            spotlightSidecarNeedsPerHead(true, self.spotlight_head.?.mlp_hidden, req.num_lines, ctx_len, self.cfg.max_seq_len)
+        else
+            false;
+        const capture_per_head = req.per_head or sidecar_mlp;
+
+        const layer_active = try allocator.alloc(bool, n_glob);
+        defer allocator.free(layer_active);
+        @memset(layer_active, false);
+
+        const layer_head_w_va = try allocator.alloc(u64, n_glob);
+        defer allocator.free(layer_head_w_va);
+        @memset(layer_head_w_va, 0);
+
+        const layer_head_inv_temp_va = try allocator.alloc(u64, n_glob);
+        defer allocator.free(layer_head_inv_temp_va);
+        @memset(layer_head_inv_temp_va, 0);
+
+        const flat_weights = try allocator.alloc(f32, n_total_heads);
+        defer allocator.free(flat_weights);
+        @memset(flat_weights, 0.0);
+
+        if (req.heads.len > 0) {
+            const sub_by_layer = try allocator.alloc(?usize, self.rn.w.layers.len);
+            defer allocator.free(sub_by_layer);
+            for (0..self.rn.w.layers.len) |li| sub_by_layer[li] = self.globalLayerSubIdx(li);
+            try backend_mod.normalizeSpotlightHeadWeights(
+                allocator,
+                req.heads,
+                sub_by_layer,
+                n_glob,
+                n_q,
+                flat_weights,
+            );
+            for (0..n_glob) |gi| {
+                const src = flat_weights[gi * n_q ..][0..n_q];
+                var active = capture_per_head;
+                for (src) |w| {
+                    if (w != 0.0) active = true;
+                }
+                layer_active[gi] = active;
+            }
+        } else if (use_sidecar) {
+            const sh = self.spotlight_head.?;
+            @memcpy(flat_weights, sh.head_weights[0..n_total_heads]);
+            @memset(layer_active, true);
+        } else {
+            const first_gi: usize = switch (req.thinking) {
+                .low => n_glob - @max(@as(usize, 1), n_glob / 3),
+                .med => n_glob / 2,
+                .high, .max => 0,
+            };
+            const active_layers = n_glob - first_gi;
+            const uniform_w: f32 = 1.0 / @as(f32, @floatFromInt(active_layers * n_q));
+            for (first_gi..n_glob) |gi| {
+                @memset(flat_weights[gi * n_q ..][0..n_q], uniform_w);
+                layer_active[gi] = true;
+            }
+            if (capture_per_head) @memset(layer_active, true);
+        }
+
+        var gpu_idle = true;
+        const lse_bytes = std.math.mul(usize, @as(usize, self.rn.max_chunk) * n_q, @sizeOf(f32)) catch return error.InvalidSpotlightRequest;
+        const lse_buf = try self.device.allocMem(self.rn.dev_idx, lse_bytes, .host_pinned);
+        defer if (gpu_idle) self.device.freeMem(lse_buf);
+
+        const out_elems = if (capture_per_head)
+            std.math.mul(usize, n_total_heads, ctx_len) catch return error.InvalidSpotlightRequest
+        else
+            ctx_len;
+        const out_bytes = std.math.mul(usize, out_elems, @sizeOf(f32)) catch return error.InvalidSpotlightRequest;
+        const out_buf = try self.device.allocMem(self.rn.dev_idx, out_bytes, .host_pinned);
+        defer if (gpu_idle) self.device.freeMem(out_buf);
+        const out_host_bytes = out_buf.host_ptr orelse return error.OutOfMemory;
+
+        var hw_buf_opt: ?hal.GpuBuf = null;
+        defer if (gpu_idle) {
+            if (hw_buf_opt) |hb| self.device.freeMem(hb);
+        };
+        if (!capture_per_head) {
+            const hw_bytes = n_total_heads * @sizeOf(f32);
+            const hw_buf = try self.device.allocMem(self.rn.dev_idx, hw_bytes, .host_pinned);
+            hw_buf_opt = hw_buf;
+            const hw_ptr = hw_buf.host_ptr orelse return error.OutOfMemory;
+            const hw_f32: [*]f32 = @ptrCast(@alignCast(hw_ptr));
+            @memcpy(hw_f32[0..n_total_heads], flat_weights);
+            for (0..n_glob) |gi| {
+                layer_head_w_va[gi] = hw_buf.va + gi * n_q * @sizeOf(f32);
+            }
+        }
+
+        var inv_t_buf_opt: ?hal.GpuBuf = null;
+        defer if (gpu_idle) {
+            if (inv_t_buf_opt) |ib| self.device.freeMem(ib);
+        };
+        if (use_sidecar) {
+            const sh = self.spotlight_head.?;
+            if (sh.has_nonunit_temps) {
+                const it_bytes = n_total_heads * @sizeOf(f32);
+                const it_buf = try self.device.allocMem(self.rn.dev_idx, it_bytes, .host_pinned);
+                inv_t_buf_opt = it_buf;
+                const it_ptr = it_buf.host_ptr orelse return error.OutOfMemory;
+                const it_f32: [*]f32 = @ptrCast(@alignCast(it_ptr));
+                @memcpy(it_f32[0..n_total_heads], sh.head_inv_temps[0..n_total_heads]);
+                for (0..n_glob) |gi| {
+                    layer_head_inv_temp_va[gi] = it_buf.va + gi * n_q * @sizeOf(f32);
+                }
+            }
+        }
+
+        var cap = SpotlightCaptureCtx{
+            .eng = self,
+            .ctx_start = ctx_start,
+            .ctx_len = ctx_len,
+            .query_start = 0,
+            .query_end = 0,
+            .inv_q_total = 1.0,
+            .per_head = capture_per_head,
+            .lse_va = lse_buf.va,
+            .out_scores_va = out_buf.va,
+            .layer_active = layer_active,
+            .layer_head_w_va = layer_head_w_va,
+            .layer_head_inv_temp_va = layer_head_inv_temp_va,
+        };
+
+        self.rn.spotlight = null;
+        defer self.rn.spotlight = null;
+        defer if (gpu_idle) {
+            self.rn.kv_pager.freeSequence(0);
+        };
+        errdefer {
+            if (self.device.submitBarrier(self.rn.q, &.{}, self.rn.sig)) |_| {
+                self.device.waitSignal(self.rn.q, self.rn.sig, 60_000_000_000) catch {
+                    gpu_idle = false;
+                };
+            } else |_| {
+                gpu_idle = false;
+            }
+        }
+
+        // Evict idle cached radix blocks if needed so sequence 0 has room for prefix + query.
+        var max_q_len: usize = 0;
+        for (req.queries) |qr| max_q_len = @max(max_q_len, qr.tokens.len);
+        const total_blks_needed = std.math.divCeil(usize, prefix_len + max_q_len + 2, types.KV_BLOCK_SIZE) catch return error.InvalidSpotlightRequest;
+        const free_now = self.freeGlobalBlocksCount();
+        if (free_now < total_blks_needed) {
+            _ = self.evictRadixLru(total_blks_needed - free_now);
+        }
+
+        const q_scores = try allocator.alloc(backend_mod.SpotlightQueryScores, req.queries.len);
+        var q_done: usize = 0;
+        errdefer {
+            for (q_scores[0..q_done]) |qs| {
+                allocator.free(qs.token_scores);
+                if (qs.line_scores.len > 0) allocator.free(qs.line_scores);
+                for (qs.head_scores) |hs| allocator.free(hs.token_scores);
+                if (qs.head_scores.len > 0) allocator.free(qs.head_scores);
+            }
+            allocator.free(q_scores);
+        }
+
+        const out_f32: [*]const f32 = @ptrCast(@alignCast(out_host_bytes));
+
+        for (req.queries, 0..) |q_item, qi| {
+            self.rn.spotlight = null;
+            self.rn.kv_pager.freeSequence(0);
+            var ppos: usize = 0;
+            while (ppos < prefix_len) {
+                const chunk = @min(self.rn.max_chunk, prefix_len - ppos);
+                try self.rn.forwardSingleSeq(
+                    0,
+                    req.prefix_tokens[ppos .. ppos + chunk],
+                    @intCast(ppos),
+                    false,
+                    false,
+                    false,
+                    null,
+                    null,
+                    &.{},
+                    null,
+                );
+                ppos += chunk;
+                self.total_prefill_tokens_computed += chunk;
+            }
+
+            @memset(out_host_bytes[0..out_bytes], 0);
+            const q_end = q_item.resolvedEnd();
+            cap.query_start = @intCast(prefix_len + q_item.probe_start);
+            cap.query_end = @intCast(prefix_len + q_end);
+            cap.inv_q_total = 1.0 / @as(f32, @floatFromInt(q_end - q_item.probe_start));
+            self.rn.spotlight = .{ .ctx = &cap, .onLayer = SpotlightCaptureCtx.onLayer };
+
+            var q_off: usize = 0;
+            while (q_off < q_item.tokens.len) {
+                const chunk = @min(self.rn.max_chunk, q_item.tokens.len - q_off);
+                try self.rn.forwardSingleSeq(
+                    0,
+                    q_item.tokens[q_off .. q_off + chunk],
+                    @intCast(prefix_len + q_off),
+                    false,
+                    false,
+                    false,
+                    null,
+                    null,
+                    &.{},
+                    null,
+                );
+                q_off += chunk;
+                self.total_prefill_tokens_computed += chunk;
+            }
+            self.rn.spotlight = null;
+
+            if (capture_per_head and !req.per_head and use_sidecar) {
+                const sh = &self.spotlight_head.?;
+                const scored = try sh.scoreTokensAndLines(
+                    allocator,
+                    out_f32[0 .. n_total_heads * ctx_len],
+                    ctx_len,
+                    req.num_lines,
+                    req.line_entries,
+                    req.line_weights,
+                );
+                q_scores[qi] = .{ .token_scores = scored.token_scores, .line_scores = scored.line_scores };
+            } else if (req.per_head) {
+                const token_scores = try allocator.alloc(f32, ctx_len);
+                errdefer allocator.free(token_scores);
+                @memset(token_scores, 0.0);
+                const head_scores = try allocator.alloc(backend_mod.SpotlightHeadScores, n_total_heads);
+                var h_done: usize = 0;
+                errdefer {
+                    for (head_scores[0..h_done]) |hs| allocator.free(hs.token_scores);
+                    allocator.free(head_scores);
+                }
+                for (self.rn.w.layers, 0..) |lw, li| {
+                    if (lw.is_sliding) continue;
+                    const gi = self.globalLayerSubIdx(li).?;
+                    for (0..n_q) |h| {
+                        const src_off = (gi * n_q + h) * ctx_len;
+                        const h_buf = try allocator.alloc(f32, ctx_len);
+                        @memcpy(h_buf, out_f32[src_off .. src_off + ctx_len]);
+                        const w = flat_weights[gi * n_q + h];
+                        if (w != 0.0) {
+                            for (0..ctx_len) |ti| token_scores[ti] += h_buf[ti] * w;
+                        }
+                        head_scores[h_done] = .{
+                            .layer = @intCast(li),
+                            .head = @intCast(h),
+                            .token_scores = h_buf,
+                        };
+                        h_done += 1;
+                    }
+                }
+                var line_scores: []f32 = &.{};
+                if (use_sidecar and req.num_lines > 0) {
+                    const sh = &self.spotlight_head.?;
+                    const scored = try sh.scoreTokensAndLines(
+                        allocator,
+                        out_f32[0 .. n_total_heads * ctx_len],
+                        ctx_len,
+                        req.num_lines,
+                        req.line_entries,
+                        req.line_weights,
+                    );
+                    allocator.free(scored.token_scores);
+                    line_scores = scored.line_scores;
+                }
+                q_scores[qi] = .{ .token_scores = token_scores, .line_scores = line_scores, .head_scores = head_scores };
+            } else {
+                const token_scores = try allocator.alloc(f32, ctx_len);
+                errdefer allocator.free(token_scores);
+                @memcpy(token_scores, out_f32[0..ctx_len]);
+                var line_scores: []f32 = &.{};
+                if (use_sidecar and req.num_lines > 0) {
+                    const sh = &self.spotlight_head.?;
+                    line_scores = try sh.calibrateWeightedLines(
+                        allocator,
+                        token_scores,
+                        req.num_lines,
+                        req.line_entries,
+                        req.line_weights,
+                    );
+                }
+                q_scores[qi] = .{ .token_scores = token_scores, .line_scores = line_scores };
+            }
+            q_done += 1;
+        }
+
+        return .{ .query_scores = q_scores };
+    }
 };
 
 test "glimmer two-pass planner reserves DFlash-2 decode blocks before prefill" {
@@ -1237,4 +1905,71 @@ test "glimmer KirKvO1 cache salt isolation, spec gating, and decode slot partiti
     try std.testing.expect(rad_miss.escalate);
     const rad_fresh = GlimmerEngine.planKvO1Admission(false, 0, null, false);
     try std.testing.expect(!rad_fresh.escalate);
+}
+
+test "glimmer Spotlight GQA ABI builder, probe slicing, and shape validation" {
+    const a_f16 = try buildSpotlightGqaArgs(.{
+        .q_va = 0x1000,
+        .kv_pool_va = 0x2000,
+        .block_table_va = 0x3000,
+        .lse_l2_va = 0x4000,
+        .out_scores_va = 0x5000,
+        .num_q_heads = 32,
+        .num_kv_heads = 2,
+        .head_dim = 128,
+        .kv_mode = .fp16,
+        .q_m = 4,
+        .q_pos_start = 100,
+        .ctx_start = 0,
+        .ctx_len = 100,
+        .inv_q_total = 0.25,
+    });
+    try std.testing.expectEqual(@as(u32, abi.HIX2_SPOTLIGHT_GQA_KV_BLOCK_HEAD_MAJOR), a_f16.kv_layout);
+    try std.testing.expectEqual(@as(u32, abi.HIX2_SPOTLIGHT_GQA_KV_MODE_FP16), a_f16.kv_mode);
+    try std.testing.expectEqual(@as(u32, types.KV_BLOCK_SIZE), a_f16.block_size);
+    try std.testing.expectEqual(@as(u32, 0), a_f16.window);
+    try std.testing.expectEqual(@as(u64, 0), a_f16.sinks_va);
+    try std.testing.expectEqual(@as(u64, 0), a_f16.q_scale_va);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / @sqrt(128.0)), a_f16.attn_scale, 1.0e-6);
+
+    const a_i8 = try buildSpotlightGqaArgs(.{
+        .q_va = 0x1000,
+        .kv_pool_va = 0x2000,
+        .block_table_va = 0x3000,
+        .lse_l2_va = 0x4000,
+        .out_scores_va = 0x5000,
+        .num_q_heads = 32,
+        .num_kv_heads = 2,
+        .head_dim = 128,
+        .kv_mode = .int8_per32,
+        .q_m = 4,
+        .q_pos_start = 100,
+        .ctx_start = 0,
+        .ctx_len = 100,
+        .inv_q_total = 0.25,
+    });
+    try std.testing.expectEqual(@as(u32, abi.HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PER32), a_i8.kv_mode);
+
+    try std.testing.expectError(error.InvalidSpotlightRequest, buildSpotlightGqaArgs(.{
+        .q_va = 0x1000,
+        .kv_pool_va = 0x2000,
+        .block_table_va = 0x3000,
+        .lse_l2_va = 0x4000,
+        .out_scores_va = 0x5000,
+        .num_q_heads = 32,
+        .num_kv_heads = 3,
+        .head_dim = 128,
+        .kv_mode = .fp16,
+        .q_m = 4,
+        .q_pos_start = 100,
+        .ctx_start = 0,
+        .ctx_len = 100,
+        .inv_q_total = 0.25,
+    }));
+
+    try std.testing.expect(computeSpotlightProbeSlice(10, 8, 20, 24) == null);
+    const sl = computeSpotlightProbeSlice(10, 8, 12, 24).?;
+    try std.testing.expectEqual(@as(u32, 2), sl.q_off);
+    try std.testing.expectEqual(@as(u32, 6), sl.q_m);
+    try std.testing.expectEqual(@as(u32, 12), sl.q_pos_start);
 }

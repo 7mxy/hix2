@@ -1,0 +1,30 @@
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+      - ignore-for-release
+  categories:
+    - title: Breaking Changes
+      labels:
+        - breaking
+    - title: Features
+      labels:
+        - enhancement
+        - feature
+    - title: Performance
+      labels:
+        - performance
+        - perf
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: Documentation & Maintenance
+      labels:
+        - documentation
+        - docs
+        - chore
+        - refactor
+    - title: Other Changes
+      labels:
+        - "*"

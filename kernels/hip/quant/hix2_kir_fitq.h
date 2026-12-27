@@ -25,6 +25,7 @@
 #include "hix2_fwht.h"
 #include "hix2_hi2_v5.h"
 #include "hix2_kir_act_quant.h"
+#include "hix2_kir_codec_policy.h"
 #include "hix2_kir_quant.h"
 #include "hix2_kir_sched.h"
 #include "hix2_wmma.h"
@@ -305,11 +306,7 @@ __device__ __forceinline__ void fitq_decode_tile_row(
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ void fitq_store_elem(uint64_t out_va, uint64_t off, uint32_t out_f32, float v) {
-    if (out_f32 != 0u) {
-        reinterpret_cast<G_PTR(float)>(out_va)[off] = v;
-    } else {
-        reinterpret_cast<G_PTR(uint16_t)>(out_va)[off] = hix2_f2h_bits(v);
-    }
+    kir_quant_store_elem(out_va, off, out_f32, v);
 }
 
 __device__ __forceinline__ void fitq_quant_a8_impl(const Hix2FitqQuantA8Args& args) {
@@ -462,18 +459,7 @@ __device__ __forceinline__ void fitq_load_swiglu_chunk(
 }
 
 __device__ __forceinline__ int32_t fitq_resolve_local_eid(int32_t eid_raw, uint32_t packed_expert_mod) {
-    if (eid_raw < 0) return -1;
-    const uint32_t exp_mod = packed_expert_mod & 0xFFFFu;
-    const uint32_t ep_world = (packed_expert_mod >> 16) & 0xFFu;
-    const uint32_t ep_rank = (packed_expert_mod >> 24) & 0xFFu;
-    const uint32_t eid_u = (exp_mod > 0u)
-        ? (static_cast<uint32_t>(eid_raw) % exp_mod)
-        : static_cast<uint32_t>(eid_raw);
-    if (ep_world > 1u && exp_mod > 0u) {
-        if ((eid_u % ep_world) != ep_rank) return -1;
-        return static_cast<int32_t>(eid_u / ep_world);
-    }
-    return static_cast<int32_t>(eid_u);
+    return kir_resolve_local_eid(eid_raw, packed_expert_mod);
 }
 
 __device__ __forceinline__ void fitq_swiglu_quant_a8_impl(const Hix2FitqSwigluQuantA8Args& args) {
@@ -666,11 +652,7 @@ __device__ __forceinline__ void fitq_moe_unrot_reduce_impl(const Hix2FitqMoeUnro
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ int32_t fitq_dot16_u4(const uint32_t (&q)[4], uint4 xv) {
-    int32_t d = sdot4_i8(static_cast<int32_t>(q[0]), static_cast<int32_t>(xv.x), 0);
-    d = sdot4_i8(static_cast<int32_t>(q[1]), static_cast<int32_t>(xv.y), d);
-    d = sdot4_i8(static_cast<int32_t>(q[2]), static_cast<int32_t>(xv.z), d);
-    d = sdot4_i8(static_cast<int32_t>(q[3]), static_cast<int32_t>(xv.w), d);
-    return d;
+    return kir_dot16_u4(q, xv);
 }
 
 template <uint32_t CodeId>
@@ -794,20 +776,14 @@ template <uint32_t CodeId, uint32_t CtaSk>
 __device__ __forceinline__ void fitq_gemv_a8_impl(const Hix2FitqGemvA8Args& args) {
     const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
     const uint32_t pid = static_cast<uint32_t>(blockIdx.y);
-    if (pid >= args.m_tokens) return;
-
-    G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.desc_va);
-    uint32_t xrow = pid;
-    if (args.router_ids_va != 0ull) {
-        const int32_t raw_eid = static_cast<int32_t>(
-            hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid]));
-        const int32_t eid = fitq_resolve_local_eid(raw_eid, args.expert_mod);
-        if (eid < 0) return;
-        desc = &desc[static_cast<uint32_t>(eid)];
-        xrow = hix2_readfirst_u32((args.x_src_div > 1u) ? (pid / args.x_src_div) : pid);
+    G_CPTR(Hix2FitqDesc) desc;
+    uint32_t xrow;
+    uint32_t code;
+    if (!kir_fitq_gemv_resolve_desc(
+            args, rt, pid, desc, xrow, code,
+            [](uint32_t c) { return c == CodeId; })) {
+        return;
     }
-    if (desc->code != CodeId) return;
-    if (rt >= ((desc->r_total + 63u) >> 6)) return;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
@@ -953,33 +929,14 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
     uint32_t eid = 0u;
     uint32_t start = 0u;
     uint32_t count = 0u;
-    uint32_t rt = static_cast<uint32_t>(blockIdx.y);
-    if (is_moe) {
-        const uint32_t n_ctas = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(args.num_ctas_va));
-        if (static_cast<uint32_t>(blockIdx.x) >= n_ctas) return;
-        const Hix2MoeCtaInfo ci = reinterpret_cast<G_CPTR(Hix2MoeCtaInfo)>(args.cta_info_va)[blockIdx.x];
-        eid = (args.expert_mod > 0u) ? (static_cast<uint32_t>(ci.eid) % args.expert_mod) : 0u;
-        start = static_cast<uint32_t>(ci.start);
-        count = static_cast<uint32_t>(ci.count);
-        if (count == 0u) return;
-        if (count > BM) count = BM;
-    } else {
-        uint32_t bm = static_cast<uint32_t>(blockIdx.x);
-        const uint32_t ntm = (BM == 16u) ? ((args.pairs + 15u) >> 4)
-            : ((BM == 32u) ? ((args.pairs + 31u) >> 5) : ((args.pairs + 63u) >> 6));
-        const uint32_t ntn = static_cast<uint32_t>(gridDim.y);
-        kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, rt, ntm, ntn);
-        const uint32_t m0 = bm * BM;
-        if (m0 >= args.pairs) return;
-        start = m0;
-        const uint32_t rem = args.pairs - m0;
-        count = (rem < BM) ? rem : BM;
+    uint32_t rt = 0u;
+    G_CPTR(Hix2FitqDesc) desc;
+    uint32_t code;
+    if (!kir_fitq_gemm_setup_cta<BM, BN>(
+            args, is_moe, eid, start, count, rt, desc, code,
+            [](uint32_t c) { return c == CodeId; })) {
+        return;
     }
-
-    G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.descs_va) + eid;
-    if (desc->code != CodeId) return;
-    const uint32_t n_rt_cta = (BM == 16u) ? ((desc->r_total + 127u) >> 7) : ((desc->r_total + 63u) >> 6);
-    if (rt >= n_rt_cta) return;
 
     using M = FitqCodeMeta<CodeId>;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
@@ -995,24 +952,8 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
         __shared__ uint32_t out_pid_lds[64];
         __shared__ uint32_t src_row_lds[64];
 
-        if (tid < 64u) {
-            if (tid < count) {
-                const uint32_t pid = is_moe
-                    ? reinterpret_cast<G_CPTR(uint32_t)>(args.sorted_ids_va)[start + tid]
-                    : (start + tid);
-                const uint32_t sr = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
-                out_pid_lds[tid] = pid;
-                src_row_lds[tid] = sr;
-                x_sc_lds[tid] = reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[sr];
-                x_sum_lds[tid] = reinterpret_cast<G_CPTR(int32_t)>(args.x_sum_va)[sr];
-            } else {
-                out_pid_lds[tid] = 0u;
-                src_row_lds[tid] = 0u;
-                x_sc_lds[tid] = 0.0f;
-                x_sum_lds[tid] = 0;
-            }
-        }
-        __syncthreads();
+        kir_fitq_gemm_stage_meta<64u>(
+            args, is_moe, tid, start, count, out_pid_lds, src_row_lds, x_sc_lds, x_sum_lds);
 
         const uint32_t k_cols = desc->k_cols;
         const uint32_t k_words = k_cols >> 2;
@@ -1176,24 +1117,8 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
     __shared__ uint32_t out_pid_lds[BM];
     __shared__ uint32_t src_row_lds[BM];
 
-    if (tid < BM) {
-        if (tid < count) {
-            const uint32_t pid = is_moe
-                ? reinterpret_cast<G_CPTR(uint32_t)>(args.sorted_ids_va)[start + tid]
-                : (start + tid);
-            const uint32_t sr = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
-            out_pid_lds[tid] = pid;
-            src_row_lds[tid] = sr;
-            x_sc_lds[tid] = reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[sr];
-            x_sum_lds[tid] = reinterpret_cast<G_CPTR(int32_t)>(args.x_sum_va)[sr];
-        } else {
-            out_pid_lds[tid] = 0u;
-            src_row_lds[tid] = 0u;
-            x_sc_lds[tid] = 0.0f;
-            x_sum_lds[tid] = 0;
-        }
-    }
-    __syncthreads();
+    kir_fitq_gemm_stage_meta<BM>(
+        args, is_moe, tid, start, count, out_pid_lds, src_row_lds, x_sc_lds, x_sum_lds);
 
     const uint32_t k_cols = desc->k_cols;
     const uint32_t k_words = k_cols >> 2;

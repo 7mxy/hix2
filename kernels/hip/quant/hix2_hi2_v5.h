@@ -41,16 +41,6 @@ __device__ __forceinline__ uint16_t hix2_v5_scale_to_f16(
     return hix2_kir::hi2_v5_scale_to_f16(acc, rs, xs);
 }
 
-__device__ __forceinline__ void hix2_fwht_rot_in_256_512(
-    float (&a)[4], uint32_t wave, uint32_t lane, uint32_t rot_in, float* lds_fwht_flat) {
-    hix2_kir::hi2_fwht_rot_in_256_512(a, wave, lane, rot_in, lds_fwht_flat);
-}
-
-__device__ __forceinline__ void hix2_fwht_rot_in_256_512(
-    float (&a)[4], uint32_t wave, uint32_t lane, uint32_t rot_in, float (*lds_fwht)[128]) {
-    hix2_kir::hi2_fwht_rot_in_256_512(a, wave, lane, rot_in, &lds_fwht[0][0]);
-}
-
 template <bool UseSlc>
 __device__ __forceinline__ uint32_t hix2_load_u32_slc(G_CPTR(uint32_t) __restrict__ p) {
     return hix2_kir::hi2_load_u32_slc<UseSlc>(p);

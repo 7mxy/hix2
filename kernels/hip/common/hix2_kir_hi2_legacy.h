@@ -265,125 +265,8 @@ __device__ __forceinline__ uint4 hi2_load_u4_slc(G_CPTR(uint4) __restrict__ p) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Shared FWHT-{128,256,512} + Optional SwiGLU + INT8 Quantization
+// 2. Shared Optional SwiGLU + INT8 Quantization (FWHT helpers in hix2_fwht.h)
 // ---------------------------------------------------------------------------
-
-template <int Mask>
-__device__ __forceinline__ void hi2_fwht_bfly8_step(float (&a)[8], uint32_t lane) {
-    const bool hi = (lane & static_cast<uint32_t>(Mask)) != 0u;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float p = hix2_shfl_xor_f32<Mask>(a[i]);
-        a[i] = hi ? (p - a[i]) : (a[i] + p);
-    }
-}
-
-// Dual-tile Wave32 FWHT-128: lanes 0..15 transform tile A, lanes 16..31 transform tile B.
-// Bit-for-bit identical butterfly tree order to hix2_fwht128_wave32_regs.
-__device__ __forceinline__ void hi2_fwht128_dualtile_regs(float (&a)[8], uint32_t lane) {
-    const float t0 = a[0] + a[1], t1 = a[0] - a[1];
-    const float t2 = a[2] + a[3], t3 = a[2] - a[3];
-    const float t4 = a[4] + a[5], t5 = a[4] - a[5];
-    const float t6 = a[6] + a[7], t7 = a[6] - a[7];
-
-    const float u0 = t0 + t2, u1 = t1 + t3;
-    const float u2 = t0 - t2, u3 = t1 - t3;
-    const float u4 = t4 + t6, u5 = t5 + t7;
-    const float u6 = t4 - t6, u7 = t5 - t7;
-
-    a[0] = u0 + u4; a[1] = u1 + u5; a[2] = u2 + u6; a[3] = u3 + u7;
-    a[4] = u0 - u4; a[5] = u1 - u5; a[6] = u2 - u6; a[7] = u3 - u7;
-
-    hi2_fwht_bfly8_step<1>(a, lane);
-    hi2_fwht_bfly8_step<2>(a, lane);
-    hi2_fwht_bfly8_step<4>(a, lane);
-    hi2_fwht_bfly8_step<8>(a, lane);
-
-    constexpr float inv_sqrt128 = 0.08838834764831845f;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) a[i] *= inv_sqrt128;
-}
-
-__device__ __forceinline__ void hi2_fwht_rot_in_256_512(
-    float (&a)[4],
-    uint32_t wave,
-    uint32_t lane,
-    uint32_t rot_in,
-    float* lds_fwht_flat) {
-    hix2_fwht128_wave32_regs(a, lane);
-    if (rot_in >= 256u) {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            lds_fwht_flat[wave * 128u + lane * 4u + static_cast<uint32_t>(i)] = a[i];
-        }
-        __syncthreads();
-        const uint32_t p1 = wave ^ 1u;
-        const bool hi1 = (wave & 1u) != 0u;
-        constexpr float inv_sqrt2 = 0.7071067811865475f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float pv = lds_fwht_flat[p1 * 128u + lane * 4u + static_cast<uint32_t>(i)];
-            a[i] = (hi1 ? (pv - a[i]) : (a[i] + pv)) * inv_sqrt2;
-        }
-    }
-    if (rot_in == 512u) {
-        __syncthreads();
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            lds_fwht_flat[wave * 128u + lane * 4u + static_cast<uint32_t>(i)] = a[i];
-        }
-        __syncthreads();
-        const uint32_t p2 = wave ^ 2u;
-        const bool hi2 = (wave & 2u) != 0u;
-        constexpr float inv_sqrt2 = 0.7071067811865475f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float pv = lds_fwht_flat[p2 * 128u + lane * 4u + static_cast<uint32_t>(i)];
-            a[i] = (hi2 ? (pv - a[i]) : (a[i] + pv)) * inv_sqrt2;
-        }
-    }
-    if (rot_in >= 256u) {
-        __syncthreads();
-    }
-}
-
-__device__ __forceinline__ void hi2_fwht_rot_256_512_vec(
-    float (&a)[4],
-    uint32_t wave,
-    uint32_t lane,
-    uint32_t rot_in,
-    float (*lds_fwht)[8][128],
-    uint32_t& lds_buf) {
-    if (rot_in <= 1u) return;
-    hix2_fwht128_wave32_regs(a, lane);
-    if (rot_in >= 256u) {
-        const uint32_t b0 = lds_buf;
-        *reinterpret_cast<float4*>(&lds_fwht[b0][wave][lane * 4u]) = make_float4(a[0], a[1], a[2], a[3]);
-        __syncthreads();
-        const float4 pv4 = *reinterpret_cast<const float4*>(&lds_fwht[b0][wave ^ 1u][lane * 4u]);
-        const float pv[4] = { pv4.x, pv4.y, pv4.z, pv4.w };
-        const bool hi1 = (wave & 1u) != 0u;
-        constexpr float inv_sqrt2 = 0.7071067811865475f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            a[i] = (hi1 ? (pv[i] - a[i]) : (a[i] + pv[i])) * inv_sqrt2;
-        }
-        if (rot_in == 512u) {
-            const uint32_t b1 = b0 ^ 1u;
-            *reinterpret_cast<float4*>(&lds_fwht[b1][wave][lane * 4u]) = make_float4(a[0], a[1], a[2], a[3]);
-            __syncthreads();
-            const float4 pv5 = *reinterpret_cast<const float4*>(&lds_fwht[b1][wave ^ 2u][lane * 4u]);
-            const float pv2[4] = { pv5.x, pv5.y, pv5.z, pv5.w };
-            const bool hi2 = (wave & 2u) != 0u;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                a[i] = (hi2 ? (pv2[i] - a[i]) : (a[i] + pv2[i])) * inv_sqrt2;
-            }
-        } else {
-            lds_buf = b0 ^ 1u;
-        }
-    }
-}
 
 template <uint32_t SwMode>
 __device__ __forceinline__ float kir_fwht_eval_swiglu(
@@ -542,7 +425,7 @@ __device__ __forceinline__ void hi2_v5_fwht_load_and_rot_tile(
     } else {
         a[0] = 0.0f; a[1] = 0.0f; a[2] = 0.0f; a[3] = 0.0f;
     }
-    hi2_fwht_rot_in_256_512(a, wave, lane, rot_in, lds_fwht_flat);
+    hix2_fwht_rot_in_256_512(a, wave, lane, rot_in, lds_fwht_flat);
 }
 
 template <bool CacheTiles = true>
@@ -719,7 +602,7 @@ __device__ __forceinline__ void kir_v5_fwht_quant_rot128_fast(
         if (has_ics) iv = *reinterpret_cast<G_CPTR(uint4)>(ics + bc);
         float a[8];
         kir_fwht_decode_elems<8, SwMode>(gv, uv, has_ics, iv, bc, col_off, seed, gate_cap, up_cap, a);
-        hi2_fwht128_dualtile_regs(a, lane);
+        hix2_fwht128_dualtile_regs(a, lane);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             regs[reg_base + 0u][i] = a[i];
@@ -845,7 +728,7 @@ __device__ __forceinline__ void kir_v5_fwht_quant_general(
         } else {
             dst[0] = 0.0f; dst[1] = 0.0f; dst[2] = 0.0f; dst[3] = 0.0f;
         }
-        hi2_fwht_rot_256_512_vec(dst, wave, lane, rot_in, smem.lds_fwht, lds_buf);
+        hix2_fwht_rot_256_512_vec(dst, wave, lane, rot_in, smem.lds_fwht, lds_buf);
     };
 
     if (tiles <= 48u) {
@@ -1054,7 +937,7 @@ __device__ __forceinline__ void kir_hi2_v5_fwht_quant_i8_multirow_run(const Hix2
         if (active) hix2_fwht128_wave32_regs(a, lane);
     } else {
         uint32_t lds_buf = 0u;
-        hi2_fwht_rot_256_512_vec(a, wave, lane, rot_in, lds_fwht, lds_buf);
+        hix2_fwht_rot_256_512_vec(a, wave, lane, rot_in, lds_fwht, lds_buf);
     }
 
     float am = 0.0f;

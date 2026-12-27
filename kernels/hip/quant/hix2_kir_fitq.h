@@ -24,6 +24,7 @@
 #include "hix2_common.h"
 #include "hix2_fwht.h"
 #include "hix2_hi2_v5.h"
+#include "hix2_kir_act_quant.h"
 #include "hix2_kir_quant.h"
 #include "hix2_kir_sched.h"
 #include "hix2_wmma.h"
@@ -303,144 +304,12 @@ __device__ __forceinline__ void fitq_decode_tile_row(
 // Shared Rotation & Activation Quantization Helpers
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ float fitq_apply_sign_word(float v, uint32_t word, uint32_t idx) {
-    return hix2_xor_sign(v, ((word >> (idx & 31u)) & 1u) << 31);
-}
-
-__device__ __forceinline__ uint2 fitq_load_h4_bits(G_CPTR(uint16_t) p) {
-    if ((reinterpret_cast<uintptr_t>(p) & 7ull) == 0ull) {
-        return *reinterpret_cast<G_CPTR(uint2)>(p);
-    }
-    const uint32_t lo = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16);
-    const uint32_t hi = static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 16);
-    return make_uint2(lo, hi);
-}
-
 __device__ __forceinline__ void fitq_store_elem(uint64_t out_va, uint64_t off, uint32_t out_f32, float v) {
     if (out_f32 != 0u) {
         reinterpret_cast<G_PTR(float)>(out_va)[off] = v;
     } else {
         reinterpret_cast<G_PTR(uint16_t)>(out_va)[off] = hix2_f2h_bits(v);
     }
-}
-
-// In-register Wave32 Hadamard transform for any power-of-two block rot_b in [1..128].
-// Lane `lane` holds elements [4*lane + 0 .. 4*lane + 3] of a 128-element strip.
-__device__ __forceinline__ void fitq_fwht_block_wave32_regs(
-    float (&a)[4], uint32_t lane, uint32_t rot_b) {
-    if (rot_b <= 1u) return;
-    if (rot_b == 128u) {
-        hix2_fwht128_wave32_regs(a, lane);
-        return;
-    }
-    const float t0 = a[0] + a[1];
-    const float t1 = a[0] - a[1];
-    const float t2 = a[2] + a[3];
-    const float t3 = a[2] - a[3];
-    if (rot_b == 2u) {
-        constexpr float inv_sqrt2 = 0.7071067811865475f;
-        a[0] = t0 * inv_sqrt2;
-        a[1] = t1 * inv_sqrt2;
-        a[2] = t2 * inv_sqrt2;
-        a[3] = t3 * inv_sqrt2;
-        return;
-    }
-    a[0] = t0 + t2;
-    a[1] = t1 + t3;
-    a[2] = t0 - t2;
-    a[3] = t1 - t3;
-    if (rot_b >= 8u) hix2_fwht_bfly_step<1>(a, lane);
-    if (rot_b >= 16u) hix2_fwht_bfly_step<2>(a, lane);
-    if (rot_b >= 32u) hix2_fwht_bfly_step<4>(a, lane);
-    if (rot_b >= 64u) hix2_fwht_bfly_step<8>(a, lane);
-    const float inv_sqrt = rsqrtf(static_cast<float>(rot_b));
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) a[i] *= inv_sqrt;
-}
-
-// In-LDS FWHT over chunk_elems (up to 4096) with power-of-two block rot_in in [2..4096].
-// Precondition: 256 threads in CTA; rot_in divides chunk_elems.
-__device__ __forceinline__ void fitq_lds_fwht_chunk(
-    float* lds_buf, uint32_t chunk_elems, uint32_t rot_in, uint32_t tid) {
-    __syncthreads();
-    const uint32_t max_rot = (rot_in <= chunk_elems) ? rot_in : chunk_elems;
-    const uint32_t half_n = chunk_elems >> 1;
-    for (uint32_t step = 1u; step < max_rot; step <<= 1u) {
-        const uint32_t low_mask = step - 1u;
-        for (uint32_t p = tid; p < half_n; p += 256u) {
-            const uint32_t j = p & low_mask;
-            const uint32_t i0 = ((p & ~low_mask) << 1) | j;
-            const uint32_t i1 = i0 | step;
-            const float a = lds_buf[i0];
-            const float b = lds_buf[i1];
-            lds_buf[i0] = a + b;
-            lds_buf[i1] = a - b;
-        }
-        __syncthreads();
-    }
-    const float inv_sqrt = rsqrtf(static_cast<float>(max_rot));
-    for (uint32_t i = tid; i < chunk_elems; i += 256u) {
-        lds_buf[i] *= inv_sqrt;
-    }
-    __syncthreads();
-}
-
-template <uint32_t NWaves>
-__device__ __forceinline__ float fitq_block_reduce_amax(float v, float* red, uint32_t tid) {
-    v = fmaxf(v, hix2_shfl_xor_f32<16>(v));
-    v = fmaxf(v, hix2_shfl_xor_f32<8>(v));
-    v = fmaxf(v, hix2_shfl_xor_f32<4>(v));
-    v = fmaxf(v, hix2_shfl_xor_f32<2>(v));
-    v = fmaxf(v, hix2_shfl_xor_f32<1>(v));
-    if ((tid & 31u) == 0u) red[tid >> 5] = v;
-    __syncthreads();
-    if (tid == 0u) {
-        float m = red[0];
-        #pragma unroll
-        for (uint32_t w = 1u; w < NWaves; ++w) m = fmaxf(m, red[w]);
-        red[0] = m;
-    }
-    __syncthreads();
-    return red[0];
-}
-
-template <uint32_t NWaves>
-__device__ __forceinline__ int32_t fitq_block_reduce_i32(int32_t v, int32_t* red, uint32_t tid) {
-    v += hix2_shfl_xor_i32<16>(v);
-    v += hix2_shfl_xor_i32<8>(v);
-    v += hix2_shfl_xor_i32<4>(v);
-    v += hix2_shfl_xor_i32<2>(v);
-    v += hix2_shfl_xor_i32<1>(v);
-    if ((tid & 31u) == 0u) red[tid >> 5] = v;
-    __syncthreads();
-    if (tid == 0u) {
-        int32_t s = red[0];
-        #pragma unroll
-        for (uint32_t w = 1u; w < NWaves; ++w) s += red[w];
-        red[0] = s;
-    }
-    __syncthreads();
-    return red[0];
-}
-
-__device__ __forceinline__ int32_t fitq_quantize_lds_chunk(
-    const float* lds_buf,
-    G_PTR(uint32_t) out_i8_row,
-    uint32_t col_off,
-    uint32_t chunk_elems,
-    float inv_sc,
-    uint32_t tid) {
-    int32_t s_loc = 0;
-    const uint32_t n_words = chunk_elems >> 2;
-    const uint32_t word_base = col_off >> 2;
-    for (uint32_t w = tid; w < n_words; w += 256u) {
-        const uint32_t b = w * 4u;
-        const uint32_t q4 = hix2_pack_i8x4_from_f(
-            lds_buf[b + 0u], lds_buf[b + 1u], lds_buf[b + 2u], lds_buf[b + 3u], inv_sc);
-        out_i8_row[word_base + w] = q4;
-        s_loc = sdot4_i8(static_cast<int32_t>(q4), 0x01010101, s_loc);
-    }
-    return s_loc;
 }
 
 __device__ __forceinline__ void fitq_quant_a8_impl(const Hix2FitqQuantA8Args& args) {
@@ -473,10 +342,10 @@ __device__ __forceinline__ void fitq_quant_a8_impl(const Hix2FitqQuantA8Args& ar
             for (uint32_t i = tid; i < chunk; i += 256u) {
                 const uint32_t col = c0 + i;
                 float v = hix2_h_bits2f(xp[col]);
-                if (sig != nullptr) v = fitq_apply_sign_word(v, sig[col >> 5], col);
+                if (sig != nullptr) v = hix2_apply_sign_word(v, sig[col >> 5], col);
                 lds_buf[i] = v;
             }
-            fitq_lds_fwht_chunk(lds_buf, chunk, rot_in, tid);
+            hix2_lds_fwht_chunk(lds_buf, chunk, rot_in, tid);
             for (uint32_t i = tid; i < chunk; i += 256u) {
                 amax_loc = fmaxf(amax_loc, fabsf(lds_buf[i]));
             }
@@ -484,7 +353,7 @@ __device__ __forceinline__ void fitq_quant_a8_impl(const Hix2FitqQuantA8Args& ar
         }
     }
 
-    const float amax = fitq_block_reduce_amax<8u>(amax_loc, lds_red_f, tid);
+    const float amax = kir_block_reduce_amax<8u>(amax_loc, lds_red_f, tid);
     const float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
     const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     if (tid == 0u) reinterpret_cast<G_PTR(float)>(args.out_sc_va)[row] = sc;
@@ -493,16 +362,16 @@ __device__ __forceinline__ void fitq_quant_a8_impl(const Hix2FitqQuantA8Args& ar
     if (rot_in == 1u) {
         const uint32_t n_words = k_cols >> 2;
         for (uint32_t w = tid; w < n_words; w += 256u) {
-            const uint2 xv = fitq_load_h4_bits(xp + w * 4u);
+            const uint2 xv = kir_load_h4_bits(xp + w * 4u);
             float v0, v1, v2, v3;
             hix2_unpack_h2_word(xv.x, v0, v1);
             hix2_unpack_h2_word(xv.y, v2, v3);
             const uint32_t q4 = hix2_pack_i8x4_from_f(v0, v1, v2, v3, inv);
             out_w[w] = q4;
-            sum_loc = sdot4_i8(static_cast<int32_t>(q4), 0x01010101, sum_loc);
+            sum_loc = kir_dot4_i8(q4, 0x01010101u, sum_loc);
         }
     } else if (k_cols <= 4096u) {
-        sum_loc = fitq_quantize_lds_chunk(lds_buf, out_w, 0u, k_cols, inv, tid);
+        sum_loc = kir_quantize_lds_chunk(lds_buf, out_w, 0u, k_cols, inv, tid);
     } else {
         for (uint32_t c0 = 0u; c0 < k_cols; c0 += 4096u) {
             const uint32_t rem = k_cols - c0;
@@ -510,16 +379,16 @@ __device__ __forceinline__ void fitq_quant_a8_impl(const Hix2FitqQuantA8Args& ar
             for (uint32_t i = tid; i < chunk; i += 256u) {
                 const uint32_t col = c0 + i;
                 float v = hix2_h_bits2f(xp[col]);
-                if (sig != nullptr) v = fitq_apply_sign_word(v, sig[col >> 5], col);
+                if (sig != nullptr) v = hix2_apply_sign_word(v, sig[col >> 5], col);
                 lds_buf[i] = v;
             }
-            fitq_lds_fwht_chunk(lds_buf, chunk, rot_in, tid);
-            sum_loc += fitq_quantize_lds_chunk(lds_buf, out_w, c0, chunk, inv, tid);
+            hix2_lds_fwht_chunk(lds_buf, chunk, rot_in, tid);
+            sum_loc += kir_quantize_lds_chunk(lds_buf, out_w, c0, chunk, inv, tid);
             __syncthreads();
         }
     }
 
-    const int32_t row_sum = fitq_block_reduce_i32<8u>(sum_loc, lds_red_i, tid);
+    const int32_t row_sum = kir_block_reduce_i32<8u>(sum_loc, lds_red_i, tid);
     if (tid == 0u) reinterpret_cast<G_PTR(int32_t)>(args.out_sum_va)[row] = row_sum;
 }
 
@@ -550,31 +419,31 @@ __device__ __forceinline__ void fitq_load_swiglu_chunk(
         float g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (loc < chunk && col < k_cols) {
-            const uint2 gv = fitq_load_h4_bits(gp + col);
-            const uint2 uv = fitq_load_h4_bits(up + col);
+            const uint2 gv = kir_load_h4_bits(gp + col);
+            const uint2 uv = kir_load_h4_bits(up + col);
             hix2_unpack_h2_word(gv.x, g[0], g[1]);
             hix2_unpack_h2_word(gv.y, g[2], g[3]);
             hix2_unpack_h2_word(uv.x, u[0], u[1]);
             hix2_unpack_h2_word(uv.y, u[2], u[3]);
         }
         if (w13_rot_out > 1u) {
-            fitq_fwht_block_wave32_regs(g, lane, w13_rot_out);
+            hix2_fwht_block_wave32_regs(g, lane, w13_rot_out);
             if (w13_osig != nullptr && loc < chunk && col < k_cols) {
                 const uint32_t gs = w13_osig[col >> 5];
                 #pragma unroll
                 for (uint32_t i = 0u; i < 4u; ++i) {
-                    g[i] = fitq_apply_sign_word(g[i], gs, col + i);
+                    g[i] = hix2_apply_sign_word(g[i], gs, col + i);
                 }
             }
         }
         if (eff_up_rot_out > 1u) {
-            fitq_fwht_block_wave32_regs(u, lane, eff_up_rot_out);
+            hix2_fwht_block_wave32_regs(u, lane, eff_up_rot_out);
             if (eff_up_osig != nullptr && loc < chunk && col < k_cols) {
                 const uint32_t ucol = up_bit_off + col;
                 const uint32_t us = eff_up_osig[ucol >> 5];
                 #pragma unroll
                 for (uint32_t i = 0u; i < 4u; ++i) {
-                    u[i] = fitq_apply_sign_word(u[i], us, ucol + i);
+                    u[i] = hix2_apply_sign_word(u[i], us, ucol + i);
                 }
             }
         }
@@ -585,7 +454,7 @@ __device__ __forceinline__ void fitq_load_swiglu_chunk(
                 const float gv = g[i];
                 const float sig = 1.0f / (1.0f + expf(-gv));
                 float v = (gv * sig) * u[i];
-                if (w2_rot_in > 1u && w2_isig != nullptr) v = fitq_apply_sign_word(v, isw, col + i);
+                if (w2_rot_in > 1u && w2_isig != nullptr) v = hix2_apply_sign_word(v, isw, col + i);
                 lds_buf[loc + i] = v;
             }
         }
@@ -659,7 +528,7 @@ __device__ __forceinline__ void fitq_swiglu_quant_a8_impl(const Hix2FitqSwigluQu
         const uint32_t chunk = (rem < 4096u) ? rem : 4096u;
         fitq_load_swiglu_chunk(gp, up, w13_osig, w13_rot_out, w2_isig, w2_rot_in, k_cols, c0, chunk, lds_buf, tid);
         if (w2_rot_in > 1u) {
-            fitq_lds_fwht_chunk(lds_buf, chunk, w2_rot_in, tid);
+            hix2_lds_fwht_chunk(lds_buf, chunk, w2_rot_in, tid);
         } else {
             __syncthreads();
         }
@@ -669,30 +538,30 @@ __device__ __forceinline__ void fitq_swiglu_quant_a8_impl(const Hix2FitqSwigluQu
         __syncthreads();
     }
 
-    const float amax = fitq_block_reduce_amax<8u>(amax_loc, lds_red_f, tid);
+    const float amax = kir_block_reduce_amax<8u>(amax_loc, lds_red_f, tid);
     const float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
     const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     if (tid == 0u) reinterpret_cast<G_PTR(float)>(args.out_sc_va)[p] = sc;
 
     int32_t sum_loc = 0;
     if (k_cols <= 4096u) {
-        sum_loc = fitq_quantize_lds_chunk(lds_buf, out_w, 0u, k_cols, inv, tid);
+        sum_loc = kir_quantize_lds_chunk(lds_buf, out_w, 0u, k_cols, inv, tid);
     } else {
         for (uint32_t c0 = 0u; c0 < k_cols; c0 += 4096u) {
             const uint32_t rem = k_cols - c0;
             const uint32_t chunk = (rem < 4096u) ? rem : 4096u;
             fitq_load_swiglu_chunk(gp, up, w13_osig, w13_rot_out, w2_isig, w2_rot_in, k_cols, c0, chunk, lds_buf, tid);
             if (w2_rot_in > 1u) {
-                fitq_lds_fwht_chunk(lds_buf, chunk, w2_rot_in, tid);
+                hix2_lds_fwht_chunk(lds_buf, chunk, w2_rot_in, tid);
             } else {
                 __syncthreads();
             }
-            sum_loc += fitq_quantize_lds_chunk(lds_buf, out_w, c0, chunk, inv, tid);
+            sum_loc += kir_quantize_lds_chunk(lds_buf, out_w, c0, chunk, inv, tid);
             __syncthreads();
         }
     }
 
-    const int32_t row_sum = fitq_block_reduce_i32<8u>(sum_loc, lds_red_i, tid);
+    const int32_t row_sum = kir_block_reduce_i32<8u>(sum_loc, lds_red_i, tid);
     if (tid == 0u) reinterpret_cast<G_PTR(int32_t)>(args.out_sum_va)[p] = row_sum;
 }
 
@@ -723,35 +592,8 @@ __device__ __forceinline__ void fitq_unrot_out_impl(const Hix2FitqUnrotOutArgs& 
     const uint32_t stride = (args.out_stride != 0u) ? args.out_stride : args.n_cols;
     const uint64_t row_off = static_cast<uint64_t>(row) * stride;
     const bool valid = (col + 3u < args.n_cols);
-
-    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (valid) {
-        if (args.is_f32 != 0u) {
-            const float4 fv = *reinterpret_cast<G_CPTR(float4)>(reinterpret_cast<G_CPTR(float)>(args.y_va) + row_off + col);
-            v[0] = fv.x; v[1] = fv.y; v[2] = fv.z; v[3] = fv.w;
-        } else {
-            const uint2 hv = fitq_load_h4_bits(reinterpret_cast<G_CPTR(uint16_t)>(args.y_va) + row_off + col);
-            hix2_unpack_h2_word(hv.x, v[0], v[1]);
-            hix2_unpack_h2_word(hv.y, v[2], v[3]);
-        }
-    }
-
-    fitq_fwht_block_wave32_regs(v, lane, rot_out);
-
-    if (valid) {
-        if (osig != nullptr) {
-            const uint32_t sw = osig[col >> 5];
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) v[i] = fitq_apply_sign_word(v[i], sw, col + i);
-        }
-        if (args.is_f32 != 0u) {
-            *reinterpret_cast<G_PTR(float4)>(reinterpret_cast<G_PTR(float)>(args.y_va) + row_off + col) =
-                make_float4(v[0], v[1], v[2], v[3]);
-        } else {
-            reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(args.y_va) + row_off + col)[0] =
-                make_uint2(hix2_pack_h2_bits(v[0], v[1]), hix2_pack_h2_bits(v[2], v[3]));
-        }
-    }
+    kir_unrot_out_128_tile<false, KirSignMode::SignWordPtr>(
+        args.y_va, args.y_va, nullptr, row_off + col, col, 0u, 0u, args.is_f32, lane, rot_out, osig, valid);
 }
 
 __device__ __forceinline__ void fitq_moe_unrot_reduce_impl(const Hix2FitqMoeUnrotReduceArgs& args) {
@@ -787,16 +629,16 @@ __device__ __forceinline__ void fitq_moe_unrot_reduce_impl(const Hix2FitqMoeUnro
             const float4 fv = *reinterpret_cast<G_CPTR(float4)>(reinterpret_cast<G_CPTR(float)>(args.y_pairs_va) + p_off);
             v[0] = fv.x; v[1] = fv.y; v[2] = fv.z; v[3] = fv.w;
         } else {
-            const uint2 hv = fitq_load_h4_bits(reinterpret_cast<G_CPTR(uint16_t)>(args.y_pairs_va) + p_off);
+            const uint2 hv = kir_load_h4_bits(reinterpret_cast<G_CPTR(uint16_t)>(args.y_pairs_va) + p_off);
             hix2_unpack_h2_word(hv.x, v[0], v[1]);
             hix2_unpack_h2_word(hv.y, v[2], v[3]);
         }
         if (desc.rot_out > 1u) {
-            fitq_fwht_block_wave32_regs(v, lane, desc.rot_out);
+            hix2_fwht_block_wave32_regs(v, lane, desc.rot_out);
             if (desc.out_signs_va != 0ull) {
                 const uint32_t sw = reinterpret_cast<G_CPTR(uint32_t)>(desc.out_signs_va)[col >> 5];
                 #pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) v[i] = fitq_apply_sign_word(v[i], sw, col + i);
+                for (uint32_t i = 0u; i < 4u; ++i) v[i] = hix2_apply_sign_word(v[i], sw, col + i);
             }
         }
         #pragma unroll
@@ -809,20 +651,14 @@ __device__ __forceinline__ void fitq_moe_unrot_reduce_impl(const Hix2FitqMoeUnro
             const float4 prev = *reinterpret_cast<G_CPTR(float4)>(reinterpret_cast<G_CPTR(float)>(args.out_va) + out_off);
             acc[0] += prev.x; acc[1] += prev.y; acc[2] += prev.z; acc[3] += prev.w;
         } else {
-            const uint2 prev = fitq_load_h4_bits(reinterpret_cast<G_CPTR(uint16_t)>(args.out_va) + out_off);
+            const uint2 prev = kir_load_h4_bits(reinterpret_cast<G_CPTR(uint16_t)>(args.out_va) + out_off);
             float p0, p1, p2, p3;
             hix2_unpack_h2_word(prev.x, p0, p1);
             hix2_unpack_h2_word(prev.y, p2, p3);
             acc[0] += p0; acc[1] += p1; acc[2] += p2; acc[3] += p3;
         }
     }
-    if (args.out_f32 != 0u) {
-        *reinterpret_cast<G_PTR(float4)>(reinterpret_cast<G_PTR(float)>(args.out_va) + out_off) =
-            make_float4(acc[0], acc[1], acc[2], acc[3]);
-    } else {
-        reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(args.out_va) + out_off)[0] =
-            make_uint2(hix2_pack_h2_bits(acc[0], acc[1]), hix2_pack_h2_bits(acc[2], acc[3]));
-    }
+    kir_store_unrot4(args.out_va, out_off, args.out_f32, acc);
 }
 
 // ---------------------------------------------------------------------------

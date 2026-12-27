@@ -30,6 +30,58 @@ pub fn pickArgmaxBlocks(rows: usize) u32 {
     return 16;
 }
 
+/// Derive balanced PCIe-switch/island group size G from probed upstream switch IDs first,
+/// falling back to bus clustering and NUMA nodes when sysfs switch IDs are unavailable.
+pub fn deriveHierGroupSizeFromTopo(
+    world: u32,
+    pcie_switch_ids: []const u64,
+    pcie_buses: []const u32,
+    numa_nodes: []const i32,
+) u32 {
+    if (world < 4) return 0;
+    if (pcie_switch_ids.len >= world) {
+        var all_sw_nz = true;
+        for (0..world) |r| {
+            if (pcie_switch_ids[r] == 0) {
+                all_sw_nz = false;
+                break;
+            }
+        }
+        if (all_sw_nz) {
+            var g_cand: u32 = world / 2;
+            while (g_cand >= 2) : (g_cand -= 1) {
+                if ((world % g_cand) != 0) continue;
+                const n_isl = world / g_cand;
+                if (n_isl < 2) continue;
+                var ok = true;
+                var isl_sw: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                for (0..n_isl) |isl| {
+                    const base = isl * g_cand;
+                    const s0 = pcie_switch_ids[base];
+                    for (1..g_cand) |k| {
+                        if (pcie_switch_ids[base + k] != s0) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                    for (0..isl) |prev| {
+                        if (isl_sw[prev] == s0) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                    isl_sw[isl] = s0;
+                }
+                if (ok) return g_cand;
+            }
+            return 0;
+        }
+    }
+    return deriveHierGroupSize(world, pcie_buses, numa_nodes);
+}
+
 /// Derive balanced PCIe-switch/island group size G from live GPU topology (`buses`, `numa_nodes`).
 /// Returns 0 when GPUs do not form >= 2 balanced contiguous islands of size >= 2.
 pub fn deriveHierGroupSize(world: u32, pcie_buses: []const u32, numa_nodes: []const i32) u32 {
@@ -380,6 +432,7 @@ pub const TpGroup = struct {
             .state_vas = @splat(0),
         };
         var pcie_buses: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
+        var pcie_switch_ids: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         for (gpu_list, 0..) |gi, r| {
             self.gpu_indices[r] = gi;
             const info = device.gpuInfo(@intCast(r));
@@ -388,9 +441,10 @@ pub const TpGroup = struct {
                 const probed = policy.probeSysfsGpuInfo(allocator, io, info.drm_render_minor);
                 self.pcie_rates_gbs[r] = probed.bw_gbs;
                 self.numa_nodes[r] = probed.numa_node;
+                pcie_switch_ids[r] = probed.pcie_switch_id;
             }
         }
-        self.hier_group_size = deriveHierGroupSize(w, pcie_buses[0..w], self.numa_nodes[0..w]);
+        self.hier_group_size = deriveHierGroupSizeFromTopo(w, pcie_switch_ids[0..w], pcie_buses[0..w], self.numa_nodes[0..w]);
 
         self.has_asymmetric_shards = policy.resolveShardWeights(
             shards_raw,
@@ -1990,16 +2044,21 @@ pub fn runP2pSelfTest(
         return error.InvalidArgs;
     }
 
-    var same_switch = true;
-    const bus0: u32 = (topo.gpus[0].location_id >> 8) & 0xFF;
-    const bus_min_slot_a: u32 = 0xCF;
-    const bus_max_slot_a: u32 = 0xD8;
-    const is_slot_a0 = (bus0 >= bus_min_slot_a and bus0 <= bus_max_slot_a);
-    for (1..w) |r| {
-        const b = (topo.gpus[r].location_id >> 8) & 0xFF;
-        const is_a = (b >= bus_min_slot_a and b <= bus_max_slot_a);
-        if (is_a != is_slot_a0) same_switch = false;
+    var switch_ids: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var root_port_ids: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var have_switch_ids = true;
+    for (0..w) |r| {
+        if (topo.gpus[r].drm_render_minor > 0) {
+            const probed = policy.probeSysfsGpuInfo(allocator, io, topo.gpus[r].drm_render_minor);
+            switch_ids[r] = probed.pcie_switch_id;
+            root_port_ids[r] = probed.pcie_root_port_id;
+        }
+        if (switch_ids[r] == 0 or root_port_ids[r] == 0) have_switch_ids = false;
     }
+    const same_switch = if (have_switch_ids)
+        policy.samePcieSwitch(switch_ids[0..w], root_port_ids[0..w])
+    else
+        false;
     try out.print("[P2P] world={d} same_pex_switch={} buses=", .{ w, same_switch });
     for (0..w) |r| {
         try out.print("0x{x}{s}", .{ (topo.gpus[r].location_id >> 8) & 0xFF, if (r + 1 < w) "," else "\n" });
@@ -2990,6 +3049,32 @@ test "deriveHierGroupSize detects balanced PCIe bus and NUMA islands" {
     const unbal_numa = [_]i32{ 0, 0, 0, 1, 1, 1, 1, 1 };
     try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(8, &zero_buses, &unbal_numa));
     try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(2, plx_buses[0..2], no_numa[0..2]));
+}
+
+test "deriveHierGroupSizeFromTopo prefers probed upstream switch IDs over bus clustering" {
+    const no_numa = [_]i32{ -1, -1, -1, -1, -1, -1, -1, -1 };
+    // gputest-xl: 4 separate root ports/bridges -> G=0 even if buses happened to look clustered.
+    const xl_sw = [_]u64{ 101, 102, 103, 104 };
+    const fake_clustered_buses = [_]u32{ 0x10, 0x11, 0x20, 0x21 };
+    try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSizeFromTopo(4, &xl_sw, &fake_clustered_buses, no_numa[0..4]));
+
+    // Dual-PLX 8-GPU rig: 2 balanced switch islands -> G=4 regardless of bus numbering.
+    const plx8_sw = [_]u64{ 0xA, 0xA, 0xA, 0xA, 0xB, 0xB, 0xB, 0xB };
+    const flat_buses = [_]u32{ 0x10, 0x13, 0x16, 0x19, 0x1c, 0x1f, 0x22, 0x25 };
+    try std.testing.expectEqual(@as(u32, 4), deriveHierGroupSizeFromTopo(8, &plx8_sw, &flat_buses, &no_numa));
+
+    // Single-PLX 4-GPU rig: all share one switch -> G=0 (only 1 island).
+    const plx4_sw = [_]u64{ 0xA, 0xA, 0xA, 0xA };
+    try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSizeFromTopo(4, &plx4_sw, &fake_clustered_buses, no_numa[0..4]));
+
+    // Cross-slot 4-GPU rig: 2+2 distinct switches -> G=2.
+    const cross4_sw = [_]u64{ 0xA, 0xA, 0xB, 0xB };
+    try std.testing.expectEqual(@as(u32, 2), deriveHierGroupSizeFromTopo(4, &cross4_sw, flat_buses[0..4], no_numa[0..4]));
+
+    // Missing switch IDs (sysfs unavailable) fall back to bus clustering.
+    const zero_sw = [_]u64{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    const cs25_buses = [_]u32{ 0xcf, 0xd2, 0xd5, 0xd8, 0xdd, 0xe0, 0xe3, 0xe6 };
+    try std.testing.expectEqual(@as(u32, 4), deriveHierGroupSizeFromTopo(8, &zero_sw, &cs25_buses, &no_numa));
 }
 
 test "selectHierWireMode defaults auto to mode=3 and raw to mode=2, and hierFitsHalfSlot matches HIP layout" {

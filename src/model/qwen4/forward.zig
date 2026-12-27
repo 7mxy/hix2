@@ -7545,6 +7545,8 @@ fn submitLayerMoePreRouter(
     emit_phase: bool,
     graph0: ?*aql_graph.AqlGraph,
     defer_shared_and_drain: bool,
+    is_verify: bool,
+    n_seqs: usize,
 ) !MoePreRouterState {
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
@@ -7553,7 +7555,7 @@ fn submitLayerMoePreRouter(
     const n_exp: u32 = mc.n_routed_experts;
 
     var state = MoePreRouterState{};
-    const want_lookahead = shouldUseMoeLookahead(self, l, m_tot);
+    const want_lookahead = shouldUseMoeLookahead(self, l, m_tot, is_verify, n_seqs);
     var mlp_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var mlp_down_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var mlp_down_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -7835,8 +7837,20 @@ fn shouldRunPreRouterW13Quant(w13: types.V5WeightHandle) bool {
     return !w13.needs_pair_quant and !w13.isV7();
 }
 
-fn shouldUseMoeLookahead(self: anytype, l: usize, m_tot: u32) bool {
-    if (!self.cfg.moe_lookahead or m_tot != 1 or l + 1 >= self.w.layers.len) return false;
+pub fn shouldUseMoeLookaheadForStep(
+    enabled: bool,
+    is_verify: bool,
+    n_seqs: usize,
+    m_tot: u32,
+    l: usize,
+    num_layers: usize,
+) bool {
+    if (!enabled or l + 1 >= num_layers) return false;
+    return (m_tot == 1) or (is_verify and n_seqs == 1 and m_tot >= 1 and m_tot <= abi.HIX2_QWEN4_VERIFY_MAX_M);
+}
+
+fn shouldUseMoeLookahead(self: anytype, l: usize, m_tot: u32, is_verify: bool, n_seqs: usize) bool {
+    if (!shouldUseMoeLookaheadForStep(self.cfg.moe_lookahead, is_verify, n_seqs, m_tot, l, self.w.layers.len)) return false;
     if (self.w.expert_pager) |*ep| {
         const n_exp: usize = @intCast(self.w.mc.n_routed_experts);
         if (ep.layerVramSlots(l + 1) * 4 < n_exp * 3) return false;
@@ -7878,13 +7892,14 @@ fn preparePagedLayerExperts(
     m_tot: u32,
     w: usize,
     is_verify: bool,
+    n_seqs: usize,
     state: *MoePreRouterState,
 ) !PagedExpertsResult {
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
     const top_k: u32 = effectiveMoeTopk(self);
     const pairs: u32 = m_tot * top_k;
-    const want_lookahead = shouldUseMoeLookahead(self, l, m_tot);
+    const want_lookahead = shouldUseMoeLookahead(self, l, m_tot, is_verify, n_seqs);
     const ep0 = &(self.w.expert_pager.?);
     for (0..w) |r| {
         const rk = self.rankAt(r);
@@ -8494,11 +8509,12 @@ pub fn submitLayerMoe(
     steer_ctx: SteerStepCtx,
     io_slot: u8,
     is_verify: bool,
+    n_seqs: usize,
 ) !NextHcReady {
     try checkMetalMoeGuards(self, w);
-    var state = try submitLayerMoePreRouter(self, l, m_tot, w, emit_phase, graph0, false);
+    var state = try submitLayerMoePreRouter(self, l, m_tot, w, emit_phase, graph0, false, is_verify, n_seqs);
     const paged_res: PagedExpertsResult = if (self.w.expert_pager != null)
-        try preparePagedLayerExperts(self, l, m_tot, w, is_verify, &state)
+        try preparePagedLayerExperts(self, l, m_tot, w, is_verify, n_seqs, &state)
     else
         .all_resident;
     return finishLayerMoePostRouter(self, l, m_tot, w, sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, graph0, steer_ctx, io_slot, &state, paged_res);
@@ -10797,11 +10813,11 @@ fn forwardBatchImpl(
                 0;
             if (use_split_graph) {
                 if (!skip_pre) {
-                    _ = try submitLayerMoePreRouter(self, l, m_tot, w, false, active_graphs[0], true);
+                    _ = try submitLayerMoePreRouter(self, l, m_tot, w, false, active_graphs[0], true, verify_opt != null, items.len);
                     try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .drain_sig, false);
                 }
                 var post_state = MoePreRouterState{};
-                const paged_res = try preparePagedLayerExperts(self, l, m_tot, w, verify_opt != null, &post_state);
+                const paged_res = try preparePagedLayerExperts(self, l, m_tot, w, verify_opt != null, items.len, &post_state);
                 const seg_post = splitPreSegIndex(l, layer_start) + 1;
                 if (paged_res == .all_resident and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], seg_post)) {
                     try replaySplitSegment(self, w, &split_plans, seg_post, patch_data, .none, &submitted_work);
@@ -10820,7 +10836,7 @@ fn forwardBatchImpl(
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, null, steer_ctx, io_slot);
                 }
             } else if (use_dual_stage) {
-                var pre_state = try submitLayerMoePreRouter(self, l, m_tot, w, emit_phase, null, true);
+                var pre_state = try submitLayerMoePreRouter(self, l, m_tot, w, emit_phase, null, true, verify_opt != null, items.len);
                 for (0..w) |r| {
                     const rk = self.rankAt(r);
                     try rk.w.expert_pager.?.waitPrefillColdStage(l, rk.q);
@@ -10832,7 +10848,7 @@ fn forwardBatchImpl(
                 }
                 try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, emit_phase, null, steer_ctx, io_slot);
             } else {
-                next_hc_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot, verify_opt != null);
+                next_hc_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot, verify_opt != null, items.len);
                 try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot);
             }
         }
@@ -11933,4 +11949,16 @@ test "canUseGroupedHi2V7Moe gates shapes, descriptors, tables, and fallback clea
     m13[0].flags = 0;
 
     try std.testing.expect(canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+}
+
+test "Qwen4 shouldUseMoeLookaheadForStep allows single-seq decode and MTP verify only" {
+    try std.testing.expect(shouldUseMoeLookaheadForStep(true, false, 1, 1, 0, 40));
+    try std.testing.expect(shouldUseMoeLookaheadForStep(true, true, 1, 2, 0, 40));
+    try std.testing.expect(shouldUseMoeLookaheadForStep(true, true, 1, abi.HIX2_QWEN4_VERIFY_MAX_M, 0, 40));
+    try std.testing.expect(!shouldUseMoeLookaheadForStep(true, true, 1, abi.HIX2_QWEN4_VERIFY_MAX_M + 1, 0, 40));
+    try std.testing.expect(!shouldUseMoeLookaheadForStep(true, true, 2, 4, 0, 40));
+    try std.testing.expect(!shouldUseMoeLookaheadForStep(true, false, 4, 4, 0, 40));
+    try std.testing.expect(!shouldUseMoeLookaheadForStep(true, false, 1, 64, 0, 40));
+    try std.testing.expect(!shouldUseMoeLookaheadForStep(true, false, 1, 1, 39, 40));
+    try std.testing.expect(!shouldUseMoeLookaheadForStep(false, true, 1, 2, 0, 40));
 }

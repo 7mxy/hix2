@@ -2674,7 +2674,11 @@ pub const Runner = struct {
         }
     }
 
-    fn preparePagedLayer(self: *Runner, moe_idx: u32, m_tokens: u32, is_decode: bool) !bool {
+    pub fn shouldPrefetchNextLayer(is_decode: bool, is_single_seq: bool, m_tokens: u32) bool {
+        return is_decode and is_single_seq and m_tokens >= 1 and m_tokens <= 1 + types.MAX_MTP_K;
+    }
+
+    fn preparePagedLayer(self: *Runner, moe_idx: u32, m_tokens: u32, is_decode: bool, is_single_seq: bool) !bool {
         if (self.ranks[0].w.expert_pager == null) return true;
         if (self.router_sig_armed) {
             try self.device.waitSignal(self.ranks[0].q, &self.router_sigs[0], 65_000_000_000);
@@ -2714,10 +2718,10 @@ pub const Runner = struct {
                 var ep = &(rk.w.expert_pager.?);
                 try ep.finishPrepareLayerExperts(handles[ri], rk.q);
             }
-            // Match qwen4: only prefetch next layer on single-sequence decode (`m_tokens == 1`)
-            // so multi-sequence batches (`c=4`) do not evict warm slots with stale guesses,
-            // and do it after all ranks have queued their current-layer waits.
-            if (is_decode and m_tokens == 1) {
+            // Match qwen4: prefetch next layer only on single-sequence decode or MTP verify
+            // (`m_tokens == 1..1+MAX_MTP_K`), so multi-sequence batches (`c=4`) do not evict
+            // warm slots with stale guesses, and after all ranks have queued their current waits.
+            if (shouldPrefetchNextLayer(is_decode, is_single_seq, m_tokens)) {
                 for (self.ranks) |*rk| {
                     var ep = &(rk.w.expert_pager.?);
                     if (moe_idx + 1 < rk.w.n_moe and moe_idx + 1 < self.last_layer_eids_len.len) {
@@ -4510,7 +4514,7 @@ pub const Runner = struct {
                             try self.finishAndReplayGraph(ent, capture_sink.?, opt_steer);
                             active_graph_ent = null;
                         }
-                        const paged_ok = try self.preparePagedLayer(blk0.moe_idx, m_tokens, is_decode);
+                        const paged_ok = try self.preparePagedLayer(blk0.moe_idx, m_tokens, is_decode, seqs.len == 1);
                         if (!paged_ok and self.enforce_zero_eager_decode) return error.EagerDecodeForbidden;
                         if (paged_ok) {
                             var seg_gkey = base_gkey.?;
@@ -4524,7 +4528,7 @@ pub const Runner = struct {
                             seg_replayed = false;
                         }
                     } else if (self.ranks[0].w.expert_pager != null) {
-                        const paged_ok = try self.preparePagedLayer(blk0.moe_idx, m_tokens, is_decode);
+                        const paged_ok = try self.preparePagedLayer(blk0.moe_idx, m_tokens, is_decode, seqs.len == 1);
                         try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], paged_ok);
                     } else {
                         try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], true);
@@ -6269,4 +6273,15 @@ test "mistral5 FITQ2 dense split_k and splitk_reduce_unrot dispatch planning" {
     // Short K (< 512) or tight partial budget falls back to split_k=1.
     try std.testing.expectEqual(@as(u32, 1), chooseFitq2DenseSplitK(16, 128, 16, 2048, 256, 72, max_elems));
     try std.testing.expectEqual(@as(u32, 1), chooseFitq2DenseSplitK(16, 128, 16, 2048, 4096, 72, 16 * 2048));
+}
+
+test "Mistral5 shouldPrefetchNextLayer enables single-seq decode and MTP verify only" {
+    for (1..1 + types.MAX_MTP_K + 1) |m| {
+        const mt: u32 = @intCast(m);
+        try std.testing.expect(Runner.shouldPrefetchNextLayer(true, true, mt));
+        try std.testing.expect(!Runner.shouldPrefetchNextLayer(true, false, mt));
+        try std.testing.expect(!Runner.shouldPrefetchNextLayer(false, true, mt));
+    }
+    try std.testing.expect(!Runner.shouldPrefetchNextLayer(true, true, 0));
+    try std.testing.expect(!Runner.shouldPrefetchNextLayer(true, true, 2 + types.MAX_MTP_K));
 }

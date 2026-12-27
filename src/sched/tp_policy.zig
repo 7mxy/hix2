@@ -182,7 +182,79 @@ pub const PcieLinkInfo = struct {
     link_width: u32 = 0,
     bw_gbs: f64 = 0.0,
     numa_node: i32 = -1,
+    pcie_switch_id: u64 = 0,
+    pcie_root_port_id: u64 = 0,
 };
+
+pub const PcieTopoIds = struct {
+    switch_id: u64 = 0,
+    root_port_id: u64 = 0,
+};
+
+fn isAsciiHex(ch: u8) bool {
+    return (ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f') or (ch >= 'A' and ch <= 'F');
+}
+
+/// Returns true for canonical Linux sysfs PCI BDF segments (`DDDD:BB:DD.F`).
+pub fn isPciBdf(seg: []const u8) bool {
+    if (seg.len != 12) return false;
+    if (seg[4] != ':' or seg[7] != ':' or seg[10] != '.') return false;
+    inline for (.{ 0, 1, 2, 3, 5, 6, 8, 9, 11 }) |i| {
+        if (!isAsciiHex(seg[i])) return false;
+    }
+    return true;
+}
+
+/// Deterministic non-zero identifier for a PCI BDF path component (0 reserved for unknown/absent).
+pub fn hashPcieTopoId(bdf: []const u8) u64 {
+    const h = std.hash.Fnv1a_64.hash(bdf);
+    return if (h == 0) 1 else h;
+}
+
+/// Extracts deterministic root-port and upstream PCIe-switch IDs from a resolved sysfs device path.
+/// Example paths:
+/// - Distinct root ports w/ card-internal bridges (`gputest-xl`):
+///   `/sys/devices/pci0000:17/0000:17:02.0/0000:18:00.0/0000:19:00.0/0000:1a:00.0`
+///   -> root_port=`0000:17:02.0`, switch=`0000:18:00.0` (unique per GPU).
+/// - Shared PLX/PEX switch (`par1-cs25` Slot A):
+///   `/sys/devices/pci0000:c0/0000:c0:01.1/0000:cb:00.0/0000:cc:00.0/0000:ce:00.0`
+///   -> root_port=`0000:c0:01.1`, switch=`0000:cb:00.0` (shared across Slot A GPUs).
+/// - Direct root-port attach (no intermediate bridge):
+///   `/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0`
+///   -> root_port=`0000:00:01.1`, switch=0.
+pub fn extractPcieTopologyIds(resolved_sysfs_path: []const u8) PcieTopoIds {
+    var ids = PcieTopoIds{};
+    var first_bdf: []const u8 = "";
+    var second_bdf: []const u8 = "";
+    var bdf_count: usize = 0;
+    var it = std.mem.splitScalar(u8, resolved_sysfs_path, '/');
+    while (it.next()) |seg| {
+        if (!isPciBdf(seg)) continue;
+        if (bdf_count == 0) {
+            first_bdf = seg;
+        } else if (bdf_count == 1) {
+            second_bdf = seg;
+        }
+        bdf_count += 1;
+    }
+    if (bdf_count >= 1) ids.root_port_id = hashPcieTopoId(first_bdf);
+    // Require >= 3 BDF components (root_port, bridge..., endpoint) so the endpoint itself
+    // is never misclassified as a switch bridge.
+    if (bdf_count >= 3) ids.switch_id = hashPcieTopoId(second_bdf);
+    return ids;
+}
+
+/// Returns true when all GPUs share the same non-zero upstream PCIe switch and root port.
+pub fn samePcieSwitch(switch_ids: []const u64, root_port_ids: []const u64) bool {
+    if (switch_ids.len < 2 or root_port_ids.len < switch_ids.len) return false;
+    const sw0 = switch_ids[0];
+    const rp0 = root_port_ids[0];
+    if (sw0 == 0 or rp0 == 0) return false;
+    for (1..switch_ids.len) |i| {
+        if (switch_ids[i] != sw0 or root_port_ids[i] != rp0) return false;
+    }
+    return true;
+}
 
 pub const ShardTable = struct {
     shard_off: [MAX_TP_WORLD + 1]u32 = @splat(0),
@@ -277,6 +349,10 @@ pub fn probeLinkBottleneckAtRoot(
 
     const resolved = std.Io.Dir.cwd().realPathFileAlloc(io, dev_path, allocator) catch return info;
     defer allocator.free(resolved);
+
+    const topo_ids = extractPcieTopologyIds(resolved);
+    info.pcie_switch_id = topo_ids.switch_id;
+    info.pcie_root_port_id = topo_ids.root_port_id;
 
     var cur: []const u8 = resolved;
     var best_bw: f64 = std.math.inf(f64);
@@ -681,6 +757,54 @@ test "PCIe speed, width, NUMA, and sysfs bottleneck traversal" {
     try std.testing.expectEqual(@as(u32, 4), probed.link_width);
     try std.testing.expectApproxEqAbs(@as(f64, 8.0), probed.link_speed_gts, 1e-9);
     try std.testing.expectApproxEqAbs(linkBandwidthGbs(8.0, 4), probed.bw_gbs, 1e-6);
+    // Synthetic path has 2 BDF segments (0000:01:00.0 -> 0000:03:00.0): root port set, switch 0.
+    try std.testing.expectEqual(hashPcieTopoId("0000:01:00.0"), probed.pcie_root_port_id);
+    try std.testing.expectEqual(@as(u64, 0), probed.pcie_switch_id);
+}
+
+test "extractPcieTopologyIds and samePcieSwitch classify root ports and PLX switches dynamically" {
+    try std.testing.expect(isPciBdf("0000:17:02.0"));
+    try std.testing.expect(isPciBdf("0000:cb:00.0"));
+    try std.testing.expect(!isPciBdf("pci0000:17"));
+    try std.testing.expect(!isPciBdf("0000:17:02"));
+    try std.testing.expect(!isPciBdf("0000:zz:00.0"));
+
+    // gputest-xl: 4 distinct root ports with per-card internal bridges.
+    const xl_paths = [_][]const u8{
+        "/sys/devices/pci0000:17/0000:17:02.0/0000:18:00.0/0000:19:00.0/0000:1a:00.0",
+        "/sys/devices/pci0000:50/0000:50:02.0/0000:51:00.0/0000:52:00.0/0000:53:00.0",
+        "/sys/devices/pci0000:89/0000:89:02.0/0000:8a:00.0/0000:8b:00.0/0000:8c:00.0",
+        "/sys/devices/pci0000:c2/0000:c2:02.0/0000:c3:00.0/0000:c4:00.0/0000:c5:00.0",
+    };
+    var xl_sw: [4]u64 = undefined;
+    var xl_rp: [4]u64 = undefined;
+    for (xl_paths, 0..) |p, i| {
+        const ids = extractPcieTopologyIds(p);
+        try std.testing.expect(ids.root_port_id != 0 and ids.switch_id != 0);
+        xl_sw[i] = ids.switch_id;
+        xl_rp[i] = ids.root_port_id;
+    }
+    try std.testing.expect(!samePcieSwitch(&xl_sw, &xl_rp));
+    try std.testing.expect(xl_sw[0] != xl_sw[1] and xl_sw[1] != xl_sw[2] and xl_sw[2] != xl_sw[3]);
+
+    // Dual-PLX 8-GPU rig: 4 GPUs share upstream bridge 0000:cb:00.0, 4 share 0000:07:00.0.
+    const plx_a0 = extractPcieTopologyIds("/sys/devices/pci0000:c0/0000:c0:01.1/0000:cb:00.0/0000:cc:00.0/0000:ce:00.0");
+    const plx_a1 = extractPcieTopologyIds("/sys/devices/pci0000:c0/0000:c0:01.1/0000:cb:00.0/0000:cc:01.0/0000:d3:00.0");
+    const plx_b0 = extractPcieTopologyIds("/sys/devices/pci0000:00/0000:00:01.1/0000:07:00.0/0000:08:00.0/0000:0a:00.0");
+    const plx_b1 = extractPcieTopologyIds("/sys/devices/pci0000:00/0000:00:01.1/0000:07:00.0/0000:08:01.0/0000:0f:00.0");
+    try std.testing.expect(samePcieSwitch(&.{ plx_a0.switch_id, plx_a1.switch_id }, &.{ plx_a0.root_port_id, plx_a1.root_port_id }));
+    try std.testing.expect(samePcieSwitch(&.{ plx_b0.switch_id, plx_b1.switch_id }, &.{ plx_b0.root_port_id, plx_b1.root_port_id }));
+    try std.testing.expect(!samePcieSwitch(&.{ plx_a0.switch_id, plx_b0.switch_id }, &.{ plx_a0.root_port_id, plx_b0.root_port_id }));
+
+    // Direct root-port attach (no switch bridge) and missing sysfs path never falsely report same_switch.
+    const dir0 = extractPcieTopologyIds("/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0");
+    const dir1 = extractPcieTopologyIds("/sys/devices/pci0000:00/0000:00:01.1/0000:02:00.0");
+    try std.testing.expectEqual(@as(u64, 0), dir0.switch_id);
+    try std.testing.expect(!samePcieSwitch(&.{ dir0.switch_id, dir1.switch_id }, &.{ dir0.root_port_id, dir1.root_port_id }));
+    const empty = extractPcieTopologyIds("/sys/class/drm/renderD128/device");
+    try std.testing.expectEqual(@as(u64, 0), empty.root_port_id);
+    try std.testing.expectEqual(@as(u64, 0), empty.switch_id);
+    try std.testing.expect(!samePcieSwitch(&.{ empty.switch_id, empty.switch_id }, &.{ empty.root_port_id, empty.root_port_id }));
 }
 
 test "asymmetric shard weights and aligned shard partition cover full payload" {

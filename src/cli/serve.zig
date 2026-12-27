@@ -277,6 +277,14 @@ fn makeServerConfig(c: anytype, image_token_id: u32) io_uring_http.ServerConfig 
     };
 }
 
+pub fn requiresTokenizerForServe(is_real_weights: bool, pack_file_path: ?[]const u8) bool {
+    if (is_real_weights) return true;
+    if (pack_file_path) |p| {
+        if (std.mem.endsWith(u8, p, ".fitq")) return true;
+    }
+    return false;
+}
+
 fn serveHttpWithModel(
     c: anytype,
     eng: anytype,
@@ -307,8 +315,11 @@ fn serveHttpWithModel(
     } else null;
     defer if (owned_tok) |*t| t.deinit();
     const tok_ptr: ?*const tokenizer.BpeTokenizer = tok_override orelse (if (owned_tok) |*t| t else null);
-    if (tok_ptr == null and c.pack_file_path != null and std.mem.endsWith(u8, c.pack_file_path.?, ".fitq")) {
-        std.log.err("FITQ serving requires tokenizer.json alongside the .fitq checkpoint or via --tokenizer", .{});
+    if (tok_ptr == null and requiresTokenizerForServe(eng.backend().modelInfo().is_real_weights, c.pack_file_path)) {
+        std.log.err(
+            "Missing tokenizer for checkpoint '{s}' (expected tokenizer.json, tekken.json, tokenizer-compat/tokenizer.json, embedded meta.tokenizer_json, or --tokenizer <path>); refusing raw-byte fallback.",
+            .{c.pack_file_path orelse "<unknown>"},
+        );
         return error.MissingTokenizer;
     }
 
@@ -6377,6 +6388,17 @@ test "mistral5CanOffloadMoe enables hi2_v6 and fitq2 only when MoE shards are of
     try std.testing.expect(!mistral5CanOffloadMoe(&zero_non_moe, zero_non_moe.weights_bytes_per_rank));
 
     try std.testing.expect(!mistral5CanOffloadMoe(&base, base.non_moe_weights_bytes_per_rank));
+}
+
+test "requiresTokenizerForServe rejects missing tokenizer for real weights and .fitq files" {
+    try std.testing.expect(requiresTokenizerForServe(true, "/models/Qwen4-35B-A3B-FITQ2-3.75bpw"));
+    try std.testing.expect(requiresTokenizerForServe(true, "/models/model.hix2pack"));
+    try std.testing.expect(requiresTokenizerForServe(true, "/models/model.gguf"));
+    try std.testing.expect(requiresTokenizerForServe(true, "/models/hf-safetensors-dir"));
+    try std.testing.expect(requiresTokenizerForServe(true, null));
+    try std.testing.expect(requiresTokenizerForServe(false, "/models/model.fitq"));
+    try std.testing.expect(!requiresTokenizerForServe(false, null));
+    try std.testing.expect(!requiresTokenizerForServe(false, "/tmp/synthetic.hix2pack"));
 }
 
 test {

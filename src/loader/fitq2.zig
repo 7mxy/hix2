@@ -344,13 +344,23 @@ test "FITQ 2.0 packedrow Engram record and row selection" {
     try checkPartEntry(&rec, "streams", streams, null);
     streams.shape[1] = 47;
     try t.expectError(error.BadPartSize, checkPartEntry(&rec, "streams", streams, null));
-    const data: [384]u8 = @splat(0);
+    var data: [384]u8 = @splat(0);
+    for (data[0..192], 0..) |*b, i| b.* = @intCast((i * 13 + 7) & 0xff);
+    for (data[192..384], 0..) |*b, i| b.* = @intCast((i * 37 + 91) & 0xff);
     rec.parts = .{ .streams = &data, .scale = &.{ 0x00, 0x3c, 0x00, 0x40 } };
-    var out: [256]f32 = undefined;
-    try rec.decodeTableRow(1, &out);
-    for (out) |value| try t.expectEqual(weight(spec, 0, rec.unit32(), 2), value);
-    try t.expectError(error.BadShape, rec.decodeTableRow(2, &out));
-    try t.expectError(error.BadRowScale, decodePackedRow(.fq6, rec.unit32(), data[0..192], 0, &out));
+    var out0: [256]f32 = undefined;
+    var ref0: [256]f32 = undefined;
+    try rec.decodeTableRow(0, &out0);
+    try decodePackedRow(.fq6, rec.unit32(), data[0..192], 0x3c00, &ref0);
+    try t.expectEqualSlices(f32, &ref0, &out0);
+    var out1: [256]f32 = undefined;
+    var ref1: [256]f32 = undefined;
+    try rec.decodeTableRow(1, &out1);
+    try decodePackedRow(.fq6, rec.unit32(), data[192..384], 0x4000, &ref1);
+    try t.expectEqualSlices(f32, &ref1, &out1);
+    try t.expect(!std.mem.eql(f32, &out0, &out1));
+    try t.expectError(error.BadShape, rec.decodeTableRow(2, &out1));
+    try t.expectError(error.BadRowScale, decodePackedRow(.fq6, rec.unit32(), data[0..192], 0, &out1));
 }
 
 test "FITQ 2.0 packedrow tail wraps around the unpadded coarse ring" {

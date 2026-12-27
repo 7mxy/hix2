@@ -1,6 +1,8 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const kb = @import("../../hal/kernel_bundle.zig");
+pub const qsa_idx_abi = @import("qwen4_qsa_idx_abi.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
@@ -796,6 +798,30 @@ pub fn loadQwen4KernelsForDev(
     return loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, dev_idx, false, false);
 }
 
+const QsaIdxKernels = struct {
+    qsa_idx_prep: hal.KernelDesc,
+    qsa_idx_ring_commit: hal.KernelDesc,
+    qsa_idx_topk: hal.KernelDesc,
+};
+
+fn loadQsaIdxBundle(device: hal.DeviceHAL, q4m_mod: hal.ModuleHandle) !QsaIdxKernels {
+    const meta = qsa_idx_abi.Qwen4OpsBundle;
+    comptime {
+        if (@sizeOf(qsa_idx_abi.Hix2Qwen4QsaIdxPrepArgs) != @sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs)) {
+            @compileError("qsa_idx_abi.Hix2Qwen4QsaIdxPrepArgs size diverged from abi");
+        }
+        if (@sizeOf(qsa_idx_abi.Hix2Qwen4QsaIdxTopkArgs) != @sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs)) {
+            @compileError("qsa_idx_abi.Hix2Qwen4QsaIdxTopkArgs size diverged from abi");
+        }
+        if (meta.kernels.len != 3) @compileError("expected 3 kernels in Qwen4OpsBundle");
+    }
+    return try kb.loadRequired(QsaIdxKernels, device, q4m_mod, .{
+        .qsa_idx_prep = meta.kernels[0].symbol ++ "",
+        .qsa_idx_ring_commit = meta.kernels[1].symbol ++ "",
+        .qsa_idx_topk = meta.kernels[2].symbol ++ "",
+    });
+}
+
 fn loadQwen4KernelsMetal(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -820,6 +846,10 @@ fn loadQwen4KernelsMetal(
     k.gdn_step = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_step_f32");
     k.gdn_norm_gate = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_f16");
     k.qsa_prep = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_prep_f16");
+    const qsa_idx_k = try loadQsaIdxBundle(device, q4m_mod);
+    k.qsa_idx_prep = qsa_idx_k.qsa_idx_prep;
+    k.qsa_idx_ring_commit = qsa_idx_k.qsa_idx_ring_commit;
+    k.qsa_idx_topk = qsa_idx_k.qsa_idx_topk;
     k.qsa_attn = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_f16");
     k.router_topk8 = try device.getKernel(q4m_mod, "hix2_qwen4_router_topk8_f32");
     k.moe_combine = try device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_f16");
@@ -3292,6 +3322,9 @@ test "Qwen4 Metal 4 kernel loader initializes qwen4_ops, common_ops, dense_gemm,
     try std.testing.expect(k.ple_gate.symbol_ptr != 0);
     try std.testing.expect(k.gdn_step.symbol_ptr != 0);
     try std.testing.expect(k.qsa_prep.symbol_ptr != 0);
+    try std.testing.expect(k.qsa_idx_prep.symbol_ptr != 0);
+    try std.testing.expect(k.qsa_idx_ring_commit.symbol_ptr != 0);
+    try std.testing.expect(k.qsa_idx_topk.symbol_ptr != 0);
     try std.testing.expect(k.qsa_attn.symbol_ptr != 0);
     try std.testing.expect(k.router_topk8.symbol_ptr != 0);
     try std.testing.expect(k.moe_combine.symbol_ptr != 0);
@@ -3805,5 +3838,176 @@ test "Metal 4 GPU parity: Qwen4 FITQ 2.0 dense, split_k, shared dual, and routed
         var d_sc_got: [4 * 16]f32 = undefined;
         try dev.copyD2H(std.mem.sliceAsBytes(&d_sc_got), arena.buf, d_sc.offset);
         for (d_sc_got) |s| try std.testing.expect(s > 0.0 and std.math.isFinite(s));
+    }
+}
+
+test "Metal 4 GPU parity: Qwen4 QSA idx_prep, idx_ring_commit, and idx_topk" {
+    const builtin = @import("builtin");
+    const build_options = @import("build_options");
+    if (comptime !(builtin.os.tag == .macos and build_options.build_metal)) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    const metallib_dir = "zig-out/metallib";
+    std.Io.Dir.cwd().access(io, metallib_dir ++ "/qwen4_ops.metallib", .{}) catch return error.SkipZigTest;
+
+    const a = std.testing.allocator;
+    const metal_hal = @import("../../hal/metal_hal.zig");
+    const mctx = try metal_hal.MetalHal.create(a);
+    const dev = mctx.halHandle();
+    defer dev.deinit();
+    _ = try dev.initDevices(&.{0});
+    const q = try dev.createQueue(0, .high);
+    defer dev.destroyQueue(q);
+    var sig = try dev.allocSignal(0);
+    defer dev.freeSignal(0, sig);
+
+    const k = try loadQwen4KernelsForDev(a, io, dev, metallib_dir, 0);
+    var arena = try arena_mod.VramArena.init(dev, 0, 16 * 1024 * 1024, .device_cached);
+    defer arena.deinit(dev);
+
+    const i_h: u32 = 4;
+    const i_d: u32 = 128;
+    const R: u32 = 4;
+    const rot_dim: u32 = 64;
+    const row_stride: usize = (i_h + 1) * i_d;
+    const eps: f32 = 1.0e-6;
+    const rope_theta: f32 = 10_000_000.0;
+
+    // 1) Ring commit of 2 tokens (pos 0,1) + idx_prep of 2 tokens (pos 2,3) completing compressed block 0.
+    var qk_p1: [2 * row_stride]u16 = undefined;
+    var qk_p2: [2 * row_stride]u16 = undefined;
+    var q_ln: [i_d]u16 = undefined;
+    var k_ln: [i_d]u16 = undefined;
+    for (&qk_p1, 0..) |*v, idx| v.* = q4MetalTestF32ToH(q4MetalTestDetF32(0x101, idx, 1.0));
+    for (&qk_p2, 0..) |*v, idx| v.* = q4MetalTestF32ToH(q4MetalTestDetF32(0x202, idx, 1.0));
+    for (&q_ln, 0..) |*v, idx| v.* = q4MetalTestF32ToH(q4MetalTestDetF32(0x303, idx, 0.25));
+    for (&k_ln, 0..) |*v, idx| v.* = q4MetalTestF32ToH(q4MetalTestDetF32(0x404, idx, 0.25));
+
+    const qk1_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(&qk_p1), 256);
+    const qk2_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(&qk_p2), 256);
+    const qln_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(&q_ln), 256);
+    const kln_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(&k_ln), 256);
+    const ring_sl = try arena.alloc(R * i_d * 2, 256);
+    const qout_sl = try arena.alloc(2 * i_h * i_d * 2, 256);
+    const kcomp_sl = try arena.alloc(64 * i_d * 2, 256);
+
+    try q4MetalTestLaunch(dev, q, &sig, k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Qwen4QsaIdxPrepArgs{
+        .qk_idx_va = qk1_sl.va,
+        .q_ln_w_va = qln_sl.va,
+        .k_ln_w_va = kln_sl.va,
+        .q_out_va = qout_sl.va,
+        .k_raw_ring_va = ring_sl.va,
+        .k_comp_va = kcomp_sl.va,
+        .m_tokens = 2,
+        .pos_start = 0,
+        .idx_n_heads = i_h,
+        .idx_head_dim = i_d,
+        .compress_ratio = R,
+        .rotary_dim = rot_dim,
+        .rope_theta = rope_theta,
+        .eps = eps,
+        .mrope_pos_va = 0,
+        .mrope_len = 0,
+        .rope_delta = 0,
+    });
+    var ring_got: [R * i_d]u16 = undefined;
+    try dev.copyD2H(std.mem.sliceAsBytes(&ring_got), arena.buf, ring_sl.offset);
+    for (0..2) |u| {
+        for (0..i_d) |d| {
+            try std.testing.expectEqual(qk_p1[u * row_stride + i_h * i_d + d], ring_got[u * i_d + d]);
+        }
+    }
+
+    try q4MetalTestLaunch(dev, q, &sig, k.qsa_idx_prep, .{ 2, i_h + 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Qwen4QsaIdxPrepArgs{
+        .qk_idx_va = qk2_sl.va,
+        .q_ln_w_va = qln_sl.va,
+        .k_ln_w_va = kln_sl.va,
+        .q_out_va = qout_sl.va,
+        .k_raw_ring_va = ring_sl.va,
+        .k_comp_va = kcomp_sl.va,
+        .m_tokens = 2,
+        .pos_start = 2,
+        .idx_n_heads = i_h,
+        .idx_head_dim = i_d,
+        .compress_ratio = R,
+        .rotary_dim = rot_dim,
+        .rope_theta = rope_theta,
+        .eps = eps,
+        .mrope_pos_va = 0,
+        .mrope_len = 0,
+        .rope_delta = 0,
+    });
+    var kcomp_got: [i_d]u16 = undefined;
+    try dev.copyD2H(std.mem.sliceAsBytes(&kcomp_got), arena.buf, kcomp_sl.offset);
+    var kmean: [i_d]f32 = undefined;
+    var ksq: f32 = 0.0;
+    for (0..i_d) |d| {
+        var s: f32 = 0.0;
+        for (0..2) |u| s += @as(f32, @floatCast(@as(f16, @bitCast(qk_p1[u * row_stride + i_h * i_d + d]))));
+        for (0..2) |u| s += @as(f32, @floatCast(@as(f16, @bitCast(qk_p2[u * row_stride + i_h * i_d + d]))));
+        const kr: f32 = @floatCast(@as(f16, @floatCast(s / @as(f32, R))));
+        kmean[d] = kr;
+        ksq += kr * kr;
+    }
+    const k_inv_rms: f32 = 1.0 / @sqrt(ksq / @as(f32, i_d) + eps);
+    var max_err: f32 = 0.0;
+    // Block 0 starts at pos=0, so RoPE(0) is identity.
+    for (0..i_d) |d| {
+        const w_d: f32 = @floatCast(@as(f16, @bitCast(k_ln[d])));
+        const exp_v: f32 = (kmean[d] * k_inv_rms) * (1.0 + w_d);
+        const got_v: f32 = @floatCast(@as(f16, @bitCast(kcomp_got[d])));
+        max_err = @max(max_err, @abs(got_v - exp_v));
+    }
+    try std.testing.expect(max_err < 2.0e-3);
+
+    // 2) qsa_idx_topk with n_vis=24 > max_sel=6 (radix selection parity).
+    const n_vis: u32 = 24;
+    const max_sel: u32 = 6;
+    const seq_len_tot: u32 = n_vis * R;
+    const idx_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, i_d)));
+    var q_tk: [i_h * i_d]u16 = undefined;
+    var k_tk: [n_vis * i_d]u16 = undefined;
+    for (&q_tk, 0..) |*v, idx| v.* = q4MetalTestF32ToH(q4MetalTestDetF32(0x505, idx, 0.5));
+    for (&k_tk, 0..) |*v, idx| v.* = q4MetalTestF32ToH(q4MetalTestDetF32(0x606, idx, 0.5));
+    // Plant 6 unmistakably dominant blocks.
+    const planted = [_]usize{ 2, 7, 11, 14, 19, 23 };
+    for (planted, 0..) |b, pi| {
+        for (0..i_d) |d| {
+            const q0: f32 = @floatCast(@as(f16, @bitCast(q_tk[d])));
+            k_tk[b * i_d + d] = q4MetalTestF32ToH(q0 * (4.0 + @as(f32, @floatFromInt(pi))));
+        }
+    }
+    const qtk_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(&q_tk), 256);
+    const ktk_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(&k_tk), 256);
+    const sc_sl = try arena.alloc((n_vis + 1) * 4, 256);
+    const sb_sl = try arena.alloc(max_sel * 4, 256);
+    const cnt_sl = try arena.alloc(4, 256);
+
+    try q4MetalTestLaunch(dev, q, &sig, k.qsa_idx_topk, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Qwen4QsaIdxTopkArgs{
+        .q_idx_va = qtk_sl.va,
+        .k_comp_va = ktk_sl.va,
+        .scores_scratch_va = sc_sl.va,
+        .sel_blocks_va = sb_sl.va,
+        .sel_counts_va = cnt_sl.va,
+        .m_tokens = 1,
+        .pos_start = seq_len_tot - 1,
+        .seq_len_total = seq_len_tot,
+        .idx_n_heads = i_h,
+        .idx_head_dim = i_d,
+        .compress_ratio = R,
+        .max_sel_blocks = max_sel,
+        .idx_scale = idx_scale,
+    });
+    var cnt_got: [1]u32 = undefined;
+    var sb_got: [max_sel]u32 = undefined;
+    try dev.copyD2H(std.mem.sliceAsBytes(&cnt_got), arena.buf, cnt_sl.offset);
+    try dev.copyD2H(std.mem.sliceAsBytes(&sb_got), arena.buf, sb_sl.offset);
+    try std.testing.expectEqual(max_sel, cnt_got[0]);
+    for (planted) |p_blk| {
+        var found = false;
+        for (sb_got) |g| {
+            if (g == p_blk) found = true;
+        }
+        try std.testing.expect(found);
     }
 }

@@ -152,4 +152,37 @@ static inline void kir_metal_block_argmax(
     best_idx = gi;
 }
 
+template <int BlockThreads>
+static inline uint32_t kir_metal_block_exc_scan_u32(
+    uint32_t val,
+    uint32_t tid,
+    threadgroup uint32_t* s_wave_scratch,
+    thread uint32_t* out_total) {
+    static_assert(
+        BlockThreads >= kReduceSimdWidth && BlockThreads <= 1024 && (BlockThreads % kReduceSimdWidth == 0),
+        "BlockThreads must be a multiple of 32 in [32, 1024]");
+    constexpr int kNumWaves = BlockThreads / kReduceSimdWidth;
+    const uint32_t w_exc = metal::simd_prefix_exclusive_sum(val);
+    if (kNumWaves == 1) {
+        (void)tid;
+        (void)s_wave_scratch;
+        if (out_total != nullptr) *out_total = metal::simd_sum(val);
+        return w_exc;
+    }
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (lane == 31u) s_wave_scratch[wave] = w_exc + val;
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    uint32_t base = 0u;
+    uint32_t total = 0u;
+    for (uint32_t w = 0u; w < uint32_t(kNumWaves); ++w) {
+        const uint32_t wt = s_wave_scratch[w];
+        if (w < wave) base += wt;
+        total += wt;
+    }
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (out_total != nullptr) *out_total = total;
+    return base + w_exc;
+}
+
 } // namespace hix2_metal

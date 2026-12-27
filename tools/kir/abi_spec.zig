@@ -937,7 +937,76 @@ pub const HY41_PACKAGE = AbiPackageSpec{
     .bundles = &HY41_BUNDLES,
 };
 
+pub const QWEN4_QSA_IDX_STRUCTS = [_]StructSpec{
+    .{
+        .name = "Hix2Qwen4QsaIdxPrepArgs",
+        .expected_size = 96,
+        .source_header = "abi/qwen4/hix2_qwen4_abi.h",
+        .doc = "Qwen4 QSA indexer query norm/MRoPE and compressed-key mean/norm/MRoPE args.",
+        .fields = &.{
+            .{ .name = "qk_idx_va", .ty = .u64 },
+            .{ .name = "q_ln_w_va", .ty = .u64 },
+            .{ .name = "k_ln_w_va", .ty = .u64 },
+            .{ .name = "q_out_va", .ty = .u64 },
+            .{ .name = "k_raw_ring_va", .ty = .u64 },
+            .{ .name = "k_comp_va", .ty = .u64 },
+            .{ .name = "m_tokens", .ty = .u32 },
+            .{ .name = "pos_start", .ty = .u32 },
+            .{ .name = "idx_n_heads", .ty = .u32 },
+            .{ .name = "idx_head_dim", .ty = .u32 },
+            .{ .name = "compress_ratio", .ty = .u32 },
+            .{ .name = "rotary_dim", .ty = .u32 },
+            .{ .name = "rope_theta", .ty = .f32 },
+            .{ .name = "eps", .ty = .f32 },
+            .{ .name = "mrope_pos_va", .ty = .u64 },
+            .{ .name = "mrope_len", .ty = .u32 },
+            .{ .name = "rope_delta", .ty = .i32 },
+        },
+    },
+    .{
+        .name = "Hix2Qwen4QsaIdxTopkArgs",
+        .expected_size = 72,
+        .source_header = "abi/qwen4/hix2_qwen4_abi.h",
+        .doc = "Qwen4 QSA indexer ReLU dot scoring and 4-pass radix top-k selection args.",
+        .fields = &.{
+            .{ .name = "q_idx_va", .ty = .u64 },
+            .{ .name = "k_comp_va", .ty = .u64 },
+            .{ .name = "scores_scratch_va", .ty = .u64 },
+            .{ .name = "sel_blocks_va", .ty = .u64 },
+            .{ .name = "sel_counts_va", .ty = .u64 },
+            .{ .name = "m_tokens", .ty = .u32 },
+            .{ .name = "pos_start", .ty = .u32 },
+            .{ .name = "seq_len_total", .ty = .u32 },
+            .{ .name = "idx_n_heads", .ty = .u32 },
+            .{ .name = "idx_head_dim", .ty = .u32 },
+            .{ .name = "compress_ratio", .ty = .u32 },
+            .{ .name = "max_sel_blocks", .ty = .u32 },
+            .{ .name = "idx_scale", .ty = .f32 },
+        },
+    },
+};
+
+pub const QWEN4_QSA_IDX_BUNDLES = [_]BundleSpec{
+    .{
+        .module = "qwen4_ops",
+        .structs = &.{ "Hix2Qwen4QsaIdxPrepArgs", "Hix2Qwen4QsaIdxTopkArgs" },
+        .kernels = &.{
+            .{ .field_name = "qsa_idx_prep", .symbol = "hix2_qwen4_qsa_idx_prep_f16", .required = true },
+            .{ .field_name = "qsa_idx_ring_commit", .symbol = "hix2_qwen4_qsa_idx_ring_commit_f16", .required = true },
+            .{ .field_name = "qsa_idx_topk", .symbol = "hix2_qwen4_qsa_idx_topk_f16", .required = true },
+        },
+    },
+};
+
+pub const QWEN4_QSA_IDX_PACKAGE = AbiPackageSpec{
+    .name = "qwen4_qsa_idx_abi",
+    .include_guard = "HIX2_QWEN4_QSA_IDX_ABI_H",
+    .structs = &QWEN4_QSA_IDX_STRUCTS,
+    .bundles = &QWEN4_QSA_IDX_BUNDLES,
+};
+
 comptime {
     comptimeValidatePackage(PILOT_PACKAGE);
     comptimeValidatePackage(HY41_PACKAGE);
+    comptimeValidatePackage(QWEN4_QSA_IDX_PACKAGE);
 }

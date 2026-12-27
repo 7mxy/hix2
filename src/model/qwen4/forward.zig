@@ -388,7 +388,7 @@ fn submitV5FwhtQuantArgs(
     opts: hal.DispatchOpts,
 ) !void {
     const tiles = fq_args.k_cols >> 7;
-    if (fq_args.n_rows > 1 and tiles > 0 and tiles <= 4) {
+    if (!rk.k.is_metal and fq_args.n_rows > 1 and tiles > 0 and tiles <= 4) {
         const rows_per_cta = 8 / tiles;
         const grid_x = (fq_args.n_rows + rows_per_cta - 1) / rows_per_cta;
         try self.device.submitKernelEx(rk.q, rk.k.v5_fwht_quant_multirow, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fq_args), null, opts);
@@ -2158,6 +2158,37 @@ fn advanceSharedExpertEx(
                 }
             } else if (moe.sh_down.isGgml()) {
                 try submitGgmlQuantA8(self, rk, rk.scratch.sh_gu.va, rk.scratch.sh_x_i8.va, rk.scratch.sh_x_sc.va, rk.scratch.sh_x_sum.va, m, sh_inter, abi.HIX2_ACT_SWIGLU_PLAIN, 2 * sh_inter, opts);
+            } else if (moe.sh_down.isV7()) {
+                const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+                const m7 = moe.sh_down.v7_mat0 orelse return error.MissingHi2V7Mat;
+                const sw_vec_ok = ((sh_inter & 3) == 0) and ((rk.scratch.sh_gu.va & 7) == 0);
+                const sw_threads: u32 = if (sw_vec_ok) (sh_inter >> 2) else sh_inter;
+                for (0..m) |ti| {
+                    const row_va = rk.scratch.sh_gu.va + @as(u64, ti) * @as(u64, 2 * sh_inter) * 2;
+                    const dst_va = rk.scratch.sh_gu.va + @as(u64, ti) * @as(u64, sh_inter) * 2;
+                    const sw_args = abi.Hix2Qwen4MtpSwigluArgs{
+                        .gate_va = row_va,
+                        .up_va = row_va + @as(u64, sh_inter) * 2,
+                        .out_va = dst_va,
+                        .n_elems = sh_inter,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.mtp_swiglu, .{ (sw_threads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, opts);
+                }
+                try hi2_v7_loader.launchFwhtQuantI8(
+                    self.device,
+                    rk.q,
+                    kv7,
+                    rk.scratch.sh_gu.va,
+                    m7.inv_col_scale_va,
+                    rk.scratch.sh_x_i8.va,
+                    rk.scratch.sh_x_sc.va,
+                    m,
+                    sh_inter,
+                    m7.rot_in,
+                    m7.col_seed,
+                    opts,
+                );
             } else {
                 const fw_sh = abi.Hix2FwhtQuantI8Args{
                     .x_va = rk.scratch.sh_gu.va,
@@ -2186,6 +2217,7 @@ fn advanceSharedExpertEx(
                 .x_i8_va = rk.scratch.sh_x_i8.va,
                 .x_sc_va = rk.scratch.sh_x_sc.va,
                 .x_sum_va = rk.scratch.sh_x_sum.va,
+                .x_raw_va = if (moe.sh_down.isV7()) rk.scratch.sh_gu.va else 0,
                 .vh = moe.sh_down,
                 .out_va = rk.scratch.sh_out.va,
                 .out_stride = H,
@@ -2413,6 +2445,7 @@ fn canUseFitqUnrotReduce(
     m_tot: u32,
     H: u32,
 ) bool {
+    if (rk.k.is_metal) return false;
     return lw.moe.w2.isFitq() and
         lw.moe.w2.desc0.rot_out > 1 and
         lw.moe.w2.fitq_out_signs_resident and
@@ -4081,6 +4114,7 @@ pub fn submitHcDownUp(
 }
 
 fn canUseFusedHcCombineNormQuantInj(rk: Qwen4RankView, m: u32, hc: types.LayerHcWeights, sharded: bool) bool {
+    if (rk.k.is_metal) return false;
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
@@ -4157,7 +4191,7 @@ fn submitHcCombineNorm(
         .eps = mc.rms_norm_eps,
         .pad = 0,
     };
-    try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm, .{ m_tokens, if (m_tokens > 32) @as(u32, 1) else HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm, .{ m_tokens, if (m_tokens > 32 and !rk.k.is_metal) @as(u32, 1) else HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
 fn submitHcCombine(
@@ -4205,6 +4239,23 @@ fn submitHcDownPhase(
         down_va + @as(u64, rk.w.sh.hc_r_shard_off) * HCH * 2
     else
         down_va;
+
+    if (rk.k.is_metal) {
+        if (sharded) return error.UnsupportedMetalQwen4Tp;
+        try submitDenseExWithMode(self, rk, s_hat_va, down_slice_va, u_out_va, m, R_loc, HCH, false, q_pipe);
+        const sda = abi.Hix2Qwen4HcSiluDivArgs{
+            .x_io_va = u_out_va,
+            .m_tokens = m,
+            .dim = R_loc,
+            .inv_scale = inv_hc,
+            .pad = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.hc_silu_div, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sda), null, q_pipe);
+        if (inj_va != 0) {
+            try submitDenseExWithMode(self, rk, s_hat_va, inj_va, rk.scratch.hc_inj.va, m, HC, HCH, false, q_par);
+        }
+        return;
+    }
 
     // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32, or c = 12..32 when max_chunk > 32 (matching submitLayerPle).
     const use_tiled_hc = (m > 32) or (m >= 12 and self.cfg.max_chunk > 32);
@@ -4427,6 +4478,22 @@ fn submitHcUpPhase(
         (H & 0xFFFF) | (h_off_loc << 16) | (if (!rk.w.sh.hc_sharded) @as(u32, 0x80000000) else 0)
     else
         0;
+
+    if (rk.k.is_metal) {
+        if (sharded) return error.UnsupportedMetalQwen4Tp;
+        try submitDenseExWithMode(self, rk, rk.scratch.hc_u.va, up_va, rk.scratch.ple_key.va, m, HCH, R_hc, false, q_pipe);
+        const gma = abi.Hix2Qwen4HcGateMixArgs{
+            .s_hat_va = s_hat_va,
+            .g_logits_va = rk.scratch.ple_key.va,
+            .out_va = out_va,
+            .m_tokens = m,
+            .hidden_size = H,
+            .hc_count = HC,
+            .inv_hc = inv_hc,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.hc_gate_mix, .{ m, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gma), null, q_pipe);
+        return;
+    }
 
     // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32, or c = 12..32 when max_chunk > 32 (matching submitLayerPle).
     const use_tiled_hc = (m > 32) or (m >= 12 and self.cfg.max_chunk > 32);
@@ -4867,7 +4934,6 @@ pub fn submitLayerPle(
     verify_opt: ?VerifyBatchOpts,
     ple_pre_staged: bool,
 ) !void {
-    if (rk.k.is_metal) return error.UnsupportedMetalQwen4Forward;
     const pw = &(lw.ple orelse return);
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
@@ -4924,7 +4990,7 @@ pub fn submitLayerPle(
         break :blk stage_vram_va;
     } else ple_stage_va;
 
-    if (m_tot <= 8 and (ple_dim & 7) == 0 and @as(u64, m_tot) * (ple_dim >> 3) <= 256) {
+    if (!rk.k.is_metal and m_tot <= 8 and (ple_dim & 7) == 0 and @as(u64, m_tot) * (ple_dim >> 3) <= 256) {
         const pkva = abi.Hix2Qwen4PleKvProjArgs{
             .x_va = ple_e_va,
             .key_w_va = pw.key_proj.va,
@@ -5007,10 +5073,10 @@ pub fn submitLayerPle(
         const m_pad: u32 = @intCast(it.tokens.len);
         const m_i: u32 = verifyItemActiveLen(verify_opt, bi, m_pad);
         const max_gy: u32 = @max(@as(u32, 1), (m_i + min_tokens_per_cta - 1) / min_tokens_per_cta);
-        const conv_gy: u32 = if (m_i > 16 and m_i > state_len) @min(target_gy, max_gy) else 1;
+        const conv_gy: u32 = if (!rk.k.is_metal and m_i > 16 and m_i > state_len) @min(target_gy, max_gy) else 1;
         const row_off: u64 = @as(u64, self.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
         var ple_bank_vas: [8]u64 = @splat(0);
-        if (items.len <= MAX_BANKED_VERIFY_BATCH and conv_gy == 1 and state_len <= 16) {
+        if (!rk.k.is_metal and items.len <= MAX_BANKED_VERIFY_BATCH and conv_gy == 1 and state_len <= 16) {
             if (resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, bi, items.len, .ple_conv, lw.ple_idx, &ple_bank_vas)) |vb| {
                 const pca_b = abi.Hix2Qwen4PleConvAddBankedArgs{
                     .h_io_va = rk.scratch.s.va + row_off,
@@ -5068,7 +5134,8 @@ pub fn submitLayerGdn(
     graph_cap: ?*aql_graph.AqlGraph,
     verify_opt: ?VerifyBatchOpts,
 ) !void {
-    if (rk.k.is_metal) return error.UnsupportedMetalQwen4Forward;
+    if (rk.k.is_metal and gw.qkv.isGgml()) return error.UnsupportedFormatOnMetal;
+    if (rk.k.is_metal and self.w.mc.linear_value_head_dim != 128) return error.UnsupportedMetalQwen4GdnHeadDim;
     const mc = &self.w.mc;
     const sh = rk.w.sh;
     const H: u32 = mc.hidden_size;
@@ -5140,7 +5207,8 @@ pub fn submitLayerGdn(
     const cu_count: u32 = prefill_heuristics.cuCount(self.device, @intCast(rk.dev_idx));
     const qkv_sk = v5DenseUsesSplitK(self.device, rk.dev_idx, gw.qkv, m_tot);
     const z_sk = v5DenseUsesSplitK(self.device, rk.dev_idx, gw.z, m_tot);
-    const can_fuse_qkv_conv = !qkv_sk and
+    const can_fuse_qkv_conv = !rk.k.is_metal and
+        !qkv_sk and
         !lora_qkv and
         !gw.qkv.isV6() and
         !gw.qkv.isGgml() and
@@ -5169,7 +5237,8 @@ pub fn submitLayerGdn(
             }
         }
     }
-    const use_conv2d = !can_fuse_qkv_conv and
+    const use_conv2d = !rk.k.is_metal and
+        !can_fuse_qkv_conv and
         any_conv2d_item and
         (mc.linear_conv_kernel_dim == 4) and
         (rk.scratch.qsa_q_gate.size >= @as(u64, m_tot) * c_gdn * 2);
@@ -5275,7 +5344,7 @@ pub fn submitLayerGdn(
                 try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_2d, .{ conv_gx, conv_gy, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca2d), null, if (bi == 0) gca0_opts else q_par);
             }
         } else {
-            var conv_bank_ok = (items.len <= MAX_BANKED_VERIFY_BATCH);
+            var conv_bank_ok = (!rk.k.is_metal and items.len <= MAX_BANKED_VERIFY_BATCH);
             if (conv_bank_ok) {
                 var probe_vas: [8]u64 = @splat(0);
                 conv_bank_ok = resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, 0, items.len, .gdn_conv, lw.sub_idx, &probe_vas) != null;
@@ -5321,6 +5390,35 @@ pub fn submitLayerGdn(
                 }
             }
         }
+    }
+
+    if (rk.k.is_metal) {
+        if (mc.linear_conv_kernel_dim != 4) return error.UnsupportedMetalQwen4GdnConv;
+        for (items, 0..) |it, bi| {
+            const toff: u64 = self.batch_tok_offs[bi];
+            const gsa = abi.Hix2Qwen4GdnStepArgs{
+                .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                .z_va = rk.scratch.gdn_z.va + toff * @as(u64, vdim) * 2,
+                .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                .a_log_va = gw.a_log.va,
+                .dt_bias_va = gw.dt_bias.va,
+                .norm_w_va = gw.norm.va,
+                .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
+                .out_va = rk.scratch.gdn_out.va + toff * @as(u64, vdim) * 2,
+                .m_tokens = @intCast(it.tokens.len),
+                .num_k_heads = h_k,
+                .num_v_heads = h_v,
+                .head_dim = d_v,
+                .update_state = 1,
+                .output_gate_type = @backingInt(mc.output_gate_type),
+                .eps = mc.rms_norm_eps,
+                .q_scale = q_scale_gdn,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.gdn_step, .{ h_v, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gsa), null, if (bi == 0) q_pipe else q_par);
+        }
+        try submitV5Dense(self, rk, rk.scratch.gdn_out.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false);
+        return;
     }
 
     const gdn_nt_state = util.env.getGdnNtStateEnabled();
@@ -5789,7 +5887,15 @@ pub fn submitLayerQsa(
     verify_opt: ?VerifyBatchOpts,
     qsa_stage_counts: ?qsa_kvstream_mod.QsaKvStream.StageCounts,
 ) !void {
-    if (rk.k.is_metal) return error.UnsupportedMetalQwen4Forward;
+    if (rk.k.is_metal) {
+        if (self.cfg.kv_mode != .fp16) return error.UnsupportedMetalQwen4KvMode;
+        if (self.w.mc.head_dim != 256) return error.UnsupportedMetalQwen4HeadDim;
+        if (self.w.mc.indexer_head_dim != 128) return error.UnsupportedMetalQwen4IndexerDim;
+        if (self.spotlight != null) return error.SpotlightNotSupported;
+        if (r == 0 and self.qsa_ws != null) return error.UnsupportedMetalQwen4QsaWs;
+        if (rk.qsa_kvstream.* != null) return error.UnsupportedMetalQwen4QsaStream;
+        if (qw.q.isGgml()) return error.UnsupportedFormatOnMetal;
+    }
     const mc = &self.w.mc;
     const sh = rk.w.sh;
     const H: u32 = mc.hidden_size;
@@ -5850,7 +5956,7 @@ pub fn submitLayerQsa(
         .{ .x_i8_va = v_i8_va, .x_sc_va = v_sc_va, .x_sum_va = v_sum_va, .vh = qw.v, .out_va = rk.scratch.qsa_v.va, .out_stride = h_kv * D, .apply_unrot = true },
     }, q_pipe);
 
-    const can_qsa_ring_banked = (items.len <= MAX_BANKED_VERIFY_BATCH and i_comp <= 16);
+    const can_qsa_ring_banked = (!rk.k.is_metal and items.len <= MAX_BANKED_VERIFY_BATCH and i_comp <= 16);
 
     for (items, 0..) |it, bi| {
         const toff: u64 = self.batch_tok_offs[bi];
@@ -5883,7 +5989,7 @@ pub fn submitLayerQsa(
             .mrope_len = if (use_mrope_tbl) @intCast(it.sl.mrope_pos.len / 3) else 0,
             .rope_delta = it.sl.rope_delta,
         };
-        if (len_i > 4 and graph_cap == null and i_h == 4 and i_d == 128) {
+        if (!rk.k.is_metal and len_i > 4 and graph_cap == null and i_h == 4 and i_d == 128) {
             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep_prefill, .{ len_i, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
         } else {
             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ pad_len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
@@ -5958,7 +6064,7 @@ pub fn submitLayerQsa(
             }
             continue;
         }
-        if (len_i > 4 and graph_cap == null and ((it.pos_start + len_i) % i_comp) == 0) {
+        if (!rk.k.is_metal and len_i > 4 and graph_cap == null and ((it.pos_start + len_i) % i_comp) == 0) {
             continue;
         }
         const use_mrope_tbl_rc = itemUsesMropeTable(it, i_comp);
@@ -6080,7 +6186,7 @@ pub fn submitLayerQsa(
 
             const seq_len_total_i: u32 = it.pos_start + len_i;
             if (qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) {
-                const use_tiled_score_gemm = len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8;
+                const use_tiled_score_gemm = !rk.k.is_metal and len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8;
                 if (!use_tiled_score_gemm) {
                     const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
                     if (graph_cap == null and pad_len_i > q_tile_cap) {
@@ -6147,7 +6253,7 @@ pub fn submitLayerQsa(
             }
         }
 
-        if (graph_cap == null and i_d == 128 and i_h <= 8) {
+        if (!rk.k.is_metal and graph_cap == null and i_d == 128 and i_h <= 8) {
             const idx_rdna2 = self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
             const idx_bm: u32 = if (idx_rdna2) 64 else 32;
             const idx_bn: u32 = if (idx_rdna2) 128 else 64;
@@ -6254,7 +6360,7 @@ pub fn submitLayerQsa(
 
             const use_sparse_eff_pf: u32 = (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) |
                 (if (isSoloSpecBidirActive(self)) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
-            if (len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+            if (!rk.k.is_metal and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                 const tile_q_i: u32 = if (len_i >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
                 const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;
                 const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
@@ -6417,7 +6523,8 @@ pub fn submitLayerQsa(
                 continue;
             }
 
-            const can_split = (bi < split_offs.len and split_tok_cursor + pad_len_i <= self.max_split_toks) and
+            const can_split = !rk.k.is_metal and
+                (bi < split_offs.len and split_tok_cursor + pad_len_i <= self.max_split_toks) and
                 ((pad_len_i <= 4 and span_i >= 128) or
                     (len_i > 4 and graph_cap == null and prefill_heuristics.computeAttnSplits(
                         cu_count,
@@ -7235,7 +7342,7 @@ fn computeLayerMoeNextHcReady(
     _ = is_last_layer;
     const num_layers = self.w.layers.len;
     const steer_ffn_here = steer_ctx.active and self.steer.?.plan.hook_point == .ffn_out_pre_residual and self.steer.?.plan.layer_active[l];
-    if (w == 1 and !steer_ffn_here) {
+    if (w == 1 and !steer_ffn_here and !self.k.is_metal) {
         const next_norm: u64 = if (!next_has_ple) next_attn_norm_va else 0;
         return .{ .s_hat = (next_norm != 0) };
     }
@@ -7478,7 +7585,7 @@ fn submitLayerMoePreRouter(
                 }
                 self.device.flushQueue(rk.q);
             }
-        } else if (n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0)) {
+        } else if (!rk.k.is_metal and n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0)) {
             if (m_tot <= 32 or (H & 7) != 0) {
                 const rl = abi.Hix2Qwen4RouterLogitsArgs{
                     .x_va = rk.scratch.blk_in.va,
@@ -7610,6 +7717,7 @@ fn submitMoeAdaptiveSkipIfEnabled(
     top_k: u32,
     opts: hal.DispatchOpts,
 ) !void {
+    if (rk.k.is_metal) return;
     if (self.cfg.moe_adaptive_skip != .auto) return;
     if (m_tot == 0 or top_k == 0 or top_k > moe_adaptive_skip.MAX_STATIC_TOPK) return;
     const kern = rk.k.moe_adaptive_skip orelse return error.MissingKernel;
@@ -8078,7 +8186,7 @@ fn finishLayerMoePostRouter(
     }
 
     const steer_ffn_here = steer_ctx.active and self.steer.?.plan.hook_point == .ffn_out_pre_residual and self.steer.?.plan.layer_active[l];
-    if (w == 1 and !steer_ffn_here) {
+    if (w == 1 and !steer_ffn_here and !self.k.is_metal) {
         const rk = self.rankAt(0);
         const lw = &rk.w.layers[l];
         const use_fitq_ur = (paged_res != .hybrid_handled) and canUseFitqUnrotReduce(rk, lw, m_tot, H);
@@ -8224,6 +8332,14 @@ fn finishLayerMoePostRouter(
     }
 }
 
+fn checkMetalMoeGuards(self: anytype, w: usize) !void {
+    if (!self.k.is_metal) return;
+    if (w != 1 or self.tp_world != 1) return error.UnsupportedMetalQwen4Tp;
+    if (self.w.expert_pager != null) return error.UnsupportedMetalQwen4ExpertPager;
+    if (self.w.mc.n_routed_experts > 512) return error.UnsupportedMetalQwen4MoeExperts;
+    if (self.w.mc.moeRouterAlphaTrainedTopk() != null) return error.UnsupportedMetalQwen4RouterAlphaK;
+}
+
 pub fn submitLayerMoe(
     self: anytype,
     l: usize,
@@ -8239,7 +8355,7 @@ pub fn submitLayerMoe(
     io_slot: u8,
     is_verify: bool,
 ) !NextHcReady {
-    if (self.k.is_metal) return error.UnsupportedMetalQwen4Forward;
+    try checkMetalMoeGuards(self, w);
     var state = try submitLayerMoePreRouter(self, l, m_tot, w, emit_phase, graph0, false);
     const paged_res: PagedExpertsResult = if (self.w.expert_pager != null)
         try preparePagedLayerExperts(self, l, m_tot, w, is_verify, &state)
@@ -9360,7 +9476,7 @@ pub fn forwardBatch(
     items: []const types.BatchSeqItem,
     out_tokens: []u32,
 ) !void {
-    if (self.k.is_metal) return error.UnsupportedMetalQwen4Forward;
+    if (self.k.is_metal and self.tp_world != 1) return error.UnsupportedMetalQwen4Tp;
     return forwardBatchImpl(self, items, out_tokens, null, null);
 }
 
@@ -9624,6 +9740,25 @@ fn submitVerifyHeadAndFinish(
     }
 }
 
+fn checkMetalBatchGuards(
+    self: anytype,
+    items: []const types.BatchSeqItem,
+    is_verify: bool,
+    is_async: bool,
+) !void {
+    if (!self.k.is_metal) return;
+    if (self.tp_world != 1) return error.UnsupportedMetalQwen4Tp;
+    if (is_verify or is_async) return error.UnsupportedMetalQwen4Forward;
+    if (self.cfg.kv_mode != .fp16) return error.UnsupportedMetalQwen4KvMode;
+    if (self.w.expert_pager != null) return error.UnsupportedMetalQwen4ExpertPager;
+    if (self.cpu_tail != null) return error.UnsupportedMetalQwen4CpuTail;
+    if (self.spotlight != null) return error.SpotlightNotSupported;
+    if (self.solospec_draft_active or self.dflash2_capture_active) return error.UnsupportedSpeculatorOnMetal;
+    for (items) |it| {
+        if (it.sl.vis_dst_pos.len > 0) return error.UnsupportedMetalQwen4Vision;
+    }
+}
+
 fn forwardBatchImpl(
     self: anytype,
     items: []const types.BatchSeqItem,
@@ -9634,6 +9769,7 @@ fn forwardBatchImpl(
     if (items.len == 0 or items.len > self.cfg.max_active_seqs or (verify_opt == null and out_tokens.len < items.len)) {
         return error.InvalidBatchSize;
     }
+    try checkMetalBatchGuards(self, items, verify_opt != null, pipeline_out != null);
     if (verify_opt == null) {
         @memset(out_tokens[0..items.len], 0);
     }
@@ -9646,7 +9782,8 @@ fn forwardBatchImpl(
         }
     }
 
-    if (verify_opt == null and
+    if (!self.k.is_metal and
+        verify_opt == null and
         !self.mtp_capture_sync and
         !self.dflash2_capture_active and
         self.supportsDecodeMegakernel() and
@@ -9760,9 +9897,9 @@ fn forwardBatchImpl(
         }
     }
 
-    const can_use_graph = (!self.w.has_hi2v7) and (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    const can_use_graph = (!self.k.is_metal) and (!self.w.has_hi2v7) and (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
-    const graph_eligible = (!self.w.has_hi2v7) and (self.spotlight == null) and isForwardGraphRequired(self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    const graph_eligible = (!self.k.is_metal) and (!self.w.has_hi2v7) and (self.spotlight == null) and isForwardGraphRequired(self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
         .strict_zero_eager
     else
@@ -11438,4 +11575,83 @@ test "validatePpTokenReturnMode rejects TP>1 stochastic sampling with peer-mappe
     try std.testing.expectError(error.Unsupported, validatePpTokenReturnMode(&d, 2, head_stage, 1, true));
     // Non-head stages bounce activations via copyViaHostStaging and remain allowed.
     try validatePpTokenReturnMode(&d, 2, mid_stage, 1, true);
+}
+
+test "Metal Qwen4 forward fail-closed guards reject unsupported TP, async, verify, kv_mode, pager, and vision" {
+    const Dummy = struct {
+        k: types.Qwen4Kernels,
+        tp_world: u32 = 1,
+        cfg: types.Qwen4EngineConfig = .{},
+        w: struct {
+            expert_pager: ?u8 = null,
+            mc: struct {
+                n_routed_experts: u32 = 256,
+                alpha_k: ?u32 = null,
+                pub fn moeRouterAlphaTrainedTopk(mc: *const @This()) ?u32 {
+                    return mc.alpha_k;
+                }
+            } = .{},
+        } = .{},
+        cpu_tail: ?u8 = null,
+        spotlight: ?u8 = null,
+        solospec_draft_active: bool = false,
+        dflash2_capture_active: bool = false,
+    };
+    var s: Dummy = .{ .k = std.mem.zeroes(types.Qwen4Kernels) };
+    s.k.is_metal = true;
+
+    var sl = std.mem.zeroes(types.Qwen4SeqSlot);
+    const items = [_]types.BatchSeqItem{.{
+        .sl = &sl,
+        .tokens = &.{1},
+        .pos_start = 0,
+        .do_sample = false,
+    }};
+
+    // TP > 1 rejected on both checkMetalBatchGuards and checkMetalMoeGuards.
+    s.tp_world = 2;
+    try std.testing.expectError(error.UnsupportedMetalQwen4Tp, checkMetalBatchGuards(&s, &items, false, false));
+    try std.testing.expectError(error.UnsupportedMetalQwen4Tp, checkMetalMoeGuards(&s, 2));
+    s.tp_world = 1;
+
+    // Unsupported engine modes fail closed before touching GPU queues.
+    try std.testing.expectError(error.UnsupportedMetalQwen4Forward, checkMetalBatchGuards(&s, &items, true, false));
+    try std.testing.expectError(error.UnsupportedMetalQwen4Forward, checkMetalBatchGuards(&s, &items, false, true));
+
+    s.w.expert_pager = 1;
+    try std.testing.expectError(error.UnsupportedMetalQwen4ExpertPager, checkMetalMoeGuards(&s, 1));
+    try std.testing.expectError(error.UnsupportedMetalQwen4ExpertPager, checkMetalBatchGuards(&s, &items, false, false));
+    s.w.expert_pager = null;
+
+    s.w.mc.n_routed_experts = 513;
+    try std.testing.expectError(error.UnsupportedMetalQwen4MoeExperts, checkMetalMoeGuards(&s, 1));
+    s.w.mc.n_routed_experts = 256;
+    s.w.mc.alpha_k = 8;
+    try std.testing.expectError(error.UnsupportedMetalQwen4RouterAlphaK, checkMetalMoeGuards(&s, 1));
+    s.w.mc.alpha_k = null;
+    try checkMetalMoeGuards(&s, 1);
+
+    s.cfg.kv_mode = .int8_per32;
+    try std.testing.expectError(error.UnsupportedMetalQwen4KvMode, checkMetalBatchGuards(&s, &items, false, false));
+    s.cfg.kv_mode = .fp16;
+
+    s.cpu_tail = 1;
+    try std.testing.expectError(error.UnsupportedMetalQwen4CpuTail, checkMetalBatchGuards(&s, &items, false, false));
+    s.cpu_tail = null;
+
+    s.spotlight = 1;
+    try std.testing.expectError(error.SpotlightNotSupported, checkMetalBatchGuards(&s, &items, false, false));
+    s.spotlight = null;
+
+    s.solospec_draft_active = true;
+    try std.testing.expectError(error.UnsupportedSpeculatorOnMetal, checkMetalBatchGuards(&s, &items, false, false));
+    s.solospec_draft_active = false;
+
+    var vis_pos = [_]u32{0};
+    sl.vis_dst_pos = &vis_pos;
+    try std.testing.expectError(error.UnsupportedMetalQwen4Vision, checkMetalBatchGuards(&s, &items, false, false));
+
+    // Plain TP=1 FP16 text decode/prefill passes all Metal guards.
+    sl.vis_dst_pos = &.{};
+    try checkMetalBatchGuards(&s, &items, false, false);
 }

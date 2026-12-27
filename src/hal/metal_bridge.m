@@ -707,7 +707,12 @@ int32_t hix2_metal_submit_kernel_textures(
     uint32_t num_retains,
     uint64_t sig_handle
 ) {
-    if (!ctx || q_handle == 0 || kern_handle == 0) return -1;
+    if (!ctx || q_handle == 0 || kern_handle == 0) {
+        NSLog(@"[hix2-metal] submit_kernel invalid handle: ctx=%p q=%llu kern=%llu grid=(%u,%u,%u) block=(%u,%u,%u) args=%zu",
+              (void*)ctx, (unsigned long long)q_handle, (unsigned long long)kern_handle,
+              grid[0], grid[1], grid[2], block[0], block[1], block[2], kernarg_len);
+        return -1;
+    }
     if (grid[0] == 0 || grid[1] == 0 || grid[2] == 0) {
         if (sig_handle != 0) return hix2_metal_flush_queue(ctx, q_handle, sig_handle);
         return 0;

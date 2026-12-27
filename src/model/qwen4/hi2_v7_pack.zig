@@ -625,6 +625,14 @@ pub fn packQadQwen4RunAtomic(
             try writer.writeNextEntry(dst_k, b);
         }
     }.go;
+    const writeF32 = struct {
+        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, sf: *const st.SafetensorsFile, src_k: []const u8, dst_k: []const u8) !void {
+            const tm = sf.getTensor(src_k) orelse return error.MissingPackEntry;
+            const f = try convertTensorToF32(al, sf, tm);
+            defer al.free(f);
+            try writer.writeNextEntry(dst_k, std.mem.sliceAsBytes(f));
+        }
+    }.go;
     const writePlain8 = struct {
         fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, sf: *const st.SafetensorsFile, src_k: []const u8, dst_k: []const u8, rows: u32, cols: u32) !void {
             const tm = sf.getTensor(src_k) orelse return error.MissingPackEntry;
@@ -684,7 +692,7 @@ pub fn packQadQwen4RunAtomic(
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_a.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_a", .{l}));
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_b.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_b", .{l}));
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.conv1d.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.conv1d", .{l}));
-            try writeRaw(&sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.A_log", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.a_log", .{l}));
+            try writeF32(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.A_log", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.a_log", .{l}));
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.dt_bias", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.dt_bias", .{l}));
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.norm.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.norm", .{l}));
         } else {

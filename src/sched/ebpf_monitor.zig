@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 
 pub const BpfElfSummary = struct {
@@ -135,6 +136,7 @@ pub fn parseVmStatText(raw: []const u8) VmStatParsed {
 }
 
 fn readProcFileSmall(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    if (comptime builtin.os.tag != .linux) return null;
     const fd_rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return null;
     const fd: linux.fd_t = @intCast(fd_rc);
@@ -145,6 +147,7 @@ fn readProcFileSmall(path: [*:0]const u8, buf: []u8) ?[]const u8 {
 }
 
 fn readEvictedMsNoAlloc(io: std.Io) u64 {
+    if (comptime builtin.os.tag != .linux) return 0;
     const pid = linux.getpid();
     var total: u64 = 0;
     var path_buf: [256]u8 = undefined;
@@ -190,6 +193,7 @@ pub fn snapshotTelemetry(io: std.Io, allocator: std.mem.Allocator) VmStatSnapsho
 }
 
 pub fn probeRingbufBpfSyscall() struct { ok: bool, errno_val: u16 } {
+    if (comptime builtin.os.tag != .linux) return .{ .ok = false, .errno_val = 0 };
     var attr = BpfMapCreateAttr{
         .map_type = 27, // BPF_MAP_TYPE_RINGBUF
         .key_size = 0,
@@ -209,6 +213,7 @@ pub fn probeRingbufBpfSyscall() struct { ok: bool, errno_val: u16 } {
 }
 
 pub fn pinCurrentThreadToCpu(cpu: usize) bool {
+    if (comptime builtin.os.tag != .linux) return false;
     var mask: [16]u64 = @splat(0); // up to 1024 CPUs
     const word_idx = cpu / 64;
     if (word_idx >= mask.len) return false;
@@ -218,12 +223,26 @@ pub fn pinCurrentThreadToCpu(cpu: usize) bool {
 }
 
 pub fn tryMlockCurrentAndFuture() bool {
+    if (comptime builtin.os.tag != .linux) return false;
     // MCL_CURRENT (1) | MCL_FUTURE (2) = 3
     const rc = linux.syscall1(.mlockall, 3);
     return linux.errno(rc) == .SUCCESS;
 }
 
 pub fn checkHostIntegrity(pin_cpu: ?usize, try_mlock: bool) HostIntegrity {
+    if (comptime builtin.os.tag != .linux) {
+        return .{
+            .memlock_cur = 0,
+            .memlock_max = 0,
+            .memlock_unlimited = false,
+            .compact_unevictable_allowed = -1,
+            .unprivileged_bpf_disabled = -1,
+            .ringbuf_syscall_ok = false,
+            .ringbuf_syscall_errno = 0,
+            .pinned_cpu = null,
+            .mlockall_ok = false,
+        };
+    }
     var rl: linux.rlimit = .{ .cur = 0, .max = 0 };
     _ = linux.getrlimit(.MEMLOCK, &rl);
 

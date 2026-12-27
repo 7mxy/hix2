@@ -619,7 +619,12 @@ pub const EngineConfig = struct {
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
     steer_vram_bytes: usize = 0,
+    dflash2_vram_bytes: u64 = 0,
     kv_o1: ?kv_o1_mod.KvO1EngineOptions = null,
+    /// Optional hard VRAM budget (total bytes incl. KFD safety reserve) enforced fail-closed
+    /// via `VramBudgetArbiter` before Glimmer `Runner.init` allocates arenas (`0` => disabled).
+    vram_budget_bytes: u64 = 0,
+    kfd_safety_reserve_bytes: u64 = 512 * 1024 * 1024,
 };
 
 pub const VramEstimate = struct {
@@ -687,13 +692,7 @@ pub fn estimateKvBytesWithO1(
         @intCast(@as(usize, per_seq_global_blocks) * @max(max_active_seqs, 1))
     else
         per_seq_global_blocks;
-    // Shared KvPager uses one pool size across global and sliding-window layers;
-    // price the SWA ring floor here so CLI preflight matches Runner.init allocation.
-    const min_swa_pool_blocks: u32 = if (n_swa > 0)
-        @intCast(@max(max_active_seqs, 1) * swa_blks_per_seq)
-    else
-        0;
-    const global_blocks: u32 = @max(raw_global_blocks, min_swa_pool_blocks);
+    const global_blocks: u32 = raw_global_blocks;
     const global_per_block_bytes: u64 = n_global * blk_bytes;
     const global_bytes: u64 = @as(u64, global_blocks) * global_per_block_bytes + n_global * 512;
 

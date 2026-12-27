@@ -170,6 +170,7 @@ pub const Runner = struct {
 
     host_embed_stage: []u16,
     kv_o1: ?kv_o1_mod.KvO1Runtime = null,
+    vram_arbiter: ?kv_o1_mod.vram_arbiter.VramBudgetArbiter = null,
     steer: ?types.GlimmerSteerRuntime = null,
     steer_sum_f32: ?arena_mod.VramSlice = null,
     arena_steer: ?Arena = null,
@@ -202,6 +203,68 @@ pub const Runner = struct {
         const eff_host_embed = ecfg.host_embed orelse info.host_embed_recommended;
         const est_w = if (eff_host_embed) info.weights_host_embed_bytes else info.weights_dev_embed_bytes;
         const w_budget: usize = @intCast(std.mem.alignForward(u64, @max(est_w, 256 * 1024 * 1024) + 32 * 1024 * 1024, 4096));
+
+        // Precompute scratch, KV, and KirKvO1 budgets and enforce the hard KFD safety
+        // watermark via VramBudgetArbiter BEFORE allocating any GPU arenas.
+        const pre_scratch_bytes = types.estimateScratchVramBytes(&info.mc, ecfg.max_chunk);
+        var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
+        const specs = types.buildKvLayerSpecs(&info.mc, &specs_buf);
+        const is_kvo1_tier0 = types.isKvO1Tier0Active(ecfg.kv_o1);
+        const kv_est = types.estimateKvBytesWithO1(&info.mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
+        const eff_global_blocks: u32 = if (is_kvo1_tier0)
+            kv_est.global_blocks
+        else
+            @max(kv_est.global_blocks, kv_global_blocks);
+        const eff_swa_blocks: u32 = resolvePagerPoolBlocks(specs, ecfg.max_active_seqs, 0);
+        const pool_sizes = kv_pager.KvPager.KvPoolSizes{
+            .global_blocks = eff_global_blocks,
+            .swa_blocks = if (eff_swa_blocks > 0) eff_swa_blocks else eff_global_blocks,
+        };
+        const pager_max_seq_len: usize = if (is_kvo1_tier0)
+            @as(usize, kv_est.per_seq_global_blocks) * types.KV_BLOCK_SIZE
+        else
+            ecfg.max_seq_len;
+        const eff_kv_bytes = kv_pager.KvPager.requiredArenaBytesWithPoolSizes(
+            ecfg.kv_mode,
+            specs,
+            ecfg.max_active_seqs,
+            pool_sizes,
+            pager_max_seq_len,
+            info.mc.num_key_value_heads,
+            info.mc.head_dim,
+        ) + 8 * 1024 * 1024;
+        var n_global_pre: usize = 0;
+        for (specs) |sp| {
+            if (sp.window == 0) n_global_pre += 1;
+        }
+        const pre_kv_o1_bytes: u64 = if (ecfg.kv_o1) |ko_opts|
+            if (ko_opts.mode != .off and n_global_pre > 0)
+                try kv_o1_mod.estimateDeviceBytes(
+                    ko_opts.withMinDeltaTokens(ecfg.max_chunk),
+                    n_global_pre,
+                    info.mc.num_key_value_heads,
+                    info.mc.head_dim,
+                    info.mc.head_dim,
+                    ecfg.max_active_seqs,
+                )
+            else
+                0
+        else
+            0;
+        const pre_aux_bytes = estimateAuxiliaryVramBytes(&info.mc, ecfg);
+        const vram_arbiter_opt: ?kv_o1_mod.vram_arbiter.VramBudgetArbiter = if (ecfg.vram_budget_bytes > 0)
+            try validateGlimmerVramBudget(
+                ecfg.vram_budget_bytes,
+                ecfg.kfd_safety_reserve_bytes,
+                w_budget,
+                eff_kv_bytes,
+                pre_kv_o1_bytes,
+                pre_scratch_bytes,
+                pre_aux_bytes,
+            )
+        else
+            null;
+
         var transferred_to_rn = false;
         var arena_w = try Arena.init(device, dev_idx, w_budget, mem_kind);
         errdefer if (!transferred_to_rn) arena_w.deinit(device);
@@ -217,35 +280,21 @@ pub const Runner = struct {
         errdefer if (!transferred_to_rn) arena_scratch.deinit(device);
 
         const scratch = try Scratch.alloc(&arena_scratch, &w.mc, ecfg.max_chunk);
-
-        var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
-        const specs = types.buildKvLayerSpecs(&w.mc, &specs_buf);
-        const is_kvo1_tier0 = types.isKvO1Tier0Active(ecfg.kv_o1);
-        const kv_est = types.estimateKvBytesWithO1(&w.mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
-        const eff_global_blocks: u32 = resolvePagerPoolBlocks(
-            specs,
-            ecfg.max_active_seqs,
-            if (is_kvo1_tier0) kv_est.global_blocks else @max(kv_est.global_blocks, kv_global_blocks),
-        );
-        const pager_max_seq_len: usize = if (is_kvo1_tier0)
-            @as(usize, kv_est.per_seq_global_blocks) * types.KV_BLOCK_SIZE
-        else
-            ecfg.max_seq_len;
-        const eff_kv_bytes = kv_est.swa_bytes + @as(u64, eff_global_blocks) * kv_est.global_per_block_bytes + 8 * 1024 * 1024;
         var arena_kv = try Arena.init(device, dev_idx, @intCast(eff_kv_bytes), mem_kind);
         errdefer if (!transferred_to_rn) arena_kv.deinit(device);
 
-        var pager = try kv_pager.KvPager.init(
+        var pager = try kv_pager.KvPager.initWithPoolSizes(
             allocator,
             device,
             &arena_kv,
             ecfg.kv_mode,
             specs,
             ecfg.max_active_seqs,
-            eff_global_blocks,
+            pool_sizes,
             pager_max_seq_len,
             w.mc.num_key_value_heads,
             w.mc.head_dim,
+            true,
         );
         errdefer if (!transferred_to_rn) pager.deinit();
 
@@ -294,6 +343,7 @@ pub const Runner = struct {
             .kv_pager = pager,
             .scratch = scratch,
             .host_embed_stage = host_embed_stage,
+            .vram_arbiter = vram_arbiter_opt,
         };
         transferred_to_rn = true;
         errdefer rn.deinit();
@@ -2186,6 +2236,46 @@ pub const Runner = struct {
         return @max(global_blocks, @as(u32, @intCast(min_swa_blocks)));
     }
 
+    /// Computes auxiliary Glimmer VRAM arenas allocated after `Runner.init`
+    /// (`attachSteer` summary + model buffers, and optional `dflash2` drafter).
+    pub fn estimateAuxiliaryVramBytes(
+        mc: *const model_config.ModelConfig,
+        ecfg: types.EngineConfig,
+    ) u64 {
+        const steer_sum_bytes: u64 = if (ecfg.steer_file != null)
+            std.mem.alignForward(u64, @as(u64, ecfg.max_chunk) * mc.hidden_size * 4 + 4096, 4096)
+        else
+            0;
+        const steer_rt_bytes: u64 = if (ecfg.steer_file == null)
+            0
+        else if (ecfg.steer_vram_bytes > 0)
+            ecfg.steer_vram_bytes
+        else
+            glp_runtime.estimateMaxDeviceVramBytes(mc.num_hidden_layers, mc.hidden_size, 1);
+        const df2_bytes: u64 = if (ecfg.dflash2_model_spec != null) ecfg.dflash2_vram_bytes else 0;
+        return steer_sum_bytes +| steer_rt_bytes +| df2_bytes;
+    }
+
+    /// Validates Glimmer VRAM allocations (including auxiliary steer/DFlash2 arenas)
+    /// against the hard KFD safety watermark via the shared `VramBudgetArbiter`.
+    pub fn validateGlimmerVramBudget(
+        total_vram_bytes: u64,
+        kfd_safety_reserve_bytes: u64,
+        weights_bytes: u64,
+        kv_tier0_bytes: u64,
+        kv_landmark_bytes: u64,
+        kv_scratch_bytes: u64,
+        aux_workspace_bytes: u64,
+    ) !kv_o1_mod.vram_arbiter.VramBudgetArbiter {
+        var arb = try kv_o1_mod.vram_arbiter.VramBudgetArbiter.init(total_vram_bytes, kfd_safety_reserve_bytes);
+        try arb.grant(.weights, weights_bytes);
+        try arb.grant(.kv_tier0, kv_tier0_bytes);
+        try arb.grant(.kv_landmark, kv_landmark_bytes);
+        try arb.grant(.kv_scratch, kv_scratch_bytes);
+        try arb.grant(.workspace, aux_workspace_bytes);
+        return arb;
+    }
+
     pub fn shouldUseTier0Pos(configured_mode: kv_o1_mod.KvO1Mode) bool {
         return configured_mode == .active_fuse;
     }
@@ -2850,18 +2940,16 @@ test "glimmer KirKvO1 keeps compact Tier-0 positions for aux captures and floors
     try std.testing.expect(!Runner.shouldUseTier0Pos(.off));
     try std.testing.expectEqual(kv_o1_mod.KvO1Mode.off, Runner.resolveKvO1ModeForStep(.active_fuse, true, true));
 
-    // Regression for PRRT_kwDOWFp85c7JHPTh and PRRT_kwDOWFp85c7JHrfq: --kv-o1-budget 256 with
-    // max_active_seqs=1 and chunk=512 yields only 50 compact Tier-0 global blocks per seq, while
-    // Glimmer SWA-2048 (+512 margin) requires 160 ring blocks/seq. Both the preflight estimator
-    // (`estimateKvBytesWithO1` / `estimateVramBreakdown`) and `resolvePagerPoolBlocks` floor the
-    // shared pool size to the SWA requirement while keeping `per_seq_global_blocks` compact (50).
+    // Split per-layer KvPager pool sizing eliminates the 3.2x global over-allocation:
+    // --kv-o1-budget 256 with max_active_seqs=1 and chunk=512 keeps global_blocks compact (50)
+    // while SWA-2048 (+512 margin) still gets its full 160 ring blocks/seq independently.
     const mc = model_config.defaultsForArch(.muse_glimmer);
     var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
     const specs = types.buildKvLayerSpecs(&mc, &specs_buf);
     const ko_256 = kv_o1_mod.KvO1EngineOptions.fromBudget(.active_fuse, 256);
     const kv_est = types.estimateKvBytesWithO1(&mc, .int8_per32, 262_144, 1, ko_256, 512);
     try std.testing.expectEqual(@as(u32, 50), kv_est.per_seq_global_blocks);
-    try std.testing.expectEqual(@as(u32, 160), kv_est.global_blocks);
+    try std.testing.expectEqual(@as(u32, 50), kv_est.global_blocks);
     const br_256 = types.estimateVramBreakdown(&mc, 0, true, 0, .{
         .max_seq_len = 262_144,
         .max_chunk = 512,
@@ -2869,14 +2957,85 @@ test "glimmer KirKvO1 keeps compact Tier-0 positions for aux captures and floors
         .kv_mode = .int8_per32,
         .kv_o1 = ko_256,
     });
-    try std.testing.expectEqual(@as(u32, 160), br_256.kv_global_blocks);
+    try std.testing.expectEqual(@as(u32, 50), br_256.kv_global_blocks);
     try std.testing.expectEqual(kv_est.global_bytes, br_256.kv_global_bytes);
-    const floored_1 = Runner.resolvePagerPoolBlocks(specs, 1, kv_est.per_seq_global_blocks);
-    try std.testing.expectEqual(@as(u32, 160), floored_1);
-    const floored_2 = Runner.resolvePagerPoolBlocks(specs, 2, kv_est.per_seq_global_blocks);
-    try std.testing.expectEqual(@as(u32, 320), floored_2);
+    try std.testing.expectEqual(@as(u32, 160), Runner.resolvePagerPoolBlocks(specs, 1, 0));
+    try std.testing.expectEqual(@as(u32, 320), Runner.resolvePagerPoolBlocks(specs, 2, 0));
     // Larger Tier-0 pools are not shrunk.
     try std.testing.expectEqual(@as(u32, 400), Runner.resolvePagerPoolBlocks(specs, 1, 400));
+
+    // Shared VramBudgetArbiter enforces the hard KFD safety watermark for Glimmer.
+    const arb_ok = try Runner.validateGlimmerVramBudget(
+        32 * 1024 * 1024 * 1024,
+        1024 * 1024 * 1024,
+        24 * 1024 * 1024 * 1024,
+        br_256.kv_global_bytes + br_256.kv_swa_bytes,
+        4 * 1024 * 1024,
+        br_256.scratch_bytes,
+        0,
+    );
+    try std.testing.expect(arb_ok.invariantHolds());
+    try std.testing.expectError(
+        error.VramWatermarkExceeded,
+        Runner.validateGlimmerVramBudget(
+            16 * 1024 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            15 * 1024 * 1024 * 1024,
+            br_256.kv_global_bytes + br_256.kv_swa_bytes,
+            4 * 1024 * 1024,
+            br_256.scratch_bytes,
+            0,
+        ),
+    );
+
+    // Regression for PRRT_kwDOWFp85c7JOLYA: auxiliary DFlash2 + steer arenas are
+    // granted into `.workspace` so startup fails closed near the KFD safety reserve.
+    const df2_sz: u64 = 512 * 1024 * 1024;
+    const aux_none = Runner.estimateAuxiliaryVramBytes(&mc, .{ .max_chunk = 512 });
+    try std.testing.expectEqual(@as(u64, 0), aux_none);
+    const aux_both = Runner.estimateAuxiliaryVramBytes(&mc, .{
+        .max_chunk = 512,
+        .steer_file = "steer.gguf",
+        .dflash2_model_spec = "dflash2.hix2",
+        .dflash2_vram_bytes = df2_sz,
+    });
+    const expected_sum = std.mem.alignForward(u64, @as(u64, 512) * mc.hidden_size * 4 + 4096, 4096);
+    const expected_steer = glp_runtime.estimateMaxDeviceVramBytes(mc.num_hidden_layers, mc.hidden_size, 1);
+    try std.testing.expectEqual(expected_sum + expected_steer + df2_sz, aux_both);
+    const base_used = 24 * 1024 * 1024 * 1024 + br_256.kv_global_bytes + br_256.kv_swa_bytes + 4 * 1024 * 1024 + br_256.scratch_bytes;
+    const reserve: u64 = 1024 * 1024 * 1024;
+    // Fits without aux arenas, fails closed when aux arenas push past the reserve.
+    _ = try Runner.validateGlimmerVramBudget(
+        base_used + reserve + 1024,
+        reserve,
+        24 * 1024 * 1024 * 1024,
+        br_256.kv_global_bytes + br_256.kv_swa_bytes,
+        4 * 1024 * 1024,
+        br_256.scratch_bytes,
+        0,
+    );
+    try std.testing.expectError(
+        error.VramWatermarkExceeded,
+        Runner.validateGlimmerVramBudget(
+            base_used + reserve + 1024,
+            reserve,
+            24 * 1024 * 1024 * 1024,
+            br_256.kv_global_bytes + br_256.kv_swa_bytes,
+            4 * 1024 * 1024,
+            br_256.scratch_bytes,
+            aux_both,
+        ),
+    );
+    const arb_aux = try Runner.validateGlimmerVramBudget(
+        base_used + reserve + aux_both,
+        reserve,
+        24 * 1024 * 1024 * 1024,
+        br_256.kv_global_bytes + br_256.kv_swa_bytes,
+        4 * 1024 * 1024,
+        br_256.scratch_bytes,
+        aux_both,
+    );
+    try std.testing.expectEqual(aux_both, arb_aux.classBytes(.workspace));
 }
 
 test "glimmer KirKvO1 multi-chunk prefill pins rare needle block over repeated filler" {

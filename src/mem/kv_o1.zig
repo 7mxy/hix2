@@ -2737,6 +2737,7 @@ pub const KvO1RuntimeStats = struct {
     tier0_active_tokens: u32 = 0,
     tier0_spill_blocks_used: u64 = 0,
     tier0_dropped_blocks: u64 = 0,
+    arbiter_bound: bool = false,
 };
 
 /// Live GPU/CPU runtime for `KirKvO1` Phase 2/3 reusing audited
@@ -2784,6 +2785,11 @@ pub const KvO1Runtime = struct {
     total_escalations: u64 = 0,
     last_max_err_ratio: f32 = 0.0,
     last_salience: f32 = 0.0,
+    arbiter: ?*vram_arbiter.VramBudgetArbiter = null,
+    staging_ring: ?*vram_arbiter.SharedStagingRing = null,
+    sdma_arbiter: ?*vram_arbiter.SdmaPriorityArbiter = null,
+    arbiter_kv_tier0_bytes: u64 = 0,
+    arbiter_kv_landmark_bytes: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -2901,6 +2907,7 @@ pub const KvO1Runtime = struct {
     }
 
     pub fn deinit(self: *KvO1Runtime) void {
+        self.releaseArbiter();
         self.allocator.free(self.host_zero_chunk);
         self.allocator.free(self.host_err_scratch);
         for (self.slots) |*sl| {
@@ -2910,6 +2917,56 @@ pub const KvO1Runtime = struct {
         self.allocator.free(self.slots);
         self.allocator.free(self.tracked_layer_map);
         self.device.freeMem(self.dev_buf);
+    }
+
+    /// Registers this runtime's Tier-0 KV + optional Tier-1 landmark VRAM bytes with a
+    /// shared `VramBudgetArbiter`, failing closed (with full rollback) on watermark violation.
+    pub fn bindArbiter(
+        self: *KvO1Runtime,
+        arbiter: *vram_arbiter.VramBudgetArbiter,
+        staging_ring: ?*vram_arbiter.SharedStagingRing,
+        sdma_arbiter: ?*vram_arbiter.SdmaPriorityArbiter,
+        landmark_bytes: u64,
+    ) !void {
+        if (self.arbiter != null) self.releaseArbiter();
+        const tier0_bytes: u64 = @intCast(self.layout.total_bytes);
+        try arbiter.grant(.kv_tier0, tier0_bytes);
+        errdefer arbiter.release(.kv_tier0, tier0_bytes);
+        if (landmark_bytes > 0) {
+            try arbiter.grant(.kv_landmark, landmark_bytes);
+        }
+        self.arbiter = arbiter;
+        self.staging_ring = staging_ring;
+        self.sdma_arbiter = sdma_arbiter;
+        self.arbiter_kv_tier0_bytes = tier0_bytes;
+        self.arbiter_kv_landmark_bytes = landmark_bytes;
+    }
+
+    pub fn releaseArbiter(self: *KvO1Runtime) void {
+        if (self.arbiter) |arb| {
+            if (self.arbiter_kv_tier0_bytes > 0) arb.release(.kv_tier0, self.arbiter_kv_tier0_bytes);
+            if (self.arbiter_kv_landmark_bytes > 0) arb.release(.kv_landmark, self.arbiter_kv_landmark_bytes);
+        }
+        self.arbiter = null;
+        self.staging_ring = null;
+        self.sdma_arbiter = null;
+        self.arbiter_kv_tier0_bytes = 0;
+        self.arbiter_kv_landmark_bytes = 0;
+    }
+
+    /// Reserves pinned staging capacity on `hal.SdmaLane.bulk` for cold KV demand fetch.
+    pub fn acquireKvFetchStaging(self: *KvO1Runtime, bytes: u64) bool {
+        if (self.staging_ring) |ring| {
+            if (!ring.tryAcquire(.bulk, bytes)) return false;
+        }
+        if (self.sdma_arbiter) |sdma| sdma.enqueue(.bulk);
+        return true;
+    }
+
+    pub fn releaseKvFetchStaging(self: *KvO1Runtime, bytes: u64) !void {
+        if (self.staging_ring) |ring| {
+            try ring.releaseChecked(.bulk, bytes);
+        }
     }
 
     fn zeroDeviceRange(self: *KvO1Runtime, off: usize, len: usize) !void {
@@ -4061,6 +4118,7 @@ pub const KvO1Runtime = struct {
             .tier0_active_tokens = max_active_toks,
             .tier0_spill_blocks_used = spill_used,
             .tier0_dropped_blocks = dropped_blks,
+            .arbiter_bound = self.arbiter != null,
         };
     }
 };
@@ -6228,4 +6286,44 @@ test "Tier1LandmarkTable edge-case hardening: NaN/Inf quantize, f16 scale clamp,
         error.Overflow,
         aligned_tbl.updateFromKvBlockBytes(0, &dummy, std.math.maxInt(usize), 1, 16, 0, KV_MODE_FP16),
     );
+}
+
+test "KvO1Runtime VramBudgetArbiter bind, rollback, staging, and release lifecycle" {
+    const alloc = std.testing.allocator;
+    var mock = MockKvO1Hal{ .allocator = alloc };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockKvO1Hal.vtable };
+
+    const tracked = [_]usize{0};
+    const opts = KvO1EngineOptions.fromBudget(.active_fuse, 256);
+
+    var rt = try KvO1Runtime.initFromKernels(alloc, dev, 0, MockKvO1Hal.dummyKernels(), .device_cached, 1, &tracked, 2, 128, 128, 1, opts);
+
+    var arb = try vram_arbiter.VramBudgetArbiter.init(256 * 1024 * 1024, 16 * 1024 * 1024);
+    var ring = try vram_arbiter.SharedStagingRing.init(64 * 1024 * 1024);
+    var sdma = vram_arbiter.SdmaPriorityArbiter{};
+
+    // Atomic rollback if landmark grant exceeds watermark.
+    try std.testing.expectError(
+        error.VramWatermarkExceeded,
+        rt.bindArbiter(&arb, &ring, &sdma, 250 * 1024 * 1024),
+    );
+    try std.testing.expectEqual(@as(u64, 0), arb.totalAllocated());
+    try std.testing.expect(!rt.stats().arbiter_bound);
+
+    // Valid bind tracks exact bytes and releases cleanly on deinit.
+    try rt.bindArbiter(&arb, &ring, &sdma, 4 * 1024 * 1024);
+    try std.testing.expect(rt.stats().arbiter_bound);
+    try std.testing.expectEqual(@as(u64, @intCast(rt.layout.total_bytes)), arb.classBytes(.kv_tier0));
+    try std.testing.expectEqual(@as(u64, 4 * 1024 * 1024), arb.classBytes(.kv_landmark));
+
+    // Bulk staging acquire/release routes through SharedStagingRing + SdmaPriorityArbiter.
+    try std.testing.expect(rt.acquireKvFetchStaging(8 * 1024 * 1024));
+    try std.testing.expectEqual(@as(u64, 8 * 1024 * 1024), ring.in_flight_bulk_bytes);
+    try std.testing.expectEqual(hal.SdmaLane.bulk, sdma.nextDispatch().?.lane);
+    try rt.releaseKvFetchStaging(8 * 1024 * 1024);
+    try std.testing.expectEqual(@as(u64, 0), ring.in_flight_bulk_bytes);
+
+    rt.deinit();
+    try std.testing.expectEqual(@as(u64, 0), arb.totalAllocated());
 }

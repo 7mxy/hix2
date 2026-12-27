@@ -84,6 +84,7 @@ pub const GlimmerEngine = struct {
         var cfg = cfg_in;
         if (types.isKvO1Tier0Active(cfg.kv_o1)) {
             cfg.dflash2_model_spec = null;
+            cfg.dflash2_vram_bytes = 0;
             cfg.solospec_adapter_spec = null;
         }
         return cfg;

@@ -74,6 +74,12 @@ pub const KvPager = struct {
         return total;
     }
 
+    /// Independent physical pool caps for global vs. sliding-window attention layers.
+    pub const KvPoolSizes = struct {
+        global_blocks: usize,
+        swa_blocks: usize,
+    };
+
     pub fn requiredArenaBytes(
         mode: KvCacheMode,
         layer_specs: []const KvLayerSpec,
@@ -83,12 +89,32 @@ pub const KvPager = struct {
         num_kv_heads: usize,
         head_dim: usize,
     ) usize {
+        return requiredArenaBytesWithPoolSizes(
+            mode,
+            layer_specs,
+            num_seqs,
+            .{ .global_blocks = blocks_per_layer, .swa_blocks = blocks_per_layer },
+            max_seq_len,
+            num_kv_heads,
+            head_dim,
+        );
+    }
+
+    pub fn requiredArenaBytesWithPoolSizes(
+        mode: KvCacheMode,
+        layer_specs: []const KvLayerSpec,
+        num_seqs: usize,
+        pool_sizes: KvPoolSizes,
+        max_seq_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) usize {
         const blk_bytes = bytesPerBlock(mode, num_kv_heads, head_dim, BLOCK_SIZE);
         const max_full = (max_seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
         var total: usize = requiredMetadataArenaBytes(layer_specs, num_seqs, max_seq_len);
         for (layer_specs) |spec| {
             const max_l = if (spec.window > 0) (spec.window + BLOCK_SIZE - 1) / BLOCK_SIZE else max_full;
-            const n_phys = if (spec.window > 0) @min(blocks_per_layer, num_seqs * max_l) else blocks_per_layer;
+            const n_phys = if (spec.window > 0) @min(pool_sizes.swa_blocks, num_seqs * max_l) else pool_sizes.global_blocks;
             total += n_phys * blk_bytes + 256;
         }
         return total;
@@ -122,6 +148,37 @@ pub const KvPager = struct {
         head_dim: usize,
         alloc_vram_pools: bool,
     ) !KvPager {
+        return initWithPoolSizes(
+            allocator,
+            device,
+            arena,
+            mode,
+            layer_specs,
+            num_seqs,
+            .{ .global_blocks = blocks_per_layer, .swa_blocks = blocks_per_layer },
+            max_seq_len,
+            num_kv_heads,
+            head_dim,
+            alloc_vram_pools,
+        );
+    }
+
+    /// Initializes `KvPager` with independent physical block pools for global and
+    /// sliding-window layers so compact Tier-0 global budgets are never inflated by
+    /// SWA ring requirements.
+    pub fn initWithPoolSizes(
+        allocator: std.mem.Allocator,
+        device: ?hal.DeviceHAL,
+        arena: ?*ArenaMod.VramArena,
+        mode: KvCacheMode,
+        layer_specs: []const KvLayerSpec,
+        num_seqs: usize,
+        pool_sizes: KvPoolSizes,
+        max_seq_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        alloc_vram_pools: bool,
+    ) !KvPager {
         const n_layers = layer_specs.len;
         std.debug.assert(n_layers > 0);
         const blk_bytes = bytesPerBlock(mode, num_kv_heads, head_dim, BLOCK_SIZE);
@@ -137,7 +194,7 @@ pub const KvPager = struct {
             .block_bytes = blk_bytes,
             .max_seq_len = max_seq_len,
             .max_full_blocks_per_seq = max_full,
-            .blocks_per_layer = blocks_per_layer,
+            .blocks_per_layer = pool_sizes.global_blocks,
             .num_seqs = num_seqs,
             .layer_specs = try allocator.dupe(KvLayerSpec, layer_specs),
             .max_logical_per_layer = try allocator.alloc(usize, n_layers),
@@ -178,7 +235,7 @@ pub const KvPager = struct {
         for (0..n_layers) |l| {
             const win = layer_specs[l].window;
             const max_l = if (win > 0) (win + BLOCK_SIZE - 1) / BLOCK_SIZE else max_full;
-            const n_phys = if (win > 0) @min(blocks_per_layer, num_seqs * max_l) else blocks_per_layer;
+            const n_phys = if (win > 0) @min(pool_sizes.swa_blocks, num_seqs * max_l) else pool_sizes.global_blocks;
             self.max_logical_per_layer[l] = max_l;
             self.free_counts[l] = n_phys;
             self.free_stacks[l] = try allocator.alloc(u32, n_phys);
@@ -806,4 +863,40 @@ test "KvPager evictLogicalBlockAndCompact, remapLogicalBlock, and releasePhysica
 
     // Out-of-bounds eviction fails cleanly.
     try std.testing.expectError(error.InvalidArgs, pager.evictLogicalBlockAndCompact(0, 0, 2));
+}
+
+test "KvPager initWithPoolSizes allocates independent global and SWA pools" {
+    const a = std.testing.allocator;
+    // Glimmer-like mixed layers: SWA window=2560 (160 blocks) + global compact Tier-0 (50 blocks).
+    const specs = [_]KvLayerSpec{
+        .{ .window = 2560 },
+        .{ .window = 0 },
+    };
+    const pool_sizes = KvPager.KvPoolSizes{
+        .global_blocks = 50,
+        .swa_blocks = 160,
+    };
+    var pager = try KvPager.initWithPoolSizes(
+        a,
+        null,
+        null,
+        .int8_per32,
+        &specs,
+        1,
+        pool_sizes,
+        50 * BLOCK_SIZE,
+        4,
+        128,
+        false,
+    );
+    defer pager.deinit();
+
+    // SWA layer gets full 160 ring blocks; global layer gets only 50 (no 3.2x over-allocation).
+    try std.testing.expectEqual(@as(usize, 160), pager.freeBlocksRemaining(0));
+    try std.testing.expectEqual(@as(usize, 50), pager.freeBlocksRemaining(1));
+
+    const split_bytes = KvPager.requiredArenaBytesWithPoolSizes(.int8_per32, &specs, 1, pool_sizes, 50 * BLOCK_SIZE, 4, 128);
+    const shared_bytes = KvPager.requiredArenaBytes(.int8_per32, &specs, 1, 160, 50 * BLOCK_SIZE, 4, 128);
+    const blk_bytes = bytesPerBlock(.int8_per32, 4, 128, BLOCK_SIZE);
+    try std.testing.expectEqual(shared_bytes - 110 * blk_bytes, split_bytes);
 }

@@ -2270,6 +2270,15 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     // Measured on gfx1030 (131K compressed rows, cold IC): FP16 split-K MLA is 1.54x-1.92x faster than i8_g32
     // at M=1 K=2048 and M=8 K=512/2048 due to per-32 dequant in P@V; keep i8 opt-in via HIX2_DSV41_KV_I8=1.
     const dsv41_kv_i8: bool = (dsv41_kv_ring == 0) and (c.topo.backend != .metal) and (util_mod.env.getDsv41KvI8Mode() == .on);
+    const is_fitq2 = c.active_model_cfg.quant_format == .fitq and c.active_model_cfg.quant_version == 2;
+    if (is_fitq2 and c.speculator_mode != .none and c.speculator_mode != .auto) {
+        try out.print("Error: deepseek41 FITQ2 currently supports target-only decoding (--speculator none)\n", .{});
+        return error.InvalidArgs;
+    }
+    if (is_fitq2 and c.spill_dir != null) {
+        try out.print("Error: deepseek41 FITQ2 supports RAM expert offload and local NVMe Engram; expert disk spill is unavailable\n", .{});
+        return error.InvalidArgs;
+    }
     var ecfg = ds41_engine.EngineConfig{
         .max_seq_len = max_seq,
         .max_chunk = dsv41_chunk,
@@ -2277,20 +2286,21 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .allow_no_engram = c.allow_no_engram,
         .moe_offload_pct = c.moe_offload_pct,
         .tokenizer_path = c.tokenizer_path,
-        .speculator_mode = c.speculator_mode,
+        .speculator_mode = if (is_fitq2 and c.speculator_mode == .auto) .none else c.speculator_mode,
         .mtp_steps = c.mtp_steps,
         .served_model_name = c.served_model_name,
         .host_embed = (c.host_embed_opt == @as(?bool, true)),
         .kv_resident_tokens = dsv41_kv_ring,
         .kv_i8 = dsv41_kv_i8,
-        .enforce_zero_eager_decode = (c.topo.backend != .metal),
+        // FITQ2 projections currently execute through the eager runner.
+        .enforce_zero_eager_decode = c.topo.backend != .metal and !is_fitq2,
     };
 
     var spill = SpillPaths{ .allocator = c.allocator };
     defer spill.deinit();
 
     if (c.topo.backend != .metal) {
-        var fp = try ds41_weights.measureModelFootprintEx(c.allocator, pfp, c.active_model_cfg, @intCast(c.tp_world), 0, ecfg.allow_no_engram);
+        var fp = try ds41_weights.measureModelFootprintIo(c.allocator, c.io, pfp, c.active_model_cfg, @intCast(c.tp_world), 0, ecfg.allow_no_engram);
         defer fp.deinit(c.allocator);
 
         const qmode_hint = try ds41_weights.QuantMode.fromModelConfig(&c.active_model_cfg);
@@ -2475,15 +2485,18 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 spill = try resolveSpillPaths(c.allocator, c.io, c.spill_dir);
             }
             const min_vram_slots = @max(@as(usize, 8), c.active_model_cfg.num_experts_per_tok);
-            const per_rank_cold_bytes = try expert_pager.Ds41MoePager.computeColdBackingBytes(
-                c.allocator,
-                fp.layer_geoms,
-                fp.tp_plan.n_experts_local,
-                .{
-                    .vram_budget_mb = offload_plan.moe_offload_vram_mb,
-                    .min_slots_per_layer = min_vram_slots,
-                },
-            );
+            const per_rank_cold_bytes = if (qmode_hint == .fitq2)
+                (try fp.fitq2Placement(offload_plan.moe_offload_vram_mb)).ram_bytes
+            else
+                try expert_pager.Ds41MoePager.computeColdBackingBytes(
+                    c.allocator,
+                    fp.layer_geoms,
+                    fp.tp_plan.n_experts_local,
+                    .{
+                        .vram_budget_mb = offload_plan.moe_offload_vram_mb,
+                        .min_slots_per_layer = min_vram_slots,
+                    },
+                );
             const ram_check = resolveDs41HostRamCheck(
                 mem_avail,
                 c.ram_budget_mb,
@@ -2509,7 +2522,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             ecfg.moe_offload_vram_mb = offload_plan.moe_offload_vram_mb;
             ecfg.moe_offload_ram_mb = ram_check.per_rank_ram_mb;
             ecfg.moe_offload_disk_path = spill.moe_path;
-            try out.print("[hix2-serve] deepseek41 auto-enabled Ds41MoePager (moe_offload_vram_mb={d} ram_mb={d} spill={s} TP={d} full_w={d:.2}GiB kv={d}MiB scr={d}MiB budget={d:.2}GiB)\n", .{
+            try out.print("[hix2-serve] deepseek41 enabled {s} (moe_offload_vram_mb={d} ram_mb={d} spill={s} TP={d} full_w={d:.2}GiB kv={d}MiB scr={d}MiB budget={d:.2}GiB)\n", .{
+                if (is_fitq2) "FITQ2 static expert placement" else "Ds41MoePager",
                 ecfg.moe_offload_vram_mb,
                 ecfg.moe_offload_ram_mb,
                 spill.moe_path orelse "none",

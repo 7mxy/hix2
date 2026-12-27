@@ -52,6 +52,7 @@ const deepseek_engram_mtp_test = @import("model/deepseek41/engram_mtp_test.zig")
 const deepseek41_bench = @import("model/deepseek41/bench.zig");
 const iq4_test = @import("model/iq4_test.zig");
 const fitq_test = @import("model/fitq_test.zig");
+const ds41_fitq2_dense_gpu = @import("model/deepseek41/fitq2_dense_gpu.zig");
 const fitq2_test = @import("model/fitq2_test.zig");
 const qwen4_test = @import("model/qwen4/test_ops.zig");
 const qwen4_runner = @import("model/qwen4/runner.zig");
@@ -477,7 +478,7 @@ pub fn main(init: std.process.Init) !void {
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
     if (active_model_cfg.quant_format == .fitq and active_model_cfg.quant_version == 2 and (cli.run_test_server or cli.isServe())) {
         if (!isFitq2ServeSupported(active_model_cfg.arch, cli.backend_kind)) {
-            try out.print("Error: FITQ 2.0 (fitq_manifest.json) serving is only wired for qwen4_moe, muse_glimmer, and lfm3/lfm3_omni/lfm3_vl on GPU/Metal backends\n", .{});
+            try out.print("Error: FITQ 2.0 (fitq_manifest.json) serving supports qwen4_moe, muse_glimmer, and the lfm3 family on KFD/Metal, and deepseek41 on KFD\n", .{});
             return error.UnsupportedPackFormat;
         }
     }
@@ -1183,7 +1184,13 @@ pub fn main(init: std.process.Init) !void {
         try fitq_test.runTestFitq(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_fitq2) {
-        try fitq2_test.runTestFitq2(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        if (cli.golden_dir) |dir| {
+            if (ds41_fitq2_dense_gpu.enabled()) {
+                try ds41_fitq2_dense_gpu.run(allocator, io, device, q, &sig, hsaco_dir, mem_kind, dir, out);
+            } else try fitq2_test.runTestDeepSeekFitq2Expert(allocator, io, device, q, &sig, hsaco_dir, mem_kind, dir, out);
+        } else {
+            try fitq2_test.runTestFitq2(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        }
     }
     if (cli.run_test_vpage) {
         try vpage_test.runTestVPage(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
@@ -1480,6 +1487,7 @@ test {
     _ = @import("model/deepseek41/loader.zig");
     _ = @import("model/deepseek41/trellismx.zig");
     _ = @import("model/deepseek41/weights.zig");
+    _ = @import("model/deepseek41/fitq2_dense_test.zig");
     _ = @import("model/deepseek41/runner.zig");
     _ = @import("model/deepseek41/engine.zig");
     _ = @import("model/deepseek41/test_indexer_fast.zig");
@@ -1507,6 +1515,7 @@ test {
 }
 
 fn isFitq2ServeSupported(arch: model_config.ModelArch, backend_kind: hal.BackendKind) bool {
+    if (arch == .deepseek41) return backend_kind == .kfd_aql;
     const supported_arch = (arch == .qwen4_moe or arch == .muse_glimmer or arch == .lfm3 or arch == .lfm3_omni or arch == .lfm3_vl);
     const supported_backend = switch (backend_kind) {
         .kfd_aql, .metal => true,
@@ -1515,7 +1524,7 @@ fn isFitq2ServeSupported(arch: model_config.ModelArch, backend_kind: hal.Backend
     return supported_arch and supported_backend;
 }
 
-test "isFitq2ServeSupported permits qwen4_moe, muse_glimmer, and lfm3 family on GPU/Metal only" {
+test "FITQ2 serving allows DeepSeek 4.1 on KFD and other supported models on KFD or Metal" {
     try std.testing.expect(isFitq2ServeSupported(.qwen4_moe, .kfd_aql));
     try std.testing.expect(isFitq2ServeSupported(.qwen4_moe, .metal));
     try std.testing.expect(isFitq2ServeSupported(.muse_glimmer, .kfd_aql));
@@ -1530,7 +1539,9 @@ test "isFitq2ServeSupported permits qwen4_moe, muse_glimmer, and lfm3 family on 
     try std.testing.expect(!isFitq2ServeSupported(.muse_glimmer, .hip_thin));
     try std.testing.expect(!isFitq2ServeSupported(.lfm3, .cpu));
     try std.testing.expect(!isFitq2ServeSupported(.lfm3, .hip_thin));
-    try std.testing.expect(!isFitq2ServeSupported(.deepseek41, .kfd_aql));
+    try std.testing.expect(isFitq2ServeSupported(.deepseek41, .kfd_aql));
+    try std.testing.expect(!isFitq2ServeSupported(.deepseek41, .hip_thin));
+    try std.testing.expect(!isFitq2ServeSupported(.deepseek41, .metal));
 }
 
 test "allowDeepSeek41OnBackend permits Metal and RDNA serve/bench while rejecting CPU" {

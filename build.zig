@@ -2214,7 +2214,8 @@ fn buildAllHipModulesForArch(
         "fq5",   "fq5p5", "fq6",   "v2_plain8", "v4_lo",
         "v4_hi",
     };
-    var fitq2_audit_specs: [7 + fitq2_codecs.len * 12 + 6 + fitq2_bn128_codecs.len * 2]KernelAuditSpec = undefined;
+    const fitq2_fixed_audits = 8;
+    var fitq2_audit_specs: [fitq2_fixed_audits + fitq2_codecs.len * 12 + 6 + fitq2_bn128_codecs.len * 2]KernelAuditSpec = undefined;
     fitq2_audit_specs[0] = .{
         .name = "hix2_fitq2_quant_a8_blk128",
         .max_vgprs = "64",
@@ -2260,8 +2261,15 @@ fn buildAllHipModulesForArch(
         .max_sgprs = "92",
         .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
     };
+    fitq2_audit_specs[7] = .{
+        .name = "hix2_fitq2_clamped_swiglu_quant_a8_blk128",
+        .max_vgprs = "80",
+        .max_sgprs = "92",
+        .require_insns = &.{DOT4_I8},
+        .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+    };
     inline for (fitq2_codecs, 0..) |fc, fi| {
-        const base = 7 + fi * 12;
+        const base = fitq2_fixed_audits + fi * 12;
         const is_v4_split = comptime (std.mem.eql(u8, fc, "v4_lo") or std.mem.eql(u8, fc, "v4_hi"));
         const req_dot: []const []const u8 = if (is_rdna3) &.{ DOT4_I8, "global_load_.*slc" } else &.{DOT4_I8};
         const req_gemm: []const []const u8 = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8};
@@ -2353,7 +2361,7 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
         };
     }
-    const extra_m4_base = 7 + fitq2_codecs.len * 12;
+    const extra_m4_base = fitq2_fixed_audits + fitq2_codecs.len * 12;
     const req_dot_extra: []const []const u8 = if (is_rdna3) &.{ DOT4_I8, "global_load_.*slc" } else &.{DOT4_I8};
     inline for (.{ "v2_plain8", "v4_lo", "v4_hi" }, 0..) |fc, ei| {
         const eb = extra_m4_base + ei * 2;

@@ -16,9 +16,12 @@ const arena_mod = @import("../../mem/arena.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const model_config = @import("../../loader/model_config.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const ds41_cfg = @import("config.zig");
 const dense_gemm_mod = @import("../dense_gemm.zig");
 const engram_mod = @import("engram.zig");
+const fitq2_projection = @import("fitq2_projection.zig");
+const fitq2_experts = @import("fitq2_experts.zig");
 pub const megakernel = @import("megakernel.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
 const mtp_mod = @import("mtp.zig");
@@ -203,8 +206,8 @@ pub fn validateRunnerConfigEx(
     allow_no_engram: bool,
     backend_kind: hal.BackendKind,
 ) !void {
-    _ = backend_kind;
-    if (!mc.quant_format.isHi2V6() and !mc.quant_format.isMxfp() and !mc.quant_format.isTrellisMx()) {
+    const is_native_fitq2 = mc.quant_format == .fitq and mc.quant_version == 2 and backend_kind == .kfd_aql;
+    if (!is_native_fitq2 and !mc.quant_format.isHi2V6() and !mc.quant_format.isMxfp() and !mc.quant_format.isTrellisMx()) {
         return error.UnsupportedQuantMethod;
     }
     try validateEngramSupport(mc, allow_no_engram);
@@ -1170,6 +1173,10 @@ pub const RankState = struct {
     engram_dequant_k: ?hal.KernelDesc = null,
     engram_gate_k: ?hal.KernelDesc = null,
     engram_copy_k: ?hal.KernelDesc = null,
+    engram_fitq2: ?struct { kernels: fitq_loader_common.Fitq2Kernels, scratch: fitq2_projection.Scratch } = null,
+    fitq2_expert_forward: ?fitq2_experts.Forward = null,
+    /// FITQ2 dense projections (`Ds41Mat.fitq2`): kernels plus activation scratch for the widest K.
+    dense_fitq2: ?struct { kernels: fitq_loader_common.Fitq2Kernels, scratch: fitq2_projection.Scratch } = null,
     dspark_concat_taps_k: ?hal.KernelDesc = null,
     engram_arena: ?VramArena = null,
     engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
@@ -1546,6 +1553,11 @@ pub const Runner = struct {
                 tot += m * (((hc + 1) * h) / @max(tp_world, 1) + 32) * 2 + 256; // engram_kv_shard
             }
         }
+        if (quant_mode == .fitq2) {
+            tot += fitq2_experts.Forward.scratchBytes(m, @intCast(tk), @intCast(h), mc.intermediate_size);
+            tot += denseFitq2ScratchBytes(m, @intCast(@max(max_k, o_grp_in)));
+            if (has_engram) tot += denseFitq2ScratchBytes(m, mc.engram_head_dim * mc.engram_n_heads * (@max(mc.engram_max_ngram_size, 2) - 1));
+        }
         return tot + 4 * 1024 * 1024;
     }
 
@@ -1656,6 +1668,21 @@ pub const Runner = struct {
                     }
                 }
             }
+            var engram_fitq_k: u32 = 0;
+            var needs_fitq2_experts = false;
+            for (w_r.layers) |layer| {
+                needs_fitq2_experts = needs_fitq2_experts or layer.experts == .fitq2;
+                if (layer.engram) |el| {
+                    if (el.wkv == .fitq2) engram_fitq_k = @max(engram_fitq_k, el.wkv.fitq2.desc.k_cols);
+                }
+            }
+            if (needs_fitq2_experts and is_metal) return error.UnsupportedFitq2DeepSeekBackend;
+            const dense_fitq_k: u32 = denseFitq2MaxK(w_r);
+            if (dense_fitq_k > 0 and is_metal) return error.UnsupportedFitq2DeepSeekBackend;
+            const fitq2_kernels: ?fitq_loader_common.Fitq2Kernels = if (needs_fitq2_experts or engram_fitq_k > 0 or dense_fitq_k > 0)
+                try fitq_loader_common.Fitq2Kernels.load(allocator, io, device, dev_i, hsaco_dir)
+            else
+                null;
             const scratch_bytes = estimateScratchBytesEx(
                 &w_r.mc,
                 rcfg,
@@ -1680,6 +1707,14 @@ pub const Runner = struct {
 
             var arena = try VramArena.init(device, dev_i, scratch_bytes, mem_kind);
             errdefer arena.deinit(device);
+            const fitq2_expert_forward = if (needs_fitq2_experts)
+                try fitq2_experts.Forward.init(&arena, fitq2_kernels.?, @intCast(m), @intCast(tk), @intCast(h), @intCast(inter))
+            else
+                null;
+            const dense_fitq2: @FieldType(RankState, "dense_fitq2") = if (dense_fitq_k > 0) .{
+                .kernels = fitq2_kernels.?,
+                .scratch = try fitq2_projection.Scratch.alloc(&arena, @intCast(m), dense_fitq_k),
+            } else null;
 
             const ids_s = try arena.alloc(m * 4, 256);
             const res_va = (try arena.alloc(m * hc * h * res_elem_bytes, 256)).va;
@@ -1810,6 +1845,7 @@ pub const Runner = struct {
             var engram_emb_size: usize = 0;
             var engram_kv_va: u64 = 0;
             var engram_kv_shard_va: u64 = 0;
+            var engram_fitq2: @FieldType(RankState, "engram_fitq2") = null;
             if (w_r.engram) |*er| {
                 var stage_bytes: usize = 4096;
                 var max_wkv_k: usize = 0;
@@ -1818,8 +1854,8 @@ pub const Runner = struct {
                     const tbl = er.nvme.tables[es].?;
                     const n_cols = er.layout.layers[es].n_hash_cols;
                     max_cols = @max(max_cols, n_cols);
-                    max_wkv_k = @max(max_wkv_k, n_cols * tbl.head_dim);
-                    stage_bytes += (m * n_cols * tbl.head_dim + m * n_cols * tbl.n_scales + 1024) * 2;
+                    if (tbl.packed_rows == null) max_wkv_k = @max(max_wkv_k, n_cols * tbl.projectionRowWidth());
+                    stage_bytes += (m * n_cols * tbl.projectionRowBytes() + m * n_cols * tbl.n_scales + 1024) * 2;
                 }
                 max_engram_cols = @max(max_engram_cols, max_cols);
                 const stage_kind: hal.MemKind = if (is_metal) .host_gpu_cached else .host_pinned;
@@ -1829,13 +1865,21 @@ pub const Runner = struct {
                     for (0..er.layout.n_layers) |es| {
                         const tbl = er.nvme.tables[es].?;
                         const n_cols = er.layout.layers[es].n_hash_cols;
-                        engram_raw_q_s[bi][es] = try ea.alloc(m * n_cols * tbl.head_dim, 256);
+                        engram_raw_q_s[bi][es] = try ea.alloc(m * n_cols * tbl.projectionRowBytes(), 256);
                         engram_raw_sc_s[bi][es] = try ea.alloc(m * n_cols * tbl.n_scales, 256);
                     }
                 }
-                const emb_sl = try arena.alloc(m * max_wkv_k * 2, 256);
-                engram_emb_va = emb_sl.va;
-                engram_emb_size = emb_sl.size;
+                if (max_wkv_k > 0) {
+                    const emb_sl = try arena.alloc(m * max_wkv_k * 2, 256);
+                    engram_emb_va = emb_sl.va;
+                    engram_emb_size = emb_sl.size;
+                }
+                if (engram_fitq_k > 0) {
+                    engram_fitq2 = .{
+                        .kernels = fitq2_kernels.?,
+                        .scratch = try fitq2_projection.Scratch.alloc(&arena, @intCast(m), engram_fitq_k),
+                    };
+                }
                 engram_kv_va = (try arena.alloc(m * (hc + 1) * h * 2, 256)).va;
                 if (w_ranks.len > 1) {
                     engram_kv_shard_va = (try arena.alloc(m * (((hc + 1) * h) / w_ranks.len + 32) * 2, 256)).va;
@@ -1869,6 +1913,9 @@ pub const Runner = struct {
                 .engram_dequant_k = rk_engram_dequant_k,
                 .engram_gate_k = rk_engram_gate_k,
                 .engram_copy_k = rk_engram_copy_k,
+                .engram_fitq2 = engram_fitq2,
+                .fitq2_expert_forward = fitq2_expert_forward,
+                .dense_fitq2 = dense_fitq2,
                 .dspark_concat_taps_k = rk_dspark_concat_taps_k,
                 .engram_arena = engram_arena,
                 .engram_raw_q_s = engram_raw_q_s,
@@ -2180,9 +2227,9 @@ pub const Runner = struct {
                 const row_ids = st.row_ids_base[es * st.slot_stride .. es * st.slot_stride + st.m_tokens * n_cols];
                 const q_buf = st.ea_host + st.raw_q_s[es].offset;
                 const sc_buf = st.ea_host + st.raw_sc_s[es].offset;
-                const q_bytes = st.m_tokens * n_cols * tbl.head_dim;
+                const q_bytes = st.m_tokens * n_cols * tbl.projectionRowBytes();
                 const sc_bytes = st.m_tokens * n_cols * tbl.n_scales;
-                st.er.nvme.gatherRows(es, row_ids, q_buf[0..q_bytes], sc_buf[0..sc_bytes]) catch |e| {
+                st.er.nvme.gatherProjectionRows(es, row_ids, q_buf[0..q_bytes], sc_buf[0..sc_bytes]) catch |e| {
                     st.err = e;
                     st.markRemainingReady(es);
                     return;
@@ -2397,8 +2444,9 @@ pub const Runner = struct {
             reqs[es] = .{
                 .slot = es,
                 .row_ids = self.engram_row_ids_host[es * slot_stride ..][0 .. m_tokens * n_cols],
-                .out_q = q_buf[0 .. m_tokens * n_cols * tbl.head_dim],
+                .out_q = q_buf[0 .. m_tokens * n_cols * tbl.projectionRowBytes()],
                 .out_sc = sc_buf[0 .. m_tokens * n_cols * tbl.n_scales],
+                .stage_projection = true,
             };
         }
         try er.nvme.gatherRowsMulti(reqs[0..n_eng]);
@@ -2581,11 +2629,20 @@ pub const Runner = struct {
         const raw_q_sl = rk.engram_raw_q_s[engram_buf_idx][el.slot];
         const raw_sc_sl = rk.engram_raw_sc_s[engram_buf_idx][el.slot];
         const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
+        const wkv = switch (el.wkv) {
+            .fitq2 => |matrix| {
+                const fitq = if (rk.engram_fitq2) |*state| state else return error.MissingFitq2Kernels;
+                const input_cols = n_cols * el.embed_head_dim;
+                if (matrix.desc.k_cols != input_cols) return error.InvalidFitq2ProjectionShape;
+                return matrix.submit(self.device, rk.q, &fitq.kernels, fitq.scratch, raw_q_sl.va, input_cols, dst_kv_va, matrix.desc.r_total, m_tokens, .{ .flush_doorbell = false });
+            },
+            .mxfp => |matrix| matrix,
+        };
         // Stage raw E4M3 + UE8M0 once from host_pinned into VRAM (reusing engram_emb_va) before sdot4
         // so the 64x128 GEMM never re-reads host_pinned over PCIe N_tiles times.
-        if (!self.is_metal and !el.wkv.is_mxfp4 and el.wkv.group_size == 32 and (el.wkv.k_cols & 31) == 0) {
+        if (!self.is_metal and !wkv.is_mxfp4 and wkv.group_size == 32 and (wkv.k_cols & 31) == 0) {
             if (rk.engram_copy_k) |copy_k| {
-                if (engramSdot4StagingScOff(m_tokens, n_cols, el.embed_head_dim, el.wkv.k_cols, raw_q_sl.size, raw_sc_sl.size, rk.engram_emb_size)) |sc_off| {
+                if (engramSdot4StagingScOff(m_tokens, n_cols, el.embed_head_dim, wkv.k_cols, raw_q_sl.size, raw_sc_sl.size, rk.engram_emb_size)) |sc_off| {
                     if (rk.mk_opt) |*mk| {
                         if (mk.mxfp8_w8a8_sdot4_64x128 != null) {
                             const q_u32: u32 = @intCast((@as(usize, m_tokens) * n_cols * el.embed_head_dim) >> 2);
@@ -2608,7 +2665,7 @@ pub const Runner = struct {
                                 self.device,
                                 rk.q,
                                 mk,
-                                el.wkv,
+                                wkv,
                                 rk.engram_emb_va,
                                 rk.engram_emb_va + sc_off,
                                 m_tokens,
@@ -2630,7 +2687,7 @@ pub const Runner = struct {
             .head_dim = el.embed_head_dim,
             .pad0 = 0,
         });
-        try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
+        try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
     }
 
     fn launchEngramSdot4IslandAllRanks(
@@ -2644,7 +2701,9 @@ pub const Runner = struct {
         const w = self.ranks.len;
         if (w < 2 or w > abi.HIX2_TP_MAX_WORLD) return false;
         const el0 = self.ranks[0].w.layers[li].engram orelse return false;
-        if (el0.wkv.is_mxfp4 or el0.wkv.group_size != 32 or (el0.wkv.k_cols & 31) != 0) return false;
+        if (el0.wkv != .mxfp) return false;
+        const wkv0 = el0.wkv.mxfp;
+        if (wkv0.is_mxfp4 or wkv0.group_size != 32 or (wkv0.k_cols & 31) != 0) return false;
         const er0 = self.ranks[0].w.engram orelse return false;
         const n_cols: u32 = @intCast(er0.layout.layers[el0.slot].n_hash_cols);
         const q_bytes: usize = @as(usize, m_tokens) * n_cols * el0.embed_head_dim;
@@ -2678,12 +2737,14 @@ pub const Runner = struct {
         var sc_offs: [abi.HIX2_TP_MAX_WORLD]usize = undefined;
         for (self.ranks, 0..) |*rk, ri| {
             const el = rk.w.layers[li].engram orelse return false;
-            if (el.wkv.is_mxfp4 or el.wkv.group_size != 32 or el.wkv.k_cols != el0.wkv.k_cols or el.embed_head_dim != el0.embed_head_dim or el.slot != el0.slot) return false;
+            if (el.wkv != .mxfp) return false;
+            const wkv = el.wkv.mxfp;
+            if (wkv.is_mxfp4 or wkv.group_size != 32 or wkv.k_cols != wkv0.k_cols or el.embed_head_dim != el0.embed_head_dim or el.slot != el0.slot) return false;
             const mk = if (rk.mk_opt) |*m| m else return false;
             if (mk.mxfp8_w8a8_sdot4_64x128 == null) return false;
             const raw_q_sl = rk.engram_raw_q_s[engram_buf_idx][el.slot];
             const raw_sc_sl = rk.engram_raw_sc_s[engram_buf_idx][el.slot];
-            const sc_off = engramSdot4StagingScOff(m_tokens, n_cols, el.embed_head_dim, el.wkv.k_cols, raw_q_sl.size, raw_sc_sl.size, rk.engram_emb_size) orelse return false;
+            const sc_off = engramSdot4StagingScOff(m_tokens, n_cols, el.embed_head_dim, wkv.k_cols, raw_q_sl.size, raw_sc_sl.size, rk.engram_emb_size) orelse return false;
             if (!gather_sc and rk.engram_copy_k == null) return false;
             if (((raw_q_sl.va | rk.engram_emb_va | raw_sc_sl.va | (rk.engram_emb_va + sc_off)) & 15) != 0) return false;
             if (raw_q_sl.va == rk.engram_emb_va or raw_sc_sl.va == rk.engram_emb_va + sc_off) return false;
@@ -2716,7 +2777,7 @@ pub const Runner = struct {
                 self.device,
                 rk.q,
                 &rk.mk_opt.?,
-                el.wkv,
+                el.wkv.mxfp,
                 rk.engram_emb_va,
                 rk.engram_emb_va + sc_offs[ri],
                 m_tokens,
@@ -3012,6 +3073,7 @@ pub const Runner = struct {
                     rk.host_wave_rids[pi] = switch (lay.experts) {
                         .hi2v6, .trellismx => le,
                         .mxfp => if (pager_opt) |ep| ep.expertVramSlot(li, le).? else le,
+                        .fitq2 => return error.InvalidFitq2ExpertDispatch,
                     };
                 } else {
                     rk.host_wave_rids[pi] = abi.HIX2_MOE_SKIP_EID;
@@ -3022,6 +3084,7 @@ pub const Runner = struct {
                 .hi2v6 => |eb| eb.n_experts_local,
                 .trellismx => |eb| eb.n_experts_local,
                 .mxfp => |eb| eb.n_vram_slots,
+                .fitq2 => return error.InvalidFitq2ExpertDispatch,
             };
             try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, plan.moe_inter_local, h, clamp_lim, rk.eids_va, n_exp_arg, pairs);
             if (w_end < uniq_n) try self.syncRank(rk);
@@ -3180,6 +3243,95 @@ pub const Runner = struct {
         }
     }
 
+    /// FITQ2 projection through `self.sub` (same three kernels as `fitq2_projection.Projection.submit`:
+    /// rotate+quantize activations, packed GEMV/GEMM, output unrotation).
+    fn submitFitq2Dense(
+        self: *const Runner,
+        rk: *const RankState,
+        fm: fitq2_projection.Projection,
+        kernels: *const fitq_loader_common.Fitq2Kernels,
+        scratch: fitq2_projection.Scratch,
+        x_va: u64,
+        x_stride: u32,
+        out_va: u64,
+        out_stride: u32,
+        tokens: u32,
+    ) !void {
+        if (tokens == 0) return;
+        if (!kernels.loaded) return error.MissingFitq2Kernels;
+        const k = fm.desc.k_cols;
+        const n = fm.desc.r_total;
+        if (k == 0 or n == 0 or x_stride < k or out_stride < n) return error.InvalidFitq2ProjectionShape;
+        if (fm.desc.rot_in > 1024) return error.UnsupportedFitq2Rotation; // would need 16 KiB LDS
+        const blocks = @as(usize, tokens) * ((@as(usize, k) + 127) / 128);
+        if (scratch.activation.size < @as(usize, tokens) * k or
+            scratch.scales.size < blocks * @sizeOf(f32) or scratch.sums.size < blocks * @sizeOf(i32))
+        {
+            return error.InsufficientFitq2ProjectionScratch;
+        }
+        try self.sub(rk, kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_va,
+            .sign_in_va = fm.desc.sign_in_va,
+            .out_i8_va = scratch.activation.va,
+            .out_sc_va = scratch.scales.va,
+            .out_sum_va = scratch.sums.va,
+            .n_rows = tokens,
+            .k_cols = k,
+            .rot_in = fm.desc.rot_in,
+            .x_stride = x_stride,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+            ._pad = 0,
+        });
+        const matmul = kernels.forCode(fm.desc.code);
+        if (tokens <= 4) {
+            try self.sub(rk, matmul.gemv_a8, .{ (n + 63) / 64, tokens, 1 }, .{ 64, 1, 1 }, abi.Hix2FitqGemvA8Args{
+                .x_i8_va = scratch.activation.va,
+                .x_sc_va = scratch.scales.va,
+                .x_sum_va = scratch.sums.va,
+                .desc_va = fm.desc_va,
+                .router_ids_va = 0,
+                .out_va = out_va,
+                .m_tokens = tokens,
+                .out_stride = out_stride,
+                .expert_mod = 1,
+                .x_src_div = 1,
+                .out_f32 = 0,
+                .use_slc = 0,
+            });
+        } else {
+            try self.sub(rk, matmul.gemm_a8, .{ (tokens + 31) / 32, (n + 63) / 64, 1 }, .{ 128, 1, 1 }, abi.Hix2FitqGemmA8Args{
+                .x_i8_va = scratch.activation.va,
+                .x_sc_va = scratch.scales.va,
+                .x_sum_va = scratch.sums.va,
+                .sorted_ids_va = 0,
+                .cta_info_va = 0,
+                .num_ctas_va = 0,
+                .descs_va = fm.desc_va,
+                .out_va = out_va,
+                .pairs = tokens,
+                .x_src_div = 1,
+                .out_stride = out_stride,
+                .expert_mod = 1,
+                .out_f32 = 0,
+                .split_k = 0,
+            });
+        }
+        if (fm.desc.rot_out > 1) {
+            try self.sub(rk, kernels.unrot_out, .{ (n + 511) / 512, tokens, 1 }, .{ 128, 1, 1 }, abi.Hix2FitqUnrotOutArgs{
+                .y_va = out_va,
+                .out_signs_va = fm.desc.out_signs_va,
+                .descs_va = 0,
+                .eids_va = 0,
+                .n_rows = tokens,
+                .n_cols = n,
+                .rot_out = fm.desc.rot_out,
+                .out_stride = out_stride,
+                .expert_mod = 0,
+                .is_f32 = 0,
+            });
+        }
+    }
+
     fn submitMat(
         self: *const Runner,
         rk: *const RankState,
@@ -3205,6 +3357,12 @@ pub const Runner = struct {
         out_stride_in: u32,
     ) !void {
         switch (mat) {
+            .fitq2 => |fm| {
+                const st = if (rk.dense_fitq2) |*state| state else return error.MissingFitq2Kernels;
+                // Callers hand over contiguous F16 activations [m_tokens, k_cols].
+                const out_ld: u32 = if (out_stride_in > 0) out_stride_in else fm.desc.r_total;
+                return self.submitFitq2Dense(rk, fm, &st.kernels, st.scratch, x_f16_va, fm.desc.k_cols, out_va, out_ld, m_tokens);
+            },
             .hi2v6 => |hm| {
                 const r = hm.desc.r_total;
                 const k_cols = hm.desc.k_cols;
@@ -4074,6 +4232,10 @@ pub const Runner = struct {
         _ = active_pairs_for_mxfp;
         const pairs = m_tokens * tk;
         switch (lay.experts) {
+            .fitq2 => |bank| {
+                const forward = if (rk.fitq2_expert_forward) |*state| state else return error.MissingFitq2Kernels;
+                try forward.submit(self.device, rk.q, bank, rk.norm_out_va, rids_va, rk.routed_out_va, m_tokens, tk, h, inter_loc, clamp_lim);
+            },
             .trellismx => |tb| {
                 try self.sub(rk, rk.k.trellis_input_boundary_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInputArgs{
                     .x_va = rk.norm_out_va,
@@ -4891,6 +5053,8 @@ pub const Runner = struct {
             try self.submitMat(rk, idxr.wk.?, main_dst_va, rk.x_i8_va, rk.x_sc_va, new_rows, idx_dst_va);
             if (can_record_patch) {
                 switch (idxr.wk.?) {
+                    // FITQ2 dense runs uncaptured until it has its own patch kinds (HANDOFF 18:45Z, item c).
+                    .fitq2 => return error.Fitq2GraphPatchUnsupported, // graphs are off while dense_fitq2 is set
                     .hi2v6 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_idx_wk_out, .owner = @intCast(owner), .ratio = ratio }),
                     .i8_blk => try recordPatch(patches_out, active_graph, .{
                         .ka_off = 0,
@@ -5912,13 +6076,14 @@ pub const Runner = struct {
                         in_vas[ri] = self.ranks[ri].engram_kv_shard_va;
                         out_vas[ri] = self.ranks[ri].engram_kv_va;
                     }
-                    if (!self.is_metal and m_tokens >= 64) {
-                        self.tp_group.?.allGatherRowsI8WireF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]) catch |err| switch (err) {
-                            error.UnsupportedTopology => try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]),
+                    const rows = el0.wkv.rows();
+                    if (el0.wkv == .mxfp and !self.is_metal and m_tokens >= 64) {
+                        self.tp_group.?.allGatherRowsI8WireF16Async(in_vas[0..w], out_vas[0..w], m_tokens, rows, self.tp_queues[0..w]) catch |err| switch (err) {
+                            error.UnsupportedTopology => try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, rows, self.tp_queues[0..w]),
                             else => return err,
                         };
                     } else {
-                        try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]);
+                        try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, rows, self.tp_queues[0..w]);
                     }
                 }
                 for (self.ranks) |*rk| {
@@ -7322,7 +7487,7 @@ pub const Runner = struct {
             const need_wave_host: bool = switch (lay0.experts) {
                 .hi2v6 => |eb| eb.offloaded,
                 .mxfp => |eb| eb.offloaded,
-                .trellismx => false,
+                .trellismx, .fitq2 => false,
             };
             const pairs = m_tokens * tk;
 
@@ -7330,6 +7495,7 @@ pub const Runner = struct {
                 const rk = &self.ranks[0];
                 const lay = &rk.w.layers[li];
                 switch (lay.experts) {
+                    .fitq2 => return error.UnsupportedFitq2DeepSeekBackend,
                     .trellismx => |tb| {
                         const inter_loc = tb.w1_rows_local;
                         const max_act_u = @min(pairs, ne);
@@ -7967,11 +8133,13 @@ pub const Runner = struct {
                         .hi2v6 => |eb| eb.n_experts_local,
                         .mxfp => |eb| eb.n_experts_local,
                         .trellismx => |eb| eb.n_experts_local,
+                        .fitq2 => |bank| bank.n_experts_local,
                     };
                     const is_ep: bool = switch (lay.experts) {
                         .hi2v6 => |eb| eb.is_ep,
                         .mxfp => |eb| eb.is_ep,
                         .trellismx => |eb| eb.is_ep,
+                        .fitq2 => |bank| bank.ep_world > 1,
                     };
                     var rids_va = rk.eids_va;
                     if (is_ep) {
@@ -7979,11 +8147,13 @@ pub const Runner = struct {
                             .hi2v6 => |eb| eb.ep_rank,
                             .mxfp => |eb| eb.ep_rank,
                             .trellismx => |eb| eb.ep_rank,
+                            .fitq2 => |bank| bank.ep_rank,
                         };
                         const ep_w: u32 = switch (lay.experts) {
                             .hi2v6 => |eb| eb.ep_world,
                             .mxfp => |eb| eb.ep_world,
                             .trellismx => |eb| eb.ep_world,
+                            .fitq2 => |bank| bank.ep_world,
                         };
                         try self.sub(rk, rk.k.ds41_ep_filter_routes.?, .{ (pairs + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EpFilterArgs{
                             .in_eids_va = rk.eids_va,
@@ -8066,6 +8236,7 @@ pub const Runner = struct {
                     .hi2v6 => |eb| eb.is_ep,
                     .mxfp => |eb| eb.is_ep,
                     .trellismx => |eb| eb.is_ep,
+                    .fitq2 => |bank| bank.ep_world > 1,
                 };
                 const accum_use_wave_wts = (!self.is_metal and !need_wave_host and lay0_is_ep);
                 var prestaged_ar2 = false;
@@ -8545,7 +8716,7 @@ pub const Runner = struct {
                     d.moe_w2_descs_va = eb.w2_descs_va;
                     if (li == 0) st.moe_w2_col_off = eb.w2_col_off;
                 },
-                .mxfp, .trellismx => return null,
+                .mxfp, .trellismx, .fitq2 => return null,
             }
             if (ds41_cfg.dsparkTargetSlotForLayer(mc, @intCast(li))) |tap_idx| {
                 if (st.dspark_taps_va != 0 and st.dspark_n_taps > 0) {
@@ -8555,6 +8726,7 @@ pub const Runner = struct {
             }
             if (!self.rcfg.allow_no_engram) {
                 if (lay.engram) |*el| {
+                    if (el.wkv != .mxfp) return null;
                     if (el.wkv_sharded) {
                         // Run TP-sharded Engram + allGatherRowsF16Async on host between megakernel slices.
                         out_ext_engram.* = true;
@@ -8564,8 +8736,8 @@ pub const Runner = struct {
                         d.engram_slot = @intCast(el.slot);
                         d.engram_n_hash_cols = @intCast(er.layout.layers[el.slot].n_hash_cols);
                         d.engram_head_dim = el.embed_head_dim;
-                        d.engram_wkv_q_va = el.wkv.q_va;
-                        d.engram_wkv_sc_va = el.wkv.sc_va;
+                        d.engram_wkv_q_va = el.wkv.mxfp.q_va;
+                        d.engram_wkv_sc_va = el.wkv.mxfp.sc_va;
                         d.engram_qk_weight_va = el.qk_weight_va;
                         d.engram_raw_q_va[0] = rk.engram_raw_q_s[0][el.slot].va;
                         d.engram_raw_q_va[1] = rk.engram_raw_q_s[1][el.slot].va;
@@ -8605,7 +8777,7 @@ pub const Runner = struct {
                 .head_dim = el.embed_head_dim,
                 .pad0 = 0,
             });
-            try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
+            try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv.mxfp, rk.engram_emb_va, m_tokens, dst_kv_va);
         }
         if (el0.wkv_sharded and self.ranks.len > 1) {
             const w = self.ranks.len;
@@ -8615,7 +8787,7 @@ pub const Runner = struct {
                 in_vas[ri] = self.ranks[ri].engram_kv_shard_va;
                 out_vas[ri] = self.ranks[ri].engram_kv_va;
             }
-            try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]);
+            try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.rows(), self.tp_queues[0..w]);
         }
         for (self.ranks) |*rk| {
             const el = rk.w.layers[li].engram.?;
@@ -8697,6 +8869,7 @@ pub const Runner = struct {
     fn isMegaEnabled(self: *const Runner, kv: *const KvState) bool {
         if (self.is_metal or kv.kv_ring_active) return false;
         const rk0 = &self.ranks[0];
+        if (rk0.engram_fitq2 != null or rk0.fitq2_expert_forward != null or rk0.dense_fitq2 != null) return false;
         if (rk0.w.quant_mode == .trellismx or rk0.w.has_offloaded_moe or rk0.w.expert_pager != null) return false;
         return switch (self.mega_mode) {
             .off => false,
@@ -8956,7 +9129,9 @@ pub const Runner = struct {
     ) !u32 {
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
-        const allow_graph = (self.spotlight == null) and !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1);
+        // FITQ2 dense runs eager until it has graph patch kinds (indexer wk output, see runKvPath).
+        const allow_graph = (self.spotlight == null) and !self.prof_phases and !rk0.w.has_offloaded_moe and
+            (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1) and rk0.dense_fitq2 == null;
         const graph_taps = (self.dspark_taps_va != 0);
         const use_graph = (allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
         const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or ((tokens.len >= 2 or use_graph) and self.ranks.len == 1)));
@@ -9146,7 +9321,7 @@ pub const Runner = struct {
             if (lr.len != tokens.len * rk0.w.mc.vocab_size) return error.LengthMismatch;
         }
         self.cancelPrefetchEngram();
-        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
+        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and rk0.dense_fitq2 == null and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
         const can_async_engram_v = (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null);
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;
@@ -10161,6 +10336,9 @@ test "deepseek41 isMegaEnabled keeps megakernel opt-in (.auto => false) and resp
     var ranks: [1]RankState = undefined;
     ranks[0].w = &w0;
     ranks[0].is_rdna2 = true;
+    ranks[0].engram_fitq2 = null;
+    ranks[0].fitq2_expert_forward = null;
+    ranks[0].dense_fitq2 = null;
     var kv: KvState = undefined;
     kv.kv_ring_active = false;
     var rn: Runner = undefined;
@@ -10193,6 +10371,12 @@ test "deepseek41 isMegaEnabled keeps megakernel opt-in (.auto => false) and resp
     try std.testing.expect(!rn.isMegaEnabled(&kv));
     w0.has_offloaded_moe = false;
     w0.expert_pager = @ptrFromInt(0x1000);
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    w0.expert_pager = null;
+    ranks[0].engram_fitq2 = .{ .kernels = .{}, .scratch = std.mem.zeroes(fitq2_projection.Scratch) };
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    ranks[0].engram_fitq2 = null;
+    ranks[0].fitq2_expert_forward = std.mem.zeroes(fitq2_experts.Forward);
     try std.testing.expect(!rn.isMegaEnabled(&kv));
 }
 
@@ -10488,6 +10672,44 @@ pub fn canBatchWoASoaFast(
         }
     }
     return true;
+}
+
+/// Widest K over a rank's FITQ2 dense projections (0 when it has none).
+fn denseFitq2MaxK(w: *const weights_mod.DeepSeek41Weights) u32 {
+    var k: u32 = 0;
+    const S = struct {
+        fn upd(acc: *u32, m: ?weights_mod.Ds41Mat) void {
+            if (m) |mm| if (mm == .fitq2) {
+                acc.* = @max(acc.*, mm.fitq2.desc.k_cols);
+            };
+        }
+    };
+    for (w.layers) |*lay| {
+        S.upd(&k, lay.wq_a);
+        S.upd(&k, lay.wq_b);
+        S.upd(&k, lay.wkv);
+        S.upd(&k, lay.wo_b);
+        for (lay.wo_a_groups) |g| S.upd(&k, g);
+        S.upd(&k, lay.shared_w1);
+        S.upd(&k, lay.shared_w3);
+        S.upd(&k, lay.shared_w2);
+        if (lay.compressor) |c| {
+            S.upd(&k, c.wkv);
+            S.upd(&k, c.wgate);
+        }
+        if (lay.indexer) |ix| {
+            S.upd(&k, ix.wq_b);
+            S.upd(&k, ix.weights_proj);
+            S.upd(&k, ix.wk);
+        }
+    }
+    return k;
+}
+
+fn denseFitq2ScratchBytes(m: usize, k: u32) usize {
+    if (k == 0) return 0;
+    const blocks = m * ((@as(usize, k) + 127) / 128);
+    return m * k + 2 * blocks * 4 + 3 * 256 + 4096;
 }
 
 test "canBatchWoASoaFast gating" {

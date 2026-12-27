@@ -646,6 +646,7 @@ __device__ __forceinline__ void fitq2_quant_a8_blk128_impl(const Hix2FitqQuantA8
         });
 }
 
+template<bool RoundClamped = false>
 __device__ __forceinline__ void fitq2_swiglu_load_unrot128_group(
     G_CPTR(uint16_t) gp,
     G_CPTR(uint16_t) up,
@@ -659,7 +660,8 @@ __device__ __forceinline__ void fitq2_swiglu_load_unrot128_group(
     uint32_t k_cols,
     uint32_t col_base,
     uint32_t lane,
-    float (&out4)[4]) {
+    float (&out4)[4],
+    float limit = 0.0f) {
     const uint32_t col = col_base + lane * 4u;
     float g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -691,13 +693,22 @@ __device__ __forceinline__ void fitq2_swiglu_load_unrot128_group(
     const uint32_t isw = (w2_rot_in > 1u && w2_isig != nullptr && col + 3u < k_cols) ? w2_isig[col >> 5] : 0u;
     #pragma unroll
     for (uint32_t i = 0u; i < 4u; ++i) {
-        const float gv = g[i];
-        float v = (gv / (1.0f + expf(-gv))) * u[i];
+        float gv = g[i];
+        float uv = u[i];
+        if constexpr (RoundClamped) {
+            if (limit > 0.0f) {
+                gv = fminf(gv, limit);
+                uv = fminf(fmaxf(uv, -limit), limit);
+            }
+        }
+        float v = (gv / (1.0f + expf(-gv))) * uv;
+        if constexpr (RoundClamped) v = hix2_round_f16_f(v);
         if (w2_rot_in > 1u && w2_isig != nullptr) v = hix2_apply_sign_word(v, isw, col + i);
         out4[i] = v;
     }
 }
 
+template<bool RoundClamped = false>
 __device__ __forceinline__ void fitq2_swiglu_quant_a8_blk128_core(
     uint64_t gate_up_va,
     uint64_t out_i8_va,
@@ -715,7 +726,8 @@ __device__ __forceinline__ void fitq2_swiglu_quant_a8_blk128_core(
     bool up_separate,
     G_CPTR(uint32_t) w2_isig,
     uint32_t w2_rot_in,
-    uint32_t tid) {
+    uint32_t tid,
+    float limit = 0.0f) {
     G_CPTR(uint16_t) gp = reinterpret_cast<G_CPTR(uint16_t)>(gate_up_va) + static_cast<uint64_t>(p) * stride;
     G_CPTR(uint16_t) up = gp + k_cols;
     G_PTR(uint32_t) out_w = reinterpret_cast<G_PTR(uint32_t)>(out_i8_va) +
@@ -731,14 +743,17 @@ __device__ __forceinline__ void fitq2_swiglu_quant_a8_blk128_core(
         for (uint32_t kb = wave; kb < k_blk; kb += 8u) {
             const uint32_t col = kb * 128u + lane * 4u;
             float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            fitq2_swiglu_load_unrot128_group(
+            fitq2_swiglu_load_unrot128_group<RoundClamped>(
                 gp, up, gate_osig, gate_rot_out, up_osig, up_osig_bit_off, up_rot_out,
-                w2_isig, w2_rot_in, k_cols, kb * 128u, lane, v);
+                w2_isig, w2_rot_in, k_cols, kb * 128u, lane, v, limit);
             if (w2_rot_in == 128u) hix2_fwht_block_wave32_regs(v, lane, 128u);
             kir_quantize_blk128_wave32(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
         }
         return;
     }
+
+    // The clamped entry point is used with wave-local rotations only.
+    if constexpr (RoundClamped) return;
 
     if (gate_rot_out <= 128u && up_rot_out <= 128u &&
         (w2_rot_in == 256u || w2_rot_in == 512u || w2_rot_in == 1024u) &&
@@ -768,7 +783,8 @@ __device__ __forceinline__ void fitq2_swiglu_quant_a8_blk128_core(
         dyn_lds, out_w, out_sc_row, out_sum_row, k_cols, w2_rot_in, (w2_rot_in > 1u), tid);
 }
 
-__device__ __forceinline__ void fitq2_swiglu_quant_a8_blk128_impl(const Hix2FitqSwigluQuantA8Args& args) {
+template<bool RoundClamped = false>
+__device__ __forceinline__ void fitq2_swiglu_quant_a8_blk128_impl(const Hix2FitqSwigluQuantA8Args& args, float limit = 0.0f) {
     const uint32_t p = static_cast<uint32_t>(blockIdx.x);
     if (p >= args.n_pairs) return;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
@@ -808,11 +824,11 @@ __device__ __forceinline__ void fitq2_swiglu_quant_a8_blk128_impl(const Hix2Fitq
         w2_isig = (d2->sign_in_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(d2->sign_in_va) : nullptr;
     }
 
-    fitq2_swiglu_quant_a8_blk128_core(
+    fitq2_swiglu_quant_a8_blk128_core<RoundClamped>(
         args.gate_up_va, args.out_i8_va, args.out_sc_va, args.out_sum_va,
         p, k_cols, k_blk, stride,
         w13_osig, w13_rot_out, w13_osig, k_cols, w13_rot_out, false,
-        w2_isig, w2_rot_in, tid);
+        w2_isig, w2_rot_in, tid, limit);
 }
 
 __device__ __forceinline__ void fitq2_swiglu_quant_a8_blk128_dual_impl(const Hix2FitqSwigluDualQuantA8Args& args) {

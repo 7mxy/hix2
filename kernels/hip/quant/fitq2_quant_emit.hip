@@ -75,6 +75,11 @@ void hix2_fitq2_swiglu_quant_a8_blk128(Hix2FitqSwigluQuantA8Args args) {
 }
 
 extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq2_clamped_swiglu_quant_a8_blk128(Hix2FitqClampedSwigluQuantA8Args args) {
+    hix2_kir::fitq2_swiglu_quant_a8_blk128_impl<true>(args.swiglu, args.limit);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq2_swiglu_quant_a8_blk128_dual(Hix2FitqSwigluDualQuantA8Args args) {
     hix2_kir::fitq2_swiglu_quant_a8_blk128_dual_impl(args);
 }

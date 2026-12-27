@@ -686,6 +686,12 @@ struct Hix2FitqSwigluQuantA8Args {
     uint32_t gate_up_stride; /* 0 => 2 * k_cols */
 };
 
+struct Hix2FitqClampedSwigluQuantA8Args {
+    struct Hix2FitqSwigluQuantA8Args swiglu;
+    float limit;
+    uint32_t _pad;
+};
+
 struct Hix2FitqUnrotOutArgs {
     uint64_t y_va;         /* uint16_t or float [n_rows, out_stride] (in-place) */
     uint64_t out_signs_va; /* uint32_t[ceil(n_cols/32)], or 0 (dense path) */
@@ -1071,6 +1077,7 @@ static_assert(sizeof(struct Hix2FitqDesc) == 64, "Hix2FitqDesc size");
 static_assert(sizeof(struct Hix2FitqQuantA8Args) == 56, "Hix2FitqQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqQuantA8Blk128Args) == 64, "Hix2FitqQuantA8Blk128Args size");
 static_assert(sizeof(struct Hix2FitqSwigluQuantA8Args) == 72, "Hix2FitqSwigluQuantA8Args size");
+static_assert(sizeof(struct Hix2FitqClampedSwigluQuantA8Args) == 80, "Hix2FitqClampedSwigluQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqUnrotOutArgs) == 56, "Hix2FitqUnrotOutArgs size");
 static_assert(sizeof(struct Hix2FitqMoeUnrotReduceArgs) == 88, "Hix2FitqMoeUnrotReduceArgs size");
 static_assert(sizeof(struct Hix2FitqGemvA8Args) == 72, "Hix2FitqGemvA8Args size");

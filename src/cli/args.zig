@@ -1305,7 +1305,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --ref <path>                      Reference tensor/binary path
             \\  --prefill-len <n>                 Prefill test length (default: 16384)
             \\  --prefill-chunk <32..2048>        Prefill chunk size
-            \\  --golden-dir <dir>                Golden dir (lfm3; qwen4-vision requires --model <local-hf-checkpoint-dir> with config.json)
+            \\  --golden-dir <dir>                Golden dir (lfm3, qwen4-vision) or DS4.1 FITQ2 expert fixture (fitq2)
             \\  --vision-golden-dir <dir>         LFM3 vision golden directory
             \\  --video-golden-dir <dir>          LFM3 video golden directory
             \\  --audio-golden-dir <dir>          LFM3 audio golden directory

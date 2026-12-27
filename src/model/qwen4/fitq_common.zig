@@ -190,6 +190,32 @@ pub fn measurePageBytesPerLayer(
     return res.pb_per_layer;
 }
 
+pub fn readPageBytesPerLayerForTp(
+    comptime SourceT: type,
+    allocator: std.mem.Allocator,
+    src: *const SourceT,
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    opts: CodecOptions,
+) ![]usize {
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const sh_off = try types.Qwen4ShardingPlan.initWithOptions(mc, w, tp_rank, .{
+        .allow_hc_shard = true,
+        .allow_moe_ep = false,
+    });
+    return try measurePageBytesPerLayer(SourceT, allocator, src, mc, sh_off, opts);
+}
+
+pub fn xorshift32(state: *u32) u32 {
+    var x = state.*;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    state.* = x;
+    return x;
+}
+
 pub fn hasMtpRecords(comptime SourceT: type, src: *const SourceT) bool {
     return src.hasRecord("mtp.fc_embedding.weight") or src.hasRecord("mtp.fc_embedding");
 }

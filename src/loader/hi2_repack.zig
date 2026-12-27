@@ -2,6 +2,7 @@ const std = @import("std");
 const abi = @import("abi");
 const codebooks = @import("codebooks");
 const util = @import("util");
+const fwht_host = @import("fwht_host.zig");
 
 /// Normative Lloyd-Max unit Gaussian FP16 levels (ascending order),
 /// exact bit-for-bit match to `hi2/format_v4.py`.
@@ -402,26 +403,12 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
 // FP64 CPU Reference Oracle (Quality-First Bit-Exact Verification)
 // ---------------------------------------------------------------------------
 
-fn pwSignF64(seed: u32, idx: u32) f64 {
-    const h = (seed ^ idx) *% abi.HIX2_HASH_MUL;
-    return if ((h & 0x8000_0000) != 0) -1.0 else 1.0;
+inline fn pwSignF64(seed: u32, idx: u32) f64 {
+    return fwht_host.pwSgnF64(idx, seed);
 }
 
 fn fwht128InplaceF64(tile: *[128]f64) void {
-    const inv_sqrt128: f64 = 1.0 / @sqrt(128.0);
-    var step: usize = 1;
-    while (step < 128) : (step <<= 1) {
-        var i: usize = 0;
-        while (i < 128) : (i += step * 2) {
-            for (0..step) |k| {
-                const a = tile[i + k];
-                const b = tile[i + k + step];
-                tile[i + k] = a + b;
-                tile[i + k + step] = a - b;
-            }
-        }
-    }
-    for (0..128) |j| tile[j] *= inv_sqrt128;
+    fwht_host.fwhtOrthoInplaceF64(tile);
 }
 
 const f16BitsToF64 = util.common.f16BitsToF64;

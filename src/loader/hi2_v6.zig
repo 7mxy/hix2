@@ -1,4 +1,5 @@
 const std = @import("std");
+const fwht_host = @import("fwht_host.zig");
 
 pub const TILE_H_V6: u32 = 16;
 pub const TILE_W_V6: u32 = 16;
@@ -396,32 +397,10 @@ pub fn decodeTilesV6(
     return out;
 }
 
-pub fn pwSgnF64(idx: u32, seed: u32) f64 {
-    const h: u32 = (seed ^ idx) *% HASH_MUL;
-    return if ((h >> 31) != 0) -1.0 else 1.0;
-}
+pub const pwSgnF64 = fwht_host.pwSgnF64;
 
 pub fn fwhtTileInplaceF64(vec: []f64, tile: u16) void {
-    const t: usize = tile;
-    std.debug.assert((vec.len % t) == 0 and std.math.isPowerOfTwo(t));
-    const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(t)));
-    var blk: usize = 0;
-    while (blk < vec.len) : (blk += t) {
-        const s = vec[blk..][0..t];
-        var n: usize = 1;
-        while (n < t) : (n *= 2) {
-            var i: usize = 0;
-            while (i < t) : (i += 2 * n) {
-                for (0..n) |j| {
-                    const a = s[i + j];
-                    const b = s[i + n + j];
-                    s[i + j] = a + b;
-                    s[i + n + j] = a - b;
-                }
-            }
-        }
-        for (s) |*v| v.* *= scale;
-    }
+    fwht_host.fwhtBlocksInplaceF64(vec, tile);
 }
 
 /// Applies `unrot_output_1d_v5` across axis 0 (`rows`) of a `[rows, cols]` row-major `f64` matrix.

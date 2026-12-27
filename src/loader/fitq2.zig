@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const abi = @import("abi");
 const fitq = @import("fitq.zig");
+const fwht_host = @import("fwht_host.zig");
 
 const is_linux = builtin.os.tag == .linux;
 const linux = if (is_linux) std.os.linux else struct {};
@@ -283,9 +284,7 @@ pub fn plain8Weight(u: u8, s_row: f32) f32 {
 }
 
 /// Sign bit `i` from an LSB-first u32 sign stream: `1` means multiply by `-1`.
-pub fn signBit(bits: []const u8, i: usize) u1 {
-    return @truncate(wordAt(bits, i / 32) >> @intCast(i % 32));
-}
+pub const signBit = fwht_host.signBitFromBytes;
 
 /// Decodes a FITQ 2.0 matrix (non-null `c`: input-major `[K/16, N/16, W]`; null: `plain8` `[N, K]`) to `[N, K]`.
 pub fn decodeMatrixRotated(
@@ -331,22 +330,7 @@ pub fn decodeMatrixRotated(
 }
 
 /// Orthonormal Sylvester FWHT on one block of length `b` at element `stride`, in FP64.
-pub fn hadamardF64(x: []f64, b: usize, stride: usize) void {
-    var h: usize = 1;
-    while (h < b) : (h *= 2) {
-        var i: usize = 0;
-        while (i < b) : (i += 2 * h) {
-            for (i..i + h) |j| {
-                const a = x[j * stride];
-                const d = x[(j + h) * stride];
-                x[j * stride] = a + d;
-                x[(j + h) * stride] = a - d;
-            }
-        }
-    }
-    const root = @sqrt(@as(f64, @floatFromInt(b)));
-    for (0..b) |j| x[j * stride] /= root;
-}
+pub const hadamardF64 = fwht_host.fwhtStridedDivInplaceF64;
 
 /// Decodes a FITQ 2.0 matrix to original basis `[N, K]`: rotated FP32, FP64 FWHT + signs, single FP32 round.
 pub fn decodeMatrixOriginal(

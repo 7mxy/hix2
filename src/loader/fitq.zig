@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fwht_host = @import("fwht_host.zig");
 
 pub const FORMAT_MAGIC: [4]u8 = "FITQ".*;
 pub const CONTAINER_VERSION_1: u32 = 1;
@@ -455,36 +456,9 @@ pub inline fn packedWeightF32(code: CodeType, q: u8, unit: f32, s_row_f16: u16) 
 }
 
 /// In-place Sylvester Hadamard transform in fp64 on blocks of size `b` (§7.1).
-pub fn hadamardBlocksInplaceF64(vec: []f64, b: u32) !void {
-    if (b <= 1) return;
-    if (!isPowerOfTwoU32(b) or (vec.len % b) != 0) return error.InvalidHadamardBlock;
-    const bs: usize = @intCast(b);
-    const inv_sqrt_b: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(bs)));
-    var blk0: usize = 0;
-    while (blk0 < vec.len) : (blk0 += bs) {
-        const sl = vec[blk0 .. blk0 + bs];
-        var h: usize = 1;
-        while (h < bs) : (h <<= 1) {
-            var i: usize = 0;
-            while (i < bs) : (i += h * 2) {
-                for (0..h) |j| {
-                    const a = sl[i + j];
-                    const c = sl[i + j + h];
-                    sl[i + j] = a + c;
-                    sl[i + j + h] = a - c;
-                }
-            }
-        }
-        for (sl) |*v| v.* *= inv_sqrt_b;
-    }
-}
+pub const hadamardBlocksInplaceF64 = fwht_host.fwhtBlocksInplaceCheckedF64;
 
-pub fn applySignBitsInplaceF64(vec: []f64, sign_words: []const u32) void {
-    for (vec, 0..) |*v, idx| {
-        const bit = (sign_words[idx >> 5] >> @intCast(idx & 31)) & 1;
-        if (bit != 0) v.* = -v.*;
-    }
-}
+pub const applySignBitsInplaceF64 = fwht_host.applySignBitsInplaceF64;
 
 /// Unrotates rotated matrix `w_rot` (`[n_rows, k_cols]`) into `w_out` per §7.2 & §7.4 in fp64,
 /// rounding once to fp32.

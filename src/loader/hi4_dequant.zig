@@ -7,6 +7,7 @@
 //! `hi2.transform.unrot_1d` (in-row normalized FWHT-128 and Rademacher signs).
 
 const std = @import("std");
+const fwht_host = @import("fwht_host.zig");
 
 pub const Params = struct {
     rows: usize,
@@ -27,7 +28,7 @@ pub const Parts = struct {
     esc_col_scale: ?[]const u8 = null,
 };
 
-const fwht_scale: f32 = 0.08838834764831845; // 1 / sqrt(128)
+const fwht128 = fwht_host.fwht128InplaceF32;
 
 fn checkLen(what: []const u8, actual: usize, expected: usize) !void {
     if (actual != expected) {
@@ -72,23 +73,6 @@ pub fn e4m3ToF32(b: u8) f32 {
         v = (1.0 + @as(f32, @floatFromInt(m)) * 0.125) * std.math.pow(f32, 2.0, @floatFromInt(exp));
     }
     return if (neg) -v else v;
-}
-
-fn fwht128(v: *[128]f32) void {
-    var len: usize = 1;
-    while (len < 128) : (len *= 2) {
-        var i: usize = 0;
-        while (i < 128) : (i += 2 * len) {
-            var j: usize = 0;
-            while (j < len) : (j += 1) {
-                const a = v[i + j];
-                const b = v[i + j + len];
-                v[i + j] = a + b;
-                v[i + j + len] = a - b;
-            }
-        }
-    }
-    for (v) |*x| x.* *= fwht_scale;
 }
 
 fn applyRotation(row: []f32, rot_signs: []const u8) void {

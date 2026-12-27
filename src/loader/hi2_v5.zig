@@ -2,6 +2,7 @@ const std = @import("std");
 const abi = @import("abi");
 const codebooks = @import("codebooks");
 const util = @import("util");
+const fwht_host = @import("fwht_host.zig");
 
 /// HI2 v5.0 (`hi2v5`) loader, byte-lane wire packer/unpacker, `R_GROUP=64` K-first repacker,
 /// compact `HI2BLOB2` container + TP sharding, `int8row` gather helper, and FP64 reference oracle.
@@ -954,28 +955,11 @@ pub const EvalModeV5 = enum {
     a16,
 };
 
-fn pwSignF64(seed: u32, idx: u32) f64 {
-    const h = (seed ^ idx) *% abi.HIX2_HASH_MUL;
-    return if ((h & 0x8000_0000) != 0) -1.0 else 1.0;
+inline fn pwSignF64(seed: u32, idx: u32) f64 {
+    return fwht_host.pwSgnF64(idx, seed);
 }
 
-fn fwhtOrthoInplaceF64(tile: []f64) void {
-    const n = tile.len;
-    const inv_sqrt_n: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(n)));
-    var step: usize = 1;
-    while (step < n) : (step <<= 1) {
-        var i: usize = 0;
-        while (i < n) : (i += step * 2) {
-            for (0..step) |k| {
-                const a = tile[i + k];
-                const b = tile[i + k + step];
-                tile[i + k] = a + b;
-                tile[i + k + step] = a - b;
-            }
-        }
-    }
-    for (tile) |*v| v.* *= inv_sqrt_n;
-}
+const fwhtOrthoInplaceF64 = fwht_host.fwhtOrthoInplaceF64;
 
 fn roundHalfToEvenF64(x: f64) f64 {
     const f = @floor(x);

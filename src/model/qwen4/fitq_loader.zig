@@ -62,12 +62,8 @@ pub fn readFitqPageBytesPerLayer(
     if (mc.n_routed_experts == 0) return null;
     var opened = try openFitqAndLoadConfig(allocator, fitq_path);
     defer opened.ff.deinit();
-    const w: u32 = @max(@as(u32, 1), tp_world);
-    const sh_off = try types.Qwen4ShardingPlan.initWithOptions(mc, w, tp_rank, .{
-        .allow_hc_shard = true,
-        .allow_moe_ep = false,
-    });
-    return try measureFitqPageBytesPerLayer(allocator, &opened.ff, mc, sh_off);
+    const src = Fitq1Source{ .ff = &opened.ff };
+    return try fitq_common.readPageBytesPerLayerForTp(Fitq1Source, allocator, &src, mc, tp_world, tp_rank, v1_codec_opts);
 }
 
 pub fn computeFitqColdRamNoSpillBytes(
@@ -205,14 +201,7 @@ pub fn initFromFitqShardedEx(
     );
 }
 
-fn synthXs32(state: *u32) u32 {
-    var x = state.*;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    state.* = x;
-    return x;
-}
+const synthXs32 = fitq_common.xorshift32;
 
 /// Writes a self-contained synthetic Qwen4 FITQ v1 checkpoint (`config.json` + `model.fitq`)
 /// with mixed `t2`/`t2p5`/`t3` routed experts, `rot_in=128`, `rot_out=128`, `sign_in`, `out_signs`,

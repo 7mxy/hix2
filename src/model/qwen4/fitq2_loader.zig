@@ -54,12 +54,8 @@ pub fn readFitq2PageBytesPerLayer(
     if (mc.n_routed_experts == 0) return null;
     var opened = try openFitq2HeaderAndConfig(allocator, fitq2_path);
     defer opened.hdr.deinit();
-    const w: u32 = @max(@as(u32, 1), tp_world);
-    const sh_off = try types.Qwen4ShardingPlan.initWithOptions(mc, w, tp_rank, .{
-        .allow_hc_shard = true,
-        .allow_moe_ep = false,
-    });
-    return try measureFitq2PageBytesPerLayer(allocator, &opened.hdr.head, mc, sh_off);
+    const src = Fitq2Source{ .head = &opened.hdr.head };
+    return try fitq_common.readPageBytesPerLayerForTp(Fitq2Source, allocator, &src, mc, tp_world, tp_rank, v2_codec_opts);
 }
 
 pub fn computeFitq2ColdRamNoSpillBytes(
@@ -161,14 +157,7 @@ pub fn initFromFitq2ShardedEx(
 // Synthetic FITQ 2.0 Qwen4 unit tests (CPU-only mock HAL)
 // ---------------------------------------------------------------------------
 
-fn synthXs32(state: *u32) u32 {
-    var x = state.*;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    state.* = x;
-    return x;
-}
+const synthXs32 = fitq_common.xorshift32;
 
 fn writeCanonicalManifestAndShard(
     allocator: std.mem.Allocator,

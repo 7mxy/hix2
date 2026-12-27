@@ -164,21 +164,37 @@ pub const FitqExpertSpec = struct {
     w2: FitqSliceSpec,
 };
 
-pub fn computeFitqExpertSlabBytes(ex: FitqExpertLayout) !usize {
-    const m13 = try SliceRelMeta.parseFitq(ex.w13, 0);
+fn computeExpertSlabBytesFor(
+    comptime ExpertLayoutT: type,
+    comptime parseFn: anytype,
+    ex: ExpertLayoutT,
+) !usize {
+    const m13 = try parseFn(ex.w13, 0);
     const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
-    const m2 = try SliceRelMeta.parseFitq(ex.w2, w2_base);
+    const m2 = try parseFn(ex.w2, w2_base);
     const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
     return std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
 }
 
-pub fn computeFitqLayerPageBytes(experts: []const FitqExpertLayout) !usize {
+fn computeLayerPageBytesFor(
+    comptime ExpertLayoutT: type,
+    comptime parseFn: anytype,
+    experts: []const ExpertLayoutT,
+) !usize {
     if (experts.len == 0) return error.InvalidArgs;
     var max_slab: usize = 256;
     for (experts) |ex| {
-        max_slab = @max(max_slab, try computeFitqExpertSlabBytes(ex));
+        max_slab = @max(max_slab, try computeExpertSlabBytesFor(ExpertLayoutT, parseFn, ex));
     }
     return max_slab;
+}
+
+pub fn computeFitqExpertSlabBytes(ex: FitqExpertLayout) !usize {
+    return computeExpertSlabBytesFor(FitqExpertLayout, SliceRelMeta.parseFitq, ex);
+}
+
+pub fn computeFitqLayerPageBytes(experts: []const FitqExpertLayout) !usize {
+    return computeLayerPageBytesFor(FitqExpertLayout, SliceRelMeta.parseFitq, experts);
 }
 
 pub const Hi2V7SliceLayout = struct {
@@ -403,20 +419,11 @@ pub fn hi2V7LayoutFromHeader(
 }
 
 pub fn computeHi2V7ExpertSlabBytes(ex: Hi2V7ExpertLayout) !usize {
-    const m13 = try SliceRelMeta.parseHi2V7(ex.w13, 0);
-    const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
-    const m2 = try SliceRelMeta.parseHi2V7(ex.w2, w2_base);
-    const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
-    return std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
+    return computeExpertSlabBytesFor(Hi2V7ExpertLayout, SliceRelMeta.parseHi2V7, ex);
 }
 
 pub fn computeHi2V7LayerPageBytes(experts: []const Hi2V7ExpertLayout) !usize {
-    if (experts.len == 0) return error.InvalidArgs;
-    var max_slab: usize = 256;
-    for (experts) |ex| {
-        max_slab = @max(max_slab, try computeHi2V7ExpertSlabBytes(ex));
-    }
-    return max_slab;
+    return computeLayerPageBytesFor(Hi2V7ExpertLayout, SliceRelMeta.parseHi2V7, experts);
 }
 
 var spill_tmp_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
@@ -2331,51 +2338,49 @@ pub const SliceRelMeta = struct {
         const outer_svh_post_unrot = (layout.rot_out == 128 and outer_svh);
 
         var cur: u64 = 0;
+        const OptRel = struct { copy_len: usize, rel: u64 };
+        const allocOpt = struct {
+            inline fn next(cur_ptr: *u64, base: u64, fixed_va: u64, len: usize) OptRel {
+                const copy_len: usize = if (fixed_va == 0) len else 0;
+                const rel: u64 = if (copy_len > 0) base + cur_ptr.* else 0;
+                cur_ptr.* += std.mem.alignForward(u64, copy_len, 64);
+                return .{ .copy_len = copy_len, .rel = rel };
+            }
+        }.next;
+
         const codes_rel = base_rel + cur;
         cur += std.mem.alignForward(u64, layout.codes_len, 64);
-
-        const rs_copy_len: usize = if (layout.fixed_row_scale_va == 0) layout.row_scale_len else 0;
-        const rs_rel = if (rs_copy_len > 0) base_rel + cur else 0;
-        cur += std.mem.alignForward(u64, rs_copy_len, 64);
-
-        const sm_copy_len: usize = if (layout.fixed_qad_scale_mult_va == 0) layout.qad_scale_mult_len else 0;
-        const sm_rel = if (sm_copy_len > 0) base_rel + cur else 0;
-        cur += std.mem.alignForward(u64, sm_copy_len, 64);
-
-        const post_copy_len: usize = if (outer_svh_post_unrot and layout.qad_scale_mult_len > 0 and layout.fixed_post_unrot_scale_va == 0)
-            layout.row_scale_len
-        else
-            0;
-        const post_rel = if (post_copy_len > 0) base_rel + cur else 0;
-        cur += std.mem.alignForward(u64, post_copy_len, 64);
-
-        const exp_copy_len: usize = if (layout.fixed_exp_u4_va == 0) layout.exp_u4_len else 0;
-        const exp_rel = if (exp_copy_len > 0) base_rel + cur else 0;
-        cur += std.mem.alignForward(u64, exp_copy_len, 64);
-
-        const oi_copy_len: usize = if (layout.fixed_out_idx_va == 0) layout.out_idx_len else 0;
-        const oi_rel = if (oi_copy_len > 0) base_rel + cur else 0;
-        cur += std.mem.alignForward(u64, oi_copy_len, 64);
-
-        const ow_copy_len: usize = if (layout.fixed_out_w_va == 0) layout.out_w_len else 0;
-        const ow_rel = if (ow_copy_len > 0) base_rel + cur else 0;
-        cur += std.mem.alignForward(u64, ow_copy_len, 64);
-
-        const os_copy_len: usize = if (layout.fixed_out_scale_va == 0) layout.out_scale_len else 0;
-        const os_rel = if (os_copy_len > 0) base_rel + cur else 0;
-        cur += std.mem.alignForward(u64, os_copy_len, 64);
-
-        const ds_copy_len: usize = if (layout.fixed_draft_scale_va == 0) layout.draft_scale_len else 0;
-        const ds_rel = if (ds_copy_len > 0) base_rel + cur else 0;
-        cur += std.mem.alignForward(u64, ds_copy_len, 64);
-
-        const dz_copy_len: usize = if (layout.fixed_draft_zp_va == 0) layout.draft_zp_len else 0;
-        const dz_rel = if (dz_copy_len > 0) base_rel + cur else 0;
-        cur += std.mem.alignForward(u64, dz_copy_len, 64);
-
-        const ics_copy_len: usize = if (layout.fixed_inv_col_scale_va == 0) layout.inv_col_scale_len else 0;
-        const ics_rel = if (ics_copy_len > 0) base_rel + cur else 0;
-        cur += std.mem.alignForward(u64, ics_copy_len, 64);
+        const rs = allocOpt(&cur, base_rel, layout.fixed_row_scale_va, layout.row_scale_len);
+        const sm = allocOpt(&cur, base_rel, layout.fixed_qad_scale_mult_va, layout.qad_scale_mult_len);
+        const post_raw_len: usize = if (outer_svh_post_unrot and layout.qad_scale_mult_len > 0) layout.row_scale_len else 0;
+        const post = allocOpt(&cur, base_rel, layout.fixed_post_unrot_scale_va, post_raw_len);
+        const exp_a = allocOpt(&cur, base_rel, layout.fixed_exp_u4_va, layout.exp_u4_len);
+        const oi = allocOpt(&cur, base_rel, layout.fixed_out_idx_va, layout.out_idx_len);
+        const ow = allocOpt(&cur, base_rel, layout.fixed_out_w_va, layout.out_w_len);
+        const os = allocOpt(&cur, base_rel, layout.fixed_out_scale_va, layout.out_scale_len);
+        const ds = allocOpt(&cur, base_rel, layout.fixed_draft_scale_va, layout.draft_scale_len);
+        const dz = allocOpt(&cur, base_rel, layout.fixed_draft_zp_va, layout.draft_zp_len);
+        const ics = allocOpt(&cur, base_rel, layout.fixed_inv_col_scale_va, layout.inv_col_scale_len);
+        const rs_copy_len = rs.copy_len;
+        const rs_rel = rs.rel;
+        const sm_copy_len = sm.copy_len;
+        const sm_rel = sm.rel;
+        const post_copy_len = post.copy_len;
+        const post_rel = post.rel;
+        const exp_copy_len = exp_a.copy_len;
+        const exp_rel = exp_a.rel;
+        const oi_copy_len = oi.copy_len;
+        const oi_rel = oi.rel;
+        const ow_copy_len = ow.copy_len;
+        const ow_rel = ow.rel;
+        const os_copy_len = os.copy_len;
+        const os_rel = os.rel;
+        const ds_copy_len = ds.copy_len;
+        const ds_rel = ds.rel;
+        const dz_copy_len = dz.copy_len;
+        const dz_rel = dz.rel;
+        const ics_copy_len = ics.copy_len;
+        const ics_rel = ics.rel;
 
         return .{
             .codes_copy_len = layout.codes_len,
@@ -2914,42 +2919,35 @@ const Qwen4Format = struct {
         }
     }
 
-    fn parseLayerMetas(allocator: std.mem.Allocator, blobs: BlobSet, l: usize, n_exp: usize) !struct { metas: []ExpertRelMeta, page_bytes: usize } {
+    const ParsedLayerMetas = struct { metas: []ExpertRelMeta, page_bytes: usize };
+
+    fn parseLayoutLayerMetas(
+        comptime ExpertLayoutT: type,
+        comptime parseFn: anytype,
+        allocator: std.mem.Allocator,
+        experts: []const ExpertLayoutT,
+        n_exp: usize,
+    ) !ParsedLayerMetas {
+        if (experts.len != n_exp) return error.LengthMismatch;
+        const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
+        errdefer allocator.free(metas_l);
+        var max_slab_l: usize = 256;
+        for (0..n_exp) |e| {
+            const m13 = try parseFn(experts[e].w13, 0);
+            const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
+            const m2 = try parseFn(experts[e].w2, w2_base);
+            const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
+            const slab_b = std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
+            metas_l[e] = .{ .w13 = m13, .w2 = m2, .slab_bytes = slab_b };
+            max_slab_l = @max(max_slab_l, raw_end);
+        }
+        return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
+    }
+
+    fn parseLayerMetas(allocator: std.mem.Allocator, blobs: BlobSet, l: usize, n_exp: usize) !ParsedLayerMetas {
         switch (blobs) {
-            .hi2v7 => |layers_src| {
-                const src = layers_src[l];
-                if (src.experts.len != n_exp) return error.LengthMismatch;
-                const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
-                errdefer allocator.free(metas_l);
-                var max_slab_l: usize = 256;
-                for (0..n_exp) |e| {
-                    const m13 = try SliceRelMeta.parseHi2V7(src.experts[e].w13, 0);
-                    const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
-                    const m2 = try SliceRelMeta.parseHi2V7(src.experts[e].w2, w2_base);
-                    const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
-                    const slab_b = std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
-                    metas_l[e] = .{ .w13 = m13, .w2 = m2, .slab_bytes = slab_b };
-                    max_slab_l = @max(max_slab_l, raw_end);
-                }
-                return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
-            },
-            .fitq => |layers_src| {
-                const src = layers_src[l];
-                if (src.experts.len != n_exp) return error.LengthMismatch;
-                const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
-                errdefer allocator.free(metas_l);
-                var max_slab_l: usize = 256;
-                for (0..n_exp) |e| {
-                    const m13 = try SliceRelMeta.parseFitq(src.experts[e].w13, 0);
-                    const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
-                    const m2 = try SliceRelMeta.parseFitq(src.experts[e].w2, w2_base);
-                    const raw_end = @as(usize, @intCast(w2_base)) + m2.total_bytes;
-                    const slab_b = std.mem.alignForward(usize, @max(@as(usize, 256), raw_end), 256);
-                    metas_l[e] = .{ .w13 = m13, .w2 = m2, .slab_bytes = slab_b };
-                    max_slab_l = @max(max_slab_l, raw_end);
-                }
-                return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
-            },
+            .hi2v7 => |layers_src| return parseLayoutLayerMetas(Hi2V7ExpertLayout, SliceRelMeta.parseHi2V7, allocator, layers_src[l].experts, n_exp),
+            .fitq => |layers_src| return parseLayoutLayerMetas(FitqExpertLayout, SliceRelMeta.parseFitq, allocator, layers_src[l].experts, n_exp),
             .pack => |pb| {
                 const b13 = pb.w13_blobs[l];
                 const b2 = pb.w2_blobs[l];
@@ -3141,8 +3139,16 @@ const Qwen4Format = struct {
     }
 };
 
+inline fn copyExactChecked(dst: []u8, src: []const u8) !void {
+    if (src.len != dst.len) return error.LengthMismatch;
+    @memcpy(dst, src);
+}
+
 const FitqSpecCopyCtx = struct {
     specs: []const FitqExpertSpec,
+    const ExpertSpec = FitqExpertSpec;
+    const ExpertLayout = FitqExpertLayout;
+    const LayerSource = FitqLayerSource;
 
     fn sliceToLayout(sp: FitqSliceSpec) FitqSliceLayout {
         return .{
@@ -3162,6 +3168,18 @@ const FitqSpecCopyCtx = struct {
         };
     }
 
+    fn expertToLayout(sp: FitqExpertSpec) !FitqExpertLayout {
+        return .{ .w13 = sliceToLayout(sp.w13), .w2 = sliceToLayout(sp.w2) };
+    }
+
+    fn layerPageBytes(layouts: []const FitqExpertLayout) !usize {
+        return computeFitqLayerPageBytes(layouts);
+    }
+
+    fn stage(self: *MoeExpertPager, l: usize, src: FitqLayerSource) !void {
+        return self.stageLayerFitq(l, src);
+    }
+
     fn copy(
         ctx_ptr: *const anyopaque,
         eid: usize,
@@ -3173,26 +3191,18 @@ const FitqSpecCopyCtx = struct {
     ) anyerror!void {
         const self: *const @This() = @ptrCast(@alignCast(ctx_ptr));
         const sp = if (is_w13) self.specs[eid].w13 else self.specs[eid].w2;
-        if (sp.qdata.len != qdata_dst.len) return error.LengthMismatch;
-        const eff_bytes = std.mem.sliceAsBytes(sp.eff_scale);
-        if (eff_bytes.len != eff_scale_dst.len) return error.LengthMismatch;
-        @memcpy(qdata_dst, sp.qdata);
-        @memcpy(eff_scale_dst, eff_bytes);
-        if (sign_in_dst.len > 0) {
-            const si_bytes = std.mem.sliceAsBytes(sp.sign_in);
-            if (si_bytes.len != sign_in_dst.len) return error.LengthMismatch;
-            @memcpy(sign_in_dst, si_bytes);
-        }
-        if (out_signs_dst.len > 0) {
-            const os_bytes = std.mem.sliceAsBytes(sp.out_signs);
-            if (os_bytes.len != out_signs_dst.len) return error.LengthMismatch;
-            @memcpy(out_signs_dst, os_bytes);
-        }
+        try copyExactChecked(qdata_dst, sp.qdata);
+        try copyExactChecked(eff_scale_dst, std.mem.sliceAsBytes(sp.eff_scale));
+        if (sign_in_dst.len > 0) try copyExactChecked(sign_in_dst, std.mem.sliceAsBytes(sp.sign_in));
+        if (out_signs_dst.len > 0) try copyExactChecked(out_signs_dst, std.mem.sliceAsBytes(sp.out_signs));
     }
 };
 
 const Hi2V7SpecCopyCtx = struct {
     specs: []const Hi2V7ExpertSpec,
+    const ExpertSpec = Hi2V7ExpertSpec;
+    const ExpertLayout = Hi2V7ExpertLayout;
+    const LayerSource = Hi2V7LayerSource;
 
     fn sliceToLayout(sp: Hi2V7SliceSpec) !Hi2V7SliceLayout {
         const view = try hi2_v7.parseBlob(sp.blob);
@@ -3217,6 +3227,18 @@ const Hi2V7SpecCopyCtx = struct {
         return layout;
     }
 
+    fn expertToLayout(sp: Hi2V7ExpertSpec) !Hi2V7ExpertLayout {
+        return .{ .w13 = try sliceToLayout(sp.w13), .w2 = try sliceToLayout(sp.w2) };
+    }
+
+    fn layerPageBytes(layouts: []const Hi2V7ExpertLayout) !usize {
+        return computeHi2V7LayerPageBytes(layouts);
+    }
+
+    fn stage(self: *MoeExpertPager, l: usize, src: Hi2V7LayerSource) !void {
+        return self.stageLayerHi2V7(l, src);
+    }
+
     fn copy(
         ctx_ptr: *const anyopaque,
         eid: usize,
@@ -3228,22 +3250,11 @@ const Hi2V7SpecCopyCtx = struct {
         const view = try hi2_v7.parseBlob(sp.blob);
         for (view.row_scale) |v| if (!std.math.isFinite(v)) return error.NonFiniteHi2V7Scale;
 
-        const codes_bytes = std.mem.sliceAsBytes(view.codes);
-        if (codes_bytes.len != dst.codes.len) return error.LengthMismatch;
-        @memcpy(dst.codes, codes_bytes);
-
-        if (dst.row_scale.len > 0) {
-            const rs_bytes = std.mem.sliceAsBytes(view.row_scale);
-            if (rs_bytes.len != dst.row_scale.len) return error.LengthMismatch;
-            @memcpy(dst.row_scale, rs_bytes);
-        }
+        try copyExactChecked(dst.codes, std.mem.sliceAsBytes(view.codes));
+        if (dst.row_scale.len > 0) try copyExactChecked(dst.row_scale, std.mem.sliceAsBytes(view.row_scale));
         if (sp.qad_scale_mult) |qm| {
             for (qm) |v| if (!std.math.isFinite(v)) return error.NonFiniteHi2V7Scale;
-            if (dst.qad_scale_mult.len > 0) {
-                const sm_bytes = std.mem.sliceAsBytes(qm);
-                if (sm_bytes.len != dst.qad_scale_mult.len) return error.LengthMismatch;
-                @memcpy(dst.qad_scale_mult, sm_bytes);
-            }
+            if (dst.qad_scale_mult.len > 0) try copyExactChecked(dst.qad_scale_mult, std.mem.sliceAsBytes(qm));
             if (dst.post_unrot_scale.len > 0) {
                 if (dst.post_unrot_scale.len != view.row_scale.len * @sizeOf(f32)) return error.LengthMismatch;
                 for (view.row_scale, qm, 0..) |rs, mult, i| {
@@ -3253,25 +3264,10 @@ const Hi2V7SpecCopyCtx = struct {
                 }
             }
         }
-        if (dst.exp_u4.len > 0) {
-            if (view.exp_u4.len != dst.exp_u4.len) return error.LengthMismatch;
-            @memcpy(dst.exp_u4, view.exp_u4);
-        }
-        if (dst.out_idx.len > 0) {
-            const oi_bytes = std.mem.sliceAsBytes(view.out_idx);
-            if (oi_bytes.len != dst.out_idx.len) return error.LengthMismatch;
-            @memcpy(dst.out_idx, oi_bytes);
-        }
-        if (dst.out_w.len > 0) {
-            const ow_bytes = std.mem.sliceAsBytes(view.out_w);
-            if (ow_bytes.len != dst.out_w.len) return error.LengthMismatch;
-            @memcpy(dst.out_w, ow_bytes);
-        }
-        if (dst.out_scale.len > 0) {
-            const os_bytes = std.mem.sliceAsBytes(view.out_scale);
-            if (os_bytes.len != dst.out_scale.len) return error.LengthMismatch;
-            @memcpy(dst.out_scale, os_bytes);
-        }
+        if (dst.exp_u4.len > 0) try copyExactChecked(dst.exp_u4, view.exp_u4);
+        if (dst.out_idx.len > 0) try copyExactChecked(dst.out_idx, std.mem.sliceAsBytes(view.out_idx));
+        if (dst.out_w.len > 0) try copyExactChecked(dst.out_w, std.mem.sliceAsBytes(view.out_w));
+        if (dst.out_scale.len > 0) try copyExactChecked(dst.out_scale, std.mem.sliceAsBytes(view.out_scale));
         if (dst.draft_scale.len > 0) {
             const ds = sp.draft_scale orelse return error.MissingDraftU2Params;
             const dz = sp.draft_zp orelse return error.MissingDraftU2Params;
@@ -3279,15 +3275,11 @@ const Hi2V7SpecCopyCtx = struct {
                 const p = hi2_v7.DraftU2GroupParams{ .scale = s_bits, .zp = z_bits };
                 try p.validate();
             }
-            const ds_bytes = std.mem.sliceAsBytes(ds);
-            if (ds_bytes.len != dst.draft_scale.len) return error.LengthMismatch;
-            @memcpy(dst.draft_scale, ds_bytes);
+            try copyExactChecked(dst.draft_scale, std.mem.sliceAsBytes(ds));
         }
         if (dst.draft_zp.len > 0) {
             const dz = sp.draft_zp orelse return error.MissingDraftU2Params;
-            const dz_bytes = std.mem.sliceAsBytes(dz);
-            if (dz_bytes.len != dst.draft_zp.len) return error.LengthMismatch;
-            @memcpy(dst.draft_zp, dz_bytes);
+            try copyExactChecked(dst.draft_zp, std.mem.sliceAsBytes(dz));
         }
         if (dst.inv_col_scale.len > 0) {
             const ics = sp.inv_col_scale orelse return error.LengthMismatch;
@@ -3295,9 +3287,7 @@ const Hi2V7SpecCopyCtx = struct {
                 const h: f16 = @bitCast(bits);
                 if (!std.math.isFinite(h)) return error.NonFiniteHi2V7Scale;
             }
-            const ics_bytes = std.mem.sliceAsBytes(ics);
-            if (ics_bytes.len != dst.inv_col_scale.len) return error.LengthMismatch;
-            @memcpy(dst.inv_col_scale, ics_bytes);
+            try copyExactChecked(dst.inv_col_scale, std.mem.sliceAsBytes(ics));
         }
     }
 };
@@ -3323,11 +3313,12 @@ pub const MoeExpertPager = struct {
         }, cfg) };
     }
 
-    pub fn initFromFitqSpecs(
+    fn initFromQuantSpecs(
+        comptime CtxT: type,
         allocator: std.mem.Allocator,
         device: ?hal.DeviceHAL,
         q_copy: ?hal.QueueHandle,
-        layers_specs: []const []const FitqExpertSpec,
+        layers_specs: []const []const CtxT.ExpertSpec,
         cfg: MoeOffloadConfig,
     ) !MoeExpertPager {
         if (layers_specs.len == 0 or layers_specs[0].len == 0) return error.InvalidArgs;
@@ -3336,26 +3327,47 @@ pub const MoeExpertPager = struct {
 
         const page_bytes_per_layer = try allocator.alloc(usize, n_layers);
         defer allocator.free(page_bytes_per_layer);
-        const layouts_buf = try allocator.alloc(FitqExpertLayout, n_exp);
+        const layouts_buf = try allocator.alloc(CtxT.ExpertLayout, n_exp);
         defer allocator.free(layouts_buf);
 
         for (0..n_layers) |l| {
             if (layers_specs[l].len != n_exp) return error.LengthMismatch;
-            for (0..n_exp) |e| {
-                layouts_buf[e] = .{
-                    .w13 = FitqSpecCopyCtx.sliceToLayout(layers_specs[l][e].w13),
-                    .w2 = FitqSpecCopyCtx.sliceToLayout(layers_specs[l][e].w2),
-                };
-            }
-            page_bytes_per_layer[l] = try computeFitqLayerPageBytes(layouts_buf);
+            for (0..n_exp) |e| layouts_buf[e] = try CtxT.expertToLayout(layers_specs[l][e]);
+            page_bytes_per_layer[l] = try CtxT.layerPageBytes(layouts_buf);
         }
 
         var pager = try MoeExpertPager.initStaged(allocator, device, q_copy, n_layers, n_exp, page_bytes_per_layer, cfg);
         errdefer pager.deinit();
-        for (0..n_layers) |l| {
-            try pager.stageLayerFitqSpecs(l, layers_specs[l]);
-        }
+        for (0..n_layers) |l| try pager.stageLayerQuantSpecs(CtxT, l, layers_specs[l]);
         return pager;
+    }
+
+    fn stageLayerQuantSpecs(
+        self: *MoeExpertPager,
+        comptime CtxT: type,
+        l: usize,
+        specs: []const CtxT.ExpertSpec,
+    ) !void {
+        if (specs.len != self.core.num_experts) return error.LengthMismatch;
+        const layouts = try self.core.allocator.alloc(CtxT.ExpertLayout, specs.len);
+        defer self.core.allocator.free(layouts);
+        for (specs, 0..) |sp, i| layouts[i] = try CtxT.expertToLayout(sp);
+        const ctx = CtxT{ .specs = specs };
+        return CtxT.stage(self, l, .{
+            .experts = layouts,
+            .copy_ctx = &ctx,
+            .copy_fn = CtxT.copy,
+        });
+    }
+
+    pub fn initFromFitqSpecs(
+        allocator: std.mem.Allocator,
+        device: ?hal.DeviceHAL,
+        q_copy: ?hal.QueueHandle,
+        layers_specs: []const []const FitqExpertSpec,
+        cfg: MoeOffloadConfig,
+    ) !MoeExpertPager {
+        return initFromQuantSpecs(FitqSpecCopyCtx, allocator, device, q_copy, layers_specs, cfg);
     }
 
     pub fn initFromHi2V7Specs(
@@ -3365,32 +3377,7 @@ pub const MoeExpertPager = struct {
         layers_specs: []const []const Hi2V7ExpertSpec,
         cfg: MoeOffloadConfig,
     ) !MoeExpertPager {
-        if (layers_specs.len == 0 or layers_specs[0].len == 0) return error.InvalidArgs;
-        const n_layers = layers_specs.len;
-        const n_exp = layers_specs[0].len;
-
-        const page_bytes_per_layer = try allocator.alloc(usize, n_layers);
-        defer allocator.free(page_bytes_per_layer);
-        const layouts_buf = try allocator.alloc(Hi2V7ExpertLayout, n_exp);
-        defer allocator.free(layouts_buf);
-
-        for (0..n_layers) |l| {
-            if (layers_specs[l].len != n_exp) return error.LengthMismatch;
-            for (0..n_exp) |e| {
-                layouts_buf[e] = .{
-                    .w13 = try Hi2V7SpecCopyCtx.sliceToLayout(layers_specs[l][e].w13),
-                    .w2 = try Hi2V7SpecCopyCtx.sliceToLayout(layers_specs[l][e].w2),
-                };
-            }
-            page_bytes_per_layer[l] = try computeHi2V7LayerPageBytes(layouts_buf);
-        }
-
-        var pager = try MoeExpertPager.initStaged(allocator, device, q_copy, n_layers, n_exp, page_bytes_per_layer, cfg);
-        errdefer pager.deinit();
-        for (0..n_layers) |l| {
-            try pager.stageLayerHi2V7Specs(l, layers_specs[l]);
-        }
-        return pager;
+        return initFromQuantSpecs(Hi2V7SpecCopyCtx, allocator, device, q_copy, layers_specs, cfg);
     }
 
     pub fn computeColdRamNoSpillBytes(
@@ -3459,39 +3446,11 @@ pub const MoeExpertPager = struct {
     }
 
     pub fn stageLayerHi2V7Specs(self: *MoeExpertPager, l: usize, specs: []const Hi2V7ExpertSpec) !void {
-        if (specs.len != self.core.num_experts) return error.LengthMismatch;
-        const layouts = try self.core.allocator.alloc(Hi2V7ExpertLayout, specs.len);
-        defer self.core.allocator.free(layouts);
-        for (specs, 0..) |sp, i| {
-            layouts[i] = .{
-                .w13 = try Hi2V7SpecCopyCtx.sliceToLayout(sp.w13),
-                .w2 = try Hi2V7SpecCopyCtx.sliceToLayout(sp.w2),
-            };
-        }
-        const ctx = Hi2V7SpecCopyCtx{ .specs = specs };
-        return self.stageLayerHi2V7(l, .{
-            .experts = layouts,
-            .copy_ctx = &ctx,
-            .copy_fn = Hi2V7SpecCopyCtx.copy,
-        });
+        return self.stageLayerQuantSpecs(Hi2V7SpecCopyCtx, l, specs);
     }
 
     pub fn stageLayerFitqSpecs(self: *MoeExpertPager, l: usize, specs: []const FitqExpertSpec) !void {
-        if (specs.len != self.core.num_experts) return error.LengthMismatch;
-        const layouts = try self.core.allocator.alloc(FitqExpertLayout, specs.len);
-        defer self.core.allocator.free(layouts);
-        for (specs, 0..) |sp, i| {
-            layouts[i] = .{
-                .w13 = FitqSpecCopyCtx.sliceToLayout(sp.w13),
-                .w2 = FitqSpecCopyCtx.sliceToLayout(sp.w2),
-            };
-        }
-        const ctx = FitqSpecCopyCtx{ .specs = specs };
-        return self.stageLayerFitq(l, .{
-            .experts = layouts,
-            .copy_ctx = &ctx,
-            .copy_fn = FitqSpecCopyCtx.copy,
-        });
+        return self.stageLayerQuantSpecs(FitqSpecCopyCtx, l, specs);
     }
 
     pub fn deinit(self: *MoeExpertPager) void {

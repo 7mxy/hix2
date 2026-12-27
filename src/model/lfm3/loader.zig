@@ -162,8 +162,8 @@ fn loadHi4Mat(
         for (ecs_shape) |d| n_ec *= d;
         out.n_esc_cols = @intCast(n_ec);
         const ecw = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_col_weight8", .{base});
-        const ecs = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_col_scale", .{base});
         out.esc_col_w8 = try uploadEntry(allocator, device, arena, pack, ecw);
+        const ecs = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_col_scale", .{base});
         out.esc_scale = try uploadEntry(allocator, device, arena, pack, ecs);
         if (out.n_esc_cols > runner.hi4_max_esc_cols) return error.TooManyHi4EscCols;
     }

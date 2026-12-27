@@ -590,8 +590,8 @@ fn loadHi4Mat(
         for (ecs_shape) |d| n_ec *= d;
         out.n_esc_cols = @intCast(n_ec);
         const ecw = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_col_weight8", .{base});
-        const ecs = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_col_scale", .{base});
         out.esc_col_w8 = try uploadEntry(allocator, device, arena, pack, ecw);
+        const ecs = try std.fmt.bufPrint(&b2, "{s}.hi4_esc_col_scale", .{base});
         out.esc_scale = try uploadEntry(allocator, device, arena, pack, ecs);
         if (out.n_esc_cols > hi4_max_esc_cols) return error.TooManyHi4EscCols;
     }
@@ -1044,6 +1044,7 @@ pub const Runner = struct {
         r.spotlight = null;
         r.batch_n = 0;
         r.batch_max_ctx = 0;
+        r.is_rdna3 = false;
         r.mega_enabled = false;
         r.mega_ctas_b1 = 0;
         r.mega_ctas_batch = 0;
@@ -1051,6 +1052,8 @@ pub const Runner = struct {
         r.mega_state_batch_va = 0;
         r.mega_io_buf = null;
         r.mega_step = 0;
+        r.conv_spec_bcx_va = 0;
+        r.conv_spec_bcx_stride_rows = 0;
         r.a8_scratch = &.{};
         r.cached_desc_n = 0;
         r.cached_desc_conv = @splat(0);

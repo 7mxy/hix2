@@ -650,9 +650,9 @@ pub const HY41_STRUCTS = [_]StructSpec{
     },
     .{
         .name = "Hix2Hy41MlaArgs",
-        .expected_size = 112,
+        .expected_size = 128,
         .source_header = "abi/hy41/hix2_hy41_abi.h",
-        .doc = "Gated MLA absorbed Q/V, learnable sink LSE, sparse top-k or SWA-512 ring (ring_start = physical slot of logical key 0 when is_ring=1).",
+        .doc = "Gated MLA absorbed Q/V, learnable sink LSE, sparse top-k or SWA-512 ring (ring_start = physical slot of logical key 0 when is_ring=1; FP16 or INT8+FP16 scale).",
         .fields = &.{
             .{ .name = "q_abs_va", .ty = .u64 },
             .{ .name = "q_nope_va", .ty = .u64 },
@@ -663,6 +663,7 @@ pub const HY41_STRUCTS = [_]StructSpec{
             .{ .name = "sink_f32_va", .ty = .u64 },
             .{ .name = "gate_va", .ty = .u64 },
             .{ .name = "out_va", .ty = .u64 },
+            .{ .name = "kv_scale_va", .ty = .u64 },
             .{ .name = "m_tokens", .ty = .u32 },
             .{ .name = "n_heads", .ty = .u32 },
             .{ .name = "k_len", .ty = .u32 },
@@ -673,6 +674,8 @@ pub const HY41_STRUCTS = [_]StructSpec{
             .{ .name = "scale", .ty = .f32 },
             .{ .name = "is_ring", .ty = .u32 },
             .{ .name = "ring_start", .ty = .u32 },
+            .{ .name = "kv_is_int8", .ty = .u32 },
+            .{ .name = "pad0", .ty = .u32 },
         },
     },
     .{
@@ -915,6 +918,7 @@ pub const HY41_BUNDLES = [_]BundleSpec{
             .{ .field_name = "add_f16", .symbol = "hix2_hy41_add_f16", .required = true },
             .{ .field_name = "kv_store", .symbol = "hix2_hy41_kv_store", .required = true },
             .{ .field_name = "argmax_f32", .symbol = "hix2_hy41_argmax_f32", .required = true },
+            .{ .field_name = "split_pair_f16", .symbol = "hix2_hy41_split_pair_f16", .required = true },
         },
     },
 };

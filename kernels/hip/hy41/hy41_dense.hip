@@ -7,6 +7,7 @@
 #include "hix2_kir_mall.h"
 #include "hix2_kir_math.h"
 #include "hix2_kir_reduce.h"
+#include "hix2_kir_tiles.h"
 
 // Unquantized BF16 GEMV with optional BF16 bias and FP16/BF16 input, FP16/F32 output.
 // flags: bit0 = out_is_f32, bit1 = x_is_bf16, bit2 = has_bias.
@@ -23,14 +24,15 @@ void hix2_hy41_bf16_gemv(Hix2Hy41DenseArgs a) {
     const bool out_f32 = (a.flags & 1u) != 0u;
     const bool x_bf16 = (a.flags & 2u) != 0u;
     const bool has_bias = (a.flags & 4u) != 0u && a.bias_va != 0ull;
+    const bool x_f32 = (a.flags & 8u) != 0u;
 
     G_CPTR(uint16_t) w_row = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va) + static_cast<uint64_t>(n) * a.k_in;
     G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(m) * a.k_in;
+    G_CPTR(float) x_row_f32 = reinterpret_cast<G_CPTR(float)>(a.x_va) + static_cast<uint64_t>(m) * a.k_in;
 
     float acc = 0.0f;
     for (uint32_t k = lane; k < a.k_in; k += 32u) {
-        const uint16_t xb = x_row[k];
-        const float xv = x_bf16 ? hix2_bf16_bits2f(xb) : hix2_kir::f16_bits_to_f32(xb);
+        const float xv = x_f32 ? x_row_f32[k] : (x_bf16 ? hix2_bf16_bits2f(x_row[k]) : hix2_kir::f16_bits_to_f32(x_row[k]));
         const float wv = hix2_bf16_bits2f(w_row[k]);
         acc = fmaf(xv, wv, acc);
     }
@@ -241,5 +243,39 @@ void hix2_hy41_argmax_f32(Hix2Hy41ArgmaxArgs a) {
         }
         reinterpret_cast<G_PTR(float)>(a.out_val_va)[m] = (gi == 0xffffffffu) ? -__builtin_inff() : gv;
         reinterpret_cast<G_PTR(uint32_t)>(a.out_idx_va)[m] = (gi == 0xffffffffu) ? 0xffffffffu : (a.row_offset + gi);
+    }
+}
+
+// Split contiguous [m_tokens * aux_u32, n_out + k_in] FP16 tensor into head/tail parts:
+//   out_va = [rows, n_out], aux_va = [rows, k_in].
+// Used for Q [M*H, 192+64] -> (q_nope, q_rope) and KV_a [M, 512+64] -> (kv_lat, k_rope).
+// Routed through hix2-kir uniform buffer descriptors + raw_buffer_{load,store}_b32.
+// Requires even (n_out, k_in) and 4-byte row alignment (satisfied by all Hy4.1 shapes).
+// Grid: ((n_out + k_in + 255) / 256, m_tokens * aux_u32, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_split_pair_f16(Hix2Hy41DenseArgs a) {
+    const uint32_t d = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t row = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t n_rows = a.m_tokens * ((a.aux_u32 > 0u) ? a.aux_u32 : 1u);
+    const uint32_t total_d = a.n_out + a.k_in;
+    if (((a.n_out | a.k_in) & 1u) != 0u) return;
+    if ((d & 1u) != 0u || d >= total_d || row >= n_rows) return;
+    const uint32_t total_bytes = total_d * 2u;
+    const uint32_t out_bytes = a.n_out * 2u;
+    const uint32_t aux_bytes = a.k_in * 2u;
+    const auto src_rsrc = hix2_kir::kir_uniform_srsrc(
+        a.x_va + static_cast<uint64_t>(row) * total_bytes, total_bytes);
+    const uint32_t packed = hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::CACHE_ALL>(
+        src_rsrc, d * 2u, 0u);
+    if (d < a.n_out) {
+        const auto out_rsrc = hix2_kir::kir_uniform_srsrc(
+            a.out_va + static_cast<uint64_t>(row) * out_bytes, out_bytes);
+        hix2_kir::kir_raw_buffer_store_b32<hix2_kir::KirCoherency::CACHE_ALL>(
+            packed, out_rsrc, d * 2u, 0u);
+    } else {
+        const auto aux_rsrc = hix2_kir::kir_uniform_srsrc(
+            a.aux_va + static_cast<uint64_t>(row) * aux_bytes, aux_bytes);
+        hix2_kir::kir_raw_buffer_store_b32<hix2_kir::KirCoherency::CACHE_ALL>(
+            packed, aux_rsrc, (d - a.n_out) * 2u, 0u);
     }
 }

@@ -21,6 +21,7 @@ const prefetch = @import("../../mem/engram_prefetch.zig");
 
 pub const MAX_HASH_COLS: usize = hy_cfg.MAX_ENGRAM_ORDERS * hy_cfg.MAX_ENGRAM_HEADS_PER_ORDER;
 pub const DEAD_BUCKET: i32 = -1;
+pub const DOC_START_SENTINEL: u32 = std.math.maxInt(u32);
 
 // ---------------------------------------------------------------------------
 // 1. Exact NumPy SeedSequence + PCG64 (XSL-RR) + Lemire bounded uint64
@@ -222,7 +223,9 @@ pub const EngramHasher = struct {
     }
 
     /// Compute global flat bucket indices `[num_hash_cols]` for one token ending at `window[0]`
-    /// (with `window[1] = t-1`, `window[2] = t-2`, already pad-filled past doc start).
+    /// (with `window[1] = t-1`, `window[2] = t-2`). Positions before doc start must pass
+    /// `DOC_START_SENTINEL` so `blocked` propagates with `pad_id = 0`, matching vLLM
+    /// `vllm/models/hy_v4_flash/common/engram_ops.py:340` bit-exactly.
     pub fn hashToken(
         self: *const EngramHasher,
         layer_slot: usize,
@@ -230,24 +233,28 @@ pub const EngramHasher = struct {
         out_buckets: []i32,
     ) void {
         const cur = window[0];
-        if (cur == self.pad_token_id or cur == self.image_token_id or cur == self.video_token_id) {
+        if (cur == self.pad_token_id or cur == self.image_token_id or cur == self.video_token_id or cur >= self.vocab_size) {
             for (0..self.num_hash_cols) |hi| out_buckets[hi] = DEAD_BUCKET;
             return;
         }
-        var mixed: [hy_cfg.MAX_ENGRAM_ORDERS]i64 = @splat(0);
+        var blocked = false;
+        var rolling: i64 = 0;
         for (0..self.max_ngram_size) |k| {
-            const cid: i64 = self.mapToken(window[k]);
-            mixed[k] = cid *% self.multipliers[layer_slot][k];
-        }
-        for (2..self.max_ngram_size + 1) |order| {
-            var mix: i64 = mixed[0];
-            for (1..order) |k| mix ^= mixed[k];
-            const start = (order - 2) * self.heads_per_order;
-            for (0..self.heads_per_order) |h| {
-                const col = start + h;
-                const p: i64 = self.primes[layer_slot][col];
-                const bucket: u64 = @intCast(@mod(mix, p));
-                out_buckets[col] = @intCast(self.head_offsets[layer_slot][col] + bucket);
+            const tok = window[k];
+            if (tok == DOC_START_SENTINEL or tok >= self.vocab_size) {
+                blocked = true;
+            }
+            // vLLM uses integer pad_id=0 (not token_map[120002]) once blocked!
+            const cid: i64 = if (blocked) 0 else self.token_map[tok];
+            rolling ^= cid *% self.multipliers[layer_slot][k];
+            if (k >= 1) {
+                const start = (k - 1) * self.heads_per_order;
+                for (0..self.heads_per_order) |h| {
+                    const col = start + h;
+                    const p: i64 = self.primes[layer_slot][col];
+                    const bucket: u64 = @intCast(@mod(rolling, p));
+                    out_buckets[col] = @intCast(self.head_offsets[layer_slot][col] + bucket);
+                }
             }
         }
     }
@@ -350,7 +357,7 @@ pub const DiskEngramTable = struct {
         self.file.close(std.Io.Threaded.global_single_threaded.io());
     }
 
-    fn preadExact(fd: std.posix.fd_t, dst: []u8, file_off: u64) !void {
+    pub fn preadExact(fd: std.posix.fd_t, dst: []u8, file_off: u64) !void {
         var done: usize = 0;
         while (done < dst.len) {
             if (comptime builtin.os.tag == .linux) {

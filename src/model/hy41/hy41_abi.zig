@@ -162,7 +162,7 @@ comptime {
     if (@offsetOf(Hix2Hy41MropeArgs, "sec_w") != 44) @compileError("Hix2Hy41MropeArgs.sec_w offset mismatch");
 }
 
-/// Gated MLA absorbed Q/V, learnable sink LSE, sparse top-k or SWA-512 ring (ring_start = physical slot of logical key 0 when is_ring=1).
+/// Gated MLA absorbed Q/V, learnable sink LSE, sparse top-k or SWA-512 ring (ring_start = physical slot of logical key 0 when is_ring=1; FP16 or INT8+FP16 scale).
 /// Source: `abi/hy41/hix2_hy41_abi.h`
 pub const Hix2Hy41MlaArgs = extern struct {
     q_abs_va: u64 = 0,
@@ -174,6 +174,7 @@ pub const Hix2Hy41MlaArgs = extern struct {
     sink_f32_va: u64 = 0,
     gate_va: u64 = 0,
     out_va: u64 = 0,
+    kv_scale_va: u64 = 0,
     m_tokens: u32 = 0,
     n_heads: u32 = 0,
     k_len: u32 = 0,
@@ -184,10 +185,12 @@ pub const Hix2Hy41MlaArgs = extern struct {
     scale: f32 = 0.0,
     is_ring: u32 = 0,
     ring_start: u32 = 0,
+    kv_is_int8: u32 = 0,
+    pad0: u32 = 0,
 };
 
 comptime {
-    if (@sizeOf(Hix2Hy41MlaArgs) != 112) @compileError("Hix2Hy41MlaArgs size mismatch");
+    if (@sizeOf(Hix2Hy41MlaArgs) != 128) @compileError("Hix2Hy41MlaArgs size mismatch");
     if (@alignOf(Hix2Hy41MlaArgs) != 8) @compileError("Hix2Hy41MlaArgs align mismatch");
     if (@offsetOf(Hix2Hy41MlaArgs, "q_abs_va") != 0) @compileError("Hix2Hy41MlaArgs.q_abs_va offset mismatch");
     if (@offsetOf(Hix2Hy41MlaArgs, "q_nope_va") != 8) @compileError("Hix2Hy41MlaArgs.q_nope_va offset mismatch");
@@ -198,16 +201,19 @@ comptime {
     if (@offsetOf(Hix2Hy41MlaArgs, "sink_f32_va") != 48) @compileError("Hix2Hy41MlaArgs.sink_f32_va offset mismatch");
     if (@offsetOf(Hix2Hy41MlaArgs, "gate_va") != 56) @compileError("Hix2Hy41MlaArgs.gate_va offset mismatch");
     if (@offsetOf(Hix2Hy41MlaArgs, "out_va") != 64) @compileError("Hix2Hy41MlaArgs.out_va offset mismatch");
-    if (@offsetOf(Hix2Hy41MlaArgs, "m_tokens") != 72) @compileError("Hix2Hy41MlaArgs.m_tokens offset mismatch");
-    if (@offsetOf(Hix2Hy41MlaArgs, "n_heads") != 76) @compileError("Hix2Hy41MlaArgs.n_heads offset mismatch");
-    if (@offsetOf(Hix2Hy41MlaArgs, "k_len") != 80) @compileError("Hix2Hy41MlaArgs.k_len offset mismatch");
-    if (@offsetOf(Hix2Hy41MlaArgs, "kv_lora") != 84) @compileError("Hix2Hy41MlaArgs.kv_lora offset mismatch");
-    if (@offsetOf(Hix2Hy41MlaArgs, "qk_nope") != 88) @compileError("Hix2Hy41MlaArgs.qk_nope offset mismatch");
-    if (@offsetOf(Hix2Hy41MlaArgs, "qk_rope") != 92) @compileError("Hix2Hy41MlaArgs.qk_rope offset mismatch");
-    if (@offsetOf(Hix2Hy41MlaArgs, "v_dim") != 96) @compileError("Hix2Hy41MlaArgs.v_dim offset mismatch");
-    if (@offsetOf(Hix2Hy41MlaArgs, "scale") != 100) @compileError("Hix2Hy41MlaArgs.scale offset mismatch");
-    if (@offsetOf(Hix2Hy41MlaArgs, "is_ring") != 104) @compileError("Hix2Hy41MlaArgs.is_ring offset mismatch");
-    if (@offsetOf(Hix2Hy41MlaArgs, "ring_start") != 108) @compileError("Hix2Hy41MlaArgs.ring_start offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "kv_scale_va") != 72) @compileError("Hix2Hy41MlaArgs.kv_scale_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "m_tokens") != 80) @compileError("Hix2Hy41MlaArgs.m_tokens offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "n_heads") != 84) @compileError("Hix2Hy41MlaArgs.n_heads offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "k_len") != 88) @compileError("Hix2Hy41MlaArgs.k_len offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "kv_lora") != 92) @compileError("Hix2Hy41MlaArgs.kv_lora offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "qk_nope") != 96) @compileError("Hix2Hy41MlaArgs.qk_nope offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "qk_rope") != 100) @compileError("Hix2Hy41MlaArgs.qk_rope offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "v_dim") != 104) @compileError("Hix2Hy41MlaArgs.v_dim offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "scale") != 108) @compileError("Hix2Hy41MlaArgs.scale offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "is_ring") != 112) @compileError("Hix2Hy41MlaArgs.is_ring offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "ring_start") != 116) @compileError("Hix2Hy41MlaArgs.ring_start offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "kv_is_int8") != 120) @compileError("Hix2Hy41MlaArgs.kv_is_int8 offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "pad0") != 124) @compileError("Hix2Hy41MlaArgs.pad0 offset mismatch");
 }
 
 /// Configurable-eps FP32-accum RMSNorm (1e-5 backbone / FLT_EPSILON Engram).
@@ -586,6 +592,7 @@ pub const Hy41DenseBundle = BundleMeta{
         .{ .field_name = "add_f16", .symbol = "hix2_hy41_add_f16", .required = true },
         .{ .field_name = "kv_store", .symbol = "hix2_hy41_kv_store", .required = true },
         .{ .field_name = "argmax_f32", .symbol = "hix2_hy41_argmax_f32", .required = true },
+        .{ .field_name = "split_pair_f16", .symbol = "hix2_hy41_split_pair_f16", .required = true },
     },
     .structs = &.{"Hix2Hy41DenseArgs", "Hix2Hy41KvStoreArgs", "Hix2Hy41ArgmaxArgs"},
 };

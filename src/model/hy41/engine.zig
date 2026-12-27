@@ -19,6 +19,7 @@ const hy_cfg = @import("config.zig");
 const hy_weights = @import("weights.zig");
 const hy_engram = @import("engram_disk.zig");
 const hy_dfly = @import("dfly21.zig");
+const hy_runner = @import("runner.zig");
 
 pub const ENGRAM_BYTES_PER_TOK_TOTAL: usize = 4 * 2 * 8 * 96 * 2; // 12,288 B (12 KiB/tok)
 
@@ -177,9 +178,12 @@ pub fn unpackEngramLayerSlice(frame: []const u8, layer_slot: usize) !struct { hd
 pub const PendingReq = struct {
     req_id: u64,
     prompt_tokens: []u32,
+    history: std.ArrayList(u32) = .empty,
     sampling: api.SamplingParams,
     eos_token_id: ?u32,
     generated: usize = 0,
+    processed: usize = 0,
+    last_accepted_slot: u32 = 0,
     cancelled: bool = false,
 };
 
@@ -189,6 +193,8 @@ pub const Hy41Engine = struct {
     model_cfg: hy_cfg.Hy41Config,
     plan: hy_weights.TpEpShardPlan,
     dfly: hy_dfly.Dfly21State,
+    runtime: ?*hy_runner.Hy41Runtime = null,
+    owns_runtime: bool = false,
     telemetry: Hy41Telemetry = .{},
     next_req_id: u64 = 1,
     queue: std.ArrayList(PendingReq) = .empty,
@@ -217,7 +223,13 @@ pub const Hy41Engine = struct {
     }
 
     pub fn deinit(self: *Hy41Engine) void {
-        for (self.queue.items) |*r| self.allocator.free(r.prompt_tokens);
+        if (self.owns_runtime) {
+            if (self.runtime) |rt| rt.deinit();
+        }
+        for (self.queue.items) |*r| {
+            r.history.deinit(self.allocator);
+            self.allocator.free(r.prompt_tokens);
+        }
         self.queue.deinit(self.allocator);
         self.ready_deltas.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -241,8 +253,25 @@ pub const Hy41Engine = struct {
 
     pub fn snapshotTelemetry(self: *const Hy41Engine) Hy41Telemetry {
         var t = self.telemetry;
+        if (self.runtime) |rt| {
+            t.engram_hits = rt.stats.engram_hits;
+            t.engram_misses = rt.stats.engram_misses;
+            t.engram_bytes_read = rt.stats.engram_bytes_read;
+            t.engram_stall_ns = rt.stats.engram_stall_ns;
+            t.engram_bcast_bytes = rt.stats.engram_bcast_bytes;
+            t.kfd_evicted_ms_delta = rt.stats.kfd_evicted_ms_delta;
+        }
         t.dfly = self.dfly.telemetry;
         return t;
+    }
+
+    /// Effective max generated tokens bounded by both `requested` and `max_seq_len`
+    /// so decode never calls `forwardGreedyAll` past position `max_seq_len - 1`.
+    pub fn effectiveMaxTokens(self: *const Hy41Engine, prompt_len: usize, requested: u32) usize {
+        const req_max: usize = if (requested > 0) requested else 1;
+        const ctx_cap: usize = self.cfg.max_seq_len;
+        if (prompt_len >= ctx_cap) return 1;
+        return @min(req_max, (ctx_cap - prompt_len) + 1);
     }
 
     fn vtEnqueue(
@@ -253,6 +282,14 @@ pub const Hy41Engine = struct {
         eos_token_id: ?u32,
     ) anyerror!u64 {
         const self: *Hy41Engine = @ptrCast(@alignCast(ptr));
+        if (prompt_tokens.len == 0 or prompt_tokens.len > self.cfg.max_seq_len) {
+            return error.PromptExceedsMaxSeqLen;
+        }
+        if (self.runtime != null and self.step_hook == null) {
+            if (sampling.temperature > 0.0 or sampling.top_p < 1.0 or sampling.top_k > 0) {
+                return error.UnsupportedNonGreedySampling;
+            }
+        }
         const copy = try self.allocator.dupe(u32, prompt_tokens);
         errdefer self.allocator.free(copy);
         const id = self.next_req_id;
@@ -282,16 +319,93 @@ pub const Hy41Engine = struct {
         if (self.queue.items.len == 0) return false;
         var req = &self.queue.items[0];
         if (req.cancelled) {
+            req.history.deinit(self.allocator);
             self.allocator.free(req.prompt_tokens);
             _ = self.queue.orderedRemove(0);
             return self.queue.items.len > 0;
         }
-        if (self.step_hook == null) return error.GpuBackendNotAttached;
         const was_prefill = (req.generated == 0);
-        const tok = try self.step_hook.?(self, req);
+        const max_toks = self.effectiveMaxTokens(req.prompt_tokens.len, req.sampling.max_tokens);
+        if (self.step_hook == null and self.runtime != null) {
+            const rt = self.runtime.?;
+            if (!was_prefill and self.dfly.enabled and rt.hasDfly21() and req.generated + 1 < max_toks and req.processed < self.cfg.max_seq_len and rt.max_batch >= hy_dfly.MAX_BLOCK_SIZE) {
+                const last_in = req.history.items[req.history.items.len - 1];
+                const anchor_pos: u32 = @intCast(req.processed);
+                var draft_buf: [hy_dfly.MAX_SPEC_TOKENS]u32 = @splat(0);
+                const max_verify_draft = @min(hy_dfly.MAX_SPEC_TOKENS, (self.cfg.max_seq_len - req.processed) -| 1);
+                const n_draft = if (max_verify_draft > 0) try rt.draftDfly21(last_in, anchor_pos, req.last_accepted_slot, &self.dfly, draft_buf[0..max_verify_draft]) else 0;
+                if (n_draft > 0) {
+                    var verify_in: [hy_dfly.MAX_BLOCK_SIZE]u32 = @splat(0);
+                    verify_in[0] = last_in;
+                    @memcpy(verify_in[1 .. 1 + n_draft], draft_buf[0..n_draft]);
+                    var target_argmax: [hy_dfly.MAX_BLOCK_SIZE]u32 = @splat(0);
+                    try rt.forwardGreedyAll(
+                        verify_in[0 .. n_draft + 1],
+                        req.history.items[0 .. req.history.items.len - 1],
+                        anchor_pos,
+                        target_argmax[0 .. n_draft + 1],
+                        true,
+                        false,
+                    );
+                    const outcome = try self.dfly.verifyGreedy(anchor_pos, draft_buf[0..n_draft], target_argmax[0 .. n_draft + 1]);
+                    try rt.commitSpecTail(anchor_pos, outcome.emit_count);
+                    req.last_accepted_slot = outcome.accepted_count;
+                    var done = false;
+                    for (0..outcome.emit_count) |ei| {
+                        const tok = outcome.emit_tokens[ei];
+                        const next_generated = req.generated + 1;
+                        const hit_eos = (req.eos_token_id != null and tok == req.eos_token_id.?) or tok == self.model_cfg.eos_token_id;
+                        done = hit_eos or next_generated >= max_toks;
+                        try self.ready_deltas.append(self.allocator, .{
+                            .req_id = req.req_id,
+                            .token_id = tok,
+                            .finished = done,
+                            .finish_reason = if (hit_eos) "stop" else if (done) "length" else "",
+                            .prompt_tokens = req.prompt_tokens.len,
+                            .completion_tokens = next_generated,
+                        });
+                        try req.history.append(self.allocator, tok);
+                        req.generated = next_generated;
+                        req.processed += 1;
+                        self.telemetry.decode_tokens += 1;
+                        if (done) break;
+                    }
+                    if (done) {
+                        req.history.deinit(self.allocator);
+                        self.allocator.free(req.prompt_tokens);
+                        _ = self.queue.orderedRemove(0);
+                    }
+                    return true;
+                }
+            }
+        }
+        const tok: u32 = if (self.step_hook) |hook| blk: {
+            break :blk try hook(self, req);
+        } else if (self.runtime) |rt| blk: {
+            if (req.generated == 0) {
+                var pos: usize = 0;
+                var last_tok: [1]u32 = .{0};
+                while (pos < req.prompt_tokens.len) {
+                    const chunk_len = @min(req.prompt_tokens.len - pos, @as(usize, rt.max_batch));
+                    const chunk = req.prompt_tokens[pos .. pos + chunk_len];
+                    try rt.forwardGreedyAll(chunk, req.history.items, @intCast(pos), &last_tok, pos + chunk_len == req.prompt_tokens.len, true);
+                    try req.history.appendSlice(self.allocator, chunk);
+                    pos += chunk_len;
+                }
+                req.processed = req.prompt_tokens.len;
+                req.last_accepted_slot = rt.last_target_row;
+                break :blk last_tok[0];
+            } else {
+                const last_in = req.history.items[req.history.items.len - 1];
+                var next_tok: [1]u32 = .{0};
+                try rt.forwardGreedyAll(&.{last_in}, req.history.items[0 .. req.history.items.len - 1], @intCast(req.processed), &next_tok, true, true);
+                req.processed += 1;
+                req.last_accepted_slot = 0;
+                break :blk next_tok[0];
+            }
+        } else return error.GpuBackendNotAttached;
         const next_generated = req.generated + 1;
         const hit_eos = (req.eos_token_id != null and tok == req.eos_token_id.?) or tok == self.model_cfg.eos_token_id;
-        const max_toks = if (req.sampling.max_tokens > 0) req.sampling.max_tokens else 1;
         const done = hit_eos or next_generated >= max_toks;
         try self.ready_deltas.append(self.allocator, .{
             .req_id = req.req_id,
@@ -301,11 +415,15 @@ pub const Hy41Engine = struct {
             .prompt_tokens = req.prompt_tokens.len,
             .completion_tokens = next_generated,
         });
+        if (self.runtime != null and self.step_hook == null) {
+            try req.history.append(self.allocator, tok);
+        }
         if (was_prefill) self.telemetry.prefill_tokens += req.prompt_tokens.len;
         if (!self.dfly.enabled) self.dfly.recordDisabledStep();
         req.generated = next_generated;
         self.telemetry.decode_tokens += 1;
         if (done) {
+            req.history.deinit(self.allocator);
             self.allocator.free(req.prompt_tokens);
             _ = self.queue.orderedRemove(0);
         }
@@ -327,10 +445,11 @@ pub const Hy41Engine = struct {
 
     fn vtSnapshotMetrics(ptr: *const anyopaque) api.EngineMetricsSnapshot {
         const self: *const Hy41Engine = @ptrCast(@alignCast(ptr));
+        const eff_active_cap: usize = if (self.runtime != null and self.step_hook == null) 1 else self.cfg.max_active_seqs;
         return .{
-            .active_requests = @min(self.queue.items.len, self.cfg.max_active_seqs),
-            .waiting_requests = if (self.queue.items.len > self.cfg.max_active_seqs) self.queue.items.len - self.cfg.max_active_seqs else 0,
-            .max_active_seqs = self.cfg.max_active_seqs,
+            .active_requests = @min(self.queue.items.len, eff_active_cap),
+            .waiting_requests = if (self.queue.items.len > eff_active_cap) self.queue.items.len - eff_active_cap else 0,
+            .max_active_seqs = eff_active_cap,
             .tp_world = self.plan.tp_world,
             .total_prefill_tokens_computed = self.telemetry.prefill_tokens,
             .total_decode_steps = self.telemetry.decode_tokens,
@@ -352,6 +471,7 @@ pub const Hy41Engine = struct {
             .eos_token_count = 1,
             .image_token_id = self.model_cfg.image_token_id,
             .supports_vision = false,
+            .is_real_weights = (self.runtime != null),
             .moe_topk_active = self.model_cfg.num_experts_per_tok,
             .moe_topk_trained = self.model_cfg.num_experts_per_tok,
         };

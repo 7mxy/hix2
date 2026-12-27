@@ -86,7 +86,7 @@ test "Hy41 ABI package emits valid layouts and KernelBundle metadata" {
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(hy_abi.Hix2Hy41MoeRouterArgs));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(hy_abi.Hix2Hy41IhcArgs));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(hy_abi.Hix2Hy41MropeArgs));
-    try std.testing.expectEqual(@as(usize, 112), @sizeOf(hy_abi.Hix2Hy41MlaArgs));
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(hy_abi.Hix2Hy41MlaArgs));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(hy_abi.Hix2Hy41RmsNormArgs));
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(hy_abi.Hix2Hy41IndexerArgs));
     try std.testing.expectEqual(@as(usize, 104), @sizeOf(hy_abi.Hix2Hy41EngramArgs));
@@ -511,7 +511,7 @@ test "Hy41 Engram shard path ownership transfers without double-free on lookup-t
 }
 
 test "Hy41 MLA SWA ring mapping handles pre-wrap and wrapped ring_start without OOB" {
-    try std.testing.expectEqual(@as(usize, 112), @sizeOf(hy_abi.Hix2Hy41MlaArgs));
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(hy_abi.Hix2Hy41MlaArgs));
     const mapRing = struct {
         fn phys(k_len: u32, ring_start: u32, ki: u32) u32 {
             const base = if (ring_start < k_len) ring_start else (ring_start % k_len);

@@ -29,6 +29,8 @@ const glimmer_cfg = @import("../model/glimmer/config.zig");
 const glimmer_types = @import("../model/glimmer/types.zig");
 const glimmer_weights = @import("../model/glimmer/weights.zig");
 const glimmer_engine = @import("../model/glimmer/engine.zig");
+const hy41_engine = @import("../model/hy41/engine.zig");
+const hy41_runner = @import("../model/hy41/runner.zig");
 const ds41_engine = @import("../model/deepseek41/engine.zig");
 const ds41_mtp = @import("../model/deepseek41/mtp.zig");
 const ds41_weights = @import("../model/deepseek41/weights.zig");
@@ -2053,6 +2055,155 @@ pub fn resolveDs41HostRamCheck(
         .usable_ram_bytes = eff_usable,
         .per_rank_ram_mb = per_rank_mb,
     };
+}
+
+pub const Hy41ServeOpts = struct {
+    common: CommonServeOpts,
+    kv_cache_mode: ?kv_conv_pager.KvCacheMode = null,
+};
+
+/// Resolve automatic KV mode (`null`) for Hy4.1 using estimated per-rank VRAM headroom
+/// including chunk-scaled scratch buffers from `Hy41Runtime.estimateScratchBytes`.
+pub fn resolveHy41KvMode(
+    hy_cfg: *const @import("../model/hy41/config.zig").Hy41Config,
+    tp_world: u32,
+    device_vram_bytes: u64,
+    max_seq: u32,
+    max_chunk: u32,
+    dfly_enabled: bool,
+    requested: ?kv_conv_pager.KvCacheMode,
+) !kv_conv_pager.KvCacheMode {
+    if (requested) |m| return m;
+    if (device_vram_bytes == 0) return .int8_per32;
+    const hy_w = @import("../model/hy41/weights.zig");
+    const plan = try hy_w.TpEpShardPlan.init(hy_cfg, tp_world, 0, tp_world, 0);
+    const fp16_budget = hy_w.estimateRankVramBudget(hy_cfg, &plan, device_vram_bytes, max_seq, 1, 2, 2, dfly_enabled);
+    const scratch_need: u64 = @intCast(hy41_runner.Hy41Runtime.estimateScratchBytes(hy_cfg, tp_world, max_seq, max_chunk));
+    const min_headroom: u64 = @max(
+        hy41_runner.Hy41Runtime.BASE_HEADROOM_RESERVE_BYTES,
+        scratch_need + hy41_runner.Hy41Runtime.KV_ARENA_SLACK_BYTES + hy41_runner.Hy41Runtime.WEIGHT_ARENA_SLACK_BYTES,
+    );
+    return if (fp16_budget.headroom_bytes >= min_headroom) .fp16 else .int8_per32;
+}
+
+/// Return the smallest non-zero VRAM capacity across the first `tp_world` initialized GPUs.
+pub fn minSelectedGpuVram(topo: hal.TopologyInfo, tp_world: usize) u64 {
+    const active = @min(tp_world, @min(@as(usize, topo.num_gpus), topo.gpus.len));
+    var min_vram: u64 = 0;
+    for (topo.gpus[0..active]) |g| {
+        if (g.vram_bytes > 0 and (min_vram == 0 or g.vram_bytes < min_vram)) {
+            min_vram = g.vram_bytes;
+        }
+    }
+    return min_vram;
+}
+
+/// Compute usable per-rank VRAM budget using the full `[0.10, 0.98]` utilization range
+/// consistent with other serve paths.
+pub fn computeHy41UsableVram(vram_bytes: u64, gpu_mem_util: f64) u64 {
+    if (vram_bytes == 0) return 0;
+    const util = std.math.clamp(gpu_mem_util, 0.10, 0.98);
+    return @intFromFloat(@as(f64, @floatFromInt(vram_bytes)) * util);
+}
+
+pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
+    const opts = opts_in.common;
+    try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
+    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache, "hy41", out);
+    if (opts.backend_kind != .kfd_aql) {
+        try out.print("Error: hy41 production serving supports only KFD/AQL backend (got {s})\n", .{@tagName(opts.backend_kind)});
+        return error.UnsupportedBackend;
+    }
+    if (opts.speculator_mode != .none and opts.speculator_mode != .auto) {
+        try out.print("Error: hy41 supports only --speculator auto (DFly2.1) or none (got {s})\n", .{@tagName(opts.speculator_mode)});
+        return error.InvalidArgs;
+    }
+    if (opts.run_test_server and !opts.run_serve) {
+        try out.print("Error: 'hix2 test server' is not yet implemented for hy41\n", .{});
+        return error.UnsupportedTestMode;
+    }
+    const pfp = opts.pack_file_path orelse {
+        try out.print("Error: hy41 serving requires --model <dir>\n", .{});
+        return error.InvalidArgs;
+    };
+    const tp_world: u32 = @intCast(opts.tp_world);
+    if (tp_world != 1 and tp_world != 2 and tp_world != 4 and tp_world != 8) {
+        try out.print("Error: hy41 supports TP=1, 2, 4, or 8 via --gpus (got {d})\n", .{tp_world});
+        return error.InvalidArgs;
+    }
+    if (opts.topo.num_gpus < tp_world or opts.gpu_ids.len < tp_world) {
+        try out.print("Error: hy41 --gpus count {d} requires {d} initialized GPUs\n", .{ tp_world, tp_world });
+        return error.InvalidArgs;
+    }
+
+    const max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @as(usize, 262_144));
+    const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse @as(usize, 64));
+    const load_dfly = (opts.speculator_mode == .auto);
+    const hy_cfg_mod = @import("../model/hy41/config.zig");
+    var probe_cfg = hy_cfg_mod.Hy41Config.initDefault();
+    if (@import("../model/hy41/loader.zig").Hy41Manifest.open(opts.allocator, pfp)) |m_val| {
+        var m = m_val;
+        probe_cfg = m.config;
+        m.deinit();
+    } else |_| {}
+    const usable_vram: u64 = computeHy41UsableVram(minSelectedGpuVram(opts.topo, tp_world), opts.gpu_mem_util);
+    const kv_mode = try resolveHy41KvMode(&probe_cfg, tp_world, usable_vram, max_seq, max_chunk, load_dfly, opts_in.kv_cache_mode);
+    const kv_i8 = (kv_mode == .int8_per32);
+    if (opts.max_active_seqs > 1) {
+        try out.print("[hy41-serve] note: single-slot KV runtime caps active decode concurrency to 1 (queued={d})\n", .{opts.max_active_seqs});
+    }
+
+    const rt = try hy41_runner.Hy41Runtime.init(
+        opts.allocator,
+        opts.io,
+        opts.device,
+        opts.hsaco_dir,
+        opts.topo,
+        opts.mem_kind,
+        opts.gpu_ids[0..tp_world],
+        pfp,
+        max_seq,
+        max_chunk,
+        kv_i8,
+        load_dfly,
+        65_536,
+        out,
+    );
+    var eng = try hy41_engine.Hy41Engine.init(
+        opts.allocator,
+        .{
+            .max_seq_len = max_seq,
+            .max_chunk = max_chunk,
+            .max_active_seqs = 1,
+            .tp_world = tp_world,
+            .ep_world = tp_world,
+            .kv_i8 = kv_i8,
+            .speculator_mode = opts.speculator_mode,
+            .served_model_name = opts.served_model_name,
+        },
+        rt.cfg,
+        0,
+        0,
+    );
+    eng.runtime = rt;
+    eng.owns_runtime = true;
+    defer eng.deinit();
+
+    const tok_path = opts.tokenizer_path orelse try std.fmt.allocPrint(opts.allocator, "{s}/tokenizer.json", .{pfp});
+    defer if (opts.tokenizer_path == null) opts.allocator.free(tok_path);
+    var tok = try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tok_path);
+    defer tok.deinit();
+
+    try out.print(
+        "[hy41-serve] ready tp=ep={d} max_seq={d} chunk={d} kv_i8={} dfly21={} http={s}:{d}\n",
+        .{ tp_world, max_seq, max_chunk, kv_i8, load_dfly, opts.serve_host, opts.serve_port },
+    );
+
+    if (opts.run_serve) {
+        const srv_cfg = makeServerConfig(opts, rt.cfg.image_token_id);
+        try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, eng.asBackend(), &tok, srv_cfg, out);
+    }
 }
 
 pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
@@ -5488,6 +5639,114 @@ test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file
         }, &ew),
     );
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "--moe-ssd-cache") != null);
+}
+
+test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects unsupported overrides" {
+    const hy_cfg_mod = @import("../model/hy41/config.zig");
+    const hy_cfg = hy_cfg_mod.Hy41Config.initDefault();
+    const vram_64g: u64 = 64 * 1024 * 1024 * 1024;
+    // Below 0.5 must NOT be clamped up to 0.5.
+    const usable_20 = computeHy41UsableVram(vram_64g, 0.20);
+    const usable_50 = computeHy41UsableVram(vram_64g, 0.50);
+    try std.testing.expect(usable_20 < usable_50);
+    try std.testing.expectEqual(@as(u64, @intFromFloat(@as(f64, @floatFromInt(vram_64g)) * 0.20)), usable_20);
+    try std.testing.expectEqual(@as(u64, @intFromFloat(@as(f64, @floatFromInt(vram_64g)) * 0.10)), computeHy41UsableVram(vram_64g, 0.01));
+    try std.testing.expectEqual(@as(u64, @intFromFloat(@as(f64, @floatFromInt(vram_64g)) * 0.98)), computeHy41UsableVram(vram_64g, 0.99));
+    try std.testing.expectEqual(@as(u64, 0), computeHy41UsableVram(0, 0.90));
+    // With 0.50 utilization of 64 GiB (32 GiB), 262K TP=4 picks FP16; with 0.20 (12.8 GiB), picks INT8.
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, try resolveHy41KvMode(&hy_cfg, 4, usable_50, 262_144, 64, false, null));
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, try resolveHy41KvMode(&hy_cfg, 4, usable_20, 262_144, 64, false, null));
+
+    // Chunk-scaled scratch headroom: at prefill_chunk=4096, budget barely covering weights + FP16 KV + 2 GiB
+    // must select int8_per32 rather than fp16; adding the exact scratch + arena slack allows fp16.
+    const hy_w = @import("../model/hy41/weights.zig");
+    const plan_tp4 = try hy_w.TpEpShardPlan.init(&hy_cfg, 4, 0, 4, 0);
+    const fp16_base = hy_w.estimateRankVramBudget(&hy_cfg, &plan_tp4, vram_64g, 262_144, 1, 2, 2, false);
+    const bare_2g_vram = fp16_base.total_with_kv_bytes + hy41_runner.Hy41Runtime.BASE_HEADROOM_RESERVE_BYTES;
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, try resolveHy41KvMode(&hy_cfg, 4, bare_2g_vram, 262_144, 64, false, null));
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, try resolveHy41KvMode(&hy_cfg, 4, bare_2g_vram, 262_144, 4096, false, null));
+    const chunk_4096_scratch: u64 = @intCast(hy41_runner.Hy41Runtime.estimateScratchBytes(&hy_cfg, 4, 262_144, 4096));
+    const fit_4096_vram = fp16_base.total_with_kv_bytes + chunk_4096_scratch + hy41_runner.Hy41Runtime.KV_ARENA_SLACK_BYTES + hy41_runner.Hy41Runtime.WEIGHT_ARENA_SLACK_BYTES;
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, try resolveHy41KvMode(&hy_cfg, 4, fit_4096_vram, 262_144, 4096, false, null));
+
+    // Heterogeneous TP topology: smallest selected GPU drives auto KV mode (unselected GPUs ignored).
+    var hetero_topo = std.mem.zeroes(hal.TopologyInfo);
+    hetero_topo.num_gpus = 3;
+    const vram_32g: u64 = 32 * 1024 * 1024 * 1024;
+    const vram_16g: u64 = 16 * 1024 * 1024 * 1024;
+    hetero_topo.gpus[0].vram_bytes = vram_64g;
+    hetero_topo.gpus[1].vram_bytes = vram_32g;
+    hetero_topo.gpus[2].vram_bytes = vram_16g;
+    try std.testing.expectEqual(vram_32g, minSelectedGpuVram(hetero_topo, 2));
+    try std.testing.expectEqual(vram_16g, minSelectedGpuVram(hetero_topo, 3));
+    try std.testing.expectEqual(vram_64g, minSelectedGpuVram(hetero_topo, 1));
+    // At 0.50 util of 2-GPU heterogeneous pair (64G+32G), min usable is 16 GiB (INT8), not 32 GiB (FP16).
+    const hetero_usable = computeHy41UsableVram(minSelectedGpuVram(hetero_topo, 2), 0.50);
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, try resolveHy41KvMode(&hy_cfg, 4, hetero_usable, 262_144, 64, false, null));
+    // All-zero VRAM falls back to 0 (-> conservative INT8).
+    const zero_topo = std.mem.zeroes(hal.TopologyInfo);
+    try std.testing.expectEqual(@as(u64, 0), minSelectedGpuVram(zero_topo, 4));
+
+    const base_common = CommonServeOpts{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .device = undefined,
+        .q = undefined,
+        .topo = std.mem.zeroes(hal.TopologyInfo),
+        .mem_kind = undefined,
+        .gpu_ids = &.{},
+        .hsaco_dir = "",
+        .tp_world = 4,
+        .pack_file_path = null,
+        .tokenizer_path = null,
+        .served_model_name = "hy41",
+        .active_model_cfg = model_config.defaultsForArch(.hy41),
+        .default_eos_id = null,
+        .max_seq_len_opt = null,
+        .prefill_chunk_opt = null,
+        .max_active_seqs = 1,
+        .gpu_mem_util = 0.90,
+        .speculator_mode = .auto,
+        .backend_kind = .kfd_aql,
+        .serve_host = "127.0.0.1",
+        .serve_port = 0,
+        .run_test_server = false,
+        .run_serve = false,
+    };
+    var err_buf: [256]u8 = undefined;
+
+    var c_steer = base_common;
+    c_steer.steer_file = "/tmp/fake.gguf";
+    var ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_steer }, &ew));
+
+    var c_topk = base_common;
+    c_topk.moe_topk = 4;
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_topk }, &ew));
+
+    var c_alpha = base_common;
+    c_alpha.moe_token_alpha_explicit = true;
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_alpha }, &ew));
+
+    var c_skip = base_common;
+    c_skip.moe_adaptive_skip = .auto;
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_skip }, &ew));
+
+    var c_ssd = base_common;
+    c_ssd.moe_ssd_cache = "/tmp/ssd";
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_ssd }, &ew));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "hy41") != null);
+
+    var c_test_srv = base_common;
+    c_test_srv.run_test_server = true;
+    c_test_srv.run_serve = false;
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.UnsupportedTestMode, runHy41Serve(.{ .common = c_test_srv }, &ew));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "test server") != null);
 }
 
 test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {

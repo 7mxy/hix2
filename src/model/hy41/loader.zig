@@ -94,8 +94,8 @@ pub const Hy41Manifest = struct {
     }
 
     fn inspectHeaderRef(self: *const Hy41Manifest, name: []const u8) !?struct { ref: TensorRef, path: []u8 } {
-        const loc = (try self.dir.getTensorLocation(self.allocator, name)) orelse return null;
-
+        var loc = (try self.dir.getTensorLocation(self.allocator, name)) orelse return null;
+        errdefer loc.deinit(self.allocator);
         var ref = TensorRef{
             // TensorLocation tracks `shard_path` directly rather than a shard index.
             .shard_idx = 0,

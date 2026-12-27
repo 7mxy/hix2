@@ -1181,6 +1181,10 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 } else if (std.mem.eql(u8, qm.string, "mxfp4_mxfp8") or std.mem.eql(u8, qm.string, "mixed_mxfp")) {
                     quant_format = .mxfp4_mxfp8;
                     quant_version = 1;
+                } else if (arch == .hy41 and std.mem.eql(u8, qm.string, "compressed-tensors")) {
+                    // Hy4.1-flash-INT4 uses compressed-tensors pack-quantized INT4 g128 + FP8 E4M3 128x128 blocks.
+                    quant_format = .mxfp4;
+                    quant_version = 1;
                 } else {
                     return error.UnsupportedQuantMethod;
                 }

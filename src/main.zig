@@ -492,11 +492,6 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (is_hy41_serve) {
-        try out.print("Error: Hy4.1-Flash-INT4 GPU server launch is enabled in PR C (TP=4/EP=4 par1-cs25 qualification)\n", .{});
-        return error.UnsupportedModelArchitecture;
-    }
-
     if (!has_gpu_action and cli.run_test_vektor1) {
         const zero_rocm = try cli_suites.checkNoRocmLoaded(io, allocator);
         try out.print("[hix2-smoke] zero_rocm_maps={}\n", .{zero_rocm});
@@ -1026,6 +1021,13 @@ pub fn main(init: std.process.Init) !void {
         try cli_serve.runDeepSeek41Serve(.{
             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
             .sig = &sig,
+        }, out);
+    }
+
+    if (is_hy41_serve) {
+        try cli_serve.runHy41Serve(.{
+            .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
+            .kv_cache_mode = cli.kv_cache_mode_opt,
         }, out);
     }
 

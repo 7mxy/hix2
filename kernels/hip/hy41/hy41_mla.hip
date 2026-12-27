@@ -96,7 +96,10 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
     for (uint32_t d = tid; d < a.qk_rope && d < 64u; d += 256u) s_q_rope[d] = hix2_kir::f16_bits_to_f32(q_rope[d]);
     __syncthreads();
 
-    G_CPTR(uint16_t) kv_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.kv_cache_va);
+    const bool is_i8 = (a.kv_is_int8 != 0u) && (a.kv_scale_va != 0ull);
+    G_CPTR(uint16_t) kv_cache_f16 = reinterpret_cast<G_CPTR(uint16_t)>(a.kv_cache_va);
+    G_CPTR(int8_t) kv_cache_i8 = reinterpret_cast<G_CPTR(int8_t)>(a.kv_cache_va);
+    G_CPTR(uint16_t) kv_scales = reinterpret_cast<G_CPTR(uint16_t)>(a.kv_scale_va);
     G_CPTR(int32_t) idx_row = (a.indices_i32_va != 0ull)
         ? (reinterpret_cast<G_CPTR(int32_t)>(a.indices_i32_va) + static_cast<uint64_t>(m) * a.k_len)
         : nullptr;
@@ -132,14 +135,27 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
             const uint32_t off = ring_base + ki;
             phys = static_cast<int32_t>((off >= a.k_len) ? (off - a.k_len) : off);
         }
-        G_CPTR(uint16_t) kv_row = kv_cache + static_cast<uint64_t>(static_cast<uint32_t>(phys)) * kv_stride;
+        const uint64_t row_off = static_cast<uint64_t>(static_cast<uint32_t>(phys)) * kv_stride;
+        const float row_sc = is_i8 ? hix2_kir::f16_bits_to_f32(kv_scales[static_cast<uint32_t>(phys)]) : 1.0f;
 
         float dot = 0.0f;
-        for (uint32_t d = tid; d < a.kv_lora && d < 512u; d += 256u) {
-            dot = fmaf(s_q_abs[d], hix2_kir::f16_bits_to_f32(kv_row[d]), dot);
-        }
-        if (tid < a.qk_rope && tid < 64u) {
-            dot = fmaf(s_q_rope[tid], hix2_kir::f16_bits_to_f32(kv_row[a.kv_lora + tid]), dot);
+        if (is_i8) {
+            G_CPTR(int8_t) kv_row_i8 = kv_cache_i8 + row_off;
+            for (uint32_t d = tid; d < a.kv_lora && d < 512u; d += 256u) {
+                dot = fmaf(s_q_abs[d], static_cast<float>(kv_row_i8[d]), dot);
+            }
+            if (tid < a.qk_rope && tid < 64u) {
+                dot = fmaf(s_q_rope[tid], static_cast<float>(kv_row_i8[a.kv_lora + tid]), dot);
+            }
+            dot *= row_sc;
+        } else {
+            G_CPTR(uint16_t) kv_row = kv_cache_f16 + row_off;
+            for (uint32_t d = tid; d < a.kv_lora && d < 512u; d += 256u) {
+                dot = fmaf(s_q_abs[d], hix2_kir::f16_bits_to_f32(kv_row[d]), dot);
+            }
+            if (tid < a.qk_rope && tid < 64u) {
+                dot = fmaf(s_q_rope[tid], hix2_kir::f16_bits_to_f32(kv_row[a.kv_lora + tid]), dot);
+            }
         }
         const float w_dot = hix2_kir::wave_sum_f32(dot);
         if (lane == 0u) s_red[wave] = w_dot;
@@ -162,8 +178,16 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
 
         const float alpha = s_alpha;
         const float w_cur = s_w;
-        if (d0 < a.kv_lora) acc0 = fmaf(w_cur, hix2_kir::f16_bits_to_f32(kv_row[d0]), acc0 * alpha);
-        if (d1 < a.kv_lora) acc1 = fmaf(w_cur, hix2_kir::f16_bits_to_f32(kv_row[d1]), acc1 * alpha);
+        if (is_i8) {
+            G_CPTR(int8_t) kv_row_i8 = kv_cache_i8 + row_off;
+            const float w_sc = w_cur * row_sc;
+            if (d0 < a.kv_lora) acc0 = fmaf(w_sc, static_cast<float>(kv_row_i8[d0]), acc0 * alpha);
+            if (d1 < a.kv_lora) acc1 = fmaf(w_sc, static_cast<float>(kv_row_i8[d1]), acc1 * alpha);
+        } else {
+            G_CPTR(uint16_t) kv_row = kv_cache_f16 + row_off;
+            if (d0 < a.kv_lora) acc0 = fmaf(w_cur, hix2_kir::f16_bits_to_f32(kv_row[d0]), acc0 * alpha);
+            if (d1 < a.kv_lora) acc1 = fmaf(w_cur, hix2_kir::f16_bits_to_f32(kv_row[d1]), acc1 * alpha);
+        }
         __syncthreads();
     }
 
@@ -211,7 +235,8 @@ void hix2_hy41_rmsnorm(Hix2Hy41RmsNormArgs a) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const bool bf16 = (a.io_is_bf16 != 0u);
+    const bool bf16 = (a.io_is_bf16 & 1u) != 0u;
+    const bool w_bf16 = bf16 || ((a.io_is_bf16 & 2u) != 0u);
 
     __shared__ float s_red[8];
     __shared__ float s_rstd;
@@ -239,7 +264,7 @@ void hix2_hy41_rmsnorm(Hix2Hy41RmsNormArgs a) {
     const float rstd = s_rstd;
     for (uint32_t d = tid; d < a.dim; d += 256u) {
         const float xv = bf16 ? hix2_bf16_bits2f(x[d]) : hix2_kir::f16_bits_to_f32(x[d]);
-        const float wv = (a.w_va != 0ull) ? (bf16 ? hix2_bf16_bits2f(w[d]) : hix2_kir::f16_bits_to_f32(w[d])) : 1.0f;
+        const float wv = (a.w_va != 0ull) ? (w_bf16 ? hix2_bf16_bits2f(w[d]) : hix2_kir::f16_bits_to_f32(w[d])) : 1.0f;
         const float y = xv * rstd * wv;
         out[d] = bf16 ? hix2_f2bf16_rtne_bits(y) : hix2_kir::f32_to_f16_bits_rn(y);
     }

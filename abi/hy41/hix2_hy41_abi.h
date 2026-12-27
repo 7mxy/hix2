@@ -88,7 +88,7 @@ typedef struct Hix2Hy41MropeArgs {
     uint32_t sec_w;
 } Hix2Hy41MropeArgs; /* 48 bytes, align 8 */
 
-/* Gated MLA absorbed Q/V, learnable sink LSE, sparse top-k or SWA-512 ring (ring_start = physical slot of logical key 0 when is_ring=1). — source: abi/hy41/hix2_hy41_abi.h */
+/* Gated MLA absorbed Q/V, learnable sink LSE, sparse top-k or SWA-512 ring (ring_start = physical slot of logical key 0 when is_ring=1; FP16 or INT8+FP16 scale). — source: abi/hy41/hix2_hy41_abi.h */
 typedef struct Hix2Hy41MlaArgs {
     uint64_t q_abs_va;
     uint64_t q_nope_va;
@@ -99,6 +99,7 @@ typedef struct Hix2Hy41MlaArgs {
     uint64_t sink_f32_va;
     uint64_t gate_va;
     uint64_t out_va;
+    uint64_t kv_scale_va;
     uint32_t m_tokens;
     uint32_t n_heads;
     uint32_t k_len;
@@ -109,7 +110,9 @@ typedef struct Hix2Hy41MlaArgs {
     float scale;
     uint32_t is_ring;
     uint32_t ring_start;
-} Hix2Hy41MlaArgs; /* 112 bytes, align 8 */
+    uint32_t kv_is_int8;
+    uint32_t pad0;
+} Hix2Hy41MlaArgs; /* 128 bytes, align 8 */
 
 /* Configurable-eps FP32-accum RMSNorm (1e-5 backbone / FLT_EPSILON Engram). — source: abi/hy41/hix2_hy41_abi.h */
 typedef struct Hix2Hy41RmsNormArgs {
@@ -311,7 +314,7 @@ static_assert(offsetof(struct Hix2Hy41MropeArgs, head_dim) == 32, "Hix2Hy41Mrope
 static_assert(offsetof(struct Hix2Hy41MropeArgs, rope_dim) == 36, "Hix2Hy41MropeArgs.rope_dim offset mismatch");
 static_assert(offsetof(struct Hix2Hy41MropeArgs, sec_h) == 40, "Hix2Hy41MropeArgs.sec_h offset mismatch");
 static_assert(offsetof(struct Hix2Hy41MropeArgs, sec_w) == 44, "Hix2Hy41MropeArgs.sec_w offset mismatch");
-static_assert(sizeof(struct Hix2Hy41MlaArgs) == 112, "Hix2Hy41MlaArgs size mismatch");
+static_assert(sizeof(struct Hix2Hy41MlaArgs) == 128, "Hix2Hy41MlaArgs size mismatch");
 static_assert(alignof(struct Hix2Hy41MlaArgs) == 8, "Hix2Hy41MlaArgs align mismatch");
 static_assert(offsetof(struct Hix2Hy41MlaArgs, q_abs_va) == 0, "Hix2Hy41MlaArgs.q_abs_va offset mismatch");
 static_assert(offsetof(struct Hix2Hy41MlaArgs, q_nope_va) == 8, "Hix2Hy41MlaArgs.q_nope_va offset mismatch");
@@ -322,16 +325,19 @@ static_assert(offsetof(struct Hix2Hy41MlaArgs, indices_i32_va) == 40, "Hix2Hy41M
 static_assert(offsetof(struct Hix2Hy41MlaArgs, sink_f32_va) == 48, "Hix2Hy41MlaArgs.sink_f32_va offset mismatch");
 static_assert(offsetof(struct Hix2Hy41MlaArgs, gate_va) == 56, "Hix2Hy41MlaArgs.gate_va offset mismatch");
 static_assert(offsetof(struct Hix2Hy41MlaArgs, out_va) == 64, "Hix2Hy41MlaArgs.out_va offset mismatch");
-static_assert(offsetof(struct Hix2Hy41MlaArgs, m_tokens) == 72, "Hix2Hy41MlaArgs.m_tokens offset mismatch");
-static_assert(offsetof(struct Hix2Hy41MlaArgs, n_heads) == 76, "Hix2Hy41MlaArgs.n_heads offset mismatch");
-static_assert(offsetof(struct Hix2Hy41MlaArgs, k_len) == 80, "Hix2Hy41MlaArgs.k_len offset mismatch");
-static_assert(offsetof(struct Hix2Hy41MlaArgs, kv_lora) == 84, "Hix2Hy41MlaArgs.kv_lora offset mismatch");
-static_assert(offsetof(struct Hix2Hy41MlaArgs, qk_nope) == 88, "Hix2Hy41MlaArgs.qk_nope offset mismatch");
-static_assert(offsetof(struct Hix2Hy41MlaArgs, qk_rope) == 92, "Hix2Hy41MlaArgs.qk_rope offset mismatch");
-static_assert(offsetof(struct Hix2Hy41MlaArgs, v_dim) == 96, "Hix2Hy41MlaArgs.v_dim offset mismatch");
-static_assert(offsetof(struct Hix2Hy41MlaArgs, scale) == 100, "Hix2Hy41MlaArgs.scale offset mismatch");
-static_assert(offsetof(struct Hix2Hy41MlaArgs, is_ring) == 104, "Hix2Hy41MlaArgs.is_ring offset mismatch");
-static_assert(offsetof(struct Hix2Hy41MlaArgs, ring_start) == 108, "Hix2Hy41MlaArgs.ring_start offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, kv_scale_va) == 72, "Hix2Hy41MlaArgs.kv_scale_va offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, m_tokens) == 80, "Hix2Hy41MlaArgs.m_tokens offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, n_heads) == 84, "Hix2Hy41MlaArgs.n_heads offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, k_len) == 88, "Hix2Hy41MlaArgs.k_len offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, kv_lora) == 92, "Hix2Hy41MlaArgs.kv_lora offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, qk_nope) == 96, "Hix2Hy41MlaArgs.qk_nope offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, qk_rope) == 100, "Hix2Hy41MlaArgs.qk_rope offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, v_dim) == 104, "Hix2Hy41MlaArgs.v_dim offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, scale) == 108, "Hix2Hy41MlaArgs.scale offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, is_ring) == 112, "Hix2Hy41MlaArgs.is_ring offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, ring_start) == 116, "Hix2Hy41MlaArgs.ring_start offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, kv_is_int8) == 120, "Hix2Hy41MlaArgs.kv_is_int8 offset mismatch");
+static_assert(offsetof(struct Hix2Hy41MlaArgs, pad0) == 124, "Hix2Hy41MlaArgs.pad0 offset mismatch");
 static_assert(sizeof(struct Hix2Hy41RmsNormArgs) == 40, "Hix2Hy41RmsNormArgs size mismatch");
 static_assert(alignof(struct Hix2Hy41RmsNormArgs) == 8, "Hix2Hy41RmsNormArgs align mismatch");
 static_assert(offsetof(struct Hix2Hy41RmsNormArgs, x_va) == 0, "Hix2Hy41RmsNormArgs.x_va offset mismatch");
@@ -512,7 +518,7 @@ _Static_assert(offsetof(struct Hix2Hy41MropeArgs, head_dim) == 32, "Hix2Hy41Mrop
 _Static_assert(offsetof(struct Hix2Hy41MropeArgs, rope_dim) == 36, "Hix2Hy41MropeArgs.rope_dim offset mismatch");
 _Static_assert(offsetof(struct Hix2Hy41MropeArgs, sec_h) == 40, "Hix2Hy41MropeArgs.sec_h offset mismatch");
 _Static_assert(offsetof(struct Hix2Hy41MropeArgs, sec_w) == 44, "Hix2Hy41MropeArgs.sec_w offset mismatch");
-_Static_assert(sizeof(struct Hix2Hy41MlaArgs) == 112, "Hix2Hy41MlaArgs size mismatch");
+_Static_assert(sizeof(struct Hix2Hy41MlaArgs) == 128, "Hix2Hy41MlaArgs size mismatch");
 _Static_assert(_Alignof(struct Hix2Hy41MlaArgs) == 8, "Hix2Hy41MlaArgs align mismatch");
 _Static_assert(offsetof(struct Hix2Hy41MlaArgs, q_abs_va) == 0, "Hix2Hy41MlaArgs.q_abs_va offset mismatch");
 _Static_assert(offsetof(struct Hix2Hy41MlaArgs, q_nope_va) == 8, "Hix2Hy41MlaArgs.q_nope_va offset mismatch");
@@ -523,16 +529,19 @@ _Static_assert(offsetof(struct Hix2Hy41MlaArgs, indices_i32_va) == 40, "Hix2Hy41
 _Static_assert(offsetof(struct Hix2Hy41MlaArgs, sink_f32_va) == 48, "Hix2Hy41MlaArgs.sink_f32_va offset mismatch");
 _Static_assert(offsetof(struct Hix2Hy41MlaArgs, gate_va) == 56, "Hix2Hy41MlaArgs.gate_va offset mismatch");
 _Static_assert(offsetof(struct Hix2Hy41MlaArgs, out_va) == 64, "Hix2Hy41MlaArgs.out_va offset mismatch");
-_Static_assert(offsetof(struct Hix2Hy41MlaArgs, m_tokens) == 72, "Hix2Hy41MlaArgs.m_tokens offset mismatch");
-_Static_assert(offsetof(struct Hix2Hy41MlaArgs, n_heads) == 76, "Hix2Hy41MlaArgs.n_heads offset mismatch");
-_Static_assert(offsetof(struct Hix2Hy41MlaArgs, k_len) == 80, "Hix2Hy41MlaArgs.k_len offset mismatch");
-_Static_assert(offsetof(struct Hix2Hy41MlaArgs, kv_lora) == 84, "Hix2Hy41MlaArgs.kv_lora offset mismatch");
-_Static_assert(offsetof(struct Hix2Hy41MlaArgs, qk_nope) == 88, "Hix2Hy41MlaArgs.qk_nope offset mismatch");
-_Static_assert(offsetof(struct Hix2Hy41MlaArgs, qk_rope) == 92, "Hix2Hy41MlaArgs.qk_rope offset mismatch");
-_Static_assert(offsetof(struct Hix2Hy41MlaArgs, v_dim) == 96, "Hix2Hy41MlaArgs.v_dim offset mismatch");
-_Static_assert(offsetof(struct Hix2Hy41MlaArgs, scale) == 100, "Hix2Hy41MlaArgs.scale offset mismatch");
-_Static_assert(offsetof(struct Hix2Hy41MlaArgs, is_ring) == 104, "Hix2Hy41MlaArgs.is_ring offset mismatch");
-_Static_assert(offsetof(struct Hix2Hy41MlaArgs, ring_start) == 108, "Hix2Hy41MlaArgs.ring_start offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, kv_scale_va) == 72, "Hix2Hy41MlaArgs.kv_scale_va offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, m_tokens) == 80, "Hix2Hy41MlaArgs.m_tokens offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, n_heads) == 84, "Hix2Hy41MlaArgs.n_heads offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, k_len) == 88, "Hix2Hy41MlaArgs.k_len offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, kv_lora) == 92, "Hix2Hy41MlaArgs.kv_lora offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, qk_nope) == 96, "Hix2Hy41MlaArgs.qk_nope offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, qk_rope) == 100, "Hix2Hy41MlaArgs.qk_rope offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, v_dim) == 104, "Hix2Hy41MlaArgs.v_dim offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, scale) == 108, "Hix2Hy41MlaArgs.scale offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, is_ring) == 112, "Hix2Hy41MlaArgs.is_ring offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, ring_start) == 116, "Hix2Hy41MlaArgs.ring_start offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, kv_is_int8) == 120, "Hix2Hy41MlaArgs.kv_is_int8 offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41MlaArgs, pad0) == 124, "Hix2Hy41MlaArgs.pad0 offset mismatch");
 _Static_assert(sizeof(struct Hix2Hy41RmsNormArgs) == 40, "Hix2Hy41RmsNormArgs size mismatch");
 _Static_assert(_Alignof(struct Hix2Hy41RmsNormArgs) == 8, "Hix2Hy41RmsNormArgs align mismatch");
 _Static_assert(offsetof(struct Hix2Hy41RmsNormArgs, x_va) == 0, "Hix2Hy41RmsNormArgs.x_va offset mismatch");

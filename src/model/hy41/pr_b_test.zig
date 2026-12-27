@@ -154,7 +154,7 @@ test "DFly2.1 KV-Share key list, lossless greedy verify, bonus token, and --spec
 }
 
 test "Hy41KernelSet count and layer dispatch plan" {
-    try std.testing.expectEqual(@as(usize, 30), hy_runner.Hy41KernelSet.kernelCount());
+    try std.testing.expectEqual(@as(usize, 31), hy_runner.Hy41KernelSet.kernelCount());
     const cfg = makeHy41Config();
     var steps: [20]hy_runner.LayerStep = undefined;
 
@@ -193,6 +193,7 @@ test "Hy41Engine backend vtable, --speculator none, telemetry JSON, and model_co
 
     const be = eng.asBackend();
     try std.testing.expectEqual(model_config.ModelArch.hy41, be.modelInfo().arch);
+    try std.testing.expect(!be.modelInfo().is_real_weights);
     const id = try be.enqueue(&.{ 1, 2, 3 }, &.{}, .{ .max_tokens = 8 }, null);
     try std.testing.expect(be.hasActiveWork());
     try std.testing.expect(try be.step());
@@ -231,8 +232,14 @@ test "Hy41Engine backend vtable, --speculator none, telemetry JSON, and model_co
 test "PR B review fixes: runner semantic analysis, dense out_stride, broadcast LE/overflow/trailing, weights guards, dfly bounds, kvBytesPerSeq" {
     const allocator = std.testing.allocator;
 
-    // P1 #2: force full semantic analysis of Hy41KernelSet.load against real DeviceHAL API.
+    // P1 #2: force full semantic analysis of Hy41KernelSet.load & Hy41Runtime.init/forwardGreedy.
     _ = &hy_runner.Hy41KernelSet.load;
+    _ = &hy_runner.Hy41Runtime.forwardGreedy;
+    _ = &hy_runner.Hy41Runtime.forwardGreedyAll;
+    _ = &hy_runner.Hy41Runtime.draftDfly21;
+    _ = &hy_runner.Hy41Runtime.commitSpecTail;
+    _ = &hy_weights.Hy41Weights.loadFromManifest;
+    _ = &hy_loader.Hy41Manifest.open;
 
     // P1 #1: Hix2Hy41DenseArgs out_stride explicit + zero fallback (72 B).
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(hy_abi.Hix2Hy41DenseArgs));
@@ -350,4 +357,101 @@ test "PR B review fixes: runner semantic analysis, dense out_stride, broadcast L
     try std.testing.expectError(error.InvalidDraftSlot, dfly.buildKeyList(&.{}, 10, 8, &kl));
     try std.testing.expectError(error.PositionOverflow, dfly.buildKeyList(&.{}, std.math.maxInt(u32), 1, &kl));
     try std.testing.expectError(error.TooManyDraftTokens, dfly.verifyGreedy(0, &.{ 1, 2, 3, 4, 5 }, &.{ 1, 2, 3, 4, 5, 6 }));
+}
+
+test "Hy41 PR C: engine caps generation at max_seq_len before SequenceTooLong" {
+    const alloc = std.testing.allocator;
+    const cfg = hy_cfg.Hy41Config.initDefault();
+    var eng = try hy_engine.Hy41Engine.init(alloc, .{
+        .max_seq_len = 8,
+        .max_chunk = 8,
+        .tp_world = 4,
+        .ep_world = 4,
+        .speculator_mode = .none,
+    }, cfg, 0, 0);
+    defer eng.deinit();
+
+    const Mock = struct {
+        fn step(_: *hy_engine.Hy41Engine, _: *hy_engine.PendingReq) anyerror!u32 {
+            return 42; // never EOS
+        }
+    };
+    eng.step_hook = Mock.step;
+
+    try std.testing.expectEqual(@as(usize, 3), eng.effectiveMaxTokens(6, 100));
+    try std.testing.expectEqual(@as(usize, 1), eng.effectiveMaxTokens(8, 100));
+    try std.testing.expectError(error.PromptExceedsMaxSeqLen, eng.asBackend().enqueue(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, &.{}, .{ .max_tokens = 4 }, null));
+
+    const req_id = try eng.asBackend().enqueue(&.{ 1, 2, 3, 4, 5, 6 }, &.{}, .{ .max_tokens = 100 }, null);
+    var total: usize = 0;
+    var last_finished = false;
+    var last_reason: []const u8 = "";
+    while (try eng.asBackend().step()) {
+        const deltas = try eng.asBackend().takeDeltas(alloc);
+        defer alloc.free(deltas);
+        for (deltas) |d| {
+            try std.testing.expectEqual(req_id, d.req_id);
+            total += 1;
+            last_finished = d.finished;
+            last_reason = d.finish_reason;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), total);
+    try std.testing.expect(last_finished);
+    try std.testing.expectEqualStrings("length", last_reason);
+}
+
+test "Hy41 PR C: single-slot engine reports accurate active=1 waiting=N metrics and auto KV mode" {
+    const alloc = std.testing.allocator;
+    const cfg = hy_cfg.Hy41Config.initDefault();
+    var eng = try hy_engine.Hy41Engine.init(alloc, .{
+        .max_seq_len = 16,
+        .max_chunk = 8,
+        .max_active_seqs = 1,
+        .tp_world = 4,
+        .ep_world = 4,
+        .speculator_mode = .none,
+    }, cfg, 0, 0);
+    defer eng.deinit();
+    _ = try eng.asBackend().enqueue(&.{ 1, 2 }, &.{}, .{ .max_tokens = 4 }, null);
+    _ = try eng.asBackend().enqueue(&.{ 3, 4 }, &.{}, .{ .max_tokens = 4 }, null);
+    const snap = eng.asBackend().snapshotMetrics();
+    try std.testing.expectEqual(@as(usize, 1), snap.active_requests);
+    try std.testing.expectEqual(@as(usize, 1), snap.waiting_requests);
+    try std.testing.expectEqual(@as(usize, 1), snap.max_active_seqs);
+}
+
+test "Hy41 PR C: DFly2.1 partial acceptance selects accepted row and confidence gating shortens/stops drafting" {
+    const cfg = hy_cfg.Hy41Config.initDefault();
+    var dfly = hy_dfly.Dfly21State.init(cfg.dfly, true);
+
+    // Partial acceptance: verify ran m=8 rows (last_target_row=7), accepted 2 drafts -> row 2 (not 7).
+    const outcome = try dfly.verifyGreedy(
+        10,
+        &.{ 101, 102, 103, 104, 105, 106, 107 },
+        &.{ 101, 102, 999, 104, 105, 106, 107, 108 },
+    );
+    try std.testing.expectEqual(@as(u32, 2), outcome.accepted_count);
+    try std.testing.expectEqual(@as(u32, 3), outcome.emit_count);
+    try std.testing.expectEqual(@as(u32, 2), hy_runner.Hy41Runtime.selectDflyTargetRow(outcome.accepted_count, 7));
+    // commitSpecTail updates last_target_row = min(emit_count - 1, last_target_row).
+    try std.testing.expectEqual(@as(u32, 2), hy_runner.Hy41Runtime.selectDflyTargetRow(outcome.emit_count - 1, 7));
+    // Bounds clamp when accepted_slot exceeds last populated row (e.g., plain decode m=1 -> 0).
+    try std.testing.expectEqual(@as(u32, 0), hy_runner.Hy41Runtime.selectDflyTargetRow(3, 0));
+    // Full acceptance keeps final proposed row.
+    try std.testing.expectEqual(@as(u32, 7), hy_runner.Hy41Runtime.selectDflyTargetRow(7, 7));
+
+    // Confidence gating activation requires config enabled, weights loaded (va != 0), and dfly state present.
+    try std.testing.expect(hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(true, 0x1000, &dfly));
+    try std.testing.expect(!hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(false, 0x1000, &dfly));
+    try std.testing.expect(!hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(true, 0, &dfly));
+    try std.testing.expect(!hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(true, 0x1000, null));
+
+    // Default threshold = 0.25 => logit = ln(0.25 / 0.75) = -ln(3) ~= -1.0986.
+    try std.testing.expect(!hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(&dfly, 0.0)); // sigmoid=0.5 >= 0.25
+    try std.testing.expect(!hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(&dfly, -1.0)); // sigmoid~=0.2689 >= 0.25
+    try std.testing.expect(hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(&dfly, -1.2)); // sigmoid~=0.2315 < 0.25
+    try std.testing.expect(hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(&dfly, std.math.nan(f32))); // fail-closed
+    // Clean fallback when dfly_state is null (confidence gating disabled/absent).
+    try std.testing.expect(!hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(null, -10.0));
 }

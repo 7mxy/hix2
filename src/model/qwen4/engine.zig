@@ -247,6 +247,7 @@ pub const Qwen4Engine = struct {
     total_seq_swaps_in: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
+    total_vcn_decodes: u64 = 0,
     graph_cache: types.Qwen4GraphCache = .{},
     split_graph_cache: types.Qwen4SplitGraphCache = .{},
     graph_hits: u64 = 0,
@@ -2446,6 +2447,7 @@ pub const Qwen4Engine = struct {
                                 .is_gray = frame.is_gray,
                             } }, frame.width, frame.height, mt.grid);
                             try pool_opt.?.markSlotGpuBusy(self.q, slot_id);
+                            self.total_vcn_decodes += 1;
                         },
                         .rgb => |rgb_img| {
                             _ = try vis.encodeImage(.{ .rgb_u8 = rgb_img.rgb }, rgb_img.width, rgb_img.height, mt.grid);
@@ -4312,6 +4314,7 @@ pub const Qwen4Engine = struct {
             .total_ragged_steps = self.total_ragged_steps,
             .total_requests_completed = self.total_requests_completed,
             .total_requests_cancelled = self.total_requests_cancelled,
+            .total_vcn_decodes = self.total_vcn_decodes,
             .moe_offload_vram_mb = self.cfg.moe_offload_vram_mb,
             .moe_offload_hits = moe_hits,
             .moe_offload_demand_misses = moe_demand_misses,

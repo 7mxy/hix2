@@ -529,6 +529,20 @@ const VaRange = struct {
     size: usize,
 };
 
+pub const MAX_JPEG_DST_BYTES: usize = 256 * 1024 * 1024;
+pub const SLOT_DST_ALIGN: usize = 65536;
+
+/// Compute the next VRAM allocation size for a `VcnSlot.dst_bo`, doubling geometrically from
+/// `old_dst_sz` (min 4 MiB) while capping growth at `max_dst_bytes` so a resize just below the
+/// budget cannot double past the reserved slot limit.
+pub fn nextSlotDstBytes(old_dst_sz: usize, dst_bytes: usize, max_dst_bytes: usize) usize {
+    const min_dst: usize = 4 * 1024 * 1024;
+    const doubled: usize = old_dst_sz *| 2;
+    const cap: usize = @max(dst_bytes, max_dst_bytes);
+    const target: usize = @max(dst_bytes, @min(@max(doubled, min_dst), cap));
+    return alignUp(target, SLOT_DST_ALIGN);
+}
+
 const JpegSurfaceLayout = struct {
     width: u32,
     height: u32,
@@ -551,7 +565,7 @@ const JpegSurfaceLayout = struct {
         const uv_offset: usize = if (info.is_baseline_gray) 0 else y_bytes;
         const uv_bytes: usize = if (info.is_baseline_gray) 0 else y_pitch * (aligned_h / 2);
         const dst_bytes: usize = alignUp(@max(y_bytes + uv_bytes, 4096), 4096);
-        if (dst_bytes > 256 * 1024 * 1024) return error.UnsupportedJpeg;
+        if (dst_bytes > MAX_JPEG_DST_BYTES) return error.UnsupportedJpeg;
         const bsd_size: u32 = @intCast(alignUp(jpeg_len, 128));
         return .{
             .width = info.width,
@@ -591,6 +605,7 @@ pub const VcnSlot = struct {
     pending_ring: u32 = 0,
     has_pending_cs: bool = false,
     dst_generation: u64 = 0,
+    max_dst_bytes: usize = MAX_JPEG_DST_BYTES,
 };
 
 pub const DecodedFrameView = struct {
@@ -1067,7 +1082,7 @@ pub const VcnContext = struct {
                 self.freeDrmBo(fd, slot.dst_bo);
                 slot.dst_bo = .{ .handle = 0, .va = 0, .size = 0 };
             }
-            const new_dst_sz = alignUp(@max(dst_bytes, @max(old_dst_sz * 2, 4 * 1024 * 1024)), 65536);
+            const new_dst_sz = nextSlotDstBytes(old_dst_sz, dst_bytes, slot.max_dst_bytes);
             const dst_bo = try self.allocDrmBo(fd, new_dst_sz, AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_CREATE_VRAM_CLEARED);
             errdefer self.freeDrmBo(fd, dst_bo);
             slot.dmabuf_fd = try exportPrimeDmabuf(fd, dst_bo.handle);
@@ -1096,6 +1111,7 @@ pub const VcnContext = struct {
 
         const info = try parseJpegHeader(jpeg_bytes);
         const lay = try JpegSurfaceLayout.fromInfo(info, jpeg_bytes.len);
+        if (lay.dst_bytes > slot.max_dst_bytes) return error.UnsupportedJpeg;
 
         try self.ensureSlotCapacity(fd, slot, @max(@as(usize, lay.bsd_size), 4096), lay.dst_bytes);
 
@@ -1587,4 +1603,16 @@ test "DRM AMDGPU VCN ioctl struct sizes, JPEG parser, MJPEG splitter, PACKETJ, a
     try std.testing.expectEqual(@as(usize, 2), split.len);
     try std.testing.expectEqual(fake_exif_jpeg.len, split[0].len);
     try std.testing.expectEqual(fake_exif_jpeg.len, split[1].len);
+}
+
+test "nextSlotDstBytes caps geometric growth at max_dst_bytes" {
+    // 16384x4080 NV12 = 16384 * 4080 * 1.5 = 100,270,080 B -> aligned 64 KiB
+    const sz_4080 = nextSlotDstBytes(0, 16384 * 4080 * 3 / 2, MAX_JPEG_DST_BYTES);
+    // Growing to 16384x4096 under a ~102.38 MiB stage cap must NOT double to ~191 MiB.
+    const cap = alignUp(107_304_554, SLOT_DST_ALIGN);
+    const sz_4096 = nextSlotDstBytes(sz_4080, 16384 * 4096 * 3 / 2, cap);
+    try std.testing.expectEqual(cap, sz_4096);
+    try std.testing.expect(2 * sz_4096 <= 2 * cap);
+    // Default 256 MiB cap also prevents doubling past MAX_JPEG_DST_BYTES.
+    try std.testing.expectEqual(MAX_JPEG_DST_BYTES, nextSlotDstBytes(200 * 1024 * 1024, 210 * 1024 * 1024, MAX_JPEG_DST_BYTES));
 }

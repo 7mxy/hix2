@@ -2227,13 +2227,16 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
 
     const uint32_t nv4_h = hidden >> 3;
     const uint32_t nv4_i = inter >> 3;
+    // RDNA1 has fewer physical SGPRs per wave than RDNA2/RDNA3; avoid preloading all 4 StripB rows
+    // simultaneously on L3-less targets to keep hix2_lfm3_decode_mega_b4_f16 at 0 SGPR spills.
+    constexpr bool kPreloadAllB = (StripB == 4u) && hix2_kir::kTargetArch.has_mall();
 
     for (uint32_t li = 0u; li < HIX2_LFM3_DESC_LAYERS; ++li) {
         if (hix2_mega_sync_aborted(s_gen)) return;
         const Hix2Lfm3MegaLayerDesc& l = layers[li];
 
         if (l.kind == 0u) {
-            lfm3_mega_batch_gemv<StripB, (StripB == 4u)>(s_xb, st->n_va, hidden, l.in_proj, st->bcx_va, 3u * hidden, B, 3u * hidden, hidden, cta, tid, wave, total_waves, lane);
+            lfm3_mega_batch_gemv<StripB, kPreloadAllB>(s_xb, st->n_va, hidden, l.in_proj, st->bcx_va, 3u * hidden, B, 3u * hidden, hidden, cta, tid, wave, total_waves, lane);
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
@@ -2250,7 +2253,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
-            lfm3_mega_batch_gemv<StripB, (StripB == 4u)>(s_xb, st->t1_va, hidden, l.out_proj, st->ao_va, hidden, B, hidden, hidden, cta, tid, wave, total_waves, lane);
+            lfm3_mega_batch_gemv<StripB, kPreloadAllB>(s_xb, st->t1_va, hidden, l.out_proj, st->ao_va, hidden, B, hidden, hidden, cta, tid, wave, total_waves, lane);
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
@@ -2269,7 +2272,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
             const uint32_t kd = st->n_kv * st->head_dim;
             const uint32_t tot_rows = qd + 2u * kd + st->n_q;
             G_CPTR(uint16_t) n_base = reinterpret_cast<G_CPTR(uint16_t)>(st->n_va);
-            if constexpr (StripB == 4u) {
+            if constexpr (kPreloadAllB) {
                 const uint32_t total_items = B * nv4_h;
                 for (uint32_t idx = tid; idx < total_items; idx += 256u) {
                     const uint32_t b = idx >> 8;
@@ -2423,7 +2426,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
-            lfm3_mega_batch_gemv<StripB, (StripB == 4u)>(s_xb, st->ao_va, hidden, l.o_proj, st->t1_va, hidden, B, hidden, hidden, cta, tid, wave, total_waves, lane);
+            lfm3_mega_batch_gemv<StripB, kPreloadAllB>(s_xb, st->ao_va, hidden, l.o_proj, st->t1_va, hidden, B, hidden, hidden, cta, tid, wave, total_waves, lane);
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
@@ -2444,7 +2447,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
         {
             G_CPTR(uint16_t) n_base = reinterpret_cast<G_CPTR(uint16_t)>(st->n_va);
             G_PTR(uint16_t) ms_base = reinterpret_cast<G_PTR(uint16_t)>(st->ms_va);
-            if constexpr (StripB == 4u) {
+            if constexpr (kPreloadAllB) {
                 const uint32_t total_items = B * nv4_h;
                 for (uint32_t idx = tid; idx < total_items; idx += 256u) {
                     const uint32_t b = idx >> 8;
@@ -2568,7 +2571,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
     const uint32_t vocab = st->vocab_size;
     G_CPTR(uint16_t) n_base = reinterpret_cast<G_CPTR(uint16_t)>(st->n_va);
     G_PTR(float) logits_base = (a.do_head == 2u) ? reinterpret_cast<G_PTR(float)>(st->logits_va) : nullptr;
-    if constexpr (StripB == 4u) {
+    if constexpr (kPreloadAllB) {
         const uint32_t total_items = B * nv4_h;
         for (uint32_t idx = tid; idx < total_items; idx += 256u) {
             const uint32_t b = idx >> 8;

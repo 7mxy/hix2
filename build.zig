@@ -368,6 +368,7 @@ fn buildAllHipModulesForArch(
     built_hsacos: ?*std.ArrayList(BuiltHsacoEntry),
     isa_audit_step: *std.Build.Step,
 ) ?std.Build.LazyPath {
+    const is_rdna1 = std.mem.startsWith(u8, gpu_arch, "gfx101");
     const is_rdna3 = std.mem.startsWith(u8, gpu_arch, "gfx11");
     const DOT2_F16 = "v_dot2c_f32_f16|v_dot2_f32_f16|v_dot2acc_f32_f16";
     const DOT4_I8 = "v_dot4c_i32_i8|v_dot4_i32_i8|v_dot4_i32_iu8";
@@ -700,7 +701,7 @@ fn buildAllHipModulesForArch(
         },
         .{
             .name = "hix2_v6_gemv_a8_grouped",
-            .max_vgprs = if (is_rdna3) "128" else "96",
+            .max_vgprs = if (is_rdna3) "128" else if (is_rdna1) "104" else "96",
             .require_insns = &.{ "v_perm_b32", DOT4_I8 },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },

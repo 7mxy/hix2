@@ -1294,7 +1294,9 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
     try appendV6MultiDenseWrapper(&buf, allocator, "hix2_v6_gemv_a8_m8", 8);
 
     try buf.appendSlice(allocator,
-        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12)))
+        \\// RDNA1 spills 1 VGPR at waves_per_eu(10, 12) on ROCm 10.2; keep 10w/simd on MALL-equipped
+        \\// RDNA2/RDNA3 (96v/128v, 0 spills) and 8w/simd on RDNA1 (98v, 0 spills).
+        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(hix2_kir::kTargetArch.has_mall() ? 10 : 8, 12)))
         \\void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
         \\    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
         \\    const uint32_t g_idx = static_cast<uint32_t>(blockIdx.y);

@@ -263,6 +263,13 @@ pub fn headerRecordBytes(rec: *const fitq2.Record) u64 {
             const sc_bytes: u64 = if (rec.parts.scale.len > 0) @intCast(rec.parts.scale.len) else n * 2;
             break :blk n * k + sc_bytes;
         },
+        .packedrow => blk: {
+            const code = rec.code2 orelse return 0;
+            const row_words = fitq2.packedRowWords(code.spec(), rec.shape[1]) catch return 0;
+            const row_bytes = std.math.mul(u64, row_words, 4) catch return 0;
+            const with_scale = std.math.add(u64, row_bytes, 2) catch return 0;
+            break :blk std.math.mul(u64, rec.shape[0], with_scale) catch 0;
+        },
         .exact => blk: {
             var elems: u64 = 1;
             for (rec.shapeSlice()) |d| elems *= @intCast(d);
@@ -270,7 +277,6 @@ pub fn headerRecordBytes(rec: *const fitq2.Record) u64 {
             break :blk elems * bsz;
         },
         .signs => ((@as(u64, rec.shape[0]) + 31) / 32) * 4,
-        else => 0,
     };
 }
 

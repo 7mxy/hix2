@@ -217,20 +217,30 @@ pub fn decodeTile(c: Code, tile_bytes: []const u8, q: *[256]u8) void {
 }
 
 fn decodeTileComptime(comptime c: Code, tile_bytes: []const u8, q: *[256]u8) void {
+    decodeRingComptime(c, 256, tile_bytes, q);
+}
+
+inline fn decodeRingComptime(comptime c: Code, n_values: usize, bytes: []const u8, q: []u8) void {
     const s = comptime c.spec();
-    const n_steps = comptime s.steps();
-    const w_c = comptime s.coarseWords();
+    const n_steps = n_values / s.V;
+    const coarse_bits = n_steps * s.kS;
+    const w_c = (coarse_bits + 31) / 32;
     const mask_l: u64 = if (s.L == 32) 0xFFFF_FFFF else (@as(u64, 1) << s.L) - 1;
-    std.debug.assert(tile_bytes.len >= @as(usize, s.W) * 4);
-    const wf = tile_bytes[4 * w_c ..];
+    const wf = bytes[4 * w_c ..];
+    var coarse: [32]u32 = undefined;
+    if (coarse_bits % 32 != 0) {
+        for (coarse[0..w_c], 0..) |*word, i| word.* = wordAt(bytes, i);
+    }
 
     for (0..n_steps) |t| {
         const e = (t + 1) * @as(usize, s.kS);
-        const w = (e - 1) >> 5;
-        const p_w = wordAt(tile_bytes, (w + w_c - 1) % w_c);
-        const c_w = wordAt(tile_bytes, w);
-        const shift: u6 = @intCast(32 * (w + 1) - e);
-        const x: u32 = @intCast((((@as(u64, p_w) << 32) | @as(u64, c_w)) >> shift) & mask_l);
+        const x: u32 = if (coarse_bits % 32 == 0) blk: {
+            const w = (e - 1) >> 5;
+            const p_w = wordAt(bytes, (w + w_c - 1) % w_c);
+            const c_w = wordAt(bytes, w);
+            const shift: u6 = @intCast(32 * (w + 1) - e);
+            break :blk @intCast((((@as(u64, p_w) << 32) | @as(u64, c_w)) >> shift) & mask_l);
+        } else fitq.window(coarse[0..w_c], coarse_bits, @intCast(e), s.L);
         const phase = t & 3;
         const a = x *% K0[phase];
         const b = x *% K1[phase];
@@ -266,6 +276,111 @@ fn decodeTileComptime(comptime c: Code, tile_bytes: []const u8, q: *[256]u8) voi
             },
         }
     }
+}
+
+pub fn packedRowWords(s: Spec, width: usize) Refusal!usize {
+    if (width == 0 or width % (if (s.V == 16) @as(usize, 64) else 32) != 0) return error.BadShape;
+    const tail_steps = (width % 256) / s.V;
+    if (tail_steps != 0 and (tail_steps % 4 != 0 or tail_steps * s.kS < s.L)) return error.BadShape;
+    // The supported split codes all have V=4, so a 32-value multiple fills their fine-word groups.
+    const tail_words = (tail_steps * s.kS + 31) / 32 + tail_steps * s.f_bits / 8;
+    return (width / 256) * s.W + tail_words;
+}
+
+fn packedRowPaddingIsZero(s: Spec, width: usize, bytes: []const u8) bool {
+    const tail_bits = (width % 256) / s.V * s.kS;
+    const pad = (32 - tail_bits % 32) % 32;
+    if (pad == 0) return true;
+    const last_coarse_word = (width / 256) * s.W + tail_bits / 32;
+    return wordAt(bytes, last_coarse_word) & ((@as(u32, 1) << @intCast(pad)) - 1) == 0;
+}
+
+fn isPositiveF16(bits: u16) bool {
+    return bits != 0 and bits < 0x7c00;
+}
+
+/// Decode a table row from its little-endian stream and FP16 scale, without rotation.
+pub fn decodePackedRow(code: Code, unit: f32, bytes: []const u8, scale_bits: u16, out: []f32) Refusal!void {
+    const s = code.spec();
+    if (bytes.len != 4 * try packedRowWords(s, out.len)) return error.BadPartSize;
+    if (!isPositiveF16(scale_bits)) return error.BadRowScale;
+    if (!packedRowPaddingIsZero(s, out.len, bytes)) return error.BadPadBits;
+    const scale: f32 = @as(f16, @bitCast(scale_bits));
+    const piece_bytes = 4 * @as(usize, s.W);
+    var q: [256]u8 = undefined;
+    const full_pieces = out.len / 256;
+    for (0..full_pieces) |piece| {
+        decodeTile(code, bytes[piece * piece_bytes ..][0..piece_bytes], &q);
+        for (out[piece * 256 ..][0..256], q) |*dst, value| dst.* = weight(s, value, unit, scale);
+    }
+    const tail = out[full_pieces * 256 ..];
+    if (tail.len != 0) {
+        switch (code) {
+            inline else => |c| decodeRingComptime(c, tail.len, bytes[full_pieces * piece_bytes ..], q[0..tail.len]),
+        }
+        for (tail, q[0..tail.len]) |*dst, value| dst.* = weight(s, value, unit, scale);
+    }
+}
+
+test "FITQ 2.0 packedrow Engram record and row selection" {
+    const t = std.testing;
+    const text =
+        \\{"code":"fq6","effort":"1x","kind":"packedrow","layer":1,"parts":{"scale":"engram.scales","streams":"engram.streams"},"role":"table","shape":[2,256],"shard":0,"unit":0.0354977548122406}
+    ;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const node = try parseJson(a, text);
+    const parsed = try parseRecordV2(a, "engram", node, node, 1, null);
+    var rec = parsed.rec;
+    try t.expectEqual(Kind.packedrow, rec.kind);
+    const spec = rec.code2.?.spec();
+    try t.expectEqual(@as(usize, 48), try packedRowWords(spec, rec.shape[1]));
+    var scale = ShardEntry{ .dtype = .F16, .rank = 1, .shape = .{ 2, 0, 0, 0, 0, 0, 0, 0 }, .begin = 0, .end = 4 };
+    try checkPartEntry(&rec, "scale", scale, null);
+    scale.dtype = .F32;
+    try t.expectError(error.BadPartSize, checkPartEntry(&rec, "scale", scale, null));
+    var streams = ShardEntry{ .dtype = .U32, .rank = 2, .shape = .{ 2, 48, 0, 0, 0, 0, 0, 0 }, .begin = 4, .end = 388 };
+    try checkPartEntry(&rec, "streams", streams, null);
+    streams.shape[1] = 47;
+    try t.expectError(error.BadPartSize, checkPartEntry(&rec, "streams", streams, null));
+    var data: [384]u8 = @splat(0);
+    for (data[0..192], 0..) |*b, i| b.* = @intCast((i * 13 + 7) & 0xff);
+    for (data[192..384], 0..) |*b, i| b.* = @intCast((i * 37 + 91) & 0xff);
+    rec.parts = .{ .streams = &data, .scale = &.{ 0x00, 0x3c, 0x00, 0x40 } };
+    var out0: [256]f32 = undefined;
+    var ref0: [256]f32 = undefined;
+    try rec.decodeTableRow(0, &out0);
+    try decodePackedRow(.fq6, rec.unit32(), data[0..192], 0x3c00, &ref0);
+    try t.expectEqualSlices(f32, &ref0, &out0);
+    var out1: [256]f32 = undefined;
+    var ref1: [256]f32 = undefined;
+    try rec.decodeTableRow(1, &out1);
+    try decodePackedRow(.fq6, rec.unit32(), data[192..384], 0x4000, &ref1);
+    try t.expectEqualSlices(f32, &ref1, &out1);
+    try t.expect(!std.mem.eql(f32, &out0, &out1));
+    try t.expectError(error.BadShape, rec.decodeTableRow(2, &out1));
+    try t.expectError(error.BadRowScale, decodePackedRow(.fq6, rec.unit32(), data[0..192], 0, &out1));
+}
+
+test "FITQ 2.0 packedrow tail wraps around the unpadded coarse ring" {
+    const t = std.testing;
+    const pattern = [_]u8{ 0x61, 0x43, 0x97, 0xd5, 0xba };
+    var full: [40]u8 = undefined;
+    for (0..8) |repeat| {
+        // Words are serialized little-endian, bits inside a word run from MSB to LSB.
+        for (pattern, 0..) |byte, i| full[(repeat * pattern.len + i) ^ 3] = byte;
+    }
+    var tail = [_]u8{ 0xd5, 0x97, 0x43, 0x61, 0, 0, 0, 0xba };
+    var codes: [256]u8 = undefined;
+    decodeTile(.fq1p25, &full, &codes);
+    var row: [32]f32 = undefined;
+    const spec = Code.fq1p25.spec();
+    try decodePackedRow(.fq1p25, spec.unit32(), &tail, 0x3c00, &row);
+    for (row, codes[0..32]) |value, code| try t.expectEqual(weight(spec, code, spec.unit32(), 1), value);
+    tail[4] = 1;
+    try t.expectError(error.BadPadBits, decodePackedRow(.fq1p25, spec.unit32(), &tail, 0x3c00, &row));
+    try t.expectError(error.BadShape, packedRowWords(Code.fq0p5.spec(), 32));
 }
 
 /// Centered integer times FP32 unit, left-to-right FP32 arithmetic.
@@ -409,7 +524,7 @@ pub const Refusal = error{
     BadSignRef,
     BadDType,
     UnknownKind,
-    ForbiddenKind,
+    BadPadBits,
     EmptyTensors,
     MissingIntegrity,
     BadTensorHashes,
@@ -772,6 +887,17 @@ pub const Record = struct {
 
     pub fn shapeSlice(self: *const Record) []const usize {
         return self.shape[0..self.rank];
+    }
+
+    /// Read one row from an open container without expanding the table into host RAM.
+    pub fn decodeTableRow(self: *const Record, row: usize, out: []f32) Refusal!void {
+        if (self.kind != .packedrow) return error.BadFieldType;
+        if (row >= self.shape[0] or out.len != self.shape[1]) return error.BadShape;
+        const code = self.code2 orelse return error.BadCode;
+        const row_bytes = 4 * try packedRowWords(code.spec(), out.len);
+        if (row >= self.parts.scale.len / 2 or row >= self.parts.streams.len / row_bytes) return error.BadPartSize;
+        const scale = std.mem.readInt(u16, self.parts.scale[row * 2 ..][0..2], .little);
+        try decodePackedRow(code, self.unit32(), self.parts.streams[row * row_bytes ..][0..row_bytes], scale, out);
     }
 
     /// Builds a 64-byte `Hix2FitqDesc` for a FITQ 2.0 `packed` or `plain8` record.
@@ -1267,9 +1393,9 @@ fn allowedKeyV2(k: Kind, key: []const u8) bool {
         .@"packed" => &.{ "L", "V", "centre", "code", "effort", "kS", "rot_in", "rot_out", "sign_in", "tile_order", "unit" },
         .plain8 => &.{ "effort", "rot_in", "rot_out", "sign_in" },
         .int8row => &.{},
+        .packedrow => &.{ "L", "V", "centre", "code", "effort", "kS", "unit" },
         .exact => &.{"dtype"},
         .signs => &.{ "block", "n" },
-        else => &.{},
     };
     for (extra) |c| if (std.mem.eql(u8, c, key)) return true;
     return false;
@@ -1348,8 +1474,6 @@ fn parsePackedCodeV2(r: *Record, node: JsonNode, why: ?*Why) Refusal!void {
     const c = Code.parse(ct) orelse return refuse(why, error.UnknownCode, "tensors['{s}'].code: unknown '{s}'", .{ name, ct });
     const s = c.spec();
     r.code2 = c;
-    r.s_row_f32 = true;
-    r.input_major = true;
     if (node.get("effort")) |ef| r.effort = ef.string() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].effort: not string", .{name});
     if (node.get("tile_order")) |to| {
         if (!std.mem.eql(u8, to.string() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].tile_order: not string", .{name}), expected_tile_order)) {
@@ -1418,6 +1542,11 @@ fn expectedParts(r: *const Record, buf: *[3][]const u8) []const []const u8 {
             buf[1] = "u8";
             break :blk buf[0..2];
         },
+        .packedrow => blk: {
+            buf[0] = "scale";
+            buf[1] = "streams";
+            break :blk buf[0..2];
+        },
         .exact => blk: {
             buf[0] = "data";
             break :blk buf[0..1];
@@ -1426,7 +1555,6 @@ fn expectedParts(r: *const Record, buf: *[3][]const u8) []const []const u8 {
             buf[0] = "bits";
             break :blk buf[0..1];
         },
-        else => buf[0..0],
     };
 }
 
@@ -1445,9 +1573,6 @@ fn parseRecordV2(
     const members = node.object() orelse return refuse(why, error.BadFieldType, "tensors['{s}']: not object", .{name});
     const kt = try reqStr(node, "kind", name, why);
     const kind = Kind.parse(kt) orelse return refuse(why, error.UnknownKind, "tensors['{s}'].kind: unknown '{s}'", .{ name, kt });
-    if (kind == .packedrow) {
-        return refuse(why, error.ForbiddenKind, "tensors['{s}'].kind: '{s}' not allowed in FITQ 2.0", .{ name, kt });
-    }
     for (members) |m| {
         if (!allowedKeyV2(kind, m.key)) {
             return refuse(why, error.UnknownRecordKey, "tensors['{s}']: unknown key '{s}'", .{ name, m.key });
@@ -1468,6 +1593,8 @@ fn parseRecordV2(
         .@"packed" => {
             try checkMatrix(&r, node, tensors, why);
             try parsePackedCodeV2(&r, node, why);
+            r.s_row_f32 = true;
+            r.input_major = true;
         },
         .plain8 => {
             try checkMatrix(&r, node, tensors, why);
@@ -1477,9 +1604,14 @@ fn parseRecordV2(
         .int8row => {
             if (r.rank != 2) return refuse(why, error.BadShape, "tensors['{s}'].shape: int8row rank != 2", .{name});
         },
+        .packedrow => {
+            if (r.rank != 2) return refuse(why, error.BadShape, "tensors['{s}'].shape: packedrow rank != 2", .{name});
+            try parsePackedCodeV2(&r, node, why);
+            _ = packedRowWords(r.code2.?.spec(), r.shape[1]) catch
+                return refuse(why, error.BadShape, "tensors['{s}'].shape: invalid packedrow width {d} for {s}", .{ name, r.shape[1], r.code2.?.name() });
+        },
         .exact => try checkExact(&r, node, why),
         .signs => try checkSigns(&r, node, why),
-        else => unreachable,
     }
     var pbuf: [3][]const u8 = undefined;
     const want = expectedParts(&r, &pbuf);
@@ -1649,9 +1781,12 @@ fn checkPartEntry(r: *const Record, logical: []const u8, e: ShardEntry, why: ?*W
             e.dtype == .U8 and e.rank == 2 and e.shape[0] == n and e.shape[1] == k
         else
             std.mem.eql(u8, logical, "scale") and (e.dtype == .F16 or e.dtype == .F32) and e.rank == 1 and e.shape[0] == n,
+        .packedrow => if (std.mem.eql(u8, logical, "streams"))
+            e.dtype == .U32 and e.rank == 2 and e.shape[0] == n and e.shape[1] == try packedRowWords(r.code2.?.spec(), k)
+        else
+            std.mem.eql(u8, logical, "scale") and e.dtype == .F16 and e.rank == 1 and e.shape[0] == n,
         .signs => std.mem.eql(u8, logical, "bits") and e.dtype == .U32 and e.rank == 1 and e.shape[0] == sw,
         .exact => std.mem.eql(u8, logical, "data") and e.dtype == r.dtype.? and e.rank == r.rank and std.mem.eql(usize, e.shape[0..e.rank], r.shape[0..r.rank]),
-        else => false,
     };
     if (!ok) return refuse(why, error.BadPartSize, "tensors['{s}'].parts['{s}']: safetensors dtype/shape mismatch", .{ r.name, logical });
 }
@@ -1745,6 +1880,19 @@ fn checkEntryValues(ent: *const Entry2, why: *Why) ?Refusal {
         while (i < r.parts.s_row.len) : (i += 4) {
             if (!isNormalPositiveF32(std.mem.readInt(u32, r.parts.s_row[i..][0..4], .little))) {
                 return refuse(why, error.BadRowScale, "tensors['{s}'].parts['s_row']: row {d} not normal positive FP32", .{ r.name, i / 4 });
+            }
+        }
+    }
+    if (r.kind == .packedrow) {
+        const s = r.code2.?.spec();
+        const width = r.shape[1];
+        const row_bytes = 4 * (packedRowWords(s, width) catch unreachable);
+        for (0..r.shape[0]) |row| {
+            if (!isPositiveF16(std.mem.readInt(u16, r.parts.scale[row * 2 ..][0..2], .little))) {
+                return refuse(why, error.BadRowScale, "tensors['{s}'].parts['scale']: row {d} not finite positive FP16", .{ r.name, row });
+            }
+            if (!packedRowPaddingIsZero(s, width, r.parts.streams[row * row_bytes ..][0..row_bytes])) {
+                return refuse(why, error.BadPadBits, "tensors['{s}'].parts['streams']: row {d} has non-zero tail padding", .{ r.name, row });
             }
         }
     }

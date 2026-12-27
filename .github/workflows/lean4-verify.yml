@@ -24,11 +24,17 @@ on:
       - 'src/sched/tp_policy.zig'
       - 'kernels/hip/common/p2p_pp_handoff.hip'
       - 'kernels/hip/quant/hi2_v7.hip'
+      - 'kernels/hip/quant/hi4_v2_fused.hip'
       - 'kernels/hip/quant/w4a4_prefill.hip'
+      - 'kernels/hip/common/hix2_hi4_codec.h'
       - 'abi/common/hix2_hi2_v7_abi.h'
+      - 'src/loader/hi4_dequant.zig'
       - 'src/quant/hi2_v7*.zig'
       - 'src/model/qwen4/hi2_v7_pack.zig'
+      - 'src/model/qwen4/types.zig'
+      - 'src/model/qwen4/weights.zig'
       - 'src/model/qwen4/forward.zig'
+      - 'src/loader/fitq_loader_common.zig'
       - 'kernels/hip/quant/hix2_kir_fitq2.h'
       - 'kernels/hip/quant/fitq2_quant.hip'
       - 'kernels/hip/quant/fitq2_quant_emit.hip'
@@ -61,11 +67,17 @@ on:
       - 'src/sched/tp_policy.zig'
       - 'kernels/hip/common/p2p_pp_handoff.hip'
       - 'kernels/hip/quant/hi2_v7.hip'
+      - 'kernels/hip/quant/hi4_v2_fused.hip'
       - 'kernels/hip/quant/w4a4_prefill.hip'
+      - 'kernels/hip/common/hix2_hi4_codec.h'
       - 'abi/common/hix2_hi2_v7_abi.h'
+      - 'src/loader/hi4_dequant.zig'
       - 'src/quant/hi2_v7*.zig'
       - 'src/model/qwen4/hi2_v7_pack.zig'
+      - 'src/model/qwen4/types.zig'
+      - 'src/model/qwen4/weights.zig'
       - 'src/model/qwen4/forward.zig'
+      - 'src/loader/fitq_loader_common.zig'
       - 'kernels/hip/quant/hix2_kir_fitq2.h'
       - 'kernels/hip/quant/fitq2_quant.hip'
       - 'kernels/hip/quant/fitq2_quant_emit.hip'
@@ -331,6 +343,52 @@ jobs:
           #print axioms Hix2Formal.CodecLayout.wpad20_staging_constants
           #print axioms Hix2Formal.CodecLayout.wpad17_bm64_bn128_bounds
           #print axioms Hix2Formal.CodecLayout.wpad20_bm64_bn128_bounds
+          #print axioms Hix2Formal.Hi4V2.midrise2_bounds
+          #print axioms Hix2Formal.Hi4V2.midrise2_neg_sym
+          #print axioms Hix2Formal.Hi4V2.midrise16_sym15_identity
+          #print axioms Hix2Formal.Hi4V2.midrise16_sym15_scaled_identity
+          #print axioms Hix2Formal.Hi4V2.midrise16_asym_zp_identity
+          #print axioms Hix2Formal.Hi4V2.midrise16_scaled_asym_zp_identity
+          #print axioms Hix2Formal.Hi4V2.midrise16_sym_is_zp_zero
+          #print axioms Hix2Formal.Hi4V2.twos16_scaled_zp_identity
+          #print axioms Hix2Formal.Hi4V2.strip_add_keep_eq
+          #print axioms Hix2Formal.Hi4V2.strip_keep_no_double_count
+          #print axioms Hix2Formal.Hi4V2.dot_strip_symm
+          #print axioms Hix2Formal.Hi4V2.kout_dot_reconstruction
+          #print axioms Hix2Formal.Hi4V2.kout_pre_fwht_overwrite_exact
+          #print axioms Hix2Formal.Hi4V2.kout_list_sum_eq_keep_dot
+          #print axioms Hix2Formal.Hi4V2.and3_eq_mod4
+          #print axioms Hix2Formal.Hi4V2.swzOffPad20_in_bounds
+          #print axioms Hix2Formal.Hi4V2.swzOffPad20_vec4_in_bounds
+          #print axioms Hix2Formal.Hi4V2.swzOffPad20_injective
+          #print axioms Hix2Formal.Hi4V2.swzOffPad20_word_disjoint
+          #print axioms Hix2Formal.Hi4V2.swzOffPad20_aligned4
+          #print axioms Hix2Formal.Hi4V2.swzOffPad20_byte_aligned16
+          #print axioms Hix2Formal.Hi4V2.swzOffPad20_bank_group_bijective
+          #print axioms Hix2Formal.Hi4V2.swzOffXor_in_bounds
+          #print axioms Hix2Formal.Hi4V2.swzOffXor_vec4_in_bounds
+          #print axioms Hix2Formal.Hi4V2.swzOffXor_roundtrip
+          #print axioms Hix2Formal.Hi4V2.swzOffXor_right_inv
+          #print axioms Hix2Formal.Hi4V2.swzOffXor_injective
+          #print axioms Hix2Formal.Hi4V2.swzOffXor_word_disjoint
+          #print axioms Hix2Formal.Hi4V2.swzOffXor_aligned4
+          #print axioms Hix2Formal.Hi4V2.swzOffXor_byte_aligned16
+          #print axioms Hix2Formal.Hi4V2.swzOffXor_col_distinct_within_4rows
+          #print axioms Hix2Formal.Hi4V2.hi4v2_tile_lds_footprints
+          #print axioms Hix2Formal.Hi4V2.hi2v7_row_shard_disjoint
+          #print axioms Hix2Formal.Hi4V2.hi2v7_row_shard_covers
+          #print axioms Hix2Formal.Hi4V2.hi2v7_row_shard_sum_and_balanced
+          #print axioms Hix2Formal.Hi4V2.hi2v7_row_shard_tile_aligned
+          #print axioms Hix2Formal.Hi4V2.split_half_shard_in_half
+          #print axioms Hix2Formal.Hi4V2.hi2v7_split_half_row_shard_disjoint
+          #print axioms Hix2Formal.Hi4V2.hi2v7_split_half_row_shard_covers
+          #print axioms Hix2Formal.Hi4V2.hi2v7_split_half_row_shard_count_sum
+          #print axioms Hix2Formal.Hi4V2.hi2v7_expert_shard_in_bounds
+          #print axioms Hix2Formal.Hi4V2.hi2v7_expert_shard_disjoint
+          #print axioms Hix2Formal.Hi4V2.hi2v7_expert_shard_covers
+          #print axioms Hix2Formal.Hi4V2.hi2v7_expert_shard_sum_and_balanced
+          #print axioms Hix2Formal.Hi4V2.hi2v7_expert_shard_exact_div
+          #print axioms Hix2Formal.Hi4V2.hi2v7_tp3_all_modes_example
           EOF
           python3 - <<'PY'
           import re, sys

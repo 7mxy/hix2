@@ -13,6 +13,7 @@ import Hix2Formal.SpecVerifyProof
 import Hix2Formal.PpHandoffProof
 import Hix2Formal.KvRingArbiterProof
 import Hix2Formal.CodecLayoutProof
+import Hix2Formal.Hi4V2Proof
 
 /-!
 # HIX2 Formal Verification Suite (`Hix2Formal`)
@@ -46,4 +47,9 @@ Zero-runtime, zero-Mathlib Lean 4 (`v4.36.0`) formal verification suite for `hix
   Tier-1 `K_out` strictly ascending index uniqueness, signed `int4` 8-nibble `BitVec 32`
   pack/unpack bijection, and parameterized `W4A4` LDS tile addressing (`WPAD=17`
   bank-conflict-free + RDNA3 `WPAD=20` 16B-aligned, `BM=64`/`BN=128` staging)
+- `Hix2Formal.Hi4V2`: `midrise16 (q + 0.5) × sym15` & asymmetric `zp` exact identities,
+  `K_out` pre-FWHT outlier strip + overwrite residual additivity without double-counting,
+  `hi4_v2_fused.hip` `swz_off` (`kPad20` & XOR swizzle) LDS bijection + 16B alignment, and
+  `HI2BLOB7` `TP=N` (incl. `TP=3`) balanced `row_shard` / `split_half_row_shard` /
+  `expert_shard` partition completeness
 -/

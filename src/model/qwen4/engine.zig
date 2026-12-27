@@ -5830,6 +5830,8 @@ test "Qwen4Engine truncateSequenceAllRanks and cancelSpotlight clean up qsa_kvst
     eng.solospec = null;
     eng.dflash2 = null;
     eng.mtp = null;
+    eng.chunk_inflight = .{ false, false };
+    eng.ple_job_pending = false;
     eng.qsa_ws = null;
 
     var sl = types.Qwen4SeqSlot{

@@ -2894,6 +2894,7 @@ fn runSyntheticEngineAndTpTest(
             },
         );
         defer eng_align.deinit();
+        eng_align.eos = .{};
 
         var p25: [25]u32 = undefined;
         for (0..25) |pi| p25[pi] = @intCast(10 + ((pi * 13 + 5) % 210));

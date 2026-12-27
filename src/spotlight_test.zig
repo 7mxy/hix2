@@ -1073,3 +1073,476 @@ test "spotlight_gqa oracle: sparse DSA top-k mask excludes unselected tokens and
     try std.testing.expectApproxEqAbs(@as(f32, 0.5 / 3.0), r.out_scores[10], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.125), r.out_scores[11], 1e-5);
 }
+
+// ---------------------------------------------------------------------------
+// CPU Oracle for HIX2-KIR Wave32 DeepSeek-V4.1 MLA Spotlight kernels
+// Mirrors kernels/hip/deepseek41/dsv41_spotlight_mla.hip bit-for-bit in semantics.
+// ---------------------------------------------------------------------------
+
+const Ds41OracleKvMode = enum(u32) {
+    fp16 = 0,
+    int8_g32 = 1,
+};
+
+const Ds41OracleParams = struct {
+    q_f16: []const f16, // [q_m, n_heads, head_dim] contiguous [q_nope | q_pe]
+    window_f16: []const f16, // [window_cap, head_dim]
+    recent_f16: ?[]const f16 = null, // optional [chunk_m, head_dim]
+    main_kv: ?[]const u8 = null, // FP16 or INT8 g32 compressed rows / VRAM ring
+    selected: ?[]const i32 = null, // [q_m, selected_stride]
+    res_table: ?[]const i32 = null, // optional [n_rows] ring residency table
+    sink: ?[]const f32 = null, // optional [n_heads] natural-log sink logits
+    head_weights: ?[]const f32 = null, // optional [n_heads]
+    head_inv_temps: ?[]const f32 = null, // optional [n_heads]
+    n_heads: u32,
+    head_dim: u32,
+    rope_dim: u32,
+    window_cap: u32,
+    ratio: u32,
+    selected_k: u32,
+    selected_stride: u32,
+    n_rows: u32 = 0,
+    n_slots: u32 = 0,
+    kv_mode: Ds41OracleKvMode = .fp16,
+    q_m: u32,
+    q_pos_start: u32,
+    recent_pos_start: u32 = 0,
+    ctx_start: u32,
+    ctx_len: u32,
+    attn_scale: f32 = 0.0,
+    inv_q_total: f32 = 1.0,
+};
+
+fn ds41CompRowBytes(mode: Ds41OracleKvMode, head_dim: u32) usize {
+    return switch (mode) {
+        .fp16 => @as(usize, head_dim) * 2,
+        .int8_g32 => @as(usize, head_dim) + @as(usize, head_dim / 32) * 4,
+    };
+}
+
+fn ds41ReadCompRow(p: Ds41OracleParams, crow: i32, out_k: []f32) bool {
+    if (crow < 0) return false;
+    const raw = p.main_kv orelse return false;
+    var eff: u32 = @intCast(crow);
+    if (p.res_table) |res| {
+        if (p.n_rows != 0 and eff >= p.n_rows) return false;
+        if (eff >= res.len) return false;
+        const slot = res[eff];
+        if (slot < 0) return false;
+        if (p.n_slots != 0 and @as(u32, @intCast(slot)) >= p.n_slots) return false;
+        eff = @intCast(slot);
+    }
+    const rb = ds41CompRowBytes(p.kv_mode, p.head_dim);
+    const off = @as(usize, eff) * rb;
+    if (off + rb > raw.len) return false;
+    const rec = raw[off .. off + rb];
+    switch (p.kv_mode) {
+        .fp16 => {
+            for (0..p.head_dim) |d| {
+                const bits = std.mem.readInt(u16, rec[d * 2 ..][0..2], .little);
+                out_k[d] = @floatCast(@as(f16, @bitCast(bits)));
+            }
+        },
+        .int8_g32 => {
+            const n_grp = p.head_dim / 32;
+            for (0..n_grp) |g| {
+                const meta_off = @as(usize, p.head_dim) + g * 4;
+                const sc_bits = std.mem.readInt(u16, rec[meta_off..][0..2], .little);
+                const zp_bits = std.mem.readInt(u16, rec[meta_off + 2 ..][0..2], .little);
+                const sc: f32 = @floatCast(@as(f16, @bitCast(sc_bits)));
+                const zp: f32 = @floatCast(@as(f16, @bitCast(zp_bits)));
+                for (0..32) |i| {
+                    const q_i8: i8 = @bitCast(rec[g * 32 + i]);
+                    out_k[g * 32 + i] = @as(f32, @floatFromInt(q_i8)) * sc + zp;
+                }
+            }
+        },
+    }
+    return true;
+}
+
+fn ds41ReadSwaRow(p: Ds41OracleParams, kpos: u32, out_k: []f32) bool {
+    if (p.window_cap == 0) return false;
+    if (p.recent_f16) |rec| {
+        if (kpos >= p.recent_pos_start) {
+            const off = @as(usize, kpos - p.recent_pos_start) * p.head_dim;
+            if (off + p.head_dim > rec.len) return false;
+            for (0..p.head_dim) |d| out_k[d] = @floatCast(rec[off + d]);
+            return true;
+        }
+    }
+    const slot = kpos % p.window_cap;
+    const off = @as(usize, slot) * p.head_dim;
+    if (off + p.head_dim > p.window_f16.len) return false;
+    for (0..p.head_dim) |d| out_k[d] = @floatCast(p.window_f16[off + d]);
+    return true;
+}
+
+fn ds41DotNopePlusPe(q: []const f32, k: []const f32, nope_dim: u32) f64 {
+    var dot_nope: f64 = 0.0;
+    var dot_pe: f64 = 0.0;
+    for (0..q.len) |d| {
+        const prod = @as(f64, q[d]) * @as(f64, k[d]);
+        if (d < nope_dim) dot_nope += prod else dot_pe += prod;
+    }
+    return dot_nope + dot_pe;
+}
+
+fn ds41SpotOracleRun(allocator: std.mem.Allocator, p: Ds41OracleParams) !struct { lse_l2: []f32, out_scores: []f32 } {
+    const hd = p.head_dim;
+    const nope_dim = hd - p.rope_dim;
+    const attn_scale: f64 = if (p.attn_scale > 0.0)
+        @as(f64, p.attn_scale)
+    else
+        (1.0 / @sqrt(@as(f64, @floatFromInt(hd))));
+
+    const lse_l2 = try allocator.alloc(f32, @as(usize, p.q_m) * p.n_heads);
+    errdefer allocator.free(lse_l2);
+
+    const q_buf = try allocator.alloc(f32, hd);
+    defer allocator.free(q_buf);
+    const k_buf = try allocator.alloc(f32, hd);
+    defer allocator.free(k_buf);
+
+    // LSE pass (mirrors hix2_ds41_spotlight_mla_lse_f16).
+    for (0..p.q_m) |qi_u| {
+        const qi: u32 = @intCast(qi_u);
+        const cur_pos = p.q_pos_start + qi;
+        const swa_n: u32 = if (p.window_cap == 0) 0 else @min(cur_pos + 1, p.window_cap);
+        const swa_first: u32 = cur_pos + 1 - swa_n;
+        const sel_n: u32 = if (p.ratio == 0 or p.selected_k == 0 or p.selected == null or p.main_kv == null)
+            0
+        else
+            @min((cur_pos + 1) / p.ratio, p.selected_k);
+
+        for (0..p.n_heads) |h_u| {
+            const inv_t: f64 = if (p.head_inv_temps) |ht| @as(f64, ht[h_u]) else 1.0;
+            const eff_scale_l2 = attn_scale * inv_t * LOG2E;
+            const q_off = (qi_u * p.n_heads + h_u) * hd;
+            for (0..hd) |d| q_buf[d] = @floatCast(p.q_f16[q_off + d]);
+
+            var m_l2: f64 = -1.0e30;
+            var l_i: f64 = 0.0;
+            var swa_i: u32 = 0;
+            while (swa_i < swa_n) : (swa_i += 1) {
+                if (!ds41ReadSwaRow(p, swa_first + swa_i, k_buf)) continue;
+                const sc = ds41DotNopePlusPe(q_buf, k_buf, nope_dim) * eff_scale_l2;
+                if (sc > m_l2) {
+                    const alpha = if (m_l2 > -1.0e29) std.math.exp2(m_l2 - sc) else 0.0;
+                    l_i = l_i * alpha + 1.0;
+                    m_l2 = sc;
+                } else if (m_l2 > -1.0e29) {
+                    l_i += std.math.exp2(sc - m_l2);
+                }
+            }
+            if (sel_n > 0) {
+                const sel_row = p.selected.?[qi_u * p.selected_stride ..][0..sel_n];
+                for (sel_row) |crow| {
+                    if (!ds41ReadCompRow(p, crow, k_buf)) continue;
+                    const sc = ds41DotNopePlusPe(q_buf, k_buf, nope_dim) * eff_scale_l2;
+                    if (sc > m_l2) {
+                        const alpha = if (m_l2 > -1.0e29) std.math.exp2(m_l2 - sc) else 0.0;
+                        l_i = l_i * alpha + 1.0;
+                        m_l2 = sc;
+                    } else if (m_l2 > -1.0e29) {
+                        l_i += std.math.exp2(sc - m_l2);
+                    }
+                }
+            }
+            if (p.sink) |sk| {
+                const sink_raw: f64 = @as(f64, sk[h_u]);
+                if (sink_raw > -1.0e29) {
+                    const sink_l2 = sink_raw * inv_t * LOG2E;
+                    if (sink_l2 > m_l2) {
+                        const alpha = if (m_l2 > -1.0e29) std.math.exp2(m_l2 - sink_l2) else 0.0;
+                        l_i = l_i * alpha + 1.0;
+                        m_l2 = sink_l2;
+                    } else if (m_l2 > -1.0e29) {
+                        l_i += std.math.exp2(sink_l2 - m_l2);
+                    }
+                }
+            }
+            lse_l2[qi_u * p.n_heads + h_u] = if (l_i > 0.0 and m_l2 > -1.0e29)
+                @floatCast(m_l2 + @log2(@max(l_i, 1.0e-30)))
+            else
+                -1.0e30;
+        }
+    }
+
+    const weighted = (p.head_weights != null);
+    const out_len = if (weighted) @as(usize, p.ctx_len) else (@as(usize, p.n_heads) * p.ctx_len);
+    const out_scores = try allocator.alloc(f32, out_len);
+    errdefer allocator.free(out_scores);
+    @memset(out_scores, 0.0);
+
+    const inv_ratio: f64 = if (p.ratio > 0) (1.0 / @as(f64, @floatFromInt(p.ratio))) else 0.0;
+    const swa_k_buf = try allocator.alloc(f32, hd);
+    defer allocator.free(swa_k_buf);
+    const comp_k_buf = try allocator.alloc(f32, hd);
+    defer allocator.free(comp_k_buf);
+
+    // Key-driven accumulation pass (mirrors hix2_ds41_spotlight_mla_accum_f16).
+    for (0..p.ctx_len) |kp_u| {
+        const k_pos: u32 = p.ctx_start + @as(u32, @intCast(kp_u));
+        const has_swa_k = ds41ReadSwaRow(p, k_pos, swa_k_buf);
+        const crow: i32 = if (p.ratio > 0) @intCast(k_pos / p.ratio) else -1;
+        const has_comp_k = (p.ratio > 0) and ds41ReadCompRow(p, crow, comp_k_buf);
+
+        const h_count: usize = if (weighted) 1 else p.n_heads;
+        for (0..h_count) |hy| {
+            var acc: f64 = 0.0;
+            for (0..p.q_m) |qi_u| {
+                const q_pos = p.q_pos_start + @as(u32, @intCast(qi_u));
+                if (k_pos > q_pos) continue;
+                const swa_n: u32 = if (p.window_cap == 0) 0 else @min(q_pos + 1, p.window_cap);
+                const in_swa = has_swa_k and (swa_n > 0) and (k_pos >= (q_pos + 1 - swa_n));
+                var comp_matches: usize = 0;
+                const sel_n: u32 = if (p.ratio == 0 or p.selected_k == 0 or p.selected == null or p.main_kv == null)
+                    0
+                else
+                    @min((q_pos + 1) / p.ratio, p.selected_k);
+                if (has_comp_k and sel_n > 0 and @as(u32, @intCast(crow)) < ((q_pos + 1) / p.ratio)) {
+                    const sel_row = p.selected.?[qi_u * p.selected_stride ..][0..sel_n];
+                    for (sel_row) |s| {
+                        if (s == crow) comp_matches += 1;
+                    }
+                }
+                if (!in_swa and comp_matches == 0) continue;
+
+                const h0: usize = if (weighted) 0 else hy;
+                const h1: usize = if (weighted) p.n_heads else (hy + 1);
+                for (h0..h1) |h| {
+                    const w: f64 = if (weighted) @as(f64, p.head_weights.?[h]) else 1.0;
+                    if (w == 0.0) continue;
+                    const lse_val: f64 = @as(f64, lse_l2[qi_u * p.n_heads + h]);
+                    if (lse_val <= -1.0e29) continue;
+                    const inv_t: f64 = if (p.head_inv_temps) |ht| @as(f64, ht[h]) else 1.0;
+                    const eff_scale_l2 = attn_scale * inv_t * LOG2E;
+                    const q_off = (qi_u * p.n_heads + h) * hd;
+                    for (0..hd) |d| q_buf[d] = @floatCast(p.q_f16[q_off + d]);
+
+                    var mass: f64 = 0.0;
+                    if (in_swa) {
+                        const sc = ds41DotNopePlusPe(q_buf, swa_k_buf, nope_dim) * eff_scale_l2;
+                        mass += std.math.exp2(sc - lse_val);
+                    }
+                    if (comp_matches > 0) {
+                        const sc = ds41DotNopePlusPe(q_buf, comp_k_buf, nope_dim) * eff_scale_l2;
+                        mass += std.math.exp2(sc - lse_val) * @as(f64, @floatFromInt(comp_matches)) * inv_ratio;
+                    }
+                    acc += mass * w;
+                }
+            }
+            const dst = if (weighted) kp_u else (hy * p.ctx_len + kp_u);
+            out_scores[dst] = @floatCast(acc * p.inv_q_total);
+        }
+    }
+
+    return .{ .lse_l2 = lse_l2, .out_scores = out_scores };
+}
+
+test "dsv41_spotlight_mla oracle: q_nope.c_kv + q_pe.k_pe, SWA+DSA sparse mass, FP16/INT8_G32, ring, sinks & weighted parity" {
+    const a = std.testing.allocator;
+    const hd: u32 = 512;
+    const rope_dim: u32 = 64;
+    const n_heads: u32 = 4;
+    const window_cap: u32 = 4;
+    const ratio: u32 = 2;
+    const ctx_len: u32 = 12; // 6 compressed rows: 0..5
+    const q_m: u32 = 2;
+    const q_pos_start: u32 = 12; // recent chunk starts at 10 (covers kpos 10, 11 in recent_f16)
+    const recent_pos_start: u32 = 10;
+    const selected_k: u32 = 4;
+
+    var prng = std.Random.DefaultPrng.init(0xD541_5007);
+    const rng = prng.random();
+
+    const q_f16 = try a.alloc(f16, @as(usize, q_m) * n_heads * hd);
+    defer a.free(q_f16);
+    for (q_f16) |*x| x.* = @floatCast(rng.floatNorm(f32) * 0.25);
+
+    const win_f16 = try a.alloc(f16, @as(usize, window_cap) * hd);
+    defer a.free(win_f16);
+    for (win_f16) |*x| x.* = @floatCast(rng.floatNorm(f32) * 0.30);
+
+    const recent_f16 = try a.alloc(f16, 4 * hd); // positions 10..13
+    defer a.free(recent_f16);
+    for (recent_f16) |*x| x.* = @floatCast(rng.floatNorm(f32) * 0.30);
+
+    const n_comp: usize = 6;
+    const comp_f32 = try a.alloc(f32, n_comp * hd);
+    defer a.free(comp_f32);
+    for (comp_f32) |*x| x.* = rng.floatNorm(f32) * 0.35;
+
+    // Build FP16 and INT8_G32 compressed KV pools (plus ring-mapped pool with row 2 evicted = -1).
+    const rb_f16 = ds41CompRowBytes(.fp16, hd);
+    const main_f16 = try a.alloc(u8, n_comp * rb_f16);
+    defer a.free(main_f16);
+    for (0..n_comp) |ci| {
+        oracleWriteK(main_f16[ci * rb_f16 ..][0..rb_f16], .fp16, hd, comp_f32[ci * hd ..][0..hd]);
+    }
+
+    const rb_i8 = ds41CompRowBytes(.int8_g32, hd);
+    const main_i8 = try a.alloc(u8, n_comp * rb_i8);
+    defer a.free(main_i8);
+    for (0..n_comp) |ci| {
+        oracleWriteK(main_i8[ci * rb_i8 ..][0..rb_i8], .int8_per32, hd, comp_f32[ci * hd ..][0..hd]);
+    }
+
+    // Query 0 selects rows {0, 1, 3, 5}; Query 1 selects {0, 0, 2, -1} (duplicate + invalid sentinel).
+    const selected = [_]i32{ 0, 1, 3, 5, 0, 0, 2, -1 };
+    const head_w = [_]f32{ 0.4, 0.0, 0.25, 0.35 };
+    const inv_temps = [_]f32{ 1.0, 1.5, 0.8, 1.2 };
+    const sinks = [_]f32{ 0.2, -0.5, -std.math.inf(f32), 0.7 };
+
+    // 1. FP16 per-head + weighted parity & exact probability conservation (with sink = -inf on head 2).
+    const p_f16 = Ds41OracleParams{
+        .q_f16 = q_f16,
+        .window_f16 = win_f16,
+        .recent_f16 = recent_f16,
+        .main_kv = main_f16,
+        .selected = &selected,
+        .sink = &sinks,
+        .head_inv_temps = &inv_temps,
+        .n_heads = n_heads,
+        .head_dim = hd,
+        .rope_dim = rope_dim,
+        .window_cap = window_cap,
+        .ratio = ratio,
+        .selected_k = selected_k,
+        .selected_stride = selected_k,
+        .kv_mode = .fp16,
+        .q_m = q_m,
+        .q_pos_start = q_pos_start,
+        .recent_pos_start = recent_pos_start,
+        .ctx_start = 0,
+        .ctx_len = ctx_len,
+        .inv_q_total = 1.0 / @as(f32, @floatFromInt(q_m)),
+    };
+    const r_ph = try ds41SpotOracleRun(a, p_f16);
+    defer a.free(r_ph.lse_l2);
+    defer a.free(r_ph.out_scores);
+
+    // Unselected compressed row 4 (tokens 8, 9) is strictly outside SWA window (>= 9 for q0=12, >= 10 for q1=13):
+    // token 8 MUST receive exact 0.0 mass on every head!
+    for (0..n_heads) |h| {
+        try std.testing.expectEqual(@as(f32, 0.0), r_ph.out_scores[h * ctx_len + 8]);
+        var mass: f64 = 0.0;
+        for (0..ctx_len) |kp| {
+            const v = r_ph.out_scores[h * ctx_len + kp];
+            try std.testing.expect(std.math.isFinite(v) and v >= 0.0);
+            mass += v;
+        }
+        try std.testing.expect(mass > 0.0 and mass <= 1.0 + 1e-4);
+    }
+    // Tokens 0 and 1 share compressed row 0 equally (neither is in SWA) => identical mass!
+    for (0..n_heads) |h| {
+        try std.testing.expectApproxEqAbs(r_ph.out_scores[h * ctx_len + 0], r_ph.out_scores[h * ctx_len + 1], 1e-6);
+    }
+
+    var p_w = p_f16;
+    p_w.head_weights = &head_w;
+    const r_w = try ds41SpotOracleRun(a, p_w);
+    defer a.free(r_w.lse_l2);
+    defer a.free(r_w.out_scores);
+    for (0..ctx_len) |kp| {
+        var ref: f64 = 0.0;
+        for (0..n_heads) |h| ref += @as(f64, head_w[h]) * r_ph.out_scores[h * ctx_len + kp];
+        try std.testing.expectApproxEqAbs(ref, r_w.out_scores[kp], 1e-5);
+    }
+
+    // 2. INT8_G32 closely tracks FP16 MLA attention mass.
+    var p_i8 = p_w;
+    p_i8.main_kv = main_i8;
+    p_i8.kv_mode = .int8_g32;
+    const r_i8 = try ds41SpotOracleRun(a, p_i8);
+    defer a.free(r_i8.lse_l2);
+    defer a.free(r_i8.out_scores);
+    var max_diff: f32 = 0.0;
+    for (0..ctx_len) |kp| max_diff = @max(max_diff, @abs(r_w.out_scores[kp] - r_i8.out_scores[kp]));
+    try std.testing.expect(max_diff < 5e-3);
+
+    // 3. VRAM CLOCK ring indirection skips evicted row 2 (-1) and remaps resident rows cleanly.
+    const n_slots: usize = 3;
+    const ring_f16 = try a.alloc(u8, n_slots * rb_f16);
+    defer a.free(ring_f16);
+    // Map crow 0 -> slot 2, crow 1 -> slot 0, crow 2 -> -1 (evicted), crow 3 -> slot 1, crow 4/5 -> -1.
+    const res_tbl = [_]i32{ 2, 0, -1, 1, -1, -1 };
+    @memcpy(ring_f16[2 * rb_f16 ..][0..rb_f16], main_f16[0 * rb_f16 ..][0..rb_f16]);
+    @memcpy(ring_f16[0 * rb_f16 ..][0..rb_f16], main_f16[1 * rb_f16 ..][0..rb_f16]);
+    @memcpy(ring_f16[1 * rb_f16 ..][0..rb_f16], main_f16[3 * rb_f16 ..][0..rb_f16]);
+    var p_ring = p_w;
+    p_ring.main_kv = ring_f16;
+    p_ring.res_table = &res_tbl;
+    p_ring.n_rows = n_comp;
+    p_ring.n_slots = n_slots;
+    const r_ring = try ds41SpotOracleRun(a, p_ring);
+    defer a.free(r_ring.lse_l2);
+    defer a.free(r_ring.out_scores);
+    // Row 2 (tokens 4, 5) is evicted and outside SWA => exact 0.0 mass!
+    try std.testing.expectEqual(@as(f32, 0.0), r_ring.out_scores[4]);
+    try std.testing.expectEqual(@as(f32, 0.0), r_ring.out_scores[5]);
+    try std.testing.expect(r_ring.out_scores[0] > 0.0);
+
+    // 4. Verify q_nope and q_pe both contribute identically (pure RoPE-tail key vs pure nope key).
+    const z_q = try a.alloc(f16, hd);
+    defer a.free(z_q);
+    @memset(z_q, @as(f16, 0.0));
+    z_q[0] = @floatCast(@as(f32, 2.0)); // q_nope[0] = 2
+    z_q[hd - rope_dim] = @floatCast(@as(f32, 2.0)); // q_pe[0] = 2
+
+    const z_win = try a.alloc(f16, 2 * hd);
+    defer a.free(z_win);
+    @memset(z_win, @as(f16, 0.0));
+    z_win[0 * hd + 0] = @floatCast(@as(f32, 3.0)); // pos 0: pure c_kv[0] = 3 -> dot = 6
+    z_win[1 * hd + (hd - rope_dim)] = @floatCast(@as(f32, 3.0)); // pos 1: pure k_pe[0] = 3 -> dot = 6
+
+    const r_split = try ds41SpotOracleRun(a, .{
+        .q_f16 = z_q,
+        .window_f16 = z_win,
+        .n_heads = 1,
+        .head_dim = hd,
+        .rope_dim = rope_dim,
+        .window_cap = 2,
+        .ratio = 0,
+        .selected_k = 0,
+        .selected_stride = 0,
+        .q_m = 1,
+        .q_pos_start = 1,
+        .ctx_start = 0,
+        .ctx_len = 2,
+        .inv_q_total = 1.0,
+    });
+    defer a.free(r_split.lse_l2);
+    defer a.free(r_split.out_scores);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), r_split.out_scores[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), r_split.out_scores[1], 1e-6);
+}
+
+test "deepseek41 spotlight wire prompt and response JSON round-trip" {
+    const a = std.testing.allocator;
+    const spotlight = @import("server/spotlight.zig");
+    const body =
+        \\{"model":"deepseek41","items":["fn nope() {}","fn target() { return 42; }"],"questions":{"q0":{"probe":"find target"}},"thinking":"high"}
+    ;
+    var req = try spotlight.parseSpotlightRequest(a, body, "deepseek41");
+    defer req.deinit();
+
+    var built = try spotlight.buildSpotlightPrompt(a, null, &req, .deepseek41);
+    defer built.deinit();
+    try std.testing.expect(built.ctx_tok_end > built.ctx_tok_start);
+    try std.testing.expectEqual(@as(usize, 1), built.query_slices.len);
+
+    // Sidecar calibrated response emits exact scores array matching items.len.
+    const tok_s = try a.dupe(f32, &.{});
+    defer a.free(tok_s);
+    const line_s = try a.dupe(f32, &.{ 0.125, 0.875 });
+    defer a.free(line_s);
+    var q_arr = [_]@import("model/spotlight_types.zig").SpotlightQueryScores{
+        .{ .token_scores = tok_s, .line_scores = line_s },
+    };
+    const res = @import("model/spotlight_types.zig").SpotlightResult{ .query_scores = &q_arr };
+    const json = try spotlight.formatSpotlightResponseJson(a, &req, &built, &res);
+    defer a.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"q0\":{\"scores\":[0.125000,0.875000]}") != null);
+}

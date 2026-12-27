@@ -1080,9 +1080,68 @@ pub const QWEN4_HI2V7_MOE_PACKAGE = AbiPackageSpec{
     .bundles = &QWEN4_HI2V7_MOE_BUNDLES,
 };
 
+pub const DEEPSEEK41_STRUCTS = [_]StructSpec{
+    .{
+        .name = "Hix2Ds41SpotlightMlaArgs",
+        .expected_size = 160,
+        .source_header = "abi/deepseek41/hix2_dsv41_spotlight_mla_abi.h",
+        .doc = "Wave32 DeepSeek-V4.1 MLA Spotlight scoring args (SWA + DSA sparse compressed KV, FP16 or INT8_G32, optional VRAM ring).",
+        .fields = &.{
+            .{ .name = "q_va", .ty = .u64 },
+            .{ .name = "window_va", .ty = .u64 },
+            .{ .name = "recent_kv_va", .ty = .u64 },
+            .{ .name = "main_kv_va", .ty = .u64 },
+            .{ .name = "selected_va", .ty = .u64 },
+            .{ .name = "res_va", .ty = .u64 },
+            .{ .name = "sink_va", .ty = .u64 },
+            .{ .name = "lse_l2_va", .ty = .u64 },
+            .{ .name = "head_weights_va", .ty = .u64 },
+            .{ .name = "head_inv_temps_va", .ty = .u64 },
+            .{ .name = "out_scores_va", .ty = .u64 },
+            .{ .name = "n_heads", .ty = .u32 },
+            .{ .name = "head_dim", .ty = .u32 },
+            .{ .name = "rope_dim", .ty = .u32 },
+            .{ .name = "window_cap", .ty = .u32 },
+            .{ .name = "ratio", .ty = .u32 },
+            .{ .name = "selected_k", .ty = .u32 },
+            .{ .name = "selected_stride", .ty = .u32 },
+            .{ .name = "n_rows", .ty = .u32 },
+            .{ .name = "n_slots", .ty = .u32 },
+            .{ .name = "kv_mode", .ty = .u32 },
+            .{ .name = "q_m", .ty = .u32 },
+            .{ .name = "q_pos_start", .ty = .u32 },
+            .{ .name = "recent_pos_start", .ty = .u32 },
+            .{ .name = "ctx_start", .ty = .u32 },
+            .{ .name = "ctx_len", .ty = .u32 },
+            .{ .name = "attn_scale", .ty = .f32 },
+            .{ .name = "inv_q_total", .ty = .f32 },
+            .{ .name = "pad0", .ty = .u32 },
+        },
+    },
+};
+
+pub const DEEPSEEK41_BUNDLES = [_]BundleSpec{
+    .{
+        .module = "dsv41_spotlight_mla",
+        .structs = &.{"Hix2Ds41SpotlightMlaArgs"},
+        .kernels = &.{
+            .{ .field_name = "lse_f16", .symbol = "hix2_ds41_spotlight_mla_lse_f16", .required = true },
+            .{ .field_name = "accum_f16", .symbol = "hix2_ds41_spotlight_mla_accum_f16", .required = true },
+        },
+    },
+};
+
+pub const DEEPSEEK41_PACKAGE = AbiPackageSpec{
+    .name = "hix2_dsv41_spotlight_mla_abi",
+    .include_guard = "HIX2_DSV41_SPOTLIGHT_MLA_ABI_H",
+    .structs = &DEEPSEEK41_STRUCTS,
+    .bundles = &DEEPSEEK41_BUNDLES,
+};
+
 comptime {
     comptimeValidatePackage(PILOT_PACKAGE);
     comptimeValidatePackage(HY41_PACKAGE);
     comptimeValidatePackage(QWEN4_QSA_IDX_PACKAGE);
     comptimeValidatePackage(QWEN4_HI2V7_MOE_PACKAGE);
+    comptimeValidatePackage(DEEPSEEK41_PACKAGE);
 }

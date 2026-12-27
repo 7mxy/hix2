@@ -2627,6 +2627,11 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_mla_kv_copy_misses", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_spotlight_mla.hip", "dsv41_spotlight_mla", isa_audit_step, &.{
+        .{ .name = "hix2_ds41_spotlight_mla_lse_f16", .max_vgprs = "80", .max_sgprs = "96", .require_insns = &.{ DOT2_F16, "v_permlanex16_b32" }, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_ds41_spotlight_mla_accum_f16", .max_vgprs = "80", .max_sgprs = "96", .require_insns = &.{ DOT2_F16, "v_permlanex16_b32" }, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+    });
+
     const vgpr_file = kir_targets.vgprFileSpec(gpu_arch);
     const mega_max_vgprs: []const u8 = if (vgpr_file.vgprs_per_simd >= 1536) "144" else "128";
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_megakernel.hip", "dsv41_megakernel", isa_audit_step, &.{

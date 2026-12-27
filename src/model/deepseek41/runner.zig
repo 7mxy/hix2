@@ -1298,6 +1298,38 @@ const MegaKvSessionSet = struct {
     }
 };
 
+pub const SpotlightMlaArgs = struct {
+    rank: usize,
+    layer_idx: usize,
+    q_va: u64,
+    window_va: u64,
+    recent_kv_va: u64,
+    recent_pos_start: u32,
+    main_kv_va: u64,
+    selected_va: u64,
+    res_va: u64,
+    sink_va: u64,
+    n_heads_loc: u32,
+    head_dim: u32,
+    rope_dim: u32,
+    window_cap: u32,
+    ratio: u32,
+    selected_k: u32,
+    selected_stride: u32,
+    n_rows: u32,
+    n_slots: u32,
+    main_kv_is_i8: bool,
+    q_m: u32,
+    q_pos_start: u32,
+};
+
+pub const SpotlightHook = struct {
+    ctx: *anyopaque,
+    query_start: u32,
+    query_end: u32,
+    onMla: *const fn (ctx: *anyopaque, q: hal.QueueHandle, args: SpotlightMlaArgs) anyerror!void,
+};
+
 pub const Runner = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1343,6 +1375,7 @@ pub const Runner = struct {
     total_megakernel_steps: u64 = 0,
     mega_profile_va: u64 = 0,
     mega_rank_profile_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    spotlight: ?SpotlightHook = null,
 
     pub fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         return if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mc.intermediate_size;
@@ -2872,7 +2905,7 @@ pub const Runner = struct {
         try self.device.waitSignal(rk.q, rk.sig_ptr, 65_000_000_000);
     }
 
-    fn syncAll(self: *Runner) !void {
+    pub fn syncAll(self: *Runner) !void {
         for (self.ranks) |*rk| {
             try self.device.submitBarrier(rk.q, &.{}, rk.sig_ptr);
             self.device.flushQueue(rk.q);
@@ -5235,6 +5268,64 @@ pub const Runner = struct {
         }
     }
 
+    fn maybeInvokeSpotlight(
+        self: *const Runner,
+        rk: *const RankState,
+        ri: usize,
+        li: usize,
+        chunk_pos: u32,
+        chunk_m: u32,
+        q_va: u64,
+        window_va: u64,
+        recent_kv_va: u64,
+        main_kv_va: u64,
+        selected_va: u64,
+        res_va: u64,
+        sink_va: u64,
+        n_heads_loc: u32,
+        head_dim: u32,
+        rope_dim: u32,
+        window_cap: u32,
+        ratio: u32,
+        selected_k: u32,
+        n_rows: u32,
+        n_slots: u32,
+        main_kv_is_i8: bool,
+    ) !void {
+        const sp = self.spotlight orelse return;
+        if (chunk_m == 0) return;
+        const chunk_end = chunk_pos + chunk_m;
+        const ov_start = @max(chunk_pos, sp.query_start);
+        const ov_end = @min(chunk_end, sp.query_end);
+        if (ov_end <= ov_start) return;
+        const p_off: u64 = ov_start - chunk_pos;
+        const p_m: u32 = ov_end - ov_start;
+        try sp.onMla(sp.ctx, rk.q, .{
+            .rank = ri,
+            .layer_idx = li,
+            .q_va = q_va + p_off * n_heads_loc * head_dim * 2,
+            .window_va = window_va,
+            .recent_kv_va = recent_kv_va,
+            .recent_pos_start = chunk_pos,
+            .main_kv_va = main_kv_va,
+            .selected_va = if (selected_va != 0) selected_va + p_off * selected_k * 4 else 0,
+            .res_va = res_va,
+            .sink_va = sink_va,
+            .n_heads_loc = n_heads_loc,
+            .head_dim = head_dim,
+            .rope_dim = rope_dim,
+            .window_cap = window_cap,
+            .ratio = ratio,
+            .selected_k = selected_k,
+            .selected_stride = selected_k,
+            .n_rows = n_rows,
+            .n_slots = n_slots,
+            .main_kv_is_i8 = main_kv_is_i8,
+            .q_m = p_m,
+            .q_pos_start = ov_start,
+        });
+    }
+
     fn submitSparseMlaSlot(
         self: *Runner,
         rk: *RankState,
@@ -5270,6 +5361,7 @@ pub const Runner = struct {
         const idx_owner_opt = lay.index_source_slot;
         const sel_base_va: u64 = if (idx_owner_opt) |io_slot| rk.selected_slots[io_slot] + slot_sel_off_bytes else 0;
         var did_ring_win_store: bool = false;
+        var did_ring_spotlight: bool = false;
 
         if (mtl != null and mtl.?.kv_quant_i8_g32 != null and mtl.?.sparse_mla_mqa_i8_nax != null and head_dim == 512 and
             (kv_owner_opt == null or rkv.main_kv_i8_vas[kv_owner_opt.?] != 0))
@@ -5489,6 +5581,30 @@ pub const Runner = struct {
                         };
                         try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, sub_m, 1 }, .{ 256, 1, 1 }, red_args);
                     }
+                    did_ring_spotlight = true;
+                    try self.maybeInvokeSpotlight(
+                        rk,
+                        ri,
+                        li,
+                        slot_pos + m_off,
+                        sub_m,
+                        sub_q_va,
+                        win_layer_va,
+                        sub_kv_va,
+                        ks.ringOwnerVa(ko),
+                        sub_sel_va,
+                        ks.resVa(ko),
+                        lay.attn_sink_va,
+                        n_heads_loc,
+                        head_dim,
+                        mc.qk_rope_head_dim,
+                        slot_kv.window_cap,
+                        ratio,
+                        idx_topk,
+                        @intCast(lo.n_host_blocks),
+                        @intCast(lo.n_ring_slots),
+                        rkv.main_kv_is_i8,
+                    );
                     if (need_mid_win_store) {
                         const sub_win_rows = @min(sub_m, slot_kv.window_cap);
                         const sub_win_skip = sub_m - sub_win_rows;
@@ -5563,6 +5679,32 @@ pub const Runner = struct {
                 .scale = mla_scale,
             });
             if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_pos });
+        }
+
+        if (!did_ring_spotlight) {
+            try self.maybeInvokeSpotlight(
+                rk,
+                ri,
+                li,
+                slot_pos,
+                slot_m,
+                slot_q_va,
+                win_layer_va,
+                slot_kv_va,
+                if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
+                sel_base_va,
+                0,
+                lay.attn_sink_va,
+                n_heads_loc,
+                head_dim,
+                mc.qk_rope_head_dim,
+                slot_kv.window_cap,
+                ratio,
+                idx_topk,
+                0,
+                0,
+                rkv.main_kv_is_i8,
+            );
         }
 
         const win_rows = @min(slot_m, slot_kv.window_cap);
@@ -8814,7 +8956,7 @@ pub const Runner = struct {
     ) !u32 {
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
-        const allow_graph = !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1);
+        const allow_graph = (self.spotlight == null) and !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1);
         const graph_taps = (self.dspark_taps_va != 0);
         const use_graph = (allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
         const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or ((tokens.len >= 2 or use_graph) and self.ranks.len == 1)));
@@ -8846,7 +8988,7 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
 
-        if (tokens.len == 1 and self.isMegaEnabled(kv)) {
+        if (tokens.len == 1 and self.spotlight == null and self.isMegaEnabled(kv)) {
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -8906,7 +9048,7 @@ pub const Runner = struct {
                 if (self.tp_group) |*tp| try tp.checkAbort();
             }
         } else {
-            if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
+            if (self.spotlight == null and self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
                 return error.EagerDecodeForbidden;
             }
             try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null);
@@ -9838,6 +9980,7 @@ test "deepseek41 kv_ring_active resolve slots and enforce_zero_eager_decode guar
     rn.mega_mode = .off;
     rn.verify_logits_cap = 8;
     rn.dspark_taps_va = 0;
+    rn.spotlight = null;
     rn.rcfg = .{ .allow_no_engram = true, .max_chunk = 256, .enforce_zero_eager_decode = true };
     rn.ranks = &ranks;
     rn.prefetch_eng = .{};

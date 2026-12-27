@@ -2603,6 +2603,13 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         }
     }
 
+    const ds41_auto_sh_path = if (c.spotlight_head_path == null)
+        try spotlight_head_mod.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)
+    else
+        null;
+    defer if (ds41_auto_sh_path) |p| c.allocator.free(p);
+    ecfg.spotlight_head_path = c.spotlight_head_path orelse ds41_auto_sh_path;
+
     var hal_devs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
     const dev_indices = collectHalDevIndices(c.topo, c.tp_world, &hal_devs);
     const eng = try ds41_engine.DeepSeek41Engine.initEx(

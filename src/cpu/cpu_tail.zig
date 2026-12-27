@@ -451,7 +451,6 @@ pub const Hix2CpuTailWatchdog = struct {
 pub const CpuTailJobKind = union(enum) {
     v5_kfirst: []const moe_expert.Hi2V5KFirstExpertJob,
     v6: []const moe_expert.Hi2V6ExpertJob,
-    v4: []const moe_expert.Hi2V4ExpertJob,
 };
 
 pub const CpuTailSubmission = struct {
@@ -466,7 +465,6 @@ pub const CpuTailSubmission = struct {
     // Fixed inline storage for up to 256 pairs so async coordinator never touches forward stack frames.
     v5_jobs_buf: [256]moe_expert.Hi2V5KFirstExpertJob = undefined,
     v6_jobs_buf: [256]moe_expert.Hi2V6ExpertJob = undefined,
-    v4_jobs_buf: [256]moe_expert.Hi2V4ExpertJob = undefined,
 };
 
 /// Persistent non-blocking async CPU tail execution pool backed by a core-pinned coordinator
@@ -576,10 +574,6 @@ pub const Hix2CpuTailPool = struct {
             .v6 => |s| {
                 @memcpy(dst.v6_jobs_buf[0..s.len], s);
                 dst.kind = .{ .v6 = dst.v6_jobs_buf[0..s.len] };
-            },
-            .v4 => |s| {
-                @memcpy(dst.v4_jobs_buf[0..s.len], s);
-                dst.kind = .{ .v4 = dst.v4_jobs_buf[0..s.len] };
             },
         }
     }
@@ -700,18 +694,6 @@ pub const Hix2CpuTailPool = struct {
                 sub.inter,
             ),
             .v6 => |jobs| moe_expert.computeColdExpertsHi2V6Batch(
-                self.workers,
-                self.vtable,
-                &self.workspace,
-                sub.slot.x_f16.ptr,
-                sub.hidden,
-                jobs,
-                sub.slot.out_f16.ptr,
-                sub.hidden,
-                sub.hidden,
-                sub.inter,
-            ),
-            .v4 => |jobs| moe_expert.computeColdExpertsHi2V4Batch(
                 self.workers,
                 self.vtable,
                 &self.workspace,

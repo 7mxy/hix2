@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
+const vcn = @import("../hal/vcn.zig");
 
 /// Maximum GPUs tracked in a fixed-size telemetry snapshot (matches `abi.HIX2_TP_MAX_WORLD`).
 pub const MAX_GPUS: usize = 8;
@@ -41,6 +42,12 @@ pub const GpuTelemetrySample = struct {
     mem_busy_percent: ?u64 = null,
     pcie_link_speed_gts: ?f64 = null,
     pcie_link_width: ?u32 = null,
+    ecc_enabled: ?u8 = null,
+    ecc_umc_ce: ?u64 = null,
+    ecc_umc_ue: ?u64 = null,
+    ecc_umc_de: ?u64 = null,
+    ecc_bad_pages: ?u64 = null,
+    vcn_enabled: ?u8 = null,
 };
 
 pub const TelemetrySnapshot = struct {
@@ -193,6 +200,160 @@ pub fn parsePcieLinkSpeedGts(raw: []const u8) ?f64 {
     return val;
 }
 
+pub const UmcErrCount = struct {
+    ce: ?u64 = null,
+    ue: ?u64 = null,
+    de: ?u64 = null,
+};
+
+fn parseFirstHexMask(raw: []const u8) ?u64 {
+    var i: usize = 0;
+    while (i + 2 < raw.len) : (i += 1) {
+        if (raw[i] == '0' and (raw[i + 1] == 'x' or raw[i + 1] == 'X')) {
+            const start = i + 2;
+            var end = start;
+            while (end < raw.len and std.ascii.isHex(raw[end])) : (end += 1) {}
+            if (end == start) continue;
+            return std.fmt.parseInt(u64, raw[start..end], 16) catch return null;
+        }
+    }
+    return null;
+}
+
+/// Parses amdgpu `ras/features` (e.g. `"feature mask: 0x101\n"` or `"0x0\n"`).
+/// Bit 0 (`AMDGPU_RAS_BLOCK__UMC`) indicates UMC VRAM ECC is enabled.
+pub fn parseRasFeaturesEccEnabled(raw: []const u8) ?u8 {
+    const mask = parseFirstHexMask(raw) orelse return null;
+    return if ((mask & 1) != 0) 1 else 0;
+}
+
+/// Parses amdgpu `fw_version/vcn_fw_version` (e.g. `"0x0412100e\n"` -> `1`, `"0x0\n"` -> `0`).
+pub fn parseVcnFwVersionEnabled(raw: []const u8) ?u8 {
+    const ver = parseFirstHexMask(raw) orelse return null;
+    return if (ver != 0) 1 else 0;
+}
+
+/// Parses amdgpu `ras/umc_err_count` (`ue: <N>`, `ce: <N>`, `de: <N>`).
+pub fn parseRasUmcErrCount(raw: []const u8) UmcErrCount {
+    var out: UmcErrCount = .{};
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, trimmed, "ue:")) {
+            out.ue = parseSysfsU64(trimmed[3..]);
+        } else if (std.mem.startsWith(u8, trimmed, "ce:")) {
+            out.ce = parseSysfsU64(trimmed[3..]);
+        } else if (std.mem.startsWith(u8, trimmed, "de:")) {
+            out.de = parseSysfsU64(trimmed[3..]);
+        }
+    }
+    return out;
+}
+
+/// Counts non-empty lines in amdgpu `ras/gpu_vram_bad_pages`.
+pub fn parseRasBadPagesCount(raw: []const u8) u64 {
+    var count: u64 = 0;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len > 0) count += 1;
+    }
+    return count;
+}
+
+fn countRasBadPagesFd(fd: Fd) ?u64 {
+    if (comptime builtin.os.tag != .linux) return null;
+
+    var count: u64 = 0;
+    var line_has_non_ws = false;
+    var buf: [4096]u8 = undefined;
+    var offset: i64 = 0;
+    while (true) {
+        const rc = linux.pread(fd, &buf, buf.len, offset);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return null;
+        const n: usize = @intCast(rc);
+        if (n == 0) break;
+        offset += @intCast(n);
+        for (buf[0..n]) |ch| {
+            if (ch == '\n') {
+                if (line_has_non_ws) {
+                    count += 1;
+                    line_has_non_ws = false;
+                }
+            } else if (ch != ' ' and ch != '\t' and ch != '\r') {
+                line_has_non_ws = true;
+            }
+        }
+    }
+    if (line_has_non_ws) count += 1;
+    return count;
+}
+
+fn queryDrmFlagAttrAtRoot(
+    drm_render_minor: u32,
+    sysfs_drm_root: []const u8,
+    rel_attr: []const u8,
+    comptime parser: fn ([]const u8) ?u8,
+) ?u8 {
+    if (comptime builtin.os.tag != .linux) return null;
+    if (drm_render_minor == 0) return null;
+
+    var dev_buf: [384:0]u8 = undefined;
+    const dev_path = std.fmt.bufPrint(dev_buf[0..dev_buf.len], "{s}/renderD{d}/device", .{ sysfs_drm_root, drm_render_minor }) catch return null;
+    if (dev_path.len >= dev_buf.len) return null;
+    dev_buf[dev_path.len] = 0;
+
+    var attr_buf: [512:0]u8 = undefined;
+    const attr_path = std.fmt.bufPrint(attr_buf[0..attr_buf.len], "{s}/{s}", .{ dev_path, rel_attr }) catch return null;
+    if (attr_path.len >= attr_buf.len) return null;
+    attr_buf[attr_path.len] = 0;
+
+    const rc = linux.open(@ptrCast(attr_buf[0..attr_path.len :0]), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    const err = linux.errno(rc);
+    if (err == .SUCCESS) {
+        var fd_opt: ?Fd = @intCast(rc);
+        defer closeFdOpt(&fd_opt);
+        var raw_buf: [256]u8 = undefined;
+        const raw = preadSmall(fd_opt.?, &raw_buf) orelse return null;
+        return parser(raw);
+    }
+    if (err == .NOENT or err == .NOTDIR) {
+        const dev_rc = linux.access(@ptrCast(dev_buf[0..dev_path.len :0]), 0);
+        if (linux.errno(dev_rc) == .SUCCESS) return 0;
+    }
+    return null;
+}
+
+/// Queries whether UMC VRAM ECC is enabled on a DRM render device at `sysfs_drm_root`.
+/// Returns `1` if enabled, `0` if disabled (including devices without `ras/features`),
+/// or `null` on non-Linux, missing device, or parse/permission error.
+pub fn queryDrmEccEnabledAtRoot(drm_render_minor: u32, sysfs_drm_root: []const u8) ?u8 {
+    return queryDrmFlagAttrAtRoot(drm_render_minor, sysfs_drm_root, "ras/features", parseRasFeaturesEccEnabled);
+}
+
+pub fn queryDrmEccEnabled(drm_render_minor: u32) ?u8 {
+    return queryDrmEccEnabledAtRoot(drm_render_minor, DEFAULT_SYSFS_DRM_ROOT);
+}
+
+/// Queries whether any VCN hardware media/JPEG ring is enabled on a DRM render device.
+/// On the default sysfs root, probes live `AMDGPU_INFO_HW_IP_INFO` rings first and falls
+/// back to `fw_version/vcn_fw_version` if the render node cannot be probed.
+pub fn queryDrmVcnEnabledAtRoot(drm_render_minor: u32, sysfs_drm_root: []const u8) ?u8 {
+    if (comptime builtin.os.tag != .linux) return null;
+    if (drm_render_minor == 0) return null;
+    if (std.mem.eql(u8, sysfs_drm_root, DEFAULT_SYSFS_DRM_ROOT)) {
+        const probe = vcn.VcnContext.probeRenderMinorReadOnlyNoAlloc(drm_render_minor);
+        if (probe.probe_ok) return if (probe.hasAnyVcnRing()) 1 else 0;
+    }
+    return queryDrmFlagAttrAtRoot(drm_render_minor, sysfs_drm_root, "fw_version/vcn_fw_version", parseVcnFwVersionEnabled);
+}
+
+pub fn queryDrmVcnEnabled(drm_render_minor: u32) ?u8 {
+    return queryDrmVcnEnabledAtRoot(drm_render_minor, DEFAULT_SYSFS_DRM_ROOT);
+}
+
 const GpuFdReader = struct {
     valid: bool = false,
     gpu_index: u32 = 0,
@@ -221,6 +382,12 @@ const GpuFdReader = struct {
     pcie_width_fd: ?Fd = null,
     pp_dpm_sclk_fd: ?Fd = null,
     pp_dpm_mclk_fd: ?Fd = null,
+    ras_umc_err_fd: ?Fd = null,
+    ras_bad_pages_fd: ?Fd = null,
+
+    // static RAS/VCN metadata (read once in openForGpu)
+    ecc_enabled: ?u8 = null,
+    vcn_enabled: ?u8 = null,
 
     fn openAttrZ(dir_path: []const u8, attr_name: []const u8) ?Fd {
         var path_buf: [512:0]u8 = undefined;
@@ -275,6 +442,10 @@ const GpuFdReader = struct {
         r.pcie_width_fd = openAttrZ(dev_path, "current_link_width");
         r.pp_dpm_sclk_fd = openAttrZ(dev_path, "pp_dpm_sclk");
         r.pp_dpm_mclk_fd = openAttrZ(dev_path, "pp_dpm_mclk");
+        r.ecc_enabled = queryDrmEccEnabledAtRoot(target.drm_render_minor, sysfs_drm_root);
+        r.ras_bad_pages_fd = openAttrZ(dev_path, "ras/gpu_vram_bad_pages");
+        r.ras_umc_err_fd = openAttrZ(dev_path, "ras/umc_err_count");
+        r.vcn_enabled = queryDrmVcnEnabledAtRoot(target.drm_render_minor, sysfs_drm_root);
 
         var hwmon_buf: [512]u8 = undefined;
         if (resolveHwmonDir(dev_path, &hwmon_buf)) |hwmon_path| {
@@ -356,6 +527,8 @@ const GpuFdReader = struct {
         closeFdOpt(&self.pcie_width_fd);
         closeFdOpt(&self.pp_dpm_sclk_fd);
         closeFdOpt(&self.pp_dpm_mclk_fd);
+        closeFdOpt(&self.ras_umc_err_fd);
+        closeFdOpt(&self.ras_bad_pages_fd);
     }
 
     fn readU64(fd_opt: ?Fd) ?u64 {
@@ -419,6 +592,12 @@ const GpuFdReader = struct {
         else
             null;
 
+        const umc_err: UmcErrCount = if (self.ras_umc_err_fd) |fd| blk: {
+            var buf: [256]u8 = undefined;
+            const raw = preadSmall(fd, &buf) orelse break :blk .{};
+            break :blk parseRasUmcErrCount(raw);
+        } else .{};
+
         return .{
             .valid = true,
             .gpu_index = self.gpu_index,
@@ -440,6 +619,12 @@ const GpuFdReader = struct {
             .mem_busy_percent = readU64(self.mem_busy_fd),
             .pcie_link_speed_gts = pcie_speed,
             .pcie_link_width = pcie_width,
+            .ecc_enabled = self.ecc_enabled,
+            .ecc_umc_ce = umc_err.ce,
+            .ecc_umc_ue = umc_err.ue,
+            .ecc_umc_de = umc_err.de,
+            .ecc_bad_pages = if (self.ras_bad_pages_fd) |fd| countRasBadPagesFd(fd) else null,
+            .vcn_enabled = self.vcn_enabled,
         };
     }
 };
@@ -647,6 +832,37 @@ test "PCIe current_link_speed parsing" {
     try std.testing.expectEqual(@as(?f64, null), parsePcieLinkSpeedGts(""));
 }
 
+test "RAS/ECC sysfs parsing" {
+    try std.testing.expectEqual(@as(?u8, 1), parseRasFeaturesEccEnabled("feature mask: 0x101\n"));
+    try std.testing.expectEqual(@as(?u8, 1), parseRasFeaturesEccEnabled("0X1\n"));
+    try std.testing.expectEqual(@as(?u8, 0), parseRasFeaturesEccEnabled("feature mask: 0x100\n"));
+    try std.testing.expectEqual(@as(?u8, 0), parseRasFeaturesEccEnabled("feature mask: 0x0\n"));
+    try std.testing.expectEqual(@as(?u8, null), parseRasFeaturesEccEnabled("feature mask: n/a\n"));
+    try std.testing.expectEqual(@as(?u8, null), parseRasFeaturesEccEnabled("0x\n"));
+    try std.testing.expectEqual(@as(?u8, null), parseRasFeaturesEccEnabled(""));
+
+    try std.testing.expectEqual(@as(?u8, 1), parseVcnFwVersionEnabled("0x0412100e\n"));
+    try std.testing.expectEqual(@as(?u8, 0), parseVcnFwVersionEnabled("0x00000000\n"));
+    try std.testing.expectEqual(@as(?u8, 0), parseVcnFwVersionEnabled("0x0\n"));
+    try std.testing.expectEqual(@as(?u8, null), parseVcnFwVersionEnabled("n/a\n"));
+    try std.testing.expectEqual(@as(?u8, null), parseVcnFwVersionEnabled(""));
+
+    const umc_full = parseRasUmcErrCount("ue: 2\nce: 5\nde: 1\n");
+    try std.testing.expectEqual(@as(?u64, 2), umc_full.ue);
+    try std.testing.expectEqual(@as(?u64, 5), umc_full.ce);
+    try std.testing.expectEqual(@as(?u64, 1), umc_full.de);
+
+    const umc_partial = parseRasUmcErrCount("other: 9\nce: 7\n");
+    try std.testing.expectEqual(@as(?u64, null), umc_partial.ue);
+    try std.testing.expectEqual(@as(?u64, 7), umc_partial.ce);
+    try std.testing.expectEqual(@as(?u64, null), umc_partial.de);
+
+    try std.testing.expectEqual(@as(u64, 0), parseRasBadPagesCount(""));
+    try std.testing.expectEqual(@as(u64, 0), parseRasBadPagesCount("\n  \r\n"));
+    try std.testing.expectEqual(@as(u64, 2), parseRasBadPagesCount("0x1000 : 0x1000 : R\n0x2000 : 0x1000 : P\n"));
+    try std.testing.expectEqual(@as(u64, 2), parseRasBadPagesCount("line1\n\nline2"));
+}
+
 fn writeTestFile(allocator: std.mem.Allocator, path: []const u8, content: []const u8) !void {
     if (comptime builtin.os.tag != .linux) return;
     const pz = try allocator.allocSentinel(u8, path.len, 0);
@@ -681,6 +897,12 @@ test "GpuTelemetrySampler reads synthetic sysfs, falls back cleanly, and refresh
     const hw0 = try std.fmt.allocPrint(allocator, "{s}/hwmon/hwmon10", .{dev0});
     defer allocator.free(hw0);
     try std.Io.Dir.cwd().createDirPath(io, hw0);
+    const ras0 = try std.fmt.allocPrint(allocator, "{s}/ras", .{dev0});
+    defer allocator.free(ras0);
+    try std.Io.Dir.cwd().createDirPath(io, ras0);
+    const fw0 = try std.fmt.allocPrint(allocator, "{s}/fw_version", .{dev0});
+    defer allocator.free(fw0);
+    try std.Io.Dir.cwd().createDirPath(io, fw0);
 
     const files0 = [_]struct { dir: []const u8, name: []const u8, body: []const u8 }{
         .{ .dir = hw0, .name = "temp1_label", .body = "junction\n" },
@@ -706,6 +928,10 @@ test "GpuTelemetrySampler reads synthetic sysfs, falls back cleanly, and refresh
         .{ .dir = dev0, .name = "mem_busy_percent", .body = "41\n" },
         .{ .dir = dev0, .name = "current_link_speed", .body = "16.0 GT/s PCIe\n" },
         .{ .dir = dev0, .name = "current_link_width", .body = "16\n" },
+        .{ .dir = ras0, .name = "features", .body = "feature mask: 0x101\n" },
+        .{ .dir = ras0, .name = "umc_err_count", .body = "ue: 0\nce: 3\nde: 1\n" },
+        .{ .dir = ras0, .name = "gpu_vram_bad_pages", .body = "" },
+        .{ .dir = fw0, .name = "vcn_fw_version", .body = "0x0412100e\n" },
     };
     for (files0) |f| {
         const p = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ f.dir, f.name });
@@ -764,6 +990,12 @@ test "GpuTelemetrySampler reads synthetic sysfs, falls back cleanly, and refresh
     try std.testing.expectEqual(@as(?u64, 41), g0.mem_busy_percent);
     try std.testing.expectApproxEqAbs(@as(f64, 16.0), g0.pcie_link_speed_gts.?, 1e-6);
     try std.testing.expectEqual(@as(?u32, 16), g0.pcie_link_width);
+    try std.testing.expectEqual(@as(?u8, 1), g0.ecc_enabled);
+    try std.testing.expectEqual(@as(?u64, 0), g0.ecc_umc_ue);
+    try std.testing.expectEqual(@as(?u64, 3), g0.ecc_umc_ce);
+    try std.testing.expectEqual(@as(?u64, 1), g0.ecc_umc_de);
+    try std.testing.expectEqual(@as(?u64, 0), g0.ecc_bad_pages);
+    try std.testing.expectEqual(@as(?u8, 1), g0.vcn_enabled);
 
     const g1 = s0.gpus[1];
     try std.testing.expect(g1.valid);
@@ -773,14 +1005,23 @@ test "GpuTelemetrySampler reads synthetic sysfs, falls back cleanly, and refresh
     try std.testing.expectApproxEqAbs(@as(f64, 35.0), g1.power_watts.?, 1e-6);
     try std.testing.expectEqual(@as(?u64, 1234), g1.fan_rpm);
     try std.testing.expectEqual(@as(?f64, null), g1.clock_sclk_mhz);
+    try std.testing.expectEqual(@as(?u8, 0), g1.ecc_enabled);
+    try std.testing.expectEqual(@as(?u64, null), g1.ecc_umc_ce);
+    try std.testing.expectEqual(@as(?u64, null), g1.ecc_bad_pages);
+    try std.testing.expectEqual(@as(?u8, 0), g1.vcn_enabled);
 
     try std.testing.expect(!s0.gpus[2].valid);
 
-    // Update gpu_busy_percent and force sample rate window elapsed by advancing last_sample_ns
-    // via a short sleep > 500ms only if needed? Better: rewrite file and verify notifyScrape wakes worker!
+    // Update gpu_busy_percent, ras/umc_err_count, and ras/gpu_vram_bad_pages and verify notifyScrape wakes worker!
     const busy_path = try std.fmt.allocPrint(allocator, "{s}/gpu_busy_percent", .{dev0});
     defer allocator.free(busy_path);
     try writeTestFile(allocator, busy_path, "91\n");
+    const umc_path = try std.fmt.allocPrint(allocator, "{s}/umc_err_count", .{ras0});
+    defer allocator.free(umc_path);
+    try writeTestFile(allocator, umc_path, "ue: 0\nce: 4\nde: 1\n");
+    const bad_pages_path = try std.fmt.allocPrint(allocator, "{s}/gpu_vram_bad_pages", .{ras0});
+    defer allocator.free(bad_pages_path);
+    try writeTestFile(allocator, bad_pages_path, "0x1000 : 0x1000 : R\n");
 
     // Backdate last_sample_ns in test so notifyScrape triggers immediate resample without waiting 500ms
     sampler.state.last_sample_ns.store(monotonicNs() - SAMPLE_INTERVAL_NS - 1_000_000, .release);
@@ -789,7 +1030,7 @@ test "GpuTelemetrySampler reads synthetic sysfs, falls back cleanly, and refresh
     var observed_91 = false;
     for (0..100) |_| {
         const snap = sampler.snapshot();
-        if (snap.gpus[0].gpu_busy_percent == 91) {
+        if (snap.gpus[0].gpu_busy_percent == 91 and snap.gpus[0].ecc_umc_ce == 4 and snap.gpus[0].ecc_bad_pages == 1) {
             observed_91 = true;
             break;
         }

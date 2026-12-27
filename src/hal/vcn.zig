@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const util = @import("util");
 const hal = @import("hal.zig");
@@ -404,11 +405,16 @@ pub const VcnProbeInfo = struct {
     /// use `vcn_jpeg_rings` bitmask for submission ring selection.
     vcn_jpeg_ip_count: u32 = 0,
     ip_discovery_version: u32 = 0,
+    probe_ok: bool = false,
 
     /// VCN 4.0+ (RDNA 3) deprecates separate VCN_DEC rings and routes video decode
     /// through the unified VCN_ENC queue.
     pub fn isUnifiedQueue(self: *const VcnProbeInfo) bool {
         return self.vcn_dec_rings == 0 and self.vcn_enc_rings != 0;
+    }
+
+    pub fn hasAnyVcnRing(self: *const VcnProbeInfo) bool {
+        return self.vcn_dec_rings != 0 or self.vcn_enc_rings != 0 or self.vcn_jpeg_rings != 0;
     }
 
     /// Direct PACKETJ register offsets (0x4000..0x40e3) match across VCN 2.x (RDNA 1),
@@ -633,9 +639,19 @@ pub const VcnContext = struct {
     free_va_count: usize = 0,
 
     fn probeFd(fd: linux.fd_t, drm_render_minor: u32) struct { probe: VcnProbeInfo, jpeg_ib_align: u32 } {
-        const dec_ip = queryHwIp(fd, AMDGPU_HW_IP_VCN_DEC) catch std.mem.zeroes(DrmAmdgpuInfoHwIp);
-        const enc_ip = queryHwIp(fd, AMDGPU_HW_IP_VCN_ENC) catch std.mem.zeroes(DrmAmdgpuInfoHwIp);
-        const jpeg_ip = queryHwIp(fd, AMDGPU_HW_IP_VCN_JPEG) catch std.mem.zeroes(DrmAmdgpuInfoHwIp);
+        var probe_ok = false;
+        const dec_ip = if (queryHwIp(fd, AMDGPU_HW_IP_VCN_DEC)) |v| blk: {
+            probe_ok = true;
+            break :blk v;
+        } else |_| std.mem.zeroes(DrmAmdgpuInfoHwIp);
+        const enc_ip = if (queryHwIp(fd, AMDGPU_HW_IP_VCN_ENC)) |v| blk: {
+            probe_ok = true;
+            break :blk v;
+        } else |_| std.mem.zeroes(DrmAmdgpuInfoHwIp);
+        const jpeg_ip = if (queryHwIp(fd, AMDGPU_HW_IP_VCN_JPEG)) |v| blk: {
+            probe_ok = true;
+            break :blk v;
+        } else |_| std.mem.zeroes(DrmAmdgpuInfoHwIp);
         const dec_cnt = queryHwIpCount(fd, AMDGPU_HW_IP_VCN_DEC) catch 0;
         const enc_cnt = queryHwIpCount(fd, AMDGPU_HW_IP_VCN_ENC) catch 0;
         const jpeg_cnt = queryHwIpCount(fd, AMDGPU_HW_IP_VCN_JPEG) catch 0;
@@ -662,24 +678,49 @@ pub const VcnContext = struct {
                 .vcn_instances = @max(dec_cnt, enc_cnt),
                 .vcn_jpeg_ip_count = jpeg_cnt,
                 .ip_discovery_version = ip_disc,
+                .probe_ok = probe_ok,
             },
             .jpeg_ib_align = @max(jpeg_ip.ib_size_alignment, 16),
         };
     }
 
-    pub fn probeRenderMinor(allocator: std.mem.Allocator, drm_render_minor: u32) VcnProbeInfo {
-        if (drm_render_minor == 0) return .{};
-        const path = std.fmt.allocPrintSentinel(allocator, "/dev/dri/renderD{d}", .{drm_render_minor}, 0) catch
-            return .{ .drm_render_minor = drm_render_minor };
-        defer allocator.free(path);
+    /// Opens `/dev/dri/renderD<N>` read-write so capability gating matches `openForRenderMinor`.
+    pub fn probeRenderMinorNoAlloc(drm_render_minor: u32) VcnProbeInfo {
+        return probeRenderMinorWithMode(drm_render_minor, false);
+    }
 
-        const open_rc = linux.open(path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    /// Read-only probe for telemetry queries (falls back to `RDWR` if `RDONLY` fails).
+    pub fn probeRenderMinorReadOnlyNoAlloc(drm_render_minor: u32) VcnProbeInfo {
+        return probeRenderMinorWithMode(drm_render_minor, true);
+    }
+
+    fn probeRenderMinorWithMode(drm_render_minor: u32, read_only_first: bool) VcnProbeInfo {
+        if (comptime builtin.os.tag != .linux) return .{};
+        if (drm_render_minor == 0) return .{};
+        var path_buf: [64:0]u8 = undefined;
+        const path = std.fmt.bufPrint(path_buf[0..path_buf.len], "/dev/dri/renderD{d}", .{drm_render_minor}) catch
+            return .{ .drm_render_minor = drm_render_minor };
+        if (path.len >= path_buf.len) return .{ .drm_render_minor = drm_render_minor };
+        path_buf[path.len] = 0;
+        const path_z: [*:0]const u8 = @ptrCast(path_buf[0..path.len :0]);
+
+        var open_rc = if (read_only_first)
+            linux.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)
+        else
+            linux.open(path_z, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        if (read_only_first and linux.errno(open_rc) != .SUCCESS) {
+            open_rc = linux.open(path_z, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        }
         if (linux.errno(open_rc) != .SUCCESS) {
             return .{ .drm_render_minor = drm_render_minor };
         }
         const fd: linux.fd_t = @intCast(open_rc);
         defer _ = linux.close(fd);
         return probeFd(fd, drm_render_minor).probe;
+    }
+
+    pub fn probeRenderMinor(_: std.mem.Allocator, drm_render_minor: u32) VcnProbeInfo {
+        return probeRenderMinorNoAlloc(drm_render_minor);
     }
 
     pub fn openForRenderMinor(allocator: std.mem.Allocator, drm_render_minor: u32) !VcnContext {

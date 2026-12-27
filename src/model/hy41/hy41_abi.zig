@@ -587,6 +587,7 @@ pub const Hy41DenseBundle = BundleMeta{
     .module = "hy41_dense",
     .kernels = &.{
         .{ .field_name = "bf16_gemv", .symbol = "hix2_hy41_bf16_gemv", .required = true },
+        .{ .field_name = "bf16_gemm", .symbol = "hix2_hy41_bf16_gemm", .required = true },
         .{ .field_name = "embed_gather_bf16", .symbol = "hix2_hy41_embed_gather_bf16", .required = true },
         .{ .field_name = "swiglu_plain", .symbol = "hix2_hy41_swiglu_plain", .required = true },
         .{ .field_name = "add_f16", .symbol = "hix2_hy41_add_f16", .required = true },

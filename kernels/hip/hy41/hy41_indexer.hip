@@ -120,14 +120,14 @@ void hix2_hy41_indexer_score_16h(Hix2Hy41IndexerArgs a) {
 
 // Causal group top-k selection (prior groups < own_group) expanded to token indices,
 // unconditionally appending all causal tokens in own_group (-1 padded to group_topk * ratio).
+// Exact 4-pass 256-bin IEEE-754 order-preserving radix select: O(5 * n_groups) scans
+// instead of O(511 * n_groups) (~102x fewer global reads at 262K!), deterministic tie-breaks.
 // Grid: (m_tokens, 1, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256)
 void hix2_hy41_indexer_select_groups(Hix2Hy41IndexerArgs a) {
     const uint32_t m = static_cast<uint32_t>(blockIdx.x);
     if (m >= a.m_tokens) return;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
 
     const uint32_t q_pos = a.query_pos_base + m;
     const uint32_t own_grp = q_pos / a.compress_ratio;
@@ -135,47 +135,136 @@ void hix2_hy41_indexer_select_groups(Hix2Hy41IndexerArgs a) {
     const uint32_t budget = a.group_topk * a.compress_ratio;
     const uint32_t valid_prior = (own_grp < a.n_groups) ? own_grp : a.n_groups;
 
-    __shared__ float s_max_v[8];
-    __shared__ uint32_t s_max_i[8];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_sel_key[512];
+    __shared__ uint32_t s_sel_grp[512];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    __shared__ uint32_t s_emit;
 
-    G_PTR(float) scores = reinterpret_cast<G_PTR(float)>(a.scores_f32_va) + static_cast<uint64_t>(m) * a.n_groups;
+    G_CPTR(float) scores = reinterpret_cast<G_CPTR(float)>(a.scores_f32_va) + static_cast<uint64_t>(m) * a.n_groups;
     G_PTR(int32_t) out = reinterpret_cast<G_PTR(int32_t)>(a.out_idx_i32_va) + static_cast<uint64_t>(m) * budget;
 
-    const uint32_t picks = (prior_k < valid_prior) ? prior_k : valid_prior;
-    for (uint32_t k = 0u; k < picks; ++k) {
-        float best_v = -3.402823466e+38f;
-        uint32_t best_i = 0u;
+    const uint32_t cap_picks = (prior_k < 512u) ? prior_k : 512u;
+    const uint32_t picks = (cap_picks < valid_prior) ? cap_picks : valid_prior;
+    if (picks > 0u && valid_prior <= cap_picks) {
+        // Fast path: every prior group fits in budget — deterministic ascending group order.
         for (uint32_t g = tid; g < valid_prior; g += 256u) {
-            const float sv = scores[g];
-            if (sv > best_v) { best_v = sv; best_i = g; }
+            const uint32_t base_tok = g * a.compress_ratio;
+            for (uint32_t r = 0u; r < a.compress_ratio; ++r) {
+                out[g * a.compress_ratio + r] = static_cast<int32_t>(base_tok + r);
+            }
         }
-        float ov16 = hix2_shfl_xor_f32<16>(best_v); uint32_t oi16 = hix2_shfl_xor_u32<16>(best_i);
-        if (ov16 > best_v || (ov16 == best_v && oi16 < best_i)) { best_v = ov16; best_i = oi16; }
-        float ov8 = hix2_shfl_xor_f32<8>(best_v); uint32_t oi8 = hix2_shfl_xor_u32<8>(best_i);
-        if (ov8 > best_v || (ov8 == best_v && oi8 < best_i)) { best_v = ov8; best_i = oi8; }
-        float ov4 = hix2_shfl_xor_f32<4>(best_v); uint32_t oi4 = hix2_shfl_xor_u32<4>(best_i);
-        if (ov4 > best_v || (ov4 == best_v && oi4 < best_i)) { best_v = ov4; best_i = oi4; }
-        float ov2 = hix2_shfl_xor_f32<2>(best_v); uint32_t oi2 = hix2_shfl_xor_u32<2>(best_i);
-        if (ov2 > best_v || (ov2 == best_v && oi2 < best_i)) { best_v = ov2; best_i = oi2; }
-        float ov1 = hix2_shfl_xor_f32<1>(best_v); uint32_t oi1 = hix2_shfl_xor_u32<1>(best_i);
-        if (ov1 > best_v || (ov1 == best_v && oi1 < best_i)) { best_v = ov1; best_i = oi1; }
-        if (lane == 0u) { s_max_v[wave] = best_v; s_max_i[wave] = best_i; }
-        __syncthreads();
+    } else if (picks > 0u) {
+        auto score_to_key = [](float s) -> uint32_t {
+            uint32_t bits = __float_as_uint(s);
+            // Integer NaN guard (immune to -ffast-math / -Wnan-infinity-disabled).
+            if (((bits & 0x7F800000u) == 0x7F800000u) && ((bits & 0x007FFFFFu) != 0u)) {
+                bits = 0xFF7FFFFFu;  // -FLT_MAX
+            }
+            return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+        };
+
         if (tid == 0u) {
-            float gv = s_max_v[0];
-            uint32_t gi = s_max_i[0];
-            #pragma unroll
-            for (uint32_t w = 1u; w < 8u; ++w) {
-                if (s_max_v[w] > gv || (s_max_v[w] == gv && s_max_i[w] < gi)) {
-                    gv = s_max_v[w];
-                    gi = s_max_i[w];
+            s_prefix = 0u;
+            s_rem = picks;
+            s_emit = 0u;
+        }
+        __syncthreads();
+
+        uint32_t mask = 0u;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            s_hist[tid] = 0u;
+            __syncthreads();
+            const uint32_t pref = s_prefix;
+            for (uint32_t g = tid; g < valid_prior; g += 256u) {
+                const uint32_t key = score_to_key(scores[g]);
+                if ((key & mask) == pref) {
+                    const uint32_t bin = (key >> shift) & 0xFFu;
+                    atomicAdd(&s_hist[bin], 1u);
                 }
             }
-            const uint32_t base_tok = gi * a.compress_ratio;
-            for (uint32_t r = 0u; r < a.compress_ratio; ++r) {
-                out[k * a.compress_ratio + r] = static_cast<int32_t>(base_tok + r);
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t acc = 0u;
+                uint32_t chosen = 0u;
+                const uint32_t rem = s_rem;
+                for (int b = 255; b >= 0; --b) {
+                    const uint32_t c = s_hist[b];
+                    if (acc + c >= rem) {
+                        chosen = static_cast<uint32_t>(b);
+                        s_rem = rem - acc;
+                        break;
+                    }
+                    acc += c;
+                }
+                s_prefix = pref | (chosen << shift);
             }
-            scores[gi] = -3.402823466e+38f;
+            mask |= (0xFFu << shift);
+            __syncthreads();
+        }
+
+        const uint32_t thresh_key = s_prefix;
+        // Pass 1: gather ALL strictly greater groups (guaranteed <= picks - 1) into LDS.
+        for (uint32_t g = tid; g < valid_prior; g += 256u) {
+            const uint32_t k = score_to_key(scores[g]);
+            if (k > thresh_key) {
+                const uint32_t slot = atomicAdd(&s_emit, 1u);
+                if (slot < picks) {
+                    s_sel_key[slot] = k;
+                    s_sel_grp[slot] = g;
+                }
+            }
+        }
+        __syncthreads();
+        // Pass 2: deterministic ascending-index fill for ties == thresh_key (single thread, exact).
+        if (tid == 0u) {
+            uint32_t emit = s_emit;
+            for (uint32_t g = 0u; g < valid_prior && emit < picks; ++g) {
+                if (score_to_key(scores[g]) == thresh_key) {
+                    s_sel_key[emit] = thresh_key;
+                    s_sel_grp[emit] = g;
+                    ++emit;
+                }
+            }
+            s_emit = emit;
+        }
+        __syncthreads();
+
+        // Pad LDS tail to 512 with sentinel (key=0, grp=0xFFFFFFFF) for bitonic sort.
+        for (uint32_t i = tid; i < 512u; i += 256u) {
+            if (i >= picks) {
+                s_sel_key[i] = 0u;
+                s_sel_grp[i] = 0xFFFFFFFFu;
+            }
+        }
+        __syncthreads();
+
+        // Deterministic bitonic sort in LDS: descending score key, ascending group index.
+        for (uint32_t size = 2u; size <= 512u; size <<= 1) {
+            for (uint32_t stride = size >> 1; stride > 0u; stride >>= 1) {
+                const uint32_t i = tid;
+                const uint32_t pos = 2u * stride * (i / stride) + (i % stride);
+                const uint32_t ixj = pos + stride;
+                const bool desc = ((pos & size) == 0u);
+                const uint32_t ka = s_sel_key[pos], ga = s_sel_grp[pos];
+                const uint32_t kb = s_sel_key[ixj], gb = s_sel_grp[ixj];
+                const bool a_before_b = (ka > kb) || (ka == kb && ga < gb);
+                const bool do_swap = desc ? !a_before_b : a_before_b;
+                if (do_swap) {
+                    s_sel_key[pos] = kb; s_sel_grp[pos] = gb;
+                    s_sel_key[ixj] = ka; s_sel_grp[ixj] = ga;
+                }
+                __syncthreads();
+            }
+        }
+
+        // Emit sorted groups deterministically into out[].
+        for (uint32_t i = tid; i < picks; i += 256u) {
+            const uint32_t base_tok = s_sel_grp[i] * a.compress_ratio;
+            for (uint32_t r = 0u; r < a.compress_ratio; ++r) {
+                out[i * a.compress_ratio + r] = static_cast<int32_t>(base_tok + r);
+            }
         }
         __syncthreads();
     }

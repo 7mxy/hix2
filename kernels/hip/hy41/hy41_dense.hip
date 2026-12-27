@@ -9,8 +9,9 @@
 #include "hix2_kir_reduce.h"
 #include "hix2_kir_tiles.h"
 
-// Unquantized BF16 GEMV with optional BF16 bias and FP16/BF16 input, FP16/F32 output.
-// flags: bit0 = out_is_f32, bit1 = x_is_bf16, bit2 = has_bias.
+// Unquantized BF16 GEMV with optional BF16 bias and FP16/BF16/F32 input, FP16/F32 output.
+// flags: bit0 = out_is_f32, bit1 = x_is_bf16, bit2 = has_bias, bit3 = x_is_f32.
+// Vectorized 8-elem (16B) loads along K when aligned; scalar fallback for tails.
 // Grid: ((n_out + 3) / 4, m_tokens, 1), Block: (128, 1, 1)
 extern "C" __global__ __launch_bounds__(128)
 void hix2_hy41_bf16_gemv(Hix2Hy41DenseArgs a) {
@@ -31,10 +32,31 @@ void hix2_hy41_bf16_gemv(Hix2Hy41DenseArgs a) {
     G_CPTR(float) x_row_f32 = reinterpret_cast<G_CPTR(float)>(a.x_va) + static_cast<uint64_t>(m) * a.k_in;
 
     float acc = 0.0f;
-    for (uint32_t k = lane; k < a.k_in; k += 32u) {
-        const float xv = x_f32 ? x_row_f32[k] : (x_bf16 ? hix2_bf16_bits2f(x_row[k]) : hix2_kir::f16_bits_to_f32(x_row[k]));
-        const float wv = hix2_bf16_bits2f(w_row[k]);
-        acc = fmaf(xv, wv, acc);
+    if (!x_f32 && ((a.k_in & 7u) == 0u) && (((reinterpret_cast<uint64_t>(w_row) | reinterpret_cast<uint64_t>(x_row)) & 15ull) == 0ull)) {
+        const uint32_t k_vec = a.k_in >> 3;
+        G_CPTR(hix2_kir::kir_u32x4) w_v = reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(w_row);
+        G_CPTR(uint4) x_v = reinterpret_cast<G_CPTR(uint4)>(x_row);
+        for (uint32_t kv = lane; kv < k_vec; kv += 32u) {
+            const hix2_kir::kir_u32x4 wq = hix2_kir::kir_load_u32x4_slc(w_v + kv);
+            const uint4 xq = x_v[kv];
+            const uint32_t ws[4] = { wq[0], wq[1], wq[2], wq[3] };
+            const uint32_t xs[4] = { xq.x, xq.y, xq.z, xq.w };
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint16_t x0 = static_cast<uint16_t>(xs[j] & 0xFFFFu);
+                const uint16_t x1 = static_cast<uint16_t>(xs[j] >> 16);
+                const float fx0 = x_bf16 ? hix2_bf16_bits2f(x0) : hix2_kir::f16_bits_to_f32(x0);
+                const float fx1 = x_bf16 ? hix2_bf16_bits2f(x1) : hix2_kir::f16_bits_to_f32(x1);
+                acc = fmaf(fx0, hix2_bf16_bits2f(static_cast<uint16_t>(ws[j] & 0xFFFFu)), acc);
+                acc = fmaf(fx1, hix2_bf16_bits2f(static_cast<uint16_t>(ws[j] >> 16)), acc);
+            }
+        }
+    } else {
+        for (uint32_t k = lane; k < a.k_in; k += 32u) {
+            const float xv = x_f32 ? x_row_f32[k] : (x_bf16 ? hix2_bf16_bits2f(x_row[k]) : hix2_kir::f16_bits_to_f32(x_row[k]));
+            const float wv = hix2_bf16_bits2f(w_row[k]);
+            acc = fmaf(xv, wv, acc);
+        }
     }
     acc = hix2_kir::wave_sum_f32(acc);
     if (lane == 0u) {
@@ -47,6 +69,115 @@ void hix2_hy41_bf16_gemv(Hix2Hy41DenseArgs a) {
             reinterpret_cast<G_PTR(float)>(a.out_va)[idx] = acc;
         } else {
             reinterpret_cast<G_PTR(uint16_t)>(a.out_va)[idx] = hix2_kir::f32_to_f16_bits_rn(acc);
+        }
+    }
+}
+
+// Multi-token tiled BF16 GEMM: 8 tokens x 4 output rows per CTA, LDS-caching X per 64-K tile.
+// Reuses each BF16 weight load across 8 tokens (8x less HBM traffic vs GEMV on prefill/verify).
+// Grid: ((n_out + 3) / 4, (m_tokens + 7) / 8, 1), Block: (128, 1, 1)
+extern "C" __global__ __launch_bounds__(128)
+void hix2_hy41_bf16_gemm(Hix2Hy41DenseArgs a) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.y) * 8u;
+
+    const bool out_f32 = (a.flags & 1u) != 0u;
+    const bool x_bf16 = (a.flags & 2u) != 0u;
+    const bool has_bias = (a.flags & 4u) != 0u && a.bias_va != 0ull;
+    const bool x_f32 = (a.flags & 8u) != 0u;
+
+    // 8 tokens x 64 K elements (padded stride 65 to avoid LDS bank conflicts).
+    __shared__ float s_x[8][65];
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+
+    G_CPTR(uint16_t) w_row = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va) + static_cast<uint64_t>(n) * a.k_in;
+    G_CPTR(uint16_t) x_base16 = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va);
+    G_CPTR(float) x_base32 = reinterpret_cast<G_CPTR(float)>(a.x_va);
+    const uint32_t k_tiles = (a.k_in + 63u) >> 6;
+
+    for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
+        const uint32_t k_base = kt << 6;
+        // Cooperative load: 8 * 64 = 512 elements across 128 threads (4 elems/thread).
+        #pragma unroll
+        for (uint32_t idx = tid; idx < 512u; idx += 128u) {
+            const uint32_t rm = idx >> 6;
+            const uint32_t rk = idx & 63u;
+            const uint32_t m = m0 + rm;
+            const uint32_t k = k_base + rk;
+            float xv = 0.0f;
+            if (m < a.m_tokens && k < a.k_in) {
+                const uint64_t off = static_cast<uint64_t>(m) * a.k_in + k;
+                xv = x_f32 ? x_base32[off] : (x_bf16 ? hix2_bf16_bits2f(x_base16[off]) : hix2_kir::f16_bits_to_f32(x_base16[off]));
+            }
+            s_x[rm][rk] = xv;
+        }
+        __syncthreads();
+
+        if (n < a.n_out) {
+            const uint32_t k0 = k_base + (lane << 1);
+            if (k0 + 1u < a.k_in) {
+                const uint32_t wp = hix2_kir::kir_load_u32_slc(reinterpret_cast<G_CPTR(uint32_t)>(w_row + k0));
+                const float w0 = hix2_bf16_bits2f(static_cast<uint16_t>(wp & 0xFFFFu));
+                const float w1 = hix2_bf16_bits2f(static_cast<uint16_t>(wp >> 16));
+                const uint32_t rk0 = lane << 1;
+                const uint32_t rk1 = rk0 + 1u;
+                acc0 = fmaf(w1, s_x[0][rk1], fmaf(w0, s_x[0][rk0], acc0));
+                acc1 = fmaf(w1, s_x[1][rk1], fmaf(w0, s_x[1][rk0], acc1));
+                acc2 = fmaf(w1, s_x[2][rk1], fmaf(w0, s_x[2][rk0], acc2));
+                acc3 = fmaf(w1, s_x[3][rk1], fmaf(w0, s_x[3][rk0], acc3));
+                acc4 = fmaf(w1, s_x[4][rk1], fmaf(w0, s_x[4][rk0], acc4));
+                acc5 = fmaf(w1, s_x[5][rk1], fmaf(w0, s_x[5][rk0], acc5));
+                acc6 = fmaf(w1, s_x[6][rk1], fmaf(w0, s_x[6][rk0], acc6));
+                acc7 = fmaf(w1, s_x[7][rk1], fmaf(w0, s_x[7][rk0], acc7));
+            } else if (k0 < a.k_in) {
+                const float w0 = hix2_bf16_bits2f(w_row[k0]);
+                const uint32_t rk0 = lane << 1;
+                acc0 = fmaf(w0, s_x[0][rk0], acc0);
+                acc1 = fmaf(w0, s_x[1][rk0], acc1);
+                acc2 = fmaf(w0, s_x[2][rk0], acc2);
+                acc3 = fmaf(w0, s_x[3][rk0], acc3);
+                acc4 = fmaf(w0, s_x[4][rk0], acc4);
+                acc5 = fmaf(w0, s_x[5][rk0], acc5);
+                acc6 = fmaf(w0, s_x[6][rk0], acc6);
+                acc7 = fmaf(w0, s_x[7][rk0], acc7);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (n < a.n_out) {
+        acc0 = hix2_kir::wave_sum_f32(acc0);
+        acc1 = hix2_kir::wave_sum_f32(acc1);
+        acc2 = hix2_kir::wave_sum_f32(acc2);
+        acc3 = hix2_kir::wave_sum_f32(acc3);
+        acc4 = hix2_kir::wave_sum_f32(acc4);
+        acc5 = hix2_kir::wave_sum_f32(acc5);
+        acc6 = hix2_kir::wave_sum_f32(acc6);
+        acc7 = hix2_kir::wave_sum_f32(acc7);
+        if (lane == 0u) {
+            const float bv = has_bias ? hix2_bf16_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(a.bias_va)[n]) : 0.0f;
+            const uint32_t out_stride = (a.out_stride != 0u) ? a.out_stride : a.n_out;
+            const float vals[8] = { acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7 };
+            G_PTR(float) o32 = reinterpret_cast<G_PTR(float)>(a.out_va);
+            G_PTR(uint16_t) o16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+            #pragma unroll
+            for (uint32_t rm = 0u; rm < 8u; ++rm) {
+                const uint32_t m = m0 + rm;
+                if (m < a.m_tokens) {
+                    const float v = vals[rm] + bv;
+                    const uint64_t idx = static_cast<uint64_t>(m) * out_stride + (a.out_row_offset + n);
+                    if (out_f32) {
+                        o32[idx] = v;
+                    } else {
+                        o16[idx] = hix2_kir::f32_to_f16_bits_rn(v);
+                    }
+                }
+            }
         }
     }
 }
@@ -89,6 +220,7 @@ void hix2_hy41_swiglu_plain(Hix2Hy41DenseArgs a) {
 }
 
 // Elementwise FP32-accumulated add: out[i] = x[i] + w[i] (FP16/F32 selected by flags & 1).
+// When flags & 2 is set, copies FP16 x[i] -> out[i] (used for GPU-only indexer tail copy).
 // Grid: ((n_out + 255) / 256, m_tokens, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256)
 void hix2_hy41_add_f16(Hix2Hy41DenseArgs a) {
@@ -96,6 +228,10 @@ void hix2_hy41_add_f16(Hix2Hy41DenseArgs a) {
     const uint32_t m = static_cast<uint32_t>(blockIdx.y);
     if (n >= a.n_out || m >= a.m_tokens) return;
     const uint64_t idx = static_cast<uint64_t>(m) * a.n_out + n;
+    if ((a.flags & 2u) != 0u) {
+        reinterpret_cast<G_PTR(uint16_t)>(a.out_va)[idx] = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va)[idx];
+        return;
+    }
     const float xv = hix2_kir::f16_bits_to_f32(reinterpret_cast<G_CPTR(uint16_t)>(a.x_va)[idx]);
     const float wv = ((a.flags & 1u) != 0u)
         ? reinterpret_cast<G_CPTR(float)>(a.w_va)[idx]

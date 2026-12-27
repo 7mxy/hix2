@@ -67,6 +67,7 @@ pub const Dfly21Kernels = struct {
 
 pub const DenseKernels = struct {
     bf16_gemv: hal.KernelDesc,
+    bf16_gemm: hal.KernelDesc,
     embed_gather_bf16: hal.KernelDesc,
     swiglu_plain: hal.KernelDesc,
     add_f16: hal.KernelDesc,
@@ -142,6 +143,7 @@ pub const Hy41KernelSet = struct {
             }),
             .dense = try kb.loadRequired(DenseKernels, device, m_dn, .{
                 .bf16_gemv = "hix2_hy41_bf16_gemv",
+                .bf16_gemm = "hix2_hy41_bf16_gemm",
                 .embed_gather_bf16 = "hix2_hy41_embed_gather_bf16",
                 .swiglu_plain = "hix2_hy41_swiglu_plain",
                 .add_f16 = "hix2_hy41_add_f16",
@@ -247,6 +249,7 @@ pub const RankCtx = struct {
     kv_ring_cap: [hy_cfg.MAX_LAYERS]u32 = @splat(0),
     idx_k: [hy_cfg.MAX_LAYERS]arena_mod.VramSlice = undefined,
     idx_recent: [hy_cfg.MAX_LAYERS]arena_mod.VramSlice = undefined,
+    idx_tail: [hy_cfg.MAX_LAYERS]arena_mod.VramSlice = undefined,
 
     // Shared scratch buffers sized for `max_batch`.
     tok_ids: arena_mod.VramSlice = undefined,
@@ -341,12 +344,25 @@ pub const Hy41Runtime = struct {
     ranks: []RankCtx,
     stats: RuntimeStats = .{},
     kfd_evicted_start_ms: u64 = 0,
-    // Host staging buffers for disk-Engram gather, index list, indexer tails, and DFly2.1.
-    eng_buckets_host: []i32,
-    eng_rows_host: []u8,
+    // Host staging buffers for disk-Engram pipelined gather, index list, and DFly2.1.
+    eng_buckets_slots: [hy_cfg.MAX_ENGRAM_LAYERS][]i32,
+    eng_rows_slots: [hy_cfg.MAX_ENGRAM_LAYERS][]u8,
+    eng_mu: std.Io.Mutex = .init,
+    eng_cv: std.Io.Condition = .init,
+    eng_thread: ?std.Thread = null,
+    eng_stop: bool = false,
+    eng_job_gen: u64 = 0,
+    eng_job_started_gen: u64 = 0,
+    eng_slot_done: [hy_cfg.MAX_ENGRAM_LAYERS]u64 = @splat(0),
+    eng_slot_err: [hy_cfg.MAX_ENGRAM_LAYERS]?anyerror = @splat(null),
+    eng_slot_hits: [hy_cfg.MAX_ENGRAM_LAYERS]u64 = @splat(0),
+    eng_slot_misses: [hy_cfg.MAX_ENGRAM_LAYERS]u64 = @splat(0),
+    eng_job_tokens: []const u32 = &.{},
+    eng_job_history: []const u32 = &.{},
+    eng_job_pos_base: u32 = 0,
+    eng_job_active: bool = false,
     idx_host: []i32,
     pos3d_host: []i32,
-    idx_tail_host: [hy_cfg.MAX_LAYERS][]u8,
     idx_grp_pos3d_host: []i32,
     dfly_idx_host: []i32,
     dfly_topk_row_host: []i32,
@@ -583,6 +599,7 @@ pub const Hy41Runtime = struct {
             for (0..cfg.num_hidden_layers) |li| {
                 if (cfg.isSparseLayer(li)) {
                     rc.idx_recent[li] = try rc.scratch_arena.alloc((mb + cfg.compress_ratio) * cfg.index_head_dim * 2, 256);
+                    rc.idx_tail[li] = try rc.scratch_arena.alloc(cfg.compress_ratio * cfg.index_head_dim * 2, 256);
                 }
             }
             rc.last_prenorm_h = try rc.scratch_arena.alloc(mb * H * 2, 256);
@@ -611,14 +628,11 @@ pub const Hy41Runtime = struct {
         }
 
         const rt = try allocator.create(Hy41Runtime);
-        var idx_tail_host: [hy_cfg.MAX_LAYERS][]u8 = undefined;
-        for (0..hy_cfg.MAX_LAYERS) |li| {
-            if (li < cfg.num_hidden_layers and cfg.isSparseLayer(li)) {
-                idx_tail_host[li] = try allocator.alloc(u8, cfg.compress_ratio * cfg.index_head_dim * 2);
-                @memset(idx_tail_host[li], 0);
-            } else {
-                idx_tail_host[li] = &.{};
-            }
+        var eng_buckets_slots: [hy_cfg.MAX_ENGRAM_LAYERS][]i32 = @splat(&.{});
+        var eng_rows_slots: [hy_cfg.MAX_ENGRAM_LAYERS][]u8 = @splat(&.{});
+        for (0..cfg.num_engram_layers) |es| {
+            eng_buckets_slots[es] = try allocator.alloc(i32, mb * eng_cols);
+            eng_rows_slots[es] = try allocator.alloc(u8, mb * eng_cols * eng_row_b);
         }
         const max_new_grps = (mb + cfg.compress_ratio - 1) / cfg.compress_ratio + 1;
         rt.* = .{
@@ -632,15 +646,17 @@ pub const Hy41Runtime = struct {
             .kv_i8 = kv_i8,
             .ranks = ranks,
             .kfd_evicted_start_ms = ebpf_monitor.readEvictedMsSelf(io, allocator),
-            .eng_buckets_host = try allocator.alloc(i32, mb * eng_cols),
-            .eng_rows_host = try allocator.alloc(u8, mb * eng_cols * eng_row_b),
+            .eng_buckets_slots = eng_buckets_slots,
+            .eng_rows_slots = eng_rows_slots,
             .idx_host = try allocator.alloc(i32, mb * cfg.candidate_topk),
             .pos3d_host = try allocator.alloc(i32, 3 * mb),
-            .idx_tail_host = idx_tail_host,
             .idx_grp_pos3d_host = try allocator.alloc(i32, 3 * max_new_grps),
             .dfly_idx_host = try allocator.alloc(i32, hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap),
             .dfly_topk_row_host = try allocator.alloc(i32, cfg.candidate_topk),
         };
+        if (cfg.num_engram_layers > 0) {
+            rt.eng_thread = std.Thread.spawn(.{}, engramWorkerMain, .{rt}) catch null;
+        }
         for (ranks, 0..) |*rc, ri| {
             rt.ar_queues[ri] = rc.q;
             rt.ar_sigs[ri] = rc.sig;
@@ -649,16 +665,25 @@ pub const Hy41Runtime = struct {
     }
 
     pub fn deinit(self: *Hy41Runtime) void {
+        if (self.eng_thread) |th| {
+            self.eng_mu.lockUncancelable(self.io);
+            self.eng_stop = true;
+            self.eng_cv.broadcast(self.io);
+            self.eng_mu.unlock(self.io);
+            th.join();
+            self.eng_thread = null;
+        }
         self.allocator.free(self.dfly_topk_row_host);
         self.allocator.free(self.dfly_idx_host);
         self.allocator.free(self.idx_grp_pos3d_host);
-        for (&self.idx_tail_host) |sl| {
-            if (sl.len > 0) self.allocator.free(sl);
-        }
         self.allocator.free(self.pos3d_host);
         self.allocator.free(self.idx_host);
-        self.allocator.free(self.eng_rows_host);
-        self.allocator.free(self.eng_buckets_host);
+        for (&self.eng_rows_slots) |sl| {
+            if (sl.len > 0) self.allocator.free(sl);
+        }
+        for (&self.eng_buckets_slots) |sl| {
+            if (sl.len > 0) self.allocator.free(sl);
+        }
         for (self.ranks) |*rc| {
             rc.scratch_arena.deinit(self.device);
             rc.kv_arena.deinit(self.device);
@@ -771,7 +796,11 @@ pub const Hy41Runtime = struct {
             .flags = flags,
             .out_stride = out_stride,
         };
-        try self.device.submitKernel(rc.q, rc.kernels.dense.bf16_gemv, .{ (n_out + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
+        if (m >= 2) {
+            try self.device.submitKernel(rc.q, rc.kernels.dense.bf16_gemm, .{ (n_out + 3) / 4, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
+        } else {
+            try self.device.submitKernel(rc.q, rc.kernels.dense.bf16_gemv, .{ (n_out + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
+        }
     }
 
     fn launchFp8Gemv(
@@ -794,7 +823,11 @@ pub const Hy41Runtime = struct {
             .n_out = n_out,
             .k_in = k_in,
         };
-        try self.device.submitKernel(rc.q, rc.kernels.fp8.gemv, .{ (n_out + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
+        if (m >= 2) {
+            try self.device.submitKernel(rc.q, rc.kernels.fp8.gemm, .{ (n_out + 3) / 4, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
+        } else {
+            try self.device.submitKernel(rc.q, rc.kernels.fp8.gemv, .{ (n_out + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
+        }
     }
 
     fn launchRmsNorm(self: *Hy41Runtime, rc: *RankCtx, x_va: u64, w_va: u64, out_va: u64, n_rows: u32, dim: u32, eps: f32) !void {
@@ -811,47 +844,131 @@ pub const Hy41Runtime = struct {
         try self.device.submitKernel(rc.q, rc.kernels.mla.rmsnorm, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
     }
 
-    fn gatherAndBroadcastEngram(self: *Hy41Runtime, tokens: []const u32, history: []const u32, pos_base: u32) !void {
+    fn gatherEngramSlot(self: *Hy41Runtime, slot: usize, tokens: []const u32, history: []const u32, pos_base: u32) void {
         const r0 = &self.ranks[0];
         const hasher = &(r0.weights.engram_hasher orelse return);
+        var tbl = &(r0.weights.engram_tables[slot] orelse return);
         const m: usize = tokens.len;
         const eng_cols: usize = hasher.num_hash_cols;
         const row_bytes: usize = @intCast(self.cfg.engramRowBytes());
-
-        const t0 = util.common.nowNs();
-        for (0..self.cfg.num_engram_layers) |slot| {
-            var tbl = &(r0.weights.engram_tables[slot] orelse continue);
-            const h_before = tbl.cache.hits;
-            const m_before = tbl.cache.misses;
-            for (0..m) |mi| {
-                const pos: usize = pos_base + mi;
-                // Collect [t_pos, t_{pos-1}, t_{pos-2}] (pad missing history with engram_pad_id).
-                var ngram_toks: [hy_cfg.MAX_ENGRAM_ORDERS]u32 = @splat(hy_engram.DOC_START_SENTINEL);
-                for (0..self.cfg.engram_max_ngram_size) |k| {
-                    if (k <= pos) {
-                        const hp = pos - k;
-                        ngram_toks[k] = if (hp >= pos_base) tokens[hp - pos_base] else if (hp < history.len) history[hp] else hy_engram.DOC_START_SENTINEL;
-                    }
+        const h_before = tbl.cache.hits;
+        const m_before = tbl.cache.misses;
+        for (0..m) |mi| {
+            const pos: usize = pos_base + mi;
+            var ngram_toks: [hy_cfg.MAX_ENGRAM_ORDERS]u32 = @splat(hy_engram.DOC_START_SENTINEL);
+            for (0..self.cfg.engram_max_ngram_size) |k| {
+                if (k <= pos) {
+                    const hp = pos - k;
+                    ngram_toks[k] = if (hp >= pos_base) tokens[hp - pos_base] else if (hp < history.len) history[hp] else hy_engram.DOC_START_SENTINEL;
                 }
-                const b_dst = self.eng_buckets_host[mi * eng_cols .. (mi + 1) * eng_cols];
-                hasher.hashToken(slot, ngram_toks[0..self.cfg.engram_max_ngram_size], b_dst);
             }
-            const used_buckets = self.eng_buckets_host[0 .. m * eng_cols];
-            const used_rows = self.eng_rows_host[0 .. m * eng_cols * row_bytes];
-            try tbl.gatherRows(used_buckets, used_rows);
-            self.stats.engram_hits += tbl.cache.hits - h_before;
-            self.stats.engram_misses += tbl.cache.misses - m_before;
-            self.stats.engram_bytes_read += (tbl.cache.misses - m_before) * row_bytes;
-
-            // Broadcast gathered BF16 rows + bucket ids to all 4 ranks.
-            for (self.ranks) |*rc| {
-                try self.device.copyH2D(rc.scratch_arena.buf, rc.eng_hashes[slot].offset, std.mem.sliceAsBytes(used_buckets));
-                try self.device.copyH2D(rc.scratch_arena.buf, rc.eng_rows[slot].offset, used_rows);
-            }
-            self.stats.engram_bcast_bytes += used_rows.len * (self.ranks.len -| 1);
+            const b_dst = self.eng_buckets_slots[slot][mi * eng_cols .. (mi + 1) * eng_cols];
+            hasher.hashToken(slot, ngram_toks[0..self.cfg.engram_max_ngram_size], b_dst);
         }
+        const used_buckets = self.eng_buckets_slots[slot][0 .. m * eng_cols];
+        const used_rows = self.eng_rows_slots[slot][0 .. m * eng_cols * row_bytes];
+        tbl.gatherRows(used_buckets, used_rows) catch |err| {
+            self.eng_slot_err[slot] = err;
+            return;
+        };
+        self.eng_slot_err[slot] = null;
+        self.eng_slot_hits[slot] = tbl.cache.hits - h_before;
+        self.eng_slot_misses[slot] = tbl.cache.misses - m_before;
+    }
+
+    fn engramWorkerMain(self: *Hy41Runtime) void {
+        while (true) {
+            self.eng_mu.lockUncancelable(self.io);
+            while (!self.eng_stop and self.eng_job_started_gen == self.eng_job_gen) {
+                self.eng_cv.waitUncancelable(self.io, &self.eng_mu);
+            }
+            if (self.eng_stop) {
+                self.eng_mu.unlock(self.io);
+                return;
+            }
+            const gen = self.eng_job_gen;
+            self.eng_job_started_gen = gen;
+            const toks = self.eng_job_tokens;
+            const hist = self.eng_job_history;
+            const pb = self.eng_job_pos_base;
+            self.eng_mu.unlock(self.io);
+
+            for (0..self.cfg.num_engram_layers) |slot| {
+                self.gatherEngramSlot(slot, toks, hist, pb);
+                self.eng_mu.lockUncancelable(self.io);
+                self.eng_slot_done[slot] = gen;
+                self.eng_cv.broadcast(self.io);
+                self.eng_mu.unlock(self.io);
+            }
+        }
+    }
+
+    fn submitEngramJob(self: *Hy41Runtime, tokens: []const u32, history: []const u32, pos_base: u32) void {
+        if (self.cfg.num_engram_layers == 0) return;
+        if (self.eng_thread == null) {
+            const t0 = util.common.nowNs();
+            for (0..self.cfg.num_engram_layers) |slot| {
+                self.gatherEngramSlot(slot, tokens, history, pos_base);
+                self.eng_slot_done[slot] = self.eng_job_gen + 1;
+            }
+            self.eng_job_gen += 1;
+            self.eng_job_active = true;
+            const dt_ns = util.common.nowNs() - t0;
+            if (dt_ns > 0) self.stats.engram_stall_ns += @intCast(dt_ns);
+            return;
+        }
+        self.eng_mu.lockUncancelable(self.io);
+        self.eng_job_tokens = tokens;
+        self.eng_job_history = history;
+        self.eng_job_pos_base = pos_base;
+        self.eng_job_gen += 1;
+        self.eng_job_active = true;
+        self.eng_cv.broadcast(self.io);
+        self.eng_mu.unlock(self.io);
+    }
+
+    fn waitAndBroadcastEngramSlot(self: *Hy41Runtime, slot: usize, m: usize) !void {
+        const gen = self.eng_job_gen;
+        const t0 = util.common.nowNs();
+        if (self.eng_thread != null) {
+            self.eng_mu.lockUncancelable(self.io);
+            while (self.eng_slot_done[slot] < gen) {
+                self.eng_cv.waitUncancelable(self.io, &self.eng_mu);
+            }
+            self.eng_mu.unlock(self.io);
+        }
+        if (self.eng_slot_err[slot]) |err| return err;
+        const r0 = &self.ranks[0];
+        const hasher = &(r0.weights.engram_hasher orelse return);
+        const eng_cols: usize = hasher.num_hash_cols;
+        const row_bytes: usize = @intCast(self.cfg.engramRowBytes());
+        const used_buckets = self.eng_buckets_slots[slot][0 .. m * eng_cols];
+        const used_rows = self.eng_rows_slots[slot][0 .. m * eng_cols * row_bytes];
+        self.stats.engram_hits += self.eng_slot_hits[slot];
+        self.stats.engram_misses += self.eng_slot_misses[slot];
+        self.stats.engram_bytes_read += self.eng_slot_misses[slot] * row_bytes;
+        for (self.ranks) |*rc| {
+            try self.device.copyH2D(rc.scratch_arena.buf, rc.eng_hashes[slot].offset, std.mem.sliceAsBytes(used_buckets));
+            try self.device.copyH2D(rc.scratch_arena.buf, rc.eng_rows[slot].offset, used_rows);
+        }
+        self.stats.engram_bcast_bytes += used_rows.len * (self.ranks.len -| 1);
         const dt_ns = util.common.nowNs() - t0;
         if (dt_ns > 0) self.stats.engram_stall_ns += @intCast(dt_ns);
+    }
+
+    fn waitEngramAll(self: *Hy41Runtime) void {
+        if (!self.eng_job_active) return;
+        const gen = self.eng_job_gen;
+        if (self.eng_thread != null) {
+            self.eng_mu.lockUncancelable(self.io);
+            for (0..self.cfg.num_engram_layers) |slot| {
+                while (self.eng_slot_done[slot] < gen) {
+                    self.eng_cv.waitUncancelable(self.io, &self.eng_mu);
+                }
+            }
+            self.eng_mu.unlock(self.io);
+        }
+        self.eng_job_active = false;
     }
 
     fn buildAndUploadIndicesTo(
@@ -884,21 +1001,23 @@ pub const Hy41Runtime = struct {
         try self.device.copyH2D(rc.scratch_arena.buf, dst_slice.offset, std.mem.sliceAsBytes(self.idx_host[0 .. @as(usize, m) * cap]));
     }
 
-    /// Save the trailing `(pos_base + token_count) % R` token keys of sparse layer `li`
-    /// from rank 0 AFTER all ranks have queued their `pool_gated` read of the previous tail.
-    fn saveIndexerTail(self: *Hy41Runtime, li: usize, pos_base: u32, token_count: u32) !void {
+    /// Save the trailing `(pos_base + token_count) % R` token keys strictly on GPU via
+    /// `hix2_hy41_add_f16` copy mode (`flags=2`) — eliminates all 12 host-GPU sync stalls/tok!
+    fn saveIndexerTailGpu(self: *Hy41Runtime, rc: *RankCtx, li: usize, pos_base: u32, token_count: u32) !void {
         const R: u32 = self.cfg.compress_ratio;
         const D: u32 = self.cfg.index_head_dim;
         const rem_post: u32 = (pos_base + token_count) % R;
         if (rem_post == 0) return;
-        const r0 = &self.ranks[0];
         const total_tok: u32 = (pos_base % R) + token_count;
-        try self.device.submitBarrier(r0.q, &.{}, &r0.sig);
-        try self.device.waitSignal(r0.q, &r0.sig, 60 * 1_000_000_000);
-        const start_row: usize = total_tok - rem_post;
-        const byte_off: usize = r0.idx_recent[li].offset + start_row * D * 2;
-        const byte_len: usize = @as(usize, rem_post) * D * 2;
-        try self.device.copyD2H(self.idx_tail_host[li][0..byte_len], r0.scratch_arena.buf, byte_off);
+        const start_row: u64 = total_tok - rem_post;
+        const cp_a = hy_abi.Hix2Hy41DenseArgs{
+            .x_va = rc.idx_recent[li].va + start_row * D * 2,
+            .out_va = rc.idx_tail[li].va,
+            .m_tokens = rem_post,
+            .n_out = D,
+            .flags = 2,
+        };
+        try self.device.submitKernel(rc.q, rc.kernels.dense.add_f16, .{ (D + 255) / 256, rem_post, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_a), null);
     }
 
     /// Launch `pool_gated` + `mrope_tail64` on newly completed groups for sparse layer `li`.
@@ -986,8 +1105,8 @@ pub const Hy41Runtime = struct {
             if (!self.cfg.isSparseLayer(li)) continue;
             for (self.ranks) |*rc| {
                 try self.poolCompletedIndexerGroups(rc, li, pos_base, emit_count);
+                try self.saveIndexerTailGpu(rc, li, pos_base, emit_count);
             }
-            try self.saveIndexerTail(li, pos_base, emit_count);
         }
     }
 
@@ -1002,6 +1121,7 @@ pub const Hy41Runtime = struct {
         m: u32,
         pos_base: u32,
         k_len: u32,
+        save_tail: bool,
     ) !void {
         const lv = &rc.weights.layers[li];
         const H: u32 = self.cfg.hidden_size;
@@ -1011,15 +1131,21 @@ pub const Hy41Runtime = struct {
         const rem_pre: u32 = pos_base % R;
 
         if (rem_pre > 0) {
-            try self.device.copyH2D(
-                rc.scratch_arena.buf,
-                rc.idx_recent[li].offset,
-                self.idx_tail_host[li][0 .. @as(usize, rem_pre) * D * 2],
-            );
+            const cp_in = hy_abi.Hix2Hy41DenseArgs{
+                .x_va = rc.idx_tail[li].va,
+                .out_va = rc.idx_recent[li].va,
+                .m_tokens = rem_pre,
+                .n_out = D,
+                .flags = 2,
+            };
+            try self.device.submitKernel(rc.q, rc.kernels.dense.add_f16, .{ (D + 255) / 256, rem_pre, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_in), null);
         }
         try self.launchBf16Gemv(rc, rc.h_norm.va, lv.idx_tk_proj, 0, rc.idx_tk.va, m, D, H, 0, 0, 0);
         try self.launchRmsNorm(rc, rc.idx_tk.va, lv.idx_tk_norm, rc.idx_recent[li].va + @as(u64, rem_pre) * D * 2, m, D, self.cfg.rms_norm_eps);
         try self.poolCompletedIndexerGroups(rc, li, pos_base, m);
+        if (save_tail) {
+            try self.saveIndexerTailGpu(rc, li, pos_base, m);
+        }
 
         if (pos_base + m <= self.cfg.candidate_topk) {
             try self.buildAndUploadIndicesTo(rc, out_idx_slice, true, m, pos_base, k_len);
@@ -1094,10 +1220,10 @@ pub const Hy41Runtime = struct {
         const eng_d: u32 = self.cfg.engramHeadDim();
         const eng_in_dim: u32 = eng_cols * eng_d;
 
-        // 1. Pre-Layer-0 rank-0 disk-Engram async gather & broadcast.
-        if (self.cfg.num_engram_layers > 0) {
-            try self.gatherAndBroadcastEngram(tokens, history, pos_base);
-        }
+        // 1. Launch pipelined rank-0 disk-Engram worker BEFORE embed/Layer 0.
+        // Each slot (layers 1, 11, 21, 31) is awaited right before its layer executes.
+        self.submitEngramJob(tokens, history, pos_base);
+        defer self.waitEngramAll();
 
         // Prepare uniform 3D MRoPE positions (T=H=W=pos for text-only).
         for (0..m_usize) |mi| {
@@ -1134,6 +1260,11 @@ pub const Hy41Runtime = struct {
                 @min(pos_base + m, self.cfg.sliding_window);
             const qk_dim = self.cfg.qkHeadDim();
             const kv_stride = self.cfg.kvCacheDim();
+
+            // Wait for just this layer's Engram slot & upload right before it executes.
+            if (self.cfg.engramSlotForLayer(li)) |es| {
+                try self.waitAndBroadcastEngramSlot(es, m_usize);
+            }
 
             for (self.ranks) |*rc| {
                 const lv = &rc.weights.layers[li];
@@ -1281,7 +1412,7 @@ pub const Hy41Runtime = struct {
                 const dfly_dl = self.dflySlotForTargetLayer(li);
                 const idx_slice = if (dfly_dl) |dl| rc.dfly_target_topk[dl] else rc.indices_i32;
                 if (is_sp) {
-                    try self.runCompressedIndexer(rc, li, idx_slice, m, pos_base, k_len);
+                    try self.runCompressedIndexer(rc, li, idx_slice, m, pos_base, k_len, save_tail);
                     if (dfly_dl) |dl| {
                         self.last_target_k_len[dl] = k_len;
                         self.last_target_idx_stride[dl] = @min(k_len, self.cfg.candidate_topk);
@@ -1328,9 +1459,6 @@ pub const Hy41Runtime = struct {
                 }
             }
             try self.allReduceF16(getProjOutVa, m_usize * H);
-            if (is_sp and save_tail) {
-                try self.saveIndexerTail(li, pos_base, m);
-            }
 
             for (self.ranks) |*rc| {
                 const lv = &rc.weights.layers[li];
@@ -1775,7 +1903,11 @@ pub const Hy41Runtime = struct {
                 true,
                 false,
             );
-            try self.device.submitKernel(rc.q, rc.kernels.fp8.lmhead, .{ (rc.weights.plan.local_vocab_count + 7) / 8, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&lh_a), null);
+            if (n_spec >= 2) {
+                try self.device.submitKernel(rc.q, rc.kernels.fp8.gemm, .{ (rc.weights.plan.local_vocab_count + 3) / 4, (n_spec + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&lh_a), null);
+            } else {
+                try self.device.submitKernel(rc.q, rc.kernels.fp8.lmhead, .{ (rc.weights.plan.local_vocab_count + 7) / 8, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&lh_a), null);
+            }
         }
 
         // 4. Sequential INT4 logit_correction + slot_scale[s] + global TP argmax for slots 0..n_spec-1.

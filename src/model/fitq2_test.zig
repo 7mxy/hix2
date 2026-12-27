@@ -491,14 +491,14 @@ test "FITQ 2.0 refusals: snapshot, tamper, bad scales/signs, v1 codes/kinds, com
     const bad_is = try writeSynthV2(a, io, tmp, "isign", .{ .bad_in_sign_bits = 0x8000_A5A5 });
     try t.expectError(error.BadSignBits, fitq2.open(t.allocator, io, bad_is.dir, .{ .why = &why }));
 
-    // FITQ 1.0 codes t2..t6 and kind packedrow unconditionally refused even when every == false.
+    // FITQ 1.0 codes t2..t6 and malformed records are refused even when every == false.
     for ([_][]const u8{ "t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6" }, 0..) |v1, idx| {
         const sub = try std.fmt.allocPrint(a, "v1_{d}", .{idx});
         const built = try writeSynthV2(a, io, tmp, sub, .{ .packed_code = v1 });
         try t.expectError(error.BadCode, fitq2.open(t.allocator, io, built.dir, .{ .every = false, .why = &why }));
     }
     const bad_pr = try writeSynthV2(a, io, tmp, "badk_packedrow", .{ .override_plain8_kind = "packedrow" });
-    try t.expectError(error.ForbiddenKind, fitq2.open(t.allocator, io, bad_pr.dir, .{ .every = false, .why = &why }));
+    try t.expectError(error.UnknownRecordKey, fitq2.open(t.allocator, io, bad_pr.dir, .{ .every = false, .why = &why }));
 
     // Path traversal, bad tile_order, bad config.json, competing model.fitq, unlisted shard, required_features.
     for ([_][]const u8{ "../evil.safetensors", "sub/model.safetensors" }, 0..) |bad_f, idx| {

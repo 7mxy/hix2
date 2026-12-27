@@ -427,6 +427,8 @@ fn findTokenizerInDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []cons
         "tekken.json",
         "tokenizer.json",
         "tokenizer-compat/tokenizer.json",
+        "tiktoken.model",
+        "tiktoken/tokenizer.model",
     };
     for (candidates) |rel| {
         const cand = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, rel });
@@ -777,6 +779,9 @@ fn ensureDownloadedRepoFile(
     const info = meta.findFile(filename) orelse return false;
     const dst = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ snap_dir, filename });
     defer allocator.free(dst);
+    if (std.fs.path.dirname(dst)) |parent| {
+        try hf_hub.ensureDirPath(io, parent);
+    }
     try hf_hub.downloadRepoFile(allocator, io, meta.repo_id, meta.sha, info, dst, token, endpoint, log_out);
     return true;
 }
@@ -807,7 +812,7 @@ fn downloadFitq2Snapshot(
             return error.MissingRemoteShard;
         }
     }
-    for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json" }) |tf| {
+    for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json", "tiktoken.model", "tiktoken/tokenizer.model" }) |tf| {
         if (meta.findFile(tf) != null) {
             _ = try ensureDownloadedRepoFile(allocator, io, meta, snap_dir, tf, token, endpoint, log_out);
         }
@@ -931,7 +936,7 @@ pub fn resolveAndPrepareModel(
                 }
             }
             if (opts.tokenizer_override == null) {
-                for ([_][]const u8{ "tokenizer.json", "tekken.json" }) |tf| {
+                for ([_][]const u8{ "tokenizer.json", "tekken.json", "tiktoken.model", "tiktoken/tokenizer.model", "tokenizer_config.json" }) |tf| {
                     if (meta.findFile(tf) != null) {
                         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, tf, token, endpoint, out);
                     }
@@ -993,7 +998,7 @@ pub fn resolveAndPrepareModel(
                             try out.print("[hf] downloading FITQ checkpoint '{s}'...\n", .{fitq_info.rfilename});
                             try out.flush();
                             _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
-                            for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json" }) |tf| {
+                            for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json", "tiktoken.model", "tiktoken/tokenizer.model" }) |tf| {
                                 if (meta.findFile(tf) != null) {
                                     _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, tf, token, endpoint, out);
                                 }
@@ -1616,4 +1621,36 @@ test "extractFitq2ShardFiles extracts ordered shard filenames cleanly" {
     try std.testing.expectEqual(@as(usize, 2), shards.len);
     try std.testing.expectEqualStrings("model-00001-of-00002.safetensors", shards[0]);
     try std.testing.expectEqualStrings("model-00002-of-00002.safetensors", shards[1]);
+}
+
+test "findTokenizerInDir discovers tiktoken.model fallback without breaking precedence" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+
+    try std.testing.expect((try findTokenizerInDir(allocator, io, dir)) == null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = "YQ== 0\n" });
+    {
+        const found = (try findTokenizerInDir(allocator, io, dir)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(found);
+        try std.testing.expect(std.mem.endsWith(u8, found, "/tiktoken.model"));
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{}" });
+    {
+        const found = (try findTokenizerInDir(allocator, io, dir)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(found);
+        try std.testing.expect(std.mem.endsWith(u8, found, "/tokenizer.json"));
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tekken.json", .data = "{}" });
+    {
+        const found = (try findTokenizerInDir(allocator, io, dir)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(found);
+        try std.testing.expect(std.mem.endsWith(u8, found, "/tekken.json"));
+    }
 }

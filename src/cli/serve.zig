@@ -317,7 +317,7 @@ fn serveHttpWithModel(
     const tok_ptr: ?*const tokenizer.BpeTokenizer = tok_override orelse (if (owned_tok) |*t| t else null);
     if (tok_ptr == null and requiresTokenizerForServe(eng.backend().modelInfo().is_real_weights, c.pack_file_path)) {
         std.log.err(
-            "Missing tokenizer for checkpoint '{s}' (expected tokenizer.json, tekken.json, tokenizer-compat/tokenizer.json, embedded meta.tokenizer_json, or --tokenizer <path>); refusing raw-byte fallback.",
+            "Missing tokenizer for checkpoint '{s}' (expected tokenizer.json, tekken.json, tokenizer-compat/tokenizer.json, tiktoken.model, embedded meta.tokenizer_json, or --tokenizer <path>); refusing raw-byte fallback.",
             .{c.pack_file_path orelse "<unknown>"},
         );
         return error.MissingTokenizer;

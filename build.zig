@@ -1069,6 +1069,19 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
         },
         .{
+            .name = "hix2_hi2_v7_decode_to_i4_g32",
+            .max_vgprs = if (is_rdna3) "72" else "64",
+            .max_sgprs = "96",
+            .require_insns = &.{"v_perm_b32"},
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_strip_outliers",
+            .max_vgprs = "32",
+            .max_sgprs = "64",
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
             .name = "hix2_v7_gemv_w4nl_perm",
             .max_vgprs = if (is_rdna3) "72" else "64",
             .max_sgprs = "96",

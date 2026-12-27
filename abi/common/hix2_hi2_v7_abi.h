@@ -109,6 +109,28 @@ struct Hix2Hi2V7DecodeI8Args {
     uint32_t _pad0;
 };
 
+struct Hix2Hi2V7DecodeI4Args {
+    uint64_t desc_va;   /* const Hix2Hi2V7Desc* */
+    uint64_t wq_va;     /* uint32_t[ns, k_cols / 8] packed LE signed int4 in [-8, 7] */
+    uint64_t ws_va;     /* uint16_t[ns, k_cols / 32] f16 per-(row, g32) scale */
+    uint64_t sumq_va;   /* int16_t[ns, k_cols / 32] sum of 32 signed int4 codes in [-256, 224] */
+    uint32_t r0;        /* start row (multiple of 16) */
+    uint32_t ns;        /* row count (multiple of 16) */
+    uint32_t flags;     /* HIX2_HI2V7_USE_SLC_BIT */
+    uint32_t _pad0;
+};
+
+struct Hix2Hi2V7StripOutliersArgs {
+    uint64_t x_raw_va;     /* f16 or f32 [m_tokens, x_raw_stride] source */
+    uint64_t x_clean_va;   /* f16 or f32 [m_tokens, x_raw_stride] dest (may equal x_raw_va) */
+    uint64_t out_vals_va;  /* optional f16 or f32 [m_tokens, k_out] saved outlier columns (or 0) */
+    uint64_t desc_va;      /* const Hix2Hi2V7Desc* */
+    uint32_t m_tokens;
+    uint32_t x_raw_stride; /* 0 => k_cols */
+    uint32_t flags;        /* HIX2_HI2V7_X_RAW_F32_BIT */
+    uint32_t _pad0;
+};
+
 struct Hix2Hi2V7EpilogueArgs {
     uint64_t x_raw_va;  /* f16 or f32 [m_tokens, x_raw_stride] unrotated input (optional) */
     uint64_t desc_va;   /* const Hix2Hi2V7Desc* */
@@ -127,6 +149,8 @@ struct Hix2Hi2V7EpilogueArgs {
 static_assert(sizeof(struct Hix2Hi2V7Desc) == 128, "Hix2Hi2V7Desc size");
 static_assert(sizeof(struct Hix2Hi2V7MatmulArgs) == 64, "Hix2Hi2V7MatmulArgs size");
 static_assert(sizeof(struct Hix2Hi2V7DecodeI8Args) == 32, "Hix2Hi2V7DecodeI8Args size");
+static_assert(sizeof(struct Hix2Hi2V7DecodeI4Args) == 48, "Hix2Hi2V7DecodeI4Args size");
+static_assert(sizeof(struct Hix2Hi2V7StripOutliersArgs) == 48, "Hix2Hi2V7StripOutliersArgs size");
 static_assert(sizeof(struct Hix2Hi2V7EpilogueArgs) == 40, "Hix2Hi2V7EpilogueArgs size");
 #endif
 

@@ -2,12 +2,16 @@
 //! for the opt-in W4A4 prefill GEMM (`kernels/hip/quant/w4a4_prefill.hip`).
 const std = @import("std");
 const abi = @import("abi");
+const hi2_v7 = @import("../../quant/hi2_v7.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2W4a4PackActArgs) != 48) @compileError("Hix2W4a4PackActArgs size mismatch");
     if (@sizeOf(abi.Hix2W4a4PackWArgs) != 56) @compileError("Hix2W4a4PackWArgs size mismatch");
     if (@sizeOf(abi.Hix2W4a4GemmArgs) != 88) @compileError("Hix2W4a4GemmArgs size mismatch");
     if (@sizeOf(abi.Hix2Ds41FwhtQuantStridedArgs) != 48) @compileError("Hix2Ds41FwhtQuantStridedArgs size mismatch");
+    if (@sizeOf(abi.Hix2Hi2V7DecodeI4Args) != 48) @compileError("Hix2Hi2V7DecodeI4Args size mismatch");
+    if (@sizeOf(abi.Hix2Hi2V7StripOutliersArgs) != 48) @compileError("Hix2Hi2V7StripOutliersArgs size mismatch");
 }
 
 fn clampI4(q: i32) i32 {
@@ -235,4 +239,392 @@ test "W4A4 ABI sizes match C headers" {
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(abi.Hix2W4a4PackWArgs));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(abi.Hix2W4a4GemmArgs));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Ds41FwhtQuantStridedArgs));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Hi2V7DecodeI4Args));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Hi2V7StripOutliersArgs));
+}
+
+fn fwht128InPlaceF32(v: []f32) void {
+    var step: usize = 1;
+    while (step < 128) : (step <<= 1) {
+        var i: usize = 0;
+        while (i < 128) : (i += step * 2) {
+            for (0..step) |j| {
+                const a = v[i + j];
+                const b = v[i + j + step];
+                v[i + j] = a + b;
+                v[i + j + step] = a - b;
+            }
+        }
+    }
+    const norm: f32 = 1.0 / @sqrt(128.0);
+    for (v) |*x| x.* *= norm;
+}
+
+fn colSign(seed: u32, idx: u32) f32 {
+    const h: u32 = (seed ^ idx) *% 2654435761;
+    return if ((h >> 31) != 0) -1.0 else 1.0;
+}
+
+/// Exact CPU mirror of `hix2_hi2_v7_decode_to_i4_g32`.
+fn refDecodeHi2V7ToI4G32(
+    alloc: std.mem.Allocator,
+    cid: u8,
+    is_soa: bool,
+    codes: []const u32,
+    exp_u4: hi2_v7.MicroExpU4,
+    draft_scale: ?[]const u16,
+    draft_zp: ?[]const u16,
+    rows: u32,
+    cols: u32,
+    w4nl_lut: ?[16]i8,
+    wq: []u32,
+    ws: []f32,
+    sumq: []i16,
+) !void {
+    const groups: usize = cols / 32;
+    const k_words: usize = cols / 8;
+    const q_buf = try alloc.alloc(i8, @as(usize, rows) * cols);
+    defer alloc.free(q_buf);
+    try hi2_v7.decodeSliceToI8(cid, is_soa, codes, rows, cols, null, null, w4nl_lut, false, q_buf);
+
+    var tmp: [32]f32 = undefined;
+    if (cid == hi2_v7.V7_DRAFT_U2_CODE_ID) {
+        const ds = draft_scale orelse return error.MissingDraftU2Params;
+        const dz = draft_zp orelse return error.MissingDraftU2Params;
+        const n_grp128: usize = cols / hi2_v7.DRAFT_U2_GROUP_SIZE;
+        for (0..rows) |r| {
+            for (0..groups) |g| {
+                const sc: f32 = @floatCast(@as(f16, @bitCast(ds[r * n_grp128 + (g >> 2)])));
+                const zp: f32 = @floatCast(@as(f16, @bitCast(dz[r * n_grp128 + (g >> 2)])));
+                for (0..32) |i| {
+                    tmp[i] = zp + sc * @as(f32, @floatFromInt(q_buf[r * cols + g * 32 + i]));
+                }
+                const qw = packGroup32WSym(&tmp, wq[r * k_words + g * 4 ..][0..4]);
+                ws[r * groups + g] = qw.ws;
+                sumq[r * groups + g] = qw.sumq;
+            }
+        }
+    } else {
+        const n_blk: usize = if (exp_u4.blk_k > 0) cols / exp_u4.blk_k else 0;
+        const row_exp_bytes: usize = n_blk / 2;
+        for (0..rows) |r| {
+            for (0..groups) |g| {
+                const p2: f32 = if (exp_u4.blk_k > 0) blk: {
+                    const d = hi2_v7.MicroExpU4.unpack(exp_u4.packed_u4[r * row_exp_bytes ..][0..row_exp_bytes], (g * 32) / exp_u4.blk_k);
+                    break :blk @bitCast((@as(u32, 127) - @as(u32, d)) << 23);
+                } else 1.0;
+                for (0..32) |i| {
+                    tmp[i] = @as(f32, @floatFromInt(q_buf[r * cols + g * 32 + i])) * p2;
+                }
+                const qw = packGroup32WSym(&tmp, wq[r * k_words + g * 4 ..][0..4]);
+                ws[r * groups + g] = qw.ws;
+                sumq[r * groups + g] = qw.sumq;
+            }
+        }
+    }
+}
+
+test "HI2 v7 decode_to_i4_g32 + w4a4_prefill + f64 oracle across v7 codecs" {
+    const alloc = std.testing.allocator;
+    const M: usize = 8;
+    const rows: u32 = 32;
+    const cols: u32 = 128;
+    const groups: usize = cols / 32;
+    const k_words: usize = cols / 8;
+
+    const cids = [_]u8{
+        hi2_v7.V7_W4NL_PERM_CODE_ID,
+        hi2_v7.V7_MXFP_E2M1_K2_CODE_ID,
+        hi2_v7.V7_MXFP_E2M1_K3_CODE_ID,
+        hi2_v7.V7_DRAFT_U2_CODE_ID,
+    };
+
+    var rng = std.Random.DefaultPrng.init(0x7007_1414);
+    const rand = rng.random();
+
+    const x_rot = try alloc.alloc(f32, M * cols);
+    defer alloc.free(x_rot);
+    for (x_rot) |*v| v.* = (rand.float(f32) + rand.float(f32) + rand.float(f32) - 1.5) * 0.7;
+
+    const aq = try alloc.alloc(u32, M * k_words);
+    defer alloc.free(aq);
+    const sa = try alloc.alloc(f32, M * groups);
+    defer alloc.free(sa);
+    const zp = try alloc.alloc(f32, M * groups);
+    defer alloc.free(zp);
+    for (0..M) |m| {
+        for (0..groups) |g| {
+            const qm = packGroup32ActAsym(x_rot[m * cols + g * 32 ..][0..32], aq[m * k_words + g * 4 ..][0..4]);
+            sa[m * groups + g] = qm.sa;
+            zp[m * groups + g] = qm.zp;
+        }
+    }
+
+    const wq = try alloc.alloc(u32, rows * k_words);
+    defer alloc.free(wq);
+    const ws = try alloc.alloc(f32, rows * groups);
+    defer alloc.free(ws);
+    const sumq = try alloc.alloc(i16, rows * groups);
+    defer alloc.free(sumq);
+    const w_f64 = try alloc.alloc(f64, rows * cols);
+    defer alloc.free(w_f64);
+    const ref_y = try alloc.alloc(f32, M * rows);
+    defer alloc.free(ref_y);
+    const test_y = try alloc.alloc(f32, M * rows);
+    defer alloc.free(test_y);
+
+    for (cids) |cid| {
+        const spec = try hi2_v7.codeSpecV7(cid);
+        const n_rt: usize = rows / hi2_v7.TILE_H_V7;
+        const n_kt: usize = cols / hi2_v7.TILE_W_V7;
+        const codes = try alloc.alloc(u32, n_rt * n_kt * spec.n_words);
+        defer alloc.free(codes);
+        for (codes) |*c| c.* = rand.int(u32);
+
+        const row_scale = try alloc.alloc(f32, rows);
+        defer alloc.free(row_scale);
+        const qad_mult = try alloc.alloc(f32, rows);
+        defer alloc.free(qad_mult);
+        for (0..rows) |r| {
+            row_scale[r] = 0.02 + rand.float(f32) * 0.04;
+            qad_mult[r] = 0.9 + rand.float(f32) * 0.2;
+        }
+
+        const blk_k: u32 = if (cid == hi2_v7.V7_DRAFT_U2_CODE_ID) 0 else 32;
+        const exp_len: usize = if (blk_k > 0) @as(usize, rows) * (cols / blk_k) / 2 else 0;
+        const exp_bytes = try alloc.alloc(u8, exp_len);
+        defer alloc.free(exp_bytes);
+        for (exp_bytes) |*eb| {
+            eb.* = @as(u8, rand.intRangeAtMost(u8, 0, 3)) | (@as(u8, rand.intRangeAtMost(u8, 0, 3)) << 4);
+        }
+        const exp_u4 = hi2_v7.MicroExpU4{ .blk_k = blk_k, .packed_u4 = exp_bytes };
+
+        const ds_len: usize = if (cid == hi2_v7.V7_DRAFT_U2_CODE_ID) @as(usize, rows) * (cols / 128) else 0;
+        const draft_sc = try alloc.alloc(u16, ds_len);
+        defer alloc.free(draft_sc);
+        const draft_zp = try alloc.alloc(u16, ds_len);
+        defer alloc.free(draft_zp);
+        for (0..ds_len) |i| {
+            draft_sc[i] = @bitCast(@as(f16, @floatCast(0.08 + rand.float(f32) * 0.12)));
+            draft_zp[i] = @bitCast(@as(f16, @floatCast(-0.15 + rand.float(f32) * 0.05)));
+        }
+
+        const empty_strip = hi2_v7.OutlierStrip{ .k_out = 0, .idx = &.{}, .w = &.{}, .scale = &.{} };
+        try hi2_v7.dequantSliceToF64(
+            cid,
+            false,
+            codes,
+            row_scale,
+            qad_mult,
+            exp_u4,
+            empty_strip,
+            if (ds_len > 0) draft_sc else null,
+            if (ds_len > 0) draft_zp else null,
+            rows,
+            cols,
+            128,
+            null,
+            null,
+            null,
+            false,
+            alloc,
+            w_f64,
+        );
+
+        try refDecodeHi2V7ToI4G32(
+            alloc,
+            cid,
+            false,
+            codes,
+            exp_u4,
+            if (ds_len > 0) draft_sc else null,
+            if (ds_len > 0) draft_zp else null,
+            rows,
+            cols,
+            null,
+            wq,
+            ws,
+            sumq,
+        );
+
+        for (0..rows) |r| {
+            for (0..groups) |g| {
+                try std.testing.expect(sumq[r * groups + g] >= -256 and sumq[r * groups + g] <= 224);
+            }
+        }
+
+        for (0..M) |m| {
+            for (0..rows) |r| {
+                var rf: f64 = 0.0;
+                for (0..cols) |k| rf += @as(f64, x_rot[m * cols + k]) * w_f64[r * cols + k];
+                ref_y[m * rows + r] = @floatCast(rf);
+
+                var qf: f32 = 0.0;
+                for (0..groups) |g| {
+                    var d: i32 = 0;
+                    for (0..4) |wi| d = dot8I4Ref(aq[m * k_words + g * 4 + wi], wq[r * k_words + g * 4 + wi], d);
+                    const sqg: f32 = @floatFromInt(sumq[r * groups + g]);
+                    qf += ws[r * groups + g] * (sa[m * groups + g] * @as(f32, @floatFromInt(d)) + zp[m * groups + g] * sqg);
+                }
+                const rs: f32 = if (cid == hi2_v7.V7_DRAFT_U2_CODE_ID) 1.0 else row_scale[r];
+                test_y[m * rows + r] = qf * rs * qad_mult[r];
+            }
+        }
+
+        const metrics = evalW4a4Metrics(ref_y, test_y, M, rows);
+        try std.testing.expect(metrics.cosine > 0.96);
+        try std.testing.expect(std.math.isFinite(metrics.max_abs_err));
+    }
+}
+
+test "HI2 v7 K_out outlier strip protects W4A4 sa[m,g] and residual epilogue restores f64 oracle" {
+    const alloc = std.testing.allocator;
+    const M: usize = 8;
+    const rows: u32 = 32;
+    const cols: u32 = 128;
+    const groups: usize = cols / 32;
+    const k_words: usize = cols / 8;
+    const out_idx = [_]u16{ 3, 29, 67, 113 };
+
+    var rng = std.Random.DefaultPrng.init(0xC007_0040);
+    const rand = rng.random();
+
+    const spec = try hi2_v7.codeSpecV7(hi2_v7.V7_W4NL_PERM_CODE_ID);
+    const codes = try alloc.alloc(u32, (rows / 16) * (cols / 16) * spec.n_words);
+    defer alloc.free(codes);
+    for (codes) |*c| c.* = rand.int(u32);
+
+    var row_scale: [rows]f32 = undefined;
+    var out_w: [rows * out_idx.len]i8 = undefined;
+    var out_scale: [rows]u16 = undefined;
+    for (0..rows) |r| {
+        row_scale[r] = 0.02 + rand.float(f32) * 0.02;
+        out_scale[r] = @bitCast(@as(f16, 0.25));
+        for (0..out_idx.len) |j| out_w[r * out_idx.len + j] = @intCast(rand.intRangeAtMost(i32, -80, 80));
+    }
+    const strip = hi2_v7.OutlierStrip{ .k_out = out_idx.len, .idx = &out_idx, .w = &out_w, .scale = &out_scale };
+    const empty_exp = hi2_v7.MicroExpU4{ .blk_k = 0, .packed_u4 = &.{} };
+
+    // Build unrotated x_raw with huge 100x spikes on the 4 Tier-1 outlier columns.
+    const x_raw = try alloc.alloc(f32, M * cols);
+    defer alloc.free(x_raw);
+    const x_clean = try alloc.alloc(f32, M * cols);
+    defer alloc.free(x_clean);
+    for (0..M) |m| {
+        for (0..cols) |k| x_raw[m * cols + k] = (rand.float(f32) - 0.5) * 1.2;
+        for (out_idx) |col| x_raw[m * cols + col] = if (rand.boolean()) 120.0 else -120.0;
+    }
+    @memcpy(x_clean, x_raw);
+    for (0..M) |m| {
+        for (out_idx) |col| x_clean[m * cols + col] = 0.0;
+    }
+
+    // Rotate base weights (matching HI2 v7 inner FWHT) in f64 oracle space.
+    const w_rot_f64 = try alloc.alloc(f64, rows * cols);
+    defer alloc.free(w_rot_f64);
+    try hi2_v7.dequantSliceToF64(hi2_v7.V7_W4NL_PERM_CODE_ID, false, codes, &row_scale, null, empty_exp, .{ .k_out = 0, .idx = &.{}, .w = &.{}, .scale = &.{} }, null, null, rows, cols, 128, null, null, null, false, alloc, w_rot_f64);
+
+    // FWHT rotate stripped activations vs naive unstripped activations.
+    var rot_clean: [M * cols]f32 = undefined;
+    var rot_naive: [M * cols]f32 = undefined;
+    for (0..M) |m| {
+        for (0..cols) |k| {
+            const s = colSign(hi2_v7.SEED_COL, @intCast(k));
+            rot_clean[m * cols + k] = x_clean[m * cols + k] * s;
+            rot_naive[m * cols + k] = x_raw[m * cols + k] * s;
+        }
+        fwht128InPlaceF32(rot_clean[m * cols ..][0..cols]);
+        fwht128InPlaceF32(rot_naive[m * cols ..][0..cols]);
+    }
+
+    var aq_c: [M * k_words]u32 = undefined;
+    var sa_c: [M * groups]f32 = undefined;
+    var zp_c: [M * groups]f32 = undefined;
+    var aq_n: [M * k_words]u32 = undefined;
+    var sa_n: [M * groups]f32 = undefined;
+    var zp_n: [M * groups]f32 = undefined;
+    var max_sa_clean: f32 = 0.0;
+    var max_sa_naive: f32 = 0.0;
+    for (0..M) |m| {
+        for (0..groups) |g| {
+            const qc = packGroup32ActAsym(rot_clean[m * cols + g * 32 ..][0..32], aq_c[m * k_words + g * 4 ..][0..4]);
+            sa_c[m * groups + g] = qc.sa;
+            zp_c[m * groups + g] = qc.zp;
+            max_sa_clean = @max(max_sa_clean, qc.sa);
+            const qn = packGroup32ActAsym(rot_naive[m * cols + g * 32 ..][0..32], aq_n[m * k_words + g * 4 ..][0..4]);
+            sa_n[m * groups + g] = qn.sa;
+            zp_n[m * groups + g] = qn.zp;
+            max_sa_naive = @max(max_sa_naive, qn.sa);
+        }
+    }
+    // Zeroing outlier columns before FWHT must prevent massive sa[m,g] inflation.
+    try std.testing.expect(max_sa_naive > max_sa_clean * 10.0);
+
+    var wq: [rows * k_words]u32 = undefined;
+    var ws: [rows * groups]f32 = undefined;
+    var sumq: [rows * groups]i16 = undefined;
+    try refDecodeHi2V7ToI4G32(alloc, hi2_v7.V7_W4NL_PERM_CODE_ID, false, codes, empty_exp, null, null, rows, cols, null, &wq, &ws, &sumq);
+
+    var ref_y: [M * rows]f32 = undefined;
+    var clean_y: [M * rows]f32 = undefined;
+    var naive_y: [M * rows]f32 = undefined;
+    for (0..M) |m| {
+        for (0..rows) |r| {
+            var rf: f64 = 0.0;
+            for (0..cols) |k| rf += @as(f64, rot_clean[m * cols + k]) * w_rot_f64[r * cols + k];
+            const os_f: f64 = @floatCast(@as(f16, @bitCast(strip.scale[r])));
+            var out_dot: f64 = 0.0;
+            for (strip.idx, 0..) |col, j| {
+                out_dot += @as(f64, x_raw[m * cols + col]) * @as(f64, @floatFromInt(strip.w[r * strip.k_out + j]));
+            }
+            ref_y[m * rows + r] = @floatCast(rf + out_dot * os_f);
+
+            var qc_f: f32 = 0.0;
+            var qn_f: f32 = 0.0;
+            for (0..groups) |g| {
+                var dc: i32 = 0;
+                var dn: i32 = 0;
+                for (0..4) |wi| {
+                    dc = dot8I4Ref(aq_c[m * k_words + g * 4 + wi], wq[r * k_words + g * 4 + wi], dc);
+                    dn = dot8I4Ref(aq_n[m * k_words + g * 4 + wi], wq[r * k_words + g * 4 + wi], dn);
+                }
+                const sqg: f32 = @floatFromInt(sumq[r * groups + g]);
+                qc_f += ws[r * groups + g] * (sa_c[m * groups + g] * @as(f32, @floatFromInt(dc)) + zp_c[m * groups + g] * sqg);
+                qn_f += ws[r * groups + g] * (sa_n[m * groups + g] * @as(f32, @floatFromInt(dn)) + zp_n[m * groups + g] * sqg);
+            }
+            clean_y[m * rows + r] = qc_f * row_scale[r] + @as(f32, @floatCast(out_dot * os_f));
+            naive_y[m * rows + r] = qn_f * row_scale[r];
+        }
+    }
+
+    const m_clean = evalW4a4Metrics(&ref_y, &clean_y, M, rows);
+    const m_naive = evalW4a4Metrics(&ref_y, &naive_y, M, rows);
+    try std.testing.expect(m_clean.cosine > 0.999);
+    // Relative bound against the actual f64 oracle amplitude (base W4A4 error scales with dot product norm).
+    var max_ref: f64 = 0.0;
+    for (ref_y) |v| max_ref = @max(max_ref, @abs(@as(f64, v)));
+    try std.testing.expect(m_clean.max_abs_err < max_ref * 0.05);
+    try std.testing.expect(m_clean.max_abs_err * 5.0 < m_naive.max_abs_err);
+    try std.testing.expect(m_clean.cosine > m_naive.cosine + 0.1);
+
+    // Ensure opt-in gate stays strictly OFF when disabled.
+    const mat = hi2_v7_loader.Hi2V7Mat{
+        .desc_va = 0,
+        .codes_va = 0,
+        .row_scale_va = 0,
+        .rows = rows,
+        .cols = cols,
+        .n_words = spec.n_words,
+        .flags = 0,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = out_idx.len,
+        .uniform_cid = hi2_v7.V7_W4NL_PERM_CODE_ID,
+        .col_seed = hi2_v7.SEED_COL,
+        .row_seed = hi2_v7.SEED_ROW_V6,
+    };
+    try std.testing.expect(!hi2_v7_loader.shouldUseW4a4Prefill(mat, 64, false));
+    try std.testing.expect(hi2_v7_loader.shouldUseW4a4Prefill(mat, 64, true));
+    try std.testing.expect(!hi2_v7_loader.shouldUseW4a4Prefill(mat, 1, true));
 }

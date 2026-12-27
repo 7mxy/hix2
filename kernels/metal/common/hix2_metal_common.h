@@ -72,6 +72,8 @@ static inline uint32_t hix2_metal_alignbit(uint32_t hi, uint32_t lo, uint32_t sh
     return (s == 0u) ? lo : ((lo >> s) | (hi << (32u - s)));
 }
 
+// Runtime 8-byte LUT permute (kept shift-based to avoid register-pressure spikes on
+// chained runtime LUTs such as custom w4nl_perm).
 static inline uint32_t hix2_metal_v_perm_lut(uint32_t hi, uint32_t lo, uint32_t sel) {
     uint32_t r = 0u;
     #pragma unroll
@@ -82,6 +84,15 @@ static inline uint32_t hix2_metal_v_perm_lut(uint32_t hi, uint32_t lo, uint32_t 
         r |= ((src >> sh) & 0xFFu) << (b * 8);
     }
     return r;
+}
+
+// 4-lane packed byte lookup from a constant-space LUT table (16B or 128B cache-resident).
+template <size_t N>
+static inline uint32_t hix2_metal_lut_u8x4(constant const uint8_t (&tbl)[N], uint32_t idx_packed) {
+    return uint32_t(tbl[idx_packed & 0xFFu]) |
+           (uint32_t(tbl[(idx_packed >> 8) & 0xFFu]) << 8) |
+           (uint32_t(tbl[(idx_packed >> 16) & 0xFFu]) << 16) |
+           (uint32_t(tbl[idx_packed >> 24]) << 24);
 }
 
 static inline float hix2_silu_f32(float x) {

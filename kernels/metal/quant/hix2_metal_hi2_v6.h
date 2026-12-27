@@ -107,14 +107,48 @@ static inline int hix2_v6_clamp_i8(int v) {
 constant uint8_t kHix2V6P3A_u8[8] = { 26u, 44u, 54u, 61u, 67u, 74u, 84u, 102u };
 constant uint8_t kHix2V6P3B_u8[8] = { 43u, 53u, 59u, 63u, 65u, 69u, 75u, 85u };
 
+// Pre-added 8x8 constant-cache LUTs for p3sum & cid18: index = (a >> 1) & 0x77777777u.
+#define HIX2_LUT_B(w, i) uint8_t(((w) >> ((i) * 8)) & 0xFFu)
+#define HIX2_SUM128_ROW(w0, w1, b0, b1, ia) \
+    uint8_t(HIX2_LUT_B((ia) < 4 ? (w0) : (w1), (ia) & 3) + HIX2_LUT_B(b0, 0)), \
+    uint8_t(HIX2_LUT_B((ia) < 4 ? (w0) : (w1), (ia) & 3) + HIX2_LUT_B(b0, 1)), \
+    uint8_t(HIX2_LUT_B((ia) < 4 ? (w0) : (w1), (ia) & 3) + HIX2_LUT_B(b0, 2)), \
+    uint8_t(HIX2_LUT_B((ia) < 4 ? (w0) : (w1), (ia) & 3) + HIX2_LUT_B(b0, 3)), \
+    uint8_t(HIX2_LUT_B((ia) < 4 ? (w0) : (w1), (ia) & 3) + HIX2_LUT_B(b1, 0)), \
+    uint8_t(HIX2_LUT_B((ia) < 4 ? (w0) : (w1), (ia) & 3) + HIX2_LUT_B(b1, 1)), \
+    uint8_t(HIX2_LUT_B((ia) < 4 ? (w0) : (w1), (ia) & 3) + HIX2_LUT_B(b1, 2)), \
+    uint8_t(HIX2_LUT_B((ia) < 4 ? (w0) : (w1), (ia) & 3) + HIX2_LUT_B(b1, 3)), \
+    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+
+constant uint8_t kHix2V6P3Sum128[128] = {
+    HIX2_SUM128_ROW(0x3D362C1Au, 0x66544A43u, 0x3F3B352Bu, 0x554B4541u, 0),
+    HIX2_SUM128_ROW(0x3D362C1Au, 0x66544A43u, 0x3F3B352Bu, 0x554B4541u, 1),
+    HIX2_SUM128_ROW(0x3D362C1Au, 0x66544A43u, 0x3F3B352Bu, 0x554B4541u, 2),
+    HIX2_SUM128_ROW(0x3D362C1Au, 0x66544A43u, 0x3F3B352Bu, 0x554B4541u, 3),
+    HIX2_SUM128_ROW(0x3D362C1Au, 0x66544A43u, 0x3F3B352Bu, 0x554B4541u, 4),
+    HIX2_SUM128_ROW(0x3D362C1Au, 0x66544A43u, 0x3F3B352Bu, 0x554B4541u, 5),
+    HIX2_SUM128_ROW(0x3D362C1Au, 0x66544A43u, 0x3F3B352Bu, 0x554B4541u, 6),
+    HIX2_SUM128_ROW(0x3D362C1Au, 0x66544A43u, 0x3F3B352Bu, 0x554B4541u, 7)
+};
+
+constant uint8_t kHix2V6Cid18Sum128[128] = {
+    HIX2_SUM128_ROW(0x2E271D0Bu, 0x57453B34u, 0x302C261Cu, 0x463C3632u, 0),
+    HIX2_SUM128_ROW(0x2E271D0Bu, 0x57453B34u, 0x302C261Cu, 0x463C3632u, 1),
+    HIX2_SUM128_ROW(0x2E271D0Bu, 0x57453B34u, 0x302C261Cu, 0x463C3632u, 2),
+    HIX2_SUM128_ROW(0x2E271D0Bu, 0x57453B34u, 0x302C261Cu, 0x463C3632u, 3),
+    HIX2_SUM128_ROW(0x2E271D0Bu, 0x57453B34u, 0x302C261Cu, 0x463C3632u, 4),
+    HIX2_SUM128_ROW(0x2E271D0Bu, 0x57453B34u, 0x302C261Cu, 0x463C3632u, 5),
+    HIX2_SUM128_ROW(0x2E271D0Bu, 0x57453B34u, 0x302C261Cu, 0x463C3632u, 6),
+    HIX2_SUM128_ROW(0x2E271D0Bu, 0x57453B34u, 0x302C261Cu, 0x463C3632u, 7)
+};
+#undef HIX2_SUM128_ROW
+#undef HIX2_LUT_B
+
 static inline uint32_t hix2_v6_decode_p3_f1_k(uint32_t x_win, uint32_t fw1, uint32_t k, uint32_t delta) {
     const uint32_t a = hix2_v6_umul24(x_win, k);
-    const uint32_t ia = (a >> 5) & 0x07070707u;
-    const uint32_t ib = (a >> 1) & 0x07070707u;
-    const uint32_t va = hix2_metal_v_perm_lut(0x66544A43u, 0x3D362C1Au, ia);
-    const uint32_t vb = hix2_metal_v_perm_lut(0x554B4541u, 0x3F3B352Bu, ib);
+    const uint32_t vsum = hix2_metal_lut_u8x4(kHix2V6P3Sum128, (a >> 1) & 0x77777777u);
     const uint32_t sub_tot = (128u + delta) * 0x01010101u;
-    const uint32_t hi_t = va + vb + fw1 * (2u * delta);
+    const uint32_t hi_t = vsum + fw1 * (2u * delta);
     return ((hi_t + 0x80808080u) - sub_tot) ^ 0x80808080u;
 }
 
@@ -154,12 +188,12 @@ static inline uint32_t hix2_v6_decode_cid9_k(uint32_t x_win, uint32_t fw4, uint3
 static inline uint32_t hix2_v6_decode_cid18_k_luts_fw4(
     uint32_t x_win, uint32_t fw4, uint32_t k, uint32_t a1, uint32_t b1) {
     const uint32_t a = hix2_v6_umul24(x_win, k);
-    const uint32_t ia = (a >> 5) & 0x07070707u;
-    const uint32_t ib = (a >> 1) & 0x07070707u;
-    const uint32_t va = hix2_metal_v_perm_lut(a1, kHix2V6Cid18Lut[0], ia);
-    const uint32_t vb = hix2_metal_v_perm_lut(b1, kHix2V6Cid18Lut[2], ib);
+    const uint32_t vsum = (a1 == kHix2V6Cid18Lut[1] && b1 == kHix2V6Cid18Lut[3])
+        ? hix2_metal_lut_u8x4(kHix2V6Cid18Sum128, (a >> 1) & 0x77777777u)
+        : (hix2_metal_v_perm_lut(a1, kHix2V6Cid18Lut[0], (a >> 5) & 0x07070707u) +
+           hix2_metal_v_perm_lut(b1, kHix2V6Cid18Lut[2], (a >> 1) & 0x07070707u));
     const uint32_t fw20 = (fw4 << 2) + fw4;
-    return ((fw20 + va) + vb) ^ 0x80808080u;
+    return (fw20 + vsum) ^ 0x80808080u;
 }
 
 static inline void hix2_v6_decode_p4sum_luts_raw(

@@ -35,39 +35,57 @@ static_assert(HIX2_HI2V7_E2M1_LUT_W1 == 0x0C080604u, "E2M1 LUT W1");
 static_assert(HIX2_HI2V7_E2M1_LUT_W2 == 0xFDFEFF00u, "E2M1 LUT W2");
 static_assert(HIX2_HI2V7_E2M1_LUT_W3 == 0xF4F8FAFCu, "E2M1 LUT W3");
 
+#define HIX2_UNPACK16_U8(w0, w1, w2, w3) \
+    uint8_t((w0) & 0xFFu), uint8_t(((w0) >> 8) & 0xFFu), uint8_t(((w0) >> 16) & 0xFFu), uint8_t(((w0) >> 24) & 0xFFu), \
+    uint8_t((w1) & 0xFFu), uint8_t(((w1) >> 8) & 0xFFu), uint8_t(((w1) >> 16) & 0xFFu), uint8_t(((w1) >> 24) & 0xFFu), \
+    uint8_t((w2) & 0xFFu), uint8_t(((w2) >> 8) & 0xFFu), uint8_t(((w2) >> 16) & 0xFFu), uint8_t(((w2) >> 24) & 0xFFu), \
+    uint8_t((w3) & 0xFFu), uint8_t(((w3) >> 8) & 0xFFu), uint8_t(((w3) >> 16) & 0xFFu), uint8_t(((w3) >> 24) & 0xFFu)
+
+constant uint8_t kHix2V7E2m1Lut16[16] = {
+    HIX2_UNPACK16_U8(HIX2_HI2V7_E2M1_LUT_W0, HIX2_HI2V7_E2M1_LUT_W1, HIX2_HI2V7_E2M1_LUT_W2, HIX2_HI2V7_E2M1_LUT_W3)
+};
+constant uint8_t kHix2V7W4nlLut16[16] = {
+    HIX2_UNPACK16_U8(HIX2_HI2V7_W4NL_LUT_W0, HIX2_HI2V7_W4NL_LUT_W1, HIX2_HI2V7_W4NL_LUT_W2, HIX2_HI2V7_W4NL_LUT_W3)
+};
+#undef HIX2_UNPACK16_U8
+
 static inline void hix2_v7_decode_w4nl_8(
     uint32_t w,
+    bool use_default_lut,
     uint32_t lut0,
     uint32_t lut1,
     uint32_t lut2,
     uint32_t lut3,
     thread uint32_t& q03,
     thread uint32_t& q47) {
-    const uint32_t m_e = w & 0x07070707u;
-    const uint32_t s_e = ((w >> 1) & 0x04040404u) | 0x03020100u;
-    const uint32_t q_e = hix2_metal_v_perm_lut(
-        hix2_metal_v_perm_lut(lut3, lut2, m_e),
-        hix2_metal_v_perm_lut(lut1, lut0, m_e),
-        s_e);
-
-    const uint32_t m_o = (w >> 4) & 0x07070707u;
-    const uint32_t s_o = ((w >> 5) & 0x04040404u) | 0x03020100u;
-    const uint32_t q_o = hix2_metal_v_perm_lut(
-        hix2_metal_v_perm_lut(lut3, lut2, m_o),
-        hix2_metal_v_perm_lut(lut1, lut0, m_o),
-        s_o);
-
-    q03 = hix2_metal_v_perm_lut(q_o, q_e, 0x05010400u);
-    q47 = hix2_metal_v_perm_lut(q_o, q_e, 0x07030602u);
+    uint32_t q_e, q_o;
+    if (use_default_lut) {
+        q_e = hix2_metal_lut_u8x4(kHix2V7W4nlLut16, w & 0x0F0F0F0Fu);
+        q_o = hix2_metal_lut_u8x4(kHix2V7W4nlLut16, (w >> 4) & 0x0F0F0F0Fu);
+    } else {
+        const uint32_t m_e = w & 0x07070707u;
+        const uint32_t s_e = ((w >> 1) & 0x04040404u) | 0x03020100u;
+        q_e = hix2_metal_v_perm_lut(
+            hix2_metal_v_perm_lut(lut3, lut2, m_e),
+            hix2_metal_v_perm_lut(lut1, lut0, m_e),
+            s_e);
+        const uint32_t m_o = (w >> 4) & 0x07070707u;
+        const uint32_t s_o = ((w >> 5) & 0x04040404u) | 0x03020100u;
+        q_o = hix2_metal_v_perm_lut(
+            hix2_metal_v_perm_lut(lut3, lut2, m_o),
+            hix2_metal_v_perm_lut(lut1, lut0, m_o),
+            s_o);
+    }
+    // Byte interleave q_e[0,1,2,3] & q_o[0,1,2,3] -> {e0,o0,e1,o1} & {e2,o2,e3,o3}.
+    q03 = as_type<uint32_t>(uchar4(
+        uint8_t(q_e), uint8_t(q_o), uint8_t(q_e >> 8), uint8_t(q_o >> 8)));
+    q47 = as_type<uint32_t>(uchar4(
+        uint8_t(q_e >> 16), uint8_t(q_o >> 16), uint8_t(q_e >> 24), uint8_t(q_o >> 24)));
 }
 
 static inline uint32_t hix2_v7_decode_mxfp_e2m1_4(uint32_t x24, uint32_t phase) {
     const uint32_t a = mul24(x24 & 0xFFFFFFu, kHix2V7U24K0[phase & 3u]);
-    const uint32_t m_sel = (a >> 4) & 0x07070707u;
-    const uint32_t lo = hix2_metal_v_perm_lut(HIX2_HI2V7_E2M1_LUT_W1, HIX2_HI2V7_E2M1_LUT_W0, m_sel);
-    const uint32_t hi = hix2_metal_v_perm_lut(HIX2_HI2V7_E2M1_LUT_W3, HIX2_HI2V7_E2M1_LUT_W2, m_sel);
-    const uint32_t s_sel = ((a >> 5) & 0x04040404u) | 0x03020100u;
-    return hix2_metal_v_perm_lut(hi, lo, s_sel);
+    return hix2_metal_lut_u8x4(kHix2V7E2m1Lut16, (a >> 4) & 0x0F0F0F0Fu);
 }
 
 static inline uint32_t hix2_v7_decode_draft_u2_4(uint32_t w, uint32_t shift_bits) {
@@ -196,11 +214,8 @@ static inline void hix2_v7_store_out_elem(
 
 static inline uint32_t hix2_v7_decode_p3_f1_d12(uint32_t x_win, uint32_t fw1, uint32_t k) {
     const uint32_t a = hix2_v6_umul24(x_win, k);
-    const uint32_t ia = (a >> 5) & 0x07070707u;
-    const uint32_t ib = (a >> 1) & 0x07070707u;
-    const uint32_t va = hix2_metal_v_perm_lut(kHix2V6P3Lut[1], kHix2V6P3Lut[0], ia);
-    const uint32_t vb = hix2_metal_v_perm_lut(kHix2V6P3Lut[3], kHix2V6P3Lut[2], ib);
-    return ((va + vb + fw1 * 24u) - 0x0C0C0C0Cu) ^ 0x80808080u;
+    const uint32_t vsum = hix2_metal_lut_u8x4(kHix2V6P3Sum128, (a >> 1) & 0x77777777u);
+    return ((vsum + fw1 * 24u) - 0x0C0C0C0Cu) ^ 0x80808080u;
 }
 
 static inline void hix2_v7_decode_v6_tri_pair(
@@ -325,10 +340,11 @@ static inline void hix2_v7_decode_tile_pair_for_lane(
     thread uint32_t& q03,
     thread uint32_t& q47) {
     if (cid == HIX2_HI2V7_CID_W4NL_PERM) {
-        uint32_t l0, l1, l2, l3;
-        hix2_v7_load_lut_words(desc, l0, l1, l2, l3);
+        const bool has_custom_lut = ((desc->flags & HIX2_HI2V7_FLAG_HAS_W4NL_LUT) != 0u);
+        uint32_t l0 = 0u, l1 = 0u, l2 = 0u, l3 = 0u;
+        if (has_custom_lut) hix2_v7_load_lut_words(desc, l0, l1, l2, l3);
         const uint32_t w = hix2_v7_load_word(codes, is_soa, 32u, kt, rt, n_rt, lane);
-        hix2_v7_decode_w4nl_8(w, l0, l1, l2, l3, q03, q47);
+        hix2_v7_decode_w4nl_8(w, !has_custom_lut, l0, l1, l2, l3, q03, q47);
     } else if (cid == HIX2_HI2V7_CID_MXFP_E2M1_K2) {
         const uint32_t tw = hix2_v7_load_word(codes, is_soa, 16u, kt, rt, n_rt, lane);
         const uint32_t t0 = lane << 1;

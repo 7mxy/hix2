@@ -163,7 +163,7 @@ pub const FitqKernels = struct {
         dev_idx: u32,
         hsaco_dir: []const u8,
     ) !FitqKernels {
-        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq_quant.hsaco");
+        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq2_quant.hsaco");
         var out: FitqKernels = .{
             .loaded = true,
             .quant_a8 = try device.getKernel(mod, "hix2_fitq_quant_a8"),

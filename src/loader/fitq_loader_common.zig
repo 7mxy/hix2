@@ -185,32 +185,7 @@ pub fn findFirstFitq1RecordName(ff: *const fitq.FitqFile, candidates: []const []
     return error.MissingFitqTensor;
 }
 
-pub fn decodeExactDataToF32Alloc(allocator: std.mem.Allocator, dtype: fitq.ExactDType, data: []const u8, elems: usize) ![]f32 {
-    const bsz = dtype.byteSize();
-    if (data.len < elems * bsz) return error.InvalidFitqShape;
-    const out = try allocator.alloc(f32, elems);
-    errdefer allocator.free(out);
-    for (0..elems) |i| {
-        const p = data[i * bsz ..];
-        out[i] = switch (dtype) {
-            .BOOL, .U8 => @floatFromInt(p[0]),
-            .I8 => @floatFromInt(@as(i8, @bitCast(p[0]))),
-            .F8_E4M3 => fitq.f8E4M3ToF32(p[0]),
-            .F8_E5M2 => fitq.f8E5M2ToF32(p[0]),
-            .U16 => @floatFromInt(std.mem.readInt(u16, p[0..2], .little)),
-            .I16 => @floatFromInt(std.mem.readInt(i16, p[0..2], .little)),
-            .F16 => fitq.f16ToF32(std.mem.readInt(u16, p[0..2], .little)),
-            .BF16 => fitq.bf16ToF32(std.mem.readInt(u16, p[0..2], .little)),
-            .U32 => @floatFromInt(std.mem.readInt(u32, p[0..4], .little)),
-            .I32 => @floatFromInt(std.mem.readInt(i32, p[0..4], .little)),
-            .F32 => @bitCast(std.mem.readInt(u32, p[0..4], .little)),
-            .U64 => @floatFromInt(std.mem.readInt(u64, p[0..8], .little)),
-            .I64 => @floatFromInt(std.mem.readInt(i64, p[0..8], .little)),
-            .F64 => @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, p[0..8], .little)))),
-        };
-    }
-    return out;
-}
+pub const decodeExactDataToF32Alloc = fitq.FitqFile.decodeExactDataToF32Alloc;
 
 pub fn decodeInt8RowToF32Alloc(
     allocator: std.mem.Allocator,
@@ -1399,18 +1374,7 @@ pub const Fitq2Kernels = struct {
         return out;
     }
 
-    pub fn load(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        device: hal.DeviceHAL,
-        dev_idx: u32,
-        hsaco_dir: []const u8,
-    ) !Fitq2Kernels {
-        const mod_name = if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET)
-            "fitq2_metal.metallib"
-        else
-            "fitq2_quant.hsaco";
-        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, mod_name);
+    pub fn loadFromModule(device: hal.DeviceHAL, mod: hal.ModuleHandle) !Fitq2Kernels {
         var fk: Fitq2Kernels = .{
             .loaded = true,
             .quant_a8_blk128 = try device.getKernel(mod, "hix2_fitq2_quant_a8_blk128"),
@@ -1437,6 +1401,21 @@ pub const Fitq2Kernels = struct {
         fk.v4_hi = try loadCodeSuite(device, mod, "v4_hi", true, true);
         fk.has_v4_split = true;
         return fk;
+    }
+
+    pub fn load(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        hsaco_dir: []const u8,
+    ) !Fitq2Kernels {
+        const mod_name = if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET)
+            "fitq2_metal.metallib"
+        else
+            "fitq2_quant.hsaco";
+        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, mod_name);
+        return try loadFromModule(device, mod);
     }
 };
 

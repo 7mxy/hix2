@@ -1052,34 +1052,44 @@ pub const FitqFile = struct {
         return out;
     }
 
+    pub fn decodeExactDataToF32Alloc(
+        allocator: std.mem.Allocator,
+        dtype: ExactDType,
+        data: []const u8,
+        elems: usize,
+    ) ![]f32 {
+        const bsz = dtype.byteSize();
+        if (data.len < elems * bsz) return error.InvalidFitqShape;
+        const out = try allocator.alloc(f32, elems);
+        errdefer allocator.free(out);
+        for (0..elems) |i| {
+            const p = data[i * bsz ..];
+            out[i] = switch (dtype) {
+                .BOOL => if (p[0] == 0) 0.0 else if (p[0] == 1) 1.0 else return error.InvalidFitqBoolByte,
+                .U8 => @floatFromInt(p[0]),
+                .I8 => @floatFromInt(@as(i8, @bitCast(p[0]))),
+                .U16 => @floatFromInt(std.mem.readInt(u16, p[0..2], .little)),
+                .I16 => @floatFromInt(std.mem.readInt(i16, p[0..2], .little)),
+                .U32 => @floatFromInt(std.mem.readInt(u32, p[0..4], .little)),
+                .I32 => @floatFromInt(std.mem.readInt(i32, p[0..4], .little)),
+                .U64 => @floatFromInt(std.mem.readInt(u64, p[0..8], .little)),
+                .I64 => @floatFromInt(std.mem.readInt(i64, p[0..8], .little)),
+                .F16 => f16ToF32(std.mem.readInt(u16, p[0..2], .little)),
+                .BF16 => bf16ToF32(std.mem.readInt(u16, p[0..2], .little)),
+                .F32 => @bitCast(std.mem.readInt(u32, p[0..4], .little)),
+                .F64 => @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, p[0..8], .little)))),
+                .F8_E4M3 => f8E4M3ToF32(p[0]),
+                .F8_E5M2 => f8E5M2ToF32(p[0]),
+            };
+        }
+        return out;
+    }
+
     pub fn decodeExactToF32(self: *const FitqFile, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
         const rec = try self.requireRecord(name);
         if (rec.payload != .exact) return error.UnexpectedFitqKind;
         const ex = rec.payload.exact;
-        const n: usize = @intCast(rec.numel());
-        const bytes = self.partBytes(ex.data);
-        const out = try allocator.alloc(f32, n);
-        errdefer allocator.free(out);
-        for (0..n) |i| {
-            out[i] = switch (ex.dtype) {
-                .BOOL => if (bytes[i] == 0) 0.0 else if (bytes[i] == 1) 1.0 else return error.InvalidFitqBoolByte,
-                .U8 => @floatFromInt(bytes[i]),
-                .I8 => @floatFromInt(@as(i8, @bitCast(bytes[i]))),
-                .U16 => @floatFromInt(std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little)),
-                .I16 => @floatFromInt(std.mem.readInt(i16, bytes[i * 2 ..][0..2], .little)),
-                .U32 => @floatFromInt(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little)),
-                .I32 => @floatFromInt(std.mem.readInt(i32, bytes[i * 4 ..][0..4], .little)),
-                .U64 => @floatFromInt(std.mem.readInt(u64, bytes[i * 8 ..][0..8], .little)),
-                .I64 => @floatFromInt(std.mem.readInt(i64, bytes[i * 8 ..][0..8], .little)),
-                .F16 => f16ToF32(std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little)),
-                .BF16 => bf16ToF32(std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little)),
-                .F32 => @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little)),
-                .F64 => @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, bytes[i * 8 ..][0..8], .little)))),
-                .F8_E4M3 => f8E4M3ToF32(bytes[i]),
-                .F8_E5M2 => f8E5M2ToF32(bytes[i]),
-            };
-        }
-        return out;
+        return try decodeExactDataToF32Alloc(allocator, ex.dtype, self.partBytes(ex.data), @intCast(rec.numel()));
     }
 
     /// Decodes rows `[row_start, row_end)` of an `int8row` or `packedrow` lookup table to f32.

@@ -1042,8 +1042,14 @@ pub const Ds41Kernels = struct {
             }, .allow_missing);
         } else |_| {}
 
-        if (qmode == .fitq2 and fitq2_experts.groupedPrefillEnabled()) {
-            out.qwen4_moe_sort_tiles_1cta = try fitq2_experts.loadGroupedSortKernel(allocator, io, device, dev_idx, hsaco_dir);
+        if (qmode == .fitq2) {
+            const grouped_prefill = fitq2_experts.groupedPrefillEnabled();
+            const grouped_verify = fitq2_experts.groupedVerifyEnabled();
+            if (grouped_prefill or grouped_verify) {
+                const module = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
+                if (grouped_prefill) out.qwen4_moe_sort_tiles_1cta = try device.getKernel(module, "hix2_qwen4_moe_sort_tiles_1cta");
+                if (grouped_verify) out.qwen4_moe_group_small_m = try device.getKernel(module, "hix2_qwen4_moe_group_small_m");
+            }
         }
 
         if (qmode == .hi2_v6 or qmode == .trellismx) {
@@ -4258,18 +4264,28 @@ pub const Runner = struct {
                     }
                 }
                 const forward = if (rk.fitq2_expert_forward) |*state| state else return error.MissingFitq2Kernels;
-                const grouped_tiles: ?fitq2_experts.GroupedTiles = grouped: {
-                    if (m_tokens <= 8) break :grouped null;
-                    const sort = rk.k.qwen4_moe_sort_tiles_1cta orelse break :grouped null;
+                const dispatch: fitq2_experts.Dispatch = mode: {
+                    if (m_tokens <= 8) {
+                        const sort = rk.k.qwen4_moe_group_small_m orelse break :mode .routed;
+                        if (m_tokens < 2 or pairs > 128) break :mode .routed;
+                        const groups: fitq2_experts.VerifyGroups = .{
+                            .groups_va = rk.moe_groups_va,
+                            .num_uniq_va = rk.moe_num_uniq_va,
+                            .tokens = m_tokens,
+                        };
+                        try groups.sort(self.device, rk.q, sort, rids_va, tk, bank.n_experts_local);
+                        break :mode .{ .grouped_verify = groups };
+                    }
+                    const sort = rk.k.qwen4_moe_sort_tiles_1cta orelse break :mode .routed;
                     const tiles: fitq2_experts.GroupedTiles = .{
                         .sorted_ids_va = rk.moe_sorted_ids_va,
                         .cta_info_va = rk.moe_cta_info_va,
                         .num_ctas_va = rk.moe_n_cta_va,
                     };
                     try tiles.sort(self.device, rk.q, sort, rids_va, m_tokens, tk, bank.n_experts_local);
-                    break :grouped tiles;
+                    break :mode .{ .grouped_prefill = tiles };
                 };
-                try forward.submit(self.device, rk.q, bank, rk.norm_out_va, rids_va, rk.routed_out_va, m_tokens, tk, h, inter_loc, clamp_lim, grouped_tiles);
+                try forward.submit(self.device, rk.q, bank, rk.norm_out_va, rids_va, rk.routed_out_va, m_tokens, tk, h, inter_loc, clamp_lim, dispatch);
             },
             .trellismx => |tb| {
                 try self.sub(rk, rk.k.trellis_input_boundary_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInputArgs{

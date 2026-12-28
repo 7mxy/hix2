@@ -129,6 +129,11 @@ pub fn decodeStageEnabled() bool {
     return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_decode_stage) orelse "0");
 }
 
+pub fn groupedVerifyEnabled() bool {
+    const env = @import("util").env;
+    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_grouped_verify) orelse "0");
+}
+
 pub fn decodeStageTableBytes(experts: usize) usize {
     return experts * @sizeOf(abi.Hix2Ds41Fitq2DecodePage) + 64;
 }
@@ -242,6 +247,41 @@ pub const GroupedTiles = struct {
     }
 };
 
+pub const VerifyGroups = struct {
+    groups_va: u64,
+    num_uniq_va: u64,
+    tokens: u32,
+
+    pub fn sort(
+        self: VerifyGroups,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernel: hal.KernelDesc,
+        eids_va: u64,
+        top_k: u32,
+        expert_count: u32,
+    ) !void {
+        std.debug.assert(self.tokens >= 2 and self.tokens <= 8 and self.tokens * top_k <= 128);
+        const args: abi.Hix2Qwen4MoeGroupSmallMArgs = .{
+            .router_ids_va = eids_va,
+            .groups_va = self.groups_va,
+            .num_uniq_va = self.num_uniq_va,
+            .pairs = self.tokens * top_k,
+            .top_k = top_k,
+            .expert_mod = expert_count,
+            // Match the GEMV's four- or six-row accumulation block.
+            .pad = if (self.tokens <= 4) 1 else 2,
+        };
+        try device.submitKernelEx(q, kernel, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    }
+};
+
+pub const Dispatch = union(enum) {
+    routed,
+    grouped_prefill: GroupedTiles,
+    grouped_verify: VerifyGroups,
+};
+
 pub const Forward = struct {
     kernels: fitq.Fitq2Kernels,
     input: fitq2_projection.Scratch,
@@ -278,7 +318,7 @@ pub const Forward = struct {
         hidden: u32,
         inter: u32,
         limit: f32,
-        grouped_tiles: ?GroupedTiles,
+        dispatch: Dispatch,
     ) !void {
         const pairs = tokens * top_k;
         const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
@@ -309,7 +349,7 @@ pub const Forward = struct {
             .x_src_div = top_k,
             .out_f32 = 0,
             .use_slc = 0,
-        }, grouped_tiles, opts);
+        }, dispatch, opts);
 
         const swiglu: abi.Hix2FitqClampedSwigluQuantA8Args = .{
             .swiglu = .{
@@ -342,7 +382,7 @@ pub const Forward = struct {
             .x_src_div = 1,
             .out_f32 = 0,
             .use_slc = 0,
-        }, grouped_tiles, opts);
+        }, dispatch, opts);
         const unrot: abi.Hix2FitqUnrotOutArgs = .{
             .y_va = output_va,
             .out_signs_va = 0,
@@ -364,7 +404,7 @@ pub const Forward = struct {
         q: hal.QueueHandle,
         codes: u32,
         args: abi.Hix2FitqGemvA8Args,
-        grouped_tiles: ?GroupedTiles,
+        dispatch: Dispatch,
         opts: hal.DispatchOpts,
     ) !void {
         var pending = codes;
@@ -373,16 +413,16 @@ pub const Forward = struct {
             .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi },
         }) |group| {
             // Preserve the decode launches while measuring grouped prefill independently.
-            if (grouped_tiles == null and group.mask == fitq.FITQ2_V4_HI_CODE_MASK) break;
+            if (dispatch == .routed and group.mask == fitq.FITQ2_V4_HI_CODE_MASK) break;
             if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
-                try submitMatmul(device, q, group.kernels, args, grouped_tiles, opts);
+                try submitMatmul(device, q, group.kernels, args, dispatch, opts);
                 pending &= ~group.mask;
             }
         }
         while (pending != 0) {
             const code = @ctz(pending);
             pending &= pending - 1;
-            try submitMatmul(device, q, self.kernels.forCode(code), args, grouped_tiles, opts);
+            try submitMatmul(device, q, self.kernels.forCode(code), args, dispatch, opts);
         }
     }
 
@@ -391,10 +431,28 @@ pub const Forward = struct {
         q: hal.QueueHandle,
         kernels: fitq.Fitq2CodeKernels,
         args: abi.Hix2FitqGemvA8Args,
-        grouped_tiles: ?GroupedTiles,
+        dispatch: Dispatch,
         opts: hal.DispatchOpts,
     ) !void {
-        if (grouped_tiles) |tiles| {
+        if (dispatch == .grouped_verify) {
+            const groups = dispatch.grouped_verify;
+            const gemv: abi.Hix2FitqGemvA8GroupedArgs = .{
+                .x_i8_va = args.x_i8_va,
+                .x_sc_va = args.x_sc_va,
+                .x_sum_va = args.x_sum_va,
+                .desc_va = args.desc_va,
+                .groups_va = groups.groups_va,
+                .num_uniq_va = groups.num_uniq_va,
+                .out_va = args.out_va,
+                .out_stride = args.out_stride,
+                .out_f32 = args.out_f32,
+                .use_slc = args.use_slc,
+                .x_is_pid = @intFromBool(args.x_src_div == 1),
+            };
+            const kernel = kernels.selectGroupedKernel(true, false, groups.tokens);
+            try device.submitKernelEx(q, kernel, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
+        } else if (dispatch == .grouped_prefill) {
+            const tiles = dispatch.grouped_prefill;
             const gemm: abi.Hix2FitqGemmA8Args = .{
                 .x_i8_va = args.x_i8_va,
                 .x_sc_va = args.x_sc_va,

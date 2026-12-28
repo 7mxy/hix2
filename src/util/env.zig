@@ -105,6 +105,7 @@ pub const Names = struct {
     pub const dsv41_kv_i8: [:0]const u8 = "HIX2_DSV41_KV_I8";
     pub const ds41_fitq2_stage_prefill: [:0]const u8 = "HIX2_DS41_FITQ2_STAGE_PREFILL";
     pub const ds41_fitq2_decode_stage: [:0]const u8 = "HIX2_DS41_FITQ2_DECODE_STAGE";
+    pub const ds41_fitq2_grouped_verify: [:0]const u8 = "HIX2_DS41_FITQ2_GROUPED_VERIFY";
     pub const dsv41_mega: [:0]const u8 = "HIX2_DSV41_MEGA";
     pub const kir_prefetch: [:0]const u8 = "HIX2_KIR_PREFETCH";
     pub const dsv41_prefill_profile: [:0]const u8 = "HIX2_DSV41_PREFILL_PROFILE";
@@ -182,6 +183,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.dsv41_kv_i8, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 per-32 compressed main KV + split-K MQA8 MLA on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.ds41_fitq2_stage_prefill, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Stage RAM-resident FITQ2 experts into alternating VRAM banks during prefill" },
     .{ .name = Names.ds41_fitq2_decode_stage, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Stage routed FITQ2 experts in the idle prefill bank on small decode or verify batches" },
+    .{ .name = Names.ds41_fitq2_grouped_verify, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Reuse FITQ2 expert weights across rows of small multi-token verification batches" },
     .{ .name = Names.dsv41_mega, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Persistent Wave32 decode megakernel on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_prefill_profile, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Print per-phase chunk latency breakdown (incl. AR1/AR2) for prefill chunks m>=16 (opt-in)" },
     .{ .name = Names.w4a4_prefill, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Opt-in W4A4 prefill GEMM (v_dot8_i32_i4 on gfx1030, v_wmma_iu4 on gfx1100; default OFF)" },

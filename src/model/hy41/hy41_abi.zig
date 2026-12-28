@@ -216,6 +216,66 @@ comptime {
     if (@offsetOf(Hix2Hy41MlaArgs, "pad0") != 124) @compileError("Hix2Hy41MlaArgs.pad0 offset mismatch");
 }
 
+/// Multi-CTA split-K arguments for Gated MLA decode attention (matches Hix2Hy41MlaArgs layout plus partial_va/n_splits).
+/// Source: `abi/hy41/hix2_hy41_abi.h`
+pub const Hix2Hy41MlaSplitArgs = extern struct {
+    q_abs_va: u64 = 0,
+    q_nope_va: u64 = 0,
+    q_rope_va: u64 = 0,
+    kv_cache_va: u64 = 0,
+    kv_b_va: u64 = 0,
+    indices_i32_va: u64 = 0,
+    sink_f32_va: u64 = 0,
+    gate_va: u64 = 0,
+    out_va: u64 = 0,
+    kv_scale_va: u64 = 0,
+    m_tokens: u32 = 0,
+    n_heads: u32 = 0,
+    k_len: u32 = 0,
+    kv_lora: u32 = 0,
+    qk_nope: u32 = 0,
+    qk_rope: u32 = 0,
+    v_dim: u32 = 0,
+    scale: f32 = 0.0,
+    is_ring: u32 = 0,
+    ring_start: u32 = 0,
+    kv_is_int8: u32 = 0,
+    pad0: u32 = 0,
+    partial_va: u64 = 0,
+    n_splits: u32 = 0,
+    pad1: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Hix2Hy41MlaSplitArgs) != 144) @compileError("Hix2Hy41MlaSplitArgs size mismatch");
+    if (@alignOf(Hix2Hy41MlaSplitArgs) != 8) @compileError("Hix2Hy41MlaSplitArgs align mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "q_abs_va") != 0) @compileError("Hix2Hy41MlaSplitArgs.q_abs_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "q_nope_va") != 8) @compileError("Hix2Hy41MlaSplitArgs.q_nope_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "q_rope_va") != 16) @compileError("Hix2Hy41MlaSplitArgs.q_rope_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "kv_cache_va") != 24) @compileError("Hix2Hy41MlaSplitArgs.kv_cache_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "kv_b_va") != 32) @compileError("Hix2Hy41MlaSplitArgs.kv_b_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "indices_i32_va") != 40) @compileError("Hix2Hy41MlaSplitArgs.indices_i32_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "sink_f32_va") != 48) @compileError("Hix2Hy41MlaSplitArgs.sink_f32_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "gate_va") != 56) @compileError("Hix2Hy41MlaSplitArgs.gate_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "out_va") != 64) @compileError("Hix2Hy41MlaSplitArgs.out_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "kv_scale_va") != 72) @compileError("Hix2Hy41MlaSplitArgs.kv_scale_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "m_tokens") != 80) @compileError("Hix2Hy41MlaSplitArgs.m_tokens offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "n_heads") != 84) @compileError("Hix2Hy41MlaSplitArgs.n_heads offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "k_len") != 88) @compileError("Hix2Hy41MlaSplitArgs.k_len offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "kv_lora") != 92) @compileError("Hix2Hy41MlaSplitArgs.kv_lora offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "qk_nope") != 96) @compileError("Hix2Hy41MlaSplitArgs.qk_nope offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "qk_rope") != 100) @compileError("Hix2Hy41MlaSplitArgs.qk_rope offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "v_dim") != 104) @compileError("Hix2Hy41MlaSplitArgs.v_dim offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "scale") != 108) @compileError("Hix2Hy41MlaSplitArgs.scale offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "is_ring") != 112) @compileError("Hix2Hy41MlaSplitArgs.is_ring offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "ring_start") != 116) @compileError("Hix2Hy41MlaSplitArgs.ring_start offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "kv_is_int8") != 120) @compileError("Hix2Hy41MlaSplitArgs.kv_is_int8 offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "pad0") != 124) @compileError("Hix2Hy41MlaSplitArgs.pad0 offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "partial_va") != 128) @compileError("Hix2Hy41MlaSplitArgs.partial_va offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "n_splits") != 136) @compileError("Hix2Hy41MlaSplitArgs.n_splits offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaSplitArgs, "pad1") != 140) @compileError("Hix2Hy41MlaSplitArgs.pad1 offset mismatch");
+}
+
 /// Configurable-eps FP32-accum RMSNorm (1e-5 backbone / FLT_EPSILON Engram).
 /// Source: `abi/hy41/hix2_hy41_abi.h`
 pub const Hix2Hy41RmsNormArgs = extern struct {
@@ -552,10 +612,12 @@ pub const Hy41MlaBundle = BundleMeta{
         .{ .field_name = "mrope_tail64", .symbol = "hix2_hy41_mrope_interleaved_tail64", .required = true },
         .{ .field_name = "absorb_q", .symbol = "hix2_hy41_mla_absorb_q", .required = true },
         .{ .field_name = "sparse_attn", .symbol = "hix2_hy41_mla_sparse_attn", .required = true },
+        .{ .field_name = "sparse_attn_split", .symbol = "hix2_hy41_mla_sparse_attn_split", .required = false },
+        .{ .field_name = "sparse_attn_reduce", .symbol = "hix2_hy41_mla_sparse_attn_reduce", .required = false },
         .{ .field_name = "proj_gate", .symbol = "hix2_hy41_mla_proj_gate", .required = true },
         .{ .field_name = "rmsnorm", .symbol = "hix2_hy41_rmsnorm", .required = true },
     },
-    .structs = &.{"Hix2Hy41MropeArgs", "Hix2Hy41MlaArgs", "Hix2Hy41RmsNormArgs"},
+    .structs = &.{"Hix2Hy41MropeArgs", "Hix2Hy41MlaArgs", "Hix2Hy41MlaSplitArgs", "Hix2Hy41RmsNormArgs"},
 };
 
 pub const Hy41IndexerBundle = BundleMeta{

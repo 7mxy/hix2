@@ -5,6 +5,7 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_kir_math.h"
+#include "hix2_kir_mma.h"
 #include "hix2_kir_reduce.h"
 
 // FP32 gated pooling of `compress_ratio` token keys -> one compressed group key [head_dim].
@@ -85,23 +86,68 @@ void hix2_hy41_indexer_score_16h(Hix2Hy41IndexerArgs a) {
     const uint32_t lane = tid & 31u;
     const uint32_t g = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
     const uint32_t m = static_cast<uint32_t>(blockIdx.y);
-    if (g >= a.n_groups || m >= a.m_tokens) return;
+    if (m >= a.m_tokens) return;
 
     const uint32_t D = a.head_dim;
     const uint32_t H = a.n_heads;
     const uint32_t q_pos = a.query_pos_base + m;
     const uint32_t own_grp = q_pos / a.compress_ratio;
     G_PTR(float) scores = reinterpret_cast<G_PTR(float)>(a.scores_f32_va) + static_cast<uint64_t>(m) * a.n_groups;
+    const float scale = rsqrtf(static_cast<float>(H)) * rsqrtf(static_cast<float>(D));
+    G_CPTR(uint16_t) q_base = reinterpret_cast<G_CPTR(uint16_t)>(a.q_idx_va) + static_cast<uint64_t>(m) * H * D;
+    G_CPTR(uint16_t) hw = reinterpret_cast<G_CPTR(uint16_t)>(a.head_w_va) + static_cast<uint64_t>(m) * H;
+
+    // Fast Wave32 path for D=128, H<=16: cooperatively stage q_idx + head_w*scale once in LDS
+    // (before any divergent early exit), load k_grp[g] ONCE per lane via uint2 (16x fewer global
+    // key loads), and compute inner products with packed v_dot2_f32_f16 (kir_dot2_f16).
+    const bool fast_d128 = (D == 128u) && (H <= 16u) &&
+        ((a.k_grp_va & 7ull) == 0ull) && ((a.q_idx_va & 15ull) == 0ull);
+    if (fast_d128) {
+        __shared__ __attribute__((aligned(16))) uint32_t s_q[16][64];
+        __shared__ float s_hw[16];
+
+        const uint32_t total_q4 = H * 16u;  // 16 uint4s (128 f16) per head
+        G_CPTR(uint4) q4_g = reinterpret_cast<G_CPTR(uint4)>(q_base);
+        uint4* sq4 = reinterpret_cast<uint4*>(&s_q[0][0]);
+        for (uint32_t idx = tid; idx < total_q4; idx += 128u) {
+            sq4[idx] = q4_g[idx];
+        }
+        if (tid < H) {
+            s_hw[tid] = hix2_kir::f16_bits_to_f32(hw[tid]) * scale;
+        }
+        __syncthreads();
+
+        if (g >= a.n_groups) return;
+        if (g >= own_grp) {
+            if (lane == 0u) scores[g] = -3.402823466e+38f;
+            return;
+        }
+
+        G_CPTR(uint2) kg_v2 = reinterpret_cast<G_CPTR(uint2)>(
+            reinterpret_cast<G_CPTR(uint16_t)>(a.k_grp_va) + static_cast<uint64_t>(g) * 128u);
+        const uint2 kg = kg_v2[lane];
+        float total = 0.0f;
+        for (uint32_t h = 0u; h < H; ++h) {
+            const uint2 qv = *reinterpret_cast<const uint2*>(&s_q[h][lane * 2u]);
+            float dot = hix2_kir::kir_dot2_f16(qv.x, kg.x, 0.0f);
+            dot = hix2_kir::kir_dot2_f16(qv.y, kg.y, dot);
+            dot = hix2_kir::wave_sum_f32(dot);
+            if (lane == 0u) {
+                const float r = (dot > 0.0f) ? dot : 0.0f;
+                total = fmaf(s_hw[h], r, total);
+            }
+        }
+        if (lane == 0u) scores[g] = total;
+        return;
+    }
+
+    if (g >= a.n_groups) return;
     if (g >= own_grp) {
         if (lane == 0u) scores[g] = -3.402823466e+38f;
         return;
     }
 
-    const float scale = rsqrtf(static_cast<float>(H)) * rsqrtf(static_cast<float>(D));
     G_CPTR(uint16_t) kg = reinterpret_cast<G_CPTR(uint16_t)>(a.k_grp_va) + static_cast<uint64_t>(g) * D;
-    G_CPTR(uint16_t) q_base = reinterpret_cast<G_CPTR(uint16_t)>(a.q_idx_va) + static_cast<uint64_t>(m) * H * D;
-    G_CPTR(uint16_t) hw = reinterpret_cast<G_CPTR(uint16_t)>(a.head_w_va) + static_cast<uint64_t>(m) * H;
-
     float total = 0.0f;
     for (uint32_t h = 0u; h < H; ++h) {
         G_CPTR(uint16_t) qh = q_base + static_cast<uint64_t>(h) * D;

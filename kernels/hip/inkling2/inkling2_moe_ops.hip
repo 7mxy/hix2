@@ -25,10 +25,11 @@ void hix2_moe_router_topk8_f32(
     float route_scale,
     uint32_t pad) {
     (void)pad;
+    __shared__ __attribute__((aligned(16))) uint16_t lds_x[4096];
     __shared__ float lds_scores[256];
 
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
-    if (t >= m_tokens || num_experts == 0u || num_experts > 256u || top_k == 0u) {
+    if (t >= m_tokens || num_experts == 0u || num_experts > 256u || top_k == 0u || top_k > num_experts) {
         return;
     }
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
@@ -36,9 +37,28 @@ void hix2_moe_router_topk8_f32(
     const uint32_t lane = tid & (kWave - 1u);
     G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(x)) + static_cast<uint64_t>(t) * hidden_size;
 
-    hix2_kir_moe_router::sigmoid_router_scores_wave<false>(
-        x_row, reinterpret_cast<uint64_t>(w_router), lds_scores,
-        hidden_size, num_experts, wave, kRouterWaves, lane);
+    if (hidden_size <= 4096u) {
+        if ((hidden_size & 7u) == 0u && (reinterpret_cast<uint64_t>(x_row) & 15ull) == 0ull) {
+            const uint32_t h8 = hidden_size >> 3;
+            G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_row);
+            uint4* lx4 = reinterpret_cast<uint4*>(lds_x);
+            for (uint32_t i = tid; i < h8; i += kRouterThreads) {
+                lx4[i] = x4[i];
+            }
+        } else {
+            for (uint32_t h = tid; h < hidden_size; h += kRouterThreads) {
+                lds_x[h] = x_row[h];
+            }
+        }
+        __syncthreads();
+        hix2_kir_moe_router::sigmoid_router_scores_wave<true>(
+            lds_x, reinterpret_cast<uint64_t>(w_router), lds_scores,
+            hidden_size, num_experts, wave, kRouterWaves, lane);
+    } else {
+        hix2_kir_moe_router::sigmoid_router_scores_wave<false>(
+            x_row, reinterpret_cast<uint64_t>(w_router), lds_scores,
+            hidden_size, num_experts, wave, kRouterWaves, lane);
+    }
     __syncthreads();
 
     if (wave == 0u) {
@@ -46,7 +66,7 @@ void hix2_moe_router_topk8_f32(
         const uint64_t out_off = static_cast<uint64_t>(t) * top_k;
         G_PTR(uint32_t) out_ids_g = reinterpret_cast<G_PTR(uint32_t)>(reinterpret_cast<uint64_t>(out_ids)) + out_off;
         G_PTR(float) out_wts_g = reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(out_weights)) + out_off;
-        hix2_kir_moe_router::topk_select_lds_wave32<true, true>(
+        hix2_kir_moe_router::topk_select_reg_wave32<true, true>(
             lds_scores, bias_g, out_ids_g, out_wts_g, num_experts, top_k, lane, 0u, route_scale);
     }
 }

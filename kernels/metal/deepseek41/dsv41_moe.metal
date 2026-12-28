@@ -145,6 +145,56 @@ kernel void hix2_ds41_router_p1(
     }
 }
 
+// Register-resident top-k selector for n_experts <= 512 (2 experts/thread):
+// Uses double-buffered s_val[2][8]/s_idx[2][8] (128B TG mem) + 1 barrier per slot
+// (25 -> 8 barriers for top_k=8) with exact lower-index tie-breaking.
+static inline void ds41_router_topk_reg_step(
+    thread float& c0,
+    thread float& c1,
+    uint32_t e0,
+    uint32_t e1,
+    uint32_t n_experts,
+    uint32_t tid,
+    uint32_t slot,
+    threadgroup float s_val[2][8],
+    threadgroup uint32_t s_idx[2][8],
+    thread uint32_t& best_out) {
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    float bv = -INFINITY;
+    uint32_t bi = 0xFFFFFFFFu;
+    if (e0 < n_experts) {
+        bv = c0;
+        bi = e0;
+    }
+    if (e1 < n_experts && c1 > bv) {
+        bv = c1;
+        bi = e1;
+    }
+    hix2_wave_argmax_32(bv, bi);
+    const uint32_t buf = slot & 1u;
+    if (lane == 0u) {
+        s_val[buf][wave] = bv;
+        s_idx[buf][wave] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float gv = s_val[buf][0];
+    uint32_t gi = s_idx[buf][0];
+    #pragma unroll
+    for (uint32_t w = 1u; w < 8u; ++w) {
+        const float wv = s_val[buf][w];
+        const uint32_t wi = s_idx[buf][w];
+        if (wv > gv || (wv == gv && wi < gi)) {
+            gv = wv;
+            gi = wi;
+        }
+    }
+    if (e0 == gi) c0 = -INFINITY;
+    if (e1 == gi) c1 = -INFINITY;
+    best_out = gi;
+}
+
 kernel void hix2_ds41_router_p2(
     constant Hix2Ds41RouterSplitArgs& a [[buffer(0)]],
     uint3 gid [[threadgroup_position_in_grid]],
@@ -152,41 +202,29 @@ kernel void hix2_ds41_router_p2(
     const uint32_t m = gid.x;
     if (m >= a.m_tokens || a.n_experts > 512u) return;
     const uint32_t tid = lid.x;
+    const uint32_t e0 = tid;
+    const uint32_t e1 = tid + 256u;
 
     device const float* sc_row = reinterpret_cast<device const float*>(a.scores_va) + uint64_t(m) * a.n_experts;
-    device float* ch_row = reinterpret_cast<device float*>(a.choices_va) + uint64_t(m) * a.n_experts;
+    device const float* ch_row = reinterpret_cast<device const float*>(a.choices_va) + uint64_t(m) * a.n_experts;
     device int32_t* out_eids = reinterpret_cast<device int32_t*>(a.out_eids_va) + uint64_t(m) * a.top_k;
     device float* out_w = reinterpret_cast<device float*>(a.out_weights_va) + uint64_t(m) * a.top_k;
 
-    threadgroup float s_choice[512];
-    threadgroup float s_val[8];
-    threadgroup uint32_t s_idx[8];
-    for (uint32_t e = tid; e < a.n_experts; e += 256u) {
-        s_choice[e] = ch_row[e];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float c0 = (e0 < a.n_experts) ? ch_row[e0] : -INFINITY;
+    float c1 = (e1 < a.n_experts) ? ch_row[e1] : -INFINITY;
+    threadgroup float s_val[2][8];
+    threadgroup uint32_t s_idx[2][8];
 
     float sel_sum = 0.0f;
     for (uint32_t slot = 0u; slot < a.top_k; ++slot) {
-        float bv = -INFINITY;
-        uint32_t bi = 0xFFFFFFFFu;
-        for (uint32_t e = tid; e < a.n_experts; e += 256u) {
-            const float cv = s_choice[e];
-            if (cv > bv || (cv == bv && e < bi)) {
-                bv = cv;
-                bi = e;
-            }
-        }
-        hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
-        const uint32_t best = s_idx[0];
-        if (tid == 0u) {
+        uint32_t best = 0xFFFFFFFFu;
+        ds41_router_topk_reg_step(c0, c1, e0, e1, a.n_experts, tid, slot, s_val, s_idx, best);
+        if (tid == 0u && best < a.n_experts) {
             const float w = sc_row[best];
             out_eids[slot] = int32_t(best);
             out_w[slot] = w;
             sel_sum += w;
-            s_choice[best] = -INFINITY;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) {
         const float mul = (a.norm_topk_prob != 0u && sel_sum > 0.0f)
@@ -268,47 +306,46 @@ kernel void hix2_ds41_router_p2_raw(
     const uint32_t m = gid.x;
     if (m >= a.m_tokens || a.n_experts > 512u) return;
     const uint32_t tid = lid.x;
+    const uint32_t e0 = tid;
+    const uint32_t e1 = tid + 256u;
 
     device const float* raw_row = reinterpret_cast<device const float*>(a.scores_va) + uint64_t(m) * a.n_experts;
     device const float* bias = reinterpret_cast<device const float*>(a.gate_bias_va);
     device int32_t* out_eids = reinterpret_cast<device int32_t*>(a.out_eids_va) + uint64_t(m) * a.top_k;
     device float* out_w = reinterpret_cast<device float*>(a.out_weights_va) + uint64_t(m) * a.top_k;
 
-    threadgroup float s_sc[512];
-    threadgroup float s_choice[512];
-    threadgroup float s_val[8];
-    threadgroup uint32_t s_idx[8];
-    for (uint32_t e = tid; e < a.n_experts; e += 256u) {
-        const float dot = raw_row[e];
+    float c0 = -INFINITY;
+    float c1 = -INFINITY;
+    if (e0 < a.n_experts) {
+        const float dot = raw_row[e0];
         const float sc = (a.scoring_sqrtsoftplus != 0u)
             ? sqrt(fmax(ds41_softplus(dot), 1.0e-30f))
             : (1.0f / (1.0f + exp(-dot)));
-        s_sc[e] = sc;
-        s_choice[e] = sc + ((bias != nullptr) ? bias[e] : 0.0f);
+        c0 = sc + ((bias != nullptr) ? bias[e0] : 0.0f);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e1 < a.n_experts) {
+        const float dot = raw_row[e1];
+        const float sc = (a.scoring_sqrtsoftplus != 0u)
+            ? sqrt(fmax(ds41_softplus(dot), 1.0e-30f))
+            : (1.0f / (1.0f + exp(-dot)));
+        c1 = sc + ((bias != nullptr) ? bias[e1] : 0.0f);
+    }
+    threadgroup float s_val[2][8];
+    threadgroup uint32_t s_idx[2][8];
 
     float sel_sum = 0.0f;
     for (uint32_t slot = 0u; slot < a.top_k; ++slot) {
-        float bv = -INFINITY;
-        uint32_t bi = 0xFFFFFFFFu;
-        for (uint32_t e = tid; e < a.n_experts; e += 256u) {
-            const float cv = s_choice[e];
-            if (cv > bv || (cv == bv && e < bi)) {
-                bv = cv;
-                bi = e;
-            }
-        }
-        hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
-        const uint32_t best = s_idx[0];
-        if (tid == 0u) {
-            const float w = s_sc[best];
+        uint32_t best = 0xFFFFFFFFu;
+        ds41_router_topk_reg_step(c0, c1, e0, e1, a.n_experts, tid, slot, s_val, s_idx, best);
+        if (tid == 0u && best < a.n_experts) {
+            const float dot = raw_row[best];
+            const float w = (a.scoring_sqrtsoftplus != 0u)
+                ? sqrt(fmax(ds41_softplus(dot), 1.0e-30f))
+                : (1.0f / (1.0f + exp(-dot)));
             out_eids[slot] = int32_t(best);
             out_w[slot] = w;
             sel_sum += w;
-            s_choice[best] = -INFINITY;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) {
         const float mul = (a.norm_topk_prob != 0u && sel_sum > 0.0f)
@@ -352,13 +389,79 @@ kernel void hix2_ds41_moe_accum(
     device const float* weights = reinterpret_cast<device const float*>(a.weights_va) + uint64_t(m) * a.top_k;
     float acc = 0.0f;
     for (uint32_t s = 0u; s < a.top_k; ++s) {
+        const float w = weights[s];
+        if (w == 0.0f) continue;
         const float v = hix2_h_bits2f(routed[uint64_t(m * a.top_k + s) * a.hidden + d]);
-        acc = fma(weights[s], v, acc);
+        acc = fma(w, v, acc);
     }
     if (a.has_shared != 0u && a.shared_va != 0ull) {
         acc += hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.shared_va)[uint64_t(m) * a.hidden + d]);
     }
     reinterpret_cast<device uint16_t*>(a.out_va)[uint64_t(m) * a.hidden + d] = hix2_f2h_bits(acc);
+}
+
+// Vectorized uint4 (8x f16 per thread, 2048 elements/CTA) MoE output accumulator.
+// Reduces grid count by 8x vs scalar moe_accum, broadcasts weights[0..top_k-1] via
+// threadgroup memory, and uniformly skips zero-weight EP slots.
+// Grid: (m_tokens, (hidden + 2047) / 2048, 1), Block: (256, 1, 1)
+kernel void hix2_ds41_moe_accum_vec8(
+    constant Hix2Ds41MoeAccumArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x;
+    const uint32_t tid = lid.x;
+    const uint32_t d0 = (gid.y * 256u + tid) * 8u;
+    if (m >= a.m_tokens || a.top_k > 16u || (a.hidden & 7u) != 0u) return;
+
+    device const float* weights = reinterpret_cast<device const float*>(a.weights_va) + uint64_t(m) * a.top_k;
+    const bool vec_ok = ((a.routed_va | a.shared_va | a.out_va) & 15ull) == 0ull;
+    if (!vec_ok) {
+        device const uint16_t* routed = reinterpret_cast<device const uint16_t*>(a.routed_va);
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t d = d0 + i;
+            if (d >= a.hidden) break;
+            float acc = 0.0f;
+            for (uint32_t s = 0u; s < a.top_k; ++s) {
+                const float w = weights[s];
+                if (w != 0.0f) {
+                    acc = fma(w, hix2_h_bits2f(routed[uint64_t(m * a.top_k + s) * a.hidden + d]), acc);
+                }
+            }
+            if (a.has_shared != 0u && a.shared_va != 0ull) {
+                acc += hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.shared_va)[uint64_t(m) * a.hidden + d]);
+            }
+            reinterpret_cast<device uint16_t*>(a.out_va)[uint64_t(m) * a.hidden + d] = hix2_f2h_bits(acc);
+        }
+        return;
+    }
+
+    threadgroup float s_w[16];
+    if (tid < a.top_k) s_w[tid] = weights[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (d0 >= a.hidden) return;
+    device const uint16_t* routed = reinterpret_cast<device const uint16_t*>(a.routed_va);
+    float4 acc_lo = float4(0.0f);
+    float4 acc_hi = float4(0.0f);
+    for (uint32_t s = 0u; s < a.top_k; ++s) {
+        const float w = s_w[s];
+        if (w == 0.0f) continue;
+        const uint4 v4 = *reinterpret_cast<device const uint4*>(
+            routed + uint64_t(m * a.top_k + s) * a.hidden + d0);
+        acc_lo = fma(float4(w), float4(as_type<half4>(uint2(v4.x, v4.y))), acc_lo);
+        acc_hi = fma(float4(w), float4(as_type<half4>(uint2(v4.z, v4.w))), acc_hi);
+    }
+    if (a.has_shared != 0u && a.shared_va != 0ull) {
+        const uint4 sh4 = *reinterpret_cast<device const uint4*>(
+            reinterpret_cast<device const uint16_t*>(a.shared_va) + uint64_t(m) * a.hidden + d0);
+        acc_lo += float4(as_type<half4>(uint2(sh4.x, sh4.y)));
+        acc_hi += float4(as_type<half4>(uint2(sh4.z, sh4.w)));
+    }
+    const uint2 o_lo = as_type<uint2>(half4(acc_lo));
+    const uint2 o_hi = as_type<uint2>(half4(acc_hi));
+    *reinterpret_cast<device uint4*>(
+        reinterpret_cast<device uint16_t*>(a.out_va) + uint64_t(m) * a.hidden + d0) =
+        uint4(o_lo.x, o_lo.y, o_hi.x, o_hi.y);
 }
 
 template <uint32_t M_LIM>

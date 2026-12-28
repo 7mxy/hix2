@@ -934,6 +934,7 @@ pub const Ds41Kernels = struct {
         });
         try kernel_bundle.loadOptionalInto(&out, device, moe_mod, .{
             .dense_bf16_gemm = "hix2_ds41_dense_bf16_gemm",
+            .moe_accum_vec8 = "hix2_ds41_moe_accum_vec8",
         }, .allow_missing);
 
         if (!is_metal) {
@@ -962,7 +963,6 @@ pub const Ds41Kernels = struct {
                 .router_gemm_bf16 = "hix2_ds41_router_gemm_bf16",
                 .router_gemm_i8 = "hix2_ds41_router_gemm_i8",
                 .router_quant_x_i8 = "hix2_ds41_router_quant_x_i8",
-                .moe_accum_vec8 = "hix2_ds41_moe_accum_vec8",
                 .moe_accum_vec8_p2p_stage = "hix2_ds41_moe_accum_vec8_p2p_stage",
                 .argmax_pair_f32 = "hix2_ds41_argmax_pair_f32",
                 .ds41_ep_filter_routes = "hix2_ds41_ep_filter_routes",
@@ -8119,7 +8119,7 @@ pub const Runner = struct {
                             prestaged_ar2 = true;
                         } else {
                             for (self.ranks) |*rk| {
-                                const use_accum_vec8 = (!self.is_metal and (h & 7) == 0 and tk <= 16 and rk.k.moe_accum_vec8 != null and ((rk.routed_out_va | rk.shared_out_va | rk.delta_va) & 15) == 0);
+                                const use_accum_vec8 = ((h & 7) == 0 and tk <= 16 and rk.k.moe_accum_vec8 != null and ((rk.routed_out_va | rk.shared_out_va | rk.delta_va) & 15) == 0);
                                 const accum_k = if (use_accum_vec8) rk.k.moe_accum_vec8.? else rk.k.moe_accum;
                                 const accum_gy: u32 = if (use_accum_vec8) (h + 2047) / 2048 else (h + 255) / 256;
                                 try self.sub(rk, accum_k, .{ m_tokens, accum_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{

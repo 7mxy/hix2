@@ -12,6 +12,7 @@ const tokenizer = @import("../loader/tokenizer.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const kv_o1_mod = @import("../mem/kv_o1.zig");
 const expert_pager = @import("../mem/expert_pager.zig");
+const nvme_pager = @import("../mem/nvme_pager.zig");
 const inkling2_expert_pager = @import("../model/inkling2/expert_pager.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 const prefill = @import("../model/inkling2/prefill.zig");
@@ -645,6 +646,15 @@ fn resolveSpillPaths(allocator: std.mem.Allocator, io: std.Io, spill_dir: ?[]con
     return .{ .allocator = allocator, .instance_dir = inst_dir, .kv_path = kv_p, .moe_path = moe_p };
 }
 
+pub fn resolveEffectiveNvmeOffloadDir(
+    io: std.Io,
+    moe_ssd_cache: ?[]const u8,
+    nvme_offload_dir: ?[]const u8,
+) !?[]const u8 {
+    const dir = try nvme_pager.resolveNvmeDir(moe_ssd_cache, nvme_offload_dir);
+    return try resolveMoeSsdCacheDir(io, dir);
+}
+
 fn resolveMoeSsdCacheDir(io: std.Io, moe_ssd_cache: ?[]const u8) !?[]const u8 {
     const dir = moe_ssd_cache orelse return null;
     if (dir.len == 0) return error.InvalidArgs;
@@ -708,6 +718,7 @@ pub const CommonServeOpts = struct {
     wmma_mode: util_mod.common.WmmaMode = .auto,
     spill_dir: ?[]const u8 = null,
     moe_ssd_cache: ?[]const u8 = null,
+    nvme_offload_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
@@ -1278,7 +1289,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
-    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null or c.spill_dir != null or c.ram_budget_mb > 0) {
+    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null or c.nvme_offload_dir != null or c.spill_dir != null or c.ram_budget_mb > 0) {
         try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir / --ram-budget-mb are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
@@ -1625,6 +1636,10 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     }
     if (c.speculator_mode == .dspark) {
         try out.print("Error: --speculator dspark is only supported on Inkling-2-Mini (use auto, mtp, dflash2, solospec, or none on qwen4_moe)\n", .{});
+        return error.UnsupportedSpeculator;
+    }
+    if (c.speculator_mode == .dspine or c.speculator_mode == .dspine2) {
+        try out.print("Error: --speculator {s} GPU drafter runtime is not yet enabled on qwen4_moe (config/loader + HIX2-KIR zero-sync hooks are wired in src/spec/dspine.zig)\n", .{@tagName(c.speculator_mode)});
         return error.UnsupportedSpeculator;
     }
     if (c.speculator_mode == .mtp and !want_q4_mtp) {
@@ -2051,7 +2066,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         return error.OutOfMemory;
     }
     const non_inc_env_set = (std.c.getenv("HIX2_MOE_NON_INCLUSIVE") != null);
-    const moe_non_inclusive_opt: ?bool = if (!non_inc_env_set and offload_plan.moe_offload_vram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) blk_inc: {
+    const moe_non_inclusive_opt: ?bool = if (!non_inc_env_set and offload_plan.moe_offload_vram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) blk_inc: {
         const offloaded_experts = full_w -| off_weights;
         const host_emb_b: u64 = if (placement.host_embed) pack_info.embed_bytes else 0;
         const ple_ram_b: u64 = qwen4_runner.weights.estimateAutoPleRamBytes(pack_info.ple_ngram_bytes, offloaded_experts);
@@ -2064,7 +2079,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     if (moe_non_inclusive_opt == @as(?bool, false)) {
         try out.print("[hix2-serve] qwen4 auto-enabled inclusive MoE RAM backing (zero D2H eviction + dual-stage prefill)\n", .{});
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) {
         const non_inc = moe_non_inclusive_opt orelse util_mod.env.isMoeNonInclusiveEnabled();
         const q4_min_slots = @max(@as(usize, 1), @as(usize, @intCast(pack_info.mc.allocMoeTopk())));
         const offloaded_experts = full_w -| off_weights;
@@ -2239,8 +2254,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
-        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache) else null,
-        .moe_ssd_offload = if (c.moe_ssd_cache != null) true else null,
+        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveEffectiveNvmeOffloadDir(c.io, c.moe_ssd_cache, c.nvme_offload_dir) else null,
+        .moe_ssd_offload = if (c.moe_ssd_cache != null or c.nvme_offload_dir != null) true else null,
         .moe_non_inclusive = moe_non_inclusive_opt,
         .moe_lookahead = true,
         .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
@@ -2438,7 +2453,7 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     const opts = opts_in.common;
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache, "hy41", out);
+    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache orelse opts.nvme_offload_dir, "hy41", out);
     if (opts.backend_kind != .kfd_aql) {
         try out.print("Error: hy41 production serving supports only KFD/AQL backend (got {s})\n", .{@tagName(opts.backend_kind)});
         return error.UnsupportedBackend;
@@ -2466,7 +2481,7 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     }
 
     const max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @as(usize, 262_144));
-    const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse @as(usize, 512));
+    const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse @as(usize, 2048));
     const load_dfly = (opts.speculator_mode == .auto);
     const hy_cfg_mod = @import("../model/hy41/config.zig");
     var probe_cfg = hy_cfg_mod.Hy41Config.initDefault();
@@ -2538,7 +2553,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "deepseek41", out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache orelse c.nvme_offload_dir, "deepseek41", out);
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: deepseek41 serving requires --model <dir|repo|pack>\n", .{});
@@ -3009,7 +3024,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     }
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "lfm3", out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache orelse c.nvme_offload_dir, "lfm3", out);
     const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
     const lfm3_cu_count: u32 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].simd_count > 0)
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
@@ -3197,7 +3212,7 @@ pub fn rejectMistral5OnlyServeOpts(no_vision: bool, mtp_steps_explicit: bool, ou
         return error.InvalidArgs;
     }
     if (mtp_steps_explicit) {
-        try out.print("Error: --mtp-steps is currently supported on mistral5 only\n", .{});
+        try out.print("Error: --mtp-steps is currently supported on mistral5 and deepseek41 only\n", .{});
         return error.InvalidArgs;
     }
 }
@@ -3415,16 +3430,286 @@ fn resolveGlimmerChunkFallback(
     }
 }
 
+fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype) !void {
+    const c = opts.common;
+    const pp_w = c.pp_world;
+    const tp_w = c.tp_world;
+    if (tp_w != 1) {
+        try out.print("Error: muse_glimmer currently supports TP=1 per PP stage (e.g. --tp 1 --pp {d} on {d} GPUs); TP={d} is not yet implemented\n", .{ pp_w, pp_w, tp_w });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.topo.num_gpus < pp_w or c.gpu_ids.len < pp_w) {
+        try out.print("Error: PP={d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{
+            pp_w,
+            pp_w,
+            c.topo.num_gpus,
+            c.gpu_ids.len,
+        });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.speculator_mode != .none and c.speculator_mode != .auto) {
+        try out.print("Error: --speculator {s} is not supported with muse_glimmer PP={d}; pass --speculator none\n", .{ @tagName(c.speculator_mode), pp_w });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.mtp_steps_explicit or c.mtp_model_spec != null or c.dflash2_model_spec != null or c.solospec_adapter_spec != null or
+        c.solospec_lossy_topk > 0 or c.solospec_litetree != .auto or c.solospec_block != .auto)
+    {
+        try out.print("Error: external speculator / --mtp-steps flags are not supported with muse_glimmer PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.ram_budget_mb > 0 or c.moe_offload_pct != null or c.moe_ssd_cache != null or c.spill_dir != null or c.kv_host_tokens > 0) {
+        try out.print("Error: --ram-budget-mb / --moe-offload-pct / --moe-ssd-cache / --spill-dir / --kv-host-tokens are not supported with muse_glimmer PP={d}\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.steer_file != null or c.steer_alpha != null or c.steer_layers != null or c.steer_allow_hook_mismatch) {
+        try out.print("Error: --steer-file / --steer-alpha / --steer-layers / --steer-allow-hook-mismatch are not supported with muse_glimmer PP={d}\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.spotlight or c.spotlight_head_path != null) {
+        try out.print("Error: --spotlight / --spotlight-head are not supported with muse_glimmer PP={d}\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (opts.kv_o1_opts) |ko| {
+        if (ko.mode != .off) {
+            try out.print("Error: --kv-o1 {s} is not supported with muse_glimmer PP={d}\n", .{ @tagName(ko.mode), pp_w });
+            try out.flush();
+            return error.InvalidArgs;
+        }
+    }
+    if (c.speculator_mode == .auto) {
+        try out.print("[hix2-pp] note: --speculator auto falls back to speculator=none under muse_glimmer PP={d}\n", .{pp_w});
+        try out.flush();
+    }
+
+    const vinfo0 = try glimmer_weights.readVramInfoForStage(c.allocator, c.io, pfp, null);
+    const gpu0: u32 = if (c.gpu_ids.len > 0) c.gpu_ids[0] else 0;
+    const is_metal = (c.topo.backend == .metal) or (c.device.gfxTarget(gpu0) == hal.METAL_GFX_TARGET);
+    if (is_metal) {
+        try out.print("Error: muse_glimmer PP={d} is currently supported on GPU HAL backends only\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    const plan = try pp_coord.validateAndPlan(vinfo0.mc.num_hidden_layers, 1, pp_w, c.gpu_ids, .{}, c.pp_splits_csv);
+
+    const g_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), vinfo0.mc.max_position_embeddings));
+    const g_chunk: u32 = if (c.prefill_chunk_opt) |pc|
+        @intCast(std.math.clamp(pc, 64, 4096))
+    else
+        512;
+    const g_max_seqs: usize = std.math.clamp(c.max_active_seqs, 1, glimmer_types.max_batch_slots);
+    const act_slot_bytes: usize = @as(usize, g_chunk) * @as(usize, vinfo0.mc.hidden_size) * 2;
+    const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
+
+    const mesh = try c.allocator.create(pp_coord.StageChannelMesh);
+    var mesh_owned_by_coord = false;
+    errdefer if (!mesh_owned_by_coord) c.allocator.destroy(mesh);
+    mesh.* = try pp_coord.StageChannelMesh.init(
+        c.allocator,
+        c.io,
+        c.device,
+        c.hsaco_dir,
+        pp_w,
+        1,
+        act_slot_bytes,
+        .device_uncached,
+        false,
+    );
+    errdefer if (!mesh_owned_by_coord) mesh.deinit();
+
+    // Auto KV mode probes after StageChannelMesh.init so channel VRAM allocations are accounted for.
+    const g_kv_mode: glimmer_types.KvCacheMode = opts.kv_cache_mode_opt orelse blk_kv: {
+        var fp16_fits_all = true;
+        for (plan.slice(), 0..) |st, si| {
+            const sub_topo = try pp_coord.subTopology(c.topo, @intCast(si), 1);
+            const vinfo_s = try glimmer_weights.readVramInfoForStage(c.allocator, c.io, pfp, st);
+            const host_emb_s = if (st.has_embed) (c.host_embed_opt orelse vinfo_s.host_embed_recommended) else false;
+            const w_ov = if (host_emb_s) vinfo_s.weights_host_embed_bytes else vinfo_s.weights_dev_embed_bytes;
+            const probe_cfg = glimmer_types.EngineConfig{
+                .max_seq_len = g_max_seq,
+                .max_chunk = g_chunk,
+                .max_active_seqs = g_max_seqs,
+                .served_model_name = c.served_model_name,
+                .kv_mode = .fp16,
+                .host_embed = host_emb_s,
+                .wmma_mode = c.wmma_mode,
+                .enforce_zero_eager_decode = true,
+                .stage = st,
+            };
+            const fp16_br = glimmer_types.estimateVramBreakdown(&vinfo_s.mc, w_ov, host_emb_s, 0, probe_cfg);
+            const avail = computeMinAvailVram(c.io, c.allocator, sub_topo, 1, gpu_util, fp16_br.total_bytes);
+            if (fp16_br.total_bytes > avail) {
+                fp16_fits_all = false;
+                break;
+            }
+        }
+        break :blk_kv if (fp16_fits_all) .fp16 else .int8_per32;
+    };
+
+    try out.print(
+        "[hix2-pp] muse_glimmer topology TP=1xPP={d} transport={s} peer_mapped_all={} micro_chunk={d} slot_bytes={d} kv={s} splits=",
+        .{ pp_w, @tagName(mesh.transport_summary), mesh.peer_mapped_all, g_chunk, act_slot_bytes, @tagName(g_kv_mode) },
+    );
+    for (plan.slice(), 0..) |st, si| {
+        if (si > 0) try out.writeAll(",");
+        try out.print("{d}", .{st.layerCount()});
+    }
+    try out.writeAll("\n");
+    try out.flush();
+
+    var stage_devs: [pp_plan.MAX_PP_WORLD]pp_coord.StageDeviceView = undefined;
+    var stage_qs: [pp_plan.MAX_PP_WORLD]hal.QueueHandle = undefined;
+    var stage_sigs: [pp_plan.MAX_PP_WORLD]hal.Signal = undefined;
+    var stage_handles: [pp_plan.MAX_PP_WORLD]pp_coord.StageHandle = undefined;
+    var stage_inited: usize = 0;
+    var coord_owns_stages = false;
+    defer {
+        for (0..stage_inited) |si| {
+            if (!coord_owns_stages) stage_handles[si].deinit();
+            const sdev = stage_devs[si].asHal();
+            sdev.freeSignal(0, stage_sigs[si]);
+            sdev.destroyQueue(stage_qs[si]);
+        }
+    }
+
+    for (plan.slice(), 0..) |st, si| {
+        const sub_topo = try pp_coord.subTopology(c.topo, @intCast(si), 1);
+        const vinfo_s = try glimmer_weights.readVramInfoForStage(c.allocator, c.io, pfp, st);
+        const host_emb_s = if (st.has_embed) (c.host_embed_opt orelse vinfo_s.host_embed_recommended) else false;
+        const w_ov = if (host_emb_s) vinfo_s.weights_host_embed_bytes else vinfo_s.weights_dev_embed_bytes;
+        var ecfg = glimmer_types.EngineConfig{
+            .max_seq_len = g_max_seq,
+            .max_chunk = g_chunk,
+            .max_active_seqs = g_max_seqs,
+            .served_model_name = c.served_model_name,
+            .kv_mode = g_kv_mode,
+            .host_embed = host_emb_s,
+            .wmma_mode = c.wmma_mode,
+            .enforce_zero_eager_decode = true,
+            .stage = st,
+        };
+        const br_s = glimmer_types.estimateVramBreakdown(&vinfo_s.mc, w_ov, host_emb_s, 0, ecfg);
+        const avail_s = computeMinAvailVram(c.io, c.allocator, sub_topo, 1, gpu_util, br_s.total_bytes);
+        if (br_s.total_bytes > avail_s) {
+            try out.print(
+                "Error: insufficient VRAM for muse_glimmer PP stage {d} (layers {d}..{d}): need {d} MiB, budget {d} MiB at util={d:.2}; pass smaller --max-seq-len or --max-active-seqs\n",
+                .{ si, st.layer_start, st.layer_end, br_s.total_bytes / (1024 * 1024), avail_s / (1024 * 1024), gpu_util },
+            );
+            try out.flush();
+            return error.OutOfMemory;
+        }
+        if (sub_topo.gpus[0].vram_bytes > ecfg.kfd_safety_reserve_bytes) {
+            ecfg.vram_budget_bytes = sub_topo.gpus[0].vram_bytes;
+        }
+        const arb_cap: u64 = if (ecfg.vram_budget_bytes > ecfg.kfd_safety_reserve_bytes)
+            ecfg.vram_budget_bytes - ecfg.kfd_safety_reserve_bytes
+        else
+            avail_s;
+        const eff_avail = @min(avail_s, arb_cap);
+        const extra_budget = eff_avail -| (br_s.total_bytes +| 64 * 1024 * 1024);
+        const extra_blks: u32 = if (br_s.kv_global_per_block_bytes > 0)
+            @intCast(extra_budget / br_s.kv_global_per_block_bytes)
+        else
+            0;
+        const want_total_blks: u32 = std.math.mul(u32, br_s.kv_global_blocks, @intCast(g_max_seqs)) catch br_s.kv_global_blocks;
+        const kv_global_blocks: u32 = @min(want_total_blks, br_s.kv_global_blocks +| extra_blks);
+        try out.print("[hix2-pp] muse_glimmer stage={d}/{d} layers={d}..{d} host_embed={} kv_blocks={d} est={d}MiB\n", .{
+            si, pp_w, st.layer_start, st.layer_end, host_emb_s, kv_global_blocks, br_s.total_bytes / (1024 * 1024),
+        });
+        try out.flush();
+
+        stage_devs[si] = try pp_coord.StageDeviceView.init(c.device, @intCast(si), 1);
+        const sdev = stage_devs[si].asHal();
+        const sq = try sdev.createQueue(0, .normal);
+        errdefer sdev.destroyQueue(sq);
+        const ssig = try sdev.allocSignal(0);
+        errdefer sdev.freeSignal(0, ssig);
+        stage_qs[si] = sq;
+        stage_sigs[si] = ssig;
+
+        const s_eng = try glimmer_engine.GlimmerEngine.init(
+            c.allocator,
+            c.io,
+            sdev,
+            0,
+            sq,
+            &stage_sigs[si],
+            c.hsaco_dir,
+            c.mem_kind,
+            pfp,
+            ecfg,
+            kv_global_blocks,
+        );
+        s_eng.setPpChannels(mesh.stageInChannels(@intCast(si))[0], mesh.stageOutChannels(@intCast(si))[0]);
+        stage_handles[si] = s_eng.asPpStage();
+        stage_inited += 1;
+    }
+
+    var coord = try pp_coord.PpCoordinator.init(
+        c.allocator,
+        c.io,
+        plan,
+        stage_handles[0..pp_w],
+        mesh,
+        .{
+            .max_chunk = g_chunk,
+            .micro_chunk = g_chunk,
+            .max_active_seqs = g_max_seqs,
+            .owns_stages = true,
+            .owns_mesh = true,
+        },
+    );
+    coord_owns_stages = true;
+    mesh_owned_by_coord = true;
+    defer coord.deinit();
+
+    try serveHttpWithModel(
+        c,
+        coord,
+        null,
+        0,
+        null,
+        struct {
+            fn log(cmn: CommonServeOpts, cp: *pp_coord.PpCoordinator, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                try w.print(
+                    "[hix2-serve] arch=muse_glimmer tp=1 pp={d} layers={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} transport={s} dflash2=false steer=off",
+                    .{
+                        cmn.pp_world,
+                        cp.plan.total_layers,
+                        cmn.served_model_name,
+                        cp.modelInfo().max_seq_len,
+                        cp.cfg.max_chunk,
+                        cp.slots.len,
+                        if (cp.mesh) |m| @tagName(m.transport_summary) else "none",
+                    },
+                );
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
+            }
+        }.log,
+        out,
+    );
+}
+
 pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "muse_glimmer", out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache orelse c.nvme_offload_dir, "muse_glimmer", out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: muse_glimmer serving requires --model <dir|repo|file>\n", .{});
         return error.InvalidArgs;
     };
+    if (c.pp_world > 1) {
+        return runGlimmerPipelineServe(opts, pfp, out);
+    }
     if (c.tp_world > 1) {
         try out.print("Error: muse_glimmer currently supports single-GPU serving (--gpus 0 or single GPU id)\n", .{});
         return error.InvalidArgs;
@@ -3724,6 +4009,7 @@ pub const ModernBertServeOpts = struct {
     moe_token_alpha_explicit: bool = false,
     moe_adaptive_skip: moe_adaptive_skip.MoeAdaptiveSkipMode = .off,
     moe_ssd_cache: ?[]const u8 = null,
+    nvme_offload_dir: ?[]const u8 = null,
     cpu_threads: usize = 0,
     serve_host: []const u8,
     serve_port: u16,
@@ -3797,7 +4083,7 @@ pub fn runModernBertServe(opts: ModernBertServeOpts, out: anytype) !void {
     try rejectMistral5OnlyServeOpts(opts.no_vision, opts.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache, "modernbert", out);
+    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache orelse opts.nvme_offload_dir, "modernbert", out);
     const pfp = opts.pack_file_path orelse {
         try out.print("Error: modernbert serving requires --model <dir|repo>\n", .{});
         return error.InvalidArgs;
@@ -3956,7 +4242,7 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.moe_offload_pct != null or c.moe_ssd_cache != null or c.spill_dir != null or c.kv_host_tokens > 0) {
+    if (c.moe_offload_pct != null or c.moe_ssd_cache != null or c.nvme_offload_dir != null or c.spill_dir != null or c.kv_host_tokens > 0) {
         try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir / --kv-host-tokens are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
@@ -4242,11 +4528,25 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         });
         return error.InvalidArgs;
     }
-    if (c.speculator_mode != .auto and c.speculator_mode != .mtp and c.speculator_mode != .none) {
-        try out.print("Error: --speculator {s} is not supported for mistral5 (use auto, mtp, or none)\n", .{@tagName(c.speculator_mode)});
+    if (c.speculator_mode != .auto and c.speculator_mode != .mtp and c.speculator_mode != .solospec and c.speculator_mode != .none) {
+        try out.print("Error: --speculator {s} is not supported for mistral5 (use auto, mtp, solospec, or none)\n", .{@tagName(c.speculator_mode)});
         return error.UnsupportedSpeculator;
     }
     const info = try mistral5_weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
+    if (c.speculator_mode == .solospec) {
+        const ss_dir = c.solospec_adapter_spec orelse {
+            try out.print("Error: --speculator solospec requires --solospec-adapter <dir>\n", .{});
+            return error.MissingSoloSpecAdapter;
+        };
+        const m5_ss = @import("../model/mistral5/solospec.zig");
+        const ss_est = try m5_ss.estimateVramBytes(c.allocator, c.io, &info.mc, ss_dir, c.tp_world, c.solospec_block);
+        if (ss_est.metadata_loaded) {
+            try out.print("Error: mistral5 SoloSpec GPU One-Pass kernel dispatch is not yet enabled (adapter validated & sized for MAX_BLOCK={d}, est={d} B)\n", .{ m5_ss.MAX_SOLOSPEC_BLOCK, ss_est.bytes });
+        } else {
+            try out.print("Error: mistral5 SoloSpec adapter metadata not found in '{s}' (fallback scratch sizing={d} B, MAX_BLOCK={d}; GPU One-Pass dispatch not yet enabled)\n", .{ ss_dir, ss_est.bytes, m5_ss.MAX_SOLOSPEC_BLOCK });
+        }
+        return error.UnsupportedSpeculator;
+    }
     const kvo1_tier0_on = opts.kv_o1_opts != null and opts.kv_o1_opts.?.mode == .active_fuse;
     const want_mtp: bool = !kvo1_tier0_on and (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
     if (c.speculator_mode == .mtp and !info.has_mtp) {
@@ -4377,7 +4677,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         });
         return error.OutOfMemory;
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) {
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
         const offloaded_experts = full_weights -| off_weights;
         const needed_ram = try requiredMoeOffloadRamBytesPlanned(
@@ -4410,8 +4710,8 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         if (m5_chunk_auto and ecfg.max_chunk < 4096) {
             ecfg.max_chunk = 4096;
         }
-        ecfg.moe_ssd_cache_dir = try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache);
-        ecfg.moe_ssd_offload = if (c.moe_ssd_cache != null) true else null;
+        ecfg.moe_ssd_cache_dir = try resolveEffectiveNvmeOffloadDir(c.io, c.moe_ssd_cache, c.nvme_offload_dir);
+        ecfg.moe_ssd_offload = if (c.moe_ssd_cache != null or c.nvme_offload_dir != null) true else null;
         try out.print("[hix2-serve] mistral5 auto-enabled MoeExpertPager (moe_offload_vram_mb={d} ram_mb={d} spill={s} TP={d})\n", .{
             ecfg.moe_offload_vram_mb,
             ecfg.moe_offload_ram_mb,
@@ -4693,6 +4993,17 @@ fn computeInkling2ExtraScratch(mc: model_config.ModelConfig, tp_world: u32, avai
     const target_ws = INKLING2_PREFILL_WS_BASE_BYTES + @as(u64, 1024) * computeInkling2WsPerTok(mc, tp_world);
     const extra_req = (target_ws -| INKLING2_BASELINE_PREFILL_WS_BYTES) + res_slack;
     return if (extra_req > 0 and extra_req <= avail_budget / 8) extra_req else res_slack;
+}
+
+pub fn rejectUnsupportedDSpineServe(mode: continuous_batch.SpeculatorMode, out: anytype) !void {
+    if (mode == .dspine or mode == .dspine2) {
+        try out.print("Error: --speculator {s} GPU drafter runtime is not yet enabled at serve time (config/loader + HIX2-KIR zero-sync hooks are wired in src/spec/dspine.zig)\n", .{@tagName(mode)});
+        return error.UnsupportedSpeculator;
+    }
+}
+
+pub fn validateInkling2SpeculatorMode(mode: continuous_batch.SpeculatorMode) !void {
+    if (mode == .dspine or mode == .dspine2) return error.UnsupportedSpeculator;
 }
 
 pub fn resolveInkling2ServeSpeculatorMode(
@@ -5034,7 +5345,25 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         try out.print("Error: --ram-budget-mb ({d}) must be >= TP world size ({d})\n", .{ c.ram_budget_mb, c.tp_world });
         return error.InvalidArgs;
     }
+    validateInkling2SpeculatorMode(c.speculator_mode) catch {
+        try out.print("Error: --speculator {s} is not yet supported on Inkling-2-Mini (use auto, dspark, or none)\n", .{@tagName(c.speculator_mode)});
+        return error.UnsupportedSpeculator;
+    };
     const effective_spec_mode = resolveInkling2ServeSpeculatorMode(c.speculator_mode, true);
+    if (c.speculator_mode == .solospec) {
+        const ss_dir = c.solospec_adapter_spec orelse {
+            try out.print("Error: --speculator solospec requires --solospec-adapter <dir>\n", .{});
+            return error.MissingSoloSpecAdapter;
+        };
+        const ink_ss = @import("../model/inkling2/solospec.zig");
+        const ss_est = try ink_ss.estimateVramBytes(c.allocator, c.io, &c.active_model_cfg, ss_dir, c.tp_world, c.solospec_block);
+        if (ss_est.metadata_loaded) {
+            try out.print("Error: inkling2 SoloSpec GPU One-Pass kernel dispatch is not yet enabled (adapter validated & sized for MAX_BLOCK={d}, est={d} B)\n", .{ ink_ss.MAX_SOLOSPEC_BLOCK, ss_est.bytes });
+        } else {
+            try out.print("Error: inkling2 SoloSpec adapter metadata not found in '{s}' (fallback scratch sizing={d} B, MAX_BLOCK={d}; GPU One-Pass dispatch not yet enabled)\n", .{ ss_dir, ss_est.bytes, ink_ss.MAX_SOLOSPEC_BLOCK });
+        }
+        return error.UnsupportedSpeculator;
+    }
     if (pack.has_dspark and c.speculator_mode == .dspark and effective_spec_mode == .none) {
         try out.print("[hix2-serve] DSpark speculative decode is disabled under strict zero-eager serve until verifier graph capture lands; falling back to --speculator none\n", .{});
     }
@@ -5098,7 +5427,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             sizing.max_seq_len,
         });
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) {
         const offloaded_experts = placement.full_weights_per_rank -| placement.offloaded_per_rank;
         const ink_min_slots = (expert_pager.MoeOffloadConfig{}).min_slots_per_layer;
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
@@ -5196,8 +5525,8 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
-        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache) else null,
-        .moe_ssd_offload = if (c.moe_ssd_cache != null) true else null,
+        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveEffectiveNvmeOffloadDir(c.io, c.moe_ssd_cache, c.nvme_offload_dir) else null,
+        .moe_ssd_offload = if (c.moe_ssd_cache != null or c.nvme_offload_dir != null) true else null,
         .moe_lookahead = true,
         .host_embed = placement.host_embed,
         .dspark_max_reqs = placement.dspark_max_reqs,
@@ -6283,6 +6612,25 @@ test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file
         }, &ew),
     );
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "--moe-ssd-cache") != null);
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(
+        error.InvalidArgs,
+        runModernBertServe(.{
+            .allocator = std.testing.allocator,
+            .io = std.testing.io,
+            .pack_file_path = null,
+            .tokenizer_path = null,
+            .served_model_name = "mb",
+            .active_model_cfg = model_config.defaultsForArch(.modernbert),
+            .default_eos_id = null,
+            .nvme_offload_dir = "/tmp/nvme",
+            .serve_host = "127.0.0.1",
+            .serve_port = 0,
+            .run_test_server = false,
+            .run_serve = false,
+        }, &ew),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "modernbert") != null);
 }
 
 test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects unsupported overrides" {
@@ -6383,6 +6731,12 @@ test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects
     c_ssd.moe_ssd_cache = "/tmp/ssd";
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_ssd }, &ew));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "hy41") != null);
+
+    var c_nvme = base_common;
+    c_nvme.nvme_offload_dir = "/tmp/nvme";
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_nvme }, &ew));
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "hy41") != null);
 
     var c_test_srv = base_common;
@@ -6836,6 +7190,16 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.auto, true));
     try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.dspark, true));
     try std.testing.expectEqual(continuous_batch.SpeculatorMode.auto, resolveInkling2ServeSpeculatorMode(.auto, false));
+    try validateInkling2SpeculatorMode(.auto);
+    try validateInkling2SpeculatorMode(.dspark);
+    try validateInkling2SpeculatorMode(.none);
+    try std.testing.expectError(error.UnsupportedSpeculator, validateInkling2SpeculatorMode(.dspine));
+    try std.testing.expectError(error.UnsupportedSpeculator, validateInkling2SpeculatorMode(.dspine2));
+    var disc_buf: [256]u8 = undefined;
+    var disc_w = std.Io.Writer.Discarding.init(&disc_buf);
+    try rejectUnsupportedDSpineServe(.auto, &disc_w.writer);
+    try std.testing.expectError(error.UnsupportedSpeculator, rejectUnsupportedDSpineServe(.dspine, &disc_w.writer));
+    try std.testing.expectError(error.UnsupportedSpeculator, rejectUnsupportedDSpineServe(.dspine2, &disc_w.writer));
 }
 
 test "deepseek41 host RAM OOM guard blocks unspillable overflow and budgets spill headroom" {
@@ -7055,6 +7419,25 @@ test "computeQwen4PpStageKvBlocks fails closed when stage VRAM cannot hold full 
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(350, 100, 50, 12, 10, 4, 16));
     // Fixed overhead exceeds VRAM -> OutOfMemory.
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(100, 80, 50, 10, 10, 1, 16));
+}
+
+test "resolveEffectiveNvmeOffloadDir reconciles --nvme-offload and --moe-ssd-cache" {
+    const t = std.testing;
+    const io = t.io;
+    try t.expect((try resolveEffectiveNvmeOffloadDir(io, null, null)) == null);
+    try t.expectError(error.ConflictingNvmeOffloadDirs, resolveEffectiveNvmeOffloadDir(io, "/tmp/a", "/tmp/b"));
+    const tmp = try util_mod.common.createPrivateTmpDir(t.allocator, "hix2_nvme_cli");
+    defer {
+        if (t.allocator.dupeSentinel(u8, tmp, 0)) |z| {
+            defer t.allocator.free(z);
+            util_mod.common.rmdirZ(z.ptr);
+        } else |_| {}
+        t.allocator.free(tmp);
+    }
+    const got = (try resolveEffectiveNvmeOffloadDir(io, null, tmp)).?;
+    try t.expectEqualStrings(tmp, got);
+    const same = (try resolveEffectiveNvmeOffloadDir(io, tmp, tmp)).?;
+    try t.expectEqualStrings(tmp, same);
 }
 
 test {

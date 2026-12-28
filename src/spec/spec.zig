@@ -23,6 +23,8 @@ pub const SpeculatorMode = enum {
     dflash2,
     dspark,
     solospec,
+    dspine,
+    dspine2,
 };
 
 pub fn parseSpeculatorMode(raw: []const u8) !SpeculatorMode {
@@ -32,6 +34,8 @@ pub fn parseSpeculatorMode(raw: []const u8) !SpeculatorMode {
     if (std.mem.eql(u8, raw, "dflash2")) return .dflash2;
     if (std.mem.eql(u8, raw, "dspark")) return .dspark;
     if (std.mem.eql(u8, raw, "solospec")) return .solospec;
+    if (std.mem.eql(u8, raw, "dspine")) return .dspine;
+    if (std.mem.eql(u8, raw, "dspine2")) return .dspine2;
     return error.InvalidArgument;
 }
 
@@ -43,6 +47,8 @@ pub fn speculatorModeName(mode: SpeculatorMode) []const u8 {
         .dflash2 => "dflash2",
         .dspark => "dspark",
         .solospec => "solospec",
+        .dspine => "dspine",
+        .dspine2 => "dspine2",
     };
 }
 
@@ -916,6 +922,10 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
 
     try std.testing.expectEqual(SpeculatorMode.solospec, try parseSpeculatorMode("solospec"));
     try std.testing.expectEqualStrings("solospec", speculatorModeName(.solospec));
+    try std.testing.expectEqual(SpeculatorMode.dspine, try parseSpeculatorMode("dspine"));
+    try std.testing.expectEqualStrings("dspine", speculatorModeName(.dspine));
+    try std.testing.expectEqual(SpeculatorMode.dspine2, try parseSpeculatorMode("dspine2"));
+    try std.testing.expectEqualStrings("dspine2", speculatorModeName(.dspine2));
     try std.testing.expectEqual(MtpStepsMode.auto, try parseMtpStepsMode("auto"));
     try std.testing.expectEqual(MtpStepsMode.auto, try parseMtpStepsMode("AUTO"));
     try std.testing.expectEqual(MtpStepsMode.k1, try parseMtpStepsMode("1"));

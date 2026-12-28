@@ -44,6 +44,8 @@ pub const Hy41Telemetry = struct {
     engram_stall_ns: u64 = 0,
     engram_bcast_bytes: u64 = 0,
     kfd_evicted_ms_delta: u64 = 0,
+    graph_hits: u64 = 0,
+    graph_misses: u64 = 0,
     dfly: hy_dfly.Dfly21Telemetry = .{},
 
     pub fn engramHitRate(self: Hy41Telemetry) f64 {
@@ -62,7 +64,8 @@ pub const Hy41Telemetry = struct {
             "{{\"prefill_tokens\":{d},\"decode_tokens\":{d},\"engram_hits\":{d},\"engram_misses\":{d}," ++
                 "\"engram_hit_rate\":{d:.4},\"engram_bytes_read\":{d},\"engram_stall_ms\":{d:.3}," ++
                 "\"engram_bcast_bytes\":{d},\"dfly_verify_steps\":{d},\"dfly_proposed\":{d}," ++
-                "\"dfly_accepted\":{d},\"dfly_accept_rate\":{d:.4},\"kfd_evicted_ms_delta\":{d}}}",
+                "\"dfly_accepted\":{d},\"dfly_accept_rate\":{d:.4},\"kfd_evicted_ms_delta\":{d}," ++
+                "\"graph_hits\":{d},\"graph_misses\":{d}}}",
             .{
                 self.prefill_tokens,
                 self.decode_tokens,
@@ -77,6 +80,8 @@ pub const Hy41Telemetry = struct {
                 self.dfly.accepted_tokens,
                 self.dfly.acceptRate(),
                 self.kfd_evicted_ms_delta,
+                self.graph_hits,
+                self.graph_misses,
             },
         );
     }
@@ -260,6 +265,8 @@ pub const Hy41Engine = struct {
             t.engram_stall_ns = rt.stats.engram_stall_ns;
             t.engram_bcast_bytes = rt.stats.engram_bcast_bytes;
             t.kfd_evicted_ms_delta = rt.stats.kfd_evicted_ms_delta;
+            t.graph_hits = rt.stats.graph_hits;
+            t.graph_misses = rt.stats.graph_misses;
         }
         t.dfly = self.dfly.telemetry;
         return t;

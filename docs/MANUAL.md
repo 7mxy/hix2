@@ -68,15 +68,19 @@ If the default exceeds available VRAM, `hix2` reports the shortfall and prompts 
 
 | Model Family | Serving Backends & GPUs | CPU SIMD (`--backend cpu`) | Modalities | Memory Offload (`--ram-budget-mb`, `--spill-dir`) | Default `--kv-cache auto` |
 |---|---|---|---|---|---|
-| **DeepSeek-V4.1** (`deepseek41`) | 1 GPU on Apple Silicon Metal (`M5U`), 8× V620 RDNA2 (`TP=8`, `--host-embed`) | No (`pack` / KFD kernel suites) | Text (`HI2 v6.x`, `TrellisMX`, NVMe Engrams + DSpark MTP) | Hybrid NVMe LRU MoE pool (`--moe-offload-pct`) | MXFP / compressed MLA |
-| **Mistral-5-Nano** (`mistral5`) | 1, 2, or 4 GPUs (`RDNA2/3`, `TP=1, 2, 4`) | No | Text, Image (VCN Pixtral; `HI2 v6.2`, `FITQ 2.0` loader/dispatch) | Yes (MoE + `dsa_kvstream`) | dynamic (`fp16` / `int8`) |
-| **Muse-Glimmer-1.5** (`muse_glimmer`) | 1 GPU (`gfx1030`, `gfx1100`) | No | Text (`HI2 v7.0`, `FITQ` / `FITQ 2.0`, `DFlash-2`, `SoloSpec`, `KirKvO1`) | No (rejected; supports `--host-embed`) | `int8` |
-| **Inkling-2-Mini** (`inkling2_loop`) | 1–8 GPUs (`RDNA1/2/3`, `TP=1, 2, 4` P2P) | No | Text, Image, MJPEG | Yes (KV + MoE + `--host-embed`) | `int8` |
-| **Qwen4** (`qwen4_moe`) | 1, 2, or 4 GPUs (`RDNA1/2/3`) | No | Text, Image, MJPEG, `/v1/spotlight` (`HI2 v5/v6`, `FITQ` / `FITQ 2.0`, `GGUF`, `SoloSpec`) | Yes (KV + MoE + `qsa_kvstream` + `--host-embed`) | dynamic (`fp16` / `int8` by VRAM & ctx fit) |
-| **LFM3-Omni / LFM3-2B** (`lfm3_omni`, `lfm3`) | 1 GPU (`RDNA1/2/3`, Metal) | Yes (`AVX-512` / `AVX2` / ARM64 `NEON`) | Text, Image, Video, Audio, Speech, `/v1/spotlight` (`HI2 v7.0`, `HI4`, `SoloSpec`) | No (rejected) | `fp16` |
+| **DeepSeek-V4.1** (`deepseek41`) | 1 GPU on Apple Silicon Metal (`M5 Ultra`), 8× V620 RDNA2 (`TP=8`, `--host-embed`) | No (`pack` / KFD kernel suites) | Text (`HI2 v6.x`, `TrellisMX`, NVMe Engrams + DSpark MTP, Wave32 MLA Spotlight) | Hybrid NVMe LRU MoE pool (`--moe-offload-pct`) | MXFP / compressed MLA |
+| **Hy4.1-Flash-INT4** (`hy41`) | 1, 2, 4, or 8 GPUs (`RDNA2`, `TP=4`/`EP=4` primary) | No | Text (`INT4` g128 + `FP8` E4M3, disk-Engram, `DFly2.1`) | Disk Engram (`0 GiB` VRAM) | dynamic (`fp16` / `int8`) |
+| **Mistral-5-Nano** (`mistral5`) | 1, 2, or 4 GPUs (`RDNA2/3`, `TP=1, 2, 4`, `PP=N`) | No | Text, Image (VCN Pixtral; `HI2 v6.2`, `FITQ 2.0`, `KirKvO1`, Spotlight) | Yes (MoE + `dsa_kvstream`) | dynamic (`fp16` / `int8`) |
+| **Muse-Glimmer-1.5** (`muse_glimmer`) | 1 GPU (`gfx1030`, `gfx1100`) or `PP=N` | No | Text (`HI2 v7.0`, `FITQ 2.0` / `FITQ 1.x` compat, `DFlash-2`, `SoloSpec`, `KirKvO1`, Spotlight) | No (rejected; supports `--host-embed`) | `int8` |
+| **Inkling-2-Mini** (`inkling2_loop`) | 1–8 GPUs (`RDNA1/2/3`, `TP=1, 2, 4`, `PP=N` P2P) | No | Text, Image, MJPEG, Spotlight (`HI2 v4.1`) | Yes (KV + MoE + `--host-embed`) | `int8` |
+| **Qwen4** (`qwen4_moe`) | 1, 2, or 4 GPUs (`RDNA1/2/3`, `PP=N`) | No | Text, Image, MJPEG, `/v1/spotlight` (`HI2 v7/v6/v5`, `FITQ 2.0` / `FITQ 1.x` compat, `GGUF`, `SoloSpec`) | Yes (KV + MoE + `qsa_kvstream` + `--host-embed`) | dynamic (`fp16` / `int8` by VRAM & ctx fit) |
+| **LFM3-Omni / LFM3-2B** (`lfm3_omni`, `lfm3`) | 1 GPU (`RDNA1/2/3`, Metal) | Yes (`AVX-512` / `AVX2` / ARM64 `NEON`) | Text, Image, Video, Audio, Speech, `/v1/spotlight` (`HI2 v7.0`, canonical `HI4`, `SoloSpec`) | No (rejected) | `fp16` |
 | **LiquidAI `d1-Omni-2B` / `d1-2B`** (`D1Model`: `lfm3_omni`, `lfm3_vl`) | 1 GPU (`gfx1011`, `gfx1030`, `gfx1100`, Metal) | Yes (`AVX-512` / `AVX2` / ARM64 `NEON`) | Text, Image/Video (`VCN`), Audio (`d1-Omni-2B`), `/v1/decisions` | No (rejected) | `fp16` |
 | **ctxprune-small** (`modernbert`) | CPU SIMD only (auto-selected on Linux & macOS) | Yes (`--cpu-threads`) | Text (`/v1/spotlight`) | N/A | — |
 | **Vektor-1** (`vektor1`) | No (`test` only) | `test vektor1` only | Text self-test | No | — |
+
+> **Tokenizer discovery & fail-closed guard:** `hix2` discovers `tokenizer.json`, `tekken.json`, `tokenizer-compat/tokenizer.json`, native `tiktoken.model` / `tiktoken/tokenizer.model` (`#417`), embedded `meta.tokenizer_json`, or explicit `--tokenizer <path>`. When real weights lack a tokenizer, `serve` fails closed with `MissingTokenizer` (`#411`) instead of falling back to raw bytes.
+> **v0.7.0 foundations (not yet wired into `hix2 serve`):** `XGrammar-2` mask engine (`src/server/grammar_mask.zig`), `LeanAttention` Stream-K (`src/gpu/lean_attn_sched.zig`), `nvme_pager` (`src/mem/nvme_pager.zig`), shared `DiT` / `ACE-Music-V1-Flash` / `hw_encode` (`src/model/{dit,ace_music}/`, `src/media/hw_encode.zig`), and `EXLR8 v5` (`src/loader/exlr8.zig`) exist as library/test modules on `main`.
 
 ---
 
@@ -90,7 +94,7 @@ If the default exceeds available VRAM, `hix2` reports the shortfall and prompts 
 Repack a local checkpoint into a `128 B`-aligned, SHA-256-verified `.hix2pack` archive (defaults to `<model-dir>/model.hix2pack`):
 
 ```bash
-./zig-out/bin/hix2 pack /path/to/checkpoint /tmp/model.hix2pack --prune-safetensors
+./zig-out/bin/hix2 pack /path/to/checkpoint ./model.hix2pack --prune-safetensors
 ```
 
 ### Strict Zero-Eager AQL Decode & Memory Offload Tiers
@@ -165,10 +169,13 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 | `--offline` | `HF_HUB_OFFLINE` | `false` | flag | Resolve cached snapshot only without network access |
 | `--prune-safetensors` | — | `false` | flag | Delete top-level `*.safetensors` after `.hix2pack` header opens (does not re-hash full payload; keep source backups until verified) |
 | `--served-model-name <id>` | — | auto | string | Override model ID returned by `/v1/models` and completions |
-| `--tokenizer <path>` | — | auto | file path | Override `tokenizer.json` path |
+| `--tokenizer <path>` | — | auto | file path | Override tokenizer path (`tokenizer.json`, `tekken.json`, or native `tiktoken.model`) |
 | `--host <ip>` | `HIX2_HOST` | `0.0.0.0` | dotted IPv4 address | HTTP listener bind IP |
 | `--port <port>` | `HIX2_PORT` | `8000` | `0..65535` | HTTP listener port |
-| `--gpus <csv>` | `HIX2_GPUS` | `0` | 1–8 comma-separated GPU indices | GPU index or tensor-parallel GPU list |
+| `--gpus <csv>` | `HIX2_GPUS` | `0` | 1–8 comma-separated GPU indices | GPU index or TP/PP GPU list |
+| `--tp <n>` | — | auto | `1..8` | Explicit Tensor Parallel world size (must match `--gpus` / `--pp`) |
+| `--pp <n>` | — | `1` | `1..MAX_PP_WORLD` | Pipeline parallel stages (`TP = num_gpus / PP`; unified `PpCoordinator` on `Qwen4`, `Mistral-5`, `Muse-Glimmer-1.5`) |
+| `--pp-splits <csv>` | — | auto-balanced | comma-separated layer counts | Explicit per-stage layer counts (e.g. `14,13,13`) |
 | `--arch <gfx...>` | — | auto | compiled arch (e.g. `gfx1030`, `gfx1100`) | Restrict runtime GPU architecture selection |
 | `--backend <name>` | — | `metal` (macOS) / `kfd` (Linux) | `kfd` \| `hip` \| `metal` \| `cpu` | HAL backend (`kfd` zero-ROCm Linux, `metal` Apple Silicon, `cpu` SIMD serve/test, `hip` glibc profiler) |
 | `--cpu-isa <isa>` | — | `auto` | `auto` \| `scalar` \| `avx2` \| `avx512` | Select CPU SIMD ISA for `--backend cpu` |
@@ -178,9 +185,12 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 | `--wmma <mode>` / `--no-wmma` | — | `auto` | `auto` \| `on` \| `off` | Toggle RDNA3 WMMA kernels vs Wave32 dot2/sdot4 fallback |
 | `--max-seq-len <n>` | — | auto-fit per family | `>= 128` (up to model max) | Maximum context length |
 | `--max-active-seqs <n>` | — | `8` | `1..64` (per-engine caps apply) | Maximum concurrent scheduler slots |
+| `--prefill-chunk <n>` | — | auto | `32..4096` | Override prefill chunk size on `serve` (`deepseek41` and `hy41` only) |
 | `--kv-cache <mode>` | — | `auto` | `auto` \| `fp16` \| `int8` | KV cache precision (`auto` selects per-family default from table above) |
 | `--kv-resident <tokens>` | — | `0` | integer >= 0 | VRAM KV ring tokens/layer for Qwen4 `qsa_kvstream` / Mistral-5 `dsa_kvstream` (`0` = all-VRAM) |
 | `--kv-host-tokens <tokens>` | — | `0` (`auto`) | integer >= 0 | Host pinned KV mirror capacity for Qwen4 / Mistral-5 KV streaming |
+| `--kv-o1 <mode>` | — | `off` | `off` \| `shadow` \| `on` | `KirKvO1` `O(1)` global KV tiering (`Muse-Glimmer` / `Mistral-5`) |
+| `--kv-o1-budget <tokens>` | — | `4096` | `256..1048576` | Tier-0 exact VRAM KV token budget per seq when `--kv-o1 != off` |
 | `--host-embed` / `--no-host-embed` | — | `auto` | flag | Keep token embeddings in host RAM vs VRAM (`Muse-Glimmer`, `Qwen4`, `Inkling-2`; `DeepSeek-V4.1` leaves it disabled on Metal and skips auto-sizing, and auto-enables on non-Metal backends only when RAM and residency checks pass) |
 | `--moe-act <mode>` | — | `a8` | `a8` \| `a16` | MoE prefill activation precision (Inkling-2-Mini only) |
 | `--gpu-memory-utilization <f>` | — | `0.94` | `0.10..0.98` | Fraction of GPU VRAM used for sizing |
@@ -193,6 +203,7 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 | `--dflash2-model <dir\|file>` | — | `null` | path | Companion DFlash-2 draft model weights |
 | `--solospec-adapter <dir>` | — | `null` | directory path | NVIDIA SoloSpec LoRA adapter bundle dir (`NVlabs/SoloSpec`) |
 | `--no-vision` | — | `false` | flag | Skip vision encoder weights and scratch arena (`mistral5`, `qwen4`, `lfm3`, `inkling2`) |
+| `--lm-head-i8` | — | `false` | flag | Use load-time per-row symmetric INT8 `lm_head` shadow copy in LFM3 canonical `HI4` decode megakernel |
 | `--allow-no-engram` | — | `false` | flag | Allow DeepSeek-V4.1 body-only execution when config sets `engram_layer_ids` |
 | `--sdma` / `--no-sdma` | `HIX2_SDMA` | `off` | `0` \| `1` | Enable/disable usermode KFD SDMA DMA queues with 1 MiB hardware link-gate yielding (opt-in; RDNA1 routes `<4 MiB` copies to compute blit) |
 | `--decode-qos <mode>` | — | `off` | `auto` \| `on` \| `off` | Multi-ACE realtime decode QoS & auto CU mask (serve queue split pending) |
@@ -212,7 +223,7 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 | `--steer-layers <spec>` | — | `null` | e.g. `12-24` or `10,12,14` | Filter active steering layers |
 | `--steer-allow-hook-mismatch` | — | `false` | flag | Explicit opt-in to override `glp.hook_point` / `direction.0` conformance checks |
 | `--spotlight` | — | `false` | flag | Spotlight-only mode on LFM3-Omni (skips vision/audio/speech towers for minimal VRAM) |
-| `--spotlight-head <path>` | — | auto-detect sibling `spotlight_head.safetensors` | `.safetensors` path | Load trained LFM3 Spotlight sidecar head (`[6, 16]` weights/temps + 2-layer MLP) for calibrated `[0.0, 1.0]` `/v1/spotlight` scoring |
+| `--spotlight-head <path\|dir>` | — | auto-detect sibling `spotlight_head.safetensors` | file or dir path | Load trained Spotlight sidecar head (`LFM3`, `Qwen4`, `DeepSeek-V4.1`; not loaded under `PP>1`) for calibrated `[0.0, 1.0]` `/v1/spotlight` scoring |
 | `-h`, `--help` | — | — | flag | Print command usage and exit |
 
 ### `hix2 init-config <omp|freehand>`
@@ -260,7 +271,7 @@ This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, wi
 Full request/response schemas, error codes, and backend matrices are documented in [docs/guides/spotlight-and-decisions.md](guides/spotlight-and-decisions.md).
 
 - **Spotlight (`GET/POST /v1/spotlight`):** Zero-decode Stencil line/item scorer (`application/json`, `identity`/`zstd`/`gzip`, `32 MiB` limit, returns `Stencil-Cost-Usd: 0` and `X-Request-Id: sp-<hex>`). Runs `darioooooo0o/ctxprune-small` (`ModernBertForTokenClassification`) on CPU SIMD (Linux & macOS, no GPU needed), `LFM3` / `LFM3-Omni-2B` on Linux RDNA & macOS Metal (`--spotlight`, `--spotlight-head`), and `Qwen4` on Linux RDNA.
-- **Decision (`GET/POST /v1/decisions`, alias `/decisions/v1/systemone`):** Single-forward-pass System One evaluation (`output_tokens: 0`) for `LiquidAI/d1-Omni-2B` (text, image/video via native VCN, audio + spoken `instructions`) and `LiquidAI/d1-2B` (text, image/video via native VCN) across CPU (`AVX-512` / `AVX2` / ARM64 `NEON`), Apple Silicon Metal (`hix2-kir-metal`), and RDNA1/2/3 (`gfx1011`, `gfx1030`, `gfx1100`). Supported question types: `noul`, `choice` (single + `multiple`), `score`, `text`, `number` (pointer `Read` or 128-point `range` `Estimate`), `date`, `box`, and `boxes` (`text`, `number` `Read`, and `date` return JSON/text pointer `"span"` + optional `"path"`).
+- **Decision (`GET/POST /v1/decisions`, aliases `/decisions/v1/systemone`, `/v1/systemone`, `/alpha/decisions`):** Single-forward-pass System One evaluation (`output_tokens: 0`) for `LiquidAI/d1-Omni-2B` (text, image/video via native VCN, audio + spoken `instructions`) and `LiquidAI/d1-2B` (text, image/video via native VCN) across CPU (`AVX-512` / `AVX2` / ARM64 `NEON`), Apple Silicon Metal (`hix2-kir-metal`), and RDNA1/2/3 (`gfx1011`, `gfx1030`, `gfx1100`). Supported question types: `noul`, `choice` (single + `multiple`), `score`, `text`, `number` (pointer `Read` or 128-point `range` `Estimate`), `date`, `box`, and `boxes` (`text`, `number` `Read`, and `date` return JSON/text pointer `"span"` + optional `"path"`).
 
 ```bash
 # Spotlight (ModernBERT CPU SIMD — no GPU needed)
@@ -282,7 +293,7 @@ curl -s http://127.0.0.1:8000/v1/decisions -H 'Content-Type: application/json' \
 
 ### Opt-In Runtime Flags (`HIX2_*`)
 
-Quiet `BENCHMARKING.md` A/B sweeps on `par1-cs25` (`e1b5be5`) verified all opt-in runtime flags pass with canonical SHAs and `kfd_evicted_ms_delta = 0 ms`; they remain opt-in (`0` by default) to avoid non-target overhead:
+Quiet `BENCHMARKING.md` A/B sweeps on the `8× V620` host (`e1b5be5`) verified all opt-in runtime flags pass with canonical SHAs and `kfd_evicted_ms_delta = 0 ms`; they remain opt-in (`0` by default) to avoid non-target overhead:
 - `HIX2_AQL_CHAIN=1`: Barrier-free AQL kernel chaining for `M <= 64` graphs (+0.2% TP=4 decode; within run variance).
 - `HIX2_STEP_PIPELINE=1`: Overlaps host batch prep and SSE emission with in-flight GPU decode steps (+0.1% TP=4 decode).
 - `HIX2_SDMA=1` (`--sdma`): Usermode KFD SDMA queues with 1 MiB hardware link-gate yielding (target for PCIe offload/KV-stream overlap; -0.3% when idle in resident mode).
@@ -362,7 +373,7 @@ Run diagnostic or benchmark suites via `hix2 test <suite...> [options]` or `hix2
 | `test lfm3`, `lean-attn` | LFM3-Omni kernel ops/golden fixtures (golden checks require `--model` + a golden dir) and Lean attention checks | `--gpus`, `--backend`, `--model`, `--*-golden-dir` |
 | `test vektor1` | Vektor-1 CPU SIMD self-tests and decode microbenchmark (no GPU required) | `--cpu-isa`, `--cpu-threads` |
 | `bench attn`, `decode-l3`, `sched`, `16k1k` | Fixed workloads: `attn` (`16K`/`32K`/`128K`, 5 iters), `decode-l3` (`16K`–`128K`, 10 iters), `sched` (`2K` context), `16k1k` (`16,384` prefill + `1,024` decode) | `--gpus` |
-| `bench lfm3`, `deepseek41` | Prefill/decode latency and per-op breakdown benchmarks (`deepseek41` supports `--allow-no-engram`) | `--model`, `--prefill-len`, `--iters`, `--profile`, `--backend`, `--gpus` |
+| `bench lfm3`, `deepseek41`, `hi4` (`hi4-v2`), `metal-media` | Prefill/decode latency and per-op breakdown (`deepseek41` supports `--allow-no-engram`), canonical `HI4` microbench, and Metal media bench | `--model`, `--prefill-len`, `--iters`, `--profile`, `--backend`, `--gpus` |
 | `bench qwen4-kernels`, `mistral5-kernels`, `glimmer-kernels`, `deepseek41-kernels`, `deepseek41-mega` | Standalone kernel & megakernel microbenchmark suites (non-qualification; see `BENCHMARKING.md`) | `--gpus`, `--iters`, `--wmma` |
 
 ---

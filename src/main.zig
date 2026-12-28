@@ -214,6 +214,7 @@ fn makeCommonServeOpts(
         .wmma_mode = cli.wmma_mode,
         .spill_dir = cli.spill_dir,
         .moe_ssd_cache = cli.moe_ssd_cache,
+        .nvme_offload_dir = cli.nvme_offload_dir,
         .speculator_mode = cli.speculator_mode,
         .mtp_steps = cli.mtp_steps,
         .mtp_steps_explicit = cli.mtp_steps_explicit,
@@ -273,6 +274,7 @@ fn makeModernBertServeOpts(
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
         .moe_adaptive_skip = cli.moe_adaptive_skip,
         .moe_ssd_cache = cli.moe_ssd_cache,
+        .nvme_offload_dir = cli.nvme_offload_dir,
         .cpu_threads = cli.cpu_threads,
         .serve_host = cli.serve_host,
         .serve_port = cli.serve_port,
@@ -485,6 +487,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.suffix_spec_mode != .off and (cli.run_test_server or cli.isServe())) {
         try out.print("Error: --spec-suffix {s} is not yet wired into model serve loops (use off)\n", .{@import("spec/spec.zig").suffixSpecModeName(cli.suffix_spec_mode)});
         return error.InvalidArgs;
+    }
+    if (cli.run_test_server or cli.isServe()) {
+        try cli_serve.rejectUnsupportedDSpineServe(cli.speculator_mode, out);
     }
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
     if (active_model_cfg.quant_format == .fitq and active_model_cfg.quant_version == 2 and (cli.run_test_server or cli.isServe())) {
@@ -1337,7 +1342,7 @@ fn rejectUnwiredPp(
     }
     if (is_serve_cmd) {
         try out.print(
-            "Error: --pp {d} is not yet wired for architecture '{s}' (currently wired: qwen4_moe, mistral5)\n",
+            "Error: --pp {d} is not yet wired for architecture '{s}' (currently wired: qwen4_moe, mistral5, muse_glimmer)\n",
             .{ pp_world, @tagName(arch) },
         );
     } else {
@@ -1360,9 +1365,11 @@ test "rejectUnwiredPp gates by architecture via pp_coord capability table" {
     try rejectUnwiredPp(4, "10,10,10,10", .qwen4_moe, true, false, &w);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .inkling2_loop, true, false, &w));
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .muse_glimmer, true, false, &w));
+    try rejectUnwiredPp(2, null, .muse_glimmer, true, false, &w);
     w = std.Io.Writer.fixed(&buf);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(1, "40", .muse_glimmer, true, false, &w));
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .deepseek41, true, false, &w));
     w = std.Io.Writer.fixed(&buf);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .qwen4_moe, false, true, &w));
 }
@@ -1546,6 +1553,9 @@ test {
     _ = @import("spec/depth_controller.zig");
     _ = @import("spec/patch_table.zig");
     _ = @import("spec/driver.zig");
+    _ = @import("spec/dspine.zig");
+    _ = @import("model/mistral5/solospec.zig");
+    _ = @import("model/inkling2/solospec.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;

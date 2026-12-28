@@ -186,7 +186,7 @@ Generated directly from AMD's official `specs/amdgpu_isa_rdna2.xml` (`Architectu
 
 ### Cache Hierarchy & L3 / Infinity Cache (MALL)
 
-*(Verified against live `par1-cs25` KFD topology `/sys/class/kfd/kfd/topology/nodes/1/caches` on Radeon PRO V620, PCI `0x73a1`.)*
+*(Verified against live KFD topology `/sys/class/kfd/kfd/topology/nodes/1/caches` on Radeon PRO V620, PCI `0x73a1`.)*
 
 | Level | Size (`gfx1030` / V620) | Line Size | Policy & Notes for `hix2` |
 | --- | --- | ---: | --- |
@@ -205,7 +205,7 @@ Generated directly from AMD's official `specs/amdgpu_isa_rdna2.xml` (`Architectu
 
 ### VCN 3.0 Hardware Media Engine
 
-*(Verified against live `par1-cs25` IP discovery `/sys/class/drm/card*/device/ip_discovery/die/0` and `src/hal/vcn.zig`.)*
+*(Verified against live IP discovery `/sys/class/drm/card*/device/ip_discovery/die/0` and `src/hal/vcn.zig`.)*
 
 - **IP & Instances:** **VCN 3.0** (`UVD 0:3.0.0`, `1:3.0.1`), **2 physical VCN instances**.
 - **DRM Queue Model (`amdgpu`):** Separate **`AMDGPU_HW_IP_VCN_DEC`** (decode) and **`AMDGPU_HW_IP_VCN_ENC`** (encode) rings, plus 1 active **`AMDGPU_HW_IP_VCN_JPEG`** ring (`jpeg_v3_0`) driven directly via `PACKETJ` registers `0x4000..0x40e3`.

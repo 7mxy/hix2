@@ -5,6 +5,8 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const p2p_pp = @import("../../hal/p2p_pp.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
@@ -191,6 +193,11 @@ pub const Runner = struct {
     last_decode_mode: ?aql_graph.DecodeDispatchMode = null,
     spotlight: ?SpotlightHook = null,
 
+    pp_stage: ?pp_plan.StageSlice = null,
+    pp_in: ?*p2p_pp.StageChannel = null,
+    pp_out: ?*p2p_pp.StageChannel = null,
+    pp_seq: u32 = 1,
+
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -204,7 +211,7 @@ pub const Runner = struct {
         ecfg: types.EngineConfig,
         kv_global_blocks: u32,
     ) !Runner {
-        const info = try weights_mod.readVramInfo(allocator, io, spec_path);
+        const info = try weights_mod.readVramInfoForStage(allocator, io, spec_path, ecfg.stage);
         const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
         if (is_metal and (ecfg.dflash2_model_spec != null or ecfg.solospec_adapter_spec != null)) {
             return error.UnsupportedSpeculatorOnMetal;
@@ -222,9 +229,9 @@ pub const Runner = struct {
         // watermark via VramBudgetArbiter BEFORE allocating any GPU arenas.
         const pre_scratch_bytes = types.estimateScratchVramBytes(&info.mc, ecfg.max_chunk);
         var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
-        const specs = types.buildKvLayerSpecs(&info.mc, &specs_buf);
+        const specs = types.buildKvLayerSpecsForStage(&info.mc, ecfg.stage, &specs_buf);
         const is_kvo1_tier0 = types.isKvO1Tier0Active(ecfg.kv_o1);
-        const kv_est = types.estimateKvBytesWithO1(&info.mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
+        const kv_est = types.estimateKvBytesWithO1ForStage(&info.mc, ecfg.stage, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
         const eff_global_blocks: u32 = if (is_kvo1_tier0)
             kv_est.global_blocks
         else
@@ -283,7 +290,7 @@ pub const Runner = struct {
         var arena_w = try Arena.init(device, dev_idx, w_budget, mem_kind);
         errdefer if (!transferred_to_rn) arena_w.deinit(device);
 
-        var w = try weights_mod.Weights.loadFromSpec(allocator, io, device, &arena_w, spec_path, ecfg.host_embed);
+        var w = try weights_mod.Weights.loadFromSpecForStage(allocator, io, device, &arena_w, spec_path, ecfg.host_embed, ecfg.stage);
         errdefer if (!transferred_to_rn) w.deinit();
         if (is_metal and (w.has_fq4 or w.has_fitq or w.has_ggml)) {
             return error.UnsupportedFormatOnMetal;
@@ -358,6 +365,7 @@ pub const Runner = struct {
             .scratch = scratch,
             .host_embed_stage = host_embed_stage,
             .vram_arbiter = vram_arbiter_opt,
+            .pp_stage = ecfg.stage,
         };
         transferred_to_rn = true;
         errdefer rn.deinit();
@@ -525,7 +533,7 @@ pub const Runner = struct {
                     for (0..H) |c| dst[c] = @bitCast(@as(f16, @floatCast(tmp_f32[c])));
                 }
             },
-            .fq4, .f16 => return,
+            .none, .fq4, .f16 => return,
         }
         try self.device.copyH2D(
             self.arena_scratch.buf,
@@ -1637,18 +1645,28 @@ pub const Runner = struct {
 
         // Gather embeddings on GPU if .fq4 or .f16 (host embeds already copied into h_resid),
         // then apply MuseGlimmerTextNormedEmbedding's weightless RMSNorm in-place.
-        try self.launchEmbedOnDevice(m_tokens);
-        const emb_rn = abi.Hix2GlimmerRmsNormArgs{
-            .x_va = self.scratch.h_resid.va,
-            .w_va = 0,
-            .resid_va = 0,
-            .out_va = self.scratch.h_resid.va,
-            .m_tokens = m_tokens,
-            .hidden = H,
-            .eps = mc.rms_norm_eps,
-            .pad = 0,
-        };
-        try self.submitKernel(self.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &emb_rn, .{ .barrier = true });
+        // Non-embedding PP stages instead wait for the incoming [M, H] FP16 activation handoff.
+        const is_pp_partial = (self.pp_stage != null and self.pp_stage.?.pp_world > 1);
+        const pp_stage: pp_plan.StageSlice = self.pp_stage orelse pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len));
+        const pp_seq_cur: u32 = if (self.pp_seq == 0) 1 else self.pp_seq;
+        const pp_act_bytes: u32 = @intCast(@as(usize, m_tokens) * @as(usize, H) * 2);
+        if (is_pp_partial and !pp_stage.has_embed) {
+            const ch_in = self.pp_in orelse return error.InvalidTpWorld;
+            try ch_in.submitWaitRecvOn(self.device, self.q, pp_seq_cur, self.scratch.h_resid.va, pp_act_bytes, .{ .barrier = true, .flush_doorbell = false });
+        } else {
+            try self.launchEmbedOnDevice(m_tokens);
+            const emb_rn = abi.Hix2GlimmerRmsNormArgs{
+                .x_va = self.scratch.h_resid.va,
+                .w_va = 0,
+                .resid_va = 0,
+                .out_va = self.scratch.h_resid.va,
+                .m_tokens = m_tokens,
+                .hidden = H,
+                .eps = mc.rms_norm_eps,
+                .pad = 0,
+            };
+            try self.submitKernel(self.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &emb_rn, .{ .barrier = true });
+        }
 
         const kv_mode_u32: u32 = if (self.kv_mode == .int8_per32) 1 else 0;
         const head_group: u32 = Q_heads / KV_heads;
@@ -2373,10 +2391,24 @@ pub const Runner = struct {
             try self.kv_o1.?.uploadRopePos(pos_start, m_tokens);
         }
 
-        if (self.w.embed == .fq4 or self.w.embed == .f16) {
-            try self.device.copyH2D(self.arena_scratch.buf, self.scratch.tok_ids.offset, std.mem.sliceAsBytes(toks));
-        } else {
-            try self.gatherHostEmbeddings(toks, m_tokens);
+        const is_pp_partial = (self.pp_stage != null and self.pp_stage.?.pp_world > 1);
+        const pp_stage: pp_plan.StageSlice = self.pp_stage orelse pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len));
+        const pp_seq_cur: u32 = if (self.pp_seq == 0) 1 else self.pp_seq;
+        const pp_act_bytes: u32 = @intCast(@as(usize, m_tokens) * @as(usize, self.w.mc.hidden_size) * 2);
+        if (is_pp_partial) {
+            if (!pp_stage.has_embed and self.pp_in == null) return error.InvalidTpWorld;
+            if (!pp_stage.has_head and self.pp_out == null) return error.InvalidTpWorld;
+        }
+        defer if (is_pp_partial) {
+            self.pp_seq = if (pp_seq_cur == std.math.maxInt(u32)) 1 else pp_seq_cur + 1;
+        };
+
+        if (!is_pp_partial or pp_stage.has_embed) {
+            if (self.w.embed == .fq4 or self.w.embed == .f16) {
+                try self.device.copyH2D(self.arena_scratch.buf, self.scratch.tok_ids.offset, std.mem.sliceAsBytes(toks));
+            } else {
+                try self.gatherHostEmbeddings(toks, m_tokens);
+            }
         }
 
         const steer_ctx_opt: ?glp_runtime.GlpStepCtx = if (self.steer) |*sr| blk_st: {
@@ -2386,15 +2418,16 @@ pub const Runner = struct {
 
         const slot_kvo1_mode: kv_o1_mod.KvO1Mode = if (self.kv_o1) |*ko| ko.effectiveModeForSlot(seq_idx) else .off;
         const eff_kvo1_mode = resolveKvO1ModeForStep(slot_kvo1_mode, allow_kvo1, capture_aux_vas != null);
-        const n_logit_rows: u32 = if (want_logits) (if (sample_all_rows) m_tokens else 1) else 0;
+        const eff_want_logits: bool = want_logits and (!is_pp_partial or pp_stage.has_head);
+        const n_logit_rows: u32 = if (eff_want_logits) (if (sample_all_rows) m_tokens else 1) else 0;
 
         const kv_len_hint: u32 = if (use_tier0_pos)
             @max(tier0_pos_start + m_tokens, @min(pos_start + m_tokens, self.w.mc.sliding_window_size))
         else
             pos_start + m_tokens;
         const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, kv_len_hint, false);
-        const can_graph = is_decode_step and m_tokens <= MAX_LOGIT_ROWS;
-        const mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode) .strict_zero_eager else .allow_eager_fallback;
+        const can_graph = !is_pp_partial and is_decode_step and m_tokens <= MAX_LOGIT_ROWS;
+        const mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode and !is_pp_partial) .strict_zero_eager else .allow_eager_fallback;
 
         if (is_decode_step) {
             var sink = try aql_graph.GraphCaptureSink.init(mode, can_graph);
@@ -2497,7 +2530,7 @@ pub const Runner = struct {
             use_tier0_pos,
             m_tokens,
             kv_len_hint,
-            want_logits,
+            eff_want_logits,
             sample_all_rows,
             steer_ctx_opt,
             null,
@@ -2508,7 +2541,27 @@ pub const Runner = struct {
             null,
             eff_kvo1_mode,
         );
+        if (is_pp_partial and !pp_stage.has_head) {
+            const ch_out = self.pp_out.?;
+            if (ch_out.peer_mapped) {
+                try ch_out.submitPushActOn(self.device, self.q, pp_seq_cur, self.scratch.h_resid.va, pp_act_bytes, .{ .barrier = true, .flush_doorbell = false });
+                try self.syncQueue();
+                if (!pp_stage.has_embed) {
+                    try self.pp_in.?.checkWaitTimeout(pp_seq_cur);
+                }
+            } else {
+                try self.syncQueue();
+                if (!pp_stage.has_embed) {
+                    try self.pp_in.?.checkWaitTimeout(pp_seq_cur);
+                }
+                try ch_out.copyViaHostStagingOn(self.device, pp_seq_cur, self.arena_scratch.buf, self.scratch.h_resid.offset, pp_act_bytes);
+            }
+            return;
+        }
         try self.syncQueue();
+        if (is_pp_partial and !pp_stage.has_embed) {
+            try self.pp_in.?.checkWaitTimeout(pp_seq_cur);
+        }
         if (use_tier0_pos) {
             if (self.kv_o1) |*ko| {
                 const sal_last: f32 = if (eff_kvo1_mode == .active_fuse)

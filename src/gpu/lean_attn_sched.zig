@@ -254,6 +254,175 @@ pub const LeanAttnPlan = struct {
     max_tiles_per_cta: u64,
 };
 
+/// Live model-decode dispatch bundle produced by `maybePlanLeanAttnDecode`.
+/// Zero heap allocation; callers supply `out_descs` / `cta_descs` from their scratch arena.
+pub const LeanAttnDecodeDispatch = struct {
+    kernel_symbol: [:0]const u8,
+    plan: LeanAttnPlan,
+    tile_k: u32,
+    n_q_heads: u32,
+    head_dim_qk: u32,
+    partial_scratch_bytes: usize,
+
+    pub fn buildArgs(
+        self: LeanAttnDecodeDispatch,
+        buffers: struct {
+            q_va: u64,
+            k_va: u64,
+            k_scale_va: u64 = 0,
+            v_va: u64,
+            v_scale_va: u64 = 0,
+            out_va: u64,
+            out_desc_va: u64,
+            cta_desc_va: u64,
+            partial_va: u64,
+            arrive_va: u64,
+            kv_seq_stride: u64,
+            kv_head_stride: u64,
+            kv_tok_stride: u64,
+            sc_seq_stride: u64 = 0,
+            sc_head_stride: u64 = 0,
+            sc_tok_stride: u64 = 0,
+            q_stride_elems: u32,
+            out_stride_elems: u32,
+            out_is_f32: bool = false,
+        },
+    ) LeanAttnArgs {
+        return .{
+            .q_va = buffers.q_va,
+            .k_va = buffers.k_va,
+            .k_scale_va = buffers.k_scale_va,
+            .v_va = buffers.v_va,
+            .v_scale_va = buffers.v_scale_va,
+            .out_va = buffers.out_va,
+            .out_desc_va = buffers.out_desc_va,
+            .cta_desc_va = buffers.cta_desc_va,
+            .partial_va = buffers.partial_va,
+            .arrive_va = buffers.arrive_va,
+            .kv_seq_stride = buffers.kv_seq_stride,
+            .kv_head_stride = buffers.kv_head_stride,
+            .kv_tok_stride = buffers.kv_tok_stride,
+            .sc_seq_stride = buffers.sc_seq_stride,
+            .sc_head_stride = buffers.sc_head_stride,
+            .sc_tok_stride = buffers.sc_tok_stride,
+            .q_stride_elems = buffers.q_stride_elems,
+            .out_stride_elems = buffers.out_stride_elems,
+            .active_ctas = self.plan.active_ctas,
+            .num_outputs = self.plan.num_outputs,
+            .tile_k = self.tile_k,
+            .n_q_heads = self.n_q_heads,
+            .attn_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(self.head_dim_qk)))),
+            .out_is_f32 = if (buffers.out_is_f32) 1 else 0,
+        };
+    }
+};
+
+/// Standalone Stream-K decode planner + schedule builder hook for model engines
+/// (`qwen4`, `mistral5`, `deepseek41`, `inkling2`). Live serving decode dispatch
+/// wiring lands in a follow-up GPU-validated wave; returns `null` when
+/// `selectLeanAttnAuto` declines (short uniform / empty batches).
+pub fn maybePlanLeanAttnDecode(
+    spec: arch_spec.ArchSpec,
+    live_num_cus: u32,
+    shape: AttnShape,
+    seq_lens: []const u32,
+    kv_dtype: KvDtype,
+    out_descs: []LeanAttnOutDesc,
+    cta_descs: []LeanAttnCtaDesc,
+) !?LeanAttnDecodeDispatch {
+    if (!selectLeanAttnAuto(spec, live_num_cus, shape, seq_lens, kv_dtype)) return null;
+    const max_ctas = maxPersistentCtasForArch(spec, live_num_cus, shape, kv_dtype);
+    const plan = try buildSchedule(max_ctas, shape, seq_lens, out_descs, cta_descs);
+    const sym = try kernelSymbol(shape, kv_dtype);
+    return .{
+        .kernel_symbol = sym,
+        .plan = plan,
+        .tile_k = shape.tile_k,
+        .n_q_heads = shape.n_q_heads,
+        .head_dim_qk = shape.head_dim_qk,
+        .partial_scratch_bytes = partialScratchBytes(max_ctas, plan.num_outputs, shape.head_dim_v),
+    };
+}
+
+/// Host reference executor for a concrete `buildSchedule` output.
+/// Walks every active CTA fragment, computes online-softmax partials per fragment,
+/// and merges split outputs using `mergeSoftmaxPartialsF64` (exact parity oracle).
+pub fn evalScheduledStreamKF64(
+    allocator: std.mem.Allocator,
+    plan: LeanAttnPlan,
+    out_descs: []const LeanAttnOutDesc,
+    cta_descs: []const LeanAttnCtaDesc,
+    tile_k: u32,
+    head_dim_qk: u32,
+    head_dim_v: u32,
+    n_kv_heads: u32,
+    max_seq: u32,
+    q: []const f64,
+    k: []const f64,
+    v: []const f64,
+    out: []f64,
+) !void {
+    const dk: usize = head_dim_qk;
+    const dv: usize = head_dim_v;
+    const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(head_dim_qk)));
+    const kv_head_stride: usize = @as(usize, max_seq) * dk;
+    const kv_seq_stride: usize = @as(usize, n_kv_heads) * kv_head_stride;
+    const v_head_stride: usize = @as(usize, max_seq) * dv;
+    const v_seq_stride: usize = @as(usize, n_kv_heads) * v_head_stride;
+
+    const partials = try allocator.alloc(SoftmaxPartial, plan.num_outputs * plan.max_partial_slots);
+    defer allocator.free(partials);
+    const partial_vecs = try allocator.alloc(f64, partials.len * dv);
+    defer allocator.free(partial_vecs);
+    const counts = try allocator.alloc(usize, plan.num_outputs);
+    defer allocator.free(counts);
+    @memset(counts, 0);
+
+    var ci: u32 = 0;
+    while (ci < plan.active_ctas) : (ci += 1) {
+        const cd = cta_descs[ci];
+        var j: u32 = 0;
+        while (j < cd.out_count) : (j += 1) {
+            const out_idx: usize = cd.out_begin + j;
+            const od = out_descs[out_idx];
+            if (od.seq_len == 0) {
+                @memset(out[out_idx * dv .. (out_idx + 1) * dv], 0.0);
+                continue;
+            }
+            const tile_start: u32 = if (j == 0) cd.first_kv_start else 0;
+            const tile_end: u32 = if (j + 1 == cd.out_count) cd.last_kv_end else (od.tile_end - od.tile_base);
+            const kv_start: u32 = tile_start * tile_k;
+            const clamped_end: u32 = @min(tile_end * tile_k, od.seq_len);
+            if (kv_start >= clamped_end) continue;
+
+            const span: usize = clamped_end - kv_start;
+            const scores = try allocator.alloc(f64, span);
+            defer allocator.free(scores);
+            const q_row = q[out_idx * dk .. (out_idx + 1) * dk];
+            const k_base = @as(usize, od.batch_idx) * kv_seq_stride + @as(usize, od.kv_head_idx) * kv_head_stride;
+            const v_base = @as(usize, od.batch_idx) * v_seq_stride + @as(usize, od.kv_head_idx) * v_head_stride;
+            for (0..span) |t| {
+                const pos: usize = kv_start + t;
+                const k_row = k[k_base + pos * dk .. k_base + (pos + 1) * dk];
+                var dot: f64 = 0.0;
+                for (q_row, k_row) |qv, kv| dot += qv * kv;
+                scores[t] = dot * scale;
+            }
+            const p_idx = out_idx * plan.max_partial_slots + counts[out_idx];
+            const p_out = partial_vecs[p_idx * dv .. (p_idx + 1) * dv];
+            const v_slice = v[v_base + @as(usize, kv_start) * dv .. v_base + @as(usize, clamped_end) * dv];
+            partials[p_idx] = computeOnlineSoftmaxPartialF64(scores, v_slice, dv, p_out);
+            counts[out_idx] += 1;
+        }
+    }
+
+    for (0..plan.num_outputs) |oi| {
+        if (out_descs[oi].seq_len == 0) continue;
+        const base = oi * plan.max_partial_slots;
+        mergeSoftmaxPartialsF64(partials[base .. base + counts[oi]], out[oi * dv .. (oi + 1) * dv]);
+    }
+}
+
 fn tileCountForSeq(seq_len: u32, tile_k: u32) u32 {
     if (seq_len == 0) return 1; // Synthetic zero-write tile guarantees deterministic zero output.
     return (seq_len + tile_k - 1) / tile_k;
@@ -980,5 +1149,99 @@ test "associative online-softmax merge parity vs FP64 reference including extrem
     for (out_inf) |v| {
         try std.testing.expect(!std.math.isNan(v));
         try std.testing.expectEqual(@as(f64, 0.0), v);
+    }
+}
+
+test "maybePlanLeanAttnDecode dispatch hook and exact schedule parity vs unsplit FP64 attention" {
+    const allocator = std.testing.allocator;
+    const sp = arch_spec.specFor(.gfx1030);
+    const sh = AttnShape.gqa128(4, 2, 16);
+
+    var out_descs: [16]LeanAttnOutDesc = undefined;
+    var cta_descs: [256]LeanAttnCtaDesc = undefined;
+
+    // Short uniform batch declines Stream-K cleanly (returns null).
+    const short_u = [_]u32{ 32, 32, 32, 32 };
+    try std.testing.expect((try maybePlanLeanAttnDecode(sp, sp.default_cus, sh, &short_u, .fp16, &out_descs, &cta_descs)) == null);
+
+    // Ragged multi-batch triggers Stream-K and builds valid 160B args.
+    const ragged_big = [_]u32{ 64, 2048, 8192, 32768 };
+    const disp_opt = try maybePlanLeanAttnDecode(sp, sp.default_cus, sh, &ragged_big, .int8_per32, &out_descs, &cta_descs);
+    try std.testing.expect(disp_opt != null);
+    const disp = disp_opt.?;
+    try std.testing.expectEqualStrings("hix2_lean_attn_gqa128_i8", disp.kernel_symbol);
+    const args = disp.buildArgs(.{
+        .q_va = 0x1000,
+        .k_va = 0x2000,
+        .v_va = 0x3000,
+        .out_va = 0x4000,
+        .out_desc_va = 0x5000,
+        .cta_desc_va = 0x6000,
+        .partial_va = 0x7000,
+        .arrive_va = 0x8000,
+        .kv_seq_stride = 1024,
+        .kv_head_stride = 512,
+        .kv_tok_stride = 128,
+        .q_stride_elems = 128,
+        .out_stride_elems = 128,
+    });
+    try std.testing.expectEqual(disp.plan.active_ctas, args.active_ctas);
+    try std.testing.expectEqual(disp.plan.num_outputs, args.num_outputs);
+
+    // End-to-end host schedule execution parity vs naive unsplit FP64 attention
+    // across empty slot (0), short slot (5), and multi-CTA split slot (260).
+    const test_sh = sh;
+    const seqs = [_]u32{ 0, 5, 260, 33 };
+    const max_ctas: u32 = 16;
+    const max_seq: u32 = 260;
+    const n_out: usize = seqs.len * test_sh.n_q_heads;
+    const plan = try buildSchedule(max_ctas, test_sh, &seqs, out_descs[0..n_out], cta_descs[0..max_ctas]);
+
+    const dk: usize = test_sh.head_dim_qk;
+    const dv: usize = test_sh.head_dim_v;
+    const kv_total: usize = seqs.len * test_sh.n_kv_heads * max_seq * dk;
+    const q = try allocator.alloc(f64, n_out * dk);
+    defer allocator.free(q);
+    const k = try allocator.alloc(f64, kv_total);
+    defer allocator.free(k);
+    const v = try allocator.alloc(f64, kv_total);
+    defer allocator.free(v);
+    for (q, 0..) |*x, i| x.* = @sin(@as(f64, @floatFromInt(i + 1)) * 0.13);
+    for (k, 0..) |*x, i| x.* = @cos(@as(f64, @floatFromInt(i + 3)) * 0.07);
+    for (v, 0..) |*x, i| x.* = @sin(@as(f64, @floatFromInt(i + 5)) * 0.19);
+
+    const got = try allocator.alloc(f64, n_out * dv);
+    defer allocator.free(got);
+    @memset(got, -999.0);
+    try evalScheduledStreamKF64(allocator, plan, out_descs[0..n_out], cta_descs[0..max_ctas], test_sh.tile_k, test_sh.head_dim_qk, test_sh.head_dim_v, test_sh.n_kv_heads, max_seq, q, k, v, got);
+
+    // Compare every output row against naive unsplit FP64 softmax reference.
+    const kv_h_stride: usize = max_seq * dk;
+    const kv_s_stride: usize = test_sh.n_kv_heads * kv_h_stride;
+    const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(dk)));
+    const scores_ref = try allocator.alloc(f64, max_seq);
+    defer allocator.free(scores_ref);
+    const ref_o = try allocator.alloc(f64, dv);
+    defer allocator.free(ref_o);
+    const ref_norm = try allocator.alloc(f64, dv);
+    defer allocator.free(ref_norm);
+
+    for (0..n_out) |oi| {
+        const od = out_descs[oi];
+        if (od.seq_len == 0) {
+            for (got[oi * dv .. (oi + 1) * dv]) |gv| try std.testing.expectEqual(@as(f64, 0.0), gv);
+            continue;
+        }
+        const base = @as(usize, od.batch_idx) * kv_s_stride + @as(usize, od.kv_head_idx) * kv_h_stride;
+        for (0..od.seq_len) |t| {
+            var dot: f64 = 0.0;
+            for (0..dk) |d| dot += q[oi * dk + d] * k[base + t * dk + d];
+            scores_ref[t] = dot * scale;
+        }
+        const p = computeOnlineSoftmaxPartialF64(scores_ref[0..od.seq_len], v[base .. base + @as(usize, od.seq_len) * dv], dv, ref_o);
+        mergeSoftmaxPartialsF64(&.{p}, ref_norm);
+        for (ref_norm, got[oi * dv .. (oi + 1) * dv]) |rv, gv| {
+            try std.testing.expect(@abs(rv - gv) < 1e-12);
+        }
     }
 }

@@ -31,8 +31,8 @@ python3 tools/query_isa.py --arch rdna35 --insn S_ADD_F32
 
 # Regenerate base ISA quick references from the machine-readable XMLs
 # (Note: RDNA1/2/3/3.5 quickrefs also include curated architecture/VCN/cache sections.)
-python3 tools/query_isa.py --arch rdna1 --emit-quickref /tmp/RDNA1_ISA_BASE.md
-python3 tools/query_isa.py --arch rdna2 --emit-quickref /tmp/RDNA2_ISA_BASE.md
-python3 tools/query_isa.py --arch rdna3 --emit-quickref /tmp/RDNA3_ISA_BASE.md
-python3 tools/query_isa.py --arch rdna35 --emit-quickref /tmp/RDNA35_ISA_BASE.md
+python3 tools/query_isa.py --arch rdna1 --emit-quickref <out>/RDNA1_ISA_BASE.md
+python3 tools/query_isa.py --arch rdna2 --emit-quickref <out>/RDNA2_ISA_BASE.md
+python3 tools/query_isa.py --arch rdna3 --emit-quickref <out>/RDNA3_ISA_BASE.md
+python3 tools/query_isa.py --arch rdna35 --emit-quickref <out>/RDNA35_ISA_BASE.md
 ```

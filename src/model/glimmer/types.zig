@@ -17,6 +17,7 @@ const dense_gemm = @import("../dense_gemm.zig");
 const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 const spec = @import("../../spec/spec.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
 
 pub const KV_BLOCK_SIZE: u32 = abi.HIX2_GLIMMER_KV_BLOCK_SIZE;
 pub const KvCacheMode = kv_pager.KvCacheMode;
@@ -83,6 +84,7 @@ pub const Mat = union(enum) {
 };
 
 pub const EmbedStorage = union(enum) {
+    none,
     fq4: abi.Hix2Fq4Desc,
     f16: u64,
     host_fq4: struct {
@@ -645,6 +647,8 @@ pub const EngineConfig = struct {
     /// via `VramBudgetArbiter` before Glimmer `Runner.init` allocates arenas (`0` => disabled).
     vram_budget_bytes: u64 = 0,
     kfd_safety_reserve_bytes: u64 = 512 * 1024 * 1024,
+    /// Optional contiguous pipeline-parallel stage slice (`null` => full model).
+    stage: ?pp_plan.StageSlice = null,
 };
 
 pub const VramEstimate = struct {
@@ -664,13 +668,23 @@ pub fn slidingRingSlots(window_size: u32) u32 {
     return if (window_size > 0) window_size + GLIMMER_SWA_RING_MARGIN else 0;
 }
 
-pub fn buildKvLayerSpecs(mc: *const model_config.ModelConfig, out: []kv_pager.KvLayerSpec) []kv_pager.KvLayerSpec {
-    const n: usize = @min(out.len, mc.num_hidden_layers);
-    for (0..n) |l| {
-        const is_swa = mc.isSlidingLayer(@intCast(l));
-        out[l] = .{ .window = if (is_swa) slidingRingSlots(mc.sliding_window_size) else 0 };
+pub fn buildKvLayerSpecsForStage(
+    mc: *const model_config.ModelConfig,
+    stage_opt: ?pp_plan.StageSlice,
+    out: []kv_pager.KvLayerSpec,
+) []kv_pager.KvLayerSpec {
+    const st = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+    const n: usize = @min(out.len, st.layerCount());
+    for (0..n) |local_li| {
+        const global_li: u32 = st.layer_start + @as(u32, @intCast(local_li));
+        const is_swa = mc.isSlidingLayer(global_li);
+        out[local_li] = .{ .window = if (is_swa) slidingRingSlots(mc.sliding_window_size) else 0 };
     }
     return out[0..n];
+}
+
+pub fn buildKvLayerSpecs(mc: *const model_config.ModelConfig, out: []kv_pager.KvLayerSpec) []kv_pager.KvLayerSpec {
+    return buildKvLayerSpecsForStage(mc, null, out);
 }
 
 pub fn isKvO1Tier0Active(kv_o1: ?kv_o1_mod.KvO1EngineOptions) bool {
@@ -678,20 +692,29 @@ pub fn isKvO1Tier0Active(kv_o1: ?kv_o1_mod.KvO1EngineOptions) bool {
     return ko.mode == .active_fuse;
 }
 
-/// Computes exact per-layer hybrid SWA-2048 + Global KV footprint.
-/// Only the 13 global layers grow with sequence context; all 39 SWA layers are capped at 2048 tokens/seq.
+pub const KvBytesEstimate = struct {
+    swa_bytes: u64,
+    global_bytes: u64,
+    global_per_block_bytes: u64,
+    global_blocks: u32,
+    per_seq_global_blocks: u32,
+};
+
+/// Computes exact per-layer hybrid SWA-2048 + Global KV footprint for a pipeline stage slice.
+/// Only global layers assigned to `stage_opt` grow with sequence context; SWA layers are capped at 2048 tokens/seq.
 /// When `kv_o1` is `.active_fuse`, global layers are allocated strictly O(1) for
 /// `max_active_seqs * (tier0_blocks + chunk_headroom + staging_blocks + tier0_reserve_blocks)`.
-pub fn estimateKvBytesWithO1(
+pub fn estimateKvBytesWithO1ForStage(
     mc: *const model_config.ModelConfig,
+    stage_opt: ?pp_plan.StageSlice,
     kv_mode: KvCacheMode,
     max_seq_len: u32,
     max_active_seqs: usize,
     kv_o1: ?kv_o1_mod.KvO1EngineOptions,
     max_chunk: u32,
-) struct { swa_bytes: u64, global_bytes: u64, global_per_block_bytes: u64, global_blocks: u32, per_seq_global_blocks: u32 } {
+) KvBytesEstimate {
     var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
-    const specs = buildKvLayerSpecs(mc, &specs_buf);
+    const specs = buildKvLayerSpecsForStage(mc, stage_opt, &specs_buf);
 
     var n_swa: u64 = 0;
     var n_global: u64 = 0;
@@ -725,6 +748,17 @@ pub fn estimateKvBytesWithO1(
     };
 }
 
+pub fn estimateKvBytesWithO1(
+    mc: *const model_config.ModelConfig,
+    kv_mode: KvCacheMode,
+    max_seq_len: u32,
+    max_active_seqs: usize,
+    kv_o1: ?kv_o1_mod.KvO1EngineOptions,
+    max_chunk: u32,
+) KvBytesEstimate {
+    return estimateKvBytesWithO1ForStage(mc, null, kv_mode, max_seq_len, max_active_seqs, kv_o1, max_chunk);
+}
+
 pub fn estimateKvBytes(
     mc: *const model_config.ModelConfig,
     kv_mode: KvCacheMode,
@@ -740,10 +774,15 @@ pub fn estimateKvBytes(
     };
 }
 
-pub fn estimateWeightsVramBytes(mc: *const model_config.ModelConfig, host_embed: bool) u64 {
+pub fn estimateWeightsVramBytesForStage(
+    mc: *const model_config.ModelConfig,
+    stage_opt: ?pp_plan.StageSlice,
+    host_embed: bool,
+) u64 {
+    const st = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
     const H: u64 = mc.hidden_size;
     const I: u64 = mc.intermediate_size;
-    const L: u64 = mc.num_hidden_layers;
+    const L: u64 = st.layerCount();
     const V: u64 = mc.vocab_size;
     const q_rows: u64 = @as(u64, mc.num_attention_heads) * mc.head_dim;
     const kv_rows: u64 = @as(u64, mc.num_key_value_heads) * mc.head_dim;
@@ -752,15 +791,16 @@ pub fn estimateWeightsVramBytes(mc: *const model_config.ModelConfig, host_embed:
         q_rows * H + kv_rows * H + kv_rows * H + q_rows * H + H * q_rows +
         I * H + I * H + H * I;
 
-    const norm_bytes: u64 = L * (4 * H * 4) + H * 4;
+    const norm_bytes: u64 = L * (4 * H * 4) + (if (st.has_head) H * 4 else @as(u64, 0));
     return switch (mc.quant_format) {
         .fractional_q4 => blk: {
             const gs: u64 = @max(@as(u64, 1), mc.fq4_group_size);
             const per_elem_num: u64 = 1; // 0.5 byte weight
             const linear_bytes = (L * layer_elems * per_elem_num) / 2 +
                 (L * (layer_elems / gs) * 4);
-            const head_bytes = (V * H) / 2 + ((V * H) / gs) * 4;
-            const emb_bytes = if (host_embed) @as(u64, 0) else head_bytes;
+            const full_head_bytes = (V * H) / 2 + ((V * H) / gs) * 4;
+            const head_bytes = if (st.has_head) full_head_bytes else @as(u64, 0);
+            const emb_bytes = if (!st.has_embed or host_embed) @as(u64, 0) else full_head_bytes;
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
         },
         .fitq => blk: {
@@ -770,24 +810,29 @@ pub fn estimateWeightsVramBytes(mc: *const model_config.ModelConfig, host_embed:
                 (L * layer_elems * 3) / 4 + L * (128 * 1024)
             else
                 (L * layer_elems * 9) / 16 + L * (128 * 1024);
-            const head_bytes = V * H + V * 4;
-            const emb_bytes = if (host_embed) @as(u64, 0) else (V * H * 2);
+            const head_bytes = if (st.has_head) V * H + V * 4 else @as(u64, 0);
+            const emb_bytes = if (!st.has_embed or host_embed) @as(u64, 0) else (V * H * 2);
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
         },
         .ggml, .iq4_nl, .iq4_xs => blk: {
             // Q4_K / IQ4_XS ~4.5 bpw + Q6_K/Q4_K lm_head; `--no-host-embed` expands quantized embed to FP16 on GPU.
             const linear_bytes = (L * layer_elems * 9) / 16 + L * (128 * 1024);
-            const head_bytes = (V * H * 11) / 16;
-            const emb_bytes = if (host_embed) @as(u64, 0) else (V * H * 2);
+            const head_bytes = if (st.has_head) (V * H * 11) / 16 else @as(u64, 0);
+            const emb_bytes = if (!st.has_embed or host_embed) @as(u64, 0) else (V * H * 2);
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
         },
         else => blk: {
             const linear_bytes = L * layer_elems * 2;
-            const head_bytes = V * H * 2;
-            const emb_bytes = if (host_embed) @as(u64, 0) else head_bytes;
+            const full_head_bytes = V * H * 2;
+            const head_bytes = if (st.has_head) full_head_bytes else @as(u64, 0);
+            const emb_bytes = if (!st.has_embed or host_embed) @as(u64, 0) else full_head_bytes;
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
         },
     };
+}
+
+pub fn estimateWeightsVramBytes(mc: *const model_config.ModelConfig, host_embed: bool) u64 {
+    return estimateWeightsVramBytesForStage(mc, null, host_embed);
 }
 
 pub fn estimateScratchVramBytes(mc: *const model_config.ModelConfig, max_chunk: u32) u64 {
@@ -821,9 +866,10 @@ pub fn estimateVramBreakdown(
     df2_bytes: u64,
     ecfg: EngineConfig,
 ) VramEstimate {
-    const w_bytes = weights_bytes_override orelse estimateWeightsVramBytes(mc, host_embed);
+    const st = ecfg.stage orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+    const w_bytes = weights_bytes_override orelse estimateWeightsVramBytesForStage(mc, ecfg.stage, host_embed);
     const s_bytes = estimateScratchVramBytes(mc, ecfg.max_chunk);
-    const kv = estimateKvBytesWithO1(mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
+    const kv = estimateKvBytesWithO1ForStage(mc, ecfg.stage, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
     const steer_bytes: u64 = if (ecfg.steer_file == null)
         0
     else if (ecfg.steer_vram_bytes > 0)
@@ -832,7 +878,7 @@ pub fn estimateVramBreakdown(
         glp_runtime.estimateMaxDeviceVramBytes(mc.num_hidden_layers, mc.hidden_size, 1);
     const kv_o1_bytes: u64 = if (ecfg.kv_o1) |ko| blk_o1: {
         var n_global: usize = 0;
-        for (0..mc.num_hidden_layers) |l| {
+        for (st.layer_start..st.layer_end) |l| {
             if (!mc.isSlidingLayer(@intCast(l))) n_global += 1;
         }
         break :blk_o1 kv_o1_mod.estimateDeviceBytes(
@@ -1061,4 +1107,37 @@ test "estimateVramBreakdown prices KirKvO1 strictly on global layers and O(1) ac
     });
     try std.testing.expectEqual(off_est.kv_global_blocks, est_sh.kv_global_blocks);
     try std.testing.expectEqual(off_est.kv_global_bytes, est_sh.kv_global_bytes);
+}
+
+test "Muse-Glimmer-1.5 PP stage slicing partitions KV specs and weights cleanly" {
+    const mc = model_config.defaultsForArch(.muse_glimmer);
+    const plan = try pp_plan.planStages(mc.num_hidden_layers, 1, 2, 2, .{}, null);
+    try std.testing.expectEqual(@as(u32, 26), plan.stages[0].layerCount());
+    try std.testing.expectEqual(@as(u32, 26), plan.stages[1].layerCount());
+
+    var specs0: [128]kv_pager.KvLayerSpec = undefined;
+    var specs1: [128]kv_pager.KvLayerSpec = undefined;
+    const s0 = buildKvLayerSpecsForStage(&mc, plan.stages[0], &specs0);
+    const s1 = buildKvLayerSpecsForStage(&mc, plan.stages[1], &specs1);
+    try std.testing.expectEqual(@as(usize, 26), s0.len);
+    try std.testing.expectEqual(@as(usize, 26), s1.len);
+
+    var n_glob: usize = 0;
+    for (s0) |sp| if (sp.window == 0) {
+        n_glob += 1;
+    };
+    for (s1) |sp| if (sp.window == 0) {
+        n_glob += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 13), n_glob);
+
+    var mc_fq4 = mc;
+    mc_fq4.quant_format = .fractional_q4;
+    const w_full = estimateWeightsVramBytes(&mc_fq4, true);
+    const w_s0 = estimateWeightsVramBytesForStage(&mc_fq4, plan.stages[0], true);
+    const w_s1 = estimateWeightsVramBytesForStage(&mc_fq4, plan.stages[1], true);
+    try std.testing.expect(w_s0 < w_full);
+    try std.testing.expect(w_s1 < w_full);
+    // Stage 1 carries lm_head + final norm, so its host-embed weight footprint exceeds stage 0.
+    try std.testing.expect(w_s1 > w_s0);
 }

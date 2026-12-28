@@ -199,7 +199,11 @@ pub fn selectHierWireMode(
 ) u32 {
     _ = coded_mode;
     _ = chunk;
-    return if (hier_prefill_mode == .raw) 2 else 3;
+    return switch (hier_prefill_mode) {
+        .raw => 2,
+        .i8f16s => 5,
+        .auto => 3,
+    };
 }
 
 pub fn hierCrossMaxBytes(chunk_elems: u64, wire_mode: u32) u64 {

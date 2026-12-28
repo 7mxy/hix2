@@ -3238,6 +3238,55 @@ fn rejectNonQwen4MoeServeOpts(
     }
 }
 
+const ResolvedSpotlightHead = struct {
+    path: ?[]const u8 = null,
+    owned_auto: ?[]u8 = null,
+
+    fn deinit(self: *ResolvedSpotlightHead, allocator: std.mem.Allocator) void {
+        if (self.owned_auto) |p| allocator.free(p);
+        self.* = .{};
+    }
+};
+
+fn rejectSpotlightForPp(
+    spotlight: bool,
+    spotlight_head_path: ?[]const u8,
+    arch_name: []const u8,
+    pp_w: u32,
+    out: anytype,
+) !void {
+    if (spotlight or spotlight_head_path != null) {
+        try out.print("Error: --spotlight / --spotlight-head are not supported with {s} PP={d}; omit them or use PP=1\n", .{ arch_name, pp_w });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+}
+
+fn rejectSpotlightForUnsupportedMode(
+    spotlight: bool,
+    spotlight_head_path: ?[]const u8,
+    reason: []const u8,
+    out: anytype,
+) !void {
+    if (spotlight or spotlight_head_path != null) {
+        try out.print("Error: --spotlight / --spotlight-head are not supported with {s}\n", .{reason});
+        return error.InvalidArgs;
+    }
+}
+
+fn resolveSpotlightHeadPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    explicit_path: ?[]const u8,
+    model_path: []const u8,
+    allow_auto_detect: bool,
+) !ResolvedSpotlightHead {
+    if (explicit_path) |p| return .{ .path = p };
+    if (!allow_auto_detect) return .{};
+    const auto_p = try spotlight_head_mod.autoDetectSpotlightHeadPath(allocator, io, model_path);
+    return .{ .path = auto_p, .owned_auto = auto_p };
+}
+
 pub const Mistral5ServeOpts = struct {
     common: CommonServeOpts,
     kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
@@ -3467,10 +3516,11 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.spotlight or c.spotlight_head_path != null) {
-        try out.print("Error: --spotlight / --spotlight-head are not supported with muse_glimmer PP={d}\n", .{pp_w});
+    try rejectSpotlightForPp(c.spotlight, c.spotlight_head_path, "muse_glimmer", pp_w, out);
+    if (try spotlight_head_mod.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)) |auto_sh| {
+        defer c.allocator.free(auto_sh);
+        try out.print("[hix2-pp] note: Spotlight head '{s}' is not loaded under PP={d}; use PP=1 for /v1/spotlight\n", .{ auto_sh, pp_w });
         try out.flush();
-        return error.InvalidArgs;
     }
     if (opts.kv_o1_opts) |ko| {
         if (ko.mode != .off) {
@@ -3736,6 +3786,11 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         return error.InvalidArgs;
     }
     const kvo1_tier0_on = opts.kv_o1_opts != null and opts.kv_o1_opts.?.mode == .active_fuse;
+    if (kvo1_tier0_on) {
+        try rejectSpotlightForUnsupportedMode(c.spotlight, c.spotlight_head_path, "muse_glimmer --kv-o1 on", out);
+    }
+    var g_sh_res = try resolveSpotlightHeadPath(c.allocator, c.io, c.spotlight_head_path, pfp, !kvo1_tier0_on);
+    defer g_sh_res.deinit(c.allocator);
     const ss_adapter_raw: ?[]const u8 = if (want_solospec) c.solospec_adapter_spec else null;
     const df2_spec_raw: ?[]const u8 = switch (c.speculator_mode) {
         .none, .solospec => null,
@@ -3917,6 +3972,16 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         kv_global_blocks,
     );
     defer eng.deinit();
+    if (g_sh_res.path) |sh_path| {
+        if (c.spotlight_head_path != null or eng.supportsSpotlight()) {
+            try eng.loadSpotlightHead(c.io, sh_path);
+            const sh = &eng.spotlight_head.?;
+            try out.print(
+                "[hix2-serve] muse_glimmer spotlight head loaded: {s} ({d}x{d}, mlp_hidden={d}, nonunit_temps={})\n",
+                .{ sh_path, sh.n_global_layers, sh.n_q_heads, sh.mlp_hidden, sh.has_nonunit_temps },
+            );
+        }
+    }
 
     try serveHttpWithModel(
         c,
@@ -4248,10 +4313,11 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.spotlight or c.spotlight_head_path != null) {
-        try out.print("Error: --spotlight / --spotlight-head are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+    try rejectSpotlightForPp(c.spotlight, c.spotlight_head_path, "mistral5", pp_w, out);
+    if (try spotlight_head_mod.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)) |auto_sh| {
+        defer c.allocator.free(auto_sh);
+        try out.print("[hix2-pp] note: Spotlight head '{s}' is not loaded under PP={d}; use PP=1 for /v1/spotlight\n", .{ auto_sh, pp_w });
         try out.flush();
-        return error.InvalidArgs;
     }
     if (opts.kv_o1_opts) |ko| {
         if (ko.mode != .off) {
@@ -4544,6 +4610,17 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         return error.UnsupportedSpeculator;
     }
     const kvo1_tier0_on = opts.kv_o1_opts != null and opts.kv_o1_opts.?.mode == .active_fuse;
+    if (c.tp_world > 1) {
+        try rejectSpotlightForUnsupportedMode(c.spotlight, c.spotlight_head_path, "mistral5 TP>1; use TP=1", out);
+        if (try spotlight_head_mod.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)) |auto_sh| {
+            defer c.allocator.free(auto_sh);
+            try out.print("[hix2-serve] note: Spotlight head '{s}' is not loaded under mistral5 TP={d}; use TP=1 for /v1/spotlight\n", .{ auto_sh, c.tp_world });
+        }
+    } else if (kvo1_tier0_on) {
+        try rejectSpotlightForUnsupportedMode(c.spotlight, c.spotlight_head_path, "mistral5 --kv-o1 on", out);
+    }
+    var m5_sh_res = try resolveSpotlightHeadPath(c.allocator, c.io, c.spotlight_head_path, pfp, c.tp_world == 1 and !kvo1_tier0_on);
+    defer m5_sh_res.deinit(c.allocator);
     const want_mtp: bool = !kvo1_tier0_on and (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
     if (c.speculator_mode == .mtp and !info.has_mtp) {
         try out.print("Error: --speculator mtp requested but pack has no mtp.* entries\n", .{});
@@ -4832,6 +4909,16 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         ecfg,
     );
     defer eng.deinit();
+    if (m5_sh_res.path) |sh_path| {
+        if (c.spotlight_head_path != null or eng.supportsSpotlight()) {
+            try eng.loadSpotlightHead(c.io, sh_path);
+            const sh = &eng.spotlight_head.?;
+            try out.print(
+                "[hix2-serve] mistral5 spotlight head loaded: {s} ({d}x{d}, mlp_hidden={d}, nonunit_temps={})\n",
+                .{ sh_path, sh.n_global_layers, sh.n_q_heads, sh.mlp_hidden, sh.has_nonunit_temps },
+            );
+        }
+    }
     if (eng.rn.ranks[0].w.expert_pager) |*ep| {
         if (ep.ssdOffloadActive()) try ep.logP2pDmaDiagnostic(out);
     }
@@ -7434,6 +7521,64 @@ test "resolveEffectiveNvmeOffloadDir reconciles --nvme-offload and --moe-ssd-cac
     try t.expectEqualStrings(tmp, got);
     const same = (try resolveEffectiveNvmeOffloadDir(io, tmp, tmp)).?;
     try t.expectEqualStrings(tmp, same);
+}
+
+test "resolveSpotlightHeadPath handles explicit forwarding, auto-detection, and PP/mode rejection" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const pack_path = try std.fmt.allocPrint(a, "{s}/model.hix2pack", .{dir_path});
+    defer a.free(pack_path);
+    const sibling_sh = try std.fmt.allocPrint(a, "{s}/spotlight_head.safetensors", .{dir_path});
+    defer a.free(sibling_sh);
+
+    // No sibling file and no explicit path -> null.
+    var none_res = try resolveSpotlightHeadPath(a, io, null, pack_path, true);
+    defer none_res.deinit(a);
+    try t.expect(none_res.path == null);
+    try t.expect(none_res.owned_auto == null);
+
+    // Create sibling spotlight_head.safetensors and verify auto-detection + disabled gating.
+    try tmp.dir.writeFile(io, .{ .sub_path = "spotlight_head.safetensors", .data = "stub" });
+    var auto_res = try resolveSpotlightHeadPath(a, io, null, pack_path, true);
+    defer auto_res.deinit(a);
+    try t.expect(auto_res.path != null);
+    try t.expect(auto_res.owned_auto != null);
+    try t.expectEqualStrings(sibling_sh, auto_res.path.?);
+
+    var disabled_res = try resolveSpotlightHeadPath(a, io, null, pack_path, false);
+    defer disabled_res.deinit(a);
+    try t.expect(disabled_res.path == null);
+    try t.expect(disabled_res.owned_auto == null);
+
+    // Explicit path forwards verbatim without allocating an auto-detected copy.
+    const explicit = "/custom/path/spotlight_head.safetensors";
+    var exp_res = try resolveSpotlightHeadPath(a, io, explicit, pack_path, true);
+    defer exp_res.deinit(a);
+    try t.expectEqualStrings(explicit, exp_res.path.?);
+    try t.expect(exp_res.owned_auto == null);
+
+    // PP != 1 and unsupported mode rejection fail closed for both --spotlight and --spotlight-head.
+    var buf: [512]u8 = undefined;
+    var bw = std.Io.Writer.fixed(&buf);
+    try rejectSpotlightForPp(false, null, "mistral5", 2, &bw);
+    try rejectSpotlightForPp(false, null, "muse_glimmer", 2, &bw);
+    try t.expectError(error.InvalidArgs, rejectSpotlightForPp(true, null, "mistral5", 2, &bw));
+    try t.expect(std.mem.indexOf(u8, bw.buffered(), "mistral5 PP=2") != null);
+    bw = std.Io.Writer.fixed(&buf);
+    try t.expectError(error.InvalidArgs, rejectSpotlightForPp(false, explicit, "muse_glimmer", 2, &bw));
+    try t.expect(std.mem.indexOf(u8, bw.buffered(), "muse_glimmer PP=2") != null);
+    bw = std.Io.Writer.fixed(&buf);
+    try t.expectError(error.InvalidArgs, rejectSpotlightForUnsupportedMode(false, explicit, "mistral5 TP>1; use TP=1", &bw));
+    try t.expect(std.mem.indexOf(u8, bw.buffered(), "mistral5 TP>1") != null);
+    bw = std.Io.Writer.fixed(&buf);
+    try t.expectError(error.InvalidArgs, rejectSpotlightForUnsupportedMode(true, null, "muse_glimmer --kv-o1 on", &bw));
+    try t.expect(std.mem.indexOf(u8, bw.buffered(), "muse_glimmer --kv-o1 on") != null);
 }
 
 test {

@@ -2745,7 +2745,7 @@ __device__ __forceinline__ void fitq2_bm64_bn128_unrot128_wave_pass(
     }
 }
 
-template <uint32_t CodeId, bool SplitK, uint32_t BM = 32u, uint32_t BN_OVR = 0u>
+template <uint32_t CodeId, bool SplitK, uint32_t BM = 32u, uint32_t BN_OVR = 0u, bool ShareV4Meta = false>
 __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& args) {
     static_assert(BM == 16u || BM == 32u || BM == 64u, "fitq2_gemm_a8_impl requires BM in {16, 32, 64}");
     constexpr uint32_t BN = (BN_OVR != 0u) ? BN_OVR : ((BM == 16u) ? 128u : 64u);
@@ -3417,6 +3417,11 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
     }
 #endif
 
+    // For 16-row V4 tiles, one lane per row fetches the metadata once
+    // for all output columns. The first activation barrier publishes it.
+    constexpr bool share_meta = ShareV4Meta && BM == 16u && fitq2_is_v4_template<CodeId>() && !SplitK;
+    __shared__ float tile_scales[share_meta ? BM : 1];
+    __shared__ int32_t tile_sums[share_meta ? BM : 1];
     __shared__ __attribute__((aligned(16))) uint32_t x_lds[2][BM][20];
     __shared__ __attribute__((aligned(16))) uint32_t w_p8_lds[M::isPlain8 ? 2 : 1][M::isPlain8 ? BN : 1][M::isPlain8 ? 20 : 1];
     __shared__ uint32_t out_pid_lds[BM];
@@ -3459,7 +3464,8 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
         const uint32_t n_kt = ((kb_kt_end - kt_base) < 4u) ? (kb_kt_end - kt_base) : 4u;
         const uint32_t n_kw = n_kt * 4u;
         constexpr uint32_t REPS = (BM == 32u) ? 4u : 2u;
-        if constexpr (BM == 64u) {
+        if constexpr (BM == 64u || share_meta) {
+            // Four lanes per row. For BM16 the first two waves cover the tile.
             const uint32_t tm = tid >> 2;
             const uint32_t kw4 = (tid & 3u) * 4u;
             uint4 xv = make_uint4(0u, 0u, 0u, 0u);
@@ -3467,7 +3473,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                 xv = *reinterpret_cast<G_CPTR(uint4)>(
                     xi_base + static_cast<uint64_t>(src_row_lds[tm]) * k_words + static_cast<uint64_t>(kt_base) * 4u + kw4);
             }
-            *reinterpret_cast<uint4*>(&x_lds[st][tm][kw4]) = xv;
+            if (tm < BM) *reinterpret_cast<uint4*>(&x_lds[st][tm][kw4]) = xv;
         } else {
             #pragma unroll
             for (uint32_t rep = 0u; rep < REPS; ++rep) {
@@ -3511,6 +3517,13 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
 #else
         int32_t acc[16] = {};
 #endif
+        if constexpr (share_meta) {
+            if (tid < count) {
+                const uint64_t offset = static_cast<uint64_t>(src_row_lds[tid]) * k_blk + kb;
+                tile_scales[tid] = xsc_base[offset];
+                tile_sums[tid] = xsum_base[offset];
+            }
+        }
         uint32_t st = 0u;
         if (kt_b < kt_e) {
             load_x_stage(0u, kt_b, kt_e);
@@ -3598,7 +3611,9 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
             const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(tm);
             if (m_loc < count) {
                 const uint64_t blk_off = static_cast<uint64_t>(src_row_lds[m_loc]) * k_blk + kb;
-                facc[tm] += fitq2_blk_contrib<CodeId>(acc[tm], unit, xsc_base[blk_off], xsum_base[blk_off], dyn.kShiftC);
+                const float scale = share_meta ? tile_scales[m_loc] : xsc_base[blk_off];
+                const int32_t sum = share_meta ? tile_sums[m_loc] : xsum_base[blk_off];
+                facc[tm] += fitq2_blk_contrib<CodeId>(acc[tm], unit, scale, sum, dyn.kShiftC);
             }
         }
 #endif

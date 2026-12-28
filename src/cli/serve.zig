@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const ace_music = @import("../model/ace_music/mod.zig");
 const util_mod = @import("util");
 const cli_args = @import("args.zig");
 const hal = @import("../hal/hal.zig");
@@ -7449,5 +7450,140 @@ test {
     std.testing.refAllDecls(@import("../model/qwen4/mtp.zig"));
     std.testing.refAllDecls(live_autotune);
     _ = runModernBertServe;
+    _ = runAceMusicServe;
     std.testing.refAllDecls(modernbert_engine);
+}
+
+const AceMusicStubEngine = struct {
+    fn enqueue(_: *anyopaque, _: []const u32, _: []@import("../server/multimodal_decode.zig").DecodedImage, _: @import("../server/openai_anthropic.zig").SamplingParams, _: ?u32) anyerror!u64 {
+        return error.UnsupportedModelArchitecture;
+    }
+    fn cancelRequest(_: *anyopaque, _: u64) bool {
+        return false;
+    }
+    fn step(_: *anyopaque) anyerror!bool {
+        return false;
+    }
+    fn takeDeltas(_: *anyopaque, _: std.mem.Allocator) anyerror![]backend_mod.TokenDelta {
+        return &.{};
+    }
+    fn hasActiveWork(_: *const anyopaque) bool {
+        return false;
+    }
+    fn snapshotMetrics(_: *const anyopaque) @import("../server/openai_anthropic.zig").EngineMetricsSnapshot {
+        return .{};
+    }
+    fn modelInfo(_: *const anyopaque) backend_mod.ModelInfo {
+        return .{ .max_seq_len = 0, .is_audio_gen = true };
+    }
+    fn clearRadixCache(_: *anyopaque) void {}
+
+    const vtable = backend_mod.EngineBackend.VTable{
+        .enqueue = enqueue,
+        .cancelRequest = cancelRequest,
+        .step = step,
+        .takeDeltas = takeDeltas,
+        .hasActiveWork = hasActiveWork,
+        .snapshotMetrics = snapshotMetrics,
+        .modelInfo = modelInfo,
+        .clearRadixCache = clearRadixCache,
+    };
+
+    fn backend(self: *AceMusicStubEngine) backend_mod.EngineBackend {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+/// Returns true when `model_dir/config.json` exists and declares an `ACE-Music` `model_type`.
+pub fn isAceMusicModelDir(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, model_dir, "/");
+    if (trimmed.len == 0) return false;
+    const cfg_path = std.fmt.allocPrint(allocator, "{s}/config.json", .{trimmed}) catch return false;
+    defer allocator.free(cfg_path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(4 * 1024 * 1024)) catch return false;
+    defer allocator.free(bytes);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const mt = parsed.value.object.get("model_type") orelse return false;
+    if (mt != .string) return false;
+    return std.mem.eql(u8, mt.string, "ace_music_v1_flash") or
+        std.mem.eql(u8, mt.string, "ace_music") or
+        std.mem.eql(u8, mt.string, "ace_step");
+}
+
+pub fn buildAceMusicServerConfig(
+    served_model_name: []const u8,
+    ace_pipe: *const ace_music.pipeline.AceMusicPipeline,
+) io_uring_http.ServerConfig {
+    return .{
+        .max_conns = io_uring_http.MAX_CONNS,
+        .max_header_bytes = io_uring_http.MAX_HEADER_BYTES,
+        .max_body_bytes = io_uring_http.MAX_BODY_BYTES,
+        .served_model_name = served_model_name,
+        .ace_music_pipe = ace_pipe,
+    };
+}
+
+/// CPU-only `hix2 serve` path for `ACE-Music-V1-Flash` model directories; populates
+/// `ServerConfig.ace_music_pipe` so `POST /v1/audio/generations` executes end-to-end.
+pub fn runAceMusicServe(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    serve_host: []const u8,
+    serve_port: u16,
+    served_model_name_opt: ?[]const u8,
+    out: anytype,
+) !void {
+    var bundle = try ace_music.loader.loadConfigAndWeights(allocator, io, model_dir);
+    defer bundle.deinit();
+    const pipe = try bundle.pipelineView();
+    const model_name = served_model_name_opt orelse "ace-music-v1-flash";
+    const srv_cfg = buildAceMusicServerConfig(model_name, &pipe);
+    var stub = AceMusicStubEngine{};
+    try out.print(
+        "[hix2-serve] ACE-Music loaded ({d} Hz, {d} ch, {d} layers) serving /v1/audio/generations as '{s}'\n",
+        .{ bundle.cfg.sample_rate, bundle.cfg.audio_channels, bundle.cfg.num_hidden_layers, model_name },
+    );
+    try out.flush();
+    try serveHttpLoop(allocator, serve_host, serve_port, stub.backend(), null, srv_cfg, out);
+}
+
+test "isAceMusicModelDir and buildAceMusicServerConfig wire ServerConfig.ace_music_pipe" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ace_cfg_json =
+        \\{"model_type":"ace_music_v1_flash","sample_rate":8000,"audio_channels":2,"latent_dim":4,"latent_downsample_factor":400,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"head_dim":4,"intermediate_size":8,"patch_size":2,"text_embed_dim":4,"max_duration_sec":2.0,"num_inference_steps":2}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = ace_cfg_json });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+
+    try std.testing.expect(isAceMusicModelDir(allocator, io, dir_path));
+    try std.testing.expect(!isAceMusicModelDir(allocator, io, "/nonexistent/hix2/ace"));
+
+    // Build a real pipeline view and confirm buildAceMusicServerConfig populates ace_music_pipe.
+    const cfg_parsed = try ace_music.config.AceMusicConfig.parseFromJson(allocator, ace_cfg_json);
+    const st_bytes = try ace_music.loader.buildSyntheticSafetensorsAlloc(allocator, &cfg_parsed, "", .f16, true, 5);
+    defer allocator.free(st_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = st_bytes });
+
+    var bundle = try ace_music.loader.loadConfigAndWeights(allocator, io, dir_path);
+    defer bundle.deinit();
+    const pipe = try bundle.pipelineView();
+    const sc = buildAceMusicServerConfig("ace-test", &pipe);
+    try std.testing.expect(sc.ace_music_pipe != null);
+    try std.testing.expectEqualStrings("ace-test", sc.served_model_name);
+    var stub = AceMusicStubEngine{};
+    const mi = stub.backend().modelInfo();
+    try std.testing.expect(mi.is_audio_gen);
+    try std.testing.expectEqual(@as(usize, 0), mi.max_seq_len);
+
+    // Non-ACE config.json returns false.
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"llama\"}" });
+    try std.testing.expect(!isAceMusicModelDir(allocator, io, dir_path));
 }

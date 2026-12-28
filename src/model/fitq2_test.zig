@@ -2183,6 +2183,18 @@ fn testFitq2OffloadPagerCase(
     }
 }
 
+// @min with a comptime cap of 16 produces u5. Widen before converting
+// the list index to a byte offset so that 9 and 17 words do not wrap.
+fn firstLoanCopyOffset(bank_slots: usize) usize {
+    const transient: usize = @min(ds41_experts.DecodeStage.max_slots, bank_slots);
+    return (1 + transient) * @sizeOf(u32);
+}
+
+test "FITQ2 loan copy offset follows the transient entries" {
+    try std.testing.expectEqual(@as(usize, 36), firstLoanCopyOffset(8));
+    try std.testing.expectEqual(@as(usize, 68), firstLoanCopyOffset(20));
+}
+
 /// Run an actual checkpoint expert through the DS4.1 projection path. A fixture
 /// may store all other payloads as sparse holes. Only the named expert and its
 /// input signs are read by this test.
@@ -2535,9 +2547,9 @@ fn testDeepSeekFitq2RoutedExpert(
                         loan.va + (@min(ds41_experts.DecodeStage.max_slots, loan.slots) + li * ds41_experts.hotLoanSlots()) * loan.slot_bytes
                     else
                         loan.va;
-                    if (desc.qdata_va != meta.makeDescFitqW13(layer_va).qdata_va or
-                        desc.sign_in_va != meta.makeDescFitqW13(layer_va).sign_in_va or
-                        !std.mem.eql(u16, compare, staged_result)) return error.VerificationFailed;
+                    if (desc.qdata_va != meta.makeDescFitqW13(layer_va).qdata_va) return error.DecodeStagePageMismatch;
+                    if (desc.sign_in_va != meta.makeDescFitqW13(layer_va).sign_in_va) return error.DecodeStageSignMismatch;
+                    if (!std.mem.eql(u16, compare, staged_result)) return error.DecodeStageResultMismatch;
                     if (sort_verify) |sort_small| {
                         @memset(staged_result, 0);
                         try scratch.copyIn(device, decode_output, std.mem.sliceAsBytes(staged_result));
@@ -2546,17 +2558,17 @@ fn testDeepSeekFitq2RoutedExpert(
                         try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
                         try device.waitSignal(q, sig, 5_000_000_000);
                         try scratch.copyOut(device, std.mem.sliceAsBytes(staged_result), decode_output);
-                        if (!std.mem.eql(u16, compare, staged_result)) return error.VerificationFailed;
+                        if (!std.mem.eql(u16, compare, staged_result)) return error.DecodeGroupedResultMismatch;
                     }
                 }
                 if (hot_loan) {
-                    const copy_id_offset = decode_stage.copy_list_va - scratch.buf.va + (1 + @min(ds41_experts.DecodeStage.max_slots, loan.slots)) * @sizeOf(u32);
+                    const copy_id_offset = decode_stage.copy_list_va - scratch.buf.va + firstLoanCopyOffset(loan.slots);
                     _ = try decode_stage.submit(device, q, banks[0], loan, decode_routes_dev.va, decode_routes.len);
                     try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
                     try device.waitSignal(q, sig, 5_000_000_000);
                     var copy_id: u32 = undefined;
                     try device.copyD2H(std.mem.asBytes(&copy_id), scratch.buf, @intCast(copy_id_offset));
-                    if (copy_id != abi.HIX2_MOE_SKIP_EID) return error.VerificationFailed;
+                    if (copy_id != abi.HIX2_MOE_SKIP_EID) return error.DecodeCacheHitMismatch;
                     for (0..2) |li| {
                         try pager.beginPrefillColdStage(li);
                         try pager.waitPrefillColdStage(li, q);
@@ -2568,7 +2580,7 @@ fn testDeepSeekFitq2RoutedExpert(
                     try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
                     try device.waitSignal(q, sig, 5_000_000_000);
                     try device.copyD2H(std.mem.asBytes(&copy_id), scratch.buf, @intCast(copy_id_offset));
-                    if (copy_id != 0 or after_prefill.generation <= loan.generation) return error.VerificationFailed;
+                    if (copy_id != 0 or after_prefill.generation <= loan.generation) return error.DecodeCacheRefreshMismatch;
                     try out.print("[PASS] DS4.1 FITQ2 hot loan M={d} K={d}: reuses a cold expert between turns and recopies after prefill\n", .{ decode_m, tk });
                 }
                 try out.print("[PASS] DS4.1 FITQ2 decode stage M={d} K={d}: two layers matched pinned RAM with a shared prefill bank\n", .{ decode_m, tk });

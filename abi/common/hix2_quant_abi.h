@@ -799,6 +799,38 @@ struct Hix2FitqSwigluDualQuantA8Args {
     uint32_t _pad;
 };
 
+/* Two-pass FITQ 2.0 prefill GEMM Pass 1: decode input-major packed tiles [r0..r0+ns, K] -> signed int8[ns, K]. */
+struct Hix2Fitq2DecodeToI8Args {
+    uint64_t desc_va;        /* const Hix2FitqDesc* */
+    uint64_t out_i8_va;      /* int8_t[ns, K] (pre-XORed with 0x80 for fq5/fq5p5/fq6) */
+    uint32_t r0;             /* start row (16-aligned) */
+    uint32_t ns;             /* row count in this chunk (16-aligned) */
+    uint32_t n_kt;           /* K / 16 */
+    uint32_t _pad;
+};
+
+/* Two-pass FITQ 2.0 prefill GEMM Pass 2: pure signed int8xint8 64x128 GEMM over decoded W_i8[ns, K]. */
+#define HIX2_FITQ2_I8_GEMM_FLAG_OUT_F32 (1u << 0)
+#define HIX2_FITQ2_I8_GEMM_FLAG_UNROT   (1u << 1)
+
+struct Hix2Fitq2I8GemmA8Args {
+    uint64_t x_i8_va;        /* const int8_t[M, K] */
+    uint64_t x_sc_va;        /* const float[M, K/128] */
+    uint64_t x_sum_va;       /* const int32_t[M, K/128] */
+    uint64_t w_i8_va;        /* const int8_t[ns, K] from Pass 1 */
+    uint64_t eff_scale_va;   /* const float[ns] (base + r0 * 4) */
+    uint64_t out_signs_va;   /* const uint32_t[ceil(ns/32)] (base + (r0/32)*4, or 0) */
+    uint64_t out_va;         /* half/float[M, out_stride] + r0*elem_bytes, or float[split_k, M, ns] */
+    uint32_t M;
+    uint32_t ns;
+    uint32_t K;              /* multiple of 128 */
+    uint32_t out_stride;     /* full output N stride (>= ns) */
+    float    shift_c;        /* runtime code shift_c (-centre or 128-centre) */
+    float    unit;           /* runtime code unit scale */
+    uint32_t flags;          /* HIX2_FITQ2_I8_GEMM_FLAG_* */
+    uint32_t split_k;        /* >= 1 */
+};
+
 /* -------------------------------------------------------------------------- */
 /* Vocab-weighted variable-bitwidth LM head (HIX2-KIR)                        */
 /* Vocabulary rows are partitioned by token frequency into variable-bitwidth  */
@@ -1085,6 +1117,8 @@ static_assert(sizeof(struct Hix2FitqGemvA8GroupedArgs) == 72, "Hix2FitqGemvA8Gro
 static_assert(sizeof(struct Hix2FitqGemmA8Args) == 88, "Hix2FitqGemmA8Args size");
 static_assert(sizeof(struct Hix2FitqSplitKReduceUnrotArgs) == 56, "Hix2FitqSplitKReduceUnrotArgs size");
 static_assert(sizeof(struct Hix2FitqSwigluDualQuantA8Args) == 72, "Hix2FitqSwigluDualQuantA8Args size");
+static_assert(sizeof(struct Hix2Fitq2DecodeToI8Args) == 32, "Hix2Fitq2DecodeToI8Args size");
+static_assert(sizeof(struct Hix2Fitq2I8GemmA8Args) == 88, "Hix2Fitq2I8GemmA8Args size");
 static_assert(sizeof(struct Hix2VocabHeadClassDesc) == 56, "Hix2VocabHeadClassDesc size");
 static_assert(sizeof(struct Hix2VocabHeadQuantArgs) == 56, "Hix2VocabHeadQuantArgs size");
 static_assert(sizeof(struct Hix2VocabHeadGemmArgs) == 80, "Hix2VocabHeadGemmArgs size");

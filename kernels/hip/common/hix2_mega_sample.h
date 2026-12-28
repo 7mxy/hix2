@@ -29,12 +29,7 @@ __device__ __forceinline__ float hix2_ordered_u32_to_float(uint32_t u) {
 
 template <int Mask>
 __device__ __forceinline__ void hix2_sample_wave_reduce_step(float& bv, uint32_t& bi, float& mv) {
-    const float ov = hix2_shfl_xor_f32<Mask>(bv);
-    const uint32_t oi = hix2_shfl_xor_u32<Mask>(bi);
-    if (ov > bv || (ov == bv && oi < bi)) {
-        bv = ov;
-        bi = oi;
-    }
+    hix2_argmax_step<Mask>(bv, bi);
     mv = fminf(mv, hix2_shfl_xor_f32<Mask>(mv));
 }
 

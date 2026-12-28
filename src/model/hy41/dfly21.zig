@@ -12,6 +12,7 @@
 //!   - Clean `--speculator none` bypass.
 
 const std = @import("std");
+const spec = @import("../../spec/spec.zig");
 const hy_cfg = @import("config.zig");
 const hy_abi = @import("hy41_abi.zig");
 
@@ -115,37 +116,16 @@ pub const Dfly21State = struct {
         }
         if (target_argmax.len < draft_tokens.len + 1) return error.TargetArgmaxTooShort;
 
+        const vr = spec.driver.verifyGreedyPreds(draft_tokens, target_argmax);
+        const accepted: u32 = @intCast(vr.n_accepted);
+        const emit_count: u32 = accepted + 1;
         var outcome = VerifyOutcome{
-            .accepted_count = 0,
-            .emit_count = 0,
-            .next_anchor = 0,
-            .next_pos = pos_before_anchor,
+            .accepted_count = accepted,
+            .emit_count = emit_count,
+            .next_anchor = vr.bonus_or_fix_tok,
+            .next_pos = pos_before_anchor + emit_count,
         };
-
-        var accepted: u32 = 0;
-        for (draft_tokens, 0..) |d_tok, i| {
-            const t_tok = target_argmax[i];
-            if (d_tok == t_tok) {
-                outcome.emit_tokens[accepted] = d_tok;
-                accepted += 1;
-            } else {
-                // First mismatch: emit target's exact argmax as bonus token and stop.
-                outcome.emit_tokens[accepted] = t_tok;
-                outcome.accepted_count = accepted;
-                outcome.emit_count = accepted + 1;
-                outcome.next_anchor = t_tok;
-                outcome.next_pos = pos_before_anchor + outcome.emit_count;
-                self.recordStep(draft_tokens.len, accepted);
-                return outcome;
-            }
-        }
-        // All draft tokens matched! Emit target's bonus token at position `draft_tokens.len`.
-        const bonus = target_argmax[draft_tokens.len];
-        outcome.emit_tokens[accepted] = bonus;
-        outcome.accepted_count = accepted;
-        outcome.emit_count = accepted + 1;
-        outcome.next_anchor = bonus;
-        outcome.next_pos = pos_before_anchor + outcome.emit_count;
+        _ = spec.driver.copyEmittedTokens(draft_tokens, vr.n_accepted, vr.bonus_or_fix_tok, &outcome.emit_tokens);
         self.recordStep(draft_tokens.len, accepted);
         return outcome;
     }

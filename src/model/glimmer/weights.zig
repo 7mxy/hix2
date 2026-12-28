@@ -25,6 +25,7 @@ const ggml_quant = @import("../../loader/ggml_quant.zig");
 const fq4_layout = @import("../../loader/fq4_layout.zig");
 const hi2_v7 = @import("../../quant/hi2_v7.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
 const types = @import("types.zig");
 
 const Arena = arena_mod.VramArena;
@@ -76,6 +77,7 @@ pub const Weights = struct {
     has_fitq2: bool = false,
     has_hi2v7: bool = false,
     has_ggml: bool,
+    stage: pp_plan.StageSlice = pp_plan.StageSlice.fullModel(1),
     host_backing: HostBacking,
 
     pub fn deinit(self: *Weights) void {
@@ -91,12 +93,24 @@ pub const Weights = struct {
         spec_path: []const u8,
         host_embed_opt: ?bool,
     ) !Weights {
+        return loadFromSpecForStage(allocator, io, device, arena, spec_path, host_embed_opt, null);
+    }
+
+    pub fn loadFromSpecForStage(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        arena: *Arena,
+        spec_path: []const u8,
+        host_embed_opt: ?bool,
+        stage_opt: ?pp_plan.StageSlice,
+    ) !Weights {
         const is_metal = (device.gfxTarget(0) == hal.METAL_GFX_TARGET);
         return switch (detectSpecFormatInIo(io, spec_path)) {
-            .fitq_file => if (is_metal) error.UnsupportedFormatOnMetal else try loadFromFitq(allocator, io, device, arena, spec_path, host_embed_opt),
-            .fitq2_dir => try loadFromFitq2(allocator, io, device, arena, spec_path, host_embed_opt),
-            .gguf_file => if (is_metal) error.UnsupportedFormatOnMetal else try loadFromGguf(allocator, io, device, arena, spec_path, host_embed_opt),
-            .safetensors_dir => try loadFromSafetensorsDir(allocator, io, device, arena, spec_path, host_embed_opt),
+            .fitq_file => if (is_metal) error.UnsupportedFormatOnMetal else try loadFromFitq(allocator, io, device, arena, spec_path, host_embed_opt, stage_opt),
+            .fitq2_dir => try loadFromFitq2(allocator, io, device, arena, spec_path, host_embed_opt, stage_opt),
+            .gguf_file => if (is_metal) error.UnsupportedFormatOnMetal else try loadFromGguf(allocator, io, device, arena, spec_path, host_embed_opt, stage_opt),
+            .safetensors_dir => try loadFromSafetensorsDir(allocator, io, device, arena, spec_path, host_embed_opt, stage_opt),
         };
     }
 };
@@ -235,17 +249,28 @@ pub fn parseConfigFromGguf(allocator: std.mem.Allocator, io: std.Io, gf: *const 
 }
 
 pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const u8) !SpecVramInfo {
+    return readVramInfoForStage(allocator, io, spec_path, null);
+}
+
+pub fn readVramInfoForStage(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    spec_path: []const u8,
+    stage_opt: ?pp_plan.StageSlice,
+) !SpecVramInfo {
     const fmt = detectSpecFormatInIo(io, spec_path);
     switch (fmt) {
         .safetensors_dir => {
             var mc = try loadDirModelConfig(allocator, io, spec_path);
+            const stage = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+            try stage.validate(mc.num_hidden_layers);
             var sd = try SafetensorsDir.open(allocator, spec_path);
             defer sd.deinit();
-            const est = try estimateSafetensorsDirVram(&sd, &mc);
+            const est = try estimateSafetensorsDirVramForStage(&sd, &mc, stage);
             if (est.has_fq4 and !mc.quant_format.isFractionalQ4()) {
                 mc.quant_format = .fractional_q4;
             }
-            const host_rec = est.embed_bytes > 1280 * 1024 * 1024;
+            const host_rec = stage.has_embed and est.embed_bytes > 1280 * 1024 * 1024;
             return .{
                 .format = .safetensors_dir,
                 .mc = mc,
@@ -262,9 +287,11 @@ pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const
                 fb.quant_format = .fitq;
                 break :blk_fb fb;
             };
-            const emb_bytes: u64 = @as(u64, mc.vocab_size) * mc.hidden_size * 2;
-            const w_host = types.estimateWeightsVramBytes(&mc, true);
-            const w_dev = types.estimateWeightsVramBytes(&mc, false);
+            const stage = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+            try stage.validate(mc.num_hidden_layers);
+            const emb_bytes: u64 = if (stage.has_embed) @as(u64, mc.vocab_size) * mc.hidden_size * 2 else 0;
+            const w_host = types.estimateWeightsVramBytesForStage(&mc, stage, true);
+            const w_dev = types.estimateWeightsVramBytesForStage(&mc, stage, false);
             return .{
                 .format = .fitq_file,
                 .mc = mc,
@@ -272,16 +299,18 @@ pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const
                 .weights_host_embed_bytes = w_host,
                 .weights_dev_embed_bytes = w_dev,
                 .embed_bytes_est = emb_bytes,
-                .host_embed_recommended = true,
+                .host_embed_recommended = stage.has_embed,
             };
         },
         .fitq2_dir => {
             const dir_path = fitq2DirPath(spec_path);
             const mc = try resolveFitq2ModelConfig(allocator, io, dir_path);
+            const stage = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+            try stage.validate(mc.num_hidden_layers);
             var hdr = try fitq2.readHeader(allocator, io, dir_path, null);
             defer hdr.deinit();
-            const est = try estimateFitq2DirVram(allocator, &hdr.head, &mc);
-            const host_rec = est.embed_bytes > 1280 * 1024 * 1024;
+            const est = try estimateFitq2DirVramForStage(allocator, &hdr.head, &mc, stage);
+            const host_rec = stage.has_embed and est.embed_bytes > 1280 * 1024 * 1024;
             return .{
                 .format = .fitq2_dir,
                 .mc = mc,
@@ -296,26 +325,40 @@ pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const
             var gf = try gguf.GgufFile.open(allocator, spec_path);
             defer gf.deinit();
             const mc = try parseConfigFromGguf(allocator, io, &gf, spec_path);
+            const stage = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+            try stage.validate(mc.num_hidden_layers);
             const has_output_weight = (gf.findTensor("output.weight") != null);
+            const gguf_spec = pp_plan.StageEntrySpec{
+                .embed_prefixes = &.{"token_embd."},
+                .head_prefixes = &.{ "output.", "output_norm." },
+                .layer_prefixes = &.{"blk."},
+            };
             var non_emb_bytes: u64 = 0;
             for (gf.tensors) |t| {
-                if (has_output_weight and std.mem.eql(u8, t.name, "token_embd.weight")) continue;
+                const is_tok_emb = std.mem.eql(u8, t.name, "token_embd.weight");
+                if (is_tok_emb) {
+                    if (has_output_weight or !stage.has_head) continue;
+                } else if (!pp_plan.entryBelongsToStage(t.name, stage, gguf_spec)) {
+                    continue;
+                }
                 if (ggml_quant.GgmlKind.fromGgufType(t.ggml_type)) |kind| {
                     const k_cols: usize = @intCast(t.dims[0]);
                     const r_rows: usize = if (t.n_dims >= 2) @intCast(t.dims[1]) else 1;
                     const r_pad: u64 = ((r_rows + 63) / 64) * 64;
-                    const row_b: u64 = kind.rowRawBytes(@intCast(k_cols)) catch t.byte_len;
+                    const row_b: u64 = kind.repackedRowBytes(@intCast(k_cols)) catch t.byte_len;
                     non_emb_bytes += r_pad * row_b + 4096;
                 } else {
                     const n_el: u64 = if (t.n_dims >= 2) @as(u64, t.dims[0]) * @as(u64, t.dims[1]) else @as(u64, t.dims[0]);
                     non_emb_bytes += if (t.n_dims == 1) n_el * 4 + 256 else n_el * 2 + 256;
                 }
             }
-            const emb_bytes: u64 = if (gf.findTensor("token_embd.weight")) |t|
+            const emb_bytes: u64 = if (!stage.has_embed)
+                0
+            else if (gf.findTensor("token_embd.weight")) |t|
                 @intCast(gf.tensorData(t).len)
             else
                 @as(u64, mc.vocab_size) * mc.hidden_size;
-            const dev_emb_bytes: u64 = @as(u64, mc.vocab_size) * mc.hidden_size * 2;
+            const dev_emb_bytes: u64 = if (stage.has_embed) @as(u64, mc.vocab_size) * mc.hidden_size * 2 else 0;
             const w_host = non_emb_bytes + 64 * 1024 * 1024;
             const w_dev = w_host + dev_emb_bytes;
             return .{
@@ -325,7 +368,7 @@ pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const
                 .weights_host_embed_bytes = w_host,
                 .weights_dev_embed_bytes = w_dev,
                 .embed_bytes_est = emb_bytes,
-                .host_embed_recommended = true,
+                .host_embed_recommended = stage.has_embed,
             };
         },
     }
@@ -539,8 +582,11 @@ fn loadFromSafetensorsDir(
     arena: *Arena,
     dir_path: []const u8,
     host_embed_opt: ?bool,
+    stage_opt: ?pp_plan.StageSlice,
 ) !Weights {
     var mc = try loadDirModelConfig(allocator, io, dir_path);
+    const stage = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+    try stage.validate(mc.num_hidden_layers);
     var sd = try SafetensorsDir.open(allocator, dir_path);
     var transferred_sd = false;
     errdefer if (!transferred_sd) sd.deinit();
@@ -584,7 +630,9 @@ fn loadFromSafetensorsDir(
     errdefer backing.deinit(allocator);
 
     var keep_sd_in_backing = false;
-    const embed: types.EmbedStorage = if (emb_is_fq4) blk_fq4: {
+    const embed: types.EmbedStorage = if (!stage.has_embed)
+        .{ .none = {} }
+    else if (emb_is_fq4) blk_fq4: {
         const pk = (try sd.getTensor(try std.fmt.bufPrint(&emb_pk_buf, "{s}.weight_packed", .{emb_prefix}))).?;
         const sc = (try sd.getTensor(try std.fmt.bufPrint(&emb_sc_buf, "{s}.weight_scale", .{emb_prefix}))) orelse return error.MissingWeightScale;
         const off = (try sd.getTensor(try std.fmt.bufPrint(&emb_off_buf, "{s}.weight_offset", .{emb_prefix}))) orelse return error.MissingWeightOffset;
@@ -658,22 +706,28 @@ fn loadFromSafetensorsDir(
         "model.language_model.lm_head"
     else
         emb_prefix;
-    const lm_head = try loadStMat(allocator, device, arena, &sd, head_prefix, V, H, gs);
+    const lm_head: types.Mat = if (stage.has_head)
+        try loadStMat(allocator, device, arena, &sd, head_prefix, V, H, gs)
+    else
+        .{ .f16 = .{ .va = 0, .rows = 0, .cols = 0 } };
 
-    const fn_name = try findStPrefix(&sd, &.{
-        "model.language_model.norm.weight",
-        "model.norm.weight",
-        "norm.weight",
-    });
-    const fn_res = (try sd.getTensor(fn_name)).?;
-    const final_norm_va = try uploadNormVecF32(allocator, device, arena, fn_res.bytes, fn_res.meta.dtype, H, false);
+    const final_norm_va: u64 = if (stage.has_head) blk_fn: {
+        const fn_name = try findStPrefix(&sd, &.{
+            "model.language_model.norm.weight",
+            "model.norm.weight",
+            "norm.weight",
+        });
+        const fn_res = (try sd.getTensor(fn_name)).?;
+        break :blk_fn try uploadNormVecF32(allocator, device, arena, fn_res.bytes, fn_res.meta.dtype, H, false);
+    } else 0;
 
-    const layers = try allocator.alloc(types.LayerWeights, mc.num_hidden_layers);
+    const layers = try allocator.alloc(types.LayerWeights, stage.layerCount());
     errdefer allocator.free(layers);
 
-    var has_fq4 = (lm_head == .fq4) or (embed == .fq4);
-    var has_hi2v7 = (lm_head == .hi2v7);
-    for (0..mc.num_hidden_layers) |li| {
+    var has_fq4 = (stage.has_head and lm_head == .fq4) or (stage.has_embed and embed == .fq4);
+    var has_hi2v7 = (stage.has_head and lm_head == .hi2v7);
+    for (0..stage.layerCount()) |local_li| {
+        const li: usize = @intCast(stage.layer_start + @as(u32, @intCast(local_li)));
         var nb: [256]u8 = undefined;
         const in_res = (try sd.getTensor(try std.fmt.bufPrint(&nb, "{s}{d}.input_layernorm.weight", .{ layer_prefix, li }))) orelse return error.MissingNorm;
         const pa_res = (try sd.getTensor(try std.fmt.bufPrint(&nb, "{s}{d}.post_attention_layernorm.weight", .{ layer_prefix, li }))) orelse return error.MissingNorm;
@@ -698,7 +752,7 @@ fn loadFromSafetensorsDir(
         }
 
         const is_swa = mc.isSlidingLayer(@intCast(li));
-        layers[li] = .{
+        layers[local_li] = .{
             .input_norm_va = try uploadNormVecF32(allocator, device, arena, in_res.bytes, in_res.meta.dtype, H, true),
             .post_attn_norm_va = try uploadNormVecF32(allocator, device, arena, pa_res.bytes, pa_res.meta.dtype, H, true),
             .pre_ffn_norm_va = try uploadNormVecF32(allocator, device, arena, pre_ffn_res.bytes, pre_ffn_res.meta.dtype, H, true),
@@ -741,6 +795,7 @@ fn loadFromSafetensorsDir(
         .has_fitq2 = false,
         .has_hi2v7 = has_hi2v7,
         .has_ggml = false,
+        .stage = stage,
         .host_backing = backing,
     };
 }
@@ -882,6 +937,7 @@ fn loadFromFitq(
     arena: *Arena,
     fitq_path: []const u8,
     host_embed_opt: ?bool,
+    stage_opt: ?pp_plan.StageSlice,
 ) !Weights {
     var ff = try fitq.FitqFile.open(allocator, io, fitq_path, .{});
     var transferred_ff = false;
@@ -889,6 +945,8 @@ fn loadFromFitq(
     var keep_ff_in_backing = false;
 
     const mc = try resolveFitqModelConfig(allocator, io, fitq_path, &ff);
+    const stage = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+    try stage.validate(mc.num_hidden_layers);
 
     var backing = HostBacking{};
     errdefer backing.deinit(allocator);
@@ -909,7 +967,9 @@ fn loadFromFitq(
     const emb_bytes_est: u64 = @as(u64, V) * H * 2;
     const use_host_embed = host_embed_opt orelse (emb_bytes_est > 1280 * 1024 * 1024);
 
-    const embed: types.EmbedStorage = switch (emb_rec.payload) {
+    const embed: types.EmbedStorage = if (!stage.has_embed)
+        .{ .none = {} }
+    else switch (emb_rec.payload) {
         .exact => |ex| blk_ex: {
             const raw = ff.partBytes(ex.data);
             if (use_host_embed and (ex.dtype == .BF16 or ex.dtype == .F16)) {
@@ -991,14 +1051,19 @@ fn loadFromFitq(
         "model.language_model.lm_head.weight",
         emb_name,
     });
-    const lm_head = try uploadFitqMat(allocator, device, arena, &ff, head_name, V, H);
+    const lm_head: types.Mat = if (stage.has_head)
+        try uploadFitqMat(allocator, device, arena, &ff, head_name, V, H)
+    else
+        .{ .f16 = .{ .va = 0, .rows = 0, .cols = 0 } };
 
-    const fn_name = try findFitqRecordName(&ff, &.{
-        "model.language_model.norm.weight",
-        "model.norm.weight",
-        "norm.weight",
-    });
-    const final_norm_va = try uploadFitqNormF32(allocator, device, arena, &ff, fn_name, H, false);
+    const final_norm_va: u64 = if (stage.has_head) blk_fn: {
+        const fn_name = try findFitqRecordName(&ff, &.{
+            "model.language_model.norm.weight",
+            "model.norm.weight",
+            "norm.weight",
+        });
+        break :blk_fn try uploadFitqNormF32(allocator, device, arena, &ff, fn_name, H, false);
+    } else 0;
 
     var probe_buf: [128]u8 = undefined;
     const layer_prefix: []const u8 = if (ff.getRecord(try std.fmt.bufPrint(&probe_buf, "{s}0.input_layernorm.weight", .{ff.names.layers})) != null)
@@ -1008,11 +1073,12 @@ fn loadFromFitq(
     else
         "model.layers.";
 
-    const layers = try allocator.alloc(types.LayerWeights, mc.num_hidden_layers);
+    const layers = try allocator.alloc(types.LayerWeights, stage.layerCount());
     errdefer allocator.free(layers);
 
-    var has_fitq = (lm_head == .fitq);
-    for (0..mc.num_hidden_layers) |li| {
+    var has_fitq = (stage.has_head and lm_head == .fitq);
+    for (0..stage.layerCount()) |local_li| {
+        const li: usize = @intCast(stage.layer_start + @as(u32, @intCast(local_li)));
         var nb: [256]u8 = undefined;
         const in_norm = try uploadFitqNormF32(allocator, device, arena, &ff, try std.fmt.bufPrint(&nb, "{s}{d}.input_layernorm.weight", .{ layer_prefix, li }), H, true);
         const pa_norm = try uploadFitqNormF32(allocator, device, arena, &ff, try std.fmt.bufPrint(&nb, "{s}{d}.post_attention_layernorm.weight", .{ layer_prefix, li }), H, true);
@@ -1046,7 +1112,7 @@ fn loadFromFitq(
         }
 
         const is_swa = mc.isSlidingLayer(@intCast(li));
-        layers[li] = .{
+        layers[local_li] = .{
             .input_norm_va = in_norm,
             .post_attn_norm_va = pa_norm,
             .pre_ffn_norm_va = pre_ffn_norm,
@@ -1089,6 +1155,7 @@ fn loadFromFitq(
         .has_fitq2 = false,
         .has_hi2v7 = false,
         .has_ggml = false,
+        .stage = stage,
         .host_backing = backing,
     };
 }
@@ -1210,10 +1277,11 @@ fn estimateFitq2RecordVram(rec: *const fitq2.Record) u64 {
     };
 }
 
-fn estimateFitq2DirVram(
+fn estimateFitq2DirVramForStage(
     allocator: std.mem.Allocator,
     head: *const fitq2.Head,
     mc: *const model_config.ModelConfig,
+    stage: pp_plan.StageSlice,
 ) !StDirEst {
     const idx = head.index();
     const names_node = head.meta.get("names");
@@ -1231,12 +1299,22 @@ fn estimateFitq2DirVram(
         "model.language_model.lm_head.weight",
         emb_name,
     }) catch null;
+    const fn_name = findFitq2RecordName(idx, &.{
+        "model.language_model.norm.weight",
+        "model.norm.weight",
+        "norm.weight",
+    }) catch null;
+    const f2_spec = pp_plan.StageEntrySpec{
+        .embed_prefixes = &.{},
+        .head_prefixes = &.{},
+        .layer_prefixes = &.{ "model.language_model.layers.", "model.layers.", "layers." },
+    };
 
     var seen_signs = std.StringHashMap(void).init(allocator);
     defer seen_signs.deinit();
 
     var non_emb_bytes: u64 = 0;
-    var emb_bytes: u64 = @as(u64, mc.vocab_size) * mc.hidden_size * 2;
+    var emb_bytes: u64 = if (stage.has_embed) @as(u64, mc.vocab_size) * mc.hidden_size * 2 else 0;
     for (head.records) |*rec| {
         if (rec.kind == .signs) {
             if (!seen_signs.contains(rec.name)) {
@@ -1247,9 +1325,14 @@ fn estimateFitq2DirVram(
         }
         const is_emb = (emb_name != null and std.mem.eql(u8, rec.name, emb_name.?));
         const is_head = (head_name != null and std.mem.eql(u8, rec.name, head_name.?));
+        const is_fn = (fn_name != null and std.mem.eql(u8, rec.name, fn_name.?));
         if (is_emb) {
-            emb_bytes = @as(u64, mc.vocab_size) * mc.hidden_size * 2;
-            if (!is_head) continue;
+            if (stage.has_embed) emb_bytes = @as(u64, mc.vocab_size) * mc.hidden_size * 2;
+            if (!is_head or !stage.has_head) continue;
+        } else if ((is_head or is_fn) and !stage.has_head) {
+            continue;
+        } else if (!pp_plan.entryBelongsToStage(rec.name, stage, f2_spec)) {
+            continue;
         }
         if (std.mem.eql(u8, rec.role, "vision") or std.mem.eql(u8, rec.role, "table") or
             std.mem.eql(u8, rec.role, "mtp") or std.mem.eql(u8, rec.role, "drafter"))
@@ -1275,10 +1358,13 @@ fn loadFromFitq2(
     arena: *Arena,
     fitq2_path: []const u8,
     host_embed_opt: ?bool,
+    stage_opt: ?pp_plan.StageSlice,
 ) !Weights {
     const opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, fitq2_path, .muse_glimmer, !fitq_loader_common.skipVerifySha256Env());
     var c = opened.c;
     const mc = opened.mc;
+    const stage = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+    try stage.validate(mc.num_hidden_layers);
     const dir_path = opened.dir_path;
     var transferred_fc = false;
     errdefer if (!transferred_fc) c.close();
@@ -1314,7 +1400,9 @@ fn loadFromFitq2(
     const emb_bytes_est: u64 = @as(u64, V) * H * 2;
     const use_host_embed = host_embed_opt orelse (emb_bytes_est > 1280 * 1024 * 1024);
 
-    const embed: types.EmbedStorage = switch (emb_rec.kind) {
+    const embed: types.EmbedStorage = if (!stage.has_embed)
+        .{ .none = {} }
+    else switch (emb_rec.kind) {
         .exact => blk_ex: {
             const dtype = emb_rec.dtype orelse return error.UnsupportedEmbedDtype;
             const raw = emb_rec.parts.data;
@@ -1430,14 +1518,19 @@ fn loadFromFitq2(
         "model.language_model.lm_head.weight",
         emb_name,
     });
-    const lm_head = try uploadFitq2Mat(allocator, device, arena, &src, &sign_in_cache, head_name, V, H);
+    const lm_head: types.Mat = if (stage.has_head)
+        try uploadFitq2Mat(allocator, device, arena, &src, &sign_in_cache, head_name, V, H)
+    else
+        .{ .f16 = .{ .va = 0, .rows = 0, .cols = 0 } };
 
-    const fn_name = try findFitq2RecordName(idx, &.{
-        "model.language_model.norm.weight",
-        "model.norm.weight",
-        "norm.weight",
-    });
-    const final_norm_va = try uploadFitq2NormF32(allocator, device, arena, idx, fn_name, H, false);
+    const final_norm_va: u64 = if (stage.has_head) blk_fn: {
+        const fn_name = try findFitq2RecordName(idx, &.{
+            "model.language_model.norm.weight",
+            "model.norm.weight",
+            "norm.weight",
+        });
+        break :blk_fn try uploadFitq2NormF32(allocator, device, arena, idx, fn_name, H, false);
+    } else 0;
 
     var probe_buf: [128]u8 = undefined;
     const layer_prefix: []const u8 = if (layers_hint != null and idx.find(try std.fmt.bufPrint(&probe_buf, "{s}0.input_layernorm.weight", .{layers_hint.?})) != null)
@@ -1447,11 +1540,12 @@ fn loadFromFitq2(
     else
         "model.layers.";
 
-    const layers = try allocator.alloc(types.LayerWeights, mc.num_hidden_layers);
+    const layers = try allocator.alloc(types.LayerWeights, stage.layerCount());
     errdefer allocator.free(layers);
 
-    var has_fitq2 = lm_head.isFitq2();
-    for (0..mc.num_hidden_layers) |li| {
+    var has_fitq2 = stage.has_head and lm_head.isFitq2();
+    for (0..stage.layerCount()) |local_li| {
+        const li: usize = @intCast(stage.layer_start + @as(u32, @intCast(local_li)));
         var nb: [256]u8 = undefined;
         const in_norm = try uploadFitq2NormF32(allocator, device, arena, idx, try std.fmt.bufPrint(&nb, "{s}{d}.input_layernorm.weight", .{ layer_prefix, li }), H, true);
         const pa_norm = try uploadFitq2NormF32(allocator, device, arena, idx, try std.fmt.bufPrint(&nb, "{s}{d}.post_attention_layernorm.weight", .{ layer_prefix, li }), H, true);
@@ -1485,7 +1579,7 @@ fn loadFromFitq2(
         }
 
         const is_swa = mc.isSlidingLayer(@intCast(li));
-        layers[li] = .{
+        layers[local_li] = .{
             .input_norm_va = in_norm,
             .post_attn_norm_va = pa_norm,
             .pre_ffn_norm_va = pre_ffn_norm,
@@ -1528,6 +1622,7 @@ fn loadFromFitq2(
         .has_fitq2 = has_fitq2,
         .has_hi2v7 = false,
         .has_ggml = false,
+        .stage = stage,
         .host_backing = backing,
     };
 }
@@ -1659,6 +1754,7 @@ fn loadFromGguf(
     arena: *Arena,
     gguf_path: []const u8,
     host_embed_opt: ?bool,
+    stage_opt: ?pp_plan.StageSlice,
 ) !Weights {
     var gf = try gguf.GgufFile.open(allocator, gguf_path);
     var transferred_gf = false;
@@ -1666,6 +1762,8 @@ fn loadFromGguf(
     var keep_gf_in_backing = false;
 
     const mc = try parseConfigFromGguf(allocator, io, &gf, gguf_path);
+    const stage = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+    try stage.validate(mc.num_hidden_layers);
     const H = mc.hidden_size;
     const I = mc.intermediate_size;
     const Q_rows = mc.num_attention_heads * mc.head_dim;
@@ -1680,7 +1778,9 @@ fn loadFromGguf(
     // Quantized GGUF embeddings default to host_ggml to avoid expanding 0.7 GiB Q4_K -> 2.51 GiB FP16 on 24 GiB cards.
     const use_host_embed = host_embed_opt orelse true;
 
-    const embed: types.EmbedStorage = if (ggml_quant.GgmlKind.fromGgufType(emb_info.ggml_type)) |kind| blk_qk: {
+    const embed: types.EmbedStorage = if (!stage.has_embed)
+        .{ .none = {} }
+    else if (ggml_quant.GgmlKind.fromGgufType(emb_info.ggml_type)) |kind| blk_qk: {
         if (use_host_embed) {
             keep_gf_in_backing = true;
             break :blk_qk .{ .host_ggml = .{
@@ -1716,8 +1816,14 @@ fn loadFromGguf(
     };
 
     const head_name: []const u8 = if (gf.findTensor("output.weight") != null) "output.weight" else "token_embd.weight";
-    const lm_head = try uploadGgufMat(allocator, device, arena, &gf, head_name, V, H, 0);
-    const final_norm_va = try uploadGgufNormF32(allocator, device, arena, &gf, "output_norm.weight", H);
+    const lm_head: types.Mat = if (stage.has_head)
+        try uploadGgufMat(allocator, device, arena, &gf, head_name, V, H, 0)
+    else
+        .{ .f16 = .{ .va = 0, .rows = 0, .cols = 0 } };
+    const final_norm_va: u64 = if (stage.has_head)
+        try uploadGgufNormF32(allocator, device, arena, &gf, "output_norm.weight", H)
+    else
+        0;
 
     // GGUF converters permute attn_q / attn_k rows to interleaved RoPE [0, hd/2, 1, ...] unless rope.type == "neox".
     const arch_name = gf.getString("general.architecture") orelse "muse-glimmer";
@@ -1726,11 +1832,12 @@ fn loadFromGguf(
     const rope_type = if (rt_key.len > 0) gf.getString(rt_key) else null;
     const rope_unperm_hd: u32 = if (rope_type != null and std.mem.eql(u8, rope_type.?, "neox")) 0 else mc.head_dim;
 
-    const layers = try allocator.alloc(types.LayerWeights, mc.num_hidden_layers);
+    const layers = try allocator.alloc(types.LayerWeights, stage.layerCount());
     errdefer allocator.free(layers);
 
-    var has_ggml = (lm_head == .ggml);
-    for (0..mc.num_hidden_layers) |li| {
+    var has_ggml = (stage.has_head and lm_head == .ggml);
+    for (0..stage.layerCount()) |local_li| {
+        const li: usize = @intCast(stage.layer_start + @as(u32, @intCast(local_li)));
         var nb: [256]u8 = undefined;
         const in_norm = try uploadGgufNormF32(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_norm.weight", .{li}), H);
         const pa_norm = try uploadGgufNormF32(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.post_attention_norm.weight", .{li}), H);
@@ -1768,7 +1875,7 @@ fn loadFromGguf(
         }
 
         const is_swa = mc.isSlidingLayer(@intCast(li));
-        layers[li] = .{
+        layers[local_li] = .{
             .input_norm_va = in_norm,
             .post_attn_norm_va = pa_norm,
             .pre_ffn_norm_va = pre_ffn_norm,
@@ -1809,6 +1916,7 @@ fn loadFromGguf(
         .has_fq4 = false,
         .has_fitq = false,
         .has_ggml = has_ggml,
+        .stage = stage,
         .host_backing = backing,
     };
 }
@@ -1909,10 +2017,13 @@ fn estimateSafetensorsMatBytes(
     return rows * cols * 2 + 64;
 }
 
-fn estimateSafetensorsDirVram(sd: *SafetensorsDir, mc: *const model_config.ModelConfig) !StDirEst {
+fn estimateSafetensorsDirVramForStage(
+    sd: *SafetensorsDir,
+    mc: *const model_config.ModelConfig,
+    stage: pp_plan.StageSlice,
+) !StDirEst {
     const H: u64 = mc.hidden_size;
     const I: u64 = mc.intermediate_size;
-    const L: u64 = mc.num_hidden_layers;
     const V: u64 = mc.vocab_size;
     const Q_rows: u64 = @as(u64, mc.num_attention_heads) * mc.head_dim;
     const KV_rows: u64 = @as(u64, mc.num_key_value_heads) * mc.head_dim;
@@ -1940,8 +2051,14 @@ fn estimateSafetensorsDirVram(sd: *SafetensorsDir, mc: *const model_config.Model
 
     var has_fq4 = false;
     var has_hi2v7 = false;
-    const embed_bytes = try estimateSafetensorsMatBytes(sd, emb_prefix, V, H, gs, &has_fq4, &has_hi2v7);
-    const head_bytes = try estimateSafetensorsMatBytes(sd, head_prefix, V, H, gs, &has_fq4, &has_hi2v7);
+    const embed_bytes: u64 = if (stage.has_embed)
+        try estimateSafetensorsMatBytes(sd, emb_prefix, V, H, gs, &has_fq4, &has_hi2v7)
+    else
+        0;
+    const head_bytes: u64 = if (stage.has_head)
+        try estimateSafetensorsMatBytes(sd, head_prefix, V, H, gs, &has_fq4, &has_hi2v7)
+    else
+        0;
 
     const ProjSpec = struct { suffix: []const u8, rows: u64, cols: u64 };
     const projs = [_]ProjSpec{
@@ -1957,14 +2074,16 @@ fn estimateSafetensorsDirVram(sd: *SafetensorsDir, mc: *const model_config.Model
 
     var linear_bytes: u64 = 0;
     var pbuf: [256]u8 = undefined;
-    for (0..L) |li| {
+    for (stage.layer_start..stage.layer_end) |li| {
         for (projs) |pr| {
             const pfx = try std.fmt.bufPrint(&pbuf, "{s}{d}.{s}", .{ layer_prefix, li, pr.suffix });
             linear_bytes += try estimateSafetensorsMatBytes(sd, pfx, pr.rows, pr.cols, gs, &has_fq4, &has_hi2v7);
         }
     }
 
-    const norm_bytes: u64 = L * (4 * (H * 4 + 64) + 2 * (@as(u64, mc.head_dim) * 4 + 64)) + H * 4 + 64;
+    const L_st: u64 = stage.layerCount();
+    const norm_bytes: u64 = L_st * (4 * (H * 4 + 64) + 2 * (@as(u64, mc.head_dim) * 4 + 64)) +
+        (if (stage.has_head) H * 4 + 64 else @as(u64, 0));
     const host_embed_bytes = linear_bytes + head_bytes + norm_bytes + 64 * 1024 * 1024;
     return .{
         .host_embed_bytes = host_embed_bytes,
@@ -2015,6 +2134,49 @@ test "readVramInfo prices mixed FQ4 and dense safetensors modules accurately" {
     // Dense lm_head [64, 256] and dense k_proj [256, 256] must exceed all-fq4 estimate.
     const all_fq4 = types.estimateWeightsVramBytes(&vram.mc, false);
     try std.testing.expect(vram.weights_dev_embed_bytes > all_fq4);
+}
+
+test "readVramInfoForStage partitions embed, layers, and lm_head across PP=2 stages" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json =
+        \\{"model_type":"muse_glimmer","architectures":["MuseGlimmerForConditionalGeneration"],"hidden_size":256,"intermediate_size":512,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":128,"vocab_size":64,"sliding_window":2048}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    const idx_json =
+        \\{"metadata":{},"weight_map":{
+        \\  "model.language_model.embed_tokens.weight":"m.safetensors",
+        \\  "lm_head.weight":"m.safetensors",
+        \\  "model.language_model.layers.0.input_layernorm.weight":"m.safetensors",
+        \\  "model.language_model.layers.1.input_layernorm.weight":"m.safetensors",
+        \\  "model.language_model.layers.2.input_layernorm.weight":"m.safetensors",
+        \\  "model.language_model.layers.3.input_layernorm.weight":"m.safetensors"
+        \\}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx_json });
+
+    const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(dir_path);
+
+    const plan = try pp_plan.planStages(4, 1, 2, 2, .{}, null);
+    const full = try readVramInfoForStage(alloc, io, dir_path, null);
+    const s0 = try readVramInfoForStage(alloc, io, dir_path, plan.stages[0]);
+    const s1 = try readVramInfoForStage(alloc, io, dir_path, plan.stages[1]);
+
+    try std.testing.expectEqual(@as(u64, 64 * 256 * 2 + 64), s0.embed_bytes_est);
+    try std.testing.expectEqual(@as(u64, 0), s1.embed_bytes_est);
+    try std.testing.expect(s0.weights_host_embed_bytes < full.weights_host_embed_bytes);
+    try std.testing.expect(s1.weights_host_embed_bytes < full.weights_host_embed_bytes);
+    // Stage 1 includes lm_head + final norm, so its host-embed weight footprint exceeds stage 0.
+    try std.testing.expect(s1.weights_host_embed_bytes > s0.weights_host_embed_bytes);
+    // Stage 0 has embed_tokens, so dev_embed > host_embed; stage 1 has no embed_tokens, so they match.
+    try std.testing.expect(s0.weights_dev_embed_bytes > s0.weights_host_embed_bytes);
+    try std.testing.expectEqual(s1.weights_host_embed_bytes, s1.weights_dev_embed_bytes);
 }
 
 const GlimmerTestHal = struct {

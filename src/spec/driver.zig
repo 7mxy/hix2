@@ -188,6 +188,19 @@ pub fn recordSpecStep(
     }
 }
 
+/// Materializes `out[0 .. n_accepted + 1]` as `[accepted drafts..., bonus_or_fix_tok]`
+/// and returns the emitted token count (`n_accepted + 1`).
+pub fn copyEmittedTokens(
+    draft_tokens: []const u32,
+    n_accepted: usize,
+    bonus_or_fix_tok: u32,
+    out: []u32,
+) usize {
+    if (n_accepted > 0) @memcpy(out[0..n_accepted], draft_tokens[0..n_accepted]);
+    out[n_accepted] = bonus_or_fix_tok;
+    return n_accepted + 1;
+}
+
 /// Materializes `emit_buf[0 .. n_accepted + 1]` and records each committed token on `sl`.
 /// Returns true if `sl` still belongs to `saved_req_id` after recording all tokens.
 pub fn emitAndRecordTokens(
@@ -199,13 +212,75 @@ pub fn emitAndRecordTokens(
     bonus_or_fix_tok: u32,
     emit_buf: []u32,
 ) !bool {
-    if (n_accepted > 0) @memcpy(emit_buf[0..n_accepted], draft_tokens[0..n_accepted]);
-    emit_buf[n_accepted] = bonus_or_fix_tok;
-    for (emit_buf[0 .. n_accepted + 1]) |tok| {
+    const emit_n = copyEmittedTokens(draft_tokens, n_accepted, bonus_or_fix_tok, emit_buf);
+    for (emit_buf[0..emit_n]) |tok| {
         try engine.recordGeneratedToken(sl, tok);
         if (!sl.in_use or sl.req_id != saved_req_id) return false;
     }
     return true;
+}
+
+/// Pure-Zig decoded view of a 16-byte GPU `Hix2SpecVerifyDecision` (ABI-free so
+/// `spec.driver` remains usable across modules that do not import `abi`).
+pub const ZeroSyncDecisionView = struct {
+    n_accepted: u32,
+    bonus_or_fix_tok: u32,
+    commit_bank_idx: u32,
+    ok: bool,
+    all_accepted: bool = false,
+    tree_mode: bool = false,
+    stochastic: bool = false,
+    fallback_argmax: bool = false,
+    last_node_idx: u8 = 0,
+    active_k_echo: u8 = 0,
+};
+
+/// Validates a zero-sync GPU verify decision, updates engine telemetry counters,
+/// and returns `commit_n = min(n_accepted, drafted_k) + 1` (or `null` when invalid).
+pub fn applyDecisionToCounters(
+    engine: anytype,
+    prof_req_id: ?u64,
+    drafted_k: usize,
+    dec: ZeroSyncDecisionView,
+) ?usize {
+    if (!dec.ok) return null;
+    const capped_acc: usize = @min(@as(usize, dec.n_accepted), drafted_k);
+    recordSpecStep(engine, prof_req_id, drafted_k, capped_acc);
+    return capped_acc + 1;
+}
+
+/// Commits a decoded linear zero-sync GPU verify decision directly using its VRAM-selected
+/// `commit_bank_idx` without copying target logits D2H. Fails closed on tree-mode decisions
+/// until callers pass an ancestry-gathered path instead of flat linear `draft_tokens`.
+pub fn commitZeroSyncDecision(
+    engine: anytype,
+    sl: anytype,
+    saved_req_id: u64,
+    prof_req_id: ?u64,
+    draft_tokens: []const u32,
+    dec: ZeroSyncDecisionView,
+    emit_buf: []u32,
+    bank_sync: *BankSyncState,
+    num_banks: usize,
+) !?struct { commit_n: usize, alive: bool } {
+    if (!dec.ok or dec.tree_mode) return null;
+    const commit_n = applyDecisionToCounters(engine, prof_req_id, draft_tokens.len, dec) orelse return null;
+    const capped_acc = commit_n - 1;
+    if (num_banks > 0) {
+        bank_sync.active_bank = @intCast(dec.commit_bank_idx % num_banks);
+    } else {
+        bank_sync.active_bank = @intCast(dec.commit_bank_idx & 0xFF);
+    }
+    const alive = try emitAndRecordTokens(
+        engine,
+        sl,
+        saved_req_id,
+        draft_tokens,
+        capped_acc,
+        dec.bonus_or_fix_tok,
+        emit_buf,
+    );
+    return .{ .commit_n = commit_n, .alive = alive };
 }
 
 /// Shared banked verify dirty-state tracker and multi-rank live-slot sync helper.
@@ -332,6 +407,12 @@ test "driver verifyGreedyPreds, effectiveProbeInterval, and observeEmaWithBypass
     try std.testing.expect(!crossedSnapshotBoundary(0, 10, 200));
     try std.testing.expect(!crossedSnapshotBoundary(64, 10, 63));
     try std.testing.expect(crossedSnapshotBoundary(64, 63, 64));
+
+    var emitted: [4]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), copyEmittedTokens(&drafts, 2, 77, &emitted));
+    try std.testing.expectEqualSlices(u32, &.{ 11, 22, 77 }, emitted[0..3]);
+    try std.testing.expectEqual(@as(usize, 1), copyEmittedTokens(&drafts, 0, 5, &emitted));
+    try std.testing.expectEqualSlices(u32, &.{5}, emitted[0..1]);
 }
 
 test "driver BankSyncState, ensureHostF32Buf, and readVerifyPreds" {
@@ -427,4 +508,53 @@ test "driver copyShardedLogitsToHost gathers multi-rank vocab shards" {
     var full: [10]f32 = @splat(0);
     try copyShardedLogitsToHost(std.testing.allocator, {}, &eng, &ranks, "verify_logits", &full, 2);
     try std.testing.expectEqualSlices(f32, &[_]f32{ 1, 2, 3, 4, 5, 10, 20, 30, 40, 50 }, &full);
+}
+
+test "driver applyDecisionToCounters ignores invalid decisions and caps accepted count" {
+    const FakeEng = struct {
+        total_spec_steps: usize = 0,
+        total_spec_proposed: usize = 0,
+        total_spec_accepted: usize = 0,
+        prof: ?struct {
+            pub fn onSpecStep(_: @This(), _: u64, _: usize, _: usize) void {}
+        } = null,
+        pub fn recordGeneratedToken(_: *@This(), _: anytype, _: u32) !void {}
+    };
+    var eng = FakeEng{};
+    try std.testing.expectEqual(@as(?usize, null), applyDecisionToCounters(&eng, 1, 4, .{
+        .n_accepted = 3,
+        .bonus_or_fix_tok = 9,
+        .commit_bank_idx = 2,
+        .ok = false,
+    }));
+    try std.testing.expectEqual(@as(usize, 0), eng.total_spec_steps);
+
+    try std.testing.expectEqual(@as(?usize, 4), applyDecisionToCounters(&eng, 1, 3, .{
+        .n_accepted = 7, // clamped to drafted_k=3
+        .bonus_or_fix_tok = 42,
+        .commit_bank_idx = 3,
+        .ok = true,
+        .all_accepted = true,
+    }));
+    try std.testing.expectEqual(@as(usize, 1), eng.total_spec_steps);
+    try std.testing.expectEqual(@as(usize, 3), eng.total_spec_proposed);
+    try std.testing.expectEqual(@as(usize, 3), eng.total_spec_accepted);
+
+    // Tree-mode decisions must fail closed before mutating counters or bank state.
+    const FakeSlot = struct { in_use: bool = true, req_id: u64 = 1 };
+    var sl = FakeSlot{};
+    var bs = BankSyncState{ .active_slot = 0, .active_bank = 1 };
+    var emit_buf: [4]u32 = undefined;
+    try std.testing.expectEqual(
+        null,
+        try commitZeroSyncDecision(&eng, &sl, 1, 1, &[_]u32{ 10, 20, 30 }, .{
+            .n_accepted = 2,
+            .bonus_or_fix_tok = 99,
+            .commit_bank_idx = 3,
+            .ok = true,
+            .tree_mode = true,
+        }, &emit_buf, &bs, 8),
+    );
+    try std.testing.expectEqual(@as(usize, 1), eng.total_spec_steps);
+    try std.testing.expectEqual(@as(u8, 1), bs.active_bank);
 }

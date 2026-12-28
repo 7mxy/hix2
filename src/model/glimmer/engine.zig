@@ -10,6 +10,8 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const p2p_pp = @import("../../hal/p2p_pp.zig");
+const pp_coord = @import("../../sched/pp_coord.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
 const kv_o1_mod = @import("../../mem/kv_o1.zig");
 const backend_mod = @import("../backend.zig");
@@ -307,6 +309,7 @@ pub const GlimmerEngine = struct {
         errdefer if (solospec_rt) |*ss| ss.deinit(device);
 
         // Track only the global full-attention layers in RadixTree (SWA-2048 layers recompute cleanly on tail).
+        const is_pp_partial = (cfg.stage != null and cfg.stage.?.pp_world > 1);
         var global_buf: [RadixMod.MAX_TRACKED_LAYERS]usize = undefined;
         var n_global: usize = 0;
         for (rn.w.layers, 0..) |lw, li| {
@@ -316,7 +319,7 @@ pub const GlimmerEngine = struct {
             }
         }
         const has_swa = n_global < rn.w.layers.len;
-        var radix: ?RadixMod.RadixTree = if (n_global > 0 and !has_swa)
+        var radix: ?RadixMod.RadixTree = if (!is_pp_partial and n_global > 0 and !has_swa)
             RadixMod.RadixTree.initWithLayers(allocator, global_buf[0..n_global])
         else
             null;
@@ -354,7 +357,7 @@ pub const GlimmerEngine = struct {
             eng.eos.set(tmp[0 .. cur + 1]);
         }
         const kvo1_active = if (eng.rn.kv_o1) |*ko| ko.opts.mode == .active_fuse else false;
-        if (!is_metal and !kvo1_active) {
+        if (!is_metal and !kvo1_active and !is_pp_partial) {
             eng.loadSpotlightKernels(io, hsaco_dir) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => return err,
@@ -388,6 +391,110 @@ pub const GlimmerEngine = struct {
 
     pub fn backend(self: *GlimmerEngine) backend_mod.EngineBackend {
         return backend_mod.EngineBackend.from(GlimmerEngine, self);
+    }
+
+    pub fn setPpChannels(
+        self: *GlimmerEngine,
+        pp_in: ?*p2p_pp.StageChannel,
+        pp_out: ?*p2p_pp.StageChannel,
+    ) void {
+        self.rn.pp_in = pp_in;
+        self.rn.pp_out = pp_out;
+    }
+
+    fn ppStageRunStep(
+        ptr: *anyopaque,
+        slot_idx: usize,
+        tokens: []const u32,
+        pos_start: u32,
+        do_sample: bool,
+        sampling: api.SamplingParams,
+        pp_seq: u32,
+    ) anyerror!?u32 {
+        const self: *GlimmerEngine = @ptrCast(@alignCast(ptr));
+        if (slot_idx >= self.slots.len) return error.InvalidSlot;
+        const sl = &self.slots[slot_idx];
+        if (pos_start == 0) {
+            self.rn.kv_pager.freeSequence(slot_idx);
+            sl.in_use = true;
+            sl.processed_pos = 0;
+            sl.generated_count = 0;
+            sl.sampling = sampling;
+            sl.prng_state = 0x517cc1b727220a95 ^ (@as(u64, slot_idx) +% 1) *% 0x9e3779b97f4a7c15;
+        }
+        sl.in_use = true;
+        sl.sampling = sampling;
+        self.rn.pp_seq = if (pp_seq == 0) 1 else pp_seq;
+        const is_decode = (pos_start > 0 and tokens.len == 1 and sl.processed_pos >= pos_start);
+        try self.rn.forwardSingleSeqEx(
+            slot_idx,
+            tokens,
+            pos_start,
+            do_sample,
+            false,
+            is_decode,
+            null,
+            null,
+            &.{},
+            null,
+            false,
+        );
+        sl.processed_pos = pos_start + tokens.len;
+        if (is_decode) {
+            self.total_decode_steps += 1;
+        } else {
+            self.total_prefill_tokens_computed += tokens.len;
+        }
+        if (do_sample) {
+            const temp: f32 = if (sampling.temperature > 0.0) @floatCast(sampling.temperature) else 0.0;
+            const top_p: f32 = if (sampling.top_p > 0.0) @floatCast(sampling.top_p) else 1.0;
+            const top_k: u32 = if (sampling.top_k > 0) @intCast(sampling.top_k) else 0;
+            sl.prng_state = sl.prng_state *% 6364136223846793005 +% 1442695040888963407;
+            const rand_u01: f32 = @as(f32, @floatFromInt((sl.prng_state >> 40) & 0xFFFFFF)) / @as(f32, 16777216.0);
+            const tok = try self.rn.sampleRow(0, temp, top_p, top_k, rand_u01);
+            sl.generated_count += 1;
+            sl.pending_first_tok = tok;
+            return tok;
+        }
+        return null;
+    }
+
+    fn ppStageResetSlot(ptr: *anyopaque, slot_idx: usize) void {
+        const self: *GlimmerEngine = @ptrCast(@alignCast(ptr));
+        if (slot_idx >= self.slots.len) return;
+        const sl = &self.slots[slot_idx];
+        self.rn.kv_pager.freeSequence(slot_idx);
+        sl.in_use = false;
+        sl.processed_pos = 0;
+        sl.generated_count = 0;
+        sl.pending_first_tok = null;
+    }
+
+    fn ppStageSnapshotMetrics(ptr: *anyopaque) api.EngineMetricsSnapshot {
+        const self: *GlimmerEngine = @ptrCast(@alignCast(ptr));
+        return self.snapshotMetrics();
+    }
+
+    fn ppStageModelInfo(ptr: *anyopaque) backend_mod.ModelInfo {
+        const self: *GlimmerEngine = @ptrCast(@alignCast(ptr));
+        return self.modelInfo();
+    }
+
+    fn ppStageDeinit(ptr: *anyopaque) void {
+        const self: *GlimmerEngine = @ptrCast(@alignCast(ptr));
+        self.deinit();
+    }
+
+    const pp_stage_vtable = pp_coord.StageHandle.VTable{
+        .runStep = ppStageRunStep,
+        .resetSlot = ppStageResetSlot,
+        .snapshotMetrics = ppStageSnapshotMetrics,
+        .modelInfo = ppStageModelInfo,
+        .deinit = ppStageDeinit,
+    };
+
+    pub fn asPpStage(self: *GlimmerEngine) pp_coord.StageHandle {
+        return .{ .ptr = self, .vtable = &pp_stage_vtable };
     }
 
     pub fn effectiveKvO1CacheSalt(

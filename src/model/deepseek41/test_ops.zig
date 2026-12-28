@@ -5938,7 +5938,7 @@ fn benchTrellisMxMetalGate3(
         if (k_mx_gemm128 != null) {
             try out.print(" | SUM_40L={d:.1}/{d:.1}ms\n", .{ pf_tot_ms * 40.0, pf128_tot_ms * 40.0 });
         } else {
-            try out.print(" | SUM_40L={d:.1}ms\n", .{ pf_tot_ms * 40.0 });
+            try out.print(" | SUM_40L={d:.1}ms\n", .{pf_tot_ms * 40.0});
         }
     }
     const k_woa_pf = device.getKernel(mxfp_mod, "hix2_mxfp8_wo_a_gemm") catch null;
@@ -11843,7 +11843,10 @@ pub fn runBenchDeepSeek41Kernels(
         var eng_m1_ms: f64 = 0.0;
         var eng_m6_ms: f64 = 0.0;
         var eng_m4k_ms: f64 = 0.0;
-        const dir_opt: ?st_dir_mod.SafetensorsDir = st_dir_mod.SafetensorsDir.open(allocator, "/Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.8-M5U-qad") catch null;
+        const dir_opt: ?st_dir_mod.SafetensorsDir = if (util.env.getSlice("HIX2_DSV41_PROFILE_DIR")) |p|
+            st_dir_mod.SafetensorsDir.open(allocator, p) catch null
+        else
+            null;
         if (dir_opt) |dir_val| {
             var dir = dir_val;
             defer dir.deinit();

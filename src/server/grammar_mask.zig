@@ -2312,6 +2312,114 @@ pub const BitmaskCache = struct {
 };
 
 // ---------------------------------------------------------------------------
+// Per-Request Decode Constraint Driver (Zero Overhead When Disabled)
+// ---------------------------------------------------------------------------
+pub const DecodeConstraint = struct {
+    allocator: std.mem.Allocator,
+    enabled: bool = false,
+    schema: ?*CompiledSchema = null,
+    matcher: JsonMatcher = undefined,
+    cache: ?BitmaskCache = null,
+    mask_buf: []u32 = &.{},
+    vocab_size: u32 = 0,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        kind: ConstraintKind,
+        schema_json: ?[]const u8,
+        vocab_size: u32,
+        cache_slots: usize,
+    ) !DecodeConstraint {
+        if (!shouldActivate(kind)) {
+            return .{ .allocator = allocator, .enabled = false };
+        }
+        if (vocab_size == 0 or vocab_size > MAX_SUPPORTED_VOCAB) return error.VocabTooLarge;
+
+        const schema_ptr = try allocator.create(CompiledSchema);
+        errdefer allocator.destroy(schema_ptr);
+        schema_ptr.* = switch (kind) {
+            .json_object => try CompiledSchema.compileAnyObject(allocator),
+            .json_schema => try CompiledSchema.compileFromJson(allocator, schema_json orelse return error.InvalidSchema),
+            .regex => return error.UnsupportedConstraintKind,
+            .none => unreachable,
+        };
+        errdefer schema_ptr.deinit(allocator);
+
+        var cache = try BitmaskCache.init(allocator, @max(@as(usize, 1), cache_slots), vocab_size);
+        errdefer cache.deinit(allocator);
+
+        const mask_buf = try allocator.alloc(u32, maskWords(vocab_size));
+        @memset(mask_buf, 0);
+
+        return .{
+            .allocator = allocator,
+            .enabled = true,
+            .schema = schema_ptr,
+            .matcher = JsonMatcher.init(schema_ptr),
+            .cache = cache,
+            .mask_buf = mask_buf,
+            .vocab_size = vocab_size,
+        };
+    }
+
+    pub fn deinit(self: *DecodeConstraint) void {
+        if (!self.enabled) return;
+        if (self.mask_buf.len > 0) self.allocator.free(self.mask_buf);
+        if (self.cache) |*c| c.deinit(self.allocator);
+        if (self.schema) |s| {
+            s.deinit(self.allocator);
+            self.allocator.destroy(s);
+        }
+        self.* = .{ .allocator = self.allocator, .enabled = false };
+    }
+
+    pub fn applyToLogitsF32(self: *DecodeConstraint, vocab: VocabTable, logits: []f32) !u32 {
+        if (!self.enabled) return @intCast(logits.len);
+        const res = try self.cache.?.lookupOrFill(&self.matcher, vocab, self.mask_buf);
+        try applyBitmaskF32(logits, self.mask_buf, self.vocab_size);
+        return res.allowed_count;
+    }
+
+    pub fn applyToLogitsF16(self: *DecodeConstraint, vocab: VocabTable, logits_bits: []u16) !u32 {
+        if (!self.enabled) return @intCast(logits_bits.len);
+        const res = try self.cache.?.lookupOrFill(&self.matcher, vocab, self.mask_buf);
+        try applyBitmaskF16(logits_bits, self.mask_buf, self.vocab_size);
+        return res.allowed_count;
+    }
+
+    /// Advances the grammar state with a sampled token. Returns `false` if the token
+    /// violates the constraint (or EOS was emitted before completion).
+    pub fn onTokenAccepted(self: *DecodeConstraint, vocab: VocabTable, tok_id: u32) bool {
+        if (!self.enabled) return true;
+        if (vocab.eos_token_id != null and tok_id == vocab.eos_token_id.?) {
+            return self.matcher.isComplete();
+        }
+        if (tok_id >= vocab.tokens.len) return false;
+        return self.matcher.advanceBytes(vocab.tokens[tok_id]);
+    }
+
+    pub fn pushCheckpoint(self: *DecodeConstraint) !void {
+        if (!self.enabled) return;
+        try self.matcher.pushCheckpoint();
+    }
+
+    pub fn rollbackCheckpoint(self: *DecodeConstraint) !void {
+        if (!self.enabled) return;
+        try self.matcher.rollbackCheckpoint();
+    }
+
+    pub fn commitCheckpoint(self: *DecodeConstraint) void {
+        if (!self.enabled) return;
+        self.matcher.commitCheckpoint();
+    }
+
+    pub fn isComplete(self: *const DecodeConstraint) bool {
+        if (!self.enabled) return true;
+        return self.matcher.isComplete();
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Host Unit Tests (leak-free std.testing.allocator + zero-alloc proof)
 // ---------------------------------------------------------------------------
 test "ABI sizes, buffer sizing, and native zero-env auto-activation" {
@@ -3017,4 +3125,47 @@ test "applyBitmaskBatchF32/F16 allow zero mask_stride_u32 broadcast" {
     try std.testing.expectEqual(F16_NEG_INF_BITS, logits_f16[1]);
     try std.testing.expectEqual(@as(u16, 0x4500), logits_f16[4]);
     try std.testing.expectEqual(F16_NEG_INF_BITS, logits_f16[7]);
+}
+
+test "DecodeConstraint masks F32/F16 logits, advances tokens, rolls back, and is a no-op when disabled" {
+    const allocator = std.testing.allocator;
+    const toks = [_][]const u8{ "{", "\"ok\"", ":", "true", "false", "}", "bad", "<eos>" };
+    const vocab = VocabTable{ .tokens = &toks, .vocab_size = toks.len, .eos_token_id = 7 };
+
+    // Disabled path is a strict zero-alloc no-op.
+    var off = try DecodeConstraint.init(allocator, .none, null, vocab.vocab_size, 0);
+    defer off.deinit();
+    var l_off = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    _ = try off.applyToLogitsF32(vocab, &l_off);
+    try std.testing.expectEqual(@as(f32, 7), l_off[6]);
+    try std.testing.expect(off.onTokenAccepted(vocab, 6));
+
+    // Enabled json_schema constraint enforces {"ok":true|false}<eos>.
+    const schema = "{\"type\":\"object\",\"required\":[\"ok\"],\"additionalProperties\":false,\"properties\":{\"ok\":{\"type\":\"boolean\"}}}";
+    var dc = try DecodeConstraint.init(allocator, .json_schema, schema, vocab.vocab_size, 8);
+    defer dc.deinit();
+
+    var logits = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    _ = try dc.applyToLogitsF32(vocab, &logits);
+    try std.testing.expectEqual(@as(f32, 1), logits[0]); // "{" allowed
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(logits[5]))); // "}" blocked
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(logits[6]))); // "bad" blocked
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(logits[7]))); // EOS blocked
+
+    // Step through valid JSON with a speculative rollback in the middle.
+    try std.testing.expect(dc.onTokenAccepted(vocab, 0)); // {
+    try std.testing.expect(dc.onTokenAccepted(vocab, 1)); // "ok"
+    try std.testing.expect(dc.onTokenAccepted(vocab, 2)); // :
+    try dc.pushCheckpoint();
+    try std.testing.expect(dc.onTokenAccepted(vocab, 4)); // false (speculative)
+    try dc.rollbackCheckpoint();
+    try std.testing.expect(dc.onTokenAccepted(vocab, 3)); // true
+    try std.testing.expect(dc.onTokenAccepted(vocab, 5)); // }
+    try std.testing.expect(dc.isComplete());
+
+    var logits_end = [_]u16{ 0x3C00, 0x3C01, 0x3C02, 0x3C03, 0x3C04, 0x3C05, 0x3C06, 0x3C07 };
+    _ = try dc.applyToLogitsF16(vocab, &logits_end);
+    try std.testing.expectEqual(@as(u16, 0x3C07), logits_end[7]); // EOS now allowed
+    try std.testing.expectEqual(F16_NEG_INF_BITS, logits_end[0]); // "{" blocked after complete
+    try std.testing.expect(dc.onTokenAccepted(vocab, 7));
 }

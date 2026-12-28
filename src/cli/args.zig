@@ -24,6 +24,8 @@ pub const Command = enum {
     bench,
     quality,
     @"init-config",
+    music,
+    video,
 };
 
 pub const DecodeQosMode = enum {
@@ -95,6 +97,28 @@ pub const CliConfig = struct {
     init_config_write: bool = false,
     init_config_force: bool = false,
 
+    // Media generation (music)
+    music_model_dir: ?[]const u8 = null,
+    music_prompt: ?[]const u8 = null,
+    music_out_path: ?[]const u8 = null,
+    music_duration_sec: f32 = 1.0,
+    music_steps_opt: ?u32 = null,
+    music_guidance_opt: ?f32 = null,
+    music_seed: u64 = 0,
+    music_scheduler: []const u8 = "euler",
+    music_format: []const u8 = "pcm16",
+
+    // Media generation (video)
+    video_model_dir: ?[]const u8 = null,
+    video_prompt: ?[]const u8 = null,
+    video_out_path: ?[]const u8 = null,
+    video_steps_opt: ?u32 = null,
+    video_guidance_opt: ?f32 = null,
+    video_seed: u64 = 0,
+    video_scheduler: []const u8 = "euler",
+    video_codec: []const u8 = "y4m",
+    video_encode_backend: []const u8 = "auto",
+
     // Serve & memory budget
     serve_host: []const u8 = "0.0.0.0",
     serve_port: u16 = 8000,
@@ -112,6 +136,7 @@ pub const CliConfig = struct {
     host_embed_opt: ?bool = null,
     spill_dir: ?[]const u8 = null,
     moe_ssd_cache: ?[]const u8 = null,
+    nvme_offload_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     suffix_spec_mode: spec.SuffixSpecMode = .off,
     mtp_steps: spec.MtpStepsMode = .auto,
@@ -356,10 +381,11 @@ fn isKnownOption(s: []const u8) bool {
         "--port",              "--served-model-name",         "--max-seq-len",
         "--max-active-seqs",   "--kv-cache",                  "--moe-act",
         "--kv-resident",       "--kv-host-tokens",            "--kv-o1",
-        "--kv-o1-budget",      "--gpu-memory-utilization",
-        "--ram-budget-mb",     "--moe-offload-pct",           "--spill-dir",
-        "--moe-ssd-cache",     "--speculator",                "--spec-suffix",
-        "--mtp-steps",         "--no-vision",                 "--lm-head-i8",                "--spotlight",
+        "--kv-o1-budget",      "--gpu-memory-utilization",    "--ram-budget-mb",
+        "--moe-offload-pct",   "--spill-dir",                 "--moe-ssd-cache",
+        "--nvme-offload",      "--speculator",                "--spec-suffix",
+        "--mtp-steps",         "--no-vision",                 "--lm-head-i8",
+        "--spotlight",
         "--spotlight-head",    "--allow-no-engram",           "--mtp-model",
         "--dflash2-model",     "--solospec-adapter",          "--solospec-lossy-topk",
         "--solospec-litetree", "--solospec-block",            "--prune-safetensors",
@@ -372,9 +398,12 @@ fn isKnownOption(s: []const u8) bool {
         "--activation",        "--gate-tier",                 "--bootstrap",
         "--min-tokens",        "--steer-file",                "--steer-alpha",
         "--steer-layers",      "--steer-allow-hook-mismatch", "--host-embed",
-        "--host-embed",        "--no-host-embed",             "--moe-topk",
-        "--moe-token-alpha",   "--moe-adaptive-skip",         "--url",
-        "--spotlight-url",     "--write",                     "--force",
+        "--no-host-embed",     "--moe-topk",                  "--moe-token-alpha",
+        "--moe-adaptive-skip", "--url",                       "--spotlight-url",
+        "--write",             "--force",                     "--prompt",
+        "--duration",          "--steps",                     "--guidance",
+        "--seed",              "--scheduler",                 "--format",
+        "--codec",             "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -446,17 +475,17 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
 
 fn isTestSuiteName(s: []const u8) bool {
     const suites = [_][]const u8{
-        "smoke",             "layer0",      "decode",               "contract",
-        "prefill",           "concurrency", "spec",                 "vision",
-        "loader",            "hf",          "server",               "graphs",
-        "p2p",               "tp",          "ebpf",                 "vpage",
-        "kv-offload",        "moe-offload", "hi2v5",                "hi2-v7",
-        "deepseek-mxfp",     "iq4",         "fitq",                 "fitq2",
-        "real-inkling2",
-        "real-qwen4",        "qwen4",       "qwen4-e2e",            "qwen4-vision",
-        "qwen4-megakernel",  "qwen4-tp",    "lfm3",                 "mistral5",
-        "mistral5-vision",   "glimmer",     "lean-attn",            "vektor1",
-        "deepseek-mxfp-moe", "deepseek41",  "deepseek41-trellismx", "deepseek-engram-mtp",
+        "smoke",               "layer0",            "decode",     "contract",
+        "prefill",             "concurrency",       "spec",       "vision",
+        "loader",              "hf",                "server",     "graphs",
+        "p2p",                 "tp",                "ebpf",       "vpage",
+        "kv-offload",          "moe-offload",       "hi2v5",      "hi2-v7",
+        "deepseek-mxfp",       "iq4",               "fitq",       "fitq2",
+        "real-inkling2",       "real-qwen4",        "qwen4",      "qwen4-e2e",
+        "qwen4-vision",        "qwen4-megakernel",  "qwen4-tp",   "lfm3",
+        "mistral5",            "mistral5-vision",   "glimmer",    "lean-attn",
+        "vektor1",             "deepseek-mxfp-moe", "deepseek41", "deepseek41-trellismx",
+        "deepseek-engram-mtp",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;
@@ -593,6 +622,8 @@ fn parseCommandToken(s: []const u8) ?Command {
     if (std.mem.eql(u8, s, "bench")) return .bench;
     if (std.mem.eql(u8, s, "quality")) return .quality;
     if (std.mem.eql(u8, s, "init-config")) return .@"init-config";
+    if (std.mem.eql(u8, s, "music")) return .music;
+    if (std.mem.eql(u8, s, "video")) return .video;
     return null;
 }
 
@@ -771,10 +802,12 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.spill_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--moe-ssd-cache")) {
         c.moe_ssd_cache = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--nvme-offload")) {
+        c.nvme_offload_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--speculator")) {
         const sm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.speculator_mode = spec.parseSpeculatorMode(sm_s) catch {
-            try out.print("Error: unknown --speculator '{s}' (expected auto, mtp, dflash2, dspark, solospec, or none)\n", .{sm_s});
+            try out.print("Error: unknown --speculator '{s}' (expected auto, mtp, dflash2, dspark, solospec, dspine, dspine2, or none)\n", .{sm_s});
             return error.InvalidArgs;
         };
     } else if (std.mem.eql(u8, sp.flag, "--spec-suffix")) {
@@ -1129,6 +1162,137 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                     return error.InvalidArgs;
                 }
             },
+            .music => {
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--model")) {
+                    c.music_model_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--prompt")) {
+                    c.music_prompt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--out")) {
+                    c.music_out_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--duration")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const d = std.fmt.parseFloat(f32, raw) catch {
+                        try out.print("Error: invalid --duration value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                    if (!std.math.isFinite(d) or !(d > 0.0)) {
+                        try out.print("Error: --duration must be finite and > 0\n", .{});
+                        return error.InvalidArgs;
+                    }
+                    c.music_duration_sec = d;
+                } else if (std.mem.eql(u8, sp.flag, "--steps")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const s = std.fmt.parseInt(u32, raw, 10) catch {
+                        try out.print("Error: invalid --steps value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                    if (s == 0) return error.InvalidArgs;
+                    c.music_steps_opt = s;
+                } else if (std.mem.eql(u8, sp.flag, "--guidance")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const g = std.fmt.parseFloat(f32, raw) catch {
+                        try out.print("Error: invalid --guidance value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                    if (!std.math.isFinite(g) or g < 0.0) return error.InvalidArgs;
+                    c.music_guidance_opt = g;
+                } else if (std.mem.eql(u8, sp.flag, "--seed")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    c.music_seed = std.fmt.parseInt(u64, raw, 10) catch {
+                        try out.print("Error: invalid --seed value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                } else if (std.mem.eql(u8, sp.flag, "--scheduler")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    if (!std.ascii.eqlIgnoreCase(raw, "euler") and !std.ascii.eqlIgnoreCase(raw, "heun")) {
+                        try out.print("Error: --scheduler must be euler or heun (got '{s}')\n", .{raw});
+                        return error.InvalidArgs;
+                    }
+                    c.music_scheduler = raw;
+                } else if (std.mem.eql(u8, sp.flag, "--format")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    if (!std.ascii.eqlIgnoreCase(raw, "pcm16") and !std.ascii.eqlIgnoreCase(raw, "f32")) {
+                        try out.print("Error: --format must be pcm16 or f32 (got '{s}')\n", .{raw});
+                        return error.InvalidArgs;
+                    }
+                    c.music_format = raw;
+                } else if (std.mem.startsWith(u8, arg, "-")) {
+                    try out.print("Unknown music option: {s} (use hix2 music --help)\n", .{arg});
+                    return error.InvalidArgs;
+                } else {
+                    try out.print("Unexpected music argument: {s}\n", .{arg});
+                    return error.InvalidArgs;
+                }
+            },
+            .video => {
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--model")) {
+                    c.video_model_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--prompt")) {
+                    c.video_prompt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--out")) {
+                    c.video_out_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--steps")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const s = std.fmt.parseInt(u32, raw, 10) catch {
+                        try out.print("Error: invalid --steps value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                    if (s == 0) return error.InvalidArgs;
+                    c.video_steps_opt = s;
+                } else if (std.mem.eql(u8, sp.flag, "--guidance")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const g = std.fmt.parseFloat(f32, raw) catch {
+                        try out.print("Error: invalid --guidance value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                    if (!std.math.isFinite(g) or g < 0.0) return error.InvalidArgs;
+                    c.video_guidance_opt = g;
+                } else if (std.mem.eql(u8, sp.flag, "--seed")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    c.video_seed = std.fmt.parseInt(u64, raw, 10) catch {
+                        try out.print("Error: invalid --seed value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                } else if (std.mem.eql(u8, sp.flag, "--scheduler")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    if (!std.ascii.eqlIgnoreCase(raw, "euler") and !std.ascii.eqlIgnoreCase(raw, "heun")) {
+                        try out.print("Error: --scheduler must be euler or heun (got '{s}')\n", .{raw});
+                        return error.InvalidArgs;
+                    }
+                    c.video_scheduler = raw;
+                } else if (std.mem.eql(u8, sp.flag, "--codec")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const ok = std.ascii.eqlIgnoreCase(raw, "y4m") or
+                        std.ascii.eqlIgnoreCase(raw, "h264") or
+                        std.ascii.eqlIgnoreCase(raw, "hevc") or
+                        std.ascii.eqlIgnoreCase(raw, "av1") or
+                        std.ascii.eqlIgnoreCase(raw, "prores");
+                    if (!ok) {
+                        try out.print("Error: --codec must be y4m|h264|hevc|av1|prores (got '{s}')\n", .{raw});
+                        return error.InvalidArgs;
+                    }
+                    c.video_codec = raw;
+                } else if (std.mem.eql(u8, sp.flag, "--encode-backend")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const ok = std.ascii.eqlIgnoreCase(raw, "auto") or
+                        std.ascii.eqlIgnoreCase(raw, "vcn_enc") or
+                        std.ascii.eqlIgnoreCase(raw, "videotoolbox") or
+                        std.ascii.eqlIgnoreCase(raw, "builtin_y4m_wav");
+                    if (!ok) {
+                        try out.print("Error: --encode-backend must be auto|vcn_enc|videotoolbox|builtin_y4m_wav (got '{s}')\n", .{raw});
+                        return error.InvalidArgs;
+                    }
+                    c.video_encode_backend = raw;
+                } else if (std.mem.startsWith(u8, arg, "-")) {
+                    try out.print("Unknown video option: {s} (use hix2 video --help)\n", .{arg});
+                    return error.InvalidArgs;
+                } else {
+                    try out.print("Unexpected video argument: {s}\n", .{arg});
+                    return error.InvalidArgs;
+                }
+            },
         }
     }
 
@@ -1147,6 +1311,34 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 .write = c.init_config_write,
                 .force = c.init_config_force,
             }, out);
+        },
+        .music => {
+            if (c.music_model_dir == null or c.music_model_dir.?.len == 0) {
+                try out.print("Error: 'hix2 music' requires --model <model-dir> (use hix2 music --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.music_prompt == null or std.mem.trim(u8, c.music_prompt.?, " \t\r\n").len == 0) {
+                try out.print("Error: 'hix2 music' requires --prompt <text> (use hix2 music --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.music_out_path == null or c.music_out_path.?.len == 0) {
+                try out.print("Error: 'hix2 music' requires --out <output.wav> (use hix2 music --help)\n", .{});
+                return error.InvalidArgs;
+            }
+        },
+        .video => {
+            if (c.video_model_dir == null or c.video_model_dir.?.len == 0) {
+                try out.print("Error: 'hix2 video' requires --model <model-dir> (use hix2 video --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.video_prompt == null or std.mem.trim(u8, c.video_prompt.?, " \t\r\n").len == 0) {
+                try out.print("Error: 'hix2 video' requires --prompt <text> (use hix2 video --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.video_out_path == null or c.video_out_path.?.len == 0) {
+                try out.print("Error: 'hix2 video' requires --out <output.y4m> (use hix2 video --help)\n", .{});
+                return error.InvalidArgs;
+            }
         },
         .pack => {
             if (c.pack_model_dir == null) {
@@ -1255,12 +1447,13 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --kv-o1-budget <tokens>           Tier-0 exact VRAM KV token budget per seq when --kv-o1 != off (min: 256, default: 4096)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --moe-ssd-cache <dir>             NVMe/SSD cold MoE expert cache dir (auto-enables 4KiB O_DIRECT + io_uring + P2PDMA probe; default: off)
+            \\  --nvme-offload <dir>              Enable 3-tier VRAM -> RAM -> NVMe cold-expert pager backed by <dir> (default: off)
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
             \\  --spec-suffix <auto|on|off>       Zero-VRAM suffix automaton + token recycling cascade (default: off; serve wiring pending)
-            \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
+            \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 / deepseek41 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
             \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
-            \\  --lm-head-i8                      Use load-time per-row symmetric INT8 lm_head shadow copy in LFM3 HI4 v2 decode megakernel
+            \\  --lm-head-i8                      Use load-time per-row symmetric INT8 lm_head shadow copy in LFM3 HI4 decode megakernel
             \\  --spotlight                       Spotlight-only mode on LFM3-Omni (skips vision/audio/speech towers for minimal VRAM)
             \\  --spotlight-head <path|dir>       Load trained Spotlight sidecar head (file or adapter dir with spotlight_head.safetensors) for LFM3/Qwen4 POST /v1/spotlight (auto-detected if sibling)
             \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
@@ -1275,8 +1468,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
         ++ "\n" ++ AUTOTUNE_HELP_LINES ++
             \\
             \\Activation Steering (GLP spec_version = 3 by Matt Suiche @msuiche — github.com/msuiche/weightless / weightle.ss):
-            \\  --steer-file <path.gguf>          Load GLP v1-v3 GGUF steering directions (auto-disables megakernel)
-            \\  --steer-alpha <f32>               Override GLP alpha_default (0.0 = no-op; default: file metadata or 1.0)
+            \\  --steer-file <path.gguf>          Load GLP v1-v5 GGUF steering directions (auto-disables megakernel)
+            \\  --steer-alpha <f32>               Override GLP alpha_default (0.0 = no-op for proj/add, midpoint for set/basis; default: file metadata or 1.0)
             \\  --steer-layers <spec>             Filter active layers (e.g. 12-24 or 10,12,14)
             \\  --steer-allow-hook-mismatch       Opt-in to override glp.hook_point / direction.0 checks
             \\
@@ -1305,8 +1498,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Suites (pass one or more):
             \\  smoke | layer0 | decode | contract | prefill | concurrency | spec | vision
             \\  loader | hf [<org/repo>] | server | graphs | p2p | tp | ebpf | vpage
-            \\  kv-offload | moe-offload | hi2v5 | hi2-v7 | deepseek-mxfp | deepseek-mxfp-moe | deepseek41 | deepseek41-trellismx | iq4 | fitq | fitq2 | real-inkling2 | real-qwen4
-            \\  qwen4 | qwen4-e2e | qwen4-vision | qwen4-megakernel | qwen4-tp | lfm3 | lean-attn | vektor1
+            \\  kv-offload | moe-offload | hi2v5 | hi2-v7 | deepseek-mxfp | deepseek-mxfp-moe | deepseek41 | deepseek41-trellismx | deepseek-engram-mtp | iq4 | fitq | fitq2 | real-inkling2 | real-qwen4
+            \\  qwen4 | qwen4-e2e | qwen4-vision | qwen4-megakernel | qwen4-tp | lfm3 | mistral5 | mistral5-vision | glimmer | lean-attn | vektor1
             \\
             \\Test Options (plus hardware/model flags from 'serve'):
             \\  --iters <n>                       Iterations for microbenchmarks (default: 200)
@@ -1325,7 +1518,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Usage: hix2 bench <suite...> [options]
             \\
             \\Suites (pass one or more; microbenchmarks are non-qualification, see BENCHMARKING.md):
-            \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels | mistral5-kernels | glimmer-kernels | deepseek41 | deepseek41-kernels | deepseek41-mega
+            \\  attn | decode-l3 | sched | 16k1k | lfm3 | hi4 | hi4-v2 | qwen4-kernels | mistral5-kernels | glimmer-kernels | deepseek41 | deepseek41-kernels | deepseek41-mega | metal-media
             \\
             \\Bench Options (plus hardware/model flags from 'serve'):
             \\  --iters <n>                       Timed iterations (default: 200)
@@ -1380,6 +1573,43 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --spotlight-url <url>             Optional Spotlight server URL (omp only; writes spotlight.url + spotlight.model)
             \\  --write                           Atomically write config file(s) under $HOME (refuses to overwrite without --force)
             \\  --force                           Overwrite existing config file(s) when used with --write
+            \\  -h, --help                        Show this help message
+            \\
+        , .{}),
+        .music => try out.print(
+            \\Usage: hix2 music --model <dir> --prompt <text> --out <output.wav> [options]
+            \\
+            \\Required:
+            \\  --model <dir>                     Directory containing config.json + model.safetensors
+            \\  --prompt <text>                   Text prompt for music generation
+            \\  --out <output.wav>                Output WAV file path
+            \\
+            \\Options:
+            \\  --duration <sec>                  Duration in seconds (default: 1.0)
+            \\  --steps <n>                       Denoising steps override
+            \\  --guidance <f>                    Classifier-free guidance scale override
+            \\  --seed <u64>                      RNG seed (default: 0)
+            \\  --scheduler <euler|heun>          ODE scheduler (default: euler)
+            \\  --format <pcm16|f32>              WAV sample format (default: pcm16)
+            \\  -h, --help                        Show this help message
+            \\
+        , .{}),
+        .video => try out.print(
+            \\Usage: hix2 video --model <dir> --prompt <text> --out <output.y4m> [options]
+            \\
+            \\Required:
+            \\  --model <dir>                     Directory containing config.json + model.safetensors
+            \\  --prompt <text>                   Text prompt for video generation
+            \\  --out <output.y4m>                Output video file path
+            \\
+            \\Options:
+            \\  --steps <n>                       Denoising steps override
+            \\  --guidance <f>                    Classifier-free guidance scale override
+            \\  --seed <u64>                      RNG seed (default: 0)
+            \\  --scheduler <euler|heun>          ODE scheduler (default: euler)
+            \\  --codec <y4m|h264|hevc|av1|prores> Output codec (default: y4m)
+            \\  --encode-backend <auto|vcn_enc|videotoolbox|builtin_y4m_wav>
+            \\                                    Encode backend (default: auto; fails closed if unavailable)
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -1474,6 +1704,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
             "--kv-host-tokens",  "1048576",
             "--spill-dir",       "/tmp/hix2-spill",
             "--moe-ssd-cache",   "/tmp/hix2-ssd",
+            "--nvme-offload",    "/tmp/hix2-nvme",
             "--max-active-seqs", "16",
         };
         var it = SliceArgIter{ .items = &argv };
@@ -1490,6 +1721,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expectEqual(@as(usize, 1048576), c.kv_host_tokens);
         try std.testing.expectEqualStrings("/tmp/hix2-spill", c.spill_dir.?);
         try std.testing.expectEqualStrings("/tmp/hix2-ssd", c.moe_ssd_cache.?);
+        try std.testing.expectEqualStrings("/tmp/hix2-nvme", c.nvme_offload_dir.?);
         try std.testing.expectEqual(@as(usize, 16), c.max_active_seqs);
         try std.testing.expect(c.shouldResolveModel());
     }
@@ -2135,6 +2367,13 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
     }
     {
         var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator=dspine2" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(spec.SpeculatorMode.dspine2, c.speculator_mode);
+    }
+    {
+        var c = CliConfig{};
         const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator", "bogus" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
@@ -2727,4 +2966,75 @@ test "prefill chunk serving rejects architectures without an override" {
     cli.command = .@"test";
     cli.prefill_chunk_opt = 32;
     try cli.validateServePrefillChunk(.inkling2_loop, &out);
+}
+
+test "hix2 music CLI parsing and validation" {
+    var discard_buf: [1024]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "music", "--model", "/tmp/ace", "--prompt", "lo-fi synth", "--out", "/tmp/out.wav",
+            "--duration", "0.5", "--steps", "4", "--guidance", "2.5", "--seed", "123",
+            "--scheduler", "heun", "--format", "f32",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.music, c.command);
+        try std.testing.expectEqualStrings("/tmp/ace", c.music_model_dir.?);
+        try std.testing.expectEqualStrings("lo-fi synth", c.music_prompt.?);
+        try std.testing.expectEqualStrings("/tmp/out.wav", c.music_out_path.?);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), c.music_duration_sec, 1e-6);
+        try std.testing.expectEqual(@as(?u32, 4), c.music_steps_opt);
+        try std.testing.expectEqual(@as(u64, 123), c.music_seed);
+        try std.testing.expectEqualStrings("heun", c.music_scheduler);
+        try std.testing.expectEqualStrings("f32", c.music_format);
+    }
+    const bad = [_][]const []const u8{
+        &.{ "music", "--prompt", "x", "--out", "o.wav" },
+        &.{ "music", "--model", "m", "--out", "o.wav" },
+        &.{ "music", "--model", "m", "--prompt", "x" },
+        &.{ "music", "--model", "m", "--prompt", "x", "--out", "o.wav", "--scheduler", "ddim" },
+        &.{ "music", "--model", "m", "--prompt", "x", "--out", "o.wav", "--duration", "-1" },
+    };
+    for (bad) |argv| {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = argv };
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+}
+
+test "hix2 video CLI parsing and validation" {
+    var discard_buf: [1024]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "video", "--model", "/tmp/h3", "--prompt", "drone over fjord", "--out", "/tmp/out.y4m",
+            "--steps", "4", "--guidance", "3.0", "--seed", "77",
+            "--scheduler", "heun", "--codec", "hevc", "--encode-backend", "vcn_enc",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.video, c.command);
+        try std.testing.expectEqualStrings("/tmp/h3", c.video_model_dir.?);
+        try std.testing.expectEqualStrings("drone over fjord", c.video_prompt.?);
+        try std.testing.expectEqualStrings("/tmp/out.y4m", c.video_out_path.?);
+        try std.testing.expectEqualStrings("hevc", c.video_codec);
+        try std.testing.expectEqualStrings("vcn_enc", c.video_encode_backend);
+    }
+    const bad = [_][]const []const u8{
+        &.{ "video", "--prompt", "x", "--out", "o.y4m" },
+        &.{ "video", "--model", "m", "--out", "o.y4m" },
+        &.{ "video", "--model", "m", "--prompt", "x" },
+        &.{ "video", "--model", "m", "--prompt", "x", "--out", "o.y4m", "--codec", "vp9" },
+        &.{ "video", "--model", "m", "--prompt", "x", "--out", "o.y4m", "--encode-backend", "nvenc" },
+    };
+    for (bad) |argv| {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = argv };
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
 }

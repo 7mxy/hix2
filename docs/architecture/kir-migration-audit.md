@@ -7,6 +7,14 @@
 
 > **Opportunistic Dedup Rule:** Before adding or editing any kernel, `#ifdef`, or model dispatch site listed in Categories B or C below, consult this audit and migrate the touched op/helper onto `hix2-kir` (`kTargetArch`, `hix2_kir_*.h`, `hix2_metal_*.h`) whenever it can be done cleanly without regressing Stage A Gate 0 (VGPR/SGPR/spill/reloc) or occupancy.
 
+> **Resolved on `origin/main` since the 2026-12-26 snapshot (historical table counts below are preserved as measured):**
+> - **Wave 0:** `kernels/ir/test_hi4_golden.hip` deleted (`#358`); `kernels/metal/hi2_v7.metal` moved to `kernels/metal/quant/hi2_v7.metal`.
+> - **`FITQ` unification (`#440`):** `kernels/hip/quant/hix2_kir_fitq.h` and `fitq_quant_emit.hip` folded into unified `hix2_kir_fitq2.h` / `fitq2_quant_emit.hip` (keeping `FITQ 1.x` compatibility).
+> - **`raw_ds_swizzle` zeroed + Wave 2 pilot (`#445`):** Last 2 `raw_ds_swizzle` hits (`hix2_common.h:80`, `hix2_quant_compute.h:113`) extracted into `kernels/hip/common/hix2_kir_swz.h` (**0 `raw_ds_swizzle` repo-wide**); `src/model/mistral5/types.zig` and `src/model/glimmer/types.zig` migrated onto `src/hal/kernel_bundle.zig`.
+> - **Dead `HI2 v4` CPU helpers removed (`#429`)** and **HI4 fused into single canonical format (`#428`)**.
+> - **Collision fences resolved:** `#349`, `#353`, and `#355` have landed on `origin/main`.
+> - **Note on `tools/quantizer/`:** The standalone quantizer lives in `BlivionIaG/hi2`, not in `hix2`.
+
 ---
 
 ## 1. Total LOC Breakdown (`hix2` `origin/main:kernels/`)
@@ -175,11 +183,10 @@ Do **not** abstract persistent loop or barrier state machines; allow only surgic
 
 ---
 
-## 5. Collision Fences for In-Flight PRs
+## 5. Collision Fences (Historical — 2026-12-26 Snapshot)
 
-- **`hix2#349` (`fitq2` Wave 2) & `hix2#355` (`LFM3 FITQ 2.0`):** Hold off on refactoring `kernels/hip/quant/hix2_kir_fitq2.h`, `kernels/metal/quant/fitq2_metal.metal`, and `lfm3_block.{hip,metal}` until both land.
-- **`hix2#353` (`KirKvO1` full runtime):** Hold off on `hix2_kir_kv_o1.h`, `kv_o1_emit.hip`, `kv_o1_metal.metal`, and `hix2_qsa_kvstream.h` until `#353` lands.
-- **Qwen4 `HI2 v7` + Metal 4 (in flight):** Coordinate before moving `kernels/metal/hi2_v7.metal` or migrating `hi2_v7.hip`, `qwen4/types.zig`, or `qwen4_megakernel.hip`.
+- **`hix2#349` (`fitq2` Wave 2), `hix2#355` (`LFM3 FITQ 2.0`), and `hix2#353` (`KirKvO1` full runtime):** Resolved on `origin/main`.
+- **Qwen4 `HI2 v7` + Metal 4:** `kernels/metal/hi2_v7.metal` has moved to `kernels/metal/quant/hi2_v7.metal`.
 - **`hi2#167` / `hi2#169`:** **Do NOT remove `hi2/zig/kernels/` wholesale.** Reconcile/upstream `hi2`'s 17 quantizer-owned files (8,132 LOC — especially `viterbi_u24_{generic,k2p5,f1_k2p75}.metal` where `hi2` is ahead by +3,228 LOC, plus `hi4_calib_accel.{hip,metal}` 1,375 LOC) before dropping the 71 vendored `hix2` mirrors.
 
 ---

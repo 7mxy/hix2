@@ -8,7 +8,7 @@ We adopt a three-tier cascade (**Option A -> Option B -> Option C**), with **`Qw
 
 | Tier | Architecture | Training Required | Context Window | Role |
 |---|---|---|---|---|
-| **Option A** *(implemented here)* | Training-free Retrieval-Head Attention Extraction (`LFM3`, `Qwen4`) | None (`0` weights added; optional offline head calibration) | Native `262K+` | Immediate zero-decode Spotlight natively in `hix2` over already-loaded models |
+| **Option A** *(implemented)* | Training-free Retrieval-Head Attention Extraction (`DeepSeek-V4.1`, `Mistral-5`, `Muse-Glimmer-1.5`, `Qwen4`, `Inkling-2`, `LFM3`) | None (`0` weights added; optional offline head calibration) | Native `262K+` | Immediate zero-decode Spotlight natively in `hix2` over already-loaded models |
 | **Option B** *(implemented)* | Native `ctxprune-small` (`ModernBertForTokenClassification`) bidirectional encoder | Uses open `ctxprune-small` weights (`darioooooo0o/ctxprune-small`) | Sliding `8,192`-tok windows (`1,024` overlap) | CPU SIMD (`macOS` & `Linux`, zero GPU) low-cost scorer on `/v1/spotlight` |
 | **Option C** *(implemented)* | `LFM3-Omni-2B` Spotlight Head & SWE Distillation Sidecar (`--spotlight-head`) | `97.9 KiB` (`[6, 16]` weights/temps + 2-layer MLP) | Native long context (`128K–262K+`) | Calibrated `[0.0, 1.0]` contextual scorer running natively in `hix2` |
 
@@ -29,13 +29,16 @@ We adopt a three-tier cascade (**Option A -> Option B -> Option C**), with **`Qw
    - Normal `/v1/chat/completions`, `/v1/completions`, and `/v1/messages` leave `runner.spotlight == null`.
    - Production attention kernels (`hix2_lfm3_attn_tiled_f16`, `hix2_qwen4_qsa_attn_prefill_*`) are **completely untouched** (preserving exact VGPR budgets, `0v/0s` spills, and AQL graph capture).
 2. **Dedicated Wave32 Spotlight Kernels (`0v/0s` spills)**:
+   - **DeepSeek-V4.1** (`kernels/hip/deepseek41/dsv41_spotlight_mla.hip`, `abi/deepseek41/hix2_dsv41_spotlight_mla_abi.h`, `#406`): `hix2_ds41_spotlight_mla_lse_f16` and `hix2_ds41_spotlight_mla_accum_f16` compute exact zero-LDS, zero-atomic Wave32 Sparse MLA attention mass scoring over `(q_nope · c_kv + q_pe · k_pe)` with SWA window + DSA sparse selected compressed KV (`FP16`, `INT8 g32`, optional VRAM CLOCK ring), wired via `DeepSeek41Engine.spotlightScore`.
+   - **Muse-Glimmer-1.5 & Mistral-5** (`#385`): Wired onto shared GQA KIR Spotlight kernels using split-KV planar-sym (`HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PLANAR_SYM`, `HIX2_SPOTLIGHT_GQA_KV_PLANAR_SPLIT`) with Mistral-5 DSA top-k masking applied inside the kernel.
+   - **Inkling-2-Mini** (`src/model/inkling2/engine.zig::spotlightScore`): Uses shared GQA KIR token-major KV Spotlight (`FP16` and `INT8_PER32`).
    - **LFM3** (`kernels/hip/lfm3/lfm3_block.hip`): `hix2_lfm3_spotlight_lse_f16` computes causal LSE over `[0 .. q_pos]` (keeping BOS/sink tokens in the softmax denominator); `hix2_lfm3_spotlight_accum_f16` computes normalized query→context attention mass in Wave32 without atomics (`G_PTR`/`G_CPTR`, `v_dot2_f32_f16`). Hooked only on `.full_attn` layers (`2, 6, 10, 14, 18, 22`).
    - **Qwen4** (`kernels/hip/qwen4/qwen4_qsa.hip`): `hix2_qwen4_spotlight_lse_f16` and `hix2_qwen4_spotlight_accum_f16` run on QSA layers across all 3 KV storage paths (`kv_pager` VRAM blocks, `qsa_kvstream` hybrid host/VRAM residency ring, and `qsa_ws` RAM working set) in both `FP16` (512 B/rec) and `INT8_PER32` (288 B/rec) formats, with TP-sharded `.host_pinned` accumulation buffers (zero VRAM footprint).
 3. **Shared `(state + source + items)` Prefill Across `1..32` Questions**:
    - `buildSpotlightPrompt` tokenizes `(state + source + items)` **once** with byte-exact token spans (`BpeTokenizer.encodeWithSpans`), building a `LineSpanMap` that distributes cross-line token spans proportionally across item byte ranges.
-   - `Lfm3Engine.spotlightScore` and `Qwen4Engine.spotlightScore` prefill the shared prefix **once**, snapshot recurrent/conv/KV state at `prefix_len`, and evaluate each question `q_0 .. q_{N-1}` against that single warm prefix (`0` decode tokens).
-4. **Offline Head Calibration (`BlivionIaG/hi2/tools/spotlight/calibrate_heads.py`)**:
-   - Sends multi-depth needle probes with `per_head: true`, ranks `(layer, head)` retrieval accuracy via `MRR * log1p(contrast)`, and exports a weighted `heads` profile for any model family without training.
+   - Each supported engine's `spotlightScore` prefills the shared prefix **once**, snapshots recurrent/conv/KV state at `prefix_len`, and evaluates each question `q_0 .. q_{N-1}` against that single warm prefix (`0` decode tokens).
+4. **Offline Head Calibration (`BlivionIaG/hi2`, `tools/spotlight/calibrate_heads.py`)**:
+   - Sends multi-depth needle probes with `per_head: true`, ranks `(layer, head)` retrieval accuracy via `MRR * log1p(contrast)`, and exports a weighted `heads` profile for any model family without training. (Superseded in-tree training scripts were removed in `#427`.)
 
 ### 3. Native Apple Silicon (`hix2-kir-metal`) Support
 

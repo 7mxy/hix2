@@ -7,6 +7,7 @@ const std = @import("std");
 const util = @import("util");
 const spec = @import("spec.zig");
 const litetree = @import("litetree.zig");
+const driver = @import("driver.zig");
 
 pub const MAX_SOLOSPEC_BLOCK: usize = 32;
 pub const MAX_ONEPASS_BATCH: usize = 32;
@@ -45,6 +46,25 @@ pub const SoloSpecSlotState = struct {
             self.prng_inited = true;
         }
         return &self.prng_state;
+    }
+
+    /// Shifts unverified rows `[commit_n .. row_count - 2]` into prediction carry for the next block.
+    pub fn shiftCarryFromVerify(
+        self: *SoloSpecSlotState,
+        ver_carry_ids: *const [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32,
+        ver_carry_wts: *const [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32,
+        row_count: usize,
+        commit_n: usize,
+    ) void {
+        const next_carry_len = if (row_count > commit_n + 1) (row_count - commit_n - 1) else 0;
+        self.has_carry = (next_carry_len > 0);
+        self.carry_len = next_carry_len;
+        if (next_carry_len > 0) {
+            const src_row_start = commit_n * CARRY_TOPK;
+            const elem_cnt = next_carry_len * CARRY_TOPK;
+            @memcpy(self.carry_ids[0..elem_cnt], ver_carry_ids[src_row_start .. src_row_start + elem_cnt]);
+            @memcpy(self.carry_wts[0..elem_cnt], ver_carry_wts[src_row_start .. src_row_start + elem_cnt]);
+        }
     }
 };
 
@@ -252,16 +272,11 @@ pub const GreedyVerifyOutcome = struct {
 };
 
 pub fn verifyGreedyDrafts(draft_tokens: []const u32, ver_preds: []const u32) GreedyVerifyOutcome {
-    const k_draft = draft_tokens.len;
-    std.debug.assert(ver_preds.len > k_draft);
-    var acc: usize = 0;
-    while (acc < k_draft) : (acc += 1) {
-        if (ver_preds[acc] != draft_tokens[acc]) break;
-    }
+    const vr = driver.verifyGreedyPreds(draft_tokens, ver_preds);
     return .{
-        .n_accepted = acc,
-        .bonus_or_fix_tok = ver_preds[acc],
-        .full_accept = (acc == k_draft),
+        .n_accepted = vr.n_accepted,
+        .bonus_or_fix_tok = vr.bonus_or_fix_tok,
+        .full_accept = (vr.n_accepted == draft_tokens.len),
     };
 }
 
@@ -330,14 +345,42 @@ pub fn verifyStochasticRows(
     );
 }
 
+inline fn applySoftcap(raw_v: f32, softcap: f32) f32 {
+    return if (softcap > 0.0)
+        @floatCast(std.math.tanh(@as(f64, raw_v) / @as(f64, softcap)) * @as(f64, softcap))
+    else
+        raw_v;
+}
+
+/// Greedy argmax over a row with optional softcap (matching GPU lowest-ID tie break).
+fn argmaxSoftcap(logits: []const f32, softcap: f32) u32 {
+    if (softcap <= 0.0) return spec.argmaxF32(logits);
+    var best_v: f32 = -std.math.inf(f32);
+    var best_i: u32 = 0;
+    for (logits, 0..) |raw_v, idx| {
+        const v = applySoftcap(raw_v, softcap);
+        if (idx == 0 or v > best_v) {
+            best_v = v;
+            best_i = @intCast(idx);
+        }
+    }
+    return best_i;
+}
+
 /// Greedy argmax over a row excluding `mask_token_id`.
 pub fn argmaxExcludingMask(logits: []const f32, mask_token_id: u32) u32 {
+    return argmaxSoftcapExcludingMask(logits, 0.0, mask_token_id);
+}
+
+/// Greedy argmax over a row with optional softcap, excluding `mask_token_id`.
+fn argmaxSoftcapExcludingMask(logits: []const f32, softcap: f32, mask_token_id: u32) u32 {
     var best_v: f32 = -std.math.inf(f32);
     var best_i: u32 = 0;
     var found = false;
-    for (logits, 0..) |v, idx| {
+    for (logits, 0..) |raw_v, idx| {
         const id: u32 = @intCast(idx);
         if (id == mask_token_id) continue;
+        const v = applySoftcap(raw_v, softcap);
         if (!found or v > best_v) {
             best_v = v;
             best_i = id;
@@ -345,6 +388,356 @@ pub fn argmaxExcludingMask(logits: []const f32, mask_token_id: u32) u32 {
         }
     }
     return best_i;
+}
+
+// ---------------------------------------------------------------------------
+// §10A Portable CPU Reference / Fallback Backend
+// ---------------------------------------------------------------------------
+
+pub const SoloSpecCpuStepConfig = struct {
+    vocab_size: usize,
+    mask_token_id: u32,
+    softcap: f32 = 0.0,
+    temperature: f64 = 0.0,
+    top_k: u32 = 0,
+    top_p: f64 = 1.0,
+    carry_topk: usize = CARRY_TOPK,
+};
+
+pub const SoloSpecCpuStepOutcome = struct {
+    k_proposed: usize,
+    n_accepted: usize,
+    commit_n: usize,
+    full_accept: bool,
+    bonus_or_fix_tok: u32,
+    emitted: [MAX_SOLOSPEC_BLOCK]u32 = @splat(0),
+};
+
+/// Portable CPU top-K prediction carry extraction matching `solospec_adapter.extractCarryFromLogitsHost`.
+pub fn extractCarryTopKCpu(
+    logits: []const f32,
+    m_tokens: usize,
+    vocab_size: usize,
+    softcap: f32,
+    mask_token_id: u32,
+    topk: usize,
+    out_ids: *[MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32,
+    out_wts: *[MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32,
+) void {
+    const eff_k = @min(topk, CARRY_TOPK);
+    std.debug.assert(m_tokens <= MAX_SOLOSPEC_BLOCK);
+    std.debug.assert(logits.len >= m_tokens * vocab_size);
+    for (0..m_tokens) |t| {
+        const row = logits[t * vocab_size ..][0..vocab_size];
+        var best_v: [CARRY_TOPK]f32 = @splat(-std.math.inf(f32));
+        var best_id: [CARRY_TOPK]u32 = @splat(0);
+        var selected: [CARRY_TOPK]bool = @splat(false);
+        for (row, 0..) |raw_v, vid_usize| {
+            const vid: u32 = @intCast(vid_usize);
+            if (vid == mask_token_id) continue;
+            const val: f32 = if (softcap > 0.0)
+                @floatCast(std.math.tanh(@as(f64, raw_v) / @as(f64, softcap)) * @as(f64, softcap))
+            else
+                raw_v;
+            if (!std.math.isFinite(val)) continue;
+            var ins: ?usize = null;
+            for (0..eff_k) |k| {
+                if (!selected[k] or val > best_v[k]) {
+                    ins = k;
+                    break;
+                }
+            }
+            if (ins) |pos| {
+                var j: usize = eff_k - 1;
+                while (j > pos) : (j -= 1) {
+                    best_v[j] = best_v[j - 1];
+                    best_id[j] = best_id[j - 1];
+                    selected[j] = selected[j - 1];
+                }
+                best_v[pos] = val;
+                best_id[pos] = vid;
+                selected[pos] = true;
+            }
+        }
+        const fallback_id: u32 = if (selected[0]) best_id[0] else 0;
+        const max_v: f32 = if (selected[0]) best_v[0] else 0.0;
+        var sum_e: f32 = 0.0;
+        for (0..eff_k) |k| {
+            if (selected[k]) {
+                const e = @exp(best_v[k] - max_v);
+                out_ids[t * CARRY_TOPK + k] = best_id[k];
+                out_wts[t * CARRY_TOPK + k] = e;
+                sum_e += e;
+            } else {
+                out_ids[t * CARRY_TOPK + k] = fallback_id;
+                out_wts[t * CARRY_TOPK + k] = 0.0;
+            }
+        }
+        const inv: f32 = if (sum_e > 0.0) 1.0 / sum_e else 1.0;
+        for (0..eff_k) |k| out_wts[t * CARRY_TOPK + k] *= inv;
+        for (eff_k..CARRY_TOPK) |k| {
+            out_ids[t * CARRY_TOPK + k] = fallback_id;
+            out_wts[t * CARRY_TOPK + k] = 0.0;
+        }
+    }
+}
+
+/// Pass 1 portable CPU draft token selection from `draft_logits[(1..1+k_draft) * vocab_size]`.
+/// Excludes `cfg.mask_token_id` after softcapping on both greedy and stochastic paths.
+pub fn proposeDraftsCpu(
+    allocator: std.mem.Allocator,
+    vs: *spec.VerifyScratch,
+    cfg: SoloSpecCpuStepConfig,
+    draft_logits: []const f32,
+    k_draft: usize,
+    rng: *u64,
+    out_draft_toks: []u32,
+) !void {
+    const v = cfg.vocab_size;
+    std.debug.assert(k_draft <= out_draft_toks.len);
+    std.debug.assert(draft_logits.len >= (1 + k_draft) * v);
+    const is_stoch = (cfg.temperature > 0.0);
+    for (0..k_draft) |di| {
+        const row = draft_logits[(1 + di) * v ..][0..v];
+        out_draft_toks[di] = if (is_stoch)
+            try sampleDraftRowExcludingMask(
+                allocator,
+                vs,
+                row,
+                cfg.softcap,
+                cfg.temperature,
+                cfg.top_k,
+                cfg.top_p,
+                cfg.mask_token_id,
+                rng,
+            )
+        else
+            argmaxSoftcapExcludingMask(row, cfg.softcap, cfg.mask_token_id);
+    }
+}
+
+/// Pass 2 portable CPU verification + carry shift + stats accounting for Two-Pass SoloSpec.
+/// Matches exact Qwen4 SoloSpec accept/verify semantics without any HAL/GPU dependency.
+pub fn verifyAndCommitTwoPassCpu(
+    allocator: std.mem.Allocator,
+    vs: *spec.VerifyScratch,
+    slot: *SoloSpecSlotState,
+    stats: *SoloSpecStats,
+    cfg: SoloSpecCpuStepConfig,
+    draft_tokens: []const u32,
+    draft_logits: []const f32,
+    target_logits: []const f32,
+    rng: *u64,
+) !SoloSpecCpuStepOutcome {
+    const v = cfg.vocab_size;
+    const k_draft = draft_tokens.len;
+    const block_w = k_draft + 1;
+    std.debug.assert(block_w <= MAX_SOLOSPEC_BLOCK);
+    std.debug.assert(target_logits.len >= block_w * v);
+
+    var outcome = SoloSpecCpuStepOutcome{
+        .k_proposed = k_draft,
+        .n_accepted = 0,
+        .commit_n = 1,
+        .full_accept = false,
+        .bonus_or_fix_tok = 0,
+    };
+
+    const is_stoch = (cfg.temperature > 0.0);
+    if (!is_stoch) {
+        var ver_preds: [MAX_SOLOSPEC_BLOCK]u32 = undefined;
+        for (0..block_w) |row_i| {
+            ver_preds[row_i] = argmaxSoftcap(target_logits[row_i * v ..][0..v], cfg.softcap);
+        }
+        const gv = verifyGreedyDrafts(draft_tokens, ver_preds[0..block_w]);
+        outcome.n_accepted = gv.n_accepted;
+        outcome.bonus_or_fix_tok = gv.bonus_or_fix_tok;
+        outcome.full_accept = (k_draft > 0 and gv.full_accept);
+    } else {
+        std.debug.assert(draft_logits.len >= block_w * v);
+        const vr = try verifyStochasticRows(
+            allocator,
+            vs,
+            draft_tokens,
+            draft_logits[v .. block_w * v],
+            target_logits[0 .. block_w * v],
+            v,
+            cfg.softcap,
+            cfg.temperature,
+            cfg.top_k,
+            cfg.top_p,
+            cfg.mask_token_id,
+            rng,
+        );
+        outcome.n_accepted = vr.n_accepted;
+        outcome.bonus_or_fix_tok = vr.bonus_or_fix_tok;
+        outcome.full_accept = (k_draft > 0 and vr.n_accepted == k_draft);
+    }
+
+    var ver_carry_ids: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32 = @splat(cfg.mask_token_id);
+    var ver_carry_wts: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32 = @splat(0.0);
+    extractCarryTopKCpu(
+        target_logits[0 .. block_w * v],
+        block_w,
+        v,
+        cfg.softcap,
+        cfg.mask_token_id,
+        cfg.carry_topk,
+        &ver_carry_ids,
+        &ver_carry_wts,
+    );
+
+    outcome.commit_n = driver.copyEmittedTokens(
+        draft_tokens,
+        outcome.n_accepted,
+        outcome.bonus_or_fix_tok,
+        &outcome.emitted,
+    );
+    slot.shiftCarryFromVerify(&ver_carry_ids, &ver_carry_wts, block_w, outcome.commit_n);
+    stats.recordStep(k_draft, outcome.n_accepted, outcome.full_accept);
+    return outcome;
+}
+
+/// Portable CPU executor for one packed One-Pass SoloSpec step (`[V verify | D draft]`).
+/// Matches exact Muse-Glimmer-1.5 One-Pass chain verify, draft tail carryover, and lossless
+/// stochastic verification semantics.
+pub fn stepOnePassCpu(
+    allocator: std.mem.Allocator,
+    vs: *spec.VerifyScratch,
+    slot: *SoloSpecSlotState,
+    stats: *SoloSpecStats,
+    cfg: SoloSpecCpuStepConfig,
+    anchor_tok: u32,
+    verify_width: usize,
+    draft_len: usize,
+    packed_logits: []const f32,
+    prev_draft_logits: ?[]f32,
+    rng: *u64,
+) !SoloSpecCpuStepOutcome {
+    const v = cfg.vocab_size;
+    const layout = try OnePassBatchLayout.init(verify_width, draft_len, MAX_ONEPASS_BATCH);
+    std.debug.assert(packed_logits.len >= layout.total_m * v);
+
+    var packed_toks: [MAX_ONEPASS_BATCH]u32 = undefined;
+    packed_toks[0] = anchor_tok;
+    @memset(packed_toks[1..layout.total_m], cfg.mask_token_id);
+    const live_in: usize = @min(slot.pending_draft_len, layout.verify_len -| 1);
+    if (live_in > 0) {
+        @memcpy(packed_toks[1 .. 1 + live_in], slot.pending_drafts[0..live_in]);
+    }
+    var k_live: usize = 0;
+    while (1 + k_live < layout.verify_len and packed_toks[1 + k_live] != cfg.mask_token_id) : (k_live += 1) {}
+
+    const is_stoch = (cfg.temperature > 0.0);
+    var n_acc: usize = 0;
+    var kept: usize = 1;
+    var bonus_or_fix: u32 = 0;
+    if (!is_stoch) {
+        var ver_preds: [MAX_ONEPASS_BATCH]u32 = undefined;
+        for (0..layout.verify_len) |i| {
+            ver_preds[i] = argmaxSoftcap(packed_logits[i * v ..][0..v], cfg.softcap);
+        }
+        const oc = verifyOnePassChainGreedy(packed_toks[0..layout.verify_len], ver_preds[0..layout.verify_len], cfg.mask_token_id);
+        kept = oc.kept;
+        n_acc = kept - 1;
+        bonus_or_fix = oc.bonus;
+    } else if (k_live == 0) {
+        bonus_or_fix = try sampleDraftRowExcludingMask(
+            allocator,
+            vs,
+            packed_logits[0..v],
+            cfg.softcap,
+            cfg.temperature,
+            cfg.top_k,
+            cfg.top_p,
+            cfg.mask_token_id,
+            rng,
+        );
+    } else {
+        const pdl = prev_draft_logits orelse return error.MissingPrevDraftLogits;
+        std.debug.assert(pdl.len >= k_live * v);
+        const vr = try verifyStochasticRows(
+            allocator,
+            vs,
+            packed_toks[1 .. 1 + k_live],
+            pdl[0 .. k_live * v],
+            packed_logits[0 .. (k_live + 1) * v],
+            v,
+            cfg.softcap,
+            cfg.temperature,
+            cfg.top_k,
+            cfg.top_p,
+            cfg.mask_token_id,
+            rng,
+        );
+        n_acc = vr.n_accepted;
+        kept = n_acc + 1;
+        bonus_or_fix = vr.bonus_or_fix_tok;
+    }
+
+    var outcome = SoloSpecCpuStepOutcome{
+        .k_proposed = k_live,
+        .n_accepted = n_acc,
+        .commit_n = kept,
+        .full_accept = (k_live > 0 and n_acc == k_live),
+        .bonus_or_fix_tok = bonus_or_fix,
+    };
+    _ = driver.copyEmittedTokens(packed_toks[1..layout.verify_len], n_acc, bonus_or_fix, &outcome.emitted);
+    stats.recordStep(k_live, n_acc, outcome.full_accept);
+
+    if (layout.draft_len > 0) {
+        const d_base = packed_logits[layout.verify_len * v .. layout.total_m * v];
+        if (!is_stoch) {
+            var draft_ids: [MAX_ONEPASS_BATCH]u32 = undefined;
+            for (0..layout.draft_len) |di| {
+                draft_ids[di] = argmaxSoftcapExcludingMask(d_base[di * v ..][0..v], cfg.softcap, cfg.mask_token_id);
+            }
+            var next_chain: [MAX_ONEPASS_BATCH]u32 = undefined;
+            const live_tail = buildNextChainFromDropped(
+                draft_ids[0..layout.draft_len],
+                kept,
+                bonus_or_fix,
+                cfg.mask_token_id,
+                layout.verify_len,
+                next_chain[0..layout.verify_len],
+            );
+            if (layout.verify_len > 1) {
+                @memcpy(slot.pending_drafts[0 .. layout.verify_len - 1], next_chain[1..layout.verify_len]);
+            }
+            slot.pending_draft_len = live_tail;
+            if (live_tail > 0) stats.onepass_draft_hits += 1;
+        } else {
+            const pdl = prev_draft_logits orelse return error.MissingPrevDraftLogits;
+            var live_tail: usize = 0;
+            for (1..layout.verify_len) |mi| {
+                const idx = kept + mi - 1;
+                if (idx < layout.draft_len) {
+                    const src_row = d_base[idx * v ..][0..v];
+                    std.debug.assert(pdl.len >= mi * v);
+                    @memcpy(pdl[(mi - 1) * v ..][0..v], src_row);
+                    slot.pending_drafts[mi - 1] = try sampleDraftRowExcludingMask(
+                        allocator,
+                        vs,
+                        src_row,
+                        cfg.softcap,
+                        cfg.temperature,
+                        cfg.top_k,
+                        cfg.top_p,
+                        cfg.mask_token_id,
+                        rng,
+                    );
+                    live_tail += 1;
+                } else {
+                    slot.pending_drafts[mi - 1] = cfg.mask_token_id;
+                }
+            }
+            slot.pending_draft_len = live_tail;
+            if (live_tail > 0) stats.onepass_draft_hits += 1;
+        }
+    } else {
+        slot.pending_draft_len = 0;
+    }
+    return outcome;
 }
 
 test "OnePassBatchLayout masks verify causally and draft bidirectionally with SWA support" {
@@ -442,6 +835,10 @@ test "verifyGreedyVerifyRows, argmaxExcludingMask, and SoloSpecSlotState behave 
     try std.testing.expect(!out_rej.full_accept);
 
     try std.testing.expectEqual(@as(u32, 1), argmaxExcludingMask(&.{ 0.1, 2.0, 99.0, 0.5 }, 2));
+    // With softcap=4.0, 200.0 and 500.0 both saturate to 4.0; lowest token ID wins (matching GPU).
+    try std.testing.expectEqual(@as(u32, 0), argmaxSoftcap(&.{ 200.0, 500.0, 1.0 }, 4.0));
+    try std.testing.expectEqual(@as(u32, 1), argmaxSoftcap(&.{ 200.0, 500.0, 1.0 }, 0.0));
+    try std.testing.expectEqual(@as(u32, 1), argmaxSoftcapExcludingMask(&.{ 999.0, 200.0, 500.0 }, 4.0, 0));
 
     var s1 = SoloSpecSlotState{};
     var s2 = SoloSpecSlotState{};
@@ -458,4 +855,195 @@ test "verifyGreedyVerifyRows, argmaxExcludingMask, and SoloSpecSlotState behave 
     try std.testing.expect(shouldRunSoloSpecStep(1, 1, 0, 1, 0));
     try std.testing.expect(!shouldRunSoloSpecStep(2, 2, 0, 2, 0));
     try std.testing.expect(!shouldRunSoloSpecStep(1, 1, 0, 1, 1));
+}
+
+test "SoloSpec CPU backend: carry extraction, shift, and Two-Pass greedy/stochastic parity" {
+    const V: usize = 6;
+    const mask_id: u32 = 4;
+    const cfg = SoloSpecCpuStepConfig{
+        .vocab_size = V,
+        .mask_token_id = mask_id,
+        .softcap = 4.0,
+        .carry_topk = 3,
+    };
+
+    // Carry extraction excludes mask_id, ignores NaN, applies softcap, normalizes top-K, and pads.
+    var cids: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32 = @splat(0);
+    var cwts: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32 = @splat(0);
+    const carry_row = [_]f32{ 0.5, 3.0, std.math.nan(f32), 2.0, 999.0, 1.0 };
+    extractCarryTopKCpu(&carry_row, 1, V, cfg.softcap, mask_id, 3, &cids, &cwts);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 5 }, cids[0..3]);
+    try std.testing.expectEqual(@as(u32, 1), cids[3]);
+    try std.testing.expectEqual(@as(f32, 0.0), cwts[3]);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), cwts[0] + cwts[1] + cwts[2], 1e-6);
+    try std.testing.expect(cwts[0] > cwts[1] and cwts[1] > cwts[2]);
+
+    // Two-Pass greedy partial accept + carry shift (block_w=5 -> commit_n=3 -> carry rows 3..3 = 1).
+    var vs = spec.VerifyScratch{};
+    defer vs.deinit(std.testing.allocator);
+    var slot = SoloSpecSlotState{};
+    var stats = SoloSpecStats{};
+    const rng = slot.ensurePrng(1337);
+
+    const draft_logits = [_]f32{
+        0, 0, 0, 0, 0, 0, // row 0 (anchor unused)
+        0, 5, 0, 0, 99, 0, // draft 0 -> token 1 (mask 4 suppressed)
+        0, 0, 6, 0, 99, 0, // draft 1 -> token 2
+        0, 0, 0, 7, 99, 0, // draft 2 -> token 3
+        0, 0, 0, 0, 99, 8, // draft 3 -> token 5
+    };
+    const target_logits = [_]f32{
+        0, 5, 0, 0, 0, 0, // accepts draft 0 (1)
+        0, 0, 6, 0, 0, 0, // accepts draft 1 (2)
+        9, 0, 0, 0, 0, 0, // rejects draft 2 (3) -> fix 0
+        0, 0, 0, 0, 0, 4, // carried row 3 (top1=5)
+        0, 2, 0, 0, 0, 0, // row 4
+    };
+    var drafts: [4]u32 = undefined;
+    try proposeDraftsCpu(std.testing.allocator, &vs, cfg, &draft_logits, 4, rng, &drafts);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 5 }, &drafts);
+
+    const out = try verifyAndCommitTwoPassCpu(std.testing.allocator, &vs, &slot, &stats, cfg, &drafts, &draft_logits, &target_logits, rng);
+    try std.testing.expectEqual(@as(usize, 4), out.k_proposed);
+    try std.testing.expectEqual(@as(usize, 2), out.n_accepted);
+    try std.testing.expectEqual(@as(usize, 3), out.commit_n);
+    try std.testing.expect(!out.full_accept);
+    try std.testing.expectEqual(@as(u32, 0), out.bonus_or_fix_tok);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 0 }, out.emitted[0..out.commit_n]);
+    try std.testing.expect(slot.has_carry);
+    try std.testing.expectEqual(@as(usize, 1), slot.carry_len);
+    try std.testing.expectEqual(@as(u32, 5), slot.carry_ids[0]);
+    try std.testing.expectEqual(@as(u64, 1), stats.steps);
+    try std.testing.expectEqual(@as(u64, 4), stats.proposed);
+    try std.testing.expectEqual(@as(u64, 2), stats.accepted);
+    try std.testing.expectEqual(@as(u64, 0), stats.full_accepts);
+
+    // Two-Pass greedy full accept clears carry (commit_n=block_w).
+    const target_full = [_]f32{
+        0, 5, 0, 0, 0, 0,
+        0, 0, 6, 0, 0, 0,
+        0, 0, 0, 7, 0, 0,
+        0, 0, 0, 0, 0, 8,
+        0, 0, 9, 0, 0, 0,
+    };
+    const out_full = try verifyAndCommitTwoPassCpu(std.testing.allocator, &vs, &slot, &stats, cfg, &drafts, &draft_logits, &target_full, rng);
+    try std.testing.expectEqual(@as(usize, 4), out_full.n_accepted);
+    try std.testing.expectEqual(@as(usize, 5), out_full.commit_n);
+    try std.testing.expect(out_full.full_accept);
+    try std.testing.expectEqual(@as(u32, 2), out_full.bonus_or_fix_tok);
+    try std.testing.expect(!slot.has_carry);
+    try std.testing.expectEqual(@as(usize, 0), slot.carry_len);
+    try std.testing.expectEqual(@as(u64, 1), stats.full_accepts);
+
+    // Two-Pass stochastic lossless parity: empirical distribution matches target softmax (mask excluded on draft).
+    const stoch_cfg = SoloSpecCpuStepConfig{
+        .vocab_size = 4,
+        .mask_token_id = 3,
+        .temperature = 1.0,
+        .carry_topk = 2,
+    };
+    const s_drow = [_]f32{ 0.2, 2.1, -0.4, 50.0 };
+    const s_trow = [_]f32{ 1.5, 0.3, 0.9, -0.2 };
+    const s_dlogits = [_]f32{ 0, 0, 0, 0 } ++ s_drow;
+    const s_tlogits = s_trow ++ s_trow;
+    var target_probs: [4]f64 = undefined;
+    spec.softmaxTempF64(&s_trow, 1.0, &target_probs);
+
+    var counts: [4]usize = @splat(0);
+    const trials: usize = 40_000;
+    var s_slot = SoloSpecSlotState{};
+    var s_stats = SoloSpecStats{};
+    const s_rng = s_slot.ensurePrng(2026);
+    var d1: [1]u32 = undefined;
+    for (0..trials) |_| {
+        try proposeDraftsCpu(std.testing.allocator, &vs, stoch_cfg, &s_dlogits, 1, s_rng, &d1);
+        try std.testing.expect(d1[0] != stoch_cfg.mask_token_id);
+        const so = try verifyAndCommitTwoPassCpu(std.testing.allocator, &vs, &s_slot, &s_stats, stoch_cfg, &d1, &s_dlogits, &s_tlogits, s_rng);
+        counts[so.emitted[0]] += 1;
+    }
+    var tvd: f64 = 0.0;
+    for (0..4) |vi| {
+        const emp = @as(f64, @floatFromInt(counts[vi])) / @as(f64, @floatFromInt(trials));
+        tvd += 0.5 * @abs(emp - target_probs[vi]);
+    }
+    try std.testing.expect(tvd < 0.015);
+}
+
+test "SoloSpec CPU backend: One-Pass packed greedy chain progression and stochastic parity" {
+    const V: usize = 4;
+    const mask_id: u32 = 3;
+    var vs = spec.VerifyScratch{};
+    defer vs.deinit(std.testing.allocator);
+    var slot = SoloSpecSlotState{};
+    var stats = SoloSpecStats{};
+    const rng = slot.ensurePrng(777);
+
+    // V=3, D=5, total_m=8. Cold step: anchor=0, pending empty -> kept=1, bonus=1, next pending=[d1,d2]=[2,0].
+    const g_cfg = SoloSpecCpuStepConfig{ .vocab_size = V, .mask_token_id = mask_id };
+    const cold_logits = [_]f32{
+        0, 5, 0, 0, // verify 0 -> choice 1 (bonus)
+        0, 0, 5, 0, // verify 1 (masked)
+        5, 0, 0, 0, // verify 2 (masked)
+        0, 0, 0, 99, // draft 0 (ignored by next chain)
+        0, 0, 5, 99, // draft 1 -> 2 (mask 3 suppressed)
+        5, 0, 0, 99, // draft 2 -> 0
+        0, 5, 0, 99, // draft 3 -> 1
+        0, 0, 5, 99, // draft 4 -> 2
+    };
+    const c_out = try stepOnePassCpu(std.testing.allocator, &vs, &slot, &stats, g_cfg, 0, 3, 5, &cold_logits, null, rng);
+    try std.testing.expectEqual(@as(usize, 0), c_out.k_proposed);
+    try std.testing.expectEqual(@as(usize, 1), c_out.commit_n);
+    try std.testing.expectEqualSlices(u32, &.{1}, c_out.emitted[0..1]);
+    try std.testing.expectEqual(@as(usize, 2), slot.pending_draft_len);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 0 }, slot.pending_drafts[0..2]);
+    try std.testing.expectEqual(@as(u64, 1), stats.onepass_draft_hits);
+
+    // Warm step: packed verify = [1, 2, 0]. choices = [2, 0, 1] -> full accept (kept=3, bonus=1), next pending=[d3,d4]=[1,2].
+    const warm_logits = [_]f32{
+        0, 0, 5, 0, // verify 0 -> matches draft 2
+        5, 0, 0, 0, // verify 1 -> matches draft 0
+        0, 5, 0, 0, // verify 2 -> bonus 1
+        0, 0, 0, 99, // draft 0
+        0, 0, 0, 99, // draft 1
+        0, 0, 0, 99, // draft 2
+        0, 5, 0, 99, // draft 3 -> 1
+        0, 0, 5, 99, // draft 4 -> 2
+    };
+    const w_out = try stepOnePassCpu(std.testing.allocator, &vs, &slot, &stats, g_cfg, 1, 3, 5, &warm_logits, null, rng);
+    try std.testing.expectEqual(@as(usize, 2), w_out.k_proposed);
+    try std.testing.expectEqual(@as(usize, 2), w_out.n_accepted);
+    try std.testing.expectEqual(@as(usize, 3), w_out.commit_n);
+    try std.testing.expect(w_out.full_accept);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 0, 1 }, w_out.emitted[0..3]);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, slot.pending_drafts[0..2]);
+    try std.testing.expectEqual(@as(u64, 2), stats.onepass_draft_hits);
+
+    // One-Pass stochastic lossless verify with V=2, D=3 (even when kept=2, draft 2 feeds next step's verify 1).
+    const s_cfg = SoloSpecCpuStepConfig{ .vocab_size = V, .mask_token_id = mask_id, .temperature = 1.0 };
+    const s_trow = [_]f32{ 1.2, 0.4, 0.8, -0.3 };
+    const s_drow = [_]f32{ 0.1, 2.0, -0.2, 40.0 };
+    const s_packed = s_trow ++ s_trow ++ s_drow ++ s_drow ++ s_drow;
+    var prev_dl: [2 * V]f32 = @splat(0);
+    var s_slot = SoloSpecSlotState{};
+    var s_stats = SoloSpecStats{};
+    const s_rng = s_slot.ensurePrng(999);
+    var target_probs: [V]f64 = undefined;
+    spec.softmaxTempF64(&s_trow, 1.0, &target_probs);
+
+    // Prime draft chain on step 0, then verify row 0 token distribution over many steps.
+    _ = try stepOnePassCpu(std.testing.allocator, &vs, &s_slot, &s_stats, s_cfg, 0, 2, 3, &s_packed, &prev_dl, s_rng);
+    var counts: [V]usize = @splat(0);
+    const trials: usize = 40_000;
+    for (0..trials) |_| {
+        try std.testing.expectEqual(@as(usize, 1), s_slot.pending_draft_len);
+        try std.testing.expect(s_slot.pending_drafts[0] != mask_id);
+        const so = try stepOnePassCpu(std.testing.allocator, &vs, &s_slot, &s_stats, s_cfg, 0, 2, 3, &s_packed, &prev_dl, s_rng);
+        counts[so.emitted[0]] += 1;
+    }
+    var tvd: f64 = 0.0;
+    for (0..V) |vi| {
+        const emp = @as(f64, @floatFromInt(counts[vi])) / @as(f64, @floatFromInt(trials));
+        tvd += 0.5 * @abs(emp - target_probs[vi]);
+    }
+    try std.testing.expect(tvd < 0.015);
 }

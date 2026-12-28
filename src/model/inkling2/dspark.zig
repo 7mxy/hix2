@@ -1541,12 +1541,10 @@ pub const DsparkModel = struct {
             const sp = sampling.?;
             const rng = rng_state.?;
             const osl = out_step_logits_f16.?;
-            const q_f32 = try self.allocator.alloc(f32, active_vocab);
-            defer self.allocator.free(q_f32);
-            const q_probs = try self.allocator.alloc(f64, active_vocab);
-            defer self.allocator.free(q_probs);
-            const tmp_idx = try self.allocator.alloc(usize, active_vocab);
-            defer self.allocator.free(tmp_idx);
+            try self.verify_scratch.ensure(self.allocator, active_vocab);
+            const q_f32 = self.verify_scratch.d_row[0..active_vocab];
+            const q_probs = self.verify_scratch.q[0..active_vocab];
+            const tmp_idx = self.verify_scratch.tmp_idx[0..active_vocab];
 
             for (0..n_steps) |si| {
                 const si_u32: u32 = @intCast(si);

@@ -215,6 +215,7 @@ fn makeCommonServeOpts(
         .wmma_mode = cli.wmma_mode,
         .spill_dir = cli.spill_dir,
         .moe_ssd_cache = cli.moe_ssd_cache,
+        .nvme_offload_dir = cli.nvme_offload_dir,
         .speculator_mode = cli.speculator_mode,
         .mtp_steps = cli.mtp_steps,
         .mtp_steps_explicit = cli.mtp_steps_explicit,
@@ -274,6 +275,7 @@ fn makeModernBertServeOpts(
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
         .moe_adaptive_skip = cli.moe_adaptive_skip,
         .moe_ssd_cache = cli.moe_ssd_cache,
+        .nvme_offload_dir = cli.nvme_offload_dir,
         .cpu_threads = cli.cpu_threads,
         .serve_host = cli.serve_host,
         .serve_port = cli.serve_port,
@@ -318,6 +320,80 @@ pub fn main(init: std.process.Init) !void {
             .write = cli.init_config_write,
             .force = cli.init_config_force,
         }, out);
+        return;
+    }
+
+    if (cli.command == .music) {
+        const ace_music = @import("model/ace_music/mod.zig");
+        const dit = @import("model/dit/mod.zig");
+        var bundle = try ace_music.loader.loadConfigAndWeights(allocator, io, cli.music_model_dir.?);
+        defer bundle.deinit();
+        const pipe = try bundle.pipelineView();
+        const text_emb = try ace_music.loader.textToEmbedAlloc(allocator, cli.music_prompt.?, bundle.cfg.text_embed_dim);
+        defer allocator.free(text_emb);
+        const sched: dit.scheduler.SchedulerKind = if (std.ascii.eqlIgnoreCase(cli.music_scheduler, "heun")) .heun else .euler;
+        const fmt: ace_music.wav.SampleFormat = if (std.ascii.eqlIgnoreCase(cli.music_format, "f32")) .f32 else .pcm16;
+        const wav_bytes = try pipe.generateWav(allocator, .{
+            .text_embeds = text_emb,
+            .duration_sec = cli.music_duration_sec,
+            .guidance_scale = cli.music_guidance_opt,
+            .num_steps = cli.music_steps_opt,
+            .scheduler = sched,
+            .seed = cli.music_seed,
+            .wav_format = fmt,
+        });
+        defer allocator.free(wav_bytes);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cli.music_out_path.?, .data = wav_bytes });
+        try out.print(
+            "ace_music: wrote {s} ({d} bytes, {d} Hz, {d} ch, {s}, {s})\n",
+            .{ cli.music_out_path.?, wav_bytes.len, bundle.cfg.sample_rate, bundle.cfg.audio_channels, cli.music_format, cli.music_scheduler },
+        );
+        return;
+    }
+
+    if (cli.command == .video) {
+        const minimax_h3 = @import("model/minimax_h3/mod.zig");
+        const dit = @import("model/dit/mod.zig");
+        const hw_encode = @import("media/hw_encode.zig");
+        var bundle = try minimax_h3.loader.loadConfigAndWeights(allocator, io, cli.video_model_dir.?);
+        defer bundle.deinit();
+        const pipe = try bundle.pipelineView();
+        const text_emb = try minimax_h3.loader.textToEmbedAlloc(allocator, cli.video_prompt.?, bundle.cfg.text_embed_dim);
+        defer allocator.free(text_emb);
+        const sched: dit.scheduler.SchedulerKind = if (std.ascii.eqlIgnoreCase(cli.video_scheduler, "heun")) .heun else .euler;
+        const codec: hw_encode.VideoCodec = if (std.ascii.eqlIgnoreCase(cli.video_codec, "h264"))
+            .h264
+        else if (std.ascii.eqlIgnoreCase(cli.video_codec, "hevc"))
+            .hevc
+        else if (std.ascii.eqlIgnoreCase(cli.video_codec, "av1"))
+            .av1
+        else if (std.ascii.eqlIgnoreCase(cli.video_codec, "prores"))
+            .prores
+        else
+            .raw_y4m;
+        const req_backend: ?hw_encode.EncodeBackend = if (std.ascii.eqlIgnoreCase(cli.video_encode_backend, "auto"))
+            null
+        else if (std.ascii.eqlIgnoreCase(cli.video_encode_backend, "vcn_enc"))
+            .vcn_enc
+        else if (std.ascii.eqlIgnoreCase(cli.video_encode_backend, "videotoolbox"))
+            .videotoolbox
+        else
+            .builtin_y4m_wav;
+        var res = try pipe.generateVideo(allocator, .{
+            .text_embeds = text_emb,
+            .guidance_scale = cli.video_guidance_opt,
+            .num_steps = cli.video_steps_opt,
+            .scheduler = sched,
+            .seed = cli.video_seed,
+            .codec = codec,
+            .requested_backend = req_backend,
+        });
+        defer res.deinit(allocator);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cli.video_out_path.?, .data = res.bytes });
+        try out.print(
+            "minimax_h3: wrote {s} ({d} bytes, {d}x{d}x{d}, backend={s}, codec={s})\n",
+            .{ cli.video_out_path.?, res.bytes.len, res.width, res.height, res.frame_count, res.backend.name(), cli.video_codec },
+        );
         return;
     }
 
@@ -407,6 +483,13 @@ pub fn main(init: std.process.Init) !void {
     var pack_file_path: ?[]const u8 = null;
     var tokenizer_path = cli.tokenizer_path;
 
+    if (cli.command == .serve and cli.model_spec != null) {
+        if (cli_serve.isAceMusicModelDir(allocator, io, cli.model_spec.?)) {
+            try cli_serve.runAceMusicServe(allocator, io, cli.model_spec.?, cli.serve_host, cli.serve_port, cli.served_model_name_opt, out);
+            return;
+        }
+    }
+
     if (cli.shouldResolveModel()) {
         resolved_model_opt = try model_resolver.resolveAndPrepareModel(
             allocator,
@@ -486,6 +569,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.suffix_spec_mode != .off and (cli.run_test_server or cli.isServe())) {
         try out.print("Error: --spec-suffix {s} is not yet wired into model serve loops (use off)\n", .{@import("spec/spec.zig").suffixSpecModeName(cli.suffix_spec_mode)});
         return error.InvalidArgs;
+    }
+    if (cli.run_test_server or cli.isServe()) {
+        try cli_serve.rejectUnsupportedDSpineServe(cli.speculator_mode, out);
     }
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
     if (active_model_cfg.quant_format == .fitq and active_model_cfg.quant_version == 2 and (cli.run_test_server or cli.isServe())) {
@@ -1344,7 +1430,7 @@ fn rejectUnwiredPp(
     }
     if (is_serve_cmd) {
         try out.print(
-            "Error: --pp {d} is not yet wired for architecture '{s}' (currently wired: qwen4_moe, mistral5)\n",
+            "Error: --pp {d} is not yet wired for architecture '{s}' (currently wired: qwen4_moe, mistral5, muse_glimmer)\n",
             .{ pp_world, @tagName(arch) },
         );
     } else {
@@ -1367,9 +1453,11 @@ test "rejectUnwiredPp gates by architecture via pp_coord capability table" {
     try rejectUnwiredPp(4, "10,10,10,10", .qwen4_moe, true, false, &w);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .inkling2_loop, true, false, &w));
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .muse_glimmer, true, false, &w));
+    try rejectUnwiredPp(2, null, .muse_glimmer, true, false, &w);
     w = std.Io.Writer.fixed(&buf);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(1, "40", .muse_glimmer, true, false, &w));
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .deepseek41, true, false, &w));
     w = std.Io.Writer.fixed(&buf);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .qwen4_moe, false, true, &w));
 }
@@ -1513,6 +1601,8 @@ test {
     _ = @import("model/d1/engine.zig");
     _ = @import("model/dit/mod.zig");
     _ = @import("model/ace_music/mod.zig");
+    _ = @import("model/minimax_h3/mod.zig");
+    _ = @import("server/audio_api.zig");
     _ = @import("server/systemone_api.zig");
     _ = @import("media/aac.zig");
     _ = @import("media/h264.zig");
@@ -1554,6 +1644,9 @@ test {
     _ = @import("spec/depth_controller.zig");
     _ = @import("spec/patch_table.zig");
     _ = @import("spec/driver.zig");
+    _ = @import("spec/dspine.zig");
+    _ = @import("model/mistral5/solospec.zig");
+    _ = @import("model/inkling2/solospec.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;

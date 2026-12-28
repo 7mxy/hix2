@@ -3,8 +3,8 @@
 Measured on AMD **Radeon PRO V620 (`gfx1030`)**, **RX 7900 XTX (`gfx1100`)**, **Radeon PRO V520 / BC-160 (`gfx1011`, experimental)**, **Apple Silicon Metal (`M4 Pro` / `M5 Ultra`, `hix2-kir-metal`)**, and **CPU SIMD (`AVX-512` / `AVX2` / ARM64 `NEON`)**.
 All GPU runs use zero-ROCm `/dev/kfd` usermode AQL queues (`zero_rocm_maps=true`, `wave=32`, `scratch=0B`, `kfd_evicted_ms_delta=0 ms`). See [docs/MANUAL.md](MANUAL.md) for CLI syntax and [docs/ARCHITECTURE.md](ARCHITECTURE.md) for design details.
 
-- **Radeon PRO V620 (`gfx1030`):** 72 CUs / 144 SIMDs, 128 MiB Infinity Cache (L3), 512 GB/s peak GDDR6 (`par1-cs25` PEX88096 topology), VCN 3.0.
-- **RX 7900 XTX (`gfx1100`):** >=96 CUs, 96 MiB L3 (`192.168.1.133`), VCN 4.0, Wave32 WMMA prefill and ViT.
+- **Radeon PRO V620 (`gfx1030`):** 72 CUs / 144 SIMDs, 128 MiB Infinity Cache (L3), 512 GB/s peak GDDR6 (PEX88096 topology), VCN 3.0.
+- **RX 7900 XTX (`gfx1100`):** >=96 CUs, 96 MiB L3, VCN 4.0, Wave32 WMMA prefill and ViT.
 - **Radeon PRO V520 / BC-160 (`gfx1011`, experimental):** 36 CUs / 72 SIMDs, 4 MiB L2 (`0` L3 Infinity Cache), 8 GiB HBM2 (`2048-bit`, ~512 GB/s); dot-product ops (`v_dot2_f32_f16`, `v_dot4_i32_i8`) verified on live silicon (`gfx1010`/`gfx1012` remain unverified).
 - **Apple Silicon (`hix2-kir-metal`, macOS):** Apple M5 Ultra (`AGXMetalG17X`, 64 GPU cores, `apple10`, Metal 4, `tensor_ops=true`, `nax=true`, `222.7 GiB` unified VRAM) and Apple M4 Pro.
 - **CPU SIMD (`--backend cpu`):** EPYC 7K62 (`AVX2`) and Ryzen 7 5800X3D (`AVX2`).
@@ -43,14 +43,14 @@ Exact numbers recorded for merged `origin/main` PRs through `32d4a2b4`:
 | Milestone / PR | Scope | Verified Result |
 |---|---|---|
 | **TrellisMX RDNA2 R3 (`#319`, `50c54c76`)** | DeepSeek-V4.1 `8× V620` | `COLD_64K=1,102.68 tok/s`, `DEC_math512=49.85 tok/s`, `5/5` needles |
-| **HI2 v7.0 runtime (`#320`, `ec1617d4`)** | `HI2BLOB7` + 9 HIP + 9 Metal kernels | `0v/0s`, `0B` LDS; `9/9` PASS on M5U & `par1-cs25` |
+| **HI2 v7.0 runtime (`#320`, `ec1617d4`)** | `HI2BLOB7` + 9 HIP + 9 Metal kernels | `0v/0s`, `0B` LDS; `9/9` PASS on Apple M5 Ultra & `8× V620` host |
 | **Qwen4 RDNA1 `TP=2` offload (`#321`, `28b2cb3e`)** | `2× V520` (`gfx1011`) | `2.51–2.69×` PF default / `2.93–3.28×` `--sdma` (`2,497–3,011 tok/s`), `DEC_math512=97.32` (`+28.4%`), `DEC_code512=87.59` (`+37.0%`), `c4_4k +45.2% agg / -50.8% p95`, `15/15` needles, `ev=0` |
 | **Qwen4 SoloSpec + LiteTree (`#325`, `52a630bf`)** | Phase 1/2 (`64K–262K`) | `solospec_kir 11/11`, `4/4` `64K..262K` needles, `litetree=on`, banked `block_w=8`, `C4_4K` bypass |
 | **Wave 5B: `dsv41_megakernel` + TrellisMX R4 (`#327`, `abb5d235`)** | DeepSeek-V4.1 `8× V620` | `dsv41_megakernel` `m=1`/`m=6` `6/6` parity; TrellisMX R4: `COLD_64K=1,187.14` (`+7.66%`), `COLD_256K=1,165.55` (`+7.17%`), `DEC_math512=55.07` (`+10.5%`), `C4_4K=21.82` (`+4.5%`), `MIXED=1,040.28/20.07`, `10/10` needles, `ev=0` |
-| **HI2 v7.0 `LFM3` loader (`#330`, `b27d6653`)** | `par1-cs25` | `36/36` PASS, `ev=0` (spec/eval `BlivionIaG/hi2#166`: `LFM3-1.7B` PPL `37.25` vs `v6.2` `38.58`) |
+| **HI2 v7.0 `LFM3` loader (`#330`, `b27d6653`)** | `8× V620` host | `36/36` PASS, `ev=0` (spec/eval `BlivionIaG/hi2#166`: `LFM3-1.7B` PPL `37.25` vs `v6.2` `38.58`) |
 | **FITQ 2.0 parity w/ HI2 v6 (`#336`, `e0110577`)** | RDNA1/2/3 & Metal | 3-rig Stage B `262K` PASS |
 
-*Also landed with unit/parity/ISA checks (no new headline serving table yet): `#328` (`dsv41_megakernel` 1-hop flat AR push), `#329` (SoloSpec One-Pass Glimmer Metal/NAX), `#331` (native FITQ 2.0 runtime & Qwen4 serving), `#332` (`KirKvO1` Phase 1), `#335` (OMP `19.8.12`, FreeHand & 6-family tool/reasoning), `#337` (ROCm `10.2.0`/`7.14` alignment), `#339` (`hix2-kir` MALL/VGPR primitives), `#340` (RDNA1 `<4 MiB` blit split & `init-config`), `#341` (EXLR8 v5 runtime kernels & oracle tests), `#342` (`HI2BLOB7` + FITQ 2.0 Glimmer & LFM3 SoloSpec `conv_all`), `#343` (unified GLP v1–v5 & native ASP), `#344` (write-once RDNA1/2/3 portability), `#345` (`KirKvO1` Phase 2 Glimmer), `#347` (Wave E shared FITQ loader, Mistral-5 FITQ 2.0, `#336` win propagation).*
+*Also landed on `origin/main` through `e4d5b78e` with unit/parity/ISA checks (no new headline serving table added here): `#385` (Muse-Glimmer-1.5 & Mistral-5 split-KV planar-sym Spotlight), `#406` (DeepSeek-V4.1 Wave32 MLA Spotlight), `#409` (VRAM ECC/RAS & VCN telemetry), `#411` (fail-closed `MissingTokenizer`), `#414` (`HI2 v7` vision + MTP packing), `#415` (RDNA1 dynamic PCIe topology & MTP lookahead prefetch), `#417` (native `tiktoken.model`), `#421` (Lean 4 `HI4 v2` / `HI2BLOB7` `TP=N` proofs), `#422` (`Inkling-2` `TP=N`/`PP=N`), `#424` (`Qwen4` `FITQ 2.0` persistent megakernel), `#425` (Wave32 `HI4` GEMV & LFM3 decode megakernel), `#426` (Metal 4 Wave 3 fusions & NAX prefill), `#427` (removed superseded Spotlight training scripts), `#428` (canonical `HI4` fuse), `#429` (removed dead `HI2 v4` CPU helpers), `#431` (unified `SpeculatorDriver`), `#432` (unified `PpCoordinator`), `#433` (`XGrammar-2` / `LeanAttention` / `nvme_pager` foundations), `#434` (`DiT` / `ACE-Music-V1-Flash` / `hw_encode` foundations), `#435` (P0 wave: Inkling-2 router, Hy4.1 split-K MLA/indexer, DSv41 Metal MoE), `#436` (RDNA2/3 native W4A8 `HI2 v7` stack), `#437` (`--prefill-chunk` on `serve`), `#440` (`FITQ 1.x` folded into unified `fitq2` KIR), `#441` (`Mistral-5` `PP=N`), `#442` (pre-quantized `plain8` in `hi2_v7_pack`), `#445` (zero `raw_ds_swizzle` & `KernelBundle` pilot), `#446` (`Muse-Glimmer-1.5` `PP=N`), `#448` (`DSv41` single-pass megakernel `lm_head`/P2P push & TrellisMX R5); earlier `#328` (`dsv41_megakernel` 1-hop flat AR push), `#329` (SoloSpec One-Pass Glimmer Metal/NAX), `#331` (native FITQ 2.0 runtime & Qwen4 serving), `#332` (`KirKvO1` Phase 1), `#335` (OMP `19.8.12`, FreeHand & 6-family tool/reasoning), `#337` (ROCm `10.2.0`/`7.14` alignment), `#339` (`hix2-kir` MALL/VGPR primitives), `#340` (RDNA1 `<4 MiB` blit split & `init-config`), `#341` (EXLR8 v5 runtime kernels & oracle tests), `#342` (`HI2BLOB7` + FITQ 2.0 Glimmer & LFM3 SoloSpec `conv_all`), `#343` (unified GLP v1–v5 & native ASP), `#344` (write-once RDNA1/2/3 portability), `#345` (`KirKvO1` Phase 2 Glimmer), `#347` (Wave E shared FITQ loader, Mistral-5 FITQ 2.0, `#336` win propagation).*
 
 ---
 
@@ -92,7 +92,7 @@ Measured on **`8× Radeon PRO V620`** (`gfx1030`, `4+4` PLX `cb/d9`, `--backend 
 
 ### `8× Radeon PRO V620` Wave 5A (`HI2 v6.2 2.8bpw`, `262K`, `PR #315`, `f94a6adb`)
 
-Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap; actual draw `108–121 W/GPU`, strictly `< 175 W`, `--max-seq-len 262144 --host-embed --speculator auto`, `env -u HIX2_MTP_PROF`, `engram=nvme_mxfp8`, `mtp=dspark_mxfp`, `kv=f16`, `resident=25.12GiB`, `offload_vram=0MiB`, `max_seqs=1`, `kfd_evicted_ms_delta=0.0`, `zero_rocm_maps=true`):
+Measured on the `8× V620` host (`8× Radeon PRO V620 gfx1030`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap; actual draw `108–121 W/GPU`, strictly `< 175 W`, `--max-seq-len 262144 --host-embed --speculator auto`, `env -u HIX2_MTP_PROF`, `engram=nvme_mxfp8`, `mtp=dspark_mxfp`, `kv=f16`, `resident=25.12GiB`, `offload_vram=0MiB`, `max_seqs=1`, `kfd_evicted_ms_delta=0.0`, `zero_rocm_maps=true`):
 
 - **Fast `--hsaco-dir` A/B screen (`hsaco_baseline_e2240794` → `f94a6adb`):** `DEC_math512` `59.75 →` **`85.14 tok/s`** (`+42.5%`; `+6.5%` vs `#298` `79.97`), `DEC_code512` `60.23 →` **`64.29 tok/s`** (`+6.7%`), `COLD_64K eff_pf` `2,163.49 → 2,161.74 tok/s` (`-0.08%`), `COLD_64K dec` `68.15 →` **`71.10 tok/s`** (`+4.3%`, needle **PASS**), `spec_accept_rate / tok_per_step` `0.5259 / 2.805 → 0.5400 / 2.829`.
 - **Partial Stage B `262K`-ctx receipt (`max_seqs=1` — `C4_4K`/`MIXED` are serialized single-slot queue observations, not a multi-slot concurrent `c=4`/mixed ITL guard; omits sustained `16K`/`64K` `c=1` decode; `COLD_256K` prompt is `238,166` tokens, below `262,144`; `spec_accept_rate=0.555286`, `2.911519 tok/step`, `2,290/4,124` over `1,198` steps, `decode_steps_total=3,778`):**
@@ -113,7 +113,7 @@ Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, caps untouched as observ
 
 ### `8× Radeon PRO V620` TrellisMX (`2.35bpw-FLARE`, `262K`, `PR #316`, `e2240794 → 34bf127c → cc85e697`)
 
-Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, `backend=kfd_aql`, `p2p_bar hier=auto(G=4)`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap; actual draw `93–108 W/GPU`, strictly `< 175 W`, `--max-seq-len 262144 --host-embed --speculator auto`, `env -u HIX2_MTP_PROF`, `engram=nvme_mxfp8`, `mtp=dspark_mxfp`, `kv=f16`, `max_seqs=4`, `chunk=2048`, `offload_vram=0MiB`, `resident=22.37GiB/rank`, `kfd_evicted_ms_delta=0.0`, `zero_rocm_maps=true`):
+Measured on the `8× V620` host (`8× Radeon PRO V620 gfx1030`, `backend=kfd_aql`, `p2p_bar hier=auto(G=4)`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap; actual draw `93–108 W/GPU`, strictly `< 175 W`, `--max-seq-len 262144 --host-embed --speculator auto`, `env -u HIX2_MTP_PROF`, `engram=nvme_mxfp8`, `mtp=dspark_mxfp`, `kv=f16`, `max_seqs=4`, `chunk=2048`, `offload_vram=0MiB`, `resident=22.37GiB/rank`, `kfd_evicted_ms_delta=0.0`, `zero_rocm_maps=true`):
 
 - **Gate 0/1 (`cc85e697`, ROCm 7.14):** `dsv41_trellismx.hsaco` (`relocs=0`, `v_movrel=0`, `flat_ops=0`, `spill=0v/0s`, `scratch=0B`, `kir verify-graph: 28/28 PASS`); `test deepseek41-trellismx --gpus 0` **29/29 PASS**; `test deepseek41 --gpus 0,1` **PASS**.
 - **Progression (`--profile full --speculator none` & `HIX2_MTP_PROF=1`, `e2240794` → `34bf127c` → `cc85e697`):**
@@ -148,7 +148,7 @@ Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, `backend=kfd_aql`, `p2p_
 
 ## 1C. Mistral-5-Nano (`95B-A7B`, `HI2 v6.2 3.9bpw` + QAD + Vision + MTP)
 
-Measured in quiet-window `BENCHMARKING.md` suites on **`par1-cs25`** (`hix2 --gpus` enumerates `/dev/kfd` `8× Radeon PRO V620` [`0x73a1` / `gfx1030`, zero W7800s present in KFD topology]; Lane B `--gpus 4,5,6,7` for `PR #190` ABBA and Lane A `--gpus 0,1,2,3` for `PRs #184/#185/#189`, loopback `127.0.0.1`, `env -u HIX2_PROF -u HIX2_MTP_PROF`, `--max-seq-len 262144`, `kfd_evicted_ms_delta = 0.0`, `during_pf_stalls = 0`, `zero_rocm_maps = true`).
+Measured in quiet-window `BENCHMARKING.md` suites on an **`8× V620` host** (`hix2 --gpus` enumerates `/dev/kfd` `8× Radeon PRO V620` [`0x73a1` / `gfx1030`, zero W7800s present in KFD topology]; Lane B `--gpus 4,5,6,7` for `PR #190` ABBA and Lane A `--gpus 0,1,2,3` for `PRs #184/#185/#189`, loopback `127.0.0.1`, `env -u HIX2_PROF -u HIX2_MTP_PROF`, `--max-seq-len 262144`, `kfd_evicted_ms_delta = 0.0`, `during_pf_stalls = 0`, `zero_rocm_maps = true`).
 
 ### `TP=4` `262K` ABBA Qualification (`PR #190`, `c086b6c`, `mistral5_hi2_v62_vision.hix2pack`)
 
@@ -204,7 +204,7 @@ Quiet-window `2×2` ABBA (`A1, B1, B2, A2`) comparing `origin/main` baseline `A`
 
 **Host:** `4× Radeon PRO V620` (`gfx1030`) on `4` separate EPYC 7532 root complexes (Gen4 x16, `32 GiB` BARs, no PCIe switch, no KFD GPU↔GPU links, IOMMU in translated `DMA_LAZY` mode). This is a different topology from the reference host behind the `PR #190` tables above, so absolute numbers are **not** comparable across the two. Same host/GPUs for `base` and `head`; fresh server per run; `env -u HIX2_MTP_PROF`; loopback; `--max-seq-len 262144 --max-active-seqs 4`, `kv_cache=fp16`, MTP `k=3`, chunk `2048`; `kfd_evicted_ms_delta = 0` and `zero_rocm_maps = true` in every run.
 
-ABBA (`base, head, head, base`), `base = 6d7f87f` (upstream `main`), `head = e65f83f`, cold prompts (`cached_tokens = 0`), `128`-token greedy generation (**screening-only** — this run omits sustained long-context `c=1` decode and uses `128`-token decode after cold prefill; see the partial switched-host `par1-cs25` verification table below):
+ABBA (`base, head, head, base`), `base = 6d7f87f` (upstream `main`), `head = e65f83f`, cold prompts (`cached_tokens = 0`), `128`-token greedy generation (**screening-only** — this run omits sustained long-context `c=1` decode and uses `128`-token decode after cold prefill; see the partial switched-host `8× V620` verification table below):
 
 | Workload | Metric | `base` runs | `head` runs | Verdict |
 |---|---|---:|---:|---|
@@ -222,16 +222,16 @@ ABBA (`base, head, head, base`), `base = 6d7f87f` (upstream `main`), `head = e65
 - **Determinism caveat:** for prompts `>= 16K` greedy text is not run-to-run reproducible even on `base` (near-tie flips in the sparse indexer path); `1K`, `math512`, `code512` text hashes are identical across all four runs. See the PR for the noise-relative comparison.
 - VRAM: KV pool `1,048,576 → 1,040,960` tokens (`-0.7%`, larger indexer scratch).
 
-### Partial Switched-Host Verification (`par1-cs25`, single-run, non-ABBA; `Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw/model.hix2pack`)
+### Partial Switched-Host Verification (`8× V620` host, single-run, non-ABBA; `Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw/model.hix2pack`)
 
-Quiet-window single-run **partial** serving check on `par1-cs25` (`kfd_evicted_ms_delta = 0.0`, `zero_rocm_maps = true`). **Not a full Stage B `BENCHMARKING.md` qualification:** sustained `16K`/`64K` `c=1` decode, mixed prefill/decode ITL guard, and an ABBA repeat pair were not run in this check, and post-prefill decode after needle verification uses short completions (`ct = 152–192`).
+Quiet-window single-run **partial** serving check on the `8× V620` host (`kfd_evicted_ms_delta = 0.0`, `zero_rocm_maps = true`). **Not a full Stage B `BENCHMARKING.md` qualification:** sustained `16K`/`64K` `c=1` decode, mixed prefill/decode ITL guard, and an ABBA repeat pair were not run in this check, and post-prefill decode after needle verification uses short completions (`ct = 152–192`).
 
 | Config | `[P2P-AUTOTUNE]` Selection | Sustained Decode (`c=1` / `c=4`) | Cold Long-Context Prefill / Decode (needle, `ct = 152–192`) |
 |---|---|---|---|
 | `TP=2 --kv-cache int8` (`131K`) | `p2p_bar/coded_auto` (`1.97 ms` / `23.6 µs`) | `DEC_math512 = 54.51 tok/s` (`p95 = 46.11 ms`) | `COLD_64K = 1,114.83 tok/s` (`dec = 47.47`, **PASS**) |
 | `TP=4` (`262K`, `0xcf,0xd2,0xd5,0xd8`) | `p2p_bar/coded_auto` (`0.72 ms` / `28.3 µs`, `2.17×` vs `p2p_bar/exact`, `15.1×` vs `host_mailbox/exact`) | `DEC_math512 = 105.98 tok/s` (`p50 = 0.04 ms`, `p95 = 21.06 ms`, `p99 = 21.41 ms`), `DEC_code512 = 92.10 tok/s` (`p50 = 17.89 ms`, `p95 = 19.32 ms`, `p99 = 20.93 ms`), `C4_4K agg_e2e = 102.63 tok/s` (`per_req_dec = 37.87 tok/s`, `itl_p50 = 22.14 ms`, `itl_p95 = 104.12 ms`, `itl_max = 181.51 ms`) | `64K = 4,923.47` (`dec = 93.19`, **PASS**), `128K = 4,427.12` (`dec = 97.33`, **PASS**), `200K = 3,810.28` (`dec = 90.35`, **PASS**), `256K = 3,476.39` (`dec = 92.90`, **PASS**) |
 
-### Non-Regression A/B (`PR #300`, `6e26a177` → `5902a609`, `par1-cs25`, `Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw/model.hix2pack`)
+### Non-Regression A/B (`PR #300`, `6e26a177` → `5902a609`, `8× V620` host, `Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw/model.hix2pack`)
 
 Same host (`8× Radeon PRO V620 gfx1030`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap), `env -u HIX2_MTP_PROF`, `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0.0`, `test p2p --gpus 0,1,2,3` **PASS** (`same_pex_switch=true`, `aborts=0`, `rank_diff_bytes=0`, `ev=0 ms`), MTP active (`spec_accept_rate` rose `0.4889 → 0.5037` on `TP=4` and `0.4748 → 0.4806` on `TP=2`):
 
@@ -255,7 +255,7 @@ GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 
 
 ### Prefill & Mixed-Serving Wave 2 (`PR #77`, `093556f`)
 
-#### Radeon PRO V620 (`gfx1030`, solo `GPU 0` on `par1-cs25`, `--max-seq-len 131072 --kv-cache int8 --max-active-seqs 4`, `chunk=768`, `kfd_evicted_ms_delta=0 ms`)
+#### Radeon PRO V620 (`gfx1030`, solo `GPU 0` on the `8× V620` host, `--max-seq-len 131072 --kv-cache int8 --max-active-seqs 4`, `chunk=768`, `kfd_evicted_ms_delta=0 ms`)
 
 | Workload / Metric | Wave 1 (`f15815c` / `cd0e1eb`) | Wave 2 (`093556f`) | Delta |
 |---|---:|---:|---|
@@ -272,7 +272,7 @@ GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 
 | Mixed `1dec_4k+1cold_16k` `pf_rate` / stalls | `536.2 tok/s` / `stalls=511` | **`1335.4 tok/s`** / `stalls=168` | **2.49x prefill**, `-67%` stalls |
 | `test real-qwen4` mega (`3x`, `M=5`) / `NO_MEGA=1` | `11.31–11.37` / `14.31 ms/tok` | `11.36 / 11.38 / 11.39` (**`14.18 ms/tok`** `NO_MEGA`) | `rel_l2=0.000e0`, `4/4` exact, `"15 * 17 = 255.255"` |
 
-#### Radeon RX 7900 XTX (`gfx1100`, solo `GPU 0` on `192.168.1.133`, `kfd_evicted_ms_delta=0 ms`)
+#### Radeon RX 7900 XTX (`gfx1100`, solo `GPU 0` `kfd_evicted_ms_delta=0 ms`)
 
 - **`test real-qwen4` (`3x`):** `prefill=18.73–20.16 ms`, **`decode=6.22 ms/tok` (`160.66 tok/s` median)**, `rel_l2=0.000e0`, `4/4` exact, `"15 * 17 = 255.255"`.
 - **`test real-qwen4 NO_MEGA=1`:** **`prefill=19.88 ms`**, **`decode=8.47 ms/tok` (`118.12 tok/s`)**, `graph_captures=1`, `graph_hits=14`.
@@ -292,7 +292,7 @@ GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 
 
 ### Prefill & Mixed-Serving Wave 1 (`PR #73`, `f15815c` / `cd0e1eb`)
 
-#### Radeon PRO V620 (`gfx1030`, solo `GPU 0` on `par1-cs25`, `--max-seq-len 131072 --kv-cache int8 --max-active-seqs 4`, `kfd_evicted_ms_delta=0 ms`)
+#### Radeon PRO V620 (`gfx1030`, solo `GPU 0` on the `8× V620` host, `--max-seq-len 131072 --kv-cache int8 --max-active-seqs 4`, `kfd_evicted_ms_delta=0 ms`)
 
 | Workload / Metric | `main` (`fb389cf`) | Wave 1 (`cd0e1eb`) | Delta |
 |---|---:|---:|---|
@@ -311,7 +311,7 @@ GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 
 | `test real-qwen4` mega (`M=5`, 3×) | `11.35 ms/tok` (`88.1 tok/s`) | `27.08–27.32 ms` pf, `11.31 / 11.36 / 11.37 ms/tok` (`88.38–87.94 tok/s`) | `rel_l2=0.000e0`, `4/4` exact, `"15 * 17 = 255.255"` |
 | `test real-qwen4 NO_MEGA=1` (`M=5`) | `<= 14.37 ms/tok` | `27.50 ms` pf, **`14.31 ms/tok`** (`69.90 tok/s`) | `rel_l2=0.000e0`, `4/4` exact |
 
-#### Radeon RX 7900 XTX (`gfx1100`, solo `GPU 0` on `192.168.1.133`, `kfd_evicted_ms_delta=0 ms`)
+#### Radeon RX 7900 XTX (`gfx1100`, solo `GPU 0` `kfd_evicted_ms_delta=0 ms`)
 
 - **`test real-qwen4` (w/ tokenizer):** **`prefill=19.29 ms`**, **`decode=6.20 ms/tok` (`161.23 tok/s`)**, `rel_l2=0.000e0`, `4/4` exact, `"15 * 17 = 255.255"` (vs live `main`: `6.64 ms/tok`, `150.69 tok/s`, **+7.0%**).
 - **`test real-qwen4 NO_MEGA=1`:** **`prefill=20.42 ms`**, **`decode=8.62 ms/tok` (`116.02 tok/s`)**, `graph_captures=1`, `graph_hits=14` (vs live `main`: `9.08 ms/tok`, `110.15 tok/s`, **+5.3%**).
@@ -369,7 +369,7 @@ Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`b1_262k`, `a1_128k`, `a
 
 ### RDNA1 `Qwen4` (`TP=2` Offload, `TP=4` `262K`) & Multi-Quant Qualification (`PR #229`, `0c923131`)
 
-Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on `gputest-xl` (`gfx1011`, `model.hix2pack`, loopback `127.0.0.1`, `env -u HIX2_MTP_PROF`, `kfd_evicted_ms_delta = 0 ms`, `zero_rocm_maps = true`) comparing `origin/main` (`77dfaaa`) vs `PR #229` (`e945b21`):
+Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on a `4× V520` host (`gfx1011`, `model.hix2pack`, loopback `127.0.0.1`, `env -u HIX2_MTP_PROF`, `kfd_evicted_ms_delta = 0 ms`, `zero_rocm_maps = true`) comparing `origin/main` (`77dfaaa`) vs `PR #229` (`e945b21`):
 
 - **`TP=2` `262K` Offload ABBA (`--gpus 0,1`, `--kv-cache int8 --no-vision`):** RDNA1 HC sharding (`moe_offload_vram_mb: 3,071 -> 3,363 MiB/rank`, `+292 MiB/rank`), EP deferred unrotate+combine, and short-burst offload guard:
   - Cold prefill (`cached=0`, unique-nonce needle **PASS** on all tiers): `64K` `741.0 ->` **`792.0 tok/s (+6.9%)`**, `128K` `723.5 ->` **`778.5 tok/s (+7.6%)`**, `200K` `711.0 ->` **`761.8 tok/s (+7.1%)`**, `256K` `700.2 ->` **`757.0 tok/s (+8.1%)`**.
@@ -427,7 +427,7 @@ Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on `gp
 - **`hix2 test spec qwen4 qwen4-e2e qwen4-megakernel --gpus 6`:** PASS (`qwen4_mtp_kernels`, `qwen4_mtp_e2e_parity` `24/24` exact greedy match, `qwen4_megakernel` `0/34` diff, `kfd_evicted_ms_delta=0 ms`).
 - **`hix2 test real-qwen4` (`64` tokens, `kfd_evicted_ms_delta=0 ms`):**
   - `HI2 v5` (`--speculator none`): `total_vram=19164 MiB`, `11.33 ms/tok` (`88.25 tok/s`).
-  - `HI2 v5` (`--speculator mtp --mtp-model /home/chenco_adm/models/Qwen4-35B-A3B`): `total_vram=20801 MiB`, `exact=64/64`, `steps=32`, `acc=30/32` (`alpha=0.938`, `1.94 tok/step`), **`10.66 ms/tok` (`93.85 tok/s` vs `87.95 tok/s` megakernel)**.
+  - `HI2 v5` (`--speculator mtp --mtp-model <models-dir>/Qwen4-35B-A3B`): `total_vram=20801 MiB`, `exact=64/64`, `steps=32`, `acc=30/32` (`alpha=0.938`, `1.94 tok/step`), **`10.66 ms/tok` (`93.85 tok/s` vs `87.95 tok/s` megakernel)**.
   - `HI2 v6` (`--speculator none`): `total_vram=19146 MiB`, `17.76 ms/tok` (`56.30 tok/s`).
   - `HI2 v6` (`--speculator auto`, embedded `mtp.*`): `total_vram=20784 MiB`, `exact=64/64`, `steps=31`, `acc=31/31` (`alpha=1.000`, `2.00 tok/step`), **`13.35 ms/tok` (`74.92 tok/s`, `+33.1%` vs baseline)**.
 - **Live `hix2 serve` (`128` tokens × 2 prompts, `kfd_evicted_ms_delta=0 ms`):**
@@ -437,7 +437,7 @@ Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on `gp
 
 ### SoloSpec Phase 1 (`S<=32`, Sparse QSA, Tiled/WMMA LoRA, `PR #236`, `40463e45`)
 
-Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on **RX 7900 XTX (`gfx1100`, `192.168.1.133`)** serving `qwen4-35b-hi2-4bpw.hix2pack` (`--max-seq-len 262144 --kv-cache int8 --no-vision`, `moe_offload_vram_mb=0`, `megakernel=true`, `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`) comparing `--speculator none` (`A`) vs `--speculator solospec q4_nz_b8` (`B`, untrained random-init `r=16` LoRA adapter for zero-eager graph/parity stability):
+Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on **RX 7900 XTX (`gfx1100`)** serving `qwen4-35b-hi2-4bpw.hix2pack` (`--max-seq-len 262144 --kv-cache int8 --no-vision`, `moe_offload_vram_mb=0`, `megakernel=true`, `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`) comparing `--speculator none` (`A`) vs `--speculator solospec q4_nz_b8` (`B`, untrained random-init `r=16` LoRA adapter for zero-eager graph/parity stability):
 
 - **ISA Audit (`gfx1100`, `solospec_kir.hsaco`):** All `6` kernels pass (`<= 48` VGPRs, `0v/0s` spills, `0B` scratch, `0 flat_load_|flat_store_`, `v_wmma_f32_16x16x16_f16` emitted in `lora_down` and `lora_up_add`).
 - **262K ABBA & Needles (`A` AR vs `B` untrained `q4_nz_b8`):**
@@ -499,7 +499,7 @@ Standalone `128K` split-KV needle (`pos=131,072`): `fp16` `needle_cos=1.000000`,
 
 ### `RX 7900 XTX` `262K` Receipts (`PR #227`, `cfb10125` & `PR #233`, `51c8b8cf`)
 
-Measured on **RX 7900 XTX (`gfx1100`, `24 GiB`, `192.168.1.133`)** (`--kv-cache int8 --max-seq-len 262144`, loopback `127.0.0.1`, `env -u HIX2_MTP_PROF`, `kfd_evicted_ms_delta=0 ms`, `zero_rocm_maps=true`):
+Measured on **RX 7900 XTX (`gfx1100`, `24 GiB`)** (`--kv-cache int8 --max-seq-len 262144`, loopback `127.0.0.1`, `env -u HIX2_MTP_PROF`, `kfd_evicted_ms_delta=0 ms`, `zero_rocm_maps=true`):
 
 - **Inkling-2-Mini-3.5bpw (`PR #227` `262K` ABBA `A1/B1/B2/A2`, `chunk=768`, `megakernel=true`):**
   - Decode (`c=1`): `math512 = 99.81 → 99.81 tok/s`, `code512 = 99.40 → 99.02 tok/s`; `c=4` agg: `72.81 → 73.32 tok/s (+0.7%)`; `mixed` during-PF p95: `262.03 → 259.97 ms (+0.8%)`.
@@ -541,7 +541,7 @@ Wave32 tiled `BM=32, BN=256, BK=128, NT=128` `hi2_prefill_a16` (`v_dot2_f32_f16`
 
 ### Experimental RDNA1 (`4× / 2× gfx1011` Navi 12 `8 GiB`, `262K`, `PR #224`)
 
-Measured on `gputest-xl` (`4× Radeon PRO V520 / BC-160`, `8 GiB HBM2/GPU`, `36 CUs`, `max_waves_per_simd=20`, `L2=4 MiB / L3=0`, loopback `127.0.0.1`, `--max-seq-len 262144`, `--kv-cache int8`, `kfd_evicted_ms_delta=0 ms`, `zero_rocm_maps=true`):
+Measured on a `4× V520` host (`4× Radeon PRO V520 / BC-160`, `8 GiB HBM2/GPU`, `36 CUs`, `max_waves_per_simd=20`, `L2=4 MiB / L3=0`, loopback `127.0.0.1`, `--max-seq-len 262144`, `--kv-cache int8`, `kfd_evicted_ms_delta=0 ms`, `zero_rocm_maps=true`):
 
 - **RDNA1 sizing & kernel wins (`PR #224`):** Fixed `weights_per_rank_override` resident MoE accounting and `256 MiB` prefill-scratch headroom for `chunk=768`, reserved Rank-0 DSpark (`+184 MiB` TP>1) + Vision (`+64 MiB`) workspace overhead, skipped unreachable DSpark allocations under strict zero-eager `serve` (`enforce_zero_eager_decode=true`), capped tight-VRAM `VramSeqSnapshot`s to `4`, extended `hix2_moe_prefill_a8_bm16` dispatch up to `16` avg pairs/expert (`1.09–1.13x` on `M<=256` on 36-CU `gfx1011`), and added AQL split-graph capture (`seg_wave` / `seg_wave_post`) for `runPagedBatchedMoeWaves` in `c=4` MoE offload batches.
 - **`TP=4` (`4× gfx1011`, `32 GiB HBM2` total, 100% resident `moe_offload_vram_mb=0`, `megakernel=true`, `chunk=768`):**
@@ -605,7 +605,7 @@ Measured on Radeon PRO V620 (`gfx1030`, 512 GB/s peak GDDR6) with `hix2 bench lf
 
 ### Zero-LDS `DPP` & RDNA3 `VOPD` (`RX 7900 XTX`, `PR #233`, `51c8b8cf`)
 
-Measured on **RX 7900 XTX (`gfx1100`, `192.168.1.133`)** after replacing LDS `ds_swizzle` reductions (`common_ops 1024→0`, `lfm3_block 1076→0`, `inkling2_megakernel 623→0`, `inkling2_batched_decode 376→0`, `inkling2_dspark 136→0`, `inkling2_glue 110→0`, `inkling2_attn 20→0`) with zero-LDS `DPP + v_permlanex16_b32` and checkerboard `v_dual_dot2acc_f32_f16` (`0v/0s` spills, `0B` scratch across `45` `.hsaco` modules on `gfx1011`/`gfx1030`/`gfx1100`, `kfd_evicted_ms_delta=0 ms`):
+Measured on **RX 7900 XTX (`gfx1100`)** after replacing LDS `ds_swizzle` reductions (`common_ops 1024→0`, `lfm3_block 1076→0`, `inkling2_megakernel 623→0`, `inkling2_batched_decode 376→0`, `inkling2_dspark 136→0`, `inkling2_glue 110→0`, `inkling2_attn 20→0`) with zero-LDS `DPP + v_permlanex16_b32` and checkerboard `v_dual_dot2acc_f32_f16` (`0v/0s` spills, `0B` scratch across `45` `.hsaco` modules on `gfx1011`/`gfx1030`/`gfx1100`, `kfd_evicted_ms_delta=0 ms`):
 
 - **`LFM3-Omni-2B` (`128K`, `chunk=768`, `max_seqs=8`, `2×2` ABBA `A1/B1/B2/A2`, partial serving receipt — short decode, `16K`/`64K` PF, `mixed`; `c=1` long-context decode and `c=4` steady-state guard not run):**
   - `math512` `237.06 →` **`238.87 tok/s`** (`+0.8%`), `code512` `236.90 →` **`238.94 tok/s`** (`+0.9%`).
@@ -657,8 +657,8 @@ Measured on **RX 7900 XTX (`gfx1100`, `192.168.1.133`)** after replacing LDS `ds
 
 | Suite / Workload | ISA / Threads | Host | Result |
 |---|---|---|---|
-| `hix2 test vektor1` (`Vektor-1-132M`) | `avx2` / `scalar` | EPYC 7K62 (`par1-cs25`) | `209.17 tok/s` (`avx2`) / `241.57 tok/s` (`scalar`) |
+| `hix2 test vektor1` (`Vektor-1-132M`) | `avx2` / `scalar` | EPYC 7K62 (`8× V620` host) | `209.17 tok/s` (`avx2`) / `241.57 tok/s` (`scalar`) |
 | `hix2 test vektor1` (`Vektor-1-132M`) | `avx2` (`8T`) | Ryzen 7 5800X3D | `216.29 tok/s` |
 | `hix2 test vektor1 --cpu-isa avx512` | `avx512` | AVX2-only hosts | `rc=1` (`error.Unsupported`, no `SIGILL`) |
-| `hix2 test lfm3` (real-weight HF golden) | `avx2` (`16T`) | EPYC 7K62 (`par1-cs25`) | `24` layers, worst `rel_l2=1.094e-3`, `argmax 597 == HF` |
-| `hix2 test qwen4-vision` (HF golden) | `avx2` (`16T`) | EPYC 7K62 (`par1-cs25`) | `after_merger cos=0.999994`, `image.ppm cos=0.999990` |
+| `hix2 test lfm3` (real-weight HF golden) | `avx2` (`16T`) | EPYC 7K62 (`8× V620` host) | `24` layers, worst `rel_l2=1.094e-3`, `argmax 597 == HF` |
+| `hix2 test qwen4-vision` (HF golden) | `avx2` (`16T`) | EPYC 7K62 (`8× V620` host) | `after_merger cos=0.999994`, `image.ppm cos=0.999990` |

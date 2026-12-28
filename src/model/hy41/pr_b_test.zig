@@ -154,7 +154,7 @@ test "DFly2.1 KV-Share key list, lossless greedy verify, bonus token, and --spec
 }
 
 test "Hy41KernelSet count and layer dispatch plan" {
-    try std.testing.expectEqual(@as(usize, 40), hy_runner.Hy41KernelSet.kernelCount());
+    try std.testing.expectEqual(@as(usize, 58), hy_runner.Hy41KernelSet.kernelCount());
     const cfg = makeHy41Config();
     var steps: [20]hy_runner.LayerStep = undefined;
 

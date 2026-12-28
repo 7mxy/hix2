@@ -6,6 +6,7 @@
 #include "hix2_common.h"
 #include "hix2_kir_mall.h"
 #include "hix2_kir_math.h"
+#include "hix2_kir_mma.h"
 #include "hix2_kir_reduce.h"
 #include "hix2_kir_tiles.h"
 
@@ -182,8 +183,9 @@ void hix2_hy41_bf16_gemm(Hix2Hy41DenseArgs a) {
     }
 }
 
-// True 2D register-tiled BF16 GEMM (BM=64 x BN=64, 4x4/thread, K_TILE=16, 8.3 KiB LDS).
-// Zero wave_sum_f32! 8x less HBM W traffic vs BM=8, 8x fewer LDS reads vs RN=1.
+// True 2D register-tiled BF16 GEMM (BM=64 x BN=64, 4x4/thread, K_TILE=32, 4.5 KiB LDS).
+// In-tile warp-4 dynamic INT8 quantization + Wave32 sdot4 (kir_dot4_i8) + ds_read_b128!
+// Zero extra kernel launches, zero extra scratch, handles full BF16 range (1e-38..3e38).
 // Grid: ((n_out + 63) / 64, (m_tokens + 63) / 64, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256)
 void hix2_hy41_bf16_gemm_bm64n64(Hix2Hy41DenseArgs a) {
@@ -198,8 +200,10 @@ void hix2_hy41_bf16_gemm_bm64n64(Hix2Hy41DenseArgs a) {
     const bool has_bias = (a.flags & 4u) != 0u && a.bias_va != 0ull;
     const bool x_f32 = (a.flags & 8u) != 0u;
 
-    __shared__ float s_x[16][65];
-    __shared__ float s_w[16][65];
+    __shared__ __attribute__((aligned(16))) uint32_t s_x[16][64];
+    __shared__ __attribute__((aligned(16))) uint32_t s_w[16][64];
+    __shared__ float s_xsc[64];
+    __shared__ float s_wsc[64];
     float acc[4][4];
     #pragma unroll
     for (uint32_t i = 0u; i < 4u; ++i) {
@@ -207,50 +211,196 @@ void hix2_hy41_bf16_gemm_bm64n64(Hix2Hy41DenseArgs a) {
         for (uint32_t j = 0u; j < 4u; ++j) acc[i][j] = 0.0f;
     }
 
+    auto pack_i8x4 = [](float v0, float v1, float v2, float v3, float inv_sc) -> uint32_t {
+        const int32_t q0 = static_cast<int32_t>(fminf(fmaxf(rintf(v0 * inv_sc), -127.0f), 127.0f));
+        const int32_t q1 = static_cast<int32_t>(fminf(fmaxf(rintf(v1 * inv_sc), -127.0f), 127.0f));
+        const int32_t q2 = static_cast<int32_t>(fminf(fmaxf(rintf(v2 * inv_sc), -127.0f), 127.0f));
+        const int32_t q3 = static_cast<int32_t>(fminf(fmaxf(rintf(v3 * inv_sc), -127.0f), 127.0f));
+        return (static_cast<uint32_t>(q0) & 0xFFu) |
+               ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+               ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+               ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+    };
+
     G_CPTR(uint16_t) w_base = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va);
     G_CPTR(uint16_t) x_base16 = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va);
     G_CPTR(float) x_base32 = reinterpret_cast<G_CPTR(float)>(a.x_va);
-    const uint32_t k_tiles = (a.k_in + 15u) >> 4;
+    const bool fast_k = ((a.k_in & 63u) == 0u) && (((a.w_va | a.x_va) & 15ull) == 0ull);
+    const uint32_t r_ld = tid >> 2;   // 0..63
+    const uint32_t kq_ld = tid & 3u;  // 0..3 (16 elems = 4 int8x4 words per thread, 64 elems per row!)
+    const uint32_t gm_ld = m0 + r_ld;
+    const uint32_t gn_ld = n0 + r_ld;
+    const uint32_t k_tiles = (a.k_in + 63u) >> 6;
+    const uint32_t k_vec8 = a.k_in >> 3;
+    G_CPTR(hix2_kir::kir_u32x4) w_v4 = reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(w_base);
+    G_CPTR(uint4) x_v4 = reinterpret_cast<G_CPTR(uint4)>(x_base16);
 
+    #pragma unroll 1
     for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
-        const uint32_t k_base = kt << 4;
-        // Cooperative load: 64 x 16 = 1024 elems across 256 threads (4 elems/thread).
-        #pragma unroll
-        for (uint32_t u = 0u; u < 4u; ++u) {
-            const uint32_t idx = tid + u * 256u;
-            const uint32_t r = idx >> 4;   // 0..63
-            const uint32_t rk = idx & 15u; // 0..15
-            const uint32_t k = k_base + rk;
-            const uint32_t gm = m0 + r;
-            const uint32_t gn = n0 + r;
-            float xv = 0.0f;
-            if (gm < a.m_tokens && k < a.k_in) {
-                const uint64_t off = static_cast<uint64_t>(gm) * a.k_in + k;
-                xv = x_f32 ? x_base32[off] : (x_bf16 ? hix2_bf16_bits2f(x_base16[off]) : hix2_kir::f16_bits_to_f32(x_base16[off]));
+        if (fast_k) {
+            const uint32_t kv0 = (kt << 3) + kq_ld;
+            // Issue BOTH W and X global loads up front so memory latency overlaps cleanly!
+            hix2_kir::kir_u32x4 w0 = { 0u, 0u, 0u, 0u }, w1 = { 0u, 0u, 0u, 0u };
+            uint4 q0 = make_uint4(0u, 0u, 0u, 0u), q1 = make_uint4(0u, 0u, 0u, 0u);
+            if (gn_ld < a.n_out) {
+                const uint64_t row_v = static_cast<uint64_t>(gn_ld) * k_vec8;
+                w0 = hix2_kir::kir_load_u32x4_slc(w_v4 + row_v + kv0);
+                w1 = hix2_kir::kir_load_u32x4_slc(w_v4 + row_v + kv0 + 4u);
             }
-            s_x[rk][r] = xv;
-            float wv = 0.0f;
-            if (gn < a.n_out && k < a.k_in) {
-                wv = hix2_bf16_bits2f(w_base[static_cast<uint64_t>(gn) * a.k_in + k]);
+            if (gm_ld < a.m_tokens && !x_f32) {
+                const uint64_t row_v = static_cast<uint64_t>(gm_ld) * k_vec8;
+                q0 = x_v4[row_v + kv0];
+                q1 = x_v4[row_v + kv0 + 4u];
             }
-            s_w[rk][r] = wv;
+            {
+                float wf[16];
+                float wmax = 0.0f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    wf[2u * i + 0u] = hix2_bf16_bits2f(static_cast<uint16_t>(w0[i] & 0xFFFFu));
+                    wf[2u * i + 1u] = hix2_bf16_bits2f(static_cast<uint16_t>(w0[i] >> 16));
+                    wf[8u + 2u * i + 0u] = hix2_bf16_bits2f(static_cast<uint16_t>(w1[i] & 0xFFFFu));
+                    wf[8u + 2u * i + 1u] = hix2_bf16_bits2f(static_cast<uint16_t>(w1[i] >> 16));
+                    wmax = fmaxf(wmax, fmaxf(
+                        fmaxf(fabsf(wf[2u * i + 0u]), fabsf(wf[2u * i + 1u])),
+                        fmaxf(fabsf(wf[8u + 2u * i + 0u]), fabsf(wf[8u + 2u * i + 1u]))));
+                }
+                wmax = fmaxf(wmax, hix2_shfl_xor_f32<2>(wmax));
+                wmax = fmaxf(wmax, hix2_shfl_xor_f32<1>(wmax));
+                const float wsc = (wmax > 0.0f) ? (wmax * (1.0f / 127.0f)) : 0.0f;
+                const float winv = (wsc > 0.0f) ? (1.0f / wsc) : 0.0f;
+                s_w[kq_ld * 2u + 0u][r_ld] = (winv > 0.0f) ? pack_i8x4(wf[0], wf[1], wf[2], wf[3], winv) : 0u;
+                s_w[kq_ld * 2u + 1u][r_ld] = (winv > 0.0f) ? pack_i8x4(wf[4], wf[5], wf[6], wf[7], winv) : 0u;
+                s_w[8u + kq_ld * 2u + 0u][r_ld] = (winv > 0.0f) ? pack_i8x4(wf[8], wf[9], wf[10], wf[11], winv) : 0u;
+                s_w[8u + kq_ld * 2u + 1u][r_ld] = (winv > 0.0f) ? pack_i8x4(wf[12], wf[13], wf[14], wf[15], winv) : 0u;
+                if (kq_ld == 0u) s_wsc[r_ld] = wsc;
+            }
+            {
+                float xf[16] = {};
+                float xmax = 0.0f;
+                if (x_f32) {
+                    if (gm_ld < a.m_tokens) {
+                        G_CPTR(float4) xf4 = reinterpret_cast<G_CPTR(float4)>(x_base32 + static_cast<uint64_t>(gm_ld) * a.k_in);
+                        const float4 a0 = xf4[kv0 * 2u], a1 = xf4[kv0 * 2u + 1u];
+                        const float4 b0 = xf4[(kv0 + 4u) * 2u], b1 = xf4[(kv0 + 4u) * 2u + 1u];
+                        xf[0]=a0.x; xf[1]=a0.y; xf[2]=a0.z; xf[3]=a0.w; xf[4]=a1.x; xf[5]=a1.y; xf[6]=a1.z; xf[7]=a1.w;
+                        xf[8]=b0.x; xf[9]=b0.y; xf[10]=b0.z; xf[11]=b0.w; xf[12]=b1.x; xf[13]=b1.y; xf[14]=b1.z; xf[15]=b1.w;
+                        #pragma unroll
+                        for (uint32_t i = 0u; i < 16u; ++i) xmax = fmaxf(xmax, fabsf(xf[i]));
+                    }
+                } else {
+                    const uint32_t rw0[4] = { q0.x, q0.y, q0.z, q0.w };
+                    const uint32_t rw1[4] = { q1.x, q1.y, q1.z, q1.w };
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        const uint16_t a0 = static_cast<uint16_t>(rw0[i] & 0xFFFFu), a1 = static_cast<uint16_t>(rw0[i] >> 16);
+                        const uint16_t b0 = static_cast<uint16_t>(rw1[i] & 0xFFFFu), b1 = static_cast<uint16_t>(rw1[i] >> 16);
+                        xf[2u * i + 0u] = x_bf16 ? hix2_bf16_bits2f(a0) : hix2_kir::f16_bits_to_f32(a0);
+                        xf[2u * i + 1u] = x_bf16 ? hix2_bf16_bits2f(a1) : hix2_kir::f16_bits_to_f32(a1);
+                        xf[8u + 2u * i + 0u] = x_bf16 ? hix2_bf16_bits2f(b0) : hix2_kir::f16_bits_to_f32(b0);
+                        xf[8u + 2u * i + 1u] = x_bf16 ? hix2_bf16_bits2f(b1) : hix2_kir::f16_bits_to_f32(b1);
+                        xmax = fmaxf(xmax, fmaxf(
+                            fmaxf(fabsf(xf[2u * i + 0u]), fabsf(xf[2u * i + 1u])),
+                            fmaxf(fabsf(xf[8u + 2u * i + 0u]), fabsf(xf[8u + 2u * i + 1u]))));
+                    }
+                }
+                xmax = fmaxf(xmax, hix2_shfl_xor_f32<2>(xmax));
+                xmax = fmaxf(xmax, hix2_shfl_xor_f32<1>(xmax));
+                const float xsc = (xmax > 0.0f) ? (xmax * (1.0f / 127.0f)) : 0.0f;
+                const float xinv = (xsc > 0.0f) ? (1.0f / xsc) : 0.0f;
+                s_x[kq_ld * 2u + 0u][r_ld] = (xinv > 0.0f) ? pack_i8x4(xf[0], xf[1], xf[2], xf[3], xinv) : 0u;
+                s_x[kq_ld * 2u + 1u][r_ld] = (xinv > 0.0f) ? pack_i8x4(xf[4], xf[5], xf[6], xf[7], xinv) : 0u;
+                s_x[8u + kq_ld * 2u + 0u][r_ld] = (xinv > 0.0f) ? pack_i8x4(xf[8], xf[9], xf[10], xf[11], xinv) : 0u;
+                s_x[8u + kq_ld * 2u + 1u][r_ld] = (xinv > 0.0f) ? pack_i8x4(xf[12], xf[13], xf[14], xf[15], xinv) : 0u;
+                if (kq_ld == 0u) s_xsc[r_ld] = xsc;
+            }
+        } else {
+            const uint32_t kb0 = (kt << 6) + (kq_ld << 3);
+            {
+                float wf[16] = {};
+                float wmax = 0.0f;
+                if (gn_ld < a.n_out) {
+                    const uint64_t row = static_cast<uint64_t>(gn_ld) * a.k_in;
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        if (kb0 + i < a.k_in) { wf[i] = hix2_bf16_bits2f(w_base[row + kb0 + i]); wmax = fmaxf(wmax, fabsf(wf[i])); }
+                        if (kb0 + 32u + i < a.k_in) { wf[8u + i] = hix2_bf16_bits2f(w_base[row + kb0 + 32u + i]); wmax = fmaxf(wmax, fabsf(wf[8u + i])); }
+                    }
+                }
+                wmax = fmaxf(wmax, hix2_shfl_xor_f32<2>(wmax));
+                wmax = fmaxf(wmax, hix2_shfl_xor_f32<1>(wmax));
+                const float wsc = (wmax > 0.0f) ? (wmax * (1.0f / 127.0f)) : 0.0f;
+                const float winv = (wsc > 0.0f) ? (1.0f / wsc) : 0.0f;
+                s_w[kq_ld * 2u + 0u][r_ld] = (winv > 0.0f) ? pack_i8x4(wf[0], wf[1], wf[2], wf[3], winv) : 0u;
+                s_w[kq_ld * 2u + 1u][r_ld] = (winv > 0.0f) ? pack_i8x4(wf[4], wf[5], wf[6], wf[7], winv) : 0u;
+                s_w[8u + kq_ld * 2u + 0u][r_ld] = (winv > 0.0f) ? pack_i8x4(wf[8], wf[9], wf[10], wf[11], winv) : 0u;
+                s_w[8u + kq_ld * 2u + 1u][r_ld] = (winv > 0.0f) ? pack_i8x4(wf[12], wf[13], wf[14], wf[15], winv) : 0u;
+                if (kq_ld == 0u) s_wsc[r_ld] = wsc;
+            }
+            {
+                float xf[16] = {};
+                float xmax = 0.0f;
+                if (gm_ld < a.m_tokens) {
+                    const uint64_t row = static_cast<uint64_t>(gm_ld) * a.k_in;
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        if (kb0 + i < a.k_in) {
+                            xf[i] = x_f32 ? x_base32[row + kb0 + i] : (x_bf16 ? hix2_bf16_bits2f(x_base16[row + kb0 + i]) : hix2_kir::f16_bits_to_f32(x_base16[row + kb0 + i]));
+                            xmax = fmaxf(xmax, fabsf(xf[i]));
+                        }
+                        if (kb0 + 32u + i < a.k_in) {
+                            xf[8u + i] = x_f32 ? x_base32[row + kb0 + 32u + i] : (x_bf16 ? hix2_bf16_bits2f(x_base16[row + kb0 + 32u + i]) : hix2_kir::f16_bits_to_f32(x_base16[row + kb0 + 32u + i]));
+                            xmax = fmaxf(xmax, fabsf(xf[8u + i]));
+                        }
+                    }
+                }
+                xmax = fmaxf(xmax, hix2_shfl_xor_f32<2>(xmax));
+                xmax = fmaxf(xmax, hix2_shfl_xor_f32<1>(xmax));
+                const float xsc = (xmax > 0.0f) ? (xmax * (1.0f / 127.0f)) : 0.0f;
+                const float xinv = (xsc > 0.0f) ? (1.0f / xsc) : 0.0f;
+                s_x[kq_ld * 2u + 0u][r_ld] = (xinv > 0.0f) ? pack_i8x4(xf[0], xf[1], xf[2], xf[3], xinv) : 0u;
+                s_x[kq_ld * 2u + 1u][r_ld] = (xinv > 0.0f) ? pack_i8x4(xf[4], xf[5], xf[6], xf[7], xinv) : 0u;
+                s_x[8u + kq_ld * 2u + 0u][r_ld] = (xinv > 0.0f) ? pack_i8x4(xf[8], xf[9], xf[10], xf[11], xinv) : 0u;
+                s_x[8u + kq_ld * 2u + 1u][r_ld] = (xinv > 0.0f) ? pack_i8x4(xf[12], xf[13], xf[14], xf[15], xinv) : 0u;
+                if (kq_ld == 0u) s_xsc[r_ld] = xsc;
+            }
         }
         __syncthreads();
 
+        int32_t t_acc[4][4];
         #pragma unroll
-        for (uint32_t rk = 0u; rk < 16u; ++rk) {
-            const float x0 = s_x[rk][tm * 4u + 0u];
-            const float x1 = s_x[rk][tm * 4u + 1u];
-            const float x2 = s_x[rk][tm * 4u + 2u];
-            const float x3 = s_x[rk][tm * 4u + 3u];
-            const float w0 = s_w[rk][tn * 4u + 0u];
-            const float w1 = s_w[rk][tn * 4u + 1u];
-            const float w2 = s_w[rk][tn * 4u + 2u];
-            const float w3 = s_w[rk][tn * 4u + 3u];
-            acc[0][0] = fmaf(x0, w0, acc[0][0]); acc[0][1] = fmaf(x0, w1, acc[0][1]); acc[0][2] = fmaf(x0, w2, acc[0][2]); acc[0][3] = fmaf(x0, w3, acc[0][3]);
-            acc[1][0] = fmaf(x1, w0, acc[1][0]); acc[1][1] = fmaf(x1, w1, acc[1][1]); acc[1][2] = fmaf(x1, w2, acc[1][2]); acc[1][3] = fmaf(x1, w3, acc[1][3]);
-            acc[2][0] = fmaf(x2, w0, acc[2][0]); acc[2][1] = fmaf(x2, w1, acc[2][1]); acc[2][2] = fmaf(x2, w2, acc[2][2]); acc[2][3] = fmaf(x2, w3, acc[2][3]);
-            acc[3][0] = fmaf(x3, w0, acc[3][0]); acc[3][1] = fmaf(x3, w1, acc[3][1]); acc[3][2] = fmaf(x3, w2, acc[3][2]); acc[3][3] = fmaf(x3, w3, acc[3][3]);
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) t_acc[i][j] = 0;
+        }
+        #pragma unroll
+        for (uint32_t kp = 0u; kp < 16u; ++kp) {
+            const uint4 xv = *reinterpret_cast<const uint4*>(&s_x[kp][tm * 4u]);
+            const uint4 wv = *reinterpret_cast<const uint4*>(&s_w[kp][tn * 4u]);
+            t_acc[0][0] = hix2_kir::kir_dot4_i8(xv.x, wv.x, t_acc[0][0]);
+            t_acc[0][1] = hix2_kir::kir_dot4_i8(xv.x, wv.y, t_acc[0][1]);
+            t_acc[0][2] = hix2_kir::kir_dot4_i8(xv.x, wv.z, t_acc[0][2]);
+            t_acc[0][3] = hix2_kir::kir_dot4_i8(xv.x, wv.w, t_acc[0][3]);
+            t_acc[1][0] = hix2_kir::kir_dot4_i8(xv.y, wv.x, t_acc[1][0]);
+            t_acc[1][1] = hix2_kir::kir_dot4_i8(xv.y, wv.y, t_acc[1][1]);
+            t_acc[1][2] = hix2_kir::kir_dot4_i8(xv.y, wv.z, t_acc[1][2]);
+            t_acc[1][3] = hix2_kir::kir_dot4_i8(xv.y, wv.w, t_acc[1][3]);
+            t_acc[2][0] = hix2_kir::kir_dot4_i8(xv.z, wv.x, t_acc[2][0]);
+            t_acc[2][1] = hix2_kir::kir_dot4_i8(xv.z, wv.y, t_acc[2][1]);
+            t_acc[2][2] = hix2_kir::kir_dot4_i8(xv.z, wv.z, t_acc[2][2]);
+            t_acc[2][3] = hix2_kir::kir_dot4_i8(xv.z, wv.w, t_acc[2][3]);
+            t_acc[3][0] = hix2_kir::kir_dot4_i8(xv.w, wv.x, t_acc[3][0]);
+            t_acc[3][1] = hix2_kir::kir_dot4_i8(xv.w, wv.y, t_acc[3][1]);
+            t_acc[3][2] = hix2_kir::kir_dot4_i8(xv.w, wv.z, t_acc[3][2]);
+            t_acc[3][3] = hix2_kir::kir_dot4_i8(xv.w, wv.w, t_acc[3][3]);
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const float sx = s_xsc[tm * 4u + i];
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                acc[i][j] = fmaf(static_cast<float>(t_acc[i][j]), sx * s_wsc[tn * 4u + j], acc[i][j]);
+            }
         }
         __syncthreads();
     }

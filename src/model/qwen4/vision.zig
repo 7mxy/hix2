@@ -11,6 +11,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -94,17 +95,23 @@ pub const Qwen4VisionKernels = struct {
         const qv = try lfm3_runner.loadModule(allocator, io, device, hsaco_dir, "qwen4_vision");
         const lv = try lfm3_runner.loadModule(allocator, io, device, hsaco_dir, "lfm3_vision");
         const lb = try lfm3_runner.loadModule(allocator, io, device, hsaco_dir, "lfm3_block");
-        return .{
-            .vit_gemm = try device.getKernel(qv, "hix2_qwen4_vit_gemm_f16"),
-            .vit_pos_add = try device.getKernel(qv, "hix2_qwen4_vit_pos_add_f16"),
-            .vit_qkv_rope = try device.getKernel(qv, "hix2_qwen4_vit_qkv_rope_f16"),
-            .vit_attn = try device.getKernel(qv, "hix2_qwen4_vit_attn_f16"),
-            .embed_inject = try device.getKernel(qv, "hix2_qwen4_embed_inject_f16"),
-            .layernorm = try device.getKernel(lb, "hix2_lfm3_layernorm_f16"),
-            .nv12 = try device.getKernel(lv, "hix2_lfm3_nv12_to_rgb"),
-            .resize_h = try device.getKernel(lv, "hix2_lfm3_resize_h"),
-            .resize_v = try device.getKernel(lv, "hix2_lfm3_resize_v_patchify"),
-        };
+        var out: Qwen4VisionKernels = undefined;
+        try kernel_bundle.loadRequiredInto(&out, device, qv, .{
+            .vit_gemm = "hix2_qwen4_vit_gemm_f16",
+            .vit_pos_add = "hix2_qwen4_vit_pos_add_f16",
+            .vit_qkv_rope = "hix2_qwen4_vit_qkv_rope_f16",
+            .vit_attn = "hix2_qwen4_vit_attn_f16",
+            .embed_inject = "hix2_qwen4_embed_inject_f16",
+        });
+        try kernel_bundle.loadRequiredInto(&out, device, lb, .{
+            .layernorm = "hix2_lfm3_layernorm_f16",
+        });
+        try kernel_bundle.loadRequiredInto(&out, device, lv, .{
+            .nv12 = "hix2_lfm3_nv12_to_rgb",
+            .resize_h = "hix2_lfm3_resize_h",
+            .resize_v = "hix2_lfm3_resize_v_patchify",
+        });
+        return out;
     }
 };
 

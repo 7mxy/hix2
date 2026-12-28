@@ -35,6 +35,10 @@ pub const AceMusicWeights = struct {
     final_adaln: dit.timestep.Linear,
     patch_out: dit.timestep.Linear,
     blocks: []const dit.block.DitBlockWeights,
+    /// Optional linear VAE decoder projection `[audio_channels, latent_dim]`.
+    vae_proj_w: ?[]const f32 = null,
+    /// Optional linear VAE decoder bias `[audio_channels]`.
+    vae_proj_b: ?[]const f32 = null,
 };
 
 pub const AceMusicPipeline = struct {
@@ -55,6 +59,13 @@ pub const AceMusicPipeline = struct {
         if (weights.time_mlp.fc2.out_dim != h) return Error.InvalidConfig;
         const blk_cfg = blockConfig(&cfg);
         for (weights.blocks) |*bw| try bw.validate(blk_cfg);
+        if (weights.vae_proj_w) |vw| {
+            const expected_vw = std.math.mul(usize, cfg.audio_channels, cfg.latent_dim) catch return Error.InvalidConfig;
+            if (vw.len != expected_vw) return Error.BufferSizeMismatch;
+        }
+        if (weights.vae_proj_b) |vb| {
+            if (weights.vae_proj_w == null or vb.len != cfg.audio_channels) return Error.BufferSizeMismatch;
+        }
         return .{ .cfg = cfg, .weights = weights };
     }
 
@@ -264,17 +275,30 @@ pub const AceMusicPipeline = struct {
         const l_dim: usize = self.cfg.latent_dim;
         for (0..num_audio_frames) |i| {
             const lf = @min((i * latent_frames) / @max(num_audio_frames, 1), latent_frames - 1);
-            for (0..channels) |ch| {
-                var acc: f32 = 0.0;
-                var c_idx: usize = ch;
-                var count: usize = 0;
-                while (c_idx < l_dim) : (c_idx += channels) {
-                    acc += latents[c_idx * latent_frames + lf];
-                    count += 1;
+            if (self.weights.vae_proj_w) |vw| {
+                for (0..channels) |ch| {
+                    var acc: f32 = if (self.weights.vae_proj_b) |vb| vb[ch] else 0.0;
+                    const row = vw[ch * l_dim .. (ch + 1) * l_dim];
+                    for (0..l_dim) |ld| {
+                        acc += row[ld] * latents[ld * latent_frames + lf];
+                    }
+                    const val = std.math.tanh(acc);
+                    if (!std.math.isFinite(val)) return Error.NonFiniteOutput;
+                    pcm[i * channels + ch] = val;
                 }
-                const val = if (count > 0) std.math.tanh(acc / @as(f32, @floatFromInt(count))) else 0.0;
-                if (!std.math.isFinite(val)) return Error.NonFiniteOutput;
-                pcm[i * channels + ch] = val;
+            } else {
+                for (0..channels) |ch| {
+                    var acc: f32 = 0.0;
+                    var c_idx: usize = ch;
+                    var count: usize = 0;
+                    while (c_idx < l_dim) : (c_idx += channels) {
+                        acc += latents[c_idx * latent_frames + lf];
+                        count += 1;
+                    }
+                    const val = if (count > 0) std.math.tanh(acc / @as(f32, @floatFromInt(count))) else 0.0;
+                    if (!std.math.isFinite(val)) return Error.NonFiniteOutput;
+                    pcm[i * channels + ch] = val;
+                }
             }
         }
         return pcm;

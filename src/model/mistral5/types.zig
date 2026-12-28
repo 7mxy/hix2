@@ -4,6 +4,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
@@ -457,117 +458,138 @@ pub fn loadKernelsEx(
     const v5_mod = if (!load_fitq2) try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco") else null;
     const v6_mod = if (!load_fitq2) try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco") else null;
 
-    var k = Kernels{
-        .wide_embed_init = try device.getKernel(m5_mod, "hix2_mistral5_wide_embed_init_f16"),
-        .wide_embed_init_i8 = try device.getKernel(m5_mod, "hix2_mistral5_wide_embed_init_i8"),
-        .embed_inject = try device.getKernel(m5_mod, "hix2_mistral5_embed_inject_f16"),
-        .wide_read_rmsnorm = try device.getKernel(m5_mod, "hix2_mistral5_wide_read_rmsnorm_f16"),
-        .wide_read_rmsnorm_fwht = try device.getKernel(m5_mod, "hix2_mistral5_wide_read_rmsnorm_fwht_i8"),
-        .wide_write = try device.getKernel(m5_mod, "hix2_mistral5_wide_write_f16"),
-        .wide_write_steered = try device.getKernel(m5_mod, "hix2_mistral5_wide_write_steered_f16"),
-        .vec_add_f32 = try device.getKernel(m5_mod, "hix2_mistral5_vec_add_f32"),
-        .wide_write_v4 = try device.getKernel(m5_mod, "hix2_mistral5_wide_write_v4_f16"),
-        .clamped_relu2 = try device.getKernel(m5_mod, "hix2_mistral5_clamped_relu2_f16"),
-        .clamped_relu2_fwht = try device.getKernel(m5_mod, "hix2_mistral5_clamped_relu2_fwht_i8"),
-        .layernorm = try device.getKernel(m5_mod, "hix2_mistral5_layernorm_f16"),
-        .rmsnorm_add = try device.getKernel(m5_mod, "hix2_mistral5_rmsnorm_add_f16"),
-        .mtp_prep = try device.getKernel(m5_mod, "hix2_mistral5_mtp_prep_f16"),
-        .gdp_conv4_silu = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv4_silu_f16"),
-        .gdp_conv4_silu_banked = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv4_silu_banked_f16"),
-        .gdp_conv4_silu_2d = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv4_silu_2d_f16"),
-        .gdp_conv_state_commit = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv_state_commit_f16"),
-        .gdp_conv4_silu_batch = try device.getKernel(m5_mod, "hix2_mistral5_gdp_conv4_silu_batch_f16"),
-        .gdp_step = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_f32"),
-        .gdp_step_banked = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_banked_f32"),
-        .gdp_step_split = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_split_f32"),
-        .gdp_prefill_prep = try device.getKernel(m5_mod, "hix2_mistral5_gdp_prefill_prep_f32"),
-        .gdp_step_prefill = try device.getKernel(m5_mod, "hix2_mistral5_gdp_step_prefill_f32"),
-        .gdp_norm_gate = try device.getKernel(m5_mod, "hix2_mistral5_gdp_norm_gate_f16"),
-        .dsa_kv_commit = try device.getKernel(m5_mod, "hix2_mistral5_dsa_kv_commit_f16"),
-        .dsa_kv_commit_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_kv_commit_i8"),
-        .dsa_idx_scores = try device.getKernel(m5_mod, "hix2_mistral5_dsa_idx_scores_f16"),
-        .dsa_idx_scores_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_idx_scores_i8"),
-        .dsa_idx_topk = try device.getKernel(m5_mod, "hix2_mistral5_dsa_idx_topk_select"),
-        .dsa_mqa_decode_splitk = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_decode_splitk_f16"),
-        .dsa_mqa_decode_splitk_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_decode_splitk_i8"),
-        .dsa_mqa_decode_4h = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_decode_4h_f16"),
-        .dsa_mqa_decode_4h_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_decode_4h_i8"),
-        .dsa_mqa_reduce = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_reduce_f16"),
-        .dsa_mqa_prefill = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_prefill_f16"),
-        .dsa_mqa_prefill_i8 = try device.getKernel(m5_mod, "hix2_mistral5_dsa_mqa_prefill_i8"),
-        .dsa_kv_resolve_meta = try device.getKernel(m5_mod, "hix2_mistral5_dsa_kv_resolve_meta"),
-        .dsa_kv_copy_misses = try device.getKernel(m5_mod, "hix2_mistral5_dsa_kv_copy_misses"),
-        .sigmoid_topk_route = try device.getKernel(m5_mod, "hix2_mistral5_sigmoid_topk_route"),
-        .mxfp_moe_sort_1cta = try device.getKernel(m5_mod, "hix2_mistral5_mxfp_moe_sort_1cta"),
-        .moe_weighted_reduce = try device.getKernel(m5_mod, "hix2_mistral5_moe_weighted_reduce_f16"),
-        .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
-        .dense_gemv_m8 = try device.getKernel(common_mod, "hix2_dense_gemv_f16_m8"),
-        .dense_gemv_smalln = try device.getKernel(common_mod, "hix2_dense_gemv_f16_smalln"),
-        .dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod),
-        .argmax_val = try device.getKernel(common_mod, "hix2_softcap_argmax_val_f32"),
-        .argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32"),
-        .argmax_final = try device.getKernel(common_mod, "hix2_softcap_argmax_final_f32"),
-        .sample_logits = try device.getKernel(common_mod, "hix2_sample_logits_f32"),
-        .copy_bytes_u32 = try device.getKernel(common_mod, "hix2_copy_bytes_u32"),
-        .mxfp4_quant_act_i8 = try device.getKernel(mxfp_mod, "hix2_mxfp4_quant_act_i8"),
-        .mxfp4_moe_gemv_f16 = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemv_f16"),
-        .mxfp4_moe_w4a8_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_w4a8_gemv"),
-        .mxfp4_moe_gemm_f16 = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemm_f16"),
-        .glp = try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir),
-    };
+    var k: Kernels = undefined;
+    {
+        const info = @typeInfo(Kernels).@"struct";
+        inline for (info.field_names, info.field_types) |fname, FType| {
+            if (@typeInfo(FType) == .optional) @field(k, fname) = null;
+        }
+    }
+    k.vocab_head = .{};
+    k.fitq2 = .{};
+
+    try kernel_bundle.loadRequiredInto(&k, device, m5_mod, .{
+        .wide_embed_init = "hix2_mistral5_wide_embed_init_f16",
+        .wide_embed_init_i8 = "hix2_mistral5_wide_embed_init_i8",
+        .embed_inject = "hix2_mistral5_embed_inject_f16",
+        .wide_read_rmsnorm = "hix2_mistral5_wide_read_rmsnorm_f16",
+        .wide_read_rmsnorm_fwht = "hix2_mistral5_wide_read_rmsnorm_fwht_i8",
+        .wide_write = "hix2_mistral5_wide_write_f16",
+        .wide_write_steered = "hix2_mistral5_wide_write_steered_f16",
+        .vec_add_f32 = "hix2_mistral5_vec_add_f32",
+        .wide_write_v4 = "hix2_mistral5_wide_write_v4_f16",
+        .clamped_relu2 = "hix2_mistral5_clamped_relu2_f16",
+        .clamped_relu2_fwht = "hix2_mistral5_clamped_relu2_fwht_i8",
+        .layernorm = "hix2_mistral5_layernorm_f16",
+        .rmsnorm_add = "hix2_mistral5_rmsnorm_add_f16",
+        .mtp_prep = "hix2_mistral5_mtp_prep_f16",
+        .gdp_conv4_silu = "hix2_mistral5_gdp_conv4_silu_f16",
+        .gdp_conv4_silu_banked = "hix2_mistral5_gdp_conv4_silu_banked_f16",
+        .gdp_conv4_silu_2d = "hix2_mistral5_gdp_conv4_silu_2d_f16",
+        .gdp_conv_state_commit = "hix2_mistral5_gdp_conv_state_commit_f16",
+        .gdp_conv4_silu_batch = "hix2_mistral5_gdp_conv4_silu_batch_f16",
+        .gdp_step = "hix2_mistral5_gdp_step_f32",
+        .gdp_step_banked = "hix2_mistral5_gdp_step_banked_f32",
+        .gdp_step_split = "hix2_mistral5_gdp_step_split_f32",
+        .gdp_prefill_prep = "hix2_mistral5_gdp_prefill_prep_f32",
+        .gdp_step_prefill = "hix2_mistral5_gdp_step_prefill_f32",
+        .gdp_norm_gate = "hix2_mistral5_gdp_norm_gate_f16",
+        .dsa_kv_commit = "hix2_mistral5_dsa_kv_commit_f16",
+        .dsa_kv_commit_i8 = "hix2_mistral5_dsa_kv_commit_i8",
+        .dsa_idx_scores = "hix2_mistral5_dsa_idx_scores_f16",
+        .dsa_idx_scores_i8 = "hix2_mistral5_dsa_idx_scores_i8",
+        .dsa_idx_topk = "hix2_mistral5_dsa_idx_topk_select",
+        .dsa_mqa_decode_splitk = "hix2_mistral5_dsa_mqa_decode_splitk_f16",
+        .dsa_mqa_decode_splitk_i8 = "hix2_mistral5_dsa_mqa_decode_splitk_i8",
+        .dsa_mqa_decode_4h = "hix2_mistral5_dsa_mqa_decode_4h_f16",
+        .dsa_mqa_decode_4h_i8 = "hix2_mistral5_dsa_mqa_decode_4h_i8",
+        .dsa_mqa_reduce = "hix2_mistral5_dsa_mqa_reduce_f16",
+        .dsa_mqa_prefill = "hix2_mistral5_dsa_mqa_prefill_f16",
+        .dsa_mqa_prefill_i8 = "hix2_mistral5_dsa_mqa_prefill_i8",
+        .dsa_kv_resolve_meta = "hix2_mistral5_dsa_kv_resolve_meta",
+        .dsa_kv_copy_misses = "hix2_mistral5_dsa_kv_copy_misses",
+        .sigmoid_topk_route = "hix2_mistral5_sigmoid_topk_route",
+        .mxfp_moe_sort_1cta = "hix2_mistral5_mxfp_moe_sort_1cta",
+        .moe_weighted_reduce = "hix2_mistral5_moe_weighted_reduce_f16",
+    });
+    try kernel_bundle.loadRequiredInto(&k, device, common_mod, .{
+        .dense_gemv = "hix2_dense_gemv_f16",
+        .dense_gemv_m8 = "hix2_dense_gemv_f16_m8",
+        .dense_gemv_smalln = "hix2_dense_gemv_f16_smalln",
+        .argmax_val = "hix2_softcap_argmax_val_f32",
+        .argmax_part = "hix2_softcap_argmax_part_f32",
+        .argmax_final = "hix2_softcap_argmax_final_f32",
+        .sample_logits = "hix2_sample_logits_f32",
+        .copy_bytes_u32 = "hix2_copy_bytes_u32",
+    });
+    try kernel_bundle.loadRequiredInto(&k, device, mxfp_mod, .{
+        .mxfp4_quant_act_i8 = "hix2_mxfp4_quant_act_i8",
+        .mxfp4_moe_gemv_f16 = "hix2_mxfp4_moe_gemv_f16",
+        .mxfp4_moe_w4a8_gemv = "hix2_mxfp4_moe_w4a8_gemv",
+        .mxfp4_moe_gemm_f16 = "hix2_mxfp4_moe_gemm_f16",
+    });
+    k.dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod);
+    k.glp = try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir);
     if (!load_fitq2) {
-        const m5_v5 = v5_mod.?;
-        const m5_v6 = v6_mod.?;
-        k.v5_fwht_quant = try device.getKernel(m5_v5, "hix2_v5_fwht_quant_i8");
-        k.v5_fwht_quant_multirow = try device.getKernel(m5_v5, "hix2_v5_fwht_quant_i8_multirow");
-        k.v6_gemv_a8 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8");
-        k.v6_gemv_a8_cta_sk4 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_cta_sk4");
-        k.v6_gemv_a8_m4 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_m4");
-        k.v6_gemv_a8_m6 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_m6");
-        k.v6_gemv_a8_m8 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_m8");
-        k.v6_gemv_a8_grouped = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_grouped");
-        k.v6_gemv_a8_cid18_soa_m4 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_cid18_soa_m4");
-        k.v6_gemv_a8_cid18_soa_m8 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_cid18_soa_m8");
-        k.v6_gemv_a8_cid18_soa_grouped = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_cid18_soa_grouped");
-        k.v6_gemv_a8_cid2_soa_m4 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_cid2_soa_m4");
-        k.v6_gemv_a8_cid2_soa_m8 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_cid2_soa_m8");
-        k.v6_gemv_a8_cid2_soa_grouped = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_cid2_soa_grouped");
-        k.v6_gemv_a8_cid5_soa_m4 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_cid5_soa_m4");
-        k.v6_gemv_a8_cid5_soa_m8 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_cid5_soa_m8");
-        k.v6_gemv_a8_cid5_soa_grouped = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_cid5_soa_grouped");
-        k.v6_gemv_a8_plain8_soa_m4 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_plain8_soa_m4");
-        k.v6_gemv_a8_plain8_soa_m8 = try device.getKernel(m5_v6, "hix2_v6_gemv_a8_plain8_soa_m8");
-        k.v6_gemm_a8 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8");
-        k.v6_gemm_a8_bm16 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm16");
-        k.v6_gemm_a8_bm64 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm64");
-        k.v6_gemm_a8_bm32_bn128 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm32_bn128");
-        k.v6_gemm_a8_bm32_bn128_plain8 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm32_bn128_plain8");
-        k.v6_gemm_a8_bm32_bn128_cid9 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm32_bn128_cid9");
-        k.v6_gemm_a8_bm64_bn128 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm64_bn128");
-        k.v6_gemm_a8_bm64_bn128_plain8 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm64_bn128_plain8");
-        k.v6_gemm_a8_bm64_bn128_cid9 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm64_bn128_cid9");
-        k.v6_gemm_a8_bm64_bn128_cid18 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm64_bn128_cid18");
-        k.v6_gemm_a8_bm64_bn128_cid2 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm64_bn128_cid2");
-        k.v6_gemm_a8_bm64_bn128_cid5 = try device.getKernel(m5_v6, "hix2_v6_gemm_a8_bm64_bn128_cid5");
+        try kernel_bundle.loadOptionalInto(&k, device, v5_mod.?, .{
+            .v5_fwht_quant = "hix2_v5_fwht_quant_i8",
+            .v5_fwht_quant_multirow = "hix2_v5_fwht_quant_i8_multirow",
+        }, .require_on_rocm);
+        try kernel_bundle.loadOptionalInto(&k, device, v6_mod.?, .{
+            .v6_gemv_a8 = "hix2_v6_gemv_a8",
+            .v6_gemv_a8_cta_sk4 = "hix2_v6_gemv_a8_cta_sk4",
+            .v6_gemv_a8_m4 = "hix2_v6_gemv_a8_m4",
+            .v6_gemv_a8_m6 = "hix2_v6_gemv_a8_m6",
+            .v6_gemv_a8_m8 = "hix2_v6_gemv_a8_m8",
+            .v6_gemv_a8_grouped = "hix2_v6_gemv_a8_grouped",
+            .v6_gemv_a8_cid18_soa_m4 = "hix2_v6_gemv_a8_cid18_soa_m4",
+            .v6_gemv_a8_cid18_soa_m8 = "hix2_v6_gemv_a8_cid18_soa_m8",
+            .v6_gemv_a8_cid18_soa_grouped = "hix2_v6_gemv_a8_cid18_soa_grouped",
+            .v6_gemv_a8_cid2_soa_m4 = "hix2_v6_gemv_a8_cid2_soa_m4",
+            .v6_gemv_a8_cid2_soa_m8 = "hix2_v6_gemv_a8_cid2_soa_m8",
+            .v6_gemv_a8_cid2_soa_grouped = "hix2_v6_gemv_a8_cid2_soa_grouped",
+            .v6_gemv_a8_cid5_soa_m4 = "hix2_v6_gemv_a8_cid5_soa_m4",
+            .v6_gemv_a8_cid5_soa_m8 = "hix2_v6_gemv_a8_cid5_soa_m8",
+            .v6_gemv_a8_cid5_soa_grouped = "hix2_v6_gemv_a8_cid5_soa_grouped",
+            .v6_gemv_a8_plain8_soa_m4 = "hix2_v6_gemv_a8_plain8_soa_m4",
+            .v6_gemv_a8_plain8_soa_m8 = "hix2_v6_gemv_a8_plain8_soa_m8",
+            .v6_gemm_a8 = "hix2_v6_gemm_a8",
+            .v6_gemm_a8_bm16 = "hix2_v6_gemm_a8_bm16",
+            .v6_gemm_a8_bm64 = "hix2_v6_gemm_a8_bm64",
+            .v6_gemm_a8_bm32_bn128 = "hix2_v6_gemm_a8_bm32_bn128",
+            .v6_gemm_a8_bm32_bn128_plain8 = "hix2_v6_gemm_a8_bm32_bn128_plain8",
+            .v6_gemm_a8_bm32_bn128_cid9 = "hix2_v6_gemm_a8_bm32_bn128_cid9",
+            .v6_gemm_a8_bm64_bn128 = "hix2_v6_gemm_a8_bm64_bn128",
+            .v6_gemm_a8_bm64_bn128_plain8 = "hix2_v6_gemm_a8_bm64_bn128_plain8",
+            .v6_gemm_a8_bm64_bn128_cid9 = "hix2_v6_gemm_a8_bm64_bn128_cid9",
+            .v6_gemm_a8_bm64_bn128_cid18 = "hix2_v6_gemm_a8_bm64_bn128_cid18",
+            .v6_gemm_a8_bm64_bn128_cid2 = "hix2_v6_gemm_a8_bm64_bn128_cid2",
+            .v6_gemm_a8_bm64_bn128_cid5 = "hix2_v6_gemm_a8_bm64_bn128_cid5",
+        }, .require_on_rocm);
     } else {
         k.fitq2 = try fitq_loader_common.Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir);
         const fitq2_mod = hal.ModuleHandle{ .dev_idx = dev_idx, .idx = k.fitq2.quant_a8_blk128.module_idx };
-        k.clamped_relu2_fitq2_quant_a8_blk128 = device.getKernel(fitq2_mod, "hix2_clamped_relu2_fitq2_quant_a8_blk128") catch null;
+        try kernel_bundle.loadOptionalInto(&k, device, fitq2_mod, .{
+            .clamped_relu2_fitq2_quant_a8_blk128 = "hix2_clamped_relu2_fitq2_quant_a8_blk128",
+        }, .allow_missing);
     }
-    k.qwen4_moe_sort_tiles_1cta = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_sort_tiles_1cta");
-    k.qwen4_moe_group_small_m = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_group_small_m");
-    k.vocab_head = if (!load_fitq2)
-        (if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "vocab_head.hsaco")) |vh_mod| .{
-            .loaded = true,
-            .quant_a16 = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_quant_a16"),
-            .nt1_stage = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt1_stage"),
-            .nt2_stage = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt2_stage"),
-            .nt3_scatter = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt3_scatter"),
-            .nt4_scatter = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_nt4_scatter"),
-            .gather = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_gather"),
-        } else |_| .{})
-    else
-        .{};
+    try kernel_bundle.loadOptionalInto(&k, device, qmoe_mod, .{
+        .qwen4_moe_sort_tiles_1cta = "hix2_qwen4_moe_sort_tiles_1cta",
+        .qwen4_moe_group_small_m = "hix2_qwen4_moe_group_small_m",
+    }, .require_on_rocm);
+    if (!load_fitq2) {
+        if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "vocab_head.hsaco")) |vh_mod| {
+            k.vocab_head.loaded = true;
+            try kernel_bundle.loadRequiredInto(&k.vocab_head, device, vh_mod, .{
+                .quant_a16 = "hix2_kir_vocab_lm_head_quant_a16",
+                .nt1_stage = "hix2_kir_vocab_lm_head_nt1_stage",
+                .nt2_stage = "hix2_kir_vocab_lm_head_nt2_stage",
+                .nt3_scatter = "hix2_kir_vocab_lm_head_nt3_scatter",
+                .nt4_scatter = "hix2_kir_vocab_lm_head_nt4_scatter",
+                .gather = "hix2_kir_vocab_lm_head_gather",
+            });
+        } else |_| {}
+    }
     return k;
 }
 

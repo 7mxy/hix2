@@ -345,6 +345,7 @@ pub const Forward = struct {
 };
 
 const Expert = struct {
+    local_id: u32,
     gate_up: fitq.ResolvedMatrixPlan,
     down: fitq.ResolvedMatrixPlan,
 
@@ -378,6 +379,7 @@ pub const LayerPlan = struct {
             const global_id: u32 = @intCast(local_id * tp.moe_ep_world + tp.moe_ep_rank);
             const records = try weights.fitq2ExpertRecords(&src, mc, layer, global_id);
             expert.* = .{
+                .local_id = @intCast(local_id),
                 .gate_up = try fitq.ResolvedMatrixPlan.resolve(records.gate_up, .full, fitq.v2_codec_opts),
                 .down = try fitq.ResolvedMatrixPlan.resolve(records.down, .full, fitq.v2_codec_opts),
             };
@@ -400,6 +402,20 @@ pub const LayerPlan = struct {
     pub fn deinit(self: *LayerPlan) void {
         self.allocator.free(self.experts);
         self.* = undefined;
+    }
+
+    pub fn stageByHeat(self: *LayerPlan, global_order: []const u32) !void {
+        var local_order: [512]u32 = undefined;
+        if (self.experts.len > local_order.len) return error.InvalidFitq2ExpertOrder;
+        const ids = local_order[0..self.experts.len];
+        try selectLocalExpertOrder(global_order, self.ep_rank, self.ep_world, ids);
+
+        var offsets: [512]usize = undefined;
+        for (self.experts, 0..) |expert, index| offsets[expert.local_id] = index;
+        const reordered = try self.allocator.alloc(Expert, self.experts.len);
+        defer self.allocator.free(reordered);
+        for (reordered, ids) |*expert, id| expert.* = self.experts[offsets[id]];
+        @memcpy(self.experts, reordered);
     }
 
     pub fn pageBytes(self: *const LayerPlan) !usize {
@@ -445,16 +461,17 @@ pub const LayerPlan = struct {
         const down_descs = try self.allocator.alloc(abi.Hix2FitqDesc, self.experts.len);
         defer self.allocator.free(down_descs);
         var host_experts: u32 = 0;
-        for (gate_up_descs, down_descs, 0..) |*gu, *down, i| {
-            const eid: u32 = @intCast(i);
-            const address = pager.getExpertActiveSlotVa(layer_idx, eid) orelse host: {
+        for (self.experts, 0..) |expert, page_idx| {
+            const page_id: u32 = @intCast(page_idx);
+            const address = pager.getExpertActiveSlotVa(layer_idx, page_id) orelse host: {
                 host_experts += 1;
-                break :host pager.getExpertRamSlabGpuVa(layer_idx, eid);
+                break :host pager.getExpertRamSlabGpuVa(layer_idx, page_id);
             };
             if (address == 0) return error.MissingFitq2ExpertGpuAddress;
-            const meta = pager.getExpertMeta(layer_idx, eid);
-            gu.* = meta.makeDescFitqW13(address);
-            down.* = meta.makeDescFitqW2(address);
+            const meta = pager.getExpertMeta(layer_idx, page_id);
+            // Keep descriptor indices in the router's EP order even when placement is reordered.
+            gate_up_descs[expert.local_id] = meta.makeDescFitqW13(address);
+            down_descs[expert.local_id] = meta.makeDescFitqW2(address);
         }
         const gate_up = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_up_descs), 64);
         const down = try arena.allocUpload(device, std.mem.sliceAsBytes(down_descs), 64);
@@ -463,6 +480,10 @@ pub const LayerPlan = struct {
         if (pager.canUsePrefillDualStage()) {
             const stage_gate_up = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_up_descs), 64);
             const stage_down = try arena.allocUpload(device, std.mem.sliceAsBytes(down_descs), 64);
+            const ids = try self.allocator.alloc(u32, self.experts.len);
+            defer self.allocator.free(ids);
+            for (self.experts, ids) |expert, *id| id.* = expert.local_id;
+            try pager.attachPrefillDescIds(layer_idx, ids);
             pager.attachLayerDescTables(layer_idx, arena.buf, stage_gate_up.offset, arena.buf, stage_down.offset);
             stage_gate_up_va = stage_gate_up.va;
             stage_down_va = stage_down.va;
@@ -524,3 +545,27 @@ pub const LayerPlan = struct {
         try plan.copyOutSignsBytes(self.allocator, sign_out);
     }
 };
+
+fn selectLocalExpertOrder(global: []const u32, rank: u32, world: u32, out: []u32) !void {
+    if (world == 0 or rank >= world or global.len > 512 or global.len != out.len * world) return error.InvalidFitq2ExpertOrder;
+    var seen: std.StaticBitSet(512) = .empty;
+    var n: usize = 0;
+    for (global) |global_id| {
+        if (global_id >= global.len or seen.isSet(global_id)) return error.InvalidFitq2ExpertOrder;
+        seen.set(global_id);
+        if (global_id % world == rank) {
+            out[n] = global_id / world;
+            n += 1;
+        }
+    }
+}
+
+test "FITQ2 expert heat order keeps striped EP routing IDs" {
+    const order = [_]u32{ 7, 4, 1, 2, 3, 0, 6, 5 };
+    var out: [2]u32 = undefined;
+    try selectLocalExpertOrder(&order, 0, 4, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, &out);
+    try selectLocalExpertOrder(&order, 2, 4, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, &out);
+    try std.testing.expectError(error.InvalidFitq2ExpertOrder, selectLocalExpertOrder(&.{ 7, 4, 1, 2, 3, 0, 6, 4 }, 0, 4, &out));
+}

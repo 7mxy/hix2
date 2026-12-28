@@ -447,6 +447,7 @@ pub fn ExpertPager(comptime Format: type) type {
             pool: vpage.VirtualPagePool,
             metas: []Format.ExpertMeta = &.{},
             cached_slot_va: []u64,
+            prefill_desc_ids: []u32 = &.{},
             active_slot_va: []u64,
             outlier_vas: []u64,
             tables: Format.DescTables = .{},
@@ -1439,6 +1440,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 lp.pinned_eids.deinit(self.allocator);
                 lp.prefetched_eids.deinit(self.allocator);
                 self.allocator.free(lp.cached_slot_va);
+                if (lp.prefill_desc_ids.len > 0) self.allocator.free(lp.prefill_desc_ids);
                 self.allocator.free(lp.active_slot_va);
                 self.allocator.free(lp.outlier_vas);
                 if (lp.metas.len > 0) self.allocator.free(lp.metas);
@@ -1842,10 +1844,11 @@ pub fn ExpertPager(comptime Format: type) type {
             var cold_idx: usize = 0;
             for (0..self.num_experts) |eid_u| {
                 const eid: u32 = @intCast(eid_u);
+                const desc_id = if (lp.prefill_desc_ids.len > 0) lp.prefill_desc_ids[eid_u] else eid;
                 const outlier_va = lp.outlier_vas[eid_u];
                 if (outlier_va != 0) {
                     if (lp.cached_slot_va[eid_u] != outlier_va) {
-                        try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, outlier_va, &last_write);
+                        try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], desc_id, outlier_va, &last_write);
                         lp.cached_slot_va[eid_u] = outlier_va;
                         lp.active_slot_va[eid_u] = outlier_va;
                     }
@@ -1856,7 +1859,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 if (e.tier == .vram and e.transfer == .idle) {
                     const slot_va = lp.pool.vramSlotVa(e.vram_slot);
                     if (lp.cached_slot_va[eid_u] != slot_va) {
-                        try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, slot_va, &last_write);
+                        try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], desc_id, slot_va, &last_write);
                         lp.cached_slot_va[eid_u] = slot_va;
                         lp.active_slot_va[eid_u] = slot_va;
                     }
@@ -1876,7 +1879,7 @@ pub fn ExpertPager(comptime Format: type) type {
                         .nbytes = @intCast(copy_nb),
                         .flags = 0,
                     });
-                    try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, slot_va, &last_write);
+                    try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], desc_id, slot_va, &last_write);
                     lp.cached_slot_va[eid_u] = slot_va;
                     lp.active_slot_va[eid_u] = slot_va;
                 } else {
@@ -1889,7 +1892,7 @@ pub fn ExpertPager(comptime Format: type) type {
                         .nbytes = @intCast(copy_nb),
                         .flags = 0,
                     });
-                    try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, stage_va, &last_write);
+                    try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], desc_id, stage_va, &last_write);
                     // Force decode promotions to rewrite descs back to permanent VRAM, while
                     // keeping active_slot_va live for formats that construct mat views per dispatch.
                     lp.cached_slot_va[eid_u] = 0;
@@ -3612,6 +3615,23 @@ pub const MoeExpertPager = struct {
         core.dual_stage_base_va = .{ vram.va, vram.va + bank_bytes };
         core.dual_stage_vram_buf = vram;
         core.dual_stage_blit_buf = blit;
+    }
+
+    /// Descriptor indices follow routing IDs even when the fixed pages are placed by heat.
+    pub fn attachPrefillDescIds(self: *MoeExpertPager, layer_idx: usize, ids: []const u32) !void {
+        const core = &self.core;
+        if (layer_idx >= core.num_layers or ids.len != core.num_experts) return error.InvalidArgs;
+        const lp = &core.layers[layer_idx];
+        if (lp.prefill_desc_ids.len > 0) return error.AlreadyStaged;
+        var seen = try std.DynamicBitSet.initEmpty(core.allocator, ids.len);
+        defer seen.deinit();
+        var identity = true;
+        for (ids, 0..) |id, pos| {
+            if (id >= ids.len or seen.isSet(id)) return error.InvalidArgs;
+            seen.set(id);
+            identity = identity and id == pos;
+        }
+        if (!identity) lp.prefill_desc_ids = try core.allocator.dupe(u32, ids);
     }
 
     pub fn drainAllPoolsAndUnpin(self: *MoeExpertPager) !void {

@@ -2434,6 +2434,7 @@ fn testDeepSeekFitq2RoutedExpert(
 
         if (util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_stage_prefill) orelse "0")) {
             var duplicated = [_]@TypeOf(sample.experts[0]){ sample.experts[0], sample.experts[0] };
+            duplicated[0].local_id = 1;
             var staged_plan = sample;
             staged_plan.experts = &duplicated;
             const staged_pages: [3]usize = @splat(page_bytes[0]);
@@ -2446,19 +2447,26 @@ fn testDeepSeekFitq2RoutedExpert(
                 bank.* = try staged_plan.uploadStaticBank(device, &scratch, pager, li);
                 if (bank.host_experts != 1 or pager.isExpertResidentInVram(li, 1)) return error.InvalidExpertMemoryTier;
             }
-            for (&local_routes) |*route| if (route.* == 0) {
-                route.* = 1;
-            };
-            const cold_routes = try scratch.allocUpload(device, std.mem.asBytes(&local_routes), 64);
             const staged_output = try scratch.alloc(bytes, 128);
             try pager.beginPrefillColdStage(0);
             for (banks, 0..) |bank, li| {
                 if (li + 1 < banks.len) try pager.beginPrefillColdStage(li + 1);
                 try pager.waitPrefillColdStage(li, q);
+                const cold_va = pager.getExpertActiveSlotVa(li, 1) orelse return error.InvalidExpertMemoryTier;
+                const expected_descs = pager.getExpertMeta(li, 1);
+                const staged_descs = bank.staged();
+                for ([_]u64{ staged_descs.gate_up_descs_va, staged_descs.down_descs_va }, [_]u64{
+                    expected_descs.makeDescFitqW13(cold_va).qdata_va,
+                    expected_descs.makeDescFitqW2(cold_va).qdata_va,
+                }) |va, expected_va| {
+                    var desc: abi.Hix2FitqDesc = undefined;
+                    try device.copyD2H(std.mem.asBytes(&desc), scratch.buf, @intCast(va - scratch.buf.va));
+                    if (desc.qdata_va != expected_va) return error.VerificationFailed;
+                }
                 @memset(grouped_vram, 0);
                 try scratch.copyIn(device, staged_output, std.mem.sliceAsBytes(grouped_vram));
-                try tiles.sort(device, q, sort, cold_routes.va, m, tk, bank.n_experts_local);
-                try prefill.submit(device, q, bank.staged(), inputs_dev.va, cold_routes.va, staged_output.va, m, tk, hidden, inter, mc.swiglu_limit, tiles);
+                try tiles.sort(device, q, sort, local_routes_dev.va, m, tk, bank.n_experts_local);
+                try prefill.submit(device, q, staged_descs, inputs_dev.va, local_routes_dev.va, staged_output.va, m, tk, hidden, inter, mc.swiglu_limit, tiles);
                 try pager.releasePrefillColdStage(li, q);
                 try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
                 try device.waitSignal(q, sig, 5_000_000_000);
@@ -2466,7 +2474,7 @@ fn testDeepSeekFitq2RoutedExpert(
                 if (!std.mem.eql(u16, grouped_host, grouped_vram) or pager.getExpertActiveSlotVa(li, 1) != null) return error.VerificationFailed;
             }
             try pager.drainPrefillColdStage(q);
-            try out.print("[PASS] DS4.1 FITQ2 staged group M={d} K={d}: exact against pinned RAM across three layers and two VRAM banks\n", .{ m, tk });
+            try out.print("[PASS] DS4.1 FITQ2 staged group M={d} K={d}: swapped IDs mapped to their staged pages and matched pinned RAM\n", .{ m, tk });
             try out.flush();
         }
     }

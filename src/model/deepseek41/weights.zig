@@ -2786,12 +2786,24 @@ pub fn loadFromPathEx(
     };
     var fitq2_expert_vram: usize = 0;
     if (qmode == .fitq2) {
+        const HeatOrder = []const []const u32;
+        var heat_order: ?std.json.Parsed(HeatOrder) = null;
+        defer if (heat_order) |order| order.deinit();
+        if (util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER")) |path| {
+            const json = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024));
+            defer allocator.free(json);
+            heat_order = try std.json.parseFromSlice(HeatOrder, allocator, json, .{});
+            if (heat_order.?.value.len != fitq2_expert_plans.len) return error.InvalidFitq2ExpertOrder;
+            if (tp_rank == 0) try out_log.print("[dsv41-fitq2] preferring hot experts for static VRAM placement\n", .{});
+        }
+
         const page_bytes = try allocator.alloc(usize, fitq2_expert_plans.len);
         defer allocator.free(page_bytes);
         var max_page_bytes: usize = 0;
         for (fitq2_expert_plans, page_bytes, 0..) |*layer, *bytes, li| {
             layer.* = try fitq2_experts.LayerPlan.resolve(allocator, fitq2_src_store, &mc, plan, @intCast(li));
             fitq2_layers_planned += 1;
+            if (heat_order) |order| try layer.stageByHeat(order.value[li]);
             bytes.* = try layer.pageBytes();
             max_page_bytes = @max(max_page_bytes, bytes.*);
         }

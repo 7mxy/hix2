@@ -3926,6 +3926,298 @@ fn mistral5CanOffloadMoe(info: *const mistral5_weights.PackVramInfo, full_weight
         info.non_moe_weights_bytes_per_rank < full_weights;
 }
 
+fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anytype) !void {
+    const c = opts.common;
+    const pp_w = c.pp_world;
+    const tp_w = c.tp_world;
+    if (tp_w == 0 or tp_w > abi.HIX2_TP_MAX_WORLD) {
+        try out.print("Error: mistral5 supports TP=1..{d} per PP stage (got {d})\n", .{ abi.HIX2_TP_MAX_WORLD, tp_w });
+        return error.InvalidArgs;
+    }
+    if (c.topo.num_gpus < tp_w * pp_w or c.gpu_ids.len < tp_w * pp_w) {
+        try out.print("Error: TP={d} x PP={d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{
+            tp_w,
+            pp_w,
+            tp_w * pp_w,
+            c.topo.num_gpus,
+            c.gpu_ids.len,
+        });
+        return error.InvalidArgs;
+    }
+    if (c.speculator_mode != .none and c.speculator_mode != .auto) {
+        try out.print("Error: --speculator {s} is not supported with PP={d}; pass --speculator none\n", .{ @tagName(c.speculator_mode), pp_w });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.mtp_steps_explicit or c.mtp_model_spec != null or c.dflash2_model_spec != null or c.solospec_adapter_spec != null or
+        c.solospec_lossy_topk > 0 or c.solospec_litetree != .auto or c.solospec_block != .auto)
+    {
+        try out.print("Error: external speculator / --mtp-steps flags are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.moe_offload_pct != null or c.moe_ssd_cache != null or c.spill_dir != null or c.kv_host_tokens > 0) {
+        try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir / --kv-host-tokens are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.steer_file != null or c.steer_alpha != null or c.steer_layers != null or c.steer_allow_hook_mismatch) {
+        try out.print("Error: --steer-file / --steer-alpha / --steer-layers / --steer-allow-hook-mismatch are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.spotlight or c.spotlight_head_path != null) {
+        try out.print("Error: --spotlight / --spotlight-head are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (opts.kv_o1_opts) |ko| {
+        if (ko.mode != .off) {
+            try out.print("Error: --kv-o1 {s} is not supported with mistral5 PP={d}; omit it or use PP=1\n", .{ @tagName(ko.mode), pp_w });
+            try out.flush();
+            return error.InvalidArgs;
+        }
+    }
+    if (c.speculator_mode == .auto) {
+        try out.print("[hix2-pp] note: --speculator auto falls back to speculator=none under mistral5 PP={d}\n", .{pp_w});
+        try out.flush();
+    }
+    if (!c.no_vision) {
+        try out.print("[hix2-pp] note: vision is not yet supported under mistral5 PP={d}; disabling vision tower (--no-vision)\n", .{pp_w});
+        try out.flush();
+    }
+    const info0 = try mistral5_weights.readPackVramInfoForStage(c.allocator, c.io, pfp, tp_w, null);
+    const total_blocks: u32 = if (info0.n_blocks > 0) info0.n_blocks else info0.n_gdp + info0.n_dsa;
+    const plan = try pp_coord.validateAndPlan(total_blocks, tp_w, pp_w, c.gpu_ids, .{}, c.pp_splits_csv);
+
+    const m5_types = @import("../model/mistral5/types.zig");
+    const m5_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), info0.mc.max_position_embeddings));
+    const m5_chunk_env = std.c.getenv("HIX2_M5_CHUNK");
+    const m5_chunk: u32 = if (m5_chunk_env) |raw|
+        parseMistral5ChunkOverride(std.mem.sliceTo(raw, 0)).chunk
+    else if (c.prefill_chunk_opt) |pc|
+        @intCast(std.math.clamp(pc, 64, 4096))
+    else
+        512;
+    const m5_max_seqs: usize = std.math.clamp(c.max_active_seqs, 1, mistral5_engine.max_batch_slots);
+    const wide_s: usize = @max(@as(usize, 1), info0.mc.wide_residual_streams);
+    const act_slot_bytes: usize = @as(usize, m5_chunk) * wide_s * @as(usize, info0.mc.hidden_size) * 2;
+    const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
+    const m5_res_toks: u32 = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (m5_max_seq > 65_536) 65_536 else 0;
+
+    const mesh = try c.allocator.create(pp_coord.StageChannelMesh);
+    var mesh_owned_by_coord = false;
+    errdefer if (!mesh_owned_by_coord) c.allocator.destroy(mesh);
+    mesh.* = try pp_coord.StageChannelMesh.init(
+        c.allocator,
+        c.io,
+        c.device,
+        c.hsaco_dir,
+        pp_w,
+        tp_w,
+        act_slot_bytes,
+        .device_uncached,
+        false,
+    );
+    errdefer if (!mesh_owned_by_coord) mesh.deinit();
+
+    // Auto KV mode probes after StageChannelMesh.init so channel VRAM allocations are accounted for.
+    const m5_kv_mode: m5_types.KvCacheMode = opts.kv_cache_mode_opt orelse blk_kv: {
+        var fp16_fits_all = true;
+        for (plan.slice(), 0..) |st, si| {
+            const dev_base: u32 = @intCast(si * tp_w);
+            const sub_topo = try pp_coord.subTopology(c.topo, dev_base, tp_w);
+            const info_s = try mistral5_weights.readPackVramInfoForStage(c.allocator, c.io, pfp, tp_w, st);
+            const probe_cfg = mistral5_engine.EngineConfig{
+                .max_seq_len = m5_max_seq,
+                .max_chunk = m5_chunk,
+                .max_active_seqs = m5_max_seqs,
+                .served_model_name = c.served_model_name,
+                .kv_mode = .fp16,
+                .kv_resident_tokens = if (info_s.n_dsa > 0) m5_res_toks else 0,
+                .use_mtp = false,
+                .no_vision = true,
+                .enforce_zero_eager_decode = true,
+                .stage = st,
+            };
+            const fp16_br = mistral5_engine.estimateVramBreakdown(&info_s, probe_cfg, tp_w);
+            const budget = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, fp16_br.total_bytes);
+            if (fp16_br.total_bytes > budget) {
+                fp16_fits_all = false;
+                break;
+            }
+        }
+        break :blk_kv if (fp16_fits_all) .fp16 else .int8_per32;
+    };
+
+    try out.print(
+        "[hix2-pp] mistral5 topology TP={d}xPP={d} transport={s} peer_mapped_all={} micro_chunk={d} slot_bytes={d} splits=",
+        .{ tp_w, pp_w, @tagName(mesh.transport_summary), mesh.peer_mapped_all, m5_chunk, act_slot_bytes },
+    );
+    for (plan.slice(), 0..) |st, si| {
+        if (si > 0) try out.writeAll(",");
+        try out.print("{d}", .{st.layerCount()});
+    }
+    try out.writeAll("\n");
+    try out.flush();
+
+    var stage_devs: [pp_plan.MAX_PP_WORLD]pp_coord.StageDeviceView = undefined;
+    var stage_handles: [pp_plan.MAX_PP_WORLD]pp_coord.StageHandle = undefined;
+    var stage_inited: usize = 0;
+    var coord_owns_stages = false;
+    defer if (!coord_owns_stages) {
+        for (0..stage_inited) |si| stage_handles[si].deinit();
+    };
+
+    for (plan.slice(), 0..) |st, si| {
+        const dev_base: u32 = @intCast(si * tp_w);
+        const sub_topo = try pp_coord.subTopology(c.topo, dev_base, tp_w);
+        const sub_gpus = try plan.stageGpus(c.gpu_ids, @intCast(si));
+        stage_devs[si] = try pp_coord.StageDeviceView.init(c.device, dev_base, tp_w);
+        const sdev = stage_devs[si].asHal();
+
+        const info_s = try mistral5_weights.readPackVramInfoForStage(c.allocator, c.io, pfp, tp_w, st);
+        var ecfg = mistral5_engine.EngineConfig{
+            .max_seq_len = m5_max_seq,
+            .max_chunk = m5_chunk,
+            .max_active_seqs = m5_max_seqs,
+            .served_model_name = c.served_model_name,
+            .kv_mode = m5_kv_mode,
+            .kv_resident_tokens = if (info_s.n_dsa > 0) m5_res_toks else 0,
+            .use_mtp = false,
+            .no_vision = true,
+            .enforce_zero_eager_decode = true,
+            .stage = st,
+        };
+        const full_br = mistral5_engine.estimateVramBreakdown(&info_s, ecfg, tp_w);
+        const full_w = full_br.weights_bytes;
+        const fixed_ov = full_br.total_bytes - full_w;
+        const can_off = mistral5CanOffloadMoe(&info_s, full_w);
+        if (can_off) {
+            var ecfg_p = ecfg;
+            ecfg_p.moe_offload_vram_mb = 1;
+            const off_w = mistral5_engine.effectiveWeightsBytes(&info_s, ecfg_p) -| (1024 * 1024);
+            const m5_min_slots: u64 = @max(@as(u64, 8), info_s.mc.num_experts_per_tok);
+            const min_pool: u64 = @max(@as(u64, 512 * 1024 * 1024), @as(u64, info_s.n_moe) * m5_min_slots * info_s.max_moe_page_bytes);
+            const wait_target = @min(full_w +| fixed_ov, off_w +| fixed_ov +| min_pool);
+            const budget = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, wait_target);
+            const per_rank_ram = perRankRamBudgetMb(c.ram_budget_mb, tp_w * pp_w);
+            const plan_off = resolveAutoOffloadExWithPct(budget, full_w, off_w, fixed_ov, per_rank_ram, min_pool, 75);
+            if (!plan_off.can_fit) {
+                try out.print("Error: insufficient VRAM per rank for mistral5 PP stage {d} (need >= {d} MiB, budget {d} MiB at util={d:.2})\n", .{
+                    si,
+                    wait_target / (1024 * 1024),
+                    budget / (1024 * 1024),
+                    gpu_util,
+                });
+                return error.OutOfMemory;
+            }
+            if (plan_off.moe_offload_vram_mb > 0) {
+                if (plan_off.moe_offload_ram_mb > 0) {
+                    const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
+                    const offloaded_experts = full_w -| off_w;
+                    const needed_ram = try requiredMoeOffloadRamBytesPlanned(
+                        c.allocator,
+                        offloaded_experts,
+                        plan_off.moe_offload_vram_mb,
+                        null,
+                        info_s.n_moe,
+                        info_s.mc.n_routed_experts,
+                        @intCast(m5_min_slots),
+                        non_inc,
+                    );
+                    if (@as(u64, plan_off.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
+                        try out.print("Error: mistral5 PP stage {d} MoE offload RAM share ({d} MiB/rank) is smaller than cold offloaded experts ({d} MiB/rank); increase --ram-budget-mb or use PP=1 with --spill-dir\n", .{
+                            si,
+                            plan_off.moe_offload_ram_mb,
+                            needed_ram / (1024 * 1024),
+                        });
+                        return error.OutOfMemory;
+                    }
+                }
+                ecfg.moe_offload_vram_mb = plan_off.moe_offload_vram_mb;
+                ecfg.moe_offload_ram_mb = plan_off.moe_offload_ram_mb;
+            }
+        } else {
+            const budget = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, full_br.total_bytes);
+            if (full_br.total_bytes > budget) {
+                try out.print("Error: insufficient VRAM per rank for mistral5 PP stage {d} (need {d} MiB, budget {d} MiB at util={d:.2})\n", .{
+                    si,
+                    full_br.total_bytes / (1024 * 1024),
+                    budget / (1024 * 1024),
+                    gpu_util,
+                });
+                return error.OutOfMemory;
+            }
+        }
+        try out.print("[hix2-pp] mistral5 stage={d}/{d} blocks={d}..{d} (gdp={d},dsa={d},moe={d}) moe_offload_vram_mb={d}\n", .{
+            si, pp_w, st.layer_start, st.layer_end, info_s.n_gdp, info_s.n_dsa, info_s.n_moe, ecfg.moe_offload_vram_mb,
+        });
+        try out.flush();
+
+        var local_ids: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+        for (0..tp_w) |ri| local_ids[ri] = @intCast(ri);
+        _ = sub_gpus;
+        const s_eng = try mistral5_engine.Mistral5Engine.initFromPack(
+            c.allocator,
+            c.io,
+            sdev,
+            sub_topo,
+            local_ids[0..tp_w],
+            c.hsaco_dir,
+            c.mem_kind,
+            pfp,
+            ecfg,
+        );
+        s_eng.setPpChannels(mesh.stageInChannels(@intCast(si)), mesh.stageOutChannels(@intCast(si)));
+        stage_handles[si] = s_eng.asPpStage();
+        stage_inited += 1;
+    }
+
+    var coord = try pp_coord.PpCoordinator.init(
+        c.allocator,
+        c.io,
+        plan,
+        stage_handles[0..pp_w],
+        mesh,
+        .{
+            .max_chunk = m5_chunk,
+            .micro_chunk = m5_chunk,
+            .max_active_seqs = m5_max_seqs,
+            .owns_stages = true,
+            .owns_mesh = true,
+        },
+    );
+    coord_owns_stages = true;
+    mesh_owned_by_coord = true;
+    defer coord.deinit();
+
+    try serveHttpWithModel(
+        c,
+        coord,
+        null,
+        coord.modelInfo().image_token_id,
+        null,
+        struct {
+            fn log(cmn: CommonServeOpts, cp: *pp_coord.PpCoordinator, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                try w.print("[hix2-serve] arch=mistral5 tp={d} pp={d} blocks={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} transport={s} mtp=false", .{
+                    cmn.tp_world,
+                    cmn.pp_world,
+                    cp.plan.total_layers,
+                    cmn.served_model_name,
+                    cp.modelInfo().max_seq_len,
+                    cp.cfg.max_chunk,
+                    cp.slots.len,
+                    if (cp.mesh) |m| @tagName(m.transport_summary) else "none",
+                });
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
+            }
+        }.log,
+        out,
+    );
+}
+
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
@@ -3934,6 +4226,9 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         try out.print("Error: mistral5 serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
     };
+    if (c.pp_world > 1) {
+        return runMistral5PipelineServe(opts, pfp, out);
+    }
     if (c.tp_world == 0 or c.tp_world > abi.HIX2_TP_MAX_WORLD) {
         try out.print("Error: mistral5 supports TP=1..{d} via --gpus/--tp (got {d})\n", .{ abi.HIX2_TP_MAX_WORLD, c.tp_world });
         return error.InvalidArgs;

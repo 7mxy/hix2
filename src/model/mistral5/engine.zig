@@ -25,6 +25,9 @@ const vision_mod = @import("vision.zig");
 const weights_mod = @import("weights.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const TwoPassPlanner = @import("../../sched/two_pass_planner.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
+const pp_coord = @import("../../sched/pp_coord.zig");
+const p2p_pp = @import("../../hal/p2p_pp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 const spotlight_head_mod = @import("../spotlight_head.zig");
 const spec = @import("../../spec/spec.zig");
@@ -59,6 +62,7 @@ pub const EngineConfig = struct {
     moe_offload_ram_mb: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
     moe_ssd_cache_dir: ?[]const u8 = null,
+    stage: ?pp_plan.StageSlice = null,
     moe_ssd_offload: ?bool = null,
     steer_file: ?[]const u8 = null,
     steer_alpha: ?f32 = null,
@@ -744,7 +748,7 @@ pub const Mistral5Engine = struct {
         cfg_in: EngineConfig,
     ) !*Mistral5Engine {
         const tp_world: u32 = @intCast(dev_indices.len);
-        const info = try weights_mod.readPackVramInfo(allocator, pack_path, tp_world);
+        const info = try weights_mod.readPackVramInfoForStage(allocator, io, pack_path, tp_world, cfg_in.stage);
         var cfg = cfg_in;
         cfg.max_active_seqs = std.math.clamp(cfg.max_active_seqs, 1, max_batch_slots);
         if (types.isKvO1Tier0Active(cfg.kv_o1)) {
@@ -787,7 +791,7 @@ pub const Mistral5Engine = struct {
             .non_inclusive = util.env.isMoeNonInclusiveEnabled(),
         } else null;
 
-        var rn = try runner_mod.Runner.initEx(
+        var rn = try runner_mod.Runner.initExStage(
             allocator,
             io,
             device,
@@ -809,6 +813,7 @@ pub const Mistral5Engine = struct {
             !cfg.no_vision,
             cfg.use_mtp,
             offload_cfg_opt,
+            cfg.stage,
         );
         errdefer rn.deinit();
         rn.n_gdp_banks = n_gdp_banks;
@@ -867,6 +872,7 @@ pub const Mistral5Engine = struct {
             .mtp_k_mode = mtp_k_mode,
         };
         if (eng.rn.ranks.len == 1 and
+            (cfg.stage == null or cfg.stage.?.pp_world == 1) and
             !eng.rn.isKvO1Tier0Active() and
             eng.device.gfxTarget(eng.rn.ranks[0].dev_idx) != hal.METAL_GFX_TARGET)
         {
@@ -3097,6 +3103,93 @@ pub const Mistral5Engine = struct {
 
     pub fn backend(self: *Mistral5Engine) backend_mod.EngineBackend {
         return backend_mod.EngineBackend.from(Mistral5Engine, self);
+    }
+
+    pub fn setPpChannels(
+        self: *Mistral5Engine,
+        pp_in: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel,
+        pp_out: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel,
+    ) void {
+        self.rn.pp_in = pp_in;
+        self.rn.pp_out = pp_out;
+    }
+
+    fn ppStageRunStep(
+        ptr: *anyopaque,
+        slot_idx: usize,
+        tokens: []const u32,
+        pos_start: u32,
+        do_sample: bool,
+        sampling: api.SamplingParams,
+        pp_seq: u32,
+    ) anyerror!?u32 {
+        const self: *Mistral5Engine = @ptrCast(@alignCast(ptr));
+        if (slot_idx >= self.slots.len) return error.InvalidSlot;
+        const sl = &self.slots[slot_idx];
+        if (pos_start == 0) {
+            self.rn.releaseSeqBlocks(&sl.seq) catch {};
+            try runner_mod.resetSeqSlot(self.allocator, self.device, self.rn.ranks, &sl.seq);
+            sl.seq.pos = 0;
+            sl.processed_pos = 0;
+            sl.generated_count = 0;
+            sl.in_use = true;
+            sl.sampling = sampling;
+        }
+        sl.in_use = true;
+        sl.sampling = sampling;
+        sl.seq.pos = pos_start;
+        self.rn.pp_seq = if (pp_seq == 0) 1 else pp_seq;
+        const is_decode = (pos_start > 0 and tokens.len == 1 and sl.processed_pos >= pos_start);
+        const seqs = [_]*types.SeqSlot{&sl.seq};
+        const tps = [_][]const u32{tokens};
+        try self.rn.forwardTokens(&seqs, &tps, is_decode, do_sample, null);
+        sl.seq.pos = pos_start + @as(u32, @intCast(tokens.len));
+        sl.processed_pos = pos_start + tokens.len;
+        if (do_sample) {
+            const tok = try self.sampleSingleRow(sl, 0);
+            sl.generated_count += 1;
+            sl.pending_tok = tok;
+            return tok;
+        }
+        return null;
+    }
+
+    fn ppStageResetSlot(ptr: *anyopaque, slot_idx: usize) void {
+        const self: *Mistral5Engine = @ptrCast(@alignCast(ptr));
+        if (slot_idx >= self.slots.len) return;
+        const sl = &self.slots[slot_idx];
+        self.rn.releaseSeqBlocks(&sl.seq) catch {};
+        sl.in_use = false;
+        sl.seq.pos = 0;
+        sl.processed_pos = 0;
+        sl.generated_count = 0;
+    }
+
+    fn ppStageSnapshotMetrics(ptr: *anyopaque) api.EngineMetricsSnapshot {
+        const self: *Mistral5Engine = @ptrCast(@alignCast(ptr));
+        return self.snapshotMetrics();
+    }
+
+    fn ppStageModelInfo(ptr: *anyopaque) backend_mod.ModelInfo {
+        const self: *Mistral5Engine = @ptrCast(@alignCast(ptr));
+        return self.modelInfo();
+    }
+
+    fn ppStageDeinit(ptr: *anyopaque) void {
+        const self: *Mistral5Engine = @ptrCast(@alignCast(ptr));
+        self.deinit();
+    }
+
+    const pp_stage_vtable = pp_coord.StageHandle.VTable{
+        .runStep = ppStageRunStep,
+        .resetSlot = ppStageResetSlot,
+        .snapshotMetrics = ppStageSnapshotMetrics,
+        .modelInfo = ppStageModelInfo,
+        .deinit = ppStageDeinit,
+    };
+
+    pub fn asPpStage(self: *Mistral5Engine) pp_coord.StageHandle {
+        return .{ .ptr = self, .vtable = &pp_stage_vtable };
     }
 };
 

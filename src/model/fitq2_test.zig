@@ -2542,7 +2542,7 @@ fn testFitq2V4AnyMixedMoeSuite(
                     if (st.nan_count != 0 or st.cos < 0.999 or st.rel_l2 > 0.05) return error.VerificationFailed;
                 }
             }
-            try out.print("[PASS] FITQ2 V4 low grouped Wave32 mixed codes match M4 bitwise and FP64 oracle tolerances\\n", .{});
+            try out.print("[PASS] FITQ2 V4 low grouped Wave32 mixed codes match M4 bitwise and FP64 oracle tolerances\n", .{});
         }
 
         // Also exercise grouped_m4 and cta_sk4_grouped_m4 with max count = 3.

@@ -573,7 +573,262 @@ pub const KvPager = struct {
             self.high_water[l][seq_idx] = @intCast(keep_blks);
         }
     }
+
+    /// Read-only verification that a `RaggedBatchPlan`'s advertised page ranges fit
+    /// within this pager's sequence-slot bounds, layer logical block table capacity
+    /// (including sliding-window rings), and allocated block mappings.
+    pub fn validateRaggedBatchPlan(self: *const KvPager, plan: *const RaggedBatchPlan, layer_idx: usize) RaggedPlanError!void {
+        try plan.validate();
+        if (plan.block_size != @as(u32, @intCast(BLOCK_SIZE))) return error.InvalidInvariant;
+        if (layer_idx >= self.num_layers) return error.InvalidLayer;
+        const max_l = self.maxLogicalBlocksForLayer(layer_idx);
+        const n_active: usize = @intCast(plan.active_slots);
+        for (0..n_active) |i| {
+            const slot: usize = @intCast(plan.slot_indices[i]);
+            if (slot >= self.num_seqs) return error.SlotOutOfRange;
+            const advertised_pages: usize = @intCast(plan.kvPageRange(i).len);
+            if (advertised_pages > max_l) return error.PageCapacityExceeded;
+            if (advertised_pages > @as(usize, self.high_water[layer_idx][slot])) return error.UnmappedBlock;
+            const row = self.host_tables[layer_idx][slot * max_l ..][0..max_l];
+            for (0..advertised_pages) |lb| {
+                if (row[lb] == TAP_NONE) return error.UnmappedBlock;
+            }
+        }
+    }
 };
+
+/// Fixed upper bound on continuous-batching slots captured in a single
+/// `RaggedBatchPlan` (covers `c=1..16+` with headroom for zero-eager AQL replay).
+pub const MAX_RAGGED_SLOTS: usize = 32;
+
+pub const RaggedPlanError = error{
+    TooManySlots,
+    DuplicateSlot,
+    KvLenLessThanQuery,
+    QueryCapacityExceeded,
+    PageCapacityExceeded,
+    SeqLenExceeded,
+    Overflow,
+    InvalidInvariant,
+    InvalidLayer,
+    SlotOutOfRange,
+    UnmappedBlock,
+};
+
+/// Per-slot descriptor consumed by `buildRaggedBatchPlan`.
+pub const RaggedSlotRequest = struct {
+    slot_idx: u32,
+    q_len: u32,
+    kv_len: u32,
+};
+
+/// Contiguous slice range within a flattened ragged buffer (`[start, end)`).
+pub const RaggedSpan = struct {
+    start: u32,
+    len: u32,
+
+    pub inline fn end(self: RaggedSpan) u32 {
+        return self.start + self.len;
+    }
+};
+
+/// Zero-alloc, fixed-capacity FlashInfer-style plan-once / execute-in-graph ragged
+/// attention metadata for mixed prefill+decode continuous batching (`c=1..16+`).
+///
+/// Layout invariants guaranteed by `buildRaggedBatchPlan` and `validate()`:
+///   - `q_indptr[0] == 0`, `kv_page_indptr[0] == 0`.
+///   - Active lanes `i < active_slots` have strictly positive `q_len`, `kv_len >= q_len`,
+///     non-overlapping contiguous `[indptr[i], indptr[i + 1])` spans, unique `slot_idx`,
+///     `kv_page_indptr[i + 1] - kv_page_indptr[i] == ceil(kv_len / block_size)`, and
+///     `last_page_lens[i] == ((kv_len - 1) % block_size) + 1`.
+///   - Inactive lanes `i >= active_slots` hold repeating tail offsets (`indptr[i + 1] == total`),
+///     `kv_lens[i] == 0`, `q_lens[i] == 0`, `last_page_lens[i] == 0`, and `slot_indices[i] == TAP_NONE`,
+///     so fixed-shape AQL graph replays reading `indptr[bid + 1] - indptr[bid]` see zero work.
+pub const RaggedBatchPlan = struct {
+    q_indptr: [MAX_RAGGED_SLOTS + 1]u32 = @splat(0),
+    kv_page_indptr: [MAX_RAGGED_SLOTS + 1]u32 = @splat(0),
+    q_lens: [MAX_RAGGED_SLOTS]u32 = @splat(0),
+    kv_lens: [MAX_RAGGED_SLOTS]u32 = @splat(0),
+    last_page_lens: [MAX_RAGGED_SLOTS]u32 = @splat(0),
+    slot_indices: [MAX_RAGGED_SLOTS]u32 = @splat(TAP_NONE),
+
+    active_slots: u32 = 0,
+    prefill_slots: u32 = 0,
+    decode_slots: u32 = 0,
+    total_q_tokens: u32 = 0,
+    total_kv_pages: u32 = 0,
+    total_kv_tokens: u64 = 0,
+
+    block_size: u32 = @intCast(BLOCK_SIZE),
+    max_q_cap: u32 = 0,
+    max_kv_pages_cap: u32 = 0,
+    max_seq_len_cap: u32 = 0,
+
+    pub inline fn isEmpty(self: *const RaggedBatchPlan) bool {
+        return self.active_slots == 0;
+    }
+
+    pub inline fn isMixedPrefillDecode(self: *const RaggedBatchPlan) bool {
+        return self.prefill_slots > 0 and self.decode_slots > 0;
+    }
+
+    pub inline fn qRange(self: *const RaggedBatchPlan, lane: usize) RaggedSpan {
+        std.debug.assert(lane < MAX_RAGGED_SLOTS);
+        const start = self.q_indptr[lane];
+        const len = self.q_indptr[lane + 1] - start;
+        return .{ .start = start, .len = len };
+    }
+
+    pub inline fn kvPageRange(self: *const RaggedBatchPlan, lane: usize) RaggedSpan {
+        std.debug.assert(lane < MAX_RAGGED_SLOTS);
+        const start = self.kv_page_indptr[lane];
+        const len = self.kv_page_indptr[lane + 1] - start;
+        return .{ .start = start, .len = len };
+    }
+
+    /// Deterministically checks all offset, capacity, uniqueness, and tail-padding invariants.
+    pub fn validate(self: *const RaggedBatchPlan) RaggedPlanError!void {
+        if (self.block_size == 0) return error.InvalidInvariant;
+        if (self.active_slots > MAX_RAGGED_SLOTS) return error.InvalidInvariant;
+        if (self.q_indptr[0] != 0 or self.kv_page_indptr[0] != 0) return error.InvalidInvariant;
+
+        const n_active: usize = @intCast(self.active_slots);
+        var exp_q: u32 = 0;
+        var exp_pages: u32 = 0;
+        var exp_kv_toks: u64 = 0;
+        var exp_prefill: u32 = 0;
+        var exp_decode: u32 = 0;
+
+        for (0..n_active) |i| {
+            const slot = self.slot_indices[i];
+            if (slot == TAP_NONE) return error.InvalidInvariant;
+            for (0..i) |prev| {
+                if (self.slot_indices[prev] == slot) return error.DuplicateSlot;
+            }
+
+            const q_start = self.q_indptr[i];
+            const q_end = self.q_indptr[i + 1];
+            if (q_start != exp_q or q_end <= q_start) return error.InvalidInvariant;
+            const q_len = q_end - q_start;
+            if (self.q_lens[i] != q_len) return error.InvalidInvariant;
+
+            const kv_len = self.kv_lens[i];
+            if (kv_len < q_len) return error.KvLenLessThanQuery;
+            if (self.max_seq_len_cap > 0 and kv_len > self.max_seq_len_cap) return error.SeqLenExceeded;
+
+            const pages = std.math.divCeil(u32, kv_len, self.block_size) catch return error.Overflow;
+            const p_start = self.kv_page_indptr[i];
+            const p_end = self.kv_page_indptr[i + 1];
+            if (p_start != exp_pages or p_end < p_start or (p_end - p_start) != pages) {
+                return error.InvalidInvariant;
+            }
+
+            const exp_last = ((kv_len - 1) % self.block_size) + 1;
+            if (self.last_page_lens[i] != exp_last) return error.InvalidInvariant;
+
+            exp_q = std.math.add(u32, exp_q, q_len) catch return error.Overflow;
+            exp_pages = std.math.add(u32, exp_pages, pages) catch return error.Overflow;
+            exp_kv_toks = std.math.add(u64, exp_kv_toks, kv_len) catch return error.Overflow;
+            if (q_len > 1) {
+                exp_prefill += 1;
+            } else {
+                exp_decode += 1;
+            }
+        }
+
+        if (self.total_q_tokens != exp_q or self.total_q_tokens > self.max_q_cap) return error.QueryCapacityExceeded;
+        if (self.total_kv_pages != exp_pages or self.total_kv_pages > self.max_kv_pages_cap) return error.PageCapacityExceeded;
+        if (self.total_kv_tokens != exp_kv_toks) return error.InvalidInvariant;
+        if (self.prefill_slots != exp_prefill or self.decode_slots != exp_decode) return error.InvalidInvariant;
+        if (self.prefill_slots + self.decode_slots != self.active_slots) return error.InvalidInvariant;
+
+        for (n_active..MAX_RAGGED_SLOTS) |i| {
+            if (self.q_indptr[i + 1] != exp_q) return error.InvalidInvariant;
+            if (self.kv_page_indptr[i + 1] != exp_pages) return error.InvalidInvariant;
+            if (self.q_lens[i] != 0 or self.kv_lens[i] != 0 or self.last_page_lens[i] != 0) return error.InvalidInvariant;
+            if (self.slot_indices[i] != TAP_NONE) return error.InvalidInvariant;
+        }
+    }
+};
+
+/// Build a zero-alloc, deterministic `RaggedBatchPlan` from active slot requests.
+///
+/// Requests with `q_len == 0` (idle/paused slots) are skipped so the compacted active
+/// lanes contain only runnable work. Returns typed errors on capacity exhaustion,
+/// duplicate active slots, `kv_len < q_len`, or integer overflow.
+pub fn buildRaggedBatchPlan(
+    reqs: []const RaggedSlotRequest,
+    max_total_q: u32,
+    max_total_kv_pages: u32,
+    max_seq_len: u32,
+) RaggedPlanError!RaggedBatchPlan {
+    var plan = RaggedBatchPlan{
+        .block_size = @intCast(BLOCK_SIZE),
+        .max_q_cap = max_total_q,
+        .max_kv_pages_cap = max_total_kv_pages,
+        .max_seq_len_cap = max_seq_len,
+    };
+
+    var n_active: usize = 0;
+    var q_off: u32 = 0;
+    var page_off: u32 = 0;
+    var kv_tok_sum: u64 = 0;
+    var n_prefill: u32 = 0;
+    var n_decode: u32 = 0;
+
+    for (reqs) |req| {
+        if (req.q_len == 0) continue;
+        if (n_active >= MAX_RAGGED_SLOTS) return error.TooManySlots;
+        if (req.slot_idx == TAP_NONE) return error.SlotOutOfRange;
+        for (0..n_active) |prev| {
+            if (plan.slot_indices[prev] == req.slot_idx) return error.DuplicateSlot;
+        }
+        if (req.kv_len < req.q_len) return error.KvLenLessThanQuery;
+        if (max_seq_len > 0 and req.kv_len > max_seq_len) return error.SeqLenExceeded;
+
+        const next_q = std.math.add(u32, q_off, req.q_len) catch return error.Overflow;
+        if (next_q > max_total_q) return error.QueryCapacityExceeded;
+
+        const pages = std.math.divCeil(u32, req.kv_len, plan.block_size) catch return error.Overflow;
+        const next_pages = std.math.add(u32, page_off, pages) catch return error.Overflow;
+        if (next_pages > max_total_kv_pages) return error.PageCapacityExceeded;
+
+        const next_kv_toks = std.math.add(u64, kv_tok_sum, req.kv_len) catch return error.Overflow;
+
+        plan.slot_indices[n_active] = req.slot_idx;
+        plan.q_lens[n_active] = req.q_len;
+        plan.kv_lens[n_active] = req.kv_len;
+        plan.last_page_lens[n_active] = ((req.kv_len - 1) % plan.block_size) + 1;
+        plan.q_indptr[n_active + 1] = next_q;
+        plan.kv_page_indptr[n_active + 1] = next_pages;
+
+        q_off = next_q;
+        page_off = next_pages;
+        kv_tok_sum = next_kv_toks;
+        if (req.q_len > 1) {
+            n_prefill += 1;
+        } else {
+            n_decode += 1;
+        }
+        n_active += 1;
+    }
+
+    // Pad inactive tail offsets so fixed-cap AQL graph replays read zero work per idle lane.
+    for (n_active..MAX_RAGGED_SLOTS) |i| {
+        plan.q_indptr[i + 1] = q_off;
+        plan.kv_page_indptr[i + 1] = page_off;
+    }
+
+    plan.active_slots = @intCast(n_active);
+    plan.prefill_slots = n_prefill;
+    plan.decode_slots = n_decode;
+    plan.total_q_tokens = q_off;
+    plan.total_kv_pages = page_off;
+    plan.total_kv_tokens = kv_tok_sum;
+
+    try plan.validate();
+    return plan;
+}
 
 test "KvPager supports Qwen4 10 full-attn layers (2 KV heads, D=256)" {
     try std.testing.expectEqual(@as(usize, 288), headRecordBytes(.int8_per32, 256));
@@ -899,4 +1154,203 @@ test "KvPager initWithPoolSizes allocates independent global and SWA pools" {
     const shared_bytes = KvPager.requiredArenaBytes(.int8_per32, &specs, 1, 160, 50 * BLOCK_SIZE, 4, 128);
     const blk_bytes = bytesPerBlock(.int8_per32, 4, 128, BLOCK_SIZE);
     try std.testing.expectEqual(shared_bytes - 110 * blk_bytes, split_bytes);
+}
+
+test "buildRaggedBatchPlan handles empty and zero-token continuous-batching steps" {
+    const empty = try buildRaggedBatchPlan(&.{}, 0, 0, 262_144);
+    try std.testing.expect(empty.isEmpty());
+    try std.testing.expect(!empty.isMixedPrefillDecode());
+    try std.testing.expectEqual(@as(u32, 0), empty.total_q_tokens);
+    try std.testing.expectEqual(@as(u32, 0), empty.total_kv_pages);
+    try std.testing.expectEqual(@as(u64, 0), empty.total_kv_tokens);
+    for (0..MAX_RAGGED_SLOTS) |i| {
+        try std.testing.expectEqual(@as(u32, 0), empty.qRange(i).len);
+        try std.testing.expectEqual(@as(u32, 0), empty.kvPageRange(i).len);
+        try std.testing.expectEqual(TAP_NONE, empty.slot_indices[i]);
+    }
+
+    const idle_only = [_]RaggedSlotRequest{
+        .{ .slot_idx = 0, .q_len = 0, .kv_len = 65_536 },
+        .{ .slot_idx = 1, .q_len = 0, .kv_len = 0 },
+    };
+    const p_idle = try buildRaggedBatchPlan(&idle_only, 4096, 65_536, 262_144);
+    try std.testing.expect(p_idle.isEmpty());
+    try std.testing.expectEqual(@as(u32, 0), p_idle.total_q_tokens);
+    try std.testing.expectEqual(@as(u32, 0), p_idle.total_kv_pages);
+}
+
+test "buildRaggedBatchPlan mixed 64K-262K+ ragged plans across c=1..16 with non-overlapping offsets" {
+    const bs: u32 = @intCast(BLOCK_SIZE);
+    const max_seq: u32 = 300_000;
+    const lengths = [_]u32{
+        65_536,  65_537,  98_304,  131_072, 131_087, 163_840, 200_000, 200_001,
+        229_376, 262_144, 262_145, 262_159, 262_160, 270_000, 280_003, 299_999,
+    };
+
+    for (1..17) |conc| {
+        var reqs: [16]RaggedSlotRequest = undefined;
+        var exp_q: u32 = 0;
+        var exp_pages: u32 = 0;
+        var exp_kv_toks: u64 = 0;
+        var exp_prefill: u32 = 0;
+        var exp_decode: u32 = 0;
+
+        for (0..conc) |i| {
+            const q_len: u32 = if (i % 3 == 0) 512 else if (i % 5 == 0) 129 else 1;
+            const kv_len = lengths[i];
+            reqs[i] = .{ .slot_idx = @intCast(i), .q_len = q_len, .kv_len = kv_len };
+            exp_q += q_len;
+            exp_pages += (kv_len + bs - 1) / bs;
+            exp_kv_toks += kv_len;
+            if (q_len > 1) exp_prefill += 1 else exp_decode += 1;
+        }
+
+        const plan = try buildRaggedBatchPlan(reqs[0..conc], exp_q, exp_pages, max_seq);
+        const plan2 = try buildRaggedBatchPlan(reqs[0..conc], exp_q, exp_pages, max_seq);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&plan), std.mem.asBytes(&plan2));
+
+        try std.testing.expectEqual(@as(u32, @intCast(conc)), plan.active_slots);
+        try std.testing.expectEqual(exp_q, plan.total_q_tokens);
+        try std.testing.expectEqual(exp_pages, plan.total_kv_pages);
+        try std.testing.expectEqual(exp_kv_toks, plan.total_kv_tokens);
+        try std.testing.expectEqual(exp_prefill, plan.prefill_slots);
+        try std.testing.expectEqual(exp_decode, plan.decode_slots);
+        try std.testing.expectEqual(exp_prefill > 0 and exp_decode > 0, plan.isMixedPrefillDecode());
+
+        // Check contiguous non-overlapping Q and KV-page spans and exact tail lengths.
+        var prev_q_end: u32 = 0;
+        var prev_p_end: u32 = 0;
+        for (0..conc) |i| {
+            const qr = plan.qRange(i);
+            const pr = plan.kvPageRange(i);
+            try std.testing.expectEqual(prev_q_end, qr.start);
+            try std.testing.expectEqual(reqs[i].q_len, qr.len);
+            try std.testing.expectEqual(prev_p_end, pr.start);
+            try std.testing.expectEqual((reqs[i].kv_len + bs - 1) / bs, pr.len);
+            const exp_last = ((reqs[i].kv_len - 1) % bs) + 1;
+            try std.testing.expectEqual(exp_last, plan.last_page_lens[i]);
+            try std.testing.expect(plan.last_page_lens[i] >= 1 and plan.last_page_lens[i] <= bs);
+            prev_q_end = qr.end();
+            prev_p_end = pr.end();
+        }
+        try std.testing.expectEqual(exp_q, prev_q_end);
+        try std.testing.expectEqual(exp_pages, prev_p_end);
+
+        // Inactive lanes carry zero span lengths and TAP_NONE slot sentinels.
+        for (conc..MAX_RAGGED_SLOTS) |i| {
+            try std.testing.expectEqual(exp_q, plan.qRange(i).start);
+            try std.testing.expectEqual(@as(u32, 0), plan.qRange(i).len);
+            try std.testing.expectEqual(exp_pages, plan.kvPageRange(i).start);
+            try std.testing.expectEqual(@as(u32, 0), plan.kvPageRange(i).len);
+            try std.testing.expectEqual(TAP_NONE, plan.slot_indices[i]);
+        }
+    }
+}
+
+test "buildRaggedBatchPlan rejects capacity, duplicate, causality, and overflow violations" {
+    const bs: u32 = @intCast(BLOCK_SIZE);
+
+    // Too many active slots (> MAX_RAGGED_SLOTS).
+    var too_many: [MAX_RAGGED_SLOTS + 1]RaggedSlotRequest = undefined;
+    for (&too_many, 0..) |*r, i| r.* = .{ .slot_idx = @intCast(i), .q_len = 1, .kv_len = 64 };
+    try std.testing.expectError(error.TooManySlots, buildRaggedBatchPlan(&too_many, 1024, 1024, 4096));
+
+    // Duplicate active slot index.
+    const dup = [_]RaggedSlotRequest{
+        .{ .slot_idx = 3, .q_len = 1, .kv_len = 65_536 },
+        .{ .slot_idx = 3, .q_len = 4, .kv_len = 65_536 },
+    };
+    try std.testing.expectError(error.DuplicateSlot, buildRaggedBatchPlan(&dup, 1024, 65_536, 262_144));
+
+    // Causality violation: kv_len < q_len.
+    const bad_kv = [_]RaggedSlotRequest{
+        .{ .slot_idx = 0, .q_len = 128, .kv_len = 127 },
+    };
+    try std.testing.expectError(error.KvLenLessThanQuery, buildRaggedBatchPlan(&bad_kv, 1024, 1024, 262_144));
+
+    // Sequence length bound exceeded.
+    const over_seq = [_]RaggedSlotRequest{
+        .{ .slot_idx = 0, .q_len = 1, .kv_len = 262_145 },
+    };
+    try std.testing.expectError(error.SeqLenExceeded, buildRaggedBatchPlan(&over_seq, 1024, 65_536, 262_144));
+
+    // Query token capacity exceeded.
+    const over_q = [_]RaggedSlotRequest{
+        .{ .slot_idx = 0, .q_len = 64, .kv_len = 65_536 },
+        .{ .slot_idx = 1, .q_len = 65, .kv_len = 65_536 },
+    };
+    try std.testing.expectError(error.QueryCapacityExceeded, buildRaggedBatchPlan(&over_q, 128, 65_536, 262_144));
+
+    // KV page capacity exceeded.
+    const over_p = [_]RaggedSlotRequest{
+        .{ .slot_idx = 0, .q_len = 1, .kv_len = 4 * bs },
+        .{ .slot_idx = 1, .q_len = 1, .kv_len = 4 * bs + 1 }, // 5 pages => total 9 > 8
+    };
+    try std.testing.expectError(error.PageCapacityExceeded, buildRaggedBatchPlan(&over_p, 64, 8, 262_144));
+
+    // Arithmetic overflow on q_len sum and kv_pages sum (16 * ceil(maxInt(u32)/16) == 2^32).
+    const q_ovf = [_]RaggedSlotRequest{
+        .{ .slot_idx = 0, .q_len = std.math.maxInt(u32), .kv_len = std.math.maxInt(u32) },
+        .{ .slot_idx = 1, .q_len = 1, .kv_len = 1 },
+    };
+    try std.testing.expectError(error.Overflow, buildRaggedBatchPlan(&q_ovf, std.math.maxInt(u32), std.math.maxInt(u32), 0));
+
+    var p_ovf: [16]RaggedSlotRequest = undefined;
+    for (&p_ovf, 0..) |*r, i| r.* = .{ .slot_idx = @intCast(i), .q_len = 1, .kv_len = std.math.maxInt(u32) };
+    try std.testing.expectError(error.Overflow, buildRaggedBatchPlan(&p_ovf, 64, std.math.maxInt(u32), 0));
+
+    // Corrupted plan fails validate().
+    var valid = try buildRaggedBatchPlan(&.{.{ .slot_idx = 0, .q_len = 2, .kv_len = 65_536 }}, 16, 4096, 262_144);
+    valid.q_indptr[1] = 1; // mismatch with q_lens[0]
+    try std.testing.expectError(error.InvalidInvariant, valid.validate());
+}
+
+test "KvPager.validateRaggedBatchPlan verifies mapped blocks and detects unmapped slots" {
+    const specs = [_]KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPager.init(std.testing.allocator, null, null, .int8_per32, &specs, 4, 32, 256, 2, 128);
+    defer pager.deinit();
+
+    try pager.ensureRangeAllLayers(0, 0, 48); // 3 blocks
+    try pager.ensureRangeAllLayers(1, 0, 32); // 2 blocks
+
+    const reqs = [_]RaggedSlotRequest{
+        .{ .slot_idx = 0, .q_len = 1, .kv_len = 48 },
+        .{ .slot_idx = 1, .q_len = 16, .kv_len = 32 },
+    };
+    const plan = try buildRaggedBatchPlan(&reqs, 64, 16, 256);
+    try pager.validateRaggedBatchPlan(&plan, 0);
+
+    // Asking for 1 more block than mapped on slot 1 must fail.
+    const bad_plan = try buildRaggedBatchPlan(&.{.{ .slot_idx = 1, .q_len = 1, .kv_len = 33 }}, 64, 16, 256);
+    try std.testing.expectError(error.UnmappedBlock, pager.validateRaggedBatchPlan(&bad_plan, 0));
+
+    // Slot index >= num_seqs fails cleanly.
+    const oob_plan = try buildRaggedBatchPlan(&.{.{ .slot_idx = 4, .q_len = 1, .kv_len = 16 }}, 64, 16, 256);
+    try std.testing.expectError(error.SlotOutOfRange, pager.validateRaggedBatchPlan(&oob_plan, 0));
+}
+
+test "KvPager.validateRaggedBatchPlan rejects sliding-window kv_len exceeding ring page capacity" {
+    // Sliding-window layer with window = 4 * BLOCK_SIZE (64 tokens -> 4 ring blocks).
+    const win: u32 = @intCast(4 * BLOCK_SIZE);
+    const specs = [_]KvLayerSpec{.{ .window = win }};
+    var pager = try KvPager.init(std.testing.allocator, null, null, .int8_per32, &specs, 2, 16, 256, 2, 128);
+    defer pager.deinit();
+
+    // Fill all 4 ring blocks on slot 0 (wrapped once via ensureRangeAllLayers).
+    try pager.ensureRangeAllLayers(0, 0, win + BLOCK_SIZE);
+    try std.testing.expectEqual(@as(usize, 4), pager.maxLogicalBlocksForLayer(0));
+    try std.testing.expectEqual(@as(u32, 4), pager.high_water[0][0]);
+
+    // Exactly fitting the ring window (4 advertised pages) passes.
+    const fit_plan = try buildRaggedBatchPlan(&.{.{ .slot_idx = 0, .q_len = 1, .kv_len = win }}, 16, 8, 256);
+    try pager.validateRaggedBatchPlan(&fit_plan, 0);
+
+    // Exceeding the ring window (kv_len = win + 1 -> 5 advertised pages > 4 ring blocks) MUST fail.
+    const over_win_plan = try buildRaggedBatchPlan(&.{.{ .slot_idx = 0, .q_len = 1, .kv_len = win + 1 }}, 16, 8, 256);
+    try std.testing.expectError(error.PageCapacityExceeded, pager.validateRaggedBatchPlan(&over_win_plan, 0));
+
+    // Mismatched block_size must fail.
+    var bad_bs = fit_plan;
+    bad_bs.block_size = @intCast(BLOCK_SIZE * 2);
+    try std.testing.expectError(error.InvalidInvariant, pager.validateRaggedBatchPlan(&bad_bs, 0));
 }

@@ -8,6 +8,12 @@ pub const StepDepthDecision = struct {
     in_bypass: bool,
 };
 
+pub const VerifyBudgetStepDecision = struct {
+    depth: StepDepthDecision,
+    expert_budget: u32,
+    is_relaxed_budget: bool,
+};
+
 /// Training-free AdaEDL acceptance lower bound: `1 - H / ln(V)`, clamped to `[0, 1]`.
 /// Returns `0.0` defensively for degenerate `vocab_size <= 1` or non-finite entropy.
 pub fn adaEdlAcceptLowerBound(entropy: f64, vocab_size: usize) f64 {
@@ -128,6 +134,36 @@ pub const DepthController = struct {
             };
         }
         return self.selectStepDepth(batch_size);
+    }
+
+    /// Pure MoE-Spec integration helper pairing `DepthController`'s step depth
+    /// (preserving `min_hold_steps` hysteresis on upward `active_k` transitions)
+    /// with a per-layer unique-expert verification capacity budget `B <= n_experts`.
+    ///
+    /// - When speculation is inactive (`active_k == 0`) or `relaxed_budget == null`,
+    ///   returns lossless `n_experts`.
+    /// - When `relaxed_budget` is provided while speculating, clamps to `min(b, n_experts)`
+    ///   without disturbing `min_hold_steps` or `last_active_k`.
+    pub fn selectStepDepthWithExpertBudget(
+        self: *DepthController,
+        batch_size: u32,
+        n_experts: u32,
+        relaxed_budget: ?u32,
+    ) VerifyBudgetStepDecision {
+        const depth = self.selectStepDepth(batch_size);
+        if (n_experts == 0 or depth.active_k == 0 or relaxed_budget == null) {
+            return .{
+                .depth = depth,
+                .expert_budget = n_experts,
+                .is_relaxed_budget = false,
+            };
+        }
+        const b = @min(relaxed_budget.?, n_experts);
+        return .{
+            .depth = depth,
+            .expert_budget = b,
+            .is_relaxed_budget = b < n_experts,
+        };
     }
 
     pub fn observeDecision(self: *DepthController, dec: abi.Hix2SpecVerifyDecision, drafted_k: u32) void {
@@ -259,4 +295,45 @@ test "depth_controller AdaEDL entropy lower bound edge cases, monotonicity, and 
     const stop_dec = ctrl.selectStepDepthWithEntropy(1, ln_v, V, 0.5, null);
     try std.testing.expectEqual(@as(u32, 0), stop_dec.active_k);
     try std.testing.expect(!stop_dec.is_probe);
+}
+
+test "depth_controller selectStepDepthWithExpertBudget preserves min_hold_steps stability" {
+    var ctrl = DepthController.init(16, 8, 0.60, 4, 2, 4);
+
+    // Speculating at K=4 with relaxed expert budget 32/256.
+    const d0 = ctrl.selectStepDepthWithExpertBudget(1, 256, 32);
+    try std.testing.expectEqual(@as(u32, 4), d0.depth.active_k);
+    try std.testing.expectEqual(@as(u32, 32), d0.expert_budget);
+    try std.testing.expect(d0.is_relaxed_budget);
+
+    // Upward jump to K=7 is held for min_hold_steps=4 even when expert budget changes.
+    ctrl.sched.ema_accept = 0.90;
+    const d1 = ctrl.selectStepDepthWithExpertBudget(1, 256, 64);
+    try std.testing.expectEqual(@as(u32, 4), d1.depth.active_k);
+    try std.testing.expectEqual(@as(u32, 64), d1.expert_budget);
+    try std.testing.expect(d1.is_relaxed_budget);
+    const d2 = ctrl.selectStepDepthWithExpertBudget(1, 256, null);
+    try std.testing.expectEqual(@as(u32, 4), d2.depth.active_k);
+    try std.testing.expectEqual(@as(u32, 256), d2.expert_budget);
+    try std.testing.expect(!d2.is_relaxed_budget);
+    const d3 = ctrl.selectStepDepthWithExpertBudget(1, 256, 512);
+    try std.testing.expectEqual(@as(u32, 4), d3.depth.active_k);
+    try std.testing.expectEqual(@as(u32, 256), d3.expert_budget);
+    try std.testing.expect(!d3.is_relaxed_budget);
+    const d4 = ctrl.selectStepDepthWithExpertBudget(1, 256, 0);
+    try std.testing.expectEqual(@as(u32, 4), d4.depth.active_k);
+    try std.testing.expectEqual(@as(u32, 0), d4.expert_budget);
+    try std.testing.expect(d4.is_relaxed_budget);
+
+    // After 4 hold steps, K=7 unlocks cleanly.
+    const d5 = ctrl.selectStepDepthWithExpertBudget(1, 256, 48);
+    try std.testing.expectEqual(@as(u32, 7), d5.depth.active_k);
+    try std.testing.expectEqual(@as(u32, 48), d5.expert_budget);
+    try std.testing.expect(d5.is_relaxed_budget);
+
+    // High concurrency (batch_size >= 4) disables speculation and restores lossless budget.
+    const db = ctrl.selectStepDepthWithExpertBudget(4, 256, 32);
+    try std.testing.expectEqual(@as(u32, 0), db.depth.active_k);
+    try std.testing.expectEqual(@as(u32, 256), db.expert_budget);
+    try std.testing.expect(!db.is_relaxed_budget);
 }

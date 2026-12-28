@@ -14,6 +14,7 @@ const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_v7 = @import("../../quant/hi2_v7.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const vocab_head = @import("../../loader/vocab_head.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const model_config = @import("../../loader/model_config.zig");
 const backend_mod = @import("../backend.zig");
@@ -267,6 +268,7 @@ pub const Qwen4Kernels = struct {
     gdn_conv_silu_2d: hal.KernelDesc,
     gdn_conv_state_commit: hal.KernelDesc,
     gdn_step: hal.KernelDesc,
+    gdn_rec_reg: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gdn_recurrence: hal.KernelDesc,
     gdn_recurrence_nt: hal.KernelDesc,
     gdn_recurrence_batched: hal.KernelDesc,
@@ -298,6 +300,7 @@ pub const Qwen4Kernels = struct {
     qsa_attn_split: hal.KernelDesc,
     qsa_attn_prefill: hal.KernelDesc,
     qsa_attn_prefill_split: hal.KernelDesc,
+    qsa_attn_prefill_br1_wmma: ?hal.KernelDesc = null,
     qsa_attn_prefill_bm16: hal.KernelDesc,
     qsa_attn_prefill_bm16_split: hal.KernelDesc,
     qsa_attn_prefill_bm16_p1: hal.KernelDesc,
@@ -404,6 +407,8 @@ pub const Qwen4Kernels = struct {
     decode_megakernel_tp: hal.KernelDesc,
     decode_megakernel_v6_tp: hal.KernelDesc,
     decode_megakernel_v6_tp_prof: hal.KernelDesc,
+    decode_megakernel_fitq2: hal.KernelDesc,
+    decode_megakernel_fitq2_tp: hal.KernelDesc,
     verify_megakernel: hal.KernelDesc,
     verify_megakernel_v6: hal.KernelDesc,
     verify_megakernel_tp: hal.KernelDesc,
@@ -448,6 +453,22 @@ pub const Qwen4Kernels = struct {
     verify_moe_layer_v6_tp_m8: hal.KernelDesc,
     verify_moe_layer_v6_prof_m8: hal.KernelDesc,
     verify_moe_layer_v6_tp_prof_m8: hal.KernelDesc,
+    verify_gdn_slice_fitq2: hal.KernelDesc,
+    verify_gdn_slice_fitq2_tp: hal.KernelDesc,
+    verify_gdn_slice_fitq2_m8: hal.KernelDesc,
+    verify_gdn_slice_fitq2_tp_m8: hal.KernelDesc,
+    verify_qsa_slice_fitq2: hal.KernelDesc,
+    verify_qsa_slice_fitq2_tp: hal.KernelDesc,
+    verify_qsa_slice_fitq2_m8: hal.KernelDesc,
+    verify_qsa_slice_fitq2_tp_m8: hal.KernelDesc,
+    verify_lm_slice_fitq2: hal.KernelDesc,
+    verify_lm_slice_fitq2_tp: hal.KernelDesc,
+    verify_lm_slice_fitq2_m8: hal.KernelDesc,
+    verify_lm_slice_fitq2_tp_m8: hal.KernelDesc,
+    verify_moe_layer_fitq2: hal.KernelDesc,
+    verify_moe_layer_fitq2_tp: hal.KernelDesc,
+    verify_moe_layer_fitq2_m8: hal.KernelDesc,
+    verify_moe_layer_fitq2_tp_m8: hal.KernelDesc,
     // Wave 2 HI2v5 & MoE sort additions
     moe_sort_hist: hal.KernelDesc,
     moe_sort_scatter: hal.KernelDesc,
@@ -485,7 +506,7 @@ pub const Qwen4Kernels = struct {
     glp: glp_runtime.GlpKernels,
     // Unified GGML quantized kernels (ggml_quant.hsaco)
     ggml: GgmlKernels,
-    // Native FITQ quantized kernels (fitq_quant.hsaco & fitq2_quant.hsaco / fitq2_metal.metallib)
+    // Native FITQ 1.x + 2.0 quantized kernels (fitq2_quant.hsaco / fitq2_metal.metallib)
     fitq: FitqKernels,
     fitq2: Fitq2Kernels,
     // Vocab-weighted variable-bitwidth LM head kernels (vocab_head.hsaco)
@@ -498,36 +519,8 @@ pub const Qwen4Kernels = struct {
     is_metal: bool = false,
 };
 
-pub const FitqCodeKernels = struct {
-    gemv_a8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemv_a8_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemv_a8_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemv_a8_m8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemv_a8_grouped: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemv_a8_grouped_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemv_a8_cta_sk4_grouped: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemv_a8_cta_sk4_grouped_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemm_a8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemm_a8_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemm_a8_bm16: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemm_a8_bm16_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemm_a8_bm64: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemm_a8_bm64_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemm_a8_bm64_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    gemm_a8_bm64_bn128_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    has_m4_m8: bool = false,
-    has_bm64_bn128: bool = false,
-
-    /// Selects the grouped GEMV kernel for FITQ1/FITQ2 without ever returning
-    /// an unresolved FITQ2-only `_m4` variant on FITQ1 (`has_m4_m8 == false`).
-    pub fn selectGroupedKernel(self: FitqCodeKernels, is_fitq2: bool, use_sk4: bool, m_tokens: u32) hal.KernelDesc {
-        const use_m4 = is_fitq2 and self.has_m4_m8 and m_tokens <= 4;
-        if (use_m4) {
-            return if (use_sk4) self.gemv_a8_cta_sk4_grouped_m4 else self.gemv_a8_grouped_m4;
-        }
-        return if (use_sk4) self.gemv_a8_cta_sk4_grouped else self.gemv_a8_grouped;
-    }
-};
+pub const FitqCodeKernels = fitq_loader_common.Fitq2CodeKernels;
+pub const Fitq2Kernels = fitq_loader_common.Fitq2Kernels;
 
 pub const FitqKernels = struct {
     loaded: bool = false,
@@ -542,15 +535,7 @@ pub const FitqKernels = struct {
         return self.by_code[@min(code_id, 7)];
     }
 
-    /// Loads `fitq_quant.hsaco` and resolves all FITQ kernel entrypoints for `dev_idx`.
-    pub fn load(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        device: hal.DeviceHAL,
-        dev_idx: u32,
-        hsaco_dir: []const u8,
-    ) !FitqKernels {
-        const fitq_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq_quant.hsaco");
+    pub fn loadFromModule(device: hal.DeviceHAL, fitq_mod: hal.ModuleHandle) !FitqKernels {
         var fk: FitqKernels = .{
             .loaded = true,
             .quant_a8 = try device.getKernel(fitq_mod, "hix2_fitq_quant_a8"),
@@ -576,110 +561,17 @@ pub const FitqKernels = struct {
         }
         return fk;
     }
-};
 
-pub const Fitq2Kernels = struct {
-    loaded: bool = false,
-    has_v4_split: bool = false,
-    quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    swiglu_quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    swiglu_quant_a8_blk128_dual: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    unrot_out: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    moe_unrot_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    splitk_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    splitk_reduce_unrot: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    v4_lo: FitqCodeKernels = .{},
-    v4_hi: FitqCodeKernels = .{},
-    by_code: [16]FitqCodeKernels = std.mem.zeroes([16]FitqCodeKernels),
-
-    pub fn forCode(self: *const Fitq2Kernels, code_id: u32) FitqCodeKernels {
-        const idx = if (code_id >= abi.HIX2_FITQ_CODE_V2_BASE)
-            @min(code_id - abi.HIX2_FITQ_CODE_V2_BASE, 15)
-        else
-            0;
-        return self.by_code[idx];
-    }
-
-    fn loadCodeSuite(
-        device: hal.DeviceHAL,
-        fitq2_mod: hal.ModuleHandle,
-        comptime sfx: [:0]const u8,
-        comptime has_grouped_m4: bool,
-        comptime has_bn128: bool,
-    ) !FitqCodeKernels {
-        const gemv_grouped = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_grouped");
-        const gemv_cta_sk4_grouped = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped");
-        var out: FitqCodeKernels = .{
-            .gemv_a8 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8"),
-            .gemv_a8_cta_sk4 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4"),
-            .gemv_a8_m4 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m4"),
-            .gemv_a8_m8 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m8"),
-            .gemv_a8_grouped = gemv_grouped,
-            .gemv_a8_grouped_m4 = if (has_grouped_m4)
-                try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_grouped_m4")
-            else
-                gemv_grouped,
-            .gemv_a8_cta_sk4_grouped = gemv_cta_sk4_grouped,
-            .gemv_a8_cta_sk4_grouped_m4 = if (has_grouped_m4)
-                try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped_m4")
-            else
-                gemv_cta_sk4_grouped,
-            .gemm_a8 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8"),
-            .gemm_a8_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_splitk"),
-            .gemm_a8_bm16 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm16"),
-            .gemm_a8_bm16_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm16_splitk"),
-            .gemm_a8_bm64 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64"),
-            .gemm_a8_bm64_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64_splitk"),
-            .has_m4_m8 = true,
-        };
-        if (has_bn128) {
-            out.gemm_a8_bm64_bn128 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64_bn128");
-            out.gemm_a8_bm64_bn128_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64_bn128_splitk");
-            out.has_bm64_bn128 = true;
-        }
-        return out;
-    }
-
-    /// Loads `fitq2_quant.hsaco` (or `fitq2_metal.metallib` on Metal) and resolves all FITQ 2.0 entrypoints.
+    /// Loads unified `fitq2_quant.hsaco` and resolves all FITQ 1.x kernel entrypoints for `dev_idx`.
     pub fn load(
         allocator: std.mem.Allocator,
         io: std.Io,
         device: hal.DeviceHAL,
         dev_idx: u32,
         hsaco_dir: []const u8,
-    ) !Fitq2Kernels {
-        const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
-        const mod_name = if (is_metal)
-            "fitq2_metal.metallib"
-        else
-            "fitq2_quant.hsaco";
-        const fitq2_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, mod_name);
-        var fk: Fitq2Kernels = .{
-            .loaded = true,
-            .quant_a8_blk128 = try device.getKernel(fitq2_mod, "hix2_fitq2_quant_a8_blk128"),
-            .swiglu_quant_a8_blk128 = try device.getKernel(fitq2_mod, "hix2_fitq2_swiglu_quant_a8_blk128"),
-            .swiglu_quant_a8_blk128_dual = try device.getKernel(fitq2_mod, "hix2_fitq2_swiglu_quant_a8_blk128_dual"),
-            .unrot_out = try device.getKernel(fitq2_mod, "hix2_fitq2_unrot_out"),
-            .moe_unrot_reduce = try device.getKernel(fitq2_mod, "hix2_fitq2_moe_unrot_reduce"),
-            .splitk_reduce = try device.getKernel(fitq2_mod, "hix2_fitq2_splitk_reduce"),
-            .splitk_reduce_unrot = try device.getKernel(fitq2_mod, "hix2_fitq2_splitk_reduce_unrot"),
-            .by_code = undefined,
-        };
-        const code_names = [_][:0]const u8{
-            "fq0p5", "fq0p75", "fq1", "fq1p25",
-            "fq1p5", "fq1p75", "fq2", "fq2p5",
-            "fq3",   "fq3p5",  "fq4", "fq4p5",
-            "fq5",   "fq5p5",  "fq6", "v2_plain8",
-        };
-        inline for (code_names, 0..) |sfx, ci| {
-            const has_gm4 = comptime std.mem.eql(u8, sfx, "v2_plain8");
-            const has_bn128 = comptime (ci >= 7);
-            fk.by_code[ci] = try loadCodeSuite(device, fitq2_mod, sfx, has_gm4, has_bn128);
-        }
-        fk.v4_lo = try loadCodeSuite(device, fitq2_mod, "v4_lo", true, true);
-        fk.v4_hi = try loadCodeSuite(device, fitq2_mod, "v4_hi", true, true);
-        fk.has_v4_split = true;
-        return fk;
+    ) !FitqKernels {
+        const fitq_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq2_quant.hsaco");
+        return try loadFromModule(device, fitq_mod);
     }
 };
 
@@ -841,18 +733,30 @@ fn loadQwen4KernelsMetal(
     k.hc_gate_mix = try device.getKernel(q4m_mod, "hix2_qwen4_hc_gate_mix_f16");
     k.hc_combine = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_f16");
     k.hc_combine_norm = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_f16");
+    k.hc_down_silu_inj = device.getKernel(q4m_mod, "hix2_qwen4_hc_down_silu_inj_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.hc_up_gate_mix = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.ple_gate = try device.getKernel(q4m_mod, "hix2_qwen4_ple_gate_f16");
     k.ple_conv_add = try device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_f16");
     k.gdn_conv_silu = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_f16");
     k.gdn_step = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_step_f32");
+    k.gdn_rec_reg = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_reg_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.gdn_chunk_prep_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_prep_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.gdn_chunk_scan_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_scan_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_norm_gate = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_f16");
+    k.gdn_norm_gate_fwht = device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_fwht_i8") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_prep = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_prep_f16");
     const qsa_idx_k = try loadQsaIdxBundle(device, q4m_mod);
     k.qsa_idx_prep = qsa_idx_k.qsa_idx_prep;
     k.qsa_idx_ring_commit = qsa_idx_k.qsa_idx_ring_commit;
     k.qsa_idx_topk = qsa_idx_k.qsa_idx_topk;
     k.qsa_attn = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_f16");
+    k.qsa_attn_split = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_split_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.qsa_attn_prefill = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_prefill_nax_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.qsa_attn_reduce = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_reduce_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.router_topk8 = try device.getKernel(q4m_mod, "hix2_qwen4_router_topk8_f32");
+    k.router_logits = device.getKernel(q4m_mod, "hix2_qwen4_router_logits_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.router_select = device.getKernel(q4m_mod, "hix2_qwen4_router_select_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.router_select_batch = device.getKernel(q4m_mod, "hix2_qwen4_router_select_batch_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.moe_combine = try device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_f16");
     k.moe_group_small_m = try device.getKernel(q4m_mod, "hix2_qwen4_moe_group_small_m");
     k.moe_sort_tiles_1cta = try device.getKernel(q4m_mod, "hix2_qwen4_moe_sort_tiles_1cta");
@@ -871,7 +775,7 @@ fn loadQwen4KernelsMetal(
     k.v5_fwht_quant = try device.getKernel(v6_mod, "hix2_v5_fwht_quant_i8");
     k.v6_unrot_out_128 = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128");
     k.fitq2 = Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
-    k.hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir);
+    k.hi2_v7 = hi2_v7_loader.loadOptionalKernelsOnDevice(allocator, io, device, dev_idx, hsaco_dir);
     k.is_metal = true;
     return k;
 }
@@ -960,6 +864,24 @@ fn loadQwen4KernelsRocm(
     const verify_moe_layer_v6_tp_m8 = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp_m8") catch zero_kern;
     const verify_moe_layer_v6_prof_m8 = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_prof_m8") catch verify_moe_layer_v6_m8;
     const verify_moe_layer_v6_tp_prof_m8 = device.getKernel(verify_moe_mod, "hix2_qwen4_verify_moe_layer_v6_tp_prof_m8") catch verify_moe_layer_v6_tp_m8;
+    const fitq2_slice_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_fitq2_slice.hsaco") catch null;
+    const fitq2_vmoe_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_fitq2_verify_moe.hsaco") catch null;
+    const verify_gdn_slice_fitq2 = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_gdn_slice_fitq2") catch zero_kern) else zero_kern;
+    const verify_gdn_slice_fitq2_tp = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_gdn_slice_fitq2_tp") catch zero_kern) else zero_kern;
+    const verify_gdn_slice_fitq2_m8 = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_gdn_slice_fitq2_m8") catch zero_kern) else zero_kern;
+    const verify_gdn_slice_fitq2_tp_m8 = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_gdn_slice_fitq2_tp_m8") catch zero_kern) else zero_kern;
+    const verify_qsa_slice_fitq2 = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_qsa_slice_fitq2") catch zero_kern) else zero_kern;
+    const verify_qsa_slice_fitq2_tp = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_qsa_slice_fitq2_tp") catch zero_kern) else zero_kern;
+    const verify_qsa_slice_fitq2_m8 = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_qsa_slice_fitq2_m8") catch zero_kern) else zero_kern;
+    const verify_qsa_slice_fitq2_tp_m8 = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_qsa_slice_fitq2_tp_m8") catch zero_kern) else zero_kern;
+    const verify_lm_slice_fitq2 = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_lm_slice_fitq2") catch zero_kern) else zero_kern;
+    const verify_lm_slice_fitq2_tp = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_lm_slice_fitq2_tp") catch zero_kern) else zero_kern;
+    const verify_lm_slice_fitq2_m8 = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_lm_slice_fitq2_m8") catch zero_kern) else zero_kern;
+    const verify_lm_slice_fitq2_tp_m8 = if (fitq2_slice_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_lm_slice_fitq2_tp_m8") catch zero_kern) else zero_kern;
+    const verify_moe_layer_fitq2 = if (fitq2_vmoe_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_moe_layer_fitq2") catch zero_kern) else zero_kern;
+    const verify_moe_layer_fitq2_tp = if (fitq2_vmoe_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_moe_layer_fitq2_tp") catch zero_kern) else zero_kern;
+    const verify_moe_layer_fitq2_m8 = if (fitq2_vmoe_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_moe_layer_fitq2_m8") catch zero_kern) else zero_kern;
+    const verify_moe_layer_fitq2_tp_m8 = if (fitq2_vmoe_mod) |m| (device.getKernel(m, "hix2_qwen4_verify_moe_layer_fitq2_tp_m8") catch zero_kern) else zero_kern;
     const glp_kernels: glp_runtime.GlpKernels = if (load_steer)
         try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir)
     else
@@ -1001,8 +923,12 @@ fn loadQwen4KernelsRocm(
         .gather = try device.getKernel(vh_mod, "hix2_kir_vocab_lm_head_gather"),
     } else |_| .{};
 
-    const fitq_kernels: FitqKernels = FitqKernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
-    const fitq2_kernels: Fitq2Kernels = Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
+    var fitq_kernels: FitqKernels = .{};
+    var fitq2_kernels: Fitq2Kernels = .{};
+    if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq2_quant.hsaco")) |fitq_mod| {
+        fitq_kernels = FitqKernels.loadFromModule(device, fitq_mod) catch .{};
+        fitq2_kernels = Fitq2Kernels.loadFromModule(device, fitq_mod) catch .{};
+    } else |_| {}
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
@@ -1070,6 +996,7 @@ fn loadQwen4KernelsRocm(
         .qsa_attn_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_split_f16"),
         .qsa_attn_prefill = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_f16"),
         .qsa_attn_prefill_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_split_f16"),
+        .qsa_attn_prefill_br1_wmma = device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_br1_wmma_f16") catch null,
         .qsa_attn_prefill_bm16 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_f16"),
         .qsa_attn_prefill_bm16_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_split_f16"),
         .qsa_attn_prefill_bm16_p1 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16"),
@@ -1171,6 +1098,8 @@ fn loadQwen4KernelsRocm(
         .decode_megakernel_tp = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_tp"),
         .decode_megakernel_v6_tp = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_v6_tp"),
         .decode_megakernel_v6_tp_prof = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_v6_tp_prof"),
+        .decode_megakernel_fitq2 = device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_fitq2") catch zero_kern,
+        .decode_megakernel_fitq2_tp = device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_fitq2_tp") catch zero_kern,
         .verify_megakernel = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel"),
         .verify_megakernel_v6 = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6"),
         .verify_megakernel_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_tp"),
@@ -1215,6 +1144,22 @@ fn loadQwen4KernelsRocm(
         .verify_moe_layer_v6_tp_m8 = verify_moe_layer_v6_tp_m8,
         .verify_moe_layer_v6_prof_m8 = verify_moe_layer_v6_prof_m8,
         .verify_moe_layer_v6_tp_prof_m8 = verify_moe_layer_v6_tp_prof_m8,
+        .verify_gdn_slice_fitq2 = verify_gdn_slice_fitq2,
+        .verify_gdn_slice_fitq2_tp = verify_gdn_slice_fitq2_tp,
+        .verify_gdn_slice_fitq2_m8 = verify_gdn_slice_fitq2_m8,
+        .verify_gdn_slice_fitq2_tp_m8 = verify_gdn_slice_fitq2_tp_m8,
+        .verify_qsa_slice_fitq2 = verify_qsa_slice_fitq2,
+        .verify_qsa_slice_fitq2_tp = verify_qsa_slice_fitq2_tp,
+        .verify_qsa_slice_fitq2_m8 = verify_qsa_slice_fitq2_m8,
+        .verify_qsa_slice_fitq2_tp_m8 = verify_qsa_slice_fitq2_tp_m8,
+        .verify_lm_slice_fitq2 = verify_lm_slice_fitq2,
+        .verify_lm_slice_fitq2_tp = verify_lm_slice_fitq2_tp,
+        .verify_lm_slice_fitq2_m8 = verify_lm_slice_fitq2_m8,
+        .verify_lm_slice_fitq2_tp_m8 = verify_lm_slice_fitq2_tp_m8,
+        .verify_moe_layer_fitq2 = verify_moe_layer_fitq2,
+        .verify_moe_layer_fitq2_tp = verify_moe_layer_fitq2_tp,
+        .verify_moe_layer_fitq2_m8 = verify_moe_layer_fitq2_m8,
+        .verify_moe_layer_fitq2_tp_m8 = verify_moe_layer_fitq2_tp_m8,
         .moe_sort_hist = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_hist"),
         .moe_sort_scatter = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_scatter"),
         .moe_sort_tiles_1cta = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_tiles_1cta"),
@@ -1297,7 +1242,7 @@ fn loadQwen4KernelsRocm(
         .fitq = fitq_kernels,
         .fitq2 = fitq2_kernels,
         .vocab_head = vocab_head_kernels,
-        .hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir),
+        .hi2_v7 = hi2_v7_loader.loadOptionalKernelsOnDevice(allocator, io, device, dev_idx, hsaco_dir),
         .moe_adaptive_skip = if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "moe_adaptive_kir.hsaco")) |am|
             (device.getKernel(am, "hix2_moe_adaptive_skip_f32") catch null)
         else |_|
@@ -1446,6 +1391,8 @@ pub const V5WeightHandle = struct {
     fitq_code_mask: u32 = 0,
     fitq_has_out_rot: bool = false,
     fitq_out_signs_resident: bool = false,
+    fitq_max_rot_in: u32 = 0,
+    fitq_uniform_rot_out: bool = true,
     ggml_kind: ggml_quant.GgmlKind = .iq4_nl,
     num_slices: u32,
     needs_pair_quant: bool,
@@ -1984,7 +1931,7 @@ pub const Qwen4ShardingPlan = struct {
 
     pub fn resolveAllowMoeEp(mc: *const model_config.ModelConfig, tp_world: u32) bool {
         if (tp_world <= 1) return false;
-        if (!mc.quant_format.isHi2V6() and !mc.quant_format.isFitq()) return false;
+        if (!mc.quant_format.isHi2V6() and !mc.quant_format.isHi2V7() and !mc.quant_format.isFitq()) return false;
         if (mc.n_routed_experts == 0 or (mc.n_routed_experts % tp_world) != 0) return false;
         if (std.c.getenv("HIX2_QWEN4_MOE_EP")) |raw| {
             if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")) return false;
@@ -2061,7 +2008,7 @@ pub const Qwen4ShardingPlan = struct {
         }
 
         const moe_ep = opts.allow_moe_ep and (tp_world > 1) and
-            (mc.quant_format.isHi2V6() or mc.quant_format.isFitq()) and
+            (mc.quant_format.isHi2V6() or mc.quant_format.isHi2V7() or mc.quant_format.isFitq()) and
             (mc.n_routed_experts > 0) and ((mc.n_routed_experts % tp_world) == 0);
         const moe_ep_world: u32 = if (moe_ep) tp_world else 1;
         const moe_ep_rank: u32 = if (moe_ep) tp_rank else 0;
@@ -2236,18 +2183,14 @@ pub fn computeWeightVramBytesTp(
     return computeWeightVramBytesTpEx(entries, n_routed_experts, offload_moe, tp_world, shard_qsa_kv, true);
 }
 
+pub const STAGE_ENTRY_SPEC = pp_plan.StageEntrySpec{
+    .embed_prefixes = &.{"embed."},
+    .head_prefixes = &.{ "final_hc.", "lm_head." },
+    .layer_prefixes = &.{"L"},
+};
+
 pub fn entryBelongsToStage(name: []const u8, stage: pp_plan.StageSlice) bool {
-    if (std.mem.startsWith(u8, name, "embed.")) return stage.has_embed;
-    if (std.mem.startsWith(u8, name, "final_hc.") or std.mem.startsWith(u8, name, "lm_head.")) return stage.has_head;
-    if (name.len > 2 and name[0] == 'L' and name[1] >= '0' and name[1] <= '9') {
-        var idx_end: usize = 1;
-        while (idx_end < name.len and name[idx_end] >= '0' and name[idx_end] <= '9') : (idx_end += 1) {}
-        if (idx_end < name.len and name[idx_end] == '.') {
-            const l_idx = std.fmt.parseInt(u32, name[1..idx_end], 10) catch return true;
-            return stage.containsLayer(l_idx);
-        }
-    }
-    return true;
+    return pp_plan.entryBelongsToStage(name, stage, STAGE_ENTRY_SPEC);
 }
 
 pub fn computeWeightVramBytesTpEx(
@@ -3333,7 +3276,7 @@ test "Qwen4 Metal 4 kernel loader initializes qwen4_ops, common_ops, dense_gemm,
     try std.testing.expect(k.hi2_v7.?.moe_fwht_i8 != null);
     try std.testing.expect(k.hi2_v7.?.moe_gemv_pair != null);
     try std.testing.expect(k.hi2_v7.?.moe_gemv_pair_unrot128 != null);
-    try std.testing.expectEqual(@as(usize, 3), hi2v7_moe_abi.Hi2V7Bundle.kernels.len);
+    try std.testing.expectEqual(@as(usize, 10), hi2v7_moe_abi.Hi2V7Bundle.kernels.len);
     try std.testing.expect(k.hc_norm.symbol_ptr != 0);
     try std.testing.expect(k.ple_gate.symbol_ptr != 0);
     try std.testing.expect(k.gdn_step.symbol_ptr != 0);

@@ -88,6 +88,48 @@ comptime {
     if (@offsetOf(Hix2Qwen4Hi2V7MoeGemvArgs, "pad0") != 76) @compileError("Hix2Qwen4Hi2V7MoeGemvArgs.pad0 offset mismatch");
 }
 
+/// Token-sorted grouped HI2 v7 MoE WMMA_i8 prefill args (optional fused FWHT-128 unrotation).
+/// Source: `abi/qwen4/hix2_qwen4_abi.h`
+pub const Hix2Qwen4Hi2V7MoeGemmArgs = extern struct {
+    x_i8_va: u64 = 0,
+    x_sc_va: u64 = 0,
+    x_raw_va: u64 = 0,
+    expert_tbl_va: u64 = 0,
+    sorted_ids_va: u64 = 0,
+    cta_info_va: u64 = 0,
+    num_ctas_va: u64 = 0,
+    out_va: u64 = 0,
+    pairs: u32 = 0,
+    x_src_div: u32 = 0,
+    out_stride: u32 = 0,
+    x_stride: u32 = 0,
+    x_raw_stride: u32 = 0,
+    expert_mod: u32 = 0,
+    flags: u32 = 0,
+    r_total: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Hix2Qwen4Hi2V7MoeGemmArgs) != 96) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs size mismatch");
+    if (@alignOf(Hix2Qwen4Hi2V7MoeGemmArgs) != 8) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs align mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "x_i8_va") != 0) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.x_i8_va offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "x_sc_va") != 8) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.x_sc_va offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "x_raw_va") != 16) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.x_raw_va offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "expert_tbl_va") != 24) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.expert_tbl_va offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "sorted_ids_va") != 32) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.sorted_ids_va offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "cta_info_va") != 40) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.cta_info_va offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "num_ctas_va") != 48) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.num_ctas_va offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "out_va") != 56) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.out_va offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "pairs") != 64) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.pairs offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "x_src_div") != 68) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.x_src_div offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "out_stride") != 72) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.out_stride offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "x_stride") != 76) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.x_stride offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "x_raw_stride") != 80) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.x_raw_stride offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "expert_mod") != 84) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.expert_mod offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "flags") != 88) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.flags offset mismatch");
+    if (@offsetOf(Hix2Qwen4Hi2V7MoeGemmArgs, "r_total") != 92) @compileError("Hix2Qwen4Hi2V7MoeGemmArgs.r_total offset mismatch");
+}
+
 pub const KernelEntryMeta = struct {
     field_name: []const u8,
     symbol: []const u8,
@@ -113,9 +155,16 @@ pub const Hi2V7Bundle = BundleMeta{
     .kernels = &.{
         .{ .field_name = "moe_fwht_i8", .symbol = "hix2_qwen4_hi2v7_moe_fwht_i8", .required = false },
         .{ .field_name = "moe_gemv_pair", .symbol = "hix2_qwen4_hi2v7_moe_gemv_pair", .required = false },
+        .{ .field_name = "moe_gemv_pair_sk4", .symbol = "hix2_qwen4_hi2v7_moe_gemv_pair_sk4", .required = false },
         .{ .field_name = "moe_gemv_pair_unrot128", .symbol = "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128", .required = false },
+        .{ .field_name = "moe_gemm_sorted_wmma_bm32", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm32", .required = false },
+        .{ .field_name = "moe_gemm_sorted_wmma_bm64", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm64", .required = false },
+        .{ .field_name = "moe_gemm_sorted_wmma_bm32_unrot128", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm32_unrot128", .required = false },
+        .{ .field_name = "moe_gemm_sorted_wmma_bm64_unrot128", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm64_unrot128", .required = false },
+        .{ .field_name = "moe_gemm_sorted_wmma_bm128", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128", .required = false },
+        .{ .field_name = "moe_gemm_sorted_wmma_bm128_unrot128", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128_unrot128", .required = false },
     },
-    .structs = &.{"Hix2Hi2V7MoeExpertEntry", "Hix2Qwen4Hi2V7MoeFwhtArgs", "Hix2Qwen4Hi2V7MoeGemvArgs"},
+    .structs = &.{ "Hix2Hi2V7MoeExpertEntry", "Hix2Qwen4Hi2V7MoeFwhtArgs", "Hix2Qwen4Hi2V7MoeGemvArgs", "Hix2Qwen4Hi2V7MoeGemmArgs" },
 };
 
 pub const ALL_BUNDLES = [_]BundleMeta{

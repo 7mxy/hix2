@@ -309,6 +309,22 @@ pub const StageChannel = struct {
         };
     }
 
+    /// Zero-eager AqlGraph-recordable push of `[M, H]` activations to next stage,
+    /// dispatching through `device` so stage-local `StageDeviceView` queue handles
+    /// are remapped to their global device queue before reaching the parent HAL.
+    pub fn submitPushActOn(
+        self: *const StageChannel,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        seq: u32,
+        src_va: u64,
+        n_bytes: u32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const args = try self.buildPushArgs(seq, src_va, n_bytes);
+        try device.submitKernelEx(q, self.push_kernel, .{ args.n_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+    }
+
     /// Zero-eager AqlGraph-recordable push of `[M, H]` activations to next stage.
     pub fn submitPushAct(
         self: *const StageChannel,
@@ -318,8 +334,23 @@ pub const StageChannel = struct {
         n_bytes: u32,
         opts: hal.DispatchOpts,
     ) !void {
-        const args = try self.buildPushArgs(seq, src_va, n_bytes);
-        try self.device.submitKernelEx(q, self.push_kernel, .{ args.n_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        return self.submitPushActOn(self.device, q, seq, src_va, n_bytes, opts);
+    }
+
+    /// Zero-eager AqlGraph-recordable acquire wait (and optional unpack copy when `dst_va != 0`),
+    /// dispatching through `device` so stage-local `StageDeviceView` queue handles
+    /// are remapped to their global device queue before reaching the parent HAL.
+    pub fn submitWaitRecvOn(
+        self: *const StageChannel,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        seq: u32,
+        dst_va: u64,
+        n_bytes: u32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const args = try self.buildWaitArgs(seq, dst_va, n_bytes);
+        try device.submitKernelEx(q, self.wait_kernel, .{ args.n_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
     }
 
     /// Zero-eager AqlGraph-recordable acquire wait (and optional unpack copy when `dst_va != 0`).
@@ -331,8 +362,22 @@ pub const StageChannel = struct {
         n_bytes: u32,
         opts: hal.DispatchOpts,
     ) !void {
-        const args = try self.buildWaitArgs(seq, dst_va, n_bytes);
-        try self.device.submitKernelEx(q, self.wait_kernel, .{ args.n_blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        return self.submitWaitRecvOn(self.device, q, seq, dst_va, n_bytes, opts);
+    }
+
+    /// Zero-eager single-wave token-ID writeback from final stage (`PP-1`) back to Stage 0,
+    /// dispatching through `device` so stage-local queue handles are remapped.
+    pub fn submitTokenWritebackOn(
+        self: *const StageChannel,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        seq: u32,
+        src_tok_va: u64,
+        n_tokens: u32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const args = try self.buildTokenWritebackArgs(seq, src_tok_va, n_tokens);
+        try device.submitKernelEx(q, self.tok_wb_kernel, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
     }
 
     /// Zero-eager single-wave token-ID writeback from final stage (`PP-1`) back to Stage 0.
@@ -344,8 +389,23 @@ pub const StageChannel = struct {
         n_tokens: u32,
         opts: hal.DispatchOpts,
     ) !void {
-        const args = try self.buildTokenWritebackArgs(seq, src_tok_va, n_tokens);
-        try self.device.submitKernelEx(q, self.tok_wb_kernel, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        return self.submitTokenWritebackOn(self.device, q, seq, src_tok_va, n_tokens, opts);
+    }
+
+    /// Host-pinned / SDMA async copy helper for environments preferring DMA engine transfer
+    /// over shader P2P stores, dispatching through `device`.
+    pub fn submitSdmaFallbackCopyOn(
+        self: *const StageChannel,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        seq: u32,
+        src_va: u64,
+        n_bytes: usize,
+        sig: ?*hal.Signal,
+    ) !void {
+        if (!self.peer_mapped or self.dst_stage_va == 0) return error.Unsupported;
+        if (n_bytes > self.slot_bytes) return error.BufferTooSmall;
+        try device.submitCopyAsync(q, self.stageSlotVaRemote(seq), src_va, n_bytes, sig);
     }
 
     /// Host-pinned / SDMA async copy helper for environments preferring DMA engine transfer
@@ -358,9 +418,7 @@ pub const StageChannel = struct {
         n_bytes: usize,
         sig: ?*hal.Signal,
     ) !void {
-        if (!self.peer_mapped or self.dst_stage_va == 0) return error.Unsupported;
-        if (n_bytes > self.slot_bytes) return error.BufferTooSmall;
-        try self.device.submitCopyAsync(q, self.stageSlotVaRemote(seq), src_va, n_bytes, sig);
+        return self.submitSdmaFallbackCopyOn(self.device, q, seq, src_va, n_bytes, sig);
     }
 
     /// Checks whether `hix2_pp_wait_recv` recorded a timeout/abort for `seq`
@@ -376,10 +434,11 @@ pub const StageChannel = struct {
     }
 
     /// Host-bounce copy path used when the producer GPU cannot map destination memory
-    /// at all (`!peer_mapped`). Copies from `src_buf` into coherent host-pinned staging
-    /// on the destination side via D2H and releases the doorbell word from the CPU.
-    pub fn copyViaHostStaging(
+    /// at all (`!peer_mapped`). Reads `src_buf` through `device` so stage-local
+    /// `StageDeviceView` buffer handles are remapped to their global device index.
+    pub fn copyViaHostStagingOn(
         self: *const StageChannel,
+        device: hal.DeviceHAL,
         seq: u32,
         src_buf: hal.GpuBuf,
         src_offset: usize,
@@ -389,10 +448,23 @@ pub const StageChannel = struct {
         const stage_hp = self.stage_buf.host_ptr orelse return error.Unsupported;
         const flag_hp = self.flag_buf.host_ptr orelse return error.Unsupported;
         const off = self.slotOffset(seq);
-        try self.device.copyD2H(stage_hp[off .. off + n_bytes], src_buf, src_offset);
+        try device.copyD2H(stage_hp[off .. off + n_bytes], src_buf, src_offset);
         const foff: usize = @intCast(self.flagOffset(seq));
         const flag_ptr: *u32 = @ptrCast(@alignCast(flag_hp + foff));
         @atomicStore(u32, flag_ptr, seq, .release);
+    }
+
+    /// Host-bounce copy path used when the producer GPU cannot map destination memory
+    /// at all (`!peer_mapped`). Copies from `src_buf` into coherent host-pinned staging
+    /// on the destination side via D2H and releases the doorbell word from the CPU.
+    pub fn copyViaHostStaging(
+        self: *const StageChannel,
+        seq: u32,
+        src_buf: hal.GpuBuf,
+        src_offset: usize,
+        n_bytes: usize,
+    ) !void {
+        return self.copyViaHostStagingOn(self.device, seq, src_buf, src_offset, n_bytes);
     }
 };
 

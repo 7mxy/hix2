@@ -2,11 +2,88 @@
 // SPDX-FileCopyrightText: Copyright contributors to the hix2 project
 //
 // Attribution:
-//   FITQ 2.0 (Morrowmake/fitq) Native Quantized Kernels
-//   (fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5,
-//    fq4, fq4p5, fq5, fq5p5, fq6, v2_plain8).
+//   Unified FITQ 1.x + 2.0 (Morrowmake/fitq) Native Quantized Kernels:
+//     - FITQ 1.x: t2, t2p5, t3, t3p5, t4, t5, t6, plain8
+//     - FITQ 2.0: fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5,
+//                 fq3, fq3p5, fq4, fq4p5, fq5, fq5p5, fq6, v2_plain8.
 #include "../../../abi/common/hix2_quant_abi.h"
 #include "hix2_kir_fitq2.h"
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_quant_a8(Hix2FitqQuantA8Args args) {
+    hix2_kir::fitq_quant_a8_impl(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq_swiglu_quant_a8(Hix2FitqSwigluQuantA8Args args) {
+    hix2_kir::fitq_swiglu_quant_a8_impl(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_fitq_unrot_out(Hix2FitqUnrotOutArgs args) {
+    hix2_kir::fitq_unrot_out_impl(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_fitq_moe_unrot_reduce(Hix2FitqMoeUnrotReduceArgs args) {
+    hix2_kir::fitq_moe_unrot_reduce_impl(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void hix2_fitq_splitk_reduce(Hix2V5SplitKReduceArgs args) {
+    hix2_kir::kir_splitk_reduce_impl<Hix2V5SplitKReduceArgs, false, true, true>(args);
+}
+
+#define HIX2_FITQ1_DEFINE_CODE_KERNELS(NAME, CODE_ID) \
+extern "C" __global__ __launch_bounds__(64, 8) \
+void hix2_fitq_##NAME##_gemv_a8(Hix2FitqGemvA8Args args) { \
+    hix2_kir::fitq_gemv_a8_impl<CODE_ID, 1u>(args); \
+} \
+extern "C" __global__ __launch_bounds__(256, 4) \
+void hix2_fitq_##NAME##_gemv_a8_cta_sk4(Hix2FitqGemvA8Args args) { \
+    hix2_kir::fitq_gemv_a8_impl<CODE_ID, 4u>(args); \
+} \
+extern "C" __global__ __launch_bounds__(64, 4) \
+void hix2_fitq_##NAME##_gemv_a8_grouped(Hix2FitqGemvA8GroupedArgs args) { \
+    hix2_kir::fitq_gemv_a8_grouped_impl<CODE_ID, 1u>(args); \
+} \
+extern "C" __global__ __launch_bounds__(256, 2) \
+void hix2_fitq_##NAME##_gemv_a8_cta_sk4_grouped(Hix2FitqGemvA8GroupedArgs args) { \
+    hix2_kir::fitq_gemv_a8_grouped_impl<CODE_ID, 4u>(args); \
+} \
+extern "C" __global__ __launch_bounds__(128, 2) \
+void hix2_fitq_##NAME##_gemm_a8(Hix2FitqGemmA8Args args) { \
+    hix2_kir::fitq_gemm_a8_impl<CODE_ID, false>(args); \
+} \
+extern "C" __global__ __launch_bounds__(128, 2) \
+void hix2_fitq_##NAME##_gemm_a8_splitk(Hix2FitqGemmA8Args args) { \
+    hix2_kir::fitq_gemm_a8_impl<CODE_ID, true>(args); \
+} \
+extern "C" __global__ __launch_bounds__(128, 2) \
+void hix2_fitq_##NAME##_gemm_a8_bm16(Hix2FitqGemmA8Args args) { \
+    hix2_kir::fitq_gemm_a8_impl<CODE_ID, false, 16u>(args); \
+} \
+extern "C" __global__ __launch_bounds__(128, 2) \
+void hix2_fitq_##NAME##_gemm_a8_bm16_splitk(Hix2FitqGemmA8Args args) { \
+    hix2_kir::fitq_gemm_a8_impl<CODE_ID, true, 16u>(args); \
+} \
+extern "C" __global__ __launch_bounds__(256, 2) \
+void hix2_fitq_##NAME##_gemm_a8_bm64(Hix2FitqGemmA8Args args) { \
+    hix2_kir::fitq_gemm_a8_impl<CODE_ID, false, 64u>(args); \
+} \
+extern "C" __global__ __launch_bounds__(256, 2) \
+void hix2_fitq_##NAME##_gemm_a8_bm64_splitk(Hix2FitqGemmA8Args args) { \
+    hix2_kir::fitq_gemm_a8_impl<CODE_ID, true, 64u>(args); \
+}
+
+HIX2_FITQ1_DEFINE_CODE_KERNELS(t2, HIX2_FITQ_CODE_T2)
+HIX2_FITQ1_DEFINE_CODE_KERNELS(t2p5, HIX2_FITQ_CODE_T2P5)
+HIX2_FITQ1_DEFINE_CODE_KERNELS(t3, HIX2_FITQ_CODE_T3)
+HIX2_FITQ1_DEFINE_CODE_KERNELS(t3p5, HIX2_FITQ_CODE_T3P5)
+HIX2_FITQ1_DEFINE_CODE_KERNELS(t4, HIX2_FITQ_CODE_T4)
+HIX2_FITQ1_DEFINE_CODE_KERNELS(t5, HIX2_FITQ_CODE_T5)
+HIX2_FITQ1_DEFINE_CODE_KERNELS(t6, HIX2_FITQ_CODE_T6)
+HIX2_FITQ1_DEFINE_CODE_KERNELS(plain8, HIX2_FITQ_CODE_PLAIN8)
 
 extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq2_quant_a8_blk128(Hix2FitqQuantA8Blk128Args args) {

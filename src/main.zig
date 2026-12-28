@@ -92,6 +92,7 @@ const io_uring_http = @import("server/io_uring_http.zig");
 const continuous_batch = @import("model/inkling2/engine.zig");
 const continuous_batch_bench = @import("model/inkling2/engine_bench.zig");
 const p2p_tp = @import("sched/p2p_tp.zig");
+const pp_coord = @import("sched/pp_coord.zig");
 const ebpf_monitor = @import("sched/ebpf_monitor.zig");
 const vcn = @import("hal/vcn.zig");
 const vision = @import("model/inkling2/vision.zig");
@@ -199,6 +200,8 @@ fn makeCommonServeOpts(
         .active_model_cfg = active_model_cfg,
         .default_eos_id = default_eos_id,
         .tp_world = cli.tp_world,
+        .pp_world = cli.pp_world,
+        .pp_splits_csv = cli.pp_splits_csv,
         .gpu_ids = gpu_list,
         .gpu_mem_util = cli.gpu_mem_util,
         .max_seq_len_opt = cli.max_seq_len_opt,
@@ -304,7 +307,6 @@ pub fn main(init: std.process.Init) !void {
         try cli_args.printUsage(cli.command, out);
         return;
     }
-    try rejectUnwiredPp(cli.pp_world, cli.pp_splits_csv, cli.run_test_server or cli.isServe() or cli.command == .@"test" or cli.command == .bench or cli.command == .quality, out);
 
     if (cli.command == .@"init-config") {
         try cli_init_config.run(allocator, io, em.get("HOME"), .{
@@ -453,6 +455,14 @@ pub fn main(init: std.process.Init) !void {
     if (cli.max_seq_len_opt) |ms| {
         if (ms > active_model_cfg.max_position_embeddings) return error.InvalidArgs;
     }
+    try rejectUnwiredPp(
+        cli.pp_world,
+        cli.pp_splits_csv,
+        active_model_cfg.arch,
+        cli.run_test_server or cli.isServe(),
+        cli.command == .@"test" or cli.command == .bench or cli.command == .quality,
+        out,
+    );
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
     const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
     const is_lfm3_serve = cli.isServe() and (active_model_cfg.arch == .lfm3_omni or active_model_cfg.arch == .lfm3_vl or active_model_cfg.arch == .lfm3);
@@ -1313,24 +1323,53 @@ pub fn main(init: std.process.Init) !void {
     _ = elf_hsaco;
 }
 
-fn rejectUnwiredPp(pp_world: u32, pp_splits_csv: ?[]const u8, is_exec_cmd: bool, out: anytype) !void {
-    if (!is_exec_cmd) return;
-    if (pp_world > 1 or pp_splits_csv != null) {
-        try out.print("Error: --pp {d} is not yet wired into multi-stage serve/test execution (omit --pp or use --pp 1 until §10O PR 2 wires the multi-stage coordinator)\n", .{pp_world});
-        return error.InvalidArgs;
+fn rejectUnwiredPp(
+    pp_world: u32,
+    pp_splits_csv: ?[]const u8,
+    arch: model_config.ModelArch,
+    is_serve_cmd: bool,
+    is_other_exec_cmd: bool,
+    out: anytype,
+) !void {
+    if (!is_serve_cmd and !is_other_exec_cmd) return;
+    if (pp_world <= 1 and pp_splits_csv == null) return;
+    if (is_serve_cmd and pp_coord.archSupportsPipelineParallel(arch)) {
+        if (pp_world <= 1 and pp_splits_csv != null) {
+            try out.print("Error: --pp-splits requires --pp > 1 (got --pp {d})\n", .{pp_world});
+            return error.InvalidArgs;
+        }
+        return;
     }
+    if (is_serve_cmd) {
+        try out.print(
+            "Error: --pp {d} is not yet wired for architecture '{s}' (currently wired: qwen4_moe, mistral5)\n",
+            .{ pp_world, @tagName(arch) },
+        );
+    } else {
+        try out.print(
+            "Error: --pp {d} is currently wired for serve/test-server only (omit --pp or use --pp 1 for this command)\n",
+            .{pp_world},
+        );
+    }
+    return error.InvalidArgs;
 }
 
-test "rejectUnwiredPp fails closed on --pp > 1 or --pp-splits while allowing default PP=1" {
-    var buf: [256]u8 = undefined;
+test "rejectUnwiredPp gates by architecture via pp_coord capability table" {
+    var buf: [512]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    try rejectUnwiredPp(1, null, true, &w);
-    try rejectUnwiredPp(3, "14,13,13", false, &w);
-    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(3, null, true, &w));
+    try rejectUnwiredPp(1, null, .inkling2_loop, true, false, &w);
+    try rejectUnwiredPp(3, "14,13,13", .inkling2_loop, false, false, &w);
+    try rejectUnwiredPp(2, null, .qwen4_moe, true, false, &w);
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(1, "20,20", .qwen4_moe, true, false, &w));
+    try rejectUnwiredPp(2, null, .mistral5, true, false, &w);
+    try rejectUnwiredPp(4, "10,10,10,10", .qwen4_moe, true, false, &w);
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .inkling2_loop, true, false, &w));
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(1, "40", true, &w));
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .muse_glimmer, true, false, &w));
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(3, "14,13,13", true, &w));
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(1, "40", .muse_glimmer, true, false, &w));
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .qwen4_moe, false, true, &w));
 }
 
 test {
@@ -1400,6 +1439,7 @@ test {
     _ = continuous_batch_bench;
     _ = p2p_tp;
     _ = @import("sched/pp_plan.zig");
+    _ = @import("sched/pp_coord.zig");
     _ = ebpf_monitor;
     _ = vision;
     _ = vision_test;

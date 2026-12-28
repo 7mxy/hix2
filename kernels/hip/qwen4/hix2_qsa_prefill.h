@@ -2063,8 +2063,6 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
                 hix2_lds_barrier();
             }
         } else {
-            // Coalesced uint4 loads: 4 threads per key load 2 consecutive 32-byte groups at once
-            // (1 uint4 per thread covers 16B = half of a group; 2 uint4s load 2 groups in 1 shot).
             const uint32_t k_pair = tid >> 3;
             const uint32_t seg = tid & 7u;
             const bool k0_ok = (2u * k_pair) < tile_n;
@@ -2074,80 +2072,17 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
             G_CPTR(uint8_t) vr0 = kv_pool_bytes + r0 * 288ull;
             G_CPTR(uint8_t) vr1 = kv_pool_bytes + r1 * 288ull;
 
-            uint4 v0_4 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 v1_4 = make_uint4(0u, 0u, 0u, 0u);
-            uint32_t m0_a = 0u, m0_b = 0u, m1_a = 0u, m1_b = 0u;
-            const uint32_t grp_pair_seg = seg & 3u; // 0..3 within 64B (2 groups)
-            const uint32_t which_grp = seg >> 2;    // 0 or 1 within pair
-            auto fetch_v_pair = [&](uint32_t gp) __attribute__((always_inline)) {
-                if (k0_ok) {
-                    v0_4 = reinterpret_cast<G_CPTR(uint4)>(vr0 + gp * 64u)[grp_pair_seg];
-                    m0_a = *reinterpret_cast<G_CPTR(uint32_t)>(vr0 + 256u + (gp * 2u + which_grp) * 4u);
-                } else {
-                    v0_4 = make_uint4(0u, 0u, 0u, 0u);
-                    m0_a = 0u;
-                }
-                if (k1_ok) {
-                    v1_4 = reinterpret_cast<G_CPTR(uint4)>(vr1 + gp * 64u)[grp_pair_seg];
-                    m1_a = *reinterpret_cast<G_CPTR(uint32_t)>(vr1 + 256u + (gp * 2u + which_grp) * 4u);
-                } else {
-                    v1_4 = make_uint4(0u, 0u, 0u, 0u);
-                    m1_a = 0u;
-                }
-            };
-            fetch_v_pair(0u);
             #pragma nounroll
             for (uint32_t g = 0u; g < 8u; ++g) {
-                if ((g & 1u) == 0u) {
-                    m0_b = hix2_shfl_xor_i32<4>(static_cast<int>(m0_a));
-                    m1_b = hix2_shfl_xor_i32<4>(static_cast<int>(m1_a));
+                uint32_t b4_v0 = 0u, mv0 = 0u, b4_v1 = 0u, mv1 = 0u;
+                if (k0_ok) {
+                    b4_v0 = *reinterpret_cast<G_CPTR(uint32_t)>(vr0 + g * 32u + seg * 4u);
+                    mv0 = *reinterpret_cast<G_CPTR(uint32_t)>(vr0 + 256u + g * 4u);
                 }
-                const uint32_t b4_0 = ((g & 1u) == 0u)
-                    ? ((grp_pair_seg == 0u) ? v0_4.x : ((grp_pair_seg == 1u) ? v0_4.y : ((grp_pair_seg == 2u) ? v0_4.z : v0_4.w)))
-                    : 0u;
-                (void)b4_0;
-                // Extract the 4B chunk for group `g` from the 16B `uint4` fetched for groups `2*gp .. 2*gp+1`:
-                const uint32_t off_in_64 = (g & 1u) * 32u + seg * 4u;
-                // Since `seg` spans 0..7 -> 0..31B inside group `g`, lane `seg` has `which_grp = seg>>2`,
-                // while `g&1` selects which half of the 2-group fetch we need. Exchange across `xor 4`:
-                const uint32_t peer0 = static_cast<uint32_t>(
-                    hix2_shfl_xor_i32<4>(static_cast<int>((g & 1u) == 0u ? ((which_grp == 0u) ? 0 : 0) : 0)));
-                (void)peer0;
-                (void)off_in_64;
-                // Clean direct group fetch from L1/L2 (already cached from uint4/same 64B line):
-                // Actually use the fetched uint4 directly by arranging `seg` so thread `seg` reads group `2*gp + (g&1)`:
-                const uint32_t word_sel = seg & 3u;
-                const uint32_t u0_w = (word_sel == 0u) ? v0_4.x : ((word_sel == 1u) ? v0_4.y : ((word_sel == 2u) ? v0_4.z : v0_4.w));
-                const uint32_t u1_w = (word_sel == 0u) ? v1_4.x : ((word_sel == 1u) ? v1_4.y : ((word_sel == 2u) ? v1_4.z : v1_4.w));
-                //Wait: for `v0_4`: `seg=0..3` loaded bytes [0..63] of group `2*gp`, `seg=4..7` loaded bytes [0..63] of group `2*gp+1`!
-                // Wait: `vr0 + gp*64` has bytes [0..31] = group `2*gp`, bytes [32..63] = group `2*gp+1`!
-                // So `grp_pair_seg = 0` (`seg=0` and `seg=4`) loaded bytes [0..15] of group `2*gp`;
-                // `grp_pair_seg = 1` loaded bytes [16..31] of group `2*gp`;
-                // `grp_pair_seg = 2` loaded bytes [0..15] of group `2*gp+1`;
-                // `grp_pair_seg = 3` loaded bytes [16..31] of group `2*gp+1`!
-                // Let's remap `seg` cleanly instead: let `t_in_8 = tid & 7`:
-                // - Even `g` needs bytes [0..31] (`grp_pair_seg = 0, 1`), odd `g` needs bytes [32..63] (`grp_pair_seg = 2, 3`)!
-                // - Thread `seg` (`0..7`) needs word `seg & 3` from `grp_pair_seg = ((g & 1) << 1) | (seg >> 2)`!
-                // Using `ds_bpermute` / `__shfl`: lane `(tid & ~7u) | (((g & 1u) << 1) | (seg >> 2))`?
-                // Wait: `seg` = `0..7` has `grp_pair_seg = seg & 3`, so lanes `0, 1` (`which_grp=0`) hold group `2*gp`!
-                // Lanes `2, 3` (`which_grp=0`) hold group `2*gp+1`!
-                // Lanes `4, 5` (`which_grp=1`) ALSO hold group `2*gp`, lanes `6, 7` hold group `2*gp+1`!
-                // Even simpler: lane `tid` loads `uint4` for `2*gp + (tid & 1)`? No, `seg & 1` = `0` loads group `2*gp` [0..15], `seg & 1` = `1` loads group `2*gp` [16..31], ...
-                // Let's keep it crystal clear and branch-free:
-                const uint32_t src_lane = (lane & ~7u) | ((g & 1u) << 1) | (seg >> 2);
-                const uint32_t p0_x = static_cast<uint32_t>(__shfl(static_cast<int>(v0_4.x), static_cast<int>(src_lane), 32));
-                const uint32_t p0_y = static_cast<uint32_t>(__shfl(static_cast<int>(v0_4.y), static_cast<int>(src_lane), 32));
-                const uint32_t p0_z = static_cast<uint32_t>(__shfl(static_cast<int>(v0_4.z), static_cast<int>(src_lane), 32));
-                const uint32_t p0_w = static_cast<uint32_t>(__shfl(static_cast<int>(v0_4.w), static_cast<int>(src_lane), 32));
-                const uint32_t p1_x = static_cast<uint32_t>(__shfl(static_cast<int>(v1_4.x), static_cast<int>(src_lane), 32));
-                const uint32_t p1_y = static_cast<uint32_t>(__shfl(static_cast<int>(v1_4.y), static_cast<int>(src_lane), 32));
-                const uint32_t p1_z = static_cast<uint32_t>(__shfl(static_cast<int>(v1_4.z), static_cast<int>(src_lane), 32));
-                const uint32_t p1_w = static_cast<uint32_t>(__shfl(static_cast<int>(v1_4.w), static_cast<int>(src_lane), 32));
-                (void)u0_w; (void)u1_w;
-                const uint32_t b4_v0 = (word_sel == 0u) ? p0_x : ((word_sel == 1u) ? p0_y : ((word_sel == 2u) ? p0_z : p0_w));
-                const uint32_t b4_v1 = (word_sel == 0u) ? p1_x : ((word_sel == 1u) ? p1_y : ((word_sel == 2u) ? p1_z : p1_w));
-                const uint32_t mv0 = ((g & 1u) == 0u) ? ((which_grp == 0u) ? m0_a : m0_b) : ((which_grp == 1u) ? m0_a : m0_b);
-                const uint32_t mv1 = ((g & 1u) == 0u) ? ((which_grp == 0u) ? m1_a : m1_b) : ((which_grp == 1u) ? m1_a : m1_b);
+                if (k1_ok) {
+                    b4_v1 = *reinterpret_cast<G_CPTR(uint32_t)>(vr1 + g * 32u + seg * 4u);
+                    mv1 = *reinterpret_cast<G_CPTR(uint32_t)>(vr1 + 256u + g * 4u);
+                }
 
                 uint2 v0_lo, v1_lo, v0, v1;
                 hix2_qwen4_dequant_i8x4_to_fp16x4_hilo(b4_v0, mv0, v0, v0_lo);
@@ -2169,9 +2104,6 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
                         __builtin_amdgcn_perm(v1lw[j], v0lw[j], 0x07060302u);
                 }
                 hix2_lds_barrier();
-                if ((g & 1u) == 0u && (g + 2u) < 8u) {
-                    fetch_v_pair((g >> 1) + 1u);
-                }
 
                 hix2_f32x8 loc_acc = {0, 0, 0, 0, 0, 0, 0, 0};
                 const uint32_t d_row = wg_kn * 16u + lane_rc;
@@ -2642,11 +2574,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
         G_PTR(uint16_t) out_base = reinterpret_cast<G_PTR(uint16_t)>(pm.out_va);
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            float l_tot = l_run[i];
-            l_tot += hix2_qwen4_dpp_row_xor<1>(l_tot);
-            l_tot += hix2_qwen4_dpp_row_xor<2>(l_tot);
-            l_tot += hix2_qwen4_dpp_row_xor<4>(l_tot);
-            l_tot += hix2_qwen4_dpp_row_xor<8>(l_tot);
+            const float l_tot = l_run[i];
             const uint32_t rr = wg_m * 16u + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
             const uint32_t tq = rr >> 3;
             const uint32_t g = rr & 7u;
@@ -2672,11 +2600,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
         G_PTR(float) acc_base = reinterpret_cast<G_PTR(float)>(pm.partial_acc_va);
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            float l_tot = l_run[i];
-            l_tot += hix2_qwen4_dpp_row_xor<1>(l_tot);
-            l_tot += hix2_qwen4_dpp_row_xor<2>(l_tot);
-            l_tot += hix2_qwen4_dpp_row_xor<4>(l_tot);
-            l_tot += hix2_qwen4_dpp_row_xor<8>(l_tot);
+            const float l_tot = l_run[i];
             const uint32_t rr = wg_m * 16u + static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
             const uint32_t tq = rr >> 3;
             const uint32_t g = rr & 7u;

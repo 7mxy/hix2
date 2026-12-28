@@ -2685,8 +2685,20 @@ pub const KfdAql = struct {
                             const slot: usize = @intCast(rptr_val & (QUEUE_PACKETS - 1));
                             const ring_pkts: [*]const AqlDispatchPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
                             const pkt = ring_pkts[slot];
+                            const findName = struct {
+                                fn lookup(mods: []const LoadedModule, kobj: u64) []const u8 {
+                                    for (mods) |m| {
+                                        if (kobj < m.vram_buf.va) continue;
+                                        const off = kobj - m.vram_buf.va;
+                                        for (m.parsed.kernels) |k| {
+                                            if (k.symbol_off == off) return k.name;
+                                        }
+                                    }
+                                    return "?";
+                                }
+                            }.lookup;
                             std.debug.print(
-                                "KFD waitSignal timeout: wptr={d} rptr={d} sig={d} hdp={} lds_hi=0x{x} scr_hi=0x{x} pkt(hdr=0x{x} wg=({d},{d},{d}) grid=({d},{d},{d}) kobj=0x{x} ka=0x{x})\n",
+                                "KFD waitSignal timeout: wptr={d} rptr={d} sig={d} hdp={} lds_hi=0x{x} scr_hi=0x{x} pkt(hdr=0x{x} wg=({d},{d},{d}) grid=({d},{d},{d}) kobj=0x{x} sym={s} ka=0x{x})\n",
                                 .{
                                     wp.*,
                                     rptr_val,
@@ -2702,9 +2714,28 @@ pub const KfdAql = struct {
                                     pkt.grid_size_y,
                                     pkt.grid_size_z,
                                     pkt.kernel_object,
+                                    findName(self.modules.items, pkt.kernel_object),
                                     pkt.kernarg_address,
                                 },
                             );
+                            const lo_i: u64 = if (rptr_val >= 4) rptr_val - 4 else 0;
+                            var ri: u64 = lo_i;
+                            while (ri < rptr_val + 4 and ri < wp.*) : (ri += 1) {
+                                const pp = ring_pkts[@intCast(ri & (QUEUE_PACKETS - 1))];
+                                std.debug.print("  ring[{d}]: hdr=0x{x} wg=({d},{d},{d}) grid=({d},{d},{d}) lds={d} sym={s} ka=0x{x}\n", .{
+                                    ri,
+                                    pp.header,
+                                    pp.workgroup_size_x,
+                                    pp.workgroup_size_y,
+                                    pp.workgroup_size_z,
+                                    pp.grid_size_x,
+                                    pp.grid_size_y,
+                                    pp.grid_size_z,
+                                    pp.group_segment_size,
+                                    findName(self.modules.items, pp.kernel_object),
+                                    pp.kernarg_address,
+                                });
+                            }
                         }
                     }
                     if (q_handle.idx == std.math.maxInt(usize) and q_handle.dev_idx < self.num_devs) {

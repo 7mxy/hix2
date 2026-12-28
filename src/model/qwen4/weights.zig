@@ -27,7 +27,7 @@ const pp_plan = @import("../../sched/pp_plan.zig");
 const fitq_loader = @import("fitq_loader.zig");
 const fitq2_loader = @import("fitq2_loader.zig");
 
-fn isFitq2Pack(pack_path: []const u8) bool {
+pub fn isFitq2Pack(pack_path: []const u8) bool {
     if (std.mem.endsWith(u8, pack_path, ".fitq")) return false;
     var threaded = std.Io.Threaded.init_single_threaded;
     return fitq2_loader.isFitq2Path(threaded.io(), pack_path);
@@ -184,6 +184,32 @@ pub fn readPackVramInfoEx(
         .min_moe_pool_per_slot_bytes = min_moe_pool_per_slot_bytes,
         .has_mtp = stream.getEntry("mtp.fc_embedding") != null,
     };
+}
+
+/// Estimates per-stage weight VRAM directly from the pack's stage-filtered entries,
+/// matching `Qwen4Weights.loadFromPackTp` placement rules (without double-charging
+/// embeddings/heads or charging GPU VRAM for host-resident embeddings).
+pub fn estimateStageWeightsVramBytes(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    mc: *const model_config.ModelConfig,
+    stage: pp_plan.StageSlice,
+    tp_world: u32,
+    host_embed: bool,
+    allow_hc_shard: bool,
+) !?u64 {
+    if (std.mem.endsWith(u8, pack_path, ".fitq") or isFitq2Pack(pack_path)) return null;
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+    defer stream.deinit();
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const sh = try types.Qwen4ShardingPlan.initWithOptions(mc, w, 0, .{
+        .allow_hc_shard = allow_hc_shard,
+        .allow_moe_ep = false,
+    });
+    const embed_vram_bytes: u64 = if (stage.has_embed and host_embed) types.computeEmbedVramBytes(stream.entries) else 0;
+    const base_vram_bytes: u64 = types.computeWeightVramBytesTpExStage(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, sh.hc_sharded, stage) +|
+        computeHcI8OverheadForLayers(mc, sh, @intCast(stage.layerCount()));
+    return base_vram_bytes -| embed_vram_bytes;
 }
 
 pub fn estimateAutoPleRamBytes(ple_ngram_bytes: u64, reserved_extra_bytes: u64) u64 {
@@ -1895,7 +1921,124 @@ pub const Qwen4Weights = struct {
         };
     }
 
+    fn buildQ4ShadowLmHeadV7(self: *Qwen4Weights) !?types.MtpQ4Weight {
+        const H: usize = @intCast(self.mc.hidden_size);
+        if (H == 0 or H > 4096 or (H & 127) != 0) return null;
+        if (self.stream.?.getEntry("lm_head.hi2v7blob") == null) return null;
+        const v = try self.readPackView("lm_head.hi2v7blob");
+        defer v.deinit(self.allocator);
+        const raw = v.bytes;
+        const view = hi2_v7.parseBlob(raw) catch return null;
+        const hdr = view.hdr;
+        if (hdr.num_slices != 1 or hdr.rot_out != 1 or hdr.k_out != 0 or
+            (hdr.rot_in != 128 and hdr.rot_in != 0) or
+            hdr.col_seed != hi2_v6.SEED_COL or hdr.k_pad != H or
+            hdr.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID or
+            (hdr.r_slice % hi2_v7.TILE_H_V7) != 0 or (H % hi2_v7.TILE_W_V7) != 0)
+        {
+            return null;
+        }
+        const row_start: usize = @as(usize, self.sh.lm_block_lo) * hi2_v5.ROW_GROUP;
+        const v_loc: usize = self.sh.vocab_local;
+        if (v_loc == 0 or row_start + v_loc > hdr.r_slice) return null;
+
+        const qad_mult: ?[]f32 = if (self.stream.?.getEntry("lm_head.hi2v7_scale_mult") != null) blk: {
+            const qm = try self.readPackView("lm_head.hi2v7_scale_mult");
+            defer qm.deinit(self.allocator);
+            if (qm.bytes.len != @as(usize, hdr.r_slice) * @sizeOf(f32)) return null;
+            const buf = try self.allocator.alloc(f32, hdr.r_slice);
+            @memcpy(std.mem.sliceAsBytes(buf), qm.bytes);
+            break :blk buf;
+        } else null;
+        defer if (qad_mult) |qm| self.allocator.free(qm);
+
+        var cb3_a: ?[8]i8 = null;
+        var cb3_b: ?[8]i8 = null;
+        if (view.cb3_words) |cb3| {
+            const cb_bytes = std.mem.sliceAsBytes(&cb3);
+            const cb_i8: []const i8 = @ptrCast(cb_bytes);
+            cb3_a = cb_i8[0..8].*;
+            cb3_b = cb_i8[8..16].*;
+        }
+
+        const is_soa = view.isSoa();
+        const n_groups: usize = H >> 7;
+        const n_rt: usize = hdr.r_slice / hi2_v7.TILE_H_V7;
+        const n_kt: usize = H / hi2_v7.TILE_W_V7;
+        const nw: usize = hdr.n_words;
+        const micro_exp = view.microExp(0);
+        const has_exp = micro_exp.blk_k > 0 and micro_exp.packed_u4.len > 0;
+        const exp_row_bytes: usize = if (has_exp) (H / micro_exp.blk_k) / 2 else 0;
+
+        const w_q4 = try self.allocator.alloc(u8, v_loc * (H >> 1));
+        defer self.allocator.free(w_q4);
+        const w_scale = try self.allocator.alloc(u16, v_loc * n_groups);
+        defer self.allocator.free(w_scale);
+
+        const rt0: usize = row_start / hi2_v7.TILE_H_V7;
+        const rt1: usize = (row_start + v_loc + hi2_v7.TILE_H_V7 - 1) / hi2_v7.TILE_H_V7;
+        var tile_words: [64]u32 = undefined;
+        var tile_i8: [hi2_v7.TILE_ELEMS_V7]i8 = undefined;
+        var tile_group_i8: [hi2_v7.TILE_H_V7][128]i8 = undefined;
+        var vals_f: [128]f32 = undefined;
+
+        for (rt0..rt1) |rt| {
+            for (0..n_groups) |grp| {
+                const kt_base = grp * 8;
+                for (0..8) |tk| {
+                    const kt = kt_base + tk;
+                    if (is_soa) {
+                        for (0..nw) |wi| {
+                            tile_words[wi] = view.codes[hi2_v7.inputMajorSoaWordOffset(rt, kt, wi, n_rt, nw)];
+                        }
+                        try hi2_v7.decodeTileV7(hdr.uniform_cid, tile_words[0..nw], cb3_a, cb3_b, view.w4nl_lut, false, &tile_i8);
+                    } else {
+                        const tidx = hi2_v7.inputMajorTileIndex(rt, kt, n_rt, n_kt);
+                        const w_off = tidx * nw;
+                        try hi2_v7.decodeTileV7(hdr.uniform_cid, view.codes[w_off..][0..nw], cb3_a, cb3_b, view.w4nl_lut, false, &tile_i8);
+                    }
+                    for (0..hi2_v7.TILE_H_V7) |tr| {
+                        @memcpy(tile_group_i8[tr][tk * 16 ..][0..16], tile_i8[tr * 16 ..][0..16]);
+                    }
+                }
+
+                for (0..hi2_v7.TILE_H_V7) |tr| {
+                    const r_abs = rt * hi2_v7.TILE_H_V7 + tr;
+                    if (r_abs < row_start or r_abs >= row_start + v_loc) continue;
+                    const r_i = r_abs - row_start;
+                    const rs = view.row_scale[r_abs] * (if (qad_mult) |qm| qm[r_abs] else 1.0);
+                    const dst_q4_row = w_q4[r_i * (H >> 1) ..][0..(H >> 1)];
+                    const dst_sc_row = w_scale[r_i * n_groups ..][0..n_groups];
+                    if (has_exp) {
+                        const row_bytes = micro_exp.packed_u4[r_abs * exp_row_bytes ..][0..exp_row_bytes];
+                        const blk_k: usize = micro_exp.blk_k;
+                        for (0..128) |j| {
+                            const delta = hi2_v7.MicroExpU4.unpack(row_bytes, (grp * 128 + j) / blk_k);
+                            const eff_s = hi2_v7.MicroExpU4.effectiveScaleF32(rs, delta);
+                            vals_f[j] = @as(f32, @floatFromInt(tile_group_i8[tr][j])) * eff_s;
+                        }
+                    } else {
+                        for (0..128) |j| {
+                            vals_f[j] = @as(f32, @floatFromInt(tile_group_i8[tr][j])) * rs;
+                        }
+                    }
+                    quantizeQ4LmGroup(&vals_f, dst_q4_row[grp * 64 ..][0..64], &dst_sc_row[grp]);
+                }
+            }
+        }
+
+        return .{
+            .w_q4 = try self.weights_arena.allocUpload(self.device, w_q4, 256),
+            .w_scale = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(w_scale), 256),
+            .vocab_local = @intCast(v_loc),
+            .hidden_size = @intCast(H),
+            .col_off = hdr.col_off,
+            .rot_in = hdr.rot_in,
+        };
+    }
+
     fn buildQ4ShadowLmHead(self: *Qwen4Weights) !?types.MtpQ4Weight {
+        if (self.mc.quant_format.isHi2V7()) return try self.buildQ4ShadowLmHeadV7();
         if (self.mc.quant_format.isHi2V6()) return try self.buildQ4ShadowLmHeadV6();
         if (self.mc.quant_format != .hi2_v5_0) return null;
         const H: usize = @intCast(self.mc.hidden_size);
@@ -2505,11 +2648,15 @@ pub const Qwen4Weights = struct {
                 .row_seed = mat.row_seed,
                 ._pad0 = 0,
             };
+            var d5 = v5MirrorFromV7Desc(d7);
+            d5.inv_col_scale_va = mat.inv_col_scale_va;
+            d5.col_off = mat.col_off;
+            d5.row_off = mat.row_off;
             return .{
                 .version = .v7,
                 .blob = .{ .va = mat.codes_va, .offset = 0, .size = blob_bytes.len },
                 .descs = .{ .va = mat.desc_va, .offset = 0, .size = @sizeOf(abi.Hix2Hi2V7Desc) },
-                .desc0 = v5MirrorFromV7Desc(d7),
+                .desc0 = d5,
                 .v7_desc0 = d7,
                 .v7_mat0 = mat,
                 .num_slices = 1,
@@ -2594,7 +2741,27 @@ pub const Qwen4Weights = struct {
         const raw = v.bytes;
         const ts0 = util.nowNs();
         if (std.mem.endsWith(u8, name, ".hi2v7blob")) {
-            return error.UnsupportedHi2V7TpSharding;
+            const sliced: []align(64) u8 = switch (shard) {
+                .full => unreachable,
+                .row_shard => |s| try hi2_v7.sliceHi2V7BlobRowSharded(self.allocator, raw, s.row_lo, s.row_count),
+                .row_ranges => |ranges| blk_rr: {
+                    var v7_ranges: [8]hi2_v7.RowRange = undefined;
+                    if (ranges.len > v7_ranges.len) return error.InvalidRowSlice;
+                    for (ranges, 0..) |rg, idx| {
+                        v7_ranges[idx] = .{
+                            .row_start = rg.row_start,
+                            .row_count = rg.row_count,
+                        };
+                    }
+                    break :blk_rr try hi2_v7.sliceHi2V7BlobRowRanges(self.allocator, raw, v7_ranges[0..ranges.len]);
+                },
+                .k_shard => |s| try hi2_v7.sliceHi2V7BlobKShard(self.allocator, raw, s.k_lo, s.k_slice),
+                .split_half_row_shard => |s| try hi2_v7.sliceHi2V7BlobSplitHalfRowSharded(self.allocator, raw, s.half_rows, s.part_off, s.part_len),
+                .expert_shard => |s| try hi2_v7.sliceHi2V7BlobExpertShard(self.allocator, raw, s.ep_world, s.ep_rank),
+            };
+            if (self.active_slice_ns) |acc| acc.* += elapsedNsSince(ts0);
+            defer self.allocator.free(sliced);
+            return self.fillV5OrV6BlobDescs(sliced, true);
         }
         if (self.mc.quant_format.isGgml()) {
             const sliced = try sliceGgmlBlob(self.allocator, raw, shard);
@@ -2667,8 +2834,12 @@ pub const Qwen4Weights = struct {
                 acc.* += elapsedNsSince(ts0);
             };
             if (std.mem.endsWith(u8, name, ".hi2v7blob")) {
-            return error.UnsupportedHi2V7TpSharding;
-        }
+                break :blk switch (shard_kind) {
+                    .none => unreachable,
+                    .w13 => try hi2_v7.sliceHi2V7BlobSplitHalfRowSharded(self.allocator, raw, self.mc.intermediate_size, shard_off, shard_len),
+                    .w2 => try hi2_v7.sliceHi2V7BlobKShard(self.allocator, raw, shard_off, shard_len),
+                };
+            }
         if (self.mc.quant_format.isGgml()) {
                 const sliced = try sliceGgmlBlob(self.allocator, raw, switch (shard_kind) {
                     .none => unreachable,
@@ -3445,6 +3616,9 @@ pub const Qwen4Weights = struct {
         }
         if (!has_v7_pack) {
             try validateQwen4LoadInvariants(&mc);
+        } else if (!mc.quant_format.isHi2V7()) {
+            // Packs created before PR #414 stripped format_version="7.0" from meta.config_json.
+            mc.quant_format = .hi2_v7_0;
         }
         mc.moe_topk_override = cfg.moe_topk_override;
         mc.moe_token_alpha = cfg.moe_token_alpha;
@@ -4102,20 +4276,64 @@ pub const Qwen4Weights = struct {
             const w13_res: V5DescsOnlyRes = if (v7_paged_w13) |r|
                 r
             else if (has_v7_experts) blk_v7_13: {
-                if (tp_world > 1) return error.UnsupportedHi2V7TpSharding;
                 const n_e: usize = @intCast(mc.n_routed_experts);
                 const list = try allocator.alloc(hi2_v7_loader.Hi2V7Mat, n_e);
+                @memset(list, std.mem.zeroes(hi2_v7_loader.Hi2V7Mat));
+                var first_mat: ?hi2_v7_loader.Hi2V7Mat = null;
                 for (0..n_e) |e| {
+                    if (sh.moe_ep and ((@as(u32, @intCast(e)) % sh.moe_ep_world) != sh.moe_ep_rank)) {
+                        continue;
+                    }
                     const base = try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w13", .{ l, e });
-                    list[e] = (try hi2_v7_loader.loadHi2V7FromPack(
-                        allocator,
-                        self.device,
-                        &self.weights_arena,
-                        &(self.stream.?),
-                        base,
-                        2 * mc.intermediate_size,
-                        mc.hidden_size,
-                    )) orelse return error.MissingPackEntry;
+                    list[e] = if (self.tp_world == 1 or sh.moe_ep)
+                        (try hi2_v7_loader.loadHi2V7FromPack(
+                            allocator,
+                            self.device,
+                            &self.weights_arena,
+                            &(self.stream.?),
+                            base,
+                            2 * mc.intermediate_size,
+                            mc.hidden_size,
+                        )) orelse return error.MissingPackEntry
+                    else blk_tp13: {
+                        const blob_name = try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w13.hi2v7blob", .{ l, e });
+                        const v = try self.readPackView(blob_name);
+                        defer v.deinit(allocator);
+                        const sliced = try hi2_v7.sliceHi2V7BlobSplitHalfRowSharded(allocator, v.bytes, mc.intermediate_size, moe_sh.off, moe_sh.len);
+                        defer allocator.free(sliced);
+                        const sm_name = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_scale_mult", .{base});
+                        const sm_opt = if (self.stream.?.getEntry(sm_name) != null) try self.readPackView(sm_name) else null;
+                        defer if (sm_opt) |sv| sv.deinit(allocator);
+                        var sm_sh: ?[]f32 = null;
+                        defer if (sm_sh) |sb| allocator.free(sb);
+                        if (sm_opt) |sv| {
+                            const half: usize = mc.intermediate_size;
+                            if (sv.bytes.len != 2 * half * @sizeOf(f32)) return error.InvalidSidecarSize;
+                            const out_sm = try allocator.alloc(f32, 2 * moe_sh.len);
+                            const row_b = moe_sh.len * @sizeOf(f32);
+                            const off0 = moe_sh.off * @sizeOf(f32);
+                            const off1 = (half + moe_sh.off) * @sizeOf(f32);
+                            @memcpy(std.mem.sliceAsBytes(out_sm[0..moe_sh.len]), sv.bytes[off0 .. off0 + row_b]);
+                            @memcpy(std.mem.sliceAsBytes(out_sm[moe_sh.len .. 2 * moe_sh.len]), sv.bytes[off1 .. off1 + row_b]);
+                            sm_sh = out_sm;
+                        }
+                        const ics_name = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_inv_col_scale", .{base});
+                        const ics_opt = if (self.stream.?.getEntry(ics_name) != null) try self.readPackView(ics_name) else null;
+                        defer if (ics_opt) |iv| iv.deinit(allocator);
+                        var ics_buf: ?[]u16 = null;
+                        defer if (ics_buf) |ib| allocator.free(ib);
+                        if (ics_opt) |iv| {
+                            if (iv.bytes.len != @as(usize, mc.hidden_size) * @sizeOf(u16)) return error.InvalidSidecarSize;
+                            const out_ic = try allocator.alloc(u16, mc.hidden_size);
+                            @memcpy(std.mem.sliceAsBytes(out_ic), iv.bytes);
+                            ics_buf = out_ic;
+                        }
+                        break :blk_tp13 try hi2_v7_loader.uploadHi2V7Blob(self.device, &self.weights_arena, sliced, .{
+                            .qad_scale_mult = sm_sh,
+                            .inv_col_scale = ics_buf,
+                        }, 2 * moe_sh.len, mc.hidden_size);
+                    };
+                    if (first_mat == null) first_mat = list[e];
                 }
                 v7_w13_opt = list;
                 const tbl = try allocator.alloc(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry, n_e);
@@ -4129,7 +4347,7 @@ pub const Qwen4Weights = struct {
                     };
                 }
                 v7_w13_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl), 256);
-                const m0 = list[0];
+                const m0 = first_mat orelse return error.MissingPackEntry;
                 break :blk_v7_13 .{
                     .handle = .{
                         .version = .v7,
@@ -4192,17 +4410,58 @@ pub const Qwen4Weights = struct {
             else if (has_v7_experts) blk_v7_2: {
                 const n_e: usize = @intCast(mc.n_routed_experts);
                 const list = try allocator.alloc(hi2_v7_loader.Hi2V7Mat, n_e);
+                @memset(list, std.mem.zeroes(hi2_v7_loader.Hi2V7Mat));
+                var first_mat: ?hi2_v7_loader.Hi2V7Mat = null;
                 for (0..n_e) |e| {
+                    if (sh.moe_ep and ((@as(u32, @intCast(e)) % sh.moe_ep_world) != sh.moe_ep_rank)) {
+                        continue;
+                    }
                     const base = try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w2", .{ l, e });
-                    list[e] = (try hi2_v7_loader.loadHi2V7FromPack(
-                        allocator,
-                        self.device,
-                        &self.weights_arena,
-                        &(self.stream.?),
-                        base,
-                        mc.hidden_size,
-                        mc.intermediate_size,
-                    )) orelse return error.MissingPackEntry;
+                    list[e] = if (self.tp_world == 1 or sh.moe_ep)
+                        (try hi2_v7_loader.loadHi2V7FromPack(
+                            allocator,
+                            self.device,
+                            &self.weights_arena,
+                            &(self.stream.?),
+                            base,
+                            mc.hidden_size,
+                            mc.intermediate_size,
+                        )) orelse return error.MissingPackEntry
+                    else blk_tp2: {
+                        const blob_name = try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w2.hi2v7blob", .{ l, e });
+                        const v = try self.readPackView(blob_name);
+                        defer v.deinit(allocator);
+                        const sliced = try hi2_v7.sliceHi2V7BlobKShard(allocator, v.bytes, moe_sh.off, moe_sh.len);
+                        defer allocator.free(sliced);
+                        const sm_name = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_scale_mult", .{base});
+                        const sm_opt = if (self.stream.?.getEntry(sm_name) != null) try self.readPackView(sm_name) else null;
+                        defer if (sm_opt) |sv| sv.deinit(allocator);
+                        var sm_buf: ?[]f32 = null;
+                        defer if (sm_buf) |sb| allocator.free(sb);
+                        if (sm_opt) |sv| {
+                            if (sv.bytes.len != @as(usize, mc.hidden_size) * @sizeOf(f32)) return error.InvalidSidecarSize;
+                            const out_sm = try allocator.alloc(f32, mc.hidden_size);
+                            @memcpy(std.mem.sliceAsBytes(out_sm), sv.bytes);
+                            sm_buf = out_sm;
+                        }
+                        const ics_name = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_inv_col_scale", .{base});
+                        const ics_opt = if (self.stream.?.getEntry(ics_name) != null) try self.readPackView(ics_name) else null;
+                        defer if (ics_opt) |iv| iv.deinit(allocator);
+                        var ics_sh: ?[]u16 = null;
+                        defer if (ics_sh) |ib| allocator.free(ib);
+                        if (ics_opt) |iv| {
+                            if (iv.bytes.len != @as(usize, mc.intermediate_size) * @sizeOf(u16)) return error.InvalidSidecarSize;
+                            const out_ic = try allocator.alloc(u16, moe_sh.len);
+                            const off_b = moe_sh.off * @sizeOf(u16);
+                            @memcpy(std.mem.sliceAsBytes(out_ic), iv.bytes[off_b .. off_b + moe_sh.len * @sizeOf(u16)]);
+                            ics_sh = out_ic;
+                        }
+                        break :blk_tp2 try hi2_v7_loader.uploadHi2V7Blob(self.device, &self.weights_arena, sliced, .{
+                            .qad_scale_mult = sm_buf,
+                            .inv_col_scale = ics_sh,
+                        }, mc.hidden_size, moe_sh.len);
+                    };
+                    if (first_mat == null) first_mat = list[e];
                 }
                 v7_w2_opt = list;
                 const tbl = try allocator.alloc(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry, n_e);
@@ -4216,7 +4475,7 @@ pub const Qwen4Weights = struct {
                     };
                 }
                 v7_w2_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl), 256);
-                const m0 = list[0];
+                const m0 = first_mat orelse return error.MissingPackEntry;
                 break :blk_v7_2 .{
                     .handle = .{
                         .version = .v7,
@@ -6144,9 +6403,7 @@ test "planQwen4KvArbiterBudget routes saved KV bytes to MoeExpertPager and reser
     );
 }
 
-pub fn sliceStagePageBytes(pb_full: []const usize, stage: pp_plan.StageSlice) []const usize {
-    return pb_full[stage.layer_start..stage.layer_end];
-}
+pub const sliceStagePageBytes = pp_plan.sliceStagePageBytes;
 
 test "computeHcI8OverheadForLayers scales strictly with PP stage layer count" {
     const mc = @import("config.zig").defaultModelConfig();

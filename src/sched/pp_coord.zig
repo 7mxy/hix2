@@ -625,9 +625,13 @@ const ActiveSlot = struct {
     canceled: bool = false,
 };
 
+pub const DEFAULT_MIXED_MICRO_CHUNK: u32 = 128;
+
 pub const CoordConfig = struct {
     max_chunk: u32 = p2p_pp.DEFAULT_MICRO_CHUNK,
     micro_chunk: u32 = 0,
+    /// Optional cap on prefill micro-chunk size when at least one decode request is active (`0` = keep `micro_chunk`).
+    mixed_micro_chunk: u32 = 0,
     max_active_seqs: usize = 1,
     owns_stages: bool = true,
     owns_mesh: bool = true,
@@ -716,6 +720,7 @@ pub const PpCoordinator = struct {
             .cfg = .{
                 .max_chunk = @max(@as(u32, 1), cfg.max_chunk),
                 .micro_chunk = cfg.micro_chunk,
+                .mixed_micro_chunk = cfg.mixed_micro_chunk,
                 .max_active_seqs = max_seqs,
                 .owns_stages = cfg.owns_stages,
                 .owns_mesh = cfg.owns_mesh,
@@ -1096,7 +1101,11 @@ pub const PpCoordinator = struct {
 
             if (has_active_decode) {
                 const start = sl.prefill_cursor;
-                const chunk_len = @min(req_chunk, prompt_len - start);
+                const mixed_cap: u32 = if (self.cfg.mixed_micro_chunk > 0)
+                    @min(self.cfg.mixed_micro_chunk, req_chunk)
+                else
+                    req_chunk;
+                const chunk_len = @min(mixed_cap, prompt_len - start);
                 const end = start + chunk_len;
                 const is_last = (end == prompt_len);
                 const seq = self.allocPpSeq();
@@ -1757,4 +1766,127 @@ test "PpCoordinator interleaves decode steps between prefill micro-chunks" {
     // Exact token conservation on prefill slot.
     try t.expectEqual(@as(usize, 1024), mocks[0].toks_by_slot[1]);
     try t.expectEqual(@as(usize, 1024), mocks[1].toks_by_slot[1]);
+}
+
+test "PpCoordinator caps mixed-step prefill chunks to protect decode ITL" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = std.testing.io;
+
+    const SizeMock = struct {
+        mu: std.Io.Mutex = .init,
+        io: std.Io,
+        max_chunk_slot0: usize = 0,
+        max_chunk_slot1: usize = 0,
+        pos_by_slot: [2]u32 = @splat(0),
+        chunks_slot1: usize = 0,
+
+        fn handle(self: *@This()) StageHandle {
+            return .{ .ptr = self, .vtable = &vt };
+        }
+        const vt = StageHandle.VTable{
+            .runStep = runStepFn,
+            .resetSlot = resetFn,
+            .snapshotMetrics = snapFn,
+            .modelInfo = infoFn,
+            .deinit = deinitFn,
+        };
+        fn selfOf(p: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(p));
+        }
+        fn runStepFn(p: *anyopaque, slot_idx: usize, tokens: []const u32, pos_start: u32, do_sample: bool, _: api.SamplingParams, pp_seq: u32) anyerror!?u32 {
+            const self = selfOf(p);
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            try std.testing.expectEqual(self.pos_by_slot[slot_idx], pos_start);
+            self.pos_by_slot[slot_idx] += @intCast(tokens.len);
+            if (slot_idx == 0) {
+                self.max_chunk_slot0 = @max(self.max_chunk_slot0, tokens.len);
+            } else {
+                self.max_chunk_slot1 = @max(self.max_chunk_slot1, tokens.len);
+                self.chunks_slot1 += 1;
+            }
+            return if (do_sample) @as(?u32, 2000 + pp_seq) else null;
+        }
+        fn resetFn(p: *anyopaque, slot_idx: usize) void {
+            const self = selfOf(p);
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            self.pos_by_slot[slot_idx] = 0;
+        }
+        fn snapFn(_: *anyopaque) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        fn infoFn(_: *anyopaque) backend_mod.ModelInfo {
+            return .{ .arch = .qwen4_moe, .max_seq_len = 262144 };
+        }
+        fn deinitFn(_: *anyopaque) void {}
+    };
+
+    const gpus = [_]u32{ 0, 1, 2, 3 };
+    const plan = try validateAndPlan(40, 2, 2, &gpus, .{}, null);
+    var mocks: [2]SizeMock = .{ .{ .io = io }, .{ .io = io } };
+    var handles = [_]StageHandle{ mocks[0].handle(), mocks[1].handle() };
+
+    const coord = try PpCoordinator.init(alloc, io, plan, &handles, null, .{
+        .max_chunk = 512,
+        .micro_chunk = 512,
+        .mixed_micro_chunk = DEFAULT_MIXED_MICRO_CHUNK,
+        .max_active_seqs = 2,
+        .owns_stages = true,
+        .owns_mesh = false,
+    });
+    defer coord.deinit();
+
+    // Pure c=1 prefill on slot 0 keeps the full 512-token micro-chunk.
+    const dec_prompt: [512]u32 = @splat(3);
+    _ = try coord.enqueue(&dec_prompt, &.{}, .{ .max_tokens = 12 }, null);
+    try t.expect(try coord.step());
+    {
+        const d = try coord.takeDeltas(alloc);
+        defer alloc.free(d);
+        try t.expectEqual(@as(usize, 1), d.len);
+    }
+    try t.expectEqual(@as(usize, 512), mocks[0].max_chunk_slot0);
+
+    // Mixed prefill on slot 1 while slot 0 decodes must cap chunks to DEFAULT_MIXED_MICRO_CHUNK (128).
+    const pf_prompt: [512]u32 = @splat(9);
+    _ = try coord.enqueue(&pf_prompt, &.{}, .{ .max_tokens = 1 }, null);
+    var iters: usize = 0;
+    while (mocks[0].pos_by_slot[1] < 512 and iters < 16) : (iters += 1) {
+        try t.expect(try coord.step());
+        const d = try coord.takeDeltas(alloc);
+        defer alloc.free(d);
+    }
+    try t.expectEqual(@as(usize, 128), mocks[0].max_chunk_slot1);
+    try t.expectEqual(@as(usize, 4), mocks[0].chunks_slot1);
+    try t.expectEqual(@as(usize, 512), mocks[0].pos_by_slot[1]);
+
+    // Default mixed_micro_chunk=0 keeps full 512-token chunks (protects offloaded MoE and PP>=4).
+    const plan4 = try validateAndPlan(40, 1, 4, &gpus, .{}, null);
+    var mocks4: [4]SizeMock = .{ .{ .io = io }, .{ .io = io }, .{ .io = io }, .{ .io = io } };
+    var handles4 = [_]StageHandle{ mocks4[0].handle(), mocks4[1].handle(), mocks4[2].handle(), mocks4[3].handle() };
+    const coord4 = try PpCoordinator.init(alloc, io, plan4, &handles4, null, .{
+        .max_chunk = 512,
+        .micro_chunk = 512,
+        .max_active_seqs = 2,
+        .owns_stages = true,
+        .owns_mesh = false,
+    });
+    defer coord4.deinit();
+    _ = try coord4.enqueue(&dec_prompt, &.{}, .{ .max_tokens = 4 }, null);
+    try t.expect(try coord4.step());
+    {
+        const d = try coord4.takeDeltas(alloc);
+        defer alloc.free(d);
+    }
+    _ = try coord4.enqueue(&pf_prompt, &.{}, .{ .max_tokens = 1 }, null);
+    iters = 0;
+    while (mocks4[0].pos_by_slot[1] < 512 and iters < 8) : (iters += 1) {
+        try t.expect(try coord4.step());
+        const d = try coord4.takeDeltas(alloc);
+        defer alloc.free(d);
+    }
+    try t.expectEqual(@as(usize, 512), mocks4[0].max_chunk_slot1);
+    try t.expectEqual(@as(usize, 1), mocks4[0].chunks_slot1);
 }

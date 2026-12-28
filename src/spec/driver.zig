@@ -188,6 +188,19 @@ pub fn recordSpecStep(
     }
 }
 
+/// Materializes `out[0 .. n_accepted + 1]` as `[accepted drafts..., bonus_or_fix_tok]`
+/// and returns the emitted token count (`n_accepted + 1`).
+pub fn copyEmittedTokens(
+    draft_tokens: []const u32,
+    n_accepted: usize,
+    bonus_or_fix_tok: u32,
+    out: []u32,
+) usize {
+    if (n_accepted > 0) @memcpy(out[0..n_accepted], draft_tokens[0..n_accepted]);
+    out[n_accepted] = bonus_or_fix_tok;
+    return n_accepted + 1;
+}
+
 /// Materializes `emit_buf[0 .. n_accepted + 1]` and records each committed token on `sl`.
 /// Returns true if `sl` still belongs to `saved_req_id` after recording all tokens.
 pub fn emitAndRecordTokens(
@@ -199,9 +212,8 @@ pub fn emitAndRecordTokens(
     bonus_or_fix_tok: u32,
     emit_buf: []u32,
 ) !bool {
-    if (n_accepted > 0) @memcpy(emit_buf[0..n_accepted], draft_tokens[0..n_accepted]);
-    emit_buf[n_accepted] = bonus_or_fix_tok;
-    for (emit_buf[0 .. n_accepted + 1]) |tok| {
+    const emit_n = copyEmittedTokens(draft_tokens, n_accepted, bonus_or_fix_tok, emit_buf);
+    for (emit_buf[0..emit_n]) |tok| {
         try engine.recordGeneratedToken(sl, tok);
         if (!sl.in_use or sl.req_id != saved_req_id) return false;
     }
@@ -395,6 +407,12 @@ test "driver verifyGreedyPreds, effectiveProbeInterval, and observeEmaWithBypass
     try std.testing.expect(!crossedSnapshotBoundary(0, 10, 200));
     try std.testing.expect(!crossedSnapshotBoundary(64, 10, 63));
     try std.testing.expect(crossedSnapshotBoundary(64, 63, 64));
+
+    var emitted: [4]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), copyEmittedTokens(&drafts, 2, 77, &emitted));
+    try std.testing.expectEqualSlices(u32, &.{ 11, 22, 77 }, emitted[0..3]);
+    try std.testing.expectEqual(@as(usize, 1), copyEmittedTokens(&drafts, 0, 5, &emitted));
+    try std.testing.expectEqualSlices(u32, &.{5}, emitted[0..1]);
 }
 
 test "driver BankSyncState, ensureHostF32Buf, and readVerifyPreds" {

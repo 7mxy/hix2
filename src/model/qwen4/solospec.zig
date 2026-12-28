@@ -831,8 +831,8 @@ pub const SoloSpecRuntime = struct {
     }
 
     pub fn deinit(self: *SoloSpecRuntime, device: hal.DeviceHAL) void {
-        if (self.draft_logits_host.len > 0) self.allocator.free(self.draft_logits_host);
-        if (self.target_logits_host.len > 0) self.allocator.free(self.target_logits_host);
+        spec.driver.freeHostF32Buf(self.allocator, &self.draft_logits_host);
+        spec.driver.freeHostF32Buf(self.allocator, &self.target_logits_host);
         self.verify_scratch.deinit(self.allocator);
         for (self.ranks) |*rr| rr.deinit(self.allocator, device);
         self.allocator.free(self.ranks);
@@ -863,6 +863,54 @@ pub const SoloSpecRuntime = struct {
             try spec.driver.copyShardedLogitsToHost(self.allocator, engine.device, engine, self.ranks, "draft_logits", out, m_tokens);
         } else {
             try spec.driver.copyShardedLogitsToHost(self.allocator, engine.device, engine, self.ranks, "verify_logits", out, m_tokens);
+        }
+    }
+
+    const VerifyCarryVas = struct {
+        part_v: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+        part_i: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+        ids: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+        wts: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    };
+
+    fn fillVerifyCarryVas(self: *const SoloSpecRuntime, w: usize) VerifyCarryVas {
+        var cv: VerifyCarryVas = .{};
+        for (0..w) |r| {
+            const rr = &self.ranks[r];
+            cv.part_v[r] = rr.carry_part_vals.va;
+            cv.part_i[r] = rr.carry_part_ids.va;
+            cv.ids[r] = if (r == 0) rr.carry_ids_host.va else rr.carry_ids.va;
+            cv.wts[r] = if (r == 0) rr.carry_wts_host.va else rr.carry_wts.va;
+        }
+        return cv;
+    }
+
+    fn readVerifyCarry(
+        self: *const SoloSpecRuntime,
+        engine: anytype,
+        verify_tp_mode: TpCarryMode,
+        m_tokens: usize,
+        topk: usize,
+        out_ids: *[MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32,
+        out_wts: *[MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32,
+    ) !void {
+        switch (verify_tp_mode) {
+            .use_gpu_outputs => {
+                const cid_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].carry_ids_host.host_ptr.?));
+                const cwt_ptr: [*]const f32 = @ptrCast(@alignCast(self.ranks[0].carry_wts_host.host_ptr.?));
+                @memcpy(out_ids[0 .. m_tokens * CARRY_TOPK], cid_ptr[0 .. m_tokens * CARRY_TOPK]);
+                @memcpy(out_wts[0 .. m_tokens * CARRY_TOPK], cwt_ptr[0 .. m_tokens * CARRY_TOPK]);
+            },
+            .host_merge => {
+                try self.mergeTpPartArgmax(engine, m_tokens, topk, null, out_ids, out_wts);
+            },
+        }
+    }
+
+    fn waitAllRanks(engine: anytype, w: usize) !void {
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
         }
     }
 
@@ -1226,17 +1274,7 @@ pub const SoloSpecRuntime = struct {
         }
 
         const vio = spec_common.fillVerifyIoVas(self.ranks, w, false);
-        var v_cpart_v_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_cpart_i_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_cids_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_cwts_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        for (0..w) |r| {
-            const rr = &self.ranks[r];
-            v_cpart_v_vas[r] = rr.carry_part_vals.va;
-            v_cpart_i_vas[r] = rr.carry_part_ids.va;
-            v_cids_vas[r] = if (r == 0) rr.carry_ids_host.va else rr.carry_ids.va;
-            v_cwts_vas[r] = if (r == 0) rr.carry_wts_host.va else rr.carry_wts.va;
-        }
+        const cv = self.fillVerifyCarryVas(w);
 
         engine.batch_items[0] = .{
             .sl = sl,
@@ -1259,10 +1297,10 @@ pub const SoloSpecRuntime = struct {
             .snap_pool_vas = snap_pool_vas,
             .solospec_mask_token_id = self.mask_token_id,
             .solospec_carry_topk = @intCast(topk),
-            .solospec_carry_part_vals_vas = if (!is_stoch) v_cpart_v_vas else @splat(0),
-            .solospec_carry_part_ids_vas = if (!is_stoch) v_cpart_i_vas else @splat(0),
-            .solospec_carry_ids_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) v_cids_vas else @splat(0),
-            .solospec_carry_wts_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) v_cwts_vas else @splat(0),
+            .solospec_carry_part_vals_vas = if (!is_stoch) cv.part_v else @splat(0),
+            .solospec_carry_part_ids_vas = if (!is_stoch) cv.part_i else @splat(0),
+            .solospec_carry_ids_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) cv.ids else @splat(0),
+            .solospec_carry_wts_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) cv.wts else @splat(0),
         });
 
         var ver_preds: [MAX_SOLOSPEC_BLOCK]u32 = @splat(0);
@@ -1272,25 +1310,13 @@ pub const SoloSpecRuntime = struct {
         var bonus_or_fix_tok: u32 = 0;
 
         if (!is_stoch) {
-            spec.driver.acquireHostFence();
+            try spec.driver.readVerifyPreds(engine.device, &self.ranks[0], ver_preds[0..block_w]);
             const verify_tp_mode = try resolveTpCarryMode(
                 w,
                 use_gpu_tp_carry_verify,
                 if (engine.tp_group) |*tpg| tpg else null,
             );
-            const p_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].verify_preds_host.host_ptr.?));
-            @memcpy(ver_preds[0..block_w], p_ptr[0..block_w]);
-            switch (verify_tp_mode) {
-                .use_gpu_outputs => {
-                    const cid_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].carry_ids_host.host_ptr.?));
-                    const cwt_ptr: [*]const f32 = @ptrCast(@alignCast(self.ranks[0].carry_wts_host.host_ptr.?));
-                    @memcpy(ver_carry_ids[0 .. block_w * CARRY_TOPK], cid_ptr[0 .. block_w * CARRY_TOPK]);
-                    @memcpy(ver_carry_wts[0 .. block_w * CARRY_TOPK], cwt_ptr[0 .. block_w * CARRY_TOPK]);
-                },
-                .host_merge => {
-                    try self.mergeTpPartArgmax(engine, block_w, topk, null, &ver_carry_ids, &ver_carry_wts);
-                },
-            }
+            try self.readVerifyCarry(engine, verify_tp_mode, block_w, topk, &ver_carry_ids, &ver_carry_wts);
             const outcome = core.verifyGreedyDrafts(draft_toks[0..k_draft], ver_preds[0..block_w]);
             n_accepted = outcome.n_accepted;
             bonus_or_fix_tok = outcome.bonus_or_fix_tok;
@@ -1331,17 +1357,7 @@ pub const SoloSpecRuntime = struct {
 
         const commit_n = n_accepted + 1;
         spec.driver.recordSpecStep(engine, null, k_draft, n_accepted);
-
-        // Shift unverified rows [commit_n .. block_w - 2] into prediction carry for the next block.
-        const next_carry_len = if (block_w > commit_n + 1) (block_w - commit_n - 1) else 0;
-        ss.has_carry = (next_carry_len > 0);
-        ss.carry_len = next_carry_len;
-        if (next_carry_len > 0) {
-            const src_row_start = commit_n * CARRY_TOPK;
-            const elem_cnt = next_carry_len * CARRY_TOPK;
-            @memcpy(ss.carry_ids[0..elem_cnt], ver_carry_ids[src_row_start .. src_row_start + elem_cnt]);
-            @memcpy(ss.carry_wts[0..elem_cnt], ver_carry_wts[src_row_start .. src_row_start + elem_cnt]);
-        }
+        ss.shiftCarryFromVerify(&ver_carry_ids, &ver_carry_wts, block_w, commit_n);
 
         if (use_banked_verify) {
             if (commit_n < block_w) {
@@ -1351,10 +1367,7 @@ pub const SoloSpecRuntime = struct {
                     try self.ranks[r].submitKcompRestoreDirty(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], pos_before + commit_n, pos_before + block_w, q_pipe);
                     try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
                 }
-                for (0..w) |r| {
-                    const rk = engine.rankAt(r);
-                    try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-                }
+                try waitAllRanks(engine, w);
             }
             self.bank_sync.advance(base_bank, n_accepted, NUM_VERIFY_BANKS);
         } else if (commit_n < block_w) {
@@ -1376,10 +1389,7 @@ pub const SoloSpecRuntime = struct {
                 }
                 try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
             }
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-            }
+            try waitAllRanks(engine, w);
             engine.truncateSequenceAllRanks(sl.slot_idx, pos_before + snap_off);
 
             if (replay_cnt > 0) {
@@ -1730,17 +1740,7 @@ pub const SoloSpecRuntime = struct {
         if (n_paths == 0) return false;
 
         const vio = spec_common.fillVerifyIoVas(self.ranks, w, false);
-        var v_cpart_v_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_cpart_i_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_cids_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var v_cwts_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        for (0..w) |r| {
-            const rr = &self.ranks[r];
-            v_cpart_v_vas[r] = rr.carry_part_vals.va;
-            v_cpart_i_vas[r] = rr.carry_part_ids.va;
-            v_cids_vas[r] = if (r == 0) rr.carry_ids_host.va else rr.carry_ids.va;
-            v_cwts_vas[r] = if (r == 0) rr.carry_wts_host.va else rr.carry_wts.va;
-        }
+        const cv = self.fillVerifyCarryVas(w);
 
         const need_p2p_verify = block_w * CARRY_PARTS * topk * 8;
         const use_gpu_tp_carry_verify: bool = (w > 1) and blk_tpv: {
@@ -1758,7 +1758,7 @@ pub const SoloSpecRuntime = struct {
         var seen_nodes: u64 = 0;
         var node_preds: [litetree_mod.MAX_TREE_NODES]u32 = @splat(0);
         var branch_buf: []f32 = &.{};
-        defer if (branch_buf.len > 0) self.allocator.free(branch_buf);
+        defer spec.driver.freeHostF32Buf(self.allocator, &branch_buf);
         if (is_stoch) {
             try self.ensureStochasticHostBuffers(vocab_size);
             try self.copyRankLogitsToHost(engine, self.draft_logits_host[0 .. block_w * vocab_size], block_w, true);
@@ -1797,10 +1797,10 @@ pub const SoloSpecRuntime = struct {
                 .tp_idx_vas = vio.tp_idx_vas,
                 .solospec_mask_token_id = self.mask_token_id,
                 .solospec_carry_topk = @intCast(topk),
-                .solospec_carry_part_vals_vas = if (!is_stoch) v_cpart_v_vas else @splat(0),
-                .solospec_carry_part_ids_vas = if (!is_stoch) v_cpart_i_vas else @splat(0),
-                .solospec_carry_ids_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) v_cids_vas else @splat(0),
-                .solospec_carry_wts_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) v_cwts_vas else @splat(0),
+                .solospec_carry_part_vals_vas = if (!is_stoch) cv.part_v else @splat(0),
+                .solospec_carry_part_ids_vas = if (!is_stoch) cv.part_i else @splat(0),
+                .solospec_carry_ids_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) cv.ids else @splat(0),
+                .solospec_carry_wts_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) cv.wts else @splat(0),
             });
 
             if (is_stoch) {
@@ -1830,27 +1830,14 @@ pub const SoloSpecRuntime = struct {
                         seen_nodes |= (@as(u64, 1) << @intCast(nid));
                     }
                 }
-                var acc: usize = 0;
-                while (acc + 1 < plen) : (acc += 1) {
-                    if (p_ptr[acc] != branch_toks[1 + acc]) break;
-                }
-                if (!found_any or acc > best_acc) {
+                const vr = spec.driver.verifyGreedyPreds(branch_toks[1..plen], p_ptr[0..plen]);
+                if (!found_any or vr.n_accepted > best_acc) {
                     found_any = true;
-                    best_acc = acc;
+                    best_acc = vr.n_accepted;
                     best_path_len = plen;
-                    best_bonus = p_ptr[acc];
+                    best_bonus = vr.bonus_or_fix_tok;
                     @memcpy(best_toks[0..plen], branch_toks[0..plen]);
-                    switch (verify_tp_mode) {
-                        .use_gpu_outputs => {
-                            const cid_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].carry_ids_host.host_ptr.?));
-                            const cwt_ptr: [*]const f32 = @ptrCast(@alignCast(self.ranks[0].carry_wts_host.host_ptr.?));
-                            @memcpy(best_carry_ids[0 .. plen * CARRY_TOPK], cid_ptr[0 .. plen * CARRY_TOPK]);
-                            @memcpy(best_carry_wts[0 .. plen * CARRY_TOPK], cwt_ptr[0 .. plen * CARRY_TOPK]);
-                        },
-                        .host_merge => {
-                            try self.mergeTpPartArgmax(engine, plen, topk, null, &best_carry_ids, &best_carry_wts);
-                        },
-                    }
+                    try self.readVerifyCarry(engine, verify_tp_mode, plen, topk, &best_carry_ids, &best_carry_wts);
                 }
             }
         }
@@ -1900,17 +1887,7 @@ pub const SoloSpecRuntime = struct {
 
         const commit_n = best_acc + 1;
         spec.driver.recordSpecStep(engine, null, @max(plan.n_nodes -| 1, best_path_len -| 1), best_acc);
-
-        // Shift winning branch's unverified rows into prediction carry.
-        const next_carry_len = if (best_path_len > commit_n + 1) (best_path_len - commit_n - 1) else 0;
-        ss.has_carry = (next_carry_len > 0);
-        ss.carry_len = next_carry_len;
-        if (next_carry_len > 0) {
-            const src_row_start = commit_n * CARRY_TOPK;
-            const elem_cnt = next_carry_len * CARRY_TOPK;
-            @memcpy(ss.carry_ids[0..elem_cnt], best_carry_ids[src_row_start .. src_row_start + elem_cnt]);
-            @memcpy(ss.carry_wts[0..elem_cnt], best_carry_wts[src_row_start .. src_row_start + elem_cnt]);
-        }
+        ss.shiftCarryFromVerify(&best_carry_ids, &best_carry_wts, best_path_len, commit_n);
 
         // Sync live slot state strictly to winning prefix `best_toks[0..commit_n]`.
         for (0..w) |r| {
@@ -1919,10 +1896,7 @@ pub const SoloSpecRuntime = struct {
             try rr.submitPoolStateCopyEx(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], rr.draft_snap_pool.va, false, true, pos_before, block_w, q_pipe);
             try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
         }
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-        }
+        try waitAllRanks(engine, w);
         engine.truncateSequenceAllRanks(sl.slot_idx, pos_before);
         if (commit_n > 0) {
             try prepareHistoryForReplay(engine.allocator, &sl.history, orig_hist_len, best_toks[0..commit_n]);

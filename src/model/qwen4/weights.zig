@@ -103,6 +103,48 @@ pub fn readPackVramInfo(
     return readPackVramInfoEx(allocator, pack_path, tp_world, false);
 }
 
+fn computePreflightWeightVramBytes(
+    entries: []const hix2pack.Hix2PackEntry,
+    mc: *const model_config.ModelConfig,
+    offload_moe: bool,
+    tp_world: u32,
+    shard_qsa_kv: bool,
+    hc_sharded: bool,
+    stage_opt: ?pp_plan.StageSlice,
+) !u64 {
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const sh_tp = try types.Qwen4ShardingPlan.initWithOptions(mc, w, 0, .{
+        .allow_hc_shard = hc_sharded,
+        .allow_moe_ep = false,
+    });
+    const est_tp = types.computeWeightVramBytesTpExStageWithMoeBudget(
+        entries,
+        mc.n_routed_experts,
+        offload_moe,
+        w,
+        shard_qsa_kv,
+        hc_sharded,
+        stage_opt,
+        sh_tp.moeShardBudget(mc),
+    );
+    if (offload_moe or w <= 1 or !types.Qwen4ShardingPlan.resolveAllowMoeEp(mc, w)) return est_tp;
+    const sh_ep = try types.Qwen4ShardingPlan.initWithOptions(mc, w, 0, .{
+        .allow_hc_shard = hc_sharded,
+        .allow_moe_ep = true,
+    });
+    const est_ep = types.computeWeightVramBytesTpExStageWithMoeBudget(
+        entries,
+        mc.n_routed_experts,
+        offload_moe,
+        w,
+        shard_qsa_kv,
+        hc_sharded,
+        stage_opt,
+        sh_ep.moeShardBudget(mc),
+    );
+    return @max(est_tp, est_ep);
+}
+
 pub fn readPackVramInfoEx(
     allocator: std.mem.Allocator,
     pack_path: []const u8,
@@ -119,10 +161,12 @@ pub fn readPackVramInfoEx(
     defer stream.deinit();
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
     defer allocator.free(cfg_bytes);
-    const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+    var mc = try model_config.parseConfigJson(allocator, cfg_bytes);
     const has_v7_pack = (stream.getEntry("lm_head.hi2v7blob") != null);
     if (!has_v7_pack) {
         try validateQwen4LoadInvariants(&mc);
+    } else if (!mc.quant_format.isHi2V7()) {
+        mc.quant_format = .hi2_v7_0;
     }
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
@@ -163,14 +207,14 @@ pub fn readPackVramInfoEx(
     } else 0;
     const min_moe_top_k: u64 = @max(@as(u64, 1), @min(@as(u64, @intCast(@max(mc.n_routed_experts, 1))), @as(u64, @intCast(mc.allocMoeTopk()))));
     const min_moe_pool_bytes: u64 = min_moe_pool_per_slot_bytes * min_moe_top_k;
-    const full_no_hc = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes;
-    const off_no_hc = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes;
+    const full_no_hc = (try computePreflightWeightVramBytes(stream.entries, &mc, false, w, sh.shard_qsa_kv, false, null)) + vis_bytes + hc_i8_bytes;
+    const off_no_hc = (try computePreflightWeightVramBytes(stream.entries, &mc, true, w, sh.shard_qsa_kv, false, null)) + vis_bytes + hc_i8_bytes;
     const sh_hc = try types.Qwen4ShardingPlan.initWithOptions(&mc, w, 0, .{
         .allow_hc_shard = true,
         .allow_moe_ep = false,
     });
     const hc_shard_savings: u64 = if (sh_hc.hc_sharded) blk_hs: {
-        const full_hc = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh_hc.shard_qsa_kv, true) + vis_bytes + computeHcI8Overhead(&mc, sh_hc);
+        const full_hc = (try computePreflightWeightVramBytes(stream.entries, &mc, false, w, sh_hc.shard_qsa_kv, true, null)) + vis_bytes + computeHcI8Overhead(&mc, sh_hc);
         break :blk_hs full_no_hc -| full_hc;
     } else 0;
     return .{
@@ -198,17 +242,26 @@ pub fn estimateStageWeightsVramBytes(
     host_embed: bool,
     allow_hc_shard: bool,
 ) !?u64 {
-    if (std.mem.endsWith(u8, pack_path, ".fitq") or isFitq2Pack(pack_path)) return null;
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) {
+        return try fitq_loader.estimateFitqStageWeightsVramBytes(allocator, pack_path, mc, stage, tp_world, host_embed, allow_hc_shard);
+    }
+    if (isFitq2Pack(pack_path)) {
+        return try fitq2_loader.estimateFitq2StageWeightsVramBytes(allocator, pack_path, mc, stage, tp_world, host_embed, allow_hc_shard);
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     const w: u32 = @max(@as(u32, 1), tp_world);
-    const sh = try types.Qwen4ShardingPlan.initWithOptions(mc, w, 0, .{
+    var mc_eff = mc.*;
+    if (stream.getEntry("lm_head.hi2v7blob") != null and !mc_eff.quant_format.isHi2V7()) {
+        mc_eff.quant_format = .hi2_v7_0;
+    }
+    const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc_eff, w, 0, .{
         .allow_hc_shard = allow_hc_shard,
         .allow_moe_ep = false,
     });
     const embed_vram_bytes: u64 = if (stage.has_embed and host_embed) types.computeEmbedVramBytes(stream.entries) else 0;
-    const base_vram_bytes: u64 = types.computeWeightVramBytesTpExStage(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, sh.hc_sharded, stage) +|
-        computeHcI8OverheadForLayers(mc, sh, @intCast(stage.layerCount()));
+    const base_vram_bytes: u64 = (try computePreflightWeightVramBytes(stream.entries, &mc_eff, false, w, sh.shard_qsa_kv, sh.hc_sharded, stage)) +|
+        computeHcI8OverheadForLayers(&mc_eff, sh, @intCast(stage.layerCount()));
     return base_vram_bytes -| embed_vram_bytes;
 }
 
@@ -422,17 +475,19 @@ pub fn estimateServingVramFromPackTpEx(
     defer stream.deinit();
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
     defer allocator.free(cfg_bytes);
-    const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+    var mc = try model_config.parseConfigJson(allocator, cfg_bytes);
     const has_v7_pack = (stream.getEntry("lm_head.hi2v7blob") != null);
     if (!has_v7_pack) {
         try validateQwen4LoadInvariants(&mc);
+    } else if (!mc.quant_format.isHi2V7()) {
+        mc.quant_format = .hi2_v7_0;
     }
 
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
     const offload_moe = (moe_offload_vram_mb > 0);
     const vis_bytes = visionVramBytes(&mc, !no_vision and stream.getEntry("vis.patch_w") != null);
-    const w_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, offload_moe, w, sh.shard_qsa_kv, false) +
+    const w_bytes = (try computePreflightWeightVramBytes(stream.entries, &mc, offload_moe, w, sh.shard_qsa_kv, false, null)) +
         vis_bytes +
         computeHcI8Overhead(&mc, sh) +
         (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
@@ -3476,8 +3531,8 @@ pub const Qwen4Weights = struct {
                 pager_cfg_plan,
             );
         }
-        const full_w = types.computeWeightVramBytesTpEx(sref.entries, mc.n_routed_experts, false, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
-        const off_w = types.computeWeightVramBytesTpEx(sref.entries, mc.n_routed_experts, true, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
+        const full_w = types.computeWeightVramBytesTpExStageWithMoeBudget(sref.entries, mc.n_routed_experts, false, tp_world, sh.shard_qsa_kv, sh.hc_sharded, null, sh.moeShardBudget(mc));
+        const off_w = types.computeWeightVramBytesTpExStageWithMoeBudget(sref.entries, mc.n_routed_experts, true, tp_world, sh.shard_qsa_kv, sh.hc_sharded, null, sh.moeShardBudget(mc));
         const tot_exp = full_w -| off_w;
         const non_inc = pager_cfg_plan.resolveNonInclusive();
         const vram_cap_bytes = @as(u64, pager_cfg_plan.vram_budget_mb) * 1024 * 1024;
@@ -3744,7 +3799,7 @@ pub const Qwen4Weights = struct {
             (cfg.mtp_model_path != null or has_mtp_pack);
 
         const embed_vram_bytes: usize = if (stage.has_embed and cfg.host_embed) @intCast(types.computeEmbedVramBytes(stream.entries)) else 0;
-        const base_vram_bytes = types.computeWeightVramBytesTpExStage(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded, cfg.stage) +
+        const base_vram_bytes = types.computeWeightVramBytesTpExStageWithMoeBudget(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded, cfg.stage, sh.moeShardBudget(&mc)) +
             computeHcI8OverheadForLayers(&mc, sh, @intCast(stage.layerCount())) +
             (if (load_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 64 * 1024 else 0);
         const vram_bytes = base_vram_bytes -| embed_vram_bytes;
@@ -6424,4 +6479,38 @@ test "computeHcI8OverheadForLayers scales strictly with PP stage layer count" {
     try std.testing.expectEqual(@as(usize, plan.stages[1].layerCount()), s1.len);
     try std.testing.expectEqual(pb_full[plan.stages[1].layer_start], s1[0]);
     try std.testing.expectEqual(pb_full[plan.stages[1].layer_end - 1], s1[s1.len - 1]);
+}
+
+test "computePreflightWeightVramBytes covers heaviest EP rank when v7 expert sizes vary" {
+    const t = std.testing;
+    var mc = model_config.defaultsForArch(.qwen4_moe);
+    mc.quant_format = .hi2_v7_0;
+    mc.n_routed_experts = 256;
+    mc.intermediate_size = 512;
+    mc.shared_expert_intermediate_size = 512;
+
+    var n_e0 = "L0.moe.e0.w13.hi2v7blob".*;
+    var n_e1 = "L0.moe.e1.w13.hi2v7blob".*;
+    const big_sz: u64 = 2 * 1024 * 1024;
+    const small_sz: u64 = 256 * 1024;
+    const entries = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &n_e0, .dtype = .u8, .ndim = 1, .shape = .{ big_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = big_sz },
+        .{ .name = &n_e1, .dtype = .u8, .ndim = 1, .shape = .{ small_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = small_sz },
+    };
+    const est_tp2 = try computePreflightWeightVramBytes(&entries, &mc, false, 2, false, false, null);
+    try t.expect(est_tp2 >= big_sz + 64 * 1024);
+
+    // PP stage preflight must match the loader's EP arena estimate for unequal expert sizes.
+    const st0 = pp_plan.StageSlice{ .stage_idx = 0, .pp_world = 2, .layer_start = 0, .layer_end = 20, .has_embed = true, .has_head = false };
+    const st1 = pp_plan.StageSlice{ .stage_idx = 1, .pp_world = 2, .layer_start = 20, .layer_end = 40, .has_embed = false, .has_head = true };
+    const sh_ep = try types.Qwen4ShardingPlan.initWithOptions(&mc, 2, 0, .{ .allow_hc_shard = false, .allow_moe_ep = true });
+    const loader_st0 = types.computeWeightVramBytesTpExStageWithMoeBudget(&entries, mc.n_routed_experts, false, 2, false, false, st0, sh_ep.moeShardBudget(&mc));
+    const preflight_st0 = try computePreflightWeightVramBytes(&entries, &mc, false, 2, false, false, st0);
+    const preflight_st1 = try computePreflightWeightVramBytes(&entries, &mc, false, 2, false, false, st1);
+    try t.expectEqual(loader_st0, preflight_st0);
+    try t.expect(preflight_st0 > preflight_st1 + big_sz / 2);
+
+    // Offloaded estimate remains on its non-EP path.
+    const off_est = try computePreflightWeightVramBytes(&entries, &mc, true, 2, false, false, null);
+    try t.expect(off_est < big_sz);
 }

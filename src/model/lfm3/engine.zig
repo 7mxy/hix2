@@ -161,6 +161,148 @@ const Slot = struct {
     last_used: u64 = 0,
 };
 
+const MultimodalPack = struct {
+    pack: hix2pack.Hix2PackStream,
+    tmp_path: ?[]u8 = null,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+
+    fn deinit(self: *MultimodalPack) void {
+        self.pack.deinit();
+        if (self.tmp_path) |tp| {
+            std.Io.Dir.cwd().deleteFile(self.io, tp) catch {};
+            self.allocator.free(tp);
+            self.tmp_path = null;
+        }
+    }
+};
+
+var mm_tmp_seq = std.atomic.Value(u64).init(0);
+
+fn isLfm3MultimodalRecord(name: []const u8, want_vision: bool, want_audio: bool, want_speech: bool) bool {
+    if (want_vision and std.mem.startsWith(u8, name, "model.vision_tower.")) return true;
+    if (want_audio and std.mem.startsWith(u8, name, "model.audio_encoder.")) return true;
+    if (want_speech and (std.mem.startsWith(u8, name, "model.depth_decoder.") or
+        std.mem.startsWith(u8, name, "audio_tokenizer.") or
+        std.mem.eql(u8, name, "model.codebook_embedding.weight"))) return true;
+    return false;
+}
+
+fn openFitq2SiblingMultimodalPack(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+) ?hix2pack.Hix2PackStream {
+    const candidates = [_][]const u8{
+        "multimodal.hix2pack",
+        "model.hix2pack",
+        "lfm3.hix2pack",
+        "lfm3-omni.hix2pack",
+    };
+    for (candidates) |cand| {
+        const p = std.fs.path.join(allocator, &.{ dir_path, cand }) catch continue;
+        defer allocator.free(p);
+        std.Io.Dir.cwd().access(io, p, .{}) catch continue;
+        return hix2pack.Hix2PackStream.open(allocator, p, false, false) catch continue;
+    }
+    return null;
+}
+
+fn openMultimodalPack(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pack_path: []const u8,
+    is_fitq2: bool,
+    cfg: EngineConfig,
+) !?MultimodalPack {
+    if (!cfg.vision and !cfg.audio and !cfg.speech) return null;
+    if (!is_fitq2) {
+        return .{
+            .pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false),
+            .allocator = allocator,
+            .io = io,
+        };
+    }
+
+    const dir_path = fitq_loader_common.fitq2DirPath(pack_path);
+    if (openFitq2SiblingMultimodalPack(allocator, io, dir_path)) |pack| {
+        return .{
+            .pack = pack,
+            .allocator = allocator,
+            .io = io,
+        };
+    }
+
+    var opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, dir_path, null, false);
+    defer opened.c.close();
+    const idx = opened.c.index();
+    const has_vision = cfg.vision and idx.find("model.vision_tower.patchifier.weight") != null;
+    const has_audio = cfg.audio and idx.find("model.audio_encoder.downsample.conv_in.weight") != null;
+    const has_speech = cfg.speech and idx.find("model.depth_decoder.depth_linear.weight") != null and
+        idx.find("audio_tokenizer.decoder.lin.weight") != null;
+    if (!has_vision and !has_audio and !has_speech) return null;
+
+    var plan = std.ArrayList(hix2pack.PackPlanItem).empty;
+    defer plan.deinit(allocator);
+    var rec_names = std.ArrayList([]const u8).empty;
+    defer rec_names.deinit(allocator);
+    for (opened.c.head.records) |*rec| {
+        if (!isLfm3MultimodalRecord(rec.name, has_vision, has_audio, has_speech)) continue;
+        switch (rec.kind) {
+            .exact, .int8row, .@"packed", .plain8 => {},
+            else => continue,
+        }
+        var elems: u64 = 1;
+        for (rec.shapeSlice()) |d| elems *= @intCast(d);
+        try plan.append(allocator, .{
+            .name = rec.name,
+            .dtype = .f16,
+            .shape = rec.shapeSlice(),
+            .byte_len = elems * 2,
+        });
+        try rec_names.append(allocator, rec.name);
+    }
+    if (plan.items.len == 0) return null;
+
+    const seq = mm_tmp_seq.fetchAdd(1, .monotonic);
+    const tmp_path = try std.fmt.allocPrint(allocator, "/tmp/hix2_lfm3_mm_{d}_{d}.hix2pack", .{ util.common.getPid(), seq });
+    errdefer {
+        std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        allocator.free(tmp_path);
+    }
+
+    const src = fitq_loader_common.Fitq2Source{
+        .head = &opened.c.head,
+        .c_opt = &opened.c,
+        .dir_path = opened.dir_path,
+    };
+    {
+        var writer = try hix2pack.PackStreamWriter.beginExclusive(allocator, tmp_path, .{
+            .hidden_size = C.hidden,
+            .num_layers = C.layers,
+            .vocab_size = C.vocab_size,
+            .flags = hix2pack.PACK_FLAG_ARCH_LFM3,
+        }, plan.items);
+        defer writer.deinit();
+        for (rec_names.items) |rname| {
+            const vals = try src.decodeToF32Alloc(allocator, rname);
+            defer allocator.free(vals);
+            const f16_u16 = try allocator.alloc(u16, vals.len);
+            defer allocator.free(f16_u16);
+            for (vals, 0..) |v, i| f16_u16[i] = @bitCast(@as(f16, @floatCast(v)));
+            try writer.writeNextEntry(rname, std.mem.sliceAsBytes(f16_u16));
+        }
+        _ = try writer.finish();
+    }
+
+    return .{
+        .pack = try hix2pack.Hix2PackStream.open(allocator, tmp_path, false, false),
+        .tmp_path = tmp_path,
+        .allocator = allocator,
+        .io = io,
+    };
+}
+
 pub const Lfm3Engine = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -307,22 +449,19 @@ pub const Lfm3Engine = struct {
         errdefer if (eng.calibration) |*cal| cal.deinit();
         eng.vision = null;
         eng.audio = null;
-        if (!is_fitq2 and (cfg.vision or cfg.audio)) {
-            var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
-            defer pack.deinit();
+        eng.speech = null;
+        if (try openMultimodalPack(allocator, io, pack_path, is_fitq2, cfg)) |mm_pack_val| {
+            var mm_pack = mm_pack_val;
+            defer mm_pack.deinit();
+            const pack = &mm_pack.pack;
             if (cfg.vision and pack.getEntry("model.vision_tower.patchifier.weight") != null) {
-                eng.vision = try vision_mod.Vision.init(allocator, io, device, q, sig, hsaco_dir, &eng.arena, &pack, cfg.max_image_patches);
+                eng.vision = try vision_mod.Vision.init(allocator, io, device, q, sig, hsaco_dir, &eng.arena, pack, cfg.max_image_patches);
             }
             if (cfg.audio and pack.getEntry("model.audio_encoder.downsample.conv_in.weight") != null) {
-                eng.audio = try audio_mod.Audio.init(allocator, io, device, q, sig, hsaco_dir, &eng.arena, &pack);
+                eng.audio = try audio_mod.Audio.init(allocator, io, device, q, sig, hsaco_dir, &eng.arena, pack);
             }
-        }
-        eng.speech = null;
-        if (!is_fitq2 and cfg.speech) {
-            var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
-            defer pack.deinit();
-            if (pack.getEntry("model.depth_decoder.depth_linear.weight") != null and pack.getEntry("audio_tokenizer.decoder.lin.weight") != null) {
-                eng.speech = try speech_mod.Speech.init(allocator, io, device, q, sig, hsaco_dir, &eng.arena, &pack);
+            if (cfg.speech and pack.getEntry("model.depth_decoder.depth_linear.weight") != null and pack.getEntry("audio_tokenizer.decoder.lin.weight") != null) {
+                eng.speech = try speech_mod.Speech.init(allocator, io, device, q, sig, hsaco_dir, &eng.arena, pack);
                 eng.speech_h = try eng.arena.alloc(C.hidden * 2, 256);
             }
         }
@@ -2425,4 +2564,61 @@ test "LFM3 FITQ 2.0 loader detects prefixes, sizes records, deduplicates sign_in
         error.UnsupportedFitqRotation,
         loader_mod.uploadFitq2Mat(allocator, dev, &arena, &src, &sign_cache, "model.language_model.layers.2.self_attn.q_proj.weight", 128, 128),
     );
+
+    // openMultimodalPack: text-only FITQ 2.0 dir returns null cleanly.
+    try std.testing.expect((try openMultimodalPack(allocator, io, dir_path, true, .{ .vision = true, .audio = true, .speech = true })) == null);
+
+    // openMultimodalPack: multimodal FITQ 2.0 dir materializes requested towers as F16 and cleans up temp file.
+    var mm_tmp = std.testing.tmpDir(.{});
+    defer mm_tmp.cleanup();
+    const mm_dir = try mm_tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(mm_dir);
+    var mb: Builder = .{ .al = allocator };
+    defer mb.deinit();
+    try mb.addExactBf16("model.language_model.embed_tokens.weight", "embedding", 2, 2, 4, 0, 1.0);
+    try mb.addExactBf16("model.vision_tower.patchifier.weight", "vision", 2, 2, 4, 0, 0.5);
+    try mb.addExactBf16("model.audio_encoder.downsample.conv_in.weight", "audio", 2, 2, 4, 0, 0.25);
+    try mb.addExactBf16("model.depth_decoder.depth_linear.weight", "speech", 2, 2, 4, 0, 0.75);
+    try mb.addExactBf16("audio_tokenizer.decoder.lin.weight", "speech", 2, 2, 4, 0, 1.5);
+    try mb.addExactBf16("model.codebook_embedding.weight", "speech", 2, 2, 4, 0, -0.5);
+    try mb.finish(io, mm_dir, cfg_json);
+
+    var mm_p = (try openMultimodalPack(allocator, io, mm_dir, true, .{ .vision = true, .audio = true, .speech = true })).?;
+    const tmp_owned = try allocator.dupe(u8, mm_p.tmp_path.?);
+    defer allocator.free(tmp_owned);
+    try std.testing.expect(mm_p.pack.getEntry("model.vision_tower.patchifier.weight") != null);
+    try std.testing.expect(mm_p.pack.getEntry("model.audio_encoder.downsample.conv_in.weight") != null);
+    try std.testing.expect(mm_p.pack.getEntry("model.depth_decoder.depth_linear.weight") != null);
+    try std.testing.expect(mm_p.pack.getEntry("audio_tokenizer.decoder.lin.weight") != null);
+    try std.testing.expect(mm_p.pack.getEntry("model.codebook_embedding.weight") != null);
+    try std.testing.expect(mm_p.pack.getEntry("model.language_model.embed_tokens.weight") == null);
+    const v_raw = try mm_p.pack.readEntryAlloc(allocator, "model.vision_tower.patchifier.weight");
+    defer allocator.free(v_raw);
+    try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 0.5))), std.mem.readInt(u16, v_raw[0..2], .little));
+    mm_p.deinit();
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, tmp_owned, .{}));
+
+    // openMultimodalPack: respects tower enable flags.
+    var vis_only = (try openMultimodalPack(allocator, io, mm_dir, true, .{ .vision = true, .audio = false, .speech = false })).?;
+    defer vis_only.deinit();
+    try std.testing.expect(vis_only.pack.getEntry("model.vision_tower.patchifier.weight") != null);
+    try std.testing.expect(vis_only.pack.getEntry("model.audio_encoder.downsample.conv_in.weight") == null);
+    try std.testing.expect(vis_only.pack.getEntry("model.depth_decoder.depth_linear.weight") == null);
+
+    // openMultimodalPack: prefers sibling multimodal.hix2pack with zero temp file.
+    const sib_path = try std.fs.path.join(allocator, &.{ mm_dir, "multimodal.hix2pack" });
+    defer allocator.free(sib_path);
+    const f16_dummy: [8]u16 = @splat(@bitCast(@as(f16, 2.0)));
+    _ = try hix2pack.writePackFile(allocator, sib_path, .{}, &.{.{
+        .name = "model.vision_tower.patchifier.weight",
+        .dtype = .f16,
+        .shape = &.{ 2, 4 },
+        .data = std.mem.sliceAsBytes(&f16_dummy),
+    }});
+    var sib_p = (try openMultimodalPack(allocator, io, mm_dir, true, .{ .vision = true, .audio = false, .speech = false })).?;
+    defer sib_p.deinit();
+    try std.testing.expect(sib_p.tmp_path == null);
+    const sib_raw = try sib_p.pack.readEntryAlloc(allocator, "model.vision_tower.patchifier.weight");
+    defer allocator.free(sib_raw);
+    try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 2.0))), std.mem.readInt(u16, sib_raw[0..2], .little));
 }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const ace_music = @import("../model/ace_music/mod.zig");
 const util_mod = @import("util");
 const cli_args = @import("args.zig");
 const hal = @import("../hal/hal.zig");
@@ -1274,11 +1275,6 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         return error.InvalidArgs;
     }
 
-    if (std.mem.endsWith(u8, pfp, ".fitq") or qwen4_runner.weights.isFitq2Pack(pfp)) {
-        try out.print("Error: FITQ / FITQ2 checkpoints are not yet supported with PP={d}; use a standard .hix2pack or PP=1\n", .{pp_w});
-        try out.flush();
-        return error.InvalidArgs;
-    }
     if (c.speculator_mode != .none and c.speculator_mode != .auto) {
         try out.print("Error: --speculator {s} is not supported with PP={d}; pass --speculator none\n", .{ @tagName(c.speculator_mode), pp_w });
         try out.flush();
@@ -1520,6 +1516,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         .{
             .max_chunk = q4_chunk,
             .micro_chunk = q4_chunk,
+            .mixed_micro_chunk = if (pp_w <= 2) pp_coord.DEFAULT_MIXED_MICRO_CHUNK else 0,
             .max_active_seqs = q4_max_seqs,
             .owns_stages = true,
             .owns_mesh = true,
@@ -3242,6 +3239,55 @@ fn rejectNonQwen4MoeServeOpts(
     }
 }
 
+const ResolvedSpotlightHead = struct {
+    path: ?[]const u8 = null,
+    owned_auto: ?[]u8 = null,
+
+    fn deinit(self: *ResolvedSpotlightHead, allocator: std.mem.Allocator) void {
+        if (self.owned_auto) |p| allocator.free(p);
+        self.* = .{};
+    }
+};
+
+fn rejectSpotlightForPp(
+    spotlight: bool,
+    spotlight_head_path: ?[]const u8,
+    arch_name: []const u8,
+    pp_w: u32,
+    out: anytype,
+) !void {
+    if (spotlight or spotlight_head_path != null) {
+        try out.print("Error: --spotlight / --spotlight-head are not supported with {s} PP={d}; omit them or use PP=1\n", .{ arch_name, pp_w });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+}
+
+fn rejectSpotlightForUnsupportedMode(
+    spotlight: bool,
+    spotlight_head_path: ?[]const u8,
+    reason: []const u8,
+    out: anytype,
+) !void {
+    if (spotlight or spotlight_head_path != null) {
+        try out.print("Error: --spotlight / --spotlight-head are not supported with {s}\n", .{reason});
+        return error.InvalidArgs;
+    }
+}
+
+fn resolveSpotlightHeadPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    explicit_path: ?[]const u8,
+    model_path: []const u8,
+    allow_auto_detect: bool,
+) !ResolvedSpotlightHead {
+    if (explicit_path) |p| return .{ .path = p };
+    if (!allow_auto_detect) return .{};
+    const auto_p = try spotlight_head_mod.autoDetectSpotlightHeadPath(allocator, io, model_path);
+    return .{ .path = auto_p, .owned_auto = auto_p };
+}
+
 pub const Mistral5ServeOpts = struct {
     common: CommonServeOpts,
     kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
@@ -3471,10 +3517,11 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.spotlight or c.spotlight_head_path != null) {
-        try out.print("Error: --spotlight / --spotlight-head are not supported with muse_glimmer PP={d}\n", .{pp_w});
+    try rejectSpotlightForPp(c.spotlight, c.spotlight_head_path, "muse_glimmer", pp_w, out);
+    if (try spotlight_head_mod.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)) |auto_sh| {
+        defer c.allocator.free(auto_sh);
+        try out.print("[hix2-pp] note: Spotlight head '{s}' is not loaded under PP={d}; use PP=1 for /v1/spotlight\n", .{ auto_sh, pp_w });
         try out.flush();
-        return error.InvalidArgs;
     }
     if (opts.kv_o1_opts) |ko| {
         if (ko.mode != .off) {
@@ -3740,6 +3787,11 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         return error.InvalidArgs;
     }
     const kvo1_tier0_on = opts.kv_o1_opts != null and opts.kv_o1_opts.?.mode == .active_fuse;
+    if (kvo1_tier0_on) {
+        try rejectSpotlightForUnsupportedMode(c.spotlight, c.spotlight_head_path, "muse_glimmer --kv-o1 on", out);
+    }
+    var g_sh_res = try resolveSpotlightHeadPath(c.allocator, c.io, c.spotlight_head_path, pfp, !kvo1_tier0_on);
+    defer g_sh_res.deinit(c.allocator);
     const ss_adapter_raw: ?[]const u8 = if (want_solospec) c.solospec_adapter_spec else null;
     const df2_spec_raw: ?[]const u8 = switch (c.speculator_mode) {
         .none, .solospec => null,
@@ -3921,6 +3973,16 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         kv_global_blocks,
     );
     defer eng.deinit();
+    if (g_sh_res.path) |sh_path| {
+        if (c.spotlight_head_path != null or eng.supportsSpotlight()) {
+            try eng.loadSpotlightHead(c.io, sh_path);
+            const sh = &eng.spotlight_head.?;
+            try out.print(
+                "[hix2-serve] muse_glimmer spotlight head loaded: {s} ({d}x{d}, mlp_hidden={d}, nonunit_temps={})\n",
+                .{ sh_path, sh.n_global_layers, sh.n_q_heads, sh.mlp_hidden, sh.has_nonunit_temps },
+            );
+        }
+    }
 
     try serveHttpWithModel(
         c,
@@ -4252,10 +4314,11 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.spotlight or c.spotlight_head_path != null) {
-        try out.print("Error: --spotlight / --spotlight-head are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+    try rejectSpotlightForPp(c.spotlight, c.spotlight_head_path, "mistral5", pp_w, out);
+    if (try spotlight_head_mod.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)) |auto_sh| {
+        defer c.allocator.free(auto_sh);
+        try out.print("[hix2-pp] note: Spotlight head '{s}' is not loaded under PP={d}; use PP=1 for /v1/spotlight\n", .{ auto_sh, pp_w });
         try out.flush();
-        return error.InvalidArgs;
     }
     if (opts.kv_o1_opts) |ko| {
         if (ko.mode != .off) {
@@ -4548,6 +4611,17 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         return error.UnsupportedSpeculator;
     }
     const kvo1_tier0_on = opts.kv_o1_opts != null and opts.kv_o1_opts.?.mode == .active_fuse;
+    if (c.tp_world > 1) {
+        try rejectSpotlightForUnsupportedMode(c.spotlight, c.spotlight_head_path, "mistral5 TP>1; use TP=1", out);
+        if (try spotlight_head_mod.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)) |auto_sh| {
+            defer c.allocator.free(auto_sh);
+            try out.print("[hix2-serve] note: Spotlight head '{s}' is not loaded under mistral5 TP={d}; use TP=1 for /v1/spotlight\n", .{ auto_sh, c.tp_world });
+        }
+    } else if (kvo1_tier0_on) {
+        try rejectSpotlightForUnsupportedMode(c.spotlight, c.spotlight_head_path, "mistral5 --kv-o1 on", out);
+    }
+    var m5_sh_res = try resolveSpotlightHeadPath(c.allocator, c.io, c.spotlight_head_path, pfp, c.tp_world == 1 and !kvo1_tier0_on);
+    defer m5_sh_res.deinit(c.allocator);
     const want_mtp: bool = !kvo1_tier0_on and (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
     if (c.speculator_mode == .mtp and !info.has_mtp) {
         try out.print("Error: --speculator mtp requested but pack has no mtp.* entries\n", .{});
@@ -4836,6 +4910,16 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         ecfg,
     );
     defer eng.deinit();
+    if (m5_sh_res.path) |sh_path| {
+        if (c.spotlight_head_path != null or eng.supportsSpotlight()) {
+            try eng.loadSpotlightHead(c.io, sh_path);
+            const sh = &eng.spotlight_head.?;
+            try out.print(
+                "[hix2-serve] mistral5 spotlight head loaded: {s} ({d}x{d}, mlp_hidden={d}, nonunit_temps={})\n",
+                .{ sh_path, sh.n_global_layers, sh.n_q_heads, sh.mlp_hidden, sh.has_nonunit_temps },
+            );
+        }
+    }
     if (eng.rn.ranks[0].w.expert_pager) |*ep| {
         if (ep.ssdOffloadActive()) try ep.logP2pDmaDiagnostic(out);
     }
@@ -7440,6 +7524,64 @@ test "resolveEffectiveNvmeOffloadDir reconciles --nvme-offload and --moe-ssd-cac
     try t.expectEqualStrings(tmp, same);
 }
 
+test "resolveSpotlightHeadPath handles explicit forwarding, auto-detection, and PP/mode rejection" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const pack_path = try std.fmt.allocPrint(a, "{s}/model.hix2pack", .{dir_path});
+    defer a.free(pack_path);
+    const sibling_sh = try std.fmt.allocPrint(a, "{s}/spotlight_head.safetensors", .{dir_path});
+    defer a.free(sibling_sh);
+
+    // No sibling file and no explicit path -> null.
+    var none_res = try resolveSpotlightHeadPath(a, io, null, pack_path, true);
+    defer none_res.deinit(a);
+    try t.expect(none_res.path == null);
+    try t.expect(none_res.owned_auto == null);
+
+    // Create sibling spotlight_head.safetensors and verify auto-detection + disabled gating.
+    try tmp.dir.writeFile(io, .{ .sub_path = "spotlight_head.safetensors", .data = "stub" });
+    var auto_res = try resolveSpotlightHeadPath(a, io, null, pack_path, true);
+    defer auto_res.deinit(a);
+    try t.expect(auto_res.path != null);
+    try t.expect(auto_res.owned_auto != null);
+    try t.expectEqualStrings(sibling_sh, auto_res.path.?);
+
+    var disabled_res = try resolveSpotlightHeadPath(a, io, null, pack_path, false);
+    defer disabled_res.deinit(a);
+    try t.expect(disabled_res.path == null);
+    try t.expect(disabled_res.owned_auto == null);
+
+    // Explicit path forwards verbatim without allocating an auto-detected copy.
+    const explicit = "/custom/path/spotlight_head.safetensors";
+    var exp_res = try resolveSpotlightHeadPath(a, io, explicit, pack_path, true);
+    defer exp_res.deinit(a);
+    try t.expectEqualStrings(explicit, exp_res.path.?);
+    try t.expect(exp_res.owned_auto == null);
+
+    // PP != 1 and unsupported mode rejection fail closed for both --spotlight and --spotlight-head.
+    var buf: [512]u8 = undefined;
+    var bw = std.Io.Writer.fixed(&buf);
+    try rejectSpotlightForPp(false, null, "mistral5", 2, &bw);
+    try rejectSpotlightForPp(false, null, "muse_glimmer", 2, &bw);
+    try t.expectError(error.InvalidArgs, rejectSpotlightForPp(true, null, "mistral5", 2, &bw));
+    try t.expect(std.mem.indexOf(u8, bw.buffered(), "mistral5 PP=2") != null);
+    bw = std.Io.Writer.fixed(&buf);
+    try t.expectError(error.InvalidArgs, rejectSpotlightForPp(false, explicit, "muse_glimmer", 2, &bw));
+    try t.expect(std.mem.indexOf(u8, bw.buffered(), "muse_glimmer PP=2") != null);
+    bw = std.Io.Writer.fixed(&buf);
+    try t.expectError(error.InvalidArgs, rejectSpotlightForUnsupportedMode(false, explicit, "mistral5 TP>1; use TP=1", &bw));
+    try t.expect(std.mem.indexOf(u8, bw.buffered(), "mistral5 TP>1") != null);
+    bw = std.Io.Writer.fixed(&buf);
+    try t.expectError(error.InvalidArgs, rejectSpotlightForUnsupportedMode(true, null, "muse_glimmer --kv-o1 on", &bw));
+    try t.expect(std.mem.indexOf(u8, bw.buffered(), "muse_glimmer --kv-o1 on") != null);
+}
+
 test {
     std.testing.refAllDecls(chunk_policy);
     std.testing.refAllDecls(continuous_batch);
@@ -7449,5 +7591,140 @@ test {
     std.testing.refAllDecls(@import("../model/qwen4/mtp.zig"));
     std.testing.refAllDecls(live_autotune);
     _ = runModernBertServe;
+    _ = runAceMusicServe;
     std.testing.refAllDecls(modernbert_engine);
+}
+
+const AceMusicStubEngine = struct {
+    fn enqueue(_: *anyopaque, _: []const u32, _: []@import("../server/multimodal_decode.zig").DecodedImage, _: @import("../server/openai_anthropic.zig").SamplingParams, _: ?u32) anyerror!u64 {
+        return error.UnsupportedModelArchitecture;
+    }
+    fn cancelRequest(_: *anyopaque, _: u64) bool {
+        return false;
+    }
+    fn step(_: *anyopaque) anyerror!bool {
+        return false;
+    }
+    fn takeDeltas(_: *anyopaque, _: std.mem.Allocator) anyerror![]backend_mod.TokenDelta {
+        return &.{};
+    }
+    fn hasActiveWork(_: *const anyopaque) bool {
+        return false;
+    }
+    fn snapshotMetrics(_: *const anyopaque) @import("../server/openai_anthropic.zig").EngineMetricsSnapshot {
+        return .{};
+    }
+    fn modelInfo(_: *const anyopaque) backend_mod.ModelInfo {
+        return .{ .max_seq_len = 0, .is_audio_gen = true };
+    }
+    fn clearRadixCache(_: *anyopaque) void {}
+
+    const vtable = backend_mod.EngineBackend.VTable{
+        .enqueue = enqueue,
+        .cancelRequest = cancelRequest,
+        .step = step,
+        .takeDeltas = takeDeltas,
+        .hasActiveWork = hasActiveWork,
+        .snapshotMetrics = snapshotMetrics,
+        .modelInfo = modelInfo,
+        .clearRadixCache = clearRadixCache,
+    };
+
+    fn backend(self: *AceMusicStubEngine) backend_mod.EngineBackend {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+/// Returns true when `model_dir/config.json` exists and declares an `ACE-Music` `model_type`.
+pub fn isAceMusicModelDir(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, model_dir, "/");
+    if (trimmed.len == 0) return false;
+    const cfg_path = std.fmt.allocPrint(allocator, "{s}/config.json", .{trimmed}) catch return false;
+    defer allocator.free(cfg_path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(4 * 1024 * 1024)) catch return false;
+    defer allocator.free(bytes);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const mt = parsed.value.object.get("model_type") orelse return false;
+    if (mt != .string) return false;
+    return std.mem.eql(u8, mt.string, "ace_music_v1_flash") or
+        std.mem.eql(u8, mt.string, "ace_music") or
+        std.mem.eql(u8, mt.string, "ace_step");
+}
+
+pub fn buildAceMusicServerConfig(
+    served_model_name: []const u8,
+    ace_pipe: *const ace_music.pipeline.AceMusicPipeline,
+) io_uring_http.ServerConfig {
+    return .{
+        .max_conns = io_uring_http.MAX_CONNS,
+        .max_header_bytes = io_uring_http.MAX_HEADER_BYTES,
+        .max_body_bytes = io_uring_http.MAX_BODY_BYTES,
+        .served_model_name = served_model_name,
+        .ace_music_pipe = ace_pipe,
+    };
+}
+
+/// CPU-only `hix2 serve` path for `ACE-Music-V1-Flash` model directories; populates
+/// `ServerConfig.ace_music_pipe` so `POST /v1/audio/generations` executes end-to-end.
+pub fn runAceMusicServe(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    serve_host: []const u8,
+    serve_port: u16,
+    served_model_name_opt: ?[]const u8,
+    out: anytype,
+) !void {
+    var bundle = try ace_music.loader.loadConfigAndWeights(allocator, io, model_dir);
+    defer bundle.deinit();
+    const pipe = try bundle.pipelineView();
+    const model_name = served_model_name_opt orelse "ace-music-v1-flash";
+    const srv_cfg = buildAceMusicServerConfig(model_name, &pipe);
+    var stub = AceMusicStubEngine{};
+    try out.print(
+        "[hix2-serve] ACE-Music loaded ({d} Hz, {d} ch, {d} layers) serving /v1/audio/generations as '{s}'\n",
+        .{ bundle.cfg.sample_rate, bundle.cfg.audio_channels, bundle.cfg.num_hidden_layers, model_name },
+    );
+    try out.flush();
+    try serveHttpLoop(allocator, serve_host, serve_port, stub.backend(), null, srv_cfg, out);
+}
+
+test "isAceMusicModelDir and buildAceMusicServerConfig wire ServerConfig.ace_music_pipe" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ace_cfg_json =
+        \\{"model_type":"ace_music_v1_flash","sample_rate":8000,"audio_channels":2,"latent_dim":4,"latent_downsample_factor":400,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"head_dim":4,"intermediate_size":8,"patch_size":2,"text_embed_dim":4,"max_duration_sec":2.0,"num_inference_steps":2}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = ace_cfg_json });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+
+    try std.testing.expect(isAceMusicModelDir(allocator, io, dir_path));
+    try std.testing.expect(!isAceMusicModelDir(allocator, io, "/nonexistent/hix2/ace"));
+
+    // Build a real pipeline view and confirm buildAceMusicServerConfig populates ace_music_pipe.
+    const cfg_parsed = try ace_music.config.AceMusicConfig.parseFromJson(allocator, ace_cfg_json);
+    const st_bytes = try ace_music.loader.buildSyntheticSafetensorsAlloc(allocator, &cfg_parsed, "", .f16, true, 5);
+    defer allocator.free(st_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = st_bytes });
+
+    var bundle = try ace_music.loader.loadConfigAndWeights(allocator, io, dir_path);
+    defer bundle.deinit();
+    const pipe = try bundle.pipelineView();
+    const sc = buildAceMusicServerConfig("ace-test", &pipe);
+    try std.testing.expect(sc.ace_music_pipe != null);
+    try std.testing.expectEqualStrings("ace-test", sc.served_model_name);
+    var stub = AceMusicStubEngine{};
+    const mi = stub.backend().modelInfo();
+    try std.testing.expect(mi.is_audio_gen);
+    try std.testing.expectEqual(@as(usize, 0), mi.max_seq_len);
+
+    // Non-ACE config.json returns false.
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"llama\"}" });
+    try std.testing.expect(!isAceMusicModelDir(allocator, io, dir_path));
 }

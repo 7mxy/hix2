@@ -39,6 +39,7 @@ pub const RouteKind = enum {
     spotlight,
     decisions_probe,
     decisions,
+    audio_generations,
     cors_preflight,
     not_found,
 };
@@ -147,6 +148,7 @@ fn isDecisionPath(path: []const u8) bool {
 fn isCorsPath(path: []const u8) bool {
     return std.mem.eql(u8, path, "/v1/spotlight") or
         isDecisionPath(path) or
+        std.mem.eql(u8, path, "/v1/audio/generations") or
         std.mem.eql(u8, path, "/v1/chat/completions") or
         std.mem.eql(u8, path, "/v1/completions") or
         std.mem.eql(u8, path, "/v1/messages") or
@@ -169,6 +171,7 @@ pub fn matchRoute(method: []const u8, target: []const u8) RouteKind {
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/spotlight")) return .spotlight;
     if (std.mem.eql(u8, method, "GET") and isDecisionPath(path)) return .decisions_probe;
     if (std.mem.eql(u8, method, "POST") and isDecisionPath(path)) return .decisions;
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/audio/generations")) return .audio_generations;
     return .not_found;
 }
 
@@ -956,7 +959,7 @@ pub fn parseApiRequestWithOpts(
     var enable_thinking_opt: ?bool = null;
     var mistral_reasoning_effort: []const u8 = "high";
     var mistral_thinking_disabled = false;
-    if (route == .health or route == .models or route == .metrics or route == .debug_profile or route == .spotlight_probe or route == .spotlight or route == .decisions_probe or route == .decisions or route == .cors_preflight or route == .not_found or body.len == 0) {
+    if (route == .health or route == .models or route == .metrics or route == .debug_profile or route == .spotlight_probe or route == .spotlight or route == .decisions_probe or route == .decisions or route == .audio_generations or route == .cors_preflight or route == .not_found or body.len == 0) {
         return .{
             .allocator = allocator,
             .route = route,
@@ -3248,6 +3251,8 @@ test "OMP and FreeHand routes, CORS preflight, and /v1/models capability metadat
     try std.testing.expectEqual(RouteKind.decisions, matchRoute("POST", "/v1/systemone"));
     try std.testing.expectEqual(RouteKind.decisions_probe, matchRoute("GET", "/alpha/decisions"));
     try std.testing.expectEqual(RouteKind.decisions, matchRoute("POST", "/alpha/decisions"));
+    try std.testing.expectEqual(RouteKind.audio_generations, matchRoute("POST", "/v1/audio/generations"));
+    try std.testing.expectEqual(RouteKind.cors_preflight, matchRoute("OPTIONS", "/v1/audio/generations"));
     try std.testing.expectEqual(RouteKind.cors_preflight, matchRoute("OPTIONS", "/v1/spotlight"));
     try std.testing.expectEqual(RouteKind.cors_preflight, matchRoute("OPTIONS", "/v1/systemone"));
     try std.testing.expectEqual(RouteKind.cors_preflight, matchRoute("OPTIONS", "/alpha/decisions"));

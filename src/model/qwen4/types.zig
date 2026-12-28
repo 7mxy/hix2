@@ -1897,6 +1897,20 @@ pub const Qwen4ShardingPlan = struct {
         return max_blocks * k_align;
     }
 
+    pub const MoeShardBudget = struct {
+        inter_size: u32,
+        k_align: u32,
+        moe_ep: bool,
+    };
+
+    pub fn moeShardBudget(self: Qwen4ShardingPlan, mc: *const model_config.ModelConfig) MoeShardBudget {
+        return .{
+            .inter_size = mc.intermediate_size,
+            .k_align = self.inter_k_align,
+            .moe_ep = self.moe_ep,
+        };
+    }
+
     pub fn moeShardForLayer(self: Qwen4ShardingPlan, mc: *const model_config.ModelConfig, layer_idx: usize) InterShard {
         if (self.moe_ep) return .{ .off = 0, .len = mc.intermediate_size };
         return computeInterShard(mc.intermediate_size, self.tp_world, self.tp_rank, self.inter_k_align, @intCast(layer_idx)) catch unreachable;
@@ -2130,6 +2144,15 @@ fn isV7ExpertBlobEntry(name: []const u8) bool {
         (std.mem.endsWith(u8, name, ".w13.hi2v7blob") or std.mem.endsWith(u8, name, ".w2.hi2v7blob"));
 }
 
+fn parseV7ExpertIdx(name: []const u8) ?usize {
+    const marker = ".moe.e";
+    const pos = std.mem.indexOf(u8, name, marker) orelse return null;
+    const rest = name[pos + marker.len ..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    if (dot == 0) return null;
+    return std.fmt.parseInt(usize, rest[0..dot], 10) catch null;
+}
+
 fn isV7ExpertSidecarEntry(name: []const u8) bool {
     if (std.mem.indexOf(u8, name, ".moe.e") == null) return false;
     return std.mem.endsWith(u8, name, ".hi2v7_scale_mult") or
@@ -2157,7 +2180,8 @@ pub fn isEntryShardedForTpEx(name: []const u8, shard_qsa_kv: bool, hc_sharded: b
         endsWithQuantBlobSub(name, ".moe.w2") or
         endsWithQuantBlobSub(name, ".moe.sh_gate") or
         endsWithQuantBlobSub(name, ".moe.sh_up") or
-        endsWithQuantBlobSub(name, ".moe.sh_down"))
+        endsWithQuantBlobSub(name, ".moe.sh_down") or
+        isV7ExpertBlobEntry(name))
     {
         return true;
     }
@@ -2229,7 +2253,22 @@ pub fn computeWeightVramBytesTpExStage(
     hc_sharded: bool,
     stage_opt: ?pp_plan.StageSlice,
 ) usize {
+    return computeWeightVramBytesTpExStageWithMoeBudget(entries, n_routed_experts, offload_moe, tp_world, shard_qsa_kv, hc_sharded, stage_opt, null);
+}
+
+pub fn computeWeightVramBytesTpExStageWithMoeBudget(
+    entries: []const hix2pack.Hix2PackEntry,
+    n_routed_experts: u32,
+    offload_moe: bool,
+    tp_world: u32,
+    shard_qsa_kv: bool,
+    hc_sharded: bool,
+    stage_opt: ?pp_plan.StageSlice,
+    v7_moe_budget: ?Qwen4ShardingPlan.MoeShardBudget,
+) usize {
     const w: usize = @max(@as(usize, 1), @as(usize, tp_world));
+    const v7_ep_active = (w > 1) and !offload_moe and (if (v7_moe_budget) |mb| mb.moe_ep else false);
+    var ep_rank_blob_bytes: [abi.HIX2_TP_MAX_WORLD]usize = @splat(0);
     var vram_bytes: usize = 64 * 1024;
     for (entries) |ent| {
         if (std.mem.startsWith(u8, ent.name, "meta.") or std.mem.startsWith(u8, ent.name, "vis.") or std.mem.startsWith(u8, ent.name, "mtp.")) continue;
@@ -2250,33 +2289,65 @@ pub fn computeWeightVramBytesTpExStage(
                 isV7ExpertSidecarEntry(ent.name));
         if (!is_routed_moe) {
             const raw_len: usize = @intCast(ent.byte_len);
-            const eff_len: usize = if (w > 1 and isEntryShardedForTpEx(ent.name, shard_qsa_kv, hc_sharded)) blk: {
-                const is_qsa_kv = shard_qsa_kv and
-                    (endsWithQuantBlobSub(ent.name, ".qsa.k") or endsWithQuantBlobSub(ent.name, ".qsa.v"));
-                const shard_overhead: usize = if (isHcDownUpEntry(ent.name))
-                    0
-                else if (endsWithQuantBlobSub(ent.name, ".moe.w2"))
-                    @as(usize, n_routed_experts) * 16384 + 65536
-                else if (endsWithQuantBlobSub(ent.name, ".moe.w13"))
-                    @as(usize, n_routed_experts) * 2048 + 65536
-                else
-                    131072;
-                const base_shard: usize = if (is_qsa_kv and w > 2)
-                    (raw_len + 1) / 2
-                else
-                    (raw_len + w - 1) / w;
-                const v6_margin: usize = if (std.mem.endsWith(u8, ent.name, ".hi2v6blob"))
-                    base_shard / 16
-                else
-                    0;
-                if (std.mem.endsWith(u8, ent.name, ".vocab_v6blob")) {
-                    // Uneven frequency-bucketed class density across TP shards can place
-                    // high-bpw classes disproportionately in one rank; reserve worst-case.
-                    break :blk raw_len + shard_overhead;
+            // Under OUTER_SVH + rot_out == 128, uploadHi2V7Blob allocates a derived
+            // `rows * sizeof(f32)` post-unrotation scale buffer alongside w2.hi2v7_scale_mult.
+            const post_unrot_extra: usize = if (std.mem.endsWith(u8, ent.name, ".w2.hi2v7_scale_mult"))
+                std.mem.alignForward(usize, @max(raw_len, 64), 256) + 256
+            else
+                0;
+            if (v7_ep_active and (isV7ExpertBlobEntry(ent.name) or isV7ExpertSidecarEntry(ent.name))) {
+                const entry_bytes = std.mem.alignForward(usize, @max(raw_len, 64), 128) + 256 + post_unrot_extra;
+                if (w <= ep_rank_blob_bytes.len) {
+                    if (parseV7ExpertIdx(ent.name)) |eid| {
+                        ep_rank_blob_bytes[eid % w] += entry_bytes;
+                    } else {
+                        vram_bytes += entry_bytes;
+                    }
+                } else {
+                    vram_bytes += entry_bytes;
                 }
-                break :blk base_shard + v6_margin + shard_overhead;
-            } else raw_len;
-            vram_bytes += std.mem.alignForward(usize, @max(eff_len, 64), 128) + 256;
+            } else {
+                const eff_len: usize = if (w > 1 and isEntryShardedForTpEx(ent.name, shard_qsa_kv, hc_sharded)) blk: {
+                    const is_qsa_kv = shard_qsa_kv and
+                        (endsWithQuantBlobSub(ent.name, ".qsa.k") or endsWithQuantBlobSub(ent.name, ".qsa.v"));
+                    const shard_overhead: usize = if (isHcDownUpEntry(ent.name))
+                        0
+                    else if (isV7ExpertBlobEntry(ent.name))
+                        if (std.mem.endsWith(u8, ent.name, ".w2.hi2v7blob")) 16384 else 2048
+                    else if (endsWithQuantBlobSub(ent.name, ".moe.w2"))
+                        @as(usize, n_routed_experts) * 16384 + 65536
+                    else if (endsWithQuantBlobSub(ent.name, ".moe.w13"))
+                        @as(usize, n_routed_experts) * 2048 + 65536
+                    else
+                        131072;
+                    const base_shard: usize = if (isV7ExpertBlobEntry(ent.name)) blk_v7: {
+                        if (v7_moe_budget) |mb| {
+                            if (mb.inter_size > 0 and mb.k_align > 0 and (mb.inter_size % mb.k_align) == 0) {
+                                const max_len: u128 = Qwen4ShardingPlan.maxInterShardLen(mb.inter_size, @intCast(w), mb.k_align);
+                                const inter_u: u128 = mb.inter_size;
+                                break :blk_v7 @intCast((@as(u128, raw_len) * max_len + inter_u - 1) / inter_u);
+                            }
+                        }
+                        // Without explicit inter_size/k_align/moe_ep, reserve full blob to avoid
+                        // underestimating uneven aligned TP shards (e.g. TP=3, inter=640, align=64).
+                        break :blk_v7 raw_len;
+                    } else if (is_qsa_kv and w > 2)
+                        (raw_len + 1) / 2
+                    else
+                        (raw_len + w - 1) / w;
+                    const v6_margin: usize = if (std.mem.endsWith(u8, ent.name, ".hi2v6blob"))
+                        base_shard / 16
+                    else
+                        0;
+                    if (std.mem.endsWith(u8, ent.name, ".vocab_v6blob")) {
+                        // Uneven frequency-bucketed class density across TP shards can place
+                        // high-bpw classes disproportionately in one rank; reserve worst-case.
+                        break :blk raw_len + shard_overhead;
+                    }
+                    break :blk base_shard + v6_margin + shard_overhead;
+                } else raw_len;
+                vram_bytes += std.mem.alignForward(usize, @max(eff_len, 64), 128) + 256 + post_unrot_extra;
+            }
         }
         if (endsWithQuantBlob(ent.name)) {
             if (std.mem.endsWith(u8, ent.name, ".vocab_v6blob")) {
@@ -2305,6 +2376,11 @@ pub fn computeWeightVramBytesTpExStage(
                 }
             }
         }
+    }
+    if (v7_ep_active and w <= ep_rank_blob_bytes.len) {
+        var max_ep_rank_bytes: usize = 0;
+        for (ep_rank_blob_bytes[0..w]) |rb| max_ep_rank_bytes = @max(max_ep_rank_bytes, rb);
+        vram_bytes += max_ep_rank_bytes;
     }
     return vram_bytes;
 }
@@ -2992,6 +3068,86 @@ test "entryBelongsToStage and computeWeightVramBytesTpExStage partition PP=3 cle
     const b2 = computeWeightVramBytesTpExStage(&entries, 256, false, 1, false, false, s2);
     try t.expectEqual(full - overhead, (b0 - overhead) + (b1 - overhead) + (b2 - overhead));
     try t.expect(b0 < full and b1 < full and b2 < full);
+}
+
+test "isEntryShardedForTpEx and computeWeightVramBytesTpExStage shard hi2v7 experts" {
+    const t = std.testing;
+    try t.expect(isEntryShardedForTpEx("L0.moe.e0.w13.hi2v7blob", false, false));
+    try t.expect(isEntryShardedForTpEx("L0.moe.e7.w2.hi2v7blob", false, false));
+    try t.expect(!isEntryShardedForTpEx("L0.moe.e0.w13.hi2v7_scale_mult", false, false));
+
+    var n_w13 = "L0.moe.e0.w13.hi2v7blob".*;
+    var n_w2 = "L0.moe.e0.w2.hi2v7blob".*;
+    const sz: u64 = 1024 * 1024;
+    const entries = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &n_w13, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
+        .{ .name = &n_w2, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
+    };
+    const b_tp1 = computeWeightVramBytesTpExStageWithMoeBudget(&entries, 256, false, 1, false, false, null, null);
+    const b_tp2 = computeWeightVramBytesTpExStageWithMoeBudget(&entries, 256, false, 2, false, false, null, .{ .inter_size = 512, .k_align = 64, .moe_ep = false });
+    const b_tp4 = computeWeightVramBytesTpExStageWithMoeBudget(&entries, 256, false, 4, false, false, null, .{ .inter_size = 512, .k_align = 64, .moe_ep = false });
+    // Must shard by tp_world without charging the generic 128 KiB dense-proj overhead per expert.
+    try t.expect(b_tp2 < b_tp1 - 900 * 1024);
+    try t.expect(b_tp4 < b_tp2 - 450 * 1024);
+    try t.expect(b_tp4 < 650 * 1024);
+
+    // Uneven aligned TP=3 without EP (inter=640, align=64 -> max shard = 256/640 = 40%, not 33.3%).
+    var n_e1_w13 = "L0.moe.e1.w13.hi2v7blob".*;
+    var n_e1_w2 = "L0.moe.e1.w2.hi2v7blob".*;
+    var n_e2_w13 = "L0.moe.e2.w13.hi2v7blob".*;
+    var n_e2_w2 = "L0.moe.e2.w2.hi2v7blob".*;
+    const ep3_entries = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &n_w13, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
+        .{ .name = &n_w2, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
+        .{ .name = &n_e1_w13, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
+        .{ .name = &n_e1_w2, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
+        .{ .name = &n_e2_w13, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
+        .{ .name = &n_e2_w2, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
+    };
+    const b_tp3_uneven = computeWeightVramBytesTpExStageWithMoeBudget(&ep3_entries, 256, false, 3, false, false, null, .{ .inter_size = 640, .k_align = 64, .moe_ep = false });
+    const b_tp3_ep = computeWeightVramBytesTpExStageWithMoeBudget(&ep3_entries, 256, false, 3, false, false, null, .{ .inter_size = 640, .k_align = 64, .moe_ep = true });
+    const min_uneven_payload = 6 * ((@as(usize, sz) * 256 + 639) / 640);
+    try t.expect(b_tp3_uneven >= min_uneven_payload);
+    try t.expect(b_tp3_uneven > b_tp3_ep + 300 * 1024);
+
+    // Variable-size EP blobs and sidecars: under TP=2 EP, rank 0 holds e=0 (2 MiB blob + 512 KiB sidecar)
+    // while rank 1 holds e=1 (256 KiB blob + 64 KiB sidecar). Sidecars must be bucketed by eid % w
+    // under EP (not replicated across all ranks) and cover the max-rank aggregate.
+    const big_sz: u64 = 2 * 1024 * 1024;
+    const small_sz: u64 = 256 * 1024;
+    const big_sc: u64 = 512 * 1024;
+    const small_sc: u64 = 64 * 1024;
+    var n_e0_sc = "L0.moe.e0.w13.hi2v7_scale_mult".*;
+    var n_e1_sc = "L0.moe.e1.w13.hi2v7_scale_mult".*;
+    const var_ep_entries = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &n_w13, .dtype = .u8, .ndim = 1, .shape = .{ big_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = big_sz },
+        .{ .name = &n_e1_w13, .dtype = .u8, .ndim = 1, .shape = .{ small_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = small_sz },
+    };
+    const var_ep_with_sc = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &n_w13, .dtype = .u8, .ndim = 1, .shape = .{ big_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = big_sz },
+        .{ .name = &n_e0_sc, .dtype = .f32, .ndim = 1, .shape = .{ big_sc / 4, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = big_sc },
+        .{ .name = &n_e1_w13, .dtype = .u8, .ndim = 1, .shape = .{ small_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = small_sz },
+        .{ .name = &n_e1_sc, .dtype = .f32, .ndim = 1, .shape = .{ small_sc / 4, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = small_sc },
+    };
+    const b_var_ep = computeWeightVramBytesTpExStageWithMoeBudget(&var_ep_entries, 256, false, 2, false, false, null, .{ .inter_size = 512, .k_align = 64, .moe_ep = true });
+    const b_var_ep_sc = computeWeightVramBytesTpExStageWithMoeBudget(&var_ep_with_sc, 256, false, 2, false, false, null, .{ .inter_size = 512, .k_align = 64, .moe_ep = true });
+    try t.expect(b_var_ep >= big_sz + 64 * 1024);
+    try t.expectEqual(b_var_ep + big_sc + 256, b_var_ep_sc);
+
+    // w2.hi2v7_scale_mult also reserves the derived OUTER_SVH post_unrot_scale buffer (rows * sizeof(f32)).
+    var n_e0_w2_sc = "L0.moe.e0.w2.hi2v7_scale_mult".*;
+    const big_w2_sc: u64 = 8192 * @sizeOf(f32); // 32 KiB (hidden_size > 4096)
+    const var_ep_with_w2_sc = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &n_w13, .dtype = .u8, .ndim = 1, .shape = .{ big_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = big_sz },
+        .{ .name = &n_e0_w2_sc, .dtype = .f32, .ndim = 1, .shape = .{ big_w2_sc / 4, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = big_w2_sc },
+        .{ .name = &n_e1_w13, .dtype = .u8, .ndim = 1, .shape = .{ small_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = small_sz },
+    };
+    const b_var_ep_w2_sc = computeWeightVramBytesTpExStageWithMoeBudget(&var_ep_with_w2_sc, 256, false, 2, false, false, null, .{ .inter_size = 512, .k_align = 64, .moe_ep = true });
+    try t.expectEqual(b_var_ep + 2 * (big_w2_sc + 256), b_var_ep_w2_sc);
+
+    // Null budget stays conservative (full raw_len) to prevent accidental OOM in legacy callers.
+    const b_tp3_null = computeWeightVramBytesTpExStage(&entries, 256, false, 3, false, false, null);
+    try t.expect(b_tp3_null >= 2 * sz);
 }
 
 test "computeScratchSizesTp sizes MoE buffers for max(r, k_trained)" {

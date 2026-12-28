@@ -1315,8 +1315,23 @@ test "FITQ2 grouped Wave32 stays off for TP8 and unsupported shapes" {
     try t.expect(!ok(4, 4, 24, 2304, 4096, 2048));
 }
 
+test "FITQ2 Plain8 Wave32 stays off for TP8 and unsupported shapes" {
+    const ok = Fitq2Kernels.canUsePlain8Wave32;
+    const t = std.testing;
+    for ([_]u32{ 4, 5, 6, 7, 8 }) |m| {
+        for ([_]u32{ 1, 2, 4 }) |tp| try t.expect(ok(tp, m, 2304, 4096, 4128));
+        try t.expect(!ok(8, m, 2304, 4096, 4096));
+    }
+    try t.expect(!ok(4, 3, 2304, 4096, 4096));
+    try t.expect(!ok(4, 9, 2304, 4096, 4096));
+    try t.expect(!ok(4, 4, 2305, 4096, 4096));
+    try t.expect(!ok(4, 4, 2304, 4095, 4096));
+    try t.expect(!ok(4, 4, 2304, 4096, 2048));
+}
+
 pub const Fitq2Kernels = struct {
     grouped_wave32: ?hal.KernelDesc = null,
+    plain8_wave32: ?hal.KernelDesc = null,
 
     loaded: bool = false,
     has_v4_split: bool = false,
@@ -1339,6 +1354,16 @@ pub const Fitq2Kernels = struct {
     pub fn loadGroupedWave32(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, dev_idx: u32, hsaco_dir: []const u8) !hal.KernelDesc {
         const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq2_grouped_wave32.hsaco");
         return device.getKernel(mod, "hix2_fitq2_v4_lo_grouped_wave32");
+    }
+
+    pub fn canUsePlain8Wave32(tp: u32, m: u32, k: u32, n: u32, stride: u32) bool {
+        return (tp == 1 or tp == 2 or tp == 4) and m >= 4 and m <= 8 and
+            k > 0 and k % 128 == 0 and n > 0 and n % 32 == 0 and stride >= n;
+    }
+
+    pub fn loadPlain8Wave32(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, dev_idx: u32, hsaco_dir: []const u8) !hal.KernelDesc {
+        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq2_plain8_wave32.hsaco");
+        return device.getKernel(mod, "hix2_fitq2_plain8_wave32");
     }
 
     pub fn forCode(self: *const Fitq2Kernels, code_id: u32) Fitq2CodeKernels {

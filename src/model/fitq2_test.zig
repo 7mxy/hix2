@@ -1046,6 +1046,30 @@ fn testFitq2CodePipelineCaseEx(
             const m_grp: u32 = if (mode == .gemv_m4) 4 else 8;
             const kern = if (mode == .gemv_m4) ck.gemv_a8_m4 else ck.gemv_a8_m8;
             try device.submitKernel(q, kern, .{ g_r, (m_tokens + m_grp - 1) / m_grp, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_args), null);
+            if (fk.plain8_wave32) |wave32| {
+                if (mat.desc_host.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and
+                    types.Fitq2Kernels.canUsePlain8Wave32(1, m_tokens, k_cols, n_rows, n_rows))
+                {
+                    const bytes = @as(usize, m_tokens) * n_rows * elem_bytes;
+                    const scalar_dev = try arena.alloc(bytes, 256);
+                    var scalar_args = d_args;
+                    scalar_args.out_va = scalar_dev.va;
+                    try device.submitKernel(q, ck.gemv_a8, .{ g_r, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&scalar_args), null);
+                    const wave_dev = try arena.alloc(bytes, 256);
+                    var wave_args = d_args;
+                    wave_args.out_va = wave_dev.va;
+                    try device.submitKernel(q, wave32, .{ n_rows / 32, (m_tokens + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&wave_args), sig);
+                    try device.waitSignal(q, sig, 5_000_000_000);
+                    const expected = try allocator.alloc(u8, bytes);
+                    defer allocator.free(expected);
+                    const got = try allocator.alloc(u8, bytes);
+                    defer allocator.free(got);
+                    try arena.copyOut(device, expected, scalar_dev);
+                    try arena.copyOut(device, got, wave_dev);
+                    if (!std.mem.eql(u8, expected, got)) return error.VerificationFailed;
+                    try out.print("[FITQ2] Plain8 Wave32 exact M={d} N={d} K={d} f32={any}\n", .{ m_tokens, n_rows, k_cols, out_f32 });
+                }
+            }
         },
         .gemm, .gemm_bm16, .gemm_bm64, .gemm_bm64_bn128 => {
             const is_bm16 = (mode == .gemm_bm16);
@@ -2190,7 +2214,13 @@ pub fn runTestFitq2(
     out: anytype,
 ) !void {
     const ev_start = if (comptime builtin.os.tag == .linux) ebpf_monitor.readKfdEvictedMs() else 0;
-    const fk = try types.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir);
+    var fk = try types.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir);
+    const fitq_env = @import("util").env;
+    if (device.gfxTarget(0) == hal.parseGfxTarget("gfx1030") and
+        fitq_env.parseBoolTrue(fitq_env.getSlice(fitq_env.Names.fitq2_plain8_wave32) orelse "0"))
+    {
+        fk.plain8_wave32 = try types.Fitq2Kernels.loadPlain8Wave32(allocator, io, device, 0, hsaco_dir);
+    }
     var arena = try arena_mod.VramArena.init(device, 0, 256 * 1024 * 1024, mem_kind);
     defer arena.deinit(device);
 
@@ -2245,6 +2275,14 @@ pub fn runTestFitq2(
     try testFitq2SortedMoeBm64Case(allocator, device, q, sig, fk, &arena, null, 0x9102, out);
     try testFitq2MoeUnrotReduceCase(allocator, device, q, sig, fk, &arena, out);
     try testFitq2OffloadPagerCase(allocator, device, q, sig, fk, &arena, mem_kind, out);
+
+    if (fk.plain8_wave32 != null) {
+        for ([_]u32{ 4, 5, 6, 7, 8 }) |m| {
+            for ([_]bool{ false, true }) |fp32| {
+                try testFitq2CodePipelineCase(allocator, device, q, sig, fk, &arena, null, m, 288, 2304, 128, 1, fp32, if (m == 4) .gemv_m4 else .gemv_m8, 0x9450 + m, out);
+            }
+        }
+    }
 
     // Exercise Commit 3 dense multi-M (gemv_a8_m4/m8) and unified v4_any mixed-codec kernels.
     if (fk.by_code[0].has_m4_m8) {

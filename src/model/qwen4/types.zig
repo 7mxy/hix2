@@ -934,6 +934,11 @@ fn loadQwen4KernelsRocm(
         {
             fitq2_kernels.grouped_wave32 = Fitq2Kernels.loadGroupedWave32(allocator, io, device, dev_idx, hsaco_dir) catch null;
         }
+        if (fitq2_kernels.loaded and device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030") and
+            fitq_env.parseBoolTrue(fitq_env.getSlice(fitq_env.Names.fitq2_plain8_wave32) orelse "0"))
+        {
+            fitq2_kernels.plain8_wave32 = Fitq2Kernels.loadPlain8Wave32(allocator, io, device, dev_idx, hsaco_dir) catch null;
+        }
     } else |_| {}
 
     return .{

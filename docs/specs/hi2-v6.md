@@ -1,7 +1,7 @@
 # HI2 v6.0 / v6.1 (`hi2v6`) Normative Specification
 
 **Status:** Normative for `BlivionIaG/hix2` (`feat/hi2-v6-spec`, Track 3 of `#57` + `#71` item 2, extended with HI2 v6.1 `blk_scale`)
-**Primary Reference Checkpoint:** `BlivionIaG/Qwen4-35B-A3B-HI2-v6-4bpw` (`/home/chenco_adm/models/Qwen4-35B-A3B-hi2-v6-4bpw/`)
+**Primary Reference Checkpoint:** `BlivionIaG/Qwen4-35B-A3B-HI2-v6-4bpw`
 **Reference Software:** `vllm-hi2v6` (`hi2_v6_utils.py`, `hi2_v6_linear.py`, `hi2_v6_moe.py`, `csrc/rocm/hi2_v6_rdna2.cu`, `tests/quantization/test_hi2_v6_rdna2.py`)
 
 ---

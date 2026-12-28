@@ -15,8 +15,8 @@
 | `POST /v1/messages` | Generation | Anthropic Messages API (`system`, text, base64 image, SSE, `steer_alpha`) |
 | `GET /v1/spotlight` | Spotlight | Capability probe: `204 No Content` if supported, `501 Not Implemented` otherwise |
 | `POST /v1/spotlight` | Spotlight | Zero-decode Stencil-compatible item/line scorer (`0` generated tokens) |
-| `GET /v1/decisions`, `GET /decisions/v1/systemone` | Decision | Capability probe: `204 No Content` on `d1` models, `501 Not Implemented` otherwise |
-| `POST /v1/decisions`, `POST /decisions/v1/systemone` | Decision | Single-forward-pass System One evaluation (`output_tokens: 0`) |
+| `GET /v1/decisions`, `GET /decisions/v1/systemone`, `GET /v1/systemone`, `GET /alpha/decisions` | Decision | Capability probe: `204 No Content` on `d1` models, `501 Not Implemented` otherwise |
+| `POST /v1/decisions`, `POST /decisions/v1/systemone`, `POST /v1/systemone`, `POST /alpha/decisions` | Decision | Single-forward-pass System One evaluation (`output_tokens: 0`) |
 
 ---
 
@@ -29,8 +29,8 @@ Spotlight scores candidate lines or items in `[0.0, 1.0]` with **zero decode tok
 | Mode | Models | Backends & Hardware | Key Flags |
 |---|---|---|---|
 | **Bidirectional Token Classifier** | `darioooooo0o/ctxprune-small` (`ModernBertForTokenClassification`) | **CPU SIMD** on Linux & macOS (`--backend cpu` auto-selected; no GPU required) | `--cpu-threads <n>` (`8,192`-tok sliding window w/ `1,024` overlap) |
-| **Attention Scoring + Calibrated Sidecar Head** | `LFM3` / `LFM3-Omni-2B` | **Apple Silicon Metal** (`hix2-kir-metal`, `M4 Pro` / `M5U`) & **AMD RDNA** (`gfx1011`, `gfx1030`, `gfx1100`) | `--spotlight` (skip vision/audio/speech towers), `--spotlight-head <path>` (auto-detects sibling `spotlight_head.safetensors`) |
-| **Training-Free Retrieval-Head Attention** | `Qwen4` (`qwen4_moe`) | **AMD RDNA** (`/dev/kfd`: `gfx1011`, `gfx1030`, `gfx1100`, `FP16`/`INT8` KV across `kv_pager`/`qsa_kvstream`/`qsa_ws`) | Served directly on any loaded `Qwen4` instance |
+| **Attention Scoring + Calibrated Sidecar Head** | `LFM3` / `LFM3-Omni-2B` | **Apple Silicon Metal** (`hix2-kir-metal`, `M4 Pro` / `M5 Ultra`) & **AMD RDNA** (`gfx1011`, `gfx1030`, `gfx1100`) | `--spotlight` (skip vision/audio/speech towers), `--spotlight-head <path>` (auto-detects sibling `spotlight_head.safetensors`) |
+| **Training-Free Retrieval-Head Attention** | `DeepSeek-V4.1` (Wave32 MLA `#406`), `Mistral-5` & `Muse-Glimmer-1.5` (split-KV planar-sym shared GQA KIR `#385`), `Qwen4` (QSA), `Inkling-2-Mini` (token-major GQA KIR) | **AMD RDNA** (`/dev/kfd`: `gfx1011`, `gfx1030`, `gfx1100`; optional `--spotlight-head` auto-detect on `Qwen4` & `DeepSeek-V4.1`) | Served directly on loaded `PP=1` instances |
 
 ```bash
 # ModernBERT ctxprune-small (CPU SIMD on Linux/macOS, no GPU needed)
@@ -89,7 +89,7 @@ See [docs/architecture/spotlight.md](../architecture/spotlight.md) for kernel de
 
 ## 3. Decision (`/v1/decisions`)
 
-Serves Liquid AI System One decision models ([`src/server/systemone_api.zig`](../../src/server/systemone_api.zig), [`src/model/d1/`](../../src/model/d1/)) on top of the shared `LFM3` backbone in a single shared-prefix forward pass (`output_tokens: 0`). Both `/v1/decisions` and `/decisions/v1/systemone` route to the same handler.
+Serves Liquid AI System One decision models ([`src/server/systemone_api.zig`](../../src/server/systemone_api.zig), [`src/model/d1/`](../../src/model/d1/)) on top of the shared `LFM3` backbone in a single shared-prefix forward pass (`output_tokens: 0`). `/v1/decisions`, `/decisions/v1/systemone`, `/v1/systemone`, and `/alpha/decisions` all route to the same handler.
 
 ### Models, Modalities & Hardware
 

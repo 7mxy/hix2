@@ -3208,7 +3208,7 @@ pub fn rejectMistral5OnlyServeOpts(no_vision: bool, mtp_steps_explicit: bool, ou
         return error.InvalidArgs;
     }
     if (mtp_steps_explicit) {
-        try out.print("Error: --mtp-steps is currently supported on mistral5 only\n", .{});
+        try out.print("Error: --mtp-steps is currently supported on mistral5 and deepseek41 only\n", .{});
         return error.InvalidArgs;
     }
 }

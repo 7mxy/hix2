@@ -58,7 +58,7 @@ flowchart LR
   - `zig build isa-audit` runs [`kernels/check_isa.py`](../kernels/check_isa.py) + `kir check-isa` (`wave=32`, `scratch=0B`, `0v/0s` spills, VGPR caps, zero `flat_load_`/`flat_store_`/`v_movrel`/`s_atomic_`/`buffer_wbinvl1`).
   - `kir verify-isa` ([`tools/kir/verify_isa.zig`](../tools/kir/verify_isa.zig)) performs Tier-1 static CFG, `EXEC`, barrier, LDS, and P2P happens-before verification.
   - `zig build verify-graph` ([`tools/kir/graph_contract.zig`](../tools/kir/graph_contract.zig)) enforces strict zero-eager decode graphs.
-  - Lean 4 proofs ([`formal/lean/Hix2Formal/`](../formal/lean/Hix2Formal/), `.github/workflows/lean4-verify.yml`) machine-check Wave32, P2P ring, MegaSync, KIR LDS, `GraphExecProof`, `VcnVisionProof`, `GlpVerifyProof`, `DFlash2VerifyProof`, `Cid9Proof`, `KirGgmlProof`, and `Qwen4Invariants`.
+  - Lean 4 proofs ([`formal/lean/Hix2Formal/`](../formal/lean/Hix2Formal/), `.github/workflows/lean4-verify.yml`) machine-check all 16 modules: `Wave32Model`, `GlpVerifyProof`, `P2pRingProof`, `MegaSyncProof`, `KirLdsProof`, `Qwen4Invariants`, `Cid9Proof`, `KirGgmlProof`, `DFlash2VerifyProof`, `GraphExecProof`, `VcnVisionProof`, `SpecVerifyProof`, `PpHandoffProof`, `KvRingArbiterProof`, `CodecLayoutProof`, and `Hi4V2Proof`.
 
 ### 2.3 Decode Execution: Persistent Megakernels, `AqlGraphCache` & Speculators
 
@@ -81,8 +81,9 @@ flowchart TD
 
 - **Persistent megakernels:** Single-sequence decode megakernels exist for Inkling-2-Mini ([`kernels/hip/inkling2/inkling2_megakernel.hip`](../kernels/hip/inkling2/inkling2_megakernel.hip)), Qwen4 ([`kernels/hip/qwen4/qwen4_megakernel.hip`](../kernels/hip/qwen4/qwen4_megakernel.hip), plus verify/MTP megakernels), and opt-in DeepSeek-V4.1 ([`kernels/hip/deepseek41/dsv41_megakernel.hip`](../kernels/hip/deepseek41/dsv41_megakernel.hip)).
 - **Zero-eager `AqlGraphCache` ([`src/hal/aql_graph.zig`](../src/hal/aql_graph.zig)):** Captures raw 64-byte AQL packets and patches dynamic `PatchSlot`s on replay (and lowers to `MTLComputeCommandEncoder` replay on Metal).
-- **Single-process Peer BAR `TP=1, 2, 4, 8` ([`src/sched/p2p_tp.zig`](../src/sched/p2p_tp.zig), [`kernels/hip/common/p2p_allreduce.hip`](../kernels/hip/common/p2p_allreduce.hip)):** Cross-maps peer staging/flag buffers via `AMDKFD_IOC_MAP_MEMORY_TO_GPU` with push-only writes, hierarchical `4×2` PLX support for `TP=8`, coded `u4` / `ti8` modes, and init-time autotuning (`--p2p`).
-- **Shared speculative core ([`src/spec/`](../src/spec/)):** `spec.zig`, `verify_core.zig`, `rollback_core.zig`, `depth_controller.zig`, `solospec_core.zig`, and `litetree.zig` power **MTP** (`Mistral-5`, `Qwen4`, `DeepSeek-V4.1`), **DSpark** (`Inkling-2`, `DeepSeek-V4.1`), **DFlash-2** (`Qwen4`, `Muse-Glimmer-1.5`), and **SoloSpec + LiteTree** (`Qwen4`, `Muse-Glimmer-1.5`, `LFM3` `conv_all` hook).
+- **Single-process Peer BAR `TP=1, 2, 4, 8` & unified `PP=N` / `TP×PP` ([`src/sched/p2p_tp.zig`](../src/sched/p2p_tp.zig), [`src/sched/pp_coord.zig`](../src/sched/pp_coord.zig), [`src/sched/pp_plan.zig`](../src/sched/pp_plan.zig), [`kernels/hip/common/p2p_allreduce.hip`](../kernels/hip/common/p2p_allreduce.hip)):** Cross-maps peer staging/flag buffers via `AMDKFD_IOC_MAP_MEMORY_TO_GPU` with push-only writes, hierarchical `4×2` PLX support for `TP=8`, coded `u4` / `ti8` modes, and init-time autotuning (`--p2p`). Unified `PpCoordinator` drives `PP=N` / `TP×PP` interleaved mixed steps on `Qwen4` (`#432`), `Mistral-5` (`#441`), and `Muse-Glimmer-1.5` (`#446`); `Inkling-2-Mini` supports `PP=N` layer-range partitioning (`#422`).
+- **Unified speculative core ([`src/spec/`](../src/spec/)):** `driver.zig` (`SpeculatorDriver`, `#431`), `spec.zig`, `verify_core.zig`, `rollback_core.zig`, `depth_controller.zig`, `solospec_core.zig`, and `litetree.zig` power **MTP** (`Mistral-5`, `Qwen4`, `DeepSeek-V4.1`), **DSpark** (`Inkling-2`, `DeepSeek-V4.1`), **DFly2.1** (`Hy4.1-Flash-INT4`), **DFlash-2** (`Qwen4`, `Muse-Glimmer-1.5`), and **SoloSpec + LiteTree** (`Qwen4`, `Muse-Glimmer-1.5`, `LFM3` `conv_all` hook).
+- **v0.7.0 foundation modules (not yet CLI/serve-wired on `main`):** `XGrammar-2` mask engine ([`src/server/grammar_mask.zig`](../src/server/grammar_mask.zig)), `LeanAttention` Stream-K ([`src/gpu/lean_attn_sched.zig`](../src/gpu/lean_attn_sched.zig)), `nvme_pager` direct storage ([`src/mem/nvme_pager.zig`](../src/mem/nvme_pager.zig)), shared `DiT` backbone ([`src/model/dit/`](../src/model/dit/)), `ACE-Music-V1-Flash` scaffolding ([`src/model/ace_music/`](../src/model/ace_music/)), and `hw_encode` ([`src/media/hw_encode.zig`](../src/media/hw_encode.zig)).
 
 ### 2.4 CPU SIMD Backend (`--backend cpu`)
 
@@ -111,14 +112,14 @@ flowchart TD
 
 - **`.hix2pack` ([`src/loader/hix2pack.zig`](../src/loader/hix2pack.zig)):** 104-byte header (`HIX2PACK`, SHA-256 over TOC + payload, `4096 B` payload / `128 B` entry alignment) with single-copy MoE storage.
 - **`HI2 v4.1 / v5.0 / v6.x / v7.0`:**
-  - `v4.1` (`HI2BLOB1`): [`src/loader/hi2_blob.zig`](../src/loader/hi2_blob.zig) (`Inkling-2-Mini`).
+  - `v4.1` (`HI2BLOB1`): [`src/loader/hi2_blob.zig`](../src/loader/hi2_blob.zig) (`Inkling-2-Mini`; dead `HI2 v4` CPU GEMV/expert helpers removed in `#429`).
   - `v5.0` (`HI2BLOB2`): [`src/loader/hi2_v5.zig`](../src/loader/hi2_v5.zig) (`Qwen4`).
   - `v6.0 / v6.1 / v6.2` (`HI2BLOB3`): [`src/loader/hi2_v6.zig`](../src/loader/hi2_v6.zig), [docs/specs/hi2-v6.md](specs/hi2-v6.md) (`Qwen4`, `Mistral-5`, `DeepSeek-V4.1`).
-  - `v7.0` (`HI2BLOB7`): [`src/quant/hi2_v7.zig`](../src/quant/hi2_v7.zig), [`src/quant/hi2_v7_loader.zig`](../src/quant/hi2_v7_loader.zig), [`abi/common/hix2_hi2_v7_abi.h`](../abi/common/hix2_hi2_v7_abi.h) (`<= 12 VALU/4w` RDNA2 ceiling, input-major uniform codec; wired into `LFM3` and `Muse-Glimmer-1.5`).
-- **`FITQ` / `FITQ 2.0`:** [`src/loader/fitq.zig`](../src/loader/fitq.zig), [`src/loader/fitq2.zig`](../src/loader/fitq2.zig), shared [`src/loader/fitq_loader_common.zig`](../src/loader/fitq_loader_common.zig), [`kernels/hip/quant/fitq2_quant.hip`](../kernels/hip/quant/fitq2_quant.hip), [`kernels/metal/quant/fitq2_metal.metal`](../kernels/metal/quant/fitq2_metal.metal) (`Qwen4`, `Muse-Glimmer-1.5`, `Mistral-5`).
+  - `v7.0` (`HI2BLOB7`, **primary**): [`src/quant/hi2_v7.zig`](../src/quant/hi2_v7.zig), [`src/quant/hi2_v7_loader.zig`](../src/quant/hi2_v7_loader.zig), [`abi/common/hix2_hi2_v7_abi.h`](../abi/common/hix2_hi2_v7_abi.h) (`<= 12 VALU/4w` RDNA2 ceiling, input-major uniform codec, preserves vision + MTP/speculator weights; wired into `Qwen4`, `LFM3`, and `Muse-Glimmer-1.5`).
+- **`FITQ 2.0` (**primary**, w/ `FITQ 1.x` compat):** [`src/loader/fitq2.zig`](../src/loader/fitq2.zig), [`src/loader/fitq.zig`](../src/loader/fitq.zig), shared [`src/loader/fitq_loader_common.zig`](../src/loader/fitq_loader_common.zig), unified [`kernels/hip/quant/hix2_kir_fitq2.h`](../kernels/hip/quant/hix2_kir_fitq2.h) (`FITQ 1.x` folded in `#440`), [`kernels/hip/quant/fitq2_quant.hip`](../kernels/hip/quant/fitq2_quant.hip), [`kernels/metal/quant/fitq2_metal.metal`](../kernels/metal/quant/fitq2_metal.metal) (`Qwen4` persistent decode megakernel `#424`, `Muse-Glimmer-1.5`, `Mistral-5`).
 - **`TrellisMX` & `MXFP4/MXFP8`:** [`src/quant/mxfp.zig`](../src/quant/mxfp.zig), [`kernels/hip/deepseek41/dsv41_trellismx.hip`](../kernels/hip/deepseek41/dsv41_trellismx.hip), [`kernels/metal/deepseek41/dsv41_trellismx_metal.metal`](../kernels/metal/deepseek41/dsv41_trellismx_metal.metal) (`DeepSeek-V4.1`).
-- **`EXLR8 v5`:** [`src/loader/exlr8.zig`](../src/loader/exlr8.zig), [`kernels/hip/quant/exlr8_emit.hip`](../kernels/hip/quant/exlr8_emit.hip), [`kernels/metal/quant/exlr8_metal.metal`](../kernels/metal/quant/exlr8_metal.metal) (runtime kernels, `qheal` overlay validation, and CPU oracle tests; CLI/serve integration pending).
-- **`GGUF` / `IQ4` & `HI4`:** [`src/loader/gguf.zig`](../src/loader/gguf.zig), [`src/loader/iq4.zig`](../src/loader/iq4.zig), [`src/loader/hi4_dequant.zig`](../src/loader/hi4_dequant.zig) (`Qwen4`, `LFM3` W4A4).
+- **`EXLR8 v5`:** [`src/loader/exlr8.zig`](../src/loader/exlr8.zig), [`kernels/hip/quant/exlr8_emit.hip`](../kernels/hip/quant/exlr8_emit.hip), [`kernels/metal/quant/exlr8_metal.metal`](../kernels/metal/quant/exlr8_metal.metal) (isolated runtime kernels, loader, `qheal` overlay validation, and CPU oracle tests; no model runner wiring yet).
+- **`GGUF` / `IQ4` & canonical `HI4`:** [`src/loader/gguf.zig`](../src/loader/gguf.zig), [`src/loader/iq4.zig`](../src/loader/iq4.zig), [`src/loader/hi4_dequant.zig`](../src/loader/hi4_dequant.zig) (`Qwen4`; unified canonical `HI4` `#428` with persistent LFM3 decode megakernel `#425` and read-only `.hi4_v2_meta` alias).
 
 ### 3.3 Unified GLP v1–v5 & Activation-Space Programming (ASP)
 
@@ -149,12 +150,13 @@ flowchart LR
 
 | Model Family | Key Subsystems & Formats in `hix2` | Serving & Backends |
 | --- | --- | --- |
-| **DeepSeek-V4.1** (`deepseek41`) | `HI2 v6.x`, `TrellisMX`, native `MXFP4`/`MXFP8`, NVMe Engrams, `mHC`, sparse MLA, `dsv41_megakernel` (opt-in), DSpark MTP | `TP=1, 2, 4, 8` (`RDNA2/3`), Metal (`M5 Ultra`) |
-| **Mistral-5-Nano** (`mistral5`) | `HI2 v6.2`, `FITQ 2.0` loader/dispatch, `MXFP4`, Wide Residual (`S=3`), GDP/DSA + `dsa_kvstream`, MTP, Pixtral + VCN | `TP=1, 2, 4` P2P (`RDNA2/3`) |
-| **Muse-Glimmer-1.5** (`muse_glimmer`) | `HI2 v7.0` (`HI2BLOB7`), `FITQ` / `FITQ 2.0`, `DFlash-2`, `SoloSpec`, live `KirKvO1` Phase 2 (`kv_o1` + QSA bridge) | 1 GPU (`gfx1030`, `gfx1100`) |
-| **Qwen4** (`qwen4_moe`) | `HI2 v5/v6`, `FITQ` / `FITQ 2.0`, `GGUF IQ4`, GDN + QSA (`qsa_kvstream` / `qsa_ws`), async PLE, megakernels, MTP / `DFlash-2` / `SoloSpec` + `LiteTree`, 27L ViT, `/v1/spotlight` | `TP=1, 2, 4` (`RDNA1/2/3`) |
-| **Inkling-2-Mini** (`inkling2_loop`) | 48-visit looped core, `HI2 v4.1`, persistent megakernel, L3 MQ decode, 23L ViT, DSpark | `TP=1, 2, 4` (`RDNA1/2/3`) |
-| **LFM3-Omni / LFM3-2B** (`lfm3`) | 24L hybrid backbone, `HI2 v7.0`, `HI4` W4A4, `SoloSpec` `conv_all` hook, vision + audio + Depthformer/LiquidCodec, `/v1/spotlight` sidecar head | 1 GPU (`RDNA1/2/3`, Metal), CPU SIMD |
+| **DeepSeek-V4.1** (`deepseek41`) | `HI2 v6.x`, `TrellisMX`, native `MXFP4`/`MXFP8`, NVMe Engrams, `mHC`, sparse MLA, `dsv41_megakernel` (opt-in), DSpark MTP, Wave32 MLA `/v1/spotlight` (`#406`) | `TP=1, 2, 4, 8` (`RDNA2/3`), Metal (`M5 Ultra`) |
+| **Hy4.1-Flash-INT4** (`hy41`) | `INT4` g128 + `FP8` E4M3 (`compressed-tensors`), disk-Engram (`0 GiB` VRAM), split-K MLA/indexer, `DFly2.1` | `TP=1, 2, 4, 8` (`RDNA2`, `TP=4`/`EP=4` primary) |
+| **Mistral-5-Nano** (`mistral5`) | `HI2 v6.2`, `FITQ 2.0`, `MXFP4`, Wide Residual (`S=3`), GDP/DSA + `dsa_kvstream`, `KirKvO1`, `KernelBundle` (`#445`), MTP, Pixtral + VCN, split-KV planar-sym `/v1/spotlight` (`#385`) | `TP=1, 2, 4`, `PP=N` (`RDNA2/3`) |
+| **Muse-Glimmer-1.5** (`muse_glimmer`) | `HI2 v7.0` (`HI2BLOB7`), `FITQ 2.0` (`FITQ 1.x` compat), `DFlash-2`, `SoloSpec`, live `KirKvO1` Phase 2, `KernelBundle` (`#445`), split-KV planar-sym `/v1/spotlight` (`#385`) | 1 GPU (`gfx1030`, `gfx1100`), `PP=N` (`#446`) |
+| **Qwen4** (`qwen4_moe`) | `HI2 v7/v6/v5`, `FITQ 2.0` (`FITQ 1.x` compat, megakernel `#424`), `GGUF IQ4`, GDN + QSA (`qsa_kvstream` / `qsa_ws`), async PLE, megakernels, MTP / `DFlash-2` / `SoloSpec` + `LiteTree`, 27L ViT, `/v1/spotlight` | `TP=1, 2, 4`, `PP=N` (`RDNA1/2/3`), Metal (`M5 Ultra`) |
+| **Inkling-2-Mini** (`inkling2_loop`) | 48-visit looped core, `HI2 v4.1`, persistent megakernel, Wave32 router, L3 MQ decode, 23L ViT, DSpark, `/v1/spotlight` | `TP=1, 2, 4`, `PP=N` (`RDNA1/2/3`) |
+| **LFM3-Omni / LFM3-2B** (`lfm3`) | 24L hybrid backbone, `HI2 v7.0`, canonical `HI4` (megakernel `#425`), `SoloSpec` `conv_all` hook, vision + audio + Depthformer/LiquidCodec, `/v1/spotlight` sidecar head | 1 GPU (`RDNA1/2/3`, Metal), CPU SIMD |
 | **`d1-Omni-2B` / `d1-2B`** (`d1`) | Shared `LFM3` backbone + single-forward-pass System One `/v1/decisions` API (`noul`, `choice`, `score`, `text`, `number`, `date`, `box`, `boxes`) | 1 GPU (`RDNA1/2/3`, Metal), CPU SIMD |
 | **`ctxprune-small`** (`modernbert`) | `ModernBertForTokenClassification` bidirectional encoder (`8,192`-tok sliding windows, `1,024` overlap) for `/v1/spotlight` | Auto CPU SIMD (Linux & macOS) |
 | **Vektor-1** (`vektor1`) | 12L CPU SIMD self-test runner | `test vektor1 --backend cpu` |
@@ -168,30 +170,30 @@ flowchart LR
 ├── build.zig                      # Zig build, offline HIP->HSACO / Metal, eBPF, ISA & graph audits
 ├── abi/                           # Shared C/Zig/HIP/Metal ABI headers (umbrella: abi/hix2_abi.h)
 │   ├── common/                    # Common ops, GLP/ASP, HI2 v7, FITQ/FQ4, EXLR8, KirKvO1, SoloSpec
-│   ├── deepseek41/  glimmer/  inkling2/  lfm3/  mistral5/  qwen4/
+│   ├── deepseek41/  glimmer/  hy41/  inkling2/  lfm3/  mistral5/  qwen4/
 ├── docs/                          # Documentation (index: docs/README.md)
 │   ├── architecture/  assets/  guides/  isa/  specs/
 ├── ebpf/kfd_watch.bpf.c           # GPL-2.0-only non-BTF eBPF KFD eviction & reclaim probes
-├── formal/lean/Hix2Formal/        # Lean 4 machine-checked proofs (zero Mathlib, zero sorry)
+├── formal/lean/Hix2Formal/        # 16 Lean 4 machine-checked proofs (zero Mathlib, zero sorry)
 ├── kernels/
 │   ├── check_isa.py               # Build-time VGPR, spill, scratch & forbidden-ISA audit
-│   ├── hip/{common,quant,deepseek41,glimmer,inkling2,lfm3,mistral5,qwen4}/
-│   └── metal/{common,quant,deepseek41,lfm3}/
+│   ├── hip/{common,quant,deepseek41,glimmer,hy41,inkling2,lfm3,mistral5,qwen4}/
+│   └── metal/{common,quant,deepseek41,glimmer,lfm3,qwen4}/
 ├── specs/                         # Official AMD RDNA ISA XML/PDF manifest (see specs/README.md)
 ├── tools/                         # kir, kir-metal, query_isa, check_cpu_isa, quality, lfm3, pr_receipt
 └── src/
     ├── main.zig                   # CLI entry (serve, pack, test, bench, quality, init-config)
     ├── cli/                       # Arg parsing, HF/local resolution, serve sizing, init-config, test/bench suites
     ├── cpu/                       # CPUID/ISA dispatch, AVX2/AVX-512 entries, ThreadPool, cpu_tail
-    ├── gpu/                       # Emitted arch_spec, cache-hint policy, autotuner, telemetry, Metal arch
-    ├── hal/                       # DeviceHAL, KfdAql, MetalHal/media, HipThin, CpuHal, AqlGraph, SDMA, VCN
-    ├── loader/                    # .hix2pack, HI2 v4/v5/v6, FITQ 1/2 shared loader, EXLR8, GGUF, GLP, SoloSpec, HF Hub
-    ├── media/                     # MP4/MOV, H.264, AAC-LC decoders
-    ├── mem/                       # VramArena, Hazards, RadixTree, KvPager, KirKvO1, KV/MoE/SSD offload
-    ├── model/                     # backend vtable, glp_runtime, d1, deepseek41, glimmer, inkling2, lfm3, mistral5, modernbert, qwen4, vektor1
+    ├── gpu/                       # Emitted arch_spec, cache-hint policy, autotuner, telemetry, LeanAttention sched, Metal arch
+    ├── hal/                       # DeviceHAL, KfdAql, MetalHal/media, HipThin, CpuHal, AqlGraph, KernelBundle, SDMA, VCN
+    ├── loader/                    # .hix2pack, HI2 v4/v5/v6, FITQ 1/2 shared loader, EXLR8, GGUF, GLP, SoloSpec, tiktoken/BPE, HF Hub
+    ├── media/                     # MP4/MOV, H.264, AAC-LC decoders, hw_encode foundation
+    ├── mem/                       # VramArena, Hazards, RadixTree, KvPager, KirKvO1, nvme_pager, KV/MoE/SSD offload
+    ├── model/                     # ace_music, d1, deepseek41, dit, glimmer, hy41, inkling2, lfm3, mistral5, modernbert, qwen4, vektor1
     ├── quant/                     # HI2 v7.0 parser/loader, MXFP helpers
-    ├── sched/                     # P2P TP, step pipeline, chunk policy, eBPF monitor, profiler/USDT
-    ├── server/                    # io_uring HTTP/SSE, OpenAI/Anthropic, Spotlight, System One, tool/reasoning recovery, media
-    ├── spec/                      # Shared speculative core (verify, rollback, depth controller, SoloSpec, LiteTree)
+    ├── sched/                     # P2P TP, PpCoordinator/pp_plan, step pipeline, chunk policy, eBPF monitor, profiler/USDT
+    ├── server/                    # io_uring HTTP/SSE, OpenAI/Anthropic, Spotlight, System One, grammar_mask, tool/reasoning recovery, media
+    ├── spec/                      # Shared SpeculatorDriver, verify, rollback, depth controller, SoloSpec, LiteTree
     └── util/                      # Env registry (src/util/env.zig), I/O, math, sampling helpers
 ```

@@ -147,4 +147,4 @@ Shared kernels include gated short-conv (causal depthwise prefill, ring-state de
    - `hix2 bench lfm3 --model <spec> --gpus <N> [--prefill-len <n>] [--iters <n>] [--profile]`
    - `hix2 serve <model> --gpus <N>`
 
-Validation follows the local-edit -> remote rsync -> `par1-cs25` build/test workflow in [AGENTS.md](../../AGENTS.md) and [CONTRIBUTING.md](../../CONTRIBUTING.md), with explicit V620 `--gpus` selection (never HIP 0 or HIP 5 on `par1-cs25`) and a Draft PR opened before GPU qualification begins.
+Validation follows the local-edit -> remote rsync -> build/test workflow in [AGENTS.md](../../AGENTS.md) and [CONTRIBUTING.md](../../CONTRIBUTING.md), with explicit V620 `--gpus` selection and a Draft PR opened before GPU qualification begins.

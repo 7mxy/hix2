@@ -59,6 +59,7 @@ extern "C" {
 #define HIX2_HI2V7_USE_SLC_BIT        (1u << 0)
 #define HIX2_HI2V7_OUT_F32_BIT        (1u << 1)
 #define HIX2_HI2V7_X_RAW_F32_BIT      (1u << 2)
+#define HIX2_HI2V7_X_DEDUP_BIT        (1u << 3)
 
 struct Hix2Hi2V7Desc {
     uint64_t codes_va;          /* input_major: SoA [n_kt, n_words, n_rt] or AoS [n_kt, n_rt, n_words] */

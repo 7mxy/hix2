@@ -33,9 +33,32 @@ pub const Hix2V6UnrotOut128Args = extern struct {
     out_stride: u32,
 };
 
+/// 96-byte launch argument struct matching `Hix2Qwen4Hi2V7MoeSortedArgs` in `hi2_v7.metal`.
+pub const Hix2Qwen4Hi2V7MoeSortedArgs = extern struct {
+    x_i8_va: u64 = 0,
+    x_sc_va: u64 = 0,
+    x_raw_va: u64 = 0,
+    expert_tbl_va: u64 = 0,
+    sorted_ids_va: u64 = 0,
+    cta_info_va: u64 = 0,
+    num_ctas_va: u64 = 0,
+    out_va: u64 = 0,
+    pairs: u32 = 0,
+    x_src_div: u32 = 0,
+    out_stride: u32 = 0,
+    x_stride: u32 = 0,
+    x_raw_stride: u32 = 0,
+    expert_mod: u32 = 0,
+    flags: u32 = 0,
+    pad0: u32 = 0,
+};
+
 comptime {
     if (@sizeOf(Hix2V6UnrotOut128Args) != 48) {
         @compileError("Hix2V6UnrotOut128Args must be 48 bytes");
+    }
+    if (@sizeOf(Hix2Qwen4Hi2V7MoeSortedArgs) != 96) {
+        @compileError("Hix2Qwen4Hi2V7MoeSortedArgs must be 96 bytes");
     }
     if (@sizeOf(abi.Hix2Hi2V7Desc) != 128) {
         @compileError("Hix2Hi2V7Desc must be 128 bytes");
@@ -85,6 +108,7 @@ pub const Hi2V7Kernels = struct {
     gemm_v6_tri: hal.KernelDesc,
     gemm_v6_p3sum: hal.KernelDesc,
     gemm_plain8: hal.KernelDesc,
+    gemm_plain8_nax_32x64: ?hal.KernelDesc = null,
     apply_epilogue: hal.KernelDesc,
     fwht_quant_i8: hal.KernelDesc,
     unrot_out_128: ?hal.KernelDesc = null,
@@ -120,6 +144,8 @@ pub const Hi2V7Kernels = struct {
     moe_gemm_sorted_wmma_bm64_unrot128: ?hal.KernelDesc = null,
     moe_gemm_sorted_wmma_bm128: ?hal.KernelDesc = null,
     moe_gemm_sorted_wmma_bm128_unrot128: ?hal.KernelDesc = null,
+    moe_gemm_nax_w13: ?hal.KernelDesc = null,
+    moe_gemm_nax_w2_unrot128: ?hal.KernelDesc = null,
     dev_idx: u32 = 0,
     is_metal: bool,
     is_rdna3: bool = false,
@@ -190,6 +216,9 @@ pub const Hi2V7Kernels = struct {
         const moe_gemm_sorted_wmma_bm64_unrot128 = if (is_rdna3) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm64_unrot128") catch null else null;
         const moe_gemm_sorted_wmma_bm128 = if (is_rdna3) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128") catch null else null;
         const moe_gemm_sorted_wmma_bm128_unrot128 = if (is_rdna3) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128_unrot128") catch null else null;
+        const moe_gemm_nax_w13 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_nax_w13") catch null else null;
+        const moe_gemm_nax_w2_unrot128 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128") catch null else null;
+        const gemm_plain8_nax_32x64 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_nax_32x64") catch null else null;
         return .{
             .decode_to_i8 = try device.getKernel(v7_mod, "hix2_v7_decode_to_i8"),
             .gemv_w4nl_perm = try device.getKernel(v7_mod, "hix2_v7_gemv_w4nl_perm"),
@@ -205,6 +234,7 @@ pub const Hi2V7Kernels = struct {
             .gemm_v6_tri = try device.getKernel(v7_mod, "hix2_v7_gemm_v6_tri"),
             .gemm_v6_p3sum = try device.getKernel(v7_mod, "hix2_v7_gemm_v6_p3sum"),
             .gemm_plain8 = try device.getKernel(v7_mod, "hix2_v7_gemm_plain8"),
+            .gemm_plain8_nax_32x64 = gemm_plain8_nax_32x64,
             .apply_epilogue = try device.getKernel(v7_mod, "hix2_v7_apply_epilogue"),
             .fwht_quant_i8 = fwht_quant_i8,
             .unrot_out_128 = unrot_out_128,
@@ -240,6 +270,8 @@ pub const Hi2V7Kernels = struct {
             .moe_gemm_sorted_wmma_bm64_unrot128 = moe_gemm_sorted_wmma_bm64_unrot128,
             .moe_gemm_sorted_wmma_bm128 = moe_gemm_sorted_wmma_bm128,
             .moe_gemm_sorted_wmma_bm128_unrot128 = moe_gemm_sorted_wmma_bm128_unrot128,
+            .moe_gemm_nax_w13 = moe_gemm_nax_w13,
+            .moe_gemm_nax_w2_unrot128 = moe_gemm_nax_w2_unrot128,
             .dev_idx = dev_idx,
             .is_metal = is_metal,
             .is_rdna3 = is_rdna3,
@@ -1059,6 +1091,14 @@ pub fn launchMatmulWithScratch(
                 block = .{ 128, 1, 1 };
             }
         } else {
+            const use_nax_p8 = !use_gemv and k.is_metal and
+                mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8 and
+                k.gemm_plain8_nax_32x64 != null and
+                (mat.flags & abi.HIX2_HI2V7_FLAG_SOA) == 0 and
+                mat.blk_k == 0 and
+                (mat.rows & 63) == 0 and (mat.cols & 63) == 0 and
+                (x_stride & 15) == 0 and
+                (args.x_i8_va & 15) == 0 and (mat.codes_va & 15) == 0;
             kd = if (use_gemv) switch (mat.uniform_cid) {
                 5, 6, 9, 10 => k.gemv_v6_tri,
                 17, 18, 38 => k.gemv_v6_p3sum,
@@ -1068,7 +1108,9 @@ pub fn launchMatmulWithScratch(
                 hi2_v7.V7_MXFP_E2M1_K3_CODE_ID => k.gemv_mxfp_e2m1_k3,
                 hi2_v7.V7_DRAFT_U2_CODE_ID => k.gemv_draft_u2,
                 else => return error.UnsupportedHi2V7Codec,
-            } else switch (mat.uniform_cid) {
+            } else if (use_nax_p8)
+                k.gemm_plain8_nax_32x64.?
+            else switch (mat.uniform_cid) {
                 5, 6, 9, 10 => k.gemm_v6_tri,
                 17, 18, 38 => k.gemm_v6_p3sum,
                 abi.HIX2_HI2V7_CID_PLAIN8 => k.gemm_plain8,
@@ -1080,7 +1122,13 @@ pub fn launchMatmulWithScratch(
 
             if (use_gemv) {
                 grid = .{ mat.rows / 16, mc, 1 };
-                block = .{ 32, 1, 1 };
+                block = if (k.is_metal and mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8)
+                    .{ if (mat.rows >= 65536) 64 else 256, 1, 1 }
+                else
+                    .{ 32, 1, 1 };
+            } else if (use_nax_p8) {
+                grid = .{ (mat.rows + 63) / 64, (mc + 31) / 32, 1 };
+                block = .{ 128, 1, 1 };
             } else if (k.is_metal) {
                 grid = .{ (mat.rows + 31) / 32, (mc + 15) / 16, 1 };
                 block = .{ 128, 1, 1 };

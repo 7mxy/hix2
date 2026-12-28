@@ -545,19 +545,19 @@ pub const WoAMxfpContigGpu = struct {
 };
 
 /// Convert a hottest-first permutation of global expert IDs into the
-/// rank-local order. Under EP, expert e belongs to rank e % tp_world.
+/// rank-local order. Ranks in a tensor-parallel group share the same expert IDs.
 fn rankExpertOrder(
     allocator: std.mem.Allocator,
     rows: []const []const u32,
     n_layers: usize,
     n_experts: usize,
-    tp_world: u32,
-    tp_rank: u32,
-    moe_is_ep: bool,
+    plan: TpShardPlan,
 ) ![]u32 {
-    if (rows.len != n_layers or tp_world == 0 or tp_rank >= tp_world) return error.InvalidExpertOrder;
-    if (moe_is_ep and n_experts % tp_world != 0) return error.InvalidExpertOrder;
-    const local_count = if (moe_is_ep) n_experts / tp_world else n_experts;
+    const ep_world = plan.moe_ep_world;
+    const ep_rank = plan.moe_ep_rank;
+    if (rows.len != n_layers or ep_world == 0 or ep_rank >= ep_world or
+        n_experts != @as(usize, plan.n_experts_local) * ep_world) return error.InvalidExpertOrder;
+    const local_count = plan.n_experts_local;
     const order = try allocator.alloc(u32, n_layers * local_count);
     errdefer allocator.free(order);
     const seen = try allocator.alloc(bool, n_experts);
@@ -569,8 +569,8 @@ fn rankExpertOrder(
         for (row) |eid| {
             if (eid >= n_experts or seen[eid]) return error.InvalidExpertOrder;
             seen[eid] = true;
-            if (moe_is_ep and eid % tp_world != tp_rank) continue;
-            order[layer * local_count + pos] = if (moe_is_ep) eid / tp_world else eid;
+            if (eid % ep_world != ep_rank) continue;
+            order[layer * local_count + pos] = eid / ep_world;
             pos += 1;
         }
         if (pos != local_count) return error.InvalidExpertOrder;
@@ -2590,7 +2590,7 @@ pub fn loadFromPathEx(
                 defer allocator.free(contents);
                 const profile = try std.json.parseFromSlice([]const []const u32, allocator, contents, .{});
                 defer profile.deinit();
-                order_opt = try rankExpertOrder(allocator, profile.value, mc.num_hidden_layers, mc.n_routed_experts, tp_world, tp_rank, plan.moe_is_ep);
+                order_opt = try rankExpertOrder(allocator, profile.value, mc.num_hidden_layers, mc.n_routed_experts, plan);
                 eff_cfg.ds41_expert_order = order_opt.?;
                 try out_log.print("[dsv41-weights] rank={d}/{d} profile-guided expert placement: {d} layers, {d} local experts\n", .{
                     tp_rank, tp_world, mc.num_hidden_layers, plan.n_experts_local,
@@ -4726,4 +4726,37 @@ test "deepseek41 hi2DescCidMaskBit tracks uniform SoA CIDs and fallback sentinel
     var oob = d;
     oob.uniform_cid = 63;
     try std.testing.expectEqual(@as(u64, 1) << 63, hi2DescCidMaskBit(oob));
+}
+
+test "deepseek41 profile expert order follows MoE groups on TP4 and TP8" {
+    const t = std.testing;
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.n_routed_experts = 384;
+    mc.intermediate_size = 2304;
+    var hot: [384]u32 = undefined;
+    for (&hot, 0..) |*id, i| id.* = @intCast((i * 173 + 13) % hot.len);
+    const rows = [_][]const u32{&hot};
+    for ([_]u32{ 4, 8 }) |world| {
+        for ([_]bool{ false, true }) |hi2| {
+            if (hi2) {
+                mc.quant_format = .hi2_v6_0;
+                mc.hi2_rot_in = 128;
+            } else mc.quant_format = ds41_cfg.defaultModelConfig().quant_format;
+            for (0..world) |rank| {
+                const plan = try planTpSharding(&mc, world, @intCast(rank));
+                const ep = if (hi2) world / 4 else world;
+                try t.expectEqual(ep, plan.moe_ep_world);
+                const order = try rankExpertOrder(t.allocator, &rows, 1, hot.len, plan);
+                defer t.allocator.free(order);
+                try t.expectEqual(@as(usize, plan.n_experts_local), order.len);
+                var pos: usize = 0;
+                for (hot) |eid| {
+                    if (eid % ep != plan.moe_ep_rank) continue;
+                    try t.expectEqual(eid, order[pos] * ep + plan.moe_ep_rank);
+                    pos += 1;
+                }
+                try t.expectEqual(order.len, pos);
+            }
+        }
+    }
 }

@@ -2,6 +2,7 @@
 
 #include "hix2_abi.h"
 #include "hix2_fwht.h"
+#include "hix2_kir_reduce.h"
 
 template <int Mask>
 __device__ __forceinline__ uint32_t hix2_moe_bitonic_step(uint32_t key, uint32_t lane, bool dir) {
@@ -50,8 +51,7 @@ __device__ __forceinline__ void hix2_moe_run_info(
     bool& is_tail) {
     my_eid = key >> 5;
     const uint32_t prev_lane = (lane - 1u) & 31u;
-    const uint32_t prev_eid = static_cast<uint32_t>(
-        __builtin_amdgcn_ds_bpermute(static_cast<int>(prev_lane << 2), static_cast<int>(my_eid)));
+    const uint32_t prev_eid = hix2_kir::kir_bpermute_lane(prev_lane, my_eid);
     is_head = (lane == 0u) || (my_eid != prev_eid);
     const uint32_t head_mask = static_cast<uint32_t>(__ballot(is_head));
     const uint32_t incl = 0xFFFFFFFFu >> (31u - lane);
@@ -78,10 +78,8 @@ __device__ __forceinline__ void hix2_moe_wave_scan2(
     #pragma unroll
     for (uint32_t d = 1u; d <= 16u; d <<= 1) {
         const uint32_t src_addr = ((lane - d) & 31u) << 2;
-        const uint32_t p_ve = static_cast<uint32_t>(
-            __builtin_amdgcn_ds_bpermute(static_cast<int>(src_addr), static_cast<int>(ve)));
-        const uint32_t p_vt = static_cast<uint32_t>(
-            __builtin_amdgcn_ds_bpermute(static_cast<int>(src_addr), static_cast<int>(vt)));
+        const uint32_t p_ve = hix2_kir::kir_bpermute_b32(src_addr, ve);
+        const uint32_t p_vt = hix2_kir::kir_bpermute_b32(src_addr, vt);
         if (lane >= d) {
             ve += p_ve;
             vt += p_vt;
@@ -246,8 +244,7 @@ __device__ __forceinline__ void hix2_moe_sort_tiles_1cta_impl(Hix2MoeSortTilesAr
         if (is_head && my_eid < emod) {
             head_base = w_buf[wave * emod + my_eid];
         }
-        const uint32_t base_w = static_cast<uint32_t>(
-            __builtin_amdgcn_ds_bpermute(static_cast<int>(run_start << 2), static_cast<int>(head_base)));
+        const uint32_t base_w = hix2_kir::kir_bpermute_lane(run_start, head_base);
         if (is_tail && my_eid < emod) {
             w_buf[wave * emod + my_eid] = base_w + run_len;
         }

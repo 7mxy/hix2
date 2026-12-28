@@ -81,11 +81,10 @@ __device__ __forceinline__ void hix2_fwht_block_wave32_regs(
     const float t2 = a[2] + a[3];
     const float t3 = a[2] - a[3];
     if (rot_b == 2u) {
-        constexpr float inv_sqrt2 = 0.7071067811865475f;
-        a[0] = t0 * inv_sqrt2;
-        a[1] = t1 * inv_sqrt2;
-        a[2] = t2 * inv_sqrt2;
-        a[3] = t3 * inv_sqrt2;
+        a[0] = t0 * hix2_kir::kInvSqrt2;
+        a[1] = t1 * hix2_kir::kInvSqrt2;
+        a[2] = t2 * hix2_kir::kInvSqrt2;
+        a[3] = t3 * hix2_kir::kInvSqrt2;
         return;
     }
     a[0] = t0 + t2;
@@ -152,11 +151,10 @@ __device__ __forceinline__ void hix2_fwht_rot_in_256_512(
         __syncthreads();
         const uint32_t p1 = wave ^ 1u;
         const bool hi1 = (wave & 1u) != 0u;
-        constexpr float inv_sqrt2 = 0.7071067811865475f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float pv = lds_fwht_flat[p1 * 128u + lane * 4u + static_cast<uint32_t>(i)];
-            a[i] = (hi1 ? (pv - a[i]) : (a[i] + pv)) * inv_sqrt2;
+            a[i] = (hi1 ? (pv - a[i]) : (a[i] + pv)) * hix2_kir::kInvSqrt2;
         }
     }
     if (rot_in == 512u) {
@@ -168,11 +166,10 @@ __device__ __forceinline__ void hix2_fwht_rot_in_256_512(
         __syncthreads();
         const uint32_t p2 = wave ^ 2u;
         const bool hi2 = (wave & 2u) != 0u;
-        constexpr float inv_sqrt2 = 0.7071067811865475f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float pv = lds_fwht_flat[p2 * 128u + lane * 4u + static_cast<uint32_t>(i)];
-            a[i] = (hi2 ? (pv - a[i]) : (a[i] + pv)) * inv_sqrt2;
+            a[i] = (hi2 ? (pv - a[i]) : (a[i] + pv)) * hix2_kir::kInvSqrt2;
         }
     }
     if (rot_in >= 256u) {
@@ -201,10 +198,9 @@ __device__ __forceinline__ void hix2_fwht_rot_256_512_vec(
         const float4 pv4 = *reinterpret_cast<const float4*>(&lds_fwht[b0][wave ^ 1u][lane * 4u]);
         const float pv[4] = { pv4.x, pv4.y, pv4.z, pv4.w };
         const bool hi1 = (wave & 1u) != 0u;
-        constexpr float inv_sqrt2 = 0.7071067811865475f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            a[i] = (hi1 ? (pv[i] - a[i]) : (a[i] + pv[i])) * inv_sqrt2;
+            a[i] = (hi1 ? (pv[i] - a[i]) : (a[i] + pv[i])) * hix2_kir::kInvSqrt2;
         }
         if (rot_in == 512u) {
             const uint32_t b1 = b0 ^ 1u;
@@ -215,7 +211,7 @@ __device__ __forceinline__ void hix2_fwht_rot_256_512_vec(
             const bool hi2 = (wave & 2u) != 0u;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                a[i] = (hi2 ? (pv2[i] - a[i]) : (a[i] + pv2[i])) * inv_sqrt2;
+                a[i] = (hi2 ? (pv2[i] - a[i]) : (a[i] + pv2[i])) * hix2_kir::kInvSqrt2;
             }
         } else {
             lds_buf = b0 ^ 1u;

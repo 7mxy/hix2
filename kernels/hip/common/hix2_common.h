@@ -6,7 +6,9 @@
 #include <stdint.h>
 
 #include "hix2_rdna.h"
-#include "hix2_kir_swz.h"
+#include "hix2_kir_mall.h"
+#include "hix2_kir_math.h"
+#include "hix2_kir_reduce.h"
 
 static constexpr int HIX2_WAVE_SIZE = 32;
 
@@ -169,12 +171,7 @@ __device__ __forceinline__ void hix2_wave_sum5_f32(
 }
 
 __device__ __forceinline__ float hix2_wave_max_f32(float v) {
-    v = fmaxf(v, hix2_shfl_xor_f32<1>(v));
-    v = fmaxf(v, hix2_shfl_xor_f32<2>(v));
-    v = fmaxf(v, hix2_shfl_xor_f32<4>(v));
-    v = fmaxf(v, hix2_shfl_xor_f32<8>(v));
-    v = fmaxf(v, hix2_shfl_xor_f32<16>(v));
-    return v;
+    return hix2_kir::wave_max_f32<true>(v);
 }
 
 __device__ __forceinline__ float hix2_wave_min_f32(float v) {
@@ -253,17 +250,16 @@ __device__ __forceinline__ uint32_t hix2_readfirst_u32(uint32_t v) {
 }
 
 __device__ __forceinline__ void hix2_store_nt_f32(float* p, float v) {
-    __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(p)));
+    hix2_kir::store_nt_f32(reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(p)), v);
 }
 
 __device__ __forceinline__ void hix2_store_nt_f4(float* p, float a, float b, float c, float d) {
-    const f32x4 v = f32x4{a, b, c, d};
-    __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(f32x4)>(reinterpret_cast<uint64_t>(p)));
+    hix2_kir::store_nt_f4(reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(p)), a, b, c, d);
 }
 
 __device__ __forceinline__ uint4 hix2_load_uint4_slc(const uint4* __restrict__ p, uint32_t use_slc) {
     if (use_slc != 0u) {
-        const v4u32 v = __builtin_nontemporal_load(
+        const v4u32 v = hix2_kir::kir_load_u32x4_slc(
             reinterpret_cast<G_CPTR(v4u32)>(reinterpret_cast<uint64_t>(p)));
         return make_uint4(v[0], v[1], v[2], v[3]);
     }
@@ -272,17 +268,16 @@ __device__ __forceinline__ uint4 hix2_load_uint4_slc(const uint4* __restrict__ p
 
 #if defined(HIX2_RDNA)
 __device__ __forceinline__ void hix2_store_nt_f32(G_PTR(float) p, float v) {
-    __builtin_nontemporal_store(v, p);
+    hix2_kir::store_nt_f32(p, v);
 }
 
 __device__ __forceinline__ void hix2_store_nt_f4(G_PTR(float) p, float a, float b, float c, float d) {
-    const f32x4 v = f32x4{a, b, c, d};
-    __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(f32x4)>(p));
+    hix2_kir::store_nt_f4(p, a, b, c, d);
 }
 
 __device__ __forceinline__ uint4 hix2_load_uint4_slc(G_CPTR(uint4) __restrict__ p, uint32_t use_slc) {
     if (use_slc != 0u) {
-        const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(p));
+        const v4u32 v = hix2_kir::kir_load_u32x4_slc(reinterpret_cast<G_CPTR(v4u32)>(p));
         return make_uint4(v[0], v[1], v[2], v[3]);
     }
     return *p;
@@ -314,14 +309,7 @@ __device__ __forceinline__ float hix2_block_sum_64_f32(
     int wave,
     int lane,
     float* s_red) {
-    v = hix2_wave_sum_f32(v);
-    if (lane == 0) {
-        s_red[wave] = v;
-    }
-    __syncthreads();
-    const float sum = s_red[0] + s_red[1];
-    __syncthreads();
-    return sum;
+    return hix2_kir::block_sum_f32<64>(v, static_cast<uint32_t>((wave << 5) | lane), s_red);
 }
 
 __device__ __forceinline__ float hix2_block_sum_128_f32(
@@ -329,32 +317,11 @@ __device__ __forceinline__ float hix2_block_sum_128_f32(
     int wave,
     int lane,
     float* s_red) {
-    v = hix2_wave_sum_f32(v);
-    if (lane == 0) {
-        s_red[wave] = v;
-    }
-    __syncthreads();
-    const float sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-    __syncthreads();
-    return sum;
+    return hix2_kir::block_sum_f32<128>(v, static_cast<uint32_t>((wave << 5) | lane), s_red);
 }
 
 __device__ __forceinline__ float hix2_block_sum_288_f32(float s, float (&red)[9]) {
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t lane = tid & 31u;
-    const uint32_t wave = tid >> 5;
-    s = hix2_wave_sum_f32(s);
-    if (lane == 0u) {
-        red[wave] = s;
-    }
-    __syncthreads();
-    float total = 0.0f;
-    #pragma unroll
-    for (int w = 0; w < 9; ++w) {
-        total += red[w];
-    }
-    __syncthreads();
-    return total;
+    return hix2_kir::block_sum_f32<288>(s, static_cast<uint32_t>(threadIdx.x), red);
 }
 
 __device__ __forceinline__ float hix2_bf16_bits2f(uint16_t b) {

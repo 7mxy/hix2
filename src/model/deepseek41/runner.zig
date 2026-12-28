@@ -1343,6 +1343,7 @@ pub const Runner = struct {
     device: hal.DeviceHAL,
     is_metal: bool,
     rcfg: RunnerConfig,
+    fitq2_prefill: fitq2_projection.Prefill = .base,
     prof_phases: bool = false,
     prof_prefill: bool = false,
     prof_sys_freq: u64 = 100_000_000,
@@ -2091,6 +2092,11 @@ pub const Runner = struct {
             .device = device,
             .is_metal = is_metal,
             .rcfg = rcfg,
+            .fitq2_prefill = fitq2_projection.Prefill.select(util.env.getSlice(util.env.Names.ds41_fitq2_prefill_tile) orelse "", ranks.len, gfx1030_group: {
+                if (is_metal or ranks.len != 4) break :gfx1030_group false;
+                for (ranks) |rank| if (device.gfxTarget(rank.dev_idx) != hal.parseGfxTarget("gfx1030")) break :gfx1030_group false;
+                break :gfx1030_group true;
+            }),
             .prof_phases = prof_phases,
             .prof_prefill = prof_prefill,
             .prof_sys_freq = prof_sys_freq,
@@ -3299,7 +3305,8 @@ pub const Runner = struct {
                 .use_slc = 0,
             });
         } else {
-            try self.sub(rk, matmul.gemm_a8, .{ (tokens + 31) / 32, (n + 63) / 64, 1 }, .{ 128, 1, 1 }, abi.Hix2FitqGemmA8Args{
+            const launch = self.fitq2_prefill.launch(matmul, tokens, k, n);
+            try self.sub(rk, launch.kernel, launch.grid, launch.block, abi.Hix2FitqGemmA8Args{
                 .x_i8_va = scratch.activation.va,
                 .x_sc_va = scratch.scales.va,
                 .x_sum_va = scratch.sums.va,

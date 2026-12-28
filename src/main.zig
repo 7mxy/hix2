@@ -1624,6 +1624,7 @@ test {
     _ = @import("model/deepseek41/trellismx.zig");
     _ = @import("model/deepseek41/weights.zig");
     _ = @import("model/deepseek41/fitq2_dense_test.zig");
+    _ = @import("model/deepseek41/fitq2_projection.zig");
     _ = @import("model/deepseek41/runner.zig");
     _ = @import("model/deepseek41/engine.zig");
     _ = @import("model/deepseek41/test_indexer_fast.zig");

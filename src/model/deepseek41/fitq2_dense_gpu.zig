@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
@@ -116,6 +117,8 @@ pub fn run(
     const layer = envU32("HIX2_DS41_FITQ2_DENSE_LAYER", 2);
     const world = envU32("HIX2_DS41_FITQ2_DENSE_TP", 4);
     const kernels = try fitq.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir);
+    const tile = projection.Prefill.select(util.env.getSlice(util.env.Names.ds41_fitq2_prefill_tile) orelse "", world, device.gfxTarget(0) == hal.parseGfxTarget("gfx1030"));
+    var wide_pass: u32 = 0;
     var n_pass: u32 = 0;
 
     for (0..world) |ri| {
@@ -156,6 +159,41 @@ pub fn run(
             defer signs.deinit();
             const proj = try c.mp.upload(allocator, device, &arena, &src, &signs);
 
+            // Compare the opt-in kernel against the stock path on an
+            // incomplete tile, including untouched padding in every row.
+            if (tile.supported(193, @intCast(k_slice), @intCast(rows), kernels.forCode(proj.desc.code).has_bm64_bn128)) {
+                const mark = arena.mark();
+                defer arena.reset(mark);
+                const count = 193;
+                const stride = rows + 32;
+                const x = try allocator.alloc(f16, count * k_slice);
+                defer allocator.free(x);
+                fillRandF16(x, 0xD5E1 + @as(u32, @intCast(ri)));
+                const x_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(x), 128);
+                const scratch = try projection.Scratch.alloc(&arena, count, @intCast(k_slice));
+                const y_sl = try arena.alloc(count * stride * 2, 256);
+                const reference = try allocator.alloc(u16, count * stride);
+                defer allocator.free(reference);
+                const result = try allocator.alloc(u16, count * stride);
+                defer allocator.free(result);
+                for ([_]projection.Prefill{ .base, tile }, [_][]u16{ reference, result }) |mode, dst| {
+                    @memset(dst, 0x7e00);
+                    try arena.copyIn(device, y_sl, std.mem.sliceAsBytes(dst));
+                    var matrix = proj;
+                    matrix.prefill = mode;
+                    try matrix.submit(device, q, &kernels, scratch, x_sl.va, @intCast(k_slice), y_sl.va, @intCast(stride), count, .{});
+                    try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                    try device.waitSignal(q, sig, 10_000_000_000);
+                    try arena.copyOut(device, std.mem.sliceAsBytes(dst), y_sl);
+                    for (0..count) |i| {
+                        const row = dst[i * stride ..][0..stride];
+                        if (std.mem.indexOfScalar(u16, row[0..rows], 0x7e00) != null or !std.mem.allEqual(u16, row[rows..], 0x7e00))
+                            return error.VerificationFailed;
+                    }
+                }
+                if (!std.mem.eql(u16, reference, result)) return error.VerificationFailed;
+                wide_pass += 1;
+            }
             for ([_]u32{ 1, 33 }) |m| {
                 const x = try allocator.alloc(f16, m * k_slice);
                 defer allocator.free(x);
@@ -181,6 +219,10 @@ pub fn run(
                 n_pass += 1;
             }
         }
+    }
+    if (tile == .wide) {
+        if (wide_pass == 0) return error.VerificationFailed;
+        try out.print("[DS4.1 FITQ2 dense] wide_prefill_exact={d}\n", .{wide_pass});
     }
     const ev_delta = ebpf_monitor.readKfdEvictedMs() -| ev_start;
     try out.print("[DS4.1 FITQ2 dense] passed={d} kfd_evicted_ms_delta={d} ms\n", .{ n_pass, ev_delta });

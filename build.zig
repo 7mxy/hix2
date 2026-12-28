@@ -2438,12 +2438,19 @@ fn buildAllHipModulesForArch(
         "v4_lo", "v4_hi",
     };
     const fitq2_bn128_codecs = [_][]const u8{
-        "fq2p5", "fq3",   "fq3p5", "fq4",       "fq4p5",
-        "fq5",   "fq5p5", "fq6",   "v2_plain8", "v4_lo",
+        "fq1p75", "fq2",   "fq2p5", "fq3",       "fq3p5",
+        "fq4",    "fq4p5", "fq5",   "fq5p5",     "fq6",
+        "v2_plain8", "v4_lo", "v4_hi",
+    };
+    const fitq2_decode_i8_codecs = [_][]const u8{
+        "fq0p5", "fq0p75", "fq1",   "fq1p25",
+        "fq1p5", "fq1p75", "fq2",   "fq2p5",
+        "fq3",   "fq3p5",  "fq4",   "fq4p5",
+        "fq5",   "fq5p5",  "fq6",   "v4_lo",
         "v4_hi",
     };
     const fitq_codecs = [_][]const u8{ "t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8" };
-    var fitq2_audit_specs: [7 + fitq2_codecs.len * 12 + 6 + fitq2_bn128_codecs.len * 2 + 5 + fitq_codecs.len * 10]KernelAuditSpec = undefined;
+    var fitq2_audit_specs: [7 + fitq2_codecs.len * 12 + 6 + fitq2_bn128_codecs.len * 2 + fitq2_decode_i8_codecs.len + 2 + 5 + fitq_codecs.len * 10]KernelAuditSpec = undefined;
     fitq2_audit_specs[0] = .{
         .name = "hix2_fitq2_quant_a8_blk128",
         .max_vgprs = "64",
@@ -2621,8 +2628,34 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
     }
+    // FITQ 2.0 two-pass decode_to_i8 + pure signed int8 GEMM.
+    const twopass_base = bn128_base + fitq2_bn128_codecs.len * 2;
+    inline for (fitq2_decode_i8_codecs, 0..) |fc, di| {
+        fitq2_audit_specs[twopass_base + di] = .{
+            .name = "hix2_fitq2_" ++ fc ++ "_decode_to_i8",
+            .max_vgprs = "48",
+            .max_sgprs = "64",
+            .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+        };
+    }
+    const i8_gemm_base = twopass_base + fitq2_decode_i8_codecs.len;
+    const i8_gemm_vgprs = if (is_rdna3) "144" else "112";
+    fitq2_audit_specs[i8_gemm_base + 0] = .{
+        .name = "hix2_fitq2_i8_gemm_a8_bm64_bn128",
+        .max_vgprs = i8_gemm_vgprs,
+        .max_sgprs = "92",
+        .require_insns = req_gemm_bn128,
+        .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+    };
+    fitq2_audit_specs[i8_gemm_base + 1] = .{
+        .name = "hix2_fitq2_i8_gemm_a8_bm64_bn128_splitk",
+        .max_vgprs = i8_gemm_vgprs,
+        .max_sgprs = "92",
+        .require_insns = req_gemm_bn128,
+        .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+    };
     // FITQ 1.x compatibility entry points (folded into unified fitq2_quant.hsaco).
-    const fitq1_base = bn128_base + fitq2_bn128_codecs.len * 2;
+    const fitq1_base = i8_gemm_base + 2;
     fitq2_audit_specs[fitq1_base + 0] = .{
         .name = "hix2_fitq_quant_a8",
         .max_vgprs = "64",

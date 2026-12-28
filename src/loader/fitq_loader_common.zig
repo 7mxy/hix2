@@ -1289,8 +1289,10 @@ pub const Fitq2CodeKernels = struct {
     gemm_a8_bm64_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm64_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm64_bn128_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    decode_to_i8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     has_m4_m8: bool = false,
     has_bm64_bn128: bool = false,
+    has_decode_to_i8: bool = false,
 
     pub fn selectGroupedKernel(self: Fitq2CodeKernels, is_fitq2: bool, use_sk4: bool, m_tokens: u32) hal.KernelDesc {
         const use_m4 = is_fitq2 and self.has_m4_m8 and m_tokens <= 4;
@@ -1304,6 +1306,8 @@ pub const Fitq2CodeKernels = struct {
 pub const Fitq2Kernels = struct {
     loaded: bool = false,
     has_v4_split: bool = false,
+    has_twopass: bool = false,
+    has_metal_nax_twopass: bool = false,
     quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     swiglu_quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     swiglu_quant_a8_blk128_dual: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -1311,9 +1315,25 @@ pub const Fitq2Kernels = struct {
     moe_unrot_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     splitk_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     splitk_reduce_unrot: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    i8_gemm_a8_bm64_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    i8_gemm_a8_bm64_bn128_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    pf_nax_i8_bm32_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    pf_nax_i8_bm32_bn128_unrot: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    pf_nax_i8_bm64_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     v4_lo: Fitq2CodeKernels = .{},
     v4_hi: Fitq2CodeKernels = .{},
     by_code: [16]Fitq2CodeKernels = std.mem.zeroes([16]Fitq2CodeKernels),
+
+    pub fn forCodeDecodeToI8(self: *const Fitq2Kernels, code_id: u32) ?hal.KernelDesc {
+        const fk = self.forCode(code_id);
+        if (fk.has_decode_to_i8) return fk.decode_to_i8;
+        if (self.has_v4_split and code_id < 32) {
+            const cbit = @as(u32, 1) << @intCast(code_id);
+            if ((FITQ2_V4_LO_CODE_MASK & cbit) != 0 and self.v4_lo.has_decode_to_i8) return self.v4_lo.decode_to_i8;
+            if ((FITQ2_V4_HI_CODE_MASK & cbit) != 0 and self.v4_hi.has_decode_to_i8) return self.v4_hi.decode_to_i8;
+        }
+        return null;
+    }
 
     pub fn forCode(self: *const Fitq2Kernels, code_id: u32) Fitq2CodeKernels {
         const idx = if (code_id >= abi.HIX2_FITQ_CODE_V2_BASE)
@@ -1371,6 +1391,12 @@ pub const Fitq2Kernels = struct {
             out.gemm_a8_bm64_bn128_splitk = try device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64_bn128_splitk");
             out.has_bm64_bn128 = true;
         }
+        if (comptime !std.mem.eql(u8, sfx, "v2_plain8")) {
+            if (device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_decode_to_i8")) |dk| {
+                out.decode_to_i8 = dk;
+                out.has_decode_to_i8 = true;
+            } else |_| {}
+        }
         return out;
     }
 
@@ -1394,12 +1420,29 @@ pub const Fitq2Kernels = struct {
         };
         inline for (code_names, 0..) |sfx, ci| {
             const has_gm4 = comptime std.mem.eql(u8, sfx, "v2_plain8");
-            const has_bn128 = comptime (ci >= 7);
+            const has_bn128 = comptime (ci >= 5);
             fk.by_code[ci] = try loadCodeSuite(device, mod, sfx, has_gm4, has_bn128);
         }
         fk.v4_lo = try loadCodeSuite(device, mod, "v4_lo", true, true);
         fk.v4_hi = try loadCodeSuite(device, mod, "v4_hi", true, true);
         fk.has_v4_split = true;
+        if (device.getKernel(mod, "hix2_fitq2_i8_gemm_a8_bm64_bn128")) |p2| {
+            if (device.getKernel(mod, "hix2_fitq2_i8_gemm_a8_bm64_bn128_splitk")) |p2_sk| {
+                fk.i8_gemm_a8_bm64_bn128 = p2;
+                fk.i8_gemm_a8_bm64_bn128_splitk = p2_sk;
+                fk.has_twopass = true;
+            } else |_| {}
+        } else |_| {}
+        if (device.getKernel(mod, "hix2_fitq2_pf_nax_i8_bm32_bn128")) |n32| {
+            if (device.getKernel(mod, "hix2_fitq2_pf_nax_i8_bm32_bn128_unrot")) |n32u| {
+                if (device.getKernel(mod, "hix2_fitq2_pf_nax_i8_bm64_bn128")) |n64| {
+                    fk.pf_nax_i8_bm32_bn128 = n32;
+                    fk.pf_nax_i8_bm32_bn128_unrot = n32u;
+                    fk.pf_nax_i8_bm64_bn128 = n64;
+                    fk.has_metal_nax_twopass = true;
+                } else |_| {}
+            } else |_| {}
+        } else |_| {}
         return fk;
     }
 

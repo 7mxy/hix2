@@ -815,7 +815,9 @@ fn submitFitqMoeMatmul(
         expert_mod;
     var mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(fd0.code));
     const use_v4_for_mode = is_v2 and rk.k.fitq2.has_v4_split and (mode == .routed_gemv or mode == .grouped_gemv);
-    const v4_lo_mask: u32 = if (use_v4_for_mode) (mask & FITQ2_V4_LO_CODE_MASK) else 0;
+    const use_bm16_wave32 = mode == .sorted_gemm_bm16 and is_v2 and rk.k.fitq2.has_v4_split and
+        rk.k.fitq2.bm16_wave32 != null and types.Fitq2Kernels.canUseBm16Wave32(self.tp_world, x_i8_va, fd0.k_cols, fd0.r_total, out_stride);
+    const v4_lo_mask: u32 = if (use_v4_for_mode or use_bm16_wave32) (mask & FITQ2_V4_LO_CODE_MASK) else 0;
     const v4_hi_mask: u32 = if (use_v4_for_mode) (mask & FITQ2_V4_HI_CODE_MASK) else 0;
     var dispatch_v4_lo = (@popCount(v4_lo_mask) > 1);
     var dispatch_v4_hi = (@popCount(v4_hi_mask) > 1);
@@ -929,7 +931,9 @@ fn submitFitqMoeMatmul(
                     .out_f32 = 0,
                     .split_k = 0,
                 };
-                const kern = if (is_bm16)
+                const kern = if (use_bm16_wave32 and use_v4_lo)
+                    rk.k.fitq2.bm16_wave32.?
+                else if (is_bm16)
                     fk.gemm_a8_bm16
                 else if (use_bn128)
                     fk.gemm_a8_bm64_bn128

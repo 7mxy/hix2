@@ -2221,6 +2221,11 @@ pub fn runTestFitq2(
     {
         fk.plain8_wave32 = try types.Fitq2Kernels.loadPlain8Wave32(allocator, io, device, 0, hsaco_dir);
     }
+    if (device.gfxTarget(0) == hal.parseGfxTarget("gfx1030") and
+        fitq_env.parseBoolTrue(fitq_env.getSlice(fitq_env.Names.fitq2_bm16_wave32) orelse "0"))
+    {
+        fk.bm16_wave32 = try types.Fitq2Kernels.loadBm16Wave32(allocator, io, device, 0, hsaco_dir);
+    }
     var arena = try arena_mod.VramArena.init(device, 0, 256 * 1024 * 1024, mem_kind);
     defer arena.deinit(device);
 
@@ -2744,6 +2749,23 @@ fn testFitq2V4AnyMixedMoeSuite(
             const got16 = try allocator.alloc(u16, @as(usize, pairs) * n_rows);
             defer allocator.free(got16);
             try arena.copyOut(device, std.mem.sliceAsBytes(got16), out_dev);
+            if (is_bm16) {
+                if (fk.bm16_wave32) |kernel| {
+                    const alt = try arena.alloc(got16.len * @sizeOf(u16), 256);
+                    const result = try allocator.alloc(u16, got16.len);
+                    defer allocator.free(result);
+                    @memset(result, 0x7e00);
+                    try arena.copyIn(device, alt, std.mem.sliceAsBytes(result));
+                    var args = ma;
+                    args.out_va = alt.va;
+                    try device.submitKernel(q, kernel, .{ n_exp_global, gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&args), null);
+                    try device.submitKernel(q, kern_hi, .{ n_exp_global, gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&args), sig);
+                    try device.waitSignal(q, sig, 5_000_000_000);
+                    try arena.copyOut(device, std.mem.sliceAsBytes(result), alt);
+                    if (!std.mem.eql(u16, got16, result)) return error.VerificationFailed;
+                    try out.print("[PASS] FITQ2 sorted BM16 Wave32 exact across mixed V4 codes\n", .{});
+                }
+            }
             const got_f64 = try v2F16BitsToF64Slice(allocator, got16);
             defer allocator.free(got_f64);
             const st = v2ComputeCosF64(got_f64, ref_all);

@@ -2721,6 +2721,9 @@ fn buildAllHipModulesForArch(
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/fitq2_plain8_wave32.hip", "fitq2_plain8_wave32", isa_audit_step, &.{
         .{ .name = "hix2_fitq2_plain8_wave32", .max_vgprs = "80", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/fitq2_bm16_wave32.hip", "fitq2_bm16_wave32", isa_audit_step, &.{
+        .{ .name = "hix2_fitq2_v4_lo_bm16_wave32", .max_vgprs = "128", .require_insns = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/fitq2_quant.hip", "fitq2_quant", isa_audit_step, &fitq2_audit_specs);
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/tmac_lut_emit.hip", "tmac_lut", isa_audit_step, &.{

@@ -1329,9 +1329,20 @@ test "FITQ2 Plain8 Wave32 stays off for TP8 and unsupported shapes" {
     try t.expect(!ok(4, 4, 2304, 4096, 2048));
 }
 
+test "FITQ2 sorted BM16 Wave32 stays off for TP8 and unsupported shapes" {
+    const ok = Fitq2Kernels.canUseBm16Wave32;
+    const t = std.testing;
+    for ([_]u32{ 1, 2, 4 }) |tp| try t.expect(ok(tp, 0x1000, 2304, 5120, 5120));
+    try t.expect(!ok(8, 0x1000, 2304, 5120, 5120));
+    try t.expect(!ok(4, 0x1004, 2304, 5120, 5120));
+    try t.expect(!ok(4, 0x1000, 2303, 5120, 5120));
+    try t.expect(!ok(4, 0x1000, 2304, 5120, 5119));
+}
+
 pub const Fitq2Kernels = struct {
     grouped_wave32: ?hal.KernelDesc = null,
     plain8_wave32: ?hal.KernelDesc = null,
+    bm16_wave32: ?hal.KernelDesc = null,
 
     loaded: bool = false,
     has_v4_split: bool = false,
@@ -1364,6 +1375,16 @@ pub const Fitq2Kernels = struct {
     pub fn loadPlain8Wave32(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, dev_idx: u32, hsaco_dir: []const u8) !hal.KernelDesc {
         const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq2_plain8_wave32.hsaco");
         return device.getKernel(mod, "hix2_fitq2_plain8_wave32");
+    }
+
+    pub fn canUseBm16Wave32(tp: u32, activation_va: u64, k: u32, n: u32, stride: u32) bool {
+        return (tp == 1 or tp == 2 or tp == 4) and activation_va != 0 and activation_va % 16 == 0 and
+            k > 0 and k % 128 == 0 and n > 0 and n % 128 == 0 and stride >= n;
+    }
+
+    pub fn loadBm16Wave32(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, dev_idx: u32, hsaco_dir: []const u8) !hal.KernelDesc {
+        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq2_bm16_wave32.hsaco");
+        return device.getKernel(mod, "hix2_fitq2_v4_lo_bm16_wave32");
     }
 
     pub fn forCode(self: *const Fitq2Kernels, code_id: u32) Fitq2CodeKernels {

@@ -64,6 +64,7 @@ pub const Names = struct {
     pub const qwen4_hc_shard: [:0]const u8 = "HIX2_QWEN4_HC_SHARD";
     pub const fitq2_grouped_wave32: [:0]const u8 = "HIX2_FITQ2_GROUPED_WAVE32";
     pub const fitq2_plain8_wave32: [:0]const u8 = "HIX2_FITQ2_PLAIN8_WAVE32";
+    pub const fitq2_bm16_wave32: [:0]const u8 = "HIX2_FITQ2_BM16_WAVE32";
     pub const qwen4_moe_ep: [:0]const u8 = "HIX2_QWEN4_MOE_EP";
     pub const qwen4_no_mega: [:0]const u8 = "HIX2_QWEN4_NO_MEGA";
     pub const qwen4_no_graphs: [:0]const u8 = "HIX2_QWEN4_NO_GRAPHS";
@@ -151,6 +152,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.qwen4_hc_shard, .subsystem = .model_qwen4, .values = "0|1", .default_value = "0", .description = "Set to 1 to force HyperConnection sharding across TP ranks" },
     .{ .name = Names.fitq2_grouped_wave32, .subsystem = .model_qwen4, .values = "0|1", .default_value = "0", .description = "Opt into four-wave grouped FITQ2 V4 low GEMV on gfx1030 at TP1/2/4" },
     .{ .name = Names.fitq2_plain8_wave32, .subsystem = .model_qwen4, .values = "0|1", .default_value = "0", .description = "Opt into four-wave FITQ2 Plain8 GEMV on gfx1030 at TP1/2/4" },
+    .{ .name = Names.fitq2_bm16_wave32, .subsystem = .model_qwen4, .values = "0|1", .default_value = "0", .description = "Opt into sorted FITQ2 V4 low BM16 on gfx1030 at TP1/2/4" },
     .{ .name = Names.qwen4_moe_ep, .subsystem = .model_qwen4, .values = "0|1", .default_value = "1 (auto)", .description = "Set to 0 to disable HI2 v6 MoE expert parallelism on TP>1" },
     .{ .name = Names.qwen4_no_mega, .subsystem = .model_qwen4, .values = "0|1", .default_value = "0", .description = "Set to 1 to disable Qwen4 persistent decode megakernel" },
     .{ .name = Names.qwen4_no_graphs, .subsystem = .model_qwen4, .values = "0|1", .default_value = "0", .description = "Set to 1 to disable Qwen4 AQL graph capture/replay" },

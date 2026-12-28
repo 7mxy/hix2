@@ -27,10 +27,10 @@ Retained strictly as offline porting references — **not yet enabled in `build.
 ## Regenerating Quick References
 
 ```bash
-python3 tools/query_isa.py --arch rdna1 --emit-quickref /tmp/RDNA1_ISA_BASE.md
-python3 tools/query_isa.py --arch rdna2 --emit-quickref /tmp/RDNA2_ISA_BASE.md
-python3 tools/query_isa.py --arch rdna3 --emit-quickref /tmp/RDNA3_ISA_BASE.md
-python3 tools/query_isa.py --arch rdna35 --emit-quickref /tmp/RDNA35_ISA_BASE.md
+python3 tools/query_isa.py --arch rdna1 --emit-quickref <out>/RDNA1_ISA_BASE.md
+python3 tools/query_isa.py --arch rdna2 --emit-quickref <out>/RDNA2_ISA_BASE.md
+python3 tools/query_isa.py --arch rdna3 --emit-quickref <out>/RDNA3_ISA_BASE.md
+python3 tools/query_isa.py --arch rdna35 --emit-quickref <out>/RDNA35_ISA_BASE.md
 ```
 
 (Each quick reference also preserves hand-curated cache, VCN, or target-delta sections beyond the generated sections.)

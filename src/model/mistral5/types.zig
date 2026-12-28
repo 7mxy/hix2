@@ -431,6 +431,21 @@ pub const Kernels = struct {
     glp: glp_runtime.GlpKernels,
 };
 
+pub fn loadFitq2Into(
+    k: *Kernels,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    hsaco_dir: []const u8,
+) !void {
+    k.fitq2 = try fitq_loader_common.Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir);
+    const fitq2_mod = hal.ModuleHandle{ .dev_idx = dev_idx, .idx = k.fitq2.quant_a8_blk128.module_idx };
+    try kernel_bundle.loadOptionalInto(k, device, fitq2_mod, .{
+        .clamped_relu2_fitq2_quant_a8_blk128 = "hix2_clamped_relu2_fitq2_quant_a8_blk128",
+    }, .require_on_rocm);
+}
+
 pub fn loadKernels(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -567,11 +582,7 @@ pub fn loadKernelsEx(
             .v6_gemm_a8_bm64_bn128_cid5 = "hix2_v6_gemm_a8_bm64_bn128_cid5",
         }, .require_on_rocm);
     } else {
-        k.fitq2 = try fitq_loader_common.Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir);
-        const fitq2_mod = hal.ModuleHandle{ .dev_idx = dev_idx, .idx = k.fitq2.quant_a8_blk128.module_idx };
-        try kernel_bundle.loadOptionalInto(&k, device, fitq2_mod, .{
-            .clamped_relu2_fitq2_quant_a8_blk128 = "hix2_clamped_relu2_fitq2_quant_a8_blk128",
-        }, .allow_missing);
+        try loadFitq2Into(&k, allocator, io, device, dev_idx, hsaco_dir);
     }
     try kernel_bundle.loadOptionalInto(&k, device, qmoe_mod, .{
         .qwen4_moe_sort_tiles_1cta = "hix2_qwen4_moe_sort_tiles_1cta",
@@ -788,3 +799,129 @@ pub const Mistral5SteerRuntime = struct {
         }
     }
 };
+
+test "Mistral5 Metal 4 FITQ 2.0 loads clamped_relu2_fitq2_quant_a8_blk128 and matches CPU oracle" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    const metallib_dir = "zig-out/metallib";
+    std.Io.Dir.cwd().access(io, metallib_dir ++ "/fitq2_metal.metallib", .{}) catch return error.SkipZigTest;
+
+    const a = std.testing.allocator;
+    const metal_hal = @import("../../hal/metal_hal.zig");
+    const mctx = try metal_hal.MetalHal.create(a);
+    const dev = mctx.halHandle();
+    defer dev.deinit();
+    _ = try dev.initDevices(&.{0});
+    const q = try dev.createQueue(0, .high);
+    defer dev.destroyQueue(q);
+    var sig = try dev.allocSignal(0);
+    defer dev.freeSignal(0, sig);
+
+    var k: Kernels = std.mem.zeroes(Kernels);
+    k.clamped_relu2_fitq2_quant_a8_blk128 = null;
+    try loadFitq2Into(&k, a, io, dev, 0, metallib_dir);
+    try std.testing.expect(k.fitq2.loaded);
+    const crelu_k = k.clamped_relu2_fitq2_quant_a8_blk128 orelse return error.MissingKernelSymbol;
+
+    const M: u32 = 3;
+    const K: u32 = 256;
+    const k_blk: u32 = K / 128;
+    const x_h = try a.alloc(u16, M * K);
+    defer a.free(x_h);
+    for (0..K) |c| {
+        const v0: f32 = if ((c % 7) == 0) -3.5 else if ((c % 11) == 0) 64.0 else @as(f32, @floatFromInt(@as(i32, @intCast(c % 19)) - 9)) * 0.75;
+        x_h[0 * K + c] = @bitCast(@as(f16, @floatCast(v0)));
+        x_h[1 * K + c] = @bitCast(@as(f16, @floatCast(-@as(f32, @floatFromInt(c + 1)) * 0.1)));
+        x_h[2 * K + c] = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(c % 13)) * 0.5 - 1.5)));
+    }
+    var signs: [K / 32]u32 = undefined;
+    for (&signs, 0..) |*sw, i| sw.* = 0xA5C3_3C5A +% @as(u32, @intCast(i)) *% 0x9E37_79B9;
+
+    var arena = try arena_mod.VramArena.init(dev, 0, 1024 * 1024, .device_cached);
+    defer arena.deinit(dev);
+    const x_d = try arena.allocUpload(dev, std.mem.sliceAsBytes(x_h), 256);
+    const sig_d = try arena.allocUpload(dev, std.mem.sliceAsBytes(&signs), 256);
+    const i8_d = try arena.alloc(M * K, 256);
+    const sc_d = try arena.alloc(M * k_blk * 4, 256);
+    const sum_d = try arena.alloc(M * k_blk * 4, 256);
+
+    const got_i8 = try a.alloc(i8, M * K);
+    defer a.free(got_i8);
+    const got_sc = try a.alloc(f32, M * k_blk);
+    defer a.free(got_sc);
+    const got_sum = try a.alloc(i32, M * k_blk);
+    defer a.free(got_sum);
+    const scratch = try a.alloc(f32, K);
+    defer a.free(scratch);
+
+    for ([_]f32{ 0.0, 16.0 }) |clamp_scale| {
+        for ([_]u32{ 1, 128, 256 }) |rot_in| {
+            const args = abi.Hix2FitqQuantA8Blk128Args{
+                .x_va = x_d.va,
+                .sign_in_va = if (rot_in > 1) sig_d.va else 0,
+                .out_i8_va = i8_d.va,
+                .out_sc_va = sc_d.va,
+                .out_sum_va = sum_d.va,
+                .n_rows = M,
+                .k_cols = K,
+                .rot_in = rot_in,
+                .x_stride = 0,
+                .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+                ._pad = @bitCast(clamp_scale),
+            };
+            try dev.submitKernelEx(q, crelu_k, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), &sig, .{});
+            try dev.waitSignal(q, &sig, 5_000_000_000);
+            try arena.copyOut(dev, std.mem.sliceAsBytes(got_i8), i8_d);
+            try arena.copyOut(dev, std.mem.sliceAsBytes(got_sc), sc_d);
+            try arena.copyOut(dev, std.mem.sliceAsBytes(got_sum), sum_d);
+
+            // Row 1 is strictly negative => zero block.
+            for (0..k_blk) |kb| {
+                try std.testing.expectEqual(@as(f32, 0.0), got_sc[1 * k_blk + kb]);
+                try std.testing.expectEqual(@as(i32, 0), got_sum[1 * k_blk + kb]);
+            }
+            // Compare every element against CPU oracle.
+            for (0..M) |r| {
+                for (0..K) |c| {
+                    const xf: f32 = @floatCast(@as(f16, @bitCast(x_h[r * K + c])));
+                    var v: f32 = if (xf <= 0.0) 0.0 else blk: {
+                        const z = if (clamp_scale > 0.0) clamp_scale * std.math.tanh(xf / clamp_scale) else xf;
+                        break :blk z * z;
+                    };
+                    if (rot_in > 1 and ((signs[c >> 5] >> @intCast(c & 31)) & 1) != 0) v = -v;
+                    scratch[c] = v;
+                }
+                if (rot_in > 1) {
+                    var c0: usize = 0;
+                    while (c0 < K) : (c0 += rot_in) {
+                        var len: usize = 1;
+                        while (len < rot_in) : (len <<= 1) {
+                            var i: usize = 0;
+                            while (i < rot_in) : (i += len << 1) {
+                                for (0..len) |j| {
+                                    const u = scratch[c0 + i + j];
+                                    const w = scratch[c0 + i + j + len];
+                                    scratch[c0 + i + j] = u + w;
+                                    scratch[c0 + i + j + len] = u - w;
+                                }
+                            }
+                        }
+                        const inv = 1.0 / @sqrt(@as(f32, @floatFromInt(rot_in)));
+                        for (0..rot_in) |i| scratch[c0 + i] *= inv;
+                    }
+                }
+                for (0..k_blk) |kb| {
+                    var amax: f32 = 0.0;
+                    for (0..128) |i| amax = @max(amax, @abs(scratch[kb * 128 + i]));
+                    const ref_sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+                    try std.testing.expectApproxEqAbs(ref_sc, got_sc[r * k_blk + kb], 1.0e-4);
+                    const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                    for (0..128) |i| {
+                        const rq: i32 = std.math.clamp(@as(i32, @intFromFloat(@round(scratch[kb * 128 + i] * inv))), -127, 127);
+                        try std.testing.expect(@abs(@as(i32, got_i8[r * K + kb * 128 + i]) - rq) <= 1);
+                    }
+                }
+            }
+        }
+    }
+}

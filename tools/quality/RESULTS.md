@@ -18,7 +18,7 @@ neither of which exists in this tree yet.
 
 ## Harness
 
-- Host: par1-cs25, one Radeon PRO V620 (HIX2 gfx1030 slot 2).
+- Host: `8× V620` host, one Radeon PRO V620 (`gfx1030`).
 - Base pack: `lfm3-1.7b-base.hix2pack`, payload 3.22 GiB,
   sha256 `e115671dfa4c861b73db8cca5db4daf841e9ea541dcc5bac4bdb31b8a27394b5`.
 - Tokenizer: LFM3-1.7B `tokenizer.json`, sha256

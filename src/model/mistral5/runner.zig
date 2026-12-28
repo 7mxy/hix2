@@ -17,6 +17,7 @@ const hix2pack = @import("../../loader/hix2pack.zig");
 const model_config = @import("../../loader/model_config.zig");
 const vocab_head = @import("../../loader/vocab_head.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
+const fitq2_twopass = @import("../fitq2_twopass.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
 const p2p_pp = @import("../../hal/p2p_pp.zig");
@@ -1946,7 +1947,7 @@ pub const Runner = struct {
             .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
             ._pad = 0,
         };
-        const lds_bytes = fitq_loader_common.quantDynLdsBytes(rot_in);
+        const lds_bytes = if (self.device.gfxTarget(rk.dev_idx) == hal.METAL_GFX_TARGET) 0 else fitq_loader_common.quantDynLdsBytes(rot_in);
         try self.submitKernelLds(rk, rk.k.fitq2.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, lds_bytes, &qa);
     }
 
@@ -1978,7 +1979,7 @@ pub const Runner = struct {
                 .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
                 ._pad = @bitCast(clamp_scale),
             };
-            const lds_bytes = fitq_loader_common.quantDynLdsBytes(rot_in);
+            const lds_bytes = if (self.device.gfxTarget(rk.dev_idx) == hal.METAL_GFX_TARGET) 0 else fitq_loader_common.quantDynLdsBytes(rot_in);
             try self.submitKernelLds(rk, fused_k, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, lds_bytes, &qa);
             return;
         }
@@ -2046,6 +2047,156 @@ pub const Runner = struct {
         } else {
             const is_bm16 = (m_tokens <= 16);
             const is_bm64 = (m_tokens > 32);
+            const m5_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
+            var did_twopass = false;
+            if (rk.k.fitq2.has_metal_nax_twopass and m_tokens >= fitq2_twopass.METAL_NAX_MIN_M) {
+                if (rk.k.fitq2.forCodeDecodeToI8(fd.code)) |dec_kern| {
+                    if (fitq2_twopass.planMetalTwoPass(.{
+                        .min_m = fitq2_twopass.METAL_NAX_MIN_M,
+                        .min_code = abi.HIX2_FITQ_CODE_FQ0P5,
+                        .m_tokens = m_tokens,
+                        .r_total = fd.r_total,
+                        .k_total = fd.k_cols,
+                        .out_stride = fd.r_total,
+                        .code = fd.code,
+                        .rot_out = fd.rot_out,
+                        .apply_unrot = fd.rot_out > 1,
+                        .unit_bits = fd.pad[0],
+                        .eff_scale_va = fd.eff_scale_va,
+                        .out_signs_va = fd.out_signs_va,
+                        .scratch_bytes = rk.scratch.gemm_partial.size,
+                    })) |tp| {
+                        const slot_va = rk.scratch.gemm_partial.va;
+                        const da = abi.Hix2Fitq2DecodeToI8Args{
+                            .desc_va = fm.desc_va,
+                            .out_i8_va = slot_va,
+                            .r0 = 0,
+                            .ns = tp.r_total,
+                            .n_kt = tp.n_kt,
+                            ._pad = 0,
+                        };
+                        try self.submitKernel(rk, dec_kern, .{ fitq2_twopass.metalDecodeGridX(tp.n_kt), fitq2_twopass.metalDecodeGridY(tp.r_total), 1 }, .{ 128, 1, 1 }, &da);
+                        const use_bm64 = fitq2_twopass.metalUseBm64(m_tokens);
+                        const p2_k = if (use_bm64)
+                            rk.k.fitq2.pf_nax_i8_bm64_bn128
+                        else if (tp.fuse_unrot)
+                            rk.k.fitq2.pf_nax_i8_bm32_bn128_unrot
+                        else
+                            rk.k.fitq2.pf_nax_i8_bm32_bn128;
+                        const p2_nt: u32 = if (use_bm64) 256 else 128;
+                        const mm2 = abi.Hix2FitqGemmA8Args{
+                            .x_i8_va = rk.scratch.x_i8.va,
+                            .x_sc_va = rk.scratch.x_sc.va,
+                            .x_sum_va = rk.scratch.x_sum.va,
+                            .sorted_ids_va = slot_va,
+                            .cta_info_va = 0,
+                            .num_ctas_va = 0,
+                            .descs_va = fm.desc_va,
+                            .out_va = out_va,
+                            .pairs = m_tokens,
+                            .x_src_div = 1,
+                            .out_stride = fd.r_total,
+                            .expert_mod = 1,
+                            .out_f32 = @intFromBool(out_f32),
+                            .split_k = if (tp.fuse_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+                        };
+                        try self.submitKernel(rk, p2_k, .{ fitq2_twopass.metalGemmGridX(m_tokens), fitq2_twopass.metalGemmGridY(tp.r_total), 1 }, .{ p2_nt, 1, 1 }, &mm2);
+                        fused_unrot = tp.fuse_unrot;
+                        did_twopass = true;
+                    }
+                }
+            }
+            if (!did_twopass and is_bm64 and rk.k.fitq2.has_twopass) {
+                if (rk.k.fitq2.forCodeDecodeToI8(fd.code)) |dec_kern| {
+                    if (fitq2_twopass.planTwoPass(.{
+                        .min_m = fitq2_twopass.DEFAULT_MIN_M,
+                        .min_code = fitq2_twopass.minCodeForArch(m5_spec.has_wmma_i8),
+                        .m_tokens = m_tokens,
+                        .r_total = fd.r_total,
+                        .k_total = fd.k_cols,
+                        .out_stride = fd.r_total,
+                        .code = fd.code,
+                        .rot_out = fd.rot_out,
+                        .apply_unrot = fd.rot_out > 1,
+                        .unit_bits = fd.pad[0],
+                        .eff_scale_va = fd.eff_scale_va,
+                        .out_signs_va = fd.out_signs_va,
+                        .scratch_bytes = rk.scratch.gemm_partial.size,
+                    })) |tp| {
+                        const slot_va = rk.scratch.gemm_partial.va;
+                        var r0: u32 = 0;
+                        while (r0 < tp.r_total) : (r0 += tp.n_chunk) {
+                            const ns = fitq2_twopass.chunkRowCount(tp, r0);
+                            const da = abi.Hix2Fitq2DecodeToI8Args{
+                                .desc_va = fm.desc_va,
+                                .out_i8_va = slot_va,
+                                .r0 = r0,
+                                .ns = ns,
+                                .n_kt = tp.n_kt,
+                                ._pad = 0,
+                            };
+                            try self.submitKernel(rk, dec_kern, .{ fitq2_twopass.decodeGridX(ns, tp.n_kt), 1, 1 }, .{ 256, 1, 1 }, &da);
+                            const sk = tp.split_k;
+                            const fuse_u = tp.canFuseUnrot();
+                            const p2_out_va = if (sk > 1) slot_va + tp.partial_off_bytes else fitq2_twopass.outVaOffset(out_va, r0, out_f32);
+                            const mm2 = abi.Hix2Fitq2I8GemmA8Args{
+                                .x_i8_va = rk.scratch.x_i8.va,
+                                .x_sc_va = rk.scratch.x_sc.va,
+                                .x_sum_va = rk.scratch.x_sum.va,
+                                .w_i8_va = slot_va,
+                                .eff_scale_va = fitq2_twopass.effScaleVa(fd.eff_scale_va, r0),
+                                .out_signs_va = if (fuse_u) fitq2_twopass.outSignsVa(fd.out_signs_va, r0) else 0,
+                                .out_va = p2_out_va,
+                                .M = m_tokens,
+                                .ns = ns,
+                                .K = tp.k_total,
+                                .out_stride = if (sk > 1) ns else fd.r_total,
+                                .shift_c = tp.shift_c,
+                                .unit = tp.unit,
+                                .flags = (if (out_f32) abi.HIX2_FITQ2_I8_GEMM_FLAG_OUT_F32 else 0) |
+                                    (if (fuse_u) abi.HIX2_FITQ2_I8_GEMM_FLAG_UNROT else 0),
+                                .split_k = sk,
+                            };
+                            const p2_k = if (sk > 1) rk.k.fitq2.i8_gemm_a8_bm64_bn128_splitk else rk.k.fitq2.i8_gemm_a8_bm64_bn128;
+                            try self.submitKernel(rk, p2_k, .{ fitq2_twopass.gemmGridX(m_tokens), fitq2_twopass.gemmGridY(ns), sk }, .{ 256, 1, 1 }, &mm2);
+                            if (sk > 1) {
+                                if (tp.fuse_unrot) {
+                                    const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
+                                        .partial_va = slot_va + tp.partial_off_bytes,
+                                        .eff_scale_va = fitq2_twopass.effScaleVa(fd.eff_scale_va, r0),
+                                        .out_signs_va = fitq2_twopass.outSignsVa(fd.out_signs_va, r0),
+                                        .out_va = fitq2_twopass.outVaOffset(out_va, r0, out_f32),
+                                        .m_tokens = m_tokens,
+                                        .r_total = ns,
+                                        .out_stride = fd.r_total,
+                                        .split_k = sk,
+                                        .rot_out = fd.rot_out,
+                                        .out_f32 = @intFromBool(out_f32),
+                                    };
+                                    try self.submitKernel(rk, rk.k.fitq2.splitk_reduce_unrot, .{ (ns + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ur_args);
+                                } else {
+                                    const red_args = abi.Hix2V5SplitKReduceArgs{
+                                        .partial_va = slot_va + tp.partial_off_bytes,
+                                        .row_scale_va = fitq2_twopass.effScaleVa(fd.eff_scale_va, r0),
+                                        .x_sc_va = 0,
+                                        .out_va = fitq2_twopass.outVaOffset(out_va, r0, out_f32),
+                                        .m_tokens = m_tokens,
+                                        .r_total = ns,
+                                        .out_stride = fd.r_total,
+                                        .split_k = sk,
+                                        .out_f32 = @intFromBool(out_f32),
+                                        .pad = 0,
+                                    };
+                                    try self.submitKernel(rk, rk.k.fitq2.splitk_reduce, .{ (ns + 255) / 256, m_tokens, 1 }, .{ 256, 1, 1 }, &red_args);
+                                }
+                            }
+                        }
+                        fused_unrot = tp.fuse_unrot;
+                        did_twopass = true;
+                    }
+                }
+            }
+            if (!did_twopass) {
             const bn_fk = if (is_bm64) rk.k.fitq2.forCodeBm64Bn128(fd.code) else fk;
             const max_partial_elems: usize = rk.scratch.gemm_partial.size / @sizeOf(f32);
             const plan = planFitq2DenseDispatch(m_tokens, fd.r_total, fd.k_cols, fd.rot_out, bn_fk.has_bm64_bn128, rk.cu_count, max_partial_elems);
@@ -2111,6 +2262,7 @@ pub const Runner = struct {
                 }
             } else {
                 fused_unrot = plan.fuse_bm64_bn128_unrot;
+            }
             }
         }
         if (fd.rot_out > 1 and !fused_unrot) {

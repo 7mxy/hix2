@@ -151,3 +151,27 @@ void hix2_hy41_engram_gated_update(Hix2Hy41EngramArgs a) {
         out[d] = hix2_kir::f32_to_f16_bits_rn(hv + upd);
     }
 }
+
+// Contiguous uint4 GTT->VRAM multicast broadcast for disk-gathered Engram rows/hashes.
+// Reads `dim` uint4 vectors (16B each) ONCE from host_pinned `rows_va` and writes to up to
+// 4 peer-mapped VRAM buffers (`out_va`, `proj_va`, `hidden_va`, `norm_w_va`; 0 = skip).
+// Grid: (min(256, (n_vec16 + 255) / 256), 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_engram_bcast4_u4(Hix2Hy41EngramArgs a) {
+    const uint32_t n = a.dim;
+    G_CPTR(uint4) src = reinterpret_cast<G_CPTR(uint4)>(a.rows_va);
+    G_PTR(uint4) d0 = reinterpret_cast<G_PTR(uint4)>(a.out_va);
+    G_PTR(uint4) d1 = reinterpret_cast<G_PTR(uint4)>(a.proj_va);
+    G_PTR(uint4) d2 = reinterpret_cast<G_PTR(uint4)>(a.hidden_va);
+    G_PTR(uint4) d3 = reinterpret_cast<G_PTR(uint4)>(a.norm_w_va);
+    const uint32_t stride = static_cast<uint32_t>(gridDim.x) * 256u;
+    for (uint32_t i = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+         i < n;
+         i += stride) {
+        const uint4 v = src[i];
+        if (d0 != nullptr) d0[i] = v;
+        if (d1 != nullptr) d1[i] = v;
+        if (d2 != nullptr) d2[i] = v;
+        if (d3 != nullptr) d3[i] = v;
+    }
+}

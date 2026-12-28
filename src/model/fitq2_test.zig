@@ -20,9 +20,14 @@ const fitq_common = @import("../loader/fitq_loader_common.zig");
 const ds41_weights = @import("deepseek41/weights.zig");
 const ds41_projection = @import("deepseek41/fitq2_projection.zig");
 const ds41_experts = @import("deepseek41/fitq2_experts.zig");
+const fitq2_twopass = @import("fitq2_twopass.zig");
 const types = @import("qwen4/types.zig");
 const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
 const t = std.testing;
+
+test {
+    _ = fitq2_twopass;
+}
 
 const xs32 = util.common.xs32;
 
@@ -714,7 +719,7 @@ const V2SyntheticMatrix = struct {
     desc_host: abi.Hix2FitqDesc,
     desc_dev: arena_mod.VramSlice,
     w_unrot_f32: []f32,
-    qdata_bytes: []u8,
+    qdata_bytes: []align(4) u8,
     eff_scale_f32: []f32,
     sign_in_words: ?[]u32,
     out_signs_words: ?[]u32,
@@ -2864,6 +2869,8 @@ fn testFitq2V4AnyMixedMoeSuite(
     try testFitq2SplitkReduceUnrotCase(allocator, device, q, sig, fk, arena, out);
     try testFitq2SwigluDualUnrotCase(allocator, device, q, sig, fk, arena, out);
     try testFitq2Bm64Bn128FusedUnrotCase(allocator, device, q, sig, fk, arena, out);
+    try testFitq2TwoPassParityCase(allocator, device, q, sig, fk, arena, out);
+    try testFitq2MetalNaxTwoPassParityCase(allocator, device, q, sig, fk, arena, out);
 }
 
 fn testFitq2SplitkReduceUnrotCase(
@@ -3188,6 +3195,278 @@ fn testFitq2Bm64Bn128FusedUnrotCase(
         }
     }
     try out.print("[PASS] fitq2 bm64_bn128 fused rot_out=128 epilogue (fq4 & fq6, M=45, F16 & F32)\n", .{});
+}
+
+fn testFitq2TwoPassParityCase(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    fk: types.Fitq2Kernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    if (!fk.has_twopass) return;
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    const m_tokens: u32 = 73;
+    const n_rows: u32 = 256;
+    const k_cols: u32 = 512;
+    const k_blk: u32 = k_cols / 128;
+
+    const x_f16 = try allocator.alloc(u16, @as(usize, m_tokens) * k_cols);
+    defer allocator.free(x_f16);
+    v2FillRandF16(x_f16, 0xF270_1234);
+    const x_f16_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(x_f16), 256);
+    const x_i8_dev = try arena.alloc(@as(usize, m_tokens) * k_cols, 256);
+    const x_sc_dev = try arena.alloc(@as(usize, m_tokens) * k_blk * @sizeOf(f32), 256);
+    const x_sum_dev = try arena.alloc(@as(usize, m_tokens) * k_blk * @sizeOf(i32), 256);
+    const w_i8_dev = try arena.alloc(@as(usize, n_rows) * k_cols, 256);
+    const out_dev = try arena.alloc(@as(usize, m_tokens) * n_rows * @sizeOf(f32), 256);
+    const part_dev = try arena.alloc(@as(usize, 2) * m_tokens * n_rows * @sizeOf(f32), 256);
+
+    for (ALL_V2_CODES, 0..) |code, ci| {
+        const mat = try buildSyntheticFitq2Matrix(allocator, device, arena, code, n_rows, k_cols, 128, 128, 0xF271_0000 + @as(u32, @intCast(ci)));
+        defer mat.deinit(allocator);
+        const shift_c = fitq2_twopass.shiftCForCode(mat.desc_host.code) orelse return error.VerificationFailed;
+        const unit: f32 = @bitCast(mat.desc_host.pad[0]);
+        const dec_kern = fk.forCodeDecodeToI8(mat.desc_host.code) orelse return error.VerificationFailed;
+
+        const qa = abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_f16_dev.va,
+            .sign_in_va = mat.desc_host.sign_in_va,
+            .out_i8_va = x_i8_dev.va,
+            .out_sc_va = x_sc_dev.va,
+            .out_sum_va = x_sum_dev.va,
+            .n_rows = m_tokens,
+            .k_cols = k_cols,
+            .rot_in = 128,
+            .x_stride = k_cols,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+            ._pad = 0,
+        };
+        try device.submitKernel(q, fk.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qa), null);
+
+        const ref = try refFitq2MatmulF64(allocator, x_f16, mat.w_unrot_f32, m_tokens, n_rows, k_cols);
+        defer allocator.free(ref);
+
+        // Exercise both fixed-code decode_to_i8 and v4_lo/v4_hi decode_to_i8 (when applicable).
+        const da = abi.Hix2Fitq2DecodeToI8Args{
+            .desc_va = mat.desc_dev.va,
+            .out_i8_va = w_i8_dev.va,
+            .r0 = 0,
+            .ns = n_rows,
+            .n_kt = k_cols / 16,
+            ._pad = 0,
+        };
+        try device.submitKernel(q, dec_kern, .{ fitq2_twopass.decodeGridX(n_rows, k_cols / 16), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&da), null);
+
+        // Case A: non-splitk + fused unrot128 (F32).
+        const ma = abi.Hix2Fitq2I8GemmA8Args{
+            .x_i8_va = x_i8_dev.va,
+            .x_sc_va = x_sc_dev.va,
+            .x_sum_va = x_sum_dev.va,
+            .w_i8_va = w_i8_dev.va,
+            .eff_scale_va = mat.desc_host.eff_scale_va,
+            .out_signs_va = mat.desc_host.out_signs_va,
+            .out_va = out_dev.va,
+            .M = m_tokens,
+            .ns = n_rows,
+            .K = k_cols,
+            .out_stride = n_rows,
+            .shift_c = shift_c,
+            .unit = unit,
+            .flags = abi.HIX2_FITQ2_I8_GEMM_FLAG_OUT_F32 | abi.HIX2_FITQ2_I8_GEMM_FLAG_UNROT,
+            .split_k = 1,
+        };
+        try device.submitKernel(q, fk.i8_gemm_a8_bm64_bn128, .{ fitq2_twopass.gemmGridX(m_tokens), fitq2_twopass.gemmGridY(n_rows), 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ma), null);
+        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+        try device.waitSignal(q, sig, 5_000_000_000);
+        const got_f32 = try allocator.alloc(f32, @as(usize, m_tokens) * n_rows);
+        defer allocator.free(got_f32);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_f32), .{ .va = out_dev.va, .offset = out_dev.offset, .size = got_f32.len * @sizeOf(f32) });
+        const got_f64 = try v2F32ToF64Slice(allocator, got_f32);
+        defer allocator.free(got_f64);
+        const st = v2ComputeCosF64(got_f64, ref);
+        if (st.nan_count != 0 or st.cos < 0.999 or st.rel_l2 > 0.05) {
+            try out.print("[FAIL] fitq2 twopass unrot {s}: cos={d:.6} rel={d:.6} nan={d}\n", .{ code.name(), st.cos, st.rel_l2, st.nan_count });
+            return error.VerificationFailed;
+        }
+
+        // Case B: split_k=2 + splitk_reduce_unrot + v4_lo/v4_hi decode_to_i8 on fq3p5/fq6.
+        if (code == .fq3p5 or code == .fq6) {
+            const v4_dec = if (code == .fq3p5) fk.v4_lo.decode_to_i8 else fk.v4_hi.decode_to_i8;
+            // Chunked decode: r0=0 (128 rows) and r0=128 (128 rows).
+            for ([_]u32{ 0, 128 }) |r0| {
+                const dc = abi.Hix2Fitq2DecodeToI8Args{
+                    .desc_va = mat.desc_dev.va,
+                    .out_i8_va = w_i8_dev.va,
+                    .r0 = r0,
+                    .ns = 128,
+                    .n_kt = k_cols / 16,
+                    ._pad = 0,
+                };
+                try device.submitKernel(q, v4_dec, .{ fitq2_twopass.decodeGridX(128, k_cols / 16), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dc), null);
+                const ms = abi.Hix2Fitq2I8GemmA8Args{
+                    .x_i8_va = x_i8_dev.va,
+                    .x_sc_va = x_sc_dev.va,
+                    .x_sum_va = x_sum_dev.va,
+                    .w_i8_va = w_i8_dev.va,
+                    .eff_scale_va = fitq2_twopass.effScaleVa(mat.desc_host.eff_scale_va, r0),
+                    .out_signs_va = 0,
+                    .out_va = part_dev.va,
+                    .M = m_tokens,
+                    .ns = 128,
+                    .K = k_cols,
+                    .out_stride = 128,
+                    .shift_c = shift_c,
+                    .unit = unit,
+                    .flags = abi.HIX2_FITQ2_I8_GEMM_FLAG_OUT_F32,
+                    .split_k = 2,
+                };
+                try device.submitKernel(q, fk.i8_gemm_a8_bm64_bn128_splitk, .{ fitq2_twopass.gemmGridX(m_tokens), 1, 2 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ms), null);
+                const ur = abi.Hix2FitqSplitKReduceUnrotArgs{
+                    .partial_va = part_dev.va,
+                    .eff_scale_va = fitq2_twopass.effScaleVa(mat.desc_host.eff_scale_va, r0),
+                    .out_signs_va = fitq2_twopass.outSignsVa(mat.desc_host.out_signs_va, r0),
+                    .out_va = fitq2_twopass.outVaOffset(out_dev.va, r0, true),
+                    .m_tokens = m_tokens,
+                    .r_total = 128,
+                    .out_stride = n_rows,
+                    .split_k = 2,
+                    .rot_out = 128,
+                    .out_f32 = 1,
+                };
+                try device.submitKernel(q, fk.splitk_reduce_unrot, .{ 1, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur), null);
+            }
+            try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+            try device.waitSignal(q, sig, 5_000_000_000);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_f32), .{ .va = out_dev.va, .offset = out_dev.offset, .size = got_f32.len * @sizeOf(f32) });
+            const got_sk_f64 = try v2F32ToF64Slice(allocator, got_f32);
+            defer allocator.free(got_sk_f64);
+            const st_sk = v2ComputeCosF64(got_sk_f64, ref);
+            if (st_sk.nan_count != 0 or st_sk.cos < 0.999 or st_sk.rel_l2 > 0.05) {
+                try out.print("[FAIL] fitq2 twopass chunked splitk v4 {s}: cos={d:.6} rel={d:.6} nan={d}\n", .{ code.name(), st_sk.cos, st_sk.rel_l2, st_sk.nan_count });
+                return error.VerificationFailed;
+            }
+        }
+    }
+    try out.print("[PASS] fitq2 twopass decode_to_i8 + i8_gemm_a8_bm64_bn128 (all 15 codes + fused unrot128 + chunked split_k v4)\n", .{});
+}
+
+fn testFitq2MetalNaxTwoPassParityCase(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    fk: types.Fitq2Kernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    if (!fk.has_metal_nax_twopass) return;
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    const m_tokens: u32 = 73;
+    const n_rows: u32 = 256;
+    const k_cols: u32 = 512;
+    const k_blk: u32 = k_cols / 128;
+
+    const x_f16 = try allocator.alloc(u16, @as(usize, m_tokens) * k_cols);
+    defer allocator.free(x_f16);
+    v2FillRandF16(x_f16, 0xF280_1234);
+    const x_f16_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(x_f16), 256);
+    const x_i8_dev = try arena.alloc(@as(usize, m_tokens) * k_cols, 256);
+    const x_sc_dev = try arena.alloc(@as(usize, m_tokens) * k_blk * @sizeOf(f32), 256);
+    const x_sum_dev = try arena.alloc(@as(usize, m_tokens) * k_blk * @sizeOf(i32), 256);
+    const w_i8_dev = try arena.alloc(@as(usize, n_rows) * k_cols, 256);
+    const out_dev = try arena.alloc(@as(usize, m_tokens) * n_rows * @sizeOf(f32), 256);
+    const got_f32 = try allocator.alloc(f32, @as(usize, m_tokens) * n_rows);
+    defer allocator.free(got_f32);
+
+    for (ALL_V2_CODES, 0..) |code, ci| {
+        const mat = try buildSyntheticFitq2Matrix(allocator, device, arena, code, n_rows, k_cols, 128, 128, 0xF281_0000 + @as(u32, @intCast(ci)));
+        defer mat.deinit(allocator);
+        const dec_kern = fk.forCodeDecodeToI8(mat.desc_host.code) orelse return error.VerificationFailed;
+        const qa = abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_f16_dev.va,
+            .sign_in_va = mat.desc_host.sign_in_va,
+            .out_i8_va = x_i8_dev.va,
+            .out_sc_va = x_sc_dev.va,
+            .out_sum_va = x_sum_dev.va,
+            .n_rows = m_tokens,
+            .k_cols = k_cols,
+            .rot_in = 128,
+            .x_stride = k_cols,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+            ._pad = 0,
+        };
+        try device.submitKernel(q, fk.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qa), null);
+        const ref = try refFitq2MatmulF64(allocator, x_f16, mat.w_unrot_f32, m_tokens, n_rows, k_cols);
+        defer allocator.free(ref);
+
+        const da = abi.Hix2Fitq2DecodeToI8Args{
+            .desc_va = mat.desc_dev.va,
+            .out_i8_va = w_i8_dev.va,
+            .r0 = 0,
+            .ns = n_rows,
+            .n_kt = k_cols / 16,
+            ._pad = 0,
+        };
+        try device.submitKernel(q, dec_kern, .{ fitq2_twopass.metalDecodeGridX(k_cols / 16), fitq2_twopass.metalDecodeGridY(n_rows), 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&da), null);
+
+        // bm64_bn128 with fused unrot128
+        const ma64 = abi.Hix2FitqGemmA8Args{
+            .x_i8_va = x_i8_dev.va,
+            .x_sc_va = x_sc_dev.va,
+            .x_sum_va = x_sum_dev.va,
+            .sorted_ids_va = w_i8_dev.va,
+            .cta_info_va = 0,
+            .num_ctas_va = 0,
+            .descs_va = mat.desc_dev.va,
+            .out_va = out_dev.va,
+            .pairs = m_tokens,
+            .x_src_div = 1,
+            .out_stride = n_rows,
+            .expert_mod = 1,
+            .out_f32 = 1,
+            .split_k = abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT,
+        };
+        try device.submitKernel(q, fk.pf_nax_i8_bm64_bn128, .{ fitq2_twopass.metalGemmGridX(m_tokens), fitq2_twopass.metalGemmGridY(n_rows), 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ma64), null);
+        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+        try device.waitSignal(q, sig, 5_000_000_000);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_f32), .{ .va = out_dev.va, .offset = out_dev.offset, .size = got_f32.len * @sizeOf(f32) });
+        const got_f64 = try v2F32ToF64Slice(allocator, got_f32);
+        defer allocator.free(got_f64);
+        const st64 = v2ComputeCosF64(got_f64, ref);
+        if (st64.nan_count != 0 or st64.cos < 0.999 or st64.rel_l2 > 0.05) {
+            try out.print("[FAIL] fitq2 metal twopass bm64 {s}: cos={d:.6} rel={d:.6} nan={d}\n", .{ code.name(), st64.cos, st64.rel_l2, st64.nan_count });
+            return error.VerificationFailed;
+        }
+
+        // bm32_bn128_unrot on M=37 (also test v4_lo/v4_hi decode_to_i8 on fq3p5/fq6)
+        if (code == .fq3p5 or code == .fq6) {
+            const v4_dec = if (code == .fq3p5) fk.v4_lo.decode_to_i8 else fk.v4_hi.decode_to_i8;
+            try device.submitKernel(q, v4_dec, .{ fitq2_twopass.metalDecodeGridX(k_cols / 16), fitq2_twopass.metalDecodeGridY(n_rows), 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&da), null);
+        }
+        const m32: u32 = 37;
+        var ma32 = ma64;
+        ma32.pairs = m32;
+        try device.submitKernel(q, fk.pf_nax_i8_bm32_bn128_unrot, .{ fitq2_twopass.metalGemmGridX(m32), fitq2_twopass.metalGemmGridY(n_rows), 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ma32), null);
+        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+        try device.waitSignal(q, sig, 5_000_000_000);
+        const got32_len = @as(usize, m32) * n_rows;
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_f32[0..got32_len]), .{ .va = out_dev.va, .offset = out_dev.offset, .size = got32_len * @sizeOf(f32) });
+        const got32_f64 = try v2F32ToF64Slice(allocator, got_f32[0..got32_len]);
+        defer allocator.free(got32_f64);
+        const st32 = v2ComputeCosF64(got32_f64, ref[0..got32_len]);
+        if (st32.nan_count != 0 or st32.cos < 0.999 or st32.rel_l2 > 0.05) {
+            try out.print("[FAIL] fitq2 metal twopass bm32_unrot {s}: cos={d:.6} rel={d:.6} nan={d}\n", .{ code.name(), st32.cos, st32.rel_l2, st32.nan_count });
+            return error.VerificationFailed;
+        }
+    }
+    try out.print("[PASS] fitq2 metal twopass decode_to_i8 + pf_nax_i8_bm{{32,64}}_bn128 (all 15 codes + fused unrot128 + v4_lo/v4_hi)\n", .{});
 }
 
 fn benchFitq2StageAHotKernels(

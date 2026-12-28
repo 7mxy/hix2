@@ -313,12 +313,10 @@ pub const GlimmerSoloSpecRuntime = struct {
 
     pub fn deinit(self: *GlimmerSoloSpecRuntime, device: hal.DeviceHAL) void {
         if (self.prev_draft_logits_host.len > 0) {
-            for (self.prev_draft_logits_host) |sl| {
-                if (sl.len > 0) self.allocator.free(sl);
-            }
+            for (self.prev_draft_logits_host) |*sl| spec.driver.freeHostF32Buf(self.allocator, sl);
             self.allocator.free(self.prev_draft_logits_host);
         }
-        if (self.cur_logits_host.len > 0) self.allocator.free(self.cur_logits_host);
+        spec.driver.freeHostF32Buf(self.allocator, &self.cur_logits_host);
         self.verify_scratch.deinit(self.allocator);
         self.allocator.free(self.slots);
         self.allocator.free(self.layers);
@@ -647,8 +645,7 @@ pub const GlimmerSoloSpecRuntime = struct {
             }
         }
 
-        for (0..n_acc) |i| out_emitted[i] = packed_toks[1 + i];
-        out_emitted[n_acc] = bonus_or_fix;
+        _ = spec.driver.copyEmittedTokens(packed_toks[1..ver_len], n_acc, bonus_or_fix, out_emitted);
         const full_accept = (k_live > 0 and n_acc == k_live);
         self.stats.recordStep(k_live, n_acc, full_accept);
 

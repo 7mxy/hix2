@@ -51,6 +51,8 @@ pub const EngineConfig = struct {
     use_mtp: bool = true,
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_max_k: u32 = 0, // optional cap (0 = auto / mc.mtp_depth)
+    solospec_adapter_spec: ?[]const u8 = null,
+    solospec_block_mode: spec.SoloSpecBlockMode = .auto,
     no_vision: bool = false,
     has_vcn_jpeg: bool = true,
     mtp_swap_order: bool = true,
@@ -4204,4 +4206,25 @@ test "Mistral5 engine and runner semantic closure" {
     std.testing.refAllDecls(Mistral5Engine);
     std.testing.refAllDecls(runner_mod.Runner);
     std.testing.refAllDecls(weights_mod);
+}
+
+test "Mistral5 FITQ 2.0 VRAM breakdown tracks MoE pager pool and Metal kernel bundle" {
+    const mc = model_config.defaultsForArch(.mistral5);
+    const info = weights_mod.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .fitq2,
+        .has_vision = false,
+        .has_mtp = true,
+        .n_gdp = 1,
+        .n_dsa = 1,
+        .n_moe = 2,
+        .weights_bytes_per_rank = 16 * 1024 * 1024 * 1024,
+        .mtp_weights_bytes_per_rank = 512 * 1024 * 1024,
+        .non_moe_weights_bytes_per_rank = 4 * 1024 * 1024 * 1024,
+        .max_moe_page_bytes = 64 * 1024 * 1024,
+        .vis_weights_bytes = 0,
+    };
+    const br = estimateVramBreakdown(&info, .{ .max_seq_len = 65_536, .max_active_seqs = 2, .moe_offload_vram_mb = 2048 }, 1);
+    try std.testing.expectEqual(@as(u64, 2048 * 1024 * 1024), br.moe_offload_vram_bytes);
+    try std.testing.expect(br.weights_bytes >= br.moe_offload_vram_bytes);
 }

@@ -929,8 +929,24 @@ pub const Hy41Weights = struct {
             );
         }
         var count: u32 = 0;
-        for (&self.engram_tables) |*slot| {
-            if (slot.* != null) count += 1;
+        var threads: [hy_cfg.MAX_ENGRAM_LAYERS]?std.Thread = @splat(null);
+        for (&self.engram_tables, 0..) |*slot, i| {
+            if (slot.*) |*tbl| {
+                count += 1;
+                const Ctx = struct {
+                    fn run(t: *hy_engram.DiskEngramTable) void {
+                        t.preloadToPageCache();
+                    }
+                };
+                threads[i] = std.Thread.spawn(.{}, Ctx.run, .{tbl}) catch null;
+                if (threads[i] == null) tbl.preloadToPageCache();
+            }
+        }
+        for (&threads) |*th| {
+            if (th.*) |t| {
+                t.join();
+                th.* = null;
+            }
         }
         self.num_engram_tables = count;
     }

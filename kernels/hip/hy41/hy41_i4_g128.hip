@@ -331,7 +331,7 @@ __device__ __forceinline__ void hy41_i4_g128_grouped_2d(
             __syncthreads();
 
             if (tm * 4u < tn) {
-                #pragma unroll
+                #pragma unroll 1
                 for (uint32_t kp = 0u; kp < 16u; ++kp) {
                     const uint32_t x0 = s_x_h2[kp][tm * 4u + 0u];
                     const uint32_t x1 = s_x_h2[kp][tm * 4u + 1u];
@@ -612,5 +612,497 @@ void hix2_hy41_moe_router_topk16(Hix2Hy41MoeRouterArgs a) {
         const float denom = (a.norm_topk != 0u) ? (w_sum + 1.0e-20f) : 1.0f;
         const float mult = a.scaling_factor / denom;
         for (uint32_t k = 0u; k < a.top_k; ++k) out_w[k] *= mult;
+    }
+}
+
+// ---------- Wave 2 (sdot4 BM64): Zero-bias even/odd INT4->INT8 grouped MoE ----------
+// Packed activation buffer layout at `x_va` (for `M_rows` rows, `n_groups = k_in / 128`):
+//   off_sc  = align256(M_rows * k_in)
+//   off_sum = off_sc + align256(M_rows * n_groups * 4)
+//   x_q[m, wi]   = uint2{even_i8x4, odd_i8x4} at `x_va + (m * n_words + wi) * 8`
+//   sc_x[m, g]   = float                      at `x_va + off_sc + (m * n_groups + g) * 4`
+//   sum_x[m, g]  = int32_t                    at `x_va + off_sum + (m * n_groups + g) * 4`
+// Identity: sum_k (w_k - 8) * x_k = sdot4(w_even, x_even) + sdot4(w_odd, x_odd) - 8 * sum_x.
+
+namespace {
+
+__device__ __forceinline__ uint64_t hy41_align256(uint64_t v) {
+    return (v + 255ull) & ~255ull;
+}
+
+__device__ __forceinline__ uint32_t hy41_pack_i8x4(int32_t a, int32_t b, int32_t c, int32_t d) {
+    return (static_cast<uint32_t>(a) & 0xFFu) |
+           ((static_cast<uint32_t>(b) & 0xFFu) << 8) |
+           ((static_cast<uint32_t>(c) & 0xFFu) << 16) |
+           ((static_cast<uint32_t>(d) & 0xFFu) << 24);
+}
+
+__device__ __forceinline__ int32_t hy41_q_i8_rn(float v, float inv_sc) {
+    const float q = rintf(v * inv_sc);
+    const float qc = fminf(fmaxf(q, -127.0f), 127.0f);
+    return static_cast<int32_t>(qc);
+}
+
+__device__ __forceinline__ float hy41_half16_max(float v) {
+    v = fmaxf(v, hix2_shfl_xor_f32<8>(v));
+    v = fmaxf(v, hix2_shfl_xor_f32<4>(v));
+    v = fmaxf(v, hix2_shfl_xor_f32<2>(v));
+    v = fmaxf(v, hix2_shfl_xor_f32<1>(v));
+    return v;
+}
+
+__device__ __forceinline__ int32_t hy41_half16_sum_i32(int32_t v) {
+    v += static_cast<int32_t>(hix2_shfl_xor_u32<8>(static_cast<uint32_t>(v)));
+    v += static_cast<int32_t>(hix2_shfl_xor_u32<4>(static_cast<uint32_t>(v)));
+    v += static_cast<int32_t>(hix2_shfl_xor_u32<2>(static_cast<uint32_t>(v)));
+    v += static_cast<int32_t>(hix2_shfl_xor_u32<1>(static_cast<uint32_t>(v)));
+    return v;
+}
+
+}  // namespace
+
+// Quantize FP16 [m_tokens, k_in] -> even/odd INT8x4 + fp32 scale + int32 sum per 128-elem group.
+// Zero LDS, zero barriers, 100% Wave32 (2 groups per wave, 8 groups per CTA).
+// Grid: ((n_groups + 7) / 8, m_tokens, 1), Block: (128, 1, 1)
+extern "C" __global__ __launch_bounds__(128)
+void hix2_hy41_i4_quant_x_g128(Hix2Hy41I4G128Args a) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t g_local = tid >> 4;   // 0..7
+    const uint32_t wi_in_g = tid & 15u;  // 0..15 (8 elems each = 128)
+    const uint32_t n_groups = (a.k_in + 127u) >> 7;
+    const uint32_t n_words = (a.k_in + 7u) >> 3;
+    const uint32_t g = static_cast<uint32_t>(blockIdx.x) * 8u + g_local;
+    const uint32_t m = static_cast<uint32_t>(blockIdx.y);
+    if (m >= a.m_tokens || g >= n_groups) return;
+
+    const uint32_t k_off = (g << 7) + (wi_in_g << 3);
+    G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(m) * a.k_in;
+
+    float xf[8];
+    float amax = 0.0f;
+    if (k_off + 8u <= a.k_in) {
+        const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_row + k_off);
+        const uint32_t w[4] = { xv.x, xv.y, xv.z, xv.w };
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const float f0 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(w[i] & 0xFFFFu));
+            const float f1 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(w[i] >> 16));
+            xf[2u * i + 0u] = f0;
+            xf[2u * i + 1u] = f1;
+            amax = fmaxf(amax, fmaxf(fabsf(f0), fabsf(f1)));
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t k = k_off + i;
+            const float fv = (k < a.k_in) ? hix2_kir::f16_bits_to_f32(x_row[k]) : 0.0f;
+            xf[i] = fv;
+            amax = fmaxf(amax, fabsf(fv));
+        }
+    }
+
+    const float g_max = hy41_half16_max(amax);
+    const float sc = (g_max > 0.0f) ? (g_max * (1.0f / 127.0f)) : 0.0f;
+    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+
+    int32_t q[8];
+    int32_t sloc = 0;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const int32_t qi = (inv_sc > 0.0f) ? hy41_q_i8_rn(xf[i], inv_sc) : 0;
+        q[i] = qi;
+        sloc += qi;
+    }
+    const int32_t s_tot = hy41_half16_sum_i32(sloc);
+
+    const uint64_t m_rows = static_cast<uint64_t>(a.m_tokens);
+    const uint64_t off_sc = hy41_align256(m_rows * n_words * 8ull);
+    const uint64_t off_sum = off_sc + hy41_align256(m_rows * n_groups * 4ull);
+    G_PTR(uint2) q_dst = reinterpret_cast<G_PTR(uint2)>(a.out_va);
+    const uint32_t wi = (g << 4) + wi_in_g;
+    if (wi < n_words) {
+        q_dst[static_cast<uint64_t>(m) * n_words + wi] = make_uint2(
+            hy41_pack_i8x4(q[0], q[2], q[4], q[6]),
+            hy41_pack_i8x4(q[1], q[3], q[5], q[7]));
+    }
+    if (wi_in_g == 0u) {
+        reinterpret_cast<G_PTR(float)>(a.out_va + off_sc)[static_cast<uint64_t>(m) * n_groups + g] = sc;
+        reinterpret_cast<G_PTR(int32_t)>(a.out_va + off_sum)[static_cast<uint64_t>(m) * n_groups + g] = s_tot;
+    }
+}
+
+namespace {
+
+// Fast BM=64 x BN=64 Wave32 sdot4 grouped INT4 g128 tile (4x4 outputs/thread, K_SUB=64).
+// Uses zero-conflict ds_read_b128 along N/M (s_x[16][64], s_w[16][64], zero padding needed!),
+// half as many barriers as K_SUB=32, branchless zero-bias even/odd unpack (2 ALU ops/word).
+// When XIsG64 = true, reads per-64-channel activation scale/sum (`2 * n_groups` per row)
+// emitted by fused moe_gate_up_sdot4 epilogue (eliminates full moe_gu HBM write/read + quant launch!).
+template <bool XIsG64 = false>
+__device__ __forceinline__ void hy41_i4_g128_grouped_sdot4_64x64(
+    G_CPTR(uint32_t) w_e,
+    G_CPTR(uint16_t) s_e,
+    uint32_t row_off,
+    G_CPTR(uint2) xq_base,
+    G_CPTR(float) xsc_base,
+    G_CPTR(int32_t) xsum_base,
+    uint32_t n_out,
+    uint32_t k_in,
+    uint32_t n0,
+    uint32_t tn,
+    uint32_t tid,
+    const uint32_t s_tok[64],
+    uint32_t s_x[16][64],
+    uint32_t s_w[16][64],
+    float s_xsc[64],
+    int32_t s_xsum[64],
+    float out_acc[4][4]) {
+    const uint32_t tm = tid >> 4;   // 0..15 (tokens tm*4..tm*4+3)
+    const uint32_t tc = tid & 15u;  // 0..15 (cols n0 + tc*4..tc*4+3)
+    const uint32_t n_words = (k_in + 7u) >> 3;
+    const uint32_t n_groups = (k_in + 127u) >> 7;
+
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) out_acc[i][j] = 0.0f;
+    }
+
+    const uint32_t r_ld = tid >> 2;   // 0..63
+    const uint32_t kw_ld = tid & 3u;  // 0..3 (each loads uint2x2 / 2 INT4 words = 16 elems!)
+    const uint32_t gn_w = n0 + r_ld;
+
+    for (uint32_t g = 0u; g < n_groups; ++g) {
+        if constexpr (!XIsG64) {
+            if (tid < 64u) {
+                if (tid < tn) {
+                    const uint64_t xoff = static_cast<uint64_t>(s_tok[tid]) * n_groups + g;
+                    s_xsc[tid] = xsc_base[xoff];
+                    s_xsum[tid] = xsum_base[xoff];
+                } else {
+                    s_xsc[tid] = 0.0f;
+                    s_xsum[tid] = 0;
+                }
+            }
+        }
+        float sw_reg[4];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t gn = n0 + tc * 4u + j;
+            sw_reg[j] = (gn < n_out)
+                ? hix2_bf16_bits2f(s_e[static_cast<uint64_t>(row_off + gn) * n_groups + g])
+                : 0.0f;
+        }
+
+        int32_t g_acc[4][4];
+        if constexpr (!XIsG64) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) g_acc[i][j] = 0;
+            }
+        }
+
+        const uint32_t wi_grp = g << 4;
+
+        // 2 sub-tiles of K_SUB=64 (8 INT4 words = 16 int8x4 words per row).
+        // Each thread loads 2 uint2s (16B X) + 1 uint2 (8B W = 2 INT4 words = 16 nibbles)!
+        #pragma unroll 1
+        for (uint32_t sub = 0u; sub < 2u; ++sub) {
+            if constexpr (XIsG64) {
+                if (tid < 64u) {
+                    if (tid < tn) {
+                        const uint64_t xoff = static_cast<uint64_t>(s_tok[tid]) * (n_groups * 2u) + g * 2u + sub;
+                        s_xsc[tid] = xsc_base[xoff];
+                        s_xsum[tid] = xsum_base[xoff];
+                    } else {
+                        s_xsc[tid] = 0.0f;
+                        s_xsum[tid] = 0;
+                    }
+                }
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) g_acc[i][j] = 0;
+                }
+            }
+            const uint32_t wi0 = wi_grp + (sub << 3) + (kw_ld << 1);
+            if (r_ld < tn && wi0 + 1u < n_words) {
+                const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(xq_base + static_cast<uint64_t>(s_tok[r_ld]) * n_words + wi0);
+                s_x[kw_ld * 4u + 0u][r_ld] = xv.x;
+                s_x[kw_ld * 4u + 1u][r_ld] = xv.y;
+                s_x[kw_ld * 4u + 2u][r_ld] = xv.z;
+                s_x[kw_ld * 4u + 3u][r_ld] = xv.w;
+            } else {
+                s_x[kw_ld * 4u + 0u][r_ld] = 0u;
+                s_x[kw_ld * 4u + 1u][r_ld] = 0u;
+                s_x[kw_ld * 4u + 2u][r_ld] = 0u;
+                s_x[kw_ld * 4u + 3u][r_ld] = 0u;
+            }
+
+            uint2 wv = make_uint2(0u, 0u);
+            if (gn_w < n_out && wi0 + 1u < n_words) {
+                const hix2_kir::kir_u32x2 tmp = hix2_kir::kir_load_u32x2_slc(
+                    reinterpret_cast<G_CPTR(hix2_kir::kir_u32x2)>(w_e + static_cast<uint64_t>(row_off + gn_w) * n_words + wi0));
+                wv = make_uint2(tmp[0], tmp[1]);
+            }
+            s_w[kw_ld * 4u + 0u][r_ld] = wv.x & 0x0F0F0F0Fu;
+            s_w[kw_ld * 4u + 1u][r_ld] = (wv.x >> 4) & 0x0F0F0F0Fu;
+            s_w[kw_ld * 4u + 2u][r_ld] = wv.y & 0x0F0F0F0Fu;
+            s_w[kw_ld * 4u + 3u][r_ld] = (wv.y >> 4) & 0x0F0F0F0Fu;
+            __syncthreads();
+
+            if (tm * 4u < tn) {
+                #pragma unroll 1
+                for (uint32_t kp = 0u; kp < 16u; ++kp) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(&s_x[kp][tm * 4u]);
+                    const uint4 wv4 = *reinterpret_cast<const uint4*>(&s_w[kp][tc * 4u]);
+                    g_acc[0][0] = hix2_kir::kir_dot4_i8(xv.x, wv4.x, g_acc[0][0]);
+                    g_acc[0][1] = hix2_kir::kir_dot4_i8(xv.x, wv4.y, g_acc[0][1]);
+                    g_acc[0][2] = hix2_kir::kir_dot4_i8(xv.x, wv4.z, g_acc[0][2]);
+                    g_acc[0][3] = hix2_kir::kir_dot4_i8(xv.x, wv4.w, g_acc[0][3]);
+                    g_acc[1][0] = hix2_kir::kir_dot4_i8(xv.y, wv4.x, g_acc[1][0]);
+                    g_acc[1][1] = hix2_kir::kir_dot4_i8(xv.y, wv4.y, g_acc[1][1]);
+                    g_acc[1][2] = hix2_kir::kir_dot4_i8(xv.y, wv4.z, g_acc[1][2]);
+                    g_acc[1][3] = hix2_kir::kir_dot4_i8(xv.y, wv4.w, g_acc[1][3]);
+                    g_acc[2][0] = hix2_kir::kir_dot4_i8(xv.z, wv4.x, g_acc[2][0]);
+                    g_acc[2][1] = hix2_kir::kir_dot4_i8(xv.z, wv4.y, g_acc[2][1]);
+                    g_acc[2][2] = hix2_kir::kir_dot4_i8(xv.z, wv4.z, g_acc[2][2]);
+                    g_acc[2][3] = hix2_kir::kir_dot4_i8(xv.z, wv4.w, g_acc[2][3]);
+                    g_acc[3][0] = hix2_kir::kir_dot4_i8(xv.w, wv4.x, g_acc[3][0]);
+                    g_acc[3][1] = hix2_kir::kir_dot4_i8(xv.w, wv4.y, g_acc[3][1]);
+                    g_acc[3][2] = hix2_kir::kir_dot4_i8(xv.w, wv4.z, g_acc[3][2]);
+                    g_acc[3][3] = hix2_kir::kir_dot4_i8(xv.w, wv4.w, g_acc[3][3]);
+                }
+                if constexpr (XIsG64) {
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        const float sx = s_xsc[tm * 4u + i];
+                        const int32_t bias_i = 8 * s_xsum[tm * 4u + i];
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 4u; ++j) {
+                            const float corrected = static_cast<float>(g_acc[i][j] - bias_i);
+                            out_acc[i][j] = fmaf(corrected, sx * sw_reg[j], out_acc[i][j]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if constexpr (!XIsG64) {
+            if (tm * 4u < tn) {
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const float sx = s_xsc[tm * 4u + i];
+                    const int32_t bias_i = 8 * s_xsum[tm * 4u + i];
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        const float corrected = static_cast<float>(g_acc[i][j] - bias_i);
+                        out_acc[i][j] = fmaf(corrected, sx * sw_reg[j], out_acc[i][j]);
+                    }
+                }
+            }
+            // Prevent next g iteration (tid < 64) from overwriting s_xsc/s_xsum while other waves read them.
+            __syncthreads();
+        }
+    }
+}
+
+}  // namespace
+
+// Grouped active-expert gate_up + asymmetric SwiGLU (BM=64 x BN=64 Wave32 sdot4).
+// Reuses hy41_i4_g128_grouped_sdot4_64x64 for gate & up sequentially via 8 KB LDS s_g
+// so VGPR stays ~98 (<= 128 cap, 2x higher occupancy than fused 134-VGPR path).
+// When top_k is packed with g64 fused quant (out_va == moe_guq), skips writing FP16
+// moe_gu completely and emits even/odd INT8x4 + per-64-channel scale/sum directly!
+// Grid: ((n_out + 63) / 64, ep_expert_count, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_i4_g128_moe_gate_up_sdot4(Hix2Hy41I4G128Args a) {
+    constexpr float kSwigluLimit = 10.0f;
+    const uint32_t e_local = static_cast<uint32_t>(blockIdx.y);
+    if (e_local >= a.ep_expert_count) return;
+
+    G_CPTR(uint32_t) meta = reinterpret_cast<G_CPTR(uint32_t)>(a.topk_weight_va);
+    const uint32_t cnt = meta[e_local];
+    if (cnt == 0u) return;
+    const uint32_t off = meta[a.ep_expert_count + e_local];
+    G_CPTR(uint32_t) sorted_slot = meta + 2u * a.ep_expert_count + off;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t tm = tid >> 4;
+    const uint32_t tc = tid & 15u;
+    const uint32_t n0 = static_cast<uint32_t>(blockIdx.x) * 64u;
+    const uint32_t n_words = (a.k_in + 7u) >> 3;
+    const uint32_t n_groups = (a.k_in + 127u) >> 7;
+    const uint64_t m_rows = static_cast<uint64_t>(a.m_tokens);
+    const uint64_t off_sc = hy41_align256(m_rows * n_words * 8ull);
+    const uint64_t off_sum = off_sc + hy41_align256(m_rows * n_groups * 4ull);
+
+    G_CPTR(uint32_t) w_e = reinterpret_cast<G_CPTR(uint32_t)>(a.w_packed_va) +
+        static_cast<uint64_t>(e_local) * (2u * a.n_out) * n_words;
+    G_CPTR(uint16_t) s_e = reinterpret_cast<G_CPTR(uint16_t)>(a.w_scale_bf16_va) +
+        static_cast<uint64_t>(e_local) * (2u * a.n_out) * n_groups;
+    G_CPTR(uint2) xq_base = reinterpret_cast<G_CPTR(uint2)>(a.x_va);
+    G_CPTR(float) xsc_base = reinterpret_cast<G_CPTR(float)>(a.x_va + off_sc);
+    G_CPTR(int32_t) xsum_base = reinterpret_cast<G_CPTR(int32_t)>(a.x_va + off_sum);
+
+    // Output is ALWAYS fused even/odd INT8x4 g64 layout for moe_down_sdot4!
+    const uint32_t out_n_words = (a.n_out + 7u) >> 3;
+    const uint32_t out_n_g64 = (a.n_out + 63u) >> 6;
+    const uint64_t out_m_rows = static_cast<uint64_t>(a.m_tokens) * a.top_k;
+    const uint64_t out_off_sc = hy41_align256(out_m_rows * out_n_words * 8ull);
+    const uint64_t out_off_sum = out_off_sc + hy41_align256(out_m_rows * out_n_g64 * 4ull);
+    G_PTR(uint2) out_q = reinterpret_cast<G_PTR(uint2)>(a.out_va);
+    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_va + out_off_sc);
+    G_PTR(int32_t) out_sum = reinterpret_cast<G_PTR(int32_t)>(a.out_va + out_off_sum);
+    const uint32_t g64_idx = n0 >> 6;
+
+    __shared__ uint32_t s_slot[64];
+    __shared__ uint32_t s_tok[64];
+    __shared__ __attribute__((aligned(16))) uint32_t s_x[16][64];
+    __shared__ __attribute__((aligned(16))) uint32_t s_w[16][64];
+    __shared__ float s_xsc[64];
+    __shared__ int32_t s_xsum[64];
+    __shared__ uint16_t s_g[64][64];
+
+    for (uint32_t t0 = 0u; t0 < cnt; t0 += 64u) {
+        const uint32_t tn = ((cnt - t0) < 64u) ? (cnt - t0) : 64u;
+        if (tid < tn) {
+            const uint32_t sl = sorted_slot[t0 + tid];
+            s_slot[tid] = sl;
+            s_tok[tid] = sl / a.top_k;
+        }
+        __syncthreads();
+
+        float acc[4][4];
+        hy41_i4_g128_grouped_sdot4_64x64<false>(
+            w_e, s_e, 0u, xq_base, xsc_base, xsum_base,
+            a.n_out, a.k_in, n0, tn, tid, s_tok, s_x, s_w, s_xsc, s_xsum, acc);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t t = tm * 4u + i;
+            if (t >= tn) continue;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const float gc = fmaxf(fminf(acc[i][j], kSwigluLimit), -60.0f);
+                s_g[t][tc * 4u + j] = hix2_kir::f32_to_f16_bits_rn(gc);
+            }
+        }
+        __syncthreads();
+
+        hy41_i4_g128_grouped_sdot4_64x64<false>(
+            w_e, s_e, a.n_out, xq_base, xsc_base, xsum_base,
+            a.n_out, a.k_in, n0, tn, tid, s_tok, s_x, s_w, s_xsc, s_xsum, acc);
+        // Fused SwiGLU + g64 even/odd INT8x4 quantization (zero extra barriers, zero extra LDS!).
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t t = tm * 4u + i;
+            float yf[4];
+            float amax = 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t gn = n0 + tc * 4u + j;
+                float y = 0.0f;
+                if (t < tn && gn < a.n_out) {
+                    const float gc = hix2_kir::f16_bits_to_f32(s_g[t][tc * 4u + j]);
+                    const float uc = fminf(fmaxf(acc[i][j], -kSwigluLimit), kSwigluLimit);
+                    y = hix2_kir::silu_f32(gc) * uc;
+                }
+                yf[j] = y;
+                amax = fmaxf(amax, fabsf(y));
+            }
+            const float g_max = hy41_half16_max(amax);
+            const float sc = (g_max > 0.0f) ? (g_max * (1.0f / 127.0f)) : 0.0f;
+            const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            const int32_t q0 = (inv_sc > 0.0f) ? hy41_q_i8_rn(yf[0], inv_sc) : 0;
+            const int32_t q1 = (inv_sc > 0.0f) ? hy41_q_i8_rn(yf[1], inv_sc) : 0;
+            const int32_t q2 = (inv_sc > 0.0f) ? hy41_q_i8_rn(yf[2], inv_sc) : 0;
+            const int32_t q3 = (inv_sc > 0.0f) ? hy41_q_i8_rn(yf[3], inv_sc) : 0;
+            const int32_t s_tot = hy41_half16_sum_i32(q0 + q1 + q2 + q3);
+            const uint32_t ev_lo = (static_cast<uint32_t>(q0) & 0xFFu) | ((static_cast<uint32_t>(q2) & 0xFFu) << 8);
+            const uint32_t od_lo = (static_cast<uint32_t>(q1) & 0xFFu) | ((static_cast<uint32_t>(q3) & 0xFFu) << 8);
+            const uint32_t ev_peer = hix2_shfl_xor_u32<1>(ev_lo);
+            const uint32_t od_peer = hix2_shfl_xor_u32<1>(od_lo);
+            if (t < tn) {
+                const uint32_t slot = s_slot[t];
+                if ((tc & 1u) == 0u) {
+                    const uint32_t wi = (n0 >> 3) + (tc >> 1);
+                    if (wi < out_n_words) {
+                        out_q[static_cast<uint64_t>(slot) * out_n_words + wi] = make_uint2(
+                            ev_lo | (ev_peer << 16), od_lo | (od_peer << 16));
+                    }
+                }
+                if (tc == 0u) {
+                    out_sc[static_cast<uint64_t>(slot) * out_n_g64 + g64_idx] = sc;
+                    out_sum[static_cast<uint64_t>(slot) * out_n_g64 + g64_idx] = s_tot;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Grouped active-expert down_proj (BM=64 x BN=64 Wave32 sdot4) writing FP32 per-slot [m*top_k, n_out].
+// Reads fused even/odd INT8x4 g64 activations + scale + sum from moe_gate_up_sdot4!
+// Grid: ((n_out + 63) / 64, ep_expert_count, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_i4_g128_moe_down_sdot4(Hix2Hy41I4G128Args a) {
+    const uint32_t e_local = static_cast<uint32_t>(blockIdx.y);
+    if (e_local >= a.ep_expert_count) return;
+
+    G_CPTR(uint32_t) meta = reinterpret_cast<G_CPTR(uint32_t)>(a.topk_weight_va);
+    const uint32_t cnt = meta[e_local];
+    if (cnt == 0u) return;
+    const uint32_t off = meta[a.ep_expert_count + e_local];
+    G_CPTR(uint32_t) sorted_slot = meta + 2u * a.ep_expert_count + off;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t tm = tid >> 4;
+    const uint32_t tc = tid & 15u;
+    const uint32_t n0 = static_cast<uint32_t>(blockIdx.x) * 64u;
+    const uint32_t n_words = (a.k_in + 7u) >> 3;
+    const uint32_t n_groups = (a.k_in + 127u) >> 7;
+    const uint32_t n_g64 = (a.k_in + 63u) >> 6;
+    const uint64_t m_rows = static_cast<uint64_t>(a.m_tokens) * a.top_k;
+    const uint64_t off_sc = hy41_align256(m_rows * n_words * 8ull);
+    const uint64_t off_sum = off_sc + hy41_align256(m_rows * n_g64 * 4ull);
+
+    G_CPTR(uint32_t) w_e = reinterpret_cast<G_CPTR(uint32_t)>(a.w_packed_va) +
+        static_cast<uint64_t>(e_local) * a.n_out * n_words;
+    G_CPTR(uint16_t) s_e = reinterpret_cast<G_CPTR(uint16_t)>(a.w_scale_bf16_va) +
+        static_cast<uint64_t>(e_local) * a.n_out * n_groups;
+    G_CPTR(uint2) xq_base = reinterpret_cast<G_CPTR(uint2)>(a.x_va);
+    G_CPTR(float) xsc_base = reinterpret_cast<G_CPTR(float)>(a.x_va + off_sc);
+    G_CPTR(int32_t) xsum_base = reinterpret_cast<G_CPTR(int32_t)>(a.x_va + off_sum);
+    G_PTR(float) out = reinterpret_cast<G_PTR(float)>(a.out_va);
+
+    __shared__ uint32_t s_slot[64];
+    __shared__ __attribute__((aligned(16))) uint32_t s_x[16][64];
+    __shared__ __attribute__((aligned(16))) uint32_t s_w[16][64];
+    __shared__ float s_xsc[64];
+    __shared__ int32_t s_xsum[64];
+
+    for (uint32_t t0 = 0u; t0 < cnt; t0 += 64u) {
+        const uint32_t tn = ((cnt - t0) < 64u) ? (cnt - t0) : 64u;
+        if (tid < tn) s_slot[tid] = sorted_slot[t0 + tid];
+        __syncthreads();
+
+        float acc[4][4];
+        hy41_i4_g128_grouped_sdot4_64x64<true>(
+            w_e, s_e, 0u, xq_base, xsc_base, xsum_base,
+            a.n_out, a.k_in, n0, tn, tid, s_slot, s_x, s_w, s_xsc, s_xsum, acc);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t t = tm * 4u + i;
+            if (t >= tn) continue;
+            const uint64_t row_o = static_cast<uint64_t>(s_slot[t]) * a.n_out;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t gn = n0 + tc * 4u + j;
+                if (gn < a.n_out) out[row_o + gn] = acc[i][j];
+            }
+        }
+        __syncthreads();
     }
 }

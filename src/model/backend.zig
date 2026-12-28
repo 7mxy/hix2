@@ -40,6 +40,7 @@ pub const ModelInfo = struct {
     moe_topk_trained: u32 = 0,
     moe_token_alpha_active: bool = false,
     is_d1: bool = false,
+    is_audio_gen: bool = false,
     d1_attention: model_config.D1AttentionKind = .causal,
     d1_set_size: u32 = 4,
     d1_codes: u32 = 1,

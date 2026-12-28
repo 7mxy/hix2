@@ -1,6 +1,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const aql_graph = @import("../hal/aql_graph.zig");
+const driver = @import("driver.zig");
 
 /// Records all graph-mutable speculator patch slots for a `Hix2SpecVerifyDesc`
 /// captured at the current `graph.last_ka_off`.
@@ -66,11 +67,7 @@ pub fn applyStepPatchToSlice(
             else => {},
         }
     }
-    if (@import("builtin").cpu.arch == .x86_64) {
-        asm volatile ("sfence" ::: .{ .memory = true });
-    } else {
-        asm volatile ("" ::: .{ .memory = true });
-    }
+    driver.releaseHostFence();
 }
 
 test "patch_table updates Hix2SpecVerifyDesc and Hix2SpecRollbackDesc in place" {

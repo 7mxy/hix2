@@ -2236,18 +2236,14 @@ pub fn computeWeightVramBytesTp(
     return computeWeightVramBytesTpEx(entries, n_routed_experts, offload_moe, tp_world, shard_qsa_kv, true);
 }
 
+pub const STAGE_ENTRY_SPEC = pp_plan.StageEntrySpec{
+    .embed_prefixes = &.{"embed."},
+    .head_prefixes = &.{ "final_hc.", "lm_head." },
+    .layer_prefixes = &.{"L"},
+};
+
 pub fn entryBelongsToStage(name: []const u8, stage: pp_plan.StageSlice) bool {
-    if (std.mem.startsWith(u8, name, "embed.")) return stage.has_embed;
-    if (std.mem.startsWith(u8, name, "final_hc.") or std.mem.startsWith(u8, name, "lm_head.")) return stage.has_head;
-    if (name.len > 2 and name[0] == 'L' and name[1] >= '0' and name[1] <= '9') {
-        var idx_end: usize = 1;
-        while (idx_end < name.len and name[idx_end] >= '0' and name[idx_end] <= '9') : (idx_end += 1) {}
-        if (idx_end < name.len and name[idx_end] == '.') {
-            const l_idx = std.fmt.parseInt(u32, name[1..idx_end], 10) catch return true;
-            return stage.containsLayer(l_idx);
-        }
-    }
-    return true;
+    return pp_plan.entryBelongsToStage(name, stage, STAGE_ENTRY_SPEC);
 }
 
 pub fn computeWeightVramBytesTpEx(

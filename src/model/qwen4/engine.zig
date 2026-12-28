@@ -22,6 +22,7 @@ const ngram = @import("ngram.zig");
 const megakernel = @import("megakernel.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
+const pp_coord = @import("../../sched/pp_coord.zig");
 const p2p_pp = @import("../../hal/p2p_pp.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
 const prof_mod = @import("../../sched/prof.zig");
@@ -4375,6 +4376,97 @@ pub const Qwen4Engine = struct {
 
     pub fn backend(self: *Qwen4Engine) backend_mod.EngineBackend {
         return backend_mod.EngineBackend.from(@This(), self);
+    }
+
+    pub fn setPpChannels(
+        self: *Qwen4Engine,
+        pp_in: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel,
+        pp_out: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel,
+    ) void {
+        self.pp_in = pp_in;
+        self.pp_out = pp_out;
+    }
+
+    fn ppStageRunStep(
+        ptr: *anyopaque,
+        slot_idx: usize,
+        tokens: []const u32,
+        pos_start: u32,
+        do_sample: bool,
+        sampling: api.SamplingParams,
+        pp_seq: u32,
+    ) anyerror!?u32 {
+        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
+        if (slot_idx >= self.slots.len) return error.InvalidSlot;
+        const sl = &self.slots[slot_idx];
+        if (pos_start == 0) {
+            try self.zeroSlotState(sl);
+            sl.generated_count = 0;
+            sl.history.clearRetainingCapacity();
+        }
+        if (self.w.num_ple_layers > 0) {
+            if (sl.history.items.len > pos_start) {
+                sl.history.items.len = pos_start;
+            }
+            try sl.history.appendSlice(self.allocator, tokens);
+        }
+        sl.in_use = true;
+        sl.processed_pos = pos_start;
+        self.pp_seq = if (pp_seq == 0) 1 else pp_seq;
+        if (self.kv_pager != null) {
+            try self.ensureRangeAllRanks(slot_idx, pos_start, tokens.len);
+        }
+        var out_tok: [1]u32 = .{0};
+        const item = [_]types.BatchSeqItem{.{
+            .sl = sl,
+            .tokens = tokens,
+            .pos_start = pos_start,
+            .do_sample = do_sample,
+            .sampling = sampling,
+        }};
+        try forward.forwardBatch(self, &item, &out_tok);
+        sl.processed_pos = pos_start + tokens.len;
+        if (do_sample) {
+            sl.generated_count += 1;
+            return out_tok[0];
+        }
+        return null;
+    }
+
+    fn ppStageResetSlot(ptr: *anyopaque, slot_idx: usize) void {
+        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
+        if (slot_idx >= self.slots.len) return;
+        const sl = &self.slots[slot_idx];
+        sl.in_use = false;
+        sl.processed_pos = 0;
+        sl.generated_count = 0;
+    }
+
+    fn ppStageSnapshotMetrics(ptr: *anyopaque) api.EngineMetricsSnapshot {
+        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
+        return self.snapshotMetrics();
+    }
+
+    fn ppStageModelInfo(ptr: *anyopaque) backend_mod.ModelInfo {
+        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
+        return self.modelInfo();
+    }
+
+    fn ppStageDeinit(ptr: *anyopaque) void {
+        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
+        self.deinit();
+    }
+
+    const pp_stage_vtable = pp_coord.StageHandle.VTable{
+        .runStep = ppStageRunStep,
+        .resetSlot = ppStageResetSlot,
+        .snapshotMetrics = ppStageSnapshotMetrics,
+        .modelInfo = ppStageModelInfo,
+        .deinit = ppStageDeinit,
+    };
+
+    pub fn asPpStage(self: *Qwen4Engine) pp_coord.StageHandle {
+        return .{ .ptr = self, .vtable = &pp_stage_vtable };
     }
 
     pub fn supportsSpotlight(self: *const Qwen4Engine) bool {

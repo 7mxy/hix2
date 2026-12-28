@@ -134,7 +134,7 @@ fn qwen4LoopbackClientFn(ctx: *Qwen4LoopbackCtx) void {
 
 pub fn runQwen4ServerLoopbackCheck(
     allocator: std.mem.Allocator,
-    eng: *Qwen4Engine,
+    eng: anytype,
     tok: ?*const @import("../../loader/tokenizer.zig").BpeTokenizer,
     srv_cfg: io_uring_http.ServerConfig,
     out: anytype,

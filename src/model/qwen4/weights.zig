@@ -27,7 +27,7 @@ const pp_plan = @import("../../sched/pp_plan.zig");
 const fitq_loader = @import("fitq_loader.zig");
 const fitq2_loader = @import("fitq2_loader.zig");
 
-fn isFitq2Pack(pack_path: []const u8) bool {
+pub fn isFitq2Pack(pack_path: []const u8) bool {
     if (std.mem.endsWith(u8, pack_path, ".fitq")) return false;
     var threaded = std.Io.Threaded.init_single_threaded;
     return fitq2_loader.isFitq2Path(threaded.io(), pack_path);
@@ -184,6 +184,32 @@ pub fn readPackVramInfoEx(
         .min_moe_pool_per_slot_bytes = min_moe_pool_per_slot_bytes,
         .has_mtp = stream.getEntry("mtp.fc_embedding") != null,
     };
+}
+
+/// Estimates per-stage weight VRAM directly from the pack's stage-filtered entries,
+/// matching `Qwen4Weights.loadFromPackTp` placement rules (without double-charging
+/// embeddings/heads or charging GPU VRAM for host-resident embeddings).
+pub fn estimateStageWeightsVramBytes(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    mc: *const model_config.ModelConfig,
+    stage: pp_plan.StageSlice,
+    tp_world: u32,
+    host_embed: bool,
+    allow_hc_shard: bool,
+) !?u64 {
+    if (std.mem.endsWith(u8, pack_path, ".fitq") or isFitq2Pack(pack_path)) return null;
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+    defer stream.deinit();
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const sh = try types.Qwen4ShardingPlan.initWithOptions(mc, w, 0, .{
+        .allow_hc_shard = allow_hc_shard,
+        .allow_moe_ep = false,
+    });
+    const embed_vram_bytes: u64 = if (stage.has_embed and host_embed) types.computeEmbedVramBytes(stream.entries) else 0;
+    const base_vram_bytes: u64 = types.computeWeightVramBytesTpExStage(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, sh.hc_sharded, stage) +|
+        computeHcI8OverheadForLayers(mc, sh, @intCast(stage.layerCount()));
+    return base_vram_bytes -| embed_vram_bytes;
 }
 
 pub fn estimateAutoPleRamBytes(ple_ngram_bytes: u64, reserved_extra_bytes: u64) u64 {
@@ -6144,9 +6170,7 @@ test "planQwen4KvArbiterBudget routes saved KV bytes to MoeExpertPager and reser
     );
 }
 
-pub fn sliceStagePageBytes(pb_full: []const usize, stage: pp_plan.StageSlice) []const usize {
-    return pb_full[stage.layer_start..stage.layer_end];
-}
+pub const sliceStagePageBytes = pp_plan.sliceStagePageBytes;
 
 test "computeHcI8OverheadForLayers scales strictly with PP stage layer count" {
     const mc = @import("config.zig").defaultModelConfig();

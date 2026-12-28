@@ -8615,7 +8615,11 @@ fn submitPpTokenWritebackIfConfigured(
             (if (self.pp_seq == 0) 1 else self.pp_seq)
         else
             1;
-        try pp_ret.submitTokenWriteback(rk0_q, pp_seq_wb, out_tok_base_va, n_sample, opts);
+        if (comptime @hasField(@TypeOf(self.*), "device")) {
+            try pp_ret.submitTokenWritebackOn(self.device, rk0_q, pp_seq_wb, out_tok_base_va, n_sample, opts);
+        } else {
+            try pp_ret.submitTokenWriteback(rk0_q, pp_seq_wb, out_tok_base_va, n_sample, opts);
+        }
         if (active_capture) {
             if (active_graph0) |g| try recordPpHandoffPatches(g, true, false);
         }
@@ -10521,7 +10525,7 @@ fn forwardBatchImpl(
                 if (!pp_stage.has_embed) {
                     if (pp_has_in) {
                         if (self.pp_in[r]) |ch_in| {
-                            try ch_in.submitWaitRecv(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
+                            try ch_in.submitWaitRecvOn(self.device, rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
                             pp_seq_used = true;
                             if (active_capture) {
                                 if (active_graphs[r]) |g| try recordPpHandoffPatches(g, false, true);
@@ -10861,7 +10865,7 @@ fn forwardBatchImpl(
                     if (self.pp_out[r]) |ch_out| {
                         pp_seq_used = true;
                         if (ch_out.peer_mapped) {
-                            try ch_out.submitPushAct(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
+                            try ch_out.submitPushActOn(self.device, rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
                             if (active_capture) {
                                 if (active_graphs[r]) |g| try recordPpHandoffPatches(g, true, false);
                             }
@@ -10893,7 +10897,7 @@ fn forwardBatchImpl(
                 if (any_host_bounce) {
                     if (self.pp_out[r]) |ch_out| {
                         if (!ch_out.peer_mapped) {
-                            try ch_out.copyViaHostStaging(pp_seq_cur, rk.scratch_arena.buf, rk.scratch.s.offset, act_bytes);
+                            try ch_out.copyViaHostStagingOn(self.device, pp_seq_cur, rk.scratch_arena.buf, rk.scratch.s.offset, act_bytes);
                         }
                     }
                 }

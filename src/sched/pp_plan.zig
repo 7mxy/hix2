@@ -55,6 +55,58 @@ pub const StageSlice = struct {
     }
 };
 
+/// Declarative tensor/pack-entry naming rules used to filter weights for a single pipeline stage.
+/// Any entry matching none of `embed_prefixes`, `head_prefixes`, or `layer_prefixes` is treated
+/// as shared/replicated metadata and retained on all stages.
+pub const StageEntrySpec = struct {
+    embed_prefixes: []const []const u8,
+    head_prefixes: []const []const u8,
+    layer_prefixes: []const []const u8,
+};
+
+/// Parse a global transformer layer index from a tensor/entry name such as
+/// `"L12.moe.w13"` (prefix `"L"`), `"layers.12.attn"` (prefix `"layers."`), or
+/// `"model.layers.12.mlp"` (prefix `"model.layers."`). Returns `null` if no prefix matches
+/// a decimal index followed by `.`.
+pub fn parseLayerIndex(name: []const u8, layer_prefixes: []const []const u8) ?u32 {
+    for (layer_prefixes) |pfx| {
+        if (!std.mem.startsWith(u8, name, pfx)) continue;
+        const rest = name[pfx.len..];
+        if (rest.len < 2 or rest[0] < '0' or rest[0] > '9') continue;
+        var idx_end: usize = 0;
+        while (idx_end < rest.len and rest[idx_end] >= '0' and rest[idx_end] <= '9') : (idx_end += 1) {}
+        if (idx_end < rest.len and rest[idx_end] == '.') {
+            return std.fmt.parseInt(u32, rest[0..idx_end], 10) catch null;
+        }
+    }
+    return null;
+}
+
+/// Shared stage-boundary filter: returns whether a named tensor/pack entry belongs to `stage`
+/// according to `spec`. Eliminates duplicated boundary checks across model loaders.
+pub fn entryBelongsToStage(name: []const u8, stage: StageSlice, spec: StageEntrySpec) bool {
+    for (spec.embed_prefixes) |pfx| {
+        if (std.mem.startsWith(u8, name, pfx)) return stage.has_embed;
+    }
+    for (spec.head_prefixes) |pfx| {
+        if (std.mem.startsWith(u8, name, pfx)) return stage.has_head;
+    }
+    if (parseLayerIndex(name, spec.layer_prefixes)) |l_idx| {
+        return stage.containsLayer(l_idx);
+    }
+    return true;
+}
+
+/// Return the contiguous per-layer slice `[stage.layer_start .. stage.layer_end]` of `full`.
+pub fn sliceStageLayers(comptime T: type, full: []const T, stage: StageSlice) []const T {
+    return full[stage.layer_start..stage.layer_end];
+}
+
+/// Return the contiguous per-layer page-byte slice assigned to `stage`.
+pub fn sliceStagePageBytes(pb_full: []const usize, stage: StageSlice) []const usize {
+    return sliceStageLayers(usize, pb_full, stage);
+}
+
 /// Relative VRAM/compute weights used by the auto-balanced stage partitioner.
 ///
 /// `embed_cost` is charged to Stage 0 (`embed_tokens`).
@@ -552,4 +604,56 @@ test "pp_plan explicit --pp-splits override and strict rejections" {
     try t.expectError(error.InvalidSplitsCsv, planStages(40, 1, 3, 3, .{}, "14,,13"));
     try t.expectError(error.InvalidCost, planStages(40, 1, 3, 3, .{ .layer_cost = 0.0 }, null));
     try t.expectError(error.InvalidCost, planStages(40, 1, 3, 3, .{ .embed_cost = -1.0 }, null));
+}
+
+test "pp_plan shared stage entry filter and layer slicing across model naming conventions" {
+    const t = std.testing;
+    const plan = try planStages(40, 1, 3, 3, .{}, null); // [0,14), [14,27), [27,40)
+    const s0 = plan.stages[0];
+    const s1 = plan.stages[1];
+    const s2 = plan.stages[2];
+
+    // Qwen4 naming ("L<n>.")
+    const q4_spec = StageEntrySpec{
+        .embed_prefixes = &.{"embed."},
+        .head_prefixes = &.{ "final_hc.", "lm_head." },
+        .layer_prefixes = &.{"L"},
+    };
+    try t.expect(entryBelongsToStage("embed.row_i8", s0, q4_spec));
+    try t.expect(!entryBelongsToStage("embed.row_i8", s1, q4_spec));
+    try t.expect(!entryBelongsToStage("lm_head.w", s0, q4_spec));
+    try t.expect(entryBelongsToStage("final_hc.norm", s2, q4_spec));
+    try t.expect(entryBelongsToStage("L0.moe.w13", s0, q4_spec));
+    try t.expect(!entryBelongsToStage("L14.moe.w13", s0, q4_spec));
+    try t.expect(entryBelongsToStage("L14.moe.w13", s1, q4_spec));
+    try t.expect(!entryBelongsToStage("L27.moe.w13", s1, q4_spec));
+    try t.expect(entryBelongsToStage("L39.qsa.k", s2, q4_spec));
+    try t.expect(entryBelongsToStage("meta.config_json", s1, q4_spec));
+    try t.expectEqual(@as(?u32, null), parseLayerIndex("L_not_a_layer.w", q4_spec.layer_prefixes));
+
+    // Mistral-5 naming ("layers.<n>.") & Glimmer naming ("model.layers.<n>.")
+    const m5_spec = StageEntrySpec{
+        .embed_prefixes = &.{"tok_embeddings."},
+        .head_prefixes = &.{ "norm.", "output.", "lm_head." },
+        .layer_prefixes = &.{ "layers.", "model.layers." },
+    };
+    try t.expect(entryBelongsToStage("tok_embeddings.row_i8", s0, m5_spec));
+    try t.expect(!entryBelongsToStage("tok_embeddings.row_i8", s2, m5_spec));
+    try t.expect(entryBelongsToStage("output.weight", s2, m5_spec));
+    try t.expect(entryBelongsToStage("layers.13.attn", s0, m5_spec));
+    try t.expect(entryBelongsToStage("layers.14.attn", s1, m5_spec));
+    try t.expect(entryBelongsToStage("model.layers.27.mlp", s2, m5_spec));
+    try t.expect(!entryBelongsToStage("model.layers.27.mlp", s1, m5_spec));
+
+    var pb: [40]usize = undefined;
+    for (&pb, 0..) |*v, i| v.* = (i + 1) * 64;
+    const pb_s1 = sliceStagePageBytes(&pb, s1);
+    try t.expectEqual(@as(usize, 13), pb_s1.len);
+    try t.expectEqual(pb[14], pb_s1[0]);
+    try t.expectEqual(pb[26], pb_s1[12]);
+
+    const tags = [_]u32{ 10, 20, 30, 40 };
+    const p2 = try planStages(4, 1, 2, 2, .{}, null);
+    try t.expectEqualSlices(u32, &.{ 10, 20 }, sliceStageLayers(u32, &tags, p2.stages[0]));
+    try t.expectEqualSlices(u32, &.{ 30, 40 }, sliceStageLayers(u32, &tags, p2.stages[1]));
 }

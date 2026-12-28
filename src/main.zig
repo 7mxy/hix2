@@ -1337,7 +1337,7 @@ fn rejectUnwiredPp(
     }
     if (is_serve_cmd) {
         try out.print(
-            "Error: --pp {d} is not yet wired for architecture '{s}' (currently wired: qwen4_moe, mistral5)\n",
+            "Error: --pp {d} is not yet wired for architecture '{s}' (currently wired: qwen4_moe, mistral5, muse_glimmer)\n",
             .{ pp_world, @tagName(arch) },
         );
     } else {
@@ -1360,9 +1360,11 @@ test "rejectUnwiredPp gates by architecture via pp_coord capability table" {
     try rejectUnwiredPp(4, "10,10,10,10", .qwen4_moe, true, false, &w);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .inkling2_loop, true, false, &w));
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .muse_glimmer, true, false, &w));
+    try rejectUnwiredPp(2, null, .muse_glimmer, true, false, &w);
     w = std.Io.Writer.fixed(&buf);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(1, "40", .muse_glimmer, true, false, &w));
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .deepseek41, true, false, &w));
     w = std.Io.Writer.fixed(&buf);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .qwen4_moe, false, true, &w));
 }

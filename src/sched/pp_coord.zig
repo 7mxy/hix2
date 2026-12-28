@@ -16,7 +16,7 @@ const STAGE_QUEUE_CAP: usize = 64;
 /// adapter are wired through `pp_plan` + `pp_coord`.
 pub fn archSupportsPipelineParallel(arch: model_config.ModelArch) bool {
     return switch (arch) {
-        .qwen4_moe, .mistral5 => true,
+        .qwen4_moe, .mistral5, .muse_glimmer => true,
         else => false,
     };
 }
@@ -1332,8 +1332,8 @@ test "archSupportsPipelineParallel gates strictly to wired architectures" {
     const t = std.testing;
     try t.expect(archSupportsPipelineParallel(.qwen4_moe));
     try t.expect(archSupportsPipelineParallel(.mistral5));
+    try t.expect(archSupportsPipelineParallel(.muse_glimmer));
     try t.expect(!archSupportsPipelineParallel(.inkling2_loop));
-    try t.expect(!archSupportsPipelineParallel(.muse_glimmer));
 }
 
 test "PpCoordinator runs overlapped micro-batch prefill across PP=2, PP=3, PP=4, and TP=2 x PP=2" {

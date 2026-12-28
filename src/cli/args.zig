@@ -121,6 +121,7 @@ pub const CliConfig = struct {
     moe_prefill_ring_lanes: u32 = 1,
     prompt_tail: bool = false,
     engram_io_threads: u32 = 0,
+    nvme_offload_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     suffix_spec_mode: spec.SuffixSpecMode = .off,
     mtp_steps: spec.MtpStepsMode = .auto,
@@ -224,6 +225,13 @@ pub const CliConfig = struct {
 
     pub fn isServe(self: *const CliConfig) bool {
         return self.command == .serve;
+    }
+
+    pub fn validateServePrefillChunk(self: *const CliConfig, arch: model_config.ModelArch, out: anytype) !void {
+        if (!self.isServe() or self.prefill_chunk_opt == null) return;
+        if (arch == .deepseek41 or arch == .hy41) return;
+        try out.print("Error: --prefill-chunk is unsupported for {s} serving (supported on deepseek41 and hy41)\n", .{@tagName(arch)});
+        return error.InvalidArgs;
     }
 
     pub fn qualityOptions(self: *const CliConfig) ppl.Options {
@@ -358,14 +366,13 @@ fn isKnownOption(s: []const u8) bool {
         "--port",              "--served-model-name",         "--max-seq-len",
         "--max-active-seqs",   "--kv-cache",                  "--moe-act",
         "--kv-resident",       "--kv-host-tokens",            "--kv-o1",
-        "--kv-o1-budget",      "--gpu-memory-utilization",
-        "--ram-budget-mb",     "--moe-offload-pct",           "--spill-dir",
-        "--moe-ssd-cache",     "--speculator",                "--spec-suffix",
+        "--kv-o1-budget",      "--gpu-memory-utilization",    "--ram-budget-mb",
+        "--moe-offload-pct",   "--spill-dir",                 "--moe-ssd-cache",
+        "--nvme-offload",      "--speculator",                "--spec-suffix",
         "--moe-gtt-cold",      "--moe-expert-order",          "--moe-decode-stage",
         "--moe-expert-cache",  "--moe-prefill-ring",          "--moe-prefill-ring-lanes",
-        "--prompt-tail",       "--engram-io-threads",
-        "--mtp-steps",         "--no-vision",                 "--lm-head-i8",
-        "--spotlight",
+        "--prompt-tail",       "--engram-io-threads",         "--mtp-steps",
+        "--no-vision",         "--lm-head-i8",                "--spotlight",
         "--spotlight-head",    "--allow-no-engram",           "--mtp-model",
         "--dflash2-model",     "--solospec-adapter",          "--solospec-lossy-topk",
         "--solospec-litetree", "--solospec-block",            "--prune-safetensors",
@@ -732,6 +739,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
     } else if (std.mem.eql(u8, sp.flag, "--max-seq-len")) {
         c.max_seq_len_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 128, std.math.maxInt(usize));
+    } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
+        c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
     } else if (std.mem.eql(u8, sp.flag, "--max-active-seqs")) {
         c.max_active_seqs = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 1, continuous_batch.MAX_ACTIVE_SEQS_LIMIT);
     } else if (std.mem.eql(u8, sp.flag, "--kv-cache")) {
@@ -801,6 +810,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.prompt_tail = true;
     } else if (std.mem.eql(u8, sp.flag, "--engram-io-threads")) {
         c.engram_io_threads = try parseIntRange(u32, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 128);
+    } else if (std.mem.eql(u8, sp.flag, "--nvme-offload")) {
+        c.nvme_offload_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--speculator")) {
         const sm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.speculator_mode = spec.parseSpeculatorMode(sm_s) catch {
@@ -1073,8 +1084,6 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                     c.ref_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
                 } else if (std.mem.eql(u8, sp.flag, "--prefill-len")) {
                     c.prefill_len = std.fmt.parseInt(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 10) catch return error.InvalidArgs;
-                } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
-                    c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
                 } else if (std.mem.eql(u8, sp.flag, "--golden-dir")) {
                     c.golden_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
                 } else if (std.mem.eql(u8, sp.flag, "--vision-golden-dir")) {
@@ -1275,6 +1284,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Memory & Capacity (all optimization paths auto-selected):
             \\  --max-seq-len <n>                 Max KV context (default: model max auto-fit to VRAM)
             \\  --max-active-seqs <1..64>         Max concurrent scheduler slots (default: 8)
+            \\  --prefill-chunk <32..4096>        Override prefill chunk size for DeepSeek V4.1 and Hy4.1
             \\  --kv-cache <auto|fp16|int8>       KV cache precision (default: auto)
             \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.94)
@@ -1294,6 +1304,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --moe-prefill-ring-lanes <1|2>    DeepSeek-V4.1 offload: SDMA engines per prefill-ring copy (default: 1)
             \\  --prompt-tail                     DeepSeek-V4.1: cold prompts skip upper layers no later token reads (exact; default: off)
             \\  --engram-io-threads <n>           DeepSeek-V4.1 Engram row-read threads (0 = auto, default: 0)
+            \\  --nvme-offload <dir>              Enable 3-tier VRAM -> RAM -> NVMe cold-expert pager backed by <dir> (default: off)
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
             \\  --spec-suffix <auto|on|off>       Zero-VRAM suffix automaton + token recycling cascade (default: off; serve wiring pending)
@@ -1502,13 +1513,13 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
     {
         var c = CliConfig{};
         const argv = [_][]const u8{
-            "serve",                     "/models/ds41",
-            "--moe-gtt-cold",            "--moe-expert-order",
-            "/tmp/order.json",           "--moe-decode-stage",
-            "32",                        "--moe-expert-cache=8",
-            "--moe-prefill-ring",        "2",
-            "--moe-prefill-ring-lanes",  "2",
-            "--prompt-tail",             "--engram-io-threads",
+            "serve",                    "/models/ds41",
+            "--moe-gtt-cold",           "--moe-expert-order",
+            "/tmp/order.json",          "--moe-decode-stage",
+            "32",                       "--moe-expert-cache=8",
+            "--moe-prefill-ring",       "2",
+            "--moe-prefill-ring-lanes", "2",
+            "--prompt-tail",            "--engram-io-threads",
             "32",
         };
         var it = SliceArgIter{ .items = &argv };
@@ -1544,6 +1555,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
             "--kv-host-tokens",  "1048576",
             "--spill-dir",       "/tmp/hix2-spill",
             "--moe-ssd-cache",   "/tmp/hix2-ssd",
+            "--nvme-offload",    "/tmp/hix2-nvme",
             "--max-active-seqs", "16",
         };
         var it = SliceArgIter{ .items = &argv };
@@ -1560,6 +1572,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expectEqual(@as(usize, 1048576), c.kv_host_tokens);
         try std.testing.expectEqualStrings("/tmp/hix2-spill", c.spill_dir.?);
         try std.testing.expectEqualStrings("/tmp/hix2-ssd", c.moe_ssd_cache.?);
+        try std.testing.expectEqualStrings("/tmp/hix2-nvme", c.nvme_offload_dir.?);
         try std.testing.expectEqual(@as(usize, 16), c.max_active_seqs);
         try std.testing.expect(c.shouldResolveModel());
     }
@@ -2763,4 +2776,38 @@ test "applyArgs parses --pp and --pp-splits and enforces TP * PP == gpus.len" {
         dw = std.Io.Writer.fixed(&discard_buf);
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
     }
+}
+
+test "prefill chunk override uses the same range in serve and test" {
+    var buf: [256]u8 = undefined;
+    const commands = [_][]const []const u8{
+        &.{ "serve", "org/repo", "--prefill-chunk", "4096" },
+        &.{ "test", "real-qwen4", "--prefill-chunk", "4096" },
+    };
+    for (commands) |argv| {
+        var it = SliceArgIter{ .items = argv };
+        var cli = CliConfig{};
+        var out = std.Io.Writer.fixed(&buf);
+        try applyArgs(&cli, &it, &out);
+        try std.testing.expectEqual(@as(?usize, 4096), cli.prefill_chunk_opt);
+    }
+}
+
+test "prefill chunk serving rejects architectures without an override" {
+    const supported = [_]model_config.ModelArch{ .deepseek41, .hy41 };
+    const unsupported = [_]model_config.ModelArch{ .qwen4_moe, .inkling2_loop };
+    var cli: CliConfig = .{ .command = .serve, .prefill_chunk_opt = 32 };
+    var buf: [160]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    for (supported) |arch| try cli.validateServePrefillChunk(arch, &out);
+    for (unsupported) |arch| {
+        out = std.Io.Writer.fixed(&buf);
+        try std.testing.expectError(error.InvalidArgs, cli.validateServePrefillChunk(arch, &out));
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), @tagName(arch)) != null);
+    }
+    cli.prefill_chunk_opt = null;
+    try cli.validateServePrefillChunk(.qwen4_moe, &out);
+    cli.command = .@"test";
+    cli.prefill_chunk_opt = 32;
+    try cli.validateServePrefillChunk(.inkling2_loop, &out);
 }

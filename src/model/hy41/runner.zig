@@ -11,6 +11,7 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const kb = @import("../../hal/kernel_bundle.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 const ebpf_monitor = @import("../../sched/ebpf_monitor.zig");
 const hy_abi = @import("hy41_abi.zig");
@@ -36,6 +37,9 @@ pub const I4G128Kernels = struct {
     moe_down_grouped: hal.KernelDesc,
     moe_down_reduce: hal.KernelDesc,
     moe_router_topk16: hal.KernelDesc,
+    i4_quant_x_g128: hal.KernelDesc,
+    moe_gate_up_sdot4: hal.KernelDesc,
+    moe_down_sdot4: hal.KernelDesc,
 };
 
 pub const IhcKernels = struct {
@@ -48,19 +52,32 @@ pub const MlaKernels = struct {
     mrope_tail64: hal.KernelDesc,
     absorb_q: hal.KernelDesc,
     sparse_attn: hal.KernelDesc,
+    sparse_attn_split: ?hal.KernelDesc = null,
+    sparse_attn_reduce: ?hal.KernelDesc = null,
     proj_gate: hal.KernelDesc,
+    absorb_q_bm64n64: hal.KernelDesc,
+    proj_gate_bm64n64: hal.KernelDesc,
+    swa_attn_bm8_i8: hal.KernelDesc,
+    swa_prep_q_i8: hal.KernelDesc,
+    swa_prep_kv_i8: hal.KernelDesc,
+    swa_qk_sdot4: hal.KernelDesc,
+    swa_softmax_p8: hal.KernelDesc,
+    swa_pv_sdot4: hal.KernelDesc,
+    sparse_attn_h8_i8: hal.KernelDesc,
     rmsnorm: hal.KernelDesc,
 };
 
 pub const IndexerKernels = struct {
     pool_gated: hal.KernelDesc,
     score_16h: hal.KernelDesc,
+    score_16h_bm16: hal.KernelDesc,
     select_groups: hal.KernelDesc,
 };
 
 pub const EngramKernels = struct {
     head_norm_f32: hal.KernelDesc,
     gated_update: hal.KernelDesc,
+    bcast4_u4: hal.KernelDesc,
 };
 
 pub const Dfly21Kernels = struct {
@@ -82,6 +99,13 @@ pub const DenseKernels = struct {
     split_pair_f16: hal.KernelDesc,
 };
 
+pub const I8GemmKernels = struct {
+    quant_x_row: hal.KernelDesc,
+    quant_w_bf16_row: hal.KernelDesc,
+    quant_w_fp8_b128_row: hal.KernelDesc,
+    i8_row_gemm_128x128: hal.KernelDesc,
+};
+
 pub const Hy41KernelSet = struct {
     fp8: Fp8B128Kernels,
     i4: I4G128Kernels,
@@ -91,6 +115,7 @@ pub const Hy41KernelSet = struct {
     engram: EngramKernels,
     dfly: Dfly21Kernels,
     dense: DenseKernels,
+    i8_gemm: I8GemmKernels,
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -107,6 +132,7 @@ pub const Hy41KernelSet = struct {
         const m_eng = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_engram.hsaco");
         const m_df = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_dfly21.hsaco");
         const m_dn = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_dense.hsaco");
+        const m_i8 = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_i8_gemm.hsaco");
 
         return .{
             .fp8 = try kb.loadRequired(Fp8B128Kernels, device, m_fp8, .{
@@ -124,27 +150,64 @@ pub const Hy41KernelSet = struct {
                 .moe_down_grouped = "hix2_hy41_i4_g128_moe_down_grouped",
                 .moe_down_reduce = "hix2_hy41_i4_g128_moe_down_reduce",
                 .moe_router_topk16 = "hix2_hy41_moe_router_topk16",
+                .i4_quant_x_g128 = "hix2_hy41_i4_quant_x_g128",
+                .moe_gate_up_sdot4 = "hix2_hy41_i4_g128_moe_gate_up_sdot4",
+                .moe_down_sdot4 = "hix2_hy41_i4_g128_moe_down_sdot4",
             }),
             .ihc = try kb.loadRequired(IhcKernels, device, m_ihc, .{
                 .pre_mix = "hix2_hy41_ihc_pre_mix",
                 .post_add = "hix2_hy41_ihc_post_add",
                 .head_collapse = "hix2_hy41_ihc_head_collapse",
             }),
-            .mla = try kb.loadRequired(MlaKernels, device, m_mla, .{
-                .mrope_tail64 = "hix2_hy41_mrope_interleaved_tail64",
-                .absorb_q = "hix2_hy41_mla_absorb_q",
-                .sparse_attn = "hix2_hy41_mla_sparse_attn",
-                .proj_gate = "hix2_hy41_mla_proj_gate",
-                .rmsnorm = "hix2_hy41_rmsnorm",
-            }),
+            .mla = blk: {
+                var mk: MlaKernels = .{
+                    .mrope_tail64 = undefined,
+                    .absorb_q = undefined,
+                    .sparse_attn = undefined,
+                    .proj_gate = undefined,
+                    .absorb_q_bm64n64 = undefined,
+                    .proj_gate_bm64n64 = undefined,
+                    .swa_attn_bm8_i8 = undefined,
+                    .swa_prep_q_i8 = undefined,
+                    .swa_prep_kv_i8 = undefined,
+                    .swa_qk_sdot4 = undefined,
+                    .swa_softmax_p8 = undefined,
+                    .swa_pv_sdot4 = undefined,
+                    .sparse_attn_h8_i8 = undefined,
+                    .rmsnorm = undefined,
+                };
+                try kb.loadRequiredInto(&mk, device, m_mla, .{
+                    .mrope_tail64 = "hix2_hy41_mrope_interleaved_tail64",
+                    .absorb_q = "hix2_hy41_mla_absorb_q",
+                    .sparse_attn = "hix2_hy41_mla_sparse_attn",
+                    .proj_gate = "hix2_hy41_mla_proj_gate",
+                    .absorb_q_bm64n64 = "hix2_hy41_mla_absorb_q_bm64n64",
+                    .proj_gate_bm64n64 = "hix2_hy41_mla_proj_gate_bm64n64",
+                    .swa_attn_bm8_i8 = "hix2_hy41_mla_swa_attn_bm8_i8",
+                    .swa_prep_q_i8 = "hix2_hy41_mla_swa_prep_q_i8",
+                    .swa_prep_kv_i8 = "hix2_hy41_mla_swa_prep_kv_i8",
+                    .swa_qk_sdot4 = "hix2_hy41_mla_swa_qk_sdot4",
+                    .swa_softmax_p8 = "hix2_hy41_mla_swa_softmax_p8",
+                    .swa_pv_sdot4 = "hix2_hy41_mla_swa_pv_sdot4",
+                    .sparse_attn_h8_i8 = "hix2_hy41_mla_sparse_attn_h8_i8",
+                    .rmsnorm = "hix2_hy41_rmsnorm",
+                });
+                try kb.loadOptionalInto(&mk, device, m_mla, .{
+                    .sparse_attn_split = "hix2_hy41_mla_sparse_attn_split",
+                    .sparse_attn_reduce = "hix2_hy41_mla_sparse_attn_reduce",
+                }, .allow_missing);
+                break :blk mk;
+            },
             .indexer = try kb.loadRequired(IndexerKernels, device, m_idx, .{
                 .pool_gated = "hix2_hy41_indexer_pool_gated",
                 .score_16h = "hix2_hy41_indexer_score_16h",
+                .score_16h_bm16 = "hix2_hy41_indexer_score_16h_bm16",
                 .select_groups = "hix2_hy41_indexer_select_groups",
             }),
             .engram = try kb.loadRequired(EngramKernels, device, m_eng, .{
                 .head_norm_f32 = "hix2_hy41_engram_head_norm_f32",
                 .gated_update = "hix2_hy41_engram_gated_update",
+                .bcast4_u4 = "hix2_hy41_engram_bcast4_u4",
             }),
             .dfly = try kb.loadRequired(Dfly21Kernels, device, m_df, .{
                 .fuse012 = "hix2_hy41_dfly_fuse012",
@@ -162,6 +225,12 @@ pub const Hy41KernelSet = struct {
                 .kv_store = "hix2_hy41_kv_store",
                 .argmax_f32 = "hix2_hy41_argmax_f32",
                 .split_pair_f16 = "hix2_hy41_split_pair_f16",
+            }),
+            .i8_gemm = try kb.loadRequired(I8GemmKernels, device, m_i8, .{
+                .quant_x_row = "hix2_hy41_quant_x_row",
+                .quant_w_bf16_row = "hix2_hy41_quant_w_bf16_row",
+                .quant_w_fp8_b128_row = "hix2_hy41_quant_w_fp8_b128_row",
+                .i8_row_gemm_128x128 = "hix2_hy41_i8_row_gemm_128x128",
             }),
         };
     }
@@ -244,7 +313,45 @@ pub const RuntimeStats = struct {
     engram_stall_ns: u64 = 0,
     engram_bcast_bytes: u64 = 0,
     kfd_evicted_ms_delta: u64 = 0,
+    graph_hits: u64 = 0,
+    graph_misses: u64 = 0,
 };
+
+pub const Hy41SegKey = struct {
+    m: u32,
+    seg: u16,
+    aux: u8 = 0, // flags/rem_pre/save_prenorm
+    is_full_ctx: u8 = 0,
+};
+
+pub const Hy41PatchKind = enum(u8) {
+    slot_base,
+    ring_start,
+};
+
+pub const Hy41GraphPatch = struct {
+    ka_off: u32,
+    kind: Hy41PatchKind,
+};
+
+const HY41_GRAPH_CAP: usize = 256;
+const Hy41GraphCache = aql_graph.AqlGraphCache(Hy41SegKey, HY41_GRAPH_CAP, 16 * 1024);
+
+fn align256(v: usize) usize {
+    return (v + 255) & ~@as(usize, 255);
+}
+
+fn i4QuantBytes(m_rows: usize, k_in: usize) usize {
+    const n_words = (k_in + 7) >> 3;
+    const n_groups = (k_in + 127) >> 7;
+    return align256(m_rows * n_words * 8) + align256(m_rows * n_groups * 4) + align256(m_rows * n_groups * 4);
+}
+
+fn i4QuantBytesG64(m_rows: usize, k_in: usize) usize {
+    const n_words = (k_in + 7) >> 3;
+    const n_g64 = (k_in + 63) >> 6;
+    return align256(m_rows * n_words * 8) + align256(m_rows * n_g64 * 4) + align256(m_rows * n_g64 * 4);
+}
 
 pub const RankCtx = struct {
     dev_idx: u32,
@@ -270,6 +377,7 @@ pub const RankCtx = struct {
     inv_freq_swa: arena_mod.VramSlice = undefined,
     streams: arena_mod.VramSlice = undefined,
     streams_alt: arena_mod.VramSlice = undefined,
+    streams_parity: u1 = 0,
     post_w: arena_mod.VramSlice = undefined,
     h: arena_mod.VramSlice = undefined,
     h_norm: arena_mod.VramSlice = undefined,
@@ -286,6 +394,7 @@ pub const RankCtx = struct {
     attn_gate: arena_mod.VramSlice = undefined,
     attn_read: arena_mod.VramSlice = undefined,
     attn_out: arena_mod.VramSlice = undefined,
+    mla_split_buf: arena_mod.VramSlice = undefined,
     proj_out: arena_mod.VramSlice = undefined,
     proj_norm: arena_mod.VramSlice = undefined,
     dense_g: arena_mod.VramSlice = undefined,
@@ -296,10 +405,23 @@ pub const RankCtx = struct {
     topk_idx: arena_mod.VramSlice = undefined,
     topk_w: arena_mod.VramSlice = undefined,
     moe_gu: arena_mod.VramSlice = undefined,
+    moe_xq: arena_mod.VramSlice = undefined,
+    moe_guq: arena_mod.VramSlice = undefined,
+    i8_xq: arena_mod.VramSlice = undefined,
+    i8_wq: arena_mod.VramSlice = undefined,
+    i8_xq_va: u64 = 0,
+    i8_xq_m: u32 = 0,
+    i8_xq_k: u32 = 0,
+    i8_xq_flags: u32 = 0,
     moe_group_meta: arena_mod.VramSlice = undefined,
     moe_down_slot_f32: arena_mod.VramSlice = undefined,
     moe_down_f32: arena_mod.VramSlice = undefined,
     moe_out: arena_mod.VramSlice = undefined,
+    graph_cache: Hy41GraphCache = .{},
+    graph_patches: [HY41_GRAPH_CAP][4]Hy41GraphPatch = @splat(@splat(.{ .ka_off = 0, .kind = .slot_base })),
+    graph_patch_lens: [HY41_GRAPH_CAP]u8 = @splat(0),
+    active_graph: ?*aql_graph.AqlGraph = null,
+    active_graph_slot: usize = 0,
     sh_g: arena_mod.VramSlice = undefined,
     sh_u: arena_mod.VramSlice = undefined,
     sh_act: arena_mod.VramSlice = undefined,
@@ -362,6 +484,10 @@ pub const Hy41Runtime = struct {
     // Host staging buffers for disk-Engram pipelined gather, index list, and DFly2.1.
     eng_buckets_slots: [hy_cfg.MAX_ENGRAM_LAYERS][]i32,
     eng_rows_slots: [hy_cfg.MAX_ENGRAM_LAYERS][]u8,
+    eng_rows_gtt: [hy_cfg.MAX_ENGRAM_LAYERS]?hal.GpuBuf = @splat(null),
+    eng_hashes_gtt: [hy_cfg.MAX_ENGRAM_LAYERS]?hal.GpuBuf = @splat(null),
+    eng_bcast_sig: [hy_cfg.MAX_ENGRAM_LAYERS]?hal.Signal = @splat(null),
+    eng_bcast_peer_ok: bool = false,
     eng_mu: std.Io.Mutex = .init,
     eng_cv: std.Io.Condition = .init,
     eng_thread: ?std.Thread = null,
@@ -411,8 +537,13 @@ pub const Hy41Runtime = struct {
             mb * cfg.hc_mult * H * 4 + // streams + alt
             mb * H * 36 + // h/norm/proj/moe/shared/last_prenorm_h
             mb * max_h_local * (cfg.qkHeadDim() * 6 + cfg.kv_lora_rank * 4 + cfg.v_head_dim * 4) +
+            64 * (2 + 512) * 4 + // mla_split_buf (decode split-K partials, hm * n_splits <= 64)
             mb * cfg.dense_intermediate_size / tp_world * 8 +
             mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4 +
+            i4QuantBytes(mb, cfg.routed_expert_hidden_size) +
+            i4QuantBytesG64(mb * cfg.num_experts_per_tok, cfg.moe_intermediate_size) +
+            align256(mb * 4096) + align256(mb * 4) +
+            align256(4096 * 4096) + align256(4096 * 4) +
             (2 * cfg.n_routed_experts + mb * cfg.num_experts_per_tok) * 4 +
             mb * cfg.num_experts_per_tok * cfg.routed_expert_hidden_size * 4 +
             mb * cfg.n_routed_experts * 4 +
@@ -587,6 +718,7 @@ pub const Hy41Runtime = struct {
             rc.attn_gate = try rc.scratch_arena.alloc(mb * max_h_local * cfg.v_head_dim * 2, 256);
             rc.attn_read = try rc.scratch_arena.alloc(mb * max_h_local * cfg.kv_lora_rank * 2, 256);
             rc.attn_out = try rc.scratch_arena.alloc(mb * max_h_local * cfg.v_head_dim * 2, 256);
+            rc.mla_split_buf = try rc.scratch_arena.alloc(64 * (2 + 512) * 4, 256);
             rc.proj_out = try rc.scratch_arena.alloc(mb * H * 2, 256);
             rc.proj_norm = try rc.scratch_arena.alloc(mb * H * 2, 256);
             rc.dense_g = try rc.scratch_arena.alloc(mb * plan.local_dense_inter * 2, 256);
@@ -597,6 +729,10 @@ pub const Hy41Runtime = struct {
             rc.topk_idx = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * 4, 256);
             rc.topk_w = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * 4, 256);
             rc.moe_gu = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 2, 256);
+            rc.moe_xq = try rc.scratch_arena.alloc(i4QuantBytes(mb, cfg.routed_expert_hidden_size), 256);
+            rc.moe_guq = try rc.scratch_arena.alloc(i4QuantBytesG64(mb * cfg.num_experts_per_tok, cfg.moe_intermediate_size), 256);
+            rc.i8_xq = try rc.scratch_arena.alloc(align256(mb * 4096) + align256(mb * 4), 256);
+            rc.i8_wq = try rc.scratch_arena.alloc(align256(4096 * 4096) + align256(4096 * 4), 256);
             rc.moe_group_meta = try rc.scratch_arena.alloc((2 * cfg.n_routed_experts + mb * cfg.num_experts_per_tok) * 4, 256);
             rc.moe_down_slot_f32 = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * cfg.routed_expert_hidden_size * 4, 256);
             rc.moe_down_f32 = try rc.scratch_arena.alloc(mb * cfg.routed_expert_hidden_size * 4, 256);
@@ -656,9 +792,59 @@ pub const Hy41Runtime = struct {
         const rt = try allocator.create(Hy41Runtime);
         var eng_buckets_slots: [hy_cfg.MAX_ENGRAM_LAYERS][]i32 = @splat(&.{});
         var eng_rows_slots: [hy_cfg.MAX_ENGRAM_LAYERS][]u8 = @splat(&.{});
+        var eng_rows_gtt: [hy_cfg.MAX_ENGRAM_LAYERS]?hal.GpuBuf = @splat(null);
+        var eng_hashes_gtt: [hy_cfg.MAX_ENGRAM_LAYERS]?hal.GpuBuf = @splat(null);
+        var eng_bcast_sig: [hy_cfg.MAX_ENGRAM_LAYERS]?hal.Signal = @splat(null);
+        var eng_bcast_peer_ok = (tp_world <= 4);
+        if (cfg.num_engram_layers > 0 and eng_bcast_peer_ok) {
+            for (1..tp_world) |ri| {
+                _ = device.enablePeerAccess(@intCast(ri), 0, ranks[ri].scratch_arena.buf) catch {
+                    eng_bcast_peer_ok = false;
+                    break;
+                };
+            }
+        }
         for (0..cfg.num_engram_layers) |es| {
-            eng_buckets_slots[es] = try allocator.alloc(i32, mb * eng_cols);
-            eng_rows_slots[es] = try allocator.alloc(u8, mb * eng_cols * eng_row_b);
+            const rb_bytes = mb * eng_cols * eng_row_b;
+            const hb_bytes = mb * eng_cols * 4;
+            if (eng_bcast_peer_ok) {
+                if (device.allocMem(0, rb_bytes, .host_pinned)) |gbuf| {
+                    if (gbuf.host_ptr != null) {
+                        eng_rows_gtt[es] = gbuf;
+                    } else {
+                        device.freeMem(gbuf);
+                        eng_bcast_peer_ok = false;
+                    }
+                } else |_| {
+                    eng_bcast_peer_ok = false;
+                }
+                if (eng_bcast_peer_ok) {
+                    if (device.allocMem(0, hb_bytes, .host_pinned)) |hbuf| {
+                        if (hbuf.host_ptr != null) {
+                            eng_hashes_gtt[es] = hbuf;
+                        } else {
+                            device.freeMem(hbuf);
+                            eng_bcast_peer_ok = false;
+                        }
+                    } else |_| {
+                        eng_bcast_peer_ok = false;
+                    }
+                }
+                if (eng_bcast_peer_ok) {
+                    eng_bcast_sig[es] = device.allocSignal(0) catch null;
+                    if (eng_bcast_sig[es] == null) eng_bcast_peer_ok = false;
+                }
+            }
+            if (eng_rows_gtt[es]) |gbuf| {
+                eng_rows_slots[es] = gbuf.host_ptr.?[0..rb_bytes];
+            } else {
+                eng_rows_slots[es] = try allocator.alloc(u8, rb_bytes);
+            }
+            if (eng_hashes_gtt[es]) |hbuf| {
+                eng_buckets_slots[es] = @as([*]i32, @ptrCast(@alignCast(hbuf.host_ptr.?)))[0 .. mb * eng_cols];
+            } else {
+                eng_buckets_slots[es] = try allocator.alloc(i32, mb * eng_cols);
+            }
         }
         const max_new_grps = (mb + cfg.compress_ratio - 1) / cfg.compress_ratio + 1;
         rt.* = .{
@@ -674,6 +860,10 @@ pub const Hy41Runtime = struct {
             .kfd_evicted_start_ms = ebpf_monitor.readEvictedMsSelf(io, allocator),
             .eng_buckets_slots = eng_buckets_slots,
             .eng_rows_slots = eng_rows_slots,
+            .eng_rows_gtt = eng_rows_gtt,
+            .eng_hashes_gtt = eng_hashes_gtt,
+            .eng_bcast_sig = eng_bcast_sig,
+            .eng_bcast_peer_ok = eng_bcast_peer_ok,
             .idx_host = try allocator.alloc(i32, mb * cfg.candidate_topk),
             .pos3d_host = try allocator.alloc(i32, 3 * mb),
             .idx_grp_pos3d_host = try allocator.alloc(i32, 3 * max_new_grps),
@@ -704,13 +894,21 @@ pub const Hy41Runtime = struct {
         self.allocator.free(self.idx_grp_pos3d_host);
         self.allocator.free(self.pos3d_host);
         self.allocator.free(self.idx_host);
-        for (&self.eng_rows_slots) |sl| {
-            if (sl.len > 0) self.allocator.free(sl);
-        }
-        for (&self.eng_buckets_slots) |sl| {
-            if (sl.len > 0) self.allocator.free(sl);
+        for (0..hy_cfg.MAX_ENGRAM_LAYERS) |es| {
+            if (self.eng_bcast_sig[es]) |s| self.device.freeSignal(0, s);
+            if (self.eng_rows_gtt[es]) |gbuf| {
+                self.device.freeMem(gbuf);
+            } else if (self.eng_rows_slots[es].len > 0) {
+                self.allocator.free(self.eng_rows_slots[es]);
+            }
+            if (self.eng_hashes_gtt[es]) |hbuf| {
+                self.device.freeMem(hbuf);
+            } else if (self.eng_buckets_slots[es].len > 0) {
+                self.allocator.free(self.eng_buckets_slots[es]);
+            }
         }
         for (self.ranks) |*rc| {
+            rc.graph_cache.deinit();
             rc.scratch_arena.deinit(self.device);
             rc.kv_arena.deinit(self.device);
             rc.weights.deinit();
@@ -744,32 +942,11 @@ pub const Hy41Runtime = struct {
         );
     }
 
-    fn allReduceF32(self: *Hy41Runtime, get_va: fn (*const RankCtx) u64, n_elems: usize) !void {
-        if (self.ranks.len <= 1) return;
-        for (self.ranks, 0..) |*rc, ri| {
-            const va = get_va(rc);
-            self.ar_in_vas[ri] = va;
-            self.ar_out_vas[ri] = va;
-        }
-        try self.tp_group.allReduceF32Async(
-            self.ar_in_vas[0..self.ranks.len],
-            self.ar_out_vas[0..self.ranks.len],
-            n_elems,
-            self.ar_queues[0..self.ranks.len],
-        );
-    }
-
     fn getStreamsVa(rc: *const RankCtx) u64 {
         return rc.streams.va;
     }
     fn getProjOutVa(rc: *const RankCtx) u64 {
         return rc.proj_out.va;
-    }
-    fn getMoeDownF32Va(rc: *const RankCtx) u64 {
-        return rc.moe_down_f32.va;
-    }
-    fn getShOutVa(rc: *const RankCtx) u64 {
-        return rc.sh_out.va;
     }
     fn getDflyBlocksVa(rc: *const RankCtx) u64 {
         return rc.dfly_blocks.va;
@@ -792,6 +969,78 @@ pub const Hy41Runtime = struct {
             if (self.cfg.dfly.target_kv_layers[dl] == li) return dl;
         }
         return null;
+    }
+
+    fn beginGraphSeg(self: *Hy41Runtime, rc: *RankCtx, key: Hy41SegKey, pos_base: u32) !bool {
+        var is_hit = false;
+        const ent = try rc.graph_cache.acquire(self.allocator, self.device, rc.dev_idx, key, &is_hit);
+        const slot = (@intFromPtr(ent) - @intFromPtr(&rc.graph_cache.entries[0])) / @sizeOf(Hy41GraphCache.Entry);
+        if (is_hit) {
+            self.stats.graph_hits += 1;
+            const hp = ent.graph.kernarg_buf.host_ptr orelse return false;
+            const plen = rc.graph_patch_lens[slot];
+            for (rc.graph_patches[slot][0..plen]) |p| {
+                const off: usize = p.ka_off;
+                std.mem.writeInt(u32, hp[off .. off + 4][0..4], pos_base, .little);
+            }
+            try self.device.replayGraph(rc.q, &ent.graph, null);
+            return true;
+        }
+        self.stats.graph_misses += 1;
+        rc.graph_patch_lens[slot] = 0;
+        rc.active_graph = &ent.graph;
+        rc.active_graph_slot = slot;
+        try self.device.beginGraphCapture(rc.q, &ent.graph);
+        return false;
+    }
+
+    fn abortGraphSeg(self: *Hy41Runtime, rc: *RankCtx) void {
+        if (rc.active_graph == null) return;
+        rc.active_graph = null;
+        _ = self.device.endGraphCapture(rc.q) catch {};
+    }
+
+    fn recordSegPatch(rc: *RankCtx, field_byte_off: usize, kind: Hy41PatchKind) void {
+        const g = rc.active_graph orelse return;
+        const slot = rc.active_graph_slot;
+        const idx = rc.graph_patch_lens[slot];
+        if (idx >= rc.graph_patches[slot].len) return;
+        rc.graph_patches[slot][idx] = .{
+            .ka_off = @intCast(@as(usize, g.last_ka_off) + field_byte_off),
+            .kind = kind,
+        };
+        rc.graph_patch_lens[slot] = idx + 1;
+    }
+
+    fn endAndReplayGraphSeg(self: *Hy41Runtime, rc: *RankCtx) !void {
+        const g = rc.active_graph orelse return;
+        rc.active_graph = null;
+        try self.device.endGraphCapture(rc.q);
+        try self.device.replayGraph(rc.q, g, null);
+    }
+
+    fn submitQuantXRowCached(self: *Hy41Runtime, rc: *RankCtx, x_va: u64, m: u32, k_in: u32, flags: u32) !void {
+        const dt_flags = flags & 10;
+        const cacheable = (x_va == rc.h_norm.va) or (x_va == rc.eng_normed.va);
+        if (cacheable and rc.i8_xq_va == x_va and rc.i8_xq_m == m and rc.i8_xq_k == k_in and rc.i8_xq_flags == dt_flags) {
+            return;
+        }
+        const qxa = hy_abi.Hix2Hy41DenseArgs{
+            .x_va = x_va,
+            .out_va = rc.i8_xq.va,
+            .m_tokens = m,
+            .k_in = k_in,
+            .flags = dt_flags,
+        };
+        try self.device.submitKernel(rc.q, rc.kernels.i8_gemm.quant_x_row, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qxa), null);
+        if (cacheable) {
+            rc.i8_xq_va = x_va;
+            rc.i8_xq_m = m;
+            rc.i8_xq_k = k_in;
+            rc.i8_xq_flags = dt_flags;
+        } else {
+            rc.i8_xq_va = 0;
+        }
     }
 
     fn launchBf16Gemv(
@@ -820,7 +1069,33 @@ pub const Hy41Runtime = struct {
             .flags = flags,
             .out_stride = out_stride,
         };
-        if (m >= 96) {
+        const max_xq_bytes: usize = @as(usize, self.max_batch) * 4096;
+        const max_wq_bytes: usize = 4096 * 4096;
+        if (m >= 128 and (k_in & 63) == 0 and (x_va & 15) == 0 and (w_va & 15) == 0 and
+            (@as(usize, m) * k_in <= max_xq_bytes) and (@as(usize, n_out) * k_in <= max_wq_bytes))
+        {
+            const qwa = hy_abi.Hix2Hy41DenseArgs{
+                .w_va = w_va,
+                .out_va = rc.i8_wq.va,
+                .n_out = n_out,
+                .k_in = k_in,
+            };
+            const ga = hy_abi.Hix2Hy41DenseArgs{
+                .x_va = rc.i8_xq.va,
+                .w_va = rc.i8_wq.va,
+                .bias_va = bias_va,
+                .out_va = out_va,
+                .m_tokens = m,
+                .n_out = n_out,
+                .k_in = k_in,
+                .out_row_offset = out_row_offset,
+                .flags = flags,
+                .out_stride = out_stride,
+            };
+            try self.submitQuantXRowCached(rc, x_va, m, k_in, flags);
+            try self.device.submitKernel(rc.q, rc.kernels.i8_gemm.quant_w_bf16_row, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qwa), null);
+            try self.device.submitKernel(rc.q, rc.kernels.i8_gemm.i8_row_gemm_128x128, .{ (n_out + 127) / 128, (m + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ga), null);
+        } else if (m >= 32) {
             try self.device.submitKernel(rc.q, rc.kernels.dense.bf16_gemm_bm64n64, .{ (n_out + 63) / 64, (m + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
         } else if (m >= 2) {
             try self.device.submitKernel(rc.q, rc.kernels.dense.bf16_gemm, .{ (n_out + 3) / 4, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
@@ -849,7 +1124,30 @@ pub const Hy41Runtime = struct {
             .n_out = n_out,
             .k_in = k_in,
         };
-        if (m >= 32) {
+        const max_xq_bytes: usize = @as(usize, self.max_batch) * 4096;
+        const max_wq_bytes: usize = 4096 * 4096;
+        if (m >= 128 and (k_in & 63) == 0 and (x_va & 15) == 0 and (w_va & 15) == 0 and
+            (@as(usize, m) * k_in <= max_xq_bytes) and (@as(usize, n_out) * k_in <= max_wq_bytes))
+        {
+            const qwa = hy_abi.Hix2Hy41Fp8B128Args{
+                .w_e4m3_va = w_va,
+                .w_scale_bf16_va = sc_va,
+                .out_va = rc.i8_wq.va,
+                .n_out = n_out,
+                .k_in = k_in,
+            };
+            const ga = hy_abi.Hix2Hy41DenseArgs{
+                .x_va = rc.i8_xq.va,
+                .w_va = rc.i8_wq.va,
+                .out_va = out_va,
+                .m_tokens = m,
+                .n_out = n_out,
+                .k_in = k_in,
+            };
+            try self.submitQuantXRowCached(rc, x_va, m, k_in, 0);
+            try self.device.submitKernel(rc.q, rc.kernels.i8_gemm.quant_w_fp8_b128_row, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qwa), null);
+            try self.device.submitKernel(rc.q, rc.kernels.i8_gemm.i8_row_gemm_128x128, .{ (n_out + 127) / 128, (m + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ga), null);
+        } else if (m >= 32) {
             try self.device.submitKernel(rc.q, rc.kernels.fp8.gemm_bm64n64, .{ (n_out + 63) / 64, (m + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
         } else if (m >= 2) {
             try self.device.submitKernel(rc.q, rc.kernels.fp8.gemm, .{ (n_out + 3) / 4, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null);
@@ -869,6 +1167,7 @@ pub const Hy41Runtime = struct {
             .eps = eps,
             .io_is_bf16 = 2,
         };
+        if (out_va == rc.h_norm.va) rc.i8_xq_va = 0;
         try self.device.submitKernel(rc.q, rc.kernels.mla.rmsnorm, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
     }
 
@@ -975,9 +1274,48 @@ pub const Hy41Runtime = struct {
         self.stats.engram_hits += self.eng_slot_hits[slot];
         self.stats.engram_misses += self.eng_slot_misses[slot];
         self.stats.engram_bytes_read += self.eng_slot_misses[slot] * row_bytes;
-        for (self.ranks) |*rc| {
-            try self.device.copyH2D(rc.scratch_arena.buf, rc.eng_hashes[slot].offset, std.mem.sliceAsBytes(used_buckets));
-            try self.device.copyH2D(rc.scratch_arena.buf, rc.eng_rows[slot].offset, used_rows);
+        const rows_gtt = self.eng_rows_gtt[slot];
+        const hashes_gtt = self.eng_hashes_gtt[slot];
+        const bsig = self.eng_bcast_sig[slot];
+        if (self.eng_bcast_peer_ok and rows_gtt != null and hashes_gtt != null and bsig != null and
+            (used_rows.len & 15) == 0 and (std.mem.sliceAsBytes(used_buckets).len & 15) == 0)
+        {
+            if (comptime @import("builtin").cpu.arch == .x86_64) {
+                asm volatile ("sfence" ::: .{ .memory = true });
+            } else if (comptime @import("builtin").cpu.arch == .aarch64) {
+                asm volatile ("dmb ishst" ::: .{ .memory = true });
+            }
+            const g_hp: *const volatile u8 = @ptrCast(rows_gtt.?.host_ptr.?);
+            _ = g_hp.*;
+            const h_vec16: u32 = @intCast(std.mem.sliceAsBytes(used_buckets).len >> 4);
+            const r_vec16: u32 = @intCast(used_rows.len >> 4);
+            const h_args = hy_abi.Hix2Hy41EngramArgs{
+                .rows_va = hashes_gtt.?.va,
+                .out_va = self.ranks[0].eng_hashes[slot].va,
+                .proj_va = if (self.ranks.len > 1) self.ranks[1].eng_hashes[slot].va else 0,
+                .hidden_va = if (self.ranks.len > 2) self.ranks[2].eng_hashes[slot].va else 0,
+                .norm_w_va = if (self.ranks.len > 3) self.ranks[3].eng_hashes[slot].va else 0,
+                .dim = h_vec16,
+            };
+            const r_args = hy_abi.Hix2Hy41EngramArgs{
+                .rows_va = rows_gtt.?.va,
+                .out_va = self.ranks[0].eng_rows[slot].va,
+                .proj_va = if (self.ranks.len > 1) self.ranks[1].eng_rows[slot].va else 0,
+                .hidden_va = if (self.ranks.len > 2) self.ranks[2].eng_rows[slot].va else 0,
+                .norm_w_va = if (self.ranks.len > 3) self.ranks[3].eng_rows[slot].va else 0,
+                .dim = r_vec16,
+            };
+            const gh: u32 = @min(@as(u32, 256), (h_vec16 + 255) / 256);
+            const gr: u32 = @min(@as(u32, 256), (r_vec16 + 255) / 256);
+            try self.device.submitKernel(r0.q, r0.kernels.engram.bcast4_u4, .{ @max(gh, 1), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&h_args), null);
+            try self.device.submitKernel(r0.q, r0.kernels.engram.bcast4_u4, .{ @max(gr, 1), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&r_args), &self.eng_bcast_sig[slot].?);
+            // GPU-0 sig_pool_buf is only mapped on dev 0; wait locally before ranks 1..3 read VRAM.
+            try self.device.waitSignal(r0.q, &self.eng_bcast_sig[slot].?, 60 * 1_000_000_000);
+        } else {
+            for (self.ranks) |*rc| {
+                try self.device.copyH2D(rc.scratch_arena.buf, rc.eng_hashes[slot].offset, std.mem.sliceAsBytes(used_buckets));
+                try self.device.copyH2D(rc.scratch_arena.buf, rc.eng_rows[slot].offset, used_rows);
+            }
         }
         self.stats.engram_bcast_bytes += used_rows.len * (self.ranks.len -| 1);
         const dt_ns = util.common.nowNs() - t0;
@@ -1138,6 +1476,87 @@ pub const Hy41Runtime = struct {
         }
     }
 
+    fn ihcPostAddGridX(hidden: u32, out_va: u64, streams_va: u64) u32 {
+        const elems: u32 = if ((hidden & 7) == 0 and ((out_va | streams_va) & 15) == 0)
+            hidden >> 3
+        else
+            hidden;
+        return (elems + 255) / 256;
+    }
+
+    fn submitMlaSparseAttn(self: *Hy41Runtime, rc: *RankCtx, mla_a: hy_abi.Hix2Hy41MlaArgs) !void {
+        if (mla_a.is_ring != 0 and mla_a.kv_is_int8 != 0 and mla_a.m_tokens >= 64 and mla_a.kv_lora == 512 and mla_a.qk_rope == 64 and mla_a.k_len == 512 and mla_a.pad0 > 0) {
+            const win_len: usize = @as(usize, mla_a.k_len) + @as(usize, mla_a.m_tokens);
+            const win_pad: usize = (win_len + 127) & ~@as(usize, 127);
+            const mh_b: usize = @as(usize, mla_a.n_heads) * @as(usize, mla_a.m_tokens);
+            const req_bytes: usize =
+                align256(mh_b * 576) + align256(mh_b * 4) +
+                align256(win_len * 576) + align256(win_len * 4) +
+                align256(512 * win_pad) +
+                align256(mh_b * 640 * 2) + align256(mh_b * 640) + align256(mh_b * 4);
+            if (req_bytes <= rc.moe_gu.size) {
+                var swa_a = mla_a;
+                swa_a.gate_va = rc.moe_gu.va;
+                const m = mla_a.m_tokens;
+                const h = mla_a.n_heads;
+                try self.device.submitKernel(rc.q, rc.kernels.mla.swa_prep_q_i8, .{ (m + 7) / 8, h, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&swa_a), null);
+                try self.device.submitKernel(rc.q, rc.kernels.mla.swa_prep_kv_i8, .{ @intCast((win_pad + 31) / 32), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&swa_a), null);
+                try self.device.submitKernel(rc.q, rc.kernels.mla.swa_qk_sdot4, .{ 5, (m + 127) / 128, h }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&swa_a), null);
+                try self.device.submitKernel(rc.q, rc.kernels.mla.swa_softmax_p8, .{ (m + 3) / 4, h, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&swa_a), null);
+                try self.device.submitKernel(rc.q, rc.kernels.mla.swa_pv_sdot4, .{ 4, (m + 127) / 128, h }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&swa_a), null);
+                return;
+            }
+        }
+        if (mla_a.is_ring != 0 and mla_a.kv_is_int8 != 0 and mla_a.m_tokens >= 16 and mla_a.kv_lora == 512 and mla_a.qk_rope == 64 and mla_a.pad0 > 0) {
+            try self.device.submitKernel(rc.q, rc.kernels.mla.swa_attn_bm8_i8, .{ mla_a.n_heads, (mla_a.m_tokens + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+            return;
+        }
+        if (mla_a.is_ring == 0 and mla_a.kv_is_int8 != 0 and mla_a.m_tokens >= 8 and mla_a.kv_lora == 512 and mla_a.qk_rope == 64) {
+            try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn_h8_i8, .{ mla_a.m_tokens, (mla_a.n_heads + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+            return;
+        }
+        const hm = mla_a.n_heads * mla_a.m_tokens;
+        const n_splits: u32 = if (mla_a.m_tokens <= 4 and mla_a.k_len >= 512 and mla_a.kv_lora <= 512 and hm < 32)
+            (if (hm <= 8) 8 else if (hm <= 16) 4 else 2)
+        else
+            1;
+        if (n_splits > 1 and rc.kernels.mla.sparse_attn_split != null and rc.kernels.mla.sparse_attn_reduce != null) {
+            const sp_a = hy_abi.Hix2Hy41MlaSplitArgs{
+                .q_abs_va = mla_a.q_abs_va,
+                .q_nope_va = mla_a.q_nope_va,
+                .q_rope_va = mla_a.q_rope_va,
+                .kv_cache_va = mla_a.kv_cache_va,
+                .kv_b_va = mla_a.kv_b_va,
+                .indices_i32_va = mla_a.indices_i32_va,
+                .sink_f32_va = mla_a.sink_f32_va,
+                .gate_va = mla_a.gate_va,
+                .out_va = mla_a.out_va,
+                .kv_scale_va = mla_a.kv_scale_va,
+                .m_tokens = mla_a.m_tokens,
+                .n_heads = mla_a.n_heads,
+                .k_len = mla_a.k_len,
+                .kv_lora = mla_a.kv_lora,
+                .qk_nope = mla_a.qk_nope,
+                .qk_rope = mla_a.qk_rope,
+                .v_dim = mla_a.v_dim,
+                .scale = mla_a.scale,
+                .is_ring = mla_a.is_ring,
+                .ring_start = mla_a.ring_start,
+                .kv_is_int8 = mla_a.kv_is_int8,
+                .pad0 = mla_a.pad0,
+                .partial_va = rc.mla_split_buf.va,
+                .n_splits = n_splits,
+                .pad1 = 0,
+            };
+            try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn_split.?, .{ mla_a.n_heads, n_splits, mla_a.m_tokens }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
+            if (mla_a.is_ring != 0) recordSegPatch(rc, @offsetOf(hy_abi.Hix2Hy41MlaSplitArgs, "ring_start"), .ring_start);
+            try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn_reduce.?, .{ mla_a.n_heads, mla_a.m_tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
+            return;
+        }
+        try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn, .{ mla_a.n_heads, mla_a.m_tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+        if (mla_a.is_ring != 0) recordSegPatch(rc, @offsetOf(hy_abi.Hix2Hy41MlaArgs, "ring_start"), .ring_start);
+    }
+
     /// Run compressed indexer (`pool_gated` -> `mrope_tail64` -> `score_16h` -> `select_groups`)
     /// for sparse layer `li`. When `pos_base + m <= candidate_topk`, uses exact causal window
     /// after pooling completed groups into `idx_k`.
@@ -1212,7 +1631,11 @@ pub const Hy41Runtime = struct {
             .query_pos_base = pos_base,
             .eps = self.cfg.rms_norm_eps,
         };
-        try self.device.submitKernel(rc.q, rc.kernels.indexer.score_16h, .{ (n_groups + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sc_a), null);
+        if (m >= 16) {
+            try self.device.submitKernel(rc.q, rc.kernels.indexer.score_16h_bm16, .{ (n_groups + 63) / 64, (m + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_a), null);
+        } else {
+            try self.device.submitKernel(rc.q, rc.kernels.indexer.score_16h, .{ (n_groups + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sc_a), null);
+        }
         try self.device.submitKernel(rc.q, rc.kernels.indexer.select_groups, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_a), null);
     }
 
@@ -1312,6 +1735,7 @@ pub const Hy41Runtime = struct {
                         .eps = self.cfg.engram_norm_eps,
                         .n_hash_cols = eng_cols,
                     };
+                    rc.i8_xq_va = 0;
                     try self.device.submitKernel(rc.q, rc.kernels.engram.head_norm_f32, .{ m * eng_cols, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&hn_a), null);
                     // Project key_projs[0..3] + value_proj packed straight into [M, 5, H] via out_stride!
                     for (0..4) |c| {
@@ -1337,327 +1761,371 @@ pub const Hy41Runtime = struct {
                     const tmp = rc.streams;
                     rc.streams = rc.streams_alt;
                     rc.streams_alt = tmp;
+                    rc.streams_parity ^= 1;
                 }
 
                 // --- Attention sublayer ---
-                const ihc_a = hy_abi.Hix2Hy41IhcArgs{
-                    .streams_va = rc.streams.va,
-                    .fn_f32_va = lv.hc_attn_fn,
-                    .base_f32_va = lv.hc_attn_base,
-                    .scale_f32_va = lv.hc_attn_scale,
-                    .out_va = rc.h.va,
-                    .post_f32_va = rc.post_w.va,
-                    .m_tokens = m,
-                    .hidden = H,
-                    .hc_mult = self.cfg.hc_mult,
-                    .rms_eps = self.cfg.rms_norm_eps,
-                    .hc_eps = self.cfg.hc_eps,
-                    .hc_magnitude = self.cfg.hc_magnitude,
-                };
-                try self.device.submitKernel(rc.q, rc.kernels.ihc.pre_mix, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ihc_a), null);
-                try self.launchRmsNorm(rc, rc.h.va, lv.input_ln, rc.h_norm.va, m, H, self.cfg.rms_norm_eps);
-
-                // Q/KV projections
-                try self.launchBf16Gemv(rc, rc.h_norm.va, lv.q_a_proj, 0, rc.q_lora.va, m, self.cfg.q_lora_rank, H, 0, 0, 0);
-                try self.launchRmsNorm(rc, rc.q_lora.va, lv.q_a_ln, rc.q_lora_norm.va, m, self.cfg.q_lora_rank, self.cfg.rms_norm_eps);
-                if (lv.is_fp8_attn) {
-                    try self.launchFp8Gemv(rc, lv.q_b_proj, lv.q_b_scale, rc.q_lora_norm.va, rc.q_full.va, m, local_h * qk_dim, self.cfg.q_lora_rank);
-                    try self.launchFp8Gemv(rc, lv.linear_gate, lv.linear_gate_scale, rc.h_norm.va, rc.attn_gate.va, m, local_h * self.cfg.v_head_dim, H);
-                } else {
-                    try self.launchBf16Gemv(rc, rc.q_lora_norm.va, lv.q_b_proj, 0, rc.q_full.va, m, local_h * qk_dim, self.cfg.q_lora_rank, 0, 0, 0);
-                    try self.launchBf16Gemv(rc, rc.h_norm.va, lv.linear_gate, 0, rc.attn_gate.va, m, local_h * self.cfg.v_head_dim, H, 0, 0, 0);
+                const use_attn_graph = (m <= 8) and (!is_sp) and (pos_base + m > self.cfg.sliding_window);
+                const use_attn_pre_graph = (m <= 8) and is_sp;
+                const attn_seg_id: u16 = @intCast(li * 3);
+                var attn_graph_hit = false;
+                var attn_pre_hit = false;
+                if (use_attn_graph) {
+                    const key = Hy41SegKey{
+                        .m = m,
+                        .seg = attn_seg_id,
+                        .aux = rc.streams_parity,
+                        .is_full_ctx = 1,
+                    };
+                    attn_graph_hit = try self.beginGraphSeg(rc, key, pos_base);
+                } else if (use_attn_pre_graph) {
+                    const key = Hy41SegKey{
+                        .m = m,
+                        .seg = attn_seg_id,
+                        .aux = 2 | @as(u8, rc.streams_parity),
+                        .is_full_ctx = 0,
+                    };
+                    attn_pre_hit = try self.beginGraphSeg(rc, key, pos_base);
                 }
-                try self.launchBf16Gemv(rc, rc.h_norm.va, lv.kv_a_proj, 0, rc.kv_a_raw.va, m, kv_stride, H, 0, 0, 0);
+                if (!attn_graph_hit) {
+                    errdefer self.abortGraphSeg(rc);
+                    if (!attn_pre_hit) {
+                        const ihc_a = hy_abi.Hix2Hy41IhcArgs{
+                            .streams_va = rc.streams.va,
+                            .fn_f32_va = lv.hc_attn_fn,
+                            .base_f32_va = lv.hc_attn_base,
+                            .scale_f32_va = lv.hc_attn_scale,
+                            .out_va = rc.h.va,
+                            .post_f32_va = rc.post_w.va,
+                            .m_tokens = m,
+                            .hidden = H,
+                            .hc_mult = self.cfg.hc_mult,
+                            .rms_eps = self.cfg.rms_norm_eps,
+                            .hc_eps = self.cfg.hc_eps,
+                            .hc_magnitude = self.cfg.hc_magnitude,
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.ihc.pre_mix, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ihc_a), null);
+                        try self.launchRmsNorm(rc, rc.h.va, lv.input_ln, rc.h_norm.va, m, H, self.cfg.rms_norm_eps);
 
-                // Split KV_a -> (kv_lat, k_rope) and norm kv_lat.
-                const sp_kv = hy_abi.Hix2Hy41DenseArgs{
-                    .x_va = rc.kv_a_raw.va,
-                    .out_va = rc.kv_lat.va,
-                    .aux_va = rc.k_rope.va,
-                    .m_tokens = m,
-                    .n_out = self.cfg.kv_lora_rank,
-                    .k_in = self.cfg.qk_rope_head_dim,
-                    .aux_u32 = 1,
-                };
-                try self.device.submitKernel(rc.q, rc.kernels.dense.split_pair_f16, .{ (kv_stride + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_kv), null);
-                try self.launchRmsNorm(rc, rc.kv_lat.va, lv.kv_a_ln, rc.kv_lat.va, m, self.cfg.kv_lora_rank, self.cfg.rms_norm_eps);
+                        // Q/KV projections
+                        try self.launchBf16Gemv(rc, rc.h_norm.va, lv.q_a_proj, 0, rc.q_lora.va, m, self.cfg.q_lora_rank, H, 0, 0, 0);
+                        try self.launchRmsNorm(rc, rc.q_lora.va, lv.q_a_ln, rc.q_lora_norm.va, m, self.cfg.q_lora_rank, self.cfg.rms_norm_eps);
+                        if (lv.is_fp8_attn) {
+                            try self.launchFp8Gemv(rc, lv.q_b_proj, lv.q_b_scale, rc.q_lora_norm.va, rc.q_full.va, m, local_h * qk_dim, self.cfg.q_lora_rank);
+                            try self.launchFp8Gemv(rc, lv.linear_gate, lv.linear_gate_scale, rc.h_norm.va, rc.attn_gate.va, m, local_h * self.cfg.v_head_dim, H);
+                        } else {
+                            try self.launchBf16Gemv(rc, rc.q_lora_norm.va, lv.q_b_proj, 0, rc.q_full.va, m, local_h * qk_dim, self.cfg.q_lora_rank, 0, 0, 0);
+                            try self.launchBf16Gemv(rc, rc.h_norm.va, lv.linear_gate, 0, rc.attn_gate.va, m, local_h * self.cfg.v_head_dim, H, 0, 0, 0);
+                        }
+                        try self.launchBf16Gemv(rc, rc.h_norm.va, lv.kv_a_proj, 0, rc.kv_a_raw.va, m, kv_stride, H, 0, 0, 0);
 
-                // Interleaved 3D MRoPE on trailing 64 dims of Q and K_rope.
-                const inv_va = if (is_sp) rc.inv_freq_sparse.va else rc.inv_freq_swa.va;
-                const mq = hy_abi.Hix2Hy41MropeArgs{
-                    .x_va = rc.q_full.va,
-                    .pos3d_i32_va = rc.pos3d.va,
-                    .inv_freq_f32_va = inv_va,
-                    .m_tokens = m,
-                    .n_heads = local_h,
-                    .head_dim = qk_dim,
-                    .rope_dim = self.cfg.qk_rope_head_dim,
-                    .sec_h = self.cfg.mrope_section[1],
-                    .sec_w = self.cfg.mrope_section[2],
-                };
-                try self.device.submitKernel(rc.q, rc.kernels.mla.mrope_tail64, .{ m * local_h, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&mq), null);
-                const mk = hy_abi.Hix2Hy41MropeArgs{
-                    .x_va = rc.k_rope.va,
-                    .pos3d_i32_va = rc.pos3d.va,
-                    .inv_freq_f32_va = inv_va,
-                    .m_tokens = m,
-                    .n_heads = 1,
-                    .head_dim = self.cfg.qk_rope_head_dim,
-                    .rope_dim = self.cfg.qk_rope_head_dim,
-                    .sec_h = self.cfg.mrope_section[1],
-                    .sec_w = self.cfg.mrope_section[2],
-                };
-                try self.device.submitKernel(rc.q, rc.kernels.mla.mrope_tail64, .{ m, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&mk), null);
+                        // Split KV_a -> (kv_lat, k_rope) and norm kv_lat.
+                        const sp_kv = hy_abi.Hix2Hy41DenseArgs{
+                            .x_va = rc.kv_a_raw.va,
+                            .out_va = rc.kv_lat.va,
+                            .aux_va = rc.k_rope.va,
+                            .m_tokens = m,
+                            .n_out = self.cfg.kv_lora_rank,
+                            .k_in = self.cfg.qk_rope_head_dim,
+                            .aux_u32 = 1,
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.dense.split_pair_f16, .{ (kv_stride + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_kv), null);
+                        try self.launchRmsNorm(rc, rc.kv_lat.va, lv.kv_a_ln, rc.kv_lat.va, m, self.cfg.kv_lora_rank, self.cfg.rms_norm_eps);
 
-                // Split Q_full -> (q_nope, q_rope).
-                const sp_q = hy_abi.Hix2Hy41DenseArgs{
-                    .x_va = rc.q_full.va,
-                    .out_va = rc.q_nope.va,
-                    .aux_va = rc.q_rope.va,
-                    .m_tokens = m,
-                    .n_out = self.cfg.qk_nope_head_dim,
-                    .k_in = self.cfg.qk_rope_head_dim,
-                    .aux_u32 = local_h,
-                };
-                try self.device.submitKernel(rc.q, rc.kernels.dense.split_pair_f16, .{ (qk_dim + 255) / 256, m * local_h, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_q), null);
+                        // Interleaved 3D MRoPE on trailing 64 dims of Q and K_rope.
+                        const inv_va = if (is_sp) rc.inv_freq_sparse.va else rc.inv_freq_swa.va;
+                        const mq = hy_abi.Hix2Hy41MropeArgs{
+                            .x_va = rc.q_full.va,
+                            .pos3d_i32_va = rc.pos3d.va,
+                            .inv_freq_f32_va = inv_va,
+                            .m_tokens = m,
+                            .n_heads = local_h,
+                            .head_dim = qk_dim,
+                            .rope_dim = self.cfg.qk_rope_head_dim,
+                            .sec_h = self.cfg.mrope_section[1],
+                            .sec_w = self.cfg.mrope_section[2],
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.mla.mrope_tail64, .{ m * local_h, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&mq), null);
+                        const mk = hy_abi.Hix2Hy41MropeArgs{
+                            .x_va = rc.k_rope.va,
+                            .pos3d_i32_va = rc.pos3d.va,
+                            .inv_freq_f32_va = inv_va,
+                            .m_tokens = m,
+                            .n_heads = 1,
+                            .head_dim = self.cfg.qk_rope_head_dim,
+                            .rope_dim = self.cfg.qk_rope_head_dim,
+                            .sec_h = self.cfg.mrope_section[1],
+                            .sec_w = self.cfg.mrope_section[2],
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.mla.mrope_tail64, .{ m, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&mk), null);
 
-                // Store latent KV row (FP16 or INT8+FP16 scale).
-                const kvs_a = hy_abi.Hix2Hy41KvStoreArgs{
-                    .kv_in_va = rc.kv_lat.va,
-                    .k_rope_va = rc.k_rope.va,
-                    .cache_va = rc.kv_va[li],
-                    .scale_va = rc.kv_scale_va[li],
-                    .m_tokens = m,
-                    .slot_base = pos_base,
-                    .kv_lora = self.cfg.kv_lora_rank,
-                    .qk_rope = self.cfg.qk_rope_head_dim,
-                    .ring_cap = rc.kv_ring_cap[li],
-                    .is_int8 = @intFromBool(self.kv_i8),
-                };
-                try self.device.submitKernel(rc.q, rc.kernels.dense.kv_store, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kvs_a), null);
+                        // Split Q_full -> (q_nope, q_rope).
+                        const sp_q = hy_abi.Hix2Hy41DenseArgs{
+                            .x_va = rc.q_full.va,
+                            .out_va = rc.q_nope.va,
+                            .aux_va = rc.q_rope.va,
+                            .m_tokens = m,
+                            .n_out = self.cfg.qk_nope_head_dim,
+                            .k_in = self.cfg.qk_rope_head_dim,
+                            .aux_u32 = local_h,
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.dense.split_pair_f16, .{ (qk_dim + 255) / 256, m * local_h, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_q), null);
 
-                // Compressed Indexer (sparse) or SWA-512 ring indices (SWA).
-                const dfly_dl = self.dflySlotForTargetLayer(li);
-                const idx_slice = if (dfly_dl) |dl| rc.dfly_target_topk[dl] else rc.indices_i32;
-                if (is_sp) {
-                    try self.runCompressedIndexer(rc, li, idx_slice, m, pos_base, k_len, save_tail);
-                    if (dfly_dl) |dl| {
-                        self.last_target_k_len[dl] = k_len;
-                        self.last_target_idx_stride[dl] = @min(k_len, self.cfg.candidate_topk);
+                        // Store latent KV row (FP16 or INT8+FP16 scale).
+                        const kvs_a = hy_abi.Hix2Hy41KvStoreArgs{
+                            .kv_in_va = rc.kv_lat.va,
+                            .k_rope_va = rc.k_rope.va,
+                            .cache_va = rc.kv_va[li],
+                            .scale_va = rc.kv_scale_va[li],
+                            .m_tokens = m,
+                            .slot_base = pos_base,
+                            .kv_lora = self.cfg.kv_lora_rank,
+                            .qk_rope = self.cfg.qk_rope_head_dim,
+                            .ring_cap = rc.kv_ring_cap[li],
+                            .is_int8 = @intFromBool(self.kv_i8),
+                        };
+                        try self.device.submitKernel(rc.q, rc.kernels.dense.kv_store, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kvs_a), null);
+                        recordSegPatch(rc, @offsetOf(hy_abi.Hix2Hy41KvStoreArgs, "slot_base"), .slot_base);
+                        if (use_attn_pre_graph) try self.endAndReplayGraphSeg(rc);
                     }
-                }
 
-                // Absorbed Q, Sparse/SWA MLA attention with learnable sink, absorbed V + sigmoid gate.
-                // SWA uses zero-upload causal ring addressing on GPU (pad0=ring_cap, ring_start=pos_base).
-                const mla_a = hy_abi.Hix2Hy41MlaArgs{
-                    .q_abs_va = rc.q_abs.va,
-                    .q_nope_va = rc.q_nope.va,
-                    .q_rope_va = rc.q_rope.va,
-                    .kv_cache_va = rc.kv_va[li],
-                    .kv_b_va = lv.kv_b_proj,
-                    .indices_i32_va = if (is_sp) idx_slice.va else 0,
-                    .sink_f32_va = lv.learnable_sink_f32,
-                    .gate_va = rc.attn_gate.va,
-                    .out_va = rc.attn_read.va,
-                    .kv_scale_va = rc.kv_scale_va[li],
-                    .m_tokens = m,
-                    .n_heads = local_h,
-                    .k_len = k_len,
-                    .kv_lora = self.cfg.kv_lora_rank,
-                    .qk_nope = self.cfg.qk_nope_head_dim,
-                    .qk_rope = self.cfg.qk_rope_head_dim,
-                    .v_dim = self.cfg.v_head_dim,
-                    .scale = attn_scale,
-                    .is_ring = @intFromBool(!is_sp),
-                    .ring_start = if (is_sp) 0 else pos_base,
-                    .kv_is_int8 = @intFromBool(self.kv_i8),
-                    .pad0 = if (is_sp) 0 else rc.kv_ring_cap[li],
-                };
-                const kv_splits: u32 = (self.cfg.kv_lora_rank + 127) / 128;
-                try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ local_h * kv_splits, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
-                try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn, .{ local_h, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
-                var pg_a = mla_a;
-                pg_a.q_abs_va = rc.attn_read.va;
-                pg_a.out_va = rc.attn_out.va;
-                try self.device.submitKernel(rc.q, rc.kernels.mla.proj_gate, .{ (self.cfg.v_head_dim + 3) / 4, m * local_h, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pg_a), null);
+                    // Compressed Indexer (sparse) or SWA-512 ring indices (SWA).
+                    const dfly_dl = self.dflySlotForTargetLayer(li);
+                    const idx_slice = if (dfly_dl) |dl| rc.dfly_target_topk[dl] else rc.indices_i32;
+                    if (is_sp) {
+                        try self.runCompressedIndexer(rc, li, idx_slice, m, pos_base, k_len, save_tail);
+                        if (dfly_dl) |dl| {
+                            self.last_target_k_len[dl] = k_len;
+                            self.last_target_idx_stride[dl] = @min(k_len, self.cfg.candidate_topk);
+                        }
+                    }
 
-                // o_proj (row-partial across TP heads).
-                if (lv.is_fp8_attn) {
-                    try self.launchFp8Gemv(rc, lv.o_proj, lv.o_proj_scale, rc.attn_out.va, rc.proj_out.va, m, H, local_h * self.cfg.v_head_dim);
-                } else {
-                    try self.launchBf16Gemv(rc, rc.attn_out.va, lv.o_proj, 0, rc.proj_out.va, m, H, local_h * self.cfg.v_head_dim, 0, 0, 0);
+                    // Absorbed Q, Sparse/SWA MLA attention with learnable sink, absorbed V + sigmoid gate.
+                    // SWA uses zero-upload causal ring addressing on GPU (pad0=ring_cap, ring_start=pos_base).
+                    const mla_a = hy_abi.Hix2Hy41MlaArgs{
+                        .q_abs_va = rc.q_abs.va,
+                        .q_nope_va = rc.q_nope.va,
+                        .q_rope_va = rc.q_rope.va,
+                        .kv_cache_va = rc.kv_va[li],
+                        .kv_b_va = lv.kv_b_proj,
+                        .indices_i32_va = if (is_sp) idx_slice.va else 0,
+                        .sink_f32_va = lv.learnable_sink_f32,
+                        .gate_va = rc.attn_gate.va,
+                        .out_va = rc.attn_read.va,
+                        .kv_scale_va = rc.kv_scale_va[li],
+                        .m_tokens = m,
+                        .n_heads = local_h,
+                        .k_len = k_len,
+                        .kv_lora = self.cfg.kv_lora_rank,
+                        .qk_nope = self.cfg.qk_nope_head_dim,
+                        .qk_rope = self.cfg.qk_rope_head_dim,
+                        .v_dim = self.cfg.v_head_dim,
+                        .scale = attn_scale,
+                        .is_ring = @intFromBool(!is_sp),
+                        .ring_start = if (is_sp) 0 else pos_base,
+                        .kv_is_int8 = @intFromBool(self.kv_i8),
+                        .pad0 = if (is_sp) 0 else rc.kv_ring_cap[li],
+                    };
+                    if (m >= 16) {
+                        try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q_bm64n64, .{ (self.cfg.kv_lora_rank + 63) / 64, (m + 63) / 64, local_h }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+                    } else {
+                        const kv_splits: u32 = (self.cfg.kv_lora_rank + 127) / 128;
+                        try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ local_h * kv_splits, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+                    }
+                    try self.submitMlaSparseAttn(rc, mla_a);
+                    var pg_a = mla_a;
+                    pg_a.q_abs_va = rc.attn_read.va;
+                    pg_a.out_va = rc.attn_out.va;
+                    if (m >= 16) {
+                        try self.device.submitKernel(rc.q, rc.kernels.mla.proj_gate_bm64n64, .{ (self.cfg.v_head_dim + 63) / 64, (m + 63) / 64, local_h }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pg_a), null);
+                    } else {
+                        try self.device.submitKernel(rc.q, rc.kernels.mla.proj_gate, .{ (self.cfg.v_head_dim + 3) / 4, m * local_h, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pg_a), null);
+                    }
+
+                    // o_proj (row-partial across TP heads).
+                    if (lv.is_fp8_attn) {
+                        try self.launchFp8Gemv(rc, lv.o_proj, lv.o_proj_scale, rc.attn_out.va, rc.proj_out.va, m, H, local_h * self.cfg.v_head_dim);
+                    } else {
+                        try self.launchBf16Gemv(rc, rc.attn_out.va, lv.o_proj, 0, rc.proj_out.va, m, H, local_h * self.cfg.v_head_dim, 0, 0, 0);
+                    }
+                    if (use_attn_graph) try self.endAndReplayGraphSeg(rc);
                 }
             }
             try self.allReduceF16(getProjOutVa, m_usize * H);
 
             for (self.ranks) |*rc| {
                 const lv = &rc.weights.layers[li];
-                try self.launchRmsNorm(rc, rc.proj_out.va, lv.post_proj_norm, rc.proj_norm.va, m, H, self.cfg.rms_norm_eps);
-                const pa = hy_abi.Hix2Hy41IhcArgs{
-                    .streams_va = rc.streams.va,
-                    .out_va = rc.proj_norm.va,
-                    .post_f32_va = rc.post_w.va,
-                    .m_tokens = m,
-                    .hidden = H,
-                    .hc_mult = self.cfg.hc_mult,
-                };
-                try self.device.submitKernel(rc.q, rc.kernels.ihc.post_add, .{ (H + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pa), null);
-
-                // --- MLP sublayer ---
-                const ihc_m = hy_abi.Hix2Hy41IhcArgs{
-                    .streams_va = rc.streams.va,
-                    .fn_f32_va = lv.hc_mlp_fn,
-                    .base_f32_va = lv.hc_mlp_base,
-                    .scale_f32_va = lv.hc_mlp_scale,
-                    .out_va = rc.h.va,
-                    .post_f32_va = rc.post_w.va,
-                    .m_tokens = m,
-                    .hidden = H,
-                    .hc_mult = self.cfg.hc_mult,
-                    .rms_eps = self.cfg.rms_norm_eps,
-                    .hc_eps = self.cfg.hc_eps,
-                    .hc_magnitude = self.cfg.hc_magnitude,
-                };
-                try self.device.submitKernel(rc.q, rc.kernels.ihc.pre_mix, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ihc_m), null);
-                try self.launchRmsNorm(rc, rc.h.va, lv.post_attn_ln, rc.h_norm.va, m, H, self.cfg.rms_norm_eps);
-
-                if (self.cfg.layer_mlp[li] == .dense) {
-                    const di = rc.weights.plan.local_dense_inter;
-                    try self.launchBf16Gemv(rc, rc.h_norm.va, lv.dense_gate, 0, rc.dense_g.va, m, di, H, 0, 0, 0);
-                    try self.launchBf16Gemv(rc, rc.h_norm.va, lv.dense_up, 0, rc.dense_u.va, m, di, H, 0, 0, 0);
-                    const sw_a = hy_abi.Hix2Hy41DenseArgs{ .x_va = rc.dense_g.va, .w_va = rc.dense_u.va, .out_va = rc.dense_act.va, .m_tokens = m, .n_out = di };
-                    try self.device.submitKernel(rc.q, rc.kernels.dense.swiglu_plain, .{ (di + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_a), null);
-                    try self.launchBf16Gemv(rc, rc.dense_act.va, lv.dense_down, 0, rc.proj_out.va, m, H, di, 0, 0, 0);
-                } else {
-                    const rdim = self.cfg.routed_expert_hidden_size;
-                    const mid = self.cfg.moe_intermediate_size;
-                    const tk = self.cfg.num_experts_per_tok;
-                    try self.launchBf16Gemv(rc, rc.h_norm.va, lv.routed_down_proj, 0, rc.moe_lat.va, m, rdim, H, 0, 0, 0);
-                    try self.launchBf16Gemv(rc, rc.h_norm.va, lv.router_w, 0, rc.router_logits_f32.va, m, self.cfg.n_routed_experts, H, 0, 0, 1);
-                    const r_a = hy_abi.Hix2Hy41MoeRouterArgs{
-                        .x_va = rc.router_logits_f32.va,
-                        .w_bf16_va = 0,
-                        .bias_f32_va = lv.router_bias_f32,
-                        .out_idx_va = rc.topk_idx.va,
-                        .out_w_va = rc.topk_w.va,
+                const use_mlp_graph = (m <= 8);
+                const mlp_key = Hy41SegKey{ .m = m, .seg = @intCast(li * 3 + 1), .aux = rc.streams_parity, .is_full_ctx = 0 };
+                const mlp_hit = if (use_mlp_graph) try self.beginGraphSeg(rc, mlp_key, 0) else false;
+                if (!mlp_hit) {
+                    errdefer self.abortGraphSeg(rc);
+                    try self.launchRmsNorm(rc, rc.proj_out.va, lv.post_proj_norm, rc.proj_norm.va, m, H, self.cfg.rms_norm_eps);
+                    const pa = hy_abi.Hix2Hy41IhcArgs{
+                        .streams_va = rc.streams.va,
+                        .out_va = rc.proj_norm.va,
+                        .post_f32_va = rc.post_w.va,
                         .m_tokens = m,
-                        .n_experts = self.cfg.n_routed_experts,
                         .hidden = H,
-                        .top_k = tk,
-                        .scaling_factor = self.cfg.routed_scaling_factor,
-                        .norm_topk = @intFromBool(self.cfg.norm_topk_prob),
+                        .hc_mult = self.cfg.hc_mult,
                     };
-                    try self.device.submitKernel(rc.q, rc.kernels.i4.moe_router_topk16, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&r_a), null);
-                    const e_cnt = rc.weights.plan.local_expert_count;
-                    if (m >= 64 and e_cnt <= 512) {
-                        const grp_a = hy_abi.Hix2Hy41I4G128Args{
-                            .out_va = rc.moe_group_meta.va,
-                            .topk_idx_va = rc.topk_idx.va,
-                            .m_tokens = m,
-                            .top_k = tk,
-                            .ep_expert_start = rc.weights.plan.local_expert_start,
-                            .ep_expert_count = e_cnt,
-                        };
-                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_group_local, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&grp_a), null);
-                        const gu_a = hy_abi.Hix2Hy41I4G128Args{
-                            .w_packed_va = lv.mlp_gate_up_packed,
-                            .w_scale_bf16_va = lv.mlp_gate_up_scale,
-                            .x_va = rc.moe_lat.va,
-                            .out_va = rc.moe_gu.va,
-                            .topk_idx_va = rc.topk_idx.va,
-                            .topk_weight_va = rc.moe_group_meta.va,
-                            .m_tokens = m,
-                            .n_out = mid,
-                            .k_in = rdim,
-                            .top_k = tk,
-                            .ep_expert_start = rc.weights.plan.local_expert_start,
-                            .ep_expert_count = e_cnt,
-                        };
-                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_gate_up_grouped, .{ (mid + 127) / 128, e_cnt, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gu_a), null);
-                        const dn_a = hy_abi.Hix2Hy41I4G128Args{
-                            .w_packed_va = lv.mlp_down_packed,
-                            .w_scale_bf16_va = lv.mlp_down_scale,
-                            .x_va = rc.moe_gu.va,
-                            .out_va = rc.moe_down_slot_f32.va,
-                            .topk_idx_va = rc.topk_idx.va,
-                            .topk_weight_va = rc.moe_group_meta.va,
-                            .m_tokens = m,
-                            .n_out = rdim,
-                            .k_in = mid,
-                            .top_k = tk,
-                            .ep_expert_start = rc.weights.plan.local_expert_start,
-                            .ep_expert_count = e_cnt,
-                        };
-                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_down_grouped, .{ (rdim + 127) / 128, e_cnt, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dn_a), null);
-                        const rd_a = hy_abi.Hix2Hy41I4G128Args{
-                            .x_va = rc.moe_down_slot_f32.va,
-                            .out_va = rc.moe_down_f32.va,
-                            .topk_idx_va = rc.topk_idx.va,
-                            .topk_weight_va = rc.topk_w.va,
-                            .m_tokens = m,
-                            .n_out = rdim,
-                            .k_in = mid,
-                            .top_k = tk,
-                            .ep_expert_start = rc.weights.plan.local_expert_start,
-                            .ep_expert_count = e_cnt,
-                        };
-                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_down_reduce, .{ (rdim + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rd_a), null);
+                    try self.device.submitKernel(rc.q, rc.kernels.ihc.post_add, .{ ihcPostAddGridX(H, pa.out_va, pa.streams_va), m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pa), null);
+
+                    // --- MLP sublayer ---
+                    const ihc_m = hy_abi.Hix2Hy41IhcArgs{
+                        .streams_va = rc.streams.va,
+                        .fn_f32_va = lv.hc_mlp_fn,
+                        .base_f32_va = lv.hc_mlp_base,
+                        .scale_f32_va = lv.hc_mlp_scale,
+                        .out_va = rc.h.va,
+                        .post_f32_va = rc.post_w.va,
+                        .m_tokens = m,
+                        .hidden = H,
+                        .hc_mult = self.cfg.hc_mult,
+                        .rms_eps = self.cfg.rms_norm_eps,
+                        .hc_eps = self.cfg.hc_eps,
+                        .hc_magnitude = self.cfg.hc_magnitude,
+                    };
+                    try self.device.submitKernel(rc.q, rc.kernels.ihc.pre_mix, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ihc_m), null);
+                    try self.launchRmsNorm(rc, rc.h.va, lv.post_attn_ln, rc.h_norm.va, m, H, self.cfg.rms_norm_eps);
+
+                    if (self.cfg.layer_mlp[li] == .dense) {
+                        const di = rc.weights.plan.local_dense_inter;
+                        try self.launchBf16Gemv(rc, rc.h_norm.va, lv.dense_gate, 0, rc.dense_g.va, m, di, H, 0, 0, 0);
+                        try self.launchBf16Gemv(rc, rc.h_norm.va, lv.dense_up, 0, rc.dense_u.va, m, di, H, 0, 0, 0);
+                        const sw_a = hy_abi.Hix2Hy41DenseArgs{ .x_va = rc.dense_g.va, .w_va = rc.dense_u.va, .out_va = rc.dense_act.va, .m_tokens = m, .n_out = di };
+                        try self.device.submitKernel(rc.q, rc.kernels.dense.swiglu_plain, .{ (di + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_a), null);
+                        try self.launchBf16Gemv(rc, rc.dense_act.va, lv.dense_down, 0, rc.proj_out.va, m, H, di, 0, 0, 0);
                     } else {
-                        const gu_a = hy_abi.Hix2Hy41I4G128Args{
-                            .w_packed_va = lv.mlp_gate_up_packed,
-                            .w_scale_bf16_va = lv.mlp_gate_up_scale,
-                            .x_va = rc.moe_lat.va,
-                            .out_va = rc.moe_gu.va,
-                            .topk_idx_va = rc.topk_idx.va,
-                            .topk_weight_va = rc.topk_w.va,
+                        const rdim = self.cfg.routed_expert_hidden_size;
+                        const mid = self.cfg.moe_intermediate_size;
+                        const tk = self.cfg.num_experts_per_tok;
+                        try self.launchBf16Gemv(rc, rc.h_norm.va, lv.routed_down_proj, 0, rc.moe_lat.va, m, rdim, H, 0, 0, 0);
+                        try self.launchBf16Gemv(rc, rc.h_norm.va, lv.router_w, 0, rc.router_logits_f32.va, m, self.cfg.n_routed_experts, H, 0, 0, 1);
+                        const r_a = hy_abi.Hix2Hy41MoeRouterArgs{
+                            .x_va = rc.router_logits_f32.va,
+                            .w_bf16_va = 0,
+                            .bias_f32_va = lv.router_bias_f32,
+                            .out_idx_va = rc.topk_idx.va,
+                            .out_w_va = rc.topk_w.va,
                             .m_tokens = m,
-                            .n_out = mid,
-                            .k_in = rdim,
+                            .n_experts = self.cfg.n_routed_experts,
+                            .hidden = H,
                             .top_k = tk,
-                            .ep_expert_start = rc.weights.plan.local_expert_start,
-                            .ep_expert_count = e_cnt,
+                            .scaling_factor = self.cfg.routed_scaling_factor,
+                            .norm_topk = @intFromBool(self.cfg.norm_topk_prob),
                         };
-                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_gate_up_swiglu, .{ (mid + 3) / 4, m * tk, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gu_a), null);
-                        const dn_a = hy_abi.Hix2Hy41I4G128Args{
-                            .w_packed_va = lv.mlp_down_packed,
-                            .w_scale_bf16_va = lv.mlp_down_scale,
-                            .x_va = rc.moe_gu.va,
-                            .out_va = rc.moe_down_f32.va,
-                            .topk_idx_va = rc.topk_idx.va,
-                            .topk_weight_va = rc.topk_w.va,
-                            .m_tokens = m,
-                            .n_out = rdim,
-                            .k_in = mid,
-                            .top_k = tk,
-                            .ep_expert_start = rc.weights.plan.local_expert_start,
-                            .ep_expert_count = e_cnt,
-                        };
-                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_down_accum, .{ (rdim + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dn_a), null);
+                        try self.device.submitKernel(rc.q, rc.kernels.i4.moe_router_topk16, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&r_a), null);
+                        const e_cnt = rc.weights.plan.local_expert_count;
+                        if (m >= 64 and e_cnt <= 512) {
+                            const grp_a = hy_abi.Hix2Hy41I4G128Args{
+                                .out_va = rc.moe_group_meta.va,
+                                .topk_idx_va = rc.topk_idx.va,
+                                .m_tokens = m,
+                                .top_k = tk,
+                                .ep_expert_start = rc.weights.plan.local_expert_start,
+                                .ep_expert_count = e_cnt,
+                            };
+                            try self.device.submitKernel(rc.q, rc.kernels.i4.moe_group_local, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&grp_a), null);
+                            const qx_a = hy_abi.Hix2Hy41I4G128Args{
+                                .x_va = rc.moe_lat.va,
+                                .out_va = rc.moe_xq.va,
+                                .m_tokens = m,
+                                .k_in = rdim,
+                            };
+                            try self.device.submitKernel(rc.q, rc.kernels.i4.i4_quant_x_g128, .{ (((rdim + 127) / 128) + 7) / 8, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qx_a), null);
+                            const gu_a = hy_abi.Hix2Hy41I4G128Args{
+                                .w_packed_va = lv.mlp_gate_up_packed,
+                                .w_scale_bf16_va = lv.mlp_gate_up_scale,
+                                .x_va = rc.moe_xq.va,
+                                .out_va = rc.moe_guq.va,
+                                .topk_idx_va = rc.topk_idx.va,
+                                .topk_weight_va = rc.moe_group_meta.va,
+                                .m_tokens = m,
+                                .n_out = mid,
+                                .k_in = rdim,
+                                .top_k = tk,
+                                .ep_expert_start = rc.weights.plan.local_expert_start,
+                                .ep_expert_count = e_cnt,
+                            };
+                            try self.device.submitKernel(rc.q, rc.kernels.i4.moe_gate_up_sdot4, .{ (mid + 63) / 64, e_cnt, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gu_a), null);
+                            const dn_a = hy_abi.Hix2Hy41I4G128Args{
+                                .w_packed_va = lv.mlp_down_packed,
+                                .w_scale_bf16_va = lv.mlp_down_scale,
+                                .x_va = rc.moe_guq.va,
+                                .out_va = rc.moe_down_slot_f32.va,
+                                .topk_idx_va = rc.topk_idx.va,
+                                .topk_weight_va = rc.moe_group_meta.va,
+                                .m_tokens = m,
+                                .n_out = rdim,
+                                .k_in = mid,
+                                .top_k = tk,
+                                .ep_expert_start = rc.weights.plan.local_expert_start,
+                                .ep_expert_count = e_cnt,
+                            };
+                            try self.device.submitKernel(rc.q, rc.kernels.i4.moe_down_sdot4, .{ (rdim + 63) / 64, e_cnt, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dn_a), null);
+                            const rd_a = hy_abi.Hix2Hy41I4G128Args{
+                                .x_va = rc.moe_down_slot_f32.va,
+                                .out_va = rc.moe_down_f32.va,
+                                .topk_idx_va = rc.topk_idx.va,
+                                .topk_weight_va = rc.topk_w.va,
+                                .m_tokens = m,
+                                .n_out = rdim,
+                                .k_in = mid,
+                                .top_k = tk,
+                                .ep_expert_start = rc.weights.plan.local_expert_start,
+                                .ep_expert_count = e_cnt,
+                            };
+                            try self.device.submitKernel(rc.q, rc.kernels.i4.moe_down_reduce, .{ (rdim + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rd_a), null);
+                        } else {
+                            const gu_a = hy_abi.Hix2Hy41I4G128Args{
+                                .w_packed_va = lv.mlp_gate_up_packed,
+                                .w_scale_bf16_va = lv.mlp_gate_up_scale,
+                                .x_va = rc.moe_lat.va,
+                                .out_va = rc.moe_gu.va,
+                                .topk_idx_va = rc.topk_idx.va,
+                                .topk_weight_va = rc.topk_w.va,
+                                .m_tokens = m,
+                                .n_out = mid,
+                                .k_in = rdim,
+                                .top_k = tk,
+                                .ep_expert_start = rc.weights.plan.local_expert_start,
+                                .ep_expert_count = e_cnt,
+                            };
+                            try self.device.submitKernel(rc.q, rc.kernels.i4.moe_gate_up_swiglu, .{ (mid + 3) / 4, m * tk, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gu_a), null);
+                            const dn_a = hy_abi.Hix2Hy41I4G128Args{
+                                .w_packed_va = lv.mlp_down_packed,
+                                .w_scale_bf16_va = lv.mlp_down_scale,
+                                .x_va = rc.moe_gu.va,
+                                .out_va = rc.moe_down_f32.va,
+                                .topk_idx_va = rc.topk_idx.va,
+                                .topk_weight_va = rc.topk_w.va,
+                                .m_tokens = m,
+                                .n_out = rdim,
+                                .k_in = mid,
+                                .top_k = tk,
+                                .ep_expert_start = rc.weights.plan.local_expert_start,
+                                .ep_expert_count = e_cnt,
+                            };
+                            try self.device.submitKernel(rc.q, rc.kernels.i4.moe_down_accum, .{ (rdim + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dn_a), null);
+                        }
+                        // Linearity: sum_r(W_up * moe_down_r + sh_out_r) == W_up * sum_r(moe_down_r) + sum_r(sh_out_r).
+                        // Eliminates all 41 allReduceF32(moe_down_f32) collectives and merges tail_seg into mlp_seg.
+                        try self.launchBf16Gemv(rc, rc.moe_down_f32.va, lv.routed_up_proj, 0, rc.moe_out.va, m, H, self.cfg.routed_expert_hidden_size, 0, 0, 8);
+                        const shi = rc.weights.plan.local_shared_inter;
+                        try self.launchBf16Gemv(rc, rc.h_norm.va, lv.shared_gate, 0, rc.sh_g.va, m, shi, H, 0, 0, 0);
+                        try self.launchBf16Gemv(rc, rc.h_norm.va, lv.shared_up, 0, rc.sh_u.va, m, shi, H, 0, 0, 0);
+                        const ssw = hy_abi.Hix2Hy41DenseArgs{ .x_va = rc.sh_g.va, .w_va = rc.sh_u.va, .out_va = rc.sh_act.va, .m_tokens = m, .n_out = shi };
+                        try self.device.submitKernel(rc.q, rc.kernels.dense.swiglu_plain, .{ (shi + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ssw), null);
+                        try self.launchBf16Gemv(rc, rc.sh_act.va, lv.shared_down, 0, rc.sh_out.va, m, H, shi, 0, 0, 0);
+                        const add_a = hy_abi.Hix2Hy41DenseArgs{ .x_va = rc.moe_out.va, .w_va = rc.sh_out.va, .out_va = rc.proj_out.va, .m_tokens = m, .n_out = H };
+                        try self.device.submitKernel(rc.q, rc.kernels.dense.add_f16, .{ (H + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&add_a), null);
                     }
+                    if (use_mlp_graph) try self.endAndReplayGraphSeg(rc);
                 }
             }
 
-            if (self.cfg.layer_mlp[li] == .dense) {
-                try self.allReduceF16(getProjOutVa, m_usize * H);
-            } else {
-                try self.allReduceF32(getMoeDownF32Va, m_usize * self.cfg.routed_expert_hidden_size);
-                for (self.ranks) |*rc| {
-                    const lv = &rc.weights.layers[li];
-                    // routed_expert_up_proj reads FP32 moe_down_f32 via flags=8!
-                    try self.launchBf16Gemv(rc, rc.moe_down_f32.va, lv.routed_up_proj, 0, rc.moe_out.va, m, H, self.cfg.routed_expert_hidden_size, 0, 0, 8);
-                    const shi = rc.weights.plan.local_shared_inter;
-                    try self.launchBf16Gemv(rc, rc.h_norm.va, lv.shared_gate, 0, rc.sh_g.va, m, shi, H, 0, 0, 0);
-                    try self.launchBf16Gemv(rc, rc.h_norm.va, lv.shared_up, 0, rc.sh_u.va, m, shi, H, 0, 0, 0);
-                    const ssw = hy_abi.Hix2Hy41DenseArgs{ .x_va = rc.sh_g.va, .w_va = rc.sh_u.va, .out_va = rc.sh_act.va, .m_tokens = m, .n_out = shi };
-                    try self.device.submitKernel(rc.q, rc.kernels.dense.swiglu_plain, .{ (shi + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ssw), null);
-                    try self.launchBf16Gemv(rc, rc.sh_act.va, lv.shared_down, 0, rc.sh_out.va, m, H, shi, 0, 0, 0);
-                }
-                try self.allReduceF16(getShOutVa, m_usize * H);
-                for (self.ranks) |*rc| {
-                    const add_a = hy_abi.Hix2Hy41DenseArgs{ .x_va = rc.moe_out.va, .w_va = rc.sh_out.va, .out_va = rc.proj_out.va, .m_tokens = m, .n_out = H };
-                    try self.device.submitKernel(rc.q, rc.kernels.dense.add_f16, .{ (H + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&add_a), null);
-                }
-            }
+            try self.allReduceF16(getProjOutVa, m_usize * H);
 
             for (self.ranks) |*rc| {
                 const lv = &rc.weights.layers[li];
@@ -1670,42 +2138,54 @@ pub const Hy41Runtime = struct {
                     .hidden = H,
                     .hc_mult = self.cfg.hc_mult,
                 };
-                try self.device.submitKernel(rc.q, rc.kernels.ihc.post_add, .{ (H + 255) / 256, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pm), null);
+                try self.device.submitKernel(rc.q, rc.kernels.ihc.post_add, .{ ihcPostAddGridX(H, pm.out_va, pm.streams_va), m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pm), null);
             }
         }
 
         // 4. Final hc_head collapse -> prenorm_h (also DFly2.1 fuse012 tap) -> model.norm -> TP lm_head -> argmax.
         const n_out_rows: u32 = @intCast(out_argmax.len);
         for (self.ranks) |*rc| {
-            const tap_va = if (save_prenorm_last) rc.last_prenorm_h.va else rc.prenorm_h.va;
-            const hc_a = hy_abi.Hix2Hy41IhcArgs{
-                .streams_va = rc.streams.va,
-                .fn_f32_va = rc.weights.hc_head_fn_va,
-                .base_f32_va = rc.weights.hc_head_base_va,
-                .scale_f32_va = rc.weights.hc_head_scale_va,
-                .out_va = tap_va,
-                .m_tokens = m,
-                .hidden = H,
-                .hc_mult = self.cfg.hc_mult,
-                .rms_eps = self.cfg.rms_norm_eps,
-                .hc_eps = self.cfg.hc_eps,
-                .hc_magnitude = self.cfg.hc_magnitude,
+            const use_head_graph = (m <= 8);
+            const head_key = Hy41SegKey{
+                .m = m,
+                .seg = @intCast(hy_cfg.MAX_LAYERS * 3),
+                .aux = (@as(u8, @intFromBool(save_prenorm_last)) << 5) | (@as(u8, rc.streams_parity) << 4) | @as(u8, @intCast(@min(n_out_rows, 15))),
+                .is_full_ctx = 0,
             };
-            try self.device.submitKernel(rc.q, rc.kernels.ihc.head_collapse, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&hc_a), null);
-            try self.launchRmsNorm(rc, tap_va, rc.weights.final_norm_va, rc.h_norm.va, m, H, self.cfg.rms_norm_eps);
-            const lm_in_va = if (n_out_rows == 1) rc.h_norm.va + @as(u64, m - 1) * H * 2 else rc.h_norm.va;
-            const lv_count = rc.weights.plan.local_vocab_count;
-            const lv_start = rc.weights.plan.local_vocab_start;
-            try self.launchBf16Gemv(rc, lm_in_va, rc.weights.lm_head_va, 0, rc.logits_f32.va, n_out_rows, lv_count, H, 0, lv_count, 1);
-            const am_a = hy_abi.Hix2Hy41ArgmaxArgs{
-                .logits_va = rc.logits_f32.va,
-                .out_val_va = rc.argmax_v.va,
-                .out_idx_va = rc.argmax_i.va,
-                .m_tokens = n_out_rows,
-                .n_vocab = lv_count,
-                .row_offset = lv_start,
-            };
-            try self.device.submitKernel(rc.q, rc.kernels.dense.argmax_f32, .{ n_out_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_a), null);
+            const head_hit = if (use_head_graph) try self.beginGraphSeg(rc, head_key, 0) else false;
+            if (!head_hit) {
+                errdefer self.abortGraphSeg(rc);
+                const tap_va = if (save_prenorm_last) rc.last_prenorm_h.va else rc.prenorm_h.va;
+                const hc_a = hy_abi.Hix2Hy41IhcArgs{
+                    .streams_va = rc.streams.va,
+                    .fn_f32_va = rc.weights.hc_head_fn_va,
+                    .base_f32_va = rc.weights.hc_head_base_va,
+                    .scale_f32_va = rc.weights.hc_head_scale_va,
+                    .out_va = tap_va,
+                    .m_tokens = m,
+                    .hidden = H,
+                    .hc_mult = self.cfg.hc_mult,
+                    .rms_eps = self.cfg.rms_norm_eps,
+                    .hc_eps = self.cfg.hc_eps,
+                    .hc_magnitude = self.cfg.hc_magnitude,
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.ihc.head_collapse, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&hc_a), null);
+                try self.launchRmsNorm(rc, tap_va, rc.weights.final_norm_va, rc.h_norm.va, m, H, self.cfg.rms_norm_eps);
+                const lm_in_va = if (n_out_rows == 1) rc.h_norm.va + @as(u64, m - 1) * H * 2 else rc.h_norm.va;
+                const lv_count = rc.weights.plan.local_vocab_count;
+                const lv_start = rc.weights.plan.local_vocab_start;
+                try self.launchBf16Gemv(rc, lm_in_va, rc.weights.lm_head_va, 0, rc.logits_f32.va, n_out_rows, lv_count, H, 0, lv_count, 1);
+                const am_a = hy_abi.Hix2Hy41ArgmaxArgs{
+                    .logits_va = rc.logits_f32.va,
+                    .out_val_va = rc.argmax_v.va,
+                    .out_idx_va = rc.argmax_i.va,
+                    .m_tokens = n_out_rows,
+                    .n_vocab = lv_count,
+                    .row_offset = lv_start,
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.dense.argmax_f32, .{ n_out_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_a), null);
+                if (use_head_graph) try self.endAndReplayGraphSeg(rc);
+            }
         }
         try self.syncAll();
 
@@ -1943,7 +2423,7 @@ pub const Hy41Runtime = struct {
                 };
                 const kv_splits: u32 = (self.cfg.kv_lora_rank + 127) / 128;
                 try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ local_h * kv_splits, (n_spec + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
-                try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn, .{ local_h, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+                try self.submitMlaSparseAttn(rc, mla_a);
                 var pg_a = mla_a;
                 pg_a.q_abs_va = rc.attn_read.va;
                 pg_a.out_va = rc.attn_out.va;

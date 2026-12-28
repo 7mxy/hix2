@@ -707,7 +707,12 @@ pub fn loadQwen4WeightsFromSource(
     if (cfg.speculator_mode == .mtp and !has_mtp_in_src) return error.MissingMtpWeights;
     const load_mtp = (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and has_mtp_in_src;
     const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
-    const allow_hc_shard = cfg.hc_sharded_opt orelse offload_moe;
+    const allow_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
+        !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+    else if (cfg.hc_sharded_opt) |hs|
+        hs
+    else
+        offload_moe;
     const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, .{
         .allow_hc_shard = allow_hc_shard,
         .allow_moe_ep = allow_moe_ep,
@@ -1020,6 +1025,8 @@ pub fn loadQwen4WeightsFromSource(
                 .fitq_desc0 = df,
                 .fitq_code_mask = @as(u32, 1) << @intCast(df.code),
                 .fitq_has_out_rot = (df.rot_out > 1),
+                .fitq_max_rot_in = df.rot_in,
+                .fitq_uniform_rot_out = true,
                 .num_slices = 1,
                 .needs_pair_quant = false,
             };
@@ -1046,6 +1053,8 @@ pub fn loadQwen4WeightsFromSource(
 
             var code_mask: u32 = 0;
             var has_out_rot = false;
+            var max_rot_in: u32 = 0;
+            var uniform_rot_out = true;
             var shared_w13_sign_in_va: u64 = 0;
             var shared_w13_sign_in_name: ?[]const u8 = null;
             var shared_w13_sign_in_bytes: []const u8 = &.{};
@@ -1112,6 +1121,8 @@ pub fn loadQwen4WeightsFromSource(
                     .flags = plan.flags,
                     .pad = .{ plan.unit_bits, 0 },
                 };
+                if (plan.rot_in > max_rot_in) max_rot_in = plan.rot_in;
+                if (i > 0 and plan.rot_out != host_descs[0].rot_out) uniform_rot_out = false;
                 code_mask |= @as(u32, 1) << @intCast(plan.code_id);
                 if (is_w13) {
                     layouts[i].w13 = plan.toPagerLayout(sign_in_va, 0, true);
@@ -1141,6 +1152,8 @@ pub fn loadQwen4WeightsFromSource(
                 .fitq_code_mask = code_mask,
                 .fitq_has_out_rot = has_out_rot,
                 .fitq_out_signs_resident = (!is_w13 and has_out_rot),
+                .fitq_max_rot_in = max_rot_in,
+                .fitq_uniform_rot_out = uniform_rot_out,
                 .num_slices = @intCast(exp_count),
                 .needs_pair_quant = false,
             };
@@ -1167,6 +1180,8 @@ pub fn loadQwen4WeightsFromSource(
 
             var code_mask: u32 = 0;
             var has_out_rot = false;
+            var max_rot_in: u32 = 0;
+            var uniform_rot_out = true;
             var nbuf: [256]u8 = undefined;
             for (0..exp_count) |i| {
                 const eid: u32 = @as(u32, @intCast(i)) * ep_world + ep_rank;
@@ -1180,6 +1195,8 @@ pub fn loadQwen4WeightsFromSource(
                     });
                     return error.UnsupportedFitqRotationBlock;
                 }
+                if (df.rot_in > max_rot_in) max_rot_in = df.rot_in;
+                if (i > 0 and df.rot_out != host_descs[0].rot_out) uniform_rot_out = false;
                 if (df.rot_out > 1) has_out_rot = true;
                 host_descs[i] = df;
                 code_mask |= @as(u32, 1) << @intCast(df.code);
@@ -1195,6 +1212,8 @@ pub fn loadQwen4WeightsFromSource(
                 .fitq_code_mask = code_mask,
                 .fitq_has_out_rot = has_out_rot,
                 .fitq_out_signs_resident = !is_w13 and has_out_rot,
+                .fitq_max_rot_in = max_rot_in,
+                .fitq_uniform_rot_out = uniform_rot_out,
                 .num_slices = exp_count,
                 .needs_pair_quant = false,
             };

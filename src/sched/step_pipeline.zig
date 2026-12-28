@@ -54,6 +54,7 @@ pub const InflightStep = struct {
     m_tot: u32 = 0,
     t0_ns: u64 = 0,
     ts_submit_ns: i128 = 0,
+    sliced_m1: bool = false,
     mega_seqs: [MAX_PIPELINE_RANKS]u64 = @splat(0),
     cands: [MAX_PIPELINE_CANDS]StepCandidateMeta = undefined,
     sample_idx: [MAX_PIPELINE_CANDS]u32 = undefined,

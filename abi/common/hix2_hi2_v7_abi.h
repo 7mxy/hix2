@@ -59,6 +59,7 @@ extern "C" {
 #define HIX2_HI2V7_USE_SLC_BIT        (1u << 0)
 #define HIX2_HI2V7_OUT_F32_BIT        (1u << 1)
 #define HIX2_HI2V7_X_RAW_F32_BIT      (1u << 2)
+#define HIX2_HI2V7_X_DEDUP_BIT        (1u << 3)
 
 struct Hix2Hi2V7Desc {
     uint64_t codes_va;          /* input_major: SoA [n_kt, n_words, n_rt] or AoS [n_kt, n_rt, n_words] */
@@ -141,6 +142,15 @@ struct Hix2Hi2V7EpilogueArgs {
     uint32_t flags;        /* HIX2_HI2V7_OUT_F32_BIT | HIX2_HI2V7_X_RAW_F32_BIT */
 };
 
+#ifndef __METAL_VERSION__
+struct Hix2Hi2V7MoeExpertEntry {
+    uint64_t desc_va;
+    uint64_t inv_col_scale_va;
+    uint64_t post_unrot_scale_va;
+    uint64_t pad0;
+};
+#endif
+
 #ifdef __cplusplus
 }
 #endif
@@ -152,6 +162,7 @@ static_assert(sizeof(struct Hix2Hi2V7DecodeI8Args) == 32, "Hix2Hi2V7DecodeI8Args
 static_assert(sizeof(struct Hix2Hi2V7DecodeI4Args) == 48, "Hix2Hi2V7DecodeI4Args size");
 static_assert(sizeof(struct Hix2Hi2V7StripOutliersArgs) == 48, "Hix2Hi2V7StripOutliersArgs size");
 static_assert(sizeof(struct Hix2Hi2V7EpilogueArgs) == 40, "Hix2Hi2V7EpilogueArgs size");
+static_assert(sizeof(struct Hix2Hi2V7MoeExpertEntry) == 32, "Hix2Hi2V7MoeExpertEntry size");
 #endif
 
 #endif /* HIX2_HI2_V7_ABI_H */

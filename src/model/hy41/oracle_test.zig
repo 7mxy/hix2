@@ -80,7 +80,7 @@ fn rmsNormF32(x: []const f32, w: ?[]const f32, out: []f32, eps: f32) void {
 // ---------------------------------------------------------------------------
 
 test "Hy41 ABI package emits valid layouts and KernelBundle metadata" {
-    try std.testing.expectEqual(@as(usize, 8), hy_abi.ALL_BUNDLES.len);
+    try std.testing.expectEqual(@as(usize, 9), hy_abi.ALL_BUNDLES.len);
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(hy_abi.Hix2Hy41Fp8B128Args));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(hy_abi.Hix2Hy41I4G128Args));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(hy_abi.Hix2Hy41MoeRouterArgs));
@@ -312,6 +312,16 @@ test "Engram disk pread + LRU row cache + engram_prefetch coalescing" {
     try std.testing.expectEqualSlices(u8, raw[19 * row_bytes .. 20 * row_bytes], out[3 * row_bytes .. 4 * row_bytes]);
     try std.testing.expectEqual(@as(u64, 1), tbl.cache.hits);
     try std.testing.expectEqual(@as(u64, 2), tbl.cache.misses);
+
+    if (tbl.mapped_data_ptr != null) {
+        // When resident mmap is active, negative sentinels must not count as hits.
+        tbl.resident = true;
+        const hits_before = tbl.cache.hits;
+        const misses_before = tbl.cache.misses;
+        try tbl.gatherRows(&buckets, &out);
+        try std.testing.expectEqual(hits_before + 3, tbl.cache.hits);
+        try std.testing.expectEqual(misses_before, tbl.cache.misses);
+    }
 
     const runs = try tbl.planChunkPrefetch(allocator, 0, &buckets, 4096, 16);
     defer allocator.free(runs);

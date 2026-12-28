@@ -11,6 +11,7 @@ const nowNs = util.common.nowNs;
 pub const DEFAULT_MEGA_CTAS: u32 = 72;
 pub const SUPPORTS_TP: bool = true;
 pub const SUPPORTS_HI2_V6: bool = true;
+pub const SUPPORTS_FITQ2: bool = true;
 
 comptime {
     if (@sizeOf(abi.Hix2Qwen4MegaLayerDesc) != 480) @compileError("Hix2Qwen4MegaLayerDesc size mismatch");
@@ -284,6 +285,7 @@ pub const BuildConfig = struct {
     scratch: ScratchBuildInput,
     profile_va: u64 = 0,
     is_v6: ?bool = null, // null => mc.quant_format.isHi2V6()
+    is_fitq2: bool = false,
     moe_ep: bool = false,
     tp_world: u32 = 1,
     tp_rank: u32 = 0,
@@ -339,6 +341,7 @@ pub const VerifyBuildConfig = struct {
     verify_logits_va: u64,
     num_banks: u32 = abi.HIX2_QWEN4_VERIFY_BANKS,
     is_v6: ?bool = null, // null => mc.quant_format.isHi2V6()
+    is_fitq2: bool = false,
     moe_ep: bool = false,
     tp_world: u32 = 1,
     tp_rank: u32 = 0,
@@ -514,10 +517,11 @@ inline fn resolveOr(val: u32, fallback: u32) u32 {
     return if (val != 0) val else fallback;
 }
 
-inline fn resolveIsV6(mc: *const model_config.ModelConfig, is_v6_opt: ?bool, moe_ep: bool) u32 {
-    const v6 = is_v6_opt orelse mc.quant_format.isHi2V6();
+inline fn resolveIsV6(mc: *const model_config.ModelConfig, is_v6_opt: ?bool, is_fitq2: bool, moe_ep: bool) u32 {
+    const v6 = if (is_fitq2) false else (is_v6_opt orelse mc.quant_format.isHi2V6());
     return (if (v6) abi.HIX2_QWEN4_MEGA_IS_V6_BIT else 0) |
-        (if (v6 and moe_ep) abi.HIX2_QWEN4_MEGA_MOE_EP_BIT else 0);
+        (if ((v6 or is_fitq2) and moe_ep) abi.HIX2_QWEN4_MEGA_MOE_EP_BIT else 0) |
+        (if (is_fitq2) abi.HIX2_QWEN4_MEGA_IS_FITQ2_BIT else 0);
 }
 
 pub fn buildMegaState(
@@ -646,7 +650,7 @@ pub fn buildMegaState(
         .inv_hc = inv_hc,
         .profile_va = cfg.profile_va,
         .p2p_state_va = cfg.p2p_state_va,
-        .is_v6 = resolveIsV6(mc, cfg.is_v6, cfg.moe_ep and cfg.tp_world > 1),
+        .is_v6 = resolveIsV6(mc, cfg.is_v6, cfg.is_fitq2, cfg.moe_ep and cfg.tp_world > 1),
         .tp_world = @max(@as(u32, 1), cfg.tp_world),
         .tp_rank = cfg.tp_rank,
         .vocab_start = cfg.vocab_start,
@@ -1100,7 +1104,7 @@ pub fn buildVerifyState(
         .inv_hc = inv_hc,
         .num_banks = cfg.num_banks,
         .p2p_state_va = cfg.p2p_state_va,
-        .is_v6 = resolveIsV6(mc, cfg.is_v6, cfg.moe_ep and cfg.tp_world > 1),
+        .is_v6 = resolveIsV6(mc, cfg.is_v6, cfg.is_fitq2, cfg.moe_ep and cfg.tp_world > 1),
         .tp_world = @max(@as(u32, 1), cfg.tp_world),
         .tp_rank = cfg.tp_rank,
         .vocab_start = cfg.vocab_start,
@@ -1179,7 +1183,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         const qsa_slice_k = if (profile_enabled and cfg.qsa_slice_prof_k.symbol_ptr != 0) cfg.qsa_slice_prof_k else cfg.qsa_slice_k;
         const lm_slice_k = if (profile_enabled and cfg.lm_slice_prof_k.symbol_ptr != 0) cfg.lm_slice_prof_k else cfg.lm_slice_k;
         const moe_layer_k = if (profile_enabled and cfg.moe_layer_prof_k.symbol_ptr != 0) cfg.moe_layer_prof_k else cfg.moe_layer_k;
-        const is_v6_flag = resolveIsV6(cfg.mc, cfg.is_v6, cfg.moe_ep and cfg.tp_world > 1) != 0;
+        const is_v6_flag = resolveIsV6(cfg.mc, cfg.is_v6, cfg.is_fitq2, cfg.moe_ep and cfg.tp_world > 1) != 0;
         const has_specialized_slices = gdn_slice_k.symbol_ptr != 0 and qsa_slice_k.symbol_ptr != 0 and lm_slice_k.symbol_ptr != 0;
         const specialized_layout_ok = cfg.layers.len > 0 and cfg.layers[0].attn == .gdn and blk: {
             for (cfg.layers) |lin| {
@@ -1206,8 +1210,8 @@ pub const Qwen4VerifyMegaWorker = struct {
         const qsa_m8_k = if (profile_enabled and cfg.qsa_slice_prof_m8_k.symbol_ptr != 0) cfg.qsa_slice_prof_m8_k else cfg.qsa_slice_m8_k;
         const lm_m8_k = if (profile_enabled and cfg.lm_slice_prof_m8_k.symbol_ptr != 0) cfg.lm_slice_prof_m8_k else cfg.lm_slice_m8_k;
         const moe_m8_k = if (profile_enabled and cfg.moe_layer_prof_m8_k.symbol_ptr != 0) cfg.moe_layer_prof_m8_k else cfg.moe_layer_m8_k;
-        const has_m8_dual = (cfg.verify_m8_k.symbol_ptr != 0);
-        const has_specialized_m8 = has_m8_dual and gdn_m8_k.symbol_ptr != 0 and qsa_m8_k.symbol_ptr != 0 and lm_m8_k.symbol_ptr != 0;
+        const has_specialized_m8 = gdn_m8_k.symbol_ptr != 0 and qsa_m8_k.symbol_ptr != 0 and lm_m8_k.symbol_ptr != 0;
+        const has_m8_dual = (cfg.verify_m8_k.symbol_ptr != 0) or (split_verify and use_specialized and has_specialized_m8 and moe_m8_k.symbol_ptr != 0);
         const split_verify_m8 = split_verify and has_m8_dual and
             ((use_specialized and has_specialized_m8) or (!use_specialized and cfg.attn_slice_m8_k.symbol_ptr != 0)) and
             moe_m8_k.symbol_ptr != 0;
@@ -1722,7 +1726,11 @@ pub const Qwen4VerifyMegaWorker = struct {
             const cur = @atomicLoad(u64, @as(*const u64, @ptrCast(@volatileCast(&pkt.done_seq))), .acquire);
             if (cur >= seq) break;
             if ((spin_i & 255) == 0 and (nowNs() - t0) > 10_000_000_000) {
-                if (self.readBarrierAbort()) return error.BarrierAborted;
+                const ab = self.readBarrierAbort();
+                std.log.err("verify_mega waitStep timeout: dev={d} seq={d} done_seq={d} cmd={d} status={d} m={d} slot={d} pos={d} abort={}", .{
+                    self.dev_idx, seq, cur, pkt.cmd, pkt.status, pkt.m_tokens, pkt.slot_idx, pkt.pos_start, ab,
+                });
+                if (ab) return error.BarrierAborted;
                 return error.Timeout;
             }
             spin_i +%= 1;

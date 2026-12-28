@@ -4,6 +4,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
 const kv_o1_mod = @import("../../mem/kv_o1.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -16,6 +17,7 @@ const dense_gemm = @import("../dense_gemm.zig");
 const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 const spec = @import("../../spec/spec.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
 
 pub const KV_BLOCK_SIZE: u32 = abi.HIX2_GLIMMER_KV_BLOCK_SIZE;
 pub const KvCacheMode = kv_pager.KvCacheMode;
@@ -82,6 +84,7 @@ pub const Mat = union(enum) {
 };
 
 pub const EmbedStorage = union(enum) {
+    none,
     fq4: abi.Hix2Fq4Desc,
     f16: u64,
     host_fq4: struct {
@@ -163,22 +166,21 @@ pub const FitqKernels = struct {
         dev_idx: u32,
         hsaco_dir: []const u8,
     ) !FitqKernels {
-        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq_quant.hsaco");
-        var out: FitqKernels = .{
-            .loaded = true,
-            .quant_a8 = try device.getKernel(mod, "hix2_fitq_quant_a8"),
-            .unrot_out = try device.getKernel(mod, "hix2_fitq_unrot_out"),
-            .codecs = undefined,
-        };
+        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq2_quant.hsaco");
+        var out: FitqKernels = .{ .loaded = true };
+        try kernel_bundle.loadRequiredInto(&out, device, mod, .{
+            .quant_a8 = "hix2_fitq_quant_a8",
+            .unrot_out = "hix2_fitq_unrot_out",
+        });
         const names = [_][]const u8{ "t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8" };
         inline for (names, 0..) |nm, idx| {
-            out.codecs[idx] = .{
-                .gemv_a8 = try device.getKernel(mod, "hix2_fitq_" ++ nm ++ "_gemv_a8"),
-                .gemv_a8_cta_sk4 = try device.getKernel(mod, "hix2_fitq_" ++ nm ++ "_gemv_a8_cta_sk4"),
-                .gemm_a8 = try device.getKernel(mod, "hix2_fitq_" ++ nm ++ "_gemm_a8"),
-                .gemm_a8_bm16 = try device.getKernel(mod, "hix2_fitq_" ++ nm ++ "_gemm_a8_bm16"),
-                .gemm_a8_bm64 = try device.getKernel(mod, "hix2_fitq_" ++ nm ++ "_gemm_a8_bm64"),
-            };
+            out.codecs[idx] = try kernel_bundle.loadRequired(FitqCodecKernels, device, mod, .{
+                .gemv_a8 = "hix2_fitq_" ++ nm ++ "_gemv_a8",
+                .gemv_a8_cta_sk4 = "hix2_fitq_" ++ nm ++ "_gemv_a8_cta_sk4",
+                .gemm_a8 = "hix2_fitq_" ++ nm ++ "_gemm_a8",
+                .gemm_a8_bm16 = "hix2_fitq_" ++ nm ++ "_gemm_a8_bm16",
+                .gemm_a8_bm64 = "hix2_fitq_" ++ nm ++ "_gemm_a8_bm64",
+            });
         }
         return out;
     }
@@ -212,19 +214,18 @@ pub const GgmlKernels = struct {
         hsaco_dir: []const u8,
     ) !GgmlKernels {
         const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "ggml_quant.hsaco");
-        var out: GgmlKernels = .{
-            .loaded = true,
-            .quant_a8 = try device.getKernel(mod, "hix2_ggml_quant_a8"),
-            .by_kind = undefined,
-        };
+        var out: GgmlKernels = .{ .loaded = true };
+        try kernel_bundle.loadRequiredInto(&out, device, mod, .{
+            .quant_a8 = "hix2_ggml_quant_a8",
+        });
         inline for (.{ "iq4_nl", "iq4_xs", "q4_k", "q5_k", "q6_k", "q8_0" }, 0..) |sfx, ki| {
-            out.by_kind[ki] = .{
-                .gemv_a8 = try device.getKernel(mod, "hix2_ggml_" ++ sfx ++ "_gemv_a8"),
-                .gemv_a8_cta_sk4 = try device.getKernel(mod, "hix2_ggml_" ++ sfx ++ "_gemv_a8_cta_sk4"),
-                .gemm_a8 = try device.getKernel(mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8"),
-                .gemm_a8_bm16 = try device.getKernel(mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm16"),
-                .gemm_a8_bm64 = try device.getKernel(mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm64"),
-            };
+            out.by_kind[ki] = try kernel_bundle.loadRequired(GgmlKindKernels, device, mod, .{
+                .gemv_a8 = "hix2_ggml_" ++ sfx ++ "_gemv_a8",
+                .gemv_a8_cta_sk4 = "hix2_ggml_" ++ sfx ++ "_gemv_a8_cta_sk4",
+                .gemm_a8 = "hix2_ggml_" ++ sfx ++ "_gemm_a8",
+                .gemm_a8_bm16 = "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm16",
+                .gemm_a8_bm64 = "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm64",
+            });
         }
         return out;
     }
@@ -262,26 +263,27 @@ pub const DFlash2Kernels = struct {
         hsaco_dir: []const u8,
     ) !DFlash2Kernels {
         const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dflash2.hsaco");
-        return .{
-            .loaded = true,
-            .embed_rmsnorm = try device.getKernel(mod, "hix2_dflash2_embed_rmsnorm_f16"),
-            .rmsnorm = try device.getKernel(mod, "hix2_dflash2_rmsnorm_f16"),
-            .add_rmsnorm = try device.getKernel(mod, "hix2_dflash2_add_rmsnorm_f32_to_f16"),
-            .w8_gemm = try device.getKernel(mod, "hix2_dflash2_w8_gemm"),
-            .f16_gemm = try device.getKernel(mod, "hix2_dflash2_f16_gemm"),
-            .grouped_conv = try device.getKernel(mod, "hix2_dflash2_grouped_conv_f16"),
-            .conv_add_rmsnorm = try device.getKernel(mod, "hix2_dflash2_conv_add_rmsnorm_f32_to_f16"),
-            .conv_w8_gemm = try device.getKernel(mod, "hix2_dflash2_conv_w8_gemm"),
-            .conv_f16_gemm = try device.getKernel(mod, "hix2_dflash2_conv_f16_gemm"),
-            .ctx_kv_prep = try device.getKernel(mod, "hix2_dflash2_ctx_kv_prep_f16"),
-            .qk_prep = try device.getKernel(mod, "hix2_dflash2_qk_prep_f16"),
-            .attn = try device.getKernel(mod, "hix2_dflash2_attn_f16"),
-            .swiglu = try device.getKernel(mod, "hix2_dflash2_swiglu_f16"),
-            .topk16_part = try device.getKernel(mod, "hix2_dflash2_topk16_part_f32"),
-            .topk16_final = try device.getKernel(mod, "hix2_dflash2_topk16_final_f32"),
-            .score_edges = try device.getKernel(mod, "hix2_dflash2_score_edges_f32"),
-            .selector_walk = try device.getKernel(mod, "hix2_dflash2_selector_walk"),
-        };
+        var out: DFlash2Kernels = .{ .loaded = true };
+        try kernel_bundle.loadRequiredInto(&out, device, mod, .{
+            .embed_rmsnorm = "hix2_dflash2_embed_rmsnorm_f16",
+            .rmsnorm = "hix2_dflash2_rmsnorm_f16",
+            .add_rmsnorm = "hix2_dflash2_add_rmsnorm_f32_to_f16",
+            .w8_gemm = "hix2_dflash2_w8_gemm",
+            .f16_gemm = "hix2_dflash2_f16_gemm",
+            .grouped_conv = "hix2_dflash2_grouped_conv_f16",
+            .conv_add_rmsnorm = "hix2_dflash2_conv_add_rmsnorm_f32_to_f16",
+            .conv_w8_gemm = "hix2_dflash2_conv_w8_gemm",
+            .conv_f16_gemm = "hix2_dflash2_conv_f16_gemm",
+            .ctx_kv_prep = "hix2_dflash2_ctx_kv_prep_f16",
+            .qk_prep = "hix2_dflash2_qk_prep_f16",
+            .attn = "hix2_dflash2_attn_f16",
+            .swiglu = "hix2_dflash2_swiglu_f16",
+            .topk16_part = "hix2_dflash2_topk16_part_f32",
+            .topk16_final = "hix2_dflash2_topk16_final_f32",
+            .score_edges = "hix2_dflash2_score_edges_f32",
+            .selector_walk = "hix2_dflash2_selector_walk",
+        });
+        return out;
     }
 };
 
@@ -301,14 +303,15 @@ pub const SoloSpecKernels = struct {
         hsaco_dir: []const u8,
     ) !SoloSpecKernels {
         const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "solospec_kir.hsaco");
-        return .{
-            .loaded = true,
-            .soft_embed = try device.getKernel(mod, "hix2_solospec_soft_embed_f16"),
-            .lora_down = try device.getKernel(mod, "hix2_solospec_lora_down_f16"),
-            .lora_up_add = try device.getKernel(mod, "hix2_solospec_lora_up_add_f16"),
-            .carry_part = try device.getKernel(mod, "hix2_solospec_carry_part_f32"),
-            .carry_final = try device.getKernel(mod, "hix2_solospec_carry_final_f32"),
-        };
+        var out: SoloSpecKernels = .{ .loaded = true };
+        try kernel_bundle.loadRequiredInto(&out, device, mod, .{
+            .soft_embed = "hix2_solospec_soft_embed_f16",
+            .lora_down = "hix2_solospec_lora_down_f16",
+            .lora_up_add = "hix2_solospec_lora_up_add_f16",
+            .carry_part = "hix2_solospec_carry_part_f32",
+            .carry_final = "hix2_solospec_carry_final_f32",
+        });
+        return out;
     }
 };
 
@@ -437,69 +440,88 @@ pub fn loadKernelsFull(
     const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
     const zero_kd = std.mem.zeroes(hal.KernelDesc);
 
-    return .{
-        .is_metal = is_metal,
-        .rmsnorm = try device.getKernel(gl_mod, "hix2_glimmer_rmsnorm_f16"),
-        .post_add_rmsnorm = try device.getKernel(gl_mod, "hix2_glimmer_post_add_rmsnorm_f16"),
-        .qk_prep = try device.getKernel(gl_mod, "hix2_glimmer_qk_prep_f16"),
-        .qk_prep_onepass = device.getKernel(gl_mod, "hix2_glimmer_qk_prep_onepass_f16") catch null,
-        .attn_split_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_split_f16"),
-        .attn_split_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_split_i8"),
-        .attn_split_masked_f16 = device.getKernel(gl_mod, "hix2_glimmer_attn_split_masked_f16") catch null,
-        .attn_split_masked_i8 = device.getKernel(gl_mod, "hix2_glimmer_attn_split_masked_i8") catch null,
-        .attn_combine = try device.getKernel(gl_mod, "hix2_glimmer_attn_combine_f16"),
-        .attn_tiled_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_f16"),
-        .attn_tiled_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_i8"),
-        .attn_tiled_nowmma_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_nowmma_f16"),
-        .attn_tiled_nowmma_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_nowmma_i8"),
-        .attn_tiled_split_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_f16"),
-        .attn_tiled_split_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_i8"),
-        .attn_tiled_split_nowmma_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_nowmma_f16"),
-        .attn_tiled_split_nowmma_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_nowmma_i8"),
-        .attn_tiled_bq8_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_bq8_f16"),
-        .attn_tiled_bq8_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_bq8_i8"),
-        .attn_tiled_split_bq8_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_bq8_f16"),
-        .attn_tiled_split_bq8_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_bq8_i8"),
-        .swiglu = try device.getKernel(gl_mod, "hix2_glimmer_swiglu_f16"),
-        .logit_scale_softcap = try device.getKernel(gl_mod, "hix2_glimmer_logit_scale_softcap_f32"),
-        .embed_gather_f16 = try device.getKernel(gl_mod, "hix2_glimmer_embed_gather_f16"),
-        .rmsnorm_quant_fq4 = try device.getKernel(gl_mod, "hix2_glimmer_rmsnorm_quant_fq4"),
-        .post_add_rmsnorm_quant_fq4 = try device.getKernel(gl_mod, "hix2_glimmer_post_add_rmsnorm_quant_fq4"),
-        .swiglu_quant_fq4 = try device.getKernel(gl_mod, "hix2_glimmer_swiglu_quant_fq4"),
-        .pack_aux_f16 = try device.getKernel(gl_mod, "hix2_glimmer_pack_aux_f16"),
-        .fq4_embed_lookup = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_embed_lookup") else zero_kd,
-        .fq4_quant_a8 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_quant_a8") else zero_kd,
-        .fq4_gemv_a8 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemv_a8") else zero_kd,
-        .fq4_gemv_a8_cta_sk4 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemv_a8_cta_sk4") else zero_kd,
-        .fq4_gemv_a8_k32 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemv_a8_k32") else zero_kd,
-        .fq4_gemv_a8_multi4_k32 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemv_a8_multi4_k32") else zero_kd,
-        .fq4_gemm_a8_nowmma = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemm_a8_nowmma") else zero_kd,
-        .fq4_gemm_a8_wmma = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemm_a8_wmma") else zero_kd,
-        .fq4_gemm_a8_nowmma_k32 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemm_a8_nowmma_k32") else zero_kd,
-        .fq4_gemm_a8_wmma_k32 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemm_a8_wmma_k32") else zero_kd,
-        .fq4_gemm_a8_wmma_128x128_k32 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemm_a8_wmma_128x128_k32") else zero_kd,
-        .fq4_gemm_a8_nowmma_multi4_k32 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemm_a8_nowmma_multi4_k32") else zero_kd,
-        .fq4_gemm_a8_wmma_multi4_k32 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemm_a8_wmma_multi4_k32") else zero_kd,
-        .fq4_gemm_a8_nowmma_m16_k32 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemm_a8_nowmma_m16_k32") else zero_kd,
-        .fq4_gemm_a8_wmma_m16_k32 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemm_a8_wmma_m16_k32") else zero_kd,
-        .fq4_gemm_a8_nowmma_m16_multi4_k32 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemm_a8_nowmma_m16_multi4_k32") else zero_kd,
-        .fq4_gemm_a8_wmma_m16_multi4_k32 = if (fq4_mod) |m| try device.getKernel(m, "hix2_fq4_gemm_a8_wmma_m16_multi4_k32") else zero_kd,
-        .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
-        .dense_gemv_m8 = try device.getKernel(common_mod, "hix2_dense_gemv_f16_m8"),
-        .dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod),
-        .argmax_val = try device.getKernel(common_mod, "hix2_softcap_argmax_val_f32"),
-        .argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32"),
-        .argmax_final = try device.getKernel(common_mod, "hix2_softcap_argmax_final_f32"),
-        .sample_logits = try device.getKernel(common_mod, "hix2_sample_logits_f32"),
-        .copy_bytes_u32 = try device.getKernel(common_mod, "hix2_copy_bytes_u32"),
-        .fitq = if (load_fitq) try FitqKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
-        .fitq2 = if (load_fitq2) try Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
-        .hi2_v7 = if (load_hi2v7) try hi2_v7_loader.Hi2V7Kernels.load(allocator, io, device, hsaco_dir) else null,
-        .ggml = if (load_ggml) try GgmlKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
-        .dflash2 = if (load_dflash2) try DFlash2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
-        .solospec = if (load_solospec) try SoloSpecKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{},
-        .glp = if (load_glp) try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir) else null,
+    var out: Kernels = undefined;
+    out.is_metal = is_metal;
+    out.qk_prep_onepass = null;
+    out.attn_split_masked_f16 = null;
+    out.attn_split_masked_i8 = null;
+
+    try kernel_bundle.loadRequiredInto(&out, device, gl_mod, .{
+        .rmsnorm = "hix2_glimmer_rmsnorm_f16",
+        .post_add_rmsnorm = "hix2_glimmer_post_add_rmsnorm_f16",
+        .qk_prep = "hix2_glimmer_qk_prep_f16",
+        .attn_split_f16 = "hix2_glimmer_attn_split_f16",
+        .attn_split_i8 = "hix2_glimmer_attn_split_i8",
+        .attn_combine = "hix2_glimmer_attn_combine_f16",
+        .attn_tiled_f16 = "hix2_glimmer_attn_tiled_f16",
+        .attn_tiled_i8 = "hix2_glimmer_attn_tiled_i8",
+        .attn_tiled_nowmma_f16 = "hix2_glimmer_attn_tiled_nowmma_f16",
+        .attn_tiled_nowmma_i8 = "hix2_glimmer_attn_tiled_nowmma_i8",
+        .attn_tiled_split_f16 = "hix2_glimmer_attn_tiled_split_f16",
+        .attn_tiled_split_i8 = "hix2_glimmer_attn_tiled_split_i8",
+        .attn_tiled_split_nowmma_f16 = "hix2_glimmer_attn_tiled_split_nowmma_f16",
+        .attn_tiled_split_nowmma_i8 = "hix2_glimmer_attn_tiled_split_nowmma_i8",
+        .attn_tiled_bq8_f16 = "hix2_glimmer_attn_tiled_bq8_f16",
+        .attn_tiled_bq8_i8 = "hix2_glimmer_attn_tiled_bq8_i8",
+        .attn_tiled_split_bq8_f16 = "hix2_glimmer_attn_tiled_split_bq8_f16",
+        .attn_tiled_split_bq8_i8 = "hix2_glimmer_attn_tiled_split_bq8_i8",
+        .swiglu = "hix2_glimmer_swiglu_f16",
+        .logit_scale_softcap = "hix2_glimmer_logit_scale_softcap_f32",
+        .embed_gather_f16 = "hix2_glimmer_embed_gather_f16",
+        .rmsnorm_quant_fq4 = "hix2_glimmer_rmsnorm_quant_fq4",
+        .post_add_rmsnorm_quant_fq4 = "hix2_glimmer_post_add_rmsnorm_quant_fq4",
+        .swiglu_quant_fq4 = "hix2_glimmer_swiglu_quant_fq4",
+        .pack_aux_f16 = "hix2_glimmer_pack_aux_f16",
+    });
+    try kernel_bundle.loadOptionalInto(&out, device, gl_mod, .{
+        .qk_prep_onepass = "hix2_glimmer_qk_prep_onepass_f16",
+        .attn_split_masked_f16 = "hix2_glimmer_attn_split_masked_f16",
+        .attn_split_masked_i8 = "hix2_glimmer_attn_split_masked_i8",
+    }, .allow_missing);
+    const fq4_syms = .{
+        .fq4_embed_lookup = "hix2_fq4_embed_lookup",
+        .fq4_quant_a8 = "hix2_fq4_quant_a8",
+        .fq4_gemv_a8 = "hix2_fq4_gemv_a8",
+        .fq4_gemv_a8_cta_sk4 = "hix2_fq4_gemv_a8_cta_sk4",
+        .fq4_gemv_a8_k32 = "hix2_fq4_gemv_a8_k32",
+        .fq4_gemv_a8_multi4_k32 = "hix2_fq4_gemv_a8_multi4_k32",
+        .fq4_gemm_a8_nowmma = "hix2_fq4_gemm_a8_nowmma",
+        .fq4_gemm_a8_wmma = "hix2_fq4_gemm_a8_wmma",
+        .fq4_gemm_a8_nowmma_k32 = "hix2_fq4_gemm_a8_nowmma_k32",
+        .fq4_gemm_a8_wmma_k32 = "hix2_fq4_gemm_a8_wmma_k32",
+        .fq4_gemm_a8_wmma_128x128_k32 = "hix2_fq4_gemm_a8_wmma_128x128_k32",
+        .fq4_gemm_a8_nowmma_multi4_k32 = "hix2_fq4_gemm_a8_nowmma_multi4_k32",
+        .fq4_gemm_a8_wmma_multi4_k32 = "hix2_fq4_gemm_a8_wmma_multi4_k32",
+        .fq4_gemm_a8_nowmma_m16_k32 = "hix2_fq4_gemm_a8_nowmma_m16_k32",
+        .fq4_gemm_a8_wmma_m16_k32 = "hix2_fq4_gemm_a8_wmma_m16_k32",
+        .fq4_gemm_a8_nowmma_m16_multi4_k32 = "hix2_fq4_gemm_a8_nowmma_m16_multi4_k32",
+        .fq4_gemm_a8_wmma_m16_multi4_k32 = "hix2_fq4_gemm_a8_wmma_m16_multi4_k32",
     };
+    if (fq4_mod) |m| {
+        try kernel_bundle.loadRequiredInto(&out, device, m, fq4_syms);
+    } else {
+        inline for (@typeInfo(@TypeOf(fq4_syms)).@"struct".field_names) |fname| {
+            @field(out, fname) = zero_kd;
+        }
+    }
+    try kernel_bundle.loadRequiredInto(&out, device, common_mod, .{
+        .dense_gemv = "hix2_dense_gemv_f16",
+        .dense_gemv_m8 = "hix2_dense_gemv_f16_m8",
+        .argmax_val = "hix2_softcap_argmax_val_f32",
+        .argmax_part = "hix2_softcap_argmax_part_f32",
+        .argmax_final = "hix2_softcap_argmax_final_f32",
+        .sample_logits = "hix2_sample_logits_f32",
+        .copy_bytes_u32 = "hix2_copy_bytes_u32",
+    });
+    out.dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod);
+    out.fitq = if (load_fitq) try FitqKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
+    out.fitq2 = if (load_fitq2) try Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
+    out.hi2_v7 = if (load_hi2v7) try hi2_v7_loader.Hi2V7Kernels.load(allocator, io, device, hsaco_dir) else null;
+    out.ggml = if (load_ggml) try GgmlKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
+    out.dflash2 = if (load_dflash2) try DFlash2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
+    out.solospec = if (load_solospec) try SoloSpecKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
+    out.glp = if (load_glp) try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir) else null;
+    return out;
 }
 
 pub fn glpHookTable(mc: *const model_config.ModelConfig) glp_runtime.GlpHookTable {
@@ -625,6 +647,8 @@ pub const EngineConfig = struct {
     /// via `VramBudgetArbiter` before Glimmer `Runner.init` allocates arenas (`0` => disabled).
     vram_budget_bytes: u64 = 0,
     kfd_safety_reserve_bytes: u64 = 512 * 1024 * 1024,
+    /// Optional contiguous pipeline-parallel stage slice (`null` => full model).
+    stage: ?pp_plan.StageSlice = null,
 };
 
 pub const VramEstimate = struct {
@@ -644,13 +668,23 @@ pub fn slidingRingSlots(window_size: u32) u32 {
     return if (window_size > 0) window_size + GLIMMER_SWA_RING_MARGIN else 0;
 }
 
-pub fn buildKvLayerSpecs(mc: *const model_config.ModelConfig, out: []kv_pager.KvLayerSpec) []kv_pager.KvLayerSpec {
-    const n: usize = @min(out.len, mc.num_hidden_layers);
-    for (0..n) |l| {
-        const is_swa = mc.isSlidingLayer(@intCast(l));
-        out[l] = .{ .window = if (is_swa) slidingRingSlots(mc.sliding_window_size) else 0 };
+pub fn buildKvLayerSpecsForStage(
+    mc: *const model_config.ModelConfig,
+    stage_opt: ?pp_plan.StageSlice,
+    out: []kv_pager.KvLayerSpec,
+) []kv_pager.KvLayerSpec {
+    const st = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+    const n: usize = @min(out.len, st.layerCount());
+    for (0..n) |local_li| {
+        const global_li: u32 = st.layer_start + @as(u32, @intCast(local_li));
+        const is_swa = mc.isSlidingLayer(global_li);
+        out[local_li] = .{ .window = if (is_swa) slidingRingSlots(mc.sliding_window_size) else 0 };
     }
     return out[0..n];
+}
+
+pub fn buildKvLayerSpecs(mc: *const model_config.ModelConfig, out: []kv_pager.KvLayerSpec) []kv_pager.KvLayerSpec {
+    return buildKvLayerSpecsForStage(mc, null, out);
 }
 
 pub fn isKvO1Tier0Active(kv_o1: ?kv_o1_mod.KvO1EngineOptions) bool {
@@ -658,20 +692,29 @@ pub fn isKvO1Tier0Active(kv_o1: ?kv_o1_mod.KvO1EngineOptions) bool {
     return ko.mode == .active_fuse;
 }
 
-/// Computes exact per-layer hybrid SWA-2048 + Global KV footprint.
-/// Only the 13 global layers grow with sequence context; all 39 SWA layers are capped at 2048 tokens/seq.
+pub const KvBytesEstimate = struct {
+    swa_bytes: u64,
+    global_bytes: u64,
+    global_per_block_bytes: u64,
+    global_blocks: u32,
+    per_seq_global_blocks: u32,
+};
+
+/// Computes exact per-layer hybrid SWA-2048 + Global KV footprint for a pipeline stage slice.
+/// Only global layers assigned to `stage_opt` grow with sequence context; SWA layers are capped at 2048 tokens/seq.
 /// When `kv_o1` is `.active_fuse`, global layers are allocated strictly O(1) for
 /// `max_active_seqs * (tier0_blocks + chunk_headroom + staging_blocks + tier0_reserve_blocks)`.
-pub fn estimateKvBytesWithO1(
+pub fn estimateKvBytesWithO1ForStage(
     mc: *const model_config.ModelConfig,
+    stage_opt: ?pp_plan.StageSlice,
     kv_mode: KvCacheMode,
     max_seq_len: u32,
     max_active_seqs: usize,
     kv_o1: ?kv_o1_mod.KvO1EngineOptions,
     max_chunk: u32,
-) struct { swa_bytes: u64, global_bytes: u64, global_per_block_bytes: u64, global_blocks: u32, per_seq_global_blocks: u32 } {
+) KvBytesEstimate {
     var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
-    const specs = buildKvLayerSpecs(mc, &specs_buf);
+    const specs = buildKvLayerSpecsForStage(mc, stage_opt, &specs_buf);
 
     var n_swa: u64 = 0;
     var n_global: u64 = 0;
@@ -705,6 +748,17 @@ pub fn estimateKvBytesWithO1(
     };
 }
 
+pub fn estimateKvBytesWithO1(
+    mc: *const model_config.ModelConfig,
+    kv_mode: KvCacheMode,
+    max_seq_len: u32,
+    max_active_seqs: usize,
+    kv_o1: ?kv_o1_mod.KvO1EngineOptions,
+    max_chunk: u32,
+) KvBytesEstimate {
+    return estimateKvBytesWithO1ForStage(mc, null, kv_mode, max_seq_len, max_active_seqs, kv_o1, max_chunk);
+}
+
 pub fn estimateKvBytes(
     mc: *const model_config.ModelConfig,
     kv_mode: KvCacheMode,
@@ -720,10 +774,15 @@ pub fn estimateKvBytes(
     };
 }
 
-pub fn estimateWeightsVramBytes(mc: *const model_config.ModelConfig, host_embed: bool) u64 {
+pub fn estimateWeightsVramBytesForStage(
+    mc: *const model_config.ModelConfig,
+    stage_opt: ?pp_plan.StageSlice,
+    host_embed: bool,
+) u64 {
+    const st = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
     const H: u64 = mc.hidden_size;
     const I: u64 = mc.intermediate_size;
-    const L: u64 = mc.num_hidden_layers;
+    const L: u64 = st.layerCount();
     const V: u64 = mc.vocab_size;
     const q_rows: u64 = @as(u64, mc.num_attention_heads) * mc.head_dim;
     const kv_rows: u64 = @as(u64, mc.num_key_value_heads) * mc.head_dim;
@@ -732,15 +791,16 @@ pub fn estimateWeightsVramBytes(mc: *const model_config.ModelConfig, host_embed:
         q_rows * H + kv_rows * H + kv_rows * H + q_rows * H + H * q_rows +
         I * H + I * H + H * I;
 
-    const norm_bytes: u64 = L * (4 * H * 4) + H * 4;
+    const norm_bytes: u64 = L * (4 * H * 4) + (if (st.has_head) H * 4 else @as(u64, 0));
     return switch (mc.quant_format) {
         .fractional_q4 => blk: {
             const gs: u64 = @max(@as(u64, 1), mc.fq4_group_size);
             const per_elem_num: u64 = 1; // 0.5 byte weight
             const linear_bytes = (L * layer_elems * per_elem_num) / 2 +
                 (L * (layer_elems / gs) * 4);
-            const head_bytes = (V * H) / 2 + ((V * H) / gs) * 4;
-            const emb_bytes = if (host_embed) @as(u64, 0) else head_bytes;
+            const full_head_bytes = (V * H) / 2 + ((V * H) / gs) * 4;
+            const head_bytes = if (st.has_head) full_head_bytes else @as(u64, 0);
+            const emb_bytes = if (!st.has_embed or host_embed) @as(u64, 0) else full_head_bytes;
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
         },
         .fitq => blk: {
@@ -750,24 +810,29 @@ pub fn estimateWeightsVramBytes(mc: *const model_config.ModelConfig, host_embed:
                 (L * layer_elems * 3) / 4 + L * (128 * 1024)
             else
                 (L * layer_elems * 9) / 16 + L * (128 * 1024);
-            const head_bytes = V * H + V * 4;
-            const emb_bytes = if (host_embed) @as(u64, 0) else (V * H * 2);
+            const head_bytes = if (st.has_head) V * H + V * 4 else @as(u64, 0);
+            const emb_bytes = if (!st.has_embed or host_embed) @as(u64, 0) else (V * H * 2);
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
         },
         .ggml, .iq4_nl, .iq4_xs => blk: {
             // Q4_K / IQ4_XS ~4.5 bpw + Q6_K/Q4_K lm_head; `--no-host-embed` expands quantized embed to FP16 on GPU.
             const linear_bytes = (L * layer_elems * 9) / 16 + L * (128 * 1024);
-            const head_bytes = (V * H * 11) / 16;
-            const emb_bytes = if (host_embed) @as(u64, 0) else (V * H * 2);
+            const head_bytes = if (st.has_head) (V * H * 11) / 16 else @as(u64, 0);
+            const emb_bytes = if (!st.has_embed or host_embed) @as(u64, 0) else (V * H * 2);
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
         },
         else => blk: {
             const linear_bytes = L * layer_elems * 2;
-            const head_bytes = V * H * 2;
-            const emb_bytes = if (host_embed) @as(u64, 0) else head_bytes;
+            const full_head_bytes = V * H * 2;
+            const head_bytes = if (st.has_head) full_head_bytes else @as(u64, 0);
+            const emb_bytes = if (!st.has_embed or host_embed) @as(u64, 0) else full_head_bytes;
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
         },
     };
+}
+
+pub fn estimateWeightsVramBytes(mc: *const model_config.ModelConfig, host_embed: bool) u64 {
+    return estimateWeightsVramBytesForStage(mc, null, host_embed);
 }
 
 pub fn estimateScratchVramBytes(mc: *const model_config.ModelConfig, max_chunk: u32) u64 {
@@ -801,9 +866,10 @@ pub fn estimateVramBreakdown(
     df2_bytes: u64,
     ecfg: EngineConfig,
 ) VramEstimate {
-    const w_bytes = weights_bytes_override orelse estimateWeightsVramBytes(mc, host_embed);
+    const st = ecfg.stage orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
+    const w_bytes = weights_bytes_override orelse estimateWeightsVramBytesForStage(mc, ecfg.stage, host_embed);
     const s_bytes = estimateScratchVramBytes(mc, ecfg.max_chunk);
-    const kv = estimateKvBytesWithO1(mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
+    const kv = estimateKvBytesWithO1ForStage(mc, ecfg.stage, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
     const steer_bytes: u64 = if (ecfg.steer_file == null)
         0
     else if (ecfg.steer_vram_bytes > 0)
@@ -812,7 +878,7 @@ pub fn estimateVramBreakdown(
         glp_runtime.estimateMaxDeviceVramBytes(mc.num_hidden_layers, mc.hidden_size, 1);
     const kv_o1_bytes: u64 = if (ecfg.kv_o1) |ko| blk_o1: {
         var n_global: usize = 0;
-        for (0..mc.num_hidden_layers) |l| {
+        for (st.layer_start..st.layer_end) |l| {
             if (!mc.isSlidingLayer(@intCast(l))) n_global += 1;
         }
         break :blk_o1 kv_o1_mod.estimateDeviceBytes(
@@ -1041,4 +1107,37 @@ test "estimateVramBreakdown prices KirKvO1 strictly on global layers and O(1) ac
     });
     try std.testing.expectEqual(off_est.kv_global_blocks, est_sh.kv_global_blocks);
     try std.testing.expectEqual(off_est.kv_global_bytes, est_sh.kv_global_bytes);
+}
+
+test "Muse-Glimmer-1.5 PP stage slicing partitions KV specs and weights cleanly" {
+    const mc = model_config.defaultsForArch(.muse_glimmer);
+    const plan = try pp_plan.planStages(mc.num_hidden_layers, 1, 2, 2, .{}, null);
+    try std.testing.expectEqual(@as(u32, 26), plan.stages[0].layerCount());
+    try std.testing.expectEqual(@as(u32, 26), plan.stages[1].layerCount());
+
+    var specs0: [128]kv_pager.KvLayerSpec = undefined;
+    var specs1: [128]kv_pager.KvLayerSpec = undefined;
+    const s0 = buildKvLayerSpecsForStage(&mc, plan.stages[0], &specs0);
+    const s1 = buildKvLayerSpecsForStage(&mc, plan.stages[1], &specs1);
+    try std.testing.expectEqual(@as(usize, 26), s0.len);
+    try std.testing.expectEqual(@as(usize, 26), s1.len);
+
+    var n_glob: usize = 0;
+    for (s0) |sp| if (sp.window == 0) {
+        n_glob += 1;
+    };
+    for (s1) |sp| if (sp.window == 0) {
+        n_glob += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 13), n_glob);
+
+    var mc_fq4 = mc;
+    mc_fq4.quant_format = .fractional_q4;
+    const w_full = estimateWeightsVramBytes(&mc_fq4, true);
+    const w_s0 = estimateWeightsVramBytesForStage(&mc_fq4, plan.stages[0], true);
+    const w_s1 = estimateWeightsVramBytesForStage(&mc_fq4, plan.stages[1], true);
+    try std.testing.expect(w_s0 < w_full);
+    try std.testing.expect(w_s1 < w_full);
+    // Stage 1 carries lm_head + final norm, so its host-embed weight footprint exceeds stage 0.
+    try std.testing.expect(w_s1 > w_s0);
 }

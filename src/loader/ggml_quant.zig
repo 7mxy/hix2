@@ -117,6 +117,19 @@ pub const GgmlKind = enum(u32) {
         return @as(usize, k_cols / bk) * self.rawBlockBytes();
     }
 
+    pub fn repackedBlockBytes(self: GgmlKind) usize {
+        return self.qsWordsPerBlk() * 4 +
+            self.dWordBytes() +
+            self.scalesWordsPerBlk() * 4 +
+            self.auxWordsPerBlk() * 4;
+    }
+
+    pub fn repackedRowBytes(self: GgmlKind, k_cols: u32) !usize {
+        const bk = self.blkElems();
+        if (k_cols == 0 or (k_cols % bk) != 0) return error.UnalignedKCols;
+        return @as(usize, k_cols / bk) * self.repackedBlockBytes();
+    }
+
     pub fn name(self: GgmlKind) []const u8 {
         return switch (self) {
             .iq4_nl => "IQ4_NL",
@@ -1419,4 +1432,14 @@ test "all 6 ggml formats: canonical decode, K-first repack 0-ULP roundtrip, GGUF
     try std.testing.expectEqualSlices(f32, dec_orig[256..512], dec_unperm[256..512]);
     try std.testing.expectEqualSlices(f32, dec_orig[0..256], dec_unperm[512..768]);
     try std.testing.expectEqualSlices(f32, dec_orig[256..512], dec_unperm[768..1024]);
+}
+
+test "GgmlKind.repackedRowBytes covers expanded repacked scale/aux planes" {
+    try std.testing.expectEqual(@as(usize, 148), try GgmlKind.q4_k.repackedRowBytes(256));
+    try std.testing.expect((try GgmlKind.q4_k.repackedRowBytes(256)) > (try GgmlKind.q4_k.rowRawBytes(256)));
+    try std.testing.expect((try GgmlKind.q5_k.repackedRowBytes(256)) > (try GgmlKind.q5_k.rowRawBytes(256)));
+    try std.testing.expectEqual(try GgmlKind.q6_k.rowRawBytes(256), try GgmlKind.q6_k.repackedRowBytes(256));
+    try std.testing.expect((try GgmlKind.iq4_xs.repackedRowBytes(256)) >= (try GgmlKind.iq4_xs.rowRawBytes(256)));
+    try std.testing.expectEqual(try GgmlKind.iq4_nl.rowRawBytes(32), try GgmlKind.iq4_nl.repackedRowBytes(32));
+    try std.testing.expectEqual(try GgmlKind.q8_0.rowRawBytes(32), try GgmlKind.q8_0.repackedRowBytes(32));
 }

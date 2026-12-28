@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "hix2_rdna.h"
+#include "hix2_kir_swz.h"
 
 static constexpr int HIX2_WAVE_SIZE = 32;
 
@@ -76,8 +77,7 @@ __device__ __forceinline__ uint32_t hix2_shfl_xor_u32(uint32_t v) {
         return static_cast<uint32_t>(__builtin_amdgcn_update_dpp(
             static_cast<int>(v), static_cast<int>(v), hix2_dpp_ctrl_xor<Mask>(), 0xF, 0xF, false));
     } else {
-        return static_cast<uint32_t>(
-            __builtin_amdgcn_ds_swizzle(static_cast<int>(v), (Mask << 10) | 0x1F));
+        return hix2_kir::shfl_xor_u32_swz<Mask>(v);
     }
 }
 

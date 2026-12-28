@@ -1,5 +1,5 @@
 //! Unified GPU verification & parity test suite for HIX2-KIR FITQ kernels
-//! (`fitq_quant.hsaco`: t2, t2p5, t3, t3p5, t4, t5, t6, and plain8 across quant_a8,
+//! (`fitq2_quant.hsaco`: t2, t2p5, t3, t3p5, t4, t5, t6, and plain8 across quant_a8,
 //! gemv_a8, gemv_a8_cta_sk4, gemv_a8_grouped, gemv_a8_cta_sk4_grouped, gemm_a8,
 //! gemm_a8_splitk, splitk_reduce, unrot_out, and swiglu_quant_a8).
 

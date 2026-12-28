@@ -12,6 +12,7 @@ const tokenizer = @import("../loader/tokenizer.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const kv_o1_mod = @import("../mem/kv_o1.zig");
 const expert_pager = @import("../mem/expert_pager.zig");
+const nvme_pager = @import("../mem/nvme_pager.zig");
 const inkling2_expert_pager = @import("../model/inkling2/expert_pager.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 const prefill = @import("../model/inkling2/prefill.zig");
@@ -645,6 +646,15 @@ fn resolveSpillPaths(allocator: std.mem.Allocator, io: std.Io, spill_dir: ?[]con
     return .{ .allocator = allocator, .instance_dir = inst_dir, .kv_path = kv_p, .moe_path = moe_p };
 }
 
+pub fn resolveEffectiveNvmeOffloadDir(
+    io: std.Io,
+    moe_ssd_cache: ?[]const u8,
+    nvme_offload_dir: ?[]const u8,
+) !?[]const u8 {
+    const dir = try nvme_pager.resolveNvmeDir(moe_ssd_cache, nvme_offload_dir);
+    return try resolveMoeSsdCacheDir(io, dir);
+}
+
 fn resolveMoeSsdCacheDir(io: std.Io, moe_ssd_cache: ?[]const u8) !?[]const u8 {
     const dir = moe_ssd_cache orelse return null;
     if (dir.len == 0) return error.InvalidArgs;
@@ -710,6 +720,7 @@ pub const CommonServeOpts = struct {
     wmma_mode: util_mod.common.WmmaMode = .auto,
     spill_dir: ?[]const u8 = null,
     moe_ssd_cache: ?[]const u8 = null,
+    nvme_offload_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
@@ -962,7 +973,7 @@ pub fn computeQwen4MaxSlotsEx(
 ) usize {
     const q4_max_slots_cap: usize = if (kv_resident_tokens > 0)
         @max(@as(usize, 1), user_max_active_seqs)
-    else if (tp_world >= 2)
+    else if (tp_world >= 2 or user_max_active_seqs > 4)
         8
     else
         4;
@@ -986,7 +997,7 @@ pub fn computeQwen4MaxSlotsEx(
         }
         break :blk_stream 1;
     } else if (est_per_slot_bytes > 0) blk: {
-        if (tp_world >= 2 and non_kv_per_slot > 0 and avail_state_vram >= full_kv_per_slot) {
+        if ((tp_world >= 2 or user_max_active_seqs > 4) and non_kv_per_slot > 0 and avail_state_vram >= full_kv_per_slot) {
             break :blk @intCast((avail_state_vram -| full_kv_per_slot) / non_kv_per_slot);
         }
         break :blk @intCast(avail_state_vram / est_per_slot_bytes);
@@ -1280,7 +1291,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
-    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null or c.spill_dir != null or c.ram_budget_mb > 0) {
+    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null or c.nvme_offload_dir != null or c.spill_dir != null or c.ram_budget_mb > 0) {
         try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir / --ram-budget-mb are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
@@ -2053,7 +2064,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         return error.OutOfMemory;
     }
     const non_inc_env_set = (std.c.getenv("HIX2_MOE_NON_INCLUSIVE") != null);
-    const moe_non_inclusive_opt: ?bool = if (!non_inc_env_set and offload_plan.moe_offload_vram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) blk_inc: {
+    const moe_non_inclusive_opt: ?bool = if (!non_inc_env_set and offload_plan.moe_offload_vram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) blk_inc: {
         const offloaded_experts = full_w -| off_weights;
         const host_emb_b: u64 = if (placement.host_embed) pack_info.embed_bytes else 0;
         const ple_ram_b: u64 = qwen4_runner.weights.estimateAutoPleRamBytes(pack_info.ple_ngram_bytes, offloaded_experts);
@@ -2066,7 +2077,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     if (moe_non_inclusive_opt == @as(?bool, false)) {
         try out.print("[hix2-serve] qwen4 auto-enabled inclusive MoE RAM backing (zero D2H eviction + dual-stage prefill)\n", .{});
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) {
         const non_inc = moe_non_inclusive_opt orelse util_mod.env.isMoeNonInclusiveEnabled();
         const q4_min_slots = @max(@as(usize, 1), @as(usize, @intCast(pack_info.mc.allocMoeTopk())));
         const offloaded_experts = full_w -| off_weights;
@@ -2160,9 +2171,10 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         c.kv_host_tokens,
         q4_max_seqs,
     );
+    const q4_use_shared_kv_pool: bool = (c.tp_world >= 2 or c.max_active_seqs > 4);
     const q4_min_state_est: u64 = if (q4_stream_sizing) |ss|
         (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| ss.vram_bytes
-    else if (c.tp_world >= 2)
+    else if (q4_use_shared_kv_pool)
         (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| q4_full_kv_per_slot
     else
         @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes;
@@ -2181,7 +2193,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_snap_reserve: u64 = if (q4_max_seq >= 16_384) q4_est_full.snapshot_slot_bytes else 0;
     const q4_kv_blocks_per_layer: usize = if (q4_stream_sizing) |ss|
         ss.main.n_host_blocks
-    else if (c.tp_world >= 2 and q4_kv_blk_bytes > 0) blk: {
+    else if (q4_use_shared_kv_pool and q4_kv_blk_bytes > 0) blk: {
         const kv_budget = q4_avail_vram -| (q4_weights_active +| q4_actual_scratch +| (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| q4_snap_reserve);
         const fit_blocks: usize = @intCast(kv_budget / q4_kv_blk_bytes);
         break :blk @max(q4_num_blocks_per_seq, @min(q4_max_seqs * q4_num_blocks_per_seq, fit_blocks));
@@ -2240,8 +2252,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
-        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache) else null,
-        .moe_ssd_offload = if (c.moe_ssd_cache != null) true else null,
+        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveEffectiveNvmeOffloadDir(c.io, c.moe_ssd_cache, c.nvme_offload_dir) else null,
+        .moe_ssd_offload = if (c.moe_ssd_cache != null or c.nvme_offload_dir != null) true else null,
         .moe_non_inclusive = moe_non_inclusive_opt,
         .moe_lookahead = true,
         .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
@@ -2439,7 +2451,7 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     const opts = opts_in.common;
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache, "hy41", out);
+    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache orelse opts.nvme_offload_dir, "hy41", out);
     if (opts.backend_kind != .kfd_aql) {
         try out.print("Error: hy41 production serving supports only KFD/AQL backend (got {s})\n", .{@tagName(opts.backend_kind)});
         return error.UnsupportedBackend;
@@ -2467,7 +2479,7 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     }
 
     const max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @as(usize, 262_144));
-    const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse @as(usize, 512));
+    const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse @as(usize, 2048));
     const load_dfly = (opts.speculator_mode == .auto);
     const hy_cfg_mod = @import("../model/hy41/config.zig");
     var probe_cfg = hy_cfg_mod.Hy41Config.initDefault();
@@ -2539,7 +2551,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "deepseek41", out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache orelse c.nvme_offload_dir, "deepseek41", out);
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: deepseek41 serving requires --model <dir|repo|pack>\n", .{});
@@ -2616,7 +2628,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         const has_mtp_hint = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0);
         const ds41_spec = arch_spec.specForGfxTarget(c.device.gfxTarget(c.gpu_ids[0]));
         const mtp_fp: ds41_mtp.MtpWeights.MtpFootprint = if (has_mtp_hint)
-            try ds41_mtp.MtpWeights.estimateDirectoryFootprintEx(c.allocator, pfp, &c.active_model_cfg, default_chunk, @intCast(c.tp_world))
+            try ds41_mtp.MtpWeights.estimateDirectoryFootprintEx(c.allocator, pfp, &c.active_model_cfg, dsv41_chunk, @intCast(c.tp_world))
         else
             .{};
         const has_mtp_active = has_mtp_hint and (mtp_fp.weights_bytes > 0);
@@ -3030,7 +3042,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     }
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "lfm3", out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache orelse c.nvme_offload_dir, "lfm3", out);
     const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
     const lfm3_cu_count: u32 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].simd_count > 0)
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
@@ -3436,16 +3448,286 @@ fn resolveGlimmerChunkFallback(
     }
 }
 
+fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype) !void {
+    const c = opts.common;
+    const pp_w = c.pp_world;
+    const tp_w = c.tp_world;
+    if (tp_w != 1) {
+        try out.print("Error: muse_glimmer currently supports TP=1 per PP stage (e.g. --tp 1 --pp {d} on {d} GPUs); TP={d} is not yet implemented\n", .{ pp_w, pp_w, tp_w });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.topo.num_gpus < pp_w or c.gpu_ids.len < pp_w) {
+        try out.print("Error: PP={d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{
+            pp_w,
+            pp_w,
+            c.topo.num_gpus,
+            c.gpu_ids.len,
+        });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.speculator_mode != .none and c.speculator_mode != .auto) {
+        try out.print("Error: --speculator {s} is not supported with muse_glimmer PP={d}; pass --speculator none\n", .{ @tagName(c.speculator_mode), pp_w });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.mtp_steps_explicit or c.mtp_model_spec != null or c.dflash2_model_spec != null or c.solospec_adapter_spec != null or
+        c.solospec_lossy_topk > 0 or c.solospec_litetree != .auto or c.solospec_block != .auto)
+    {
+        try out.print("Error: external speculator / --mtp-steps flags are not supported with muse_glimmer PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.ram_budget_mb > 0 or c.moe_offload_pct != null or c.moe_ssd_cache != null or c.spill_dir != null or c.kv_host_tokens > 0) {
+        try out.print("Error: --ram-budget-mb / --moe-offload-pct / --moe-ssd-cache / --spill-dir / --kv-host-tokens are not supported with muse_glimmer PP={d}\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.steer_file != null or c.steer_alpha != null or c.steer_layers != null or c.steer_allow_hook_mismatch) {
+        try out.print("Error: --steer-file / --steer-alpha / --steer-layers / --steer-allow-hook-mismatch are not supported with muse_glimmer PP={d}\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.spotlight or c.spotlight_head_path != null) {
+        try out.print("Error: --spotlight / --spotlight-head are not supported with muse_glimmer PP={d}\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (opts.kv_o1_opts) |ko| {
+        if (ko.mode != .off) {
+            try out.print("Error: --kv-o1 {s} is not supported with muse_glimmer PP={d}\n", .{ @tagName(ko.mode), pp_w });
+            try out.flush();
+            return error.InvalidArgs;
+        }
+    }
+    if (c.speculator_mode == .auto) {
+        try out.print("[hix2-pp] note: --speculator auto falls back to speculator=none under muse_glimmer PP={d}\n", .{pp_w});
+        try out.flush();
+    }
+
+    const vinfo0 = try glimmer_weights.readVramInfoForStage(c.allocator, c.io, pfp, null);
+    const gpu0: u32 = if (c.gpu_ids.len > 0) c.gpu_ids[0] else 0;
+    const is_metal = (c.topo.backend == .metal) or (c.device.gfxTarget(gpu0) == hal.METAL_GFX_TARGET);
+    if (is_metal) {
+        try out.print("Error: muse_glimmer PP={d} is currently supported on GPU HAL backends only\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    const plan = try pp_coord.validateAndPlan(vinfo0.mc.num_hidden_layers, 1, pp_w, c.gpu_ids, .{}, c.pp_splits_csv);
+
+    const g_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), vinfo0.mc.max_position_embeddings));
+    const g_chunk: u32 = if (c.prefill_chunk_opt) |pc|
+        @intCast(std.math.clamp(pc, 64, 4096))
+    else
+        512;
+    const g_max_seqs: usize = std.math.clamp(c.max_active_seqs, 1, glimmer_types.max_batch_slots);
+    const act_slot_bytes: usize = @as(usize, g_chunk) * @as(usize, vinfo0.mc.hidden_size) * 2;
+    const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
+
+    const mesh = try c.allocator.create(pp_coord.StageChannelMesh);
+    var mesh_owned_by_coord = false;
+    errdefer if (!mesh_owned_by_coord) c.allocator.destroy(mesh);
+    mesh.* = try pp_coord.StageChannelMesh.init(
+        c.allocator,
+        c.io,
+        c.device,
+        c.hsaco_dir,
+        pp_w,
+        1,
+        act_slot_bytes,
+        .device_uncached,
+        false,
+    );
+    errdefer if (!mesh_owned_by_coord) mesh.deinit();
+
+    // Auto KV mode probes after StageChannelMesh.init so channel VRAM allocations are accounted for.
+    const g_kv_mode: glimmer_types.KvCacheMode = opts.kv_cache_mode_opt orelse blk_kv: {
+        var fp16_fits_all = true;
+        for (plan.slice(), 0..) |st, si| {
+            const sub_topo = try pp_coord.subTopology(c.topo, @intCast(si), 1);
+            const vinfo_s = try glimmer_weights.readVramInfoForStage(c.allocator, c.io, pfp, st);
+            const host_emb_s = if (st.has_embed) (c.host_embed_opt orelse vinfo_s.host_embed_recommended) else false;
+            const w_ov = if (host_emb_s) vinfo_s.weights_host_embed_bytes else vinfo_s.weights_dev_embed_bytes;
+            const probe_cfg = glimmer_types.EngineConfig{
+                .max_seq_len = g_max_seq,
+                .max_chunk = g_chunk,
+                .max_active_seqs = g_max_seqs,
+                .served_model_name = c.served_model_name,
+                .kv_mode = .fp16,
+                .host_embed = host_emb_s,
+                .wmma_mode = c.wmma_mode,
+                .enforce_zero_eager_decode = true,
+                .stage = st,
+            };
+            const fp16_br = glimmer_types.estimateVramBreakdown(&vinfo_s.mc, w_ov, host_emb_s, 0, probe_cfg);
+            const avail = computeMinAvailVram(c.io, c.allocator, sub_topo, 1, gpu_util, fp16_br.total_bytes);
+            if (fp16_br.total_bytes > avail) {
+                fp16_fits_all = false;
+                break;
+            }
+        }
+        break :blk_kv if (fp16_fits_all) .fp16 else .int8_per32;
+    };
+
+    try out.print(
+        "[hix2-pp] muse_glimmer topology TP=1xPP={d} transport={s} peer_mapped_all={} micro_chunk={d} slot_bytes={d} kv={s} splits=",
+        .{ pp_w, @tagName(mesh.transport_summary), mesh.peer_mapped_all, g_chunk, act_slot_bytes, @tagName(g_kv_mode) },
+    );
+    for (plan.slice(), 0..) |st, si| {
+        if (si > 0) try out.writeAll(",");
+        try out.print("{d}", .{st.layerCount()});
+    }
+    try out.writeAll("\n");
+    try out.flush();
+
+    var stage_devs: [pp_plan.MAX_PP_WORLD]pp_coord.StageDeviceView = undefined;
+    var stage_qs: [pp_plan.MAX_PP_WORLD]hal.QueueHandle = undefined;
+    var stage_sigs: [pp_plan.MAX_PP_WORLD]hal.Signal = undefined;
+    var stage_handles: [pp_plan.MAX_PP_WORLD]pp_coord.StageHandle = undefined;
+    var stage_inited: usize = 0;
+    var coord_owns_stages = false;
+    defer {
+        for (0..stage_inited) |si| {
+            if (!coord_owns_stages) stage_handles[si].deinit();
+            const sdev = stage_devs[si].asHal();
+            sdev.freeSignal(0, stage_sigs[si]);
+            sdev.destroyQueue(stage_qs[si]);
+        }
+    }
+
+    for (plan.slice(), 0..) |st, si| {
+        const sub_topo = try pp_coord.subTopology(c.topo, @intCast(si), 1);
+        const vinfo_s = try glimmer_weights.readVramInfoForStage(c.allocator, c.io, pfp, st);
+        const host_emb_s = if (st.has_embed) (c.host_embed_opt orelse vinfo_s.host_embed_recommended) else false;
+        const w_ov = if (host_emb_s) vinfo_s.weights_host_embed_bytes else vinfo_s.weights_dev_embed_bytes;
+        var ecfg = glimmer_types.EngineConfig{
+            .max_seq_len = g_max_seq,
+            .max_chunk = g_chunk,
+            .max_active_seqs = g_max_seqs,
+            .served_model_name = c.served_model_name,
+            .kv_mode = g_kv_mode,
+            .host_embed = host_emb_s,
+            .wmma_mode = c.wmma_mode,
+            .enforce_zero_eager_decode = true,
+            .stage = st,
+        };
+        const br_s = glimmer_types.estimateVramBreakdown(&vinfo_s.mc, w_ov, host_emb_s, 0, ecfg);
+        const avail_s = computeMinAvailVram(c.io, c.allocator, sub_topo, 1, gpu_util, br_s.total_bytes);
+        if (br_s.total_bytes > avail_s) {
+            try out.print(
+                "Error: insufficient VRAM for muse_glimmer PP stage {d} (layers {d}..{d}): need {d} MiB, budget {d} MiB at util={d:.2}; pass smaller --max-seq-len or --max-active-seqs\n",
+                .{ si, st.layer_start, st.layer_end, br_s.total_bytes / (1024 * 1024), avail_s / (1024 * 1024), gpu_util },
+            );
+            try out.flush();
+            return error.OutOfMemory;
+        }
+        if (sub_topo.gpus[0].vram_bytes > ecfg.kfd_safety_reserve_bytes) {
+            ecfg.vram_budget_bytes = sub_topo.gpus[0].vram_bytes;
+        }
+        const arb_cap: u64 = if (ecfg.vram_budget_bytes > ecfg.kfd_safety_reserve_bytes)
+            ecfg.vram_budget_bytes - ecfg.kfd_safety_reserve_bytes
+        else
+            avail_s;
+        const eff_avail = @min(avail_s, arb_cap);
+        const extra_budget = eff_avail -| (br_s.total_bytes +| 64 * 1024 * 1024);
+        const extra_blks: u32 = if (br_s.kv_global_per_block_bytes > 0)
+            @intCast(extra_budget / br_s.kv_global_per_block_bytes)
+        else
+            0;
+        const want_total_blks: u32 = std.math.mul(u32, br_s.kv_global_blocks, @intCast(g_max_seqs)) catch br_s.kv_global_blocks;
+        const kv_global_blocks: u32 = @min(want_total_blks, br_s.kv_global_blocks +| extra_blks);
+        try out.print("[hix2-pp] muse_glimmer stage={d}/{d} layers={d}..{d} host_embed={} kv_blocks={d} est={d}MiB\n", .{
+            si, pp_w, st.layer_start, st.layer_end, host_emb_s, kv_global_blocks, br_s.total_bytes / (1024 * 1024),
+        });
+        try out.flush();
+
+        stage_devs[si] = try pp_coord.StageDeviceView.init(c.device, @intCast(si), 1);
+        const sdev = stage_devs[si].asHal();
+        const sq = try sdev.createQueue(0, .normal);
+        errdefer sdev.destroyQueue(sq);
+        const ssig = try sdev.allocSignal(0);
+        errdefer sdev.freeSignal(0, ssig);
+        stage_qs[si] = sq;
+        stage_sigs[si] = ssig;
+
+        const s_eng = try glimmer_engine.GlimmerEngine.init(
+            c.allocator,
+            c.io,
+            sdev,
+            0,
+            sq,
+            &stage_sigs[si],
+            c.hsaco_dir,
+            c.mem_kind,
+            pfp,
+            ecfg,
+            kv_global_blocks,
+        );
+        s_eng.setPpChannels(mesh.stageInChannels(@intCast(si))[0], mesh.stageOutChannels(@intCast(si))[0]);
+        stage_handles[si] = s_eng.asPpStage();
+        stage_inited += 1;
+    }
+
+    var coord = try pp_coord.PpCoordinator.init(
+        c.allocator,
+        c.io,
+        plan,
+        stage_handles[0..pp_w],
+        mesh,
+        .{
+            .max_chunk = g_chunk,
+            .micro_chunk = g_chunk,
+            .max_active_seqs = g_max_seqs,
+            .owns_stages = true,
+            .owns_mesh = true,
+        },
+    );
+    coord_owns_stages = true;
+    mesh_owned_by_coord = true;
+    defer coord.deinit();
+
+    try serveHttpWithModel(
+        c,
+        coord,
+        null,
+        0,
+        null,
+        struct {
+            fn log(cmn: CommonServeOpts, cp: *pp_coord.PpCoordinator, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                try w.print(
+                    "[hix2-serve] arch=muse_glimmer tp=1 pp={d} layers={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} transport={s} dflash2=false steer=off",
+                    .{
+                        cmn.pp_world,
+                        cp.plan.total_layers,
+                        cmn.served_model_name,
+                        cp.modelInfo().max_seq_len,
+                        cp.cfg.max_chunk,
+                        cp.slots.len,
+                        if (cp.mesh) |m| @tagName(m.transport_summary) else "none",
+                    },
+                );
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
+            }
+        }.log,
+        out,
+    );
+}
+
 pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "muse_glimmer", out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache orelse c.nvme_offload_dir, "muse_glimmer", out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: muse_glimmer serving requires --model <dir|repo|file>\n", .{});
         return error.InvalidArgs;
     };
+    if (c.pp_world > 1) {
+        return runGlimmerPipelineServe(opts, pfp, out);
+    }
     if (c.tp_world > 1) {
         try out.print("Error: muse_glimmer currently supports single-GPU serving (--gpus 0 or single GPU id)\n", .{});
         return error.InvalidArgs;
@@ -3745,6 +4027,7 @@ pub const ModernBertServeOpts = struct {
     moe_token_alpha_explicit: bool = false,
     moe_adaptive_skip: moe_adaptive_skip.MoeAdaptiveSkipMode = .off,
     moe_ssd_cache: ?[]const u8 = null,
+    nvme_offload_dir: ?[]const u8 = null,
     cpu_threads: usize = 0,
     serve_host: []const u8,
     serve_port: u16,
@@ -3818,7 +4101,7 @@ pub fn runModernBertServe(opts: ModernBertServeOpts, out: anytype) !void {
     try rejectMistral5OnlyServeOpts(opts.no_vision, opts.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache, "modernbert", out);
+    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache orelse opts.nvme_offload_dir, "modernbert", out);
     const pfp = opts.pack_file_path orelse {
         try out.print("Error: modernbert serving requires --model <dir|repo>\n", .{});
         return error.InvalidArgs;
@@ -3947,6 +4230,298 @@ fn mistral5CanOffloadMoe(info: *const mistral5_weights.PackVramInfo, full_weight
         info.non_moe_weights_bytes_per_rank < full_weights;
 }
 
+fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anytype) !void {
+    const c = opts.common;
+    const pp_w = c.pp_world;
+    const tp_w = c.tp_world;
+    if (tp_w == 0 or tp_w > abi.HIX2_TP_MAX_WORLD) {
+        try out.print("Error: mistral5 supports TP=1..{d} per PP stage (got {d})\n", .{ abi.HIX2_TP_MAX_WORLD, tp_w });
+        return error.InvalidArgs;
+    }
+    if (c.topo.num_gpus < tp_w * pp_w or c.gpu_ids.len < tp_w * pp_w) {
+        try out.print("Error: TP={d} x PP={d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{
+            tp_w,
+            pp_w,
+            tp_w * pp_w,
+            c.topo.num_gpus,
+            c.gpu_ids.len,
+        });
+        return error.InvalidArgs;
+    }
+    if (c.speculator_mode != .none and c.speculator_mode != .auto) {
+        try out.print("Error: --speculator {s} is not supported with PP={d}; pass --speculator none\n", .{ @tagName(c.speculator_mode), pp_w });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.mtp_steps_explicit or c.mtp_model_spec != null or c.dflash2_model_spec != null or c.solospec_adapter_spec != null or
+        c.solospec_lossy_topk > 0 or c.solospec_litetree != .auto or c.solospec_block != .auto)
+    {
+        try out.print("Error: external speculator / --mtp-steps flags are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.moe_offload_pct != null or c.moe_ssd_cache != null or c.nvme_offload_dir != null or c.spill_dir != null or c.kv_host_tokens > 0) {
+        try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir / --kv-host-tokens are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.steer_file != null or c.steer_alpha != null or c.steer_layers != null or c.steer_allow_hook_mismatch) {
+        try out.print("Error: --steer-file / --steer-alpha / --steer-layers / --steer-allow-hook-mismatch are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.spotlight or c.spotlight_head_path != null) {
+        try out.print("Error: --spotlight / --spotlight-head are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (opts.kv_o1_opts) |ko| {
+        if (ko.mode != .off) {
+            try out.print("Error: --kv-o1 {s} is not supported with mistral5 PP={d}; omit it or use PP=1\n", .{ @tagName(ko.mode), pp_w });
+            try out.flush();
+            return error.InvalidArgs;
+        }
+    }
+    if (c.speculator_mode == .auto) {
+        try out.print("[hix2-pp] note: --speculator auto falls back to speculator=none under mistral5 PP={d}\n", .{pp_w});
+        try out.flush();
+    }
+    if (!c.no_vision) {
+        try out.print("[hix2-pp] note: vision is not yet supported under mistral5 PP={d}; disabling vision tower (--no-vision)\n", .{pp_w});
+        try out.flush();
+    }
+    const info0 = try mistral5_weights.readPackVramInfoForStage(c.allocator, c.io, pfp, tp_w, null);
+    const total_blocks: u32 = if (info0.n_blocks > 0) info0.n_blocks else info0.n_gdp + info0.n_dsa;
+    const plan = try pp_coord.validateAndPlan(total_blocks, tp_w, pp_w, c.gpu_ids, .{}, c.pp_splits_csv);
+
+    const m5_types = @import("../model/mistral5/types.zig");
+    const m5_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), info0.mc.max_position_embeddings));
+    const m5_chunk_env = std.c.getenv("HIX2_M5_CHUNK");
+    const m5_chunk: u32 = if (m5_chunk_env) |raw|
+        parseMistral5ChunkOverride(std.mem.sliceTo(raw, 0)).chunk
+    else if (c.prefill_chunk_opt) |pc|
+        @intCast(std.math.clamp(pc, 64, 4096))
+    else
+        512;
+    const m5_max_seqs: usize = std.math.clamp(c.max_active_seqs, 1, mistral5_engine.max_batch_slots);
+    const wide_s: usize = @max(@as(usize, 1), info0.mc.wide_residual_streams);
+    const act_slot_bytes: usize = @as(usize, m5_chunk) * wide_s * @as(usize, info0.mc.hidden_size) * 2;
+    const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
+    const m5_res_toks: u32 = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (m5_max_seq > 65_536) 65_536 else 0;
+
+    const mesh = try c.allocator.create(pp_coord.StageChannelMesh);
+    var mesh_owned_by_coord = false;
+    errdefer if (!mesh_owned_by_coord) c.allocator.destroy(mesh);
+    mesh.* = try pp_coord.StageChannelMesh.init(
+        c.allocator,
+        c.io,
+        c.device,
+        c.hsaco_dir,
+        pp_w,
+        tp_w,
+        act_slot_bytes,
+        .device_uncached,
+        false,
+    );
+    errdefer if (!mesh_owned_by_coord) mesh.deinit();
+
+    // Auto KV mode probes after StageChannelMesh.init so channel VRAM allocations are accounted for.
+    const m5_kv_mode: m5_types.KvCacheMode = opts.kv_cache_mode_opt orelse blk_kv: {
+        var fp16_fits_all = true;
+        for (plan.slice(), 0..) |st, si| {
+            const dev_base: u32 = @intCast(si * tp_w);
+            const sub_topo = try pp_coord.subTopology(c.topo, dev_base, tp_w);
+            const info_s = try mistral5_weights.readPackVramInfoForStage(c.allocator, c.io, pfp, tp_w, st);
+            const probe_cfg = mistral5_engine.EngineConfig{
+                .max_seq_len = m5_max_seq,
+                .max_chunk = m5_chunk,
+                .max_active_seqs = m5_max_seqs,
+                .served_model_name = c.served_model_name,
+                .kv_mode = .fp16,
+                .kv_resident_tokens = if (info_s.n_dsa > 0) m5_res_toks else 0,
+                .use_mtp = false,
+                .no_vision = true,
+                .enforce_zero_eager_decode = true,
+                .stage = st,
+            };
+            const fp16_br = mistral5_engine.estimateVramBreakdown(&info_s, probe_cfg, tp_w);
+            const budget = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, fp16_br.total_bytes);
+            if (fp16_br.total_bytes > budget) {
+                fp16_fits_all = false;
+                break;
+            }
+        }
+        break :blk_kv if (fp16_fits_all) .fp16 else .int8_per32;
+    };
+
+    try out.print(
+        "[hix2-pp] mistral5 topology TP={d}xPP={d} transport={s} peer_mapped_all={} micro_chunk={d} slot_bytes={d} splits=",
+        .{ tp_w, pp_w, @tagName(mesh.transport_summary), mesh.peer_mapped_all, m5_chunk, act_slot_bytes },
+    );
+    for (plan.slice(), 0..) |st, si| {
+        if (si > 0) try out.writeAll(",");
+        try out.print("{d}", .{st.layerCount()});
+    }
+    try out.writeAll("\n");
+    try out.flush();
+
+    var stage_devs: [pp_plan.MAX_PP_WORLD]pp_coord.StageDeviceView = undefined;
+    var stage_handles: [pp_plan.MAX_PP_WORLD]pp_coord.StageHandle = undefined;
+    var stage_inited: usize = 0;
+    var coord_owns_stages = false;
+    defer if (!coord_owns_stages) {
+        for (0..stage_inited) |si| stage_handles[si].deinit();
+    };
+
+    for (plan.slice(), 0..) |st, si| {
+        const dev_base: u32 = @intCast(si * tp_w);
+        const sub_topo = try pp_coord.subTopology(c.topo, dev_base, tp_w);
+        const sub_gpus = try plan.stageGpus(c.gpu_ids, @intCast(si));
+        stage_devs[si] = try pp_coord.StageDeviceView.init(c.device, dev_base, tp_w);
+        const sdev = stage_devs[si].asHal();
+
+        const info_s = try mistral5_weights.readPackVramInfoForStage(c.allocator, c.io, pfp, tp_w, st);
+        var ecfg = mistral5_engine.EngineConfig{
+            .max_seq_len = m5_max_seq,
+            .max_chunk = m5_chunk,
+            .max_active_seqs = m5_max_seqs,
+            .served_model_name = c.served_model_name,
+            .kv_mode = m5_kv_mode,
+            .kv_resident_tokens = if (info_s.n_dsa > 0) m5_res_toks else 0,
+            .use_mtp = false,
+            .no_vision = true,
+            .enforce_zero_eager_decode = true,
+            .stage = st,
+        };
+        const full_br = mistral5_engine.estimateVramBreakdown(&info_s, ecfg, tp_w);
+        const full_w = full_br.weights_bytes;
+        const fixed_ov = full_br.total_bytes - full_w;
+        const can_off = mistral5CanOffloadMoe(&info_s, full_w);
+        if (can_off) {
+            var ecfg_p = ecfg;
+            ecfg_p.moe_offload_vram_mb = 1;
+            const off_w = mistral5_engine.effectiveWeightsBytes(&info_s, ecfg_p) -| (1024 * 1024);
+            const m5_min_slots: u64 = @max(@as(u64, 8), info_s.mc.num_experts_per_tok);
+            const min_pool: u64 = @max(@as(u64, 512 * 1024 * 1024), @as(u64, info_s.n_moe) * m5_min_slots * info_s.max_moe_page_bytes);
+            const wait_target = @min(full_w +| fixed_ov, off_w +| fixed_ov +| min_pool);
+            const budget = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, wait_target);
+            const per_rank_ram = perRankRamBudgetMb(c.ram_budget_mb, tp_w * pp_w);
+            const plan_off = resolveAutoOffloadExWithPct(budget, full_w, off_w, fixed_ov, per_rank_ram, min_pool, 75);
+            if (!plan_off.can_fit) {
+                try out.print("Error: insufficient VRAM per rank for mistral5 PP stage {d} (need >= {d} MiB, budget {d} MiB at util={d:.2})\n", .{
+                    si,
+                    wait_target / (1024 * 1024),
+                    budget / (1024 * 1024),
+                    gpu_util,
+                });
+                return error.OutOfMemory;
+            }
+            if (plan_off.moe_offload_vram_mb > 0) {
+                if (plan_off.moe_offload_ram_mb > 0) {
+                    const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
+                    const offloaded_experts = full_w -| off_w;
+                    const needed_ram = try requiredMoeOffloadRamBytesPlanned(
+                        c.allocator,
+                        offloaded_experts,
+                        plan_off.moe_offload_vram_mb,
+                        null,
+                        info_s.n_moe,
+                        info_s.mc.n_routed_experts,
+                        @intCast(m5_min_slots),
+                        non_inc,
+                    );
+                    if (@as(u64, plan_off.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
+                        try out.print("Error: mistral5 PP stage {d} MoE offload RAM share ({d} MiB/rank) is smaller than cold offloaded experts ({d} MiB/rank); increase --ram-budget-mb or use PP=1 with --spill-dir\n", .{
+                            si,
+                            plan_off.moe_offload_ram_mb,
+                            needed_ram / (1024 * 1024),
+                        });
+                        return error.OutOfMemory;
+                    }
+                }
+                ecfg.moe_offload_vram_mb = plan_off.moe_offload_vram_mb;
+                ecfg.moe_offload_ram_mb = plan_off.moe_offload_ram_mb;
+            }
+        } else {
+            const budget = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, full_br.total_bytes);
+            if (full_br.total_bytes > budget) {
+                try out.print("Error: insufficient VRAM per rank for mistral5 PP stage {d} (need {d} MiB, budget {d} MiB at util={d:.2})\n", .{
+                    si,
+                    full_br.total_bytes / (1024 * 1024),
+                    budget / (1024 * 1024),
+                    gpu_util,
+                });
+                return error.OutOfMemory;
+            }
+        }
+        try out.print("[hix2-pp] mistral5 stage={d}/{d} blocks={d}..{d} (gdp={d},dsa={d},moe={d}) moe_offload_vram_mb={d}\n", .{
+            si, pp_w, st.layer_start, st.layer_end, info_s.n_gdp, info_s.n_dsa, info_s.n_moe, ecfg.moe_offload_vram_mb,
+        });
+        try out.flush();
+
+        var local_ids: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+        for (0..tp_w) |ri| local_ids[ri] = @intCast(ri);
+        _ = sub_gpus;
+        const s_eng = try mistral5_engine.Mistral5Engine.initFromPack(
+            c.allocator,
+            c.io,
+            sdev,
+            sub_topo,
+            local_ids[0..tp_w],
+            c.hsaco_dir,
+            c.mem_kind,
+            pfp,
+            ecfg,
+        );
+        s_eng.setPpChannels(mesh.stageInChannels(@intCast(si)), mesh.stageOutChannels(@intCast(si)));
+        stage_handles[si] = s_eng.asPpStage();
+        stage_inited += 1;
+    }
+
+    var coord = try pp_coord.PpCoordinator.init(
+        c.allocator,
+        c.io,
+        plan,
+        stage_handles[0..pp_w],
+        mesh,
+        .{
+            .max_chunk = m5_chunk,
+            .micro_chunk = m5_chunk,
+            .max_active_seqs = m5_max_seqs,
+            .owns_stages = true,
+            .owns_mesh = true,
+        },
+    );
+    coord_owns_stages = true;
+    mesh_owned_by_coord = true;
+    defer coord.deinit();
+
+    try serveHttpWithModel(
+        c,
+        coord,
+        null,
+        coord.modelInfo().image_token_id,
+        null,
+        struct {
+            fn log(cmn: CommonServeOpts, cp: *pp_coord.PpCoordinator, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                try w.print("[hix2-serve] arch=mistral5 tp={d} pp={d} blocks={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} transport={s} mtp=false", .{
+                    cmn.tp_world,
+                    cmn.pp_world,
+                    cp.plan.total_layers,
+                    cmn.served_model_name,
+                    cp.modelInfo().max_seq_len,
+                    cp.cfg.max_chunk,
+                    cp.slots.len,
+                    if (cp.mesh) |m| @tagName(m.transport_summary) else "none",
+                });
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
+            }
+        }.log,
+        out,
+    );
+}
+
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
@@ -3955,6 +4530,9 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         try out.print("Error: mistral5 serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
     };
+    if (c.pp_world > 1) {
+        return runMistral5PipelineServe(opts, pfp, out);
+    }
     if (c.tp_world == 0 or c.tp_world > abi.HIX2_TP_MAX_WORLD) {
         try out.print("Error: mistral5 supports TP=1..{d} via --gpus/--tp (got {d})\n", .{ abi.HIX2_TP_MAX_WORLD, c.tp_world });
         return error.InvalidArgs;
@@ -4103,7 +4681,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         });
         return error.OutOfMemory;
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) {
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
         const offloaded_experts = full_weights -| off_weights;
         const needed_ram = try requiredMoeOffloadRamBytesPlanned(
@@ -4136,8 +4714,8 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         if (m5_chunk_auto and ecfg.max_chunk < 4096) {
             ecfg.max_chunk = 4096;
         }
-        ecfg.moe_ssd_cache_dir = try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache);
-        ecfg.moe_ssd_offload = if (c.moe_ssd_cache != null) true else null;
+        ecfg.moe_ssd_cache_dir = try resolveEffectiveNvmeOffloadDir(c.io, c.moe_ssd_cache, c.nvme_offload_dir);
+        ecfg.moe_ssd_offload = if (c.moe_ssd_cache != null or c.nvme_offload_dir != null) true else null;
         try out.print("[hix2-serve] mistral5 auto-enabled MoeExpertPager (moe_offload_vram_mb={d} ram_mb={d} spill={s} TP={d})\n", .{
             ecfg.moe_offload_vram_mb,
             ecfg.moe_offload_ram_mb,
@@ -4824,7 +5402,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             sizing.max_seq_len,
         });
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) {
         const offloaded_experts = placement.full_weights_per_rank -| placement.offloaded_per_rank;
         const ink_min_slots = (expert_pager.MoeOffloadConfig{}).min_slots_per_layer;
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
@@ -4922,8 +5500,8 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
-        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache) else null,
-        .moe_ssd_offload = if (c.moe_ssd_cache != null) true else null,
+        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveEffectiveNvmeOffloadDir(c.io, c.moe_ssd_cache, c.nvme_offload_dir) else null,
+        .moe_ssd_offload = if (c.moe_ssd_cache != null or c.nvme_offload_dir != null) true else null,
         .moe_lookahead = true,
         .host_embed = placement.host_embed,
         .dspark_max_reqs = placement.dspark_max_reqs,
@@ -5206,7 +5784,8 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
     const avail_q4_24: u64 = @intFromFloat(@as(f64, @floatFromInt(24 * giB_q4)) * 0.90);
     const avail_q4_32: u64 = @intFromFloat(@as(f64, @floatFromInt(32 * giB_q4)) * 0.90);
     try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_24, 768, 8, null, 0, 1, true, 0, 0, 0));
-    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_32, 768, 8, null, 0, 1, true, 0, 0, 0));
+    // On 32 GiB with user_max_active_seqs=8, the shared KV pool fits fp16 cleanly across all 8 slots.
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_32, 768, 8, null, 0, 1, true, 0, 0, 0));
     try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_32, 768, 2, 8192, 16384, 1, true, 0, 0, 0));
     try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_32, 256, 2, 8192, 0, 1, true, 0, 0, 0));
 
@@ -6008,6 +6587,25 @@ test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file
         }, &ew),
     );
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "--moe-ssd-cache") != null);
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(
+        error.InvalidArgs,
+        runModernBertServe(.{
+            .allocator = std.testing.allocator,
+            .io = std.testing.io,
+            .pack_file_path = null,
+            .tokenizer_path = null,
+            .served_model_name = "mb",
+            .active_model_cfg = model_config.defaultsForArch(.modernbert),
+            .default_eos_id = null,
+            .nvme_offload_dir = "/tmp/nvme",
+            .serve_host = "127.0.0.1",
+            .serve_port = 0,
+            .run_test_server = false,
+            .run_serve = false,
+        }, &ew),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "modernbert") != null);
 }
 
 test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects unsupported overrides" {
@@ -6108,6 +6706,12 @@ test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects
     c_ssd.moe_ssd_cache = "/tmp/ssd";
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_ssd }, &ew));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "hy41") != null);
+
+    var c_nvme = base_common;
+    c_nvme.nvme_offload_dir = "/tmp/nvme";
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_nvme }, &ew));
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "hy41") != null);
 
     var c_test_srv = base_common;
@@ -6780,6 +7384,25 @@ test "computeQwen4PpStageKvBlocks fails closed when stage VRAM cannot hold full 
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(350, 100, 50, 12, 10, 4, 16));
     // Fixed overhead exceeds VRAM -> OutOfMemory.
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(100, 80, 50, 10, 10, 1, 16));
+}
+
+test "resolveEffectiveNvmeOffloadDir reconciles --nvme-offload and --moe-ssd-cache" {
+    const t = std.testing;
+    const io = t.io;
+    try t.expect((try resolveEffectiveNvmeOffloadDir(io, null, null)) == null);
+    try t.expectError(error.ConflictingNvmeOffloadDirs, resolveEffectiveNvmeOffloadDir(io, "/tmp/a", "/tmp/b"));
+    const tmp = try util_mod.common.createPrivateTmpDir(t.allocator, "hix2_nvme_cli");
+    defer {
+        if (t.allocator.dupeSentinel(u8, tmp, 0)) |z| {
+            defer t.allocator.free(z);
+            util_mod.common.rmdirZ(z.ptr);
+        } else |_| {}
+        t.allocator.free(tmp);
+    }
+    const got = (try resolveEffectiveNvmeOffloadDir(io, null, tmp)).?;
+    try t.expectEqualStrings(tmp, got);
+    const same = (try resolveEffectiveNvmeOffloadDir(io, tmp, tmp)).?;
+    try t.expectEqualStrings(tmp, same);
 }
 
 test {

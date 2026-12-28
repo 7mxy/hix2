@@ -16,6 +16,42 @@ const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const cfgm = @import("config.zig");
 const types = @import("types.zig");
 const tp_policy = @import("../../sched/tp_policy.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
+
+pub const STAGE_ENTRY_SPEC = pp_plan.StageEntrySpec{
+    .embed_prefixes = &.{ "tok_embeddings.", "vis." },
+    .head_prefixes = &.{ "wide_readout.", "final_norm.", "output.", "mtp." },
+    .layer_prefixes = &.{"blk."},
+};
+
+/// Slice `full_blocks` for pipeline stage `stage` using shared `pp_plan.sliceStageLayers`
+/// and renumber local `gdp_idx`, `dsa_idx`, `moe_idx` starting from 0.
+pub fn sliceStageBlocks(
+    allocator: std.mem.Allocator,
+    full_blocks: []const cfgm.LayerBlock,
+    stage: pp_plan.StageSlice,
+) ![]cfgm.LayerBlock {
+    const sub = pp_plan.sliceStageLayers(cfgm.LayerBlock, full_blocks, stage);
+    const out = try allocator.dupe(cfgm.LayerBlock, sub);
+    var ng: u32 = 0;
+    var nd: u32 = 0;
+    var nm: u32 = 0;
+    for (out) |*bm| {
+        if (bm.attn_kind == .gdp) {
+            bm.gdp_idx = ng;
+            ng += 1;
+        }
+        if (bm.attn_kind == .dsa) {
+            bm.dsa_idx = nd;
+            nd += 1;
+        }
+        if (bm.ffn_kind == .shortcut_moe) {
+            bm.moe_idx = nm;
+            nm += 1;
+        }
+    }
+    return out;
+}
 
 pub const Mistral5ShardPlan = struct {
     tp_world: u32,
@@ -623,6 +659,7 @@ pub const PackVramInfo = struct {
     n_gdp: u32,
     n_dsa: u32,
     n_moe: u32 = 0,
+    n_blocks: u32 = 0,
     weights_bytes_per_rank: u64,
     non_moe_weights_bytes_per_rank: u64 = 0,
     moe_experts_bytes_per_rank: u64 = 0,
@@ -694,11 +731,20 @@ fn measureHi2BlobMaxSliceBytes(
 
 pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_world: u32) !PackVramInfo {
     var threaded = std.Io.Threaded.init_single_threaded;
-    return readPackVramInfoEx(allocator, threaded.io(), pack_path, tp_world);
+    return readPackVramInfoExStage(allocator, threaded.io(), pack_path, tp_world, null);
+}
+
+pub fn readPackVramInfoForStage(allocator: std.mem.Allocator, io: std.Io, pack_path: []const u8, tp_world: u32, stage_opt: ?pp_plan.StageSlice) !PackVramInfo {
+    return readPackVramInfoExStage(allocator, io, pack_path, tp_world, stage_opt);
 }
 
 pub fn readPackVramInfoEx(allocator: std.mem.Allocator, io: std.Io, pack_path: []const u8, tp_world: u32) !PackVramInfo {
+    return readPackVramInfoExStage(allocator, io, pack_path, tp_world, null);
+}
+
+pub fn readPackVramInfoExStage(allocator: std.mem.Allocator, io: std.Io, pack_path: []const u8, tp_world: u32, stage_opt: ?pp_plan.StageSlice) !PackVramInfo {
     if (fitq_loader_common.isFitq2Path(io, pack_path)) {
+        if (stage_opt != null) return error.Unsupported;
         return readFitq2VramInfo(allocator, io, pack_path, tp_world);
     }
     var pack = try Pack.open(allocator, pack_path, false, false);
@@ -711,8 +757,16 @@ pub fn readPackVramInfoEx(allocator: std.mem.Allocator, io: std.Io, pack_path: [
         model_config.applyParamsJson(&mc, allocator, pb);
     }
     const qm: types.QuantMode = if (mc.quant_format.isHi2V6()) .hi2_v6 else if (mc.quant_format == .mxfp4) .mxfp4 else return error.UnsupportedQuantMethod;
-    const blocks_meta = try cfgm.parsePattern(allocator, mc.hybridLayerPatternSlice());
-    defer allocator.free(blocks_meta);
+    const full_blocks_meta = try cfgm.parsePattern(allocator, mc.hybridLayerPatternSlice());
+    defer allocator.free(full_blocks_meta);
+    const stage = stage_opt orelse pp_plan.StageSlice.fullModel(@intCast(full_blocks_meta.len));
+    try stage.validate(@intCast(full_blocks_meta.len));
+    const blocks_meta = if (stage_opt != null) try sliceStageBlocks(allocator, full_blocks_meta, stage) else full_blocks_meta;
+    defer if (stage_opt != null) allocator.free(blocks_meta);
+    var block_in_stage: [256]bool = @splat(false);
+    for (blocks_meta) |bm| {
+        if (bm.block_index < block_in_stage.len) block_in_stage[bm.block_index] = true;
+    }
     var n_gdp: u32 = 0;
     var n_dsa: u32 = 0;
     var n_moe: u32 = 0;
@@ -721,9 +775,9 @@ pub fn readPackVramInfoEx(allocator: std.mem.Allocator, io: std.Io, pack_path: [
         if (bm.attn_kind == .dsa) n_dsa += 1;
         if (bm.ffn_kind == .shortcut_moe) n_moe += 1;
     }
-    const has_mtp = pack.getEntry("mtp.linear.f16") != null;
-    const has_vision = pack.getEntry("vis.patch_conv.f16") != null;
-    const has_vocab_head = pack.getEntry("output.vocab_v6blob") != null;
+    const has_mtp = stage.has_head and (pack.getEntry("mtp.linear.f16") != null);
+    const has_vision = stage.has_embed and (pack.getEntry("vis.patch_conv.f16") != null);
+    const has_vocab_head = stage.has_head and (pack.getEntry("output.vocab_v6blob") != null);
 
     var total_weights_bytes: u64 = 0;
     var moe_experts_bytes: u64 = 0;
@@ -732,6 +786,13 @@ pub fn readPackVramInfoEx(allocator: std.mem.Allocator, io: std.Io, pack_path: [
     for (pack.entries) |ent| {
         // Partitioned tensors scale ~1/tp_world (including tok_embeddings & GDP wk/wv); small replicated tensors stay 1x.
         if (std.mem.startsWith(u8, ent.name, "meta.")) continue;
+        if (stage_opt != null) {
+            if (pp_plan.parseLayerIndex(ent.name, &.{"blk."})) |bi| {
+                if (bi >= block_in_stage.len or !block_in_stage[bi]) continue;
+            } else if (!pp_plan.entryBelongsToStage(ent.name, stage, STAGE_ENTRY_SPEC)) {
+                continue;
+            }
+        }
         if (std.mem.startsWith(u8, ent.name, "vis.")) {
             // Vision weights are loaded solely on TP rank 0.
             vis_weights_bytes += std.mem.alignForward(u64, ent.byte_len, 64);
@@ -787,6 +848,7 @@ pub fn readPackVramInfoEx(allocator: std.mem.Allocator, io: std.Io, pack_path: [
         .n_gdp = n_gdp,
         .n_dsa = n_dsa,
         .n_moe = n_moe,
+        .n_blocks = @intCast(blocks_meta.len),
         .weights_bytes_per_rank = std.mem.alignForward(u64, padded, 4096),
         .non_moe_weights_bytes_per_rank = std.mem.alignForward(u64, non_moe_padded, 4096),
         .moe_experts_bytes_per_rank = moe_experts_bytes,
@@ -861,6 +923,23 @@ pub fn loadWeightsEx(
     offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
     q_copy_opt: ?hal.QueueHandle,
 ) !types.Weights {
+    return loadWeightsExStage(allocator, device, arena, pack, mc_in, tp_world, tp_rank, load_vision, load_mtp, offload_cfg_opt, q_copy_opt, null);
+}
+
+pub fn loadWeightsExStage(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    pack: *Pack,
+    mc_in: *const model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    load_vision_in: bool,
+    load_mtp_in: bool,
+    offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
+    q_copy_opt: ?hal.QueueHandle,
+    stage_opt: ?pp_plan.StageSlice,
+) !types.Weights {
     tp_policy.validateTpWorld(tp_world) catch return error.UnsupportedTpWorld;
     if (tp_rank >= tp_world) return error.InvalidTpRank;
     if (mc_in.arch != .mistral5) return error.UnsupportedModelArchitecture;
@@ -872,8 +951,17 @@ pub fn loadWeightsEx(
     else
         return error.UnsupportedQuantMethod;
 
-    const blocks_meta = try cfgm.parsePattern(allocator, mc_in.hybridLayerPatternSlice());
+    const full_blocks_meta = try cfgm.parsePattern(allocator, mc_in.hybridLayerPatternSlice());
+    const stage = stage_opt orelse pp_plan.StageSlice.fullModel(@intCast(full_blocks_meta.len));
+    try stage.validate(@intCast(full_blocks_meta.len));
+    const blocks_meta = if (stage_opt != null) blk_sb: {
+        defer allocator.free(full_blocks_meta);
+        break :blk_sb try sliceStageBlocks(allocator, full_blocks_meta, stage);
+    } else full_blocks_meta;
     errdefer allocator.free(blocks_meta);
+
+    const load_vision = stage.has_embed and load_vision_in;
+    const load_mtp = stage.has_head and load_mtp_in;
 
     const blocks = try allocator.alloc(types.BlockWeights, blocks_meta.len);
     errdefer allocator.free(blocks);
@@ -886,23 +974,33 @@ pub fn loadWeightsEx(
 
     var tok_emb_f16: ?types.F16Mat = null;
     var tok_emb_i8: ?types.RowI8Emb = null;
-    if (pack.getEntry("tok_embeddings.row_i8") != null) {
-        const i8_va = try loadRowSliceRaw(allocator, device, arena, pack, "tok_embeddings.row_i8", 1, vocab_start, vocab_local, H);
-        const sc_va = try loadRowSliceRaw(allocator, device, arena, pack, "tok_embeddings.row_scale", 2, vocab_start, vocab_local, 1);
-        tok_emb_i8 = .{ .row_i8_va = i8_va, .row_scale_va = sc_va, .rows = vocab_local, .cols = @intCast(H) };
-    } else {
-        tok_emb_f16 = try loadF16MatRowSharded(allocator, device, arena, pack, "tok_embeddings.f16", V, H, tp_world, tp_rank);
+    if (stage.has_embed) {
+        if (pack.getEntry("tok_embeddings.row_i8") != null) {
+            const i8_va = try loadRowSliceRaw(allocator, device, arena, pack, "tok_embeddings.row_i8", 1, vocab_start, vocab_local, H);
+            const sc_va = try loadRowSliceRaw(allocator, device, arena, pack, "tok_embeddings.row_scale", 2, vocab_start, vocab_local, 1);
+            tok_emb_i8 = .{ .row_i8_va = i8_va, .row_scale_va = sc_va, .rows = vocab_local, .cols = @intCast(H) };
+        } else {
+            tok_emb_f16 = try loadF16MatRowSharded(allocator, device, arena, pack, "tok_embeddings.f16", V, H, tp_world, tp_rank);
+        }
     }
 
-    const readout_va = try loadFullRaw(allocator, device, arena, pack, "wide_readout.read_logit.f32");
-    const final_norm_va = try loadFullRaw(allocator, device, arena, pack, "final_norm.f16");
+    const readout_va: u64 = if (stage.has_head)
+        try loadFullRaw(allocator, device, arena, pack, "wide_readout.read_logit.f32")
+    else
+        0;
+    const final_norm_va: u64 = if (stage.has_head)
+        try loadFullRaw(allocator, device, arena, pack, "final_norm.f16")
+    else
+        0;
 
     var out_local: ?types.F16Mat = null;
     var vocab_lm_head: ?types.VocabHeadWeight = null;
-    if (pack.getEntry("output.vocab_v6blob") != null) {
-        vocab_lm_head = try uploadVocabHead(allocator, device, arena, pack, vocab_start, vocab_local);
-    } else {
-        out_local = try loadF16MatRowSharded(allocator, device, arena, pack, "output.f16", V, H, tp_world, tp_rank);
+    if (stage.has_head) {
+        if (pack.getEntry("output.vocab_v6blob") != null) {
+            vocab_lm_head = try uploadVocabHead(allocator, device, arena, pack, vocab_start, vocab_local);
+        } else {
+            out_local = try loadF16MatRowSharded(allocator, device, arena, pack, "output.f16", V, H, tp_world, tp_rank);
+        }
     }
 
     var n_moe_cfg: usize = 0;

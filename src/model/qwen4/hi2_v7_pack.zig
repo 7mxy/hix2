@@ -11,9 +11,12 @@
 //!   - Canonical rotation/outlier stamps: `rot_in = 128`, `is_soa = false` (AoS `input_major`),
 //!     `w13`: `rot_out = 1`, `k_out = out_idx.len` (`4`), `outer_svh = false`;
 //!     `w2`: `rot_out = 128`, `k_out = 0`, `outer_svh = true`.
-//! Frozen BF16/F16 projections (`lm_head`, `gdn.{qkv,z,out}`, `qsa.{q,k,v,o}`, `moe.sh_{gate,up,down}`)
-//! are converted to canonical `plain8` (`cid = 23`) `HI2BLOB7` entries (`rot_in = 128`, `rot_out = 1`,
-//! `k_out = 0`, `is_soa = false`) so the entire checkpoint runs natively through `hi2_v7_loader`.
+//! Dense & `lm_head` projections (`lm_head`, `gdn.{qkv,z,out}`, `qsa.{q,k,v,o}`, `moe.sh_{gate,up,down}`)
+//! accept BOTH:
+//!   - Pre-quantized `hi2v7` `plain8` (`{prefix}.hi2v7_{codes,row_scale,uniform_cid}`),
+//!     repacked directly into canonical `HI2BLOB7` `plain8` without double-quantizing, AND
+//!   - Legacy BF16/F16/F32 `{prefix}.weight` tensors, converted to canonical `plain8`
+//!     (`cid = 23`, `rot_in = 128`, `rot_out = 1`, `k_out = 0`, `is_soa = false`).
 
 const std = @import("std");
 const util = @import("util");
@@ -302,6 +305,107 @@ pub fn packDenseF32ToPlain8Hi2V7Blob(
         .codes = codes,
         .row_scale = row_scale,
     });
+}
+
+/// Validates the safetensors header metadata of a pre-quantized `hi2v7` `plain8`
+/// dense or `lm_head` tensor group (`{prefix}.hi2v7_{codes,row_scale,uniform_cid}`).
+/// Safe to call on `SafetensorsFile.openHeaderOnly`.
+fn validatePreQuantizedPlain8Header(
+    sf: *const st.SafetensorsFile,
+    prefix: []const u8,
+    rows: u32,
+    cols: u32,
+) !void {
+    if ((rows % hi2_v7.TILE_H_V7) != 0 or (cols % 128) != 0) return error.InvalidHi2V7Shape;
+    var nbuf: [256]u8 = undefined;
+
+    const codes_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_codes", .{prefix})) orelse return error.MissingHi2V7Codes;
+    if (codes_tm.dtype != .u32) return error.InvalidHi2V7DType;
+    const n_rt: usize = rows / hi2_v7.TILE_H_V7;
+    const n_kt: usize = cols / hi2_v7.TILE_W_V7;
+    if (codes_tm.numel() != n_rt * n_kt * 64) return error.InvalidHi2V7TileWords;
+
+    const rs_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_row_scale", .{prefix})) orelse return error.MissingHi2V7RowScale;
+    switch (rs_tm.dtype) {
+        .f32, .f16, .bf16 => {},
+        else => return error.InvalidHi2V7DType,
+    }
+    if (rs_tm.numel() != rows) return error.ShapeMismatch;
+
+    const cid_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_uniform_cid", .{prefix})) orelse return error.MissingHi2V7UniformCid;
+    if (cid_tm.dtype != .u8 or cid_tm.numel() != 1) return error.InvalidHi2V7DType;
+
+    if (sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_exp_u4", .{prefix})) != null) return error.InvalidMicroExpShape;
+    if (sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_out_idx", .{prefix})) != null) return error.InvalidOutlierStrip;
+}
+
+/// Losslessly repacks one pre-quantized `plain8` (`cid = 23`) dense or `lm_head`
+/// tensor group (`{prefix}.hi2v7_{codes,row_scale,uniform_cid}`) directly into a
+/// canonical 64B-aligned `HI2BLOB7` container without double-quantizing.
+pub fn repackHi2V7Plain8FieldsToBlob(
+    allocator: std.mem.Allocator,
+    sf: *const st.SafetensorsFile,
+    prefix: []const u8,
+    rows: u32,
+    cols: u32,
+) ![]align(64) u8 {
+    try validatePreQuantizedPlain8Header(sf, prefix, rows, cols);
+    var nbuf: [256]u8 = undefined;
+
+    const cid_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_uniform_cid", .{prefix})) orelse return error.MissingHi2V7UniformCid;
+    const cid_raw = sf.tensorBytes(cid_tm);
+    if (cid_raw.len != 1 or cid_raw[0] != 23) return error.InvalidPlain8CodecId;
+
+    const codes_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_codes", .{prefix})) orelse return error.MissingHi2V7Codes;
+    const codes_raw = sf.tensorBytes(codes_tm);
+    const n_words_tot: usize = codes_raw.len / 4;
+    const codes = try allocator.alloc(u32, n_words_tot);
+    defer allocator.free(codes);
+    for (0..n_words_tot) |i| {
+        codes[i] = std.mem.readInt(u32, codes_raw[i * 4 ..][0..4], .little);
+    }
+
+    const rs_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_row_scale", .{prefix})) orelse return error.MissingHi2V7RowScale;
+    const row_scale = try convertTensorToF32(allocator, sf, rs_tm);
+    defer allocator.free(row_scale);
+
+    return try hi2_v7_loader.buildBlobBytes(allocator, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = 23, // plain8
+        .is_soa = false,
+        .outer_svh = false,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .col_seed = hi2_v7.SEED_COL,
+        .row_seed = hi2_v7.SEED_ROW_V6,
+        .codes = codes,
+        .row_scale = row_scale,
+    });
+}
+
+fn hasPreQuantizedPlain8(sf: *const st.SafetensorsFile, prefix: []const u8) bool {
+    var nbuf: [256]u8 = undefined;
+    const key = std.fmt.bufPrint(&nbuf, "{s}.hi2v7_codes", .{prefix}) catch return false;
+    return sf.getTensor(key) != null;
+}
+
+fn validateDenseOrPlain8Header(sf: *const st.SafetensorsFile, prefix: []const u8, rows: u32, cols: u32) !void {
+    if (hasPreQuantizedPlain8(sf, prefix)) {
+        try validatePreQuantizedPlain8Header(sf, prefix, rows, cols);
+    }
+}
+
+fn resolveLmHeadRows(head_sf: *const st.SafetensorsFile, cols: u32) !u32 {
+    if (hasPreQuantizedPlain8(head_sf, "lm_head")) {
+        const rs_tm = head_sf.getTensor("lm_head.hi2v7_row_scale") orelse return error.MissingHi2V7RowScale;
+        const rows: u32 = @intCast(rs_tm.shapeSlice()[0]);
+        try validatePreQuantizedPlain8Header(head_sf, "lm_head", rows, cols);
+        return rows;
+    }
+    const lm_tm = head_sf.getTensor("lm_head.weight") orelse return error.MissingPackEntry;
+    return @intCast(lm_tm.shapeSlice()[0]);
 }
 
 fn measurePlain8BlobBytes(rows: u32, cols: u32) u64 {
@@ -666,8 +770,7 @@ pub fn packQadQwen4RunAtomic(
     try addPlan(allocator, &specs, "final_hc.norm", .f16, &.{HCH});
     try addPlan(allocator, &specs, "final_hc.down", .f16, &.{ R_hc, HCH });
     try addPlan(allocator, &specs, "final_hc.up", .f16, &.{ HCH, R_hc });
-    const lm_tm = head_sf.getTensor("lm_head.weight") orelse return error.MissingPackEntry;
-    const lm_rows: u32 = @intCast(lm_tm.shapeSlice()[0]);
+    const lm_rows: u32 = try resolveLmHeadRows(&head_sf, @intCast(H));
     try addPlan(allocator, &specs, "lm_head.hi2v7blob", .u8, &.{measurePlain8BlobBytes(lm_rows, @intCast(H))});
 
     // 2. Plan per-layer entries by inspecting each layer_{l:02}.safetensors header
@@ -707,6 +810,9 @@ pub fn packQadQwen4RunAtomic(
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.inj", .{l}), .f16, &.{ HC, HCH });
 
         if (!mc.isFullAttnLayer(@intCast(l))) {
+            try validateDenseOrPlain8Header(&lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv", .{l}), @intCast(c_gdn), @intCast(H));
+            try validateDenseOrPlain8Header(&lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z", .{l}), @intCast(vdim), @intCast(H));
+            try validateDenseOrPlain8Header(&lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.out_proj", .{l}), @intCast(H), @intCast(vdim));
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.qkv.hi2v7blob", .{l}), .u8, &.{measurePlain8BlobBytes(@intCast(c_gdn), @intCast(H))});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.z.hi2v7blob", .{l}), .u8, &.{measurePlain8BlobBytes(@intCast(vdim), @intCast(H))});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.out.hi2v7blob", .{l}), .u8, &.{measurePlain8BlobBytes(@intCast(H), @intCast(vdim))});
@@ -717,6 +823,10 @@ pub fn packQadQwen4RunAtomic(
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.dt_bias", .{l}), .f16, &.{h_v});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.norm", .{l}), .f16, &.{d_v});
         } else {
+            try validateDenseOrPlain8Header(&lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_proj", .{l}), @intCast(2 * h_q * D), @intCast(H));
+            try validateDenseOrPlain8Header(&lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_proj", .{l}), @intCast(h_kv * D), @intCast(H));
+            try validateDenseOrPlain8Header(&lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.v_proj", .{l}), @intCast(h_kv * D), @intCast(H));
+            try validateDenseOrPlain8Header(&lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj", .{l}), @intCast(H), @intCast(h_q * D));
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.hi2v7blob", .{l}), .u8, &.{measurePlain8BlobBytes(@intCast(2 * h_q * D), @intCast(H))});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.hi2v7blob", .{l}), .u8, &.{measurePlain8BlobBytes(@intCast(h_kv * D), @intCast(H))});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.hi2v7blob", .{l}), .u8, &.{measurePlain8BlobBytes(@intCast(h_kv * D), @intCast(H))});
@@ -728,6 +838,9 @@ pub fn packQadQwen4RunAtomic(
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.idx_k_ln", .{l}), .f16, &.{i_d});
         }
 
+        try validateDenseOrPlain8Header(&lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{l}), @intCast(sh_inter), @intCast(H));
+        try validateDenseOrPlain8Header(&lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{l}), @intCast(sh_inter), @intCast(H));
+        try validateDenseOrPlain8Header(&lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{l}), @intCast(H), @intCast(sh_inter));
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.gate", .{l}), .f16, &.{ n_exp, H });
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate_w", .{l}), .f16, &.{H});
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.hi2v7blob", .{l}), .u8, &.{measurePlain8BlobBytes(@intCast(sh_inter), @intCast(H))});
@@ -811,7 +924,15 @@ pub fn packQadQwen4RunAtomic(
         }
     }.go;
     const writePlain8 = struct {
-        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, sf: *const st.SafetensorsFile, src_k: []const u8, dst_k: []const u8, rows: u32, cols: u32) !void {
+        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, sf: *const st.SafetensorsFile, prefix: []const u8, dst_k: []const u8, rows: u32, cols: u32) !void {
+            if (hasPreQuantizedPlain8(sf, prefix)) {
+                const blob = try repackHi2V7Plain8FieldsToBlob(al, sf, prefix, rows, cols);
+                defer al.free(blob);
+                try writer.writeNextEntry(dst_k, blob);
+                return;
+            }
+            var wbuf: [256]u8 = undefined;
+            const src_k = try std.fmt.bufPrint(&wbuf, "{s}.weight", .{prefix});
             const tm = sf.getTensor(src_k) orelse return error.MissingPackEntry;
             const wf = try convertTensorToF32(al, sf, tm);
             defer al.free(wf);
@@ -829,7 +950,7 @@ pub fn packQadQwen4RunAtomic(
     try writeF16(allocator, &sw, &head_sf, "final_hc.norm", "final_hc.norm");
     try writeF16(allocator, &sw, &head_sf, "final_hc.down", "final_hc.down");
     try writeF16(allocator, &sw, &head_sf, "final_hc.up", "final_hc.up");
-    try writePlain8(allocator, &sw, &head_sf, "lm_head.weight", "lm_head.hi2v7blob", lm_rows, @intCast(H));
+    try writePlain8(allocator, &sw, &head_sf, "lm_head", "lm_head.hi2v7blob", lm_rows, @intCast(H));
 
     for (0..num_layers) |l| {
         const lpath = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.safetensors", .{ model_dir, l });
@@ -863,9 +984,9 @@ pub fn packQadQwen4RunAtomic(
         try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp_hyper_connection.block_inject_weight.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.inj", .{l}));
 
         if (!mc.isFullAttnLayer(@intCast(l))) {
-            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.qkv.hi2v7blob", .{l}), @intCast(c_gdn), @intCast(H));
-            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.z.hi2v7blob", .{l}), @intCast(vdim), @intCast(H));
-            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.out.hi2v7blob", .{l}), @intCast(H), @intCast(vdim));
+            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.qkv.hi2v7blob", .{l}), @intCast(c_gdn), @intCast(H));
+            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.z.hi2v7blob", .{l}), @intCast(vdim), @intCast(H));
+            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.out_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.out.hi2v7blob", .{l}), @intCast(H), @intCast(vdim));
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_a.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_a", .{l}));
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_b.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_b", .{l}));
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.conv1d.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.conv1d", .{l}));
@@ -873,10 +994,10 @@ pub fn packQadQwen4RunAtomic(
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.dt_bias", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.dt_bias", .{l}));
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.norm.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.norm", .{l}));
         } else {
-            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.hi2v7blob", .{l}), @intCast(2 * h_q * D), @intCast(H));
-            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.hi2v7blob", .{l}), @intCast(h_kv * D), @intCast(H));
-            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.hi2v7blob", .{l}), @intCast(h_kv * D), @intCast(H));
-            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.hi2v7blob", .{l}), @intCast(H), @intCast(h_q * D));
+            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.hi2v7blob", .{l}), @intCast(2 * h_q * D), @intCast(H));
+            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.hi2v7blob", .{l}), @intCast(h_kv * D), @intCast(H));
+            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.v_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.hi2v7blob", .{l}), @intCast(h_kv * D), @intCast(H));
+            try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.hi2v7blob", .{l}), @intCast(H), @intCast(h_q * D));
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_norm.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q_norm", .{l}));
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k_norm", .{l}));
             try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.indexer.index_qk_proj.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.idx_qk", .{l}));
@@ -886,9 +1007,9 @@ pub fn packQadQwen4RunAtomic(
 
         try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.gate.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.gate", .{l}));
         try writeF16(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert_gate.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate_w", .{l}));
-        try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.hi2v7blob", .{l}), @intCast(sh_inter), @intCast(H));
-        try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.hi2v7blob", .{l}), @intCast(sh_inter), @intCast(H));
-        try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.hi2v7blob", .{l}), @intCast(H), @intCast(sh_inter));
+        try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.hi2v7blob", .{l}), @intCast(sh_inter), @intCast(H));
+        try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.hi2v7blob", .{l}), @intCast(sh_inter), @intCast(H));
+        try writePlain8(allocator, &sw, &lsf, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.hi2v7blob", .{l}), @intCast(H), @intCast(sh_inter));
         for (0..n_exp) |e| {
             const p13 = try std.fmt.bufPrint(&kbuf, "L{d}.moe.e{d}.w13", .{ l, e });
             const b13 = try repackHi2V7ExpertFieldsToBlob(allocator, &lsf, p13, @intCast(2 * inter), @intCast(H), false);
@@ -1556,4 +1677,240 @@ test "hi2_v7_pack discovers visual.* and mtp.* companion keys via model.safetens
     try std.testing.expect(stream.getEntry("vis.blk.0.fc2_b") != null);
     try std.testing.expect(stream.getEntry("mtp.fc_embedding") != null);
     try std.testing.expect(stream.getEntry("mtp.L0.moe.w2") != null);
+}
+
+fn appendPreQuantizedPlain8FromBf16(
+    allocator: std.mem.Allocator,
+    hdr: *std.ArrayList(u8),
+    payload: *std.ArrayList(u8),
+    first: *bool,
+    prefix: []const u8,
+    rows: u32,
+    cols: u32,
+    fill_seed: u32,
+) !void {
+    const n_elem: usize = @as(usize, rows) * @as(usize, cols);
+    const wf = try allocator.alloc(f32, n_elem);
+    defer allocator.free(wf);
+    for (0..n_elem) |i| {
+        const val: f32 = @sin(@as(f32, @floatFromInt(i + fill_seed)) * 0.17) * 0.5;
+        const bf: u16 = @truncate(@as(u32, @bitCast(val)) >> 16);
+        wf[i] = @bitCast(@as(u32, bf) << 16);
+    }
+    const blob = try packDenseF32ToPlain8Hi2V7Blob(allocator, wf, rows, cols);
+    defer allocator.free(blob);
+    const view = try hi2_v7.parseBlob(blob);
+
+    const pushRaw = struct {
+        fn go(al: std.mem.Allocator, h: *std.ArrayList(u8), p: *std.ArrayList(u8), f: *bool, pref: []const u8, suf: []const u8, dtype: []const u8, len: usize, raw: []const u8) !void {
+            if (!f.*) try h.append(al, ',');
+            f.* = false;
+            const o0 = p.items.len;
+            try p.appendSlice(al, raw);
+            const o1 = p.items.len;
+            try h.print(al, "\"{s}{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ pref, suf, dtype, len, o0, o1 });
+        }
+    }.go;
+
+    try pushRaw(allocator, hdr, payload, first, prefix, ".hi2v7_codes", "U32", view.codes.len, std.mem.sliceAsBytes(view.codes));
+    try pushRaw(allocator, hdr, payload, first, prefix, ".hi2v7_row_scale", "F32", view.row_scale.len, std.mem.sliceAsBytes(view.row_scale));
+    const cid_b = [_]u8{23};
+    try pushRaw(allocator, hdr, payload, first, prefix, ".hi2v7_uniform_cid", "U8", 1, &cid_b);
+}
+
+test "hi2_v7_pack repacks pre-quantized plain8 dense and lm_head entries byte-identically without double-quantizing" {
+    const a = std.testing.allocator;
+    var tmp_legacy = std.testing.tmpDir(.{});
+    defer tmp_legacy.cleanup();
+    var tmp_preq = std.testing.tmpDir(.{});
+    defer tmp_preq.cleanup();
+    const leg_dir = try tmp_legacy.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(leg_dir);
+    const preq_dir = try tmp_preq.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(preq_dir);
+
+    try writeSyntheticQadQwen4RunDir(a, tmp_legacy.dir, false, "model.visual.", 200);
+    try writeSyntheticQadQwen4RunDir(a, tmp_preq.dir, false, "model.visual.", 200);
+
+    const H: u32 = 128;
+    const vocab: u32 = 128;
+    const HC: usize = 2;
+    const HCH: usize = HC * H;
+    const R_hc: usize = 16;
+    const inter: usize = 128;
+    const sh_inter: u32 = 128;
+    const c_gdn: u32 = 3 * 128;
+    const vdim: u32 = 128;
+
+    // Overwrite head.safetensors with pre-quantized plain8 lm_head.hi2v7_*.
+    {
+        var hdr = std.ArrayList(u8).empty;
+        defer hdr.deinit(a);
+        var pay = std.ArrayList(u8).empty;
+        defer pay.deinit(a);
+        var first = true;
+        try appendBf16Tensor(a, &hdr, &pay, &first, "final_hc.norm", &.{HCH}, 1);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "final_hc.down", &.{ R_hc, HCH }, 2);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "final_hc.up", &.{ HCH, R_hc }, 3);
+        try appendPreQuantizedPlain8FromBf16(a, &hdr, &pay, &first, "lm_head", vocab, H, 4);
+        try writeSafetensorsFile(a, tmp_preq.dir, "head.safetensors", hdr.items, pay.items);
+    }
+
+    // Overwrite layer_00.safetensors with pre-quantized plain8 GDN + shared_expert linears.
+    {
+        var hdr = std.ArrayList(u8).empty;
+        defer hdr.deinit(a);
+        var pay = std.ArrayList(u8).empty;
+        defer pay.deinit(a);
+        var first = true;
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight", &.{HCH}, 10);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight", &.{ R_hc, HCH }, 11);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight", &.{ HCH, R_hc }, 12);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight", &.{ HC, HCH }, 13);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight", &.{HCH}, 14);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", &.{ R_hc, HCH }, 15);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", &.{ HCH, R_hc }, 16);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.mlp_hyper_connection.block_inject_weight.weight", &.{ HC, HCH }, 17);
+        try appendPreQuantizedPlain8FromBf16(a, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.in_proj_qkv", c_gdn, H, 18);
+        try appendPreQuantizedPlain8FromBf16(a, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.in_proj_z", vdim, H, 19);
+        try appendPreQuantizedPlain8FromBf16(a, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.out_proj", H, vdim, 20);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.in_proj_a.weight", &.{ 1, H }, 21);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.in_proj_b.weight", &.{ 1, H }, 22);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.conv1d.weight", &.{ c_gdn, 4 }, 23);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.A_log", &.{1}, 24);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.dt_bias", &.{1}, 25);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.linear_attn.norm.weight", &.{vdim}, 26);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.mlp.gate.weight", &.{ 1, H }, 27);
+        try appendBf16Tensor(a, &hdr, &pay, &first, "model.language_model.layers.0.mlp.shared_expert_gate.weight", &.{H}, 28);
+        try appendPreQuantizedPlain8FromBf16(a, &hdr, &pay, &first, "model.language_model.layers.0.mlp.shared_expert.gate_proj", sh_inter, H, 29);
+        try appendPreQuantizedPlain8FromBf16(a, &hdr, &pay, &first, "model.language_model.layers.0.mlp.shared_expert.up_proj", sh_inter, H, 30);
+        try appendPreQuantizedPlain8FromBf16(a, &hdr, &pay, &first, "model.language_model.layers.0.mlp.shared_expert.down_proj", H, sh_inter, 31);
+
+        const n_w13_codes = ((2 * inter) / 16) * (H / 16) * 28;
+        const w13_codes = try a.alloc(u32, n_w13_codes);
+        defer a.free(w13_codes);
+        @memset(w13_codes, 0x01020304);
+        const w13_rs = try a.alloc(u16, 2 * inter);
+        defer a.free(w13_rs);
+        @memset(w13_rs, @bitCast(@as(f16, 0.125)));
+        const n_w2_codes = (H / 16) * (inter / 16) * 28;
+        const w2_codes = try a.alloc(u32, n_w2_codes);
+        defer a.free(w2_codes);
+        @memset(w2_codes, 0x05060708);
+        const w2_rs = try a.alloc(u16, H);
+        defer a.free(w2_rs);
+        @memset(w2_rs, @bitCast(@as(f16, 0.25)));
+        const eo0 = pay.items.len;
+        try pay.appendSlice(a, std.mem.sliceAsBytes(w13_codes));
+        const eo1 = pay.items.len;
+        try pay.appendSlice(a, std.mem.sliceAsBytes(w13_rs));
+        const eo2 = pay.items.len;
+        try pay.appendSlice(a, std.mem.sliceAsBytes(w2_codes));
+        const eo3 = pay.items.len;
+        try pay.appendSlice(a, std.mem.sliceAsBytes(w2_rs));
+        const eo4 = pay.items.len;
+        try hdr.print(
+            a,
+            ",\"L0.moe.e0.w13.hi2v7_codes\":{{\"dtype\":\"U32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+                "\"L0.moe.e0.w13.hi2v7_row_scale\":{{\"dtype\":\"F16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+                "\"L0.moe.e0.w2.hi2v7_codes\":{{\"dtype\":\"U32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+                "\"L0.moe.e0.w2.hi2v7_row_scale\":{{\"dtype\":\"F16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}",
+            .{ n_w13_codes, eo0, eo1, 2 * inter, eo1, eo2, n_w2_codes, eo2, eo3, H, eo3, eo4 },
+        );
+        try writeSafetensorsFile(a, tmp_preq.dir, "layer_00.safetensors", hdr.items, pay.items);
+    }
+
+    const leg_pack = try std.fmt.allocPrint(a, "{s}/legacy.hix2pack", .{leg_dir});
+    defer a.free(leg_pack);
+    const preq_pack = try std.fmt.allocPrint(a, "{s}/preq.hix2pack", .{preq_dir});
+    defer a.free(preq_pack);
+    var sink = std.Io.Writer.Allocating.init(a);
+    defer sink.deinit();
+    _ = try packQadQwen4RunAtomic(a, leg_dir, leg_pack, &sink.writer);
+    _ = try packQadQwen4RunAtomic(a, preq_dir, preq_pack, &sink.writer);
+
+    var leg_s = try hix2pack.Hix2PackStream.open(a, leg_pack, false, false);
+    defer leg_s.deinit();
+    var preq_s = try hix2pack.Hix2PackStream.open(a, preq_pack, false, false);
+    defer preq_s.deinit();
+
+    // Every repacked plain8 entry must match the BF16-converted HI2BLOB7 byte-for-byte.
+    inline for (.{
+        "lm_head.hi2v7blob",
+        "L0.gdn.qkv.hi2v7blob",
+        "L0.gdn.z.hi2v7blob",
+        "L0.gdn.out.hi2v7blob",
+        "L0.moe.sh_gate.hi2v7blob",
+        "L0.moe.sh_up.hi2v7blob",
+        "L0.moe.sh_down.hi2v7blob",
+    }) |key| {
+        const b_leg = try leg_s.readEntryAlloc(a, key);
+        defer a.free(b_leg);
+        const b_preq = try preq_s.readEntryAlloc(a, key);
+        defer a.free(b_preq);
+        try std.testing.expectEqualSlices(u8, b_leg, b_preq);
+    }
+
+    // Direct repack fail-closed validation (wrong cid, unexpected exp_u4 / out_idx).
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+    const nw_tot: usize = (rows / 16) * (cols / 16) * 64;
+    const z_codes = try a.alloc(u32, nw_tot);
+    defer a.free(z_codes);
+    @memset(z_codes, 0x11223344);
+    const z_rs = try a.alloc(f32, rows);
+    defer a.free(z_rs);
+    @memset(z_rs, 0.25);
+    const bad_cid = [_]u8{9}; // not plain8 (23)
+    const pay_bad = try std.mem.concat(a, u8, &.{
+        std.mem.sliceAsBytes(z_codes),
+        std.mem.sliceAsBytes(z_rs),
+        &bad_cid,
+    });
+    defer a.free(pay_bad);
+    const o0: usize = 0;
+    const o1: usize = z_codes.len * 4;
+    const o2: usize = o1 + z_rs.len * 4;
+    const o3: usize = o2 + 1;
+    const hdr_bad = try std.fmt.allocPrint(
+        a,
+        "{{\"d.hi2v7_codes\":{{\"dtype\":\"U32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"d.hi2v7_row_scale\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"d.hi2v7_uniform_cid\":{{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[{d},{d}]}}}}",
+        .{ nw_tot, o0, o1, rows, o1, o2, o2, o3 },
+    );
+    defer a.free(hdr_bad);
+    var st_bad = std.ArrayList(u8).empty;
+    defer st_bad.deinit(a);
+    var hlen_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hlen_le, hdr_bad.len, .little);
+    try st_bad.appendSlice(a, &hlen_le);
+    try st_bad.appendSlice(a, hdr_bad);
+    try st_bad.appendSlice(a, pay_bad);
+    var bad_sf = try st.SafetensorsFile.fromSlice(a, st_bad.items);
+    defer bad_sf.deinit();
+    try std.testing.expectError(error.InvalidPlain8CodecId, repackHi2V7Plain8FieldsToBlob(a, &bad_sf, "d", rows, cols));
+
+    // Sentinel test: mutate a single code word and verify repack preserves it verbatim (no re-quant).
+    const good_cid = [_]u8{23};
+    const pay_sent = try std.mem.concat(a, u8, &.{
+        std.mem.sliceAsBytes(z_codes),
+        std.mem.sliceAsBytes(z_rs),
+        &good_cid,
+    });
+    defer a.free(pay_sent);
+    var st_sent = std.ArrayList(u8).empty;
+    defer st_sent.deinit(a);
+    try st_sent.appendSlice(a, &hlen_le);
+    try st_sent.appendSlice(a, hdr_bad);
+    try st_sent.appendSlice(a, pay_sent);
+    var sent_sf = try st.SafetensorsFile.fromSlice(a, st_sent.items);
+    defer sent_sf.deinit();
+    const sent_blob = try repackHi2V7Plain8FieldsToBlob(a, &sent_sf, "d", rows, cols);
+    defer a.free(sent_blob);
+    const sent_view = try hi2_v7.parseBlob(sent_blob);
+    try std.testing.expectEqual(@as(u8, 23), sent_view.hdr.uniform_cid);
+    try std.testing.expectEqual(@as(u32, 0x11223344), sent_view.codes[0]);
+    try std.testing.expectEqual(@as(u32, 0x11223344), sent_view.codes[nw_tot - 1]);
+    try std.testing.expectEqual(@as(f32, 0.25), sent_view.row_scale[0]);
 }

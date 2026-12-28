@@ -41,63 +41,80 @@ __device__ __forceinline__ uint32_t qwen4_unpack8(uint64_t packed, uint32_t k) {
     return static_cast<uint32_t>((packed >> (k * 8u)) & 0xFFu);
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint32_t qdesc_r_total(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        return reinterpret_cast<G_CPTR(Hix2FitqDesc)>(desc_va)->r_total;
+    } else if constexpr (IS_V6) {
         return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va)->r_total;
     } else {
         return reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(desc_va)->r_total;
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint32_t qdesc_k_cols(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        return reinterpret_cast<G_CPTR(Hix2FitqDesc)>(desc_va)->k_cols;
+    } else if constexpr (IS_V6) {
         return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va)->k_cols;
     } else {
         return reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(desc_va)->k_cols;
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint32_t qdesc_rot_in(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        return reinterpret_cast<G_CPTR(Hix2FitqDesc)>(desc_va)->rot_in;
+    } else if constexpr (IS_V6) {
         return static_cast<uint32_t>(reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va)->rot_in);
     } else {
         return static_cast<uint32_t>(reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(desc_va)->rot_in);
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint32_t qdesc_rot_out(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        return reinterpret_cast<G_CPTR(Hix2FitqDesc)>(desc_va)->rot_out;
+    } else if constexpr (IS_V6) {
         return static_cast<uint32_t>(reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va)->rot_out);
     } else {
         return static_cast<uint32_t>(reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(desc_va)->rot_out);
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint32_t qdesc_col_off(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        (void)desc_va;
+        return 0u;
+    } else if constexpr (IS_V6) {
         return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va)->col_off;
     } else {
         return reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(desc_va)->col_off;
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint32_t qdesc_row_off(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        (void)desc_va;
+        return 0u;
+    } else if constexpr (IS_V6) {
         return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va)->row_off;
     } else {
         return reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(desc_va)->row_off;
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint32_t qdesc_col_seed(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        (void)desc_va;
+        return 0u;
+    } else if constexpr (IS_V6) {
         return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va)->col_seed;
     } else {
         (void)desc_va;
@@ -105,9 +122,12 @@ __device__ __forceinline__ uint32_t qdesc_col_seed(uint64_t desc_va) {
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint32_t qdesc_row_seed(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        (void)desc_va;
+        return 0u;
+    } else if constexpr (IS_V6) {
         return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va)->row_seed;
     } else {
         (void)desc_va;
@@ -115,18 +135,22 @@ __device__ __forceinline__ uint32_t qdesc_row_seed(uint64_t desc_va) {
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint64_t qdesc_row_scale_va(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        return reinterpret_cast<G_CPTR(Hix2FitqDesc)>(desc_va)->eff_scale_va;
+    } else if constexpr (IS_V6) {
         return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va)->row_scale_va;
     } else {
         return reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(desc_va)->row_scale_va;
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint64_t qdesc_inv_col_scale_va(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        return reinterpret_cast<G_CPTR(Hix2FitqDesc)>(desc_va)->sign_in_va;
+    } else if constexpr (IS_V6) {
         (void)desc_va;
         return 0ull;
     } else {
@@ -134,9 +158,12 @@ __device__ __forceinline__ uint64_t qdesc_inv_col_scale_va(uint64_t desc_va) {
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ bool qdesc_needs_post_rs(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        (void)desc_va;
+        return false;
+    } else if constexpr (IS_V6) {
         G_CPTR(Hix2Hi2V6Desc) d = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va);
         return (d->rot_out > 1u) && ((d->flags & HIX2_HI2V6_FLAG_APPLY_RS) == 0u);
     } else {
@@ -145,27 +172,36 @@ __device__ __forceinline__ bool qdesc_needs_post_rs(uint64_t desc_va) {
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint64_t qdesc_at(uint64_t base_va, uint32_t idx) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        return base_va + static_cast<uint64_t>(idx) * sizeof(Hix2FitqDesc);
+    } else if constexpr (IS_V6) {
         return base_va + static_cast<uint64_t>(idx) * sizeof(Hix2Hi2V6Desc);
     } else {
         return base_va + static_cast<uint64_t>(idx) * sizeof(Hix2Hi2V5Desc);
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ uint32_t qdesc_work_groups(uint64_t desc_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        return (reinterpret_cast<G_CPTR(Hix2FitqDesc)>(desc_va)->r_total + 63u) >> 6;
+    } else if constexpr (IS_V6) {
         return (reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va)->r_total + 15u) >> 4;
     } else {
         return (reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(desc_va)->r_total + 63u) >> 6;
     }
 }
 
-template <bool IS_V6>
+template <bool IS_V6, bool IS_FITQ2 = false>
 __device__ __forceinline__ bool qquant_matches(uint64_t a_va, uint64_t b_va) {
-    if constexpr (IS_V6) {
+    if constexpr (IS_FITQ2) {
+        G_CPTR(Hix2FitqDesc) a = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(a_va);
+        G_CPTR(Hix2FitqDesc) b = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(b_va);
+        return (a->k_cols == b->k_cols) && (a->rot_in == b->rot_in) &&
+               (a->sign_in_va == b->sign_in_va);
+    } else if constexpr (IS_V6) {
         G_CPTR(Hix2Hi2V6Desc) a = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(a_va);
         G_CPTR(Hix2Hi2V6Desc) b = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(b_va);
         return (a->k_cols == b->k_cols) && (a->rot_in == b->rot_in) &&

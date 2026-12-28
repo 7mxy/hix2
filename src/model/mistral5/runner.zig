@@ -18,6 +18,8 @@ const model_config = @import("../../loader/model_config.zig");
 const vocab_head = @import("../../loader/vocab_head.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
+const p2p_pp = @import("../../hal/p2p_pp.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const cfgm = @import("config.zig");
 const dsa_kvstream = @import("dsa_kvstream.zig");
@@ -720,6 +722,10 @@ pub const Runner = struct {
     device: hal.DeviceHAL,
     ranks: []RankState,
     tp_group: ?tp_group_mod.TpGroup = null,
+    pp_stage: ?pp_plan.StageSlice = null,
+    pp_in: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel = @splat(null),
+    pp_out: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel = @splat(null),
+    pp_seq: u32 = 1,
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
     router_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
@@ -824,6 +830,33 @@ pub const Runner = struct {
         load_mtp: bool,
         offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
     ) !Runner {
+        return initExStage(allocator, io, device, topo, dev_indices, hsaco_dir, mem_kind, pack_path, max_m, max_seq_len, kv_mode, kv_pool_blocks_in, kv_resident_tokens, max_active_seqs, enforce_min_safe_ring, weights_vram_budget, scratch_vram_budget, kv_vram_budget, load_vision, load_mtp, offload_cfg_opt, null);
+    }
+
+    pub fn initExStage(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        topo: hal.TopologyInfo,
+        dev_indices: []const u32,
+        hsaco_dir: []const u8,
+        mem_kind: hal.MemKind,
+        pack_path: []const u8,
+        max_m: u32,
+        max_seq_len: u32,
+        kv_mode: types.KvCacheMode,
+        kv_pool_blocks_in: u32,
+        kv_resident_tokens: u32,
+        max_active_seqs: usize,
+        enforce_min_safe_ring: bool,
+        weights_vram_budget: usize,
+        scratch_vram_budget: usize,
+        kv_vram_budget: usize,
+        load_vision: bool,
+        load_mtp: bool,
+        offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
+        stage_opt: ?pp_plan.StageSlice,
+    ) !Runner {
         const tp_world: u32 = @intCast(dev_indices.len);
         if (tp_world == 0 or tp_world > abi.HIX2_TP_MAX_WORLD) return error.UnsupportedTpWorld;
 
@@ -832,6 +865,7 @@ pub const Runner = struct {
         defer if (pack_opt) |*p| p.deinit();
         var mc: model_config.ModelConfig = undefined;
         if (is_fitq2) {
+            if (stage_opt != null) return error.Unsupported;
             var opened = try fitq_loader_common.openFitq2HeaderAndConfig(allocator, io, pack_path, .mistral5);
             mc = opened.mc;
             opened.hdr.deinit();
@@ -905,6 +939,7 @@ pub const Runner = struct {
             .allocator = allocator,
             .device = device,
             .ranks = ranks,
+            .pp_stage = stage_opt,
             .max_m = max_m,
             .max_seq_len = max_seq_len,
             .kv_mode = kv_mode,
@@ -990,7 +1025,7 @@ pub const Runner = struct {
             var w = if (is_fitq2)
                 try weights.loadWeightsFromFitq2Ex(allocator, io, device, &aw, pack_path, tp_world, @intCast(ri), rank_offload_cfg, qc_opt)
             else
-                try weights.loadWeightsEx(allocator, device, &aw, &pack_opt.?, &mc, tp_world, @intCast(ri), load_vision, load_mtp, rank_offload_cfg, qc_opt);
+                try weights.loadWeightsExStage(allocator, device, &aw, &pack_opt.?, &mc, tp_world, @intCast(ri), load_vision, load_mtp, rank_offload_cfg, qc_opt, stage_opt);
             errdefer w.deinit(allocator);
             const sc = try Scratch.init(&as, &mc, max_m, max_seq_len, tp_world);
 
@@ -3785,7 +3820,27 @@ pub const Runner = struct {
             max_seq_m = @max(max_seq_m, sm_u);
         }
         const use_banked_gdp = is_decode and any_speculative;
-        const eff_capture_sink: ?*aql_graph.GraphCaptureSink = if (kvo1_tier0_on) null else capture_sink;
+        const is_pp_partial = (self.pp_stage != null and self.pp_stage.?.pp_world > 1);
+        const pp_stage: pp_plan.StageSlice = self.pp_stage orelse pp_plan.StageSlice.fullModel(@intCast(self.ranks[0].w.blocks.len));
+        const pp_seq_cur: u32 = if (self.pp_seq == 0) 1 else self.pp_seq;
+        const streams_bytes: u32 = @intCast(@as(usize, m_tokens) * @as(usize, S) * @as(usize, H) * 2);
+        if (is_pp_partial) {
+            if (!pp_stage.has_embed) {
+                for (0..w) |r| {
+                    if (self.pp_in[r] == null) return error.InvalidTpWorld;
+                }
+            }
+            if (!pp_stage.has_head) {
+                for (0..w) |r| {
+                    if (self.pp_out[r] == null) return error.InvalidTpWorld;
+                }
+            }
+        }
+        defer if (is_pp_partial) {
+            self.pp_seq = if (pp_seq_cur == std.math.maxInt(u32)) 1 else pp_seq_cur + 1;
+        };
+
+        const eff_capture_sink: ?*aql_graph.GraphCaptureSink = if (kvo1_tier0_on or is_pp_partial) null else capture_sink;
         const use_split_graph = (eff_capture_sink != null and is_decode and seqs.len >= 1 and self.ranks[0].w.expert_pager != null);
         const opt_steer: ?[]const glp_runtime.GlpStepCtx = if (steer_active) steer_ctxs[0..w] else null;
         var base_gkey: ?GraphKey = null;
@@ -3831,41 +3886,50 @@ pub const Runner = struct {
             }
         }
 
-        // 1) Initialize wide residual streams from (optionally vocab-sharded) tok_embeddings
+        // 1) Initialize wide residual streams from (optionally vocab-sharded) tok_embeddings,
+        //    or receive incoming activations over StageChannel for non-embed PP stages.
         if (!seg_replayed) {
-            if (w > 1) {
-                try self.submitEmbedGather(m_tokens, 1, xInVa);
-                for (self.ranks) |*rk| {
-                    const eb = abi.Hix2Mistral5WideEmbedArgs{
-                        .tokens_va = 0,
-                        .emb_va = rk.scratch.x_in.va,
-                        .streams_va = rk.scratch.streams.va,
-                        .m_tokens = m_tokens,
-                        .hidden_size = H,
-                        .num_streams = S,
-                        .vocab_start = 0,
-                        .vocab_count = 0,
-                        .pad = 0,
-                    };
-                    try self.submitKernel(rk, rk.k.wide_embed_init, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &eb);
+            if (is_pp_partial and !pp_stage.has_embed) {
+                const pp_wait_opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+                for (self.ranks, 0..) |*rk, r| {
+                    const ch_in = self.pp_in[r].?;
+                    try ch_in.submitWaitRecvOn(self.device, rk.q, pp_seq_cur, rk.scratch.streams.va, streams_bytes, pp_wait_opts);
                 }
             } else {
-                try self.submitEmbedGather(m_tokens, S, streamsVa);
-            }
-            if (vis_inject) |vi| {
-                if (vi.vis_positions.len > 0) {
-                    const n_vis: u32 = @intCast(vi.vis_positions.len);
+                if (w > 1) {
+                    try self.submitEmbedGather(m_tokens, 1, xInVa);
                     for (self.ranks) |*rk| {
-                        const ia = abi.Hix2Mistral5EmbedInjectArgs{
-                            .vis_emb_va = rk.scratch.vis_emb.va,
-                            .vis_pos_va = rk.scratch.vis_pos.va,
+                        const eb = abi.Hix2Mistral5WideEmbedArgs{
+                            .tokens_va = 0,
+                            .emb_va = rk.scratch.x_in.va,
                             .streams_va = rk.scratch.streams.va,
-                            .n_vis = n_vis,
                             .m_tokens = m_tokens,
                             .hidden_size = H,
                             .num_streams = S,
+                            .vocab_start = 0,
+                            .vocab_count = 0,
+                            .pad = 0,
                         };
-                        try self.submitKernel(rk, rk.k.embed_inject, .{ n_vis, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ia);
+                        try self.submitKernel(rk, rk.k.wide_embed_init, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &eb);
+                    }
+                } else {
+                    try self.submitEmbedGather(m_tokens, S, streamsVa);
+                }
+                if (vis_inject) |vi| {
+                    if (vi.vis_positions.len > 0) {
+                        const n_vis: u32 = @intCast(vi.vis_positions.len);
+                        for (self.ranks) |*rk| {
+                            const ia = abi.Hix2Mistral5EmbedInjectArgs{
+                                .vis_emb_va = rk.scratch.vis_emb.va,
+                                .vis_pos_va = rk.scratch.vis_pos.va,
+                                .streams_va = rk.scratch.streams.va,
+                                .n_vis = n_vis,
+                                .m_tokens = m_tokens,
+                                .hidden_size = H,
+                                .num_streams = S,
+                            };
+                            try self.submitKernel(rk, rk.k.embed_inject, .{ n_vis, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ia);
+                        }
                     }
                 }
             }
@@ -4612,6 +4676,38 @@ pub const Runner = struct {
             }
         }
 
+        // 2b) Non-head PP stages push [M, S, H] FP16 streams to the next stage and return early.
+        if (is_pp_partial and !pp_stage.has_head) {
+            const pp_push_opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+            var any_host_bounce = false;
+            for (self.ranks, 0..) |*rk, r| {
+                const ch_out = self.pp_out[r].?;
+                if (ch_out.peer_mapped) {
+                    try ch_out.submitPushActOn(self.device, rk.q, pp_seq_cur, rk.scratch.streams.va, streams_bytes, pp_push_opts);
+                } else {
+                    any_host_bounce = true;
+                }
+            }
+            try self.syncAll();
+            if (!pp_stage.has_embed) {
+                for (0..w) |r| {
+                    try self.pp_in[r].?.checkWaitTimeout(pp_seq_cur);
+                }
+            }
+            if (any_host_bounce) {
+                for (self.ranks, 0..) |*rk, r| {
+                    const ch_out = self.pp_out[r].?;
+                    if (!ch_out.peer_mapped) {
+                        try ch_out.copyViaHostStagingOn(self.device, pp_seq_cur, rk.arena_scratch.buf, rk.scratch.streams.offset, streams_bytes);
+                    }
+                }
+            }
+            if (self.ranks[0].w.expert_pager != null) {
+                try self.unpinAndRebalancePagedExperts();
+            }
+            return;
+        }
+
         // 3) Final wide_readout + final_norm + vocab-sharded output.weight logits for last token(s)
         if (!seg_replayed and want_logits) {
             const n_sample: u32 = if (is_decode) m_tokens else 1;
@@ -4635,6 +4731,14 @@ pub const Runner = struct {
         if (active_graph_ent) |ent| {
             try self.finishAndReplayGraph(ent, eff_capture_sink.?, opt_steer);
             active_graph_ent = null;
+        }
+        // Final PP stage must verify incoming activation handoff did not time out/abort
+        // before any caller reads logits or samples a token from stale buffers.
+        if (is_pp_partial and !pp_stage.has_embed) {
+            try self.syncAll();
+            for (0..w) |r| {
+                try self.pp_in[r].?.checkWaitTimeout(pp_seq_cur);
+            }
         }
         if (!use_split_graph and !want_logits and self.ranks[0].w.expert_pager != null) {
             try self.syncAll();

@@ -60,6 +60,79 @@ static inline void hix2_v5_fwht_quant_i8_impl(
     const uint32_t tiles = a.k_cols >> 7;
     const float fwht128_norm = 1.0f / sqrt(128.0f);
 
+    // Fast path: single-pass in-register FWHT-128 for rot_in <= 128 && k_cols <= 6144
+    // (<= 6 tiles/wave = 6 float4 regs/thread), cutting global reads and FWHT ALU in half.
+    if (rot_in <= 128u && tiles <= 48u) {
+        float4 rot_cache[6];
+        float local_am = 0.0f;
+        uint32_t ti = 0u;
+        for (uint32_t t = wave; t < tiles; t += 8u) {
+            const uint32_t col0 = t * 128u + lane * 4u;
+            float f0, f1, f2, f3;
+            if (a.swiglu_mode == HIX2_ACT_SWIGLU_NONE && ics == nullptr) {
+                const uint2 x_pk = *reinterpret_cast<device const uint2*>(x_ptr + uint64_t(xrow) * a.k_cols + col0);
+                hix2_unpack_h2_word(x_pk.x, f0, f1);
+                hix2_unpack_h2_word(x_pk.y, f2, f3);
+            } else if (a.swiglu_mode == HIX2_ACT_SWIGLU_PLAIN && ics == nullptr) {
+                const uint64_t row_off = uint64_t(xrow) * (2u * a.k_cols);
+                const uint2 g_pk = *reinterpret_cast<device const uint2*>(x_ptr + row_off + col0);
+                const uint2 u_pk = *reinterpret_cast<device const uint2*>(x_ptr + row_off + a.k_cols + col0);
+                float g0, g1, g2, g3, u0, u1, u2, u3;
+                hix2_unpack_h2_word(g_pk.x, g0, g1);
+                hix2_unpack_h2_word(g_pk.y, g2, g3);
+                hix2_unpack_h2_word(u_pk.x, u0, u1);
+                hix2_unpack_h2_word(u_pk.y, u2, u3);
+                f0 = hix2_silu_f32(g0) * u0;
+                f1 = hix2_silu_f32(g1) * u1;
+                f2 = hix2_silu_f32(g2) * u2;
+                f3 = hix2_silu_f32(g3) * u3;
+            } else {
+                float vv[4];
+                #pragma unroll
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    const uint32_t col = col0 + p;
+                    float v = 0.0f;
+                    if (a.swiglu_mode == HIX2_ACT_SWIGLU_NONE) {
+                        v = hix2_h_bits2f(x_ptr[uint64_t(xrow) * a.k_cols + col]);
+                    } else {
+                        const uint64_t row_off = uint64_t(xrow) * (2u * a.k_cols);
+                        float g = hix2_h_bits2f(x_ptr[row_off + col]);
+                        float u = hix2_h_bits2f(x_ptr[row_off + a.k_cols + col]);
+                        if (a.swiglu_mode == HIX2_ACT_SWIGLU_SOFTCAPPED) {
+                            if (a.gate_cap > 0.0f) g = min(g, a.gate_cap);
+                            if (a.up_cap > 0.0f) u = clamp(u, -a.up_cap, a.up_cap);
+                        }
+                        v = hix2_silu_f32(g) * u;
+                    }
+                    if (ics != nullptr) v *= hix2_h_bits2f(ics[col]);
+                    vv[p] = v;
+                }
+                f0 = vv[0]; f1 = vv[1]; f2 = vv[2]; f3 = vv[3];
+            }
+            f0 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 0u, a.seed);
+            f1 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 1u, a.seed);
+            f2 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 2u, a.seed);
+            f3 *= hix2_metal::kir_metal_pw_sign_f32(col_off + col0 + 3u, a.seed);
+            hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
+            const float4 rv = float4(f0 * fwht128_norm, f1 * fwht128_norm, f2 * fwht128_norm, f3 * fwht128_norm);
+            rot_cache[ti++] = rv;
+            local_am = fmax(local_am, fmax(fmax(fabs(rv.x), fabs(rv.y)), fmax(fabs(rv.z), fabs(rv.w))));
+        }
+
+        const float tok_am = hix2_metal::kir_metal_block_max_f32<256>(local_am, tid, s_red);
+        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+        if (tid == 0u) out_sc[dst_pid] = tok_am * (1.0f / 127.0f);
+
+        ti = 0u;
+        for (uint32_t t = wave; t < tiles; t += 8u) {
+            const uint32_t col0 = t * 128u + lane * 4u;
+            const float4 rv = rot_cache[ti++];
+            *reinterpret_cast<device uint32_t*>(out_i8 + col0) = hix2_metal::kir_metal_pack_i8x4(
+                rv.x, rv.y, rv.z, rv.w, inv);
+        }
+        return;
+    }
+
     // Pass 1: compute max abs across all tiles after FWHT(+rot_in)
     float local_am = 0.0f;
     if (rot_in <= 128u) {

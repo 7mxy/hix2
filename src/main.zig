@@ -37,6 +37,7 @@ const kv_o1_mod = @import("mem/kv_o1.zig");
 const kv_offload_test = @import("mem/kv_offload_test.zig");
 const expert_pager = @import("mem/expert_pager.zig");
 const ssd_expert_store = @import("mem/ssd_expert_store.zig");
+const nvme_pager = @import("mem/nvme_pager.zig");
 const inkling2_expert_pager = @import("model/inkling2/expert_pager.zig");
 const moe_offload_test = @import("mem/moe_offload_test.zig");
 const kv_conv_pager = @import("model/inkling2/kv_conv_pager.zig");
@@ -213,6 +214,7 @@ fn makeCommonServeOpts(
         .wmma_mode = cli.wmma_mode,
         .spill_dir = cli.spill_dir,
         .moe_ssd_cache = cli.moe_ssd_cache,
+        .nvme_offload_dir = cli.nvme_offload_dir,
         .speculator_mode = cli.speculator_mode,
         .mtp_steps = cli.mtp_steps,
         .mtp_steps_explicit = cli.mtp_steps_explicit,
@@ -282,6 +284,7 @@ fn makeModernBertServeOpts(
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
         .moe_adaptive_skip = cli.moe_adaptive_skip,
         .moe_ssd_cache = cli.moe_ssd_cache,
+        .nvme_offload_dir = cli.nvme_offload_dir,
         .cpu_threads = cli.cpu_threads,
         .serve_host = cli.serve_host,
         .serve_port = cli.serve_port,
@@ -472,6 +475,7 @@ pub fn main(init: std.process.Init) !void {
         cli.command == .@"test" or cli.command == .bench or cli.command == .quality,
         out,
     );
+    try cli.validateServePrefillChunk(active_model_cfg.arch, out);
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
     const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
     const is_lfm3_serve = cli.isServe() and (active_model_cfg.arch == .lfm3_omni or active_model_cfg.arch == .lfm3_vl or active_model_cfg.arch == .lfm3);
@@ -1345,7 +1349,7 @@ fn rejectUnwiredPp(
     }
     if (is_serve_cmd) {
         try out.print(
-            "Error: --pp {d} is not yet wired for architecture '{s}' (currently wired: qwen4_moe)\n",
+            "Error: --pp {d} is not yet wired for architecture '{s}' (currently wired: qwen4_moe, mistral5, muse_glimmer)\n",
             .{ pp_world, @tagName(arch) },
         );
     } else {
@@ -1364,12 +1368,15 @@ test "rejectUnwiredPp gates by architecture via pp_coord capability table" {
     try rejectUnwiredPp(3, "14,13,13", .inkling2_loop, false, false, &w);
     try rejectUnwiredPp(2, null, .qwen4_moe, true, false, &w);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(1, "20,20", .qwen4_moe, true, false, &w));
+    try rejectUnwiredPp(2, null, .mistral5, true, false, &w);
     try rejectUnwiredPp(4, "10,10,10,10", .qwen4_moe, true, false, &w);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .inkling2_loop, true, false, &w));
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .mistral5, true, false, &w));
+    try rejectUnwiredPp(2, null, .muse_glimmer, true, false, &w);
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(1, "40", .mistral5, true, false, &w));
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(1, "40", .muse_glimmer, true, false, &w));
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .deepseek41, true, false, &w));
     w = std.Io.Writer.fixed(&buf);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .qwen4_moe, false, true, &w));
 }
@@ -1406,6 +1413,7 @@ test {
     _ = @import("model/qwen4/qsa_working_set.zig");
     _ = expert_pager;
     _ = ssd_expert_store;
+    _ = nvme_pager;
     _ = inkling2_expert_pager;
     _ = moe_offload_test;
     _ = kv_conv_pager;
@@ -1510,9 +1518,12 @@ test {
     _ = @import("model/d1/pointer.zig");
     _ = @import("model/d1/prompt.zig");
     _ = @import("model/d1/engine.zig");
+    _ = @import("model/dit/mod.zig");
+    _ = @import("model/ace_music/mod.zig");
     _ = @import("server/systemone_api.zig");
     _ = @import("media/aac.zig");
     _ = @import("media/h264.zig");
+    _ = @import("media/hw_encode.zig");
     _ = @import("media/mp4.zig");
     _ = @import("server/video_container.zig");
     _ = @import("server/video_group.zig");

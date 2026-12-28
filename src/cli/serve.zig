@@ -2477,7 +2477,7 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     }
 
     const max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @as(usize, 262_144));
-    const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse @as(usize, 512));
+    const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse @as(usize, 2048));
     const load_dfly = (opts.speculator_mode == .auto);
     const hy_cfg_mod = @import("../model/hy41/config.zig");
     var probe_cfg = hy_cfg_mod.Hy41Config.initDefault();

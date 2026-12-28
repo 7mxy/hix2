@@ -592,6 +592,9 @@ pub const Hy41I4G128Bundle = BundleMeta{
         .{ .field_name = "moe_down_grouped", .symbol = "hix2_hy41_i4_g128_moe_down_grouped", .required = true },
         .{ .field_name = "moe_down_reduce", .symbol = "hix2_hy41_i4_g128_moe_down_reduce", .required = true },
         .{ .field_name = "moe_router_topk16", .symbol = "hix2_hy41_moe_router_topk16", .required = true },
+        .{ .field_name = "i4_quant_x_g128", .symbol = "hix2_hy41_i4_quant_x_g128", .required = true },
+        .{ .field_name = "moe_gate_up_sdot4", .symbol = "hix2_hy41_i4_g128_moe_gate_up_sdot4", .required = true },
+        .{ .field_name = "moe_down_sdot4", .symbol = "hix2_hy41_i4_g128_moe_down_sdot4", .required = true },
     },
     .structs = &.{"Hix2Hy41I4G128Args", "Hix2Hy41MoeRouterArgs"},
 };
@@ -615,6 +618,15 @@ pub const Hy41MlaBundle = BundleMeta{
         .{ .field_name = "sparse_attn_split", .symbol = "hix2_hy41_mla_sparse_attn_split", .required = false },
         .{ .field_name = "sparse_attn_reduce", .symbol = "hix2_hy41_mla_sparse_attn_reduce", .required = false },
         .{ .field_name = "proj_gate", .symbol = "hix2_hy41_mla_proj_gate", .required = true },
+        .{ .field_name = "absorb_q_bm64n64", .symbol = "hix2_hy41_mla_absorb_q_bm64n64", .required = true },
+        .{ .field_name = "proj_gate_bm64n64", .symbol = "hix2_hy41_mla_proj_gate_bm64n64", .required = true },
+        .{ .field_name = "swa_attn_bm8_i8", .symbol = "hix2_hy41_mla_swa_attn_bm8_i8", .required = true },
+        .{ .field_name = "swa_prep_q_i8", .symbol = "hix2_hy41_mla_swa_prep_q_i8", .required = true },
+        .{ .field_name = "swa_prep_kv_i8", .symbol = "hix2_hy41_mla_swa_prep_kv_i8", .required = true },
+        .{ .field_name = "swa_qk_sdot4", .symbol = "hix2_hy41_mla_swa_qk_sdot4", .required = true },
+        .{ .field_name = "swa_softmax_p8", .symbol = "hix2_hy41_mla_swa_softmax_p8", .required = true },
+        .{ .field_name = "swa_pv_sdot4", .symbol = "hix2_hy41_mla_swa_pv_sdot4", .required = true },
+        .{ .field_name = "sparse_attn_h8_i8", .symbol = "hix2_hy41_mla_sparse_attn_h8_i8", .required = true },
         .{ .field_name = "rmsnorm", .symbol = "hix2_hy41_rmsnorm", .required = true },
     },
     .structs = &.{"Hix2Hy41MropeArgs", "Hix2Hy41MlaArgs", "Hix2Hy41MlaSplitArgs", "Hix2Hy41RmsNormArgs"},
@@ -625,6 +637,7 @@ pub const Hy41IndexerBundle = BundleMeta{
     .kernels = &.{
         .{ .field_name = "pool_gated", .symbol = "hix2_hy41_indexer_pool_gated", .required = true },
         .{ .field_name = "score_16h", .symbol = "hix2_hy41_indexer_score_16h", .required = true },
+        .{ .field_name = "score_16h_bm16", .symbol = "hix2_hy41_indexer_score_16h_bm16", .required = true },
         .{ .field_name = "select_groups", .symbol = "hix2_hy41_indexer_select_groups", .required = true },
     },
     .structs = &.{"Hix2Hy41IndexerArgs"},
@@ -635,6 +648,7 @@ pub const Hy41EngramBundle = BundleMeta{
     .kernels = &.{
         .{ .field_name = "head_norm_f32", .symbol = "hix2_hy41_engram_head_norm_f32", .required = true },
         .{ .field_name = "gated_update", .symbol = "hix2_hy41_engram_gated_update", .required = true },
+        .{ .field_name = "bcast4_u4", .symbol = "hix2_hy41_engram_bcast4_u4", .required = true },
     },
     .structs = &.{"Hix2Hy41EngramArgs"},
 };
@@ -666,6 +680,17 @@ pub const Hy41DenseBundle = BundleMeta{
     .structs = &.{"Hix2Hy41DenseArgs", "Hix2Hy41KvStoreArgs", "Hix2Hy41ArgmaxArgs"},
 };
 
+pub const Hy41I8GemmBundle = BundleMeta{
+    .module = "hy41_i8_gemm",
+    .kernels = &.{
+        .{ .field_name = "quant_x_row", .symbol = "hix2_hy41_quant_x_row", .required = true },
+        .{ .field_name = "quant_w_bf16_row", .symbol = "hix2_hy41_quant_w_bf16_row", .required = true },
+        .{ .field_name = "quant_w_fp8_b128_row", .symbol = "hix2_hy41_quant_w_fp8_b128_row", .required = true },
+        .{ .field_name = "i8_row_gemm_128x128", .symbol = "hix2_hy41_i8_row_gemm_128x128", .required = true },
+    },
+    .structs = &.{ "Hix2Hy41DenseArgs", "Hix2Hy41Fp8B128Args" },
+};
+
 pub const ALL_BUNDLES = [_]BundleMeta{
     Hy41Fp8B128Bundle,
     Hy41I4G128Bundle,
@@ -675,4 +700,5 @@ pub const ALL_BUNDLES = [_]BundleMeta{
     Hy41EngramBundle,
     Hy41Dfly21Bundle,
     Hy41DenseBundle,
+    Hy41I8GemmBundle,
 };

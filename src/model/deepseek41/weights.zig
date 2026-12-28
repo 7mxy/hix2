@@ -4279,6 +4279,44 @@ test "deepseek41 FITQ2 TP4 keeps shared-expert slices on rotation boundaries" {
     try t.expectEqual(mc.shared_expert_intermediate_size, covered);
 }
 
+test "deepseek41 FITQ2 TP8 covers all 18 shared blocks and 384 routed experts" {
+    const t = std.testing;
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.quant_format = .fitq;
+    mc.quant_version = 2;
+    mc.o_groups = 8;
+    mc.n_routed_experts = 384;
+    mc.intermediate_size = 2304;
+    mc.shared_expert_intermediate_size = 2304;
+
+    var seen: [384]bool = @splat(false);
+    var covered: u32 = 0;
+    for ([_]u32{ 384, 384, 256, 256, 256, 256, 256, 256 }, 0..) |width, rank| {
+        const plan = try planTpShardingEx(&mc, 8, @intCast(rank), .padded);
+        try t.expect(plan.shared_active and plan.shared_sharded);
+        try t.expectEqual(covered, plan.shared_inter_start);
+        try t.expectEqual(width, plan.shared_inter_local);
+        try t.expectEqual(@as(u32, 0), (plan.shared_inter_start | plan.shared_inter_local) % 128);
+        try t.expectEqual(@as(u32, 8), plan.n_heads_local);
+        try t.expectEqual(@as(u32, 1), plan.o_groups_local);
+        try t.expectEqual(@as(u32, 8), plan.moe_ep_world);
+        try t.expectEqual(@as(u32, 48), plan.n_experts_local);
+        try t.expectEqual(mc.intermediate_size, plan.moe_inter_local);
+        try t.expectEqual(@as(u32, @intCast(rank)), plan.moe_ep_rank);
+        try t.expectEqual(@as(u32, @intCast(rank * 8)), plan.head_start);
+        try t.expectEqual(@as(u32, @intCast(rank)), plan.o_group_start);
+        for (0..plan.n_experts_local) |local| {
+            const global = local * plan.moe_ep_world + plan.moe_ep_rank;
+            try t.expect(global < seen.len and !seen[global]);
+            seen[global] = true;
+        }
+        covered += width;
+    }
+    try t.expectEqual(mc.shared_expert_intermediate_size, covered);
+    try t.expect(std.mem.allEqual(bool, &seen, true));
+    try t.expectError(error.InvalidTpRank, planTpShardingEx(&mc, 8, 8, .padded));
+}
+
 test "deepseek41 FITQ2 expert plan preserves fused gate and up halves" {
     const fitq2 = @import("../../loader/fitq2.zig");
     const t = std.testing;

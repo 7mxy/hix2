@@ -2650,7 +2650,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         const has_mtp_hint = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0);
         const ds41_spec = arch_spec.specForGfxTarget(c.device.gfxTarget(c.gpu_ids[0]));
         const mtp_fp: ds41_mtp.MtpWeights.MtpFootprint = if (has_mtp_hint)
-            try ds41_mtp.MtpWeights.estimateDirectoryFootprintEx(c.allocator, fitq2_dspark_path orelse pfp, &c.active_model_cfg, @max(default_chunk, ecfg.max_chunk), @intCast(c.tp_world))
+            try ds41_mtp.MtpWeights.estimateDirectoryFootprintEx(c.allocator, fitq2_dspark_path orelse pfp, &c.active_model_cfg, dsv41_chunk, @intCast(c.tp_world))
         else
             .{};
         const has_mtp_active = has_mtp_hint and (mtp_fp.weights_bytes > 0);

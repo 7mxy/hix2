@@ -1,6 +1,6 @@
 # `hix2` Environment Variable Reference
 
-Complete runtime catalog verified against `src/util/env.zig` (`HIX2_ENV_DOCS`) and every `getenv` / `environ.get` call in `src/` at `e0110577`.
+Complete runtime catalog verified against `src/util/env.zig` (`HIX2_ENV_DOCS`) and every `getenv` / `environ.get` call in `src/` at `e4d5b78e`.
 
 **Precedence:** `explicit CLI flags > environment variables > built-in defaults`.
 
@@ -155,9 +155,9 @@ All entries below are registered in `HIX2_ENV_DOCS` and enabled by default (or v
 |---|---|---|---|---|
 | `HF_TOKEN` | `<token>` | `null` | `--hf-token` | Hugging Face Hub auth token (takes precedence over `HUGGING_FACE_HUB_TOKEN` and token files) |
 | `HUGGING_FACE_HUB_TOKEN` | `<token>` | `null` | `--hf-token` | Secondary Hugging Face Hub auth token fallback |
-| `HF_HOME` | `<dir>` | `/cache/huggingface` → `/cache` → `$HOME/.cache/huggingface` → `/tmp/hix2-cache` | `--cache-dir` | Explicit HF snapshot/token root (used directly, except unwritable `/cache/huggingface` falls through); when unset, `resolveCacheDir` probes writable `/cache/huggingface`, then `/cache`, then `$HOME/.cache/huggingface`, then `/tmp/hix2-cache` (`hf_hub.zig:185`) |
+| `HF_HOME` | `<dir>` | `/cache/huggingface` → `/cache` → `$HOME/.cache/huggingface` → system temp `hix2-cache` | `--cache-dir` | Explicit HF snapshot/token root (used directly, except unwritable `/cache/huggingface` falls through); when unset, `resolveCacheDir` probes writable `/cache/huggingface`, then `/cache`, then `$HOME/.cache/huggingface`, then the system temp `hix2-cache` dir (`hf_hub.zig:185`) |
 | `HF_HUB_OFFLINE` | `1\|true` | `false` | `--offline` | Resolve cached snapshots only without network access |
 | `HF_ENDPOINT` | `<url>` | `https://huggingface.co` | — | Custom Hugging Face Hub base URL (trailing `/` trimmed) |
 | `HOME` | `<dir>` | unset | — | Fallback root for `$HOME/.cache/huggingface` (after writable `/cache/huggingface` and `/cache`), `~/.cache/hix2`, and `init-config --write` |
 
-> *Note:* The standalone quantizer (`BlivionIaG/hi2`, `zig/src/quantizer/port/pipeline.zig`) additionally reads `HI2_LAZY_HF_REPO`, `HI2_LAZY_HF_REV`, and `HI2_NGRAM_MMAP` and records `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, and `CUDA_VISIBLE_DEVICES` into job visibility metadata.
+> *Note:* The standalone quantizer (`BlivionIaG/hi2`, `zig/src/quantizer/port/pipeline.zig`) additionally reads `HI2_LAZY_HF_REPO`, `HI2_LAZY_HF_REV`, and `HI2_NGRAM_MMAP` and records `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, and `CUDA_VISIBLE_DEVICES` into job visibility metadata. `tools/kir-metal/batch_decode_check.zig` reads `HI2_METAL_MSL` and `HI2_METAL_F1_MSL` for offline Metal codec checks.

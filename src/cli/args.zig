@@ -385,9 +385,9 @@ fn isKnownOption(s: []const u8) bool {
         "--activation",        "--gate-tier",                 "--bootstrap",
         "--min-tokens",        "--steer-file",                "--steer-alpha",
         "--steer-layers",      "--steer-allow-hook-mismatch", "--host-embed",
-        "--host-embed",        "--no-host-embed",             "--moe-topk",
-        "--moe-token-alpha",   "--moe-adaptive-skip",         "--url",
-        "--spotlight-url",     "--write",                     "--force",
+        "--no-host-embed",     "--moe-topk",                  "--moe-token-alpha",
+        "--moe-adaptive-skip", "--url",                       "--spotlight-url",
+        "--write",             "--force",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -459,17 +459,17 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
 
 fn isTestSuiteName(s: []const u8) bool {
     const suites = [_][]const u8{
-        "smoke",             "layer0",      "decode",               "contract",
-        "prefill",           "concurrency", "spec",                 "vision",
-        "loader",            "hf",          "server",               "graphs",
-        "p2p",               "tp",          "ebpf",                 "vpage",
-        "kv-offload",        "moe-offload", "hi2v5",                "hi2-v7",
-        "deepseek-mxfp",     "iq4",         "fitq",                 "fitq2",
-        "real-inkling2",
-        "real-qwen4",        "qwen4",       "qwen4-e2e",            "qwen4-vision",
-        "qwen4-megakernel",  "qwen4-tp",    "lfm3",                 "mistral5",
-        "mistral5-vision",   "glimmer",     "lean-attn",            "vektor1",
-        "deepseek-mxfp-moe", "deepseek41",  "deepseek41-trellismx", "deepseek-engram-mtp",
+        "smoke",               "layer0",            "decode",     "contract",
+        "prefill",             "concurrency",       "spec",       "vision",
+        "loader",              "hf",                "server",     "graphs",
+        "p2p",                 "tp",                "ebpf",       "vpage",
+        "kv-offload",          "moe-offload",       "hi2v5",      "hi2-v7",
+        "deepseek-mxfp",       "iq4",               "fitq",       "fitq2",
+        "real-inkling2",       "real-qwen4",        "qwen4",      "qwen4-e2e",
+        "qwen4-vision",        "qwen4-megakernel",  "qwen4-tp",   "lfm3",
+        "mistral5",            "mistral5-vision",   "glimmer",    "lean-attn",
+        "vektor1",             "deepseek-mxfp-moe", "deepseek41", "deepseek41-trellismx",
+        "deepseek-engram-mtp",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;
@@ -734,9 +734,6 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.serve_port = std.fmt.parseInt(u16, raw_port, 10) catch return error.InvalidArgs;
     } else if (std.mem.eql(u8, sp.flag, "--served-model-name")) {
         c.served_model_name_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
-    } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
-        // serve already passes prefill_chunk_opt to the DS41 engine; the flag was only parsed by `test`.
-        c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
     } else if (std.mem.eql(u8, sp.flag, "--max-seq-len")) {
         c.max_seq_len_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 128, std.math.maxInt(usize));
     } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
@@ -815,7 +812,7 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--speculator")) {
         const sm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.speculator_mode = spec.parseSpeculatorMode(sm_s) catch {
-            try out.print("Error: unknown --speculator '{s}' (expected auto, mtp, dflash2, dspark, solospec, or none)\n", .{sm_s});
+            try out.print("Error: unknown --speculator '{s}' (expected auto, mtp, dflash2, dspark, solospec, dspine, dspine2, or none)\n", .{sm_s});
             return error.InvalidArgs;
         };
     } else if (std.mem.eql(u8, sp.flag, "--spec-suffix")) {
@@ -1308,9 +1305,9 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
             \\  --spec-suffix <auto|on|off>       Zero-VRAM suffix automaton + token recycling cascade (default: off; serve wiring pending)
-            \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
+            \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 / deepseek41 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
             \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
-            \\  --lm-head-i8                      Use load-time per-row symmetric INT8 lm_head shadow copy in LFM3 HI4 v2 decode megakernel
+            \\  --lm-head-i8                      Use load-time per-row symmetric INT8 lm_head shadow copy in LFM3 HI4 decode megakernel
             \\  --spotlight                       Spotlight-only mode on LFM3-Omni (skips vision/audio/speech towers for minimal VRAM)
             \\  --spotlight-head <path|dir>       Load trained Spotlight sidecar head (file or adapter dir with spotlight_head.safetensors) for LFM3/Qwen4 POST /v1/spotlight (auto-detected if sibling)
             \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
@@ -1325,8 +1322,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
         ++ "\n" ++ AUTOTUNE_HELP_LINES ++
             \\
             \\Activation Steering (GLP spec_version = 3 by Matt Suiche @msuiche — github.com/msuiche/weightless / weightle.ss):
-            \\  --steer-file <path.gguf>          Load GLP v1-v3 GGUF steering directions (auto-disables megakernel)
-            \\  --steer-alpha <f32>               Override GLP alpha_default (0.0 = no-op; default: file metadata or 1.0)
+            \\  --steer-file <path.gguf>          Load GLP v1-v5 GGUF steering directions (auto-disables megakernel)
+            \\  --steer-alpha <f32>               Override GLP alpha_default (0.0 = no-op for proj/add, midpoint for set/basis; default: file metadata or 1.0)
             \\  --steer-layers <spec>             Filter active layers (e.g. 12-24 or 10,12,14)
             \\  --steer-allow-hook-mismatch       Opt-in to override glp.hook_point / direction.0 checks
             \\
@@ -1355,8 +1352,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Suites (pass one or more):
             \\  smoke | layer0 | decode | contract | prefill | concurrency | spec | vision
             \\  loader | hf [<org/repo>] | server | graphs | p2p | tp | ebpf | vpage
-            \\  kv-offload | moe-offload | hi2v5 | hi2-v7 | deepseek-mxfp | deepseek-mxfp-moe | deepseek41 | deepseek41-trellismx | iq4 | fitq | fitq2 | real-inkling2 | real-qwen4
-            \\  qwen4 | qwen4-e2e | qwen4-vision | qwen4-megakernel | qwen4-tp | lfm3 | lean-attn | vektor1
+            \\  kv-offload | moe-offload | hi2v5 | hi2-v7 | deepseek-mxfp | deepseek-mxfp-moe | deepseek41 | deepseek41-trellismx | deepseek-engram-mtp | iq4 | fitq | fitq2 | real-inkling2 | real-qwen4
+            \\  qwen4 | qwen4-e2e | qwen4-vision | qwen4-megakernel | qwen4-tp | lfm3 | mistral5 | mistral5-vision | glimmer | lean-attn | vektor1
             \\
             \\Test Options (plus hardware/model flags from 'serve'):
             \\  --iters <n>                       Iterations for microbenchmarks (default: 200)
@@ -1375,7 +1372,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Usage: hix2 bench <suite...> [options]
             \\
             \\Suites (pass one or more; microbenchmarks are non-qualification, see BENCHMARKING.md):
-            \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels | mistral5-kernels | glimmer-kernels | deepseek41 | deepseek41-kernels | deepseek41-mega
+            \\  attn | decode-l3 | sched | 16k1k | lfm3 | hi4 | hi4-v2 | qwen4-kernels | mistral5-kernels | glimmer-kernels | deepseek41 | deepseek41-kernels | deepseek41-mega | metal-media
             \\
             \\Bench Options (plus hardware/model flags from 'serve'):
             \\  --iters <n>                       Timed iterations (default: 200)
@@ -2215,6 +2212,13 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(spec.SoloSpecBlockMode.b4, c.solospec_block);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator=dspine2" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(spec.SpeculatorMode.dspine2, c.speculator_mode);
     }
     {
         var c = CliConfig{};

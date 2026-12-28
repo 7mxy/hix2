@@ -9,7 +9,7 @@ pub const MAX_SOLOSPEC_BLOCK: u32 = 32;
 pub const DEFAULT_SOLOSPEC_BLOCK: u32 = 8;
 pub const LONG_CTX_CLAMP_THRESHOLD: usize = 131_072;
 pub const LONG_CTX_MAX_BLOCK: u32 = 16;
-pub const OFFLOAD_MAX_BLOCK: u32 = 8;
+pub const OFFLOAD_MAX_BLOCK: u32 = MAX_SOLOSPEC_BLOCK;
 pub const MIN_SNAP_BANKS: usize = 4;
 pub const MAX_SNAP_BANKS: usize = 8;
 pub const DEFAULT_CARRY_TOPK: u32 = 8;
@@ -1366,6 +1366,73 @@ pub fn slicedLoraDims(
     };
 }
 
+/// Shared architectural validation for SoloSpec LoRA adapter configs across
+/// Qwen4, Muse-Glimmer, Mistral-5, and Inkling-2.
+pub fn validateAdapterForArch(
+    cfg: *const AdapterConfig,
+    num_layers: u32,
+    vocab_size: u32,
+    n_routed_experts: u32,
+) !void {
+    if (num_layers == 0 or vocab_size == 0) return error.InvalidSoloSpecArchConfig;
+    if (cfg.r == 0) return error.InvalidSoloSpecRank;
+    if (cfg.block_size < 2 or cfg.block_size > MAX_SOLOSPEC_BLOCK) return error.InvalidSoloSpecBlockSize;
+    if (cfg.mask_token_id) |mid| {
+        if (mid >= vocab_size) return error.InvalidSoloSpecMaskTokenId;
+    }
+    if (cfg.moe_top_k) |ak| {
+        if (ak == 0 or ak > n_routed_experts or ak > MAX_SOLOSPEC_MOE_TOPK) {
+            return error.InvalidSoloSpecMoeTopK;
+        }
+    }
+    if (cfg.carry_topk > CARRY_TOPK) return error.InvalidSoloSpecCarryTopK;
+}
+
+fn checkedMulAdd(a: usize, b: usize, c: usize, extra: usize) !usize {
+    const ab = std.math.mul(usize, a, b) catch return error.ArithmeticOverflow;
+    const abc = std.math.mul(usize, ab, c) catch return error.ArithmeticOverflow;
+    return std.math.add(usize, abc, extra) catch return error.ArithmeticOverflow;
+}
+
+/// Overflow-checked per-rank runtime scratch + snapshot pool VRAM calculation for SoloSpec
+/// sized to `max_block` (up to `MAX_SOLOSPEC_BLOCK = 32`).
+pub fn checkedSoloSpecRuntimeScratchBytesForBlock(
+    max_block: usize,
+    r: u32,
+    H: u32,
+    v_loc: usize,
+    fixed_snap_stride: usize,
+    snap_pool_count: usize,
+) !usize {
+    const blk: usize = @max(@as(usize, 2), @min(max_block, @as(usize, MAX_SOLOSPEC_BLOCK)));
+    const sz_mid = try checkedMulAdd(blk, @as(usize, r), 2, 256);
+    const sz_in_ids = try checkedMulAdd(blk, CARRY_TOPK, 4, 256);
+    const sz_in_wts = sz_in_ids;
+    const sz_vfh = try checkedMulAdd(blk, @as(usize, H), 2, 256);
+    const sz_logits = try checkedMulAdd(blk, v_loc, 4, 256);
+    const sz_preds = try checkedMulAdd(blk, 1, 4, 256);
+    const sz_argmax = try checkedMulAdd(blk, 64, 4, 256);
+    const sz_cpart = try checkedMulAdd(blk, CARRY_PARTS * CARRY_TOPK, 4, 256);
+    const sz_cvec = try checkedMulAdd(blk, CARRY_TOPK, 4, 256);
+    const snap_each = std.math.add(usize, @max(fixed_snap_stride, 256), 256) catch return error.ArithmeticOverflow;
+    const total_snap = std.math.mul(usize, snap_pool_count, snap_each) catch return error.ArithmeticOverflow;
+
+    var total: usize = 64 * 1024;
+    const terms = [_]usize{
+        sz_mid, sz_in_ids, sz_in_wts, sz_vfh,
+        sz_logits, sz_logits,
+        sz_preds, sz_preds, sz_preds, sz_preds,
+        sz_argmax, sz_argmax,
+        sz_cpart, sz_cpart,
+        sz_cvec, sz_cvec,
+        total_snap,
+    };
+    for (terms) |t| {
+        total = std.math.add(usize, total, t) catch return error.ArithmeticOverflow;
+    }
+    return total;
+}
+
 /// Compute per-rank runtime scratch + snapshot pool VRAM bytes for SoloSpec sized to `max_block`.
 pub fn computeSoloSpecRuntimeScratchBytesForBlock(
     max_block: usize,
@@ -1375,20 +1442,14 @@ pub fn computeSoloSpecRuntimeScratchBytesForBlock(
     fixed_snap_stride: usize,
     snap_pool_count: usize,
 ) usize {
-    const blk: usize = @max(@as(usize, 2), @min(max_block, @as(usize, MAX_SOLOSPEC_BLOCK)));
-    const sz_mid = blk * @as(usize, r) * 2 + 256;
-    const sz_in_ids = blk * CARRY_TOPK * 4 + 256;
-    const sz_in_wts = blk * CARRY_TOPK * 4 + 256;
-    const sz_vfh = blk * @as(usize, H) * 2 + 256;
-    const sz_logits = blk * v_loc * 4 + 256;
-    const sz_preds = blk * 4 + 256;
-    const sz_argmax = blk * 64 * 4 + 256;
-    const sz_cpart = blk * CARRY_PARTS * CARRY_TOPK * 4 + 256;
-    const sz_cvec = blk * CARRY_TOPK * 4 + 256;
-    const total_snap = snap_pool_count * (@max(fixed_snap_stride, 256) + 256);
-    return sz_mid + sz_in_ids + sz_in_wts +
-        sz_vfh + 2 * sz_logits + 4 * sz_preds + 2 * sz_argmax +
-        2 * sz_cpart + 2 * sz_cvec + total_snap + 64 * 1024;
+    return checkedSoloSpecRuntimeScratchBytesForBlock(
+        max_block,
+        r,
+        H,
+        v_loc,
+        fixed_snap_stride,
+        snap_pool_count,
+    ) catch std.math.maxInt(usize);
 }
 
 /// Conservative per-rank runtime scratch + snapshot pool VRAM estimate sized for MAX_SOLOSPEC_BLOCK.
@@ -1871,7 +1932,28 @@ test "SoloSpec clampBlockSize, StrideBankSchedule, lossy MoE union, and TP=4 car
     try std.testing.expectEqual(@as(usize, 8), clampBlockSize(32, 64, 512, 65_536, true, 64, 8, 0));
     try std.testing.expectEqual(@as(usize, 4), clampBlockSize(32, 64, 512, 65_536, true, 32, 8, 0));
     try std.testing.expectEqual(@as(usize, 8), clampBlockSize(32, 64, 512, 65_536, true, 32, 8, 4));
+    // With OFFLOAD_MAX_BLOCK raised to 32 (§10A), abundant VRAM slots scale up to block 32 safely.
+    try std.testing.expectEqual(@as(usize, 32), OFFLOAD_MAX_BLOCK);
+    try std.testing.expectEqual(@as(usize, 32), clampBlockSize(32, 64, 512, 65_536, true, 256, 8, 0));
     try std.testing.expectEqual(@as(usize, 6), clampBlockSize(32, 6, 512, 65_536, false, 0, 8, 0));
+
+    // Monotonic overflow-checked scratch sizing across block sizes 8 -> 16 -> 32.
+    const scr8 = try checkedSoloSpecRuntimeScratchBytesForBlock(8, 64, 3072, 65536, 4096, 8);
+    const scr16 = try checkedSoloSpecRuntimeScratchBytesForBlock(16, 64, 3072, 65536, 4096, 8);
+    const scr32 = try checkedSoloSpecRuntimeScratchBytesForBlock(32, 64, 3072, 65536, 4096, 8);
+    try std.testing.expect(scr8 < scr16 and scr16 < scr32);
+    try std.testing.expectEqual(scr32, try checkedSoloSpecRuntimeScratchBytesForBlock(64, 64, 3072, 65536, 4096, 8));
+    try std.testing.expectError(error.ArithmeticOverflow, checkedSoloSpecRuntimeScratchBytesForBlock(32, 64, 3072, std.math.maxInt(usize) / 2, 4096, 8));
+
+    // Shared architecture validation for Mistral-5 / Inkling-2 rollout.
+    const valid_cfg = AdapterConfig{ .r = 64, .lora_alpha = 128.0, .scaling = 2.0, .block_size = 32, .mask_token_id = 200000, .moe_top_k = 8, .carry_topk = 8 };
+    try validateAdapterForArch(&valid_cfg, 44, 262144, 512);
+    var bad_mask = valid_cfg;
+    bad_mask.mask_token_id = 262144;
+    try std.testing.expectError(error.InvalidSoloSpecMaskTokenId, validateAdapterForArch(&bad_mask, 44, 262144, 512));
+    var bad_topk = valid_cfg;
+    bad_topk.moe_top_k = 17;
+    try std.testing.expectError(error.InvalidSoloSpecMoeTopK, validateAdapterForArch(&bad_topk, 44, 262144, 512));
     try std.testing.expectEqual(@as(u32, 4), effectiveDraftMoeTopk(8, 4));
     try std.testing.expectEqual(@as(u32, 8), effectiveDraftMoeTopk(8, 0));
     try std.testing.expectEqual(@as(u32, 8), effectiveDraftMoeTopk(8, 12));

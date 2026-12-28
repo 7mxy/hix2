@@ -13,13 +13,13 @@ test vectors, not the AMD planner/emitter.
 - `tools/kir-metal/test_viterbi.swift`: Metal runtime harness, writes q/words
   and checks the packed bitstream.
 
-## Verified on M5u
+## Verified on Apple M5 Ultra
 
 ```text
-xcrun -sdk macosx metal -c fwht128.metal -o /tmp/fwht128.air   OK
-xcrun -sdk macosx metal -c viterbi_u24_k2p5.metal -o /tmp/viterbi.air OK
-swift tools/kir-metal/test_viterbi.swift ...                    OK
-decoded words == q                                              diff 0
+xcrun -sdk macosx metal -c fwht128.metal -o fwht128.air             OK
+xcrun -sdk macosx metal -c viterbi_u24_k2p5.metal -o viterbi.air   OK
+swift tools/kir-metal/test_viterbi.swift ...                       OK
+decoded words == q                                                 diff 0
 MSE 0.768 vs Python CPU beam16 0.939 on the same tile
 ```
 
@@ -31,7 +31,7 @@ MSE 0.768 vs Python CPU beam16 0.939 on the same tile
 - K0 constants are currently literals in MSL; the emitter must generate them
   from the shared codec table before this is considered duplication-free.
 
-## M5u 3.0bpw Metal path
+## Apple M5 Ultra 3.0bpw Metal path
 
 Build and run the Zig quantizer on macOS from `BlivionIaG/hi2` (`zig/tools/quantizer/`):
 

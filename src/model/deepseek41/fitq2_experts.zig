@@ -920,3 +920,30 @@ test "FITQ2 expert heat order keeps striped EP routing IDs" {
     try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, &out);
     try std.testing.expectError(error.InvalidFitq2ExpertOrder, selectLocalExpertOrder(&.{ 7, 4, 1, 2, 3, 0, 6, 4 }, 0, 4, &out));
 }
+
+test "FITQ2 TP8 heat order maps all 384 experts and fits both loan banks" {
+    const t = std.testing;
+    var order: [384]u32 = undefined;
+    for (&order, 0..) |*id, i| id.* = @intCast((i * 73 + 7) % order.len);
+    var seen: std.StaticBitSet(384) = .empty;
+    var local: [48]u32 = undefined;
+    for (0..8) |r| {
+        const rank: u32 = @intCast(r);
+        try selectLocalExpertOrder(&order, rank, 8, &local);
+        var cursor: usize = 0;
+        for (order) |global| {
+            if (global % 8 != rank) continue;
+            try t.expect(cursor < local.len and local[cursor] < 48);
+            try t.expectEqual(global, 8 * local[cursor] + rank);
+            try t.expect(!seen.isSet(global));
+            seen.set(global);
+            cursor += 1;
+        }
+        try t.expectEqual(local.len, cursor);
+    }
+    try t.expectEqual(order.len, seen.count());
+    try t.expectError(error.InvalidFitq2ExpertOrder, selectLocalExpertOrder(&order, 8, 8, &local));
+    try t.expectError(error.InvalidFitq2ExpertOrder, selectLocalExpertOrder(&order, 7, 8, local[0..47]));
+    try t.expectEqual(@as(usize, 168), slotsForLoan(local.len, 40));
+    try t.expectEqual(@as(usize, 0), prefillBankSlots(0, 40));
+}

@@ -915,7 +915,7 @@ pub fn loadQwen4WeightsFromSource(
         }
 
         fn decodeToF16Alloc(self: *const @This(), name: []const u8) ![]u16 {
-            const vals = try self.src.decodeToF32Alloc(self.allocator, name);
+            const vals = try self.src.decodeToF32AllocFast(self.allocator, name);
             defer self.allocator.free(vals);
             const out = try self.allocator.alloc(u16, vals.len);
             for (vals, 0..) |v, i| out[i] = @bitCast(@as(f16, @floatCast(v)));
@@ -1359,7 +1359,7 @@ pub fn loadQwen4WeightsFromSource(
             col_cnt: usize,
         ) !types.MtpW8Weight {
             const name = try self.requireFirstRecord(candidates);
-            const f32_vals = try self.src.decodeToF32Alloc(self.allocator, name);
+            const f32_vals = try self.src.decodeToF32AllocFast(self.allocator, name);
             defer self.allocator.free(f32_vals);
             if (f32_vals.len != total_rows * total_cols) return error.ShapeMismatch;
             if (row_off + row_cnt > total_rows or col_off + col_cnt > total_cols) return error.ShapeMismatch;
@@ -1374,6 +1374,12 @@ pub fn loadQwen4WeightsFromSource(
                 .rows = @intCast(row_cnt),
                 .cols = @intCast(col_cnt),
             };
+        }
+
+        fn mtpExpertWorkerCount(n_exp: usize, tp_w: u32) usize {
+            const cpu_n = std.Thread.getCpuCount() catch 1;
+            const per_rank = @max(@as(usize, 1), cpu_n / @max(@as(usize, 1), tp_w));
+            return @min(n_exp, @min(@as(usize, 8), per_rank));
         }
 
         fn uploadMtpExpertsW13W8(
@@ -1395,21 +1401,84 @@ pub fn loadQwen4WeightsFromSource(
             const e0_b = try std.fmt.bufPrint(&ebuf2, "mtp.layers.0.mlp.experts.0.gate_up.weight", .{});
             if (self.src.hasRecord(e0_a) or self.src.hasRecord(e0_b)) {
                 const use_weight_suffix = self.src.hasRecord(e0_b);
-                for (0..n_exp) |e| {
-                    const ename = if (use_weight_suffix)
-                        try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.{d}.gate_up.weight", .{e})
-                    else
-                        try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.{d}.gate_up", .{e});
-                    const f32_vals = try self.src.decodeToF32Alloc(self.allocator, ename);
-                    defer self.allocator.free(f32_vals);
-                    if (f32_vals.len != 2 * inter * H_dim) return error.ShapeMismatch;
-                    const dst_row0 = e * 2 * inter_local;
-                    quantizeF32RowsSliceToMtpW8Buffers(f32_vals, H_dim, part_off, inter_local, 0, H_dim, q_u8[dst_row0 * H_dim ..][0 .. inter_local * H_dim], scales[dst_row0..][0..inter_local]);
-                    quantizeF32RowsSliceToMtpW8Buffers(f32_vals, H_dim, inter + part_off, inter_local, 0, H_dim, q_u8[(dst_row0 + inter_local) * H_dim ..][0 .. inter_local * H_dim], scales[dst_row0 + inter_local ..][0..inter_local]);
+                const Worker = struct {
+                    src: *const SourceT,
+                    use_weight_suffix: bool,
+                    n_exp: usize,
+                    inter: usize,
+                    H_dim: usize,
+                    part_off: usize,
+                    inter_local: usize,
+                    q_u8: []u8,
+                    scales: []f32,
+                    next_e: std.atomic.Value(usize),
+                    failed: std.atomic.Value(bool),
+                    err_slot: ?anyerror = null,
+
+                    fn run(w: *@This()) void {
+                        const talloc = std.heap.page_allocator;
+                        var nb: [128]u8 = undefined;
+                        while (!w.failed.load(.acquire)) {
+                            const e = w.next_e.fetchAdd(1, .monotonic);
+                            if (e >= w.n_exp) break;
+                            const ename = if (w.use_weight_suffix)
+                                std.fmt.bufPrint(&nb, "mtp.layers.0.mlp.experts.{d}.gate_up.weight", .{e}) catch |err| {
+                                    w.fail(err);
+                                    return;
+                                }
+                            else
+                                std.fmt.bufPrint(&nb, "mtp.layers.0.mlp.experts.{d}.gate_up", .{e}) catch |err| {
+                                    w.fail(err);
+                                    return;
+                                };
+                            const f32_vals = w.src.decodeToF32AllocFast(talloc, ename) catch |err| {
+                                w.fail(err);
+                                return;
+                            };
+                            defer talloc.free(f32_vals);
+                            if (f32_vals.len != 2 * w.inter * w.H_dim) {
+                                w.fail(error.ShapeMismatch);
+                                return;
+                            }
+                            const dst_row0 = e * 2 * w.inter_local;
+                            quantizeF32RowsSliceToMtpW8Buffers(f32_vals, w.H_dim, w.part_off, w.inter_local, 0, w.H_dim, w.q_u8[dst_row0 * w.H_dim ..][0 .. w.inter_local * w.H_dim], w.scales[dst_row0..][0..w.inter_local]);
+                            quantizeF32RowsSliceToMtpW8Buffers(f32_vals, w.H_dim, w.inter + w.part_off, w.inter_local, 0, w.H_dim, w.q_u8[(dst_row0 + w.inter_local) * w.H_dim ..][0 .. w.inter_local * w.H_dim], w.scales[dst_row0 + w.inter_local ..][0..w.inter_local]);
+                        }
+                    }
+                    fn fail(w: *@This(), err: anyerror) void {
+                        if (!w.failed.swap(true, .acq_rel)) w.err_slot = err;
+                    }
+                };
+                var wctx = Worker{
+                    .src = self.src,
+                    .use_weight_suffix = use_weight_suffix,
+                    .n_exp = n_exp,
+                    .inter = inter,
+                    .H_dim = H_dim,
+                    .part_off = part_off,
+                    .inter_local = inter_local,
+                    .q_u8 = q_u8,
+                    .scales = scales,
+                    .next_e = std.atomic.Value(usize).init(0),
+                    .failed = std.atomic.Value(bool).init(false),
+                };
+                const nw = mtpExpertWorkerCount(n_exp, self.sh.tp_world);
+                if (nw <= 1) {
+                    wctx.run();
+                } else {
+                    var threads: [8]std.Thread = undefined;
+                    var spawned: usize = 0;
+                    for (0..nw - 1) |ti| {
+                        threads[ti] = std.Thread.spawn(.{}, Worker.run, .{&wctx}) catch break;
+                        spawned += 1;
+                    }
+                    wctx.run();
+                    for (threads[0..spawned]) |th| th.join();
                 }
+                if (wctx.err_slot) |err| return err;
             } else {
                 const ename = try self.requireFirstRecord(&.{ "mtp.layers.0.mlp.experts.gate_up_proj", "mtp.L0.moe.w13" });
-                const f32_vals = try self.src.decodeToF32Alloc(self.allocator, ename);
+                const f32_vals = try self.src.decodeToF32AllocFast(self.allocator, ename);
                 defer self.allocator.free(f32_vals);
                 if (f32_vals.len != n_exp * 2 * inter * H_dim) return error.ShapeMismatch;
                 for (0..n_exp) |e| {
@@ -1446,20 +1515,83 @@ pub fn loadQwen4WeightsFromSource(
             const e0_b = try std.fmt.bufPrint(&ebuf2, "mtp.layers.0.mlp.experts.0.down.weight", .{});
             if (self.src.hasRecord(e0_a) or self.src.hasRecord(e0_b)) {
                 const use_weight_suffix = self.src.hasRecord(e0_b);
-                for (0..n_exp) |e| {
-                    const ename = if (use_weight_suffix)
-                        try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.{d}.down.weight", .{e})
-                    else
-                        try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.{d}.down", .{e});
-                    const f32_vals = try self.src.decodeToF32Alloc(self.allocator, ename);
-                    defer self.allocator.free(f32_vals);
-                    if (f32_vals.len != H_dim * inter) return error.ShapeMismatch;
-                    const dst_row0 = e * H_dim;
-                    quantizeF32RowsSliceToMtpW8Buffers(f32_vals, inter, 0, H_dim, k_lo, inter_local, q_u8[dst_row0 * inter_local ..][0 .. H_dim * inter_local], scales[dst_row0..][0..H_dim]);
+                const Worker = struct {
+                    src: *const SourceT,
+                    use_weight_suffix: bool,
+                    n_exp: usize,
+                    H_dim: usize,
+                    inter: usize,
+                    k_lo: usize,
+                    inter_local: usize,
+                    q_u8: []u8,
+                    scales: []f32,
+                    next_e: std.atomic.Value(usize),
+                    failed: std.atomic.Value(bool),
+                    err_slot: ?anyerror = null,
+
+                    fn run(w: *@This()) void {
+                        const talloc = std.heap.page_allocator;
+                        var nb: [128]u8 = undefined;
+                        while (!w.failed.load(.acquire)) {
+                            const e = w.next_e.fetchAdd(1, .monotonic);
+                            if (e >= w.n_exp) break;
+                            const ename = if (w.use_weight_suffix)
+                                std.fmt.bufPrint(&nb, "mtp.layers.0.mlp.experts.{d}.down.weight", .{e}) catch |err| {
+                                    w.fail(err);
+                                    return;
+                                }
+                            else
+                                std.fmt.bufPrint(&nb, "mtp.layers.0.mlp.experts.{d}.down", .{e}) catch |err| {
+                                    w.fail(err);
+                                    return;
+                                };
+                            const f32_vals = w.src.decodeToF32AllocFast(talloc, ename) catch |err| {
+                                w.fail(err);
+                                return;
+                            };
+                            defer talloc.free(f32_vals);
+                            if (f32_vals.len != w.H_dim * w.inter) {
+                                w.fail(error.ShapeMismatch);
+                                return;
+                            }
+                            const dst_row0 = e * w.H_dim;
+                            quantizeF32RowsSliceToMtpW8Buffers(f32_vals, w.inter, 0, w.H_dim, w.k_lo, w.inter_local, w.q_u8[dst_row0 * w.inter_local ..][0 .. w.H_dim * w.inter_local], w.scales[dst_row0..][0..w.H_dim]);
+                        }
+                    }
+                    fn fail(w: *@This(), err: anyerror) void {
+                        if (!w.failed.swap(true, .acq_rel)) w.err_slot = err;
+                    }
+                };
+                var wctx = Worker{
+                    .src = self.src,
+                    .use_weight_suffix = use_weight_suffix,
+                    .n_exp = n_exp,
+                    .H_dim = H_dim,
+                    .inter = inter,
+                    .k_lo = k_lo,
+                    .inter_local = inter_local,
+                    .q_u8 = q_u8,
+                    .scales = scales,
+                    .next_e = std.atomic.Value(usize).init(0),
+                    .failed = std.atomic.Value(bool).init(false),
+                };
+                const nw = mtpExpertWorkerCount(n_exp, self.sh.tp_world);
+                if (nw <= 1) {
+                    wctx.run();
+                } else {
+                    var threads: [8]std.Thread = undefined;
+                    var spawned: usize = 0;
+                    for (0..nw - 1) |ti| {
+                        threads[ti] = std.Thread.spawn(.{}, Worker.run, .{&wctx}) catch break;
+                        spawned += 1;
+                    }
+                    wctx.run();
+                    for (threads[0..spawned]) |th| th.join();
                 }
+                if (wctx.err_slot) |err| return err;
             } else {
                 const ename = try self.requireFirstRecord(&.{ "mtp.layers.0.mlp.experts.down_proj", "mtp.L0.moe.w2" });
-                const f32_vals = try self.src.decodeToF32Alloc(self.allocator, ename);
+                const f32_vals = try self.src.decodeToF32AllocFast(self.allocator, ename);
                 defer self.allocator.free(f32_vals);
                 if (f32_vals.len != n_exp * H_dim * inter) return error.ShapeMismatch;
                 for (0..n_exp) |e| {

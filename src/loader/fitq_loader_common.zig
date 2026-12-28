@@ -722,6 +722,10 @@ pub const Fitq1Source = struct {
         return std.fs.path.dirname(self.ff.path) orelse "/tmp";
     }
 
+    pub fn decodeToF32AllocFast(self: *const Fitq1Source, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
+        return self.decodeToF32Alloc(allocator, name);
+    }
+
     pub fn decodeToF32Alloc(self: *const Fitq1Source, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
         const rec = try self.ff.requireRecord(name);
         return switch (rec.payload) {
@@ -933,6 +937,40 @@ pub const Fitq2Source = struct {
             rec.unit32(),
             out_nk,
             scratch_f64,
+        );
+        return out_nk;
+    }
+
+    pub fn decodeToF32AllocFast(self: *const Fitq2Source, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
+        const c = self.c_opt orelse return error.InvalidFitqShape;
+        const rec = try c.index().lookup(name, null);
+        if (rec.kind != .@"packed" and rec.kind != .plain8) {
+            return self.decodeToF32Alloc(allocator, name);
+        }
+        if (rec.rank != 2) return error.InvalidFitqShape;
+        const n = rec.shape[0];
+        const k = rec.shape[1];
+        const sign_in_bits: []const u8 = if (rec.rot_in > 1) blk: {
+            const sname = rec.sign_in orelse return error.MissingFitqSignIn;
+            const srec = try c.index().lookup(sname, null);
+            if (srec.kind != .signs) return error.InvalidFitqSignIn;
+            break :blk srec.parts.bits;
+        } else &.{};
+        const out_nk = try allocator.alloc(f32, n * k);
+        errdefer allocator.free(out_nk);
+        const streams_or_u8 = if (rec.kind == .@"packed") rec.parts.streams else rec.parts.u8;
+        fitq2.decodeMatrixOriginalFastF32(
+            if (rec.kind == .@"packed") rec.code2 else null,
+            streams_or_u8,
+            rec.parts.s_row,
+            sign_in_bits,
+            rec.parts.out_signs,
+            n,
+            k,
+            rec.rot_in,
+            rec.rot_out,
+            rec.unit32(),
+            out_nk,
         );
         return out_nk;
     }

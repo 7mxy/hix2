@@ -2587,10 +2587,34 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     // at M=1 K=2048 and M=8 K=512/2048 due to per-32 dequant in P@V; keep i8 opt-in via HIX2_DSV41_KV_I8=1.
     const dsv41_kv_i8: bool = (dsv41_kv_ring == 0) and (c.topo.backend != .metal) and (util_mod.env.getDsv41KvI8Mode() == .on);
     const is_fitq2 = c.active_model_cfg.quant_format == .fitq and c.active_model_cfg.quant_version == 2;
-    if (is_fitq2 and c.speculator_mode != .none and c.speculator_mode != .auto) {
-        try out.print("Error: deepseek41 FITQ2 currently supports target-only decoding (--speculator none)\n", .{});
-        return error.InvalidArgs;
-    }
+    const fitq2_dspark_path = if (is_fitq2) switch (c.speculator_mode) {
+        .dspark => blk: {
+            const path = c.mtp_model_spec orelse {
+                try out.print("Error: deepseek41 FITQ2 DSpark needs --mtp-model <directory> with compatible MXFP4/MXFP8 draft weights\n", .{});
+                return error.InvalidArgs;
+            };
+            const draft = (try model_config.loadFromDir(c.allocator, c.io, path)) orelse {
+                try out.print("Error: deepseek41 DSpark companion directory needs a model config\n", .{});
+                return error.InvalidArgs;
+            };
+            ds41_mtp.validateCompanionConfig(&c.active_model_cfg, &draft) catch {
+                try out.print("Error: deepseek41 DSpark companion geometry does not match the FITQ2 target\n", .{});
+                return error.InvalidArgs;
+            };
+            break :blk path;
+        },
+        .none, .auto => blk: {
+            if (c.mtp_model_spec != null) {
+                try out.print("Error: --mtp-model requires --speculator dspark for deepseek41 FITQ2\n", .{});
+                return error.InvalidArgs;
+            }
+            break :blk null;
+        },
+        else => {
+            try out.print("Error: deepseek41 FITQ2 supports --speculator none or dspark with a compatible companion\n", .{});
+            return error.InvalidArgs;
+        },
+    } else null;
     if (is_fitq2 and c.spill_dir != null) {
         try out.print("Error: deepseek41 FITQ2 supports RAM expert offload and local NVMe Engram; expert disk spill is unavailable\n", .{});
         return error.InvalidArgs;
@@ -2603,6 +2627,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .moe_offload_pct = c.moe_offload_pct,
         .tokenizer_path = c.tokenizer_path,
         .speculator_mode = if (is_fitq2 and c.speculator_mode == .auto) .none else c.speculator_mode,
+        .mtp_model_path = fitq2_dspark_path,
         .mtp_steps = c.mtp_steps,
         .served_model_name = c.served_model_name,
         .host_embed = (c.host_embed_opt == @as(?bool, true)),
@@ -2625,10 +2650,14 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         const has_mtp_hint = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0);
         const ds41_spec = arch_spec.specForGfxTarget(c.device.gfxTarget(c.gpu_ids[0]));
         const mtp_fp: ds41_mtp.MtpWeights.MtpFootprint = if (has_mtp_hint)
-            try ds41_mtp.MtpWeights.estimateDirectoryFootprintEx(c.allocator, pfp, &c.active_model_cfg, default_chunk, @intCast(c.tp_world))
+            try ds41_mtp.MtpWeights.estimateDirectoryFootprintEx(c.allocator, fitq2_dspark_path orelse pfp, &c.active_model_cfg, @max(default_chunk, ecfg.max_chunk), @intCast(c.tp_world))
         else
             .{};
         const has_mtp_active = has_mtp_hint and (mtp_fp.weights_bytes > 0);
+        if (fitq2_dspark_path != null and !has_mtp_active) {
+            try out.print("Error: deepseek41 DSpark companion has no loadable draft weights\n", .{});
+            return error.MissingMtpWeights;
+        }
         const mem_avail = qwen4_runner.qsa_kvstream.readLinuxMemAvailableBytes();
         const host_embed_total_bytes: u64 = fp.embed_bytes *| @as(u64, c.tp_world);
         const host_embed_fits = resolveDs41HostRamCheck(
@@ -2800,7 +2829,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (offload_plan.moe_offload_vram_mb > 0) {
             if (ecfg.fitq2_stage_prefill) {
                 const stage_bytes = try fp.fitq2StageBytes(offload_plan.moe_offload_vram_mb);
-                const required = off_weights +| scratch_b +| (@as(u64, ecfg.max_active_seqs) *| kv_per_slot) +|
+                const required = off_weights +| scratch_b +| mtp_fp.runtimeBytes() +| (@as(u64, ecfg.max_active_seqs) *| kv_per_slot) +|
                     (@as(u64, offload_plan.moe_offload_vram_mb) *| (1024 * 1024)) +| stage_bytes;
                 if (required > budget) {
                     try out.print("Error: FITQ2 prefill staging needs {d} MiB per rank including both VRAM banks, with {d} MiB available\n", .{ required / (1024 * 1024), budget / (1024 * 1024) });

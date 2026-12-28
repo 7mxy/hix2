@@ -158,6 +158,7 @@ pub const LoadOptions = struct {
     allow_no_engram: bool = false,
     tokenizer_path: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
+    mtp_model_path: ?[]const u8 = null,
     moe_offload_pct: ?u8 = null,
     moe_pool_slots: ?u32 = null,
     kv_reserve_bytes: usize = 16 * 1024 * 1024 * 1024,
@@ -2856,8 +2857,14 @@ pub fn loadFromPathEx(
             }
         }
     }
-    if (load_mtp_on_this_rank and dir_opt != null) {
-        const dir_ptr = &dir_opt.?;
+    var companion_dir: ?SafetensorsDir = null;
+    defer if (companion_dir) |*dir| dir.deinit();
+    if (load_mtp_on_this_rank) if (opts.mtp_model_path) |path| {
+        companion_dir = try SafetensorsDir.open(allocator, path);
+    };
+    const mtp_dir = if (companion_dir) |*dir| dir else if (dir_opt) |*dir| dir else null;
+    if (load_mtp_on_this_rank and mtp_dir != null) {
+        const dir_ptr = mtp_dir.?;
         const has_mtp_files = mtp_mod.MtpWeights.hasMtpInDir(dir_ptr);
         const want_mtp = switch (opts.speculator_mode) {
             .none => false,

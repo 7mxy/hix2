@@ -112,6 +112,7 @@ pub const CliConfig = struct {
     host_embed_opt: ?bool = null,
     spill_dir: ?[]const u8 = null,
     moe_ssd_cache: ?[]const u8 = null,
+    nvme_offload_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     suffix_spec_mode: spec.SuffixSpecMode = .off,
     mtp_steps: spec.MtpStepsMode = .auto,
@@ -358,7 +359,7 @@ fn isKnownOption(s: []const u8) bool {
         "--kv-resident",       "--kv-host-tokens",            "--kv-o1",
         "--kv-o1-budget",      "--gpu-memory-utilization",
         "--ram-budget-mb",     "--moe-offload-pct",           "--spill-dir",
-        "--moe-ssd-cache",     "--speculator",                "--spec-suffix",
+        "--moe-ssd-cache",     "--nvme-offload",              "--speculator",                "--spec-suffix",
         "--mtp-steps",         "--no-vision",                 "--lm-head-i8",                "--spotlight",
         "--spotlight-head",    "--allow-no-engram",           "--mtp-model",
         "--dflash2-model",     "--solospec-adapter",          "--solospec-lossy-topk",
@@ -771,6 +772,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.spill_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--moe-ssd-cache")) {
         c.moe_ssd_cache = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--nvme-offload")) {
+        c.nvme_offload_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--speculator")) {
         const sm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.speculator_mode = spec.parseSpeculatorMode(sm_s) catch {
@@ -1255,6 +1258,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --kv-o1-budget <tokens>           Tier-0 exact VRAM KV token budget per seq when --kv-o1 != off (min: 256, default: 4096)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --moe-ssd-cache <dir>             NVMe/SSD cold MoE expert cache dir (auto-enables 4KiB O_DIRECT + io_uring + P2PDMA probe; default: off)
+            \\  --nvme-offload <dir>              Enable 3-tier VRAM -> RAM -> NVMe cold-expert pager backed by <dir> (default: off)
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
             \\  --spec-suffix <auto|on|off>       Zero-VRAM suffix automaton + token recycling cascade (default: off; serve wiring pending)
@@ -1474,6 +1478,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
             "--kv-host-tokens",  "1048576",
             "--spill-dir",       "/tmp/hix2-spill",
             "--moe-ssd-cache",   "/tmp/hix2-ssd",
+            "--nvme-offload",    "/tmp/hix2-nvme",
             "--max-active-seqs", "16",
         };
         var it = SliceArgIter{ .items = &argv };
@@ -1490,6 +1495,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expectEqual(@as(usize, 1048576), c.kv_host_tokens);
         try std.testing.expectEqualStrings("/tmp/hix2-spill", c.spill_dir.?);
         try std.testing.expectEqualStrings("/tmp/hix2-ssd", c.moe_ssd_cache.?);
+        try std.testing.expectEqualStrings("/tmp/hix2-nvme", c.nvme_offload_dir.?);
         try std.testing.expectEqual(@as(usize, 16), c.max_active_seqs);
         try std.testing.expect(c.shouldResolveModel());
     }

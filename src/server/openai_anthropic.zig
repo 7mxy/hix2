@@ -8,9 +8,19 @@ const vcn = @import("../hal/vcn.zig");
 const telemetry = @import("../gpu/telemetry.zig");
 const mistral5_tools = @import("../model/mistral5/tools.zig");
 const tool_calls_mod = @import("tool_calls.zig");
+const grammar_mask = @import("grammar_mask.zig");
 
 pub const SamplingParams = util.sampling.SamplingParams;
 pub const ChatTemplate = model_config.ChatTemplateKind;
+pub const ResponseFormat = struct {
+    kind: grammar_mask.ConstraintKind = .none,
+    schema_json: ?[]u8 = null,
+
+    pub fn deinit(self: *ResponseFormat, allocator: std.mem.Allocator) void {
+        if (self.schema_json) |s| allocator.free(s);
+        self.* = .{};
+    }
+};
 
 /// Default maximum completion tokens for HTTP API requests when `max_tokens` /
 /// `max_completion_tokens` is omitted or `null` (engines still bound generation
@@ -88,14 +98,44 @@ pub const ParsedApiRequest = struct {
     include_usage: bool = false,
     allow_native_tools: bool = false,
     emit_anthropic_thinking: bool = false,
+    response_format: ResponseFormat = .{},
 
     pub fn deinit(self: *ParsedApiRequest) void {
         self.allocator.free(self.model_name);
         self.allocator.free(self.prompt_text);
+        self.response_format.deinit(self.allocator);
         for (self.images) |*img| img.deinit();
         self.allocator.free(self.images);
     }
 };
+
+/// Parses OpenAI `response_format: {"type": "text" | "json_object" | "json_schema"}`.
+/// Validates `json_schema` immediately via `grammar_mask.CompiledSchema.compileFromJson`
+/// so malformed or unsupported schemas fail fast with HTTP 400 before decode begins.
+pub fn parseResponseFormat(allocator: std.mem.Allocator, root: std.json.ObjectMap) !ResponseFormat {
+    const rf_val = root.get("response_format") orelse return .{};
+    if (rf_val == .null) return .{};
+    if (rf_val != .object) return error.InvalidJsonBody;
+    const type_val = rf_val.object.get("type") orelse return error.InvalidJsonBody;
+    if (type_val != .string) return error.InvalidJsonBody;
+
+    if (std.mem.eql(u8, type_val.string, "text")) return .{};
+    if (std.mem.eql(u8, type_val.string, "json_object")) {
+        return .{ .kind = .json_object };
+    }
+    if (std.mem.eql(u8, type_val.string, "json_schema")) {
+        const js_val = rf_val.object.get("json_schema") orelse return error.InvalidJsonBody;
+        if (js_val != .object) return error.InvalidJsonBody;
+        const schema_val = js_val.object.get("schema") orelse return error.InvalidJsonBody;
+        if (schema_val != .object) return error.InvalidJsonBody;
+        const schema_json = try std.json.Stringify.valueAlloc(allocator, schema_val, .{});
+        errdefer allocator.free(schema_json);
+        var compiled = try grammar_mask.CompiledSchema.compileFromJson(allocator, schema_json);
+        compiled.deinit(allocator);
+        return .{ .kind = .json_schema, .schema_json = schema_json };
+    }
+    return error.InvalidJsonBody;
+}
 
 fn isDecisionPath(path: []const u8) bool {
     return std.mem.eql(u8, path, "/v1/decisions") or
@@ -1100,6 +1140,9 @@ pub fn parseApiRequestWithOpts(
         }
     }
 
+    var response_format = try parseResponseFormat(allocator, root);
+    errdefer response_format.deinit(allocator);
+
     switch (route) {
         .completions => {
             if (root.get("prompt")) |pv| {
@@ -1364,6 +1407,7 @@ pub fn parseApiRequestWithOpts(
         .include_usage = include_usage,
         .allow_native_tools = allow_native_tools,
         .emit_anthropic_thinking = emit_anthropic_thinking,
+        .response_format = response_format,
     };
 }
 
@@ -2668,6 +2712,40 @@ test "OpenAI chat/completions + multimodal + Anthropic messages parsing & SSE fo
     const ant_delta = try formatAnthropicSseDelta(allocator, "ok");
     defer allocator.free(ant_delta);
     try std.testing.expect(std.mem.indexOf(u8, ant_delta, "event: content_block_delta") != null);
+}
+
+test "parseResponseFormat handles text, json_object, json_schema, and rejects invalid schemas" {
+    const allocator = std.testing.allocator;
+
+    const body_text = "{\"model\":\"m\",\"response_format\":{\"type\":\"text\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    var r_text = try parseApiRequest(allocator, "POST", "/v1/chat/completions", body_text);
+    defer r_text.deinit();
+    try std.testing.expectEqual(grammar_mask.ConstraintKind.none, r_text.response_format.kind);
+
+    const body_obj = "{\"model\":\"m\",\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    var r_obj = try parseApiRequest(allocator, "POST", "/v1/chat/completions", body_obj);
+    defer r_obj.deinit();
+    try std.testing.expectEqual(grammar_mask.ConstraintKind.json_object, r_obj.response_format.kind);
+
+    const body_schema = "{\"model\":\"m\",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"ans\",\"schema\":{\"type\":\"object\",\"required\":[\"ok\"],\"additionalProperties\":false,\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    var r_schema = try parseApiRequest(allocator, "POST", "/v1/chat/completions", body_schema);
+    defer r_schema.deinit();
+    try std.testing.expectEqual(grammar_mask.ConstraintKind.json_schema, r_schema.response_format.kind);
+    try std.testing.expect(r_schema.response_format.schema_json != null);
+
+    // Invalid format / unsupported keyword fail fast.
+    try std.testing.expectError(
+        error.InvalidJsonBody,
+        parseApiRequest(allocator, "POST", "/v1/chat/completions", "{\"response_format\":{\"type\":\"xml\"},\"messages\":[]}"),
+    );
+    try std.testing.expectError(
+        error.InvalidJsonBody,
+        parseApiRequest(allocator, "POST", "/v1/chat/completions", "{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\"}},\"messages\":[]}"),
+    );
+    try std.testing.expectError(
+        error.InvalidSchema,
+        parseApiRequest(allocator, "POST", "/v1/chat/completions", "{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"string\",\"minLength\":2}}},\"messages\":[]}"),
+    );
 }
 
 test "Prometheus /metrics, error JSON formatting, and video_url frame-list parsing" {

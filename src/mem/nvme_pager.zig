@@ -1152,6 +1152,93 @@ pub const NvmeExpertSlotRing = struct {
 };
 
 // ---------------------------------------------------------------------------
+// 3-Tier VRAM -> RAM -> NVMe Offload Planning & CLI Dir Resolution (§10B)
+// ---------------------------------------------------------------------------
+pub const TieredOffloadConfig = struct {
+    nvme_dir: []const u8,
+    total_experts: usize,
+    expert_bytes: usize,
+    vram_budget_bytes: usize,
+    ram_budget_bytes: usize,
+    bounce_slots: usize = 8,
+    queue_depth: u16 = DEFAULT_QUEUE_DEPTH,
+    admit_threshold: u4 = COLD_HITS_ADMIT_DEFAULT,
+    scan_chunk_bytes: usize = SCAN_CHUNK_BYTES_MIN,
+};
+
+pub const TieredOffloadPlan = struct {
+    nvme_dir: []const u8,
+    slot_bytes: usize,
+    vram_slots: usize,
+    ram_slots: usize,
+    nvme_cold_experts: usize,
+    nvme_bounce_slots: usize,
+    bounce_bytes: usize,
+    queue_depth: u16,
+    admit_threshold: u4,
+    scan_chunk_bytes: usize,
+
+    pub fn usesNvmeTier(self: TieredOffloadPlan) bool {
+        return self.nvme_cold_experts > 0;
+    }
+};
+
+/// Reconciles legacy `--moe-ssd-cache` and `--nvme-offload` into a single NVMe
+/// cold-expert directory. Returns `null` when both are unset (zero behavior change).
+pub fn resolveNvmeDir(
+    moe_ssd_cache: ?[]const u8,
+    nvme_offload_dir: ?[]const u8,
+) error{ InvalidArgs, ConflictingNvmeOffloadDirs }!?[]const u8 {
+    if (moe_ssd_cache == null and nvme_offload_dir == null) return null;
+    const norm = struct {
+        fn clean(raw: []const u8) error{InvalidArgs}![]const u8 {
+            if (raw.len == 0) return error.InvalidArgs;
+            const trimmed = std.mem.trimEnd(u8, raw, "/");
+            return if (trimmed.len > 0) trimmed else "/";
+        }
+    }.clean;
+    const a = if (moe_ssd_cache) |s| try norm(s) else null;
+    const b = if (nvme_offload_dir) |s| try norm(s) else null;
+    if (a != null and b != null) {
+        if (!std.mem.eql(u8, a.?, b.?)) return error.ConflictingNvmeOffloadDirs;
+        return a;
+    }
+    return a orelse b;
+}
+
+/// Computes a deterministic 3-tier `VRAM -> RAM -> NVMe` expert capacity plan with
+/// 4 KiB-aligned slab sizing, bounded bounce ring, and validated queue depth.
+pub fn planThreeTierOffload(cfg: TieredOffloadConfig) (Error || error{InvalidArgs})!TieredOffloadPlan {
+    if (cfg.nvme_dir.len == 0 or cfg.total_experts == 0 or cfg.expert_bytes == 0 or cfg.bounce_slots == 0) {
+        return error.InvalidArgs;
+    }
+    const qd = try normalizeQueueDepth(cfg.queue_depth);
+    const slot_bytes = vpage.alignDiskSize(cfg.expert_bytes);
+    const vram_slots = @min(cfg.total_experts, cfg.vram_budget_bytes / slot_bytes);
+    const rem_after_vram = cfg.total_experts - vram_slots;
+    const ram_slots = @min(rem_after_vram, cfg.ram_budget_bytes / slot_bytes);
+    const nvme_cold = rem_after_vram - ram_slots;
+    const bounce_bytes = std.math.mul(usize, cfg.bounce_slots, slot_bytes) catch return error.InvalidSlotConfig;
+    const scan_chunk = std.math.clamp(
+        vpage.alignDiskSize(cfg.scan_chunk_bytes),
+        SCAN_CHUNK_BYTES_MIN,
+        SCAN_CHUNK_BYTES_MAX,
+    );
+    return .{
+        .nvme_dir = cfg.nvme_dir,
+        .slot_bytes = slot_bytes,
+        .vram_slots = vram_slots,
+        .ram_slots = ram_slots,
+        .nvme_cold_experts = nvme_cold,
+        .nvme_bounce_slots = cfg.bounce_slots,
+        .bounce_bytes = bounce_bytes,
+        .queue_depth = qd,
+        .admit_threshold = @max(@as(u4, 1), cfg.admit_threshold),
+        .scan_chunk_bytes = scan_chunk,
+    };
+}
+
+// ---------------------------------------------------------------------------
 // Host Unit Tests (portable macOS/Linux, leak-free std.testing.allocator)
 // ---------------------------------------------------------------------------
 fn writeTestFile(allocator: std.mem.Allocator, prefix: []const u8, payload: []const u8) !struct {
@@ -1522,4 +1609,41 @@ test "NvmeExpertSlotRing isolates backing mappings and coalesces duplicate in-fl
     const reap_rebind = try ring.reapLoads(tf_b.fd, &miss_ev);
     try std.testing.expectEqual(@as(usize, 1), reap_rebind);
     try ring.pool.unpin(miss_ev[0].slot_idx);
+}
+
+test "resolveNvmeDir and planThreeTierOffload split VRAM -> RAM -> NVMe cleanly" {
+    try std.testing.expect((try resolveNvmeDir(null, null)) == null);
+    try std.testing.expectEqualStrings("/mnt/nvme", (try resolveNvmeDir(null, "/mnt/nvme/")).?);
+    try std.testing.expectEqualStrings("/mnt/nvme", (try resolveNvmeDir("/mnt/nvme", "/mnt/nvme/")).?);
+    try std.testing.expectError(error.ConflictingNvmeOffloadDirs, resolveNvmeDir("/mnt/a", "/mnt/b"));
+    try std.testing.expectError(error.InvalidArgs, resolveNvmeDir(null, ""));
+
+    const plan = try planThreeTierOffload(.{
+        .nvme_dir = "/mnt/nvme",
+        .total_experts = 32,
+        .expert_bytes = 5000, // aligns to 8192 B
+        .vram_budget_bytes = 10 * 8192,
+        .ram_budget_bytes = 6 * 8192,
+        .bounce_slots = 4,
+        .queue_depth = 64,
+    });
+    try std.testing.expectEqual(@as(usize, 8192), plan.slot_bytes);
+    try std.testing.expectEqual(@as(usize, 10), plan.vram_slots);
+    try std.testing.expectEqual(@as(usize, 6), plan.ram_slots);
+    try std.testing.expectEqual(@as(usize, 16), plan.nvme_cold_experts);
+    try std.testing.expect(plan.usesNvmeTier());
+    try std.testing.expectEqual(@as(usize, 4 * 8192), plan.bounce_bytes);
+
+    // Zero-RAM direct NVMe tier.
+    const direct_plan = try planThreeTierOffload(.{
+        .nvme_dir = "/mnt/nvme",
+        .total_experts = 8,
+        .expert_bytes = 4096,
+        .vram_budget_bytes = 2 * 4096,
+        .ram_budget_bytes = 0,
+        .bounce_slots = 2,
+    });
+    try std.testing.expectEqual(@as(usize, 2), direct_plan.vram_slots);
+    try std.testing.expectEqual(@as(usize, 0), direct_plan.ram_slots);
+    try std.testing.expectEqual(@as(usize, 6), direct_plan.nvme_cold_experts);
 }

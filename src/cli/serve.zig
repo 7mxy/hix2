@@ -12,6 +12,7 @@ const tokenizer = @import("../loader/tokenizer.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const kv_o1_mod = @import("../mem/kv_o1.zig");
 const expert_pager = @import("../mem/expert_pager.zig");
+const nvme_pager = @import("../mem/nvme_pager.zig");
 const inkling2_expert_pager = @import("../model/inkling2/expert_pager.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 const prefill = @import("../model/inkling2/prefill.zig");
@@ -645,6 +646,15 @@ fn resolveSpillPaths(allocator: std.mem.Allocator, io: std.Io, spill_dir: ?[]con
     return .{ .allocator = allocator, .instance_dir = inst_dir, .kv_path = kv_p, .moe_path = moe_p };
 }
 
+pub fn resolveEffectiveNvmeOffloadDir(
+    io: std.Io,
+    moe_ssd_cache: ?[]const u8,
+    nvme_offload_dir: ?[]const u8,
+) !?[]const u8 {
+    const dir = try nvme_pager.resolveNvmeDir(moe_ssd_cache, nvme_offload_dir);
+    return try resolveMoeSsdCacheDir(io, dir);
+}
+
 fn resolveMoeSsdCacheDir(io: std.Io, moe_ssd_cache: ?[]const u8) !?[]const u8 {
     const dir = moe_ssd_cache orelse return null;
     if (dir.len == 0) return error.InvalidArgs;
@@ -708,6 +718,7 @@ pub const CommonServeOpts = struct {
     wmma_mode: util_mod.common.WmmaMode = .auto,
     spill_dir: ?[]const u8 = null,
     moe_ssd_cache: ?[]const u8 = null,
+    nvme_offload_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
@@ -1278,7 +1289,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
-    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null or c.spill_dir != null or c.ram_budget_mb > 0) {
+    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null or c.nvme_offload_dir != null or c.spill_dir != null or c.ram_budget_mb > 0) {
         try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir / --ram-budget-mb are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
@@ -2051,7 +2062,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         return error.OutOfMemory;
     }
     const non_inc_env_set = (std.c.getenv("HIX2_MOE_NON_INCLUSIVE") != null);
-    const moe_non_inclusive_opt: ?bool = if (!non_inc_env_set and offload_plan.moe_offload_vram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) blk_inc: {
+    const moe_non_inclusive_opt: ?bool = if (!non_inc_env_set and offload_plan.moe_offload_vram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) blk_inc: {
         const offloaded_experts = full_w -| off_weights;
         const host_emb_b: u64 = if (placement.host_embed) pack_info.embed_bytes else 0;
         const ple_ram_b: u64 = qwen4_runner.weights.estimateAutoPleRamBytes(pack_info.ple_ngram_bytes, offloaded_experts);
@@ -2064,7 +2075,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     if (moe_non_inclusive_opt == @as(?bool, false)) {
         try out.print("[hix2-serve] qwen4 auto-enabled inclusive MoE RAM backing (zero D2H eviction + dual-stage prefill)\n", .{});
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) {
         const non_inc = moe_non_inclusive_opt orelse util_mod.env.isMoeNonInclusiveEnabled();
         const q4_min_slots = @max(@as(usize, 1), @as(usize, @intCast(pack_info.mc.allocMoeTopk())));
         const offloaded_experts = full_w -| off_weights;
@@ -2239,8 +2250,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
-        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache) else null,
-        .moe_ssd_offload = if (c.moe_ssd_cache != null) true else null,
+        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveEffectiveNvmeOffloadDir(c.io, c.moe_ssd_cache, c.nvme_offload_dir) else null,
+        .moe_ssd_offload = if (c.moe_ssd_cache != null or c.nvme_offload_dir != null) true else null,
         .moe_non_inclusive = moe_non_inclusive_opt,
         .moe_lookahead = true,
         .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
@@ -2438,7 +2449,7 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     const opts = opts_in.common;
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache, "hy41", out);
+    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache orelse opts.nvme_offload_dir, "hy41", out);
     if (opts.backend_kind != .kfd_aql) {
         try out.print("Error: hy41 production serving supports only KFD/AQL backend (got {s})\n", .{@tagName(opts.backend_kind)});
         return error.UnsupportedBackend;
@@ -2538,7 +2549,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "deepseek41", out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache orelse c.nvme_offload_dir, "deepseek41", out);
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: deepseek41 serving requires --model <dir|repo|pack>\n", .{});
@@ -3009,7 +3020,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     }
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "lfm3", out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache orelse c.nvme_offload_dir, "lfm3", out);
     const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
     const lfm3_cu_count: u32 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].simd_count > 0)
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
@@ -3687,7 +3698,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache, "muse_glimmer", out);
+    try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache orelse c.nvme_offload_dir, "muse_glimmer", out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: muse_glimmer serving requires --model <dir|repo|file>\n", .{});
         return error.InvalidArgs;
@@ -3994,6 +4005,7 @@ pub const ModernBertServeOpts = struct {
     moe_token_alpha_explicit: bool = false,
     moe_adaptive_skip: moe_adaptive_skip.MoeAdaptiveSkipMode = .off,
     moe_ssd_cache: ?[]const u8 = null,
+    nvme_offload_dir: ?[]const u8 = null,
     cpu_threads: usize = 0,
     serve_host: []const u8,
     serve_port: u16,
@@ -4067,7 +4079,7 @@ pub fn runModernBertServe(opts: ModernBertServeOpts, out: anytype) !void {
     try rejectMistral5OnlyServeOpts(opts.no_vision, opts.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache, "modernbert", out);
+    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache orelse opts.nvme_offload_dir, "modernbert", out);
     const pfp = opts.pack_file_path orelse {
         try out.print("Error: modernbert serving requires --model <dir|repo>\n", .{});
         return error.InvalidArgs;
@@ -4226,7 +4238,7 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.moe_offload_pct != null or c.moe_ssd_cache != null or c.spill_dir != null or c.kv_host_tokens > 0) {
+    if (c.moe_offload_pct != null or c.moe_ssd_cache != null or c.nvme_offload_dir != null or c.spill_dir != null or c.kv_host_tokens > 0) {
         try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir / --kv-host-tokens are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
@@ -4647,7 +4659,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         });
         return error.OutOfMemory;
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) {
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
         const offloaded_experts = full_weights -| off_weights;
         const needed_ram = try requiredMoeOffloadRamBytesPlanned(
@@ -4680,8 +4692,8 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         if (m5_chunk_auto and ecfg.max_chunk < 4096) {
             ecfg.max_chunk = 4096;
         }
-        ecfg.moe_ssd_cache_dir = try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache);
-        ecfg.moe_ssd_offload = if (c.moe_ssd_cache != null) true else null;
+        ecfg.moe_ssd_cache_dir = try resolveEffectiveNvmeOffloadDir(c.io, c.moe_ssd_cache, c.nvme_offload_dir);
+        ecfg.moe_ssd_offload = if (c.moe_ssd_cache != null or c.nvme_offload_dir != null) true else null;
         try out.print("[hix2-serve] mistral5 auto-enabled MoeExpertPager (moe_offload_vram_mb={d} ram_mb={d} spill={s} TP={d})\n", .{
             ecfg.moe_offload_vram_mb,
             ecfg.moe_offload_ram_mb,
@@ -5368,7 +5380,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             sizing.max_seq_len,
         });
     }
-    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null and c.nvme_offload_dir == null) {
         const offloaded_experts = placement.full_weights_per_rank -| placement.offloaded_per_rank;
         const ink_min_slots = (expert_pager.MoeOffloadConfig{}).min_slots_per_layer;
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
@@ -5466,8 +5478,8 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
-        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache) else null,
-        .moe_ssd_offload = if (c.moe_ssd_cache != null) true else null,
+        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveEffectiveNvmeOffloadDir(c.io, c.moe_ssd_cache, c.nvme_offload_dir) else null,
+        .moe_ssd_offload = if (c.moe_ssd_cache != null or c.nvme_offload_dir != null) true else null,
         .moe_lookahead = true,
         .host_embed = placement.host_embed,
         .dspark_max_reqs = placement.dspark_max_reqs,
@@ -6553,6 +6565,25 @@ test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file
         }, &ew),
     );
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "--moe-ssd-cache") != null);
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(
+        error.InvalidArgs,
+        runModernBertServe(.{
+            .allocator = std.testing.allocator,
+            .io = std.testing.io,
+            .pack_file_path = null,
+            .tokenizer_path = null,
+            .served_model_name = "mb",
+            .active_model_cfg = model_config.defaultsForArch(.modernbert),
+            .default_eos_id = null,
+            .nvme_offload_dir = "/tmp/nvme",
+            .serve_host = "127.0.0.1",
+            .serve_port = 0,
+            .run_test_server = false,
+            .run_serve = false,
+        }, &ew),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "modernbert") != null);
 }
 
 test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects unsupported overrides" {
@@ -6653,6 +6684,12 @@ test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects
     c_ssd.moe_ssd_cache = "/tmp/ssd";
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_ssd }, &ew));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "hy41") != null);
+
+    var c_nvme = base_common;
+    c_nvme.nvme_offload_dir = "/tmp/nvme";
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_nvme }, &ew));
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "hy41") != null);
 
     var c_test_srv = base_common;
@@ -7325,6 +7362,25 @@ test "computeQwen4PpStageKvBlocks fails closed when stage VRAM cannot hold full 
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(350, 100, 50, 12, 10, 4, 16));
     // Fixed overhead exceeds VRAM -> OutOfMemory.
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(100, 80, 50, 10, 10, 1, 16));
+}
+
+test "resolveEffectiveNvmeOffloadDir reconciles --nvme-offload and --moe-ssd-cache" {
+    const t = std.testing;
+    const io = t.io;
+    try t.expect((try resolveEffectiveNvmeOffloadDir(io, null, null)) == null);
+    try t.expectError(error.ConflictingNvmeOffloadDirs, resolveEffectiveNvmeOffloadDir(io, "/tmp/a", "/tmp/b"));
+    const tmp = try util_mod.common.createPrivateTmpDir(t.allocator, "hix2_nvme_cli");
+    defer {
+        if (t.allocator.dupeSentinel(u8, tmp, 0)) |z| {
+            defer t.allocator.free(z);
+            util_mod.common.rmdirZ(z.ptr);
+        } else |_| {}
+        t.allocator.free(tmp);
+    }
+    const got = (try resolveEffectiveNvmeOffloadDir(io, null, tmp)).?;
+    try t.expectEqualStrings(tmp, got);
+    const same = (try resolveEffectiveNvmeOffloadDir(io, tmp, tmp)).?;
+    try t.expectEqualStrings(tmp, same);
 }
 
 test {

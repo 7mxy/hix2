@@ -12,6 +12,7 @@ const prof_mod = @import("../../sched/prof.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const visit_ops = @import("visit_ops.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 
 const SEED_BASE: u64 = decode.SEED_BASE;
 pub const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
@@ -127,6 +128,7 @@ pub const Phase3Kernels = struct {
     moe_router_logits: ?hal.KernelDesc = null,
     moe_router_logits_bm64: ?hal.KernelDesc = null,
     moe_router_select: ?hal.KernelDesc = null,
+    hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
 };
 
 pub fn loadPhase3KernelsForDev(
@@ -204,6 +206,7 @@ pub fn loadPhase3KernelsForDev(
         .hi2_moe = try device.getKernel(bdec_mod, "hix2_batched_hi2_moe"),
         .batched_dense_multi = try device.getKernel(common_mod, "hix2_batched_dense_multi"),
         .batched_softcap_argmax = try device.getKernel(common_mod, "hix2_batched_softcap_argmax"),
+        .hi2_v7 = if (dev_idx == 0) hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir) else null,
     };
 }
 
@@ -1096,6 +1099,24 @@ fn submitVisitMoEA8PrefillEx(
     count: usize,
     first_opts: hal.DispatchOpts,
 ) !void {
+    if (m.expert_format == .hi2blob7_v7) {
+        const H = cfg.hidden_size;
+        const top_k = cfg.num_experts_per_tok;
+        const tk_usize: usize = @intCast(top_k);
+        const rids_len = count * tk_usize;
+        const rids_buf = if (rids_len <= m.host_rids.len) m.host_rids[0..rids_len] else try m.allocator.alloc(u32, rids_len);
+        defer if (rids_len > m.host_rids.len) m.allocator.free(rids_buf);
+        try m.device.submitBarrier(q, &.{}, sig);
+        try m.device.waitSignal(q, sig, 10_000_000_000);
+        const byte_off = ws.router_ids_s.offset + row_offset * tk_usize * @sizeOf(u32);
+        try m.device.copyD2H(std.mem.sliceAsBytes(rids_buf), ws.arena.buf, byte_off);
+        const ve = PagerMod.VISIT_TABLE[v];
+        const ln2_off_va = ws.ln2_s.va + @as(u64, row_offset) * H * @sizeOf(u16);
+        const exp_out_off_va = ws.expert_outs_s.va + @as(u64, row_offset) * top_k * H * @sizeOf(u16);
+        try m.dispatchMoeLayerV7(q, ve.layer_idx, rids_buf, ln2_off_va, ws.gu_s.va, exp_out_off_va, first_opts);
+        return;
+    }
+
     if (m.expert_pager) |*ep| {
         const H = cfg.hidden_size;
         const top_k = cfg.num_experts_per_tok;

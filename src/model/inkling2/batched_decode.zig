@@ -12,6 +12,18 @@ const aql_graph = @import("../../hal/aql_graph.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const visit_ops = @import("visit_ops.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
+const hi2_v7_pack = @import("hi2_v7_pack.zig");
+
+/// Returns true when batched decode may capture/replay AQL graphs.
+/// HI2 v7 MoE dispatch reads router IDs back to host between layers, so it must
+/// bypass graph capture rather than recording `waitSignal` inside a capture.
+pub fn shouldUseBatchedGraphs(
+    enable_graphs: bool,
+    batch_size: usize,
+    expert_format: hi2_v7_pack.Inkling2ExpertFormat,
+) bool {
+    return enable_graphs and (batch_size <= 32) and (expert_format != .hi2blob7_v7);
+}
 
 const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
 const EXPERT_MOD: usize = decode.EXPERT_MOD;
@@ -1187,6 +1199,19 @@ fn submitVisitD2ToMoE(
     const lay = &m.layer_descs[ve.layer_idx];
     const emod = lay.expert_mod;
 
+    if (m.expert_format == .hi2blob7_v7) {
+        const b_usize: usize = @intCast(B);
+        const tk_usize: usize = @intCast(top_k);
+        const rids_len = b_usize * tk_usize;
+        const rids_buf = if (rids_len <= m.host_rids.len) m.host_rids[0..rids_len] else try m.allocator.alloc(u32, rids_len);
+        defer if (rids_len > m.host_rids.len) m.allocator.free(rids_buf);
+        try m.device.submitBarrier(q, &.{}, sig);
+        try m.device.waitSignal(q, sig, 10_000_000_000);
+        try m.device.copyD2H(std.mem.sliceAsBytes(rids_buf), ws.arena.buf, ws.router_ids_s.offset);
+        try m.dispatchMoeLayerV7(q, ve.layer_idx, rids_buf, ws.ln2_s.va, ws.gu_s.va, ws.expert_outs_s.va, .{ .barrier = true });
+        return;
+    }
+
     if (m.expert_pager) |*ep| {
         const b_usize: usize = @intCast(B);
         const tk_usize: usize = @intCast(top_k);
@@ -1533,10 +1558,10 @@ fn runBatchedDecodeStepCore(
         }
     }
 
-    var use_graphs = workspaces[0].enable_graphs and (B_usize <= 32);
+    var use_graphs = shouldUseBatchedGraphs(workspaces[0].enable_graphs, B_usize, models[0].expert_format);
     var any_pager = (models[0].expert_pager != null);
     for (1..w) |r| {
-        if (!workspaces[r].enable_graphs) use_graphs = false;
+        if (!workspaces[r].enable_graphs or models[r].expert_format == .hi2blob7_v7) use_graphs = false;
         if (models[r].expert_pager != null) any_pager = true;
     }
     const use_split_graphs = use_graphs and any_pager;
@@ -2384,4 +2409,13 @@ test "advanceVisitPreCounters tracks loop_start, messages, and boundary determin
     advanceVisitPreCounters(cfg.loop_start, 1, &n_blocks, &n_pre, &n_prev);
     try std.testing.expectEqual(@as(u32, 1), n_pre);
     try std.testing.expectEqual(@as(u32, 2), n_blocks);
+}
+
+test "shouldUseBatchedGraphs disables graph capture for HI2 v7 MoE host router sync" {
+    try std.testing.expect(shouldUseBatchedGraphs(true, 1, .hi2blob1_legacy));
+    try std.testing.expect(shouldUseBatchedGraphs(true, 32, .hi2blob1_legacy));
+    try std.testing.expect(!shouldUseBatchedGraphs(true, 33, .hi2blob1_legacy));
+    try std.testing.expect(!shouldUseBatchedGraphs(false, 1, .hi2blob1_legacy));
+    try std.testing.expect(!shouldUseBatchedGraphs(true, 1, .hi2blob7_v7));
+    try std.testing.expect(!shouldUseBatchedGraphs(true, 32, .hi2blob7_v7));
 }

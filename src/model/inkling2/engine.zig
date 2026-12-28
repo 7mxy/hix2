@@ -579,6 +579,11 @@ pub const ContinuousBatchEngine = struct {
         );
         errdefer m.deinit();
 
+        if (m.expert_format == .hi2blob7_v7) {
+            const v7k = p3_k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+            m.attachHi2V7Kernels(v7k);
+        }
+
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
         errdefer p_ws.deinit(device);
 
@@ -828,6 +833,11 @@ pub const ContinuousBatchEngine = struct {
             ec.host_embed,
         );
         errdefer m.deinit();
+
+        if (m.expert_format == .hi2blob7_v7) {
+            const v7k = p3_k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+            m.attachHi2V7Kernels(v7k);
+        }
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
         errdefer p_ws.deinit(device);
@@ -3562,7 +3572,7 @@ pub const ContinuousBatchEngine = struct {
                     solo_sl.last_tok = final_tok;
                     try self.recordCompletedRequest(solo_si, final_tok);
                 }
-            } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and self.m.expert_format != .hi2blob7_v7 and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);

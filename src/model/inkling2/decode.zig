@@ -9,6 +9,8 @@ const cfg = @import("config.zig").Inkling2Config;
 const test_utils = @import("test_utils.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
+const hi2_v7_pack = @import("hi2_v7_pack.zig");
 const inkling2_expert_pager = @import("expert_pager.zig");
 const tp_policy = @import("../../sched/tp_policy.zig");
 pub const sharding = @import("sharding.zig");
@@ -337,6 +339,14 @@ pub const MegaModel = struct {
     is_real_weights: bool = false,
     has_host_weights: bool = true,
     has_split_w13: bool = false,
+    expert_format: hi2_v7_pack.Inkling2ExpertFormat = .hi2blob1_legacy,
+    hi2_v7_k: ?hi2_v7_loader.Hi2V7Kernels = null,
+    hi2_v7_w13: [cfg.num_hidden_layers][]hi2_v7_loader.Hi2V7Mat = @splat(&.{}),
+    hi2_v7_w2: [cfg.num_hidden_layers][]hi2_v7_loader.Hi2V7Mat = @splat(&.{}),
+    hi2_v7_x_i8_va: u64 = 0,
+    hi2_v7_x_sc_va: u64 = 0,
+    hi2_v7_f32_scratch_va: u64 = 0,
+    hi2_v7_f32_scratch_bytes: usize = 0,
     moe_prefill_fp16: bool = false,
     vocab_size: u32 = VOCAB_SIZE,
     padded_vocab_size: u32 = VOCAB_SIZE,
@@ -1197,6 +1207,86 @@ pub const MegaModel = struct {
         }
     }
 
+    pub fn attachHi2V7Kernels(self: *MegaModel, k: hi2_v7_loader.Hi2V7Kernels) void {
+        self.hi2_v7_k = k;
+    }
+
+    pub fn dispatchExpertProj(
+        self: *const MegaModel,
+        q: hal.QueueHandle,
+        layer_idx: usize,
+        expert_idx: usize,
+        is_w2: bool,
+        x_raw_va: u64,
+        x_i8_va: u64,
+        x_sc_va: u64,
+        out_va: u64,
+        f32_scratch_va: u64,
+        f32_scratch_bytes: usize,
+        m_tokens: u32,
+        out_f32: bool,
+        use_slc: bool,
+        opts: hal.DispatchOpts,
+    ) !void {
+        if (self.expert_format != .hi2blob7_v7) return error.UnsupportedExpertFormat;
+        const k = self.hi2_v7_k orelse return error.MissingHi2V7Kernels;
+        if (layer_idx >= cfg.num_hidden_layers) return error.InvalidLayerIndex;
+        const list = if (is_w2) self.hi2_v7_w2[layer_idx] else self.hi2_v7_w13[layer_idx];
+        if (expert_idx >= list.len) return error.InvalidExpertIndex;
+        return hi2_v7_pack.dispatchExpertProjV7(
+            self.device,
+            q,
+            k,
+            list[expert_idx],
+            x_raw_va,
+            x_i8_va,
+            x_sc_va,
+            out_va,
+            f32_scratch_va,
+            f32_scratch_bytes,
+            m_tokens,
+            out_f32,
+            use_slc,
+            opts,
+        );
+    }
+
+    pub fn dispatchMoeLayerV7(
+        self: *const MegaModel,
+        q: hal.QueueHandle,
+        layer_idx: usize,
+        rids_host: []const u32,
+        ln2_va: u64,
+        gu_va: u64,
+        exp_outs_va: u64,
+        first_opts: hal.DispatchOpts,
+    ) !void {
+        if (self.expert_format != .hi2blob7_v7) return error.UnsupportedExpertFormat;
+        const k = self.hi2_v7_k orelse return error.MissingHi2V7Kernels;
+        if (layer_idx >= cfg.num_hidden_layers) return error.InvalidLayerIndex;
+        return hi2_v7_pack.dispatchMoeExpertsV7(
+            self.device,
+            q,
+            k,
+            self.hi2_v7_w13[layer_idx],
+            self.hi2_v7_w2[layer_idx],
+            rids_host,
+            ln2_va,
+            gu_va,
+            exp_outs_va,
+            self.hi2_v7_x_i8_va,
+            self.hi2_v7_x_sc_va,
+            self.hi2_v7_f32_scratch_va,
+            self.hi2_v7_f32_scratch_bytes,
+            cfg.num_experts_per_tok,
+            cfg.hidden_size,
+            self.inter_local,
+            cfg.mlp_gate_softcap,
+            cfg.mlp_up_softcap,
+            first_opts,
+        );
+    }
+
     fn uploadStreamEntry(
         self: *MegaModel,
         stream: *hix2pack.Hix2PackStream,
@@ -1207,20 +1297,99 @@ pub const MegaModel = struct {
         return (try self.arena.allocUpload(self.device, bytes, 64)).va;
     }
 
+    const UploadedF16SymI8 = struct { fp16_va: u64, i8s: DenseSymI8Vas };
+    const UploadedF32SymI8 = struct { f32_va: u64, i8s: DenseSymI8Vas };
+
+    fn uploadDenseSymI8F16Bytes(
+        self: *MegaModel,
+        bytes: []align(64) const u8,
+        rows: usize,
+        cols: usize,
+    ) !UploadedF16SymI8 {
+        const sl = std.mem.bytesAsSlice(u16, bytes);
+        if (sl.len != rows * cols) return error.ShapeMismatch;
+        const fp16_va = (try self.arena.allocUpload(self.device, bytes, 64)).va;
+        const i8s = try uploadDenseSymI8(self.allocator, &self.arena, self.device, sl, rows, cols);
+        return .{ .fp16_va = fp16_va, .i8s = i8s };
+    }
+
+    fn uploadDenseSymI8F32Bytes(
+        self: *MegaModel,
+        bytes: []align(64) const u8,
+        rows: usize,
+        cols: usize,
+    ) !UploadedF32SymI8 {
+        const sl = std.mem.bytesAsSlice(f32, bytes);
+        if (sl.len != rows * cols) return error.ShapeMismatch;
+        const f32_va = (try self.arena.allocUpload(self.device, bytes, 64)).va;
+        const i8s = try uploadDenseF32SymI8(self.allocator, &self.arena, self.device, sl, rows, cols);
+        return .{ .f32_va = f32_va, .i8s = i8s };
+    }
+
+    fn uploadRowSliceU16SymI8Bytes(
+        self: *MegaModel,
+        bytes: []align(64) const u8,
+        total_rows: usize,
+        row_lo: usize,
+        row_cnt: usize,
+        pad_rows: usize,
+        cols: usize,
+    ) !UploadedF16SymI8 {
+        const sl = std.mem.bytesAsSlice(u16, bytes);
+        if (sl.len != total_rows * cols) return error.ShapeMismatch;
+        const raw_slice = sl[row_lo * cols ..][0 .. row_cnt * cols];
+        const up = if (pad_rows == row_cnt) raw_slice else try padF16RowsAlloc(self.allocator, raw_slice, row_cnt, pad_rows, cols);
+        defer if (pad_rows != row_cnt) self.allocator.free(up);
+        const fp16_va = (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(up), 64)).va;
+        const i8s = try uploadDenseSymI8(self.allocator, &self.arena, self.device, up, pad_rows, cols);
+        return .{ .fp16_va = fp16_va, .i8s = i8s };
+    }
+
+    fn uploadColSliceU16SymI8Bytes(
+        self: *MegaModel,
+        bytes: []align(64) const u8,
+        rows: usize,
+        total_cols: usize,
+        col_lo: usize,
+        col_cnt: usize,
+    ) !UploadedF16SymI8 {
+        const sl = std.mem.bytesAsSlice(u16, bytes);
+        if (sl.len != rows * total_cols) return error.ShapeMismatch;
+        const up = if (col_cnt == total_cols and col_lo == 0) sl else try sliceColMajorRowsF16(self.allocator, sl, rows, total_cols, col_lo, col_cnt);
+        defer if (col_cnt != total_cols or col_lo != 0) self.allocator.free(up);
+        const fp16_va = (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(up), 64)).va;
+        const i8s = try uploadDenseSymI8(self.allocator, &self.arena, self.device, up, rows, col_cnt);
+        return .{ .fp16_va = fp16_va, .i8s = i8s };
+    }
+
+    fn uploadHeadConvF32Bytes(
+        self: *MegaModel,
+        bytes: []align(64) const u8,
+        kv_ch: usize,
+        kv_ch_lo: usize,
+        kv_ch_loc: usize,
+        is_sliding: bool,
+    ) !u64 {
+        const sl = std.mem.bytesAsSlice(f32, bytes);
+        if (sl.len != 4 * kv_ch) return error.ShapeMismatch;
+        if (kv_ch_loc == kv_ch and kv_ch_lo == 0) {
+            return (try self.arena.allocUpload(self.device, bytes, 64)).va;
+        }
+        const up = try sliceHeadConvF32Alloc(self.allocator, sl, kv_ch, kv_ch_lo, kv_ch_loc, is_sliding);
+        defer self.allocator.free(up);
+        return (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(up), 64)).va;
+    }
+
     fn uploadStreamDenseSymI8F16(
         self: *MegaModel,
         stream: *hix2pack.Hix2PackStream,
         name: []const u8,
         rows: usize,
         cols: usize,
-    ) !struct { fp16_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF16SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
-        const sl = std.mem.bytesAsSlice(u16, bytes);
-        if (sl.len != rows * cols) return error.ShapeMismatch;
-        const fp16_va = (try self.arena.allocUpload(self.device, bytes, 64)).va;
-        const i8s = try uploadDenseSymI8(self.allocator, &self.arena, self.device, sl, rows, cols);
-        return .{ .fp16_va = fp16_va, .i8s = i8s };
+        return self.uploadDenseSymI8F16Bytes(bytes, rows, cols);
     }
 
     fn uploadStreamDenseSymI8F32(
@@ -1229,14 +1398,10 @@ pub const MegaModel = struct {
         name: []const u8,
         rows: usize,
         cols: usize,
-    ) !struct { f32_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF32SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
-        const sl = std.mem.bytesAsSlice(f32, bytes);
-        if (sl.len != rows * cols) return error.ShapeMismatch;
-        const f32_va = (try self.arena.allocUpload(self.device, bytes, 64)).va;
-        const i8s = try uploadDenseF32SymI8(self.allocator, &self.arena, self.device, sl, rows, cols);
-        return .{ .f32_va = f32_va, .i8s = i8s };
+        return self.uploadDenseSymI8F32Bytes(bytes, rows, cols);
     }
 
     fn uploadStreamRowSliceU16SymI8(
@@ -1248,17 +1413,10 @@ pub const MegaModel = struct {
         row_cnt: usize,
         pad_rows: usize,
         cols: usize,
-    ) !struct { fp16_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF16SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
-        const sl = std.mem.bytesAsSlice(u16, bytes);
-        if (sl.len != total_rows * cols) return error.ShapeMismatch;
-        const raw_slice = sl[row_lo * cols ..][0 .. row_cnt * cols];
-        const up = if (pad_rows == row_cnt) raw_slice else try padF16RowsAlloc(self.allocator, raw_slice, row_cnt, pad_rows, cols);
-        defer if (pad_rows != row_cnt) self.allocator.free(up);
-        const fp16_va = (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(up), 64)).va;
-        const i8s = try uploadDenseSymI8(self.allocator, &self.arena, self.device, up, pad_rows, cols);
-        return .{ .fp16_va = fp16_va, .i8s = i8s };
+        return self.uploadRowSliceU16SymI8Bytes(bytes, total_rows, row_lo, row_cnt, pad_rows, cols);
     }
 
     fn uploadStreamColSliceU16SymI8(
@@ -1269,16 +1427,10 @@ pub const MegaModel = struct {
         total_cols: usize,
         col_lo: usize,
         col_cnt: usize,
-    ) !struct { fp16_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF16SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
-        const sl = std.mem.bytesAsSlice(u16, bytes);
-        if (sl.len != rows * total_cols) return error.ShapeMismatch;
-        const up = if (col_cnt == total_cols and col_lo == 0) sl else try sliceColMajorRowsF16(self.allocator, sl, rows, total_cols, col_lo, col_cnt);
-        defer if (col_cnt != total_cols or col_lo != 0) self.allocator.free(up);
-        const fp16_va = (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(up), 64)).va;
-        const i8s = try uploadDenseSymI8(self.allocator, &self.arena, self.device, up, rows, col_cnt);
-        return .{ .fp16_va = fp16_va, .i8s = i8s };
+        return self.uploadColSliceU16SymI8Bytes(bytes, rows, total_cols, col_lo, col_cnt);
     }
 
     fn uploadStreamSliceBytes(
@@ -1306,14 +1458,7 @@ pub const MegaModel = struct {
     ) !u64 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
-        const sl = std.mem.bytesAsSlice(f32, bytes);
-        if (sl.len != 4 * kv_ch) return error.ShapeMismatch;
-        if (kv_ch_loc == kv_ch and kv_ch_lo == 0) {
-            return (try self.arena.allocUpload(self.device, bytes, 64)).va;
-        }
-        const up = try sliceHeadConvF32Alloc(self.allocator, sl, kv_ch, kv_ch_lo, kv_ch_loc, is_sliding);
-        defer self.allocator.free(up);
-        return (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(up), 64)).va;
+        return self.uploadHeadConvF32Bytes(bytes, kv_ch, kv_ch_lo, kv_ch_loc, is_sliding);
     }
 
     fn computePackLlmArenaBytes(
@@ -1330,16 +1475,17 @@ pub const MegaModel = struct {
         strip_legacy_i8: bool,
         offload_moe: bool,
         host_embed: bool,
-    ) usize {
+    ) !usize {
         _ = vocab_size;
         const meta = stream.header.meta;
+        const is_v7 = hi2_v7_pack.hasHi2V7Experts(stream);
         const n_exp: usize = if (meta.n_experts > 0) meta.n_experts else cfg.n_routed_experts;
         const inter_glob: usize = if (meta.intermediate_size > 0) meta.intermediate_size else cfg.intermediate_size;
         var static_bytes: usize = 0;
         var dense_i8_bytes: usize = 0;
         for (stream.entries) |e| {
             if (std.mem.startsWith(u8, e.name, "vis.") or std.mem.startsWith(u8, e.name, "mtp.")) continue;
-            if (host_embed and std.mem.eql(u8, e.name, "embed_tokens.weight")) continue;
+            if (host_embed and (std.mem.eql(u8, e.name, "embed_tokens.weight") or (is_v7 and (std.mem.eql(u8, e.name, "model.llm.embed.weight") or std.mem.eql(u8, e.name, "model.language_model.embed_tokens.weight") or std.mem.eql(u8, e.name, "model.llm.embed.hi2v7blob"))))) continue;
             const raw_len: usize = @intCast(e.byte_len);
             const is_sharded_dense =
                 std.mem.endsWith(u8, e.name, ".w_q") or
@@ -1355,8 +1501,10 @@ pub const MegaModel = struct {
                 std.mem.endsWith(u8, e.name, "_msg_wd") or
                 std.mem.endsWith(u8, e.name, "_msg_wf") or
                 std.mem.endsWith(u8, e.name, "_msg_wg");
+            const is_lm_head = std.mem.eql(u8, e.name, "lm_head.weight") or
+                (is_v7 and (std.mem.eql(u8, e.name, "model.llm.unembed.weight") or std.mem.eql(u8, e.name, "model.llm.unembed.hi2v7blob") or std.mem.eql(u8, e.name, "lm_head.hi2v7blob")));
 
-            if (std.mem.eql(u8, e.name, "lm_head.weight")) {
+            if (is_lm_head) {
                 static_bytes += std.mem.alignForward(usize, @as(usize, vocab_local) * cfg.hidden_size * @sizeOf(u16), 64) + 128;
             } else if (std.mem.endsWith(u8, e.name, ".w1.hi2blob") or std.mem.endsWith(u8, e.name, ".w3.hi2blob")) {
                 if (!offload_moe) {
@@ -1369,8 +1517,29 @@ pub const MegaModel = struct {
                     const scaled = (eff_len * @as(usize, tp_k_pad)) / inter_glob + 256 * 1024;
                     static_bytes += std.mem.alignForward(usize, scaled, 64);
                 }
+            } else if (std.mem.endsWith(u8, e.name, ".hi2v7blob")) {
+                if (std.mem.startsWith(u8, e.name, "L") and std.mem.indexOf(u8, e.name, ".moe.e") != null) {
+                    if (!offload_moe) {
+                        static_bytes += std.mem.alignForward(usize, raw_len + 1024, 256);
+                    }
+                } else {
+                    // Size decoded FP16 (+ sym-I8 shadow) from exact HI2BLOB7 header dimensions.
+                    const dec = try hi2_v7_pack.denseHi2V7DecodedBytes(stream, &e);
+                    const is_embed_blob = std.mem.eql(u8, e.name, "model.llm.embed.hi2v7blob") or
+                        std.mem.eql(u8, e.name, "embed_tokens.hi2v7blob");
+                    static_bytes += dec.fp16_bytes;
+                    if (!is_embed_blob) {
+                        dense_i8_bytes += dec.i8_bytes;
+                    }
+                }
             } else if (is_sharded_dense or std.mem.endsWith(u8, e.name, ".q_scale") or std.mem.endsWith(u8, e.name, ".rel_scale") or std.mem.endsWith(u8, e.name, ".k_conv_w") or std.mem.endsWith(u8, e.name, ".v_conv_w")) {
                 static_bytes += std.mem.alignForward(usize, (raw_len + tp_world - 1) / tp_world + 8192, 64);
+            } else if (is_v7 and (e.dtype == .bf16 or e.dtype == .f16)) {
+                // Allow headroom for BF16/F16 -> F32 promotion and router F16 shadow.
+                static_bytes += std.mem.alignForward(usize, raw_len * 2 + 128, 64);
+                if (std.mem.startsWith(u8, e.name, "model.llm.layers.") or std.mem.startsWith(u8, e.name, "model.language_model.layers.")) {
+                    dense_i8_bytes += std.mem.alignForward(usize, raw_len + 4096, 64);
+                }
             } else {
                 static_bytes += std.mem.alignForward(usize, raw_len, 64) + 128;
             }
@@ -1389,8 +1558,15 @@ pub const MegaModel = struct {
         }
         const pager_bytes = PagerMod.KvConvPager.requiredArenaBytesWithHeads(kv_mode, num_seqs, blocks_per_visit, max_seq_len, nkv_loc);
         const expert_desc_bytes: usize = cfg.num_hidden_layers * 3 * n_exp * @sizeOf(abi.Hix2Hi2ExpertDesc) + 64 * 1024;
+        const hi2_v7_scratch_bytes: usize = if (is_v7)
+            std.mem.alignForward(usize, @max(@as(usize, cfg.hidden_size), inter_glob), 64) +
+                64 +
+                std.mem.alignForward(usize, @max(2 * inter_glob, @as(usize, cfg.hidden_size)) * @sizeOf(f32), 64) +
+                256
+        else
+            0;
         const scratch_bytes: usize = @as(usize, vocab_local) * @sizeOf(f32) * 2 + 48 * 1024 * 1024;
-        return static_bytes + dense_i8_bytes + pager_bytes + expert_desc_bytes + scratch_bytes;
+        return static_bytes + dense_i8_bytes + pager_bytes + expert_desc_bytes + hi2_v7_scratch_bytes + scratch_bytes;
     }
 
     pub fn initFromPack(
@@ -1552,8 +1728,23 @@ pub const MegaModel = struct {
         const kv_ch = nkv * D;
         const nh_sink_pad: usize = (nh + 3) & ~@as(usize, 3);
         const max_splits: u32 = 256;
-        const emb_entry = stream.getEntry("embed_tokens.weight") orelse return error.MissingEntry;
-        const padded_vocab: u32 = @intCast(emb_entry.shape[0]);
+        const expert_format = hi2_v7_pack.detectExpertFormat(&stream);
+        const is_v7 = (expert_format == .hi2blob7_v7);
+        if (is_v7) {
+            if (tp_world > 1) return error.UnsupportedHi2V7TpSharding;
+            if (moe_offload != null) return error.UnsupportedHi2V7Offload;
+        }
+        const padded_vocab: u32 = if (!is_v7)
+            @intCast((stream.getEntry("embed_tokens.weight") orelse return error.MissingEntry).shape[0])
+        else
+            try hi2_v7_pack.staticRowCount(
+                allocator,
+                &stream,
+                true,
+                "embed_tokens.weight",
+                &.{ "model.llm.embed.weight", "model.language_model.embed_tokens.weight" },
+                &.{ "model.llm.embed.hi2v7blob", "embed_tokens.hi2v7blob" },
+            );
         const n_exp: usize = if (meta.n_experts > 0) meta.n_experts else cfg.n_routed_experts;
         const has_split_w13: bool = (meta.flags & 4) != 0;
         const pack_single_copy: bool = (meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
@@ -1562,7 +1753,7 @@ pub const MegaModel = struct {
         const vocab_start: u32 = sh_plan.vocabStart();
         const vocab_local: u32 = sh_plan.vocabLocal();
 
-        const arena_bytes = computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_p.k_pad, vocab_local, nkv, !pack_single_copy, moe_offload != null, host_embed);
+        const arena_bytes = try computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_p.k_pad, vocab_local, nkv, !pack_single_copy, moe_offload != null, host_embed);
         var arena = try ArenaMod.VramArena.init(device, dev_idx, arena_bytes, kind);
         errdefer arena.deinit(device);
 
@@ -1607,6 +1798,7 @@ pub const MegaModel = struct {
             .is_real_weights = true,
             .has_host_weights = false,
             .has_split_w13 = has_split_w13,
+            .expert_format = expert_format,
             .moe_prefill_fp16 = moe_prefill_fp16,
             .vocab_size = vocab_size,
             .padded_vocab_size = padded_vocab,
@@ -1645,48 +1837,138 @@ pub const MegaModel = struct {
             .host_embed_buf = null,
         };
 
+        errdefer {
+            for (&self.hi2_v7_w13) |*sl| {
+                if (sl.len > 0) {
+                    allocator.free(sl.*);
+                    sl.* = &.{};
+                }
+            }
+            for (&self.hi2_v7_w2) |*sl| {
+                if (sl.len > 0) {
+                    allocator.free(sl.*);
+                    sl.* = &.{};
+                }
+            }
+        }
         errdefer if (self.host_embed_buf) |hb| {
             device.freeMem(hb);
             self.host_embed_buf = null;
         };
         if (host_embed) {
-            const emb_ent = stream.getEntry("embed_tokens.weight") orelse return error.MissingEntry;
-            const emb_len: usize = @intCast(emb_ent.byte_len);
-            const aligned_emb = std.mem.alignForward(usize, @max(emb_len, 64), 4096);
-            const hbuf = try device.allocMem(dev_idx, aligned_emb, .host_pinned);
-            self.host_embed_buf = hbuf;
-            if (hbuf.host_ptr) |hp| {
-                if (emb_len > 0) try stream.readEntryInto(emb_ent, hp[0..emb_len]);
-                if (aligned_emb > emb_len) @memset(hp[emb_len..aligned_emb], 0);
-                if (stream.drop_page_cache) stream.dropEntryPageCache(emb_ent);
+            if (!is_v7) {
+                const emb_ent = stream.getEntry("embed_tokens.weight") orelse return error.MissingEntry;
+                const emb_len: usize = @intCast(emb_ent.byte_len);
+                const aligned_emb = std.mem.alignForward(usize, @max(emb_len, 64), 4096);
+                const hbuf = try device.allocMem(dev_idx, aligned_emb, .host_pinned);
+                self.host_embed_buf = hbuf;
+                if (hbuf.host_ptr) |hp| {
+                    if (emb_len > 0) try stream.readEntryInto(emb_ent, hp[0..emb_len]);
+                    if (aligned_emb > emb_len) @memset(hp[emb_len..aligned_emb], 0);
+                    if (stream.drop_page_cache) stream.dropEntryPageCache(emb_ent);
+                } else {
+                    const emb_bytes = try stream.readEntryAlloc(allocator, "embed_tokens.weight");
+                    defer allocator.free(emb_bytes);
+                    try device.copyH2D(hbuf, 0, emb_bytes);
+                }
+                self.embed_table_va = hbuf.va;
             } else {
-                const emb_bytes = try stream.readEntryAlloc(allocator, "embed_tokens.weight");
+                const emb_bytes = try hi2_v7_pack.readStaticAsF16(
+                    allocator,
+                    &stream,
+                    true,
+                    "embed_tokens.weight",
+                    &.{ "model.llm.embed.weight", "model.language_model.embed_tokens.weight" },
+                    &.{ "model.llm.embed.hi2v7blob", "embed_tokens.hi2v7blob" },
+                    padded_vocab,
+                    H,
+                );
                 defer allocator.free(emb_bytes);
-                try device.copyH2D(hbuf, 0, emb_bytes);
+                const aligned_emb = std.mem.alignForward(usize, @max(emb_bytes.len, 64), 4096);
+                const hbuf = try device.allocMem(dev_idx, aligned_emb, .host_pinned);
+                self.host_embed_buf = hbuf;
+                if (hbuf.host_ptr) |hp| {
+                    if (emb_bytes.len > 0) @memcpy(hp[0..emb_bytes.len], emb_bytes);
+                    if (aligned_emb > emb_bytes.len) @memset(hp[emb_bytes.len..aligned_emb], 0);
+                } else {
+                    try device.copyH2D(hbuf, 0, emb_bytes);
+                }
+                self.embed_table_va = hbuf.va;
             }
-            self.embed_table_va = hbuf.va;
-        } else {
+        } else if (!is_v7) {
             self.embed_table_va = try self.uploadStreamEntry(&stream, "embed_tokens.weight");
+        } else {
+            const emb_bytes = try hi2_v7_pack.readStaticAsF16(
+                allocator,
+                &stream,
+                true,
+                "embed_tokens.weight",
+                &.{ "model.llm.embed.weight", "model.language_model.embed_tokens.weight" },
+                &.{ "model.llm.embed.hi2v7blob", "embed_tokens.hi2v7blob" },
+                padded_vocab,
+                H,
+            );
+            defer allocator.free(emb_bytes);
+            self.embed_table_va = (try self.arena.allocUpload(device, emb_bytes, 64)).va;
         }
-        self.embed_norm_w_va = try self.uploadStreamEntry(&stream, "embed_norm.weight");
-        self.final_norm_w_va = try self.uploadStreamEntry(&stream, "norm.weight");
-        self.final_ar_q_va = try self.uploadStreamEntry(&stream, "final_ar_q");
-        self.lm_head_w_va = try self.uploadStreamSliceBytes(
-            &stream,
-            "lm_head.weight",
-            @as(usize, vocab_start) * H * @sizeOf(u16),
-            @as(usize, vocab_local) * H * @sizeOf(u16),
-            @as(usize, vocab_size) * H * @sizeOf(u16),
-        );
+        if (!is_v7) {
+            self.embed_norm_w_va = try self.uploadStreamEntry(&stream, "embed_norm.weight");
+            self.final_norm_w_va = try self.uploadStreamEntry(&stream, "norm.weight");
+            self.final_ar_q_va = try self.uploadStreamEntry(&stream, "final_ar_q");
+            self.lm_head_w_va = try self.uploadStreamSliceBytes(
+                &stream,
+                "lm_head.weight",
+                @as(usize, vocab_start) * H * @sizeOf(u16),
+                @as(usize, vocab_local) * H * @sizeOf(u16),
+                @as(usize, vocab_size) * H * @sizeOf(u16),
+            );
+        } else {
+            const en_b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, "embed_norm.weight", &.{ "model.llm.embed_norm.weight", "model.language_model.embed_tokens.embed_norm.weight" });
+            defer allocator.free(en_b);
+            self.embed_norm_w_va = (try self.arena.allocUpload(device, en_b, 64)).va;
+            const fn_b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, "norm.weight", &.{ "model.llm.norm.weight", "model.language_model.norm.weight" });
+            defer allocator.free(fn_b);
+            self.final_norm_w_va = (try self.arena.allocUpload(device, fn_b, 64)).va;
+            const faq_b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, "final_ar_q", &.{ "model.llm.attn_res.output_query", "model.language_model.final_input.query" });
+            defer allocator.free(faq_b);
+            self.final_ar_q_va = (try self.arena.allocUpload(device, faq_b, 64)).va;
+            const lm_b = try hi2_v7_pack.readStaticAsF16(
+                allocator,
+                &stream,
+                true,
+                "lm_head.weight",
+                &.{"model.llm.unembed.weight"},
+                &.{ "model.llm.unembed.hi2v7blob", "lm_head.hi2v7blob" },
+                vocab_size,
+                H,
+            );
+            defer allocator.free(lm_b);
+            const lm_off = @as(usize, vocab_start) * H * @sizeOf(u16);
+            const lm_len = @as(usize, vocab_local) * H * @sizeOf(u16);
+            if (lm_b.len != @as(usize, vocab_size) * H * @sizeOf(u16) or lm_off + lm_len > lm_b.len) return error.ShapeMismatch;
+            self.lm_head_w_va = (try self.arena.allocUpload(device, lm_b[lm_off..][0..lm_len], 64)).va;
+        }
 
         {
-            const mq_bytes = try stream.readEntryAlloc(allocator, "msg_queries");
+            const mq_bytes = if (!is_v7)
+                try stream.readEntryAlloc(allocator, "msg_queries")
+            else
+                try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, "msg_queries", &.{ "model.llm.middle_cycle_cross_pass_queries", "model.language_model.message_input.query" });
             defer allocator.free(mq_bytes);
             const per_mq = 4 * H * @sizeOf(f32);
             if (mq_bytes.len != (cfg.loop_end - cfg.loop_start) * per_mq) return error.ShapeMismatch;
             for (0..(cfg.loop_end - cfg.loop_start)) |i| {
                 self.msg_query_vas[i] = (try self.arena.allocUpload(device, mq_bytes[i * per_mq ..][0..per_mq], 64)).va;
             }
+        }
+
+        if (is_v7) {
+            const x_i8_bytes = std.mem.alignForward(usize, @max(H, inter), 64);
+            const f32_bytes = std.mem.alignForward(usize, @max(2 * inter, H) * @sizeOf(f32), 64);
+            self.hi2_v7_x_i8_va = (try self.arena.alloc(x_i8_bytes, 64)).va;
+            self.hi2_v7_x_sc_va = (try self.arena.alloc(64, 64)).va;
+            self.hi2_v7_f32_scratch_va = (try self.arena.alloc(f32_bytes, 64)).va;
+            self.hi2_v7_f32_scratch_bytes = f32_bytes;
         }
 
         const desc_buf = try allocator.alloc(abi.Hix2Hi2ExpertDesc, n_exp);
@@ -1707,10 +1989,85 @@ pub const MegaModel = struct {
             const is_boundary = cfg.isBlockBoundary(@intCast(l));
             const is_loop = cfg.isLoopLayer(@intCast(l));
 
-            const attn_ar_q_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.attn_ar_q", .{l}));
-            const mlp_ar_q_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_ar_q", .{l}));
-            const attn_norm_w_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.attn_norm_w", .{l}));
-            const post_attn_norm_w_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.post_attn_norm_w", .{l}));
+            const attn_ar_q_va = if (!is_v7)
+                try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.attn_ar_q", .{l}))
+            else blk_aq: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                const alts = [_][]const u8{
+                    try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn_res.attn_query", .{l}),
+                    try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.attention_input.query", .{l}),
+                };
+                if (l == 0 and hi2_v7_pack.resolveStaticEntry(&stream, true, "L0.attn_ar_q", &alts) == null) {
+                    const z = try allocator.alloc(u8, H * @sizeOf(f32));
+                    defer allocator.free(z);
+                    @memset(z, 0);
+                    break :blk_aq (try self.arena.allocUpload(device, z, 64)).va;
+                }
+                const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.attn_ar_q", .{l}), &alts);
+                defer allocator.free(b);
+                break :blk_aq (try self.arena.allocUpload(device, b, 64)).va;
+            };
+            const mlp_ar_q_va = if (!is_v7)
+                try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_ar_q", .{l}))
+            else blk_mq: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                const alts = [_][]const u8{
+                    try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn_res.mlp_query", .{l}),
+                    try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.mlp_input.query", .{l}),
+                };
+                const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_ar_q", .{l}), &alts);
+                defer allocator.free(b);
+                break :blk_mq (try self.arena.allocUpload(device, b, 64)).va;
+            };
+            const attn_norm_w_va = if (!is_v7)
+                try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.attn_norm_w", .{l}))
+            else blk_an: {
+                if (is_sliding) {
+                    var a0: [128]u8 = undefined;
+                    var a1: [128]u8 = undefined;
+                    const alts = [_][]const u8{
+                        try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn_norm.weight", .{l}),
+                        try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.input_layernorm.weight", .{l}),
+                    };
+                    const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.attn_norm_w", .{l}), &alts);
+                    defer allocator.free(b);
+                    break :blk_an (try self.arena.allocUpload(device, b, 64)).va;
+                }
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                var a2: [128]u8 = undefined;
+                var b0: [128]u8 = undefined;
+                var b1: [128]u8 = undefined;
+                var b2: [128]u8 = undefined;
+                const g0 = [_][]const u8{
+                    try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.q_input_norm.weight", .{l}),
+                    try std.fmt.bufPrint(&a1, "model.llm.layers.{d}.k_input_norm.weight", .{l}),
+                    try std.fmt.bufPrint(&a2, "model.llm.layers.{d}.v_input_norm.weight", .{l}),
+                };
+                const g1 = [_][]const u8{
+                    try std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.q_input_layernorm.weight", .{l}),
+                    try std.fmt.bufPrint(&b1, "model.language_model.layers.{d}.k_input_layernorm.weight", .{l}),
+                    try std.fmt.bufPrint(&b2, "model.language_model.layers.{d}.v_input_layernorm.weight", .{l}),
+                };
+                const b = try hi2_v7_pack.readStaticStackedAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.attn_norm_w", .{l}), &.{ &g0, &g1 });
+                defer allocator.free(b);
+                break :blk_an (try self.arena.allocUpload(device, b, 64)).va;
+            };
+            const post_attn_norm_w_va = if (!is_v7)
+                try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.post_attn_norm_w", .{l}))
+            else blk_pan: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                const alts = [_][]const u8{
+                    try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.mlp_norm.weight", .{l}),
+                    try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.post_attention_layernorm.weight", .{l}),
+                };
+                const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.post_attn_norm_w", .{l}), &alts);
+                defer allocator.free(b);
+                break :blk_pan (try self.arena.allocUpload(device, b, 64)).va;
+            };
 
             var qkv_wd_va: u64 = 0;
             var qkv_wf_va: u64 = 0;
@@ -1725,56 +2082,271 @@ pub const MegaModel = struct {
             var mlp_wf_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
             var mlp_wg_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
             if (is_loop) {
-                const r1 = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wd", .{l}), 3 * cfg.loop_gate_rank, 2 * H);
-                qkv_wd_va = r1.fp16_va;
-                qkv_wd_i8 = r1.i8s;
-                const r2 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wf", .{l}), 3 * H, cfg.loop_gate_rank);
-                qkv_wf_va = r2.f32_va;
-                qkv_wf_i8 = r2.i8s;
-                const r3 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wg", .{l}), 3 * H, cfg.loop_gate_rank);
-                qkv_wg_va = r3.f32_va;
-                qkv_wg_i8 = r3.i8s;
-                const r4 = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wd", .{l}), cfg.loop_gate_rank, 2 * H);
-                mlp_wd_va = r4.fp16_va;
-                mlp_wd_i8 = r4.i8s;
-                const r5 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wf", .{l}), H, cfg.loop_gate_rank);
-                mlp_wf_va = r5.f32_va;
-                mlp_wf_i8 = r5.i8s;
-                const r6 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wg", .{l}), H, cfg.loop_gate_rank);
-                mlp_wg_va = r6.f32_va;
-                mlp_wg_i8 = r6.i8s;
+                if (!is_v7) {
+                    const r1 = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wd", .{l}), 3 * cfg.loop_gate_rank, 2 * H);
+                    qkv_wd_va = r1.fp16_va;
+                    qkv_wd_i8 = r1.i8s;
+                    const r2 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wf", .{l}), 3 * H, cfg.loop_gate_rank);
+                    qkv_wf_va = r2.f32_va;
+                    qkv_wf_i8 = r2.i8s;
+                    const r3 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wg", .{l}), 3 * H, cfg.loop_gate_rank);
+                    qkv_wg_va = r3.f32_va;
+                    qkv_wg_i8 = r3.i8s;
+                    const r4 = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wd", .{l}), cfg.loop_gate_rank, 2 * H);
+                    mlp_wd_va = r4.fp16_va;
+                    mlp_wd_i8 = r4.i8s;
+                    const r5 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wf", .{l}), H, cfg.loop_gate_rank);
+                    mlp_wf_va = r5.f32_va;
+                    mlp_wf_i8 = r5.i8s;
+                    const r6 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wg", .{l}), H, cfg.loop_gate_rank);
+                    mlp_wg_va = r6.f32_va;
+                    mlp_wg_i8 = r6.i8s;
+                } else {
+                    var a0: [128]u8 = undefined;
+                    var a1: [128]u8 = undefined;
+                    var a2: [128]u8 = undefined;
+                    const g_wd = [_][]const u8{
+                        try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.q_message_gate.down_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.k_message_gate.down_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a2, "model.language_model.layers.{d}.v_message_gate.down_proj.weight", .{l}),
+                    };
+                    const b1 = try hi2_v7_pack.readStaticStackedAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wd", .{l}), &.{&g_wd}, cfg.loop_gate_rank, 2 * H);
+                    defer allocator.free(b1);
+                    const r1 = try self.uploadDenseSymI8F16Bytes(b1, 3 * cfg.loop_gate_rank, 2 * H);
+                    qkv_wd_va = r1.fp16_va;
+                    qkv_wd_i8 = r1.i8s;
+                    const g_wf = [_][]const u8{
+                        try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.q_message_gate.forget_gate_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.k_message_gate.forget_gate_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a2, "model.language_model.layers.{d}.v_message_gate.forget_gate_proj.weight", .{l}),
+                    };
+                    const b2 = try hi2_v7_pack.readStaticStackedAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wf", .{l}), &.{&g_wf});
+                    defer allocator.free(b2);
+                    const r2 = try self.uploadDenseSymI8F32Bytes(b2, 3 * H, cfg.loop_gate_rank);
+                    qkv_wf_va = r2.f32_va;
+                    qkv_wf_i8 = r2.i8s;
+                    const g_wg = [_][]const u8{
+                        try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.q_message_gate.message_gate_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.k_message_gate.message_gate_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a2, "model.language_model.layers.{d}.v_message_gate.message_gate_proj.weight", .{l}),
+                    };
+                    const b3 = try hi2_v7_pack.readStaticStackedAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wg", .{l}), &.{&g_wg});
+                    defer allocator.free(b3);
+                    const r3 = try self.uploadDenseSymI8F32Bytes(b3, 3 * H, cfg.loop_gate_rank);
+                    qkv_wg_va = r3.f32_va;
+                    qkv_wg_i8 = r3.i8s;
+                    const b4 = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wd", .{l}), &.{try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.mlp_message_gate.down_proj.weight", .{l})}, &.{}, cfg.loop_gate_rank, 2 * H);
+                    defer allocator.free(b4);
+                    const r4 = try self.uploadDenseSymI8F16Bytes(b4, cfg.loop_gate_rank, 2 * H);
+                    mlp_wd_va = r4.fp16_va;
+                    mlp_wd_i8 = r4.i8s;
+                    const b5 = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wf", .{l}), &.{try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.mlp_message_gate.forget_gate_proj.weight", .{l})});
+                    defer allocator.free(b5);
+                    const r5 = try self.uploadDenseSymI8F32Bytes(b5, H, cfg.loop_gate_rank);
+                    mlp_wf_va = r5.f32_va;
+                    mlp_wf_i8 = r5.i8s;
+                    const b6 = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wg", .{l}), &.{try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.mlp_message_gate.message_gate_proj.weight", .{l})});
+                    defer allocator.free(b6);
+                    const r6 = try self.uploadDenseSymI8F32Bytes(b6, H, cfg.loop_gate_rank);
+                    mlp_wg_va = r6.f32_va;
+                    mlp_wg_i8 = r6.i8s;
+                }
             }
 
-            const q_up = try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_q", .{l}), q_ch_glob, tp_rank * q_ch, q_ch, q_ch, H);
-            const k_up = try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_k", .{l}), kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H);
-            const v_up = try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_v", .{l}), kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H);
-            const gate_up = try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_gate", .{l}), q_ch_glob, tp_rank * q_ch, q_ch, q_ch, H);
-            const rel_up = try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_rel", .{l}), nh_glob * cfg.d_rel, tp_rank * nh * cfg.d_rel, nh * cfg.d_rel, nh * cfg.d_rel, H);
-            const sink_up = try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_sink", .{l}), nh_glob, tp_rank * nh, nh, nh_sink_pad, H);
-            const o_up = try self.uploadStreamColSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_o", .{l}), H, q_ch_glob, tp_rank * q_ch, q_ch);
+            const q_up = if (!is_v7)
+                try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_q", .{l}), q_ch_glob, tp_rank * q_ch, q_ch, q_ch, H)
+            else blk_q: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                var ba0: [128]u8 = undefined;
+                var ba1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_q", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.wq_du.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.q_proj.linear.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.wq_du.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_q.hi2v7blob", .{l}) }, q_ch_glob, H);
+                defer allocator.free(b);
+                break :blk_q try self.uploadRowSliceU16SymI8Bytes(b, q_ch_glob, tp_rank * q_ch, q_ch, q_ch, H);
+            };
+            const k_up = if (!is_v7)
+                try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_k", .{l}), kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H)
+            else blk_k: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                var ba0: [128]u8 = undefined;
+                var ba1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_k", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.wk_dv.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.k_proj.linear.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.wk_dv.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_k.hi2v7blob", .{l}) }, kv_ch_glob, H);
+                defer allocator.free(b);
+                break :blk_k try self.uploadRowSliceU16SymI8Bytes(b, kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H);
+            };
+            const v_up = if (!is_v7)
+                try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_v", .{l}), kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H)
+            else blk_v: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                var ba0: [128]u8 = undefined;
+                var ba1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_v", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.wv_dv.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.v_proj.linear.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.wv_dv.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_v.hi2v7blob", .{l}) }, kv_ch_glob, H);
+                defer allocator.free(b);
+                break :blk_v try self.uploadRowSliceU16SymI8Bytes(b, kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H);
+            };
+            const gate_up = if (!is_v7)
+                try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_gate", .{l}), q_ch_glob, tp_rank * q_ch, q_ch, q_ch, H)
+            else blk_g: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                var ba0: [128]u8 = undefined;
+                var ba1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_gate", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.gate_attn.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.o_proj.gate_proj.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.gate_attn.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_gate.hi2v7blob", .{l}) }, q_ch_glob, H);
+                defer allocator.free(b);
+                break :blk_g try self.uploadRowSliceU16SymI8Bytes(b, q_ch_glob, tp_rank * q_ch, q_ch, q_ch, H);
+            };
+            const rel_up = if (!is_v7)
+                try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_rel", .{l}), nh_glob * cfg.d_rel, tp_rank * nh * cfg.d_rel, nh * cfg.d_rel, nh * cfg.d_rel, H)
+            else blk_r: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                var ba0: [128]u8 = undefined;
+                var ba1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_rel", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.wr_du.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.relative_position_bias.linear.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.wr_du.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_rel.hi2v7blob", .{l}) }, nh_glob * cfg.d_rel, H);
+                defer allocator.free(b);
+                break :blk_r try self.uploadRowSliceU16SymI8Bytes(b, nh_glob * cfg.d_rel, tp_rank * nh * cfg.d_rel, nh * cfg.d_rel, nh * cfg.d_rel, H);
+            };
+            const sink_up = if (!is_v7)
+                try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_sink", .{l}), nh_glob, tp_rank * nh, nh, nh_sink_pad, H)
+            else blk_s: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                var ba0: [128]u8 = undefined;
+                var ba1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_sink", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.attn_sink_proj.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.sink_proj.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.attn_sink_proj.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_sink.hi2v7blob", .{l}) }, nh_glob, H);
+                defer allocator.free(b);
+                break :blk_s try self.uploadRowSliceU16SymI8Bytes(b, nh_glob, tp_rank * nh, nh, nh_sink_pad, H);
+            };
+            const o_up = if (!is_v7)
+                try self.uploadStreamColSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_o", .{l}), H, q_ch_glob, tp_rank * q_ch, q_ch)
+            else blk_o: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                var ba0: [128]u8 = undefined;
+                var ba1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_o", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.wo_ud.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.o_proj.linear.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.wo_ud.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_o.hi2v7blob", .{l}) }, H, q_ch_glob);
+                defer allocator.free(b);
+                break :blk_o try self.uploadColSliceU16SymI8Bytes(b, H, q_ch_glob, tp_rank * q_ch, q_ch);
+            };
 
             var dk_va: u64 = 0;
             var dv_va: u64 = 0;
             var dk_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
             var dv_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
             if (!is_sliding) {
-                const dk_up = try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_k", .{l}), nkv_glob * 4, tp_rank * nkv * 4, nkv * 4, nkv * 4, H);
+                const dk_up = if (!is_v7)
+                    try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_k", .{l}), nkv_glob * 4, tp_rank * nkv * 4, nkv * 4, nkv * 4, H)
+                else blk_dk: {
+                    var a0: [128]u8 = undefined;
+                    var a1: [128]u8 = undefined;
+                    var ba0: [128]u8 = undefined;
+                    const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_k", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.k_sconv.weight_proj", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.k_proj.sconv.weight_proj.weight", .{l}) }, &.{try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.k_sconv.hi2v7blob", .{l})}, nkv_glob * 4, H);
+                    defer allocator.free(b);
+                    break :blk_dk try self.uploadRowSliceU16SymI8Bytes(b, nkv_glob * 4, tp_rank * nkv * 4, nkv * 4, nkv * 4, H);
+                };
                 dk_va = dk_up.fp16_va;
                 dk_i8 = dk_up.i8s;
-                const dv_up = try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_v", .{l}), nkv_glob * 4, tp_rank * nkv * 4, nkv * 4, nkv * 4, H);
+                const dv_up = if (!is_v7)
+                    try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_v", .{l}), nkv_glob * 4, tp_rank * nkv * 4, nkv * 4, nkv * 4, H)
+                else blk_dv: {
+                    var a0: [128]u8 = undefined;
+                    var a1: [128]u8 = undefined;
+                    var ba0: [128]u8 = undefined;
+                    const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_v", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.v_sconv.weight_proj", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.v_proj.sconv.weight_proj.weight", .{l}) }, &.{try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.v_sconv.hi2v7blob", .{l})}, nkv_glob * 4, H);
+                    defer allocator.free(b);
+                    break :blk_dv try self.uploadRowSliceU16SymI8Bytes(b, nkv_glob * 4, tp_rank * nkv * 4, nkv * 4, nkv * 4, H);
+                };
                 dv_va = dv_up.fp16_va;
                 dv_i8 = dv_up.i8s;
             }
 
-            const q_scale_va = try self.uploadStreamSliceBytes(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.q_scale", .{l}), tp_rank * q_ch * @sizeOf(f32), q_ch * @sizeOf(f32), q_ch_glob * @sizeOf(f32));
-            const rel_scale_va = try self.uploadStreamSliceBytes(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.rel_scale", .{l}), tp_rank * nh * cfg.d_rel * @sizeOf(f32), nh * cfg.d_rel * @sizeOf(f32), nh_glob * cfg.d_rel * @sizeOf(f32));
-            const rel_proj_t_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.rel_proj_t", .{l}));
-            const k_conv_w_va = try self.uploadStreamHeadConvF32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.k_conv_w", .{l}), kv_ch_glob, tp_rank * kv_ch, kv_ch, is_sliding);
-            const v_conv_w_va = try self.uploadStreamHeadConvF32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.v_conv_w", .{l}), kv_ch_glob, tp_rank * kv_ch, kv_ch, is_sliding);
-            const post_attn_conv_w_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.post_attn_conv_w", .{l}));
-            const post_mlp_conv_w_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.post_mlp_conv_w", .{l}));
+            const q_scale_va = if (!is_v7)
+                try self.uploadStreamSliceBytes(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.q_scale", .{l}), tp_rank * q_ch * @sizeOf(f32), q_ch * @sizeOf(f32), q_ch_glob * @sizeOf(f32))
+            else blk_qs: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.q_scale", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.q_l2_clip.scale", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.q_proj.norm.scale", .{l}) });
+                defer allocator.free(b);
+                const off = tp_rank * q_ch * @sizeOf(f32);
+                const len = q_ch * @sizeOf(f32);
+                if (b.len != q_ch_glob * @sizeOf(f32) or off + len > b.len) return error.ShapeMismatch;
+                break :blk_qs (try self.arena.allocUpload(device, b[off..][0..len], 64)).va;
+            };
+            const rel_scale_va = if (!is_v7)
+                try self.uploadStreamSliceBytes(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.rel_scale", .{l}), tp_rank * nh * cfg.d_rel * @sizeOf(f32), nh * cfg.d_rel * @sizeOf(f32), nh_glob * cfg.d_rel * @sizeOf(f32))
+            else blk_rs: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.rel_scale", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.rel_l2_clip.scale", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.relative_position_bias.norm.scale", .{l}) });
+                defer allocator.free(b);
+                const off = tp_rank * nh * cfg.d_rel * @sizeOf(f32);
+                const len = nh * cfg.d_rel * @sizeOf(f32);
+                if (b.len != nh_glob * cfg.d_rel * @sizeOf(f32) or off + len > b.len) return error.ShapeMismatch;
+                break :blk_rs (try self.arena.allocUpload(device, b[off..][0..len], 64)).va;
+            };
+            const rel_proj_t_va = if (!is_v7)
+                try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.rel_proj_t", .{l}))
+            else blk_rpt: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticRelProjTransposedF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.rel_proj_t", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.rel_logits_proj.proj", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.relative_position_bias.proj", .{l}) }, cfg.d_rel, cfg.rel_extent);
+                defer allocator.free(b);
+                break :blk_rpt (try self.arena.allocUpload(device, b, 64)).va;
+            };
+            const k_conv_w_va = if (!is_v7)
+                try self.uploadStreamHeadConvF32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.k_conv_w", .{l}), kv_ch_glob, tp_rank * kv_ch, kv_ch, is_sliding)
+            else blk_kc: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                const alts = if (is_sliding)
+                    [_][]const u8{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.k_sconv.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.k_proj.sconv.conv1d.weight", .{l}) }
+                else
+                    [_][]const u8{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.k_sconv.static_w", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.k_proj.sconv.static_weight", .{l}) };
+                const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.k_conv_w", .{l}), &alts);
+                defer allocator.free(b);
+                break :blk_kc try self.uploadHeadConvF32Bytes(b, kv_ch_glob, tp_rank * kv_ch, kv_ch, is_sliding);
+            };
+            const v_conv_w_va = if (!is_v7)
+                try self.uploadStreamHeadConvF32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.v_conv_w", .{l}), kv_ch_glob, tp_rank * kv_ch, kv_ch, is_sliding)
+            else blk_vc: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                const alts = if (is_sliding)
+                    [_][]const u8{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.v_sconv.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.v_proj.sconv.conv1d.weight", .{l}) }
+                else
+                    [_][]const u8{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.v_sconv.static_w", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.v_proj.sconv.static_weight", .{l}) };
+                const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.v_conv_w", .{l}), &alts);
+                defer allocator.free(b);
+                break :blk_vc try self.uploadHeadConvF32Bytes(b, kv_ch_glob, tp_rank * kv_ch, kv_ch, is_sliding);
+            };
+            const post_attn_conv_w_va = if (!is_v7)
+                try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.post_attn_conv_w", .{l}))
+            else blk_pac: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.post_attn_conv_w", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn_sconv.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.post_attention_convolution.conv1d.weight", .{l}) });
+                defer allocator.free(b);
+                break :blk_pac (try self.arena.allocUpload(device, b, 64)).va;
+            };
+            const post_mlp_conv_w_va = if (!is_v7)
+                try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.post_mlp_conv_w", .{l}))
+            else blk_pmc: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.post_mlp_conv_w", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.mlp_sconv.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.post_mlp_convolution.conv1d.weight", .{l}) });
+                defer allocator.free(b);
+                break :blk_pmc (try self.arena.allocUpload(device, b, 64)).va;
+            };
 
-            const w_router_bytes = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w_router", .{l}));
+            const w_router_bytes = if (!is_v7)
+                try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w_router", .{l}))
+            else blk_wr: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                break :blk_wr try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_router", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.mlp.gate.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.mlp.gate.weight", .{l}) });
+            };
             defer allocator.free(w_router_bytes);
             const w_router_f32 = std.mem.bytesAsSlice(f32, w_router_bytes);
             if (w_router_f32.len != n_exp * H) return error.ShapeMismatch;
@@ -1785,105 +2357,147 @@ pub const MegaModel = struct {
                 w_router_f16[ri] = @bitCast(@as(f16, @floatCast(rv)));
             }
             const w_router_f16_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(w_router_f16), 64)).va;
-            const router_bias_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.router_bias", .{l}));
+            const router_bias_va = if (!is_v7)
+                try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.router_bias", .{l}))
+            else blk_rb: {
+                var a0: [128]u8 = undefined;
+                var a1: [128]u8 = undefined;
+                const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.router_bias", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.mlp.gate.bias", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.mlp.gate.e_score_correction_bias", .{l}) });
+                defer allocator.free(b);
+                break :blk_rb (try self.arena.allocUpload(device, b, 64)).va;
+            };
 
             var w1_descs_va: u64 = 0;
             var w3_descs_va: u64 = 0;
             var w2_descs_va: u64 = 0;
-            {
-                const b1_raw = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w1.hi2blob", .{l}));
-                var b1_active: []align(64) u8 = b1_raw;
-                if (tp_world > 1) {
-                    const b1_sl = hi2_blob.sliceRowShardedHi2Blob(allocator, b1_raw, @intCast(tp_rank * inter), @intCast((tp_rank + 1) * inter), 0) catch |err| {
+            if (is_v7) {
+                const list13 = try allocator.alloc(hi2_v7_loader.Hi2V7Mat, n_exp);
+                errdefer allocator.free(list13);
+                const list2 = try allocator.alloc(hi2_v7_loader.Hi2V7Mat, n_exp);
+                errdefer allocator.free(list2);
+                for (0..n_exp) |e| {
+                    const p13 = try std.fmt.bufPrint(&kbuf, "L{d}.moe.e{d}.w13", .{ l, e });
+                    list13[e] = (try hi2_v7_loader.loadHi2V7FromPack(
+                        allocator,
+                        device,
+                        &self.arena,
+                        &stream,
+                        p13,
+                        2 * inter,
+                        H,
+                    )) orelse return error.MissingEntry;
+                    const p2 = try std.fmt.bufPrint(&kbuf, "L{d}.moe.e{d}.w2", .{ l, e });
+                    list2[e] = (try hi2_v7_loader.loadHi2V7FromPack(
+                        allocator,
+                        device,
+                        &self.arena,
+                        &stream,
+                        p2,
+                        H,
+                        inter,
+                    )) orelse return error.MissingEntry;
+                }
+                self.hi2_v7_w13[l] = list13;
+                self.hi2_v7_w2[l] = list2;
+                w1_descs_va = list13[0].desc_va;
+                w2_descs_va = list2[0].desc_va;
+                w3_descs_va = 0;
+            } else {
+                {
+                    const b1_raw = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w1.hi2blob", .{l}));
+                    var b1_active: []align(64) u8 = b1_raw;
+                    if (tp_world > 1) {
+                        const b1_sl = hi2_blob.sliceRowShardedHi2Blob(allocator, b1_raw, @intCast(tp_rank * inter), @intCast((tp_rank + 1) * inter), 0) catch |err| {
+                            allocator.free(b1_raw);
+                            return err;
+                        };
                         allocator.free(b1_raw);
-                        return err;
-                    };
-                    allocator.free(b1_raw);
-                    b1_active = b1_sl;
-                }
-                if (moe_offload != null) {
-                    if (hi2_blob.hi2BlobHasI8(b1_active)) {
-                        const stripped = hi2_blob.stripI8FromHi2Blob(allocator, b1_active) catch |err| {
+                        b1_active = b1_sl;
+                    }
+                    if (moe_offload != null) {
+                        if (hi2_blob.hi2BlobHasI8(b1_active)) {
+                            const stripped = hi2_blob.stripI8FromHi2Blob(allocator, b1_active) catch |err| {
+                                allocator.free(b1_active);
+                                return err;
+                            };
                             allocator.free(b1_active);
+                            b1_active = stripped;
+                        }
+                        errdefer allocator.free(b1_active);
+                        try hi2_blob.fillExpertDescsFromBlob(b1_active, 0, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                        offload_w1_slices[l] = try self.arena.alloc(@sizeOf(abi.Hix2Hi2ExpertDesc) * n_exp, 64);
+                        try self.arena.zeroSlice(allocator, device, offload_w1_slices[l]);
+                        w1_descs_va = offload_w1_slices[l].va;
+                        offload_w1_blobs[l] = b1_active;
+                    } else {
+                        defer allocator.free(b1_active);
+                        try self.uploadHi2Blob(allocator, b1_active, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                        w1_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
+                    }
+                }
+                {
+                    const b3_raw = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w3.hi2blob", .{l}));
+                    var b3_active: []align(64) u8 = b3_raw;
+                    if (tp_world > 1) {
+                        const b3_sl = hi2_blob.sliceRowShardedHi2Blob(allocator, b3_raw, @intCast(inter_glob + tp_rank * inter), @intCast(inter_glob + (tp_rank + 1) * inter), @intCast(inter)) catch |err| {
+                            allocator.free(b3_raw);
                             return err;
                         };
-                        allocator.free(b1_active);
-                        b1_active = stripped;
-                    }
-                    errdefer allocator.free(b1_active);
-                    try hi2_blob.fillExpertDescsFromBlob(b1_active, 0, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
-                    offload_w1_slices[l] = try self.arena.alloc(@sizeOf(abi.Hix2Hi2ExpertDesc) * n_exp, 64);
-                    try self.arena.zeroSlice(allocator, device, offload_w1_slices[l]);
-                    w1_descs_va = offload_w1_slices[l].va;
-                    offload_w1_blobs[l] = b1_active;
-                } else {
-                    defer allocator.free(b1_active);
-                    try self.uploadHi2Blob(allocator, b1_active, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
-                    w1_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
-                }
-            }
-            {
-                const b3_raw = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w3.hi2blob", .{l}));
-                var b3_active: []align(64) u8 = b3_raw;
-                if (tp_world > 1) {
-                    const b3_sl = hi2_blob.sliceRowShardedHi2Blob(allocator, b3_raw, @intCast(inter_glob + tp_rank * inter), @intCast(inter_glob + (tp_rank + 1) * inter), @intCast(inter)) catch |err| {
                         allocator.free(b3_raw);
-                        return err;
-                    };
-                    allocator.free(b3_raw);
-                    b3_active = b3_sl;
-                }
-                if (moe_offload != null) {
-                    if (hi2_blob.hi2BlobHasI8(b3_active)) {
-                        const stripped = hi2_blob.stripI8FromHi2Blob(allocator, b3_active) catch |err| {
+                        b3_active = b3_sl;
+                    }
+                    if (moe_offload != null) {
+                        if (hi2_blob.hi2BlobHasI8(b3_active)) {
+                            const stripped = hi2_blob.stripI8FromHi2Blob(allocator, b3_active) catch |err| {
+                                allocator.free(b3_active);
+                                return err;
+                            };
                             allocator.free(b3_active);
+                            b3_active = stripped;
+                        }
+                        errdefer allocator.free(b3_active);
+                        try hi2_blob.fillExpertDescsFromBlob(b3_active, 0, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                        offload_w3_slices[l] = try self.arena.alloc(@sizeOf(abi.Hix2Hi2ExpertDesc) * n_exp, 64);
+                        try self.arena.zeroSlice(allocator, device, offload_w3_slices[l]);
+                        w3_descs_va = offload_w3_slices[l].va;
+                        offload_w3_blobs[l] = b3_active;
+                    } else {
+                        defer allocator.free(b3_active);
+                        try self.uploadHi2Blob(allocator, b3_active, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                        w3_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
+                    }
+                }
+                {
+                    const b2_raw = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w2.hi2blob", .{l}));
+                    var b2_active: []align(64) u8 = b2_raw;
+                    if (tp_world > 1) {
+                        const b2_sl = hi2_blob.sliceKShardedHi2Blob(allocator, b2_raw, @intCast(inter_glob), tp_world, tp_rank) catch |err| {
+                            allocator.free(b2_raw);
                             return err;
                         };
-                        allocator.free(b3_active);
-                        b3_active = stripped;
-                    }
-                    errdefer allocator.free(b3_active);
-                    try hi2_blob.fillExpertDescsFromBlob(b3_active, 0, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
-                    offload_w3_slices[l] = try self.arena.alloc(@sizeOf(abi.Hix2Hi2ExpertDesc) * n_exp, 64);
-                    try self.arena.zeroSlice(allocator, device, offload_w3_slices[l]);
-                    w3_descs_va = offload_w3_slices[l].va;
-                    offload_w3_blobs[l] = b3_active;
-                } else {
-                    defer allocator.free(b3_active);
-                    try self.uploadHi2Blob(allocator, b3_active, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
-                    w3_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
-                }
-            }
-            {
-                const b2_raw = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w2.hi2blob", .{l}));
-                var b2_active: []align(64) u8 = b2_raw;
-                if (tp_world > 1) {
-                    const b2_sl = hi2_blob.sliceKShardedHi2Blob(allocator, b2_raw, @intCast(inter_glob), tp_world, tp_rank) catch |err| {
                         allocator.free(b2_raw);
-                        return err;
-                    };
-                    allocator.free(b2_raw);
-                    b2_active = b2_sl;
-                }
-                if (moe_offload != null) {
-                    if (hi2_blob.hi2BlobHasI8(b2_active)) {
-                        const stripped = hi2_blob.stripI8FromHi2Blob(allocator, b2_active) catch |err| {
-                            allocator.free(b2_active);
-                            return err;
-                        };
-                        allocator.free(b2_active);
-                        b2_active = stripped;
+                        b2_active = b2_sl;
                     }
-                    errdefer allocator.free(b2_active);
-                    try hi2_blob.fillExpertDescsFromBlob(b2_active, 0, desc_buf, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
-                    offload_w2_slices[l] = try self.arena.alloc(@sizeOf(abi.Hix2Hi2ExpertDesc) * n_exp, 64);
-                    try self.arena.zeroSlice(allocator, device, offload_w2_slices[l]);
-                    w2_descs_va = offload_w2_slices[l].va;
-                    offload_w2_blobs[l] = b2_active;
-                } else {
-                    defer allocator.free(b2_active);
-                    try self.uploadHi2Blob(allocator, b2_active, desc_buf, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
-                    w2_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
+                    if (moe_offload != null) {
+                        if (hi2_blob.hi2BlobHasI8(b2_active)) {
+                            const stripped = hi2_blob.stripI8FromHi2Blob(allocator, b2_active) catch |err| {
+                                allocator.free(b2_active);
+                                return err;
+                            };
+                            allocator.free(b2_active);
+                            b2_active = stripped;
+                        }
+                        errdefer allocator.free(b2_active);
+                        try hi2_blob.fillExpertDescsFromBlob(b2_active, 0, desc_buf, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
+                        offload_w2_slices[l] = try self.arena.alloc(@sizeOf(abi.Hix2Hi2ExpertDesc) * n_exp, 64);
+                        try self.arena.zeroSlice(allocator, device, offload_w2_slices[l]);
+                        w2_descs_va = offload_w2_slices[l].va;
+                        offload_w2_blobs[l] = b2_active;
+                    } else {
+                        defer allocator.free(b2_active);
+                        try self.uploadHi2Blob(allocator, b2_active, desc_buf, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
+                        w2_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
+                    }
                 }
             }
             if (l == 0) {
@@ -2055,6 +2669,7 @@ pub const MegaModel = struct {
         sig: *hal.Signal,
         mega_k: hal.KernelDesc,
     ) !void {
+        if (self.expert_format == .hi2blob7_v7) return error.UnsupportedHi2V7Megakernel;
         _ = try hal.checkMegakernelResidency(self.device.gpuInfo(self.dev_idx), self.mega_ctas, 256, 0, mega_k);
         const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = self.state_slice.va };
         try self.device.submitKernel(q, mega_k, .{ self.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
@@ -2066,6 +2681,7 @@ pub const MegaModel = struct {
         sig: *hal.Signal,
         mega_k: hal.KernelDesc,
     ) !void {
+        if (self.expert_format == .hi2blob7_v7) return error.UnsupportedHi2V7Megakernel;
         if (self.worker_active) return;
         @memset(self.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
         try self.arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
@@ -2263,6 +2879,18 @@ pub const MegaModel = struct {
         if (self.embed_norm_w.len > 0) self.allocator.free(self.embed_norm_w);
         if (self.embed_table.len > 0) self.allocator.free(self.embed_table);
         if (self.host_uniq_eids.len > 0) self.allocator.free(self.host_uniq_eids);
+        for (&self.hi2_v7_w13) |*sl| {
+            if (sl.len > 0) {
+                self.allocator.free(sl.*);
+                sl.* = &.{};
+            }
+        }
+        for (&self.hi2_v7_w2) |*sl| {
+            if (sl.len > 0) {
+                self.allocator.free(sl.*);
+                sl.* = &.{};
+            }
+        }
         if (self.host_pred_uniq.len > 0) self.allocator.free(self.host_pred_uniq);
         if (self.host_pred_rids.len > 0) self.allocator.free(self.host_pred_rids);
         if (self.host_wave_rids.len > 0) self.allocator.free(self.host_wave_rids);

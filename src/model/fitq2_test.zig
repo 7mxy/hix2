@@ -2258,7 +2258,11 @@ pub fn runTestFitq2(
         }
     }
     if (fk.has_v4_split) {
-        try testFitq2V4AnyMixedMoeSuite(allocator, device, q, sig, fk, &arena, out);
+        const wave32 = if (device.gfxTarget(0) == hal.parseGfxTarget("gfx1030"))
+            try types.Fitq2Kernels.loadGroupedWave32(allocator, io, device, 0, hsaco_dir)
+        else
+            null;
+        try testFitq2V4AnyMixedMoeSuite(allocator, device, q, sig, fk, wave32, &arena, out);
     }
 
     // Exercise Commit 4 cooperative-LDS BM=64, BN=128 GEMM (+ split-K) across packed codes + v2_plain8.
@@ -2286,6 +2290,7 @@ fn testFitq2V4AnyMixedMoeSuite(
     q: hal.QueueHandle,
     sig: *hal.Signal,
     fk: types.Fitq2Kernels,
+    wave32: ?hal.KernelDesc,
     arena: *arena_mod.VramArena,
     out: anytype,
 ) !void {
@@ -2490,6 +2495,55 @@ fn testFitq2V4AnyMixedMoeSuite(
             if (st.nan_count != 0 or st.cos < 0.999 or st.rel_l2 > 0.05) return error.VerificationFailed;
         }
         try out.print("[PASS] fitq2 v4_any grouped M=5 & cta_sk4_grouped (mixed fq1p75+fq5p5)\n", .{});
+
+        if (wave32) |kernel| {
+            // Reach the second grid-stride iteration, all V4 low codes, and a
+            // high-code descriptor whose output must remain untouched.
+            const num_groups = 12;
+            const rows = 4 * num_groups;
+            var mixed: [num_groups]abi.Hix2MoeUniqueGroup = undefined;
+            for (&mixed, 0..) |*g, gi| {
+                g.* = .{ .eid = @intCast(gi % n_exp_global), .count = @intCast(1 + gi % 4), .xrow = @splat(0), .out_pid = @splat(0) };
+                for (0..g.count) |j| {
+                    g.xrow[j] = @intCast((j + gi) % 4);
+                    g.out_pid[j] = @intCast(gi * 4 + j);
+                }
+            }
+            const num = [_]u32{num_groups};
+            const init = try allocator.alloc(u16, rows * n_rows);
+            defer allocator.free(init);
+            @memset(init, 0x7e00);
+            const ref_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(init), 256);
+            const got_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(init), 256);
+            var args = g_args;
+            args.groups_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(&mixed), 256)).va;
+            args.num_uniq_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(&num), 64)).va;
+            args.out_va = ref_dev.va;
+            try device.submitKernel(q, fk.v4_lo.gemv_a8_grouped_m4, .{ n_rows / 64, num_groups, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null);
+            args.out_va = got_dev.va;
+            try device.submitKernel(q, kernel, .{ n_rows / 32, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null);
+            try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+            try device.waitSignal(q, sig, 5_000_000_000);
+            const actual = try allocator.alloc(u16, init.len);
+            defer allocator.free(actual);
+            try arena.copyOut(device, std.mem.sliceAsBytes(init), ref_dev);
+            try arena.copyOut(device, std.mem.sliceAsBytes(actual), got_dev);
+            if (!std.mem.eql(u16, init, actual)) return error.VerificationFailed;
+            for (mixed) |g| {
+                if (g.eid >= 7) continue;
+                const oracle = try refFitq2MatmulF64(allocator, x_f16, mats_all[g.eid].w_unrot_f32, m_tokens, n_rows, k_cols);
+                defer allocator.free(oracle);
+                for (0..g.count) |j| {
+                    const base = @as(usize, g.out_pid[j]) * n_rows;
+                    const src = @as(usize, g.xrow[j]) * n_rows;
+                    var row: [n_rows]f64 = undefined;
+                    for (&row, actual[base..][0..n_rows]) |*v, bits| v.* = @floatCast(fitq.f16ToF32(bits));
+                    const st = v2ComputeCosF64(&row, oracle[src..][0..n_rows]);
+                    if (st.nan_count != 0 or st.cos < 0.999 or st.rel_l2 > 0.05) return error.VerificationFailed;
+                }
+            }
+            try out.print("[PASS] FITQ2 V4 low grouped Wave32 mixed codes match M4 bitwise and FP64 oracle tolerances\\n", .{});
+        }
 
         // Also exercise grouped_m4 and cta_sk4_grouped_m4 with max count = 3.
         groups[0].count = 3;

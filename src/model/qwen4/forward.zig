@@ -890,6 +890,12 @@ fn submitFitqMoeMatmul(
                     .use_slc = fitq_slc,
                     .x_is_pid = if (x_src_div == 1) 1 else 0,
                 };
+                if (use_v4_lo and types.Fitq2Kernels.canUseGroupedWave32(@intCast(self.tp_world), m_tokens, pairs, fd0.k_cols, fd0.r_total, out_stride)) {
+                    if (rk.k.fitq2.grouped_wave32) |kernel| {
+                        try self.device.submitKernelEx(rk.q, kernel, .{ fd0.r_total / 32, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, launch_opts);
+                        continue;
+                    }
+                }
                 const gk = fk.selectGroupedKernel(is_v2, use_sk4, m_tokens);
                 std.debug.assert(gk.symbol_ptr != 0);
                 try self.device.submitKernelEx(

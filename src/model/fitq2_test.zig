@@ -2449,7 +2449,7 @@ fn testDeepSeekFitq2RoutedExpert(
             defer allocator.destroy(pager);
             defer pager.deinit();
             const hot_loan = ds41_experts.hotLoanEnabled();
-            const stage_slots: usize = if (hot_loan) 8 else 1;
+            const stage_slots = ds41_experts.prefillBankSlots(if (hot_loan) 8 else 1, 3);
             try pager.reserveFixedPrefillStage(stage_slots, stage_slots * staged_page, mem_kind);
             var banks: [3]ds41_experts.Bank = undefined;
             for (&banks, 0..) |*bank, li| {
@@ -2532,7 +2532,7 @@ fn testDeepSeekFitq2RoutedExpert(
                     var desc: abi.Hix2FitqDesc = undefined;
                     try device.copyD2H(std.mem.asBytes(&desc), scratch.buf, @intCast(staged_bank.gate_up_descs_va - scratch.buf.va));
                     const layer_va = if (hot_loan)
-                        loan.va + (loan.slots + li * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) * loan.slot_bytes
+                        loan.va + (@min(ds41_experts.DecodeStage.max_slots, loan.slots) + li * ds41_experts.hotLoanSlots()) * loan.slot_bytes
                     else
                         loan.va;
                     if (desc.qdata_va != meta.makeDescFitqW13(layer_va).qdata_va or
@@ -2550,7 +2550,7 @@ fn testDeepSeekFitq2RoutedExpert(
                     }
                 }
                 if (hot_loan) {
-                    const copy_id_offset = decode_stage.copy_list_va - scratch.buf.va + (1 + loan.slots) * @sizeOf(u32);
+                    const copy_id_offset = decode_stage.copy_list_va - scratch.buf.va + (1 + @min(ds41_experts.DecodeStage.max_slots, loan.slots)) * @sizeOf(u32);
                     _ = try decode_stage.submit(device, q, banks[0], loan, decode_routes_dev.va, decode_routes.len);
                     try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
                     try device.waitSignal(q, sig, 5_000_000_000);

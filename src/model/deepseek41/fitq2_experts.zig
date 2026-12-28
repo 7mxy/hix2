@@ -84,9 +84,26 @@ pub fn compactResidencyEnabled() bool {
     return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_compact_residency) orelse "0");
 }
 
-pub fn stageBankBytes(expert_count: u32, vram_slots: u32, max_page_bytes: usize) !usize {
-    if (vram_slots > expert_count) return error.InvalidFitq2ExpertPlacement;
-    return std.math.mul(usize, expert_count - vram_slots, max_page_bytes);
+pub fn hotLoanSlots() u32 {
+    const env = util.env;
+    return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "0")) abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS else 2;
+}
+
+pub fn prefillBankSlots(cold: usize, layers: usize) usize {
+    if (cold == 0 or !hotLoanEnabled() or !decodeStageEnabled() or hotLoanSlots() == 2) return cold;
+    return slotsForLoan(cold, layers);
+}
+
+fn slotsForLoan(cold: usize, layers: usize) usize {
+    // The two prefill banks form one contiguous scratch region during decode.
+    const slots = DecodeStage.max_slots + layers * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS;
+    return @max(cold, (slots + 1) / 2);
+}
+
+test "wide FITQ2 loan reserves space across both banks" {
+    try std.testing.expectEqual(@as(usize, 168), slotsForLoan(60, 40));
+    try std.testing.expectEqual(@as(usize, 200), slotsForLoan(200, 40));
+    try std.testing.expectEqual(@as(usize, 0), prefillBankSlots(0, 40));
 }
 
 pub fn stagedTableBytes(expert_count: u32) usize {
@@ -219,8 +236,8 @@ pub fn decodeStageTableBytes(experts: usize) usize {
 }
 
 pub const DecodeStage = struct {
-    const max_slots = 16;
-    pub const max_pairs = 128;
+    pub const max_slots = 16;
+    pub const max_pairs = abi.HIX2_DS41_FITQ2_STAGE_MAX_PAIRS;
     const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
     const LoanCache = struct {
         prepare_kernel: hal.KernelDesc,
@@ -298,7 +315,7 @@ pub const DecodeStage = struct {
             .stage_slots = @intCast(@min(max_slots, loan.slots)),
             .slot_bytes = @intCast(loan.slot_bytes),
         };
-        const n_hot = abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS;
+        const n_hot = hotLoanSlots();
         const use_cache = if (self.loan_cache) |cache|
             bank.loan_cache_layer < cache.layers and args.stage_slots + cache.layers * n_hot <= 2 * loan.slots
         else
@@ -312,7 +329,7 @@ pub const DecodeStage = struct {
                 .generation = loan.generation,
                 .hot_ids = bank.loan_hot_ids,
                 .slot_base = args.stage_slots + @as(u32, @intCast(tag_offset)),
-                .pad = 0,
+                .hot_slots = n_hot,
             };
             try device.submitKernelEx(q, cache.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
             try device.submitKernelEx(q, cache.copy_kernel, .{ args.stage_slots + n_hot, 16, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);

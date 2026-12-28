@@ -2216,7 +2216,8 @@ pub const ModelFootprint = struct {
         var max_page_bytes: usize = 0;
         for (self.layer_geoms) |g| max_page_bytes = @max(max_page_bytes, g.slot_stride_bytes);
         const n = self.tp_plan.n_experts_local;
-        const bank = try fitq2_experts.stageBankBytes(n, placement.vram_slots, max_page_bytes);
+        const slots = fitq2_experts.prefillBankSlots(n - placement.vram_slots, self.layer_geoms.len);
+        const bank = try std.math.mul(usize, slots, max_page_bytes);
         if (bank == 0) return 0;
         const decode_bytes = if (fitq2_experts.decodeStageEnabled())
             self.layer_geoms.len * fitq2_experts.decodeStageTableBytes(n) + fitq2_experts.DecodeStage.scratchBytes(n, self.layer_geoms.len)
@@ -2829,10 +2830,11 @@ pub fn loadFromPathEx(
         }
         if (opts.fitq2_stage_prefill) {
             const cold = plan.n_experts_local - placement.vram_slots;
-            const bank_bytes = try fitq2_experts.stageBankBytes(plan.n_experts_local, placement.vram_slots, max_page_bytes);
-            try fitq2_pager.?.reserveFixedPrefillStage(cold, bank_bytes, mem_kind);
+            const slots = fitq2_experts.prefillBankSlots(cold, fitq2_expert_plans.len);
+            const bank_bytes = try std.math.mul(usize, slots, max_page_bytes);
+            try fitq2_pager.?.reserveFixedPrefillStage(slots, bank_bytes, mem_kind);
             fitq2_expert_vram += 2 * bank_bytes;
-            try out_log.print("[dsv41-fitq2] rank={d} prefill cold slots/bank={d} bytes/bank={d}\n", .{ tp_rank, cold, bank_bytes });
+            try out_log.print("[dsv41-fitq2] rank={d} prefill cold experts={d} slots/bank={d} bytes/bank={d}\n", .{ tp_rank, cold, slots, bank_bytes });
         }
         try out_log.print("[dsv41-fitq2] rank={d} experts/layer={d} vram_slots/layer={d} expert_vram_bytes={d} expert_ram_bytes={d}\n", .{
             tp_rank, plan.n_experts_local, placement.vram_slots, placement.vram_bytes, placement.ram_bytes,

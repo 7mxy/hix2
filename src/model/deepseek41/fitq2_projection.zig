@@ -22,7 +22,52 @@ pub const Scratch = struct {
     }
 };
 
+/// Opt-in dense prefill path for uniform TP4 gfx1030 groups. Reuse
+/// the existing FITQ2 BM64 BN128 kernel where the codec provides it.
+pub const Prefill = enum {
+    base,
+    wide,
+
+    pub fn select(request: []const u8, world: usize, gfx1030: bool) Prefill {
+        if (world == 4 and gfx1030 and std.mem.eql(u8, request, "64x128")) return .wide;
+        return .base;
+    }
+
+    pub fn supported(self: Prefill, m: u32, k: u32, n: u32, available: bool) bool {
+        return self == .wide and available and m >= 128 and k > 0 and k % 128 == 0 and n > 0 and n % 128 == 0;
+    }
+
+    const Launch = struct { kernel: hal.KernelDesc, grid: [3]u32, block: [3]u32 };
+
+    pub fn launch(self: Prefill, kernels: fitq.Fitq2CodeKernels, m: u32, k: u32, n: u32) Launch {
+        if (self.supported(m, k, n, kernels.has_bm64_bn128))
+            return .{ .kernel = kernels.gemm_a8_bm64_bn128, .grid = .{ (m + 63) / 64, n / 128, 1 }, .block = .{ 256, 1, 1 } };
+        return .{ .kernel = kernels.gemm_a8, .grid = .{ (m + 31) / 32, (n + 63) / 64, 1 }, .block = .{ 128, 1, 1 } };
+    }
+};
+
+test "deepseek41 FITQ2 wide prefill only for compatible gfx1030 TP4 matrices" {
+    const t = std.testing;
+    const kernels = fitq.Fitq2CodeKernels{ .has_bm64_bn128 = true };
+    for ([_]usize{ 1, 2, 3, 8 }) |world| try t.expectEqual(Prefill.base, Prefill.select("64x128", world, true));
+    try t.expectEqual(Prefill.base, Prefill.select("", 4, true));
+    try t.expectEqual(Prefill.base, Prefill.select("64x128", 4, false));
+    const mode = Prefill.select("64x128", 4, true);
+    try t.expect(mode.supported(128, 128, 128, true));
+    try t.expect(!mode.supported(127, 128, 128, true));
+    try t.expect(!mode.supported(193, 128, 128, false));
+    try t.expect(!mode.supported(193, 64, 128, true));
+    try t.expect(!mode.supported(193, 128, 192, true));
+    const wide = mode.launch(kernels, 193, 5120, 1280);
+    try t.expectEqual([3]u32{ 4, 10, 1 }, wide.grid);
+    try t.expectEqual([3]u32{ 256, 1, 1 }, wide.block);
+    const fallback = mode.launch(.{}, 193, 5120, 1280);
+    try t.expectEqual([3]u32{ 7, 20, 1 }, fallback.grid);
+    try t.expectEqual([3]u32{ 128, 1, 1 }, fallback.block);
+}
+
 pub const Projection = struct {
+    prefill: Prefill = .base,
     desc: abi.Hix2FitqDesc,
     desc_va: u64,
 
@@ -101,7 +146,8 @@ pub const Projection = struct {
                 .out_f32 = 0,
                 .split_k = 0,
             };
-            try device.submitKernelEx(q, matmul.gemm_a8, .{ (tokens + 31) / 32, (n + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
+            const launch = self.prefill.launch(matmul, tokens, k, n);
+            try device.submitKernelEx(q, launch.kernel, launch.grid, launch.block, 0, std.mem.asBytes(&gemm), null, opts);
         }
 
         if (self.desc.rot_out > 1) {

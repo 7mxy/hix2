@@ -2955,6 +2955,8 @@ fn buildAllHipModulesForArch(
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_fitq2_decode_stage.hip", "dsv41_fitq2_decode_stage", isa_audit_step, &.{
         .{ .name = "hix2_ds41_fitq2_decode_stage_prepare", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_fitq2_decode_stage_copy", .max_vgprs = "40", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_fitq2_decode_loan_prepare", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_fitq2_decode_loan_copy", .max_vgprs = "40", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_moe.hip", "dsv41_moe", isa_audit_step, &.{
         .{ .name = "hix2_ds41_router", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },

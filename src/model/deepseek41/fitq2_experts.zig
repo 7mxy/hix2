@@ -180,6 +180,8 @@ pub const Bank = struct {
     ep_rank: u32,
     ep_world: u32,
     host_experts: u32,
+    loan_cache_layer: u32 = 0,
+    loan_hot_ids: [abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS]u32 = @splat(abi.HIX2_MOE_SKIP_EID),
 
     pub fn staged(self: Bank) Bank {
         var bank = self;
@@ -196,6 +198,11 @@ pub fn groupedPrefillEnabled() bool {
 pub fn decodeStageEnabled() bool {
     const env = util.env;
     return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_decode_stage) orelse "0");
+}
+
+pub fn hotLoanEnabled() bool {
+    const env = util.env;
+    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_hot_loan) orelse "0");
 }
 
 pub fn groupedVerifyEnabled() bool {
@@ -215,15 +222,24 @@ pub const DecodeStage = struct {
     const max_slots = 16;
     pub const max_pairs = 128;
     const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
+    const LoanCache = struct {
+        prepare_kernel: hal.KernelDesc,
+        copy_kernel: hal.KernelDesc,
+        tags_va: u64,
+        layers: usize,
+    };
 
     prepare_kernel: hal.KernelDesc,
     copy_kernel: hal.KernelDesc,
     gate_up_descs_va: u64,
     down_descs_va: u64,
     copy_list_va: u64,
+    loan_cache: ?LoanCache = null,
 
-    pub fn scratchBytes(experts: usize) usize {
-        return 2 * experts * @sizeOf(abi.Hix2FitqDesc) + (1 + max_slots) * @sizeOf(u32) + 3 * 64;
+    pub fn scratchBytes(experts: usize, layers: usize) usize {
+        const cache_bytes = if (hotLoanEnabled()) layers * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS * @sizeOf(u64) + 64 else 0;
+        return 2 * experts * @sizeOf(abi.Hix2FitqDesc) +
+            (1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) * @sizeOf(u32) + 3 * 64 + cache_bytes;
     }
 
     pub fn init(
@@ -234,14 +250,27 @@ pub const DecodeStage = struct {
         hsaco_dir: []const u8,
         arena: *arena_mod.VramArena,
         experts: usize,
+        layers: usize,
     ) !DecodeStage {
         const module = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_fitq2_decode_stage.hsaco");
+        const cache: ?LoanCache = if (hotLoanEnabled()) cache: {
+            const tags = try allocator.alloc(u64, layers * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
+            defer allocator.free(tags);
+            @memset(tags, 0);
+            break :cache .{
+                .prepare_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_loan_prepare"),
+                .copy_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_loan_copy"),
+                .tags_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(tags), 64)).va,
+                .layers = layers,
+            };
+        } else null;
         return .{
             .prepare_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_stage_prepare"),
             .copy_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_stage_copy"),
             .gate_up_descs_va = (try arena.alloc(experts * @sizeOf(abi.Hix2FitqDesc), 64)).va,
             .down_descs_va = (try arena.alloc(experts * @sizeOf(abi.Hix2FitqDesc), 64)).va,
-            .copy_list_va = (try arena.alloc((1 + max_slots) * @sizeOf(u32), 64)).va,
+            .copy_list_va = (try arena.alloc((1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) * @sizeOf(u32), 64)).va,
+            .loan_cache = cache,
         };
     }
 
@@ -269,8 +298,28 @@ pub const DecodeStage = struct {
             .stage_slots = @intCast(@min(max_slots, loan.slots)),
             .slot_bytes = @intCast(loan.slot_bytes),
         };
-        try device.submitKernelEx(q, self.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
-        try device.submitKernelEx(q, self.copy_kernel, .{ args.stage_slots, 16, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        const n_hot = abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS;
+        const use_cache = if (self.loan_cache) |cache|
+            bank.loan_cache_layer < cache.layers and args.stage_slots + cache.layers * n_hot <= 2 * loan.slots
+        else
+            false;
+        if (use_cache) {
+            const cache = self.loan_cache.?;
+            const tag_offset: u64 = @as(u64, bank.loan_cache_layer) * n_hot;
+            const cache_args: abi.Hix2Ds41Fitq2DecodeLoanArgs = .{
+                .stage = args,
+                .tags_va = cache.tags_va + tag_offset * @sizeOf(u64),
+                .generation = loan.generation,
+                .hot_ids = bank.loan_hot_ids,
+                .slot_base = args.stage_slots + @as(u32, @intCast(tag_offset)),
+                .pad = 0,
+            };
+            try device.submitKernelEx(q, cache.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+            try device.submitKernelEx(q, cache.copy_kernel, .{ args.stage_slots + n_hot, 16, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+        } else {
+            try device.submitKernelEx(q, self.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+            try device.submitKernelEx(q, self.copy_kernel, .{ args.stage_slots, 16, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        }
         var result = bank;
         result.gate_up_descs_va = self.gate_up_descs_va;
         result.down_descs_va = self.down_descs_va;
@@ -733,9 +782,11 @@ pub const LayerPlan = struct {
         defer if (cold_pages.len != 0) self.allocator.free(cold_pages);
         if (cold_pages.len != 0) @memset(cold_pages, .{ .va = 0, .bytes = 0, .pad = 0 });
         var host_experts: u32 = 0;
+        var hot_ids: [abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS]u32 = @splat(abi.HIX2_MOE_SKIP_EID);
         for (self.experts, 0..) |expert, page_idx| {
             const page_id: u32 = @intCast(page_idx);
             const address = pager.getExpertActiveSlotVa(layer_idx, page_id) orelse host: {
+                if (host_experts < hot_ids.len) hot_ids[host_experts] = expert.local_id;
                 host_experts += 1;
                 const va = pager.getExpertRamSlabGpuVa(layer_idx, page_id);
                 if (loan) |bank_loan| {
@@ -782,6 +833,8 @@ pub const LayerPlan = struct {
             .ep_rank = self.ep_rank,
             .ep_world = self.ep_world,
             .host_experts = host_experts,
+            .loan_cache_layer = @intCast(layer_idx),
+            .loan_hot_ids = hot_ids,
         };
     }
 

@@ -2219,7 +2219,7 @@ pub const ModelFootprint = struct {
         const bank = try fitq2_experts.stageBankBytes(n, placement.vram_slots, max_page_bytes);
         if (bank == 0) return 0;
         const decode_bytes = if (fitq2_experts.decodeStageEnabled())
-            self.layer_geoms.len * fitq2_experts.decodeStageTableBytes(n) + fitq2_experts.DecodeStage.scratchBytes(n)
+            self.layer_geoms.len * fitq2_experts.decodeStageTableBytes(n) + fitq2_experts.DecodeStage.scratchBytes(n, self.layer_geoms.len)
         else
             0;
         return 2 * bank + self.layer_geoms.len * fitq2_experts.stagedTableBytes(n) + decode_bytes;

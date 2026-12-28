@@ -1700,7 +1700,7 @@ pub const Runner = struct {
                 fitq2_experts.decodeStageEnabled() and pager.idlePrefillBank() != null
             else
                 false;
-            const decode_stage_bytes = if (fitq2_decode_enabled) fitq2_experts.DecodeStage.scratchBytes(w_r.tp_plan.n_experts_local) else 0;
+            const decode_stage_bytes = if (fitq2_decode_enabled) fitq2_experts.DecodeStage.scratchBytes(w_r.tp_plan.n_experts_local, w_r.layers.len) else 0;
             const scratch_bytes = estimateScratchBytesEx(
                 &w_r.mc,
                 rcfg,
@@ -1730,7 +1730,7 @@ pub const Runner = struct {
             else
                 null;
             const fitq2_decode_stage = if (fitq2_decode_enabled)
-                try fitq2_experts.DecodeStage.init(allocator, io, device, dev_i, hsaco_dir, &arena, plan_r.n_experts_local)
+                try fitq2_experts.DecodeStage.init(allocator, io, device, dev_i, hsaco_dir, &arena, plan_r.n_experts_local, w_r.layers.len)
             else
                 null;
             const fitq2_stage_overlap = if (fitq2_decode_enabled and fitq2_experts.overlapStageEnabled())

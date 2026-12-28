@@ -3338,6 +3338,7 @@ const Hi2V7SpecCopyCtx = struct {
 /// descriptor pointers on slot moves.
 pub const MoeExpertPager = struct {
     core: ExpertPager(Qwen4Format),
+    prefill_bank_generation: u64 = 1,
 
     pub fn initFromBlobs(
         allocator: std.mem.Allocator,
@@ -3639,7 +3640,12 @@ pub const MoeExpertPager = struct {
         return self.core.canUsePrefillDualStage();
     }
 
-    pub const PrefillBankLoan = struct { va: u64, slots: usize, slot_bytes: usize };
+    pub const PrefillBankLoan = struct {
+        va: u64,
+        slots: usize,
+        slot_bytes: usize,
+        generation: u64,
+    };
 
     pub fn idlePrefillBank(self: *const MoeExpertPager) ?PrefillBankLoan {
         const core = &self.core;
@@ -3648,7 +3654,12 @@ pub const MoeExpertPager = struct {
             core.dual_stage_ready_sig[1] != null or core.dual_stage_free_sig[0] != null or
             core.dual_stage_free_sig[1] != null) return null;
         const bytes = core.dual_stage_base_va[1] - core.dual_stage_base_va[0];
-        return .{ .va = core.dual_stage_base_va[0], .slots = core.dual_stage_cap, .slot_bytes = @intCast(bytes / core.dual_stage_cap) };
+        return .{
+            .va = core.dual_stage_base_va[0],
+            .slots = core.dual_stage_cap,
+            .slot_bytes = @intCast(bytes / core.dual_stage_cap),
+            .generation = self.prefill_bank_generation,
+        };
     }
 
     /// Give a fixed, per-layer RAM pager its own two cold-expert staging banks.
@@ -3688,6 +3699,7 @@ pub const MoeExpertPager = struct {
     }
 
     pub fn beginPrefillColdStage(self: *MoeExpertPager, layer_idx: usize) !void {
+        self.prefill_bank_generation += 1;
         return self.core.beginPrefillColdStage(layer_idx);
     }
 

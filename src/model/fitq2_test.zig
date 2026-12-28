@@ -2448,7 +2448,9 @@ fn testDeepSeekFitq2RoutedExpert(
             const pager = try ds41_experts.initStaticPager(allocator, device, 0, q_copy, mem_kind, experts, resident_count, &staged_pages, if (compact) &packed_sizes else null);
             defer allocator.destroy(pager);
             defer pager.deinit();
-            try pager.reserveFixedPrefillStage(1, staged_page, mem_kind);
+            const hot_loan = ds41_experts.hotLoanEnabled();
+            const stage_slots: usize = if (hot_loan) 8 else 1;
+            try pager.reserveFixedPrefillStage(stage_slots, stage_slots * staged_page, mem_kind);
             var banks: [3]ds41_experts.Bank = undefined;
             for (&banks, 0..) |*bank, li| {
                 bank.* = try staged_plan.uploadStaticBank(device, &scratch, pager, li);
@@ -2488,7 +2490,7 @@ fn testDeepSeekFitq2RoutedExpert(
 
             if (ds41_experts.decodeStageEnabled()) {
                 const loan = pager.idlePrefillBank() orelse return error.MissingFitq2ExpertGpuAddress;
-                const decode_stage = try ds41_experts.DecodeStage.init(allocator, io, device, 0, hsaco_dir, &scratch, experts);
+                const decode_stage = try ds41_experts.DecodeStage.init(allocator, io, device, 0, hsaco_dir, &scratch, experts, banks.len);
                 const overlap = if (ds41_experts.overlapStageEnabled())
                     try ds41_experts.DecodeStageOverlap.init(allocator, device, 0, 2)
                 else
@@ -2529,8 +2531,12 @@ fn testDeepSeekFitq2RoutedExpert(
                     const meta = pager.getExpertMeta(li, resident_count);
                     var desc: abi.Hix2FitqDesc = undefined;
                     try device.copyD2H(std.mem.asBytes(&desc), scratch.buf, @intCast(staged_bank.gate_up_descs_va - scratch.buf.va));
-                    if (desc.qdata_va != meta.makeDescFitqW13(loan.va).qdata_va or
-                        desc.sign_in_va != meta.makeDescFitqW13(loan.va).sign_in_va or
+                    const layer_va = if (hot_loan)
+                        loan.va + (loan.slots + li * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) * loan.slot_bytes
+                    else
+                        loan.va;
+                    if (desc.qdata_va != meta.makeDescFitqW13(layer_va).qdata_va or
+                        desc.sign_in_va != meta.makeDescFitqW13(layer_va).sign_in_va or
                         !std.mem.eql(u16, compare, staged_result)) return error.VerificationFailed;
                     if (sort_verify) |sort_small| {
                         @memset(staged_result, 0);
@@ -2542,6 +2548,28 @@ fn testDeepSeekFitq2RoutedExpert(
                         try scratch.copyOut(device, std.mem.sliceAsBytes(staged_result), decode_output);
                         if (!std.mem.eql(u16, compare, staged_result)) return error.VerificationFailed;
                     }
+                }
+                if (hot_loan) {
+                    const copy_id_offset = decode_stage.copy_list_va - scratch.buf.va + (1 + loan.slots) * @sizeOf(u32);
+                    _ = try decode_stage.submit(device, q, banks[0], loan, decode_routes_dev.va, decode_routes.len);
+                    try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                    try device.waitSignal(q, sig, 5_000_000_000);
+                    var copy_id: u32 = undefined;
+                    try device.copyD2H(std.mem.asBytes(&copy_id), scratch.buf, @intCast(copy_id_offset));
+                    if (copy_id != abi.HIX2_MOE_SKIP_EID) return error.VerificationFailed;
+                    for (0..2) |li| {
+                        try pager.beginPrefillColdStage(li);
+                        try pager.waitPrefillColdStage(li, q);
+                        try pager.releasePrefillColdStage(li, q);
+                    }
+                    try pager.drainPrefillColdStage(q);
+                    const after_prefill = pager.idlePrefillBank() orelse return error.MissingFitq2ExpertGpuAddress;
+                    _ = try decode_stage.submit(device, q, banks[0], after_prefill, decode_routes_dev.va, decode_routes.len);
+                    try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                    try device.waitSignal(q, sig, 5_000_000_000);
+                    try device.copyD2H(std.mem.asBytes(&copy_id), scratch.buf, @intCast(copy_id_offset));
+                    if (copy_id != 0 or after_prefill.generation <= loan.generation) return error.VerificationFailed;
+                    try out.print("[PASS] DS4.1 FITQ2 hot loan M={d} K={d}: reuses a cold expert between turns and recopies after prefill\n", .{ decode_m, tk });
                 }
                 try out.print("[PASS] DS4.1 FITQ2 decode stage M={d} K={d}: two layers matched pinned RAM with a shared prefill bank\n", .{ decode_m, tk });
                 if (overlap != null) try out.print("[PASS] DS4.1 FITQ2 overlap stage M={d} K={d}: cross-queue staging matched both layers\n", .{ decode_m, tk });

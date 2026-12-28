@@ -51,6 +51,8 @@ pub const EngineConfig = struct {
     use_mtp: bool = true,
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_max_k: u32 = 0, // optional cap (0 = auto / mc.mtp_depth)
+    solospec_adapter_spec: ?[]const u8 = null,
+    solospec_block_mode: spec.SoloSpecBlockMode = .auto,
     no_vision: bool = false,
     has_vcn_jpeg: bool = true,
     mtp_swap_order: bool = true,

@@ -3812,6 +3812,18 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const spec_dspine_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spec_dspine_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
     const spotlight_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/spotlight_test.zig"),
@@ -4019,6 +4031,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(spec_verify_core_tests).step);
     test_step.dependOn(&b.addRunArtifact(spec_rollback_core_tests).step);
     test_step.dependOn(&b.addRunArtifact(spec_depth_controller_tests).step);
+    test_step.dependOn(&b.addRunArtifact(spec_dspine_tests).step);
     const kir_persistent_host_test = b.addExecutable(.{
         .name = "test_kir_persistent_host",
         .root_module = b.createModule(.{

@@ -198,6 +198,8 @@ pub const EngineConfig = struct {
     moe_prefill_act: MoePrefillAct = .int8,
     speculator_mode: SpeculatorMode = .auto,
     spec_k_r: u32 = 3,
+    solospec_adapter_path: ?[]const u8 = null,
+    solospec_block_mode: spec.SoloSpecBlockMode = .auto,
     vcn_mode: VcnMode = .auto,
     enable_megakernel: bool = true,
     enable_graphs: bool = true,
@@ -239,6 +241,7 @@ pub fn validateEngineConfig(c: EngineConfig) !EngineConfig {
     if (c.max_seq_len < 128 or c.max_seq_len > MAX_SEQ_LEN_LIMIT) return error.InvalidArgs;
     if (c.blocks_per_visit < 16) return error.InvalidArgs;
     if (c.enforce_zero_eager_decode and !c.enable_graphs) return error.EagerDecodeForbidden;
+    if (c.speculator_mode == .dspine or c.speculator_mode == .dspine2) return error.UnsupportedSpeculator;
     if (c.vision_max_cells) |vc| {
         if (vc < 16 or vc > 16384) return error.InvalidArgs;
     }

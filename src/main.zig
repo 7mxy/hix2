@@ -488,6 +488,9 @@ pub fn main(init: std.process.Init) !void {
         try out.print("Error: --spec-suffix {s} is not yet wired into model serve loops (use off)\n", .{@import("spec/spec.zig").suffixSpecModeName(cli.suffix_spec_mode)});
         return error.InvalidArgs;
     }
+    if (cli.run_test_server or cli.isServe()) {
+        try cli_serve.rejectUnsupportedDSpineServe(cli.speculator_mode, out);
+    }
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
     if (active_model_cfg.quant_format == .fitq and active_model_cfg.quant_version == 2 and (cli.run_test_server or cli.isServe())) {
         if (!isFitq2ServeSupported(active_model_cfg.arch, cli.backend_kind)) {
@@ -1550,6 +1553,9 @@ test {
     _ = @import("spec/depth_controller.zig");
     _ = @import("spec/patch_table.zig");
     _ = @import("spec/driver.zig");
+    _ = @import("spec/dspine.zig");
+    _ = @import("model/mistral5/solospec.zig");
+    _ = @import("model/inkling2/solospec.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;

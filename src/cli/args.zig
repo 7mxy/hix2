@@ -778,7 +778,7 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--speculator")) {
         const sm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.speculator_mode = spec.parseSpeculatorMode(sm_s) catch {
-            try out.print("Error: unknown --speculator '{s}' (expected auto, mtp, dflash2, dspark, solospec, or none)\n", .{sm_s});
+            try out.print("Error: unknown --speculator '{s}' (expected auto, mtp, dflash2, dspark, solospec, dspine, dspine2, or none)\n", .{sm_s});
             return error.InvalidArgs;
         };
     } else if (std.mem.eql(u8, sp.flag, "--spec-suffix")) {
@@ -2139,6 +2139,13 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(spec.SoloSpecBlockMode.b4, c.solospec_block);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator=dspine2" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(spec.SpeculatorMode.dspine2, c.speculator_mode);
     }
     {
         var c = CliConfig{};

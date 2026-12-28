@@ -97,6 +97,43 @@ __device__ __forceinline__ int32_t kir_dot8_i4(uint32_t a, uint32_t b, int32_t c
     }
 }
 
+using kir_f16x16 = _Float16 __attribute__((ext_vector_type(16)));
+using kir_f32x8 = float __attribute__((ext_vector_type(8)));
+using kir_i32x4 = int32_t __attribute__((ext_vector_type(4)));
+using kir_i32x8 = int32_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ int kir_wmma_row(int lane, int i) {
+    return (i << 1) | (lane >> 4);
+}
+
+template <bool HasWmma = kTargetArch.has_wmma_f16>
+__device__ __forceinline__ kir_f32x8 kir_wmma_f32_f16_impl(kir_f16x16 a, kir_f16x16 b, kir_f32x8 c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (HasWmma) return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#endif
+    (void)a;
+    (void)b;
+    return c;
+}
+
+__device__ __forceinline__ kir_f32x8 kir_wmma_f32_f16(kir_f16x16 a, kir_f16x16 b, kir_f32x8 c) {
+    return kir_wmma_f32_f16_impl(a, b, c);
+}
+
+template <bool HasWmma = kTargetArch.has_wmma_i8>
+__device__ __forceinline__ kir_i32x8 kir_wmma_i32_s8_impl(kir_i32x4 a, kir_i32x4 b, kir_i32x8 c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (HasWmma) return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+#endif
+    (void)a;
+    (void)b;
+    return c;
+}
+
+__device__ __forceinline__ kir_i32x8 kir_wmma_i32_s8(kir_i32x4 a, kir_i32x4 b, kir_i32x8 c) {
+    return kir_wmma_i32_s8_impl(a, b, c);
+}
+
 // ---------------------------------------------------------------------------
 // FP16 Unified MMA Tile
 //   - UseWmma defaults to kTargetArch.has_wmma_f16 (preserves existing behavior).

@@ -577,7 +577,10 @@ pub const Hi2V7BlobHeader = extern struct {
     cb3_words_off: u64 = 0,
     w4nl_lut_off: u64 = 0,
     total_words: u64 = 0,
-    _pad: [8]u8 = @splat(0),
+    /// Backwards-compatible column/row offsets in the original unsharded matrix
+    /// (previously zeroed `_pad: [8]u8`). Existing blobs have both fields set to 0.
+    col_off: u32 = 0,
+    row_off: u32 = 0,
 };
 
 comptime {
@@ -600,7 +603,422 @@ pub fn validateBlobHeader(hdr: *const Hi2V7BlobHeader) !V7CodeSpec {
     if (hdr.uniform_cid == V7_DRAFT_U2_CODE_ID and hdr.blk_k != 0) {
         return error.InvalidMicroExpBlockSize;
     }
+    if ((hdr.col_off % hdr.rot_in) != 0) return error.UnsupportedHi2V7Rotation;
+    if (hdr.rot_out > 1 and (hdr.row_off % hdr.rot_out) != 0) return error.UnsupportedHi2V7Rotation;
     return spec;
+}
+
+pub const RowRange = struct {
+    row_start: u32,
+    row_count: u32,
+};
+
+const SlicedBlobLayout = struct {
+    buf: []align(64) u8,
+    hdr: Hi2V7BlobHeader,
+};
+
+fn allocSlicedBlob(
+    allocator: std.mem.Allocator,
+    src: Hi2V7BlobView,
+    num_slices: u32,
+    r_slice: u32,
+    k_pad: u32,
+    k_out: u16,
+    col_off: u32,
+    row_off: u32,
+) !SlicedBlobLayout {
+    const n_rt: u64 = r_slice / TILE_H_V7;
+    const n_kt: u64 = k_pad / TILE_W_V7;
+    const total_words: u64 = @as(u64, num_slices) * n_rt * n_kt * @as(u64, src.hdr.n_words);
+    const total_rows: usize = @as(usize, num_slices) * @as(usize, r_slice);
+
+    var flags: u32 = src.hdr.flags;
+    flags &= ~(BLOB_FLAG_HAS_MICRO_EXP_U4 | BLOB_FLAG_HAS_OUTLIER_STRIP | BLOB_FLAG_HAS_CB3 | BLOB_FLAG_HAS_W4NL_LUT);
+
+    var cursor: usize = @sizeOf(Hi2V7BlobHeader);
+    const codes_off = cursor;
+    cursor = std.mem.alignForward(usize, cursor + @as(usize, @intCast(total_words)) * @sizeOf(u32), 64);
+
+    const rs_off = cursor;
+    cursor = std.mem.alignForward(usize, cursor + total_rows * @sizeOf(f32), 64);
+
+    var exp_off: usize = 0;
+    if (src.hdr.blk_k > 0) {
+        flags |= BLOB_FLAG_HAS_MICRO_EXP_U4;
+        exp_off = cursor;
+        const exp_len = total_rows * (k_pad / src.hdr.blk_k) / 2;
+        cursor = std.mem.alignForward(usize, cursor + exp_len, 64);
+    }
+
+    var out_idx_off: usize = 0;
+    var out_w_off: usize = 0;
+    var out_sc_off: usize = 0;
+    if (k_out > 0) {
+        flags |= BLOB_FLAG_HAS_OUTLIER_STRIP;
+        out_idx_off = cursor;
+        cursor = std.mem.alignForward(usize, cursor + @as(usize, k_out) * @sizeOf(u16), 64);
+        out_w_off = cursor;
+        cursor = std.mem.alignForward(usize, cursor + total_rows * @as(usize, k_out) * @sizeOf(i8), 64);
+        out_sc_off = cursor;
+        cursor = std.mem.alignForward(usize, cursor + total_rows * @sizeOf(u16), 64);
+    }
+
+    var cb3_off: usize = 0;
+    if (src.cb3_words != null) {
+        flags |= BLOB_FLAG_HAS_CB3;
+        cb3_off = cursor;
+        cursor = std.mem.alignForward(usize, cursor + 4 * @sizeOf(u32), 64);
+    }
+
+    var lut_off: usize = 0;
+    if (src.w4nl_lut != null) {
+        flags |= BLOB_FLAG_HAS_W4NL_LUT;
+        lut_off = cursor;
+        cursor = std.mem.alignForward(usize, cursor + 16 * @sizeOf(i8), 64);
+    }
+
+    const buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), cursor);
+    errdefer allocator.free(buf);
+    @memset(buf, 0);
+
+    const hdr = Hi2V7BlobHeader{
+        .num_slices = num_slices,
+        .r_slice = r_slice,
+        .k_pad = k_pad,
+        .n_words = src.hdr.n_words,
+        .flags = flags,
+        .uniform_cid = src.hdr.uniform_cid,
+        .tile_order = src.hdr.tile_order,
+        .k_out = k_out,
+        .rot_in = src.hdr.rot_in,
+        .rot_out = src.hdr.rot_out,
+        .blk_k = src.hdr.blk_k,
+        .col_seed = src.hdr.col_seed,
+        .row_seed = src.hdr.row_seed,
+        .codes_off = codes_off,
+        .row_scale_off = rs_off,
+        .exp_u4_off = exp_off,
+        .out_idx_off = out_idx_off,
+        .out_w_off = out_w_off,
+        .out_scale_off = out_sc_off,
+        .cb3_words_off = cb3_off,
+        .w4nl_lut_off = lut_off,
+        .total_words = total_words,
+        .col_off = col_off,
+        .row_off = row_off,
+    };
+    @memcpy(buf[0..@sizeOf(Hi2V7BlobHeader)], std.mem.asBytes(&hdr));
+    if (src.cb3_words) |cb3| {
+        @memcpy(buf[cb3_off..][0 .. 4 * @sizeOf(u32)], std.mem.sliceAsBytes(&cb3));
+    }
+    if (src.w4nl_lut) |lut| {
+        @memcpy(buf[lut_off..][0..16], std.mem.sliceAsBytes(&lut));
+    }
+    return .{ .buf = buf, .hdr = hdr };
+}
+
+/// Slices one or more row ranges from every slice of a `HI2BLOB7` container (`input_major`).
+/// Preserves `is_soa`, `exp_u4`, `OutlierStrip`, `cb3_words`, `w4nl_lut`, `rot_in`, `rot_out`,
+/// `col_seed`, `row_seed`, and propagates `row_off` when slicing a single contiguous range.
+pub fn sliceHi2V7BlobRowRanges(
+    allocator: std.mem.Allocator,
+    src_blob: []const u8,
+    ranges: []const RowRange,
+) ![]align(64) u8 {
+    const src = try parseBlob(src_blob);
+    if (ranges.len == 0) return error.InvalidHi2V7Shape;
+
+    var total_rows: u32 = 0;
+    for (ranges) |rg| {
+        if (rg.row_count == 0 or (rg.row_start % TILE_H_V7) != 0 or (rg.row_count % TILE_H_V7) != 0) {
+            return error.InvalidHi2V7Shape;
+        }
+        const end = std.math.add(u32, rg.row_start, rg.row_count) catch return error.RowShardOutOfBounds;
+        if (end > src.hdr.r_slice) return error.RowShardOutOfBounds;
+        total_rows = std.math.add(u32, total_rows, rg.row_count) catch return error.InvalidHi2V7Shape;
+    }
+    if (src.hdr.rot_out > 1) {
+        if (ranges.len != 1 or (ranges[0].row_start % src.hdr.rot_out) != 0 or (total_rows % src.hdr.rot_out) != 0) {
+            return error.UnsupportedHi2V7Rotation;
+        }
+    }
+
+    const row_off_out: u32 = if (ranges.len == 1) src.hdr.row_off + ranges[0].row_start else src.hdr.row_off;
+    const out = try allocSlicedBlob(
+        allocator,
+        src,
+        src.hdr.num_slices,
+        total_rows,
+        src.hdr.k_pad,
+        src.hdr.k_out,
+        src.hdr.col_off,
+        row_off_out,
+    );
+    errdefer allocator.free(out.buf);
+
+    const n_slices: usize = src.hdr.num_slices;
+    const n_rt_src: usize = src.hdr.r_slice / TILE_H_V7;
+    const n_rt_dst: usize = total_rows / TILE_H_V7;
+    const n_kt: usize = src.hdr.k_pad / TILE_W_V7;
+    const nw: usize = src.hdr.n_words;
+    const is_soa = src.isSoa();
+    const k_out: usize = src.hdr.k_out;
+    const exp_row_bytes: usize = if (src.hdr.blk_k > 0) (src.hdr.k_pad / src.hdr.blk_k) / 2 else 0;
+
+    const dst_codes: [*]u32 = @ptrCast(@alignCast(out.buf.ptr + out.hdr.codes_off));
+    const dst_rs: [*]f32 = @ptrCast(@alignCast(out.buf.ptr + out.hdr.row_scale_off));
+    const dst_exp: ?[*]u8 = if (exp_row_bytes > 0) out.buf.ptr + out.hdr.exp_u4_off else null;
+    const dst_ow: ?[*]i8 = if (k_out > 0) @ptrCast(out.buf.ptr + out.hdr.out_w_off) else null;
+    const dst_os: ?[*]u16 = if (k_out > 0) @ptrCast(@alignCast(out.buf.ptr + out.hdr.out_scale_off)) else null;
+    if (k_out > 0) {
+        const dst_oidx: [*]u16 = @ptrCast(@alignCast(out.buf.ptr + out.hdr.out_idx_off));
+        @memcpy(dst_oidx[0..k_out], src.out_idx);
+    }
+
+    for (0..n_slices) |s| {
+        const src_c_s = src.codes[s * n_rt_src * n_kt * nw ..][0 .. n_rt_src * n_kt * nw];
+        const dst_c_s = dst_codes[s * n_rt_dst * n_kt * nw ..][0 .. n_rt_dst * n_kt * nw];
+        const src_rs_s = src.row_scale[s * src.hdr.r_slice ..][0..src.hdr.r_slice];
+        const dst_rs_s = dst_rs[s * total_rows ..][0..total_rows];
+
+        var r_dst: usize = 0;
+        var rt_dst: usize = 0;
+        for (ranges) |rg| {
+            const rt0: usize = rg.row_start / TILE_H_V7;
+            const rt_cnt: usize = rg.row_count / TILE_H_V7;
+            for (0..n_kt) |kt| {
+                if (is_soa) {
+                    for (0..nw) |wi| {
+                        const sb = (kt * nw + wi) * n_rt_src + rt0;
+                        const db = (kt * nw + wi) * n_rt_dst + rt_dst;
+                        @memcpy(dst_c_s[db..][0..rt_cnt], src_c_s[sb..][0..rt_cnt]);
+                    }
+                } else {
+                    const sb = (kt * n_rt_src + rt0) * nw;
+                    const db = (kt * n_rt_dst + rt_dst) * nw;
+                    @memcpy(dst_c_s[db..][0 .. rt_cnt * nw], src_c_s[sb..][0 .. rt_cnt * nw]);
+                }
+            }
+            @memcpy(dst_rs_s[r_dst..][0..rg.row_count], src_rs_s[rg.row_start..][0..rg.row_count]);
+            if (exp_row_bytes > 0) {
+                const sb = (s * src.hdr.r_slice + rg.row_start) * exp_row_bytes;
+                const db = (s * total_rows + r_dst) * exp_row_bytes;
+                @memcpy(dst_exp.?[db..][0 .. rg.row_count * exp_row_bytes], src.exp_u4[sb..][0 .. rg.row_count * exp_row_bytes]);
+            }
+            if (k_out > 0) {
+                const wb = (s * src.hdr.r_slice + rg.row_start) * k_out;
+                const dwb = (s * total_rows + r_dst) * k_out;
+                @memcpy(dst_ow.?[dwb..][0 .. rg.row_count * k_out], src.out_w[wb..][0 .. rg.row_count * k_out]);
+                const sb = s * src.hdr.r_slice + rg.row_start;
+                const dsb = s * total_rows + r_dst;
+                @memcpy(dst_os.?[dsb..][0..rg.row_count], src.out_scale[sb..][0..rg.row_count]);
+            }
+            rt_dst += rt_cnt;
+            r_dst += rg.row_count;
+        }
+    }
+
+    _ = try parseBlob(out.buf);
+    return out.buf;
+}
+
+pub fn sliceHi2V7BlobRowSharded(
+    allocator: std.mem.Allocator,
+    src_blob: []const u8,
+    row_lo: u32,
+    row_count: u32,
+) ![]align(64) u8 {
+    return sliceHi2V7BlobRowRanges(allocator, src_blob, &.{.{
+        .row_start = row_lo,
+        .row_count = row_count,
+    }});
+}
+
+pub fn sliceHi2V7BlobSplitHalfRowSharded(
+    allocator: std.mem.Allocator,
+    src_blob: []const u8,
+    half_rows: u32,
+    part_row_lo: u32,
+    part_row_count: u32,
+) ![]align(64) u8 {
+    if (half_rows == 0 or (half_rows % TILE_H_V7) != 0) return error.InvalidHi2V7Shape;
+    const end_second = std.math.add(u32, half_rows, part_row_lo) catch return error.RowShardOutOfBounds;
+    return sliceHi2V7BlobRowRanges(allocator, src_blob, &.{
+        .{ .row_start = part_row_lo, .row_count = part_row_count },
+        .{ .row_start = end_second, .row_count = part_row_count },
+    });
+}
+
+/// Slices columns `[k0, k0 + k_len)` from every slice of a `HI2BLOB7` container for
+/// row-parallel K sharding. Requires `rot_in` and `TILE_W_V7` alignment, updates `col_off`,
+/// slices `exp_u4` (supporting even or odd `k0 / blk_k`), and filters+remaps `OutlierStrip`.
+pub fn sliceHi2V7BlobKShard(
+    allocator: std.mem.Allocator,
+    src_blob: []const u8,
+    k0: u32,
+    k_len: u32,
+) ![]align(64) u8 {
+    const src = try parseBlob(src_blob);
+    if (k_len == 0 or (k0 % src.hdr.rot_in) != 0 or (k_len % src.hdr.rot_in) != 0) {
+        return error.UnsupportedHi2V7Rotation;
+    }
+    const k_end = std.math.add(u32, k0, k_len) catch return error.KShardOutOfBounds;
+    if ((k0 % TILE_W_V7) != 0 or (k_len % TILE_W_V7) != 0 or k_end > src.hdr.k_pad) {
+        return error.KShardOutOfBounds;
+    }
+    if (src.hdr.blk_k > 0) {
+        try validateBlkK(src.hdr.blk_k, k_len, src.hdr.rot_in);
+        if ((k0 % src.hdr.blk_k) != 0) return error.InvalidMicroExpBlockSize;
+    }
+
+    var kept_pos: [16]usize = undefined;
+    var kept_idx: [16]u16 = undefined;
+    var k_out_new: u16 = 0;
+    if (src.hdr.k_out > 0) {
+        for (src.out_idx, 0..) |col, j| {
+            if (col >= k0 and col < k_end) {
+                kept_pos[k_out_new] = j;
+                kept_idx[k_out_new] = @intCast(col - k0);
+                k_out_new += 1;
+            }
+        }
+        try validateKOut(k_out_new, k_len);
+    }
+
+    const out = try allocSlicedBlob(
+        allocator,
+        src,
+        src.hdr.num_slices,
+        src.hdr.r_slice,
+        k_len,
+        k_out_new,
+        src.hdr.col_off + k0,
+        src.hdr.row_off,
+    );
+    errdefer allocator.free(out.buf);
+
+    const n_slices: usize = src.hdr.num_slices;
+    const n_rt: usize = src.hdr.r_slice / TILE_H_V7;
+    const n_kt_src: usize = src.hdr.k_pad / TILE_W_V7;
+    const kt0: usize = k0 / TILE_W_V7;
+    const kt_new: usize = k_len / TILE_W_V7;
+    const nw: usize = src.hdr.n_words;
+    const words_per_kt: usize = n_rt * nw;
+
+    const dst_codes: [*]u32 = @ptrCast(@alignCast(out.buf.ptr + out.hdr.codes_off));
+    const dst_rs: [*]f32 = @ptrCast(@alignCast(out.buf.ptr + out.hdr.row_scale_off));
+    const total_rows: usize = n_slices * @as(usize, src.hdr.r_slice);
+    @memcpy(dst_rs[0..total_rows], src.row_scale[0..total_rows]);
+
+    // In `input_major` order, `kt` is the outermost axis for BOTH AoS and SoA,
+    // so K-sharding each slice is one contiguous memcpy!
+    for (0..n_slices) |s| {
+        const src_off = (s * n_kt_src + kt0) * words_per_kt;
+        const dst_off = s * kt_new * words_per_kt;
+        @memcpy(dst_codes[dst_off..][0 .. kt_new * words_per_kt], src.codes[src_off..][0 .. kt_new * words_per_kt]);
+    }
+
+    if (src.hdr.blk_k > 0) {
+        const b0: usize = k0 / src.hdr.blk_k;
+        const b_src: usize = src.hdr.k_pad / src.hdr.blk_k;
+        const b_dst: usize = k_len / src.hdr.blk_k;
+        const rb_src: usize = b_src / 2;
+        const rb_dst: usize = b_dst / 2;
+        const dst_exp: [*]u8 = out.buf.ptr + out.hdr.exp_u4_off;
+        for (0..total_rows) |r| {
+            const srow = src.exp_u4[r * rb_src ..][0..rb_src];
+            const drow = dst_exp[r * rb_dst ..][0..rb_dst];
+            if ((b0 & 1) == 0) {
+                @memcpy(drow, srow[b0 >> 1 ..][0..rb_dst]);
+            } else {
+                for (0..rb_dst) |i| {
+                    const d0 = MicroExpU4.unpack(srow, b0 + 2 * i);
+                    const d1 = MicroExpU4.unpack(srow, b0 + 2 * i + 1);
+                    drow[i] = @as(u8, d0) | (@as(u8, d1) << 4);
+                }
+            }
+        }
+    }
+
+    if (k_out_new > 0) {
+        const dst_oidx: [*]u16 = @ptrCast(@alignCast(out.buf.ptr + out.hdr.out_idx_off));
+        const dst_ow: [*]i8 = @ptrCast(out.buf.ptr + out.hdr.out_w_off);
+        const dst_os: [*]u16 = @ptrCast(@alignCast(out.buf.ptr + out.hdr.out_scale_off));
+        @memcpy(dst_oidx[0..k_out_new], kept_idx[0..k_out_new]);
+        @memcpy(dst_os[0..total_rows], src.out_scale[0..total_rows]);
+        const ko_src: usize = src.hdr.k_out;
+        for (0..total_rows) |r| {
+            for (0..k_out_new) |j| {
+                dst_ow[r * k_out_new + j] = src.out_w[r * ko_src + kept_pos[j]];
+            }
+        }
+    }
+
+    _ = try parseBlob(out.buf);
+    return out.buf;
+}
+
+/// Extracts every expert slice `s` where `(s % ep_world) == ep_rank` into a compact `HI2BLOB7`
+/// containing `hdr.num_slices / ep_world` slices with full rows and columns.
+pub fn sliceHi2V7BlobExpertShard(
+    allocator: std.mem.Allocator,
+    src_blob: []const u8,
+    ep_world: u32,
+    ep_rank: u32,
+) ![]align(64) u8 {
+    const src = try parseBlob(src_blob);
+    if (ep_world == 0 or ep_rank >= ep_world) return error.InvalidTpWorld;
+    if ((src.hdr.num_slices % ep_world) != 0) return error.InvalidHi2V7Shape;
+
+    const n_local: u32 = src.hdr.num_slices / ep_world;
+    const out = try allocSlicedBlob(
+        allocator,
+        src,
+        n_local,
+        src.hdr.r_slice,
+        src.hdr.k_pad,
+        src.hdr.k_out,
+        src.hdr.col_off,
+        src.hdr.row_off,
+    );
+    errdefer allocator.free(out.buf);
+
+    const n_rt: usize = src.hdr.r_slice / TILE_H_V7;
+    const n_kt: usize = src.hdr.k_pad / TILE_W_V7;
+    const words_per_slice: usize = n_rt * n_kt * @as(usize, src.hdr.n_words);
+    const rows_per_slice: usize = src.hdr.r_slice;
+    const exp_per_slice: usize = if (src.hdr.blk_k > 0) rows_per_slice * (src.hdr.k_pad / src.hdr.blk_k) / 2 else 0;
+    const k_out: usize = src.hdr.k_out;
+    const ow_per_slice: usize = rows_per_slice * k_out;
+
+    const dst_codes: [*]u32 = @ptrCast(@alignCast(out.buf.ptr + out.hdr.codes_off));
+    const dst_rs: [*]f32 = @ptrCast(@alignCast(out.buf.ptr + out.hdr.row_scale_off));
+    const dst_exp: ?[*]u8 = if (exp_per_slice > 0) out.buf.ptr + out.hdr.exp_u4_off else null;
+    const dst_ow: ?[*]i8 = if (k_out > 0) @ptrCast(out.buf.ptr + out.hdr.out_w_off) else null;
+    const dst_os: ?[*]u16 = if (k_out > 0) @ptrCast(@alignCast(out.buf.ptr + out.hdr.out_scale_off)) else null;
+    if (k_out > 0) {
+        const dst_oidx: [*]u16 = @ptrCast(@alignCast(out.buf.ptr + out.hdr.out_idx_off));
+        @memcpy(dst_oidx[0..k_out], src.out_idx);
+    }
+
+    const ew: usize = @intCast(ep_world);
+    const er: usize = @intCast(ep_rank);
+    for (0..n_local) |d| {
+        const s = er + d * ew;
+        @memcpy(dst_codes[d * words_per_slice ..][0..words_per_slice], src.codes[s * words_per_slice ..][0..words_per_slice]);
+        @memcpy(dst_rs[d * rows_per_slice ..][0..rows_per_slice], src.row_scale[s * rows_per_slice ..][0..rows_per_slice]);
+        if (exp_per_slice > 0) {
+            @memcpy(dst_exp.?[d * exp_per_slice ..][0..exp_per_slice], src.exp_u4[s * exp_per_slice ..][0..exp_per_slice]);
+        }
+        if (k_out > 0) {
+            @memcpy(dst_ow.?[d * ow_per_slice ..][0..ow_per_slice], src.out_w[s * ow_per_slice ..][0..ow_per_slice]);
+            @memcpy(dst_os.?[d * rows_per_slice ..][0..rows_per_slice], src.out_scale[s * rows_per_slice ..][0..rows_per_slice]);
+        }
+    }
+
+    _ = try parseBlob(out.buf);
+    return out.buf;
 }
 
 fn checkAlignedSection(buf_len: usize, off: u64, byte_len: u64) !void {
@@ -1656,4 +2074,286 @@ test "GPU bit-exact decoder formulas match reference for w4nl_perm, mxfp_e2m1_k2
             }
         }
     }
+}
+
+fn buildTestHi2V7MultiSliceBlob(
+    allocator: std.mem.Allocator,
+    num_slices: u32,
+    rows: u32,
+    cols: u32,
+    is_soa: bool,
+    with_exp: bool,
+    out_idx: []const u16,
+    with_cb3: bool,
+    with_lut: bool,
+) ![]align(64) u8 {
+    const cid: u8 = V7_W4NL_PERM_CODE_ID;
+    const nw: usize = 32;
+    const n_rt: usize = rows / TILE_H_V7;
+    const n_kt: usize = cols / TILE_W_V7;
+    const total_words: usize = @as(usize, num_slices) * n_rt * n_kt * nw;
+    const total_rows: usize = @as(usize, num_slices) * @as(usize, rows);
+    const blk_k: u32 = if (with_exp) 32 else 0;
+    const k_out: u16 = @intCast(out_idx.len);
+
+    var flags: u32 = if (is_soa) BLOB_FLAG_SOA else 0;
+    if (with_exp) flags |= BLOB_FLAG_HAS_MICRO_EXP_U4;
+    if (k_out > 0) flags |= BLOB_FLAG_HAS_OUTLIER_STRIP;
+    if (with_cb3) flags |= BLOB_FLAG_HAS_CB3;
+    if (with_lut) flags |= BLOB_FLAG_HAS_W4NL_LUT;
+
+    var cursor: usize = @sizeOf(Hi2V7BlobHeader);
+    const codes_off = cursor;
+    cursor = std.mem.alignForward(usize, cursor + total_words * @sizeOf(u32), 64);
+    const rs_off = cursor;
+    cursor = std.mem.alignForward(usize, cursor + total_rows * @sizeOf(f32), 64);
+    const exp_off: usize = if (with_exp) cursor else 0;
+    if (with_exp) cursor = std.mem.alignForward(usize, cursor + total_rows * (cols / blk_k) / 2, 64);
+    const out_idx_off: usize = if (k_out > 0) cursor else 0;
+    if (k_out > 0) cursor = std.mem.alignForward(usize, cursor + @as(usize, k_out) * @sizeOf(u16), 64);
+    const out_w_off: usize = if (k_out > 0) cursor else 0;
+    if (k_out > 0) cursor = std.mem.alignForward(usize, cursor + total_rows * @as(usize, k_out), 64);
+    const out_sc_off: usize = if (k_out > 0) cursor else 0;
+    if (k_out > 0) cursor = std.mem.alignForward(usize, cursor + total_rows * @sizeOf(u16), 64);
+    const cb3_off: usize = if (with_cb3) cursor else 0;
+    if (with_cb3) cursor = std.mem.alignForward(usize, cursor + 16, 64);
+    const lut_off: usize = if (with_lut) cursor else 0;
+    if (with_lut) cursor = std.mem.alignForward(usize, cursor + 16, 64);
+
+    const buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), cursor);
+    @memset(buf, 0);
+    const hdr = Hi2V7BlobHeader{
+        .num_slices = num_slices,
+        .r_slice = rows,
+        .k_pad = cols,
+        .n_words = nw,
+        .flags = flags,
+        .uniform_cid = cid,
+        .tile_order = @intFromEnum(TileOrder.input_major),
+        .k_out = k_out,
+        .rot_in = 128,
+        .rot_out = 1,
+        .blk_k = blk_k,
+        .col_seed = SEED_COL,
+        .row_seed = SEED_ROW_V6,
+        .codes_off = codes_off,
+        .row_scale_off = rs_off,
+        .exp_u4_off = exp_off,
+        .out_idx_off = out_idx_off,
+        .out_w_off = out_w_off,
+        .out_scale_off = out_sc_off,
+        .cb3_words_off = cb3_off,
+        .w4nl_lut_off = lut_off,
+        .total_words = total_words,
+    };
+    @memcpy(buf[0..@sizeOf(Hi2V7BlobHeader)], std.mem.asBytes(&hdr));
+
+    const codes: [*]u32 = @ptrCast(@alignCast(buf.ptr + codes_off));
+    for (0..num_slices) |s| {
+        for (0..n_kt) |kt| {
+            for (0..n_rt) |rt| {
+                for (0..nw) |wi| {
+                    const idx = if (is_soa)
+                        s * n_kt * n_rt * nw + inputMajorSoaWordOffset(rt, kt, wi, n_rt, nw)
+                    else
+                        s * n_kt * n_rt * nw + inputMajorTileIndex(rt, kt, n_rt, n_kt) * nw + wi;
+                    codes[idx] = @truncate(((s + 1) *% 0x1010_1011) ^ (kt *% 0x0103_0507) ^ (rt *% 0x090B_0D0F) ^ (wi *% 0x1113_1719));
+                }
+            }
+        }
+    }
+    const rs: [*]f32 = @ptrCast(@alignCast(buf.ptr + rs_off));
+    for (0..total_rows) |r| rs[r] = 0.01 * @as(f32, @floatFromInt((r % 37) + 1));
+
+    if (with_exp) {
+        const exp_ptr = buf.ptr + exp_off;
+        const n_blk = cols / blk_k;
+        for (0..total_rows) |r| {
+            for (0..n_blk / 2) |bi| {
+                const d0: u8 = @intCast((r + 2 * bi) & 3);
+                const d1: u8 = @intCast((r + 2 * bi + 1) & 3);
+                exp_ptr[r * (n_blk / 2) + bi] = d0 | (d1 << 4);
+            }
+        }
+    }
+    if (k_out > 0) {
+        const oidx: [*]u16 = @ptrCast(@alignCast(buf.ptr + out_idx_off));
+        @memcpy(oidx[0..k_out], out_idx);
+        const ow: [*]i8 = @ptrCast(buf.ptr + out_w_off);
+        const os: [*]u16 = @ptrCast(@alignCast(buf.ptr + out_sc_off));
+        for (0..total_rows) |r| {
+            os[r] = @bitCast(@as(f16, @floatCast(0.25 + 0.01 * @as(f32, @floatFromInt(r % 11)))));
+            for (0..k_out) |j| {
+                ow[r * k_out + j] = @intCast(@as(i32, @intCast((r * 7 + j * 13) % 91)) - 45);
+            }
+        }
+    }
+    if (with_cb3) {
+        const cb3 = [4]u32{ 0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00 };
+        @memcpy(buf[cb3_off..][0..16], std.mem.sliceAsBytes(&cb3));
+    }
+    if (with_lut) {
+        const lut = [16]i8{ 3, 11, 22, 33, 44, 55, 70, 99, -3, -11, -22, -33, -44, -55, -70, -99 };
+        @memcpy(buf[lut_off..][0..16], std.mem.sliceAsBytes(&lut));
+    }
+    _ = try parseBlob(buf);
+    return buf;
+}
+
+fn dequantBlobSliceForTest(
+    allocator: std.mem.Allocator,
+    view: Hi2V7BlobView,
+    slice_idx: usize,
+    out_f64: []f64,
+) !void {
+    const rows: usize = view.hdr.r_slice;
+    const cols: usize = view.hdr.k_pad;
+    const n_rt: usize = rows / TILE_H_V7;
+    const n_kt: usize = cols / TILE_W_V7;
+    const words_per_slice: usize = n_rt * n_kt * @as(usize, view.hdr.n_words);
+    try dequantSliceToF64(
+        view.hdr.uniform_cid,
+        view.isSoa(),
+        view.codes[slice_idx * words_per_slice ..][0..words_per_slice],
+        view.row_scale[slice_idx * rows ..][0..rows],
+        null,
+        view.microExp(slice_idx),
+        view.outlierStrip(slice_idx),
+        null,
+        null,
+        view.hdr.r_slice,
+        view.hdr.k_pad,
+        view.hdr.rot_in,
+        null,
+        null,
+        view.w4nl_lut,
+        true,
+        allocator,
+        out_f64,
+    );
+}
+
+test "HI2BLOB7 TP sharding round-trip dequant parity (AoS and SoA, all shard modes)" {
+    const allocator = std.testing.allocator;
+    const rows: u32 = 128;
+    const cols: u32 = 256;
+    const out_idx_all = [_]u16{ 5, 19, 63, 120, 130, 160, 200, 250 };
+
+    inline for (.{ false, true }) |is_soa| {
+        const full_blob = try buildTestHi2V7MultiSliceBlob(
+            allocator,
+            4,
+            rows,
+            cols,
+            is_soa,
+            true,
+            &out_idx_all,
+            true,
+            true,
+        );
+        defer allocator.free(full_blob);
+        const full_view = try parseBlob(full_blob);
+
+        var full_dq: [4][]f64 = undefined;
+        for (0..4) |s| {
+            full_dq[s] = try allocator.alloc(f64, @as(usize, rows) * cols);
+            try dequantBlobSliceForTest(allocator, full_view, s, full_dq[s]);
+        }
+        defer for (full_dq) |d| allocator.free(d);
+
+        // 1. row_shard
+        const rs_blob = try sliceHi2V7BlobRowSharded(allocator, full_blob, 32, 64);
+        defer allocator.free(rs_blob);
+        const rs_view = try parseBlob(rs_blob);
+        try std.testing.expectEqual(@as(u32, 32), rs_view.hdr.row_off);
+        try std.testing.expectEqual(@as(u32, 0), rs_view.hdr.col_off);
+        try std.testing.expectEqualSlices(u32, &full_view.cb3_words.?, &rs_view.cb3_words.?);
+        try std.testing.expectEqualSlices(i8, &full_view.w4nl_lut.?, &rs_view.w4nl_lut.?);
+        const rs_dq = try allocator.alloc(f64, 64 * cols);
+        defer allocator.free(rs_dq);
+        for (0..4) |s| {
+            try dequantBlobSliceForTest(allocator, rs_view, s, rs_dq);
+            try std.testing.expectEqualSlices(f64, full_dq[s][32 * cols ..][0 .. 64 * cols], rs_dq);
+        }
+
+        // 2. row_ranges
+        const rr_blob = try sliceHi2V7BlobRowRanges(allocator, full_blob, &.{
+            .{ .row_start = 0, .row_count = 16 },
+            .{ .row_start = 64, .row_count = 32 },
+        });
+        defer allocator.free(rr_blob);
+        const rr_view = try parseBlob(rr_blob);
+        const rr_dq = try allocator.alloc(f64, 48 * cols);
+        defer allocator.free(rr_dq);
+        for (0..4) |s| {
+            try dequantBlobSliceForTest(allocator, rr_view, s, rr_dq);
+            try std.testing.expectEqualSlices(f64, full_dq[s][0 .. 16 * cols], rr_dq[0 .. 16 * cols]);
+            try std.testing.expectEqualSlices(f64, full_dq[s][64 * cols ..][0 .. 32 * cols], rr_dq[16 * cols ..][0 .. 32 * cols]);
+        }
+
+        // 3. split_half_row_shard
+        const sh_blob = try sliceHi2V7BlobSplitHalfRowSharded(allocator, full_blob, 64, 16, 32);
+        defer allocator.free(sh_blob);
+        const sh_view = try parseBlob(sh_blob);
+        const sh_dq = try allocator.alloc(f64, 64 * cols);
+        defer allocator.free(sh_dq);
+        for (0..4) |s| {
+            try dequantBlobSliceForTest(allocator, sh_view, s, sh_dq);
+            try std.testing.expectEqualSlices(f64, full_dq[s][16 * cols ..][0 .. 32 * cols], sh_dq[0 .. 32 * cols]);
+            try std.testing.expectEqualSlices(f64, full_dq[s][80 * cols ..][0 .. 32 * cols], sh_dq[32 * cols ..][0 .. 32 * cols]);
+        }
+
+        // 4. k_shard (with outlier strip filtered & remapped, plus col_off propagation)
+        const k0_blob = try sliceHi2V7BlobKShard(allocator, full_blob, 0, 128);
+        defer allocator.free(k0_blob);
+        const k1_blob = try sliceHi2V7BlobKShard(allocator, full_blob, 128, 128);
+        defer allocator.free(k1_blob);
+        const k0_view = try parseBlob(k0_blob);
+        const k1_view = try parseBlob(k1_blob);
+        try std.testing.expectEqual(@as(u32, 0), k0_view.hdr.col_off);
+        try std.testing.expectEqual(@as(u32, 128), k1_view.hdr.col_off);
+        try std.testing.expectEqual(@as(u16, 4), k0_view.hdr.k_out);
+        try std.testing.expectEqual(@as(u16, 4), k1_view.hdr.k_out);
+        try std.testing.expectEqualSlices(u16, &.{ 5, 19, 63, 120 }, k0_view.out_idx);
+        try std.testing.expectEqualSlices(u16, &.{ 2, 32, 72, 122 }, k1_view.out_idx);
+        const k_dq = try allocator.alloc(f64, @as(usize, rows) * 128);
+        defer allocator.free(k_dq);
+        for (0..4) |s| {
+            try dequantBlobSliceForTest(allocator, k0_view, s, k_dq);
+            for (0..rows) |r| {
+                try std.testing.expectEqualSlices(f64, full_dq[s][r * cols ..][0..128], k_dq[r * 128 ..][0..128]);
+            }
+            try dequantBlobSliceForTest(allocator, k1_view, s, k_dq);
+            for (0..rows) |r| {
+                try std.testing.expectEqualSlices(f64, full_dq[s][r * cols + 128 ..][0..128], k_dq[r * 128 ..][0..128]);
+            }
+        }
+
+        // 5. expert_shard (EP=2)
+        const ep0_blob = try sliceHi2V7BlobExpertShard(allocator, full_blob, 2, 0);
+        defer allocator.free(ep0_blob);
+        const ep1_blob = try sliceHi2V7BlobExpertShard(allocator, full_blob, 2, 1);
+        defer allocator.free(ep1_blob);
+        const ep0_view = try parseBlob(ep0_blob);
+        const ep1_view = try parseBlob(ep1_blob);
+        try std.testing.expectEqual(@as(u32, 2), ep0_view.hdr.num_slices);
+        try std.testing.expectEqual(@as(u32, 2), ep1_view.hdr.num_slices);
+        const ep_dq = try allocator.alloc(f64, @as(usize, rows) * cols);
+        defer allocator.free(ep_dq);
+        for (0..2) |d| {
+            try dequantBlobSliceForTest(allocator, ep0_view, d, ep_dq);
+            try std.testing.expectEqualSlices(f64, full_dq[d * 2], ep_dq);
+            try dequantBlobSliceForTest(allocator, ep1_view, d, ep_dq);
+            try std.testing.expectEqualSlices(f64, full_dq[d * 2 + 1], ep_dq);
+        }
+    }
+}
+
+test "HI2BLOB7 k_shard rejects invalid remaining outlier strip width and odd rot_in" {
+    const allocator = std.testing.allocator;
+    const out_idx_bad = [_]u16{ 5, 19, 130, 200 };
+    const blob = try buildTestHi2V7MultiSliceBlob(allocator, 1, 32, 256, false, false, &out_idx_bad, false, false);
+    defer allocator.free(blob);
+    try std.testing.expectError(error.InvalidOutlierStripWidth, sliceHi2V7BlobKShard(allocator, blob, 0, 128));
+    try std.testing.expectError(error.UnsupportedHi2V7Rotation, sliceHi2V7BlobKShard(allocator, blob, 64, 128));
 }

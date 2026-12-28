@@ -141,6 +141,13 @@ struct Hix2Hi2V7EpilogueArgs {
     uint32_t flags;        /* HIX2_HI2V7_OUT_F32_BIT | HIX2_HI2V7_X_RAW_F32_BIT */
 };
 
+struct Hix2Hi2V7MoeExpertEntry {
+    uint64_t desc_va;
+    uint64_t inv_col_scale_va;
+    uint64_t post_unrot_scale_va;
+    uint64_t pad0;
+};
+
 #ifdef __cplusplus
 }
 #endif
@@ -152,6 +159,7 @@ static_assert(sizeof(struct Hix2Hi2V7DecodeI8Args) == 32, "Hix2Hi2V7DecodeI8Args
 static_assert(sizeof(struct Hix2Hi2V7DecodeI4Args) == 48, "Hix2Hi2V7DecodeI4Args size");
 static_assert(sizeof(struct Hix2Hi2V7StripOutliersArgs) == 48, "Hix2Hi2V7StripOutliersArgs size");
 static_assert(sizeof(struct Hix2Hi2V7EpilogueArgs) == 40, "Hix2Hi2V7EpilogueArgs size");
+static_assert(sizeof(struct Hix2Hi2V7MoeExpertEntry) == 32, "Hix2Hi2V7MoeExpertEntry size");
 #endif
 
 #endif /* HIX2_HI2_V7_ABI_H */

@@ -299,6 +299,7 @@ pub const Qwen4Kernels = struct {
     qsa_attn_split: hal.KernelDesc,
     qsa_attn_prefill: hal.KernelDesc,
     qsa_attn_prefill_split: hal.KernelDesc,
+    qsa_attn_prefill_br1_wmma: ?hal.KernelDesc = null,
     qsa_attn_prefill_bm16: hal.KernelDesc,
     qsa_attn_prefill_bm16_split: hal.KernelDesc,
     qsa_attn_prefill_bm16_p1: hal.KernelDesc,
@@ -743,7 +744,7 @@ fn loadQwen4KernelsMetal(
     k.v5_fwht_quant = try device.getKernel(v6_mod, "hix2_v5_fwht_quant_i8");
     k.v6_unrot_out_128 = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128");
     k.fitq2 = Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
-    k.hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir);
+    k.hi2_v7 = hi2_v7_loader.loadOptionalKernelsOnDevice(allocator, io, device, dev_idx, hsaco_dir);
     k.is_metal = true;
     return k;
 }
@@ -946,6 +947,7 @@ fn loadQwen4KernelsRocm(
         .qsa_attn_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_split_f16"),
         .qsa_attn_prefill = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_f16"),
         .qsa_attn_prefill_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_split_f16"),
+        .qsa_attn_prefill_br1_wmma = device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_br1_wmma_f16") catch null,
         .qsa_attn_prefill_bm16 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_f16"),
         .qsa_attn_prefill_bm16_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_split_f16"),
         .qsa_attn_prefill_bm16_p1 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_f16"),
@@ -1173,7 +1175,7 @@ fn loadQwen4KernelsRocm(
         .fitq = fitq_kernels,
         .fitq2 = fitq2_kernels,
         .vocab_head = vocab_head_kernels,
-        .hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir),
+        .hi2_v7 = hi2_v7_loader.loadOptionalKernelsOnDevice(allocator, io, device, dev_idx, hsaco_dir),
         .moe_adaptive_skip = if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "moe_adaptive_kir.hsaco")) |am|
             (device.getKernel(am, "hix2_moe_adaptive_skip_f32") catch null)
         else |_|
@@ -1860,7 +1862,7 @@ pub const Qwen4ShardingPlan = struct {
 
     pub fn resolveAllowMoeEp(mc: *const model_config.ModelConfig, tp_world: u32) bool {
         if (tp_world <= 1) return false;
-        if (!mc.quant_format.isHi2V6() and !mc.quant_format.isFitq()) return false;
+        if (!mc.quant_format.isHi2V6() and !mc.quant_format.isHi2V7() and !mc.quant_format.isFitq()) return false;
         if (mc.n_routed_experts == 0 or (mc.n_routed_experts % tp_world) != 0) return false;
         if (std.c.getenv("HIX2_QWEN4_MOE_EP")) |raw| {
             if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")) return false;
@@ -1937,7 +1939,7 @@ pub const Qwen4ShardingPlan = struct {
         }
 
         const moe_ep = opts.allow_moe_ep and (tp_world > 1) and
-            (mc.quant_format.isHi2V6() or mc.quant_format.isFitq()) and
+            (mc.quant_format.isHi2V6() or mc.quant_format.isHi2V7() or mc.quant_format.isFitq()) and
             (mc.n_routed_experts > 0) and ((mc.n_routed_experts % tp_world) == 0);
         const moe_ep_world: u32 = if (moe_ep) tp_world else 1;
         const moe_ep_rank: u32 = if (moe_ep) tp_rank else 0;
@@ -3205,7 +3207,7 @@ test "Qwen4 Metal 4 kernel loader initializes qwen4_ops, common_ops, dense_gemm,
     try std.testing.expect(k.hi2_v7.?.moe_fwht_i8 != null);
     try std.testing.expect(k.hi2_v7.?.moe_gemv_pair != null);
     try std.testing.expect(k.hi2_v7.?.moe_gemv_pair_unrot128 != null);
-    try std.testing.expectEqual(@as(usize, 3), hi2v7_moe_abi.Hi2V7Bundle.kernels.len);
+    try std.testing.expectEqual(@as(usize, 10), hi2v7_moe_abi.Hi2V7Bundle.kernels.len);
     try std.testing.expect(k.hc_norm.symbol_ptr != 0);
     try std.testing.expect(k.ple_gate.symbol_ptr != 0);
     try std.testing.expect(k.gdn_step.symbol_ptr != 0);

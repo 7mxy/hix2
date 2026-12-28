@@ -34,16 +34,18 @@ __device__ __forceinline__ uint16_t npk_comb_h_bits(uint32_t state16) {
 }
 
 // Pure-ALU NPK MCG -> signed 2x E2M1 int8 in [-12, +12]; zero global LUT loads.
-// 3-step exact binary search verified 0/65536 mismatches vs trellismx.zig buildTrellisMxLuts().
+// Collapsed hi_t arithmetic + single-op v_perm_b32 verified 0/65536 mismatches vs buildTrellisMxLuts().
 __device__ __forceinline__ int32_t npk_e2m1_x2(uint32_t state16) {
     const uint32_t ch = static_cast<uint32_t>(npk_comb_h_bits(state16));
     const uint32_t ac = ch & 0x7FFFu;
     const uint32_t q = static_cast<uint32_t>(ac > 0x3D00u);
     const uint32_t b1 = static_cast<uint32_t>(ac > (q ? 0x4100u : 0x3849u));
-    const uint32_t hi_t = q ? (b1 ? 0x4324u : 0x3F24u) : (b1 ? 0x3B24u : 0x31B6u);
+    const uint32_t qb = (q << 1) | b1;
+    const uint32_t hi_t = (qb == 0u) ? 0x31B6u : (0x3724u + (qb << 10));
     const uint32_t b0 = static_cast<uint32_t>(ac > hi_t);
-    const uint32_t word = q ? kE2M1DoubledPosHi : kE2M1DoubledPosLo;
-    const int32_t mag = static_cast<int32_t>((word >> (((b1 << 1) | b0) << 3)) & 0xFFu);
+    const uint32_t idx = (qb << 1) | b0;
+    // Upper bytes of idx are 0, picking byte 0 of kE2M1DoubledPosLo (0x00) -> zero-extended mag.
+    const int32_t mag = static_cast<int32_t>(hix2_v_perm_u32(kE2M1DoubledPosHi, kE2M1DoubledPosLo, idx));
     return ((ch & 0x8000u) != 0u) ? -mag : mag;
 }
 

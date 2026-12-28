@@ -6003,6 +6003,9 @@ pub const Runner = struct {
                 const all_norm_hi2 = (lay.wq_a == .hi2v6) and (lay.wkv == .hi2v6) and
                     (!lay.is_index_source or lay.indexer.?.weights_proj == .hi2v6) and
                     (!lay.is_kv_source or (lay.compressor.?.wkv == .hi2v6 and (lay.compressor.?.wgate == null or lay.compressor.?.wgate.? == .hi2v6)));
+                const all_norm_i8 = (lay.wq_a == .i8_blk) and (lay.wkv == .i8_blk) and
+                    (!lay.is_index_source or lay.indexer.?.weights_proj == .i8_blk) and
+                    (!lay.is_kv_source or (lay.compressor.?.wkv == .i8_blk and (lay.compressor.?.wgate == null or lay.compressor.?.wgate.? == .i8_blk)));
                 const trellis_attn_norm_k: ?hal.KernelDesc = if (!self.is_metal and rk.w.quant_mode == .trellismx) rk.k.trellis_rmsnorm_quant_i8_row else null;
                 const attn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else if (trellis_attn_norm_k != null) trellis_attn_norm_k else rk.k.ds41_rmsnorm_fwht_i8;
                 const attn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
@@ -6072,7 +6075,7 @@ pub const Runner = struct {
                         try self.sub(rk, attn_fused_norm_k.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
                             .x_va = sub_res_va,
                             .w_va = lay.attn_norm_va,
-                            .out_f16_va = if (all_norm_hi2) 0 else sub_norm_va,
+                            .out_f16_va = if (all_norm_hi2 or (trellis_attn_norm_k != null and all_norm_i8)) 0 else sub_norm_va,
                             .out_i8_va = sub_x_i8_va,
                             .out_sc_va = sub_x_sc_va,
                             .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,

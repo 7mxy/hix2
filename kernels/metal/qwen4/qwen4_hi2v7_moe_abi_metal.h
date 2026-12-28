@@ -80,3 +80,41 @@ static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemvArgs, expert_mod) == 68, "
 static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemvArgs, flags) == 72, "Hix2Qwen4Hi2V7MoeGemvArgs.flags offset mismatch");
 static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemvArgs, pad0) == 76, "Hix2Qwen4Hi2V7MoeGemvArgs.pad0 offset mismatch");
 
+// Token-sorted grouped HI2 v7 MoE WMMA_i8 prefill args (optional fused FWHT-128 unrotation). — source: abi/qwen4/hix2_qwen4_abi.h
+struct Hix2Qwen4Hi2V7MoeGemmArgs {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t x_raw_va;
+    uint64_t expert_tbl_va;
+    uint64_t sorted_ids_va;
+    uint64_t cta_info_va;
+    uint64_t num_ctas_va;
+    uint64_t out_va;
+    uint32_t pairs;
+    uint32_t x_src_div;
+    uint32_t out_stride;
+    uint32_t x_stride;
+    uint32_t x_raw_stride;
+    uint32_t expert_mod;
+    uint32_t flags;
+    uint32_t r_total;
+}; // 96 bytes, align 8
+static_assert(sizeof(Hix2Qwen4Hi2V7MoeGemmArgs) == 96, "Hix2Qwen4Hi2V7MoeGemmArgs size mismatch");
+static_assert(alignof(Hix2Qwen4Hi2V7MoeGemmArgs) == 8, "Hix2Qwen4Hi2V7MoeGemmArgs align mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, x_i8_va) == 0, "Hix2Qwen4Hi2V7MoeGemmArgs.x_i8_va offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, x_sc_va) == 8, "Hix2Qwen4Hi2V7MoeGemmArgs.x_sc_va offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, x_raw_va) == 16, "Hix2Qwen4Hi2V7MoeGemmArgs.x_raw_va offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, expert_tbl_va) == 24, "Hix2Qwen4Hi2V7MoeGemmArgs.expert_tbl_va offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, sorted_ids_va) == 32, "Hix2Qwen4Hi2V7MoeGemmArgs.sorted_ids_va offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, cta_info_va) == 40, "Hix2Qwen4Hi2V7MoeGemmArgs.cta_info_va offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, num_ctas_va) == 48, "Hix2Qwen4Hi2V7MoeGemmArgs.num_ctas_va offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, out_va) == 56, "Hix2Qwen4Hi2V7MoeGemmArgs.out_va offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, pairs) == 64, "Hix2Qwen4Hi2V7MoeGemmArgs.pairs offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, x_src_div) == 68, "Hix2Qwen4Hi2V7MoeGemmArgs.x_src_div offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, out_stride) == 72, "Hix2Qwen4Hi2V7MoeGemmArgs.out_stride offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, x_stride) == 76, "Hix2Qwen4Hi2V7MoeGemmArgs.x_stride offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, x_raw_stride) == 80, "Hix2Qwen4Hi2V7MoeGemmArgs.x_raw_stride offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, expert_mod) == 84, "Hix2Qwen4Hi2V7MoeGemmArgs.expert_mod offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, flags) == 88, "Hix2Qwen4Hi2V7MoeGemmArgs.flags offset mismatch");
+static_assert(__builtin_offsetof(Hix2Qwen4Hi2V7MoeGemmArgs, r_total) == 92, "Hix2Qwen4Hi2V7MoeGemmArgs.r_total offset mismatch");
+

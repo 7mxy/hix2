@@ -202,6 +202,11 @@ pub const StepPipelineState = struct {
     ) CuMaskSplit {
         return computeCuMaskSplit(total_cus, n_dec, n_prefill, config);
     }
+
+    /// Plans a 2-stage NanoFlow intra-step nano-batch split for the live step.
+    pub fn planNanoBatchStep(input: NanoBatchInput, config: NanoBatchConfig) NanoBatchPlan {
+        return planNanoBatches(input, config);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -412,6 +417,398 @@ pub const CuMaskRegimeController = struct {
         };
     }
 };
+
+// ---------------------------------------------------------------------------
+// NanoFlow 2-stage intra-step nano-batching planner (S3 P1)
+// ---------------------------------------------------------------------------
+
+pub const NanoBatchBypassReason = enum(u8) {
+    none,
+    invalid_inputs,
+    batch_too_small,
+    insufficient_cus,
+    scratch_budget_exceeded,
+    no_overlap_gain,
+};
+
+pub const NanoBatchConfig = struct {
+    /// Minimum active request batch size before splitting into `NB0` / `NB1`.
+    min_split_batch: u32 = 8,
+    /// Minimum live active CU count before enabling 2-stage nano-batching.
+    min_split_cus: u32 = 16,
+    /// Minimum CUs reserved for each nano-batch stage when split.
+    min_cus_per_stage: u32 = 4,
+    /// Target CU share (percent) for the memory-bound `NB0` stage
+    /// (attention / `SDMA1` / P2P); the complement executes `NB1` GEMMs.
+    nb0_mem_cu_pct: u32 = 35,
+    /// Bypass splitting when timing hints are supplied and 2-stage overlap does
+    /// not strictly beat serial execution under the active GPU power cap.
+    require_overlap_gain: bool = true,
+};
+
+/// Optional per-nano-batch stage durations and power draw for NanoFlow overlap accounting.
+pub const NanoBatchStageCosts = struct {
+    /// Compute-bound `NB1` GEMM duration (`FITQ 2.0` / `HI2 v7`) in microseconds.
+    nb1_gemm_us: u64 = 0,
+    /// Memory-bound `NB0` attention duration in microseconds.
+    nb0_attn_us: u64 = 0,
+    /// Asynchronous `SDMA1` offload/prefetch duration overlapped with `NB1` in microseconds.
+    nb0_sdma1_us: u64 = 0,
+    /// Inter-GPU P2P / collective transfer duration overlapped with `NB1` in microseconds.
+    nb0_p2p_us: u64 = 0,
+    /// Launch/barrier overhead added by 2-stage splitting in microseconds.
+    split_overhead_us: u64 = 0,
+    /// Active GPU power cap in watts (`0` = unconstrained / unspecified).
+    power_cap_w: u32 = 0,
+    /// Estimated draw of the compute-bound `NB1` GEMM stage in watts.
+    gemm_power_w: u32 = 0,
+    /// Estimated draw of the memory-bound `NB0` attention / `SDMA1` / P2P stage in watts.
+    mem_power_w: u32 = 0,
+
+    pub fn hasTimings(self: NanoBatchStageCosts) bool {
+        return self.nb1_gemm_us > 0 or
+            self.nb0_attn_us > 0 or
+            self.nb0_sdma1_us > 0 or
+            self.nb0_p2p_us > 0;
+    }
+
+    pub fn nb0MemTotalUs(self: NanoBatchStageCosts) u64 {
+        return (self.nb0_attn_us +| self.nb0_sdma1_us) +| self.nb0_p2p_us;
+    }
+};
+
+pub const NanoBatchOverlapBudget = struct {
+    /// Unoverlapped serial time (`nb0_mem_us + nb1_gemm_us`).
+    serial_us: u64 = 0,
+    /// Total memory-bound `NB0` work (`nb0_attn_us + nb0_sdma1_us + nb0_p2p_us`).
+    nb0_mem_us: u64 = 0,
+    /// Compute-bound `NB1` GEMM duration.
+    nb1_gemm_us: u64 = 0,
+    /// Raw overlap window `min(nb0_mem_us, nb1_gemm_us)` prior to power-cap throttling.
+    raw_overlap_us: u64 = 0,
+    /// Effective overlap window after scaling for `power_cap_w` contention.
+    throttled_overlap_us: u64 = 0,
+    /// Non-overlapped tail `max(nb0_mem_us, nb1_gemm_us) - raw_overlap_us`.
+    tail_us: u64 = 0,
+    /// 2-stage launch/barrier overhead.
+    split_overhead_us: u64 = 0,
+    /// Estimated 2-stage wall time (`throttled_overlap_us + tail_us + split_overhead_us`).
+    overlapped_us: u64 = 0,
+    /// Latency saved vs serial execution (`serial_us - overlapped_us`, saturating at 0).
+    hidden_us: u64 = 0,
+    /// Combined instantaneous draw during overlap (`gemm_power_w + mem_power_w`).
+    combined_power_w: u32 = 0,
+    /// Active power cap copied from stage costs (`0` = unconstrained).
+    power_cap_w: u32 = 0,
+    /// True when `power_cap_w > 0` and `combined_power_w > power_cap_w` during overlap.
+    power_throttled: bool = false,
+    /// Throttle multiplier in basis points (`10_000` = 1.00x).
+    throttle_bps: u32 = 10_000,
+    /// Overlap savings in basis points (`hidden_us * 10_000 / serial_us`).
+    overlap_efficiency_bps: u32 = 0,
+
+    pub fn hasGain(self: NanoBatchOverlapBudget) bool {
+        return self.overlapped_us < self.serial_us and self.hidden_us > 0;
+    }
+};
+
+pub const NanoBatchInput = struct {
+    /// Active decode requests in this step.
+    n_decode: u32,
+    /// Active prefill requests in this step (`0` if caller tracks prefill only by tokens).
+    n_prefill_reqs: u32 = 0,
+    /// Total prefill tokens in this step.
+    prefill_toks: u32 = 0,
+    /// Total GPU CUs reported by hardware caps (never hardcoded per arch).
+    total_cus: u32,
+    /// Currently active CUs under any live `SET_CU_MASK` partition (`<= total_cus`).
+    active_cus: u32,
+    /// Available scratch memory for double-buffered nano-batches (bytes).
+    scratch_budget_bytes: u64 = 0,
+    /// Per-request scratch footprint (bytes).
+    scratch_per_req_bytes: u64 = 0,
+    /// Per-prefill-token scratch footprint (bytes).
+    scratch_per_prefill_tok_bytes: u64 = 0,
+    /// Fixed per-stage scratch overhead (bytes).
+    fixed_scratch_per_stage_bytes: u64 = 0,
+    /// Optional overlap timing and power-cap inputs.
+    stage_costs: NanoBatchStageCosts = .{},
+};
+
+/// Partition of an active step batch into balanced `NB0` / `NB1` nano-batches.
+///
+/// When `split == true`, `NB0` carries memory-bound attention / `SDMA1` / P2P
+/// while `NB1` carries compute-bound `FITQ 2.0` / `HI2 v7` GEMMs.
+pub const NanoBatchSplit = struct {
+    split: bool,
+    total_reqs: u32,
+    nb0_reqs: u32,
+    nb1_reqs: u32,
+    nb0_decode_reqs: u32,
+    nb1_decode_reqs: u32,
+    nb0_prefill_toks: u32,
+    nb1_prefill_toks: u32,
+    active_cus: u32,
+    nb0_cus: u32,
+    nb1_cus: u32,
+
+    pub fn isValid(self: NanoBatchSplit) bool {
+        const req_sum = std.math.add(u32, self.nb0_reqs, self.nb1_reqs) catch return false;
+        if (req_sum != self.total_reqs) return false;
+
+        const dec_sum = std.math.add(u32, self.nb0_decode_reqs, self.nb1_decode_reqs) catch return false;
+        if (dec_sum > self.total_reqs) return false;
+        if (self.nb0_decode_reqs > self.nb0_reqs or self.nb1_decode_reqs > self.nb1_reqs) return false;
+
+        const cu_sum = std.math.add(u32, self.nb0_cus, self.nb1_cus) catch return false;
+        if (cu_sum > self.active_cus) return false;
+
+        if (!self.split) {
+            return self.nb1_reqs == 0 and
+                self.nb1_decode_reqs == 0 and
+                self.nb1_prefill_toks == 0 and
+                self.nb1_cus == 0 and
+                self.nb0_cus == self.active_cus;
+        }
+        const has_req_split = self.nb0_reqs >= 1 and self.nb1_reqs >= 1;
+        const has_tok_only_split = self.total_reqs == 0 and
+            self.nb0_prefill_toks >= 1 and
+            self.nb1_prefill_toks >= 1;
+        return (has_req_split or has_tok_only_split) and
+            self.nb0_cus >= 1 and
+            self.nb1_cus >= 1 and
+            cu_sum == self.active_cus;
+    }
+
+    pub fn hasValidCuPartition(self: NanoBatchSplit) bool {
+        if (!self.split) return self.nb0_cus == self.active_cus and self.nb1_cus == 0;
+        const cu_sum = std.math.add(u32, self.nb0_cus, self.nb1_cus) catch return false;
+        return self.nb0_cus >= 1 and self.nb1_cus >= 1 and cu_sum == self.active_cus;
+    }
+};
+
+pub const NanoBatchPlan = struct {
+    split: NanoBatchSplit,
+    bypass_reason: NanoBatchBypassReason,
+    required_scratch_bytes: u64,
+    scratch_budget_bytes: u64,
+    overlap: NanoBatchOverlapBudget,
+
+    pub fn isSplit(self: NanoBatchPlan) bool {
+        return self.split.split;
+    }
+};
+
+fn makeNanoBatchBypass(
+    total_reqs: u32,
+    n_decode: u32,
+    prefill_toks: u32,
+    active_cus: u32,
+    reason: NanoBatchBypassReason,
+    required_scratch_bytes: u64,
+    scratch_budget_bytes: u64,
+    overlap: NanoBatchOverlapBudget,
+) NanoBatchPlan {
+    return .{
+        .split = .{
+            .split = false,
+            .total_reqs = total_reqs,
+            .nb0_reqs = total_reqs,
+            .nb1_reqs = 0,
+            .nb0_decode_reqs = n_decode,
+            .nb1_decode_reqs = 0,
+            .nb0_prefill_toks = prefill_toks,
+            .nb1_prefill_toks = 0,
+            .active_cus = active_cus,
+            .nb0_cus = active_cus,
+            .nb1_cus = 0,
+        },
+        .bypass_reason = reason,
+        .required_scratch_bytes = required_scratch_bytes,
+        .scratch_budget_bytes = scratch_budget_bytes,
+        .overlap = overlap,
+    };
+}
+
+fn computeStageScratchBytes(
+    fixed_bytes: u64,
+    n_reqs: u32,
+    per_req_bytes: u64,
+    prefill_toks: u32,
+    per_tok_bytes: u64,
+) ?u64 {
+    const req_bytes = std.math.mul(u64, @as(u64, n_reqs), per_req_bytes) catch return null;
+    const tok_bytes = std.math.mul(u64, @as(u64, prefill_toks), per_tok_bytes) catch return null;
+    const with_reqs = std.math.add(u64, fixed_bytes, req_bytes) catch return null;
+    return std.math.add(u64, with_reqs, tok_bytes) catch return null;
+}
+
+/// Computes deterministic, overflow-safe 2-stage NanoFlow overlap budget accounting
+/// for `NB1` compute-bound GEMMs (`FITQ 2.0` / `HI2 v7`) overlapped against `NB0`
+/// memory-bound attention, `SDMA1`, and P2P transfers under the GPU power cap.
+pub fn computeNanoBatchOverlapBudget(costs: NanoBatchStageCosts) NanoBatchOverlapBudget {
+    const nb0_mem_us = costs.nb0MemTotalUs();
+    const nb1_gemm_us = costs.nb1_gemm_us;
+    const serial_us = nb0_mem_us +| nb1_gemm_us;
+    const raw_overlap_us = @min(nb0_mem_us, nb1_gemm_us);
+    const tail_us = @max(nb0_mem_us, nb1_gemm_us) - raw_overlap_us;
+    const combined_power_u64: u64 = @as(u64, costs.gemm_power_w) + @as(u64, costs.mem_power_w);
+    const combined_power_w: u32 = @intCast(@min(combined_power_u64, @as(u64, std.math.maxInt(u32))));
+
+    var power_throttled = false;
+    var throttle_bps: u32 = 10_000;
+    var throttled_overlap_us = raw_overlap_us;
+
+    if (costs.power_cap_w > 0 and combined_power_u64 > costs.power_cap_w and raw_overlap_us > 0) {
+        power_throttled = true;
+        const cap_u128: u128 = costs.power_cap_w;
+        const comb_u128: u128 = combined_power_u64;
+        const bps_u128 = (comb_u128 * 10_000 + cap_u128 - 1) / cap_u128;
+        throttle_bps = @intCast(@min(bps_u128, @as(u128, std.math.maxInt(u32))));
+        const scaled_u128 = (@as(u128, raw_overlap_us) * comb_u128 + cap_u128 - 1) / cap_u128;
+        throttled_overlap_us = @intCast(@min(scaled_u128, @as(u128, std.math.maxInt(u64))));
+    }
+
+    const overlapped_us = (throttled_overlap_us +| tail_us) +| costs.split_overhead_us;
+    const hidden_us = if (overlapped_us < serial_us) serial_us - overlapped_us else 0;
+    const efficiency_bps: u32 = if (serial_us > 0 and hidden_us > 0) blk: {
+        const eff_u128 = (@as(u128, hidden_us) * 10_000) / @as(u128, serial_us);
+        break :blk @intCast(@min(eff_u128, @as(u128, 10_000)));
+    } else 0;
+
+    return .{
+        .serial_us = serial_us,
+        .nb0_mem_us = nb0_mem_us,
+        .nb1_gemm_us = nb1_gemm_us,
+        .raw_overlap_us = raw_overlap_us,
+        .throttled_overlap_us = throttled_overlap_us,
+        .tail_us = tail_us,
+        .split_overhead_us = costs.split_overhead_us,
+        .overlapped_us = overlapped_us,
+        .hidden_us = hidden_us,
+        .combined_power_w = combined_power_w,
+        .power_cap_w = costs.power_cap_w,
+        .power_throttled = power_throttled,
+        .throttle_bps = throttle_bps,
+        .overlap_efficiency_bps = efficiency_bps,
+    };
+}
+
+/// Deterministic, zero-alloc 2-stage NanoFlow intra-step nano-batching planner.
+///
+/// Splits active batches (`total_reqs >= min_split_batch`, default `8`; or
+/// `prefill_toks >= min_split_batch` for token-only pure prefill with `total_reqs == 0`)
+/// into balanced `NB0` / `NB1` micro-batches (odd counts biased to `NB0`, e.g. `9 -> 5/4`) with
+/// complementary non-zero CU shares (`nb0_cus + nb1_cus == active_cus`). Cleanly
+/// bypasses when batch size is too small, active CU mask is too narrow, double-buffered
+/// scratch budget cannot fit both ping-pong buffers, inputs are invalid/overflow, or
+/// power-capped timing estimates show no overlap gain.
+pub fn planNanoBatches(input: NanoBatchInput, config: NanoBatchConfig) NanoBatchPlan {
+    const overlap = computeNanoBatchOverlapBudget(input.stage_costs);
+    const safe_active_cus = @min(input.active_cus, input.total_cus);
+
+    const total_reqs = std.math.add(u32, input.n_decode, input.n_prefill_reqs) catch {
+        return makeNanoBatchBypass(0, 0, 0, safe_active_cus, .invalid_inputs, 0, input.scratch_budget_bytes, overlap);
+    };
+    const token_only_pure_prefill = (total_reqs == 0 and input.prefill_toks > 0);
+    if ((total_reqs == 0 and input.prefill_toks == 0) or input.total_cus == 0 or input.active_cus == 0 or input.active_cus > input.total_cus) {
+        return makeNanoBatchBypass(total_reqs, input.n_decode, input.prefill_toks, safe_active_cus, .invalid_inputs, 0, input.scratch_budget_bytes, overlap);
+    }
+
+    const min_batch = @max(@as(u32, 2), config.min_split_batch);
+    const effective_batch = if (token_only_pure_prefill) input.prefill_toks else total_reqs;
+    if (effective_batch < min_batch) {
+        return makeNanoBatchBypass(total_reqs, input.n_decode, input.prefill_toks, input.active_cus, .batch_too_small, 0, input.scratch_budget_bytes, overlap);
+    }
+
+    const min_per_stage = @max(@as(u32, 1), config.min_cus_per_stage);
+    const min_cus_required: u64 = @max(@as(u64, 2), @max(@as(u64, config.min_split_cus), @as(u64, min_per_stage) * 2));
+    if (@as(u64, input.active_cus) < min_cus_required) {
+        return makeNanoBatchBypass(total_reqs, input.n_decode, input.prefill_toks, input.active_cus, .insufficient_cus, 0, input.scratch_budget_bytes, overlap);
+    }
+
+    // Balance decode and prefill requests across NB0 / NB1 (odd total goes to NB0: e.g., 9 -> 5/4).
+    const nb1_dec = input.n_decode / 2;
+    const nb0_dec = input.n_decode - nb1_dec;
+    const nb0_pf_reqs, const nb1_pf_reqs = if (nb0_dec > nb1_dec)
+        .{ input.n_prefill_reqs / 2, input.n_prefill_reqs - (input.n_prefill_reqs / 2) }
+    else
+        .{ input.n_prefill_reqs - (input.n_prefill_reqs / 2), input.n_prefill_reqs / 2 };
+
+    const nb0_reqs = nb0_dec + nb0_pf_reqs;
+    const nb1_reqs = nb1_dec + nb1_pf_reqs;
+
+    // Distribute prefill tokens proportionally to prefill requests (or evenly if tracked by tokens only).
+    var nb0_pf_toks: u32 = 0;
+    var nb1_pf_toks: u32 = 0;
+    if (input.prefill_toks > 0) {
+        if (input.n_prefill_reqs == 0) {
+            nb1_pf_toks = input.prefill_toks / 2;
+            nb0_pf_toks = input.prefill_toks - nb1_pf_toks;
+        } else {
+            const toks_u64: u64 = input.prefill_toks;
+            const pf_u64: u64 = input.n_prefill_reqs;
+            const nb0_toks_u64 = (toks_u64 * @as(u64, nb0_pf_reqs) + (pf_u64 / 2)) / pf_u64;
+            nb0_pf_toks = @intCast(@min(toks_u64, nb0_toks_u64));
+            nb1_pf_toks = input.prefill_toks - nb0_pf_toks;
+        }
+    }
+
+    // Ping-pong double-buffer scratch must hold the larger nano-batch on either slot.
+    const nb0_scratch = computeStageScratchBytes(
+        input.fixed_scratch_per_stage_bytes,
+        nb0_reqs,
+        input.scratch_per_req_bytes,
+        nb0_pf_toks,
+        input.scratch_per_prefill_tok_bytes,
+    ) orelse {
+        return makeNanoBatchBypass(total_reqs, input.n_decode, input.prefill_toks, input.active_cus, .scratch_budget_exceeded, std.math.maxInt(u64), input.scratch_budget_bytes, overlap);
+    };
+    const nb1_scratch = computeStageScratchBytes(
+        input.fixed_scratch_per_stage_bytes,
+        nb1_reqs,
+        input.scratch_per_req_bytes,
+        nb1_pf_toks,
+        input.scratch_per_prefill_tok_bytes,
+    ) orelse {
+        return makeNanoBatchBypass(total_reqs, input.n_decode, input.prefill_toks, input.active_cus, .scratch_budget_exceeded, std.math.maxInt(u64), input.scratch_budget_bytes, overlap);
+    };
+    const required_double_buf = std.math.mul(u64, @max(nb0_scratch, nb1_scratch), 2) catch {
+        return makeNanoBatchBypass(total_reqs, input.n_decode, input.prefill_toks, input.active_cus, .scratch_budget_exceeded, std.math.maxInt(u64), input.scratch_budget_bytes, overlap);
+    };
+    if (required_double_buf > 0 and required_double_buf > input.scratch_budget_bytes) {
+        return makeNanoBatchBypass(total_reqs, input.n_decode, input.prefill_toks, input.active_cus, .scratch_budget_exceeded, required_double_buf, input.scratch_budget_bytes, overlap);
+    }
+
+    if (config.require_overlap_gain and input.stage_costs.hasTimings() and !overlap.hasGain()) {
+        return makeNanoBatchBypass(total_reqs, input.n_decode, input.prefill_toks, input.active_cus, .no_overlap_gain, required_double_buf, input.scratch_budget_bytes, overlap);
+    }
+
+    const mem_pct = std.math.clamp(config.nb0_mem_cu_pct, 1, 99);
+    const raw_nb0_cus: u32 = @intCast((@as(u64, input.active_cus) * @as(u64, mem_pct)) / 100);
+    const nb0_cus = std.math.clamp(raw_nb0_cus, min_per_stage, input.active_cus - min_per_stage);
+    const nb1_cus = input.active_cus - nb0_cus;
+
+    return .{
+        .split = .{
+            .split = true,
+            .total_reqs = total_reqs,
+            .nb0_reqs = nb0_reqs,
+            .nb1_reqs = nb1_reqs,
+            .nb0_decode_reqs = nb0_dec,
+            .nb1_decode_reqs = nb1_dec,
+            .nb0_prefill_toks = nb0_pf_toks,
+            .nb1_prefill_toks = nb1_pf_toks,
+            .active_cus = input.active_cus,
+            .nb0_cus = nb0_cus,
+            .nb1_cus = nb1_cus,
+        },
+        .bypass_reason = .none,
+        .required_scratch_bytes = required_double_buf,
+        .scratch_budget_bytes = input.scratch_budget_bytes,
+        .overlap = overlap,
+    };
+}
 
 // ---------------------------------------------------------------------------
 // Host unit tests
@@ -769,4 +1166,451 @@ test "CuMaskRegimeController hysteresis suppresses redundant updates and tracks 
     try std.testing.expect(r6.decode_changed and r6.prefill_changed);
     try std.testing.expectEqual(@as(u32, 41), r6.split.decode_cus);
     try std.testing.expectEqual(@as(u32, 55), r6.split.prefill_cus);
+}
+
+test "planNanoBatches bypasses small batches and splits c=8,9,12,16,32 cleanly" {
+    const cfg: NanoBatchConfig = .{};
+
+    // Bypass for c < 8.
+    for ([_]u32{ 1, 4, 7 }) |c| {
+        const plan = planNanoBatches(.{
+            .n_decode = c,
+            .total_cus = 72,
+            .active_cus = 72,
+        }, cfg);
+        try std.testing.expect(!plan.isSplit());
+        try std.testing.expectEqual(NanoBatchBypassReason.batch_too_small, plan.bypass_reason);
+        try std.testing.expect(plan.split.isValid());
+        try std.testing.expect(plan.split.hasValidCuPartition());
+        try std.testing.expectEqual(c, plan.split.nb0_reqs);
+        try std.testing.expectEqual(@as(u32, 0), plan.split.nb1_reqs);
+        try std.testing.expectEqual(@as(u32, 72), plan.split.nb0_cus);
+        try std.testing.expectEqual(@as(u32, 0), plan.split.nb1_cus);
+    }
+
+    // Balanced 2-stage splits for c = 8, 9, 12, 16, 32.
+    const cases = [_]struct { c: u32, nb0: u32, nb1: u32 }{
+        .{ .c = 8, .nb0 = 4, .nb1 = 4 },
+        .{ .c = 9, .nb0 = 5, .nb1 = 4 },
+        .{ .c = 12, .nb0 = 6, .nb1 = 6 },
+        .{ .c = 16, .nb0 = 8, .nb1 = 8 },
+        .{ .c = 32, .nb0 = 16, .nb1 = 16 },
+    };
+    for (cases) |tc| {
+        const plan = StepPipelineState.planNanoBatchStep(.{
+            .n_decode = tc.c,
+            .total_cus = 72,
+            .active_cus = 72,
+        }, cfg);
+        try std.testing.expect(plan.isSplit());
+        try std.testing.expectEqual(NanoBatchBypassReason.none, plan.bypass_reason);
+        try std.testing.expect(plan.split.isValid());
+        try std.testing.expect(plan.split.hasValidCuPartition());
+        try std.testing.expectEqual(tc.nb0, plan.split.nb0_reqs);
+        try std.testing.expectEqual(tc.nb1, plan.split.nb1_reqs);
+        try std.testing.expectEqual(tc.nb0, plan.split.nb0_decode_reqs);
+        try std.testing.expectEqual(tc.nb1, plan.split.nb1_decode_reqs);
+        try std.testing.expectEqual(@as(u32, 72), plan.split.nb0_cus + plan.split.nb1_cus);
+        try std.testing.expect(plan.split.nb0_cus >= cfg.min_cus_per_stage);
+        try std.testing.expect(plan.split.nb1_cus >= cfg.min_cus_per_stage);
+    }
+
+    // Odd mixed decode+prefill balances totals (e.g. 5 dec + 5 pf -> 5/5; 5 dec + 4 pf -> 5/4).
+    const mixed_even = planNanoBatches(.{
+        .n_decode = 5,
+        .n_prefill_reqs = 5,
+        .prefill_toks = 1000,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, cfg);
+    try std.testing.expect(mixed_even.isSplit());
+    try std.testing.expect(mixed_even.split.isValid());
+    try std.testing.expectEqual(@as(u32, 5), mixed_even.split.nb0_reqs);
+    try std.testing.expectEqual(@as(u32, 5), mixed_even.split.nb1_reqs);
+    try std.testing.expectEqual(@as(u32, 3), mixed_even.split.nb0_decode_reqs);
+    try std.testing.expectEqual(@as(u32, 2), mixed_even.split.nb1_decode_reqs);
+    try std.testing.expectEqual(@as(u32, 1000), mixed_even.split.nb0_prefill_toks + mixed_even.split.nb1_prefill_toks);
+    try std.testing.expectEqual(@as(u32, 400), mixed_even.split.nb0_prefill_toks);
+    try std.testing.expectEqual(@as(u32, 600), mixed_even.split.nb1_prefill_toks);
+
+    const mixed_odd = planNanoBatches(.{
+        .n_decode = 5,
+        .n_prefill_reqs = 4,
+        .prefill_toks = 800,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, cfg);
+    try std.testing.expect(mixed_odd.isSplit());
+    try std.testing.expect(mixed_odd.split.isValid());
+    try std.testing.expectEqual(@as(u32, 5), mixed_odd.split.nb0_reqs);
+    try std.testing.expectEqual(@as(u32, 4), mixed_odd.split.nb1_reqs);
+    try std.testing.expectEqual(@as(u32, 400), mixed_odd.split.nb0_prefill_toks);
+    try std.testing.expectEqual(@as(u32, 400), mixed_odd.split.nb1_prefill_toks);
+
+    // Token-only prefill (n_prefill_reqs == 0, prefill_toks > 0) splits tokens evenly.
+    const tok_only_pf = planNanoBatches(.{
+        .n_decode = 8,
+        .prefill_toks = 513,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, cfg);
+    try std.testing.expect(tok_only_pf.isSplit());
+    try std.testing.expectEqual(@as(u32, 257), tok_only_pf.split.nb0_prefill_toks);
+    try std.testing.expectEqual(@as(u32, 256), tok_only_pf.split.nb1_prefill_toks);
+
+    // Token-only pure prefill (n_decode == 0, n_prefill_reqs == 0, prefill_toks > 0).
+    const pure_tok_pf = planNanoBatches(.{
+        .n_decode = 0,
+        .n_prefill_reqs = 0,
+        .prefill_toks = 513,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, cfg);
+    try std.testing.expect(pure_tok_pf.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.none, pure_tok_pf.bypass_reason);
+    try std.testing.expect(pure_tok_pf.split.isValid());
+    try std.testing.expect(pure_tok_pf.split.hasValidCuPartition());
+    try std.testing.expectEqual(@as(u32, 0), pure_tok_pf.split.total_reqs);
+    try std.testing.expectEqual(@as(u32, 257), pure_tok_pf.split.nb0_prefill_toks);
+    try std.testing.expectEqual(@as(u32, 256), pure_tok_pf.split.nb1_prefill_toks);
+
+    // Token-only pure prefill respects min_batch floor (>= 2) and scratch gating.
+    const pure_tok_min2 = planNanoBatches(.{
+        .n_decode = 0,
+        .prefill_toks = 2,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, .{ .min_split_batch = 2 });
+    try std.testing.expect(pure_tok_min2.isSplit());
+    try std.testing.expect(pure_tok_min2.split.isValid());
+    try std.testing.expectEqual(@as(u32, 1), pure_tok_min2.split.nb0_prefill_toks);
+    try std.testing.expectEqual(@as(u32, 1), pure_tok_min2.split.nb1_prefill_toks);
+
+    const pure_tok_too_small = planNanoBatches(.{
+        .n_decode = 0,
+        .prefill_toks = 7,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, cfg);
+    try std.testing.expect(!pure_tok_too_small.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.batch_too_small, pure_tok_too_small.bypass_reason);
+    try std.testing.expect(pure_tok_too_small.split.isValid());
+
+    const pure_tok_single = planNanoBatches(.{
+        .n_decode = 0,
+        .prefill_toks = 1,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, .{ .min_split_batch = 1 });
+    try std.testing.expect(!pure_tok_single.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.batch_too_small, pure_tok_single.bypass_reason);
+    try std.testing.expect(pure_tok_single.split.isValid());
+}
+
+test "planNanoBatches respects active CU masks across 18,24,36,48,72,96 and bypasses tiny masks" {
+    const cfg: NanoBatchConfig = .{};
+
+    // Tiny / restricted CU masks bypass cleanly without splitting.
+    for ([_]u32{ 1, 4, 8, 12, 15 }) |active_cus| {
+        const plan = planNanoBatches(.{
+            .n_decode = 12,
+            .total_cus = 72,
+            .active_cus = active_cus,
+        }, cfg);
+        try std.testing.expect(!plan.isSplit());
+        try std.testing.expectEqual(NanoBatchBypassReason.insufficient_cus, plan.bypass_reason);
+        try std.testing.expect(plan.split.isValid());
+        try std.testing.expectEqual(active_cus, plan.split.nb0_cus);
+        try std.testing.expectEqual(@as(u32, 0), plan.split.nb1_cus);
+    }
+
+    // Active CU counts across device caps and masked partitions.
+    for ([_]u32{ 18, 24, 36, 48, 72, 96 }) |active_cus| {
+        const plan = planNanoBatches(.{
+            .n_decode = 16,
+            .total_cus = 96,
+            .active_cus = active_cus,
+        }, cfg);
+        try std.testing.expect(plan.isSplit());
+        try std.testing.expect(plan.split.isValid());
+        try std.testing.expect(plan.split.hasValidCuPartition());
+        try std.testing.expectEqual(active_cus, plan.split.nb0_cus + plan.split.nb1_cus);
+        try std.testing.expect(plan.split.nb0_cus >= cfg.min_cus_per_stage);
+        try std.testing.expect(plan.split.nb1_cus >= cfg.min_cus_per_stage);
+        // Compute-bound NB1 GEMM stage receives at least as many CUs as memory-bound NB0.
+        try std.testing.expect(plan.split.nb1_cus >= plan.split.nb0_cus);
+    }
+
+    // Custom min_cus_per_stage forces bypass when active_cus < 2 * min_cus_per_stage.
+    const narrow = planNanoBatches(.{
+        .n_decode = 12,
+        .total_cus = 72,
+        .active_cus = 18,
+    }, .{ .min_split_cus = 16, .min_cus_per_stage = 10 });
+    try std.testing.expect(!narrow.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.insufficient_cus, narrow.bypass_reason);
+}
+
+test "planNanoBatches gates double-buffered scratch budget including odd ping-pong slot sizing" {
+    const cfg: NanoBatchConfig = .{};
+
+    // c = 9 -> 5/4; ping-pong double buffer must hold 2 * 5 = 10 req slots + 2 * fixed.
+    const per_req: u64 = 1024;
+    const fixed: u64 = 512;
+    const required_odd: u64 = 2 * (fixed + 5 * per_req); // 11264 bytes
+
+    const fits_exact = planNanoBatches(.{
+        .n_decode = 9,
+        .total_cus = 72,
+        .active_cus = 72,
+        .scratch_budget_bytes = required_odd,
+        .scratch_per_req_bytes = per_req,
+        .fixed_scratch_per_stage_bytes = fixed,
+    }, cfg);
+    try std.testing.expect(fits_exact.isSplit());
+    try std.testing.expectEqual(required_odd, fits_exact.required_scratch_bytes);
+
+    const too_tight = planNanoBatches(.{
+        .n_decode = 9,
+        .total_cus = 72,
+        .active_cus = 72,
+        .scratch_budget_bytes = required_odd - 1,
+        .scratch_per_req_bytes = per_req,
+        .fixed_scratch_per_stage_bytes = fixed,
+    }, cfg);
+    try std.testing.expect(!too_tight.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.scratch_budget_exceeded, too_tight.bypass_reason);
+    try std.testing.expectEqual(required_odd, too_tight.required_scratch_bytes);
+    try std.testing.expect(too_tight.split.isValid());
+
+    // Zero budget with non-zero demand bypasses cleanly.
+    const zero_budget = planNanoBatches(.{
+        .n_decode = 12,
+        .total_cus = 72,
+        .active_cus = 72,
+        .scratch_budget_bytes = 0,
+        .scratch_per_req_bytes = 4096,
+    }, cfg);
+    try std.testing.expect(!zero_budget.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.scratch_budget_exceeded, zero_budget.bypass_reason);
+
+    // Prefill-token scratch overflow bypasses cleanly without integer panic.
+    const overflow_scratch = planNanoBatches(.{
+        .n_decode = 8,
+        .n_prefill_reqs = 2,
+        .prefill_toks = 1024,
+        .total_cus = 72,
+        .active_cus = 72,
+        .scratch_budget_bytes = std.math.maxInt(u64),
+        .scratch_per_prefill_tok_bytes = std.math.maxInt(u64) / 8,
+    }, cfg);
+    try std.testing.expect(!overflow_scratch.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.scratch_budget_exceeded, overflow_scratch.bypass_reason);
+    try std.testing.expectEqual(std.math.maxInt(u64), overflow_scratch.required_scratch_bytes);
+}
+
+test "computeNanoBatchOverlapBudget accounts for NB1 GEMM vs NB0 attn/SDMA1/P2P under power cap" {
+    // Within 175 W power cap: full overlap without throttling.
+    const within_cap = computeNanoBatchOverlapBudget(.{
+        .nb1_gemm_us = 400,
+        .nb0_attn_us = 250,
+        .nb0_sdma1_us = 80,
+        .nb0_p2p_us = 50,
+        .split_overhead_us = 20,
+        .power_cap_w = 175,
+        .gemm_power_w = 110,
+        .mem_power_w = 60,
+    });
+    try std.testing.expectEqual(@as(u64, 380), within_cap.nb0_mem_us);
+    try std.testing.expectEqual(@as(u64, 400), within_cap.nb1_gemm_us);
+    try std.testing.expectEqual(@as(u64, 780), within_cap.serial_us);
+    try std.testing.expectEqual(@as(u64, 380), within_cap.raw_overlap_us);
+    try std.testing.expectEqual(@as(u64, 380), within_cap.throttled_overlap_us);
+    try std.testing.expectEqual(@as(u64, 20), within_cap.tail_us);
+    try std.testing.expectEqual(@as(u64, 420), within_cap.overlapped_us);
+    try std.testing.expectEqual(@as(u64, 360), within_cap.hidden_us);
+    try std.testing.expectEqual(@as(u32, 170), within_cap.combined_power_w);
+    try std.testing.expect(!within_cap.power_throttled);
+    try std.testing.expectEqual(@as(u32, 10_000), within_cap.throttle_bps);
+    try std.testing.expectEqual(@as(u32, 4615), within_cap.overlap_efficiency_bps);
+    try std.testing.expect(within_cap.hasGain());
+
+    // Exceeding 175 W stretches the overlap window proportionally.
+    const capped = computeNanoBatchOverlapBudget(.{
+        .nb1_gemm_us = 400,
+        .nb0_attn_us = 250,
+        .nb0_sdma1_us = 80,
+        .nb0_p2p_us = 50,
+        .split_overhead_us = 20,
+        .power_cap_w = 175,
+        .gemm_power_w = 150,
+        .mem_power_w = 70,
+    });
+    try std.testing.expect(capped.power_throttled);
+    try std.testing.expectEqual(@as(u32, 220), capped.combined_power_w);
+    try std.testing.expectEqual(@as(u32, 12_572), capped.throttle_bps);
+    try std.testing.expectEqual(@as(u64, 478), capped.throttled_overlap_us);
+    try std.testing.expectEqual(@as(u64, 518), capped.overlapped_us);
+    try std.testing.expectEqual(@as(u64, 262), capped.hidden_us);
+    try std.testing.expect(capped.hasGain());
+    try std.testing.expect(capped.overlapped_us > within_cap.overlapped_us);
+
+    // Severe power contention eliminates gain and causes planNanoBatches to bypass.
+    const no_gain_plan = planNanoBatches(.{
+        .n_decode = 8,
+        .n_prefill_reqs = 4,
+        .prefill_toks = 512,
+        .total_cus = 72,
+        .active_cus = 72,
+        .stage_costs = .{
+            .nb1_gemm_us = 400,
+            .nb0_attn_us = 250,
+            .nb0_sdma1_us = 80,
+            .nb0_p2p_us = 50,
+            .split_overhead_us = 20,
+            .power_cap_w = 175,
+            .gemm_power_w = 200,
+            .mem_power_w = 200,
+        },
+    }, .{});
+    try std.testing.expect(!no_gain_plan.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.no_overlap_gain, no_gain_plan.bypass_reason);
+    try std.testing.expect(no_gain_plan.overlap.power_throttled);
+    try std.testing.expect(!no_gain_plan.overlap.hasGain());
+
+    // Pure compute (zero memory/SDMA/P2P) has zero overlap gain and bypasses cleanly.
+    const pure_compute = planNanoBatches(.{
+        .n_decode = 12,
+        .total_cus = 72,
+        .active_cus = 72,
+        .stage_costs = .{ .nb1_gemm_us = 500 },
+    }, .{});
+    try std.testing.expect(!pure_compute.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.no_overlap_gain, pure_compute.bypass_reason);
+}
+
+test "planNanoBatches and overlap budget guard zero inputs and integer overflow" {
+    const cfg: NanoBatchConfig = .{};
+
+    const zero_reqs = planNanoBatches(.{
+        .n_decode = 0,
+        .n_prefill_reqs = 0,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, cfg);
+    try std.testing.expect(!zero_reqs.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.invalid_inputs, zero_reqs.bypass_reason);
+    try std.testing.expect(zero_reqs.split.isValid());
+
+    const zero_total_cus = planNanoBatches(.{
+        .n_decode = 12,
+        .total_cus = 0,
+        .active_cus = 0,
+    }, cfg);
+    try std.testing.expect(!zero_total_cus.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.invalid_inputs, zero_total_cus.bypass_reason);
+    try std.testing.expect(zero_total_cus.split.isValid());
+
+    const active_gt_total = planNanoBatches(.{
+        .n_decode = 12,
+        .total_cus = 36,
+        .active_cus = 72,
+    }, cfg);
+    try std.testing.expect(!active_gt_total.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.invalid_inputs, active_gt_total.bypass_reason);
+    try std.testing.expect(active_gt_total.split.isValid());
+    try std.testing.expectEqual(@as(u32, 36), active_gt_total.split.active_cus);
+
+    const req_overflow = planNanoBatches(.{
+        .n_decode = std.math.maxInt(u32),
+        .n_prefill_reqs = 1,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, cfg);
+    try std.testing.expect(!req_overflow.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.invalid_inputs, req_overflow.bypass_reason);
+    try std.testing.expect(req_overflow.split.isValid());
+
+    const huge_cus = planNanoBatches(.{
+        .n_decode = 16,
+        .total_cus = std.math.maxInt(u32),
+        .active_cus = std.math.maxInt(u32),
+    }, cfg);
+    try std.testing.expect(huge_cus.isSplit());
+    try std.testing.expect(huge_cus.split.isValid());
+    try std.testing.expect(huge_cus.split.hasValidCuPartition());
+
+    const huge_toks = planNanoBatches(.{
+        .n_decode = 4,
+        .n_prefill_reqs = 4,
+        .prefill_toks = std.math.maxInt(u32),
+        .total_cus = 72,
+        .active_cus = 72,
+    }, cfg);
+    try std.testing.expect(huge_toks.isSplit());
+    try std.testing.expect(huge_toks.split.isValid());
+    try std.testing.expectEqual(std.math.maxInt(u32), huge_toks.split.nb0_prefill_toks + huge_toks.split.nb1_prefill_toks);
+
+    const huge_overlap = computeNanoBatchOverlapBudget(.{
+        .nb1_gemm_us = std.math.maxInt(u64),
+        .nb0_attn_us = std.math.maxInt(u64),
+        .nb0_sdma1_us = 100,
+        .nb0_p2p_us = 100,
+        .split_overhead_us = 50,
+        .power_cap_w = 1,
+        .gemm_power_w = std.math.maxInt(u32),
+        .mem_power_w = std.math.maxInt(u32),
+    });
+    try std.testing.expect(huge_overlap.power_throttled);
+    try std.testing.expectEqual(std.math.maxInt(u64), huge_overlap.throttled_overlap_us);
+    try std.testing.expectEqual(std.math.maxInt(u64), huge_overlap.overlapped_us);
+    try std.testing.expectEqual(@as(u64, 0), huge_overlap.hidden_us);
+
+    // CodeRabbit minor regression checks:
+    // 1. hasValidCuPartition requires exact equality (nb0_cus + nb1_cus == active_cus).
+    const unassigned_cus = NanoBatchSplit{
+        .split = true,
+        .total_reqs = 8,
+        .nb0_reqs = 4,
+        .nb1_reqs = 4,
+        .nb0_decode_reqs = 4,
+        .nb1_decode_reqs = 4,
+        .nb0_prefill_toks = 0,
+        .nb1_prefill_toks = 0,
+        .active_cus = 72,
+        .nb0_cus = 10,
+        .nb1_cus = 10,
+    };
+    try std.testing.expect(!unassigned_cus.isValid());
+    try std.testing.expect(!unassigned_cus.hasValidCuPartition());
+
+    // 2. Untruncated u64 combined power sum drives throttling and throttle guard.
+    const untruncated_pow = computeNanoBatchOverlapBudget(.{
+        .nb1_gemm_us = 1_000_000_000,
+        .nb0_attn_us = 200,
+        .power_cap_w = 3_000_000_000,
+        .gemm_power_w = std.math.maxInt(u32),
+        .mem_power_w = std.math.maxInt(u32),
+    });
+    try std.testing.expect(untruncated_pow.power_throttled);
+    try std.testing.expectEqual(@as(u64, 573), untruncated_pow.throttled_overlap_us);
+    try std.testing.expect(!untruncated_pow.hasGain());
+    const guard_at_u32_max = computeNanoBatchOverlapBudget(.{
+        .nb1_gemm_us = 1_000,
+        .nb0_attn_us = 500,
+        .power_cap_w = std.math.maxInt(u32),
+        .gemm_power_w = std.math.maxInt(u32),
+        .mem_power_w = std.math.maxInt(u32),
+    });
+    try std.testing.expect(guard_at_u32_max.power_throttled);
+
+    // 3. Impossible min_cus_per_stage (> active_cus / 2) bypasses instead of saturating.
+    const impossible_min = planNanoBatches(.{
+        .n_decode = 8,
+        .total_cus = std.math.maxInt(u32),
+        .active_cus = std.math.maxInt(u32),
+    }, .{ .min_cus_per_stage = (@as(u32, 1) << 31) });
+    try std.testing.expect(!impossible_min.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.insufficient_cus, impossible_min.bypass_reason);
+    try std.testing.expect(impossible_min.split.isValid());
 }

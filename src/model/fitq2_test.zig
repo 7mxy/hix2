@@ -2489,6 +2489,11 @@ fn testDeepSeekFitq2RoutedExpert(
             if (ds41_experts.decodeStageEnabled()) {
                 const loan = pager.idlePrefillBank() orelse return error.MissingFitq2ExpertGpuAddress;
                 const decode_stage = try ds41_experts.DecodeStage.init(allocator, io, device, 0, hsaco_dir, &scratch, experts);
+                const overlap = if (ds41_experts.overlapStageEnabled())
+                    try ds41_experts.DecodeStageOverlap.init(allocator, device, 0, 2)
+                else
+                    null;
+                defer if (overlap) |state| state.deinit(allocator, device, 0);
                 const decode_routes = [_]u32{ 0, 1, 0, 0, 1, 0, 1, 1, 0, std.math.maxInt(u32), 1, 0, 1, 1, 0, 1 };
                 const decode_routes_dev = try scratch.allocUpload(device, std.mem.asBytes(&decode_routes), 64);
                 const decode_m: u32 = decode_routes.len / tk;
@@ -2506,10 +2511,16 @@ fn testDeepSeekFitq2RoutedExpert(
                     .tokens = decode_m,
                 };
                 for (banks[0..2], 0..) |bank, li| {
-                    const staged_bank = try decode_stage.submit(device, q, bank, loan, decode_routes_dev.va, decode_routes.len);
-                    for ([_]ds41_experts.Bank{ bank, staged_bank }, [_][]u16{ compare, staged_result }) |route_bank, result| {
+                    const staged_bank = if (overlap) |state|
+                        try state.begin(device, q, li, decode_stage, bank, loan, decode_routes_dev.va, decode_routes.len)
+                    else
+                        try decode_stage.submit(device, q, bank, loan, decode_routes_dev.va, decode_routes.len);
+                    for ([_]ds41_experts.Bank{ bank, staged_bank }, [_][]u16{ compare, staged_result }, 0..) |route_bank, result, variant| {
                         @memset(result, 0);
                         try scratch.copyIn(device, decode_output, std.mem.sliceAsBytes(result));
+                        if (variant == 1) {
+                            if (overlap) |state| try state.depend(device, q, li);
+                        }
                         try prefill.submit(device, q, route_bank, inputs_dev.va, decode_routes_dev.va, decode_output.va, decode_m, tk, hidden, inter, mc.swiglu_limit, .routed);
                         try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
                         try device.waitSignal(q, sig, 5_000_000_000);
@@ -2533,6 +2544,7 @@ fn testDeepSeekFitq2RoutedExpert(
                     }
                 }
                 try out.print("[PASS] DS4.1 FITQ2 decode stage M={d} K={d}: two layers matched pinned RAM with a shared prefill bank\n", .{ decode_m, tk });
+                if (overlap != null) try out.print("[PASS] DS4.1 FITQ2 overlap stage M={d} K={d}: cross-queue staging matched both layers\n", .{ decode_m, tk });
                 if (sort_verify != null) try out.print("[PASS] DS4.1 FITQ2 grouped staged verify M={d} K={d}: both layers matched direct pinned-RAM dispatch\n", .{ decode_m, tk });
                 try out.flush();
             }

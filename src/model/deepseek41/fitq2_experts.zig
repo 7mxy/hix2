@@ -203,13 +203,17 @@ pub fn groupedVerifyEnabled() bool {
     return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_grouped_verify) orelse "0");
 }
 
+pub fn overlapStageEnabled() bool {
+    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_overlap_stage) orelse "0");
+}
+
 pub fn decodeStageTableBytes(experts: usize) usize {
     return experts * @sizeOf(abi.Hix2Ds41Fitq2DecodePage) + 64;
 }
 
 pub const DecodeStage = struct {
     const max_slots = 16;
-    const max_pairs = 128;
+    pub const max_pairs = 128;
     const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
 
     prepare_kernel: hal.KernelDesc,
@@ -271,6 +275,66 @@ pub const DecodeStage = struct {
         result.gate_up_descs_va = self.gate_up_descs_va;
         result.down_descs_va = self.down_descs_va;
         return result;
+    }
+};
+
+pub const DecodeStageOverlap = struct {
+    const Fences = struct { routes_ready: hal.Signal, weights_ready: hal.Signal };
+
+    queue: hal.QueueHandle,
+    fences: []Fences,
+
+    pub fn init(allocator: std.mem.Allocator, device: hal.DeviceHAL, dev_idx: u32, layers: usize) !DecodeStageOverlap {
+        const queue = try device.createQueue(dev_idx, .normal);
+        errdefer device.destroyQueue(queue);
+        const fences = try allocator.alloc(Fences, layers);
+        errdefer allocator.free(fences);
+        var initialized: usize = 0;
+        errdefer for (fences[0..initialized]) |pair| {
+            device.freeSignal(dev_idx, pair.weights_ready);
+            device.freeSignal(dev_idx, pair.routes_ready);
+        };
+        for (fences) |*pair| {
+            const routes_ready = try device.allocSignal(dev_idx);
+            errdefer device.freeSignal(dev_idx, routes_ready);
+            pair.* = .{ .routes_ready = routes_ready, .weights_ready = try device.allocSignal(dev_idx) };
+            initialized += 1;
+        }
+        return .{ .queue = queue, .fences = fences };
+    }
+
+    pub fn deinit(self: DecodeStageOverlap, allocator: std.mem.Allocator, device: hal.DeviceHAL, dev_idx: u32) void {
+        device.destroyQueue(self.queue);
+        for (self.fences) |pair| {
+            device.freeSignal(dev_idx, pair.weights_ready);
+            device.freeSignal(dev_idx, pair.routes_ready);
+        }
+        allocator.free(self.fences);
+    }
+
+    pub fn begin(
+        self: DecodeStageOverlap,
+        device: hal.DeviceHAL,
+        compute_q: hal.QueueHandle,
+        layer: usize,
+        stage: DecodeStage,
+        bank: Bank,
+        loan: pager_mod.MoeExpertPager.PrefillBankLoan,
+        routes_va: u64,
+        pairs: u32,
+    ) !Bank {
+        // Per-layer signals avoid rearming a dependency while the previous layer
+        // still owns its packets. The forward finishes before entering the next turn.
+        const fences = &self.fences[layer];
+        try device.submitBarrier(compute_q, &.{}, &fences.routes_ready);
+        try device.submitBarrierEx(self.queue, &.{fences.routes_ready}, null, .{ .acquire = .system, .flush_doorbell = false });
+        const staged = try stage.submit(device, self.queue, bank, loan, routes_va, pairs);
+        try device.submitBarrier(self.queue, &.{}, &fences.weights_ready);
+        return staged;
+    }
+
+    pub fn depend(self: DecodeStageOverlap, device: hal.DeviceHAL, compute_q: hal.QueueHandle, layer: usize) !void {
+        try device.submitBarrierEx(compute_q, &.{self.fences[layer].weights_ready}, null, .{ .acquire = .system, .flush_doorbell = false });
     }
 };
 

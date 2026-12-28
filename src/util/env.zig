@@ -107,6 +107,7 @@ pub const Names = struct {
     pub const ds41_fitq2_decode_stage: [:0]const u8 = "HIX2_DS41_FITQ2_DECODE_STAGE";
     pub const ds41_fitq2_grouped_verify: [:0]const u8 = "HIX2_DS41_FITQ2_GROUPED_VERIFY";
     pub const ds41_fitq2_compact_residency: [:0]const u8 = "HIX2_DS41_FITQ2_COMPACT_RESIDENCY";
+    pub const ds41_fitq2_overlap_stage: [:0]const u8 = "HIX2_DS41_FITQ2_OVERLAP_STAGE";
     pub const dsv41_mega: [:0]const u8 = "HIX2_DSV41_MEGA";
     pub const kir_prefetch: [:0]const u8 = "HIX2_KIR_PREFETCH";
     pub const dsv41_prefill_profile: [:0]const u8 = "HIX2_DSV41_PREFILL_PROFILE";
@@ -186,6 +187,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.ds41_fitq2_decode_stage, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Stage routed FITQ2 experts in the idle prefill bank on small decode or verify batches" },
     .{ .name = Names.ds41_fitq2_grouped_verify, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Reuse FITQ2 expert weights across rows of small multi-token verification batches" },
     .{ .name = Names.ds41_fitq2_compact_residency, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Pack the permanently resident FITQ2 expert weights within the existing VRAM budget" },
+    .{ .name = Names.ds41_fitq2_overlap_stage, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Copy routed FITQ2 experts on a separate queue while running the shared expert" },
     .{ .name = Names.dsv41_mega, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Persistent Wave32 decode megakernel on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_prefill_profile, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Print per-phase chunk latency breakdown (incl. AR1/AR2) for prefill chunks m>=16 (opt-in)" },
     .{ .name = Names.w4a4_prefill, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Opt-in W4A4 prefill GEMM (v_dot8_i32_i4 on gfx1030, v_wmma_iu4 on gfx1100; default OFF)" },

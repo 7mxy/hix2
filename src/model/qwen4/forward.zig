@@ -9949,6 +9949,7 @@ pub fn waitAndReadBatchTokens(
 
 pub const MegaSubmitOut = struct {
     ple_async_active: bool = false,
+    sliced_m1: bool = false,
     mega_seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     t0_ns: u64 = 0,
     pos_start: u32 = 0,
@@ -10044,37 +10045,58 @@ pub fn forwardMegakernelSubmitAsync(self: anytype, it: types.BatchSeqItem) !Mega
     if (self.solospec) |*ss| {
         try ss.syncSlotBankToLive(self, it.sl.slot_idx);
     }
-    for (0..w) |r| {
-        const mw = self.megaWorkerAt(r);
-        if (!mw.worker_active) {
-            try mw.startWorker();
-        }
-    }
-    const seq_len_total: u32 = it.pos_start + 1;
-    const use_sparse: bool = qsaUseSparseForSeqLen(seq_len_total, mc.indexer_budget, mc.indexer_compress_ratio, util.env.getQsaSharedTopkEnabled());
     const sp = it.sampling;
     const do_gpu_sample = (sp.temperature > 0.0 and sp.top_k != 1);
-    const rand_u01: f32 = if (do_gpu_sample) @floatCast(util.sampling.randU01FromSeed(sp.seed, it.sl.generated_count)) else 0.0;
+    const use_sliced_m1 = false;
+    const seq_len_total: u32 = it.pos_start + 1;
+    const use_sparse: bool = qsaUseSparseForSeqLen(seq_len_total, mc.indexer_budget, mc.indexer_compress_ratio, util.env.getQsaSharedTopkEnabled());
     var step_seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-    for (0..w) |r| {
-        step_seqs[r] = try self.megaWorkerAt(r).submitStep(
-            it.tokens[0],
-            it.pos_start,
-            ple_buf_idx,
-            @intCast(it.sl.slot_idx),
-            use_sparse,
-            mc.final_logit_softcapping,
-            it.sl.rope_delta,
-            @backingInt(self.cfg.kv_mode),
-            if (do_gpu_sample) sp.temperature else 0.0,
-            sp.top_p,
-            sp.top_k,
-            rand_u01,
-        );
+    if (use_sliced_m1) {
+        var toks: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32 = @splat(0);
+        toks[0] = it.tokens[0];
+        for (0..w) |r| {
+            step_seqs[r] = try self.verifyMegaWorkerAt(r).launchRunOnceStep(
+                1,
+                @intCast(it.sl.slot_idx),
+                it.pos_start,
+                0,
+                use_sparse,
+                false,
+                @backingInt(self.cfg.kv_mode),
+                ple_buf_idx,
+                mc.final_logit_softcapping,
+                toks,
+            );
+        }
+    } else {
+        for (0..w) |r| {
+            const mw = self.megaWorkerAt(r);
+            if (!mw.worker_active) {
+                try mw.startWorker();
+            }
+        }
+        const rand_u01: f32 = if (do_gpu_sample) @floatCast(util.sampling.randU01FromSeed(sp.seed, it.sl.generated_count)) else 0.0;
+        for (0..w) |r| {
+            step_seqs[r] = try self.megaWorkerAt(r).submitStep(
+                it.tokens[0],
+                it.pos_start,
+                ple_buf_idx,
+                @intCast(it.sl.slot_idx),
+                use_sparse,
+                mc.final_logit_softcapping,
+                it.sl.rope_delta,
+                @backingInt(self.cfg.kv_mode),
+                if (do_gpu_sample) sp.temperature else 0.0,
+                sp.top_p,
+                sp.top_k,
+                rand_u01,
+            );
+        }
     }
     self.ple_job_pending = ple_async_active;
     return .{
         .ple_async_active = ple_async_active,
+        .sliced_m1 = use_sliced_m1,
         .mega_seqs = step_seqs,
         .t0_ns = t0_ns,
         .pos_start = it.pos_start,
@@ -10090,17 +10112,31 @@ pub fn waitMegakernelStepAsync(self: anytype, sub: MegaSubmitOut, out_tok: *u32)
         self.ple_job_pending = false;
     };
     const w: usize = @intCast(self.tp_world);
-    var res: @import("megakernel.zig").StepOut = undefined;
-    for (0..w) |r| {
-        const r_out = try self.megaWorkerAt(r).waitStep(sub.mega_seqs[r]);
-        if (r == 0) res = r_out;
+    var tok_id: u32 = 0;
+    var cycles: u64 = 0;
+    if (sub.sliced_m1) {
+        for (0..w) |r| {
+            const r_out = try self.verifyMegaWorkerAt(r).finishRunOnceStep(sub.mega_seqs[r]);
+            if (r == 0) {
+                tok_id = r_out.preds[0];
+                cycles = r_out.cycles;
+            }
+        }
+    } else {
+        for (0..w) |r| {
+            const r_out = try self.megaWorkerAt(r).waitStep(sub.mega_seqs[r]);
+            if (r == 0) {
+                tok_id = r_out.token_id;
+                cycles = r_out.cycles;
+            }
+        }
     }
     const ple_wait_ns = try waitPleTimed(self, &ple_async);
-    out_tok.* = res.token_id;
+    out_tok.* = tok_id;
     self.total_megakernel_steps += 1;
-    prof_mod.usdtProbe2("hix2", "step_mega", sub.pos_start, res.cycles);
+    prof_mod.usdtProbe2("hix2", "step_mega", sub.pos_start, cycles);
     if (prof_opt) |p| {
-        p.recordStep(prof_mod.nowMonotonicNs() -| sub.t0_ns, res.cycles, 1, 0, true, false, ple_wait_ns);
+        p.recordStep(prof_mod.nowMonotonicNs() -| sub.t0_ns, cycles, 1, 0, true, false, ple_wait_ns);
     }
 }
 
@@ -10119,6 +10155,7 @@ pub const BatchSubmitOut = struct {
     graph_replayed: bool = false,
     m_tot: u32 = 0,
     t0_ns: u64 = 0,
+    sliced_m1: bool = false,
     mega_seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
 };
 
@@ -10144,6 +10181,7 @@ pub fn waitAndRetireBatchAsync(
         @memcpy(mega_seqs[0..w_copy], inf.mega_seqs[0..w_copy]);
         try waitMegakernelStepAsync(self, .{
             .ple_async_active = inf.ple_async_active,
+            .sliced_m1 = inf.sliced_m1,
             .mega_seqs = mega_seqs,
             .t0_ns = inf.t0_ns,
             .pos_start = if (inf.n_cands > 0) inf.cands[0].pos_start else 0,
@@ -10554,6 +10592,7 @@ fn forwardBatchImpl(
                     .n_sample = 1,
                     .m_tot = 1,
                     .t0_ns = sub.t0_ns,
+                    .sliced_m1 = sub.sliced_m1,
                     .mega_seqs = seqs,
                 };
                 return;

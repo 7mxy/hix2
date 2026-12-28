@@ -522,7 +522,7 @@ __device__ __forceinline__ uint32_t fitq2_v4_fine_f3(
     return fitq2_v4_fine_f3_t<3u>(wf_a, wf_b, wf_c, r_odd);
 }
 
-template <uint32_t CodeId, bool UseSlc = false, bool RuntimeSlc = false>
+template <uint32_t CodeId, bool UseSlc = false, bool RuntimeSlc = false, bool HoistFineLoads = false>
 __device__ __forceinline__ void fitq2_decode_tile_row_v4(
     G_CPTR(uint32_t) qdata_u32,
     uint32_t tile_r,
@@ -544,6 +544,28 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
     if constexpr (CodeId != kFitq2V4HiId) {
         if (Wc > 16u && r < (Wc - 16u)) {
             wc1 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + 16u + r, use_slc);
+        }
+    }
+
+    // When HoistFineLoads is enabled, issue fine-word global loads ahead of coarse ds_bpermute waits.
+    uint32_t wf_lo_w = 0u;
+    uint32_t wf_hi_0 = 0u;
+    uint32_t wf_hi_1 = 0u;
+    uint2 wf_hi_2 = make_uint2(0u, 0u);
+    if constexpr (HoistFineLoads) {
+        if constexpr (CodeId == kFitq2V4LoId) {
+            if (fb == 1u) {
+                if (r < 8u) wf_lo_w = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
+            } else if (fb == 2u) {
+                wf_lo_w = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
+            }
+        } else {
+            if (fb == 3u) {
+                wf_hi_0 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
+                if (r < 8u) wf_hi_1 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 16u + r, use_slc);
+            } else {
+                wf_hi_2 = fitq2_load_u2_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 2u * r, use_slc);
+            }
         }
     }
 
@@ -573,7 +595,8 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
 
     if constexpr (CodeId == kFitq2V4LoId) {
         if (fb == 1u) {
-            const uint32_t wf_self = (r < 8u) ? fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc) : 0u;
+            const uint32_t wf_self = HoistFineLoads ? wf_lo_w
+                : ((r < 8u) ? fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc) : 0u);
             const uint32_t wf_a = fitq_shfl(wf_self, half_base | (r >> 1));
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
@@ -581,7 +604,8 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
                 q[p] += 8u * ((wf_a >> sh) & 0x01010101u);
             }
         } else if (fb == 2u) {
-            const uint32_t wf_r = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
+            const uint32_t wf_r = HoistFineLoads ? wf_lo_w
+                : fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 q[p] += 4u * ((wf_r >> (2 * p)) & 0x03030303u);
@@ -589,8 +613,10 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
         }
     } else {
         if (fb == 3u) {
-            const uint32_t wf0 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
-            const uint32_t wf1 = (r < 8u) ? fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 16u + r, use_slc) : 0u;
+            const uint32_t wf0 = HoistFineLoads ? wf_hi_0
+                : fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
+            const uint32_t wf1 = HoistFineLoads ? wf_hi_1
+                : ((r < 8u) ? fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 16u + r, use_slc) : 0u);
             const uint32_t g3 = 3u * (r >> 1);
             const uint32_t wf_a = fitq_shfl_wf5(wf0, wf1, half_base, g3 + 0u);
             const uint32_t wf_b = fitq_shfl_wf5(wf0, wf1, half_base, g3 + 1u);
@@ -601,7 +627,8 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
             q[2] = (4u * q[2] + 7u * fitq2_v4_fine_f3_t<2u>(wf_a, wf_b, wf_c, r_odd)) ^ 0x80808080u;
             q[3] = (4u * q[3] + 7u * fitq2_v4_fine_f3_t<3u>(wf_a, wf_b, wf_c, r_odd)) ^ 0x80808080u;
         } else {
-            const uint2 wf2 = fitq2_load_u2_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 2u * r, use_slc);
+            const uint2 wf2 = HoistFineLoads ? wf_hi_2
+                : fitq2_load_u2_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 2u * r, use_slc);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const uint32_t wsrc = (p < 2) ? wf2.x : wf2.y;
@@ -2117,7 +2144,7 @@ __device__ __forceinline__ float fitq2_gemv_a8_single_body(
                 auto step_kt = [&](uint32_t kt_cur) __attribute__((always_inline)) {
                     uint32_t q[4];
                     if constexpr (fitq2_is_v4_template<CodeId>()) {
-                        fitq2_decode_tile_row_v4<CodeId, UseSlc>(qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
+                        fitq2_decode_tile_row_v4<CodeId, UseSlc, false, true>(qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
                     } else {
                         fitq2_decode_tile_row<CodeId, false, UseSlc>(qdata_u32, tile_r, n_rt_16, kt_cur, k_cols, r, half_base, plan, q);
                     }
@@ -2218,7 +2245,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
         auto step_kt = [&](uint32_t kt_cur) __attribute__((always_inline)) {
             uint32_t q[4];
             if constexpr (fitq2_is_v4_template<CodeId>()) {
-                fitq2_decode_tile_row_v4<CodeId, UseSlc, RuntimeSlc>(
+                fitq2_decode_tile_row_v4<CodeId, UseSlc, RuntimeSlc, (MMax <= 4u)>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
             } else {
                 fitq2_decode_tile_row<CodeId, false, UseSlc, RuntimeSlc>(
@@ -2471,7 +2498,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
         auto step_kt = [&](uint32_t kt_cur) __attribute__((always_inline)) {
             uint32_t q[4];
             if constexpr (fitq2_is_v4_template<CodeId>()) {
-                fitq2_decode_tile_row_v4<CodeId, UseSlc, RuntimeSlc>(
+                fitq2_decode_tile_row_v4<CodeId, UseSlc, RuntimeSlc, !(CtaSk > 1u && MChunk == 4u)>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
             } else {
                 fitq2_decode_tile_row<CodeId, false, UseSlc, RuntimeSlc>(

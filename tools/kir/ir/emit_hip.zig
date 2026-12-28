@@ -291,6 +291,16 @@ fn emitExpr(k: *const ast.Kernel, id: ast.ExprId, buf: *std.ArrayList(u8), alloc
             try emitExpr(k, inner, buf, allocator);
             try buf.append(allocator, ')');
         },
+        .sigmoid => |inner| {
+            try buf.appendSlice(allocator, "hix2_kir::sigmoid_f32(");
+            try emitExpr(k, inner, buf, allocator);
+            try buf.append(allocator, ')');
+        },
+        .tanh => |inner| {
+            try buf.appendSlice(allocator, "tanhf(");
+            try emitExpr(k, inner, buf, allocator);
+            try buf.append(allocator, ')');
+        },
         .cos => |inner| {
             try buf.appendSlice(allocator, "cosf(");
             try emitExpr(k, inner, buf, allocator);

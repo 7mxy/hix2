@@ -162,6 +162,8 @@ pub const Expr = union(enum) {
     rsqrt: ExprId,
     exp: ExprId,
     silu: ExprId,
+    sigmoid: ExprId,
+    tanh: ExprId,
     cos: ExprId,
     sin: ExprId,
     neg: ExprId,
@@ -217,6 +219,8 @@ pub const Usage = struct {
     lane_id: bool = false,
     wave_id: bool = false,
     silu: bool = false,
+    sigmoid: bool = false,
+    tanh: bool = false,
     exp: bool = false,
     rsqrt: bool = false,
     cos_sin: bool = false,
@@ -281,6 +285,8 @@ pub const Kernel = struct {
                 .lane_id => u.lane_id = true,
                 .wave_id => u.wave_id = true,
                 .silu => u.silu = true,
+                .sigmoid => u.sigmoid = true,
+                .tanh => u.tanh = true,
                 .exp => u.exp = true,
                 .rsqrt => u.rsqrt = true,
                 .cos, .sin => u.cos_sin = true,
@@ -399,7 +405,7 @@ pub const Kernel = struct {
                 if (ll.lds >= self.lds.len) return error.LdsOutOfBounds;
                 break :blk self.lds[ll.lds].dtype.computeType();
             },
-            .wave_sum, .wave_max, .fma, .rsqrt, .exp, .silu, .cos, .sin => .f32,
+            .wave_sum, .wave_max, .fma, .rsqrt, .exp, .silu, .sigmoid, .tanh, .cos, .sin => .f32,
             .lane_shuffle_xor => |sh| try self.exprType(sh.value),
             .neg => |inner| try self.exprType(inner),
             .cast => |c| c.dtype.computeType(),
@@ -474,7 +480,7 @@ pub const Kernel = struct {
                 if ((try self.validateExpr(f.c, defined, wave_uniform_vars, cf_wave_uniform)) != .f32) return error.TypeMismatch;
                 break :blk .f32;
             },
-            .rsqrt, .exp, .silu, .cos, .sin => |inner| blk: {
+            .rsqrt, .exp, .silu, .sigmoid, .tanh, .cos, .sin => |inner| blk: {
                 if ((try self.validateExpr(inner, defined, wave_uniform_vars, cf_wave_uniform)) != .f32) return error.TypeMismatch;
                 break :blk .f32;
             },
@@ -528,7 +534,7 @@ pub const Kernel = struct {
             // are not guaranteed CTA-uniform across all waves in the workgroup.
             .tid, .lane_id, .wave_id, .load_global, .load_lds, .wave_sum, .wave_max, .lane_shuffle_xor => false,
             .fma => |f| self.isExprUniform(f.a, uniform_vars) and self.isExprUniform(f.b, uniform_vars) and self.isExprUniform(f.c, uniform_vars),
-            .rsqrt, .exp, .silu, .cos, .sin, .neg => |inner| self.isExprUniform(inner, uniform_vars),
+            .rsqrt, .exp, .silu, .sigmoid, .tanh, .cos, .sin, .neg => |inner| self.isExprUniform(inner, uniform_vars),
             .cast => |c| self.isExprUniform(c.value, uniform_vars),
             .bin => |b| self.isExprUniform(b.lhs, uniform_vars) and self.isExprUniform(b.rhs, uniform_vars),
         };
@@ -543,7 +549,7 @@ pub const Kernel = struct {
             // Lane-varying built-ins, memory loads, and lane_shuffle_xor can differ across lanes.
             .tid, .lane_id, .load_global, .load_lds, .lane_shuffle_xor => false,
             .fma => |f| self.isExprWaveUniform(f.a, wave_uniform_vars) and self.isExprWaveUniform(f.b, wave_uniform_vars) and self.isExprWaveUniform(f.c, wave_uniform_vars),
-            .rsqrt, .exp, .silu, .cos, .sin, .neg => |inner| self.isExprWaveUniform(inner, wave_uniform_vars),
+            .rsqrt, .exp, .silu, .sigmoid, .tanh, .cos, .sin, .neg => |inner| self.isExprWaveUniform(inner, wave_uniform_vars),
             .cast => |c| self.isExprWaveUniform(c.value, wave_uniform_vars),
             .bin => |b| self.isExprWaveUniform(b.lhs, wave_uniform_vars) and self.isExprWaveUniform(b.rhs, wave_uniform_vars),
         };
@@ -1001,6 +1007,12 @@ pub const Builder = struct {
     }
     pub fn silu(self: *Builder, value: ExprId) !ExprId {
         return self.addExpr(.{ .silu = value });
+    }
+    pub fn sigmoid(self: *Builder, value: ExprId) !ExprId {
+        return self.addExpr(.{ .sigmoid = value });
+    }
+    pub fn tanh(self: *Builder, value: ExprId) !ExprId {
+        return self.addExpr(.{ .tanh = value });
     }
     pub fn cos(self: *Builder, value: ExprId) !ExprId {
         return self.addExpr(.{ .cos = value });

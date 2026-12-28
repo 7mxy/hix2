@@ -2218,7 +2218,11 @@ pub const ModelFootprint = struct {
         const n = self.tp_plan.n_experts_local;
         const bank = try fitq2_experts.stageBankBytes(n, placement.vram_slots, max_page_bytes);
         if (bank == 0) return 0;
-        return 2 * bank + self.layer_geoms.len * fitq2_experts.stagedTableBytes(n);
+        const decode_bytes = if (fitq2_experts.decodeStageEnabled())
+            self.layer_geoms.len * fitq2_experts.decodeStageTableBytes(n) + fitq2_experts.DecodeStage.scratchBytes(n)
+        else
+            0;
+        return 2 * bank + self.layer_geoms.len * fitq2_experts.stagedTableBytes(n) + decode_bytes;
     }
 };
 
@@ -2989,8 +2993,14 @@ pub fn loadFromPathEx(
         else
             0;
         const dense_b = try measureLayerDenseBytes(src, &mc, qmode, plan, l);
-        const resident_exp_b: usize = if (qmode == .fitq2)
-            fitq2_expert_plans[li].bankBytes() + (if (fitq2_pager.?.canUsePrefillDualStage()) fitq2_experts.stagedTableBytes(plan.n_experts_local) else 0)
+        const resident_exp_b: usize = if (qmode == .fitq2) blk_fitq: {
+            var bytes = fitq2_expert_plans[li].bankBytes();
+            if (fitq2_pager.?.canUsePrefillDualStage()) {
+                bytes += fitq2_experts.stagedTableBytes(plan.n_experts_local);
+                if (fitq2_experts.decodeStageEnabled()) bytes += fitq2_experts.decodeStageTableBytes(plan.n_experts_local);
+            }
+            break :blk_fitq bytes;
+        }
         else if (pager_opt == null and is_moe_resident) blk_rb: {
             const g = layer_geoms[li];
             break :blk_rb if (qmode == .hi2_v6 or qmode == .trellismx)

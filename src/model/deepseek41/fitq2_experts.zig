@@ -102,6 +102,7 @@ pub const Bank = struct {
     down_descs_va: u64,
     stage_gate_up_descs_va: u64 = 0,
     stage_down_descs_va: u64 = 0,
+    cold_pages_va: u64 = 0,
     gate_up_sign_va: u64,
     gate_up_rot_in: u32,
     gate_up_codes: u32,
@@ -122,6 +123,82 @@ pub const Bank = struct {
 pub fn groupedPrefillEnabled() bool {
     return std.mem.eql(u8, @import("util").env.getSlice("HIX2_DS41_FITQ2_GROUPED_PREFILL") orelse "", "1");
 }
+
+pub fn decodeStageEnabled() bool {
+    const env = @import("util").env;
+    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_decode_stage) orelse "0");
+}
+
+pub fn decodeStageTableBytes(experts: usize) usize {
+    return experts * @sizeOf(abi.Hix2Ds41Fitq2DecodePage) + 64;
+}
+
+pub const DecodeStage = struct {
+    const max_slots = 16;
+    const max_pairs = 128;
+    const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
+
+    prepare_kernel: hal.KernelDesc,
+    copy_kernel: hal.KernelDesc,
+    gate_up_descs_va: u64,
+    down_descs_va: u64,
+    copy_list_va: u64,
+
+    pub fn scratchBytes(experts: usize) usize {
+        return 2 * experts * @sizeOf(abi.Hix2FitqDesc) + (1 + max_slots) * @sizeOf(u32) + 3 * 64;
+    }
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        hsaco_dir: []const u8,
+        arena: *arena_mod.VramArena,
+        experts: usize,
+    ) !DecodeStage {
+        const module = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_fitq2_decode_stage.hsaco");
+        return .{
+            .prepare_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_stage_prepare"),
+            .copy_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_stage_copy"),
+            .gate_up_descs_va = (try arena.alloc(experts * @sizeOf(abi.Hix2FitqDesc), 64)).va,
+            .down_descs_va = (try arena.alloc(experts * @sizeOf(abi.Hix2FitqDesc), 64)).va,
+            .copy_list_va = (try arena.alloc((1 + max_slots) * @sizeOf(u32), 64)).va,
+        };
+    }
+
+    pub fn submit(
+        self: DecodeStage,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        bank: Bank,
+        loan: pager_mod.MoeExpertPager.PrefillBankLoan,
+        eids_va: u64,
+        pairs: u32,
+    ) !Bank {
+        if (bank.cold_pages_va == 0 or pairs > max_pairs) return bank;
+        const args: abi.Hix2Ds41Fitq2DecodeStageArgs = .{
+            .routes_va = eids_va,
+            .pages_va = bank.cold_pages_va,
+            .source_w13_va = bank.gate_up_descs_va,
+            .source_w2_va = bank.down_descs_va,
+            .staged_w13_va = self.gate_up_descs_va,
+            .staged_w2_va = self.down_descs_va,
+            .scratch_va = loan.va,
+            .copy_list_va = self.copy_list_va,
+            .experts = bank.n_experts_local,
+            .pairs = pairs,
+            .stage_slots = @intCast(@min(max_slots, loan.slots)),
+            .slot_bytes = @intCast(loan.slot_bytes),
+        };
+        try device.submitKernelEx(q, self.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        try device.submitKernelEx(q, self.copy_kernel, .{ args.stage_slots, 16, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        var result = bank;
+        result.gate_up_descs_va = self.gate_up_descs_va;
+        result.down_descs_va = self.down_descs_va;
+        return result;
+    }
+};
 
 pub fn loadGroupedSortKernel(
     allocator: std.mem.Allocator,
@@ -460,12 +537,23 @@ pub const LayerPlan = struct {
         defer self.allocator.free(gate_up_descs);
         const down_descs = try self.allocator.alloc(abi.Hix2FitqDesc, self.experts.len);
         defer self.allocator.free(down_descs);
+        const loan = if (decodeStageEnabled()) pager.idlePrefillBank() else null;
+        const cold_pages: []abi.Hix2Ds41Fitq2DecodePage = if (loan != null) try self.allocator.alloc(abi.Hix2Ds41Fitq2DecodePage, self.experts.len) else &.{};
+        defer if (cold_pages.len != 0) self.allocator.free(cold_pages);
+        if (cold_pages.len != 0) @memset(cold_pages, .{ .va = 0, .bytes = 0, .pad = 0 });
         var host_experts: u32 = 0;
         for (self.experts, 0..) |expert, page_idx| {
             const page_id: u32 = @intCast(page_idx);
             const address = pager.getExpertActiveSlotVa(layer_idx, page_id) orelse host: {
                 host_experts += 1;
-                break :host pager.getExpertRamSlabGpuVa(layer_idx, page_id);
+                const va = pager.getExpertRamSlabGpuVa(layer_idx, page_id);
+                if (loan) |bank_loan| {
+                    const len = pager.getExpertMeta(layer_idx, page_id).slabBytes(bank_loan.slot_bytes);
+                    const bytes = std.mem.alignForward(usize, len, 16);
+                    if (va % 16 != 0 or bytes > bank_loan.slot_bytes) return error.InvalidFitq2ExpertPlacement;
+                    cold_pages[expert.local_id] = .{ .va = va, .bytes = @intCast(bytes), .pad = 0 };
+                }
+                break :host va;
             };
             if (address == 0) return error.MissingFitq2ExpertGpuAddress;
             const meta = pager.getExpertMeta(layer_idx, page_id);
@@ -475,6 +563,7 @@ pub const LayerPlan = struct {
         }
         const gate_up = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_up_descs), 64);
         const down = try arena.allocUpload(device, std.mem.sliceAsBytes(down_descs), 64);
+        const cold_pages_va = if (cold_pages.len != 0) (try arena.allocUpload(device, std.mem.sliceAsBytes(cold_pages), 64)).va else 0;
         var stage_gate_up_va: u64 = 0;
         var stage_down_va: u64 = 0;
         if (pager.canUsePrefillDualStage()) {
@@ -493,6 +582,7 @@ pub const LayerPlan = struct {
             .down_descs_va = down.va,
             .stage_gate_up_descs_va = stage_gate_up_va,
             .stage_down_descs_va = stage_down_va,
+            .cold_pages_va = cold_pages_va,
             .gate_up_sign_va = input_sign_va,
             .gate_up_rot_in = first.rot_in,
             .gate_up_codes = gate_up_codes,

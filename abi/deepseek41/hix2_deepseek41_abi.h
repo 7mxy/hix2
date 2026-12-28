@@ -11,6 +11,27 @@ extern "C" {
 
 /* DeepSeek-V4.1-Flash (Sparse MLA + Delayed mHC + Clamped MoE + Engram) ABI */
 
+struct Hix2Ds41Fitq2DecodePage {
+    uint64_t va;
+    uint32_t bytes;
+    uint32_t pad;
+};
+
+struct Hix2Ds41Fitq2DecodeStageArgs {
+    uint64_t routes_va;
+    uint64_t pages_va;
+    uint64_t source_w13_va;
+    uint64_t source_w2_va;
+    uint64_t staged_w13_va;
+    uint64_t staged_w2_va;
+    uint64_t scratch_va;
+    uint64_t copy_list_va;
+    uint32_t experts;
+    uint32_t pairs;
+    uint32_t stage_slots;
+    uint32_t slot_bytes;
+};
+
 struct Hix2Ds41EmbedArgs {
     uint64_t ids_va;       /* uint32_t[m_tokens] */
     uint64_t embed_va;     /* uint16_t[vocab, hidden] (f16 or bf16) */
@@ -1035,6 +1056,8 @@ struct Hix2Mxfp8W13SwigluArgs {
 #endif
 
 #if !defined(__METAL_VERSION__) && defined(__cplusplus)
+static_assert(sizeof(struct Hix2Ds41Fitq2DecodePage) == 16, "Hix2Ds41Fitq2DecodePage size");
+static_assert(sizeof(struct Hix2Ds41Fitq2DecodeStageArgs) == 80, "Hix2Ds41Fitq2DecodeStageArgs size");
 static_assert(sizeof(struct Hix2Ds41TrellisDesc) == 88, "Hix2Ds41TrellisDesc size");
 static_assert(sizeof(struct Hix2Ds41TrellisInputArgs) == 40, "Hix2Ds41TrellisInputArgs size");
 static_assert(sizeof(struct Hix2Ds41TrellisInterArgs) == 88, "Hix2Ds41TrellisInterArgs size");

@@ -1179,6 +1179,7 @@ pub const RankState = struct {
     engram_copy_k: ?hal.KernelDesc = null,
     engram_fitq2: ?struct { kernels: fitq_loader_common.Fitq2Kernels, scratch: fitq2_projection.Scratch } = null,
     fitq2_expert_forward: ?fitq2_experts.Forward = null,
+    fitq2_decode_stage: ?fitq2_experts.DecodeStage = null,
     /// FITQ2 dense projections (`Ds41Mat.fitq2`): kernels plus activation scratch for the widest K.
     dense_fitq2: ?struct { kernels: fitq_loader_common.Fitq2Kernels, scratch: fitq2_projection.Scratch } = null,
     dspark_concat_taps_k: ?hal.KernelDesc = null,
@@ -1687,6 +1688,11 @@ pub const Runner = struct {
                 try fitq_loader_common.Fitq2Kernels.load(allocator, io, device, dev_i, hsaco_dir)
             else
                 null;
+            const fitq2_decode_enabled = if (w_r.fitq2_pager) |pager|
+                fitq2_experts.decodeStageEnabled() and pager.idlePrefillBank() != null
+            else
+                false;
+            const decode_stage_bytes = if (fitq2_decode_enabled) fitq2_experts.DecodeStage.scratchBytes(w_r.tp_plan.n_experts_local) else 0;
             const scratch_bytes = estimateScratchBytesEx(
                 &w_r.mc,
                 rcfg,
@@ -1696,7 +1702,7 @@ pub const Runner = struct {
                 w_r.engram != null,
                 w_r.mtp != null,
                 w_r.quant_mode,
-            );
+            ) + decode_stage_bytes;
             const plan_r = w_r.tp_plan;
             const n_heads_loc: usize = plan_r.n_heads_local;
             const o_groups_loc: usize = plan_r.o_groups_local;
@@ -1713,6 +1719,10 @@ pub const Runner = struct {
             errdefer arena.deinit(device);
             const fitq2_expert_forward = if (needs_fitq2_experts)
                 try fitq2_experts.Forward.init(&arena, fitq2_kernels.?, @intCast(m), @intCast(tk), @intCast(h), @intCast(inter))
+            else
+                null;
+            const fitq2_decode_stage = if (fitq2_decode_enabled)
+                try fitq2_experts.DecodeStage.init(allocator, io, device, dev_i, hsaco_dir, &arena, plan_r.n_experts_local)
             else
                 null;
             const dense_fitq2: @FieldType(RankState, "dense_fitq2") = if (dense_fitq_k > 0) .{
@@ -1919,6 +1929,7 @@ pub const Runner = struct {
                 .engram_copy_k = rk_engram_copy_k,
                 .engram_fitq2 = engram_fitq2,
                 .fitq2_expert_forward = fitq2_expert_forward,
+                .fitq2_decode_stage = fitq2_decode_stage,
                 .dense_fitq2 = dense_fitq2,
                 .dspark_concat_taps_k = rk_dspark_concat_taps_k,
                 .engram_arena = engram_arena,
@@ -4238,7 +4249,14 @@ pub const Runner = struct {
         const pairs = m_tokens * tk;
         switch (lay.experts) {
             .fitq2 => |static_bank| {
-                const bank = if (fitq2_staged) static_bank.staged() else static_bank;
+                var bank = if (fitq2_staged) static_bank.staged() else static_bank;
+                if (m_tokens <= 8) {
+                    if (rk.fitq2_decode_stage) |stage| {
+                        if (rk.w.fitq2_pager.?.idlePrefillBank()) |loan| {
+                            bank = try stage.submit(self.device, rk.q, bank, loan, rids_va, pairs);
+                        }
+                    }
+                }
                 const forward = if (rk.fitq2_expert_forward) |*state| state else return error.MissingFitq2Kernels;
                 const grouped_tiles: ?fitq2_experts.GroupedTiles = grouped: {
                     if (m_tokens <= 8) break :grouped null;

@@ -3602,6 +3602,18 @@ pub const MoeExpertPager = struct {
         return self.core.canUsePrefillDualStage();
     }
 
+    pub const PrefillBankLoan = struct { va: u64, slots: usize, slot_bytes: usize };
+
+    pub fn idlePrefillBank(self: *const MoeExpertPager) ?PrefillBankLoan {
+        const core = &self.core;
+        if (!core.canUsePrefillDualStage() or core.dual_stage_active_layer[0] != null or
+            core.dual_stage_active_layer[1] != null or core.dual_stage_ready_sig[0] != null or
+            core.dual_stage_ready_sig[1] != null or core.dual_stage_free_sig[0] != null or
+            core.dual_stage_free_sig[1] != null) return null;
+        const bytes = core.dual_stage_base_va[1] - core.dual_stage_base_va[0];
+        return .{ .va = core.dual_stage_base_va[0], .slots = core.dual_stage_cap, .slot_bytes = @intCast(bytes / core.dual_stage_cap) };
+    }
+
     /// Give a fixed, per-layer RAM pager its own two cold-expert staging banks.
     pub fn reserveFixedPrefillStage(self: *MoeExpertPager, cold_slots: usize, bank_bytes: usize, kind: hal.MemKind) !void {
         if (cold_slots == 0) return;

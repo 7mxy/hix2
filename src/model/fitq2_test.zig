@@ -2476,6 +2476,37 @@ fn testDeepSeekFitq2RoutedExpert(
             try pager.drainPrefillColdStage(q);
             try out.print("[PASS] DS4.1 FITQ2 staged group M={d} K={d}: swapped IDs mapped to their staged pages and matched pinned RAM\n", .{ m, tk });
             try out.flush();
+
+            if (ds41_experts.decodeStageEnabled()) {
+                const loan = pager.idlePrefillBank() orelse return error.MissingFitq2ExpertGpuAddress;
+                const decode_stage = try ds41_experts.DecodeStage.init(allocator, io, device, 0, hsaco_dir, &scratch, 2);
+                const decode_routes = [_]u32{ 0, 1, 0, 0, 1, 0, 1, 1, 0, std.math.maxInt(u32), 1, 0, 1, 1, 0, 1 };
+                const decode_routes_dev = try scratch.allocUpload(device, std.mem.asBytes(&decode_routes), 64);
+                const decode_m: u32 = decode_routes.len / tk;
+                const decode_len = decode_routes.len * hidden;
+                const compare = grouped_host[0..decode_len];
+                const staged_result = grouped_vram[0..decode_len];
+                const decode_output = try scratch.alloc(decode_len * @sizeOf(u16), 128);
+                for (banks[0..2], 0..) |bank, li| {
+                    const staged_bank = try decode_stage.submit(device, q, bank, loan, decode_routes_dev.va, decode_routes.len);
+                    for ([_]ds41_experts.Bank{ bank, staged_bank }, [_][]u16{ compare, staged_result }) |route_bank, result| {
+                        @memset(result, 0);
+                        try scratch.copyIn(device, decode_output, std.mem.sliceAsBytes(result));
+                        try prefill.submit(device, q, route_bank, inputs_dev.va, decode_routes_dev.va, decode_output.va, decode_m, tk, hidden, inter, mc.swiglu_limit, null);
+                        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                        try device.waitSignal(q, sig, 5_000_000_000);
+                        try scratch.copyOut(device, std.mem.sliceAsBytes(result), decode_output);
+                    }
+                    const meta = pager.getExpertMeta(li, 1);
+                    var desc: abi.Hix2FitqDesc = undefined;
+                    try device.copyD2H(std.mem.asBytes(&desc), scratch.buf, @intCast(staged_bank.gate_up_descs_va - scratch.buf.va));
+                    if (desc.qdata_va != meta.makeDescFitqW13(loan.va).qdata_va or
+                        desc.sign_in_va != meta.makeDescFitqW13(loan.va).sign_in_va or
+                        !std.mem.eql(u16, compare, staged_result)) return error.VerificationFailed;
+                }
+                try out.print("[PASS] DS4.1 FITQ2 decode stage M={d} K={d}: two layers matched pinned RAM with a shared prefill bank\n", .{ decode_m, tk });
+                try out.flush();
+            }
         }
     }
 }

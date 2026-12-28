@@ -317,6 +317,105 @@ pub const LeanAttnDecodeDispatch = struct {
     }
 };
 
+/// Derive effective active CU count strictly from `ArchSpec.default_cus` (or `full_cu_count`)
+/// and an optional dynamic `SET_CU_MASK` active CU override (`0` stays `0`).
+pub fn resolveEffectiveActiveCus(
+    spec: arch_spec.ArchSpec,
+    full_cu_count: u32,
+    active_cu_override: ?u32,
+) u32 {
+    const full_cus = if (full_cu_count > 0) full_cu_count else spec.default_cus;
+    if (active_cu_override) |active| return @min(full_cus, active);
+    return full_cus;
+}
+
+/// Persistent CTA capacity for a dynamic `SET_CU_MASK` active CU count.
+/// Returns `0` when `active_cu_count == 0` (never silently widens back to full CUs).
+pub fn maxPersistentCtasForActiveCus(
+    spec: arch_spec.ArchSpec,
+    active_cu_count: u32,
+    shape: AttnShape,
+    kv_dtype: KvDtype,
+) u32 {
+    if (active_cu_count == 0) return 0;
+    return maxPersistentCtasForArch(spec, active_cu_count, shape, kv_dtype);
+}
+
+/// Token-level load-balance diagnostics across active CTAs (accounting for ragged
+/// tail tiles where `seq_len % tile_k != 0` and synthetic `seq_len == 0` slots).
+pub const LeanAttnLoadStats = struct {
+    active_ctas: u32,
+    total_tokens: u64,
+    min_tokens_per_cta: u64,
+    max_tokens_per_cta: u64,
+    avg_tokens_per_cta: f64,
+    imbalance_ratio: f64,
+};
+
+pub fn computeLoadStats(
+    plan: LeanAttnPlan,
+    out_descs: []const LeanAttnOutDesc,
+    cta_descs: []const LeanAttnCtaDesc,
+    tile_k: u32,
+) LeanAttnLoadStats {
+    if (plan.active_ctas == 0 or tile_k == 0) {
+        return .{
+            .active_ctas = 0,
+            .total_tokens = 0,
+            .min_tokens_per_cta = 0,
+            .max_tokens_per_cta = 0,
+            .avg_tokens_per_cta = 0.0,
+            .imbalance_ratio = 1.0,
+        };
+    }
+    var total_tokens: u64 = 0;
+    var min_tok: u64 = std.math.maxInt(u64);
+    var max_tok: u64 = 0;
+    for (cta_descs[0..plan.active_ctas]) |cd| {
+        var cta_tok: u64 = 0;
+        var oi: u32 = 0;
+        while (oi < cd.out_count) : (oi += 1) {
+            const od = out_descs[cd.out_begin + oi];
+            if (od.seq_len == 0) continue;
+            const local_t0: u32 = if (oi == 0) cd.first_kv_start else 0;
+            const local_t1: u32 = if (oi + 1 == cd.out_count) cd.last_kv_end else (od.tile_end - od.tile_base);
+            const p0: u64 = @as(u64, local_t0) * @as(u64, tile_k);
+            const p1: u64 = @min(@as(u64, local_t1) * @as(u64, tile_k), @as(u64, od.seq_len));
+            if (p1 > p0) cta_tok += p1 - p0;
+        }
+        total_tokens += cta_tok;
+        if (cta_tok < min_tok) min_tok = cta_tok;
+        if (cta_tok > max_tok) max_tok = cta_tok;
+    }
+    const avg = @as(f64, @floatFromInt(total_tokens)) / @as(f64, @floatFromInt(plan.active_ctas));
+    const ratio = if (avg > 0.0) @as(f64, @floatFromInt(max_tok)) / avg else 1.0;
+    return .{
+        .active_ctas = plan.active_ctas,
+        .total_tokens = total_tokens,
+        .min_tokens_per_cta = if (min_tok == std.math.maxInt(u64)) 0 else min_tok,
+        .max_tokens_per_cta = max_tok,
+        .avg_tokens_per_cta = avg,
+        .imbalance_ratio = ratio,
+    };
+}
+
+/// Build a Stream-K schedule sized strictly for `active_cu_override` (e.g. `SET_CU_MASK` popcount).
+pub fn buildScheduleForActiveCus(
+    spec: arch_spec.ArchSpec,
+    full_cu_count: u32,
+    active_cu_override: ?u32,
+    shape: AttnShape,
+    kv_dtype: KvDtype,
+    seq_lens: []const u32,
+    out_descs: []LeanAttnOutDesc,
+    cta_descs: []LeanAttnCtaDesc,
+) !LeanAttnPlan {
+    const active_cus = resolveEffectiveActiveCus(spec, full_cu_count, active_cu_override);
+    if (active_cus == 0) return error.NoActiveCus;
+    const max_ctas = maxPersistentCtasForActiveCus(spec, active_cus, shape, kv_dtype);
+    return buildSchedule(max_ctas, shape, seq_lens, out_descs, cta_descs);
+}
+
 /// Standalone Stream-K decode planner + schedule builder hook for model engines
 /// (`qwen4`, `mistral5`, `deepseek41`, `inkling2`). Live serving decode dispatch
 /// wiring lands in a follow-up GPU-validated wave; returns `null` when
@@ -344,9 +443,25 @@ pub fn maybePlanLeanAttnDecode(
     };
 }
 
+/// `SET_CU_MASK`-aware variant of `maybePlanLeanAttnDecode`.
+pub fn maybePlanLeanAttnDecodeForActiveCus(
+    spec: arch_spec.ArchSpec,
+    full_cu_count: u32,
+    active_cu_override: ?u32,
+    shape: AttnShape,
+    seq_lens: []const u32,
+    kv_dtype: KvDtype,
+    out_descs: []LeanAttnOutDesc,
+    cta_descs: []LeanAttnCtaDesc,
+) !?LeanAttnDecodeDispatch {
+    const active_cus = resolveEffectiveActiveCus(spec, full_cu_count, active_cu_override);
+    if (active_cus == 0) return null;
+    return maybePlanLeanAttnDecode(spec, active_cus, shape, seq_lens, kv_dtype, out_descs, cta_descs);
+}
+
 /// Host reference executor for a concrete `buildSchedule` output.
-/// Walks every active CTA fragment, computes online-softmax partials per fragment,
-/// and merges split outputs using `mergeSoftmaxPartialsF64` (exact parity oracle).
+/// Walks every active CTA fragment, streams online-softmax partials in O(head_dim_v)
+/// scratch memory, and merges split outputs using `mergeSoftmaxPartialsF64` (exact parity oracle).
 pub fn evalScheduledStreamKF64(
     allocator: std.mem.Allocator,
     plan: LeanAttnPlan,
@@ -362,17 +477,26 @@ pub fn evalScheduledStreamKF64(
     v: []const f64,
     out: []f64,
 ) !void {
+    if (plan.num_outputs == 0) return;
     const dk: usize = head_dim_qk;
     const dv: usize = head_dim_v;
-    const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(head_dim_qk)));
+    const scale_log2 = (1.0 / @sqrt(@as(f64, @floatFromInt(head_dim_qk)))) * std.math.log2e;
     const kv_head_stride: usize = @as(usize, max_seq) * dk;
     const kv_seq_stride: usize = @as(usize, n_kv_heads) * kv_head_stride;
     const v_head_stride: usize = @as(usize, max_seq) * dv;
     const v_seq_stride: usize = @as(usize, n_kv_heads) * v_head_stride;
 
-    const partials = try allocator.alloc(SoftmaxPartial, plan.num_outputs * plan.max_partial_slots);
+    const frag_offsets = try allocator.alloc(usize, plan.num_outputs + 1);
+    defer allocator.free(frag_offsets);
+    frag_offsets[0] = 0;
+    for (0..plan.num_outputs) |oi| {
+        frag_offsets[oi + 1] = frag_offsets[oi] + @as(usize, out_descs[oi].split_count);
+    }
+    const total_frags = frag_offsets[plan.num_outputs];
+
+    const partials = try allocator.alloc(SoftmaxPartial, total_frags);
     defer allocator.free(partials);
-    const partial_vecs = try allocator.alloc(f64, partials.len * dv);
+    const partial_vecs = try allocator.alloc(f64, total_frags * dv);
     defer allocator.free(partial_vecs);
     const counts = try allocator.alloc(usize, plan.num_outputs);
     defer allocator.free(counts);
@@ -395,31 +519,132 @@ pub fn evalScheduledStreamKF64(
             const clamped_end: u32 = @min(tile_end * tile_k, od.seq_len);
             if (kv_start >= clamped_end) continue;
 
-            const span: usize = clamped_end - kv_start;
-            const scores = try allocator.alloc(f64, span);
-            defer allocator.free(scores);
             const q_row = q[out_idx * dk .. (out_idx + 1) * dk];
             const k_base = @as(usize, od.batch_idx) * kv_seq_stride + @as(usize, od.kv_head_idx) * kv_head_stride;
             const v_base = @as(usize, od.batch_idx) * v_seq_stride + @as(usize, od.kv_head_idx) * v_head_stride;
-            for (0..span) |t| {
-                const pos: usize = kv_start + t;
+            const p_idx = frag_offsets[out_idx] + counts[out_idx];
+            const p_out = partial_vecs[p_idx * dv .. (p_idx + 1) * dv];
+            @memset(p_out, 0.0);
+
+            var m: f64 = -std.math.inf(f64);
+            var l: f64 = 0.0;
+            var pos: usize = kv_start;
+            while (pos < clamped_end) : (pos += 1) {
                 const k_row = k[k_base + pos * dk .. k_base + (pos + 1) * dk];
                 var dot: f64 = 0.0;
                 for (q_row, k_row) |qv, kv| dot += qv * kv;
-                scores[t] = dot * scale;
+                const s = dot * scale_log2;
+                if (!std.math.isFinite(s) and s < 0.0) continue;
+                const v_row = v[v_base + pos * dv .. v_base + (pos + 1) * dv];
+                if (s > m) {
+                    const alpha: f64 = if (m == -std.math.inf(f64)) 0.0 else std.math.exp2(m - s);
+                    m = s;
+                    l = l * alpha + 1.0;
+                    for (p_out, v_row) |*o, vv| o.* = o.* * alpha + vv;
+                } else {
+                    const p = std.math.exp2(s - m);
+                    l += p;
+                    for (p_out, v_row) |*o, vv| o.* += p * vv;
+                }
             }
-            const p_idx = out_idx * plan.max_partial_slots + counts[out_idx];
-            const p_out = partial_vecs[p_idx * dv .. (p_idx + 1) * dv];
-            const v_slice = v[v_base + @as(usize, kv_start) * dv .. v_base + @as(usize, clamped_end) * dv];
-            partials[p_idx] = computeOnlineSoftmaxPartialF64(scores, v_slice, dv, p_out);
+            partials[p_idx] = .{ .m_log2 = m, .l_sum = l, .o_unnorm = p_out };
             counts[out_idx] += 1;
         }
     }
 
     for (0..plan.num_outputs) |oi| {
         if (out_descs[oi].seq_len == 0) continue;
-        const base = oi * plan.max_partial_slots;
+        const base = frag_offsets[oi];
         mergeSoftmaxPartialsF64(partials[base .. base + counts[oi]], out[oi * dv .. (oi + 1) * dv]);
+    }
+}
+
+/// Host FP32 streaming executor matching the exact associative log2-domain online-softmax
+/// state machine in `kernels/hip/common/hix2_kir_lean_attn.h`.
+pub fn evalScheduledStreamKF32(
+    allocator: std.mem.Allocator,
+    plan: LeanAttnPlan,
+    out_descs: []const LeanAttnOutDesc,
+    cta_descs: []const LeanAttnCtaDesc,
+    tile_k: u32,
+    head_dim_qk: u32,
+    head_dim_v: u32,
+    n_kv_heads: u32,
+    max_seq: u32,
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    out: []f32,
+) !void {
+    if (plan.num_outputs == 0) return;
+    const dk: usize = head_dim_qk;
+    const dv: usize = head_dim_v;
+    const attn_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(head_dim_qk))));
+    const scale_log2: f32 = attn_scale * @as(f32, std.math.log2e);
+    const kv_head_stride: usize = @as(usize, max_seq) * dk;
+    const kv_seq_stride: usize = @as(usize, n_kv_heads) * kv_head_stride;
+    const v_head_stride: usize = @as(usize, max_seq) * dv;
+    const v_seq_stride: usize = @as(usize, n_kv_heads) * v_head_stride;
+
+    const frag_offsets = try allocator.alloc(usize, plan.num_outputs + 1);
+    defer allocator.free(frag_offsets);
+    frag_offsets[0] = 0;
+    for (0..plan.num_outputs) |oi| {
+        frag_offsets[oi + 1] = frag_offsets[oi] + @as(usize, out_descs[oi].split_count);
+    }
+    const total_frags = frag_offsets[plan.num_outputs];
+
+    const partials = try allocator.alloc(SoftmaxPartialF32, total_frags);
+    defer allocator.free(partials);
+    const partial_vecs = try allocator.alloc(f32, total_frags * dv);
+    defer allocator.free(partial_vecs);
+    const counts = try allocator.alloc(usize, plan.num_outputs);
+    defer allocator.free(counts);
+    @memset(counts, 0);
+
+    var ci: u32 = 0;
+    while (ci < plan.active_ctas) : (ci += 1) {
+        const cd = cta_descs[ci];
+        var j: u32 = 0;
+        while (j < cd.out_count) : (j += 1) {
+            const out_idx: usize = cd.out_begin + j;
+            const od = out_descs[out_idx];
+            if (od.seq_len == 0) {
+                @memset(out[out_idx * dv .. (out_idx + 1) * dv], 0.0);
+                continue;
+            }
+            const tile_start: u32 = if (j == 0) cd.first_kv_start else 0;
+            const tile_end: u32 = if (j + 1 == cd.out_count) cd.last_kv_end else (od.tile_end - od.tile_base);
+            const kv_start: u32 = tile_start * tile_k;
+            const clamped_end: u32 = @min(tile_end * tile_k, od.seq_len);
+            if (kv_start >= clamped_end) continue;
+
+            const q_row = q[out_idx * dk .. (out_idx + 1) * dk];
+            const k_base = @as(usize, od.batch_idx) * kv_seq_stride + @as(usize, od.kv_head_idx) * kv_head_stride;
+            const v_base = @as(usize, od.batch_idx) * v_seq_stride + @as(usize, od.kv_head_idx) * v_head_stride;
+            const p_idx = frag_offsets[out_idx] + counts[out_idx];
+            const p_out = partial_vecs[p_idx * dv .. (p_idx + 1) * dv];
+            @memset(p_out, 0.0);
+
+            var m_cur: f32 = -std.math.inf(f32);
+            var l_cur: f32 = 0.0;
+            var pos: usize = kv_start;
+            while (pos < clamped_end) : (pos += 1) {
+                const k_row = k[k_base + pos * dk .. k_base + (pos + 1) * dk];
+                var dot: f32 = 0.0;
+                for (q_row, k_row) |qv, kv| dot = @mulAdd(f32, qv, kv, dot);
+                const v_row = v[v_base + pos * dv .. v_base + (pos + 1) * dv];
+                updateOnlineSoftmaxF32(dot * scale_log2, v_row, &m_cur, &l_cur, p_out);
+            }
+            partials[p_idx] = .{ .m_log2 = m_cur, .l_sum = l_cur, .o_unnorm = p_out };
+            counts[out_idx] += 1;
+        }
+    }
+
+    for (0..plan.num_outputs) |oi| {
+        if (out_descs[oi].seq_len == 0) continue;
+        const base = frag_offsets[oi];
+        mergeSoftmaxPartialsF32(partials[base .. base + counts[oi]], out[oi * dv .. (oi + 1) * dv]);
     }
 }
 
@@ -651,6 +876,87 @@ pub fn mergeSoftmaxPartialsF64(partials: []const SoftmaxPartial, dst_out: []f64)
         return;
     }
     const inv_l = 1.0 / l_all;
+    for (dst_out) |*o| o.* *= inv_l;
+}
+
+/// Associative FP32 online-softmax partial state in log2 domain matching
+/// `kernels/hip/common/hix2_kir_lean_attn.h` and `lean_attn_metal.metal`.
+pub const SoftmaxPartialF32 = struct {
+    m_log2: f32,
+    l_sum: f32,
+    o_unnorm: []const f32,
+};
+
+pub fn updateOnlineSoftmaxF32(
+    score_log2: f32,
+    v_row: []const f32,
+    m_cur: *f32,
+    l_cur: *f32,
+    o_unnorm: []f32,
+) void {
+    if (!(score_log2 > -std.math.inf(f32))) return;
+    if (score_log2 > m_cur.*) {
+        const alpha: f32 = if (m_cur.* > -std.math.inf(f32)) std.math.exp2(m_cur.* - score_log2) else 0.0;
+        m_cur.* = score_log2;
+        l_cur.* = @mulAdd(f32, l_cur.*, alpha, 1.0);
+        for (o_unnorm, v_row) |*o, vv| {
+            o.* = @mulAdd(f32, o.*, alpha, vv);
+        }
+    } else {
+        const p: f32 = std.math.exp2(score_log2 - m_cur.*);
+        l_cur.* += p;
+        for (o_unnorm, v_row) |*o, vv| {
+            o.* = @mulAdd(f32, p, vv, o.*);
+        }
+    }
+}
+
+pub fn computeOnlineSoftmaxPartialF32(
+    scores_nat: []const f32,
+    values: []const f32,
+    head_dim_v: usize,
+    dst_o_unnorm: []f32,
+) SoftmaxPartialF32 {
+    const log2e: f32 = std.math.log2e;
+    var m_cur: f32 = -std.math.inf(f32);
+    var l_cur: f32 = 0.0;
+    @memset(dst_o_unnorm, 0.0);
+    for (scores_nat, 0..) |s_nat, t| {
+        updateOnlineSoftmaxF32(
+            s_nat * log2e,
+            values[t * head_dim_v .. (t + 1) * head_dim_v],
+            &m_cur,
+            &l_cur,
+            dst_o_unnorm,
+        );
+    }
+    return .{ .m_log2 = m_cur, .l_sum = l_cur, .o_unnorm = dst_o_unnorm };
+}
+
+pub fn mergeSoftmaxPartialsF32(partials: []const SoftmaxPartialF32, dst_out: []f32) void {
+    var m_all: f32 = -std.math.inf(f32);
+    for (partials) |pt| {
+        if (pt.m_log2 > m_all) m_all = pt.m_log2;
+    }
+    if (!(m_all > -std.math.inf(f32))) {
+        @memset(dst_out, 0.0);
+        return;
+    }
+    var l_all: f32 = 0.0;
+    @memset(dst_out, 0.0);
+    for (partials) |pt| {
+        if (!(pt.m_log2 > -std.math.inf(f32))) continue;
+        const w: f32 = std.math.exp2(pt.m_log2 - m_all);
+        l_all = @mulAdd(f32, w, pt.l_sum, l_all);
+        for (dst_out, 0..) |*o, d| {
+            o.* = @mulAdd(f32, w, pt.o_unnorm[d], o.*);
+        }
+    }
+    if (!(l_all > 0.0)) {
+        @memset(dst_out, 0.0);
+        return;
+    }
+    const inv_l: f32 = 1.0 / l_all;
     for (dst_out) |*o| o.* *= inv_l;
 }
 
@@ -1242,6 +1548,188 @@ test "maybePlanLeanAttnDecode dispatch hook and exact schedule parity vs unsplit
         mergeSoftmaxPartialsF64(&.{p}, ref_norm);
         for (ref_norm, got[oi * dv .. (oi + 1) * dv]) |rv, gv| {
             try std.testing.expect(@abs(rv - gv) < 1e-12);
+        }
+    }
+
+    // FP32 streaming executor matches unsplit reference and multi-CTA split-KV.
+    const q32 = try allocator.alloc(f32, q.len);
+    defer allocator.free(q32);
+    const k32 = try allocator.alloc(f32, k.len);
+    defer allocator.free(k32);
+    const v32 = try allocator.alloc(f32, v.len);
+    defer allocator.free(v32);
+    const got32_split = try allocator.alloc(f32, n_out * dv);
+    defer allocator.free(got32_split);
+    const got32_one = try allocator.alloc(f32, n_out * dv);
+    defer allocator.free(got32_one);
+    for (q, q32) |a, *b| b.* = @floatCast(a);
+    for (k, k32) |a, *b| b.* = @floatCast(a);
+    for (v, v32) |a, *b| b.* = @floatCast(a);
+
+    try evalScheduledStreamKF32(allocator, plan, out_descs[0..n_out], cta_descs[0..max_ctas], test_sh.tile_k, test_sh.head_dim_qk, test_sh.head_dim_v, test_sh.n_kv_heads, max_seq, q32, k32, v32, got32_split);
+
+    // Regression: max_ctas == 1 (max_partial_slots == 0) must succeed for both F64 and F32 executors.
+    const plan_one = try buildSchedule(1, test_sh, &seqs, out_descs[0..n_out], cta_descs[0..1]);
+    try std.testing.expectEqual(@as(u32, 0), plan_one.max_partial_slots);
+    try evalScheduledStreamKF64(allocator, plan_one, out_descs[0..n_out], cta_descs[0..1], test_sh.tile_k, test_sh.head_dim_qk, test_sh.head_dim_v, test_sh.n_kv_heads, max_seq, q, k, v, got);
+    try evalScheduledStreamKF32(allocator, plan_one, out_descs[0..n_out], cta_descs[0..1], test_sh.tile_k, test_sh.head_dim_qk, test_sh.head_dim_v, test_sh.n_kv_heads, max_seq, q32, k32, v32, got32_one);
+    for (got32_one, got32_split) |u, s| {
+        try std.testing.expect(@abs(u - s) < 1e-5);
+    }
+}
+
+test "active_cu_count SET_CU_MASK scheduling balances 64K-262K+ ragged batches without widening" {
+    const allocator = std.testing.allocator;
+    const ragged = [_]u32{ 0, 1, 31, 65536, 131072, 200000, 262144 };
+    const sh = AttnShape.mla576(4, 64);
+    const cases = [_]struct { aid: arch_spec.ArchId, active_cus: u32 }{
+        .{ .aid = .gfx1011, .active_cus = 18 },
+        .{ .aid = .gfx1030, .active_cus = 24 },
+        .{ .aid = .gfx1100, .active_cus = 48 },
+    };
+
+    for (cases) |tc| {
+        const sp = arch_spec.specFor(tc.aid);
+        const full_ctas = maxPersistentCtasForArch(sp, sp.default_cus, sh, .int8_per32);
+        const masked_ctas = maxPersistentCtasForActiveCus(sp, tc.active_cus, sh, .int8_per32);
+        try std.testing.expect(masked_ctas < full_ctas);
+        try std.testing.expect(masked_ctas > 0);
+
+        const out_descs = try allocator.alloc(LeanAttnOutDesc, ragged.len * sh.n_q_heads);
+        defer allocator.free(out_descs);
+        const cta_descs = try allocator.alloc(LeanAttnCtaDesc, masked_ctas);
+        defer allocator.free(cta_descs);
+
+        const plan = try buildScheduleForActiveCus(sp, sp.default_cus, tc.active_cus, sh, .int8_per32, &ragged, out_descs, cta_descs);
+        try std.testing.expectEqual(masked_ctas, plan.fixed_grid_ctas);
+        try std.testing.expect(plan.max_tiles_per_cta - plan.min_tiles_per_cta <= 1);
+        const stats = computeLoadStats(plan, out_descs, cta_descs, sh.tile_k);
+        try std.testing.expectEqual(plan.active_ctas, stats.active_ctas);
+        try std.testing.expect(stats.total_tokens > 0);
+        try std.testing.expect(stats.imbalance_ratio < 1.05);
+
+        const disp_opt = try maybePlanLeanAttnDecodeForActiveCus(sp, sp.default_cus, tc.active_cus, sh, &ragged, .int8_per32, out_descs, cta_descs);
+        try std.testing.expect(disp_opt != null);
+        try std.testing.expectEqual(masked_ctas, disp_opt.?.plan.fixed_grid_ctas);
+
+        // Zero active CUs returns explicit error instead of widening to full_cu_count.
+        try std.testing.expectError(
+            error.NoActiveCus,
+            buildScheduleForActiveCus(sp, sp.default_cus, 0, sh, .int8_per32, &ragged, out_descs, cta_descs),
+        );
+        try std.testing.expect(
+            (try maybePlanLeanAttnDecodeForActiveCus(sp, sp.default_cus, 0, sh, &ragged, .int8_per32, out_descs, cta_descs)) == null,
+        );
+    }
+}
+
+fn syntheticScoreAt(pos: u32, seq_len: u32, seed: u32) f32 {
+    // Smooth bounded scores with extreme outlier spikes at start, middle, split boundaries, and tail.
+    const base = @sin(@as(f32, @floatFromInt(pos +% seed *% 17)) * 0.0137) * 3.0 +
+        @cos(@as(f32, @floatFromInt(pos *% 3 +% seed)) * 0.0041) * 1.5;
+    if (pos == 0) return -80.0;
+    if (pos == seq_len / 2) return 42.5;
+    if (pos == seq_len - 1) return 42.25;
+    if (pos % 16384 == 63) return -std.math.inf(f32);
+    if (pos % 32768 == 1024) return 41.75;
+    return base;
+}
+
+fn syntheticValueElem(pos: u32, d: usize, seed: u32) f32 {
+    const x: u32 = pos *% 2654435761 +% @as(u32, @intCast(d)) *% 40503 +% seed;
+    return (@as(f32, @floatFromInt(x & 1023)) / 512.0) - 1.0;
+}
+
+test "associative f32 online-softmax Stream-K parity across 64K-262K+ with outliers and varying splits" {
+    const allocator = std.testing.allocator;
+    const dv: usize = 16;
+    const tile_k: u32 = 64;
+    const sh = AttnShape.gqa128(1, 1, tile_k);
+    const seq_lengths = [_]u32{ 65536, 131072, 200000, 262144 };
+    const split_grids = [_]u32{ 1, 2, 7, 18, 24, 36, 48, 72, 96, 144, 192 };
+    const log2e_f32: f32 = std.math.log2e;
+    const log2e_f64: f64 = std.math.log2e;
+
+    for (seq_lengths, 0..) |sl, s_idx| {
+        const seed: u32 = @intCast(s_idx + 1);
+        // Full-sequence unsplit reference in both FP64 and FP32.
+        var ref64_o: [dv]f64 = @splat(0.0);
+        var ref64_m: f64 = -std.math.inf(f64);
+        var ref64_l: f64 = 0.0;
+        var ref32_o: [dv]f32 = @splat(0.0);
+        var ref32_m: f32 = -std.math.inf(f32);
+        var ref32_l: f32 = 0.0;
+        var v_row: [dv]f32 = undefined;
+
+        var pos: u32 = 0;
+        while (pos < sl) : (pos += 1) {
+            const sc32 = syntheticScoreAt(pos, sl, seed);
+            for (0..dv) |d| v_row[d] = syntheticValueElem(pos, d, seed);
+            updateOnlineSoftmaxF32(sc32 * log2e_f32, &v_row, &ref32_m, &ref32_l, &ref32_o);
+
+            const sc64 = @as(f64, sc32) * log2e_f64;
+            if (sc64 > -std.math.inf(f64)) {
+                if (sc64 > ref64_m) {
+                    const alpha: f64 = if (ref64_m > -std.math.inf(f64)) std.math.exp2(ref64_m - sc64) else 0.0;
+                    ref64_m = sc64;
+                    ref64_l = ref64_l * alpha + 1.0;
+                    for (0..dv) |d| ref64_o[d] = ref64_o[d] * alpha + @as(f64, v_row[d]);
+                } else {
+                    const p: f64 = std.math.exp2(sc64 - ref64_m);
+                    ref64_l += p;
+                    for (0..dv) |d| ref64_o[d] += p * @as(f64, v_row[d]);
+                }
+            }
+        }
+        var ref32_out: [dv]f32 = undefined;
+        var ref64_out: [dv]f64 = undefined;
+        mergeSoftmaxPartialsF32(&.{.{ .m_log2 = ref32_m, .l_sum = ref32_l, .o_unnorm = &ref32_o }}, &ref32_out);
+        mergeSoftmaxPartialsF64(&.{.{ .m_log2 = ref64_m, .l_sum = ref64_l, .o_unnorm = &ref64_o }}, &ref64_out);
+
+        for (split_grids) |max_ctas| {
+            var out_descs: [1]LeanAttnOutDesc = undefined;
+            const cta_descs = try allocator.alloc(LeanAttnCtaDesc, max_ctas);
+            defer allocator.free(cta_descs);
+            const plan = try buildSchedule(max_ctas, sh, &.{sl}, &out_descs, cta_descs);
+            try std.testing.expect(plan.max_tiles_per_cta - plan.min_tiles_per_cta <= 1);
+
+            const partials = try allocator.alloc(SoftmaxPartialF32, plan.active_ctas);
+            defer allocator.free(partials);
+            const p_vecs = try allocator.alloc(f32, @as(usize, plan.active_ctas) * dv);
+            defer allocator.free(p_vecs);
+
+            for (0..plan.active_ctas) |ci| {
+                const cd = cta_descs[ci];
+                const p_begin = cd.first_kv_start * tile_k;
+                const p_end = @min(cd.last_kv_end * tile_k, sl);
+                const po = p_vecs[ci * dv .. (ci + 1) * dv];
+                @memset(po, 0.0);
+                var pm: f32 = -std.math.inf(f32);
+                var pl: f32 = 0.0;
+                var p: u32 = p_begin;
+                while (p < p_end) : (p += 1) {
+                    const sc32 = syntheticScoreAt(p, sl, seed);
+                    for (0..dv) |d| v_row[d] = syntheticValueElem(p, d, seed);
+                    updateOnlineSoftmaxF32(sc32 * log2e_f32, &v_row, &pm, &pl, po);
+                }
+                partials[ci] = .{ .m_log2 = pm, .l_sum = pl, .o_unnorm = po };
+            }
+
+            var got_fwd: [dv]f32 = undefined;
+            mergeSoftmaxPartialsF32(partials, &got_fwd);
+
+            // Reverse order verifies commutativity/associativity under arbitrary atomic arrival order.
+            const partials_rev = try allocator.alloc(SoftmaxPartialF32, plan.active_ctas);
+            defer allocator.free(partials_rev);
+            for (0..plan.active_ctas) |ci| partials_rev[ci] = partials[plan.active_ctas - 1 - ci];
+            var got_rev: [dv]f32 = undefined;
+            mergeSoftmaxPartialsF32(partials_rev, &got_rev);
+
+            for (0..dv) |d| {
+                try std.testing.expect(@abs(got_fwd[d] - ref32_out[d]) < 1e-5);
+                try std.testing.expect(@abs(@as(f64, got_fwd[d]) - ref64_out[d]) < 1e-5);
+                try std.testing.expect(@abs(got_rev[d] - got_fwd[d]) < 1e-6);
+            }
         }
     }
 }

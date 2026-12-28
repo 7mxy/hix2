@@ -8,6 +8,35 @@ pub const StepDepthDecision = struct {
     in_bypass: bool,
 };
 
+/// Training-free AdaEDL acceptance lower bound: `1 - H / ln(V)`, clamped to `[0, 1]`.
+/// Returns `0.0` defensively for degenerate `vocab_size <= 1` or non-finite entropy.
+pub fn adaEdlAcceptLowerBound(entropy: f64, vocab_size: usize) f64 {
+    if (vocab_size <= 1) return 0.0;
+    if (!std.math.isFinite(entropy)) return 0.0;
+    const ln_v = @log(@as(f64, @floatFromInt(vocab_size)));
+    if (ln_v <= 0.0 or !std.math.isFinite(ln_v)) return 0.0;
+    const h = std.math.clamp(entropy, 0.0, ln_v);
+    return std.math.clamp(1.0 - (h / ln_v), 0.0, 1.0);
+}
+
+/// Pure, zero-alloc AdaEDL early draft-stop predicate.
+/// Stops drafting when entropy is non-finite, exceeds an optional calibrated
+/// `max_entropy_threshold`, or drives the lower bound `1 - H / ln(V)` below `min_accept_bound`.
+pub fn shouldStopDraftByEntropy(
+    entropy: f64,
+    vocab_size: usize,
+    min_accept_bound: f64,
+    max_entropy_threshold: ?f64,
+) bool {
+    if (!std.math.isFinite(entropy)) return true;
+    if (max_entropy_threshold) |thr| {
+        if (std.math.isNan(thr)) return true;
+        if (entropy >= thr) return true;
+    }
+    if (std.math.isNan(min_accept_bound)) return true;
+    return adaEdlAcceptLowerBound(entropy, vocab_size) < min_accept_bound;
+}
+
 /// Graph-friendly adaptive speculative depth controller built atop `spec.AdaptiveSpecSchedule`.
 /// Adds block-mask capacity clamping (`<= HIX2_SPEC_MAX_BLOCK_M - 1`), upward hysteresis
 /// (to avoid thrashing captured AQL graph `active_k` shapes on noisy tokens), and direct
@@ -72,6 +101,33 @@ pub const DepthController = struct {
             .is_probe = is_probe,
             .in_bypass = self.sched.depth0_bypass,
         };
+    }
+
+    /// AdaEDL-aware step depth selection: immediately drops to `active_k = 0` when
+    /// `shouldStopDraftByEntropy` triggers, while preserving `min_hold_steps`
+    /// hysteresis on upward `active_k` transitions.
+    pub fn selectStepDepthWithEntropy(
+        self: *DepthController,
+        batch_size: u32,
+        draft_entropy: f64,
+        vocab_size: usize,
+        min_accept_bound: f64,
+        max_entropy_threshold: ?f64,
+    ) StepDepthDecision {
+        if (shouldStopDraftByEntropy(draft_entropy, vocab_size, min_accept_bound, max_entropy_threshold)) {
+            if (self.last_active_k != 0) {
+                self.last_active_k = 0;
+                self.steps_since_change = 0;
+            } else {
+                self.steps_since_change +|= 1;
+            }
+            return .{
+                .active_k = 0,
+                .is_probe = false,
+                .in_bypass = self.sched.depth0_bypass,
+            };
+        }
+        return self.selectStepDepth(batch_size);
     }
 
     pub fn observeDecision(self: *DepthController, dec: abi.Hix2SpecVerifyDecision, drafted_k: u32) void {
@@ -146,4 +202,61 @@ test "depth_controller enforces mask cap, hysteresis, bypass backoff, and GPU de
     try std.testing.expectEqual(@as(u32, 4), ctrl.selectStepDepth(1).active_k);
     try std.testing.expectEqual(@as(u32, 4), ctrl.selectStepDepth(1).active_k);
     try std.testing.expectEqual(@as(u32, 7), ctrl.selectStepDepth(1).active_k);
+}
+
+test "depth_controller AdaEDL entropy lower bound edge cases, monotonicity, and min_hold_steps >= 4" {
+    const V: usize = 32_000;
+    const ln_v = @log(@as(f64, @floatFromInt(V)));
+
+    // Edge cases: degenerate vocab_size <= 1 and non-finite entropy.
+    try std.testing.expectEqual(@as(f64, 0.0), adaEdlAcceptLowerBound(0.0, 0));
+    try std.testing.expectEqual(@as(f64, 0.0), adaEdlAcceptLowerBound(0.0, 1));
+    try std.testing.expectEqual(@as(f64, 0.0), adaEdlAcceptLowerBound(std.math.nan(f64), V));
+    try std.testing.expectEqual(@as(f64, 0.0), adaEdlAcceptLowerBound(std.math.inf(f64), V));
+    try std.testing.expectEqual(@as(f64, 0.0), adaEdlAcceptLowerBound(-std.math.inf(f64), V));
+
+    // Clamping: negative entropy -> 1.0, entropy >= ln(V) -> 0.0.
+    try std.testing.expectEqual(@as(f64, 1.0), adaEdlAcceptLowerBound(-1e-6, V));
+    try std.testing.expectEqual(@as(f64, 1.0), adaEdlAcceptLowerBound(0.0, V));
+    try std.testing.expectEqual(@as(f64, 0.0), adaEdlAcceptLowerBound(ln_v, V));
+    try std.testing.expectEqual(@as(f64, 0.0), adaEdlAcceptLowerBound(ln_v * 2.5, V));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), adaEdlAcceptLowerBound(0.5 * ln_v, V), 1e-12);
+
+    // Monotonicity across [0, ln(V)].
+    var prev = adaEdlAcceptLowerBound(0.0, V);
+    for (1..101) |step| {
+        const h = ln_v * (@as(f64, @floatFromInt(step)) / 100.0);
+        const cur = adaEdlAcceptLowerBound(h, V);
+        try std.testing.expect(cur <= prev);
+        try std.testing.expect(cur >= 0.0 and cur <= 1.0);
+        prev = cur;
+    }
+
+    // Stop predicate behavior & calibrated entropy threshold.
+    try std.testing.expect(!shouldStopDraftByEntropy(0.0, V, 0.5, null));
+    try std.testing.expect(!shouldStopDraftByEntropy(0.5 * ln_v, V, 0.5, null));
+    try std.testing.expect(shouldStopDraftByEntropy(0.5 * ln_v + 1e-6, V, 0.5, null));
+    try std.testing.expect(shouldStopDraftByEntropy(ln_v, V, 0.5, null));
+    try std.testing.expect(shouldStopDraftByEntropy(std.math.nan(f64), V, 0.0, null));
+    try std.testing.expect(shouldStopDraftByEntropy(std.math.inf(f64), V, 0.0, null));
+    try std.testing.expect(shouldStopDraftByEntropy(-std.math.inf(f64), V, 0.0, null));
+    try std.testing.expect(shouldStopDraftByEntropy(0.0, 1, 0.1, null));
+    try std.testing.expect(shouldStopDraftByEntropy(0.9, V, 0.0, 0.8));
+    try std.testing.expect(!shouldStopDraftByEntropy(0.7, V, 0.0, 0.8));
+    try std.testing.expect(shouldStopDraftByEntropy(0.5, V, 0.0, std.math.nan(f64)));
+
+    // Default min_hold_steps is >= 4 and gates upward active_k ramps for 4 steps.
+    var ctrl = DepthController.init(16, 8, 0.60, 4, 2, 4);
+    try std.testing.expect(ctrl.min_hold_steps >= 4);
+    try std.testing.expectEqual(@as(u32, 4), ctrl.selectStepDepthWithEntropy(1, 0.5, V, 0.5, null).active_k);
+    ctrl.sched.ema_accept = 0.90; // raw wants K=7
+    for (0..4) |_| {
+        try std.testing.expectEqual(@as(u32, 4), ctrl.selectStepDepthWithEntropy(1, 0.5, V, 0.5, null).active_k);
+    }
+    try std.testing.expectEqual(@as(u32, 7), ctrl.selectStepDepthWithEntropy(1, 0.5, V, 0.5, null).active_k);
+
+    // High entropy drops immediately to 0 without waiting for hysteresis.
+    const stop_dec = ctrl.selectStepDepthWithEntropy(1, ln_v, V, 0.5, null);
+    try std.testing.expectEqual(@as(u32, 0), stop_dec.active_k);
+    try std.testing.expect(!stop_dec.is_probe);
 }

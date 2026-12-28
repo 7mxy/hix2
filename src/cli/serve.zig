@@ -15,6 +15,7 @@ const kv_o1_mod = @import("../mem/kv_o1.zig");
 const expert_pager = @import("../mem/expert_pager.zig");
 const nvme_pager = @import("../mem/nvme_pager.zig");
 const inkling2_expert_pager = @import("../model/inkling2/expert_pager.zig");
+const inkling2_fitq2_loader = @import("../model/inkling2/fitq2_loader.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 const prefill = @import("../model/inkling2/prefill.zig");
 const batched_decode = @import("../model/inkling2/batched_decode.zig");
@@ -5343,13 +5344,34 @@ pub fn resolveInkling2PlacementPlanWithBudget(
     return dev_plan;
 }
 
+fn inkling2PackSizingFromFitq2(sz: inkling2_fitq2_loader.Fitq2PackSizing) Inkling2PackSizing {
+    return .{
+        .has_pack = sz.has_pack,
+        .payload_bytes = sz.payload_bytes,
+        .vis_bytes = sz.vis_bytes,
+        .mtp_bytes = sz.mtp_bytes,
+        .embed_bytes = @max(sz.embed_bytes, sz.embed_f16_bytes),
+        .lm_head_bytes = sz.lm_head_bytes,
+        .sharded_dense_bytes = sz.sharded_dense_bytes,
+        .replicated_other_bytes = sz.replicated_other_bytes,
+        .hi2_bytes = sz.hi2_bytes,
+        .dense_i8_bytes = sz.dense_i8_bytes,
+        .has_dspark = sz.has_dspark,
+        .is_single_copy = sz.is_single_copy,
+    };
+}
+
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     var pack = Inkling2PackSizing{};
-    if (c.pack_file_path) |pfp| {
+    const is_fitq2_dir: bool = if (c.pack_file_path) |pfp| inkling2_fitq2_loader.isFitq2Path(c.io, pfp) else false;
+    if (is_fitq2_dir) {
+        const sz = try inkling2_fitq2_loader.readPackSizing(c.allocator, c.io, c.pack_file_path.?, c.tp_world);
+        pack = inkling2PackSizingFromFitq2(sz);
+    } else if (c.pack_file_path) |pfp| {
         var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
         defer stream.deinit();
         pack.has_pack = true;
@@ -5516,6 +5538,18 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         const ink_min_slots = (expert_pager.MoeOffloadConfig{}).min_slots_per_layer;
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
         const measured_cold = if (c.pack_file_path) |pfp| blk_ink_m: {
+            if (is_fitq2_dir) {
+                break :blk_ink_m try inkling2_fitq2_loader.computeColdRamNoSpillBytesFromFitq2(
+                    c.allocator,
+                    c.io,
+                    pfp,
+                    &c.active_model_cfg,
+                    c.tp_world,
+                    offload_plan.moe_offload_vram_mb,
+                    ink_min_slots,
+                    non_inc,
+                );
+            }
             var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
             defer stream.deinit();
             break :blk_ink_m try inkling2_expert_pager.Inkling2ExpertPager.computeColdRamNoSpillBytesFromStream(
@@ -7458,6 +7492,33 @@ test "mistral5CanOffloadMoe enables hi2_v6 and fitq2 only when MoE shards are of
     try std.testing.expect(!mistral5CanOffloadMoe(&zero_non_moe, zero_non_moe.weights_bytes_per_rank));
 
     try std.testing.expect(!mistral5CanOffloadMoe(&base, base.non_moe_weights_bytes_per_rank));
+}
+
+test "inkling2PackSizingFromFitq2 preserves vision, DSpark MTP, and MoE sizing" {
+    const fsz = inkling2_fitq2_loader.Fitq2PackSizing{
+        .has_pack = true,
+        .payload_bytes = 10_000,
+        .vis_bytes = 610,
+        .mtp_bytes = 606,
+        .embed_bytes = 1000,
+        .lm_head_bytes = 1000,
+        .sharded_dense_bytes = 2000,
+        .replicated_other_bytes = 500,
+        .hi2_bytes = 4284,
+        .dense_i8_bytes = 256,
+        .has_dspark = true,
+        .has_vision = true,
+        .is_single_copy = true,
+    };
+    const ps = inkling2PackSizingFromFitq2(fsz);
+    try std.testing.expect(ps.has_pack);
+    try std.testing.expect(ps.has_dspark);
+    try std.testing.expect(ps.is_single_copy);
+    try std.testing.expectEqual(@as(u64, 610), ps.vis_bytes);
+    try std.testing.expectEqual(@as(u64, 606), ps.mtp_bytes);
+    try std.testing.expectEqual(@as(u64, 4284), ps.hi2_bytes);
+    try std.testing.expectEqual(@as(u64, 1000), ps.embed_bytes);
+    try std.testing.expectEqual(@as(u64, 1000), ps.lm_head_bytes);
 }
 
 test "requiresTokenizerForServe rejects missing tokenizer for real weights and .fitq files" {

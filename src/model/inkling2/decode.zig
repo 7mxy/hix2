@@ -9,9 +9,13 @@ const cfg = @import("config.zig").Inkling2Config;
 const test_utils = @import("test_utils.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const hi2_v7_pack = @import("hi2_v7_pack.zig");
 const inkling2_expert_pager = @import("expert_pager.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
+const fitq2_loader = @import("fitq2_loader.zig");
+const model_config = @import("../../loader/model_config.zig");
 const tp_policy = @import("../../sched/tp_policy.zig");
 pub const sharding = @import("sharding.zig");
 
@@ -339,6 +343,13 @@ pub const MegaModel = struct {
     is_real_weights: bool = false,
     has_host_weights: bool = true,
     has_split_w13: bool = false,
+    source_format: fitq2_loader.Inkling2SourceFormat = .hi2blob1_legacy,
+    fitq2_k: ?fitq_loader_common.Fitq2Kernels = null,
+    fitq2_globals: ?fitq2_loader.Inkling2Fitq2GlobalWeights = null,
+    fitq2_layers: ?[]fitq2_loader.Inkling2Fitq2LayerWeights = null,
+    fitq2_expert_meta: ?[]fitq2_loader.LayerExpertMeta = null,
+    fitq2_pager: ?fitq2_loader.Inkling2Fitq2Pager = null,
+    fitq2_sign_cache: ?fitq2_loader.SignCache = null,
     expert_format: hi2_v7_pack.Inkling2ExpertFormat = .hi2blob1_legacy,
     hi2_v7_k: ?hi2_v7_loader.Hi2V7Kernels = null,
     hi2_v7_w13: [cfg.num_hidden_layers][]hi2_v7_loader.Hi2V7Mat = @splat(&.{}),
@@ -404,10 +415,65 @@ pub const MegaModel = struct {
         return self.host_wave_rids[0..rids_len];
     }
 
+    pub fn hasExpertPager(self: *const MegaModel) bool {
+        return self.expert_pager != null or self.fitq2_pager != null;
+    }
+
+    pub fn layerVramSlots(self: *const MegaModel, layer_idx: usize) usize {
+        if (self.expert_pager) |*ep| return ep.layerVramSlots(layer_idx);
+        return self.fitq2_pager.?.layerVramSlots(layer_idx);
+    }
+
+    pub fn isExpertResidentInVram(self: *const MegaModel, layer_idx: usize, eid: u32) bool {
+        if (self.expert_pager) |*ep| return ep.isExpertResidentInVram(layer_idx, eid);
+        return self.fitq2_pager.?.isExpertResidentInVram(layer_idx, eid);
+    }
+
+    pub fn unpinLayer(self: *MegaModel, layer_idx: usize) void {
+        if (self.expert_pager) |*ep| {
+            ep.unpinLayer(layer_idx);
+        } else if (self.fitq2_pager) |*fp| {
+            fp.unpinLayer(layer_idx);
+        }
+    }
+
+    pub fn unpinAllLayers(self: *MegaModel) void {
+        if (self.expert_pager) |*ep| {
+            ep.unpinAllLayers();
+        } else if (self.fitq2_pager) |*fp| {
+            fp.unpinAllLayers();
+        }
+    }
+
+    pub fn prepareLayerExperts(self: *MegaModel, layer_idx: usize, expert_ids: []const u32, q_compute: ?hal.QueueHandle) !void {
+        if (self.expert_pager) |*ep| return ep.prepareLayerExperts(layer_idx, expert_ids, q_compute);
+        return self.fitq2_pager.?.prepareLayerExperts(layer_idx, expert_ids, q_compute);
+    }
+
+    pub fn prepareLayerExpertsEx(self: *MegaModel, layer_idx: usize, expert_ids: []const u32, q_compute: ?hal.QueueHandle, is_scan: bool) !void {
+        if (self.expert_pager) |*ep| return ep.prepareLayerExpertsEx(layer_idx, expert_ids, q_compute, is_scan);
+        return self.fitq2_pager.?.prepareLayerExpertsEx(layer_idx, expert_ids, q_compute, is_scan);
+    }
+
+    pub fn beginPrepareLayerExpertsEx(self: *MegaModel, layer_idx: usize, expert_ids: []const u32, is_scan: bool) !expert_pager.PrepareHandle {
+        if (self.expert_pager) |*ep| return ep.beginPrepareLayerExpertsEx(layer_idx, expert_ids, is_scan);
+        return self.fitq2_pager.?.beginPrepareLayerExpertsEx(layer_idx, expert_ids, is_scan);
+    }
+
+    pub fn finishPrepareLayerExperts(self: *MegaModel, handle: expert_pager.PrepareHandle, q_compute: ?hal.QueueHandle) !void {
+        if (self.expert_pager) |*ep| return ep.finishPrepareLayerExperts(handle, q_compute);
+        return self.fitq2_pager.?.finishPrepareLayerExperts(handle, q_compute);
+    }
+
+    pub fn prefetchLayerExperts(self: *MegaModel, layer_idx: usize, expert_ids: []const u32) !void {
+        if (self.expert_pager) |*ep| return ep.prefetchLayerExperts(layer_idx, expert_ids);
+        return self.fitq2_pager.?.prefetchLayerExperts(layer_idx, expert_ids);
+    }
+
     pub fn minLayerVramSlots(models: []const *MegaModel, layer_idx: usize) usize {
-        var cap = models[0].expert_pager.?.layerVramSlots(layer_idx);
+        var cap = models[0].layerVramSlots(layer_idx);
         for (models[1..]) |m| {
-            cap = @min(cap, m.expert_pager.?.layerVramSlots(layer_idx));
+            cap = @min(cap, m.layerVramSlots(layer_idx));
         }
         return cap;
     }
@@ -1701,6 +1767,31 @@ pub const MegaModel = struct {
         if (tp_world > sharding.MAX_TP_WORLD or tp_rank >= tp_world) {
             return error.InvalidTpGeometry;
         }
+        {
+            var threaded = std.Io.Threaded.init_single_threaded;
+            if (fitq2_loader.isFitq2Path(threaded.io(), pack_path)) {
+                return initFromFitq2ShardedWithOffloadEx(
+                    allocator,
+                    threaded.io(),
+                    device,
+                    dev_idx,
+                    kind,
+                    pack_path,
+                    kv_mode,
+                    num_seqs,
+                    blocks_per_visit,
+                    max_seq_len,
+                    verify_sha256,
+                    tp_world,
+                    tp_rank,
+                    p2p_state_va,
+                    moe_prefill_fp16,
+                    moe_offload,
+                    moe_lookahead,
+                    host_embed,
+                );
+            }
+        }
         var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, true, verify_sha256);
         defer stream.deinit();
 
@@ -2642,6 +2733,330 @@ pub const MegaModel = struct {
         return self;
     }
 
+    /// Streaming loader for native `FITQ 2.0` (`fitq_manifest.json`) Inkling-2 checkpoints,
+    /// populating `MegaModel` dense projections, MoE expert descriptor tables (resident or
+    /// `Inkling2Fitq2Pager` offload), norms, convs, routers, and `layer_descs` for TP=1/2/4/8.
+    pub fn computeFitq2ArenaBytes(
+        sz: fitq2_loader.Fitq2PackSizing,
+        tp_world: u32,
+        host_embed: bool,
+        has_moe_offload: bool,
+        pager_bytes: usize,
+        n_exp: usize,
+        vocab_size: u32,
+        vocab_local: u32,
+    ) usize {
+        const w64: u64 = @max(@as(u64, 1), tp_world);
+        const emb_f16_bytes: u64 = @as(u64, vocab_size) * @as(u64, cfg.hidden_size) * @sizeOf(u16);
+        const emb_vram_bytes: u64 = if (host_embed) 0 else @max(sz.embed_bytes, emb_f16_bytes);
+        const lm_head_rank_bytes: u64 = if (sz.lm_head_bytes > 0) (sz.lm_head_bytes + w64 - 1) / w64 else 0;
+        const sharded_dense_rank_bytes: u64 = if (sz.sharded_dense_bytes > 0) (sz.sharded_dense_bytes + w64 - 1) / w64 else 0;
+        const non_moe_bytes: usize = @intCast(emb_vram_bytes +| lm_head_rank_bytes +| sharded_dense_rank_bytes +| sz.replicated_other_bytes +| sz.dense_i8_bytes +| 32 * 1024 * 1024);
+        const moe_rank_bytes: u64 = if (sz.hi2_bytes > 0) (sz.hi2_bytes + w64 - 1) / w64 else 0;
+        const moe_bytes: usize = if (!has_moe_offload) @intCast(moe_rank_bytes +| 16 * 1024 * 1024) else 0;
+        const desc_bytes: usize = cfg.num_hidden_layers * (3 * n_exp * @sizeOf(abi.Hix2FitqDesc) + 1024) + 64 * 1024;
+        const scratch_bytes: usize = @as(usize, vocab_local) * @sizeOf(f32) * 2 + 48 * 1024 * 1024;
+        return non_moe_bytes +| moe_bytes +| pager_bytes +| desc_bytes +| scratch_bytes;
+    }
+
+    pub fn initFromFitq2ShardedWithOffloadEx(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        kind: hal.MemKind,
+        fitq2_path: []const u8,
+        kv_mode: PagerMod.KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        verify_sha256: bool,
+        tp_world: u32,
+        tp_rank: u32,
+        p2p_state_va: u64,
+        moe_prefill_fp16: bool,
+        moe_offload: ?inkling2_expert_pager.Inkling2OffloadConfig,
+        moe_lookahead: bool,
+        host_embed: bool,
+    ) !MegaModel {
+        tp_policy.validateTpWorld(tp_world) catch return error.InvalidTpGeometry;
+        if (tp_world > sharding.MAX_TP_WORLD or tp_rank >= tp_world) return error.InvalidTpGeometry;
+
+        var opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, fitq2_path, .inkling2_loop, verify_sha256);
+        defer opened.c.close();
+        const mc: model_config.ModelConfig = opened.mc;
+        const src = fitq2_loader.Fitq2Source{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+        const sz = fitq2_loader.readPackSizingFromHead(&opened.c.head, tp_world);
+
+        const H = cfg.hidden_size;
+        const nh_glob = cfg.num_attention_heads;
+        const nkv_glob = cfg.num_key_value_heads;
+        const inter_glob: u32 = if (mc.intermediate_size > 0) mc.intermediate_size else cfg.intermediate_size;
+        const vocab_size: u32 = if (mc.vocab_size > 0) mc.vocab_size else cfg.vocab_size;
+        const n_exp: usize = if (mc.n_routed_experts > 0) mc.n_routed_experts else cfg.n_routed_experts;
+        const sh_plan = sharding.Inkling2ShardingPlan.initForKernelAbi(nh_glob, nkv_glob, inter_glob, vocab_size, tp_world, tp_rank) catch return error.InvalidTpGeometry;
+        const nh = sh_plan.numHeadsLocal();
+        const nkv = sh_plan.numKvHeadsLocal();
+        const nh_sink_pad: usize = (nh + 3) & ~@as(usize, 3);
+        const max_splits: u32 = 256;
+        const tp_p = sh_plan.inter_tp;
+        const vocab_start: u32 = sh_plan.vocabStart();
+        const vocab_local: u32 = sh_plan.vocabLocal();
+
+        const pager_bytes = PagerMod.KvConvPager.requiredArenaBytesWithHeads(kv_mode, num_seqs, blocks_per_visit, max_seq_len, nkv);
+        const arena_bytes = computeFitq2ArenaBytes(sz, tp_world, host_embed, moe_offload != null, pager_bytes, n_exp, vocab_size, vocab_local);
+
+        var arena = try ArenaMod.VramArena.init(device, dev_idx, arena_bytes, kind);
+        errdefer arena.deinit(device);
+        var pager = try PagerMod.KvConvPager.initWithHeads(allocator, device, &arena, kv_mode, num_seqs, blocks_per_visit, max_seq_len, nkv);
+        errdefer pager.deinit();
+
+        const pkt_buf = try device.allocMem(dev_idx, @sizeOf(abi.Hix2StepPacket), .host_pinned);
+        errdefer device.freeMem(pkt_buf);
+        @memset(pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
+
+        const out_logits_host_buf = try device.allocMem(dev_idx, @as(usize, vocab_local) * @sizeOf(f32), .host_pinned);
+        errdefer device.freeMem(out_logits_host_buf);
+        @memset(out_logits_host_buf.host_ptr.?[0 .. @as(usize, vocab_local) * @sizeOf(f32)], 0);
+
+        const taps_bf16_host_buf = try device.allocMem(dev_idx, NUM_TAPS * H * @sizeOf(u16), .host_pinned);
+        errdefer device.freeMem(taps_bf16_host_buf);
+        @memset(taps_bf16_host_buf.host_ptr.?[0 .. NUM_TAPS * H * @sizeOf(u16)], 0);
+
+        var sign_cache = fitq2_loader.SignCache.init(allocator);
+        var sign_cache_moved = false;
+        errdefer if (!sign_cache_moved) sign_cache.deinit();
+
+        const gl = try fitq2_loader.loadGlobals(allocator, device, &arena, &src, &sign_cache, &mc, sh_plan, false, host_embed);
+        const f2_layers = try allocator.alloc(fitq2_loader.Inkling2Fitq2LayerWeights, cfg.num_hidden_layers);
+        errdefer allocator.free(f2_layers);
+        const f2_emeta = try allocator.alloc(fitq2_loader.LayerExpertMeta, cfg.num_hidden_layers);
+        errdefer allocator.free(f2_emeta);
+
+        var self = MegaModel{
+            .allocator = allocator,
+            .device = device,
+            .arena = arena,
+            .pager = pager,
+            .pkt_buf = pkt_buf,
+            .out_logits_host_buf = out_logits_host_buf,
+            .taps_bf16_host_buf = taps_bf16_host_buf,
+            .embed_table = &.{},
+            .embed_norm_w = &.{},
+            .final_ar_q = &.{},
+            .final_norm_w = &.{},
+            .lm_head_w = &.{},
+            .experts = undefined,
+            .packed_experts = undefined,
+            .msg_queries = @splat(@as([]f32, &.{})),
+            .layers = undefined,
+            .layers_va = 0,
+            .visits_va = 0,
+            .visits_slice = .{ .va = 0, .offset = 0, .size = 0 },
+            .experts_w13_va = 0,
+            .experts_w2_va = 0,
+            .embed_norm_w_va = gl.embed_norm_va,
+            .is_real_weights = true,
+            .has_host_weights = false,
+            .has_split_w13 = false,
+            .source_format = .fitq2_dir,
+            .fitq2_globals = gl,
+            .fitq2_layers = f2_layers,
+            .fitq2_expert_meta = f2_emeta,
+            .fitq2_sign_cache = sign_cache,
+            .moe_prefill_fp16 = moe_prefill_fp16,
+            .vocab_size = vocab_size,
+            .padded_vocab_size = vocab_size,
+            .expert_mod = @intCast(n_exp),
+            .dev_idx = dev_idx,
+            .mega_ctas = resolveMegaCtas(device.simdCount(dev_idx)),
+            .tp_world = tp_world,
+            .tp_rank = tp_rank,
+            .num_heads = nh,
+            .num_kv_heads = nkv,
+            .inter_local = sh_plan.interLocal(),
+            .tp_col_off = tp_p.col_off,
+            .tp_act_off = tp_p.act_offset,
+            .tp_k_pad = tp_p.k_pad,
+            .vocab_start = vocab_start,
+            .vocab_local = vocab_local,
+            .state_slice = undefined,
+            .barrier_ctr_slice = undefined,
+            .barrier_gen_slice = undefined,
+            .out_logits_slice = undefined,
+            .taps_bf16_slice = undefined,
+            .layer_vas = undefined,
+            .embed_table_va = gl.embed_tokens.f16_va,
+            .final_ar_q_va = gl.final_ar_q_va,
+            .final_norm_w_va = gl.norm_va,
+            .lm_head_w_va = if (gl.lm_head.f16_va != 0) gl.lm_head.f16_va else gl.lm_head.desc_va,
+            .msg_query_vas = undefined,
+            .state_struct = undefined,
+            .visit_descs = undefined,
+            .layer_descs = undefined,
+            .host_embed = host_embed,
+            .host_embed_buf = null,
+        };
+        sign_cache_moved = true;
+        errdefer if (self.fitq2_sign_cache) |*sc| {
+            sc.deinit();
+            self.fitq2_sign_cache = null;
+        };
+        errdefer if (self.q_copy) |qc| {
+            device.destroyQueue(qc);
+            self.q_copy = null;
+        };
+        errdefer if (self.fitq2_pager) |*fp| {
+            fp.deinit();
+            self.fitq2_pager = null;
+        };
+        for (0..(cfg.loop_end - cfg.loop_start)) |i| {
+            self.msg_query_vas[i] = if (gl.msg_queries_va != 0)
+                gl.msg_queries_va + @as(u64, i) * 4 * H * @sizeOf(f32)
+            else
+                0;
+        }
+
+        errdefer if (self.host_embed_buf) |hb| {
+            device.freeMem(hb);
+            self.host_embed_buf = null;
+        };
+        if (host_embed) {
+            const hbuf = try fitq2_loader.loadEmbedTableHostPinned(allocator, device, dev_idx, &src, &mc);
+            self.host_embed_buf = hbuf;
+            self.embed_table_va = hbuf.va;
+        }
+
+        var s1_slices: [cfg.num_hidden_layers]ArenaMod.VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 });
+        var s2_slices: [cfg.num_hidden_layers]ArenaMod.VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 });
+        for (0..cfg.num_hidden_layers) |l| {
+            var lw = try fitq2_loader.loadDenseLayer(allocator, device, &self.arena, &src, &self.fitq2_sign_cache.?, &mc, sh_plan, l, false);
+            var w1_va: u64 = 0;
+            var w3_va: u64 = 0;
+            var w2_va: u64 = 0;
+            if (moe_offload == null) {
+                const re = try fitq2_loader.loadLayerExpertsResident(allocator, device, &self.arena, &src, &self.fitq2_sign_cache.?, &mc, sh_plan, l);
+                lw.moe_layout = re.layout;
+                lw.w1_descs_va = re.w1_or_w13_va;
+                lw.w3_descs_va = re.w3_va;
+                lw.w2_descs_va = re.w2_va;
+                lw.has_fitq2_moe = true;
+                f2_emeta[l] = re.meta;
+                w1_va = re.w1_or_w13_va;
+                w3_va = re.w3_va;
+                w2_va = re.w2_va;
+                self.has_split_w13 = (re.layout == .split_w1_w3_w2);
+            } else {
+                const s1 = try self.arena.alloc(@sizeOf(abi.Hix2FitqDesc) * n_exp, 64);
+                try self.arena.zeroSlice(allocator, device, s1);
+                const s2 = try self.arena.alloc(@sizeOf(abi.Hix2FitqDesc) * n_exp, 64);
+                try self.arena.zeroSlice(allocator, device, s2);
+                s1_slices[l] = s1;
+                s2_slices[l] = s2;
+                w1_va = s1.va;
+                w2_va = s2.va;
+                lw.w1_descs_va = w1_va;
+                lw.w2_descs_va = w2_va;
+                lw.has_fitq2_moe = true;
+                f2_emeta[l] = .{};
+            }
+            if (l == 0) {
+                self.experts_w13_va = w1_va;
+                self.experts_w2_va = w2_va;
+            }
+            f2_layers[l] = lw;
+            self.layer_descs[l] = .{
+                .attn_ar_q_va = lw.attn_ar_q_va,
+                .mlp_ar_q_va = lw.mlp_ar_q_va,
+                .qkv_msg_wd_va = if (lw.qkv_msg_wd) |m| m.f16_va else 0,
+                .qkv_msg_wf_va = if (lw.qkv_msg_wf) |m| m.f16_va else 0,
+                .qkv_msg_wg_va = if (lw.qkv_msg_wg) |m| m.f16_va else 0,
+                .mlp_msg_wd_va = if (lw.mlp_msg_wd) |m| m.f16_va else 0,
+                .mlp_msg_wf_va = if (lw.mlp_msg_wf) |m| m.f16_va else 0,
+                .mlp_msg_wg_va = if (lw.mlp_msg_wg) |m| m.f16_va else 0,
+                .attn_norm_w_va = lw.attn_norm_w_va,
+                .post_attn_norm_w_va = lw.post_attn_norm_w_va,
+                .w_q_va = lw.w_q.f16_va,
+                .w_k_va = lw.w_k.f16_va,
+                .w_v_va = lw.w_v.f16_va,
+                .w_gate_va = lw.w_gate.f16_va,
+                .w_rel_va = lw.w_rel.f16_va,
+                .w_sink_va = lw.w_sink.f16_va,
+                .w_o_va = lw.w_o.f16_va,
+                .w_dyn_k_va = if (lw.w_dyn_k) |m| m.f16_va else 0,
+                .w_dyn_v_va = if (lw.w_dyn_v) |m| m.f16_va else 0,
+                .q_scale_va = lw.q_scale_va,
+                .rel_scale_va = lw.rel_scale_va,
+                .rel_proj_t_va = lw.rel_proj_t_va,
+                .k_conv_w_va = lw.k_conv_w_va,
+                .v_conv_w_va = lw.v_conv_w_va,
+                .post_attn_conv_w_va = lw.post_attn_conv_w_va,
+                .post_mlp_conv_w_va = lw.post_mlp_conv_w_va,
+                .w_router_va = lw.w_router_va,
+                .router_bias_va = lw.router_bias_va,
+                .experts_w13_va = w1_va,
+                .experts_w3_va = w3_va,
+                .experts_w2_va = w2_va,
+                .expert_mod = @intCast(n_exp),
+                .is_sliding = if (lw.is_sliding) 1 else 0,
+                .is_boundary = if (cfg.isBlockBoundary(@intCast(l))) 1 else 0,
+                .is_loop = if (lw.is_loop) 1 else 0,
+            };
+        }
+
+        if (moe_offload) |mo| {
+            self.moe_lookahead = moe_lookahead;
+            self.q_copy = try device.createQueue(dev_idx, .normal);
+            var cfg_eff = mo;
+            cfg_eff.dev_idx = dev_idx;
+            cfg_eff.vram_kind = kind;
+            self.fitq2_pager = try fitq2_loader.Inkling2Fitq2Pager.initFromSource(allocator, device, self.q_copy, &src, &mc, sh_plan, cfg_eff);
+            for (0..cfg.num_hidden_layers) |l| {
+                self.fitq2_pager.?.attachLayerDescTables(l, self.arena.buf, s1_slices[l].offset, self.arena.buf, s2_slices[l].offset);
+                const si13_words = self.fitq2_pager.?.shared_w13_sign_in[l];
+                const si2_words = self.fitq2_pager.?.shared_w2_sign_in[l];
+                const si13_va: u64 = if (si13_words.len > 0)
+                    (try self.arena.allocUpload(device, std.mem.sliceAsBytes(si13_words), 64)).va
+                else
+                    0;
+                const si2_va: u64 = if (si2_words.len > 0)
+                    (try self.arena.allocUpload(device, std.mem.sliceAsBytes(si2_words), 64)).va
+                else
+                    0;
+                f2_emeta[l] = self.fitq2_pager.?.layerExpertMeta(l, si13_va, si2_va);
+            }
+            try self.initExpertPagerHostScratch(n_exp);
+        }
+
+        var empty_b1: [cfg.num_hidden_layers][]const u8 = @splat(&.{});
+        var empty_b3: [cfg.num_hidden_layers][]const u8 = @splat(&.{});
+        var empty_b2: [cfg.num_hidden_layers][]const u8 = @splat(&.{});
+        var empty_s1: [cfg.num_hidden_layers]?ArenaMod.VramSlice = @splat(null);
+        var empty_s3: [cfg.num_hidden_layers]?ArenaMod.VramSlice = @splat(null);
+        var empty_s2: [cfg.num_hidden_layers]ArenaMod.VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 });
+        try self.finalizeInit(
+            allocator,
+            device,
+            dev_idx,
+            kind,
+            self.embed_norm_w_va,
+            nh_sink_pad,
+            max_splits,
+            p2p_state_va,
+            @intCast(n_exp),
+            n_exp,
+            null,
+            moe_lookahead,
+            &empty_b1,
+            &empty_b3,
+            &empty_b2,
+            &empty_s1,
+            &empty_s3,
+            &empty_s2,
+        );
+        return self;
+    }
+
     pub fn bindPersistentSeq(self: *MegaModel, seq_idx: usize) !void {
         if (self.worker_bound_seq == seq_idx) return;
         if (self.worker_active) self.stopPersistentWorker();
@@ -2895,6 +3310,22 @@ pub const MegaModel = struct {
         if (self.host_pred_rids.len > 0) self.allocator.free(self.host_pred_rids);
         if (self.host_wave_rids.len > 0) self.allocator.free(self.host_wave_rids);
         if (self.host_rids.len > 0) self.allocator.free(self.host_rids);
+        if (self.fitq2_pager) |*fp| {
+            fp.deinit();
+            self.fitq2_pager = null;
+        }
+        if (self.fitq2_sign_cache) |*sc| {
+            sc.deinit();
+            self.fitq2_sign_cache = null;
+        }
+        if (self.fitq2_expert_meta) |em| {
+            self.allocator.free(em);
+            self.fitq2_expert_meta = null;
+        }
+        if (self.fitq2_layers) |fl| {
+            self.allocator.free(fl);
+            self.fitq2_layers = null;
+        }
         if (self.expert_pager) |*ep| {
             ep.deinit();
             self.expert_pager = null;
@@ -3024,6 +3455,33 @@ test "pollRingComplete detects BarrierAborted and KernelFailed statuses" {
     try std.testing.expectError(error.KernelFailed, pollRingComplete(&pkt, 1, 1_000_000));
 }
 
+test "computeFitq2ArenaBytes divides sharded weights by tp_world and honors host_embed/moe_offload" {
+    const emb_f16: u64 = @as(u64, 200_000) * @as(u64, cfg.hidden_size) * @sizeOf(u16);
+    const sz = fitq2_loader.Fitq2PackSizing{
+        .has_pack = true,
+        .is_single_copy = true,
+        .embed_bytes = emb_f16 / 2, // simulate packed/plain8 embeddings smaller than FP16
+        .lm_head_bytes = 1000 * 1024 * 1024 + 1,
+        .sharded_dense_bytes = 2000 * 1024 * 1024 + 3,
+        .replicated_other_bytes = 128 * 1024 * 1024,
+        .dense_i8_bytes = 64 * 1024 * 1024,
+        .hi2_bytes = 8000 * 1024 * 1024 + 5,
+    };
+    const tp1 = MegaModel.computeFitq2ArenaBytes(sz, 1, false, false, 16 * 1024 * 1024, 64, 200_000, 200_000);
+    const tp4 = MegaModel.computeFitq2ArenaBytes(sz, 4, false, false, 16 * 1024 * 1024, 64, 200_000, 200_000);
+    const saved_lm = sz.lm_head_bytes - (sz.lm_head_bytes + 3) / 4;
+    const saved_dense = sz.sharded_dense_bytes - (sz.sharded_dense_bytes + 3) / 4;
+    const saved_moe = sz.hi2_bytes - (sz.hi2_bytes + 3) / 4;
+    try std.testing.expectEqual(@as(usize, @intCast(saved_lm + saved_dense + saved_moe)), tp1 - tp4);
+
+    // host_embed drops full decoded FP16 embed_bytes from VRAM arena; moe_offload drops per-rank MoE + 16 MiB slack
+    const tp4_he = MegaModel.computeFitq2ArenaBytes(sz, 4, true, false, 16 * 1024 * 1024, 64, 200_000, 200_000);
+    try std.testing.expectEqual(@as(usize, @intCast(emb_f16)), tp4 - tp4_he);
+    const tp4_off = MegaModel.computeFitq2ArenaBytes(sz, 4, true, true, 16 * 1024 * 1024, 64, 200_000, 200_000);
+    try std.testing.expectEqual(@as(usize, @intCast((sz.hi2_bytes + 3) / 4 + 16 * 1024 * 1024)), tp4_he - tp4_off);
+}
+
 test {
     _ = sharding;
+    _ = fitq2_loader;
 }

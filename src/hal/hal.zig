@@ -315,6 +315,18 @@ pub const DeviceHAL = struct {
             d2h: ?SdmaDuplexTransfer,
             h2d: ?SdmaDuplexTransfer,
         ) SdmaDuplexPairOutcome = null,
+        /// Dynamically updates CU masks on dedicated decode/prefill queues from live
+        /// `(n_dec, n_prefill)` step counts. Backends without hardware CU masking
+        /// (Metal/CPU) leave this `null`, making `DeviceHAL.applyDynamicCuMaskRegime`
+        /// a safe no-op returning `false`.
+        applyDynamicCuMaskRegime: ?*const fn (
+            ctx: *anyopaque,
+            dev: u32,
+            decode_q: QueueHandle,
+            prefill_q: QueueHandle,
+            n_dec: usize,
+            n_prefill: usize,
+        ) Error!bool = null,
         linkHold: ?*const fn (ctx: *anyopaque, q: QueueHandle, hold: bool) Error!void = null,
         linkGateSignal: ?*const fn (ctx: *anyopaque, dev: u32) ?Signal = null,
     };
@@ -643,6 +655,23 @@ pub const DeviceHAL = struct {
             }
         }
         return out;
+    }
+    /// Dynamically updates CU masks on dedicated decode/prefill queues from live
+    /// `(n_dec, n_prefill)` step counts when supported by the backend. Returns
+    /// `true` when at least one queue mask transitioned, or `false` on no-op or
+    /// unsupported backends (Metal/CPU).
+    pub fn applyDynamicCuMaskRegime(
+        self: DeviceHAL,
+        dev: u32,
+        decode_q: QueueHandle,
+        prefill_q: QueueHandle,
+        n_dec: usize,
+        n_prefill: usize,
+    ) Error!bool {
+        if (self.vtable.applyDynamicCuMaskRegime) |f| {
+            return f(self.ctx, dev, decode_q, prefill_q, n_dec, n_prefill);
+        }
+        return false;
     }
     pub fn linkHold(self: DeviceHAL, q: QueueHandle, hold: bool) Error!void {
         if (self.vtable.linkHold) |f| return f(self.ctx, q, hold);
@@ -1055,6 +1084,25 @@ test "DeviceHAL SDMA and link-gate vtable dispatch and defaults" {
     try std.testing.expect(dx.d2h_submitted);
     try std.testing.expect(dx.h2d_submitted);
     try std.testing.expectEqual(@as(usize, 1), mock.duplex_calls);
+
+    // Default vtable without CU masking leaves applyDynamicCuMaskRegime as a safe no-op.
+    const q0 = QueueHandle{ .dev_idx = 0, .idx = 0 };
+    const q1 = QueueHandle{ .dev_idx = 0, .idx = 1 };
+    try std.testing.expect(!try dev_sdma.applyDynamicCuMaskRegime(0, q0, q1, 2, 128));
+
+    // Backend vtable path routes directly to applyDynamicCuMaskRegime.
+    const CuMaskMock = struct {
+        fn apply(ctx: *anyopaque, _: u32, _: QueueHandle, _: QueueHandle, n_dec: usize, n_prefill: usize) Error!bool {
+            const st: *MockState = @ptrCast(@alignCast(ctx));
+            st.hold_count += 1;
+            return n_dec > 0 and n_prefill > 0;
+        }
+    };
+    sdma_vt.applyDynamicCuMaskRegime = CuMaskMock.apply;
+    try std.testing.expect(try dev_sdma.applyDynamicCuMaskRegime(0, q0, q1, 2, 128));
+    try std.testing.expect(!try dev_sdma.applyDynamicCuMaskRegime(0, q0, q1, 2, 0));
+    try std.testing.expectEqual(@as(usize, 2), mock.hold_count);
+    mock.hold_count = 0;
 
     try dev_sdma.linkHold(.{ .dev_idx = 0, .idx = 0 }, true);
     try std.testing.expectEqual(@as(i64, (1 << 62) - 1), mock.gate_val);

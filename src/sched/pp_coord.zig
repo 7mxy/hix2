@@ -115,6 +115,7 @@ pub const StageDeviceView = struct {
                 .sdmaSupported = if (parent.vtable.sdmaSupported != null) sdmaSupported else null,
                 .submitSdmaCopyList = if (parent.vtable.submitSdmaCopyList != null) submitSdmaCopyList else null,
                 .submitSdmaDuplexPair = if (parent.vtable.submitSdmaDuplexPair != null) submitSdmaDuplexPair else null,
+                .applyDynamicCuMaskRegime = if (parent.vtable.applyDynamicCuMaskRegime != null) applyDynamicCuMaskRegime else null,
                 .linkHold = if (parent.vtable.linkHold != null) linkHold else null,
                 .linkGateSignal = if (parent.vtable.linkGateSignal != null) linkGateSignal else null,
             },
@@ -343,6 +344,10 @@ pub const StageDeviceView = struct {
     fn submitSdmaDuplexPair(ctx: *anyopaque, dev: u32, d2h: ?hal.SdmaDuplexTransfer, h2d: ?hal.SdmaDuplexTransfer) hal.SdmaDuplexPairOutcome {
         const self = selfOf(ctx);
         return self.parent.vtable.submitSdmaDuplexPair.?(self.parent.ctx, self.dev_base + dev, d2h, h2d);
+    }
+    fn applyDynamicCuMaskRegime(ctx: *anyopaque, dev: u32, decode_q: hal.QueueHandle, prefill_q: hal.QueueHandle, n_dec: usize, n_prefill: usize) hal.Error!bool {
+        const self = selfOf(ctx);
+        return self.parent.vtable.applyDynamicCuMaskRegime.?(self.parent.ctx, self.dev_base + dev, self.mapQ(decode_q), self.mapQ(prefill_q), n_dec, n_prefill);
     }
     fn linkHold(ctx: *anyopaque, q: hal.QueueHandle, hold: bool) hal.Error!void {
         const self = selfOf(ctx);

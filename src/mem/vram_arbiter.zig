@@ -44,6 +44,15 @@ pub const VramLedger = struct {
     expert_pager: u64 = 0,
     workspace: u64 = 0,
 
+    pub fn checkedTotal(self: VramLedger) ?u64 {
+        const s0 = std.math.add(u64, self.weights, self.kv_tier0) catch return null;
+        const s1 = std.math.add(u64, s0, self.kv_landmark) catch return null;
+        const s2 = std.math.add(u64, s1, self.kv_scratch) catch return null;
+        const s3 = std.math.add(u64, s2, self.staging_vram) catch return null;
+        const s4 = std.math.add(u64, s3, self.expert_pager) catch return null;
+        return std.math.add(u64, s4, self.workspace) catch null;
+    }
+
     pub fn total(self: VramLedger) u64 {
         return self.weights +|
             self.kv_tier0 +|
@@ -116,15 +125,19 @@ pub const VramBudgetArbiter = struct {
     }
 
     pub fn invariantHolds(self: *const VramBudgetArbiter) bool {
-        return self.totalAllocated() <= self.usableBytes() and
-            self.total_vram_bytes -| self.totalAllocated() >= self.kfd_safety_reserve_bytes;
+        const total_checked = self.ledger.checkedTotal() orelse return false;
+        return total_checked <= self.usableBytes() and
+            self.total_vram_bytes -| total_checked >= self.kfd_safety_reserve_bytes;
     }
 
     /// Attempts to grant `bytes` to `class`. Fails closed without mutating the ledger
     /// if the allocation would breach `kfd_safety_reserve_bytes`.
     pub fn grant(self: *VramBudgetArbiter, class: BudgetClass, bytes: u64) !void {
         if (bytes == 0) return;
-        const cur_total = self.totalAllocated();
+        const cur_total = self.ledger.checkedTotal() orelse {
+            self.rejected_grants += 1;
+            return error.VramWatermarkExceeded;
+        };
         const next_total = std.math.add(u64, cur_total, bytes) catch {
             self.rejected_grants += 1;
             return error.VramWatermarkExceeded;
@@ -180,9 +193,30 @@ pub const VramBudgetArbiter = struct {
             self.rejected_grants += 1;
             return error.VramWatermarkExceeded;
         }
+        // Validate checked arithmetic before mutating expert_pager so failures stay atomic.
+        const cur_total = self.ledger.checkedTotal() orelse {
+            self.rejected_grants += 1;
+            return error.VramWatermarkExceeded;
+        };
+        const after_reclaim = cur_total - deficit;
+        const next_total = std.math.add(u64, after_reclaim, bytes) catch {
+            self.rejected_grants += 1;
+            return error.VramWatermarkExceeded;
+        };
+        if (next_total > self.usableBytes()) {
+            self.rejected_grants += 1;
+            return error.VramWatermarkExceeded;
+        }
+        const slot = self.ledger.slotPtr(class);
+        const next_slot = std.math.add(u64, slot.*, bytes) catch {
+            self.rejected_grants += 1;
+            return error.VramWatermarkExceeded;
+        };
         self.ledger.expert_pager -= deficit;
         self.reclaimed_from_experts_bytes +|= deficit;
-        try self.grant(class, bytes);
+        slot.* = next_slot;
+        if (next_total > self.peak_allocated_bytes) self.peak_allocated_bytes = next_total;
+        std.debug.assert(self.invariantHolds());
         return deficit;
     }
 
@@ -492,4 +526,59 @@ test "SdmaPriorityArbiter prioritizes bulk KV fetches without starving prefetch"
     try std.testing.expectEqual(hal.SdmaLane.prefetch, q0.nextDispatch().?.lane);
     try std.testing.expectEqual(hal.SdmaLane.bulk, q0.nextDispatch().?.lane);
     try std.testing.expectEqual(@as(u64, 1), q0.anti_starvation_grants);
+}
+
+test "VramBudgetArbiter rejects overflow/underflow atomically and SharedStagingRing handles edge floors" {
+    const GiB: u64 = 1024 * 1024 * 1024;
+    const MiB: u64 = 1024 * 1024;
+    var arb = try VramBudgetArbiter.init(32 * GiB, 2 * GiB);
+    try arb.grant(.weights, 20 * GiB);
+    try arb.grant(.expert_pager, 8 * GiB);
+
+    // Zero-byte ops are strict no-ops.
+    try arb.grant(.kv_scratch, 0);
+    try std.testing.expectEqual(@as(u64, 0), try arb.grantWithReclaim(.kv_scratch, 0, 1 * GiB));
+    try arb.releaseChecked(.kv_scratch, 0);
+    try std.testing.expectEqual(28 * GiB, arb.totalAllocated());
+
+    // Overflowing grant and grantWithReclaim leave ledger & reclaim counter unchanged.
+    try std.testing.expectError(error.VramWatermarkExceeded, arb.grant(.kv_tier0, std.math.maxInt(u64)));
+    try std.testing.expectError(error.VramWatermarkExceeded, arb.grantWithReclaim(.kv_tier0, std.math.maxInt(u64), 0));
+    try std.testing.expectEqual(28 * GiB, arb.totalAllocated());
+    try std.testing.expectEqual(@as(u64, 8 * GiB), arb.classBytes(.expert_pager));
+    try std.testing.expectEqual(@as(u64, 0), arb.reclaimed_from_experts_bytes);
+    try std.testing.expect(arb.invariantHolds());
+
+    // Reclaim rejected when expert_pager is already below min_expert_floor_bytes.
+    try std.testing.expectError(error.VramWatermarkExceeded, arb.grantWithReclaim(.kv_scratch, 3 * GiB, 10 * GiB));
+    try std.testing.expectEqual(@as(u64, 8 * GiB), arb.classBytes(.expert_pager));
+    try std.testing.expect(arb.invariantHolds());
+
+    // VramLedger.checkedTotal detects overflow even if fields were corrupted past maxInt(u64).
+    var bad_arb = try VramBudgetArbiter.init(32 * GiB, 1 * GiB);
+    bad_arb.ledger.weights = std.math.maxInt(u64);
+    bad_arb.ledger.kv_tier0 = 1;
+    try std.testing.expect(bad_arb.ledger.checkedTotal() == null);
+    try std.testing.expect(!bad_arb.invariantHolds());
+    try std.testing.expectError(error.VramWatermarkExceeded, bad_arb.grant(.workspace, 1));
+    try std.testing.expectError(error.VramWatermarkExceeded, bad_arb.grantWithReclaim(.workspace, 1, 0));
+
+    // SharedStagingRing.initWithFloor edge cases.
+    try std.testing.expectError(error.StagingRingTooSmall, SharedStagingRing.initWithFloor(0, 0));
+    try std.testing.expectError(error.StagingRingTooSmall, SharedStagingRing.initWithFloor(8 * MiB, 9 * MiB));
+    const exact = try SharedStagingRing.initWithFloor(8 * MiB, 8 * MiB);
+    try std.testing.expectEqual(8 * MiB, exact.kv_reserved_bytes);
+    try std.testing.expectEqual(@as(u64, 0), exact.prefetch_cap_bytes);
+    const zero_floor = try SharedStagingRing.initWithFloor(64 * MiB, 0);
+    try std.testing.expectEqual(16 * MiB, zero_floor.kv_reserved_bytes);
+    try std.testing.expectEqual(48 * MiB, zero_floor.prefetch_cap_bytes);
+
+    // Double-release on bulk and prefetch fails closed.
+    var ring = try SharedStagingRing.init(64 * MiB);
+    try std.testing.expect(ring.tryAcquire(.prefetch, 16 * MiB));
+    try ring.releaseChecked(.prefetch, 16 * MiB);
+    try std.testing.expectError(error.InvalidReleaseAmount, ring.releaseChecked(.prefetch, 1));
+    try std.testing.expect(ring.tryAcquire(.bulk, 16 * MiB));
+    try ring.releaseChecked(.bulk, 16 * MiB);
+    try std.testing.expectError(error.InvalidReleaseAmount, ring.releaseChecked(.bulk, 1));
 }

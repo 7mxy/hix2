@@ -192,6 +192,225 @@ pub const StepPipelineState = struct {
         }
         return true;
     }
+
+    /// Computes the dynamic CU-mask split for the given live step counts and GPU CU count.
+    pub fn classifyCuMaskRegime(
+        total_cus: u32,
+        n_dec: usize,
+        n_prefill: usize,
+        config: CuMaskRegimeConfig,
+    ) CuMaskSplit {
+        return computeCuMaskSplit(total_cus, n_dec, n_prefill, config);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Dynamic Bullet-style SET_CU_MASK regime controller (S1)
+// ---------------------------------------------------------------------------
+
+pub const CuMaskRegime = enum(u8) {
+    idle,
+    pure_decode,
+    pure_prefill,
+    mixed,
+};
+
+pub const CuMaskSplit = struct {
+    regime: CuMaskRegime,
+    total_cus: u32,
+    decode_cus: u32,
+    prefill_cus: u32,
+
+    /// True when the split partitions all CUs into two strictly complementary,
+    /// non-zero disjoint sets (`decode_cus + prefill_cus == total_cus`).
+    pub fn isComplementary(self: CuMaskSplit) bool {
+        return self.regime == .mixed and
+            self.total_cus >= 2 and
+            self.decode_cus >= 1 and
+            self.prefill_cus >= 1 and
+            self.decode_cus < self.total_cus and
+            self.decode_cus + self.prefill_cus == self.total_cus;
+    }
+};
+
+pub const CuMaskRegimeConfig = struct {
+    /// Minimum live GPU CU count before enabling mixed-mode CU partitioning.
+    /// Smaller GPUs keep full unmasked CUs on both queues so neither stalls.
+    min_partition_cus: u32 = 16,
+    /// Baseline decode CU share in mixed mode (percent) at `n_dec == 1`.
+    base_decode_pct: u32 = 25,
+    /// Extra decode CU share per additional concurrent decode request (percent).
+    per_extra_decode_pct: u32 = 6,
+    /// Maximum decode CU share in mixed mode (percent), leaving `>= 100 - max` for prefill.
+    max_decode_pct: u32 = 75,
+    /// Minimum CU delta required to reprogram an already-active mixed split
+    /// (prevents ioctl thrashing on +/-1 CU jitter when not hitting clamp bounds).
+    hysteresis_cus: u32 = 2,
+};
+
+pub const CuMaskRegimeUpdate = struct {
+    split: CuMaskSplit,
+    regime_changed: bool,
+    decode_changed: bool,
+    prefill_changed: bool,
+
+    pub fn anyMaskChanged(self: CuMaskRegimeUpdate) bool {
+        return self.decode_changed or self.prefill_changed;
+    }
+};
+
+fn mixedDecodeBounds(total_cus: u32, cfg: CuMaskRegimeConfig) struct { min_dec: u32, max_dec: u32 } {
+    const base_pct = std.math.clamp(cfg.base_decode_pct, 1, 99);
+    const max_pct = std.math.clamp(cfg.max_decode_pct, base_pct, 99);
+    const max_allowed = total_cus - 1;
+    const min_dec = std.math.clamp(@max(@as(u32, 1), (total_cus * base_pct) / 100), 1, max_allowed);
+    const max_dec = std.math.clamp(@max(min_dec, (total_cus * max_pct) / 100), min_dec, max_allowed);
+    return .{ .min_dec = min_dec, .max_dec = max_dec };
+}
+
+/// Computes the target dynamic CU split from live `(total_cus, n_dec, n_prefill)`
+/// with zero hardcoded GPU CU counts:
+///   - `pure_decode`  (`n_dec > 0, n_prefill == 0`): 100% CUs to decode queue
+///   - `pure_prefill` (`n_dec == 0, n_prefill > 0`): 100% CUs to prefill queue
+///   - `idle`         (`n_dec == 0, n_prefill == 0`): unmasked full CUs
+///   - `mixed`        (`n_dec > 0, n_prefill > 0`): complementary split scaled with `n_dec`
+pub fn computeCuMaskSplit(
+    total_cus: u32,
+    n_dec: usize,
+    n_prefill: usize,
+    config: CuMaskRegimeConfig,
+) CuMaskSplit {
+    if (total_cus == 0) {
+        return .{ .regime = .idle, .total_cus = 0, .decode_cus = 0, .prefill_cus = 0 };
+    }
+    if (n_dec == 0 and n_prefill == 0) {
+        return .{ .regime = .idle, .total_cus = total_cus, .decode_cus = total_cus, .prefill_cus = total_cus };
+    }
+    if (n_prefill == 0) {
+        return .{ .regime = .pure_decode, .total_cus = total_cus, .decode_cus = total_cus, .prefill_cus = total_cus };
+    }
+    if (n_dec == 0) {
+        return .{ .regime = .pure_prefill, .total_cus = total_cus, .decode_cus = total_cus, .prefill_cus = total_cus };
+    }
+    const min_part = @max(@as(u32, 2), config.min_partition_cus);
+    if (total_cus < min_part) {
+        return .{ .regime = .mixed, .total_cus = total_cus, .decode_cus = total_cus, .prefill_cus = total_cus };
+    }
+
+    const base_pct = std.math.clamp(config.base_decode_pct, 1, 99);
+    const max_pct = std.math.clamp(config.max_decode_pct, base_pct, 99);
+    const extra_reqs: u64 = @intCast(n_dec - 1);
+    const extra_pct_u64 = extra_reqs *| @as(u64, config.per_extra_decode_pct);
+    const raw_pct: u32 = @intCast(@min(@as(u64, max_pct), @as(u64, base_pct) +| extra_pct_u64));
+
+    const bounds = mixedDecodeBounds(total_cus, config);
+    const dec_cus = std.math.clamp((total_cus * raw_pct) / 100, bounds.min_dec, bounds.max_dec);
+    return .{
+        .regime = .mixed,
+        .total_cus = total_cus,
+        .decode_cus = dec_cus,
+        .prefill_cus = total_cus - dec_cus,
+    };
+}
+
+/// Stateful per-device hysteresis controller for dynamic `AMDKFD_IOC_SET_CU_MASK`
+/// transitions. Avoids issuing ioctls when the target bitmask has not meaningfully changed.
+pub const CuMaskRegimeController = struct {
+    config: CuMaskRegimeConfig = .{},
+    current: ?CuMaskSplit = null,
+    transitions: u64 = 0,
+    suppressed_updates: u64 = 0,
+
+    pub fn init(config: CuMaskRegimeConfig) CuMaskRegimeController {
+        return .{ .config = config };
+    }
+
+    pub fn reset(self: *CuMaskRegimeController) void {
+        self.current = null;
+        self.transitions = 0;
+        self.suppressed_updates = 0;
+    }
+
+    pub fn update(
+        self: *CuMaskRegimeController,
+        total_cus: u32,
+        n_dec: usize,
+        n_prefill: usize,
+    ) CuMaskRegimeUpdate {
+        const target = computeCuMaskSplit(total_cus, n_dec, n_prefill, self.config);
+        const prev = self.current orelse {
+            self.current = target;
+            self.transitions += 1;
+            return .{
+                .split = target,
+                .regime_changed = true,
+                .decode_changed = target.total_cus > 0,
+                .prefill_changed = target.total_cus > 0,
+            };
+        };
+
+        if (prev.total_cus != target.total_cus) {
+            self.current = target;
+            self.transitions += 1;
+            return .{
+                .split = target,
+                .regime_changed = (prev.regime != target.regime),
+                .decode_changed = true,
+                .prefill_changed = true,
+            };
+        }
+
+        // Exact no-op.
+        if (prev.regime == target.regime and
+            prev.decode_cus == target.decode_cus and
+            prev.prefill_cus == target.prefill_cus)
+        {
+            self.suppressed_updates += 1;
+            return .{
+                .split = prev,
+                .regime_changed = false,
+                .decode_changed = false,
+                .prefill_changed = false,
+            };
+        }
+
+        // Hysteresis damping inside mixed mode (unless reaching min/max clamp bound).
+        if (prev.regime == .mixed and target.regime == .mixed and prev.isComplementary() and target.isComplementary()) {
+            const bounds = mixedDecodeBounds(total_cus, self.config);
+            const delta: u32 = if (target.decode_cus >= prev.decode_cus)
+                target.decode_cus - prev.decode_cus
+            else
+                prev.decode_cus - target.decode_cus;
+            const at_bound = (target.decode_cus == bounds.min_dec or target.decode_cus == bounds.max_dec);
+            if (!at_bound and delta < self.config.hysteresis_cus) {
+                self.suppressed_updates += 1;
+                return .{
+                    .split = prev,
+                    .regime_changed = false,
+                    .decode_changed = false,
+                    .prefill_changed = false,
+                };
+            }
+        }
+
+        const prev_comp = prev.isComplementary();
+        const next_comp = target.isComplementary();
+        const dec_changed = (prev.decode_cus != target.decode_cus) or (prev_comp != next_comp);
+        const pf_changed = (prev.prefill_cus != target.prefill_cus) or (prev_comp != next_comp);
+        const reg_changed = (prev.regime != target.regime);
+        self.current = target;
+        if (dec_changed or pf_changed) {
+            self.transitions += 1;
+        } else {
+            self.suppressed_updates += 1;
+        }
+        return .{
+            .split = target,
+            .regime_changed = reg_changed,
+            .decode_changed = dec_changed,
+            .prefill_changed = pf_changed,
+        };
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -434,4 +653,120 @@ test "StepPipelineState.shouldPipelineBatch gates pure decode only" {
     const off = StepPipelineState.init(false);
     try std.testing.expect(!off.shouldPipelineBatch(1, 0));
     try std.testing.expect(!off.shouldPipelineBatch(4, 0));
+}
+
+test "computeCuMaskSplit handles pure decode, pure prefill, idle, and mixed c=1..16 across 36/72/96 CUs" {
+    const cfg: CuMaskRegimeConfig = .{};
+
+    // Pure decode / pure prefill / idle get 100% CUs on every GPU size.
+    for ([_]u32{ 12, 36, 72, 96 }) |total_cus| {
+        const pd = computeCuMaskSplit(total_cus, 4, 0, cfg);
+        try std.testing.expectEqual(CuMaskRegime.pure_decode, pd.regime);
+        try std.testing.expectEqual(total_cus, pd.decode_cus);
+        try std.testing.expectEqual(total_cus, pd.prefill_cus);
+        try std.testing.expect(!pd.isComplementary());
+
+        const pp = computeCuMaskSplit(total_cus, 0, 512, cfg);
+        try std.testing.expectEqual(CuMaskRegime.pure_prefill, pp.regime);
+        try std.testing.expectEqual(total_cus, pp.decode_cus);
+        try std.testing.expectEqual(total_cus, pp.prefill_cus);
+        try std.testing.expect(!pp.isComplementary());
+
+        const idle = computeCuMaskSplit(total_cus, 0, 0, cfg);
+        try std.testing.expectEqual(CuMaskRegime.idle, idle.regime);
+        try std.testing.expectEqual(total_cus, idle.decode_cus);
+        try std.testing.expectEqual(total_cus, idle.prefill_cus);
+    }
+
+    // Small GPU (< min_partition_cus) stays unmasked in mixed mode.
+    const small = computeCuMaskSplit(12, 2, 256, cfg);
+    try std.testing.expectEqual(CuMaskRegime.mixed, small.regime);
+    try std.testing.expectEqual(@as(u32, 12), small.decode_cus);
+    try std.testing.expectEqual(@as(u32, 12), small.prefill_cus);
+    try std.testing.expect(!small.isComplementary());
+
+    // Zero CU defensive guard.
+    const zero = computeCuMaskSplit(0, 1, 1, cfg);
+    try std.testing.expectEqual(CuMaskRegime.idle, zero.regime);
+    try std.testing.expectEqual(@as(u32, 0), zero.decode_cus);
+
+    // Mixed c=1..16 across gfx1011 (36), gfx1030 (72), gfx1100 (96).
+    for ([_]u32{ 36, 72, 96 }) |total_cus| {
+        var prev_dec: u32 = 0;
+        for (1..17) |n_dec| {
+            const s = computeCuMaskSplit(total_cus, n_dec, 512, cfg);
+            try std.testing.expectEqual(CuMaskRegime.mixed, s.regime);
+            try std.testing.expect(s.isComplementary());
+            try std.testing.expectEqual(total_cus, s.decode_cus + s.prefill_cus);
+            try std.testing.expect(s.decode_cus >= 1 and s.prefill_cus >= 1);
+            try std.testing.expect(s.decode_cus >= prev_dec); // monotonic with c
+            try std.testing.expect(s.decode_cus <= (total_cus * cfg.max_decode_pct) / 100);
+            prev_dec = s.decode_cus;
+        }
+    }
+
+    // Exact spot checks: at c=1 mixed matches 25%/75%; scales up smoothly by c=16.
+    try std.testing.expectEqual(@as(u32, 9), computeCuMaskSplit(36, 1, 128, cfg).decode_cus);
+    try std.testing.expectEqual(@as(u32, 27), computeCuMaskSplit(36, 16, 128, cfg).decode_cus);
+    try std.testing.expectEqual(@as(u32, 18), computeCuMaskSplit(72, 1, 128, cfg).decode_cus);
+    try std.testing.expectEqual(@as(u32, 30), computeCuMaskSplit(72, 4, 128, cfg).decode_cus);
+    try std.testing.expectEqual(@as(u32, 48), computeCuMaskSplit(72, 8, 128, cfg).decode_cus);
+    try std.testing.expectEqual(@as(u32, 54), computeCuMaskSplit(72, 16, 128, cfg).decode_cus);
+    try std.testing.expectEqual(@as(u32, 24), computeCuMaskSplit(96, 1, 128, cfg).decode_cus);
+    try std.testing.expectEqual(@as(u32, 72), computeCuMaskSplit(96, 16, 128, cfg).decode_cus);
+}
+
+test "CuMaskRegimeController hysteresis suppresses redundant updates and tracks transitions" {
+    var ctrl = CuMaskRegimeController.init(.{
+        .hysteresis_cus = 5,
+    });
+
+    // Initial pure decode commits once.
+    const r0 = ctrl.update(72, 1, 0);
+    try std.testing.expect(r0.regime_changed and r0.anyMaskChanged());
+    try std.testing.expectEqual(@as(u64, 1), ctrl.transitions);
+
+    // Repeating pure decode is a strict no-op.
+    const r1 = ctrl.update(72, 4, 0);
+    try std.testing.expect(!r1.regime_changed and !r1.anyMaskChanged());
+    try std.testing.expectEqual(@as(u64, 1), ctrl.suppressed_updates);
+
+    // pure_decode -> pure_prefill: regime changes, but both masks stay full (zero ioctls).
+    const r2 = ctrl.update(72, 0, 512);
+    try std.testing.expect(r2.regime_changed);
+    try std.testing.expect(!r2.anyMaskChanged());
+    try std.testing.expectEqual(@as(u64, 1), ctrl.transitions);
+    try std.testing.expectEqual(@as(u64, 2), ctrl.suppressed_updates);
+
+    // Enter mixed c=1 (18/54) -> commits immediately.
+    const r3 = ctrl.update(72, 1, 512);
+    try std.testing.expect(r3.regime_changed and r3.decode_changed and r3.prefill_changed);
+    try std.testing.expectEqual(@as(u32, 18), r3.split.decode_cus);
+    try std.testing.expectEqual(@as(u32, 54), r3.split.prefill_cus);
+
+    // Mixed c=2 wants 22/50 (delta=4 < hysteresis=5) -> suppressed, stays 18/54!
+    const r4 = ctrl.update(72, 2, 512);
+    try std.testing.expect(!r4.anyMaskChanged());
+    try std.testing.expectEqual(@as(u32, 18), r4.split.decode_cus);
+    try std.testing.expectEqual(@as(u64, 3), ctrl.suppressed_updates);
+
+    // Mixed c=4 wants 30/42 (delta=12 >= 5) -> commits immediately!
+    const r5 = ctrl.update(72, 4, 512);
+    try std.testing.expect(r5.decode_changed and r5.prefill_changed);
+    try std.testing.expect(!r5.regime_changed);
+    try std.testing.expectEqual(@as(u32, 30), r5.split.decode_cus);
+    try std.testing.expectEqual(@as(u32, 42), r5.split.prefill_cus);
+
+    // Mixed c=10 hits max clamp bound (54/18) -> commits even if hysteresis were large.
+    var ctrl_bound = CuMaskRegimeController.init(.{ .hysteresis_cus = 100 });
+    _ = ctrl_bound.update(72, 8, 512); // 48/24
+    const rb = ctrl_bound.update(72, 10, 512); // 54/18 = max_dec
+    try std.testing.expect(rb.anyMaskChanged());
+    try std.testing.expectEqual(@as(u32, 54), rb.split.decode_cus);
+
+    // Changing total_cus forces a clean recompute.
+    const r6 = ctrl.update(96, 4, 512);
+    try std.testing.expect(r6.decode_changed and r6.prefill_changed);
+    try std.testing.expectEqual(@as(u32, 41), r6.split.decode_cus);
+    try std.testing.expectEqual(@as(u32, 55), r6.split.prefill_cus);
 }

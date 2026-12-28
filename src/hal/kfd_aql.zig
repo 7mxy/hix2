@@ -22,6 +22,7 @@ comptime {
 }
 const hal = @import("hal.zig");
 const sdma = @import("sdma.zig");
+const step_pipeline = @import("../sched/step_pipeline.zig");
 pub const elf_hsaco = @import("elf_hsaco.zig");
 
 const HSA_PACKET_TYPE_KERNEL_DISPATCH: u16 = 2;
@@ -492,6 +493,38 @@ pub const CuMask = struct {
         return total;
     }
 
+    pub fn eql(self: CuMask, other: CuMask) bool {
+        if (self.num_bits != other.num_bits) return false;
+        const wc = self.wordCount();
+        for (0..wc) |i| {
+            if (self.words[i] != other.words[i]) return false;
+        }
+        return true;
+    }
+
+    pub fn isDisjointFrom(self: CuMask, other: CuMask) bool {
+        const wc = @min(self.wordCount(), other.wordCount());
+        for (0..wc) |i| {
+            if ((self.words[i] & other.words[i]) != 0) return false;
+        }
+        return true;
+    }
+
+    pub fn unionOf(a: CuMask, b: CuMask) CuMask {
+        var out: CuMask = .{ .num_bits = @max(a.num_bits, b.num_bits) };
+        const wc = out.wordCount();
+        for (0..wc) |i| {
+            const aw: u32 = if (i < a.wordCount()) a.words[i] else 0;
+            const bw: u32 = if (i < b.wordCount()) b.words[i] else 0;
+            out.words[i] = aw | bw;
+        }
+        return out;
+    }
+
+    fn setBit(self: *CuMask, bit: u32) void {
+        self.words[bit / 32] |= @as(u32, 1) << @intCast(bit % 32);
+    }
+
     pub fn fromCount(enabled_cus: u32, total_cus: u32) CuMaskError!CuMask {
         if (total_cus == 0 or total_cus > KFD_MAX_CU_MASK_BITS) return error.InvalidCuMaskLength;
         if (enabled_cus == 0) return error.EmptyCuMask;
@@ -654,6 +687,194 @@ pub fn resolveQueueQosPolicy(
     };
 }
 
+pub const CuMaskPair = struct {
+    decode: CuMask,
+    prefill: CuMask,
+};
+
+fn resolveBalanceGroups(total_cus: u32, array_count: u32) u32 {
+    if (total_cus <= 1) return 1;
+    const raw: u32 = if (array_count > 0) array_count else if (total_cus >= 8) 4 else 1;
+    return @min(raw, total_cus);
+}
+
+/// Builds a shader-array / shader-engine balanced pair of strictly complementary
+/// non-zero CU masks (`decode & prefill == 0`, `decode | prefill == all CUs`),
+/// with per-group CU skew of at most 1 across all `total_cus` layouts.
+pub fn buildBalancedCuMaskPair(
+    total_cus: u32,
+    decode_cus: u32,
+    array_count: u32,
+) CuMaskError!CuMaskPair {
+    if (total_cus == 0 or total_cus > KFD_MAX_CU_MASK_BITS) return error.InvalidCuMaskLength;
+    if (decode_cus == 0 or decode_cus >= total_cus) return error.CuMaskOutOfRange;
+
+    const groups = resolveBalanceGroups(total_cus, array_count);
+    const num_bits: u32 = @intCast(cuMaskWordCount(total_cus) * 32);
+    var decode: CuMask = .{ .num_bits = num_bits };
+    var prefill: CuMask = .{ .num_bits = num_bits };
+
+    const g_base = total_cus / groups;
+    const g_rem = total_cus % groups;
+    const d_base = decode_cus / groups;
+    var d_rem = decode_cus % groups;
+
+    var cu_start: u32 = 0;
+    var g: u32 = 0;
+    while (g < groups) : (g += 1) {
+        const g_len = g_base + @as(u32, if (g < g_rem) 1 else 0);
+        const want = d_base + @as(u32, if (d_rem > 0) 1 else 0);
+        if (d_rem > 0) d_rem -= 1;
+        const d_g = @min(g_len, want);
+        // Carry any clamped excess forward (only possible if g_len < want).
+        if (want > d_g) d_rem += (want - d_g);
+
+        var i: u32 = 0;
+        while (i < g_len) : (i += 1) {
+            if (i < d_g) {
+                decode.setBit(cu_start + i);
+            } else {
+                prefill.setBit(cu_start + i);
+            }
+        }
+        cu_start += g_len;
+    }
+    std.debug.assert(cu_start == total_cus);
+    std.debug.assert(decode.popCount() == decode_cus);
+    std.debug.assert(prefill.popCount() == total_cus - decode_cus);
+    std.debug.assert(decode.isDisjointFrom(prefill));
+    return .{ .decode = decode, .prefill = prefill };
+}
+
+/// Maps a dynamic `step_pipeline.CuMaskSplit` onto balanced hardware `CuMask`s.
+pub fn dynamicCuMaskPair(
+    total_cus: u32,
+    split: step_pipeline.CuMaskSplit,
+    array_count: u32,
+) CuMaskError!CuMaskPair {
+    if (total_cus == 0 or total_cus > KFD_MAX_CU_MASK_BITS) return error.InvalidCuMaskLength;
+    if (split.isComplementary() and split.total_cus == total_cus) {
+        return buildBalancedCuMaskPair(total_cus, split.decode_cus, array_count);
+    }
+    const full = try CuMask.fromCount(total_cus, total_cus);
+    return .{ .decode = full, .prefill = full };
+}
+
+fn setCuMaskCachedWithIoctl(
+    ioctl_ctx: anytype,
+    comptime ioctl_fn: fn (@TypeOf(ioctl_ctx), u32, usize) linux.E,
+    queue_id: u32,
+    cached_mask: *?CuMask,
+    target: CuMask,
+    max_cus: u32,
+) CuMaskError!bool {
+    try target.validate(max_cus);
+    if (cached_mask.*) |prev| {
+        if (prev.eql(target)) return false;
+    } else {
+        const full = CuMask.fromCount(max_cus, max_cus) catch null;
+        if (full) |fm| {
+            if (fm.eql(target)) return false;
+        }
+    }
+    try setCuMaskWithIoctl(ioctl_ctx, ioctl_fn, queue_id, target.slice(), max_cus);
+    cached_mask.* = target;
+    return true;
+}
+
+fn mapCuMaskErrorToHal(err: CuMaskError) hal.Error {
+    return switch (err) {
+        error.Unsupported => error.Unsupported,
+        else => error.IoctlFailed,
+    };
+}
+
+const CuMaskQueueState = struct {
+    queue_id: u32,
+    has_cu_mask: *bool,
+    cu_mask_cus: *u32,
+    cu_mask_cached: *?CuMask,
+    cu_mask_updates: *u64,
+    cu_mask_noop_skips: *u64,
+};
+
+/// Transactional regime transition helper: snapshots `regime.*` and `pair_ids.*`
+/// and rolls both back if mask derivation or either `SET_CU_MASK` ioctl fails.
+/// Resets the controller whenever the queue pair identity changes so replacement
+/// queues with creation-time masks are always reconciled. Per-queue `cu_mask_cached`
+/// stays synced to hardware, so unchanged queues hit cache with zero redundant ioctl.
+fn applyDynamicCuMaskRegimeWith(
+    ioctl_ctx: anytype,
+    comptime ioctl_fn: fn (@TypeOf(ioctl_ctx), u32, usize) linux.E,
+    regime: *step_pipeline.CuMaskRegimeController,
+    pair_ids: *?[2]u32,
+    cu_count: u32,
+    array_count: u32,
+    dq: CuMaskQueueState,
+    pq: CuMaskQueueState,
+    n_dec: usize,
+    n_prefill: usize,
+) CuMaskError!step_pipeline.CuMaskRegimeUpdate {
+    const saved_regime = regime.*;
+    const saved_pair = pair_ids.*;
+    errdefer {
+        regime.* = saved_regime;
+        pair_ids.* = saved_pair;
+    }
+
+    const pair_changed = if (pair_ids.*) |ids|
+        (ids[0] != dq.queue_id or ids[1] != pq.queue_id)
+    else
+        true;
+    if (pair_changed) regime.reset();
+
+    const upd = regime.update(cu_count, n_dec, n_prefill);
+    if (!upd.anyMaskChanged()) {
+        pair_ids.* = .{ dq.queue_id, pq.queue_id };
+        dq.cu_mask_noop_skips.* += 1;
+        pq.cu_mask_noop_skips.* += 1;
+        return upd;
+    }
+
+    const pair = try dynamicCuMaskPair(cu_count, upd.split, array_count);
+    if (upd.decode_changed) {
+        const d_applied = try setCuMaskCachedWithIoctl(
+            ioctl_ctx,
+            ioctl_fn,
+            dq.queue_id,
+            dq.cu_mask_cached,
+            pair.decode,
+            cu_count,
+        );
+        if (d_applied) {
+            dq.has_cu_mask.* = (pair.decode.popCount() < cu_count);
+            dq.cu_mask_cus.* = pair.decode.popCount();
+            dq.cu_mask_updates.* += 1;
+        } else {
+            dq.cu_mask_noop_skips.* += 1;
+        }
+    }
+    if (upd.prefill_changed) {
+        const p_applied = try setCuMaskCachedWithIoctl(
+            ioctl_ctx,
+            ioctl_fn,
+            pq.queue_id,
+            pq.cu_mask_cached,
+            pair.prefill,
+            cu_count,
+        );
+        if (p_applied) {
+            pq.has_cu_mask.* = (pair.prefill.popCount() < cu_count);
+            pq.cu_mask_cus.* = pair.prefill.popCount();
+            pq.cu_mask_updates.* += 1;
+        } else {
+            pq.cu_mask_noop_skips.* += 1;
+        }
+    }
+    pair_ids.* = .{ dq.queue_id, pq.queue_id };
+    return upd;
+}
+
 /// Derives the automatic prefill CU mask from live KFD topology `cu_count` and
 /// `--decode-qos <auto|on|off>` (zero hardcoded CU counts, zero user hex masks):
 ///   - `off`: null (full CUs, standard priority)
@@ -667,11 +888,94 @@ pub fn autoPrefillCuMask(cu_count: u32, mode: DecodeQosMode) ?CuMask {
         .auto => if (cu_count >= 16) @max(@as(u32, 1), (cu_count * 75) / 100) else return null,
         .on => if (cu_count >= 2) @max(@as(u32, 1), (cu_count * 75) / 100) else return null,
     };
-    return CuMask.fromCount(enabled, cu_count) catch null;
+    if (enabled >= cu_count) return CuMask.fromCount(cu_count, cu_count) catch null;
+    const pair = buildBalancedCuMaskPair(cu_count, cu_count - enabled, 0) catch return null;
+    return pair.prefill;
 }
 
 pub const DuplexTransfer = hal.SdmaDuplexTransfer;
 pub const DuplexPairOutcome = hal.SdmaDuplexPairOutcome;
+
+pub const DuplexNonBlockingOutcome = struct {
+    full_duplex: bool,
+    d2h_submitted: bool = false,
+    h2d_submitted: bool = false,
+    d2h_would_block: bool = false,
+    h2d_would_block: bool = false,
+    d2h_err: ?hal.Error = null,
+    h2d_err: ?hal.Error = null,
+};
+
+/// Two-phase priority-ordered duplex SDMA dispatcher:
+///   - Phase 1 (non-blocking): kicks urgent H2D (`SDMA1` / `.prefetch`) first,
+///     then D2H (`SDMA0` / `.bulk`), so neither ring blocks the other.
+///   - Phase 2 (blocking retry, only when `allow_blocking`): retries deferred
+///     H2D (`SDMA1`) strictly BEFORE deferred D2H (`SDMA0`) so a saturated
+///     `SDMA0` eviction ring never stalls urgent `SDMA1` expert/Engram prefetch.
+fn dispatchDuplexPairWith(
+    ctx: anytype,
+    comptime try_d2h_fn: fn (@TypeOf(ctx), DuplexTransfer) (hal.Error || error{WouldBlock})!void,
+    comptime try_h2d_fn: fn (@TypeOf(ctx), DuplexTransfer) (hal.Error || error{WouldBlock})!void,
+    comptime block_d2h_fn: fn (@TypeOf(ctx), DuplexTransfer) hal.Error!void,
+    comptime block_h2d_fn: fn (@TypeOf(ctx), DuplexTransfer) hal.Error!void,
+    full_duplex: bool,
+    d2h: ?DuplexTransfer,
+    h2d: ?DuplexTransfer,
+    allow_blocking: bool,
+) DuplexNonBlockingOutcome {
+    var out: DuplexNonBlockingOutcome = .{ .full_duplex = full_duplex };
+    var h2d_deferred = false;
+    var d2h_deferred = false;
+
+    // Phase 1: non-blocking kick — urgent H2D (SDMA1) first, then D2H (SDMA0).
+    if (h2d) |req| {
+        if (try_h2d_fn(ctx, req)) {
+            out.h2d_submitted = true;
+        } else |err| switch (err) {
+            error.WouldBlock => {
+                h2d_deferred = true;
+                out.h2d_would_block = true;
+            },
+            else => out.h2d_err = @errorCast(err),
+        }
+    }
+    if (d2h) |req| {
+        if (try_d2h_fn(ctx, req)) {
+            out.d2h_submitted = true;
+        } else |err| switch (err) {
+            error.WouldBlock => {
+                d2h_deferred = true;
+                out.d2h_would_block = true;
+            },
+            else => out.d2h_err = @errorCast(err),
+        }
+    }
+
+    if (!allow_blocking) return out;
+
+    // Phase 2: retry deferred lanes with urgent H2D (SDMA1) strictly before D2H (SDMA0).
+    if (h2d_deferred) {
+        const req = h2d.?;
+        if (block_h2d_fn(ctx, req)) {
+            out.h2d_submitted = true;
+            out.h2d_would_block = false;
+        } else |err| {
+            out.h2d_err = err;
+            out.h2d_would_block = false;
+        }
+    }
+    if (d2h_deferred) {
+        const req = d2h.?;
+        if (block_d2h_fn(ctx, req)) {
+            out.d2h_submitted = true;
+            out.d2h_would_block = false;
+        } else |err| {
+            out.d2h_err = err;
+            out.d2h_would_block = false;
+        }
+    }
+    return out;
+}
 
 const SdmaCreateResult = struct {
     queue_id: u32,
@@ -819,6 +1123,7 @@ const TopoGpu = struct {
     max_waves_per_simd: u32 = 16,
     lds_size_bytes: u32 = 64 * 1024,
     wave_size: u32 = 32,
+    array_count: u32 = 0,
 };
 
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
@@ -861,6 +1166,7 @@ fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
         const max_waves_per_simd = parsePropU32(props, "max_waves_per_simd") orelse 16;
         const lds_kb = parsePropU32(props, "lds_size_in_kb") orelse 64;
         const wave_sz = parsePropU32(props, "wave_front_size") orelse 32;
+        const array_count = parsePropU32(props, "array_count") orelse 0;
         const cwsr = parsePropU32(props, "cwsr_size") orelse DEFAULT_CWSR_SIZE;
         const ctl = parsePropU32(props, "ctl_stack_size") orelse DEFAULT_CTL_STACK_SIZE;
         const loc = parsePropU32(props, "location_id") orelse 0;
@@ -884,6 +1190,7 @@ fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
                 .max_waves_per_simd = max_waves_per_simd,
                 .lds_size_bytes = lds_kb * 1024,
                 .wave_size = wave_sz,
+                .array_count = array_count,
             };
             count += 1;
         }
@@ -941,6 +1248,8 @@ const DeviceCtx = struct {
     link_gate_sig: ?hal.Signal = null,
     link_gate_owner_q: ?usize = null,
     link_gate_ever_held: std.atomic.Value(bool) = .init(false),
+    cu_regime: step_pipeline.CuMaskRegimeController = .{},
+    cu_regime_pair: ?[2]u32 = null,
 };
 
 const QueueCtx = struct {
@@ -965,6 +1274,9 @@ const QueueCtx = struct {
     priority_actual: u32 = KFD_QUEUE_PRIORITY_LOW,
     has_cu_mask: bool = false,
     cu_mask_cus: u32 = 0,
+    cu_mask_cached: ?CuMask = null,
+    cu_mask_updates: u64 = 0,
+    cu_mask_noop_skips: u64 = 0,
 };
 
 const LoadedModule = struct {
@@ -1012,6 +1324,9 @@ pub const KfdAql = struct {
     modules: std.ArrayList(LoadedModule) = .empty,
     peer_maps: std.AutoHashMapUnmanaged(u64, u8) = .empty,
     host_write_gen: std.atomic.Value(u64) = .init(1),
+    sdma_duplex_full_count: std.atomic.Value(u64) = .init(0),
+    sdma_duplex_d2h_deferred_count: std.atomic.Value(u64) = .init(0),
+    sdma_duplex_h2d_deferred_count: std.atomic.Value(u64) = .init(0),
     arch_filter_gfx: ?u32 = null,
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*KfdAql {
@@ -1063,27 +1378,126 @@ pub const KfdAql = struct {
         if (self.kfd_fd < 0 or q.dev_idx >= self.num_devs) return error.InvalidArgument;
         const d = self.devs[q.dev_idx];
         const cu_count = computeCuCount(d.topo.simd_count, d.topo.simd_per_cu);
-        try setCuMaskWithIoctl(self.kfd_fd, kfdIoctlErrno, q.queue_id, mask_words, cu_count);
-        var pop: u32 = 0;
-        for (mask_words) |w| pop += @popCount(w);
-        q.has_cu_mask = true;
-        q.cu_mask_cus = pop;
+        try validateRawCuMask(mask_words, cu_count);
+        var target: CuMask = .{ .num_bits = @intCast(mask_words.len * 32) };
+        @memcpy(target.words[0..mask_words.len], mask_words);
+        const applied = try setCuMaskCachedWithIoctl(self.kfd_fd, kfdIoctlErrno, q.queue_id, &q.cu_mask_cached, target, cu_count);
+        if (applied) {
+            q.has_cu_mask = true;
+            q.cu_mask_cus = target.popCount();
+            q.cu_mask_updates += 1;
+        } else {
+            q.cu_mask_noop_skips += 1;
+        }
     }
 
     pub fn setQueueCuMaskBits(self: *KfdAql, q_handle: hal.QueueHandle, mask: CuMask) CuMaskError!void {
         return self.setQueueCuMask(q_handle, mask.slice());
     }
 
+    /// Dynamically updates the `.realtime` decode and `.prefill` queue CU masks
+    /// for `dev` based on live `(n_dec, n_prefill)` step counts, using per-device
+    /// hysteresis, transactional regime commit, and cached-mask elision so
+    /// `AMDKFD_IOC_SET_CU_MASK` only fires when a queue's actual bitmask changes.
+    pub fn applyDynamicCuMaskRegime(
+        self: *KfdAql,
+        dev: u32,
+        decode_q: hal.QueueHandle,
+        prefill_q: hal.QueueHandle,
+        n_dec: usize,
+        n_prefill: usize,
+    ) CuMaskError!step_pipeline.CuMaskRegimeUpdate {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.kfd_fd < 0 or dev >= self.num_devs) return error.InvalidArgument;
+        if (decode_q.idx >= self.queues.items.len or prefill_q.idx >= self.queues.items.len) {
+            return error.InvalidArgument;
+        }
+        const dq = &(self.queues.items[decode_q.idx] orelse return error.InvalidArgument);
+        const pq = &(self.queues.items[prefill_q.idx] orelse return error.InvalidArgument);
+        if (dq.dev_idx != dev or pq.dev_idx != dev) return error.InvalidArgument;
+        const d = &self.devs[dev];
+        const cu_count = computeCuCount(d.topo.simd_count, d.topo.simd_per_cu);
+        return applyDynamicCuMaskRegimeWith(
+            self.kfd_fd,
+            kfdIoctlErrno,
+            &d.cu_regime,
+            &d.cu_regime_pair,
+            cu_count,
+            d.topo.array_count,
+            .{
+                .queue_id = dq.queue_id,
+                .has_cu_mask = &dq.has_cu_mask,
+                .cu_mask_cus = &dq.cu_mask_cus,
+                .cu_mask_cached = &dq.cu_mask_cached,
+                .cu_mask_updates = &dq.cu_mask_updates,
+                .cu_mask_noop_skips = &dq.cu_mask_noop_skips,
+            },
+            .{
+                .queue_id = pq.queue_id,
+                .has_cu_mask = &pq.has_cu_mask,
+                .cu_mask_cus = &pq.cu_mask_cus,
+                .cu_mask_cached = &pq.cu_mask_cached,
+                .cu_mask_updates = &pq.cu_mask_updates,
+                .cu_mask_noop_skips = &pq.cu_mask_noop_skips,
+            },
+            n_dec,
+            n_prefill,
+        );
+    }
+
+    fn applyDynamicCuMaskRegimeVt(
+        ctx: *anyopaque,
+        dev: u32,
+        decode_q: hal.QueueHandle,
+        prefill_q: hal.QueueHandle,
+        n_dec: usize,
+        n_prefill: usize,
+    ) hal.Error!bool {
+        const upd = fromCtx(ctx).applyDynamicCuMaskRegime(dev, decode_q, prefill_q, n_dec, n_prefill) catch |err| {
+            return mapCuMaskErrorToHal(err);
+        };
+        return upd.anyMaskChanged();
+    }
+
+    /// Strictly non-blocking D2H (`SDMA0` `.bulk`) + H2D (`SDMA1` `.prefetch`) dispatch:
+    /// a full or busy `SDMA0` ring never stalls urgent `SDMA1` H2D prefetch.
+    pub fn submitSdmaDuplexPairNonBlocking(
+        self: *KfdAql,
+        dev: u32,
+        d2h: ?DuplexTransfer,
+        h2d: ?DuplexTransfer,
+    ) DuplexNonBlockingOutcome {
+        return self.submitSdmaDuplexPairImpl(dev, d2h, h2d, false);
+    }
+
     /// Concurrently submits D2H on SDMA0 (`.bulk`) and H2D on SDMA1 (`.prefetch`).
-    /// Phase 1 tries BOTH lanes non-blockingly (`tryLock` + `trySubmitList`) so a
-    /// full or busy SDMA0 ring never stalls kicking SDMA1; Phase 2 performs blocking
-    /// submission only for lanes that returned `WouldBlock`. Never holds nested locks.
+    /// Phase 1 tries BOTH lanes non-blockingly (`tryLock` + `canFitListNonBlocking`)
+    /// with urgent H2D first so a full or busy SDMA0 ring never stalls kicking SDMA1.
+    /// Phase 2 retries deferred H2D strictly before deferred D2H. Never holds nested locks.
     pub fn submitSdmaDuplexPair(
         self: *KfdAql,
         dev: u32,
         d2h: ?DuplexTransfer,
         h2d: ?DuplexTransfer,
     ) DuplexPairOutcome {
+        const nb = self.submitSdmaDuplexPairImpl(dev, d2h, h2d, true);
+        return .{
+            .full_duplex = nb.full_duplex,
+            .d2h_submitted = nb.d2h_submitted,
+            .h2d_submitted = nb.h2d_submitted,
+            .d2h_err = nb.d2h_err,
+            .h2d_err = nb.h2d_err,
+        };
+    }
+
+    fn submitSdmaDuplexPairImpl(
+        self: *KfdAql,
+        dev: u32,
+        d2h: ?DuplexTransfer,
+        h2d: ?DuplexTransfer,
+        allow_blocking: bool,
+    ) DuplexNonBlockingOutcome {
         if (dev >= self.num_devs) {
             return .{
                 .full_duplex = false,
@@ -1091,62 +1505,63 @@ pub const KfdAql = struct {
                 .h2d_err = if (h2d != null) error.InvalidGpu else null,
             };
         }
-        const d2h_slot = self.ensureSdmaSlot(dev, .bulk);
-        const h2d_slot = self.ensureSdmaSlot(dev, .prefetch);
-        var out: DuplexPairOutcome = .{
-            .full_duplex = (d2h_slot != null and h2d_slot != null and d2h_slot.? != h2d_slot.?),
+        // Initialize/probe urgent H2D (.prefetch) before D2H (.bulk).
+        const h2d_slot: ?*SdmaLaneSlot = if (h2d != null) blk: {
+            if (allow_blocking) break :blk self.ensureSdmaSlot(dev, .prefetch);
+            break :blk self.getOpenSdmaSlotNonBlocking(dev, .prefetch) catch null;
+        } else null;
+        const d2h_slot: ?*SdmaLaneSlot = if (d2h != null) blk: {
+            if (allow_blocking) break :blk self.ensureSdmaSlot(dev, .bulk);
+            break :blk self.getOpenSdmaSlotNonBlocking(dev, .bulk) catch null;
+        } else null;
+        const full_duplex = (d2h_slot != null and h2d_slot != null and d2h_slot.? != h2d_slot.?);
+        if (full_duplex) {
+            _ = self.sdma_duplex_full_count.fetchAdd(1, .monotonic);
+        }
+
+        const DispatchCtx = struct {
+            kfd: *KfdAql,
+            dev: u32,
+            allow_lazy_open: bool,
+            fn tryD2h(c: @This(), req: DuplexTransfer) (hal.Error || error{WouldBlock})!void {
+                return c.kfd.submitSdmaCopyListNonBlocking(c.dev, req.segs, req.wait_sigs, req.done_sig, .{
+                    .lane = .bulk,
+                    .yield_on_gate = req.yield_on_gate,
+                }, c.allow_lazy_open);
+            }
+            fn tryH2d(c: @This(), req: DuplexTransfer) (hal.Error || error{WouldBlock})!void {
+                return c.kfd.submitSdmaCopyListNonBlocking(c.dev, req.segs, req.wait_sigs, req.done_sig, .{
+                    .lane = .prefetch,
+                    .yield_on_gate = req.yield_on_gate,
+                }, c.allow_lazy_open);
+            }
+            fn blockD2h(c: @This(), req: DuplexTransfer) hal.Error!void {
+                _ = c.kfd.sdma_duplex_d2h_deferred_count.fetchAdd(1, .monotonic);
+                return submitSdmaCopyList(c.kfd, c.dev, req.segs, req.wait_sigs, req.done_sig, .{
+                    .lane = .bulk,
+                    .yield_on_gate = req.yield_on_gate,
+                });
+            }
+            fn blockH2d(c: @This(), req: DuplexTransfer) hal.Error!void {
+                _ = c.kfd.sdma_duplex_h2d_deferred_count.fetchAdd(1, .monotonic);
+                return submitSdmaCopyList(c.kfd, c.dev, req.segs, req.wait_sigs, req.done_sig, .{
+                    .lane = .prefetch,
+                    .yield_on_gate = req.yield_on_gate,
+                });
+            }
         };
-        var d2h_deferred = false;
-        var h2d_deferred = false;
-
-        // Phase 1: non-blocking kick of both lanes before any ring wait.
-        if (d2h) |req| {
-            if (self.submitSdmaCopyListNonBlocking(dev, req.segs, req.wait_sigs, req.done_sig, .{
-                .lane = .bulk,
-                .yield_on_gate = req.yield_on_gate,
-            })) {
-                out.d2h_submitted = true;
-            } else |err| switch (err) {
-                error.WouldBlock => d2h_deferred = true,
-                else => out.d2h_err = @errorCast(err),
-            }
-        }
-        if (h2d) |req| {
-            if (self.submitSdmaCopyListNonBlocking(dev, req.segs, req.wait_sigs, req.done_sig, .{
-                .lane = .prefetch,
-                .yield_on_gate = req.yield_on_gate,
-            })) {
-                out.h2d_submitted = true;
-            } else |err| switch (err) {
-                error.WouldBlock => h2d_deferred = true,
-                else => out.h2d_err = @errorCast(err),
-            }
-        }
-
-        // Phase 2: retry only deferred lanes with blocking ring wait.
-        if (d2h_deferred) {
-            const req = d2h.?;
-            if (submitSdmaCopyList(self, dev, req.segs, req.wait_sigs, req.done_sig, .{
-                .lane = .bulk,
-                .yield_on_gate = req.yield_on_gate,
-            })) {
-                out.d2h_submitted = true;
-            } else |err| {
-                out.d2h_err = err;
-            }
-        }
-        if (h2d_deferred) {
-            const req = h2d.?;
-            if (submitSdmaCopyList(self, dev, req.segs, req.wait_sigs, req.done_sig, .{
-                .lane = .prefetch,
-                .yield_on_gate = req.yield_on_gate,
-            })) {
-                out.h2d_submitted = true;
-            } else |err| {
-                out.h2d_err = err;
-            }
-        }
-        return out;
+        const dctx = DispatchCtx{ .kfd = self, .dev = dev, .allow_lazy_open = allow_blocking };
+        return dispatchDuplexPairWith(
+            dctx,
+            DispatchCtx.tryD2h,
+            DispatchCtx.tryH2d,
+            DispatchCtx.blockD2h,
+            DispatchCtx.blockH2d,
+            full_duplex,
+            d2h,
+            h2d,
+            allow_blocking,
+        );
     }
 
     fn submitSdmaDuplexPairVt(
@@ -1204,6 +1619,7 @@ pub const KfdAql = struct {
         .sdmaSupported = sdmaSupported,
         .submitSdmaCopyList = submitSdmaCopyList,
         .submitSdmaDuplexPair = submitSdmaDuplexPairVt,
+        .applyDynamicCuMaskRegime = applyDynamicCuMaskRegimeVt,
         .linkHold = linkHold,
         .linkGateSignal = linkGateSignal,
     };
@@ -2035,10 +2451,12 @@ pub const KfdAql = struct {
 
         var has_cu_mask = false;
         var cu_mask_cus: u32 = 0;
+        var cu_mask_cached: ?CuMask = null;
         if (pre_mask) |cm| {
             if (setCuMaskWithIoctl(self.kfd_fd, kfdIoctlErrno, cq.queue_id, cm.slice(), cu_count)) {
                 has_cu_mask = true;
                 cu_mask_cus = cm.popCount();
+                cu_mask_cached = cm;
             } else |err| {
                 // In default `auto` mode, gracefully skip if the kernel/sandbox refuses SET_CU_MASK;
                 // fail closed when explicitly requested via `--decode-qos on` or `createPrefillQueue`.
@@ -2079,6 +2497,8 @@ pub const KfdAql = struct {
             .priority_actual = actual_prio,
             .has_cu_mask = has_cu_mask,
             .cu_mask_cus = cu_mask_cus,
+            .cu_mask_cached = cu_mask_cached,
+            .cu_mask_updates = if (has_cu_mask) 1 else 0,
         }) catch return error.OutOfMemory;
 
         return .{ .dev_idx = dev, .idx = q_idx };
@@ -2097,6 +2517,12 @@ pub const KfdAql = struct {
             var dq = KfdDestroyQueueArgs{ .queue_id = q.queue_id };
             _ = linux.ioctl(self.kfd_fd, IOC_DESTROY_QUEUE, @intFromPtr(&dq));
             const d = &self.devs[q.dev_idx];
+            if (d.cu_regime_pair) |ids| {
+                if (ids[0] == q.queue_id or ids[1] == q.queue_id) {
+                    d.cu_regime.reset();
+                    d.cu_regime_pair = null;
+                }
+            }
             d.link_gate_mu.lock();
             if (d.link_gate_owner_q == q_idx) {
                 d.link_gate_owner_q = null;
@@ -3287,6 +3713,30 @@ pub const KfdAql = struct {
         slot.tried.store(false, .release);
     }
 
+    /// Lock-free lookup of an already-initialized SDMA lane. Never acquires `self.mu`
+    /// and never opens a queue synchronously: when `prefetch` is unopened or
+    /// unavailable, checks an already-open healthy `bulk` fallback before returning
+    /// `error.WouldBlock`. Returns `null` if SDMA is disabled or initialization
+    /// previously failed/poisoned.
+    fn getOpenSdmaSlotNonBlocking(self: *KfdAql, dev: u32, lane: hal.SdmaLane) error{WouldBlock}!?*SdmaLaneSlot {
+        if (!self.sdma_enabled or dev >= self.num_devs or self.kfd_fd < 0) return null;
+        const lane_idx: usize = @backingInt(lane);
+        const slot = &self.devs[dev].sdma_lanes[lane_idx];
+        const untried = !slot.tried.load(.acquire);
+        if (!untried and slot.ok.load(.acquire)) {
+            if (slot.q) |*sq| {
+                if (!sq.poisoned) return slot;
+            }
+        }
+        if (lane == .prefetch) {
+            if (try self.getOpenSdmaSlotNonBlocking(dev, .bulk)) |bulk_slot| {
+                return bulk_slot;
+            }
+        }
+        if (untried) return error.WouldBlock;
+        return null;
+    }
+
     fn ensureSdmaSlot(self: *KfdAql, dev: u32, lane: hal.SdmaLane) ?*SdmaLaneSlot {
         if (!self.sdma_enabled or dev >= self.num_devs or self.kfd_fd < 0) return null;
         const lane_idx: usize = @backingInt(lane);
@@ -3403,9 +3853,13 @@ pub const KfdAql = struct {
         wait_sigs: []const hal.Signal,
         done_sig: ?*hal.Signal,
         opts: hal.SdmaCopyOpts,
+        allow_lazy_open: bool,
     ) (hal.Error || error{WouldBlock})!void {
         if (dev >= self.num_devs) return error.InvalidGpu;
-        const slot = self.ensureSdmaSlot(dev, opts.lane) orelse return error.Unsupported;
+        const slot = if (allow_lazy_open)
+            (self.ensureSdmaSlot(dev, opts.lane) orelse return error.Unsupported)
+        else
+            ((try self.getOpenSdmaSlotNonBlocking(dev, opts.lane)) orelse return error.Unsupported);
         const sq = &(slot.q.?);
 
         if (!sq.mu.tryLock()) return error.WouldBlock;
@@ -4220,4 +4674,368 @@ test "mapKfdErrno preserves ENOMEM as OutOfMemory" {
     try std.testing.expectEqual(@as(?hal.Error, null), mapKfdErrno(.SUCCESS));
     try std.testing.expectEqual(@as(?hal.Error, error.OutOfMemory), mapKfdErrno(.NOMEM));
     try std.testing.expectEqual(@as(?hal.Error, error.IoctlFailed), mapKfdErrno(.INVAL));
+}
+
+test "buildBalancedCuMaskPair produces SE-balanced complementary masks across 36/40/70/72/80/96 CUs" {
+    const configs = [_]struct { total_cus: u32, groups: u32 }{
+        .{ .total_cus = 36, .groups = 4 },
+        .{ .total_cus = 40, .groups = 4 },
+        .{ .total_cus = 70, .groups = 4 },
+        .{ .total_cus = 72, .groups = 8 },
+        .{ .total_cus = 80, .groups = 4 },
+        .{ .total_cus = 96, .groups = 6 },
+        .{ .total_cus = 37, .groups = 4 }, // odd prime count
+    };
+    for (configs) |cfg| {
+        const full = try CuMask.fromCount(cfg.total_cus, cfg.total_cus);
+        for ([_]usize{ 1, 2, 4, 8, 12, 16 }) |n_dec| {
+            const split = step_pipeline.computeCuMaskSplit(cfg.total_cus, n_dec, 512, .{});
+            const pair = try dynamicCuMaskPair(cfg.total_cus, split, cfg.groups);
+            try pair.decode.validate(cfg.total_cus);
+            try pair.prefill.validate(cfg.total_cus);
+            try std.testing.expectEqual(split.decode_cus, pair.decode.popCount());
+            try std.testing.expectEqual(split.prefill_cus, pair.prefill.popCount());
+            try std.testing.expect(pair.decode.isDisjointFrom(pair.prefill));
+            try std.testing.expect(pair.decode.unionOf(pair.prefill).eql(full));
+        }
+
+        // Check per-group skew <= 1 across every valid decode_cus sample.
+        const samples = [_]u32{ 1, cfg.total_cus / 4, cfg.total_cus / 2, (cfg.total_cus * 3) / 4, cfg.total_cus - 1 };
+        for (samples) |dec_cus| {
+            if (dec_cus == 0 or dec_cus >= cfg.total_cus) continue;
+            const pair = try buildBalancedCuMaskPair(cfg.total_cus, dec_cus, cfg.groups);
+            const g_base = cfg.total_cus / cfg.groups;
+            const g_rem = cfg.total_cus % cfg.groups;
+            var start: u32 = 0;
+            var min_d: u32 = std.math.maxInt(u32);
+            var max_d: u32 = 0;
+            for (0..cfg.groups) |g| {
+                const g_len = g_base + @as(u32, if (g < g_rem) 1 else 0);
+                var cnt: u32 = 0;
+                for (0..g_len) |i| {
+                    const bit = start + @as(u32, @intCast(i));
+                    if ((pair.decode.words[bit / 32] & (@as(u32, 1) << @intCast(bit % 32))) != 0) cnt += 1;
+                }
+                if (cnt < min_d) min_d = cnt;
+                if (cnt > max_d) max_d = cnt;
+                start += g_len;
+            }
+            try std.testing.expect(max_d - min_d <= 1);
+        }
+    }
+
+    // Invalid bounds rejected cleanly.
+    try std.testing.expectError(error.CuMaskOutOfRange, buildBalancedCuMaskPair(72, 0, 4));
+    try std.testing.expectError(error.CuMaskOutOfRange, buildBalancedCuMaskPair(72, 72, 4));
+    try std.testing.expectError(error.InvalidCuMaskLength, buildBalancedCuMaskPair(0, 1, 4));
+}
+
+test "setCuMaskCachedWithIoctl skips redundant ioctls and preserves cache on failure" {
+    const Mock = struct {
+        calls: usize = 0,
+        ret: linux.E = .SUCCESS,
+        fn ioctlFn(self: *@This(), req: u32, _: usize) linux.E {
+            std.debug.assert(req == IOC_SET_CU_MASK);
+            self.calls += 1;
+            return self.ret;
+        }
+    };
+    var m = Mock{};
+    var cached: ?CuMask = null;
+    const full72 = try CuMask.fromCount(72, 72);
+    const pair1 = try buildBalancedCuMaskPair(72, 18, 4);
+    const pair4 = try buildBalancedCuMaskPair(72, 30, 4);
+
+    // Unmasked queue -> setting full72 is a zero-ioctl no-op.
+    try std.testing.expect(!try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, full72, 72));
+    try std.testing.expectEqual(@as(usize, 0), m.calls);
+
+    // Transition to mixed c=1 fires once.
+    try std.testing.expect(try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, pair1.decode, 72));
+    try std.testing.expectEqual(@as(usize, 1), m.calls);
+
+    // Repeating same mask is skipped (still 1 ioctl).
+    try std.testing.expect(!try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, pair1.decode, 72));
+    try std.testing.expectEqual(@as(usize, 1), m.calls);
+
+    // Failed ioctl does not overwrite cached mask.
+    m.ret = .PERM;
+    try std.testing.expectError(error.PermissionDenied, setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, pair4.decode, 72));
+    try std.testing.expectEqual(@as(usize, 2), m.calls);
+    try std.testing.expect(cached.?.eql(pair1.decode));
+
+    // Retrying pair4 after clearing error succeeds and updates cache.
+    m.ret = .SUCCESS;
+    try std.testing.expect(try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, pair4.decode, 72));
+    try std.testing.expectEqual(@as(usize, 3), m.calls);
+    try std.testing.expect(cached.?.eql(pair4.decode));
+
+    // Returning to full unmasked fires once, then subsequent full is a no-op.
+    try std.testing.expect(try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, full72, 72));
+    try std.testing.expectEqual(@as(usize, 4), m.calls);
+    try std.testing.expect(!try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, full72, 72));
+    try std.testing.expectEqual(@as(usize, 4), m.calls);
+}
+
+test "dispatchDuplexPairWith isolates saturated SDMA0 from urgent SDMA1 and prioritizes H2D retry" {
+    const Event = enum(u8) { try_h2d, try_d2h, block_h2d, block_d2h };
+    const Mock = struct {
+        events: [8]Event = undefined,
+        n_events: usize = 0,
+        try_h2d_err: ?(hal.Error || error{WouldBlock}) = null,
+        try_d2h_err: ?(hal.Error || error{WouldBlock}) = null,
+        block_h2d_err: ?hal.Error = null,
+        block_d2h_err: ?hal.Error = null,
+
+        fn record(self: *@This(), ev: Event) void {
+            self.events[self.n_events] = ev;
+            self.n_events += 1;
+        }
+        fn tryD2h(self: *@This(), _: DuplexTransfer) (hal.Error || error{WouldBlock})!void {
+            self.record(.try_d2h);
+            if (self.try_d2h_err) |e| return e;
+        }
+        fn tryH2d(self: *@This(), _: DuplexTransfer) (hal.Error || error{WouldBlock})!void {
+            self.record(.try_h2d);
+            if (self.try_h2d_err) |e| return e;
+        }
+        fn blockD2h(self: *@This(), _: DuplexTransfer) hal.Error!void {
+            self.record(.block_d2h);
+            if (self.block_d2h_err) |e| return e;
+        }
+        fn blockH2d(self: *@This(), _: DuplexTransfer) hal.Error!void {
+            self.record(.block_h2d);
+            if (self.block_h2d_err) |e| return e;
+        }
+    };
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    const req = DuplexTransfer{ .segs = &seg };
+
+    // 1. Saturated SDMA0 (WouldBlock) in non-blocking mode never stalls urgent SDMA1 H2D.
+    var m1 = Mock{ .try_d2h_err = error.WouldBlock };
+    const o1 = dispatchDuplexPairWith(&m1, Mock.tryD2h, Mock.tryH2d, Mock.blockD2h, Mock.blockH2d, true, req, req, false);
+    try std.testing.expect(o1.full_duplex);
+    try std.testing.expect(o1.h2d_submitted);
+    try std.testing.expect(!o1.d2h_submitted);
+    try std.testing.expect(o1.d2h_would_block);
+    try std.testing.expect(!o1.h2d_would_block);
+    try std.testing.expectEqualSlices(Event, &.{ .try_h2d, .try_d2h }, m1.events[0..m1.n_events]);
+
+    // 2. Both lanes deferred -> Phase 2 retries urgent H2D (SDMA1) strictly before D2H (SDMA0).
+    var m2 = Mock{ .try_d2h_err = error.WouldBlock, .try_h2d_err = error.WouldBlock };
+    const o2 = dispatchDuplexPairWith(&m2, Mock.tryD2h, Mock.tryH2d, Mock.blockD2h, Mock.blockH2d, true, req, req, true);
+    try std.testing.expect(o2.h2d_submitted and o2.d2h_submitted);
+    try std.testing.expect(!o2.h2d_would_block and !o2.d2h_would_block);
+    try std.testing.expectEqualSlices(Event, &.{ .try_h2d, .try_d2h, .block_h2d, .block_d2h }, m2.events[0..m2.n_events]);
+
+    // 3. Fatal D2H error does not prevent urgent H2D submission.
+    var m3 = Mock{ .try_d2h_err = error.Timeout };
+    const o3 = dispatchDuplexPairWith(&m3, Mock.tryD2h, Mock.tryH2d, Mock.blockD2h, Mock.blockH2d, true, req, req, true);
+    try std.testing.expect(o3.h2d_submitted);
+    try std.testing.expect(!o3.d2h_submitted);
+    try std.testing.expectEqual(@as(?hal.Error, error.Timeout), o3.d2h_err);
+    try std.testing.expectEqual(@as(?hal.Error, null), o3.h2d_err);
+
+    // 4. Single-sided H2D skips D2H completely.
+    var m4 = Mock{};
+    const o4 = dispatchDuplexPairWith(&m4, Mock.tryD2h, Mock.tryH2d, Mock.blockD2h, Mock.blockH2d, false, null, req, true);
+    try std.testing.expect(o4.h2d_submitted and !o4.d2h_submitted);
+    try std.testing.expectEqualSlices(Event, &.{.try_h2d}, m4.events[0..m4.n_events]);
+}
+
+test "applyDynamicCuMaskRegimeWith rolls back regime on 1st or 2nd ioctl failure and retries cleanly" {
+    const Mock = struct {
+        calls: usize = 0,
+        fail_on_call: usize = 0,
+        fail_errno: linux.E = .PERM,
+        last_qids: [8]u32 = @splat(0),
+        fn ioctlFn(self: *@This(), req: u32, arg_ptr: usize) linux.E {
+            std.debug.assert(req == IOC_SET_CU_MASK);
+            self.calls += 1;
+            const args: *const KfdSetCuMaskArgs = @ptrFromInt(arg_ptr);
+            if (self.calls <= self.last_qids.len) self.last_qids[self.calls - 1] = args.queue_id;
+            if (self.fail_on_call != 0 and self.calls == self.fail_on_call) return self.fail_errno;
+            return .SUCCESS;
+        }
+    };
+
+    var regime: step_pipeline.CuMaskRegimeController = .{};
+    var d_has = false;
+    var d_cus: u32 = 0;
+    var d_cached: ?CuMask = null;
+    var d_upd: u64 = 0;
+    var d_skip: u64 = 0;
+    const dq = CuMaskQueueState{
+        .queue_id = 10,
+        .has_cu_mask = &d_has,
+        .cu_mask_cus = &d_cus,
+        .cu_mask_cached = &d_cached,
+        .cu_mask_updates = &d_upd,
+        .cu_mask_noop_skips = &d_skip,
+    };
+
+    var p_has = false;
+    var p_cus: u32 = 0;
+    var p_cached: ?CuMask = null;
+    var p_upd: u64 = 0;
+    var p_skip: u64 = 0;
+    const pq = CuMaskQueueState{
+        .queue_id = 20,
+        .has_cu_mask = &p_has,
+        .cu_mask_cus = &p_cus,
+        .cu_mask_cached = &p_cached,
+        .cu_mask_updates = &p_upd,
+        .cu_mask_noop_skips = &p_skip,
+    };
+
+    // Seed baseline pure decode (full CUs -> zero ioctls).
+    var pair_ids: ?[2]u32 = null;
+    var m = Mock{};
+    const u_init = try applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, &pair_ids, 72, 8, dq, pq, 1, 0);
+    try std.testing.expectEqual(step_pipeline.CuMaskRegime.pure_decode, u_init.split.regime);
+    try std.testing.expectEqual(@as(?[2]u32, .{ 10, 20 }), pair_ids);
+    try std.testing.expectEqual(@as(usize, 0), m.calls);
+    const saved_after_init = regime;
+
+    // 1. Inject failure on 1st ioctl (decode): regime must roll back completely.
+    m.fail_on_call = 1;
+    try std.testing.expectError(
+        error.PermissionDenied,
+        applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, &pair_ids, 72, 8, dq, pq, 1, 512),
+    );
+    try std.testing.expectEqual(saved_after_init.current.?.regime, regime.current.?.regime);
+    try std.testing.expectEqual(saved_after_init.transitions, regime.transitions);
+    try std.testing.expect(d_cached == null and p_cached == null);
+    try std.testing.expectEqual(@as(usize, 1), m.calls);
+
+    // 2. Inject failure on 2nd ioctl (prefill) after 1st ioctl (decode) succeeds:
+    //    regime rolls back so next retry re-attempts prefill while hitting decode cache!
+    m.fail_on_call = 3; // call 2 = decode OK, call 3 = prefill FAIL
+    try std.testing.expectError(
+        error.PermissionDenied,
+        applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, &pair_ids, 72, 8, dq, pq, 1, 512),
+    );
+    try std.testing.expectEqual(saved_after_init.current.?.regime, regime.current.?.regime);
+    try std.testing.expectEqual(saved_after_init.transitions, regime.transitions);
+    try std.testing.expectEqual(@as(u32, 18), d_cached.?.popCount()); // matches hardware!
+    try std.testing.expect(p_cached == null); // still old full mask on hardware!
+    try std.testing.expectEqual(@as(u64, 1), d_upd);
+    try std.testing.expectEqual(@as(u64, 0), p_upd);
+
+    // 3. Retry with same (1, 512): decode hits cache (0 ioctls), only prefill ioctl runs,
+    //    and controller commits mixed regime once both queues match target.
+    m.fail_on_call = 0;
+    const u_ok = try applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, &pair_ids, 72, 8, dq, pq, 1, 512);
+    try std.testing.expectEqual(step_pipeline.CuMaskRegime.mixed, u_ok.split.regime);
+    try std.testing.expectEqual(step_pipeline.CuMaskRegime.mixed, regime.current.?.regime);
+    try std.testing.expectEqual(@as(usize, 4), m.calls); // 1(dec fail) + 1(dec ok) + 1(pf fail) + 1(pf ok)
+    try std.testing.expectEqual(@as(u32, 20), m.last_qids[3]); // only prefill retried on call 4
+    try std.testing.expectEqual(@as(u32, 18), d_cached.?.popCount());
+    try std.testing.expectEqual(@as(u32, 54), p_cached.?.popCount());
+    try std.testing.expectEqual(@as(u64, 1), d_upd);
+    try std.testing.expectEqual(@as(u64, 1), p_upd);
+    try std.testing.expectEqual(@as(u64, 1), d_skip);
+
+    // 4. Subsequent identical call is a strict 0-ioctl no-op.
+    const u_noop = try applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, &pair_ids, 72, 8, dq, pq, 1, 512);
+    try std.testing.expect(!u_noop.anyMaskChanged());
+    try std.testing.expectEqual(@as(usize, 4), m.calls);
+
+    // 5. Destroy/recreate prefill queue (new queue_id=30, fresh unmasked cache) under same (1, 512):
+    //    pair change resets controller, decode hits cache (0 ioctls), prefill gets re-applied!
+    var p2_has = false;
+    var p2_cus: u32 = 0;
+    var p2_cached: ?CuMask = null;
+    var p2_upd: u64 = 0;
+    var p2_skip: u64 = 0;
+    const pq2 = CuMaskQueueState{
+        .queue_id = 30,
+        .has_cu_mask = &p2_has,
+        .cu_mask_cus = &p2_cus,
+        .cu_mask_cached = &p2_cached,
+        .cu_mask_updates = &p2_upd,
+        .cu_mask_noop_skips = &p2_skip,
+    };
+    m.fail_on_call = 5; // fail applying mask to replacement queue 30
+    try std.testing.expectError(
+        error.PermissionDenied,
+        applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, &pair_ids, 72, 8, dq, pq2, 1, 512),
+    );
+    try std.testing.expectEqual(@as(?[2]u32, .{ 10, 20 }), pair_ids); // rolled back on failure
+    try std.testing.expect(p2_cached == null);
+
+    m.fail_on_call = 0;
+    const u_reapply = try applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, &pair_ids, 72, 8, dq, pq2, 1, 512);
+    try std.testing.expect(u_reapply.anyMaskChanged());
+    try std.testing.expectEqual(@as(?[2]u32, .{ 10, 30 }), pair_ids);
+    try std.testing.expectEqual(@as(usize, 6), m.calls); // call 5 failed pf2, call 6 succeeded pf2; dq hit cache both times
+    try std.testing.expectEqual(@as(u32, 30), m.last_qids[5]);
+    try std.testing.expectEqual(@as(u32, 54), p2_cached.?.popCount());
+    try std.testing.expectEqual(@as(u64, 1), p2_upd);
+    try std.testing.expectEqual(@as(u64, 1), d_upd);
+}
+
+test "submitSdmaDuplexPairNonBlocking never locks self.mu or lazily opens SDMA lanes" {
+    var kd: KfdAql = .{
+        .allocator = std.testing.allocator,
+        .kfd_fd = 1, // non-negative sentinel so lookup exercises lane-state logic
+        .sdma_enabled = true,
+        .num_devs = 1,
+    };
+    kd.devs[0].sdma_lanes = .{ .{}, .{} };
+
+    // Hold self.mu to prove non-blocking path never attempts to acquire it.
+    kd.mu.lock();
+    defer kd.mu.unlock();
+
+    // Unopened lanes return WouldBlock immediately without opening queues.
+    try std.testing.expectError(error.WouldBlock, kd.getOpenSdmaSlotNonBlocking(0, .bulk));
+    try std.testing.expectError(error.WouldBlock, kd.getOpenSdmaSlotNonBlocking(0, .prefetch));
+
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    const req = DuplexTransfer{ .segs = &seg };
+    const out = kd.submitSdmaDuplexPairNonBlocking(0, req, req);
+    try std.testing.expect(!out.full_duplex);
+    try std.testing.expect(!out.d2h_submitted and !out.h2d_submitted);
+    try std.testing.expect(out.d2h_would_block and out.h2d_would_block);
+    try std.testing.expectEqual(@as(?hal.Error, null), out.d2h_err);
+    try std.testing.expectEqual(@as(?hal.Error, null), out.h2d_err);
+
+    // If prefetch failed (tried=true, ok=false) and bulk is still unopened, prefetch propagates WouldBlock.
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.prefetch)].tried.store(true, .release);
+    try std.testing.expectError(error.WouldBlock, kd.getOpenSdmaSlotNonBlocking(0, .prefetch));
+
+    // If prefetch is unopened but bulk is already open & healthy, prefetch falls back to bulk immediately.
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.prefetch)].tried.store(false, .release);
+    var dummy_ring: [4]u32 = @splat(0);
+    var dummy_rptr: u64 = 0;
+    var dummy_wptr: u64 = 0;
+    var dummy_db: u64 = 0;
+    var dummy_db_page: [4096]u8 align(4096) = @splat(0);
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)].q = .{
+        .ring_buf = .{ .va = 0, .size = 0, .dev_idx = 0, .kind = .host_pinned, .handle = 0 },
+        .ptrs_buf = .{ .va = 0, .size = 0, .dev_idx = 0, .kind = .host_pinned, .handle = 0 },
+        .fin_sig = .{ .handle_va = 0, .dev_idx = 0, .host_ptr = null },
+        .doorbell_page = &dummy_db_page,
+        .ring = sdma.RingState.init(&dummy_ring, &dummy_rptr, &dummy_wptr, &dummy_db, null, 0),
+        .poisoned = false,
+    };
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)].ok.store(true, .release);
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)].tried.store(true, .release);
+    const bulk_ptr = &kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)];
+    try std.testing.expectEqual(bulk_ptr, (try kd.getOpenSdmaSlotNonBlocking(0, .prefetch)).?);
+
+    // If prefetch is unopened and bulk is unavailable (failed), prefetch still reports WouldBlock.
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)].ok.store(false, .release);
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)].q = null;
+    try std.testing.expectError(error.WouldBlock, kd.getOpenSdmaSlotNonBlocking(0, .prefetch));
+
+    // If both lanes tried and unavailable, lookup returns null (unsupported) cleanly.
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.prefetch)].tried.store(true, .release);
+    try std.testing.expect((try kd.getOpenSdmaSlotNonBlocking(0, .bulk)) == null);
+    try std.testing.expect((try kd.getOpenSdmaSlotNonBlocking(0, .prefetch)) == null);
+
+    // Disabled SDMA returns null immediately without touching lane state.
+    kd.sdma_enabled = false;
+    try std.testing.expect((try kd.getOpenSdmaSlotNonBlocking(0, .bulk)) == null);
 }

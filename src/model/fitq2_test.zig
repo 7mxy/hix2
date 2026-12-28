@@ -2301,7 +2301,8 @@ pub fn runTestFitq2(
         }
     }
     if (fk.has_v4_split) {
-        const wave32 = if (device.gfxTarget(0) == hal.parseGfxTarget("gfx1030"))
+        const wave32 = if (device.gfxTarget(0) == hal.parseGfxTarget("gfx1030") and
+            fitq_env.parseBoolTrue(fitq_env.getSlice(fitq_env.Names.fitq2_grouped_wave32) orelse "0"))
             try types.Fitq2Kernels.loadGroupedWave32(allocator, io, device, 0, hsaco_dir)
         else
             null;

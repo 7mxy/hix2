@@ -2,6 +2,7 @@
 //! intact experts and stages their original fused gate/up and down records.
 
 const std = @import("std");
+const util = @import("util");
 const abi = @import("abi");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
@@ -16,6 +17,72 @@ pub const StaticPlacement = struct {
     vram_bytes: usize,
     ram_bytes: usize,
 };
+
+pub const CompactPlacement = struct {
+    placement: StaticPlacement,
+    prefix: [][]const usize,
+    expert_sizes: []usize,
+
+    pub fn deinit(self: CompactPlacement, allocator: std.mem.Allocator) void {
+        allocator.free(self.prefix);
+        allocator.free(self.expert_sizes);
+    }
+
+    pub fn withinStaticBudget(
+        allocator: std.mem.Allocator,
+        plans: []const LayerPlan,
+        page_sizes: []const usize,
+        baseline: StaticPlacement,
+    ) !?CompactPlacement {
+        if (plans.len == 0 or plans.len != page_sizes.len) return error.InvalidFitq2ExpertPlacement;
+        const count = plans[0].experts.len;
+        if (baseline.vram_slots >= count) return null;
+        const sizes = try allocator.alloc(usize, try std.math.mul(usize, plans.len, count));
+        defer allocator.free(sizes);
+        var max_slots_bytes: usize = 0;
+        for (plans, page_sizes, 0..) |plan, stride, li| {
+            if (plan.experts.len != count) return error.InvalidFitq2ExpertPlacement;
+            max_slots_bytes = try std.math.add(usize, max_slots_bytes, stride);
+            for (plan.experts, sizes[li * count ..][0..count]) |expert, *size| {
+                size.* = try pager_mod.computeFitqExpertSlabBytes(expert.layout());
+                if (size.* > stride) return error.InvalidFitq2ExpertPlacement;
+            }
+        }
+
+        // Keep one regular slot per layer and pack the leading experts together.
+        // The fixed budget already covers that regular slot on every layer.
+        var used_bytes = max_slots_bytes;
+        var prefix_len: usize = 0;
+        while (prefix_len + 1 < count) : (prefix_len += 1) {
+            var next_bytes = used_bytes;
+            for (0..plans.len) |li| {
+                next_bytes = try std.math.add(usize, next_bytes, sizes[li * count + prefix_len]);
+            }
+            if (next_bytes > baseline.vram_bytes) break;
+            used_bytes = next_bytes;
+        }
+        const slots = prefix_len + 1;
+        if (slots <= baseline.vram_slots) return null;
+        const ram_bytes = try std.math.mul(usize, count - slots, max_slots_bytes);
+        const packed_sizes = try allocator.alloc(usize, try std.math.mul(usize, plans.len, prefix_len));
+        errdefer allocator.free(packed_sizes);
+        const prefix = try allocator.alloc([]const usize, plans.len);
+        for (prefix, 0..) |*layer, li| {
+            const row = packed_sizes[li * prefix_len ..][0..prefix_len];
+            @memcpy(row, sizes[li * count ..][0..prefix_len]);
+            layer.* = row;
+        }
+        return .{
+            .placement = .{ .vram_slots = @intCast(slots), .vram_bytes = used_bytes, .ram_bytes = ram_bytes },
+            .prefix = prefix,
+            .expert_sizes = packed_sizes,
+        };
+    }
+};
+
+pub fn compactResidencyEnabled() bool {
+    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_compact_residency) orelse "0");
+}
 
 pub fn stageBankBytes(expert_count: u32, vram_slots: u32, max_page_bytes: usize) !usize {
     if (vram_slots > expert_count) return error.InvalidFitq2ExpertPlacement;
@@ -81,6 +148,7 @@ pub fn initStaticPager(
     expert_count: u32,
     vram_slots: u32,
     page_bytes: []const usize,
+    packed_prefix: ?[]const []const usize,
 ) !*pager_mod.MoeExpertPager {
     if (vram_slots == 0 or vram_slots > expert_count) return error.InvalidFitq2ExpertPlacement;
     const pager = try allocator.create(pager_mod.MoeExpertPager);
@@ -88,11 +156,12 @@ pub fn initStaticPager(
     pager.* = try pager_mod.MoeExpertPager.initStaged(allocator, device, q_copy, page_bytes.len, expert_count, page_bytes, .{
         .dev_idx = dev_idx,
         .vram_kind = mem_kind,
-        .vram_slots_per_layer = vram_slots,
+        .vram_slots_per_layer = if (packed_prefix != null) 1 else vram_slots,
         .ram_slots_per_layer = expert_count - vram_slots,
         .min_slots_per_layer = 1,
         .shared_vram_slab = false,
         .non_inclusive = true,
+        .fixed_resident_prefix_bytes = packed_prefix,
     });
     return pager;
 }
@@ -121,16 +190,16 @@ pub const Bank = struct {
 };
 
 pub fn groupedPrefillEnabled() bool {
-    return std.mem.eql(u8, @import("util").env.getSlice("HIX2_DS41_FITQ2_GROUPED_PREFILL") orelse "", "1");
+    return std.mem.eql(u8, util.env.getSlice("HIX2_DS41_FITQ2_GROUPED_PREFILL") orelse "", "1");
 }
 
 pub fn decodeStageEnabled() bool {
-    const env = @import("util").env;
+    const env = util.env;
     return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_decode_stage) orelse "0");
 }
 
 pub fn groupedVerifyEnabled() bool {
-    const env = @import("util").env;
+    const env = util.env;
     return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_grouped_verify) orelse "0");
 }
 

@@ -25,6 +25,7 @@ pub const MoeOffloadConfig = struct {
     ssd_offload: ?bool = null,
     layer_weights: ?[]const f32 = null,
     expert_bytes_per_layer: ?[]const []const usize = null,
+    fixed_resident_prefix_bytes: ?[]const []const usize = null,
     min_slots_per_layer: usize = 8,
     protected_ratio_pct: u8 = 75,
     promote_threshold: u8 = 2,
@@ -470,6 +471,7 @@ pub fn ExpertPager(comptime Format: type) type {
         shared_emu_slab: ?[]u8 = null,
         shared_slot_stride: usize = 0,
         outlier_vram_buf: ?hal.GpuBuf = null,
+        outlier_slot_sizes: ?[]usize = null,
         outlier_emu_slab: ?[]u8 = null,
         stage_slab_buf: []align(vpage.DISK_ALIGN) u8 = &.{},
         rebalance_interval: u32 = 32,
@@ -536,6 +538,29 @@ pub fn ExpertPager(comptime Format: type) type {
             const normal_exp = try allocator.alloc(usize, n_layers);
             errdefer allocator.free(normal_exp);
             @memset(normal_exp, n_exp);
+
+            // Reuse the existing permanent slab for exact-size, preselected experts.
+            if (cfg.fixed_resident_prefix_bytes) |layers| {
+                if (layers.len != n_layers or cfg.vram_slots_per_layer != 1 or cfg.shared_vram_slab or
+                    !cfg.resolveNonInclusive() or cfg.disk_path != null or cfg.resolveSsdOffload())
+                {
+                    return error.InvalidArgs;
+                }
+                const offs = try allocator.alloc(u64, try std.math.mul(usize, n_layers, n_exp));
+                errdefer allocator.free(offs);
+                @memset(offs, std.math.maxInt(u64));
+                var total_bytes: usize = 0;
+                for (layers, 0..) |sizes, l| {
+                    if (sizes.len == 0 or sizes.len >= n_exp) return error.InvalidArgs;
+                    normal_exp[l] = n_exp - sizes.len;
+                    for (sizes, 0..) |bytes, e| {
+                        if (bytes == 0 or bytes % 256 != 0 or bytes > eff_pb[l]) return error.InvalidArgs;
+                        offs[l * n_exp + e] = total_bytes;
+                        total_bytes = try std.math.add(usize, total_bytes, bytes);
+                    }
+                }
+                return .{ .offs = offs, .total_bytes = total_bytes, .normal_exp = normal_exp };
+            }
 
             const ebl = cfg.expert_bytes_per_layer orelse return .{ .offs = null, .total_bytes = 0, .normal_exp = normal_exp };
             if (ebl.len != n_layers or cfg.vram_slots_per_layer > 0 or cfg.vram_slots_total > 0 or cfg.vram_budget_mb == 0 or n_exp < 16) {
@@ -944,6 +969,13 @@ pub fn ExpertPager(comptime Format: type) type {
             const ram_slots_per_layer = plan.ram_slots_per_layer;
             const need_disk = plan.need_disk;
             const non_inclusive = cfg.resolveNonInclusive();
+            const outlier_slot_sizes: ?[]usize = if (cfg.fixed_resident_prefix_bytes) |prefixes| sizes: {
+                const sizes = try allocator.alloc(usize, try std.math.mul(usize, n_layers, n_exp));
+                @memset(sizes, 0);
+                for (prefixes, 0..) |prefix, l| @memcpy(sizes[l * n_exp ..][0..prefix.len], prefix);
+                break :sizes sizes;
+            } else null;
+            errdefer if (outlier_slot_sizes) |sizes| allocator.free(sizes);
 
             var ssd_store_opt: ?*ssd_expert_store.SsdExpertStore = null;
             var disk_fd_opt: ?util.common.Fd = null;
@@ -1185,6 +1217,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 .shared_emu_slab = shared_emu_slab,
                 .shared_slot_stride = if (use_shared) max_pb else 0,
                 .outlier_vram_buf = outlier_vram_buf,
+                .outlier_slot_sizes = outlier_slot_sizes,
                 .outlier_emu_slab = outlier_emu_slab,
                 .stage_slab_buf = stage_slab_buf,
                 .rebalance_interval = cfg.rebalance_interval,
@@ -1240,6 +1273,9 @@ pub fn ExpertPager(comptime Format: type) type {
             for (0..self.num_experts) |eid| {
                 const sb = expertMetaSlabBytes(&parsed.metas[eid], lp.pool.cfg.page_bytes);
                 if (lp.outlier_vas[eid] != 0) {
+                    if (self.outlier_slot_sizes) |sizes| {
+                        if (sb > sizes[l * self.num_experts + eid]) return error.SlabTooSmall;
+                    }
                     max_out_slab = @max(max_out_slab, sb);
                 } else {
                     max_norm_slab = @max(max_norm_slab, sb);
@@ -1463,6 +1499,7 @@ pub fn ExpertPager(comptime Format: type) type {
             self.dual_stage_blit_descs.deinit(self.allocator);
             self.dual_stage_perm_eids.deinit(self.allocator);
             self.dual_stage_sigs_to_free.deinit(self.allocator);
+            if (self.outlier_slot_sizes) |sizes| self.allocator.free(sizes);
             if (self.outlier_vram_buf) |ob| {
                 if (self.device) |dev| dev.freeMem(ob);
             }

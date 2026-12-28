@@ -2812,10 +2812,21 @@ pub fn loadFromPathEx(
             bytes.* = try layer.pageBytes();
             max_page_bytes = @max(max_page_bytes, bytes.*);
         }
-        const placement = try fitq2_experts.staticPlacement(page_bytes, plan.n_experts_local, offload_cfg_opt);
+        const fixed_placement = try fitq2_experts.staticPlacement(page_bytes, plan.n_experts_local, offload_cfg_opt);
+        const compact = if (fitq2_experts.compactResidencyEnabled())
+            try fitq2_experts.CompactPlacement.withinStaticBudget(allocator, fitq2_expert_plans, page_bytes, fixed_placement)
+        else
+            null;
+        defer if (compact) |packed_layout| packed_layout.deinit(allocator);
+        const placement = if (compact) |packed_layout| packed_layout.placement else fixed_placement;
         fitq2_expert_vram = placement.vram_bytes;
         fitq2_copy_queue = try device.createQueue(dev_idx, .normal);
-        fitq2_pager = try fitq2_experts.initStaticPager(allocator, device, dev_idx, fitq2_copy_queue.?, mem_kind, plan.n_experts_local, placement.vram_slots, page_bytes);
+        fitq2_pager = try fitq2_experts.initStaticPager(allocator, device, dev_idx, fitq2_copy_queue.?, mem_kind, plan.n_experts_local, placement.vram_slots, page_bytes, if (compact) |packed_layout| packed_layout.prefix else null);
+        if (compact != null) {
+            try out_log.print("[dsv41-fitq2] rank={d} compact resident experts/layer {d} -> {d} within fixed expert budget {d} bytes\n", .{
+                tp_rank, fixed_placement.vram_slots, placement.vram_slots, fixed_placement.vram_bytes,
+            });
+        }
         if (opts.fitq2_stage_prefill) {
             const cold = plan.n_experts_local - placement.vram_slots;
             const bank_bytes = try fitq2_experts.stageBankBytes(plan.n_experts_local, placement.vram_slots, max_page_bytes);
@@ -3000,8 +3011,7 @@ pub fn loadFromPathEx(
                 if (fitq2_experts.decodeStageEnabled()) bytes += fitq2_experts.decodeStageTableBytes(plan.n_experts_local);
             }
             break :blk_fitq bytes;
-        }
-        else if (pager_opt == null and is_moe_resident) blk_rb: {
+        } else if (pager_opt == null and is_moe_resident) blk_rb: {
             const g = layer_geoms[li];
             break :blk_rb if (qmode == .hi2_v6 or qmode == .trellismx)
                 (if (g.total_expert_bytes > 0) g.total_expert_bytes else g.slot_stride_bytes * ne_loc) + 256 * 1024

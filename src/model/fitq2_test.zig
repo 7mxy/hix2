@@ -2310,7 +2310,7 @@ fn testDeepSeekFitq2RoutedExpert(
     const page_bytes = [_]usize{try sample.pageBytes()};
     const q_copy = try device.createQueue(0, .normal);
     defer device.destroyQueue(q_copy);
-    const resident = try ds41_experts.initStaticPager(allocator, device, 0, q_copy, mem_kind, 1, 1, &page_bytes);
+    const resident = try ds41_experts.initStaticPager(allocator, device, 0, q_copy, mem_kind, 1, 1, &page_bytes, null);
     defer allocator.destroy(resident);
     defer resident.deinit();
     var pinned = try expert_pager.MoeExpertPager.initStaged(allocator, device, q_copy, 1, 1, &page_bytes, .{
@@ -2433,27 +2433,35 @@ fn testDeepSeekFitq2RoutedExpert(
         if (!grouped_ok) return error.VerificationFailed;
 
         if (util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_stage_prefill) orelse "0")) {
-            var duplicated = [_]@TypeOf(sample.experts[0]){ sample.experts[0], sample.experts[0] };
+            const compact = ds41_experts.compactResidencyEnabled();
+            var duplicated: [3]@TypeOf(sample.experts[0]) = @splat(sample.experts[0]);
             duplicated[0].local_id = 1;
+            if (compact) duplicated[1].local_id = 2;
+            const experts: u32 = if (compact) 3 else 2;
+            const resident_count = experts - 1;
+            const staged_page = page_bytes[0] + (if (compact) @as(usize, 256) else 0);
             var staged_plan = sample;
-            staged_plan.experts = &duplicated;
-            const staged_pages: [3]usize = @splat(page_bytes[0]);
-            const pager = try ds41_experts.initStaticPager(allocator, device, 0, q_copy, mem_kind, 2, 1, &staged_pages);
+            staged_plan.experts = duplicated[0..experts];
+            const staged_pages: [3]usize = @splat(staged_page);
+            const prefix: []const usize = &.{page_bytes[0]};
+            const packed_sizes: [3][]const usize = @splat(prefix);
+            const pager = try ds41_experts.initStaticPager(allocator, device, 0, q_copy, mem_kind, experts, resident_count, &staged_pages, if (compact) &packed_sizes else null);
             defer allocator.destroy(pager);
             defer pager.deinit();
-            try pager.reserveFixedPrefillStage(1, page_bytes[0], mem_kind);
+            try pager.reserveFixedPrefillStage(1, staged_page, mem_kind);
             var banks: [3]ds41_experts.Bank = undefined;
             for (&banks, 0..) |*bank, li| {
                 bank.* = try staged_plan.uploadStaticBank(device, &scratch, pager, li);
-                if (bank.host_experts != 1 or pager.isExpertResidentInVram(li, 1)) return error.InvalidExpertMemoryTier;
+                if (bank.host_experts != 1 or pager.isExpertResidentInVram(li, resident_count)) return error.InvalidExpertMemoryTier;
+                if (compact and (!pager.isExpertResidentInVram(li, 0) or !pager.isExpertResidentInVram(li, 1))) return error.InvalidExpertMemoryTier;
             }
             const staged_output = try scratch.alloc(bytes, 128);
             try pager.beginPrefillColdStage(0);
             for (banks, 0..) |bank, li| {
                 if (li + 1 < banks.len) try pager.beginPrefillColdStage(li + 1);
                 try pager.waitPrefillColdStage(li, q);
-                const cold_va = pager.getExpertActiveSlotVa(li, 1) orelse return error.InvalidExpertMemoryTier;
-                const expected_descs = pager.getExpertMeta(li, 1);
+                const cold_va = pager.getExpertActiveSlotVa(li, resident_count) orelse return error.InvalidExpertMemoryTier;
+                const expected_descs = pager.getExpertMeta(li, resident_count);
                 const staged_descs = bank.staged();
                 for ([_]u64{ staged_descs.gate_up_descs_va, staged_descs.down_descs_va }, [_]u64{
                     expected_descs.makeDescFitqW13(cold_va).qdata_va,
@@ -2471,15 +2479,16 @@ fn testDeepSeekFitq2RoutedExpert(
                 try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
                 try device.waitSignal(q, sig, 5_000_000_000);
                 try scratch.copyOut(device, std.mem.sliceAsBytes(grouped_vram), staged_output);
-                if (!std.mem.eql(u16, grouped_host, grouped_vram) or pager.getExpertActiveSlotVa(li, 1) != null) return error.VerificationFailed;
+                if (!std.mem.eql(u16, grouped_host, grouped_vram) or pager.getExpertActiveSlotVa(li, resident_count) != null) return error.VerificationFailed;
             }
             try pager.drainPrefillColdStage(q);
             try out.print("[PASS] DS4.1 FITQ2 staged group M={d} K={d}: swapped IDs mapped to their staged pages and matched pinned RAM\n", .{ m, tk });
+            if (compact) try out.print("[PASS] DS4.1 FITQ2 compact resident M={d} K={d}: exact-size and fixed experts survived all three staged layers\n", .{ m, tk });
             try out.flush();
 
             if (ds41_experts.decodeStageEnabled()) {
                 const loan = pager.idlePrefillBank() orelse return error.MissingFitq2ExpertGpuAddress;
-                const decode_stage = try ds41_experts.DecodeStage.init(allocator, io, device, 0, hsaco_dir, &scratch, 2);
+                const decode_stage = try ds41_experts.DecodeStage.init(allocator, io, device, 0, hsaco_dir, &scratch, experts);
                 const decode_routes = [_]u32{ 0, 1, 0, 0, 1, 0, 1, 1, 0, std.math.maxInt(u32), 1, 0, 1, 1, 0, 1 };
                 const decode_routes_dev = try scratch.allocUpload(device, std.mem.asBytes(&decode_routes), 64);
                 const decode_m: u32 = decode_routes.len / tk;
@@ -2506,7 +2515,7 @@ fn testDeepSeekFitq2RoutedExpert(
                         try device.waitSignal(q, sig, 5_000_000_000);
                         try scratch.copyOut(device, std.mem.sliceAsBytes(result), decode_output);
                     }
-                    const meta = pager.getExpertMeta(li, 1);
+                    const meta = pager.getExpertMeta(li, resident_count);
                     var desc: abi.Hix2FitqDesc = undefined;
                     try device.copyD2H(std.mem.asBytes(&desc), scratch.buf, @intCast(staged_bank.gate_up_descs_va - scratch.buf.va));
                     if (desc.qdata_va != meta.makeDescFitqW13(loan.va).qdata_va or

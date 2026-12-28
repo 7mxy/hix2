@@ -37,6 +37,7 @@ const kv_o1_mod = @import("mem/kv_o1.zig");
 const kv_offload_test = @import("mem/kv_offload_test.zig");
 const expert_pager = @import("mem/expert_pager.zig");
 const ssd_expert_store = @import("mem/ssd_expert_store.zig");
+const nvme_pager = @import("mem/nvme_pager.zig");
 const inkling2_expert_pager = @import("model/inkling2/expert_pager.zig");
 const moe_offload_test = @import("mem/moe_offload_test.zig");
 const kv_conv_pager = @import("model/inkling2/kv_conv_pager.zig");
@@ -463,6 +464,7 @@ pub fn main(init: std.process.Init) !void {
         cli.command == .@"test" or cli.command == .bench or cli.command == .quality,
         out,
     );
+    try cli.validateServePrefillChunk(active_model_cfg.arch, out);
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
     const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
     const is_lfm3_serve = cli.isServe() and (active_model_cfg.arch == .lfm3_omni or active_model_cfg.arch == .lfm3_vl or active_model_cfg.arch == .lfm3);
@@ -1404,6 +1406,7 @@ test {
     _ = @import("model/qwen4/qsa_working_set.zig");
     _ = expert_pager;
     _ = ssd_expert_store;
+    _ = nvme_pager;
     _ = inkling2_expert_pager;
     _ = moe_offload_test;
     _ = kv_conv_pager;
@@ -1508,9 +1511,12 @@ test {
     _ = @import("model/d1/pointer.zig");
     _ = @import("model/d1/prompt.zig");
     _ = @import("model/d1/engine.zig");
+    _ = @import("model/dit/mod.zig");
+    _ = @import("model/ace_music/mod.zig");
     _ = @import("server/systemone_api.zig");
     _ = @import("media/aac.zig");
     _ = @import("media/h264.zig");
+    _ = @import("media/hw_encode.zig");
     _ = @import("media/mp4.zig");
     _ = @import("server/video_container.zig");
     _ = @import("server/video_group.zig");

@@ -1362,13 +1362,14 @@ pub fn npkE2m1X2Alu(state16: u32) i8 {
     const hi_h: f16 = @bitCast(@as(u16, @truncate(x >> 16)));
     const ch: u16 = @bitCast(lo_h + hi_h);
     const ac: u16 = ch & 0x7FFF;
-    const q: bool = ac > 0x3D00;
-    const b1: bool = ac > (if (q) @as(u16, 0x4100) else 0x3849);
-    const hi_t: u16 = if (q) (if (b1) 0x4324 else 0x3F24) else (if (b1) 0x3B24 else 0x31B6);
-    const b0: bool = ac > hi_t;
-    const word: u32 = if (q) 0x0C080604 else 0x03020100;
-    const shift: u5 = @intCast(((@as(u32, @intFromBool(b1)) << 1) | @as(u32, @intFromBool(b0))) << 3);
-    const mag: i32 = @intCast((word >> shift) & 0xFF);
+    const q: u32 = @intFromBool(ac > 0x3D00);
+    const b1: u32 = @intFromBool(ac > (if (q != 0) @as(u16, 0x4100) else 0x3849));
+    const qb: u32 = (q << 1) | b1;
+    const hi_t: u16 = if (qb == 0) 0x31B6 else @intCast(0x3724 + (qb << 10));
+    const b0: u32 = @intFromBool(ac > hi_t);
+    const idx: u3 = @intCast((qb << 1) | b0);
+    const lut: [8]u8 = .{ 0, 1, 2, 3, 4, 6, 8, 12 };
+    const mag: i32 = @intCast(lut[idx]);
     return @intCast(if ((ch & 0x8000) != 0) -mag else mag);
 }
 

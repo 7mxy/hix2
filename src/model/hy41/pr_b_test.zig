@@ -154,7 +154,7 @@ test "DFly2.1 KV-Share key list, lossless greedy verify, bonus token, and --spec
 }
 
 test "Hy41KernelSet count and layer dispatch plan" {
-    try std.testing.expectEqual(@as(usize, 38), hy_runner.Hy41KernelSet.kernelCount());
+    try std.testing.expectEqual(@as(usize, 40), hy_runner.Hy41KernelSet.kernelCount());
     const cfg = makeHy41Config();
     var steps: [20]hy_runner.LayerStep = undefined;
 
@@ -454,4 +454,181 @@ test "Hy41 PR C: DFly2.1 partial acceptance selects accepted row and confidence 
     try std.testing.expect(hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(&dfly, std.math.nan(f32))); // fail-closed
     // Clean fallback when dfly_state is null (confidence gating disabled/absent).
     try std.testing.expect(!hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(null, -10.0));
+}
+
+test "Hy41 MLA split-K online softmax merge + sink parity (FP16 and INT8 KV)" {
+    const D: usize = 64;
+    const K_LEN: usize = 130;
+    const N_SPLITS: usize = 8;
+    const LOG2E: f32 = 1.44269504088896340736;
+    var prng = std.Random.DefaultPrng.init(0x41_5017);
+    const rng = prng.random();
+
+    var q: [D]f32 = undefined;
+    var kv_f16: [K_LEN][D]f32 = undefined;
+    var kv_i8: [K_LEN][D]i8 = undefined;
+    var kv_sc: [K_LEN]f32 = undefined;
+    for (0..D) |d| q[d] = (rng.float(f32) - 0.5) * 0.5;
+    for (0..K_LEN) |ki| {
+        const sc = 0.01 + rng.float(f32) * 0.03;
+        kv_sc[ki] = sc;
+        for (0..D) |d| {
+            const v = (rng.float(f32) - 0.5) * 2.0;
+            kv_f16[ki][d] = @floatCast(@as(f16, @floatCast(v)));
+            const qv = std.math.clamp(@round(v / sc), -127.0, 127.0);
+            kv_i8[ki][d] = @intFromFloat(qv);
+        }
+    }
+
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    const sinks = [_]?f32{ null, -5.0, 1.5, 8.0 };
+
+    inline for (.{ false, true }) |is_i8| {
+        for (sinks) |sink_opt| {
+            // Single-pass reference.
+            var ref_m: f32 = sink_opt orelse -3.402823466e+38;
+            var logits: [K_LEN]f32 = undefined;
+            for (0..K_LEN) |ki| {
+                var dot: f32 = 0.0;
+                if (is_i8) {
+                    for (0..D) |d| dot += q[d] * @as(f32, @floatFromInt(kv_i8[ki][d]));
+                    dot *= kv_sc[ki];
+                } else {
+                    for (0..D) |d| dot += q[d] * kv_f16[ki][d];
+                }
+                logits[ki] = dot * scale;
+                ref_m = @max(ref_m, logits[ki]);
+            }
+            var ref_l: f32 = if (sink_opt) |sv| @exp2((sv - ref_m) * LOG2E) else 0.0;
+            var ref_out: [D]f32 = @splat(0.0);
+            for (0..K_LEN) |ki| {
+                const w = @exp2((logits[ki] - ref_m) * LOG2E);
+                ref_l += w;
+                if (is_i8) {
+                    const ws = w * kv_sc[ki];
+                    for (0..D) |d| ref_out[d] += ws * @as(f32, @floatFromInt(kv_i8[ki][d]));
+                } else {
+                    for (0..D) |d| ref_out[d] += w * kv_f16[ki][d];
+                }
+            }
+            for (0..D) |d| ref_out[d] /= ref_l;
+
+            // Multi-CTA split-K (N_SPLITS x 8 waves) + reduce with learnable sink.
+            var sp_m: [N_SPLITS]f32 = undefined;
+            var sp_l: [N_SPLITS]f32 = undefined;
+            var sp_acc: [N_SPLITS][D]f32 = undefined;
+            for (0..N_SPLITS) |sp| {
+                var wm: [8]f32 = @splat(-3.402823466e+38);
+                var wl: [8]f32 = @splat(0.0);
+                var wacc: [8][D]f32 = @splat(@splat(0.0));
+                for (0..8) |wave| {
+                    var ki = sp * 8 + wave;
+                    while (ki < K_LEN) : (ki += N_SPLITS * 8) {
+                        var dot: f32 = 0.0;
+                        if (is_i8) {
+                            for (0..D) |d| dot += q[d] * @as(f32, @floatFromInt(kv_i8[ki][d]));
+                            dot *= kv_sc[ki];
+                        } else {
+                            for (0..D) |d| dot += q[d] * kv_f16[ki][d];
+                        }
+                        const logit = dot * scale;
+                        const m_new = @max(wm[wave], logit);
+                        const alpha = @exp2((wm[wave] - m_new) * LOG2E);
+                        const wc = @exp2((logit - m_new) * LOG2E);
+                        wm[wave] = m_new;
+                        wl[wave] = wl[wave] * alpha + wc;
+                        if (is_i8) {
+                            const wsc = wc * kv_sc[ki];
+                            for (0..D) |d| wacc[wave][d] = wacc[wave][d] * alpha + wsc * @as(f32, @floatFromInt(kv_i8[ki][d]));
+                        } else {
+                            for (0..D) |d| wacc[wave][d] = wacc[wave][d] * alpha + wc * kv_f16[ki][d];
+                        }
+                    }
+                }
+                var sm: f32 = -3.402823466e+38;
+                for (0..8) |w| if (wl[w] > 0.0) {
+                    sm = @max(sm, wm[w]);
+                };
+                var sl: f32 = 0.0;
+                var sacc: [D]f32 = @splat(0.0);
+                for (0..8) |w| if (wl[w] > 0.0) {
+                    const ws = @exp2((wm[w] - sm) * LOG2E);
+                    sl += wl[w] * ws;
+                    for (0..D) |d| sacc[d] += wacc[w][d] * ws;
+                };
+                sp_m[sp] = sm;
+                sp_l[sp] = sl;
+                sp_acc[sp] = sacc;
+            }
+
+            var gm: f32 = sink_opt orelse -3.402823466e+38;
+            for (0..N_SPLITS) |sp| if (sp_l[sp] > 0.0) {
+                gm = @max(gm, sp_m[sp]);
+            };
+            var gl: f32 = if (sink_opt) |sv| @exp2((sv - gm) * LOG2E) else 0.0;
+            var wscale: [N_SPLITS]f32 = @splat(0.0);
+            for (0..N_SPLITS) |sp| if (sp_l[sp] > 0.0) {
+                wscale[sp] = @exp2((sp_m[sp] - gm) * LOG2E);
+                gl += sp_l[sp] * wscale[sp];
+            };
+            const inv_l: f32 = if (gl > 0.0) 1.0 / gl else 0.0;
+            for (0..D) |d| {
+                var sum: f32 = 0.0;
+                for (0..N_SPLITS) |sp| if (wscale[sp] != 0.0) {
+                    sum += sp_acc[sp][d] * wscale[sp];
+                };
+                try std.testing.expectApproxEqAbs(ref_out[d], sum * inv_l, 1e-5);
+            }
+        }
+    }
+}
+
+test "Hy41 indexer score_16h Wave32 packed-key parity vs scalar reference" {
+    const H: usize = 16;
+    const D: usize = 128;
+    const G: usize = 6;
+    const scale: f32 = (1.0 / @sqrt(@as(f32, @floatFromInt(H)))) * (1.0 / @sqrt(@as(f32, @floatFromInt(D))));
+    var prng = std.Random.DefaultPrng.init(0x16_1280);
+    const rng = prng.random();
+
+    var q_idx: [H][D]f16 = undefined;
+    var hw: [H]f16 = undefined;
+    var k_grp: [G][D]f16 = undefined;
+    for (0..H) |h| {
+        hw[h] = @floatCast(rng.float(f32) - 0.3);
+        for (0..D) |d| q_idx[h][d] = @floatCast((rng.float(f32) - 0.5) * 0.5);
+    }
+    for (0..G) |g| {
+        for (0..D) |d| k_grp[g][d] = @floatCast((rng.float(f32) - 0.5) * 0.5);
+    }
+
+    for (0..G) |g| {
+        // Scalar reference.
+        var ref_total: f32 = 0.0;
+        for (0..H) |h| {
+            var dot: f32 = 0.0;
+            for (0..D) |d| dot += @as(f32, @floatCast(q_idx[h][d])) * @as(f32, @floatCast(k_grp[g][d]));
+            const r = if (dot > 0.0) dot else 0.0;
+            ref_total += (@as(f32, @floatCast(hw[h])) * scale) * r;
+        }
+        // Wave32 lane-partitioned dot2 (4 f16/lane) with pre-scaled hw.
+        var got_total: f32 = 0.0;
+        for (0..H) |h| {
+            var lane_dots: [32]f32 = @splat(0.0);
+            for (0..32) |lane| {
+                const base = lane * 4;
+                var d0: f32 = 0.0;
+                d0 = @mulAdd(f32, @floatCast(q_idx[h][base + 0]), @floatCast(k_grp[g][base + 0]), d0);
+                d0 = @mulAdd(f32, @floatCast(q_idx[h][base + 1]), @floatCast(k_grp[g][base + 1]), d0);
+                d0 = @mulAdd(f32, @floatCast(q_idx[h][base + 2]), @floatCast(k_grp[g][base + 2]), d0);
+                d0 = @mulAdd(f32, @floatCast(q_idx[h][base + 3]), @floatCast(k_grp[g][base + 3]), d0);
+                lane_dots[lane] = d0;
+            }
+            var dot: f32 = 0.0;
+            for (lane_dots) |ld| dot += ld;
+            const r = if (dot > 0.0) dot else 0.0;
+            got_total = @mulAdd(f32, @as(f32, @floatCast(hw[h])) * scale, r, got_total);
+        }
+        try std.testing.expectApproxEqAbs(ref_total, got_total, 1e-5);
+    }
 }

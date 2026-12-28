@@ -9,14 +9,11 @@
 //   - block_sum_f32<BlockThreads> / block_max_f32<BlockThreads> / block_argmax<BlockThreads>.
 
 #include "hix2_rdna.h"
-#include "hix2_arch_spec.h"
+#include "hix2_kir_swz.h"
 
 #include <stdint.h>
 
 namespace hix2_kir {
-
-inline constexpr int kWaveSize = kTargetArch.wave_size;
-static_assert(kWaveSize == 32, "hix2_kir_reduce.h requires Wave32 targets");
 
 // AMDGPU DPP16 control codes (verified GFX10/11 ISA).
 namespace dpp_ctrl {
@@ -36,27 +33,8 @@ inline constexpr uint32_t kPermLaneX16SelHi = 0xFEDCBA98u;
 } // namespace dpp_ctrl
 
 // ---------------------------------------------------------------------------
-// Exact Lane-XOR Shuffle (ds_swizzle / permlanex16 / DPP)
+// Exact Lane-XOR Shuffle (ds_swizzle in hix2_kir_swz.h / permlanex16 / DPP)
 // ---------------------------------------------------------------------------
-template <int Mask>
-__device__ __forceinline__ int shfl_xor_i32_swz(int v) {
-    static_assert(Mask >= 1 && Mask < kWaveSize && ((Mask & (Mask - 1)) == 0), "Mask must be pow2 < 32");
-#if defined(HIX2_RDNA)
-    return __builtin_amdgcn_ds_swizzle(v, (Mask << 10) | 0x1F);
-#else
-    return v;
-#endif
-}
-
-template <int Mask>
-__device__ __forceinline__ uint32_t shfl_xor_u32_swz(uint32_t v) {
-    return static_cast<uint32_t>(shfl_xor_i32_swz<Mask>(static_cast<int>(v)));
-}
-
-template <int Mask>
-__device__ __forceinline__ float shfl_xor_f32_swz(float v) {
-    return __builtin_bit_cast(float, shfl_xor_i32_swz<Mask>(__builtin_bit_cast(int, v)));
-}
 
 // Fast exact xor-16 across Wave32 half-waves via v_permlanex16_b32 (zero LDS).
 __device__ __forceinline__ int shfl_xor16_i32_permlane(int v) {

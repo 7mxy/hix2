@@ -1681,13 +1681,15 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_hy41_mrope_interleaved_tail64", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hy41_mla_absorb_q", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hy41_mla_sparse_attn", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_mla_sparse_attn_split", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_mla_sparse_attn_reduce", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hy41_mla_proj_gate", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hy41_rmsnorm", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_indexer.hip", "hy41_indexer", isa_audit_step, &.{
         .{ .name = "hix2_hy41_indexer_pool_gated", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_hy41_indexer_score_16h", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_indexer_score_16h", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_hy41_indexer_select_groups", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
@@ -3951,6 +3953,15 @@ pub fn build(b: *std.Build) void {
     });
     pp_plan_tests.use_llvm = true;
     test_step.dependOn(&b.addRunArtifact(pp_plan_tests).step);
+    const inkling2_router_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/model/inkling2/router_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    inkling2_router_tests.use_llvm = true;
+    test_step.dependOn(&b.addRunArtifact(inkling2_router_tests).step);
     const main_test_step = b.step("main-test", "Run host main unit tests");
     main_test_step.dependOn(&b.addRunArtifact(main_tests).step);
     if (target.result.os.tag == .linux) {

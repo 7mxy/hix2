@@ -94,47 +94,89 @@ void hix2_hy41_mla_absorb_q(Hix2Hy41MlaArgs a) {
     }
 }
 
-// Absorbed Gated-MLA online softmax attention with learnable sink s_aux in LSE.
-// Zero-barrier 8-wave split-K: each wave runs independent online softmax over
-// ki = wave, wave + 8, ... using register-cached q_abs + uint4 coalesced KV loads,
-// then ONE __syncthreads() merges the 8 waves + sink.
-// Grid: (n_heads, m_tokens, 1), Block: (256, 1, 1)
-extern "C" __global__ __launch_bounds__(256)
-void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
-    const uint32_t h = static_cast<uint32_t>(blockIdx.x);
-    const uint32_t m = static_cast<uint32_t>(blockIdx.y);
-    if (h >= a.n_heads || m >= a.m_tokens) return;
+// Shared 8-wave online softmax MLA attention body for both single-CTA sparse_attn
+// and multi-CTA sparse_attn_split (zero duplicated math between FP16, coalesced INT8,
+// and generic fallback paths).
+static constexpr uint32_t kHy41MlaSplitStride = 514u;  // [m_s, l_s, acc_s[0..511]]
+
+static __device__ __forceinline__ int32_t hy41_mla_resolve_phys(
+    uint32_t ki,
+    G_CPTR(int32_t) idx_row,
+    bool causal_ring_auto,
+    uint32_t ring_cap,
+    uint32_t ring_start_pos,
+    uint32_t ring_base,
+    uint32_t is_ring,
+    uint32_t k_len) {
+    if (idx_row != nullptr) {
+        return idx_row[ki];
+    }
+    if (causal_ring_auto) {
+        return static_cast<int32_t>((ring_start_pos + ki) % ring_cap);
+    }
+    if (is_ring != 0u && k_len > 0u) {
+        const uint32_t off = ring_base + ki;
+        return static_cast<int32_t>((off >= k_len) ? (off - k_len) : off);
+    }
+    return static_cast<int32_t>(ki);
+}
+
+static __device__ __forceinline__ void hy41_mla_attn_core(
+    uint64_t q_abs_va,
+    uint64_t q_rope_va,
+    uint64_t kv_cache_va,
+    uint64_t indices_i32_va,
+    uint64_t sink_f32_va,
+    uint64_t out_va,
+    uint64_t kv_scale_va,
+    uint32_t m_tokens,
+    uint32_t n_heads,
+    uint32_t k_len,
+    uint32_t kv_lora,
+    uint32_t qk_rope,
+    float scale,
+    uint32_t is_ring,
+    uint32_t ring_start,
+    uint32_t kv_is_int8,
+    uint32_t pad0,
+    uint32_t h,
+    uint32_t m,
+    uint32_t ki_start,
+    uint32_t ki_stride,
+    G_PTR(float) partial_out) {
+    (void)m_tokens;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t kv_stride = a.kv_lora + a.qk_rope;
-    const uint32_t mh = m * a.n_heads + h;
+    const uint32_t kv_stride = kv_lora + qk_rope;
+    const uint32_t mh = m * n_heads + h;
 
-    const bool is_i8 = (a.kv_is_int8 != 0u) && (a.kv_scale_va != 0ull);
-    const bool fast_512_f16 = (!is_i8) && (a.kv_lora == 512u) && (a.qk_rope == 64u);
+    const bool is_i8 = (kv_is_int8 != 0u) && (kv_scale_va != 0ull);
+    const bool fast_512_f16 = (!is_i8) && (kv_lora == 512u) && (qk_rope == 64u) &&
+        ((kv_cache_va & 15ull) == 0ull);
+    const bool fast_512_i8 = is_i8 && (kv_lora == 512u) && (qk_rope == 64u) &&
+        ((kv_cache_va & 15ull) == 0ull);
 
-    G_CPTR(uint16_t) q_abs = reinterpret_cast<G_CPTR(uint16_t)>(a.q_abs_va) + static_cast<uint64_t>(mh) * a.kv_lora;
-    G_CPTR(uint16_t) q_rope = reinterpret_cast<G_CPTR(uint16_t)>(a.q_rope_va) + static_cast<uint64_t>(mh) * a.qk_rope;
-    G_CPTR(uint16_t) kv_cache_f16 = reinterpret_cast<G_CPTR(uint16_t)>(a.kv_cache_va);
-    G_CPTR(int8_t) kv_cache_i8 = reinterpret_cast<G_CPTR(int8_t)>(a.kv_cache_va);
-    G_CPTR(uint16_t) kv_scales = reinterpret_cast<G_CPTR(uint16_t)>(a.kv_scale_va);
-    G_CPTR(int32_t) idx_row = (a.indices_i32_va != 0ull)
-        ? (reinterpret_cast<G_CPTR(int32_t)>(a.indices_i32_va) + static_cast<uint64_t>(m) * a.k_len)
+    G_CPTR(uint16_t) q_abs = reinterpret_cast<G_CPTR(uint16_t)>(q_abs_va) + static_cast<uint64_t>(mh) * kv_lora;
+    G_CPTR(uint16_t) q_rope = reinterpret_cast<G_CPTR(uint16_t)>(q_rope_va) + static_cast<uint64_t>(mh) * qk_rope;
+    G_CPTR(uint16_t) kv_cache_f16 = reinterpret_cast<G_CPTR(uint16_t)>(kv_cache_va);
+    G_CPTR(int8_t) kv_cache_i8 = reinterpret_cast<G_CPTR(int8_t)>(kv_cache_va);
+    G_CPTR(uint16_t) kv_scales = reinterpret_cast<G_CPTR(uint16_t)>(kv_scale_va);
+    G_CPTR(int32_t) idx_row = (indices_i32_va != 0ull)
+        ? (reinterpret_cast<G_CPTR(int32_t)>(indices_i32_va) + static_cast<uint64_t>(m) * k_len)
         : nullptr;
 
-    const bool causal_ring_auto = (idx_row == nullptr && a.is_ring != 0u && a.pad0 > 0u);
-    const uint32_t ring_cap = causal_ring_auto ? a.pad0 : a.k_len;
-    const uint32_t ring_cur_pos = causal_ring_auto ? (a.ring_start + m) : 0u;
+    const bool causal_ring_auto = (idx_row == nullptr && is_ring != 0u && pad0 > 0u);
+    const uint32_t ring_cap = causal_ring_auto ? pad0 : k_len;
+    const uint32_t ring_cur_pos = causal_ring_auto ? (ring_start + m) : 0u;
     const uint32_t ring_avail = causal_ring_auto
-        ? (((ring_cur_pos + 1u) < a.k_len) ? (ring_cur_pos + 1u) : a.k_len)
-        : a.k_len;
+        ? (((ring_cur_pos + 1u) < k_len) ? (ring_cur_pos + 1u) : k_len)
+        : k_len;
     const uint32_t ring_start_pos = causal_ring_auto ? ((ring_cur_pos + 1u) - ring_avail) : 0u;
-    const uint32_t ring_base = (!causal_ring_auto && idx_row == nullptr && a.is_ring != 0u && a.k_len > 0u)
-        ? ((a.ring_start < a.k_len) ? a.ring_start : (a.ring_start % a.k_len))
+    const uint32_t ring_base = (!causal_ring_auto && idx_row == nullptr && is_ring != 0u && k_len > 0u)
+        ? ((ring_start < k_len) ? ring_start : (ring_start % k_len))
         : 0u;
 
-    // Zero-barrier split-K loop: each wave independently processes ki = wave, wave + 8, ...
-    // Split fast_512_f16 from fallback so qr_h2[8] and q_f32[16] are never simultaneously live.
     __shared__ float s_m_w[8];
     __shared__ float s_l_w[8];
     __shared__ float s_acc[8][513];
@@ -142,7 +184,7 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
     float m_w = -3.402823466e+38f;
     float l_w = 0.0f;
 
-    if (fast_512_f16 && ((reinterpret_cast<uint64_t>(kv_cache_f16) & 15ull) == 0ull)) {
+    if (fast_512_f16) {
         // Coalesced lane layout: k0 -> d in [0, 256) at lane*8, k1 -> d in [256, 512) at 256+lane*8.
         uint32_t qr_h2[8];
         float acc[16];
@@ -158,17 +200,10 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
         const uint32_t r0 = lane * 2u;
         const uint32_t qrope_h2 = static_cast<uint32_t>(q_rope[r0]) | (static_cast<uint32_t>(q_rope[r0 + 1u]) << 16);
 
-        for (uint32_t ki = wave; ki < ring_avail; ki += 8u) {
-            int32_t phys = static_cast<int32_t>(ki);
-            if (idx_row != nullptr) {
-                phys = idx_row[ki];
-                if (phys < 0) continue;
-            } else if (causal_ring_auto) {
-                phys = static_cast<int32_t>((ring_start_pos + ki) % ring_cap);
-            } else if (a.is_ring != 0u && a.k_len > 0u) {
-                const uint32_t off = ring_base + ki;
-                phys = static_cast<int32_t>((off >= a.k_len) ? (off - a.k_len) : off);
-            }
+        for (uint32_t ki = ki_start; ki < ring_avail; ki += ki_stride) {
+            const int32_t phys = hy41_mla_resolve_phys(
+                ki, idx_row, causal_ring_auto, ring_cap, ring_start_pos, ring_base, is_ring, k_len);
+            if (phys < 0) continue;
             const uint64_t row_off = static_cast<uint64_t>(static_cast<uint32_t>(phys)) * kv_stride;
             // L3-cached coalesced loads: all 8/16 heads share the same KV rows in the 128 MiB MALL.
             G_CPTR(hix2_kir::kir_u32x4) kv_v4 = reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(kv_cache_f16 + row_off);
@@ -187,7 +222,7 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
             dot = hix2_kir::kir_dot2_f16(qr_h2[7], k1[3], dot);
             dot = hix2_kir::kir_dot2_f16(qrope_h2, kr, dot);
 
-            const float logit = hix2_kir::wave_sum_f32(dot) * a.scale;
+            const float logit = hix2_kir::wave_sum_f32(dot) * scale;
             const float m_new = fmaxf(m_w, logit);
             const float alpha = hw_exp2_f32((m_w - m_new) * hix2_kir::kLog2e);
             const float w_cur = hw_exp2_f32((logit - m_new) * hix2_kir::kLog2e);
@@ -206,33 +241,83 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
             s_acc[wave][lane * 8u + i] = acc[i];
             s_acc[wave][256u + lane * 8u + i] = acc[8u + i];
         }
+    } else if (fast_512_i8) {
+        // Coalesced INT8 KV path (kv_stride = 576B, always 16B-aligned per row):
+        // ONE 16B kir_u32x4 load + ONE uint16_t RoPE load per lane per row, register-cached
+        // across QK and PV (eliminates 32x uncoalesced 1-byte global loads per row).
+        float q_f32[16];
+        float acc[16];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            q_f32[i] = hix2_kir::f16_bits_to_f32(q_abs[lane * 16u + i]);
+            acc[i] = 0.0f;
+        }
+        const uint32_t r0 = lane * 2u;
+        const float qrope0 = hix2_kir::f16_bits_to_f32(q_rope[r0]);
+        const float qrope1 = hix2_kir::f16_bits_to_f32(q_rope[r0 + 1u]);
+
+        for (uint32_t ki = ki_start; ki < ring_avail; ki += ki_stride) {
+            const int32_t phys = hy41_mla_resolve_phys(
+                ki, idx_row, causal_ring_auto, ring_cap, ring_start_pos, ring_base, is_ring, k_len);
+            if (phys < 0) continue;
+            const uint64_t row_off = static_cast<uint64_t>(static_cast<uint32_t>(phys)) * 576ull;
+            const float row_sc = hix2_kir::f16_bits_to_f32(kv_scales[static_cast<uint32_t>(phys)]);
+            G_CPTR(hix2_kir::kir_u32x4) kv_v4 = reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(kv_cache_i8 + row_off);
+            const hix2_kir::kir_u32x4 k_raw = kv_v4[lane];
+            const uint16_t kr_u16 = *reinterpret_cast<G_CPTR(uint16_t)>(kv_cache_i8 + row_off + 512ull + r0);
+
+            float dot = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                const uint32_t word = k_raw[w];
+                dot = fmaf(q_f32[w * 4u + 0u], static_cast<float>(static_cast<int8_t>(word & 0xFFu)), dot);
+                dot = fmaf(q_f32[w * 4u + 1u], static_cast<float>(static_cast<int8_t>((word >> 8) & 0xFFu)), dot);
+                dot = fmaf(q_f32[w * 4u + 2u], static_cast<float>(static_cast<int8_t>((word >> 16) & 0xFFu)), dot);
+                dot = fmaf(q_f32[w * 4u + 3u], static_cast<float>(static_cast<int8_t>((word >> 24) & 0xFFu)), dot);
+            }
+            dot = fmaf(qrope0, static_cast<float>(static_cast<int8_t>(kr_u16 & 0xFFu)), dot);
+            dot = fmaf(qrope1, static_cast<float>(static_cast<int8_t>((kr_u16 >> 8) & 0xFFu)), dot);
+
+            const float logit = hix2_kir::wave_sum_f32(dot * row_sc) * scale;
+            const float m_new = fmaxf(m_w, logit);
+            const float alpha = hw_exp2_f32((m_w - m_new) * hix2_kir::kLog2e);
+            const float w_cur = hw_exp2_f32((logit - m_new) * hix2_kir::kLog2e);
+            m_w = m_new;
+            l_w = fmaf(l_w, alpha, w_cur);
+            const float w_sc = w_cur * row_sc;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                const uint32_t word = k_raw[w];
+                acc[w * 4u + 0u] = fmaf(w_sc, static_cast<float>(static_cast<int8_t>(word & 0xFFu)), acc[w * 4u + 0u] * alpha);
+                acc[w * 4u + 1u] = fmaf(w_sc, static_cast<float>(static_cast<int8_t>((word >> 8) & 0xFFu)), acc[w * 4u + 1u] * alpha);
+                acc[w * 4u + 2u] = fmaf(w_sc, static_cast<float>(static_cast<int8_t>((word >> 16) & 0xFFu)), acc[w * 4u + 2u] * alpha);
+                acc[w * 4u + 3u] = fmaf(w_sc, static_cast<float>(static_cast<int8_t>((word >> 24) & 0xFFu)), acc[w * 4u + 3u] * alpha);
+            }
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            s_acc[wave][lane * 16u + i] = acc[i];
+        }
     } else {
         float q_f32[16];
         float acc[16];
         #pragma unroll
         for (uint32_t i = 0u; i < 16u; ++i) {
             const uint32_t d = lane * 16u + i;
-            q_f32[i] = (d < a.kv_lora) ? hix2_kir::f16_bits_to_f32(q_abs[d]) : 0.0f;
+            q_f32[i] = (d < kv_lora) ? hix2_kir::f16_bits_to_f32(q_abs[d]) : 0.0f;
             acc[i] = 0.0f;
         }
         float qrope0 = 0.0f, qrope1 = 0.0f;
-        if (lane * 2u < a.qk_rope) {
+        if (lane * 2u < qk_rope) {
             const uint32_t r0 = lane * 2u;
             qrope0 = hix2_kir::f16_bits_to_f32(q_rope[r0]);
-            qrope1 = (r0 + 1u < a.qk_rope) ? hix2_kir::f16_bits_to_f32(q_rope[r0 + 1u]) : 0.0f;
+            qrope1 = (r0 + 1u < qk_rope) ? hix2_kir::f16_bits_to_f32(q_rope[r0 + 1u]) : 0.0f;
         }
 
-        for (uint32_t ki = wave; ki < ring_avail; ki += 8u) {
-            int32_t phys = static_cast<int32_t>(ki);
-            if (idx_row != nullptr) {
-                phys = idx_row[ki];
-                if (phys < 0) continue;
-            } else if (causal_ring_auto) {
-                phys = static_cast<int32_t>((ring_start_pos + ki) % ring_cap);
-            } else if (a.is_ring != 0u && a.k_len > 0u) {
-                const uint32_t off = ring_base + ki;
-                phys = static_cast<int32_t>((off >= a.k_len) ? (off - a.k_len) : off);
-            }
+        for (uint32_t ki = ki_start; ki < ring_avail; ki += ki_stride) {
+            const int32_t phys = hy41_mla_resolve_phys(
+                ki, idx_row, causal_ring_auto, ring_cap, ring_start_pos, ring_base, is_ring, k_len);
+            if (phys < 0) continue;
             const uint64_t row_off = static_cast<uint64_t>(static_cast<uint32_t>(phys)) * kv_stride;
             float dot = 0.0f;
 
@@ -242,14 +327,14 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
                 #pragma unroll
                 for (uint32_t i = 0u; i < 16u; ++i) {
                     const uint32_t d = lane * 16u + i;
-                    if (d < a.kv_lora) dot = fmaf(q_f32[i], static_cast<float>(kv_row_i8[d]), dot);
+                    if (d < kv_lora) dot = fmaf(q_f32[i], static_cast<float>(kv_row_i8[d]), dot);
                 }
-                if (lane * 2u < a.qk_rope) {
+                if (lane * 2u < qk_rope) {
                     const uint32_t r0 = lane * 2u;
-                    dot = fmaf(qrope0, static_cast<float>(kv_row_i8[a.kv_lora + r0]), dot);
-                    if (r0 + 1u < a.qk_rope) dot = fmaf(qrope1, static_cast<float>(kv_row_i8[a.kv_lora + r0 + 1u]), dot);
+                    dot = fmaf(qrope0, static_cast<float>(kv_row_i8[kv_lora + r0]), dot);
+                    if (r0 + 1u < qk_rope) dot = fmaf(qrope1, static_cast<float>(kv_row_i8[kv_lora + r0 + 1u]), dot);
                 }
-                const float logit = hix2_kir::wave_sum_f32(dot * row_sc) * a.scale;
+                const float logit = hix2_kir::wave_sum_f32(dot * row_sc) * scale;
                 const float m_new = fmaxf(m_w, logit);
                 const float alpha = hw_exp2_f32((m_w - m_new) * hix2_kir::kLog2e);
                 const float w_cur = hw_exp2_f32((logit - m_new) * hix2_kir::kLog2e);
@@ -259,21 +344,21 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
                 #pragma unroll
                 for (uint32_t i = 0u; i < 16u; ++i) {
                     const uint32_t d = lane * 16u + i;
-                    if (d < a.kv_lora) acc[i] = fmaf(w_sc, static_cast<float>(kv_row_i8[d]), acc[i] * alpha);
+                    if (d < kv_lora) acc[i] = fmaf(w_sc, static_cast<float>(kv_row_i8[d]), acc[i] * alpha);
                 }
             } else {
                 G_CPTR(uint16_t) kv_row = kv_cache_f16 + row_off;
                 #pragma unroll
                 for (uint32_t i = 0u; i < 16u; ++i) {
                     const uint32_t d = lane * 16u + i;
-                    if (d < a.kv_lora) dot = fmaf(q_f32[i], hix2_kir::f16_bits_to_f32(kv_row[d]), dot);
+                    if (d < kv_lora) dot = fmaf(q_f32[i], hix2_kir::f16_bits_to_f32(kv_row[d]), dot);
                 }
-                if (lane * 2u < a.qk_rope) {
+                if (lane * 2u < qk_rope) {
                     const uint32_t r0 = lane * 2u;
-                    dot = fmaf(qrope0, hix2_kir::f16_bits_to_f32(kv_row[a.kv_lora + r0]), dot);
-                    if (r0 + 1u < a.qk_rope) dot = fmaf(qrope1, hix2_kir::f16_bits_to_f32(kv_row[a.kv_lora + r0 + 1u]), dot);
+                    dot = fmaf(qrope0, hix2_kir::f16_bits_to_f32(kv_row[kv_lora + r0]), dot);
+                    if (r0 + 1u < qk_rope) dot = fmaf(qrope1, hix2_kir::f16_bits_to_f32(kv_row[kv_lora + r0 + 1u]), dot);
                 }
-                const float logit = hix2_kir::wave_sum_f32(dot) * a.scale;
+                const float logit = hix2_kir::wave_sum_f32(dot) * scale;
                 const float m_new = fmaxf(m_w, logit);
                 const float alpha = hw_exp2_f32((m_w - m_new) * hix2_kir::kLog2e);
                 const float w_cur = hw_exp2_f32((logit - m_new) * hix2_kir::kLog2e);
@@ -282,7 +367,7 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
                 #pragma unroll
                 for (uint32_t i = 0u; i < 16u; ++i) {
                     const uint32_t d = lane * 16u + i;
-                    if (d < a.kv_lora) acc[i] = fmaf(w_cur, hix2_kir::f16_bits_to_f32(kv_row[d]), acc[i] * alpha);
+                    if (d < kv_lora) acc[i] = fmaf(w_cur, hix2_kir::f16_bits_to_f32(kv_row[d]), acc[i] * alpha);
                 }
             }
         }
@@ -299,13 +384,46 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
     }
     __syncthreads();
 
-    const bool has_sink = (a.sink_f32_va != 0ull);
-    float g_m = has_sink ? reinterpret_cast<G_CPTR(float)>(a.sink_f32_va)[h] : -3.402823466e+38f;
+    if (partial_out != nullptr) {
+        float g_m = -3.402823466e+38f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (s_l_w[w] > 0.0f) g_m = fmaxf(g_m, s_m_w[w]);
+        }
+        float g_l = 0.0f;
+        float w_scale[8];
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (s_l_w[w] > 0.0f) {
+                w_scale[w] = hw_exp2_f32((s_m_w[w] - g_m) * hix2_kir::kLog2e);
+                g_l = fmaf(s_l_w[w], w_scale[w], g_l);
+            } else {
+                w_scale[w] = 0.0f;
+            }
+        }
+        if (tid == 0u) {
+            partial_out[0] = g_m;
+            partial_out[1] = g_l;
+        }
+        for (uint32_t d = tid; d < kv_lora && d < 512u; d += 256u) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                sum = fmaf(s_acc[w][d], w_scale[w], sum);
+            }
+            partial_out[2u + d] = sum;
+        }
+        return;
+    }
+
+    const bool has_sink = (sink_f32_va != 0ull);
+    const float sink_v = has_sink ? reinterpret_cast<G_CPTR(float)>(sink_f32_va)[h] : -3.402823466e+38f;
+    float g_m = sink_v;
     #pragma unroll
     for (uint32_t w = 0u; w < 8u; ++w) {
         if (s_l_w[w] > 0.0f) g_m = fmaxf(g_m, s_m_w[w]);
     }
-    float g_l = has_sink ? hw_exp2_f32((reinterpret_cast<G_CPTR(float)>(a.sink_f32_va)[h] - g_m) * hix2_kir::kLog2e) : 0.0f;
+    float g_l = has_sink ? hw_exp2_f32((sink_v - g_m) * hix2_kir::kLog2e) : 0.0f;
     float w_scale[8];
     #pragma unroll
     for (uint32_t w = 0u; w < 8u; ++w) {
@@ -317,12 +435,104 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
         }
     }
     const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
-    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(mh) * a.kv_lora;
-    for (uint32_t d = tid; d < a.kv_lora && d < 512u; d += 256u) {
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(out_va) + static_cast<uint64_t>(mh) * kv_lora;
+    for (uint32_t d = tid; d < kv_lora && d < 512u; d += 256u) {
         float sum = 0.0f;
         #pragma unroll
         for (uint32_t w = 0u; w < 8u; ++w) {
             sum = fmaf(s_acc[w][d], w_scale[w], sum);
+        }
+        out[d] = hix2_kir::f32_to_f16_bits_rn(sum * inv_l);
+    }
+}
+
+// Absorbed Gated-MLA online softmax attention with learnable sink s_aux in LSE.
+// Zero-barrier 8-wave split-K: each wave runs independent online softmax over
+// ki = wave, wave + 8, ... using register-cached q_abs + uint4 coalesced KV loads,
+// then ONE __syncthreads() merges the 8 waves + sink.
+// Grid: (n_heads, m_tokens, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
+    const uint32_t h = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t m = static_cast<uint32_t>(blockIdx.y);
+    if (h >= a.n_heads || m >= a.m_tokens) return;
+    const uint32_t wave = static_cast<uint32_t>(threadIdx.x) >> 5;
+    hy41_mla_attn_core(
+        a.q_abs_va, a.q_rope_va, a.kv_cache_va, a.indices_i32_va, a.sink_f32_va,
+        a.out_va, a.kv_scale_va, a.m_tokens, a.n_heads, a.k_len, a.kv_lora, a.qk_rope,
+        a.scale, a.is_ring, a.ring_start, a.kv_is_int8, a.pad0,
+        h, m, wave, 8u, nullptr);
+}
+
+// Multi-CTA split-K MLA attention pass (saturates CUs on TP=2/4 long-context decode).
+// Partial layout per (m, h, split): [m_s, l_s, acc_s[0..511]] (514 floats).
+// Grid: (n_heads, n_splits, m_tokens), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_mla_sparse_attn_split(Hix2Hy41MlaSplitArgs a) {
+    const uint32_t h = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t sp = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t m = static_cast<uint32_t>(blockIdx.z);
+    if (h >= a.n_heads || sp >= a.n_splits || m >= a.m_tokens || a.n_splits == 0u) return;
+    const uint32_t wave = static_cast<uint32_t>(threadIdx.x) >> 5;
+    const uint64_t slot = (static_cast<uint64_t>(m) * a.n_heads + h) * a.n_splits + sp;
+    G_PTR(float) partial_out = reinterpret_cast<G_PTR(float)>(a.partial_va) + slot * kHy41MlaSplitStride;
+    hy41_mla_attn_core(
+        a.q_abs_va, a.q_rope_va, a.kv_cache_va, a.indices_i32_va, 0ull,
+        0ull, a.kv_scale_va, a.m_tokens, a.n_heads, a.k_len, a.kv_lora, a.qk_rope,
+        a.scale, a.is_ring, a.ring_start, a.kv_is_int8, a.pad0,
+        h, m, sp * 8u + wave, a.n_splits * 8u, partial_out);
+}
+
+// Multi-CTA split-K MLA attention reduction + learnable sink LSE merge.
+// Grid: (n_heads, m_tokens, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_mla_sparse_attn_reduce(Hix2Hy41MlaSplitArgs a) {
+    const uint32_t h = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t m = static_cast<uint32_t>(blockIdx.y);
+    if (h >= a.n_heads || m >= a.m_tokens || a.n_splits == 0u || a.n_splits > 16u) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t mh = m * a.n_heads + h;
+    G_CPTR(float) part_base = reinterpret_cast<G_CPTR(float)>(a.partial_va) +
+        static_cast<uint64_t>(mh) * a.n_splits * kHy41MlaSplitStride;
+
+    __shared__ float s_wscale[16];
+    __shared__ float s_inv_l;
+
+    if (tid == 0u) {
+        const bool has_sink = (a.sink_f32_va != 0ull);
+        const float sink_v = has_sink ? reinterpret_cast<G_CPTR(float)>(a.sink_f32_va)[h] : -3.402823466e+38f;
+        float g_m = sink_v;
+        for (uint32_t sp = 0u; sp < a.n_splits; ++sp) {
+            const float l_s = part_base[sp * kHy41MlaSplitStride + 1u];
+            if (l_s > 0.0f) {
+                g_m = fmaxf(g_m, part_base[sp * kHy41MlaSplitStride + 0u]);
+            }
+        }
+        float g_l = has_sink ? hw_exp2_f32((sink_v - g_m) * hix2_kir::kLog2e) : 0.0f;
+        for (uint32_t sp = 0u; sp < a.n_splits; ++sp) {
+            const float l_s = part_base[sp * kHy41MlaSplitStride + 1u];
+            if (l_s > 0.0f) {
+                const float m_s = part_base[sp * kHy41MlaSplitStride + 0u];
+                const float ws = hw_exp2_f32((m_s - g_m) * hix2_kir::kLog2e);
+                s_wscale[sp] = ws;
+                g_l = fmaf(l_s, ws, g_l);
+            } else {
+                s_wscale[sp] = 0.0f;
+            }
+        }
+        s_inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+    }
+    __syncthreads();
+
+    const float inv_l = s_inv_l;
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(mh) * a.kv_lora;
+    for (uint32_t d = tid; d < a.kv_lora && d < 512u; d += 256u) {
+        float sum = 0.0f;
+        for (uint32_t sp = 0u; sp < a.n_splits; ++sp) {
+            const float ws = s_wscale[sp];
+            if (ws != 0.0f) {
+                sum = fmaf(part_base[sp * kHy41MlaSplitStride + 2u + d], ws, sum);
+            }
         }
         out[d] = hix2_kir::f32_to_f16_bits_rn(sum * inv_l);
     }

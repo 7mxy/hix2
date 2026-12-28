@@ -142,12 +142,14 @@ struct Hix2Hi2V7EpilogueArgs {
     uint32_t flags;        /* HIX2_HI2V7_OUT_F32_BIT | HIX2_HI2V7_X_RAW_F32_BIT */
 };
 
+#ifndef __METAL_VERSION__
 struct Hix2Hi2V7MoeExpertEntry {
     uint64_t desc_va;
     uint64_t inv_col_scale_va;
     uint64_t post_unrot_scale_va;
     uint64_t pad0;
 };
+#endif
 
 #ifdef __cplusplus
 }

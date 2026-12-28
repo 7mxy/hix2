@@ -21,6 +21,7 @@
 
 #include "hix2_abi.h"
 #include "hix2_arch_spec.h"
+#include "hix2_kir_swz.h"
 
 #if defined(__AMDGCN__) && defined(__has_include)
 #if __has_include(<hip/hip_runtime.h>)
@@ -108,11 +109,7 @@ __device__ __forceinline__ void kir_quant_fwht128_wave32_regs(
 #elif defined(__AMDGCN__)
 template <uint32_t MASK>
 __device__ __forceinline__ float kir_quant_shfl_xor_f32(float v) {
-    return __builtin_bit_cast(
-        float,
-        __builtin_amdgcn_ds_swizzle(
-            __builtin_bit_cast(int, v),
-            static_cast<int>((MASK << 10) | 0x1Fu)));
+    return shfl_xor_f32_swz<static_cast<int>(MASK)>(v);
 }
 
 template <uint32_t MASK>

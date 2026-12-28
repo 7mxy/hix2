@@ -119,6 +119,94 @@ __device__ __forceinline__ void topk_select_lds_wave32(
     }
 }
 
+// Register-cached Wave32 top-k selector for ne <= 256 (falls back to LDS path when ne > 256).
+// Loads s_scores[e] (+ bias[e]) once per lane across up to 8 chunks, avoiding top_k redundant
+// global bias reads and LDS score scans while preserving exact lower-index tie-breaking.
+template <bool HasBias, bool AlwaysNorm, typename IdPtr, typename WtPtr, typename BiasPtr>
+__device__ __forceinline__ void topk_select_reg_wave32(
+    float* s_scores,
+    BiasPtr bias,
+    IdPtr out_ids,
+    WtPtr out_wts,
+    uint32_t ne,
+    uint32_t top_k,
+    uint32_t lane,
+    uint32_t norm_topk_prob,
+    float route_scale) {
+    if (ne > 256u) {
+        topk_select_lds_wave32<HasBias, AlwaysNorm>(
+            s_scores, bias, out_ids, out_wts, ne, top_k, lane, norm_topk_prob, route_scale);
+        return;
+    }
+
+    bool norm_topk = false;
+    uint32_t alpha_k = 0u;
+    uint32_t sel_k = top_k;
+    if constexpr (!AlwaysNorm) {
+        decode_norm_flags(norm_topk_prob, ne, top_k, norm_topk, alpha_k, sel_k);
+    }
+
+    const uint32_t n_chunks = (ne + 31u) >> 5;
+    float sb[8];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t e = j * 32u + lane;
+        sb[j] = (j < n_chunks && e < ne)
+            ? (HasBias ? (s_scores[e] + bias[e]) : s_scores[e])
+            : -1.0e30f;
+    }
+
+    uint32_t used_mask = 0u;
+    float sum_r = 0.0f;
+    float sum_k = 0.0f;
+    for (uint32_t k = 0u; k < sel_k; ++k) {
+        float bv = -1.0e30f;
+        uint32_t be = 0xFFFFFFFFu;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t e = j * 32u + lane;
+            if (j < n_chunks && e < ne && ((used_mask >> j) & 1u) == 0u) {
+                const float key = sb[j];
+                if (key > bv || (key == bv && e < be)) {
+                    bv = key;
+                    be = e;
+                }
+            }
+        }
+        wave_argmax_32(bv, be);
+        if ((be & 31u) == lane && (be >> 5) < 8u) {
+            used_mask |= (1u << (be >> 5));
+        }
+        if (lane == 0u && be < ne) {
+            const float w_sel = HasBias ? s_scores[be] : bv;
+            if constexpr (AlwaysNorm) {
+                out_ids[k] = be;
+                out_wts[k] = w_sel;
+                sum_r += w_sel;
+            } else {
+                if (k < top_k) {
+                    out_ids[k] = be;
+                    out_wts[k] = w_sel;
+                    sum_r += w_sel;
+                }
+                if (k < alpha_k) {
+                    sum_k += w_sel;
+                }
+            }
+        }
+    }
+    if constexpr (AlwaysNorm) {
+        if (lane == 0u) {
+            const float inv = route_scale / (sum_r + 1.0e-20f);
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                out_wts[k] *= inv;
+            }
+        }
+    } else if (lane == 0u) {
+        finalize_topk_weights_lane0(out_wts, top_k, norm_topk, alpha_k, sum_r, sum_k);
+    }
+}
+
 __device__ __forceinline__ void softmax_lds_wave32(
     float* s_logits,
     uint32_t ne,

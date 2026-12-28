@@ -48,6 +48,8 @@ pub const MlaKernels = struct {
     mrope_tail64: hal.KernelDesc,
     absorb_q: hal.KernelDesc,
     sparse_attn: hal.KernelDesc,
+    sparse_attn_split: ?hal.KernelDesc = null,
+    sparse_attn_reduce: ?hal.KernelDesc = null,
     proj_gate: hal.KernelDesc,
     rmsnorm: hal.KernelDesc,
 };
@@ -130,13 +132,27 @@ pub const Hy41KernelSet = struct {
                 .post_add = "hix2_hy41_ihc_post_add",
                 .head_collapse = "hix2_hy41_ihc_head_collapse",
             }),
-            .mla = try kb.loadRequired(MlaKernels, device, m_mla, .{
-                .mrope_tail64 = "hix2_hy41_mrope_interleaved_tail64",
-                .absorb_q = "hix2_hy41_mla_absorb_q",
-                .sparse_attn = "hix2_hy41_mla_sparse_attn",
-                .proj_gate = "hix2_hy41_mla_proj_gate",
-                .rmsnorm = "hix2_hy41_rmsnorm",
-            }),
+            .mla = blk: {
+                var mk: MlaKernels = .{
+                    .mrope_tail64 = undefined,
+                    .absorb_q = undefined,
+                    .sparse_attn = undefined,
+                    .proj_gate = undefined,
+                    .rmsnorm = undefined,
+                };
+                try kb.loadRequiredInto(&mk, device, m_mla, .{
+                    .mrope_tail64 = "hix2_hy41_mrope_interleaved_tail64",
+                    .absorb_q = "hix2_hy41_mla_absorb_q",
+                    .sparse_attn = "hix2_hy41_mla_sparse_attn",
+                    .proj_gate = "hix2_hy41_mla_proj_gate",
+                    .rmsnorm = "hix2_hy41_rmsnorm",
+                });
+                try kb.loadOptionalInto(&mk, device, m_mla, .{
+                    .sparse_attn_split = "hix2_hy41_mla_sparse_attn_split",
+                    .sparse_attn_reduce = "hix2_hy41_mla_sparse_attn_reduce",
+                }, .allow_missing);
+                break :blk mk;
+            },
             .indexer = try kb.loadRequired(IndexerKernels, device, m_idx, .{
                 .pool_gated = "hix2_hy41_indexer_pool_gated",
                 .score_16h = "hix2_hy41_indexer_score_16h",
@@ -286,6 +302,7 @@ pub const RankCtx = struct {
     attn_gate: arena_mod.VramSlice = undefined,
     attn_read: arena_mod.VramSlice = undefined,
     attn_out: arena_mod.VramSlice = undefined,
+    mla_split_buf: arena_mod.VramSlice = undefined,
     proj_out: arena_mod.VramSlice = undefined,
     proj_norm: arena_mod.VramSlice = undefined,
     dense_g: arena_mod.VramSlice = undefined,
@@ -411,6 +428,7 @@ pub const Hy41Runtime = struct {
             mb * cfg.hc_mult * H * 4 + // streams + alt
             mb * H * 36 + // h/norm/proj/moe/shared/last_prenorm_h
             mb * max_h_local * (cfg.qkHeadDim() * 6 + cfg.kv_lora_rank * 4 + cfg.v_head_dim * 4) +
+            64 * (2 + 512) * 4 + // mla_split_buf (decode split-K partials, hm * n_splits <= 64)
             mb * cfg.dense_intermediate_size / tp_world * 8 +
             mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4 +
             (2 * cfg.n_routed_experts + mb * cfg.num_experts_per_tok) * 4 +
@@ -587,6 +605,7 @@ pub const Hy41Runtime = struct {
             rc.attn_gate = try rc.scratch_arena.alloc(mb * max_h_local * cfg.v_head_dim * 2, 256);
             rc.attn_read = try rc.scratch_arena.alloc(mb * max_h_local * cfg.kv_lora_rank * 2, 256);
             rc.attn_out = try rc.scratch_arena.alloc(mb * max_h_local * cfg.v_head_dim * 2, 256);
+            rc.mla_split_buf = try rc.scratch_arena.alloc(64 * (2 + 512) * 4, 256);
             rc.proj_out = try rc.scratch_arena.alloc(mb * H * 2, 256);
             rc.proj_norm = try rc.scratch_arena.alloc(mb * H * 2, 256);
             rc.dense_g = try rc.scratch_arena.alloc(mb * plan.local_dense_inter * 2, 256);
@@ -1138,6 +1157,47 @@ pub const Hy41Runtime = struct {
         }
     }
 
+    fn submitMlaSparseAttn(self: *Hy41Runtime, rc: *RankCtx, mla_a: hy_abi.Hix2Hy41MlaArgs) !void {
+        const hm = mla_a.n_heads * mla_a.m_tokens;
+        const n_splits: u32 = if (mla_a.m_tokens <= 4 and mla_a.k_len >= 512 and mla_a.kv_lora <= 512 and hm < 32)
+            (if (hm <= 8) 8 else if (hm <= 16) 4 else 2)
+        else
+            1;
+        if (n_splits > 1 and rc.kernels.mla.sparse_attn_split != null and rc.kernels.mla.sparse_attn_reduce != null) {
+            const sp_a = hy_abi.Hix2Hy41MlaSplitArgs{
+                .q_abs_va = mla_a.q_abs_va,
+                .q_nope_va = mla_a.q_nope_va,
+                .q_rope_va = mla_a.q_rope_va,
+                .kv_cache_va = mla_a.kv_cache_va,
+                .kv_b_va = mla_a.kv_b_va,
+                .indices_i32_va = mla_a.indices_i32_va,
+                .sink_f32_va = mla_a.sink_f32_va,
+                .gate_va = mla_a.gate_va,
+                .out_va = mla_a.out_va,
+                .kv_scale_va = mla_a.kv_scale_va,
+                .m_tokens = mla_a.m_tokens,
+                .n_heads = mla_a.n_heads,
+                .k_len = mla_a.k_len,
+                .kv_lora = mla_a.kv_lora,
+                .qk_nope = mla_a.qk_nope,
+                .qk_rope = mla_a.qk_rope,
+                .v_dim = mla_a.v_dim,
+                .scale = mla_a.scale,
+                .is_ring = mla_a.is_ring,
+                .ring_start = mla_a.ring_start,
+                .kv_is_int8 = mla_a.kv_is_int8,
+                .pad0 = mla_a.pad0,
+                .partial_va = rc.mla_split_buf.va,
+                .n_splits = n_splits,
+                .pad1 = 0,
+            };
+            try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn_split.?, .{ mla_a.n_heads, n_splits, mla_a.m_tokens }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
+            try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn_reduce.?, .{ mla_a.n_heads, mla_a.m_tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
+            return;
+        }
+        try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn, .{ mla_a.n_heads, mla_a.m_tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+    }
+
     /// Run compressed indexer (`pool_gated` -> `mrope_tail64` -> `score_16h` -> `select_groups`)
     /// for sparse layer `li`. When `pos_base + m <= candidate_topk`, uses exact causal window
     /// after pooling completed groups into `idx_k`.
@@ -1475,7 +1535,7 @@ pub const Hy41Runtime = struct {
                 };
                 const kv_splits: u32 = (self.cfg.kv_lora_rank + 127) / 128;
                 try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ local_h * kv_splits, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
-                try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn, .{ local_h, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+                try self.submitMlaSparseAttn(rc, mla_a);
                 var pg_a = mla_a;
                 pg_a.q_abs_va = rc.attn_read.va;
                 pg_a.out_va = rc.attn_out.va;
@@ -1943,7 +2003,7 @@ pub const Hy41Runtime = struct {
                 };
                 const kv_splits: u32 = (self.cfg.kv_lora_rank + 127) / 128;
                 try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ local_h * kv_splits, (n_spec + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
-                try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn, .{ local_h, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+                try self.submitMlaSparseAttn(rc, mla_a);
                 var pg_a = mla_a;
                 pg_a.q_abs_va = rc.attn_read.va;
                 pg_a.out_va = rc.attn_out.va;

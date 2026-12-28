@@ -37,6 +37,7 @@ const kv_o1_mod = @import("mem/kv_o1.zig");
 const kv_offload_test = @import("mem/kv_offload_test.zig");
 const expert_pager = @import("mem/expert_pager.zig");
 const ssd_expert_store = @import("mem/ssd_expert_store.zig");
+const nvme_pager = @import("mem/nvme_pager.zig");
 const inkling2_expert_pager = @import("model/inkling2/expert_pager.zig");
 const moe_offload_test = @import("mem/moe_offload_test.zig");
 const kv_conv_pager = @import("model/inkling2/kv_conv_pager.zig");
@@ -1398,6 +1399,7 @@ test {
     _ = @import("model/qwen4/qsa_working_set.zig");
     _ = expert_pager;
     _ = ssd_expert_store;
+    _ = nvme_pager;
     _ = inkling2_expert_pager;
     _ = moe_offload_test;
     _ = kv_conv_pager;

@@ -2,6 +2,13 @@
 //! Pass 1 reserves KV lookahead blocks for all active decode slots first (evicting
 //! Radix LRU leaves when needed) so prefill chunks never starve active decodes.
 const std = @import("std");
+const chunk_policy = @import("chunk_policy.zig");
+
+pub const OffloadChunkHint = struct {
+    offload_active: bool = false,
+    offload_prefetch_ratio: f32 = 0.0,
+    itl_budget_scale: f32 = 1.0,
+};
 
 pub const StepSlotView = struct {
     in_use: bool = false,
@@ -20,6 +27,7 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
             dec_indices: [max_slots]usize = undefined,
             n_dec: usize = 0,
             reserved_dec_blocks: u32 = 0,
+            max_dec_kv_len: u32 = 0,
             pf_index: ?usize = null,
             any_in_use: bool = false,
             newest_active_index: ?usize = null,
@@ -31,9 +39,59 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
             return req_blks -| @as(u32, @intCast(owned_blocks));
         }
 
+        pub fn prefillChunkTargetAdaptive(
+            pf_rem: u32,
+            max_chunk: u32,
+            n_dec: usize,
+            pf_kv_len: u32,
+            max_dec_kv_len: u32,
+            offload: OffloadChunkHint,
+        ) u32 {
+            return chunk_policy.selectAdaptivePrefillChunk(.{
+                .pf_remaining = pf_rem,
+                .pf_kv_len = pf_kv_len,
+                .n_dec = n_dec,
+                .max_dec_kv_len = max_dec_kv_len,
+                .min_chunk = @min(@as(u32, 64), max_chunk),
+                .max_scratch_chunk = max_chunk,
+                .align_step = kv_block_size,
+                .offload_active = offload.offload_active,
+                .offload_prefetch_ratio = offload.offload_prefetch_ratio,
+                .itl_budget_scale = offload.itl_budget_scale,
+            });
+        }
+
+        pub fn prefillChunkTargetWithContext(
+            pf_rem: u32,
+            max_chunk: u32,
+            n_dec: usize,
+            pf_kv_len: u32,
+            max_dec_kv_len: u32,
+        ) u32 {
+            return prefillChunkTargetAdaptive(pf_rem, max_chunk, n_dec, pf_kv_len, max_dec_kv_len, .{});
+        }
+
         pub fn prefillChunkTarget(pf_rem: u32, max_chunk: u32, n_dec: usize) u32 {
-            const cap = if (n_dec > 0) @min(max_chunk, 512) else max_chunk;
-            return @min(pf_rem, cap);
+            return prefillChunkTargetWithContext(pf_rem, max_chunk, n_dec, 0, 0);
+        }
+
+        pub fn prefillAvailChunkCapWithContext(
+            pf_rem: u32,
+            max_chunk: u32,
+            n_dec: usize,
+            free_blocks: u32,
+            reserved_dec_blocks: u32,
+            owned_blocks: usize,
+            seq_pos: u32,
+            max_dec_kv_len: u32,
+            offload: OffloadChunkHint,
+        ) u32 {
+            var chunk_cap = prefillChunkTargetAdaptive(pf_rem, max_chunk, n_dec, seq_pos, max_dec_kv_len, offload);
+            const free_for_pf: u32 = free_blocks -| reserved_dec_blocks;
+            const block_cap_toks: u32 = (@as(u32, @intCast(owned_blocks)) *| kv_block_size) -| seq_pos;
+            const avail_toks: u32 = free_for_pf *| kv_block_size +| block_cap_toks;
+            if (avail_toks > 0) chunk_cap = @min(chunk_cap, avail_toks);
+            return chunk_cap;
         }
 
         pub fn prefillAvailChunkCap(
@@ -45,20 +103,26 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
             owned_blocks: usize,
             seq_pos: u32,
         ) u32 {
-            var chunk_cap = prefillChunkTarget(pf_rem, max_chunk, n_dec);
-            const free_for_pf: u32 = free_blocks -| reserved_dec_blocks;
-            const block_cap_toks: u32 = (@as(u32, @intCast(owned_blocks)) *| kv_block_size) -| seq_pos;
-            const avail_toks: u32 = free_for_pf *| kv_block_size +| block_cap_toks;
-            if (avail_toks > 0) chunk_cap = @min(chunk_cap, avail_toks);
-            return chunk_cap;
+            return prefillAvailChunkCapWithContext(
+                pf_rem,
+                max_chunk,
+                n_dec,
+                free_blocks,
+                reserved_dec_blocks,
+                owned_blocks,
+                seq_pos,
+                0,
+                .{},
+            );
         }
 
-        pub fn planTwoPassStep(
+        pub fn planTwoPassStepWithOffload(
             slots: []const StepSlotView,
             max_seq_len: u32,
             max_chunk: u32,
             prefer_prefill: bool,
             kv_pool: anytype,
+            offload: OffloadChunkHint,
         ) StepPlan {
             var plan = StepPlan{};
             var free_rem: u32 = kv_pool.freeBlocksCount();
@@ -82,6 +146,7 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
                         plan.reserved_dec_blocks += need_b;
                         plan.dec_indices[plan.n_dec] = idx;
                         plan.n_dec += 1;
+                        plan.max_dec_kv_len = @max(plan.max_dec_kv_len, sl.seq_pos);
                     }
                 }
             }
@@ -89,7 +154,7 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
             for (slots, 0..) |sl, idx| {
                 if (!sl.in_use or !sl.is_prefill) continue;
                 const pf_rem: u32 = @intCast(sl.prompt_len -| sl.processed_pos);
-                const chunk_target = prefillChunkTarget(pf_rem, max_chunk, plan.n_dec);
+                const chunk_target = prefillChunkTargetAdaptive(pf_rem, max_chunk, plan.n_dec, sl.seq_pos, plan.max_dec_kv_len, offload);
                 const evict_target = if (plan.n_dec == 0 or prefer_prefill)
                     extraBlocksForLen(sl.owned_blocks, max_seq_len, sl.seq_pos + chunk_target)
                 else
@@ -106,6 +171,16 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
             }
 
             return plan;
+        }
+
+        pub fn planTwoPassStep(
+            slots: []const StepSlotView,
+            max_seq_len: u32,
+            max_chunk: u32,
+            prefer_prefill: bool,
+            kv_pool: anytype,
+        ) StepPlan {
+            return planTwoPassStepWithOffload(slots, max_seq_len, max_chunk, prefer_prefill, kv_pool, .{});
         }
     };
 }
@@ -139,4 +214,94 @@ test "two_pass_planner reserves decode blocks before prefill across block sizes"
     try std.testing.expectEqual(@as(usize, 1), plan.n_dec);
     try std.testing.expectEqual(@as(u32, 1), plan.reserved_dec_blocks);
     try std.testing.expectEqual(@as(?usize, null), plan.pf_index);
+}
+
+test "two_pass_planner adapts mixed prefill chunk and eviction target to KV length and decode slots" {
+    const P = Planner(16, 16);
+    const MockPool = struct {
+        free_blocks: u32,
+        evictable_blocks: u32,
+        evict_requested: usize = 0,
+
+        pub fn freeBlocksCount(self: *const @This()) u32 {
+            return self.free_blocks;
+        }
+
+        pub fn evictRadixLru(self: *@This(), target_blocks: usize) usize {
+            self.evict_requested += target_blocks;
+            const take: u32 = @intCast(@min(target_blocks, @as(usize, self.evictable_blocks)));
+            self.evictable_blocks -= take;
+            self.free_blocks += take;
+            return take;
+        }
+    };
+
+    const k64: u32 = 64 * 1024;
+    const k128: u32 = 128 * 1024;
+    const k200: u32 = 200 * 1024;
+    const k262: u32 = 262_144;
+
+    // Pure prefill expands to max_scratch_chunk (2048).
+    try std.testing.expectEqual(@as(u32, 2048), P.prefillChunkTargetWithContext(4096, 2048, 0, k262, 0));
+
+    // Existing prefillAvailChunkCap wrapper uses seq_pos as pf_kv_len immediately.
+    try std.testing.expectEqual(@as(u32, 384), P.prefillAvailChunkCap(4096, 2048, 1, 256, 0, k64 / 16, k64));
+    try std.testing.expectEqual(@as(u32, 256), P.prefillAvailChunkCap(4096, 2048, 1, 256, 0, k128 / 16, k128));
+    try std.testing.expectEqual(@as(u32, 192), P.prefillAvailChunkCap(4096, 2048, 1, 256, 0, k200 / 16, k200));
+    try std.testing.expectEqual(@as(u32, 128), P.prefillAvailChunkCap(4096, 2048, 1, 256, 0, k262 / 16, k262));
+
+    // Offload HRM hint lifts mixed chunk at 128K without exceeding mixed cap.
+    try std.testing.expectEqual(@as(u32, 320), P.prefillAvailChunkCapWithContext(
+        4096,
+        2048,
+        1,
+        256,
+        0,
+        k128 / 16,
+        k128,
+        0,
+        .{ .offload_active = true, .offload_prefetch_ratio = 320.0 },
+    ));
+
+    // planTwoPassStep records max_dec_kv_len and shrinks the eviction target for an arriving
+    // short prefill from 512 tok (32 blks) to 128 tok (8 blks); passing plan.max_dec_kv_len
+    // into prefillAvailChunkCapWithContext ensures the runtime cap matches even with ample free blocks.
+    var pool = MockPool{ .free_blocks = 0, .evictable_blocks = 64 };
+    const slots = [_]StepSlotView{
+        .{ .in_use = true, .req_id = 1, .is_prefill = true, .prompt_len = 4096, .processed_pos = 0, .seq_pos = 0, .owned_blocks = 0 },
+        .{ .in_use = true, .req_id = 2, .is_prefill = false, .prompt_len = k262, .processed_pos = k262, .seq_pos = k262, .owned_blocks = k262 / 16 + 1, .dec_lookahead = 1 },
+    };
+    const plan = P.planTwoPassStep(&slots, 512 * 1024, 2048, true, &pool);
+    try std.testing.expectEqual(@as(usize, 1), plan.n_dec);
+    try std.testing.expectEqual(@as(?usize, 0), plan.pf_index);
+    try std.testing.expectEqual(k262, plan.max_dec_kv_len);
+    try std.testing.expectEqual(@as(usize, 8), pool.evict_requested);
+    try std.testing.expectEqual(@as(u32, 128), P.prefillAvailChunkCapWithContext(
+        4096,
+        2048,
+        plan.n_dec,
+        256,
+        plan.reserved_dec_blocks,
+        0,
+        0,
+        plan.max_dec_kv_len,
+        .{},
+    ));
+
+    // planTwoPassStepWithOffload forwards the HRM hint into eviction sizing as well.
+    var off_pool = MockPool{ .free_blocks = 0, .evictable_blocks = 64 };
+    const off_slots = [_]StepSlotView{
+        .{ .in_use = true, .req_id = 1, .is_prefill = true, .prompt_len = k128 + 4096, .processed_pos = k128, .seq_pos = k128, .owned_blocks = k128 / 16 },
+        .{ .in_use = true, .req_id = 2, .is_prefill = false, .prompt_len = 64, .processed_pos = 64, .seq_pos = 64, .owned_blocks = 5, .dec_lookahead = 1 },
+    };
+    const off_plan = P.planTwoPassStepWithOffload(
+        &off_slots,
+        512 * 1024,
+        2048,
+        true,
+        &off_pool,
+        .{ .offload_active = true, .offload_prefetch_ratio = 320.0 },
+    );
+    try std.testing.expectEqual(@as(?usize, 0), off_plan.pf_index);
+    try std.testing.expectEqual(@as(usize, 20), off_pool.evict_requested); // 320 / 16 = 20 blocks
 }

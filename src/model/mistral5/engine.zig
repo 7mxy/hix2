@@ -2286,10 +2286,22 @@ pub const Mistral5Engine = struct {
     }
 
     pub const StepSlotView = TwoPassPlanner.StepSlotView;
+    pub const OffloadChunkHint = TwoPassPlanner.OffloadChunkHint;
     pub const StepPlan = M5StepPlanner.StepPlan;
     pub const prefillChunkTarget = M5StepPlanner.prefillChunkTarget;
     pub const prefillAvailChunkCap = M5StepPlanner.prefillAvailChunkCap;
+    pub const prefillAvailChunkCapWithContext = M5StepPlanner.prefillAvailChunkCapWithContext;
     pub const planTwoPassStep = M5StepPlanner.planTwoPassStep;
+    pub const planTwoPassStepWithOffload = M5StepPlanner.planTwoPassStepWithOffload;
+
+    fn offloadChunkHint(self: *const Mistral5Engine) OffloadChunkHint {
+        for (self.rn.ranks) |*rk| {
+            if (rk.w.expert_pager != null) {
+                return .{ .offload_active = true };
+            }
+        }
+        return .{};
+    }
 
     pub fn computeDecodeLookahead(
         active_mtp: bool,
@@ -2359,12 +2371,14 @@ pub const Mistral5Engine = struct {
                 return p.eng.evictRadixLru(target_blocks);
             }
         };
-        const plan = planTwoPassStep(
+        const offload_hint = self.offloadChunkHint();
+        const plan = planTwoPassStepWithOffload(
             slot_views[0..n_slots],
             self.cfg.max_seq_len,
             self.cfg.max_chunk,
             self.prefer_prefill,
             EngineKvPool{ .eng = self },
+            offload_hint,
         );
 
         var dec_slots: [max_batch_slots]*Slot = undefined;
@@ -2455,7 +2469,7 @@ pub const Mistral5Engine = struct {
             self.prefer_prefill = (pf_slot != null);
         } else if (pf_slot) |pf| {
             const pf_rem: u32 = @intCast(pf.prompt_len - pf.processed_pos);
-            const chunk_cap = prefillAvailChunkCap(
+            const chunk_cap = prefillAvailChunkCapWithContext(
                 pf_rem,
                 self.cfg.max_chunk,
                 n_dec,
@@ -2463,6 +2477,8 @@ pub const Mistral5Engine = struct {
                 plan.reserved_dec_blocks,
                 pf.seq.blocks.items.len,
                 pf.seq.pos,
+                plan.max_dec_kv_len,
+                offload_hint,
             );
             try self.runPrefillChunk(pf, chunk_cap);
             self.prefer_prefill = false;

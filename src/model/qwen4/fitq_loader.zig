@@ -18,6 +18,7 @@ const util = @import("util").common;
 const weights = @import("weights.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const fitq_common = @import("fitq_common.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
 
 pub const QuantBlobShard = fitq_common.QuantBlobShard;
 pub const sliceSignBits = fitq_common.sliceSignBits;
@@ -121,6 +122,30 @@ pub fn readFitqVramInfo(
     defer opened.ff.deinit();
     const src = Fitq1Source{ .ff = &opened.ff };
     return try fitq_common.readVramInfoFromSource(Fitq1Source, allocator, &src, &opened.mc, tp_world, v1_codec_opts);
+}
+
+pub fn estimateFitqStageWeightsVramBytes(
+    allocator: std.mem.Allocator,
+    fitq_path: []const u8,
+    mc: *const model_config.ModelConfig,
+    stage: pp_plan.StageSlice,
+    tp_world: u32,
+    host_embed: bool,
+    allow_hc_shard: bool,
+) !u64 {
+    var opened = try openFitqAndLoadConfig(allocator, fitq_path);
+    defer opened.ff.deinit();
+    const src = Fitq1Source{ .ff = &opened.ff };
+    return try fitq_common.estimateStageWeightsVramBytesFromSource(
+        Fitq1Source,
+        &src,
+        mc,
+        stage,
+        tp_world,
+        host_embed,
+        allow_hc_shard,
+        v1_codec_opts,
+    );
 }
 
 pub fn estimateServingVramFromFitqTp(

@@ -242,7 +242,12 @@ pub fn estimateStageWeightsVramBytes(
     host_embed: bool,
     allow_hc_shard: bool,
 ) !?u64 {
-    if (std.mem.endsWith(u8, pack_path, ".fitq") or isFitq2Pack(pack_path)) return null;
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) {
+        return try fitq_loader.estimateFitqStageWeightsVramBytes(allocator, pack_path, mc, stage, tp_world, host_embed, allow_hc_shard);
+    }
+    if (isFitq2Pack(pack_path)) {
+        return try fitq2_loader.estimateFitq2StageWeightsVramBytes(allocator, pack_path, mc, stage, tp_world, host_embed, allow_hc_shard);
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     const w: u32 = @max(@as(u32, 1), tp_world);

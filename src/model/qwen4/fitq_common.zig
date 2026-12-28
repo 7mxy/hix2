@@ -19,6 +19,7 @@ const types = @import("types.zig");
 const ngram = @import("ngram.zig");
 const util = @import("util").common;
 const weights = @import("weights.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
 
 pub const TILE_HW: u32 = fitq_loader_common.TILE_HW;
 pub const QuantBlobShard = fitq_loader_common.QuantBlobShard;
@@ -301,6 +302,27 @@ fn parseLayerIdx(nm: *const ModelNames, name: []const u8) ?usize {
     return std.fmt.parseInt(usize, rest[0..dot], 10) catch null;
 }
 
+pub fn recordBelongsToStage(nm: *const ModelNames, name: []const u8, stage: pp_plan.StageSlice) bool {
+    if (std.mem.eql(u8, name, nm.embedding) or
+        std.mem.eql(u8, name, "embed.row_i8") or
+        std.mem.eql(u8, name, "embed.row_scale"))
+    {
+        return stage.has_embed;
+    }
+    if (std.mem.eql(u8, name, nm.head) or
+        std.mem.startsWith(u8, name, "model.language_model.hyper_connection_mixer.") or
+        std.mem.eql(u8, name, "model.language_model.norm.weight") or
+        std.mem.eql(u8, name, "model.norm.weight") or
+        std.mem.startsWith(u8, name, "final_hc."))
+    {
+        return stage.has_head;
+    }
+    if (parseLayerIdx(nm, name)) |l| {
+        return stage.containsLayer(@intCast(l));
+    }
+    return true;
+}
+
 fn gdnQkvRowRanges(sh: types.Qwen4ShardingPlan) [3]QuantBlobShard.RowRange {
     return .{
         .{ .row_start = sh.gdn_q_row_off, .row_count = sh.k_dim_local },
@@ -375,10 +397,25 @@ pub fn estimateArenaBytes(
     load_mtp: bool,
     opts: CodecOptions,
 ) !u64 {
+    return estimateArenaBytesStage(SourceT, src, mc, sh, tp_world, offload_moe, load_mtp, opts, null);
+}
+
+pub fn estimateArenaBytesStage(
+    comptime SourceT: type,
+    src: *const SourceT,
+    mc: *const model_config.ModelConfig,
+    sh: types.Qwen4ShardingPlan,
+    tp_world: u32,
+    offload_moe: bool,
+    load_mtp: bool,
+    opts: CodecOptions,
+    stage_opt: ?pp_plan.StageSlice,
+) !u64 {
     const nm = try src.names();
     const w: u64 = @max(@as(u64, 1), tp_world);
     const h_kv: u64 = @max(@as(u64, 1), mc.num_key_value_heads);
     const h_kv_loc: u64 = @min(h_kv, @max(@as(u64, 1), sh.h_kv_local));
+    const stage_layers: u64 = if (stage_opt) |st| @intCast(st.layerCount()) else @as(u64, mc.num_hidden_layers);
     var sharded_sum: u64 = 0;
     var sharded_qsa_kv_sum: u64 = 0;
     var reencoded_local_sum: u64 = 0;
@@ -391,6 +428,9 @@ pub fn estimateArenaBytes(
     for (0..count) |ri| {
         const rec = src.recordMetaAt(ri);
         if (rec.skip_in_arena or rec.is_vision_or_table or isPleHostOnlyRecord(rec.name)) continue;
+        if (stage_opt) |st| {
+            if (!recordBelongsToStage(&nm, rec.name, st)) continue;
+        }
         const is_exp = isRoutedExpertRecord(&nm, rec);
         if (offload_moe and is_exp) continue;
 
@@ -465,13 +505,13 @@ pub fn estimateArenaBytes(
     const tp_sharded: u64 = (sharded_sum + w - 1) / w + qsa_kv_sharded + reencoded_local_sum;
     const shard_slack: u64 = if (w > 1) sharded_mats * 4096 + tp_sharded / 64 else sharded_mats * 512;
     const align_slack: u64 = (sharded_mats + replicated_mats) * 512;
-    const hc_i8_bytes: u64 = @as(u64, mc.num_hidden_layers) * 2 *
+    const hc_i8_bytes: u64 = stage_layers * 2 *
         (@as(u64, sh.hc_r_local) * @as(u64, mc.hc_count) * @as(u64, mc.hidden_size) +
             @as(u64, mc.hc_count) * @as(u64, sh.hc_h_local) * @as(u64, mc.hc_lowrank) + 512);
-    const desc_bytes: u64 = (sharded_mats + replicated_mats + @as(u64, mc.num_hidden_layers) * @as(u64, mc.n_routed_experts) * 2 + 64) * 128;
+    const desc_bytes: u64 = (sharded_mats + replicated_mats + stage_layers * @as(u64, mc.n_routed_experts) * 2 + 64) * 128;
     const out_signs_stride: u64 = std.mem.alignForward(u64, ((@as(u64, mc.hidden_size) + 31) / 32) * 4, 64);
     const w2_out_signs_bytes: u64 = if (offload_moe)
-        @as(u64, mc.num_hidden_layers) * (@as(u64, mc.n_routed_experts) * out_signs_stride + 256)
+        stage_layers * (@as(u64, mc.n_routed_experts) * out_signs_stride + 256)
     else
         0;
     const mtp_bytes: u64 = if (load_mtp)
@@ -479,6 +519,30 @@ pub fn estimateArenaBytes(
     else
         0;
     return replicated_sum + tp_sharded + shard_slack + align_slack + hc_i8_bytes + sign_bytes + desc_bytes + w2_out_signs_bytes + mtp_bytes + 8 * 1024 * 1024;
+}
+
+pub fn estimateStageWeightsVramBytesFromSource(
+    comptime SourceT: type,
+    src: *const SourceT,
+    mc: *const model_config.ModelConfig,
+    stage: pp_plan.StageSlice,
+    tp_world: u32,
+    host_embed: bool,
+    allow_hc_shard: bool,
+    opts: CodecOptions,
+) !u64 {
+    try weights.validateQwen4LoadInvariants(mc);
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const sh = try types.Qwen4ShardingPlan.initWithOptions(mc, w, 0, .{
+        .allow_hc_shard = allow_hc_shard,
+        .allow_moe_ep = false,
+    });
+    const emb_fitq_bytes: u64 = if (stage.has_embed and host_embed)
+        @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4
+    else
+        0;
+    const raw = try estimateArenaBytesStage(SourceT, src, mc, sh, w, false, false, opts, stage);
+    return raw -| emb_fitq_bytes;
 }
 
 pub fn readVramInfoFromSource(
@@ -702,10 +766,15 @@ pub fn loadQwen4WeightsFromSource(
     try mc.validateMoeTopkOverride();
 
     const offload_moe = cfg.moeOffloadEnabled();
+    const num_layers: usize = @intCast(mc.num_hidden_layers);
+    const stage = cfg.stage orelse pp_plan.StageSlice.fullModel(@intCast(num_layers));
+    try stage.validate(@intCast(num_layers));
+    const is_full_model = stage.isFullModel(@intCast(num_layers));
+    if (offload_moe and !is_full_model) return error.Unsupported;
     if (cfg.mtp_model_path != null) return error.UnsupportedQuantMethod;
     const has_mtp_in_src = hasMtpRecords(SourceT, src);
-    if (cfg.speculator_mode == .mtp and !has_mtp_in_src) return error.MissingMtpWeights;
-    const load_mtp = (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and has_mtp_in_src;
+    if (stage.has_head and cfg.speculator_mode == .mtp and !has_mtp_in_src) return error.MissingMtpWeights;
+    const load_mtp = is_full_model and (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and has_mtp_in_src;
     const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
     const allow_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
         !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
@@ -725,7 +794,6 @@ pub fn loadQwen4WeightsFromSource(
     }
 
     const nm = try src.names();
-    const num_layers: usize = @intCast(mc.num_hidden_layers);
     const offload_sizes = if (offload_moe)
         try measureOffloadLayoutSizes(SourceT, allocator, src, &mc, sh, opts, true)
     else
@@ -760,6 +828,7 @@ pub fn loadQwen4WeightsFromSource(
         const rec_n = src.recordCount();
         for (0..rec_n) |ri| {
             const rec = src.recordMetaAt(ri);
+            if (!recordBelongsToStage(&nm, rec.name, stage)) continue;
             if (std.mem.indexOf(u8, rec.name, ".ple.ple_embedding.ngram_embedding.shard_") != null) {
                 if (rec.direct_u8) |du| {
                     ple_total_bytes_est += du.u8_bytes.len + du.scale_bytes.len;
@@ -775,11 +844,11 @@ pub fn loadQwen4WeightsFromSource(
         (if (offload_moe and cfg.moe_offload_disk_path != null) @as(u64, 4) * 1024 * 1024 * 1024 else 0);
     const ple_mode_est = ngram.resolvePleStorageModeEx(cfg.ple_storage, ple_total_bytes_est, ple_reserved_ram_bytes);
 
-    const emb_fitq_bytes: u64 = if (cfg.host_embed)
+    const emb_fitq_bytes: u64 = if (stage.has_embed and cfg.host_embed)
         @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4
     else
         0;
-    const vram_bytes = (try estimateArenaBytes(SourceT, src, &mc, sh, tp_world, offload_moe, load_mtp, opts)) -| emb_fitq_bytes;
+    const vram_bytes = (try estimateArenaBytesStage(SourceT, src, &mc, sh, tp_world, offload_moe, load_mtp, opts, stage)) -| emb_fitq_bytes;
     var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
     errdefer weights_arena.deinit(device);
 
@@ -1515,28 +1584,39 @@ pub fn loadQwen4WeightsFromSource(
     defer ctx.sign_cache.deinit();
     errdefer if (ctx.host_embed_buf) |hb| device.freeMem(hb);
 
-    const emb = try ctx.uploadEmbed(nm.embedding);
-    const f_norm_name = try ctx.requireFirstRecord(&.{
-        "model.language_model.hyper_connection_mixer.hc_norm.weight",
-        "model.language_model.norm.weight",
-        "model.norm.weight",
-        "final_hc.norm",
-    });
-    const f_down_name = try ctx.requireFirstRecord(&.{
-        "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
-        "final_hc.down",
-    });
-    const f_up_name = try ctx.requireFirstRecord(&.{
-        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
-        "final_hc.up",
-    });
-    const final_hc_norm = try ctx.uploadExactOrConvertedF16(f_norm_name);
-    const final_hc_down = (try ctx.uploadHcProjectionWithI8(.down, f_down_name, false)).f16_slice;
-    const final_hc_up = (try ctx.uploadHcProjectionWithI8(.up, f_up_name, false)).f16_slice;
+    const empty_sl = arena_mod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
+    const emb: Ctx.EmbedSlices = if (stage.has_embed)
+        try ctx.uploadEmbed(nm.embedding)
+    else
+        .{ .i8_sl = empty_sl, .sc_sl = empty_sl };
 
-    const lm_head = try ctx.uploadMatrix(nm.head, mc.vocab_size, mc.hidden_size, false, .{
-        .row_shard = .{ .row_lo = sh.lm_block_lo * 64, .row_count = sh.vocab_local },
-    });
+    var final_hc_norm = empty_sl;
+    var final_hc_down = empty_sl;
+    var final_hc_up = empty_sl;
+    var lm_head = std.mem.zeroes(types.V5WeightHandle);
+    if (stage.has_head) {
+        const f_norm_name = try ctx.requireFirstRecord(&.{
+            "model.language_model.hyper_connection_mixer.hc_norm.weight",
+            "model.language_model.norm.weight",
+            "model.norm.weight",
+            "final_hc.norm",
+        });
+        const f_down_name = try ctx.requireFirstRecord(&.{
+            "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+            "final_hc.down",
+        });
+        const f_up_name = try ctx.requireFirstRecord(&.{
+            "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+            "final_hc.up",
+        });
+        final_hc_norm = try ctx.uploadExactOrConvertedF16(f_norm_name);
+        final_hc_down = (try ctx.uploadHcProjectionWithI8(.down, f_down_name, false)).f16_slice;
+        final_hc_up = (try ctx.uploadHcProjectionWithI8(.up, f_up_name, false)).f16_slice;
+
+        lm_head = try ctx.uploadMatrix(nm.head, mc.vocab_size, mc.hidden_size, false, .{
+            .row_shard = .{ .row_lo = sh.lm_block_lo * 64, .row_count = sh.vocab_local },
+        });
+    }
 
     var ple_disk = PleDiskState.init(allocator);
     var ple_fds_owned = false;
@@ -1558,6 +1638,21 @@ pub fn loadQwen4WeightsFromSource(
     var nbuf: [256]u8 = undefined;
 
     for (0..num_layers) |l| {
+        if (!stage.containsLayer(@intCast(l))) {
+            layers[l] = .{
+                .ple = null,
+                .ple_idx = 0,
+                .attn_hc = std.mem.zeroes(types.LayerHcWeights),
+                .mlp_hc = std.mem.zeroes(types.LayerHcWeights),
+                .attn = .{ .gdn = std.mem.zeroes(types.LayerGdnWeights) },
+                .sub_idx = 0,
+                .moe = std.mem.zeroes(types.LayerMoeWeights),
+            };
+            layers[l].moe.v7_w13 = null;
+            layers[l].moe.v7_w2 = null;
+            loaded_layers = l + 1;
+            continue;
+        }
         var lw: types.LayerWeights = undefined;
         lw.ple = null;
         lw.ple_idx = 0;
@@ -2067,4 +2162,108 @@ test "fitq_common.estimateArenaBytes budgets exact TP-replicated KV head fractio
     const est_with_kv = try estimateArenaBytes(MockSource, &src_kv, &mc, sh4, 4, false, false, opts);
     const est_empty = try estimateArenaBytes(MockSource, &src_empty, &mc, sh4, 4, false, false, opts);
     try std.testing.expect(est_with_kv - est_empty >= 2 * kv_sz);
+}
+
+test "fitq_common stage slicing partitions embed, layers, and head for PP=2" {
+    const MockSource = struct {
+        recs: []const RecordMeta,
+        pub fn names(_: *const @This()) !ModelNames {
+            return .{
+                .layers = "model.language_model.layers.",
+                .experts = "mlp.experts",
+                .embedding = "model.language_model.embed_tokens.weight",
+                .head = "lm_head.weight",
+            };
+        }
+        pub fn recordCount(self: *const @This()) usize {
+            return self.recs.len;
+        }
+        pub fn recordMetaAt(self: *const @This(), idx: usize) RecordMeta {
+            return self.recs[idx];
+        }
+        pub fn hasRecord(_: *const @This(), _: []const u8) bool {
+            return false;
+        }
+    };
+
+    const nm = ModelNames{
+        .layers = "model.language_model.layers.",
+        .experts = "mlp.experts",
+        .embedding = "model.language_model.embed_tokens.weight",
+        .head = "lm_head.weight",
+    };
+    const st0 = pp_plan.StageSlice{ .stage_idx = 0, .pp_world = 2, .layer_start = 0, .layer_end = 2, .has_embed = true, .has_head = false };
+    const st1 = pp_plan.StageSlice{ .stage_idx = 1, .pp_world = 2, .layer_start = 2, .layer_end = 4, .has_embed = false, .has_head = true };
+
+    try std.testing.expect(recordBelongsToStage(&nm, "model.language_model.embed_tokens.weight", st0));
+    try std.testing.expect(!recordBelongsToStage(&nm, "model.language_model.embed_tokens.weight", st1));
+    try std.testing.expect(!recordBelongsToStage(&nm, "lm_head.weight", st0));
+    try std.testing.expect(recordBelongsToStage(&nm, "lm_head.weight", st1));
+    try std.testing.expect(!recordBelongsToStage(&nm, "model.language_model.hyper_connection_mixer.hc_norm.weight", st0));
+    try std.testing.expect(recordBelongsToStage(&nm, "model.language_model.hyper_connection_mixer.hc_norm.weight", st1));
+    try std.testing.expect(recordBelongsToStage(&nm, "model.language_model.layers.0.mlp.experts.0.gate_up", st0));
+    try std.testing.expect(!recordBelongsToStage(&nm, "model.language_model.layers.0.mlp.experts.0.gate_up", st1));
+    try std.testing.expect(!recordBelongsToStage(&nm, "model.language_model.layers.3.self_attn.q_proj.weight", st0));
+    try std.testing.expect(recordBelongsToStage(&nm, "model.language_model.layers.3.self_attn.q_proj.weight", st1));
+    try std.testing.expect(recordBelongsToStage(&nm, "signs.h", st0));
+    try std.testing.expect(recordBelongsToStage(&nm, "signs.h", st1));
+
+    var mc = std.mem.zeroes(model_config.ModelConfig);
+    mc.arch = .qwen4_moe;
+    mc.hidden_size = 512;
+    mc.num_hidden_layers = 4;
+    mc.full_attention_interval = 4;
+    mc.num_attention_heads = 4;
+    mc.num_key_value_heads = 2;
+    mc.head_dim = 256;
+    mc.linear_num_key_heads = 4;
+    mc.linear_num_value_heads = 4;
+    mc.linear_key_head_dim = 128;
+    mc.linear_value_head_dim = 128;
+    mc.linear_conv_kernel_dim = 4;
+    mc.indexer_head_dim = 128;
+    mc.indexer_compress_ratio = 4;
+    mc.intermediate_size = 512;
+    mc.shared_expert_intermediate_size = 512;
+    mc.n_routed_experts = 4;
+    mc.num_experts_per_tok = 2;
+    mc.vocab_size = 1024;
+    mc.hc_count = 4;
+    mc.hc_lowrank = 64;
+    mc.hi2_rot_in = 128;
+    mc.hi2_blk_k = 128;
+    mc.quant_format = .fitq;
+
+    const opts = CodecOptions{
+        .plain8_code_id = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+        .max_rot_in = 128,
+        .max_rot_out = 128,
+        .scale_is_f32 = true,
+    };
+
+    const recs = [_]RecordMeta{
+        .{ .name = "model.language_model.embed_tokens.weight", .kind = .plain8, .role = "embedding", .rank = 2, .shape = .{ 1024, 512, 0, 0, 0, 0, 0, 0 }, .payload_bytes = 1024 * 512 },
+        .{ .name = "lm_head.weight", .kind = .plain8, .role = "head", .rank = 2, .shape = .{ 1024, 512, 0, 0, 0, 0, 0, 0 }, .payload_bytes = 1024 * 512 },
+        .{ .name = "model.language_model.layers.0.mlp.experts.0.gate_up", .kind = .plain8, .role = "experts", .is_expert_role = true, .rank = 2, .shape = .{ 1024, 512, 0, 0, 0, 0, 0, 0 }, .payload_bytes = 4 * 1024 * 1024 },
+        .{ .name = "model.language_model.layers.2.mlp.experts.0.gate_up", .kind = .plain8, .role = "experts", .is_expert_role = true, .rank = 2, .shape = .{ 1024, 512, 0, 0, 0, 0, 0, 0 }, .payload_bytes = 8 * 1024 * 1024 },
+    };
+    const src = MockSource{ .recs = &recs };
+    const sh1 = try types.Qwen4ShardingPlan.initWithOptions(&mc, 1, 0, .{ .allow_hc_shard = false, .allow_moe_ep = false });
+
+    const est_full = try estimateArenaBytesStage(MockSource, &src, &mc, sh1, 1, false, false, opts, null);
+    const est_st0 = try estimateArenaBytesStage(MockSource, &src, &mc, sh1, 1, false, false, opts, st0);
+    const est_st1 = try estimateArenaBytesStage(MockSource, &src, &mc, sh1, 1, false, false, opts, st1);
+
+    try std.testing.expect(est_st0 < est_full);
+    try std.testing.expect(est_st1 < est_full);
+    // Stage 1 owns the 8 MiB layer-2 tensor while stage 0 owns the 4 MiB layer-0 tensor.
+    try std.testing.expect(est_st1 > est_st0 + 3 * 1024 * 1024);
+
+    // host_embed only subtracts embedding VRAM on stage 0 (has_embed = true).
+    const st0_dev_emb = try estimateStageWeightsVramBytesFromSource(MockSource, &src, &mc, st0, 1, false, false, opts);
+    const st0_host_emb = try estimateStageWeightsVramBytesFromSource(MockSource, &src, &mc, st0, 1, true, false, opts);
+    const st1_dev_emb = try estimateStageWeightsVramBytesFromSource(MockSource, &src, &mc, st1, 1, false, false, opts);
+    const st1_host_emb = try estimateStageWeightsVramBytesFromSource(MockSource, &src, &mc, st1, 1, true, false, opts);
+    try std.testing.expect(st0_host_emb < st0_dev_emb);
+    try std.testing.expectEqual(st1_dev_emb, st1_host_emb);
 }

@@ -1275,11 +1275,6 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         return error.InvalidArgs;
     }
 
-    if (std.mem.endsWith(u8, pfp, ".fitq") or qwen4_runner.weights.isFitq2Pack(pfp)) {
-        try out.print("Error: FITQ / FITQ2 checkpoints are not yet supported with PP={d}; use a standard .hix2pack or PP=1\n", .{pp_w});
-        try out.flush();
-        return error.InvalidArgs;
-    }
     if (c.speculator_mode != .none and c.speculator_mode != .auto) {
         try out.print("Error: --speculator {s} is not supported with PP={d}; pass --speculator none\n", .{ @tagName(c.speculator_mode), pp_w });
         try out.flush();

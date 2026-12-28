@@ -1516,6 +1516,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         .{
             .max_chunk = q4_chunk,
             .micro_chunk = q4_chunk,
+            .mixed_micro_chunk = if (pp_w <= 2) pp_coord.DEFAULT_MIXED_MICRO_CHUNK else 0,
             .max_active_seqs = q4_max_seqs,
             .owns_stages = true,
             .owns_mesh = true,

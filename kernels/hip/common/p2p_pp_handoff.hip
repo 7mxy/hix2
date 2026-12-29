@@ -157,7 +157,7 @@ void hix2_pp_push_act(Hix2PpHandoffArgs args) {
         G_PTR(uint32_t) arrive_p = reinterpret_cast<G_PTR(uint32_t)>(args.local_arrive_va);
         const uint32_t prev = __hip_atomic_fetch_add(&arrive_p[p], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
         if (prev + 1u == n_blocks) {
-            __hip_atomic_store(&arrive_p[p], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&arrive_p[p], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             if (args.dst_flag_va != 0ull) {
                 G_PTR(uint32_t) flag_p = reinterpret_cast<G_PTR(uint32_t)>(args.dst_flag_va);
                 hix2_g_atomic_store_sys_u32(flag_p, args.seq);
@@ -216,6 +216,7 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
                 while (hix2_p2p_before(__hip_atomic_load(&wake_p[16u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT), args.seq)) {
                     if (++iter > 8u) __builtin_amdgcn_s_sleep(1);
                 }
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 const uint32_t ab_val = __hip_atomic_load(&wake_p[32u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                 if (ab_val != 0u && !hix2_p2p_before(ab_val, args.seq)) {
                     ab = 1u;

@@ -3225,7 +3225,12 @@ fn submitRoutedMoeHi2V7Grouped(
         }
     }
 
-    const max_tiles: u32 = types.moeMaxCtas(pairs, n_exp, 16);
+    const use_bm64: bool = pairs >= @as(u32, n_exp) * 24 and
+        kv7.moe_gemm_nax_w13_bm64 != null and
+        kv7.moe_gemm_nax_w2_unrot128_bm64 != null and
+        ((2 * inter) % 64 == 0);
+    const nax_tile_bm: u32 = if (use_bm64) 64 else 16;
+    const max_tiles: u32 = types.moeMaxCtas(pairs, n_exp, nax_tile_bm);
     const can_nax_prefill: bool = blk: {
         if (pairs < 64 or n_exp > 512 or top_k == 0) break :blk false;
         if (kv7.moe_gemm_nax_w13 == null or kv7.moe_gemm_nax_w2_unrot128 == null) break :blk false;
@@ -3248,7 +3253,7 @@ fn submitRoutedMoeHi2V7Grouped(
                 .m_tokens = m_tok_sort,
                 .top_k = top_k,
                 .expert_mod = n_exp,
-                .tile_bm = 16,
+                .tile_bm = nax_tile_bm,
             };
             try self.device.submitKernelEx(rk.q, rk.k.moe_sort_tiles_1cta, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
 
@@ -3271,7 +3276,11 @@ fn submitRoutedMoeHi2V7Grouped(
                 .flags = abi.HIX2_HI2V7_USE_SLC_BIT | w13_dedup_flag,
                 .pad0 = 0,
             };
-            try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13.?, .{ (2 * inter) / 32, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
+            if (use_bm64) {
+                try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13_bm64.?, .{ (2 * inter) / 64, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
+            } else {
+                try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13.?, .{ (2 * inter) / 32, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
+            }
 
             // 3. Batched w2 fused SwiGLU + FWHT + int8 quantization.
             const fw2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
@@ -3309,7 +3318,8 @@ fn submitRoutedMoeHi2V7Grouped(
                 .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
                 .pad0 = 0,
             };
-            try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w2_unrot128.?, .{ H / 128, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w2_nax), null, q_pipe);
+            const w2_nax_kern = if (use_bm64) kv7.moe_gemm_nax_w2_unrot128_bm64.? else kv7.moe_gemm_nax_w2_unrot128.?;
+            try self.device.submitKernelEx(rk.q, w2_nax_kern, .{ H / 128, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w2_nax), null, q_pipe);
             return;
         }
     }

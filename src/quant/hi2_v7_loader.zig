@@ -152,6 +152,8 @@ pub const Hi2V7Kernels = struct {
     moe_gemm_sorted_wmma_bm128_unrot128: ?hal.KernelDesc = null,
     moe_gemm_nax_w13: ?hal.KernelDesc = null,
     moe_gemm_nax_w2_unrot128: ?hal.KernelDesc = null,
+    moe_gemm_nax_w13_bm64: ?hal.KernelDesc = null,
+    moe_gemm_nax_w2_unrot128_bm64: ?hal.KernelDesc = null,
     dev_idx: u32 = 0,
     is_metal: bool,
     is_rdna3: bool = false,
@@ -230,6 +232,8 @@ pub const Hi2V7Kernels = struct {
         const moe_gemm_sorted_wmma_bm128_unrot128 = if (is_rdna3) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128_unrot128") catch null else null;
         const moe_gemm_nax_w13 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_nax_w13") catch null else null;
         const moe_gemm_nax_w2_unrot128 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128") catch null else null;
+        const moe_gemm_nax_w13_bm64 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_nax_w13_bm64") catch null else null;
+        const moe_gemm_nax_w2_unrot128_bm64 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128_bm64") catch null else null;
         const gemm_plain8_nax_32x64 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_nax_32x64") catch null else null;
         return .{
             .decode_to_i8 = try device.getKernel(v7_mod, "hix2_v7_decode_to_i8"),
@@ -290,6 +294,8 @@ pub const Hi2V7Kernels = struct {
             .moe_gemm_sorted_wmma_bm128_unrot128 = moe_gemm_sorted_wmma_bm128_unrot128,
             .moe_gemm_nax_w13 = moe_gemm_nax_w13,
             .moe_gemm_nax_w2_unrot128 = moe_gemm_nax_w2_unrot128,
+            .moe_gemm_nax_w13_bm64 = moe_gemm_nax_w13_bm64,
+            .moe_gemm_nax_w2_unrot128_bm64 = moe_gemm_nax_w2_unrot128_bm64,
             .dev_idx = dev_idx,
             .is_metal = is_metal,
             .is_rdna3 = is_rdna3,

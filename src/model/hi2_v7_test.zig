@@ -38,6 +38,11 @@ const Hi2V7Kernels = struct {
     gemm_w4nl_perm: hal.KernelDesc,
     gemm_mxfp_e2m1_k2: hal.KernelDesc,
     gemm_mxfp_e2m1_k3: hal.KernelDesc,
+    gemm_v6_tri: ?hal.KernelDesc = null,
+    gemm_v6_p3sum: ?hal.KernelDesc = null,
+    gemm_plain8: ?hal.KernelDesc = null,
+    gemm_plain8_bm64: ?hal.KernelDesc = null,
+    gemm_p3tri_bm64: ?hal.KernelDesc = null,
     apply_epilogue: hal.KernelDesc,
 
     fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !Hi2V7Kernels {
@@ -51,6 +56,11 @@ const Hi2V7Kernels = struct {
             .gemm_w4nl_perm = try device.getKernel(mod, "hix2_v7_gemm_w4nl_perm"),
             .gemm_mxfp_e2m1_k2 = try device.getKernel(mod, "hix2_v7_gemm_mxfp_e2m1_k2"),
             .gemm_mxfp_e2m1_k3 = try device.getKernel(mod, "hix2_v7_gemm_mxfp_e2m1_k3"),
+            .gemm_v6_tri = device.getKernel(mod, "hix2_v7_gemm_v6_tri") catch null,
+            .gemm_v6_p3sum = device.getKernel(mod, "hix2_v7_gemm_v6_p3sum") catch null,
+            .gemm_plain8 = device.getKernel(mod, "hix2_v7_gemm_plain8") catch null,
+            .gemm_plain8_bm64 = device.getKernel(mod, "hix2_v7_gemm_plain8_sdot4_bm64_bn64") catch null,
+            .gemm_p3tri_bm64 = device.getKernel(mod, "hix2_v7_gemm_p3tri_sdot4_bm64_bn64") catch null,
             .apply_epilogue = try device.getKernel(mod, "hix2_v7_apply_epilogue"),
         };
     }
@@ -586,6 +596,101 @@ pub fn runTestHi2V7(
             return error.VerificationFailed;
         }
         try out.print("  [PASS] apply_epilogue: f32={e:.2} f16={e:.2}\n", .{ epi_f32_err, epi_f16_err });
+    }
+
+    // 5. RDNA bm64_bn64 sdot4 parity & speedup microbench (plain8 + all 7 p3tri codecs, AoS & SoA, k_out=4).
+    if (!is_metal and k.gemm_plain8_bm64 != null and k.gemm_p3tri_bm64 != null) {
+        const bm_m: u32 = 256;
+        const bm_n: u32 = 1024;
+        const bm_k: u32 = 1024;
+        const bm_mark = arena.mark();
+        defer arena.reset(bm_mark);
+
+        const bm_xi8_h = try allocator.alloc(i8, @as(usize, bm_m) * bm_k);
+        defer allocator.free(bm_xi8_h);
+        const bm_xsc_h = try allocator.alloc(f32, bm_m);
+        defer allocator.free(bm_xsc_h);
+        const bm_xraw_h = try allocator.alloc(f32, @as(usize, bm_m) * bm_k);
+        defer allocator.free(bm_xraw_h);
+        const bm_ref_h = try allocator.alloc(f32, @as(usize, bm_m) * bm_n);
+        defer allocator.free(bm_ref_h);
+        const bm_got_h = try allocator.alloc(f32, @as(usize, bm_m) * bm_n);
+        defer allocator.free(bm_got_h);
+        for (0..bm_m) |mi| {
+            bm_xsc_h[mi] = 0.015625 + @as(f32, @floatFromInt(mi % 7)) * 0.00390625;
+            for (0..bm_k) |ki| {
+                const v: i32 = @as(i32, @intCast((mi * 37 + ki * 13 + 7) % 19)) - 9;
+                bm_xi8_h[mi * bm_k + ki] = @intCast(v);
+                bm_xraw_h[mi * bm_k + ki] = @as(f32, @floatFromInt(v)) * 0.03125;
+            }
+        }
+        const bm_xi8_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bm_xi8_h), 256);
+        const bm_xsc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bm_xsc_h), 256);
+        const bm_xraw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bm_xraw_h), 256);
+        const bm_out_ref_d = try arena.alloc(@as(usize, bm_m) * bm_n * 4, 256);
+        const bm_out_got_d = try arena.alloc(@as(usize, bm_m) * bm_n * 4, 256);
+
+        const bm_cases = [_]struct { cid: u8, name: []const u8, is_soa: bool, seed: u32 }{
+            .{ .cid = 23, .name = "plain8_aos", .is_soa = false, .seed = 0x501 },
+            .{ .cid = 5, .name = "cid5_aos", .is_soa = false, .seed = 0x502 },
+            .{ .cid = 6, .name = "cid6_soa", .is_soa = true, .seed = 0x503 },
+            .{ .cid = 9, .name = "cid9_aos", .is_soa = false, .seed = 0x504 },
+            .{ .cid = 10, .name = "cid10_aos", .is_soa = false, .seed = 0x505 },
+            .{ .cid = 10, .name = "cid10_soa", .is_soa = true, .seed = 0x506 },
+            .{ .cid = 17, .name = "cid17_aos", .is_soa = false, .seed = 0x507 },
+            .{ .cid = 18, .name = "cid18_soa", .is_soa = true, .seed = 0x508 },
+            .{ .cid = 38, .name = "cid38_aos", .is_soa = false, .seed = 0x509 },
+        };
+        const iters: usize = 8;
+        for (bm_cases) |bc| {
+            const cmark = arena.mark();
+            defer arena.reset(cmark);
+            var sc = try buildAndUploadCase(c, bc.cid, bm_n, bm_k, bc.is_soa, 0, false, bc.seed);
+            defer sc.deinit(allocator);
+            const ref_k: hal.KernelDesc = switch (bc.cid) {
+                23 => k.gemm_plain8.?,
+                5, 6, 9, 10 => k.gemm_v6_tri.?,
+                else => k.gemm_v6_p3sum.?,
+            };
+            const opt_k: hal.KernelDesc = if (bc.cid == 23) k.gemm_plain8_bm64.? else k.gemm_p3tri_bm64.?;
+            const ref_args = abi.Hix2Hi2V7MatmulArgs{
+                .x_i8_va = bm_xi8_d.va,
+                .x_sc_va = bm_xsc_d.va,
+                .x_raw_va = bm_xraw_d.va,
+                .desc_va = sc.desc_va,
+                .out_va = bm_out_ref_d.va,
+                .m_tokens = bm_m,
+                .out_stride = bm_n,
+                .x_stride = bm_k,
+                .x_raw_stride = bm_k,
+                .flags = abi.HIX2_HI2V7_OUT_F32_BIT | abi.HIX2_HI2V7_X_RAW_F32_BIT,
+                ._pad0 = 0,
+            };
+            var opt_args = ref_args;
+            opt_args.out_va = bm_out_got_d.va;
+            const ref_grid: [3]u32 = .{ bm_n / 16, (bm_m + 3) / 4, 1 };
+            const opt_grid: [3]u32 = .{ (bm_n + 63) / 64, (bm_m + 63) / 64, 1 };
+            try launch(c, ref_k, ref_grid, .{ 32, 1, 1 }, ref_args);
+            try launch(c, opt_k, opt_grid, .{ 256, 1, 1 }, opt_args);
+            try arena.copyOut(device, std.mem.sliceAsBytes(bm_ref_h), bm_out_ref_d);
+            try arena.copyOut(device, std.mem.sliceAsBytes(bm_got_h), bm_out_got_d);
+            const err = maxAbsDiff(bm_got_h, bm_ref_h);
+            if (err > 1e-3) {
+                try out.print("[FAIL] bm64_bn64 {s}: max_abs={e:.3}\n", .{ bc.name, err });
+                return error.VerificationFailed;
+            }
+            const t_ref0 = std.Io.Clock.awake.now(c.io).nanoseconds;
+            for (0..iters) |_| try launch(c, ref_k, ref_grid, .{ 32, 1, 1 }, ref_args);
+            const t_ref1 = std.Io.Clock.awake.now(c.io).nanoseconds;
+            const t_opt0 = std.Io.Clock.awake.now(c.io).nanoseconds;
+            for (0..iters) |_| try launch(c, opt_k, opt_grid, .{ 256, 1, 1 }, opt_args);
+            const t_opt1 = std.Io.Clock.awake.now(c.io).nanoseconds;
+            const us_ref = @as(f64, @floatFromInt(t_ref1 - t_ref0)) / (@as(f64, @floatFromInt(iters)) * 1000.0);
+            const us_opt = @as(f64, @floatFromInt(t_opt1 - t_opt0)) / (@as(f64, @floatFromInt(iters)) * 1000.0);
+            try out.print("  [PASS] bm64_bn64 {s:<10}: max_abs={e:.2} untiled={d:.1}us bm64={d:.1}us speedup={d:.2}x\n", .{
+                bc.name, err, us_ref, us_opt, us_ref / us_opt,
+            });
+        }
     }
 
     try out.print("[PASS] hi2-v7 ({s}) 9/9 kernel parity tests passed\n", .{if (is_metal) "Metal" else "RDNA"});

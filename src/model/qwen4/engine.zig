@@ -33,6 +33,7 @@ const glp_runtime = @import("../glp_runtime.zig");
 const hi2_v6_twopass = @import("../hi2_v6_twopass.zig");
 const weights = @import("weights.zig");
 const fitq2_loader = @import("fitq2_loader.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 
 fn isFitqAnyPath(pack_path: []const u8) bool {
     if (std.mem.endsWith(u8, pack_path, ".fitq")) return true;
@@ -348,6 +349,7 @@ pub const Qwen4Engine = struct {
     verify_mega_worker: ?megakernel.Qwen4VerifyMegaWorker = null,
     peer_mega_workers: [abi.HIX2_TP_MAX_WORLD - 1]?megakernel.Qwen4MegaWorker = @splat(null),
     peer_verify_mega_workers: [abi.HIX2_TP_MAX_WORLD - 1]?megakernel.Qwen4VerifyMegaWorker = @splat(null),
+    hi2v7_mega_desc_arenas: [abi.HIX2_TP_MAX_WORLD]?arena_mod.VramArena = @splat(null),
     vision: ?vision_mod.Qwen4Vision = null,
     vcn_ctx: ?vcn.VcnContext = null,
     vcn_pool: ?vcn_pool_mod.VcnVisionPool = null,
@@ -420,6 +422,7 @@ pub const Qwen4Engine = struct {
         @hasField(megakernel.BuildConfig, "is_v6") or
         @hasField(megakernel.LayerBuildInput, "is_v6");
     pub const MEGA_SUPPORTS_FITQ2: bool = @hasDecl(megakernel, "SUPPORTS_FITQ2");
+    pub const MEGA_SUPPORTS_HI2_V7: bool = @hasDecl(megakernel, "SUPPORTS_HI2_V7");
 
     const FITQ2_MEGA_V4_MASK: u32 =
         (((@as(u32, 1) << 7) - 1) << abi.HIX2_FITQ_CODE_FQ1P75) |
@@ -430,7 +433,182 @@ pub const Qwen4Engine = struct {
         if (mc.quant_format == .hi2_v5_0) return true;
         if (MEGA_SUPPORTS_HI2_V6 and mc.quant_format.isHi2V6()) return true;
         if (MEGA_SUPPORTS_FITQ2 and mc.quant_format == .fitq) return true;
+        if (MEGA_SUPPORTS_HI2_V7 and mc.quant_format == .hi2_v7_0) return true;
         return false;
+    }
+
+    fn hi2v7CidMegaEligible(cid: u8) bool {
+        return switch (cid) {
+            5, 6, 9, 10, 17, 18, 38,
+            abi.HIX2_HI2V7_CID_PLAIN8,
+            abi.HIX2_HI2V7_CID_W4NL_PERM,
+            abi.HIX2_HI2V7_CID_MXFP_E2M1_K2,
+            abi.HIX2_HI2V7_CID_MXFP_E2M1_K3,
+            abi.HIX2_HI2V7_CID_DRAFT_U2,
+            => true,
+            else => false,
+        };
+    }
+
+    fn hi2v7MatMegaEligible(m: hi2_v7_loader.Hi2V7Mat, is_expert: bool, allow_outlier: bool, label: []const u8) bool {
+        if (!hi2v7CidMegaEligible(m.uniform_cid)) {
+            std.log.warn("hi2v7 verify_mega skip {s}: unsupported cid={d}", .{ label, m.uniform_cid });
+            return false;
+        }
+        if ((m.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: HAS_CB3", .{label});
+            return false;
+        }
+        if (is_expert and (m.flags & abi.HIX2_HI2V7_FLAG_HAS_W4NL_LUT) != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: expert HAS_W4NL_LUT", .{label});
+            return false;
+        }
+        if (!allow_outlier and m.k_out != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: k_out={d}", .{ label, m.k_out });
+            return false;
+        }
+        if (m.blk_k != 0 and m.exp_u4_va != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: blk_k={d} exp_u4!=0", .{ label, m.blk_k });
+            return false;
+        }
+        if (m.rot_in > 128 or (m.rot_out != 1 and m.rot_out != 128)) {
+            std.log.warn("hi2v7 verify_mega skip {s}: rot_in={d} rot_out={d}", .{ label, m.rot_in, m.rot_out });
+            return false;
+        }
+        if (m.cols == 0 or m.rows == 0) return false;
+        if ((m.cols & 127) != 0 or (m.rows & 15) != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: unaligned {d}x{d}", .{ label, m.rows, m.cols });
+            return false;
+        }
+        if (m.rot_out == 128 and (m.rows & 127) != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: rot_out=128 rows={d}", .{ label, m.rows });
+            return false;
+        }
+        if (m.col_off != 0 or m.row_off != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: col_off={d} row_off={d}", .{ label, m.col_off, m.row_off });
+            return false;
+        }
+        if (m.rot_out == 128 and (m.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m.post_unrot_scale_va == 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: missing post_unrot_scale_va", .{label});
+            return false;
+        }
+        if (m.inv_col_scale_va != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: inv_col_scale_va!=0", .{label});
+            return false;
+        }
+        return true;
+    }
+
+    fn hi2v7HandleMegaEligible(vh: *const types.V5WeightHandle, label: []const u8) bool {
+        if (!vh.isV7()) return false;
+        const m7 = vh.v7_mat0 orelse return false;
+        return hi2v7MatMegaEligible(m7, false, false, label);
+    }
+
+    fn hi2v7RankMegaEligible(rw: *const weights.Qwen4Weights) bool {
+        if (!hi2v7HandleMegaEligible(&rw.lm_head, "lm_head")) return false;
+        for (rw.layers) |*lw| {
+            switch (lw.attn) {
+                .gdn => |*gw| {
+                    if (!hi2v7HandleMegaEligible(&gw.qkv, "gdn.qkv")) return false;
+                    if (!hi2v7HandleMegaEligible(&gw.z, "gdn.z")) return false;
+                    if (!hi2v7HandleMegaEligible(&gw.out, "gdn.out")) return false;
+                },
+                .qsa => |*qw| {
+                    if (!hi2v7HandleMegaEligible(&qw.q, "qsa.q")) return false;
+                    if (!hi2v7HandleMegaEligible(&qw.k, "qsa.k")) return false;
+                    if (!hi2v7HandleMegaEligible(&qw.v, "qsa.v")) return false;
+                    if (!hi2v7HandleMegaEligible(&qw.o, "qsa.o")) return false;
+                },
+            }
+            const e13 = lw.moe.v7_w13 orelse return false;
+            const e2 = lw.moe.v7_w2 orelse return false;
+            if (e13.len == 0 or e13.len != e2.len) return false;
+            for (e13) |m13| {
+                if (m13.desc_va == 0) continue;
+                if (!hi2v7MatMegaEligible(m13, true, true, "moe.w13")) return false;
+            }
+            for (e2) |m2| {
+                if (m2.desc_va == 0) continue;
+                if (!hi2v7MatMegaEligible(m2, true, false, "moe.w2")) return false;
+            }
+            if (!hi2v7HandleMegaEligible(&lw.moe.sh_gate, "moe.sh_gate")) return false;
+            if (!hi2v7HandleMegaEligible(&lw.moe.sh_up, "moe.sh_up")) return false;
+            if (!hi2v7HandleMegaEligible(&lw.moe.sh_down, "moe.sh_down")) return false;
+        }
+        return true;
+    }
+
+    fn supportsHi2V7Megakernel(self: *const Qwen4Engine) bool {
+        if (!MEGA_SUPPORTS_HI2_V7 or !self.w.has_hi2v7) return true;
+        const world: usize = @as(usize, @intCast(@max(@as(u32, 1), self.tp_world)));
+        for (0..world) |r| {
+            const rw = if (r == 0) &self.w else blk_pr: {
+                if (r - 1 >= self.peer_ranks.len) return false;
+                break :blk_pr &self.peer_ranks[r - 1].w;
+            };
+            if (!hi2v7RankMegaEligible(rw)) return false;
+        }
+        return true;
+    }
+
+    fn makeHi2V7MegaDesc(m: hi2_v7_loader.Hi2V7Mat, lut_words: [4]u32) abi.Hix2Hi2V7Desc {
+        const outer_svh_post = (m.rot_out == 128 and (m.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0);
+        return .{
+            .codes_va = m.codes_va,
+            .row_scale_va = if (outer_svh_post) m.post_unrot_scale_va else m.row_scale_va,
+            .qad_scale_mult_va = if (outer_svh_post) 0 else m.qad_scale_mult_va,
+            .exp_u4_va = m.exp_u4_va,
+            .out_idx_va = m.out_idx_va,
+            .out_w_va = m.out_w_va,
+            .out_scale_va = m.out_scale_va,
+            .draft_scale_va = m.draft_scale_va,
+            .draft_zp_va = m.draft_zp_va,
+            .w4nl_lut_words = lut_words,
+            .r_total = m.rows,
+            .k_cols = m.cols,
+            .n_words = m.n_words,
+            .flags = m.flags,
+            .blk_k = m.blk_k,
+            .rot_in = m.rot_in,
+            .rot_out = m.rot_out,
+            .k_out = m.k_out,
+            .uniform_cid = m.uniform_cid,
+            .tile_order = abi.HIX2_HI2V7_TILE_ORDER_INPUT_MAJOR,
+            .col_seed = m.col_seed,
+            .row_seed = m.row_seed,
+            ._pad0 = 0,
+        };
+    }
+
+    fn uploadHi2V7MegaDescSlice(
+        device: hal.DeviceHAL,
+        arena: *arena_mod.VramArena,
+        vh: *const types.V5WeightHandle,
+    ) !u64 {
+        const m = vh.v7_mat0.?;
+        const d = makeHi2V7MegaDesc(m, m.w4nl_lut_words);
+        return (try arena.allocUpload(device, std.mem.asBytes(&d), 256)).va;
+    }
+
+    fn uploadHi2V7MegaExpertArray(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        arena: *arena_mod.VramArena,
+        mats: []const hi2_v7_loader.Hi2V7Mat,
+        ep_world: u32,
+    ) !u64 {
+        const eff_ep: usize = if (ep_world > 1) @intCast(ep_world) else 1;
+        if (mats.len == 0 or mats.len % eff_ep != 0) return error.InvalidMoeEpExpertCount;
+        const n_local = mats.len / eff_ep;
+        const descs = try allocator.alloc(abi.Hix2Hi2V7Desc, n_local);
+        defer allocator.free(descs);
+        @memset(descs, std.mem.zeroes(abi.Hix2Hi2V7Desc));
+        for (mats, 0..) |m, e| {
+            if (m.desc_va == 0) continue;
+            descs[e / eff_ep] = makeHi2V7MegaDesc(m, m.w4nl_lut_words);
+        }
+        return (try arena.allocUpload(device, std.mem.sliceAsBytes(descs), 256)).va;
     }
 
     fn fitq2HandleMegaEligible(vh: *const types.V5WeightHandle) bool {
@@ -524,7 +702,7 @@ pub const Qwen4Engine = struct {
         const lm_head_mega_ok = !self.w.useVocabHead(&self.k) and
             (self.w.vocab_lm_head == null or self.w.vocab_lm_head.?.has_dense_fallback);
         return self.cfg.enable_megakernel and
-            !self.w.has_hi2v7 and
+            (!self.w.has_hi2v7 or (MEGA_SUPPORTS_HI2_V7 and self.supportsHi2V7Megakernel())) and
             lm_head_mega_ok and
             (self.tp_world == 1 or (MEGA_SUPPORTS_TP and self.tp_group != null)) and
             supportsQuantForMegakernel(&self.w.mc) and
@@ -604,8 +782,8 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn supportsVerifyMegakernelForSlot(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, m_tokens: usize) bool {
-        const is_v6_or_fitq2 = self.w.mc.quant_format.isHi2V6() or (self.w.mc.quant_format == .fitq and self.w.mc.quant_version == 2);
-        const max_m: usize = if (self.dflash2 != null or (self.mtp != null and is_v6_or_fitq2)) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
+        const is_v6_v7_or_fitq2 = self.w.mc.quant_format.isHi2V6() or self.w.has_hi2v7 or (self.w.mc.quant_format == .fitq and self.w.mc.quant_version == 2);
+        const max_m: usize = if (self.dflash2 != null or (self.mtp != null and is_v6_v7_or_fitq2)) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
         const uniq_aux_layers = blk_df: {
             if (self.dflash2 == null) break :blk_df true;
             const n_aux: usize = self.dflash2_num_aux;
@@ -1634,13 +1812,30 @@ pub const Qwen4Engine = struct {
         else
             false;
         const is_fitq2 = self.w.lm_head.isFitq2();
-        const is_v6 = (!is_fitq2) and mc.quant_format.isHi2V6();
+        const is_hi2v7 = (!is_fitq2) and self.w.has_hi2v7;
+        const is_v6 = (!is_fitq2) and (!is_hi2v7) and mc.quant_format.isHi2V6();
         const is_tp = (self.tp_world > 1);
         errdefer self.deinitMegaWorkers(true);
 
         for (0..w) |r| {
             const rk = self.rankAt(r);
             const sh = rk.w.sh;
+            var v7_lm_desc_va: u64 = rk.w.lm_head.descs.va;
+            if (is_hi2v7) {
+                var n_descs: usize = 1; // lm_head
+                for (rk.w.layers) |*lw| {
+                    n_descs += switch (lw.attn) {
+                        .gdn => 3,
+                        .qsa => 4,
+                    };
+                    n_descs += 3; // sh_gate, sh_up, sh_down
+                    n_descs += (lw.moe.v7_w13.?.len + lw.moe.v7_w2.?.len);
+                }
+                const desc_align: usize = 256;
+                const arena_bytes: usize = n_descs * std.mem.alignForward(usize, @sizeOf(abi.Hix2Hi2V7Desc), desc_align) + 4096;
+                self.hi2v7_mega_desc_arenas[r] = try arena_mod.VramArena.init(self.device, rk.dev_idx, arena_bytes, self.weightsMemKind());
+                v7_lm_desc_va = try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &rk.w.lm_head);
+            }
             for (rk.w.layers, 0..) |*lw, l| {
                 const ple_in: ?megakernel.PleLayerInput = if (lw.ple) |*pw| .{
                     .ple_idx = @intCast(lw.ple_idx),
@@ -1653,9 +1848,9 @@ pub const Qwen4Engine = struct {
                 } else null;
                 const attn_in: megakernel.AttnInput = switch (lw.attn) {
                     .gdn => |*gw| .{ .gdn = .{
-                        .qkv_descs_va = gw.qkv.descs.va,
-                        .z_descs_va = gw.z.descs.va,
-                        .out_descs_va = gw.out.descs.va,
+                        .qkv_descs_va = if (is_hi2v7) try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &gw.qkv) else gw.qkv.descs.va,
+                        .z_descs_va = if (is_hi2v7) try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &gw.z) else gw.z.descs.va,
+                        .out_descs_va = if (is_hi2v7) try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &gw.out) else gw.out.descs.va,
                         .in_proj_a_va = gw.in_proj_a.va,
                         .in_proj_b_va = gw.in_proj_b.va,
                         .conv1d_va = gw.conv1d.va,
@@ -1671,10 +1866,10 @@ pub const Qwen4Engine = struct {
                         else
                             0;
                         break :blk_qsa .{ .qsa = .{
-                            .q_descs_va = qw.q.descs.va,
-                            .k_descs_va = qw.k.descs.va,
-                            .v_descs_va = qw.v.descs.va,
-                            .o_descs_va = qw.o.descs.va,
+                            .q_descs_va = if (is_hi2v7) try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &qw.q) else qw.q.descs.va,
+                            .k_descs_va = if (is_hi2v7) try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &qw.k) else qw.k.descs.va,
+                            .v_descs_va = if (is_hi2v7) try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &qw.v) else qw.v.descs.va,
+                            .o_descs_va = if (is_hi2v7) try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &qw.o) else qw.o.descs.va,
                             .q_norm_va = qw.q_norm.va,
                             .k_norm_va = qw.k_norm.va,
                             .idx_qk_va = qw.idx_qk.va,
@@ -1729,14 +1924,14 @@ pub const Qwen4Engine = struct {
                     .attn = attn_in,
                     .moe = .{
                         .gate_va = lw.moe.gate.va,
-                        .w13_descs_va = lw.moe.w13.descs.va,
-                        .w2_descs_va = lw.moe.w2.descs.va,
+                        .w13_descs_va = if (is_hi2v7) try uploadHi2V7MegaExpertArray(self.allocator, self.device, &self.hi2v7_mega_desc_arenas[r].?, lw.moe.v7_w13.?, if (rk.w.sh.moe_ep) rk.w.sh.moe_ep_world else 1) else lw.moe.w13.descs.va,
+                        .w2_descs_va = if (is_hi2v7) try uploadHi2V7MegaExpertArray(self.allocator, self.device, &self.hi2v7_mega_desc_arenas[r].?, lw.moe.v7_w2.?, if (rk.w.sh.moe_ep) rk.w.sh.moe_ep_world else 1) else lw.moe.w2.descs.va,
                         .w13_needs_pair_quant = lw.moe.w13.needs_pair_quant,
                         .w13_part_off = lw.moe.w13_part_off,
                         .sh_gate_w_va = lw.moe.sh_gate_w.va,
-                        .sh_gate_descs_va = lw.moe.sh_gate.descs.va,
-                        .sh_up_descs_va = lw.moe.sh_up.descs.va,
-                        .sh_down_descs_va = lw.moe.sh_down.descs.va,
+                        .sh_gate_descs_va = if (is_hi2v7) try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &lw.moe.sh_gate) else lw.moe.sh_gate.descs.va,
+                        .sh_up_descs_va = if (is_hi2v7) try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &lw.moe.sh_up) else lw.moe.sh_up.descs.va,
+                        .sh_down_descs_va = if (is_hi2v7) try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &lw.moe.sh_down) else lw.moe.sh_down.descs.va,
                     },
                 };
             }
@@ -1774,7 +1969,9 @@ pub const Qwen4Engine = struct {
                 .{ 0, 0 };
             const p2p_va: u64 = if (self.tp_group) |*tg| tg.state_vas[r] else 0;
 
-            const mega_k = if (is_fitq2) blk_f2: {
+            const mega_k = if (is_hi2v7)
+                std.mem.zeroes(hal.KernelDesc)
+            else if (is_fitq2) blk_f2: {
                 const k = if (is_tp) rk.k.decode_megakernel_fitq2_tp else rk.k.decode_megakernel_fitq2;
                 if (k.symbol_ptr == 0) {
                     std.log.warn("qwen4 fitq2 megakernel symbol missing from hsaco bundle; falling back to unfused decode", .{});
@@ -1846,7 +2043,8 @@ pub const Qwen4Engine = struct {
                 .logits_va = rk.scratch.logits.va,
             };
 
-            const mw = try megakernel.Qwen4MegaWorker.init(
+            if (!is_hi2v7) {
+                const mw = try megakernel.Qwen4MegaWorker.init(
                 self.allocator,
                 self.device,
                 rk.q,
@@ -1900,9 +2098,10 @@ pub const Qwen4Engine = struct {
                 },
             );
             if (r == 0) self.mega_worker = mw else self.peer_mega_workers[r - 1] = mw;
+            }
 
             const primary_m8 = (self.dflash2 != null);
-            const dual_m8 = (!primary_m8) and (is_v6 or is_fitq2) and (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M) and
+            const dual_m8 = (!primary_m8) and (is_v6 or is_fitq2 or is_hi2v7) and (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M) and
                 if (self.mtp) |*mt| (mt.max_draft_cap > 5) else false;
             const req_verify_m: usize = if (primary_m8) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
             const has_verify_spec = (self.mtp != null) or (self.dflash2 != null);
@@ -1932,6 +2131,30 @@ pub const Qwen4Engine = struct {
                 rk.k.verify_moe_layer_fitq2_tp
             else
                 rk.k.verify_moe_layer_fitq2;
+            const hi2v7_gdn_k = if (primary_m8)
+                (if (self.tp_world > 1) rk.k.verify_gdn_slice_hi2v7_tp_m8 else rk.k.verify_gdn_slice_hi2v7_m8)
+            else if (self.tp_world > 1)
+                rk.k.verify_gdn_slice_hi2v7_tp
+            else
+                rk.k.verify_gdn_slice_hi2v7;
+            const hi2v7_qsa_k = if (primary_m8)
+                (if (self.tp_world > 1) rk.k.verify_qsa_slice_hi2v7_tp_m8 else rk.k.verify_qsa_slice_hi2v7_m8)
+            else if (self.tp_world > 1)
+                rk.k.verify_qsa_slice_hi2v7_tp
+            else
+                rk.k.verify_qsa_slice_hi2v7;
+            const hi2v7_lm_k = if (primary_m8)
+                (if (self.tp_world > 1) rk.k.verify_lm_slice_hi2v7_tp_m8 else rk.k.verify_lm_slice_hi2v7_m8)
+            else if (self.tp_world > 1)
+                rk.k.verify_lm_slice_hi2v7_tp
+            else
+                rk.k.verify_lm_slice_hi2v7;
+            const hi2v7_moe_k = if (primary_m8)
+                (if (self.tp_world > 1) rk.k.verify_moe_layer_hi2v7_tp_m8 else rk.k.verify_moe_layer_hi2v7_m8)
+            else if (self.tp_world > 1)
+                rk.k.verify_moe_layer_hi2v7_tp
+            else
+                rk.k.verify_moe_layer_hi2v7;
             const specialized_layout_ok = rk.w.layers.len > 0 and rk.w.layers[0].attn == .gdn and blk_slo: {
                 for (rk.w.layers) |*lw| {
                     if (lw.attn == .qsa and lw.ple != null) break :blk_slo false;
@@ -1943,7 +2166,12 @@ pub const Qwen4Engine = struct {
                 fitq2_qsa_k.symbol_ptr != 0 and
                 fitq2_lm_k.symbol_ptr != 0 and
                 fitq2_moe_k.symbol_ptr != 0;
-            if ((has_verify_spec or fitq2_slices_ok) and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6 or is_fitq2) and (!is_fitq2 or fitq2_slices_ok)) {
+            const hi2v7_slices_ok = is_hi2v7 and !split_env_disabled and specialized_layout_ok and
+                hi2v7_gdn_k.symbol_ptr != 0 and
+                hi2v7_qsa_k.symbol_ptr != 0 and
+                hi2v7_lm_k.symbol_ptr != 0 and
+                hi2v7_moe_k.symbol_ptr != 0;
+            if ((has_verify_spec or fitq2_slices_ok) and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6 or is_fitq2 or is_hi2v7) and (!is_fitq2 or fitq2_slices_ok) and (!is_hi2v7 or hi2v7_slices_ok)) {
                 var bank_sls: [abi.HIX2_QWEN4_VERIFY_BANKS][]megakernel.SlotLayerStateInput = undefined;
                 bank_sls[0] = sls_in;
                 var bank_alloced: usize = 1;
@@ -1976,6 +2204,7 @@ pub const Qwen4Engine = struct {
                 const verify_prof = (std.c.getenv("HIX2_MTP_PROF") != null);
                 const split_moe_eligible = blk_sme: {
                     if (is_fitq2) break :blk_sme fitq2_slices_ok;
+                    if (is_hi2v7) break :blk_sme hi2v7_slices_ok;
                     if (!is_v6) break :blk_sme false;
                     for (rk.w.layers) |*lw| {
                         const w13 = lw.moe.w13;
@@ -1992,31 +2221,39 @@ pub const Qwen4Engine = struct {
                     break :blk_sme true;
                 };
                 const zero_k = std.mem.zeroes(hal.KernelDesc);
-                const verify_m8_k = if (is_fitq2)
+                const verify_m8_k = if (is_fitq2 or is_hi2v7)
                     zero_k
                 else if (is_tp)
                     (if (verify_prof and (!split_moe_eligible or split_env_disabled)) rk.k.verify_megakernel_v6_tp_prof_m8 else rk.k.verify_megakernel_v6_tp_m8)
                 else
                     rk.k.verify_megakernel_v6_m8;
-                const attn_slice_m8_k = if (is_fitq2) zero_k else if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp_m8 else rk.k.verify_attn_slice_v6_m8;
-                const gdn_slice_m8_k = if (is_fitq2)
+                const attn_slice_m8_k = if (is_fitq2 or is_hi2v7) zero_k else if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp_m8 else rk.k.verify_attn_slice_v6_m8;
+                const gdn_slice_m8_k = if (is_hi2v7)
+                    (if (self.tp_world > 1) rk.k.verify_gdn_slice_hi2v7_tp_m8 else rk.k.verify_gdn_slice_hi2v7_m8)
+                else if (is_fitq2)
                     (if (self.tp_world > 1) rk.k.verify_gdn_slice_fitq2_tp_m8 else rk.k.verify_gdn_slice_fitq2_m8)
                 else if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_m8 else rk.k.verify_gdn_slice_v6_m8;
-                const gdn_slice_prof_m8_k = if (is_fitq2) zero_k else if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_prof_m8 else rk.k.verify_gdn_slice_v6_prof_m8;
-                const qsa_slice_m8_k = if (is_fitq2)
+                const gdn_slice_prof_m8_k = if (is_fitq2 or is_hi2v7) zero_k else if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_prof_m8 else rk.k.verify_gdn_slice_v6_prof_m8;
+                const qsa_slice_m8_k = if (is_hi2v7)
+                    (if (self.tp_world > 1) rk.k.verify_qsa_slice_hi2v7_tp_m8 else rk.k.verify_qsa_slice_hi2v7_m8)
+                else if (is_fitq2)
                     (if (self.tp_world > 1) rk.k.verify_qsa_slice_fitq2_tp_m8 else rk.k.verify_qsa_slice_fitq2_m8)
                 else if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_m8 else rk.k.verify_qsa_slice_v6_m8;
-                const qsa_slice_prof_m8_k = if (is_fitq2) zero_k else if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_prof_m8 else rk.k.verify_qsa_slice_v6_prof_m8;
-                const lm_slice_m8_k = if (is_fitq2)
+                const qsa_slice_prof_m8_k = if (is_fitq2 or is_hi2v7) zero_k else if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_prof_m8 else rk.k.verify_qsa_slice_v6_prof_m8;
+                const lm_slice_m8_k = if (is_hi2v7)
+                    (if (self.tp_world > 1) rk.k.verify_lm_slice_hi2v7_tp_m8 else rk.k.verify_lm_slice_hi2v7_m8)
+                else if (is_fitq2)
                     (if (self.tp_world > 1) rk.k.verify_lm_slice_fitq2_tp_m8 else rk.k.verify_lm_slice_fitq2_m8)
                 else if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_m8 else rk.k.verify_lm_slice_v6_m8;
-                const lm_slice_prof_m8_k = if (is_fitq2) zero_k else if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_prof_m8 else rk.k.verify_lm_slice_v6_prof_m8;
-                const moe_layer_m8_k = if (is_fitq2)
+                const lm_slice_prof_m8_k = if (is_fitq2 or is_hi2v7) zero_k else if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_prof_m8 else rk.k.verify_lm_slice_v6_prof_m8;
+                const moe_layer_m8_k = if (is_hi2v7)
+                    (if (self.tp_world > 1) rk.k.verify_moe_layer_hi2v7_tp_m8 else rk.k.verify_moe_layer_hi2v7_m8)
+                else if (is_fitq2)
                     (if (self.tp_world > 1) rk.k.verify_moe_layer_fitq2_tp_m8 else rk.k.verify_moe_layer_fitq2_m8)
                 else if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_m8 else rk.k.verify_moe_layer_v6_m8;
-                const moe_layer_prof_m8_k = if (is_fitq2) zero_k else if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_prof_m8 else rk.k.verify_moe_layer_v6_prof_m8;
+                const moe_layer_prof_m8_k = if (is_fitq2 or is_hi2v7) zero_k else if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_prof_m8 else rk.k.verify_moe_layer_v6_prof_m8;
 
-                const verify_k = if (is_fitq2)
+                const verify_k = if (is_fitq2 or is_hi2v7)
                     zero_k
                 else if (primary_m8)
                     verify_m8_k
@@ -2029,7 +2266,7 @@ pub const Qwen4Engine = struct {
                     rk.k.verify_megakernel_v6
                 else
                     rk.k.verify_megakernel;
-                const attn_slice_k = if (is_fitq2)
+                const attn_slice_k = if (is_fitq2 or is_hi2v7)
                     zero_k
                 else if (primary_m8)
                     attn_slice_m8_k
@@ -2037,7 +2274,9 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_attn_slice_v6_tp else rk.k.verify_attn_slice_v6)
                 else
                     zero_k;
-                const gdn_slice_k = if (is_fitq2)
+                const gdn_slice_k = if (is_hi2v7)
+                    hi2v7_gdn_k
+                else if (is_fitq2)
                     fitq2_gdn_k
                 else if (primary_m8)
                     gdn_slice_m8_k
@@ -2045,7 +2284,7 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp else rk.k.verify_gdn_slice_v6)
                 else
                     zero_k;
-                const gdn_slice_prof_k = if (is_fitq2)
+                const gdn_slice_prof_k = if (is_fitq2 or is_hi2v7)
                     zero_k
                 else if (primary_m8)
                     gdn_slice_prof_m8_k
@@ -2053,7 +2292,9 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp_prof else rk.k.verify_gdn_slice_v6_prof)
                 else
                     zero_k;
-                const qsa_slice_k = if (is_fitq2)
+                const qsa_slice_k = if (is_hi2v7)
+                    hi2v7_qsa_k
+                else if (is_fitq2)
                     fitq2_qsa_k
                 else if (primary_m8)
                     qsa_slice_m8_k
@@ -2061,7 +2302,7 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp else rk.k.verify_qsa_slice_v6)
                 else
                     zero_k;
-                const qsa_slice_prof_k = if (is_fitq2)
+                const qsa_slice_prof_k = if (is_fitq2 or is_hi2v7)
                     zero_k
                 else if (primary_m8)
                     qsa_slice_prof_m8_k
@@ -2069,7 +2310,9 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp_prof else rk.k.verify_qsa_slice_v6_prof)
                 else
                     zero_k;
-                const lm_slice_k = if (is_fitq2)
+                const lm_slice_k = if (is_hi2v7)
+                    hi2v7_lm_k
+                else if (is_fitq2)
                     fitq2_lm_k
                 else if (primary_m8)
                     lm_slice_m8_k
@@ -2077,7 +2320,7 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp else rk.k.verify_lm_slice_v6)
                 else
                     zero_k;
-                const lm_slice_prof_k = if (is_fitq2)
+                const lm_slice_prof_k = if (is_fitq2 or is_hi2v7)
                     zero_k
                 else if (primary_m8)
                     lm_slice_prof_m8_k
@@ -2085,7 +2328,9 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp_prof else rk.k.verify_lm_slice_v6_prof)
                 else
                     zero_k;
-                const moe_layer_k = if (is_fitq2)
+                const moe_layer_k = if (is_hi2v7)
+                    hi2v7_moe_k
+                else if (is_fitq2)
                     fitq2_moe_k
                 else if (primary_m8)
                     moe_layer_m8_k
@@ -2093,7 +2338,7 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp else rk.k.verify_moe_layer_v6)
                 else
                     zero_k;
-                const moe_layer_prof_k = if (is_fitq2)
+                const moe_layer_prof_k = if (is_fitq2 or is_hi2v7)
                     zero_k
                 else if (primary_m8)
                     moe_layer_prof_m8_k
@@ -2121,7 +2366,7 @@ pub const Qwen4Engine = struct {
                         .final_hc_norm_va = rk.w.final_hc_norm.va,
                         .final_hc_down_va = rk.w.final_hc_down.va,
                         .final_hc_up_va = rk.w.final_hc_up.va,
-                        .lm_head_descs_va = rk.w.lm_head.descs.va,
+                        .lm_head_descs_va = if (is_hi2v7) v7_lm_desc_va else rk.w.lm_head.descs.va,
                         .layers = layers_in,
                         .bank_slot_layer_states = bank_sls,
                         .scratch = scratch_in,
@@ -2129,6 +2374,7 @@ pub const Qwen4Engine = struct {
                         .verify_logits_va = verify_logits_va,
                         .is_v6 = is_v6,
                         .is_fitq2 = is_fitq2,
+                        .is_hi2v7 = is_hi2v7,
                         .moe_ep = sh.moe_ep,
                         .tp_world = self.tp_world,
                         .tp_rank = @intCast(r),
@@ -2218,6 +2464,14 @@ pub const Qwen4Engine = struct {
             if (pvmw.*) |*vmw| {
                 vmw.deinit(gpu_idle);
                 pvmw.* = null;
+            }
+        }
+        if (gpu_idle) {
+            for (&self.hi2v7_mega_desc_arenas) |*ao| {
+                if (ao.*) |*a| {
+                    a.deinit(self.device);
+                    ao.* = null;
+                }
             }
         }
     }

@@ -357,6 +357,7 @@ struct Hix2Qwen4MoeUnrotCombineEpArgs {
 #define HIX2_QWEN4_MEGA_IS_V6_BIT    (1u << 0)
 #define HIX2_QWEN4_MEGA_MOE_EP_BIT   (1u << 1)
 #define HIX2_QWEN4_MEGA_IS_FITQ2_BIT (1u << 2)
+#define HIX2_QWEN4_MEGA_IS_HI2V7_BIT (1u << 3)
 
 struct Hix2Qwen4EmbedInt8Args {
     uint64_t tok_ids_va;

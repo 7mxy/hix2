@@ -54,7 +54,7 @@ __device__ __forceinline__ bool p2p_barrier_sync_mask(
 
     if (t == 0u) {
         s_abort = 0u;
-        (void)__hip_atomic_fetch_add(&arrive_p[p], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        (void)__hip_atomic_fetch_add(&arrive_p[p], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
 
         if (b == 0u) {
             uint32_t bar_iter = 0u;
@@ -74,6 +74,7 @@ __device__ __forceinline__ bool p2p_barrier_sync_mask(
                     break;
                 }
             }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (s_abort == 0u) {
                 hix2_p2p_announce_mask_fast<false>(ps, rank, peer_mask, seq);
                 __hip_atomic_store(&arrive_p[p], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -97,6 +98,7 @@ __device__ __forceinline__ bool p2p_barrier_sync_mask(
                     break;
                 }
             }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (s_abort == 0u && !hix2_p2p_before(__hip_atomic_load(&arrive_p[32u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT), seq)) {
                 s_abort = 1u;
             }

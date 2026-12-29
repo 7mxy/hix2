@@ -688,7 +688,7 @@ pub const Hy41I8GemmBundle = BundleMeta{
         .{ .field_name = "quant_w_fp8_b128_row", .symbol = "hix2_hy41_quant_w_fp8_b128_row", .required = true },
         .{ .field_name = "i8_row_gemm_128x128", .symbol = "hix2_hy41_i8_row_gemm_128x128", .required = true },
     },
-    .structs = &.{ "Hix2Hy41DenseArgs", "Hix2Hy41Fp8B128Args" },
+    .structs = &.{"Hix2Hy41DenseArgs", "Hix2Hy41Fp8B128Args"},
 };
 
 pub const ALL_BUNDLES = [_]BundleMeta{

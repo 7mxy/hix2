@@ -219,6 +219,8 @@ pub const Qwen4EngineConfig = struct {
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
     // Optional Pipeline Parallel stage slice (null = full model, PP=1).
     stage: ?pp_plan.StageSlice = null,
+    // Allocate banked GDN verify snapshot pools on non-head PP stages for speculative verify.
+    pp_alloc_verify_banks: bool = false,
 
     pub fn moeOffloadEnabled(self: Qwen4EngineConfig) bool {
         return self.moe_offload_vram_mb > 0 or self.moe_offload_vram_slots_per_layer > 0;
@@ -928,6 +930,22 @@ fn loadQwen4KernelsRocm(
     if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq2_quant.hsaco")) |fitq_mod| {
         fitq_kernels = FitqKernels.loadFromModule(device, fitq_mod) catch .{};
         fitq2_kernels = Fitq2Kernels.loadFromModule(device, fitq_mod) catch .{};
+        const fitq_env = @import("util").env;
+        if (fitq2_kernels.loaded and device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030") and
+            fitq_env.parseBoolTrue(fitq_env.getSlice(fitq_env.Names.fitq2_grouped_wave32) orelse "0"))
+        {
+            fitq2_kernels.grouped_wave32 = Fitq2Kernels.loadGroupedWave32(allocator, io, device, dev_idx, hsaco_dir) catch null;
+        }
+        if (fitq2_kernels.loaded and device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030") and
+            fitq_env.parseBoolTrue(fitq_env.getSlice(fitq_env.Names.fitq2_plain8_wave32) orelse "0"))
+        {
+            fitq2_kernels.plain8_wave32 = Fitq2Kernels.loadPlain8Wave32(allocator, io, device, dev_idx, hsaco_dir) catch null;
+        }
+        if (fitq2_kernels.loaded and device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030") and
+            fitq_env.parseBoolTrue(fitq_env.getSlice(fitq_env.Names.fitq2_bm16_wave32) orelse "0"))
+        {
+            fitq2_kernels.bm16_wave32 = Fitq2Kernels.loadBm16Wave32(allocator, io, device, dev_idx, hsaco_dir) catch null;
+        }
     } else |_| {}
 
     return .{

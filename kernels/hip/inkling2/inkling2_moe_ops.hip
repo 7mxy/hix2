@@ -93,3 +93,32 @@ void hix2_softcapped_swiglu_f16(
     const float y = (tanhf(g / gate_cap) * gate_cap) * (1.0f / (1.0f + expf(-g))) * (tanhf(u / up_cap) * up_cap);
     out_g[idx] = f2h_bits(y);
 }
+
+// Groups router_ids[m_batch * top_k] into Hix2MoeUniqueGroup chunks (max 8 pairs per group)
+// for hix2_fitq2_<code>_gemv_a8_grouped[_m4]. Routed through hix2-kir (zero atomics, deterministic order).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_build_moe_unique_groups(
+    const uint32_t* __restrict__ router_ids,
+    Hix2MoeUniqueGroup* __restrict__ groups_out,
+    uint32_t* __restrict__ num_uniq_out,
+    uint32_t m_batch,
+    uint32_t top_k,
+    uint32_t expert_mod,
+    uint32_t max_groups) {
+    constexpr uint32_t kThreads = 256u;
+    constexpr uint32_t kWaves = kThreads / hix2_kir::kTargetArch.wave_size;
+    __shared__ uint32_t lds_rids[kThreads];
+    __shared__ uint32_t lds_wave_totals[kWaves];
+
+    hix2_kir_moe_router::build_moe_unique_groups_cta<kThreads>(
+        static_cast<uint32_t>(threadIdx.x),
+        reinterpret_cast<G_CPTR(uint32_t)>(reinterpret_cast<uint64_t>(router_ids)),
+        reinterpret_cast<G_PTR(Hix2MoeUniqueGroup)>(reinterpret_cast<uint64_t>(groups_out)),
+        reinterpret_cast<G_PTR(uint32_t)>(reinterpret_cast<uint64_t>(num_uniq_out)),
+        m_batch,
+        top_k,
+        expert_mod,
+        max_groups,
+        lds_rids,
+        lds_wave_totals);
+}

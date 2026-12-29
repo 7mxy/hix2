@@ -325,6 +325,9 @@ pub const CpuHal = struct {
         vt.getClockCounters = null;
         vt.readSignalTs = null;
         vt.openSmiEvents = null;
+        vt.createQueueForRole = null;
+        vt.setQueueCuMask = null;
+        vt.isQueueCuMaskRestricted = null;
         break :blk vt;
     };
 

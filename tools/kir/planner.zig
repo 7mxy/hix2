@@ -1557,3 +1557,464 @@ pub fn planAqlChainWindowStep(
         .reason = if (has_open_window) "window_overflow_barrier_split" else "window_head_barrier",
     };
 }
+
+// ---------------------------------------------------------------------------
+// Work-centric Stream-K GEMM decomposition planner (K2 P1)
+// ---------------------------------------------------------------------------
+
+pub const StreamKEpilogueMode = enum {
+    /// Full output tiles only; zero cross-CTA reduction or spin-wait barriers.
+    data_parallel,
+    /// Non-spinning, wait-free atomic-epilogue partial reduction.
+    /// Safe under arbitrary scheduling order and dynamic `SET_CU_MASK`.
+    split_k_atomic,
+    /// Cooperative Stream-K barrier reduction.
+    /// Only emitted when `!cu_mask_restricted` and `max_concurrent_wgs >= stream_k_ctas`.
+    stream_k_barrier,
+};
+
+pub const StreamKGemmPlan = struct {
+    mode: StreamKEpilogueMode,
+    full_cu_count: u32,
+    active_cu_count: u32,
+    max_concurrent_wgs: u32,
+    m_tiles: u32,
+    n_tiles: u32,
+    k_tiles: u32,
+    total_output_tiles: u64,
+    total_k_iters: u64,
+    full_output_tiles: u64,
+    split_output_tiles: u64,
+    dp_tiles: u64,
+    sk_tiles: u64,
+    stream_k_ctas: u32,
+    data_parallel_ctas: u32,
+    total_ctas: u32,
+    iters_per_sk_cta_min: u64,
+    iters_per_sk_cta_max: u64,
+    data_parallel_waves: u32,
+    tail_wave_tiles: u64,
+    cu_mask_restricted: bool,
+    barrier_safe: bool,
+    deadlock_guard_triggered: bool,
+    split_k_factor: u32,
+    cu_fill_dp: f64,
+    cu_fill_sk: f64,
+};
+
+pub const StreamKGemmRange = struct {
+    cta_id: u32,
+    tile_begin: u64,
+    tile_end: u64,
+    iter_begin: u64,
+    iter_end: u64,
+    is_split: bool,
+};
+
+/// Deterministic work-centric Stream-K GEMM decomposition derived strictly from
+/// `TargetSpec.default_cus` (or `full_cu_opt`) and live `SET_CU_MASK` `active_cu_opt`.
+/// Never emits `.stream_k_barrier` when `active_cu_count < full_cu_count` or
+/// `max_concurrent_wgs < stream_k_ctas`.
+pub fn planStreamKGemm(
+    target: TargetSpec,
+    m_tiles: u32,
+    n_tiles: u32,
+    k_tiles: u32,
+    full_cu_opt: ?u32,
+    active_cu_opt: ?u32,
+    max_concurrent_wgs_opt: ?u32,
+    allow_barrier: bool,
+) StreamKGemmPlan {
+    const full_cus = full_cu_opt orelse target.default_cus;
+    const active_cus = if (active_cu_opt) |a| @min(full_cus, a) else full_cus;
+    const cu_mask_restricted = active_cus < full_cus;
+    const max_wgs: u32 = max_concurrent_wgs_opt orelse active_cus;
+
+    const total_tiles: u64 = @as(u64, m_tiles) * @as(u64, n_tiles);
+    const total_iters: u64 = total_tiles * @as(u64, k_tiles);
+
+    if (full_cus == 0 or active_cus == 0 or m_tiles == 0 or n_tiles == 0 or k_tiles == 0) {
+        return .{
+            .mode = .data_parallel,
+            .full_cu_count = full_cus,
+            .active_cu_count = active_cus,
+            .max_concurrent_wgs = max_wgs,
+            .m_tiles = m_tiles,
+            .n_tiles = n_tiles,
+            .k_tiles = k_tiles,
+            .total_output_tiles = total_tiles,
+            .total_k_iters = total_iters,
+            .full_output_tiles = 0,
+            .split_output_tiles = 0,
+            .dp_tiles = 0,
+            .sk_tiles = 0,
+            .stream_k_ctas = 0,
+            .data_parallel_ctas = 0,
+            .total_ctas = 0,
+            .iters_per_sk_cta_min = 0,
+            .iters_per_sk_cta_max = 0,
+            .data_parallel_waves = 0,
+            .tail_wave_tiles = 0,
+            .cu_mask_restricted = cu_mask_restricted,
+            .barrier_safe = false,
+            .deadlock_guard_triggered = false,
+            .split_k_factor = 1,
+            .cu_fill_dp = 0.0,
+            .cu_fill_sk = 0.0,
+        };
+    }
+
+    const active_cus_u64: u64 = active_cus;
+    const dp_waves_u64: u64 = (total_tiles + active_cus_u64 - 1) / active_cus_u64;
+    const dp_waves: u32 = @intCast(@min(@as(u64, std.math.maxInt(u32)), dp_waves_u64));
+    const tail_rem: u64 = total_tiles % active_cus_u64;
+    const cu_fill_dp = roundTo(
+        @as(f64, @floatFromInt(total_tiles)) / @as(f64, @floatFromInt(dp_waves_u64 * active_cus_u64)),
+        1_000_000.0,
+    );
+    const dp_ctas: u32 = @intCast(@min(@as(u64, std.math.maxInt(u32)), total_tiles));
+
+    if ((tail_rem == 0 and total_tiles >= active_cus_u64) or k_tiles == 1) {
+        return .{
+            .mode = .data_parallel,
+            .full_cu_count = full_cus,
+            .active_cu_count = active_cus,
+            .max_concurrent_wgs = max_wgs,
+            .m_tiles = m_tiles,
+            .n_tiles = n_tiles,
+            .k_tiles = k_tiles,
+            .total_output_tiles = total_tiles,
+            .total_k_iters = total_iters,
+            .full_output_tiles = total_tiles,
+            .split_output_tiles = 0,
+            .dp_tiles = total_tiles,
+            .sk_tiles = 0,
+            .stream_k_ctas = 0,
+            .data_parallel_ctas = dp_ctas,
+            .total_ctas = dp_ctas,
+            .iters_per_sk_cta_min = 0,
+            .iters_per_sk_cta_max = 0,
+            .data_parallel_waves = dp_waves,
+            .tail_wave_tiles = tail_rem,
+            .cu_mask_restricted = cu_mask_restricted,
+            .barrier_safe = !cu_mask_restricted and max_wgs >= active_cus,
+            .deadlock_guard_triggered = false,
+            .split_k_factor = 1,
+            .cu_fill_dp = cu_fill_dp,
+            .cu_fill_sk = cu_fill_dp,
+        };
+    }
+
+    if (max_wgs == 0) {
+        return .{
+            .mode = .data_parallel,
+            .full_cu_count = full_cus,
+            .active_cu_count = active_cus,
+            .max_concurrent_wgs = 0,
+            .m_tiles = m_tiles,
+            .n_tiles = n_tiles,
+            .k_tiles = k_tiles,
+            .total_output_tiles = total_tiles,
+            .total_k_iters = total_iters,
+            .full_output_tiles = total_tiles,
+            .split_output_tiles = 0,
+            .dp_tiles = total_tiles,
+            .sk_tiles = 0,
+            .stream_k_ctas = 0,
+            .data_parallel_ctas = dp_ctas,
+            .total_ctas = dp_ctas,
+            .iters_per_sk_cta_min = 0,
+            .iters_per_sk_cta_max = 0,
+            .data_parallel_waves = dp_waves,
+            .tail_wave_tiles = tail_rem,
+            .cu_mask_restricted = cu_mask_restricted,
+            .barrier_safe = false,
+            .deadlock_guard_triggered = allow_barrier,
+            .split_k_factor = 1,
+            .cu_fill_dp = cu_fill_dp,
+            .cu_fill_sk = cu_fill_dp,
+        };
+    }
+
+    const full_dp_waves: u64 = total_tiles / active_cus_u64;
+    const dp_tiles: u64 = if (full_dp_waves >= 2) (full_dp_waves - 1) * active_cus_u64 else 0;
+    const sk_tiles: u64 = total_tiles - dp_tiles;
+    const k_u64: u64 = k_tiles;
+    const sk_iters: u64 = sk_tiles * k_u64;
+    const sk_ctas: u32 = @intCast(@min(active_cus_u64, sk_iters));
+    const sk_ctas_u64: u64 = sk_ctas;
+
+    const iters_min: u64 = sk_iters / sk_ctas_u64;
+    const iters_max: u64 = (sk_iters + sk_ctas_u64 - 1) / sk_ctas_u64;
+
+    var split_sk_tiles: u64 = 0;
+    var has_last_split = false;
+    var last_split_tile: u64 = 0;
+    var cur_tile_splits: u32 = 1;
+    var max_splits_per_tile: u32 = 1;
+
+    var c: u64 = 1;
+    while (c < sk_ctas_u64) : (c += 1) {
+        const b: u64 = @intCast((@as(u128, c) * @as(u128, sk_iters)) / @as(u128, sk_ctas_u64));
+        if (b % k_u64 != 0) {
+            const t_idx = b / k_u64;
+            if (!has_last_split or t_idx != last_split_tile) {
+                split_sk_tiles += 1;
+                has_last_split = true;
+                last_split_tile = t_idx;
+                cur_tile_splits = 2;
+            } else {
+                cur_tile_splits += 1;
+            }
+            if (cur_tile_splits > max_splits_per_tile) max_splits_per_tile = cur_tile_splits;
+        }
+    }
+
+    const full_output_tiles = dp_tiles + (sk_tiles - split_sk_tiles);
+    const needs_cross_cta_sync = split_sk_tiles > 0;
+    const barrier_safe = !cu_mask_restricted and (max_wgs >= sk_ctas);
+
+    const mode: StreamKEpilogueMode = if (!needs_cross_cta_sync)
+        .data_parallel
+    else if (allow_barrier and barrier_safe)
+        .stream_k_barrier
+    else
+        .split_k_atomic;
+
+    const deadlock_guard_triggered = allow_barrier and needs_cross_cta_sync and !barrier_safe;
+    const dp_ctas_out: u32 = @intCast(@min(@as(u64, std.math.maxInt(u32)), dp_tiles));
+    const total_ctas_out: u32 = @intCast(@min(@as(u64, std.math.maxInt(u32)), @as(u64, dp_ctas_out) + @as(u64, sk_ctas)));
+
+    const sk_rounds: u64 = (dp_tiles / active_cus_u64) + 1;
+    const ideal_sk_iters: u64 = dp_tiles * k_u64 + sk_ctas_u64 * iters_max;
+    const cu_fill_sk = roundTo(
+        @as(f64, @floatFromInt(total_iters)) / @as(f64, @floatFromInt(@max(ideal_sk_iters, sk_rounds * active_cus_u64 * iters_min))),
+        1_000_000.0,
+    );
+
+    return .{
+        .mode = mode,
+        .full_cu_count = full_cus,
+        .active_cu_count = active_cus,
+        .max_concurrent_wgs = max_wgs,
+        .m_tiles = m_tiles,
+        .n_tiles = n_tiles,
+        .k_tiles = k_tiles,
+        .total_output_tiles = total_tiles,
+        .total_k_iters = total_iters,
+        .full_output_tiles = full_output_tiles,
+        .split_output_tiles = split_sk_tiles,
+        .dp_tiles = dp_tiles,
+        .sk_tiles = sk_tiles,
+        .stream_k_ctas = if (needs_cross_cta_sync) sk_ctas else 0,
+        .data_parallel_ctas = if (needs_cross_cta_sync) dp_ctas_out else total_ctas_out,
+        .total_ctas = total_ctas_out,
+        .iters_per_sk_cta_min = iters_min,
+        .iters_per_sk_cta_max = iters_max,
+        .data_parallel_waves = dp_waves,
+        .tail_wave_tiles = tail_rem,
+        .cu_mask_restricted = cu_mask_restricted,
+        .barrier_safe = barrier_safe,
+        .deadlock_guard_triggered = deadlock_guard_triggered,
+        .split_k_factor = if (needs_cross_cta_sync) max_splits_per_tile else 1,
+        .cu_fill_dp = cu_fill_dp,
+        .cu_fill_sk = cu_fill_sk,
+    };
+}
+
+/// Derive a Stream-K decomposition directly from `(m, n, k)` and `TileProblem` tile sizes.
+pub fn planStreamKGemmForProblem(
+    target: TargetSpec,
+    problem: TileProblem,
+    m: u32,
+    n: u32,
+    k: u32,
+    full_cu_opt: ?u32,
+    active_cu_opt: ?u32,
+    max_concurrent_wgs_opt: ?u32,
+    allow_barrier: bool,
+) StreamKGemmPlan {
+    const m_tiles: u32 = if (m == 0 or problem.bm == 0) 0 else (m + problem.bm - 1) / problem.bm;
+    const n_tiles: u32 = if (n == 0 or problem.bn == 0) 0 else (n + problem.bn - 1) / problem.bn;
+    const k_tiles: u32 = if (k == 0 or problem.bk == 0) 0 else (k + problem.bk - 1) / problem.bk;
+    return planStreamKGemm(target, m_tiles, n_tiles, k_tiles, full_cu_opt, active_cu_opt, max_concurrent_wgs_opt, allow_barrier);
+}
+
+/// Derive a Stream-K decomposition using solved `KernelSchedule` VGPR/LDS occupancy
+/// to bound `max_concurrent_wgs = active_cu_count * sc.max_blocks_per_cu`.
+pub fn planStreamKGemmFromSchedule(
+    sc: KernelSchedule,
+    m: u32,
+    n: u32,
+    k: u32,
+    full_cu_opt: ?u32,
+    active_cu_opt: ?u32,
+    allow_barrier: bool,
+) StreamKGemmPlan {
+    const full_cus = full_cu_opt orelse sc.target.default_cus;
+    const active_cus = if (active_cu_opt) |a| @min(full_cus, a) else full_cus;
+    const max_wgs: u32 = @intCast(@min(@as(u64, std.math.maxInt(u32)), @as(u64, active_cus) * @as(u64, sc.max_blocks_per_cu)));
+    return planStreamKGemmForProblem(sc.target, sc.problem, m, n, k, full_cus, active_cus, max_wgs, allow_barrier);
+}
+
+/// Return the exact deterministic `(tile_begin..tile_end, iter_begin..iter_end)` range
+/// assigned to Stream-K CTA `sk_cta_idx`.
+pub fn streamKGemmRange(plan: StreamKGemmPlan, sk_cta_idx: u32) ?StreamKGemmRange {
+    if (plan.stream_k_ctas == 0 or sk_cta_idx >= plan.stream_k_ctas) return null;
+    const k_u64: u64 = plan.k_tiles;
+    const sk_iters: u64 = plan.sk_tiles * k_u64;
+    const sk_ctas_u64: u64 = plan.stream_k_ctas;
+    const idx: u64 = sk_cta_idx;
+    const iter_begin: u64 = @intCast((@as(u128, idx) * @as(u128, sk_iters)) / @as(u128, sk_ctas_u64));
+    const iter_end: u64 = @intCast((@as(u128, idx + 1) * @as(u128, sk_iters)) / @as(u128, sk_ctas_u64));
+    const tile_begin: u64 = plan.dp_tiles + iter_begin / k_u64;
+    const tile_end: u64 = plan.dp_tiles + (iter_end + k_u64 - 1) / k_u64;
+    return .{
+        .cta_id = sk_cta_idx,
+        .tile_begin = tile_begin,
+        .tile_end = tile_end,
+        .iter_begin = plan.dp_tiles * k_u64 + iter_begin,
+        .iter_end = plan.dp_tiles * k_u64 + iter_end,
+        .is_split = (iter_begin % k_u64 != 0) or (iter_end % k_u64 != 0),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Stream-K GEMM planner unit tests
+// ---------------------------------------------------------------------------
+
+fn verifyStreamKGemmCoverage(plan: StreamKGemmPlan) !void {
+    if (plan.total_ctas == 0) {
+        try std.testing.expectEqual(@as(u64, 0), plan.full_output_tiles);
+        try std.testing.expectEqual(@as(u64, 0), plan.split_output_tiles);
+        try std.testing.expectEqual(@as(u32, 0), plan.stream_k_ctas);
+        return;
+    }
+    try std.testing.expectEqual(plan.total_output_tiles, plan.full_output_tiles + plan.split_output_tiles);
+    try std.testing.expectEqual(plan.total_output_tiles, plan.dp_tiles + plan.sk_tiles);
+    try std.testing.expect(plan.iters_per_sk_cta_max - plan.iters_per_sk_cta_min <= 1);
+    if (plan.cu_mask_restricted or plan.max_concurrent_wgs < plan.stream_k_ctas) {
+        try std.testing.expect(plan.mode != .stream_k_barrier);
+    }
+    if (plan.stream_k_ctas == 0) return;
+
+    const k_u64: u64 = plan.k_tiles;
+    var cursor: u64 = plan.dp_tiles * k_u64;
+    for (0..plan.stream_k_ctas) |ci| {
+        const r = streamKGemmRange(plan, @intCast(ci)).?;
+        try std.testing.expectEqual(cursor, r.iter_begin);
+        try std.testing.expect(r.iter_end > r.iter_begin);
+        const span = r.iter_end - r.iter_begin;
+        try std.testing.expect(span >= plan.iters_per_sk_cta_min);
+        try std.testing.expect(span <= plan.iters_per_sk_cta_max);
+        cursor = r.iter_end;
+    }
+    try std.testing.expectEqual(plan.total_k_iters, cursor);
+    try std.testing.expect(streamKGemmRange(plan, plan.stream_k_ctas) == null);
+}
+
+test "planStreamKGemm partitions across 36/72/96 and odd CU counts eliminating tail waves" {
+    const t36 = targets.specFor(.gfx1011);
+    const t72 = targets.specFor(.gfx1030);
+    const t96 = targets.specFor(.gfx1100);
+
+    for ([_]TargetSpec{ t36, t72, t96 }) |t| {
+        const cus = t.default_cus;
+        // Exact multiple of CU count -> pure data-parallel, zero split overhead.
+        const exact = planStreamKGemm(t, 2, cus, 64, null, null, null, true);
+        try std.testing.expectEqual(StreamKEpilogueMode.data_parallel, exact.mode);
+        try std.testing.expectEqual(@as(u64, 0), exact.split_output_tiles);
+        try std.testing.expectEqual(@as(u32, 0), exact.stream_k_ctas);
+        try std.testing.expectEqual(@as(u32, 1), exact.split_k_factor);
+        try verifyStreamKGemmCoverage(exact);
+
+        // One-tile tail wave (cus + 1 tiles) -> hybrid Stream-K beats DP fill drastically.
+        const tail1 = planStreamKGemm(t, 1, cus + 1, 64, null, null, null, true);
+        try std.testing.expectEqual(StreamKEpilogueMode.stream_k_barrier, tail1.mode);
+        try std.testing.expect(!tail1.deadlock_guard_triggered);
+        try std.testing.expectEqual(cus, tail1.stream_k_ctas);
+        try std.testing.expect(tail1.cu_fill_sk > tail1.cu_fill_dp + 0.35);
+        try verifyStreamKGemmCoverage(tail1);
+
+        // Two waves + 1 tail tile peels exactly 1 full DP wave.
+        const wave2_tail = planStreamKGemm(t, 1, 2 * cus + 1, 64, null, null, null, true);
+        try std.testing.expectEqual(@as(u64, cus), wave2_tail.dp_tiles);
+        try std.testing.expectEqual(@as(u64, cus + 1), wave2_tail.sk_tiles);
+        try std.testing.expect(wave2_tail.cu_fill_sk > wave2_tail.cu_fill_dp);
+        try verifyStreamKGemmCoverage(wave2_tail);
+    }
+
+    // Odd / non-multiple CU counts and odd (M, N, K) tile shapes.
+    for ([_]u32{ 13, 37, 53, 60 }) |odd_cus| {
+        const p = planStreamKGemm(t72, 7, 11, 19, odd_cus, null, null, false);
+        try std.testing.expectEqual(StreamKEpilogueMode.split_k_atomic, p.mode);
+        try std.testing.expectEqual(odd_cus, p.active_cu_count);
+        try std.testing.expect(!p.deadlock_guard_triggered);
+        try verifyStreamKGemmCoverage(p);
+    }
+}
+
+test "planStreamKGemm enforces deadlock-safety guard under SET_CU_MASK and low residency" {
+    const cases = [_]struct { target: TargetSpec, active_cus: u32, m: u32, n: u32, k: u32 }{
+        .{ .target = targets.specFor(.gfx1011), .active_cus = 18, .m = 1, .n = 19, .k = 64 },
+        .{ .target = targets.specFor(.gfx1030), .active_cus = 24, .m = 1, .n = 25, .k = 64 },
+        .{ .target = targets.specFor(.gfx1100), .active_cus = 48, .m = 1, .n = 49, .k = 64 },
+    };
+
+    for (cases) |tc| {
+        const p = planStreamKGemm(tc.target, tc.m, tc.n, tc.k, null, tc.active_cus, tc.active_cus, true);
+        try std.testing.expect(p.cu_mask_restricted);
+        try std.testing.expect(!p.barrier_safe);
+        try std.testing.expect(p.deadlock_guard_triggered);
+        try std.testing.expectEqual(StreamKEpilogueMode.split_k_atomic, p.mode);
+        try std.testing.expectEqual(tc.active_cus, p.stream_k_ctas);
+        try verifyStreamKGemmCoverage(p);
+    }
+
+    // Unrestricted CU mask, but max_concurrent_wgs < stream_k_ctas -> guard triggers.
+    const low_res = planStreamKGemm(targets.specFor(.gfx1030), 1, 73, 64, null, null, 36, true);
+    try std.testing.expect(!low_res.cu_mask_restricted);
+    try std.testing.expect(!low_res.barrier_safe);
+    try std.testing.expect(low_res.deadlock_guard_triggered);
+    try std.testing.expectEqual(StreamKEpilogueMode.split_k_atomic, low_res.mode);
+    try verifyStreamKGemmCoverage(low_res);
+
+    // Zero resident WG cap -> deterministic fallback to data_parallel.
+    const zero_res = planStreamKGemm(targets.specFor(.gfx1030), 1, 73, 64, null, null, 0, true);
+    try std.testing.expectEqual(StreamKEpilogueMode.data_parallel, zero_res.mode);
+    try std.testing.expect(zero_res.deadlock_guard_triggered);
+    try std.testing.expectEqual(@as(u32, 0), zero_res.stream_k_ctas);
+}
+
+test "planStreamKGemm handles zero tiles, k_tiles=1, active_cus=0, and schedule integration" {
+    const t72 = targets.specFor(.gfx1030);
+    for ([_][3]u32{ .{ 0, 8, 64 }, .{ 8, 0, 64 }, .{ 8, 8, 0 } }) |dims| {
+        const z = planStreamKGemm(t72, dims[0], dims[1], dims[2], null, null, null, true);
+        try std.testing.expectEqual(StreamKEpilogueMode.data_parallel, z.mode);
+        try std.testing.expectEqual(@as(u32, 0), z.total_ctas);
+        try verifyStreamKGemmCoverage(z);
+    }
+
+    const no_cus = planStreamKGemm(t72, 4, 4, 64, null, 0, null, true);
+    try std.testing.expectEqual(StreamKEpilogueMode.data_parallel, no_cus.mode);
+    try std.testing.expectEqual(@as(u32, 0), no_cus.total_ctas);
+    try std.testing.expect(no_cus.cu_mask_restricted);
+
+    const k1 = planStreamKGemm(t72, 1, 73, 1, null, null, null, true);
+    try std.testing.expectEqual(StreamKEpilogueMode.data_parallel, k1.mode);
+    try std.testing.expectEqual(@as(u32, 0), k1.stream_k_ctas);
+    try std.testing.expectEqual(@as(u32, 73), k1.data_parallel_ctas);
+    try verifyStreamKGemmCoverage(k1);
+
+    const prob = TileProblem{ .name = "sk_sched", .bm = 64, .bn = 64, .bk = 64, .tm = 8, .tn = 4 };
+    const sc = try solveSchedule(prob, t72, .{});
+    const sp = planStreamKGemmFromSchedule(sc, 64, 64 * 73, 64 * 64, null, null, true);
+    try std.testing.expectEqual(StreamKEpilogueMode.stream_k_barrier, sp.mode);
+    try std.testing.expectEqual(@as(u32, 72) * sc.max_blocks_per_cu, sp.max_concurrent_wgs);
+    try verifyStreamKGemmCoverage(sp);
+
+    const sp_masked = planStreamKGemmFromSchedule(sc, 64, 64 * 25, 64 * 64, null, 24, true);
+    try std.testing.expectEqual(StreamKEpilogueMode.split_k_atomic, sp_masked.mode);
+    try std.testing.expect(sp_masked.deadlock_guard_triggered);
+    try verifyStreamKGemmCoverage(sp_masked);
+}

@@ -6,6 +6,11 @@ const hix2pack = @import("../../loader/hix2pack.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const model_pack = @import("../pack.zig");
+pub const hi2_v7_pack = @import("hi2_v7_pack.zig");
+
+test {
+    _ = hi2_v7_pack;
+}
 
 pub const DEFAULT_DRAFT_VOCAB_SIZE: usize = 32_768;
 
@@ -128,6 +133,9 @@ pub fn packInkling2CheckpointAtomic(
     out_pack_path: []const u8,
     out: anytype,
 ) !hix2pack.Hix2PackHeader {
+    if (hi2_v7_pack.isQadInkling2RunDir(allocator, model_dir)) {
+        return hi2_v7_pack.packQadInkling2RunAtomic(allocator, model_dir, out_pack_path, out);
+    }
     const lock = try model_pack.PackLock.acquire(allocator, out_pack_path);
     defer lock.release();
 

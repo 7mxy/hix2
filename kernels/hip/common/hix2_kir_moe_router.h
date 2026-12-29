@@ -2,7 +2,9 @@
 // Shared HIX2-KIR RDNA2/RDNA3 Wave32 MoE router score, softmax, and top-k selection primitives.
 
 #include "hix2_abi.h"
+#include "hix2_arch_spec.h"
 #include "hix2_common.h"
+#include "hix2_kir_reduce.h"
 
 namespace hix2_kir_moe_router {
 
@@ -377,6 +379,125 @@ __device__ __forceinline__ void sigmoid_router_scores_wave(
         if (lane == 0u) {
             s_scores[e] = 1.0f / (1.0f + expf(-dot));
         }
+    }
+}
+
+// Atomic-free, deterministic Wave32-portable MoE unique-group builder for
+// hix2_fitq2_<code>_gemv_a8_grouped[_m4]. Packs up to 8 (xrow, out_pid) pairs
+// per expert into Hix2MoeUniqueGroup chunks in ascending (eid, pair) order.
+// Uses hix2_kir::kTargetArch.wave_size + hix2_kir::kir_bpermute_lane for an
+// exact exclusive prefix sum across the CTA (zero atomicAdd, zero raw threadIdx).
+template <uint32_t kThreads = 256u>
+__device__ __forceinline__ void build_moe_unique_groups_cta(
+    uint32_t tid,
+    G_CPTR(uint32_t) rids_g,
+    G_PTR(Hix2MoeUniqueGroup) dst_g,
+    G_PTR(uint32_t) num_uniq_g,
+    uint32_t m_batch,
+    uint32_t top_k,
+    uint32_t expert_mod,
+    uint32_t max_groups,
+    uint32_t* lds_rids,
+    uint32_t* lds_wave_totals) {
+    constexpr uint32_t kWave = hix2_kir::kTargetArch.wave_size;
+    constexpr uint32_t kWaves = kThreads / kWave;
+    static_assert((kThreads % kWave) == 0u && kWaves <= kWave, "kThreads must be <= kWave^2 and multiple of wave_size");
+
+    const uint32_t pairs = m_batch * top_k;
+    if (pairs == 0u || pairs > kThreads || top_k == 0u || expert_mod == 0u || expert_mod > kThreads || max_groups == 0u) {
+        if (tid == 0u) {
+            *num_uniq_g = 0u;
+        }
+        return;
+    }
+
+    const uint32_t wave = tid / kWave;
+    const uint32_t lane = tid & (kWave - 1u);
+
+    if (tid < pairs) {
+        const uint32_t raw_rid = rids_g[tid];
+        lds_rids[tid] = (raw_rid == HIX2_MOE_SKIP_EID) ? 0xFFFFFFFFu : (raw_rid % expert_mod);
+    }
+    __syncthreads();
+
+    uint32_t my_hits = 0u;
+    if (tid < expert_mod) {
+        for (uint32_t p = 0u; p < pairs; ++p) {
+            if (lds_rids[p] == tid) {
+                my_hits += 1u;
+            }
+        }
+    }
+    const uint32_t my_groups = (my_hits + 7u) >> 3;
+
+    // Intra-wave inclusive prefix sum via hix2_kir::kir_bpermute_lane.
+    uint32_t wave_inc = my_groups;
+    #pragma unroll
+    for (uint32_t d = 1u; d < kWave; d <<= 1) {
+        const uint32_t prev = hix2_kir::kir_bpermute_lane((lane - d) & (kWave - 1u), wave_inc);
+        if (lane >= d) {
+            wave_inc += prev;
+        }
+    }
+    if (lane == (kWave - 1u)) {
+        lds_wave_totals[wave] = wave_inc;
+    }
+    __syncthreads();
+
+    // Cross-wave exclusive prefix sum (all threads compute identically from LDS).
+    uint32_t wave_excl = 0u;
+    uint32_t total_groups = 0u;
+    #pragma unroll
+    for (uint32_t w = 0u; w < kWaves; ++w) {
+        const uint32_t wt = lds_wave_totals[w];
+        if (w < wave) {
+            wave_excl += wt;
+        }
+        total_groups += wt;
+    }
+    const uint32_t my_base = wave_excl + wave_inc - my_groups;
+
+    if (tid < expert_mod && my_groups > 0u) {
+        uint8_t cur_xr[8];
+        uint8_t cur_op[8];
+        uint32_t cnt = 0u;
+        uint32_t gi = my_base;
+        for (uint32_t p = 0u; p < pairs; ++p) {
+            if (lds_rids[p] != tid) continue;
+            cur_xr[cnt] = static_cast<uint8_t>(p / top_k);
+            cur_op[cnt] = static_cast<uint8_t>(p);
+            cnt += 1u;
+            if (cnt == 8u) {
+                if (gi < max_groups) {
+                    Hix2MoeUniqueGroup g;
+                    g.eid = tid;
+                    g.count = 8u;
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        g.xrow[i] = cur_xr[i];
+                        g.out_pid[i] = cur_op[i];
+                    }
+                    dst_g[gi] = g;
+                }
+                gi += 1u;
+                cnt = 0u;
+            }
+        }
+        if (cnt > 0u && gi < max_groups) {
+            Hix2MoeUniqueGroup g;
+            g.eid = tid;
+            g.count = cnt;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                g.xrow[i] = (i < cnt) ? cur_xr[i] : 0u;
+                g.out_pid[i] = (i < cnt) ? cur_op[i] : 0u;
+            }
+            dst_g[gi] = g;
+        }
+    }
+
+    if (tid == 0u) {
+        *num_uniq_g = (total_groups < max_groups) ? total_groups : max_groups;
     }
 }
 

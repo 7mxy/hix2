@@ -1,7 +1,9 @@
-//! Three real shared Wave32 / SIMD32 kernels defined once in the micro-IR:
+//! Shared Wave32 / SIMD32 kernels defined once in the micro-IR:
 //!   - `rms_norm_f16`: row-wise RMSNorm (256 threads / 8 waves, 1 CTA per row)
 //!   - `silu_mul_f16`: fused SiLU(gate) * up elementwise activation
 //!   - `rope_f16`: half-split NeoX/Llama Rotary Positional Embedding
+//!   - `gated_residual_inject_f16`: fused `x + gate * inj` (DSpine adjacent causal injection)
+//!   - `softcapped_swiglu_f16`: fused softcapped SwiGLU matching `hix2_softcapped_swiglu_f16`
 
 const std = @import("std");
 const ast = @import("ast.zig");
@@ -192,12 +194,108 @@ pub fn buildRopeF16(allocator: std.mem.Allocator) !ast.Kernel {
     });
 }
 
-pub fn buildAllSharedOps(allocator: std.mem.Allocator) ![3]ast.Kernel {
+/// Fused gated residual injection: out[i] = fma(gate[i], inj[i], x[i]).
+/// Maps directly to DSpine adjacent causal injection and gated residual adapters.
+/// Grid: (ceil(n / 256), 1, 1), Block: (256, 1, 1).
+pub fn buildGatedResidualInjectF16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 256;
+
+    var b = ast.Builder.init(allocator, "gated_residual_inject_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_x = try b.addParam("x", .ptr_const, .f16);
+    const p_inj = try b.addParam("inj", .ptr_const, .f16);
+    const p_gate = try b.addParam("gate", .ptr_const, .f16);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_n = try b.addParam("n", .scalar, .u32);
+
+    const gid_e = try b.bin(.add, try b.bin(.mul, try b.blockId(.x), try b.constU32(block_threads)), try b.tid(.x));
+    const idx_d = try b.declVar("idx", .u32, false, gid_e);
+    const idx_r = try b.varRef(idx_d.var_id);
+
+    const x_d = try b.declVar("xv", .f32, false, try b.loadGlobal(p_x, idx_r, .cached));
+    const inj_d = try b.declVar("iv", .f32, false, try b.loadGlobal(p_inj, idx_r, .nontemporal));
+    const g_d = try b.declVar("gv", .f32, false, try b.loadGlobal(p_gate, idx_r, .cached));
+    const y = try b.fma(try b.varRef(g_d.var_id), try b.varRef(inj_d.var_id), try b.varRef(x_d.var_id));
+    const st_out = try b.storeGlobal(p_out, idx_r, y, .nontemporal);
+    const guard = try b.ifStmt(
+        try b.bin(.lt, idx_r, try b.param(p_n)),
+        &.{ x_d.stmt_id, inj_d.stmt_id, g_d.stmt_id, st_out },
+        &.{},
+    );
+
+    return try b.finish(&.{ idx_d.stmt_id, guard });
+}
+
+/// Fused softcapped SwiGLU matching `hix2_softcapped_swiglu_f16`:
+///   g_eff = (gate_cap > 0) ? tanh(g / gate_cap) * gate_cap : g
+///   u_eff = (up_cap > 0)   ? tanh(u / up_cap) * up_cap     : u
+///   out[i] = g_eff * sigmoid(g) * u_eff
+/// Shared across Inkling-2, DFlash/DSpine, and Qwen4 softcapped FFN/MoE paths.
+/// Grid: (ceil(n / 256), 1, 1), Block: (256, 1, 1).
+pub fn buildSoftcappedSwigluF16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 256;
+
+    var b = ast.Builder.init(allocator, "softcapped_swiglu_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_gate = try b.addParam("gate", .ptr_const, .f16);
+    const p_up = try b.addParam("up", .ptr_const, .f16);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_n = try b.addParam("n", .scalar, .u32);
+    const p_gate_cap = try b.addParam("gate_cap", .scalar, .f32);
+    const p_up_cap = try b.addParam("up_cap", .scalar, .f32);
+
+    const gid_e = try b.bin(.add, try b.bin(.mul, try b.blockId(.x), try b.constU32(block_threads)), try b.tid(.x));
+    const idx_d = try b.declVar("idx", .u32, false, gid_e);
+    const idx_r = try b.varRef(idx_d.var_id);
+
+    const g_d = try b.declVar("g", .f32, false, try b.loadGlobal(p_gate, idx_r, .nontemporal));
+    const u_d = try b.declVar("u", .f32, false, try b.loadGlobal(p_up, idx_r, .cached));
+
+    const g_eff_d = try b.declVar("g_eff", .f32, true, try b.varRef(g_d.var_id));
+    const g_cap_r = try b.param(p_gate_cap);
+    const g_sc = try b.assign(
+        g_eff_d.var_id,
+        try b.bin(.mul, try b.tanh(try b.bin(.div, try b.varRef(g_d.var_id), g_cap_r)), g_cap_r),
+    );
+    const if_g_cap = try b.ifStmt(try b.bin(.gt, g_cap_r, try b.constF32(0.0)), &.{g_sc}, &.{});
+
+    const u_eff_d = try b.declVar("u_eff", .f32, true, try b.varRef(u_d.var_id));
+    const u_cap_r = try b.param(p_up_cap);
+    const u_sc = try b.assign(
+        u_eff_d.var_id,
+        try b.bin(.mul, try b.tanh(try b.bin(.div, try b.varRef(u_d.var_id), u_cap_r)), u_cap_r),
+    );
+    const if_u_cap = try b.ifStmt(try b.bin(.gt, u_cap_r, try b.constF32(0.0)), &.{u_sc}, &.{});
+
+    const sig_d = try b.declVar("sig", .f32, false, try b.sigmoid(try b.varRef(g_d.var_id)));
+    const y = try b.bin(
+        .mul,
+        try b.bin(.mul, try b.varRef(g_eff_d.var_id), try b.varRef(sig_d.var_id)),
+        try b.varRef(u_eff_d.var_id),
+    );
+    const st_out = try b.storeGlobal(p_out, idx_r, y, .nontemporal);
+
+    const guard = try b.ifStmt(
+        try b.bin(.lt, idx_r, try b.param(p_n)),
+        &.{ g_d.stmt_id, u_d.stmt_id, g_eff_d.stmt_id, if_g_cap, u_eff_d.stmt_id, if_u_cap, sig_d.stmt_id, st_out },
+        &.{},
+    );
+
+    return try b.finish(&.{ idx_d.stmt_id, guard });
+}
+
+pub fn buildAllSharedOps(allocator: std.mem.Allocator) ![5]ast.Kernel {
     var k0 = try buildRmsNormF16(allocator);
     errdefer k0.deinit(allocator);
     var k1 = try buildSiluMulF16(allocator);
     errdefer k1.deinit(allocator);
     var k2 = try buildRopeF16(allocator);
     errdefer k2.deinit(allocator);
-    return .{ k0, k1, k2 };
+    var k3 = try buildGatedResidualInjectF16(allocator);
+    errdefer k3.deinit(allocator);
+    var k4 = try buildSoftcappedSwigluF16(allocator);
+    errdefer k4.deinit(allocator);
+    return .{ k0, k1, k2, k3, k4 };
 }

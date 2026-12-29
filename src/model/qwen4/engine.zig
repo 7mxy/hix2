@@ -42,6 +42,8 @@ fn isFitqAnyPath(pack_path: []const u8) bool {
 const qsa_ws = @import("qsa_ws.zig");
 const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const forward = @import("forward.zig");
+const spec = @import("../../spec/spec.zig");
+const spec_common = @import("spec_common.zig");
 const mtp_mod = @import("mtp.zig");
 const dflash2_mod = @import("dflash2.zig");
 const solospec_mod = @import("solospec.zig");
@@ -160,6 +162,117 @@ pub const Qwen4CpuTailRuntime = struct {
     }
 };
 
+/// Lightweight banked state snapshot pool for non-head PP stages during speculative verify.
+/// Mirrors `MtpRankRuntime`'s `fixed_groups` layout without allocating MTP weights or logits.
+const PpVerifyBankPool = struct {
+    const NUM_POOLS: usize = 7;
+    const CHUNK_BYTES: usize = 128 * 1024;
+    arena: arena_mod.VramArena,
+    pools: [NUM_POOLS]arena_mod.VramSlice,
+    descs_buf: hal.GpuBuf,
+    descs_host: []abi.Hix2BatchCopyDesc,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        mem_kind: hal.MemKind,
+        ref_slot: *const types.Qwen4SeqSlot,
+    ) !PpVerifyBankPool {
+        var stride: usize = 0;
+        var max_descs: usize = 0;
+        const groups = [_][]const arena_mod.VramSlice{
+            ref_slot.ple_conv_state,
+            ref_slot.gdn_conv_state,
+            ref_slot.gdn_rec_state,
+            ref_slot.qsa_idx_k_ring,
+        };
+        for (groups) |arr| {
+            for (arr) |s| {
+                if (s.size > 0) max_descs += (s.size + CHUNK_BYTES - 1) / CHUNK_BYTES;
+                stride += std.mem.alignForward(usize, s.size, 256);
+            }
+        }
+        const aligned_stride = std.mem.alignForward(usize, @max(stride, 64), 256);
+        var arena = try arena_mod.VramArena.init(device, dev_idx, NUM_POOLS * (aligned_stride + 256) + 4096, mem_kind);
+        errdefer arena.deinit(device);
+        var pools: [NUM_POOLS]arena_mod.VramSlice = undefined;
+        for (0..NUM_POOLS) |pi| pools[pi] = try arena.alloc(aligned_stride, 256);
+        const cap_descs = @max(max_descs, 1);
+        const descs_buf = try device.allocMem(dev_idx, cap_descs * @sizeOf(abi.Hix2BatchCopyDesc), .host_pinned);
+        errdefer device.freeMem(descs_buf);
+        const descs_host = try allocator.alloc(abi.Hix2BatchCopyDesc, cap_descs);
+        return .{
+            .arena = arena,
+            .pools = pools,
+            .descs_buf = descs_buf,
+            .descs_host = descs_host,
+        };
+    }
+
+    fn deinit(self: *PpVerifyBankPool, allocator: std.mem.Allocator, device: hal.DeviceHAL) void {
+        allocator.free(self.descs_host);
+        device.freeMem(self.descs_buf);
+        self.arena.deinit(device);
+        self.* = undefined;
+    }
+
+    fn submitBankToLive(
+        self: *PpVerifyBankPool,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        batch_copy_u32: hal.KernelDesc,
+        sl: *const types.Qwen4SeqSlot,
+        bank: u8,
+        opts: hal.DispatchOpts,
+    ) !void {
+        std.debug.assert(bank >= 1 and bank <= NUM_POOLS);
+        const pool_va = self.pools[bank - 1].va;
+        var off: usize = 0;
+        var n_descs: usize = 0;
+        const groups = [_][]const arena_mod.VramSlice{
+            sl.ple_conv_state,
+            sl.gdn_conv_state,
+            sl.gdn_rec_state,
+            sl.qsa_idx_k_ring,
+        };
+        for (groups) |arr| {
+            for (arr) |s| {
+                if (s.size > 0) {
+                    const snap_va = pool_va + off;
+                    var chunk_off: usize = 0;
+                    while (chunk_off < s.size) {
+                        const cb = @min(CHUNK_BYTES, s.size - chunk_off);
+                        self.descs_host[n_descs] = .{
+                            .src_va = snap_va + chunk_off,
+                            .dst_va = s.va + chunk_off,
+                            .count_u32 = @intCast(cb / 4),
+                            .pad = 0,
+                        };
+                        n_descs += 1;
+                        chunk_off += cb;
+                    }
+                }
+                off += std.mem.alignForward(usize, s.size, 256);
+            }
+        }
+        if (n_descs == 0) return;
+        const bytes = n_descs * @sizeOf(abi.Hix2BatchCopyDesc);
+        if (self.descs_buf.host_ptr) |hp| {
+            @memcpy(hp[0..bytes], std.mem.sliceAsBytes(self.descs_host[0..n_descs]));
+            spec.driver.releaseHostFence();
+        } else {
+            try device.copyH2D(self.descs_buf, 0, std.mem.sliceAsBytes(self.descs_host[0..n_descs]));
+        }
+        const args = abi.Hix2BatchCopyArgs{
+            .descs_va = self.descs_buf.va,
+            .num_descs = @intCast(n_descs),
+            .pad = 0,
+        };
+        try device.submitKernelEx(q, batch_copy_u32, .{ @intCast(n_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+    }
+};
+
 pub const Qwen4Engine = struct {
     allocator: std.mem.Allocator,
     locked_alloc: util.LockedAllocator,
@@ -200,6 +313,7 @@ pub const Qwen4Engine = struct {
     kv_offload: ?KvOffloadMod.KvOffloadStore = null,
     snaps: []weights.Qwen4SnapSlot,
     vram_snap: ?weights.VramQwen4PrefixSnapshot = null,
+    pp_verify_pools: [abi.HIX2_TP_MAX_WORLD]?PpVerifyBankPool = @splat(null),
     tp_logits_stage: ?hal.GpuBuf = null,
     snap_lru_clock: u64 = 0,
     scratch: types.Qwen4Scratch,
@@ -1399,6 +1513,24 @@ pub const Qwen4Engine = struct {
         errdefer if (eng.solospec) |*ss| ss.deinit(eng.device);
         errdefer if (eng.dflash2) |*df| df.deinit(eng.device);
         errdefer if (eng.mtp) |*mt| mt.deinit(eng.device);
+        errdefer for (&eng.pp_verify_pools) |*opt| {
+            if (opt.*) |*vp| {
+                vp.deinit(eng.allocator, eng.device);
+                opt.* = null;
+            }
+        };
+        if (eff_cfg.pp_alloc_verify_banks and eng.mtp == null) {
+            for (0..tp_world) |ri| {
+                const rk = eng.rankAt(ri);
+                eng.pp_verify_pools[ri] = try PpVerifyBankPool.init(
+                    allocator,
+                    eng.device,
+                    rk.dev_idx,
+                    eng.weightsMemKind(),
+                    &rk.slots[0],
+                );
+            }
+        }
         if (eff_cfg.steer_file != null) {
             var rank_glp_k: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpKernels = undefined;
             for (0..tp_world) |ri| {
@@ -2355,6 +2487,12 @@ pub const Qwen4Engine = struct {
             if (self.mtp) |*mt| {
                 mt.deinit(self.device);
                 self.mtp = null;
+            }
+            for (&self.pp_verify_pools) |*opt| {
+                if (opt.*) |*vp| {
+                    vp.deinit(self.allocator, self.device);
+                    opt.* = null;
+                }
             }
             if (self.vcn_pool) |*vp| vp.deinit(if (self.vcn_ctx) |*vc| vc else null, null);
             if (self.vcn_ctx) |*vc| vc.deinit();
@@ -4542,6 +4680,14 @@ pub const Qwen4Engine = struct {
         return backend_mod.EngineBackend.from(@This(), self);
     }
 
+    pub fn shouldSyncPpMtp(has_mtp: bool, sampling: api.SamplingParams) bool {
+        return has_mtp and @import("util").sampling.isGreedy(sampling);
+    }
+
+    pub fn shouldRestorePpMtpDraftState(ver_n: u32) bool {
+        return ver_n > 2;
+    }
+
     pub fn setPpChannels(
         self: *Qwen4Engine,
         pp_in: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel,
@@ -4581,6 +4727,20 @@ pub const Qwen4Engine = struct {
             try self.ensureRangeAllRanks(slot_idx, pos_start, tokens.len);
         }
         var out_tok: [1]u32 = .{0};
+        const sync_mtp: bool = shouldSyncPpMtp(self.mtp != null, sampling);
+        if (sync_mtp) {
+            const mt = &(self.mtp.?);
+            const ms = &mt.slots[slot_idx];
+            if (pos_start > 0 and ms.last_req_id == sl.req_id and ms.synced_pos + 1 == pos_start) {
+                const w: usize = @intCast(self.tp_world);
+                const HCH: usize = @as(usize, self.w.mc.hc_count) * @as(usize, self.w.mc.hidden_size);
+                var prev_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                for (0..w) |r| {
+                    prev_vas[r] = mt.ranks[r].last_s_mtp.va + @as(u64, slot_idx) * @as(u64, HCH) * 2;
+                }
+                try mt.syncPrefillChunkWithVas(self, sl, prev_vas, 0, pos_start - 1, tokens[0..1], false);
+            }
+        }
         const item = [_]types.BatchSeqItem{.{
             .sl = sl,
             .tokens = tokens,
@@ -4590,6 +4750,37 @@ pub const Qwen4Engine = struct {
         }};
         try forward.forwardBatch(self, &item, &out_tok);
         sl.processed_pos = pos_start + tokens.len;
+        if (sync_mtp) {
+            const mt = &(self.mtp.?);
+            const w: usize = @intCast(self.tp_world);
+            const HCH: usize = @as(usize, self.w.mc.hc_count) * @as(usize, self.w.mc.hidden_size);
+            if (tokens.len > 1) {
+                try mt.syncPrefillChunk(self, sl, 0, pos_start, tokens[1..], false);
+            }
+            if (do_sample) {
+                try mt.syncPrefillChunk(self, sl, tokens.len - 1, pos_start + @as(u32, @intCast(tokens.len - 1)), &out_tok, true);
+            } else {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    const rr = &mt.ranks[r];
+                    try rr.submitD2DCopy(
+                        self.device,
+                        rk.q,
+                        rk.k.batch_copy_u32,
+                        2,
+                        rk.scratch.s.va + (tokens.len - 1) * HCH * 2,
+                        rr.last_s_mtp.va + @as(u64, slot_idx) * @as(u64, HCH) * 2,
+                        HCH * 2,
+                        types.q_pipe,
+                    );
+                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                }
+            }
+        }
         if (do_sample) {
             sl.generated_count += 1;
             return out_tok[0];
@@ -4604,6 +4795,253 @@ pub const Qwen4Engine = struct {
         sl.in_use = false;
         sl.processed_pos = 0;
         sl.generated_count = 0;
+        if (self.mtp) |*mt| mt.resetSlot(slot_idx);
+    }
+
+    fn ppStageDraftTokens(
+        ptr: *anyopaque,
+        slot_idx: usize,
+        seed_tok: u32,
+        pos_before: u32,
+        max_draft: u32,
+        out_drafts: []u32,
+    ) anyerror!u32 {
+        _ = seed_tok;
+        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
+        const mt = &(self.mtp orelse return 0);
+        if (slot_idx >= self.slots.len or max_draft == 0 or out_drafts.len == 0) return 0;
+        const sl = &self.slots[slot_idx];
+        const ms = &mt.slots[slot_idx];
+        if (ms.last_req_id != sl.req_id or !ms.next_draft_valid or ms.synced_pos != pos_before) return 0;
+        const cap: u32 = @min(max_draft, @min(mt.max_draft_cap, @as(u32, @intCast(out_drafts.len))));
+        const k_draft: usize = @intCast(ms.selectAdaptiveK(1, cap, true, cap + 1));
+        if (k_draft == 0) return 0;
+        out_drafts[0] = ms.first_draft_tok;
+        if (k_draft > 1) {
+            const w: usize = @intCast(self.tp_world);
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                const rr = &mt.ranks[r];
+                const rsz = rr.idx_k_ring[slot_idx].size;
+                if (rsz > 0) {
+                    try rr.submitD2DCopy(
+                        self.device,
+                        rk.q,
+                        rk.k.batch_copy_u32,
+                        3,
+                        rr.idx_k_ring[slot_idx].va,
+                        rr.idx_ring_save[slot_idx].va,
+                        rsz,
+                        types.q_pipe,
+                    );
+                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+            }
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                if (mt.ranks[r].idx_k_ring[slot_idx].size > 0) {
+                    try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                }
+            }
+            const local_pos_before: u32 = @intCast(@as(usize, pos_before) -| ms.pos_offset);
+            var prep_dummy: [mtp_mod.MAX_MTP_DRAFT]u32 = @splat(0);
+            const kv_prep_item = [_]mtp_mod.MtpBatchItem{.{
+                .sl_idx = slot_idx,
+                .tokens = prep_dummy[0 .. k_draft - 1],
+                .pos_start = local_pos_before,
+                .do_sample = false,
+                .sampling = sl.sampling,
+            }};
+            try mt.prepareDraftKvRange(self, &kv_prep_item);
+            try mt.mtpDraftChainGreedy(
+                self,
+                slot_idx,
+                out_drafts[0],
+                local_pos_before,
+                k_draft - 1,
+                out_drafts[1..k_draft],
+            );
+        }
+        return @intCast(k_draft);
+    }
+
+    fn ppStageVerifyStep(
+        ptr: *anyopaque,
+        slot_idx: usize,
+        tokens: []const u32,
+        pos_start: u32,
+        base_bank: u8,
+        pp_seq: u32,
+        out_preds: []u32,
+    ) anyerror!void {
+        _ = base_bank;
+        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
+        if (slot_idx >= self.slots.len) return error.InvalidSlot;
+        const sl = &self.slots[slot_idx];
+        const w: usize = @intCast(self.tp_world);
+        if (self.w.num_ple_layers > 0) {
+            if (sl.history.items.len > pos_start) sl.history.items.len = pos_start;
+            try sl.history.appendSlice(self.allocator, tokens);
+        }
+        sl.in_use = true;
+        sl.processed_pos = pos_start;
+        self.pp_seq = if (pp_seq == 0) 1 else pp_seq;
+        if (self.kv_pager != null) {
+            try self.ensureRangeAllRanks(slot_idx, pos_start, tokens.len);
+        }
+        var snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0));
+        if (self.mtp) |*mt| {
+            for (0..w) |r| {
+                for (0..@min(@as(usize, 7), mt.ranks[r].snap_pools.len)) |pi| {
+                    snap_pool_vas[r][pi] = mt.ranks[r].snap_pools[pi].va;
+                }
+            }
+        } else {
+            for (0..w) |r| {
+                const vp = &(self.pp_verify_pools[r] orelse return error.SpecVerifyNotSupported);
+                for (0..PpVerifyBankPool.NUM_POOLS) |pi| {
+                    snap_pool_vas[r][pi] = vp.pools[pi].va;
+                }
+            }
+        }
+        const item = [_]types.BatchSeqItem{.{
+            .sl = sl,
+            .tokens = tokens,
+            .pos_start = pos_start,
+            .do_sample = false,
+            .sampling = sl.sampling,
+        }};
+        if (self.mtp) |*mt| {
+            const vio = spec_common.fillVerifyIoVas(mt.ranks, w, true);
+            try forward.forwardBatchVerify(self, &item, .{
+                .need_full_logits = false,
+                .preds_vas = vio.preds_vas,
+                .final_h_vas = vio.final_h_vas,
+                .logits_vas = vio.logits_vas,
+                .argmax_part_val_vas = vio.argmax_part_val_vas,
+                .argmax_part_idx_vas = vio.argmax_part_idx_vas,
+                .tp_val_vas = vio.tp_val_vas,
+                .tp_idx_vas = vio.tp_idx_vas,
+                .base_bank = 0,
+                .num_banks = 8,
+                .snap_pool_vas = snap_pool_vas,
+            });
+            try spec.driver.readVerifyPreds(self.device, &mt.ranks[0], out_preds[0..tokens.len]);
+        } else {
+            const zero_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            try forward.forwardBatchVerify(self, &item, .{
+                .need_full_logits = false,
+                .preds_vas = zero_vas,
+                .final_h_vas = zero_vas,
+                .logits_vas = zero_vas,
+                .argmax_part_val_vas = zero_vas,
+                .argmax_part_idx_vas = zero_vas,
+                .tp_val_vas = zero_vas,
+                .tp_idx_vas = zero_vas,
+                .base_bank = 0,
+                .num_banks = 8,
+                .snap_pool_vas = snap_pool_vas,
+            });
+        }
+    }
+
+    fn ppStageCommitVerify(
+        ptr: *anyopaque,
+        slot_idx: usize,
+        pos_before: u32,
+        n_accepted: u32,
+        ver_n: u32,
+        base_bank: u8,
+        bonus_tok: u32,
+        tokens: []const u32,
+    ) anyerror!void {
+        _ = base_bank;
+        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
+        if (slot_idx >= self.slots.len) return error.InvalidSlot;
+        const sl = &self.slots[slot_idx];
+        const w: usize = @intCast(self.tp_world);
+        const commit_n: u32 = n_accepted + 1;
+        if (n_accepted > 0) {
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                if (self.mtp) |*mt| {
+                    try mt.ranks[r].submitBankStateCopy(self.device, rk.q, rk.k.batch_copy_u32, &rk.slots[slot_idx], @intCast(n_accepted), false, types.q_pipe);
+                } else {
+                    const vp = &(self.pp_verify_pools[r] orelse return error.SpecVerifyNotSupported);
+                    try vp.submitBankToLive(self.device, rk.q, rk.k.batch_copy_u32, &rk.slots[slot_idx], @intCast(n_accepted), types.q_pipe);
+                }
+                try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+            }
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+            }
+        }
+        sl.processed_pos = pos_before + commit_n;
+        sl.generated_count += commit_n;
+        if (self.w.num_ple_layers > 0 and sl.history.items.len > pos_before + commit_n) {
+            sl.history.items.len = pos_before + commit_n;
+        }
+        if (commit_n < ver_n) {
+            self.truncateSequenceAllRanks(slot_idx, pos_before + commit_n);
+        }
+        if (self.mtp) |*mt| {
+            const ms = &mt.slots[slot_idx];
+            const local_pos: u32 = @intCast(@as(usize, pos_before) -| ms.pos_offset);
+            // Match `runDecodeSpecStep`: restore the saved indexer ring and drop speculative
+            // MTP KV suffix from chained drafting (`k_draft > 1`, i.e. `ver_n > 2`) before resync.
+            if (shouldRestorePpMtpDraftState(ver_n)) {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    const rr = &mt.ranks[r];
+                    const rsz = rr.idx_k_ring[slot_idx].size;
+                    if (rsz > 0) {
+                        try rr.submitD2DCopy(
+                            self.device,
+                            rk.q,
+                            rk.k.batch_copy_u32,
+                            4,
+                            rr.idx_ring_save[slot_idx].va,
+                            rr.idx_k_ring[slot_idx].va,
+                            rsz,
+                            types.q_pipe,
+                        );
+                        try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                    }
+                }
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    if (mt.ranks[r].idx_k_ring[slot_idx].size > 0) {
+                        try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                    }
+                }
+                for (mt.ranks) |*rr| rr.kv_pager.truncateSequence(slot_idx, local_pos);
+            }
+            var next_toks: [mtp_mod.MAX_VERIFY_ROWS]u32 = @splat(0);
+            if (n_accepted > 0) {
+                @memcpy(next_toks[0..n_accepted], tokens[1 .. 1 + n_accepted]);
+            }
+            next_toks[n_accepted] = bonus_tok;
+            const target_s_vas = try mt.stageTargetSFromScratch(self, 0, commit_n);
+            const next_d0 = try mt.mtpForwardTokensEx(
+                self,
+                slot_idx,
+                next_toks[0..commit_n],
+                target_s_vas[0..w],
+                local_pos,
+                true,
+                false,
+                sl.sampling,
+                null,
+                false,
+            );
+            ms.synced_pos = pos_before + commit_n;
+            ms.first_draft_tok = next_d0;
+            ms.next_draft_valid = true;
+            if (ver_n > 1) {
+                ms.observeTokenAlpha(n_accepted, ver_n - 1);
+            }
+        }
     }
 
     fn ppStageSnapshotMetrics(ptr: *anyopaque) api.EngineMetricsSnapshot {
@@ -4627,6 +5065,9 @@ pub const Qwen4Engine = struct {
         .snapshotMetrics = ppStageSnapshotMetrics,
         .modelInfo = ppStageModelInfo,
         .deinit = ppStageDeinit,
+        .draftSpecTokens = ppStageDraftTokens,
+        .runVerifyStep = ppStageVerifyStep,
+        .commitVerifyState = ppStageCommitVerify,
     };
 
     pub fn asPpStage(self: *Qwen4Engine) pp_coord.StageHandle {
@@ -6283,4 +6724,15 @@ test "Qwen4Engine skips vision loading on non-embedding PP stages" {
     try std.testing.expect(Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[0]));
     try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[1]));
     try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[2]));
+}
+
+test "Qwen4Engine skips PP MTP maintenance for stochastic requests" {
+    try std.testing.expect(Qwen4Engine.shouldSyncPpMtp(true, .{ .temperature = 0.0 }));
+    try std.testing.expect(Qwen4Engine.shouldSyncPpMtp(true, .{ .temperature = 0.7, .top_k = 1 }));
+    try std.testing.expect(!Qwen4Engine.shouldSyncPpMtp(true, .{ .temperature = 0.7 }));
+    try std.testing.expect(!Qwen4Engine.shouldSyncPpMtp(false, .{ .temperature = 0.0 }));
+    try std.testing.expect(!Qwen4Engine.shouldRestorePpMtpDraftState(1));
+    try std.testing.expect(!Qwen4Engine.shouldRestorePpMtpDraftState(2));
+    try std.testing.expect(Qwen4Engine.shouldRestorePpMtpDraftState(3));
+    try std.testing.expect(Qwen4Engine.shouldRestorePpMtpDraftState(6));
 }

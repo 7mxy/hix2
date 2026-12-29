@@ -1,7 +1,7 @@
 //! Host unit tests & pure FP32 CPU reference oracles for Hy4.1-Flash-INT4 + DFly2.1.
 //!
 //! Covers:
-//!   1. ABI struct layout & KernelBundle comptime checks (`hy41_abi.zig`)
+//!   1. ABI struct layout & KernelBundle comptime checks (`hix2_hy41_abi.zig`)
 //!   2. `config.json` parser (exact `tencent/Hy4.1-flash-INT4` structure)
 //!   3. `compressed-tensors` `pack-quantized` INT4 LSB nibble unpack + `zp=8`
 //!   4. OCP FP8 `E4M3FN` software decode + `128x128` block-scale matmul
@@ -19,7 +19,7 @@ const std = @import("std");
 const hy_cfg = @import("config.zig");
 const hy_loader = @import("loader.zig");
 const hy_engram = @import("engram_disk.zig");
-const hy_abi = @import("hy41_abi.zig");
+const hy_abi = @import("hix2_hy41_abi.zig");
 
 // ---------------------------------------------------------------------------
 // Reference FP32 helpers

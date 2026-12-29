@@ -164,7 +164,7 @@ pub const Hi2V7Bundle = BundleMeta{
         .{ .field_name = "moe_gemm_sorted_wmma_bm128", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128", .required = false },
         .{ .field_name = "moe_gemm_sorted_wmma_bm128_unrot128", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128_unrot128", .required = false },
     },
-    .structs = &.{ "Hix2Hi2V7MoeExpertEntry", "Hix2Qwen4Hi2V7MoeFwhtArgs", "Hix2Qwen4Hi2V7MoeGemvArgs", "Hix2Qwen4Hi2V7MoeGemmArgs" },
+    .structs = &.{"Hix2Hi2V7MoeExpertEntry", "Hix2Qwen4Hi2V7MoeFwhtArgs", "Hix2Qwen4Hi2V7MoeGemvArgs", "Hix2Qwen4Hi2V7MoeGemmArgs"},
 };
 
 pub const ALL_BUNDLES = [_]BundleMeta{

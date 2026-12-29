@@ -132,7 +132,7 @@ const VitLayerHost = struct {
     ls2_gamma: []f32,
 };
 
-const VitLayerDevice = struct {
+pub const VitLayerDevice = struct {
     ln1_w: u64,
     ln1_b: u64,
     qkv_w: u64,

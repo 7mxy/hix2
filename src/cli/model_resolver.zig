@@ -6,6 +6,7 @@ const util_mod = @import("util");
 const hf_hub = @import("../loader/hf_hub.zig");
 const fitq = @import("../loader/fitq.zig");
 const fitq2 = @import("../loader/fitq2.zig");
+const fitq_loader_common = @import("../loader/fitq_loader_common.zig");
 const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const st_loader = @import("../loader/safetensors.zig");
@@ -502,8 +503,12 @@ fn prepareDirPack(
 ) !ResolvedModel {
     const is_gguf_file = std.mem.endsWith(u8, dir_path, ".gguf");
     const is_fitq_file = std.mem.endsWith(u8, dir_path, ".fitq");
+    const is_fitq2_manifest = std.mem.eql(u8, dir_path, fitq2.manifest_filename) or
+        std.mem.endsWith(u8, dir_path, "/" ++ fitq2.manifest_filename);
     const effective_dir: []const u8 = if (is_gguf_file or is_fitq_file)
         (std.fs.path.dirname(dir_path) orelse ".")
+    else if (is_fitq2_manifest)
+        fitq_loader_common.fitq2DirPath(dir_path)
     else
         dir_path;
 
@@ -864,7 +869,11 @@ pub fn resolveAndPrepareModel(
         return error.NoModelSpecified;
     }
 
-    if (std.mem.endsWith(u8, opts.model_spec.?, ".gguf") or std.mem.endsWith(u8, opts.model_spec.?, ".fitq")) {
+    if (std.mem.endsWith(u8, opts.model_spec.?, ".gguf") or
+        std.mem.endsWith(u8, opts.model_spec.?, ".fitq") or
+        std.mem.eql(u8, opts.model_spec.?, fitq2.manifest_filename) or
+        std.mem.endsWith(u8, opts.model_spec.?, "/" ++ fitq2.manifest_filename))
+    {
         const def_name = try defaultServedNameForPath(allocator, opts.model_spec.?);
         defer allocator.free(def_name);
         return try prepareDirPack(allocator, io, opts.model_spec.?, opts, def_name, out);
@@ -1634,6 +1643,75 @@ test "extractFitq2ShardFiles extracts ordered shard filenames cleanly" {
     try std.testing.expectEqual(@as(usize, 2), shards.len);
     try std.testing.expectEqualStrings("model-00001-of-00002.safetensors", shards[0]);
     try std.testing.expectEqualStrings("model-00002-of-00002.safetensors", shards[1]);
+}
+
+test "resolveAndPrepareModel auto-detects inkling2_loop fitq_manifest.json by dir or manifest path" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "config.json",
+        .data =
+        \\{"model_type":"inkling2_loop","quantization_config":{"quant_method":"fitq","manifest":"fitq_manifest.json","tile_order":"input_major","version":"2.0"},"text_config":{"hidden_size":2304,"num_hidden_layers":24,"n_routed_experts":128,"intermediate_size":1152,"vocab_size":200058,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128}}
+        ,
+    });
+
+    const hdr_json = "{\"a.exact::data\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]}}";
+    const exact_data = [_]u8{ 0, 0x3f, 0, 0x40, 0, 0x3f, 0, 0x40 };
+    var shard = std.ArrayList(u8).empty;
+    defer shard.deinit(allocator);
+    var hl_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hl_le, hdr_json.len, .little);
+    try shard.appendSlice(allocator, &hl_le);
+    try shard.appendSlice(allocator, hdr_json);
+    try shard.appendSlice(allocator, &exact_data);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = shard.items });
+
+    var sdig: [32]u8 = undefined;
+    Sha256.hash(shard.items, &sdig, .{});
+    const shex = std.fmt.bytesToHex(sdig, .lower);
+    var tdig: [32]u8 = undefined;
+    Sha256.hash(&exact_data, &tdig, .{});
+    const thex = std.fmt.bytesToHex(tdig, .lower);
+
+    const logical = try std.fmt.allocPrint(allocator, "{{\"tensor_sha256\":{{\"a.exact\":\"{s}\"}},\"tensors\":{{\"a.exact\":{{\"dtype\":\"BF16\",\"kind\":\"exact\",\"layer\":-1,\"role\":\"native\",\"shape\":[2,2]}}}}}}", .{thex});
+    defer allocator.free(logical);
+    var wdig: [32]u8 = undefined;
+    Sha256.hash(logical, &wdig, .{});
+    const whex = std.fmt.bytesToHex(wdig, .lower);
+
+    const zeros64 = "0000000000000000000000000000000000000000000000000000000000000000";
+    const unsigned = try std.fmt.allocPrint(
+        allocator,
+        "{{\"format\":\"FITQ\",\"meta\":{{\"names\":{{\"embedding\":\"e\",\"experts\":\"x\",\"head\":\"h\",\"layers\":\"l\"}},\"partial\":null,\"shards\":[{{\"bytes\":{d},\"data_offset\":{d},\"file\":\"model.safetensors\",\"group\":\"core\",\"sha256\":\"{s}\"}}],\"signature\":\"{s}\",\"snapshot\":\"2.0\",\"tensor_sha256\":{{\"a.exact\":\"{s}\"}},\"weights_sha256\":\"{s}\"}},\"tensors\":{{\"a.exact\":{{\"dtype\":\"BF16\",\"kind\":\"exact\",\"layer\":-1,\"parts\":{{\"data\":\"a.exact::data\"}},\"role\":\"native\",\"shape\":[2,2],\"shard\":0}}}},\"tile_order\":\"input_major\",\"version\":2}}",
+        .{ shard.items.len, 8 + hdr_json.len, &shex, zeros64, &thex, &whex },
+    );
+    defer allocator.free(unsigned);
+    var sigdig: [32]u8 = undefined;
+    Sha256.hash(unsigned, &sigdig, .{});
+    const sighex = std.fmt.bytesToHex(sigdig, .lower);
+    const at = std.mem.indexOf(u8, unsigned, zeros64) orelse return error.TestUnexpectedResult;
+    @memcpy(unsigned[at..][0..64], &sighex);
+    try tmp.dir.writeFile(io, .{ .sub_path = fitq2.manifest_filename, .data = unsigned });
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    var out_buf: [1024]u8 = undefined;
+    var ow = std.Io.Writer.fixed(&out_buf);
+
+    const man_path = try std.fs.path.join(allocator, &.{ dir, fitq2.manifest_filename });
+    defer allocator.free(man_path);
+    var res_man = try resolveAndPrepareModel(allocator, io, &env_map, .{ .model_spec = man_path }, &ow);
+    defer res_man.deinit();
+    try std.testing.expectEqual(model_config.ModelArch.inkling2_loop, res_man.config.arch);
+    try std.testing.expectEqual(model_config.QuantFormat.fitq, res_man.config.quant_format);
+    try std.testing.expectEqual(@as(u32, 2), res_man.config.quant_version);
+    try std.testing.expectEqualStrings(dir, res_man.pack_path);
 }
 
 test "findTokenizerInDir discovers tiktoken.model fallback without breaking precedence" {

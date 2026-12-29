@@ -428,8 +428,9 @@ pub fn estimateArenaBytesStage(
     for (0..count) |ri| {
         const rec = src.recordMetaAt(ri);
         if (rec.skip_in_arena or rec.is_vision_or_table or isPleHostOnlyRecord(rec.name)) continue;
+        const is_emb = std.mem.eql(u8, rec.name, nm.embedding);
         if (stage_opt) |st| {
-            if (!recordBelongsToStage(&nm, rec.name, st)) continue;
+            if (!recordBelongsToStage(&nm, rec.name, st) and !(load_mtp and is_emb)) continue;
         }
         const is_exp = isRoutedExpertRecord(&nm, rec);
         if (offload_moe and is_exp) continue;
@@ -521,6 +522,33 @@ pub fn estimateArenaBytesStage(
     return replicated_sum + tp_sharded + shard_slack + align_slack + hc_i8_bytes + sign_bytes + desc_bytes + w2_out_signs_bytes + mtp_bytes + 8 * 1024 * 1024;
 }
 
+pub fn estimateStageWeightsVramBytesExFromSource(
+    comptime SourceT: type,
+    src: *const SourceT,
+    mc: *const model_config.ModelConfig,
+    stage: pp_plan.StageSlice,
+    tp_world: u32,
+    host_embed: bool,
+    allow_hc_shard: bool,
+    load_mtp: bool,
+    opts: CodecOptions,
+) !u64 {
+    try weights.validateQwen4LoadInvariants(mc);
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const sh = try types.Qwen4ShardingPlan.initWithOptions(mc, w, 0, .{
+        .allow_hc_shard = allow_hc_shard,
+        .allow_moe_ep = false,
+    });
+    const eff_mtp = load_mtp and stage.has_head;
+    const need_embed = stage.has_embed or eff_mtp;
+    const emb_fitq_bytes: u64 = if (need_embed and host_embed)
+        @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4
+    else
+        0;
+    const raw = try estimateArenaBytesStage(SourceT, src, mc, sh, w, false, eff_mtp, opts, stage);
+    return raw -| emb_fitq_bytes;
+}
+
 pub fn estimateStageWeightsVramBytesFromSource(
     comptime SourceT: type,
     src: *const SourceT,
@@ -531,18 +559,7 @@ pub fn estimateStageWeightsVramBytesFromSource(
     allow_hc_shard: bool,
     opts: CodecOptions,
 ) !u64 {
-    try weights.validateQwen4LoadInvariants(mc);
-    const w: u32 = @max(@as(u32, 1), tp_world);
-    const sh = try types.Qwen4ShardingPlan.initWithOptions(mc, w, 0, .{
-        .allow_hc_shard = allow_hc_shard,
-        .allow_moe_ep = false,
-    });
-    const emb_fitq_bytes: u64 = if (stage.has_embed and host_embed)
-        @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4
-    else
-        0;
-    const raw = try estimateArenaBytesStage(SourceT, src, mc, sh, w, false, false, opts, stage);
-    return raw -| emb_fitq_bytes;
+    return estimateStageWeightsVramBytesExFromSource(SourceT, src, mc, stage, tp_world, host_embed, allow_hc_shard, false, opts);
 }
 
 pub fn readVramInfoFromSource(
@@ -774,7 +791,7 @@ pub fn loadQwen4WeightsFromSource(
     if (cfg.mtp_model_path != null) return error.UnsupportedQuantMethod;
     const has_mtp_in_src = hasMtpRecords(SourceT, src);
     if (stage.has_head and cfg.speculator_mode == .mtp and !has_mtp_in_src) return error.MissingMtpWeights;
-    const load_mtp = is_full_model and (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and has_mtp_in_src;
+    const load_mtp = stage.has_head and ((is_full_model and cfg.speculator_mode == .auto) or cfg.speculator_mode == .mtp) and has_mtp_in_src;
     const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
     const allow_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
         !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
@@ -844,7 +861,8 @@ pub fn loadQwen4WeightsFromSource(
         (if (offload_moe and cfg.moe_offload_disk_path != null) @as(u64, 4) * 1024 * 1024 * 1024 else 0);
     const ple_mode_est = ngram.resolvePleStorageModeEx(cfg.ple_storage, ple_total_bytes_est, ple_reserved_ram_bytes);
 
-    const emb_fitq_bytes: u64 = if (stage.has_embed and cfg.host_embed)
+    const need_embed = stage.has_embed or load_mtp;
+    const emb_fitq_bytes: u64 = if (need_embed and cfg.host_embed)
         @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4
     else
         0;
@@ -1717,7 +1735,7 @@ pub fn loadQwen4WeightsFromSource(
     errdefer if (ctx.host_embed_buf) |hb| device.freeMem(hb);
 
     const empty_sl = arena_mod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
-    const emb: Ctx.EmbedSlices = if (stage.has_embed)
+    const emb: Ctx.EmbedSlices = if (stage.has_embed or load_mtp)
         try ctx.uploadEmbed(nm.embedding)
     else
         .{ .i8_sl = empty_sl, .sc_sl = empty_sl };
@@ -2398,4 +2416,11 @@ test "fitq_common stage slicing partitions embed, layers, and head for PP=2" {
     const st1_host_emb = try estimateStageWeightsVramBytesFromSource(MockSource, &src, &mc, st1, 1, true, false, opts);
     try std.testing.expect(st0_host_emb < st0_dev_emb);
     try std.testing.expectEqual(st1_dev_emb, st1_host_emb);
+
+    // load_mtp=true on stage 1 (has_head=true, has_embed=false) adds MTP weights and
+    // embedding VRAM when host_embed=false, while host_embed=true subtracts the embedding.
+    const st1_mtp_dev_emb = try estimateStageWeightsVramBytesExFromSource(MockSource, &src, &mc, st1, 1, false, false, true, opts);
+    const st1_mtp_host_emb = try estimateStageWeightsVramBytesExFromSource(MockSource, &src, &mc, st1, 1, true, false, true, opts);
+    try std.testing.expect(st1_mtp_host_emb > st1_host_emb);
+    try std.testing.expect(st1_mtp_dev_emb > st1_mtp_host_emb);
 }

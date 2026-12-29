@@ -613,6 +613,7 @@ pub const AdaptiveSpecSchedule = struct {
     k4_ema: f64 = 0.52,
     k3_ema: f64 = 2.0,
     k2_ema: f64 = 0.35,
+    is_sparse_moe: bool = false,
 
     pub fn effectiveProbeInterval(self: *const AdaptiveSpecSchedule) u32 {
         return driver.effectiveProbeInterval(
@@ -623,7 +624,7 @@ pub const AdaptiveSpecSchedule = struct {
         );
     }
 
-    pub fn selectK(self: *const AdaptiveSpecSchedule, batch_size: u32) u32 {
+    pub fn selectKDense(self: *const AdaptiveSpecSchedule, batch_size: u32) u32 {
         if (batch_size == 0 or batch_size >= 4) return 0;
         if (batch_size == 3) return if (self.ema_accept >= 0.75) @min(self.max_draft, 2) else 0;
         if (batch_size == 2) {
@@ -640,6 +641,38 @@ pub const AdaptiveSpecSchedule = struct {
         return 0;
     }
 
+    /// Sparse-MoE concurrency-adaptive depth schedule (MoESD-style):
+    /// Preserves dense behavior for `c <= 3`, replaces the hard `c >= 4 => 0` cliff
+    /// with a cost/acceptance-gated `k = 1..2` band for `c = 4..7` where sparse expert
+    /// activation remains memory-bandwidth-bound, and tapers cleanly to `0` at `c >= 8`
+    /// or low acceptance.
+    pub fn selectKSparseMoe(self: *const AdaptiveSpecSchedule, batch_size: u32) u32 {
+        if (batch_size == 0 or self.max_draft == 0) return 0;
+        if (batch_size <= 3) return self.selectKDense(batch_size);
+        if (batch_size >= 8) return 0;
+        if (!std.math.isFinite(self.ema_accept) or self.ema_accept < self.min_ema) return 0;
+
+        const alpha = std.math.clamp(self.ema_accept, 0.0, 1.0);
+        const per_tok_overhead = 0.08 * @as(f64, @floatFromInt(batch_size));
+        const min_speedup: f64 = 1.05;
+
+        const gain_k1 = (1.0 + alpha) / (1.0 + per_tok_overhead);
+        const gain_k2 = (1.0 + alpha + alpha * alpha) / (1.0 + 2.0 * per_tok_overhead);
+
+        if (self.max_draft >= 2 and gain_k2 >= min_speedup and gain_k2 > gain_k1) {
+            return 2;
+        }
+        if (gain_k1 >= min_speedup) {
+            return 1;
+        }
+        return 0;
+    }
+
+    pub fn selectK(self: *const AdaptiveSpecSchedule, batch_size: u32) u32 {
+        if (self.is_sparse_moe) return self.selectKSparseMoe(batch_size);
+        return self.selectKDense(batch_size);
+    }
+
     /// Select draft count for a decode step; if below `min_ema` at small batch,
     /// enters depth-0 bypass and periodically emits a small re-probe (`probe_k`)
     /// after `effectiveProbeInterval()` non-speculative steps (with optional
@@ -652,7 +685,8 @@ pub const AdaptiveSpecSchedule = struct {
             self.probe_backoff_shift = 0;
             return k;
         }
-        if (batch_size > 0 and batch_size <= 2 and self.max_draft > 0) {
+        const bypass_cap: u32 = if (self.is_sparse_moe) 7 else 2;
+        if (batch_size > 0 and batch_size <= bypass_cap and self.max_draft > 0) {
             self.depth0_bypass = true;
             const interval = self.effectiveProbeInterval();
             if (interval > 0) {
@@ -960,6 +994,87 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
     try std.testing.expect(probs_tie[0] > 0.0);
     try std.testing.expect(probs_tie[1] > 0.0);
     try std.testing.expectEqual(probs_tie[1], probs_tie[2]);
+}
+
+test "spec sparse-MoE medium-batch schedule preserves dense defaults and tapers cleanly" {
+    // Dense defaults must remain completely unchanged.
+    const dense = AdaptiveSpecSchedule{
+        .max_draft = 7,
+        .ema_accept = 0.90,
+        .initial_ema = 0.90,
+    };
+    try std.testing.expect(!dense.is_sparse_moe);
+    try std.testing.expectEqual(@as(u32, 7), dense.selectK(1));
+    try std.testing.expectEqual(@as(u32, 3), dense.selectK(2));
+    try std.testing.expectEqual(@as(u32, 2), dense.selectK(3));
+    for (4..16) |bs| {
+        try std.testing.expectEqual(@as(u32, 0), dense.selectK(@intCast(bs)));
+    }
+
+    // Sparse-MoE schedule preserves c<=3 identically, enables k=1..2 for c=4..7
+    // when acceptance/cost justifies it, and tapers to 0 at c>=8 or low acceptance.
+    var moe = AdaptiveSpecSchedule{
+        .max_draft = 7,
+        .ema_accept = 0.90,
+        .initial_ema = 0.90,
+        .is_sparse_moe = true,
+        .cooldown_interval = 4,
+        .probe_k = 1,
+    };
+    try std.testing.expectEqual(dense.selectK(1), moe.selectK(1));
+    try std.testing.expectEqual(dense.selectK(2), moe.selectK(2));
+    try std.testing.expectEqual(dense.selectK(3), moe.selectK(3));
+    try std.testing.expectEqual(@as(u32, 0), moe.selectK(0));
+
+    for (4..8) |bs| {
+        const k = moe.selectK(@intCast(bs));
+        try std.testing.expect(k >= 1 and k <= 2);
+    }
+    try std.testing.expectEqual(@as(u32, 2), moe.selectK(4));
+    try std.testing.expectEqual(@as(u32, 2), moe.selectK(7));
+
+    // Moderate acceptance selects k=1 at c=4..5 and tapers at higher c.
+    moe.ema_accept = 0.55;
+    try std.testing.expectEqual(@as(u32, 1), moe.selectK(4));
+    try std.testing.expectEqual(@as(u32, 1), moe.selectK(5));
+    try std.testing.expectEqual(@as(u32, 0), moe.selectK(7));
+
+    // Respects max_draft = 1 cap.
+    moe.max_draft = 1;
+    moe.ema_accept = 0.90;
+    try std.testing.expectEqual(@as(u32, 1), moe.selectK(4));
+    moe.max_draft = 7;
+
+    // High batch size (c >= 8) always returns 0.
+    moe.ema_accept = 0.99;
+    for (8..17) |bs| {
+        try std.testing.expectEqual(@as(u32, 0), moe.selectK(@intCast(bs)));
+    }
+
+    // Low acceptance tapers to 0 and non-finite EMA returns 0 safely.
+    moe.ema_accept = 0.25;
+    for (4..8) |bs| {
+        try std.testing.expectEqual(@as(u32, 0), moe.selectK(@intCast(bs)));
+    }
+    moe.ema_accept = std.math.nan(f64);
+    try std.testing.expectEqual(@as(u32, 0), moe.selectK(4));
+
+    // Cooldown re-probe works in medium-batch sparse-MoE mode too.
+    moe.ema_accept = 0.25;
+    for (0..3) |_| try std.testing.expectEqual(@as(u32, 0), moe.stepSelectK(5));
+    try std.testing.expect(moe.depth0_bypass);
+    try std.testing.expectEqual(@as(u32, 1), moe.stepSelectK(5));
+
+    // Monotonicity check: non-increasing in batch_size for fixed alpha, non-decreasing in alpha for fixed batch_size.
+    for ([_]f64{ 0.35, 0.50, 0.65, 0.80, 0.95 }) |alpha| {
+        moe.ema_accept = alpha;
+        var prev_k = moe.selectKSparseMoe(4);
+        for (5..10) |bs| {
+            const cur_k = moe.selectKSparseMoe(@intCast(bs));
+            try std.testing.expect(cur_k <= prev_k);
+            prev_k = cur_k;
+        }
+    }
 }
 
 test {

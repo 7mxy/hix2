@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const verify_isa = @import("verify_isa.zig");
+const targets = @import("targets.zig");
 
 pub const SCHEMA_VERSION = "hix2_probe_hw_v1";
 
@@ -660,6 +661,30 @@ pub fn parsePciConfigAcs(cfg: []const u8) AcsInfo {
     return .{ .readable = true, .present = false };
 }
 
+/// Returns true when PCIe Extended Capability 0x0015 (Resizable BAR) is present
+/// with at least one advertised resizable BAR entry (ctrl bits [7:5] != 0).
+/// Returns false when config space is unreadable/truncated or lacks the capability.
+pub fn parsePciConfigRebar(cfg: []const u8) bool {
+    if (cfg.len < 0x10C) return false;
+    var off: usize = 0x100;
+    var hops: usize = 0;
+    while (off >= 0x100 and off + 4 <= cfg.len and hops < 128) : (hops += 1) {
+        const hdr = readU32Le(cfg, off);
+        if (hdr == 0 or hdr == 0xffff_ffff) break;
+        const cap_id: u16 = @intCast(hdr & 0xffff);
+        const next_off: usize = @intCast((hdr >> 20) & 0xffc);
+        if (cap_id == 0x0015) {
+            if (off + 12 > cfg.len) return false;
+            const ctrl_reg = readU32Le(cfg, off + 8);
+            const num_bars = (ctrl_reg >> 5) & 0x7;
+            return num_bars != 0;
+        }
+        if (next_off == 0 or next_off == off) break;
+        off = next_off;
+    }
+    return false;
+}
+
 fn parseHexPrefixed(s: []const u8) ?u32 {
     const t = std.mem.trim(u8, s, " \t\r\n");
     if (std.mem.startsWith(u8, t, "0x") or std.mem.startsWith(u8, t, "0X")) {
@@ -811,10 +836,13 @@ pub fn probePciTopology(
 
         const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config", .{dev_dir});
         defer allocator.free(cfg_path);
-        const acs: AcsInfo = if (readSmallFileOpt(allocator, io, cfg_path, 4096)) |cfg_bytes| blk: {
+        var acs: AcsInfo = .{ .readable = false };
+        var resizeable_bar = false;
+        if (readSmallFileOpt(allocator, io, cfg_path, 4096)) |cfg_bytes| {
             defer allocator.free(cfg_bytes);
-            break :blk parsePciConfigAcs(cfg_bytes);
-        } else .{ .readable = false };
+            acs = parsePciConfigAcs(cfg_bytes);
+            resizeable_bar = parsePciConfigRebar(cfg_bytes);
+        }
 
         // Walk upstream bridges via realPathFile of dev_dir
         var bridges = std.ArrayList(PciBridgeHop).empty;
@@ -879,7 +907,7 @@ pub fn probePciTopology(
             .max_link_width = max_w,
             .p2pdma_present = p2pdma_present,
             .bar0_bytes = bar0_bytes,
-            .resizeable_bar = bar0_bytes >= (256 * 1024 * 1024),
+            .resizeable_bar = resizeable_bar,
             .acs = acs,
             .upstream_bridges = try bridges.toOwnedSlice(allocator),
         });
@@ -1417,6 +1445,543 @@ pub fn runCli(
 }
 
 // ===========================================================================
+// LDS Bank-Conflict Stride & Padding Analyzer (`kir probe-lds`)
+// ===========================================================================
+
+pub const LDS_SCHEMA_VERSION = "hix2_probe_lds_v1";
+
+pub const LdsAccessPattern = enum {
+    row_major,
+    col_major,
+    strided,
+
+    pub fn asStr(self: LdsAccessPattern) []const u8 {
+        return switch (self) {
+            .row_major => "row_major",
+            .col_major => "col_major",
+            .strided => "strided",
+        };
+    }
+
+    pub fn parse(raw: []const u8) ?LdsAccessPattern {
+        if (std.mem.eql(u8, raw, "row_major") or std.mem.eql(u8, raw, "row-major")) return .row_major;
+        if (std.mem.eql(u8, raw, "col_major") or std.mem.eql(u8, raw, "col-major")) return .col_major;
+        if (std.mem.eql(u8, raw, "strided")) return .strided;
+        return null;
+    }
+};
+
+pub const LdsProbeOptions = struct {
+    arch: []const u8 = "gfx1030",
+    banks_override: ?u32 = null,
+    bank_width_bytes: u32 = 4,
+    lds_limit_override: ?u32 = null,
+    elem_bytes: u32 = 2,
+    width: u32 = 32,
+    height: u32 = 32,
+    pad_bytes: u32 = 0,
+    pattern: LdsAccessPattern = .col_major,
+    stride_elems: ?u32 = null,
+    threads_per_wg: u32 = 0,
+};
+
+pub const LdsProbeReport = struct {
+    schema: []const u8 = LDS_SCHEMA_VERSION,
+    arch: []const u8,
+    wave_size: u32,
+    num_banks: u32,
+    bank_width_bytes: u32,
+    lds_per_cu_bytes: u32,
+    lds_alloc_granule: u32,
+    elem_bytes: u32,
+    width: u32,
+    height: u32,
+    pattern: LdsAccessPattern,
+    stride_elems: u32,
+    pad_bytes: u32,
+    row_stride_bytes: u32,
+    row_stride_elems_f64: f64,
+    conflict_wayness: u32,
+    words_per_lane: u32,
+    lanes_per_phase: u32,
+    total_lds_bytes: u32,
+    lds_alloc_bytes: u32,
+    lds_max_wgs_per_cu: u32,
+    threads_per_wg: u32,
+    max_wgs_per_cu: u32,
+    active_waves_per_simd: ?u32,
+    recommended_pad_bytes: u32,
+    recommended_pad_elems: f64,
+    recommended_aligned_pad_bytes: u32,
+    recommended_aligned_pad_elems: f64,
+    recommended_row_stride_bytes: u32,
+    recommended_lds_bytes: u32,
+    recommended_max_wgs_per_cu: u32,
+    recommended_wayness: u32,
+};
+
+fn alignUpU32Checked(val: u32, align_to: u32) !u32 {
+    if (align_to <= 1) return val;
+    const rem = val % align_to;
+    if (rem == 0) return val;
+    return std.math.add(u32, val, align_to - rem) catch error.InvalidLdsParams;
+}
+
+fn divCeilU32(num: u32, den: u32) u32 {
+    const q = num / den;
+    return if ((num % den) == 0) q else q + 1;
+}
+
+/// Computes exact bank-conflict wayness across one wavefront phase using distinct
+/// bank-word (DWORD) tracking so broadcasts and sub-word accesses within the same
+/// 4B bank word do not spuriously count as conflicts.
+///
+/// For wide accesses (`elem_bytes > bank_width_bytes`, e.g. `ds_read_b64` /
+/// `ds_read_b128`), models hardware multi-cycle bank phases of
+/// `lanes_per_phase = max(1, num_banks / words_per_lane)` lanes.
+pub fn computeLdsConflictWayness(
+    num_banks: u32,
+    bank_width_bytes: u32,
+    wave_size: u32,
+    elem_bytes: u32,
+    tile_width: u32,
+    row_stride_bytes: u32,
+    pattern: LdsAccessPattern,
+    stride_elems: u32,
+) u32 {
+    const bw = @max(@as(u32, 1), bank_width_bytes);
+    const nb = @max(@as(u32, 1), num_banks);
+    const ws = @max(@as(u32, 1), wave_size);
+    const eb = @max(@as(u32, 1), elem_bytes);
+    const tw = @max(@as(u32, 1), tile_width);
+    const words_per_lane: u32 = @max(@as(u32, 1), @as(u32, @intCast((@as(u64, eb) + bw - 1) / bw)));
+    const lanes_per_phase = @max(@as(u32, 1), @min(ws, nb / words_per_lane));
+
+    const max_banks = 256;
+    const eff_nb = @min(nb, max_banks);
+    const max_hits_per_bank = 64;
+    var bank_words: [max_banks][max_hits_per_bank]u64 = undefined;
+    var bank_counts: [max_banks]u32 = undefined;
+
+    var worst_way: u32 = 1;
+    var phase_start: u32 = 0;
+    while (phase_start < ws) : (phase_start += lanes_per_phase) {
+        const phase_end = @min(ws, phase_start + lanes_per_phase);
+        @memset(bank_counts[0..eff_nb], 0);
+        var lane: u32 = phase_start;
+        while (lane < phase_end) : (lane += 1) {
+            const base_addr: u64 = switch (pattern) {
+                .row_major => @as(u64, lane / tw) * row_stride_bytes + @as(u64, lane % tw) * eb,
+                .col_major => @as(u64, lane) * row_stride_bytes,
+                .strided => @as(u64, lane) * @as(u64, stride_elems) * eb,
+            };
+            const first_word = base_addr / bw;
+            const last_word = (base_addr + eb - 1) / bw;
+            var word_id = first_word;
+            while (word_id <= last_word) : (word_id += 1) {
+                const bank: usize = @intCast(word_id % eff_nb);
+                const cnt = bank_counts[bank];
+                var seen = false;
+                var si: u32 = 0;
+                while (si < cnt) : (si += 1) {
+                    if (bank_words[bank][si] == word_id) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen and cnt < max_hits_per_bank) {
+                    bank_words[bank][cnt] = word_id;
+                    bank_counts[bank] = cnt + 1;
+                    if (cnt + 1 > worst_way) worst_way = cnt + 1;
+                }
+            }
+        }
+    }
+    return worst_way;
+}
+
+fn findMinimalConflictFreePad(
+    num_banks: u32,
+    bank_width_bytes: u32,
+    cycle_bytes: u32,
+    base_row_bytes: u32,
+    wave_size: u32,
+    elem_bytes: u32,
+    tile_width: u32,
+    pattern: LdsAccessPattern,
+    explicit_stride_elems: ?u32,
+    step_bytes: u32,
+) struct { pad_bytes: u32, wayness: u32 } {
+    var best_pad: u32 = 0;
+    var best_way: u32 = std.math.maxInt(u32);
+    var p: u32 = 0;
+    while (p <= cycle_bytes) {
+        const cand_row_bytes = std.math.add(u32, base_row_bytes, p) catch break;
+        const cand_stride_elems = explicit_stride_elems orelse divCeilU32(cand_row_bytes, elem_bytes);
+        const way = computeLdsConflictWayness(
+            num_banks,
+            bank_width_bytes,
+            wave_size,
+            elem_bytes,
+            tile_width,
+            cand_row_bytes,
+            pattern,
+            cand_stride_elems,
+        );
+        if (way == 1) return .{ .pad_bytes = p, .wayness = 1 };
+        if (way < best_way) {
+            best_way = way;
+            best_pad = p;
+        }
+        p = std.math.add(u32, p, step_bytes) catch break;
+    }
+    return .{ .pad_bytes = best_pad, .wayness = best_way };
+}
+
+pub fn analyzeLds(opts: LdsProbeOptions) !LdsProbeReport {
+    const arch_id = targets.parseArchName(opts.arch) orelse return error.UnsupportedArch;
+    const spec = targets.specFor(arch_id);
+    if (opts.elem_bytes == 0 or opts.width == 0 or opts.height == 0 or opts.bank_width_bytes == 0) {
+        return error.InvalidLdsParams;
+    }
+
+    const num_banks = opts.banks_override orelse spec.lds_banks;
+    if (num_banks == 0 or num_banks > 256) return error.InvalidLdsParams;
+    const lds_limit = opts.lds_limit_override orelse spec.lds_per_cu_bytes;
+    const gran = @max(@as(u32, 1), spec.lds_alloc_granule);
+    const ws = spec.wave_size;
+    const eb = opts.elem_bytes;
+    const bw = opts.bank_width_bytes;
+    const cycle_bytes = std.math.mul(u32, num_banks, bw) catch return error.InvalidLdsParams;
+    const words_per_lane: u32 = @max(@as(u32, 1), divCeilU32(eb, bw));
+    const lanes_per_phase = @max(@as(u32, 1), @min(ws, num_banks / words_per_lane));
+
+    const base_row_bytes = std.math.mul(u32, opts.width, eb) catch return error.InvalidLdsParams;
+    const row_stride_bytes = std.math.add(u32, base_row_bytes, opts.pad_bytes) catch return error.InvalidLdsParams;
+    const eff_stride_elems = opts.stride_elems orelse divCeilU32(row_stride_bytes, eb);
+
+    const way = computeLdsConflictWayness(
+        num_banks,
+        bw,
+        ws,
+        eb,
+        opts.width,
+        row_stride_bytes,
+        opts.pattern,
+        eff_stride_elems,
+    );
+
+    const total_lds_bytes = std.math.mul(u32, opts.height, row_stride_bytes) catch return error.InvalidLdsParams;
+    const lds_alloc_bytes = try alignUpU32Checked(total_lds_bytes, gran);
+    const max_waves_per_cu = std.math.mul(u32, spec.max_waves_per_simd, spec.simds_per_cu) catch return error.InvalidLdsParams;
+    const lds_max_wgs = if (lds_alloc_bytes == 0) max_waves_per_cu else lds_limit / lds_alloc_bytes;
+
+    var max_wgs = lds_max_wgs;
+    var active_waves_per_simd: ?u32 = null;
+    if (opts.threads_per_wg > 0) {
+        const waves_per_wg = divCeilU32(opts.threads_per_wg, ws);
+        const wave_cap_wgs = max_waves_per_cu / @max(@as(u32, 1), waves_per_wg);
+        max_wgs = @min(lds_max_wgs, wave_cap_wgs);
+        const active_waves = std.math.mul(u32, max_wgs, waves_per_wg) catch return error.InvalidLdsParams;
+        active_waves_per_simd = divCeilU32(active_waves, @max(@as(u32, 1), spec.simds_per_cu));
+    }
+
+    const min_rec = findMinimalConflictFreePad(num_banks, bw, cycle_bytes, base_row_bytes, ws, eb, opts.width, opts.pattern, opts.stride_elems, eb);
+    const aligned_step = @max(eb, bw);
+    const aligned_rec = findMinimalConflictFreePad(num_banks, bw, cycle_bytes, base_row_bytes, ws, eb, opts.width, opts.pattern, opts.stride_elems, aligned_step);
+
+    const rec_row_stride = std.math.add(u32, base_row_bytes, min_rec.pad_bytes) catch return error.InvalidLdsParams;
+    const rec_lds_bytes = std.math.mul(u32, opts.height, rec_row_stride) catch return error.InvalidLdsParams;
+    const rec_alloc = try alignUpU32Checked(rec_lds_bytes, gran);
+    const rec_lds_max_wgs = if (rec_alloc == 0) max_waves_per_cu else lds_limit / rec_alloc;
+    const rec_max_wgs = if (opts.threads_per_wg > 0) blk: {
+        const waves_per_wg = divCeilU32(opts.threads_per_wg, ws);
+        break :blk @min(rec_lds_max_wgs, max_waves_per_cu / @max(@as(u32, 1), waves_per_wg));
+    } else rec_lds_max_wgs;
+
+    return .{
+        .arch = spec.name(),
+        .wave_size = ws,
+        .num_banks = num_banks,
+        .bank_width_bytes = bw,
+        .lds_per_cu_bytes = lds_limit,
+        .lds_alloc_granule = gran,
+        .elem_bytes = eb,
+        .width = opts.width,
+        .height = opts.height,
+        .pattern = opts.pattern,
+        .stride_elems = eff_stride_elems,
+        .pad_bytes = opts.pad_bytes,
+        .row_stride_bytes = row_stride_bytes,
+        .row_stride_elems_f64 = @as(f64, @floatFromInt(row_stride_bytes)) / @as(f64, @floatFromInt(eb)),
+        .conflict_wayness = way,
+        .words_per_lane = words_per_lane,
+        .lanes_per_phase = lanes_per_phase,
+        .total_lds_bytes = total_lds_bytes,
+        .lds_alloc_bytes = lds_alloc_bytes,
+        .lds_max_wgs_per_cu = lds_max_wgs,
+        .threads_per_wg = opts.threads_per_wg,
+        .max_wgs_per_cu = max_wgs,
+        .active_waves_per_simd = active_waves_per_simd,
+        .recommended_pad_bytes = min_rec.pad_bytes,
+        .recommended_pad_elems = @as(f64, @floatFromInt(min_rec.pad_bytes)) / @as(f64, @floatFromInt(eb)),
+        .recommended_aligned_pad_bytes = aligned_rec.pad_bytes,
+        .recommended_aligned_pad_elems = @as(f64, @floatFromInt(aligned_rec.pad_bytes)) / @as(f64, @floatFromInt(eb)),
+        .recommended_row_stride_bytes = rec_row_stride,
+        .recommended_lds_bytes = rec_lds_bytes,
+        .recommended_max_wgs_per_cu = rec_max_wgs,
+        .recommended_wayness = min_rec.wayness,
+    };
+}
+
+pub fn writeLdsJsonReport(w: anytype, rep: LdsProbeReport) !void {
+    try w.writeAll("{\"schema\":");
+    try writeJsonStr(w, rep.schema);
+    try w.writeAll(",\"arch\":");
+    try writeJsonStr(w, rep.arch);
+    try w.print(
+        ",\"wave_size\":{d},\"num_banks\":{d},\"bank_width_bytes\":{d},\"lds_per_cu_bytes\":{d},\"lds_alloc_granule\":{d},\"elem_bytes\":{d},\"width\":{d},\"height\":{d},\"pattern\":\"{s}\",\"stride_elems\":{d},\"pad_bytes\":{d},\"row_stride_bytes\":{d},\"row_stride_elems\":{d:.2},\"conflict_wayness\":{d},\"words_per_lane\":{d},\"lanes_per_phase\":{d},\"total_lds_bytes\":{d},\"lds_alloc_bytes\":{d},\"lds_max_wgs_per_cu\":{d},\"threads_per_wg\":{d},\"max_wgs_per_cu\":{d},\"active_waves_per_simd\":",
+        .{
+            rep.wave_size,
+            rep.num_banks,
+            rep.bank_width_bytes,
+            rep.lds_per_cu_bytes,
+            rep.lds_alloc_granule,
+            rep.elem_bytes,
+            rep.width,
+            rep.height,
+            rep.pattern.asStr(),
+            rep.stride_elems,
+            rep.pad_bytes,
+            rep.row_stride_bytes,
+            rep.row_stride_elems_f64,
+            rep.conflict_wayness,
+            rep.words_per_lane,
+            rep.lanes_per_phase,
+            rep.total_lds_bytes,
+            rep.lds_alloc_bytes,
+            rep.lds_max_wgs_per_cu,
+            rep.threads_per_wg,
+            rep.max_wgs_per_cu,
+        },
+    );
+    if (rep.active_waves_per_simd) |aw| {
+        try w.print("{d}", .{aw});
+    } else {
+        try w.writeAll("null");
+    }
+    try w.print(
+        ",\"recommended\":{{\"pad_bytes\":{d},\"pad_elems\":{d:.2},\"aligned_pad_bytes\":{d},\"aligned_pad_elems\":{d:.2},\"row_stride_bytes\":{d},\"lds_bytes\":{d},\"max_wgs_per_cu\":{d},\"conflict_wayness\":{d}}}}}\n",
+        .{
+            rep.recommended_pad_bytes,
+            rep.recommended_pad_elems,
+            rep.recommended_aligned_pad_bytes,
+            rep.recommended_aligned_pad_elems,
+            rep.recommended_row_stride_bytes,
+            rep.recommended_lds_bytes,
+            rep.recommended_max_wgs_per_cu,
+            rep.recommended_wayness,
+        },
+    );
+}
+
+pub fn writeLdsHumanReport(w: anytype, rep: LdsProbeReport) !void {
+    const status = if (rep.conflict_wayness == 1) "CONFLICT-FREE" else "BANK-CONFLICT";
+    try w.print("kir probe-lds [{s}] arch={s} ({d} banks x {d}B, {d}B/CU, granule={d}B, wave={d})\n", .{
+        status,
+        rep.arch,
+        rep.num_banks,
+        rep.bank_width_bytes,
+        rep.lds_per_cu_bytes,
+        rep.lds_alloc_granule,
+        rep.wave_size,
+    });
+    try w.print("  tile={d}x{d} elem={d}B pattern={s} stride_elems={d} pad={d}B row_stride={d}B ({d:.2} elems)\n", .{
+        rep.height,
+        rep.width,
+        rep.elem_bytes,
+        rep.pattern.asStr(),
+        rep.stride_elems,
+        rep.pad_bytes,
+        rep.row_stride_bytes,
+        rep.row_stride_elems_f64,
+    });
+    try w.print("  conflicts={d}x (words/lane={d}, lanes/phase={d})\n", .{
+        rep.conflict_wayness,
+        rep.words_per_lane,
+        rep.lanes_per_phase,
+    });
+    try w.print("  lds_footprint={d}B (alloc={d}B) lds_max_wgs/CU={d}", .{
+        rep.total_lds_bytes,
+        rep.lds_alloc_bytes,
+        rep.lds_max_wgs_per_cu,
+    });
+    if (rep.active_waves_per_simd) |aw| {
+        try w.print(" threads/wg={d} max_wgs/CU={d} ({d} waves/SIMD)\n", .{
+            rep.threads_per_wg,
+            rep.max_wgs_per_cu,
+            aw,
+        });
+    } else {
+        try w.writeByte('\n');
+    }
+    try w.print("  recommended_min_pad={d}B ({d:.2} elems) -> stride={d}B lds={d}B max_wgs/CU={d} ({d}x)\n", .{
+        rep.recommended_pad_bytes,
+        rep.recommended_pad_elems,
+        rep.recommended_row_stride_bytes,
+        rep.recommended_lds_bytes,
+        rep.recommended_max_wgs_per_cu,
+        rep.recommended_wayness,
+    });
+    if (rep.recommended_aligned_pad_bytes != rep.recommended_pad_bytes) {
+        try w.print("  recommended_aligned_pad={d}B ({d:.2} elems, {d}B-aligned)\n", .{
+            rep.recommended_aligned_pad_bytes,
+            rep.recommended_aligned_pad_elems,
+            @max(rep.elem_bytes, rep.bank_width_bytes),
+        });
+    }
+}
+
+pub fn runLdsCli(
+    it: *std.process.Args.Iterator,
+    out: anytype,
+    err_w: anytype,
+) !u8 {
+    var opts = LdsProbeOptions{};
+    var pad_bytes_set = false;
+    var pad_elems_opt: ?u32 = null;
+    var json_mode = false;
+
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--arch")) {
+            opts.arch = it.next() orelse {
+                try err_w.writeAll("Missing value for --arch\n");
+                return 2;
+            };
+        } else if (std.mem.eql(u8, arg, "--banks")) {
+            const v = it.next() orelse {
+                try err_w.writeAll("Missing value for --banks\n");
+                return 2;
+            };
+            opts.banks_override = std.fmt.parseInt(u32, v, 10) catch return 2;
+        } else if (std.mem.eql(u8, arg, "--bank-width")) {
+            const v = it.next() orelse {
+                try err_w.writeAll("Missing value for --bank-width\n");
+                return 2;
+            };
+            opts.bank_width_bytes = std.fmt.parseInt(u32, v, 10) catch return 2;
+        } else if (std.mem.eql(u8, arg, "--lds-limit")) {
+            const v = it.next() orelse {
+                try err_w.writeAll("Missing value for --lds-limit\n");
+                return 2;
+            };
+            opts.lds_limit_override = std.fmt.parseInt(u32, v, 10) catch return 2;
+        } else if (std.mem.eql(u8, arg, "--elem-bytes")) {
+            const v = it.next() orelse {
+                try err_w.writeAll("Missing value for --elem-bytes\n");
+                return 2;
+            };
+            opts.elem_bytes = std.fmt.parseInt(u32, v, 10) catch return 2;
+        } else if (std.mem.eql(u8, arg, "--width") or std.mem.eql(u8, arg, "--tile-w")) {
+            const v = it.next() orelse {
+                try err_w.print("Missing value for {s}\n", .{arg});
+                return 2;
+            };
+            opts.width = std.fmt.parseInt(u32, v, 10) catch return 2;
+        } else if (std.mem.eql(u8, arg, "--height") or std.mem.eql(u8, arg, "--tile-h")) {
+            const v = it.next() orelse {
+                try err_w.print("Missing value for {s}\n", .{arg});
+                return 2;
+            };
+            opts.height = std.fmt.parseInt(u32, v, 10) catch return 2;
+        } else if (std.mem.eql(u8, arg, "--pad-bytes")) {
+            const v = it.next() orelse {
+                try err_w.writeAll("Missing value for --pad-bytes\n");
+                return 2;
+            };
+            opts.pad_bytes = std.fmt.parseInt(u32, v, 10) catch return 2;
+            pad_bytes_set = true;
+        } else if (std.mem.eql(u8, arg, "--pad-elems")) {
+            const v = it.next() orelse {
+                try err_w.writeAll("Missing value for --pad-elems\n");
+                return 2;
+            };
+            pad_elems_opt = std.fmt.parseInt(u32, v, 10) catch return 2;
+        } else if (std.mem.eql(u8, arg, "--pattern")) {
+            const v = it.next() orelse {
+                try err_w.writeAll("Missing value for --pattern\n");
+                return 2;
+            };
+            opts.pattern = LdsAccessPattern.parse(v) orelse {
+                try err_w.print("Invalid --pattern: {s} (expected row_major, col_major, or strided)\n", .{v});
+                return 2;
+            };
+        } else if (std.mem.eql(u8, arg, "--stride-elems")) {
+            const v = it.next() orelse {
+                try err_w.writeAll("Missing value for --stride-elems\n");
+                return 2;
+            };
+            opts.stride_elems = std.fmt.parseInt(u32, v, 10) catch return 2;
+        } else if (std.mem.eql(u8, arg, "--threads")) {
+            const v = it.next() orelse {
+                try err_w.writeAll("Missing value for --threads\n");
+                return 2;
+            };
+            opts.threads_per_wg = std.fmt.parseInt(u32, v, 10) catch return 2;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            json_mode = true;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try out.writeAll(
+                \\Usage: kir probe-lds [options]
+                \\
+                \\Options:
+                \\  --arch <name>         Target RDNA arch for bank/LDS defaults (default: gfx1030)
+                \\  --banks <n>           Override LDS bank count (default: from targets.zig, 32)
+                \\  --bank-width <bytes>  Bank word width in bytes (default: 4)
+                \\  --lds-limit <bytes>   Override LDS bytes per CU (default: from targets.zig, 65536)
+                \\  --elem-bytes <bytes>  Element size in bytes: 1, 2, 4, 8, 16 (default: 2)
+                \\  --width, --tile-w <n> Logical row width in elements (default: 32)
+                \\  --height, --tile-h <n> Tile height in rows (default: 32)
+                \\  --pad-bytes <bytes>   Explicit per-row padding in bytes (default: 0)
+                \\  --pad-elems <elems>   Explicit per-row padding in elements (mutually exclusive with --pad-bytes)
+                \\  --pattern <mode>      Access pattern: row_major | col_major | strided (default: col_major)
+                \\  --stride-elems <n>    Lane stride in elements for strided pattern
+                \\  --threads <n>         Workgroup threads for wave-capped CU residency calculation
+                \\  --json                Emit structured JSON report
+                \\
+            );
+            return 0;
+        } else {
+            try err_w.print("Unknown probe-lds flag: {s}\n", .{arg});
+            return 2;
+        }
+    }
+
+    if (pad_bytes_set and pad_elems_opt != null) {
+        try err_w.writeAll("probe-lds: pass only one of --pad-bytes or --pad-elems\n");
+        return 2;
+    }
+    if (pad_elems_opt) |pe| {
+        opts.pad_bytes = std.math.mul(u32, pe, opts.elem_bytes) catch {
+            try err_w.writeAll("probe-lds error: InvalidLdsParams\n");
+            return 2;
+        };
+    }
+
+    const rep = analyzeLds(opts) catch |err| {
+        try err_w.print("probe-lds error: {s}\n", .{@errorName(err)});
+        return 2;
+    };
+
+    if (json_mode) {
+        try writeLdsJsonReport(out, rep);
+    } else {
+        try writeLdsHumanReport(out, rep);
+    }
+    return 0;
+}
+
+// ===========================================================================
 // Unit tests
 // ===========================================================================
 
@@ -1446,6 +2011,30 @@ test "probe_hw parses PCIe ACS extended capability 0x000D accurately" {
     try std.testing.expect(acs.p2p_completion_redirect);
     try std.testing.expect(acs.upstream_forwarding);
     try std.testing.expect(!acs.p2p_egress_control);
+}
+
+test "probe_hw parses PCIe Resizable BAR extended capability 0x0015 accurately" {
+    // Truncated/unreadable config space must not report ReBAR.
+    var short_cfg: [0x100]u8 = @splat(0);
+    try std.testing.expect(!parsePciConfigRebar(&short_cfg));
+
+    // Config with AER (0x0001) + ACS (0x000D) but no ReBAR (0x0015).
+    var no_rebar: [512]u8 = @splat(0);
+    std.mem.writeInt(u32, no_rebar[0x100..][0..4], 0x0001 | (0x140 << 20), .little);
+    std.mem.writeInt(u32, no_rebar[0x140..][0..4], 0x000D, .little);
+    try std.testing.expect(!parsePciConfigRebar(&no_rebar));
+
+    // Config with AER (0x0001) -> ReBAR (0x0015) advertising 1 resizable BAR (ctrl[7:5]=1).
+    var with_rebar: [512]u8 = @splat(0);
+    std.mem.writeInt(u32, with_rebar[0x100..][0..4], 0x0001 | (0x180 << 20), .little);
+    std.mem.writeInt(u32, with_rebar[0x180..][0..4], 0x0015, .little);
+    std.mem.writeInt(u32, with_rebar[0x184..][0..4], 0x0000_00F0, .little); // supported sizes
+    std.mem.writeInt(u32, with_rebar[0x188..][0..4], 1 << 5, .little); // num_bars=1
+    try std.testing.expect(parsePciConfigRebar(&with_rebar));
+
+    // ReBAR header with num_bars=0 is rejected.
+    std.mem.writeInt(u32, with_rebar[0x188..][0..4], 0, .little);
+    try std.testing.expect(!parsePciConfigRebar(&with_rebar));
 }
 
 test "probe_hw collects synthetic KFD, PCI (incl ACP + ACS), and kernel config into JSON without leaks" {
@@ -1515,7 +2104,8 @@ test "probe_hw collects synthetic KFD, PCI (incl ACP + ACS), and kernel config i
     try std.testing.expectEqual(@as(u32, 64), rep.kfd_nodes[0].num_gws);
     try std.testing.expectEqual(@as(u32, 1), rep.acp_devices_found);
     try std.testing.expectEqual(@as(usize, 2), rep.pci_amd_devices.len);
-    try std.testing.expect(rep.pci_amd_devices[0].resizeable_bar);
+    // BAR0 is 32 GiB, but no PCI config file provides ext cap 0x0015 -> must be false.
+    try std.testing.expect(!rep.pci_amd_devices[0].resizeable_bar);
     try std.testing.expect(rep.pci_amd_devices[0].p2pdma_present);
 
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -1524,4 +2114,119 @@ test "probe_hw collects synthetic KFD, PCI (incl ACP + ACS), and kernel config i
     const json = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, json, "\"CONFIG_PCI_P2PDMA\":\"y\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"role\":\"acp_audio_coprocessor\"") != null);
+}
+
+test "probe_lds derives bank/LDS defaults from targets.zig and analyzes common RDNA tiles" {
+    // 1. f32 32x32 col_major: unpadded 128B -> 32x conflict; +4B (+1 elem) -> 1x conflict-free.
+    const f32_unpad = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 4, .width = 32, .height = 32, .pattern = .col_major });
+    try std.testing.expectEqual(@as(u32, 32), f32_unpad.num_banks);
+    try std.testing.expectEqual(@as(u32, 65536), f32_unpad.lds_per_cu_bytes);
+    try std.testing.expectEqual(@as(u32, 32), f32_unpad.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 128), f32_unpad.row_stride_bytes);
+    try std.testing.expectEqual(@as(u32, 4), f32_unpad.recommended_pad_bytes);
+    try std.testing.expectEqual(@as(u32, 132), f32_unpad.recommended_row_stride_bytes);
+    try std.testing.expectEqual(@as(u32, 1), f32_unpad.recommended_wayness);
+    try std.testing.expectEqual(@as(u32, 4096), f32_unpad.total_lds_bytes);
+    try std.testing.expectEqual(@as(u32, 16), f32_unpad.lds_max_wgs_per_cu);
+
+    const f32_pad1 = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 4, .width = 32, .height = 32, .pad_bytes = 4, .pattern = .col_major });
+    try std.testing.expectEqual(@as(u32, 1), f32_pad1.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 132), f32_pad1.row_stride_bytes);
+    try std.testing.expectEqual(@as(u32, 4224), f32_pad1.total_lds_bytes);
+    try std.testing.expectEqual(@as(u32, 5120), f32_pad1.lds_alloc_bytes); // aligned to 1024B RDNA2 granule
+    try std.testing.expectEqual(@as(u32, 12), f32_pad1.lds_max_wgs_per_cu);
+
+    // 2. fp16 32x32 and 64x32 col_major: unpadded 64B -> 16x; +2B (+1 elem) -> 1x; 4B-aligned pad is +4B.
+    const fp16_32 = try analyzeLds(.{ .arch = "gfx1100", .elem_bytes = 2, .width = 32, .height = 32, .pattern = .col_major });
+    try std.testing.expectEqual(@as(u32, 16), fp16_32.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 2), fp16_32.recommended_pad_bytes);
+    try std.testing.expectEqual(@as(u32, 4), fp16_32.recommended_aligned_pad_bytes);
+    try std.testing.expectEqual(@as(u32, 1), fp16_32.recommended_wayness);
+
+    const fp16_64x32 = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 2, .width = 32, .height = 64, .pad_bytes = 4, .pattern = .col_major, .threads_per_wg = 256 });
+    try std.testing.expectEqual(@as(u32, 1), fp16_64x32.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 4352), fp16_64x32.total_lds_bytes);
+    try std.testing.expectEqual(@as(u32, 4), fp16_64x32.max_wgs_per_cu); // capped by 32 waves/CU / 8 waves/WG
+    try std.testing.expectEqual(@as(u32, 16), fp16_64x32.active_waves_per_simd.?);
+
+    // 3. fp16 16x16 col_major: unpadded 32B -> 8x; +2B (34B) still collides (t=1 & t=16 -> bank 8), minimal 1x is +4B (+2 elems, 36B).
+    const fp16_16 = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 2, .width = 16, .height = 16, .pattern = .col_major });
+    try std.testing.expectEqual(@as(u32, 8), fp16_16.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 4), fp16_16.recommended_pad_bytes);
+    try std.testing.expectEqual(@as(u32, 4), fp16_16.recommended_aligned_pad_bytes);
+    const fp16_16_pad2 = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 2, .width = 16, .height = 16, .pad_bytes = 2, .pattern = .col_major });
+    try std.testing.expectEqual(@as(u32, 2), fp16_16_pad2.conflict_wayness);
+
+    // 4. i8 32x32 row_major vs col_major.
+    const i8_row = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 1, .width = 32, .height = 32, .pattern = .row_major });
+    try std.testing.expectEqual(@as(u32, 1), i8_row.conflict_wayness);
+    const i8_col = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 1, .width = 32, .height = 32, .pattern = .col_major });
+    try std.testing.expectEqual(@as(u32, 8), i8_col.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 1), i8_col.recommended_pad_bytes);
+    try std.testing.expectEqual(@as(u32, 4), i8_col.recommended_aligned_pad_bytes);
+
+    // 5. WPAD=20 vs WPAD=17 vs WPAD=16 (w4a4_prefill.hip u32[BN][WPAD] tiles).
+    const wpad16_u32 = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 4, .width = 16, .height = 128, .pad_bytes = 0, .pattern = .col_major });
+    const wpad17_u32 = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 4, .width = 16, .height = 128, .pad_bytes = 4, .pattern = .col_major });
+    const wpad20_u32 = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 4, .width = 16, .height = 128, .pad_bytes = 16, .pattern = .col_major });
+    try std.testing.expectEqual(@as(u32, 16), wpad16_u32.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 1), wpad17_u32.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 4), wpad20_u32.conflict_wayness);
+
+    // 6. Wide 16B ds_load_b128 (`uint4`) with WPAD=20 (80B stride = 5 uint4s) is 1x conflict-free!
+    const wpad16_b128 = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 16, .width = 4, .height = 128, .pad_bytes = 0, .pattern = .col_major });
+    const wpad20_b128 = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 16, .width = 4, .height = 128, .pad_bytes = 16, .pattern = .col_major });
+    try std.testing.expectEqual(@as(u32, 4), wpad16_b128.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 1), wpad20_b128.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 8), wpad20_b128.lanes_per_phase);
+
+    // 7. Strided pattern (explicit stride and default row-derived stride recomputed during padding search).
+    const strided_rep = try analyzeLds(.{ .arch = "gfx1011", .elem_bytes = 4, .width = 32, .height = 32, .pattern = .strided, .stride_elems = 16 });
+    try std.testing.expectEqual(@as(u32, 512), strided_rep.lds_alloc_granule);
+    try std.testing.expectEqual(@as(u32, 16), strided_rep.conflict_wayness);
+
+    const strided_auto = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 2, .width = 32, .height = 32, .pattern = .strided });
+    try std.testing.expectEqual(@as(u32, 32), strided_auto.stride_elems);
+    try std.testing.expectEqual(@as(u32, 16), strided_auto.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 2), strided_auto.recommended_pad_bytes);
+    try std.testing.expectEqual(@as(u32, 4), strided_auto.recommended_aligned_pad_bytes);
+    try std.testing.expectEqual(@as(u32, 1), strided_auto.recommended_wayness);
+
+    // 8. JSON formatting smoke check.
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try writeLdsJsonReport(&aw.writer, wpad20_b128);
+    const json = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"schema\":\"hix2_probe_lds_v1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"conflict_wayness\":1") != null);
+
+    // 9. Unaligned element spanning two bank words (bytes 127..130 -> words 31 & 32 -> 2x conflict).
+    const unaligned_rep = try analyzeLds(.{
+        .arch = "gfx1030",
+        .elem_bytes = 4,
+        .width = 8,
+        .height = 32,
+        .pad_bytes = 1,
+        .pattern = .row_major,
+    });
+    try std.testing.expectEqual(@as(u32, 33), unaligned_rep.row_stride_bytes);
+    try std.testing.expectEqual(@as(u32, 2), unaligned_rep.conflict_wayness);
+
+    // 10. Overflowing LDS parameters return InvalidLdsParams instead of panicking/wrapping.
+    try std.testing.expectError(error.InvalidLdsParams, analyzeLds(.{ .arch = "gfx1030", .width = 32768, .height = 65536, .elem_bytes = 2 }));
+    try std.testing.expectError(error.InvalidLdsParams, analyzeLds(.{ .arch = "gfx1030", .width = 1073741824, .height = 1, .elem_bytes = 4 }));
+    try std.testing.expectError(error.InvalidLdsParams, analyzeLds(.{ .arch = "gfx1030", .bank_width_bytes = 134217728, .width = 4, .height = 4, .elem_bytes = 4 }));
+    try std.testing.expectError(error.InvalidLdsParams, analyzeLds(.{ .arch = "gfx1030", .width = 4, .height = 1, .elem_bytes = 4, .pad_bytes = std.math.maxInt(u32) }));
+    try std.testing.expectError(error.InvalidLdsParams, analyzeLds(.{ .arch = "gfx1030", .width = 1, .height = 1, .elem_bytes = 4, .pad_bytes = std.math.maxInt(u32) - 4 }));
+
+    // 11. Active waves per SIMD rounds up (1 WG x 1 wave across 2 SIMDs -> 1, not 0).
+    const one_wave_rep = try analyzeLds(.{
+        .arch = "gfx1030",
+        .width = 32,
+        .height = 512,
+        .elem_bytes = 4,
+        .threads_per_wg = 32,
+    });
+    try std.testing.expectEqual(@as(u32, 1), one_wave_rep.max_wgs_per_cu);
+    try std.testing.expectEqual(@as(u32, 1), one_wave_rep.active_waves_per_simd.?);
 }

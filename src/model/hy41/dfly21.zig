@@ -14,7 +14,7 @@
 const std = @import("std");
 const spec = @import("../../spec/spec.zig");
 const hy_cfg = @import("config.zig");
-const hy_abi = @import("hy41_abi.zig");
+const hy_abi = @import("hix2_hy41_abi.zig");
 
 pub const MAX_BLOCK_SIZE: usize = 8;
 pub const MAX_SPEC_TOKENS: usize = 7;

@@ -485,6 +485,16 @@ fn fitqCodeBpwX16(code: u32) u32 {
     };
 }
 
+fn fitq2MaskAllV4(vh: types.V5WeightHandle) bool {
+    const mask: u32 = if (vh.fitq_code_mask != 0)
+        vh.fitq_code_mask
+    else if (vh.fitq_desc0.code < 32)
+        (@as(u32, 1) << @intCast(vh.fitq_desc0.code))
+    else
+        0;
+    return mask != 0 and (mask & ~(FITQ2_V4_LO_CODE_MASK | FITQ2_V4_HI_CODE_MASK)) == 0;
+}
+
 const FITQ2_V4_LO_CODE_MASK: u32 = ((@as(u32, 1) << 7) - 1) << abi.HIX2_FITQ_CODE_FQ1P75;
 const FITQ2_V4_HI_CODE_MASK: u32 = ((@as(u32, 1) << 3) - 1) << abi.HIX2_FITQ_CODE_FQ5;
 
@@ -815,11 +825,16 @@ fn submitFitqMoeMatmul(
     else
         expert_mod;
     var mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(fd0.code));
-    const use_v4_for_mode = is_v2 and rk.k.fitq2.has_v4_split and (mode == .routed_gemv or mode == .grouped_gemv);
-    const v4_lo_mask: u32 = if (use_v4_for_mode) (mask & FITQ2_V4_LO_CODE_MASK) else 0;
+    const use_bm32_bn64_v4 = mode == .sorted_gemm and is_v2 and !rk.k.is_metal and
+        rk.k.fitq2.has_v4_split and rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null;
+    const use_v4_for_mode = is_v2 and rk.k.fitq2.has_v4_split and
+        (mode == .routed_gemv or mode == .grouped_gemv or use_bm32_bn64_v4);
+    const use_bm16_wave32 = mode == .sorted_gemm_bm16 and is_v2 and rk.k.fitq2.has_v4_split and
+        rk.k.fitq2.bm16_wave32 != null and types.Fitq2Kernels.canUseBm16Wave32(self.tp_world, x_i8_va, fd0.k_cols, fd0.r_total, out_stride);
+    const v4_lo_mask: u32 = if (use_v4_for_mode or use_bm16_wave32) (mask & FITQ2_V4_LO_CODE_MASK) else 0;
     const v4_hi_mask: u32 = if (use_v4_for_mode) (mask & FITQ2_V4_HI_CODE_MASK) else 0;
-    var dispatch_v4_lo = (@popCount(v4_lo_mask) > 1);
-    var dispatch_v4_hi = (@popCount(v4_hi_mask) > 1);
+    var dispatch_v4_lo = if (use_bm32_bn64_v4) (v4_lo_mask != 0) else (@popCount(v4_lo_mask) > 1);
+    var dispatch_v4_hi = if (use_bm32_bn64_v4) (v4_hi_mask != 0) else (@popCount(v4_hi_mask) > 1);
     if (dispatch_v4_lo) mask &= ~v4_lo_mask;
     if (dispatch_v4_hi) mask &= ~v4_hi_mask;
     var first_launch = true;
@@ -891,6 +906,12 @@ fn submitFitqMoeMatmul(
                     .use_slc = fitq_slc,
                     .x_is_pid = if (x_src_div == 1) 1 else 0,
                 };
+                if (use_v4_lo and types.Fitq2Kernels.canUseGroupedWave32(@intCast(self.tp_world), m_tokens, pairs, fd0.k_cols, fd0.r_total, out_stride)) {
+                    if (rk.k.fitq2.grouped_wave32) |kernel| {
+                        try self.device.submitKernelEx(rk.q, kernel, .{ fd0.r_total / 32, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, launch_opts);
+                        continue;
+                    }
+                }
                 const gk = fk.selectGroupedKernel(is_v2, use_sk4, m_tokens);
                 std.debug.assert(gk.symbol_ptr != 0);
                 try self.device.submitKernelEx(
@@ -924,7 +945,12 @@ fn submitFitqMoeMatmul(
                     .out_f32 = 0,
                     .split_k = 0,
                 };
-                const kern = if (is_bm16)
+                const use_v4_bm32_bn64_launch = use_bm32_bn64_v4 and (use_v4_lo or use_v4_hi);
+                const kern = if (use_bm16_wave32 and use_v4_lo)
+                    rk.k.fitq2.bm16_wave32.?
+                else if (use_v4_bm32_bn64_launch)
+                    (if (use_v4_lo) rk.k.fitq2.v4_lo_bm32_bn64.? else rk.k.fitq2.v4_hi_bm32_bn64.?)
+                else if (is_bm16)
                     fk.gemm_a8_bm16
                 else if (use_bn128)
                     fk.gemm_a8_bm64_bn128
@@ -936,7 +962,7 @@ fn submitFitqMoeMatmul(
                     rk.q,
                     kern,
                     .{ moe_grid_x, if (is_bm16 or use_bn128) (fd0.r_total + 127) / 128 else g_r, 1 },
-                    .{ if (is_bm64) @as(u32, 256) else 128, 1, 1 },
+                    .{ if (is_bm64 or use_v4_bm32_bn64_launch) @as(u32, 256) else 128, 1, 1 },
                     0,
                     std.mem.asBytes(&args),
                     null,
@@ -1519,7 +1545,9 @@ pub fn submitV5DenseMatmulGroupUnrot(
             // Only use multi-row GEMV (m4/m8, gy=1, no split-K) when N already saturates all CUs;
             // smaller-N projections need cta_sk4 (m<=4) or bm16_splitk (m=5..8) to saturate all CUs.
             const use_v2_multi = is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8 and (g_r >= cu_count * 4);
-            if (m_tokens <= 4 or use_v2_multi) {
+            const use_plain8 = is_v2 and fd0.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and rk.k.fitq2.plain8_wave32 != null and
+                types.Fitq2Kernels.canUsePlain8Wave32(self.tp_world, m_tokens, fd0.k_cols, fd0.r_total, op.out_stride);
+            if (m_tokens <= 4 or use_v2_multi or use_plain8) {
                 const use_sk4 = !use_v2_multi and canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
                 const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const model_vram_est: u64 = @as(u64, @max(@as(u32, 1), rk.w.mc.num_hidden_layers)) * 128 * 1024 * 1024;
@@ -1538,18 +1566,18 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     .out_f32 = @intFromBool(op.out_f32),
                     .use_slc = fitqUseSlcForTarget(rk.k.is_metal, fitq_spec, is_v2, m_tokens, eff_tile_bm, fd0.r_total, fd0.k_cols, fd0.code, 1, false, model_vram_est),
                 };
-                const dv_kern = if (use_v2_multi)
+                const dv_kern = if (use_plain8) rk.k.fitq2.plain8_wave32.? else if (use_v2_multi)
                     (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
                 else if (use_sk4)
                     fk.gemv_a8_cta_sk4
                 else
                     fk.gemv_a8;
-                const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
+                const dv_gy: u32 = if (use_plain8) (m_tokens + 3) / 4 else if (use_v2_multi) 1 else m_tokens;
                 try self.device.submitKernelEx(
                     rk.q,
                     dv_kern,
-                    .{ g_r, dv_gy, 1 },
-                    .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
+                    .{ if (use_plain8) fd0.r_total / 32 else g_r, dv_gy, 1 },
+                    .{ if (use_plain8) @as(u32, 128) else if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&dv_args),
                     null,
@@ -2995,6 +3023,8 @@ fn submitRoutedMoeHi2V7Grouped(
     if (want_sorted_wmma or want_sorted_sdot4) {
         var sorted_ok = true;
         var bm128_codecs_ok = true;
+        var p3tri_w13_ok = true;
+        var p3tri_w2_ok = true;
         var uniform_w13_fwht = true;
         var ref_rot_in: u16 = 0;
         var ref_col_seed: u32 = 0;
@@ -3008,6 +3038,7 @@ fn submitRoutedMoeHi2V7Grouped(
             }
             const c13 = m13.uniform_cid;
             if (!(c13 == 5 or c13 == 6 or c13 == 9 or c13 == 10 or c13 == 17 or c13 == 18 or c13 == 38 or c13 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                p3tri_w13_ok = false;
                 bm128_codecs_ok = false;
             }
             if (m13.inv_col_scale_va != 0) {
@@ -3030,6 +3061,7 @@ fn submitRoutedMoeHi2V7Grouped(
                 }
                 const c2 = m2.uniform_cid;
                 if (!(c2 == 5 or c2 == 6 or c2 == 9 or c2 == 10 or c2 == 17 or c2 == 18 or c2 == 38 or c2 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                    p3tri_w2_ok = false;
                     bm128_codecs_ok = false;
                 }
             }
@@ -3088,6 +3120,8 @@ fn submitRoutedMoeHi2V7Grouped(
             const moe_grid_y: u32 = types.moeMaxCtas(pairs, eff_exp, tile_bm);
             const k_w13_sorted = if (want_sorted_wmma)
                 (if (tile_bm == 128) kv7.moe_gemm_sorted_wmma_bm128.? else if (tile_bm == 64) kv7.moe_gemm_sorted_wmma_bm64.? else kv7.moe_gemm_sorted_wmma_bm32.?)
+            else if (p3tri_w13_ok and kv7.moe_gemm_sorted_sdot4_bm32_p3tri != null)
+                kv7.moe_gemm_sorted_sdot4_bm32_p3tri.?
             else
                 kv7.moe_gemm_sorted_sdot4_bm32.?;
             const moe_block_t_w13: u32 = if (want_sorted_wmma and tile_bm >= 64) 512 else 256;
@@ -3147,6 +3181,8 @@ fn submitRoutedMoeHi2V7Grouped(
             };
             const k_w2_sorted = if (want_sorted_wmma)
                 (if (tile_bm == 128) kv7.moe_gemm_sorted_wmma_bm128_unrot128.? else if (tile_bm == 64) kv7.moe_gemm_sorted_wmma_bm64_unrot128.? else kv7.moe_gemm_sorted_wmma_bm32_unrot128.?)
+            else if (p3tri_w2_ok and kv7.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri != null)
+                kv7.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri.?
             else
                 kv7.moe_gemm_sorted_sdot4_bm32_unrot128.?;
             try self.device.submitKernelEx(rk.q, k_w2_sorted, .{ H / 128, moe_grid_y, 1 }, .{ moe_block_t_w2, 1, 1 }, 0, std.mem.asBytes(&w2_mm), null, q_pipe);
@@ -3594,9 +3630,14 @@ pub fn submitRoutedMoeWave(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         } else {
             const is_rdna2_f = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+            const has_v2_bm32_bn64 = is_fitq2_moe and is_rdna2_f and
+                rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null and
+                fitq2MaskAllV4(lw.moe.w13) and fitq2MaskAllV4(lw.moe.w2);
             const bm16_max_pairs: u32 = n_exp_local_q * (if (is_fitq2_moe and is_rdna2_f) @as(u32, 2) else 12);
             const tile_bm: u32 = if (pairs <= bm16_max_pairs)
                 16
+            else if (has_v2_bm32_bn64 and pairs <= n_exp_local_q * 32)
+                32
             else if ((is_fitq2_moe or m_tokens >= 256) and (pairs > n_exp_local_q * 12 or (n_exp_local_q == 512 and m_tokens >= 256 and pairs >= n_exp_local_q * 8)))
                 64
             else if (pairs <= n_exp_local_q * 32)
@@ -12341,6 +12382,21 @@ test "shouldRunPreRouterW13Quant skips V7 for both resident and paged handles" {
     var h_v7_res = h_v7_paged;
     h_v7_res.v7_mat0 = std.mem.zeroes(hi2_v7_loader.Hi2V7Mat);
     try std.testing.expect(!shouldRunPreRouterW13Quant(h_v7_res));
+}
+
+test "fitq2MaskAllV4 gates bm32_bn64 promotion to V4-only weight masks" {
+    var h = std.mem.zeroes(types.V5WeightHandle);
+    h.fitq_code_mask = FITQ2_V4_LO_CODE_MASK | FITQ2_V4_HI_CODE_MASK;
+    try std.testing.expect(fitq2MaskAllV4(h));
+    h.fitq_code_mask = (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ3P5) | (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ4);
+    try std.testing.expect(fitq2MaskAllV4(h));
+    h.fitq_code_mask |= (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ1P5);
+    try std.testing.expect(!fitq2MaskAllV4(h));
+    h.fitq_code_mask = 0;
+    h.fitq_desc0.code = abi.HIX2_FITQ_CODE_FQ6;
+    try std.testing.expect(fitq2MaskAllV4(h));
+    h.fitq_desc0.code = abi.HIX2_FITQ_CODE_V2_PLAIN8;
+    try std.testing.expect(!fitq2MaskAllV4(h));
 }
 
 test "fitqUseSlc keeps RDNA1 use_slc=0 and enables L3/MALL streaming on RDNA2/RDNA3" {

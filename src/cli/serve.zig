@@ -15,6 +15,7 @@ const kv_o1_mod = @import("../mem/kv_o1.zig");
 const expert_pager = @import("../mem/expert_pager.zig");
 const nvme_pager = @import("../mem/nvme_pager.zig");
 const inkling2_expert_pager = @import("../model/inkling2/expert_pager.zig");
+const inkling2_fitq2_loader = @import("../model/inkling2/fitq2_loader.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 const prefill = @import("../model/inkling2/prefill.zig");
 const batched_decode = @import("../model/inkling2/batched_decode.zig");
@@ -1275,11 +1276,12 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         return error.InvalidArgs;
     }
 
-    if (c.speculator_mode != .none and c.speculator_mode != .auto) {
-        try out.print("Error: --speculator {s} is not supported with PP={d}; pass --speculator none\n", .{ @tagName(c.speculator_mode), pp_w });
+    if (c.speculator_mode != .none and c.speculator_mode != .auto and c.speculator_mode != .mtp) {
+        try out.print("Error: --speculator {s} is not supported with PP={d}; pass --speculator none or mtp\n", .{ @tagName(c.speculator_mode), pp_w });
         try out.flush();
         return error.InvalidArgs;
     }
+    const want_pp_mtp: bool = (c.speculator_mode == .mtp);
     if (c.kv_resident_tokens > 0 or c.kv_host_tokens > 0) {
         try out.print("Error: --kv-resident / --kv-host-tokens streaming is not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
@@ -1408,7 +1410,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         const st_non_kv_per_slot = qwen4_types.computePerSlotStateBytesTp(&pack_info.mc, st_ple, st_gdn, 0, @intCast(q4_max_seq), eff_kv_mode, tp_w);
         const st_full_kv_per_slot = qwen4_types.computePerSlotStateBytesTp(&pack_info.mc, 0, 0, st_qsa, @intCast(q4_max_seq), eff_kv_mode, tp_w);
         const st_kv_blk_bytes: u64 = if (q4_num_blocks_per_seq > 0) st_full_kv_per_slot / q4_num_blocks_per_seq else 0;
-        const st_weights_est: u64 = (try qwen4_runner.weights.estimateStageWeightsVramBytes(
+        const st_weights_est: u64 = (try qwen4_runner.weights.estimateStageWeightsVramBytesEx(
             c.allocator,
             pfp,
             &pack_info.mc,
@@ -1416,13 +1418,40 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
             tp_w,
             q4_host_embed,
             q4_hc_shard_opt orelse false,
+            want_pp_mtp and st.has_head,
         )) orelse return error.InvalidArgs;
-        // Include non-block KV arena metadata (block-table ints, per-layer trailers, 16 KiB reserve).
+        // Include non-block KV arena metadata (block-table ints, per-layer trailers, 16 KiB reserve)
+        // plus optional 7-bank speculative verify pools when --speculator mtp is enabled.
         const st_kv_meta_bytes: u64 = if (st_qsa > 0)
             @as(u64, st_qsa) *| ((@as(u64, q4_max_seqs) *| @as(u64, q4_num_blocks_per_seq) *| 4) +| 128 +| 256) +| 16384
         else
             0;
-        const st_scratch = qwen4_types.computeScratchVramBytesTpForPle(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), q4_max_seqs, tp_w, false, st_ple) +| st_kv_meta_bytes;
+        const st_mtp_extra: qwen4_runner.weights.MtpVramExtra = if (want_pp_mtp and st.has_head)
+            try qwen4_runner.weights.computeMtpVramExtraEx(
+                &pack_info.mc,
+                q4_max_seq,
+                q4_chunk,
+                eff_kv_mode,
+                tp_w,
+                q4_max_seqs,
+                .{ .ple = st_ple, .gdn = st_gdn, .qsa = st_qsa },
+            )
+        else
+            .{ .per_slot_bytes = 0, .scratch_bytes = 0 };
+        const st_mtp_verify_bytes: u64 = if (want_pp_mtp)
+            computeQwen4PpVerifyPoolBytes(
+                &pack_info.mc,
+                st_non_kv_per_slot,
+                st_qsa,
+                // computeMtpVramExtraEx already budgets 5 head-stage rollback banks;
+                // charge the remaining runtime pools (max(7, max_seqs, min(max_seqs, 8)*4) - 5).
+                if (st.has_head) computeQwen4PpHeadExtraSnapPools(q4_max_seqs) else 7,
+            ) +|
+                st_mtp_extra.scratch_bytes +|
+                (st_mtp_extra.per_slot_bytes *| q4_max_seqs)
+        else
+            0;
+        const st_scratch = qwen4_types.computeScratchVramBytesTpForPle(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), q4_max_seqs, tp_w, false, st_ple) +| st_kv_meta_bytes +| st_mtp_verify_bytes;
         const st_avail = computeMinAvailVram(c.io, c.allocator, sub_topo, tp_w, c.gpu_mem_util, st_weights_est +| st_scratch);
         const q4_kv_blocks_per_layer = computeQwen4PpStageKvBlocks(
             st_avail,
@@ -1491,11 +1520,12 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
                 .enable_graphs = true,
                 .enforce_zero_eager_decode = true,
                 .enable_megakernel = false,
-                .speculator_mode = .none,
+                .speculator_mode = if (want_pp_mtp and st.has_head) .mtp else .none,
                 .moe_topk_override = c.moe_topk,
                 .moe_token_alpha = c.moe_token_alpha,
                 .moe_adaptive_skip = c.moe_adaptive_skip,
                 .stage = st,
+                .pp_alloc_verify_banks = want_pp_mtp,
             },
             tp_w,
             sub_topo,
@@ -1520,6 +1550,8 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
             .max_active_seqs = q4_max_seqs,
             .owns_stages = true,
             .owns_mesh = true,
+            .spec_verify_max_draft = if (want_pp_mtp) 5 else 0,
+            .spec_verify_banks = 1,
         },
     );
     coord_owns_stages = true;
@@ -1537,7 +1569,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
                 const integ = ebpf_monitor.checkHostIntegrity(null, false);
                 const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
                 try w.print(
-                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} pp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} transport={s} speculator=none memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
+                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} pp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} transport={s} speculator={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
                     .{
                         cmn.served_model_name,
                         cmn.tp_world,
@@ -1547,6 +1579,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
                         cp.cfg.max_chunk,
                         cp.slots.len,
                         if (cp.mesh) |m| @tagName(m.transport_summary) else "none",
+                        if (cp.spec_capable) "mtp" else "none",
                         integ.memlock_unlimited,
                         integ.compact_unevictable_allowed,
                         vm_t.evicted_ms,
@@ -5396,13 +5429,34 @@ pub fn resolveInkling2PlacementPlanWithBudget(
     return dev_plan;
 }
 
+fn inkling2PackSizingFromFitq2(sz: inkling2_fitq2_loader.Fitq2PackSizing) Inkling2PackSizing {
+    return .{
+        .has_pack = sz.has_pack,
+        .payload_bytes = sz.payload_bytes,
+        .vis_bytes = sz.vis_bytes,
+        .mtp_bytes = sz.mtp_bytes,
+        .embed_bytes = @max(sz.embed_bytes, sz.embed_f16_bytes),
+        .lm_head_bytes = sz.lm_head_bytes,
+        .sharded_dense_bytes = sz.sharded_dense_bytes,
+        .replicated_other_bytes = sz.replicated_other_bytes,
+        .hi2_bytes = sz.hi2_bytes,
+        .dense_i8_bytes = sz.dense_i8_bytes,
+        .has_dspark = sz.has_dspark,
+        .is_single_copy = sz.is_single_copy,
+    };
+}
+
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     var pack = Inkling2PackSizing{};
-    if (c.pack_file_path) |pfp| {
+    const is_fitq2_dir: bool = if (c.pack_file_path) |pfp| inkling2_fitq2_loader.isFitq2Path(c.io, pfp) else false;
+    if (is_fitq2_dir) {
+        const sz = try inkling2_fitq2_loader.readPackSizing(c.allocator, c.io, c.pack_file_path.?, c.tp_world);
+        pack = inkling2PackSizingFromFitq2(sz);
+    } else if (c.pack_file_path) |pfp| {
         var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
         defer stream.deinit();
         pack.has_pack = true;
@@ -5569,6 +5623,18 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         const ink_min_slots = (expert_pager.MoeOffloadConfig{}).min_slots_per_layer;
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
         const measured_cold = if (c.pack_file_path) |pfp| blk_ink_m: {
+            if (is_fitq2_dir) {
+                break :blk_ink_m try inkling2_fitq2_loader.computeColdRamNoSpillBytesFromFitq2(
+                    c.allocator,
+                    c.io,
+                    pfp,
+                    &c.active_model_cfg,
+                    c.tp_world,
+                    offload_plan.moe_offload_vram_mb,
+                    ink_min_slots,
+                    non_inc,
+                );
+            }
             var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
             defer stream.deinit();
             break :blk_ink_m try inkling2_expert_pager.Inkling2ExpertPager.computeColdRamNoSpillBytesFromStream(
@@ -7513,6 +7579,33 @@ test "mistral5CanOffloadMoe enables hi2_v6 and fitq2 only when MoE shards are of
     try std.testing.expect(!mistral5CanOffloadMoe(&base, base.non_moe_weights_bytes_per_rank));
 }
 
+test "inkling2PackSizingFromFitq2 preserves vision, DSpark MTP, and MoE sizing" {
+    const fsz = inkling2_fitq2_loader.Fitq2PackSizing{
+        .has_pack = true,
+        .payload_bytes = 10_000,
+        .vis_bytes = 610,
+        .mtp_bytes = 606,
+        .embed_bytes = 1000,
+        .lm_head_bytes = 1000,
+        .sharded_dense_bytes = 2000,
+        .replicated_other_bytes = 500,
+        .hi2_bytes = 4284,
+        .dense_i8_bytes = 256,
+        .has_dspark = true,
+        .has_vision = true,
+        .is_single_copy = true,
+    };
+    const ps = inkling2PackSizingFromFitq2(fsz);
+    try std.testing.expect(ps.has_pack);
+    try std.testing.expect(ps.has_dspark);
+    try std.testing.expect(ps.is_single_copy);
+    try std.testing.expectEqual(@as(u64, 610), ps.vis_bytes);
+    try std.testing.expectEqual(@as(u64, 606), ps.mtp_bytes);
+    try std.testing.expectEqual(@as(u64, 4284), ps.hi2_bytes);
+    try std.testing.expectEqual(@as(u64, 1000), ps.embed_bytes);
+    try std.testing.expectEqual(@as(u64, 1000), ps.lm_head_bytes);
+}
+
 test "requiresTokenizerForServe rejects missing tokenizer for real weights and .fitq files" {
     try std.testing.expect(requiresTokenizerForServe(true, "/models/Qwen4-35B-A3B-FITQ2-3.75bpw"));
     try std.testing.expect(requiresTokenizerForServe(true, "/models/model.hix2pack"));
@@ -7522,6 +7615,38 @@ test "requiresTokenizerForServe rejects missing tokenizer for real weights and .
     try std.testing.expect(requiresTokenizerForServe(false, "/models/model.fitq"));
     try std.testing.expect(!requiresTokenizerForServe(false, null));
     try std.testing.expect(!requiresTokenizerForServe(false, "/tmp/synthetic.hix2pack"));
+}
+
+/// Computes the extra head-stage snapshot pools needed beyond the 5 rollback banks
+/// already budgeted by `computeMtpVramExtra`, matching `MtpRankRuntime.init`'s formula.
+pub fn computeQwen4PpHeadExtraSnapPools(max_active_seqs: usize) u64 {
+    const max_slots: u64 = @max(@as(u64, 1), @as(u64, max_active_seqs));
+    const min_pools: u64 = @max(@as(u64, 7), max_slots);
+    const max_batch: u64 = @as(u64, @import("../model/qwen4/forward.zig").MAX_BANKED_VERIFY_BATCH);
+    const capped: u64 = @min(max_slots, max_batch);
+    const batched_pools: u64 = capped * 4;
+    const total_pools: u64 = @max(min_pools, batched_pools);
+    return total_pools -| 5;
+}
+
+/// Estimates `n_banks` `PpVerifyBankPool` arena bytes for a PP stage, including
+/// `qsa_idx_k_ring` snapshots for all full-attention layers owned by that stage.
+pub fn computeQwen4PpVerifyPoolBytes(
+    mc: *const model_config.ModelConfig,
+    st_non_kv_per_slot: u64,
+    st_qsa: usize,
+    n_banks: u64,
+) u64 {
+    if (n_banks == 0) return 0;
+    const i_comp: u64 = @max(@as(u64, 1), @as(u64, mc.indexer_compress_ratio));
+    const i_d: u64 = @as(u64, mc.indexer_head_dim);
+    const qsa_ring_per_layer: u64 = std.mem.alignForward(u64, i_comp *| i_d *| 2, 256) +| 256;
+    const per_pool: u64 = std.mem.alignForward(
+        u64,
+        @max(st_non_kv_per_slot +| (@as(u64, st_qsa) *| qsa_ring_per_layer), 64),
+        256,
+    ) +| 256;
+    return (n_banks *| per_pool) +| 4096;
 }
 
 pub fn computeQwen4PpStageKvBlocks(
@@ -7556,6 +7681,26 @@ test "computeQwen4PpStageKvBlocks fails closed when stage VRAM cannot hold full 
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(350, 100, 50, 12, 10, 4, 16));
     // Fixed overhead exceeds VRAM -> OutOfMemory.
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(100, 80, 50, 10, 10, 1, 16));
+}
+
+test "computeQwen4PpVerifyPoolBytes includes qsa_idx_k_ring snapshots" {
+    const t = std.testing;
+    var mc = model_config.ModelConfig{};
+    mc.indexer_compress_ratio = 4;
+    mc.indexer_head_dim = 128;
+    const no_qsa = computeQwen4PpVerifyPoolBytes(&mc, 4096, 0, 7);
+    const with_qsa = computeQwen4PpVerifyPoolBytes(&mc, 4096, 3, 7);
+    const head_delta = computeQwen4PpVerifyPoolBytes(&mc, 4096, 3, 2);
+    const ring_per_layer = std.mem.alignForward(u64, 4 * 128 * 2, 256) + 256;
+    try t.expect(with_qsa > no_qsa);
+    try t.expect(with_qsa >= no_qsa + 7 * 3 * ring_per_layer);
+    try t.expect(head_delta < with_qsa);
+    try t.expectEqual(@as(u64, 0), computeQwen4PpVerifyPoolBytes(&mc, 4096, 3, 0));
+    try t.expectEqual(@as(u64, 2), computeQwen4PpHeadExtraSnapPools(1));
+    try t.expectEqual(@as(u64, 3), computeQwen4PpHeadExtraSnapPools(2));
+    try t.expectEqual(@as(u64, 11), computeQwen4PpHeadExtraSnapPools(4));
+    try t.expectEqual(@as(u64, 27), computeQwen4PpHeadExtraSnapPools(8));
+    try t.expectEqual(@as(u64, 27), computeQwen4PpHeadExtraSnapPools(16));
 }
 
 test "resolveEffectiveNvmeOffloadDir reconciles --nvme-offload and --moe-ssd-cache" {

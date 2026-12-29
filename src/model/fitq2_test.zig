@@ -1055,6 +1055,30 @@ fn testFitq2CodePipelineCaseEx(
             const m_grp: u32 = if (mode == .gemv_m4) 4 else 8;
             const kern = if (mode == .gemv_m4) ck.gemv_a8_m4 else ck.gemv_a8_m8;
             try device.submitKernel(q, kern, .{ g_r, (m_tokens + m_grp - 1) / m_grp, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_args), null);
+            if (fk.plain8_wave32) |wave32| {
+                if (mat.desc_host.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and
+                    types.Fitq2Kernels.canUsePlain8Wave32(1, m_tokens, k_cols, n_rows, n_rows))
+                {
+                    const bytes = @as(usize, m_tokens) * n_rows * elem_bytes;
+                    const scalar_dev = try arena.alloc(bytes, 256);
+                    var scalar_args = d_args;
+                    scalar_args.out_va = scalar_dev.va;
+                    try device.submitKernel(q, ck.gemv_a8, .{ g_r, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&scalar_args), null);
+                    const wave_dev = try arena.alloc(bytes, 256);
+                    var wave_args = d_args;
+                    wave_args.out_va = wave_dev.va;
+                    try device.submitKernel(q, wave32, .{ n_rows / 32, (m_tokens + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&wave_args), sig);
+                    try device.waitSignal(q, sig, 5_000_000_000);
+                    const expected = try allocator.alloc(u8, bytes);
+                    defer allocator.free(expected);
+                    const got = try allocator.alloc(u8, bytes);
+                    defer allocator.free(got);
+                    try arena.copyOut(device, expected, scalar_dev);
+                    try arena.copyOut(device, got, wave_dev);
+                    if (!std.mem.eql(u8, expected, got)) return error.VerificationFailed;
+                    try out.print("[FITQ2] Plain8 Wave32 exact M={d} N={d} K={d} f32={any}\n", .{ m_tokens, n_rows, k_cols, out_f32 });
+                }
+            }
         },
         .gemm, .gemm_bm16, .gemm_bm64, .gemm_bm64_bn128 => {
             const is_bm16 = (mode == .gemm_bm16);
@@ -2650,7 +2674,18 @@ pub fn runTestFitq2(
     out: anytype,
 ) !void {
     const ev_start = if (comptime builtin.os.tag == .linux) ebpf_monitor.readKfdEvictedMs() else 0;
-    const fk = try types.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir);
+    var fk = try types.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir);
+    const fitq_env = @import("util").env;
+    if (device.gfxTarget(0) == hal.parseGfxTarget("gfx1030") and
+        fitq_env.parseBoolTrue(fitq_env.getSlice(fitq_env.Names.fitq2_plain8_wave32) orelse "0"))
+    {
+        fk.plain8_wave32 = try types.Fitq2Kernels.loadPlain8Wave32(allocator, io, device, 0, hsaco_dir);
+    }
+    if (device.gfxTarget(0) == hal.parseGfxTarget("gfx1030") and
+        fitq_env.parseBoolTrue(fitq_env.getSlice(fitq_env.Names.fitq2_bm16_wave32) orelse "0"))
+    {
+        fk.bm16_wave32 = try types.Fitq2Kernels.loadBm16Wave32(allocator, io, device, 0, hsaco_dir);
+    }
     var arena = try arena_mod.VramArena.init(device, 0, 256 * 1024 * 1024, mem_kind);
     defer arena.deinit(device);
 
@@ -2706,6 +2741,14 @@ pub fn runTestFitq2(
     try testFitq2MoeUnrotReduceCase(allocator, device, q, sig, fk, &arena, out);
     try testFitq2OffloadPagerCase(allocator, device, q, sig, fk, &arena, mem_kind, out);
 
+    if (fk.plain8_wave32 != null) {
+        for ([_]u32{ 4, 5, 6, 7, 8 }) |m| {
+            for ([_]bool{ false, true }) |fp32| {
+                try testFitq2CodePipelineCase(allocator, device, q, sig, fk, &arena, null, m, 288, 2304, 128, 1, fp32, if (m == 4) .gemv_m4 else .gemv_m8, 0x9450 + m, out);
+            }
+        }
+    }
+
     // Exercise Commit 3 dense multi-M (gemv_a8_m4/m8) and unified v4_any mixed-codec kernels.
     if (fk.by_code[0].has_m4_m8) {
         const m4_m8_codes = [_]?fitq2.Code{ .fq2p5, .fq3, .fq3p5, .fq4, .fq4p5, .fq5, .fq5p5, .fq6, null };
@@ -2718,7 +2761,12 @@ pub fn runTestFitq2(
         }
     }
     if (fk.has_v4_split) {
-        try testFitq2V4AnyMixedMoeSuite(allocator, device, q, sig, fk, &arena, out);
+        const wave32 = if (device.gfxTarget(0) == hal.parseGfxTarget("gfx1030") and
+            fitq_env.parseBoolTrue(fitq_env.getSlice(fitq_env.Names.fitq2_grouped_wave32) orelse "0"))
+            try types.Fitq2Kernels.loadGroupedWave32(allocator, io, device, 0, hsaco_dir)
+        else
+            null;
+        try testFitq2V4AnyMixedMoeSuite(allocator, device, q, sig, fk, wave32, &arena, out);
     }
 
     // Exercise Commit 4 cooperative-LDS BM=64, BN=128 GEMM (+ split-K) across packed codes + v2_plain8.
@@ -2746,6 +2794,7 @@ fn testFitq2V4AnyMixedMoeSuite(
     q: hal.QueueHandle,
     sig: *hal.Signal,
     fk: types.Fitq2Kernels,
+    wave32: ?hal.KernelDesc,
     arena: *arena_mod.VramArena,
     out: anytype,
 ) !void {
@@ -2951,6 +3000,55 @@ fn testFitq2V4AnyMixedMoeSuite(
         }
         try out.print("[PASS] fitq2 v4_any grouped M=5 & cta_sk4_grouped (mixed fq1p75+fq5p5)\n", .{});
 
+        if (wave32) |kernel| {
+            // Reach the second grid-stride iteration, all V4 low codes, and a
+            // high-code descriptor whose output must remain untouched.
+            const num_groups = 12;
+            const rows = 4 * num_groups;
+            var mixed: [num_groups]abi.Hix2MoeUniqueGroup = undefined;
+            for (&mixed, 0..) |*g, gi| {
+                g.* = .{ .eid = @intCast(gi % n_exp_global), .count = @intCast(1 + gi % 4), .xrow = @splat(0), .out_pid = @splat(0) };
+                for (0..g.count) |j| {
+                    g.xrow[j] = @intCast((j + gi) % 4);
+                    g.out_pid[j] = @intCast(gi * 4 + j);
+                }
+            }
+            const num = [_]u32{num_groups};
+            const init = try allocator.alloc(u16, rows * n_rows);
+            defer allocator.free(init);
+            @memset(init, 0x7e00);
+            const ref_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(init), 256);
+            const got_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(init), 256);
+            var args = g_args;
+            args.groups_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(&mixed), 256)).va;
+            args.num_uniq_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(&num), 64)).va;
+            args.out_va = ref_dev.va;
+            try device.submitKernel(q, fk.v4_lo.gemv_a8_grouped_m4, .{ n_rows / 64, num_groups, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null);
+            args.out_va = got_dev.va;
+            try device.submitKernel(q, kernel, .{ n_rows / 32, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null);
+            try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+            try device.waitSignal(q, sig, 5_000_000_000);
+            const actual = try allocator.alloc(u16, init.len);
+            defer allocator.free(actual);
+            try arena.copyOut(device, std.mem.sliceAsBytes(init), ref_dev);
+            try arena.copyOut(device, std.mem.sliceAsBytes(actual), got_dev);
+            if (!std.mem.eql(u16, init, actual)) return error.VerificationFailed;
+            for (mixed) |g| {
+                if (g.eid >= 7) continue;
+                const oracle = try refFitq2MatmulF64(allocator, x_f16, mats_all[g.eid].w_unrot_f32, m_tokens, n_rows, k_cols);
+                defer allocator.free(oracle);
+                for (0..g.count) |j| {
+                    const base = @as(usize, g.out_pid[j]) * n_rows;
+                    const src = @as(usize, g.xrow[j]) * n_rows;
+                    var row: [n_rows]f64 = undefined;
+                    for (&row, actual[base..][0..n_rows]) |*v, bits| v.* = @floatCast(fitq.f16ToF32(bits));
+                    const st = v2ComputeCosF64(&row, oracle[src..][0..n_rows]);
+                    if (st.nan_count != 0 or st.cos < 0.999 or st.rel_l2 > 0.05) return error.VerificationFailed;
+                }
+            }
+            try out.print("[PASS] FITQ2 V4 low grouped Wave32 mixed codes match M4 bitwise and FP64 oracle tolerances\n", .{});
+        }
+
         // Also exercise grouped_m4 and cta_sk4_grouped_m4 with max count = 3.
         groups[0].count = 3;
         const grp_m4_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(&groups), 256);
@@ -3112,6 +3210,23 @@ fn testFitq2V4AnyMixedMoeSuite(
             const got16 = try allocator.alloc(u16, @as(usize, pairs) * n_rows);
             defer allocator.free(got16);
             try arena.copyOut(device, std.mem.sliceAsBytes(got16), out_dev);
+            if (is_bm16) {
+                if (fk.bm16_wave32) |kernel| {
+                    const alt = try arena.alloc(got16.len * @sizeOf(u16), 256);
+                    const result = try allocator.alloc(u16, got16.len);
+                    defer allocator.free(result);
+                    @memset(result, 0x7e00);
+                    try arena.copyIn(device, alt, std.mem.sliceAsBytes(result));
+                    var args = ma;
+                    args.out_va = alt.va;
+                    try device.submitKernel(q, kernel, .{ n_exp_global, gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&args), null);
+                    try device.submitKernel(q, kern_hi, .{ n_exp_global, gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&args), sig);
+                    try device.waitSignal(q, sig, 5_000_000_000);
+                    try arena.copyOut(device, std.mem.sliceAsBytes(result), alt);
+                    if (!std.mem.eql(u16, got16, result)) return error.VerificationFailed;
+                    try out.print("[PASS] FITQ2 sorted BM16 Wave32 exact across mixed V4 codes\n", .{});
+                }
+            }
             const got_f64 = try v2F16BitsToF64Slice(allocator, got16);
             defer allocator.free(got_f64);
             const st = v2ComputeCosF64(got_f64, ref_all);

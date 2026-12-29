@@ -970,6 +970,10 @@ struct KirTransposedU32Tile {
         data[kk + 1u][col] = v1;
     }
 
+    __device__ __forceinline__ uint2 load_vec2(uint32_t kk, uint32_t col) const {
+        return *reinterpret_cast<const uint2*>(&data[kk][col]);
+    }
+
     __device__ __forceinline__ uint4 load_vec4(uint32_t kk, uint32_t col) const {
         return *reinterpret_cast<const uint4*>(&data[kk][col]);
     }

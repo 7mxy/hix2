@@ -441,7 +441,7 @@ fn runV6DenseCase(
                 out_f32,
                 if (is_sk) sk else 0,
             );
-            const v6_nt: u32 = if (mode == .gemm64_bn128) 256 else if (mode == .gemm32_bn128) 128 else if (bm == 64 or device.gfxTarget(0) >= 110000) 128 else 64;
+            const v6_nt: u32 = if (mode == .gemm64_bn128) 256 else if (mode == .gemm32_bn128) 128 else if (bm == 64 or hal.isRdna3PlusGfxTarget(device.gfxTarget(0))) 128 else 64;
             const grid: [3]u32 = if (is_bn128)
                 .{ (r_total + 127) / 128, (m_tokens + bm - 1) / bm, sk }
             else
@@ -796,7 +796,7 @@ fn runV6MoeCase(
         };
         const g_args = dense_gemm.makeV5GemmArgs(x_i8_dev.va, x_sc_dev.va, sorted_dev.va, cta_info_dev.va, num_ctas_dev.va, descs_dev.va, out_dev.va, pairs, x_src_div, r_total, num_experts, false, 0);
         const is_bn128 = (mode == .gemm64_bn128 or mode == .gemm64_bn128_soa or mode == .gemm32_bn128_soa);
-        const v6_nt: u32 = if (mode == .gemm64_bn128 or mode == .gemm64_bn128_soa) 256 else if (mode == .gemm32_bn128_soa or tile_bm == 64 or device.gfxTarget(0) >= 110000) 128 else 64;
+        const v6_nt: u32 = if (mode == .gemm64_bn128 or mode == .gemm64_bn128_soa) 256 else if (mode == .gemm32_bn128_soa or tile_bm == 64 or hal.isRdna3PlusGfxTarget(device.gfxTarget(0))) 128 else 64;
         const grid: [3]u32 = if (is_bn128)
             .{ (r_total + 127) / 128, num_ctas_host[0], 1 }
         else

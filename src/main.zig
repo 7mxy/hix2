@@ -12,6 +12,7 @@ const hal = @import("hal/hal.zig");
 const kfd_aql = @import("hal/kfd_aql.zig");
 const hip_thin = @import("hal/hip_thin.zig");
 const metal_hal = @import("hal/metal_hal.zig");
+const vulkan_hal = @import("hal/vulkan_hal.zig");
 const metal_media = @import("hal/metal_media.zig");
 const metal_arch = @import("gpu/metal_arch.zig");
 const telemetry = @import("gpu/telemetry.zig");
@@ -142,6 +143,13 @@ fn probeHsacoRoot(io: std.Io, root_dir: []const u8, backend_kind: hal.BackendKin
         if (std.Io.Dir.cwd().statFile(io, m_arch, .{})) |_| return true else |_| {}
         return false;
     }
+    if (backend_kind == .vulkan) {
+        const v_flat = std.fmt.bufPrint(&buf, "{s}/doorbell_ping.spv", .{root_dir}) catch return false;
+        if (std.Io.Dir.cwd().statFile(io, v_flat, .{})) |_| return true else |_| {}
+        const v_arch = std.fmt.bufPrint(&buf, "{s}/vulkan/doorbell_ping.spv", .{root_dir}) catch return false;
+        if (std.Io.Dir.cwd().statFile(io, v_arch, .{})) |_| return true else |_| {}
+        return false;
+    }
     const flat_probe = std.fmt.bufPrint(&buf, "{s}/doorbell_ping.hsaco", .{root_dir}) catch return false;
     if (std.Io.Dir.cwd().statFile(io, flat_probe, .{})) |_| return true else |_| {}
     for (build_options.gpu_arches) |arch| {
@@ -159,6 +167,11 @@ fn resolveHsacoDir(io: std.Io, override: ?[]const u8, backend_kind: hal.BackendK
         if (probeHsacoRoot(io, "zig-out/metallib", .metal)) return "zig-out/metallib";
         if (probeHsacoRoot(io, "zig-out/hsaco", .metal)) return "zig-out/hsaco";
         return "zig-out/metallib";
+    }
+    if (backend_kind == .vulkan) {
+        if (probeHsacoRoot(io, "zig-out/spv", .vulkan)) return "zig-out/spv";
+        if (probeHsacoRoot(io, "zig-out/hsaco", .vulkan)) return "zig-out/hsaco";
+        return "zig-out/spv";
     }
     if (backend_kind != .cpu and hal.hsaco_bundle.hasEmbedded()) {
         return hal.hsaco_bundle.EMBEDDED_SENTINEL;
@@ -625,6 +638,10 @@ pub fn main(init: std.process.Init) !void {
 
     hal.hsaco_bundle.setEmbeddedBundle(EMBEDDED_HSACO_BUNDLE);
     const hsaco_dir = resolveHsacoDir(io, cli.hsaco_dir_opt, cli.backend_kind);
+    if (cli.backend_kind == .vulkan and !probeHsacoRoot(io, hsaco_dir, .vulkan)) {
+        try out.print("Error: --backend vulkan requires prebuilt SPIR-V modules containing doorbell_ping.spv in '{s}' (pass --hsaco-dir <spv-dir>)\n", .{hsaco_dir});
+        return error.InvalidArgs;
+    }
     const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
     defer allocator.free(gpu_list);
     if (cli.command == .quality and gpu_list.len != 1) {
@@ -634,6 +651,7 @@ pub fn main(init: std.process.Init) !void {
 
     var cpu_dev_opt: ?*cpu_hal.CpuHal = null;
     var metal_dev_opt: ?*metal_hal.MetalHal = null;
+    var vulkan_dev_opt: ?*vulkan_hal.VulkanHal = null;
     const device = switch (cli.backend_kind) {
         .kfd_aql => blk_kfd: {
             if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
@@ -655,6 +673,11 @@ pub fn main(init: std.process.Init) !void {
             const md = try metal_hal.MetalHal.create(allocator);
             metal_dev_opt = md;
             break :blk_metal md.halHandle();
+        },
+        .vulkan => blk_vk: {
+            const vd = try vulkan_hal.VulkanHal.create(allocator);
+            vulkan_dev_opt = vd;
+            break :blk_vk vd.halHandle();
         },
         .cpu => blk_cpu: {
             const cd = try cpu_hal.CpuHal.create(allocator, cli.cpu_isa_opt, cli.cpu_threads);
@@ -685,6 +708,25 @@ pub fn main(init: std.process.Init) !void {
                     md.caps.has_metal4,
                     md.caps.has_tensor_ops,
                     md.caps.has_nax,
+                    @as(f64, @floatFromInt(topo.gpus[0].vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                });
+            } else if (vulkan_dev_opt) |vd| {
+                const vc = vd.deviceCaps(0);
+                try out.print("[hix2-smoke] backend={s} arch={s} name=\"{s}\" vendor=0x{x:0>4} device=0x{x:0>4} api={d}.{d} wave32_forced={} bda={} f16={} i8={} dot4={} coopmat={} transfer_q={} vram={d:.1}GiB\n", .{
+                    @tagName(cli.backend_kind),
+                    active_arch,
+                    vc.deviceName(),
+                    vc.vendor_id,
+                    vc.device_id,
+                    vulkan_hal.vkVersionMajor(vc.api_version),
+                    vulkan_hal.vkVersionMinor(vc.api_version),
+                    vc.force_wave32,
+                    vc.has_buffer_device_address,
+                    vc.has_float16,
+                    vc.has_int8,
+                    vc.has_integer_dot_product,
+                    vc.has_cooperative_matrix,
+                    vc.has_dedicated_transfer_queue,
                     @as(f64, @floatFromInt(topo.gpus[0].vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
                 });
             } else {
@@ -1489,6 +1531,7 @@ test {
     _ = @import("hal/p2p_pp.zig");
     _ = hip_thin;
     _ = metal_hal;
+    _ = vulkan_hal;
     _ = metal_media;
     _ = metal_arch;
     _ = lean_attn_sched;

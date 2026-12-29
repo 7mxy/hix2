@@ -308,6 +308,7 @@ fn parseBackendKind(s: []const u8) !hal.BackendKind {
     if (std.mem.eql(u8, s, "kfd")) return .kfd_aql;
     if (std.mem.eql(u8, s, "hip")) return .hip_thin;
     if (std.mem.eql(u8, s, "metal")) return .metal;
+    if (std.mem.eql(u8, s, "vulkan")) return .vulkan;
     if (std.mem.eql(u8, s, "cpu")) return .cpu;
     return error.InvalidArgs;
 }
@@ -1438,7 +1439,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --pp <n>                          Pipeline parallel stages (TP = num_gpus / PP, default: 1)
             \\  --pp-splits <csv>                 Explicit per-stage layer counts (e.g. 14,13,13; default: auto-balanced)
             \\  --arch <gfx...>                   Restrict runtime GPU arch selection
-            \\  --backend <kfd|hip|metal|cpu>     HAL backend (default: metal on macOS, kfd on Linux)
+            \\  --backend <kfd|hip|metal|vulkan|cpu> HAL backend (default: metal on macOS, cpu on Windows, kfd on Linux)
             \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (default: auto)
             \\  --cpu-threads <n>                 CPU worker threads, 0=auto (default: 0)
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
@@ -1564,7 +1565,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
             \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
             \\  --arch <gfx...>                   Restrict runtime GPU arch selection
-            \\  --backend <kfd|hip|metal|cpu>     HAL backend (default: metal on macOS, kfd on Linux)
+            \\  --backend <kfd|hip|metal|vulkan|cpu> HAL backend (default: metal on macOS, cpu on Windows, kfd on Linux)
             \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (default: auto)
             \\  --cpu-threads <n>                 CPU worker threads, 0=auto (default: 0)
             \\  -h, --help                        Show this help message

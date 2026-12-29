@@ -1081,7 +1081,7 @@ pub const Runner = struct {
             k.decode_mega_b1 != null and k.decode_mega_b4 != null and k.decode_mega_batch != null and !a8SimEnabled())
         {
             const gpu = device.gpuInfo(q.dev_idx);
-            r.is_rdna3 = gpu.gfx_target >= 110000 and gpu.gfx_target != hal.CPU_GFX_TARGET;
+            r.is_rdna3 = hal.isRdna3PlusGfxTarget(gpu.gfx_target);
             const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
             const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
             const res_b1 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b1.?);
@@ -1198,7 +1198,7 @@ pub const Runner = struct {
             k.decode_mega_b1_hi4v2 != null and !a8SimEnabled())
         {
             const gpu = device.gpuInfo(q.dev_idx);
-            r.is_rdna3 = gpu.gfx_target >= 110000 and gpu.gfx_target != hal.CPU_GFX_TARGET;
+            r.is_rdna3 = hal.isRdna3PlusGfxTarget(gpu.gfx_target);
             const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
             const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
             const res_b1 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b1_hi4v2.?);

@@ -3745,6 +3745,17 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const vulkan_hal_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/vulkan_hal.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
     const kernel_bundle_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/kernel_bundle.zig"),
@@ -4281,6 +4292,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(elf_tests).step);
     test_step.dependOn(&b.addRunArtifact(aql_graph_tests).step);
     test_step.dependOn(&b.addRunArtifact(hal_tests).step);
+    test_step.dependOn(&b.addRunArtifact(vulkan_hal_tests).step);
     test_step.dependOn(&b.addRunArtifact(kernel_bundle_tests).step);
     test_step.dependOn(&b.addRunArtifact(arch_policy_tests).step);
     test_step.dependOn(&b.addRunArtifact(sdma_tests).step);

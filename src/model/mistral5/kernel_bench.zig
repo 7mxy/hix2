@@ -818,7 +818,7 @@ pub fn runBenchMistral5Kernels(
             try printLine(out, try std.fmt.bufPrint(&eb, "relu2+fwht fused   pairs={d}", .{pairs}), st_fused, "");
         }
 
-        const is_rdna2 = g.gfx_target < 110000;
+        const is_rdna2 = hal.isRdna2GfxTarget(g.gfx_target);
         const bm32_nt: u32 = if (is_rdna2) 64 else 128;
         for ([_]u32{ 512, 1024, 2048 }) |m| {
             const pairs = m * M5Tp4.top_k;

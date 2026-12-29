@@ -1504,10 +1504,10 @@ pub const MtpRuntime = struct {
             const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
             const can_split_idx = !rk.k.is_metal or (rk.k.qsa_idx_score_gemm.symbol_ptr != 0 and rk.k.qsa_idx_topk_select.symbol_ptr != 0);
             if (topk_len > 4 and !capturing and i_d == 128 and i_h <= 8 and can_split_idx) {
-                const idx_rdna2 = !rk.k.is_metal and engine.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
+                const idx_rdna2 = !rk.k.is_metal and hal.isRdna2GfxTarget(engine.device.gfxTarget(@intCast(rk.dev_idx)));
                 const idx_bm: u32 = if (idx_rdna2) 64 else 32;
                 const idx_bn: u32 = if (idx_rdna2) 128 else 64;
-                const prefill_threads: u32 = if (engine.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
+                const prefill_threads: u32 = if (hal.isRdna2GfxTarget(engine.device.gfxTarget(@intCast(rk.dev_idx)))) 256 else 128;
                 var q_off: u32 = 0;
                 while (q_off < topk_len) : (q_off += q_tile_cap) {
                     const tile_m: u32 = @min(q_tile_cap, topk_len - q_off);
@@ -2344,7 +2344,7 @@ pub const MtpRuntime = struct {
                 try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.v_proj, rk.scratch.qsa_v.va, m_tot, q_par);
                 try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.idx_qk, rk.scratch.qsa_idx_qk.va, m_tot, q_par);
 
-                const prefill_threads: u32 = if (engine.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
+                const prefill_threads: u32 = if (hal.isRdna2GfxTarget(engine.device.gfxTarget(@intCast(rk.dev_idx)))) 256 else 128;
                 const cu_count: u32 = prefill_heuristics.cuCount(engine.device, @intCast(rk.dev_idx));
                 const max_blks_per_seq: u64 = rr.kv_pager.maxLogicalBlocksForLayer(0);
                 const m_is_stream = (rr.qsa_kvstream != null);

@@ -1936,12 +1936,13 @@ pub const Runner = struct {
             const rk_uniq_eids = try allocator.alloc(u32, max_p);
             errdefer allocator.free(rk_uniq_eids);
 
+            const is_vulkan = (device.gfxTarget(dev_i) == hal.VULKAN_GFX_TARGET);
             const fam = if (is_metal) arch_spec.ArchFamily.rdna2 else arch_spec.specForGfxTarget(device.gfxTarget(dev_i)).family;
             ranks[ri] = .{
                 .rank = @intCast(ri),
                 .dev_idx = dev_i,
-                .is_rdna2 = (!is_metal and fam == .rdna2),
-                .is_rdna3 = (!is_metal and (fam == .rdna3 or fam == .rdna4)),
+                .is_rdna2 = (!is_metal and !is_vulkan and fam == .rdna2),
+                .is_rdna3 = (!is_metal and !is_vulkan and (fam == .rdna3 or fam == .rdna4)),
                 .owns_q = owns_q,
                 .q = q,
                 .sig = sig_val,
@@ -1973,7 +1974,7 @@ pub const Runner = struct {
                 .idx_sub_chunk = rk_idx_sub_chunk,
                 .scores_cap_floats = idx_sub_m * max_comp_len,
                 .cand_idx_cap = cand_idx_cap_u32,
-                .use_i8_idx = (!is_metal and util.env.getDsv41I8IdxMode() != .off and (util.env.getDsv41I8IdxMode() == .on or rk_spec.has_dot4_i8) and k.indexer_quant_i8 != null and (k.indexer_score_i8_bm64 != null or k.indexer_score_i8_bm32_bn64_h4 != null)),
+                .use_i8_idx = (!is_metal and !is_vulkan and util.env.getDsv41I8IdxMode() != .off and (util.env.getDsv41I8IdxMode() == .on or rk_spec.has_dot4_i8) and k.indexer_quant_i8 != null and (k.indexer_score_i8_bm64 != null or k.indexer_score_i8_bm32_bn64_h4 != null)),
                 .scratch_arena = arena,
                 .ids_s = ids_s,
                 .res_va = res_va,

@@ -542,7 +542,7 @@ pub fn runQsaLayerWorkingSet(
         if (!is_bidir and len_i > 4 and i_d == 128 and i_h <= 8 and can_split_idx) {
             const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (it.pos_start + len_i) / i_comp);
             if (n_vis_max > max_sel) {
-                const idx_rdna2 = !self.k.is_metal and self.device.gfxTarget(@intCast(rk0.dev_idx)) < 110000;
+                const idx_rdna2 = !self.k.is_metal and hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk0.dev_idx)));
                 const idx_bm: u32 = if (idx_rdna2) 64 else 32;
                 const idx_bn: u32 = if (idx_rdna2) 128 else 64;
                 const is_metal_decode = self.k.is_metal and (len_i <= 4 or i_h != 4);
@@ -684,7 +684,7 @@ pub fn runQsaLayerWorkingSet(
             const wave_tok_off = toff + t_start;
             const span_w: u32 = if (is_bidir) @min(seq_len_total_i, eff_budget) else @min(it.pos_start + t_end, eff_budget);
             if (wave_m > 8 and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
-                const prefill_threads: u32 = if (self.device.gfxTarget(@intCast(rk0.dev_idx)) >= 110000) 128 else 256;
+                const prefill_threads: u32 = if (hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk0.dev_idx)))) 256 else 128;
                 try forward.submitQsaAttnPrefillRes(
                     self,
                     rk0,

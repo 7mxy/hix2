@@ -18,11 +18,31 @@ pub const DEFAULT_WAIT_TIMEOUT_NS: u64 = 10_000_000_000;
 
 pub const CPU_GFX_TARGET: u32 = 0xFFFF_FFFF;
 pub const METAL_GFX_TARGET: u32 = 0x4D54_4C34; // "MTL4"
+/// Non-zero sentinel strictly below AMD decimal `gfxNNNNN` targets (`>= 100000`)
+/// so numeric RDNA3/4 (`>= 110000`) / WMMA / MALL checks never misclassify Vulkan.
+pub const VULKAN_GFX_TARGET: u32 = 1;
+
+pub inline fn isAmdGfxTarget(gfx_target: u32) bool {
+    return gfx_target >= 100000 and gfx_target < 200000;
+}
+
+pub inline fn isRdna2GfxTarget(gfx_target: u32) bool {
+    return gfx_target >= 100000 and gfx_target < 110000;
+}
+
+pub inline fn isRdna3PlusGfxTarget(gfx_target: u32) bool {
+    return gfx_target >= 110000 and gfx_target < 200000;
+}
+
+pub inline fn isNonAmdGfxTarget(gfx_target: u32) bool {
+    return gfx_target == CPU_GFX_TARGET or gfx_target == METAL_GFX_TARGET or gfx_target == VULKAN_GFX_TARGET;
+}
 
 pub const BackendKind = enum {
     kfd_aql,
     hip_thin,
     metal,
+    vulkan,
     cpu,
 };
 
@@ -391,6 +411,7 @@ pub const Error = error{
     InvalidElf,
     KernelNotFound,
     DynLibFailed,
+    VulkanUnavailable,
     HipError,
     Timeout,
     Unsupported,
@@ -578,6 +599,9 @@ pub const DeviceHAL = struct {
             const eff_name = if (gfx == METAL_GFX_TARGET and std.mem.endsWith(u8, filename, ".hsaco")) blk_m: {
                 const stem = filename[0 .. filename.len - ".hsaco".len];
                 break :blk_m try std.fmt.bufPrint(&name_buf, "{s}.metallib", .{stem});
+            } else if (gfx == VULKAN_GFX_TARGET and std.mem.endsWith(u8, filename, ".hsaco")) blk_v: {
+                const stem = filename[0 .. filename.len - ".hsaco".len];
+                break :blk_v try std.fmt.bufPrint(&name_buf, "{s}.spv", .{stem});
             } else filename;
             const elf = try hsaco_bundle.lookupEmbedded(arch, eff_name);
             return try self.loadHsaco(dev, elf);
@@ -587,6 +611,9 @@ pub const DeviceHAL = struct {
             const eff_name = if (gfx == METAL_GFX_TARGET and std.mem.endsWith(u8, filename, ".hsaco")) blk_m: {
                 const stem = filename[0 .. filename.len - ".hsaco".len];
                 break :blk_m try std.fmt.bufPrint(&name_buf, "{s}.metallib", .{stem});
+            } else if (gfx == VULKAN_GFX_TARGET and std.mem.endsWith(u8, filename, ".hsaco")) blk_v: {
+                const stem = filename[0 .. filename.len - ".hsaco".len];
+                break :blk_v try std.fmt.bufPrint(&name_buf, "{s}.spv", .{stem});
             } else filename;
             if (gfx != 0) {
                 var arch_buf: [16]u8 = undefined;
@@ -976,6 +1003,7 @@ pub fn maxResidentCtasForKernel(
     lds_bytes: u32,
     kernel: KernelDesc,
 ) u32 {
+    if (gpu.gfx_target == VULKAN_GFX_TARGET or gpu.simd_count == 0) return 0;
     const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
     const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
     const wave_sz = @max(@as(u32, 1), if (kernel.wavefront_size > 0) kernel.wavefront_size else gpu.wave_size);
@@ -1054,6 +1082,7 @@ pub fn parseGfxTarget(arch: []const u8) u32 {
 pub fn formatGfxArch(gfx_target: u32, buf: *[16]u8) []const u8 {
     if (gfx_target == CPU_GFX_TARGET) return "cpu";
     if (gfx_target == METAL_GFX_TARGET) return "metal";
+    if (gfx_target == VULKAN_GFX_TARGET) return "vulkan";
     const major = gfx_target / 10000;
     const minor = (gfx_target / 100) % 100;
     const step = gfx_target % 100;
@@ -1087,6 +1116,29 @@ test "formatGfxArch" {
     try std.testing.expectEqualStrings("gfx1036", formatGfxArch(100306, &buf));
     try std.testing.expectEqualStrings("gfx1100", formatGfxArch(110000, &buf));
     try std.testing.expectEqualStrings("gfx1103", formatGfxArch(110003, &buf));
+    try std.testing.expectEqualStrings("vulkan", formatGfxArch(VULKAN_GFX_TARGET, &buf));
+    try std.testing.expect(VULKAN_GFX_TARGET != 0 and VULKAN_GFX_TARGET < 100000);
+    try std.testing.expect(!isAmdGfxTarget(VULKAN_GFX_TARGET));
+    try std.testing.expect(isNonAmdGfxTarget(VULKAN_GFX_TARGET));
+    try std.testing.expect(isNonAmdGfxTarget(METAL_GFX_TARGET));
+    try std.testing.expect(isNonAmdGfxTarget(CPU_GFX_TARGET));
+    try std.testing.expect(!isNonAmdGfxTarget(100300));
+    try std.testing.expect(isRdna2GfxTarget(100300));
+    try std.testing.expect(!isRdna2GfxTarget(110000));
+    try std.testing.expect(!isRdna2GfxTarget(VULKAN_GFX_TARGET));
+    try std.testing.expect(!isRdna2GfxTarget(METAL_GFX_TARGET));
+    try std.testing.expect(!isRdna2GfxTarget(CPU_GFX_TARGET));
+    try std.testing.expect(isRdna3PlusGfxTarget(110000));
+    try std.testing.expect(!isRdna3PlusGfxTarget(100300));
+    try std.testing.expect(!isRdna3PlusGfxTarget(VULKAN_GFX_TARGET));
+    try std.testing.expect(!isRdna3PlusGfxTarget(METAL_GFX_TARGET));
+    try std.testing.expect(!isRdna3PlusGfxTarget(CPU_GFX_TARGET));
+    const vk_gpu: GpuInfo = .{ .dev_idx = 0, .gpu_id = 0, .drm_render_minor = 0, .simd_count = 0, .gfx_target = VULKAN_GFX_TARGET, .simd_per_cu = 0, .max_waves_per_simd = 0, .lds_size_bytes = 32768, .wave_size = 32 };
+    const vk_k: KernelDesc = .{ .module_idx = 0, .symbol_ptr = 0, .kernarg_size = 0, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null, .wavefront_size = 32 };
+    try std.testing.expectEqual(@as(u32, 0), maxResidentCtasForKernel(vk_gpu, 32, 0, vk_k));
+    try std.testing.expectError(error.OccupancyExceeded, checkMegakernelResidency(vk_gpu, 1, 32, 0, vk_k));
+    try std.testing.expect(isAmdGfxTarget(100300));
+    try std.testing.expect(isAmdGfxTarget(110000));
 }
 
 test "megakernel residency dynamic bounds" {

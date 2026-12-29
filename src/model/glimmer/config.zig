@@ -40,7 +40,7 @@ pub fn targetSupportsWmma(gfx_target: u32) bool {
     if (arch_spec.parseArchName(arch_name)) |aid| {
         return arch_spec.specFor(aid).has_wmma_i8;
     }
-    return gfx_target >= 110000;
+    return hal.isRdna3PlusGfxTarget(gfx_target);
 }
 
 pub fn resolveWmmaEnabled(gfx_target: u32, mode: util.common.WmmaMode) !bool {

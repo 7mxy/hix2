@@ -176,7 +176,7 @@ pub const Hi2V7Kernels = struct {
     ) !Hi2V7Kernels {
         const gfx_target = device.gfxTarget(dev_idx);
         const is_metal = (gfx_target == hal.METAL_GFX_TARGET);
-        const is_rdna3 = (!is_metal and gfx_target >= 110000);
+        const is_rdna3 = (!is_metal and hal.isRdna3PlusGfxTarget(gfx_target));
         const v7_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v7.hsaco");
         const fwht_quant_i8, const unrot_out_128 = if (is_metal) blk: {
             const v6_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco");

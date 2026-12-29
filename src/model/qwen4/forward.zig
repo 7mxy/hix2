@@ -90,7 +90,7 @@ fn canUseGdnFwhtOut(out_vh: types.V5WeightHandle, lora_out: bool, vdim: u32, d_v
 }
 
 fn canUseV5CtaSk4(device: hal.DeviceHAL, dev_idx: u32, m_tokens: u32, r_total: u32, k_cols: u32) bool {
-    const max_m: u32 = if (device.gfxTarget(@intCast(dev_idx)) >= 110000) 8 else 4;
+    const max_m: u32 = if (hal.isRdna3PlusGfxTarget(device.gfxTarget(@intCast(dev_idx)))) 8 else 4;
     return m_tokens > 0 and m_tokens <= max_m and k_cols >= 512 and r_total <= 16384 and ((r_total + 63) / 64) >= 8;
 }
 
@@ -284,7 +284,7 @@ fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHand
     if (m_tokens <= 4) {
         return chooseV5GemvSplitK(m_tokens, d0.r_total, d0.k_cols) > 1;
     }
-    const is_rdna2 = (device.gfxTarget(@intCast(dev_idx)) < 110000);
+    const is_rdna2 = hal.isRdna2GfxTarget(device.gfxTarget(@intCast(dev_idx)));
     const cfg = chooseDenseGemmConfig(
         .v5,
         m_tokens,
@@ -1681,7 +1681,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     try self.device.submitKernelEx(rk.q, rk.k.v6_gemv_a8, .{ n_rt, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
                 }
             } else {
-                const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+                const is_rdna2 = hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const v6_cfg = chooseDenseGemmConfig(.v6, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS, is_rdna2);
                 const bm: u32 = v6_cfg.bm;
                 const sk: u32 = v6_cfg.sk;
@@ -1731,7 +1731,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
             );
             continue;
         }
-        const is_rdna2_v5 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+        const is_rdna2_v5 = hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
         const cfg: DenseGemmCfg = if (m_tokens <= 4)
             .{ .bm = 1, .sk = chooseV5GemvSplitK(m_tokens, d0.r_total, d0.k_cols) }
         else
@@ -1767,7 +1767,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 op.out_f32,
                 sk,
             );
-            const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+            const is_rdna2 = hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
             const bn128 = selectV5Bn128Kernel(rk.k, &d0, bm, sk, is_rdna2);
             const kern = if (bn128) |bn|
                 bn.kern
@@ -3693,7 +3693,7 @@ pub fn submitRoutedMoeWave(
             }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         } else {
-            const is_rdna2_f = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+            const is_rdna2_f = hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
             const has_v2_bm32_bn64 = is_fitq2_moe and is_rdna2_f and
                 rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null and
                 fitq2MaskAllV4(lw.moe.w13) and fitq2MaskAllV4(lw.moe.w2);
@@ -4061,7 +4061,7 @@ pub fn submitRoutedMoeWave(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
     } else {
-        const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+        const is_rdna2 = hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
         const eff_pairs: u32 = @min(pairs, @max(@as(u32, 1), active_pairs_in));
         const eff_exp: u32 = @max(@as(u32, 1), @min(n_exp_local, wave_n_exp_in));
         const bm16_max_pairs: u32 = eff_exp * (if (is_v6_moe and is_rdna2) @as(u32, 2) else 12);
@@ -4908,7 +4908,7 @@ pub fn submitQsaAttnPrefillRes(
     const D: u32 = mc.head_dim;
     const i_comp: u32 = mc.indexer_compress_ratio;
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
-    const is_rdna3_sparse_i8: bool = (self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000 and
+    const is_rdna3_sparse_i8: bool = (hal.isRdna3PlusGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx))) and
         (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) != 0 and
         self.cfg.kv_mode == .int8_per32);
     const gqa: u32 = if (h_kv > 0) h_q / h_kv else 0;
@@ -4952,7 +4952,7 @@ pub fn submitQsaAttnPrefillRes(
     // On RDNA3 sparse int8_per32, bm16 (tile_q=16) unions 16 queries' random top-512 blocks
     // (2.76x slower than br4 tile_q=4 at seq=34K; contig is within 6%).
     const use_bm16: bool = (m_tokens >= 12) and (kv_res_va == 0) and !is_rdna3_sparse_i8;
-    const is_rdna2_p1: bool = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and gqa > 0 and gqa <= 8);
+    const is_rdna2_p1: bool = (hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx))) and gqa > 0 and gqa <= 8);
     const p1_chunk_br: u32 = if (gqa <= 4) 8 else 32 / gqa;
     const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else if (is_rdna2_p1) p1_chunk_br else 8) else 4;
     const gx: u32 = (m_tokens + tile_q - 1) / tile_q;
@@ -7119,7 +7119,7 @@ pub fn submitLayerQsa(
     const max_sel: u32 = @max(@as(u32, 1), eff_budget / i_comp);
     const qsa_shared_topk = util.env.getQsaSharedTopkEnabled();
     const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(i_d))));
-    const prefill_threads: u32 = if (self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
+    const prefill_threads: u32 = if (hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)))) 256 else 128;
     const cu_count: u32 = prefill_heuristics.cuCount(self.device, @intCast(rk.dev_idx));
 
     const k_match_q = v5InputQuantMatches(qw.q, qw.k);
@@ -7494,7 +7494,7 @@ pub fn submitLayerQsa(
         const run_split_idx = graph_cap == null and i_d == 128 and i_h <= 8 and
             (!rk.k.is_metal or (rk.k.qsa_idx_score_gemm.symbol_ptr != 0 and rk.k.qsa_idx_topk_select.symbol_ptr != 0));
         if (run_split_idx) {
-            const idx_rdna2 = !rk.k.is_metal and self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
+            const idx_rdna2 = !rk.k.is_metal and hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
             const idx_bm: u32 = if (idx_rdna2) 64 else 32;
             const idx_bn: u32 = if (idx_rdna2) 128 else 64;
             const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);

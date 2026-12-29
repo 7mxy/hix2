@@ -154,7 +154,7 @@ pub const L3MqTarget = struct {
     }
 
     pub fn isRdna3(self: L3MqTarget) bool {
-        return self.gfx_target >= 110000 and self.gfx_target != hal.CPU_GFX_TARGET;
+        return hal.isRdna3PlusGfxTarget(self.gfx_target);
     }
 };
 

@@ -123,7 +123,7 @@ pub fn archIdFromGfxTarget(gfx_target: u32) ArchId {
         110501 => .gfx1151,
         120000 => .gfx1200,
         120001 => .gfx1201,
-        else => if (gfx_target >= 120000) .gfx1200 else if (gfx_target >= 110000) .gfx1100 else if (gfx_target >= 100300) .gfx1030 else .gfx1011,
+        else => if (gfx_target >= 120000) .gfx1200 else if (gfx_target >= 110000) .gfx1100 else if (gfx_target >= 100300) .gfx1030 else if (gfx_target >= 100101) .gfx1011 else .gfx1010,
     };
 }
 

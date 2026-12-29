@@ -1078,7 +1078,7 @@ pub const Runner = struct {
                 .kv_pool_v = pool_v,
                 .kv_pool_idx_k = pool_ik,
                 .dsa_kv_stream = dsa_stream_opt,
-                .is_rdna2 = device.gfxTarget(dev_i) < 110000,
+                .is_rdna2 = hal.isRdna2GfxTarget(device.gfxTarget(dev_i)),
                 .cu_count = dense_gemm.cuCountForDevice(device, dev_i),
             };
             init_cnt += 1;

@@ -3007,6 +3007,8 @@ fn submitRoutedMoeHi2V7Grouped(
     if (want_sorted_wmma or want_sorted_sdot4) {
         var sorted_ok = true;
         var bm128_codecs_ok = true;
+        var p3tri_w13_ok = true;
+        var p3tri_w2_ok = true;
         var uniform_w13_fwht = true;
         var ref_rot_in: u16 = 0;
         var ref_col_seed: u32 = 0;
@@ -3020,6 +3022,7 @@ fn submitRoutedMoeHi2V7Grouped(
             }
             const c13 = m13.uniform_cid;
             if (!(c13 == 5 or c13 == 6 or c13 == 9 or c13 == 10 or c13 == 17 or c13 == 18 or c13 == 38 or c13 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                p3tri_w13_ok = false;
                 bm128_codecs_ok = false;
             }
             if (m13.inv_col_scale_va != 0) {
@@ -3042,6 +3045,7 @@ fn submitRoutedMoeHi2V7Grouped(
                 }
                 const c2 = m2.uniform_cid;
                 if (!(c2 == 5 or c2 == 6 or c2 == 9 or c2 == 10 or c2 == 17 or c2 == 18 or c2 == 38 or c2 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                    p3tri_w2_ok = false;
                     bm128_codecs_ok = false;
                 }
             }
@@ -3100,6 +3104,8 @@ fn submitRoutedMoeHi2V7Grouped(
             const moe_grid_y: u32 = types.moeMaxCtas(pairs, eff_exp, tile_bm);
             const k_w13_sorted = if (want_sorted_wmma)
                 (if (tile_bm == 128) kv7.moe_gemm_sorted_wmma_bm128.? else if (tile_bm == 64) kv7.moe_gemm_sorted_wmma_bm64.? else kv7.moe_gemm_sorted_wmma_bm32.?)
+            else if (p3tri_w13_ok and kv7.moe_gemm_sorted_sdot4_bm32_p3tri != null)
+                kv7.moe_gemm_sorted_sdot4_bm32_p3tri.?
             else
                 kv7.moe_gemm_sorted_sdot4_bm32.?;
             const moe_block_t_w13: u32 = if (want_sorted_wmma and tile_bm >= 64) 512 else 256;
@@ -3159,6 +3165,8 @@ fn submitRoutedMoeHi2V7Grouped(
             };
             const k_w2_sorted = if (want_sorted_wmma)
                 (if (tile_bm == 128) kv7.moe_gemm_sorted_wmma_bm128_unrot128.? else if (tile_bm == 64) kv7.moe_gemm_sorted_wmma_bm64_unrot128.? else kv7.moe_gemm_sorted_wmma_bm32_unrot128.?)
+            else if (p3tri_w2_ok and kv7.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri != null)
+                kv7.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri.?
             else
                 kv7.moe_gemm_sorted_sdot4_bm32_unrot128.?;
             try self.device.submitKernelEx(rk.q, k_w2_sorted, .{ H / 128, moe_grid_y, 1 }, .{ moe_block_t_w2, 1, 1 }, 0, std.mem.asBytes(&w2_mm), null, q_pipe);

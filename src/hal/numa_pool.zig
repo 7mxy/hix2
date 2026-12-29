@@ -437,13 +437,24 @@ test "numa_pool alloc/deinit aligns to 4 KiB and preserves requested slice bound
 
 test "numa_pool allocWithOpts marks interleave fallback under tight node_free_bytes" {
     const allocator = std.testing.allocator;
-    var slab = try allocWithOpts(allocator, 0, true, 4 * 1024 * 1024, .{
+    const opts = AllocOpts{
         .try_hugetlb = true,
         .node_free_bytes = 1024 * 1024,
-    });
+    };
+    const plan = try planAllocation(0, true, 4 * 1024 * 1024, opts);
+    try std.testing.expectEqual(BindPolicy.interleave_fallback, plan.desired_policy);
+    try std.testing.expect(plan.interleaved_due_to_pressure);
+
+    var slab = try allocWithOpts(allocator, 0, true, 4 * 1024 * 1024, opts);
     defer slab.deinit();
 
-    try std.testing.expectEqual(BindPolicy.interleave_fallback, slab.bind_policy);
+    // On Linux containers where seccomp blocks mbind(2) (EPERM/ENOSYS),
+    // applyLinuxNumaBind intentionally degrades to `.none`.
+    if (comptime is_linux) {
+        try std.testing.expect(slab.bind_policy == .interleave_fallback or slab.bind_policy == .none);
+    } else {
+        try std.testing.expectEqual(BindPolicy.interleave_fallback, slab.bind_policy);
+    }
     try std.testing.expect(slab.bound_node == null);
     try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), slab.len);
 }

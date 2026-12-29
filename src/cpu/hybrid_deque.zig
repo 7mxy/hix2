@@ -61,6 +61,8 @@ pub const ExpertWorkItem = struct {
     gate_weight: f32 = 1.0,
     vram_resident: bool = false,
     host_resident: bool = true,
+    /// False for host-resident layouts unsupported by CPU cold evaluation (e.g. rot_out=128).
+    cpu_eligible: bool = true,
     /// Optional caller-computed tie-breaker (higher => closer to GPU `head`).
     priority_bias: f32 = 0.0,
 
@@ -70,8 +72,8 @@ pub const ExpertWorkItem = struct {
         var score: f64 = 0.0;
         // VRAM-resident experts strongly prefer GPU head.
         if (self.vram_resident) score += 1000.0;
-        // Unpaged (not host-resident) items must stay on GPU side.
-        if (!self.host_resident) score += 2000.0;
+        // Unpaged or CPU-unsupported items must stay on GPU side.
+        if (!self.host_resident or !self.cpu_eligible) score += 2000.0;
         // Batched experts amortize weight loads better on GPU.
         score += @as(f64, @floatFromInt(self.m_count)) * 10.0;
         // Higher router gate weight favors lower-latency GPU execution.
@@ -215,11 +217,22 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         const Self = @This();
         pub const capacity: usize = CAP;
 
+        const PUBLISH_BIT: usize = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+        const SIDE_GPU_BIT: u8 = 1 << 0;
+        const SIDE_CPU_BIT: u8 = 1 << 1;
+
         items: [CAP]ExpertWorkItem = undefined,
         states: [CAP]std.atomic.Value(u8) = initStates(),
+        /// Per-slot active participant bitmask (`SIDE_GPU_BIT | SIDE_CPU_BIT`).
+        /// Each claiming side sets its bit and clears it only in `tryComplete()`,
+        /// keeping tail-race losers attached after the winner transitions `states[i]`.
+        active_mask: [CAP]std.atomic.Value(u8) = @splat(std.atomic.Value(u8).init(0)),
         len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         head: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         tail_rem: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        /// Exclusive bit (`PUBLISH_BIT`) serializes `submitBatchIfIdle`/`resetIfIdle`
+        /// against worker critical sections in `tryClaimHead`/`tryClaimTail`/`tryComplete`/`cancel`.
+        op_lock: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         allow_tail_race: bool = true,
         splitter: HybriMoEDynamicSplitter = HybriMoEDynamicSplitter.initDefault(),
 
@@ -236,7 +249,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
 
         fn initStates() [CAP]std.atomic.Value(u8) {
             var arr: [CAP]std.atomic.Value(u8) = undefined;
-            for (&arr) |*s| s.* = std.atomic.Value(u8).init(@intFromEnum(ClaimState.unclaimed));
+            for (&arr) |*s| s.* = std.atomic.Value(u8).init(@backingInt(ClaimState.unclaimed));
             return arr;
         }
 
@@ -249,7 +262,8 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         pub fn reset(self: *Self) void {
             const n = self.len.load(.acquire);
             for (0..n) |i| {
-                self.states[i].store(@intFromEnum(ClaimState.unclaimed), .release);
+                self.states[i].store(@backingInt(ClaimState.unclaimed), .release);
+                self.active_mask[i].store(0, .release);
             }
             self.len.store(0, .release);
             self.head.store(0, .release);
@@ -273,7 +287,8 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             self.reset();
             for (batch, 0..) |item, i| {
                 self.items[i] = item;
-                self.states[i].store(@intFromEnum(ClaimState.unclaimed), .release);
+                self.states[i].store(@backingInt(ClaimState.unclaimed), .release);
+                self.active_mask[i].store(0, .release);
             }
             // Stable insertion sort descending by `gpuPriorityScore()`.
             var i: usize = 1;
@@ -291,18 +306,76 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             self.len.store(batch.len, .release);
         }
 
+        inline fn enterOp(self: *Self) void {
+            while (true) {
+                const cur = self.op_lock.load(.acquire);
+                if ((cur & PUBLISH_BIT) != 0) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
+                if (self.op_lock.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire) == null) return;
+            }
+        }
+
+        inline fn exitOp(self: *Self) void {
+            _ = self.op_lock.fetchSub(1, .release);
+        }
+
+        inline fn tryBeginPublish(self: *Self) bool {
+            return self.op_lock.cmpxchgStrong(0, PUBLISH_BIT, .acq_rel, .acquire) == null;
+        }
+
+        inline fn endPublish(self: *Self) void {
+            self.op_lock.store(0, .release);
+        }
+
+        /// Atomically resets the deque only when no worker operation is active
+        /// and no slots remain claimed/racing. Returns `true` if reset occurred.
+        pub fn resetIfIdle(self: *Self) bool {
+            if (!self.tryBeginPublish()) return false;
+            defer self.endPublish();
+            if (self.hasInFlight()) return false;
+            self.reset();
+            return true;
+        }
+
+        /// Atomically publishes `batch` only when no worker operation is active
+        /// and no slots remain claimed/racing. Returns `true` if published.
+        pub fn submitBatchIfIdle(self: *Self, batch: []const ExpertWorkItem) error{QueueFull}!bool {
+            if (batch.len > CAP) return error.QueueFull;
+            if (!self.tryBeginPublish()) return false;
+            defer self.endPublish();
+            if (self.hasInFlight()) return false;
+            try self.submitBatch(batch);
+            return true;
+        }
+
         pub fn count(self: *const Self) usize {
             return self.len.load(.acquire);
         }
 
+        /// Returns `true` when any slot is currently claimed, racing, or still
+        /// has an active participant (e.g. a losing tail-race worker not yet drained).
+        pub fn hasInFlight(self: *const Self) bool {
+            const n = self.len.load(.acquire);
+            for (0..n) |i| {
+                const st: ClaimState = @fromBackingInt(@intCast(self.states[i].load(.acquire)));
+                if (st == .claimed_gpu or st == .claimed_cpu or st == .racing_both) return true;
+                if (self.active_mask[i].load(.acquire) != 0) return true;
+            }
+            return false;
+        }
+
         pub fn getState(self: *const Self, slot_idx: usize) ClaimState {
-            return @enumFromInt(self.states[slot_idx].load(.acquire));
+            return @fromBackingInt(@intCast(self.states[slot_idx].load(.acquire)));
         }
 
         /// GPU claims the highest-priority remaining expert from `head`.
         /// If unclaimed work is exhausted and `allow_tail_race` is enabled, GPU may
         /// race an in-flight CPU slot (scanning backward from the tail frontier).
         pub fn tryClaimHead(self: *Self) ?ClaimResult {
+            self.enterOp();
+            defer self.exitOp();
             const n = self.len.load(.acquire);
             if (n == 0) return null;
 
@@ -311,14 +384,15 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
                 const idx = self.head.load(.acquire);
                 if (idx >= n) break;
                 const old_raw = self.states[idx].load(.acquire);
-                const old: ClaimState = @enumFromInt(old_raw);
+                const old: ClaimState = @fromBackingInt(@intCast(old_raw));
                 if (old == .unclaimed) {
                     if (self.states[idx].cmpxchgStrong(
-                        @intFromEnum(ClaimState.unclaimed),
-                        @intFromEnum(ClaimState.claimed_gpu),
+                        @backingInt(ClaimState.unclaimed),
+                        @backingInt(ClaimState.claimed_gpu),
                         .acq_rel,
                         .acquire,
                     ) == null) {
+                        _ = self.active_mask[idx].fetchOr(SIDE_GPU_BIT, .acq_rel);
                         _ = self.head.cmpxchgWeak(idx, idx + 1, .release, .monotonic);
                         _ = self.stat_claimed_gpu.fetchAdd(1, .monotonic);
                         return .{
@@ -339,14 +413,15 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             var scan: usize = n;
             while (scan > 0) {
                 scan -= 1;
-                const st: ClaimState = @enumFromInt(self.states[scan].load(.acquire));
+                const st: ClaimState = @fromBackingInt(@intCast(self.states[scan].load(.acquire)));
                 if (st == .claimed_cpu) {
                     if (self.states[scan].cmpxchgStrong(
-                        @intFromEnum(ClaimState.claimed_cpu),
-                        @intFromEnum(ClaimState.racing_both),
+                        @backingInt(ClaimState.claimed_cpu),
+                        @backingInt(ClaimState.racing_both),
                         .acq_rel,
                         .acquire,
                     ) == null) {
+                        _ = self.active_mask[scan].fetchOr(SIDE_GPU_BIT, .acq_rel);
                         _ = self.stat_claimed_gpu.fetchAdd(1, .monotonic);
                         _ = self.stat_race_entries.fetchAdd(1, .monotonic);
                         return .{
@@ -365,6 +440,8 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         /// Respects `self.splitter.cpuEligible(item)` for unclaimed slots so VRAM-resident
         /// or unpaged experts are never pulled onto CPU.
         pub fn tryClaimTail(self: *Self) ?ClaimResult {
+            self.enterOp();
+            defer self.exitOp();
             const n = self.len.load(.acquire);
             if (n == 0) return null;
 
@@ -374,23 +451,24 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
                 if (rem == 0) break;
                 const idx = rem - 1;
                 const item = self.items[idx];
-                const st: ClaimState = @enumFromInt(self.states[idx].load(.acquire));
+                const st: ClaimState = @fromBackingInt(@intCast(self.states[idx].load(.acquire)));
                 if (st == .unclaimed) {
                     if (item.vram_resident or !item.host_resident) {
                         // Frontier reached VRAM/unpaged experts; stop claiming from tail.
                         return null;
                     }
-                    if (!self.splitter.cpuEligible(item)) {
-                        // Item too large for current CPU batch threshold; skip outward.
+                    if (!item.cpu_eligible or !self.splitter.cpuEligible(item)) {
+                        // Item is CPU-ineligible (layout or batch threshold); skip outward.
                         _ = self.tail_rem.cmpxchgWeak(rem, idx, .release, .monotonic);
                         continue;
                     }
                     if (self.states[idx].cmpxchgStrong(
-                        @intFromEnum(ClaimState.unclaimed),
-                        @intFromEnum(ClaimState.claimed_cpu),
+                        @backingInt(ClaimState.unclaimed),
+                        @backingInt(ClaimState.claimed_cpu),
                         .acq_rel,
                         .acquire,
                     ) == null) {
+                        _ = self.active_mask[idx].fetchOr(SIDE_CPU_BIT, .acq_rel);
                         _ = self.tail_rem.cmpxchgWeak(rem, idx, .release, .monotonic);
                         _ = self.stat_claimed_cpu.fetchAdd(1, .monotonic);
                         return .{
@@ -411,16 +489,17 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             while (scan > 0) {
                 scan -= 1;
                 const item = self.items[scan];
-                if (item.vram_resident or !item.host_resident) continue;
+                if (item.vram_resident or !item.host_resident or !item.cpu_eligible) continue;
                 if (!self.splitter.cpuEligible(item)) continue;
-                const st: ClaimState = @enumFromInt(self.states[scan].load(.acquire));
+                const st: ClaimState = @fromBackingInt(@intCast(self.states[scan].load(.acquire)));
                 if (st == .claimed_gpu) {
                     if (self.states[scan].cmpxchgStrong(
-                        @intFromEnum(ClaimState.claimed_gpu),
-                        @intFromEnum(ClaimState.racing_both),
+                        @backingInt(ClaimState.claimed_gpu),
+                        @backingInt(ClaimState.racing_both),
                         .acq_rel,
                         .acquire,
                     ) == null) {
+                        _ = self.active_mask[scan].fetchOr(SIDE_CPU_BIT, .acq_rel);
                         _ = self.stat_claimed_cpu.fetchAdd(1, .monotonic);
                         _ = self.stat_race_entries.fetchAdd(1, .monotonic);
                         return .{
@@ -438,7 +517,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         /// Polls whether `my_side` should abort work on `slot_idx` (because the opposite
         /// executor already won the race or the slot was explicitly cancelled).
         pub fn shouldCancel(self: *const Self, slot_idx: usize, my_side: ExecutorSide) bool {
-            const st: ClaimState = @enumFromInt(self.states[slot_idx].load(.acquire));
+            const st: ClaimState = @fromBackingInt(@intCast(self.states[slot_idx].load(.acquire)));
             return switch (st) {
                 .cancelled => true,
                 .completed_gpu => my_side != .gpu,
@@ -452,16 +531,20 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         /// Returns `false` if the opposite executor already won the race (or slot cancelled),
         /// in which case caller MUST discard its computed result cleanly.
         pub fn tryComplete(self: *Self, slot_idx: usize, side: ExecutorSide) bool {
+            self.enterOp();
+            defer self.exitOp();
+            const side_bit: u8 = if (side == .gpu) SIDE_GPU_BIT else SIDE_CPU_BIT;
+            defer _ = self.active_mask[slot_idx].fetchAnd(~side_bit, .release);
             const expected_own: ClaimState = if (side == .gpu) .claimed_gpu else .claimed_cpu;
             const win_state: ClaimState = if (side == .gpu) .completed_gpu else .completed_cpu;
 
             while (true) {
                 const cur_raw = self.states[slot_idx].load(.acquire);
-                const cur: ClaimState = @enumFromInt(cur_raw);
+                const cur: ClaimState = @fromBackingInt(@intCast(cur_raw));
                 if (cur == expected_own or cur == .racing_both) {
                     if (self.states[slot_idx].cmpxchgStrong(
                         cur_raw,
-                        @intFromEnum(win_state),
+                        @backingInt(win_state),
                         .acq_rel,
                         .acquire,
                     ) == null) {
@@ -486,13 +569,15 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         /// Explicitly cancels an unclaimed or in-flight slot (e.g. watchdog timeout).
         /// Returns `true` if transitioned to `.cancelled`.
         pub fn cancel(self: *Self, slot_idx: usize) bool {
+            self.enterOp();
+            defer self.exitOp();
             while (true) {
                 const cur_raw = self.states[slot_idx].load(.acquire);
-                const cur: ClaimState = @enumFromInt(cur_raw);
+                const cur: ClaimState = @fromBackingInt(@intCast(cur_raw));
                 if (cur.isTerminal()) return false;
                 if (self.states[slot_idx].cmpxchgStrong(
                     cur_raw,
-                    @intFromEnum(ClaimState.cancelled),
+                    @backingInt(ClaimState.cancelled),
                     .acq_rel,
                     .acquire,
                 ) == null) {
@@ -506,7 +591,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             const n = self.len.load(.acquire);
             var rem: usize = 0;
             for (0..n) |i| {
-                const st: ClaimState = @enumFromInt(self.states[i].load(.acquire));
+                const st: ClaimState = @fromBackingInt(@intCast(self.states[i].load(.acquire)));
                 if (st == .unclaimed) rem += 1;
             }
             return .{
@@ -882,4 +967,47 @@ test "TpEarlyReducePlan handles TP=1/2/4/8, zero-CPU fast path, and exact merge 
     const wrong_phase_order: f32 = (na_g0[0] + na_g1[0]) + (na_c0[0] + na_c1[0]);
     try std.testing.expect(mono_rank_order != wrong_phase_order);
     try std.testing.expectEqual(mono_rank_order, na_out[0]);
+}
+
+test "HybridExpertDeque submitBatchIfIdle and resetIfIdle serialize with worker ops" {
+    var dq = HybridExpertDeque(8).init(true);
+    const batch1 = [_]ExpertWorkItem{.{ .pair_idx = 0, .orig_pid = 0, .eid = 11, .host_resident = true }};
+    const batch2 = [_]ExpertWorkItem{.{ .pair_idx = 0, .orig_pid = 0, .eid = 22, .host_resident = true }};
+    try std.testing.expect(try dq.submitBatchIfIdle(&batch1));
+    try std.testing.expectEqual(@as(usize, 1), dq.count());
+
+    // Simulate an active worker critical section (before claiming any slot): publish/reset must fail.
+    dq.enterOp();
+    try std.testing.expect(!(try dq.submitBatchIfIdle(&batch2)));
+    try std.testing.expect(!dq.resetIfIdle());
+    try std.testing.expectEqual(@as(u32, 11), dq.items[0].eid);
+    dq.exitOp();
+
+    // Claimed in-flight slot also blocks publish/reset until completion.
+    const claim = dq.tryClaimHead().?;
+    try std.testing.expect(!(try dq.submitBatchIfIdle(&batch2)));
+    try std.testing.expect(!dq.resetIfIdle());
+    try std.testing.expect(dq.tryComplete(claim.slot_idx, .gpu));
+
+    // Once idle, publish and reset succeed atomically.
+    try std.testing.expect(try dq.submitBatchIfIdle(&batch2));
+    try std.testing.expectEqual(@as(u32, 22), dq.items[0].eid);
+    try std.testing.expect(dq.resetIfIdle());
+    try std.testing.expectEqual(@as(usize, 0), dq.count());
+
+    // Tail-race loser keeps slot attached until the loser also calls tryComplete().
+    try std.testing.expect(try dq.submitBatchIfIdle(&batch1));
+    const cpu_claim = dq.tryClaimTail().?;
+    const gpu_race = dq.tryClaimHead().?;
+    try std.testing.expect(gpu_race.is_race);
+    try std.testing.expectEqual(cpu_claim.slot_idx, gpu_race.slot_idx);
+    // Winner completes, but loser is still attached -> publish/reset must remain blocked.
+    try std.testing.expect(dq.tryComplete(cpu_claim.slot_idx, .cpu));
+    try std.testing.expect(dq.hasInFlight());
+    try std.testing.expect(!(try dq.submitBatchIfIdle(&batch2)));
+    try std.testing.expect(!dq.resetIfIdle());
+    // Loser exits via tryComplete() (returns false) -> slot is now fully idle.
+    try std.testing.expect(!dq.tryComplete(gpu_race.slot_idx, .gpu));
+    try std.testing.expect(!dq.hasInFlight());
+    try std.testing.expect(try dq.submitBatchIfIdle(&batch2));
 }

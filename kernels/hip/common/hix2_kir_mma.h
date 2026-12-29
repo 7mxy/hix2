@@ -10,6 +10,17 @@
 
 namespace hix2_kir {
 
+// Broadcast a lane-indexed u32 operand into a uniform SGPR (zero-overhead Wave32 readlane).
+__device__ __forceinline__ uint32_t kir_readlane_u32(uint32_t v, int src_lane) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return hix2_readfirst_u32(
+        static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(v), src_lane)));
+#else
+    (void)src_lane;
+    return v;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // Capability-Driven Wave32 Dot-Product Primitives (zero arch-name #ifdefs)
 // ---------------------------------------------------------------------------

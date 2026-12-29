@@ -2311,10 +2311,10 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
 
     union SmemBuf {
         struct {
-            hix2_kir::KirTransposedU32Tile<16u, 32u> sA;
+            hix2_kir::KirRowMajorU32Tile<32u, 16u, 4u> sA;
             hix2_kir::KirTransposedU32Tile<16u, 128u> sB;
         } gemm;
-        float s_unrot[FusedUnrot128 ? 32 : 1][FusedUnrot128 ? 128 : 1];
+        alignas(16) float s_unrot[FusedUnrot128 ? 16 : 1][FusedUnrot128 ? 128 : 1];
     };
     __shared__ SmemBuf smem;
     __shared__ uint32_t s_pid[32];
@@ -2327,7 +2327,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
 
     if (tid < 32u) {
         uint32_t pid_u = 0xFFFFFFFFu;
-        uint32_t xrow = 0u;
+        uint32_t xrow = 0xFFFFFFFFu;
         float xs = 0.0f;
         if (tid < ci_count) {
             const int32_t pid_i = sorted_ids[tid];
@@ -2371,11 +2371,12 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     const uint32_t a_kt = tid & 3u;
                     const uint32_t kt = kt0 + a_kt;
                     uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-                    if (kt < n_kt && s_pid[a_r] != 0xFFFFFFFFu) {
-                        xv = x_u4[static_cast<size_t>(s_xrow[a_r]) * x_row_u4 + kt];
+                    const uint32_t a_xrow = s_xrow[a_r];
+                    if (kt < n_kt && a_xrow != 0xFFFFFFFFu) {
+                        xv = x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + kt];
                     }
                     const uint32_t kk = a_kt << 2;
-                    smem.gemm.sA.store_col_u4(kk, a_r, xv);
+                    smem.gemm.sA.store_row_u4(a_r, kk, xv);
                 }
             }
 
@@ -2449,28 +2450,26 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
             __syncthreads();
 
             if (active_m_wave) {
+                const uint32_t a_m_lane = ty + (lane & 3u);
                 #pragma unroll 1
-                for (int kk = 0; kk < 16; ++kk) {
-                    const uint4 av = smem.gemm.sA.load_vec4(kk, ty);
-                    const uint4 bv = smem.gemm.sB.load_vec4(kk, tx);
-                    const uint32_t a0 = av.x, a1 = av.y, a2 = av.z, a3 = av.w;
-                    const uint32_t b0 = bv.x, b1 = bv.y, b2 = bv.z, b3 = bv.w;
-                    acc[0][0] = hix2_kir::kir_dot4_i8(b0, a0, acc[0][0]);
-                    acc[0][1] = hix2_kir::kir_dot4_i8(b1, a0, acc[0][1]);
-                    acc[0][2] = hix2_kir::kir_dot4_i8(b2, a0, acc[0][2]);
-                    acc[0][3] = hix2_kir::kir_dot4_i8(b3, a0, acc[0][3]);
-                    acc[1][0] = hix2_kir::kir_dot4_i8(b0, a1, acc[1][0]);
-                    acc[1][1] = hix2_kir::kir_dot4_i8(b1, a1, acc[1][1]);
-                    acc[1][2] = hix2_kir::kir_dot4_i8(b2, a1, acc[1][2]);
-                    acc[1][3] = hix2_kir::kir_dot4_i8(b3, a1, acc[1][3]);
-                    acc[2][0] = hix2_kir::kir_dot4_i8(b0, a2, acc[2][0]);
-                    acc[2][1] = hix2_kir::kir_dot4_i8(b1, a2, acc[2][1]);
-                    acc[2][2] = hix2_kir::kir_dot4_i8(b2, a2, acc[2][2]);
-                    acc[2][3] = hix2_kir::kir_dot4_i8(b3, a2, acc[2][3]);
-                    acc[3][0] = hix2_kir::kir_dot4_i8(b0, a3, acc[3][0]);
-                    acc[3][1] = hix2_kir::kir_dot4_i8(b1, a3, acc[3][1]);
-                    acc[3][2] = hix2_kir::kir_dot4_i8(b2, a3, acc[3][2]);
-                    acc[3][3] = hix2_kir::kir_dot4_i8(b3, a3, acc[3][3]);
+                for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
+                    const uint32_t kw0 = k4 << 2;
+                    const uint4 av4 = smem.gemm.sA.load_row_u4(a_m_lane, kw0);
+                    const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const uint4 bc = smem.gemm.sB.load_vec4(kw0 + k, tx);
+                        const uint32_t a_w = aw[k];
+                        #pragma unroll
+                        for (int mi = 0; mi < 4; ++mi) {
+                            const uint32_t av_r = hix2_kir::kir_readlane_u32(a_w, mi);
+                            acc[mi][0] = hix2_kir::kir_dot4_i8(bc.x, av_r, acc[mi][0]);
+                            acc[mi][1] = hix2_kir::kir_dot4_i8(bc.y, av_r, acc[mi][1]);
+                            acc[mi][2] = hix2_kir::kir_dot4_i8(bc.z, av_r, acc[mi][2]);
+                            acc[mi][3] = hix2_kir::kir_dot4_i8(bc.w, av_r, acc[mi][3]);
+                        }
+                        hix2_kir::kir_sched_barrier<0>();
+                    }
                 }
             }
 
@@ -2572,19 +2571,6 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     }
 
     if constexpr (FusedUnrot128) {
-        #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-            const uint32_t m_loc = ty + static_cast<uint32_t>(mi);
-            const float xs = s_xsc[m_loc];
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                float val = static_cast<float>(acc[mi][ni]) * xs;
-                if (!outer_svh) val *= rscales[ni];
-                smem.s_unrot[m_loc][tx + static_cast<uint32_t>(ni)] = val;
-            }
-        }
-        __syncthreads();
-
         G_CPTR(float) post_sc = reinterpret_cast<G_CPTR(float)>(entry->post_unrot_scale_va);
         const uint32_t i0 = lane << 2;
         float mults[4];
@@ -2601,23 +2587,45 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
             }
             mults[q] = mult;
         }
-        for (uint32_t m_loc = wave; m_loc < ci_count; m_loc += 8u) {
-            const uint32_t pid_u = s_pid[m_loc];
-            if (pid_u == 0xFFFFFFFFu) continue;
-            float f[4] = {
-                smem.s_unrot[m_loc][i0 + 0u],
-                smem.s_unrot[m_loc][i0 + 1u],
-                smem.s_unrot[m_loc][i0 + 2u],
-                smem.s_unrot[m_loc][i0 + 3u],
-            };
-            hix2_fwht128_wave32_regs(f, lane);
-            #pragma unroll
-            for (uint32_t q = 0u; q < 4u; ++q) {
-                const uint32_t c = n0 + i0 + q;
-                if (c < r_total) {
-                    v7_store_out_elem(args.out_va, static_cast<size_t>(pid_u) * out_stride + c, f[q] * mults[q], out_f32);
+        #pragma unroll 1
+        for (uint32_t half_m = 0u; half_m < 2u; ++half_m) {
+            const uint32_t m_start = half_m * 16u;
+            if (m_start >= ci_count) break;
+            const uint32_t m_hi = ((ci_count - m_start) < 16u) ? (ci_count - m_start) : 16u;
+            if ((wave >> 2) == half_m) {
+                #pragma unroll
+                for (int mi = 0; mi < 4; ++mi) {
+                    const uint32_t m_loc = ty + static_cast<uint32_t>(mi);
+                    const uint32_t rm = m_loc - m_start;
+                    const float xs = s_xsc[m_loc];
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        float val = static_cast<float>(acc[mi][ni]) * xs;
+                        if (!outer_svh) val *= rscales[ni];
+                        smem.s_unrot[rm][tx + static_cast<uint32_t>(ni)] = val;
+                    }
                 }
             }
+            __syncthreads();
+            for (uint32_t rm = wave; rm < m_hi; rm += 8u) {
+                const uint32_t pid_u = s_pid[m_start + rm];
+                if (pid_u == 0xFFFFFFFFu) continue;
+                float f[4] = {
+                    smem.s_unrot[rm][i0 + 0u],
+                    smem.s_unrot[rm][i0 + 1u],
+                    smem.s_unrot[rm][i0 + 2u],
+                    smem.s_unrot[rm][i0 + 3u],
+                };
+                hix2_fwht128_wave32_regs(f, lane);
+                #pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    const uint32_t c = n0 + i0 + q;
+                    if (c < r_total) {
+                        v7_store_out_elem(args.out_va, static_cast<size_t>(pid_u) * out_stride + c, f[q] * mults[q], out_f32);
+                    }
+                }
+            }
+            if (half_m == 0u && ci_count > 16u) __syncthreads();
         }
     }
 }
@@ -2639,7 +2647,7 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
     v7_moe_sorted_sdot4_bm32_run<false, true>(args);
 }
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128_p3tri(
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(16, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128_p3tri(
     Hix2Qwen4Hi2V7MoeGemmArgs args) {
     v7_moe_sorted_sdot4_bm32_run<true, true>(args);
 }

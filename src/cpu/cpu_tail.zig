@@ -4,10 +4,16 @@ const abi = @import("abi");
 const isa = @import("isa.zig");
 const pool_mod = @import("pool.zig");
 const moe_expert = @import("moe_expert.zig");
+const cold_expert_v7 = @import("cold_expert_v7.zig");
+const hybrid_deque = @import("hybrid_deque.zig");
 const codebooks = @import("kernels_isa.zig").codebooks;
 
 pub const ThreadPool = pool_mod.ThreadPool;
 pub const KernelVTable = isa.KernelVTable;
+pub const Hi2V7ExpertJob = cold_expert_v7.Hi2V7ExpertJob;
+pub const Fitq2ExpertJob = cold_expert_v7.Fitq2ExpertJob;
+pub const HybridExpertDeque = hybrid_deque.DefaultHybridDeque;
+pub const TpEarlyReducePlan = hybrid_deque.TpEarlyReducePlan;
 
 pub const RING_SLOTS: usize = 4;
 pub const DEFAULT_MAX_M: u32 = 16;
@@ -451,6 +457,8 @@ pub const Hix2CpuTailWatchdog = struct {
 pub const CpuTailJobKind = union(enum) {
     v5_kfirst: []const moe_expert.Hi2V5KFirstExpertJob,
     v6: []const moe_expert.Hi2V6ExpertJob,
+    v7: []const cold_expert_v7.Hi2V7ExpertJob,
+    fitq2: []const cold_expert_v7.Fitq2ExpertJob,
 };
 
 pub const CpuTailSubmission = struct {
@@ -462,9 +470,16 @@ pub const CpuTailSubmission = struct {
     hidden: usize,
     inter: usize,
     kind: CpuTailJobKind,
+    /// Optional non-default *Apto* hybrid deque hook for cancellable tail racing.
+    hybrid_deque: ?*hybrid_deque.DefaultHybridDeque = null,
+    /// Optional slot index corresponding to `hybrid_deque` claims (one per pair).
+    hybrid_slots: [256]usize = undefined,
+    hybrid_slot_count: u16 = 0,
     // Fixed inline storage for up to 256 pairs so async coordinator never touches forward stack frames.
     v5_jobs_buf: [256]moe_expert.Hi2V5KFirstExpertJob = undefined,
     v6_jobs_buf: [256]moe_expert.Hi2V6ExpertJob = undefined,
+    v7_jobs_buf: [256]cold_expert_v7.Hi2V7ExpertJob = undefined,
+    fitq2_jobs_buf: [256]cold_expert_v7.Fitq2ExpertJob = undefined,
 };
 
 /// Persistent non-blocking async CPU tail execution pool backed by a core-pinned coordinator
@@ -477,6 +492,7 @@ pub const Hix2CpuTailPool = struct {
     active_isa: isa.CpuIsa,
     workers: *ThreadPool,
     workspace: moe_expert.CpuTailWorkspace,
+    v7_workspace: cold_expert_v7.ColdExpertV7Workspace,
     coord_thread: ?std.Thread = null,
     io_inst: std.Io.Threaded,
 
@@ -496,7 +512,9 @@ pub const Hix2CpuTailPool = struct {
 
     // Telemetry counters
     jobs_completed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    jobs_failed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     total_cold_pairs: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    last_error: ?anyerror = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -533,6 +551,10 @@ pub const Hix2CpuTailPool = struct {
 
         const self = try allocator.create(Hix2CpuTailPool);
         errdefer allocator.destroy(self);
+        var ws_v56 = try moe_expert.CpuTailWorkspace.init(allocator, config.max_m, max_pairs, hidden, inter);
+        errdefer ws_v56.deinit();
+        var ws_v7 = try cold_expert_v7.ColdExpertV7Workspace.init(allocator, config.max_m, max_pairs, hidden, inter);
+        errdefer ws_v7.deinit();
         self.* = .{
             .allocator = allocator,
             .config = config,
@@ -540,7 +562,8 @@ pub const Hix2CpuTailPool = struct {
             .vtable = vtable,
             .active_isa = active_isa,
             .workers = workers,
-            .workspace = try moe_expert.CpuTailWorkspace.init(allocator, config.max_m, max_pairs, hidden, inter),
+            .workspace = ws_v56,
+            .v7_workspace = ws_v7,
             .io_inst = std.Io.Threaded.init(allocator, .{ .environ = .empty }),
         };
         self.coord_thread = try std.Thread.spawn(.{}, coordinatorMain, .{self});
@@ -555,6 +578,7 @@ pub const Hix2CpuTailPool = struct {
         self.cond.signal(io);
         self.mu.unlock(io);
         if (self.coord_thread) |t| t.join();
+        self.v7_workspace.deinit();
         self.workspace.deinit();
         self.workers.deinit();
         self.io_inst.deinit();
@@ -563,6 +587,10 @@ pub const Hix2CpuTailPool = struct {
 
     pub fn isBusy(self: *const Hix2CpuTailPool) bool {
         return self.busy_flag.load(.acquire) != 0;
+    }
+
+    pub fn jobsFailed(self: *const Hix2CpuTailPool) u64 {
+        return self.jobs_failed.load(.acquire);
     }
 
     fn copySubJobsInline(dst: *CpuTailSubmission, src: *const CpuTailSubmission) void {
@@ -574,6 +602,14 @@ pub const Hix2CpuTailPool = struct {
             .v6 => |s| {
                 @memcpy(dst.v6_jobs_buf[0..s.len], s);
                 dst.kind = .{ .v6 = dst.v6_jobs_buf[0..s.len] };
+            },
+            .v7 => |s| {
+                @memcpy(dst.v7_jobs_buf[0..s.len], s);
+                dst.kind = .{ .v7 = dst.v7_jobs_buf[0..s.len] };
+            },
+            .fitq2 => |s| {
+                @memcpy(dst.fitq2_jobs_buf[0..s.len], s);
+                dst.kind = .{ .fitq2 = dst.fitq2_jobs_buf[0..s.len] };
             },
         }
     }
@@ -680,6 +716,7 @@ pub const Hix2CpuTailPool = struct {
             }
         }
 
+        var exec_err: ?anyerror = null;
         switch (sub.kind) {
             .v5_kfirst => |jobs| moe_expert.computeColdExpertsHi2V5KFirstBatch(
                 self.workers,
@@ -705,6 +742,64 @@ pub const Hix2CpuTailPool = struct {
                 sub.hidden,
                 sub.inter,
             ),
+            .v7 => |jobs| cold_expert_v7.computeColdExpertsHi2V7Batch(
+                self.workers,
+                self.vtable,
+                self.active_isa,
+                &self.v7_workspace,
+                sub.slot.x_f16.ptr,
+                sub.hidden,
+                jobs,
+                sub.slot.out_f16.ptr,
+                sub.hidden,
+                sub.hidden,
+                sub.inter,
+            ) catch |e| {
+                exec_err = e;
+            },
+            .fitq2 => |jobs| cold_expert_v7.computeColdExpertsFitq2Batch(
+                self.workers,
+                self.vtable,
+                self.active_isa,
+                &self.v7_workspace,
+                sub.slot.x_f16.ptr,
+                sub.hidden,
+                jobs,
+                sub.slot.out_f16.ptr,
+                sub.hidden,
+                sub.hidden,
+                sub.inter,
+            ),
+        }
+
+        if (exec_err) |e| {
+            // Do not publish DONE on incomplete/failed output: cancel deque slots and signal TIMEOUT
+            // so the GPU watchdog/fallback path safely recomputes instead of reading unwritten memory.
+            if (sub.hybrid_deque) |dq| {
+                const n_slots: usize = sub.hybrid_slot_count;
+                for (0..n_slots) |i| {
+                    _ = dq.cancel(sub.hybrid_slots[i]);
+                }
+            }
+            const io = self.io_inst.io();
+            self.mu.lockUncancelable(io);
+            self.last_error = e;
+            self.mu.unlock(io);
+            @atomicStore(u32, &sub.slot.hdr.status, abi.HIX2_CPU_TAIL_STATUS_TIMEOUT, .release);
+            _ = @atomicRmw(u32, &sub.slot.hdr.timeout_events, .Add, 1, .acq_rel);
+            _ = self.jobs_failed.fetchAdd(1, .monotonic);
+            return;
+        }
+
+        // Optional non-default HybridExpertDeque completion hook for cancellable tail racing.
+        if (sub.hybrid_deque) |dq| {
+            const n_slots: usize = sub.hybrid_slot_count;
+            for (0..n_slots) |i| {
+                const s_idx = sub.hybrid_slots[i];
+                if (!dq.shouldCancel(s_idx, .cpu)) {
+                    _ = dq.tryComplete(s_idx, .cpu);
+                }
+            }
         }
 
         // Only publish DONE if GPU watchdog has not already timed out this slot.
@@ -968,4 +1063,154 @@ test "Hix2CpuTailMailbox + async pool concurrency, merge invariance, and watchdo
     stall_pool.waitIdle();
     try std.testing.expect(!stall_pool.isBusy());
     _ = &cfg;
+}
+
+test "Hix2CpuTailPool dispatches .v7, .fitq2, and optional hybrid_deque hook" {
+    const allocator = std.testing.allocator;
+    const hidden: usize = 128;
+    const inter: usize = 128;
+    const max_m: usize = 4;
+    const max_pairs: usize = 4;
+
+    const req = Hix2CpuTailMailbox.requiredBytes(max_m, max_pairs, hidden);
+    const backing = try allocator.alignedAlloc(u8, .fromByteUnits(64), req);
+    defer allocator.free(backing);
+    var mbox = try Hix2CpuTailMailbox.initFromBuffer(backing, @intFromPtr(backing.ptr), max_m, max_pairs, hidden);
+
+    const cfg = Hix2CpuTailConfig{
+        .enabled = true,
+        .threads = 2,
+        .max_m = max_m,
+        .watchdog_ms = 2000,
+        .max_timeouts = 2,
+    };
+    const pool = try Hix2CpuTailPool.init(allocator, cfg, max_pairs, hidden, inter);
+    defer pool.deinit();
+
+    const rs_w13 = try allocator.alloc(f32, 2 * inter);
+    defer allocator.free(rs_w13);
+    @memset(rs_w13, 0.01);
+    const rs_w2 = try allocator.alloc(f32, hidden);
+    defer allocator.free(rs_w2);
+    @memset(rs_w2, 0.02);
+
+    // 1. HI2 v7 (.v7) async submission with optional HybridExpertDeque claim/complete hook.
+    const w13_v7 = try allocator.alloc(u32, ((2 * inter) / 16) * (hidden / 16) * 64);
+    defer allocator.free(w13_v7);
+    @memset(w13_v7, 0x01010101);
+    const w2_v7 = try allocator.alloc(u32, (hidden / 16) * (inter / 16) * 64);
+    defer allocator.free(w2_v7);
+    @memset(w2_v7, 0x01010101);
+
+    var dq = HybridExpertDeque.init(true);
+    try dq.submitBatch(&[_]hybrid_deque.ExpertWorkItem{
+        .{ .pair_idx = 0, .orig_pid = 0, .eid = 7, .m_count = 1, .gate_weight = 0.2, .vram_resident = false, .host_resident = true },
+    });
+    const claim = dq.tryClaimTail().?;
+
+    const acq_v7 = mbox.acquireNextSlot();
+    for (0..hidden) |i| acq_v7.slot.x_f16[i] = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.25)));
+    const v7_jobs = [_]Hi2V7ExpertJob{.{
+        .w13 = .{ .cid = cold_expert_v7.V7_PLAIN8_CODE_ID, .codes = w13_v7.ptr, .row_scale = rs_w13.ptr, .rows = 2 * inter, .cols = hidden },
+        .w2 = .{ .cid = cold_expert_v7.V7_PLAIN8_CODE_ID, .codes = w2_v7.ptr, .row_scale = rs_w2.ptr, .rows = hidden, .cols = inter },
+        .row_off_gate = 0,
+        .row_off_up = inter,
+        .token_idx = 0,
+    }};
+    var sub_v7 = CpuTailSubmission{
+        .slot = acq_v7.slot,
+        .seq = acq_v7.seq,
+        .layer_idx = 1,
+        .m_tokens = 1,
+        .cold_pairs = 1,
+        .hidden = hidden,
+        .inter = inter,
+        .kind = .{ .v7 = &v7_jobs },
+        .hybrid_deque = &dq,
+        .hybrid_slot_count = 1,
+    };
+    sub_v7.hybrid_slots[0] = claim.slot_idx;
+    try std.testing.expect(pool.trySubmitAsync(sub_v7));
+    pool.waitIdle();
+    try std.testing.expectEqual(@as(u32, abi.HIX2_CPU_TAIL_STATUS_DONE), @atomicLoad(u32, &acq_v7.slot.hdr.status, .acquire));
+    try std.testing.expectEqual(hybrid_deque.ClaimState.completed_cpu, dq.getState(claim.slot_idx));
+
+    // 2. FITQ 2.0 (.fitq2) async submission.
+    const fq4_w = cold_expert_v7.Fitq2Code.fq4.spec().W;
+    const w13_f2 = try allocator.alloc(u8, ((2 * inter) / 16) * (hidden / 16) * @as(usize, fq4_w) * 4);
+    defer allocator.free(w13_f2);
+    @memset(w13_f2, 0x44);
+    const w2_f2 = try allocator.alloc(u8, (hidden / 16) * (inter / 16) * @as(usize, fq4_w) * 4);
+    defer allocator.free(w2_f2);
+    @memset(w2_f2, 0x22);
+
+    const acq_f2 = mbox.acquireNextSlot();
+    for (0..hidden) |i| acq_f2.slot.x_f16[i] = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25)));
+    const f2_jobs = [_]Fitq2ExpertJob{.{
+        .w13 = .{ .code = .fq4, .qdata = w13_f2.ptr, .s_row = rs_w13.ptr, .rows = 2 * inter, .cols = hidden },
+        .w2 = .{ .code = .fq4, .qdata = w2_f2.ptr, .s_row = rs_w2.ptr, .rows = hidden, .cols = inter },
+        .row_off_gate = 0,
+        .row_off_up = inter,
+        .token_idx = 0,
+    }};
+    try std.testing.expect(pool.trySubmitAsync(.{
+        .slot = acq_f2.slot,
+        .seq = acq_f2.seq,
+        .layer_idx = 2,
+        .m_tokens = 1,
+        .cold_pairs = 1,
+        .hidden = hidden,
+        .inter = inter,
+        .kind = .{ .fitq2 = &f2_jobs },
+    }));
+    pool.waitIdle();
+    try std.testing.expectEqual(@as(u32, abi.HIX2_CPU_TAIL_STATUS_DONE), @atomicLoad(u32, &acq_f2.slot.hdr.status, .acquire));
+
+    // 3. Cross-check cold_expert_v7.hashSign against normative moe_expert.colSign.
+    const seeds = [_]u32{ 0, moe_expert.SEED_COL, moe_expert.SEED_ROW, 0x13579BDF };
+    for (seeds) |s| {
+        for (0..64) |idx| {
+            try std.testing.expectEqual(moe_expert.colSign(s, @intCast(idx)), cold_expert_v7.hashSign(s, @intCast(idx)));
+        }
+    }
+
+    // 4. HI2 v7 error propagation: removed codec must NOT publish DONE or done_seq, must cancel deque
+    //    slot, record jobsFailed, and increment timeout_events.
+    const completed_before = pool.jobs_completed.load(.acquire);
+    var dq_err = HybridExpertDeque.init(true);
+    try dq_err.submitBatch(&[_]hybrid_deque.ExpertWorkItem{
+        .{ .pair_idx = 0, .orig_pid = 0, .eid = 9, .m_count = 1, .gate_weight = 0.2, .vram_resident = false, .host_resident = true },
+    });
+    const claim_err = dq_err.tryClaimTail().?;
+    const acq_err = mbox.acquireNextSlot();
+    acq_err.slot.hdr.done_seq = 0;
+    const bad_v7_jobs = [_]Hi2V7ExpertJob{.{
+        .w13 = .{ .cid = codebooks.PLAIN6_CODE_ID, .codes = w13_v7.ptr, .row_scale = rs_w13.ptr, .rows = 2 * inter, .cols = hidden },
+        .w2 = .{ .cid = cold_expert_v7.V7_PLAIN8_CODE_ID, .codes = w2_v7.ptr, .row_scale = rs_w2.ptr, .rows = hidden, .cols = inter },
+        .row_off_gate = 0,
+        .row_off_up = inter,
+        .token_idx = 0,
+    }};
+    var sub_err = CpuTailSubmission{
+        .slot = acq_err.slot,
+        .seq = acq_err.seq,
+        .layer_idx = 3,
+        .m_tokens = 1,
+        .cold_pairs = 1,
+        .hidden = hidden,
+        .inter = inter,
+        .kind = .{ .v7 = &bad_v7_jobs },
+        .hybrid_deque = &dq_err,
+        .hybrid_slot_count = 1,
+    };
+    sub_err.hybrid_slots[0] = claim_err.slot_idx;
+    try std.testing.expect(pool.trySubmitAsync(sub_err));
+    pool.waitIdle();
+    try std.testing.expectEqual(@as(u32, abi.HIX2_CPU_TAIL_STATUS_TIMEOUT), @atomicLoad(u32, &acq_err.slot.hdr.status, .acquire));
+    try std.testing.expectEqual(@as(u64, 0), @atomicLoad(u64, &acq_err.slot.hdr.done_seq, .acquire));
+    try std.testing.expectEqual(hybrid_deque.ClaimState.cancelled, dq_err.getState(claim_err.slot_idx));
+    try std.testing.expectEqual(@as(u64, 1), pool.jobsFailed());
+    try std.testing.expectEqual(completed_before, pool.jobs_completed.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), @atomicLoad(u32, &acq_err.slot.hdr.timeout_events, .acquire));
+    try std.testing.expectEqual(@as(?anyerror, error.RemovedPlainCodec), pool.last_error);
 }

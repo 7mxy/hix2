@@ -999,7 +999,10 @@ test "fitq2_loader VRAM info, TP sharding, input_major k_shard, and MoeExpertPag
         try std.testing.expectEqual(ngram.PleStorageMode.ram, qw_ram.ple_storage);
         try std.testing.expectEqual(@as(usize, 0), qw_ram.ple_fds.len);
         try std.testing.expect(qw_ram.mtp != null);
-        try std.testing.expect(qw_ram.mtp.?.lm_head_q4 == null);
+        try std.testing.expect(qw_ram.mtp.?.lm_head_q4 != null);
+        try std.testing.expectEqual(@as(u32, 128), qw_ram.mtp.?.lm_head_q4.?.vocab_local);
+        try std.testing.expectEqual(@as(u32, 0), qw_ram.mtp.?.lm_head_q4.?.rot_in);
+        try std.testing.expectEqual(@as(u32, 0), qw_ram.mtp.?.lm_head_q4.?.col_off);
 
         var mock_disk = MockHal{ .allocator = allocator };
         defer mock_disk.deinit();

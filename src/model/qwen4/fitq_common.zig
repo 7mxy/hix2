@@ -1635,6 +1635,51 @@ pub fn loadQwen4WeightsFromSource(
             };
         }
 
+        fn buildQ4ShadowLmHead(self: *@This()) !?types.MtpQ4Weight {
+            if (comptime !@hasDecl(SourceT, "decodeLmHeadRowsF32")) return null;
+            const H_m: usize = @intCast(self.mc.hidden_size);
+            if (H_m == 0 or H_m > 4096 or (H_m & 127) != 0) return null;
+            if (!self.src.hasRecord(self.nm.head)) return null;
+            const row_start: usize = @as(usize, self.sh.lm_block_lo) * 64;
+            const v_loc: usize = self.sh.vocab_local;
+            if (v_loc == 0 or (row_start % 16) != 0 or (v_loc % 16) != 0) return null;
+            const meta = self.src.lookupMeta(self.nm.head) catch return null;
+            if (meta.rank != 2 or meta.shape[1] != H_m or row_start + v_loc > meta.shape[0]) return null;
+            const n_groups: usize = H_m >> 7;
+            const w_q4 = try self.allocator.alloc(u8, v_loc * (H_m >> 1));
+            defer self.allocator.free(w_q4);
+            const w_scale = try self.allocator.alloc(u16, v_loc * n_groups);
+            defer self.allocator.free(w_scale);
+            const strip_rows: usize = 16;
+            const strip_f32 = try self.allocator.alloc(f32, strip_rows * H_m);
+            defer self.allocator.free(strip_f32);
+            var r_off: usize = 0;
+            while (r_off < v_loc) : (r_off += strip_rows) {
+                const ok = try self.src.decodeLmHeadRowsF32(self.nm.head, row_start + r_off, strip_rows, strip_f32);
+                if (!ok) return null;
+                for (0..strip_rows) |dr| {
+                    const row_f = strip_f32[dr * H_m ..][0..H_m];
+                    const dst_q4_row = w_q4[(r_off + dr) * (H_m >> 1) ..][0..(H_m >> 1)];
+                    const dst_sc_row = w_scale[(r_off + dr) * n_groups ..][0..n_groups];
+                    for (0..n_groups) |grp| {
+                        weights.Qwen4Weights.quantizeQ4LmGroup(
+                            row_f[grp * 128 ..][0..128],
+                            dst_q4_row[grp * 64 ..][0..64],
+                            &dst_sc_row[grp],
+                        );
+                    }
+                }
+            }
+            return .{
+                .w_q4 = try self.uploadSlice(w_q4, 256),
+                .w_scale = try self.uploadSlice(std.mem.sliceAsBytes(w_scale), 256),
+                .vocab_local = @intCast(v_loc),
+                .hidden_size = @intCast(H_m),
+                .col_off = 0,
+                .rot_in = 0,
+            };
+        }
+
         fn loadMtpWeights(self: *@This()) !types.Qwen4MtpWeights {
             const H_m: usize = @intCast(self.mc.hidden_size);
             const HC_m: usize = @intCast(self.mc.hc_count);
@@ -1688,7 +1733,7 @@ pub fn loadQwen4WeightsFromSource(
                 .sh_down = try self.uploadMtpW8Sliced(&.{ "mtp.layers.0.mlp.shared_expert.down_proj.weight", "mtp.L0.moe.sh_down" }, H_m, sh_inter_m, 0, H_m, self.sh.moe_sh_off, self.sh.sh_inter_local),
                 .experts_w13 = try self.uploadMtpExpertsW13W8(n_exp_m, inter_m, H_m, self.sh.tp_moe_off, self.sh.tp_inter_local),
                 .experts_w2 = try self.uploadMtpExpertsW2W8(n_exp_m, H_m, inter_m, self.sh.tp_moe_off, self.sh.tp_inter_local),
-                .lm_head_q4 = null,
+                .lm_head_q4 = try self.buildQ4ShadowLmHead(),
             };
         }
     };

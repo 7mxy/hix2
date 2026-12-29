@@ -1847,7 +1847,7 @@ pub const Qwen4Weights = struct {
         return self.quantizeAndUploadMtpW8(sliced.vals, n_exp * H, inter_local);
     }
 
-    fn quantizeQ4LmGroup(vals_f: *const [128]f32, dst_q4_grp: *[64]u8, dst_sc: *u16) void {
+    pub fn quantizeQ4LmGroup(vals_f: *const [128]f32, dst_q4_grp: *[64]u8, dst_sc: *u16) void {
         var g_amax: f32 = 0.0;
         for (vals_f) |wf| {
             const av = @abs(wf);

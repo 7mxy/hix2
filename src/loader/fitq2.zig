@@ -659,6 +659,71 @@ fn fwhtInplaceF32(x: []f32) void {
     for (x) |*v| v.* *= inv;
 }
 
+/// Decodes rows `[row_start .. row_start + row_count)` of a row-independent
+/// (`rot_out <= 1`) FITQ 2.0 matrix into original-basis FP32 `[row_count, k]`.
+/// For packed matrices `row_start` and `row_count` must be multiples of 16.
+pub fn decodeMatrixRowsOriginalF32(
+    c: ?Code,
+    streams_or_u8: []const u8,
+    s_row_f32: []const u8,
+    sign_in_bits: []const u8,
+    n: usize,
+    k: usize,
+    rot_in: usize,
+    unit: f32,
+    row_start: usize,
+    row_count: usize,
+    out_rk: []f32,
+) void {
+    std.debug.assert(row_start + row_count <= n);
+    std.debug.assert(s_row_f32.len >= n * 4 and out_rk.len >= row_count * k);
+    if (c) |code| {
+        std.debug.assert(n % 16 == 0 and k % 16 == 0 and row_start % 16 == 0 and row_count % 16 == 0);
+        const s = code.spec();
+        const tn = n / 16;
+        const tk = k / 16;
+        const tni_start = row_start / 16;
+        const tni_cnt = row_count / 16;
+        const tile_bytes = @as(usize, s.W) * 4;
+        std.debug.assert(streams_or_u8.len >= tk * tn * tile_bytes);
+        var tile: [256]u8 = undefined;
+        for (0..tk) |tki| {
+            for (0..tni_cnt) |dr| {
+                const tni = tni_start + dr;
+                const off = (tki * tn + tni) * tile_bytes;
+                decodeTile(code, streams_or_u8[off..][0..tile_bytes], &tile);
+                for (0..16) |r| {
+                    const row_abs = 16 * tni + r;
+                    const row_loc = 16 * dr + r;
+                    const sr: f32 = @bitCast(wordAt(s_row_f32, row_abs));
+                    const dst = out_rk[row_loc * k + 16 * tki ..][0..16];
+                    const src = tile[16 * r ..][0..16];
+                    for (dst, src) |*o, qv| o.* = weight(s, qv, unit, sr);
+                }
+            }
+        }
+    } else {
+        std.debug.assert(streams_or_u8.len >= n * k);
+        for (0..row_count) |dr| {
+            const row_abs = row_start + dr;
+            const sr: f32 = @bitCast(wordAt(s_row_f32, row_abs));
+            const dst = out_rk[dr * k ..][0..k];
+            const src = streams_or_u8[row_abs * k ..][0..k];
+            for (dst, src) |*o, uv| o.* = plain8Weight(uv, sr);
+        }
+    }
+    if (rot_in > 1) {
+        for (0..row_count) |i| {
+            const row = out_rk[i * k ..][0..k];
+            var j: usize = 0;
+            while (j < k) : (j += rot_in) fwhtInplaceF32(row[j..][0..rot_in]);
+            for (row, 0..) |*v, col| {
+                if (signBit(sign_in_bits, col) == 1) v.* = -v.*;
+            }
+        }
+    }
+}
+
 /// Fast L1-friendly FP32 inverse-rotation decoder for load-time requantization (e.g. MTP W8).
 /// Avoids allocating an `n * k * 8` byte FP64 scratch buffer and blocks column-wise `rot_out`
 /// FWHT into contiguous 16-column tiles to prevent cache/TLB thrashing.

@@ -979,6 +979,49 @@ pub const Fitq2Source = struct {
         return out_nk;
     }
 
+    /// Streams row-independent (`rot_out <= 1`) original-basis FP32 rows for `lm_head_q4`
+    /// shadow construction without allocating the full `[vocab, H]` matrix.
+    /// Returns `false` when the record layout does not support streaming row decode.
+    pub fn decodeLmHeadRowsF32(
+        self: *const Fitq2Source,
+        name: []const u8,
+        row_start: usize,
+        row_count: usize,
+        out_rk: []f32,
+    ) !bool {
+        const c = self.c_opt orelse return false;
+        const rec = c.index().lookup(name, null) catch return false;
+        if (rec.rank != 2 or (rec.kind != .@"packed" and rec.kind != .plain8)) return false;
+        if (rec.rot_out > 1) return false;
+        const n = rec.shape[0];
+        const k = rec.shape[1];
+        if (row_start + row_count > n or out_rk.len < row_count * k) return false;
+        if (rec.kind == .@"packed" and ((n % 16) != 0 or (k % 16) != 0 or (row_start % 16) != 0 or (row_count % 16) != 0)) {
+            return false;
+        }
+        const sign_in_bits: []const u8 = if (rec.rot_in > 1) blk: {
+            const sname = rec.sign_in orelse return false;
+            const srec = c.index().lookup(sname, null) catch return false;
+            if (srec.kind != .signs) return false;
+            break :blk srec.parts.bits;
+        } else &.{};
+        const streams_or_u8 = if (rec.kind == .@"packed") rec.parts.streams else rec.parts.u8;
+        fitq2.decodeMatrixRowsOriginalF32(
+            if (rec.kind == .@"packed") rec.code2 else null,
+            streams_or_u8,
+            rec.parts.s_row,
+            sign_in_bits,
+            n,
+            k,
+            rec.rot_in,
+            rec.unit32(),
+            row_start,
+            row_count,
+            out_rk,
+        );
+        return true;
+    }
+
     pub fn decodeExactI64Alloc(self: *const Fitq2Source, allocator: std.mem.Allocator, name: []const u8) ![]i64 {
         const c = self.c_opt orelse return error.InvalidFitqShape;
         const rec = try c.index().lookup(name, null);

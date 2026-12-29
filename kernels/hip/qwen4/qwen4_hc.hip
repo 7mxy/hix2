@@ -2807,7 +2807,11 @@ void hix2_qwen4_hc_up_gate_mix_64x64_i8(Hix2Qwen4HcUpGateMixI8Args args) {
     qwen4_hc_up_gate_mix_i8_run<64, 64, 256>(args);
 }
 
-static constexpr int kHcUp128MinWaves = hix2_kir::kTargetArch.has_wmma_i8 ? 8 : kHcI8MinWaves;
+// 1024-VGPR RDNA3/3.5 (gfx1102/1103/1150) cap 8w/simd at 128 VGPRs and spill 14-17v;
+// 6w/simd gives 160 VGPRs/wave (matching build.zig). 1536-VGPR RDNA3 keeps 8w.
+static constexpr int kHcUp128MinWaves = hix2_kir::kTargetArch.has_wmma_i8
+    ? ((hix2_kir::kTargetArch.vgprs_per_simd < 1536) ? 6 : 8)
+    : kHcI8MinWaves;
 static constexpr int kHcUp128MaxWaves = hix2_kir::kTargetArch.has_wmma_i8 ? 12 : kHcI8MaxWaves;
 
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(kHcUp128MinWaves, kHcUp128MaxWaves)))

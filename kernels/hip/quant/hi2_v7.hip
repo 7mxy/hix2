@@ -3453,12 +3453,17 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
     v7_moe_sorted_sdot4_bm32_run<true, false>(args);
 }
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(16, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_p3tri(
+// 1024-VGPR RDNA3/3.5 (gfx1102/1103/1150) cap 16w/simd at 64 VGPRs and spill 2-3v;
+// 12w/simd gives 80 VGPRs/wave (matching build.zig). 1536-VGPR RDNA3 and RDNA1/2 stay at 16w.
+static constexpr int kV7Bm32P3triMinWaves =
+    (hix2_kir::kTargetArch.has_wmma_i8 && hix2_kir::kTargetArch.vgprs_per_simd < 1536) ? 12 : 16;
+
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(kV7Bm32P3triMinWaves, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_p3tri(
     Hix2Qwen4Hi2V7MoeGemmArgs args) {
     v7_moe_sorted_sdot4_bm32_run<false, true>(args);
 }
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(16, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128_p3tri(
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(kV7Bm32P3triMinWaves, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128_p3tri(
     Hix2Qwen4Hi2V7MoeGemmArgs args) {
     v7_moe_sorted_sdot4_bm32_run<true, true>(args);
 }
@@ -5160,7 +5165,12 @@ extern "C" __global__ __launch_bounds__(512) void hix2_qwen4_hi2v7_moe_gemm_sort
     }
 }
 
-extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(12, 12))) void hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128(
+// 1024-VGPR RDNA3/3.5 (gfx1102/1103/1150) cap 12w/simd at 80 VGPRs and spill 20-26v;
+// 8w/simd gives 128 VGPRs/wave (matching build.zig). 1536-VGPR RDNA3 and RDNA1/2 stay at 12w.
+static constexpr int kV7WmmaBm128Waves =
+    (hix2_kir::kTargetArch.has_wmma_i8 && hix2_kir::kTargetArch.vgprs_per_simd < 1536) ? 8 : 12;
+
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(kV7WmmaBm128Waves, kV7WmmaBm128Waves))) void hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128(
     Hix2Qwen4Hi2V7MoeGemmArgs args) {
     if constexpr (hix2_kir::kTargetArch.has_wmma_i8) {
     v7_moe_sorted_wmma_bm128_512t_run<false>(args);
@@ -5169,7 +5179,7 @@ extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(
     }
 }
 
-extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(12, 12))) void hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128_unrot128(
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(kV7WmmaBm128Waves, kV7WmmaBm128Waves))) void hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128_unrot128(
     Hix2Qwen4Hi2V7MoeGemmArgs args) {
     if constexpr (hix2_kir::kTargetArch.has_wmma_i8) {
     v7_moe_sorted_wmma_bm128_512t_run<true>(args);

@@ -266,6 +266,12 @@ This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, wi
 - `POST /v1/decisions` / `POST /decisions/v1/systemone` / `POST /v1/systemone` / `POST /alpha/decisions`: Single-forward-pass System One decision evaluation (`d1-Omni-2B`, `d1-2B`).
 - CORS preflight (`OPTIONS`) and response headers (`Access-Control-Allow-Origin`, `Access-Control-Allow-Headers`, `Access-Control-Expose-Headers: Stencil-Cost-Usd, X-Request-Id`) are enabled for OMP and browser clients; see [OMP_AND_FREEHAND.md](OMP_AND_FREEHAND.md).
 
+### DeepSeek V4.1 no-thinking chat history
+
+For `/v1/chat/completions` conversations generated entirely with thinking disabled, set both `chat_template_kwargs.enable_thinking` to `false` and `chat_template_kwargs.preserve_no_think_history` to `true`. Send the original assistant text unchanged. The renderer restores the closing `</think>` delimiter that preceded each plain assistant answer during generation. This can enable prefix reuse when the corresponding KV state is still resident.
+
+The history option defaults to `false`. Leave it off for mixed thinking modes. It skips explicit reasoning, tool calls, content arrays, empty answers and existing think markers. The top-level `enable_thinking` setting takes precedence.
+
 ### Spotlight (`/v1/spotlight`) & Decision (`/v1/decisions`) APIs
 
 Full request/response schemas, error codes, and backend matrices are documented in [docs/guides/spotlight-and-decisions.md](guides/spotlight-and-decisions.md).

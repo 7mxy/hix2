@@ -3125,7 +3125,7 @@ fn submitRoutedMoeHi2V7Grouped(
             else
                 kv7.moe_gemm_sorted_sdot4_bm32.?;
             const moe_block_t_w13: u32 = if (want_sorted_wmma and tile_bm >= 64) 512 else 256;
-            const moe_block_t_w2: u32 = if (want_sorted_wmma and tile_bm == 128) 512 else 256;
+            const moe_block_t_w2: u32 = if (want_sorted_wmma and tile_bm >= 64) 512 else 256;
             const w13_mm = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeGemmArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,

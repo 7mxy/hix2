@@ -1,7 +1,9 @@
+# syntax=docker/dockerfile:1
 ARG ROCM_BUILDER_IMAGE=ghcr.io/blivioniag/hix2-ci:rocm10.2.0-zig0.17.1
 ARG ZIG_VERSION=0.17.1
 ARG ROCM_PATH=/opt/rocm
 ARG GPU_ARCH=gfx1011,gfx1030,gfx1100
+ARG RUN_TESTS=1
 
 # -----------------------------------------------------------------------------
 # Stage 1: Full offline HIP->HSACO + eBPF + static musl Zig compiler stage
@@ -12,6 +14,7 @@ FROM ${ROCM_BUILDER_IMAGE} AS builder
 ARG ZIG_VERSION
 ARG ROCM_PATH
 ARG GPU_ARCH
+ARG RUN_TESTS
 
 RUN if ! command -v zig >/dev/null 2>&1 || ! command -v /usr/bin/clang >/dev/null 2>&1; then \
       apt-get update && apt-get install -y --no-install-recommends \
@@ -29,9 +32,17 @@ RUN if ! command -v zig >/dev/null 2>&1 || ! command -v /usr/bin/clang >/dev/nul
     fi
 
 WORKDIR /src
-COPY . .
+COPY build.zig build.zig.zon ./
+COPY abi/ abi/
+COPY kernels/ kernels/
+COPY tools/kir/ tools/kir/
+COPY ebpf/ ebpf/
+COPY tools/check_cpu_isa.py tools/pack_hsaco_bundle.zig tools/
+COPY src/ src/
 
-RUN zig build test --summary all \
+RUN --mount=type=cache,target=/src/.zig-cache \
+    --mount=type=cache,target=/root/.cache/zig \
+    if [ "${RUN_TESTS}" = "1" ]; then zig build test --summary all; fi \
  && zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 \
       -Dgpu-arch="${GPU_ARCH}" \
       -Drocm-path="${ROCM_PATH}" \
@@ -47,15 +58,15 @@ RUN zig build test --summary all \
  && chmod 0644 /opt/hix2/ebpf/kfd_watch.bpf.o
 
 # -----------------------------------------------------------------------------
-# Fast local distroless packaging target (docker build --target prebuilt ...)
+# Fast distroless packaging target (docker build --target prebuilt ...)
 # Packages pre-built zig-out/bin/hix2 + HSACOs + eBPF into distroless/static.
 # -----------------------------------------------------------------------------
 FROM gcr.io/distroless/static-debian13:nonroot AS prebuilt
 
 WORKDIR /opt/hix2
 COPY --chmod=0755 zig-out/bin/hix2 /opt/hix2/bin/hix2
-COPY --chmod=0755 zig-out/hsaco/ /opt/hix2/hsaco/
-COPY --chmod=0755 zig-out/ebpf/ /opt/hix2/ebpf/
+COPY zig-out/hsaco/ /opt/hix2/hsaco/
+COPY zig-out/ebpf/ /opt/hix2/ebpf/
 
 LABEL org.opencontainers.image.title="hix2" \
       org.opencontainers.image.description="Zero-ROCm bare-metal KFD/AQL RDNA1/RDNA2/RDNA3 (gfx1011/gfx1030/gfx1100) LLM inference engine" \

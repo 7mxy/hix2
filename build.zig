@@ -174,6 +174,7 @@ fn parseOnlyModels(b: *std.Build, raw: []const u8) []const []const u8 {
 const HipBuildFilter = struct {
     module_stem: ?[]const u8 = null,
     only_models: ?[]const []const u8 = null,
+    hsaco_step: ?*std.Build.Step = null,
     matched_module: bool = false,
     matched_groups: [KNOWN_HIP_GROUPS.len]bool = @splat(false),
     matched_count: usize = 0,
@@ -329,6 +330,7 @@ fn buildHipHsacoModule(
         isa_audit_step.dependOn(&audit_cmd.step);
         install_step.step.dependOn(&audit_cmd.step);
     }
+    if (filter.hsaco_step) |hs| hs.dependOn(&install_step.step);
     b.getInstallStep().dependOn(&install_step.step);
     if (built_hsacos) |list| {
         list.append(b.allocator, .{
@@ -3430,6 +3432,7 @@ pub fn build(b: *std.Build) void {
     const gpu_arches = resolveTargetArches(b, raw_arch);
     const multi_arch = gpu_arches.len > 1;
 
+    const hsaco_step = b.step("hsaco", "Compile and install AMD HIP .hsaco kernel modules (with ISA audits)");
     var hip_filter = HipBuildFilter{
         .module_stem = if (module_opt) |m| blk: {
             const trimmed = std.mem.trim(u8, m, " \t");
@@ -3437,6 +3440,7 @@ pub fn build(b: *std.Build) void {
             break :blk trimmed;
         } else null,
         .only_models = if (only_models_opt) |om| parseOnlyModels(b, om) else null,
+        .hsaco_step = hsaco_step,
     };
 
     const options = b.addOptions();

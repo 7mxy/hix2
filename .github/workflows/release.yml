@@ -22,17 +22,188 @@ permissions:
   contents: write
   packages: write
 
+env:
+  ROCM_BUILDER_IMAGE: ghcr.io/blivioniag/hix2-ci:rocm10.2.0-zig0.17.1
+
 jobs:
-  release:
+  check-existing:
+    runs-on: ubuntu-24.04
+    outputs:
+      promoted: ${{ steps.check.outputs.promoted }}
+      image_repo: ${{ steps.check.outputs.image_repo }}
+      source_ref: ${{ steps.check.outputs.source_ref }}
+    steps:
+      - name: Set up Docker Buildx
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check for existing GHCR image matching commit SHA
+        id: check
+        run: |
+          IMAGE_REPO="ghcr.io/$(printf '%s' '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            echo "promoted=false" >> "$GITHUB_OUTPUT"
+            echo "source_ref=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          for CANDIDATE in "sha-${GITHUB_SHA}" "sha-${GITHUB_SHA::7}"; do
+            SRC_REF="${IMAGE_REPO}:${CANDIDATE}"
+            DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${SRC_REF}" 2>/dev/null || true)"
+            if [ -z "${DIGEST}" ]; then
+              continue
+            fi
+            RAW="$(docker buildx imagetools inspect --raw "${SRC_REF}" 2>/dev/null || true)"
+            if printf '%s' "${RAW}" | grep -q "${GITHUB_SHA}"; then
+              echo "Promoting existing ${SRC_REF} (${DIGEST}) for ${GITHUB_SHA}"
+              echo "promoted=true" >> "$GITHUB_OUTPUT"
+              echo "source_ref=${IMAGE_REPO}@${DIGEST}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            AMD64_DIGEST="$(printf '%s' "${RAW}" | jq -r '.manifests[]? | select(.platform.architecture == "amd64" and .platform.os == "linux") | .digest' | head -n 1)"
+            if [ -n "${AMD64_DIGEST}" ] && [ "${AMD64_DIGEST}" != "null" ]; then
+              REV="$(docker buildx imagetools inspect --format '{{index .Image.Config.Labels "org.opencontainers.image.revision"}}' "${IMAGE_REPO}@${AMD64_DIGEST}" 2>/dev/null || true)"
+              if [ "${REV}" = "${GITHUB_SHA}" ]; then
+                echo "Promoting existing ${SRC_REF} (${DIGEST}) verified via linux/amd64 label"
+                echo "promoted=true" >> "$GITHUB_OUTPUT"
+                echo "source_ref=${IMAGE_REPO}@${DIGEST}" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+            echo "::notice::Found ${SRC_REF} (${DIGEST}) but could not confirm revision=${GITHUB_SHA}; continuing check."
+          done
+
+          echo "No matching pre-built GHCR image for ${GITHUB_SHA}; running full matrix build."
+          echo "promoted=false" >> "$GITHUB_OUTPUT"
+          echo "source_ref=" >> "$GITHUB_OUTPUT"
+
+  build-hsaco:
+    needs: check-existing
+    if: needs.check-existing.outputs.promoted != 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - gfx1011
+          - gfx1030
+          - gfx1100
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore Zig cache (${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zig-cache
+          key: hsaco-${{ matrix.arch }}-${{ hashFiles('kernels/**', 'abi/**', 'tools/kir/**', 'build.zig', 'build.zig.zon') }}
+          restore-keys: |
+            hsaco-${{ matrix.arch }}-
+
+      - name: Compile and ISA-audit HSACOs (${{ matrix.arch }})
+        run: |
+          mkdir -p .zig-cache
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache \
+            -v "$PWD:/src" -w /src \
+            "${{ env.ROCM_BUILDER_IMAGE }}" \
+            zig build hsaco \
+              -Dgpu-arch="${{ matrix.arch }}" \
+              -Drocm-path=/opt/rocm \
+              -Dllvm-bin=/opt/rocm/llvm/bin
+          COUNT="$(find zig-out/hsaco -maxdepth 1 -type f -name '*.hsaco' | wc -l)"
+          echo "${{ matrix.arch }}: built ${COUNT} .hsaco modules"
+          test "${COUNT}" -gt 0
+
+      - name: Upload HSACO artifact (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: hsaco-${{ matrix.arch }}
+          path: zig-out/hsaco/*.hsaco
+          if-no-files-found: error
+          retention-days: 1
+
+  build-bin:
+    needs: check-existing
+    if: needs.check-existing.outputs.promoted != 'true'
     runs-on: ubuntu-24.04
     steps:
-      - name: Free runner disk space for ROCm builder stage
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          docker system prune -af || true
-          df -h
-
       - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore Zig cache (musl binary + eBPF)
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zig-cache
+          key: bin-musl-${{ hashFiles('src/**', 'abi/**', 'ebpf/**', 'build.zig', 'build.zig.zon') }}
+          restore-keys: |
+            bin-musl-
+
+      - name: Compile static musl binary, eBPF watchdog, and embedded blit_copy HSACOs
+        run: |
+          mkdir -p .zig-cache
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache \
+            -v "$PWD:/src" -w /src \
+            "${{ env.ROCM_BUILDER_IMAGE }}" \
+            zig build \
+              -Doptimize=ReleaseFast \
+              -Dtarget=x86_64-linux-musl \
+              -Dcpu=x86_64_v3 \
+              -Dgpu-arch=gfx1011,gfx1030,gfx1100 \
+              -Dmodule=blit_copy \
+              -Drocm-path=/opt/rocm \
+              -Dllvm-bin=/opt/rocm/llvm/bin \
+              -Dbpf-clang=/usr/bin/clang
+          file zig-out/bin/hix2
+          ! ldd zig-out/bin/hix2 2>&1 | grep -qE 'amdhip|hsa-runtime|rocblas|rocm'
+          ls -lh zig-out/bin/hix2 zig-out/ebpf/kfd_watch.bpf.o
+
+      - name: Upload binary and eBPF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-musl
+          path: |
+            zig-out/bin/hix2
+            zig-out/ebpf/kfd_watch.bpf.o
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    needs:
+      - check-existing
+      - build-hsaco
+      - build-bin
+    if: |
+      !cancelled() &&
+      needs.check-existing.result == 'success' &&
+      (
+        needs.check-existing.outputs.promoted == 'true' ||
+        (needs.build-hsaco.result == 'success' && needs.build-bin.result == 'success')
+      )
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE_REPO: ${{ needs.check-existing.outputs.image_repo }}
+      PROMOTED: ${{ needs.check-existing.outputs.promoted }}
+      SOURCE_REF: ${{ needs.check-existing.outputs.source_ref }}
+    steps:
+      - name: Checkout repository
+        if: env.PROMOTED != 'true'
         uses: actions/checkout@v4
 
       - name: Set up Docker Buildx
@@ -58,34 +229,70 @@ jobs:
             type=sha,prefix=sha-
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) }}
 
-      - name: Build and push zero-ROCm Debian 13 distroless image
+      - name: Download binary and eBPF artifact
+        if: env.PROMOTED != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-musl
+          path: zig-out
+
+      - name: Download HSACO artifact (gfx1011)
+        if: env.PROMOTED != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: hsaco-gfx1011
+          path: zig-out/hsaco/gfx1011
+
+      - name: Download HSACO artifact (gfx1030)
+        if: env.PROMOTED != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: hsaco-gfx1030
+          path: zig-out/hsaco/gfx1030
+
+      - name: Download HSACO artifact (gfx1100)
+        if: env.PROMOTED != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: hsaco-gfx1100
+          path: zig-out/hsaco/gfx1100
+
+      - name: Normalize artifact permissions and verify layout
+        if: env.PROMOTED != 'true'
+        run: |
+          chmod 0755 zig-out zig-out/bin zig-out/hsaco zig-out/ebpf zig-out/bin/hix2
+          find zig-out/hsaco -type d -exec chmod 0755 {} +
+          find zig-out/hsaco -type f -name '*.hsaco' -exec chmod 0644 {} +
+          chmod 0644 zig-out/ebpf/kfd_watch.bpf.o
+
+          file zig-out/bin/hix2
+          ! ldd zig-out/bin/hix2 2>&1 | grep -qE 'amdhip|hsa-runtime|rocblas|rocm'
+          ls -lh zig-out/bin/hix2 zig-out/ebpf/kfd_watch.bpf.o
+          for arch in gfx1011 gfx1030 gfx1100; do
+            count="$(find "zig-out/hsaco/${arch}" -maxdepth 1 -type f -name '*.hsaco' | wc -l)"
+            echo "${arch}: ${count} .hsaco modules"
+            test "${count}" -gt 0
+          done
+
+      - name: Build and push zero-ROCm Debian 13 distroless image (prebuilt)
+        if: env.PROMOTED != 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          target: runtime
+          target: prebuilt
           platforms: linux/amd64
           push: ${{ github.event_name == 'push' || inputs.push == true }}
           load: ${{ !(github.event_name == 'push' || inputs.push == true) }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
-      - name: Export and verify standalone static binary + HSACO tarball
+      - name: Verify prebuilt binary and package standalone tarball
+        if: env.PROMOTED != 'true'
         run: |
-          IMAGE_TAG="$(printf '%s\n' '${{ steps.meta.outputs.tags }}' | head -n 1)"
-          IMAGE_REPO="ghcr.io/$(printf '%s' '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
-          echo "IMAGE_REPO=${IMAGE_REPO}" >> "$GITHUB_ENV"
-          if [ "${{ github.event_name == 'push' || inputs.push == true }}" = "true" ]; then
-            docker pull "${IMAGE_TAG}"
-          fi
-          docker run --rm "${IMAGE_TAG}" --help | head -n 5
-          CONTAINER_ID="$(docker create "${IMAGE_TAG}")"
           mkdir -p dist/hix2
-          docker cp "${CONTAINER_ID}:/opt/hix2/." dist/hix2/
-          docker rm "${CONTAINER_ID}"
-
+          cp -a zig-out/bin zig-out/hsaco zig-out/ebpf dist/hix2/
+          dist/hix2/bin/hix2 --help | head -n 5
           file dist/hix2/bin/hix2
           ! ldd dist/hix2/bin/hix2 2>&1 | grep -qE 'amdhip|hsa-runtime|rocblas|rocm'
           ls -lh dist/hix2/bin/hix2 dist/hix2/ebpf/kfd_watch.bpf.o
@@ -97,6 +304,32 @@ jobs:
             sha256sum "${TAR_NAME}" dist/hix2/bin/hix2 > SHA256SUMS.txt
             cat SHA256SUMS.txt
           fi
+
+      - name: Promote existing GHCR image digest to release tags
+        if: env.PROMOTED == 'true'
+        run: |
+          mapfile -t TAG_ARGS < <(printf '%s\n' '${{ steps.meta.outputs.tags }}' | sed '/^$/d' | sort -u | awk '{print "--tag"; print $0}')
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${SOURCE_REF}"
+
+      - name: Extract and verify standalone tarball from promoted image
+        if: env.PROMOTED == 'true'
+        run: |
+          docker pull "${SOURCE_REF}"
+          docker run --rm "${SOURCE_REF}" --help | head -n 5
+          CONTAINER_ID="$(docker create "${SOURCE_REF}")"
+          mkdir -p dist/hix2
+          docker cp "${CONTAINER_ID}:/opt/hix2/." dist/hix2/
+          docker rm "${CONTAINER_ID}"
+
+          file dist/hix2/bin/hix2
+          ! ldd dist/hix2/bin/hix2 2>&1 | grep -qE 'amdhip|hsa-runtime|rocblas|rocm'
+          ls -lh dist/hix2/bin/hix2 dist/hix2/ebpf/kfd_watch.bpf.o
+          find dist/hix2/hsaco -name '*.hsaco' | wc -l
+
+          TAR_NAME="hix2-${{ github.ref_name }}-linux-x86_64-rdna.tar.gz"
+          tar -C dist -czf "${TAR_NAME}" hix2
+          sha256sum "${TAR_NAME}" dist/hix2/bin/hix2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const spec = @import("spec.zig");
 
 pub const MAX_TREE_NODES: usize = 32;
+pub const MAX_INTRA_MASK_TOKENS: usize = 64;
 pub const MAX_LITETREE_K: usize = 32;
 pub const DEFAULT_RECOMMENDED_TREE_NODES: u32 = 12;
 pub const DEFAULT_STOCK_CANDIDATES: u32 = 4;
@@ -577,11 +578,74 @@ pub const TreePlan = struct {
     }
 };
 
-/// Populate exact ancestor bitmasks `out_masks[m]` (`m < n_nodes <= 32`):
-/// bit `j` is set iff node `j` is an ancestor of node `m` (including `m` itself and root `0`).
-pub fn buildAncestorMasks(parents: []const i32, out_masks: *[MAX_TREE_NODES]u64) error{InvalidTreeTopology}!void {
-    if (parents.len > MAX_TREE_NODES) return error.InvalidTreeTopology;
-    @memset(out_masks, 0);
+pub inline fn lowBitsMask(n: usize) u64 {
+    if (n == 0) return 0;
+    if (n >= 64) return std.math.maxInt(u64);
+    return (@as(u64, 1) << @intCast(n)) - 1;
+}
+
+pub const IntraBlockMaskKind = enum(u8) {
+    causal_verify = 0,
+    bidirectional_draft = 1,
+    tree = 2,
+    onepass = 3,
+};
+
+pub const IntraBlockMaskSpec = union(IntraBlockMaskKind) {
+    /// Causal verify block of width `m` (`1 <= m <= 64`): row `i` attends to `0..=i`.
+    causal_verify: usize,
+    /// Bidirectional draft block of width `m` (`1 <= m <= 64`): every row attends to `0..m`.
+    bidirectional_draft: usize,
+    /// LiteTree branching topology from `parents[0..m]` (`1 <= m <= 64`, `-1` for root, acyclic).
+    tree: []const i32,
+    /// One-Pass packed block `[0..verify_len)` causal + `[verify_len..verify_len+draft_len)` bidirectional.
+    onepass: struct {
+        verify_len: usize,
+        draft_len: usize,
+    },
+};
+
+/// Zero-alloc unified `u64 intra_mask[m]` (`m <= 64`) attention mask primitive covering
+/// causal verify, bidirectional draft, LiteTree branching trees, and One-Pass packed blocks.
+pub const IntraBlockMask = struct {
+    m_tokens: usize = 0,
+    kind: IntraBlockMaskKind = .causal_verify,
+    masks: [MAX_INTRA_MASK_TOKENS]u64 = @splat(0),
+
+    pub fn slice(self: *const IntraBlockMask) []const u64 {
+        return self.masks[0..self.m_tokens];
+    }
+
+    pub fn allows(self: *const IntraBlockMask, q_row: usize, k_col: usize) bool {
+        if (q_row >= self.m_tokens or k_col >= self.m_tokens) return false;
+        return ((self.masks[q_row] >> @intCast(k_col)) & 1) != 0;
+    }
+
+    /// Returns true if query row `q_row` can attend to physical key slot `k_pos` given
+    /// `start_pos`, optional logical query `positions` (`drop_p_prime`), and sliding `window` (`0` = global).
+    pub fn allowsAbsolute(
+        self: *const IntraBlockMask,
+        positions: ?[]const u32,
+        start_pos: usize,
+        q_row: usize,
+        k_pos: usize,
+        window: usize,
+    ) bool {
+        if (q_row >= self.m_tokens or k_pos >= start_pos + self.m_tokens) return false;
+        const q_pos: usize = if (positions) |ps| ps[q_row] else (start_pos + q_row);
+        if (window != 0 and q_pos + 1 > window and k_pos < q_pos + 1 - window) return false;
+        if (k_pos < start_pos) return true;
+        const rel = k_pos - start_pos;
+        if (rel >= self.m_tokens) return false;
+        return ((self.masks[q_row] >> @intCast(rel)) & 1) != 0;
+    }
+};
+
+fn fillTreeAncestorMasks(parents: []const i32, out_masks: []u64) error{InvalidTreeTopology}!void {
+    if (parents.len == 0 or parents.len > MAX_INTRA_MASK_TOKENS or out_masks.len < parents.len) {
+        return error.InvalidTreeTopology;
+    }
+    @memset(out_masks[0..parents.len], 0);
     for (parents, 0..) |_, ni| {
         var mask: u64 = 0;
         var cur: i32 = @intCast(ni);
@@ -590,11 +654,83 @@ pub fn buildAncestorMasks(parents: []const i32, out_masks: *[MAX_TREE_NODES]u64)
             if (cur >= parents.len or hops > parents.len) return error.InvalidTreeTopology;
             const u: usize = @intCast(cur);
             mask |= @as(u64, 1) << @intCast(u);
-            cur = parents[u];
+            const next = parents[u];
+            if (next < -1) return error.InvalidTreeTopology;
+            cur = next;
             hops += 1;
         }
         out_masks[ni] = mask;
     }
+}
+
+/// Builds a unified zero-alloc `IntraBlockMask` (`m <= 64`) for any SoloSpec attention mode.
+pub fn buildIntraBlockMask(spec_in: IntraBlockMaskSpec) error{ InvalidMaskSpec, InvalidTreeTopology }!IntraBlockMask {
+    var out = IntraBlockMask{};
+    switch (spec_in) {
+        .causal_verify => |m| {
+            if (m == 0 or m > MAX_INTRA_MASK_TOKENS) return error.InvalidMaskSpec;
+            out.m_tokens = m;
+            out.kind = .causal_verify;
+            for (0..m) |i| {
+                out.masks[i] = lowBitsMask(i + 1);
+            }
+        },
+        .bidirectional_draft => |m| {
+            if (m == 0 or m > MAX_INTRA_MASK_TOKENS) return error.InvalidMaskSpec;
+            out.m_tokens = m;
+            out.kind = .bidirectional_draft;
+            const all_mask = lowBitsMask(m);
+            @memset(out.masks[0..m], all_mask);
+        },
+        .tree => |parents| {
+            if (parents.len == 0 or parents.len > MAX_INTRA_MASK_TOKENS) return error.InvalidTreeTopology;
+            out.m_tokens = parents.len;
+            out.kind = .tree;
+            try fillTreeAncestorMasks(parents, out.masks[0..parents.len]);
+        },
+        .onepass => |op| {
+            if (op.verify_len == 0) return error.InvalidMaskSpec;
+            const total = std.math.add(usize, op.verify_len, op.draft_len) catch return error.InvalidMaskSpec;
+            if (total > MAX_INTRA_MASK_TOKENS) return error.InvalidMaskSpec;
+            out.m_tokens = total;
+            out.kind = .onepass;
+            for (0..op.verify_len) |i| {
+                out.masks[i] = lowBitsMask(i + 1);
+            }
+            const all_mask = lowBitsMask(total);
+            for (op.verify_len..total) |i| {
+                out.masks[i] = all_mask;
+            }
+        },
+    }
+    return out;
+}
+
+/// Verifies that `mask` matches `spec_in` bit-for-bit, with self-attention set on every active
+/// row, no stray upper bits above `m_tokens`, and all unused tail rows zeroed.
+pub fn verifyIntraBlockMask(mask: *const IntraBlockMask, spec_in: IntraBlockMaskSpec) bool {
+    const expected = buildIntraBlockMask(spec_in) catch return false;
+    if (mask.m_tokens != expected.m_tokens or mask.kind != expected.kind) return false;
+    const valid_bits = lowBitsMask(mask.m_tokens);
+    for (0..mask.m_tokens) |i| {
+        const row = mask.masks[i];
+        if ((row & ~valid_bits) != 0) return false;
+        if (((row >> @intCast(i)) & 1) == 0) return false;
+        if (row != expected.masks[i]) return false;
+    }
+    for (mask.m_tokens..MAX_INTRA_MASK_TOKENS) |i| {
+        if (mask.masks[i] != 0) return false;
+    }
+    return true;
+}
+
+/// Populate exact ancestor bitmasks `out_masks[m]` (`m < n_nodes <= 32`):
+/// bit `j` is set iff node `j` is an ancestor of node `m` (including `m` itself and root `0`).
+pub fn buildAncestorMasks(parents: []const i32, out_masks: *[MAX_TREE_NODES]u64) error{InvalidTreeTopology}!void {
+    if (parents.len > MAX_TREE_NODES) return error.InvalidTreeTopology;
+    @memset(out_masks, 0);
+    if (parents.len == 0) return;
+    return fillTreeAncestorMasks(parents, out_masks[0..parents.len]);
 }
 
 /// Build an `n_nodes` verification tree greedily by cumulative log-probability
@@ -1134,4 +1270,103 @@ test "SoloSpecBlockMode supports 4/6/8/16/32 and auto-clamps to banked verify si
     try std.testing.expectEqual(@as(u32, 16), resolveEffectiveBlockSize(.b16, 16, true, 8, 32));
     try std.testing.expectEqual(@as(u32, 32), resolveEffectiveBlockSize(.b32, 16, true, 8, 32));
     try std.testing.expectEqual(@as(u32, 2), resolveEffectiveBlockSize(.auto, 0, true, 8, 32));
+}
+
+test "unified u64 IntraBlockMask (m <= 64) covers causal, bidir, LiteTree, and One-Pass" {
+    // 1. Causal verify across m = 1, 8, 32, 64 (checks bit 63 without shift overflow).
+    inline for ([_]usize{ 1, 8, 32, 64 }) |m| {
+        const spec_c: IntraBlockMaskSpec = .{ .causal_verify = m };
+        const cm = try buildIntraBlockMask(spec_c);
+        try std.testing.expect(verifyIntraBlockMask(&cm, spec_c));
+        try std.testing.expectEqual(m, cm.slice().len);
+        try std.testing.expectEqual(@as(u64, 1), cm.masks[0]);
+        try std.testing.expectEqual(lowBitsMask(m), cm.masks[m - 1]);
+        try std.testing.expect(cm.allows(m - 1, 0));
+        try std.testing.expect(cm.allows(m - 1, m - 1));
+        if (m >= 2) try std.testing.expect(!cm.allows(0, m - 1));
+        try std.testing.expect(!cm.allows(m, 0));
+    }
+
+    // 2. Bidirectional draft across m = 1, 8, 32, 64.
+    inline for ([_]usize{ 1, 8, 32, 64 }) |m| {
+        const spec_b: IntraBlockMaskSpec = .{ .bidirectional_draft = m };
+        const bm = try buildIntraBlockMask(spec_b);
+        try std.testing.expect(verifyIntraBlockMask(&bm, spec_b));
+        const expected_all = lowBitsMask(m);
+        for (0..m) |i| try std.testing.expectEqual(expected_all, bm.masks[i]);
+        try std.testing.expect(bm.allows(0, m - 1));
+        try std.testing.expect(bm.allows(m - 1, 0));
+    }
+
+    // 3. LiteTree branching mask + sibling isolation + 64-node tree.
+    const branch_parents = [_]i32{ -1, 0, 0, 1, 2, 4 };
+    const spec_t: IntraBlockMaskSpec = .{ .tree = &branch_parents };
+    const tm = try buildIntraBlockMask(spec_t);
+    try std.testing.expect(verifyIntraBlockMask(&tm, spec_t));
+    try std.testing.expectEqual(@as(u64, 0b000001), tm.masks[0]);
+    try std.testing.expectEqual(@as(u64, 0b000011), tm.masks[1]);
+    try std.testing.expectEqual(@as(u64, 0b000101), tm.masks[2]);
+    try std.testing.expectEqual(@as(u64, 0b001011), tm.masks[3]);
+    try std.testing.expectEqual(@as(u64, 0b010101), tm.masks[4]);
+    try std.testing.expectEqual(@as(u64, 0b110101), tm.masks[5]);
+    try std.testing.expect(!tm.allows(1, 2)); // sibling isolation
+    try std.testing.expect(!tm.allows(3, 5));
+
+    var p64: [MAX_INTRA_MASK_TOKENS]i32 = undefined;
+    p64[0] = -1;
+    for (1..MAX_INTRA_MASK_TOKENS) |i| p64[i] = @intCast(i - 1);
+    const t64_spec: IntraBlockMaskSpec = .{ .tree = &p64 };
+    const t64 = try buildIntraBlockMask(t64_spec);
+    try std.testing.expect(verifyIntraBlockMask(&t64, t64_spec));
+    try std.testing.expectEqual(std.math.maxInt(u64), t64.masks[63]);
+
+    // 4. One-Pass packed masks: V=3, D=5 (m=8) + SWA + V=32, D=32 (m=64).
+    const op_spec: IntraBlockMaskSpec = .{ .onepass = .{ .verify_len = 3, .draft_len = 5 } };
+    const opm = try buildIntraBlockMask(op_spec);
+    try std.testing.expect(verifyIntraBlockMask(&opm, op_spec));
+    try std.testing.expectEqual(@as(u64, 0b0000_0001), opm.masks[0]);
+    try std.testing.expectEqual(@as(u64, 0b0000_0011), opm.masks[1]);
+    try std.testing.expectEqual(@as(u64, 0b0000_0111), opm.masks[2]);
+    for (3..8) |i| try std.testing.expectEqual(@as(u64, 0b1111_1111), opm.masks[i]);
+    const pos8 = [_]u32{ 2048, 2049, 2050, 2049, 2050, 2051, 2052, 2053 };
+    try std.testing.expect(!opm.allowsAbsolute(&pos8, 2048, 0, 0, 2048));
+    try std.testing.expect(opm.allowsAbsolute(&pos8, 2048, 0, 1, 2048));
+    try std.testing.expect(!opm.allowsAbsolute(&pos8, 2048, 3, 1, 2048));
+    try std.testing.expect(opm.allowsAbsolute(&pos8, 2048, 3, 2, 2048));
+    try std.testing.expect(opm.allowsAbsolute(&pos8, 2048, 3, 2055, 2048));
+
+    const op64_spec: IntraBlockMaskSpec = .{ .onepass = .{ .verify_len = 32, .draft_len = 32 } };
+    const op64 = try buildIntraBlockMask(op64_spec);
+    try std.testing.expect(verifyIntraBlockMask(&op64, op64_spec));
+    try std.testing.expectEqual(lowBitsMask(32), op64.masks[31]);
+    try std.testing.expectEqual(std.math.maxInt(u64), op64.masks[32]);
+
+    // 5. Verifier catches corrupted row bit, stray upper bit, non-zero tail row, and kind mismatch.
+    var bad = opm;
+    bad.masks[1] |= (@as(u64, 1) << 2);
+    try std.testing.expect(!verifyIntraBlockMask(&bad, op_spec));
+    bad = opm;
+    bad.masks[3] |= (@as(u64, 1) << 8);
+    try std.testing.expect(!verifyIntraBlockMask(&bad, op_spec));
+    bad = opm;
+    bad.masks[8] = 1;
+    try std.testing.expect(!verifyIntraBlockMask(&bad, op_spec));
+    bad = opm;
+    bad.kind = .causal_verify;
+    try std.testing.expect(!verifyIntraBlockMask(&bad, op_spec));
+
+    // 6. Invalid specs are cleanly rejected.
+    try std.testing.expectError(error.InvalidMaskSpec, buildIntraBlockMask(.{ .causal_verify = 0 }));
+    try std.testing.expectError(error.InvalidMaskSpec, buildIntraBlockMask(.{ .causal_verify = 65 }));
+    try std.testing.expectError(error.InvalidMaskSpec, buildIntraBlockMask(.{ .bidirectional_draft = 0 }));
+    try std.testing.expectError(error.InvalidMaskSpec, buildIntraBlockMask(.{ .bidirectional_draft = 65 }));
+    try std.testing.expectError(error.InvalidMaskSpec, buildIntraBlockMask(.{ .onepass = .{ .verify_len = 0, .draft_len = 4 } }));
+    try std.testing.expectError(error.InvalidMaskSpec, buildIntraBlockMask(.{ .onepass = .{ .verify_len = 40, .draft_len = 25 } }));
+    try std.testing.expectError(error.InvalidTreeTopology, buildIntraBlockMask(.{ .tree = &.{} }));
+    const cyclic = [_]i32{ 1, 0 };
+    try std.testing.expectError(error.InvalidTreeTopology, buildIntraBlockMask(.{ .tree = &cyclic }));
+    const bad_neg = [_]i32{ -1, -2 };
+    try std.testing.expectError(error.InvalidTreeTopology, buildIntraBlockMask(.{ .tree = &bad_neg }));
+    var over65: [65]i32 = @splat(-1);
+    try std.testing.expectError(error.InvalidTreeTopology, buildIntraBlockMask(.{ .tree = &over65 }));
 }

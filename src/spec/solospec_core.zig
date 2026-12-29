@@ -84,6 +84,228 @@ pub const SoloSpecStats = struct {
     }
 };
 
+/// Policy governing Pass 1 (lossy draft) vs Pass 2 (exact full `top_k` verify) MoE routing.
+/// When `draft_topk == 0` and `adapter_moe_topk == null`, or under strict zero-eager decode,
+/// Pass 1 uses exact `full_topk` with zero behavior change.
+pub const LossyMoeDraftPolicy = struct {
+    full_topk: u32,
+    draft_topk: u32 = 0,
+    adapter_moe_topk: ?u32 = null,
+    has_expert_pager: bool = false,
+    enforce_zero_eager: bool = false,
+    min_vram_slots: usize = 0,
+
+    pub fn effectivePass1TopK(self: LossyMoeDraftPolicy) u32 {
+        if (self.enforce_zero_eager) return self.full_topk;
+        if (self.draft_topk > 0 and self.draft_topk < self.full_topk) return self.draft_topk;
+        if (self.adapter_moe_topk) |ak| {
+            if (ak > 0 and ak < self.full_topk) return ak;
+        }
+        return self.full_topk;
+    }
+
+    /// Pass 2 verification always executes exact full base-model routing.
+    pub fn effectivePass2TopK(self: LossyMoeDraftPolicy) u32 {
+        return self.full_topk;
+    }
+
+    pub fn activeBlockTopK(self: LossyMoeDraftPolicy, is_draft_pass: bool) u32 {
+        return if (is_draft_pass) self.effectivePass1TopK() else self.effectivePass2TopK();
+    }
+
+    pub fn isLossyDraftActive(self: LossyMoeDraftPolicy) bool {
+        return self.effectivePass1TopK() < self.full_topk;
+    }
+
+    /// Maximum unique experts budgeted for a Pass 1 draft block of width `block_w`.
+    pub fn pass1ExpertSlotBudget(self: LossyMoeDraftPolicy, block_w: usize) usize {
+        const cap_k: usize = @max(@as(usize, 1), @as(usize, self.effectivePass1TopK()));
+        const raw: usize = std.math.mul(usize, block_w, cap_k) catch std.math.maxInt(usize);
+        if (!self.has_expert_pager or self.min_vram_slots == 0) return raw;
+        return @min(raw, self.min_vram_slots);
+    }
+};
+
+pub const BlockExpertUnionStats = struct {
+    unique_before: usize = 0,
+    unique_after: usize = 0,
+    kept_resident: usize = 0,
+    dropped_pairs: usize = 0,
+};
+
+/// Applies Pass 1 `draft_topk` capping and builds a block-shared expert union across
+/// `[m_tokens, policy.full_topk]` routing slots. Experts are prioritized by:
+///   1. VRAM residency (`resident_mask`, when provided)
+///   2. Token occurrence count descending
+///   3. Summed routing weight descending
+///   4. Lower expert ID (deterministic tie-break)
+/// Dropped slots are rewritten to `out_uniq[0]` with weight `0.0`, and each token's
+/// surviving weights are renormalized to preserve its original row weight sum.
+pub fn computeBlockExpertUnion(
+    allocator: std.mem.Allocator,
+    policy: LossyMoeDraftPolicy,
+    rids: []u32,
+    rwts: []f32,
+    m_tokens: usize,
+    n_experts: u32,
+    resident_mask: ?[]const bool,
+    out_uniq: []u32,
+) !BlockExpertUnionStats {
+    const full_k: usize = @intCast(policy.full_topk);
+    const pairs = std.math.mul(usize, m_tokens, full_k) catch return error.InvalidShape;
+    if (rids.len < pairs or rwts.len < pairs) return error.InvalidShape;
+    if (pairs == 0 or n_experts == 0) return .{};
+
+    const ne: usize = @intCast(n_experts);
+    const orig_row_sums = try allocator.alloc(f32, m_tokens);
+    defer allocator.free(orig_row_sums);
+    @memset(orig_row_sums, 0.0);
+
+    const seen_before = try allocator.alloc(bool, ne);
+    defer allocator.free(seen_before);
+    @memset(seen_before, false);
+    var unique_before: usize = 0;
+    for (0..m_tokens) |t| {
+        const base = t * full_k;
+        var row_sum: f32 = 0.0;
+        for (0..full_k) |k| {
+            const eid = rids[base + k];
+            const w = @max(@as(f32, 0.0), rwts[base + k]);
+            row_sum += w;
+            if (eid < n_experts and !seen_before[eid]) {
+                seen_before[eid] = true;
+                unique_before += 1;
+            }
+        }
+        orig_row_sums[t] = row_sum;
+    }
+
+    if (out_uniq.len == 0) {
+        return .{ .unique_before = unique_before, .dropped_pairs = pairs };
+    }
+
+    // Stage 1: per-token Pass 1 top-k pruning (no-op when eff_k == full_k).
+    const eff_k: usize = @intCast(policy.effectivePass1TopK());
+    var dropped_pairs: usize = 0;
+    if (eff_k < full_k) {
+        const slot_active = try allocator.alloc(bool, full_k);
+        defer allocator.free(slot_active);
+        for (0..m_tokens) |t| {
+            const base = t * full_k;
+            @memset(slot_active, false);
+            for (0..eff_k) |_| {
+                var best_idx: ?usize = null;
+                var best_w: f32 = -1.0;
+                for (0..full_k) |k| {
+                    if (slot_active[k]) continue;
+                    const eid = rids[base + k];
+                    if (eid >= n_experts) continue;
+                    const w = @max(@as(f32, 0.0), rwts[base + k]);
+                    if (best_idx == null or w > best_w) {
+                        best_idx = k;
+                        best_w = w;
+                    }
+                }
+                if (best_idx) |bi| slot_active[bi] = true else break;
+            }
+            for (0..full_k) |k| {
+                if (!slot_active[k]) {
+                    if (rwts[base + k] > 0.0 or rids[base + k] < n_experts) dropped_pairs += 1;
+                    rwts[base + k] = 0.0;
+                }
+            }
+        }
+    }
+
+    // Stage 2: block-shared expert frequency/weight union with residency preference.
+    const counts = try allocator.alloc(u32, ne);
+    defer allocator.free(counts);
+    @memset(counts, 0);
+    const wt_sums = try allocator.alloc(f32, ne);
+    defer allocator.free(wt_sums);
+    @memset(wt_sums, 0.0);
+
+    for (0..pairs) |pi| {
+        const eid = rids[pi];
+        if (eid < n_experts and rwts[pi] > 0.0) {
+            counts[eid] += 1;
+            wt_sums[eid] += rwts[pi];
+        }
+    }
+
+    const Cand = struct { eid: u32, resident: bool, count: u32, wt: f32 };
+    var cands: std.ArrayList(Cand) = .empty;
+    defer cands.deinit(allocator);
+    for (0..ne) |ei| {
+        if (counts[ei] == 0) continue;
+        const is_res = if (resident_mask) |rm| (ei < rm.len and rm[ei]) else false;
+        try cands.append(allocator, .{
+            .eid = @intCast(ei),
+            .resident = is_res,
+            .count = counts[ei],
+            .wt = wt_sums[ei],
+        });
+    }
+    if (cands.items.len == 0) {
+        return .{ .unique_before = unique_before, .dropped_pairs = dropped_pairs };
+    }
+
+    std.sort.block(Cand, cands.items, {}, struct {
+        fn lessThan(_: void, a: Cand, b: Cand) bool {
+            if (a.resident != b.resident) return a.resident;
+            if (a.count != b.count) return a.count > b.count;
+            if (a.wt != b.wt) return a.wt > b.wt;
+            return a.eid < b.eid;
+        }
+    }.lessThan);
+
+    const budget = policy.pass1ExpertSlotBudget(m_tokens);
+    if (budget == 0) {
+        return .{ .unique_before = unique_before, .dropped_pairs = pairs };
+    }
+    const cap = @min(cands.items.len, @min(budget, out_uniq.len));
+    const kept = try allocator.alloc(bool, ne);
+    defer allocator.free(kept);
+    @memset(kept, false);
+    var kept_resident: usize = 0;
+    for (0..cap) |ci| {
+        out_uniq[ci] = cands.items[ci].eid;
+        kept[cands.items[ci].eid] = true;
+        if (cands.items[ci].resident) kept_resident += 1;
+    }
+
+    const fallback_eid = out_uniq[0];
+    for (0..m_tokens) |t| {
+        const base = t * full_k;
+        var kept_sum: f32 = 0.0;
+        for (0..full_k) |k| {
+            const eid = rids[base + k];
+            const w = @max(@as(f32, 0.0), rwts[base + k]);
+            if (w > 0.0 and eid < n_experts and kept[eid]) {
+                kept_sum += w;
+            } else {
+                if (w > 0.0) dropped_pairs += 1;
+                rids[base + k] = fallback_eid;
+                rwts[base + k] = 0.0;
+            }
+        }
+        const orig_sum = orig_row_sums[t];
+        if (kept_sum > 0.0 and orig_sum > 0.0) {
+            const scale = orig_sum / kept_sum;
+            for (0..full_k) |k| {
+                rwts[base + k] *= scale;
+            }
+        }
+    }
+
+    return .{
+        .unique_before = unique_before,
+        .unique_after = cap,
+        .kept_resident = kept_resident,
+        .dropped_pairs = dropped_pairs,
+    };
+}
+
 /// Only run single-stream SoloSpec when the engine has exactly one active request
 /// (no concurrent decode batch, no active prefill masked by alternating strict turns,
 /// and no queued requests waiting behind a single slot).
@@ -1046,4 +1268,90 @@ test "SoloSpec CPU backend: One-Pass packed greedy chain progression and stochas
         tvd += 0.5 * @abs(emp - target_probs[vi]);
     }
     try std.testing.expect(tvd < 0.015);
+}
+
+test "LossyMoeDraftPolicy caps Pass 1 under expert_pager while Pass 2 verifies exact full top_k" {
+    const alloc = std.testing.allocator;
+
+    // Default policy (lossy off, no adapter override): Pass 1 and Pass 2 both exact full top_k.
+    const exact_pol = LossyMoeDraftPolicy{ .full_topk = 8 };
+    try std.testing.expect(!exact_pol.isLossyDraftActive());
+    try std.testing.expectEqual(@as(u32, 8), exact_pol.effectivePass1TopK());
+    try std.testing.expectEqual(@as(u32, 8), exact_pol.effectivePass2TopK());
+    try std.testing.expectEqual(@as(u32, 8), exact_pol.activeBlockTopK(true));
+    try std.testing.expectEqual(@as(u32, 8), exact_pol.activeBlockTopK(false));
+    try std.testing.expectEqual(@as(usize, 64), exact_pol.pass1ExpertSlotBudget(8));
+
+    // CLI draft_topk overrides adapter_moe_topk on Pass 1, Pass 2 remains exact full_topk.
+    const lossy_pol = LossyMoeDraftPolicy{
+        .full_topk = 8,
+        .draft_topk = 3,
+        .adapter_moe_topk = 4,
+        .has_expert_pager = true,
+        .min_vram_slots = 10,
+    };
+    try std.testing.expect(lossy_pol.isLossyDraftActive());
+    try std.testing.expectEqual(@as(u32, 3), lossy_pol.effectivePass1TopK());
+    try std.testing.expectEqual(@as(u32, 8), lossy_pol.effectivePass2TopK());
+    try std.testing.expectEqual(@as(u32, 3), lossy_pol.activeBlockTopK(true));
+    try std.testing.expectEqual(@as(u32, 8), lossy_pol.activeBlockTopK(false));
+    try std.testing.expectEqual(@as(usize, 10), lossy_pol.pass1ExpertSlotBudget(8));
+
+    // Zero-eager decode forces exact full_topk even if draft_topk/adapter_moe_topk are set.
+    var ze_pol = lossy_pol;
+    ze_pol.enforce_zero_eager = true;
+    try std.testing.expect(!ze_pol.isLossyDraftActive());
+    try std.testing.expectEqual(@as(u32, 8), ze_pol.effectivePass1TopK());
+
+    // Adapter moe_top_k applies when CLI draft_topk == 0.
+    const adapt_pol = LossyMoeDraftPolicy{ .full_topk = 8, .draft_topk = 0, .adapter_moe_topk = 4 };
+    try std.testing.expectEqual(@as(u32, 4), adapt_pol.effectivePass1TopK());
+    try std.testing.expectEqual(@as(u32, 8), adapt_pol.effectivePass2TopK());
+
+    // computeBlockExpertUnion: 3 tokens x top_k=4 -> draft_topk=2, slot budget=3, resident={5}.
+    const pol = LossyMoeDraftPolicy{
+        .full_topk = 4,
+        .draft_topk = 2,
+        .has_expert_pager = true,
+        .min_vram_slots = 3,
+    };
+    var rids = [_]u32{
+        0, 1, 2, 3, // tok 0: top2 are {0:0.4, 1:0.3}
+        1, 5, 4, 6, // tok 1: top2 are {1:0.4, 5:0.35}
+        0, 7, 5, 8, // tok 2: top2 are {0:0.5, 7:0.25}
+    };
+    var rwts = [_]f32{
+        0.4, 0.3,  0.2, 0.1,
+        0.4, 0.35, 0.15, 0.1,
+        0.5, 0.25, 0.15, 0.1,
+    };
+    const resident = [_]bool{ false, false, false, false, false, true, false, false, false };
+    var uniq: [8]u32 = undefined;
+    const st = try computeBlockExpertUnion(alloc, pol, &rids, &rwts, 3, 9, &resident, &uniq);
+    try std.testing.expectEqual(@as(usize, 9), st.unique_before);
+    try std.testing.expectEqual(@as(usize, 3), st.unique_after);
+    try std.testing.expectEqual(@as(usize, 1), st.kept_resident);
+    // Ranking among active experts after per-token top2: resident {5 (cnt=1)} first, then {0 (cnt=2, wt=0.9)}, {1 (cnt=2, wt=0.7)}.
+    try std.testing.expectEqualSlices(u32, &.{ 5, 0, 1 }, uniq[0..3]);
+    for (rids) |rid| try std.testing.expect(rid == 5 or rid == 0 or rid == 1);
+    for (0..3) |t| {
+        const base = t * 4;
+        const rsum = rwts[base] + rwts[base + 1] + rwts[base + 2] + rwts[base + 3];
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), rsum, 1e-5);
+    }
+
+    // No-op preservation when lossy is off and budget covers all unique experts.
+    var e_rids = [_]u32{ 2, 4, 3, 5 };
+    var e_rwts = [_]f32{ 0.7, 0.3, 0.6, 0.4 };
+    var e_uniq: [4]u32 = undefined;
+    const e_st = try computeBlockExpertUnion(alloc, .{ .full_topk = 2 }, &e_rids, &e_rwts, 2, 8, null, &e_uniq);
+    try std.testing.expectEqual(@as(usize, 4), e_st.unique_before);
+    try std.testing.expectEqual(@as(usize, 4), e_st.unique_after);
+    try std.testing.expectEqual(@as(usize, 0), e_st.dropped_pairs);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 4, 3, 5 }, &e_rids);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), e_rwts[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), e_rwts[3], 1e-6);
+
+    // Invalid buffer lengths return error.InvalidShape.
+    try std.testing.expectError(error.InvalidShape, computeBlockExpertUnion(alloc, pol, e_rids[0..2], &e_rwts, 2, 8, null, &e_uniq));
 }

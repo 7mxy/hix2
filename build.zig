@@ -3161,6 +3161,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_indexer_topk_radix", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_indexer_quant_i8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_indexer_score_i8_bm64", .max_vgprs = if (is_rdna3) "112" else "96", .max_sgprs = "96", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_indexer_score_i8_narrow", .max_vgprs = if (is_rdna3) "112" else "96", .max_sgprs = "96", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_indexer_score_i8_bm32_bn64_h4", .max_vgprs = if (is_rdna3) "112" else "96", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_indexer_score_i8_compact", .max_vgprs = "64", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_kv_quant_i8_g32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },

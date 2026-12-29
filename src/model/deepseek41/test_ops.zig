@@ -7333,6 +7333,28 @@ fn benchRdnaHi2V6Gate3(
         }
     }
 
+    // Include a partial key tile, delayed causal visibility and masked tails.
+    const narrow = try device.getKernel(mla_rdna_m, "hix2_ds41_indexer_score_i8_narrow");
+    for (2..8) |rows| {
+        var ref = idx_ref_a;
+        ref.m_tokens = @intCast(rows);
+        ref.ratio = 2;
+        ref.start_pos = ikv * ref.ratio - ref.m_tokens;
+        var got = ref;
+        got.out_scores_va = isc_got_d.va;
+        try device.submitKernel(q, k_idx_bm64, .{ (ikv + 127) / 128, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ref), null);
+        try device.submitKernel(q, narrow, .{ (ikv + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&got), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+        try arena.copyOut(device, std.mem.sliceAsBytes(isc_ref_h), isc_ref_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(isc_got_h), isc_got_d);
+        for (isc_ref_h[0 .. rows * ikv], isc_got_h[0 .. rows * ikv], 0..) |a, b, i| {
+            if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) {
+                try out.print("PARITY FAIL idx_narrow rows={d} score={d} ref={e} got={e}\n", .{ rows, i, a, b });
+                return error.VerificationFailed;
+            }
+        }
+    }
+
     try out.print(
         "  [Wave3E parity+bench] plain8_2048: old={d:.2}ms new64x128={d:.2}ms (abs={e}) | plain8_47: old={d:.3}ms new={d:.3}ms | cid6_ep8_2048: cid6={d:.2}ms (abs={e}) | idx_bm64_179 max_abs={e}\n",
         .{ p8_old_ms, p8_new_ms, p8_max_abs, p8_old47_ms, p8_new47_ms, moe_cid6_ms, cid6_moe_abs, idx_max_abs },

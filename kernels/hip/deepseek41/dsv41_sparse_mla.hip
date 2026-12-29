@@ -1638,6 +1638,59 @@ void hix2_ds41_indexer_quant_i8(Hix2Ds41IndexerQuantI8Args a) {
     if (lane == 0u) reinterpret_cast<G_PTR(float)>(a.dst_sc_va)[row] = sc;
 }
 
+// Short dense verification. One lane owns a key and reuses it for every
+// active query. The integer dot and the order of FP32 head FMAs match BM64.
+// Grid (ceil(kv_len/256), 1, 1), block (256, 1, 1). No candidate mask.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_indexer_score_i8_narrow(Hix2Ds41IndexerScoreI8Args a) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t key = blockIdx.x * 256u + tid;
+    const bool live = key < a.kv_len;
+    alignas(16) __shared__ uint4 query[32][8];
+    __shared__ float weights[32];
+    uint4 packed[8];
+    G_CPTR(uint4) keys = reinterpret_cast<G_CPTR(uint4)>(a.k_i8_va);
+    const float scale = live ? reinterpret_cast<G_CPTR(float)>(a.k_sc_va)[key] : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (live) packed[i] = keys[static_cast<uint64_t>(key) * 8u + i];
+        else packed[i] = make_uint4(0, 0, 0, 0);
+    }
+    for (uint32_t m = 0; m < a.m_tokens; ++m) {
+        const uint4 q = reinterpret_cast<G_CPTR(uint4)>(a.q_i8_va)[m * 256u + tid];
+        float w = 0.0f;
+        if (tid < 32u) {
+            const uint32_t off = m * 32u + tid;
+            w = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(a.weights_va)[off]) *
+                a.weight_scale * reinterpret_cast<G_CPTR(float)>(a.q_sc_va)[off];
+        }
+        if (m != 0u) __syncthreads();
+        query[tid >> 3][tid & 7u] = q;
+        if (tid < 32u) weights[tid] = w;
+        __syncthreads();
+        float sum = 0.0f;
+        #pragma unroll 1
+        for (int h = 0; h < 32; ++h) {
+            int32_t dot = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint4 v = query[h][i];
+                const uint4 k = packed[i];
+                dot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(k.x), static_cast<int32_t>(v.x), dot);
+                dot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(k.y), static_cast<int32_t>(v.y), dot);
+                dot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(k.z), static_cast<int32_t>(v.z), dot);
+                dot = hix2_kir::kir_dot4_i8(static_cast<int32_t>(k.w), static_cast<int32_t>(v.w), dot);
+            }
+            sum = fmaf(static_cast<float>(dot > 0 ? dot : 0), weights[h], sum);
+        }
+        const uint32_t limit = a.ratio ? (a.start_pos + m + 1u) / a.ratio : a.kv_len;
+        if (live) {
+            reinterpret_cast<G_PTR(float)>(a.out_scores_va)[static_cast<uint64_t>(m) * a.max_kv_stride + key] =
+                key < limit ? sum * scale : -__builtin_huge_valf();
+        }
+    }
+}
+
 // 64x128 tiled INT8 sdot4 Indexer Score (Wave32, 2x4 warps, 4x8 register tile, K_i8 reused across all heads).
 // LDS = sK[32][128] (16 KiB) + sQ[32][64] (8 KiB) + s_qw (256 B) + s_k_sc (512 B) + s_any (4 B) = 25,348 B
 // (<= 128 KiB / 5 = 26,214 B -> 5 WGs/WGP = 10w/simd on gfx1030 when VGPRs <= 96).

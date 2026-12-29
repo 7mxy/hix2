@@ -144,7 +144,7 @@ All entries below are registered in `HIX2_ENV_DOCS` and enabled by default (or v
 | `HIX2_MOE_NON_INCLUSIVE` | `0\|false\|1\|true` | `1` | — | Set `0` to keep duplicate host RAM slabs for VRAM-resident MoE experts |
 | `HIX2_DFLASH2_FUSED_CONV` | `0\|false\|1\|true` | `1` | — | Fused grouped-conv kernels in DFlash2 layers |
 | `HIX2_QSA_SHARED_TOPK` | `0\|false\|1\|true` | `1` | — | Exact QSA dense limit and shared top-k index reuse across QSA layers |
-| `HIX2_DSV41_I8_IDX` | `auto\|1\|on\|true\|0\|off\|false` | `auto` (on with `dot4_i8`) | — | INT8 `sdot4` BM64 indexer scoring on DeepSeek-V4.1 RDNA (non-Metal) |
+| `HIX2_DSV41_I8_IDX` | `auto\|1\|on\|true\|0\|off\|false` | `auto` (on with `dot4_i8`) | — | INT8 `sdot4` indexer scoring on DeepSeek-V4.1 RDNA. Auto keeps BM64. Explicit on also selects the narrow kernel on gfx1030 FITQ2 TP4 for 2–7 dense rows with at least 16,384 compressed keys, 32 heads, dimension 128 and budget 512 outside graph capture. |
 | `HIX2_DSV41_KV_I8` | `auto\|1\|on\|true\|0\|off\|false` | `auto` (`cfg.kv_i8`; `serve.zig` requires `on`) | — | INT8 per-32 compressed main KV + split-K MQA8 MLA on DeepSeek-V4.1 RDNA (non-Metal) |
 | `HIX2_DSV41_ROUTER_I8` | `auto\|1\|on\|true\|0\|off\|false` | `auto` (on for `M>=32`) | — | Load-time Q8 `router.gate_w` + `sdot4` int8 router GEMM on DeepSeek-V4.1 RDNA (non-Metal) |
 | `HIX2_DSV41_MHC_TILE` | `auto\|1\|on\|true\|0\|off\|false` | `auto` (on, non-Metal) | — | Tiled `mhc_gates_p1` kernel path on DeepSeek-V4.1 RDNA |

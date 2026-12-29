@@ -950,4 +950,29 @@ struct kir_rv {
     }
 };
 
+/// 16-byte-aligned transposed shared-memory tile `[K][N]` for Wave32 `sdot4` GEMM/MoE.
+/// Producers write along `K` (`store_col_u4` / `store_col_pair`); consumers read 4 contiguous
+/// elements along `N` via aligned `ds_read_b128` (`load_vec4`).
+template <uint32_t K, uint32_t N>
+struct KirTransposedU32Tile {
+    static_assert((N % 4u) == 0u, "KirTransposedU32Tile N must be 4-aligned for ds_read_b128");
+    alignas(16) uint32_t data[K][N];
+
+    __device__ __forceinline__ void store_col_u4(uint32_t kk, uint32_t col, uint4 v) {
+        data[kk + 0u][col] = v.x;
+        data[kk + 1u][col] = v.y;
+        data[kk + 2u][col] = v.z;
+        data[kk + 3u][col] = v.w;
+    }
+
+    __device__ __forceinline__ void store_col_pair(uint32_t kk, uint32_t col, uint32_t v0, uint32_t v1) {
+        data[kk + 0u][col] = v0;
+        data[kk + 1u][col] = v1;
+    }
+
+    __device__ __forceinline__ uint4 load_vec4(uint32_t kk, uint32_t col) const {
+        return *reinterpret_cast<const uint4*>(&data[kk][col]);
+    }
+};
+
 } // namespace hix2_kir

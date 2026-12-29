@@ -1275,16 +1275,16 @@ fn buildAllHipModulesForArch(
         },
         .{
             .name = "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_p3tri",
-            .max_vgprs = if (is_rdna3) "80" else "72",
+            .max_vgprs = if (is_rdna3) "80" else "64",
             .max_sgprs = "64",
-            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .require_insns = &.{ "v_perm_b32", "ds_read_b128|ds_load_b128", DOT4_I8 },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
             .name = "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128_p3tri",
             .max_vgprs = if (is_rdna3) "80" else "72",
             .max_sgprs = "64",
-            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .require_insns = &.{ "v_perm_b32", "ds_read_b128|ds_load_b128", DOT4_I8 },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{

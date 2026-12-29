@@ -729,8 +729,9 @@ kernel void hix2_qwen4_hc_gate_mix_f16(
 
 // Fused HC down GEMV + SiLU(x * inv_hc) + optional inj logits GEMV (eliminates 2 launches/sublayer).
 // Direct L1 reads of s_hat (0 bytes TG memory, 0 barriers!).
-// Fast launch: Grid (ceil(r_hc/2) + ceil(hc_count/2), m_tokens, 1), Threadgroup (32, 1, 1):
-//   2 rows/wave reusing s_hat[i] in registers + 2x uint4 unroll + dedicated inj TGs (no tail straggler).
+// Fast launch (M5U / multi-wave split-K): Grid (ceil(r_hc/2) + ceil(hc_count/2), m_tokens, 1), Threadgroup (256, 1, 1):
+//   2 rows/TG split across 8 SIMD32 waves reusing s_hat[i] in registers + threadgroup float reduction.
+// Compact launch (32t/TG): Grid (ceil(r_hc/2) + ceil(hc_count/2), m_tokens, 1), Threadgroup (32, 1, 1).
 kernel void hix2_qwen4_hc_down_silu_inj_f16(
     constant Hix2Qwen4HcDownSiluInjArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
@@ -750,6 +751,70 @@ kernel void hix2_qwen4_hc_down_silu_inj_f16(
 
     const bool aligned_u4 = ((HCH & 7u) == 0u) &&
         (((args.s_hat_va | args.down_w_va | (has_inj ? args.inj_w_va : 0ull)) & 15ull) == 0ull);
+
+    if (tg_size.x == 256u && aligned_u4) {
+        threadgroup float red0[8];
+        threadgroup float red1[8];
+        const uint wave = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint nv4 = HCH >> 3;
+        const uint n_dn_tgs = (R + 1u) >> 1;
+        const bool is_inj = (bg.x >= n_dn_tgs);
+        if (is_inj && !has_inj) return;
+        const uint row_limit = is_inj ? HC : R;
+        const uint row0 = (is_inj ? (bg.x - n_dn_tgs) : bg.x) * 2u;
+        if (row0 >= row_limit) return;
+        const uint row1 = row0 + 1u;
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(s_row);
+        const device uint4* w0 = reinterpret_cast<const device uint4*>(is_inj ? inj_w : down_w) + uint64_t(row0) * nv4;
+        if (row1 < row_limit) {
+            const device uint4* w1 = w0 + nv4;
+            float a0 = 0.0f, b0 = 0.0f;
+            for (uint i = tid; i < nv4; i += 256u) {
+                const uint4 s0 = s4[i];
+                a0 = hix2_dot_u4_f16(s0, w0[i], a0);
+                b0 = hix2_dot_u4_f16(s0, w1[i], b0);
+            }
+            const float ws0 = simd_sum(a0);
+            const float ws1 = simd_sum(b0);
+            if (lane == 0u) {
+                red0[wave] = ws0;
+                red1[wave] = ws1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float t0 = 0.0f, t1 = 0.0f;
+                #pragma unroll
+                for (uint k = 0u; k < 8u; ++k) {
+                    t0 += red0[k];
+                    t1 += red1[k];
+                }
+                if (is_inj) {
+                    inj_out[row0] = hix2_f2h_bits(t0);
+                    inj_out[row1] = hix2_f2h_bits(t1);
+                } else {
+                    u_out[row0] = hix2_f2h_bits(q4_silu(t0 * args.inv_hc));
+                    u_out[row1] = hix2_f2h_bits(q4_silu(t1 * args.inv_hc));
+                }
+            }
+        } else {
+            float a0 = 0.0f;
+            for (uint i = tid; i < nv4; i += 256u) {
+                a0 = hix2_dot_u4_f16(s4[i], w0[i], a0);
+            }
+            const float ws0 = simd_sum(a0);
+            if (lane == 0u) red0[wave] = ws0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float t0 = 0.0f;
+                #pragma unroll
+                for (uint k = 0u; k < 8u; ++k) t0 += red0[k];
+                if (is_inj) inj_out[row0] = hix2_f2h_bits(t0);
+                else u_out[row0] = hix2_f2h_bits(q4_silu(t0 * args.inv_hc));
+            }
+        }
+        return;
+    }
 
     if (tg_size.x == 32u && aligned_u4) {
         const uint lane = tid;
@@ -873,11 +938,14 @@ kernel void hix2_qwen4_hc_down_silu_inj_f16(
 
 // Fused HC up GEMV + sigmoid gate mix (eliminates ple_key DRAM round-trip & 2nd launch).
 // Keeps hc_u[256] in a SINGLE uint4 register per lane (zero TG memory, zero barriers!).
-// Grid: (ceil(hidden_size / 32), m_tokens, 1), Threadgroup: (128, 1, 1) (4 SIMD32 waves).
+// Fast launch (M5U / higher occupancy): Grid (ceil(hidden_size / 8), m_tokens, 1), Threadgroup (64, 1, 1):
+//   2 SIMD32 waves * 4 cols/wave with 4-way weight dot prefetch before simd_sum.
+// Default launch: Grid (ceil(hidden_size / 32), m_tokens, 1), Threadgroup (128, 1, 1) (4 SIMD32 waves * 8 cols/wave).
 kernel void hix2_qwen4_hc_up_gate_mix_f16(
     constant Hix2Qwen4HcUpGateMixArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]]) {
     const uint t = bg.y;
     if (t >= args.m_tokens) return;
     const uint wave = tid >> 5;
@@ -885,14 +953,43 @@ kernel void hix2_qwen4_hc_up_gate_mix_f16(
     const uint H = args.hidden_size;
     const uint HC = args.hc_count;
     const uint R = args.r_hc;
-    const uint col_base = bg.x * 32u + wave * 8u;
-    if (col_base >= H) return;
 
     const device uint16_t* u_row = reinterpret_cast<const device uint16_t*>(args.hc_u_va) + uint64_t(t) * R;
     const device uint16_t* sh_row = reinterpret_cast<const device uint16_t*>(args.s_hat_va) + uint64_t(t) * HC * H;
     const device uint16_t* up_w = reinterpret_cast<const device uint16_t*>(args.up_w_va);
     device uint16_t* out_row = reinterpret_cast<device uint16_t*>(args.out_va) + uint64_t(t) * H;
     const float ihc = args.inv_hc;
+
+    if (tg_size.x == 64u && R == 256u && (H & 3u) == 0u &&
+        (((args.hc_u_va | args.up_w_va | args.s_hat_va | args.out_va) & 15ull) == 0ull)) {
+        const uint col_base = (bg.x * 2u + wave) * 4u;
+        if (col_base >= H) return;
+        const uint4 u4 = reinterpret_cast<const device uint4*>(u_row)[lane];
+        const device uint4* w4_base = reinterpret_cast<const device uint4*>(up_w);
+        float out_f[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint c = 0u; c < HC; ++c) {
+            const uint64_t wb = uint64_t(c * H + col_base) * 32u + lane;
+            const float d0 = hix2_dot_u4_f16(u4, w4_base[wb + 0u], 0.0f);
+            const float d1 = hix2_dot_u4_f16(u4, w4_base[wb + 32u], 0.0f);
+            const float d2 = hix2_dot_u4_f16(u4, w4_base[wb + 64u], 0.0f);
+            const float d3 = hix2_dot_u4_f16(u4, w4_base[wb + 96u], 0.0f);
+            const uint2 sv = *reinterpret_cast<const device uint2*>(sh_row + uint64_t(c) * H + col_base);
+            const half2 sh0 = as_type<half2>(sv.x), sh1 = as_type<half2>(sv.y);
+            out_f[0] = fma(1.0f / (1.0f + exp(-simd_sum(d0))), float(sh0.x), out_f[0]);
+            out_f[1] = fma(1.0f / (1.0f + exp(-simd_sum(d1))), float(sh0.y), out_f[1]);
+            out_f[2] = fma(1.0f / (1.0f + exp(-simd_sum(d2))), float(sh1.x), out_f[2]);
+            out_f[3] = fma(1.0f / (1.0f + exp(-simd_sum(d3))), float(sh1.y), out_f[3]);
+        }
+        if (lane == 0u) {
+            *reinterpret_cast<device uint2*>(out_row + col_base) = uint2(
+                hix2_pack_h2_bits(out_f[0] * ihc, out_f[1] * ihc),
+                hix2_pack_h2_bits(out_f[2] * ihc, out_f[3] * ihc));
+        }
+        return;
+    }
+
+    const uint col_base = bg.x * 32u + wave * 8u;
+    if (col_base >= H) return;
 
     if (R == 256u && (H & 7u) == 0u && (((args.hc_u_va | args.up_w_va | args.s_hat_va | args.out_va) & 15ull) == 0ull)) {
         // Exact Qwen4 fast path: all 256 halfs of hc_u fit in 1 uint4 register per lane!

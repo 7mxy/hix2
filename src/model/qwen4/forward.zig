@@ -4317,9 +4317,10 @@ pub fn computeQsaNumSplits(
 ) u32 {
     const simd_cnt = device.simdCount(dev_idx);
     const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
+    const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
     const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
     const is_rdna3 = (spec.family == .rdna3 or spec.family == .rdna4);
-    const min_items_per_split: u32 = if (is_rdna3) 32 else 48;
+    const min_items_per_split: u32 = if (is_metal) 16 else if (is_rdna3) 32 else 48;
     const concurrent_heads: u32 = @max(@as(u32, 1), @max(batch_n, 1) * @max(m_tokens, 1) * @max(h_kv, 1));
     const cu_target_ctas: u32 = cu_count * 2;
     const cu_splits: u32 = @max(@as(u32, 2), (cu_target_ctas + concurrent_heads - 1) / concurrent_heads);
@@ -5182,7 +5183,8 @@ fn submitHcDownPhase(
             if ((HCH & 7) == 0 and ((s_hat_va | down_slice_va | inj_va) & 15) == 0) {
                 const n_dn_tgs: u32 = (R_loc + 1) / 2;
                 const n_inj_tgs: u32 = if (inj_va != 0) (HC + 1) / 2 else 0;
-                try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ n_dn_tgs + n_inj_tgs, m, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+                const blk: u32 = if (HCH >= 2048) 256 else 32;
+                try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ n_dn_tgs + n_inj_tgs, m, 1 }, .{ blk, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
             } else {
                 try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_loc + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
             }
@@ -5477,7 +5479,11 @@ fn submitHcUpPhase(
                 .inv_hc = inv_hc,
                 .pad = 0,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 31) / 32, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+            if (R_hc == 256 and (H & 3) == 0 and ((rk.scratch.hc_u.va | up_va | s_hat_va | out_va) & 15) == 0) {
+                try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 7) / 8, m, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+            } else {
+                try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 31) / 32, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+            }
             return;
         }
         try submitDenseExWithMode(self, rk, rk.scratch.hc_u.va, up_va, rk.scratch.ple_key.va, m, HCH, R_hc, true, q_pipe);

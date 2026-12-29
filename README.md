@@ -15,8 +15,8 @@ Serves text, vision, video, audio, speech, context-pruning, and decision models 
 
 ## Architecture
 
-![hix2 architecture: OpenAI/Anthropic clients reach the io_uring HTTP server and continuous batch engine, which own the RadixTree and paged KV caches, DSpark speculator, P2P TP group and eBPF KFD watchdog before the KFD AQL device HAL dispatches Wave32 .hsaco kernels and VCN media decode in one process without ROCm](docs/assets/hix2-architecture-light.svg#gh-light-mode-only)
-![hix2 architecture: OpenAI/Anthropic clients reach the io_uring HTTP server and continuous batch engine, which own the RadixTree and paged KV caches, DSpark speculator, P2P TP group and eBPF KFD watchdog before the KFD AQL device HAL dispatches Wave32 .hsaco kernels and VCN media decode in one process without ROCm](docs/assets/hix2-architecture-dark.svg#gh-dark-mode-only)
+![hix2 architecture: API clients reach an io_uring HTTP/SSE server and protocol adapters, then model engines with speculative decoding, TP/PP fabric, media pipeline, prefix and KV caches, and tiered offload; DeviceHAL dispatches to KFD AQL, Metal 4, HIP Thin, or CPU kernels in one process without ROCm](docs/assets/hix2-architecture-light.svg#gh-light-mode-only)
+![hix2 architecture: API clients reach an io_uring HTTP/SSE server and protocol adapters, then model engines with speculative decoding, TP/PP fabric, media pipeline, prefix and KV caches, and tiered offload; DeviceHAL dispatches to KFD AQL, Metal 4, HIP Thin, or CPU kernels in one process without ROCm](docs/assets/hix2-architecture-dark.svg#gh-dark-mode-only)
 
 Component layout, execution flow, caches, speculators, and media pipelines are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

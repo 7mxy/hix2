@@ -48,7 +48,12 @@ Generated from AMD machine-readable ISA XMLs via [`tools/query_isa.py`](../tools
 
 ## Assets (`docs/assets/`)
 
-- [assets/hix2-architecture-light.svg](assets/hix2-architecture-light.svg) · [assets/hix2-architecture-dark.svg](assets/hix2-architecture-dark.svg) — Architecture diagrams embedded in `README.md`
+- [assets/hix2-architecture-light.svg](assets/hix2-architecture-light.svg) · [assets/hix2-architecture-dark.svg](assets/hix2-architecture-dark.svg) — System overview embedded in `README.md`
+- [assets/hix2-request-lifecycle-light.svg](assets/hix2-request-lifecycle-light.svg) · [dark](assets/hix2-request-lifecycle-dark.svg) — HTTP/SSE request lifecycle
+- [assets/hix2-execution-stack-light.svg](assets/hix2-execution-stack-light.svg) · [dark](assets/hix2-execution-stack-dark.svg) — Build-time kernels, runtime dispatch, and device HAL backends
+- [assets/hix2-memory-hierarchy-light.svg](assets/hix2-memory-hierarchy-light.svg) · [dark](assets/hix2-memory-hierarchy-dark.svg) — Weights, prefix/KV caches, and tiered offload
+- [assets/hix2-speculative-decode-light.svg](assets/hix2-speculative-decode-light.svg) · [dark](assets/hix2-speculative-decode-dark.svg) — Draft, verify, accept, and rollback flow
+- [assets/hix2-multimodal-input-light.svg](assets/hix2-multimodal-input-light.svg) · [dark](assets/hix2-multimodal-input-dark.svg) — Hardware and host media decode into token embeddings
 
 ## Repository-Root Docs
 

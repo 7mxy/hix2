@@ -194,6 +194,7 @@ fn cmdCheckIsa(
     err_w: anytype,
 ) !u8 {
     var llvm_bin_opt: ?[]const u8 = null;
+    var disasm_path_opt: ?[]const u8 = null;
     var mcpu: []const u8 = "gfx1030";
     var hsaco_path_opt: ?[]const u8 = null;
     var kernel_opt: ?[]const u8 = null;
@@ -214,6 +215,8 @@ fn cmdCheckIsa(
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--llvm-bin")) {
             llvm_bin_opt = try nextArgVal(it, arg, err_w);
+        } else if (std.mem.eql(u8, arg, "--disasm")) {
+            disasm_path_opt = try nextArgVal(it, arg, err_w);
         } else if (std.mem.eql(u8, arg, "--mcpu")) {
             mcpu = try nextArgVal(it, arg, err_w);
         } else if (std.mem.eql(u8, arg, "--hsaco")) {
@@ -247,7 +250,7 @@ fn cmdCheckIsa(
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [--max-sgprs <n>] [--mcpu <arch>] [--llvm-bin <dir>] [--require-insn <pat>] [--forbid-insn <pat>] [--threads-per-wg <n>] [--min-waves-per-simd <n>] [--expected-waves-per-simd <n>] [--max-occupancy-delta <n>] [--report-vopd] [--json]\n");
+            try out.writeAll("Usage: kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [--max-sgprs <n>] [--mcpu <arch>] [--llvm-bin <dir> | --disasm <path>] [--require-insn <pat>] [--forbid-insn <pat>] [--threads-per-wg <n>] [--min-waves-per-simd <n>] [--expected-waves-per-simd <n>] [--max-occupancy-delta <n>] [--report-vopd] [--json]\n");
             return 0;
         } else {
             try err_w.print("Unknown check-isa flag: {s}\n", .{arg});
@@ -268,12 +271,6 @@ fn cmdCheckIsa(
         return 2;
     };
 
-    const llvm_bin = if (llvm_bin_opt) |lb|
-        try allocator.dupe(u8, lb)
-    else
-        try verify_isa.defaultLlvmBin(allocator, io);
-    defer allocator.free(llvm_bin);
-
     const elf_bytes = try std.Io.Dir.cwd().readFileAlloc(io, hsaco_path, allocator, .limited(64 * 1024 * 1024));
     defer allocator.free(elf_bytes);
 
@@ -281,9 +278,21 @@ fn cmdCheckIsa(
     const wave_sz: u32 = if (meta.wavefront_size == 32 or meta.wavefront_size == 64) meta.wavefront_size else 32;
     const kd_vgprs = try verify_isa.readKdAllocatedVgprs(elf_bytes, kernel_name, wave_sz);
 
-    const disasm = try verify_isa.runLlvmObjdump(allocator, io, llvm_bin, mcpu, hsaco_path);
+    const disasm = if (disasm_path_opt) |dp|
+        try std.Io.Dir.cwd().readFileAlloc(io, dp, allocator, .limited(256 * 1024 * 1024))
+    else blk: {
+        const llvm_bin = if (llvm_bin_opt) |lb|
+            try allocator.dupe(u8, lb)
+        else
+            try verify_isa.defaultLlvmBin(allocator, io);
+        defer allocator.free(llvm_bin);
+        break :blk try verify_isa.runLlvmObjdump(allocator, io, llvm_bin, mcpu, hsaco_path);
+    };
     defer allocator.free(disasm);
-    const k_dis = verify_isa.extractKernelDisasm(disasm, kernel_name);
+    const k_dis = verify_isa.extractKernelDisasmStrict(disasm, kernel_name) orelse {
+        try err_w.print("check-isa: disassembly missing kernel label '<{s}>:' or instruction body\n", .{kernel_name});
+        return 1;
+    };
 
     var report = try verify_isa.buildAuditReport(allocator, .{
         .kernel_name = kernel_name,

@@ -572,16 +572,16 @@ fn extractNotesInt(block: []const u8, key: []const u8) !u32 {
 // Disassembly slicing & regex-subset matcher (`|`, `\b`, `.*`)
 // ---------------------------------------------------------------------------
 
-pub fn extractKernelDisasm(disasm: []const u8, kernel_name: []const u8) []const u8 {
+fn sliceKernelDisasm(disasm: []const u8, kernel_name: []const u8) ?[]const u8 {
     var needle_buf: [512]u8 = undefined;
-    if (kernel_name.len + 3 > needle_buf.len) return disasm;
+    if (kernel_name.len + 3 > needle_buf.len) return null;
     needle_buf[0] = '<';
     @memcpy(needle_buf[1..][0..kernel_name.len], kernel_name);
     needle_buf[1 + kernel_name.len] = '>';
     needle_buf[2 + kernel_name.len] = ':';
     const needle = needle_buf[0 .. kernel_name.len + 3];
 
-    const pos = std.mem.indexOf(u8, disasm, needle) orelse return disasm;
+    const pos = std.mem.indexOf(u8, disasm, needle) orelse return null;
     const after = pos + needle.len;
     var line_pos = after;
     while (std.mem.indexOfScalarPos(u8, disasm, line_pos, '\n')) |nl| {
@@ -595,6 +595,20 @@ pub fn extractKernelDisasm(disasm: []const u8, kernel_name: []const u8) []const 
         line_pos = next_start;
     }
     return disasm[pos..];
+}
+
+pub fn extractKernelDisasm(disasm: []const u8, kernel_name: []const u8) []const u8 {
+    return sliceKernelDisasm(disasm, kernel_name) orelse disasm;
+}
+
+/// Strict variant for `check-isa`: returns `null` when `<kernel>:` is absent or
+/// has no non-whitespace instruction body after the header line.
+pub fn extractKernelDisasmStrict(disasm: []const u8, kernel_name: []const u8) ?[]const u8 {
+    const slice = sliceKernelDisasm(disasm, kernel_name) orelse return null;
+    const nl = std.mem.indexOfScalar(u8, slice, '\n') orelse return null;
+    const body = std.mem.trim(u8, slice[nl + 1 ..], " \t\r\n");
+    if (body.len == 0) return null;
+    return slice;
 }
 
 fn isHexDigitLower(c: u8) bool {
@@ -3120,4 +3134,23 @@ test "countVopdStats parses gfx1100 dual-issue packets and ignores v_nop/non-VAL
     try std.testing.expect(audit.vopd != null);
     try std.testing.expectEqual(@as(u32, 2), audit.vopd.?.dual_packets);
     try std.testing.expectEqual(@as(u32, 6), audit.vopd.?.total_valu_ops);
+}
+
+test "extractKernelDisasmStrict rejects empty, missing label, and empty body" {
+    const good =
+        "0000000000000000 <other>:\n" ++
+        "    s_nop 0\n" ++
+        "0000000000000010 <target>:\n" ++
+        "    s_endpgm\n" ++
+        "0000000000000020 <after>:\n" ++
+        "    s_nop 0\n";
+    const got = extractKernelDisasmStrict(good, "target").?;
+    try std.testing.expect(std.mem.startsWith(u8, got, "<target>:"));
+    try std.testing.expect(std.mem.indexOf(u8, got, "s_endpgm") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "<after>:") == null);
+
+    try std.testing.expect(extractKernelDisasmStrict("", "target") == null);
+    try std.testing.expect(extractKernelDisasmStrict("unrelated text\n    s_endpgm\n", "target") == null);
+    try std.testing.expect(extractKernelDisasmStrict("0000 <target>:\n", "target") == null);
+    try std.testing.expect(extractKernelDisasmStrict("0000 <target>:\n   \n0010 <next>:\n    s_endpgm\n", "target") == null);
 }

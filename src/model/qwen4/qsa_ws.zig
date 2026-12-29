@@ -537,17 +537,23 @@ pub fn runQsaLayerWorkingSet(
             .max_sel_blocks = if (is_bidir) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
             .idx_scale = idx_scale_qsa,
         };
-        if (!is_bidir and len_i > 4 and i_d == 128 and i_h <= 8) {
+        const can_split_idx = !self.k.is_metal or (self.k.qsa_idx_score_gemm.symbol_ptr != 0 and self.k.qsa_idx_topk_select.symbol_ptr != 0);
+        if (!is_bidir and len_i > 4 and i_d == 128 and i_h <= 8 and can_split_idx) {
             const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (it.pos_start + len_i) / i_comp);
             if (n_vis_max > max_sel) {
-                const idx_rdna2 = self.device.gfxTarget(@intCast(rk0.dev_idx)) < 110000;
+                const idx_rdna2 = !self.k.is_metal and self.device.gfxTarget(@intCast(rk0.dev_idx)) < 110000;
                 const idx_bm: u32 = if (idx_rdna2) 64 else 32;
                 const idx_bn: u32 = if (idx_rdna2) 128 else 64;
-                const idx_nt: u32 = if (idx_rdna2) 256 else 128;
+                const is_metal_decode = self.k.is_metal and (len_i <= 4 or i_h != 4);
+                const score_grid: [3]u32 = if (is_metal_decode)
+                    .{ (n_vis_max + 255) / 256, len_i, 1 }
+                else
+                    .{ (n_vis_max + idx_bn - 1) / idx_bn, (len_i + idx_bm - 1) / idx_bm, 1 };
+                const idx_nt: u32 = if (self.k.is_metal) 256 else if (idx_rdna2) 256 else 128;
                 try self.device.submitKernelEx(
                     self.q,
                     self.k.qsa_idx_score_gemm,
-                    .{ (n_vis_max + idx_bn - 1) / idx_bn, (len_i + idx_bm - 1) / idx_bm, 1 },
+                    score_grid,
                     .{ idx_nt, 1, 1 },
                     0,
                     std.mem.asBytes(&tka),

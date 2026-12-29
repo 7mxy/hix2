@@ -1502,8 +1502,9 @@ pub const MtpRuntime = struct {
             const topk_len: u32 = if (tail_sample_only) 1 else len_i;
             const topk_grid_len: u32 = if (tail_sample_only) 1 else pad_len_i;
             const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
-            if (topk_len > 4 and !capturing and i_d == 128 and i_h <= 8) {
-                const idx_rdna2 = engine.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
+            const can_split_idx = !rk.k.is_metal or (rk.k.qsa_idx_score_gemm.symbol_ptr != 0 and rk.k.qsa_idx_topk_select.symbol_ptr != 0);
+            if (topk_len > 4 and !capturing and i_d == 128 and i_h <= 8 and can_split_idx) {
+                const idx_rdna2 = !rk.k.is_metal and engine.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
                 const idx_bm: u32 = if (idx_rdna2) 64 else 32;
                 const idx_bn: u32 = if (idx_rdna2) 128 else 64;
                 const prefill_threads: u32 = if (engine.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
@@ -1530,7 +1531,13 @@ pub const MtpRuntime = struct {
                     const n_vis_max: u32 = @min(seq_len_total / i_comp, (tile_pos + tile_m) / i_comp);
                     used_base_scores.* = true;
                     if (n_vis_max > max_sel) {
-                        try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_pipe);
+                        const is_metal_decode = rk.k.is_metal and (tile_m <= 4 or i_h != 4);
+                        const score_grid: [3]u32 = if (is_metal_decode)
+                            .{ (n_vis_max + 255) / 256, tile_m, 1 }
+                        else
+                            .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 };
+                        const score_blk: u32 = if (rk.k.is_metal) 256 else prefill_threads;
+                        try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, score_grid, .{ score_blk, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_pipe);
                     }
                     try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_pipe);
                 }

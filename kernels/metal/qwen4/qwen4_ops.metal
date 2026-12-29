@@ -2968,6 +2968,352 @@ kernel void hix2_qwen4_qsa_idx_topk_f16(
     }
 }
 
+// Split/tiled QSA indexer scoring (`q_idx @ k_comp^T` summed over ReLU heads):
+// - Decode/small-M (`m_tokens <= 4`): grid (ceil(n_vis_max / 256), m_tokens, 1), block 256.
+//   Spreads the 16K..65K compressed-key scan across all 64 M5U GPU cores (~1000 GB/s vs 5 GB/s!).
+// - Prefill (`m_tokens > 4`, Metal 4 NAX, idx_n_heads == 4): grid (ceil(n_vis_max / 64), ceil(m_tokens / 32), 1), block 256.
+//   Uses matmul2d(32, 64, 64) to reuse k_comp across 32 query tokens (32x less DRAM traffic!).
+// Reuses Hix2Qwen4QsaIdxTopkArgs and existing `qsa_scores` scratch (zero ABI/alloc changes).
+kernel void hix2_qwen4_qsa_idx_score_gemm_f16(
+    constant Hix2Qwen4QsaIdxTopkArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    if (args.idx_head_dim != 128u || args.compress_ratio == 0u || args.m_tokens == 0u) return;
+    const bool bidir = (args.max_sel_blocks & HIX2_QSA_IDX_TOPK_BIDIR_BIT) != 0u;
+    const uint32_t n_vis_tot = args.seq_len_total / args.compress_ratio;
+    const uint32_t scratch_stride = n_vis_tot + 1u;
+    const device uint16_t* k_comp = reinterpret_cast<const device uint16_t*>(args.k_comp_va);
+    device uint32_t* scores_base = reinterpret_cast<device uint32_t*>(args.scores_scratch_va);
+
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    if (args.m_tokens <= 4u || args.idx_n_heads != 4u) {
+        const uint32_t t = bg.y;
+        if (t >= args.m_tokens) return;
+        const uint32_t p = (bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t);
+        const uint32_t n_vis = min((p + 1u) / args.compress_ratio, n_vis_tot);
+        const uint32_t b0 = bg.x * 256u;
+        if (b0 >= n_vis) return;
+        const uint32_t b_end = min(b0 + 256u, n_vis);
+        const device uint16_t* q_idx = reinterpret_cast<const device uint16_t*>(args.q_idx_va) +
+            uint64_t(t) * args.idx_n_heads * 128u;
+        device uint32_t* scores_u32 = scores_base + uint64_t(t) * scratch_stride;
+
+        if (args.idx_n_heads == 4u) {
+            float q0[4], q1[4], q2[4], q3[4];
+            const device uint2* q_u2 = reinterpret_cast<const device uint2*>(q_idx);
+            #pragma unroll
+            for (uint32_t h = 0u; h < 4u; ++h) {
+                const uint2 v = q_u2[h * 32u + lane];
+                const half2 lo = as_type<half2>(v.x);
+                const half2 hi = as_type<half2>(v.y);
+                if (h == 0u) { q0[0] = float(lo.x); q0[1] = float(lo.y); q0[2] = float(hi.x); q0[3] = float(hi.y); }
+                else if (h == 1u) { q1[0] = float(lo.x); q1[1] = float(lo.y); q1[2] = float(hi.x); q1[3] = float(hi.y); }
+                else if (h == 2u) { q2[0] = float(lo.x); q2[1] = float(lo.y); q2[2] = float(hi.x); q2[3] = float(hi.y); }
+                else { q3[0] = float(lo.x); q3[1] = float(lo.y); q3[2] = float(hi.x); q3[3] = float(hi.y); }
+            }
+            const device uint2* k_u2 = reinterpret_cast<const device uint2*>(k_comp);
+            uint32_t b = b0 + wave;
+            for (; b + 8u < b_end; b += 16u) {
+                const uint2 kv_a = k_u2[uint64_t(b) * 32u + lane];
+                const uint2 kv_b = k_u2[uint64_t(b + 8u) * 32u + lane];
+                const half2 kla = as_type<half2>(kv_a.x), kha = as_type<half2>(kv_a.y);
+                const float ka0 = float(kla.x), ka1 = float(kla.y), ka2 = float(kha.x), ka3 = float(kha.y);
+                const float da0 = hix2_metal::kir_metal_wave_sum_f32(fma(q0[0], ka0, fma(q0[1], ka1, fma(q0[2], ka2, q0[3] * ka3))));
+                const float da1 = hix2_metal::kir_metal_wave_sum_f32(fma(q1[0], ka0, fma(q1[1], ka1, fma(q1[2], ka2, q1[3] * ka3))));
+                const float da2 = hix2_metal::kir_metal_wave_sum_f32(fma(q2[0], ka0, fma(q2[1], ka1, fma(q2[2], ka2, q2[3] * ka3))));
+                const float da3 = hix2_metal::kir_metal_wave_sum_f32(fma(q3[0], ka0, fma(q3[1], ka1, fma(q3[2], ka2, q3[3] * ka3))));
+                const half2 klb = as_type<half2>(kv_b.x), khb = as_type<half2>(kv_b.y);
+                const float kb0 = float(klb.x), kb1 = float(klb.y), kb2 = float(khb.x), kb3 = float(khb.y);
+                const float db0 = hix2_metal::kir_metal_wave_sum_f32(fma(q0[0], kb0, fma(q0[1], kb1, fma(q0[2], kb2, q0[3] * kb3))));
+                const float db1 = hix2_metal::kir_metal_wave_sum_f32(fma(q1[0], kb0, fma(q1[1], kb1, fma(q1[2], kb2, q1[3] * kb3))));
+                const float db2 = hix2_metal::kir_metal_wave_sum_f32(fma(q2[0], kb0, fma(q2[1], kb1, fma(q2[2], kb2, q2[3] * kb3))));
+                const float db3 = hix2_metal::kir_metal_wave_sum_f32(fma(q3[0], kb0, fma(q3[1], kb1, fma(q3[2], kb2, q3[3] * kb3))));
+                if (lane == 0u) {
+                    const float sa = max(da0, 0.0f) + max(da1, 0.0f) + max(da2, 0.0f) + max(da3, 0.0f);
+                    const float sb = max(db0, 0.0f) + max(db1, 0.0f) + max(db2, 0.0f) + max(db3, 0.0f);
+                    scores_u32[b] = q4_nonneg_f32_to_u32(sa * args.idx_scale);
+                    scores_u32[b + 8u] = q4_nonneg_f32_to_u32(sb * args.idx_scale);
+                }
+            }
+            for (; b < b_end; b += 8u) {
+                const uint2 kv = k_u2[uint64_t(b) * 32u + lane];
+                const half2 klo = as_type<half2>(kv.x), khi = as_type<half2>(kv.y);
+                const float k0 = float(klo.x), k1 = float(klo.y), k2 = float(khi.x), k3 = float(khi.y);
+                const float d0 = hix2_metal::kir_metal_wave_sum_f32(fma(q0[0], k0, fma(q0[1], k1, fma(q0[2], k2, q0[3] * k3))));
+                const float d1 = hix2_metal::kir_metal_wave_sum_f32(fma(q1[0], k0, fma(q1[1], k1, fma(q1[2], k2, q1[3] * k3))));
+                const float d2 = hix2_metal::kir_metal_wave_sum_f32(fma(q2[0], k0, fma(q2[1], k1, fma(q2[2], k2, q2[3] * k3))));
+                const float d3 = hix2_metal::kir_metal_wave_sum_f32(fma(q3[0], k0, fma(q3[1], k1, fma(q3[2], k2, q3[3] * k3))));
+                if (lane == 0u) {
+                    const float sum_relu = max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f);
+                    scores_u32[b] = q4_nonneg_f32_to_u32(sum_relu * args.idx_scale);
+                }
+            }
+        } else {
+            for (uint32_t b = b0 + wave; b < b_end; b += 8u) {
+                const device uint16_t* k_row = k_comp + uint64_t(b) * 128u;
+                float sum_relu = 0.0f;
+                for (uint32_t h = 0u; h < args.idx_n_heads; ++h) {
+                    const device uint16_t* q_row = q_idx + uint64_t(h) * 128u;
+                    float dot = 0.0f;
+                    for (uint32_t i = lane; i < 128u; i += 32u) {
+                        dot = fma(hix2_h_bits2f(q_row[i]), hix2_h_bits2f(k_row[i]), dot);
+                    }
+                    dot = hix2_metal::kir_metal_wave_sum_f32(dot);
+                    if (dot > 0.0f) sum_relu += dot;
+                }
+                if (lane == 0u) scores_u32[b] = q4_nonneg_f32_to_u32(sum_relu * args.idx_scale);
+            }
+        }
+        return;
+    }
+
+    const uint32_t m0 = bg.y * 32u;
+    const uint32_t b0 = bg.x * 64u;
+    if (m0 >= args.m_tokens || b0 >= n_vis_tot) return;
+    const uint32_t t_hi = min(m0 + 32u, args.m_tokens);
+    const uint32_t p_hi = (bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t_hi - 1u);
+    const uint32_t n_vis_tile = min((p_hi + 1u) / args.compress_ratio, n_vis_tot);
+    if (b0 >= n_vis_tile) return;
+
+#if HIX2_METAL_HAS_NAX
+    // Peak TG: tg_q(4K) + tg_k(8K) + tg_s(8K) = 20 KiB <= 32 KiB.
+    threadgroup half tg_q[32 * 64];
+    threadgroup half tg_k[64 * 64];
+    threadgroup float tg_s[32 * 64];
+
+    using IdxSpec = hix2_metal::KirMetalNaxTileSpec<32, 64, 64, 8, half, half, float, false, true, true, 1, 0>;
+    using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    IdxSpec::op_type op;
+    auto cT = op.get_destination_cooperative_tensor<IdxSpec::tg_tensor_a, IdxSpec::tg_tensor_b, float>();
+
+    const device uint16_t* q_base = reinterpret_cast<const device uint16_t*>(args.q_idx_va);
+    const uint32_t qr = tid >> 3;         // 0..31
+    const uint32_t kc = (tid & 7u) << 3;  // 0, 8, ..., 56
+    const uint32_t q_t = m0 + qr;
+    const bool q_ok = (q_t < args.m_tokens);
+    const uint32_t k_r0 = b0 + qr;
+    const uint32_t k_r1 = b0 + qr + 32u;
+    const bool k_ok0 = (k_r0 < n_vis_tile);
+    const bool k_ok1 = (k_r1 < n_vis_tile);
+
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    #pragma unroll
+    for (uint32_t h = 0u; h < 4u; ++h) {
+        IdxSpec::zero_coop_tensor(cT);
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 2u; ++ks) {
+            const uint32_t d_off = ks * 64u + kc;
+            reinterpret_cast<threadgroup uint4*>(tg_q)[tid] = q_ok
+                ? *reinterpret_cast<const device uint4*>(q_base + (uint64_t(q_t) * 4u + h) * 128u + d_off)
+                : uint4(0u);
+            reinterpret_cast<threadgroup uint4*>(tg_k)[tid] = k_ok0
+                ? *reinterpret_cast<const device uint4*>(k_comp + uint64_t(k_r0) * 128u + d_off)
+                : uint4(0u);
+            reinterpret_cast<threadgroup uint4*>(tg_k)[tid + 256u] = k_ok1
+                ? *reinterpret_cast<const device uint4*>(k_comp + uint64_t(k_r1) * 128u + d_off)
+                : uint4(0u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            TgMat tQ(tg_q, metal::dextents<int32_t, 2>(64, 32), metal::array<int32_t, 2>{1, 64});
+            TgMat tK(tg_k, metal::dextents<int32_t, 2>(64, 64), metal::array<int32_t, 2>{1, 64});
+            op.run(tQ, tK, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        IdxSpec::store_tg(cT, tg_s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            acc[e] += max(tg_s[e * 256u + tid], 0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const uint32_t idx = e * 256u + tid;
+        const uint32_t tm = idx >> 6;
+        const uint32_t bn = idx & 63u;
+        const uint32_t t = m0 + tm;
+        const uint32_t b = b0 + bn;
+        if (t < args.m_tokens) {
+            const uint32_t p = (bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t);
+            const uint32_t n_vis = min((p + 1u) / args.compress_ratio, n_vis_tot);
+            if (b < n_vis) {
+                scores_base[uint64_t(t) * scratch_stride + b] = q4_nonneg_f32_to_u32(acc[e] * args.idx_scale);
+            }
+        }
+    }
+#else
+    // Metal 3.2 fallback (scalar 4-head scoring over the 32x64 tile).
+    const device uint2* k_u2 = reinterpret_cast<const device uint2*>(k_comp);
+    const device uint2* q_u2_base = reinterpret_cast<const device uint2*>(args.q_idx_va);
+    const uint32_t b_end = min(b0 + 64u, n_vis_tile);
+    for (uint32_t t = m0; t < t_hi; ++t) {
+        const uint32_t p = (bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t);
+        const uint32_t n_vis = min((p + 1u) / args.compress_ratio, n_vis_tot);
+        const uint32_t tb_end = min(b_end, n_vis);
+        if (b0 >= tb_end) continue;
+        const device uint2* q_u2 = q_u2_base + uint64_t(t) * 4u * 32u;
+        device uint32_t* scores_u32 = scores_base + uint64_t(t) * scratch_stride;
+        float q0[4], q1[4], q2[4], q3[4];
+        #pragma unroll
+        for (uint32_t h = 0u; h < 4u; ++h) {
+            const uint2 v = q_u2[h * 32u + lane];
+            const half2 lo = as_type<half2>(v.x), hi = as_type<half2>(v.y);
+            if (h == 0u) { q0[0] = float(lo.x); q0[1] = float(lo.y); q0[2] = float(hi.x); q0[3] = float(hi.y); }
+            else if (h == 1u) { q1[0] = float(lo.x); q1[1] = float(lo.y); q1[2] = float(hi.x); q1[3] = float(hi.y); }
+            else if (h == 2u) { q2[0] = float(lo.x); q2[1] = float(lo.y); q2[2] = float(hi.x); q2[3] = float(hi.y); }
+            else { q3[0] = float(lo.x); q3[1] = float(lo.y); q3[2] = float(hi.x); q3[3] = float(hi.y); }
+        }
+        for (uint32_t b = b0 + wave; b < tb_end; b += 8u) {
+            const uint2 kv = k_u2[uint64_t(b) * 32u + lane];
+            const half2 klo = as_type<half2>(kv.x), khi = as_type<half2>(kv.y);
+            const float k0 = float(klo.x), k1 = float(klo.y), k2 = float(khi.x), k3 = float(khi.y);
+            const float d0 = hix2_metal::kir_metal_wave_sum_f32(fma(q0[0], k0, fma(q0[1], k1, fma(q0[2], k2, q0[3] * k3))));
+            const float d1 = hix2_metal::kir_metal_wave_sum_f32(fma(q1[0], k0, fma(q1[1], k1, fma(q1[2], k2, q1[3] * k3))));
+            const float d2 = hix2_metal::kir_metal_wave_sum_f32(fma(q2[0], k0, fma(q2[1], k1, fma(q2[2], k2, q2[3] * k3))));
+            const float d3 = hix2_metal::kir_metal_wave_sum_f32(fma(q3[0], k0, fma(q3[1], k1, fma(q3[2], k2, q3[3] * k3))));
+            if (lane == 0u) {
+                const float sum_relu = max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f);
+                scores_u32[b] = q4_nonneg_f32_to_u32(sum_relu * args.idx_scale);
+            }
+        }
+    }
+#endif
+}
+
+// Radix top-K selection over precomputed `scores_scratch_va` (uint4-vectorized, early-exit).
+// Grid: (m_tokens, 1, 1), Block: (256, 1, 1).
+kernel void hix2_qwen4_qsa_idx_topk_select_f16(
+    constant Hix2Qwen4QsaIdxTopkArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint32_t t = bg.x;
+    if (t >= args.m_tokens || args.idx_head_dim != 128u || args.compress_ratio == 0u) return;
+
+    const bool bidir = (args.max_sel_blocks & HIX2_QSA_IDX_TOPK_BIDIR_BIT) != 0u;
+    const uint32_t max_sel = args.max_sel_blocks & ~HIX2_QSA_IDX_TOPK_BIDIR_BIT;
+    const uint32_t p = (bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t);
+    const uint32_t n_vis_q = (p + 1u) / args.compress_ratio;
+    const uint32_t n_vis_tot = args.seq_len_total / args.compress_ratio;
+    const uint32_t n_vis = min(n_vis_q, n_vis_tot);
+
+    device uint32_t* sel_blocks = reinterpret_cast<device uint32_t*>(args.sel_blocks_va) + uint64_t(t) * max_sel;
+    device uint32_t* sel_counts = reinterpret_cast<device uint32_t*>(args.sel_counts_va);
+
+    if (n_vis <= max_sel) {
+        for (uint32_t b = tid; b < n_vis; b += 256u) {
+            sel_blocks[b] = b;
+        }
+        if (tid == 0u) sel_counts[t] = n_vis;
+        return;
+    }
+
+    threadgroup atomic_uint s_hist_at[256];
+    threadgroup uint32_t s_scan[256];
+    threadgroup uint32_t s_prefix_ok;
+    threadgroup uint32_t s_thresh;
+
+    const uint32_t scratch_stride = n_vis_tot + 1u;
+    const device uint32_t* scores_u32 = reinterpret_cast<const device uint32_t*>(args.scores_scratch_va) +
+        uint64_t(t) * scratch_stride;
+    const bool aligned_u4 = ((reinterpret_cast<uint64_t>(scores_u32) & 15ull) == 0ull);
+    const uint32_t n_vec = aligned_u4 ? (n_vis >> 2) : 0u;
+    const uint32_t tail_start = n_vec << 2;
+    const device uint4* scores_u4 = reinterpret_cast<const device uint4*>(scores_u32);
+
+    if (tid == 0u) {
+        s_prefix_ok = 0u;
+        s_thresh = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t rem_k = max_sel;
+    uint32_t prefix = 0u;
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint32_t shift = uint32_t((3 - pass) * 8);
+        const uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8u));
+        atomic_store_explicit(&s_hist_at[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint32_t vi = tid; vi < n_vec; vi += 256u) {
+            const uint4 kv = scores_u4[vi];
+            if ((kv.x & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[(kv.x >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            if ((kv.y & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[(kv.y >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            if ((kv.z & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[(kv.z >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            if ((kv.w & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[(kv.w >> shift) & 0xFFu], 1u, memory_order_relaxed);
+        }
+        for (uint32_t i = tail_start + tid; i < n_vis; i += 256u) {
+            const uint32_t key = scores_u32[i];
+            if ((key & mask) == prefix) {
+                atomic_fetch_add_explicit(&s_hist_at[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint32_t rev_bkt = 255u - tid;
+        const uint32_t c = atomic_load_explicit(&s_hist_at[rev_bkt], memory_order_relaxed);
+        uint32_t total = 0u;
+        const uint32_t exc = hix2_metal::kir_metal_block_exc_scan_u32<256>(c, tid, s_scan, &total);
+        const uint32_t inc = exc + c;
+        if (exc < rem_k && inc >= rem_k) {
+            s_thresh = prefix | (rev_bkt << shift);
+            s_prefix_ok = rem_k - exc;
+        } else if (tid == 255u && inc < rem_k) {
+            s_thresh = prefix;
+            s_prefix_ok = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = s_thresh;
+        rem_k = s_prefix_ok;
+        if (rem_k == 0u) break;
+    }
+
+    const uint32_t thresh = s_thresh;
+    uint32_t local_gt = 0u;
+    uint32_t local_eq = 0u;
+    for (uint32_t vi = tid; vi < n_vec; vi += 256u) {
+        const uint4 kv = scores_u4[vi];
+        if (kv.x > thresh) ++local_gt; else if (kv.x == thresh) ++local_eq;
+        if (kv.y > thresh) ++local_gt; else if (kv.y == thresh) ++local_eq;
+        if (kv.z > thresh) ++local_gt; else if (kv.z == thresh) ++local_eq;
+        if (kv.w > thresh) ++local_gt; else if (kv.w == thresh) ++local_eq;
+    }
+    for (uint32_t i = tail_start + tid; i < n_vis; i += 256u) {
+        const uint32_t k = scores_u32[i];
+        if (k > thresh) ++local_gt;
+        else if (k == thresh) ++local_eq;
+    }
+    uint32_t total_gt = 0u;
+    uint32_t total_eq = 0u;
+    uint32_t gt_pos = hix2_metal::kir_metal_block_exc_scan_u32<256>(local_gt, tid, s_scan, &total_gt);
+    uint32_t eq_pos = total_gt + hix2_metal::kir_metal_block_exc_scan_u32<256>(local_eq, tid, s_scan, &total_eq);
+    if (tid == 0u) sel_counts[t] = min(total_gt + total_eq, max_sel);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint32_t vi = tid; vi < n_vec; vi += 256u) {
+        const uint4 kv = scores_u4[vi];
+        const uint32_t base_i = vi << 2;
+        if (kv.x > thresh) { if (gt_pos < max_sel) sel_blocks[gt_pos++] = base_i + 0u; }
+        else if (kv.x == thresh) { if (eq_pos < max_sel) sel_blocks[eq_pos++] = base_i + 0u; }
+        if (kv.y > thresh) { if (gt_pos < max_sel) sel_blocks[gt_pos++] = base_i + 1u; }
+        else if (kv.y == thresh) { if (eq_pos < max_sel) sel_blocks[eq_pos++] = base_i + 1u; }
+        if (kv.z > thresh) { if (gt_pos < max_sel) sel_blocks[gt_pos++] = base_i + 2u; }
+        else if (kv.z == thresh) { if (eq_pos < max_sel) sel_blocks[eq_pos++] = base_i + 2u; }
+        if (kv.w > thresh) { if (gt_pos < max_sel) sel_blocks[gt_pos++] = base_i + 3u; }
+        else if (kv.w == thresh) { if (eq_pos < max_sel) sel_blocks[eq_pos++] = base_i + 3u; }
+    }
+    for (uint32_t i = tail_start + tid; i < n_vis; i += 256u) {
+        const uint32_t k = scores_u32[i];
+        if (k > thresh) {
+            if (gt_pos < max_sel) sel_blocks[gt_pos++] = i;
+        } else if (k == thresh) {
+            if (eq_pos < max_sel) sel_blocks[eq_pos++] = i;
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 6. MoE Router & Combine
 // -----------------------------------------------------------------------------

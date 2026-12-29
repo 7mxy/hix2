@@ -7351,7 +7351,9 @@ pub fn submitLayerQsa(
 
             const seq_len_total_i: u32 = it.pos_start + len_i;
             if (qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) {
-                const use_tiled_score_gemm = !rk.k.is_metal and len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8;
+                const use_metal_split_idx = rk.k.is_metal and graph_cap == null and i_d == 128 and i_h <= 8 and
+                    rk.k.qsa_idx_score_gemm.symbol_ptr != 0 and rk.k.qsa_idx_topk_select.symbol_ptr != 0;
+                const use_tiled_score_gemm = (!rk.k.is_metal and len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8) or use_metal_split_idx;
                 if (!use_tiled_score_gemm) {
                     const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
                     if (graph_cap == null and pad_len_i > q_tile_cap) {
@@ -7418,8 +7420,10 @@ pub fn submitLayerQsa(
             }
         }
 
-        if (!rk.k.is_metal and graph_cap == null and i_d == 128 and i_h <= 8) {
-            const idx_rdna2 = self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
+        const run_split_idx = graph_cap == null and i_d == 128 and i_h <= 8 and
+            (!rk.k.is_metal or (rk.k.qsa_idx_score_gemm.symbol_ptr != 0 and rk.k.qsa_idx_topk_select.symbol_ptr != 0));
+        if (run_split_idx) {
+            const idx_rdna2 = !rk.k.is_metal and self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
             const idx_bm: u32 = if (idx_rdna2) 64 else 32;
             const idx_bn: u32 = if (idx_rdna2) 128 else 64;
             const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
@@ -7427,7 +7431,8 @@ pub fn submitLayerQsa(
                 const toff: u64 = self.batch_tok_offs[bi];
                 const len_i: u32 = @intCast(it.tokens.len);
                 const seq_len_total_i: u32 = it.pos_start + len_i;
-                if (len_i <= 4 or !qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) continue;
+                if (!qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) continue;
+                if (!rk.k.is_metal and len_i <= 4) continue;
                 const r_sl = &rk.slots[it.sl.slot_idx];
                 var q_off: u32 = 0;
                 while (q_off < len_i) : (q_off += q_tile_cap) {
@@ -7454,11 +7459,17 @@ pub fn submitLayerQsa(
                     else
                         @min(seq_len_total_i / i_comp, (tile_pos + tile_m) / i_comp);
                     if (n_vis_max > max_sel) {
+                        const is_metal_decode = rk.k.is_metal and (tile_m <= 4 or i_h != 4);
+                        const score_grid: [3]u32 = if (is_metal_decode)
+                            .{ (n_vis_max + 255) / 256, tile_m, 1 }
+                        else
+                            .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 };
+                        const score_blk: u32 = if (rk.k.is_metal) 256 else prefill_threads;
                         try self.device.submitKernelEx(
                             rk.q,
                             rk.k.qsa_idx_score_gemm,
-                            .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 },
-                            .{ prefill_threads, 1, 1 },
+                            score_grid,
+                            .{ score_blk, 1, 1 },
                             0,
                             std.mem.asBytes(&tka),
                             null,

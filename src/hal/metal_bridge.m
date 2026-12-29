@@ -50,6 +50,7 @@ struct Hix2MetalContext {
     uint32_t res_set_dirty;
     void* ev_listener_ref; // retained MTLSharedEventListener*
     dispatch_queue_t ev_queue;
+    dispatch_group_t ev_group;
     Hix2MetalBufEntry* bufs;
     size_t num_bufs;
     size_t cap_bufs;
@@ -289,12 +290,15 @@ static int commit_open_queue_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q,
                     atomic_store_explicit(&s->pending, 1, memory_order_release);
                     pthread_mutex_unlock(&s->mu);
                     MTLSharedEventListener* listener = (__bridge MTLSharedEventListener*)ctx->ev_listener_ref;
+                    dispatch_group_t ev_grp = ctx->ev_group;
+                    if (ev_grp != nil) dispatch_group_enter(ev_grp);
                     [ev4 notifyListener:listener atValue:target block:^(id<MTLSharedEvent> _Nonnull e, uint64_t v) {
                         (void)e; (void)v;
                         pthread_mutex_lock(&s->mu);
                         atomic_store_explicit(&s->pending, 0, memory_order_release);
                         pthread_cond_broadcast(&s->cv);
                         pthread_mutex_unlock(&s->mu);
+                        if (ev_grp != nil) dispatch_group_leave(ev_grp);
                     }];
                 } else {
                     wait_mtl4_idle_locked(q);
@@ -361,6 +365,7 @@ Hix2MetalContext* hix2_metal_create(Hix2MetalDeviceInfo* out_info) {
                     ctx->res_set_ref = (void*)CFBridgingRetain(rs);
                     ctx->res_set_dirty = 0;
                     ctx->ev_queue = dispatch_queue_create("hix2.metal4.ev", DISPATCH_QUEUE_SERIAL);
+                    ctx->ev_group = dispatch_group_create();
                     MTLSharedEventListener* listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:ctx->ev_queue];
                     ctx->ev_listener_ref = (void*)CFBridgingRetain(listener);
                     ctx->has_metal4 = 1u;
@@ -420,6 +425,10 @@ void hix2_metal_destroy(Hix2MetalContext* ctx) {
                 release_cf_slot(&ctx->queues[i].cmd_queue_ref);
                 ctx->queues[i].active = 0;
             }
+        }
+        if (ctx->ev_group != nil) {
+            dispatch_group_wait(ctx->ev_group, DISPATCH_TIME_FOREVER);
+            ctx->ev_group = nil;
         }
         release_cf_slot(&ctx->res_set_ref);
         release_cf_slot(&ctx->ev_listener_ref);
@@ -1486,12 +1495,15 @@ int32_t hix2_metal_replay_ops(
                         atomic_store_explicit(&sig->err, 0, memory_order_release);
                         atomic_store_explicit(&sig->pending, 1, memory_order_release);
                         MTLSharedEventListener* listener = (__bridge MTLSharedEventListener*)ctx->ev_listener_ref;
+                        dispatch_group_t ev_grp = ctx->ev_group;
+                        if (ev_grp != nil) dispatch_group_enter(ev_grp);
                         [ev4 notifyListener:listener atValue:next_ev block:^(id<MTLSharedEvent> _Nonnull e, uint64_t v) {
                             (void)e; (void)v;
                             pthread_mutex_lock(&sig->mu);
                             atomic_store_explicit(&sig->pending, 0, memory_order_release);
                             pthread_cond_broadcast(&sig->cv);
                             pthread_mutex_unlock(&sig->mu);
+                            if (ev_grp != nil) dispatch_group_leave(ev_grp);
                         }];
                     }
                     id<MTL4CommandBuffer> cbs[1] = { cb4 };

@@ -102,6 +102,7 @@ pub const Hi2V7Kernels = struct {
     gemv_v6_tri: hal.KernelDesc,
     gemv_v6_p3sum: hal.KernelDesc,
     gemv_plain8: hal.KernelDesc,
+    gemv_plain8_swiglu_f32: ?hal.KernelDesc = null,
     gemm_w4nl_perm: hal.KernelDesc,
     gemm_mxfp_e2m1_k2: hal.KernelDesc,
     gemm_mxfp_e2m1_k3: hal.KernelDesc,
@@ -215,6 +216,7 @@ pub const Hi2V7Kernels = struct {
         const moe_gemv_pair_unrot128_p3tri = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri") catch null else null;
         const moe_gemv_pair_fwht_unrot128 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_fwht_unrot128") catch null else null;
         const moe_gemv_pair_f32 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_f32") catch null else null;
+        const gemv_plain8_swiglu_f32 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_plain8_swiglu_f32") catch null else null;
         const moe_gemm_sorted_sdot4_bm32 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32") catch null else null;
         const moe_gemm_sorted_sdot4_bm32_unrot128 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128") catch null else null;
         const moe_gemm_sorted_sdot4_bm32_p3tri = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_p3tri") catch null else null;
@@ -248,6 +250,7 @@ pub const Hi2V7Kernels = struct {
             .gemv_v6_tri = try device.getKernel(v7_mod, "hix2_v7_gemv_v6_tri"),
             .gemv_v6_p3sum = try device.getKernel(v7_mod, "hix2_v7_gemv_v6_p3sum"),
             .gemv_plain8 = try device.getKernel(v7_mod, "hix2_v7_gemv_plain8"),
+            .gemv_plain8_swiglu_f32 = gemv_plain8_swiglu_f32,
             .gemm_w4nl_perm = try device.getKernel(v7_mod, "hix2_v7_gemm_w4nl_perm"),
             .gemm_mxfp_e2m1_k2 = try device.getKernel(v7_mod, "hix2_v7_gemm_mxfp_e2m1_k2"),
             .gemm_mxfp_e2m1_k3 = try device.getKernel(v7_mod, "hix2_v7_gemm_mxfp_e2m1_k3"),
@@ -1176,7 +1179,7 @@ pub fn launchMatmulWithScratch(
             if (use_gemv) {
                 grid = .{ mat.rows / 16, mc, 1 };
                 block = if (k.is_metal and mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8)
-                    .{ if (mat.rows >= 65536) 64 else if (mat.rows >= 4096 or mat.cols >= 6144) 128 else 256, 1, 1 }
+                    .{ if (mat.rows >= 8192) 64 else if (mat.rows >= 4096 or mat.cols >= 6144) 128 else 256, 1, 1 }
                 else
                     .{ 32, 1, 1 };
             } else if (use_nax_p8) {

@@ -2196,9 +2196,11 @@ pub const ModelFootprint = struct {
     dense_bytes: usize,
     layer_geoms: []expert_pager.Ds41LayerGeom,
     experts_resident_bytes: usize,
+    fitq2_compact_expert_bytes: []usize = &.{},
 
     pub fn deinit(self: *const ModelFootprint, allocator: std.mem.Allocator) void {
         allocator.free(self.layer_geoms);
+        if (self.fitq2_compact_expert_bytes.len > 0) allocator.free(self.fitq2_compact_expert_bytes);
     }
 
     pub fn nonMoeBytes(self: *const ModelFootprint) usize {
@@ -2208,7 +2210,13 @@ pub const ModelFootprint = struct {
     pub fn fitq2Placement(self: *const ModelFootprint, vram_budget_mb: usize) !fitq2_experts.StaticPlacement {
         var page_bytes_sum: usize = 0;
         for (self.layer_geoms) |g| page_bytes_sum = try std.math.add(usize, page_bytes_sum, g.slot_stride_bytes);
-        return fitq2_experts.staticPlacementForLayerBytes(self.layer_geoms.len, page_bytes_sum, self.tp_plan.n_experts_local, .{ .vram_budget_mb = vram_budget_mb });
+        const baseline = try fitq2_experts.staticPlacementForLayerBytes(self.layer_geoms.len, page_bytes_sum, self.tp_plan.n_experts_local, .{ .vram_budget_mb = vram_budget_mb });
+        if (self.fitq2_compact_expert_bytes.len > 0) {
+            if (try fitq2_experts.CompactPlacement.fromTotals(self.fitq2_compact_expert_bytes, page_bytes_sum, baseline)) |compact| {
+                return compact;
+            }
+        }
+        return baseline;
     }
 
     pub fn fitq2StageBytes(self: *const ModelFootprint, vram_budget_mb: usize) !usize {
@@ -2281,6 +2289,18 @@ fn resolveEffectiveModelConfig(
 /// Footprint for any DS4.1 checkpoint; FITQ2 sizes from its headers (no payload reads):
 /// dense plans and exact tensors per layer, F16-decoded embed and head rows, the FITQ2 Engram
 /// WKV shard plus its gate, and the largest routed-expert page per layer (slot stride).
+const Fitq2HeatOrder = []const []const u32;
+
+fn loadFitq2HeatOrder(allocator: std.mem.Allocator, io: std.Io, num_layers: usize) !?std.json.Parsed(Fitq2HeatOrder) {
+    const path = util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER") orelse return null;
+    const json = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024));
+    defer allocator.free(json);
+    const parsed = try std.json.parseFromSlice(Fitq2HeatOrder, allocator, json, .{});
+    errdefer parsed.deinit();
+    if (parsed.value.len != num_layers) return error.InvalidFitq2ExpertOrder;
+    return parsed;
+}
+
 pub fn measureModelFootprintIo(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2311,6 +2331,18 @@ pub fn measureModelFootprintIo(
 
     const layer_geoms = try allocator.alloc(expert_pager.Ds41LayerGeom, mc.num_hidden_layers);
     errdefer allocator.free(layer_geoms);
+    const compact_enabled = fitq2_experts.compactResidencyEnabled();
+    const compact_totals: []usize = if (compact_enabled and plan.n_experts_local > 0)
+        try allocator.alloc(usize, plan.n_experts_local)
+    else
+        &.{};
+    errdefer if (compact_totals.len > 0) allocator.free(compact_totals);
+    if (compact_totals.len > 0) @memset(compact_totals, 0);
+    const heat_order = if (compact_enabled)
+        try loadFitq2HeatOrder(allocator, io, mc.num_hidden_layers)
+    else
+        null;
+    defer if (heat_order) |order| order.deinit();
     const has_engram_cfg = !allow_no_engram and (mc.engram_layer_mask != 0 or mc.engram_layer_ids_len > 0);
     const hc = @max(mc.hc_count, 4);
     var dense_b: usize = 0;
@@ -2328,6 +2360,13 @@ pub fn measureModelFootprintIo(
         }
         var lp = try fitq2_experts.LayerPlan.resolve(allocator, fsrc, &mc, plan, l);
         defer lp.deinit();
+        if (compact_enabled) {
+            if (heat_order) |order| try lp.stageByHeat(order.value[li]);
+            if (lp.experts.len != compact_totals.len) return error.InvalidFitq2ExpertPlacement;
+            for (lp.experts, compact_totals) |expert, *total| {
+                total.* = try std.math.add(usize, total.*, try expert_pager.computeFitqExpertSlabBytes(expert.layout()));
+            }
+        }
         const page = try lp.pageBytes();
         layer_geoms[li] = .{ .slot_stride_bytes = page, .total_expert_bytes = page * plan.n_experts_local };
         dense_b += lp.bankBytes();
@@ -2342,6 +2381,7 @@ pub fn measureModelFootprintIo(
         .dense_bytes = dense_b,
         .layer_geoms = layer_geoms,
         .experts_resident_bytes = exp_b,
+        .fitq2_compact_expert_bytes = compact_totals,
     };
 }
 
@@ -2793,15 +2833,10 @@ pub fn loadFromPathEx(
     };
     var fitq2_expert_vram: usize = 0;
     if (qmode == .fitq2) {
-        const HeatOrder = []const []const u32;
-        var heat_order: ?std.json.Parsed(HeatOrder) = null;
+        const heat_order = try loadFitq2HeatOrder(allocator, io, fitq2_expert_plans.len);
         defer if (heat_order) |order| order.deinit();
-        if (util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER")) |path| {
-            const json = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024));
-            defer allocator.free(json);
-            heat_order = try std.json.parseFromSlice(HeatOrder, allocator, json, .{});
-            if (heat_order.?.value.len != fitq2_expert_plans.len) return error.InvalidFitq2ExpertOrder;
-            if (tp_rank == 0) try out_log.print("[dsv41-fitq2] preferring hot experts for static VRAM placement\n", .{});
+        if (heat_order != null and tp_rank == 0) {
+            try out_log.print("[dsv41-fitq2] preferring hot experts for static VRAM placement\n", .{});
         }
 
         const page_bytes = try allocator.alloc(usize, fitq2_expert_plans.len);
@@ -5049,4 +5084,52 @@ test "deepseek41 hi2DescCidMaskBit tracks uniform SoA CIDs and fallback sentinel
     var oob = d;
     oob.uniform_cid = 63;
     try std.testing.expectEqual(@as(u64, 1) << 63, hi2DescCidMaskBit(oob));
+}
+
+test "deepseek41 ModelFootprint.fitq2StageBytes accounts for compact residency placement" {
+    const t = std.testing;
+    const mib: usize = 1024 * 1024;
+    var geoms = [_]expert_pager.Ds41LayerGeom{
+        .{ .slot_stride_bytes = mib, .total_expert_bytes = 4 * mib },
+        .{ .slot_stride_bytes = mib, .total_expert_bytes = 4 * mib },
+    };
+    const base_fp: ModelFootprint = .{
+        .mc = .{},
+        .quant_mode = .fitq2,
+        .tp_plan = .{
+            .tp_world = 1,
+            .tp_rank = 0,
+            .n_heads_local = 0,
+            .head_start = 0,
+            .o_groups_local = 0,
+            .o_group_start = 0,
+            .shared_active = false,
+            .shared_sharded = false,
+            .shared_inter_local = 0,
+            .shared_inter_start = 0,
+            .moe_is_ep = false,
+            .n_experts_local = 4,
+            .moe_inter_local = 0,
+            .moe_inter_start = 0,
+        },
+        .globals_bytes = 0,
+        .dense_bytes = 0,
+        .layer_geoms = &geoms,
+        .experts_resident_bytes = 8 * mib,
+    };
+    // Budget 4 MiB fits 2 un-compacted slots/layer (2 * 2 MiB), leaving 2 cold experts/layer.
+    const uncompacted_p = try base_fp.fitq2Placement(4);
+    try t.expectEqual(@as(u32, 2), uncompacted_p.vram_slots);
+    const uncompacted_stage = try base_fp.fitq2StageBytes(4);
+
+    // Compact totals: 2 MiB regular slot + e0 (1 MiB) + e1 (1 MiB) = 4 MiB => 3 resident slots/layer, 1 cold.
+    var compact_totals = [_]usize{ mib, mib, 2 * mib, 2 * mib };
+    var compact_fp = base_fp;
+    compact_fp.fitq2_compact_expert_bytes = &compact_totals;
+    const compact_p = try compact_fp.fitq2Placement(4);
+    try t.expectEqual(@as(u32, 3), compact_p.vram_slots);
+    try t.expectEqual(@as(usize, 2 * mib), compact_p.ram_bytes);
+    const compact_stage = try compact_fp.fitq2StageBytes(4);
+    try t.expect(compact_stage < uncompacted_stage);
+    try t.expectEqual(uncompacted_stage - 2 * mib, compact_stage);
 }

@@ -28,6 +28,28 @@ pub const CompactPlacement = struct {
         allocator.free(self.expert_sizes);
     }
 
+    /// Shared compact-residency math for both the loader and footprint estimator.
+    /// `prefix_totals[e]` is the sum of expert `e`'s slab bytes across all layers in placement order.
+    pub fn fromTotals(
+        prefix_totals: []const usize,
+        max_slots_bytes: usize,
+        baseline: StaticPlacement,
+    ) !?StaticPlacement {
+        const count = prefix_totals.len;
+        if (count == 0 or baseline.vram_slots >= count) return null;
+        var used_bytes = max_slots_bytes;
+        var prefix_len: usize = 0;
+        while (prefix_len + 1 < count) : (prefix_len += 1) {
+            const next_bytes = try std.math.add(usize, used_bytes, prefix_totals[prefix_len]);
+            if (next_bytes > baseline.vram_bytes) break;
+            used_bytes = next_bytes;
+        }
+        const slots = prefix_len + 1;
+        if (slots <= baseline.vram_slots) return null;
+        const ram_bytes = try std.math.mul(usize, count - slots, max_slots_bytes);
+        return .{ .vram_slots = @intCast(slots), .vram_bytes = used_bytes, .ram_bytes = ram_bytes };
+    }
+
     pub fn withinStaticBudget(
         allocator: std.mem.Allocator,
         plans: []const LayerPlan,
@@ -39,31 +61,24 @@ pub const CompactPlacement = struct {
         if (baseline.vram_slots >= count) return null;
         const sizes = try allocator.alloc(usize, try std.math.mul(usize, plans.len, count));
         defer allocator.free(sizes);
+        const totals = try allocator.alloc(usize, count);
+        defer allocator.free(totals);
+        @memset(totals, 0);
         var max_slots_bytes: usize = 0;
         for (plans, page_sizes, 0..) |plan, stride, li| {
             if (plan.experts.len != count) return error.InvalidFitq2ExpertPlacement;
             max_slots_bytes = try std.math.add(usize, max_slots_bytes, stride);
-            for (plan.experts, sizes[li * count ..][0..count]) |expert, *size| {
+            for (plan.experts, sizes[li * count ..][0..count], totals) |expert, *size, *total| {
                 size.* = try pager_mod.computeFitqExpertSlabBytes(expert.layout());
                 if (size.* > stride) return error.InvalidFitq2ExpertPlacement;
+                total.* = try std.math.add(usize, total.*, size.*);
             }
         }
 
         // Keep one regular slot per layer and pack the leading experts together.
         // The fixed budget already covers that regular slot on every layer.
-        var used_bytes = max_slots_bytes;
-        var prefix_len: usize = 0;
-        while (prefix_len + 1 < count) : (prefix_len += 1) {
-            var next_bytes = used_bytes;
-            for (0..plans.len) |li| {
-                next_bytes = try std.math.add(usize, next_bytes, sizes[li * count + prefix_len]);
-            }
-            if (next_bytes > baseline.vram_bytes) break;
-            used_bytes = next_bytes;
-        }
-        const slots = prefix_len + 1;
-        if (slots <= baseline.vram_slots) return null;
-        const ram_bytes = try std.math.mul(usize, count - slots, max_slots_bytes);
+        const placement = (try fromTotals(totals, max_slots_bytes, baseline)) orelse return null;
+        const prefix_len: usize = placement.vram_slots - 1;
         const packed_sizes = try allocator.alloc(usize, try std.math.mul(usize, plans.len, prefix_len));
         errdefer allocator.free(packed_sizes);
         const prefix = try allocator.alloc([]const usize, plans.len);
@@ -73,7 +88,7 @@ pub const CompactPlacement = struct {
             layer.* = row;
         }
         return .{
-            .placement = .{ .vram_slots = @intCast(slots), .vram_bytes = used_bytes, .ram_bytes = ram_bytes },
+            .placement = placement,
             .prefix = prefix,
             .expert_sizes = packed_sizes,
         };
@@ -702,7 +717,7 @@ const Expert = struct {
     gate_up: fitq.ResolvedMatrixPlan,
     down: fitq.ResolvedMatrixPlan,
 
-    fn layout(self: *const Expert) pager_mod.FitqExpertLayout {
+    pub fn layout(self: *const Expert) pager_mod.FitqExpertLayout {
         return .{ .w13 = self.gate_up.toPagerLayout(0, 0, false), .w2 = self.down.toPagerLayout(0, 0, false) };
     }
 };
@@ -965,4 +980,19 @@ test "FITQ2 TP8 heat order maps all 384 experts and fits both loan banks" {
     try t.expectError(error.InvalidFitq2ExpertOrder, selectLocalExpertOrder(&order, 7, 8, local[0..47]));
     try t.expectEqual(@as(usize, 168), slotsForLoan(local.len, 40));
     try t.expectEqual(@as(usize, 0), prefillBankSlots(0, 40));
+}
+
+test "CompactPlacement.fromTotals increases resident slots within fixed budget" {
+    const t = std.testing;
+    // 2 layers * 4 experts, max stride = 100 each (200 total/slot across layers).
+    // Baseline: 2 slots -> 400 bytes; 2 cold experts -> 400 ram bytes.
+    const baseline: StaticPlacement = .{ .vram_slots = 2, .vram_bytes = 400, .ram_bytes = 400 };
+    // Prefix totals: e0=80, e1=100, e2=150, e3=200.
+    // Reserved regular slot = 200; e0 -> 280; e1 -> 380; e2 -> 530 (>400 stop) => 3 resident slots.
+    const got = (try CompactPlacement.fromTotals(&.{ 80, 100, 150, 200 }, 200, baseline)).?;
+    try t.expectEqual(@as(u32, 3), got.vram_slots);
+    try t.expectEqual(@as(usize, 380), got.vram_bytes);
+    try t.expectEqual(@as(usize, 200), got.ram_bytes);
+    // Already fits everything -> null.
+    try t.expectEqual(@as(?StaticPlacement, null), try CompactPlacement.fromTotals(&.{ 80, 100 }, 200, baseline));
 }

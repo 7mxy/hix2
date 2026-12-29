@@ -3104,11 +3104,11 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             off_weights +| (@as(u64, ecfg.moe_offload_vram_mb) * 1024 * 1024)
         else
             full_weights) +| fitq2_stage_bytes;
-        const ring_vram_budget = budget -| (w_active +| scratch_b);
+        const ring_vram_budget = budget -| (w_active +| scratch_b +| mtp_fp.runtimeBytes());
         const derived_slot_cap = ds41_engine.maxBatchSlotsFor(ds41_spec, &c.active_model_cfg, 2, ring_vram_budget);
         ecfg.max_active_seqs = @min(ecfg.max_active_seqs, derived_slot_cap);
         while (ecfg.max_active_seqs > 1 and
-            (w_active +| scratch_b +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot)) > budget)
+            (w_active +| scratch_b +| mtp_fp.runtimeBytes() +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot)) > budget)
         {
             ecfg.max_active_seqs -= 1;
         }

@@ -124,6 +124,15 @@ pub fn validateCompanionConfig(target: *const model_config.ModelConfig, draft: *
         target.num_attention_heads != draft.num_attention_heads or target.q_lora_rank != draft.q_lora_rank or
         target.o_lora_rank != draft.o_lora_rank or ds41_cfg.oGroups(target) != ds41_cfg.oGroups(draft) or
         target.qk_rope_head_dim != draft.qk_rope_head_dim or
+        target.rope_theta != draft.rope_theta or
+        target.rms_norm_eps != draft.rms_norm_eps or
+        target.swiglu_limit != draft.swiglu_limit or
+        target.routed_scaling_factor != draft.routed_scaling_factor or
+        target.norm_topk_prob != draft.norm_topk_prob or
+        target.scoring_func_sqrtsoftplus != draft.scoring_func_sqrtsoftplus or
+        target.hc_count != draft.hc_count or
+        target.hc_eps != draft.hc_eps or
+        target.hc_sinkhorn_iters != draft.hc_sinkhorn_iters or
         target.sliding_window_size != draft.sliding_window_size or
         target.mtp_num_hidden_layers == 0 or target.mtp_num_hidden_layers != draft.mtp_num_hidden_layers or
         mtpInterDim(target) != mtpInterDim(draft) or target.mtp_markov_rank != draft.mtp_markov_rank or
@@ -3929,6 +3938,12 @@ test "deepseek41 DSpark companion requires matching target geometry and tap orde
     try std.testing.expectError(error.IncompatibleDsparkCompanion, validateCompanionConfig(&target, &draft));
     draft = target;
     draft.vocab_size += 1;
+    try std.testing.expectError(error.IncompatibleDsparkCompanion, validateCompanionConfig(&target, &draft));
+    draft = target;
+    draft.rope_theta *= 2.0;
+    try std.testing.expectError(error.IncompatibleDsparkCompanion, validateCompanionConfig(&target, &draft));
+    draft = target;
+    draft.rms_norm_eps *= 10.0;
     try std.testing.expectError(error.IncompatibleDsparkCompanion, validateCompanionConfig(&target, &draft));
 }
 

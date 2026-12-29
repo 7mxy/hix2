@@ -655,7 +655,7 @@ pub const MetalHal = struct {
                 .kernel => |ko| {
                     self.replay_scratch.appendAssumeCapacity(.{
                         .kind = 0,
-                        .pad0 = 0,
+                        .pad0 = if (ko.opts.barrier) 1 else 0,
                         .kernel_handle = ko.k.symbol_ptr,
                         .grid = ko.grid,
                         .block = ko.block,

@@ -3218,10 +3218,16 @@ fn submitRoutedMoeHi2V7Grouped(
         .expert_mod = n_exp,
         .swiglu_mode = if (can_dedup_w13) 2 else 0,
     };
-    try self.device.submitKernelEx(rk.q, k_fwht, .{ fw13_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13_args), null, q_pipe);
-    if (sh_state) |ss| {
-        if (ss.* != .done and ss.* != .gate_up_mm_main) {
-            try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
+    // Deduped w13 FWHT reads only blk_in (shared across all experts, zero router_ids dep),
+    // so run q_par alongside router/shared_expert on Metal.
+    const fw13_opts: hal.DispatchOpts = if (can_dedup_w13) q_par else q_pipe;
+    try self.device.submitKernelEx(rk.q, k_fwht, .{ fw13_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13_args), null, fw13_opts);
+    // Only advance shared expert if fw13 issued a q_pipe barrier draining prior sh_gate/sh_up.
+    if (fw13_opts.barrier) {
+        if (sh_state) |ss| {
+            if (ss.* != .done and ss.* != .gate_up_mm_main) {
+                try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
+            }
         }
     }
 
@@ -3372,10 +3378,47 @@ fn submitRoutedMoeHi2V7Grouped(
     }
 
     // 3. Batched w2 fused SwiGLU + FWHT + int8 quantization (no separate mtp_swiglu launch).
+    // On Metal with K=512, fuse SwiGLU+FWHT+quant directly into w2 unrot128 (zero launch + zero barrier + zero x_i8 DRAM round-trip).
+    const w2_fwht_fused_ok: bool = blk_w2f: {
+        if (!rk.k.is_metal or inter != 512 or (H & 127) != 0 or kv7.moe_gemv_pair_fwht_unrot128 == null) break :blk_w2f false;
+        for (e2_list) |m2| {
+            if (m2.desc_va == 0) continue;
+            if ((m2.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0 or m2.blk_k != 0 or m2.k_out != 0 or
+                m2.rot_in > 128 or m2.rot_out != 128 or m2.inv_col_scale_va != 0) break :blk_w2f false;
+            const c = m2.uniform_cid;
+            if (!(c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk_w2f false;
+        }
+        break :blk_w2f true;
+    };
     if (sh_state) |ss| {
         if (ss.* != .done and ss.* != .gate_up_mm_main) {
             try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
         }
+    }
+    if (w2_fwht_fused_ok) {
+        const w2f_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeGemvArgs{
+            .x_i8_va = 0,
+            .x_sc_va = 0,
+            .x_raw_va = rk.scratch.gu.va,
+            .expert_tbl_va = lw.moe.v7_w2_tbl.va,
+            .router_ids_va = rids_va,
+            .out_va = r_out_va,
+            .pairs = pairs,
+            .x_src_div = 1,
+            .out_stride = H,
+            .x_stride = inter,
+            .x_raw_stride = 2 * inter,
+            .expert_mod = n_exp,
+            .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
+            .pad0 = 0,
+        };
+        try self.device.submitKernelEx(rk.q, kv7.moe_gemv_pair_fwht_unrot128.?, .{ H / 128, pairs, 1 }, .{ 512, 1, 1 }, 0, std.mem.asBytes(&w2f_args), null, q_pipe);
+        if (sh_state) |ss| {
+            if (ss.* != .done and ss.* != .gate_up_mm_main) {
+                try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
+            }
+        }
+        return;
     }
     const fw2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
         .x_va = rk.scratch.gu.va,
@@ -3416,7 +3459,8 @@ fn submitRoutedMoeHi2V7Grouped(
         .pad0 = 0,
     };
     const k_w2_gemv = if (p3tri_gemv_w2_ok) kv7.moe_gemv_pair_unrot128_p3tri.? else k_gemv_ur;
-    try self.device.submitKernelEx(rk.q, k_w2_gemv, .{ H / 128, pairs, 1 }, .{ 1024, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
+    const w2_block_x: u32 = if (rk.k.is_metal) 512 else 1024;
+    try self.device.submitKernelEx(rk.q, k_w2_gemv, .{ H / 128, pairs, 1 }, .{ w2_block_x, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
     if (sh_state) |ss| {
         if (ss.* != .done and ss.* != .gate_up_mm_main) {
             try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
@@ -5099,6 +5143,110 @@ fn submitHcCombineNormQuantInj(
         .pad = if (use_4cta) 1 else 0,
     };
     try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm_quant_inj, .{ m_tokens, if (use_4cta) HC else 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+}
+
+fn canUseMetalHcCnDownFused(rk: Qwen4RankView, w: usize, m: u32, down_va: u64, inj_va: u64) bool {
+    const mc = &rk.w.mc;
+    const s_bytes: usize = @as(usize, mc.hc_count) * mc.hidden_size * 2;
+    return rk.k.is_metal and w == 1 and m == 1 and mc.hc_count == 4 and mc.hidden_size == 2048 and mc.hc_lowrank == 256 and
+        rk.k.hc_cn_down_fused != null and rk.k.hc_up_copy_s != null and
+        rk.scratch.gu.size >= s_bytes + 16 and
+        (((rk.scratch.s.va | rk.scratch.gu.va | rk.scratch.sub_out.va | rk.scratch.s_hat.va | rk.scratch.hc_inj.va | down_va | inj_va) & 15) == 0);
+}
+
+fn submitHcCombineNormDownSiluInj(
+    self: anytype,
+    rk: Qwen4RankView,
+    norm_w_va: u64,
+    down_w_va: u64,
+    inj_w_va: u64,
+) !void {
+    const mc = &rk.w.mc;
+    const HC: u32 = mc.hc_count;
+    const R: u32 = mc.hc_lowrank;
+    const s_bytes: u64 = @as(u64, HC) * mc.hidden_size * 2;
+    const Args = extern struct {
+        s_io_va: u64,
+        s_io_out_va: u64,
+        sublayer_out_va: u64,
+        inj_logits_va: u64,
+        norm_w_va: u64,
+        s_hat_out_va: u64,
+        down_w_va: u64,
+        inj_w_va: u64,
+        hc_u_out_va: u64,
+        hc_inj_out_va: u64,
+        hidden_size: u32,
+        r_hc: u32,
+        hc_count: u32,
+        inv_hc: f32,
+        eps: f32,
+        pad: u32,
+    };
+    const args = Args{
+        .s_io_va = rk.scratch.s.va,
+        .s_io_out_va = rk.scratch.gu.va,
+        .sublayer_out_va = rk.scratch.sub_out.va,
+        .inj_logits_va = rk.scratch.hc_inj.va,
+        .norm_w_va = norm_w_va,
+        .s_hat_out_va = rk.scratch.s_hat.va,
+        .down_w_va = down_w_va,
+        .inj_w_va = inj_w_va,
+        .hc_u_out_va = rk.scratch.hc_u.va,
+        .hc_inj_out_va = if (inj_w_va != 0) rk.scratch.gu.va + s_bytes else 0,
+        .hidden_size = mc.hidden_size,
+        .r_hc = R,
+        .hc_count = HC,
+        .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+        .eps = mc.rms_norm_eps,
+        .pad = 0,
+    };
+    const n_dn_tgs: u32 = (R + 1) / 2;
+    const n_inj_tgs: u32 = if (inj_w_va != 0) (HC + 1) / 2 else 0;
+    try self.device.submitKernelEx(rk.q, rk.k.hc_cn_down_fused.?, .{ n_dn_tgs + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+}
+
+fn submitHcUpCopyS(
+    self: anytype,
+    rk: Qwen4RankView,
+    up_va: u64,
+    out_va: u64,
+    has_inj: bool,
+) !void {
+    const mc = &rk.w.mc;
+    const H: u32 = mc.hidden_size;
+    const HC: u32 = mc.hc_count;
+    const R: u32 = mc.hc_lowrank;
+    const s_bytes: u64 = @as(u64, HC) * H * 2;
+    const CopyArgs = extern struct {
+        hc_u_va: u64,
+        up_w_va: u64,
+        s_hat_va: u64,
+        out_va: u64,
+        s_dst_va: u64,
+        s_src_va: u64,
+        inj_dst_va: u64,
+        inj_src_va: u64,
+        hidden_size: u32,
+        hc_count: u32,
+        r_hc: u32,
+        inv_hc: f32,
+    };
+    const args = CopyArgs{
+        .hc_u_va = rk.scratch.hc_u.va,
+        .up_w_va = up_va,
+        .s_hat_va = rk.scratch.s_hat.va,
+        .out_va = out_va,
+        .s_dst_va = rk.scratch.s.va,
+        .s_src_va = rk.scratch.gu.va,
+        .inj_dst_va = if (has_inj) rk.scratch.hc_inj.va else 0,
+        .inj_src_va = if (has_inj) rk.scratch.gu.va + s_bytes else 0,
+        .hidden_size = H,
+        .hc_count = HC,
+        .r_hc = R,
+        .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+    };
+    try self.device.submitKernelEx(rk.q, rk.k.hc_up_copy_s.?, .{ (H + 7) / 8, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
 fn submitHcCombineNorm(
@@ -7202,7 +7350,7 @@ pub fn submitLayerQsa(
         if (!rk.k.is_metal and len_i > 4 and graph_cap == null and i_h == 4 and i_d == 128) {
             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep_prefill, .{ len_i, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
         } else {
-            const can_fuse_rc = (!rk.k.is_metal and verify_opt == null and items.len == 1 and pad_len_i == 1 and len_i == 1 and rk.k.qsa_idx_prep_commit != null);
+            const can_fuse_rc = (verify_opt == null and items.len == 1 and pad_len_i == 1 and len_i == 1 and rk.k.qsa_idx_prep_commit != null);
             const idx_prep_kd = if (can_fuse_rc) rk.k.qsa_idx_prep_commit.? else rk.k.qsa_idx_prep;
             if (can_fuse_rc) fused_single_rc = true;
             try self.device.submitKernelEx(rk.q, idx_prep_kd, .{ pad_len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
@@ -7456,11 +7604,18 @@ pub fn submitLayerQsa(
                             .max_sel_blocks = if (isSoloSpecBidirActive(self)) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
                             .idx_scale = idx_scale_qsa,
                         };
-                        const use_split_decode_idx = (!rk.k.is_metal and i_d == 128 and i_h <= 8 and
-                            rk.k.qsa_idx_score_decode != null and rk.k.qsa_idx_topk_select.symbol_ptr != 0);
+                        const use_split_decode_idx = (i_d == 128 and i_h <= 8 and
+                            (!rk.k.is_metal or (pad_len_i <= 4 and len_i <= 4)) and
+                            rk.k.qsa_idx_topk_select.symbol_ptr != 0 and
+                            (if (rk.k.is_metal) rk.k.qsa_idx_score_gemm.symbol_ptr != 0 else rk.k.qsa_idx_score_decode != null));
                         if (use_split_decode_idx) {
-                            const score_ctas: u32 = @max(@as(u32, 1), cu_count * 4);
-                            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_decode.?, .{ score_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else q_par);
+                            const score_k = if (rk.k.is_metal) rk.k.qsa_idx_score_gemm else rk.k.qsa_idx_score_decode.?;
+                            const score_ctas: u32 = if (rk.k.is_metal)
+                                @max(@as(u32, 1), @as(u32, 256) / @max(pad_len_i, 1))
+                            else
+                                @max(@as(u32, 1), cu_count * 4);
+                            const score_grid_y: u32 = if (rk.k.is_metal) pad_len_i else 1;
+                            try self.device.submitKernelEx(rk.q, score_k, .{ score_ctas, score_grid_y, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else q_par);
                             if (graph_cap) |gc| {
                                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
                                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
@@ -8127,6 +8282,7 @@ pub const NextHcReady = struct {
     s_hat_i8: bool = false,
     inj: bool = false,
     s_hat_skip_f16: bool = false,
+    down_done: bool = false,
 };
 
 const glp_runtime = @import("../glp_runtime.zig");
@@ -8786,6 +8942,7 @@ fn submitLayerMoePreRouter(
         }
     }
     const mlp_precomp_inj = mlp_prequant and (m_tot > 4) and (self.rankAt(0).w.layers[l].mlp_hc.inj.va != 0);
+    var mlp_down_done = false;
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const lw = &rk.w.layers[l];
@@ -8800,11 +8957,19 @@ fn submitLayerMoePreRouter(
         mlp_out_vas[r] = rk.scratch.blk_in.va;
         if (mlp_prequant) {
             try submitHcCombineNormQuantInj(self, rk, &lw.mlp_hc, m_tot, mlp_skip_shat_f16, mlp_precomp_inj);
+        } else if (canUseMetalHcCnDownFused(rk, w, m_tot, lw.mlp_hc.down.va, lw.mlp_hc.inj.va)) {
+            try submitHcCombineNormDownSiluInj(self, rk, lw.mlp_hc.norm.va, lw.mlp_hc.down.va, lw.mlp_hc.inj.va);
+            mlp_down_done = true;
         } else {
             try submitHcCombineNorm(self, rk, lw.mlp_hc.norm.va, rk.scratch.s_hat.va, m_tot);
         }
     }
-    try submitHcDownUpAllRanksOpt(self, w, m_tot, mlp_s_hat_vas[0..w], mlp_down_vas[0..w], mlp_down_i8_vas[0..w], mlp_down_sc_vas[0..w], mlp_inj_vas[0..w], mlp_up_vas[0..w], mlp_up_i8_vas[0..w], mlp_up_sc_vas[0..w], mlp_out_vas[0..w], mlp_prequant, mlp_precomp_inj, mlp_skip_shat_f16);
+    if (mlp_down_done) {
+        const rk0 = self.rankAt(0);
+        try submitHcUpCopyS(self, rk0, mlp_up_vas[0], mlp_out_vas[0], mlp_inj_vas[0] != 0);
+    } else {
+        try submitHcDownUpAllRanksOpt(self, w, m_tot, mlp_s_hat_vas[0..w], mlp_down_vas[0..w], mlp_down_i8_vas[0..w], mlp_down_sc_vas[0..w], mlp_inj_vas[0..w], mlp_up_vas[0..w], mlp_up_i8_vas[0..w], mlp_up_sc_vas[0..w], mlp_out_vas[0..w], mlp_prequant, mlp_precomp_inj, mlp_skip_shat_f16);
+    }
     try markRank0Phase(self, .hc_in, emit_phase, graph0);
     for (0..w) |r| {
         const rk = self.rankAt(r);
@@ -9675,6 +9840,7 @@ fn finishLayerMoePostRouter(
             }
         }
         const next_precomp_inj = next_prequant and (m_tot > 4) and (self.rankAt(0).w.layers[l + 1].attn_hc.inj.va != 0);
+        var next_down_done = false;
         for (0..w) |r| {
             const rk = self.rankAt(r);
             if (next_prequant) {
@@ -9682,12 +9848,18 @@ fn finishLayerMoePostRouter(
                 try submitHcCombineNormQuantInj(self, rk, next_hc, m_tot, next_skip_shat_f16, next_precomp_inj);
             } else if (fuse_next_norm) {
                 const norm_w_va = if (w == 1) next_attn_norm_va else rk.w.layers[l + 1].attn_hc.norm.va;
-                try submitHcCombineNorm(self, rk, norm_w_va, rk.scratch.s_hat.va, m_tot);
+                if (!next_has_ple and l + 1 < rk.w.layers.len and canUseMetalHcCnDownFused(rk, w, m_tot, rk.w.layers[l + 1].attn_hc.down.va, rk.w.layers[l + 1].attn_hc.inj.va)) {
+                    const next_hc = &rk.w.layers[l + 1].attn_hc;
+                    try submitHcCombineNormDownSiluInj(self, rk, norm_w_va, next_hc.down.va, next_hc.inj.va);
+                    next_down_done = true;
+                } else {
+                    try submitHcCombineNorm(self, rk, norm_w_va, rk.scratch.s_hat.va, m_tot);
+                }
             } else {
                 try submitHcCombine(self, rk, m_tot);
             }
         }
-        return .{ .s_hat = fuse_next_norm, .s_hat_i8 = next_prequant, .inj = next_precomp_inj, .s_hat_skip_f16 = next_skip_shat_f16 };
+        return .{ .s_hat = fuse_next_norm, .s_hat_i8 = next_prequant, .inj = next_precomp_inj, .s_hat_skip_f16 = next_skip_shat_f16, .down_done = next_down_done };
     }
 }
 
@@ -10170,7 +10342,7 @@ fn replayGraphRank(
     sig: ?*hal.Signal,
     reset_trace: bool,
 ) hal.Error!void {
-    if (self.cfg.enforce_zero_eager_decode and graph.packets.items.len == 0) {
+    if (self.cfg.enforce_zero_eager_decode and !graph.hasRecordedOps()) {
         return error.EagerDecodeForbidden;
     }
     graph.prepareChainReplay();
@@ -11359,7 +11531,8 @@ fn forwardBatchImpl(
         }
         if (has_ungrouped_hi2v7) break;
     }
-    const can_use_graph = (!self.k.is_metal) and (!has_ungrouped_hi2v7) and (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    const metal_async_ple = self.k.is_metal and self.w.num_ple_layers > 0 and self.ple_worker.use_async;
+    const can_use_graph = (!metal_async_ple) and (!has_ungrouped_hi2v7) and (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
     const graph_eligible = (!self.k.is_metal) and (!has_ungrouped_hi2v7) and (self.spotlight == null) and isForwardGraphRequired(self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
@@ -12062,7 +12235,12 @@ fn forwardBatchImpl(
                         try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&na), null, chainOpts(q_pipe, rk.k.hc_norm_chain, m_tot));
                     }
                 }
-                try submitHcDownUpAllRanksOpt(self, w, m_tot, attn_s_hat_vas[0..w], attn_down_vas[0..w], attn_down_i8_vas[0..w], attn_down_sc_vas[0..w], attn_inj_vas[0..w], attn_up_vas[0..w], attn_up_i8_vas[0..w], attn_up_sc_vas[0..w], attn_out_vas[0..w], cur_s_hat_i8, cur_inj_ready, cur_s_hat_skip_f16);
+                if (next_hc_ready.down_done and no_ple and w == 1) {
+                    const rk0 = self.rankAt(0);
+                    try submitHcUpCopyS(self, rk0, attn_up_vas[0], attn_out_vas[0], attn_inj_vas[0] != 0);
+                } else {
+                    try submitHcDownUpAllRanksOpt(self, w, m_tot, attn_s_hat_vas[0..w], attn_down_vas[0..w], attn_down_i8_vas[0..w], attn_down_sc_vas[0..w], attn_inj_vas[0..w], attn_up_vas[0..w], attn_up_i8_vas[0..w], attn_up_sc_vas[0..w], attn_out_vas[0..w], cur_s_hat_i8, cur_inj_ready, cur_s_hat_skip_f16);
+                }
                 for (0..w) |r| {
                     const rk = self.rankAt(r);
                     const lw = &rk.w.layers[l];

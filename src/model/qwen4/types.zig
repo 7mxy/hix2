@@ -242,6 +242,8 @@ pub const Qwen4Kernels = struct {
     hc_combine: hal.KernelDesc,
     hc_combine_norm: hal.KernelDesc,
     hc_combine_norm_quant_inj: hal.KernelDesc,
+    hc_cn_down_fused: ?hal.KernelDesc = null,
+    hc_up_copy_s: ?hal.KernelDesc = null,
     hc_down_silu_inj: hal.KernelDesc,
     hc_up_gate_mix: hal.KernelDesc,
     hc_inj: hal.KernelDesc,
@@ -760,6 +762,8 @@ fn loadQwen4KernelsMetal(
     k.hc_gate_mix = try device.getKernel(q4m_mod, "hix2_qwen4_hc_gate_mix_f16");
     k.hc_combine = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_f16");
     k.hc_combine_norm = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_f16");
+    k.hc_cn_down_fused = device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_down_silu_inj_f16") catch null;
+    k.hc_up_copy_s = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_copy_s_f16") catch null;
     k.hc_down_silu_inj = device.getKernel(q4m_mod, "hix2_qwen4_hc_down_silu_inj_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.hc_up_gate_mix = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.ple_gate = try device.getKernel(q4m_mod, "hix2_qwen4_ple_gate_f16");
@@ -774,6 +778,7 @@ fn loadQwen4KernelsMetal(
     k.qsa_prep = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_prep_f16");
     const qsa_idx_k = try loadQsaIdxBundle(device, q4m_mod);
     k.qsa_idx_prep = qsa_idx_k.qsa_idx_prep;
+    k.qsa_idx_prep_commit = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_prep_commit_f16") catch null;
     k.qsa_idx_ring_commit = qsa_idx_k.qsa_idx_ring_commit;
     k.qsa_idx_topk = qsa_idx_k.qsa_idx_topk;
     k.qsa_idx_score_gemm = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_score_gemm_f16") catch std.mem.zeroes(hal.KernelDesc);

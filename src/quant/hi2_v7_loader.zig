@@ -140,6 +140,7 @@ pub const Hi2V7Kernels = struct {
     moe_gemv_pair_sk4_p3tri: ?hal.KernelDesc = null,
     moe_gemv_pair_unrot128: ?hal.KernelDesc = null,
     moe_gemv_pair_unrot128_p3tri: ?hal.KernelDesc = null,
+    moe_gemv_pair_fwht_unrot128: ?hal.KernelDesc = null,
     moe_gemm_sorted_sdot4_bm32: ?hal.KernelDesc = null,
     moe_gemm_sorted_sdot4_bm32_unrot128: ?hal.KernelDesc = null,
     moe_gemm_sorted_sdot4_bm32_p3tri: ?hal.KernelDesc = null,
@@ -211,6 +212,7 @@ pub const Hi2V7Kernels = struct {
         const moe_gemv_pair_sk4_p3tri = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_sk4_p3tri") catch null else null;
         const moe_gemv_pair_unrot128 = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128") catch null;
         const moe_gemv_pair_unrot128_p3tri = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri") catch null else null;
+        const moe_gemv_pair_fwht_unrot128 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_fwht_unrot128") catch null else null;
         const moe_gemm_sorted_sdot4_bm32 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32") catch null else null;
         const moe_gemm_sorted_sdot4_bm32_unrot128 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128") catch null else null;
         const moe_gemm_sorted_sdot4_bm32_p3tri = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_p3tri") catch null else null;
@@ -273,6 +275,7 @@ pub const Hi2V7Kernels = struct {
             .moe_gemv_pair_sk4_p3tri = moe_gemv_pair_sk4_p3tri,
             .moe_gemv_pair_unrot128 = moe_gemv_pair_unrot128,
             .moe_gemv_pair_unrot128_p3tri = moe_gemv_pair_unrot128_p3tri,
+            .moe_gemv_pair_fwht_unrot128 = moe_gemv_pair_fwht_unrot128,
             .moe_gemm_sorted_sdot4_bm32 = moe_gemm_sorted_sdot4_bm32,
             .moe_gemm_sorted_sdot4_bm32_unrot128 = moe_gemm_sorted_sdot4_bm32_unrot128,
             .moe_gemm_sorted_sdot4_bm32_p3tri = moe_gemm_sorted_sdot4_bm32_p3tri,
@@ -1170,7 +1173,7 @@ pub fn launchMatmulWithScratch(
             if (use_gemv) {
                 grid = .{ mat.rows / 16, mc, 1 };
                 block = if (k.is_metal and mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8)
-                    .{ if (mat.rows >= 65536) 64 else 256, 1, 1 }
+                    .{ if (mat.rows >= 65536) 64 else if (mat.rows >= 4096 or mat.cols >= 6144) 128 else 256, 1, 1 }
                 else
                     .{ 32, 1, 1 };
             } else if (use_nax_p8) {

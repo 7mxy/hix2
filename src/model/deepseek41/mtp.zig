@@ -116,6 +116,37 @@ pub fn canUseMtpWithHeadPlan(n_experts: u32, tp_world: u32, head_sharded: bool) 
     return planMtpEpSharding(n_experts, tp_world, 0).is_ep;
 }
 
+pub fn validateCompanionConfig(target: *const model_config.ModelConfig, draft: *const model_config.ModelConfig) !void {
+    _ = try validateDsparkTargets(target);
+    _ = try validateDsparkTargets(draft);
+    if (draft.arch != .deepseek41 or target.vocab_size != draft.vocab_size or
+        target.hidden_size != draft.hidden_size or target.head_dim != draft.head_dim or
+        target.num_attention_heads != draft.num_attention_heads or target.q_lora_rank != draft.q_lora_rank or
+        target.o_lora_rank != draft.o_lora_rank or ds41_cfg.oGroups(target) != ds41_cfg.oGroups(draft) or
+        target.qk_rope_head_dim != draft.qk_rope_head_dim or
+        target.rope_theta != draft.rope_theta or
+        target.rms_norm_eps != draft.rms_norm_eps or
+        target.swiglu_limit != draft.swiglu_limit or
+        target.routed_scaling_factor != draft.routed_scaling_factor or
+        target.norm_topk_prob != draft.norm_topk_prob or
+        target.scoring_func_sqrtsoftplus != draft.scoring_func_sqrtsoftplus or
+        target.hc_count != draft.hc_count or
+        target.hc_eps != draft.hc_eps or
+        target.hc_sinkhorn_iters != draft.hc_sinkhorn_iters or
+        target.sliding_window_size != draft.sliding_window_size or
+        target.mtp_num_hidden_layers == 0 or target.mtp_num_hidden_layers != draft.mtp_num_hidden_layers or
+        mtpInterDim(target) != mtpInterDim(draft) or target.mtp_markov_rank != draft.mtp_markov_rank or
+        target.dspark_noise_token_id != draft.dspark_noise_token_id or
+        ds41_cfg.dsparkExperts(target) != ds41_cfg.dsparkExperts(draft) or
+        ds41_cfg.dsparkTopK(target) != ds41_cfg.dsparkTopK(draft) or
+        ds41_cfg.dsparkBlockSize(target) != ds41_cfg.dsparkBlockSize(draft) or
+        !std.mem.eql(
+            u32,
+            target.dspark_target_layer_ids[0..target.dspark_target_layer_ids_len],
+            draft.dspark_target_layer_ids[0..draft.dspark_target_layer_ids_len],
+        )) return error.IncompatibleDsparkCompanion;
+}
+
 pub fn planMtpEpSharding(n_experts: u32, tp_world: u32, tp_rank: u32) MtpEpPlan {
     if (tp_world > 1 and n_experts > 0 and (n_experts % tp_world) == 0 and tp_rank < tp_world) {
         return .{
@@ -3893,6 +3924,27 @@ test "deepseek41 validateDsparkTargets rejects empty or out-of-range tap target 
     mc.dspark_target_layer_ids[1] = 38;
     mc.dspark_target_layer_ids[2] = 39;
     try std.testing.expectEqual(@as(u32, 3), try validateDsparkTargets(&mc));
+}
+
+test "deepseek41 DSpark companion requires matching target geometry and tap order" {
+    var target = ds41_cfg.defaultModelConfig();
+    target.num_hidden_layers = 40;
+    target.dspark_target_layer_ids[0..3].* = .{ 37, 38, 39 };
+    target.dspark_target_layer_ids_len = 3;
+    var draft = target;
+    draft.quant_format = .mxfp4_mxfp8;
+    try validateCompanionConfig(&target, &draft);
+    draft.dspark_target_layer_ids[1] = 36;
+    try std.testing.expectError(error.IncompatibleDsparkCompanion, validateCompanionConfig(&target, &draft));
+    draft = target;
+    draft.vocab_size += 1;
+    try std.testing.expectError(error.IncompatibleDsparkCompanion, validateCompanionConfig(&target, &draft));
+    draft = target;
+    draft.rope_theta *= 2.0;
+    try std.testing.expectError(error.IncompatibleDsparkCompanion, validateCompanionConfig(&target, &draft));
+    draft = target;
+    draft.rms_norm_eps *= 10.0;
+    try std.testing.expectError(error.IncompatibleDsparkCompanion, validateCompanionConfig(&target, &draft));
 }
 
 test "deepseek41 planMtpEpSharding splits divisible expert counts and falls back cleanly" {

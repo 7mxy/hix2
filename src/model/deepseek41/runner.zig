@@ -1050,8 +1050,13 @@ pub const Ds41Kernels = struct {
             }, .allow_missing);
         } else |_| {}
 
-        if (qmode == .fitq2 and grouped_prefill) {
-            out.qwen4_moe_sort_tiles_1cta = try fitq2_experts.loadGroupedSortKernel(allocator, io, device, dev_idx, hsaco_dir);
+        if (qmode == .fitq2) {
+            const grouped_verify = fitq2_experts.groupedVerifyEnabled();
+            if (grouped_prefill or grouped_verify) {
+                const module = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
+                if (grouped_prefill) out.qwen4_moe_sort_tiles_1cta = try device.getKernel(module, "hix2_qwen4_moe_sort_tiles_1cta");
+                if (grouped_verify) out.qwen4_moe_group_small_m = try device.getKernel(module, "hix2_qwen4_moe_group_small_m");
+            }
         }
 
         if (qmode == .hi2_v6 or qmode == .trellismx) {
@@ -1187,6 +1192,8 @@ pub const RankState = struct {
     engram_copy_k: ?hal.KernelDesc = null,
     engram_fitq2: ?struct { kernels: fitq_loader_common.Fitq2Kernels, scratch: fitq2_projection.Scratch } = null,
     fitq2_expert_forward: ?fitq2_experts.Forward = null,
+    fitq2_decode_stage: ?fitq2_experts.DecodeStage = null,
+    fitq2_stage_overlap: ?fitq2_experts.DecodeStageOverlap = null,
     /// FITQ2 dense projections (`Ds41Mat.fitq2`): kernels plus activation scratch for the widest K.
     dense_fitq2: ?struct { kernels: fitq_loader_common.Fitq2Kernels, scratch: fitq2_projection.Scratch } = null,
     dspark_concat_taps_k: ?hal.KernelDesc = null,
@@ -1636,6 +1643,7 @@ pub const Runner = struct {
         var inited_ranks: usize = 0;
         errdefer {
             for (ranks[0..inited_ranks]) |*rk| {
+                if (rk.fitq2_stage_overlap) |stage| stage.deinit(allocator, device, rk.dev_idx);
                 if (rk.host_uniq_eids.len > 0) allocator.free(rk.host_uniq_eids);
                 if (rk.host_wave_wts.len > 0) allocator.free(rk.host_wave_wts);
                 if (rk.host_wave_rids.len > 0) allocator.free(rk.host_wave_rids);
@@ -1702,6 +1710,11 @@ pub const Runner = struct {
                 try fitq_loader_common.Fitq2Kernels.load(allocator, io, device, dev_i, hsaco_dir)
             else
                 null;
+            const fitq2_decode_enabled = if (w_r.fitq2_pager) |pager|
+                fitq2_experts.decodeStageEnabled() and pager.idlePrefillBank() != null
+            else
+                false;
+            const decode_stage_bytes = if (fitq2_decode_enabled) fitq2_experts.DecodeStage.scratchBytes(w_r.tp_plan.n_experts_local, w_r.layers.len) else 0;
             const scratch_bytes = estimateScratchBytesEx(
                 &w_r.mc,
                 rcfg,
@@ -1711,7 +1724,7 @@ pub const Runner = struct {
                 w_r.engram != null,
                 w_r.mtp != null,
                 w_r.quant_mode,
-            );
+            ) + decode_stage_bytes;
             const plan_r = w_r.tp_plan;
             const n_heads_loc: usize = plan_r.n_heads_local;
             const o_groups_loc: usize = plan_r.o_groups_local;
@@ -1730,6 +1743,15 @@ pub const Runner = struct {
                 try fitq2_experts.Forward.init(&arena, fitq2_kernels.?, @intCast(m), @intCast(tk), @intCast(h), @intCast(inter))
             else
                 null;
+            const fitq2_decode_stage = if (fitq2_decode_enabled)
+                try fitq2_experts.DecodeStage.init(allocator, io, device, dev_i, hsaco_dir, &arena, plan_r.n_experts_local, w_r.layers.len)
+            else
+                null;
+            const fitq2_stage_overlap = if (fitq2_decode_enabled and fitq2_experts.overlapStageEnabled())
+                try fitq2_experts.DecodeStageOverlap.init(allocator, device, dev_i, w_r.layers.len)
+            else
+                null;
+            errdefer if (fitq2_stage_overlap) |stage| stage.deinit(allocator, device, dev_i);
             const dense_fitq2: @FieldType(RankState, "dense_fitq2") = if (dense_fitq_k > 0) .{
                 .kernels = fitq2_kernels.?,
                 .scratch = try fitq2_projection.Scratch.alloc(&arena, @intCast(m), dense_fitq_k),
@@ -1934,6 +1956,8 @@ pub const Runner = struct {
                 .engram_copy_k = rk_engram_copy_k,
                 .engram_fitq2 = engram_fitq2,
                 .fitq2_expert_forward = fitq2_expert_forward,
+                .fitq2_decode_stage = fitq2_decode_stage,
+                .fitq2_stage_overlap = fitq2_stage_overlap,
                 .dense_fitq2 = dense_fitq2,
                 .dspark_concat_taps_k = rk_dspark_concat_taps_k,
                 .engram_arena = engram_arena,
@@ -2158,6 +2182,7 @@ pub const Runner = struct {
         self.allocator.free(self.host_wts);
         self.allocator.free(self.host_rids);
         for (self.ranks) |*rk| {
+            if (rk.fitq2_stage_overlap) |stage| stage.deinit(self.allocator, self.device, rk.dev_idx);
             if (rk.host_uniq_eids.len > 0) self.allocator.free(rk.host_uniq_eids);
             if (rk.host_wave_wts.len > 0) self.allocator.free(rk.host_wave_wts);
             if (rk.host_wave_rids.len > 0) self.allocator.free(rk.host_wave_rids);
@@ -3105,7 +3130,7 @@ pub const Runner = struct {
                 .mxfp => |eb| eb.n_vram_slots,
                 .fitq2 => return error.InvalidFitq2ExpertDispatch,
             };
-            try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, plan.moe_inter_local, h, clamp_lim, rk.eids_va, n_exp_arg, pairs, false);
+            try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, plan.moe_inter_local, h, clamp_lim, rk.eids_va, n_exp_arg, pairs, false, null);
             if (w_end < uniq_n) try self.syncRank(rk);
             w_start = w_end;
         }
@@ -4165,6 +4190,20 @@ pub const Runner = struct {
         try self.sub(rk, k_soa, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
     }
 
+    fn filterExpertParallelRoutes(self: *const Runner, rk: *const RankState, pairs: u32, n_experts: u32, ep_rank: u32, ep_world: u32) !u64 {
+        try self.sub(rk, rk.k.ds41_ep_filter_routes.?, .{ (pairs + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EpFilterArgs{
+            .in_eids_va = rk.eids_va,
+            .in_weights_va = rk.eweights_va,
+            .out_eids_va = rk.wave_eids_va,
+            .out_weights_va = rk.wave_eweights_va,
+            .pairs = pairs,
+            .n_experts = n_experts,
+            .ep_rank = ep_rank,
+            .ep_world = ep_world,
+        });
+        return rk.wave_eids_va;
+    }
+
     fn submitRdnaRoutedMoeDispatch(
         self: *const Runner,
         rk: *const RankState,
@@ -4178,25 +4217,43 @@ pub const Runner = struct {
         n_exp_arg: u32,
         active_pairs_for_mxfp: u32,
         fitq2_staged: bool,
+        overlap_bank: ?fitq2_experts.Bank,
     ) !void {
         _ = active_pairs_for_mxfp;
         const pairs = m_tokens * tk;
         switch (lay.experts) {
             .fitq2 => |static_bank| {
-                const bank = if (fitq2_staged) static_bank.staged() else static_bank;
+                var bank = overlap_bank orelse if (fitq2_staged) static_bank.staged() else static_bank;
+                if (overlap_bank == null and m_tokens <= 8) {
+                    if (rk.fitq2_decode_stage) |stage| {
+                        if (rk.w.fitq2_pager.?.idlePrefillBank()) |loan| {
+                            bank = try stage.submit(self.device, rk.q, bank, loan, rids_va, pairs);
+                        }
+                    }
+                }
                 const forward = if (rk.fitq2_expert_forward) |*state| state else return error.MissingFitq2Kernels;
-                const grouped_tiles: ?fitq2_experts.GroupedTiles = grouped: {
-                    if (m_tokens <= 8) break :grouped null;
-                    const sort = rk.k.qwen4_moe_sort_tiles_1cta orelse break :grouped null;
+                const dispatch: fitq2_experts.Dispatch = mode: {
+                    if (m_tokens <= 8) {
+                        const sort = rk.k.qwen4_moe_group_small_m orelse break :mode .routed;
+                        if (m_tokens < 2 or pairs > 128) break :mode .routed;
+                        const groups: fitq2_experts.VerifyGroups = .{
+                            .groups_va = rk.moe_groups_va,
+                            .num_uniq_va = rk.moe_num_uniq_va,
+                            .tokens = m_tokens,
+                        };
+                        try groups.sort(self.device, rk.q, sort, rids_va, tk, bank.n_experts_local);
+                        break :mode .{ .grouped_verify = groups };
+                    }
+                    const sort = rk.k.qwen4_moe_sort_tiles_1cta orelse break :mode .routed;
                     const tiles: fitq2_experts.GroupedTiles = .{
                         .sorted_ids_va = rk.moe_sorted_ids_va,
                         .cta_info_va = rk.moe_cta_info_va,
                         .num_ctas_va = rk.moe_n_cta_va,
                     };
                     try tiles.sort(self.device, rk.q, sort, rids_va, m_tokens, tk, bank.n_experts_local);
-                    break :grouped tiles;
+                    break :mode .{ .grouped_prefill = tiles };
                 };
-                try forward.submit(self.device, rk.q, bank, rk.norm_out_va, rids_va, rk.routed_out_va, m_tokens, tk, h, inter_loc, clamp_lim, grouped_tiles);
+                try forward.submit(self.device, rk.q, bank, rk.norm_out_va, rids_va, rk.routed_out_va, m_tokens, tk, h, inter_loc, clamp_lim, dispatch);
             },
             .trellismx => |tb| {
                 try self.sub(rk, rk.k.trellis_input_boundary_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInputArgs{
@@ -7066,6 +7123,8 @@ pub const Runner = struct {
                 );
             }
 
+            var staged_banks: [abi.HIX2_TP_MAX_WORLD]?fitq2_experts.Bank = @splat(null);
+            const pairs = m_tokens * tk;
             for (self.ranks, 0..) |*rk, ri| {
                 // 6. FFN Delayed mHC + router + shared expert
                 const lay = &rk.w.layers[li];
@@ -7295,6 +7354,22 @@ pub const Runner = struct {
                     try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
                 }
 
+                if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 8 and
+                    pairs <= fitq2_experts.DecodeStage.max_pairs and lay.experts == .fitq2)
+                {
+                    const bank = lay.experts.fitq2;
+                    if (rk.fitq2_stage_overlap) |overlap| {
+                        if (bank.cold_pages_va != 0) {
+                            if (rk.w.fitq2_pager.?.idlePrefillBank()) |loan| {
+                                const routes_va = if (bank.ep_world > 1)
+                                    try self.filterExpertParallelRoutes(rk, pairs, ne, bank.ep_rank, bank.ep_world)
+                                else
+                                    rk.eids_va;
+                                staged_banks[ri] = try overlap.begin(self.device, rk.q, li, rk.fitq2_decode_stage.?, bank, loan, routes_va, pairs);
+                            }
+                        }
+                    }
+                }
                 if (plan.shared_active) {
                     const sw1 = sh_w1.?;
                     const sw3 = sh_w3.?;
@@ -7462,8 +7537,6 @@ pub const Runner = struct {
                 .mxfp => |eb| eb.offloaded,
                 .trellismx, .fitq2 => false,
             };
-            const pairs = m_tokens * tk;
-
             if (self.is_metal) {
                 const rk = &self.ranks[0];
                 const lay = &rk.w.layers[li];
@@ -8100,7 +8173,7 @@ pub const Runner = struct {
                     },
                 }
             } else if (!need_wave_host) {
-                for (self.ranks) |*rk| {
+                for (self.ranks, 0..) |*rk, ri| {
                     const lay = &rk.w.layers[li];
                     const n_exp_arg: u32 = switch (lay.experts) {
                         .hi2v6 => |eb| eb.n_experts_local,
@@ -8114,8 +8187,10 @@ pub const Runner = struct {
                         .trellismx => |eb| eb.is_ep,
                         .fitq2 => |bank| bank.ep_world > 1,
                     };
-                    var rids_va = rk.eids_va;
-                    if (is_ep) {
+                    var rids_va = if (is_ep) rk.wave_eids_va else rk.eids_va;
+                    if (staged_banks[ri] != null) {
+                        try rk.fitq2_stage_overlap.?.depend(self.device, rk.q, li);
+                    } else if (is_ep) {
                         const ep_r: u32 = switch (lay.experts) {
                             .hi2v6 => |eb| eb.ep_rank,
                             .mxfp => |eb| eb.ep_rank,
@@ -8128,20 +8203,10 @@ pub const Runner = struct {
                             .trellismx => |eb| eb.ep_world,
                             .fitq2 => |bank| bank.ep_world,
                         };
-                        try self.sub(rk, rk.k.ds41_ep_filter_routes.?, .{ (pairs + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EpFilterArgs{
-                            .in_eids_va = rk.eids_va,
-                            .in_weights_va = rk.eweights_va,
-                            .out_eids_va = rk.wave_eids_va,
-                            .out_weights_va = rk.wave_eweights_va,
-                            .pairs = pairs,
-                            .n_experts = ne,
-                            .ep_rank = ep_r,
-                            .ep_world = ep_w,
-                        });
-                        rids_va = rk.wave_eids_va;
+                        rids_va = try self.filterExpertParallelRoutes(rk, pairs, ne, ep_r, ep_w);
                     }
                     if (fitq2_stage) try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
-                    try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs, fitq2_stage);
+                    try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs, fitq2_stage, staged_banks[ri]);
                     if (fitq2_stage) try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
                 }
             } else {
@@ -9104,9 +9169,10 @@ pub const Runner = struct {
     ) !u32 {
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
-        // FITQ2 dense runs eager until it has graph patch kinds (indexer wk output, see runKvPath).
+        // FITQ2 dense and staged decode loans run eager until graph replay refreshes their dynamic state.
         const allow_graph = (self.spotlight == null) and !self.prof_phases and !rk0.w.has_offloaded_moe and
-            (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1) and rk0.dense_fitq2 == null;
+            (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1) and
+            rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null;
         const graph_taps = (self.dspark_taps_va != 0);
         const use_graph = (allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
         const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or ((tokens.len >= 2 or use_graph) and self.ranks.len == 1)));
@@ -9304,7 +9370,7 @@ pub const Runner = struct {
             if (lr.len != tokens.len * rk0.w.mc.vocab_size) return error.LengthMismatch;
         }
         self.cancelPrefetchEngram();
-        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and rk0.dense_fitq2 == null and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
+        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
         const can_async_engram_v = (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null);
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;

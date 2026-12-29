@@ -2,6 +2,7 @@
 //! intact experts and stages their original fused gate/up and down records.
 
 const std = @import("std");
+const util = @import("util");
 const abi = @import("abi");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
@@ -17,9 +18,107 @@ pub const StaticPlacement = struct {
     ram_bytes: usize,
 };
 
-pub fn stageBankBytes(expert_count: u32, vram_slots: u32, max_page_bytes: usize) !usize {
-    if (vram_slots > expert_count) return error.InvalidFitq2ExpertPlacement;
-    return std.math.mul(usize, expert_count - vram_slots, max_page_bytes);
+pub const CompactPlacement = struct {
+    placement: StaticPlacement,
+    prefix: [][]const usize,
+    expert_sizes: []usize,
+
+    pub fn deinit(self: CompactPlacement, allocator: std.mem.Allocator) void {
+        allocator.free(self.prefix);
+        allocator.free(self.expert_sizes);
+    }
+
+    /// Shared compact-residency math for both the loader and footprint estimator.
+    /// `prefix_totals[e]` is the sum of expert `e`'s slab bytes across all layers in placement order.
+    pub fn fromTotals(
+        prefix_totals: []const usize,
+        max_slots_bytes: usize,
+        baseline: StaticPlacement,
+    ) !?StaticPlacement {
+        const count = prefix_totals.len;
+        if (count == 0 or baseline.vram_slots >= count) return null;
+        var used_bytes = max_slots_bytes;
+        var prefix_len: usize = 0;
+        while (prefix_len + 1 < count) : (prefix_len += 1) {
+            const next_bytes = try std.math.add(usize, used_bytes, prefix_totals[prefix_len]);
+            if (next_bytes > baseline.vram_bytes) break;
+            used_bytes = next_bytes;
+        }
+        const slots = prefix_len + 1;
+        if (slots <= baseline.vram_slots) return null;
+        const ram_bytes = try std.math.mul(usize, count - slots, max_slots_bytes);
+        return .{ .vram_slots = @intCast(slots), .vram_bytes = used_bytes, .ram_bytes = ram_bytes };
+    }
+
+    pub fn withinStaticBudget(
+        allocator: std.mem.Allocator,
+        plans: []const LayerPlan,
+        page_sizes: []const usize,
+        baseline: StaticPlacement,
+    ) !?CompactPlacement {
+        if (plans.len == 0 or plans.len != page_sizes.len) return error.InvalidFitq2ExpertPlacement;
+        const count = plans[0].experts.len;
+        if (baseline.vram_slots >= count) return null;
+        const sizes = try allocator.alloc(usize, try std.math.mul(usize, plans.len, count));
+        defer allocator.free(sizes);
+        const totals = try allocator.alloc(usize, count);
+        defer allocator.free(totals);
+        @memset(totals, 0);
+        var max_slots_bytes: usize = 0;
+        for (plans, page_sizes, 0..) |plan, stride, li| {
+            if (plan.experts.len != count) return error.InvalidFitq2ExpertPlacement;
+            max_slots_bytes = try std.math.add(usize, max_slots_bytes, stride);
+            for (plan.experts, sizes[li * count ..][0..count], totals) |expert, *size, *total| {
+                size.* = try pager_mod.computeFitqExpertSlabBytes(expert.layout());
+                if (size.* > stride) return error.InvalidFitq2ExpertPlacement;
+                total.* = try std.math.add(usize, total.*, size.*);
+            }
+        }
+
+        // Keep one regular slot per layer and pack the leading experts together.
+        // The fixed budget already covers that regular slot on every layer.
+        const placement = (try fromTotals(totals, max_slots_bytes, baseline)) orelse return null;
+        const prefix_len: usize = placement.vram_slots - 1;
+        const packed_sizes = try allocator.alloc(usize, try std.math.mul(usize, plans.len, prefix_len));
+        errdefer allocator.free(packed_sizes);
+        const prefix = try allocator.alloc([]const usize, plans.len);
+        for (prefix, 0..) |*layer, li| {
+            const row = packed_sizes[li * prefix_len ..][0..prefix_len];
+            @memcpy(row, sizes[li * count ..][0..prefix_len]);
+            layer.* = row;
+        }
+        return .{
+            .placement = placement,
+            .prefix = prefix,
+            .expert_sizes = packed_sizes,
+        };
+    }
+};
+
+pub fn compactResidencyEnabled() bool {
+    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_compact_residency) orelse "0");
+}
+
+pub fn hotLoanSlots() u32 {
+    const env = util.env;
+    return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "0")) abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS else 2;
+}
+
+pub fn prefillBankSlots(cold: usize, layers: usize) usize {
+    if (cold == 0 or !hotLoanEnabled() or !decodeStageEnabled() or hotLoanSlots() == 2) return cold;
+    return slotsForLoan(cold, layers);
+}
+
+fn slotsForLoan(cold: usize, layers: usize) usize {
+    // The two prefill banks form one contiguous scratch region during decode.
+    const slots = DecodeStage.max_slots + layers * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS;
+    return @max(cold, (slots + 1) / 2);
+}
+
+test "wide FITQ2 loan reserves space across both banks" {
+    try std.testing.expectEqual(@as(usize, 168), slotsForLoan(60, 40));
+    try std.testing.expectEqual(@as(usize, 200), slotsForLoan(200, 40));
+    try std.testing.expectEqual(@as(usize, 0), prefillBankSlots(0, 40));
 }
 
 pub fn stagedTableBytes(expert_count: u32) usize {
@@ -81,6 +180,7 @@ pub fn initStaticPager(
     expert_count: u32,
     vram_slots: u32,
     page_bytes: []const usize,
+    packed_prefix: ?[]const []const usize,
 ) !*pager_mod.MoeExpertPager {
     if (vram_slots == 0 or vram_slots > expert_count) return error.InvalidFitq2ExpertPlacement;
     const pager = try allocator.create(pager_mod.MoeExpertPager);
@@ -88,11 +188,12 @@ pub fn initStaticPager(
     pager.* = try pager_mod.MoeExpertPager.initStaged(allocator, device, q_copy, page_bytes.len, expert_count, page_bytes, .{
         .dev_idx = dev_idx,
         .vram_kind = mem_kind,
-        .vram_slots_per_layer = vram_slots,
+        .vram_slots_per_layer = if (packed_prefix != null) 1 else vram_slots,
         .ram_slots_per_layer = expert_count - vram_slots,
         .min_slots_per_layer = 1,
         .shared_vram_slab = false,
         .non_inclusive = true,
+        .fixed_resident_prefix_bytes = packed_prefix,
     });
     return pager;
 }
@@ -102,6 +203,7 @@ pub const Bank = struct {
     down_descs_va: u64,
     stage_gate_up_descs_va: u64 = 0,
     stage_down_descs_va: u64 = 0,
+    cold_pages_va: u64 = 0,
     gate_up_sign_va: u64,
     gate_up_rot_in: u32,
     gate_up_codes: u32,
@@ -110,6 +212,8 @@ pub const Bank = struct {
     ep_rank: u32,
     ep_world: u32,
     host_experts: u32,
+    loan_cache_layer: u32 = 0,
+    loan_hot_ids: [abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS]u32 = @splat(abi.HIX2_MOE_SKIP_EID),
 
     pub fn staged(self: Bank) Bank {
         var bank = self;
@@ -126,7 +230,7 @@ fn useGroupedPrefill(value: ?[]const u8, world: usize, all_gfx1030: bool) bool {
 }
 
 pub fn groupedPrefillEnabled(world: usize, all_gfx1030: bool) bool {
-    const env = @import("util").env;
+    const env = util.env;
     return useGroupedPrefill(env.getSlice(env.Names.ds41_fitq2_grouped_prefill), world, all_gfx1030);
 }
 
@@ -141,6 +245,198 @@ test "DeepSeek FITQ2 grouped prefill auto requires homogeneous gfx1030 TP2 or TP
         try std.testing.expect(useGroupedPrefill("1", world, false));
     }
 }
+
+pub fn decodeStageEnabled() bool {
+    const env = util.env;
+    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_decode_stage) orelse "0");
+}
+
+pub fn hotLoanEnabled() bool {
+    const env = util.env;
+    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_hot_loan) orelse "0");
+}
+
+pub fn groupedVerifyEnabled() bool {
+    const env = util.env;
+    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_grouped_verify) orelse "0");
+}
+
+pub fn overlapStageEnabled() bool {
+    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_overlap_stage) orelse "0");
+}
+
+pub fn decodeStageTableBytes(experts: usize) usize {
+    return experts * @sizeOf(abi.Hix2Ds41Fitq2DecodePage) + 64;
+}
+
+pub const DecodeStage = struct {
+    pub const max_slots = 16;
+    pub const max_pairs = abi.HIX2_DS41_FITQ2_STAGE_MAX_PAIRS;
+    const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
+    const LoanCache = struct {
+        prepare_kernel: hal.KernelDesc,
+        copy_kernel: hal.KernelDesc,
+        tags_va: u64,
+        layers: usize,
+    };
+
+    prepare_kernel: hal.KernelDesc,
+    copy_kernel: hal.KernelDesc,
+    gate_up_descs_va: u64,
+    down_descs_va: u64,
+    copy_list_va: u64,
+    loan_cache: ?LoanCache = null,
+
+    pub fn scratchBytes(experts: usize, layers: usize) usize {
+        const cache_bytes = if (hotLoanEnabled()) layers * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS * @sizeOf(u64) + 64 else 0;
+        return 2 * experts * @sizeOf(abi.Hix2FitqDesc) +
+            (1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) * @sizeOf(u32) + 3 * 64 + cache_bytes;
+    }
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        hsaco_dir: []const u8,
+        arena: *arena_mod.VramArena,
+        experts: usize,
+        layers: usize,
+    ) !DecodeStage {
+        const module = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_fitq2_decode_stage.hsaco");
+        const cache: ?LoanCache = if (hotLoanEnabled()) cache: {
+            const tags = try allocator.alloc(u64, layers * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
+            defer allocator.free(tags);
+            @memset(tags, 0);
+            break :cache .{
+                .prepare_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_loan_prepare"),
+                .copy_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_loan_copy"),
+                .tags_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(tags), 64)).va,
+                .layers = layers,
+            };
+        } else null;
+        return .{
+            .prepare_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_stage_prepare"),
+            .copy_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_stage_copy"),
+            .gate_up_descs_va = (try arena.alloc(experts * @sizeOf(abi.Hix2FitqDesc), 64)).va,
+            .down_descs_va = (try arena.alloc(experts * @sizeOf(abi.Hix2FitqDesc), 64)).va,
+            .copy_list_va = (try arena.alloc((1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) * @sizeOf(u32), 64)).va,
+            .loan_cache = cache,
+        };
+    }
+
+    pub fn submit(
+        self: DecodeStage,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        bank: Bank,
+        loan: pager_mod.MoeExpertPager.PrefillBankLoan,
+        eids_va: u64,
+        pairs: u32,
+    ) !Bank {
+        if (bank.cold_pages_va == 0 or pairs > max_pairs) return bank;
+        const args: abi.Hix2Ds41Fitq2DecodeStageArgs = .{
+            .routes_va = eids_va,
+            .pages_va = bank.cold_pages_va,
+            .source_w13_va = bank.gate_up_descs_va,
+            .source_w2_va = bank.down_descs_va,
+            .staged_w13_va = self.gate_up_descs_va,
+            .staged_w2_va = self.down_descs_va,
+            .scratch_va = loan.va,
+            .copy_list_va = self.copy_list_va,
+            .experts = bank.n_experts_local,
+            .pairs = pairs,
+            .stage_slots = @intCast(@min(max_slots, loan.slots)),
+            .slot_bytes = @intCast(loan.slot_bytes),
+        };
+        const n_hot = hotLoanSlots();
+        const use_cache = if (self.loan_cache) |cache|
+            bank.loan_cache_layer < cache.layers and args.stage_slots + cache.layers * n_hot <= 2 * loan.slots
+        else
+            false;
+        if (use_cache) {
+            const cache = self.loan_cache.?;
+            const tag_offset: u64 = @as(u64, bank.loan_cache_layer) * n_hot;
+            const cache_args: abi.Hix2Ds41Fitq2DecodeLoanArgs = .{
+                .stage = args,
+                .tags_va = cache.tags_va + tag_offset * @sizeOf(u64),
+                .generation = loan.generation,
+                .hot_ids = bank.loan_hot_ids,
+                .slot_base = args.stage_slots + @as(u32, @intCast(tag_offset)),
+                .hot_slots = n_hot,
+            };
+            try device.submitKernelEx(q, cache.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+            try device.submitKernelEx(q, cache.copy_kernel, .{ args.stage_slots + n_hot, 16, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+        } else {
+            try device.submitKernelEx(q, self.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+            try device.submitKernelEx(q, self.copy_kernel, .{ args.stage_slots, 16, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        }
+        var result = bank;
+        result.gate_up_descs_va = self.gate_up_descs_va;
+        result.down_descs_va = self.down_descs_va;
+        return result;
+    }
+};
+
+pub const DecodeStageOverlap = struct {
+    const Fences = struct { routes_ready: hal.Signal, weights_ready: hal.Signal };
+
+    queue: hal.QueueHandle,
+    fences: []Fences,
+
+    pub fn init(allocator: std.mem.Allocator, device: hal.DeviceHAL, dev_idx: u32, layers: usize) !DecodeStageOverlap {
+        const queue = try device.createQueue(dev_idx, .normal);
+        errdefer device.destroyQueue(queue);
+        const fences = try allocator.alloc(Fences, layers);
+        errdefer allocator.free(fences);
+        var initialized: usize = 0;
+        errdefer for (fences[0..initialized]) |pair| {
+            device.freeSignal(dev_idx, pair.weights_ready);
+            device.freeSignal(dev_idx, pair.routes_ready);
+        };
+        for (fences) |*pair| {
+            const routes_ready = try device.allocSignal(dev_idx);
+            errdefer device.freeSignal(dev_idx, routes_ready);
+            pair.* = .{ .routes_ready = routes_ready, .weights_ready = try device.allocSignal(dev_idx) };
+            initialized += 1;
+        }
+        return .{ .queue = queue, .fences = fences };
+    }
+
+    pub fn deinit(self: DecodeStageOverlap, allocator: std.mem.Allocator, device: hal.DeviceHAL, dev_idx: u32) void {
+        device.destroyQueue(self.queue);
+        for (self.fences) |pair| {
+            device.freeSignal(dev_idx, pair.weights_ready);
+            device.freeSignal(dev_idx, pair.routes_ready);
+        }
+        allocator.free(self.fences);
+    }
+
+    pub fn begin(
+        self: DecodeStageOverlap,
+        device: hal.DeviceHAL,
+        compute_q: hal.QueueHandle,
+        layer: usize,
+        stage: DecodeStage,
+        bank: Bank,
+        loan: pager_mod.MoeExpertPager.PrefillBankLoan,
+        routes_va: u64,
+        pairs: u32,
+    ) !Bank {
+        // Per-layer signals avoid rearming a dependency while the previous layer
+        // still owns its packets. The forward finishes before entering the next turn.
+        const fences = &self.fences[layer];
+        try device.submitBarrier(compute_q, &.{}, &fences.routes_ready);
+        try device.submitBarrierEx(self.queue, &.{fences.routes_ready}, null, .{ .acquire = .system, .flush_doorbell = false });
+        const staged = try stage.submit(device, self.queue, bank, loan, routes_va, pairs);
+        try device.submitBarrier(self.queue, &.{}, &fences.weights_ready);
+        return staged;
+    }
+
+    pub fn depend(self: DecodeStageOverlap, device: hal.DeviceHAL, compute_q: hal.QueueHandle, layer: usize) !void {
+        try device.submitBarrierEx(compute_q, &.{self.fences[layer].weights_ready}, null, .{ .acquire = .system, .flush_doorbell = false });
+    }
+};
 
 pub fn loadGroupedSortKernel(
     allocator: std.mem.Allocator,
@@ -184,6 +480,41 @@ pub const GroupedTiles = struct {
     }
 };
 
+pub const VerifyGroups = struct {
+    groups_va: u64,
+    num_uniq_va: u64,
+    tokens: u32,
+
+    pub fn sort(
+        self: VerifyGroups,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernel: hal.KernelDesc,
+        eids_va: u64,
+        top_k: u32,
+        expert_count: u32,
+    ) !void {
+        std.debug.assert(self.tokens >= 2 and self.tokens <= 8 and self.tokens * top_k <= 128);
+        const args: abi.Hix2Qwen4MoeGroupSmallMArgs = .{
+            .router_ids_va = eids_va,
+            .groups_va = self.groups_va,
+            .num_uniq_va = self.num_uniq_va,
+            .pairs = self.tokens * top_k,
+            .top_k = top_k,
+            .expert_mod = expert_count,
+            // Match the GEMV's four- or six-row accumulation block.
+            .pad = if (self.tokens <= 4) 1 else 2,
+        };
+        try device.submitKernelEx(q, kernel, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    }
+};
+
+pub const Dispatch = union(enum) {
+    routed,
+    grouped_prefill: GroupedTiles,
+    grouped_verify: VerifyGroups,
+};
+
 pub const Forward = struct {
     kernels: fitq.Fitq2Kernels,
     input: fitq2_projection.Scratch,
@@ -220,7 +551,7 @@ pub const Forward = struct {
         hidden: u32,
         inter: u32,
         limit: f32,
-        grouped_tiles: ?GroupedTiles,
+        dispatch: Dispatch,
     ) !void {
         const pairs = tokens * top_k;
         const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
@@ -251,7 +582,7 @@ pub const Forward = struct {
             .x_src_div = top_k,
             .out_f32 = 0,
             .use_slc = 0,
-        }, grouped_tiles, opts);
+        }, dispatch, opts);
 
         const swiglu: abi.Hix2FitqClampedSwigluQuantA8Args = .{
             .swiglu = .{
@@ -284,7 +615,7 @@ pub const Forward = struct {
             .x_src_div = 1,
             .out_f32 = 0,
             .use_slc = 0,
-        }, grouped_tiles, opts);
+        }, dispatch, opts);
         const unrot: abi.Hix2FitqUnrotOutArgs = .{
             .y_va = output_va,
             .out_signs_va = 0,
@@ -306,7 +637,7 @@ pub const Forward = struct {
         q: hal.QueueHandle,
         codes: u32,
         args: abi.Hix2FitqGemvA8Args,
-        grouped_tiles: ?GroupedTiles,
+        dispatch: Dispatch,
         opts: hal.DispatchOpts,
     ) !void {
         var pending = codes;
@@ -315,16 +646,16 @@ pub const Forward = struct {
             .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi },
         }) |group| {
             // Preserve the decode launches while measuring grouped prefill independently.
-            if (grouped_tiles == null and group.mask == fitq.FITQ2_V4_HI_CODE_MASK) break;
+            if (dispatch == .routed and group.mask == fitq.FITQ2_V4_HI_CODE_MASK) break;
             if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
-                try submitMatmul(device, q, group.kernels, args, grouped_tiles, opts);
+                try submitMatmul(device, q, group.kernels, args, dispatch, opts);
                 pending &= ~group.mask;
             }
         }
         while (pending != 0) {
             const code = @ctz(pending);
             pending &= pending - 1;
-            try submitMatmul(device, q, self.kernels.forCode(code), args, grouped_tiles, opts);
+            try submitMatmul(device, q, self.kernels.forCode(code), args, dispatch, opts);
         }
     }
 
@@ -333,10 +664,28 @@ pub const Forward = struct {
         q: hal.QueueHandle,
         kernels: fitq.Fitq2CodeKernels,
         args: abi.Hix2FitqGemvA8Args,
-        grouped_tiles: ?GroupedTiles,
+        dispatch: Dispatch,
         opts: hal.DispatchOpts,
     ) !void {
-        if (grouped_tiles) |tiles| {
+        if (dispatch == .grouped_verify) {
+            const groups = dispatch.grouped_verify;
+            const gemv: abi.Hix2FitqGemvA8GroupedArgs = .{
+                .x_i8_va = args.x_i8_va,
+                .x_sc_va = args.x_sc_va,
+                .x_sum_va = args.x_sum_va,
+                .desc_va = args.desc_va,
+                .groups_va = groups.groups_va,
+                .num_uniq_va = groups.num_uniq_va,
+                .out_va = args.out_va,
+                .out_stride = args.out_stride,
+                .out_f32 = args.out_f32,
+                .use_slc = args.use_slc,
+                .x_is_pid = @intFromBool(args.x_src_div == 1),
+            };
+            const kernel = kernels.selectGroupedKernel(true, false, groups.tokens);
+            try device.submitKernelEx(q, kernel, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
+        } else if (dispatch == .grouped_prefill) {
+            const tiles = dispatch.grouped_prefill;
             const gemm: abi.Hix2FitqGemmA8Args = .{
                 .x_i8_va = args.x_i8_va,
                 .x_sc_va = args.x_sc_va,
@@ -364,10 +713,11 @@ pub const Forward = struct {
 };
 
 const Expert = struct {
+    local_id: u32,
     gate_up: fitq.ResolvedMatrixPlan,
     down: fitq.ResolvedMatrixPlan,
 
-    fn layout(self: *const Expert) pager_mod.FitqExpertLayout {
+    pub fn layout(self: *const Expert) pager_mod.FitqExpertLayout {
         return .{ .w13 = self.gate_up.toPagerLayout(0, 0, false), .w2 = self.down.toPagerLayout(0, 0, false) };
     }
 };
@@ -397,6 +747,7 @@ pub const LayerPlan = struct {
             const global_id: u32 = @intCast(local_id * tp.moe_ep_world + tp.moe_ep_rank);
             const records = try weights.fitq2ExpertRecords(&src, mc, layer, global_id);
             expert.* = .{
+                .local_id = @intCast(local_id),
                 .gate_up = try fitq.ResolvedMatrixPlan.resolve(records.gate_up, .full, fitq.v2_codec_opts),
                 .down = try fitq.ResolvedMatrixPlan.resolve(records.down, .full, fitq.v2_codec_opts),
             };
@@ -419,6 +770,20 @@ pub const LayerPlan = struct {
     pub fn deinit(self: *LayerPlan) void {
         self.allocator.free(self.experts);
         self.* = undefined;
+    }
+
+    pub fn stageByHeat(self: *LayerPlan, global_order: []const u32) !void {
+        var local_order: [512]u32 = undefined;
+        if (self.experts.len > local_order.len) return error.InvalidFitq2ExpertOrder;
+        const ids = local_order[0..self.experts.len];
+        try selectLocalExpertOrder(global_order, self.ep_rank, self.ep_world, ids);
+
+        var offsets: [512]usize = undefined;
+        for (self.experts, 0..) |expert, index| offsets[expert.local_id] = index;
+        const reordered = try self.allocator.alloc(Expert, self.experts.len);
+        defer self.allocator.free(reordered);
+        for (reordered, ids) |*expert, id| expert.* = self.experts[offsets[id]];
+        @memcpy(self.experts, reordered);
     }
 
     pub fn pageBytes(self: *const LayerPlan) !usize {
@@ -463,25 +828,44 @@ pub const LayerPlan = struct {
         defer self.allocator.free(gate_up_descs);
         const down_descs = try self.allocator.alloc(abi.Hix2FitqDesc, self.experts.len);
         defer self.allocator.free(down_descs);
+        const loan = if (decodeStageEnabled()) pager.idlePrefillBank() else null;
+        const cold_pages: []abi.Hix2Ds41Fitq2DecodePage = if (loan != null) try self.allocator.alloc(abi.Hix2Ds41Fitq2DecodePage, self.experts.len) else &.{};
+        defer if (cold_pages.len != 0) self.allocator.free(cold_pages);
+        if (cold_pages.len != 0) @memset(cold_pages, .{ .va = 0, .bytes = 0, .pad = 0 });
         var host_experts: u32 = 0;
-        for (gate_up_descs, down_descs, 0..) |*gu, *down, i| {
-            const eid: u32 = @intCast(i);
-            const address = pager.getExpertActiveSlotVa(layer_idx, eid) orelse host: {
+        var hot_ids: [abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS]u32 = @splat(abi.HIX2_MOE_SKIP_EID);
+        for (self.experts, 0..) |expert, page_idx| {
+            const page_id: u32 = @intCast(page_idx);
+            const address = pager.getExpertActiveSlotVa(layer_idx, page_id) orelse host: {
+                if (host_experts < hot_ids.len) hot_ids[host_experts] = expert.local_id;
                 host_experts += 1;
-                break :host pager.getExpertRamSlabGpuVa(layer_idx, eid);
+                const va = pager.getExpertRamSlabGpuVa(layer_idx, page_id);
+                if (loan) |bank_loan| {
+                    const len = pager.getExpertMeta(layer_idx, page_id).slabBytes(bank_loan.slot_bytes);
+                    const bytes = std.mem.alignForward(usize, len, 16);
+                    if (va % 16 != 0 or bytes > bank_loan.slot_bytes) return error.InvalidFitq2ExpertPlacement;
+                    cold_pages[expert.local_id] = .{ .va = va, .bytes = @intCast(bytes), .pad = 0 };
+                }
+                break :host va;
             };
             if (address == 0) return error.MissingFitq2ExpertGpuAddress;
-            const meta = pager.getExpertMeta(layer_idx, eid);
-            gu.* = meta.makeDescFitqW13(address);
-            down.* = meta.makeDescFitqW2(address);
+            const meta = pager.getExpertMeta(layer_idx, page_id);
+            // Keep descriptor indices in the router's EP order even when placement is reordered.
+            gate_up_descs[expert.local_id] = meta.makeDescFitqW13(address);
+            down_descs[expert.local_id] = meta.makeDescFitqW2(address);
         }
         const gate_up = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_up_descs), 64);
         const down = try arena.allocUpload(device, std.mem.sliceAsBytes(down_descs), 64);
+        const cold_pages_va = if (cold_pages.len != 0) (try arena.allocUpload(device, std.mem.sliceAsBytes(cold_pages), 64)).va else 0;
         var stage_gate_up_va: u64 = 0;
         var stage_down_va: u64 = 0;
         if (pager.canUsePrefillDualStage()) {
             const stage_gate_up = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_up_descs), 64);
             const stage_down = try arena.allocUpload(device, std.mem.sliceAsBytes(down_descs), 64);
+            const ids = try self.allocator.alloc(u32, self.experts.len);
+            defer self.allocator.free(ids);
+            for (self.experts, ids) |expert, *id| id.* = expert.local_id;
+            try pager.attachPrefillDescIds(layer_idx, ids);
             pager.attachLayerDescTables(layer_idx, arena.buf, stage_gate_up.offset, arena.buf, stage_down.offset);
             stage_gate_up_va = stage_gate_up.va;
             stage_down_va = stage_down.va;
@@ -491,6 +875,7 @@ pub const LayerPlan = struct {
             .down_descs_va = down.va,
             .stage_gate_up_descs_va = stage_gate_up_va,
             .stage_down_descs_va = stage_down_va,
+            .cold_pages_va = cold_pages_va,
             .gate_up_sign_va = input_sign_va,
             .gate_up_rot_in = first.rot_in,
             .gate_up_codes = gate_up_codes,
@@ -499,6 +884,8 @@ pub const LayerPlan = struct {
             .ep_rank = self.ep_rank,
             .ep_world = self.ep_world,
             .host_experts = host_experts,
+            .loan_cache_layer = @intCast(layer_idx),
+            .loan_hot_ids = hot_ids,
         };
     }
 
@@ -543,3 +930,69 @@ pub const LayerPlan = struct {
         try plan.copyOutSignsBytes(self.allocator, sign_out);
     }
 };
+
+fn selectLocalExpertOrder(global: []const u32, rank: u32, world: u32, out: []u32) !void {
+    if (world == 0 or rank >= world or global.len > 512 or global.len != out.len * world) return error.InvalidFitq2ExpertOrder;
+    var seen: std.StaticBitSet(512) = .empty;
+    var n: usize = 0;
+    for (global) |global_id| {
+        if (global_id >= global.len or seen.isSet(global_id)) return error.InvalidFitq2ExpertOrder;
+        seen.set(global_id);
+        if (global_id % world == rank) {
+            out[n] = global_id / world;
+            n += 1;
+        }
+    }
+}
+
+test "FITQ2 expert heat order keeps striped EP routing IDs" {
+    const order = [_]u32{ 7, 4, 1, 2, 3, 0, 6, 5 };
+    var out: [2]u32 = undefined;
+    try selectLocalExpertOrder(&order, 0, 4, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, &out);
+    try selectLocalExpertOrder(&order, 2, 4, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, &out);
+    try std.testing.expectError(error.InvalidFitq2ExpertOrder, selectLocalExpertOrder(&.{ 7, 4, 1, 2, 3, 0, 6, 4 }, 0, 4, &out));
+}
+
+test "FITQ2 TP8 heat order maps all 384 experts and fits both loan banks" {
+    const t = std.testing;
+    var order: [384]u32 = undefined;
+    for (&order, 0..) |*id, i| id.* = @intCast((i * 73 + 7) % order.len);
+    var seen: std.StaticBitSet(384) = .empty;
+    var local: [48]u32 = undefined;
+    for (0..8) |r| {
+        const rank: u32 = @intCast(r);
+        try selectLocalExpertOrder(&order, rank, 8, &local);
+        var cursor: usize = 0;
+        for (order) |global| {
+            if (global % 8 != rank) continue;
+            try t.expect(cursor < local.len and local[cursor] < 48);
+            try t.expectEqual(global, 8 * local[cursor] + rank);
+            try t.expect(!seen.isSet(global));
+            seen.set(global);
+            cursor += 1;
+        }
+        try t.expectEqual(local.len, cursor);
+    }
+    try t.expectEqual(order.len, seen.count());
+    try t.expectError(error.InvalidFitq2ExpertOrder, selectLocalExpertOrder(&order, 8, 8, &local));
+    try t.expectError(error.InvalidFitq2ExpertOrder, selectLocalExpertOrder(&order, 7, 8, local[0..47]));
+    try t.expectEqual(@as(usize, 168), slotsForLoan(local.len, 40));
+    try t.expectEqual(@as(usize, 0), prefillBankSlots(0, 40));
+}
+
+test "CompactPlacement.fromTotals increases resident slots within fixed budget" {
+    const t = std.testing;
+    // 2 layers * 4 experts, max stride = 100 each (200 total/slot across layers).
+    // Baseline: 2 slots -> 400 bytes; 2 cold experts -> 400 ram bytes.
+    const baseline: StaticPlacement = .{ .vram_slots = 2, .vram_bytes = 400, .ram_bytes = 400 };
+    // Prefix totals: e0=80, e1=100, e2=150, e3=200.
+    // Reserved regular slot = 200; e0 -> 280; e1 -> 380; e2 -> 530 (>400 stop) => 3 resident slots.
+    const got = (try CompactPlacement.fromTotals(&.{ 80, 100, 150, 200 }, 200, baseline)).?;
+    try t.expectEqual(@as(u32, 3), got.vram_slots);
+    try t.expectEqual(@as(usize, 380), got.vram_bytes);
+    try t.expectEqual(@as(usize, 200), got.ram_bytes);
+    // Already fits everything -> null.
+    try t.expectEqual(@as(?StaticPlacement, null), try CompactPlacement.fromTotals(&.{ 80, 100 }, 200, baseline));
+}

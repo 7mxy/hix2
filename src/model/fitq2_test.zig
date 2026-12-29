@@ -2212,6 +2212,18 @@ fn testFitq2OffloadPagerCase(
     }
 }
 
+// @min with a comptime cap of 16 produces u5. Widen before converting
+// the list index to a byte offset so that 9 and 17 words do not wrap.
+fn firstLoanCopyOffset(bank_slots: usize) usize {
+    const transient: usize = @min(ds41_experts.DecodeStage.max_slots, bank_slots);
+    return (1 + transient) * @sizeOf(u32);
+}
+
+test "FITQ2 loan copy offset follows the transient entries" {
+    try std.testing.expectEqual(@as(usize, 36), firstLoanCopyOffset(8));
+    try std.testing.expectEqual(@as(usize, 68), firstLoanCopyOffset(20));
+}
+
 /// Run an actual checkpoint expert through the DS4.1 projection path. A fixture
 /// may store all other payloads as sparse holes. Only the named expert and its
 /// input signs are read by this test.
@@ -2338,7 +2350,7 @@ fn testDeepSeekFitq2RoutedExpert(
     const page_bytes = [_]usize{try sample.pageBytes()};
     const q_copy = try device.createQueue(0, .normal);
     defer device.destroyQueue(q_copy);
-    const resident = try ds41_experts.initStaticPager(allocator, device, 0, q_copy, mem_kind, 1, 1, &page_bytes);
+    const resident = try ds41_experts.initStaticPager(allocator, device, 0, q_copy, mem_kind, 1, 1, &page_bytes, null);
     defer allocator.destroy(resident);
     defer resident.deinit();
     var pinned = try expert_pager.MoeExpertPager.initStaged(allocator, device, q_copy, 1, 1, &page_bytes, .{
@@ -2374,7 +2386,7 @@ fn testDeepSeekFitq2RoutedExpert(
     const host_result = try allocator.alloc(u16, values.len);
     defer allocator.free(host_result);
     for ([_]ds41_experts.Bank{ vram_bank, host_bank }, [_][]u16{ vram_result, host_result }) |bank, result| {
-        try fwd.submit(device, q, bank, input.va, routes.va, output.va, n, 1, hidden, inter, mc.swiglu_limit, null);
+        try fwd.submit(device, q, bank, input.va, routes.va, output.va, n, 1, hidden, inter, mc.swiglu_limit, .routed);
         try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
         try device.waitSignal(q, sig, 5_000_000_000);
         try arena.copyOut(device, std.mem.sliceAsBytes(result), output);
@@ -2442,7 +2454,7 @@ fn testDeepSeekFitq2RoutedExpert(
             @memset(result, 0);
             const output_dev = try scratch.allocUpload(device, std.mem.sliceAsBytes(result), 128);
             if (grouping) |g| try g.sort(device, q, sort, local_routes_dev.va, m, tk, bank.n_experts_local);
-            try prefill.submit(device, q, bank, inputs_dev.va, local_routes_dev.va, output_dev.va, m, tk, hidden, inter, mc.swiglu_limit, grouping);
+            try prefill.submit(device, q, bank, inputs_dev.va, local_routes_dev.va, output_dev.va, m, tk, hidden, inter, mc.swiglu_limit, if (grouping) |g| .{ .grouped_prefill = g } else .routed);
             try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
             try device.waitSignal(q, sig, 5_000_000_000);
             try scratch.copyOut(device, std.mem.sliceAsBytes(result)[0..bytes], output_dev);
@@ -2461,41 +2473,191 @@ fn testDeepSeekFitq2RoutedExpert(
         if (!grouped_ok) return error.VerificationFailed;
 
         if (util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_stage_prefill) orelse "0")) {
-            var duplicated = [_]@TypeOf(sample.experts[0]){ sample.experts[0], sample.experts[0] };
+            const compact = ds41_experts.compactResidencyEnabled();
+            var duplicated: [3]@TypeOf(sample.experts[0]) = @splat(sample.experts[0]);
+            duplicated[0].local_id = 1;
+            if (compact) duplicated[1].local_id = 2;
+            const experts: u32 = if (compact) 3 else 2;
+            const resident_count = experts - 1;
+            const staged_page = page_bytes[0] + (if (compact) @as(usize, 256) else 0);
             var staged_plan = sample;
-            staged_plan.experts = &duplicated;
-            const staged_pages: [3]usize = @splat(page_bytes[0]);
-            const pager = try ds41_experts.initStaticPager(allocator, device, 0, q_copy, mem_kind, 2, 1, &staged_pages);
+            staged_plan.experts = duplicated[0..experts];
+            const staged_pages: [3]usize = @splat(staged_page);
+            const prefix: []const usize = &.{page_bytes[0]};
+            const packed_sizes: [3][]const usize = @splat(prefix);
+            const pager = try ds41_experts.initStaticPager(allocator, device, 0, q_copy, mem_kind, experts, resident_count, &staged_pages, if (compact) &packed_sizes else null);
             defer allocator.destroy(pager);
             defer pager.deinit();
-            try pager.reserveFixedPrefillStage(1, page_bytes[0], mem_kind);
+            const hot_loan = ds41_experts.hotLoanEnabled();
+            const stage_slots = ds41_experts.prefillBankSlots(if (hot_loan) 8 else 1, 3);
+            try pager.reserveFixedPrefillStage(stage_slots, stage_slots * staged_page, mem_kind);
             var banks: [3]ds41_experts.Bank = undefined;
             for (&banks, 0..) |*bank, li| {
                 bank.* = try staged_plan.uploadStaticBank(device, &scratch, pager, li);
-                if (bank.host_experts != 1 or pager.isExpertResidentInVram(li, 1)) return error.InvalidExpertMemoryTier;
+                if (bank.host_experts != 1 or pager.isExpertResidentInVram(li, resident_count)) return error.InvalidExpertMemoryTier;
+                if (compact and (!pager.isExpertResidentInVram(li, 0) or !pager.isExpertResidentInVram(li, 1))) return error.InvalidExpertMemoryTier;
             }
-            for (&local_routes) |*route| if (route.* == 0) {
-                route.* = 1;
-            };
-            const cold_routes = try scratch.allocUpload(device, std.mem.asBytes(&local_routes), 64);
             const staged_output = try scratch.alloc(bytes, 128);
             try pager.beginPrefillColdStage(0);
             for (banks, 0..) |bank, li| {
                 if (li + 1 < banks.len) try pager.beginPrefillColdStage(li + 1);
                 try pager.waitPrefillColdStage(li, q);
+                const cold_va = pager.getExpertActiveSlotVa(li, resident_count) orelse return error.InvalidExpertMemoryTier;
+                const expected_descs = pager.getExpertMeta(li, resident_count);
+                const staged_descs = bank.staged();
+                for ([_]u64{ staged_descs.gate_up_descs_va, staged_descs.down_descs_va }, [_]u64{
+                    expected_descs.makeDescFitqW13(cold_va).qdata_va,
+                    expected_descs.makeDescFitqW2(cold_va).qdata_va,
+                }) |va, expected_va| {
+                    var desc: abi.Hix2FitqDesc = undefined;
+                    try device.copyD2H(std.mem.asBytes(&desc), scratch.buf, @intCast(va - scratch.buf.va));
+                    if (desc.qdata_va != expected_va) return error.VerificationFailed;
+                }
                 @memset(grouped_vram, 0);
                 try scratch.copyIn(device, staged_output, std.mem.sliceAsBytes(grouped_vram));
-                try tiles.sort(device, q, sort, cold_routes.va, m, tk, bank.n_experts_local);
-                try prefill.submit(device, q, bank.staged(), inputs_dev.va, cold_routes.va, staged_output.va, m, tk, hidden, inter, mc.swiglu_limit, tiles);
+                try tiles.sort(device, q, sort, local_routes_dev.va, m, tk, bank.n_experts_local);
+                try prefill.submit(device, q, staged_descs, inputs_dev.va, local_routes_dev.va, staged_output.va, m, tk, hidden, inter, mc.swiglu_limit, .{ .grouped_prefill = tiles });
                 try pager.releasePrefillColdStage(li, q);
                 try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
                 try device.waitSignal(q, sig, 5_000_000_000);
                 try scratch.copyOut(device, std.mem.sliceAsBytes(grouped_vram), staged_output);
-                if (!std.mem.eql(u16, grouped_host, grouped_vram) or pager.getExpertActiveSlotVa(li, 1) != null) return error.VerificationFailed;
+                if (!std.mem.eql(u16, grouped_host, grouped_vram) or pager.getExpertActiveSlotVa(li, resident_count) != null) return error.VerificationFailed;
             }
             try pager.drainPrefillColdStage(q);
-            try out.print("[PASS] DS4.1 FITQ2 staged group M={d} K={d}: exact against pinned RAM across three layers and two VRAM banks\n", .{ m, tk });
+            try out.print("[PASS] DS4.1 FITQ2 staged group M={d} K={d}: swapped IDs mapped to their staged pages and matched pinned RAM\n", .{ m, tk });
+            if (compact) try out.print("[PASS] DS4.1 FITQ2 compact resident M={d} K={d}: exact-size and fixed experts survived all three staged layers\n", .{ m, tk });
             try out.flush();
+
+            if (ds41_experts.decodeStageEnabled()) {
+                const loan = pager.idlePrefillBank() orelse return error.MissingFitq2ExpertGpuAddress;
+                const decode_stage = try ds41_experts.DecodeStage.init(allocator, io, device, 0, hsaco_dir, &scratch, experts, banks.len);
+                const overlap = if (ds41_experts.overlapStageEnabled())
+                    try ds41_experts.DecodeStageOverlap.init(allocator, device, 0, 2)
+                else
+                    null;
+                defer if (overlap) |state| state.deinit(allocator, device, 0);
+                const decode_routes = [_]u32{ 0, 1, 0, 0, 1, 0, 1, 1, 0, std.math.maxInt(u32), 1, 0, 1, 1, 0, 1 };
+                const decode_routes_dev = try scratch.allocUpload(device, std.mem.asBytes(&decode_routes), 64);
+                const decode_m: u32 = decode_routes.len / tk;
+                const decode_len = decode_routes.len * hidden;
+                const compare = grouped_host[0..decode_len];
+                const staged_result = grouped_vram[0..decode_len];
+                const decode_output = try scratch.alloc(decode_len * @sizeOf(u16), 128);
+                const sort_verify = if (ds41_experts.groupedVerifyEnabled()) kernel: {
+                    const module = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_moe.hsaco");
+                    break :kernel try device.getKernel(module, "hix2_qwen4_moe_group_small_m");
+                } else null;
+                const verify_groups: ds41_experts.VerifyGroups = .{
+                    .groups_va = if (sort_verify != null) (try scratch.alloc(decode_routes.len * @sizeOf(abi.Hix2MoeUniqueGroup), 64)).va else 0,
+                    .num_uniq_va = counts.va,
+                    .tokens = decode_m,
+                };
+                for (banks[0..2], 0..) |bank, li| {
+                    const staged_bank = if (overlap) |state|
+                        try state.begin(device, q, li, decode_stage, bank, loan, decode_routes_dev.va, decode_routes.len)
+                    else
+                        try decode_stage.submit(device, q, bank, loan, decode_routes_dev.va, decode_routes.len);
+                    for ([_]ds41_experts.Bank{ bank, staged_bank }, [_][]u16{ compare, staged_result }, 0..) |route_bank, result, variant| {
+                        @memset(result, 0);
+                        try scratch.copyIn(device, decode_output, std.mem.sliceAsBytes(result));
+                        if (variant == 1) {
+                            if (overlap) |state| try state.depend(device, q, li);
+                        }
+                        try prefill.submit(device, q, route_bank, inputs_dev.va, decode_routes_dev.va, decode_output.va, decode_m, tk, hidden, inter, mc.swiglu_limit, .routed);
+                        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                        try device.waitSignal(q, sig, 5_000_000_000);
+                        try scratch.copyOut(device, std.mem.sliceAsBytes(result), decode_output);
+                    }
+                    const meta = pager.getExpertMeta(li, resident_count);
+                    var desc: abi.Hix2FitqDesc = undefined;
+                    try device.copyD2H(std.mem.asBytes(&desc), scratch.buf, @intCast(staged_bank.gate_up_descs_va - scratch.buf.va));
+                    const layer_va = if (hot_loan)
+                        loan.va + (@min(ds41_experts.DecodeStage.max_slots, loan.slots) + li * ds41_experts.hotLoanSlots()) * loan.slot_bytes
+                    else
+                        loan.va;
+                    if (desc.qdata_va != meta.makeDescFitqW13(layer_va).qdata_va) return error.DecodeStagePageMismatch;
+                    if (desc.sign_in_va != meta.makeDescFitqW13(layer_va).sign_in_va) return error.DecodeStageSignMismatch;
+                    if (!std.mem.eql(u16, compare, staged_result)) return error.DecodeStageResultMismatch;
+                    if (sort_verify) |sort_small| {
+                        @memset(staged_result, 0);
+                        try scratch.copyIn(device, decode_output, std.mem.sliceAsBytes(staged_result));
+                        try verify_groups.sort(device, q, sort_small, decode_routes_dev.va, tk, bank.n_experts_local);
+                        try prefill.submit(device, q, staged_bank, inputs_dev.va, decode_routes_dev.va, decode_output.va, decode_m, tk, hidden, inter, mc.swiglu_limit, .{ .grouped_verify = verify_groups });
+                        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                        try device.waitSignal(q, sig, 5_000_000_000);
+                        try scratch.copyOut(device, std.mem.sliceAsBytes(staged_result), decode_output);
+                        if (!std.mem.eql(u16, compare, staged_result)) return error.DecodeGroupedResultMismatch;
+                    }
+                }
+                if (hot_loan) {
+                    const copy_id_offset = decode_stage.copy_list_va - scratch.buf.va + firstLoanCopyOffset(loan.slots);
+                    _ = try decode_stage.submit(device, q, banks[0], loan, decode_routes_dev.va, decode_routes.len);
+                    try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                    try device.waitSignal(q, sig, 5_000_000_000);
+                    var copy_id: u32 = undefined;
+                    try device.copyD2H(std.mem.asBytes(&copy_id), scratch.buf, @intCast(copy_id_offset));
+                    if (copy_id != abi.HIX2_MOE_SKIP_EID) return error.DecodeCacheHitMismatch;
+                    for (0..2) |li| {
+                        try pager.beginPrefillColdStage(li);
+                        try pager.waitPrefillColdStage(li, q);
+                        try pager.releasePrefillColdStage(li, q);
+                    }
+                    try pager.drainPrefillColdStage(q);
+                    const after_prefill = pager.idlePrefillBank() orelse return error.MissingFitq2ExpertGpuAddress;
+                    _ = try decode_stage.submit(device, q, banks[0], after_prefill, decode_routes_dev.va, decode_routes.len);
+                    try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                    try device.waitSignal(q, sig, 5_000_000_000);
+                    try device.copyD2H(std.mem.asBytes(&copy_id), scratch.buf, @intCast(copy_id_offset));
+                    if (copy_id != 0 or after_prefill.generation <= loan.generation) return error.DecodeCacheRefreshMismatch;
+                    try out.print("[PASS] DS4.1 FITQ2 hot loan M={d} K={d}: reuses a cold expert between turns and recopies after prefill\n", .{ decode_m, tk });
+                }
+                try out.print("[PASS] DS4.1 FITQ2 decode stage M={d} K={d}: two layers matched pinned RAM with a shared prefill bank\n", .{ decode_m, tk });
+                if (overlap != null) try out.print("[PASS] DS4.1 FITQ2 overlap stage M={d} K={d}: cross-queue staging matched both layers\n", .{ decode_m, tk });
+                if (sort_verify != null) try out.print("[PASS] DS4.1 FITQ2 grouped staged verify M={d} K={d}: both layers matched direct pinned-RAM dispatch\n", .{ decode_m, tk });
+                try out.flush();
+            }
+        }
+
+        if (ds41_experts.groupedVerifyEnabled()) {
+            const module = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_moe.hsaco");
+            const sort_small = try device.getKernel(module, "hix2_qwen4_moe_group_small_m");
+            const small_groups = try scratch.alloc(16 * @sizeOf(abi.Hix2MoeUniqueGroup), 64);
+            const small_output = try scratch.alloc(16 * hidden * @sizeOf(u16), 128);
+            const tail_routes: [12]u32 = @splat(0);
+            const routes_verify = [_]u32{ 0, 0, 0, abi.HIX2_MOE_SKIP_EID } ++ tail_routes;
+            const routes_dev = try scratch.allocUpload(device, std.mem.asBytes(&routes_verify), 64);
+            for ([_]u32{ 2, 4, 5, 8 }) |batch| {
+                const n_values = batch * tk * hidden;
+                const verify_groups: ds41_experts.VerifyGroups = .{
+                    .groups_va = small_groups.va,
+                    .num_uniq_va = counts.va,
+                    .tokens = batch,
+                };
+                var elapsed_ms: [2]f64 = undefined;
+                for ([_]ds41_experts.Dispatch{ .routed, .{ .grouped_verify = verify_groups } }, [_][]u16{ baseline[0..n_values], grouped_host[0..n_values] }, &elapsed_ms) |dispatch, result, *elapsed| {
+                    @memset(result, 0);
+                    try scratch.copyIn(device, small_output, std.mem.sliceAsBytes(result));
+                    const begin = std.Io.Timestamp.now(io, .awake);
+                    for (0..5) |_| {
+                        if (dispatch == .grouped_verify) try verify_groups.sort(device, q, sort_small, routes_dev.va, tk, host_bank.n_experts_local);
+                        try prefill.submit(device, q, host_bank, inputs_dev.va, routes_dev.va, small_output.va, batch, tk, hidden, inter, mc.swiglu_limit, dispatch);
+                        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                        try device.waitSignal(q, sig, 5_000_000_000);
+                    }
+                    elapsed.* = @as(f64, @floatFromInt(begin.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 5.0e6;
+                    try scratch.copyOut(device, std.mem.sliceAsBytes(result), .{
+                        .va = small_output.va,
+                        .offset = small_output.offset,
+                        .size = std.mem.sliceAsBytes(result).len,
+                    });
+                }
+                const exact = std.mem.eql(u16, baseline[0..n_values], grouped_host[0..n_values]);
+                try out.print("[{s}] DS4.1 FITQ2 grouped verify M={d} K={d}: paired pinned-RAM exact={any}, routed={d:.3}ms grouped={d:.3}ms\n", .{
+                    if (exact) "PASS" else "FAIL", batch, tk, exact, elapsed_ms[0], elapsed_ms[1],
+                });
+                try out.flush();
+                if (!exact) return error.VerificationFailed;
+            }
         }
     }
 }

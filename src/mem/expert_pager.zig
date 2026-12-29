@@ -26,6 +26,7 @@ pub const MoeOffloadConfig = struct {
     ssd_offload: ?bool = null,
     layer_weights: ?[]const f32 = null,
     expert_bytes_per_layer: ?[]const []const usize = null,
+    fixed_resident_prefix_bytes: ?[]const []const usize = null,
     min_slots_per_layer: usize = 8,
     protected_ratio_pct: u8 = 75,
     promote_threshold: u8 = 2,
@@ -453,6 +454,7 @@ pub fn ExpertPager(comptime Format: type) type {
             pool: vpage.VirtualPagePool,
             metas: []Format.ExpertMeta = &.{},
             cached_slot_va: []u64,
+            prefill_desc_ids: []u32 = &.{},
             active_slot_va: []u64,
             outlier_vas: []u64,
             tables: Format.DescTables = .{},
@@ -475,6 +477,7 @@ pub fn ExpertPager(comptime Format: type) type {
         shared_emu_slab: ?[]u8 = null,
         shared_slot_stride: usize = 0,
         outlier_vram_buf: ?hal.GpuBuf = null,
+        outlier_slot_sizes: ?[]usize = null,
         outlier_emu_slab: ?[]u8 = null,
         stage_slab_buf: []align(vpage.DISK_ALIGN) u8 = &.{},
         rebalance_interval: u32 = 32,
@@ -541,6 +544,29 @@ pub fn ExpertPager(comptime Format: type) type {
             const normal_exp = try allocator.alloc(usize, n_layers);
             errdefer allocator.free(normal_exp);
             @memset(normal_exp, n_exp);
+
+            // Reuse the existing permanent slab for exact-size, preselected experts.
+            if (cfg.fixed_resident_prefix_bytes) |layers| {
+                if (layers.len != n_layers or cfg.vram_slots_per_layer != 1 or cfg.shared_vram_slab or
+                    !cfg.resolveNonInclusive() or cfg.disk_path != null or cfg.resolveSsdOffload())
+                {
+                    return error.InvalidArgs;
+                }
+                const offs = try allocator.alloc(u64, try std.math.mul(usize, n_layers, n_exp));
+                errdefer allocator.free(offs);
+                @memset(offs, std.math.maxInt(u64));
+                var total_bytes: usize = 0;
+                for (layers, 0..) |sizes, l| {
+                    if (sizes.len == 0 or sizes.len >= n_exp) return error.InvalidArgs;
+                    normal_exp[l] = n_exp - sizes.len;
+                    for (sizes, 0..) |bytes, e| {
+                        if (bytes == 0 or bytes % 256 != 0 or bytes > eff_pb[l]) return error.InvalidArgs;
+                        offs[l * n_exp + e] = total_bytes;
+                        total_bytes = try std.math.add(usize, total_bytes, bytes);
+                    }
+                }
+                return .{ .offs = offs, .total_bytes = total_bytes, .normal_exp = normal_exp };
+            }
 
             const ebl = cfg.expert_bytes_per_layer orelse return .{ .offs = null, .total_bytes = 0, .normal_exp = normal_exp };
             if (ebl.len != n_layers or cfg.vram_slots_per_layer > 0 or cfg.vram_slots_total > 0 or cfg.vram_budget_mb == 0 or n_exp < 16) {
@@ -949,6 +975,13 @@ pub fn ExpertPager(comptime Format: type) type {
             const ram_slots_per_layer = plan.ram_slots_per_layer;
             const need_disk = plan.need_disk;
             const non_inclusive = cfg.resolveNonInclusive();
+            const outlier_slot_sizes: ?[]usize = if (cfg.fixed_resident_prefix_bytes) |prefixes| sizes: {
+                const sizes = try allocator.alloc(usize, try std.math.mul(usize, n_layers, n_exp));
+                @memset(sizes, 0);
+                for (prefixes, 0..) |prefix, l| @memcpy(sizes[l * n_exp ..][0..prefix.len], prefix);
+                break :sizes sizes;
+            } else null;
+            errdefer if (outlier_slot_sizes) |sizes| allocator.free(sizes);
 
             var ssd_store_opt: ?*ssd_expert_store.SsdExpertStore = null;
             var disk_fd_opt: ?util.common.Fd = null;
@@ -1190,6 +1223,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 .shared_emu_slab = shared_emu_slab,
                 .shared_slot_stride = if (use_shared) max_pb else 0,
                 .outlier_vram_buf = outlier_vram_buf,
+                .outlier_slot_sizes = outlier_slot_sizes,
                 .outlier_emu_slab = outlier_emu_slab,
                 .stage_slab_buf = stage_slab_buf,
                 .rebalance_interval = cfg.rebalance_interval,
@@ -1245,6 +1279,9 @@ pub fn ExpertPager(comptime Format: type) type {
             for (0..self.num_experts) |eid| {
                 const sb = expertMetaSlabBytes(&parsed.metas[eid], lp.pool.cfg.page_bytes);
                 if (lp.outlier_vas[eid] != 0) {
+                    if (self.outlier_slot_sizes) |sizes| {
+                        if (sb > sizes[l * self.num_experts + eid]) return error.SlabTooSmall;
+                    }
                     max_out_slab = @max(max_out_slab, sb);
                 } else {
                     max_norm_slab = @max(max_norm_slab, sb);
@@ -1445,6 +1482,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 lp.pinned_eids.deinit(self.allocator);
                 lp.prefetched_eids.deinit(self.allocator);
                 self.allocator.free(lp.cached_slot_va);
+                if (lp.prefill_desc_ids.len > 0) self.allocator.free(lp.prefill_desc_ids);
                 self.allocator.free(lp.active_slot_va);
                 self.allocator.free(lp.outlier_vas);
                 if (lp.metas.len > 0) self.allocator.free(lp.metas);
@@ -1467,6 +1505,7 @@ pub fn ExpertPager(comptime Format: type) type {
             self.dual_stage_blit_descs.deinit(self.allocator);
             self.dual_stage_perm_eids.deinit(self.allocator);
             self.dual_stage_sigs_to_free.deinit(self.allocator);
+            if (self.outlier_slot_sizes) |sizes| self.allocator.free(sizes);
             if (self.outlier_vram_buf) |ob| {
                 if (self.device) |dev| dev.freeMem(ob);
             }
@@ -1877,10 +1916,11 @@ pub fn ExpertPager(comptime Format: type) type {
             var cold_idx: usize = 0;
             for (0..self.num_experts) |eid_u| {
                 const eid: u32 = @intCast(eid_u);
+                const desc_id = if (lp.prefill_desc_ids.len > 0) lp.prefill_desc_ids[eid_u] else eid;
                 const outlier_va = lp.outlier_vas[eid_u];
                 if (outlier_va != 0) {
                     if (lp.cached_slot_va[eid_u] != outlier_va) {
-                        try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, outlier_va, &last_write);
+                        try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], desc_id, outlier_va, &last_write);
                         lp.cached_slot_va[eid_u] = outlier_va;
                         lp.active_slot_va[eid_u] = outlier_va;
                     }
@@ -1891,7 +1931,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 if (e.tier == .vram and e.transfer == .idle) {
                     const slot_va = lp.pool.vramSlotVa(e.vram_slot);
                     if (lp.cached_slot_va[eid_u] != slot_va) {
-                        try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, slot_va, &last_write);
+                        try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], desc_id, slot_va, &last_write);
                         lp.cached_slot_va[eid_u] = slot_va;
                         lp.active_slot_va[eid_u] = slot_va;
                     }
@@ -1911,7 +1951,7 @@ pub fn ExpertPager(comptime Format: type) type {
                         .nbytes = @intCast(copy_nb),
                         .flags = 0,
                     });
-                    try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, slot_va, &last_write);
+                    try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], desc_id, slot_va, &last_write);
                     lp.cached_slot_va[eid_u] = slot_va;
                     lp.active_slot_va[eid_u] = slot_va;
                 } else {
@@ -1924,7 +1964,7 @@ pub fn ExpertPager(comptime Format: type) type {
                         .nbytes = @intCast(copy_nb),
                         .flags = 0,
                     });
-                    try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, stage_va, &last_write);
+                    try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], desc_id, stage_va, &last_write);
                     // Force decode promotions to rewrite descs back to permanent VRAM, while
                     // keeping active_slot_va live for formats that construct mat views per dispatch.
                     lp.cached_slot_va[eid_u] = 0;
@@ -3337,6 +3377,7 @@ const Hi2V7SpecCopyCtx = struct {
 /// descriptor pointers on slot moves.
 pub const MoeExpertPager = struct {
     core: ExpertPager(Qwen4Format),
+    prefill_bank_generation: u64 = 1,
 
     pub fn initFromBlobs(
         allocator: std.mem.Allocator,
@@ -3638,6 +3679,28 @@ pub const MoeExpertPager = struct {
         return self.core.canUsePrefillDualStage();
     }
 
+    pub const PrefillBankLoan = struct {
+        va: u64,
+        slots: usize,
+        slot_bytes: usize,
+        generation: u64,
+    };
+
+    pub fn idlePrefillBank(self: *const MoeExpertPager) ?PrefillBankLoan {
+        const core = &self.core;
+        if (!core.canUsePrefillDualStage() or core.dual_stage_active_layer[0] != null or
+            core.dual_stage_active_layer[1] != null or core.dual_stage_ready_sig[0] != null or
+            core.dual_stage_ready_sig[1] != null or core.dual_stage_free_sig[0] != null or
+            core.dual_stage_free_sig[1] != null) return null;
+        const bytes = core.dual_stage_base_va[1] - core.dual_stage_base_va[0];
+        return .{
+            .va = core.dual_stage_base_va[0],
+            .slots = core.dual_stage_cap,
+            .slot_bytes = @intCast(bytes / core.dual_stage_cap),
+            .generation = self.prefill_bank_generation,
+        };
+    }
+
     /// Give a fixed, per-layer RAM pager its own two cold-expert staging banks.
     pub fn reserveFixedPrefillStage(self: *MoeExpertPager, cold_slots: usize, bank_bytes: usize, kind: hal.MemKind) !void {
         if (cold_slots == 0) return;
@@ -3653,11 +3716,29 @@ pub const MoeExpertPager = struct {
         core.dual_stage_blit_buf = blit;
     }
 
+    /// Descriptor indices follow routing IDs even when the fixed pages are placed by heat.
+    pub fn attachPrefillDescIds(self: *MoeExpertPager, layer_idx: usize, ids: []const u32) !void {
+        const core = &self.core;
+        if (layer_idx >= core.num_layers or ids.len != core.num_experts) return error.InvalidArgs;
+        const lp = &core.layers[layer_idx];
+        if (lp.prefill_desc_ids.len > 0) return error.AlreadyStaged;
+        var seen = try std.DynamicBitSet.initEmpty(core.allocator, ids.len);
+        defer seen.deinit();
+        var identity = true;
+        for (ids, 0..) |id, pos| {
+            if (id >= ids.len or seen.isSet(id)) return error.InvalidArgs;
+            seen.set(id);
+            identity = identity and id == pos;
+        }
+        if (!identity) lp.prefill_desc_ids = try core.allocator.dupe(u32, ids);
+    }
+
     pub fn drainAllPoolsAndUnpin(self: *MoeExpertPager) !void {
         return self.core.drainAllPoolsAndUnpin();
     }
 
     pub fn beginPrefillColdStage(self: *MoeExpertPager, layer_idx: usize) !void {
+        self.prefill_bank_generation += 1;
         return self.core.beginPrefillColdStage(layer_idx);
     }
 

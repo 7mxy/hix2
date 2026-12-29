@@ -1328,6 +1328,170 @@ fn verifyExactTileCoverage(
     return plan;
 }
 
+/// CTA role assignment inside a fused POD-Attention mixed prefill+decode grid.
+pub const PodCtaRole = enum(u8) {
+    idle,
+    decode,
+    prefill,
+};
+
+/// Pure Wave32 mixed prefill+decode CTA-partitioning plan (POD-Attention, S2 P1).
+///
+/// CTA ranges are contiguous and disjoint so one fused grid dispatches both phases
+/// without inter-kernel barrier drains:
+///   - `[0 .. decode_ctas)`          -> `.decode`  (memory-bound split-KV decode)
+///   - `[decode_ctas .. total_ctas)` -> `.prefill` (compute-bound tiled prefill)
+///   - `[total_ctas ..)`             -> `.idle`
+pub const PodAttentionPlan = struct {
+    prefill_ctas: u32,
+    decode_ctas: u32,
+    total_ctas: u32,
+    /// Active CU budget honored by this plan (e.g. `SET_CU_MASK` popcount).
+    active_cus: u32,
+    /// Split-KV splits per decode sequence (>= 1 when `decode_ctas > 0`).
+    decode_kv_splits: u32,
+    /// Tokens per KV split, always aligned to `WAVE_SIZE` (0 when `max_ctx_len == 0`).
+    kv_split_tokens: u32,
+    /// Effective prefill row tile height (`block_size`, defaulted to `WAVE_SIZE` if 0).
+    prefill_block_size: u32,
+    /// True when both decode and prefill CTAs are co-scheduled in the grid.
+    is_mixed: bool,
+
+    pub fn validate(self: PodAttentionPlan) bool {
+        const sum = @as(u64, self.prefill_ctas) + @as(u64, self.decode_ctas);
+        if (sum != @as(u64, self.total_ctas)) return false;
+        if (self.is_mixed != (self.prefill_ctas > 0 and self.decode_ctas > 0)) return false;
+        if (self.decode_ctas == 0) {
+            if (self.decode_kv_splits != 0 or self.kv_split_tokens != 0) return false;
+        } else {
+            if (self.decode_kv_splits == 0) return false;
+            if ((self.kv_split_tokens % WAVE_SIZE) != 0) return false;
+        }
+        return true;
+    }
+};
+
+/// Deterministic O(1) CTA-id to phase-role mapping for a `PodAttentionPlan`.
+pub fn classifyPodCta(plan: PodAttentionPlan, cta_id: u32) PodCtaRole {
+    if (cta_id < plan.decode_ctas) return .decode;
+    if (cta_id < plan.total_ctas) return .prefill;
+    return .idle;
+}
+
+/// Computes a zero-alloc, balanced Wave32 mixed prefill+decode CTA partition respecting
+/// `active_cus` (including restricted `SET_CU_MASK` budgets on `gfx1011`/`gfx1030`/`gfx1100`).
+///
+/// Guarantees:
+///   - `prefill_ctas + decode_ctas == total_ctas`
+///   - Zero starvation: `decode_ctas >= 1` when `decode_seqs > 0` and `active_cus > 0`;
+///     `prefill_ctas >= 1` when `prefill_rows > 0` and `active_cus > 0` (note: when
+///     `active_cus == 1` and both phases are active, `total_ctas == 2` so neither starves)
+///   - When `active_cus >= 2`, `total_ctas <= active_cus` and idle CTAs from a capped
+///     phase are redistributed to the other phase up to its work ceiling
+///   - `kv_split_tokens` is always aligned to `WAVE_SIZE` (32 tokens)
+pub fn planPodAttention(
+    prefill_rows: u32,
+    decode_seqs: u32,
+    active_cus: u32,
+    block_size: u32,
+    max_ctx_len: u32,
+) PodAttentionPlan {
+    const eff_bs: u32 = if (block_size == 0) WAVE_SIZE else block_size;
+    if (active_cus == 0 or (prefill_rows == 0 and decode_seqs == 0)) {
+        return .{
+            .prefill_ctas = 0,
+            .decode_ctas = 0,
+            .total_ctas = 0,
+            .active_cus = active_cus,
+            .decode_kv_splits = 0,
+            .kv_split_tokens = 0,
+            .prefill_block_size = eff_bs,
+            .is_mixed = false,
+        };
+    }
+
+    const prefill_max_ctas: u64 = if (prefill_rows == 0)
+        0
+    else
+        (@as(u64, prefill_rows) + @as(u64, eff_bs) - 1) / @as(u64, eff_bs);
+    const max_wave_tiles: u64 = if (max_ctx_len == 0)
+        0
+    else
+        (@as(u64, max_ctx_len) + @as(u64, WAVE_SIZE) - 1) / @as(u64, WAVE_SIZE);
+    const decode_max_ctas: u64 = if (decode_seqs == 0)
+        0
+    else if (max_wave_tiles == 0)
+        @as(u64, decode_seqs)
+    else
+        @as(u64, decode_seqs) *| max_wave_tiles;
+
+    var dec_ctas: u64 = 0;
+    var pf_ctas: u64 = 0;
+
+    if (prefill_rows == 0) {
+        dec_ctas = @min(@as(u64, active_cus), decode_max_ctas);
+    } else if (decode_seqs == 0) {
+        pf_ctas = @min(@as(u64, active_cus), prefill_max_ctas);
+    } else if (active_cus == 1) {
+        // Single-CU mixed step: emit 1 CTA per phase in the fused grid so neither starves.
+        dec_ctas = 1;
+        pf_ctas = 1;
+    } else {
+        // Weight decode higher at long context (>= 128K) so decode ITL does not stretch.
+        const ctx_weight: u128 = if (max_ctx_len >= 131_072) 2 else 1;
+        const decode_weight: u128 = @as(u128, decode_seqs) * ctx_weight;
+        const prefill_weight: u128 = @max(@as(u128, 1), @as(u128, prefill_max_ctas));
+        const total_weight: u128 = decode_weight + prefill_weight;
+        const raw_dec: u128 = (@as(u128, active_cus) * decode_weight + (total_weight / 2)) / total_weight;
+        const max_dec_for_mix: u64 = @as(u64, active_cus - 1);
+        dec_ctas = @intCast(@min(@max(raw_dec, @as(u128, 1)), @as(u128, max_dec_for_mix)));
+        pf_ctas = @as(u64, active_cus) - dec_ctas;
+
+        // Rebalance excess CTAs if one phase has fewer work units than its initial share.
+        if (pf_ctas > prefill_max_ctas) {
+            const excess = pf_ctas - prefill_max_ctas;
+            pf_ctas = prefill_max_ctas;
+            dec_ctas = @min(decode_max_ctas, dec_ctas + excess);
+        }
+        if (dec_ctas > decode_max_ctas) {
+            const excess = dec_ctas - decode_max_ctas;
+            dec_ctas = decode_max_ctas;
+            pf_ctas = @min(prefill_max_ctas, pf_ctas + excess);
+        }
+    }
+
+    const decode_ctas: u32 = @intCast(dec_ctas);
+    const prefill_ctas: u32 = @intCast(pf_ctas);
+    const total_ctas: u32 = @intCast(dec_ctas + pf_ctas);
+
+    var decode_kv_splits: u32 = 0;
+    var kv_split_tokens: u32 = 0;
+    if (decode_ctas > 0) {
+        if (max_ctx_len == 0) {
+            decode_kv_splits = 1;
+            kv_split_tokens = 0;
+        } else {
+            const per_seq_budget: u64 = @max(@as(u64, 1), @as(u64, decode_ctas) / @as(u64, decode_seqs));
+            const splits_u64: u64 = @min(per_seq_budget, max_wave_tiles);
+            decode_kv_splits = @intCast(@max(@as(u64, 1), splits_u64));
+            const tiles_per_split: u64 = (max_wave_tiles + decode_kv_splits - 1) / decode_kv_splits;
+            const max_aligned_u32: u64 = @as(u64, std.math.maxInt(u32) & ~(@as(u32, WAVE_SIZE - 1)));
+            kv_split_tokens = @intCast(@min(tiles_per_split * @as(u64, WAVE_SIZE), max_aligned_u32));
+        }
+    }
+
+    return .{
+        .prefill_ctas = prefill_ctas,
+        .decode_ctas = decode_ctas,
+        .total_ctas = total_ctas,
+        .active_cus = active_cus,
+        .decode_kv_splits = decode_kv_splits,
+        .kv_split_tokens = kv_split_tokens,
+        .prefill_block_size = eff_bs,
+        .is_mixed = prefill_ctas > 0 and decode_ctas > 0,
+    };
+}
+
 test "selectLeanAttnAuto picks Stream-K for long/ragged decode without env knobs" {
     const v620 = arch_spec.specFor(.gfx1030);
     const g1 = arch_spec.specFor(.gfx1011);
@@ -1732,4 +1896,192 @@ test "associative f32 online-softmax Stream-K parity across 64K-262K+ with outli
             }
         }
     }
+}
+
+test "PodAttentionPlan partitions gfx1011/gfx1030/gfx1100 and SET_CU_MASK budgets without starvation" {
+    const arches = [_]arch_spec.ArchId{ .gfx1011, .gfx1030, .gfx1100 };
+    const ctx_lens = [_]u32{ 65_536, 131_072, 200_000, 262_144 };
+    const dec_batches = [_]u32{ 1, 2, 4, 8, 16 };
+    const pf_rows_list = [_]u32{ 64, 512, 2048, 4096 };
+    const block_sizes = [_]u32{ 32, 64 };
+
+    for (arches) |id| {
+        const sp = arch_spec.specFor(id);
+        const cu_budgets = [_]u32{
+            sp.default_cus,
+            @max(@as(u32, 2), (sp.default_cus * 3) / 4),
+            @max(@as(u32, 2), sp.default_cus / 2),
+            @max(@as(u32, 2), sp.default_cus / 4),
+        };
+        for (cu_budgets) |active_cus| {
+            for (ctx_lens) |ctx_len| {
+                for (dec_batches) |n_dec| {
+                    for (pf_rows_list) |pf_rows| {
+                        for (block_sizes) |bs| {
+                            const p = planPodAttention(pf_rows, n_dec, active_cus, bs, ctx_len);
+                            try std.testing.expect(p.validate());
+                            try std.testing.expect(p.is_mixed);
+                            try std.testing.expectEqual(active_cus, p.active_cus);
+                            try std.testing.expectEqual(p.total_ctas, p.prefill_ctas + p.decode_ctas);
+                            try std.testing.expect(p.total_ctas <= active_cus);
+                            try std.testing.expect(p.decode_ctas >= 1);
+                            try std.testing.expect(p.prefill_ctas >= 1);
+                            try std.testing.expect(p.decode_kv_splits >= 1);
+                            try std.testing.expectEqual(@as(u32, 0), p.kv_split_tokens % WAVE_SIZE);
+                            try std.testing.expect(
+                                @as(u64, p.decode_kv_splits) * @as(u64, p.kv_split_tokens) >= @as(u64, ctx_len),
+                            );
+
+                            // Exhaustive role-mapping check: exact counts, contiguous ranges, idle past total.
+                            var dec_seen: u32 = 0;
+                            var pf_seen: u32 = 0;
+                            var cta_id: u32 = 0;
+                            while (cta_id < p.total_ctas) : (cta_id += 1) {
+                                switch (classifyPodCta(p, cta_id)) {
+                                    .decode => {
+                                        try std.testing.expect(cta_id < p.decode_ctas);
+                                        dec_seen += 1;
+                                    },
+                                    .prefill => {
+                                        try std.testing.expect(cta_id >= p.decode_ctas);
+                                        pf_seen += 1;
+                                    },
+                                    .idle => return error.TestUnexpectedResult,
+                                }
+                            }
+                            try std.testing.expectEqual(p.decode_ctas, dec_seen);
+                            try std.testing.expectEqual(p.prefill_ctas, pf_seen);
+                            try std.testing.expectEqual(PodCtaRole.idle, classifyPodCta(p, p.total_ctas));
+                            try std.testing.expectEqual(PodCtaRole.idle, classifyPodCta(p, p.total_ctas + 17));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Long context (>= 128K) must allocate strictly more decode CTAs than shorter context
+    // when prefill work exceeds active_cus (not masked by the prefill work ceiling).
+    const short_ctx = planPodAttention(4096, 4, 72, 32, 65_536);
+    const long_ctx = planPodAttention(4096, 4, 72, 32, 131_072);
+    try std.testing.expect(long_ctx.decode_ctas > short_ctx.decode_ctas);
+    try std.testing.expectEqual(@as(u32, 72), short_ctx.total_ctas);
+    try std.testing.expectEqual(@as(u32, 72), long_ctx.total_ctas);
+
+    // Higher decode concurrency shifts budget toward decode without starving prefill.
+    const low_c = planPodAttention(4096, 2, 96, 32, 65_536);
+    const high_c = planPodAttention(4096, 16, 96, 32, 65_536);
+    try std.testing.expect(high_c.decode_ctas > low_c.decode_ctas);
+    try std.testing.expect(high_c.prefill_ctas >= 1);
+}
+
+test "PodAttentionPlan edge cases: empty phases, active_cus=0/1, single CTA, block_size=0, overflow" {
+    // Both phases empty.
+    const empty = planPodAttention(0, 0, 72, 64, 65_536);
+    try std.testing.expect(empty.validate());
+    try std.testing.expectEqual(@as(u32, 0), empty.total_ctas);
+    try std.testing.expect(!empty.is_mixed);
+    try std.testing.expectEqual(PodCtaRole.idle, classifyPodCta(empty, 0));
+
+    // active_cus == 0 always produces an empty grid.
+    const no_cu = planPodAttention(512, 4, 0, 64, 65_536);
+    try std.testing.expect(no_cu.validate());
+    try std.testing.expectEqual(@as(u32, 0), no_cu.total_ctas);
+    try std.testing.expectEqual(PodCtaRole.idle, classifyPodCta(no_cu, 0));
+
+    // Prefill-only: zero decode CTAs, capped to real work blocks.
+    const pf_only = planPodAttention(200, 0, 72, 64, 65_536);
+    try std.testing.expect(pf_only.validate());
+    try std.testing.expect(!pf_only.is_mixed);
+    try std.testing.expectEqual(@as(u32, 0), pf_only.decode_ctas);
+    try std.testing.expectEqual(@as(u32, 4), pf_only.prefill_ctas); // ceil(200 / 64)
+    try std.testing.expectEqual(@as(u32, 4), pf_only.total_ctas);
+    try std.testing.expectEqual(@as(u32, 0), pf_only.decode_kv_splits);
+    try std.testing.expectEqual(PodCtaRole.prefill, classifyPodCta(pf_only, 0));
+    try std.testing.expectEqual(PodCtaRole.idle, classifyPodCta(pf_only, 4));
+
+    // Decode-only at long context fills all active CUs with Wave32-aligned splits.
+    const dec_only = planPodAttention(0, 2, 36, 64, 65_536);
+    try std.testing.expect(dec_only.validate());
+    try std.testing.expect(!dec_only.is_mixed);
+    try std.testing.expectEqual(@as(u32, 36), dec_only.decode_ctas);
+    try std.testing.expectEqual(@as(u32, 0), dec_only.prefill_ctas);
+    try std.testing.expectEqual(@as(u32, 36), dec_only.total_ctas);
+    try std.testing.expectEqual(@as(u32, 18), dec_only.decode_kv_splits);
+    try std.testing.expectEqual(@as(u32, 0), dec_only.kv_split_tokens % WAVE_SIZE);
+    try std.testing.expectEqual(PodCtaRole.decode, classifyPodCta(dec_only, 35));
+    try std.testing.expectEqual(PodCtaRole.idle, classifyPodCta(dec_only, 36));
+
+    // Single CTA decode-only and prefill-only (active_cus == 1).
+    const single_dec = planPodAttention(0, 1, 1, 64, 65_536);
+    try std.testing.expect(single_dec.validate());
+    try std.testing.expectEqual(@as(u32, 1), single_dec.total_ctas);
+    try std.testing.expectEqual(@as(u32, 1), single_dec.decode_ctas);
+    try std.testing.expectEqual(@as(u32, 1), single_dec.decode_kv_splits);
+    try std.testing.expectEqual(PodCtaRole.decode, classifyPodCta(single_dec, 0));
+    try std.testing.expectEqual(PodCtaRole.idle, classifyPodCta(single_dec, 1));
+
+    const single_pf = planPodAttention(512, 0, 1, 64, 65_536);
+    try std.testing.expect(single_pf.validate());
+    try std.testing.expectEqual(@as(u32, 1), single_pf.total_ctas);
+    try std.testing.expectEqual(@as(u32, 1), single_pf.prefill_ctas);
+    try std.testing.expectEqual(PodCtaRole.prefill, classifyPodCta(single_pf, 0));
+    try std.testing.expectEqual(PodCtaRole.idle, classifyPodCta(single_pf, 1));
+
+    // Single-CU mixed step guarantees zero starvation (1 CTA per phase).
+    const single_cu_mix = planPodAttention(512, 4, 1, 64, 65_536);
+    try std.testing.expect(single_cu_mix.validate());
+    try std.testing.expect(single_cu_mix.is_mixed);
+    try std.testing.expectEqual(@as(u32, 1), single_cu_mix.decode_ctas);
+    try std.testing.expectEqual(@as(u32, 1), single_cu_mix.prefill_ctas);
+    try std.testing.expectEqual(@as(u32, 2), single_cu_mix.total_ctas);
+    try std.testing.expectEqual(@as(u32, 1), single_cu_mix.decode_kv_splits);
+    try std.testing.expectEqual(PodCtaRole.decode, classifyPodCta(single_cu_mix, 0));
+    try std.testing.expectEqual(PodCtaRole.prefill, classifyPodCta(single_cu_mix, 1));
+    try std.testing.expectEqual(PodCtaRole.idle, classifyPodCta(single_cu_mix, 2));
+
+    // Tiny mixed work does not spawn empty CTAs beyond real work units.
+    const tiny_mix = planPodAttention(32, 1, 72, 64, 16);
+    try std.testing.expect(tiny_mix.validate());
+    try std.testing.expect(tiny_mix.is_mixed);
+    try std.testing.expectEqual(@as(u32, 1), tiny_mix.decode_ctas);
+    try std.testing.expectEqual(@as(u32, 1), tiny_mix.prefill_ctas);
+    try std.testing.expectEqual(@as(u32, 2), tiny_mix.total_ctas);
+    try std.testing.expectEqual(@as(u32, 1), tiny_mix.decode_kv_splits);
+    try std.testing.expectEqual(WAVE_SIZE, tiny_mix.kv_split_tokens);
+
+    // block_size == 0 defaults to WAVE_SIZE; max_ctx_len == 0 yields kv_split_tokens == 0.
+    const zero_bs_ctx = planPodAttention(64, 2, 72, 0, 0);
+    try std.testing.expect(zero_bs_ctx.validate());
+    try std.testing.expectEqual(WAVE_SIZE, zero_bs_ctx.prefill_block_size);
+    try std.testing.expectEqual(@as(u32, 2), zero_bs_ctx.prefill_ctas);
+    try std.testing.expectEqual(@as(u32, 2), zero_bs_ctx.decode_ctas);
+    try std.testing.expectEqual(@as(u32, 4), zero_bs_ctx.total_ctas);
+    try std.testing.expectEqual(@as(u32, 1), zero_bs_ctx.decode_kv_splits);
+    try std.testing.expectEqual(@as(u32, 0), zero_bs_ctx.kv_split_tokens);
+
+    // Extreme maxInt(u32) inputs never overflow or violate Wave32 alignment.
+    const huge = planPodAttention(
+        std.math.maxInt(u32),
+        std.math.maxInt(u32),
+        72,
+        std.math.maxInt(u32),
+        std.math.maxInt(u32),
+    );
+    try std.testing.expect(huge.validate());
+    try std.testing.expectEqual(@as(u32, 72), huge.total_ctas);
+    try std.testing.expectEqual(@as(u32, 0), huge.kv_split_tokens % WAVE_SIZE);
+
+    // Validate rejects corrupted invariants.
+    var bad_sum = pf_only;
+    bad_sum.total_ctas = 99;
+    try std.testing.expect(!bad_sum.validate());
+
+    var bad_align = dec_only;
+    bad_align.kv_split_tokens = 33;
+    try std.testing.expect(!bad_align.validate());
+
+    var bad_splits = pf_only;
+    bad_splits.decode_kv_splits = 1;
+    try std.testing.expect(!bad_splits.validate());
 }

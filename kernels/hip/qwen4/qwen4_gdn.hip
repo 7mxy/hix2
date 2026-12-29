@@ -927,10 +927,10 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
     if (tid == 0u) {
         G_PTR(uint32_t) ctr = reinterpret_cast<G_PTR(uint32_t)>(arrive_ctr_va) + (Banked ? 0u : bi);
         const uint32_t total_ctas = num_v_heads * 4u;
-        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
+        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL);
         const bool last = (ticket + 1u == total_ctas);
         if (last) {
-            __atomic_store_n(ctr, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(ctr, 0u, __ATOMIC_RELEASE);
         #if defined(HIX2_RDNA1) || defined(HIX2_RDNA2) || defined(HIX2_RDNA3)
             asm volatile("buffer_gl1_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
         #endif

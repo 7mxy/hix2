@@ -548,6 +548,285 @@ pub fn simulateZeroSyncStep(
     };
 }
 
+pub const AdjacentInjectionError = error{
+    InvalidHiddenSize,
+    InvalidBlockSize,
+    InvalidResidualScale,
+    InvalidInjectScale,
+    InvalidEps,
+    BufferLengthMismatch,
+    InvalidGateShape,
+    InvalidNormWeightLength,
+    InvalidBufferAliasing,
+};
+
+pub const GateLayout = enum {
+    none,
+    scalar,
+    per_channel,
+    per_token,
+    per_token_channel,
+};
+
+pub const AdjacentGate = struct {
+    layout: GateLayout = .none,
+    values: []const f32 = &.{},
+
+    pub fn valueAt(self: AdjacentGate, row: usize, ch: usize, hidden_size: usize, sigmoid: bool) f32 {
+        const raw: f32 = switch (self.layout) {
+            .none => 1.0,
+            .scalar => self.values[0],
+            .per_channel => self.values[ch],
+            .per_token => self.values[row],
+            .per_token_channel => self.values[row * hidden_size + ch],
+        };
+        if (self.layout == .none) return 1.0;
+        return if (sigmoid) evalSigmoidF32(raw) else raw;
+    }
+};
+
+pub const BlockSpan = struct {
+    block_idx: usize,
+    pos_in_block: usize,
+    block_start: usize,
+    block_end: usize,
+    has_prev: bool,
+};
+
+/// Specification for DSpine gated adjacent-token hidden-state injection fused
+/// with residual scaling and optional RMSNorm (arXiv:2609.36173), matching the
+/// single-pass block-boundary semantics of `hix2_dflash2_conv_add_rmsnorm_f32_to_f16`.
+///
+/// For each token row `t` in `[0, seq_len)` with `pos = t % block_size`:
+/// - `pos == 0` (block start): no cross-block predecessor injection.
+/// - `pos > 0`: injects `gate(t, d) * inject_scale * x[t - 1, d]`.
+pub const AdjacentInjectionSpec = struct {
+    hidden_size: usize,
+    block_size: usize,
+    residual_scale: f32 = 1.0,
+    inject_scale: f32 = 1.0,
+    rms_norm_eps: f32 = 1.0e-6,
+    apply_rmsnorm: bool = true,
+    sigmoid_gate: bool = false,
+
+    pub fn fromDSpineConfig(
+        cfg: DSpineConfig,
+        residual_scale: f32,
+        inject_scale: f32,
+        sigmoid_gate: bool,
+    ) AdjacentInjectionSpec {
+        return .{
+            .hidden_size = cfg.hidden_size,
+            .block_size = cfg.block_size,
+            .residual_scale = residual_scale,
+            .inject_scale = inject_scale,
+            .rms_norm_eps = cfg.rms_norm_eps,
+            .apply_rmsnorm = true,
+            .sigmoid_gate = sigmoid_gate,
+        };
+    }
+
+    pub fn validate(self: AdjacentInjectionSpec) AdjacentInjectionError!void {
+        if (self.hidden_size == 0) return error.InvalidHiddenSize;
+        if (self.block_size == 0) return error.InvalidBlockSize;
+        if (!std.math.isFinite(self.residual_scale)) return error.InvalidResidualScale;
+        if (!std.math.isFinite(self.inject_scale)) return error.InvalidInjectScale;
+        if (!std.math.isFinite(self.rms_norm_eps) or self.rms_norm_eps <= 0.0) return error.InvalidEps;
+    }
+};
+
+pub fn evalSigmoidF32(x: f32) f32 {
+    if (x >= 80.0) return 1.0;
+    if (x <= -80.0) return 0.0;
+    return 1.0 / (1.0 + @exp(-x));
+}
+
+pub fn blockSpanForRow(row: usize, seq_len: usize, block_size: usize) BlockSpan {
+    if (seq_len == 0 or block_size == 0 or row >= seq_len) {
+        return .{
+            .block_idx = 0,
+            .pos_in_block = 0,
+            .block_start = 0,
+            .block_end = 0,
+            .has_prev = false,
+        };
+    }
+    const block_idx = row / block_size;
+    const pos = row % block_size;
+    const start = block_idx * block_size;
+    const end = @min(start +| block_size, seq_len);
+    return .{
+        .block_idx = block_idx,
+        .pos_in_block = pos,
+        .block_start = start,
+        .block_end = end,
+        .has_prev = (block_size > 1 and pos > 0),
+    };
+}
+
+fn slicesOverlap(a: []const f32, b: []const f32) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const b_start = @intFromPtr(b.ptr);
+    const a_end = a_start + a.len * @sizeOf(f32);
+    const b_end = b_start + b.len * @sizeOf(f32);
+    return a_start < b_end and b_start < a_end;
+}
+
+fn validateAdjacentBuffers(
+    adj: AdjacentInjectionSpec,
+    seq_len: usize,
+    x: []const f32,
+    residual: []f32,
+    out: []f32,
+    gate: AdjacentGate,
+    norm_weight: ?[]const f32,
+) AdjacentInjectionError!usize {
+    try adj.validate();
+    const total = std.math.mul(usize, seq_len, adj.hidden_size) catch return error.BufferLengthMismatch;
+    if (x.len != total or residual.len != total or out.len != total) {
+        return error.BufferLengthMismatch;
+    }
+    if (norm_weight) |nw| {
+        if (nw.len != adj.hidden_size) return error.InvalidNormWeightLength;
+    }
+    const expected_gate_len: usize = switch (gate.layout) {
+        .none => 0,
+        .scalar => 1,
+        .per_channel => adj.hidden_size,
+        .per_token => seq_len,
+        .per_token_channel => total,
+    };
+    if (gate.values.len != expected_gate_len) return error.InvalidGateShape;
+    // Reject x overlap with residual or out so row-by-row writes cannot clobber x[t - 1] reads.
+    if (slicesOverlap(x, residual) or slicesOverlap(x, out)) {
+        return error.InvalidBufferAliasing;
+    }
+    // Allow exact aliasing (residual.ptr == out.ptr) for in-place updates; reject partial overlap.
+    if (residual.ptr != out.ptr and slicesOverlap(residual, out)) {
+        return error.InvalidBufferAliasing;
+    }
+    // Reject gate overlap with either out or residual so in-place writes cannot clobber gate reads.
+    if (gate.layout != .none and (slicesOverlap(gate.values, out) or slicesOverlap(gate.values, residual))) {
+        return error.InvalidBufferAliasing;
+    }
+    // Reject norm_weight overlap with residual or out so writes cannot corrupt RMSNorm weights.
+    if (norm_weight) |nw| {
+        if (slicesOverlap(nw, residual) or slicesOverlap(nw, out)) {
+            return error.InvalidBufferAliasing;
+        }
+    }
+    return total;
+}
+
+/// Fused single-pass DSpine adjacent-token hidden-state injection + residual scaling
+/// + optional RMSNorm. Updates `residual` in-place and writes `out`.
+/// Zero-alloc; read-only inputs (`x`, `gate.values`, `norm_weight`) must not overlap
+/// `residual` or `out`, and `residual` and `out` must be disjoint or identical (exact alias).
+pub fn applyAdjacentInjectionFused(
+    adj: AdjacentInjectionSpec,
+    seq_len: usize,
+    x: []const f32,
+    residual: []f32,
+    out: []f32,
+    gate: AdjacentGate,
+    norm_weight: ?[]const f32,
+) AdjacentInjectionError!void {
+    _ = try validateAdjacentBuffers(adj, seq_len, x, residual, out, gate, norm_weight);
+    if (seq_len == 0) return;
+
+    const h = adj.hidden_size;
+    const h_f: f32 = @floatFromInt(h);
+    for (0..seq_len) |row| {
+        const span = blockSpanForRow(row, seq_len, adj.block_size);
+        const row_off = row * h;
+        const prev_off = if (span.has_prev) (row - 1) * h else row_off;
+
+        var sq: f32 = 0.0;
+        for (0..h) |d| {
+            const cur = x[row_off + d];
+            const base_r = residual[row_off + d] * adj.residual_scale + cur;
+            const inj: f32 = if (span.has_prev)
+                gate.valueAt(row, d, h, adj.sigmoid_gate) * adj.inject_scale * x[prev_off + d]
+            else
+                0.0;
+            const r = base_r + inj;
+            residual[row_off + d] = r;
+            if (adj.apply_rmsnorm) {
+                sq += r * r;
+            } else {
+                out[row_off + d] = r;
+            }
+        }
+        if (adj.apply_rmsnorm) {
+            const inv_rms = 1.0 / @sqrt(sq / h_f + adj.rms_norm_eps);
+            for (0..h) |d| {
+                const w: f32 = if (norm_weight) |nw| nw[d] else 1.0;
+                out[row_off + d] = (residual[row_off + d] * inv_rms) * w;
+            }
+        }
+    }
+}
+
+/// Unfused two-pass reference oracle for `applyAdjacentInjectionFused`.
+/// Pass 1 writes injected residuals into a temporary buffer and `residual`.
+/// Pass 2 applies RMSNorm (or copies verbatim when `apply_rmsnorm == false`) into `out`.
+pub fn applyAdjacentInjectionUnfusedRef(
+    allocator: std.mem.Allocator,
+    adj: AdjacentInjectionSpec,
+    seq_len: usize,
+    x: []const f32,
+    residual: []f32,
+    out: []f32,
+    gate: AdjacentGate,
+    norm_weight: ?[]const f32,
+) (AdjacentInjectionError || error{OutOfMemory})!void {
+    const total = try validateAdjacentBuffers(adj, seq_len, x, residual, out, gate, norm_weight);
+    if (seq_len == 0) return;
+
+    const tmp = try allocator.alloc(f32, total);
+    defer allocator.free(tmp);
+
+    const h = adj.hidden_size;
+    // Pass 1: residual scaling + gated adjacent-token injection.
+    for (0..seq_len) |row| {
+        const span = blockSpanForRow(row, seq_len, adj.block_size);
+        const row_off = row * h;
+        const prev_off = if (span.has_prev) (row - 1) * h else row_off;
+        for (0..h) |d| {
+            const cur = x[row_off + d];
+            const base_r = residual[row_off + d] * adj.residual_scale + cur;
+            const inj: f32 = if (span.has_prev)
+                gate.valueAt(row, d, h, adj.sigmoid_gate) * adj.inject_scale * x[prev_off + d]
+            else
+                0.0;
+            const r = base_r + inj;
+            residual[row_off + d] = r;
+            tmp[row_off + d] = r;
+        }
+    }
+
+    // Pass 2: optional RMSNorm from intermediate buffer.
+    if (!adj.apply_rmsnorm) {
+        @memcpy(out, tmp);
+        return;
+    }
+    const h_f: f32 = @floatFromInt(h);
+    for (0..seq_len) |row| {
+        const row_off = row * h;
+        var sq: f32 = 0.0;
+        for (0..h) |d| {
+            const r = tmp[row_off + d];
+            sq += r * r;
+        }
+        const inv_rms = 1.0 / @sqrt(sq / h_f + adj.rms_norm_eps);
+        for (0..h) |d| {
+            const w: f32 = if (norm_weight) |nw| nw[d] else 1.0;
+            out[row_off + d] = (tmp[row_off + d] * inv_rms) * w;
+        }
+    }
+}
+
 test "dspine parses v1/v2 configs, validates bounds, and builds linear/spine masks" {
     const v1 = try DSpineConfig.parseJson(std.testing.allocator,
         \\{
@@ -920,4 +1199,270 @@ test "dspine rejects stochastic plans with active_k > 0 and zero draft_logits_va
     try std.testing.expectError(error.InvalidDSpineTargetLayers, DSpineConfig.parseJson(std.testing.allocator,
         \\{"dspine2_config": {"target_layers": [0, 1, 2, 3, 4, 5, 6, 7, 8]}}
     ));
+}
+
+fn expectF32SlicesBitEqual(expected: []const f32, actual: []const f32) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| {
+        try std.testing.expectEqual(@as(u32, @bitCast(e)), @as(u32, @bitCast(a)));
+    }
+}
+
+test "dspine adjacent-token injection matches unfused two-pass reference bit-for-bit" {
+    const allocator = std.testing.allocator;
+    const seq_len: usize = 11; // tail partial block with block_size = 4: [0..4), [4..8), [8..11)
+    const hidden_size: usize = 6;
+    const total = seq_len * hidden_size;
+
+    const x = try allocator.alloc(f32, total);
+    defer allocator.free(x);
+    const resid_init = try allocator.alloc(f32, total);
+    defer allocator.free(resid_init);
+    const resid_fused = try allocator.alloc(f32, total);
+    defer allocator.free(resid_fused);
+    const resid_ref = try allocator.alloc(f32, total);
+    defer allocator.free(resid_ref);
+    const out_fused = try allocator.alloc(f32, total);
+    defer allocator.free(out_fused);
+    const out_ref = try allocator.alloc(f32, total);
+    defer allocator.free(out_ref);
+    const nw = [_]f32{ 0.9, 1.1, 0.75, 1.25, 1.0, 0.85 };
+
+    for (0..total) |i| {
+        const fi: f32 = @floatFromInt(@as(i32, @intCast(i % 13)) - 6);
+        x[i] = fi * 0.25 + 0.125;
+        resid_init[i] = (@as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3))) * 0.5;
+    }
+
+    const g_scalar = [_]f32{0.65};
+    const g_ch = [_]f32{ -1.2, 0.0, 0.5, 1.8, -0.3, 2.5 };
+    const g_tok = [_]f32{ -100.0, -0.5, 0.2, 1.0, 100.0, 0.7, -0.1, 0.4, 0.8, -2.0, 0.3 };
+    const g_full = try allocator.alloc(f32, total);
+    defer allocator.free(g_full);
+    for (0..total) |i| g_full[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 9)) - 4)) * 0.35;
+
+    const gates = [_]AdjacentGate{
+        .{ .layout = .none, .values = &.{} },
+        .{ .layout = .scalar, .values = &g_scalar },
+        .{ .layout = .per_channel, .values = &g_ch },
+        .{ .layout = .per_token, .values = &g_tok },
+        .{ .layout = .per_token_channel, .values = g_full },
+    };
+
+    for (gates) |g| {
+        for ([_]bool{ false, true }) |sig| {
+            for ([_]bool{ false, true }) |do_norm| {
+                const adj = AdjacentInjectionSpec{
+                    .hidden_size = hidden_size,
+                    .block_size = 4,
+                    .residual_scale = 0.75,
+                    .inject_scale = 1.25,
+                    .rms_norm_eps = 1.0e-5,
+                    .apply_rmsnorm = do_norm,
+                    .sigmoid_gate = sig,
+                };
+                @memcpy(resid_fused, resid_init);
+                @memcpy(resid_ref, resid_init);
+                @memset(out_fused, -999.0);
+                @memset(out_ref, -999.0);
+
+                const w_opt: ?[]const f32 = if (do_norm) &nw else null;
+                try applyAdjacentInjectionFused(adj, seq_len, x, resid_fused, out_fused, g, w_opt);
+                try applyAdjacentInjectionUnfusedRef(allocator, adj, seq_len, x, resid_ref, out_ref, g, w_opt);
+
+                try expectF32SlicesBitEqual(resid_ref, resid_fused);
+                try expectF32SlicesBitEqual(out_ref, out_fused);
+
+                // Row 8 is the start of the tail partial block [8..11): must NOT inject row 7.
+                const span8 = blockSpanForRow(8, seq_len, 4);
+                try std.testing.expectEqual(@as(usize, 2), span8.block_idx);
+                try std.testing.expectEqual(@as(usize, 0), span8.pos_in_block);
+                try std.testing.expectEqual(@as(usize, 8), span8.block_start);
+                try std.testing.expectEqual(@as(usize, 11), span8.block_end);
+                try std.testing.expect(!span8.has_prev);
+                for (0..hidden_size) |d| {
+                    const expected_r = resid_init[8 * hidden_size + d] * 0.75 + x[8 * hidden_size + d];
+                    try std.testing.expectEqual(@as(u32, @bitCast(expected_r)), @as(u32, @bitCast(resid_fused[8 * hidden_size + d])));
+                }
+            }
+        }
+    }
+
+    // Also verify sigmoid saturation produces strictly finite outputs.
+    try std.testing.expectEqual(@as(f32, 1.0), evalSigmoidF32(100.0));
+    try std.testing.expectEqual(@as(f32, 0.0), evalSigmoidF32(-100.0));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), evalSigmoidF32(0.0), 1e-6);
+}
+
+test "dspine adjacent-token injection boundary handling, residual scaling, and validation" {
+    const allocator = std.testing.allocator;
+
+    // 1. seq_len == 0 is a clean no-op with zero allocations.
+    const adj_empty = AdjacentInjectionSpec{ .hidden_size = 4, .block_size = 4 };
+    try applyAdjacentInjectionFused(adj_empty, 0, &.{}, &.{}, &.{}, .{}, null);
+    try applyAdjacentInjectionUnfusedRef(allocator, adj_empty, 0, &.{}, &.{}, &.{}, .{}, null);
+
+    // 2. block_size == 1 never injects predecessor across rows.
+    const x1 = [_]f32{ 1.0, 2.0, 10.0, 20.0, 100.0, 200.0 };
+    var r1_fused = [_]f32{ 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };
+    var r1_ref = r1_fused;
+    var o1_fused: [6]f32 = @splat(0.0);
+    var o1_ref: [6]f32 = @splat(0.0);
+    const adj_b1 = AdjacentInjectionSpec{
+        .hidden_size = 2,
+        .block_size = 1,
+        .residual_scale = 0.5,
+        .inject_scale = 9.0,
+        .apply_rmsnorm = false,
+    };
+    try applyAdjacentInjectionFused(adj_b1, 3, &x1, &r1_fused, &o1_fused, .{}, null);
+    try applyAdjacentInjectionUnfusedRef(allocator, adj_b1, 3, &x1, &r1_ref, &o1_ref, .{}, null);
+    try expectF32SlicesBitEqual(&r1_ref, &r1_fused);
+    try expectF32SlicesBitEqual(&o1_ref, &o1_fused);
+    // Exact check: r = resid * 0.5 + x (inject_scale ignored because block_size == 1).
+    try expectF32SlicesBitEqual(&[_]f32{ 2.5, 4.0, 12.5, 23.0, 103.5, 204.0 }, &r1_fused);
+
+    // 3. residual_scale == 0.0 drops prior residual cleanly while preserving injection inside block.
+    var r0_fused = [_]f32{ 99.0, -99.0, 99.0, -99.0 };
+    var r0_ref = r0_fused;
+    var o0_fused: [4]f32 = @splat(0.0);
+    var o0_ref: [4]f32 = @splat(0.0);
+    const adj_r0 = AdjacentInjectionSpec{
+        .hidden_size = 2,
+        .block_size = 2,
+        .residual_scale = 0.0,
+        .inject_scale = 2.0,
+        .apply_rmsnorm = false,
+    };
+    try applyAdjacentInjectionFused(adj_r0, 2, x1[0..4], &r0_fused, &o0_fused, .{}, null);
+    try applyAdjacentInjectionUnfusedRef(allocator, adj_r0, 2, x1[0..4], &r0_ref, &o0_ref, .{}, null);
+    try expectF32SlicesBitEqual(&r0_ref, &r0_fused);
+    try expectF32SlicesBitEqual(&[_]f32{ 1.0, 2.0, 12.0, 24.0 }, &r0_fused);
+
+    // 4. fromDSpineConfig propagates geometry and eps.
+    const dcfg = DSpineConfig{ .hidden_size = 128, .block_size = 16, .rms_norm_eps = 1.0e-5 };
+    const from_cfg = AdjacentInjectionSpec.fromDSpineConfig(dcfg, 0.5, 0.25, true);
+    try std.testing.expectEqual(@as(usize, 128), from_cfg.hidden_size);
+    try std.testing.expectEqual(@as(usize, 16), from_cfg.block_size);
+    try std.testing.expectEqual(@as(f32, 1.0e-5), from_cfg.rms_norm_eps);
+    try std.testing.expect(from_cfg.sigmoid_gate);
+    try from_cfg.validate();
+
+    // 5. Validation errors.
+    var dummy_out: [4]f32 = @splat(0.0);
+    var dummy_r: [4]f32 = @splat(0.0);
+    try std.testing.expectError(error.InvalidHiddenSize, (AdjacentInjectionSpec{ .hidden_size = 0, .block_size = 2 }).validate());
+    try std.testing.expectError(error.InvalidBlockSize, (AdjacentInjectionSpec{ .hidden_size = 2, .block_size = 0 }).validate());
+    try std.testing.expectError(error.InvalidResidualScale, (AdjacentInjectionSpec{ .hidden_size = 2, .block_size = 2, .residual_scale = std.math.nan(f32) }).validate());
+    try std.testing.expectError(error.InvalidInjectScale, (AdjacentInjectionSpec{ .hidden_size = 2, .block_size = 2, .inject_scale = std.math.inf(f32) }).validate());
+    try std.testing.expectError(error.InvalidEps, (AdjacentInjectionSpec{ .hidden_size = 2, .block_size = 2, .rms_norm_eps = -1e-6 }).validate());
+    try std.testing.expectError(error.InvalidEps, (AdjacentInjectionSpec{ .hidden_size = 2, .block_size = 2, .rms_norm_eps = 0.0 }).validate());
+    try std.testing.expectError(error.BufferLengthMismatch, applyAdjacentInjectionFused(adj_r0, 2, x1[0..2], &dummy_r, &dummy_out, .{}, null));
+    try std.testing.expectError(error.InvalidGateShape, applyAdjacentInjectionFused(adj_r0, 2, x1[0..4], &dummy_r, &dummy_out, .{ .layout = .per_channel, .values = &[_]f32{1.0} }, null));
+    try std.testing.expectError(error.InvalidNormWeightLength, applyAdjacentInjectionFused(adj_r0, 2, x1[0..4], &dummy_r, &dummy_out, .{}, &[_]f32{1.0}));
+
+    // 6. Aliasing rules: exact residual == out is allowed and matches reference; partial overlap and gate/out overlap are rejected.
+    var exact_buf_fused = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    var exact_buf_ref = exact_buf_fused;
+    const adj_exact = AdjacentInjectionSpec{
+        .hidden_size = 2,
+        .block_size = 2,
+        .residual_scale = 0.5,
+        .inject_scale = 1.0,
+        .rms_norm_eps = 1.0e-5,
+        .apply_rmsnorm = true,
+    };
+    try applyAdjacentInjectionFused(adj_exact, 2, x1[0..4], &exact_buf_fused, &exact_buf_fused, .{}, null);
+    try applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, x1[0..4], &exact_buf_ref, &exact_buf_ref, .{}, null);
+    try expectF32SlicesBitEqual(&exact_buf_ref, &exact_buf_fused);
+
+    var overlap_buf = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 };
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionFused(adj_exact, 2, x1[0..4], overlap_buf[0..4], overlap_buf[2..6], .{}, null),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, x1[0..4], overlap_buf[0..4], overlap_buf[2..6], .{}, null),
+    );
+
+    // Gate/out overlap rejected across scalar, per_channel, per_token, and per_token_channel layouts.
+    var gate_out_buf = [_]f32{ 0.5, 0.25, 0.75, 1.0 };
+    var gate_r = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const overlapping_gates = [_]AdjacentGate{
+        .{ .layout = .scalar, .values = gate_out_buf[0..1] },
+        .{ .layout = .per_channel, .values = gate_out_buf[0..2] },
+        .{ .layout = .per_token, .values = gate_out_buf[0..2] },
+        .{ .layout = .per_token_channel, .values = gate_out_buf[0..4] },
+    };
+    for (overlapping_gates) |og| {
+        try std.testing.expectError(
+            error.InvalidBufferAliasing,
+            applyAdjacentInjectionFused(adj_exact, 2, x1[0..4], &gate_r, &gate_out_buf, og, null),
+        );
+        try std.testing.expectError(
+            error.InvalidBufferAliasing,
+            applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, x1[0..4], &gate_r, &gate_out_buf, og, null),
+        );
+    }
+
+    // Gate/residual overlap (with disjoint out) rejected across all non-none gate layouts.
+    var gate_res_buf = [_]f32{ 0.5, 0.25, 0.75, 1.0 };
+    var gate_disjoint_out: [4]f32 = @splat(0.0);
+    const overlapping_res_gates = [_]AdjacentGate{
+        .{ .layout = .scalar, .values = gate_res_buf[0..1] },
+        .{ .layout = .per_channel, .values = gate_res_buf[0..2] },
+        .{ .layout = .per_token, .values = gate_res_buf[0..2] },
+        .{ .layout = .per_token_channel, .values = gate_res_buf[0..4] },
+    };
+    for (overlapping_res_gates) |og| {
+        try std.testing.expectError(
+            error.InvalidBufferAliasing,
+            applyAdjacentInjectionFused(adj_exact, 2, x1[0..4], &gate_res_buf, &gate_disjoint_out, og, null),
+        );
+        try std.testing.expectError(
+            error.InvalidBufferAliasing,
+            applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, x1[0..4], &gate_res_buf, &gate_disjoint_out, og, null),
+        );
+    }
+
+    // x overlap with residual or out is rejected for both APIs.
+    var x_alias_buf = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    var x_disjoint: [4]f32 = @splat(0.0);
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionFused(adj_exact, 2, &x_alias_buf, &x_alias_buf, &x_disjoint, .{}, null),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, &x_alias_buf, &x_alias_buf, &x_disjoint, .{}, null),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionFused(adj_exact, 2, &x_alias_buf, &x_disjoint, &x_alias_buf, .{}, null),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, &x_alias_buf, &x_disjoint, &x_alias_buf, .{}, null),
+    );
+
+    // norm_weight overlap with residual or out is rejected for both APIs.
+    var nw_alias_buf = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    var nw_disjoint: [4]f32 = @splat(0.0);
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionFused(adj_exact, 2, x1[0..4], &nw_alias_buf, &nw_disjoint, .{}, nw_alias_buf[0..2]),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, x1[0..4], &nw_alias_buf, &nw_disjoint, .{}, nw_alias_buf[0..2]),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionFused(adj_exact, 2, x1[0..4], &nw_disjoint, &nw_alias_buf, .{}, nw_alias_buf[0..2]),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, x1[0..4], &nw_disjoint, &nw_alias_buf, .{}, nw_alias_buf[0..2]),
+    );
 }

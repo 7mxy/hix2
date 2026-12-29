@@ -6,12 +6,26 @@ const ArenaMod = @import("../../mem/arena.zig");
 const PagerMod = @import("kv_conv_pager.zig");
 const cfg = @import("config.zig").Inkling2Config;
 const decode = @import("decode.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
+const fitq2_loader = @import("fitq2_loader.zig");
 const prefill = @import("prefill.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const visit_ops = @import("visit_ops.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
+const hi2_v7_pack = @import("hi2_v7_pack.zig");
+
+/// Returns true when batched decode may capture/replay AQL graphs.
+/// HI2 v7 MoE dispatch reads router IDs back to host between layers, so it must
+/// bypass graph capture rather than recording `waitSignal` inside a capture.
+pub fn shouldUseBatchedGraphs(
+    enable_graphs: bool,
+    batch_size: usize,
+    expert_format: hi2_v7_pack.Inkling2ExpertFormat,
+) bool {
+    return enable_graphs and (batch_size <= 32) and (expert_format != .hi2blob7_v7);
+}
 
 const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
 const EXPERT_MOD: usize = decode.EXPERT_MOD;
@@ -73,6 +87,9 @@ pub const BatchedDecodeKernels = struct {
     softcap_argmax_val: ?hal.KernelDesc = null,
     softcap_argmax_part: ?hal.KernelDesc = null,
     softcap_argmax_final: ?hal.KernelDesc = null,
+    fitq2: fitq_loader_common.Fitq2Kernels = .{},
+    softcap_swiglu: ?hal.KernelDesc = null,
+    build_moe_groups: ?hal.KernelDesc = null,
 };
 
 pub fn loadBatchedDecodeKernelsForDev(
@@ -115,6 +132,9 @@ pub fn loadBatchedDecodeKernelsForDev(
         .softcap_argmax_val = p3_k.softcap_argmax_val,
         .softcap_argmax_part = p3_k.softcap_argmax_part,
         .softcap_argmax_final = p3_k.softcap_argmax_final,
+        .fitq2 = p3_k.fitq2,
+        .softcap_swiglu = p3_k.softcap_swiglu,
+        .build_moe_groups = p3_k.build_moe_groups,
     };
 }
 
@@ -273,6 +293,12 @@ pub const BatchedDecodeWorkspace = struct {
     argmax_part_val_s: ArenaMod.VramSlice,
     argmax_part_idx_s: ArenaMod.VramSlice,
     logits_s: ArenaMod.VramSlice,
+    fitq2_x_i8_s: ?ArenaMod.VramSlice = null,
+    fitq2_x_sc_s: ?ArenaMod.VramSlice = null,
+    fitq2_x_sum_s: ?ArenaMod.VramSlice = null,
+    fitq2_swiglu_s: ?ArenaMod.VramSlice = null,
+    fitq2_groups_s: ?ArenaMod.VramSlice = null,
+    fitq2_num_uniq_s: ?ArenaMod.VramSlice = null,
     tp_logits_stage: ?hal.GpuBuf = null,
     host_full_logits: ?[]f32 = null,
     host_logits_alloc: ?std.mem.Allocator = null,
@@ -298,6 +324,12 @@ pub const BatchedDecodeWorkspace = struct {
         const v_size: usize = m.vocab_local;
         const nh_sink_pad: usize = (nh + 3) & ~@as(usize, 3);
         const max_rot_cols: usize = @max(H, @as(usize, m.tp_k_pad));
+        const fitq2_k_blk: usize = (max_rot_cols + 127) / 128;
+        const fitq2_max_groups: usize = @max(max_pairs, 1);
+        const fitq2_scratch_bytes: usize = if (m.source_format == .fitq2_dir)
+            (max_pairs * max_rot_cols + max_pairs * fitq2_k_blk * @sizeOf(f32) * 2 + max_pairs * inter * @sizeOf(u16) + fitq2_max_groups * @sizeOf(abi.Hix2MoeUniqueGroup) + 4096)
+        else
+            0;
         const meta_stride_bytes: usize = std.mem.alignForward(usize, B * @sizeOf(u32), 64);
         const meta_stride_u32: usize = meta_stride_bytes / @sizeOf(u32);
 
@@ -320,6 +352,7 @@ pub const BatchedDecodeWorkspace = struct {
             lm_B * 64 * (@sizeOf(f32) + @sizeOf(u32)) +
             (emod * 2 + 16) * @sizeOf(u32) +
             lm_B * v_size * @sizeOf(f32) +
+            fitq2_scratch_bytes +
             4 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, m.dev_idx, exact_bytes, kind);
         errdefer arena.deinit(device);
@@ -394,6 +427,12 @@ pub const BatchedDecodeWorkspace = struct {
             .argmax_part_val_s = try arena.alloc(lm_B * 64 * @sizeOf(f32), 64),
             .argmax_part_idx_s = try arena.alloc(lm_B * 64 * @sizeOf(u32), 64),
             .logits_s = try arena.alloc(lm_B * v_size * @sizeOf(f32), 64),
+            .fitq2_x_i8_s = if (m.source_format == .fitq2_dir) try arena.alloc(max_pairs * max_rot_cols, 64) else null,
+            .fitq2_x_sc_s = if (m.source_format == .fitq2_dir) try arena.alloc(max_pairs * fitq2_k_blk * @sizeOf(f32), 64) else null,
+            .fitq2_x_sum_s = if (m.source_format == .fitq2_dir) try arena.alloc(max_pairs * fitq2_k_blk * @sizeOf(i32), 64) else null,
+            .fitq2_swiglu_s = if (m.source_format == .fitq2_dir) try arena.alloc(max_pairs * inter * @sizeOf(u16), 64) else null,
+            .fitq2_groups_s = if (m.source_format == .fitq2_dir) try arena.alloc(fitq2_max_groups * @sizeOf(abi.Hix2MoeUniqueGroup), 64) else null,
+            .fitq2_num_uniq_s = if (m.source_format == .fitq2_dir) try arena.alloc(@sizeOf(u32), 64) else null,
         };
     }
 
@@ -602,7 +641,89 @@ fn submitVisitPreD1(
     const ops = batchedStageOps(k);
     const ws_vas = batchedWsVas(ws);
     try visit_ops.submitPreLoopMessages(m.device, q, ops, ws_vas, vis.msg_query_va, v, B, ve.has_msgs, n_blocks, n_pre, n_prev);
-    try visit_ops.submitVisitStageAandB(.batched, m.device, q, ops, ws_vas, lay, v, B, nh, nkv, w8, n_blocks.*);
+    if (m.source_format == .fitq2_dir and m.fitq2_layers != null and m.fitq2_layers.?[ve.layer_idx].has_fitq2_dense) {
+        const H: u32 = cfg.hidden_size;
+        const fl = &m.fitq2_layers.?[ve.layer_idx];
+        if (ve.layer_idx == 0) {
+            const l0n = abi.Hix2PrefillFinalNormArgs{
+                .in_f32_va = ws.hidden_s.va,
+                .norm_w_va = lay.attn_norm_w_va,
+                .out_f16_va = ws.hq_s.va,
+                .tap_bf16_va = 0,
+                .hidden_size = H,
+                .write_tap = 0,
+                .rms_eps = cfg.rms_norm_eps,
+                .pad = 0,
+            };
+            try m.device.submitKernelEx(q, k.final_norm_tap, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&l0n), null, q_pipe);
+        } else {
+            const g_ar: u32 = if (lay.is_sliding != 0) 1 else 3;
+            const aar = abi.Hix2PrefillAttnResArgs{
+                .block_states_va = ws.block_states_s.va,
+                .partial_va = ws.hidden_s.va,
+                .query_va = lay.attn_ar_q_va,
+                .norm_w_va = if (ve.has_msgs) 0 else lay.attn_norm_w_va,
+                .out_f32_va = ws.ar_qkv_s.va,
+                .out_f16_va = if (ve.has_msgs) 0 else ws.hq_s.va,
+                .m_tokens = B,
+                .n_blocks = n_blocks.*,
+                .num_queries = g_ar,
+                .hidden_size = H,
+                .block_stride_elems = ws_vas.bs_stride_elems,
+                .tok_stride_elems = H,
+                .eps = cfg.rms_norm_eps,
+                .pad = 0,
+            };
+            try m.device.submitKernelEx(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&aar), null, q_pipe);
+            if (ve.has_msgs) {
+                const prep = abi.Hix2PrefillMsgPrepArgs{
+                    .ar_qkv_va = ws.ar_qkv_s.va,
+                    .messages_va = ws.messages_s.va,
+                    .out_cat_va = ws.cat_s.va,
+                    .m_tokens = B,
+                    .hidden_size = H,
+                    .num_streams = 3,
+                    .is_sliding = lay.is_sliding,
+                    .rms_eps = cfg.rms_norm_eps,
+                    .pad = 0,
+                };
+                try m.device.submitKernelEx(q, k.msg_gate_prep, .{ B, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep), null, q_pipe);
+                var wd_segs: [3]abi.Hix2BatchedDenseSeg = undefined;
+                for (0..3) |s_i| {
+                    wd_segs[s_i] = .{
+                        .x_va = ws.cat_s.va + @as(u64, s_i) * B * (2 * H) * @sizeOf(u16),
+                        .w_va = lay.qkv_msg_wd_va + @as(u64, s_i) * cfg.loop_gate_rank * (2 * H) * @sizeOf(u16),
+                        .w_scale_va = 0,
+                        .out_va = ws.msg_glow_s.va + @as(u64, s_i) * B * cfg.loop_gate_rank * @sizeOf(f32),
+                        .n_rows = cfg.loop_gate_rank,
+                        .ldx = 2 * H,
+                        .ldo = cfg.loop_gate_rank,
+                        .out_f32 = 1,
+                    };
+                }
+                try submitBatchedDenseMulti(m.device, q, k, B, 2 * H, 1, &wd_segs, null);
+                const mix = abi.Hix2PrefillMsgMixArgs{
+                    .ar_qkv_va = ws.ar_qkv_s.va,
+                    .messages_va = ws.messages_s.va,
+                    .g_low_va = ws.msg_glow_s.va,
+                    .w_forget_va = lay.qkv_msg_wf_va,
+                    .w_msg_va = lay.qkv_msg_wg_va,
+                    .norm_w_va = lay.attn_norm_w_va,
+                    .out_f16_va = ws.hq_s.va,
+                    .m_tokens = B,
+                    .hidden_size = H,
+                    .gate_rank = cfg.loop_gate_rank,
+                    .num_streams = 3,
+                    .is_sliding = lay.is_sliding,
+                    .rms_eps = cfg.rms_norm_eps,
+                };
+                try m.device.submitKernelEx(q, k.msg_gate_mix_norm, .{ B, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix), null, q_pipe);
+            }
+        }
+        try submitFitq2BatchedStageB(m, ws, q, k, fl, lay, v, B, nh, nkv);
+    } else {
+        try visit_ops.submitVisitStageAandB(.batched, m.device, q, ops, ws_vas, lay, v, B, nh, nkv, w8, n_blocks.*);
+    }
 
     // Stage C1: Paged KV Prep + State Update
     const kp = abi.Hix2BatchedKvPrepArgs{
@@ -746,6 +867,10 @@ fn submitVisitPreD1(
 
     // Stage D1: O_proj
     const H: u32 = cfg.hidden_size;
+    if (m.source_format == .fitq2_dir and m.fitq2_layers != null and m.fitq2_layers.?[ve.layer_idx].w_o.hasDesc()) {
+        try submitFitq2BatchedDenseMat(m, ws, q, k, m.fitq2_layers.?[ve.layer_idx].w_o, ws.attn_out_s.va, if (o_out_f32) ws.moe_sum_s.va else ws.o_out_s.va, B, o_out_f32, null);
+        return;
+    }
     const o_seg = [_]abi.Hix2BatchedDenseSeg{
         .{
             .x_va = ws.attn_out_s.va,
@@ -759,6 +884,175 @@ fn submitVisitPreD1(
         },
     };
     try submitBatchedDenseMulti(m.device, q, k, B, q_ch, 1, &o_seg, null);
+}
+
+fn submitFitq2BatchedDenseMat(
+    m: *const decode.MegaModel,
+    ws: *const BatchedDecodeWorkspace,
+    q: hal.QueueHandle,
+    k: BatchedDecodeKernels,
+    fm: fitq2_loader.Fitq2Mat,
+    x_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    out_f32: bool,
+    sig: ?*hal.Signal,
+) !void {
+    if (!k.fitq2.loaded) return error.MissingKernelModule;
+    const x_i8 = ws.fitq2_x_i8_s orelse return error.MissingFitq2Scratch;
+    const x_sc = ws.fitq2_x_sc_s orelse return error.MissingFitq2Scratch;
+    const x_sum = ws.fitq2_x_sum_s orelse return error.MissingFitq2Scratch;
+    const simd = m.device.simdCount(m.dev_idx);
+    const cu_count: u32 = if (simd > 0) @max(@as(u32, 1), simd / 2) else 72;
+    try fitq2_loader.dispatchQuantA8(m.device, q, &k.fitq2, x_va, fm.desc.sign_in_va, x_i8.va, x_sc.va, x_sum.va, m_tokens, fm.desc.k_cols, fm.desc.rot_in, 0, q_pipe);
+    try fitq2_loader.dispatchDenseMatPreQuanted(m.device, q, &k.fitq2, fm, x_i8.va, x_sc.va, x_sum.va, out_va, m_tokens, out_f32, 0, false, false, cu_count, q_pipe);
+    if (sig) |s| try m.device.submitBarrier(q, &.{}, s);
+}
+
+fn submitFitq2BatchedStageB(
+    m: *const decode.MegaModel,
+    ws: *const BatchedDecodeWorkspace,
+    q: hal.QueueHandle,
+    k: BatchedDecodeKernels,
+    fl: *const fitq2_loader.Inkling2Fitq2LayerWeights,
+    lay: *const abi.Hix2LayerDesc,
+    v: usize,
+    B: u32,
+    nh: u32,
+    nkv: u32,
+) !void {
+    const H: u32 = cfg.hidden_size;
+    const D: u32 = cfg.head_dim;
+    const q_ch: u32 = nh * D;
+    const kv_ch: u32 = nkv * D;
+    const ve = PagerMod.VISIT_TABLE[v];
+    const one_stream = (lay.is_sliding != 0) and !ve.has_msgs;
+    const hq_ptr = ws.hq_s.va;
+    const hk_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + @as(u64, B) * H * @sizeOf(u16));
+    const hv_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + 2 * @as(u64, B) * H * @sizeOf(u16));
+
+    const Item = struct { fm: fitq2_loader.Fitq2Mat, f16_va: u64, x_va: u64, out_va: u64, n_rows: u32, out_f32: bool };
+    const items = [_]Item{
+        .{ .fm = fl.w_q, .f16_va = lay.w_q_va, .x_va = hq_ptr, .out_va = ws.q_raw_s.va, .n_rows = q_ch, .out_f32 = false },
+        .{ .fm = fl.w_gate, .f16_va = lay.w_gate_va, .x_va = hq_ptr, .out_va = ws.gate_raw_s.va, .n_rows = q_ch, .out_f32 = false },
+        .{ .fm = fl.w_rel, .f16_va = lay.w_rel_va, .x_va = hq_ptr, .out_va = ws.rel_raw_s.va, .n_rows = nh * cfg.d_rel, .out_f32 = false },
+        .{ .fm = fl.w_k, .f16_va = lay.w_k_va, .x_va = hk_ptr, .out_va = ws.k_raw_s.va, .n_rows = kv_ch, .out_f32 = false },
+        .{ .fm = fl.w_v, .f16_va = lay.w_v_va, .x_va = hv_ptr, .out_va = ws.v_raw_s.va, .n_rows = kv_ch, .out_f32 = false },
+        .{ .fm = fl.w_sink, .f16_va = lay.w_sink_va, .x_va = hq_ptr, .out_va = ws.sinks_s.va, .n_rows = nh, .out_f32 = true },
+    };
+    const x_i8 = ws.fitq2_x_i8_s orelse return error.MissingFitq2Scratch;
+    const x_sc = ws.fitq2_x_sc_s orelse return error.MissingFitq2Scratch;
+    const x_sum = ws.fitq2_x_sum_s orelse return error.MissingFitq2Scratch;
+    const simd = m.device.simdCount(m.dev_idx);
+    const cu_count: u32 = if (simd > 0) @max(@as(u32, 1), simd / 2) else 72;
+
+    var done: [items.len]bool = @splat(false);
+    for (items, 0..) |first, i| {
+        if (done[i]) continue;
+        if (!first.fm.hasDesc()) {
+            done[i] = true;
+            const seg = [_]abi.Hix2BatchedDenseSeg{
+                .{ .x_va = first.x_va, .w_va = first.f16_va, .w_scale_va = 0, .out_va = first.out_va, .n_rows = first.n_rows, .ldx = H, .ldo = first.n_rows, .out_f32 = @intFromBool(first.out_f32) },
+            };
+            try submitBatchedDenseMulti(m.device, q, k, B, H, 1, &seg, null);
+            continue;
+        }
+        if (!k.fitq2.loaded) return error.MissingKernelModule;
+        try fitq2_loader.dispatchQuantA8(m.device, q, &k.fitq2, first.x_va, first.fm.desc.sign_in_va, x_i8.va, x_sc.va, x_sum.va, B, H, first.fm.desc.rot_in, 0, q_pipe);
+        for (items[i..], i..) |it, j| {
+            if (done[j] or !it.fm.hasDesc() or it.x_va != first.x_va) continue;
+            if (!fitq2_loader.canShareActQuant(first.fm, it.fm)) continue;
+            try fitq2_loader.dispatchDenseMatPreQuanted(m.device, q, &k.fitq2, it.fm, x_i8.va, x_sc.va, x_sum.va, it.out_va, B, it.out_f32, 0, false, false, cu_count, q_pipe);
+            done[j] = true;
+        }
+    }
+    if (lay.is_sliding == 0) {
+        if (fl.w_dyn_k) |dk| {
+            if (dk.hasDesc()) {
+                try submitFitq2BatchedDenseMat(m, ws, q, k, dk, hk_ptr, ws.dyn_k_s.va, B, true, null);
+            } else {
+                const seg = [_]abi.Hix2BatchedDenseSeg{
+                    .{ .x_va = hk_ptr, .w_va = lay.w_dyn_k_va, .w_scale_va = 0, .out_va = ws.dyn_k_s.va, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
+                };
+                try submitBatchedDenseMulti(m.device, q, k, B, H, 1, &seg, null);
+            }
+        }
+        if (fl.w_dyn_v) |dv| {
+            if (dv.hasDesc()) {
+                try submitFitq2BatchedDenseMat(m, ws, q, k, dv, hv_ptr, ws.dyn_v_s.va, B, true, null);
+            } else {
+                const seg = [_]abi.Hix2BatchedDenseSeg{
+                    .{ .x_va = hv_ptr, .w_va = lay.w_dyn_v_va, .w_scale_va = 0, .out_va = ws.dyn_v_s.va, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
+                };
+                try submitBatchedDenseMulti(m.device, q, k, B, H, 1, &seg, null);
+            }
+        }
+    }
+}
+
+pub fn submitFitq2BatchedMoeBody(
+    m: *const decode.MegaModel,
+    ws: *const BatchedDecodeWorkspace,
+    q: hal.QueueHandle,
+    k: BatchedDecodeKernels,
+    layer_idx: usize,
+    sub_b: u32,
+    router_ids_va: u64,
+    ln2_va: u64,
+    expert_outs_va: u64,
+) !void {
+    if (!k.fitq2.loaded) return error.MissingKernelModule;
+    const build_k = k.build_moe_groups orelse return error.KernelNotLoaded;
+    const swiglu_k = k.softcap_swiglu orelse return error.KernelNotLoaded;
+    const emeta_all = m.fitq2_expert_meta orelse return error.MissingFitq2Metadata;
+    const lay = &m.layer_descs[layer_idx];
+    const x_i8 = ws.fitq2_x_i8_s orelse return error.MissingFitq2Scratch;
+    const x_sc = ws.fitq2_x_sc_s orelse return error.MissingFitq2Scratch;
+    const x_sum = ws.fitq2_x_sum_s orelse return error.MissingFitq2Scratch;
+    const swi = ws.fitq2_swiglu_s orelse return error.MissingFitq2Scratch;
+    const grps = ws.fitq2_groups_s orelse return error.MissingFitq2Scratch;
+    const nuniq = ws.fitq2_num_uniq_s orelse return error.MissingFitq2Scratch;
+    const max_g: u32 = @intCast(grps.size / @sizeOf(abi.Hix2MoeUniqueGroup));
+    const top_k: u32 = cfg.num_experts_per_tok;
+    const max_chunk_b: u32 = @max(@as(u32, 1), 256 / top_k);
+    var tok_off: u32 = 0;
+    while (tok_off < sub_b) {
+        const cur_b: u32 = @min(max_chunk_b, sub_b - tok_off);
+        const ln2_off = ln2_va + @as(u64, tok_off) * cfg.hidden_size * @sizeOf(u16);
+        const rids_off = router_ids_va + @as(u64, tok_off) * top_k * @sizeOf(u32);
+        const exp_off = expert_outs_va + @as(u64, tok_off) * top_k * cfg.hidden_size * @sizeOf(u16);
+        try fitq2_loader.dispatchMoeGrouped(
+            m.device,
+            q,
+            &k.fitq2,
+            build_k,
+            swiglu_k,
+            emeta_all[layer_idx],
+            lay.experts_w13_va,
+            lay.experts_w3_va,
+            lay.experts_w2_va,
+            ln2_off,
+            rids_off,
+            .{
+                .x_i8_va = x_i8.va,
+                .x_sc_va = x_sc.va,
+                .x_sum_va = x_sum.va,
+                .gu_va = ws.gu_s.va,
+                .swiglu_va = swi.va,
+                .exp_out_va = exp_off,
+                .groups_va = grps.va,
+                .num_uniq_va = nuniq.va,
+                .max_groups = max_g,
+            },
+            cur_b,
+            top_k,
+            cfg.hidden_size,
+            m.inter_local,
+            lay.expert_mod,
+            false,
+        );
+        tok_off += cur_b;
+    }
 }
 
 fn submitBatchedMoeBody(
@@ -777,6 +1071,15 @@ fn submitBatchedMoeBody(
     const top_k: u32 = cfg.num_experts_per_tok;
     const emod = lay.expert_mod;
     const pairs: u32 = sub_b * top_k;
+    if (m.source_format == .fitq2_dir) {
+        const ve_idx = blk_li: {
+            for (0..cfg.num_hidden_layers) |li| {
+                if (&m.layer_descs[li] == lay) break :blk_li li;
+            }
+            return error.InvalidLayerDescriptor;
+        };
+        return submitFitq2BatchedMoeBody(m, ws, q, k, ve_idx, sub_b, router_ids_va, ln2_va, expert_outs_va);
+    }
 
     const grp_a = abi.Hix2BatchedMoeGroupArgs{
         .router_ids_va = router_ids_va,
@@ -1056,7 +1359,7 @@ fn runPagedBatchedMoeWaves(
     if (w > abi.HIX2_TP_MAX_WORLD) return error.InvalidBatchSize;
     const pairs_usize = rids_host.len;
     const plan = expert_pager.planResidentFirstWaves(
-        &models[0].expert_pager.?,
+        models[0],
         layer_idx,
         rids_host,
         emod,
@@ -1117,16 +1420,16 @@ fn runPagedBatchedMoeWaves(
             const more_waves = (w_end < plan.uniq_n);
             var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
             var started: usize = 0;
-            errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(layer_idx);
+            errdefer for (0..started) |ri| models[ri].unpinLayer(layer_idx);
             for (0..w) |r| {
-                handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(layer_idx, models[0].host_uniq_eids[w_start..w_end], true);
+                handles[r] = try models[r].beginPrepareLayerExpertsEx(layer_idx, models[0].host_uniq_eids[w_start..w_end], true);
                 started += 1;
             }
             started = 0;
             for (0..w) |r| {
                 const m = models[r];
                 const ws = workspaces[r];
-                try m.expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                try m.finishPrepareLayerExperts(handles[r], queues[r]);
                 if (!rids_fit) {
                     try m.device.copyH2D(ws.arena.buf, ws.router_ids_s.offset, std.mem.sliceAsBytes(wave_rids[0..pairs_usize]));
                 }
@@ -1187,7 +1490,20 @@ fn submitVisitD2ToMoE(
     const lay = &m.layer_descs[ve.layer_idx];
     const emod = lay.expert_mod;
 
-    if (m.expert_pager) |*ep| {
+    if (m.expert_format == .hi2blob7_v7) {
+        const b_usize: usize = @intCast(B);
+        const tk_usize: usize = @intCast(top_k);
+        const rids_len = b_usize * tk_usize;
+        const rids_buf = if (rids_len <= m.host_rids.len) m.host_rids[0..rids_len] else try m.allocator.alloc(u32, rids_len);
+        defer if (rids_len > m.host_rids.len) m.allocator.free(rids_buf);
+        try m.device.submitBarrier(q, &.{}, sig);
+        try m.device.waitSignal(q, sig, 10_000_000_000);
+        try m.device.copyD2H(std.mem.sliceAsBytes(rids_buf), ws.arena.buf, ws.router_ids_s.offset);
+        try m.dispatchMoeLayerV7(q, ve.layer_idx, rids_buf, ws.ln2_s.va, ws.gu_s.va, ws.expert_outs_s.va, .{ .barrier = true });
+        return;
+    }
+
+    if (m.hasExpertPager()) {
         const b_usize: usize = @intCast(B);
         const tk_usize: usize = @intCast(top_k);
         const rids_len = b_usize * tk_usize;
@@ -1208,15 +1524,15 @@ fn submitVisitD2ToMoE(
             try m.device.copyD2H(std.mem.sliceAsBytes(m.host_pred_rids[0..tk_usize]), ws.arena.buf, ws.pred_rids_s.offset);
         }
 
-        const cap_slots = ep.layerVramSlots(ve.layer_idx);
+        const cap_slots = m.layerVramSlots(ve.layer_idx);
         const uniq_n = decode.dedupU32ModInto(rids_host, emod, m.host_uniq_eids);
         if (uniq_n <= cap_slots) {
-            try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..uniq_n], q);
+            try m.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..uniq_n], q);
             if (do_lookahead) {
                 const next_lay_idx = PagerMod.VISIT_TABLE[v + 1].layer_idx;
                 const pred_emod = m.layer_descs[next_lay_idx].expert_mod;
                 const pred_uniq_n = decode.dedupU32ModInto(m.host_pred_rids[0..tk_usize], pred_emod, m.host_pred_uniq);
-                ep.prefetchLayerExperts(next_lay_idx, m.host_pred_uniq[0..pred_uniq_n]) catch {};
+                m.prefetchLayerExperts(next_lay_idx, m.host_pred_uniq[0..pred_uniq_n]) catch {};
             }
             try submitBatchedMoeBody(m, ws, q, k, lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
         } else {
@@ -1473,7 +1789,7 @@ fn runBatchedDecodeStepCore(
     var drain_ok: bool = true;
     errdefer if (drain_ok) {
         for (models) |mm| {
-            if (mm.expert_pager) |*ep| ep.unpinAllLayers();
+            mm.unpinAllLayers();
         }
     };
 
@@ -1533,11 +1849,11 @@ fn runBatchedDecodeStepCore(
         }
     }
 
-    var use_graphs = workspaces[0].enable_graphs and (B_usize <= 32);
-    var any_pager = (models[0].expert_pager != null);
+    var use_graphs = shouldUseBatchedGraphs(workspaces[0].enable_graphs, B_usize, models[0].expert_format);
+    var any_pager = models[0].hasExpertPager();
     for (1..w) |r| {
-        if (!workspaces[r].enable_graphs) use_graphs = false;
-        if (models[r].expert_pager != null) any_pager = true;
+        if (!workspaces[r].enable_graphs or models[r].expert_format == .hi2blob7_v7) use_graphs = false;
+        if (models[r].hasExpertPager()) any_pager = true;
     }
     const use_split_graphs = use_graphs and any_pager;
     const use_mono_graphs = use_graphs and !any_pager;
@@ -1737,19 +2053,19 @@ fn runBatchedDecodeStepCore(
                     const is_scan = uniq_n > 16;
                     var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
                     var started: usize = 0;
-                    errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
+                    errdefer for (0..started) |ri| models[ri].unpinLayer(ve.layer_idx);
                     for (0..w) |r| {
-                        handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], is_scan);
+                        handles[r] = try models[r].beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], is_scan);
                         started += 1;
                     }
                     started = 0;
                     for (0..w) |r| {
-                        try models[r].expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                        try models[r].finishPrepareLayerExperts(handles[r], queues[r]);
                     }
                     // Kick L+1 lookahead only after all ranks have queued their layer-L waits.
                     if (do_lookahead) {
                         for (0..w) |r| {
-                            models[r].expert_pager.?.prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
+                            models[r].prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
                         }
                     }
                     if (BatchedSplitGraphCache.allHavePackets(split_plans[0..w], seg_post)) {
@@ -1828,7 +2144,7 @@ fn runBatchedDecodeStepCore(
             if (is_tp) {
                 try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
             }
-            if (is_tp and models[0].expert_pager != null) {
+            if (is_tp and models[0].hasExpertPager()) {
                 const tk_usize: usize = @intCast(top_k);
                 const rids_len = B_usize * tk_usize;
                 if (rids_len > models[0].host_rids.len) return error.InvalidBatchSize;
@@ -1867,9 +2183,9 @@ fn runBatchedDecodeStepCore(
                     const is_scan = uniq_n > 16;
                     var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
                     var started: usize = 0;
-                    errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
+                    errdefer for (0..started) |ri| models[ri].unpinLayer(ve.layer_idx);
                     for (0..w) |r| {
-                        handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], is_scan);
+                        handles[r] = try models[r].beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], is_scan);
                         started += 1;
                     }
                     started = 0;
@@ -1878,14 +2194,14 @@ fn runBatchedDecodeStepCore(
                         const ws = workspaces[r];
                         const k = kernels[r];
                         const lay = &m.layer_descs[ve.layer_idx];
-                        try m.expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                        try m.finishPrepareLayerExperts(handles[r], queues[r]);
                         try submitBatchedMoeBody(m, ws, queues[r], k, lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
                         try submitBatchedMoeWeightedSum(m, ws, queues[r], k, B);
                     }
                     // Kick L+1 lookahead only after all ranks have queued their layer-L MoE kernels.
                     if (do_lookahead) {
                         for (0..w) |r| {
-                            models[r].expert_pager.?.prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
+                            models[r].prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
                         }
                     }
                 } else {
@@ -1997,10 +2313,14 @@ fn runBatchedDecodeStepCore(
 
                 try visit_ops.submitFinalAttnResAndNorm(m.device, queues[r], k.attn_res, k.final_norm_tap, batchedWsVas(ws), m.final_ar_q_va, m.final_norm_w_va, ws.hq_s.va, n_blocks[r], B);
 
-                const lm_seg = [_]abi.Hix2BatchedDenseSeg{
-                    .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .w_scale_va = 0, .out_va = ws.logits_s.va, .n_rows = v_loc, .ldx = H, .ldo = v_loc, .out_f32 = 1 },
-                };
-                try submitBatchedDenseMulti(m.device, queues[r], k, B, H, 1, &lm_seg, if (host_sample_tp and !all_staged and !cap) &sigs[r] else null);
+                if (m.source_format == .fitq2_dir and m.fitq2_globals != null and m.fitq2_globals.?.lm_head.hasDesc()) {
+                    try submitFitq2BatchedDenseMat(m, ws, queues[r], k, m.fitq2_globals.?.lm_head, ws.hq_s.va, ws.logits_s.va, B, true, if (host_sample_tp and !all_staged and !cap) &sigs[r] else null);
+                } else {
+                    const lm_seg = [_]abi.Hix2BatchedDenseSeg{
+                        .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .w_scale_va = 0, .out_va = ws.logits_s.va, .n_rows = v_loc, .ldx = H, .ldo = v_loc, .out_f32 = 1 },
+                    };
+                    try submitBatchedDenseMulti(m.device, queues[r], k, B, H, 1, &lm_seg, if (host_sample_tp and !all_staged and !cap) &sigs[r] else null);
+                }
 
                 if (!host_sample_tp) {
                     const use_two_stage = (v_loc >= 4096 and k.softcap_argmax_part != null and k.softcap_argmax_final != null);
@@ -2316,7 +2636,7 @@ fn runBatchedDecodeStepCore(
         }
     }
     for (models) |mm| {
-        if (mm.expert_pager) |*ep| ep.unpinAllLayers();
+        mm.unpinAllLayers();
     }
 }
 
@@ -2384,4 +2704,13 @@ test "advanceVisitPreCounters tracks loop_start, messages, and boundary determin
     advanceVisitPreCounters(cfg.loop_start, 1, &n_blocks, &n_pre, &n_prev);
     try std.testing.expectEqual(@as(u32, 1), n_pre);
     try std.testing.expectEqual(@as(u32, 2), n_blocks);
+}
+
+test "shouldUseBatchedGraphs disables graph capture for HI2 v7 MoE host router sync" {
+    try std.testing.expect(shouldUseBatchedGraphs(true, 1, .hi2blob1_legacy));
+    try std.testing.expect(shouldUseBatchedGraphs(true, 32, .hi2blob1_legacy));
+    try std.testing.expect(!shouldUseBatchedGraphs(true, 33, .hi2blob1_legacy));
+    try std.testing.expect(!shouldUseBatchedGraphs(false, 1, .hi2blob1_legacy));
+    try std.testing.expect(!shouldUseBatchedGraphs(true, 1, .hi2blob7_v7));
+    try std.testing.expect(!shouldUseBatchedGraphs(true, 32, .hi2blob7_v7));
 }

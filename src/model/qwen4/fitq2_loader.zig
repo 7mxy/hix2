@@ -96,6 +96,32 @@ pub fn readFitq2VramInfo(
     return try fitq_common.readVramInfoFromSource(Fitq2Source, allocator, &src, &opened.mc, tp_world, v2_codec_opts);
 }
 
+pub fn estimateFitq2StageWeightsVramBytesEx(
+    allocator: std.mem.Allocator,
+    fitq2_path: []const u8,
+    mc: *const model_config.ModelConfig,
+    stage: pp_plan.StageSlice,
+    tp_world: u32,
+    host_embed: bool,
+    allow_hc_shard: bool,
+    load_mtp: bool,
+) !u64 {
+    var opened = try openFitq2HeaderAndConfig(allocator, fitq2_path);
+    defer opened.hdr.deinit();
+    const src = Fitq2Source{ .head = &opened.hdr.head };
+    return try fitq_common.estimateStageWeightsVramBytesExFromSource(
+        Fitq2Source,
+        &src,
+        mc,
+        stage,
+        tp_world,
+        host_embed,
+        allow_hc_shard,
+        load_mtp,
+        v2_codec_opts,
+    );
+}
+
 pub fn estimateFitq2StageWeightsVramBytes(
     allocator: std.mem.Allocator,
     fitq2_path: []const u8,
@@ -105,19 +131,7 @@ pub fn estimateFitq2StageWeightsVramBytes(
     host_embed: bool,
     allow_hc_shard: bool,
 ) !u64 {
-    var opened = try openFitq2HeaderAndConfig(allocator, fitq2_path);
-    defer opened.hdr.deinit();
-    const src = Fitq2Source{ .head = &opened.hdr.head };
-    return try fitq_common.estimateStageWeightsVramBytesFromSource(
-        Fitq2Source,
-        &src,
-        mc,
-        stage,
-        tp_world,
-        host_embed,
-        allow_hc_shard,
-        v2_codec_opts,
-    );
+    return estimateFitq2StageWeightsVramBytesEx(allocator, fitq2_path, mc, stage, tp_world, host_embed, allow_hc_shard, false);
 }
 
 pub fn estimateServingVramFromFitq2Tp(

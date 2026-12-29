@@ -17,6 +17,8 @@ const api = @import("../../server/openai_anthropic.zig");
 const backend_mod = @import("../backend.zig");
 const spotlight_head_mod = @import("../spotlight_head.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
+const fitq2_loader = @import("fitq2_loader.zig");
 const PagerMod = @import("kv_conv_pager.zig");
 const ArenaMod = @import("../../mem/arena.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
@@ -579,6 +581,11 @@ pub const ContinuousBatchEngine = struct {
         );
         errdefer m.deinit();
 
+        if (m.expert_format == .hi2blob7_v7) {
+            const v7k = p3_k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+            m.attachHi2V7Kernels(v7k);
+        }
+
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
         errdefer p_ws.deinit(device);
 
@@ -607,6 +614,296 @@ pub const ContinuousBatchEngine = struct {
             null,
             null,
         );
+    }
+
+    fn resolveDraftVocabIdsFromFitq2Path(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        src: *const fitq2_loader.Fitq2Source,
+        draft_vocab_path: ?[]const u8,
+        vocab_size: u32,
+    ) !?[]u32 {
+        if (draft_vocab_path) |dvp| {
+            if (std.mem.eql(u8, dvp, "full") or std.mem.eql(u8, dvp, "none")) return null;
+            return try dspark.loadNpyInt32File(allocator, io, dvp);
+        }
+        return try fitq2_loader.resolveDraftVocabIdsFromFitq2(allocator, src, vocab_size);
+    }
+
+    fn initDsparkFromFitq2(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        mem_kind: hal.MemKind,
+        src: *const fitq2_loader.Fitq2Source,
+        m_cfg: dspark.DsparkModelConfig,
+        target_embed_va: u64,
+        target_embed_norm_va: u64,
+        target_lm_head_va: u64,
+        draft_vocab_ids: ?[]const u32,
+    ) !dspark.DsparkModel {
+        const H: usize = m_cfg.hidden_size;
+        const inter: usize = m_cfg.intermediate_size;
+        const nh: usize = m_cfg.num_heads;
+        const nkv: usize = m_cfg.num_kv_heads;
+        const D: usize = m_cfg.head_dim;
+        const R: usize = m_cfg.markov_rank;
+        const q_ch: usize = nh * D;
+        const kv_ch: usize = nkv * D;
+        const vocab_rows: usize = m_cfg.vocab_rows;
+        const active_vocab: usize = if (draft_vocab_ids) |ids| ids.len else vocab_rows;
+        const max_rows: usize = m_cfg.max_reqs * dspark.BLOCK;
+        const max_ctx_chunk: usize = 64;
+        const max_splits: usize = 128;
+
+        var w_bytes: usize = 256 * 1024 + active_vocab * (R * 2 + 4 + 4) + D * @sizeOf(f64);
+        if (target_lm_head_va == 0) {
+            w_bytes += active_vocab * H * @sizeOf(u16) + 4096;
+        }
+        for (src.head.records) |*rec| {
+            if (fitq2_loader.classifyRecord(rec.name, rec.role) == .mtp) {
+                w_bytes += std.mem.alignForward(usize, @intCast(fitq2_loader.estimateRecordVramBytes(rec)), 64) + 128;
+            }
+        }
+        var kv_bytes: usize = 0;
+        for (0..dspark.LAYERS) |li| {
+            const win: u32 = if (li < 2) m_cfg.sliding_window else 0;
+            const max_span: usize = if (win > 0) (win + dspark.BLOCK + 32) else (m_cfg.max_seq_len + dspark.BLOCK + 32);
+            const max_l_blks: usize = (max_span + dspark.KV_BLOCK_SIZE - 1) / dspark.KV_BLOCK_SIZE;
+            const n_phys = m_cfg.max_reqs * max_l_blks;
+            kv_bytes += n_phys * nkv * 2 * dspark.KV_BLOCK_SIZE * D * 2 + m_cfg.max_reqs * max_l_blks * 4 + 4096;
+        }
+        const scratch_bytes: usize =
+            max_ctx_chunk * dspark.NUM_TAPS * H * 2 +
+            dspark.LAYERS * max_ctx_chunk * H * 2 +
+            max_ctx_chunk * (2 * kv_ch) * 2 +
+            max_rows * (q_ch + 2 * kv_ch + 2 * inter) * 2 +
+            max_rows * nh * max_splits * D * 4 +
+            m_cfg.max_reqs * (dspark.BLOCK - 1) * active_vocab * 4 +
+            8 * 1024 * 1024;
+
+        var arena = try ArenaMod.VramArena.init(device, 0, w_bytes + kv_bytes + scratch_bytes, mem_kind);
+        errdefer arena.deinit(device);
+
+        const upF16 = struct {
+            fn go(al: std.mem.Allocator, dev: hal.DeviceHAL, ar: *ArenaMod.VramArena, s: *const fitq2_loader.Fitq2Source, name: []const u8) !u64 {
+                const rec = try s.head.index().lookup(name, null);
+                var n: usize = 1;
+                for (rec.shapeSlice()) |dim| n *= dim;
+                return (try fitq2_loader.uploadFitq2F16Tensor(al, dev, ar, s, name, n)).va;
+            }
+        }.go;
+        const upF32 = struct {
+            fn go(al: std.mem.Allocator, dev: hal.DeviceHAL, ar: *ArenaMod.VramArena, s: *const fitq2_loader.Fitq2Source, name: []const u8) !u64 {
+                const rec = try s.head.index().lookup(name, null);
+                var n: usize = 1;
+                for (rec.shapeSlice()) |dim| n *= dim;
+                return (try fitq2_loader.uploadFitq2F32Tensor(al, dev, ar, s, name, n)).va;
+            }
+        }.go;
+
+        const inv_freq = try allocator.alloc(f64, D / 2);
+        errdefer allocator.free(inv_freq);
+        for (0..(D / 2)) |i| {
+            const exp_val = @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(D));
+            inv_freq[i] = 1.0 / std.math.pow(f64, m_cfg.rope_theta, exp_val);
+        }
+
+        const lm_name = try fitq_loader_common.findFirstRecordName(src.head.index(), &.{
+            "lm_head.weight",
+            "model.llm.unembed.weight",
+        });
+        const folded = try fitq2_loader.foldLmHeadIntoDspark(allocator, src, lm_name, "mtp.hidden_out_w", "mtp.hidden_out_b", draft_vocab_ids, H, R);
+        defer {
+            allocator.free(folded.fold_w);
+            allocator.free(folded.fold_b);
+        }
+        const fw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(folded.fold_w), 64);
+        const fb_s = try arena.allocUpload(device, std.mem.sliceAsBytes(folded.fold_b), 64);
+
+        var resolved_lm_head_va = target_lm_head_va;
+        var lm_head_compacted = false;
+        if (target_lm_head_va == 0) {
+            const lm_f32 = try src.decodeToF32Alloc(allocator, lm_name);
+            defer allocator.free(lm_f32);
+            const lm_compact = try allocator.alloc(u16, active_vocab * H);
+            defer allocator.free(lm_compact);
+            for (0..active_vocab) |ri| {
+                const v_row: usize = if (draft_vocab_ids) |ids| ids[ri] else ri;
+                if (v_row >= vocab_rows) return error.InvalidTokenId;
+                const src_row = lm_f32[v_row * H ..][0..H];
+                for (src_row, 0..) |fv, ci| lm_compact[ri * H + ci] = @bitCast(@as(f16, @floatCast(fv)));
+            }
+            const lm_s = try arena.allocUpload(device, std.mem.sliceAsBytes(lm_compact), 64);
+            resolved_lm_head_va = lm_s.va;
+            lm_head_compacted = true;
+        }
+
+        var hot_ids_s: ?ArenaMod.VramSlice = null;
+        var hot_ids_va: u64 = 0;
+        var hot_vocab_len: u32 = 0;
+        var hot_ids_host: ?[]u32 = null;
+        errdefer if (hot_ids_host) |hih| allocator.free(hih);
+        if (draft_vocab_ids) |ids| {
+            hot_ids_s = try arena.allocUpload(device, std.mem.sliceAsBytes(ids), 64);
+            hot_ids_va = hot_ids_s.?.va;
+            hot_vocab_len = @intCast(ids.len);
+            hot_ids_host = try allocator.dupe(u32, ids);
+        }
+
+        var self: dspark.DsparkModel = .{
+            .allocator = allocator,
+            .device = device,
+            .cfg_m = m_cfg,
+            .arena = arena,
+            .fuse_weight = &.{},
+            .dflare_backbone_w = &.{},
+            .dflare_markov_w = &.{},
+            .mask_embed = &.{},
+            .norm_w = &.{},
+            .inv_freq = inv_freq,
+            .w1 = &.{},
+            .rnn_wt = &.{},
+            .rnn_wh = &.{},
+            .rnn_wf = &.{},
+            .rnn_bias = &.{},
+            .fold_w = &.{},
+            .fold_b = &.{},
+            .embed_table_host = &.{},
+            .embed_norm_w_host = &.{},
+            .lm_head_w_host = &.{},
+            .owns_shared_target = false,
+            .has_host_weights = false,
+            .layers = undefined,
+            .block_tables = undefined,
+            .fuse_weight_va = try upF32(allocator, device, &arena, src, "mtp.fuse_weight"),
+            .dflare_backbone_w_va = try upF16(allocator, device, &arena, src, "mtp.dflare_backbone_w"),
+            .dflare_markov_w_va = try upF16(allocator, device, &arena, src, "mtp.dflare_markov_w"),
+            .mask_embed_va = try upF16(allocator, device, &arena, src, "mtp.mask_embed"),
+            .norm_w_va = try upF16(allocator, device, &arena, src, "mtp.norm_w"),
+            .inv_freq_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(inv_freq), 64)).va,
+            .w1_va = try upF16(allocator, device, &arena, src, "mtp.w1"),
+            .rnn_wt_va = try upF16(allocator, device, &arena, src, "mtp.rnn_wt"),
+            .rnn_wh_va = try upF16(allocator, device, &arena, src, "mtp.rnn_wh"),
+            .rnn_wf_va = try upF16(allocator, device, &arena, src, "mtp.rnn_wf"),
+            .rnn_bias_va = try upF32(allocator, device, &arena, src, "mtp.rnn_bias"),
+            .fold_w_va = fw_s.va,
+            .fold_b_va = fb_s.va,
+            .embed_table_va = target_embed_va,
+            .embed_norm_w_va = target_embed_norm_va,
+            .lm_head_w_va = resolved_lm_head_va,
+            .lm_head_compacted = lm_head_compacted,
+            .layer_vas = undefined,
+            .hot_vocab_len = hot_vocab_len,
+            .hot_ids_va = hot_ids_va,
+            .hot_fold_w_va = if (hot_vocab_len > 0) fw_s.va else 0,
+            .hot_fold_b_va = if (hot_vocab_len > 0) fb_s.va else 0,
+            .hot_ids_host = hot_ids_host,
+            .hot_ids_s = hot_ids_s,
+            .hot_fold_w_s = if (hot_vocab_len > 0) fw_s else null,
+            .hot_fold_b_s = if (hot_vocab_len > 0) fb_s else null,
+            .layer_slices = undefined,
+            .ctx_taps_s = undefined,
+            .ctx_mix_s = undefined,
+            .ctx_kv_s = undefined,
+            .ctx_pos_s = undefined,
+            .ctx_slot_s = undefined,
+            .block_ids_s = undefined,
+            .block_pos_s = undefined,
+            .block_slots_s = undefined,
+            .seq_lens_s = undefined,
+            .resid_s = undefined,
+            .xn_s = undefined,
+            .qkv_s = undefined,
+            .q_s = undefined,
+            .attn_out_s = undefined,
+            .delta_s = undefined,
+            .gu_s = undefined,
+            .act_s = undefined,
+            .backbone_out_s = undefined,
+            .part_m_s = undefined,
+            .part_l_s = undefined,
+            .part_o_s = undefined,
+            .f_rnn_s = undefined,
+            .ctx_h_s = undefined,
+            .ctx_f_s = undefined,
+            .markov_state_s = undefined,
+            .latent_s = undefined,
+            .base_logits_s = undefined,
+            .step_logits_s = undefined,
+            .prev_tok_s = undefined,
+            .out_tok_s = undefined,
+        };
+        self.arena = arena;
+
+        var kbuf: [96]u8 = undefined;
+        var inited_bt: usize = 0;
+        errdefer for (0..inited_bt) |i| allocator.free(self.block_tables[i]);
+        for (0..dspark.LAYERS) |li| {
+            const win: u32 = if (li < 2) m_cfg.sliding_window else 0;
+            const max_span: usize = if (win > 0) (win + dspark.BLOCK + 32) else (m_cfg.max_seq_len + dspark.BLOCK + 32);
+            const max_l_blks: usize = (max_span + dspark.KV_BLOCK_SIZE - 1) / dspark.KV_BLOCK_SIZE;
+            const n_phys: usize = m_cfg.max_reqs * max_l_blks;
+            const blk_bytes: usize = nkv * 2 * dspark.KV_BLOCK_SIZE * D * @sizeOf(u16);
+
+            self.block_tables[li] = try allocator.alloc(u32, m_cfg.max_reqs * max_l_blks);
+            inited_bt = li + 1;
+            for (0..m_cfg.max_reqs) |r| {
+                for (0..max_l_blks) |lb| self.block_tables[li][r * max_l_blks + lb] = @intCast(r * max_l_blks + lb);
+            }
+            const kv_s = try self.arena.alloc(n_phys * blk_bytes, 128);
+            const bt_s = try self.arena.alloc(m_cfg.max_reqs * max_l_blks * @sizeOf(u32), 64);
+            try self.arena.copyIn(device, bt_s, std.mem.sliceAsBytes(self.block_tables[li]));
+            self.layer_slices[li] = .{ .kv = kv_s, .bt = bt_s };
+
+            self.layer_vas[li] = .{
+                .input_ln_w_va = try upF16(allocator, device, &self.arena, src, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.input_ln_w", .{li})),
+                .post_ln_w_va = try upF16(allocator, device, &self.arena, src, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.post_ln_w", .{li})),
+                .qkv_w_va = try upF16(allocator, device, &self.arena, src, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.qkv_w", .{li})),
+                .kvctx_w_va = try upF16(allocator, device, &self.arena, src, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.kvctx_w", .{li})),
+                .o_w_va = try upF16(allocator, device, &self.arena, src, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.o_w", .{li})),
+                .q_norm_w_va = try upF16(allocator, device, &self.arena, src, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.q_norm_w", .{li})),
+                .k_norm_w_va = try upF16(allocator, device, &self.arena, src, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.k_norm_w", .{li})),
+                .kctx_norm_w_va = try upF16(allocator, device, &self.arena, src, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.kctx_norm_w", .{li})),
+                .gate_up_w_va = try upF16(allocator, device, &self.arena, src, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.gate_up_w", .{li})),
+                .down_w_va = try upF16(allocator, device, &self.arena, src, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.down_w", .{li})),
+                .kv_cache_va = kv_s.va,
+                .block_table_va = bt_s.va,
+                .max_l_blocks = @intCast(max_l_blks),
+                .window = win,
+            };
+        }
+
+        self.ctx_taps_s = try self.arena.alloc(max_ctx_chunk * dspark.NUM_TAPS * H * @sizeOf(u16), 64);
+        self.ctx_mix_s = try self.arena.alloc(dspark.LAYERS * max_ctx_chunk * H * @sizeOf(u16), 64);
+        self.ctx_kv_s = try self.arena.alloc(max_ctx_chunk * (2 * kv_ch) * @sizeOf(u16), 64);
+        self.ctx_pos_s = try self.arena.alloc(max_ctx_chunk * @sizeOf(u32), 64);
+        self.ctx_slot_s = try self.arena.alloc(max_ctx_chunk * @sizeOf(i32), 64);
+        self.block_ids_s = try self.arena.alloc(max_rows * @sizeOf(u32), 64);
+        self.block_pos_s = try self.arena.alloc(max_rows * @sizeOf(u32), 64);
+        self.block_slots_s = try self.arena.alloc(max_rows * @sizeOf(i32), 64);
+        self.seq_lens_s = try self.arena.alloc(m_cfg.max_reqs * @sizeOf(u32), 64);
+        self.resid_s = try self.arena.alloc(max_rows * H * @sizeOf(f32), 64);
+        self.xn_s = try self.arena.alloc(max_rows * H * @sizeOf(u16), 64);
+        self.qkv_s = try self.arena.alloc(max_rows * (q_ch + 2 * kv_ch) * @sizeOf(u16), 64);
+        self.q_s = try self.arena.alloc(max_rows * q_ch * @sizeOf(u16), 64);
+        self.attn_out_s = try self.arena.alloc(max_rows * q_ch * @sizeOf(u16), 64);
+        self.delta_s = try self.arena.alloc(max_rows * H * @sizeOf(u16), 64);
+        self.gu_s = try self.arena.alloc(max_rows * 2 * inter * @sizeOf(u16), 64);
+        self.act_s = try self.arena.alloc(max_rows * inter * @sizeOf(u16), 64);
+        self.backbone_out_s = try self.arena.alloc(max_rows * H * @sizeOf(u16), 64);
+        self.part_m_s = try self.arena.alloc(max_rows * nh * max_splits * @sizeOf(f32), 64);
+        self.part_l_s = try self.arena.alloc(max_rows * nh * max_splits * @sizeOf(f32), 64);
+        self.part_o_s = try self.arena.alloc(max_rows * nh * max_splits * D * @sizeOf(f32), 64);
+        self.f_rnn_s = try self.arena.alloc(m_cfg.max_reqs * H * @sizeOf(u16), 64);
+        self.ctx_h_s = try self.arena.alloc(m_cfg.max_reqs * (dspark.BLOCK - 1) * (3 * R) * @sizeOf(f32), 64);
+        self.ctx_f_s = try self.arena.alloc(m_cfg.max_reqs * (3 * R) * @sizeOf(f32), 64);
+        self.markov_state_s = try self.arena.alloc(m_cfg.max_reqs * R * @sizeOf(f32), 64);
+        self.latent_s = try self.arena.alloc(m_cfg.max_reqs * R * @sizeOf(u16), 64);
+        self.base_logits_s = try self.arena.alloc(m_cfg.max_reqs * (dspark.BLOCK - 1) * active_vocab * @sizeOf(u16), 64);
+        self.step_logits_s = try self.arena.alloc(m_cfg.max_reqs * (dspark.BLOCK - 1) * active_vocab * @sizeOf(u16), 64);
+        self.prev_tok_s = try self.arena.alloc(m_cfg.max_reqs * dspark.BLOCK * @sizeOf(u32), 64);
+        self.out_tok_s = try self.arena.alloc(m_cfg.max_reqs * dspark.BLOCK * @sizeOf(u32), 64);
+        return self;
     }
 
     fn initRuntimeTail(
@@ -651,33 +948,76 @@ pub const ContinuousBatchEngine = struct {
 
         if (vk_opt != null or (dk_opt != null and ec.speculator_mode != .none)) {
             if (pack_path) |pfp| {
-                var stream = try hix2pack.Hix2PackStream.open(allocator, pfp, true, false);
-                defer stream.deinit();
-                const flags = stream.header.meta.flags;
-                if (!ec.no_vision and vk_opt != null and (flags & 1) != 0) {
-                    q1_opt = try device.createQueue(0, .normal);
-                    q1_sig_opt = try device.allocSignal(0);
-                    vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 2048), @intCast(ec.vision_max_images orelse 32));
-                    vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
-                    vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
-                }
-                if (dk_opt != null and ec.speculator_mode != .none and (flags & 2) != 0) {
-                    const hot_res = try dspark.resolveDraftVocabIds(allocator, io, &stream, draft_vocab_path, @intCast(stream.header.meta.vocab_size));
-                    const hot_ids: ?[]u32 = hot_res.ids;
-                    defer if (hot_ids) |hi| allocator.free(hi);
-                    const dspark_reqs: usize = ec.dspark_max_reqs orelse @min(ec.max_active_seqs, 8);
-                    dm_opt = try dspark.DsparkModel.initFromPack(
-                        allocator,
-                        device,
-                        mem_kind,
-                        &stream,
-                        m0.embed_table_va,
-                        m0.embed_norm_w_va,
-                        if (tp == null) m0.lm_head_w_va else 0,
-                        hot_ids,
-                        dspark_reqs,
-                        ec.max_seq_len,
-                    );
+                if (fitq2_loader.isFitq2Path(io, pfp)) {
+                    const sz = try fitq2_loader.readPackSizing(allocator, io, pfp, if (tp) |t| t.world else 1);
+                    const want_vis = !ec.no_vision and vk_opt != null and sz.has_vision;
+                    const want_dspark = dk_opt != null and ec.speculator_mode != .none and sz.has_dspark;
+                    if (want_vis or want_dspark) {
+                        var opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, pfp, .inkling2_loop, false);
+                        defer opened.c.close();
+                        const src = fitq2_loader.Fitq2Source{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+                        if (want_vis) {
+                            q1_opt = try device.createQueue(0, .normal);
+                            q1_sig_opt = try device.allocSignal(0);
+                            vm_opt = try fitq2_loader.loadVisionFromFitq2(allocator, device, mem_kind, &src, @intCast(ec.vision_max_cells orelse 2048), @intCast(ec.vision_max_images orelse 32));
+                            vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
+                            vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
+                        }
+                        if (want_dspark) {
+                            const vocab_sz: u32 = if (opened.mc.vocab_size > 0) opened.mc.vocab_size else m0.vocab_size;
+                            const hot_ids = try resolveDraftVocabIdsFromFitq2Path(allocator, io, &src, draft_vocab_path, vocab_sz);
+                            defer if (hot_ids) |hi| allocator.free(hi);
+                            const dspark_reqs: usize = ec.dspark_max_reqs orelse @min(ec.max_active_seqs, 8);
+                            const lm_head_f16_va: u64 = if (tp == null)
+                                (if (m0.fitq2_globals) |gl| gl.lm_head.f16_va else m0.lm_head_w_va)
+                            else
+                                0;
+                            dm_opt = try initDsparkFromFitq2(
+                                allocator,
+                                device,
+                                mem_kind,
+                                &src,
+                                .{
+                                    .vocab_rows = vocab_sz,
+                                    .max_seq_len = ec.max_seq_len,
+                                    .max_reqs = dspark_reqs,
+                                },
+                                m0.embed_table_va,
+                                m0.embed_norm_w_va,
+                                lm_head_f16_va,
+                                hot_ids,
+                            );
+                        }
+                    }
+                } else {
+                    var stream = try hix2pack.Hix2PackStream.open(allocator, pfp, true, false);
+                    defer stream.deinit();
+                    const flags = stream.header.meta.flags;
+                    if (!ec.no_vision and vk_opt != null and (flags & 1) != 0) {
+                        q1_opt = try device.createQueue(0, .normal);
+                        q1_sig_opt = try device.allocSignal(0);
+                        vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 2048), @intCast(ec.vision_max_images orelse 32));
+                        vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
+                        vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
+                    }
+                    if (dk_opt != null and ec.speculator_mode != .none and (flags & 2) != 0) {
+                        const hot_res = try dspark.resolveDraftVocabIds(allocator, io, &stream, draft_vocab_path, @intCast(stream.header.meta.vocab_size));
+                        const hot_ids: ?[]u32 = hot_res.ids;
+                        defer if (hot_ids) |hi| allocator.free(hi);
+                        const dspark_reqs: usize = ec.dspark_max_reqs orelse @min(ec.max_active_seqs, 8);
+                        dm_opt = try dspark.DsparkModel.initFromPack(
+                            allocator,
+                            device,
+                            mem_kind,
+                            &stream,
+                            m0.embed_table_va,
+                            m0.embed_norm_w_va,
+                            if (tp == null) m0.lm_head_w_va else 0,
+                            hot_ids,
+                            dspark_reqs,
+                            ec.max_seq_len,
+                        );
+                    }
                 }
             } else if (!ec.no_vision and vk_opt != null) {
                 q1_opt = try device.createQueue(0, .normal);
@@ -828,6 +1168,11 @@ pub const ContinuousBatchEngine = struct {
             ec.host_embed,
         );
         errdefer m.deinit();
+
+        if (m.expert_format == .hi2blob7_v7) {
+            const v7k = p3_k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+            m.attachHi2V7Kernels(v7k);
+        }
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
         errdefer p_ws.deinit(device);
@@ -3520,7 +3865,7 @@ pub const ContinuousBatchEngine = struct {
                 for (0..n_dec) |di| {
                     try self.runDsparkForSlot(&h, dec_slots[di], k_spec_cfg);
                 }
-            } else if (self.tp != null and n_dec == 1 and self.enable_megakernel and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.tp != null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);
@@ -3562,7 +3907,7 @@ pub const ContinuousBatchEngine = struct {
                     solo_sl.last_tok = final_tok;
                     try self.recordCompletedRequest(solo_si, final_tok);
                 }
-            } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and self.m.expert_format != .hi2blob7_v7 and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);
@@ -4284,4 +4629,395 @@ test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
     try std.testing.expect(!ContinuousBatchEngine.spotlightSidecarNeedsPerHead(true, 64, 128, 300_000, 262_144));
     try std.testing.expect(!ContinuousBatchEngine.spotlightSidecarNeedsPerHead(false, 64, 128, 64, 4096));
     try std.testing.expect(!ContinuousBatchEngine.spotlightSidecarNeedsPerHead(true, 64, 0, 64, 4096));
+}
+
+test "engine FITQ 2.0 runtime tail initializes DSpark MTP + hot vocab + compacted lm_head without Hix2PackStream" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const Part = struct { st_name: []const u8, dt: []const u8, s0: usize, s1: usize, rank: u8, data: []const u8 };
+    const Rec = struct { name: []const u8, json: []u8, sha: [64]u8 };
+    var parts = std.ArrayList(Part).empty;
+    defer parts.deinit(alloc);
+    var recs = std.ArrayList(Rec).empty;
+    defer {
+        for (recs.items) |r| alloc.free(r.json);
+        recs.deinit(alloc);
+    }
+    var owned = std.ArrayList([]u8).empty;
+    defer {
+        for (owned.items) |b| alloc.free(b);
+        owned.deinit(alloc);
+    }
+    const keep = struct {
+        fn k(a: std.mem.Allocator, list: *std.ArrayList([]u8), b: []u8) ![]u8 {
+            try list.append(a, b);
+            return b;
+        }
+    }.k;
+    const addExact = struct {
+        fn go(a: std.mem.Allocator, ps: *std.ArrayList(Part), rs: *std.ArrayList(Rec), ow: *std.ArrayList([]u8), name: []const u8, role: []const u8, dt: []const u8, s0: usize, s1: usize, rank: u8, raw: []const u8) !void {
+            const pk = try keep(a, ow, try std.fmt.allocPrint(a, "{s}::data", .{name}));
+            try ps.append(a, .{ .st_name = pk, .dt = dt, .s0 = s0, .s1 = s1, .rank = rank, .data = raw });
+            var dig: [32]u8 = undefined;
+            Sha256.hash(raw, &dig, .{});
+            var rj: std.Io.Writer.Allocating = .init(a);
+            try rj.writer.print("{{\"dtype\":\"{s}\",\"kind\":\"exact\",\"layer\":-1,\"parts\":{{\"data\":\"{s}\"}},\"role\":\"{s}\",\"shape\":", .{ dt, pk, role });
+            if (rank == 1) try rj.writer.print("[{d}]", .{s0}) else try rj.writer.print("[{d},{d}]", .{ s0, s1 });
+            try rj.writer.writeAll(",\"shard\":0}");
+            try rs.append(a, .{ .name = name, .json = try rj.toOwnedSlice(), .sha = std.fmt.bytesToHex(dig, .lower) });
+        }
+    }.go;
+    const addF32Val = struct {
+        fn go(a: std.mem.Allocator, ps: *std.ArrayList(Part), rs: *std.ArrayList(Rec), ow: *std.ArrayList([]u8), name: []const u8, role: []const u8, s0: usize, s1: usize, rank: u8, val: f32) !void {
+            const n = s0 * (if (rank >= 2) s1 else 1);
+            const buf = try keep(a, ow, try a.alloc(u8, n * 4));
+            for (0..n) |i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], @bitCast(val), .little);
+            try addExact(a, ps, rs, ow, name, role, "F32", s0, s1, rank, buf);
+        }
+    }.go;
+
+    const H: usize = 32;
+    const I: usize = 32;
+    const nh: usize = 2;
+    const nkv: usize = 1;
+    const D: usize = 16;
+    const R: usize = 4;
+    const V: usize = 16;
+    const q_ch = nh * D;
+    const kv_ch = nkv * D;
+
+    // lm_head plain8 [16, 32] with all weights = (132-128)*0.25 = 1.0
+    {
+        const sr = try keep(alloc, &owned, try alloc.alloc(u8, V * 4));
+        for (0..V) |r| std.mem.writeInt(u32, sr[r * 4 ..][0..4], @bitCast(@as(f32, 0.25)), .little);
+        const u8b = try keep(alloc, &owned, try alloc.alloc(u8, V * H));
+        @memset(u8b, 132);
+        try parts.append(alloc, .{ .st_name = "lm_head.weight::s_row", .dt = "F32", .s0 = V, .s1 = 0, .rank = 1, .data = sr });
+        try parts.append(alloc, .{ .st_name = "lm_head.weight::u8", .dt = "U8", .s0 = V, .s1 = H, .rank = 2, .data = u8b });
+        var h = Sha256.init(.{});
+        h.update(sr);
+        h.update(u8b);
+        const rj = try std.fmt.allocPrint(alloc, "{{\"kind\":\"plain8\",\"layer\":-1,\"parts\":{{\"s_row\":\"lm_head.weight::s_row\",\"u8\":\"lm_head.weight::u8\"}},\"role\":\"head\",\"rot_in\":1,\"rot_out\":1,\"shape\":[{d},{d}],\"shard\":0}}", .{ V, H });
+        try recs.append(alloc, .{ .name = "lm_head.weight", .json = rj, .sha = std.fmt.bytesToHex(h.finalResult(), .lower) });
+    }
+
+    // Draft vocab IDs + MTP globals
+    const ids_data = [_]u32{ 2, 5, 7, 11 };
+    const ids_bytes = try keep(alloc, &owned, try alloc.dupe(u8, std.mem.sliceAsBytes(&ids_data)));
+    try addExact(alloc, &parts, &recs, &owned, "mtp.draft_vocab_ids", "mtp", "U32", ids_data.len, 0, 1, ids_bytes);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.hidden_out_w", "mtp", H, R, 2, 0.5);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.hidden_out_b", "mtp", H, 0, 1, 0.25);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.fuse_weight", "mtp", 4, 4, 2, 1.0);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.dflare_backbone_w", "mtp", dspark.LAYERS, H, 2, 0.1);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.dflare_markov_w", "mtp", H, 0, 1, 0.1);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.mask_embed", "mtp", H, 0, 1, 0.1);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.norm_w", "mtp", H, 0, 1, 1.0);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.w1", "mtp", V, R, 2, 0.05);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.rnn_wt", "mtp", 2 * R, 3 * R, 2, 0.05);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.rnn_wh", "mtp", 3 * R, H, 2, 0.05);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.rnn_wf", "mtp", 3 * R, H, 2, 0.05);
+    try addF32Val(alloc, &parts, &recs, &owned, "mtp.rnn_bias", "mtp", 3 * R, 0, 1, 0.0);
+
+    for (0..dspark.LAYERS) |li| {
+        try addF32Val(alloc, &parts, &recs, &owned, try keep(alloc, &owned, try std.fmt.allocPrint(alloc, "mtp.L{d}.input_ln_w", .{li})), "mtp", H, 0, 1, 1.0);
+        try addF32Val(alloc, &parts, &recs, &owned, try keep(alloc, &owned, try std.fmt.allocPrint(alloc, "mtp.L{d}.post_ln_w", .{li})), "mtp", H, 0, 1, 1.0);
+        try addF32Val(alloc, &parts, &recs, &owned, try keep(alloc, &owned, try std.fmt.allocPrint(alloc, "mtp.L{d}.qkv_w", .{li})), "mtp", q_ch + 2 * kv_ch, H, 2, 0.02);
+        try addF32Val(alloc, &parts, &recs, &owned, try keep(alloc, &owned, try std.fmt.allocPrint(alloc, "mtp.L{d}.kvctx_w", .{li})), "mtp", 2 * kv_ch, H, 2, 0.02);
+        try addF32Val(alloc, &parts, &recs, &owned, try keep(alloc, &owned, try std.fmt.allocPrint(alloc, "mtp.L{d}.o_w", .{li})), "mtp", H, q_ch, 2, 0.02);
+        try addF32Val(alloc, &parts, &recs, &owned, try keep(alloc, &owned, try std.fmt.allocPrint(alloc, "mtp.L{d}.q_norm_w", .{li})), "mtp", D, 0, 1, 1.0);
+        try addF32Val(alloc, &parts, &recs, &owned, try keep(alloc, &owned, try std.fmt.allocPrint(alloc, "mtp.L{d}.k_norm_w", .{li})), "mtp", D, 0, 1, 1.0);
+        try addF32Val(alloc, &parts, &recs, &owned, try keep(alloc, &owned, try std.fmt.allocPrint(alloc, "mtp.L{d}.kctx_norm_w", .{li})), "mtp", D, 0, 1, 1.0);
+        try addF32Val(alloc, &parts, &recs, &owned, try keep(alloc, &owned, try std.fmt.allocPrint(alloc, "mtp.L{d}.gate_up_w", .{li})), "mtp", 2 * I, H, 2, 0.02);
+        try addF32Val(alloc, &parts, &recs, &owned, try keep(alloc, &owned, try std.fmt.allocPrint(alloc, "mtp.L{d}.down_w", .{li})), "mtp", H, I, 2, 0.02);
+    }
+    try addF32Val(alloc, &parts, &recs, &owned, "vis.patch_w", "vision", 4, 4, 2, 0.5);
+
+    std.sort.pdq(Rec, recs.items, {}, struct {
+        fn lt(_: void, a: Rec, b: Rec) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lt);
+
+    var st_hdr: std.Io.Writer.Allocating = .init(alloc);
+    defer st_hdr.deinit();
+    try st_hdr.writer.writeByte('{');
+    var off: u64 = 0;
+    for (parts.items, 0..) |p, pi| {
+        if (pi > 0) try st_hdr.writer.writeByte(',');
+        try st_hdr.writer.print("\"{s}\":{{\"dtype\":\"{s}\",\"shape\":", .{ p.st_name, p.dt });
+        if (p.rank == 1) try st_hdr.writer.print("[{d}]", .{p.s0}) else try st_hdr.writer.print("[{d},{d}]", .{ p.s0, p.s1 });
+        try st_hdr.writer.print(",\"data_offsets\":[{d},{d}]}}", .{ off, off + p.data.len });
+        off += p.data.len;
+    }
+    try st_hdr.writer.writeByte('}');
+    while ((st_hdr.written().len % 8) != 0) try st_hdr.writer.writeByte(' ');
+
+    const shard_name = "model.safetensors";
+    const shard_path = try std.fs.path.join(alloc, &.{ dir_path, shard_name });
+    defer alloc.free(shard_path);
+    const sf = try std.Io.Dir.cwd().createFile(io, shard_path, .{});
+    defer sf.close(io);
+    var sh_hash = Sha256.init(.{});
+    var hl_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hl_le, st_hdr.written().len, .little);
+    try sf.writeStreamingAll(io, &hl_le);
+    sh_hash.update(&hl_le);
+    try sf.writeStreamingAll(io, st_hdr.written());
+    sh_hash.update(st_hdr.written());
+    for (parts.items) |p| {
+        try sf.writeStreamingAll(io, p.data);
+        sh_hash.update(p.data);
+    }
+    const shard_sha = std.fmt.bytesToHex(sh_hash.finalResult(), .lower);
+
+    var ts_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer ts_buf.deinit();
+    var t_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer t_buf.deinit();
+    try ts_buf.writer.writeByte('{');
+    try t_buf.writer.writeByte('{');
+    for (recs.items, 0..) |rb, ri| {
+        if (ri > 0) {
+            try ts_buf.writer.writeByte(',');
+            try t_buf.writer.writeByte(',');
+        }
+        try ts_buf.writer.print("\"{s}\":\"{s}\"", .{ rb.name, &rb.sha });
+        try t_buf.writer.print("\"{s}\":{s}", .{ rb.name, rb.json });
+    }
+    try ts_buf.writer.writeByte('}');
+    try t_buf.writer.writeByte('}');
+
+    const zeros64 = "0000000000000000000000000000000000000000000000000000000000000000";
+    var man_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer man_aw.deinit();
+    try man_aw.writer.print(
+        "{{\"format\":\"FITQ\",\"meta\":{{\"names\":{{\"embedding\":\"e\",\"experts\":\"x\",\"head\":\"lm_head.weight\",\"layers\":\"L\"}},\"shards\":[{{\"bytes\":{d},\"data_offset\":{d},\"file\":\"{s}\",\"group\":\"model\",\"sha256\":\"{s}\"}}],\"signature\":\"{s}\",\"snapshot\":\"2.0\",\"tensor_sha256\":{s},\"weights_sha256\":\"{s}\"}},\"tensors\":{s},\"tile_order\":\"input_major\",\"version\":2}}",
+        .{ 8 + st_hdr.written().len + off, 8 + st_hdr.written().len, shard_name, &shard_sha, zeros64, ts_buf.written(), zeros64, t_buf.written() },
+    );
+    const man_bytes = man_aw.written();
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, t_buf.written(), .{});
+    defer parsed.deinit();
+    var wh = Sha256.init(.{});
+    wh.update("{\"tensor_sha256\":");
+    wh.update(ts_buf.written());
+    wh.update(",\"tensors\":{");
+    for (recs.items, 0..) |rb, ri| {
+        if (ri > 0) wh.update(",");
+        const kh = try std.fmt.allocPrint(alloc, "\"{s}\":{{", .{rb.name});
+        defer alloc.free(kh);
+        wh.update(kh);
+        const obj = parsed.value.object.get(rb.name).?.object;
+        var okeys = std.ArrayList([]const u8).empty;
+        defer okeys.deinit(alloc);
+        var it = obj.iterator();
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.key_ptr.*, "parts") or std.mem.eql(u8, e.key_ptr.*, "shard")) continue;
+            try okeys.append(alloc, e.key_ptr.*);
+        }
+        std.sort.pdq([]const u8, okeys.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        for (okeys.items, 0..) |k, ki| {
+            if (ki > 0) wh.update(",");
+            const vj = try std.json.Stringify.valueAlloc(alloc, obj.get(k).?, .{ .whitespace = .minified });
+            defer alloc.free(vj);
+            const kvs = try std.fmt.allocPrint(alloc, "\"{s}\":{s}", .{ k, vj });
+            defer alloc.free(kvs);
+            wh.update(kvs);
+        }
+        wh.update("}");
+    }
+    wh.update("}}");
+    const w_hex = std.fmt.bytesToHex(wh.finalResult(), .lower);
+    const w_idx = std.mem.indexOf(u8, man_bytes, "\"weights_sha256\":\"").? + "\"weights_sha256\":\"".len;
+    @memcpy(man_bytes[w_idx..][0..64], &w_hex);
+    var sig_h = Sha256.init(.{});
+    sig_h.update(man_bytes);
+    const sig_hex = std.fmt.bytesToHex(sig_h.finalResult(), .lower);
+    const s_idx = std.mem.indexOf(u8, man_bytes, "\"signature\":\"").? + "\"signature\":\"".len;
+    @memcpy(man_bytes[s_idx..][0..64], &sig_hex);
+
+    const cfg_json =
+        \\{"model_type":"inkling2_loop","quantization_config":{"quant_method":"fitq","manifest":"fitq_manifest.json","tile_order":"input_major","version":"2.0"},"text_config":{"hidden_size":2304,"num_hidden_layers":24,"n_routed_experts":128,"intermediate_size":1152,"vocab_size":200058,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fitq_manifest.json", .data = man_bytes });
+
+    // Confirm sizing flags detect both vision and DSpark MTP without Hix2PackStream.
+    const sz = try fitq2_loader.readPackSizing(alloc, io, dir_path, 1);
+    try std.testing.expect(sz.has_vision);
+    try std.testing.expect(sz.has_dspark);
+
+    var opened = try fitq_loader_common.openFitq2ContainerAndConfig(alloc, io, dir_path, .inkling2_loop, true);
+    defer opened.c.close();
+    const src = fitq2_loader.Fitq2Source{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+
+    // "full" disables hot-vocab remap cleanly; null loads embedded mtp.draft_vocab_ids.
+    try std.testing.expect((try ContinuousBatchEngine.resolveDraftVocabIdsFromFitq2Path(alloc, io, &src, "full", V)) == null);
+    const hot_ids = (try ContinuousBatchEngine.resolveDraftVocabIdsFromFitq2Path(alloc, io, &src, null, V)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(hot_ids);
+    try std.testing.expectEqualSlices(u32, &ids_data, hot_ids);
+
+    const TailMockHal = struct {
+        allocator: std.mem.Allocator,
+        allocs: std.ArrayList([]align(4096) u8) = .empty,
+        fn deinitAll(s: *@This()) void {
+            for (s.allocs.items) |b| s.allocator.free(b);
+            s.allocs.deinit(s.allocator);
+        }
+        fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn deinitFn(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const b = s.allocator.alignedAlloc(u8, .fromByteUnits(4096), @max(bytes, 4096)) catch return error.OutOfMemory;
+            @memset(b, 0);
+            s.allocs.append(s.allocator, b) catch return error.OutOfMemory;
+            return .{ .va = @intFromPtr(b.ptr), .size = b.len, .dev_idx = dev, .kind = kind, .handle = 1, .host_ptr = b.ptr };
+        }
+        fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            unreachable;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn enablePeerAccess(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            unreachable;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            unreachable;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            unreachable;
+        }
+        fn createQueue(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            unreachable;
+        }
+        fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+            unreachable;
+        }
+        fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {
+            unreachable;
+        }
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn copyH2D(_: *anyopaque, dst: hal.GpuBuf, doff: usize, data: []const u8) hal.Error!void {
+            @memcpy(dst.host_ptr.?[doff..][0..data.len], data);
+        }
+        fn copyD2H(_: *anyopaque, dst: []u8, src_b: hal.GpuBuf, soff: usize) hal.Error!void {
+            @memcpy(dst, src_b.host_ptr.?[soff..][0..dst.len]);
+        }
+        fn allocSignal(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            unreachable;
+        }
+        fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 0;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 0x1030;
+        }
+        fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {
+            unreachable;
+        }
+        fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {
+            unreachable;
+        }
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        const vtable: hal.DeviceHAL.VTable = .{
+            .initDevices = initDevices,
+            .deinit = deinitFn,
+            .allocMem = allocMem,
+            .importDmabuf = importDmabuf,
+            .freeMem = freeMem,
+            .enablePeerAccess = enablePeerAccess,
+            .loadHsaco = loadHsaco,
+            .getKernel = getKernel,
+            .createQueue = createQueue,
+            .destroyQueue = destroyQueue,
+            .submitKernel = submitKernel,
+            .submitKernelEx = submitKernelEx,
+            .flushQueue = flushQueue,
+            .submitBarrier = submitBarrier,
+            .waitSignal = waitSignal,
+            .pollSignal = pollSignal,
+            .submitCopyAsync = submitCopyAsync,
+            .submitCopyBatchAsync = submitCopyBatchAsync,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .allocSignal = allocSignal,
+            .freeSignal = freeSignal,
+            .simdCount = simdCount,
+            .gfxTarget = gfxTarget,
+            .beginGraphCapture = beginGraphCapture,
+            .endGraphCapture = endGraphCapture,
+            .replayGraph = replayGraph,
+        };
+    };
+
+    var mock = TailMockHal{ .allocator = alloc };
+    defer mock.deinitAll();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &TailMockHal.vtable };
+    var dm = try ContinuousBatchEngine.initDsparkFromFitq2(
+        alloc,
+        dev,
+        .host_pinned,
+        &src,
+        .{
+            .hidden_size = H,
+            .intermediate_size = I,
+            .num_heads = nh,
+            .num_kv_heads = nkv,
+            .head_dim = D,
+            .markov_rank = R,
+            .vocab_rows = V,
+            .max_seq_len = 64,
+            .max_reqs = 2,
+        },
+        0x1000,
+        0x2000,
+        0, // force compacted lm_head upload from plain8 FITQ 2.0
+        hot_ids,
+    );
+    defer dm.deinit();
+
+    try std.testing.expect(dm.lm_head_compacted);
+    try std.testing.expectEqual(@as(u32, ids_data.len), dm.hot_vocab_len);
+    try std.testing.expect(dm.hot_ids_va != 0 and dm.fold_w_va != 0 and dm.fold_b_va != 0);
+    for (0..dspark.LAYERS) |li| {
+        try std.testing.expect(dm.layer_vas[li].qkv_w_va != 0);
+        try std.testing.expect(dm.layer_vas[li].down_w_va != 0);
+    }
+    // Check folded numerical values: H=32 * lm(1.0) * how(0.5) = 16.0, H=32 * lm(1.0) * hob(0.25) = 8.0
+    var fw_out: [ids_data.len * R]u16 = undefined;
+    var fb_out: [ids_data.len]f32 = undefined;
+    try dm.arena.copyOut(dev, std.mem.sliceAsBytes(&fw_out), dm.hot_fold_w_s.?);
+    try dm.arena.copyOut(dev, std.mem.sliceAsBytes(&fb_out), dm.hot_fold_b_s.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0), @as(f32, @floatCast(@as(f16, @bitCast(fw_out[0])))), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), fb_out[0], 0.01);
 }

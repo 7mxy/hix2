@@ -30,6 +30,8 @@ test "shared ops validate cleanly" {
     try std.testing.expectEqual(@as(u32, 32), kernels[0].ldsBytes());
     try std.testing.expectEqual(@as(u32, 0), kernels[1].ldsBytes());
     try std.testing.expectEqual(@as(u32, 0), kernels[2].ldsBytes());
+    try std.testing.expectEqual(@as(u32, 0), kernels[3].ldsBytes());
+    try std.testing.expectEqual(@as(u32, 0), kernels[4].ldsBytes());
 }
 
 test "HIP lowering is deterministic and free of forbidden constructs" {
@@ -52,6 +54,11 @@ test "HIP lowering is deterministic and free of forbidden constructs" {
     try std.testing.expect(std.mem.indexOf(u8, hip_a, "hix2_kir::kTargetArch") != null);
     try std.testing.expect(std.mem.indexOf(u8, hip_a, "hix2_kir::wave_sum_f32") != null);
     try std.testing.expect(std.mem.indexOf(u8, hip_a, "hix2_kir::silu_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "hix2_kir::sigmoid_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "tanhf(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "fmaf(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "gated_residual_inject_f16(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "softcapped_swiglu_f16(") != null);
     try std.testing.expect(std.mem.indexOf(u8, hip_a, "hix2_kir::store_nt_u16") != null);
     try std.testing.expect(std.mem.indexOf(u8, hip_a, "kir_ir_load_global_nt") != null);
     try std.testing.expect(std.mem.indexOf(u8, hip_a, "G_CPTR(") != null);
@@ -88,6 +95,9 @@ test "Metal 4 MSL lowering is deterministic and uses SIMD32 primitives" {
     try std.testing.expect(std.mem.indexOf(u8, msl_a, "simd_sum(") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl_a, "threadgroup_barrier(mem_flags::mem_threadgroup)") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl_a, "kir_silu_f32(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "kir_sigmoid_f32(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "tanh(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "fma(") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl_a, "half(") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl_a, "float(") != null);
     // Safe LDS bounds guard emitted for dynamic index access.
@@ -95,6 +105,88 @@ test "Metal 4 MSL lowering is deterministic and uses SIMD32 primitives" {
     try std.testing.expect(std.mem.indexOf(u8, msl_a, "rms_norm_f16(") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl_a, "silu_mul_f16(") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl_a, "rope_f16(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "gated_residual_inject_f16(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "softcapped_swiglu_f16(") != null);
+}
+
+test "gated residual injection and softcapped SwiGLU emit clean Wave32 HIP and Metal 4 MSL" {
+    const allocator = std.testing.allocator;
+
+    var k_gri = try ops.buildGatedResidualInjectF16(allocator);
+    defer k_gri.deinit(allocator);
+    try k_gri.validate();
+
+    var k_sc = try ops.buildSoftcappedSwigluF16(allocator);
+    defer k_sc.deinit(allocator);
+    try k_sc.validate();
+
+    const hip = try emit_hip.emitModule(&.{ k_gri, k_sc }, allocator);
+    defer allocator.free(hip);
+    const hip_repeat = try emit_hip.emitModule(&.{ k_gri, k_sc }, allocator);
+    defer allocator.free(hip_repeat);
+    try std.testing.expectEqualStrings(hip, hip_repeat);
+
+    const msl = try emit_metal.emitModule(&.{ k_gri, k_sc }, allocator);
+    defer allocator.free(msl);
+    const msl_repeat = try emit_metal.emitModule(&.{ k_gri, k_sc }, allocator);
+    defer allocator.free(msl_repeat);
+    try std.testing.expectEqualStrings(msl, msl_repeat);
+
+    // Structural hygiene: zero raw arch #ifdef, zero flat loads/stores, zero v_movrel.
+    const forbidden = [_][]const u8{
+        "#ifdef",
+        "#ifndef",
+        "#if defined(",
+        "__gfx",
+        "HIX2_RDNA",
+        "flat_load_",
+        "flat_store_",
+        "v_movrel",
+    };
+    if (containsAny(hip, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in emitted HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+
+    // Exact gated residual injection FMA lowering on both targets.
+    try std.testing.expect(std.mem.indexOf(u8, hip, "fmaf(gv, iv, xv)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "fma(gv, iv, xv)") != null);
+
+    // Exact softcapped SwiGLU lowering matching `hix2_softcapped_swiglu_f16`:
+    //   g_eff = (gate_cap > 0) ? tanh(g / gate_cap) * gate_cap : g
+    //   u_eff = (up_cap > 0)   ? tanh(u / up_cap) * up_cap     : u
+    //   out   = (g_eff * sigmoid(g)) * u_eff
+    try std.testing.expect(std.mem.indexOf(u8, hip, "if (gate_cap > 0.0f)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "g_eff = (tanhf((g / gate_cap)) * gate_cap);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "if (up_cap > 0.0f)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "u_eff = (tanhf((u / up_cap)) * up_cap);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "const float sig = hix2_kir::sigmoid_f32(g);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "((g_eff * sig) * u_eff)") != null);
+
+    try std.testing.expect(std.mem.indexOf(u8, msl, "static inline float kir_sigmoid_f32(float x)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "kir_silu_f32") == null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "g_eff = (tanh((g / gate_cap)) * gate_cap);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "u_eff = (tanh((u / up_cap)) * up_cap);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "const float sig = kir_sigmoid_f32(g);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "((g_eff * sig) * u_eff)") != null);
+
+    // Negative type validation for new tanh/sigmoid primitives.
+    {
+        var b = ast.Builder.init(allocator, "bad_tanh_type", 32);
+        defer b.deinit();
+        const v = try b.declVar("bad", .f32, false, try b.tanh(try b.constU32(1)));
+        var k = try b.finish(&.{v.stmt_id});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.TypeMismatch, k.validate());
+    }
+    {
+        var b = ast.Builder.init(allocator, "bad_sigmoid_type", 32);
+        defer b.deinit();
+        const v = try b.declVar("bad", .f32, false, try b.sigmoid(try b.constI32(1)));
+        var k = try b.finish(&.{v.stmt_id});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.TypeMismatch, k.validate());
+    }
 }
 
 test "WaveMax, LaneShuffleXor and DLC load lower on both targets" {

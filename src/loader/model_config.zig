@@ -2632,6 +2632,10 @@ test "parseConfigJson parses HI2 v6.0 metadata and rejects unknown HI2 versions"
     try std.testing.expectEqual(@as(u32, 7), mc_v7_flt.quant_version);
     try std.testing.expectEqual(@as(u32, 128), mc_v7_flt.hi2_blk_k);
     try std.testing.expect(!mc_v7_flt.hi2_outer_svh);
+    const v7_i2 = "{\"model_type\":\"inkling2_loop\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"7.0\"}}";
+    const mc_v7_i2 = try parseConfigJson(std.testing.allocator, v7_i2);
+    try std.testing.expectEqual(QuantFormat.hi2_v7_0, mc_v7_i2.quant_format);
+    try std.testing.expect(mc_v7_i2.quant_format.isHi2V7());
 
     // Unknown HI2 versions MUST fail loudly (never silently downgrade to v4 or v5)
     const bad_ver_str = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"8.0\"}}";

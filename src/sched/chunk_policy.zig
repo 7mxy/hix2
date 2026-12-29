@@ -62,6 +62,135 @@ pub fn selectOffloadPrefillChunk(
     return selectPrefillChunk(eff);
 }
 
+/// Extends `selectOffloadPrefillChunk` with an HRM latency balance target so
+/// static prefill scratch sizing covers `ceil(h2d_ms_per_layer / compute_ms_per_tok)`
+/// when MoE offload is active, still bounded by `max_chunk_cap` and VRAM.
+pub fn selectOffloadPrefillChunkHrm(
+    in: PrefillChunkInput,
+    offload_active: bool,
+    offload_cap: u32,
+    offload_mult: u32,
+    h2d_ms_per_layer: f64,
+    compute_ms_per_tok: f64,
+) u32 {
+    var eff = in;
+    if (offload_active) {
+        eff.max_chunk_cap = @max(in.max_chunk_cap, offload_cap);
+        eff.cu_tok_mult = @max(in.cu_tok_mult, offload_mult);
+        if (std.math.isFinite(h2d_ms_per_layer) and std.math.isFinite(compute_ms_per_tok) and
+            h2d_ms_per_layer > 0.0 and compute_ms_per_tok > 0.0)
+        {
+            const ratio = @ceil(h2d_ms_per_layer / compute_ms_per_tok);
+            const step = @max(@as(u32, 1), eff.align_step);
+            const needed_u32: u32 = if (ratio >= @as(f64, @floatFromInt(eff.max_chunk_cap)))
+                eff.max_chunk_cap
+            else
+                @min(eff.max_chunk_cap, alignUpU32(@intFromFloat(ratio), step));
+            eff.min_chunk = @min(eff.max_chunk_cap, @max(eff.min_chunk, needed_u32));
+        }
+    }
+    return selectPrefillChunk(eff);
+}
+
+pub const AdaptiveChunkInput = struct {
+    /// Remaining unprefilled tokens for the active prefill request.
+    pf_remaining: u32,
+    /// Already-processed KV tokens in the active prefill request.
+    pf_kv_len: u32 = 0,
+    /// Active decode slots sharing the step (0 = pure prefill).
+    n_dec: usize = 0,
+    /// Longest active decode sequence KV length in the step.
+    max_dec_kv_len: u32 = 0,
+    /// Hard lower bound for a mixed-step prefill chunk before `pf_remaining` clamp.
+    min_chunk: u32 = 64,
+    /// Hard upper bound determined by pre-allocated scratch (zero reallocation).
+    max_scratch_chunk: u32,
+    /// Token alignment step (e.g. KV block size or GEMM tile M).
+    align_step: u32 = 16,
+    /// Baseline mixed-step cap at short context and `n_dec == 1`.
+    base_mixed_cap: u32 = 512,
+    /// Active MoE weight offload mode (enables HRM transfer-hiding balance).
+    offload_active: bool = false,
+    /// Minimum chunk tokens needed to hide per-layer H2D/NVMe prefetch latency
+    /// (`h2d_ms_per_layer / compute_ms_per_tok`). `<= 0` or non-finite disables uplift.
+    offload_prefetch_ratio: f32 = 0.0,
+    /// Mixed-step decode-ITL budget scale in `[0.25, 1.0]` used under offload.
+    /// Values `<= 0` or non-finite default to `1.0`.
+    itl_budget_scale: f32 = 1.0,
+};
+
+inline fn lerpDescU64(x: u64, x0: u64, x1: u64, y0: u64, y1: u64) u64 {
+    const span = x1 - x0;
+    const drop = y0 - y1;
+    return y0 - ((x - x0) * drop) / span;
+}
+
+/// Q1024 context-length shrink factor across 32K..512K+ KV tokens.
+/// Hits 1.00 (<=32K), 0.75 (64K), 0.50 (128K), 0.375 (200K), 0.25 (262K), 0.125 (512K+).
+fn kvContextScaleQ1024(eff_kv: u64) u64 {
+    const k32: u64 = 32 * 1024;
+    const k64: u64 = 64 * 1024;
+    const k128: u64 = 128 * 1024;
+    const k200: u64 = 200 * 1024;
+    const k262: u64 = 262_144;
+    const k512: u64 = 512 * 1024;
+    if (eff_kv <= k32) return 1024;
+    if (eff_kv <= k64) return lerpDescU64(eff_kv, k32, k64, 1024, 768);
+    if (eff_kv <= k128) return lerpDescU64(eff_kv, k64, k128, 768, 512);
+    if (eff_kv <= k200) return lerpDescU64(eff_kv, k128, k200, 512, 384);
+    if (eff_kv <= k262) return lerpDescU64(eff_kv, k200, k262, 384, 256);
+    if (eff_kv <= k512) return lerpDescU64(eff_kv, k262, k512, 256, 128);
+    return 128;
+}
+
+/// Closed-form, zero-reallocation adaptive prefill chunk policy combining:
+/// - Sarathi-Serve mixed-step shrinking across `n_dec` and `max(pf_kv_len, max_dec_kv_len)`
+/// - MoE-Lightning HRM transfer-hiding balance when `offload_active` is true
+/// Pure prefill (`n_dec == 0`) expands to `max_scratch_chunk`. Always bounded to
+/// `[min(min_chunk, max_scratch_chunk), max_scratch_chunk]` and clamped to `pf_remaining`.
+pub fn selectAdaptivePrefillChunk(in: AdaptiveChunkInput) u32 {
+    if (in.pf_remaining == 0 or in.max_scratch_chunk == 0) return 0;
+    const eff_max = in.max_scratch_chunk;
+    const eff_min = @min(in.min_chunk, eff_max);
+
+    if (in.n_dec == 0) {
+        return @min(in.pf_remaining, eff_max);
+    }
+
+    const step = @max(@as(u32, 1), in.align_step);
+    const base = std.math.clamp(in.base_mixed_cap, eff_min, eff_max);
+    const eff_kv: u64 = @max(@as(u64, in.pf_kv_len), @as(u64, in.max_dec_kv_len));
+    const kv_q1024 = kvContextScaleQ1024(eff_kv);
+    const dec_den: u64 = 7 +| @as(u64, in.n_dec);
+
+    const raw_u64 = (@as(u64, base) * kv_q1024 * 8) / (1024 * dec_den);
+    const raw_u32: u32 = @intCast(@min(@as(u64, eff_max), raw_u64));
+    var target = std.math.clamp(alignDownU32(raw_u32, step), eff_min, eff_max);
+
+    if (in.offload_active) {
+        const hrm_cap = if (in.itl_budget_scale > 0.0 and std.math.isFinite(in.itl_budget_scale)) blk: {
+            const s = std.math.clamp(@as(f64, @floatCast(in.itl_budget_scale)), 0.25, 1.0);
+            const scaled = @floor(@as(f64, @floatFromInt(base)) * s);
+            const scaled_u32: u32 = @intFromFloat(@max(0.0, scaled));
+            break :blk std.math.clamp(scaled_u32, eff_min, eff_max);
+        } else base;
+
+        const ratio_f: f64 = @floatCast(in.offload_prefetch_ratio);
+        if (std.math.isFinite(ratio_f) and ratio_f > 0.0) {
+            const ceil_f = @ceil(ratio_f);
+            const ratio_u32: u32 = if (ceil_f >= @as(f64, @floatFromInt(hrm_cap)))
+                hrm_cap
+            else
+                @intFromFloat(ceil_f);
+            const hrm_need = if (ratio_u32 >= hrm_cap) hrm_cap else @min(hrm_cap, alignUpU32(ratio_u32, step));
+            target = @max(target, hrm_need);
+        }
+        target = @min(target, hrm_cap);
+    }
+
+    return @min(in.pf_remaining, std.math.clamp(target, eff_min, eff_max));
+}
+
 /// Halves `start_chunk` down to `min_chunk` until `fitsFn(ctx, chunk)` returns true.
 pub fn resolveChunkWithFallback(
     start_chunk: u32,
@@ -381,4 +510,195 @@ test "MixedBatchPolicy prevents BM=32 tile spill and adapts on EMA latency" {
     // Spike (> 3.0x decode) steps down immediately back to 64
     dense.observeStep(1, 127, 45.0);
     try std.testing.expectEqual(@as(usize, 64), dense.mixedTotalCap(1));
+}
+
+test "selectAdaptivePrefillChunk shrinks across 64K-262K+ and c=1..16 while respecting bounds" {
+    const k64: u32 = 64 * 1024;
+    const k128: u32 = 128 * 1024;
+    const k200: u32 = 200 * 1024;
+    const k262: u32 = 262_144;
+    const k512: u32 = 512 * 1024;
+
+    // Pure prefill expands to max_scratch_chunk regardless of KV length or offload.
+    for ([_]u32{ 0, k64, k128, k200, k262, k512 }) |kv| {
+        try std.testing.expectEqual(@as(u32, 2048), selectAdaptivePrefillChunk(.{
+            .pf_remaining = 4096,
+            .pf_kv_len = kv,
+            .n_dec = 0,
+            .max_scratch_chunk = 2048,
+        }));
+    }
+
+    // c=1 mixed decode smoothly shrinks 512 -> 384 -> 256 -> 192 -> 128 -> 64.
+    try std.testing.expectEqual(@as(u32, 512), selectAdaptivePrefillChunk(.{ .pf_remaining = 4096, .pf_kv_len = 0, .n_dec = 1, .max_scratch_chunk = 2048 }));
+    try std.testing.expectEqual(@as(u32, 384), selectAdaptivePrefillChunk(.{ .pf_remaining = 4096, .pf_kv_len = k64, .n_dec = 1, .max_scratch_chunk = 2048 }));
+    try std.testing.expectEqual(@as(u32, 256), selectAdaptivePrefillChunk(.{ .pf_remaining = 4096, .pf_kv_len = k128, .n_dec = 1, .max_scratch_chunk = 2048 }));
+    try std.testing.expectEqual(@as(u32, 192), selectAdaptivePrefillChunk(.{ .pf_remaining = 4096, .pf_kv_len = k200, .n_dec = 1, .max_scratch_chunk = 2048 }));
+    try std.testing.expectEqual(@as(u32, 128), selectAdaptivePrefillChunk(.{ .pf_remaining = 4096, .pf_kv_len = k262, .n_dec = 1, .max_scratch_chunk = 2048 }));
+    try std.testing.expectEqual(@as(u32, 64), selectAdaptivePrefillChunk(.{ .pf_remaining = 4096, .pf_kv_len = k512, .n_dec = 1, .max_scratch_chunk = 2048 }));
+
+    // Long active decode KV protects decode ITL even when prefill request just started.
+    try std.testing.expectEqual(@as(u32, 128), selectAdaptivePrefillChunk(.{
+        .pf_remaining = 4096,
+        .pf_kv_len = 0,
+        .n_dec = 1,
+        .max_dec_kv_len = k262,
+        .max_scratch_chunk = 2048,
+    }));
+
+    // Monotonic non-increasing across both concurrency (c=1,4,8,16) and context (64K..262K+).
+    const kvs = [_]u32{ 0, k64, k128, k200, k262, k512 };
+    const cs = [_]usize{ 1, 4, 8, 16 };
+    for (kvs, 0..) |kv, ki| {
+        var prev_c: u32 = std.math.maxInt(u32);
+        for (cs) |c| {
+            const got = selectAdaptivePrefillChunk(.{
+                .pf_remaining = 4096,
+                .pf_kv_len = kv,
+                .n_dec = c,
+                .min_chunk = 64,
+                .max_scratch_chunk = 2048,
+                .align_step = 16,
+            });
+            try std.testing.expect(got >= 64 and got <= 2048);
+            try std.testing.expect(got <= prev_c);
+            prev_c = got;
+            if (ki > 0) {
+                const prev_kv = selectAdaptivePrefillChunk(.{
+                    .pf_remaining = 4096,
+                    .pf_kv_len = kvs[ki - 1],
+                    .n_dec = c,
+                    .min_chunk = 64,
+                    .max_scratch_chunk = 2048,
+                    .align_step = 16,
+                });
+                try std.testing.expect(got <= prev_kv);
+            }
+        }
+    }
+
+    // Specific concurrency checks at 128K and 262K.
+    try std.testing.expectEqual(@as(u32, 176), selectAdaptivePrefillChunk(.{ .pf_remaining = 4096, .pf_kv_len = k128, .n_dec = 4, .max_scratch_chunk = 2048 }));
+    try std.testing.expectEqual(@as(u32, 128), selectAdaptivePrefillChunk(.{ .pf_remaining = 4096, .pf_kv_len = k128, .n_dec = 8, .max_scratch_chunk = 2048 }));
+    try std.testing.expectEqual(@as(u32, 80), selectAdaptivePrefillChunk(.{ .pf_remaining = 4096, .pf_kv_len = k128, .n_dec = 16, .max_scratch_chunk = 2048 }));
+    try std.testing.expectEqual(@as(u32, 64), selectAdaptivePrefillChunk(.{ .pf_remaining = 4096, .pf_kv_len = k262, .n_dec = 16, .max_scratch_chunk = 2048 }));
+
+    // Edge cases: zero lengths, pf_remaining < min_chunk, min_chunk > max_scratch_chunk, align_step = 0.
+    try std.testing.expectEqual(@as(u32, 0), selectAdaptivePrefillChunk(.{ .pf_remaining = 0, .max_scratch_chunk = 1024 }));
+    try std.testing.expectEqual(@as(u32, 0), selectAdaptivePrefillChunk(.{ .pf_remaining = 512, .max_scratch_chunk = 0 }));
+    try std.testing.expectEqual(@as(u32, 37), selectAdaptivePrefillChunk(.{ .pf_remaining = 37, .n_dec = 1, .min_chunk = 64, .max_scratch_chunk = 1024 }));
+    try std.testing.expectEqual(@as(u32, 256), selectAdaptivePrefillChunk(.{ .pf_remaining = 1024, .n_dec = 1, .min_chunk = 512, .max_scratch_chunk = 256 }));
+    try std.testing.expectEqual(@as(u32, 12), selectAdaptivePrefillChunk(.{ .pf_remaining = 100, .n_dec = 1, .min_chunk = 12, .max_scratch_chunk = 12, .align_step = 16 }));
+    try std.testing.expectEqual(@as(u32, 128), selectAdaptivePrefillChunk(.{ .pf_remaining = 1024, .pf_kv_len = k262, .n_dec = 1, .min_chunk = 64, .max_scratch_chunk = 1024, .align_step = 0 }));
+}
+
+test "selectAdaptivePrefillChunk and selectOffloadPrefillChunkHrm balance MoE offload H2D ratio" {
+    const k128: u32 = 128 * 1024;
+
+    // Resident (offload_active = false) ignores offload_prefetch_ratio.
+    try std.testing.expectEqual(@as(u32, 256), selectAdaptivePrefillChunk(.{
+        .pf_remaining = 4096,
+        .pf_kv_len = k128,
+        .n_dec = 1,
+        .max_scratch_chunk = 2048,
+        .align_step = 64,
+        .offload_active = false,
+        .offload_prefetch_ratio = 320.0,
+    }));
+
+    // Offload active with H2D ratio 320 lifts 128K c=1 chunk from 256 -> 320 (<= base_mixed_cap 512).
+    try std.testing.expectEqual(@as(u32, 320), selectAdaptivePrefillChunk(.{
+        .pf_remaining = 4096,
+        .pf_kv_len = k128,
+        .n_dec = 1,
+        .max_scratch_chunk = 2048,
+        .align_step = 64,
+        .offload_active = true,
+        .offload_prefetch_ratio = 320.0,
+    }));
+
+    // Huge H2D ratio stays clamped to base_mixed_cap (512) so mixed decode ITL is bounded.
+    try std.testing.expectEqual(@as(u32, 512), selectAdaptivePrefillChunk(.{
+        .pf_remaining = 4096,
+        .pf_kv_len = k128,
+        .n_dec = 1,
+        .max_scratch_chunk = 2048,
+        .align_step = 64,
+        .offload_active = true,
+        .offload_prefetch_ratio = 1000.0,
+    }));
+
+    // Tight ITL budget scale caps HRM uplift (512 * 0.5 = 256).
+    try std.testing.expectEqual(@as(u32, 256), selectAdaptivePrefillChunk(.{
+        .pf_remaining = 4096,
+        .pf_kv_len = k128,
+        .n_dec = 1,
+        .max_scratch_chunk = 2048,
+        .align_step = 64,
+        .offload_active = true,
+        .offload_prefetch_ratio = 512.0,
+        .itl_budget_scale = 0.5,
+    }));
+
+    // Non-finite ratios / budget scales are safely ignored without panicking.
+    try std.testing.expectEqual(@as(u32, 256), selectAdaptivePrefillChunk(.{
+        .pf_remaining = 4096,
+        .pf_kv_len = k128,
+        .n_dec = 1,
+        .max_scratch_chunk = 2048,
+        .align_step = 64,
+        .offload_active = true,
+        .offload_prefetch_ratio = std.math.nan(f32),
+        .itl_budget_scale = std.math.inf(f32),
+    }));
+    try std.testing.expectEqual(@as(u32, 256), selectAdaptivePrefillChunk(.{
+        .pf_remaining = 4096,
+        .pf_kv_len = k128,
+        .n_dec = 1,
+        .max_scratch_chunk = 2048,
+        .align_step = 64,
+        .offload_active = true,
+        .offload_prefetch_ratio = std.math.inf(f32),
+    }));
+    // Very large finite ratio saturates cleanly to hrm_cap (512).
+    try std.testing.expectEqual(@as(u32, 512), selectAdaptivePrefillChunk(.{
+        .pf_remaining = 4096,
+        .pf_kv_len = k128,
+        .n_dec = 1,
+        .max_scratch_chunk = 2048,
+        .align_step = 64,
+        .offload_active = true,
+        .offload_prefetch_ratio = 1.0e20,
+    }));
+
+    // Init-time HRM offload sizing covers ceil(h2d/compute) while staying VRAM-bounded.
+    const hrm_ample = selectOffloadPrefillChunkHrm(.{
+        .cu_count = 72,
+        .avail_scratch_vram = 2 * 1024 * 1024 * 1024,
+        .scratch_base_bytes = 64 * 1024 * 1024,
+        .scratch_bytes_per_tok = 480 * 1024,
+        .max_chunk_cap = 768,
+        .cu_tok_mult = 11,
+    }, true, 2048, 12, 2.0, 0.002);
+    try std.testing.expectEqual(@as(u32, 1024), hrm_ample);
+
+    const hrm_tight = selectOffloadPrefillChunkHrm(.{
+        .cu_count = 72,
+        .avail_scratch_vram = 512 * 1024 * 1024,
+        .scratch_base_bytes = 64 * 1024 * 1024,
+        .scratch_bytes_per_tok = 480 * 1024,
+        .max_chunk_cap = 768,
+        .cu_tok_mult = 11,
+    }, true, 2048, 12, 2.0, 0.002);
+    try std.testing.expectEqual(@as(u32, 896), hrm_tight);
+
+    const hrm_resident = selectOffloadPrefillChunkHrm(.{
+        .cu_count = 72,
+        .avail_scratch_vram = 2 * 1024 * 1024 * 1024,
+        .scratch_base_bytes = 64 * 1024 * 1024,
+        .scratch_bytes_per_tok = 480 * 1024,
+        .max_chunk_cap = 768,
+        .cu_tok_mult = 11,
+    }, false, 2048, 29, 2.0, 0.002);
+    try std.testing.expectEqual(@as(u32, 768), hrm_resident);
 }

@@ -1275,7 +1275,7 @@ pub const GlimmerEngine = struct {
                 self.rn.kv_o1.?.activeLogicalTokens(pf.slot_idx)
             else
                 @intCast(pf.processed_pos);
-            const avail_cap = GlimmerStepPlanner.prefillAvailChunkCap(
+            const avail_cap = GlimmerStepPlanner.prefillAvailChunkCapWithContext(
                 pf_rem,
                 self.cfg.max_chunk,
                 n_dec,
@@ -1283,6 +1283,8 @@ pub const GlimmerEngine = struct {
                 plan.reserved_dec_blocks,
                 pf_owned,
                 pf_seq_pos,
+                plan.max_dec_kv_len,
+                .{},
             );
             try self.runPrefillChunk(pf, @max(@as(u32, 1), avail_cap));
             self.prefer_prefill = false;

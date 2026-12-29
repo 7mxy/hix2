@@ -569,6 +569,13 @@ pub const KvState = struct {
         return out;
     }
 
+    // Each rank publishes its own partial pair after a rejected draft.
+    fn verifyCompRow(self: *const KvState, rank: usize, owner: usize, row: u32) struct { kv: u64, gate: u64 } {
+        const offset = (owner * self.max_verify_tokens + row) * self.kv_stride_elems * @sizeOf(f16);
+        const local = &self.ranks[rank];
+        return .{ .kv = local.verify_comp_kv_va + offset, .gate = local.verify_comp_gate_va + offset };
+    }
+
     pub fn deinit(self: *KvState, device: hal.DeviceHAL) void {
         for (0..self.n_ranks) |ri| {
             if (self.ranks[ri].kv_stream) |*ks| {
@@ -2570,18 +2577,17 @@ pub const Runner = struct {
             }
 
             if ((valid_end & 1) == 1) {
-                const row_off = @as(u64, n_acc) * hd * 2;
                 for (0..kv.n_owners) |oi| {
                     if (rkv.owner_ratios[oi] <= 1) continue;
-                    const owner_off = @as(u64, oi) * kv.max_verify_tokens * hd * 2;
+                    const saved = kv.verifyCompRow(ri, oi, n_acc);
                     try self.sub(rk, rk.k.copy_rows, .{ (hd + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-                        .src_va = rkv.verify_comp_kv_va + owner_off + row_off,
+                        .src_va = saved.kv,
                         .dst_va = rkv.partial_kv_vas[oi],
                         .n_elems = hd,
                         .pad0 = 0,
                     });
                     try self.sub(rk, rk.k.copy_rows, .{ (hd + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-                        .src_va = rkv.verify_comp_gate_va + owner_off + row_off,
+                        .src_va = saved.gate,
                         .dst_va = rkv.partial_gate_vas[oi],
                         .n_elems = hd,
                         .pad0 = 0,
@@ -6435,18 +6441,18 @@ pub const Runner = struct {
                     try self.submitMat(rk, comp.wkv, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_kv_tmp_va);
                     if (ratio > 1) {
                         try self.submitMat(rk, comp.wgate.?, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_gate_tmp_va);
-                        if (save_verify_comp and ri == 0 and batch_slots_opt == null) {
+                        if (save_verify_comp and batch_slots_opt == null) {
                             const cp_elems = m_tokens * head_dim;
-                            const owner_off = @as(u64, owner) * kv.max_verify_tokens * head_dim * 2;
+                            const saved = kv.verifyCompRow(ri, owner, 0);
                             try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
                                 .src_va = rk.comp_kv_tmp_va,
-                                .dst_va = kv.verify_comp_kv_va + owner_off,
+                                .dst_va = saved.kv,
                                 .n_elems = cp_elems,
                                 .pad0 = 0,
                             });
                             try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
                                 .src_va = rk.comp_gate_tmp_va,
-                                .dst_va = kv.verify_comp_gate_va + owner_off,
+                                .dst_va = saved.gate,
                                 .n_elems = cp_elems,
                                 .pad0 = 0,
                             });
@@ -10823,4 +10829,30 @@ test "deepseek41 forwardBatchStep rejects multi-slot eager decode under enforce_
     const toks = [_]u32{ 10, 20 };
     var greedy: [2]u32 = undefined;
     try std.testing.expectError(error.EagerDecodeForbidden, rn.forwardBatchStep(&refs, &toks, &greedy, false));
+}
+
+test "deepseek41 compressor verify backup uses rank-local rows through TP8" {
+    var kv: KvState = undefined;
+    kv.kv_stride_elems = 512;
+    kv.max_verify_tokens = 9;
+    for (0..8) |rank| {
+        const base = 0x1000000 + rank * 0x100000;
+        kv.ranks[rank].verify_comp_kv_va = base;
+        kv.ranks[rank].verify_comp_gate_va = base + 0x80000;
+    }
+    kv.verify_comp_kv_va = kv.ranks[0].verify_comp_kv_va;
+    kv.verify_comp_gate_va = kv.ranks[0].verify_comp_gate_va;
+    for (0..8) |rank| {
+        for (0..16) |owner| {
+            const start = kv.verifyCompRow(rank, owner, 0);
+            const expected = 0x1000000 + rank * 0x100000 + owner * 9 * 1024;
+            try std.testing.expectEqual(expected, start.kv);
+            try std.testing.expectEqual(expected + 0x80000, start.gate);
+            for (0..9) |row| {
+                const saved = kv.verifyCompRow(rank, owner, @intCast(row));
+                try std.testing.expectEqual(start.kv + row * 1024, saved.kv);
+                try std.testing.expectEqual(start.gate + row * 1024, saved.gate);
+            }
+        }
+    }
 }

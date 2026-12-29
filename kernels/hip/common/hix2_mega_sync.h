@@ -114,7 +114,7 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
     __syncthreads();
     if (tid == 0u) {
         uint32_t next_lds = next_gen;
-        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
+        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL);
         if (ticket + 1u == next_gen * n_ctas) {
             hix2_store_u32_glc(gen, next_gen);
         } else {
@@ -211,10 +211,10 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
         G_PTR(uint32_t) g_ctr = ctr + g * 16u;
         G_PTR(uint32_t) m_ctr = ctr + 128u;
         G_PTR(uint32_t) g_gen = gen + g * 16u;
-        const uint32_t ticket = __atomic_fetch_add(g_ctr, 1u, __ATOMIC_RELAXED);
+        const uint32_t ticket = __atomic_fetch_add(g_ctr, 1u, __ATOMIC_ACQ_REL);
         bool is_last = false;
         if (ticket + 1u == next_gen * grp_sz) {
-            const uint32_t mt = __atomic_fetch_add(m_ctr, 1u, __ATOMIC_RELAXED);
+            const uint32_t mt = __atomic_fetch_add(m_ctr, 1u, __ATOMIC_ACQ_REL);
             if (mt + 1u == next_gen * 8u) {
                 is_last = true;
                 for (uint32_t k = 0u; k < 8u; ++k) {
@@ -404,7 +404,7 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_fused(
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
     if (tid == 0u) {
-        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
+        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL);
         uint32_t next_lds = next_gen;
         if (ticket + 1u == next_gen * n_ctas) {
             const uint32_t rank = ps->rank;
@@ -554,7 +554,7 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_mask_fused(
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
     if (tid == 0u) {
-        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
+        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL);
         uint32_t next_lds = next_gen;
         if (ticket + 1u == next_gen * n_ctas) {
             const uint32_t rank = ps->rank;

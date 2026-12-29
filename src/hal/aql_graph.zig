@@ -673,7 +673,208 @@ pub const AqlGraph = struct {
         const hp = self.kernarg_buf.host_ptr orelse return;
         applyVisionPatchesToSlice(hp, self.patches.items, planes);
     }
+
+    /// Returns the GPU virtual address of the first recorded kernarg patch slot
+    /// matching `(seq_idx, kind)`, or `null` if not present or the kernarg buffer
+    /// has no GPU mapping. Used to bind `MpkStepState.patch_*_va` directly to
+    /// in-graph kernargs for zero-host-sync device-side patching.
+    pub fn patchSlotVa(self: *const AqlGraph, seq_idx: u16, kind: PatchKind) ?u64 {
+        if (self.kernarg_buf.va == 0) return null;
+        for (self.patches.items) |slot| {
+            if (slot.seq_idx == seq_idx and slot.kind == kind) {
+                return self.kernarg_buf.va + slot.kernarg_off;
+            }
+        }
+        return null;
+    }
+
+    /// Records the 1-wave Wave32 MPK step-scheduler epilogue kernel into this
+    /// graph capture when strictly 100% resident (`cu_mask_full_residency`).
+    /// Returns `false` (and emits no packet) when CU-mask residency is restricted
+    /// or `state_va == 0`, so the caller cleanly falls back to host patching.
+    pub fn recordMpkStepEpilogue(
+        self: *AqlGraph,
+        q: hal.QueueHandle,
+        epilogue_k: hal.KernelDesc,
+        state_va: u64,
+        cu_mask_full_residency: bool,
+    ) hal.Error!bool {
+        if (!cu_mask_full_residency or state_va == 0) return false;
+        const args: MpkStepEpilogueArgs = .{ .state_va = state_va };
+        try self.device.submitKernelEx(
+            q,
+            epilogue_k,
+            .{ 1, 1, 1 },
+            .{ 32, 1, 1 },
+            0,
+            std.mem.asBytes(&args),
+            null,
+            .{ .barrier = true, .release = .system },
+        );
+        return true;
+    }
 };
+
+// ---------------------------------------------------------------------------
+// Wave C2 (K3 P1): MPK-style 1-wave device-side step-scheduler epilogue ABI
+// Mirrors abi/common/hix2_common_abi.h (Hix2MpkStepState / Args).
+// ---------------------------------------------------------------------------
+
+pub const MPK_NO_STOP_TOKEN: u32 = 0xFFFF_FFFF;
+pub const MPK_STEP_FLAG_NONE: u32 = 0;
+pub const MPK_STEP_FLAG_PATCH_KERNARGS: u32 = 1 << 0;
+pub const MPK_STEP_FLAG_SET_ACTIVE_K: u32 = 1 << 1;
+
+pub const MpkStepStatus = enum(u32) {
+    ok = 0,
+    bypassed_cu_mask = 1,
+    done_eos = 2,
+    done_max_len = 3,
+    done_already = 4,
+    overflow = 5,
+};
+
+pub const MpkStepState = extern struct {
+    // Cacheline 0 (bytes 0..63): mutable step state, bounds, and patch targets.
+    pos: u32 = 0,
+    seq_len: u32 = 0,
+    active_k: u32 = 0,
+    max_k: u32 = 0,
+    max_seq_len: u32 = 0,
+    stop_token: u32 = MPK_NO_STOP_TOKEN,
+    last_token: u32 = 0,
+    accepted_tokens: u32 = 1,
+    target_active_k: u32 = 0,
+    cu_mask_full_residency: u32 = 0,
+    flags: u32 = MPK_STEP_FLAG_NONE,
+    reserved0: u32 = 0,
+    patch_pos_va: u64 = 0,
+    patch_seq_len_va: u64 = 0,
+
+    // Cacheline 1 (bytes 64..127): host-polled completion & termination.
+    complete_seq: u64 = 0,
+    done_flag: u32 = 0,
+    status: u32 = @intFromEnum(MpkStepStatus.ok),
+    patch_active_k_va: u64 = 0,
+    reserved1: [10]u32 = @splat(0),
+};
+
+pub const MpkStepEpilogueArgs = extern struct {
+    state_va: u64 = 0,
+};
+
+comptime {
+    if (@sizeOf(MpkStepState) != 128) @compileError("MpkStepState must be 128 bytes");
+    if (@alignOf(MpkStepState) != 8) @compileError("MpkStepState must be 8-byte aligned");
+    if (@offsetOf(MpkStepState, "cu_mask_full_residency") != 36) @compileError("MpkStepState.cu_mask_full_residency offset mismatch");
+    if (@offsetOf(MpkStepState, "patch_pos_va") != 48) @compileError("MpkStepState.patch_pos_va offset mismatch");
+    if (@offsetOf(MpkStepState, "patch_seq_len_va") != 56) @compileError("MpkStepState.patch_seq_len_va offset mismatch");
+    if (@offsetOf(MpkStepState, "complete_seq") != 64) @compileError("MpkStepState.complete_seq cacheline split mismatch");
+    if (@offsetOf(MpkStepState, "done_flag") != 72) @compileError("MpkStepState.done_flag offset mismatch");
+    if (@offsetOf(MpkStepState, "status") != 76) @compileError("MpkStepState.status offset mismatch");
+    if (@offsetOf(MpkStepState, "patch_active_k_va") != 80) @compileError("MpkStepState.patch_active_k_va offset mismatch");
+    if (@sizeOf(MpkStepEpilogueArgs) != 8) @compileError("MpkStepEpilogueArgs must be 8 bytes");
+    if (@alignOf(MpkStepEpilogueArgs) != 8) @compileError("MpkStepEpilogueArgs must be 8-byte aligned");
+}
+
+/// Strict residency gate for engaging the MPK device-side step epilogue.
+/// Disallows engagement whenever `SET_CU_MASK` restricts active CUs or the
+/// persistent CTA grid would oversubscribe the resident hardware slots.
+pub fn canUseMpkStepEpilogue(
+    cu_mask_full_residency: bool,
+    active_cus: u32,
+    full_cus: u32,
+    max_resident_ctas: u32,
+    requested_ctas: u32,
+) bool {
+    return cu_mask_full_residency and
+        full_cus > 0 and
+        active_cus >= full_cus and
+        requested_ctas > 0 and
+        requested_ctas <= max_resident_ctas;
+}
+
+/// Exact CPU reference simulator mirroring `hix2_kir_mpk_epilogue.h::mpk_step_epilogue_impl`.
+/// Allows deterministic host verification of state transitions, clamping, stop-token
+/// / max-length termination, CU-mask bypass, kernarg patching, and wrap-free
+/// `complete_seq` monotonicity without requiring live GPU hardware.
+pub fn simulateMpkStepEpilogue(
+    state: *MpkStepState,
+    patch_pos: ?*u32,
+    patch_seq_len: ?*u32,
+    patch_active_k: ?*u32,
+) MpkStepStatus {
+    if (state.cu_mask_full_residency == 0) {
+        state.status = @intFromEnum(MpkStepStatus.bypassed_cu_mask);
+        return .bypassed_cu_mask;
+    }
+    if (state.done_flag != 0) {
+        state.status = @intFromEnum(MpkStepStatus.done_already);
+        return .done_already;
+    }
+    if (state.complete_seq == std.math.maxInt(u64)) {
+        state.status = @intFromEnum(MpkStepStatus.overflow);
+        return .overflow;
+    }
+
+    const step_tokens: u32 = if (state.accepted_tokens == 0) 1 else state.accepted_tokens;
+    var next_pos: u32 = state.pos +| step_tokens;
+    if (state.max_seq_len > 0 and next_pos > state.max_seq_len) {
+        next_pos = state.max_seq_len;
+    }
+
+    const hit_eos = (state.stop_token != MPK_NO_STOP_TOKEN) and (state.last_token == state.stop_token);
+    const hit_max_len = (state.max_seq_len > 0) and (next_pos >= state.max_seq_len);
+    const is_done = hit_eos or hit_max_len;
+
+    var next_active_k: u32 = 0;
+    var next_seq_len: u32 = next_pos;
+    if (!is_done) {
+        var raw_k: u32 = state.active_k;
+        if ((state.flags & MPK_STEP_FLAG_SET_ACTIVE_K) != 0 or state.target_active_k != 0) {
+            raw_k = state.target_active_k;
+        }
+        if (raw_k > state.max_k) {
+            raw_k = state.max_k;
+        }
+        if (state.max_seq_len > 0) {
+            const remaining = state.max_seq_len - next_pos;
+            const max_k_by_ctx = remaining - 1;
+            if (raw_k > max_k_by_ctx) {
+                raw_k = max_k_by_ctx;
+            }
+        }
+        next_active_k = raw_k;
+        next_seq_len = (next_pos +| 1) +| next_active_k;
+        if (state.max_seq_len > 0 and next_seq_len > state.max_seq_len) {
+            next_seq_len = state.max_seq_len;
+        }
+    }
+
+    const status: MpkStepStatus = if (hit_eos)
+        .done_eos
+    else if (hit_max_len)
+        .done_max_len
+    else
+        .ok;
+
+    state.pos = next_pos;
+    state.seq_len = next_seq_len;
+    state.active_k = next_active_k;
+    state.status = @intFromEnum(status);
+
+    if ((state.flags & MPK_STEP_FLAG_PATCH_KERNARGS) != 0) {
+        if (patch_pos) |p| p.* = next_pos;
+        if (patch_seq_len) |p| p.* = next_seq_len;
+        if (patch_active_k) |p| p.* = next_active_k;
+    }
+
+    if (is_done) {
+        state.done_flag = 1;
+    }
+    state.complete_seq += 1;
+    return status;
+}
 
 /// Fixed-capacity LRU cache of `AqlGraph` instances keyed by `Key`.
 /// Reuses `graph.reset()` on invalidation and LRU eviction to avoid KFD GTT BO
@@ -2412,4 +2613,309 @@ test "applyPatchesToSliceWithContext patches all five speculator PatchKind varia
     });
     try std.testing.expectEqual(@as(u32, 4242), std.mem.readInt(u32, ka[0..4], .little));
     try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, ka[16..24], .little));
+}
+
+test "MPK step epilogue: normal advance, spec accept, active_k clamping, and kernarg patch" {
+    var st: MpkStepState = .{
+        .pos = 10,
+        .active_k = 2,
+        .max_k = 4,
+        .max_seq_len = 20,
+        .stop_token = 2,
+        .last_token = 99,
+        .accepted_tokens = 0, // treated as 1
+        .target_active_k = 0, // keep active_k=2
+        .cu_mask_full_residency = 1,
+        .flags = MPK_STEP_FLAG_PATCH_KERNARGS,
+    };
+    var p_pos: u32 = 0xAAAA;
+    var p_seq: u32 = 0xBBBB;
+    var p_k: u32 = 0xCCCC;
+
+    try std.testing.expectEqual(MpkStepStatus.ok, simulateMpkStepEpilogue(&st, &p_pos, &p_seq, &p_k));
+    try std.testing.expectEqual(@as(u32, 11), st.pos);
+    try std.testing.expectEqual(@as(u32, 2), st.active_k);
+    try std.testing.expectEqual(@as(u32, 14), st.seq_len); // 11 + 1 + 2
+    try std.testing.expectEqual(@as(u64, 1), st.complete_seq);
+    try std.testing.expectEqual(@as(u32, 0), st.done_flag);
+    try std.testing.expectEqual(@as(u32, 11), p_pos);
+    try std.testing.expectEqual(@as(u32, 14), p_seq);
+    try std.testing.expectEqual(@as(u32, 2), p_k);
+
+    // Speculative accept of 6 tokens -> pos=17, remaining=3, so active_k clamped to 2 even though target=5 > max_k=4.
+    st.accepted_tokens = 6;
+    st.target_active_k = 5;
+    st.flags = 0; // patch flag disabled -> patch slots must remain untouched
+    try std.testing.expectEqual(MpkStepStatus.ok, simulateMpkStepEpilogue(&st, &p_pos, &p_seq, &p_k));
+    try std.testing.expectEqual(@as(u32, 17), st.pos);
+    try std.testing.expectEqual(@as(u32, 2), st.active_k);
+    try std.testing.expectEqual(@as(u32, 20), st.seq_len);
+    try std.testing.expectEqual(@as(u64, 2), st.complete_seq);
+    try std.testing.expectEqual(@as(u32, 11), p_pos);
+
+    // Explicit SET_ACTIVE_K=0 drops speculative depth to 0 without overwriting max_k.
+    st.accepted_tokens = 1;
+    st.target_active_k = 0;
+    st.flags = MPK_STEP_FLAG_SET_ACTIVE_K;
+    try std.testing.expectEqual(MpkStepStatus.ok, simulateMpkStepEpilogue(&st, &p_pos, &p_seq, &p_k));
+    try std.testing.expectEqual(@as(u32, 18), st.pos);
+    try std.testing.expectEqual(@as(u32, 0), st.active_k);
+    try std.testing.expectEqual(@as(u32, 19), st.seq_len);
+    try std.testing.expectEqual(@as(u64, 3), st.complete_seq);
+}
+
+test "MPK step epilogue: stop_token and max_seq_len termination + idempotence" {
+    var eos_st: MpkStepState = .{
+        .pos = 5,
+        .active_k = 3,
+        .max_k = 4,
+        .max_seq_len = 64,
+        .stop_token = 128009,
+        .last_token = 128009,
+        .accepted_tokens = 2,
+        .cu_mask_full_residency = 1,
+        .flags = MPK_STEP_FLAG_PATCH_KERNARGS,
+    };
+    var p_pos: u32 = 0;
+    var p_seq: u32 = 0;
+    var p_k: u32 = 99;
+    try std.testing.expectEqual(MpkStepStatus.done_eos, simulateMpkStepEpilogue(&eos_st, &p_pos, &p_seq, &p_k));
+    try std.testing.expectEqual(@as(u32, 7), eos_st.pos);
+    try std.testing.expectEqual(@as(u32, 7), eos_st.seq_len);
+    try std.testing.expectEqual(@as(u32, 0), eos_st.active_k);
+    try std.testing.expectEqual(@as(u32, 1), eos_st.done_flag);
+    try std.testing.expectEqual(@as(u64, 1), eos_st.complete_seq);
+    try std.testing.expectEqual(@as(u32, 0), p_k);
+
+    // Repeating after done_flag=1 is an idempotent no-op.
+    try std.testing.expectEqual(MpkStepStatus.done_already, simulateMpkStepEpilogue(&eos_st, &p_pos, &p_seq, &p_k));
+    try std.testing.expectEqual(@as(u32, 7), eos_st.pos);
+    try std.testing.expectEqual(@as(u64, 1), eos_st.complete_seq);
+
+    // max_seq_len clamps pos and sets done_max_len.
+    var len_st: MpkStepState = .{
+        .pos = 14,
+        .active_k = 2,
+        .max_k = 4,
+        .max_seq_len = 16,
+        .stop_token = MPK_NO_STOP_TOKEN,
+        .last_token = MPK_NO_STOP_TOKEN, // disabled -> must not trigger EOS
+        .accepted_tokens = 5,
+        .cu_mask_full_residency = 1,
+    };
+    try std.testing.expectEqual(MpkStepStatus.done_max_len, simulateMpkStepEpilogue(&len_st, null, null, null));
+    try std.testing.expectEqual(@as(u32, 16), len_st.pos);
+    try std.testing.expectEqual(@as(u32, 16), len_st.seq_len);
+    try std.testing.expectEqual(@as(u32, 0), len_st.active_k);
+    try std.testing.expectEqual(@as(u32, 1), len_st.done_flag);
+    try std.testing.expectEqual(@as(u64, 1), len_st.complete_seq);
+}
+
+test "MPK step epilogue: cu_mask_restricted bypass, wrap-free complete_seq, and residency gate" {
+    var restricted: MpkStepState = .{
+        .pos = 42,
+        .seq_len = 45,
+        .active_k = 2,
+        .max_k = 4,
+        .max_seq_len = 128,
+        .accepted_tokens = 3,
+        .cu_mask_full_residency = 0,
+        .complete_seq = 9,
+        .flags = MPK_STEP_FLAG_PATCH_KERNARGS,
+    };
+    var p_pos: u32 = 777;
+    try std.testing.expectEqual(MpkStepStatus.bypassed_cu_mask, simulateMpkStepEpilogue(&restricted, &p_pos, null, null));
+    try std.testing.expectEqual(@as(u32, 42), restricted.pos);
+    try std.testing.expectEqual(@as(u32, 45), restricted.seq_len);
+    try std.testing.expectEqual(@as(u32, 2), restricted.active_k);
+    try std.testing.expectEqual(@as(u64, 9), restricted.complete_seq);
+    try std.testing.expectEqual(@as(u32, 0), restricted.done_flag);
+    try std.testing.expectEqual(@as(u32, 777), p_pos);
+
+    // Wrap-free saturation at UINT64_MAX.
+    var max_seq_st: MpkStepState = .{
+        .pos = 1,
+        .max_k = 4,
+        .max_seq_len = 128,
+        .cu_mask_full_residency = 1,
+        .complete_seq = std.math.maxInt(u64),
+    };
+    try std.testing.expectEqual(MpkStepStatus.overflow, simulateMpkStepEpilogue(&max_seq_st, null, null, null));
+    try std.testing.expectEqual(std.math.maxInt(u64), max_seq_st.complete_seq);
+    try std.testing.expectEqual(@as(u32, 1), max_seq_st.pos);
+
+    // Residency gate requires full CU mask and non-oversubscribed CTAs.
+    try std.testing.expect(canUseMpkStepEpilogue(true, 72, 72, 144, 144));
+    try std.testing.expect(!canUseMpkStepEpilogue(false, 72, 72, 144, 144));
+    try std.testing.expect(!canUseMpkStepEpilogue(true, 36, 72, 144, 72));
+    try std.testing.expect(!canUseMpkStepEpilogue(true, 72, 72, 144, 145));
+    try std.testing.expect(!canUseMpkStepEpilogue(true, 72, 72, 144, 0));
+    try std.testing.expect(!canUseMpkStepEpilogue(true, 0, 0, 144, 1));
+}
+
+test "AqlGraph.patchSlotVa and recordMpkStepEpilogue enforce residency gate and dispatch 1-wave system-release" {
+    const MockEpilogueHal = struct {
+        calls: u32 = 0,
+        last_grid: [3]u32 = .{ 0, 0, 0 },
+        last_block: [3]u32 = .{ 0, 0, 0 },
+        last_state_va: u64 = 0,
+        last_opts: hal.DispatchOpts = .{},
+
+        fn allocMem(_: *anyopaque, _: u32, bytes: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
+            const mem = std.testing.allocator.alignedAlloc(u8, .@"64", bytes) catch return error.OutOfMemory;
+            @memset(mem, 0);
+            return .{
+                .va = @intFromPtr(mem.ptr),
+                .host_ptr = mem.ptr,
+                .size = bytes,
+                .handle = 1,
+                .dev_idx = 0,
+                .kind = .device_cached,
+            };
+        }
+        fn freeMem(_: *anyopaque, buf: hal.GpuBuf) void {
+            if (buf.host_ptr) |hp| {
+                const slice: []align(64) u8 = @alignCast(hp[0..buf.size]);
+                std.testing.allocator.free(slice);
+            }
+        }
+        fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn importBuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.InvalidGpu;
+        }
+        fn peerVa(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            return error.InvalidGpu;
+        }
+        fn loadMod(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.InvalidGpu;
+        }
+        fn getK(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            return error.InvalidGpu;
+        }
+        fn createQ(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return error.InvalidGpu;
+        }
+        fn destroyQ(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submit(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn submitEx(
+            ctx: *anyopaque,
+            _: hal.QueueHandle,
+            _: hal.KernelDesc,
+            grid: [3]u32,
+            block: [3]u32,
+            _: u32,
+            ka: []const u8,
+            _: ?*hal.Signal,
+            opts: hal.DispatchOpts,
+        ) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.last_grid = grid;
+            self.last_block = block;
+            self.last_state_va = std.mem.readInt(u64, ka[0..8], .little);
+            self.last_opts = opts;
+        }
+        fn flush(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn barrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn wait(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn poll(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn copyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn copyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn allocSig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            return error.InvalidGpu;
+        }
+        fn freeSig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn gpuInfo(_: *anyopaque, _: u32) hal.GpuInfo {
+            return .{
+                .dev_idx = 0,
+                .gpu_id = 0,
+                .drm_render_minor = 0,
+                .simd_count = 144,
+                .gfx_target = 100300,
+            };
+        }
+        fn deinitMock(_: *anyopaque) void {}
+        fn initDevicesMock(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            return error.InvalidGpu;
+        }
+        fn begin(_: *anyopaque, _: hal.QueueHandle, _: *AqlGraph) hal.Error!void {}
+        fn end(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn replay(_: *anyopaque, _: hal.QueueHandle, _: *const AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+    };
+
+    var mock: MockEpilogueHal = .{};
+    const vt: hal.DeviceHAL.VTable = .{
+        .deinit = MockEpilogueHal.deinitMock,
+        .initDevices = MockEpilogueHal.initDevicesMock,
+        .allocMem = MockEpilogueHal.allocMem,
+        .importDmabuf = MockEpilogueHal.importBuf,
+        .freeMem = MockEpilogueHal.freeMem,
+        .enablePeerAccess = MockEpilogueHal.peerVa,
+        .loadHsaco = MockEpilogueHal.loadMod,
+        .getKernel = MockEpilogueHal.getK,
+        .createQueue = MockEpilogueHal.createQ,
+        .destroyQueue = MockEpilogueHal.destroyQ,
+        .submitKernel = MockEpilogueHal.submit,
+        .submitKernelEx = MockEpilogueHal.submitEx,
+        .flushQueue = MockEpilogueHal.flush,
+        .submitBarrier = MockEpilogueHal.barrier,
+        .waitSignal = MockEpilogueHal.wait,
+        .pollSignal = MockEpilogueHal.poll,
+        .submitCopyAsync = MockEpilogueHal.copyAsync,
+        .submitCopyBatchAsync = MockEpilogueHal.copyBatchAsync,
+        .copyH2D = MockEpilogueHal.copyH2D,
+        .copyD2H = MockEpilogueHal.copyD2H,
+        .allocSignal = MockEpilogueHal.allocSig,
+        .freeSignal = MockEpilogueHal.freeSig,
+        .simdCount = MockEpilogueHal.simdCount,
+        .gfxTarget = MockEpilogueHal.gfxTarget,
+        .gpuInfo = MockEpilogueHal.gpuInfo,
+        .beginGraphCapture = MockEpilogueHal.begin,
+        .endGraphCapture = MockEpilogueHal.end,
+        .replayGraph = MockEpilogueHal.replay,
+    };
+    const dev: hal.DeviceHAL = .{ .ctx = &mock, .vtable = &vt };
+
+    var g = try AqlGraph.init(std.testing.allocator, dev, 0, 4096);
+    defer g.deinit();
+    g.kernarg_buf.va = 0x2000_0000;
+    g.last_ka_off = 128;
+    try g.recordPatch(0, 16, .pos_u32);
+    try g.recordPatch(0, 20, .seq_len_u32);
+    try g.recordPatch(0, 24, .spec_active_k_u32);
+
+    try std.testing.expectEqual(@as(?u64, 0x2000_0000 + 144), g.patchSlotVa(0, .pos_u32));
+    try std.testing.expectEqual(@as(?u64, 0x2000_0000 + 148), g.patchSlotVa(0, .seq_len_u32));
+    try std.testing.expectEqual(@as(?u64, 0x2000_0000 + 152), g.patchSlotVa(0, .spec_active_k_u32));
+    try std.testing.expectEqual(@as(?u64, null), g.patchSlotVa(1, .pos_u32));
+
+    const fake_k: hal.KernelDesc = .{
+        .module_idx = 0,
+        .symbol_ptr = 7,
+        .kernarg_size = @sizeOf(MpkStepEpilogueArgs),
+        .group_segment_size = 0,
+        .private_segment_size = 0,
+        .hidden_offset = null,
+    };
+    const q: hal.QueueHandle = .{ .dev_idx = 0, .idx = 0 };
+    try std.testing.expect(!try g.recordMpkStepEpilogue(q, fake_k, 0x3000_0000, false));
+    try std.testing.expect(!try g.recordMpkStepEpilogue(q, fake_k, 0, true));
+    try std.testing.expectEqual(@as(u32, 0), mock.calls);
+
+    try std.testing.expect(try g.recordMpkStepEpilogue(q, fake_k, 0x3000_0000, true));
+    try std.testing.expectEqual(@as(u32, 1), mock.calls);
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, mock.last_grid);
+    try std.testing.expectEqual([3]u32{ 32, 1, 1 }, mock.last_block);
+    try std.testing.expectEqual(@as(u64, 0x3000_0000), mock.last_state_va);
+    try std.testing.expect(mock.last_opts.barrier);
+    try std.testing.expectEqual(@as(?hal.FenceScope, .system), mock.last_opts.release);
 }

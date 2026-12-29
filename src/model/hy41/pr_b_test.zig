@@ -7,7 +7,7 @@ const hy_cfg = @import("config.zig");
 const hy_weights = @import("weights.zig");
 const hy_dfly = @import("dfly21.zig");
 const hy_runner = @import("runner.zig");
-const hy_abi = @import("hy41_abi.zig");
+const hy_abi = @import("hix2_hy41_abi.zig");
 const hy_loader = @import("loader.zig");
 const hy_engine = @import("engine.zig");
 

@@ -2376,6 +2376,36 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     );
 }
 
+// FITQ2 double-buffering borrows space from the automatic expert pool.
+// Shrinking the pool can increase the cold set, so reprice both banks
+// after every reduction. Never let zero turn into a full-residency request.
+fn fitq2StagedPoolMb(fp: anytype, initial_mb: usize, available: u64, floor: u64) !?usize {
+    const mib = 1024 * 1024;
+    var pool = initial_mb;
+    while (pool > 0 and pool *| @as(u64, mib) >= floor) {
+        const stage = try fp.fitq2StageBytes(pool);
+        const room_mb = (available -| stage) / mib;
+        if (room_mb >= pool) return pool;
+        pool = @intCast(room_mb);
+    }
+    return null;
+}
+
+test "DeepSeek FITQ2 auto placement accounts for both banks and a growing cold set" {
+    const mib = 1024 * 1024;
+    const model = struct {
+        pub fn fitq2StageBytes(_: @This(), pool: usize) !usize {
+            return (if (pool >= 9000) @as(usize, 2048) else 2560) * mib;
+        }
+    }{};
+    const t = std.testing;
+    try t.expectEqual(@as(?usize, 9500), try fitq2StagedPoolMb(model, 9500, 12000 * mib, 512 * mib));
+    try t.expectEqual(@as(?usize, 7440), try fitq2StagedPoolMb(model, 9500, 10000 * mib, 512 * mib));
+    try t.expectEqual(@as(?usize, 512), try fitq2StagedPoolMb(model, 4096, 3072 * mib, 512 * mib));
+    try t.expectEqual(@as(?usize, null), try fitq2StagedPoolMb(model, 4096, 3072 * mib - 1, 512 * mib));
+    try t.expectEqual(@as(?usize, null), try fitq2StagedPoolMb(model, 4096, 0, 512 * mib));
+}
+
 pub const DeepSeek41ServeOpts = struct {
     common: CommonServeOpts,
     sig: *hal.Signal,
@@ -2855,6 +2885,17 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                     if (with_multi_kv.can_fit) break :blk_auto with_multi_kv;
                     break :blk_auto resolveAutoOffloadExWithPct(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, min_pool, 92);
                 };
+                if (offload_plan.can_fit and offload_plan.moe_offload_vram_mb > 0 and
+                    ecfg.fitq2_stage_prefill and explicit_moe_mb == null and (c.tp_world == 2 or c.tp_world == 4))
+                {
+                    const room = budget -| off_weights -| desired_kv_floor;
+                    if (try fitq2StagedPoolMb(&fp, offload_plan.moe_offload_vram_mb, room, min_pool)) |pool_mb| {
+                        offload_plan.moe_offload_vram_mb = pool_mb;
+                    } else if (explicit_chunk == null and ecfg.max_chunk > 512) {
+                        // Otherwise retain the detailed staging error below.
+                        offload_plan.can_fit = false;
+                    }
+                }
                 if (offload_plan.can_fit or explicit_chunk != null or ecfg.max_chunk <= 512) break;
                 ecfg.max_chunk = @max(@as(u32, 512), ecfg.max_chunk / 2);
             }

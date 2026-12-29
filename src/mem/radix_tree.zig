@@ -1410,10 +1410,15 @@ const CHUNK_HASH_MASK: usize = CHUNK_HASH_SLOTS - 1;
 const CHUNK_INVALID_IDX: u16 = std.math.maxInt(u16);
 
 /// Single cached non-prefix KV chunk indexed for cross-request reuse (LMCache M6 P2).
+/// Causal KV reuse requires exact `(tokens, steer_salt, position, context_hash)` identity
+/// so identical tokens at different positions or under different preceding attention contexts
+/// never alias.
 pub const ChunkHashEntry = struct {
     chunk_hash: u64 = 0,
     tokens: [BLOCK_SIZE]u32 = @splat(0),
     steer_salt: u128 = 0,
+    position: u32 = 0,
+    context_hash: u64 = 0,
     phys_block: u32 = KvPagerMod.TAP_NONE,
     offload_slot: u32 = vpage.NONE,
     tier: vpage.Tier = .none,
@@ -1432,8 +1437,9 @@ pub const ChunkInsertResult = struct {
 
 /// Bounded, zero-allocation, zero-churn LRU chunk hash index for cross-request
 /// non-prefix KV-chunk reuse (LMCache M6 P2). Uses an open-addressed hash table
-/// with backward-shift deletion (no tombstone buildup) and exact `[BLOCK_SIZE]u32`
-/// + `steer_salt` verification to guarantee zero false hash hits.
+/// with backward-shift deletion (no tombstone buildup) and exact
+/// `(tokens, steer_salt, position, context_hash)` verification to guarantee zero
+/// false hash hits and preserve causal attention correctness.
 pub const ChunkReuseIndex = struct {
     max_entries: usize,
     count: usize = 0,
@@ -1490,8 +1496,35 @@ pub const ChunkReuseIndex = struct {
         return self.max_entries;
     }
 
-    pub fn computeChunkHash(tokens: *const [BLOCK_SIZE]u32, steer_salt: u128) u64 {
-        return RadixTree.hashBlockSalted(tokens, steer_salt);
+    /// Chains a chunk into the running preceding-context digest for causal KV identity.
+    pub fn chainContextHash(
+        prev_context_hash: u64,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+    ) u64 {
+        const blk_h = RadixTree.hashBlockSalted(tokens, steer_salt);
+        var h = prev_context_hash *% 0x9e37_79b9_7f4a_7c15;
+        h ^= blk_h +% 0x517c_c1b7_2722_0a95;
+        h *%= 0xbf58_476d_1ce4_e5b9;
+        h ^= h >> 30;
+        h *%= 0x94d0_49bb_1331_11eb;
+        h ^= h >> 31;
+        return h;
+    }
+
+    pub fn computeChunkHash(
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) u64 {
+        var h = RadixTree.hashBlockSalted(tokens, steer_salt);
+        h ^= @as(u64, position) +% 0x9e37_79b9_7f4a_7c15;
+        h *%= 0xbf58_476d_1ce4_e5b9;
+        h ^= context_hash +% 0x94d0_49bb_1331_11eb;
+        h *%= 0x94d0_49bb_1331_11eb;
+        h ^= h >> 31;
+        return h;
     }
 
     fn slotForHash(h: u64) usize {
@@ -1564,6 +1597,8 @@ pub const ChunkReuseIndex = struct {
         self: *const ChunkReuseIndex,
         tokens: *const [BLOCK_SIZE]u32,
         steer_salt: u128,
+        position: u32,
+        context_hash: u64,
         h: u64,
     ) struct { slot: ?usize, rejected: u64 } {
         var slot = slotForHash(h);
@@ -1577,7 +1612,11 @@ pub const ChunkReuseIndex = struct {
             if (idx == CHUNK_INVALID_IDX) break;
             const entry = &self.entries[idx];
             if (entry.alive and entry.chunk_hash == h) {
-                if (entry.steer_salt == steer_salt and std.mem.eql(u32, &entry.tokens, tokens)) {
+                if (entry.steer_salt == steer_salt and
+                    entry.position == position and
+                    entry.context_hash == context_hash and
+                    std.mem.eql(u32, &entry.tokens, tokens))
+                {
                     return .{ .slot = slot, .rejected = rejected };
                 }
                 rejected += 1;
@@ -1586,20 +1625,32 @@ pub const ChunkReuseIndex = struct {
         return .{ .slot = null, .rejected = rejected };
     }
 
-    /// Non-mutating lookup for exact chunk match (tokens + steer_salt).
-    pub fn peek(self: *const ChunkReuseIndex, tokens: *const [BLOCK_SIZE]u32, steer_salt: u128) ?*const ChunkHashEntry {
-        const h = computeChunkHash(tokens, steer_salt);
-        const found = self.findSlotConst(tokens, steer_salt, h);
+    /// Non-mutating lookup for exact chunk match `(tokens, steer_salt, position, context_hash)`.
+    pub fn peek(
+        self: *const ChunkReuseIndex,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) ?*const ChunkHashEntry {
+        const h = computeChunkHash(tokens, steer_salt, position, context_hash);
+        const found = self.findSlotConst(tokens, steer_salt, position, context_hash, h);
         const slot = found.slot orelse return null;
         return &self.entries[self.hash_slots[slot]];
     }
 
-    /// Looks up a shared non-prefix chunk by exact tokens + `steer_salt`, promoting
-    /// it to the LRU head on hit. Zero allocation.
-    pub fn lookup(self: *ChunkReuseIndex, tokens: *const [BLOCK_SIZE]u32, steer_salt: u128) ?*const ChunkHashEntry {
+    /// Looks up a shared non-prefix chunk by exact `(tokens, steer_salt, position, context_hash)`,
+    /// promoting it to the LRU head on hit. Zero allocation.
+    pub fn lookup(
+        self: *ChunkReuseIndex,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) ?*const ChunkHashEntry {
         self.tick += 1;
-        const h = computeChunkHash(tokens, steer_salt);
-        const found = self.findSlotConst(tokens, steer_salt, h);
+        const h = computeChunkHash(tokens, steer_salt, position, context_hash);
+        const found = self.findSlotConst(tokens, steer_salt, position, context_hash, h);
         self.collisions_rejected +|= found.rejected;
         const slot = found.slot orelse {
             self.misses +|= 1;
@@ -1613,12 +1664,15 @@ pub const ChunkReuseIndex = struct {
         return &self.entries[idx];
     }
 
-    /// Inserts or updates a chunk entry, evicting the LRU tail in O(1) when full.
-    /// Returns the evicted entry (if any) so callers can release backing refcounts.
+    /// Inserts or updates a chunk entry keyed by `(tokens, steer_salt, position, context_hash)`,
+    /// evicting the LRU tail in O(1) when full. Returns the evicted entry (if any) so callers
+    /// can release backing refcounts.
     pub fn insert(
         self: *ChunkReuseIndex,
         tokens: *const [BLOCK_SIZE]u32,
         steer_salt: u128,
+        position: u32,
+        context_hash: u64,
         phys_block: u32,
         offload_slot: u32,
         tier: vpage.Tier,
@@ -1626,8 +1680,8 @@ pub const ChunkReuseIndex = struct {
         chunk_index: u32,
     ) ChunkInsertResult {
         self.tick += 1;
-        const h = computeChunkHash(tokens, steer_salt);
-        const found = self.findSlotConst(tokens, steer_salt, h);
+        const h = computeChunkHash(tokens, steer_salt, position, context_hash);
+        const found = self.findSlotConst(tokens, steer_salt, position, context_hash, h);
         self.collisions_rejected +|= found.rejected;
         if (found.slot) |slot| {
             const idx = self.hash_slots[slot];
@@ -1667,6 +1721,8 @@ pub const ChunkReuseIndex = struct {
             .chunk_hash = h,
             .tokens = tokens.*,
             .steer_salt = steer_salt,
+            .position = position,
+            .context_hash = context_hash,
             .phys_block = phys_block,
             .offload_slot = offload_slot,
             .tier = tier,
@@ -1682,10 +1738,17 @@ pub const ChunkReuseIndex = struct {
         return .{ .entry_idx = idx, .evicted = evicted, .updated = false };
     }
 
-    /// Removes a chunk entry by exact tokens + `steer_salt`, returning a copy if present.
-    pub fn remove(self: *ChunkReuseIndex, tokens: *const [BLOCK_SIZE]u32, steer_salt: u128) ?ChunkHashEntry {
-        const h = computeChunkHash(tokens, steer_salt);
-        const found = self.findSlotConst(tokens, steer_salt, h);
+    /// Removes a chunk entry by exact `(tokens, steer_salt, position, context_hash)`,
+    /// returning a copy if present.
+    pub fn remove(
+        self: *ChunkReuseIndex,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) ?ChunkHashEntry {
+        const h = computeChunkHash(tokens, steer_salt, position, context_hash);
+        const found = self.findSlotConst(tokens, steer_salt, position, context_hash, h);
         self.collisions_rejected +|= found.rejected;
         const slot = found.slot orelse return null;
         const idx = self.hash_slots[slot];
@@ -1716,14 +1779,25 @@ pub const ChunkReuseIndex = struct {
         return copy;
     }
 
-    /// Scans all aligned `BLOCK_SIZE` chunks in `tokens` (including non-prefix
-    /// middle/suffix chunks) and returns how many hit the reuse index.
-    pub fn scanReusableChunks(self: *ChunkReuseIndex, tokens: []const u32, steer_salt: u128) usize {
+    /// Scans all aligned `BLOCK_SIZE` chunks in `tokens` starting at `base_position`
+    /// with preceding context digest `initial_context_hash`, chaining each chunk into
+    /// the running context hash, and returns how many match exact causal identity.
+    pub fn scanReusableChunks(
+        self: *ChunkReuseIndex,
+        tokens: []const u32,
+        steer_salt: u128,
+        base_position: u32,
+        initial_context_hash: u64,
+    ) usize {
         const n_chunks = tokens.len / BLOCK_SIZE;
         var matched: usize = 0;
+        var ctx_hash = initial_context_hash;
         for (0..n_chunks) |ci| {
+            const off = std.math.cast(u32, ci * BLOCK_SIZE) orelse break;
+            const pos = std.math.add(u32, base_position, off) catch break;
             const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[ci * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
-            if (self.lookup(blk_ptr, steer_salt) != null) matched += 1;
+            if (self.lookup(blk_ptr, steer_salt, pos, ctx_hash) != null) matched += 1;
+            ctx_hash = chainContextHash(ctx_hash, blk_ptr, steer_salt);
         }
         return matched;
     }
@@ -2297,61 +2371,92 @@ test "ChunkReuseIndex bounded zero-churn LRU reuses non-prefix chunks and isolat
         prefix_b[i] = @intCast(1900 + i);
     }
 
-    // Insert 3 non-prefix chunks (capacity = 3).
-    const r0 = idx.insert(&c0, 0, 10, vpage.NONE, .vram, 1, 5);
+    // Insert 3 non-prefix chunks (capacity = 3) with explicit causal position & context_hash.
+    const ctx_b = ChunkReuseIndex.chainContextHash(0, &prefix_b, 0);
+    const ctx_c0 = ChunkReuseIndex.chainContextHash(ctx_b, &c0, 0);
+    const ctx_c1 = ChunkReuseIndex.chainContextHash(ctx_c0, &c1, 0);
+    const ctx_c2 = ChunkReuseIndex.chainContextHash(ctx_c1, &c2, 0);
+    const pos_c0: u32 = BLOCK_SIZE;
+    const pos_c1: u32 = 2 * BLOCK_SIZE;
+    const pos_c2: u32 = 3 * BLOCK_SIZE;
+    const pos_c3: u32 = 2 * BLOCK_SIZE;
+
+    const r0 = idx.insert(&c0, 0, pos_c0, ctx_b, 10, vpage.NONE, .vram, 1, 5);
     try std.testing.expect(r0.evicted == null and !r0.updated);
-    _ = idx.insert(&c1, 0, 11, vpage.NONE, .vram, 1, 6);
-    _ = idx.insert(&c2, 0, 12, 2, .ram, 2, 9);
+    _ = idx.insert(&c1, 0, pos_c1, ctx_c0, 11, vpage.NONE, .vram, 1, 6);
+    _ = idx.insert(&c2, 0, pos_c2, ctx_c1, 12, 2, .ram, 2, 9);
     try std.testing.expectEqual(@as(usize, 3), idx.len());
 
     // Touch c0 -> order becomes [c0 (MRU), c2, c1 (LRU)].
-    const hit0 = idx.lookup(&c0, 0).?;
+    const hit0 = idx.lookup(&c0, 0, pos_c0, ctx_b).?;
     try std.testing.expectEqual(@as(u32, 10), hit0.phys_block);
     try std.testing.expectEqual(@as(u32, 2), hit0.hit_count);
 
-    // Different steer_salt must never hit unsalted chunk.
-    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.lookup(&c0, 0xCAFE_BABE));
+    // Different steer_salt, position, or preceding context_hash MUST miss.
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.lookup(&c0, 0xCAFE_BABE, pos_c0, ctx_b));
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.lookup(&c0, 0, pos_c0 + BLOCK_SIZE, ctx_b));
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.lookup(&c0, 0, pos_c0, ctx_b ^ 1));
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.peek(&c0, 0, pos_c0 + 1, ctx_b));
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.peek(&c0, 0, pos_c0, ChunkReuseIndex.chainContextHash(0, &prefix_a, 0)));
 
-    // Inserting c3 at capacity evicts LRU tail (c1), keeping c0 and c2.
-    const r3 = idx.insert(&c3, 0, 13, vpage.NONE, .vram, 3, 12);
+    // Inserting c3 at capacity (placed at pos_c3 after prefix_b + c0) evicts LRU tail (c1).
+    const r3 = idx.insert(&c3, 0, pos_c3, ctx_c0, 13, vpage.NONE, .vram, 3, 12);
     try std.testing.expectEqual(@as(u32, 11), r3.evicted.?.phys_block);
     try std.testing.expectEqual(@as(usize, 3), idx.len());
-    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.peek(&c1, 0));
-    try std.testing.expect(idx.peek(&c0, 0) != null);
-    try std.testing.expect(idx.peek(&c2, 0) != null);
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.peek(&c1, 0, pos_c1, ctx_c0));
+    try std.testing.expect(idx.peek(&c0, 0, pos_c0, ctx_b) != null);
+    try std.testing.expect(idx.peek(&c2, 0, pos_c2, ctx_c1) != null);
+    _ = ctx_c2;
 
-    // Cross-request non-prefix scan: different prefix_b, shared middle chunks c0 & c3.
+    // Cross-request scan with identical prefix_b + position + context matches c0 & c3.
     var req_b: [4 * BLOCK_SIZE]u32 = undefined;
     @memcpy(req_b[0..BLOCK_SIZE], &prefix_b);
     @memcpy(req_b[BLOCK_SIZE .. 2 * BLOCK_SIZE], &c0);
     @memcpy(req_b[2 * BLOCK_SIZE .. 3 * BLOCK_SIZE], &c3);
     @memcpy(req_b[3 * BLOCK_SIZE .. 4 * BLOCK_SIZE], &prefix_a);
-    try std.testing.expectEqual(@as(usize, 2), idx.scanReusableChunks(&req_b, 0));
+    try std.testing.expectEqual(@as(usize, 2), idx.scanReusableChunks(&req_b, 0, 0, 0));
+
+    // Shifted base_position or altered preceding token (context_hash mismatch) MUST yield 0 hits.
+    try std.testing.expectEqual(@as(usize, 0), idx.scanReusableChunks(&req_b, 0, BLOCK_SIZE, 0));
+    try std.testing.expectEqual(@as(usize, 0), idx.scanReusableChunks(&req_b, 0, 0, 0xDEAD_BEEF));
+    var req_diff_ctx = req_b;
+    req_diff_ctx[0] ^= 1;
+    try std.testing.expectEqual(@as(usize, 0), idx.scanReusableChunks(&req_diff_ctx, 0, 0, 0));
 
     // Heavy churn (no tombstone accumulation / no capacity drift).
     for (0..4000) |step| {
         var tmp: [BLOCK_SIZE]u32 = undefined;
         for (&tmp, 0..) |*t, i| t.* = @intCast(step * 31 + i);
-        const res = idx.insert(&tmp, 0, @intCast(step), vpage.NONE, .vram, step, @intCast(step % 16));
+        const res = idx.insert(
+            &tmp,
+            0,
+            @intCast((step % 64) * BLOCK_SIZE),
+            @intCast(step),
+            @intCast(step),
+            vpage.NONE,
+            .vram,
+            step,
+            @intCast(step % 16),
+        );
         try std.testing.expect(res.evicted != null);
         try std.testing.expectEqual(@as(usize, 3), idx.len());
     }
 
     // Explicit remove + backward-shift deletion check under forced hash collision.
     idx.reset();
-    _ = idx.insert(&c0, 0, 1, vpage.NONE, .vram, 1, 0);
-    _ = idx.insert(&c1, 0, 2, vpage.NONE, .vram, 1, 1);
+    _ = idx.insert(&c0, 0, pos_c0, ctx_b, 1, vpage.NONE, .vram, 1, 0);
+    _ = idx.insert(&c1, 0, pos_c1, ctx_c0, 2, vpage.NONE, .vram, 1, 1);
     const h_shared = idx.entries[0].chunk_hash;
     // Force c1 to share c0's hash bucket to exercise collision rejection & backward-shift delete.
     idx.hashRemoveAt(idx.entry_hash_slot[1]);
     idx.entries[1].chunk_hash = h_shared;
     idx.hashInsert(1, h_shared);
     // Remove c0; backward-shift must slide c1 down into c0's home slot (zero tombstones).
-    const removed0 = idx.remove(&c0, 0).?;
+    const removed0 = idx.remove(&c0, 0, pos_c0, ctx_b).?;
     try std.testing.expectEqual(@as(u32, 1), removed0.phys_block);
     try std.testing.expectEqual(@as(usize, 1), idx.len());
     try std.testing.expectEqual(@as(u16, 1), idx.hash_slots[ChunkReuseIndex.slotForHash(h_shared)]);
-    const found_collided = idx.findSlotConst(&c1, 0, h_shared);
+    const found_collided = idx.findSlotConst(&c1, 0, pos_c1, ctx_c0, h_shared);
     try std.testing.expect(found_collided.slot != null);
     try std.testing.expectEqual(@as(u32, 2), idx.evictLru().?.phys_block);
     try std.testing.expectEqual(@as(usize, 0), idx.len());

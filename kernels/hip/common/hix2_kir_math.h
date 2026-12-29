@@ -26,6 +26,15 @@ __device__ __forceinline__ uint32_t f32_to_bits(float f) {
     return __builtin_bit_cast(uint32_t, f);
 }
 
+// Funnel shift right: ({hi, lo} >> (shift & 31)). Maps to v_alignbit_b32 on RDNA.
+__device__ __forceinline__ uint32_t kir_alignbit_u32(uint32_t hi, uint32_t lo, uint32_t shift) {
+#if defined(HIX2_RDNA)
+    return __builtin_amdgcn_alignbit(hi, lo, shift);
+#else
+    return static_cast<uint32_t>((static_cast<uint64_t>(hi) << 32 | static_cast<uint64_t>(lo)) >> (shift & 31u));
+#endif
+}
+
 __device__ __forceinline__ float f16_bits_to_f32(uint16_t b) {
 #if defined(__HIPCC__) || defined(HIX2_RDNA)
     return static_cast<float>(__builtin_bit_cast(_Float16, b));

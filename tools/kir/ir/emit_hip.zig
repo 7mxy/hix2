@@ -52,6 +52,8 @@ fn storageCppType(dtype: ast.DType) []const u8 {
         .i32 => "int32_t",
         .u32 => "uint32_t",
         .bool => "bool",
+        .vec4_u32 => "uint4",
+        .vec4_f32 => "float4",
     };
 }
 
@@ -61,8 +63,219 @@ fn computeCppType(dtype: ast.DType) []const u8 {
         .i32 => "int32_t",
         .u32 => "uint32_t",
         .bool => "bool",
+        .vec4_u32 => "uint4",
+        .vec4_f32 => "float4",
         .f16 => unreachable,
     };
+}
+
+fn vec4LaneSuffix(lane: u8) []const u8 {
+    return switch (lane) {
+        0 => "x",
+        1 => "y",
+        2 => "z",
+        3 => "w",
+        else => unreachable,
+    };
+}
+
+fn emitSharedWaveK1Helpers(buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    try buf.appendSlice(allocator,
+        \\template <typename VecT, typename ScalarT>
+        \\__device__ __forceinline__ VecT kir_ir_load_vec4_cached(G_CPTR(ScalarT) p, uint32_t idx) {
+        \\    return reinterpret_cast<G_CPTR(VecT)>(p)[idx];
+        \\}
+        \\
+        \\template <typename VecT, typename ScalarT>
+        \\__device__ __forceinline__ VecT kir_ir_load_vec4_nt(G_CPTR(ScalarT) p, uint32_t idx) {
+        \\    G_CPTR(VecT) vp = reinterpret_cast<G_CPTR(VecT)>(p);
+        \\    if constexpr (hix2_kir::kTargetArch.has_mall()) {
+        \\        return __builtin_nontemporal_load(&vp[idx]);
+        \\    }
+        \\    return vp[idx];
+        \\}
+        \\
+        \\template <typename VecT, typename ScalarT>
+        \\__device__ __forceinline__ VecT kir_ir_load_vec4_dlc(G_CPTR(ScalarT) p, uint32_t idx) {
+        \\    G_CPTR(VecT) vp = reinterpret_cast<G_CPTR(VecT)>(p);
+        \\    if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) {
+        \\        return __builtin_nontemporal_load(&vp[idx]);
+        \\    }
+        \\    return vp[idx];
+        \\}
+        \\
+        \\template <typename VecT, typename ScalarT>
+        \\__device__ __forceinline__ void kir_ir_store_vec4_cached(G_PTR(ScalarT) p, uint32_t idx, VecT v) {
+        \\    reinterpret_cast<G_PTR(VecT)>(p)[idx] = v;
+        \\}
+        \\
+        \\template <typename VecT, typename ScalarT>
+        \\__device__ __forceinline__ void kir_ir_store_vec4_nt(G_PTR(ScalarT) p, uint32_t idx, VecT v) {
+        \\    G_PTR(VecT) vp = reinterpret_cast<G_PTR(VecT)>(p);
+        \\    __builtin_nontemporal_store(v, &vp[idx]);
+        \\}
+        \\
+        \\__device__ __forceinline__ int32_t kir_ir_dot4_i8(uint32_t a, uint32_t b, int32_t acc) {
+        \\    return hix2_kir::kir_dot4_i8(a, b, acc);
+        \\}
+        \\
+        \\__device__ __forceinline__ float kir_ir_dot2_f16(uint32_t a, uint32_t b, float acc) {
+        \\    const float a0 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(a & 0xFFFFu));
+        \\    const float a1 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(a >> 16));
+        \\    const float b0 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(b & 0xFFFFu));
+        \\    const float b1 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(b >> 16));
+        \\    return fmaf(a1, b1, fmaf(a0, b0, acc));
+        \\}
+        \\
+        \\__device__ __forceinline__ uint32_t kir_ir_bfe_u32(uint32_t val, uint32_t offset, uint32_t bits) {
+        \\    if (bits == 0u || offset >= 32u) return 0u;
+        \\    const uint32_t shifted = val >> offset;
+        \\    if (bits >= 32u) return shifted;
+        \\    return shifted & ((1u << bits) - 1u);
+        \\}
+        \\
+        \\__device__ __forceinline__ int32_t kir_ir_bfe_i32(int32_t val, uint32_t offset, uint32_t bits) {
+        \\    if (bits == 0u || offset >= 32u) return 0;
+        \\    const uint32_t rem = 32u - offset;
+        \\    const uint32_t w = (bits > rem) ? rem : bits;
+        \\    const uint32_t sh = 32u - w;
+        \\    return static_cast<int32_t>((static_cast<uint32_t>(val) >> offset) << sh) >> sh;
+        \\}
+        \\
+        \\__device__ __forceinline__ uint32_t kir_ir_byte_perm_lane(uint32_t a, uint32_t b, uint32_t sel) {
+        \\    const uint32_t s = sel & 0xFFu;
+        \\    if (s < 4u) return (b >> (s * 8u)) & 0xFFu;
+        \\    if (s < 8u) return (a >> ((s - 4u) * 8u)) & 0xFFu;
+        \\    if (s == 8u) return (b & 0x00008000u) ? 0xFFu : 0x00u;
+        \\    if (s == 9u) return (b & 0x80000000u) ? 0xFFu : 0x00u;
+        \\    if (s == 10u) return (a & 0x00008000u) ? 0xFFu : 0x00u;
+        \\    if (s == 11u) return (a & 0x80000000u) ? 0xFFu : 0x00u;
+        \\    if (s == 12u) return 0x00u;
+        \\    return 0xFFu;
+        \\}
+        \\
+        \\__device__ __forceinline__ uint32_t kir_ir_byte_perm(uint32_t a, uint32_t b, uint32_t sel) {
+        \\    const uint32_t r0 = kir_ir_byte_perm_lane(a, b, sel >> 0);
+        \\    const uint32_t r1 = kir_ir_byte_perm_lane(a, b, sel >> 8);
+        \\    const uint32_t r2 = kir_ir_byte_perm_lane(a, b, sel >> 16);
+        \\    const uint32_t r3 = kir_ir_byte_perm_lane(a, b, sel >> 24);
+        \\    return r0 | (r1 << 8) | (r2 << 16) | (r3 << 24);
+        \\}
+        \\
+        \\__device__ __forceinline__ uint32_t kir_ir_atomic_add_u32_g(G_PTR(uint32_t) p, uint32_t idx, uint32_t v) {
+        \\    return atomicAdd(reinterpret_cast<unsigned int*>(p + idx), static_cast<unsigned int>(v));
+        \\}
+        \\__device__ __forceinline__ int32_t kir_ir_atomic_add_i32_g(G_PTR(int32_t) p, uint32_t idx, int32_t v) {
+        \\    return atomicAdd(reinterpret_cast<int*>(p + idx), static_cast<int>(v));
+        \\}
+        \\__device__ __forceinline__ uint32_t kir_ir_atomic_min_u32_g(G_PTR(uint32_t) p, uint32_t idx, uint32_t v) {
+        \\    return atomicMin(reinterpret_cast<unsigned int*>(p + idx), static_cast<unsigned int>(v));
+        \\}
+        \\__device__ __forceinline__ int32_t kir_ir_atomic_min_i32_g(G_PTR(int32_t) p, uint32_t idx, int32_t v) {
+        \\    return atomicMin(reinterpret_cast<int*>(p + idx), static_cast<int>(v));
+        \\}
+        \\__device__ __forceinline__ uint32_t kir_ir_atomic_max_u32_g(G_PTR(uint32_t) p, uint32_t idx, uint32_t v) {
+        \\    return atomicMax(reinterpret_cast<unsigned int*>(p + idx), static_cast<unsigned int>(v));
+        \\}
+        \\__device__ __forceinline__ int32_t kir_ir_atomic_max_i32_g(G_PTR(int32_t) p, uint32_t idx, int32_t v) {
+        \\    return atomicMax(reinterpret_cast<int*>(p + idx), static_cast<int>(v));
+        \\}
+        \\
+        \\template <uint32_t N>
+        \\__device__ __forceinline__ uint32_t kir_ir_atomic_add_u32_lds(uint32_t (&arr)[N], uint32_t idx, uint32_t v) {
+        \\    return (idx < N) ? atomicAdd(reinterpret_cast<unsigned int*>(&arr[idx]), static_cast<unsigned int>(v)) : 0u;
+        \\}
+        \\template <uint32_t N>
+        \\__device__ __forceinline__ int32_t kir_ir_atomic_add_i32_lds(int32_t (&arr)[N], uint32_t idx, int32_t v) {
+        \\    return (idx < N) ? atomicAdd(reinterpret_cast<int*>(&arr[idx]), static_cast<int>(v)) : 0;
+        \\}
+        \\template <uint32_t N>
+        \\__device__ __forceinline__ uint32_t kir_ir_atomic_min_u32_lds(uint32_t (&arr)[N], uint32_t idx, uint32_t v) {
+        \\    return (idx < N) ? atomicMin(reinterpret_cast<unsigned int*>(&arr[idx]), static_cast<unsigned int>(v)) : 0u;
+        \\}
+        \\template <uint32_t N>
+        \\__device__ __forceinline__ int32_t kir_ir_atomic_min_i32_lds(int32_t (&arr)[N], uint32_t idx, int32_t v) {
+        \\    return (idx < N) ? atomicMin(reinterpret_cast<int*>(&arr[idx]), static_cast<int>(v)) : 0;
+        \\}
+        \\template <uint32_t N>
+        \\__device__ __forceinline__ uint32_t kir_ir_atomic_max_u32_lds(uint32_t (&arr)[N], uint32_t idx, uint32_t v) {
+        \\    return (idx < N) ? atomicMax(reinterpret_cast<unsigned int*>(&arr[idx]), static_cast<unsigned int>(v)) : 0u;
+        \\}
+        \\template <uint32_t N>
+        \\__device__ __forceinline__ int32_t kir_ir_atomic_max_i32_lds(int32_t (&arr)[N], uint32_t idx, int32_t v) {
+        \\    return (idx < N) ? atomicMax(reinterpret_cast<int*>(&arr[idx]), static_cast<int>(v)) : 0;
+        \\}
+        \\
+        \\__device__ __forceinline__ bool kir_ir_tile_in_bounds(uint32_t count, uint32_t off, uint32_t stride) {
+        \\    return stride >= 16u && count >= 16u && off <= count - 16u && ((count - 16u - off) / stride) >= 15u;
+        \\}
+        \\
+        \\__device__ __forceinline__ void kir_ir_wmma_16x16_f16(
+        \\    const uint16_t* a_lds, uint32_t a_count, uint32_t a_off, uint32_t a_stride,
+        \\    const uint16_t* b_lds, uint32_t b_count, uint32_t b_off, uint32_t b_stride,
+        \\    const float* c_lds, uint32_t c_count, uint32_t c_off, uint32_t c_stride,
+        \\    float* out_lds, uint32_t out_count, uint32_t out_off, uint32_t out_stride) {
+        \\    if (!kir_ir_tile_in_bounds(a_count, a_off, a_stride) ||
+        \\        !kir_ir_tile_in_bounds(b_count, b_off, b_stride) ||
+        \\        !kir_ir_tile_in_bounds(c_count, c_off, c_stride) ||
+        \\        !kir_ir_tile_in_bounds(out_count, out_off, out_stride)) {
+        \\        return;
+        \\    }
+        \\    const uint32_t lane = kir_ir_linear_tid() & 31u;
+        \\    float acc[8];
+        \\    for (uint32_t e = 0u; e < 8u; ++e) {
+        \\        const uint32_t flat = lane * 8u + e;
+        \\        const uint32_t m = flat >> 4;
+        \\        const uint32_t n = flat & 15u;
+        \\        float sum = c_lds[c_off + m * c_stride + n];
+        \\        for (uint32_t k = 0u; k < 16u; ++k) {
+        \\            const float av = hix2_kir::f16_bits_to_f32(a_lds[a_off + m * a_stride + k]);
+        \\            const float bv = hix2_kir::f16_bits_to_f32(b_lds[b_off + k * b_stride + n]);
+        \\            sum = fmaf(av, bv, sum);
+        \\        }
+        \\        acc[e] = sum;
+        \\    }
+        \\    __syncthreads();
+        \\    for (uint32_t e = 0u; e < 8u; ++e) {
+        \\        const uint32_t flat = lane * 8u + e;
+        \\        const uint32_t m = flat >> 4;
+        \\        const uint32_t n = flat & 15u;
+        \\        out_lds[out_off + m * out_stride + n] = acc[e];
+        \\    }
+        \\}
+        \\
+        \\__device__ __forceinline__ void kir_ir_fwht_128(float* lds, uint32_t lds_count, uint32_t off) {
+        \\    if (lds_count < 128u || off > lds_count - 128u) return;
+        \\    const uint32_t lane = kir_ir_linear_tid() & 31u;
+        \\    const uint32_t base = off + lane * 4u;
+        \\    float x0 = lds[base + 0u];
+        \\    float x1 = lds[base + 1u];
+        \\    float x2 = lds[base + 2u];
+        \\    float x3 = lds[base + 3u];
+        \\    float a0 = x0 + x1, a1 = x0 - x1, a2 = x2 + x3, a3 = x2 - x3;
+        \\    x0 = a0 + a2; x1 = a1 + a3; x2 = a0 - a2; x3 = a1 - a3;
+        \\    for (uint32_t s = 0u; s < 5u; ++s) {
+        \\        const float sign = ((lane >> s) & 1u) ? -1.0f : 1.0f;
+        \\        float p0, p1, p2, p3;
+        \\        switch (s) {
+        \\            case 0u: p0 = hix2_kir::shfl_xor_f32<1>(x0); p1 = hix2_kir::shfl_xor_f32<1>(x1); p2 = hix2_kir::shfl_xor_f32<1>(x2); p3 = hix2_kir::shfl_xor_f32<1>(x3); break;
+        \\            case 1u: p0 = hix2_kir::shfl_xor_f32<2>(x0); p1 = hix2_kir::shfl_xor_f32<2>(x1); p2 = hix2_kir::shfl_xor_f32<2>(x2); p3 = hix2_kir::shfl_xor_f32<2>(x3); break;
+        \\            case 2u: p0 = hix2_kir::shfl_xor_f32<4>(x0); p1 = hix2_kir::shfl_xor_f32<4>(x1); p2 = hix2_kir::shfl_xor_f32<4>(x2); p3 = hix2_kir::shfl_xor_f32<4>(x3); break;
+        \\            case 3u: p0 = hix2_kir::shfl_xor_f32<8>(x0); p1 = hix2_kir::shfl_xor_f32<8>(x1); p2 = hix2_kir::shfl_xor_f32<8>(x2); p3 = hix2_kir::shfl_xor_f32<8>(x3); break;
+        \\            default: p0 = hix2_kir::shfl_xor_f32<16>(x0); p1 = hix2_kir::shfl_xor_f32<16>(x1); p2 = hix2_kir::shfl_xor_f32<16>(x2); p3 = hix2_kir::shfl_xor_f32<16>(x3); break;
+        \\        }
+        \\        x0 = p0 + sign * x0;
+        \\        x1 = p1 + sign * x1;
+        \\        x2 = p2 + sign * x2;
+        \\        x3 = p3 + sign * x3;
+        \\    }
+        \\    lds[base + 0u] = x0;
+        \\    lds[base + 1u] = x1;
+        \\    lds[base + 2u] = x2;
+        \\    lds[base + 3u] = x3;
+        \\}
+        \\
+    );
 }
 
 fn isConstInBounds(k: *const ast.Kernel, idx: ast.ExprId, count: u32) bool {
@@ -79,6 +292,7 @@ pub fn emitPreamble(buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void
         \\// GENERATED BY tools/kir/ir/emit_hip.zig — DO NOT EDIT.
         \\// Wave32 HIP lowering targeting hix2_kir_{math,reduce,norm,sched}.h + kTargetArch.
         \\#include "hix2_kir_math.h"
+        \\#include "hix2_kir_mma.h"
         \\#include "hix2_kir_reduce.h"
         \\#include "hix2_kir_norm.h"
         \\#include "hix2_kir_sched.h"
@@ -120,6 +334,9 @@ pub fn emitPreamble(buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void
         \\    return p[idx];
         \\}
         \\
+    );
+    try emitSharedWaveK1Helpers(buf, allocator);
+    try buf.appendSlice(allocator,
         \\} // namespace hix2_kir_ir
         \\
         \\
@@ -213,6 +430,101 @@ fn emitExpr(k: *const ast.Kernel, id: ast.ExprId, buf: *std.ArrayList(u8), alloc
         .wave_id => try buf.appendSlice(allocator, "(hix2_kir_ir::kir_ir_linear_tid() >> 5)"),
         .block_id => |d| try appendFmt(buf, allocator, "static_cast<uint32_t>(blockIdx.{s})", .{d.suffix()}),
         .load_global => |lg| try emitLoadGlobal(k, lg.param, lg.index, lg.cache_policy, buf, allocator),
+        .load_global_vec4 => |lg| {
+            const p = k.params[lg.param];
+            const fn_name = switch (lg.cache_policy) {
+                .cached => "hix2_kir_ir::kir_ir_load_vec4_cached",
+                .nontemporal => "hix2_kir_ir::kir_ir_load_vec4_nt",
+                .dlc => "hix2_kir_ir::kir_ir_load_vec4_dlc",
+            };
+            const vec_ty = if (p.dtype == .f32) "float4" else "uint4";
+            try appendFmt(buf, allocator, "{s}<{s}, {s}>({s}, static_cast<uint32_t>(", .{ fn_name, vec_ty, storageCppType(p.dtype), p.name });
+            try emitExpr(k, lg.index, buf, allocator);
+            try buf.appendSlice(allocator, "))");
+        },
+        .vec4_extract => |ve| {
+            try buf.append(allocator, '(');
+            try emitExpr(k, ve.value, buf, allocator);
+            try appendFmt(buf, allocator, ").{s}", .{vec4LaneSuffix(ve.lane)});
+        },
+        .vec4_pack => |vp| {
+            const ty = try k.exprType(vp.x);
+            const maker = if (ty == .f32) "make_float4" else "make_uint4";
+            try appendFmt(buf, allocator, "{s}(", .{maker});
+            try emitExpr(k, vp.x, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, vp.y, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, vp.z, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, vp.w, buf, allocator);
+            try buf.append(allocator, ')');
+        },
+        .atomic_global => |ag| {
+            const p = k.params[ag.param];
+            const ty_suf = if (p.dtype == .i32) "i32" else "u32";
+            const op_name = @tagName(ag.op);
+            try appendFmt(buf, allocator, "hix2_kir_ir::kir_ir_atomic_{s}_{s}_g({s}, static_cast<uint32_t>(", .{ op_name, ty_suf, p.name });
+            try emitExpr(k, ag.index, buf, allocator);
+            try buf.appendSlice(allocator, "), ");
+            try emitExpr(k, ag.value, buf, allocator);
+            try buf.append(allocator, ')');
+        },
+        .atomic_lds => |al| {
+            const d = k.lds[al.lds];
+            const ty_suf = if (d.dtype == .i32) "i32" else "u32";
+            const op_name = @tagName(al.op);
+            try appendFmt(buf, allocator, "hix2_kir_ir::kir_ir_atomic_{s}_{s}_lds({s}, static_cast<uint32_t>(", .{ op_name, ty_suf, d.name });
+            try emitExpr(k, al.index, buf, allocator);
+            try buf.appendSlice(allocator, "), ");
+            try emitExpr(k, al.value, buf, allocator);
+            try buf.append(allocator, ')');
+        },
+        .dot4_i8 => |d4| {
+            try buf.appendSlice(allocator, "hix2_kir_ir::kir_ir_dot4_i8(");
+            try emitExpr(k, d4.a, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, d4.b, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, d4.acc, buf, allocator);
+            try buf.append(allocator, ')');
+        },
+        .dot2_f16 => |d2| {
+            try buf.appendSlice(allocator, "hix2_kir_ir::kir_ir_dot2_f16(");
+            try emitExpr(k, d2.a, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, d2.b, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, d2.acc, buf, allocator);
+            try buf.append(allocator, ')');
+        },
+        .bfe_u32 => |b| {
+            try buf.appendSlice(allocator, "hix2_kir_ir::kir_ir_bfe_u32(");
+            try emitExpr(k, b.value, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, b.offset, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, b.bits, buf, allocator);
+            try buf.append(allocator, ')');
+        },
+        .bfe_i32 => |b| {
+            try buf.appendSlice(allocator, "hix2_kir_ir::kir_ir_bfe_i32(");
+            try emitExpr(k, b.value, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, b.offset, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, b.bits, buf, allocator);
+            try buf.append(allocator, ')');
+        },
+        .byte_perm => |bp| {
+            try buf.appendSlice(allocator, "hix2_kir_ir::kir_ir_byte_perm(");
+            try emitExpr(k, bp.a, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, bp.b, buf, allocator);
+            try buf.appendSlice(allocator, ", ");
+            try emitExpr(k, bp.sel, buf, allocator);
+            try buf.append(allocator, ')');
+        },
         .load_lds => |ll| {
             const d = k.lds[ll.lds];
             const safe = !isConstInBounds(k, ll.index, d.count);
@@ -234,7 +546,7 @@ fn emitExpr(k: *const ast.Kernel, id: ast.ExprId, buf: *std.ArrayList(u8), alloc
                     .u32 => "0u",
                     .i32 => "0",
                     .bool => "false",
-                    .f16 => unreachable,
+                    .f16, .vec4_u32, .vec4_f32 => unreachable,
                 };
                 try appendFmt(buf, allocator, "hix2_kir_ir::kir_ir_load_lds({s}, static_cast<uint32_t>(", .{d.name});
                 try emitExpr(k, ll.index, buf, allocator);
@@ -360,6 +672,46 @@ fn emitStmts(k: *const ast.Kernel, stmts: []const ast.StmtId, depth: usize, buf:
                 try appendIndent(buf, allocator, depth);
                 try emitStoreGlobal(k, sg.param, sg.index, sg.value, sg.cache_policy, buf, allocator);
             },
+            .store_global_vec4 => |sg| {
+                const p = k.params[sg.param];
+                const vec_ty = if (p.dtype == .f32) "float4" else "uint4";
+                const fn_name = switch (sg.cache_policy) {
+                    .cached => "hix2_kir_ir::kir_ir_store_vec4_cached",
+                    .nontemporal, .dlc => "hix2_kir_ir::kir_ir_store_vec4_nt",
+                };
+                try appendIndent(buf, allocator, depth);
+                try appendFmt(buf, allocator, "{s}<{s}, {s}>({s}, static_cast<uint32_t>(", .{ fn_name, vec_ty, storageCppType(p.dtype), p.name });
+                try emitExpr(k, sg.index, buf, allocator);
+                try buf.appendSlice(allocator, "), ");
+                try emitExpr(k, sg.value, buf, allocator);
+                try buf.appendSlice(allocator, ");\n");
+            },
+            .wmma_16x16_f16 => |wm| {
+                try appendIndent(buf, allocator, depth);
+                try appendFmt(buf, allocator, "hix2_kir_ir::kir_ir_wmma_16x16_f16({s}, {d}u, static_cast<uint32_t>(", .{ k.lds[wm.a_lds].name, k.lds[wm.a_lds].count });
+                try emitExpr(k, wm.a_off, buf, allocator);
+                try buf.appendSlice(allocator, "), static_cast<uint32_t>(");
+                try emitExpr(k, wm.a_stride, buf, allocator);
+                try appendFmt(buf, allocator, "), {s}, {d}u, static_cast<uint32_t>(", .{ k.lds[wm.b_lds].name, k.lds[wm.b_lds].count });
+                try emitExpr(k, wm.b_off, buf, allocator);
+                try buf.appendSlice(allocator, "), static_cast<uint32_t>(");
+                try emitExpr(k, wm.b_stride, buf, allocator);
+                try appendFmt(buf, allocator, "), {s}, {d}u, static_cast<uint32_t>(", .{ k.lds[wm.c_lds].name, k.lds[wm.c_lds].count });
+                try emitExpr(k, wm.c_off, buf, allocator);
+                try buf.appendSlice(allocator, "), static_cast<uint32_t>(");
+                try emitExpr(k, wm.c_stride, buf, allocator);
+                try appendFmt(buf, allocator, "), {s}, {d}u, static_cast<uint32_t>(", .{ k.lds[wm.out_lds].name, k.lds[wm.out_lds].count });
+                try emitExpr(k, wm.out_off, buf, allocator);
+                try buf.appendSlice(allocator, "), static_cast<uint32_t>(");
+                try emitExpr(k, wm.out_stride, buf, allocator);
+                try buf.appendSlice(allocator, "));\n");
+            },
+            .fwht_128 => |fw| {
+                try appendIndent(buf, allocator, depth);
+                try appendFmt(buf, allocator, "hix2_kir_ir::kir_ir_fwht_128({s}, {d}u, static_cast<uint32_t>(", .{ k.lds[fw.lds].name, k.lds[fw.lds].count });
+                try emitExpr(k, fw.offset, buf, allocator);
+                try buf.appendSlice(allocator, "));\n");
+            },
             .store_lds => |sl| {
                 const d = k.lds[sl.lds];
                 const safe = !isConstInBounds(k, sl.index, d.count);
@@ -472,7 +824,11 @@ pub fn emitKernel(k: *const ast.Kernel, buf: *std.ArrayList(u8), allocator: std.
     try buf.appendSlice(allocator, ") {\n");
 
     for (k.lds) |d| {
-        try appendFmt(buf, allocator, "    __shared__ {s} {s}[{d}];\n", .{ storageCppType(d.dtype), d.name, d.count });
+        if (d.align_bytes > 0) {
+            try appendFmt(buf, allocator, "    __align__({d}) __shared__ {s} {s}[{d}];\n", .{ d.align_bytes, storageCppType(d.dtype), d.name, d.count });
+        } else {
+            try appendFmt(buf, allocator, "    __shared__ {s} {s}[{d}];\n", .{ storageCppType(d.dtype), d.name, d.count });
+        }
     }
     for (k.params, 0..) |_, idx| {
         if (!k.isParamUsed(@intCast(idx))) {
@@ -491,24 +847,27 @@ pub const TargetArch = struct {
     wave_size: u32 = 32,
     lds_per_cu_bytes: u32 = 65536,
     l3_infinity_cache_mb: u32,
+    has_dot4_i8: bool = true,
+    has_dot2_f16: bool = true,
+    has_wmma_f16: bool = false,
 
     pub fn hasMall(self: TargetArch) bool {
         return self.l3_infinity_cache_mb > 0;
     }
 
-    pub const gfx1010: TargetArch = .{ .name = "gfx1010", .l3_infinity_cache_mb = 0 };
-    pub const gfx1011: TargetArch = .{ .name = "gfx1011", .l3_infinity_cache_mb = 0 };
-    pub const gfx1012: TargetArch = .{ .name = "gfx1012", .l3_infinity_cache_mb = 0 };
-    pub const gfx1030: TargetArch = .{ .name = "gfx1030", .l3_infinity_cache_mb = 128 };
-    pub const gfx1031: TargetArch = .{ .name = "gfx1031", .l3_infinity_cache_mb = 96 };
-    pub const gfx1100: TargetArch = .{ .name = "gfx1100", .l3_infinity_cache_mb = 96 };
-    pub const gfx1101: TargetArch = .{ .name = "gfx1101", .l3_infinity_cache_mb = 64 };
-    pub const gfx1102: TargetArch = .{ .name = "gfx1102", .l3_infinity_cache_mb = 32 };
-    pub const gfx1103: TargetArch = .{ .name = "gfx1103", .l3_infinity_cache_mb = 0 };
-    pub const gfx1150: TargetArch = .{ .name = "gfx1150", .l3_infinity_cache_mb = 0 };
-    pub const gfx1151: TargetArch = .{ .name = "gfx1151", .l3_infinity_cache_mb = 32 };
-    pub const gfx1200: TargetArch = .{ .name = "gfx1200", .l3_infinity_cache_mb = 32 };
-    pub const gfx1201: TargetArch = .{ .name = "gfx1201", .l3_infinity_cache_mb = 64 };
+    pub const gfx1010: TargetArch = .{ .name = "gfx1010", .l3_infinity_cache_mb = 0, .has_dot4_i8 = false, .has_dot2_f16 = false, .has_wmma_f16 = false };
+    pub const gfx1011: TargetArch = .{ .name = "gfx1011", .l3_infinity_cache_mb = 0, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = false };
+    pub const gfx1012: TargetArch = .{ .name = "gfx1012", .l3_infinity_cache_mb = 0, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = false };
+    pub const gfx1030: TargetArch = .{ .name = "gfx1030", .l3_infinity_cache_mb = 128, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = false };
+    pub const gfx1031: TargetArch = .{ .name = "gfx1031", .l3_infinity_cache_mb = 96, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = false };
+    pub const gfx1100: TargetArch = .{ .name = "gfx1100", .l3_infinity_cache_mb = 96, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = true };
+    pub const gfx1101: TargetArch = .{ .name = "gfx1101", .l3_infinity_cache_mb = 64, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = true };
+    pub const gfx1102: TargetArch = .{ .name = "gfx1102", .l3_infinity_cache_mb = 32, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = true };
+    pub const gfx1103: TargetArch = .{ .name = "gfx1103", .l3_infinity_cache_mb = 0, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = true };
+    pub const gfx1150: TargetArch = .{ .name = "gfx1150", .l3_infinity_cache_mb = 0, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = true };
+    pub const gfx1151: TargetArch = .{ .name = "gfx1151", .l3_infinity_cache_mb = 32, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = true };
+    pub const gfx1200: TargetArch = .{ .name = "gfx1200", .l3_infinity_cache_mb = 32, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = true };
+    pub const gfx1201: TargetArch = .{ .name = "gfx1201", .l3_infinity_cache_mb = 64, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = true };
 };
 
 pub const Options = struct {
@@ -549,11 +908,14 @@ pub fn emitStandalonePreambleForTarget(buf: *std.ArrayList(u8), allocator: std.m
         \\    uint32_t wave_size;
         \\    uint32_t lds_per_cu_bytes;
         \\    uint32_t l3_infinity_cache_mb;
+        \\    bool has_dot4_i8;
+        \\    bool has_dot2_f16;
+        \\    bool has_wmma_f16;
         \\    constexpr bool has_mall() const {{ return l3_infinity_cache_mb > 0u; }}
         \\}};
-        \\inline constexpr TargetArch kTargetArch{{{d}u, {d}u, {d}u}};
+        \\inline constexpr TargetArch kTargetArch{{{d}u, {d}u, {d}u, {}, {}, {}}};
         \\
-    , .{ target.name, target.wave_size, target.lds_per_cu_bytes, target.l3_infinity_cache_mb });
+    , .{ target.name, target.wave_size, target.lds_per_cu_bytes, target.l3_infinity_cache_mb, target.has_dot4_i8, target.has_dot2_f16, target.has_wmma_f16 });
     try buf.appendSlice(allocator,
         \\
         \\__device__ __forceinline__ float f16_bits_to_f32(uint16_t b) {
@@ -610,6 +972,17 @@ pub fn emitStandalonePreambleForTarget(buf: *std.ArrayList(u8), allocator: std.m
         \\    return 1.0f / (1.0f + hw_exp2_f32(-x * kLog2e));
         \\}
         \\
+        \\__device__ __forceinline__ int32_t kir_dot4_i8(uint32_t a, uint32_t b, int32_t c) {
+        \\    int32_t acc = c;
+        \\    #pragma unroll
+        \\    for (int i = 0; i < 4; ++i) {
+        \\        const int8_t sa = static_cast<int8_t>((a >> (i * 8)) & 0xFFu);
+        \\        const int8_t sb = static_cast<int8_t>((b >> (i * 8)) & 0xFFu);
+        \\        acc += static_cast<int32_t>(sa) * static_cast<int32_t>(sb);
+        \\    }
+        \\    return acc;
+        \\}
+        \\
         \\__device__ __forceinline__ float silu_f32(float x) {
         \\    return x * sigmoid_f32(x);
         \\}
@@ -653,6 +1026,9 @@ pub fn emitStandalonePreambleForTarget(buf: *std.ArrayList(u8), allocator: std.m
         \\    return p[idx];
         \\}
         \\
+    );
+    try emitSharedWaveK1Helpers(buf, allocator);
+    try buf.appendSlice(allocator,
         \\} // namespace hix2_kir_ir
         \\
         \\

@@ -23,6 +23,9 @@ pub const spirv_magic: u32 = 0x07230203;
 pub const spirv_version_1_6: u32 = 0x00010600;
 pub const spv_ext_psb = "SPV_KHR_physical_storage_buffer";
 pub const spv_ext_16bit_storage = "SPV_KHR_16bit_storage";
+pub const spv_ext_int_dot = "SPV_KHR_integer_dot_product";
+pub const spv_ext_coop_mat = "SPV_KHR_cooperative_matrix";
+pub const spv_ext_vulkan_mm = "SPV_KHR_vulkan_memory_model";
 
 // Core SPIR-V opcodes (verified against unified1 spirv.core.grammar.json).
 const Op = struct {
@@ -58,6 +61,7 @@ const Op = struct {
     const load: u16 = 61;
     const store: u16 = 62;
     const access_chain: u16 = 65;
+    const composite_construct: u16 = 80;
     const composite_extract: u16 = 81;
 
     const convert_f_to_u: u16 = 109;
@@ -85,6 +89,7 @@ const Op = struct {
 
     const logical_equal: u16 = 164;
     const logical_not_equal: u16 = 165;
+    const logical_and: u16 = 167;
     const select: u16 = 169;
 
     const i_equal: u16 = 170;
@@ -111,8 +116,15 @@ const Op = struct {
     const bitwise_or: u16 = 197;
     const bitwise_xor: u16 = 198;
     const bitwise_and: u16 = 199;
+    const bit_field_s_extract: u16 = 202;
+    const bit_field_u_extract: u16 = 203;
 
     const control_barrier: u16 = 224;
+    const atomic_i_add: u16 = 234;
+    const atomic_s_min: u16 = 236;
+    const atomic_u_min: u16 = 237;
+    const atomic_s_max: u16 = 238;
+    const atomic_u_max: u16 = 239;
     const phi: u16 = 245;
     const loop_merge: u16 = 246;
     const selection_merge: u16 = 247;
@@ -129,6 +141,11 @@ const Op = struct {
     const group_non_uniform_shuffle_xor: u16 = 346;
     const group_non_uniform_f_add: u16 = 350;
     const group_non_uniform_f_max: u16 = 358;
+    const s_dot: u16 = 4450;
+    const type_coop_matrix_khr: u16 = 4456;
+    const coop_matrix_load_khr: u16 = 4457;
+    const coop_matrix_store_khr: u16 = 4458;
+    const coop_matrix_mul_add_khr: u16 = 4459;
 };
 
 const Cap = struct {
@@ -140,7 +157,22 @@ const Cap = struct {
     const group_non_uniform_shuffle: u32 = 65;
     const storage_buffer_16bit_access: u32 = 4433;
     const storage_push_constant_16: u32 = 4435;
+    const vulkan_memory_model: u32 = 5345;
+    const vulkan_memory_model_device_scope: u32 = 5346;
     const physical_storage_buffer_addresses: u32 = 5347;
+    const dot_product_input_4x8_bit_packed: u32 = 6018;
+    const dot_product: u32 = 6019;
+    const cooperative_matrix_khr: u32 = 6022;
+};
+
+const CoopMatUse = struct {
+    const matrix_a: u32 = 0;
+    const matrix_b: u32 = 1;
+    const accumulator: u32 = 2;
+};
+
+const CoopMatLayout = struct {
+    const row_major: u32 = 0;
 };
 
 const AddrModel = struct {
@@ -149,6 +181,7 @@ const AddrModel = struct {
 
 const MemModel = struct {
     const glsl450: u32 = 1;
+    const vulkan: u32 = 3;
 };
 
 const ExecModel = struct {
@@ -181,6 +214,7 @@ const BuiltIn = struct {
 };
 
 const Scope = struct {
+    const device: u32 = 1;
     const workgroup: u32 = 2;
     const subgroup: u32 = 3;
 };
@@ -204,7 +238,9 @@ const Glsl = struct {
     const tanh: u32 = 21;
     const exp: u32 = 27;
     const inverse_sqrt: u32 = 32;
+    const u_min: u32 = 38;
     const fma: u32 = 50;
+    const unpack_half_2x16: u32 = 62;
 };
 
 const SpvVal = struct {
@@ -293,6 +329,12 @@ const ReachableUsage = struct {
     need_gnu: bool = false,
     need_gnu_arith: bool = false,
     need_gnu_shuffle: bool = false,
+    need_vec4_u32: bool = false,
+    need_vec4_f32: bool = false,
+    need_dot4_i8: bool = false,
+    need_dot2_f16: bool = false,
+    need_coop_mat: bool = false,
+    need_atomic_device: bool = false,
 
     fn scanExpr(self: *ReachableUsage, k: *const ast.Kernel, id: ast.ExprId, visited: []bool) void {
         if (id >= k.exprs.len or visited[id]) return;
@@ -324,7 +366,58 @@ const ReachableUsage = struct {
                 self.scanExpr(k, sh.value, visited);
             },
             .load_global => |lg| self.scanExpr(k, lg.index, visited),
+            .load_global_vec4 => |lg| {
+                if (lg.param < k.params.len) {
+                    if (k.params[lg.param].dtype == .f32) self.need_vec4_f32 = true else self.need_vec4_u32 = true;
+                }
+                self.scanExpr(k, lg.index, visited);
+            },
+            .vec4_extract => |ve| self.scanExpr(k, ve.value, visited),
+            .vec4_pack => |vp| {
+                const ty = k.exprType(vp.x) catch .u32;
+                if (ty == .f32) self.need_vec4_f32 = true else self.need_vec4_u32 = true;
+                self.scanExpr(k, vp.x, visited);
+                self.scanExpr(k, vp.y, visited);
+                self.scanExpr(k, vp.z, visited);
+                self.scanExpr(k, vp.w, visited);
+            },
             .load_lds => |ll| self.scanExpr(k, ll.index, visited),
+            .atomic_global => |ag| {
+                self.need_atomic_device = true;
+                self.scanExpr(k, ag.index, visited);
+                self.scanExpr(k, ag.value, visited);
+            },
+            .atomic_lds => |al| {
+                self.scanExpr(k, al.index, visited);
+                self.scanExpr(k, al.value, visited);
+            },
+            .dot4_i8 => |d4| {
+                self.need_dot4_i8 = true;
+                self.scanExpr(k, d4.a, visited);
+                self.scanExpr(k, d4.b, visited);
+                self.scanExpr(k, d4.acc, visited);
+            },
+            .dot2_f16 => |d2| {
+                self.need_dot2_f16 = true;
+                self.scanExpr(k, d2.a, visited);
+                self.scanExpr(k, d2.b, visited);
+                self.scanExpr(k, d2.acc, visited);
+            },
+            .bfe_u32 => |b| {
+                self.scanExpr(k, b.value, visited);
+                self.scanExpr(k, b.offset, visited);
+                self.scanExpr(k, b.bits, visited);
+            },
+            .bfe_i32 => |b| {
+                self.scanExpr(k, b.value, visited);
+                self.scanExpr(k, b.offset, visited);
+                self.scanExpr(k, b.bits, visited);
+            },
+            .byte_perm => |bp| {
+                self.scanExpr(k, bp.a, visited);
+                self.scanExpr(k, bp.b, visited);
+                self.scanExpr(k, bp.sel, visited);
+            },
             .fma => |f| {
                 self.scanExpr(k, f.a, visited);
                 self.scanExpr(k, f.b, visited);
@@ -353,9 +446,34 @@ const ReachableUsage = struct {
                     self.scanExpr(k, sg.index, visited);
                     self.scanExpr(k, sg.value, visited);
                 },
+                .store_global_vec4 => |sg| {
+                    if (sg.param < k.params.len) {
+                        if (k.params[sg.param].dtype == .f32) self.need_vec4_f32 = true else self.need_vec4_u32 = true;
+                    }
+                    self.scanExpr(k, sg.index, visited);
+                    self.scanExpr(k, sg.value, visited);
+                },
                 .store_lds => |sl| {
                     self.scanExpr(k, sl.index, visited);
                     self.scanExpr(k, sl.value, visited);
+                },
+                .wmma_16x16_f16 => |wm| {
+                    self.need_coop_mat = true;
+                    self.need_f16 = true;
+                    self.scanExpr(k, wm.a_off, visited);
+                    self.scanExpr(k, wm.a_stride, visited);
+                    self.scanExpr(k, wm.b_off, visited);
+                    self.scanExpr(k, wm.b_stride, visited);
+                    self.scanExpr(k, wm.c_off, visited);
+                    self.scanExpr(k, wm.c_stride, visited);
+                    self.scanExpr(k, wm.out_off, visited);
+                    self.scanExpr(k, wm.out_stride, visited);
+                },
+                .fwht_128 => |fw| {
+                    self.lane_id = true;
+                    self.need_gnu = true;
+                    self.need_gnu_shuffle = true;
+                    self.scanExpr(k, fw.offset, visited);
                 },
                 .barrier => {},
                 .loop => |lp| {
@@ -390,6 +508,8 @@ const ReachableUsage = struct {
         }
         for (k.vars) |v| {
             if (v.dtype == .f16) self.need_f16 = true;
+            if (v.dtype == .vec4_u32) self.need_vec4_u32 = true;
+            if (v.dtype == .vec4_f32) self.need_vec4_f32 = true;
         }
         const visited = try allocator.alloc(bool, k.exprs.len);
         defer allocator.free(visited);
@@ -422,7 +542,13 @@ const ModuleBuilder = struct {
     ty_u64: u32 = 0,
     ty_f16: u32 = 0,
     ty_f32: u32 = 0,
+    ty_v2f32: u32 = 0,
     ty_v3u32: u32 = 0,
+    ty_v4u32: u32 = 0,
+    ty_v4f32: u32 = 0,
+    ty_coop_a_16x16_f16: u32 = 0,
+    ty_coop_b_16x16_f16: u32 = 0,
+    ty_coop_c_16x16_f32: u32 = 0,
     ty_fn_void: u32 = 0,
 
     // Cached shared Input built-in variables.
@@ -476,9 +602,27 @@ const ModuleBuilder = struct {
         if (mod_usage.need_pc16) {
             try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.storage_push_constant_16});
         }
+        if (mod_usage.need_dot4_i8) {
+            try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.dot_product});
+            try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.dot_product_input_4x8_bit_packed});
+        }
+        if (mod_usage.need_coop_mat) {
+            try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.vulkan_memory_model});
+            if (mod_usage.need_atomic_device) {
+                try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.vulkan_memory_model_device_scope});
+            }
+            try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.cooperative_matrix_khr});
+        }
         try emitInstWithStr(&mb.exts, allocator, Op.extension, &.{}, spv_ext_psb, &.{});
         if (mod_usage.need_sb16 or mod_usage.need_pc16) {
             try emitInstWithStr(&mb.exts, allocator, Op.extension, &.{}, spv_ext_16bit_storage, &.{});
+        }
+        if (mod_usage.need_dot4_i8) {
+            try emitInstWithStr(&mb.exts, allocator, Op.extension, &.{}, spv_ext_int_dot, &.{});
+        }
+        if (mod_usage.need_coop_mat) {
+            try emitInstWithStr(&mb.exts, allocator, Op.extension, &.{}, spv_ext_vulkan_mm, &.{});
+            try emitInstWithStr(&mb.exts, allocator, Op.extension, &.{}, spv_ext_coop_mat, &.{});
         }
 
         mb.glsl_id = mb.allocId();
@@ -486,7 +630,7 @@ const ModuleBuilder = struct {
 
         try emitInst(&mb.mem_model, allocator, Op.memory_model, &.{
             AddrModel.physical_storage_buffer_64,
-            MemModel.glsl450,
+            if (mod_usage.need_coop_mat) MemModel.vulkan else MemModel.glsl450,
         });
 
         mb.ty_void = mb.allocId();
@@ -505,8 +649,33 @@ const ModuleBuilder = struct {
         }
         mb.ty_f32 = mb.allocId();
         try emitInst(&mb.types_globals, allocator, Op.type_float, &.{ mb.ty_f32, 32 });
+        if (mod_usage.need_dot2_f16) {
+            mb.ty_v2f32 = mb.allocId();
+            try emitInst(&mb.types_globals, allocator, Op.type_vector, &.{ mb.ty_v2f32, mb.ty_f32, 2 });
+        }
         mb.ty_v3u32 = mb.allocId();
         try emitInst(&mb.types_globals, allocator, Op.type_vector, &.{ mb.ty_v3u32, mb.ty_u32, 3 });
+        if (mod_usage.need_vec4_u32) {
+            mb.ty_v4u32 = mb.allocId();
+            try emitInst(&mb.types_globals, allocator, Op.type_vector, &.{ mb.ty_v4u32, mb.ty_u32, 4 });
+        }
+        if (mod_usage.need_vec4_f32) {
+            mb.ty_v4f32 = mb.allocId();
+            try emitInst(&mb.types_globals, allocator, Op.type_vector, &.{ mb.ty_v4f32, mb.ty_f32, 4 });
+        }
+        if (mod_usage.need_coop_mat) {
+            const c_scope_sg = try mb.constU32(Scope.subgroup);
+            const c_16 = try mb.constU32(16);
+            const c_use_a = try mb.constU32(CoopMatUse.matrix_a);
+            const c_use_b = try mb.constU32(CoopMatUse.matrix_b);
+            const c_use_c = try mb.constU32(CoopMatUse.accumulator);
+            mb.ty_coop_a_16x16_f16 = mb.allocId();
+            try emitInst(&mb.types_globals, allocator, Op.type_coop_matrix_khr, &.{ mb.ty_coop_a_16x16_f16, mb.ty_f16, c_scope_sg, c_16, c_16, c_use_a });
+            mb.ty_coop_b_16x16_f16 = mb.allocId();
+            try emitInst(&mb.types_globals, allocator, Op.type_coop_matrix_khr, &.{ mb.ty_coop_b_16x16_f16, mb.ty_f16, c_scope_sg, c_16, c_16, c_use_b });
+            mb.ty_coop_c_16x16_f32 = mb.allocId();
+            try emitInst(&mb.types_globals, allocator, Op.type_coop_matrix_khr, &.{ mb.ty_coop_c_16x16_f32, mb.ty_f32, c_scope_sg, c_16, c_16, c_use_c });
+        }
         mb.ty_fn_void = mb.allocId();
         try emitInst(&mb.types_globals, allocator, Op.type_function, &.{ mb.ty_fn_void, mb.ty_void });
 
@@ -544,6 +713,8 @@ const ModuleBuilder = struct {
             .u32 => self.ty_u32,
             .i32 => self.ty_i32,
             .bool => self.ty_bool,
+            .vec4_u32 => self.ty_v4u32,
+            .vec4_f32 => self.ty_v4f32,
             .f16 => unreachable,
         };
     }
@@ -555,6 +726,8 @@ const ModuleBuilder = struct {
             .u32 => self.ty_u32,
             .i32 => self.ty_i32,
             .bool => self.ty_bool,
+            .vec4_u32 => self.ty_v4u32,
+            .vec4_f32 => self.ty_v4f32,
         };
     }
 
@@ -692,6 +865,7 @@ const ModuleBuilder = struct {
                 const elem_bytes: u32 = switch (p.dtype) {
                     .f16 => 2,
                     .f32, .u32, .i32, .bool => 4,
+                    .vec4_u32, .vec4_f32 => 16,
                 };
                 if (p.kind == .scalar) {
                     const storage_ty: u32 = switch (p.dtype) {
@@ -699,6 +873,7 @@ const ModuleBuilder = struct {
                         .f32 => self.ty_f32,
                         .u32, .bool => self.ty_u32,
                         .i32 => self.ty_i32,
+                        .vec4_u32, .vec4_f32 => return error.InvalidParamType,
                     };
                     const alignment: u32 = if (p.dtype == .f16) 2 else 4;
                     offset = std.mem.alignForward(u32, offset, alignment);
@@ -794,6 +969,10 @@ const ModuleBuilder = struct {
         });
 
         // Function definition: all Function-storage OpVariables live strictly in entry block.
+        const atomic_lds_tmps = try self.allocator.alloc(u32, k.exprs.len);
+        defer self.allocator.free(atomic_lds_tmps);
+        @memset(atomic_lds_tmps, 0);
+
         var fn_emitter = FuncEmitter{
             .mb = self,
             .k = k,
@@ -801,6 +980,7 @@ const ModuleBuilder = struct {
             .param_bindings = param_bindings,
             .lds_bindings = lds_bindings,
             .var_ptrs = try self.allocator.alloc(u32, k.vars.len),
+            .atomic_lds_tmps = atomic_lds_tmps,
         };
         defer self.allocator.free(fn_emitter.var_ptrs);
 
@@ -816,6 +996,19 @@ const ModuleBuilder = struct {
             try emitInst(&self.funcs, self.allocator, Op.variable, &.{ ptr_ty, var_id, Storage.function });
             try emitInstWithStr(&self.debug_names, self.allocator, Op.name, &.{var_id}, v.name, &.{});
             fn_emitter.var_ptrs[idx] = var_id;
+        }
+        for (k.exprs, 0..) |e, idx| {
+            switch (e) {
+                .atomic_lds => |al| {
+                    if (al.lds >= k.lds.len) return error.LdsOutOfBounds;
+                    const val_ty = self.typeForCompute(k.lds[al.lds].dtype);
+                    const ptr_ty = try self.ptrType(Storage.function, val_ty);
+                    const tmp_id = self.allocId();
+                    try emitInst(&self.funcs, self.allocator, Op.variable, &.{ ptr_ty, tmp_id, Storage.function });
+                    atomic_lds_tmps[idx] = tmp_id;
+                },
+                else => {},
+            }
         }
 
         try fn_emitter.emitStmts(k.body);
@@ -861,6 +1054,7 @@ const FuncEmitter = struct {
     param_bindings: []const ParamBinding,
     lds_bindings: []const LdsBinding,
     var_ptrs: []u32,
+    atomic_lds_tmps: []const u32,
     current_block: u32 = 0,
 
     fn emitInstFn(self: *FuncEmitter, opcode: u16, operands: []const u32) !void {
@@ -904,6 +1098,36 @@ const FuncEmitter = struct {
         return ptr;
     }
 
+    fn globalVec4Ptr(self: *FuncEmitter, pid: ast.ParamId, index: ast.ExprId, vec_ty: u32) !u32 {
+        const base_u64 = try self.loadPushConst(pid);
+        const idx_u32 = try self.emitToU32Index(index);
+        const idx_u64 = self.mb.allocId();
+        try self.emitInstFn(Op.u_convert, &.{ self.mb.ty_u64, idx_u64, idx_u32 });
+        const stride = try self.mb.constU64(16);
+        const byte_off = self.mb.allocId();
+        try self.emitInstFn(Op.i_mul, &.{ self.mb.ty_u64, byte_off, idx_u64, stride });
+        const addr = self.mb.allocId();
+        try self.emitInstFn(Op.i_add, &.{ self.mb.ty_u64, addr, base_u64, byte_off });
+        const vptr_ty = try self.mb.ptrType(Storage.physical_storage_buffer, vec_ty);
+        const ptr = self.mb.allocId();
+        try self.emitInstFn(Op.convert_u_to_ptr, &.{ vptr_ty, ptr, addr });
+        return ptr;
+    }
+
+    fn emitAtomicOp(self: *FuncEmitter, op: ast.AtomicOp, dtype: ast.DType, ptr: u32, scope: u32, val_id: u32) !u32 {
+        const res_ty = self.mb.typeForCompute(dtype);
+        const scope_c = try self.mb.constU32(scope);
+        const sem_c = try self.mb.constU32(0); // Relaxed
+        const opcode: u16 = switch (op) {
+            .add => Op.atomic_i_add,
+            .min => if (dtype == .i32) Op.atomic_s_min else Op.atomic_u_min,
+            .max => if (dtype == .i32) Op.atomic_s_max else Op.atomic_u_max,
+        };
+        const res = self.mb.allocId();
+        try self.emitInstFn(opcode, &.{ res_ty, res, ptr, scope_c, sem_c, val_id });
+        return res;
+    }
+
     fn emitToU32Index(self: *FuncEmitter, index: ast.ExprId) !u32 {
         const idx_v = try self.emitExpr(index);
         if (idx_v.dtype == .u32) return idx_v.id;
@@ -944,7 +1168,7 @@ const FuncEmitter = struct {
             .u32 => try self.mb.constU32(0),
             .i32 => try self.mb.constI32(0),
             .bool => try self.mb.constBool(false),
-            .f16 => unreachable,
+            .f16, .vec4_u32, .vec4_f32 => unreachable,
         };
     }
 
@@ -997,7 +1221,7 @@ const FuncEmitter = struct {
                 .i32 => try self.emitInstFn(Op.i_not_equal, &.{ self.mb.ty_bool, res, src.id, try self.mb.constI32(0) }),
                 else => return error.TypeMismatch,
             },
-            .f16 => unreachable,
+            .f16, .vec4_u32, .vec4_f32 => unreachable,
         }
         return .{ .id = res, .dtype = dst };
     }
@@ -1081,6 +1305,278 @@ const FuncEmitter = struct {
                     break :blk .{ .id = wide, .dtype = .f32 };
                 }
                 break :blk .{ .id = raw, .dtype = pb.dtype.computeType() };
+            },
+            .load_global_vec4 => |lg| blk: {
+                const pb = self.param_bindings[lg.param];
+                const vdtype: ast.DType = if (pb.dtype == .f32) .vec4_f32 else .vec4_u32;
+                const vec_ty = self.mb.typeForCompute(vdtype);
+                const ptr = try self.globalVec4Ptr(lg.param, lg.index, vec_ty);
+                const mem_mask: u32 = MemAccess.aligned | switch (lg.cache_policy) {
+                    .cached => @as(u32, 0),
+                    .nontemporal, .dlc => MemAccess.nontemporal,
+                };
+                const raw = self.mb.allocId();
+                try self.emitInstFn(Op.load, &.{ vec_ty, raw, ptr, mem_mask, 16 });
+                break :blk .{ .id = raw, .dtype = vdtype };
+            },
+            .vec4_extract => |ve| blk: {
+                const v = try self.emitExpr(ve.value);
+                const elem_dtype = v.dtype.scalarElemType();
+                const elem_ty = self.mb.typeForCompute(elem_dtype);
+                const res = self.mb.allocId();
+                try self.emitInstFn(Op.composite_extract, &.{ elem_ty, res, v.id, ve.lane });
+                break :blk .{ .id = res, .dtype = elem_dtype };
+            },
+            .vec4_pack => |vp| blk: {
+                const vx = try self.emitExpr(vp.x);
+                const vy = try self.emitExpr(vp.y);
+                const vz = try self.emitExpr(vp.z);
+                const vw = try self.emitExpr(vp.w);
+                const vdtype = vx.dtype.vec4Type() orelse return error.TypeMismatch;
+                const vec_ty = self.mb.typeForCompute(vdtype);
+                const res = self.mb.allocId();
+                try self.emitInstFn(Op.composite_construct, &.{ vec_ty, res, vx.id, vy.id, vz.id, vw.id });
+                break :blk .{ .id = res, .dtype = vdtype };
+            },
+            .atomic_global => |ag| blk: {
+                const pb = self.param_bindings[ag.param];
+                const ptr = try self.globalElemPtr(ag.param, ag.index);
+                const v = try self.emitExpr(ag.value);
+                const res = try self.emitAtomicOp(ag.op, pb.dtype, ptr, Scope.device, v.id);
+                break :blk .{ .id = res, .dtype = pb.dtype };
+            },
+            .atomic_lds => |al| blk: {
+                const lb = self.lds_bindings[al.lds];
+                const idx_u32 = try self.emitToU32Index(al.index);
+                const v = try self.emitExpr(al.value);
+                if (self.emitIsConstInBounds(al.index, lb.count)) {
+                    const ptr = self.mb.allocId();
+                    try self.emitInstFn(Op.access_chain, &.{ lb.elem_ptr_ty, ptr, lb.var_id, idx_u32 });
+                    const res = try self.emitAtomicOp(al.op, lb.dtype, ptr, Scope.workgroup, v.id);
+                    break :blk .{ .id = res, .dtype = lb.dtype };
+                }
+                const tmp_ptr = self.atomic_lds_tmps[id];
+                const zero = try self.emitZero(lb.dtype);
+                try self.emitInstFn(Op.store, &.{ tmp_ptr, zero });
+                const count_c = try self.mb.constU32(lb.count);
+                const in_bounds = self.mb.allocId();
+                try self.emitInstFn(Op.u_less_than, &.{ self.mb.ty_bool, in_bounds, idx_u32, count_c });
+                const then_lbl = self.mb.allocId();
+                const merge_lbl = self.mb.allocId();
+                try self.emitInstFn(Op.selection_merge, &.{ merge_lbl, 0 });
+                try self.emitInstFn(Op.branch_conditional, &.{ in_bounds, then_lbl, merge_lbl });
+                try self.emitLabel(then_lbl);
+                const ptr = self.mb.allocId();
+                try self.emitInstFn(Op.access_chain, &.{ lb.elem_ptr_ty, ptr, lb.var_id, idx_u32 });
+                const old_v = try self.emitAtomicOp(al.op, lb.dtype, ptr, Scope.workgroup, v.id);
+                try self.emitInstFn(Op.store, &.{ tmp_ptr, old_v });
+                try self.emitInstFn(Op.branch, &.{merge_lbl});
+                try self.emitLabel(merge_lbl);
+                const res = self.mb.allocId();
+                try self.emitInstFn(Op.load, &.{ lb.elem_ty, res, tmp_ptr });
+                break :blk .{ .id = res, .dtype = lb.dtype };
+            },
+            .dot4_i8 => |d4| blk: {
+                const a = try self.emitExpr(d4.a);
+                const b = try self.emitExpr(d4.b);
+                const acc = try self.emitExpr(d4.acc);
+                const dot = self.mb.allocId();
+                // PackedVectorFormat4x8Bit = literal 0
+                try self.emitInstFn(Op.s_dot, &.{ self.mb.ty_i32, dot, a.id, b.id, 0 });
+                const res = self.mb.allocId();
+                try self.emitInstFn(Op.i_add, &.{ self.mb.ty_i32, res, acc.id, dot });
+                break :blk .{ .id = res, .dtype = .i32 };
+            },
+            .dot2_f16 => |d2| blk: {
+                const a = try self.emitExpr(d2.a);
+                const b = try self.emitExpr(d2.b);
+                const acc = try self.emitExpr(d2.acc);
+                const av = self.mb.allocId();
+                try self.emitInstFn(Op.ext_inst, &.{ self.mb.ty_v2f32, av, self.mb.glsl_id, Glsl.unpack_half_2x16, a.id });
+                const bv = self.mb.allocId();
+                try self.emitInstFn(Op.ext_inst, &.{ self.mb.ty_v2f32, bv, self.mb.glsl_id, Glsl.unpack_half_2x16, b.id });
+                const a0 = self.mb.allocId();
+                try self.emitInstFn(Op.composite_extract, &.{ self.mb.ty_f32, a0, av, 0 });
+                const a1 = self.mb.allocId();
+                try self.emitInstFn(Op.composite_extract, &.{ self.mb.ty_f32, a1, av, 1 });
+                const b0 = self.mb.allocId();
+                try self.emitInstFn(Op.composite_extract, &.{ self.mb.ty_f32, b0, bv, 0 });
+                const b1 = self.mb.allocId();
+                try self.emitInstFn(Op.composite_extract, &.{ self.mb.ty_f32, b1, bv, 1 });
+                const t0 = self.mb.allocId();
+                try self.emitInstFn(Op.ext_inst, &.{ self.mb.ty_f32, t0, self.mb.glsl_id, Glsl.fma, a0, b0, acc.id });
+                const res = self.mb.allocId();
+                try self.emitInstFn(Op.ext_inst, &.{ self.mb.ty_f32, res, self.mb.glsl_id, Glsl.fma, a1, b1, t0 });
+                break :blk .{ .id = res, .dtype = .f32 };
+            },
+            .bfe_u32 => |b| blk: {
+                const val = try self.emitExpr(b.value);
+                const off = try self.emitExpr(b.offset);
+                const bits = try self.emitExpr(b.bits);
+                const c0 = try self.mb.constU32(0);
+                const c31 = try self.mb.constU32(31);
+                const c32 = try self.mb.constU32(32);
+                const off_ge = self.mb.allocId();
+                try self.emitInstFn(Op.u_greater_than_equal, &.{ self.mb.ty_bool, off_ge, off.id, c32 });
+                const bits_z = self.mb.allocId();
+                try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, bits_z, bits.id, c0 });
+                const out_z = self.mb.allocId();
+                try self.emitInstFn(Op.select, &.{ self.mb.ty_bool, out_z, off_ge, try self.mb.constBool(true), bits_z });
+                const safe_off = self.mb.allocId();
+                try self.emitInstFn(Op.ext_inst, &.{ self.mb.ty_u32, safe_off, self.mb.glsl_id, Glsl.u_min, off.id, c31 });
+                const rem = self.mb.allocId();
+                try self.emitInstFn(Op.i_sub, &.{ self.mb.ty_u32, rem, c32, safe_off });
+                const safe_bits = self.mb.allocId();
+                try self.emitInstFn(Op.ext_inst, &.{ self.mb.ty_u32, safe_bits, self.mb.glsl_id, Glsl.u_min, bits.id, rem });
+                const raw = self.mb.allocId();
+                try self.emitInstFn(Op.bit_field_u_extract, &.{ self.mb.ty_u32, raw, val.id, safe_off, safe_bits });
+                const res = self.mb.allocId();
+                try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, res, out_z, c0, raw });
+                break :blk .{ .id = res, .dtype = .u32 };
+            },
+            .bfe_i32 => |b| blk: {
+                const val = try self.emitExpr(b.value);
+                const off = try self.emitExpr(b.offset);
+                const bits = try self.emitExpr(b.bits);
+                const c0u = try self.mb.constU32(0);
+                const c0i = try self.mb.constI32(0);
+                const c31 = try self.mb.constU32(31);
+                const c32 = try self.mb.constU32(32);
+                const off_ge = self.mb.allocId();
+                try self.emitInstFn(Op.u_greater_than_equal, &.{ self.mb.ty_bool, off_ge, off.id, c32 });
+                const bits_z = self.mb.allocId();
+                try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, bits_z, bits.id, c0u });
+                const out_z = self.mb.allocId();
+                try self.emitInstFn(Op.select, &.{ self.mb.ty_bool, out_z, off_ge, try self.mb.constBool(true), bits_z });
+                const safe_off = self.mb.allocId();
+                try self.emitInstFn(Op.ext_inst, &.{ self.mb.ty_u32, safe_off, self.mb.glsl_id, Glsl.u_min, off.id, c31 });
+                const rem = self.mb.allocId();
+                try self.emitInstFn(Op.i_sub, &.{ self.mb.ty_u32, rem, c32, safe_off });
+                const safe_bits = self.mb.allocId();
+                try self.emitInstFn(Op.ext_inst, &.{ self.mb.ty_u32, safe_bits, self.mb.glsl_id, Glsl.u_min, bits.id, rem });
+                const raw = self.mb.allocId();
+                try self.emitInstFn(Op.bit_field_s_extract, &.{ self.mb.ty_i32, raw, val.id, safe_off, safe_bits });
+                const res = self.mb.allocId();
+                try self.emitInstFn(Op.select, &.{ self.mb.ty_i32, res, out_z, c0i, raw });
+                break :blk .{ .id = res, .dtype = .i32 };
+            },
+            .byte_perm => |bp| blk: {
+                const a = try self.emitExpr(bp.a);
+                const b = try self.emitExpr(bp.b);
+                const sel = try self.emitExpr(bp.sel);
+                const c0 = try self.mb.constU32(0);
+                const c3 = try self.mb.constU32(3);
+                const c4 = try self.mb.constU32(4);
+                const c8 = try self.mb.constU32(8);
+                const c9 = try self.mb.constU32(9);
+                const c10 = try self.mb.constU32(10);
+                const c11 = try self.mb.constU32(11);
+                const c12 = try self.mb.constU32(12);
+                const c15_bit = try self.mb.constU32(0x0000_8000);
+                const c31_bit = try self.mb.constU32(0x8000_0000);
+                const c255 = try self.mb.constU32(0xFF);
+                var acc: u32 = c0;
+                var bi: u32 = 0;
+                while (bi < 4) : (bi += 1) {
+                    const sel_sh = try self.mb.constU32(bi * 8);
+                    const s_shifted = self.mb.allocId();
+                    try self.emitInstFn(Op.shift_right_logical, &.{ self.mb.ty_u32, s_shifted, sel.id, sel_sh });
+                    const s = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, s, s_shifted, c255 });
+
+                    // Base extraction for selectors 0..7 (0..3 from b, 4..7 from a).
+                    const from_b = self.mb.allocId();
+                    try self.emitInstFn(Op.u_less_than, &.{ self.mb.ty_bool, from_b, s, c4 });
+                    const src = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, src, from_b, b.id, a.id });
+                    const lane = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, lane, s, c3 });
+                    const bit_sh = self.mb.allocId();
+                    try self.emitInstFn(Op.i_mul, &.{ self.mb.ty_u32, bit_sh, lane, c8 });
+                    const w_sh = self.mb.allocId();
+                    try self.emitInstFn(Op.shift_right_logical, &.{ self.mb.ty_u32, w_sh, src, bit_sh });
+                    const reg_byte = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, reg_byte, w_sh, c255 });
+
+                    // Sign-extend selectors 8..11 (b[1], b[3], a[1], a[3]), 12 -> 0x00, >=13 -> 0xFF.
+                    const b1_m = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, b1_m, b.id, c15_bit });
+                    const b1_n = self.mb.allocId();
+                    try self.emitInstFn(Op.i_not_equal, &.{ self.mb.ty_bool, b1_n, b1_m, c0 });
+                    const b1_sx = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, b1_sx, b1_n, c255, c0 });
+
+                    const b3_m = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, b3_m, b.id, c31_bit });
+                    const b3_n = self.mb.allocId();
+                    try self.emitInstFn(Op.i_not_equal, &.{ self.mb.ty_bool, b3_n, b3_m, c0 });
+                    const b3_sx = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, b3_sx, b3_n, c255, c0 });
+
+                    const a1_m = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, a1_m, a.id, c15_bit });
+                    const a1_n = self.mb.allocId();
+                    try self.emitInstFn(Op.i_not_equal, &.{ self.mb.ty_bool, a1_n, a1_m, c0 });
+                    const a1_sx = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, a1_sx, a1_n, c255, c0 });
+
+                    const a3_m = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, a3_m, a.id, c31_bit });
+                    const a3_n = self.mb.allocId();
+                    try self.emitInstFn(Op.i_not_equal, &.{ self.mb.ty_bool, a3_n, a3_m, c0 });
+                    const a3_sx = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, a3_sx, a3_n, c255, c0 });
+
+                    var byte_v = c255; // >= 13 -> 0xFF
+                    const is_12 = self.mb.allocId();
+                    try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, is_12, s, c12 });
+                    const v12 = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, v12, is_12, c0, byte_v });
+                    byte_v = v12;
+
+                    const is_11 = self.mb.allocId();
+                    try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, is_11, s, c11 });
+                    const v11 = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, v11, is_11, a3_sx, byte_v });
+                    byte_v = v11;
+
+                    const is_10 = self.mb.allocId();
+                    try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, is_10, s, c10 });
+                    const v10 = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, v10, is_10, a1_sx, byte_v });
+                    byte_v = v10;
+
+                    const is_9 = self.mb.allocId();
+                    try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, is_9, s, c9 });
+                    const v9 = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, v9, is_9, b3_sx, byte_v });
+                    byte_v = v9;
+
+                    const is_8 = self.mb.allocId();
+                    try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, is_8, s, c8 });
+                    const v8 = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, v8, is_8, b1_sx, byte_v });
+                    byte_v = v8;
+
+                    const is_reg = self.mb.allocId();
+                    try self.emitInstFn(Op.u_less_than, &.{ self.mb.ty_bool, is_reg, s, c8 });
+                    const final_byte = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, final_byte, is_reg, reg_byte, byte_v });
+
+                    const placed = if (bi == 0) final_byte else shl_b: {
+                        const p = self.mb.allocId();
+                        try self.emitInstFn(Op.shift_left_logical, &.{ self.mb.ty_u32, p, final_byte, sel_sh });
+                        break :shl_b p;
+                    };
+                    if (bi == 0) {
+                        acc = placed;
+                    } else {
+                        const nxt = self.mb.allocId();
+                        try self.emitInstFn(Op.bitwise_or, &.{ self.mb.ty_u32, nxt, acc, placed });
+                        acc = nxt;
+                    }
+                }
+                break :blk .{ .id = acc, .dtype = .u32 };
             },
             .load_lds => |ll| blk: {
                 const lb = self.lds_bindings[ll.lds];
@@ -1286,14 +1782,14 @@ const FuncEmitter = struct {
                         .f32 => Op.f_ord_equal,
                         .bool => Op.logical_equal,
                         .u32, .i32 => Op.i_equal,
-                        .f16 => return error.TypeMismatch,
+                        .f16, .vec4_u32, .vec4_f32 => return error.TypeMismatch,
                     },
                     // IEEE 754: NaN != x must evaluate to true (matches HIP/Metal).
                     .ne => switch (l.dtype) {
                         .f32 => Op.f_unord_not_equal,
                         .bool => Op.logical_not_equal,
                         .u32, .i32 => Op.i_not_equal,
-                        .f16 => return error.TypeMismatch,
+                        .f16, .vec4_u32, .vec4_f32 => return error.TypeMismatch,
                     },
                     .lt => switch (l.dtype) {
                         .f32 => Op.f_ord_less_than,
@@ -1353,6 +1849,182 @@ const FuncEmitter = struct {
                         .nontemporal, .dlc => MemAccess.nontemporal,
                     };
                     try self.emitInstFn(Op.store, &.{ ptr, store_val, mem_mask, pb.elem_bytes });
+                },
+                .store_global_vec4 => |sg| {
+                    const pb = self.param_bindings[sg.param];
+                    const vdtype: ast.DType = if (pb.dtype == .f32) .vec4_f32 else .vec4_u32;
+                    const vec_ty = self.mb.typeForCompute(vdtype);
+                    const ptr = try self.globalVec4Ptr(sg.param, sg.index, vec_ty);
+                    const val = try self.emitExpr(sg.value);
+                    const mem_mask: u32 = MemAccess.aligned | switch (sg.cache_policy) {
+                        .cached => @as(u32, 0),
+                        .nontemporal, .dlc => MemAccess.nontemporal,
+                    };
+                    try self.emitInstFn(Op.store, &.{ ptr, val.id, mem_mask, 16 });
+                },
+                .wmma_16x16_f16 => |wm| {
+                    const a_lb = self.lds_bindings[wm.a_lds];
+                    const b_lb = self.lds_bindings[wm.b_lds];
+                    const c_lb = self.lds_bindings[wm.c_lds];
+                    const o_lb = self.lds_bindings[wm.out_lds];
+                    const a_off = try self.emitToU32Index(wm.a_off);
+                    const a_str = try self.emitToU32Index(wm.a_stride);
+                    const b_off = try self.emitToU32Index(wm.b_off);
+                    const b_str = try self.emitToU32Index(wm.b_stride);
+                    const c_off = try self.emitToU32Index(wm.c_off);
+                    const c_str = try self.emitToU32Index(wm.c_stride);
+                    const o_off = try self.emitToU32Index(wm.out_off);
+                    const o_str = try self.emitToU32Index(wm.out_stride);
+                    const c15 = try self.mb.constU32(15);
+                    const c16 = try self.mb.constU32(16);
+
+                    const chk = [_]struct { count: u32, off: u32, str: u32 }{
+                        .{ .count = a_lb.count, .off = a_off, .str = a_str },
+                        .{ .count = b_lb.count, .off = b_off, .str = b_str },
+                        .{ .count = c_lb.count, .off = c_off, .str = c_str },
+                        .{ .count = o_lb.count, .off = o_off, .str = o_str },
+                    };
+                    var all_ok: u32 = 0;
+                    for (chk, 0..) |t, ti| {
+                        const max_off_c = try self.mb.constU32(t.count - 16);
+                        const str_ok = self.mb.allocId();
+                        try self.emitInstFn(Op.u_greater_than_equal, &.{ self.mb.ty_bool, str_ok, t.str, c16 });
+                        const off_ok = self.mb.allocId();
+                        try self.emitInstFn(Op.u_less_than_equal, &.{ self.mb.ty_bool, off_ok, t.off, max_off_c });
+                        const rem = self.mb.allocId();
+                        try self.emitInstFn(Op.i_sub, &.{ self.mb.ty_u32, rem, max_off_c, t.off });
+                        const safe_str = self.mb.allocId();
+                        try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, safe_str, str_ok, t.str, c16 });
+                        const rows = self.mb.allocId();
+                        try self.emitInstFn(Op.u_div, &.{ self.mb.ty_u32, rows, rem, safe_str });
+                        const rows_ok = self.mb.allocId();
+                        try self.emitInstFn(Op.u_greater_than_equal, &.{ self.mb.ty_bool, rows_ok, rows, c15 });
+                        const so_ok = self.mb.allocId();
+                        try self.emitInstFn(Op.logical_and, &.{ self.mb.ty_bool, so_ok, str_ok, off_ok });
+                        const t_ok = self.mb.allocId();
+                        try self.emitInstFn(Op.logical_and, &.{ self.mb.ty_bool, t_ok, so_ok, rows_ok });
+                        if (ti == 0) {
+                            all_ok = t_ok;
+                        } else {
+                            const comb = self.mb.allocId();
+                            try self.emitInstFn(Op.logical_and, &.{ self.mb.ty_bool, comb, all_ok, t_ok });
+                            all_ok = comb;
+                        }
+                    }
+
+                    const wm_then = self.mb.allocId();
+                    const wm_merge = self.mb.allocId();
+                    try self.emitInstFn(Op.selection_merge, &.{ wm_merge, 0 });
+                    try self.emitInstFn(Op.branch_conditional, &.{ all_ok, wm_then, wm_merge });
+                    try self.emitLabel(wm_then);
+
+                    const layout_c = try self.mb.constU32(CoopMatLayout.row_major);
+                    const a_ptr = self.mb.allocId();
+                    try self.emitInstFn(Op.access_chain, &.{ a_lb.elem_ptr_ty, a_ptr, a_lb.var_id, a_off });
+                    const b_ptr = self.mb.allocId();
+                    try self.emitInstFn(Op.access_chain, &.{ b_lb.elem_ptr_ty, b_ptr, b_lb.var_id, b_off });
+                    const c_ptr = self.mb.allocId();
+                    try self.emitInstFn(Op.access_chain, &.{ c_lb.elem_ptr_ty, c_ptr, c_lb.var_id, c_off });
+                    const o_ptr = self.mb.allocId();
+                    try self.emitInstFn(Op.access_chain, &.{ o_lb.elem_ptr_ty, o_ptr, o_lb.var_id, o_off });
+
+                    const mat_a = self.mb.allocId();
+                    try self.emitInstFn(Op.coop_matrix_load_khr, &.{ self.mb.ty_coop_a_16x16_f16, mat_a, a_ptr, layout_c, a_str });
+                    const mat_b = self.mb.allocId();
+                    try self.emitInstFn(Op.coop_matrix_load_khr, &.{ self.mb.ty_coop_b_16x16_f16, mat_b, b_ptr, layout_c, b_str });
+                    const mat_c = self.mb.allocId();
+                    try self.emitInstFn(Op.coop_matrix_load_khr, &.{ self.mb.ty_coop_c_16x16_f32, mat_c, c_ptr, layout_c, c_str });
+                    const mat_d = self.mb.allocId();
+                    try self.emitInstFn(Op.coop_matrix_mul_add_khr, &.{ self.mb.ty_coop_c_16x16_f32, mat_d, mat_a, mat_b, mat_c });
+                    try self.emitInstFn(Op.coop_matrix_store_khr, &.{ o_ptr, mat_d, layout_c, o_str });
+
+                    try self.emitInstFn(Op.branch, &.{wm_merge});
+                    try self.emitLabel(wm_merge);
+                },
+                .fwht_128 => |fw| {
+                    const lb = self.lds_bindings[fw.lds];
+                    const off_u32 = try self.emitToU32Index(fw.offset);
+                    const max_fw_off = try self.mb.constU32(lb.count - 128);
+                    const fw_ok = self.mb.allocId();
+                    try self.emitInstFn(Op.u_less_than_equal, &.{ self.mb.ty_bool, fw_ok, off_u32, max_fw_off });
+                    const fw_then = self.mb.allocId();
+                    const fw_merge = self.mb.allocId();
+                    try self.emitInstFn(Op.selection_merge, &.{ fw_merge, 0 });
+                    try self.emitInstFn(Op.branch_conditional, &.{ fw_ok, fw_then, fw_merge });
+                    try self.emitLabel(fw_then);
+
+                    const lane = self.mb.allocId();
+                    try self.emitInstFn(Op.load, &.{ self.mb.ty_u32, lane, self.mb.bi_subgroup_local_id });
+                    const c4 = try self.mb.constU32(4);
+                    const lane4 = self.mb.allocId();
+                    try self.emitInstFn(Op.i_mul, &.{ self.mb.ty_u32, lane4, lane, c4 });
+                    const base = self.mb.allocId();
+                    try self.emitInstFn(Op.i_add, &.{ self.mb.ty_u32, base, off_u32, lane4 });
+
+                    var ptrs: [4]u32 = undefined;
+                    var xs: [4]u32 = undefined;
+                    var ei: u32 = 0;
+                    while (ei < 4) : (ei += 1) {
+                        const idx_e = if (ei == 0) base else add_e: {
+                            const id_e = self.mb.allocId();
+                            try self.emitInstFn(Op.i_add, &.{ self.mb.ty_u32, id_e, base, try self.mb.constU32(ei) });
+                            break :add_e id_e;
+                        };
+                        ptrs[ei] = self.mb.allocId();
+                        try self.emitInstFn(Op.access_chain, &.{ lb.elem_ptr_ty, ptrs[ei], lb.var_id, idx_e });
+                        xs[ei] = self.mb.allocId();
+                        try self.emitInstFn(Op.load, &.{ self.mb.ty_f32, xs[ei], ptrs[ei] });
+                    }
+                    // Intra-lane 4-point butterfly.
+                    const a0 = self.mb.allocId();
+                    try self.emitInstFn(Op.f_add, &.{ self.mb.ty_f32, a0, xs[0], xs[1] });
+                    const a1 = self.mb.allocId();
+                    try self.emitInstFn(Op.f_sub, &.{ self.mb.ty_f32, a1, xs[0], xs[1] });
+                    const a2 = self.mb.allocId();
+                    try self.emitInstFn(Op.f_add, &.{ self.mb.ty_f32, a2, xs[2], xs[3] });
+                    const a3 = self.mb.allocId();
+                    try self.emitInstFn(Op.f_sub, &.{ self.mb.ty_f32, a3, xs[2], xs[3] });
+                    const b0 = self.mb.allocId();
+                    try self.emitInstFn(Op.f_add, &.{ self.mb.ty_f32, b0, a0, a2 });
+                    const b1 = self.mb.allocId();
+                    try self.emitInstFn(Op.f_add, &.{ self.mb.ty_f32, b1, a1, a3 });
+                    const b2 = self.mb.allocId();
+                    try self.emitInstFn(Op.f_sub, &.{ self.mb.ty_f32, b2, a0, a2 });
+                    const b3 = self.mb.allocId();
+                    try self.emitInstFn(Op.f_sub, &.{ self.mb.ty_f32, b3, a1, a3 });
+                    xs = .{ b0, b1, b2, b3 };
+
+                    // 5 cross-lane butterfly stages across Wave32.
+                    const scope_sg = try self.mb.constU32(Scope.subgroup);
+                    const c1u = try self.mb.constU32(1);
+                    const c0u = try self.mb.constU32(0);
+                    const c_pos = try self.mb.constF32(1.0);
+                    const c_neg = try self.mb.constF32(-1.0);
+                    var s: u5 = 0;
+                    while (s < 5) : (s += 1) {
+                        const sh_c = try self.mb.constU32(s);
+                        const mask_c = try self.mb.constU32(@as(u32, 1) << s);
+                        const l_sh = self.mb.allocId();
+                        try self.emitInstFn(Op.shift_right_logical, &.{ self.mb.ty_u32, l_sh, lane, sh_c });
+                        const bit = self.mb.allocId();
+                        try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, bit, l_sh, c1u });
+                        const is_neg = self.mb.allocId();
+                        try self.emitInstFn(Op.i_not_equal, &.{ self.mb.ty_bool, is_neg, bit, c0u });
+                        const sign = self.mb.allocId();
+                        try self.emitInstFn(Op.select, &.{ self.mb.ty_f32, sign, is_neg, c_neg, c_pos });
+                        for (&xs) |*xv| {
+                            const peer = self.mb.allocId();
+                            try self.emitInstFn(Op.group_non_uniform_shuffle_xor, &.{ self.mb.ty_f32, peer, scope_sg, xv.*, mask_c });
+                            const nxt = self.mb.allocId();
+                            try self.emitInstFn(Op.ext_inst, &.{ self.mb.ty_f32, nxt, self.mb.glsl_id, Glsl.fma, sign, xv.*, peer });
+                            xv.* = nxt;
+                        }
+                    }
+                    for (ptrs, xs) |p, xv| {
+                        try self.emitInstFn(Op.store, &.{ p, xv });
+                    }
+                    try self.emitInstFn(Op.branch, &.{fw_merge});
+                    try self.emitLabel(fw_merge);
                 },
                 .store_lds => |sl| {
                     const lb = self.lds_bindings[sl.lds];
@@ -1483,6 +2155,7 @@ const FuncEmitter = struct {
 
 /// Emit a standalone, deterministic SPIR-V 1.6 binary module for a single kernel.
 pub fn emitKernel(k: *const ast.Kernel, allocator: std.mem.Allocator) ![]u8 {
+    try k.validate();
     var mb = try ModuleBuilder.init(allocator, k[0..1]);
     defer mb.deinit();
     try mb.emitKernelFunc(k);
@@ -1491,6 +2164,7 @@ pub fn emitKernel(k: *const ast.Kernel, allocator: std.mem.Allocator) ![]u8 {
 
 /// Emit a deterministic multi-entry-point SPIR-V 1.6 binary module for all kernels.
 pub fn emitModule(kernels: []const ast.Kernel, allocator: std.mem.Allocator) ![]u8 {
+    for (kernels) |*k| try k.validate();
     var mb = try ModuleBuilder.init(allocator, kernels);
     defer mb.deinit();
     for (kernels) |*k| {
@@ -1540,6 +2214,14 @@ pub const ValidationInfo = struct {
     has_group_non_uniform_fmax: bool,
     has_group_non_uniform_shuffle_xor: bool,
     has_control_barrier: bool,
+    has_dot_product_cap: bool,
+    has_sdot: bool,
+    has_coop_matrix_cap: bool,
+    has_coop_matrix_mul_add: bool,
+    has_atomic_op: bool,
+    has_bitfield_extract: bool,
+    has_int_dot_ext: bool,
+    has_coop_matrix_ext: bool,
 };
 
 fn readStr(words: []const u32, buf: []u8) []const u8 {
@@ -1577,6 +2259,7 @@ fn sectionOf(opcode: u16) ?u8 {
         Op.type_struct,
         Op.type_pointer,
         Op.type_function,
+        Op.type_coop_matrix_khr,
         Op.constant_true,
         Op.constant_false,
         Op.constant,
@@ -1638,6 +2321,14 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
         .has_group_non_uniform_fmax = false,
         .has_group_non_uniform_shuffle_xor = false,
         .has_control_barrier = false,
+        .has_dot_product_cap = false,
+        .has_sdot = false,
+        .has_coop_matrix_cap = false,
+        .has_coop_matrix_mul_add = false,
+        .has_atomic_op = false,
+        .has_bitfield_extract = false,
+        .has_int_dot_ext = false,
+        .has_coop_matrix_ext = false,
     };
 
     var has_shader = false;
@@ -1718,6 +2409,8 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                     },
                     Cap.storage_buffer_16bit_access => info.has_storage_buffer_16bit_access = true,
                     Cap.storage_push_constant_16 => info.has_storage_push_constant_16 = true,
+                    Cap.dot_product => info.has_dot_product_cap = true,
+                    Cap.cooperative_matrix_khr => info.has_coop_matrix_cap = true,
                     else => {},
                 }
             },
@@ -1733,6 +2426,10 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                     info.has_physical_storage_buffer_ext = true;
                 } else if (std.mem.eql(u8, ext_name, spv_ext_16bit_storage)) {
                     info.has_16bit_storage_ext = true;
+                } else if (std.mem.eql(u8, ext_name, spv_ext_int_dot)) {
+                    info.has_int_dot_ext = true;
+                } else if (std.mem.eql(u8, ext_name, spv_ext_coop_mat)) {
+                    info.has_coop_matrix_ext = true;
                 }
             },
             Op.ext_inst_import => {
@@ -1887,6 +2584,45 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                 needs_gnu_shuffle = true;
                 info.has_group_non_uniform_shuffle_xor = true;
             },
+            Op.s_dot => {
+                if (!in_func or !in_block) return error.CodeOutsideBlock;
+                if (ops_len < 4) return error.InvalidInstructionLength;
+                try checkId(op0, bound);
+                try checkId(op1, bound);
+                try checkId(op2, bound);
+                try checkId(op3, bound);
+                info.has_sdot = true;
+            },
+            Op.coop_matrix_mul_add_khr => {
+                if (!in_func or !in_block) return error.CodeOutsideBlock;
+                if (ops_len < 5) return error.InvalidInstructionLength;
+                try checkId(op0, bound);
+                try checkId(op1, bound);
+                try checkId(op2, bound);
+                try checkId(op3, bound);
+                try checkId(op4, bound);
+                info.has_coop_matrix_mul_add = true;
+            },
+            Op.atomic_i_add, Op.atomic_s_min, Op.atomic_u_min, Op.atomic_s_max, Op.atomic_u_max => {
+                if (!in_func or !in_block) return error.CodeOutsideBlock;
+                if (ops_len != 6) return error.InvalidInstructionLength;
+                try checkId(op0, bound);
+                try checkId(op1, bound);
+                try checkId(op2, bound);
+                try checkId(op3, bound);
+                try checkId(op4, bound);
+                info.has_atomic_op = true;
+            },
+            Op.bit_field_s_extract, Op.bit_field_u_extract => {
+                if (!in_func or !in_block) return error.CodeOutsideBlock;
+                if (ops_len != 5) return error.InvalidInstructionLength;
+                try checkId(op0, bound);
+                try checkId(op1, bound);
+                try checkId(op2, bound);
+                try checkId(op3, bound);
+                try checkId(op4, bound);
+                info.has_bitfield_extract = true;
+            },
             Op.control_barrier => {
                 if (!in_func or !in_block) return error.CodeOutsideBlock;
                 if (ops_len != 3) return error.InvalidInstructionLength;
@@ -1939,6 +2675,14 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
     if (needs_pc16) {
         if (!info.has_storage_push_constant_16) return error.MissingRequiredCapability;
         if (!info.has_16bit_storage_ext) return error.MissingRequiredExtension;
+    }
+    if (info.has_sdot) {
+        if (!info.has_dot_product_cap) return error.MissingRequiredCapability;
+        if (!info.has_int_dot_ext) return error.MissingRequiredExtension;
+    }
+    if (info.has_coop_matrix_mul_add) {
+        if (!info.has_coop_matrix_cap) return error.MissingRequiredCapability;
+        if (!info.has_coop_matrix_ext) return error.MissingRequiredExtension;
     }
     if (!has_psb64_mem_model) return error.InvalidMemoryModel;
     if (info.entry_points == 0) return error.MissingEntryPoint;

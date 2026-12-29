@@ -80,7 +80,74 @@ pub const FieldType = enum {
             else => "0",
         };
     }
+
+    /// SPIR-V `ScalarBlockLayout` (`VK_EXT_scalar_block_layout`) type descriptor.
+    pub fn spirvScalarType(self: FieldType) []const u8 {
+        return switch (self) {
+            .u8 => "OpTypeInt 8 0",
+            .i8 => "OpTypeInt 8 1",
+            .u16 => "OpTypeInt 16 0",
+            .i16 => "OpTypeInt 16 1",
+            .u32 => "OpTypeInt 32 0",
+            .i32 => "OpTypeInt 32 1",
+            .u64 => "OpTypeInt 64 0",
+            .i64 => "OpTypeInt 64 1",
+            .f32 => "OpTypeFloat 32",
+            .f64 => "OpTypeFloat 64",
+        };
+    }
 };
+
+pub const SpirvFieldOffset = struct {
+    name: []const u8,
+    offset: usize,
+    size: usize,
+    array_stride: usize,
+};
+
+pub fn computeSpirvScalarLayout(
+    allocator: std.mem.Allocator,
+    s: StructSpec,
+) ![]SpirvFieldOffset {
+    const out = try allocator.alloc(SpirvFieldOffset, s.fields.len);
+    var offset: usize = 0;
+    for (s.fields, 0..) |f, i| {
+        const align_b = f.ty.alignBytes();
+        offset = std.mem.alignForward(usize, offset, align_b);
+        const elem_sz = f.ty.sizeBytes();
+        out[i] = .{
+            .name = f.name,
+            .offset = offset,
+            .size = elem_sz * f.array_len,
+            .array_stride = if (f.array_len > 1) elem_sz else 0,
+        };
+        offset += elem_sz * f.array_len;
+    }
+    return out;
+}
+
+test "computeSpirvScalarLayout matches C/Zig natural offsets" {
+    const allocator = std.testing.allocator;
+    const fields = [_]FieldSpec{
+        .{ .name = "ptr", .ty = .u64 },
+        .{ .name = "n", .ty = .u32 },
+        .{ .name = "flag", .ty = .u8 },
+        .{ .name = "eps", .ty = .f32 },
+        .{ .name = "arr", .ty = .u16, .array_len = 3 },
+    };
+    const s = StructSpec{ .name = "TestPush", .fields = &fields, .expected_size = 26 };
+    const layout = try computeSpirvScalarLayout(allocator, s);
+    defer allocator.free(layout);
+    try std.testing.expectEqual(@as(usize, 0), layout[0].offset);
+    try std.testing.expectEqual(@as(usize, 8), layout[1].offset);
+    try std.testing.expectEqual(@as(usize, 12), layout[2].offset);
+    try std.testing.expectEqual(@as(usize, 16), layout[3].offset);
+    try std.testing.expectEqual(@as(usize, 20), layout[4].offset);
+    try std.testing.expectEqual(@as(usize, 2), layout[4].array_stride);
+    try std.testing.expectEqual(@as(usize, 6), layout[4].size);
+    try std.testing.expectEqualStrings("OpTypeInt 32 0", FieldType.u32.spirvScalarType());
+    try std.testing.expectEqualStrings("OpTypeFloat 32", FieldType.f32.spirvScalarType());
+}
 
 pub const FieldSpec = struct {
     name: []const u8,
@@ -167,30 +234,31 @@ pub fn isValidIdent(name: []const u8) bool {
 /// Rejecting these up front ensures every emitted target parses cleanly.
 const RESERVED_KEYWORDS = [_][]const u8{
     // Zig keywords and builtin primitives that shadow or fail to parse.
-    "addrspace", "align", "allowzero", "and", "anyerror", "anyframe", "anyopaque", "anytype",
-    "asm", "async", "await", "bool", "break", "callconv", "catch", "comptime", "const",
-    "continue", "defer", "else", "enum", "errdefer", "error", "export", "extern", "false",
-    "fn", "for", "if", "inline", "linksection", "noalias", "noinline", "noreturn", "nosuspend",
-    "null", "opaque", "or", "orelse", "packed", "pub", "resume", "return", "struct", "suspend",
-    "switch", "test", "threadlocal", "true", "try", "type", "undefined", "union", "unreachable",
-    "usingnamespace", "var", "volatile", "while",
+    "addrspace",   "align",        "allowzero",    "and",       "anyerror",   "anyframe",      "anyopaque",        "anytype",
+    "asm",         "async",        "await",        "bool",      "break",      "callconv",      "catch",            "comptime",
+    "const",       "continue",     "defer",        "else",      "enum",       "errdefer",      "error",            "export",
+    "extern",      "false",        "fn",           "for",       "if",         "inline",        "linksection",      "noalias",
+    "noinline",    "noreturn",     "nosuspend",    "null",      "opaque",     "or",            "orelse",           "packed",
+    "pub",         "resume",       "return",       "struct",    "suspend",    "switch",        "test",             "threadlocal",
+    "true",        "try",          "type",         "undefined", "union",      "unreachable",   "usingnamespace",   "var",
+    "volatile",    "while",
     // C11 / C23 / C++17 / C++20 / HIP keywords (excluding duplicates already listed above).
-    "_Alignas", "_Alignof", "_Atomic", "_BitInt", "_Bool", "_Complex", "_Decimal128",
-    "_Decimal32", "_Decimal64", "_Generic", "_Imaginary", "_Noreturn", "_Static_assert",
-    "_Thread_local", "alignas", "alignof", "and_eq", "auto", "bitand", "bitor", "case",
-    "char", "char8_t", "char16_t", "char32_t", "class", "co_await", "co_return", "co_yield",
-    "compl", "concept", "const_cast", "consteval", "constexpr", "constinit", "decltype",
-    "default", "delete", "do", "double", "dynamic_cast", "explicit", "float", "friend",
-    "goto", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
-    "nullptr", "operator", "or_eq", "private", "protected", "public", "register",
-    "reinterpret_cast", "requires", "restrict", "short", "signed", "sizeof", "static",
-    "static_assert", "static_cast", "template", "this", "thread_local", "throw", "typedef",
-    "typeid", "typename", "typeof", "typeof_unqual", "unsigned", "using", "virtual", "void",
-    "wchar_t", "xor", "xor_eq",
+           "_Alignas",     "_Alignof",  "_Atomic",    "_BitInt",       "_Bool",            "_Complex",
+    "_Decimal128", "_Decimal32",   "_Decimal64",   "_Generic",  "_Imaginary", "_Noreturn",     "_Static_assert",   "_Thread_local",
+    "alignas",     "alignof",      "and_eq",       "auto",      "bitand",     "bitor",         "case",             "char",
+    "char8_t",     "char16_t",     "char32_t",     "class",     "co_await",   "co_return",     "co_yield",         "compl",
+    "concept",     "const_cast",   "consteval",    "constexpr", "constinit",  "decltype",      "default",          "delete",
+    "do",          "double",       "dynamic_cast", "explicit",  "float",      "friend",        "goto",             "int",
+    "long",        "mutable",      "namespace",    "new",       "noexcept",   "not",           "not_eq",           "nullptr",
+    "operator",    "or_eq",        "private",      "protected", "public",     "register",      "reinterpret_cast", "requires",
+    "restrict",    "short",        "signed",       "sizeof",    "static",     "static_assert", "static_cast",      "template",
+    "this",        "thread_local", "throw",        "typedef",   "typeid",     "typename",      "typeof",           "typeof_unqual",
+    "unsigned",    "using",        "virtual",      "void",      "wchar_t",    "xor",           "xor_eq",
     // Metal MSL keywords / address-space & entry qualifiers.
-    "bfloat", "buffer", "constant", "device", "fragment", "half", "kernel", "mesh", "metal",
-    "object", "object_data", "ray_data", "sampler", "texture", "thread", "threadgroup",
-    "threadgroup_imageblock", "vertex", "visible",
+              "bfloat",
+    "buffer",      "constant",     "device",       "fragment",  "half",       "kernel",        "mesh",             "metal",
+    "object",      "object_data",  "ray_data",     "sampler",   "texture",    "thread",        "threadgroup",      "threadgroup_imageblock",
+    "vertex",      "visible",
 };
 
 pub fn isReservedKeyword(name: []const u8) bool {

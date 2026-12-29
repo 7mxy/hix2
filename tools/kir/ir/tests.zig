@@ -1124,13 +1124,13 @@ test "standalone HIP export is self-contained, deterministic, and matches defaul
 
     // Default target_arch is gfx1030 (128 MB MALL); zero-MALL targets (e.g. gfx1150, gfx1011)
     // emit 0u so has_mall() evaluates to false and loads use the ordinary-load fallback.
-    try std.testing.expect(std.mem.indexOf(u8, sa_a, "inline constexpr TargetArch kTargetArch{32u, 65536u, 128u};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "inline constexpr TargetArch kTargetArch{32u, 65536u, 128u, true, true, false};") != null);
 
     const sa_1150 = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = true, .target_arch = .gfx1150 }, allocator);
     defer allocator.free(sa_1150);
     try std.testing.expect(!emit_hip.TargetArch.gfx1150.hasMall());
     try std.testing.expect(std.mem.indexOf(u8, sa_1150, "target=gfx1150") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sa_1150, "inline constexpr TargetArch kTargetArch{32u, 65536u, 0u};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_1150, "inline constexpr TargetArch kTargetArch{32u, 65536u, 0u, true, true, true};") != null);
     if (containsAny(sa_1150, &forbidden)) |bad| {
         std.debug.print("Forbidden token in standalone gfx1150 HIP: {s}\n", .{bad});
         return error.TestUnexpectedResult;
@@ -1140,12 +1140,12 @@ test "standalone HIP export is self-contained, deterministic, and matches defaul
     defer allocator.free(sa_1011);
     try std.testing.expect(!emit_hip.TargetArch.gfx1011.hasMall());
     try std.testing.expect(std.mem.indexOf(u8, sa_1011, "target=gfx1011") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sa_1011, "inline constexpr TargetArch kTargetArch{32u, 65536u, 0u};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_1011, "inline constexpr TargetArch kTargetArch{32u, 65536u, 0u, true, true, false};") != null);
 
     const sa_1100 = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = true, .target_arch = .gfx1100 }, allocator);
     defer allocator.free(sa_1100);
     try std.testing.expect(emit_hip.TargetArch.gfx1100.hasMall());
-    try std.testing.expect(std.mem.indexOf(u8, sa_1100, "inline constexpr TargetArch kTargetArch{32u, 65536u, 96u};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_1100, "inline constexpr TargetArch kTargetArch{32u, 65536u, 96u, true, true, true};") != null);
 }
 
 test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_DIR)" {
@@ -1206,4 +1206,530 @@ test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_
     const bool_eq_spv = try emit_spirv.emitKernel(&bool_eq_probe, allocator);
     defer allocator.free(bool_eq_spv);
     try dir.writeFile(io.io(), .{ .sub_path = "spv_bool_eq_probe.spv", .data = bool_eq_spv });
+
+    var k1_probe = try buildWaveK1ComputeProbe(allocator);
+    defer k1_probe.deinit(allocator);
+    const k1_spv = try emit_spirv.emitKernel(&k1_probe, allocator);
+    defer allocator.free(k1_spv);
+    try dir.writeFile(io.io(), .{ .sub_path = "wave_k1_compute.spv", .data = k1_spv });
+    const k1_msl = try emit_metal.emitModule(&.{k1_probe}, allocator);
+    defer allocator.free(k1_msl);
+    try dir.writeFile(io.io(), .{ .sub_path = "wave_k1_compute.metal", .data = k1_msl });
+    const k1_hip = try emit_hip.emitStandaloneModule(&.{k1_probe}, allocator);
+    defer allocator.free(k1_hip);
+    try dir.writeFile(io.io(), .{ .sub_path = "wave_k1_compute.standalone.hip.h", .data = k1_hip });
+
+    var k1_wmma_probe = try buildWaveK1WmmaProbe(allocator);
+    defer k1_wmma_probe.deinit(allocator);
+    const k1_wmma_spv = try emit_spirv.emitKernel(&k1_wmma_probe, allocator);
+    defer allocator.free(k1_wmma_spv);
+    try dir.writeFile(io.io(), .{ .sub_path = "wave_k1_wmma.spv", .data = k1_wmma_spv });
+    const k1_wmma_msl = try emit_metal.emitModule(&.{k1_wmma_probe}, allocator);
+    defer allocator.free(k1_wmma_msl);
+    try dir.writeFile(io.io(), .{ .sub_path = "wave_k1_wmma.metal", .data = k1_wmma_msl });
+}
+
+fn buildWaveK1ComputeProbe(allocator: std.mem.Allocator) !ast.Kernel {
+    var b = ast.Builder.init(allocator, "wave_k1_compute_probe", 32);
+    errdefer b.deinit();
+
+    const p_in_u = try b.addParam("in_u", .ptr_const, .u32);
+    const p_out_u = try b.addParam("out_u", .ptr_mut, .u32);
+    const p_in_f = try b.addParam("in_f", .ptr_const, .f32);
+    const p_out_f = try b.addParam("out_f", .ptr_mut, .f32);
+    const p_out_i = try b.addParam("out_i", .ptr_mut, .i32);
+    const p_n = try b.addParam("n", .scalar, .u32);
+
+    const s_u = try b.addLdsAligned("s_u", .u32, 32, 16);
+    const s_i = try b.addLdsAligned("s_i", .i32, 32, 16);
+    const s_f = try b.addLdsAligned("s_f", .f32, 128, 16);
+
+    const tid = try b.tid(.x);
+    const lane = try b.laneId();
+    const v4u = try b.declVar("v4u", .vec4_u32, false, try b.loadGlobalVec4(p_in_u, tid, .dlc));
+    const eu0 = try b.vec4Extract(try b.varRef(v4u.var_id), 0);
+    const eu1 = try b.vec4Extract(try b.varRef(v4u.var_id), 1);
+    const eu2 = try b.vec4Extract(try b.varRef(v4u.var_id), 2);
+    const eu3 = try b.vec4Extract(try b.varRef(v4u.var_id), 3);
+    const d4 = try b.declVar("d4", .i32, false, try b.dot4I8(eu0, eu1, try b.constI32(0)));
+    const bfe_u = try b.declVar("bu", .u32, false, try b.bfeU32(eu2, try b.constU32(4), try b.constU32(8)));
+    const bfe_i = try b.declVar("bi", .i32, false, try b.bfeI32(try b.varRef(d4.var_id), try b.constU32(0), try b.constU32(16)));
+    const bp = try b.declVar("bp", .u32, false, try b.bytePerm(eu0, eu1, eu3));
+
+    const packed_u = try b.vec4Pack(try b.varRef(bfe_u.var_id), try b.varRef(bp.var_id), eu2, eu3);
+    const st_v4u = try b.storeGlobalVec4(p_out_u, tid, packed_u, .nontemporal);
+
+    const v4f = try b.declVar("v4f", .vec4_f32, false, try b.loadGlobalVec4(p_in_f, tid, .cached));
+    const d2 = try b.declVar("d2", .f32, false, try b.dot2F16(eu0, eu1, try b.vec4Extract(try b.varRef(v4f.var_id), 0)));
+    const packed_f = try b.vec4Pack(
+        try b.varRef(d2.var_id),
+        try b.vec4Extract(try b.varRef(v4f.var_id), 1),
+        try b.vec4Extract(try b.varRef(v4f.var_id), 2),
+        try b.vec4Extract(try b.varRef(v4f.var_id), 3),
+    );
+    const st_v4f = try b.storeGlobalVec4(p_out_f, tid, packed_f, .cached);
+
+    const ag_u = try b.declVar("ag_u", .u32, false, try b.atomicGlobal(.add, p_out_u, try b.constU32(0), try b.varRef(bfe_u.var_id)));
+    const ag_umin = try b.declVar("ag_umin", .u32, false, try b.atomicGlobal(.min, p_out_u, try b.constU32(1), try b.varRef(ag_u.var_id)));
+    const ag_umax = try b.declVar("ag_umax", .u32, false, try b.atomicGlobal(.max, p_out_u, try b.constU32(2), try b.varRef(ag_umin.var_id)));
+    const ag_i = try b.declVar("ag_i", .i32, false, try b.atomicGlobal(.add, p_out_i, try b.constU32(0), try b.varRef(bfe_i.var_id)));
+    const ag_imin = try b.declVar("ag_imin", .i32, false, try b.atomicGlobal(.min, p_out_i, try b.constU32(1), try b.varRef(ag_i.var_id)));
+    const ag_imax = try b.declVar("ag_imax", .i32, false, try b.atomicGlobal(.max, p_out_i, try b.constU32(2), try b.varRef(ag_imin.var_id)));
+
+    // Both constant-index and dynamic-index LDS atomics.
+    const al_c = try b.declVar("al_c", .u32, false, try b.atomicLds(.add, s_u, try b.constU32(0), try b.varRef(ag_umax.var_id)));
+    const al_d = try b.declVar("al_d", .i32, false, try b.atomicLds(.max, s_i, lane, try b.varRef(ag_imax.var_id)));
+    const st_al_u = try b.storeGlobal(p_out_u, try b.constU32(3), try b.varRef(al_c.var_id), .cached);
+    const st_al_i = try b.storeGlobal(p_out_i, try b.constU32(3), try b.varRef(al_d.var_id), .cached);
+
+    const st_fw = try b.storeLds(s_f, tid, try b.varRef(d2.var_id));
+    const bar = try b.barrier();
+    const fw = try b.fwht128(s_f, try b.constU32(0));
+    const ld_fw = try b.storeGlobal(p_out_f, tid, try b.loadLds(s_f, tid), .cached);
+
+    const guard = try b.ifStmt(try b.bin(.lt, tid, try b.param(p_n)), &.{
+        v4u.stmt_id,
+        d4.stmt_id,
+        bfe_u.stmt_id,
+        bfe_i.stmt_id,
+        bp.stmt_id,
+        st_v4u,
+        v4f.stmt_id,
+        d2.stmt_id,
+        st_v4f,
+        ag_u.stmt_id,
+        ag_umin.stmt_id,
+        ag_umax.stmt_id,
+        ag_i.stmt_id,
+        ag_imin.stmt_id,
+        ag_imax.stmt_id,
+        al_c.stmt_id,
+        al_d.stmt_id,
+        st_al_u,
+        st_al_i,
+        st_fw,
+    }, &.{});
+
+    return try b.finish(&.{ guard, bar, fw, ld_fw });
+}
+
+fn buildWaveK1WmmaProbe(allocator: std.mem.Allocator) !ast.Kernel {
+    var b = ast.Builder.init(allocator, "wave_k1_wmma_probe", 32);
+    errdefer b.deinit();
+
+    const p_out = try b.addParam("out", .ptr_mut, .f32);
+    const s_a = try b.addLdsAligned("s_a", .f16, 256, 16);
+    const s_b = try b.addLdsAligned("s_b", .f16, 256, 16);
+    const s_c = try b.addLdsAligned("s_c", .f32, 256, 16);
+    const s_d = try b.addLdsAligned("s_d", .f32, 256, 16);
+
+    const tid = try b.tid(.x);
+    const st_a = try b.storeLds(s_a, tid, try b.constF32(1.0));
+    const st_b = try b.storeLds(s_b, tid, try b.constF32(1.0));
+    const st_c = try b.storeLds(s_c, tid, try b.constF32(0.0));
+    const bar = try b.barrier();
+    const wm = try b.wmma16x16F16(
+        s_a,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_b,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_c,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_d,
+        try b.constU32(0),
+        try b.constU32(16),
+    );
+    const st_out = try b.storeGlobal(p_out, tid, try b.loadLds(s_d, tid), .cached);
+
+    return try b.finish(&.{ st_a, st_b, st_c, bar, wm, st_out });
+}
+
+test "Wave K1 extensions lower cleanly to HIP, standalone HIP, Metal 4, and SPIR-V 1.6" {
+    const allocator = std.testing.allocator;
+
+    var k_cmp = try buildWaveK1ComputeProbe(allocator);
+    defer k_cmp.deinit(allocator);
+    try k_cmp.validate();
+
+    const hip_def = try emit_hip.emitModule(&.{k_cmp}, allocator);
+    defer allocator.free(hip_def);
+    const hip_sa = try emit_hip.emitModuleWithOptions(&.{k_cmp}, .{ .standalone = true, .target_arch = .gfx1030 }, allocator);
+    defer allocator.free(hip_sa);
+    const hip_1010 = try emit_hip.emitModuleWithOptions(&.{k_cmp}, .{ .standalone = true, .target_arch = .gfx1010 }, allocator);
+    defer allocator.free(hip_1010);
+    const hip_1100 = try emit_hip.emitModuleWithOptions(&.{k_cmp}, .{ .standalone = true, .target_arch = .gfx1100 }, allocator);
+    defer allocator.free(hip_1100);
+
+    // Lossless standalone HIP parity on kernel body.
+    const body_marker = "extern \"C\" __global__";
+    const def_idx = std.mem.indexOf(u8, hip_def, body_marker).?;
+    const sa_idx = std.mem.indexOf(u8, hip_sa, body_marker).?;
+    try std.testing.expectEqualStrings(hip_def[def_idx..], hip_sa[sa_idx..]);
+    try std.testing.expect(std.mem.indexOf(u8, hip_1010, "false, false, false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_1100, "true, true, true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_def, "#include \"hix2_kir_mma.h\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_def, "hix2_kir::kir_dot4_i8(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_def, "__builtin_amdgcn_sdot4") == null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_def, "kir_ir_load_vec4_dlc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_def, "kir_ir_fwht_128") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_def, "32u - offset") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_def, "__align__(16) __shared__") != null);
+
+    const msl = try emit_metal.emitModule(&.{k_cmp}, allocator);
+    defer allocator.free(msl);
+    const msl_b = try emit_metal.emitModule(&.{k_cmp}, allocator);
+    defer allocator.free(msl_b);
+    try std.testing.expectEqualStrings(msl, msl_b);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "kir_dot4_i8(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "kir_dot2_f16(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "kir_bfe_u32(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "32u - offset") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "kir_byte_perm(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "kir_fwht_128(") != null);
+
+    const spv_a = try emit_spirv.emitKernel(&k_cmp, allocator);
+    defer allocator.free(spv_a);
+    const spv_b = try emit_spirv.emitKernel(&k_cmp, allocator);
+    defer allocator.free(spv_b);
+    try std.testing.expectEqualSlices(u8, spv_a, spv_b);
+    const info = try emit_spirv.validateSpirv(spv_a);
+    try std.testing.expect(info.has_dot_product_cap);
+    try std.testing.expect(info.has_int_dot_ext);
+    try std.testing.expect(info.has_sdot);
+    try std.testing.expect(info.has_atomic_op);
+    try std.testing.expect(info.has_bitfield_extract);
+    try std.testing.expect(info.has_group_non_uniform_shuffle_xor);
+
+    // Cooperative matrix / WMMA kernel probe across all 3 backends.
+    var k_wm = try buildWaveK1WmmaProbe(allocator);
+    defer k_wm.deinit(allocator);
+    try k_wm.validate();
+
+    const wm_hip = try emit_hip.emitModule(&.{k_wm}, allocator);
+    defer allocator.free(wm_hip);
+    try std.testing.expect(std.mem.indexOf(u8, wm_hip, "kir_ir_wmma_16x16_f16(") != null);
+
+    const wm_msl = try emit_metal.emitModule(&.{k_wm}, allocator);
+    defer allocator.free(wm_msl);
+    try std.testing.expect(std.mem.indexOf(u8, wm_msl, "simdgroup_multiply_accumulate(") != null);
+
+    const wm_spv = try emit_spirv.emitKernel(&k_wm, allocator);
+    defer allocator.free(wm_spv);
+    const wm_info = try emit_spirv.validateSpirv(wm_spv);
+    try std.testing.expect(wm_info.has_coop_matrix_cap);
+    try std.testing.expect(wm_info.has_coop_matrix_ext);
+    try std.testing.expect(wm_info.has_coop_matrix_mul_add);
+}
+
+test "Wave K1 validator rejects invalid vec4 lane, LDS alignment, read-only atomics, and divergent collectives" {
+    const allocator = std.testing.allocator;
+
+    // 1. Invalid vec4_extract lane >= 4.
+    {
+        var b = ast.Builder.init(allocator, "bad_vec4_lane", 32);
+        defer b.deinit();
+        const p_in = try b.addParam("in_u", .ptr_const, .u32);
+        const v4 = try b.loadGlobalVec4(p_in, try b.constU32(0), .cached);
+        const bad = try b.declVar("bad", .u32, false, try b.vec4Extract(v4, 4));
+        var k = try b.finish(&.{bad.stmt_id});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidVec4Lane, k.validate());
+    }
+
+    // 2. Non-pow2 LDS alignment.
+    {
+        var b = ast.Builder.init(allocator, "bad_lds_align", 32);
+        defer b.deinit();
+        _ = try b.addLdsAligned("s", .f32, 32, 12);
+        var k = try b.finish(&.{});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidLdsAlignment, k.validate());
+    }
+
+    // 3. Atomic on read-only ptr_const param.
+    {
+        var b = ast.Builder.init(allocator, "bad_atomic_ro", 32);
+        defer b.deinit();
+        const p_ro = try b.addParam("ro", .ptr_const, .u32);
+        const d = try b.declVar("old", .u32, false, try b.atomicGlobal(.add, p_ro, try b.constU32(0), try b.constU32(1)));
+        var k = try b.finish(&.{d.stmt_id});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.StoreToReadOnlyParam, k.validate());
+    }
+
+    // 4. FWHT128 on LDS smaller than 128 elements.
+    {
+        var b = ast.Builder.init(allocator, "bad_fwht_sz", 32);
+        defer b.deinit();
+        const s = try b.addLds("s", .f32, 64);
+        const fw = try b.fwht128(s, try b.constU32(0));
+        var k = try b.finish(&.{fw});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidLdsCount, k.validate());
+    }
+
+    // 5. Divergent FWHT128 rejected.
+    {
+        var b = ast.Builder.init(allocator, "bad_fwht_div", 32);
+        defer b.deinit();
+        const s = try b.addLds("s", .f32, 128);
+        const fw = try b.fwht128(s, try b.constU32(0));
+        const ifs = try b.ifStmt(try b.bin(.eq, try b.laneId(), try b.constU32(0)), &.{fw}, &.{});
+        var k = try b.finish(&.{ifs});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+
+    // 6. Divergent WMMA rejected.
+    {
+        var b = ast.Builder.init(allocator, "bad_wmma_div", 32);
+        defer b.deinit();
+        const s_a = try b.addLds("s_a", .f16, 256);
+        const s_b = try b.addLds("s_b", .f16, 256);
+        const s_c = try b.addLds("s_c", .f32, 256);
+        const s_d = try b.addLds("s_d", .f32, 256);
+        const wm = try b.wmma16x16F16(s_a, try b.constU32(0), try b.constU32(16), s_b, try b.constU32(0), try b.constU32(16), s_c, try b.constU32(0), try b.constU32(16), s_d, try b.constU32(0), try b.constU32(16));
+        const ifs = try b.ifStmt(try b.bin(.eq, try b.laneId(), try b.constU32(0)), &.{wm}, &.{});
+        var k = try b.finish(&.{ifs});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+
+    // 7. Multi-wave FWHT128 rejected (would race on the same 128 LDS entries).
+    {
+        var b = ast.Builder.init(allocator, "bad_fwht_multiwave", 64);
+        defer b.deinit();
+        const s = try b.addLds("s", .f32, 128);
+        const fw = try b.fwht128(s, try b.constU32(0));
+        var k = try b.finish(&.{fw});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidBlockThreads, k.validate());
+    }
+
+    // 8. Multi-wave WMMA rejected; lane-varying WMMA offset rejected; single-wave wave_id offset accepted.
+    {
+        var b = ast.Builder.init(allocator, "bad_wmma_multiwave", 64);
+        defer b.deinit();
+        const s_a = try b.addLds("s_a", .f16, 256);
+        const s_b = try b.addLds("s_b", .f16, 256);
+        const s_c = try b.addLds("s_c", .f32, 256);
+        const s_d = try b.addLds("s_d", .f32, 256);
+        const wm = try b.wmma16x16F16(s_a, try b.constU32(0), try b.constU32(16), s_b, try b.constU32(0), try b.constU32(16), s_c, try b.constU32(0), try b.constU32(16), s_d, try b.constU32(0), try b.constU32(16));
+        var k = try b.finish(&.{wm});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidBlockThreads, k.validate());
+    }
+    {
+        var b = ast.Builder.init(allocator, "bad_wmma_lane_off", 32);
+        defer b.deinit();
+        const s_a = try b.addLds("s_a", .f16, 256);
+        const s_b = try b.addLds("s_b", .f16, 256);
+        const s_c = try b.addLds("s_c", .f32, 256);
+        const s_d = try b.addLds("s_d", .f32, 256);
+        const wm = try b.wmma16x16F16(s_a, try b.laneId(), try b.constU32(16), s_b, try b.constU32(0), try b.constU32(16), s_c, try b.constU32(0), try b.constU32(16), s_d, try b.constU32(0), try b.constU32(16));
+        var k = try b.finish(&.{wm});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+    {
+        var b = ast.Builder.init(allocator, "ok_wmma_wave_off", 32);
+        defer b.deinit();
+        const s_a = try b.addLds("s_a", .f16, 512);
+        const s_b = try b.addLds("s_b", .f16, 256);
+        const s_c = try b.addLds("s_c", .f32, 256);
+        const s_d = try b.addLds("s_d", .f32, 256);
+        const w_off = try b.bin(.mul, try b.waveId(), try b.constU32(256));
+        const wm = try b.wmma16x16F16(s_a, w_off, try b.constU32(16), s_b, try b.constU32(0), try b.constU32(16), s_c, try b.constU32(0), try b.constU32(16), s_d, try b.constU32(0), try b.constU32(16));
+        var k = try b.finish(&.{wm});
+        defer k.deinit(allocator);
+        try k.validate();
+    }
+
+    // 9. Lane-varying FWHT128 offset rejected.
+    {
+        var b = ast.Builder.init(allocator, "bad_fwht_lane_off", 32);
+        defer b.deinit();
+        const s = try b.addLds("s", .f32, 128);
+        const fw = try b.fwht128(s, try b.laneId());
+        var k = try b.finish(&.{fw});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+
+    // 10. Out-of-bounds param ID in load_global_vec4 fails cleanly before SPIR-V usage scan.
+    {
+        var b = ast.Builder.init(allocator, "bad_vec4_pid", 32);
+        defer b.deinit();
+        const p_out = try b.addParam("out", .ptr_mut, .u32);
+        const bad_load = try b.addExpr(.{ .load_global_vec4 = .{ .param = 99, .index = try b.constU32(0), .cache_policy = .cached } });
+        const dv = try b.declVar("v", .vec4_u32, false, bad_load);
+        const st = try b.storeGlobalVec4(p_out, try b.constU32(0), try b.varRef(dv.var_id), .cached);
+        var k = try b.finish(&.{ dv.stmt_id, st });
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.ParamOutOfBounds, emit_spirv.emitKernel(&k, allocator));
+    }
+
+    // 11. Out-of-bounds constant FWHT128 window rejected.
+    {
+        var b = ast.Builder.init(allocator, "bad_fwht_oob", 32);
+        defer b.deinit();
+        const s = try b.addLds("s", .f32, 128);
+        const fw = try b.fwht128(s, try b.constU32(4));
+        var k = try b.finish(&.{fw});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.LdsOutOfBounds, k.validate());
+    }
+
+    // 12. Out-of-bounds WMMA constant tile offset/stride rejected.
+    {
+        var b = ast.Builder.init(allocator, "bad_wmma_oob", 32);
+        defer b.deinit();
+        const s_a = try b.addLds("s_a", .f16, 256);
+        const s_b = try b.addLds("s_b", .f16, 256);
+        const s_c = try b.addLds("s_c", .f32, 256);
+        const s_d = try b.addLds("s_d", .f32, 256);
+        const wm = try b.wmma16x16F16(s_a, try b.constU32(8), try b.constU32(16), s_b, try b.constU32(0), try b.constU32(16), s_c, try b.constU32(0), try b.constU32(16), s_d, try b.constU32(0), try b.constU32(16));
+        var k = try b.finish(&.{wm});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.LdsOutOfBounds, k.validate());
+    }
+    {
+        var b = ast.Builder.init(allocator, "bad_wmma_stride", 32);
+        defer b.deinit();
+        const s_a = try b.addLds("s_a", .f16, 256);
+        const s_b = try b.addLds("s_b", .f16, 256);
+        const s_c = try b.addLds("s_c", .f32, 256);
+        const s_d = try b.addLds("s_d", .f32, 256);
+        const wm = try b.wmma16x16F16(s_a, try b.constU32(0), try b.constU32(8), s_b, try b.constU32(0), try b.constU32(16), s_c, try b.constU32(0), try b.constU32(16), s_d, try b.constU32(0), try b.constU32(16));
+        var k = try b.finish(&.{wm});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.LdsOutOfBounds, k.validate());
+    }
+
+    // 13. Out-of-bounds atomic param/LDS IDs fail cleanly before Metal preamble scan.
+    {
+        var b = ast.Builder.init(allocator, "bad_atomic_pid", 32);
+        defer b.deinit();
+        const bad_atom = try b.addExpr(.{ .atomic_global = .{
+            .op = .add,
+            .param = 99,
+            .index = try b.constU32(0),
+            .value = try b.constU32(1),
+        } });
+        const dv = try b.declVar("old", .u32, false, bad_atom);
+        var k = try b.finish(&.{dv.stmt_id});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.ParamOutOfBounds, emit_metal.emitModule(&.{k}, allocator));
+    }
+    {
+        var b = ast.Builder.init(allocator, "bad_atomic_lid", 32);
+        defer b.deinit();
+        const bad_atom = try b.addExpr(.{ .atomic_lds = .{
+            .op = .add,
+            .lds = 99,
+            .index = try b.constU32(0),
+            .value = try b.constU32(1),
+        } });
+        const dv = try b.declVar("old", .u32, false, bad_atom);
+        var k = try b.finish(&.{dv.stmt_id});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.LdsOutOfBounds, emit_metal.emitModule(&.{k}, allocator));
+    }
+
+    // 14. Orphan (unreachable) out-of-bounds atomic_lds fails cleanly in SPIR-V & Metal emitters.
+    {
+        var b = ast.Builder.init(allocator, "bad_orphan_atomic_lid", 32);
+        defer b.deinit();
+        _ = try b.addExpr(.{ .atomic_lds = .{
+            .op = .add,
+            .lds = 99,
+            .index = try b.constU32(0),
+            .value = try b.constU32(1),
+        } });
+        var k = try b.finish(&.{});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.LdsOutOfBounds, emit_spirv.emitKernel(&k, allocator));
+        try std.testing.expectError(error.LdsOutOfBounds, emit_metal.emitModule(&.{k}, allocator));
+    }
+}
+
+test "SPIR-V emits VulkanMemoryModelDeviceScope when WMMA module uses device atomics" {
+    const allocator = std.testing.allocator;
+    var b = ast.Builder.init(allocator, "wmma_plus_atomic", 32);
+    defer b.deinit();
+    const p_out = try b.addParam("out", .ptr_mut, .u32);
+    const s_a = try b.addLds("s_a", .f16, 256);
+    const s_b = try b.addLds("s_b", .f16, 256);
+    const s_c = try b.addLds("s_c", .f32, 256);
+    const s_d = try b.addLds("s_d", .f32, 256);
+    const wm = try b.wmma16x16F16(
+        s_a,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_b,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_c,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_d,
+        try b.constU32(0),
+        try b.constU32(16),
+    );
+    const old = try b.declVar("old", .u32, false, try b.atomicGlobal(.add, p_out, try b.constU32(0), try b.constU32(1)));
+    var k = try b.finish(&.{ wm, old.stmt_id });
+    defer k.deinit(allocator);
+
+    const spv = try emit_spirv.emitModule(&.{k}, allocator);
+    defer allocator.free(spv);
+
+    // Search for OpCapability (opcode 17, word count 2 -> 0x00020011) with operand 5346 (VulkanMemoryModelDeviceScope).
+    var found_cap = false;
+    var i: usize = 20;
+    while (i + 8 <= spv.len) : (i += 4) {
+        const w0 = std.mem.readInt(u32, spv[i..][0..4], .little);
+        const w1 = std.mem.readInt(u32, spv[i + 4 ..][0..4], .little);
+        if (w0 == 0x0002_0011 and w1 == 5346) {
+            found_cap = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_cap);
+}
+
+test "HIP WMMA fallback stages accumulators before writing out_lds" {
+    const allocator = std.testing.allocator;
+    var b = ast.Builder.init(allocator, "wmma_alias_safe", 32);
+    defer b.deinit();
+    const s_a = try b.addLds("s_a", .f16, 256);
+    const s_b = try b.addLds("s_b", .f16, 256);
+    const s_c = try b.addLds("s_c", .f32, 256);
+    const wm = try b.wmma16x16F16(
+        s_a,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_b,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_c,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_c,
+        try b.constU32(0),
+        try b.constU32(16),
+    );
+    var k = try b.finish(&.{wm});
+    defer k.deinit(allocator);
+
+    const hip = try emit_hip.emitStandaloneModule(&.{k}, allocator);
+    defer allocator.free(hip);
+
+    const idx_acc = std.mem.indexOf(u8, hip, "float acc[8];") orelse return error.TestUnexpectedResult;
+    const idx_sync = std.mem.indexOf(u8, hip, "__syncthreads();") orelse return error.TestUnexpectedResult;
+    const idx_store = std.mem.indexOf(u8, hip, "out_lds[out_off + m * out_stride + n] = acc[e];") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(idx_acc < idx_sync);
+    try std.testing.expect(idx_sync < idx_store);
 }

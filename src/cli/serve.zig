@@ -2479,6 +2479,33 @@ pub fn computeHy41UsableVram(vram_bytes: u64, gpu_mem_util: f64) u64 {
     return @intFromFloat(@as(f64, @floatFromInt(vram_bytes)) * util);
 }
 
+/// Resolve VRAM- and runner-gated `max_active_seqs` for Hy4.1 continuous batching.
+/// Safely clamps to `runner_kv_slots` (currently `Hy41Engine.RUNNER_KV_SLOTS = 1`
+/// because `runner.zig` uses a flat single-slot KV arena).
+pub fn resolveHy41MaxActiveSeqs(
+    hy_cfg: *const @import("../model/hy41/config.zig").Hy41Config,
+    tp_world: u32,
+    usable_vram_bytes: u64,
+    max_seq: u32,
+    max_chunk: u32,
+    kv_i8: bool,
+    dfly_enabled: bool,
+    requested_max_active_seqs: usize,
+    runner_kv_slots: usize,
+) !hy41_engine.KvBudgetDecision {
+    return hy41_engine.computeMaxActiveSeqsForVram(
+        hy_cfg,
+        tp_world,
+        usable_vram_bytes,
+        max_seq,
+        max_chunk,
+        kv_i8,
+        dfly_enabled,
+        requested_max_active_seqs,
+        runner_kv_slots,
+    );
+}
+
 pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     const opts = opts_in.common;
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
@@ -2523,8 +2550,31 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     const usable_vram: u64 = computeHy41UsableVram(minSelectedGpuVram(opts.topo, tp_world), opts.gpu_mem_util);
     const kv_mode = try resolveHy41KvMode(&probe_cfg, tp_world, usable_vram, max_seq, max_chunk, load_dfly, opts_in.kv_cache_mode);
     const kv_i8 = (kv_mode == .int8_per32);
-    if (opts.max_active_seqs > 1) {
-        try out.print("[hy41-serve] note: single-slot KV runtime caps active decode concurrency to 1 (queued={d})\n", .{opts.max_active_seqs});
+    const slot_decision = try resolveHy41MaxActiveSeqs(
+        &probe_cfg,
+        tp_world,
+        usable_vram,
+        max_seq,
+        max_chunk,
+        kv_i8,
+        load_dfly,
+        opts.max_active_seqs,
+        hy41_engine.Hy41Engine.RUNNER_KV_SLOTS,
+    );
+    if (slot_decision.capped_by_runner) {
+        try out.print(
+            "[hy41-serve] note: runner single-slot KV layout clamps active decode concurrency {d} -> {d} (queued requests wait safely; no KV aliasing)\n",
+            .{ opts.max_active_seqs, slot_decision.admitted_slots },
+        );
+    } else if (slot_decision.capped_by_vram) {
+        try out.print(
+            "[hy41-serve] note: VRAM budget clamps active decode concurrency {d} -> {d} ({d:.2} GiB/seq)\n",
+            .{
+                opts.max_active_seqs,
+                slot_decision.admitted_slots,
+                @as(f64, @floatFromInt(slot_decision.kv_bytes_per_seq)) / (1024.0 * 1024.0 * 1024.0),
+            },
+        );
     }
 
     const rt = try hy41_runner.Hy41Runtime.init(
@@ -2548,7 +2598,8 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
         .{
             .max_seq_len = max_seq,
             .max_chunk = max_chunk,
-            .max_active_seqs = 1,
+            .max_active_seqs = slot_decision.admitted_slots,
+            .kv_budget_bytes = slot_decision.available_kv_bytes,
             .tp_world = tp_world,
             .ep_world = tp_world,
             .kv_i8 = kv_i8,
@@ -6895,6 +6946,29 @@ test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.UnsupportedTestMode, runHy41Serve(.{ .common = c_test_srv }, &ew));
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "test server") != null);
+}
+
+test "Hy41 serve resolveHy41MaxActiveSeqs lifts cap when runner and VRAM permit and clamps otherwise" {
+    const hy_cfg_mod = @import("../model/hy41/config.zig");
+    const hy_cfg = hy_cfg_mod.Hy41Config.initDefault();
+    const vram_32g: u64 = 32 * 1024 * 1024 * 1024;
+    const usable_98 = computeHy41UsableVram(vram_32g, 0.98);
+
+    // When runner supports >= 4 KV slots and VRAM allows, lifts cap to >= 4.
+    const d_open = try resolveHy41MaxActiveSeqs(&hy_cfg, 4, usable_98, 262_144, 256, true, true, 4, 4);
+    try std.testing.expectEqual(@as(usize, 4), d_open.admitted_slots);
+    try std.testing.expect(!d_open.capped_by_runner);
+    try std.testing.expect(!d_open.capped_by_vram);
+
+    // Current runner.zig is single-slot (RUNNER_KV_SLOTS = 1): clamps safely without aliasing.
+    const d_cur = try resolveHy41MaxActiveSeqs(&hy_cfg, 4, usable_98, 262_144, 256, true, true, 4, hy41_engine.Hy41Engine.RUNNER_KV_SLOTS);
+    try std.testing.expectEqual(@as(usize, 1), d_cur.admitted_slots);
+    try std.testing.expect(d_cur.capped_by_runner);
+
+    // Tight VRAM clamps safely even when runner supports multi-slot.
+    const d_vram = try resolveHy41MaxActiveSeqs(&hy_cfg, 4, computeHy41UsableVram(vram_32g, 0.72), 262_144, 256, true, true, 4, 4);
+    try std.testing.expect(d_vram.admitted_slots < 4);
+    try std.testing.expect(d_vram.capped_by_vram);
 }
 
 test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {

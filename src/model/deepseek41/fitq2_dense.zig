@@ -17,7 +17,7 @@ const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
 
-pub const MAX_O_GROUPS_LOCAL: usize = 16;
+pub const MAX_O_GROUPS_LOCAL: usize = 32;
 
 /// TP slice of one `[N, K]` matrix: rows `[row_start, row_start+row_count)`, cols likewise.
 /// A zero count means the full extent. Same meaning as `weights.zig` `MatrixSliceSpec`.

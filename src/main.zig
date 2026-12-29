@@ -105,6 +105,11 @@ const cli_graphs_bench = @import("cli/graphs_bench.zig");
 const cli_quality = @import("cli/quality.zig");
 const cli_init_config = @import("cli/init_config.zig");
 
+fn selectFitq2GoldenDir(run_lfm3: bool, run_qwen4_vision: bool, golden_dir: ?[]const u8) ?[]const u8 {
+    if (run_lfm3 or run_qwen4_vision) return null;
+    return golden_dir;
+}
+
 fn allowDeepSeek41OnBackend(cli: cli_args.CliConfig) bool {
     return cli.backend_kind == .metal or
         cli.backend_kind == .kfd_aql or
@@ -1282,7 +1287,7 @@ pub fn main(init: std.process.Init) !void {
         try fitq_test.runTestFitq(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_fitq2) {
-        if (cli.golden_dir) |dir| {
+        if (selectFitq2GoldenDir(cli.run_test_lfm3, cli.run_test_qwen4_vision, cli.golden_dir)) |dir| {
             if (ds41_fitq2_dense_gpu.enabled()) {
                 try ds41_fitq2_dense_gpu.run(allocator, io, device, q, &sig, hsaco_dir, mem_kind, dir, out);
             } else try fitq2_test.runTestDeepSeekFitq2Expert(allocator, io, device, q, &sig, hsaco_dir, mem_kind, dir, out);
@@ -1687,6 +1692,14 @@ test "FITQ2 serving allows DeepSeek 4.1 on KFD and other supported models on KFD
     try std.testing.expect(isFitq2ServeSupported(.deepseek41, .kfd_aql));
     try std.testing.expect(!isFitq2ServeSupported(.deepseek41, .hip_thin));
     try std.testing.expect(!isFitq2ServeSupported(.deepseek41, .metal));
+}
+
+test "selectFitq2GoldenDir ignores golden_dir owned by other test suites" {
+    try std.testing.expectEqualStrings("/ds41", selectFitq2GoldenDir(false, false, "/ds41").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), selectFitq2GoldenDir(false, false, null));
+    try std.testing.expectEqual(@as(?[]const u8, null), selectFitq2GoldenDir(true, false, "/lfm3"));
+    try std.testing.expectEqual(@as(?[]const u8, null), selectFitq2GoldenDir(false, true, "/qwen4v"));
+    try std.testing.expectEqual(@as(?[]const u8, null), selectFitq2GoldenDir(true, true, "/both"));
 }
 
 test "allowDeepSeek41OnBackend permits Metal and RDNA serve/bench while rejecting CPU" {

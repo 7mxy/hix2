@@ -3262,8 +3262,8 @@ pub const Runner = struct {
         }
     }
 
-    /// FITQ2 projection through `self.sub` (same three kernels as `fitq2_projection.Projection.submit`:
-    /// rotate+quantize activations, packed GEMV/GEMM, output unrotation).
+    /// FITQ2 projection through the shared `fitq2_projection.Projection.submit` path
+    /// (preserves dynamic LDS for aligned `rot_in > 1024` rotations and selected prefill tile).
     fn submitFitq2Dense(
         self: *const Runner,
         rk: *const RankState,
@@ -3276,80 +3276,9 @@ pub const Runner = struct {
         out_stride: u32,
         tokens: u32,
     ) !void {
-        if (tokens == 0) return;
-        if (!kernels.loaded) return error.MissingFitq2Kernels;
-        const k = fm.desc.k_cols;
-        const n = fm.desc.r_total;
-        if (k == 0 or n == 0 or x_stride < k or out_stride < n) return error.InvalidFitq2ProjectionShape;
-        if (fm.desc.rot_in > 1024) return error.UnsupportedFitq2Rotation; // would need 16 KiB LDS
-        const blocks = @as(usize, tokens) * ((@as(usize, k) + 127) / 128);
-        if (scratch.activation.size < @as(usize, tokens) * k or
-            scratch.scales.size < blocks * @sizeOf(f32) or scratch.sums.size < blocks * @sizeOf(i32))
-        {
-            return error.InsufficientFitq2ProjectionScratch;
-        }
-        try self.sub(rk, kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqQuantA8Blk128Args{
-            .x_va = x_va,
-            .sign_in_va = fm.desc.sign_in_va,
-            .out_i8_va = scratch.activation.va,
-            .out_sc_va = scratch.scales.va,
-            .out_sum_va = scratch.sums.va,
-            .n_rows = tokens,
-            .k_cols = k,
-            .rot_in = fm.desc.rot_in,
-            .x_stride = x_stride,
-            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
-            ._pad = 0,
-        });
-        const matmul = kernels.forCode(fm.desc.code);
-        if (tokens <= 4) {
-            try self.sub(rk, matmul.gemv_a8, .{ (n + 63) / 64, tokens, 1 }, .{ 64, 1, 1 }, abi.Hix2FitqGemvA8Args{
-                .x_i8_va = scratch.activation.va,
-                .x_sc_va = scratch.scales.va,
-                .x_sum_va = scratch.sums.va,
-                .desc_va = fm.desc_va,
-                .router_ids_va = 0,
-                .out_va = out_va,
-                .m_tokens = tokens,
-                .out_stride = out_stride,
-                .expert_mod = 1,
-                .x_src_div = 1,
-                .out_f32 = 0,
-                .use_slc = 0,
-            });
-        } else {
-            const launch = self.fitq2_prefill.launch(matmul, tokens, k, n);
-            try self.sub(rk, launch.kernel, launch.grid, launch.block, abi.Hix2FitqGemmA8Args{
-                .x_i8_va = scratch.activation.va,
-                .x_sc_va = scratch.scales.va,
-                .x_sum_va = scratch.sums.va,
-                .sorted_ids_va = 0,
-                .cta_info_va = 0,
-                .num_ctas_va = 0,
-                .descs_va = fm.desc_va,
-                .out_va = out_va,
-                .pairs = tokens,
-                .x_src_div = 1,
-                .out_stride = out_stride,
-                .expert_mod = 1,
-                .out_f32 = 0,
-                .split_k = 0,
-            });
-        }
-        if (fm.desc.rot_out > 1) {
-            try self.sub(rk, kernels.unrot_out, .{ (n + 511) / 512, tokens, 1 }, .{ 128, 1, 1 }, abi.Hix2FitqUnrotOutArgs{
-                .y_va = out_va,
-                .out_signs_va = fm.desc.out_signs_va,
-                .descs_va = 0,
-                .eids_va = 0,
-                .n_rows = tokens,
-                .n_cols = n,
-                .rot_out = fm.desc.rot_out,
-                .out_stride = out_stride,
-                .expert_mod = 0,
-                .is_f32 = 0,
-            });
-        }
+        var proj = fm;
+        proj.prefill = self.fitq2_prefill;
+        return proj.submit(self.device, rk.q, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{ .flush_doorbell = false });
     }
 
     fn submitMat(

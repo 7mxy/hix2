@@ -97,6 +97,13 @@ fn refSliced(allocator: std.mem.Allocator, x: []const f16, w_full: []const f32, 
 
 const Case = struct { label: []const u8, mp: *const dense.MatPlan };
 
+pub fn validateTpWorld(world: u32) !void {
+    switch (world) {
+        1, 2, 4, 8 => {},
+        else => return error.InvalidTpWorld,
+    }
+}
+
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -116,6 +123,7 @@ pub fn run(
     const mc = &opened.mc;
     const layer = envU32("HIX2_DS41_FITQ2_DENSE_LAYER", 2);
     const world = envU32("HIX2_DS41_FITQ2_DENSE_TP", 4);
+    try validateTpWorld(world);
     const kernels = try fitq.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir);
     const tile = projection.Prefill.select(util.env.getSlice(util.env.Names.ds41_fitq2_prefill_tile) orelse "", world, device.gfxTarget(0) == hal.parseGfxTarget("gfx1030"));
     var wide_pass: u32 = 0;
@@ -228,4 +236,9 @@ pub fn run(
     try out.print("[DS4.1 FITQ2 dense] passed={d} kfd_evicted_ms_delta={d} ms\n", .{ n_pass, ev_delta });
     try out.flush();
     if (ev_delta != 0) return error.KfdEvictions;
+}
+
+test "validateTpWorld accepts only 1, 2, 4, or 8" {
+    for ([_]u32{ 1, 2, 4, 8 }) |w| try validateTpWorld(w);
+    for ([_]u32{ 0, 3, 5, 6, 7, 16 }) |w| try std.testing.expectError(error.InvalidTpWorld, validateTpWorld(w));
 }

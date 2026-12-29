@@ -2842,13 +2842,14 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             return error.OutOfMemory;
         }
         const active_host_embed_bytes: u64 = if (ecfg.host_embed) host_embed_total_bytes else 0;
+        var fitq2_stage_bytes: u64 = 0;
         if (offload_plan.moe_offload_vram_mb > 0) {
             if (ecfg.fitq2_stage_prefill) {
-                const stage_bytes = try fp.fitq2StageBytes(offload_plan.moe_offload_vram_mb);
-                const required = off_weights +| scratch_b +| (@as(u64, ecfg.max_active_seqs) *| kv_per_slot) +|
-                    (@as(u64, offload_plan.moe_offload_vram_mb) *| (1024 * 1024)) +| stage_bytes;
-                if (required > budget) {
-                    try out.print("Error: FITQ2 prefill staging needs {d} MiB per rank including both VRAM banks, with {d} MiB available\n", .{ required / (1024 * 1024), budget / (1024 * 1024) });
+                fitq2_stage_bytes = try fp.fitq2StageBytes(offload_plan.moe_offload_vram_mb);
+                const min_required = off_weights +| scratch_b +| kv_per_slot +|
+                    (@as(u64, offload_plan.moe_offload_vram_mb) *| (1024 * 1024)) +| fitq2_stage_bytes;
+                if (min_required > budget) {
+                    try out.print("Error: FITQ2 prefill staging needs {d} MiB per rank including both VRAM banks and one slot, with {d} MiB available\n", .{ min_required / (1024 * 1024), budget / (1024 * 1024) });
                     return error.OutOfMemory;
                 }
             }
@@ -2928,10 +2929,10 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             }
         }
 
-        const w_active: u64 = if (ecfg.moe_offload_vram_mb > 0)
+        const w_active: u64 = (if (ecfg.moe_offload_vram_mb > 0)
             off_weights +| (@as(u64, ecfg.moe_offload_vram_mb) * 1024 * 1024)
         else
-            full_weights;
+            full_weights) +| fitq2_stage_bytes;
         const ring_vram_budget = budget -| (w_active +| scratch_b);
         const derived_slot_cap = ds41_engine.maxBatchSlotsFor(ds41_spec, &c.active_model_cfg, 2, ring_vram_budget);
         ecfg.max_active_seqs = @min(ecfg.max_active_seqs, derived_slot_cap);

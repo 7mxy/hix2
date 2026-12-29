@@ -252,6 +252,10 @@ pub const ParsedApiRequest = struct {
     route: RouteKind,
     model_name: []u8,
     prompt_text: []u8,
+    /// Optional pre-tokenized prompt IDs (e.g. `/v1/completions` with integer array `prompt`).
+    prompt_token_ids: ?[]u32 = null,
+    /// Optional vLLM `add_special_tokens` override for `/v1/completions`.
+    add_special_tokens: ?bool = null,
     images: []mm.DecodedImage,
     sampling: SamplingParams,
     include_usage: bool = false,
@@ -264,11 +268,25 @@ pub const ParsedApiRequest = struct {
     stop_sequences: [][]u8 = &.{},
     response_format: ResponseFormat = .{},
     tool_choice_constraint: ToolChoiceConstraint = .{},
+    /// True when client requested completion token logprobs (`logprobs: true` on chat, or `logprobs: int` on completions).
+    logprobs: bool = false,
+    /// Number of top alternative tokens requested (`0..20`).
+    top_logprobs: u16 = 0,
+    /// vLLM extension on `/v1/completions`: non-null requests prompt logprobs with this top-K (`0..256`).
+    prompt_logprobs: ?u16 = null,
+    /// OpenAI `/v1/completions` `echo` flag.
+    echo: bool = false,
+    /// Explicit thinking override parsed from `enable_thinking` or `chat_template_kwargs.enable_thinking`.
+    enable_thinking: ?bool = null,
     tool_schemas: []tool_calls_mod.ToolSchema = &.{},
 
     pub fn hasDecodeConstraint(self: *const ParsedApiRequest) bool {
         return grammar_mask.shouldActivate(self.response_format.kind) or
             self.tool_choice_constraint.isConstrained();
+    }
+
+    pub fn requestsLogprobs(self: *const ParsedApiRequest) bool {
+        return self.logprobs or self.prompt_logprobs != null;
     }
 
     /// Deterministic best-effort hash of `prompt_cache_key` for cache-affinity
@@ -282,6 +300,7 @@ pub const ParsedApiRequest = struct {
     pub fn deinit(self: *ParsedApiRequest) void {
         self.allocator.free(self.model_name);
         self.allocator.free(self.prompt_text);
+        if (self.prompt_token_ids) |ids| self.allocator.free(ids);
         if (self.prompt_cache_key) |k| self.allocator.free(k);
         if (self.cache_control) |*cc| cc.deinit(self.allocator);
         for (self.stop_sequences) |s| self.allocator.free(s);
@@ -1254,6 +1273,9 @@ pub fn parseApiRequestWithOpts(
 
     var prompt = std.ArrayList(u8).empty;
     errdefer prompt.deinit(allocator);
+    var prompt_token_ids: ?[]u32 = null;
+    errdefer if (prompt_token_ids) |ids| allocator.free(ids);
+    var add_special_tokens: ?bool = null;
     var images = std.ArrayList(mm.DecodedImage).empty;
     errdefer {
         for (images.items) |*im| im.deinit();
@@ -1265,6 +1287,10 @@ pub fn parseApiRequestWithOpts(
     var allow_native_tools = false;
     var emit_anthropic_thinking = false;
     var parallel_tool_calls = true;
+    var logprobs_req = false;
+    var top_logprobs_req: u16 = 0;
+    var prompt_logprobs_req: ?u16 = null;
+    var echo_req = false;
     var prompt_cache_key: ?[]u8 = null;
     errdefer if (prompt_cache_key) |k| allocator.free(k);
     var cache_control: ?CacheControl = null;
@@ -1388,6 +1414,24 @@ pub fn parseApiRequestWithOpts(
             if (template == .mistral5 and !enable_value.bool) {
                 mistral_reasoning_effort = "low";
                 mistral_thinking_disabled = true;
+            }
+        }
+        if (root.get("chat_template_kwargs")) |ctk_val| {
+            if (ctk_val != .null) {
+                if (ctk_val != .object) return error.InvalidJsonBody;
+                if (ctk_val.object.get("enable_thinking")) |et_val| {
+                    if (et_val != .null) {
+                        if (et_val != .bool) return error.InvalidJsonBody;
+                        // Top-level `enable_thinking` takes precedence when both are present.
+                        if (enable_thinking_opt == null) {
+                            enable_thinking_opt = et_val.bool;
+                            if (template == .mistral5 and !et_val.bool) {
+                                mistral_reasoning_effort = "low";
+                                mistral_thinking_disabled = true;
+                            }
+                        }
+                    }
+                }
             }
         }
         if (route == .anthropic_messages) {
@@ -1546,13 +1590,94 @@ pub fn parseApiRequestWithOpts(
     }
     errdefer response_format.deinit(allocator);
 
+    if (route == .chat_completions) {
+        if (root.get("logprobs")) |lpv| {
+            if (lpv != .null) {
+                if (lpv != .bool) return error.InvalidJsonBody;
+                logprobs_req = lpv.bool;
+            }
+        }
+        if (root.get("top_logprobs")) |tlpv| {
+            if (tlpv != .null) {
+                const i = jsonInt(tlpv) orelse return error.InvalidJsonBody;
+                if (i < 0 or i > 20) return error.InvalidJsonBody;
+                top_logprobs_req = @intCast(i);
+            }
+        }
+        if (top_logprobs_req > 0 and !logprobs_req) return error.InvalidJsonBody;
+        sampling.logprobs = logprobs_req;
+        sampling.top_logprobs = top_logprobs_req;
+    } else if (route == .completions) {
+        if (root.get("logprobs")) |lpv| {
+            if (lpv != .null) {
+                const i = jsonInt(lpv) orelse return error.InvalidJsonBody;
+                if (i < 0 or i > 20) return error.InvalidJsonBody;
+                logprobs_req = true;
+                top_logprobs_req = @intCast(i);
+            }
+        }
+        if (root.get("top_logprobs")) |tlpv| {
+            if (tlpv != .null) {
+                const i = jsonInt(tlpv) orelse return error.InvalidJsonBody;
+                if (i < 0 or i > 20) return error.InvalidJsonBody;
+                top_logprobs_req = @intCast(i);
+            }
+        }
+        if (root.get("prompt_logprobs")) |plv| {
+            switch (plv) {
+                .null => {},
+                .bool => |b| if (b) {
+                    prompt_logprobs_req = 0;
+                },
+                else => {
+                    const i = jsonInt(plv) orelse return error.InvalidJsonBody;
+                    if (i < 0 or i > 256) return error.InvalidJsonBody;
+                    prompt_logprobs_req = @intCast(i);
+                },
+            }
+        }
+        if (root.get("echo")) |ev| {
+            if (ev != .null) {
+                if (ev != .bool) return error.InvalidJsonBody;
+                echo_req = ev.bool;
+            }
+        }
+        if (root.get("add_special_tokens")) |astv| {
+            if (astv != .null) {
+                if (astv != .bool) return error.InvalidJsonBody;
+                add_special_tokens = astv.bool;
+            }
+        }
+        if (prompt_logprobs_req != null and sampling.stream) {
+            return error.InvalidJsonBody;
+        }
+        if (echo_req and logprobs_req and sampling.stream) {
+            return error.InvalidJsonBody;
+        }
+        sampling.logprobs = logprobs_req;
+        sampling.top_logprobs = top_logprobs_req;
+    }
+
     switch (route) {
         .completions => {
             if (root.get("prompt")) |pv| {
                 if (pv == .string) {
                     try prompt.appendSlice(allocator, pv.string);
                 } else if (pv == .array and pv.array.items.len > 0) {
-                    if (pv.array.items[0] == .string) try prompt.appendSlice(allocator, pv.array.items[0].string);
+                    if (pv.array.items[0] == .string) {
+                        try prompt.appendSlice(allocator, pv.array.items[0].string);
+                    } else if (jsonInt(pv.array.items[0]) != null) {
+                        const ids = try allocator.alloc(u32, pv.array.items.len);
+                        errdefer allocator.free(ids);
+                        for (pv.array.items, 0..) |item, i| {
+                            const iv = jsonInt(item) orelse return error.InvalidJsonBody;
+                            if (iv < 0 or iv > std.math.maxInt(u32)) return error.InvalidJsonBody;
+                            ids[i] = @intCast(iv);
+                        }
+                        prompt_token_ids = ids;
+                    } else {
+                        return error.InvalidJsonBody;
+                    }
                 }
             }
         },
@@ -2069,6 +2194,8 @@ pub fn parseApiRequestWithOpts(
         .route = route,
         .model_name = model_name,
         .prompt_text = try prompt.toOwnedSlice(allocator),
+        .prompt_token_ids = prompt_token_ids,
+        .add_special_tokens = add_special_tokens,
         .images = try images.toOwnedSlice(allocator),
         .sampling = sampling,
         .include_usage = include_usage,
@@ -2081,6 +2208,11 @@ pub fn parseApiRequestWithOpts(
         .stop_sequences = stop_sequences,
         .response_format = response_format,
         .tool_choice_constraint = tool_choice_constraint,
+        .logprobs = logprobs_req,
+        .top_logprobs = top_logprobs_req,
+        .prompt_logprobs = prompt_logprobs_req,
+        .echo = echo_req,
+        .enable_thinking = enable_thinking_opt,
         .tool_schemas = tool_schemas,
     };
 }
@@ -2108,6 +2240,241 @@ pub fn appendJsonEscaped(allocator: std.mem.Allocator, out: *std.ArrayList(u8), 
         }
     }
     try out.append(allocator, '"');
+}
+
+/// Like `appendJsonEscaped`, but replaces any invalid UTF-8 byte sequence with U+FFFD
+/// so partial BPE byte tokens always serialize to valid JSON strings.
+pub fn appendJsonEscapedLossyUtf8(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    if (std.unicode.utf8ValidateSlice(s)) {
+        return appendJsonEscaped(allocator, out, s);
+    }
+    try out.append(allocator, '"');
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            switch (c) {
+                '"' => try out.appendSlice(allocator, "\\\""),
+                '\\' => try out.appendSlice(allocator, "\\\\"),
+                '\n' => try out.appendSlice(allocator, "\\n"),
+                '\r' => try out.appendSlice(allocator, "\\r"),
+                '\t' => try out.appendSlice(allocator, "\\t"),
+                0x08 => try out.appendSlice(allocator, "\\b"),
+                0x0c => try out.appendSlice(allocator, "\\f"),
+                else => {
+                    if (c < 0x20) {
+                        var buf: [6]u8 = undefined;
+                        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}));
+                    } else {
+                        try out.append(allocator, c);
+                    }
+                },
+            }
+            i += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+                try out.appendSlice(allocator, "\\ufffd");
+                i += 1;
+                continue;
+            };
+            if (i + seq_len <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) {
+                try out.appendSlice(allocator, s[i .. i + seq_len]);
+                i += seq_len;
+            } else {
+                try out.appendSlice(allocator, "\\ufffd");
+                i += 1;
+            }
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+pub const DecodedTopLogprob = struct {
+    token_id: u32,
+    token: []const u8,
+    logprob: f32,
+    rank: u32 = 1,
+};
+
+pub const DecodedTokenLogprob = struct {
+    token_id: u32,
+    token: []const u8,
+    logprob: f32,
+    rank: u32 = 1,
+    top_logprobs: []const DecodedTopLogprob = &.{},
+};
+
+fn appendFiniteJsonFloat(allocator: std.mem.Allocator, out: *std.ArrayList(u8), v: f32) !void {
+    const safe: f32 = if (std.math.isFinite(v)) v else -1.0e30;
+    var buf: [64]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{d}", .{safe}));
+}
+
+fn appendJsonBytesArray(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    try out.append(allocator, '[');
+    var buf: [16]u8 = undefined;
+    for (bytes, 0..) |b, i| {
+        if (i != 0) try out.append(allocator, ',');
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{d}", .{b}));
+    }
+    try out.append(allocator, ']');
+}
+
+pub fn appendChatLogprobsJson(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    entries: []const DecodedTokenLogprob,
+) !void {
+    try out.appendSlice(allocator, "{\"content\":[");
+    for (entries, 0..) |e, i| {
+        if (i != 0) try out.append(allocator, ',');
+        try out.appendSlice(allocator, "{\"token\":");
+        try appendJsonEscapedLossyUtf8(allocator, out, e.token);
+        try out.appendSlice(allocator, ",\"logprob\":");
+        try appendFiniteJsonFloat(allocator, out, e.logprob);
+        try out.appendSlice(allocator, ",\"bytes\":");
+        try appendJsonBytesArray(allocator, out, e.token);
+        try out.appendSlice(allocator, ",\"top_logprobs\":[");
+        for (e.top_logprobs, 0..) |t, j| {
+            if (j != 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, "{\"token\":");
+            try appendJsonEscapedLossyUtf8(allocator, out, t.token);
+            try out.appendSlice(allocator, ",\"logprob\":");
+            try appendFiniteJsonFloat(allocator, out, t.logprob);
+            try out.appendSlice(allocator, ",\"bytes\":");
+            try appendJsonBytesArray(allocator, out, t.token);
+            try out.append(allocator, '}');
+        }
+        try out.appendSlice(allocator, "]}");
+    }
+    try out.appendSlice(allocator, "]}");
+}
+
+/// Appends OpenAI legacy `/v1/completions` `logprobs` object:
+/// `{"text_offset":[...],"token_logprobs":[null|f32,...],"tokens":[...],"top_logprobs":[null|{tok:f32},...]}`.
+/// Counts Unicode scalar characters using lossy UTF-8 decoding (invalid bytes count as 1 U+FFFD char).
+pub fn countUtf8CharsLossy(bytes: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            count += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len or (std.unicode.utf8Decode(bytes[i .. i + seq_len]) catch null) == null) {
+            count += 1;
+            i += 1;
+            continue;
+        }
+        count += 1;
+        i += seq_len;
+    }
+    return count;
+}
+
+pub fn appendCompletionLogprobsJson(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    entries: []const ?DecodedTokenLogprob,
+    text_tokens: []const []const u8,
+) !void {
+    return appendCompletionLogprobsJsonWithOffset(allocator, out, entries, text_tokens, 0);
+}
+
+pub fn appendCompletionLogprobsJsonWithOffset(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    entries: []const ?DecodedTokenLogprob,
+    text_tokens: []const []const u8,
+    base_offset: usize,
+) !void {
+    try out.appendSlice(allocator, "{\"text_offset\":[");
+    var buf: [32]u8 = undefined;
+    var offset: usize = base_offset;
+    for (text_tokens, 0..) |tok_s, i| {
+        if (i != 0) try out.append(allocator, ',');
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{d}", .{offset}));
+        offset += countUtf8CharsLossy(tok_s);
+    }
+    try out.appendSlice(allocator, "],\"token_logprobs\":[");
+    for (entries, 0..) |eo, i| {
+        if (i != 0) try out.append(allocator, ',');
+        if (eo) |e| {
+            try appendFiniteJsonFloat(allocator, out, e.logprob);
+        } else {
+            try out.appendSlice(allocator, "null");
+        }
+    }
+    try out.appendSlice(allocator, "],\"tokens\":[");
+    for (text_tokens, 0..) |tok_s, i| {
+        if (i != 0) try out.append(allocator, ',');
+        try appendJsonEscapedLossyUtf8(allocator, out, tok_s);
+    }
+    try out.appendSlice(allocator, "],\"top_logprobs\":[");
+    for (entries, 0..) |eo, i| {
+        if (i != 0) try out.append(allocator, ',');
+        if (eo) |e| {
+            try out.append(allocator, '{');
+            var first = true;
+            var wrote_target = false;
+            for (e.top_logprobs) |t| {
+                if (!first) try out.append(allocator, ',');
+                first = false;
+                if (t.token_id == e.token_id) wrote_target = true;
+                try appendJsonEscapedLossyUtf8(allocator, out, t.token);
+                try out.append(allocator, ':');
+                try appendFiniteJsonFloat(allocator, out, t.logprob);
+            }
+            if (!wrote_target) {
+                if (!first) try out.append(allocator, ',');
+                try appendJsonEscapedLossyUtf8(allocator, out, e.token);
+                try out.append(allocator, ':');
+                try appendFiniteJsonFloat(allocator, out, e.logprob);
+            }
+            try out.append(allocator, '}');
+        } else {
+            try out.appendSlice(allocator, "null");
+        }
+    }
+    try out.appendSlice(allocator, "]}");
+}
+
+/// Appends vLLM-compatible `choices[0].prompt_logprobs` array expected by QualityBench 0.3.0+:
+/// `[null, {"<tok_id>": {"logprob": <f32>, "rank": <1-based>, "decoded_token": "<str>"}, ...}, ...]`.
+/// Always includes the true prompt token `str(prompt_ids[p])` even when its rank exceeds `top_k`.
+pub fn appendPromptLogprobsJson(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    positions: []const ?DecodedTokenLogprob,
+) !void {
+    try out.append(allocator, '[');
+    var buf: [64]u8 = undefined;
+    for (positions, 0..) |po, i| {
+        if (i != 0) try out.append(allocator, ',');
+        const p = po orelse {
+            try out.appendSlice(allocator, "null");
+            continue;
+        };
+        try out.append(allocator, '{');
+        // Always emit the true prompt token first (guarantees presence even if rank > top_k).
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "\"{d}\":{{\"logprob\":", .{p.token_id}));
+        try appendFiniteJsonFloat(allocator, out, p.logprob);
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"rank\":{d},\"decoded_token\":", .{p.rank}));
+        try appendJsonEscapedLossyUtf8(allocator, out, p.token);
+        try out.append(allocator, '}');
+
+        for (p.top_logprobs) |t| {
+            if (t.token_id == p.token_id) continue;
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"{d}\":{{\"logprob\":", .{t.token_id}));
+            try appendFiniteJsonFloat(allocator, out, t.logprob);
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"rank\":{d},\"decoded_token\":", .{t.rank}));
+            try appendJsonEscapedLossyUtf8(allocator, out, t.token);
+            try out.append(allocator, '}');
+        }
+        try out.append(allocator, '}');
+    }
+    try out.append(allocator, ']');
 }
 
 pub fn formatHealthJson(allocator: std.mem.Allocator) ![]u8 {
@@ -2595,13 +2962,39 @@ pub fn formatCompletionJson(
     cached_prompt_tokens: usize,
     finish_reason: []const u8,
 ) ![]u8 {
+    return formatCompletionJsonWithLogprobs(allocator, req_id, model_name, text, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason, null, null, null);
+}
+
+pub fn formatCompletionJsonWithLogprobs(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+    finish_reason: []const u8,
+    logprobs_entries: ?[]const ?DecodedTokenLogprob,
+    logprobs_tokens: ?[]const []const u8,
+    prompt_logprobs: ?[]const ?DecodedTokenLogprob,
+) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     var buf: [256]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"id\":\"cmpl-hix2-{d}\",\"object\":\"text_completion\",\"model\":", .{req_id}));
     try appendJsonEscaped(allocator, &out, model_name);
     try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"text\":");
-    try appendJsonEscaped(allocator, &out, text);
+    try appendJsonEscapedLossyUtf8(allocator, &out, text);
+    if (logprobs_entries) |le| {
+        if (logprobs_tokens) |lt| {
+            try out.appendSlice(allocator, ",\"logprobs\":");
+            try appendCompletionLogprobsJson(allocator, &out, le, lt);
+        }
+    }
+    if (prompt_logprobs) |pl| {
+        try out.appendSlice(allocator, ",\"prompt_logprobs\":");
+        try appendPromptLogprobsJson(allocator, &out, pl);
+    }
     try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"finish_reason\":\"{s}\"}}],\"usage\":", .{finish_reason}));
     try appendUsageJson(allocator, &out, prompt_tokens, completion_tokens, cached_prompt_tokens);
     try out.appendSlice(allocator, "}\n");
@@ -2898,6 +3291,7 @@ fn formatChatCompletionJsonEx(
     text: []const u8,
     reasoning_content: ?[]const u8,
     tool_calls: ?[]const mistral5_tools.ToolCall,
+    logprobs: ?[]const DecodedTokenLogprob,
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_prompt_tokens: usize,
@@ -2924,7 +3318,12 @@ fn formatChatCompletionJsonEx(
             try out.append(allocator, ']');
         }
     }
-    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "}},\"finish_reason\":\"{s}\"}}],\"usage\":", .{finish_reason}));
+    try out.append(allocator, '}');
+    if (logprobs) |lp| {
+        try out.appendSlice(allocator, ",\"logprobs\":");
+        try appendChatLogprobsJson(allocator, &out, lp);
+    }
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"finish_reason\":\"{s}\"}}],\"usage\":", .{finish_reason}));
     try appendUsageJson(allocator, &out, prompt_tokens, completion_tokens, cached_prompt_tokens);
     try out.appendSlice(allocator, "}\n");
     return try out.toOwnedSlice(allocator);
@@ -2940,7 +3339,7 @@ pub fn formatChatCompletionJson(
     cached_prompt_tokens: usize,
     finish_reason: []const u8,
 ) ![]u8 {
-    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, null, null, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
+    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, null, null, null, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
 }
 
 pub fn formatChatCompletionJsonWithReasoning(
@@ -2954,7 +3353,22 @@ pub fn formatChatCompletionJsonWithReasoning(
     cached_prompt_tokens: usize,
     finish_reason: []const u8,
 ) ![]u8 {
-    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, reasoning_content, null, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
+    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, reasoning_content, null, null, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
+}
+
+pub fn formatChatCompletionJsonWithReasoningAndLogprobs(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    reasoning_content: ?[]const u8,
+    logprobs: ?[]const DecodedTokenLogprob,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+    finish_reason: []const u8,
+) ![]u8 {
+    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, reasoning_content, null, logprobs, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
 }
 
 pub fn formatChatCompletionJsonWithReasoningAndTools(
@@ -2969,7 +3383,23 @@ pub fn formatChatCompletionJsonWithReasoningAndTools(
     cached_prompt_tokens: usize,
     finish_reason: []const u8,
 ) ![]u8 {
-    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, reasoning_content, tool_calls, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
+    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, reasoning_content, tool_calls, null, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
+}
+
+pub fn formatChatCompletionJsonWithReasoningToolsAndLogprobs(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    reasoning_content: ?[]const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    logprobs: ?[]const DecodedTokenLogprob,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+    finish_reason: []const u8,
+) ![]u8 {
+    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, reasoning_content, tool_calls, logprobs, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
 }
 
 pub fn formatChatCompletionJsonWithTools(
@@ -2983,7 +3413,7 @@ pub fn formatChatCompletionJsonWithTools(
     cached_prompt_tokens: usize,
     finish_reason: []const u8,
 ) ![]u8 {
-    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, null, tool_calls, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
+    return formatChatCompletionJsonEx(allocator, req_id, model_name, text, null, tool_calls, null, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
 }
 
 /// Append a streaming OpenAI delta containing complete function calls. Mistral
@@ -3201,6 +3631,62 @@ pub fn appendOpenAiSseDeltaEscaped(
         } else {
             try out.appendSlice(allocator, ",\"finish_reason\":null}]}\n\n");
         }
+    }
+}
+
+/// Append an OpenAI legacy `/v1/completions` SSE delta chunk including `choices[0].logprobs`.
+pub fn appendOpenAiSseCompletionDeltaWithLogprobsEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    delta_text: []const u8,
+    entries: []const ?DecodedTokenLogprob,
+    text_tokens: []const []const u8,
+    base_offset: usize,
+    finish_reason: ?[]const u8,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"cmpl-hix2-{d}\",\"object\":\"text_completion\",\"model\":", .{req_id}));
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"text\":");
+    try appendJsonEscaped(allocator, out, delta_text);
+    try out.appendSlice(allocator, ",\"logprobs\":");
+    try appendCompletionLogprobsJsonWithOffset(allocator, out, entries, text_tokens, base_offset);
+    if (finish_reason) |fr| {
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"finish_reason\":\"{s}\"}}]}}\n\n", .{fr}));
+    } else {
+        try out.appendSlice(allocator, ",\"finish_reason\":null}]}\n\n");
+    }
+}
+
+/// Append an OpenAI chat SSE delta chunk including `choices[0].logprobs.content`.
+pub fn appendOpenAiSseDeltaWithLogprobsEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    delta_text: []const u8,
+    logprobs: ?[]const DecodedTokenLogprob,
+    finish_reason: ?[]const u8,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion.chunk\",\"model\":", .{req_id}));
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"delta\":{");
+    if (delta_text.len > 0) {
+        try out.appendSlice(allocator, "\"content\":");
+        try appendJsonEscaped(allocator, out, delta_text);
+    }
+    try out.append(allocator, '}');
+    if (logprobs) |lp| {
+        try out.appendSlice(allocator, ",\"logprobs\":");
+        try appendChatLogprobsJson(allocator, out, lp);
+    }
+    if (finish_reason) |fr| {
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"finish_reason\":\"{s}\"}}]}}\n\n", .{fr}));
+    } else {
+        try out.appendSlice(allocator, ",\"finish_reason\":null}]}\n\n");
     }
 }
 
@@ -4867,6 +5353,149 @@ test "Commit 4: tool_choice constraints and buildDecodeConstraint produce active
     try std.testing.expect(allowed >= 1);
     try std.testing.expect(std.math.isFinite(logits[0])); // `{` allowed at start of JSON object
     try std.testing.expect(!std.math.isFinite(logits[1])); // `x` masked out
+}
+
+test "chat_template_kwargs.enable_thinking parsing, precedence, and validation" {
+    const alloc = std.testing.allocator;
+    // Nested false on ChatML suppresses <think>
+    {
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"model\":\"qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false}}", "qwen", .chatml);
+        defer req.deinit();
+        try std.testing.expectEqual(@as(?bool, false), req.enable_thinking);
+        try std.testing.expect(std.mem.indexOf(u8, req.prompt_text, "<think></think>") != null);
+    }
+    // Nested true on ChatML enables <think>
+    {
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"model\":\"qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":true}}", "qwen", .chatml);
+        defer req.deinit();
+        try std.testing.expectEqual(@as(?bool, true), req.enable_thinking);
+        try std.testing.expect(std.mem.indexOf(u8, req.prompt_text, "<think></think>") == null);
+    }
+    // Top-level enable_thinking takes precedence over nested chat_template_kwargs.enable_thinking
+    {
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"model\":\"qwen\",\"enable_thinking\":true,\"chat_template_kwargs\":{\"enable_thinking\":false},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "qwen", .chatml);
+        defer req.deinit();
+        try std.testing.expectEqual(@as(?bool, true), req.enable_thinking);
+    }
+    // Nested works on /v1/responses as well
+    {
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/responses", "{\"model\":\"qwen\",\"input\":\"hi\",\"chat_template_kwargs\":{\"enable_thinking\":false}}", "qwen", .chatml);
+        defer req.deinit();
+        try std.testing.expectEqual(@as(?bool, false), req.enable_thinking);
+    }
+    // Invalid types fail closed with InvalidJsonBody
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"chat_template_kwargs\":\"bad\",\"messages\":[]}", "qwen", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"chat_template_kwargs\":{\"enable_thinking\":\"no\"},\"messages\":[]}", "qwen", .chatml));
+}
+
+test "logprobs, top_logprobs, prompt_logprobs, echo, and token-id prompt parsing + validation" {
+    const alloc = std.testing.allocator;
+    // Exact QualityBench 0.3.0 /v1/completions logprobs request
+    {
+        const body = "{\"model\":\"q\",\"prompt\":[1,2,3,4],\"max_tokens\":1,\"temperature\":0,\"prompt_logprobs\":64,\"add_special_tokens\":false}";
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", body, "q", .chatml);
+        defer req.deinit();
+        try std.testing.expect(req.prompt_token_ids != null);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, req.prompt_token_ids.?);
+        try std.testing.expectEqual(@as(?bool, false), req.add_special_tokens);
+        try std.testing.expectEqual(@as(?u16, 64), req.prompt_logprobs);
+        try std.testing.expect(req.requestsLogprobs());
+    }
+    // Exact QualityBench /v1/chat/completions spec_parity request
+    {
+        const body = "{\"model\":\"q\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":256,\"temperature\":0.0,\"logprobs\":true,\"top_logprobs\":5,\"seed\":608}";
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", body, "q", .chatml);
+        defer req.deinit();
+        try std.testing.expect(req.logprobs);
+        try std.testing.expectEqual(@as(u16, 5), req.top_logprobs);
+        try std.testing.expect(req.sampling.logprobs);
+        try std.testing.expectEqual(@as(u16, 5), req.sampling.top_logprobs);
+    }
+    // Completions echo + int logprobs
+    {
+        const body = "{\"model\":\"q\",\"prompt\":\"hi\",\"logprobs\":3,\"echo\":true,\"prompt_logprobs\":true}";
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", body, "q", .chatml);
+        defer req.deinit();
+        try std.testing.expect(req.logprobs);
+        try std.testing.expectEqual(@as(u16, 3), req.top_logprobs);
+        try std.testing.expectEqual(@as(?u16, 0), req.prompt_logprobs);
+        try std.testing.expect(req.echo);
+    }
+    // Bounds & type rejections
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"logprobs\":\"yes\",\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"logprobs\":true,\"top_logprobs\":21,\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"top_logprobs\":5,\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"logprobs\":true}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"logprobs\":25}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"prompt_logprobs\":257}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"prompt_logprobs\":64,\"stream\":true}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"echo\":true,\"logprobs\":5,\"stream\":true}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"echo\":1}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":[1,-2,3]}", "q", .chatml));
+}
+
+test "prompt_logprobs and chat logprobs JSON serializers match QualityBench 0.3.0 schema" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 1), countUtf8CharsLossy("é"));
+    try std.testing.expectEqual(@as(usize, 3), countUtf8CharsLossy("é€a"));
+    try std.testing.expectEqual(@as(usize, 2), countUtf8CharsLossy(&.{ 0xff, 'a' }));
+    {
+        var lp_buf = std.ArrayList(u8).empty;
+        defer lp_buf.deinit(alloc);
+        try appendCompletionLogprobsJson(alloc, &lp_buf, &.{ null, null, null }, &.{ "é", "!", "x" });
+        try std.testing.expect(std.mem.indexOf(u8, lp_buf.items, "\"text_offset\":[0,1,2]") != null);
+    }
+    const top_p1 = [_]DecodedTopLogprob{
+        .{ .token_id = 10, .token = "hello", .logprob = -0.25, .rank = 1 },
+        .{ .token_id = 11, .token = "world", .logprob = -1.5, .rank = 2 },
+    };
+    const pl = [_]?DecodedTokenLogprob{
+        null,
+        .{ .token_id = 99, .token = "!", .logprob = -4.25, .rank = 17, .top_logprobs = &top_p1 },
+    };
+    const body = try formatCompletionJsonWithLogprobs(alloc, 7, "q", "x", 2, 1, 0, "length", &pl, &.{ "a", "!" }, &pl);
+    defer alloc.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const ch = parsed.value.object.get("choices").?.array.items[0].object;
+    const ppl_arr = ch.get("prompt_logprobs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), ppl_arr.len);
+    try std.testing.expect(ppl_arr[0] == .null);
+    const p1 = ppl_arr[1].object;
+    // Target token 99 MUST be present even though rank 17 > top_k
+    try std.testing.expectEqual(@as(i64, 17), p1.get("99").?.object.get("rank").?.integer);
+    try std.testing.expectApproxEqAbs(@as(f64, -4.25), p1.get("99").?.object.get("logprob").?.float, 1e-5);
+    try std.testing.expectEqual(@as(i64, 1), p1.get("10").?.object.get("rank").?.integer);
+    try std.testing.expectEqualStrings("hello", p1.get("10").?.object.get("decoded_token").?.string);
+
+    // Invalid UTF-8 bytes in token serialize cleanly as valid JSON
+    const raw_tok = [_]u8{ 0xff, 'A' };
+    const chat_lp = [_]DecodedTokenLogprob{
+        .{ .token_id = 5, .token = &raw_tok, .logprob = -0.1, .rank = 1, .top_logprobs = &.{.{ .token_id = 5, .token = &raw_tok, .logprob = -0.1, .rank = 1 }} },
+    };
+    const cbody = try formatChatCompletionJsonWithReasoningAndLogprobs(alloc, 8, "q", "hi", null, &chat_lp, 3, 1, 0, "stop");
+    defer alloc.free(cbody);
+    const cparsed = try std.json.parseFromSlice(std.json.Value, alloc, cbody, .{});
+    defer cparsed.deinit();
+    const content = cparsed.value.object.get("choices").?.array.items[0].object.get("logprobs").?.object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), content.len);
+    try std.testing.expectEqual(@as(i64, 255), content[0].object.get("bytes").?.array.items[0].integer);
+    try std.testing.expectEqual(@as(i64, 'A'), content[0].object.get("bytes").?.array.items[1].integer);
+
+    // Legacy completions top_logprobs must always include the sampled token even when absent from top_k
+    {
+        const alt_only = [_]DecodedTopLogprob{
+            .{ .token_id = 10, .token = "hello", .logprob = -0.25, .rank = 1 },
+        };
+        const entries = [_]?DecodedTokenLogprob{
+            .{ .token_id = 99, .token = "rare", .logprob = -9.5, .rank = 50, .top_logprobs = &alt_only },
+        };
+        var lp_buf = std.ArrayList(u8).empty;
+        defer lp_buf.deinit(alloc);
+        try appendCompletionLogprobsJson(alloc, &lp_buf, &entries, &.{"rare"});
+        try std.testing.expect(std.mem.indexOf(u8, lp_buf.items, "\"hello\":-0.25,\"rare\":-9.5") != null);
+    }
 }
 
 test "qwen4 official chat_template.jinja header, tool rendering, and effort mapping" {

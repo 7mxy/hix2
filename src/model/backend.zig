@@ -2,7 +2,11 @@ const std = @import("std");
 const model_config = @import("../loader/model_config.zig");
 const api = @import("../server/openai_anthropic.zig");
 const mm = @import("../server/multimodal_decode.zig");
+const util = @import("util");
 const spotlight_types = @import("spotlight_types.zig");
+pub const TopLogprob = util.sampling.TopLogprob;
+pub const PromptLogprobPos = util.sampling.PromptLogprobPos;
+pub const PromptLogprobsResult = util.sampling.PromptLogprobsResult;
 pub const MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS = spotlight_types.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS;
 pub const MAX_SPOTLIGHT_HEADS = spotlight_types.MAX_SPOTLIGHT_HEADS;
 pub const SpotlightTokenLineEntry = spotlight_types.SpotlightTokenLineEntry;
@@ -63,6 +67,10 @@ pub const TokenDelta = struct {
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_prompt_tokens: usize = 0,
+    /// Log-probability of `token_id` when `sampling.logprobs` was requested; null otherwise.
+    logprob: ?f32 = null,
+    /// Top-K candidate log-probabilities owned by the receiver (allocated with `takeDeltas` allocator); null when unrequested.
+    top_logprobs: ?[]TopLogprob = null,
 };
 
 pub const SpotlightThinking = spotlight_types.SpotlightThinking;
@@ -111,6 +119,14 @@ pub const EngineBackend = struct {
             allocator: std.mem.Allocator,
         ) anyerror![]SpotlightCompletion = null,
         runDecisions: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, tok: ?*const anyopaque, body: []const u8) anyerror![]u8 = null,
+        evalPromptLogprobs: ?*const fn (
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            prompt_tokens: []const u32,
+            top_k: u32,
+            sampling: api.SamplingParams,
+            eos_token_id: ?u32,
+        ) anyerror!PromptLogprobsResult = null,
     };
 
     pub fn enqueue(
@@ -202,6 +218,22 @@ pub const EngineBackend = struct {
         return f(self.ptr, allocator, tok, body);
     }
 
+    pub fn supportsPromptLogprobs(self: EngineBackend) bool {
+        return self.vtable.evalPromptLogprobs != null;
+    }
+
+    pub fn evalPromptLogprobs(
+        self: EngineBackend,
+        allocator: std.mem.Allocator,
+        prompt_tokens: []const u32,
+        top_k: u32,
+        sampling: api.SamplingParams,
+        eos_token_id: ?u32,
+    ) !PromptLogprobsResult {
+        const f = self.vtable.evalPromptLogprobs orelse return error.UnsupportedOperation;
+        return f(self.ptr, allocator, prompt_tokens, top_k, sampling, eos_token_id);
+    }
+
     /// Generates an `EngineBackend` vtable shim for any engine type `T` implementing
     /// `enqueue`, `cancelRequest`, `step`, `takeDeltas`, `hasActiveWork`,
     /// `snapshotMetrics`, `modelInfo`, and `clearRadixCache` (plus optional profiling hooks).
@@ -264,6 +296,16 @@ pub const EngineBackend = struct {
                 }
                 return error.UnsupportedOperation;
             }
+            fn sEvalPromptLogprobs(
+                p: *anyopaque,
+                allocator: std.mem.Allocator,
+                prompt_tokens: []const u32,
+                top_k: u32,
+                sampling: api.SamplingParams,
+                eos_token_id: ?u32,
+            ) anyerror!PromptLogprobsResult {
+                return @as(*T, @ptrCast(@alignCast(p))).evalPromptLogprobs(allocator, prompt_tokens, top_k, sampling, eos_token_id);
+            }
             const vtable = VTable{
                 .enqueue = sEnqueue,
                 .cancelRequest = sCancelRequest,
@@ -281,6 +323,7 @@ pub const EngineBackend = struct {
                 .cancelSpotlight = if (@hasDecl(T, "cancelSpotlight")) sCancelSpotlight else null,
                 .takeSpotlightResults = if (@hasDecl(T, "takeSpotlightResults")) sTakeSpotlightResults else null,
                 .runDecisions = sRunDecisions,
+                .evalPromptLogprobs = if (@hasDecl(T, "evalPromptLogprobs")) sEvalPromptLogprobs else null,
             };
         };
         return .{ .ptr = ptr, .vtable = &Shim.vtable };

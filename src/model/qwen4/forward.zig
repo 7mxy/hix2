@@ -10197,6 +10197,53 @@ fn tpLogitsStageSlot(stage: hal.GpuBuf, io_slot: u8) struct { va: u64, host_ptr:
     };
 }
 
+/// Runs `final_hc_norm` + `hc_down/up` + `lm_head` for a contiguous slice `[tok_start .. tok_start + n_toks)`
+/// of hidden states already stored in `rk.scratch.s`, writing FP32 logits rows `0..n_toks` into `rk.scratch.logits`.
+/// Caller must ensure `n_toks <= max_active_seqs` and that the prior `forwardBatch` has drained.
+pub fn submitRangeLmHead(self: anytype, tok_start: u32, n_toks: u32, w: usize) !void {
+    if (n_toks == 0) return;
+    const mc = &self.w.mc;
+    const H: u32 = mc.hidden_size;
+    const HC: u32 = mc.hc_count;
+    const HCH: u32 = HC * H;
+
+    var f_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var f_down_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var f_inj_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var f_up_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var f_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        f_s_hat_vas[r] = rk.scratch.s_hat.va;
+        f_down_vas[r] = rk.w.final_hc_down.va;
+        f_up_vas[r] = rk.w.final_hc_up.va;
+        f_out_vas[r] = rk.scratch.final_h.va;
+
+        const f_na = abi.Hix2Qwen4HcNormArgs{
+            .x_va = rk.scratch.s.va + @as(u64, tok_start) * @as(u64, HCH) * 2,
+            .weight_va = rk.w.final_hc_norm.va,
+            .out_va = rk.scratch.s_hat.va,
+            .m_tokens = n_toks,
+            .hidden_size = H,
+            .hc_count = HC,
+            .eps = mc.rms_norm_eps,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ n_toks, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_na), null, q_pipe);
+    }
+    try submitHcDownUpAllRanks(self, w, n_toks, f_s_hat_vas[0..w], f_down_vas[0..w], f_inj_vas[0..w], f_up_vas[0..w], f_out_vas[0..w]);
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        const v_loc: u32 = rk.w.sh.vocab_local;
+        try submitLmHead(self, rk, rk.scratch.final_h.va, rk.scratch.logits.va, n_toks, v_loc, true);
+        try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+    }
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+    }
+}
+
 fn submitFinalLmHeadAndSample(
     self: anytype,
     items: []const types.BatchSeqItem,
@@ -11191,7 +11238,8 @@ fn forwardBatchImpl(
         self.supportsDecodeMegakernel() and
         items.len == 1 and
         items[0].tokens.len == 1 and
-        items[0].do_sample)
+        items[0].do_sample and
+        !items[0].sampling.logprobs)
     {
         if (self.cfg.enforce_zero_eager_decode) {
             const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);

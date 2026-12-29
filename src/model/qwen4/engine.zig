@@ -1,6 +1,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const util = @import("util").common;
+const sampling_util = @import("util").sampling;
 const hal = @import("../../hal/hal.zig");
 const cpu_isa = @import("../../cpu/isa.zig");
 const cpu_pool = @import("../../cpu/pool.zig");
@@ -295,6 +296,8 @@ pub const Qwen4Engine = struct {
     peer_ranks: []weights.Qwen4PeerRank = &.{},
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     host_tp_logits: []f32 = &.{},
+    /// Lazily allocated scratch buffer for TP=1 logprobs/prompt_logprobs extraction (zero overhead when unused).
+    host_logprobs_logits: []f32 = &.{},
 
     state_arena: arena_mod.VramArena,
     scratch_arena: arena_mod.VramArena,
@@ -2667,6 +2670,7 @@ pub const Qwen4Engine = struct {
         self.allocator.free(self.batch_cands);
         self.allocator.free(self.disk_ple_jobs);
         if (self.host_tp_logits.len > 0) self.allocator.free(self.host_tp_logits);
+        if (self.host_logprobs_logits.len > 0) self.allocator.free(self.host_logprobs_logits);
         if (self.disk_ple_reader) |*dr| dr.deinit();
         if (self.owns_tp_group) {
             if (self.tp_group) |*tg| tg.deinit();
@@ -4418,57 +4422,67 @@ pub const Qwen4Engine = struct {
             sortStepCandsBySlot(self.batch_cands[0..n_decode]);
         }
 
-        const allow_solospec_step = (self.solospec != null) and solospec_mod.shouldRunSoloSpecStep(
+        var any_logprobs = false;
+        for (self.batch_cands[0..n_cand]) |c| {
+            if (c.do_sample and c.sampling.logprobs) {
+                any_logprobs = true;
+                break;
+            }
+        }
+
+        const allow_solospec_step = !any_logprobs and (self.solospec != null) and solospec_mod.shouldRunSoloSpecStep(
             n_decode,
             strict_bg_dec,
             pf_toks_this_step,
             self.activeSlotCount(),
             self.waiting.items.len,
         );
-        const will_run_sync_spec = allow_solospec_step or
+        const will_run_sync_spec = !any_logprobs and (allow_solospec_step or
             ((pf_toks_this_step == 0) and
                 ((self.dflash2 != null and n_decode == 1) or
-                    (self.mtp != null and n_decode >= 1)));
+                    (self.mtp != null and n_decode >= 1))));
         if (retired_any and self.deltas.items.len > 0 and will_run_sync_spec) {
             return true;
         }
 
-        if (self.solospec) |*ss| {
-            if (allow_solospec_step) {
-                if (self.step_pipeline.hasInflight()) {
-                    _ = try self.retireInflightStep();
+        if (!any_logprobs) {
+            if (self.solospec) |*ss| {
+                if (allow_solospec_step) {
+                    if (self.step_pipeline.hasInflight()) {
+                        _ = try self.retireInflightStep();
+                    }
+                    const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
+                    if (try ss.runDecodeSpecStep(self, dec_sl)) {
+                        self.finishStepTelemetry();
+                        return true;
+                    }
                 }
-                const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
-                if (try ss.runDecodeSpecStep(self, dec_sl)) {
-                    self.finishStepTelemetry();
-                    return true;
+            } else if (self.dflash2) |*df| {
+                if (n_decode == 1 and pf_toks_this_step == 0) {
+                    if (self.step_pipeline.hasInflight()) {
+                        _ = try self.retireInflightStep();
+                    }
+                    const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
+                    if (try df.runDecodeSpecStep(self, dec_sl)) {
+                        self.finishStepTelemetry();
+                        return true;
+                    }
                 }
-            }
-        } else if (self.dflash2) |*df| {
-            if (n_decode == 1 and pf_toks_this_step == 0) {
-                if (self.step_pipeline.hasInflight()) {
-                    _ = try self.retireInflightStep();
-                }
-                const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
-                if (try df.runDecodeSpecStep(self, dec_sl)) {
-                    self.finishStepTelemetry();
-                    return true;
-                }
-            }
-        } else if (self.mtp) |*mt| {
-            if (pf_toks_this_step == 0) {
-                if (self.step_pipeline.hasInflight()) {
-                    _ = try self.retireInflightStep();
-                }
-                const spec_ok = if (n_decode == 1)
-                    try mt.runDecodeSpecStep(self, &self.slots[self.batch_cands[0].slot_idx])
-                else if (n_decode >= 2)
-                    try mt.runBatchDecodeSpecStep(self, self.batch_cands[0..n_decode])
-                else
-                    false;
-                if (spec_ok) {
-                    self.finishStepTelemetry();
-                    return true;
+            } else if (self.mtp) |*mt| {
+                if (pf_toks_this_step == 0) {
+                    if (self.step_pipeline.hasInflight()) {
+                        _ = try self.retireInflightStep();
+                    }
+                    const spec_ok = if (n_decode == 1)
+                        try mt.runDecodeSpecStep(self, &self.slots[self.batch_cands[0].slot_idx])
+                    else if (n_decode >= 2)
+                        try mt.runBatchDecodeSpecStep(self, self.batch_cands[0..n_decode])
+                    else
+                        false;
+                    if (spec_ok) {
+                        self.finishStepTelemetry();
+                        return true;
+                    }
                 }
             }
         }
@@ -4596,7 +4610,7 @@ pub const Qwen4Engine = struct {
         defer self.prefill_mtp_handoff = false;
         defer self.dflash2_capture_active = false;
 
-        if (active_sp_scoring_job == null and self.step_pipeline.shouldPipelineBatch(n_decode, pf_toks_this_step)) {
+        if (!any_logprobs and active_sp_scoring_job == null and self.step_pipeline.shouldPipelineBatch(n_decode, pf_toks_this_step)) {
             const sub = try forward.forwardBatchSubmitAsync(self, self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
             self.mtp_capture_sync = false;
             self.prefill_mtp_handoff = false;
@@ -4631,6 +4645,56 @@ pub const Qwen4Engine = struct {
         }
         defer self.spotlight = null;
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
+        if (any_logprobs) {
+            // Capture per-token logprobs from scratch.logits before committing deltas.
+            // Track exactly which batch candidates were consumed so unsampled prefill chunks
+            // (sampling.logprobs=true, do_sample=false) and skipped slots stay for commitRetiredBatch.
+            const logits_buf = try self.ensureLogprobsScratch();
+            const handled = try self.allocator.alloc(bool, n_batch);
+            defer self.allocator.free(handled);
+            @memset(handled, false);
+            const v_sz: usize = @intCast(self.w.mc.vocab_size);
+            const softcap = self.w.mc.final_logit_softcapping;
+            var s_idx: usize = 0;
+            for (self.batch_cands[0..n_batch], 0..) |c, bi| {
+                if (!c.do_sample) continue;
+                defer s_idx += 1;
+                if (!c.sampling.logprobs) continue;
+                const sl = &self.slots[c.slot_idx];
+                if (!sl.in_use or sl.req_id != c.req_id or sl.pending_cancel) continue;
+                if (!c.is_decode and c.is_last and sl.sampling.max_tokens == 0) continue;
+                try self.copyOutFullLogits(logits_buf[0..v_sz], s_idx);
+                const tok = self.host_batch_out_toks[bi];
+                const lp_res = try sampling_util.computeLogprobAndTopK(self.allocator, logits_buf[0..v_sz], tok, c.sampling.top_logprobs, softcap);
+                errdefer {
+                    if (lp_res.top.len > 0) self.allocator.free(lp_res.top);
+                }
+                sl.processed_pos += c.len;
+                if (!c.is_decode) {
+                    self.total_prefill_tokens_computed += c.len;
+                    if (self.shouldCapturePrefillCheckpoint(sl, c.is_last)) {
+                        try self.captureRadixPrefix(sl);
+                    }
+                } else {
+                    self.total_decode_steps += 1;
+                    if (self.cfg.decode_snapshot_interval > 0 and sl.processed_pos % self.cfg.decode_snapshot_interval == 0) {
+                        try self.captureRadixPrefix(sl);
+                    }
+                }
+                try self.recordGeneratedTokenWithLogprobs(sl, tok, lp_res.logprob, if (c.sampling.top_logprobs > 0) lp_res.top else null);
+                if (c.sampling.top_logprobs == 0 and lp_res.top.len > 0) self.allocator.free(lp_res.top);
+                handled[bi] = true;
+            }
+            // Drop only candidates actually committed above so commitRetiredBatch processes the rest.
+            var rem_n: usize = 0;
+            for (self.batch_cands[0..n_batch], 0..) |c, bi| {
+                if (handled[bi]) continue;
+                self.batch_cands[rem_n] = c;
+                self.host_batch_out_toks[rem_n] = self.host_batch_out_toks[bi];
+                rem_n += 1;
+            }
+            n_batch = rem_n;
+        }
         if (active_sp_scoring_job != null) {
             try self.drainInflightPrefill();
             self.spotlight = null;
@@ -4639,18 +4703,20 @@ pub const Qwen4Engine = struct {
         self.prefill_mtp_handoff = false;
         self.dflash2_capture_active = false;
         const step_ns = monotonicNsNow() - ts0_ns;
-        const sync_meta = self.buildInflightStepMeta(
-            self.batch_cands[0..n_batch],
-            n_decode,
-            strict_bg_dec,
-            pf_toks_this_step,
-            had_inflight_prefill,
-            need_mtp_sync,
-            need_df2_prefill_sync,
-            ts0_ns,
-            .{},
-        );
-        try self.commitRetiredBatch(&sync_meta, self.host_batch_out_toks[0..n_batch], step_ns);
+        if (n_batch > 0) {
+            const sync_meta = self.buildInflightStepMeta(
+                self.batch_cands[0..n_batch],
+                n_decode,
+                strict_bg_dec,
+                pf_toks_this_step,
+                had_inflight_prefill,
+                need_mtp_sync,
+                need_df2_prefill_sync,
+                ts0_ns,
+                .{},
+            );
+            try self.commitRetiredBatch(&sync_meta, self.host_batch_out_toks[0..n_batch], step_ns);
+        }
         if (active_sp_scoring_job) |aj| {
             self.finishActiveSpotlightQueryChunk(aj, active_sp_scoring_chunk);
         }
@@ -4798,6 +4864,16 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn recordGeneratedToken(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot, tok: u32) !void {
+        return self.recordGeneratedTokenWithLogprobs(sl, tok, null, null);
+    }
+
+    pub fn recordGeneratedTokenWithLogprobs(
+        self: *Qwen4Engine,
+        sl: *types.Qwen4SeqSlot,
+        tok: u32,
+        logprob: ?f32,
+        top_logprobs: ?[]backend_mod.TopLogprob,
+    ) !void {
         sl.generated_count += 1;
         const hit_eos = self.eos.contains(sl.eos_token_id, tok);
         const hit_len = sl.generated_count >= sl.sampling.max_tokens or (sl.history.items.len + 1) >= self.cfg.max_seq_len;
@@ -4815,6 +4891,8 @@ pub const Qwen4Engine = struct {
             .prompt_tokens = sl.prompt_len,
             .completion_tokens = sl.generated_count,
             .cached_prompt_tokens = sl.cached_prompt_tokens,
+            .logprob = logprob,
+            .top_logprobs = top_logprobs,
         });
         prof_mod.usdtProbe2("hix2", "req_token", sl.req_id, tok);
         if (self.prof) |p| p.onToken(sl.req_id, tok, finished);
@@ -6588,6 +6666,237 @@ pub const Qwen4Engine = struct {
         }
 
         return .{ .query_scores = q_scores };
+    }
+
+    fn ensureLogprobsScratch(self: *Qwen4Engine) ![]f32 {
+        const vocab_size: usize = @intCast(self.w.mc.vocab_size);
+        if (self.tp_world > 1 and self.host_tp_logits.len >= vocab_size) {
+            return self.host_tp_logits[0..vocab_size];
+        }
+        if (self.host_logprobs_logits.len < vocab_size) {
+            const buf = try self.allocator.alloc(f32, vocab_size);
+            if (self.host_logprobs_logits.len > 0) self.allocator.free(self.host_logprobs_logits);
+            self.host_logprobs_logits = buf;
+        }
+        return self.host_logprobs_logits[0..vocab_size];
+    }
+
+    /// Evaluates exact teacher-forced prompt logprobs (and optional generated completion tokens)
+    /// over `prompt_tokens` using an isolated idle KV slot so active decode slots and radix cache
+    /// are never modified. Works uniformly for HI2 v7 and FITQ 2.0 on TP=1 and TP>1.
+    pub fn evalPromptLogprobs(
+        self: *Qwen4Engine,
+        allocator: std.mem.Allocator,
+        prompt_tokens: []const u32,
+        top_k: u32,
+        sampling: api.SamplingParams,
+        eos_token_id: ?u32,
+    ) anyerror!backend_mod.PromptLogprobsResult {
+        if (self.hasActiveWork()) return error.EngineBusy;
+        if (prompt_tokens.len == 0 or prompt_tokens.len >= self.cfg.max_seq_len) return error.InvalidPromptLength;
+
+        const w: usize = @intCast(self.tp_world);
+        const vocab_size: usize = @intCast(self.w.mc.vocab_size);
+        const softcap: f32 = self.w.mc.final_logit_softcapping;
+        const max_s: usize = @max(@as(usize, 1), @as(usize, self.cfg.max_active_seqs));
+        const chunk_cap: usize = @max(@as(usize, 1), @as(usize, self.cfg.max_chunk));
+
+        var free_slot: ?*types.Qwen4SeqSlot = null;
+        for (self.slots) |*sl| {
+            if (!sl.in_use and !self.step_pipeline.isSlotPinned(sl.slot_idx)) {
+                free_slot = sl;
+                break;
+            }
+        }
+        const sl = free_slot orelse return error.EngineBusy;
+        try self.drainInflightPrefill();
+        try self.zeroSlotState(sl);
+        sl.history.clearRetainingCapacity();
+        try sl.history.appendSlice(self.allocator, prompt_tokens);
+        sl.mrope_pos = &.{};
+        sl.vis_emb = &.{};
+        sl.vis_dst_pos = &.{};
+        sl.rope_delta = 0;
+        sl.in_use = true;
+        sl.prompt_len = prompt_tokens.len;
+        sl.processed_pos = 0;
+        defer {
+            self.syncComputeQueue() catch {};
+            self.freeSequenceAllRanks(sl.slot_idx);
+            sl.in_use = false;
+            sl.cached_prefix_len = 0;
+            sl.cached_prompt_tokens = 0;
+        }
+
+        const logits_buf = try self.ensureLogprobsScratch();
+        const positions = try allocator.alloc(?backend_mod.PromptLogprobPos, prompt_tokens.len);
+        @memset(positions, null);
+        errdefer {
+            for (positions) |po| {
+                if (po) |p| if (p.top.len > 0) allocator.free(p.top);
+            }
+            allocator.free(positions);
+        }
+
+        var comp_toks = std.ArrayList(u32).empty;
+        errdefer comp_toks.deinit(allocator);
+        var comp_lps = std.ArrayList(?backend_mod.PromptLogprobPos).empty;
+        errdefer {
+            for (comp_lps.items) |po| {
+                if (po) |p| if (p.top.len > 0) allocator.free(p.top);
+            }
+            comp_lps.deinit(allocator);
+        }
+        var finish_reason: []const u8 = if (sampling.max_tokens == 0) "length" else "stop";
+
+        var pos: usize = 0;
+        while (pos < prompt_tokens.len) {
+            const chunk_len = @min(chunk_cap, prompt_tokens.len - pos);
+            if (self.kv_pager) |_| {
+                const cur_blks = (pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const end_blks = (pos + chunk_len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const need = end_blks -| cur_blks;
+                if (need > 0) {
+                    const ok = try self.ensureKvBudgetForSlot(need, sl.slot_idx);
+                    if (!ok) return error.EngineBusy;
+                    try self.ensureRangeAllRanks(sl.slot_idx, pos, chunk_len);
+                }
+            }
+
+            var dummy_out: [1]u32 = .{0};
+            const item = [_]types.BatchSeqItem{.{
+                .sl = sl,
+                .tokens = prompt_tokens[pos .. pos + chunk_len],
+                .pos_start = @intCast(pos),
+                .do_sample = false,
+                .is_decode = false,
+                .sampling = .{},
+            }};
+            try forward.forwardBatch(self, &item, &dummy_out);
+            try self.syncComputeQueue();
+            sl.processed_pos = pos + chunk_len;
+
+            var sub_off: usize = 0;
+            while (sub_off < chunk_len) {
+                const abs_start = pos + sub_off;
+                // Skip the final prompt token if no completion token is requested.
+                const need_last = (sampling.max_tokens > 0);
+                if (!need_last and abs_start + 1 >= prompt_tokens.len) break;
+                const rem_in_chunk = chunk_len - sub_off;
+                const sub_n = @min(max_s, rem_in_chunk);
+                try forward.submitRangeLmHead(self, @intCast(sub_off), @intCast(sub_n), w);
+                for (0..sub_n) |s_idx| {
+                    const abs_pos = abs_start + s_idx;
+                    if (abs_pos + 1 < prompt_tokens.len) {
+                        try self.copyOutFullLogits(logits_buf[0..vocab_size], s_idx);
+                        const target_tok = prompt_tokens[abs_pos + 1];
+                        positions[abs_pos + 1] = try sampling_util.computeLogprobAndTopK(
+                            allocator,
+                            logits_buf[0..vocab_size],
+                            target_tok,
+                            top_k,
+                            softcap,
+                        );
+                    } else if (abs_pos == prompt_tokens.len - 1 and sampling.max_tokens > 0) {
+                        try self.copyOutFullLogits(logits_buf[0..vocab_size], s_idx);
+                        const rand_u: f64 = sampling_util.randU01FromSeed(sampling.seed, 0);
+                        const next_tok = sampling_util.sampleFromLogits(logits_buf[0..vocab_size], sampling, softcap, rand_u);
+                        try comp_toks.append(allocator, next_tok);
+                        if (sampling.logprobs) {
+                            const clp = try sampling_util.computeLogprobAndTopK(
+                                allocator,
+                                logits_buf[0..vocab_size],
+                                next_tok,
+                                sampling.top_logprobs,
+                                softcap,
+                            );
+                            try comp_lps.append(allocator, clp);
+                        }
+                        if (self.eos.contains(eos_token_id, next_tok)) {
+                            finish_reason = "stop";
+                        } else if (comp_toks.items.len >= sampling.max_tokens or prompt_tokens.len + comp_toks.items.len >= self.cfg.max_seq_len) {
+                            finish_reason = "length";
+                        }
+                    }
+                }
+                sub_off += sub_n;
+            }
+            pos += chunk_len;
+        }
+
+        // Optional autoregressive continuation when max_tokens > 1.
+        while (comp_toks.items.len > 0 and comp_toks.items.len < sampling.max_tokens) {
+            const last_tok = comp_toks.items[comp_toks.items.len - 1];
+            if (self.eos.contains(eos_token_id, last_tok)) {
+                finish_reason = "stop";
+                break;
+            }
+            const cur_pos = prompt_tokens.len + comp_toks.items.len - 1;
+            if (cur_pos + 1 >= self.cfg.max_seq_len) {
+                finish_reason = "length";
+                break;
+            }
+            if (self.kv_pager) |_| {
+                const cur_blks = (cur_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const end_blks = (cur_pos + 1 + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const need = end_blks -| cur_blks;
+                if (need > 0) {
+                    const ok = try self.ensureKvBudgetForSlot(need, sl.slot_idx);
+                    if (!ok) return error.EngineBusy;
+                    try self.ensureRangeAllRanks(sl.slot_idx, cur_pos, 1);
+                }
+            }
+            const tok_in = [_]u32{last_tok};
+            var tok_out: [1]u32 = .{0};
+            const item = [_]types.BatchSeqItem{.{
+                .sl = sl,
+                .tokens = &tok_in,
+                .pos_start = @intCast(cur_pos),
+                .do_sample = true,
+                .is_decode = true,
+                .sampling = .{
+                    .max_tokens = sampling.max_tokens,
+                    .temperature = sampling.temperature,
+                    .top_p = sampling.top_p,
+                    .top_k = sampling.top_k,
+                    .seed = sampling.seed,
+                    .logprobs = true, // skip megakernel so scratch.logits holds row 0
+                },
+            }};
+            try forward.forwardBatch(self, &item, &tok_out);
+            try self.syncComputeQueue();
+            sl.processed_pos = cur_pos + 1;
+            try self.copyOutFullLogits(logits_buf[0..vocab_size], 0);
+            const rand_u: f64 = sampling_util.randU01FromSeed(sampling.seed, comp_toks.items.len);
+            const next_tok = sampling_util.sampleFromLogits(logits_buf[0..vocab_size], sampling, softcap, rand_u);
+            try comp_toks.append(allocator, next_tok);
+            try sl.history.append(self.allocator, next_tok);
+            if (sampling.logprobs) {
+                const clp = try sampling_util.computeLogprobAndTopK(
+                    allocator,
+                    logits_buf[0..vocab_size],
+                    next_tok,
+                    sampling.top_logprobs,
+                    softcap,
+                );
+                try comp_lps.append(allocator, clp);
+            }
+            if (self.eos.contains(eos_token_id, next_tok)) {
+                finish_reason = "stop";
+                break;
+            }
+            if (comp_toks.items.len >= sampling.max_tokens) {
+                finish_reason = "length";
+                break;
+            }
+        }
+
+        return .{
+            .positions = positions,
+            .completion_tokens = try comp_toks.toOwnedSlice(allocator),
+            .completion_logprobs = try comp_lps.toOwnedSlice(allocator),
+            .finish_reason = finish_reason,
+        };
     }
 };
 

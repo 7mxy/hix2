@@ -35,10 +35,308 @@ pub const StepCandidateMeta = struct {
     sampling: StepSamplingMeta = .{},
 };
 
+pub const QueueRole = enum {
+    /// Single shared compute queue (legacy default across all engines).
+    unified,
+    /// Latency-critical decode queue (eligible for realtime priority and CU partitioning).
+    decode,
+    /// Throughput-oriented prefill queue (eligible for background/complement CU partitioning).
+    prefill,
+};
+
+/// Converts a structurally matching role enum (e.g. `hal.QueueRole`) into `QueueRole`.
+pub inline fn queueRoleFrom(role: anytype) QueueRole {
+    return switch (role) {
+        .unified => .unified,
+        .decode => .decode,
+        .prefill => .prefill,
+    };
+}
+
+/// Converts `QueueRole` into a structurally matching target role enum (e.g. `hal.QueueRole`).
+pub inline fn queueRoleInto(comptime TargetRole: type, role: QueueRole) TargetRole {
+    return switch (role) {
+        .unified => .unified,
+        .decode => .decode,
+        .prefill => .prefill,
+    };
+}
+
+/// Shared safety guard mirroring `hal.arch_policy.canUseInterCtaBarrier`.
+pub inline fn canUseInterCtaBarrier(cu_mask_restricted: bool) bool {
+    return !cu_mask_restricted;
+}
+
+/// Per-rank dual-queue barrier and concurrency eligibility snapshot.
+pub const DualQueueBarrierPolicy = struct {
+    cu_mask_restricted: bool = false,
+    split_mode: bool = false,
+    scratch_disjoint: bool = false,
+
+    pub inline fn canUseInterCtaBarrier(self: DualQueueBarrierPolicy) bool {
+        return !self.cu_mask_restricted;
+    }
+
+    pub inline fn canUseVerifyMega(self: DualQueueBarrierPolicy) bool {
+        return !self.cu_mask_restricted;
+    }
+
+    pub inline fn canUseStreamKBarrier(self: DualQueueBarrierPolicy) bool {
+        return !self.cu_mask_restricted;
+    }
+
+    pub inline fn canOverlapConcurrentQueues(self: DualQueueBarrierPolicy) bool {
+        return self.split_mode and self.scratch_disjoint;
+    }
+};
+
+/// Live step dispatch decision produced by `DualQueueEngineAdapter`.
+pub const DualQueueDispatchDecision = struct {
+    active_role: QueueRole = .unified,
+    prefill_role: ?QueueRole = null,
+    regime: CuMaskRegime = .idle,
+    split: CuMaskSplit = .{ .regime = .idle, .total_cus = 0, .decode_cus = 0, .prefill_cus = 0 },
+    cu_mask_restricted: bool = false,
+    allow_verify_mega: bool = true,
+    allow_stream_k_barrier: bool = true,
+    allow_mpk_step_epilogue: bool = true,
+    concurrent_queues_active: bool = false,
+};
+
+/// Engine-side adapter bridging merged `#491` `hal.DualQueueSet` /
+/// `hal.DualQueueScratchGuard` / `canUseInterCtaBarrier` with `StepPipelineState`.
+///
+/// Uses zero-overhead duck-typing so `step_pipeline.zig` remains a standalone
+/// module (no `../hal/hal.zig` import outside the test module root).
+pub const DualQueueEngineAdapter = struct {
+    split_mode: bool = false,
+    active_role: QueueRole = .unified,
+    cu_mask_restricted: bool = false,
+    rank_cu_mask_restricted: [MAX_PIPELINE_RANKS]bool = @splat(false),
+    scratch_disjoint: [MAX_PIPELINE_RANKS]bool = @splat(false),
+    rank_count: usize = 1,
+    regime_ctrl: CuMaskRegimeController = .{},
+    last_update: ?CuMaskRegimeUpdate = null,
+    total_role_switches: u64 = 0,
+    total_barrier_suppressions: u64 = 0,
+
+    pub fn initUnified(rank_count: usize) DualQueueEngineAdapter {
+        std.debug.assert(rank_count <= MAX_PIPELINE_RANKS);
+        return .{
+            .split_mode = false,
+            .active_role = .unified,
+            .rank_count = rank_count,
+        };
+    }
+
+    pub fn initFromConfig(
+        split_mode: bool,
+        rank_count: usize,
+        config: CuMaskRegimeConfig,
+    ) DualQueueEngineAdapter {
+        std.debug.assert(rank_count <= MAX_PIPELINE_RANKS);
+        return .{
+            .split_mode = split_mode,
+            .active_role = if (split_mode) .decode else .unified,
+            .rank_count = rank_count,
+            .regime_ctrl = CuMaskRegimeController.init(config),
+        };
+    }
+
+    /// Synchronizes split mode, per-rank CU-mask restrictions, and scratch
+    /// disjointness from a `hal.DualQueueSet`.
+    pub fn syncFromDualQueueSet(self: *DualQueueEngineAdapter, dual_q: anytype) void {
+        const n = @min(dual_q.rank_count, MAX_PIPELINE_RANKS);
+        self.split_mode = dual_q.split_mode;
+        self.rank_count = n;
+        var any_restricted = false;
+        for (0..MAX_PIPELINE_RANKS) |r| {
+            if (r < n) {
+                const restricted = dual_q.cu_mask_restricted[r];
+                self.rank_cu_mask_restricted[r] = restricted;
+                self.scratch_disjoint[r] = dual_q.scratch[r].isDisjoint();
+                if (restricted) any_restricted = true;
+            } else {
+                self.rank_cu_mask_restricted[r] = false;
+                self.scratch_disjoint[r] = false;
+            }
+        }
+        self.cu_mask_restricted = any_restricted;
+        if (!self.split_mode) {
+            self.setActiveRole(.unified);
+        } else if (self.active_role == .unified) {
+            self.setActiveRole(.decode);
+        }
+    }
+
+    fn setActiveRole(self: *DualQueueEngineAdapter, next_role: QueueRole) void {
+        if (self.active_role != next_role) {
+            self.active_role = next_role;
+            self.total_role_switches += 1;
+        }
+    }
+
+    pub fn isCuMaskRestricted(self: *const DualQueueEngineAdapter) bool {
+        return self.cu_mask_restricted;
+    }
+
+    pub fn canUseInterCtaBarrierForAll(self: *const DualQueueEngineAdapter) bool {
+        return canUseInterCtaBarrier(self.cu_mask_restricted);
+    }
+
+    pub fn canUseInterCtaBarrierForRank(self: *const DualQueueEngineAdapter, rank: usize) bool {
+        if (rank >= self.rank_count or rank >= MAX_PIPELINE_RANKS) return false;
+        return canUseInterCtaBarrier(self.rank_cu_mask_restricted[rank]);
+    }
+
+    pub fn canUseVerifyMega(self: *const DualQueueEngineAdapter) bool {
+        return canUseInterCtaBarrier(self.cu_mask_restricted);
+    }
+
+    pub fn canUseStreamKBarrier(self: *const DualQueueEngineAdapter) bool {
+        return canUseInterCtaBarrier(self.cu_mask_restricted);
+    }
+
+    pub fn canOverlapRank(self: *const DualQueueEngineAdapter, rank: usize) bool {
+        if (!self.split_mode or rank >= self.rank_count or rank >= MAX_PIPELINE_RANKS) return false;
+        return self.scratch_disjoint[rank];
+    }
+
+    pub fn allRanksScratchDisjoint(self: *const DualQueueEngineAdapter) bool {
+        if (!self.split_mode or self.rank_count == 0) return false;
+        for (0..self.rank_count) |r| {
+            if (!self.scratch_disjoint[r]) return false;
+        }
+        return true;
+    }
+
+    pub fn barrierPolicyForRank(self: *const DualQueueEngineAdapter, rank: usize) DualQueueBarrierPolicy {
+        if (rank >= self.rank_count or rank >= MAX_PIPELINE_RANKS) {
+            return .{ .cu_mask_restricted = true, .split_mode = false, .scratch_disjoint = false };
+        }
+        return .{
+            .cu_mask_restricted = self.rank_cu_mask_restricted[rank],
+            .split_mode = self.split_mode,
+            .scratch_disjoint = self.scratch_disjoint[rank],
+        };
+    }
+
+    fn buildDecision(
+        self: *DualQueueEngineAdapter,
+        split: CuMaskSplit,
+        effective_restricted: bool,
+        max_resident_ctas: u32,
+        requested_ctas: u32,
+        n_decode: usize,
+        n_prefill: usize,
+    ) DualQueueDispatchDecision {
+        const all_disjoint = self.allRanksScratchDisjoint();
+        const next_role: QueueRole = if (!self.split_mode)
+            .unified
+        else if (n_decode > 0)
+            .decode
+        else if (n_prefill > 0)
+            .prefill
+        else
+            .decode;
+        self.setActiveRole(next_role);
+
+        const concurrent = self.split_mode and all_disjoint and n_decode > 0 and n_prefill > 0;
+        const prefill_role: ?QueueRole = if (concurrent) .prefill else null;
+        const barrier_ok = canUseInterCtaBarrier(effective_restricted);
+        const mpk_ok = barrier_ok and
+            StepPipelineState.canUseMpkStepEpilogue(
+                split,
+                split.decode_cus,
+                split.total_cus,
+                max_resident_ctas,
+                requested_ctas,
+            );
+        if (!barrier_ok) {
+            self.total_barrier_suppressions += 1;
+        }
+        return .{
+            .active_role = next_role,
+            .prefill_role = prefill_role,
+            .regime = split.regime,
+            .split = split,
+            .cu_mask_restricted = effective_restricted,
+            .allow_verify_mega = barrier_ok,
+            .allow_stream_k_barrier = barrier_ok,
+            .allow_mpk_step_epilogue = mpk_ok,
+            .concurrent_queues_active = concurrent,
+        };
+    }
+
+    /// Computes the live queue-role and barrier-safety decision for the next step.
+    /// In unified mode (`split_mode == false`), barriers are suppressed only if an
+    /// external CU-mask restriction is reported. In split mode, complementary CU
+    /// partitions also suppress cooperative inter-CTA barriers (`verify_mega`,
+    /// Stream-K barrier epilogue, and MPK step epilogue).
+    pub fn resolveStepDispatch(
+        self: *DualQueueEngineAdapter,
+        total_cus: u32,
+        n_decode: usize,
+        n_prefill: usize,
+        max_resident_ctas: u32,
+        requested_ctas: u32,
+    ) DualQueueDispatchDecision {
+        const upd = self.regime_ctrl.update(total_cus, n_decode, n_prefill);
+        self.last_update = upd;
+        const effective_restricted = self.cu_mask_restricted or (self.split_mode and upd.split.isComplementary());
+        return self.buildDecision(upd.split, effective_restricted, max_resident_ctas, requested_ctas, n_decode, n_prefill);
+    }
+
+    /// Applies the live dynamic `SET_CU_MASK` regime on `dev`/`dual_q` for `rank`,
+    /// refreshes actual hardware restriction state (even if the ioctl errors), and
+    /// returns the authoritative dispatch decision for the step.
+    pub fn applyLiveStep(
+        self: *DualQueueEngineAdapter,
+        dev: anytype,
+        dual_q: anytype,
+        rank: usize,
+        total_cus: u32,
+        n_decode: usize,
+        n_prefill: usize,
+        max_resident_ctas: u32,
+        requested_ctas: u32,
+    ) !DualQueueDispatchDecision {
+        std.debug.assert(rank < dual_q.rank_count);
+        self.syncFromDualQueueSet(dual_q);
+        if (self.split_mode) {
+            const dev_idx: u32 = @intCast(rank);
+            const dq = dual_q.decode_q[rank];
+            const pq = dual_q.prefill_q[rank];
+            const apply_res = dev.applyDynamicCuMaskRegime(dev_idx, dq, pq, n_decode, n_prefill);
+            dual_q.refreshCuMaskState(dev, rank);
+            self.syncFromDualQueueSet(dual_q);
+            _ = try apply_res;
+        }
+        const upd = self.regime_ctrl.update(total_cus, n_decode, n_prefill);
+        self.last_update = upd;
+        return self.buildDecision(upd.split, self.cu_mask_restricted, max_resident_ctas, requested_ctas, n_decode, n_prefill);
+    }
+
+    /// Returns the queue handle from `dual_q` matching the current `active_role`.
+    pub fn queueForActiveRole(self: *const DualQueueEngineAdapter, dual_q: anytype, rank: usize) @TypeOf(dual_q.decode_q[0]) {
+        return switch (self.active_role) {
+            .prefill => dual_q.prefill_q[rank],
+            .unified, .decode => dual_q.decode_q[rank],
+        };
+    }
+
+    pub fn resetRegimeHistory(self: *DualQueueEngineAdapter) void {
+        self.regime_ctrl.reset();
+        self.last_update = null;
+    }
+};
+
 /// Snapshot of a GPU step currently in flight on double-buffered I/O resources.
 pub const InflightStep = struct {
     mode: PipelineMode = .none,
     io_slot: u8 = 0,
+    queue_role: QueueRole = .unified,
+    cu_mask_restricted: bool = false,
     ple_async_active: bool = false,
     n_cands: usize = 0,
     n_sample: u32 = 0,
@@ -84,9 +382,45 @@ pub const StepPipelineState = struct {
     total_pipelined_steps: u64 = 0,
     total_overlapped_launches: u64 = 0,
     total_deferred_cancels: u64 = 0,
+    dual_queue: DualQueueEngineAdapter = .{},
 
     pub fn init(enabled: bool) StepPipelineState {
         return .{ .enabled = enabled };
+    }
+
+    pub fn syncDualQueue(self: *StepPipelineState, dual_q: anytype) void {
+        self.dual_queue.syncFromDualQueueSet(dual_q);
+    }
+
+    pub fn activeQueueRole(self: *const StepPipelineState) QueueRole {
+        return self.dual_queue.active_role;
+    }
+
+    pub fn isCuMaskRestricted(self: *const StepPipelineState) bool {
+        return self.dual_queue.isCuMaskRestricted();
+    }
+
+    pub fn canUseVerifyMega(self: *const StepPipelineState) bool {
+        return self.dual_queue.canUseVerifyMega();
+    }
+
+    pub fn canUseStreamKBarrier(self: *const StepPipelineState) bool {
+        return self.dual_queue.canUseStreamKBarrier();
+    }
+
+    pub fn canUseDualQueueOverlap(self: *const StepPipelineState, rank: usize) bool {
+        return self.dual_queue.canOverlapRank(rank);
+    }
+
+    pub fn planStepQueueDispatch(
+        self: *StepPipelineState,
+        total_cus: u32,
+        n_decode: usize,
+        n_prefill: usize,
+        max_resident_ctas: u32,
+        requested_ctas: u32,
+    ) DualQueueDispatchDecision {
+        return self.dual_queue.resolveStepDispatch(total_cus, n_decode, n_prefill, max_resident_ctas, requested_ctas);
     }
 
     pub fn hasInflight(self: *const StepPipelineState) bool {
@@ -182,6 +516,7 @@ pub const StepPipelineState = struct {
         next_needs_scratch_after_wait: bool,
     ) bool {
         if (!self.enabled or tp_world != 1 or next_needs_scratch_after_wait or cands.len == 0) return false;
+        if (self.dual_queue.split_mode and !self.dual_queue.canOverlapRank(0)) return false;
         const inf = self.inflight orelse return false;
         if (inf.mode == .megakernel or inf.n_decode > 0) return false;
         if (inf.need_mtp_sync or inf.need_df2_prefill_sync or inf.any_stochastic) return false;
@@ -1641,4 +1976,170 @@ test "StepPipelineState.canUseMpkStepEpilogue gates mixed CU-mask partitions" {
     const mixed = StepPipelineState.classifyCuMaskRegime(72, 2, 1, .{});
     try std.testing.expectEqual(CuMaskRegime.mixed, mixed.regime);
     try std.testing.expect(!StepPipelineState.canUseMpkStepEpilogue(mixed, 72, 72, 144, 72));
+}
+
+test "DualQueueEngineAdapter bridges DualQueueSet, scratch guard, and CU-mask barrier gates" {
+    const MockQ = struct { dev_idx: u32, idx: u32 };
+    const MockScratch = struct {
+        disjoint: bool = false,
+        pub fn isDisjoint(self: @This()) bool {
+            return self.disjoint;
+        }
+    };
+    const MockDualQ = struct {
+        decode_q: [MAX_PIPELINE_RANKS]MockQ = undefined,
+        prefill_q: [MAX_PIPELINE_RANKS]MockQ = undefined,
+        scratch: [MAX_PIPELINE_RANKS]MockScratch = @splat(.{}),
+        cu_mask_restricted: [MAX_PIPELINE_RANKS]bool = @splat(false),
+        rank_count: usize = 1,
+        split_mode: bool = false,
+
+        pub fn refreshCuMaskState(self: *@This(), dev: anytype, rank: usize) void {
+            self.cu_mask_restricted[rank] = dev.isQueueCuMaskRestricted(self.decode_q[rank]) or
+                dev.isQueueCuMaskRestricted(self.prefill_q[rank]);
+        }
+    };
+    const MockDev = struct {
+        restricted_mask: [MAX_PIPELINE_RANKS]bool = @splat(false),
+        fail_apply: bool = false,
+        apply_calls: u32 = 0,
+
+        pub fn applyDynamicCuMaskRegime(
+            self: *@This(),
+            dev_idx: u32,
+            _: MockQ,
+            _: MockQ,
+            n_dec: usize,
+            n_prefill: usize,
+        ) !bool {
+            self.apply_calls += 1;
+            if (self.fail_apply) {
+                self.restricted_mask[dev_idx] = true;
+                return error.IoctlFailed;
+            }
+            self.restricted_mask[dev_idx] = (n_dec > 0 and n_prefill > 0);
+            return true;
+        }
+
+        pub fn isQueueCuMaskRestricted(self: *const @This(), q: MockQ) bool {
+            return self.restricted_mask[q.dev_idx];
+        }
+    };
+
+    // 1. Unified mode keeps legacy role and allows barriers even with mixed counts.
+    var ps = StepPipelineState.init(true);
+    var uq = MockDualQ{ .rank_count = 1, .split_mode = false };
+    uq.decode_q[0] = .{ .dev_idx = 0, .idx = 0 };
+    uq.prefill_q[0] = .{ .dev_idx = 0, .idx = 0 };
+    ps.syncDualQueue(&uq);
+    try std.testing.expectEqual(QueueRole.unified, ps.activeQueueRole());
+    try std.testing.expect(ps.canUseVerifyMega());
+    try std.testing.expect(ps.canUseStreamKBarrier());
+
+    const u_dec = ps.planStepQueueDispatch(72, 2, 128, 144, 72);
+    try std.testing.expectEqual(QueueRole.unified, u_dec.active_role);
+    try std.testing.expect(u_dec.prefill_role == null);
+    try std.testing.expect(!u_dec.cu_mask_restricted);
+    try std.testing.expect(u_dec.allow_verify_mega);
+    try std.testing.expect(u_dec.allow_stream_k_barrier);
+    try std.testing.expect(!u_dec.concurrent_queues_active);
+
+    // Explicit external restriction disables all inter-CTA barriers even in unified mode.
+    uq.cu_mask_restricted[0] = true;
+    ps.syncDualQueue(&uq);
+    try std.testing.expect(ps.isCuMaskRestricted());
+    try std.testing.expect(!ps.canUseVerifyMega());
+    try std.testing.expect(!ps.canUseStreamKBarrier());
+    const u_restr = ps.planStepQueueDispatch(72, 2, 0, 144, 72);
+    try std.testing.expect(!u_restr.allow_verify_mega);
+    try std.testing.expect(!u_restr.allow_stream_k_barrier);
+    try std.testing.expect(!u_restr.allow_mpk_step_epilogue);
+
+    // 2. Split mode with non-disjoint scratch prevents concurrent overlap.
+    var split_ps = StepPipelineState.init(true);
+    var sq = MockDualQ{ .rank_count = 1, .split_mode = true };
+    sq.decode_q[0] = .{ .dev_idx = 0, .idx = 1 };
+    sq.prefill_q[0] = .{ .dev_idx = 0, .idx = 2 };
+    sq.scratch[0] = .{ .disjoint = false };
+    split_ps.syncDualQueue(&sq);
+    try std.testing.expect(!split_ps.canUseDualQueueOverlap(0));
+
+    var pf_inf = InflightStep{
+        .mode = .batch_eager,
+        .queue_role = .prefill,
+        .n_cands = 1,
+    };
+    pf_inf.cands[0] = .{ .slot_idx = 0, .req_id = 1, .pos_start = 0, .len = 64, .is_decode = false, .is_last = false, .do_sample = false };
+    split_ps.beginInflight(pf_inf);
+    const other_pf = [_]StepCandidateMeta{.{ .slot_idx = 1, .req_id = 2, .pos_start = 0, .len = 64, .is_decode = false, .is_last = false, .do_sample = false }};
+    try std.testing.expect(!split_ps.canOverlapDisjointBatch(&other_pf, 1, false));
+    _ = split_ps.finishInflight();
+
+    const nd_mixed = split_ps.planStepQueueDispatch(72, 2, 128, 144, 72);
+    try std.testing.expectEqual(QueueRole.decode, nd_mixed.active_role);
+    try std.testing.expect(nd_mixed.prefill_role == null);
+    try std.testing.expect(!nd_mixed.concurrent_queues_active);
+    try std.testing.expect(nd_mixed.cu_mask_restricted);
+    try std.testing.expect(!nd_mixed.allow_verify_mega);
+    try std.testing.expect(!nd_mixed.allow_stream_k_barrier);
+    try std.testing.expect(!nd_mixed.allow_mpk_step_epilogue);
+
+    // 3. Split mode with disjoint scratch + live applyLiveStep transitions.
+    sq.scratch[0] = .{ .disjoint = true };
+    var dev = MockDev{};
+    const d_pure_dec = try split_ps.dual_queue.applyLiveStep(&dev, &sq, 0, 72, 2, 0, 144, 72);
+    try std.testing.expectEqual(QueueRole.decode, d_pure_dec.active_role);
+    try std.testing.expect(!d_pure_dec.cu_mask_restricted);
+    try std.testing.expect(d_pure_dec.allow_verify_mega);
+    try std.testing.expect(d_pure_dec.allow_stream_k_barrier);
+    try std.testing.expect(d_pure_dec.allow_mpk_step_epilogue);
+    try std.testing.expectEqual(@as(u32, 1), split_ps.dual_queue.queueForActiveRole(&sq, 0).idx);
+
+    const d_pure_pf = try split_ps.dual_queue.applyLiveStep(&dev, &sq, 0, 72, 0, 512, 144, 72);
+    try std.testing.expectEqual(QueueRole.prefill, d_pure_pf.active_role);
+    try std.testing.expect(!d_pure_pf.cu_mask_restricted);
+    try std.testing.expectEqual(@as(u32, 2), split_ps.dual_queue.queueForActiveRole(&sq, 0).idx);
+
+    const d_mixed = try split_ps.dual_queue.applyLiveStep(&dev, &sq, 0, 72, 2, 512, 144, 72);
+    try std.testing.expectEqual(QueueRole.decode, d_mixed.active_role);
+    try std.testing.expectEqual(@as(?QueueRole, .prefill), d_mixed.prefill_role);
+    try std.testing.expect(d_mixed.concurrent_queues_active);
+    try std.testing.expect(d_mixed.cu_mask_restricted);
+    try std.testing.expect(!d_mixed.allow_verify_mega);
+    try std.testing.expect(!d_mixed.allow_stream_k_barrier);
+    try std.testing.expect(!d_mixed.allow_mpk_step_epilogue);
+    try std.testing.expect(split_ps.canUseDualQueueOverlap(0));
+
+    // Error during applyLiveStep refreshes actual hardware restriction conservatively.
+    dev.fail_apply = true;
+    try std.testing.expectError(error.IoctlFailed, split_ps.dual_queue.applyLiveStep(&dev, &sq, 0, 72, 2, 0, 144, 72));
+    try std.testing.expect(split_ps.isCuMaskRestricted());
+    try std.testing.expect(!split_ps.canUseVerifyMega());
+    try std.testing.expect(!split_ps.canUseStreamKBarrier());
+
+    // 4. Multi-rank TP=2: single restricted rank gates global barrier safety.
+    var tp2_q = MockDualQ{ .rank_count = 2, .split_mode = true };
+    tp2_q.decode_q[0] = .{ .dev_idx = 0, .idx = 1 };
+    tp2_q.prefill_q[0] = .{ .dev_idx = 0, .idx = 2 };
+    tp2_q.decode_q[1] = .{ .dev_idx = 1, .idx = 3 };
+    tp2_q.prefill_q[1] = .{ .dev_idx = 1, .idx = 4 };
+    tp2_q.scratch[0] = .{ .disjoint = true };
+    tp2_q.scratch[1] = .{ .disjoint = true };
+    tp2_q.cu_mask_restricted[0] = false;
+    tp2_q.cu_mask_restricted[1] = true;
+    split_ps.syncDualQueue(&tp2_q);
+    try std.testing.expect(split_ps.dual_queue.canUseInterCtaBarrierForRank(0));
+    try std.testing.expect(!split_ps.dual_queue.canUseInterCtaBarrierForRank(1));
+    try std.testing.expect(!split_ps.dual_queue.canUseInterCtaBarrierForRank(2));
+    try std.testing.expect(split_ps.isCuMaskRestricted());
+    try std.testing.expect(!split_ps.canUseVerifyMega());
+    try std.testing.expect(split_ps.dual_queue.allRanksScratchDisjoint());
+
+    // Role conversion helper round-trip check.
+    const ForeignRole = enum { unified, decode, prefill };
+    inline for (.{ QueueRole.unified, QueueRole.decode, QueueRole.prefill }) |r| {
+        try std.testing.expectEqual(r, queueRoleFrom(queueRoleInto(ForeignRole, r)));
+    }
+    try std.testing.expect(split_ps.dual_queue.total_role_switches > 0);
+    try std.testing.expect(split_ps.dual_queue.total_barrier_suppressions > 0);
 }

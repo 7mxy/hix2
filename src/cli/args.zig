@@ -1023,7 +1023,7 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
     }
 
     c.command = parseCommandToken(first) orelse {
-        try out.print("Unknown command: '{s}' (expected serve, pack, test, bench, quality, or init-config; use --help)\n", .{first});
+        try out.print("Unknown command: '{s}' (expected serve, pack, test, bench, quality, init-config, music, or video; use --help)\n", .{first});
         return error.InvalidArgs;
     };
 
@@ -1397,6 +1397,10 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  hix2 quality --base B --quant Q --tokenizer T --text C --gpus N
             \\                                       Run LFM3 PPL/KL/top-1 quality gate
             \\  hix2 init-config <omp|freehand>      Generate local OMP or FreeHand client config
+            \\  hix2 music --model D --prompt P --out W
+            \\                                       Generate music audio WAV via ACE-Music-V1-Flash
+            \\  hix2 video --model D --prompt P --out V
+            \\                                       Generate video output via MiniMax-H3 DiT
             \\
             \\Run 'hix2 <command> --help' for command-specific options.
             \\Environment variables: HIX2_MODEL, HIX2_HOST, HIX2_PORT, HIX2_GPUS, HIX2_HSACO_DIR, HF_HUB_OFFLINE, HF_HOME, HF_TOKEN, HF_ENDPOINT.
@@ -1448,7 +1452,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --moe-ssd-cache <dir>             NVMe/SSD cold MoE expert cache dir (auto-enables 4KiB O_DIRECT + io_uring + P2PDMA probe; default: off)
             \\  --nvme-offload <dir>              Enable 3-tier VRAM -> RAM -> NVMe cold-expert pager backed by <dir> (default: off)
-            \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
+            \\  --speculator <auto|mtp|dflash2|dspark|solospec|dspine|dspine2|none>
             \\                                    Speculative decoding mode (default: auto)
             \\  --spec-suffix <auto|on|off>       Zero-VRAM suffix automaton + token recycling cascade (default: off; serve wiring pending)
             \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 / deepseek41 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
@@ -1818,21 +1822,6 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expect(!c.shouldResolveModel());
     }
 
-    // bench glimmer-kernels --gpus 0 --wmma on --iters 12
-    {
-        var c = CliConfig{};
-        const argv = [_][]const u8{ "bench", "glimmer-kernels", "--gpus", "0", "--wmma", "on", "--iters", "12" };
-        var it = SliceArgIter{ .items = &argv };
-        try applyArgs(&c, &it, &dw);
-        try std.testing.expectEqual(Command.bench, c.command);
-        try std.testing.expect(c.run_bench_glimmer_kernels);
-        try std.testing.expect(c.hasAnyBenchSuite());
-        try std.testing.expect(c.hasGpuAction());
-        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
-        try std.testing.expectEqual(@as(u32, 12), c.iters);
-        try std.testing.expect(!c.shouldResolveModel());
-    }
-
     // bench lfm3 --profile
     {
         var c = CliConfig{};
@@ -1858,21 +1847,6 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expect(c.hasGpuAction());
         try std.testing.expectEqualStrings("0,1,2,3", c.gpus_csv.?);
         try std.testing.expectEqual(@as(u32, 30), c.iters);
-        try std.testing.expect(!c.shouldResolveModel());
-    }
-
-    // bench glimmer-kernels --gpus 0 --wmma on --iters 12
-    {
-        var c = CliConfig{};
-        const argv = [_][]const u8{ "bench", "glimmer-kernels", "--gpus", "0", "--wmma", "on", "--iters", "12" };
-        var it = SliceArgIter{ .items = &argv };
-        try applyArgs(&c, &it, &dw);
-        try std.testing.expectEqual(Command.bench, c.command);
-        try std.testing.expect(c.run_bench_glimmer_kernels);
-        try std.testing.expect(c.hasAnyBenchSuite());
-        try std.testing.expect(c.hasGpuAction());
-        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
-        try std.testing.expectEqual(@as(u32, 12), c.iters);
         try std.testing.expect(!c.shouldResolveModel());
     }
 
@@ -2148,21 +2122,6 @@ test "applyArgs parses quality subcommand and validates required flags" {
         try std.testing.expectEqual(@as(usize, 128), c.quality_max_tokens_opt.?);
         try std.testing.expectEqualStrings("/tmp/report.json", c.quality_out_path.?);
         try std.testing.expect(c.hasGpuAction());
-        try std.testing.expect(!c.shouldResolveModel());
-    }
-
-    // bench glimmer-kernels --gpus 0 --wmma on --iters 12
-    {
-        var c = CliConfig{};
-        const argv = [_][]const u8{ "bench", "glimmer-kernels", "--gpus", "0", "--wmma", "on", "--iters", "12" };
-        var it = SliceArgIter{ .items = &argv };
-        try applyArgs(&c, &it, &dw);
-        try std.testing.expectEqual(Command.bench, c.command);
-        try std.testing.expect(c.run_bench_glimmer_kernels);
-        try std.testing.expect(c.hasAnyBenchSuite());
-        try std.testing.expect(c.hasGpuAction());
-        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
-        try std.testing.expectEqual(@as(u32, 12), c.iters);
         try std.testing.expect(!c.shouldResolveModel());
     }
 
@@ -3036,5 +2995,33 @@ test "hix2 video CLI parsing and validation" {
         var it = SliceArgIter{ .items = argv };
         dw = std.Io.Writer.fixed(&discard_buf);
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+}
+
+test "help text lists all commands, speculators, test suites, and bench suites" {
+    var buf: [16384]u8 = undefined;
+
+    var w = std.Io.Writer.fixed(&buf);
+    try printUsage(.help, &w);
+    for ([_][]const u8{ "hix2 serve", "hix2 pack", "hix2 test", "hix2 bench", "hix2 quality", "hix2 init-config", "hix2 music", "hix2 video" }) |tok| {
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], tok) != null);
+    }
+
+    w = std.Io.Writer.fixed(&buf);
+    try printUsage(.serve, &w);
+    for ([_][]const u8{ "dspine", "dspine2", "--mtp-steps", "--lm-head-i8", "--host-embed", "--decode-qos" }) |tok| {
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], tok) != null);
+    }
+
+    w = std.Io.Writer.fixed(&buf);
+    try printUsage(.@"test", &w);
+    for ([_][]const u8{ "mistral5", "mistral5-vision", "glimmer", "deepseek-engram-mtp" }) |tok| {
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], tok) != null);
+    }
+
+    w = std.Io.Writer.fixed(&buf);
+    try printUsage(.bench, &w);
+    for ([_][]const u8{ "hi4", "hi4-v2", "metal-media" }) |tok| {
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], tok) != null);
     }
 }

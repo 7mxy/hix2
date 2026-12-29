@@ -16,6 +16,18 @@ const linux = if (builtin.os.tag == .linux) std.os.linux else void;
 
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
 pub const MAX_TABLES: usize = 16;
+pub const MAX_LOOKAHEAD_LAYERS: u8 = 4;
+
+pub const IoUringStrategy = enum(u8) {
+    read = 0,
+    madvise = 1,
+};
+
+pub const LayerLookaheadReq = struct {
+    table_idx: u16,
+    layer_idx: u16,
+    global_rows: []const u64,
+};
 
 pub const EngramPrefetchConfig = struct {
     enabled: bool = false,
@@ -24,7 +36,60 @@ pub const EngramPrefetchConfig = struct {
     max_runs_per_batch: usize = 256,
     tp_rank: u32 = 0,
     tp_world: u32 = 1,
+    /// Multi-layer lookahead depth (`1..4`, LayerScope / PreScope arXiv:2509.23638).
+    lookahead_layers: u8 = 1,
+    /// Optional NUMA node hint matching rank-local placement (zero extra env vars).
+    preferred_numa_node: ?u16 = null,
+    /// Host memory pressure (%) threshold switching mmap `io_uring` strategy from READ to MADVISE.
+    memory_pressure_madvise_pct: u8 = 80,
+    /// Optional live pressure override (0..100) for telemetry integration / deterministic testing.
+    host_memory_pressure_override_pct: ?u8 = null,
 };
+
+pub inline fn clampLookaheadLayers(depth: u8) u8 {
+    return std.math.clamp(depth, 1, MAX_LOOKAHEAD_LAYERS);
+}
+
+pub fn selectIoUringStrategy(pressure_pct: u8, threshold_pct: u8, has_mmap: bool) IoUringStrategy {
+    if (has_mmap and pressure_pct >= threshold_pct) return .madvise;
+    return .read;
+}
+
+pub fn readHostMemoryPressurePct() ?u8 {
+    if (comptime builtin.os.tag != .linux) return null;
+    const path: [*:0]const u8 = "/proc/meminfo";
+    const rc = linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
+    const s_rc: isize = @bitCast(rc);
+    if (s_rc < 0) return null;
+    const fd: linux.fd_t = @intCast(s_rc);
+    defer _ = linux.close(fd);
+
+    var buf: [4096]u8 = undefined;
+    const r_rc = linux.read(fd, &buf, buf.len);
+    const r_s: isize = @bitCast(r_rc);
+    if (r_s <= 0) return null;
+    const content = buf[0..@intCast(r_s)];
+
+    var mem_total: ?u64 = null;
+    var mem_avail: ?u64 = null;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        const is_total = std.mem.startsWith(u8, line, "MemTotal:");
+        const is_avail = std.mem.startsWith(u8, line, "MemAvailable:");
+        if (!is_total and !is_avail) continue;
+        const prefix_len = if (is_total) "MemTotal:".len else "MemAvailable:".len;
+        const rest = std.mem.trimStart(u8, line[prefix_len..], " \t");
+        var it = std.mem.tokenizeAny(u8, rest, " \t");
+        const num_s = it.next() orelse continue;
+        const kb = std.fmt.parseInt(u64, num_s, 10) catch continue;
+        if (is_total) mem_total = kb else mem_avail = kb;
+    }
+    const total = mem_total orelse return null;
+    const avail = mem_avail orelse return null;
+    if (total == 0) return null;
+    const used = total -| avail;
+    return @intCast(@min(@as(u64, 100), (used * 100) / total));
+}
 
 pub const EngramTableDesc = struct {
     fd: std.posix.fd_t,
@@ -60,9 +125,14 @@ pub const PrefetchStats = struct {
     batches_dropped_busy: u64 = 0,
     runs_executed: u64 = 0,
     bytes_prefetched: u64 = 0,
+    bytes_advised: u64 = 0,
     pages_skipped_resident: u64 = 0,
     io_uring_batches: u64 = 0,
+    io_uring_read_ops: u64 = 0,
+    io_uring_madvise_ops: u64 = 0,
+    lookahead_coalesced_spans: u64 = 0,
     pread_ops: u64 = 0,
+    numa_node_hint: ?u16 = null,
 };
 
 const Lock = struct {
@@ -168,6 +238,95 @@ pub fn planPageRuns(
     return try merged.toOwnedSlice(allocator);
 }
 
+/// Coalesces contiguous `PageRun` spans across up to `clampLookaheadLayers(lookahead_layers)`
+/// sparse Engram layers (LayerScope / PreScope, arXiv:2509.23638), returning both the merged
+/// runs and the number of cross-entry spans collapsed.
+pub fn planMultiLayerPageRunsWithStats(
+    allocator: std.mem.Allocator,
+    shards: []const ?RankShardDesc,
+    reqs: []const LayerLookaheadReq,
+    lookahead_layers: u8,
+    page_size: usize,
+    max_runs: usize,
+) !struct { runs: []PageRun, coalesced_spans: u64 } {
+    const ps: u64 = @intCast(@max(@as(usize, 512), page_size));
+    const depth = clampLookaheadLayers(lookahead_layers);
+    const take = @min(@as(usize, depth), reqs.len);
+    if (take == 0 or max_runs == 0) {
+        return .{ .runs = try allocator.alloc(PageRun, 0), .coalesced_spans = 0 };
+    }
+
+    var raw = std.ArrayList(PageRun).empty;
+    defer raw.deinit(allocator);
+
+    for (reqs[0..take]) |req| {
+        if (req.table_idx >= shards.len) continue;
+        const shard = shards[req.table_idx] orelse continue;
+        if (shard.row_count == 0 or shard.desc.row_bytes == 0) continue;
+        const row_end = shard.row_start + shard.row_count;
+        for (req.global_rows) |g_row| {
+            if (g_row < shard.row_start or g_row >= row_end) continue;
+            const local_idx = g_row - shard.row_start;
+            const byte_start = local_idx * shard.desc.row_bytes;
+            const byte_end = byte_start + shard.desc.row_bytes;
+            const aligned_start = (byte_start / ps) * ps;
+            const aligned_end = @min(
+                shard.local_byte_len,
+                std.mem.alignForward(u64, byte_end, ps),
+            );
+            if (aligned_end <= aligned_start) continue;
+            try raw.append(allocator, .{
+                .table_idx = req.table_idx,
+                .local_offset = aligned_start,
+                .byte_len = @intCast(aligned_end - aligned_start),
+            });
+        }
+    }
+
+    if (raw.items.len == 0) {
+        return .{ .runs = try allocator.alloc(PageRun, 0), .coalesced_spans = 0 };
+    }
+
+    std.mem.sort(PageRun, raw.items, {}, pageRunLess);
+
+    var merged = std.ArrayList(PageRun).empty;
+    errdefer merged.deinit(allocator);
+    var coalesced: u64 = 0;
+
+    var cur = raw.items[0];
+    for (raw.items[1..]) |next| {
+        const cur_end = cur.local_offset + cur.byte_len;
+        if (next.table_idx == cur.table_idx and next.local_offset <= cur_end) {
+            const next_end = next.local_offset + next.byte_len;
+            if (next_end > cur_end) {
+                cur.byte_len = @intCast(next_end - cur.local_offset);
+            }
+            coalesced += 1;
+        } else {
+            if (merged.items.len < max_runs) try merged.append(allocator, cur);
+            cur = next;
+        }
+    }
+    if (merged.items.len < max_runs) try merged.append(allocator, cur);
+
+    return .{
+        .runs = try merged.toOwnedSlice(allocator),
+        .coalesced_spans = coalesced,
+    };
+}
+
+pub fn planMultiLayerPageRuns(
+    allocator: std.mem.Allocator,
+    shards: []const ?RankShardDesc,
+    reqs: []const LayerLookaheadReq,
+    lookahead_layers: u8,
+    page_size: usize,
+    max_runs: usize,
+) ![]PageRun {
+    const res = try planMultiLayerPageRunsWithStats(allocator, shards, reqs, lookahead_layers, page_size, max_runs);
+    return res.runs;
+}
+
 fn preadAllCompat(fd: std.posix.fd_t, dst: []u8, file_off: u64) usize {
     var done: usize = 0;
     while (done < dst.len) {
@@ -265,8 +424,19 @@ pub const EngramPrefetchWorker = struct {
             .io = io,
             .cfg = cfg,
             .scratch = scratch,
+            .stats = .{ .numa_node_hint = cfg.preferred_numa_node },
         };
         return self;
+    }
+
+    pub fn preferredNumaNode(self: *const EngramPrefetchWorker) ?u16 {
+        return self.cfg.preferred_numa_node;
+    }
+
+    pub fn activeIoUringStrategy(self: *const EngramPrefetchWorker, has_mmap: bool) IoUringStrategy {
+        const pressure = self.cfg.host_memory_pressure_override_pct orelse
+            readHostMemoryPressurePct() orelse 0;
+        return selectIoUringStrategy(pressure, self.cfg.memory_pressure_madvise_pct, has_mmap);
     }
 
     pub fn start(self: *EngramPrefetchWorker) !void {
@@ -354,6 +524,46 @@ pub const EngramPrefetchWorker = struct {
         return true;
     }
 
+    /// Submit a non-blocking multi-layer lookahead prefetch across up to
+    /// `clampLookaheadLayers(self.cfg.lookahead_layers)` sparse Engram layers,
+    /// coalescing contiguous `PageRun` spans before enqueueing.
+    pub fn submitLookaheadAsync(
+        self: *EngramPrefetchWorker,
+        reqs: []const LayerLookaheadReq,
+    ) !bool {
+        if (!self.cfg.enabled or reqs.len == 0) return false;
+        if (self.inflight.load(.acquire) != 0) {
+            self.sync.lock(self.io);
+            self.stats.batches_dropped_busy += 1;
+            self.sync.unlock(self.io);
+            return false;
+        }
+        const planned = try planMultiLayerPageRunsWithStats(
+            self.allocator,
+            self.shards[0..self.num_tables],
+            reqs,
+            self.cfg.lookahead_layers,
+            self.cfg.page_size,
+            self.cfg.max_runs_per_batch,
+        );
+        defer self.allocator.free(planned.runs);
+        if (planned.runs.len == 0) return false;
+
+        self.sync.lock(self.io);
+        defer self.sync.unlock(self.io);
+        if (self.inflight.load(.acquire) != 0) {
+            self.stats.batches_dropped_busy += 1;
+            return false;
+        }
+        self.pending_runs.clearRetainingCapacity();
+        try self.pending_runs.appendSlice(self.allocator, planned.runs);
+        self.stats.batches_submitted += 1;
+        self.stats.lookahead_coalesced_spans += planned.coalesced_spans;
+        self.inflight.store(1, .release);
+        self.sync.signal(self.io);
+        return true;
+    }
+
     pub fn isBusy(self: *const EngramPrefetchWorker) bool {
         return self.inflight.load(.acquire) != 0;
     }
@@ -375,13 +585,16 @@ pub const EngramPrefetchWorker = struct {
     fn executeBatch(self: *EngramPrefetchWorker, runs: []const PageRun) void {
         var used_uring = false;
         var batch_bytes: u64 = 0;
+        var advised_bytes: u64 = 0;
         var skipped_pages: u64 = 0;
         var pread_count: u64 = 0;
         var executed_runs: u64 = 0;
+        var uring_read_ops: u64 = 0;
+        var uring_madvise_ops: u64 = 0;
 
         if (comptime builtin.os.tag == .linux) {
             if (self.cfg.use_io_uring and runs.len > 0) {
-                if (self.tryIoUringBatchLinux(runs, &batch_bytes, &skipped_pages, &executed_runs)) {
+                if (self.tryIoUringBatchLinux(runs, &batch_bytes, &advised_bytes, &skipped_pages, &executed_runs, &uring_read_ops, &uring_madvise_ops)) {
                     used_uring = true;
                 }
             }
@@ -438,8 +651,11 @@ pub const EngramPrefetchWorker = struct {
         self.stats.batches_completed += 1;
         self.stats.runs_executed += executed_runs;
         self.stats.bytes_prefetched += batch_bytes;
+        self.stats.bytes_advised += advised_bytes;
         self.stats.pages_skipped_resident += skipped_pages;
         self.stats.pread_ops += pread_count;
+        self.stats.io_uring_read_ops += uring_read_ops;
+        self.stats.io_uring_madvise_ops += uring_madvise_ops;
         if (used_uring) self.stats.io_uring_batches += 1;
         self.sync.unlock(self.io);
     }
@@ -472,8 +688,11 @@ pub const EngramPrefetchWorker = struct {
         self: *EngramPrefetchWorker,
         runs: []const PageRun,
         batch_bytes: *u64,
+        advised_bytes: *u64,
         skipped_pages: *u64,
         executed_runs: *u64,
+        read_ops: *u64,
+        madvise_ops: *u64,
     ) bool {
         if (comptime builtin.os.tag != .linux) return false;
         if (self.scratch.len == 0) return false;
@@ -489,8 +708,11 @@ pub const EngramPrefetchWorker = struct {
         defer ring.deinit();
 
         var local_bytes: u64 = 0;
+        var local_advised: u64 = 0;
         var local_skipped: u64 = 0;
         var local_executed: u64 = 0;
+        var local_reads: u64 = 0;
+        var local_madvises: u64 = 0;
         var inflight_sqes: u32 = 0;
         var scratch_cursor: usize = 0;
 
@@ -501,6 +723,28 @@ pub const EngramPrefetchWorker = struct {
                 const ptr = base + run.local_offset;
                 if (checkPagesResidentLinux(ptr, run.byte_len, self.cfg.page_size)) {
                     local_skipped += (run.byte_len + self.cfg.page_size - 1) / self.cfg.page_size;
+                    continue;
+                }
+                const page_align = @max(self.cfg.page_size, DEFAULT_PAGE_SIZE);
+                const ptr_page_aligned = (@intFromPtr(ptr) & (page_align - 1)) == 0;
+                if (ptr_page_aligned and self.activeIoUringStrategy(true) == .madvise) {
+                    const max_madvise_chunk: usize = std.math.maxInt(u32) & ~(page_align - 1);
+                    var moff: usize = 0;
+                    while (moff < run.byte_len) {
+                        if (inflight_sqes >= qd) {
+                            if (!flushIoUringSqesLinux(&ring, &inflight_sqes, &local_bytes)) return false;
+                        }
+                        const chunk_len = @min(run.byte_len - moff, max_madvise_chunk);
+                        const sqe = ring.get_sqe() catch return false;
+                        sqe.prep_rw(.MADVISE, -1, @intFromPtr(ptr + moff), @intCast(chunk_len), 0);
+                        sqe.rw_flags = linux.MADV.WILLNEED;
+                        sqe.user_data = @intCast(run_idx);
+                        inflight_sqes += 1;
+                        local_advised += chunk_len;
+                        local_madvises += 1;
+                        moff += chunk_len;
+                    }
+                    local_executed += 1;
                     continue;
                 }
                 var off: usize = 0;
@@ -520,6 +764,7 @@ pub const EngramPrefetchWorker = struct {
                     ) catch return false;
                     scratch_cursor += chunk_len;
                     inflight_sqes += 1;
+                    local_reads += 1;
                     off += chunk_len;
                 }
                 local_executed += 1;
@@ -536,13 +781,17 @@ pub const EngramPrefetchWorker = struct {
                     shard.local_file_offset + run.local_offset,
                 ) catch return false;
                 inflight_sqes += 1;
+                local_reads += 1;
                 local_executed += 1;
             }
         }
         if (!flushIoUringSqesLinux(&ring, &inflight_sqes, &local_bytes)) return false;
         batch_bytes.* += local_bytes;
+        advised_bytes.* += local_advised;
         skipped_pages.* += local_skipped;
         executed_runs.* += local_executed;
+        read_ops.* += local_reads;
+        madvise_ops.* += local_madvises;
         return true;
     }
 

@@ -27,6 +27,281 @@ const arch_spec = @import("../gpu/arch_spec.zig");
 pub const CTL_LEN: usize = 16;
 pub const VEC_ALIGN_BYTES: usize = @sizeOf(u32) * 4;
 pub const GPU_PAGE_BYTES: usize = 4096;
+pub const ECHO_DEFAULT_SLOTS: usize = 128;
+pub const CENTROID_MAGIC: u32 = 0x5254_494E; // "RTIN"
+
+// ===========================================================================
+// ECHO (OSDI'26) Lossless Sparse KV Prefetch Queue
+// Graph-compatible fixed-slot descriptors (zero heap allocation).
+// ===========================================================================
+
+pub const EchoScope = enum(u8) {
+    intra_query = 0,
+    inter_query = 1,
+};
+
+pub const EchoSlotState = enum(u8) {
+    empty = 0,
+    queued = 1,
+    inflight = 2,
+    ready = 3,
+};
+
+pub const EchoPrefetchDesc = extern struct {
+    owner_idx: u16 = 0,
+    layer_idx: u16 = 0,
+    scope: u8 = @intFromEnum(EchoScope.intra_query),
+    state: u8 = @intFromEnum(EchoSlotState.empty),
+    lossless_required: u8 = 1,
+    flags: u8 = 0,
+    host_block_id: u32 = 0,
+    ring_slot_id: u32 = 0,
+    query_id: u64 = 0,
+    byte_len: u32 = 0,
+    epoch: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(EchoPrefetchDesc) != 32) @compileError("EchoPrefetchDesc must be 32 bytes");
+}
+
+pub fn EchoSparsePrefetchQueueType(comptime capacity: usize) type {
+    comptime {
+        if (capacity == 0 or capacity > @as(usize, std.math.maxInt(u16)) + 1) {
+            @compileError("EchoSparsePrefetchQueueType capacity must be in 1..65536");
+        }
+    }
+    return struct {
+        const Self = @This();
+
+        slots: [capacity]EchoPrefetchDesc = @splat(.{}),
+        fifo: [capacity]u16 = @splat(0),
+        head: usize = 0,
+        tail: usize = 0,
+        count: usize = 0,
+        enqueued_total: u64 = 0,
+        completed_total: u64 = 0,
+        dedup_hits: u64 = 0,
+
+        pub fn init() Self {
+            return .{};
+        }
+
+        pub fn reset(self: *Self) void {
+            self.* = .{};
+        }
+
+        pub fn pendingCount(self: *const Self) usize {
+            return self.count;
+        }
+
+        pub fn readyCount(self: *const Self) usize {
+            var n: usize = 0;
+            for (0..self.count) |i| {
+                const slot = self.fifo[(self.head + i) % capacity];
+                if (self.slots[slot].state == @intFromEnum(EchoSlotState.ready)) n += 1;
+            }
+            return n;
+        }
+
+        pub fn peekSlot(self: *const Self, slot_idx: u16) ?EchoPrefetchDesc {
+            if (slot_idx >= capacity) return null;
+            const d = self.slots[slot_idx];
+            if (d.state == @intFromEnum(EchoSlotState.empty)) return null;
+            return d;
+        }
+
+        /// Enqueues a lossless sparse prefetch request in a graph-stable fixed slot.
+        /// Deduplicates identical active `(owner_idx, layer_idx, host_block_id)` requests
+        /// and refuses to silently drop distinct requests when saturated (`error.QueueFull`).
+        pub fn enqueue(self: *Self, desc_in: EchoPrefetchDesc) !u16 {
+            if (desc_in.byte_len == 0) return error.InvalidArgs;
+            if (desc_in.lossless_required == 0) return error.LosslessPrefetchRequired;
+            for (0..self.count) |i| {
+                const s = self.fifo[(self.head + i) % capacity];
+                const cur = self.slots[s];
+                if (cur.owner_idx == desc_in.owner_idx and
+                    cur.layer_idx == desc_in.layer_idx and
+                    cur.host_block_id == desc_in.host_block_id and
+                    cur.state != @intFromEnum(EchoSlotState.empty))
+                {
+                    self.dedup_hits +%= 1;
+                    return s;
+                }
+            }
+            if (self.count >= capacity) return error.QueueFull;
+            // Find first empty fixed slot deterministically so graph descriptors remain stable.
+            var free_slot: ?u16 = null;
+            for (0..capacity) |idx| {
+                if (self.slots[idx].state == @intFromEnum(EchoSlotState.empty)) {
+                    free_slot = @intCast(idx);
+                    break;
+                }
+            }
+            const slot_idx = free_slot orelse return error.QueueFull;
+            var d = desc_in;
+            d.state = @intFromEnum(EchoSlotState.queued);
+            self.slots[slot_idx] = d;
+            self.fifo[self.tail] = slot_idx;
+            self.tail = (self.tail + 1) % capacity;
+            self.count += 1;
+            self.enqueued_total +%= 1;
+            return slot_idx;
+        }
+
+        pub fn markInflight(self: *Self, slot_idx: u16, ring_slot_id: u32) !void {
+            if (slot_idx >= capacity) return error.InvalidSlot;
+            if (self.slots[slot_idx].state != @intFromEnum(EchoSlotState.queued)) return error.InvalidState;
+            self.slots[slot_idx].ring_slot_id = ring_slot_id;
+            self.slots[slot_idx].state = @intFromEnum(EchoSlotState.inflight);
+        }
+
+        pub fn markReady(self: *Self, slot_idx: u16) !void {
+            if (slot_idx >= capacity) return error.InvalidSlot;
+            const st = self.slots[slot_idx].state;
+            if (st != @intFromEnum(EchoSlotState.queued) and st != @intFromEnum(EchoSlotState.inflight)) {
+                return error.InvalidState;
+            }
+            self.slots[slot_idx].state = @intFromEnum(EchoSlotState.ready);
+        }
+
+        pub fn popReady(self: *Self) ?EchoPrefetchDesc {
+            if (self.count == 0) return null;
+            const slot_idx = self.fifo[self.head];
+            if (self.slots[slot_idx].state != @intFromEnum(EchoSlotState.ready)) return null;
+            const out = self.slots[slot_idx];
+            self.slots[slot_idx] = .{};
+            self.head = (self.head + 1) % capacity;
+            self.count -= 1;
+            self.completed_total +%= 1;
+            return out;
+        }
+    };
+}
+
+pub const EchoSparsePrefetchQueue = EchoSparsePrefetchQueueType(ECHO_DEFAULT_SLOTS);
+
+// ===========================================================================
+// RetroInfer (PVLDB'26) / RetrievalAttention (NeurIPS'25) Centroid Index Meta
+// ===========================================================================
+
+pub const CentroidSlotDesc = extern struct {
+    cluster_id: u32 = 0,
+    block_start: u32 = 0,
+    block_count: u32 = 0,
+    wave_group: u16 = 0,
+    flags: u16 = 0,
+    centroid_byte_offset: u64 = 0,
+    last_score_f32_bits: u32 = 0,
+    access_count: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(CentroidSlotDesc) != 32) @compileError("CentroidSlotDesc must be 32 bytes");
+}
+
+pub const CentroidIndexMeta = struct {
+    magic: u32 = CENTROID_MAGIC,
+    owner_idx: u16 = 0,
+    centroid_dim: u16 = 0,
+    elem_bytes: u8 = 2,
+    blocks_per_cluster: u16 = 16,
+    wave_buffer_slots: u16 = 64,
+    gpu_cache_clusters: u32 = 0,
+    total_clusters: u32 = 0,
+    align_bytes: usize = VEC_ALIGN_BYTES,
+
+    pub fn validate(self: CentroidIndexMeta) !void {
+        if (self.magic != CENTROID_MAGIC) return error.InvalidHeader;
+        if (self.centroid_dim == 0 or self.elem_bytes == 0) return error.InvalidArgs;
+        if (self.blocks_per_cluster == 0 or self.wave_buffer_slots == 0) return error.InvalidArgs;
+        if (self.align_bytes < VEC_ALIGN_BYTES or !std.math.isPowerOfTwo(self.align_bytes)) {
+            return error.InvalidAlignment;
+        }
+    }
+
+    pub fn centroidVecBytes(self: CentroidIndexMeta) usize {
+        const raw = @as(usize, self.centroid_dim) * @as(usize, self.elem_bytes);
+        const mask = self.align_bytes - 1;
+        return (raw + mask) & ~mask;
+    }
+
+    pub fn totalIndexBytes(self: CentroidIndexMeta) !u64 {
+        try self.validate();
+        const vec_b: u64 = @intCast(self.centroidVecBytes());
+        return std.math.mul(u64, vec_b, @as(u64, self.total_clusters)) catch error.Overflow;
+    }
+
+    pub fn clusterByteOffset(self: CentroidIndexMeta, cluster_id: u32) !u64 {
+        try self.validate();
+        if (cluster_id >= self.total_clusters) return error.OutOfBounds;
+        const vec_b: u64 = @intCast(self.centroidVecBytes());
+        return std.math.mul(u64, vec_b, @as(u64, cluster_id)) catch error.Overflow;
+    }
+
+    pub fn clusterFitsGpuCache(self: CentroidIndexMeta, rank_in_score_order: u32) bool {
+        return rank_in_score_order < self.gpu_cache_clusters;
+    }
+
+    pub fn waveBufferCount(self: CentroidIndexMeta) u32 {
+        if (self.total_clusters == 0 or self.wave_buffer_slots == 0) return 0;
+        return 1 + (self.total_clusters - 1) / @as(u32, self.wave_buffer_slots);
+    }
+};
+
+pub fn scoreCentroidDot(centroid: []const f32, query: []const f32) f32 {
+    const n = @min(centroid.len, query.len);
+    var acc: f32 = 0;
+    for (0..n) |i| {
+        acc += centroid[i] * query[i];
+    }
+    return acc;
+}
+
+// ===========================================================================
+// DirectKV (OSDI'26, arXiv:2507.03153) L3-Aware Zero-Copy Gate
+// ===========================================================================
+
+pub const DirectZeroCopyPolicy = struct {
+    /// Without L3 Infinity Cache (RDNA1 gfx1011, APUs), only tiny cold non-reused reads bypass staging.
+    no_l3_max_cold_bytes: u64 = 16 * 1024,
+    /// With L3 Infinity Cache (RDNA3 96 MiB, RDNA2 128 MiB), allow small cold bypasses without staging.
+    l3_max_cold_bytes: u64 = 64 * 1024,
+    /// With L3 + line reuse, cap direct zero-copy working set to `l3Bytes * num / den` (default 25%).
+    l3_reuse_num: u64 = 1,
+    l3_reuse_den: u64 = 4,
+};
+
+pub fn shouldUseDirectZeroCopyEx(
+    spec: arch_spec.ArchSpec,
+    transfer_bytes: usize,
+    has_reuse: bool,
+    policy: DirectZeroCopyPolicy,
+) bool {
+    if (transfer_bytes == 0 or policy.l3_reuse_den == 0) return false;
+    const tb: u64 = @intCast(transfer_bytes);
+    if (spec.l3_infinity_cache_mb == 0) {
+        // RDNA1 / zero-L3 targets: avoid repeated PCIe hits on reused lines and large transfers.
+        if (has_reuse) return false;
+        return tb <= policy.no_l3_max_cold_bytes;
+    }
+    if (has_reuse) {
+        const budget = (@as(u128, spec.l3Bytes()) * @as(u128, policy.l3_reuse_num)) / @as(u128, policy.l3_reuse_den);
+        return @as(u128, tb) <= budget;
+    }
+    return tb <= policy.l3_max_cold_bytes;
+}
+
+/// Gate DirectKV zero-copy access on `ArchSpec.l3_infinity_cache_mb`:
+/// - RDNA1 (`l3 == 0`): selective tiny cold reads only (`<= 16 KiB`, no reuse thrash).
+/// - RDNA3 (`96 MiB` L3): exploits L3 reuse up to 25% of L3 (`24 MiB`).
+pub fn shouldUseDirectZeroCopy(
+    spec: arch_spec.ArchSpec,
+    transfer_bytes: usize,
+    has_reuse: bool,
+) bool {
+    return shouldUseDirectZeroCopyEx(spec, transfer_bytes, has_reuse, .{});
+}
 
 /// Derive metadata array alignment from HIX2-KIR `ArchSpec.cache_line_bytes`
 /// (2 cache lines = 256 B across RDNA1/2/3/4).

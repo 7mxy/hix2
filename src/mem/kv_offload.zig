@@ -56,9 +56,758 @@ pub const SwappedSeq = struct {
     tiers: []vpage.Tier = &.{},
 };
 
+pub const SALS_SKETCH_DIM: usize = 8;
+pub const KVTC_MAGIC: u32 = 0x4354_564B; // "KVTC" little-endian
+pub const KVTC_VERSION: u16 = 1;
+pub const KVTC_FLAG_LOSSLESS_RESIDUAL: u8 = 1 << 0;
+pub const KVTC_FLAG_QUANT_SCALED: u8 = 1 << 1;
+pub const KVTC_FLAG_CRC_VALID: u8 = 1 << 2;
+pub const DEFAULT_FLASH_RING_SLOTS: usize = 256;
+pub const DEFAULT_FLASH_MAX_LOGICAL_PAGES: usize = 1024;
+
+/// PuzzleKV (arXiv:2608.23843) calibration-free per-16-token-block low-rank basis metadata.
+/// Avoids a single global basis that fails on rare needles/dense JSON lookups.
+pub const PuzzleKvPageBasis = struct {
+    page_id: u32 = 0,
+    layer_idx: u16 = 0,
+    kv_head_idx: u16 = 0,
+    block_tokens: u16 = KvPagerMod.BLOCK_SIZE,
+    rank: u16 = 0,
+    head_dim: u16 = 0,
+    elem_bytes: u8 = 2,
+    calibration_free: bool = true,
+    residual_energy_q16: u16 = 0,
+    max_abs_err_q8: u16 = 0,
+    force_lossless_recall: bool = false,
+    basis_byte_offset: u64 = 0,
+    basis_bytes: u32 = 0,
+
+    pub fn rawPageBytes(self: PuzzleKvPageBasis) u64 {
+        return @as(u64, self.block_tokens) * @as(u64, self.head_dim) * @as(u64, self.elem_bytes);
+    }
+
+    /// Factor U ([block_tokens, rank]) + basis V ([rank, head_dim]) in `elem_bytes`.
+    pub fn expectedBasisBytes(self: PuzzleKvPageBasis) u64 {
+        return (@as(u64, self.block_tokens) + @as(u64, self.head_dim)) *
+            @as(u64, self.rank) * @as(u64, self.elem_bytes);
+    }
+
+    pub fn initFromResidual(
+        page_id: u32,
+        layer_idx: u16,
+        kv_head_idx: u16,
+        head_dim: u16,
+        rank: u16,
+        elem_bytes: u8,
+        residual_energy_q16: u16,
+        max_abs_err_q8: u16,
+        max_residual_q16: u16,
+    ) !PuzzleKvPageBasis {
+        if (head_dim == 0 or rank == 0 or rank > head_dim or elem_bytes == 0) {
+            return error.InvalidArgs;
+        }
+        const basis_u64 = (@as(u64, KvPagerMod.BLOCK_SIZE) + @as(u64, head_dim)) *
+            @as(u64, rank) * @as(u64, elem_bytes);
+        const basis_bytes = std.math.cast(u32, basis_u64) orelse return error.Overflow;
+        const raw_bytes = @as(u64, KvPagerMod.BLOCK_SIZE) * @as(u64, head_dim) * @as(u64, elem_bytes);
+        const force_recall = (basis_u64 >= raw_bytes) or (residual_energy_q16 > max_residual_q16);
+        return .{
+            .page_id = page_id,
+            .layer_idx = layer_idx,
+            .kv_head_idx = kv_head_idx,
+            .block_tokens = KvPagerMod.BLOCK_SIZE,
+            .rank = rank,
+            .head_dim = head_dim,
+            .elem_bytes = elem_bytes,
+            .calibration_free = true,
+            .residual_energy_q16 = residual_energy_q16,
+            .max_abs_err_q8 = max_abs_err_q8,
+            .force_lossless_recall = force_recall,
+            .basis_bytes = basis_bytes,
+        };
+    }
+
+    pub fn validate(self: PuzzleKvPageBasis) !void {
+        if (self.block_tokens != KvPagerMod.BLOCK_SIZE) return error.InvalidArgs;
+        if (self.head_dim == 0 or self.rank == 0 or self.rank > self.head_dim) return error.InvalidArgs;
+        if (self.elem_bytes == 0) return error.InvalidArgs;
+        if (self.basis_bytes < self.expectedBasisBytes()) return error.InvalidArgs;
+    }
+
+    pub fn compressionRatioX100(self: PuzzleKvPageBasis) u32 {
+        const raw = self.rawPageBytes();
+        if (self.basis_bytes == 0) return 100;
+        return std.math.cast(u32, (@as(u128, raw) * 100) / @as(u128, self.basis_bytes)) orelse
+            std.math.maxInt(u32);
+    }
+
+    /// Returns true when the page must fall back to lossless full-KV recall (arXiv:2604.08426).
+    pub fn needsLosslessRecall(self: PuzzleKvPageBasis, max_residual_q16: u16) bool {
+        return self.force_lossless_recall or !self.calibration_free or
+            self.residual_energy_q16 > max_residual_q16;
+    }
+};
+
+/// SALS (arXiv:2510.24273) RoPE-free latent key sketch paired with Quest (arXiv:2406.10774)
+/// per-page min/max bounds for zero-allocation critical-page upper-bound scoring.
+pub const SalsLatentSummary = struct {
+    page_id: u32 = 0,
+    token_start: u32 = 0,
+    token_count: u16 = 0,
+    rope_stripped: bool = true,
+    dim_count: u8 = SALS_SKETCH_DIM,
+    sketch_mean: [SALS_SKETCH_DIM]f32 = @splat(0),
+    quest_min: [SALS_SKETCH_DIM]f32 = @splat(0),
+    quest_max: [SALS_SKETCH_DIM]f32 = @splat(0),
+
+    pub fn initFromSamples(
+        page_id: u32,
+        token_start: u32,
+        rope_free_keys: []const [SALS_SKETCH_DIM]f32,
+    ) !SalsLatentSummary {
+        if (rope_free_keys.len == 0 or rope_free_keys.len > std.math.maxInt(u16)) {
+            return error.InvalidArgs;
+        }
+        var s = SalsLatentSummary{
+            .page_id = page_id,
+            .token_start = token_start,
+            .token_count = @intCast(rope_free_keys.len),
+            .rope_stripped = true,
+            .dim_count = SALS_SKETCH_DIM,
+        };
+        var sums: [SALS_SKETCH_DIM]f64 = @splat(0);
+        for (0..SALS_SKETCH_DIM) |d| {
+            const v0 = rope_free_keys[0][d];
+            if (!std.math.isFinite(v0)) return error.InvalidArgs;
+            s.quest_min[d] = v0;
+            s.quest_max[d] = v0;
+        }
+        for (rope_free_keys) |k| {
+            for (0..SALS_SKETCH_DIM) |d| {
+                const v = k[d];
+                if (!std.math.isFinite(v)) return error.InvalidArgs;
+                if (v < s.quest_min[d]) s.quest_min[d] = v;
+                if (v > s.quest_max[d]) s.quest_max[d] = v;
+                sums[d] += @as(f64, v);
+            }
+        }
+        const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(rope_free_keys.len));
+        for (0..SALS_SKETCH_DIM) |d| {
+            const m: f32 = @floatCast(sums[d] * inv_n);
+            s.sketch_mean[d] = std.math.clamp(m, s.quest_min[d], s.quest_max[d]);
+        }
+        return s;
+    }
+
+    pub fn validate(self: SalsLatentSummary) !void {
+        if (!self.rope_stripped) return error.RopeMustBeStripped;
+        if (self.token_count == 0 or self.dim_count == 0 or self.dim_count > SALS_SKETCH_DIM) {
+            return error.InvalidArgs;
+        }
+        for (0..self.dim_count) |d| {
+            const lo = self.quest_min[d];
+            const hi = self.quest_max[d];
+            const mu = self.sketch_mean[d];
+            if (!std.math.isFinite(lo) or !std.math.isFinite(hi) or !std.math.isFinite(mu)) {
+                return error.InvalidArgs;
+            }
+            if (lo > mu or mu > hi) return error.InvalidArgs;
+        }
+    }
+
+    pub fn updateToken(self: *SalsLatentSummary, key_latent: *const [SALS_SKETCH_DIM]f32) !void {
+        if (!self.rope_stripped) return error.RopeMustBeStripped;
+        if (self.token_count == std.math.maxInt(u16)) return error.Overflow;
+        // Validate all dimensions before mutating any summary field so errors are side-effect free.
+        for (0..self.dim_count) |d| {
+            if (!std.math.isFinite(key_latent[d])) return error.InvalidArgs;
+        }
+        const n_old: f64 = @floatFromInt(self.token_count);
+        const n_new: f64 = n_old + 1.0;
+        for (0..self.dim_count) |d| {
+            const v = key_latent[d];
+            if (self.token_count == 0) {
+                self.quest_min[d] = v;
+                self.quest_max[d] = v;
+                self.sketch_mean[d] = v;
+            } else {
+                if (v < self.quest_min[d]) self.quest_min[d] = v;
+                if (v > self.quest_max[d]) self.quest_max[d] = v;
+                const next_mu: f32 = @floatCast((@as(f64, self.sketch_mean[d]) * n_old + @as(f64, v)) / n_new);
+                self.sketch_mean[d] = std.math.clamp(next_mu, self.quest_min[d], self.quest_max[d]);
+            }
+        }
+        self.token_count += 1;
+    }
+
+    /// Exact Quest upper bound on dot(query_latent, k) for any k inside [quest_min, quest_max].
+    pub fn questUpperBoundDot(self: SalsLatentSummary, query_latent: *const [SALS_SKETCH_DIM]f32) !f32 {
+        if (!self.rope_stripped) return error.RopeMustBeStripped;
+        var acc: f32 = 0;
+        for (0..self.dim_count) |d| {
+            const q = query_latent[d];
+            if (!std.math.isFinite(q)) return error.InvalidArgs;
+            const p_lo = q * self.quest_min[d];
+            const p_hi = q * self.quest_max[d];
+            acc += if (p_lo >= p_hi) p_lo else p_hi;
+        }
+        return acc;
+    }
+
+    pub fn meanDot(self: SalsLatentSummary, query_latent: *const [SALS_SKETCH_DIM]f32) !f32 {
+        if (!self.rope_stripped) return error.RopeMustBeStripped;
+        var acc: f32 = 0;
+        for (0..self.dim_count) |d| {
+            const q = query_latent[d];
+            if (!std.math.isFinite(q)) return error.InvalidArgs;
+            acc += q * self.sketch_mean[d];
+        }
+        return acc;
+    }
+
+    pub fn containsKey(self: SalsLatentSummary, key_latent: *const [SALS_SKETCH_DIM]f32) bool {
+        for (0..self.dim_count) |d| {
+            const v = key_latent[d];
+            if (!std.math.isFinite(v) or v < self.quest_min[d] or v > self.quest_max[d]) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+/// FlashOffloading (arXiv:2611.07542) rolling HBM ring paired with a reverse sparse
+/// index mapping logical KV pages to HBM / Host-DRAM / SSD slots. Strictly enforces
+/// `SDMA0` (`.bulk`) for KV transfers so `SDMA1` (`.prefetch`) MoE traffic stays isolated.
+pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_pages: usize) type {
+    return struct {
+        const Self = @This();
+
+        pub const ReversePageEntry = struct {
+            tier: vpage.Tier = .none,
+            hbm_slot: u32 = vpage.NONE,
+            host_dram_slot: u32 = vpage.NONE,
+            ssd_slot: u32 = vpage.NONE,
+            dirty: bool = false,
+            wb_in_progress: bool = false,
+            admit_pending: bool = false,
+            write_gen: u32 = 0,
+            wb_inflight_gen: u32 = 0,
+        };
+
+        pub const AdmitResult = struct {
+            hbm_slot: u32,
+            from_tier: vpage.Tier,
+            evicted_logical: ?u32 = null,
+            sdma_seg: ?hal.SdmaCopySeg = null,
+        };
+
+        sdma_lane: hal.SdmaLane = .bulk,
+        page_bytes: u64 = 0,
+        align_bytes: usize = vpage.DISK_ALIGN,
+        hbm_capacity: usize = 0,
+        logical_page_count: usize = 0,
+        ring_head: usize = 0,
+        ring_count: usize = 0,
+
+        hbm_hits: u64 = 0,
+        dram_recalls: u64 = 0,
+        ssd_recalls: u64 = 0,
+        ring_evictions: u64 = 0,
+        sdma0_transfers: u64 = 0,
+        sdma0_bytes: u64 = 0,
+
+        slot_to_logical: [max_hbm_slots]u32 = @splat(vpage.NONE),
+        slot_pinned: [max_hbm_slots]bool = @splat(false),
+        logical_to_entry: [max_logical_pages]ReversePageEntry = @splat(.{}),
+
+        pub fn init(
+            hbm_capacity: usize,
+            logical_page_count: usize,
+            page_bytes: u64,
+            sdma_lane: hal.SdmaLane,
+        ) !Self {
+            if (sdma_lane != .bulk) return error.InvalidSdmaLane;
+            if (hbm_capacity == 0 or hbm_capacity > max_hbm_slots) return error.InvalidArgs;
+            if (logical_page_count == 0 or logical_page_count > max_logical_pages) return error.InvalidArgs;
+            if (page_bytes == 0 or (page_bytes & 15) != 0) return error.InvalidAlignment;
+            return .{
+                .sdma_lane = .bulk,
+                .page_bytes = page_bytes,
+                .hbm_capacity = hbm_capacity,
+                .logical_page_count = logical_page_count,
+            };
+        }
+
+        pub fn registerHostPage(
+            self: *Self,
+            logical_page: u32,
+            host_dram_slot: u32,
+            ssd_slot: u32,
+        ) !void {
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            if (host_dram_slot == vpage.NONE and ssd_slot == vpage.NONE) return error.InvalidArgs;
+            var entry = &self.logical_to_entry[logical_page];
+            entry.host_dram_slot = host_dram_slot;
+            entry.ssd_slot = ssd_slot;
+            if (entry.tier == .none) {
+                entry.tier = if (host_dram_slot != vpage.NONE) .ram else .disk;
+            }
+        }
+
+        pub fn lookupReverse(self: *const Self, logical_page: u32) ?ReversePageEntry {
+            if (logical_page >= self.logical_page_count) return null;
+            const e = self.logical_to_entry[logical_page];
+            if (e.tier == .none) return null;
+            return e;
+        }
+
+        pub fn hbmResidentCount(self: *const Self) usize {
+            return self.ring_count;
+        }
+
+        pub fn pinPage(self: *Self, logical_page: u32, pinned: bool) !void {
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            const e = self.logical_to_entry[logical_page];
+            if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
+            self.slot_pinned[e.hbm_slot] = pinned;
+        }
+
+        /// Records that an SSD-backed page has been staged into a real host DRAM slot
+        /// so a subsequent `admitOrRecall` can emit a valid `SDMA0` host->HBM copy.
+        pub fn stageSsdToHostDram(self: *Self, logical_page: u32, host_dram_slot: u32) !void {
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            if (host_dram_slot == vpage.NONE) return error.InvalidArgs;
+            var e = &self.logical_to_entry[logical_page];
+            if (e.ssd_slot == vpage.NONE) return error.PageNotBacked;
+            e.host_dram_slot = host_dram_slot;
+            if (e.tier == .disk) e.tier = .ram;
+            self.ssd_recalls +%= 1;
+        }
+
+        /// Marks a VRAM-resident page dirty and advances its write generation so an
+        /// older in-flight writeback cannot clear the newer dirty state.
+        pub fn markDirty(self: *Self, logical_page: u32) !void {
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            var e = &self.logical_to_entry[logical_page];
+            if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
+            e.dirty = true;
+            e.write_gen +%= 1;
+        }
+
+        /// Builds an alignment-checked `SDMA0` (`.bulk`) HBM->Host DRAM writeback segment
+        /// for a dirty resident page, snapshotting `write_gen` so concurrent writes stay dirty.
+        pub fn beginDirtyWriteback(
+            self: *Self,
+            logical_page: u32,
+            hbm_base_va: u64,
+            host_base_va: u64,
+            lane: hal.SdmaLane,
+        ) !hal.SdmaCopySeg {
+            if (lane != .bulk or self.sdma_lane != .bulk) return error.InvalidSdmaLane;
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            var e = &self.logical_to_entry[logical_page];
+            if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
+            if (!e.dirty) return error.PageNotDirty;
+            if (e.wb_in_progress) return error.WritebackInProgress;
+            if (e.host_dram_slot == vpage.NONE) return error.NeedsSsdStage;
+            if (hbm_base_va == 0 or host_base_va == 0) return error.NullBufferVa;
+            const align_mask: u64 = @intCast(self.align_bytes - 1);
+            if ((hbm_base_va & align_mask) != 0 or (host_base_va & align_mask) != 0) {
+                return error.InvalidAlignment;
+            }
+            const src_off = std.math.mul(u64, e.hbm_slot, self.page_bytes) catch return error.Overflow;
+            const dst_off = std.math.mul(u64, e.host_dram_slot, self.page_bytes) catch return error.Overflow;
+            const src_va = std.math.add(u64, hbm_base_va, src_off) catch return error.Overflow;
+            const dst_va = std.math.add(u64, host_base_va, dst_off) catch return error.Overflow;
+            _ = std.math.add(u64, src_va, self.page_bytes) catch return error.Overflow;
+            _ = std.math.add(u64, dst_va, self.page_bytes) catch return error.Overflow;
+            e.wb_in_progress = true;
+            e.wb_inflight_gen = e.write_gen;
+            return .{
+                .dst_va = dst_va,
+                .src_va = src_va,
+                .nbytes = self.page_bytes,
+            };
+        }
+
+        /// Clears a page's dirty bit after its `SDMA0` writeback completes, preserving
+        /// `dirty = true` if a newer `markDirty` occurred while writeback was in flight.
+        pub fn completeWriteback(self: *Self, logical_page: u32) !void {
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            var e = &self.logical_to_entry[logical_page];
+            if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
+            if (!e.wb_in_progress) return error.WritebackNotStarted;
+            e.wb_in_progress = false;
+            if (e.write_gen == e.wb_inflight_gen) {
+                e.dirty = false;
+            }
+        }
+
+        /// Rolls back a started writeback after DMA submission failure, clearing
+        /// `wb_in_progress` while preserving `dirty` so a later writeback can retry.
+        pub fn abortWriteback(self: *Self, logical_page: u32) !void {
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            var e = &self.logical_to_entry[logical_page];
+            if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
+            if (!e.wb_in_progress) return error.WritebackNotStarted;
+            e.wb_in_progress = false;
+            e.wb_inflight_gen = 0;
+        }
+
+        /// Marks a pending HBM admission complete once its `SDMA0` H2D copy has succeeded.
+        pub fn completeAdmit(self: *Self, logical_page: u32) !void {
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            var e = &self.logical_to_entry[logical_page];
+            if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
+            e.admit_pending = false;
+        }
+
+        /// Rolls back an unconfirmed HBM admission so the page returns cleanly to host DRAM.
+        pub fn abortAdmit(self: *Self, logical_page: u32) !void {
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            var e = &self.logical_to_entry[logical_page];
+            if (!e.admit_pending or e.hbm_slot == vpage.NONE) return error.AdmitNotPending;
+            const slot_idx = e.hbm_slot;
+            self.slot_to_logical[slot_idx] = vpage.NONE;
+            self.slot_pinned[slot_idx] = false;
+            if (self.ring_count > 0) self.ring_count -= 1;
+            e.hbm_slot = vpage.NONE;
+            e.admit_pending = false;
+            e.dirty = false;
+            e.wb_in_progress = false;
+            e.tier = if (e.host_dram_slot != vpage.NONE) .ram else .disk;
+        }
+
+        /// Admits or recalls `logical_page` into the rolling HBM ring using `SDMA0` (`.bulk`).
+        /// SSD-only pages must be staged into host DRAM via `stageSsdToHostDram` first
+        /// (`error.NeedsSsdStage`). Dirty HBM victims are never silently discarded
+        /// (`error.DirtyVictimRequiresWriteback` when no clean unpinned slot exists).
+        /// Re-calling `admitOrRecall` while `admit_pending` is true returns the retry SDMA0 copy
+        /// segment instead of a spurious resident hit.
+        pub fn admitOrRecall(
+            self: *Self,
+            logical_page: u32,
+            hbm_base_va: u64,
+            host_base_va: u64,
+            lane: hal.SdmaLane,
+        ) !AdmitResult {
+            if (lane != .bulk or self.sdma_lane != .bulk) return error.InvalidSdmaLane;
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+
+            const cur = &self.logical_to_entry[logical_page];
+            if (cur.tier == .vram and cur.hbm_slot != vpage.NONE) {
+                if (!cur.admit_pending) {
+                    self.hbm_hits +%= 1;
+                    return .{
+                        .hbm_slot = cur.hbm_slot,
+                        .from_tier = .vram,
+                    };
+                }
+                if (hbm_base_va == 0 or host_base_va == 0) return error.NullBufferVa;
+                const align_mask_r: u64 = @intCast(self.align_bytes - 1);
+                if ((hbm_base_va & align_mask_r) != 0 or (host_base_va & align_mask_r) != 0) {
+                    return error.InvalidAlignment;
+                }
+                const dst_off_r = std.math.mul(u64, cur.hbm_slot, self.page_bytes) catch return error.Overflow;
+                const src_off_r = std.math.mul(u64, cur.host_dram_slot, self.page_bytes) catch return error.Overflow;
+                const dst_va_r = std.math.add(u64, hbm_base_va, dst_off_r) catch return error.Overflow;
+                const src_va_r = std.math.add(u64, host_base_va, src_off_r) catch return error.Overflow;
+                _ = std.math.add(u64, dst_va_r, self.page_bytes) catch return error.Overflow;
+                _ = std.math.add(u64, src_va_r, self.page_bytes) catch return error.Overflow;
+                return .{
+                    .hbm_slot = cur.hbm_slot,
+                    .from_tier = .ram,
+                    .sdma_seg = .{
+                        .dst_va = dst_va_r,
+                        .src_va = src_va_r,
+                        .nbytes = self.page_bytes,
+                    },
+                };
+            }
+            if (cur.host_dram_slot == vpage.NONE and cur.ssd_slot == vpage.NONE) {
+                return error.PageNotBacked;
+            }
+            // SSD-only pages cannot be read directly from host_base_va; caller must stage into DRAM first.
+            if (cur.host_dram_slot == vpage.NONE) {
+                return error.NeedsSsdStage;
+            }
+            const src_tier: vpage.Tier = .ram;
+            const src_slot: u32 = cur.host_dram_slot;
+
+            // Reject misses lacking either DMA base VA before touching ring state or residency.
+            if (hbm_base_va == 0 or host_base_va == 0) {
+                return error.NullBufferVa;
+            }
+            // Validate alignment before scanning/advancing `ring_head` so rejected calls are side-effect free.
+            const align_mask: u64 = @intCast(self.align_bytes - 1);
+            if ((hbm_base_va & align_mask) != 0 or (host_base_va & align_mask) != 0) {
+                return error.InvalidAlignment;
+            }
+
+            // Find next unpinned, clean, settled rolling HBM ring slot starting from ring_head.
+            var victim_slot: ?usize = null;
+            var next_head: usize = self.ring_head;
+            var unpinned_count: usize = 0;
+            for (0..self.hbm_capacity) |step| {
+                const idx = (self.ring_head + step) % self.hbm_capacity;
+                if (self.slot_pinned[idx]) continue;
+                unpinned_count += 1;
+                const occ = self.slot_to_logical[idx];
+                if (occ != vpage.NONE and (self.logical_to_entry[occ].dirty or self.logical_to_entry[occ].admit_pending)) continue;
+                victim_slot = idx;
+                next_head = (idx + 1) % self.hbm_capacity;
+                break;
+            }
+            if (victim_slot == null) {
+                return if (unpinned_count == 0) error.AllSlotsPinned else error.DirtyVictimRequiresWriteback;
+            }
+            const slot_idx = victim_slot.?;
+
+            const dst_off = std.math.mul(u64, slot_idx, self.page_bytes) catch return error.Overflow;
+            const src_off = std.math.mul(u64, src_slot, self.page_bytes) catch return error.Overflow;
+            const dst_va = std.math.add(u64, hbm_base_va, dst_off) catch return error.Overflow;
+            const src_va = std.math.add(u64, host_base_va, src_off) catch return error.Overflow;
+            _ = std.math.add(u64, dst_va, self.page_bytes) catch return error.Overflow;
+            _ = std.math.add(u64, src_va, self.page_bytes) catch return error.Overflow;
+            const sdma_seg: hal.SdmaCopySeg = .{
+                .dst_va = dst_va,
+                .src_va = src_va,
+                .nbytes = self.page_bytes,
+            };
+            self.ring_head = next_head;
+
+            var evicted_logical: ?u32 = null;
+            const prev_lp = self.slot_to_logical[slot_idx];
+            if (prev_lp != vpage.NONE) {
+                evicted_logical = prev_lp;
+                var prev_e = &self.logical_to_entry[prev_lp];
+                std.debug.assert(!prev_e.dirty);
+                prev_e.hbm_slot = vpage.NONE;
+                prev_e.tier = if (prev_e.host_dram_slot != vpage.NONE) .ram else .disk;
+                self.ring_evictions +%= 1;
+            } else {
+                self.ring_count += 1;
+            }
+
+            self.slot_to_logical[slot_idx] = logical_page;
+            cur.tier = .vram;
+            cur.hbm_slot = @intCast(slot_idx);
+            cur.admit_pending = true;
+            self.dram_recalls +%= 1;
+            self.sdma0_transfers +%= 1;
+            self.sdma0_bytes +%= self.page_bytes;
+
+            return .{
+                .hbm_slot = @intCast(slot_idx),
+                .from_tier = src_tier,
+                .evicted_logical = evicted_logical,
+                .sdma_seg = sdma_seg,
+            };
+        }
+
+        pub fn verifyInvariants(self: *const Self) !void {
+            if (self.sdma_lane != .bulk) return error.InvalidSdmaLane;
+            var counted_hbm: usize = 0;
+            for (0..self.hbm_capacity) |s| {
+                const lp = self.slot_to_logical[s];
+                if (lp == vpage.NONE) {
+                    if (self.slot_pinned[s]) return error.CorruptRingState;
+                    continue;
+                }
+                if (lp >= self.logical_page_count) return error.CorruptRingState;
+                const e = self.logical_to_entry[lp];
+                if (e.tier != .vram or e.hbm_slot != s) return error.CorruptRingState;
+                counted_hbm += 1;
+            }
+            if (counted_hbm != self.ring_count) return error.CorruptRingState;
+            var rev_hbm: usize = 0;
+            for (0..self.logical_page_count) |lp| {
+                const e = self.logical_to_entry[lp];
+                if (e.tier == .vram) {
+                    if (e.hbm_slot >= self.hbm_capacity) return error.CorruptRingState;
+                    if (self.slot_to_logical[e.hbm_slot] != lp) return error.CorruptRingState;
+                    rev_hbm += 1;
+                }
+            }
+            if (rev_hbm != counted_hbm) return error.CorruptRingState;
+        }
+    };
+}
+
+pub const FlashOffloadRing = FlashOffloadRingType(DEFAULT_FLASH_RING_SLOTS, DEFAULT_FLASH_MAX_LOGICAL_PAGES);
+
+/// TidalDecode (arXiv:2410.05076) position-persistent sparse attention refresh schedule.
+/// Reuses selected token positions across decode steps between periodic full refreshes to
+/// eliminate redundant SDMA0 KV reload churn.
+pub const TidalRefreshSchedule = struct {
+    refresh_interval: u32 = 8,
+    min_refresh_interval: u32 = 2,
+    max_refresh_interval: u32 = 32,
+    step_in_epoch: u32 = 0,
+    epoch: u64 = 0,
+    full_refreshes: u64 = 0,
+    reused_steps: u64 = 0,
+    forced_recall_refreshes: u64 = 0,
+    last_overlap_q16: u16 = 65535,
+
+    pub const Action = enum(u8) {
+        full_reselect = 0,
+        reuse_persistent = 1,
+    };
+
+    pub fn validate(self: TidalRefreshSchedule) !void {
+        if (self.min_refresh_interval == 0 or self.max_refresh_interval < self.min_refresh_interval) {
+            return error.InvalidArgs;
+        }
+        if (self.refresh_interval == 0 or self.refresh_interval > self.max_refresh_interval) {
+            return error.InvalidArgs;
+        }
+    }
+
+    pub fn nextAction(self: *TidalRefreshSchedule, force_lossless_recall: bool) Action {
+        if (force_lossless_recall) {
+            self.step_in_epoch = 1;
+            self.epoch +%= 1;
+            self.full_refreshes +%= 1;
+            self.forced_recall_refreshes +%= 1;
+            return .full_reselect;
+        }
+        if (self.step_in_epoch == 0 or self.step_in_epoch >= self.refresh_interval) {
+            self.step_in_epoch = 1;
+            self.epoch +%= 1;
+            self.full_refreshes +%= 1;
+            return .full_reselect;
+        }
+        self.step_in_epoch += 1;
+        self.reused_steps +%= 1;
+        return .reuse_persistent;
+    }
+
+    /// Adapts refresh cadence from measured selection overlap (Q0.16):
+    /// tightens when overlap drops below 75%, loosens when overlap exceeds ~94%.
+    pub fn recordSelectionOverlap(self: *TidalRefreshSchedule, overlap_q16: u16) void {
+        self.last_overlap_q16 = overlap_q16;
+        if (overlap_q16 < 49_152) {
+            const halved = self.refresh_interval / 2;
+            self.refresh_interval = @max(self.min_refresh_interval, halved);
+        } else if (overlap_q16 >= 61_603) {
+            self.refresh_interval = @min(self.max_refresh_interval, self.refresh_interval +| 2);
+        }
+    }
+
+    pub fn sdmaReloadSavingsPct(self: TidalRefreshSchedule) f64 {
+        const total = self.full_refreshes + self.reused_steps;
+        if (total == 0) return 0.0;
+        return (@as(f64, @floatFromInt(self.reused_steps)) * 100.0) / @as(f64, @floatFromInt(total));
+    }
+};
+
+/// KVTC (arXiv:2511.01815) transform-coded cold-tier block header (32 bytes fixed).
+pub const KvtcBlockHeader = extern struct {
+    magic: u32 = KVTC_MAGIC,
+    version: u16 = KVTC_VERSION,
+    transform: u8 = @intFromEnum(TransformKind.hadamard_int8),
+    flags: u8 = 0,
+    raw_bytes: u32 = 0,
+    compressed_bytes: u32 = 0,
+    block_tokens: u16 = KvPagerMod.BLOCK_SIZE,
+    retained_coeffs: u16 = 0,
+    page_id: u32 = 0,
+    crc32: u32 = 0,
+    scale_f16_bits: u16 = 0,
+    reserved: u16 = 0,
+
+    pub const TransformKind = enum(u8) {
+        none = 0,
+        dct_fp16 = 1,
+        hadamard_int8 = 2,
+        pca_residual = 3,
+    };
+
+    fn isValidQuantScaleF16(bits: u16) bool {
+        const scale: f16 = @bitCast(bits);
+        return std.math.isFinite(scale) and scale != 0.0;
+    }
+
+    pub fn initHeader(
+        page_id: u32,
+        transform: TransformKind,
+        raw_bytes: u32,
+        compressed_bytes: u32,
+        retained_coeffs: u16,
+        lossless_residual: bool,
+        scale_f16_bits: u16,
+        payload: ?[]const u8,
+    ) !KvtcBlockHeader {
+        if (raw_bytes == 0 or compressed_bytes == 0) return error.InvalidArgs;
+        var flags: u8 = 0;
+        if (lossless_residual) flags |= KVTC_FLAG_LOSSLESS_RESIDUAL;
+        var stored_scale: u16 = 0;
+        if (transform == .hadamard_int8) {
+            if (!isValidQuantScaleF16(scale_f16_bits)) return error.InvalidQuantScale;
+            flags |= KVTC_FLAG_QUANT_SCALED;
+            stored_scale = scale_f16_bits;
+        } else if (scale_f16_bits != 0) {
+            if (!isValidQuantScaleF16(scale_f16_bits)) return error.InvalidQuantScale;
+            stored_scale = scale_f16_bits;
+        }
+        var crc: u32 = 0;
+        if (payload) |p| {
+            crc = std.hash.Crc32.hash(p);
+            flags |= KVTC_FLAG_CRC_VALID;
+        }
+        return .{
+            .transform = @intFromEnum(transform),
+            .flags = flags,
+            .raw_bytes = raw_bytes,
+            .compressed_bytes = compressed_bytes,
+            .block_tokens = KvPagerMod.BLOCK_SIZE,
+            .retained_coeffs = retained_coeffs,
+            .page_id = page_id,
+            .crc32 = crc,
+            .scale_f16_bits = stored_scale,
+        };
+    }
+
+    pub fn validate(self: KvtcBlockHeader) !void {
+        if (self.magic != KVTC_MAGIC or self.version != KVTC_VERSION) return error.InvalidHeader;
+        if (self.transform > @intFromEnum(TransformKind.pca_residual)) return error.InvalidHeader;
+        if (self.raw_bytes == 0 or self.compressed_bytes == 0) return error.InvalidArgs;
+        if (self.block_tokens != KvPagerMod.BLOCK_SIZE) return error.InvalidArgs;
+        if ((self.flags & KVTC_FLAG_QUANT_SCALED) != 0 and !isValidQuantScaleF16(self.scale_f16_bits)) {
+            return error.InvalidQuantScale;
+        }
+    }
+
+    pub fn hasLosslessResidual(self: KvtcBlockHeader) bool {
+        return (self.flags & KVTC_FLAG_LOSSLESS_RESIDUAL) != 0;
+    }
+
+    pub fn verifyPayloadCrc(self: KvtcBlockHeader, payload: []const u8) bool {
+        if ((self.flags & KVTC_FLAG_CRC_VALID) == 0) return true;
+        return std.hash.Crc32.hash(payload) == self.crc32;
+    }
+
+    pub fn bytesSaved(self: KvtcBlockHeader) u32 {
+        return self.raw_bytes -| self.compressed_bytes;
+    }
+
+    pub fn compressionRatioX100(self: KvtcBlockHeader) u32 {
+        if (self.compressed_bytes == 0) return 100;
+        return std.math.cast(u32, (@as(u64, self.raw_bytes) * 100) / @as(u64, self.compressed_bytes)) orelse
+            std.math.maxInt(u32);
+    }
+};
+
+comptime {
+    if (@sizeOf(KvtcBlockHeader) != 32) @compileError("KvtcBlockHeader must be 32 bytes");
+}
+
 /// ShadowKV (M5 P2) offload policy: keeps a compact low-rank K basis resident in
 /// VRAM while streaming full V blocks over `SDMA0` (`.bulk`) to pinned host RAM
 /// for long-context budgets (`200K–262K+`).
+/// Enforces lossless recall capability (`arXiv:2604.08426`) on every policy.
 pub const ShadowKvPolicy = struct {
     min_context_tokens: u32 = 200_000,
     target_context_tokens: u32 = 262_144,
@@ -72,6 +821,18 @@ pub const ShadowKvPolicy = struct {
     vram_kv_budget_bytes: u64 = 0,
     sdma_lane: hal.SdmaLane = .bulk,
     align_bytes: usize = vpage.DISK_ALIGN,
+    /// Mandatory guardrail (arXiv:2604.08426): blind lossy eviction without a recall path is forbidden.
+    lossless_recall_enabled: bool = true,
+    /// When set for dense lookup tasks (e.g. Text2JSON / exact needle verification), forces lossless recall.
+    require_lossless_recall: bool = false,
+    /// Optional PuzzleKV per-16-token-block low-rank basis rank (0 = legacy global basis).
+    puzzle_kv_rank: u16 = 0,
+    /// Optional SALS RoPE-free latent summary + Quest per-page min/max bounds.
+    sals_enabled: bool = false,
+    /// Optional TidalDecode periodic full re-selection interval (0 = disabled).
+    tidal_refresh_interval: u32 = 0,
+    /// Optional KVTC transform coding for cold RAM/SSD tiers.
+    kvtc_cold_transform: KvtcBlockHeader.TransformKind = .none,
 
     pub fn validate(self: ShadowKvPolicy) !void {
         if (self.min_context_tokens == 0 or self.target_context_tokens < self.min_context_tokens) {
@@ -80,12 +841,17 @@ pub const ShadowKvPolicy = struct {
         if (self.full_head_dim == 0 or self.key_low_rank == 0 or self.key_low_rank > self.full_head_dim) {
             return error.InvalidArgs;
         }
+        if (self.puzzle_kv_rank > self.full_head_dim) {
+            return error.InvalidArgs;
+        }
         if (self.num_kv_heads == 0 or self.num_layers == 0 or self.block_tokens == 0) {
             return error.InvalidArgs;
         }
         if (self.k_elem_bytes == 0 or self.v_elem_bytes == 0) {
             return error.InvalidArgs;
         }
+        // arXiv:2604.08426 guardrail: ShadowKV MUST retain a lossless recall path.
+        if (!self.lossless_recall_enabled) return error.LosslessRecallRequired;
         // ShadowKV V offload streams on SDMA0 (.bulk) to avoid contending with SDMA1 MoE prefetch.
         if (self.sdma_lane != .bulk) return error.InvalidSdmaLane;
         if (self.align_bytes < 16 or !std.math.isPowerOfTwo(self.align_bytes)) {
@@ -111,9 +877,20 @@ pub const ShadowKvDescriptor = struct {
     vram_bytes_saved: u64,
     compression_ratio_x100: u32,
     fits_vram_budget: bool,
+    lossless_recall_available: bool = true,
+    lossless_recall_required: bool = false,
+    puzzle_kv_rank: u16 = 0,
+    puzzle_per_page_basis_bytes: u64 = 0,
+    sals_summary_bytes: u64 = 0,
+    tidal_refresh_interval: u32 = 0,
+    kvtc_cold_transform: KvtcBlockHeader.TransformKind = .none,
 
     pub fn residentVramBytes(self: ShadowKvDescriptor) u64 {
         return if (self.enabled) self.vram_k_shadow_bytes else self.dense_kv_bytes;
+    }
+
+    pub fn canUseLossyShadow(self: ShadowKvDescriptor) bool {
+        return self.enabled and !self.lossless_recall_required;
     }
 
     /// Builds an alignment-checked `SDMA0` bulk copy segment covering `block_count`
@@ -170,6 +947,16 @@ pub fn planShadowKvOffload(policy: ShadowKvPolicy, context_tokens: u32) !ShadowK
     const dense_kv_128 = (dense_k_per_blk + dense_v_per_blk) * blocks_128 * layers_128;
     const dense_kv_bytes = std.math.cast(u64, dense_kv_128) orelse return error.Overflow;
 
+    const puzzle_per_page_basis_bytes: u64 = if (policy.puzzle_kv_rank > 0)
+        (@as(u64, policy.block_tokens) + @as(u64, policy.full_head_dim)) *
+            @as(u64, policy.puzzle_kv_rank) * @as(u64, policy.k_elem_bytes)
+    else
+        0;
+    const sals_summary_bytes: u64 = if (policy.sals_enabled)
+        @as(u64, @sizeOf(SalsLatentSummary)) * num_blocks_u64 * @as(u64, policy.num_kv_heads) * @as(u64, policy.num_layers)
+    else
+        0;
+
     const enabled = (context_tokens >= policy.min_context_tokens) or
         (policy.vram_kv_budget_bytes > 0 and dense_kv_bytes > policy.vram_kv_budget_bytes);
 
@@ -190,6 +977,13 @@ pub fn planShadowKvOffload(policy: ShadowKvPolicy, context_tokens: u32) !ShadowK
             .vram_bytes_saved = 0,
             .compression_ratio_x100 = 100,
             .fits_vram_budget = (policy.vram_kv_budget_bytes == 0) or (dense_kv_bytes <= policy.vram_kv_budget_bytes),
+            .lossless_recall_available = policy.lossless_recall_enabled,
+            .lossless_recall_required = policy.require_lossless_recall,
+            .puzzle_kv_rank = policy.puzzle_kv_rank,
+            .puzzle_per_page_basis_bytes = puzzle_per_page_basis_bytes,
+            .sals_summary_bytes = sals_summary_bytes,
+            .tidal_refresh_interval = policy.tidal_refresh_interval,
+            .kvtc_cold_transform = policy.kvtc_cold_transform,
         };
     }
 
@@ -228,6 +1022,13 @@ pub fn planShadowKvOffload(policy: ShadowKvPolicy, context_tokens: u32) !ShadowK
         .vram_bytes_saved = saved,
         .compression_ratio_x100 = ratio_x100,
         .fits_vram_budget = (policy.vram_kv_budget_bytes == 0) or (vram_k_shadow_bytes <= policy.vram_kv_budget_bytes),
+        .lossless_recall_available = policy.lossless_recall_enabled,
+        .lossless_recall_required = policy.require_lossless_recall,
+        .puzzle_kv_rank = policy.puzzle_kv_rank,
+        .puzzle_per_page_basis_bytes = puzzle_per_page_basis_bytes,
+        .sals_summary_bytes = sals_summary_bytes,
+        .tidal_refresh_interval = policy.tidal_refresh_interval,
+        .kvtc_cold_transform = policy.kvtc_cold_transform,
     };
 }
 

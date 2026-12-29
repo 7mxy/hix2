@@ -442,11 +442,7 @@ pub const PackStreamWriter = struct {
         };
         var hdr_bytes: [HEADER_SIZE]u8 = undefined;
         hdr.encode(&hdr_bytes);
-        if (comptime is_linux) {
-            if (linux.errno(linux.lseek(self.fd, 0, linux.SEEK.SET)) != .SUCCESS) return error.SeekFailed;
-        } else {
-            if (std.c.lseek(self.fd, 0, std.c.SEEK.SET) < 0) return error.SeekFailed;
-        }
+        try util.common.lseekSet(self.fd, 0);
         try writeAllFd(self.fd, &hdr_bytes);
         return hdr;
     }
@@ -910,10 +906,7 @@ pub const Hix2PackStream = struct {
             const ptr: [*]align(4096) const u8 = @ptrFromInt(map_rc);
             return ptr[0..file_size];
         } else {
-            const res = std.c.mmap(null, file_size, .{ .READ = true }, .{ .TYPE = .SHARED }, self.fd, 0);
-            if (res == std.c.MAP_FAILED) return error.MmapFailed;
-            const ptr: [*]align(4096) const u8 = @ptrCast(@alignCast(res));
-            return ptr[0..file_size];
+            return try util.common.mmapReadPrivate(self.fd, file_size);
         }
     }
 

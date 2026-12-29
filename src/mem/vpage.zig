@@ -144,6 +144,9 @@ pub fn openDirectOrBuffered(path_z: [*:0]const u8) !OpenedDiskFile {
             }
         }
         return .{ .fd = fd, .direct = false };
+    } else if (comptime builtin.os.tag == .windows) {
+        const fd = try util.common.openFd(path_z, .rdwr_creat_excl_nofollow, 0o600);
+        return .{ .fd = fd, .direct = false };
     } else {
         const rc = std.c.open(
             path_z,
@@ -181,7 +184,7 @@ pub const DirectIoRing = struct {
 
     allocator: std.mem.Allocator,
     ring: ?IoUringType = null,
-    reg_iovecs: []std.posix.iovec = &.{},
+    reg_iovecs: []util.common.IoVec = &.{},
     buffers_registered: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) DirectIoRing {
@@ -227,7 +230,7 @@ pub const DirectIoRing = struct {
         }
 
         const n_chunks = (total_len + FIXED_CHUNK_BYTES - 1) / FIXED_CHUNK_BYTES;
-        const iovs = self.allocator.alloc(std.posix.iovec, n_chunks) catch return;
+        const iovs = self.allocator.alloc(util.common.IoVec, n_chunks) catch return;
         var pos: usize = 0;
         for (0..n_chunks) |i| {
             const chunk_len = @min(total_len - pos, FIXED_CHUNK_BYTES);
@@ -283,7 +286,7 @@ pub const DirectIoRing = struct {
 
             for (ops, 0..) |op, idx| {
                 if (self.findRegisteredChunk(op.buf, op.len)) |buf_idx| {
-                    var iov = std.posix.iovec{ .base = op.buf, .len = op.len };
+                    var iov = util.common.IoVec{ .base = op.buf, .len = op.len };
                     _ = switch (op.op) {
                         .read => try r.read_fixed(@intCast(idx), fd, &iov, op.offset, buf_idx),
                         .write => try r.write_fixed(@intCast(idx), fd, &iov, op.offset, buf_idx),

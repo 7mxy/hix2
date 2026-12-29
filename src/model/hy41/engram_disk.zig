@@ -472,22 +472,7 @@ pub const DiskEngramTable = struct {
     }
 
     pub fn preadExact(fd: std.posix.fd_t, dst: []u8, file_off: u64) !void {
-        var done: usize = 0;
-        while (done < dst.len) {
-            if (comptime builtin.os.tag == .linux) {
-                const rc = std.os.linux.pread(fd, dst[done..].ptr, dst.len - done, @intCast(file_off + done));
-                const err = std.os.linux.errno(rc);
-                if (err == .INTR) continue;
-                if (err != .SUCCESS) return error.ReadFailed;
-                if (rc == 0) return error.UnexpectedEof;
-                done += rc;
-            } else {
-                const rc = std.posix.system.pread(fd, dst[done..].ptr, dst.len - done, @intCast(file_off + done));
-                if (rc < 0) return error.ReadFailed;
-                if (rc == 0) return error.UnexpectedEof;
-                done += @intCast(rc);
-            }
-        }
+        return @import("util").common.preadExactFd(fd, dst, file_off);
     }
 
     /// Gather rows for `buckets` into `out_buf` (`buckets.len * row_bytes`).

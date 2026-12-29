@@ -1475,7 +1475,7 @@ fn testHi2V7Lfm3PackParity(c: Ctx, io: std.Io, out: anytype) !void {
     }
 
     var path_buf: [128]u8 = undefined;
-    const pack_path = try std.fmt.bufPrint(&path_buf, "/tmp/hix2_lfm3_hi2v7_test_{d}.hix2pack", .{std.c.getpid()});
+    const pack_path = try std.fmt.bufPrint(&path_buf, "/tmp/hix2_lfm3_hi2v7_test_{d}.hix2pack", .{@import("util").common.getPid()});
     _ = try hix2pack.writePackFile(a, pack_path, .{}, items.items);
     defer std.Io.Dir.cwd().deleteFile(io, pack_path) catch {};
 
@@ -1628,7 +1628,7 @@ fn testHi2V7OuterSvhUnrotParity(c: Ctx, io: std.Io, out: anytype) !void {
     defer a.free(blob);
 
     var path_buf: [128]u8 = undefined;
-    const pack_path = try std.fmt.bufPrint(&path_buf, "/tmp/hix2_lfm3_hi2v7_osvh_{d}.hix2pack", .{std.c.getpid()});
+    const pack_path = try std.fmt.bufPrint(&path_buf, "/tmp/hix2_lfm3_hi2v7_osvh_{d}.hix2pack", .{@import("util").common.getPid()});
     const base_no_qm = "model.layers.0.self_attn.o_proj";
     const base_qm = "model.layers.0.feed_forward.w2";
     const items = [_]hix2pack.PackWriteItem{

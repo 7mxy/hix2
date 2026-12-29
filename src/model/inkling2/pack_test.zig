@@ -48,10 +48,8 @@ fn writeSafetensorsFile(allocator: std.mem.Allocator, path: []const u8, specs: [
     const path_z = try allocator.allocSentinel(u8, path.len, 0);
     defer allocator.free(path_z);
     @memcpy(path_z, path);
-    const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
-    if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
-    const fd: linux.fd_t = @intCast(open_rc);
-    defer _ = linux.close(fd);
+    const fd = try util.common.openFd(path_z.ptr, .write_trunc, 0o644);
+    defer util.common.closeFd(fd);
 
     var len_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &len_buf, @intCast(hdr.items.len), .little);
@@ -65,7 +63,8 @@ pub fn runLoaderSelfTest(
     model_dir_opt: ?[]const u8,
     out: anytype,
 ) !void {
-    const pid: u32 = @intCast(linux.getpid());
+    if (comptime @import("builtin").os.tag == .windows) return error.UnsupportedOs;
+    const pid: u32 = util.common.getPid();
     const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/hix2_p3c_{d}", .{pid});
     defer allocator.free(tmp_dir);
     const tmp_dir_z = try allocator.allocSentinel(u8, tmp_dir.len, 0);

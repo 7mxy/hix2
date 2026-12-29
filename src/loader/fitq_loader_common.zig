@@ -151,6 +151,7 @@ pub fn fitqBpwX16(is_v2: bool, code: u32) u32 {
 }
 
 pub fn skipVerifySha256Env() bool {
+    if (comptime @import("builtin").os.tag == .windows) return false;
     return if (std.c.getenv("HIX2_FITQ_VERIFY_SHA256")) |v|
         std.mem.eql(u8, std.mem.sliceTo(v, 0), "0")
     else
@@ -712,10 +713,11 @@ pub const Fitq1Source = struct {
     }
 
     pub fn openPleShardFd(self: *const Fitq1Source, allocator: std.mem.Allocator, shard_idx: usize) !util.Fd {
-        _ = allocator;
         if (shard_idx != 0) return error.InvalidShardIndex;
-        const path_z = try std.posix.toPosixPath(self.ff.path);
-        return try util.openFd(&path_z, .read, 0);
+        const path_z = try allocator.allocSentinel(u8, self.ff.path.len, 0);
+        defer allocator.free(path_z);
+        @memcpy(path_z, self.ff.path);
+        return try util.openFd(path_z.ptr, .read, 0);
     }
 
     pub fn pleCacheDir(self: *const Fitq1Source) []const u8 {
@@ -847,8 +849,10 @@ pub const Fitq2Source = struct {
         if (shard_idx >= self.head.shards.len) return error.InvalidShardIndex;
         const sp = try std.fs.path.join(allocator, &.{ self.dir_path, self.head.shards[shard_idx].file });
         defer allocator.free(sp);
-        const sp_z = try std.posix.toPosixPath(sp);
-        return try util.openFd(&sp_z, .read, 0);
+        const sp_z = try allocator.allocSentinel(u8, sp.len, 0);
+        defer allocator.free(sp_z);
+        @memcpy(sp_z, sp);
+        return try util.openFd(sp_z.ptr, .read, 0);
     }
 
     pub fn pleCacheDir(self: *const Fitq2Source) []const u8 {

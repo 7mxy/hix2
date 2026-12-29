@@ -1,15 +1,269 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const is_linux = builtin.os.tag == .linux;
+const is_windows = builtin.os.tag == .windows;
+const is_darwin = builtin.os.tag == .macos;
 const linux = if (is_linux) std.os.linux else struct {};
 
 pub const Fd = if (is_linux) std.os.linux.fd_t else std.posix.fd_t;
+pub const INVALID_FD: Fd = if (is_windows) @ptrFromInt(std.math.maxInt(usize)) else -1;
+pub const IoVec = if (is_windows) extern struct {
+    base: [*]u8,
+    len: usize,
+} else std.posix.iovec;
+
+pub const win32 = if (is_windows) struct {
+    pub const HANDLE = *anyopaque;
+    pub const DWORD = u32;
+    pub const BOOL = i32;
+    pub const LONG = i32;
+    pub const LARGE_INTEGER = i64;
+    pub const ULONG_PTR = usize;
+    pub const SIZE_T = usize;
+    pub const LPCWSTR = [*:0]const u16;
+    pub const LPVOID = ?*anyopaque;
+    pub const LPCVOID = ?*const anyopaque;
+
+    pub const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
+    pub const GENERIC_READ: DWORD = 0x80000000;
+    pub const GENERIC_WRITE: DWORD = 0x40000000;
+    pub const FILE_SHARE_READ: DWORD = 0x00000001;
+    pub const FILE_SHARE_WRITE: DWORD = 0x00000002;
+    pub const FILE_SHARE_DELETE: DWORD = 0x00000004;
+    pub const FILE_SHARE_ALL: DWORD = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    pub const CREATE_NEW: DWORD = 1;
+    pub const CREATE_ALWAYS: DWORD = 2;
+    pub const OPEN_EXISTING: DWORD = 3;
+    pub const OPEN_ALWAYS: DWORD = 4;
+    pub const TRUNCATE_EXISTING: DWORD = 5;
+
+    pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
+    pub const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x00000010;
+    pub const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x00000400;
+    pub const INVALID_FILE_ATTRIBUTES: DWORD = 0xFFFFFFFF;
+    pub const FILE_FLAG_NO_BUFFERING: DWORD = 0x20000000;
+    pub const FILE_FLAG_SEQUENTIAL_SCAN: DWORD = 0x08000000;
+    pub const FILE_FLAG_RANDOM_ACCESS: DWORD = 0x10000000;
+    pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x02000000;
+    pub const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x00200000;
+
+    pub const PAGE_READONLY: DWORD = 0x02;
+    pub const PAGE_READWRITE: DWORD = 0x04;
+    pub const FILE_MAP_READ: DWORD = 0x0004;
+    pub const FILE_MAP_WRITE: DWORD = 0x0002;
+    pub const FILE_MAP_COPY: DWORD = 0x0001;
+
+    pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x00000001;
+    pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x00000008;
+
+    pub const LOCKFILE_EXCLUSIVE_LOCK: DWORD = 0x00000002;
+
+    pub const ERROR_FILE_NOT_FOUND: DWORD = 2;
+    pub const ERROR_PATH_NOT_FOUND: DWORD = 3;
+    pub const ERROR_FILE_EXISTS: DWORD = 80;
+    pub const ERROR_ALREADY_EXISTS: DWORD = 183;
+    pub const ERROR_HANDLE_EOF: DWORD = 38;
+
+    pub const FILE_BEGIN: DWORD = 0;
+    pub const FILE_CURRENT: DWORD = 1;
+    pub const FILE_END: DWORD = 2;
+
+    pub const OVERLAPPED = extern struct {
+        Internal: ULONG_PTR = 0,
+        InternalHigh: ULONG_PTR = 0,
+        Offset: DWORD = 0,
+        OffsetHigh: DWORD = 0,
+        hEvent: ?HANDLE = null,
+    };
+
+    pub extern "kernel32" fn GetLastError() callconv(.winapi) DWORD;
+    pub extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) DWORD;
+    pub extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *LARGE_INTEGER) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *LARGE_INTEGER) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn Sleep(dwMilliseconds: DWORD) callconv(.winapi) void;
+
+    pub extern "kernel32" fn CreateFileW(
+        lpFileName: LPCWSTR,
+        dwDesiredAccess: DWORD,
+        dwShareMode: DWORD,
+        lpSecurityAttributes: LPVOID,
+        dwCreationDisposition: DWORD,
+        dwFlagsAndAttributes: DWORD,
+        hTemplateFile: ?HANDLE,
+    ) callconv(.winapi) HANDLE;
+    pub extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn ReadFile(
+        hFile: HANDLE,
+        lpBuffer: [*]u8,
+        nNumberOfBytesToRead: DWORD,
+        lpNumberOfBytesRead: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn WriteFile(
+        hFile: HANDLE,
+        lpBuffer: [*]const u8,
+        nNumberOfBytesToWrite: DWORD,
+        lpNumberOfBytesWritten: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn SetFilePointerEx(
+        hFile: HANDLE,
+        liDistanceToMove: LARGE_INTEGER,
+        lpNewFilePointer: ?*LARGE_INTEGER,
+        dwMoveMethod: DWORD,
+    ) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn GetFileSizeEx(hFile: HANDLE, lpFileSize: *LARGE_INTEGER) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn FlushFileBuffers(hFile: HANDLE) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn CreateDirectoryW(lpPathName: LPCWSTR, lpSecurityAttributes: LPVOID) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn RemoveDirectoryW(lpPathName: LPCWSTR) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn DeleteFileW(lpFileName: LPCWSTR) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn MoveFileExW(lpExistingFileName: LPCWSTR, lpNewFileName: LPCWSTR, dwFlags: DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn GetFileAttributesW(lpFileName: LPCWSTR) callconv(.winapi) DWORD;
+    pub extern "kernel32" fn GetTempPathW(nBufferLength: DWORD, lpBuffer: [*]u16) callconv(.winapi) DWORD;
+    pub extern "kernel32" fn LockFileEx(
+        hFile: HANDLE,
+        dwFlags: DWORD,
+        dwReserved: DWORD,
+        nNumberOfBytesToLockLow: DWORD,
+        nNumberOfBytesToLockHigh: DWORD,
+        lpOverlapped: *OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn UnlockFileEx(
+        hFile: HANDLE,
+        dwReserved: DWORD,
+        nNumberOfBytesToUnlockLow: DWORD,
+        nNumberOfBytesToUnlockHigh: DWORD,
+        lpOverlapped: *OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn CreateFileMappingW(
+        hFile: HANDLE,
+        lpFileMappingAttributes: LPVOID,
+        flProtect: DWORD,
+        dwMaximumSizeHigh: DWORD,
+        dwMaximumSizeLow: DWORD,
+        lpName: ?LPCWSTR,
+    ) callconv(.winapi) ?HANDLE;
+    pub extern "kernel32" fn MapViewOfFile(
+        hFileMappingObject: HANDLE,
+        dwDesiredAccess: DWORD,
+        dwFileOffsetHigh: DWORD,
+        dwFileOffsetLow: DWORD,
+        dwNumberOfBytesToMap: SIZE_T,
+    ) callconv(.winapi) LPVOID;
+    pub const FILETIME = extern struct {
+        dwLowDateTime: DWORD,
+        dwHighDateTime: DWORD,
+    };
+
+    pub const BY_HANDLE_FILE_INFORMATION = extern struct {
+        dwFileAttributes: DWORD,
+        ftCreationTime: FILETIME,
+        ftLastAccessTime: FILETIME,
+        ftLastWriteTime: FILETIME,
+        dwVolumeSerialNumber: DWORD,
+        nFileSizeHigh: DWORD,
+        nFileSizeLow: DWORD,
+        nNumberOfLinks: DWORD,
+        nFileIndexHigh: DWORD,
+        nFileIndexLow: DWORD,
+    };
+
+    pub extern "kernel32" fn GetFileInformationByHandle(
+        hFile: HANDLE,
+        lpFileInformation: *BY_HANDLE_FILE_INFORMATION,
+    ) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn UnmapViewOfFile(lpBaseAddress: LPCVOID) callconv(.winapi) BOOL;
+
+    pub const WPath = struct {
+        buf: [1024]u16 = undefined,
+        heap: ?[:0]u16 = null,
+
+        pub fn initZ(path_z: [*:0]const u8) !WPath {
+            return initSlice(std.mem.span(path_z));
+        }
+
+        pub fn initSlice(path: []const u8) !WPath {
+            var self: WPath = .{};
+            if (path.len < self.buf.len) {
+                const n = std.unicode.utf8ToUtf16Le(self.buf[0 .. self.buf.len - 1], path) catch return error.InvalidUtf8;
+                self.buf[n] = 0;
+                return self;
+            }
+            const h = try std.unicode.utf8ToUtf16LeAllocZ(std.heap.c_allocator, path);
+            self.heap = h;
+            return self;
+        }
+
+        pub fn ptr(self: *const WPath) [*:0]const u16 {
+            if (self.heap) |h| return h.ptr;
+            return @ptrCast(&self.buf);
+        }
+
+        pub fn deinit(self: *WPath) void {
+            if (self.heap) |h| {
+                std.heap.c_allocator.free(h);
+                self.heap = null;
+            }
+        }
+    };
+
+    var qpc_freq: std.atomic.Value(i64) = .init(0);
+
+    pub fn monotonicNs() i128 {
+        var freq = qpc_freq.load(.monotonic);
+        if (freq == 0) {
+            var f: LARGE_INTEGER = 0;
+            _ = QueryPerformanceFrequency(&f);
+            freq = if (f > 0) f else 1;
+            qpc_freq.store(freq, .monotonic);
+        }
+        var cnt: LARGE_INTEGER = 0;
+        _ = QueryPerformanceCounter(&cnt);
+        return @divFloor(@as(i128, cnt) * 1_000_000_000, @as(i128, freq));
+    }
+} else struct {};
+
+pub const MappedFile = struct {
+    slice: []align(4096) const u8,
+    mapping: if (is_windows) ?win32.HANDLE else void = if (is_windows) null else {},
+
+    pub fn mapReadOnly(fd: Fd, size: usize) !MappedFile {
+        if (comptime is_windows) {
+            if (size == 0) return error.MmapFailed;
+            const max_high: win32.DWORD = @intCast((@as(u64, size) >> 32) & 0xFFFF_FFFF);
+            const max_low: win32.DWORD = @intCast(@as(u64, size) & 0xFFFF_FFFF);
+            const h_map = win32.CreateFileMappingW(fd, null, win32.PAGE_READONLY, max_high, max_low, null) orelse return error.MmapFailed;
+            const raw = win32.MapViewOfFile(h_map, win32.FILE_MAP_READ, 0, 0, size) orelse {
+                _ = win32.CloseHandle(h_map);
+                return error.MmapFailed;
+            };
+            const ptr: [*]align(4096) const u8 = @ptrCast(@alignCast(raw));
+            return .{ .slice = ptr[0..size], .mapping = h_map };
+        } else {
+            return .{ .slice = try mmapReadPrivate(fd, size) };
+        }
+    }
+
+    pub fn deinit(self: *MappedFile) void {
+        if (comptime is_windows) {
+            if (self.slice.len > 0) _ = win32.UnmapViewOfFile(self.slice.ptr);
+            if (self.mapping) |h| _ = win32.CloseHandle(h);
+            self.mapping = null;
+        } else {
+            if (self.slice.len > 0) munmapSlice(self.slice);
+        }
+        self.slice = &.{};
+    }
+};
 
 pub fn nowNs() i128 {
     if (comptime is_linux) {
         var ts: linux.timespec = undefined;
         _ = linux.clock_gettime(.MONOTONIC, &ts);
         return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+    } else if (comptime is_windows) {
+        return win32.monotonicNs();
     } else {
         var ts: std.c.timespec = undefined;
         _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
@@ -21,6 +275,10 @@ pub fn nanosleepNs(ns: u64) void {
     if (comptime is_linux) {
         var ts = linux.timespec{ .sec = @intCast(ns / 1_000_000_000), .nsec = @intCast(ns % 1_000_000_000) };
         _ = linux.nanosleep(&ts, null);
+    } else if (comptime is_windows) {
+        const ms_u64 = (ns + 999_999) / 1_000_000;
+        const ms: win32.DWORD = @intCast(@min(ms_u64, std.math.maxInt(win32.DWORD)));
+        win32.Sleep(ms);
     } else {
         var ts = std.c.timespec{ .sec = @intCast(ns / 1_000_000_000), .nsec = @intCast(ns % 1_000_000_000) };
         _ = std.c.nanosleep(&ts, null);
@@ -30,6 +288,8 @@ pub fn nanosleepNs(ns: u64) void {
 pub fn getPid() u32 {
     if (comptime is_linux) {
         return @intCast(linux.getpid());
+    } else if (comptime is_windows) {
+        return win32.GetCurrentProcessId();
     } else {
         return @intCast(std.c.getpid());
     }
@@ -205,6 +465,12 @@ pub fn writeAllFd(fd: Fd, data: []const u8) !void {
             }
             if (w == 0) return error.WriteFailed;
             off += w;
+        } else if (comptime is_windows) {
+            const chunk: win32.DWORD = @intCast(@min(data.len - off, 0x4000_0000));
+            var wrote: win32.DWORD = 0;
+            if (win32.WriteFile(fd, data[off..].ptr, chunk, &wrote, null) == 0) return error.WriteFailed;
+            if (wrote == 0) return error.WriteFailed;
+            off += wrote;
         } else {
             const rc = std.c.write(fd, data[off..].ptr, data.len - off);
             if (rc < 0) {
@@ -228,6 +494,15 @@ pub fn readExactFd(fd: Fd, dst: []u8) !void {
             if (err != .SUCCESS) return error.ReadFailed;
             if (rc == 0) return error.UnexpectedEof;
             got += rc;
+        } else if (comptime is_windows) {
+            const chunk: win32.DWORD = @intCast(@min(dst.len - got, 0x4000_0000));
+            var nread: win32.DWORD = 0;
+            if (win32.ReadFile(fd, dst[got..].ptr, chunk, &nread, null) == 0) {
+                if (win32.GetLastError() == win32.ERROR_HANDLE_EOF) return error.UnexpectedEof;
+                return error.ReadFailed;
+            }
+            if (nread == 0) return error.UnexpectedEof;
+            got += nread;
         } else {
             const rc = std.c.read(fd, dst[got..].ptr, dst.len - got);
             if (rc < 0) {
@@ -242,11 +517,80 @@ pub fn readExactFd(fd: Fd, dst: []u8) !void {
 
 var tmp_dir_seq_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
+/// Returns a platform-native temporary directory without a trailing separator.
+/// On Windows queries `GetTempPathW` (respecting `TMP`/`TEMP`/`USERPROFILE`).
+pub fn tempDir(buf: []u8) []const u8 {
+    if (comptime is_windows) {
+        var wbuf: [512]u16 = undefined;
+        const wlen = win32.GetTempPathW(@intCast(wbuf.len), &wbuf);
+        if (wlen > 0 and wlen < wbuf.len) {
+            const n = std.unicode.utf16LeToUtf8(buf, wbuf[0..wlen]) catch return ".";
+            const trimmed = std.mem.trimEnd(u8, buf[0..n], "\\/");
+            if (trimmed.len > 0) return trimmed;
+        }
+        inline for (.{ "TEMP", "TMP", "TMPDIR" }) |k| {
+            if (std.c.getenv(k)) |raw| {
+                const s = std.mem.trimEnd(u8, std.mem.span(raw), "\\/");
+                if (s.len > 0 and s.len <= buf.len) {
+                    @memcpy(buf[0..s.len], s);
+                    return buf[0..s.len];
+                }
+            }
+        }
+        return ".";
+    }
+    if (std.c.getenv("TMPDIR")) |raw| {
+        const s = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+        if (s.len > 0 and s.len <= buf.len) {
+            @memcpy(buf[0..s.len], s);
+            return buf[0..s.len];
+        }
+    }
+    return "/tmp";
+}
+
+/// Normalizes a POSIX `/tmp` or `/tmp/...` prefix to the active Windows temp root.
+pub fn normalizeTmpPrefix(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
+    if (comptime !is_windows) return allocator.dupe(u8, prefix);
+    const is_exact_tmp = std.mem.eql(u8, prefix, "/tmp") or std.mem.eql(u8, prefix, "\\tmp");
+    const has_tmp_slash = std.mem.startsWith(u8, prefix, "/tmp/") or std.mem.startsWith(u8, prefix, "\\tmp\\");
+    if (!is_exact_tmp and !has_tmp_slash) {
+        return allocator.dupe(u8, prefix);
+    }
+    var tbuf: [512]u8 = undefined;
+    const base = tempDir(&tbuf);
+    if (is_exact_tmp) return allocator.dupe(u8, base);
+    const tail = prefix[5..];
+    return std.fmt.allocPrint(allocator, "{s}\\{s}", .{ base, tail });
+}
+
+/// Creates any missing parent directory components for `path` (Windows helper).
+pub fn ensureParentDirs(path: []const u8) void {
+    if (comptime !is_windows) return;
+    var i: usize = 0;
+    // Skip drive prefix like `C:\`.
+    if (path.len >= 3 and path[1] == ':' and (path[2] == '\\' or path[2] == '/')) {
+        i = 3;
+    } else if (path.len >= 2 and (path[0] == '\\' or path[0] == '/')) {
+        i = 1;
+    }
+    while (i < path.len) : (i += 1) {
+        if (path[i] == '\\' or path[i] == '/') {
+            if (i == 0) continue;
+            var wp = win32.WPath.initSlice(path[0..i]) catch return;
+            defer wp.deinit();
+            _ = win32.CreateDirectoryW(wp.ptr(), null);
+        }
+    }
+}
+
 pub fn createPrivateTmpDir(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
     const pid = getPid();
+    const norm_prefix = try normalizeTmpPrefix(allocator, prefix);
+    defer allocator.free(norm_prefix);
     for (0..256) |_| {
         const seq = tmp_dir_seq_counter.fetchAdd(1, .monotonic);
-        const dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}_{d}_{d}", .{ prefix, pid, seq }, 0);
+        const dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}_{d}_{d}", .{ norm_prefix, pid, seq }, 0);
         if (comptime is_linux) {
             const rc = linux.mkdir(dir_z.ptr, 0o700);
             const err = linux.errno(rc);
@@ -261,6 +605,25 @@ pub fn createPrivateTmpDir(allocator: std.mem.Allocator, prefix: []const u8) ![]
             }
             allocator.free(dir_z);
             if (err != .EXIST) return error.MkdirFailed;
+        } else if (comptime is_windows) {
+            ensureParentDirs(dir_z);
+            var wp = win32.WPath.initZ(dir_z.ptr) catch {
+                allocator.free(dir_z);
+                return error.MkdirFailed;
+            };
+            defer wp.deinit();
+            if (win32.CreateDirectoryW(wp.ptr(), null) != 0) {
+                const out_dir = allocator.dupe(u8, dir_z) catch |e| {
+                    _ = win32.RemoveDirectoryW(wp.ptr());
+                    allocator.free(dir_z);
+                    return e;
+                };
+                allocator.free(dir_z);
+                return out_dir;
+            }
+            const err = win32.GetLastError();
+            allocator.free(dir_z);
+            if (err != win32.ERROR_ALREADY_EXISTS) return error.MkdirFailed;
         } else {
             const rc = std.c.mkdir(dir_z.ptr, 0o700);
             if (rc == 0) {
@@ -288,6 +651,19 @@ pub fn preadSomeFd(fd: Fd, dst: []u8, offset: u64) !usize {
             if (err == .INTR) continue;
             if (err != .SUCCESS) return error.ReadFailed;
             return @intCast(rc);
+        } else if (comptime is_windows) {
+            if (dst.len == 0) return 0;
+            const chunk: win32.DWORD = @intCast(@min(dst.len, 0x4000_0000));
+            var ov: win32.OVERLAPPED = .{
+                .Offset = @intCast(offset & 0xFFFF_FFFF),
+                .OffsetHigh = @intCast((offset >> 32) & 0xFFFF_FFFF),
+            };
+            var nread: win32.DWORD = 0;
+            if (win32.ReadFile(fd, dst.ptr, chunk, &nread, &ov) == 0) {
+                if (win32.GetLastError() == win32.ERROR_HANDLE_EOF) return 0;
+                return error.ReadFailed;
+            }
+            return @intCast(nread);
         } else {
             const rc = std.c.pread(fd, dst.ptr, dst.len, @intCast(offset));
             if (rc < 0) {
@@ -308,6 +684,10 @@ pub fn preadExactFd(fd: Fd, dst: []u8, offset: u64) !void {
             if (err == .INTR) continue;
             if (err != .SUCCESS) return error.ReadFailed;
             const n: usize = rc;
+            if (n == 0) return error.UnexpectedEof;
+            off += n;
+        } else if (comptime is_windows) {
+            const n = try preadSomeFd(fd, dst[off..], offset + off);
             if (n == 0) return error.UnexpectedEof;
             off += n;
         } else {
@@ -334,6 +714,17 @@ pub fn pwriteExactFd(fd: Fd, src: []const u8, offset: u64) !void {
             const n: usize = rc;
             if (n == 0) return error.WriteFailed;
             off += n;
+        } else if (comptime is_windows) {
+            const chunk: win32.DWORD = @intCast(@min(src.len - off, 0x4000_0000));
+            const pos = offset + off;
+            var ov: win32.OVERLAPPED = .{
+                .Offset = @intCast(pos & 0xFFFF_FFFF),
+                .OffsetHigh = @intCast((pos >> 32) & 0xFFFF_FFFF),
+            };
+            var wrote: win32.DWORD = 0;
+            if (win32.WriteFile(fd, src[off..].ptr, chunk, &wrote, &ov) == 0) return error.WriteFailed;
+            if (wrote == 0) return error.WriteFailed;
+            off += wrote;
         } else {
             const rc = std.c.pwrite(fd, src[off..].ptr, src.len - off, @intCast(offset + off));
             if (rc < 0) {
@@ -368,6 +759,32 @@ pub fn openFd(path_z: [*:0]const u8, mode: OpenMode, perm: u32) !Fd {
             return error.OpenFailed;
         }
         return @intCast(rc);
+    } else if (comptime is_windows) {
+        var wp = win32.WPath.initZ(path_z) catch return error.OpenFailed;
+        defer wp.deinit();
+        const access: win32.DWORD = switch (mode) {
+            .read, .rdonly_creat_excl => win32.GENERIC_READ,
+            .write_trunc, .write_excl => win32.GENERIC_WRITE,
+            .rdwr_creat, .rdwr_creat_trunc, .rdwr_creat_append, .rdwr_creat_excl_nofollow => win32.GENERIC_READ | win32.GENERIC_WRITE,
+        };
+        const disp: win32.DWORD = switch (mode) {
+            .read => win32.OPEN_EXISTING,
+            .write_trunc, .rdwr_creat_trunc => win32.CREATE_ALWAYS,
+            .write_excl, .rdwr_creat_excl_nofollow, .rdonly_creat_excl => win32.CREATE_NEW,
+            .rdwr_creat, .rdwr_creat_append => win32.OPEN_ALWAYS,
+        };
+        const h = win32.CreateFileW(wp.ptr(), access, win32.FILE_SHARE_ALL, null, disp, win32.FILE_ATTRIBUTE_NORMAL, null);
+        if (h == win32.INVALID_HANDLE_VALUE) {
+            const err = win32.GetLastError();
+            if (mode == .write_excl and (err == win32.ERROR_FILE_EXISTS or err == win32.ERROR_ALREADY_EXISTS)) {
+                return error.PathAlreadyExists;
+            }
+            return error.OpenFailed;
+        }
+        if (mode == .rdwr_creat_append) {
+            _ = win32.SetFilePointerEx(h, 0, null, win32.FILE_END);
+        }
+        return h;
     } else {
         const flags: std.c.O = switch (mode) {
             .read => .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
@@ -389,11 +806,67 @@ pub fn openFd(path_z: [*:0]const u8, mode: OpenMode, perm: u32) !Fd {
     }
 }
 
+/// Opens an existing file read-only without following symlinks / Windows reparse points.
+pub fn openReadNoFollowFd(path_z: [*:0]const u8) !Fd {
+    if (comptime is_linux) {
+        const rc = linux.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+        return @intCast(rc);
+    } else if (comptime is_windows) {
+        var wp = win32.WPath.initZ(path_z) catch return error.OpenFailed;
+        defer wp.deinit();
+        const h = win32.CreateFileW(
+            wp.ptr(),
+            win32.GENERIC_READ,
+            win32.FILE_SHARE_ALL,
+            null,
+            win32.OPEN_EXISTING,
+            win32.FILE_ATTRIBUTE_NORMAL | win32.FILE_FLAG_OPEN_REPARSE_POINT,
+            null,
+        );
+        if (h == win32.INVALID_HANDLE_VALUE) return error.OpenFailed;
+        var info: win32.BY_HANDLE_FILE_INFORMATION = undefined;
+        if (win32.GetFileInformationByHandle(h, &info) == 0 or
+            (info.dwFileAttributes & win32.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
+            _ = win32.CloseHandle(h);
+            return error.OpenFailed;
+        }
+        return h;
+    } else {
+        const rc = std.c.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        if (rc < 0) return error.OpenFailed;
+        return @intCast(rc);
+    }
+}
+
 pub fn closeFd(fd: Fd) void {
     if (comptime is_linux) {
         _ = linux.close(fd);
+    } else if (comptime is_windows) {
+        if (fd != INVALID_FD) _ = win32.CloseHandle(fd);
     } else {
         _ = std.c.close(fd);
+    }
+}
+
+pub fn fsyncFd(fd: Fd) !void {
+    if (comptime is_linux) {
+        if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.WriteFailed;
+    } else if (comptime is_windows) {
+        if (win32.FlushFileBuffers(fd) == 0) return error.WriteFailed;
+    } else {
+        if (std.c.fsync(fd) != 0) return error.WriteFailed;
+    }
+}
+
+pub fn lseekSet(fd: Fd, offset: u64) !void {
+    if (comptime is_linux) {
+        if (linux.errno(linux.lseek(fd, @intCast(offset), linux.SEEK.SET)) != .SUCCESS) return error.SeekFailed;
+    } else if (comptime is_windows) {
+        if (win32.SetFilePointerEx(fd, @intCast(offset), null, win32.FILE_BEGIN) == 0) return error.SeekFailed;
+    } else {
+        if (std.c.lseek(fd, @intCast(offset), std.c.SEEK.SET) < 0) return error.SeekFailed;
     }
 }
 
@@ -402,6 +875,10 @@ pub fn lseekEnd(fd: Fd) !u64 {
         const rc = linux.lseek(fd, 0, linux.SEEK.END);
         if (linux.errno(rc) != .SUCCESS) return error.SeekFailed;
         return @intCast(rc);
+    } else if (comptime is_windows) {
+        var sz: win32.LARGE_INTEGER = 0;
+        if (win32.GetFileSizeEx(fd, &sz) == 0 or sz < 0) return error.SeekFailed;
+        return @intCast(sz);
     } else {
         const rc = std.c.lseek(fd, 0, std.c.SEEK.END);
         if (rc < 0) return error.SeekFailed;
@@ -409,16 +886,25 @@ pub fn lseekEnd(fd: Fd) !u64 {
     }
 }
 
-pub fn mmapReadPrivate(fd: Fd, size: usize) ![]align(4096) const u8 {
+pub fn mmapReadPrivate(fd: Fd, size: usize) ![]align(std.heap.page_size_min) const u8 {
     if (comptime is_linux) {
         const rc = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
         if (linux.errno(rc) != .SUCCESS) return error.MmapFailed;
-        const ptr: [*]align(4096) const u8 = @ptrFromInt(rc);
+        const ptr: [*]align(std.heap.page_size_min) const u8 = @ptrFromInt(rc);
+        return ptr[0..size];
+    } else if (comptime is_windows) {
+        // Prefer MappedFile on Windows so the mapping handle is cleanly released.
+        const max_high: win32.DWORD = @intCast((@as(u64, size) >> 32) & 0xFFFF_FFFF);
+        const max_low: win32.DWORD = @intCast(@as(u64, size) & 0xFFFF_FFFF);
+        const h_map = win32.CreateFileMappingW(fd, null, win32.PAGE_READONLY, max_high, max_low, null) orelse return error.MmapFailed;
+        defer _ = win32.CloseHandle(h_map);
+        const raw = win32.MapViewOfFile(h_map, win32.FILE_MAP_READ, 0, 0, size) orelse return error.MmapFailed;
+        const ptr: [*]align(std.heap.page_size_min) const u8 = @ptrCast(@alignCast(raw));
         return ptr[0..size];
     } else {
         const res = std.c.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
         if (res == std.c.MAP_FAILED) return error.MmapFailed;
-        const ptr: [*]align(4096) const u8 = @ptrCast(@alignCast(res));
+        const ptr: [*]align(std.heap.page_size_min) const u8 = @ptrCast(@alignCast(res));
         return ptr[0..size];
     }
 }
@@ -426,6 +912,8 @@ pub fn mmapReadPrivate(fd: Fd, size: usize) ![]align(4096) const u8 {
 pub fn munmapSlice(slice: []align(4096) const u8) void {
     if (comptime is_linux) {
         _ = linux.munmap(@ptrFromInt(@intFromPtr(slice.ptr)), slice.len);
+    } else if (comptime is_windows) {
+        if (slice.len > 0) _ = win32.UnmapViewOfFile(slice.ptr);
     } else {
         _ = std.c.munmap(@ptrCast(@alignCast(@constCast(slice.ptr))), slice.len);
     }
@@ -434,6 +922,10 @@ pub fn munmapSlice(slice: []align(4096) const u8) void {
 pub fn unlinkZ(path_z: [*:0]const u8) void {
     if (comptime is_linux) {
         _ = linux.unlink(path_z);
+    } else if (comptime is_windows) {
+        var wp = win32.WPath.initZ(path_z) catch return;
+        defer wp.deinit();
+        _ = win32.DeleteFileW(wp.ptr());
     } else {
         _ = std.c.unlink(path_z);
     }
@@ -442,14 +934,51 @@ pub fn unlinkZ(path_z: [*:0]const u8) void {
 pub fn renameZ(old_z: [*:0]const u8, new_z: [*:0]const u8) !void {
     if (comptime is_linux) {
         if (linux.errno(linux.rename(old_z, new_z)) != .SUCCESS) return error.RenameFailed;
+    } else if (comptime is_windows) {
+        var wo = win32.WPath.initZ(old_z) catch return error.RenameFailed;
+        defer wo.deinit();
+        var wn = win32.WPath.initZ(new_z) catch return error.RenameFailed;
+        defer wn.deinit();
+        if (win32.MoveFileExW(wo.ptr(), wn.ptr(), win32.MOVEFILE_REPLACE_EXISTING) == 0) return error.RenameFailed;
     } else {
         if (std.c.rename(old_z, new_z) != 0) return error.RenameFailed;
+    }
+}
+
+pub fn renameNoReplaceZ(old_z: [*:0]const u8, new_z: [*:0]const u8) error{ FileAlreadyExists, RenameFailed }!void {
+    if (comptime is_linux) {
+        const at_fdcwd: linux.fd_t = -100;
+        const e = linux.errno(linux.renameat2(at_fdcwd, old_z, at_fdcwd, new_z, .{ .NOREPLACE = true }));
+        if (e == .SUCCESS) return;
+        if (e == .EXIST) return error.FileAlreadyExists;
+        return error.RenameFailed;
+    } else if (comptime is_windows) {
+        var wo = win32.WPath.initZ(old_z) catch return error.RenameFailed;
+        defer wo.deinit();
+        var wn = win32.WPath.initZ(new_z) catch return error.RenameFailed;
+        defer wn.deinit();
+        if (win32.MoveFileExW(wo.ptr(), wn.ptr(), 0) != 0) return;
+        const err = win32.GetLastError();
+        if (err == win32.ERROR_ALREADY_EXISTS or err == win32.ERROR_FILE_EXISTS) return error.FileAlreadyExists;
+        return error.RenameFailed;
+    } else if (comptime is_darwin) {
+        const at_fdcwd: c_int = -2;
+        if (std.c.renameatx_np(at_fdcwd, old_z, at_fdcwd, new_z, .{ .EXCL = true }) == 0) return;
+        const err = std.posix.errno(-1);
+        if (err == .EXIST) return error.FileAlreadyExists;
+        return error.RenameFailed;
+    } else {
+        return error.RenameFailed;
     }
 }
 
 pub fn rmdirZ(path_z: [*:0]const u8) void {
     if (comptime is_linux) {
         _ = linux.rmdir(path_z);
+    } else if (comptime is_windows) {
+        var wp = win32.WPath.initZ(path_z) catch return;
+        defer wp.deinit();
+        _ = win32.RemoveDirectoryW(wp.ptr());
     } else {
         _ = std.c.rmdir(path_z);
     }
@@ -458,6 +987,10 @@ pub fn rmdirZ(path_z: [*:0]const u8) void {
 pub fn accessExistsZ(path_z: [*:0]const u8) bool {
     if (comptime is_linux) {
         return linux.errno(linux.access(path_z, 0)) == .SUCCESS;
+    } else if (comptime is_windows) {
+        var wp = win32.WPath.initZ(path_z) catch return false;
+        defer wp.deinit();
+        return win32.GetFileAttributesW(wp.ptr()) != win32.INVALID_FILE_ATTRIBUTES;
     } else {
         return std.c.access(path_z, 0) == 0;
     }
@@ -472,6 +1005,12 @@ pub fn flockEx(fd: Fd) !void {
             if (ferr == .SUCCESS) return;
             if (ferr == .INTR) continue;
             return error.LockFailed;
+        } else if (comptime is_windows) {
+            var ov: win32.OVERLAPPED = .{};
+            if (win32.LockFileEx(fd, win32.LOCKFILE_EXCLUSIVE_LOCK, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, &ov) == 0) {
+                return error.LockFailed;
+            }
+            return;
         } else {
             const rc = std.c.flock(fd, LOCK_EX);
             if (rc == 0) return;
@@ -485,6 +1024,9 @@ pub fn flockUn(fd: Fd) void {
     const LOCK_UN: c_int = 8;
     if (comptime is_linux) {
         _ = linux.syscall2(.flock, @as(usize, @bitCast(@as(isize, fd))), LOCK_UN);
+    } else if (comptime is_windows) {
+        var ov: win32.OVERLAPPED = .{};
+        _ = win32.UnlockFileEx(fd, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, &ov);
     } else {
         _ = std.c.flock(fd, LOCK_UN);
     }

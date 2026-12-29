@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const common = @import("util").common;
 const linux = if (builtin.os.tag == .linux) std.os.linux else void;
 
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
@@ -330,17 +331,9 @@ pub fn planMultiLayerPageRuns(
 fn preadAllCompat(fd: std.posix.fd_t, dst: []u8, file_off: u64) usize {
     var done: usize = 0;
     while (done < dst.len) {
-        if (comptime builtin.os.tag == .linux) {
-            const rc = linux.pread(fd, dst[done..].ptr, dst.len - done, @intCast(file_off + done));
-            const err = linux.errno(rc);
-            if (err == .INTR) continue;
-            if (err != .SUCCESS or rc == 0) break;
-            done += rc;
-        } else {
-            const rc = std.posix.system.pread(fd, dst[done..].ptr, dst.len - done, @intCast(file_off + done));
-            if (rc <= 0) break;
-            done += @intCast(rc);
-        }
+        const n = common.preadSomeFd(fd, dst[done..], file_off + done) catch break;
+        if (n == 0) break;
+        done += n;
     }
     return done;
 }
@@ -836,7 +829,7 @@ pub const EngramPrefetchWorker = struct {
 
 test "planPageRuns filters to rank shard, sorts, deduplicates, and coalesces adjacent pages" {
     const desc: EngramTableDesc = .{
-        .fd = 0,
+        .fd = common.INVALID_FD,
         .total_rows = 100,
         .row_bytes = 2048,
     };
@@ -1065,7 +1058,7 @@ test "EngramPrefetchWorker submitAsync unlocks sync on OutOfMemory" {
     defer w.deinit();
 
     const tbl = try w.registerTable(.{
-        .fd = 0,
+        .fd = common.INVALID_FD,
         .total_rows = 64,
         .row_bytes = 2048,
     });

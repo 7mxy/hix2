@@ -2,9 +2,7 @@
 //! Matches upstream `llama.cpp/ggml` GGUF container layout and GGML type traits.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const is_linux = builtin.os.tag == .linux;
-const linux = if (is_linux) std.os.linux else struct {};
+const common = @import("util").common;
 
 pub const GGUF_MAGIC: [4]u8 = "GGUF".*;
 pub const DEFAULT_ALIGNMENT: u64 = 32;
@@ -170,7 +168,7 @@ pub const GgufValueType = enum(u32) {
 
     pub fn fromU32(raw: u32) !GgufValueType {
         if (raw > 12) return error.InvalidGgufValueType;
-        return @enumFromInt(raw);
+        return @fromBackingInt(@intCast(raw));
     }
 };
 
@@ -317,33 +315,19 @@ pub const GgufFile = struct {
     tensor_map: std.StringHashMap(usize),
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !GgufFile {
-        if (comptime !is_linux) return error.UnsupportedOs;
         const path_z = try allocator.allocSentinel(u8, path.len, 0);
         defer allocator.free(path_z);
         @memcpy(path_z, path);
 
-        const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
-        const fd: i32 = @intCast(open_rc);
-        defer _ = linux.close(fd);
+        const fd = try common.openFd(path_z.ptr, .read, 0);
+        defer common.closeFd(fd);
 
-        const size_rc = linux.lseek(fd, 0, linux.SEEK.END);
-        if (linux.errno(size_rc) != .SUCCESS) return error.SeekFailed;
-        const file_size: usize = @intCast(size_rc);
+        const file_size_u64 = try common.lseekEnd(fd);
+        const file_size = std.math.cast(usize, file_size_u64) orelse return error.InvalidGgufFile;
         if (file_size < 24) return error.InvalidGgufFile;
 
-        const map_rc = linux.mmap(
-            null,
-            file_size,
-            .{ .READ = true },
-            .{ .TYPE = .PRIVATE },
-            fd,
-            0,
-        );
-        if (linux.errno(map_rc) != .SUCCESS) return error.MmapFailed;
-        const mapped_ptr: [*]align(4096) const u8 = @ptrFromInt(map_rc);
-        const mapped_slice = mapped_ptr[0..file_size];
-        errdefer _ = linux.munmap(@ptrFromInt(map_rc), file_size);
+        const mapped_slice = try common.mmapReadPrivate(fd, file_size);
+        errdefer common.munmapSlice(mapped_slice);
 
         var gf = try parseSlice(allocator, mapped_slice);
         gf.mapped = mapped_slice;
@@ -466,10 +450,8 @@ pub const GgufFile = struct {
         for (self.kv_entries) |*e| e.deinit(self.allocator);
         self.allocator.free(self.kv_entries);
 
-        if (builtin.os.tag == .linux) {
-            if (self.mapped) |m| {
-                _ = linux.munmap(@ptrFromInt(@intFromPtr(m.ptr)), m.len);
-            }
+        if (self.mapped) |m| {
+            common.munmapSlice(m);
         }
     }
 
@@ -837,7 +819,7 @@ pub fn buildSyntheticGgufForTest(
 
     if (has_align_kv) {
         try appendGgufStr(&buf, allocator, "general.alignment");
-        try appendInt(u32, &buf, allocator, @intFromEnum(GgufValueType.u32_t));
+        try appendInt(u32, &buf, allocator, @backingInt(GgufValueType.u32_t));
         try appendInt(u32, &buf, allocator, @intCast(alignment));
     }
 
@@ -845,34 +827,34 @@ pub fn buildSyntheticGgufForTest(
         try appendGgufStr(&buf, allocator, kv.key);
         switch (kv.value) {
             .u32_v => |v| {
-                try appendInt(u32, &buf, allocator, @intFromEnum(GgufValueType.u32_t));
+                try appendInt(u32, &buf, allocator, @backingInt(GgufValueType.u32_t));
                 try appendInt(u32, &buf, allocator, v);
             },
             .i32_v => |v| {
-                try appendInt(u32, &buf, allocator, @intFromEnum(GgufValueType.i32_t));
+                try appendInt(u32, &buf, allocator, @backingInt(GgufValueType.i32_t));
                 try appendInt(i32, &buf, allocator, v);
             },
             .f32_v => |v| {
-                try appendInt(u32, &buf, allocator, @intFromEnum(GgufValueType.f32_t));
+                try appendInt(u32, &buf, allocator, @backingInt(GgufValueType.f32_t));
                 try appendInt(u32, &buf, allocator, @bitCast(v));
             },
             .bool_v => |v| {
-                try appendInt(u32, &buf, allocator, @intFromEnum(GgufValueType.bool_t));
+                try appendInt(u32, &buf, allocator, @backingInt(GgufValueType.bool_t));
                 try appendInt(u8, &buf, allocator, @intFromBool(v));
             },
             .str_v => |s| {
-                try appendInt(u32, &buf, allocator, @intFromEnum(GgufValueType.string_t));
+                try appendInt(u32, &buf, allocator, @backingInt(GgufValueType.string_t));
                 try appendGgufStr(&buf, allocator, s);
             },
             .arr_u32 => |arr| {
-                try appendInt(u32, &buf, allocator, @intFromEnum(GgufValueType.array_t));
-                try appendInt(u32, &buf, allocator, @intFromEnum(GgufValueType.u32_t));
+                try appendInt(u32, &buf, allocator, @backingInt(GgufValueType.array_t));
+                try appendInt(u32, &buf, allocator, @backingInt(GgufValueType.u32_t));
                 try appendInt(u64, &buf, allocator, arr.len);
                 for (arr) |x| try appendInt(u32, &buf, allocator, x);
             },
             .arr_str => |arr| {
-                try appendInt(u32, &buf, allocator, @intFromEnum(GgufValueType.array_t));
-                try appendInt(u32, &buf, allocator, @intFromEnum(GgufValueType.string_t));
+                try appendInt(u32, &buf, allocator, @backingInt(GgufValueType.array_t));
+                try appendInt(u32, &buf, allocator, @backingInt(GgufValueType.string_t));
                 try appendInt(u64, &buf, allocator, arr.len);
                 for (arr) |s| try appendGgufStr(&buf, allocator, s);
             },
@@ -895,7 +877,7 @@ pub fn buildSyntheticGgufForTest(
         try appendGgufStr(&buf, allocator, t.name);
         try appendInt(u32, &buf, allocator, @intCast(t.dims.len));
         for (t.dims) |d| try appendInt(u64, &buf, allocator, d);
-        try appendInt(u32, &buf, allocator, @intFromEnum(t.ggml_type));
+        try appendInt(u32, &buf, allocator, @backingInt(t.ggml_type));
         try appendInt(u64, &buf, allocator, offsets[i]);
     }
 

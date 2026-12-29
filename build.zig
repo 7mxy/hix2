@@ -3406,6 +3406,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const is_linux_target = target.result.os.tag == .linux;
     const is_macos_target = target.result.os.tag == .macos;
+    const is_windows_target = target.result.os.tag == .windows;
     const build_hip = b.option(bool, "build-hip", "Compile AMD HIP .hsaco kernel modules (default: true on Linux)") orelse is_linux_target;
     const build_ebpf = b.option(bool, "build-ebpf", "Compile Linux eBPF KFD watchdog object (default: true on Linux)") orelse is_linux_target;
     const build_metal = b.option(bool, "build-metal", "Compile Apple Metal .metallib modules and ObjC bridge (default: true on macOS)") orelse is_macos_target;
@@ -3712,7 +3713,7 @@ pub fn build(b: *std.Build) void {
     }
 
     b.installArtifact(exe);
-    const install_engine = b.addInstallBinFile(exe.getEmittedBin(), "hix2");
+    const install_engine = b.addInstallBinFile(exe.getEmittedBin(), if (is_windows_target) "hix2.exe" else "hix2");
     b.getInstallStep().dependOn(&install_engine.step);
     const elf_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -3762,6 +3763,9 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const st_tests = b.addTest(.{
@@ -3770,6 +3774,9 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const hi2_tests = b.addTest(.{
@@ -3885,6 +3892,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/mem/engram_prefetch.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const gguf_tests = b.addTest(.{
@@ -3892,6 +3903,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/loader/gguf.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const ggml_quant_tests = b.addTest(.{
@@ -3903,6 +3918,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "abi", .module = abi_mod },
                 .{ .name = "codebooks", .module = codebooks_mod },
+                .{ .name = "util", .module = util_mod },
             },
         }),
     });
@@ -3925,6 +3941,9 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const fitq2_tests = b.addTest(.{
@@ -3935,6 +3954,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "abi", .module = abi_mod },
+                .{ .name = "util", .module = util_mod },
             },
         }),
     });
@@ -3950,6 +3970,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/loader/solospec_adapter.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const solospec_core_tests = b.addTest(.{
@@ -4159,6 +4183,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/exlr8_test_entry.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     exlr8_tests.use_llvm = true;

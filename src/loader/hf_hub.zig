@@ -207,14 +207,48 @@ pub fn resolveCacheDir(
             }
         }
     }
-    if (dirIsWritable(allocator, io, "/cache/huggingface")) {
-        return try allocator.dupe(u8, "/cache/huggingface");
+    if (comptime @import("builtin").os.tag != .windows) {
+        if (dirIsWritable(allocator, io, "/cache/huggingface")) {
+            return try allocator.dupe(u8, "/cache/huggingface");
+        }
+        if (dirIsWritable(allocator, io, "/cache")) {
+            return try allocator.dupe(u8, "/cache");
+        }
     }
-    if (dirIsWritable(allocator, io, "/cache")) {
-        return try allocator.dupe(u8, "/cache");
+    if (comptime @import("builtin").os.tag == .windows) {
+        if (environ.get("LOCALAPPDATA")) |lad| {
+            const trimmed = std.mem.trimEnd(u8, lad, "\\/");
+            if (trimmed.len > 0) {
+                const p = try std.fmt.allocPrint(allocator, "{s}\\huggingface", .{trimmed});
+                if (ensureDirPath(io, p)) {
+                    if (dirIsWritable(allocator, io, p)) return p;
+                } else |_| {}
+                allocator.free(p);
+            }
+        }
+        if (environ.get("USERPROFILE")) |up| {
+            const trimmed = std.mem.trimEnd(u8, up, "\\/");
+            if (trimmed.len > 0) {
+                const p = try std.fmt.allocPrint(allocator, "{s}\\.cache\\huggingface", .{trimmed});
+                if (ensureDirPath(io, p)) {
+                    if (dirIsWritable(allocator, io, p)) return p;
+                } else |_| {}
+                allocator.free(p);
+            }
+        }
+        if (environ.get("TEMP") orelse environ.get("TMP")) |tmpdir| {
+            const trimmed = std.mem.trimEnd(u8, tmpdir, "\\/");
+            if (trimmed.len > 0) {
+                const p = try std.fmt.allocPrint(allocator, "{s}\\hix2-cache", .{trimmed});
+                if (ensureDirPath(io, p)) {
+                    if (dirIsWritable(allocator, io, p)) return p;
+                } else |_| {}
+                allocator.free(p);
+            }
+        }
     }
     if (environ.get("XDG_CACHE_HOME")) |xdg| {
-        const trimmed = std.mem.trimEnd(u8, xdg, "/");
+        const trimmed = std.mem.trimEnd(u8, xdg, "/\\");
         if (trimmed.len > 0) {
             const p = try std.fmt.allocPrint(allocator, "{s}/huggingface", .{trimmed});
             if (ensureDirPath(io, p)) {
@@ -226,7 +260,7 @@ pub fn resolveCacheDir(
         }
     }
     if (environ.get("HOME")) |home| {
-        const trimmed = std.mem.trimEnd(u8, home, "/");
+        const trimmed = std.mem.trimEnd(u8, home, "/\\");
         if (trimmed.len > 0) {
             const p = try std.fmt.allocPrint(allocator, "{s}/.cache/huggingface", .{trimmed});
             if (ensureDirPath(io, p)) {
@@ -238,7 +272,7 @@ pub fn resolveCacheDir(
         }
     }
     if (environ.get("TMPDIR")) |tmpdir| {
-        const trimmed = std.mem.trimEnd(u8, tmpdir, "/");
+        const trimmed = std.mem.trimEnd(u8, tmpdir, "/\\");
         if (trimmed.len > 0) {
             const p = try std.fmt.allocPrint(allocator, "{s}/hix2-cache", .{trimmed});
             if (ensureDirPath(io, p)) {
@@ -249,7 +283,7 @@ pub fn resolveCacheDir(
             allocator.free(p);
         }
     }
-    const tmp_p = try allocator.dupe(u8, "/tmp/hix2-cache");
+    const tmp_p = try allocator.dupe(u8, if (comptime @import("builtin").os.tag == .windows) "hix2-cache" else "/tmp/hix2-cache");
     errdefer allocator.free(tmp_p);
     try ensureDirPath(io, tmp_p);
     return tmp_p;
@@ -287,7 +321,7 @@ pub fn resolveHfToken(
             if (readSmallTrimmedFile(allocator, io, p)) |tok| return tok;
         }
     }
-    if (environ.get("HOME")) |home| {
+    if (environ.get("HOME") orelse if (comptime @import("builtin").os.tag == .windows) environ.get("USERPROFILE") else null) |home| {
         if (home.len > 0) {
             const p = try std.fmt.allocPrint(allocator, "{s}/.cache/huggingface/token", .{home});
             defer allocator.free(p);

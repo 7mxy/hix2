@@ -5,11 +5,7 @@
 //! Pure host utility: performs no GPU or network access and refuses to clobber existing
 //! files under `--write` unless `--force` is explicitly provided.
 const std = @import("std");
-const builtin = @import("builtin");
-
-const is_linux = builtin.os.tag == .linux;
-const is_darwin = builtin.os.tag == .macos;
-const linux = std.os.linux;
+const common = @import("util").common;
 
 pub const DEFAULT_URL: []const u8 = "http://127.0.0.1:8000";
 pub const DEFAULT_MODEL: []const u8 = "qwen4-35b-a3b";
@@ -606,40 +602,6 @@ pub fn renderFreehandConfigJson(allocator: std.mem.Allocator, opts: Options) ![]
 
 var tmp_seq: std.atomic.Value(u32) = .init(0);
 
-fn renameNoReplacePaths(old_z: [*:0]const u8, new_z: [*:0]const u8) error{ FileAlreadyExists, RenameFailed }!void {
-    if (comptime is_linux) {
-        const at_fdcwd: linux.fd_t = -100;
-        const e = linux.errno(linux.renameat2(at_fdcwd, old_z, at_fdcwd, new_z, .{ .NOREPLACE = true }));
-        if (e == .SUCCESS) return;
-        if (e == .EXIST) return error.FileAlreadyExists;
-        return error.RenameFailed;
-    } else if (comptime is_darwin) {
-        const at_fdcwd: c_int = -2;
-        if (std.c.renameatx_np(at_fdcwd, old_z, at_fdcwd, new_z, .{ .EXCL = true }) == 0) return;
-        const err = std.posix.errno(-1);
-        if (err == .EXIST) return error.FileAlreadyExists;
-        return error.RenameFailed;
-    } else {
-        return error.RenameFailed;
-    }
-}
-
-fn renameReplacePaths(old_z: [*:0]const u8, new_z: [*:0]const u8) error{RenameFailed}!void {
-    if (comptime is_linux) {
-        if (linux.errno(linux.rename(old_z, new_z)) != .SUCCESS) return error.RenameFailed;
-    } else {
-        if (std.c.rename(old_z, new_z) != 0) return error.RenameFailed;
-    }
-}
-
-fn unlinkPath(path_z: [*:0]const u8) void {
-    if (comptime is_linux) {
-        _ = linux.unlink(path_z);
-    } else {
-        _ = std.c.unlink(path_z);
-    }
-}
-
 fn fileExists(io: std.Io, path: []const u8) bool {
     _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return true;
@@ -649,7 +611,7 @@ fn writeFileAtomic(allocator: std.mem.Allocator, io: std.Io, path: []const u8, d
     const parent = std.fs.path.dirname(path) orelse ".";
     try std.Io.Dir.cwd().createDirPath(io, parent);
 
-    const pid: u32 = if (comptime is_linux) @intCast(linux.getpid()) else @intCast(std.c.getpid());
+    const pid: u32 = common.getPid();
     const seq = tmp_seq.fetchAdd(1, .monotonic);
     const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}.{d}", .{ path, pid, seq });
     defer allocator.free(tmp_path);
@@ -659,64 +621,25 @@ fn writeFileAtomic(allocator: std.mem.Allocator, io: std.Io, path: []const u8, d
     const dst_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{path}, 0);
     defer allocator.free(dst_z);
 
-    const fd = blk: {
-        if (comptime is_linux) {
-            const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true };
-            const rc = linux.open(tmp_z.ptr, flags, 0o600);
-            if (linux.errno(rc) != .SUCCESS) return error.TempCreateFailed;
-            break :blk @as(linux.fd_t, @intCast(rc));
-        } else {
-            const flags: std.c.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true };
-            const rc = std.c.open(tmp_z.ptr, flags, @as(std.c.mode_t, 0o600));
-            if (rc < 0) return error.TempCreateFailed;
-            break :blk rc;
-        }
-    };
+    const fd = common.openFd(tmp_z.ptr, .write_excl, 0o600) catch return error.TempCreateFailed;
 
     var unlinked = false;
-    errdefer if (!unlinked) unlinkPath(tmp_z.ptr);
+    errdefer if (!unlinked) common.unlinkZ(tmp_z.ptr);
 
     var write_ok = false;
     {
-        defer {
-            if (comptime is_linux) {
-                _ = linux.close(fd);
-            } else {
-                _ = std.c.close(fd);
-            }
-        }
-        var written: usize = 0;
-        while (written < data.len) {
-            if (comptime is_linux) {
-                const rc = linux.write(fd, data[written..].ptr, data.len - written);
-                const e = linux.errno(rc);
-                if (e == .INTR) continue;
-                if (e != .SUCCESS or rc == 0) return error.WriteFailed;
-                written += rc;
-            } else {
-                const rc = std.c.write(fd, data[written..].ptr, data.len - written);
-                if (rc < 0) {
-                    if (std.posix.errno(rc) == .INTR) continue;
-                    return error.WriteFailed;
-                }
-                if (rc == 0) return error.WriteFailed;
-                written += @intCast(rc);
-            }
-        }
-        if (comptime is_linux) {
-            if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.WriteFailed;
-        } else {
-            if (std.c.fsync(fd) != 0) return error.WriteFailed;
-        }
+        defer common.closeFd(fd);
+        try common.writeAllFd(fd, data);
+        try common.fsyncFd(fd);
         write_ok = true;
     }
     if (!write_ok) return error.WriteFailed;
 
     if (force) {
-        try renameReplacePaths(tmp_z.ptr, dst_z.ptr);
+        try common.renameZ(tmp_z.ptr, dst_z.ptr);
         unlinked = true;
     } else {
-        renameNoReplacePaths(tmp_z.ptr, dst_z.ptr) catch |err| {
+        common.renameNoReplaceZ(tmp_z.ptr, dst_z.ptr) catch |err| {
             if (err == error.FileAlreadyExists) {
                 try out.print("Error: refusing to overwrite existing file '{s}' (pass --force to overwrite)\n", .{path});
             }

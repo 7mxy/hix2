@@ -11,10 +11,7 @@ const compareF32 = util.common.compareF32;
 const compareF32VsF64 = util.common.compareF32VsF64;
 
 fn monotonicNs() i128 {
-    if (builtin.os.tag == .linux) return util.common.nowNs();
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+    return util.common.nowNs();
 }
 
 fn fillDetF32(buf: []f32, seed: u32, scale: f64) void {

@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const is_linux = builtin.os.tag == .linux;
 const linux = if (is_linux) std.os.linux else struct {};
 const st = @import("../../loader/safetensors.zig");
+const common = @import("util").common;
 const st_dir = @import("../../loader/safetensors_dir.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -264,6 +265,8 @@ fn openAtReadOnlyFd(dir_fd: st.Fd, name: [*:0]const u8) !st.Fd {
         const rc = linux.openat(dir_fd, name, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
         if (linux.errno(rc) != .SUCCESS) return error.CheckpointChanged;
         return @intCast(rc);
+    } else if (comptime builtin.os.tag == .windows) {
+        return error.UnsupportedOs;
     } else {
         const rc = std.c.openat(dir_fd, name, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
         if (rc < 0) return error.CheckpointChanged;
@@ -272,11 +275,7 @@ fn openAtReadOnlyFd(dir_fd: st.Fd, name: [*:0]const u8) !st.Fd {
 }
 
 fn closeFd(fd: st.Fd) void {
-    if (comptime is_linux) {
-        _ = linux.close(fd);
-    } else {
-        _ = std.c.close(fd);
-    }
+    common.closeFd(fd);
 }
 
 fn appendVerifiedShardLine(
@@ -417,15 +416,12 @@ pub fn packDeepSeek41CheckpointAtomic(
         .shape = &metadata_shapes[metadata.items.len],
         .byte_len = source_shards_len,
     };
+    if (comptime builtin.os.tag == .windows) return error.UnsupportedOs;
     const tmp_path = try model_pack.allocTmpPathZ(allocator, out_pack_path);
     defer allocator.free(tmp_path);
     var sw = try hix2pack.PackStreamWriter.beginExclusive(allocator, tmp_path, pack_meta, plan);
     defer sw.deinit();
-    errdefer if (comptime is_linux) {
-        _ = linux.unlink(tmp_path.ptr);
-    } else {
-        _ = std.c.unlink(tmp_path.ptr);
-    };
+    errdefer common.unlinkZ(tmp_path.ptr);
     try out.print("[pack-deepseek41] streaming {d} native tensors with original dtypes and shapes\n", .{checkpoint.tensors.items.len});
     try out.flush();
     for (checkpoint.tensors.items) |tensor| try sw.writeNextEntry(tensor.meta.name, tensor.bytes);
@@ -460,11 +456,7 @@ pub fn packDeepSeek41CheckpointAtomic(
     if (source_shards.written().len != source_shards_len) return error.CheckpointChanged;
     try sw.writeNextEntry("meta.source_shards", source_shards.written());
     const hdr = try sw.finish();
-    if (comptime is_linux) {
-        if (linux.errno(linux.fsync(sw.fd)) != .SUCCESS) return error.WriteFailed;
-    } else {
-        if (std.c.fsync(sw.fd) != 0) return error.WriteFailed;
-    }
+    try common.fsyncFd(sw.fd);
     const final_id = try sourceId(allocator, &dir, metadata.items[0..source_meta_count]);
     if (!std.mem.eql(u8, &src_id, &final_id)) return error.CheckpointChanged;
     try model_pack.renameTmpOver(allocator, tmp_path, out_pack_path);

@@ -1,19 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const common = @import("util").common;
 const is_linux = builtin.os.tag == .linux;
 const SPIN_WAIT_NS: i128 = 200_000;
 
 fn monotonicNs() i128 {
-    if (comptime is_linux) {
-        var ts: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-        return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
-    } else {
-        var ts: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-        return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
-    }
+    return common.nowNs();
 }
 
 const FallbackSync = if (is_linux) struct {} else struct {

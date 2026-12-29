@@ -4837,7 +4837,7 @@ test "deepseek41 measureModelFootprintEx includes Engram tensors unless allow_no
     const io = std.testing.io;
 
     var tmp_dir_buf: [256]u8 = undefined;
-    const tmp_dir = try std.fmt.bufPrint(&tmp_dir_buf, "/tmp/hix2_ds41_eng_fp_{d}", .{std.c.getpid()});
+    const tmp_dir = try std.fmt.bufPrint(&tmp_dir_buf, "/tmp/hix2_ds41_eng_fp_{d}", .{@import("util").common.getPid()});
     std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};

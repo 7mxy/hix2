@@ -20,6 +20,11 @@ const PleStorageMode = runner.PleStorageMode;
 // ---------------------------------------------------------------------------
 
 pub fn loopbackTcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) !void {
+    if (comptime @import("builtin").os.tag != .linux) {
+        const resp = try io_uring_http.tcpExchange(allocator, port, req_bytes, expect_substr);
+        defer allocator.free(resp);
+        return;
+    }
     const fd_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
     const fd: linux.fd_t = @intCast(fd_rc);

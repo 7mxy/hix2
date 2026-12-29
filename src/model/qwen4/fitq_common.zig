@@ -693,13 +693,22 @@ const PleDiskState = struct {
 
     fn ensureCacheFd(self: *PleDiskState, dir_hint: []const u8) !util.Fd {
         if (self.cache_fd) |cfd| return cfd;
+        var tbuf: [512]u8 = undefined;
         var pbuf: [512]u8 = undefined;
         const t_now: u64 = @truncate(@as(u128, @bitCast(util.nowNs())));
-        const base = if (dir_hint.len > 0 and dir_hint.len + 48 < pbuf.len) dir_hint else "/tmp";
-        const path = try std.fmt.bufPrint(&pbuf, "{s}/.hix2_fitq_ple_{d}.cache", .{ base, t_now });
-        const path_z = try std.posix.toPosixPath(path);
-        const fd = try util.openFd(&path_z, .rdwr_creat_trunc, 0o600);
-        util.unlinkZ(&path_z);
+        const use_hint = dir_hint.len > 0 and dir_hint.len + 48 < pbuf.len and
+            !(@import("builtin").os.tag == .windows and (std.mem.eql(u8, dir_hint, "/tmp") or std.mem.eql(u8, dir_hint, "\\tmp")));
+        const base = if (use_hint) dir_hint else util.tempDir(&tbuf);
+        const sep = if (@import("builtin").os.tag == .windows) "\\" else "/";
+        const path = try std.fmt.bufPrint(&pbuf, "{s}{s}.hix2_fitq_ple_{d}.cache", .{ base, sep, t_now });
+        util.ensureParentDirs(path);
+        var zbuf: [512]u8 = undefined;
+        if (path.len >= zbuf.len) return error.NameTooLong;
+        @memcpy(zbuf[0..path.len], path);
+        zbuf[path.len] = 0;
+        const path_z: [*:0]const u8 = @ptrCast(&zbuf);
+        const fd = try util.openFd(path_z, .rdwr_creat_trunc, 0o600);
+        util.unlinkZ(path_z);
         self.cache_fd = fd;
         return fd;
     }

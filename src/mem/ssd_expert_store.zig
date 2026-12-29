@@ -423,6 +423,9 @@ pub fn openSlabReadOnlyDirectOrBuffered(path_z: [*:0]const u8) !OpenedSlabFile {
             }
         }
         return .{ .fd = fd, .direct = false, .nocache = false };
+    } else if (comptime builtin.os.tag == .windows) {
+        const fd = try util.common.openReadNoFollowFd(path_z);
+        return .{ .fd = fd, .direct = false, .nocache = false };
     } else {
         const rc = std.c.open(
             path_z,

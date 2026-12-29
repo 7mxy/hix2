@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const common = @import("util").common;
 const is_linux = builtin.os.tag == .linux;
+const is_windows = builtin.os.tag == .windows;
 const linux = if (is_linux) std.os.linux else struct {};
 
 pub const DType = enum {
@@ -68,7 +70,7 @@ pub const TensorMeta = struct {
     }
 };
 
-pub const Fd = if (is_linux) linux.fd_t else std.c.fd_t;
+pub const Fd = common.Fd;
 
 /// Identity captured from the descriptor that backs a safetensors mapping.
 pub const FileIdentity = struct {
@@ -97,6 +99,14 @@ pub const FileIdentity = struct {
         };
     }
 
+    fn fromWinFileTime(ft: common.win32.FILETIME) struct { sec: i64, nsec: u32 } {
+        const ticks: u64 = (@as(u64, ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        // 100 ns intervals since 1601-01-01; offset to Unix epoch is 11644473600 s.
+        const total_sec: i64 = @intCast(ticks / 10_000_000);
+        const rem_ticks: u32 = @intCast(ticks % 10_000_000);
+        return .{ .sec = total_sec - 11_644_473_600, .nsec = rem_ticks * 100 };
+    }
+
     fn statAt(fd: Fd, path: [*:0]const u8, flags: u32) !FileIdentity {
         if (comptime is_linux) {
             var info: linux.Statx = undefined;
@@ -112,6 +122,8 @@ pub const FileIdentity = struct {
                 .ctime_sec = info.ctime.sec,
                 .ctime_nsec = info.ctime.nsec,
             };
+        } else if (comptime is_windows) {
+            return error.StatFailed;
         } else {
             var info: std.c.Stat = undefined;
             if (std.c.fstatat(fd, path, &info, flags) != 0) return error.StatFailed;
@@ -122,6 +134,10 @@ pub const FileIdentity = struct {
     pub fn statPath(path: [*:0]const u8) !FileIdentity {
         if (comptime is_linux) {
             return statAt(linux.AT.FDCWD, path, 0);
+        } else if (comptime is_windows) {
+            const fd = common.openFd(path, .read, 0) catch return error.StatFailed;
+            defer common.closeFd(fd);
+            return statFd(fd);
         } else {
             return statAt(std.c.AT.FDCWD, path, 0);
         }
@@ -130,6 +146,10 @@ pub const FileIdentity = struct {
     pub fn statPathNoFollow(path: [*:0]const u8) !FileIdentity {
         if (comptime is_linux) {
             return statAt(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW);
+        } else if (comptime is_windows) {
+            const fd = common.openFd(path, .read, 0) catch return error.StatFailed;
+            defer common.closeFd(fd);
+            return statFd(fd);
         } else {
             return statAt(std.c.AT.FDCWD, path, std.c.AT.SYMLINK_NOFOLLOW);
         }
@@ -138,6 +158,8 @@ pub const FileIdentity = struct {
     pub fn statAtNoFollow(dir_fd: Fd, path: [*:0]const u8) !FileIdentity {
         if (comptime is_linux) {
             return statAt(dir_fd, path, linux.AT.SYMLINK_NOFOLLOW);
+        } else if (comptime is_windows) {
+            return error.StatFailed;
         } else {
             return statAt(dir_fd, path, std.c.AT.SYMLINK_NOFOLLOW);
         }
@@ -146,6 +168,21 @@ pub const FileIdentity = struct {
     pub fn statFd(fd: Fd) !FileIdentity {
         if (comptime is_linux) {
             return statAt(fd, "", linux.AT.EMPTY_PATH);
+        } else if (comptime is_windows) {
+            var info: common.win32.BY_HANDLE_FILE_INFORMATION = undefined;
+            if (common.win32.GetFileInformationByHandle(fd, &info) == 0) return error.StatFailed;
+            const mt = fromWinFileTime(info.ftLastWriteTime);
+            const ct = fromWinFileTime(info.ftCreationTime);
+            return .{
+                .device_major = 0,
+                .device_minor = info.dwVolumeSerialNumber,
+                .inode = (@as(u64, info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+                .size = (@as(u64, info.nFileSizeHigh) << 32) | info.nFileSizeLow,
+                .mtime_sec = mt.sec,
+                .mtime_nsec = mt.nsec,
+                .ctime_sec = ct.sec,
+                .ctime_nsec = ct.nsec,
+            };
         } else {
             var info: std.c.Stat = undefined;
             if (std.c.fstat(fd, &info) != 0) return error.StatFailed;
@@ -199,47 +236,13 @@ pub fn hashFdSha256(fd: Fd, expected_size: u64, buf: []u8) ![32]u8 {
     var offset: u64 = 0;
     while (offset < expected_size) {
         const want: usize = @intCast(@min(@as(u64, buf.len), expected_size - offset));
-        const n: usize = if (comptime is_linux) blk_lnx: {
-            const off = std.math.cast(linux.off_t, offset) orelse return error.ReadFailed;
-            const rc = linux.pread(fd, buf.ptr, want, off);
-            const err = linux.errno(rc);
-            if (err == .INTR) continue;
-            if (err != .SUCCESS) return error.ReadFailed;
-            break :blk_lnx @intCast(rc);
-        } else blk_pos: {
-            const off = std.math.cast(std.c.off_t, offset) orelse return error.ReadFailed;
-            const rc = std.c.pread(fd, buf.ptr, want, off);
-            if (rc < 0) {
-                if (std.c.errno(rc) == .INTR) continue;
-                return error.ReadFailed;
-            }
-            break :blk_pos @intCast(rc);
-        };
+        const n = try common.preadSomeFd(fd, buf[0..want], offset);
         if (n == 0) return error.UnexpectedEof;
         h.update(buf[0..n]);
         offset += n;
     }
     var extra: [1]u8 = undefined;
-    while (true) {
-        if (comptime is_linux) {
-            const off = std.math.cast(linux.off_t, offset) orelse return error.ReadFailed;
-            const rc = linux.pread(fd, &extra, 1, off);
-            const err = linux.errno(rc);
-            if (err == .INTR) continue;
-            if (err != .SUCCESS) return error.ReadFailed;
-            if (rc != 0) return error.UnexpectedFileGrowth;
-            break;
-        } else {
-            const off = std.math.cast(std.c.off_t, offset) orelse return error.ReadFailed;
-            const rc = std.c.pread(fd, &extra, 1, off);
-            if (rc < 0) {
-                if (std.c.errno(rc) == .INTR) continue;
-                return error.ReadFailed;
-            }
-            if (rc != 0) return error.UnexpectedFileGrowth;
-            break;
-        }
-    }
+    if ((try common.preadSomeFd(fd, &extra, offset)) != 0) return error.UnexpectedFileGrowth;
     return h.finalResult();
 }
 
@@ -258,53 +261,20 @@ pub const SafetensorsFile = struct {
         defer allocator.free(path_z);
         @memcpy(path_z, path);
 
-        var identity: FileIdentity = undefined;
-        var file_size: usize = 0;
-        var mapped_slice: []align(4096) const u8 = undefined;
-        if (comptime is_linux) {
-            const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-            if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
-            const fd: i32 = @intCast(open_rc);
-            defer _ = linux.close(fd);
+        const fd = try common.openFd(path_z.ptr, .read, 0);
+        defer common.closeFd(fd);
 
-            identity = try FileIdentity.statAt(fd, "", linux.AT.EMPTY_PATH);
-            file_size = std.math.cast(usize, identity.size) orelse return error.InvalidSafetensors;
-            if (file_size < 8) return error.InvalidSafetensors;
-
-            const map_rc = linux.mmap(
-                null,
-                file_size,
-                .{ .READ = true },
-                .{ .TYPE = .PRIVATE },
-                fd,
-                0,
-            );
-            if (linux.errno(map_rc) != .SUCCESS) return error.MmapFailed;
-            const mapped_ptr: [*]align(4096) const u8 = @ptrFromInt(map_rc);
-            mapped_slice = mapped_ptr[0..file_size];
-        } else {
-            const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
-            if (fd < 0) return error.OpenFailed;
-            defer _ = std.c.close(fd);
-            if (comptime builtin.os.tag == .macos) {
-                const f_nocache: c_int = 48; // F_NOCACHE on Darwin
-                _ = std.c.fcntl(fd, f_nocache, @as(c_int, 1));
-            }
-
-            identity = try FileIdentity.statFd(fd);
-            file_size = std.math.cast(usize, identity.size) orelse return error.InvalidSafetensors;
-            if (file_size < 8) return error.InvalidSafetensors;
-
-            const res = std.c.mmap(null, file_size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
-            if (res == std.c.MAP_FAILED) return error.MmapFailed;
-            const mapped_ptr: [*]align(4096) const u8 = @ptrCast(@alignCast(res));
-            mapped_slice = mapped_ptr[0..file_size];
+        if (comptime builtin.os.tag == .macos) {
+            const f_nocache: c_int = 48; // F_NOCACHE on Darwin
+            _ = std.c.fcntl(fd, f_nocache, @as(c_int, 1));
         }
-        errdefer if (comptime is_linux) {
-            _ = linux.munmap(@ptrFromInt(@intFromPtr(mapped_slice.ptr)), file_size);
-        } else {
-            _ = std.c.munmap(@ptrCast(@alignCast(@constCast(mapped_slice.ptr))), file_size);
-        };
+
+        const identity = try FileIdentity.statFd(fd);
+        const file_size = std.math.cast(usize, identity.size) orelse return error.InvalidSafetensors;
+        if (file_size < 8) return error.InvalidSafetensors;
+
+        const mapped_slice = try common.mmapReadPrivate(fd, file_size);
+        errdefer common.munmapSlice(mapped_slice);
 
         var st = try parseSlice(allocator, mapped_slice);
         st.mapped = mapped_slice;
@@ -318,31 +288,15 @@ pub const SafetensorsFile = struct {
         defer allocator.free(path_z);
         @memcpy(path_z, path);
 
-        var file_size: usize = 0;
-        const fd: Fd = if (comptime is_linux) blk_l: {
-            const rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-            if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
-            break :blk_l @intCast(rc);
-        } else blk_m: {
-            const rc = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
-            if (rc < 0) return error.OpenFailed;
-            break :blk_m @intCast(rc);
-        };
-        defer if (comptime is_linux) {
-            _ = linux.close(fd);
-        } else {
-            _ = std.c.close(fd);
-        };
+        const fd = try common.openFd(path_z.ptr, .read, 0);
+        defer common.closeFd(fd);
 
-        const identity: FileIdentity = if (comptime is_linux)
-            try FileIdentity.statAt(fd, "", linux.AT.EMPTY_PATH)
-        else
-            try FileIdentity.statFd(fd);
-        file_size = std.math.cast(usize, identity.size) orelse return error.InvalidSafetensors;
+        const identity = try FileIdentity.statFd(fd);
+        const file_size = std.math.cast(usize, identity.size) orelse return error.InvalidSafetensors;
         if (file_size < 8) return error.InvalidSafetensors;
 
         var len_buf: [8]u8 = undefined;
-        try preadExactFd(fd, &len_buf, 0);
+        try common.preadExactFd(fd, &len_buf, 0);
         const hdr_len_u64 = std.mem.readInt(u64, &len_buf, .little);
         if (hdr_len_u64 > file_size - 8 or hdr_len_u64 > 256 * 1024 * 1024) {
             return error.InvalidSafetensors;
@@ -350,32 +304,11 @@ pub const SafetensorsFile = struct {
         const hdr_len: usize = @intCast(hdr_len_u64);
         const hdr_buf = try allocator.alloc(u8, hdr_len);
         defer allocator.free(hdr_buf);
-        try preadExactFd(fd, hdr_buf, 8);
+        try common.preadExactFd(fd, hdr_buf, 8);
 
         var sf = try parseHeaderBytes(allocator, hdr_buf, 8 + hdr_len, file_size);
         sf.identity = identity;
         return sf;
-    }
-
-    fn preadExactFd(fd: Fd, dst: []u8, off: u64) !void {
-        var done: usize = 0;
-        while (done < dst.len) {
-            if (comptime is_linux) {
-                const rc = linux.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
-                const err = linux.errno(rc);
-                if (err == .INTR) continue;
-                if (err != .SUCCESS or rc == 0) return error.UnexpectedEof;
-                done += rc;
-            } else {
-                const rc = std.posix.system.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
-                if (rc < 0) {
-                    if (std.posix.errno(rc) == .INTR) continue;
-                    return error.ReadFailed;
-                }
-                if (rc == 0) return error.UnexpectedEof;
-                done += @intCast(rc);
-            }
-        }
     }
 
     /// Non-owning in-memory parse helper (for tests and pre-loaded buffers).
@@ -502,16 +435,12 @@ pub const SafetensorsFile = struct {
         for (self.tensors) |tm| self.allocator.free(tm.name);
         self.allocator.free(self.tensors);
         if (self.mapped) |m| {
-            if (comptime is_linux) {
-                _ = linux.munmap(@constCast(m.ptr), m.len);
-            } else {
+            if (comptime builtin.os.tag == .macos) {
                 const ptr: [*]align(4096) u8 = @ptrCast(@alignCast(@constCast(m.ptr)));
-                if (comptime builtin.os.tag == .macos) {
-                    const madv_dontneed: c_int = 4; // MADV_DONTNEED on Darwin
-                    _ = std.c.madvise(@ptrCast(@alignCast(ptr)), m.len, madv_dontneed);
-                }
-                _ = std.c.munmap(@ptrCast(@alignCast(ptr)), m.len);
+                const madv_dontneed: c_int = 4; // MADV_DONTNEED on Darwin
+                _ = std.c.madvise(@ptrCast(@alignCast(ptr)), m.len, madv_dontneed);
             }
+            common.munmapSlice(m);
         }
     }
 

@@ -315,6 +315,7 @@ pub fn pruneSafetensorsInDir(
     dir_path: []const u8,
     verify_pack_path: []const u8,
 ) !PruneStats {
+    if (comptime builtin.os.tag == .windows) return error.UnsupportedOs;
     const lock = try model_pack.PackLock.acquire(allocator, verify_pack_path);
     defer lock.release();
 

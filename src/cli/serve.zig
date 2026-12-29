@@ -243,6 +243,25 @@ fn serveHttpLoop(
     try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ serve_host, srv.bound_port });
     try out.flush();
     var stop_flag = std.atomic.Value(bool).init(false);
+    if (comptime @import("builtin").os.tag == .windows) {
+        const WinCtrl = struct {
+            var flag: ?*std.atomic.Value(bool) = null;
+            extern "kernel32" fn SetConsoleCtrlHandler(
+                HandlerRoutine: ?*const fn (ctrl_type: u32) callconv(.winapi) i32,
+                Add: i32,
+            ) callconv(.winapi) i32;
+            fn handle(_: u32) callconv(.winapi) i32 {
+                if (flag) |f| f.store(true, .release);
+                return 1;
+            }
+        };
+        WinCtrl.flag = &stop_flag;
+        defer WinCtrl.flag = null;
+        _ = WinCtrl.SetConsoleCtrlHandler(WinCtrl.handle, 1);
+        defer _ = WinCtrl.SetConsoleCtrlHandler(WinCtrl.handle, 0);
+        try srv.run(&stop_flag);
+        return;
+    }
     const StopSig = struct {
         var flag: ?*std.atomic.Value(bool) = null;
         fn handle(_: std.posix.SIG) callconv(.c) void {

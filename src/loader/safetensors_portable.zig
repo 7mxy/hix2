@@ -7,6 +7,7 @@
 //! mmap.  It is read-only and intentionally does not depend on the runtime.
 
 const std = @import("std");
+const common = @import("util").common;
 
 pub const DType = enum {
     f16,
@@ -108,15 +109,8 @@ pub const SafetensorsFile = struct {
         const st = try file.stat(io);
         if (st.size < 8) return error.InvalidSafetensors;
         const file_size: usize = @intCast(st.size);
-        const mapped = try std.posix.mmap(
-            null,
-            file_size,
-            .{ .READ = true },
-            .{ .TYPE = .PRIVATE },
-            file.handle,
-            0,
-        );
-        errdefer std.posix.munmap(mapped);
+        const mapped = try common.mmapReadPrivate(file.handle, file_size);
+        errdefer common.munmapSlice(mapped);
 
         const header_len = std.mem.readInt(u64, mapped[0..8], .little);
         if (header_len > file_size - 8) return error.InvalidSafetensors;
@@ -216,7 +210,7 @@ pub const SafetensorsFile = struct {
         self.name_map.deinit();
         for (self.tensors) |tm| self.allocator.free(tm.name);
         self.allocator.free(self.tensors);
-        std.posix.munmap(self.mapped);
+        common.munmapSlice(self.mapped);
     }
 
     pub fn get(self: *const SafetensorsFile, name: []const u8) ?*const TensorMeta {

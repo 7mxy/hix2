@@ -11,6 +11,7 @@ const linux = if (is_linux) std.os.linux else struct {};
 const model_config = @import("../../loader/model_config.zig");
 const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const st = @import("../../loader/safetensors.zig");
+const common = @import("util").common;
 const fitq2 = @import("../../loader/fitq2.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const mxfp = @import("../../quant/mxfp.zig");
@@ -641,15 +642,7 @@ pub fn openNvmeFd(path: []const u8, no_cache: bool) !st.Fd {
     const path_z = try std.heap.page_allocator.allocSentinel(u8, path.len, 0);
     defer std.heap.page_allocator.free(path_z);
     @memcpy(path_z, path);
-    const fd: st.Fd = if (comptime is_linux) blk_l: {
-        const rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
-        break :blk_l @intCast(rc);
-    } else blk_m: {
-        const rc = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
-        if (rc < 0) return error.OpenFailed;
-        break :blk_m @intCast(rc);
-    };
+    const fd: st.Fd = try common.openFd(path_z.ptr, .read, 0);
     if (comptime builtin.os.tag == .macos) {
         if (no_cache) {
             _ = std.c.fcntl(fd, 48, @as(c_int, 1)); // F_NOCACHE
@@ -664,33 +657,11 @@ pub fn openNvmeFd(path: []const u8, no_cache: bool) !st.Fd {
 }
 
 pub fn closeNvmeFd(fd: st.Fd) void {
-    if (comptime is_linux) {
-        _ = linux.close(fd);
-    } else {
-        _ = std.c.close(fd);
-    }
+    common.closeFd(fd);
 }
 
 pub fn preadExact(fd: st.Fd, dst: []u8, off: u64) !void {
-    var done: usize = 0;
-    while (done < dst.len) {
-        if (comptime is_linux) {
-            const rc = linux.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
-            const err = linux.errno(rc);
-            if (err == .INTR) continue;
-            if (err != .SUCCESS or rc == 0) return error.UnexpectedEof;
-            done += rc;
-        } else {
-            const rc = std.posix.system.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
-            if (rc < 0) {
-                const errno_val = std.posix.errno(rc);
-                if (errno_val == .INTR) continue;
-                return error.ReadFailed;
-            }
-            if (rc == 0) return error.UnexpectedEof;
-            done += @intCast(rc);
-        }
-    }
+    return common.preadExactFd(fd, dst, off);
 }
 
 const LayerNvmeTable = struct {

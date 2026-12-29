@@ -1,14 +1,120 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const is_linux = builtin.os.tag == .linux;
+const is_windows = builtin.os.tag == .windows;
 const linux = if (is_linux) std.os.linux else struct {};
 const util = @import("util");
-const Fd = util.common.Fd;
+
+const ws2 = if (is_windows) struct {
+    pub const SOCKET = usize;
+    pub const INVALID_SOCKET: SOCKET = std.math.maxInt(usize);
+    pub const SOCKET_ERROR: i32 = -1;
+    pub const AF_INET: u16 = 2;
+    pub const SOCK_STREAM: i32 = 1;
+    pub const SOCK_DGRAM: i32 = 2;
+    pub const IPPROTO_TCP: i32 = 6;
+    pub const IPPROTO_UDP: i32 = 17;
+    pub const SOL_SOCKET: i32 = 0xFFFF;
+    pub const SO_REUSEADDR: i32 = 0x0004;
+    pub const TCP_NODELAY: i32 = 0x0001;
+    pub const SD_BOTH: i32 = 2;
+    pub const FIONBIO: i32 = @bitCast(@as(u32, 0x8004667E));
+    // POLLRDNORM / POLLWRNORM work reliably on all Windows Vista..11 builds.
+    pub const POLLIN: i16 = 0x0100;
+    pub const POLLOUT: i16 = 0x0010;
+    pub const POLLERR: i16 = 0x0001;
+    pub const POLLHUP: i16 = 0x0002;
+    pub const WSAEINTR: i32 = 10004;
+    pub const WSAEWOULDBLOCK: i32 = 10035;
+
+    pub const WSADATA = extern struct {
+        wVersion: u16,
+        wHighVersion: u16,
+        iMaxSockets: u16,
+        iMaxUdpDg: u16,
+        lpVendorInfo: ?*u8,
+        szDescription: [257]u8,
+        szSystemStatus: [129]u8,
+    };
+
+    pub const sockaddr_in = extern struct {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [8]u8 = @splat(0),
+    };
+
+    pub const WSAPOLLFD = extern struct {
+        fd: SOCKET,
+        events: i16,
+        revents: i16,
+    };
+
+    pub extern "ws2_32" fn WSAStartup(wVersionRequested: u16, lpWSAData: *WSADATA) callconv(.winapi) i32;
+    pub extern "ws2_32" fn WSAGetLastError() callconv(.winapi) i32;
+    pub extern "ws2_32" fn socket(af: i32, sock_type: i32, protocol: i32) callconv(.winapi) SOCKET;
+    pub extern "ws2_32" fn closesocket(s: SOCKET) callconv(.winapi) i32;
+    pub extern "ws2_32" fn bind(s: SOCKET, name: *const sockaddr_in, namelen: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn listen(s: SOCKET, backlog: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn accept(s: SOCKET, addr: ?*sockaddr_in, addrlen: ?*i32) callconv(.winapi) SOCKET;
+    pub extern "ws2_32" fn connect(s: SOCKET, name: *const sockaddr_in, namelen: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn getsockname(s: SOCKET, name: *sockaddr_in, namelen: *i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn setsockopt(s: SOCKET, level: i32, optname: i32, optval: [*]const u8, optlen: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn ioctlsocket(s: SOCKET, cmd: i32, argp: *u32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn shutdown(s: SOCKET, how: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn recv(s: SOCKET, buf: [*]u8, len: i32, flags: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn send(s: SOCKET, buf: [*]const u8, len: i32, flags: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn sendto(s: SOCKET, buf: [*]const u8, len: i32, flags: i32, to: *const sockaddr_in, tolen: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn WSAPoll(fdArray: [*]WSAPOLLFD, fds: u32, timeout: i32) callconv(.winapi) i32;
+
+    var wsa_ready: std.atomic.Value(bool) = .init(false);
+
+    pub fn ensureStartup() !void {
+        if (wsa_ready.load(.acquire)) return;
+        var wsa: WSADATA = std.mem.zeroes(WSADATA);
+        if (WSAStartup(0x0202, &wsa) != 0) return error.SocketFailed;
+        wsa_ready.store(true, .release);
+    }
+} else struct {};
+
+const Fd = if (is_windows) ws2.SOCKET else util.common.Fd;
+const INVALID_FD: Fd = if (is_windows) ws2.INVALID_SOCKET else -1;
+
+inline fn isValidFd(fd: Fd) bool {
+    return fd != INVALID_FD;
+}
+
+inline fn closeSock(fd: Fd) void {
+    if (comptime is_windows) {
+        if (fd != ws2.INVALID_SOCKET) _ = ws2.closesocket(fd);
+    } else {
+        util.common.closeFd(fd);
+    }
+}
+
+fn writeAllFd(fd: Fd, data: []const u8) !void {
+    if (comptime is_windows) {
+        var off: usize = 0;
+        while (off < data.len) {
+            const chunk: i32 = @intCast(@min(data.len - off, 0x4000_0000));
+            const n = ws2.send(fd, data[off..].ptr, chunk, 0);
+            if (n == ws2.SOCKET_ERROR) {
+                const e = ws2.WSAGetLastError();
+                if (e == ws2.WSAEINTR or e == ws2.WSAEWOULDBLOCK) continue;
+                return error.WriteFailed;
+            }
+            if (n <= 0) return error.WriteFailed;
+            off += @intCast(n);
+        }
+    } else {
+        return util.common.writeAllFd(fd, data);
+    }
+}
+
 const api = @import("openai_anthropic.zig");
 const audio_api = @import("audio_api.zig");
 const ace_music = @import("../model/ace_music/mod.zig");
 
-const writeAllFd = util.common.writeAllFd;
 const tok_mod = @import("../loader/tokenizer.zig");
 const backend_mod = @import("../model/backend.zig");
 const mm = @import("multimodal_decode.zig");
@@ -222,7 +328,7 @@ const ConnState = struct {
     in_use: bool = false,
     closing: bool = false,
     gen: u32 = 1,
-    fd: Fd = -1,
+    fd: Fd = INVALID_FD,
     rx_buf: []u8 = &.{},
     rx_len: usize = 0,
     rx_expected_total: usize = 0,
@@ -445,14 +551,19 @@ fn appendHttpChunkWith(
 }
 
 fn setFdNonBlockCloexec(fd: Fd) void {
-    const fl = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
-    if (fl >= 0) {
-        const nb: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
-        _ = std.c.fcntl(fd, std.posix.F.SETFL, fl | nb);
-    }
-    const fdfl = std.c.fcntl(fd, std.posix.F.GETFD, @as(c_int, 0));
-    if (fdfl >= 0) {
-        _ = std.c.fcntl(fd, std.posix.F.SETFD, fdfl | std.posix.FD_CLOEXEC);
+    if (comptime is_windows) {
+        var nb: u32 = 1;
+        _ = ws2.ioctlsocket(fd, ws2.FIONBIO, &nb);
+    } else {
+        const fl = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
+        if (fl >= 0) {
+            const nb: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+            _ = std.c.fcntl(fd, std.posix.F.SETFL, fl | nb);
+        }
+        const fdfl = std.c.fcntl(fd, std.posix.F.GETFD, @as(c_int, 0));
+        if (fdfl >= 0) {
+            _ = std.c.fcntl(fd, std.posix.F.SETFD, fdfl | std.posix.FD_CLOEXEC);
+        }
     }
 }
 
@@ -461,6 +572,11 @@ fn readFdSome(fd: Fd, buf: []u8) isize {
         const rc = linux.read(fd, buf.ptr, buf.len);
         const err = linux.errno(rc);
         if (err != .SUCCESS) return -@as(isize, @backingInt(err));
+        return @intCast(rc);
+    } else if (comptime is_windows) {
+        const chunk: i32 = @intCast(@min(buf.len, 0x4000_0000));
+        const rc = ws2.recv(fd, buf.ptr, chunk, 0);
+        if (rc == ws2.SOCKET_ERROR) return -@as(isize, @intCast(ws2.WSAGetLastError()));
         return @intCast(rc);
     } else {
         return std.c.read(fd, buf.ptr, buf.len);
@@ -484,7 +600,8 @@ pub const IoUringHttpServer = struct {
     model_info: backend_mod.ModelInfo,
     tok: ?*const tok_mod.BpeTokenizer,
     wake_fd: Fd,
-    wake_write_fd: Fd = -1,
+    wake_write_fd: Fd = INVALID_FD,
+    wake_port: u16 = 0,
     wake_buf: u64 = 0,
     wake_armed: bool = false,
     io_mu: FutexMutex = .{},
@@ -544,19 +661,22 @@ pub const IoUringHttpServer = struct {
         const escaped_served_model_name = try api.jsonEscapedAlloc(allocator, sc.served_model_name);
         errdefer allocator.free(escaped_served_model_name);
 
-        const sa_pipe = std.posix.Sigaction{
-            .handler = .{ .handler = std.posix.SIG.IGN },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        std.posix.sigaction(std.posix.SIG.PIPE, &sa_pipe, null);
+        if (comptime !is_windows) {
+            const sa_pipe = std.posix.Sigaction{
+                .handler = .{ .handler = std.posix.SIG.IGN },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            std.posix.sigaction(std.posix.SIG.PIPE, &sa_pipe, null);
+        }
 
-        var lfd: Fd = -1;
-        errdefer if (lfd >= 0) util.common.closeFd(lfd);
-        var wfd: Fd = -1;
-        errdefer if (wfd >= 0) util.common.closeFd(wfd);
-        var wfd_wr: Fd = -1;
-        errdefer if (wfd_wr >= 0) util.common.closeFd(wfd_wr);
+        var lfd: Fd = INVALID_FD;
+        errdefer if (isValidFd(lfd)) closeSock(lfd);
+        var wfd: Fd = INVALID_FD;
+        errdefer if (isValidFd(wfd)) closeSock(wfd);
+        var wfd_wr: Fd = INVALID_FD;
+        errdefer if (isValidFd(wfd_wr)) closeSock(wfd_wr);
+        var wake_port: u16 = 0;
         var actual_port: u16 = 0;
 
         if (comptime is_linux) {
@@ -588,6 +708,44 @@ pub const IoUringHttpServer = struct {
             const g_rc = linux.getsockname(lfd, @ptrCast(&bound_sa), &slen);
             if (linux.errno(g_rc) != .SUCCESS) return error.GetsocknameFailed;
             actual_port = std.mem.bigToNative(u16, bound_sa.port);
+        } else if (comptime is_windows) {
+            try ws2.ensureStartup();
+            lfd = ws2.socket(ws2.AF_INET, ws2.SOCK_STREAM, ws2.IPPROTO_TCP);
+            if (lfd == ws2.INVALID_SOCKET) return error.SocketFailed;
+            setFdNonBlockCloexec(lfd);
+
+            // Single loopback UDP socket serves as non-blocking wake primitive for WSAPoll.
+            wfd = ws2.socket(ws2.AF_INET, ws2.SOCK_DGRAM, ws2.IPPROTO_UDP);
+            if (wfd == ws2.INVALID_SOCKET) return error.EventFdFailed;
+            setFdNonBlockCloexec(wfd);
+            var wsa_in = ws2.sockaddr_in{
+                .sin_family = ws2.AF_INET,
+                .sin_port = 0,
+                .sin_addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            if (ws2.bind(wfd, &wsa_in, @sizeOf(ws2.sockaddr_in)) != 0) return error.EventFdFailed;
+            var wbound = std.mem.zeroes(ws2.sockaddr_in);
+            var wlen: i32 = @sizeOf(ws2.sockaddr_in);
+            if (ws2.getsockname(wfd, &wbound, &wlen) != 0) return error.EventFdFailed;
+            wake_port = std.mem.bigToNative(u16, wbound.sin_port);
+
+            const one: i32 = 1;
+            _ = ws2.setsockopt(lfd, ws2.SOL_SOCKET, ws2.SO_REUSEADDR, std.mem.asBytes(&one).ptr, @sizeOf(i32));
+
+            var sa = ws2.sockaddr_in{
+                .sin_family = ws2.AF_INET,
+                .sin_port = std.mem.nativeToBig(u16, port),
+                .sin_addr = @bitCast(bind_ip),
+            };
+            if (ws2.bind(lfd, &sa, @sizeOf(ws2.sockaddr_in)) != 0) return error.BindFailed;
+
+            const backlog: i32 = @intCast(@max(@as(usize, 64), sc.max_conns * 2));
+            if (ws2.listen(lfd, backlog) != 0) return error.ListenFailed;
+
+            var bound_sa = std.mem.zeroes(ws2.sockaddr_in);
+            var slen: i32 = @sizeOf(ws2.sockaddr_in);
+            if (ws2.getsockname(lfd, &bound_sa, &slen) != 0) return error.GetsocknameFailed;
+            actual_port = std.mem.bigToNative(u16, bound_sa.sin_port);
         } else {
             const s_rc = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, std.posix.IPPROTO.TCP);
             if (s_rc < 0) return error.SocketFailed;
@@ -644,6 +802,7 @@ pub const IoUringHttpServer = struct {
             .tok = tok,
             .wake_fd = wfd,
             .wake_write_fd = wfd_wr,
+            .wake_port = wake_port,
             .conn_live_gen = conn_live_gen,
             .dirty_flags = dirty_flags,
             .metrics_cache = engine.snapshotMetrics(),
@@ -723,9 +882,9 @@ pub const IoUringHttpServer = struct {
         if (comptime is_linux) {
             self.ring.deinit();
         }
-        if (self.wake_write_fd >= 0) util.common.closeFd(self.wake_write_fd);
-        util.common.closeFd(self.wake_fd);
-        util.common.closeFd(self.listen_fd);
+        if (isValidFd(self.wake_write_fd)) closeSock(self.wake_write_fd);
+        closeSock(self.wake_fd);
+        closeSock(self.listen_fd);
     }
 
     fn armWake(self: *IoUringHttpServer) !void {
@@ -739,7 +898,17 @@ pub const IoUringHttpServer = struct {
         if (comptime is_linux) {
             var one: u64 = 1;
             _ = linux.write(self.wake_fd, std.mem.asBytes(&one).ptr, 8);
-        } else if (self.wake_write_fd >= 0) {
+        } else if (comptime is_windows) {
+            if (isValidFd(self.wake_fd) and self.wake_port != 0) {
+                var one: [1]u8 = .{1};
+                const dst = ws2.sockaddr_in{
+                    .sin_family = ws2.AF_INET,
+                    .sin_port = std.mem.nativeToBig(u16, self.wake_port),
+                    .sin_addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+                };
+                _ = ws2.sendto(self.wake_fd, &one, 1, 0, &dst, @sizeOf(ws2.sockaddr_in));
+            }
+        } else if (isValidFd(self.wake_write_fd)) {
             var one: [1]u8 = .{1};
             _ = std.c.write(self.wake_write_fd, &one, 1);
         }
@@ -902,7 +1071,7 @@ pub const IoUringHttpServer = struct {
         self.conn_live_gen[idx].store(0, .release);
         self.cancelAndClearConnReq(c);
         c.enqueue_pending = false;
-        if (c.fd >= 0) util.common.closeFd(c.fd);
+        if (isValidFd(c.fd)) closeSock(c.fd);
         if (c.rx_buf.len > 0) self.allocator.free(c.rx_buf);
         c.tx_sending.deinit(self.allocator);
         c.tx_pending.deinit(self.allocator);
@@ -936,9 +1105,11 @@ pub const IoUringHttpServer = struct {
         c.enqueue_pending = false;
         if (!c.closing) {
             c.closing = true;
-            if (c.fd >= 0) {
+            if (isValidFd(c.fd)) {
                 if (comptime is_linux) {
                     _ = linux.shutdown(c.fd, linux.SHUT.RDWR);
+                } else if (comptime is_windows) {
+                    _ = ws2.shutdown(c.fd, ws2.SD_BOTH);
                 } else {
                     _ = std.c.shutdown(c.fd, std.posix.SHUT.RDWR);
                 }
@@ -3341,6 +3512,10 @@ pub const IoUringHttpServer = struct {
         if (comptime is_linux) {
             const one: u32 = 1;
             _ = linux.setsockopt(cfd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(u32));
+        } else if (comptime is_windows) {
+            setFdNonBlockCloexec(cfd);
+            const one: i32 = 1;
+            _ = ws2.setsockopt(cfd, ws2.IPPROTO_TCP, ws2.TCP_NODELAY, std.mem.asBytes(&one).ptr, @sizeOf(i32));
         } else {
             setFdNonBlockCloexec(cfd);
             const one: c_int = 1;
@@ -3369,10 +3544,10 @@ pub const IoUringHttpServer = struct {
                 self.conn_live_gen[ci].store(gen, .release);
                 self.armRecv(ci) catch self.beginCloseConn(ci);
             } else {
-                util.common.closeFd(cfd);
+                closeSock(cfd);
             }
         } else {
-            util.common.closeFd(cfd);
+            closeSock(cfd);
         }
     }
 
@@ -3557,6 +3732,119 @@ pub const IoUringHttpServer = struct {
 
                 try self.drainEngineEvents(&local_events);
             }
+        } else if (comptime is_windows) {
+            var pfds = try self.allocator.alloc(ws2.WSAPOLLFD, 2 + self.conns.len);
+            defer self.allocator.free(pfds);
+            var conn_map = try self.allocator.alloc(usize, self.conns.len);
+            defer self.allocator.free(conn_map);
+
+            while (!stop_flag.load(.acquire)) {
+                pfds[0] = .{ .fd = self.listen_fd, .events = ws2.POLLIN, .revents = 0 };
+                pfds[1] = .{ .fd = self.wake_fd, .events = ws2.POLLIN, .revents = 0 };
+                var nfds: usize = 2;
+                for (self.conns, 0..) |c, ci| {
+                    if (!c.in_use or c.closing) continue;
+                    var ev: i16 = 0;
+                    if (c.recv_armed or c.poll_armed) ev |= ws2.POLLIN;
+                    if (c.send_armed) ev |= ws2.POLLOUT;
+                    if (ev == 0) continue;
+                    conn_map[nfds - 2] = ci;
+                    pfds[nfds] = .{ .fd = c.fd, .events = ev, .revents = 0 };
+                    nfds += 1;
+                }
+
+                const prc = ws2.WSAPoll(pfds.ptr, @intCast(nfds), 5);
+                if (prc > 0) {
+                    if ((pfds[1].revents & ws2.POLLIN) != 0) {
+                        var drain_buf: [64]u8 = undefined;
+                        while (ws2.recv(self.wake_fd, &drain_buf, @intCast(drain_buf.len), 0) > 0) {}
+                    }
+                    if ((pfds[0].revents & ws2.POLLIN) != 0) {
+                        while (true) {
+                            const arc = ws2.accept(self.listen_fd, null, null);
+                            if (arc == ws2.INVALID_SOCKET) break;
+                            self.acceptNewFd(arc);
+                        }
+                    }
+                    for (2..nfds) |pi| {
+                        const rev = pfds[pi].revents;
+                        if (rev == 0) continue;
+                        const ci = conn_map[pi - 2];
+                        var c = &self.conns[ci];
+                        if (!c.in_use or c.closing) continue;
+
+                        if ((rev & ws2.POLLERR) != 0 or ((rev & ws2.POLLHUP) != 0 and (c.poll_armed or (rev & ws2.POLLIN) == 0))) {
+                            c.recv_armed = false;
+                            c.send_armed = false;
+                            c.poll_armed = false;
+                            self.beginCloseConn(ci);
+                            continue;
+                        }
+                        if ((rev & ws2.POLLIN) != 0) {
+                            if (c.recv_armed) {
+                                c.recv_armed = false;
+                                const want: i32 = @intCast(@min(c.rx_buf.len - c.rx_len, 0x4000_0000));
+                                const rrc = ws2.recv(c.fd, c.rx_buf[c.rx_len..].ptr, want, 0);
+                                if (rrc > 0) {
+                                    self.processConnRxBytes(ci, @intCast(rrc));
+                                } else if (rrc == 0) {
+                                    self.beginCloseConn(ci);
+                                    continue;
+                                } else {
+                                    const e = ws2.WSAGetLastError();
+                                    if (e != ws2.WSAEWOULDBLOCK and e != ws2.WSAEINTR) {
+                                        self.beginCloseConn(ci);
+                                        continue;
+                                    }
+                                    c.recv_armed = true;
+                                }
+                            } else if (c.poll_armed) {
+                                if (c.rx_len < c.rx_buf.len) {
+                                    const want: i32 = @intCast(@min(c.rx_buf.len - c.rx_len, 0x4000_0000));
+                                    const pr = ws2.recv(c.fd, c.rx_buf[c.rx_len..].ptr, want, 0);
+                                    if (pr > 0) {
+                                        c.rx_len += @intCast(pr);
+                                    } else if (pr == 0) {
+                                        c.poll_armed = false;
+                                        self.beginCloseConn(ci);
+                                        continue;
+                                    } else {
+                                        const e = ws2.WSAGetLastError();
+                                        if (e != ws2.WSAEWOULDBLOCK and e != ws2.WSAEINTR) {
+                                            c.poll_armed = false;
+                                            self.beginCloseConn(ci);
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    c.poll_armed = false;
+                                }
+                            }
+                        }
+                        if (!c.in_use or c.closing) continue;
+                        if (c.send_armed and (rev & ws2.POLLOUT) != 0) {
+                            c.send_armed = false;
+                            const rem = c.tx_sending.items[c.tx_off..];
+                            const want: i32 = @intCast(@min(rem.len, 0x4000_0000));
+                            const src = ws2.send(c.fd, rem.ptr, want, 0);
+                            if (src > 0) {
+                                c.tx_off += @intCast(src);
+                                self.armSend(ci) catch self.beginCloseConn(ci);
+                            } else if (src == ws2.SOCKET_ERROR) {
+                                const e = ws2.WSAGetLastError();
+                                if (e == ws2.WSAEWOULDBLOCK or e == ws2.WSAEINTR) {
+                                    c.send_armed = true;
+                                } else {
+                                    self.beginCloseConn(ci);
+                                }
+                            } else {
+                                self.beginCloseConn(ci);
+                            }
+                        }
+                    }
+                }
+                try self.drainEngineEvents(&local_events);
+            }
         } else {
             var pfds = try self.allocator.alloc(std.posix.pollfd, 2 + self.conns.len);
             defer self.allocator.free(pfds);
@@ -3679,7 +3967,7 @@ fn connectLoopback(port: u16) !Fd {
         const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
         if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
         const fd: Fd = @intCast(s_rc);
-        errdefer util.common.closeFd(fd);
+        errdefer closeSock(fd);
 
         const sa = linux.sockaddr.in{
             .family = linux.AF.INET,
@@ -3688,11 +3976,24 @@ fn connectLoopback(port: u16) !Fd {
         };
         if (linux.errno(linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.ConnectFailed;
         return fd;
+    } else if (comptime is_windows) {
+        try ws2.ensureStartup();
+        const fd = ws2.socket(ws2.AF_INET, ws2.SOCK_STREAM, ws2.IPPROTO_TCP);
+        if (fd == ws2.INVALID_SOCKET) return error.SocketFailed;
+        errdefer closeSock(fd);
+
+        const sa = ws2.sockaddr_in{
+            .sin_family = ws2.AF_INET,
+            .sin_port = std.mem.nativeToBig(u16, port),
+            .sin_addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+        };
+        if (ws2.connect(fd, &sa, @sizeOf(ws2.sockaddr_in)) != 0) return error.ConnectFailed;
+        return fd;
     } else {
         const s_rc = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, std.posix.IPPROTO.TCP);
         if (s_rc < 0) return error.SocketFailed;
         const fd: Fd = @intCast(s_rc);
-        errdefer util.common.closeFd(fd);
+        errdefer closeSock(fd);
 
         const sa = std.posix.sockaddr.in{
             .family = std.posix.AF.INET,
@@ -3706,7 +4007,7 @@ fn connectLoopback(port: u16) !Fd {
 
 pub fn tcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) ![]u8 {
     const fd = try connectLoopback(port);
-    defer util.common.closeFd(fd);
+    defer closeSock(fd);
 
     try writeAllFd(fd, req_bytes);
 
@@ -3742,7 +4043,7 @@ fn clientDisconnectMidStream(allocator: std.mem.Allocator, port: u16) !void {
         try hdr_buf.appendSlice(allocator, tmp[0..n]);
         if (std.mem.indexOf(u8, hdr_buf.items, "HTTP/1.1 200 OK") != null) break;
     }
-    util.common.closeFd(fd);
+    closeSock(fd);
     if (std.mem.indexOf(u8, hdr_buf.items, "HTTP/1.1 200 OK") == null) return error.AssertionFailed;
 }
 
@@ -3939,7 +4240,7 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
             ctx.err_flag.store(19, .release);
             return;
         };
-        defer util.common.closeFd(s_fd);
+        defer closeSock(s_fd);
         const s_body = "{\"model\":\"inkling-2-mini\",\"prompt\":\"Async HTTP test\",\"max_tokens\":16,\"temperature\":0,\"stream\":true}";
         const s_req = std.fmt.allocPrint(alloc, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ s_body.len, s_body }) catch {
             ctx.err_flag.store(19, .release);
@@ -3987,12 +4288,12 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
             ctx.err_flag.store(23, .release);
             return;
         };
-        defer util.common.closeFd(fd_c);
+        defer closeSock(fd_c);
         const fd_d = connectLoopback(ctx.port) catch {
             ctx.err_flag.store(23, .release);
             return;
         };
-        defer util.common.closeFd(fd_d);
+        defer closeSock(fd_d);
 
         const ca_body = "{\"model\":\"inkling-2-mini\",\"prompt\":\"Concurrent A\",\"max_tokens\":6,\"temperature\":0,\"stream\":true}";
         const cb_body = "{\"model\":\"inkling-2-mini\",\"prompt\":\"Concurrent B\",\"max_tokens\":6,\"temperature\":0,\"stream\":true}";
@@ -4171,7 +4472,7 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
         var fds: [4]Fd = undefined;
         var opened: usize = 0;
         defer for (fds[0..opened]) |fd_x| {
-            util.common.closeFd(fd_x);
+            closeSock(fd_x);
         };
         for (0..4) |si| {
             fds[si] = connectLoopback(ctx.port) catch {
@@ -4943,13 +5244,13 @@ test "io_uring http server skips deferred enqueue for disconnected client withou
                 return;
             };
             writeAllFd(fd, c.chat_req) catch {
-                util.common.closeFd(fd);
+                closeSock(fd);
                 t2.join();
                 t1.join();
                 return;
             };
             util.common.nanosleepNs(10_000_000);
-            util.common.closeFd(fd);
+            closeSock(fd);
 
             t1.join();
             t2.join();
@@ -5087,7 +5388,7 @@ test "io_uring http server cancels async spotlight when client disconnects" {
             defer c.stop_flag.store(true, .release);
             const fd = connectLoopback(c.port) catch return;
             writeAllFd(fd, c.req_bytes) catch {
-                util.common.closeFd(fd);
+                closeSock(fd);
                 return;
             };
             // Wait until the worker has queued the async Spotlight job.
@@ -5095,7 +5396,7 @@ test "io_uring http server cancels async spotlight when client disconnects" {
             while (c.eng.enqueued.load(.acquire) == 0 and waited < 100) : (waited += 1) {
                 util.common.nanosleepNs(5_000_000);
             }
-            util.common.closeFd(fd);
+            closeSock(fd);
 
             // Assert disconnect polling triggers cancelSpotlight before server shutdown.
             waited = 0;
@@ -6135,21 +6436,14 @@ test "IoUringHttpServer dispatches POST /v1/audio/generations asynchronously whi
         ok: std.atomic.Value(bool) = .init(false),
 
         fn exchangeClose(pa: std.mem.Allocator, port: u16, req: []const u8) ![]u8 {
-            const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, std.posix.IPPROTO.TCP);
-            if (fd < 0) return error.SocketFailed;
-            defer util.common.closeFd(fd);
-            var sa = std.posix.sockaddr.in{
-                .family = std.posix.AF.INET,
-                .port = std.mem.nativeToBig(u16, port),
-                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
-            };
-            if (std.c.connect(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in)) != 0) return error.ConnectFailed;
+            const fd = try connectLoopback(port);
+            defer closeSock(fd);
             try writeAllFd(fd, req);
             var buf = std.ArrayList(u8).empty;
             errdefer buf.deinit(pa);
             var tmp: [4096]u8 = undefined;
             while (true) {
-                const n = std.c.read(fd, &tmp, tmp.len);
+                const n = readFdSome(fd, &tmp);
                 if (n <= 0) break;
                 try buf.appendSlice(pa, tmp[0..@intCast(n)]);
             }

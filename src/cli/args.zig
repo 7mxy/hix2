@@ -47,7 +47,11 @@ pub const CliConfig = struct {
     show_help: bool = false,
 
     // Hardware / runtime
-    backend_kind: hal.BackendKind = if (@import("builtin").os.tag == .macos) .metal else .kfd_aql,
+    backend_kind: hal.BackendKind = switch (@import("builtin").os.tag) {
+        .macos => .metal,
+        .windows => .cpu,
+        else => .kfd_aql,
+    },
     cpu_isa_opt: ?cpu_isa.CpuIsa = null,
     cpu_threads: usize = 0,
     gpu_arch_opt: ?[]const u8 = null,
@@ -371,40 +375,39 @@ pub const AUTOTUNE_HELP_LINES: []const u8 =
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     const known = [_][]const u8{
-        "-h",                  "--help",                      "--model",
-        "--revision",          "--cache-dir",                 "--hf-token",
-        "--offline",           "--tokenizer",                 "--gpus",
-        "--tp",                "--pp",                        "--pp-splits",
-        "--arch",              "--backend",                   "--cpu-isa",
-        "--cpu-threads",       "--hsaco-dir",                 "--sdma",
-        "--no-sdma",           "--decode-qos",                "--p2p",
-        "--wmma",              "--no-wmma",                   "--host",
-        "--port",              "--served-model-name",         "--max-seq-len",
-        "--max-active-seqs",   "--kv-cache",                  "--moe-act",
-        "--kv-resident",       "--kv-host-tokens",            "--kv-o1",
-        "--kv-o1-budget",      "--gpu-memory-utilization",    "--ram-budget-mb",
-        "--moe-offload-pct",   "--spill-dir",                 "--moe-ssd-cache",
-        "--nvme-offload",      "--speculator",                "--spec-suffix",
-        "--mtp-steps",         "--no-vision",                 "--lm-head-i8",
-        "--spotlight",
-        "--spotlight-head",    "--allow-no-engram",           "--mtp-model",
-        "--dflash2-model",     "--solospec-adapter",          "--solospec-lossy-topk",
-        "--solospec-litetree", "--solospec-block",            "--prune-safetensors",
-        "--iters",             "--ref",                       "--prefill-len",
-        "--prefill-chunk",     "--golden-dir",                "--vision-golden-dir",
-        "--video-golden-dir",  "--audio-golden-dir",          "--speech-golden-dir",
-        "--profile",           "--autotune",                  "--tune-cache-dir",
-        "--base",              "--quant",                     "--text",
-        "--max-tokens",        "--out",                       "--target-bpw",
-        "--activation",        "--gate-tier",                 "--bootstrap",
-        "--min-tokens",        "--steer-file",                "--steer-alpha",
-        "--steer-layers",      "--steer-allow-hook-mismatch", "--host-embed",
-        "--no-host-embed",     "--moe-topk",                  "--moe-token-alpha",
-        "--moe-adaptive-skip", "--url",                       "--spotlight-url",
-        "--write",             "--force",                     "--prompt",
-        "--duration",          "--steps",                     "--guidance",
-        "--seed",              "--scheduler",                 "--format",
-        "--codec",             "--encode-backend",
+        "-h",                    "--help",                   "--model",
+        "--revision",            "--cache-dir",              "--hf-token",
+        "--offline",             "--tokenizer",              "--gpus",
+        "--tp",                  "--pp",                     "--pp-splits",
+        "--arch",                "--backend",                "--cpu-isa",
+        "--cpu-threads",         "--hsaco-dir",              "--sdma",
+        "--no-sdma",             "--decode-qos",             "--p2p",
+        "--wmma",                "--no-wmma",                "--host",
+        "--port",                "--served-model-name",      "--max-seq-len",
+        "--max-active-seqs",     "--kv-cache",               "--moe-act",
+        "--kv-resident",         "--kv-host-tokens",         "--kv-o1",
+        "--kv-o1-budget",        "--gpu-memory-utilization", "--ram-budget-mb",
+        "--moe-offload-pct",     "--spill-dir",              "--moe-ssd-cache",
+        "--nvme-offload",        "--speculator",             "--spec-suffix",
+        "--mtp-steps",           "--no-vision",              "--lm-head-i8",
+        "--spotlight",           "--spotlight-head",         "--allow-no-engram",
+        "--mtp-model",           "--dflash2-model",          "--solospec-adapter",
+        "--solospec-lossy-topk", "--solospec-litetree",      "--solospec-block",
+        "--prune-safetensors",   "--iters",                  "--ref",
+        "--prefill-len",         "--prefill-chunk",          "--golden-dir",
+        "--vision-golden-dir",   "--video-golden-dir",       "--audio-golden-dir",
+        "--speech-golden-dir",   "--profile",                "--autotune",
+        "--tune-cache-dir",      "--base",                   "--quant",
+        "--text",                "--max-tokens",             "--out",
+        "--target-bpw",          "--activation",             "--gate-tier",
+        "--bootstrap",           "--min-tokens",             "--steer-file",
+        "--steer-alpha",         "--steer-layers",           "--steer-allow-hook-mismatch",
+        "--host-embed",          "--no-host-embed",          "--moe-topk",
+        "--moe-token-alpha",     "--moe-adaptive-skip",      "--url",
+        "--spotlight-url",       "--write",                  "--force",
+        "--prompt",              "--duration",               "--steps",
+        "--guidance",            "--seed",                   "--scheduler",
+        "--format",              "--codec",                  "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -2965,9 +2968,9 @@ test "hix2 music CLI parsing and validation" {
     {
         var c = CliConfig{};
         const argv = [_][]const u8{
-            "music", "--model", "/tmp/ace", "--prompt", "lo-fi synth", "--out", "/tmp/out.wav",
-            "--duration", "0.5", "--steps", "4", "--guidance", "2.5", "--seed", "123",
-            "--scheduler", "heun", "--format", "f32",
+            "music",      "--model",     "/tmp/ace", "--prompt", "lo-fi synth", "--out", "/tmp/out.wav",
+            "--duration", "0.5",         "--steps",  "4",        "--guidance",  "2.5",   "--seed",
+            "123",        "--scheduler", "heun",     "--format", "f32",
         };
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &dw);
@@ -3002,9 +3005,9 @@ test "hix2 video CLI parsing and validation" {
     {
         var c = CliConfig{};
         const argv = [_][]const u8{
-            "video", "--model", "/tmp/h3", "--prompt", "drone over fjord", "--out", "/tmp/out.y4m",
-            "--steps", "4", "--guidance", "3.0", "--seed", "77",
-            "--scheduler", "heun", "--codec", "hevc", "--encode-backend", "vcn_enc",
+            "video",   "--model", "/tmp/h3",    "--prompt",         "drone over fjord", "--out", "/tmp/out.y4m",
+            "--steps", "4",       "--guidance", "3.0",              "--seed",           "77",    "--scheduler",
+            "heun",    "--codec", "hevc",       "--encode-backend", "vcn_enc",
         };
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &dw);

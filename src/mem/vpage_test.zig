@@ -66,20 +66,18 @@ pub fn runTestVPage(
         const dir_z = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
         if (dir_z) |dz| {
             @memcpy(dz, tmp_dir);
-            _ = linux.rmdir(dz.ptr);
+            util.common.rmdirZ(dz.ptr);
             allocator.free(dz);
         }
         allocator.free(tmp_dir);
     }
     const disk_path = try std.fmt.allocPrintSentinel(allocator, "{s}/spill.bin", .{tmp_dir}, 0);
     defer {
-        _ = linux.unlink(disk_path.ptr);
+        util.common.unlinkZ(disk_path.ptr);
         allocator.free(disk_path);
     }
-    const fd_rc = linux.open(disk_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
-    const disk_fd: linux.fd_t = @intCast(fd_rc);
-    defer _ = linux.close(disk_fd);
+    const disk_fd = try util.common.openFd(disk_path.ptr, .rdwr_creat_trunc, 0o600);
+    defer util.common.closeFd(disk_fd);
 
     const page_bytes: usize = 256 * 1024;
     const num_pages: usize = 32;

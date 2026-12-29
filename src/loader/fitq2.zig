@@ -13,6 +13,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const abi = @import("abi");
 const fitq = @import("fitq.zig");
 const fwht_host = @import("fwht_host.zig");
+const common = @import("util").common;
 
 const is_linux = builtin.os.tag == .linux;
 const linux = if (is_linux) std.os.linux else struct {};
@@ -1358,15 +1359,8 @@ pub const ShardFile = struct {
         const fst = try file.stat(io);
         if (fst.size < 8) return error.BadShards;
         const fsize = std.math.cast(usize, fst.size) orelse return error.BadShards;
-        const mapped = try std.posix.mmap(
-            null,
-            fsize,
-            .{ .READ = true },
-            .{ .TYPE = .PRIVATE },
-            file.handle,
-            0,
-        );
-        errdefer std.posix.munmap(mapped);
+        const mapped = try common.mmapReadPrivate(file.handle, fsize);
+        errdefer common.munmapSlice(mapped);
         const hdr_len = std.mem.readInt(u64, mapped[0..8], .little);
         if (hdr_len > fst.size - 8 or hdr_len > max_manifest_bytes) return error.BadShards;
         const hdr_end: usize = @intCast(8 + hdr_len);
@@ -1376,7 +1370,7 @@ pub const ShardFile = struct {
 
     fn close(self: *ShardFile) void {
         self.header.deinit();
-        std.posix.munmap(self.mapped);
+        common.munmapSlice(self.mapped);
         self.* = undefined;
     }
 };
@@ -1438,24 +1432,7 @@ fn openFilePath(io: Io, path: []const u8) !Io.File {
 }
 
 fn preadExact(fd: std.posix.fd_t, dst: []u8, off: u64) !void {
-    var done: usize = 0;
-    while (done < dst.len) {
-        if (comptime is_linux) {
-            const rc = linux.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
-            const err = linux.errno(rc);
-            if (err == .INTR) continue;
-            if (err != .SUCCESS or rc == 0) return error.BadShards;
-            done += rc;
-        } else {
-            const rc = std.posix.system.pread(fd, dst[done..].ptr, dst.len - done, @intCast(off + done));
-            if (rc < 0) {
-                if (std.posix.errno(rc) == .INTR) continue;
-                return error.BadShards;
-            }
-            if (rc == 0) return error.BadShards;
-            done += @intCast(rc);
-        }
-    }
+    common.preadExactFd(fd, dst, off) catch return error.BadShards;
 }
 
 fn parseShardHeader(gpa: Allocator, hdr_bytes: []const u8, file_size: u64, data_offset: u64) !ShardHeader {

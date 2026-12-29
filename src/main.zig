@@ -304,7 +304,8 @@ pub fn main(init: std.process.Init) !void {
     const em = init.environ_map;
     try cli_args.applyEnv(&cli, em);
 
-    var arg_it = std.process.Args.iterate(init.minimal.args);
+    var arg_it = try std.process.Args.iterateAllocator(init.minimal.args, allocator);
+    defer arg_it.deinit();
     _ = arg_it.next(); // argv[0]
     try cli_args.applyArgs(&cli, &arg_it, out);
     util_mod.env.setP2pModeOverride(cli.p2p_mode_opt);
@@ -317,7 +318,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (cli.command == .@"init-config") {
-        try cli_init_config.run(allocator, io, em.get("HOME"), .{
+        const home_opt = em.get("HOME") orelse if (comptime builtin.os.tag == .windows) em.get("USERPROFILE") else null;
+        try cli_init_config.run(allocator, io, home_opt, .{
             .target = cli.init_config_target.?,
             .url = cli.init_config_url,
             .model = cli.init_config_model,

@@ -242,7 +242,7 @@ pub fn normalizeQueueDepth(requested: u16) Error!u16 {
 // ---------------------------------------------------------------------------
 // Portable Direct / Coalesced `preadv(2)` Scatter-Gather Helper
 // ---------------------------------------------------------------------------
-fn callPreadvOnce(fd: util.common.Fd, iovs: []const std.posix.iovec, offset: u64) error{ Retry, ReadFailed }!usize {
+fn callPreadvOnce(fd: util.common.Fd, iovs: []const util.common.IoVec, offset: u64) error{ Retry, ReadFailed }!usize {
     if (offset > std.math.maxInt(i64)) return error.ReadFailed;
     if (comptime is_linux) {
         const rc = linux.preadv(fd, iovs.ptr, iovs.len, @intCast(offset));
@@ -251,6 +251,10 @@ fn callPreadvOnce(fd: util.common.Fd, iovs: []const std.posix.iovec, offset: u64
             .INTR, .AGAIN => error.Retry,
             else => error.ReadFailed,
         };
+    } else if (comptime builtin.os.tag == .windows) {
+        if (iovs.len == 0) return 0;
+        const first = iovs[0];
+        return util.common.preadSomeFd(fd, first.base[0..first.len], offset) catch return error.ReadFailed;
     } else {
         const rc = std.c.preadv(fd, iovs.ptr, @intCast(iovs.len), @intCast(offset));
         if (rc >= 0) return @intCast(rc);
@@ -264,14 +268,14 @@ fn callPreadvOnce(fd: util.common.Fd, iovs: []const std.posix.iovec, offset: u64
 /// Reads the exact total byte span described by `iovs` starting at `base_offset`
 /// using batched `preadv(2)` calls, transparently handling `EINTR`, `MAX_PREADV_IOV`
 /// chunking, partial reads, and returning `error.UnexpectedEof` on premature EOF.
-pub fn preadvExactFd(fd: util.common.Fd, iovs: []const std.posix.iovec, base_offset: u64) !usize {
+pub fn preadvExactFd(fd: util.common.Fd, iovs: []const util.common.IoVec, base_offset: u64) !usize {
     if (iovs.len == 0) return 0;
 
     var cur_off: u64 = base_offset;
     var total_read: usize = 0;
     var iov_idx: usize = 0;
     var within_off: usize = 0;
-    var scratch: [MAX_PREADV_IOV]std.posix.iovec = undefined;
+    var scratch: [MAX_PREADV_IOV]util.common.IoVec = undefined;
 
     while (iov_idx < iovs.len) {
         var n_vec: usize = 0;
@@ -406,7 +410,7 @@ pub const PosixPreadvBackend = struct {
         self.stats_val.reqs_submitted += reqs.len;
 
         var i: usize = 0;
-        var iovs: [MAX_PREADV_IOV]std.posix.iovec = undefined;
+        var iovs: [MAX_PREADV_IOV]util.common.IoVec = undefined;
         while (i < reqs.len) {
             const run_start_off = reqs[i].offset;
             var expected_end = run_start_off + reqs[i].dst.len;
@@ -507,7 +511,7 @@ pub const DirectAsyncBackend = struct {
     using_io_uring: bool = false,
     ring_flags: u32 = 0,
     ring: ?IoUringType = null,
-    reg_iovecs: []std.posix.iovec = &.{},
+    reg_iovecs: []util.common.IoVec = &.{},
     buffers_registered: bool = false,
     fallback: PosixPreadvBackend,
     pending_in_flight: usize = 0,
@@ -594,7 +598,7 @@ pub const DirectAsyncBackend = struct {
         }
 
         const n_chunks = (total_len + FIXED_CHUNK_BYTES - 1) / FIXED_CHUNK_BYTES;
-        const iovs = self.allocator.alloc(std.posix.iovec, n_chunks) catch return;
+        const iovs = self.allocator.alloc(util.common.IoVec, n_chunks) catch return;
         var pos: usize = 0;
         for (0..n_chunks) |i| {
             const take = @min(total_len - pos, FIXED_CHUNK_BYTES);
@@ -654,7 +658,7 @@ pub const DirectAsyncBackend = struct {
             }
             for (reqs, 0..) |req, idx| {
                 if (self.findRegisteredChunk(req.dst.ptr, req.dst.len)) |buf_idx| {
-                    var iov = std.posix.iovec{ .base = req.dst.ptr, .len = req.dst.len };
+                    var iov = util.common.IoVec{ .base = req.dst.ptr, .len = req.dst.len };
                     _ = try r.read_fixed(@intCast(idx), fd, &iov, req.offset, buf_idx);
                     self.stats_val.uring_fixed_ops += 1;
                 } else {

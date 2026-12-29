@@ -14,8 +14,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const common = @import("util").common;
 
 const is_linux = builtin.os.tag == .linux;
+const is_windows = builtin.os.tag == .windows;
 const linux = if (is_linux) std.os.linux else struct {};
 const IoUringType = if (is_linux) linux.IoUring else void;
 
@@ -569,21 +571,24 @@ pub const DirectReadRing = struct {
 // ---------------------------------------------------------------------------
 // OS-Facing Runner: Linux `io_uring` + Portable Non-Linux `pread` Fallback
 // ---------------------------------------------------------------------------
-pub const Fd = if (is_linux) linux.fd_t else std.c.fd_t;
+pub const Fd = common.Fd;
 
 fn posixPreadRes(fd: Fd, ptr: [*]u8, len: usize, offset: u64) i32 {
     if (comptime is_linux) {
         const rc = linux.pread(fd, ptr, len, @intCast(offset));
         const e = linux.errno(rc);
         if (e == .SUCCESS) return @intCast(@min(rc, @as(usize, std.math.maxInt(i32))));
-        return -@as(i32, @intCast(@intFromEnum(e)));
+        return -@as(i32, @intCast(@backingInt(e)));
+    } else if (comptime is_windows) {
+        const n = common.preadSomeFd(fd, ptr[0..len], offset) catch return -5;
+        return @intCast(@min(n, @as(usize, std.math.maxInt(i32))));
     } else {
         const rc = std.c.pread(fd, ptr, len, @intCast(offset));
         if (rc >= 0) return @intCast(@min(@as(usize, @intCast(rc)), @as(usize, std.math.maxInt(i32))));
         const e = std.c.errno(rc);
         if (e == .INTR) return -ERRNO_EINTR;
         if (e == .AGAIN) return -ERRNO_EAGAIN;
-        return -@as(i32, @intCast(@intFromEnum(e)));
+        return -@as(i32, @intCast(@backingInt(e)));
     }
 }
 
@@ -1055,37 +1060,11 @@ test "NvmeUringRunner end-to-end aligned read round-trip with backpressure" {
         @memset(src[p * PAGE_SIZE .. (p + 1) * PAGE_SIZE], @intCast((p * 7 + 3) & 0xFF));
     }
 
-    const wfd = blk: {
-        if (comptime is_linux) {
-            const flags: linux.O = .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
-            const rc = linux.open(path_z.ptr, flags, 0o600);
-            if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
-            break :blk @as(Fd, @intCast(rc));
-        } else {
-            const rc = std.c.open(path_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
-            if (rc < 0) return error.OpenFailed;
-            break :blk @as(Fd, @intCast(rc));
-        }
-    };
-    defer {
-        if (comptime is_linux) _ = linux.close(wfd) else _ = std.c.close(wfd);
-    }
+    const wfd = try common.openFd(path_z.ptr, .rdwr_creat_trunc, 0o600);
+    defer common.closeFd(wfd);
 
     // Write fixture sequentially.
-    var written: usize = 0;
-    while (written < src.len) {
-        const rc = if (comptime is_linux)
-            linux.write(wfd, src.ptr + written, src.len - written)
-        else
-            std.c.write(wfd, src.ptr + written, src.len - written);
-        if (comptime is_linux) {
-            if (linux.errno(rc) != .SUCCESS) return error.WriteFailed;
-            written += rc;
-        } else {
-            if (rc <= 0) return error.WriteFailed;
-            written += @intCast(rc);
-        }
-    }
+    try common.writeAllFd(wfd, src);
 
     // Reopen read-only (best-effort O_DIRECT on Linux, buffered fallback if tmpfs rejects it).
     const rfd = blk: {
@@ -1093,19 +1072,10 @@ test "NvmeUringRunner end-to-end aligned read round-trip with backpressure" {
             const direct_flags: linux.O = .{ .ACCMODE = .RDONLY, .DIRECT = true, .CLOEXEC = true };
             const rc_d = linux.open(path_z.ptr, direct_flags, 0);
             if (linux.errno(rc_d) == .SUCCESS) break :blk @as(Fd, @intCast(rc_d));
-            const buf_flags: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
-            const rc_b = linux.open(path_z.ptr, buf_flags, 0);
-            if (linux.errno(rc_b) != .SUCCESS) return error.OpenFailed;
-            break :blk @as(Fd, @intCast(rc_b));
-        } else {
-            const rc = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
-            if (rc < 0) return error.OpenFailed;
-            break :blk @as(Fd, @intCast(rc));
         }
+        break :blk try common.openFd(path_z.ptr, .read, 0);
     };
-    defer {
-        if (comptime is_linux) _ = linux.close(rfd) else _ = std.c.close(rfd);
-    }
+    defer common.closeFd(rfd);
 
     var runner = NvmeUringRunner.init(.{ .queue_depth = 64, .direct_io = true });
     defer runner.deinit();

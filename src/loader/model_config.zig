@@ -128,6 +128,7 @@ pub const KvLatentFormat = enum(u8) {
 pub const ChatTemplateKind = enum {
     inkling2,
     chatml,
+    qwen4,
     lfm3,
     mistral5,
     muse_glimmer,
@@ -802,7 +803,7 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
         },
         .qwen4_moe => .{
             .arch = .qwen4_moe,
-            .chat_template = .chatml,
+            .chat_template = .qwen4,
             .final_logit_softcapping = 0.0,
             .mlp_gate_softcap = 0.0,
             .mlp_up_softcap = 0.0,
@@ -2444,7 +2445,7 @@ test "parseConfigJson extracts Qwen4-35B-A3B geometry, multi-EOS, and HI2 v5.0 c
     try std.testing.expectEqual(@as(u32, 5), mc.quant_version);
     try std.testing.expectEqual(@as(u16, 256), mc.hi2_rot_in);
     try std.testing.expectEqual(@as(u16, 128), mc.hi2_rot_out);
-    try std.testing.expectEqual(ChatTemplateKind.chatml, mc.chat_template);
+    try std.testing.expectEqual(ChatTemplateKind.qwen4, mc.chat_template);
     try std.testing.expectEqual(@as(u32, 10), @popCount(mc.full_attn_layer_mask));
     try std.testing.expectEqual(@as(u32, 256), mc.n_routed_experts);
     try std.testing.expectEqual(@as(u32, 512), mc.intermediate_size);

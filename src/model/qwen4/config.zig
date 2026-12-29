@@ -53,7 +53,7 @@ pub fn defaultModelConfig() model_config.ModelConfig {
         .arch = .qwen4_moe,
         .quant_format = .hi2_v5_0,
         .quant_version = 5,
-        .chat_template = .chatml,
+        .chat_template = .qwen4,
         .vocab_size = Qwen4Defaults.vocab_size,
         .padded_vocab_size = Qwen4Defaults.vocab_size,
         .max_position_embeddings = Qwen4Defaults.max_position_embeddings,

@@ -264,6 +264,7 @@ pub const ParsedApiRequest = struct {
     stop_sequences: [][]u8 = &.{},
     response_format: ResponseFormat = .{},
     tool_choice_constraint: ToolChoiceConstraint = .{},
+    tool_schemas: []tool_calls_mod.ToolSchema = &.{},
 
     pub fn hasDecodeConstraint(self: *const ParsedApiRequest) bool {
         return grammar_mask.shouldActivate(self.response_format.kind) or
@@ -287,6 +288,8 @@ pub const ParsedApiRequest = struct {
         if (self.stop_sequences.len > 0) self.allocator.free(self.stop_sequences);
         self.response_format.deinit(self.allocator);
         self.tool_choice_constraint.deinit(self.allocator);
+        tool_calls_mod.freeToolSchemas(self.allocator, self.tool_schemas);
+        self.tool_schemas = &.{};
         for (self.images) |*img| img.deinit();
         self.allocator.free(self.images);
     }
@@ -819,7 +822,7 @@ fn appendReasoningHistory(allocator: std.mem.Allocator, prompt: *std.ArrayList(u
             try prompt.appendSlice(allocator, text);
             try prompt.appendSlice(allocator, "[/THINK]");
         },
-        .chatml, .lfm3, .deepseek41 => {
+        .chatml, .qwen4, .lfm3, .deepseek41 => {
             try prompt.appendSlice(allocator, "<think>");
             try prompt.appendSlice(allocator, text);
             try prompt.appendSlice(allocator, "</think>");
@@ -1038,7 +1041,7 @@ fn appendChatTurnWithTools(
         }
         return;
     }
-    if (std.mem.eql(u8, role, "tool") and (opts.template == .chatml or opts.template == .lfm3)) {
+    if (std.mem.eql(u8, role, "tool") and (opts.template == .chatml or opts.template == .qwen4 or opts.template == .lfm3)) {
         try tool_calls_mod.appendToolResultOpen(allocator, prompt, opts.template, tool_name);
         if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
         try tool_calls_mod.appendToolResultClose(allocator, prompt, opts.template);
@@ -1072,19 +1075,23 @@ fn appendChatTurnWithTools(
     }
     const start_tag = switch (opts.template) {
         .inkling2 => "<|start|>",
-        .chatml, .lfm3 => "<|im_start|>",
+        .chatml, .qwen4, .lfm3 => "<|im_start|>",
         .mistral5, .muse_glimmer, .deepseek41, .hy41 => unreachable,
     };
     const end_tag = switch (opts.template) {
         .inkling2 => "<|end|>\n",
-        .chatml, .lfm3 => "<|im_end|>\n",
+        .chatml, .qwen4, .lfm3 => "<|im_end|>\n",
         .mistral5, .muse_glimmer, .deepseek41, .hy41 => unreachable,
     };
     try prompt.appendSlice(allocator, start_tag);
-    try prompt.appendSlice(allocator, role);
+    try prompt.appendSlice(allocator, if (opts.template == .qwen4 and std.mem.eql(u8, role, "developer")) "system" else role);
     try prompt.append(allocator, '\n');
     if (std.mem.eql(u8, role, "assistant")) {
-        if (reasoning_text) |rt| try appendReasoningHistory(allocator, prompt, opts.template, rt);
+        if (opts.template == .qwen4) {
+            try prompt.appendSlice(allocator, "<think>");
+            if (reasoning_text) |rt| try prompt.appendSlice(allocator, std.mem.trim(u8, rt, " \t\r\n"));
+            try prompt.appendSlice(allocator, "</think>");
+        } else if (reasoning_text) |rt| try appendReasoningHistory(allocator, prompt, opts.template, rt);
     }
     if (content_val) |cv| {
         try appendContentValue(allocator, cv, prompt, images, opts);
@@ -1116,6 +1123,25 @@ fn appendMistralModelSettings(allocator: std.mem.Allocator, prompt: *std.ArrayLi
     try prompt.appendSlice(allocator, "\"}[/MODEL_SETTINGS]");
 }
 
+fn qwen4EffortStr(enable_thinking: ?bool, effort: ?ReasoningEffort) []const u8 {
+    if (enable_thinking) |et| {
+        if (!et) return "off";
+        if (effort) |ef| return switch (ef) {
+            .low => "low",
+            .xhigh, .max => "xhigh",
+            else => "high",
+        };
+        return "high";
+    }
+    if (effort) |ef| return switch (ef) {
+        .none, .minimal => "off",
+        .low => "low",
+        .xhigh, .max => "xhigh",
+        .medium, .high => "high",
+    };
+    return "high";
+}
+
 fn appendChatAssistantPrefixOpts(
     allocator: std.mem.Allocator,
     prompt: *std.ArrayList(u8),
@@ -1128,6 +1154,13 @@ fn appendChatAssistantPrefixOpts(
         .chatml => {
             try prompt.appendSlice(allocator, "<|im_start|>assistant\n");
             if (enable_thinking) |et| try prompt.appendSlice(allocator, if (et) "<think>" else "<think></think>");
+        },
+        .qwen4 => {
+            if (enable_thinking != null and !enable_thinking.?) {
+                try prompt.appendSlice(allocator, "<|im_start|>assistant\n<think></think>");
+            } else {
+                try prompt.appendSlice(allocator, "<|im_start|>assistant\n<think>");
+            }
         },
         .lfm3 => {
             if (enable_thinking) |et| {
@@ -1404,7 +1437,7 @@ pub fn parseApiRequestWithOpts(
                         mistral_thinking_disabled = true;
                     },
                 },
-                .chatml, .lfm3, .deepseek41, .hy41 => {
+                .chatml, .qwen4, .lfm3, .deepseek41, .hy41 => {
                     if (enable_thinking_opt == null) {
                         enable_thinking_opt = (parsed_effort != .none and parsed_effort != .minimal);
                     }
@@ -1556,7 +1589,17 @@ pub fn parseApiRequestWithOpts(
                 const rv = msgs_slice[0].object.get("role") orelse break :blk false;
                 break :blk rv == .string and (std.mem.eql(u8, rv.string, "system") or std.mem.eql(u8, rv.string, "developer"));
             };
-            if (active_tools) |tv| {
+            if (template == .qwen4) {
+                try prompt.appendSlice(allocator, "<|im_start|>system\nReasoning effort is set to ");
+                try prompt.appendSlice(allocator, qwen4EffortStr(enable_thinking_opt, reasoning_effort_opt));
+                try prompt.append(allocator, '.');
+                if (active_tools) |tv| {
+                    try prompt.appendSlice(allocator, "\n\n");
+                    try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .qwen4, tv, tool_choice_hint);
+                    tools_emitted = true;
+                }
+                try prompt.appendSlice(allocator, "<|im_end|>\n");
+            } else if (active_tools) |tv| {
                 if (template == .inkling2) {
                     try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .inkling2, tv, tool_choice_hint);
                     tools_emitted = true;
@@ -1793,7 +1836,17 @@ pub fn parseApiRequestWithOpts(
                 const rv = msgs_slice[0].object.get("role") orelse break :blk false;
                 break :blk rv == .string and (std.mem.eql(u8, rv.string, "system") or std.mem.eql(u8, rv.string, "developer"));
             };
-            if (active_tools) |tv| {
+            if (template == .qwen4) {
+                try prompt.appendSlice(allocator, "<|im_start|>system\nReasoning effort is set to ");
+                try prompt.appendSlice(allocator, qwen4EffortStr(enable_thinking_opt, reasoning_effort_opt));
+                try prompt.append(allocator, '.');
+                if (active_tools) |tv| {
+                    try prompt.appendSlice(allocator, "\n\n");
+                    try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .qwen4, tv, tool_choice_hint);
+                    tools_emitted = true;
+                }
+                try prompt.appendSlice(allocator, "<|im_end|>\n");
+            } else if (active_tools) |tv| {
                 if (template == .inkling2) {
                     try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .inkling2, tv, tool_choice_hint);
                     tools_emitted = true;
@@ -1929,6 +1982,16 @@ pub fn parseApiRequestWithOpts(
                 } else {
                     try prompt.appendSlice(allocator, muse_glimmer_default_system_turn);
                 }
+            } else if (template == .qwen4) {
+                try prompt.appendSlice(allocator, "<|im_start|>system\nReasoning effort is set to ");
+                try prompt.appendSlice(allocator, qwen4EffortStr(enable_thinking_opt, reasoning_effort_opt));
+                try prompt.append(allocator, '.');
+                if (active_tools) |tv| {
+                    try prompt.appendSlice(allocator, "\n\n");
+                    try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .qwen4, tv, tool_choice_hint);
+                }
+                try prompt.appendSlice(allocator, "<|im_end|>\n");
+                if (sys_v) |sv| try appendChatTurnWithTools(allocator, &prompt, "system", sv, &images, opts, null, null, "", structured_tools);
             } else if (template == .chatml or template == .lfm3) {
                 if (sys_v != null or active_tools != null) {
                     try prompt.appendSlice(allocator, "<|im_start|>system\n");
@@ -1994,6 +2057,12 @@ pub fn parseApiRequestWithOpts(
         else => {},
     }
 
+    const tool_schemas: []tool_calls_mod.ToolSchema = if (active_tools) |tv|
+        try tool_calls_mod.extractToolSchemas(allocator, tv)
+    else
+        &.{};
+    errdefer tool_calls_mod.freeToolSchemas(allocator, tool_schemas);
+
     if (template == .lfm3) try video_group.group(allocator, &prompt, &images);
     return .{
         .allocator = allocator,
@@ -2012,6 +2081,7 @@ pub fn parseApiRequestWithOpts(
         .stop_sequences = stop_sequences,
         .response_format = response_format,
         .tool_choice_constraint = tool_choice_constraint,
+        .tool_schemas = tool_schemas,
     };
 }
 
@@ -4413,7 +4483,7 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
         \\{"model":"m","stream":true,"thinking":{"type":"enabled"},"tools":[{"name":"bash","description":"Run shell","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],"messages":[{"role":"user","content":"uname"},{"role":"assistant","content":[{"type":"thinking","thinking":"check os"},{"type":"tool_use","id":"tu1","name":"bash","input":{"command":"uname -a"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"Linux"}]}]}
     ;
 
-    const templates = [_]ChatTemplate{ .mistral5, .chatml, .lfm3, .deepseek41, .muse_glimmer, .inkling2, .hy41 };
+    const templates = [_]ChatTemplate{ .mistral5, .chatml, .qwen4, .lfm3, .deepseek41, .muse_glimmer, .inkling2, .hy41 };
     for (templates) |tpl| {
         var oai_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "m", tpl);
         defer oai_req.deinit();
@@ -4442,6 +4512,13 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
                 try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<tools>") != null);
                 try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<function=bash>") != null);
                 try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|im_start|>user\n<tool_response>") != null);
+            },
+            .qwen4 => {
+                try std.testing.expect(std.mem.startsWith(u8, oai_req.prompt_text, "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query."));
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<tools>") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<function=bash>") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|im_start|>tool\nLinux\n<|im_end|>\n") != null);
+                try std.testing.expect(std.mem.endsWith(u8, oai_req.prompt_text, "<|im_start|>assistant\n<think>"));
             },
             .lfm3 => {
                 try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<tools>") != null);
@@ -4790,4 +4867,29 @@ test "Commit 4: tool_choice constraints and buildDecodeConstraint produce active
     try std.testing.expect(allowed >= 1);
     try std.testing.expect(std.math.isFinite(logits[0])); // `{` allowed at start of JSON object
     try std.testing.expect(!std.math.isFinite(logits[1])); // `x` masked out
+}
+
+test "qwen4 official chat_template.jinja header, tool rendering, and effort mapping" {
+    const alloc = std.testing.allocator;
+    const body =
+        \\{"model":"qwen4","enable_thinking":false,"tools":[{"type":"function","function":{"name":"math.factorial","description":"Compute factorial","parameters":{"type":"object","properties":{"number":{"type":"integer"}}}}}],"messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"5!"}]}
+    ;
+    var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", body, "qwen4", .qwen4);
+    defer req.deinit();
+    try std.testing.expectEqual(@as(usize, 1), req.tool_schemas.len);
+    try std.testing.expectEqual(tool_calls_mod.ParamSchemaType.integer, tool_calls_mod.lookupParamSchemaType(req.tool_schemas, "math.factorial", "number"));
+    try std.testing.expect(std.mem.startsWith(u8, req.prompt_text, "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query."));
+    try std.testing.expect(std.mem.indexOf(u8, req.prompt_text, "<|im_end|>\n<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\n5!<|im_end|>\n<|im_start|>assistant\n<think></think>") != null);
+
+    // enable_thinking=true with reasoning_effort=low -> effort=low + open <think>
+    const body_low = "{\"model\":\"qwen4\",\"enable_thinking\":true,\"reasoning_effort\":\"low\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    var req_low = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", body_low, "qwen4", .qwen4);
+    defer req_low.deinit();
+    try std.testing.expectEqualStrings("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>", req_low.prompt_text);
+
+    // default (unset) -> effort=high + open <think>
+    const body_def = "{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    var req_def = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", body_def, "qwen4", .qwen4);
+    defer req_def.deinit();
+    try std.testing.expectEqualStrings("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>", req_def.prompt_text);
 }

@@ -93,6 +93,7 @@ pub fn decodeSpotlightBodyWithLimit(
 pub const PromptTemplate = enum {
     inkling2,
     chatml,
+    qwen4,
     lfm3,
     mistral5,
     muse_glimmer,
@@ -103,6 +104,7 @@ pub const PromptTemplate = enum {
         return switch (tpl) {
             .inkling2 => .inkling2,
             .chatml => .chatml,
+            .qwen4 => .qwen4,
             .lfm3 => .lfm3,
             .mistral5 => .mistral5,
             .muse_glimmer => .muse_glimmer,
@@ -880,6 +882,7 @@ fn appendPromptBoilerplate(
         switch (template) {
             .inkling2 => try prompt.appendSlice(allocator, "<|start|>user\n"),
             .chatml => try prompt.appendSlice(allocator, "<|im_start|>user\n"),
+            .qwen4 => try prompt.appendSlice(allocator, "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n"),
             .lfm3 => try prompt.appendSlice(allocator, "<|startoftext|><|im_start|>user\n"),
             .mistral5 => try prompt.appendSlice(allocator, "<s>[INST]"),
             .muse_glimmer => try prompt.appendSlice(allocator, "<|begin_of_text|><|start|>user<|message|>"),
@@ -890,6 +893,7 @@ fn appendPromptBoilerplate(
         switch (template) {
             .inkling2 => try prompt.appendSlice(allocator, "<|end|>\n<|start|>assistant\n"),
             .chatml => try prompt.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n"),
+            .qwen4 => try prompt.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n<think>"),
             .lfm3 => try prompt.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n<think></think>"),
             .mistral5 => try prompt.appendSlice(allocator, "[/INST]"),
             .muse_glimmer => try prompt.appendSlice(allocator, "<|eot|><|start|>assistant to=user<|message|>"),

@@ -1894,6 +1894,8 @@ pub const IoUringHttpServer = struct {
                 c.native_stream = if (c.native_protocol) blk: {
                     var ns = tool_calls_mod.NativeStream.init(self.allocator, self.chat_template, c.allow_native_tools, req.prompt_text, !c.stream);
                     ns.stream_tool_deltas = c.stream and c.allow_native_tools;
+                    ns.tool_schemas = req.tool_schemas;
+                    req.tool_schemas = &.{};
                     break :blk ns;
                 } else .{};
                 c.reasoning_acc.clearRetainingCapacity();

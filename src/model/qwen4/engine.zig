@@ -4910,7 +4910,7 @@ pub const Qwen4Engine = struct {
         return .{
             .arch = .qwen4_moe,
             .quant_format = self.w.mc.quant_format,
-            .chat_template = .chatml,
+            .chat_template = .qwen4,
             .vocab_size = self.w.mc.vocab_size,
             .max_seq_len = self.cfg.max_seq_len,
             .is_real_weights = self.w.is_real_weights,

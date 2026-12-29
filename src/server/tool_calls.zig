@@ -40,7 +40,7 @@ pub const Protocol = enum {
     pub fn fromTemplate(tpl: ChatTemplate) Protocol {
         return switch (tpl) {
             .mistral5 => .mistral5,
-            .chatml, .lfm3 => .qwen_xml,
+            .chatml, .qwen4, .lfm3 => .qwen_xml,
             .deepseek41 => .dsml,
             .muse_glimmer => .muse_atem,
             .inkling2 => .inkling2,
@@ -118,7 +118,7 @@ pub fn isSpecialTokenAllowed(tpl: ChatTemplate, raw: []const u8) bool {
             std.mem.eql(u8, raw, mistral5_tools.args_marker) or
             std.mem.eql(u8, raw, reasoning.think_open) or
             std.mem.eql(u8, raw, reasoning.think_close),
-        .chatml, .lfm3 => std.mem.eql(u8, raw, qwen_think_open) or
+        .chatml, .qwen4, .lfm3 => std.mem.eql(u8, raw, qwen_think_open) or
             std.mem.eql(u8, raw, qwen_think_close) or
             std.mem.eql(u8, raw, qwen_tool_open) or
             std.mem.eql(u8, raw, qwen_tool_close),
@@ -353,6 +353,23 @@ pub fn appendToolsDeclaration(
                 "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>",
             );
         },
+        .qwen4 => {
+            // Verbatim match to Qwen4's official `chat_template.jinja` `render_tools(tools)`.
+            try out.appendSlice(
+                allocator,
+                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+            );
+            for (tools.array.items) |t| {
+                const def = try extractToolDef(t);
+                try out.appendSlice(allocator, "{\"type\":\"function\",\"function\":");
+                try appendToolDefJson(allocator, out, def, false, false, true);
+                try out.appendSlice(allocator, "}\n");
+            }
+            try out.appendSlice(
+                allocator,
+                "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>",
+            );
+        },
         .lfm3 => {
             // Matches LiquidAI/d1-2B & LFM3 chat_template.jinja verbatim.
             try out.appendSlice(allocator, "<tools>\n");
@@ -583,8 +600,8 @@ pub fn appendToolCallHistory(
         defer nc.deinit();
         switch (tpl) {
             .mistral5 => unreachable,
-            .chatml, .lfm3 => {
-                if (i != 0) try out.appendSlice(allocator, if (tpl == .lfm3) "\n\n" else "\n");
+            .chatml, .qwen4, .lfm3 => {
+                if (i != 0) try out.appendSlice(allocator, if (tpl == .lfm3) "\n\n" else if (tpl == .qwen4) "" else "\n");
                 try out.appendSlice(allocator, "<tool_call>\n<function=");
                 try out.appendSlice(allocator, nc.name);
                 try out.appendSlice(allocator, ">\n");
@@ -688,6 +705,7 @@ pub fn appendToolResultOpen(allocator: std.mem.Allocator, out: *std.ArrayList(u8
     switch (tpl) {
         .mistral5 => try out.appendSlice(allocator, "[TOOL_RESULTS]"),
         .chatml => try out.appendSlice(allocator, "<|im_start|>user\n<tool_response>\n"),
+        .qwen4 => try out.appendSlice(allocator, "<|im_start|>tool\n"),
         .lfm3 => try out.appendSlice(allocator, "<|im_start|>tool\n<tool_response>\n"),
         .deepseek41 => try out.appendSlice(allocator, "<｜tool▁output▁begin｜>"),
         .muse_glimmer => {
@@ -710,6 +728,7 @@ pub fn appendToolResultClose(allocator: std.mem.Allocator, out: *std.ArrayList(u
     switch (tpl) {
         .mistral5 => try out.appendSlice(allocator, "[/TOOL_RESULTS]"),
         .chatml => try out.appendSlice(allocator, "\n</tool_response>\n<|im_end|>\n"),
+        .qwen4 => try out.appendSlice(allocator, "\n<|im_end|>\n"),
         .lfm3 => try out.appendSlice(allocator, "\n</tool_response><|im_end|>\n"),
         .deepseek41 => try out.appendSlice(allocator, "<｜tool▁output▁end｜>"),
         .muse_glimmer => try out.appendSlice(allocator, "\n</tool_output><|eot|>"),
@@ -777,10 +796,418 @@ fn dupEnvelopeArgsJson(
     };
 }
 
+/// JSON-Schema parameter types inferred from OpenAI tool declarations (matching `qwen4_detector.py`).
+pub const ParamSchemaType = enum {
+    unknown,
+    string,
+    integer,
+    number,
+    boolean,
+    object,
+    array,
+    null_type,
+};
+
+pub const ParamSchema = struct {
+    name: []u8,
+    kind: ParamSchemaType,
+};
+
+pub const ToolSchema = struct {
+    name: []u8,
+    params: []ParamSchema,
+};
+
+pub fn freeToolSchemas(allocator: std.mem.Allocator, schemas: []ToolSchema) void {
+    for (schemas) |ts| {
+        allocator.free(ts.name);
+        for (ts.params) |ps| allocator.free(ps.name);
+        if (ts.params.len > 0) allocator.free(ts.params);
+    }
+    if (schemas.len > 0) allocator.free(schemas);
+}
+
+fn parseSchemaTypeName(s: []const u8) ParamSchemaType {
+    if (std.ascii.eqlIgnoreCase(s, "string")) return .string;
+    if (std.ascii.eqlIgnoreCase(s, "integer")) return .integer;
+    if (std.ascii.eqlIgnoreCase(s, "number") or std.ascii.eqlIgnoreCase(s, "float")) return .number;
+    if (std.ascii.eqlIgnoreCase(s, "boolean") or std.ascii.eqlIgnoreCase(s, "bool")) return .boolean;
+    if (std.ascii.eqlIgnoreCase(s, "object") or std.ascii.eqlIgnoreCase(s, "dict")) return .object;
+    if (std.ascii.eqlIgnoreCase(s, "array") or std.ascii.eqlIgnoreCase(s, "list")) return .array;
+    if (std.ascii.eqlIgnoreCase(s, "null")) return .null_type;
+    return .unknown;
+}
+
+/// Mirrors `qwen4_detector.py::_schema_type`.
+pub fn inferSchemaType(schema: std.json.Value) ParamSchemaType {
+    const obj = switch (schema) {
+        .object => |o| o,
+        else => return .unknown,
+    };
+    if (obj.get("type")) |tv| {
+        switch (tv) {
+            .string => |s| {
+                const st = parseSchemaTypeName(s);
+                if (st != .unknown) return st;
+            },
+            .array => |arr| {
+                for (arr.items) |item| {
+                    if (item == .string and !std.ascii.eqlIgnoreCase(item.string, "null")) {
+                        const st = parseSchemaTypeName(item.string);
+                        if (st != .unknown) return st;
+                    }
+                }
+                if (arr.items.len > 0) return .null_type;
+            },
+            else => {},
+        }
+    }
+    for ([_][]const u8{ "anyOf", "oneOf" }) |uk| {
+        if (obj.get(uk)) |uv| {
+            if (uv == .array) {
+                for (uv.array.items) |choice| {
+                    const st = inferSchemaType(choice);
+                    if (st != .unknown and st != .null_type) return st;
+                }
+            }
+        }
+    }
+    if (obj.get("properties") != null) return .object;
+    if (obj.get("items") != null) return .array;
+    if (obj.get("enum")) |ev| {
+        if (ev == .array) {
+            var seen_non_null = false;
+            var all_str = true;
+            var all_bool = true;
+            var all_int = true;
+            var all_num = true;
+            for (ev.array.items) |item| {
+                if (item == .null) continue;
+                seen_non_null = true;
+                switch (item) {
+                    .string => {
+                        all_bool = false;
+                        all_int = false;
+                        all_num = false;
+                    },
+                    .bool => {
+                        all_str = false;
+                        all_int = false;
+                        all_num = false;
+                    },
+                    .integer => {
+                        all_str = false;
+                        all_bool = false;
+                    },
+                    .float => {
+                        all_str = false;
+                        all_bool = false;
+                        all_int = false;
+                    },
+                    .number_string => |ns| {
+                        all_str = false;
+                        all_bool = false;
+                        if (std.fmt.parseInt(i64, ns, 10) == error.InvalidCharacter) all_int = false;
+                    },
+                    else => {
+                        all_str = false;
+                        all_bool = false;
+                        all_int = false;
+                        all_num = false;
+                    },
+                }
+            }
+            if (!seen_non_null) return .null_type;
+            if (all_str) return .string;
+            if (all_bool) return .boolean;
+            if (all_int) return .integer;
+            if (all_num) return .number;
+        }
+    }
+    return .unknown;
+}
+
+/// Extracts parameter JSON-Schema types from an OpenAI/Anthropic `tools` array.
+pub fn extractToolSchemas(allocator: std.mem.Allocator, tools: std.json.Value) ![]ToolSchema {
+    if (tools != .array or tools.array.items.len == 0) return &.{};
+    var out = std.ArrayList(ToolSchema).empty;
+    errdefer freeToolSchemas(allocator, out.items);
+    for (tools.array.items) |t| {
+        const def = extractToolDef(t) catch continue;
+        var params = std.ArrayList(ParamSchema).empty;
+        errdefer {
+            for (params.items) |ps| allocator.free(ps.name);
+            params.deinit(allocator);
+        }
+        if (def.parameters) |pv| {
+            if (pv == .object) {
+                if (pv.object.get("properties")) |props_v| {
+                    if (props_v == .object) {
+                        var it = props_v.object.iterator();
+                        while (it.next()) |e| {
+                            const kind = inferSchemaType(e.value_ptr.*);
+                            const pname = try allocator.dupe(u8, e.key_ptr.*);
+                            errdefer allocator.free(pname);
+                            try params.append(allocator, .{ .name = pname, .kind = kind });
+                        }
+                    }
+                }
+            }
+        }
+        const fname = try allocator.dupe(u8, def.name);
+        errdefer allocator.free(fname);
+        try out.append(allocator, .{ .name = fname, .params = try params.toOwnedSlice(allocator) });
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn lookupParamSchemaType(schemas: []const ToolSchema, fn_name: []const u8, param_name: []const u8) ParamSchemaType {
+    for (schemas) |ts| {
+        if (!std.mem.eql(u8, ts.name, fn_name)) continue;
+        for (ts.params) |ps| {
+            if (std.mem.eql(u8, ps.name, param_name)) return ps.kind;
+        }
+        return .unknown;
+    }
+    return .unknown;
+}
+
+/// Normalizes common Python-style literals (`True`/`False`/`None`, single-quoted
+/// containers like `['Friends']` or `{'a': True}`) to valid JSON when strict JSON fails.
+/// Returns owned slice on change, or null if input is unchanged/unrecognized.
+fn normalizePythonLiteral(allocator: std.mem.Allocator, trimmed: []const u8) !?[]u8 {
+    if (std.mem.eql(u8, trimmed, "True")) return try allocator.dupe(u8, "true");
+    if (std.mem.eql(u8, trimmed, "False")) return try allocator.dupe(u8, "false");
+    if (std.mem.eql(u8, trimmed, "None")) return try allocator.dupe(u8, "null");
+    if (trimmed.len < 2 or (trimmed[0] != '[' and trimmed[0] != '{')) return null;
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var changed = false;
+    var i: usize = 0;
+    var in_double = false;
+    var in_single = false;
+    while (i < trimmed.len) {
+        const c = trimmed[i];
+        if (in_double) {
+            try out.append(allocator, c);
+            if (c == '\\' and i + 1 < trimmed.len) {
+                i += 1;
+                try out.append(allocator, trimmed[i]);
+            } else if (c == '"') {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_single) {
+            if (c == '\\' and i + 1 < trimmed.len) {
+                const nxt = trimmed[i + 1];
+                if (nxt == '\'') {
+                    try out.append(allocator, '\'');
+                } else {
+                    try out.append(allocator, '\\');
+                    try out.append(allocator, nxt);
+                }
+                i += 2;
+                changed = true;
+                continue;
+            }
+            if (c == '\'') {
+                try out.append(allocator, '"');
+                in_single = false;
+                changed = true;
+            } else if (c == '"') {
+                try out.appendSlice(allocator, "\\\"");
+                changed = true;
+            } else {
+                try out.append(allocator, c);
+            }
+            i += 1;
+            continue;
+        }
+        if (c == '"') {
+            in_double = true;
+            try out.append(allocator, c);
+            i += 1;
+            continue;
+        }
+        if (c == '\'') {
+            in_single = true;
+            try out.append(allocator, '"');
+            changed = true;
+            i += 1;
+            continue;
+        }
+        const is_ident_start = (c == 'T' or c == 'F' or c == 'N') and
+            (i == 0 or (!std.ascii.isAlphanumeric(trimmed[i - 1]) and trimmed[i - 1] != '_'));
+        if (is_ident_start) {
+            const repls = [_]struct { py: []const u8, js: []const u8 }{
+                .{ .py = "True", .js = "true" },
+                .{ .py = "False", .js = "false" },
+                .{ .py = "None", .js = "null" },
+            };
+            var matched = false;
+            for (repls) |r| {
+                if (std.mem.startsWith(u8, trimmed[i..], r.py)) {
+                    const end = i + r.py.len;
+                    const boundary = (end == trimmed.len) or (!std.ascii.isAlphanumeric(trimmed[end]) and trimmed[end] != '_');
+                    if (boundary) {
+                        try out.appendSlice(allocator, r.js);
+                        i = end;
+                        changed = true;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (matched) continue;
+        }
+        try out.append(allocator, c);
+        i += 1;
+    }
+    if (!changed or in_single or in_double) {
+        out.deinit(allocator);
+        return null;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Parses a JSON number token as an exact `i64` without lossy `f64` conversion or
+/// `@intFromFloat` traps: accepts plain `i64` integers (`5`), trailing-zero decimals
+/// (`9007199254740993.0`, `-12.00`), and exact in-range integral exponents (`1e3` -> `1000`,
+/// `1.25e2` -> `125`, `100e-2` -> `1`). Rejects fractional values (`1.5e0`, `12e-1`) and
+/// values outside `i64` (`1e100`, `9223372036854775808`).
+fn parseExactJsonInt(ns: []const u8) ?i64 {
+    if (ns.len == 0) return null;
+    if (std.fmt.parseInt(i64, ns, 10)) |v| return v else |_| {}
+
+    var i: usize = 0;
+    var neg = false;
+    if (ns[i] == '-') {
+        neg = true;
+        i += 1;
+        if (i >= ns.len) return null;
+    }
+
+    const exp_idx = std.mem.indexOfAnyPos(u8, ns, i, "eE");
+    const mant = if (exp_idx) |ei| ns[i..ei] else ns[i..];
+    var exp: i64 = 0;
+    if (exp_idx) |ei| {
+        const exp_str = ns[ei + 1 ..];
+        if (exp_str.len == 0) return null;
+        var e_start: usize = 0;
+        var e_neg = false;
+        if (exp_str[0] == '+' or exp_str[0] == '-') {
+            e_neg = exp_str[0] == '-';
+            e_start = 1;
+            if (e_start >= exp_str.len) return null;
+        }
+        const e_cap: i64 = @as(i64, @intCast(ns.len)) + 32;
+        var e_mag: i64 = 0;
+        for (exp_str[e_start..]) |ch| {
+            if (ch < '0' or ch > '9') return null;
+            if (e_mag < e_cap) {
+                e_mag = e_mag * 10 + @as(i64, ch - '0');
+            }
+        }
+        exp = if (e_neg) -e_mag else e_mag;
+    }
+
+    const dot_rel = std.mem.indexOfScalar(u8, mant, '.');
+    const int_part = if (dot_rel) |d| mant[0..d] else mant;
+    const frac_part = if (dot_rel) |d| mant[d + 1 ..] else "";
+    if (int_part.len == 0 or (dot_rel != null and frac_part.len == 0)) return null;
+
+    var sig_buf: [32]u8 = undefined;
+    var saw_nonzero = false;
+    var total_digits: i64 = 0;
+    var trailing_zeros: i64 = 0;
+
+    for (int_part) |ch| {
+        if (ch < '0' or ch > '9') return null;
+        if (ch == '0' and !saw_nonzero) continue;
+        saw_nonzero = true;
+        if (ch == '0') trailing_zeros += 1 else trailing_zeros = 0;
+        if (total_digits < sig_buf.len) sig_buf[@intCast(total_digits)] = ch;
+        total_digits += 1;
+    }
+    for (frac_part) |ch| {
+        if (ch < '0' or ch > '9') return null;
+        if (ch == '0' and !saw_nonzero) {
+            exp -= 1;
+            continue;
+        }
+        saw_nonzero = true;
+        if (ch == '0') trailing_zeros += 1 else trailing_zeros = 0;
+        if (total_digits < sig_buf.len) sig_buf[@intCast(total_digits)] = ch;
+        total_digits += 1;
+        exp -= 1;
+    }
+    if (!saw_nonzero) return 0;
+
+    const trimmed_len_i64 = total_digits - trailing_zeros;
+    const eff_exp = exp + trailing_zeros;
+    if (eff_exp < 0) return null;
+    if (trimmed_len_i64 > 19 or trimmed_len_i64 + eff_exp > 19) return null;
+    const trimmed_len: usize = @intCast(trimmed_len_i64);
+
+    var mag: u64 = 0;
+    for (sig_buf[0..trimmed_len]) |ch| {
+        mag = std.math.mul(u64, mag, 10) catch return null;
+        mag = std.math.add(u64, mag, @as(u64, ch - '0')) catch return null;
+    }
+    var z: i64 = 0;
+    while (z < eff_exp) : (z += 1) {
+        mag = std.math.mul(u64, mag, 10) catch return null;
+    }
+
+    if (neg) {
+        const min_abs: u64 = @as(u64, std.math.maxInt(i64)) + 1;
+        if (mag > min_abs) return null;
+        if (mag == min_abs) return std.math.minInt(i64);
+        return -@as(i64, @intCast(mag));
+    }
+    if (mag > @as(u64, std.math.maxInt(i64))) return null;
+    return @intCast(mag);
+}
+
+fn jsonValueMatchesSchema(val: std.json.Value, schema_type: ParamSchemaType) bool {
+    return switch (schema_type) {
+        .unknown => true,
+        .string => val == .string,
+        .integer => switch (val) {
+            .integer => true,
+            .float => |f| std.math.isFinite(f) and @trunc(f) == f and
+                f >= @as(f64, @floatFromInt(std.math.minInt(i64))) and
+                f < 9223372036854775808.0,
+            .number_string => |ns| parseExactJsonInt(ns) != null,
+            else => false,
+        },
+        .number => val == .integer or val == .float or val == .number_string,
+        .boolean => val == .bool,
+        .object => val == .object,
+        .array => val == .array,
+        .null_type => val == .null,
+    };
+}
+
 /// Parse Qwen3/Qwen4 & LFM3 XML tool calls:
 /// `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>\n</tool_call>`
 /// with conservative JSON-inside-`<tool_call>{"name":...,"arguments":...}</tool_call>` fallback.
+/// Scans all `<tool_call>...</tool_call>` blocks even when prose appears between/after them
+/// (matching `qwen4_detector.py::_CALL_RE.finditer`).
 fn parseQwenXmlFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const u8) !ParsedOutput {
+    return parseQwenXmlFallibleWithSchemas(allocator, req_id, raw, &.{}, false);
+}
+
+fn parseQwenXmlFallibleWithSchemas(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    raw: []const u8,
+    schemas: []const ToolSchema,
+    allow_python_literals: bool,
+) !ParsedOutput {
     const first = std.mem.indexOf(u8, raw, qwen_tool_open) orelse return emptyParsedOutput(allocator, raw);
     var content_buf = std.ArrayList(u8).empty;
     errdefer content_buf.deinit(allocator);
@@ -790,29 +1217,38 @@ fn parseQwenXmlFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const 
     errdefer freeCalls(allocator, &calls);
 
     const qwen_markers = [_][]const u8{qwen_tool_close};
-    var cursor = first;
-    while (cursor < raw.len) {
+    var scan: usize = first;
+    while (std.mem.indexOfPos(u8, raw, scan, qwen_tool_open)) |open_idx| {
+        var cursor = open_idx + qwen_tool_open.len;
         while (cursor < raw.len and isWs(raw[cursor])) cursor += 1;
         if (cursor >= raw.len) break;
-        if (!std.mem.startsWith(u8, raw[cursor..], qwen_tool_open)) return error.InvalidToolCall;
-        cursor += qwen_tool_open.len;
-        while (cursor < raw.len and isWs(raw[cursor])) cursor += 1;
-        if (cursor >= raw.len) return error.InvalidToolCall;
 
-        var owned_name: []u8 = undefined;
-        var owned_args: []u8 = undefined;
+        var owned_name: ?[]u8 = null;
+        var owned_args: ?[]u8 = null;
+        errdefer {
+            if (owned_name) |n| allocator.free(n);
+            if (owned_args) |a| allocator.free(a);
+        }
+
         if (std.mem.startsWith(u8, raw[cursor..], qwen_func_prefix)) {
             cursor += qwen_func_prefix.len;
-            const name_end = std.mem.indexOfScalarPos(u8, raw, cursor, '>') orelse return error.InvalidToolCall;
+            const name_end = std.mem.indexOfScalarPos(u8, raw, cursor, '>') orelse {
+                scan = open_idx + qwen_tool_open.len;
+                continue;
+            };
             const fn_name = std.mem.trim(u8, raw[cursor..name_end], " \t\r\n");
-            if (!isValidToolName(fn_name)) return error.InvalidToolCall;
+            if (!isValidToolName(fn_name)) {
+                scan = name_end + 1;
+                continue;
+            }
             cursor = name_end + 1;
 
             var args_json = std.ArrayList(u8).empty;
-            errdefer args_json.deinit(allocator);
+            defer args_json.deinit(allocator);
             try args_json.append(allocator, '{');
             var first_param = true;
             var saw_func_close = false;
+            var param_err = false;
 
             while (cursor < raw.len) {
                 while (cursor < raw.len and isWs(raw[cursor])) cursor += 1;
@@ -821,19 +1257,30 @@ fn parseQwenXmlFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const 
                     saw_func_close = true;
                     break;
                 }
-                if (!std.mem.startsWith(u8, raw[cursor..], qwen_param_prefix)) return error.InvalidToolCall;
+                if (!std.mem.startsWith(u8, raw[cursor..], qwen_param_prefix)) {
+                    param_err = true;
+                    break;
+                }
                 cursor += qwen_param_prefix.len;
-                const p_end = std.mem.indexOfScalarPos(u8, raw, cursor, '>') orelse return error.InvalidToolCall;
+                const p_end = std.mem.indexOfScalarPos(u8, raw, cursor, '>') orelse {
+                    param_err = true;
+                    break;
+                };
                 const p_name = std.mem.trim(u8, raw[cursor..p_end], " \t\r\n");
-                if (p_name.len == 0) return error.InvalidToolCall;
+                if (p_name.len == 0) {
+                    param_err = true;
+                    break;
+                }
                 cursor = p_end + 1;
 
                 const close_idx = std.mem.indexOfPos(u8, raw, cursor, qwen_param_close);
                 const next_p_idx = std.mem.indexOfPos(u8, raw, cursor, qwen_param_prefix);
                 const val_end = if (close_idx) |ci|
                     (if (next_p_idx) |ni| @min(ci, ni) else ci)
-                else
-                    return error.InvalidToolCall;
+                else {
+                    param_err = true;
+                    break;
+                };
                 const val = trimWrappingNewlines(raw[cursor..val_end]);
                 cursor = if (close_idx != null and val_end == close_idx.?) val_end + qwen_param_close.len else val_end;
 
@@ -841,45 +1288,76 @@ fn parseQwenXmlFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const 
                 first_param = false;
                 try appendJsonString(allocator, &args_json, p_name, false);
                 try args_json.append(allocator, ':');
-                try appendTypedJsonParam(allocator, &args_json, val, false);
+                const p_schema = lookupParamSchemaType(schemas, fn_name, p_name);
+                try appendTypedJsonParamWithOpts(allocator, &args_json, val, false, p_schema, allow_python_literals);
             }
-            if (!saw_func_close) return error.InvalidToolCall;
+            if (!saw_func_close or param_err) {
+                scan = open_idx + qwen_tool_open.len;
+                continue;
+            }
             try args_json.append(allocator, '}');
             owned_name = try allocator.dupe(u8, fn_name);
-            errdefer allocator.free(owned_name);
             owned_args = try args_json.toOwnedSlice(allocator);
         } else if (raw[cursor] == '{') {
-            const rel_end = recovery.findToolJsonEnd(raw[cursor..], &qwen_markers) orelse
-                return error.InvalidToolCall;
+            const rel_end = recovery.findToolJsonEnd(raw[cursor..], &qwen_markers) orelse {
+                scan = open_idx + qwen_tool_open.len;
+                continue;
+            };
             const raw_obj = raw[cursor .. cursor + rel_end];
             cursor += rel_end;
-            const repaired = (try recovery.recoverArgs(allocator, raw_obj, &qwen_markers)) orelse return error.InvalidToolCall;
+            const repaired = (try recovery.recoverArgs(allocator, raw_obj, &qwen_markers)) orelse {
+                scan = cursor;
+                continue;
+            };
             defer allocator.free(repaired);
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
             const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), repaired, .{ .parse_numbers = false }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidToolCall,
+                else => {
+                    scan = cursor;
+                    continue;
+                },
             };
-            if (parsed.value != .object) return error.InvalidToolCall;
-            const name_v = parsed.value.object.get("name") orelse return error.InvalidToolCall;
-            if (name_v != .string or !isValidToolName(name_v.string)) return error.InvalidToolCall;
-            owned_args = (try dupEnvelopeArgsJson(allocator, repaired, parsed.value.object, "arguments", "parameters")) orelse return error.InvalidToolCall;
-            errdefer allocator.free(owned_args);
+            if (parsed.value != .object) {
+                scan = cursor;
+                continue;
+            }
+            const name_v = parsed.value.object.get("name") orelse {
+                scan = cursor;
+                continue;
+            };
+            if (name_v != .string or !isValidToolName(name_v.string)) {
+                scan = cursor;
+                continue;
+            }
+            owned_args = (try dupEnvelopeArgsJson(allocator, repaired, parsed.value.object, "arguments", "parameters")) orelse {
+                scan = cursor;
+                continue;
+            };
             owned_name = try allocator.dupe(u8, name_v.string);
         } else {
-            return error.InvalidToolCall;
+            scan = open_idx + qwen_tool_open.len;
+            continue;
         }
-        errdefer allocator.free(owned_name);
-        errdefer allocator.free(owned_args);
 
         while (cursor < raw.len and isWs(raw[cursor])) cursor += 1;
-        if (!std.mem.startsWith(u8, raw[cursor..], qwen_tool_close)) return error.InvalidToolCall;
+        if (!std.mem.startsWith(u8, raw[cursor..], qwen_tool_close)) {
+            if (owned_name) |n| allocator.free(n);
+            owned_name = null;
+            if (owned_args) |a| allocator.free(a);
+            owned_args = null;
+            scan = open_idx + qwen_tool_open.len;
+            continue;
+        }
         cursor += qwen_tool_close.len;
+        scan = cursor;
 
         const id = try makeToolCallId(allocator, req_id, calls.items.len);
         errdefer allocator.free(id);
-        try calls.append(allocator, .{ .id = id, .name = owned_name, .arguments = owned_args });
+        try calls.append(allocator, .{ .id = id, .name = owned_name.?, .arguments = owned_args.? });
+        owned_name = null;
+        owned_args = null;
     }
 
     if (calls.items.len == 0) return error.InvalidToolCall;
@@ -889,12 +1367,24 @@ fn parseQwenXmlFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const 
     };
 }
 
-/// Append a DSML / ATEM parameter value as JSON:
+/// Append a DSML / ATEM / Qwen XML parameter value as JSON:
 /// if `force_string` is true, always quote as string; otherwise try strict JSON
 /// parse, then conservative recovery for structured `{...}`/`[...]` values, and
 /// fall back to quoting as a string. Plain scalar strings are never altered.
 fn appendTypedJsonParam(allocator: std.mem.Allocator, out: *std.ArrayList(u8), val: []const u8, force_string: bool) !void {
-    if (force_string) {
+    return appendTypedJsonParamWithOpts(allocator, out, val, force_string, .unknown, false);
+}
+
+fn appendTypedJsonParamWithOpts(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    val: []const u8,
+    force_string: bool,
+    schema_type: ParamSchemaType,
+    allow_python_literals: bool,
+) !void {
+    // When schema declares "string", always preserve exact raw text (never coerce "02138" -> 2138).
+    if (force_string or schema_type == .string) {
         try appendJsonString(allocator, out, val, false);
         return;
     }
@@ -903,18 +1393,81 @@ fn appendTypedJsonParam(allocator: std.mem.Allocator, out: *std.ArrayList(u8), v
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         if (std.json.parseFromSlice(std.json.Value, arena.allocator(), trimmed, .{ .parse_numbers = false })) |parsed| {
-            _ = parsed;
-            try out.appendSlice(allocator, trimmed);
+            if (jsonValueMatchesSchema(parsed.value, schema_type)) {
+                if (schema_type == .integer) {
+                    if (parsed.value == .number_string) {
+                        if (parseExactJsonInt(parsed.value.number_string)) |exact| {
+                            var ibuf: [32]u8 = undefined;
+                            try out.appendSlice(allocator, try std.fmt.bufPrint(&ibuf, "{d}", .{exact}));
+                            return;
+                        }
+                    }
+                }
+                try out.appendSlice(allocator, trimmed);
+                return;
+            }
+            // If schema expects a non-string JSON type and the value was JSON-string-wrapped (e.g. "5" or "[3, 5]"), unwrap once.
+            if (parsed.value == .string and schema_type != .unknown and schema_type != .string) {
+                const inner = std.mem.trim(u8, parsed.value.string, " \t\r\n");
+                if (inner.len > 0) {
+                    if (std.json.parseFromSlice(std.json.Value, arena.allocator(), inner, .{ .parse_numbers = false })) |ip| {
+                        if (jsonValueMatchesSchema(ip.value, schema_type)) {
+                            if (schema_type == .integer and ip.value == .number_string) {
+                                if (parseExactJsonInt(ip.value.number_string)) |exact| {
+                                    var ibuf: [32]u8 = undefined;
+                                    try out.appendSlice(allocator, try std.fmt.bufPrint(&ibuf, "{d}", .{exact}));
+                                    return;
+                                }
+                            }
+                            try out.appendSlice(allocator, inner);
+                            return;
+                        }
+                    } else |_| {}
+                    if (allow_python_literals) {
+                        if (try normalizePythonLiteral(allocator, inner)) |norm| {
+                            defer allocator.free(norm);
+                            if (std.json.parseFromSlice(std.json.Value, arena.allocator(), norm, .{ .parse_numbers = false })) |ip2| {
+                                if (jsonValueMatchesSchema(ip2.value, schema_type)) {
+                                    try out.appendSlice(allocator, norm);
+                                    return;
+                                }
+                            } else |_| {}
+                        }
+                    }
+                }
+            }
+            // Parsed as strict JSON of an incompatible type -> preserve raw text as string.
+            try appendJsonString(allocator, out, val, false);
             return;
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {},
         }
+        // Try Python-style literal normalization (`True`/`False`/`None`, `['Friends']`, `{'k': True}`)
+        // only on the schema-aware Qwen4 path so DSML/ATEM free-form strings stay verbatim.
+        if (allow_python_literals) {
+            if (try normalizePythonLiteral(allocator, trimmed)) |norm| {
+                defer allocator.free(norm);
+                if (std.json.parseFromSlice(std.json.Value, arena.allocator(), norm, .{ .parse_numbers = false })) |parsed_py| {
+                    if (jsonValueMatchesSchema(parsed_py.value, schema_type)) {
+                        try out.appendSlice(allocator, norm);
+                        return;
+                    }
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {},
+                }
+            }
+        }
         if (trimmed[0] == '{' or trimmed[0] == '[') {
             if (try recovery.recoverArgs(allocator, trimmed, &.{})) |repaired| {
                 defer allocator.free(repaired);
-                try out.appendSlice(allocator, repaired);
-                return;
+                if (std.json.parseFromSlice(std.json.Value, arena.allocator(), repaired, .{ .parse_numbers = false })) |pr| {
+                    if (jsonValueMatchesSchema(pr.value, schema_type)) {
+                        try out.appendSlice(allocator, repaired);
+                        return;
+                    }
+                } else |_| {}
             }
         }
     }
@@ -1291,9 +1844,19 @@ fn parseHy41Fallible(allocator: std.mem.Allocator, req_id: u64, raw: []const u8)
 }
 
 pub fn parseOutputForTemplate(allocator: std.mem.Allocator, tpl: ChatTemplate, req_id: u64, raw: []const u8) !ParsedOutput {
+    return parseOutputForTemplateWithSchemas(allocator, tpl, req_id, raw, &.{});
+}
+
+pub fn parseOutputForTemplateWithSchemas(
+    allocator: std.mem.Allocator,
+    tpl: ChatTemplate,
+    req_id: u64,
+    raw: []const u8,
+    schemas: []const ToolSchema,
+) !ParsedOutput {
     return switch (Protocol.fromTemplate(tpl)) {
         .mistral5 => mistral5_tools.parseOutput(allocator, req_id, raw),
-        .qwen_xml => parseQwenXmlFallible(allocator, req_id, raw) catch |err| switch (err) {
+        .qwen_xml => parseQwenXmlFallibleWithSchemas(allocator, req_id, raw, schemas, tpl == .qwen4) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => emptyParsedOutput(allocator, raw),
         },
@@ -1535,6 +2098,10 @@ pub const NativeStream = struct {
     streamed_call_count: usize = 0,
     inc_open_call: bool = false,
     inc_open_str: bool = false,
+    /// Optional declared tool parameter schemas for schema-aware Qwen XML decoding.
+    tool_schemas: []ToolSchema = &.{},
+    inc_cur_fn_name: std.ArrayList(u8) = .empty,
+    inc_cur_param_name: std.ArrayList(u8) = .empty,
     /// Channel-scoped Muse state.
     muse_channel: enum { wait_header, reasoning, content, tool, drop } = .wait_header,
     muse_tool_body: std.ArrayList(u8) = .empty,
@@ -1624,6 +2191,10 @@ pub const NativeStream = struct {
         if (self.rparser) |*rp| rp.deinit();
         self.reasoning_acc.deinit(allocator);
         self.content_acc.deinit(allocator);
+        self.inc_cur_fn_name.deinit(allocator);
+        self.inc_cur_param_name.deinit(allocator);
+        freeToolSchemas(allocator, self.tool_schemas);
+        self.tool_schemas = &.{};
     }
 
     fn recordSegments(self: *NativeStream, allocator: std.mem.Allocator, segs: []const reasoning.Segment) !void {
@@ -1652,6 +2223,11 @@ pub const NativeStream = struct {
                         continue;
                     }
                     if (!final and rem.len < qwen_tool_open.len and std.mem.startsWith(u8, qwen_tool_open, rem)) return;
+                    // Skip prose between parallel `<tool_call>` blocks instead of dropping subsequent calls.
+                    if (std.mem.indexOfPos(u8, raw, self.inc_cursor, qwen_tool_open)) |next_open| {
+                        self.inc_cursor = next_open;
+                        continue;
+                    }
                     if (self.streamed_call_count == 0) self.inc_phase = .failed;
                     return;
                 },
@@ -1667,6 +2243,8 @@ pub const NativeStream = struct {
                             return;
                         }
                         self.inc_cursor += qwen_func_prefix.len + gt + 1;
+                        self.inc_cur_fn_name.clearRetainingCapacity();
+                        try self.inc_cur_fn_name.appendSlice(allocator, fn_name);
                         self.inc_param_count = 0;
                         self.inc_open_call = true;
                         self.inc_open_str = false;
@@ -1703,6 +2281,8 @@ pub const NativeStream = struct {
                             return;
                         }
                         self.inc_cursor += qwen_param_prefix.len + gt + 1;
+                        self.inc_cur_param_name.clearRetainingCapacity();
+                        try self.inc_cur_param_name.appendSlice(allocator, p_name);
                         var hdr = std.ArrayList(u8).empty;
                         defer hdr.deinit(allocator);
                         if (self.inc_param_count > 0) try hdr.append(allocator, ',');
@@ -1732,12 +2312,13 @@ pub const NativeStream = struct {
                     const rem = raw[self.inc_cursor..];
                     if (rem.len == 0) return;
                     if (!self.inc_param_streaming_str) {
+                        const p_schema = lookupParamSchemaType(self.tool_schemas, self.inc_cur_fn_name.items, self.inc_cur_param_name.items);
                         if (std.mem.indexOf(u8, rem, qwen_param_close)) |ci| {
                             var val = rem[0..ci];
                             if (val.len > 0 and val[val.len - 1] == '\n') val = val[0 .. val.len - 1];
                             var frag = std.ArrayList(u8).empty;
                             defer frag.deinit(allocator);
-                            try appendTypedJsonParam(allocator, &frag, val, false);
+                            try appendTypedJsonParamWithOpts(allocator, &frag, val, false, p_schema, self.tpl == .qwen4);
                             try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
                             self.inc_open_str = false;
                             self.inc_cursor += ci + qwen_param_close.len;
@@ -1747,14 +2328,14 @@ pub const NativeStream = struct {
                         if (final) {
                             var frag = std.ArrayList(u8).empty;
                             defer frag.deinit(allocator);
-                            try appendTypedJsonParam(allocator, &frag, rem, false);
+                            try appendTypedJsonParamWithOpts(allocator, &frag, rem, false, p_schema, self.tpl == .qwen4);
                             try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
                             self.inc_open_str = false;
                             self.inc_cursor = raw.len;
                             return;
                         }
-                        // Decide whether this parameter can be a typed JSON value (`{`, `[`, `"`, number, bool, null).
-                        // If not, immediately open a JSON string and stream chunks incrementally.
+                        // Decide whether this parameter can be a typed JSON value (`{`, `[`, `"`, number, bool, null)
+                        // or (for Qwen4 only) Python literal (`True`, `False`, `None`). Schema `"string"` streams directly as string.
                         const trimmed_left = std.mem.trimStart(u8, rem, " \t\r\n");
                         if (trimmed_left.len == 0) return;
                         const c0 = trimmed_left[0];
@@ -1765,11 +2346,15 @@ pub const NativeStream = struct {
                             std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n").len > 0 and
                             !std.mem.startsWith(u8, qwen_param_close, std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n")) and
                             !std.mem.startsWith(u8, std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n"), qwen_param_close));
-                        const could_be_json_val = switch (c0) {
+                        const allow_py = (self.tpl == .qwen4);
+                        const could_be_json_val = if (p_schema == .string) false else switch (c0) {
                             '{', '[', '"', '-', '0'...'9' => true,
                             't' => !kw_has_more and (std.mem.startsWith(u8, "true", kw_slice) or std.mem.eql(u8, kw_slice, "true")),
+                            'T' => allow_py and !kw_has_more and (std.mem.startsWith(u8, "True", kw_slice) or std.mem.eql(u8, kw_slice, "True")),
                             'f' => !kw_has_more and (std.mem.startsWith(u8, "false", kw_slice) or std.mem.eql(u8, kw_slice, "false")),
+                            'F' => allow_py and !kw_has_more and (std.mem.startsWith(u8, "False", kw_slice) or std.mem.eql(u8, kw_slice, "False")),
                             'n' => !kw_has_more and (std.mem.startsWith(u8, "null", kw_slice) or std.mem.eql(u8, kw_slice, "null")),
+                            'N' => allow_py and !kw_has_more and (std.mem.startsWith(u8, "None", kw_slice) or std.mem.eql(u8, kw_slice, "None")),
                             else => false,
                         };
                         if (could_be_json_val) return;
@@ -2323,7 +2908,7 @@ pub const NativeStream = struct {
                     if (self.inc_phase == .failed) {
                         const resume_off = self.inc_resume_from orelse self.inc_cursor;
                         if (resume_off < self.tool_raw.items.len) {
-                            var parsed_tail = try parseOutputForTemplate(allocator, self.tpl, req_id, self.tool_raw.items[resume_off..]);
+                            var parsed_tail = try parseOutputForTemplateWithSchemas(allocator, self.tpl, req_id, self.tool_raw.items[resume_off..], self.tool_schemas);
                             defer allocator.free(parsed_tail.content);
                             if (self.tools_enabled and parsed_tail.calls.len > 0) {
                                 // Offset generated IDs so they never collide with already-streamed calls.
@@ -2345,7 +2930,7 @@ pub const NativeStream = struct {
                     }
                     self.tool_raw.clearRetainingCapacity();
                 } else if (self.tool_raw.items.len > 0) {
-                    var parsed = try parseOutputForTemplate(allocator, self.tpl, req_id, self.tool_raw.items);
+                    var parsed = try parseOutputForTemplateWithSchemas(allocator, self.tpl, req_id, self.tool_raw.items, self.tool_schemas);
                     if (self.tools_enabled and parsed.calls.len > 0) {
                         allocator.free(out_calls);
                         out_calls = parsed.calls;
@@ -3026,4 +3611,174 @@ test "streamed Qwen XML arguments preserve typed JSON values matching appendType
     }
     for (t_fin.segments.tool_deltas) |td| try t_acc.appendSlice(allocator, td.arguments_delta);
     try std.testing.expect(std.mem.indexOf(u8, t_acc.items, "{\"p\":}") == null);
+}
+
+test "qwen4 BFCL schema-aware param decoding, Python literals, string preservation, and multi-call prose skipping" {
+    const allocator = std.testing.allocator;
+    const tools_json =
+        \\[
+        \\  {"type":"function","function":{"name":"math.factorial","parameters":{"type":"dict","properties":{"number":{"type":"integer"}}}}},
+        \\  {"type":"function","function":{"name":"plot_3d","parameters":{"type":"object","properties":{"model_3d":{"type":"boolean"}}}}},
+        \\  {"type":"function","function":{"name":"imdb.filter","parameters":{"type":"object","properties":{"show_list":{"type":"array","items":{"type":"string"}},"sort_by_rating":{"type":"boolean"}}}}},
+        \\  {"type":"function","function":{"name":"sum_multiples","parameters":{"type":"object","properties":{"multiples":{"type":"array","items":{"type":"integer"}}}}}},
+        \\  {"type":"function","function":{"name":"lookup_zip","parameters":{"type":"object","properties":{"zip":{"type":"string"}}}}}
+        \\]
+    ;
+    const parsed_tools = try std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{ .parse_numbers = false });
+    defer parsed_tools.deinit();
+    const schemas = try extractToolSchemas(allocator, parsed_tools.value);
+    defer freeToolSchemas(allocator, schemas);
+
+    // 1. simple_python_1: raw integer AND JSON-quoted "5" both decode as integer 5
+    {
+        const raw = "<tool_call>\n<function=math.factorial>\n<parameter=number>\n\"5\"\n</parameter>\n</function>\n</tool_call>";
+        var out = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 1, raw, schemas);
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out.calls.len);
+        try std.testing.expectEqualStrings("{\"number\":5}", out.calls[0].arguments);
+    }
+    // 1b. Exact integer coercion: 9007199254740993.0 stays exact (no f64 rounding), 1e100 does not trap
+    {
+        const raw_big = "<tool_call>\n<function=math.factorial>\n<parameter=number>\n9007199254740993.0\n</parameter>\n</function>\n</tool_call>";
+        var out_big = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 10, raw_big, schemas);
+        defer out_big.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out_big.calls.len);
+        try std.testing.expectEqualStrings("{\"number\":9007199254740993}", out_big.calls[0].arguments);
+
+        const raw_huge = "<tool_call>\n<function=math.factorial>\n<parameter=number>\n1e100\n</parameter>\n</function>\n</tool_call>";
+        var out_huge = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 11, raw_huge, schemas);
+        defer out_huge.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out_huge.calls.len);
+        try std.testing.expectEqualStrings("{\"number\":\"1e100\"}", out_huge.calls[0].arguments);
+
+        const raw_dec = "<tool_call>\n<function=math.factorial>\n<parameter=number>\n\"-12.00\"\n</parameter>\n</function>\n</tool_call>";
+        var out_dec = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 12, raw_dec, schemas);
+        defer out_dec.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out_dec.calls.len);
+        try std.testing.expectEqualStrings("{\"number\":-12}", out_dec.calls[0].arguments);
+
+        const raw_exp = "<tool_call>\n<function=math.factorial>\n<parameter=number>\n1e3\n</parameter>\n</function>\n</tool_call>";
+        var out_exp = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 13, raw_exp, schemas);
+        defer out_exp.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out_exp.calls.len);
+        try std.testing.expectEqualStrings("{\"number\":1000}", out_exp.calls[0].arguments);
+
+        try std.testing.expectEqual(@as(?i64, 125), parseExactJsonInt("1.25e2"));
+        try std.testing.expectEqual(@as(?i64, 1), parseExactJsonInt("100e-2"));
+        try std.testing.expectEqual(@as(?i64, 9007199254740993), parseExactJsonInt("9.007199254740993e15"));
+        try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), parseExactJsonInt("-9223372036854775808.0e0"));
+        try std.testing.expectEqual(@as(?i64, null), parseExactJsonInt("1.5e0"));
+        try std.testing.expectEqual(@as(?i64, null), parseExactJsonInt("12e-1"));
+        try std.testing.expectEqual(@as(?i64, null), parseExactJsonInt("9223372036854775808"));
+        try std.testing.expectEqual(@as(?i64, null), parseExactJsonInt("1e100"));
+    }
+    // 2. parallel_3: 3 calls with Python True + prose between calls
+    {
+        const raw =
+            "<tool_call>\n<function=plot_3d>\n<parameter=model_3d>\nTrue\n</parameter>\n</function>\n</tool_call>\n" ++
+            "Now calling the second one:\n" ++
+            "<tool_call>\n<function=plot_3d>\n<parameter=model_3d>\ntrue\n</parameter>\n</function>\n</tool_call>\n" ++
+            "And finally the third:\n" ++
+            "<tool_call>\n<function=plot_3d>\n<parameter=model_3d>\nTrue\n</parameter>\n</function>\n</tool_call>";
+        var out = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 2, raw, schemas);
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 3), out.calls.len);
+        for (out.calls) |c| {
+            try std.testing.expectEqualStrings("{\"model_3d\":true}", c.arguments);
+        }
+    }
+    // 3. parallel_5: single-quoted Python list + Python True
+    {
+        const raw = "<tool_call>\n<function=imdb.filter>\n<parameter=show_list>\n['Friends']\n</parameter>\n<parameter=sort_by_rating>\nTrue\n</parameter>\n</function>\n</tool_call>";
+        var out = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 3, raw, schemas);
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out.calls.len);
+        try std.testing.expectEqualStrings("{\"show_list\":[\"Friends\"],\"sort_by_rating\":true}", out.calls[0].arguments);
+    }
+    // 4. parallel_multiple_0: array literal [3, 5] AND quoted "[3, 5]"
+    {
+        const raw = "<tool_call>\n<function=sum_multiples>\n<parameter=multiples>\n\"[3, 5]\"\n</parameter>\n</function>\n</tool_call>";
+        var out = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 4, raw, schemas);
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out.calls.len);
+        try std.testing.expectEqualStrings("{\"multiples\":[3, 5]}", out.calls[0].arguments);
+    }
+    // 5. string schema MUST preserve "02138" as string (no integer coercion)
+    {
+        const raw = "<tool_call>\n<function=lookup_zip>\n<parameter=zip>\n02138\n</parameter>\n</function>\n</tool_call>";
+        var out = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 5, raw, schemas);
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out.calls.len);
+        try std.testing.expectEqualStrings("{\"zip\":\"02138\"}", out.calls[0].arguments);
+    }
+    // 6. Streaming NativeStream handles Python True + prose between parallel calls
+    {
+        const raw =
+            "<tool_call>\n<function=plot_3d>\n<parameter=model_3d>\nTrue\n</parameter>\n</function>\n</tool_call>\n" ++
+            "Next:\n" ++
+            "<tool_call>\n<function=plot_3d>\n<parameter=model_3d>\nTrue\n</parameter>\n</function>\n</tool_call>";
+        var ns = NativeStream.init(allocator, .qwen4, true, "", false);
+        defer ns.deinit(allocator);
+        ns.stream_tool_deltas = true;
+        ns.tool_schemas = try extractToolSchemas(allocator, parsed_tools.value);
+        var names = std.ArrayList([]const u8).empty;
+        defer {
+            for (names.items) |n| allocator.free(n);
+            names.deinit(allocator);
+        }
+        var args = std.ArrayList(u8).empty;
+        defer args.deinit(allocator);
+        var i: usize = 0;
+        while (i < raw.len) : (i += 5) {
+            const end = @min(i + 5, raw.len);
+            var seg = try ns.push(allocator, 6, raw[i..end]);
+            defer seg.deinit(allocator);
+            for (seg.tool_deltas) |td| {
+                if (td.name.len > 0) try names.append(allocator, try allocator.dupe(u8, td.name));
+                try args.appendSlice(allocator, td.arguments_delta);
+            }
+        }
+        var fin = try ns.finish(allocator, 6);
+        defer {
+            fin.segments.deinit(allocator);
+            for (fin.calls) |*c| c.deinit(allocator);
+            allocator.free(fin.calls);
+        }
+        for (fin.segments.tool_deltas) |td| {
+            if (td.name.len > 0) try names.append(allocator, try allocator.dupe(u8, td.name));
+            try args.appendSlice(allocator, td.arguments_delta);
+        }
+        try std.testing.expectEqual(@as(usize, 2), names.items.len);
+        try std.testing.expectEqualStrings("{\"model_3d\":true}{\"model_3d\":true}", args.items);
+    }
+    // 7. Official Qwen4 render_tools wording
+    {
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(allocator);
+        try appendToolsDeclaration(allocator, &out, .qwen4, parsed_tools.value, null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "You may call one or more functions to assist with the user query.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "If you choose to call a function, use exactly this format:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "{\"type\":\"function\",\"function\":") != null);
+    }
+    // 8. Non-Qwen4 appendTypedJsonParam (DSML/Muse ATEM) keeps Python-style literals as strings
+    {
+        const cases = [_][]const u8{ "True", "False", "None", "['a', 'b']", "{'k': True}" };
+        for (cases) |c| {
+            var out = std.ArrayList(u8).empty;
+            defer out.deinit(allocator);
+            try appendTypedJsonParam(allocator, &out, c, false);
+            var expected = std.ArrayList(u8).empty;
+            defer expected.deinit(allocator);
+            try appendJsonString(allocator, &expected, c, false);
+            try std.testing.expectEqualStrings(expected.items, out.items);
+        }
+        // Legacy Qwen XML templates (.chatml, .lfm3) must also keep Python literals as strings.
+        for ([_]ChatTemplate{ .chatml, .lfm3 }) |legacy_tpl| {
+            const raw_legacy = "<tool_call>\n<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\n['x']\n</parameter>\n</function>\n</tool_call>";
+            var out_legacy = try parseOutputForTemplateWithSchemas(allocator, legacy_tpl, 20, raw_legacy, &.{});
+            defer out_legacy.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 1), out_legacy.calls.len);
+            try std.testing.expectEqualStrings("{\"a\":\"True\",\"b\":\"['x']\"}", out_legacy.calls[0].arguments);
+        }
+    }
 }

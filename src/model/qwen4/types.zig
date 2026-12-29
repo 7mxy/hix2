@@ -219,6 +219,8 @@ pub const Qwen4EngineConfig = struct {
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
     // Optional Pipeline Parallel stage slice (null = full model, PP=1).
     stage: ?pp_plan.StageSlice = null,
+    // Allocate banked GDN verify snapshot pools on non-head PP stages for speculative verify.
+    pp_alloc_verify_banks: bool = false,
 
     pub fn moeOffloadEnabled(self: Qwen4EngineConfig) bool {
         return self.moe_offload_vram_mb > 0 or self.moe_offload_vram_slots_per_layer > 0;

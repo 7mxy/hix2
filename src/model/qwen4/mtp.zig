@@ -2765,7 +2765,7 @@ pub const MtpRuntime = struct {
         );
     }
 
-    fn mtpForwardTokensEx(
+    pub fn mtpForwardTokensEx(
         self: *MtpRuntime,
         engine: anytype,
         sl_idx: usize,
@@ -2796,7 +2796,7 @@ pub const MtpRuntime = struct {
         return out_tok[0];
     }
 
-    fn stageTargetSFromScratch(
+    pub fn stageTargetSFromScratch(
         self: *MtpRuntime,
         engine: anytype,
         src_tok_off: usize,
@@ -2884,7 +2884,7 @@ pub const MtpRuntime = struct {
         return self.syncPrefillChunkWithVas(engine, sl, null, src_tok_off, pos_start, next_tokens, is_last);
     }
 
-    fn syncPrefillChunkWithVas(
+    pub fn syncPrefillChunkWithVas(
         self: *MtpRuntime,
         engine: anytype,
         sl: *const types.Qwen4SeqSlot,

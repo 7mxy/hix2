@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const p2p_pp = @import("../hal/p2p_pp.zig");
 const pp_plan = @import("pp_plan.zig");
@@ -10,6 +11,7 @@ const mm = @import("../server/multimodal_decode.zig");
 
 pub const MAX_COORD_SEQS: usize = 64;
 const STAGE_QUEUE_CAP: usize = 64;
+pub const MAX_PP_SPEC_DRAFT: usize = 7;
 
 /// Single source of truth for per-model multi-stage PP (`--pp > 1`) capability gating.
 /// Flip a model family to `true` only once its loader, layer loop, KV sizing, and stage
@@ -512,7 +514,78 @@ pub const StageHandle = struct {
         snapshotMetrics: *const fn (ptr: *anyopaque) api.EngineMetricsSnapshot,
         modelInfo: *const fn (ptr: *anyopaque) backend_mod.ModelInfo,
         deinit: *const fn (ptr: *anyopaque) void,
+        /// Optional speculative draft hook (called on the final stage only).
+        /// Returns number of draft tokens written to `out_drafts[0..max_draft]`.
+        draftSpecTokens: ?*const fn (
+            ptr: *anyopaque,
+            slot_idx: usize,
+            seed_tok: u32,
+            pos_before: u32,
+            max_draft: u32,
+            out_drafts: []u32,
+        ) anyerror!u32 = null,
+        /// Optional banked speculative verify forward across all PP stages.
+        /// Writes target argmax predictions into `out_preds[0..tokens.len]` on the final stage.
+        runVerifyStep: ?*const fn (
+            ptr: *anyopaque,
+            slot_idx: usize,
+            tokens: []const u32,
+            pos_start: u32,
+            base_bank: u8,
+            pp_seq: u32,
+            out_preds: []u32,
+        ) anyerror!void = null,
+        /// Optional commit/rollback hook called on every PP stage after acceptance count is decided.
+        commitVerifyState: ?*const fn (
+            ptr: *anyopaque,
+            slot_idx: usize,
+            pos_before: u32,
+            n_accepted: u32,
+            ver_n: u32,
+            base_bank: u8,
+            bonus_tok: u32,
+            tokens: []const u32,
+        ) anyerror!void = null,
     };
+
+    pub fn draftSpecTokens(
+        self: StageHandle,
+        slot_idx: usize,
+        seed_tok: u32,
+        pos_before: u32,
+        max_draft: u32,
+        out_drafts: []u32,
+    ) anyerror!u32 {
+        const f = self.vtable.draftSpecTokens orelse return 0;
+        return f(self.ptr, slot_idx, seed_tok, pos_before, max_draft, out_drafts);
+    }
+
+    pub fn runVerifyStep(
+        self: StageHandle,
+        slot_idx: usize,
+        tokens: []const u32,
+        pos_start: u32,
+        base_bank: u8,
+        pp_seq: u32,
+        out_preds: []u32,
+    ) anyerror!void {
+        const f = self.vtable.runVerifyStep orelse return error.SpecVerifyNotSupported;
+        return f(self.ptr, slot_idx, tokens, pos_start, base_bank, pp_seq, out_preds);
+    }
+
+    pub fn commitVerifyState(
+        self: StageHandle,
+        slot_idx: usize,
+        pos_before: u32,
+        n_accepted: u32,
+        ver_n: u32,
+        base_bank: u8,
+        bonus_tok: u32,
+        tokens: []const u32,
+    ) anyerror!void {
+        const f = self.vtable.commitVerifyState orelse return error.SpecVerifyNotSupported;
+        return f(self.ptr, slot_idx, pos_before, n_accepted, ver_n, base_bank, bonus_tok, tokens);
+    }
 
     pub fn runStep(
         self: StageHandle,
@@ -555,6 +628,12 @@ const StageCmd = struct {
     is_reset: bool = false,
     is_final_prefill: bool = false,
     is_decode: bool = false,
+    is_verify: bool = false,
+    is_commit_verify: bool = false,
+    verify_base_bank: u8 = 0,
+    verify_n_accepted: u32 = 0,
+    verify_n: u32 = 0,
+    verify_bonus_tok: u32 = 0,
 };
 
 const StageResult = struct {
@@ -628,6 +707,7 @@ const ActiveSlot = struct {
     prefill_dispatched: bool = false,
     decode_inflight: bool = false,
     canceled: bool = false,
+    spec_base_bank: u8 = 0,
 };
 
 pub const DEFAULT_MIXED_MICRO_CHUNK: u32 = 128;
@@ -640,6 +720,10 @@ pub const CoordConfig = struct {
     max_active_seqs: usize = 1,
     owns_stages: bool = true,
     owns_mesh: bool = true,
+    /// Maximum speculative draft tokens per PP verify step (`0` = disable PP spec verify).
+    spec_verify_max_draft: u32 = 0,
+    /// Ring size for banked speculative state commits across all PP stages.
+    spec_verify_banks: u8 = 8,
 };
 
 /// Unified, model-agnostic multi-stage pipeline-parallel coordinator (`PP=N` & `TP=M x PP=N`).
@@ -691,10 +775,16 @@ pub const PpCoordinator = struct {
     eos: backend_mod.EosSet = .{},
     total_prefill_tokens: u64 = 0,
     total_decode_steps: u64 = 0,
+    total_spec_steps: u64 = 0,
+    total_spec_proposed: u64 = 0,
+    total_spec_accepted: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
     prefill_rr_cursor: usize = 0,
     worker_ctxs: [pp_plan.MAX_PP_WORLD]WorkerCtx = undefined,
+    spec_verify_preds: [MAX_PP_SPEC_DRAFT + 1]u32 = @splat(0),
+    spec_verify_tokens: [MAX_PP_SPEC_DRAFT + 1]u32 = @splat(0),
+    spec_capable: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -714,6 +804,17 @@ pub const PpCoordinator = struct {
         const stages_owned = try allocator.dupe(StageHandle, stages_in);
         errdefer allocator.free(stages_owned);
 
+        const last_stage = stages_owned[plan.pp_world - 1];
+        var spec_ok = (cfg.spec_verify_max_draft > 0) and (last_stage.vtable.draftSpecTokens != null);
+        if (spec_ok) {
+            for (stages_owned) |sh| {
+                if (sh.vtable.runVerifyStep == null or sh.vtable.commitVerifyState == null) {
+                    spec_ok = false;
+                    break;
+                }
+            }
+        }
+
         const slots = try allocator.alloc(ActiveSlot, max_seqs);
         errdefer allocator.free(slots);
         @memset(slots, .{});
@@ -729,10 +830,13 @@ pub const PpCoordinator = struct {
                 .max_active_seqs = max_seqs,
                 .owns_stages = cfg.owns_stages,
                 .owns_mesh = cfg.owns_mesh,
+                .spec_verify_max_draft = cfg.spec_verify_max_draft,
+                .spec_verify_banks = cfg.spec_verify_banks,
             },
             .stages = stages_owned,
             .mesh = mesh,
             .slots = slots,
+            .spec_capable = spec_ok,
         };
         errdefer coord.stopAndJoinWorkers();
 
@@ -838,6 +942,44 @@ pub const PpCoordinator = struct {
             const cmd = self.queues[s].pop(self.io, &self.failed) orelse return;
             if (cmd.is_reset) {
                 stage.resetSlot(cmd.slot_idx);
+                continue;
+            }
+            if (cmd.is_verify) {
+                const preds_dst: []u32 = if (is_last) self.spec_verify_preds[0..cmd.tokens.len] else &.{};
+                stage.runVerifyStep(
+                    cmd.slot_idx,
+                    cmd.tokens,
+                    cmd.pos_start,
+                    cmd.verify_base_bank,
+                    cmd.pp_seq,
+                    preds_dst,
+                ) catch |err| {
+                    self.recordError(err);
+                    return;
+                };
+                self.stage_done_mu.lockUncancelable(self.io);
+                self.stage_done_seq[s] += 1;
+                self.stage_done_cv.broadcast(self.io);
+                self.stage_done_mu.unlock(self.io);
+                continue;
+            }
+            if (cmd.is_commit_verify) {
+                stage.commitVerifyState(
+                    cmd.slot_idx,
+                    cmd.pos_start,
+                    cmd.verify_n_accepted,
+                    cmd.verify_n,
+                    cmd.verify_base_bank,
+                    cmd.verify_bonus_tok,
+                    cmd.tokens,
+                ) catch |err| {
+                    self.recordError(err);
+                    return;
+                };
+                self.stage_done_mu.lockUncancelable(self.io);
+                self.stage_done_seq[s] += 1;
+                self.stage_done_cv.broadcast(self.io);
+                self.stage_done_mu.unlock(self.io);
                 continue;
             }
             const dec_buf: [1]u32 = .{cmd.decode_token};
@@ -1199,18 +1341,113 @@ pub const PpCoordinator = struct {
             return true;
         }
 
-        // 3. Pipeline decode across all active decoding slots (overlaps concurrently when c >= 2
-        //    and interleaves directly behind any single prefill micro-chunk dispatched above).
-        var dispatched_decode: usize = 0;
-        for (self.slots, 0..) |*sl, idx| {
-            if (!sl.in_use or !sl.prefill_done or sl.decode_inflight) continue;
-            if (sl.canceled) {
+        // Release any canceled non-inflight decode slots before speculative early return
+        // so replacement requests don't hit EngineBusy.
+        for (self.slots) |*sl| {
+            if (sl.in_use and sl.prefill_done and !sl.decode_inflight and sl.canceled) {
                 self.total_requests_cancelled += 1;
                 self.allocator.free(sl.prompt_tokens);
                 sl.* = .{};
                 did_work = true;
-                continue;
             }
+        }
+
+        // 3. Single-sequence greedy speculative decode (draft on last stage + banked verify across all stages).
+        if (self.spec_capable and !hasActivePrefill(self.slots)) {
+            var active_dec_count: usize = 0;
+            var spec_idx: usize = 0;
+            for (self.slots, 0..) |sl, idx| {
+                if (sl.in_use and sl.prefill_done and !sl.decode_inflight and !sl.canceled) {
+                    active_dec_count += 1;
+                    spec_idx = idx;
+                }
+            }
+            if (active_dec_count == 1) {
+                const sl = &self.slots[spec_idx];
+                const max_seq = self.modelInfo().max_seq_len;
+                const rem_toks: u32 = if (sl.sampling.max_tokens > sl.generated)
+                    @intCast(sl.sampling.max_tokens - sl.generated)
+                else
+                    0;
+                const rem_ctx: u32 = if (max_seq > sl.pos + 1) @intCast(@min(max_seq - (sl.pos + 1), MAX_PP_SPEC_DRAFT)) else 0;
+                const max_d: u32 = @min(
+                    @min(self.cfg.spec_verify_max_draft, @as(u32, MAX_PP_SPEC_DRAFT)),
+                    @min(rem_toks -| 1, rem_ctx),
+                );
+                if (util.sampling.isGreedy(sl.sampling) and max_d > 0) {
+                    var drafts: [MAX_PP_SPEC_DRAFT]u32 = @splat(0);
+                    const last_stage = self.stages[self.plan.pp_world - 1];
+                    const k_draft = try last_stage.draftSpecTokens(
+                        spec_idx,
+                        sl.last_token,
+                        sl.pos,
+                        max_d,
+                        drafts[0..max_d],
+                    );
+                    if (k_draft > 0) {
+                        const ver_n: u32 = k_draft + 1;
+                        self.spec_verify_tokens = @splat(0);
+                        self.spec_verify_tokens[0] = sl.last_token;
+                        @memcpy(self.spec_verify_tokens[1 .. 1 + k_draft], drafts[0..k_draft]);
+                        const base_bank = sl.spec_base_bank;
+                        const pos_before = sl.pos;
+                        const seq = self.allocPpSeq();
+                        try self.dispatchAllStages(.{
+                            .req_id = sl.req_id,
+                            .slot_idx = spec_idx,
+                            .tokens = self.spec_verify_tokens[0..ver_n],
+                            .pos_start = pos_before,
+                            .pp_seq = seq,
+                            .is_verify = true,
+                            .verify_base_bank = base_bank,
+                            .verify_n = ver_n,
+                        });
+                        try self.waitStageDrain(self.total_dispatched);
+
+                        var n_accepted: u32 = 0;
+                        while (n_accepted < k_draft and self.spec_verify_preds[n_accepted] == drafts[n_accepted]) : (n_accepted += 1) {}
+                        const bonus_tok = self.spec_verify_preds[n_accepted];
+
+                        try self.dispatchAllStages(.{
+                            .req_id = sl.req_id,
+                            .slot_idx = spec_idx,
+                            .tokens = self.spec_verify_tokens[0..ver_n],
+                            .pos_start = pos_before,
+                            .is_commit_verify = true,
+                            .verify_base_bank = base_bank,
+                            .verify_n_accepted = n_accepted,
+                            .verify_n = ver_n,
+                            .verify_bonus_tok = bonus_tok,
+                        });
+                        try self.waitStageDrain(self.total_dispatched);
+
+                        const n_banks: u8 = @max(@as(u8, 1), self.cfg.spec_verify_banks);
+                        sl.spec_base_bank = @intCast((@as(u32, base_bank) + n_accepted) % n_banks);
+                        self.total_spec_steps += 1;
+                        self.total_spec_proposed += k_draft;
+                        self.total_spec_accepted += n_accepted;
+                        self.total_decode_steps += @as(u64, n_accepted) + 1;
+
+                        for (0..n_accepted) |di| {
+                            if (!sl.in_use) break;
+                            sl.pos = pos_before + @as(u32, @intCast(di)) + 1;
+                            try self.emitTokenDelta(sl, drafts[di], null);
+                        }
+                        if (sl.in_use) {
+                            sl.pos = pos_before + n_accepted + 1;
+                            try self.emitTokenDelta(sl, bonus_tok, null);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 4. Pipeline decode across all active decoding slots (overlaps concurrently when c >= 2
+        //    and interleaves directly behind any single prefill micro-chunk dispatched above).
+        var dispatched_decode: usize = 0;
+        for (self.slots, 0..) |*sl, idx| {
+            if (!sl.in_use or !sl.prefill_done or sl.decode_inflight) continue;
             const seq = self.allocPpSeq();
             sl.decode_inflight = true;
             try self.dispatchAllStages(.{
@@ -1258,9 +1495,19 @@ pub const PpCoordinator = struct {
         m.active_requests = active;
         m.total_prefill_tokens_computed = self.total_prefill_tokens;
         m.total_decode_steps = self.total_decode_steps;
+        m.total_spec_steps = self.total_spec_steps;
+        m.total_spec_proposed = self.total_spec_proposed;
+        m.total_spec_accepted = self.total_spec_accepted;
         m.total_requests_completed = self.total_requests_completed;
         m.total_requests_cancelled = self.total_requests_cancelled;
         return m;
+    }
+
+    fn hasActivePrefill(slots: []const ActiveSlot) bool {
+        for (slots) |sl| {
+            if (sl.in_use and !sl.prefill_done and !sl.canceled) return true;
+        }
+        return false;
     }
 
     pub fn modelInfo(self: *const PpCoordinator) backend_mod.ModelInfo {
@@ -1894,4 +2141,212 @@ test "PpCoordinator caps mixed-step prefill chunks to protect decode ITL" {
     }
     try t.expectEqual(@as(usize, 512), mocks4[0].max_chunk_slot1);
     try t.expectEqual(@as(usize, 1), mocks4[0].chunks_slot1);
+}
+
+test "PpCoordinator speculative verify matches greedy target across accept, reject, and EOS" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = t.io;
+
+    const SpecMock = struct {
+        stage_idx: u32,
+        is_last: bool,
+        committed_pos: u32 = 0,
+        last_bank: u8 = 0,
+        target_seq: []const u32,
+        draft_seq: []const u32,
+        verify_calls: usize = 0,
+        commit_calls: usize = 0,
+        pipe_out: ?*u32 = null,
+        pipe_in: ?*const u32 = null,
+
+        fn runStep(ptr: *anyopaque, _: usize, tokens: []const u32, pos_start: u32, do_sample: bool, _: api.SamplingParams, _: u32) anyerror!?u32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.committed_pos = pos_start + @as(u32, @intCast(tokens.len));
+            if (self.is_last and do_sample) {
+                return self.target_seq[0];
+            }
+            return null;
+        }
+        fn resetSlot(ptr: *anyopaque, _: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.committed_pos = 0;
+            self.last_bank = 0;
+        }
+        fn draftSpecTokens(ptr: *anyopaque, _: usize, _: u32, pos_before: u32, max_draft: u32, out_drafts: []u32) anyerror!u32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const base = pos_before -| 4;
+            var n: u32 = 0;
+            while (n < max_draft and base + n < self.draft_seq.len) : (n += 1) {
+                out_drafts[n] = self.draft_seq[base + n];
+            }
+            return n;
+        }
+        fn runVerifyStep(ptr: *anyopaque, _: usize, tokens: []const u32, pos_start: u32, base_bank: u8, _: u32, out_preds: []u32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.verify_calls += 1;
+            self.last_bank = base_bank;
+            if (!self.is_last) {
+                if (self.pipe_out) |p| p.* = pos_start + @as(u32, @intCast(tokens.len));
+                return;
+            }
+            const base = pos_start -| 3;
+            for (0..tokens.len) |i| {
+                const idx = base + i;
+                out_preds[i] = if (idx < self.target_seq.len) self.target_seq[idx] else 999;
+            }
+        }
+        fn commitVerifyState(ptr: *anyopaque, _: usize, pos_before: u32, n_accepted: u32, _: u32, base_bank: u8, _: u32, _: []const u32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.commit_calls += 1;
+            self.committed_pos = pos_before + n_accepted + 1;
+            self.last_bank = @intCast((@as(u32, base_bank) + n_accepted) % 8);
+        }
+        fn snapshotMetrics(_: *anyopaque) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        fn modelInfo(_: *anyopaque) backend_mod.ModelInfo {
+            return .{ .max_seq_len = 1024, .vocab_size = 1024 };
+        }
+        fn deinit(_: *anyopaque) void {}
+        const vt = StageHandle.VTable{
+            .runStep = runStep,
+            .resetSlot = resetSlot,
+            .snapshotMetrics = snapshotMetrics,
+            .modelInfo = modelInfo,
+            .deinit = deinit,
+            .draftSpecTokens = draftSpecTokens,
+            .runVerifyStep = runVerifyStep,
+            .commitVerifyState = commitVerifyState,
+        };
+        fn handle(self: *@This()) StageHandle {
+            return .{ .ptr = self, .vtable = &vt };
+        }
+    };
+
+    // target_seq[0] is emitted by prefill; then verify checks target_seq[1..].
+    // Drafts match tokens 1, 2, then diverge at 3 (99 != 13), then match 4..6, EOS=2 at index 6.
+    const target = [_]u32{ 10, 11, 12, 13, 14, 15, 2, 17 };
+    const draft = [_]u32{ 11, 12, 99, 14, 15, 2, 17 };
+    var sync_word: u32 = 0;
+    var mocks = [_]SpecMock{
+        .{ .stage_idx = 0, .is_last = false, .target_seq = &target, .draft_seq = &draft, .pipe_out = &sync_word },
+        .{ .stage_idx = 1, .is_last = true, .target_seq = &target, .draft_seq = &draft, .pipe_in = &sync_word },
+    };
+    const handles = [_]StageHandle{ mocks[0].handle(), mocks[1].handle() };
+    const plan = try pp_plan.planStages(40, 1, 2, 2, .{}, null);
+    var coord = try PpCoordinator.init(alloc, io, plan, &handles, null, .{
+        .max_chunk = 16,
+        .micro_chunk = 16,
+        .max_active_seqs = 1,
+        .owns_stages = false,
+        .owns_mesh = false,
+        .spec_verify_max_draft = 4,
+        .spec_verify_banks = 8,
+    });
+    defer coord.deinit();
+    coord.setEosTokens(&.{2});
+
+    const prompt = [_]u32{ 1, 3, 4, 5 };
+    _ = try coord.enqueue(&prompt, &.{}, .{ .max_tokens = 12, .temperature = 0.0 }, null);
+
+    var emitted = std.ArrayList(u32).empty;
+    defer emitted.deinit(alloc);
+    var steps: usize = 0;
+    while (coord.hasActiveWork() and steps < 16) : (steps += 1) {
+        try t.expect(try coord.step());
+        const ds = try coord.takeDeltas(alloc);
+        defer alloc.free(ds);
+        for (ds) |d| try emitted.append(alloc, d.token_id);
+    }
+    try t.expectEqualSlices(u32, target[0..7], emitted.items);
+    try t.expect(mocks[0].verify_calls == mocks[1].verify_calls and mocks[0].verify_calls > 0);
+    try t.expect(mocks[0].commit_calls == mocks[1].commit_calls and mocks[0].commit_calls == mocks[0].verify_calls);
+    try t.expectEqual(mocks[0].committed_pos, mocks[1].committed_pos);
+    const m = coord.snapshotMetrics();
+    try t.expect(m.total_spec_steps >= 2);
+    try t.expect(m.total_spec_accepted >= 2);
+    try t.expectEqual(m.total_spec_accepted + m.total_spec_steps, m.total_decode_steps);
+    try t.expectEqual(@as(u64, mocks[0].committed_pos - 4), m.total_decode_steps);
+}
+
+test "PpCoordinator frees canceled decode slot before speculative early return" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = t.io;
+
+    const CancelSpecMock = struct {
+        is_last: bool,
+        fn runStep(ptr: *anyopaque, _: usize, _: []const u32, _: u32, _: bool, _: api.SamplingParams, _: u32) anyerror!?u32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return if (self.is_last) 10 else null;
+        }
+        fn resetSlot(_: *anyopaque, _: usize) void {}
+        fn draftSpecTokens(_: *anyopaque, _: usize, _: u32, _: u32, _: u32, out_drafts: []u32) anyerror!u32 {
+            out_drafts[0] = 11;
+            return 1;
+        }
+        fn runVerifyStep(ptr: *anyopaque, _: usize, _: []const u32, _: u32, _: u8, _: u32, out_preds: []u32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.is_last) {
+                out_preds[0] = 11;
+                if (out_preds.len > 1) out_preds[1] = 12;
+            }
+        }
+        fn commitVerifyState(_: *anyopaque, _: usize, _: u32, _: u32, _: u32, _: u8, _: u32, _: []const u32) anyerror!void {}
+        fn snapshotMetrics(_: *anyopaque) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        fn modelInfo(_: *anyopaque) backend_mod.ModelInfo {
+            return .{ .max_seq_len = 1024, .vocab_size = 1024 };
+        }
+        fn deinit(_: *anyopaque) void {}
+        const vt = StageHandle.VTable{
+            .runStep = runStep,
+            .resetSlot = resetSlot,
+            .snapshotMetrics = snapshotMetrics,
+            .modelInfo = modelInfo,
+            .deinit = deinit,
+            .draftSpecTokens = draftSpecTokens,
+            .runVerifyStep = runVerifyStep,
+            .commitVerifyState = commitVerifyState,
+        };
+        fn handle(self: *@This()) StageHandle {
+            return .{ .ptr = self, .vtable = &vt };
+        }
+    };
+
+    var mocks = [_]CancelSpecMock{
+        .{ .is_last = false },
+        .{ .is_last = true },
+    };
+    const handles = [_]StageHandle{ mocks[0].handle(), mocks[1].handle() };
+    const plan = try pp_plan.planStages(40, 1, 2, 2, .{}, null);
+    var coord = try PpCoordinator.init(alloc, io, plan, &handles, null, .{
+        .max_chunk = 16,
+        .micro_chunk = 16,
+        .max_active_seqs = 2,
+        .owns_stages = false,
+        .owns_mesh = false,
+        .spec_verify_max_draft = 2,
+        .spec_verify_banks = 8,
+    });
+    defer coord.deinit();
+
+    const prompt = [_]u32{ 1, 3, 4 };
+    _ = try coord.enqueue(&prompt, &.{}, .{ .max_tokens = 12, .temperature = 0.0 }, null);
+    const req_b = try coord.enqueue(&prompt, &.{}, .{ .max_tokens = 12, .temperature = 0.0 }, null);
+    // Finish both prefills so both slots are in decode state.
+    while (!coord.slots[0].prefill_done or !coord.slots[1].prefill_done) {
+        try t.expect(try coord.step());
+        const ds = try coord.takeDeltas(alloc);
+        alloc.free(ds);
+    }
+    try t.expect(coord.cancelRequest(req_b));
+    // Single step must release canceled slot B even as slot A runs speculative verify.
+    try t.expect(try coord.step());
+    const ds2 = try coord.takeDeltas(alloc);
+    alloc.free(ds2);
+    try t.expectEqual(@as(u64, 1), coord.snapshotMetrics().total_requests_cancelled);
+    _ = try coord.enqueue(&prompt, &.{}, .{ .max_tokens = 8, .temperature = 0.0 }, null);
 }

@@ -110,6 +110,8 @@ All standalone profiling flags below are planned to consolidate under `HIX2_PROF
 | `HIX2_M5_CHUNK` *(unregistered)* | `<64..8192>` (clamped) | `auto` (`2048` base) | — | Override Mistral-5 prefill chunk size (`cli/serve.zig:3348`) |
 | `HIX2_DSV41_M1` *(unregistered)* | `sk16\|sk16_h4\|c32_h4` | unset (`0`) | — | Force DeepSeek-V4.1 `M=1` decode kernel variant (`deepseek41/runner.zig:1900`) |
 | `HIX2_DS41_SERIAL_LOAD` *(unregistered)* | `1` disables parallel | `0` (parallel TP>1 GPU) | — | Force sequential per-rank DeepSeek-V4.1 weight loading (`deepseek41/engine.zig:211`) |
+| `HIX2_DS41_FITQ2_GROUPED_PREFILL` | `auto`, `0`, `1` | `auto` | — | Sort routed pairs into 16-row expert tiles above eight rows. Automatic for homogeneous gfx1030 TP2 and TP4. Requires `qwen4_moe.hsaco`. Set `0` for the per-pair path. |
+| `HIX2_DS41_FITQ2_STAGE_PREFILL` | `0`, `1` | `0` | — | With RAM offload, reserve two additional VRAM banks to stage experts during prefill. Check available VRAM before enabling. |
 | `HIX2_A8_SIM` *(unregistered)* | `1` enables; else off | `0` | `--activation a8` (`ppl`) | Simulate symmetric per-token int8 activation quant/dequant on LFM3 (`lfm3/a8_sim.zig:14`) |
 | `HIX2_BENCH_ONLY` *(unregistered)* | substring (`hi2`,`hc`,`gdn`,`qsa`,`p2p`,`mtp`) | unset (all) | — | Filter `bench qwen4-kernels` sections (`qwen4/kernel_bench.zig:3811`) |
 | `HIX2_CPU_TAIL_TEST_STALL_MS` *(unregistered)* | `<u32>` ms | `0` | — | Synthetic CPU tail stall duration for watchdog testing (`cpu/cpu_tail.zig:48`, via `parseEnvU32`) |

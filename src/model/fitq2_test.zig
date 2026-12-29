@@ -2422,7 +2422,7 @@ fn testDeepSeekFitq2RoutedExpert(
     try out.flush();
     if (!pass) return error.VerificationFailed;
 
-    if (ds41_experts.groupedPrefillEnabled()) {
+    if (ds41_experts.groupedPrefillEnabled(1, false)) {
         const sort = try ds41_experts.loadGroupedSortKernel(allocator, io, device, 0, hsaco_dir);
         var scratch = try arena_mod.VramArena.init(device, 0, 16 * 1024 * 1024, mem_kind);
         defer scratch.deinit(device);

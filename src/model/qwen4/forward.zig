@@ -6244,6 +6244,34 @@ pub fn submitLayerGdn(
             },
         };
         _ = try submitDenseExSplitK(self, rk, m_tot, H, &gdn_ab_segs, null, q_par);
+    } else if (rk.k.dense_gemv_pair != null and !rk.k.is_metal and m_tot > 0 and m_tot <= 32) {
+        const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+        const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_tot, 1, h_v, H, 256, m_tot > 1)) 1 else 0;
+        const PairArgs = extern struct {
+            x_va: u64,
+            w_a_va: u64,
+            w_b_va: u64,
+            out_a_va: u64,
+            out_b_va: u64,
+            m_tokens: u32,
+            n_a: u32,
+            n_b: u32,
+            k_cols: u32,
+            use_slc: u32,
+        };
+        const pair_args = PairArgs{
+            .x_va = rk.scratch.blk_in.va,
+            .w_a_va = gw.in_proj_a.va,
+            .w_b_va = gw.in_proj_b.va,
+            .out_a_va = rk.scratch.gdn_a.va,
+            .out_b_va = rk.scratch.gdn_b.va,
+            .m_tokens = m_tot,
+            .n_a = h_v,
+            .n_b = h_v,
+            .k_cols = H,
+            .use_slc = use_slc,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.dense_gemv_pair.?, .{ (h_v + h_v + 1) / 2, m_tot, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&pair_args), null, q_par);
     } else {
         try submitDenseEx(self, rk, rk.scratch.blk_in.va, gw.in_proj_a.va, rk.scratch.gdn_a.va, m_tot, h_v, H, q_par);
         try submitDenseEx(self, rk, rk.scratch.blk_in.va, gw.in_proj_b.va, rk.scratch.gdn_b.va, m_tot, h_v, H, q_par);

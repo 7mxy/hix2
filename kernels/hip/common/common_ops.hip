@@ -210,28 +210,17 @@ void hix2_rms_norm_f32_to_f16(
 // ---------------------------------------------------------------------------
 // 2. Dense FP16 GEMV: grid=((n_rows + 1)/2, m_tokens), block=(64)
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(64)
-void hix2_dense_gemv_f16(
+__device__ __forceinline__ void hix2_dense_gemv_f16_row(
     const uint16_t* __restrict__ x,
     const uint16_t* __restrict__ w,
     uint16_t* __restrict__ out_f16,
     float* __restrict__ out_f32,
-    uint32_t m_tokens,
+    uint32_t t,
+    uint32_t row,
     uint32_t n_rows,
     uint32_t k_cols,
+    uint32_t lane,
     uint32_t use_slc) {
-    const uint32_t t = static_cast<uint32_t>(blockIdx.y);
-    if (t >= m_tokens) {
-        return;
-    }
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & (HIX2_WAVE_SIZE - 1u);
-    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * 2u + wave;
-    if (row >= n_rows) {
-        return;
-    }
-
     G_CPTR(uint16_t) x_row_g = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(x)) + static_cast<uint64_t>(t) * k_cols;
     G_CPTR(uint16_t) w_row_g = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(w)) + static_cast<uint64_t>(row) * k_cols;
     G_PTR(uint16_t) out16_g = reinterpret_cast<G_PTR(uint16_t)>(reinterpret_cast<uint64_t>(out_f16));
@@ -288,6 +277,58 @@ void hix2_dense_gemv_f16(
     acc = hix2_kir::wave_sum_f32(acc);
     if (lane == 0u) {
         hix2_store_gemv_out(out16_g, out32_g, t, n_rows, row, acc);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64)
+void hix2_dense_gemv_f16(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ out_f16,
+    float* __restrict__ out_f32,
+    uint32_t m_tokens,
+    uint32_t n_rows,
+    uint32_t k_cols,
+    uint32_t use_slc) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.y);
+    if (t >= m_tokens) {
+        return;
+    }
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & (HIX2_WAVE_SIZE - 1u);
+    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * 2u + wave;
+    if (row >= n_rows) {
+        return;
+    }
+    hix2_dense_gemv_f16_row(x, w, out_f16, out_f32, t, row, n_rows, k_cols, lane, use_slc);
+}
+
+// Paired LDS-free Dense FP16 GEMV sharing input `x`: grid=((n_a + n_b + 1)/2, m_tokens), block=(64).
+extern "C" __global__ __launch_bounds__(64)
+void hix2_dense_gemv_pair_f16(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ w_a,
+    const uint16_t* __restrict__ w_b,
+    uint16_t* __restrict__ out_a_f16,
+    uint16_t* __restrict__ out_b_f16,
+    uint32_t m_tokens,
+    uint32_t n_a,
+    uint32_t n_b,
+    uint32_t k_cols,
+    uint32_t use_slc) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.y);
+    if (t >= m_tokens) {
+        return;
+    }
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & (HIX2_WAVE_SIZE - 1u);
+    const uint32_t gid = static_cast<uint32_t>(blockIdx.x) * 2u + wave;
+    if (gid < n_a) {
+        hix2_dense_gemv_f16_row(x, w_a, out_a_f16, nullptr, t, gid, n_a, k_cols, lane, use_slc);
+    } else if (gid < n_a + n_b) {
+        hix2_dense_gemv_f16_row(x, w_b, out_b_f16, nullptr, t, gid - n_a, n_b, k_cols, lane, use_slc);
     }
 }
 

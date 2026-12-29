@@ -5,6 +5,7 @@
 //! VCN vision jobs so long-context prefill (64K–262K+) never glitches live audio.
 //! Pure, zero-allocation, fixed-capacity, and deterministic.
 const std = @import("std");
+const hal = @import("../hal/hal.zig");
 
 /// Maximum concurrent streaming audio sessions tracked without allocation.
 pub const MAX_AUDIO_STREAMS: usize = 32;
@@ -721,6 +722,268 @@ pub const ModalityLanePlanner = struct {
 };
 
 // ---------------------------------------------------------------------------
+// Omni-Flow (A3 P2): Zero-copy GpuBuf.va cross-role DAG scheduler
+// ---------------------------------------------------------------------------
+
+/// Maximum nodes tracked inline in an `OmniDagPlan` (zero heap allocation).
+pub const MAX_OMNI_DAG_NODES: usize = 32;
+
+/// Maximum upstream dependencies per `OmniDagNode`.
+pub const MAX_OMNI_DAG_DEPS: usize = 8;
+
+/// Cross-role execution stages in an Omni-Flow multimodal DAG.
+pub const OmniRole = enum(u2) {
+    vcn = 0,
+    lfm3 = 1,
+    dit = 2,
+
+    pub fn defaultLane(self: OmniRole) ModalityLane {
+        return switch (self) {
+            .vcn => .vision_vcn,
+            .lfm3 => .decode_text,
+            .dit => .prefill_chunk,
+        };
+    }
+};
+
+pub const OmniDagError = error{
+    InvalidNodeId,
+    DuplicateNodeId,
+    NodeCapacityExceeded,
+    DependencyCapacityExceeded,
+    MissingDependency,
+    SelfDependency,
+    CycleDetected,
+    NullBufferVa,
+    ZeroBufferSize,
+    BufferVaOverflow,
+    ZeroCopyVaMismatch,
+    CrossDeviceMismatch,
+    BufferSizeMismatch,
+    PlanNotBuilt,
+    OutputBufferTooSmall,
+};
+
+/// Single stage node inside an Omni-Flow cross-role DAG (`VCN` / `LFM3` / `DiT`).
+pub const OmniDagNode = struct {
+    node_id: u32,
+    role: OmniRole,
+    lane: ModalityLane,
+    input_buf: ?hal.GpuBuf = null,
+    output_buf: hal.GpuBuf,
+    deps: [MAX_OMNI_DAG_DEPS]u32 = @splat(0),
+    dep_count: u8 = 0,
+
+    pub fn init(
+        node_id: u32,
+        role: OmniRole,
+        input_buf: ?hal.GpuBuf,
+        output_buf: hal.GpuBuf,
+        dep_ids: []const u32,
+    ) OmniDagError!OmniDagNode {
+        if (node_id == 0) return error.InvalidNodeId;
+        if (dep_ids.len > MAX_OMNI_DAG_DEPS) return error.DependencyCapacityExceeded;
+        try validateGpuBuf(output_buf);
+        if (input_buf) |inb| try validateGpuBuf(inb);
+        var deps: [MAX_OMNI_DAG_DEPS]u32 = @splat(0);
+        for (dep_ids, 0..) |did, i| {
+            if (did == 0) return error.InvalidNodeId;
+            if (did == node_id) return error.SelfDependency;
+            deps[i] = did;
+        }
+        return .{
+            .node_id = node_id,
+            .role = role,
+            .lane = role.defaultLane(),
+            .input_buf = input_buf,
+            .output_buf = output_buf,
+            .deps = deps,
+            .dep_count = @intCast(dep_ids.len),
+        };
+    }
+};
+
+fn validateGpuBuf(buf: hal.GpuBuf) OmniDagError!void {
+    if (buf.va == 0) return error.NullBufferVa;
+    if (buf.size == 0) return error.ZeroBufferSize;
+    _ = std.math.add(u64, buf.va, buf.size) catch return error.BufferVaOverflow;
+}
+
+/// Validates a zero-copy `GpuBuf.va` handoff from `producer_out` to `consumer_in`:
+/// exact base VA match, same device index, and consumer span within producer buffer.
+pub fn validateZeroCopyHandoff(producer_out: hal.GpuBuf, consumer_in: hal.GpuBuf) OmniDagError!void {
+    try validateGpuBuf(producer_out);
+    try validateGpuBuf(consumer_in);
+    if (consumer_in.dev_idx != producer_out.dev_idx) return error.CrossDeviceMismatch;
+    if (consumer_in.va != producer_out.va) return error.ZeroCopyVaMismatch;
+    if (consumer_in.size > producer_out.size) return error.BufferSizeMismatch;
+}
+
+/// Fixed-capacity, zero-allocation topological planner for cross-role Omni-Flow
+/// (`VCN` + `LFM3` + `DiT`) DAGs with cycle rejection and zero-copy `GpuBuf.va`
+/// handoff verification.
+pub const OmniDagPlan = struct {
+    nodes: [MAX_OMNI_DAG_NODES]OmniDagNode = undefined,
+    node_count: usize = 0,
+    topo_order: [MAX_OMNI_DAG_NODES]u8 = @splat(0),
+    topo_len: usize = 0,
+    zero_copy_handoffs: u32 = 0,
+    validated: bool = false,
+
+    pub fn initEmpty() OmniDagPlan {
+        return .{};
+    }
+
+    pub fn reset(self: *OmniDagPlan) void {
+        self.node_count = 0;
+        self.topo_order = @splat(0);
+        self.topo_len = 0;
+        self.zero_copy_handoffs = 0;
+        self.validated = false;
+    }
+
+    fn findNodeIndex(self: *const OmniDagPlan, node_id: u32) ?usize {
+        for (self.nodes[0..self.node_count], 0..) |n, i| {
+            if (n.node_id == node_id) return i;
+        }
+        return null;
+    }
+
+    pub fn addNode(self: *OmniDagPlan, node: OmniDagNode) OmniDagError!void {
+        if (node.node_id == 0) return error.InvalidNodeId;
+        if (node.dep_count > MAX_OMNI_DAG_DEPS) return error.DependencyCapacityExceeded;
+        if (self.node_count >= MAX_OMNI_DAG_NODES) return error.NodeCapacityExceeded;
+        if (self.findNodeIndex(node.node_id) != null) return error.DuplicateNodeId;
+        try validateGpuBuf(node.output_buf);
+        if (node.input_buf) |inb| try validateGpuBuf(inb);
+        for (node.deps[0..node.dep_count]) |did| {
+            if (did == 0) return error.InvalidNodeId;
+            if (did == node.node_id) return error.SelfDependency;
+        }
+
+        self.nodes[self.node_count] = node;
+        self.node_count += 1;
+        self.validated = false;
+        self.topo_len = 0;
+        self.zero_copy_handoffs = 0;
+    }
+
+    /// Validates dependencies, zero-copy `GpuBuf.va` handoffs, and acyclicity,
+    /// computing deterministic topological order (tie-broken by smallest `node_id`).
+    pub fn build(self: *OmniDagPlan) OmniDagError!void {
+        self.validated = false;
+        self.topo_len = 0;
+        self.zero_copy_handoffs = 0;
+        if (self.node_count == 0) {
+            self.validated = true;
+            return;
+        }
+
+        var indegree: [MAX_OMNI_DAG_NODES]u8 = @splat(0);
+        var unique_dep_counts: [MAX_OMNI_DAG_NODES]u8 = @splat(0);
+        var dep_indices: [MAX_OMNI_DAG_NODES][MAX_OMNI_DAG_DEPS]u8 = undefined;
+        var handoffs: u32 = 0;
+
+        // Pass 1: resolve dependency indices, deduplicate edges, and validate zero-copy handoffs.
+        for (self.nodes[0..self.node_count], 0..) |node, i| {
+            var matched_input_parent = false;
+            var unique_deps: u8 = 0;
+            for (node.deps[0..node.dep_count]) |did| {
+                if (did == node.node_id) return error.SelfDependency;
+                const pidx = self.findNodeIndex(did) orelse return error.MissingDependency;
+                const parent = self.nodes[pidx];
+                if (node.dep_count == 1) {
+                    if (node.input_buf) |inb| {
+                        try validateZeroCopyHandoff(parent.output_buf, inb);
+                        matched_input_parent = true;
+                    }
+                } else if (node.input_buf) |inb| {
+                    if (inb.va == parent.output_buf.va) {
+                        try validateZeroCopyHandoff(parent.output_buf, inb);
+                        matched_input_parent = true;
+                    }
+                }
+                var dup = false;
+                for (dep_indices[i][0..unique_deps]) |prev_p| {
+                    if (prev_p == pidx) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    dep_indices[i][unique_deps] = @intCast(pidx);
+                    unique_deps += 1;
+                }
+            }
+            if (node.dep_count > 0 and node.input_buf != null) {
+                if (!matched_input_parent) {
+                    // Distinguish cross-device mismatch from VA mismatch when possible.
+                    if (node.dep_count == 1) {
+                        const parent = self.nodes[dep_indices[i][0]];
+                        try validateZeroCopyHandoff(parent.output_buf, node.input_buf.?);
+                    }
+                    return error.ZeroCopyVaMismatch;
+                }
+                handoffs += 1;
+            }
+            unique_dep_counts[i] = unique_deps;
+            indegree[i] = unique_deps;
+        }
+
+        // Pass 2: Kahn's topological sort with deterministic smallest-node_id selection.
+        var emitted: [MAX_OMNI_DAG_NODES]bool = @splat(false);
+        var order_tmp: [MAX_OMNI_DAG_NODES]u8 = @splat(0);
+        var emitted_count: usize = 0;
+
+        while (emitted_count < self.node_count) {
+            var best_idx: ?usize = null;
+            var best_id: u32 = std.math.maxInt(u32);
+            for (self.nodes[0..self.node_count], 0..) |node, i| {
+                if (emitted[i] or indegree[i] != 0) continue;
+                if (best_idx == null or node.node_id < best_id) {
+                    best_idx = i;
+                    best_id = node.node_id;
+                }
+            }
+            const pick = best_idx orelse return error.CycleDetected;
+            emitted[pick] = true;
+            order_tmp[emitted_count] = @intCast(pick);
+            emitted_count += 1;
+
+            // Decrement indegree of every node depending on `pick`.
+            for (0..self.node_count) |j| {
+                if (emitted[j]) continue;
+                for (dep_indices[j][0..unique_dep_counts[j]]) |pidx| {
+                    if (pidx == pick and indegree[j] > 0) {
+                        indegree[j] -= 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.topo_order = order_tmp;
+        self.topo_len = emitted_count;
+        self.zero_copy_handoffs = handoffs;
+        self.validated = true;
+    }
+
+    pub fn orderedNodeIndices(self: *const OmniDagPlan) OmniDagError![]const u8 {
+        if (!self.validated) return error.PlanNotBuilt;
+        return self.topo_order[0..self.topo_len];
+    }
+
+    pub fn orderedNodeIds(self: *const OmniDagPlan, out: []u32) OmniDagError![]const u32 {
+        if (!self.validated) return error.PlanNotBuilt;
+        if (out.len < self.topo_len) return error.OutputBufferTooSmall;
+        for (self.topo_order[0..self.topo_len], 0..) |nidx, i| {
+            out[i] = self.nodes[nidx].node_id;
+        }
+        return out[0..self.topo_len];
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Deterministic unit & multi-stream simulation tests
 // ---------------------------------------------------------------------------
 
@@ -1195,4 +1458,100 @@ test "multi-stream audio: decode_text anti-starvation also yields to vision_vcn 
     try std.testing.expect(saw_audio);
     try std.testing.expect(saw_vision);
     try std.testing.expect(saw_prefill);
+}
+
+fn makeTestGpuBuf(va: u64, size: u64, dev_idx: u32) hal.GpuBuf {
+    return .{
+        .va = va,
+        .size = size,
+        .handle = va,
+        .host_ptr = null,
+        .kind = .device_cached,
+        .dev_idx = dev_idx,
+    };
+}
+
+test "OmniDagPlan builds zero-copy VCN -> LFM3 -> DiT DAG and diamond tie-breaking" {
+    const vcn_out = makeTestGpuBuf(0x10_0000, 4096, 0);
+    const lfm_out = makeTestGpuBuf(0x20_0000, 8192, 0);
+    const dit_out = makeTestGpuBuf(0x30_0000, 16384, 0);
+
+    // Linear cross-role pipeline inserted out of order.
+    var plan = OmniDagPlan.initEmpty();
+    try plan.addNode(try OmniDagNode.init(30, .dit, lfm_out, dit_out, &.{20}));
+    try plan.addNode(try OmniDagNode.init(20, .lfm3, vcn_out, lfm_out, &.{10}));
+    try plan.addNode(try OmniDagNode.init(10, .vcn, null, vcn_out, &.{}));
+    try plan.build();
+
+    var ids: [MAX_OMNI_DAG_NODES]u32 = undefined;
+    try std.testing.expectEqualSlices(u32, &.{ 10, 20, 30 }, try plan.orderedNodeIds(&ids));
+    try std.testing.expectEqual(@as(u32, 2), plan.zero_copy_handoffs);
+    try std.testing.expectEqual(ModalityLane.vision_vcn, plan.nodes[(try plan.orderedNodeIndices())[0]].lane);
+    try std.testing.expectEqual(ModalityLane.decode_text, plan.nodes[(try plan.orderedNodeIndices())[1]].lane);
+    try std.testing.expectEqual(ModalityLane.prefill_chunk, plan.nodes[(try plan.orderedNodeIndices())[2]].lane);
+
+    // Diamond fan-out/fan-in: VCN(1) -> {LFM3(5), LFM3(2)} -> DiT(9), deterministic tie-break [1, 2, 5, 9].
+    const lfm_b_out = makeTestGpuBuf(0x24_0000, 4096, 0);
+    plan.reset();
+    try plan.addNode(try OmniDagNode.init(1, .vcn, null, vcn_out, &.{}));
+    try plan.addNode(try OmniDagNode.init(5, .lfm3, vcn_out, lfm_out, &.{1}));
+    try plan.addNode(try OmniDagNode.init(2, .lfm3, vcn_out, lfm_b_out, &.{1}));
+    try plan.addNode(try OmniDagNode.init(9, .dit, lfm_out, dit_out, &.{ 2, 5 }));
+    try plan.build();
+
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 5, 9 }, try plan.orderedNodeIds(&ids));
+    try std.testing.expectEqual(@as(u32, 3), plan.zero_copy_handoffs);
+}
+
+test "OmniDagPlan rejects cycles, missing deps, invalid buffers, and zero-copy VA mismatches" {
+    const b0 = makeTestGpuBuf(0x10_0000, 4096, 0);
+    const b1 = makeTestGpuBuf(0x20_0000, 4096, 0);
+    const b2 = makeTestGpuBuf(0x30_0000, 4096, 0);
+
+    // 2-node cycle.
+    var plan = OmniDagPlan.initEmpty();
+    try plan.addNode(try OmniDagNode.init(1, .vcn, b1, b0, &.{2}));
+    try plan.addNode(try OmniDagNode.init(2, .lfm3, b0, b1, &.{1}));
+    try std.testing.expectError(error.CycleDetected, plan.build());
+    try std.testing.expectError(error.PlanNotBuilt, plan.orderedNodeIndices());
+
+    // 3-node cycle across VCN -> LFM3 -> DiT -> VCN.
+    plan.reset();
+    try plan.addNode(try OmniDagNode.init(1, .vcn, b2, b0, &.{3}));
+    try plan.addNode(try OmniDagNode.init(2, .lfm3, b0, b1, &.{1}));
+    try plan.addNode(try OmniDagNode.init(3, .dit, b1, b2, &.{2}));
+    try std.testing.expectError(error.CycleDetected, plan.build());
+
+    // Self-dependency & missing dependency.
+    try std.testing.expectError(error.SelfDependency, OmniDagNode.init(7, .vcn, null, b0, &.{7}));
+    plan.reset();
+    try plan.addNode(try OmniDagNode.init(1, .lfm3, b0, b1, &.{99}));
+    try std.testing.expectError(error.MissingDependency, plan.build());
+
+    // Zero-copy VA mismatch, cross-device mismatch, oversized consumer span.
+    plan.reset();
+    try plan.addNode(try OmniDagNode.init(1, .vcn, null, b0, &.{}));
+    try plan.addNode(try OmniDagNode.init(2, .lfm3, b2, b1, &.{1})); // b2.va != b0.va
+    try std.testing.expectError(error.ZeroCopyVaMismatch, plan.build());
+
+    plan.reset();
+    try plan.addNode(try OmniDagNode.init(1, .vcn, null, b0, &.{}));
+    try plan.addNode(try OmniDagNode.init(2, .lfm3, makeTestGpuBuf(b0.va, 4096, 1), b1, &.{1}));
+    try std.testing.expectError(error.CrossDeviceMismatch, plan.build());
+
+    plan.reset();
+    try plan.addNode(try OmniDagNode.init(1, .vcn, null, b0, &.{}));
+    try plan.addNode(try OmniDagNode.init(2, .lfm3, makeTestGpuBuf(b0.va, 8192, 0), b1, &.{1}));
+    try std.testing.expectError(error.BufferSizeMismatch, plan.build());
+
+    // Null VA, zero size, VA overflow, duplicate ID.
+    try std.testing.expectError(error.NullBufferVa, OmniDagNode.init(1, .vcn, null, makeTestGpuBuf(0, 4096, 0), &.{}));
+    try std.testing.expectError(error.ZeroBufferSize, OmniDagNode.init(1, .vcn, null, makeTestGpuBuf(0x1000, 0, 0), &.{}));
+    try std.testing.expectError(
+        error.BufferVaOverflow,
+        OmniDagNode.init(1, .vcn, null, makeTestGpuBuf(std.math.maxInt(u64) - 10, 4096, 0), &.{}),
+    );
+    plan.reset();
+    try plan.addNode(try OmniDagNode.init(1, .vcn, null, b0, &.{}));
+    try std.testing.expectError(error.DuplicateNodeId, plan.addNode(try OmniDagNode.init(1, .dit, null, b1, &.{})));
 }

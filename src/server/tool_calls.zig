@@ -35,6 +35,7 @@ pub const Protocol = enum {
     dsml,
     muse_atem,
     inkling2,
+    hy41,
 
     pub fn fromTemplate(tpl: ChatTemplate) Protocol {
         return switch (tpl) {
@@ -43,9 +44,29 @@ pub const Protocol = enum {
             .deepseek41 => .dsml,
             .muse_glimmer => .muse_atem,
             .inkling2 => .inkling2,
+            .hy41 => .hy41,
         };
     }
 };
+
+// Verified against `tencent/Hy4.1-flash-INT4` `chat_template.jinja` and `tokenizer.json`.
+pub const hy_start = "<｜hy_start:opensource｜>"; // id 120000
+pub const hy_middle = "<｜hy_middle:opensource｜>"; // id 120001
+pub const hy_pad = "<｜hy_pad:opensource｜>"; // id 120002
+pub const hy_end = "<｜hy_end:opensource｜>"; // id 120025
+pub const hy_think_open = "<think:opensource>"; // id 120029
+pub const hy_think_close = "</think:opensource>"; // id 120030
+pub const hy_toolcall_open = "<tool_call:opensource>"; // id 120033
+pub const hy_toolcall_close = "</tool_call:opensource>"; // id 120034
+pub const hy_toolcalls_open = "<tool_calls:opensource>"; // id 120035
+pub const hy_toolcalls_close = "</tool_calls:opensource>"; // id 120036
+pub const hy_toolresponse_open = "<tool_response:opensource>"; // id 120037
+pub const hy_toolresponse_close = "</tool_response:opensource>"; // id 120038
+pub const hy_reasoning_mode = "<｜reasoning_mode:opensource｜>"; // id 120039
+pub const hy_argkey_open = "<arg_key:opensource>"; // id 120040
+pub const hy_argkey_close = "</arg_key:opensource>"; // id 120041
+pub const hy_argvalue_open = "<arg_value:opensource>"; // id 120042
+pub const hy_argvalue_close = "</arg_value:opensource>"; // id 120043
 
 pub const qwen_think_open = "<think>";
 pub const qwen_think_close = "</think>";
@@ -119,6 +140,16 @@ pub fn isSpecialTokenAllowed(tpl: ChatTemplate, raw: []const u8) bool {
             std.mem.eql(u8, raw, inkling_content_tool_error) or
             std.mem.eql(u8, raw, inkling_end_sampling) or
             std.mem.eql(u8, raw, inkling_end_message),
+        .hy41 => std.mem.eql(u8, raw, hy_think_open) or
+            std.mem.eql(u8, raw, hy_think_close) or
+            std.mem.eql(u8, raw, hy_toolcalls_open) or
+            std.mem.eql(u8, raw, hy_toolcalls_close) or
+            std.mem.eql(u8, raw, hy_toolcall_open) or
+            std.mem.eql(u8, raw, hy_toolcall_close) or
+            std.mem.eql(u8, raw, hy_argkey_open) or
+            std.mem.eql(u8, raw, hy_argkey_close) or
+            std.mem.eql(u8, raw, hy_argvalue_open) or
+            std.mem.eql(u8, raw, hy_argvalue_close),
     };
 }
 
@@ -388,6 +419,30 @@ pub fn appendToolsDeclaration(
                 try appendToolDefJson(allocator, out, def, false, false, false);
             }
         },
+        .hy41 => {
+            // Matches `tencent/Hy4.1-flash-INT4` `chat_template.jinja` (`render_tools_prompt`).
+            try out.appendSlice(
+                allocator,
+                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+            );
+            for (tools.array.items, 0..) |t, i| {
+                if (i != 0) try out.append(allocator, '\n');
+                const def = try extractToolDef(t);
+                try appendToolDefJson(allocator, out, def, false, false, false);
+            }
+            try out.appendSlice(
+                allocator,
+                "\n</tools>\n\nFor function call returns, you should first print " ++ hy_toolcalls_open ++
+                    "\nFor each function call, you should return object like:\n" ++
+                    hy_toolcall_open ++ "{function-name}" ++
+                    hy_argkey_open ++ "{arg-key-1}" ++ hy_argkey_close ++
+                    hy_argvalue_open ++ "{arg-value-1}" ++ hy_argvalue_close ++
+                    hy_argkey_open ++ "{arg-key-2}" ++ hy_argkey_close ++
+                    hy_argvalue_open ++ "{arg-value-2}" ++ hy_argvalue_close ++
+                    "..." ++ hy_toolcall_close ++
+                    "\nAt the end of function call returns, you should print " ++ hy_toolcalls_close,
+            );
+        },
         .inkling2 => {
             // Matches Inkling-2-Mini chat_template.jinja (`tool_declare` + HTML-safe sorted JSON).
             try out.appendSlice(allocator, inkling_msg_system);
@@ -589,6 +644,26 @@ pub fn appendToolCallHistory(
                 try out.appendSlice(allocator, "</atem:invoke>\n</atem:function_calls>");
                 try out.appendSlice(allocator, if (i + 1 == tool_calls.array.items.len) muse_eot else muse_eom);
             },
+            .hy41 => {
+                if (i == 0) try out.appendSlice(allocator, hy_toolcalls_open);
+                try out.appendSlice(allocator, hy_toolcall_open);
+                try out.appendSlice(allocator, nc.name);
+                if (nc.args_val) |av| {
+                    if (av == .object) {
+                        var it = av.object.iterator();
+                        while (it.next()) |entry| {
+                            try out.appendSlice(allocator, hy_argkey_open);
+                            try out.appendSlice(allocator, entry.key_ptr.*);
+                            try out.appendSlice(allocator, hy_argkey_close);
+                            try out.appendSlice(allocator, hy_argvalue_open);
+                            try appendParamValueText(allocator, out, entry.value_ptr.*);
+                            try out.appendSlice(allocator, hy_argvalue_close);
+                        }
+                    }
+                }
+                try out.appendSlice(allocator, hy_toolcall_close);
+                if (i + 1 == tool_calls.array.items.len) try out.appendSlice(allocator, hy_toolcalls_close);
+            },
             .inkling2 => {
                 try out.appendSlice(allocator, inkling_msg_model);
                 try out.appendSlice(allocator, nc.name);
@@ -622,6 +697,7 @@ pub fn appendToolResultOpen(allocator: std.mem.Allocator, out: *std.ArrayList(u8
             try out.appendSlice(allocator, tool_name);
             try out.appendSlice(allocator, "\">\n");
         },
+        .hy41 => try out.appendSlice(allocator, hy_start ++ "tool" ++ hy_middle ++ hy_toolresponse_open),
         .inkling2 => {
             try out.appendSlice(allocator, inkling_msg_tool);
             try out.appendSlice(allocator, tool_name);
@@ -637,6 +713,7 @@ pub fn appendToolResultClose(allocator: std.mem.Allocator, out: *std.ArrayList(u
         .lfm3 => try out.appendSlice(allocator, "\n</tool_response><|im_end|>\n"),
         .deepseek41 => try out.appendSlice(allocator, "<｜tool▁output▁end｜>"),
         .muse_glimmer => try out.appendSlice(allocator, "\n</tool_output><|eot|>"),
+        .hy41 => try out.appendSlice(allocator, hy_toolresponse_close ++ hy_end),
         .inkling2 => try out.appendSlice(allocator, inkling_end_message),
     }
 }
@@ -764,7 +841,7 @@ fn parseQwenXmlFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const 
                 first_param = false;
                 try appendJsonString(allocator, &args_json, p_name, false);
                 try args_json.append(allocator, ':');
-                try appendJsonString(allocator, &args_json, val, false);
+                try appendTypedJsonParam(allocator, &args_json, val, false);
             }
             if (!saw_func_close) return error.InvalidToolCall;
             try args_json.append(allocator, '}');
@@ -1138,6 +1215,81 @@ fn skipJsonValue(raw: []const u8, start: usize) ?usize {
     }
 }
 
+/// Parse Hy4.1-Flash native tool calls:
+/// `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`.
+fn parseHy41Fallible(allocator: std.mem.Allocator, req_id: u64, raw: []const u8) !ParsedOutput {
+    const calls_open = std.mem.indexOf(u8, raw, hy_toolcalls_open);
+    const first_call = std.mem.indexOf(u8, raw, hy_toolcall_open);
+    const first_pos = if (calls_open) |co|
+        (if (first_call) |fc| @min(co, fc) else co)
+    else
+        (first_call orelse return emptyParsedOutput(allocator, raw));
+
+    const content = try allocator.dupe(u8, raw[0..first_pos]);
+    errdefer allocator.free(content);
+    var calls = std.ArrayList(ToolCall).empty;
+    errdefer freeCalls(allocator, &calls);
+
+    var cursor = first_pos;
+    if (calls_open) |co| {
+        if (co == first_pos) cursor += hy_toolcalls_open.len;
+    }
+
+    while (cursor < raw.len) {
+        while (cursor < raw.len and isWs(raw[cursor])) cursor += 1;
+        if (cursor >= raw.len) break;
+        if (std.mem.startsWith(u8, raw[cursor..], hy_toolcalls_close)) {
+            cursor += hy_toolcalls_close.len;
+            break;
+        }
+        if (!std.mem.startsWith(u8, raw[cursor..], hy_toolcall_open)) return error.InvalidToolCall;
+        cursor += hy_toolcall_open.len;
+        const call_end = std.mem.indexOfPos(u8, raw, cursor, hy_toolcall_close) orelse return error.InvalidToolCall;
+        const body = raw[cursor..call_end];
+        cursor = call_end + hy_toolcall_close.len;
+
+        const first_key = std.mem.indexOf(u8, body, hy_argkey_open);
+        const fn_name = std.mem.trim(u8, if (first_key) |fk| body[0..fk] else body, " \t\r\n");
+        if (!isValidToolName(fn_name)) return error.InvalidToolCall;
+
+        var args_json = std.ArrayList(u8).empty;
+        errdefer args_json.deinit(allocator);
+        try args_json.append(allocator, '{');
+        var first_param = true;
+        var p_cursor: usize = first_key orelse body.len;
+        while (p_cursor < body.len) {
+            const k_start = std.mem.indexOfPos(u8, body, p_cursor, hy_argkey_open) orelse break;
+            const k_after = k_start + hy_argkey_open.len;
+            const k_end = std.mem.indexOfPos(u8, body, k_after, hy_argkey_close) orelse return error.InvalidToolCall;
+            const k_name = std.mem.trim(u8, body[k_after..k_end], " \t\r\n");
+            if (k_name.len == 0) return error.InvalidToolCall;
+            const v_start = std.mem.indexOfPos(u8, body, k_end + hy_argkey_close.len, hy_argvalue_open) orelse return error.InvalidToolCall;
+            const v_after = v_start + hy_argvalue_open.len;
+            const v_end = std.mem.indexOfPos(u8, body, v_after, hy_argvalue_close) orelse return error.InvalidToolCall;
+            const v_raw = body[v_after..v_end];
+
+            if (!first_param) try args_json.append(allocator, ',');
+            first_param = false;
+            try appendJsonString(allocator, &args_json, k_name, false);
+            try args_json.append(allocator, ':');
+            try appendTypedJsonParam(allocator, &args_json, v_raw, false);
+            p_cursor = v_end + hy_argvalue_close.len;
+        }
+        try args_json.append(allocator, '}');
+
+        const id = try makeToolCallId(allocator, req_id, calls.items.len);
+        errdefer allocator.free(id);
+        const owned_name = try allocator.dupe(u8, fn_name);
+        errdefer allocator.free(owned_name);
+        const owned_args = try args_json.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_args);
+        try calls.append(allocator, .{ .id = id, .name = owned_name, .arguments = owned_args });
+    }
+
+    if (calls.items.len == 0) return error.InvalidToolCall;
+    return .{ .content = content, .calls = try calls.toOwnedSlice(allocator) };
+}
+
 pub fn parseOutputForTemplate(allocator: std.mem.Allocator, tpl: ChatTemplate, req_id: u64, raw: []const u8) !ParsedOutput {
     return switch (Protocol.fromTemplate(tpl)) {
         .mistral5 => mistral5_tools.parseOutput(allocator, req_id, raw),
@@ -1146,6 +1298,10 @@ pub fn parseOutputForTemplate(allocator: std.mem.Allocator, tpl: ChatTemplate, r
             else => emptyParsedOutput(allocator, raw),
         },
         .dsml => parseDsmlFallible(allocator, req_id, raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => emptyParsedOutput(allocator, raw),
+        },
+        .hy41 => parseHy41Fallible(allocator, req_id, raw) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => emptyParsedOutput(allocator, raw),
         },
@@ -1180,15 +1336,80 @@ pub fn parseOutputForTemplate(allocator: std.mem.Allocator, tpl: ChatTemplate, r
 // Streaming multi-family parser (reasoning + content + buffered tool calls)
 // ---------------------------------------------------------------------------
 
+pub const ToolCallDelta = struct {
+    index: usize,
+    /// Non-empty on the first chunk for a tool call (signals stream open / block start).
+    id: []u8 = &.{},
+    name: []u8 = &.{},
+    /// Incremental JSON fragment for `function.arguments` (OpenAI) / `partial_json` (Anthropic).
+    arguments_delta: []u8 = &.{},
+
+    pub fn deinit(self: *ToolCallDelta, allocator: std.mem.Allocator) void {
+        if (self.id.len > 0) allocator.free(self.id);
+        if (self.name.len > 0) allocator.free(self.name);
+        if (self.arguments_delta.len > 0) allocator.free(self.arguments_delta);
+        self.* = .{ .index = 0 };
+    }
+};
+
 pub const StreamSegments = struct {
     segments: []reasoning.Segment = &.{},
+    tool_deltas: []ToolCallDelta = &.{},
 
     pub fn deinit(self: *StreamSegments, allocator: std.mem.Allocator) void {
         for (self.segments) |seg| allocator.free(seg.text);
         if (self.segments.len > 0) allocator.free(self.segments);
+        for (self.tool_deltas) |*td| td.deinit(allocator);
+        if (self.tool_deltas.len > 0) allocator.free(self.tool_deltas);
         self.segments = &.{};
+        self.tool_deltas = &.{};
     }
 };
+
+fn appendJsonEscapedContent(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            0x08 => try out.appendSlice(allocator, "\\b"),
+            0x0c => try out.appendSlice(allocator, "\\f"),
+            else => {
+                if (c < 0x20) {
+                    var buf: [6]u8 = undefined;
+                    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}));
+                } else {
+                    try out.append(allocator, c);
+                }
+            },
+        }
+    }
+}
+
+fn pushToolDelta(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(ToolCallDelta),
+    index: usize,
+    id: ?[]const u8,
+    name: ?[]const u8,
+    args_delta: []const u8,
+) !void {
+    if (id == null and name == null and args_delta.len == 0) return;
+    const owned_id: []u8 = if (id) |v| try allocator.dupe(u8, v) else &.{};
+    errdefer if (owned_id.len > 0) allocator.free(owned_id);
+    const owned_name: []u8 = if (name) |v| try allocator.dupe(u8, v) else &.{};
+    errdefer if (owned_name.len > 0) allocator.free(owned_name);
+    const owned_args: []u8 = if (args_delta.len > 0) try allocator.dupe(u8, args_delta) else &.{};
+    errdefer if (owned_args.len > 0) allocator.free(owned_args);
+    try list.append(allocator, .{
+        .index = index,
+        .id = owned_id,
+        .name = owned_name,
+        .arguments_delta = owned_args,
+    });
+}
 
 fn pushSeg(allocator: std.mem.Allocator, list: *std.ArrayList(reasoning.Segment), kind: reasoning.SegmentKind, text: []const u8) !void {
     if (text.len == 0) return;
@@ -1277,15 +1498,43 @@ fn museOpenTailToLen(text: []const u8) usize {
 
 const InklingState = enum { header, content, reasoning, tool_json };
 
+const IncToolPhase = enum {
+    seek_tool,
+    seek_func,
+    in_func,
+    in_param_val,
+    seek_tool_close,
+    m5_seek_call,
+    m5_in_json,
+    failed,
+};
+
 pub const NativeStream = struct {
     tpl: ChatTemplate = .inkling2,
     tools_enabled: bool = false,
+    /// When true, emit incremental `tool_deltas` as tokens arrive instead of buffering until `finish()`.
+    stream_tool_deltas: bool = false,
     /// True when the prompt entered structured framing (`<|message_model|>` for Inkling-2,
     /// `<|start|>assistant` for Muse Glimmer, or `<think>` for DeepSeek/Qwen/LFM3/Mistral).
     structured_active: bool = false,
     pending: std.ArrayList(u8) = .empty,
     /// Buffered tool payload bytes (single-stream tool block for qwen/dsml).
     tool_raw: std.ArrayList(u8) = .empty,
+    /// Incremental tool-call streaming cursor/state (into `tool_raw`).
+    inc_phase: IncToolPhase = .seek_tool,
+    inc_cursor: usize = 0,
+    inc_call_idx: usize = 0,
+    inc_param_count: usize = 0,
+    inc_val_started: bool = false,
+    inc_param_streaming_str: bool = false,
+    inc_call_open_pos: usize = 0,
+    inc_resume_from: ?usize = null,
+    inc_m5_depth: usize = 0,
+    inc_m5_in_str: bool = false,
+    inc_m5_esc: bool = false,
+    streamed_call_count: usize = 0,
+    inc_open_call: bool = false,
+    inc_open_str: bool = false,
     /// Channel-scoped Muse state.
     muse_channel: enum { wait_header, reasoning, content, tool, drop } = .wait_header,
     muse_tool_body: std.ArrayList(u8) = .empty,
@@ -1316,6 +1565,7 @@ pub const NativeStream = struct {
                 if (std.mem.endsWith(u8, prompt_text, reasoning.think_open)) rp.startInReasoning();
                 self.rparser = rp;
                 self.structured_active = true;
+                self.inc_phase = .m5_seek_call;
             },
             .qwen_xml => {
                 var rp = reasoning.Parser.initWithMarkers(allocator, true, qwen_think_open, qwen_think_close, qwen_tool_open, &.{});
@@ -1335,6 +1585,20 @@ pub const NativeStream = struct {
                 );
                 rp.tools_enabled = tools_enabled;
                 if (std.mem.endsWith(u8, prompt_text, qwen_think_open)) rp.startInReasoning();
+                self.rparser = rp;
+                self.structured_active = true;
+            },
+            .hy41 => {
+                var rp = reasoning.Parser.initWithMarkers(
+                    allocator,
+                    true,
+                    hy_think_open,
+                    hy_think_close,
+                    hy_toolcalls_open,
+                    &.{hy_toolcall_open},
+                );
+                rp.tools_enabled = tools_enabled;
+                if (std.mem.endsWith(u8, prompt_text, hy_think_open)) rp.startInReasoning();
                 self.rparser = rp;
                 self.structured_active = true;
             },
@@ -1372,12 +1636,316 @@ pub const NativeStream = struct {
         }
     }
 
+    fn drainQwenToolDeltas(self: *NativeStream, allocator: std.mem.Allocator, req_id: u64, final: bool, deltas: *std.ArrayList(ToolCallDelta)) !void {
+        const raw = self.tool_raw.items;
+        while (true) {
+            switch (self.inc_phase) {
+                .failed => return,
+                .seek_tool => {
+                    while (self.inc_cursor < raw.len and isWs(raw[self.inc_cursor])) self.inc_cursor += 1;
+                    if (self.inc_cursor >= raw.len) return;
+                    const rem = raw[self.inc_cursor..];
+                    if (std.mem.startsWith(u8, rem, qwen_tool_open)) {
+                        self.inc_call_open_pos = self.inc_cursor;
+                        self.inc_cursor += qwen_tool_open.len;
+                        self.inc_phase = .seek_func;
+                        continue;
+                    }
+                    if (!final and rem.len < qwen_tool_open.len and std.mem.startsWith(u8, qwen_tool_open, rem)) return;
+                    if (self.streamed_call_count == 0) self.inc_phase = .failed;
+                    return;
+                },
+                .seek_func => {
+                    while (self.inc_cursor < raw.len and isWs(raw[self.inc_cursor])) self.inc_cursor += 1;
+                    if (self.inc_cursor >= raw.len) return;
+                    const rem = raw[self.inc_cursor..];
+                    if (std.mem.startsWith(u8, rem, qwen_func_prefix)) {
+                        const gt = std.mem.indexOfScalar(u8, rem[qwen_func_prefix.len..], '>') orelse return;
+                        const fn_name = std.mem.trim(u8, rem[qwen_func_prefix.len .. qwen_func_prefix.len + gt], " \t\r\n");
+                        if (!isValidToolName(fn_name)) {
+                            self.inc_phase = .failed;
+                            return;
+                        }
+                        self.inc_cursor += qwen_func_prefix.len + gt + 1;
+                        self.inc_param_count = 0;
+                        self.inc_open_call = true;
+                        self.inc_open_str = false;
+                        const id = try makeToolCallId(allocator, req_id, self.inc_call_idx);
+                        defer allocator.free(id);
+                        try pushToolDelta(allocator, deltas, self.inc_call_idx, id, fn_name, "{");
+                        self.streamed_call_count += 1;
+                        self.inc_phase = .in_func;
+                        continue;
+                    }
+                    if (!final and rem.len < qwen_func_prefix.len and std.mem.startsWith(u8, qwen_func_prefix, rem)) return;
+                    // JSON-inside-<tool_call> fallback handled by buffered finish() from this call onward.
+                    self.inc_resume_from = self.inc_call_open_pos;
+                    self.inc_phase = .failed;
+                    return;
+                },
+                .in_func => {
+                    while (self.inc_cursor < raw.len and isWs(raw[self.inc_cursor])) self.inc_cursor += 1;
+                    if (self.inc_cursor >= raw.len) return;
+                    const rem = raw[self.inc_cursor..];
+                    if (std.mem.startsWith(u8, rem, qwen_func_close)) {
+                        self.inc_cursor += qwen_func_close.len;
+                        try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, "}");
+                        self.inc_open_call = false;
+                        self.inc_call_idx += 1;
+                        self.inc_phase = .seek_tool_close;
+                        continue;
+                    }
+                    if (std.mem.startsWith(u8, rem, qwen_param_prefix)) {
+                        const gt = std.mem.indexOfScalar(u8, rem[qwen_param_prefix.len..], '>') orelse return;
+                        const p_name = std.mem.trim(u8, rem[qwen_param_prefix.len .. qwen_param_prefix.len + gt], " \t\r\n");
+                        if (p_name.len == 0) {
+                            self.inc_phase = .failed;
+                            return;
+                        }
+                        self.inc_cursor += qwen_param_prefix.len + gt + 1;
+                        var hdr = std.ArrayList(u8).empty;
+                        defer hdr.deinit(allocator);
+                        if (self.inc_param_count > 0) try hdr.append(allocator, ',');
+                        try appendJsonString(allocator, &hdr, p_name, false);
+                        try hdr.append(allocator, ':');
+                        self.inc_param_count += 1;
+                        self.inc_val_started = false;
+                        self.inc_param_streaming_str = false;
+                        self.inc_open_str = false;
+                        try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, hdr.items);
+                        self.inc_phase = .in_param_val;
+                        continue;
+                    }
+                    if (!final) {
+                        if ((rem.len < qwen_func_close.len and std.mem.startsWith(u8, qwen_func_close, rem)) or
+                            (rem.len < qwen_param_prefix.len and std.mem.startsWith(u8, qwen_param_prefix, rem)))
+                            return;
+                    }
+                    return;
+                },
+                .in_param_val => {
+                    if (!self.inc_val_started) {
+                        if (self.inc_cursor >= raw.len) return;
+                        if (raw[self.inc_cursor] == '\n') self.inc_cursor += 1;
+                        self.inc_val_started = true;
+                    }
+                    const rem = raw[self.inc_cursor..];
+                    if (rem.len == 0) return;
+                    if (!self.inc_param_streaming_str) {
+                        if (std.mem.indexOf(u8, rem, qwen_param_close)) |ci| {
+                            var val = rem[0..ci];
+                            if (val.len > 0 and val[val.len - 1] == '\n') val = val[0 .. val.len - 1];
+                            var frag = std.ArrayList(u8).empty;
+                            defer frag.deinit(allocator);
+                            try appendTypedJsonParam(allocator, &frag, val, false);
+                            try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
+                            self.inc_open_str = false;
+                            self.inc_cursor += ci + qwen_param_close.len;
+                            self.inc_phase = .in_func;
+                            continue;
+                        }
+                        if (final) {
+                            var frag = std.ArrayList(u8).empty;
+                            defer frag.deinit(allocator);
+                            try appendTypedJsonParam(allocator, &frag, rem, false);
+                            try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
+                            self.inc_open_str = false;
+                            self.inc_cursor = raw.len;
+                            return;
+                        }
+                        // Decide whether this parameter can be a typed JSON value (`{`, `[`, `"`, number, bool, null).
+                        // If not, immediately open a JSON string and stream chunks incrementally.
+                        const trimmed_left = std.mem.trimStart(u8, rem, " \t\r\n");
+                        if (trimmed_left.len == 0) return;
+                        const c0 = trimmed_left[0];
+                        // Ignore a trailing newline or partial `</parameter>` opener when testing keywords.
+                        const kw_end = std.mem.indexOfAny(u8, trimmed_left, "\r\n<") orelse trimmed_left.len;
+                        const kw_slice = std.mem.trimEnd(u8, trimmed_left[0..kw_end], " \t");
+                        const kw_has_more = (kw_end < trimmed_left.len and trimmed_left[kw_end] != '<' and
+                            std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n").len > 0 and
+                            !std.mem.startsWith(u8, qwen_param_close, std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n")) and
+                            !std.mem.startsWith(u8, std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n"), qwen_param_close));
+                        const could_be_json_val = switch (c0) {
+                            '{', '[', '"', '-', '0'...'9' => true,
+                            't' => !kw_has_more and (std.mem.startsWith(u8, "true", kw_slice) or std.mem.eql(u8, kw_slice, "true")),
+                            'f' => !kw_has_more and (std.mem.startsWith(u8, "false", kw_slice) or std.mem.eql(u8, kw_slice, "false")),
+                            'n' => !kw_has_more and (std.mem.startsWith(u8, "null", kw_slice) or std.mem.eql(u8, kw_slice, "null")),
+                            else => false,
+                        };
+                        if (could_be_json_val) return;
+                        // Definitely a plain string: emit opening quote and fall through to streaming escape loop.
+                        self.inc_param_streaming_str = true;
+                        self.inc_open_str = true;
+                        try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, "\"");
+                    }
+                    if (std.mem.indexOf(u8, rem, qwen_param_close)) |ci| {
+                        var val = rem[0..ci];
+                        if (val.len > 0 and val[val.len - 1] == '\n') val = val[0 .. val.len - 1];
+                        var frag = std.ArrayList(u8).empty;
+                        defer frag.deinit(allocator);
+                        try appendJsonEscapedContent(allocator, &frag, val);
+                        try frag.append(allocator, '"');
+                        try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
+                        self.inc_open_str = false;
+                        self.inc_param_streaming_str = false;
+                        self.inc_cursor += ci + qwen_param_close.len;
+                        self.inc_phase = .in_func;
+                        continue;
+                    }
+                    if (final) {
+                        var frag = std.ArrayList(u8).empty;
+                        defer frag.deinit(allocator);
+                        try appendJsonEscapedContent(allocator, &frag, rem);
+                        try frag.append(allocator, '"');
+                        try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
+                        self.inc_open_str = false;
+                        self.inc_param_streaming_str = false;
+                        self.inc_cursor = raw.len;
+                        return;
+                    }
+                    var hold = partialSuffixLen(rem, &.{ "\n" ++ qwen_param_close, qwen_param_close });
+                    if (hold == 0 and rem[rem.len - 1] == '\n') hold = 1;
+                    // Also keep one trailing `\n` held back if the next byte starts `</parameter>`.
+                    if (hold < rem.len and rem[rem.len - hold - 1] == '\n') hold += 1;
+                    const safe = rem.len - hold;
+                    if (safe == 0) return;
+                    var frag = std.ArrayList(u8).empty;
+                    defer frag.deinit(allocator);
+                    try appendJsonEscapedContent(allocator, &frag, rem[0..safe]);
+                    try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
+                    self.inc_cursor += safe;
+                    return;
+                },
+                .seek_tool_close => {
+                    while (self.inc_cursor < raw.len and isWs(raw[self.inc_cursor])) self.inc_cursor += 1;
+                    if (self.inc_cursor >= raw.len) return;
+                    const rem = raw[self.inc_cursor..];
+                    if (std.mem.startsWith(u8, rem, qwen_tool_close)) {
+                        self.inc_cursor += qwen_tool_close.len;
+                        self.inc_phase = .seek_tool;
+                        continue;
+                    }
+                    if (!final and rem.len < qwen_tool_close.len and std.mem.startsWith(u8, qwen_tool_close, rem)) return;
+                    self.inc_phase = .seek_tool;
+                    return;
+                },
+                else => return,
+            }
+        }
+    }
+
+    fn drainMistralToolDeltas(self: *NativeStream, allocator: std.mem.Allocator, req_id: u64, final: bool, deltas: *std.ArrayList(ToolCallDelta)) !void {
+        _ = final;
+        const raw = self.tool_raw.items;
+        while (true) {
+            switch (self.inc_phase) {
+                .failed => return,
+                .m5_seek_call => {
+                    const hit = std.mem.indexOfPos(u8, raw, self.inc_cursor, mistral5_tools.tool_call_marker) orelse return;
+                    const after_marker = hit + mistral5_tools.tool_call_marker.len;
+                    const args_pos = std.mem.indexOfPos(u8, raw, after_marker, mistral5_tools.args_marker) orelse return;
+                    var name_slice = std.mem.trim(u8, raw[after_marker..args_pos], " \t\r\n");
+                    var explicit_id: ?[]const u8 = null;
+                    if (std.mem.indexOf(u8, name_slice, mistral5_tools.call_id_marker)) |cid_pos| {
+                        const id_val = std.mem.trim(u8, name_slice[cid_pos + mistral5_tools.call_id_marker.len ..], " \t\r\n");
+                        if (id_val.len > 0) explicit_id = id_val;
+                        name_slice = std.mem.trim(u8, name_slice[0..cid_pos], " \t\r\n");
+                    }
+                    if (!isValidToolName(name_slice)) {
+                        self.inc_resume_from = hit;
+                        self.inc_phase = .failed;
+                        return;
+                    }
+                    const json_start_raw = args_pos + mistral5_tools.args_marker.len;
+                    const json_ws_off = blk_ws: {
+                        var k = json_start_raw;
+                        while (k < raw.len and isWs(raw[k])) k += 1;
+                        break :blk_ws k;
+                    };
+                    if (json_ws_off >= raw.len) return;
+                    // Validate argument prefix BEFORE committing metadata:
+                    // reject header forms like `[TOOL_CALLS]bash[ARGS]call_0[ARGS]{...}` cleanly
+                    // so buffered `mistral5_tools.parseOutput` handles ID recovery.
+                    if (raw[json_ws_off] != '{' and raw[json_ws_off] != '[') {
+                        self.inc_resume_from = hit;
+                        self.inc_phase = .failed;
+                        return;
+                    }
+                    // Scan balanced JSON container and validate with strict JSON parse before publishing
+                    // so trailing commas / invalid escapes / truncated objects fall back to buffered recovery.
+                    var i = json_ws_off;
+                    var depth: usize = 0;
+                    var in_str = false;
+                    var esc = false;
+                    var closed = false;
+                    while (i < raw.len) : (i += 1) {
+                        const ch = raw[i];
+                        if (in_str) {
+                            if (esc) {
+                                esc = false;
+                            } else if (ch == '\\') {
+                                esc = true;
+                            } else if (ch == '"') {
+                                in_str = false;
+                            }
+                            continue;
+                        }
+                        if (ch == '"') {
+                            in_str = true;
+                        } else if (ch == '{' or ch == '[') {
+                            depth += 1;
+                        } else if (ch == '}' or ch == ']') {
+                            if (depth > 0) depth -= 1;
+                            if (depth == 0) {
+                                i += 1;
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!closed) return;
+                    const candidate = raw[json_ws_off..i];
+                    var arena = std.heap.ArenaAllocator.init(allocator);
+                    defer arena.deinit();
+                    _ = std.json.parseFromSlice(std.json.Value, arena.allocator(), candidate, .{ .parse_numbers = false }) catch {
+                        // Invalid JSON (e.g. trailing comma or bad escape): hand off to buffered recovery!
+                        self.inc_resume_from = hit;
+                        self.inc_phase = .failed;
+                        return;
+                    };
+                    const owned_gen_id: ?[]u8 = if (explicit_id == null) try makeToolCallId(allocator, req_id, self.inc_call_idx) else null;
+                    defer if (owned_gen_id) |gid| allocator.free(gid);
+                    const id = explicit_id orelse owned_gen_id.?;
+                    try pushToolDelta(allocator, deltas, self.inc_call_idx, id, name_slice, candidate);
+                    self.streamed_call_count += 1;
+                    self.inc_call_idx += 1;
+                    self.inc_cursor = i;
+                    continue;
+                },
+                else => return,
+            }
+        }
+    }
+
+    fn drainToolDeltas(self: *NativeStream, allocator: std.mem.Allocator, req_id: u64, final: bool, deltas: *std.ArrayList(ToolCallDelta)) !void {
+        if (!self.stream_tool_deltas or !self.tools_enabled or !self.tool_started) return;
+        switch (Protocol.fromTemplate(self.tpl)) {
+            .qwen_xml => try self.drainQwenToolDeltas(allocator, req_id, final, deltas),
+            .mistral5 => try self.drainMistralToolDeltas(allocator, req_id, final, deltas),
+            else => {},
+        }
+    }
+
     fn pushLinear(self: *NativeStream, allocator: std.mem.Allocator, piece: []const u8, final: bool, req_id: u64) !StreamSegments {
-        _ = req_id;
         var out = std.ArrayList(reasoning.Segment).empty;
         errdefer {
             for (out.items) |s| allocator.free(s.text);
             out.deinit(allocator);
+        }
+        var deltas = std.ArrayList(ToolCallDelta).empty;
+        errdefer {
+            for (deltas.items) |*td| td.deinit(allocator);
+            deltas.deinit(allocator);
         }
         if (self.rparser) |*rp| {
             var res = if (final) try rp.finish() else try rp.push(piece);
@@ -1406,8 +1974,9 @@ pub const NativeStream = struct {
                 }
             }
         }
+        try self.drainToolDeltas(allocator, req_id, final, &deltas);
         try self.recordSegments(allocator, out.items);
-        return .{ .segments = try out.toOwnedSlice(allocator) };
+        return .{ .segments = try out.toOwnedSlice(allocator), .tool_deltas = try deltas.toOwnedSlice(allocator) };
     }
 
     fn flushMuseTool(self: *NativeStream, allocator: std.mem.Allocator, req_id: u64, out: *std.ArrayList(reasoning.Segment)) !void {
@@ -1677,9 +2246,19 @@ pub const NativeStream = struct {
 
     pub fn push(self: *NativeStream, allocator: std.mem.Allocator, req_id: u64, piece: []const u8) !StreamSegments {
         return switch (Protocol.fromTemplate(self.tpl)) {
-            .mistral5, .qwen_xml, .dsml => self.pushLinear(allocator, piece, false, req_id),
+            .mistral5, .qwen_xml, .dsml, .hy41 => self.pushLinear(allocator, piece, false, req_id),
             .muse_atem => self.pushMuse(allocator, piece, false, req_id),
             .inkling2 => self.pushInkling(allocator, piece, false, req_id),
+        };
+    }
+
+    /// Drain already-completed tool calls (used for Inkling/Muse when an earlier
+    /// call finished before a later content stop sequence triggered).
+    pub fn takeCompletedCalls(self: *NativeStream, allocator: std.mem.Allocator) ![]ToolCall {
+        return switch (Protocol.fromTemplate(self.tpl)) {
+            .muse_atem => if (self.muse_calls.items.len > 0) try self.muse_calls.toOwnedSlice(allocator) else try allocator.alloc(ToolCall, 0),
+            .inkling2 => if (self.inkling_calls.items.len > 0) try self.inkling_calls.toOwnedSlice(allocator) else try allocator.alloc(ToolCall, 0),
+            else => try allocator.alloc(ToolCall, 0),
         };
     }
 
@@ -1690,7 +2269,7 @@ pub const NativeStream = struct {
         calls: []ToolCall,
     } {
         var segs = switch (Protocol.fromTemplate(self.tpl)) {
-            .mistral5, .qwen_xml, .dsml => try self.pushLinear(allocator, "", true, req_id),
+            .mistral5, .qwen_xml, .dsml, .hy41 => try self.pushLinear(allocator, "", true, req_id),
             .muse_atem => try self.pushMuse(allocator, "", true, req_id),
             .inkling2 => try self.pushInkling(allocator, "", true, req_id),
         };
@@ -1700,8 +2279,72 @@ pub const NativeStream = struct {
         errdefer allocator.free(out_calls);
 
         switch (Protocol.fromTemplate(self.tpl)) {
-            .mistral5, .qwen_xml, .dsml => {
-                if (self.tool_raw.items.len > 0) {
+            .mistral5, .qwen_xml, .dsml, .hy41 => {
+                if (self.stream_tool_deltas and self.streamed_call_count > 0) {
+                    // Close any truncated open string/object cleanly — EXCEPT when a parameter value
+                    // was opened with zero value bytes emitted (preserve incomplete-XML rejection).
+                    const qwen_pending_empty_val = (Protocol.fromTemplate(self.tpl) == .qwen_xml and
+                        self.inc_phase == .in_param_val and !self.inc_param_streaming_str);
+                    if ((self.inc_open_str or self.inc_open_call) and !qwen_pending_empty_val) {
+                        var extra = std.ArrayList(ToolCallDelta).empty;
+                        defer {
+                            for (extra.items) |*td| td.deinit(allocator);
+                            extra.deinit(allocator);
+                        }
+                        var closer_buf: [2]u8 = undefined;
+                        var clen: usize = 0;
+                        if (self.inc_open_str) {
+                            closer_buf[clen] = '"';
+                            clen += 1;
+                            self.inc_open_str = false;
+                        }
+                        if (self.inc_open_call and Protocol.fromTemplate(self.tpl) == .qwen_xml) {
+                            closer_buf[clen] = '}';
+                            clen += 1;
+                            self.inc_open_call = false;
+                        }
+                        if (clen > 0) {
+                            try pushToolDelta(allocator, &extra, self.inc_call_idx, null, null, closer_buf[0..clen]);
+                            var combined = std.ArrayList(ToolCallDelta).empty;
+                            errdefer {
+                                for (combined.items) |*td| td.deinit(allocator);
+                                combined.deinit(allocator);
+                            }
+                            try combined.appendSlice(allocator, segs.tool_deltas);
+                            allocator.free(segs.tool_deltas);
+                            segs.tool_deltas = &.{};
+                            try combined.appendSlice(allocator, extra.items);
+                            extra.clearRetainingCapacity();
+                            segs.tool_deltas = try combined.toOwnedSlice(allocator);
+                        }
+                    }
+                    // Keep buffered fallback available for unstreamed trailing calls (e.g. mixed XML + JSON
+                    // `<tool_call>` or Mistral-5 `[ARGS]call_0[ARGS]` / recovery tails).
+                    if (self.inc_phase == .failed) {
+                        const resume_off = self.inc_resume_from orelse self.inc_cursor;
+                        if (resume_off < self.tool_raw.items.len) {
+                            var parsed_tail = try parseOutputForTemplate(allocator, self.tpl, req_id, self.tool_raw.items[resume_off..]);
+                            defer allocator.free(parsed_tail.content);
+                            if (self.tools_enabled and parsed_tail.calls.len > 0) {
+                                // Offset generated IDs so they never collide with already-streamed calls.
+                                for (parsed_tail.calls, 0..) |*tc, j| {
+                                    if (std.mem.startsWith(u8, tc.id, "call_")) {
+                                        const new_id = try makeToolCallId(allocator, req_id, self.streamed_call_count + j);
+                                        allocator.free(tc.id);
+                                        tc.id = new_id;
+                                    }
+                                }
+                                allocator.free(out_calls);
+                                out_calls = parsed_tail.calls;
+                                parsed_tail.calls = &.{};
+                            } else {
+                                for (parsed_tail.calls) |*tc| tc.deinit(allocator);
+                                allocator.free(parsed_tail.calls);
+                            }
+                        }
+                    }
+                    self.tool_raw.clearRetainingCapacity();
+                } else if (self.tool_raw.items.len > 0) {
                     var parsed = try parseOutputForTemplate(allocator, self.tpl, req_id, self.tool_raw.items);
                     if (self.tools_enabled and parsed.calls.len > 0) {
                         allocator.free(out_calls);
@@ -1824,7 +2467,7 @@ test "tool_calls: Qwen4 (chatml) and LFM3 chunk-boundary streaming, multi-tool, 
         try std.testing.expectEqualStrings("bash", res.calls[0].name);
         try std.testing.expectEqualStrings("{\"command\":\"echo hi\"}", res.calls[0].arguments);
         try std.testing.expectEqualStrings("read_file", res.calls[1].name);
-        try std.testing.expectEqualStrings("{\"path\":\"src/main.zig\",\"limit\":\"10\"}", res.calls[1].arguments);
+        try std.testing.expectEqualStrings("{\"path\":\"src/main.zig\",\"limit\":10}", res.calls[1].arguments);
     }
 
     // LFM3 with malformed tool payload falls back to raw content without dropping bytes.
@@ -2139,4 +2782,248 @@ test "tool_calls: unified JSON recovery across mistral5, qwen4/lfm3, inkling2, d
 
 test {
     std.testing.refAllDecls(recovery);
+}
+
+test "incremental tool-call streaming emits multi-chunk and parallel valid JSON deltas" {
+    const allocator = std.testing.allocator;
+
+    // 1. Qwen XML multi-chunk + parallel tool calls.
+    const qwen_raw =
+        "<think>plan</think>Working.\n" ++
+        "<tool_call>\n<function=edit>\n<parameter=path>\nsrc/a.zig\n</parameter>\n<parameter=content>\nline1\nline2\n</parameter>\n</function>\n</tool_call>\n" ++
+        "<tool_call>\n<function=bash>\n<parameter=command>\nzig build test\n</parameter>\n</function>\n</tool_call>";
+
+    var ns = NativeStream.init(allocator, .chatml, true, "", false);
+    defer ns.deinit(allocator);
+    ns.stream_tool_deltas = true;
+
+    var args_acc = [2]std.ArrayList(u8){ .empty, .empty };
+    defer for (&args_acc) |*a| a.deinit(allocator);
+    var seen_names = [2][]u8{ &.{}, &.{} };
+    defer for (seen_names) |n| if (n.len > 0) allocator.free(n);
+    var delta_events: usize = 0;
+
+    var pos: usize = 0;
+    while (pos < qwen_raw.len) : (pos += 5) {
+        const end = @min(pos + 5, qwen_raw.len);
+        var segs = try ns.push(allocator, 77, qwen_raw[pos..end]);
+        defer segs.deinit(allocator);
+        for (segs.tool_deltas) |td| {
+            delta_events += 1;
+            if (td.name.len > 0) seen_names[td.index] = try allocator.dupe(u8, td.name);
+            try args_acc[td.index].appendSlice(allocator, td.arguments_delta);
+        }
+    }
+    var fin = try ns.finish(allocator, 77);
+    defer {
+        fin.segments.deinit(allocator);
+        for (fin.calls) |*c| c.deinit(allocator);
+        allocator.free(fin.calls);
+    }
+    for (fin.segments.tool_deltas) |td| {
+        delta_events += 1;
+        if (td.name.len > 0) seen_names[td.index] = try allocator.dupe(u8, td.name);
+        try args_acc[td.index].appendSlice(allocator, td.arguments_delta);
+    }
+    // Must have streamed incrementally (many chunks, not 1 buffered chunk at finish) and not duplicated in fin.calls.
+    try std.testing.expect(delta_events >= 6);
+    try std.testing.expectEqual(@as(usize, 0), fin.calls.len);
+    try std.testing.expectEqual(@as(usize, 2), ns.streamed_call_count);
+    try std.testing.expectEqualStrings("edit", seen_names[0]);
+    try std.testing.expectEqualStrings("bash", seen_names[1]);
+    try std.testing.expectEqualStrings("{\"path\":\"src/a.zig\",\"content\":\"line1\\nline2\"}", args_acc[0].items);
+    try std.testing.expectEqualStrings("{\"command\":\"zig build test\"}", args_acc[1].items);
+    const p0 = try std.json.parseFromSlice(std.json.Value, allocator, args_acc[0].items, .{});
+    defer p0.deinit();
+    const p1 = try std.json.parseFromSlice(std.json.Value, allocator, args_acc[1].items, .{});
+    defer p1.deinit();
+
+    // 2. Mistral 5 incremental JSON streaming (multi-chunk + parallel).
+    const m5_raw = "[TOOL_CALLS]read[ARGS]{\"path\":\"foo.txt\"}[TOOL_CALLS]bash[ARGS]{\"cmd\":\"ls\"}";
+    var ms = NativeStream.init(allocator, .mistral5, true, "", false);
+    defer ms.deinit(allocator);
+    ms.stream_tool_deltas = true;
+    var m_acc = [2]std.ArrayList(u8){ .empty, .empty };
+    defer for (&m_acc) |*a| a.deinit(allocator);
+    var m_events: usize = 0;
+    pos = 0;
+    while (pos < m5_raw.len) : (pos += 4) {
+        const end = @min(pos + 4, m5_raw.len);
+        var segs = try ms.push(allocator, 88, m5_raw[pos..end]);
+        defer segs.deinit(allocator);
+        for (segs.tool_deltas) |td| {
+            m_events += 1;
+            try m_acc[td.index].appendSlice(allocator, td.arguments_delta);
+        }
+    }
+    var mfin = try ms.finish(allocator, 88);
+    defer {
+        mfin.segments.deinit(allocator);
+        for (mfin.calls) |*c| c.deinit(allocator);
+        allocator.free(mfin.calls);
+    }
+    try std.testing.expectEqualStrings("{\"path\":\"foo.txt\"}", m_acc[0].items);
+    try std.testing.expectEqualStrings("{\"cmd\":\"ls\"}", m_acc[1].items);
+    try std.testing.expect(m_events >= 2);
+}
+
+test "Commit 5: Hy4.1 native :opensource template parsing and streaming round-trip" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(Protocol.hy41, Protocol.fromTemplate(.hy41));
+    try std.testing.expect(isSpecialTokenAllowed(.hy41, hy_think_open));
+    try std.testing.expect(isSpecialTokenAllowed(.hy41, hy_toolcalls_open));
+    try std.testing.expect(isSpecialTokenAllowed(.hy41, hy_argkey_open));
+    try std.testing.expect(!isSpecialTokenAllowed(.hy41, hy_end));
+
+    const sample =
+        "plan</think:opensource>Checking.\n" ++
+        hy_toolcalls_open ++
+        hy_toolcall_open ++ "bash" ++
+        hy_argkey_open ++ "command" ++ hy_argkey_close ++
+        hy_argvalue_open ++ "uname -a" ++ hy_argvalue_close ++
+        hy_argkey_open ++ "timeout" ++ hy_argkey_close ++
+        hy_argvalue_open ++ "30" ++ hy_argvalue_close ++
+        hy_toolcall_close ++
+        hy_toolcall_open ++ "read" ++
+        hy_argkey_open ++ "path" ++ hy_argkey_close ++
+        hy_argvalue_open ++ "src/main.zig" ++ hy_argvalue_close ++
+        hy_toolcall_close ++
+        hy_toolcalls_close;
+
+    const res = try runChunked(allocator, .hy41, true, hy_start ++ "assistant" ++ hy_middle ++ hy_think_open, sample, 7);
+    defer freeChunked(allocator, res);
+    try std.testing.expectEqualStrings("plan", res.reasoning);
+    try std.testing.expectEqualStrings("Checking.\n", res.content);
+    try std.testing.expectEqual(@as(usize, 2), res.calls.len);
+    try std.testing.expectEqualStrings("bash", res.calls[0].name);
+    try std.testing.expectEqualStrings("{\"command\":\"uname -a\",\"timeout\":30}", res.calls[0].arguments);
+    try std.testing.expectEqualStrings("read", res.calls[1].name);
+    try std.testing.expectEqualStrings("{\"path\":\"src/main.zig\"}", res.calls[1].arguments);
+}
+
+test "streamed Qwen XML arguments preserve typed JSON values matching appendTypedJsonParam" {
+    const allocator = std.testing.allocator;
+    const raw =
+        "<tool_call>\n<function=deploy>\n" ++
+        "<parameter=count>\n42\n</parameter>\n" ++
+        "<parameter=flag>\ntrue\n</parameter>\n" ++
+        "<parameter=empty>\nnull\n</parameter>\n" ++
+        "<parameter=obj>\n{\"a\":1}\n</parameter>\n" ++
+        "<parameter=arr>\n[1,2]\n</parameter>\n" ++
+        "<parameter=text>\nsrc/main.zig\n</parameter>\n" ++
+        "<parameter=word>\ntrue story\n</parameter>\n" ++
+        "</function>\n</tool_call>";
+
+    var ns = NativeStream.init(allocator, .chatml, true, "", false);
+    defer ns.deinit(allocator);
+    ns.stream_tool_deltas = true;
+
+    var args_acc = std.ArrayList(u8).empty;
+    defer args_acc.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < raw.len) : (pos += 5) {
+        const end = @min(pos + 5, raw.len);
+        var segs = try ns.push(allocator, 91, raw[pos..end]);
+        defer segs.deinit(allocator);
+        for (segs.tool_deltas) |td| try args_acc.appendSlice(allocator, td.arguments_delta);
+    }
+    var fin = try ns.finish(allocator, 91);
+    defer {
+        fin.segments.deinit(allocator);
+        for (fin.calls) |*c| c.deinit(allocator);
+        allocator.free(fin.calls);
+    }
+    for (fin.segments.tool_deltas) |td| try args_acc.appendSlice(allocator, td.arguments_delta);
+
+    try std.testing.expectEqualStrings(
+        "{\"count\":42,\"flag\":true,\"empty\":null,\"obj\":{\"a\":1},\"arr\":[1,2],\"text\":\"src/main.zig\",\"word\":\"true story\"}",
+        args_acc.items,
+    );
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, args_acc.items, .{});
+    defer parsed.deinit();
+    const o = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, 42), o.get("count").?.integer);
+    try std.testing.expect(o.get("flag").?.bool);
+    try std.testing.expect(o.get("empty").? == .null);
+    try std.testing.expectEqual(@as(i64, 1), o.get("obj").?.object.get("a").?.integer);
+    try std.testing.expectEqual(@as(usize, 2), o.get("arr").?.array.items.len);
+    try std.testing.expectEqualStrings("src/main.zig", o.get("text").?.string);
+    try std.testing.expectEqualStrings("true story", o.get("word").?.string);
+
+    // Buffered Qwen XML matches incremental streaming types identically!
+    var buffered = try parseOutputForTemplate(allocator, .chatml, 91, raw);
+    defer buffered.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), buffered.calls.len);
+    try std.testing.expectEqualStrings(args_acc.items, buffered.calls[0].arguments);
+
+    // Mixed Qwen XML + JSON fallback preserves trailing unstreamed call without duplicating call 0.
+    const mixed_raw = "<tool_call>\n<function=f>\n</function>\n</tool_call><tool_call>{\"name\":\"g\",\"arguments\":{\"k\":1}}</tool_call>";
+    var mns = NativeStream.init(allocator, .chatml, true, "", false);
+    defer mns.deinit(allocator);
+    mns.stream_tool_deltas = true;
+    var seg_mix = try mns.push(allocator, 92, mixed_raw);
+    defer seg_mix.deinit(allocator);
+    var fin_mix = try mns.finish(allocator, 92);
+    defer {
+        fin_mix.segments.deinit(allocator);
+        for (fin_mix.calls) |*c| c.deinit(allocator);
+        allocator.free(fin_mix.calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), mns.streamed_call_count);
+    try std.testing.expectEqual(@as(usize, 1), fin_mix.calls.len);
+    try std.testing.expectEqualStrings("g", fin_mix.calls[0].name);
+    try std.testing.expectEqualStrings("{\"k\":1}", fin_mix.calls[0].arguments);
+
+    // Mistral-5 `[ARGS]call_0[ARGS]{...}` header form and trailing-comma recovery fall back cleanly.
+    const m5_cid = "[TOOL_CALLS]bash[ARGS]call_0[ARGS]{\"command\":\"ls\"}";
+    var m5s = NativeStream.init(allocator, .mistral5, true, "", false);
+    defer m5s.deinit(allocator);
+    m5s.stream_tool_deltas = true;
+    var m5_seg = try m5s.push(allocator, 93, m5_cid);
+    defer m5_seg.deinit(allocator);
+    var m5_fin = try m5s.finish(allocator, 93);
+    defer {
+        m5_fin.segments.deinit(allocator);
+        for (m5_fin.calls) |*c| c.deinit(allocator);
+        allocator.free(m5_fin.calls);
+    }
+    try std.testing.expectEqual(@as(usize, 0), m5s.streamed_call_count);
+    try std.testing.expectEqual(@as(usize, 1), m5_fin.calls.len);
+    try std.testing.expectEqualStrings("call_0", m5_fin.calls[0].id);
+    try std.testing.expectEqualStrings("{\"command\":\"ls\"}", m5_fin.calls[0].arguments);
+
+    const m5_rec = "[TOOL_CALLS]f[ARGS]{\"x\":1,}";
+    var m5r = NativeStream.init(allocator, .mistral5, true, "", false);
+    defer m5r.deinit(allocator);
+    m5r.stream_tool_deltas = true;
+    var m5r_seg = try m5r.push(allocator, 94, m5_rec);
+    defer m5r_seg.deinit(allocator);
+    var m5r_fin = try m5r.finish(allocator, 94);
+    defer {
+        m5r_fin.segments.deinit(allocator);
+        for (m5r_fin.calls) |*c| c.deinit(allocator);
+        allocator.free(m5r_fin.calls);
+    }
+    try std.testing.expectEqual(@as(usize, 0), m5r.streamed_call_count);
+    try std.testing.expectEqual(@as(usize, 1), m5r_fin.calls.len);
+    try std.testing.expectEqualStrings("{\"x\":1}", m5r_fin.calls[0].arguments);
+
+    // Truncated parameter with no value bytes does not emit invalid `{"p":}`.
+    const trunc_qwen = "<tool_call><function=f><parameter=p>";
+    var tns = NativeStream.init(allocator, .chatml, true, "", false);
+    defer tns.deinit(allocator);
+    tns.stream_tool_deltas = true;
+    var t_acc = std.ArrayList(u8).empty;
+    defer t_acc.deinit(allocator);
+    var t_seg = try tns.push(allocator, 95, trunc_qwen);
+    defer t_seg.deinit(allocator);
+    for (t_seg.tool_deltas) |td| try t_acc.appendSlice(allocator, td.arguments_delta);
+    var t_fin = try tns.finish(allocator, 95);
+    defer {
+        t_fin.segments.deinit(allocator);
+        for (t_fin.calls) |*c| c.deinit(allocator);
+        allocator.free(t_fin.calls);
+    }
+    for (t_fin.segments.tool_deltas) |td| try t_acc.appendSlice(allocator, td.arguments_delta);
+    try std.testing.expect(std.mem.indexOf(u8, t_acc.items, "{\"p\":}") == null);
 }

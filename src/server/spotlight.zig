@@ -97,6 +97,7 @@ pub const PromptTemplate = enum {
     mistral5,
     muse_glimmer,
     deepseek41,
+    hy41,
 
     pub fn fromAny(tpl: anytype) PromptTemplate {
         return switch (tpl) {
@@ -106,6 +107,7 @@ pub const PromptTemplate = enum {
             .mistral5 => .mistral5,
             .muse_glimmer => .muse_glimmer,
             .deepseek41 => .deepseek41,
+            .hy41 => .hy41,
         };
     }
 };
@@ -882,6 +884,7 @@ fn appendPromptBoilerplate(
             .mistral5 => try prompt.appendSlice(allocator, "<s>[INST]"),
             .muse_glimmer => try prompt.appendSlice(allocator, "<|begin_of_text|><|start|>user<|message|>"),
             .deepseek41 => try prompt.appendSlice(allocator, "<｜begin▁of▁sentence｜><｜User｜>"),
+            .hy41 => try prompt.appendSlice(allocator, "<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>"),
         }
     } else {
         switch (template) {
@@ -891,6 +894,7 @@ fn appendPromptBoilerplate(
             .mistral5 => try prompt.appendSlice(allocator, "[/INST]"),
             .muse_glimmer => try prompt.appendSlice(allocator, "<|eot|><|start|>assistant to=user<|message|>"),
             .deepseek41 => try prompt.appendSlice(allocator, "<｜Assistant｜><think>"),
+            .hy41 => try prompt.appendSlice(allocator, "<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>"),
         }
     }
 }

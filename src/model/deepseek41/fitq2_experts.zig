@@ -119,8 +119,27 @@ pub const Bank = struct {
     }
 };
 
-pub fn groupedPrefillEnabled() bool {
-    return std.mem.eql(u8, @import("util").env.getSlice("HIX2_DS41_FITQ2_GROUPED_PREFILL") orelse "", "1");
+fn useGroupedPrefill(value: ?[]const u8, world: usize, all_gfx1030: bool) bool {
+    const mode = value orelse "auto";
+    if (std.mem.eql(u8, mode, "auto")) return all_gfx1030 and (world == 2 or world == 4);
+    return std.mem.eql(u8, mode, "1");
+}
+
+pub fn groupedPrefillEnabled(world: usize, all_gfx1030: bool) bool {
+    const env = @import("util").env;
+    return useGroupedPrefill(env.getSlice(env.Names.ds41_fitq2_grouped_prefill), world, all_gfx1030);
+}
+
+test "DeepSeek FITQ2 grouped prefill auto requires homogeneous gfx1030 TP2 or TP4" {
+    for ([_]usize{ 1, 2, 4, 8 }) |world| {
+        const expected = world == 2 or world == 4;
+        try std.testing.expectEqual(expected, useGroupedPrefill(null, world, true));
+        try std.testing.expectEqual(expected, useGroupedPrefill("auto", world, true));
+        try std.testing.expect(!useGroupedPrefill(null, world, false));
+        try std.testing.expect(!useGroupedPrefill("0", world, true));
+        try std.testing.expect(!useGroupedPrefill("invalid", world, true));
+        try std.testing.expect(useGroupedPrefill("1", world, false));
+    }
 }
 
 pub fn loadGroupedSortKernel(

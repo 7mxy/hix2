@@ -903,6 +903,7 @@ pub const Ds41Kernels = struct {
         hsaco_dir: []const u8,
         is_metal: bool,
         qmode: weights_mod.QuantMode,
+        grouped_prefill: bool,
     ) !Ds41Kernels {
         const mhc_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_mhc.hsaco");
         const mla_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_sparse_mla.hsaco");
@@ -1049,7 +1050,7 @@ pub const Ds41Kernels = struct {
             }, .allow_missing);
         } else |_| {}
 
-        if (qmode == .fitq2 and fitq2_experts.groupedPrefillEnabled()) {
+        if (qmode == .fitq2 and grouped_prefill) {
             out.qwen4_moe_sort_tiles_1cta = try fitq2_experts.loadGroupedSortKernel(allocator, io, device, dev_idx, hsaco_dir);
         }
 
@@ -1608,6 +1609,12 @@ pub const Runner = struct {
         try validateRunnerConfigEx(&w_ranks[0].mc, rcfg.allow_no_engram, backend_kind);
         if (is_metal and dev_indices.len != 1) return error.UnsupportedTpWorld;
 
+        const all_gfx1030 = gfx: {
+            if (is_metal) break :gfx false;
+            for (dev_indices) |idx| if (device.gfxTarget(idx) != hal.parseGfxTarget("gfx1030")) break :gfx false;
+            break :gfx true;
+        };
+        const grouped_prefill = fitq2_experts.groupedPrefillEnabled(dev_indices.len, all_gfx1030);
         const mc = &w_ranks[0].mc;
         const m: usize = rcfg.max_chunk;
         const h: usize = mc.hidden_size;
@@ -1652,7 +1659,7 @@ pub const Runner = struct {
             if (owns_sig) sig_val = try device.allocSignal(dev_i);
             errdefer if (owns_sig) device.freeSignal(dev_i, sig_val);
 
-            const k = try Ds41Kernels.load(allocator, io, device, dev_i, hsaco_dir, is_metal, w_r.quant_mode);
+            const k = try Ds41Kernels.load(allocator, io, device, dev_i, hsaco_dir, is_metal, w_r.quant_mode, grouped_prefill);
             var rk_mk_opt: ?mtp_mod.MtpKernels = null;
             var rk_remap_i32_k: ?hal.KernelDesc = null;
             var rk_engram_dequant_k: ?hal.KernelDesc = null;
@@ -2103,11 +2110,7 @@ pub const Runner = struct {
             .device = device,
             .is_metal = is_metal,
             .rcfg = rcfg,
-            .fitq2_prefill = fitq2_projection.Prefill.select(util.env.getSlice(util.env.Names.ds41_fitq2_prefill_tile) orelse "", ranks.len, gfx1030_group: {
-                if (is_metal or ranks.len != 4) break :gfx1030_group false;
-                for (ranks) |rank| if (device.gfxTarget(rank.dev_idx) != hal.parseGfxTarget("gfx1030")) break :gfx1030_group false;
-                break :gfx1030_group true;
-            }),
+            .fitq2_prefill = fitq2_projection.Prefill.select(util.env.getSlice(util.env.Names.ds41_fitq2_prefill_tile) orelse "", ranks.len, all_gfx1030),
             .prof_phases = prof_phases,
             .prof_prefill = prof_prefill,
             .prof_sys_freq = prof_sys_freq,

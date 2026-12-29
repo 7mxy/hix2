@@ -28,7 +28,8 @@ The request enters the HTTP server, is normalized and tokenized, and is enqueued
 
 The HTTP server in `src/server/io_uring_http.zig` handles requests with Linux `io_uring` and falls back to POSIX sockets on macOS. It bounds headers, request bodies, and concurrent connections so an oversized request fails before touching model state. Protocol adapters in `src/server/openai_anthropic.zig`, `src/server/spotlight.zig`, and `src/server/systemone_api.zig` translate wire formats into one internal request. The model engines stay independent of API dialects.
 
-- **Generation:** `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, and `/v1/messages` stream SSE token deltas; `/v1/audio/generations` serves speech output. The same path accepts text, image, video, and audio content.
+- **Generation:** `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, and `/v1/messages` stream SSE token deltas. The same path accepts text, image, video, and audio content and serves LFM3 speech output.
+- **Music reference path:** `/v1/audio/generations` invokes the ACE-Music reference pipeline when an ACE-Music model is loaded and returns `501` otherwise; its text embedding and PCM synthesis are deterministic placeholders until the neural components are integrated.
 - **Scoring and decisions:** `/v1/spotlight` scores candidate items without generating tokens; `/v1/decisions` (and its System One aliases) runs one forward pass and returns structured output.
 - **Operations:** `/health`, `/v1/models`, `/metrics`, and `/debug/profile` report model, device, and profiling state. The wire protocols and limits are in [guides/spotlight-and-decisions.md](guides/spotlight-and-decisions.md) and [MANUAL.md](MANUAL.md).
 
@@ -47,11 +48,13 @@ Build gates reject kernels that violate the architecture contract. The instructi
 
 ### Runtime: choosing an execution path
 
+Execution paths are model-specific and some are opt-in. By default, persistent and verify megakernels run Inkling-2 and Qwen4; DeepSeek-V4.1 opts into its M1 decode and M6/M8 verify megakernels with `HIX2_DSV41_MEGA=1`. Mistral-5 routes decode and MTP verification through `GraphCaptureSink` with `forwardTokens` instead.
+
 | Workload | Execution path | Why it is used |
 | --- | --- | --- |
-| Single-sequence decode at `TP=1` | Persistent megakernel | One resident grid polls a step packet, avoiding per-kernel launch overhead. |
-| Batched, multi-GPU, or pipeline-parallel decode | Captured graph (`AqlGraphCache`, Metal encoder replay) | Replays command packets with per-step patches and one submission. |
-| Speculative verification | Verify megakernel | Checks `K+1` target positions in one launch. |
+| Single-sequence decode at `TP=1` (Inkling-2, Qwen4; DeepSeek-V4.1 via `HIX2_DSV41_MEGA=1`) | Persistent megakernel | One resident grid polls a step packet, avoiding per-kernel launch overhead. |
+| Batched, multi-GPU, or pipeline-parallel decode; Mistral-5 decode | Captured graph (`AqlGraphCache`, Metal encoder replay) | Replays command packets with per-step patches and one submission. |
+| Speculative verification (Inkling-2, Qwen4; DeepSeek-V4.1 via `HIX2_DSV41_MEGA=1`) | Verify megakernel | Checks `K+1` target positions in one launch. |
 | Prefill | Eager chunked kernels | Handles variable prompt shapes and chunk sizes without graph capture. |
 | GPU-free diagnostics | CPU SIMD backend | Runs the same diagnostic flows with AVX2, AVX-512, or NEON. |
 
@@ -65,10 +68,10 @@ All execution paths submit work through the `DeviceHAL` interface in `src/hal/ha
 | --- | --- | --- |
 | KFD AQL (`--backend kfd`) | Linux `/dev/kfd` + `/dev/dri` | Primary zero-ROCm AMD GPU runtime; opens AQL packet rings, loads `.hsaco`, and rings PCIe doorbells. |
 | Metal 4 / NAX (`--backend metal`) | macOS Apple Silicon | Unified-memory runtime for `hix2-kir-metal` kernels and Metal command replay. |
-| HIP Thin (`--backend hip`) | `dlopen("libamdhip64.so")` | Native glibc parity and compatibility with AMD profiling and debugging tools. |
+| HIP Thin (`--backend hip`) | `dlopen("libamdhip64.so")` on glibc | Profiler/debugger compatibility only (`rocprofv3` / `rocgdb`); not a production serving backend and omitted from static musl/distroless builds. |
 | CPU SIMD (`--backend cpu`) | Linux and macOS hosts | GPU-free serving, tests, and benchmarks with separate AVX2, AVX-512, and NEON entry points. |
 
-Several foundation modules, including the `XGrammar-2` mask engine, `LeanAttention` Stream-K scheduler, `nvme_pager` direct-storage path, shared `DiT`/`ACE-Music` scaffolding, `minimax_h3` video DiT, `hw_encode`, and `EXLR8 v5`, exist as library-only modules outside the serving CLI. The serving boundary is the DeviceHAL and model engine interfaces described above.
+Additional generators currently run as CPU reference paths rather than through `DeviceHAL`: `ACE-Music-V1-Flash` runs through `hix2 music` and `/v1/audio/generations` with placeholder text embedding and PCM synthesis, while `minimax_h3` video generation with `hw_encode` runs through `hix2 video`.
 
 ## 3. Memory, weights, and caches
 

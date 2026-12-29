@@ -80,7 +80,7 @@ If the default exceeds available VRAM, `hix2` reports the shortfall and prompts 
 | **Vektor-1** (`vektor1`) | No (`test` only) | `test vektor1` only | Text self-test | No | — |
 
 > **Tokenizer discovery & fail-closed guard:** `hix2` discovers `tokenizer.json`, `tekken.json`, `tokenizer-compat/tokenizer.json`, native `tiktoken.model` / `tiktoken/tokenizer.model` (`#417`), embedded `meta.tokenizer_json`, or explicit `--tokenizer <path>`. When real weights lack a tokenizer, `serve` fails closed with `MissingTokenizer` (`#411`) instead of falling back to raw bytes.
-> **v0.7.0 foundations (not yet wired into `hix2 serve`):** `XGrammar-2` mask engine (`src/server/grammar_mask.zig`), `LeanAttention` Stream-K (`src/gpu/lean_attn_sched.zig`), `nvme_pager` (`src/mem/nvme_pager.zig`), shared `DiT` / `ACE-Music-V1-Flash` / `hw_encode` (`src/model/{dit,ace_music}/`, `src/media/hw_encode.zig`), and `EXLR8 v5` (`src/loader/exlr8.zig`) exist as library/test modules on `main`.
+> **v0.7.0 module status:** `hix2 music` and `/v1/audio/generations` expose the ACE-Music CPU reference pipeline (placeholder text embedding and PCM synthesis pending neural integration); `minimax_h3` video generation with `hw_encode` runs through `hix2 video` as a CPU reference path. `XGrammar-2` mask engine (`response_format` and constrained `tool_choice` return HTTP 501 until serving consumes masks), `LeanAttention` Stream-K, `nvme_pager` direct storage, and `EXLR8 v5` remain library/test paths.
 
 ---
 

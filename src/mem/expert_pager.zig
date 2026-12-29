@@ -437,6 +437,11 @@ pub const PrepareHandle = struct {
     last_write: ?LastDescWrite = null,
 };
 
+fn prefillBlitBytes(layers: usize, experts: usize) !usize {
+    const count = try std.math.mul(usize, layers, experts);
+    return std.math.mul(usize, count, @sizeOf(abi.Hix2BlitDesc));
+}
+
 /// Generic 3-tier MoE Expert Weight Pager (VRAM slot pool <-> Pinned Host RAM <-> Disk)
 /// built on `VirtualPagePool` + `vpage.allocateLayerSlots` knapsack allocation.
 pub fn ExpertPager(comptime Format: type) type {
@@ -1072,7 +1077,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 if (dual_stage_cap > 0) {
                     dual_stage_base_va[0] = base_va + @as(u64, perm_total_slots) * max_pb;
                     dual_stage_base_va[1] = dual_stage_base_va[0] + @as(u64, dual_stage_cap) * max_pb;
-                    dual_stage_blit_buf = try device.?.allocMem(cfg.dev_idx, 2 * n_exp * @sizeOf(abi.Hix2BlitDesc), .host_pinned);
+                    dual_stage_blit_buf = try device.?.allocMem(cfg.dev_idx, try prefillBlitBytes(n_layers, n_exp), .host_pinned);
                 }
             }
 
@@ -1934,17 +1939,21 @@ pub fn ExpertPager(comptime Format: type) type {
                     const q = self.q_copy orelse return error.InvalidGpu;
                     const desc_buf = self.dual_stage_blit_buf orelse return error.OutOfMemory;
                     const hp = desc_buf.host_ptr orelse return error.Unsupported;
-                    const bank_off = bank * self.num_experts;
-                    const ring: [*]abi.Hix2BlitDesc = @ptrCast(@alignCast(hp));
+                    // Only the weight banks ping-pong. The host can enqueue
+                    // layer L+2 before the blit for L has read its descriptors.
+                    // The queue barrier orders GPU accesses, not this memcpy.
+                    // Give each layer a list until drainPrefillColdStage.
+                    const desc_off = layer_idx * self.num_experts;
+                    const lists: [*]abi.Hix2BlitDesc = @ptrCast(@alignCast(hp));
                     const cnt = self.dual_stage_blit_descs.items.len;
-                    @memcpy(ring[bank_off .. bank_off + cnt], self.dual_stage_blit_descs.items);
+                    @memcpy(lists[desc_off .. desc_off + cnt], self.dual_stage_blit_descs.items);
                     if (comptime builtin.cpu.arch == .x86_64) {
                         asm volatile ("sfence" ::: .{ .memory = true });
                     }
                     if (wait_sigs.len > 0) {
                         try dev.submitBarrier(q, wait_sigs, null);
                     }
-                    const descs_va = desc_buf.va + @as(u64, bank_off) * @sizeOf(abi.Hix2BlitDesc);
+                    const descs_va = desc_buf.va + @as(u64, desc_off) * @sizeOf(abi.Hix2BlitDesc);
                     try dev.submitCopyBatchAsync(q, descs_va, 0, @intCast(cnt), &ready_sig);
                 }
                 ready_owned = false;
@@ -3607,7 +3616,7 @@ pub const MoeExpertPager = struct {
         const dev = core.device orelse return error.InvalidGpu;
         const vram = try dev.allocMem(core.dev_idx, try std.math.mul(usize, 2, bank_bytes), kind);
         errdefer dev.freeMem(vram);
-        const blit = try dev.allocMem(core.dev_idx, 2 * core.num_experts * @sizeOf(abi.Hix2BlitDesc), .host_pinned);
+        const blit = try dev.allocMem(core.dev_idx, try prefillBlitBytes(core.num_layers, core.num_experts), .host_pinned);
         core.dual_stage_cap = cold_slots;
         core.dual_stage_base_va = .{ vram.va, vram.va + bank_bytes };
         core.dual_stage_vram_buf = vram;
@@ -5091,6 +5100,8 @@ const TestMockEpHal = struct {
     sdma_ok: bool = true,
     sdma_calls: usize = 0,
     blit_batch_calls: usize = 0,
+    last_blit_va: u64 = 0,
+    last_blit_count: u32 = 0,
     barrier_calls: usize = 0,
     last_lane: hal.SdmaLane = .bulk,
     sig_vals: [128]i64 = @splat(0),
@@ -5152,9 +5163,11 @@ const TestMockEpHal = struct {
     fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, sig: ?*hal.Signal) hal.Error!void {
         if (sig) |s| s.host_ptr.?.* = 0;
     }
-    fn submitCopyBatchAsync(ctx: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, sig: ?*hal.Signal) hal.Error!void {
+    fn submitCopyBatchAsync(ctx: *anyopaque, _: hal.QueueHandle, descs_va: u64, _: u64, count: u32, sig: ?*hal.Signal) hal.Error!void {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         self.blit_batch_calls += 1;
+        self.last_blit_va = descs_va;
+        self.last_blit_count = count;
         if (sig) |s| s.host_ptr.?.* = 0;
     }
     fn copyH2D(_: *anyopaque, buf: hal.GpuBuf, off: usize, src: []const u8) hal.Error!void {
@@ -6585,6 +6598,52 @@ test "MoeExpertPager dual-bank prefill cold stage reuses VRAM with zero extra by
     try std.testing.expectEqual(@as(u64, 0), st2.demand_misses);
     try std.testing.expectEqual(@as(u64, 0), st2.misses_h2d);
     try std.testing.expect(st2.dual_stage_resident >= pager.layerVramSlots(0));
+}
+
+test "MoeExpertPager dual-bank prefill preserves queued blit lists through bank reuse" {
+    const allocator = std.testing.allocator;
+    const n_layers = 4;
+    const n_exp = 16;
+    const w13 = try buildTestBlob(allocator, n_exp, 128, 128, 0x511);
+    defer allocator.free(w13);
+    const w2 = try buildTestBlob(allocator, n_exp, 128, 128, 0x522);
+    defer allocator.free(w2);
+    const w13s: [n_layers][]const u8 = @splat(w13);
+    const w2s: [n_layers][]const u8 = @splat(w2);
+    var mock = TestMockEpHal{ .allocator = allocator, .sdma_ok = false };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &TestMockEpHal.vtable };
+    const compute = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+    const copy = hal.QueueHandle{ .dev_idx = 0, .idx = 2 };
+    var pager = try MoeExpertPager.initFromBlobs(allocator, dev, copy, &w13s, &w2s, .{
+        .vram_slots_per_layer = 4,
+        .min_slots_per_layer = 4,
+        .non_inclusive = false,
+        .shared_vram_slab = false,
+    });
+    defer pager.deinit();
+    const page_bytes = pager.core.layers[0].pool.cfg.page_bytes;
+    try pager.reserveFixedPrefillStage(n_exp, n_exp * page_bytes, .device_cached);
+    try pager.drainAllPoolsAndUnpin();
+
+    // A queued blit may read its list only after the host has submitted
+    // later layers. Model that delay across two uses of each VRAM bank.
+    var pending: [n_layers][]const abi.Hix2BlitDesc = undefined;
+    var snapshots: [n_layers][n_exp]abi.Hix2BlitDesc = undefined;
+    for (0..n_layers) |l| {
+        mock.last_blit_count = 0;
+        try pager.beginPrefillColdStage(l);
+        try std.testing.expect(mock.last_blit_count > 0 and mock.last_blit_count <= n_exp);
+        const addr: [*]const abi.Hix2BlitDesc = @ptrFromInt(mock.last_blit_va);
+        pending[l] = addr[0..mock.last_blit_count];
+        @memcpy(snapshots[l][0..pending[l].len], pending[l]);
+        try pager.waitPrefillColdStage(l, compute);
+        try pager.releasePrefillColdStage(l, compute);
+    }
+    for (pending, 0..) |list, l| {
+        try std.testing.expectEqualSlices(abi.Hix2BlitDesc, snapshots[l][0..list.len], list);
+    }
+    try pager.drainPrefillColdStage(compute);
 }
 
 test "MoeExpertPager dual-bank prefill cold stage works in non_inclusive mode with exact RAM split" {

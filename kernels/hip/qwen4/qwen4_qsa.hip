@@ -2,6 +2,7 @@
 #include "hix2_common.h"
 #include "hix2_qwen4.h"
 #include "hix2_qsa_prefill.h"
+#include "hix2_kir_attn_reduce.h"
 #include "hix2_kir_mma.h"
 
 #define block_sum_128 hix2_block_sum_128_f32
@@ -418,6 +419,13 @@ void hix2_qwen4_qsa_attn_reduce_f16(Hix2Qwen4QsaAttnReduceArgs args) {
     const uint64_t base_hs = (static_cast<uint64_t>(t) * args.num_q_heads + h) * S;
     G_CPTR(float) ml_base = reinterpret_cast<G_CPTR(float)>(args.partial_ml_va) + base_hs * 2u;
     G_CPTR(float) acc_base = reinterpret_cast<G_CPTR(float)>(args.partial_acc_va) + base_hs * 256u;
+    const uint64_t q_off = (static_cast<uint64_t>(t) * args.num_q_heads + h) * 256u;
+
+    if (S >= 8u && S <= 64u && ((args.partial_acc_va | args.gate_va | args.out_va) & 15ull) == 0ull) {
+        hix2_kir::kir_attn_split_reduce_d256_s64(
+            S, tid, ml_base, acc_base, args.gate_va + q_off * 2ull, args.out_va + q_off * 2ull);
+        return;
+    }
 
     float g_m = -1.0e30f;
     for (uint32_t sp = 0u; sp < S; ++sp) {
@@ -443,7 +451,6 @@ void hix2_qwen4_qsa_attn_reduce_f16(Hix2Qwen4QsaAttnReduceArgs args) {
     }
 
     const float inv_l = (tot_l > 0.0f) ? __builtin_amdgcn_rcpf(tot_l) : 0.0f;
-    const uint64_t q_off = (static_cast<uint64_t>(t) * args.num_q_heads + h) * 256u;
     const uint32_t g_u32 = reinterpret_cast<G_CPTR(uint32_t)>(args.gate_va + q_off * 2ull)[tid];
     const float g0 = hix2_h_bits2f(static_cast<uint16_t>(g_u32 & 0xFFFFu));
     const float g1 = hix2_h_bits2f(static_cast<uint16_t>(g_u32 >> 16));

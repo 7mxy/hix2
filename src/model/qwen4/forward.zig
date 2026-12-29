@@ -4330,7 +4330,7 @@ pub fn computeQsaNumSplits(
     const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
     const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
     const is_rdna3 = (spec.family == .rdna3 or spec.family == .rdna4);
-    const min_items_per_split: u32 = if (is_metal) 16 else if (is_rdna3) 32 else 48;
+    const min_items_per_split: u32 = if (is_metal) 16 else if (is_rdna3) 32 else 16;
     const concurrent_heads: u32 = @max(@as(u32, 1), @max(batch_n, 1) * @max(m_tokens, 1) * @max(h_kv, 1));
     const cu_target_ctas: u32 = cu_count * 2;
     const cu_splits: u32 = @max(@as(u32, 2), (cu_target_ctas + concurrent_heads - 1) / concurrent_heads);

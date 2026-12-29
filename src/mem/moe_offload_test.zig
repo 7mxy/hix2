@@ -3,6 +3,8 @@ const linux = std.os.linux;
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const expert_pager = @import("expert_pager.zig");
+const ssd_expert_store = @import("ssd_expert_store.zig");
+const nvme_pager = @import("nvme_pager.zig");
 const inkling2_prefill = @import("../model/inkling2/prefill.zig");
 const inkling2_batched = @import("../model/inkling2/batched_decode.zig");
 const inkling2_engine = @import("../model/inkling2/engine.zig");
@@ -519,4 +521,296 @@ fn runTestQwen4FitqMoeOffload(
         "[PASS] fitq_moe_offload_3tier (prefill_rel_l2={e:.2}, dec_max_abs={d:.1}, hits={d}, misses_h2d={d}, lookahead_pref={d}, lookahead_hits={d}, evict_clean={d}, demote_d2h={d}, bytes_disk_read={d}, graph_hits={d})\n",
         .{ m3.rel_l2, m3.dec_max_abs, s3.hits_vram, s3.misses_h2d, three_tier.lookahead_prefetches, s3.lookahead_hits, s3.evictions_clean, s3.evictions_demote_d2h, s3.bytes_disk_read, three_tier.graph_hits },
     );
+}
+
+// ---------------------------------------------------------------------------
+// Portable Host Unit Tests (macOS + Linux, zero GPU required)
+// ---------------------------------------------------------------------------
+test "TransportAdmissionPolicy enforces KFD reserve, bandwidth clamp, burst cap, eviction safety, and channels" {
+    const MiB: u64 = 1024 * 1024;
+    const GiB: u64 = 1024 * MiB;
+
+    // Invalid configurations fail closed.
+    try std.testing.expectError(error.InvalidAdmissionConfig, nvme_pager.TransportAdmissionPolicy.init(.{
+        .vram_budget_bytes = 0,
+        .kfd_reserve_bytes = 0,
+        .in_flight_budget_bytes = 16 * MiB,
+        .bw_budget_bytes_per_window = 16 * MiB,
+    }));
+    try std.testing.expectError(error.InvalidAdmissionConfig, nvme_pager.TransportAdmissionPolicy.init(.{
+        .vram_budget_bytes = 16 * GiB,
+        .kfd_reserve_bytes = 16 * GiB,
+        .in_flight_budget_bytes = 16 * MiB,
+        .bw_budget_bytes_per_window = 16 * MiB,
+    }));
+    try std.testing.expectError(error.InvalidAdmissionConfig, nvme_pager.TransportAdmissionPolicy.init(.{
+        .vram_budget_bytes = 16 * GiB,
+        .kfd_reserve_bytes = 1 * GiB,
+        .in_flight_budget_bytes = 16 * MiB,
+        .bw_budget_bytes_per_window = 16 * MiB,
+        .max_burst_ops = 0,
+    }));
+
+    var pol = try nvme_pager.TransportAdmissionPolicy.init(.{
+        .vram_budget_bytes = 32 * GiB,
+        .kfd_reserve_bytes = 1 * GiB,
+        .in_flight_budget_bytes = 12 * MiB,
+        .bw_budget_bytes_per_window = 10 * MiB,
+        .min_expert_floor_bytes = 4 * MiB,
+        .max_burst_ops = 2,
+        .p2p_transport = .pinned_ram_bounce,
+        .sdma1_available = true,
+    });
+    try std.testing.expectEqual(31 * GiB, pol.usableVramBytes());
+    try std.testing.expect(pol.invariantHolds());
+
+    // Zero or >usable requests fail closed.
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.invalid_request, pol.requestAdmission(0, false, false, 0, 0, false).reason);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.invalid_request, pol.requestAdmission(32 * GiB, false, false, 0, 0, false).reason);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.invalid_request, pol.requestAdmission(4 * MiB, false, true, 2 * MiB, 4 * MiB, false).reason);
+
+    // KFD safety reserve blocks promotion that would dip into last 1 GiB.
+    const rsv = pol.requestAdmission(4 * MiB, false, false, 31 * GiB - 1 * MiB, 0, false);
+    try std.testing.expect(!rsv.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.vram_reserve_guard, rsv.reason);
+
+    // Eviction safety: pinned victim, dropping below floor, or smaller victim than replacement.
+    try std.testing.expectEqual(
+        nvme_pager.AdmissionReason.eviction_blocked_pinned,
+        pol.requestAdmission(4 * MiB, false, true, 16 * MiB, 4 * MiB, true).reason,
+    );
+    try std.testing.expectEqual(
+        nvme_pager.AdmissionReason.eviction_blocked_floor,
+        pol.requestAdmission(4 * MiB, false, true, 6 * MiB, 4 * MiB, false).reason,
+    );
+    const small_victim = pol.requestAdmission(4 * MiB, false, true, 31 * GiB, 2 * MiB, false);
+    try std.testing.expect(!small_victim.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.vram_reserve_guard, small_victim.reason);
+
+    // Equal or larger victim fits within usable budget after replacement.
+    const fit_evict = pol.requestAdmission(4 * MiB, false, true, 31 * GiB, 4 * MiB, false);
+    try std.testing.expect(fit_evict.admitted);
+    try pol.completeAdmission(4 * MiB);
+    pol.beginWindow();
+
+    // >=4 MiB admits on SDMA1; <4 MiB routes to cpu_tail_fallback.
+    const d1 = pol.requestAdmission(4 * MiB, false, false, 16 * MiB, 0, false);
+    try std.testing.expect(d1.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionChannel.sdma1_h2d, d1.channel);
+    const d2 = pol.requestAdmission(2 * MiB, true, false, 20 * MiB, 0, false);
+    try std.testing.expect(d2.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionChannel.cpu_tail_fallback, d2.channel);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.sub_threshold_sdma_fallback, d2.reason);
+
+    // 3rd op in same window hits burst limit (max_burst_ops=2).
+    const d_burst = pol.requestAdmission(2 * MiB, false, false, 22 * MiB, 0, false);
+    try std.testing.expect(!d_burst.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.burst_limit, d_burst.reason);
+
+    // New window resets burst counter, leaving in-flight=6 MiB -> 8 MiB hits in_flight_cap (12 MiB).
+    pol.beginWindow();
+    const d_flight = pol.requestAdmission(8 * MiB, false, false, 22 * MiB, 0, false);
+    try std.testing.expect(!d_flight.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.in_flight_cap, d_flight.reason);
+
+    // Release 6 MiB, verify underflow fails closed, then hit bandwidth clamp (10 MiB window).
+    try pol.completeAdmission(6 * MiB);
+    try std.testing.expectError(error.InvalidReleaseAmount, pol.completeAdmission(1));
+    const d_ok = pol.requestAdmission(6 * MiB, false, false, 22 * MiB, 0, false);
+    try std.testing.expect(d_ok.admitted);
+    const d_bw = pol.requestAdmission(5 * MiB, false, false, 28 * MiB, 0, false);
+    try std.testing.expect(!d_bw.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.bandwidth_clamped, d_bw.reason);
+    try std.testing.expectEqual(@as(u64, 4 * MiB), pol.effectiveTransferCapBytes());
+    try pol.completeAdmission(6 * MiB);
+    try std.testing.expect(pol.invariantHolds());
+}
+
+test "TransportAdmissionPolicy selects p2pdma_direct and dmabuf_bar1 channels accurately" {
+    const MiB: u64 = 1024 * 1024;
+    var p2p_pol = try nvme_pager.TransportAdmissionPolicy.init(.{
+        .vram_budget_bytes = 256 * MiB,
+        .kfd_reserve_bytes = 16 * MiB,
+        .in_flight_budget_bytes = 64 * MiB,
+        .bw_budget_bytes_per_window = 64 * MiB,
+        .p2p_transport = .p2pdma_direct,
+    });
+    const r_p2p = p2p_pol.requestAdmission(4096, true, false, 0, 0, false);
+    try std.testing.expect(r_p2p.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionChannel.p2pdma_direct, r_p2p.channel);
+    try p2p_pol.completeAdmission(4096);
+
+    var bar_pol = try nvme_pager.TransportAdmissionPolicy.init(.{
+        .vram_budget_bytes = 256 * MiB,
+        .kfd_reserve_bytes = 16 * MiB,
+        .in_flight_budget_bytes = 64 * MiB,
+        .bw_budget_bytes_per_window = 64 * MiB,
+        .p2p_transport = .dmabuf_bar1_bounce,
+    });
+    const r_bar = bar_pol.requestAdmission(4096, true, false, 0, 0, false);
+    try std.testing.expect(r_bar.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionChannel.dmabuf_bar1, r_bar.channel);
+    try bar_pol.completeAdmission(4096);
+}
+
+test "SSD cold-expert end-to-end simulated slab read -> bounce -> admission -> promote -> evict lifecycle" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir = dir_buf[0..dir_len];
+
+    const n_layers: usize = 2;
+    const n_experts: usize = 4;
+    const payload_len: usize = 5123; // intentionally unpadded -> rounds to 8192 B
+    const slot_stride: usize = ssd_expert_store.alignSlabSize(payload_len);
+    try std.testing.expectEqual(@as(usize, 8192), slot_stride);
+
+    // 1. Write 4 KiB-aligned CRC32C slab container.
+    var writer_store = try ssd_expert_store.SsdExpertStore.create(allocator, .{
+        .dir = dir,
+        .filename = "e2e_lifecycle.slab",
+        .num_layers = n_layers,
+        .num_experts = n_experts,
+        .slot_stride_bytes = payload_len,
+        .unlink_on_deinit = false,
+        .probe_p2pdma = false,
+    });
+    const slab_path = try allocator.dupe(u8, writer_store.filePath());
+    defer allocator.free(slab_path);
+    const slab_z = try allocator.dupeSentinel(u8, slab_path, 0);
+    defer allocator.free(slab_z);
+    defer util.common.unlinkZ(slab_z.ptr);
+
+    const payload = try allocator.alloc(u8, payload_len);
+    defer allocator.free(payload);
+    for (0..n_layers) |l| {
+        for (0..n_experts) |e| {
+            for (payload, 0..) |*b, i| b.* = @truncate((l * 97 + e * 31 + i * 5) ^ 0x5A);
+            _ = try writer_store.writeExpert(l, e, payload);
+        }
+    }
+    try writer_store.flushHeaderAndIndex();
+    writer_store.deinit();
+
+    // 2. Reopen read-only (validates magic, version, flags, header/index CRC, entry geometry, EOF).
+    var store = try ssd_expert_store.SsdExpertStore.openExistingReadOnly(allocator, slab_path, false);
+    defer store.deinit();
+
+    var hits = try nvme_pager.ColdHitTable.init(allocator, n_layers, n_experts, 2);
+    defer hits.deinit();
+    var pf_q = try nvme_pager.HysteresisPrefetchQueue.init(4, 2, 0);
+    var stage = try nvme_pager.BounceStageMachine.init(allocator, 2, slot_stride);
+    defer stage.deinit();
+    const bounce_bufs: [2][]align(ssd_expert_store.DISK_ALIGN) u8 = .{
+        try ssd_expert_store.allocAlignedSlab(allocator, slot_stride),
+        try ssd_expert_store.allocAlignedSlab(allocator, slot_stride),
+    };
+    defer {
+        allocator.free(bounce_bufs[0]);
+        allocator.free(bounce_bufs[1]);
+    }
+    var policy = try nvme_pager.TransportAdmissionPolicy.init(.{
+        .vram_budget_bytes = 64 * 1024,
+        .kfd_reserve_bytes = 16 * 1024,
+        .in_flight_budget_bytes = slot_stride * 2,
+        .bw_budget_bytes_per_window = slot_stride, // allows 1 promotion per window -> forces defer+retry
+        .min_expert_floor_bytes = slot_stride,
+        .max_burst_ops = 4,
+        .p2p_transport = .p2pdma_direct,
+    });
+
+    const k0 = nvme_pager.ExpertKey{ .layer_idx = 0, .expert_idx = 1 };
+    const k1 = nvme_pager.ExpertKey{ .layer_idx = 1, .expert_idx = 2 };
+    const off0 = try store.slotOffset(k0.layer_idx, k0.expert_idx);
+    const off1 = try store.slotOffset(k1.layer_idx, k1.expert_idx);
+
+    // 3. Hysteresis gates 1-hit scans and admits on 2nd miss.
+    try std.testing.expectEqual(nvme_pager.EnqueueStatus.below_threshold, try pf_q.submitCandidate(&hits, k0, off0, false, false));
+    try std.testing.expectEqual(nvme_pager.EnqueueStatus.enqueued, try pf_q.submitCandidate(&hits, k0, off0, false, false));
+    try std.testing.expectEqual(nvme_pager.EnqueueStatus.below_threshold, try pf_q.submitCandidate(&hits, k1, off1, false, false));
+    try std.testing.expectEqual(nvme_pager.EnqueueStatus.enqueued, try pf_q.submitCandidate(&hits, k1, off1, false, false));
+
+    // 4. Drain both admitted items, read aligned CRC-verified slabs into bounce slots, stage to RAM.
+    var drained: [4]nvme_pager.PrefetchItem = undefined;
+    try std.testing.expectEqual(@as(usize, 2), pf_q.drainReady(&drained));
+
+    const r0 = try stage.reserve(drained[0].key, drained[0].offset, slot_stride);
+    const r1 = try stage.reserve(drained[1].key, drained[1].offset, slot_stride);
+    try stage.beginRead(r0.slot_idx, r0.generation);
+    try stage.beginRead(r1.slot_idx, r1.generation);
+
+    const reqs = [_]ssd_expert_store.ReadReq{
+        .{ .layer_idx = k0.layer_idx, .expert_idx = k0.expert_idx, .dst = bounce_bufs[r0.slot_idx], .verify_crc = true },
+        .{ .layer_idx = k1.layer_idx, .expert_idx = k1.expert_idx, .dst = bounce_bufs[r1.slot_idx], .verify_crc = true },
+    };
+    var batch = try store.submitReadBatch(&reqs);
+    try store.waitReadBatch(&batch);
+    try stage.completeRead(r0.slot_idx, r0.generation, true);
+    try stage.completeRead(r1.slot_idx, r1.generation, true);
+
+    // Verify exact bytes staged for k0.
+    for (0..payload_len) |i| {
+        const want: u8 = @truncate((@as(usize, k0.layer_idx) * 97 + @as(usize, k0.expert_idx) * 31 + i * 5) ^ 0x5A);
+        try std.testing.expectEqual(want, bounce_bufs[r0.slot_idx][i]);
+    }
+
+    // 5. Promote k0 (admitted via p2pdma_direct); k1 hits bw clamp -> cleanly deferred and retried in next window.
+    try stage.beginPromote(r0.slot_idx, r0.generation);
+    const adm0 = policy.requestAdmission(slot_stride, false, false, 0, 0, false);
+    try std.testing.expect(adm0.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionChannel.p2pdma_direct, adm0.channel);
+    try stage.completePromote(r0.slot_idx, r0.generation);
+
+    try stage.beginPromote(r1.slot_idx, r1.generation);
+    const adm1_clamped = policy.requestAdmission(slot_stride, false, false, slot_stride, 0, false);
+    try std.testing.expect(!adm1_clamped.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.bandwidth_clamped, adm1_clamped.reason);
+    try stage.deferPromote(r1.slot_idx, r1.generation);
+    try std.testing.expectEqual(nvme_pager.BounceSlotState.staged_ram, try stage.stateOf(r1.slot_idx));
+
+    try policy.completeAdmission(adm0.bytes_reserved);
+    policy.beginWindow();
+    try stage.beginPromote(r1.slot_idx, r1.generation);
+    const adm1_ok = policy.requestAdmission(slot_stride, false, false, slot_stride, 0, false);
+    try std.testing.expect(adm1_ok.admitted);
+    try stage.completePromote(r1.slot_idx, r1.generation);
+    try policy.completeAdmission(adm1_ok.bytes_reserved);
+
+    // 6. Pinned eviction blocked; unpin enables clean eviction to .free.
+    try std.testing.expectError(error.SlotStillPinned, stage.beginEvict(r0.slot_idx, r0.generation));
+    try stage.unpin(r0.slot_idx, r0.generation);
+    try stage.unpin(r1.slot_idx, r1.generation);
+    try stage.beginEvict(r0.slot_idx, r0.generation);
+    try stage.finishEvict(r0.slot_idx, r0.generation);
+    try stage.beginEvict(r1.slot_idx, r1.generation);
+    try stage.finishEvict(r1.slot_idx, r1.generation);
+
+    // 7. Corrupt slab byte on disk -> read fails CRC -> slot transitions .reading -> .failed -> .free cleanly.
+    const rw_fd = try util.common.openFd(slab_z.ptr, .rdwr_creat, 0o600);
+    defer util.common.closeFd(rw_fd);
+    const bad_sec = try ssd_expert_store.allocAlignedSlab(allocator, ssd_expert_store.DISK_ALIGN);
+    defer allocator.free(bad_sec);
+    try util.common.preadExactFd(rw_fd, bad_sec, off0);
+    bad_sec[9] ^= 0xFF;
+    try util.common.pwriteExactFd(rw_fd, bad_sec, off0);
+
+    const rf = try stage.reserve(k0, off0, slot_stride);
+    try stage.beginRead(rf.slot_idx, rf.generation);
+    const read_res = store.readExpertVerified(k0.layer_idx, k0.expert_idx, bounce_bufs[rf.slot_idx]);
+    try std.testing.expectError(error.SlabCrcMismatch, read_res);
+    try stage.failRead(rf.slot_idx, rf.generation, error.SlabCrcMismatch);
+    try stage.unpin(rf.slot_idx, rf.generation);
+    try stage.reclaimFailed(rf.slot_idx, rf.generation);
+
+    try std.testing.expectEqual(@as(usize, 2), stage.freeCount());
+    try std.testing.expectEqual(@as(u64, 0), policy.in_flight_bytes);
+    try std.testing.expect(policy.invariantHolds());
+    try std.testing.expectEqual(@as(u64, 1), stage.stats.promotions_deferred);
+    try std.testing.expectEqual(@as(u64, 1), stage.stats.failures_recovered);
+    try std.testing.expectEqual(@as(u64, 2), stage.stats.evictions_completed);
+    try std.testing.expectEqual(@as(u64, 2), policy.stats.p2pdma_admitted);
 }

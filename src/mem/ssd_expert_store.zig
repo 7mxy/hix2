@@ -22,7 +22,9 @@ pub const DISK_ALIGN: usize = vpage.DISK_ALIGN;
 pub const SLAB_MAGIC: [8]u8 = .{ 'H', 'X', '2', 'S', 'S', 'D', '0', '1' };
 pub const SLAB_VERSION: u32 = 1;
 pub const HEADER_FLAG_CRC32C: u32 = 1 << 0;
+pub const KNOWN_HEADER_FLAGS: u32 = HEADER_FLAG_CRC32C;
 pub const ENTRY_FLAG_VALID: u32 = 1;
+pub const KNOWN_ENTRY_FLAGS: u32 = ENTRY_FLAG_VALID;
 pub const MAX_BATCH_OPS: usize = vpage.DirectIoRing.RING_ENTRIES;
 pub const LARGE_BAR_MIN_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_SYSFS_PCI_ROOT: []const u8 = "/sys/bus/pci/devices";
@@ -68,6 +70,12 @@ pub fn alignSlabSize(n: usize) usize {
     return std.mem.alignForward(usize, n, DISK_ALIGN);
 }
 
+pub fn checkedAlignSlabSize(n: usize) !usize {
+    const rem = n & (DISK_ALIGN - 1);
+    if (rem == 0) return n;
+    return std.math.add(usize, n, DISK_ALIGN - rem) catch error.Overflow;
+}
+
 pub fn alignSlabOffset(off: u64) u64 {
     return std.mem.alignForward(u64, off, DISK_ALIGN);
 }
@@ -75,6 +83,59 @@ pub fn alignSlabOffset(off: u64) u64 {
 pub fn isDirectAligned(ptr: [*]const u8, len: usize, offset: u64) bool {
     return vpage.isDiskAligned(ptr, len, offset);
 }
+
+/// Overflow-checked 4096-byte aligned container geometry for `HX2SSD01` slab files.
+pub const SlabLayout = struct {
+    num_layers: u32,
+    num_experts: u32,
+    entry_count: usize,
+    slot_stride_bytes: usize,
+    raw_index_bytes: usize,
+    padded_index_bytes: usize,
+    payload_offset: u64,
+    total_file_bytes: u64,
+
+    pub fn compute(num_layers: usize, num_experts: usize, raw_slot_stride_bytes: usize) !SlabLayout {
+        if (num_layers == 0 or num_experts == 0 or raw_slot_stride_bytes == 0) return error.InvalidArgs;
+        if (num_layers > std.math.maxInt(u16) or num_experts > std.math.maxInt(u16)) return error.InvalidArgs;
+
+        const entry_count = std.math.mul(usize, num_layers, num_experts) catch return error.Overflow;
+        const slot_stride_bytes = try checkedAlignSlabSize(raw_slot_stride_bytes);
+        const raw_index_bytes = std.math.mul(usize, entry_count, @sizeOf(SlabEntry)) catch return error.Overflow;
+        const padded_index_bytes = try checkedAlignSlabSize(raw_index_bytes);
+        const payload_offset_usize = std.math.add(usize, DISK_ALIGN, padded_index_bytes) catch return error.Overflow;
+        const payload_offset: u64 = @intCast(payload_offset_usize);
+        const data_bytes = std.math.mul(u64, @intCast(entry_count), @intCast(slot_stride_bytes)) catch return error.Overflow;
+        const total_file_bytes = std.math.add(u64, payload_offset, data_bytes) catch return error.Overflow;
+
+        return .{
+            .num_layers = @intCast(num_layers),
+            .num_experts = @intCast(num_experts),
+            .entry_count = entry_count,
+            .slot_stride_bytes = slot_stride_bytes,
+            .raw_index_bytes = raw_index_bytes,
+            .padded_index_bytes = padded_index_bytes,
+            .payload_offset = payload_offset,
+            .total_file_bytes = total_file_bytes,
+        };
+    }
+
+    pub fn entryIndex(self: SlabLayout, layer_idx: usize, expert_idx: usize) !usize {
+        if (layer_idx >= self.num_layers or expert_idx >= self.num_experts) return error.OutOfBounds;
+        return layer_idx * self.num_experts + expert_idx;
+    }
+
+    pub fn offsetFor(self: SlabLayout, layer_idx: usize, expert_idx: usize) !u64 {
+        const idx = try self.entryIndex(layer_idx, expert_idx);
+        return self.offsetForIndex(idx);
+    }
+
+    pub fn offsetForIndex(self: SlabLayout, idx: usize) !u64 {
+        if (idx >= self.entry_count) return error.OutOfBounds;
+        const rel = std.math.mul(u64, @intCast(idx), @intCast(self.slot_stride_bytes)) catch return error.Overflow;
+        return std.math.add(u64, self.payload_offset, rel) catch return error.Overflow;
+    }
+};
 
 pub fn allocAlignedSlab(allocator: std.mem.Allocator, bytes: usize) ![]align(DISK_ALIGN) u8 {
     const padded = @max(DISK_ALIGN, alignSlabSize(bytes));
@@ -247,6 +308,77 @@ pub fn computeHeaderCrc32(hdr: SlabFileHeader) u32 {
     return computeChecksum(use_crc32c, std.mem.asBytes(&copy));
 }
 
+pub fn encodeHeader(hdr: SlabFileHeader) SlabFileHeader {
+    var out = hdr;
+    out.magic = SLAB_MAGIC;
+    out.version = SLAB_VERSION;
+    out.header_crc32 = computeHeaderCrc32(out);
+    return out;
+}
+
+/// Validates magic, format version, known flags, header CRC32/CRC32C, and aligned slab geometry.
+pub fn validateSlabHeader(hdr: SlabFileHeader) !SlabLayout {
+    if (!std.mem.eql(u8, &hdr.magic, &SLAB_MAGIC)) return error.InvalidSlabMagic;
+    if (hdr.version != SLAB_VERSION) return error.UnsupportedSlabVersion;
+    if ((hdr.flags & ~KNOWN_HEADER_FLAGS) != 0) return error.UnsupportedSlabFlags;
+    if (hdr.header_crc32 != computeHeaderCrc32(hdr)) return error.SlabHeaderCorrupt;
+    if (hdr.num_layers == 0 or hdr.num_experts == 0) return error.InvalidSlabHeader;
+    if (hdr.num_layers > std.math.maxInt(u16) or hdr.num_experts > std.math.maxInt(u16)) return error.InvalidSlabHeader;
+
+    const expected_entries = std.math.mul(u64, hdr.num_layers, hdr.num_experts) catch return error.InvalidSlabHeader;
+    if (hdr.entry_count != expected_entries) return error.InvalidSlabHeader;
+    if (hdr.slot_stride_bytes == 0 or (hdr.slot_stride_bytes & (DISK_ALIGN - 1)) != 0) return error.UnalignedSlabStride;
+
+    const stride_usize = std.math.cast(usize, hdr.slot_stride_bytes) orelse return error.InvalidSlabHeader;
+    const layout = SlabLayout.compute(hdr.num_layers, hdr.num_experts, stride_usize) catch |err| switch (err) {
+        error.Overflow => return error.Overflow,
+        else => return error.InvalidSlabHeader,
+    };
+    if (hdr.payload_offset < layout.payload_offset or (hdr.payload_offset & (DISK_ALIGN - 1)) != 0) {
+        return error.InvalidSlabHeader;
+    }
+    if (hdr.payload_offset != layout.payload_offset) {
+        const extra = hdr.payload_offset - layout.payload_offset;
+        const total = std.math.add(u64, layout.total_file_bytes, extra) catch return error.Overflow;
+        return .{
+            .num_layers = layout.num_layers,
+            .num_experts = layout.num_experts,
+            .entry_count = layout.entry_count,
+            .slot_stride_bytes = layout.slot_stride_bytes,
+            .raw_index_bytes = layout.raw_index_bytes,
+            .padded_index_bytes = std.math.cast(usize, hdr.payload_offset - DISK_ALIGN) orelse return error.InvalidSlabHeader,
+            .payload_offset = hdr.payload_offset,
+            .total_file_bytes = total,
+        };
+    }
+    return layout;
+}
+
+/// Validates a single index entry against its expected grid position, 4 KiB alignment, and optional EOF size.
+pub fn validateSlabEntry(
+    en: SlabEntry,
+    expected_layer: u16,
+    expected_expert: u16,
+    expected_offset: u64,
+    slot_stride: usize,
+    file_size: ?u64,
+) !void {
+    if ((en.flags & ~KNOWN_ENTRY_FLAGS) != 0) return error.InvalidSlabEntry;
+    if (en.layer_idx != expected_layer or en.expert_idx != expected_expert) return error.InvalidSlabEntry;
+    if (en.file_offset != expected_offset or (en.file_offset & (DISK_ALIGN - 1)) != 0) return error.InvalidSlabEntry;
+
+    if ((en.flags & ENTRY_FLAG_VALID) != 0) {
+        if (en.padded_len == 0 or (en.padded_len & (DISK_ALIGN - 1)) != 0) return error.InvalidSlabEntry;
+        if (en.payload_len > en.padded_len or en.padded_len > slot_stride) return error.InvalidSlabEntry;
+        const min_padded = checkedAlignSlabSize(en.payload_len) catch return error.InvalidSlabEntry;
+        if (en.padded_len < min_padded) return error.InvalidSlabEntry;
+        const end_off = std.math.add(u64, en.file_offset, en.padded_len) catch return error.InvalidSlabEntry;
+        if (file_size) |fsz| {
+            if (end_off > fsz) return error.SlabFileTruncated;
+        }
+    }
+}
+
 pub fn computeIndexCrc32(entries: []const SlabEntry) u32 {
     return computeCrc32(std.mem.sliceAsBytes(entries));
 }
@@ -396,12 +528,11 @@ pub const SsdExpertStore = struct {
             unlinked_on_open = true;
         }
 
-        const entry_count = std.math.mul(usize, opts.num_layers, opts.num_experts) catch return error.Overflow;
-        const slot_stride = alignSlabSize(opts.slot_stride_bytes);
-        const index_bytes = std.math.mul(usize, entry_count, @sizeOf(SlabEntry)) catch return error.Overflow;
-        const payload_offset: u64 = @intCast(DISK_ALIGN + alignSlabSize(index_bytes));
+        const layout = try SlabLayout.compute(opts.num_layers, opts.num_experts, opts.slot_stride_bytes);
+        const slot_stride = layout.slot_stride_bytes;
+        const payload_offset = layout.payload_offset;
 
-        const entries = try allocator.alloc(SlabEntry, entry_count);
+        const entries = try allocator.alloc(SlabEntry, layout.entry_count);
         errdefer allocator.free(entries);
         for (0..opts.num_layers) |l| {
             for (0..opts.num_experts) |e| {
@@ -410,7 +541,7 @@ pub const SsdExpertStore = struct {
                     .layer_idx = @intCast(l),
                     .expert_idx = @intCast(e),
                     .flags = 0,
-                    .file_offset = payload_offset + @as(u64, idx) * slot_stride,
+                    .file_offset = try layout.offsetForIndex(idx),
                     .payload_len = 0,
                     .padded_len = 0,
                     .crc32 = 0,
@@ -468,35 +599,29 @@ pub const SsdExpertStore = struct {
         try util.common.preadExactFd(opened.fd, hdr_sector, 0);
 
         const hdr = std.mem.bytesToValue(SlabFileHeader, hdr_sector[0..@sizeOf(SlabFileHeader)]);
-        if (!std.mem.eql(u8, &hdr.magic, &SLAB_MAGIC)) return error.InvalidSlabMagic;
-        if (hdr.version != SLAB_VERSION) return error.UnsupportedSlabVersion;
-        if (hdr.header_crc32 != computeHeaderCrc32(hdr)) return error.SlabHeaderCorrupt;
-        if (hdr.num_layers == 0 or hdr.num_experts == 0) return error.InvalidSlabHeader;
-        const expected_entries = std.math.mul(u64, hdr.num_layers, hdr.num_experts) catch return error.InvalidSlabHeader;
-        if (hdr.entry_count != expected_entries) return error.InvalidSlabHeader;
-        if (hdr.slot_stride_bytes == 0 or (hdr.slot_stride_bytes & (DISK_ALIGN - 1)) != 0) return error.UnalignedSlabStride;
-        const raw_idx_bytes = std.math.mul(usize, @intCast(hdr.entry_count), @sizeOf(SlabEntry)) catch return error.InvalidSlabHeader;
-        const min_payload_off: u64 = @intCast(DISK_ALIGN + alignSlabSize(raw_idx_bytes));
-        if (hdr.payload_offset < min_payload_off or (hdr.payload_offset & (DISK_ALIGN - 1)) != 0) return error.InvalidSlabHeader;
+        const layout = try validateSlabHeader(hdr);
+        const file_size: ?u64 = util.common.lseekEnd(opened.fd) catch null;
+        if (file_size) |fsz| {
+            if (fsz < layout.payload_offset) return error.SlabFileTruncated;
+        }
 
-        const idx_padded_len = @as(usize, @intCast(hdr.payload_offset - DISK_ALIGN));
+        const idx_padded_len = layout.padded_index_bytes;
         const idx_buf = try allocAlignedSlab(allocator, idx_padded_len);
         defer allocator.free(idx_buf);
         try util.common.preadExactFd(opened.fd, idx_buf[0..idx_padded_len], DISK_ALIGN);
 
         const use_crc32c = (hdr.flags & HEADER_FLAG_CRC32C) != 0;
-        const entries = try allocator.alloc(SlabEntry, @intCast(hdr.entry_count));
+        const entries = try allocator.alloc(SlabEntry, layout.entry_count);
         errdefer allocator.free(entries);
-        @memcpy(std.mem.sliceAsBytes(entries), idx_buf[0..raw_idx_bytes]);
+        @memcpy(std.mem.sliceAsBytes(entries), idx_buf[0..layout.raw_index_bytes]);
         if (hdr.index_crc32 != computeIndexChecksum(use_crc32c, entries)) return error.SlabIndexCorrupt;
 
-        const slot_stride: usize = @intCast(hdr.slot_stride_bytes);
-        for (entries) |en| {
-            if ((en.flags & ENTRY_FLAG_VALID) != 0) {
-                if (en.file_offset < hdr.payload_offset or (en.file_offset & (DISK_ALIGN - 1)) != 0) return error.InvalidSlabEntry;
-                if (en.payload_len > slot_stride or en.padded_len > slot_stride) return error.InvalidSlabEntry;
-                if (en.padded_len < alignSlabSize(en.payload_len)) return error.InvalidSlabEntry;
-            }
+        const slot_stride = layout.slot_stride_bytes;
+        for (entries, 0..) |en, idx| {
+            const exp_layer: u16 = @intCast(idx / layout.num_experts);
+            const exp_expert: u16 = @intCast(idx % layout.num_experts);
+            const exp_offset = try layout.offsetForIndex(idx);
+            try validateSlabEntry(en, exp_layer, exp_expert, exp_offset, slot_stride, file_size);
         }
 
         const io_buf = try allocAlignedSlab(allocator, slot_stride);
@@ -571,7 +696,7 @@ pub const SsdExpertStore = struct {
         const raw_idx = std.mem.sliceAsBytes(self.entries);
         @memcpy(self.io_buf[DISK_ALIGN .. DISK_ALIGN + raw_idx.len], raw_idx);
 
-        var hdr = SlabFileHeader{
+        const hdr = encodeHeader(.{
             .flags = if (self.use_crc32c) HEADER_FLAG_CRC32C else 0,
             .num_layers = self.num_layers,
             .num_experts = self.num_experts,
@@ -579,8 +704,7 @@ pub const SsdExpertStore = struct {
             .payload_offset = self.payload_offset,
             .entry_count = self.entries.len,
             .index_crc32 = computeIndexChecksum(self.use_crc32c, self.entries),
-        };
-        hdr.header_crc32 = computeHeaderCrc32(hdr);
+        });
         @memcpy(self.io_buf[0..@sizeOf(SlabFileHeader)], std.mem.asBytes(&hdr));
 
         try util.common.pwriteExactFd(self.fd, self.io_buf[0..meta_bytes], 0);
@@ -1482,4 +1606,171 @@ test "CRC32C single-thread throughput microbench" {
         acc_c,
         acc_i,
     });
+}
+
+test "SlabLayout and header/entry validation reject bad magic, version, flags, CRC, alignment, and truncation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Checked alignment overflow protection.
+    try std.testing.expectEqual(@as(usize, 4096), try checkedAlignSlabSize(1));
+    try std.testing.expectEqual(@as(usize, 4096), try checkedAlignSlabSize(4096));
+    try std.testing.expectError(error.Overflow, checkedAlignSlabSize(std.math.maxInt(usize)));
+
+    // SlabLayout geometry + overflow bounds.
+    const layout = try SlabLayout.compute(2, 128, 5000);
+    try std.testing.expectEqual(@as(usize, 256), layout.entry_count);
+    try std.testing.expectEqual(@as(usize, 8192), layout.slot_stride_bytes);
+    try std.testing.expectEqual(@as(usize, 256 * 32), layout.raw_index_bytes);
+    try std.testing.expectEqual(@as(usize, 8192), layout.padded_index_bytes);
+    try std.testing.expectEqual(@as(u64, 4096 + 8192), layout.payload_offset);
+    try std.testing.expectEqual(layout.payload_offset, try layout.offsetFor(0, 0));
+    try std.testing.expectEqual(layout.payload_offset + 8192, try layout.offsetFor(0, 1));
+    try std.testing.expectEqual(layout.payload_offset + 128 * 8192, try layout.offsetFor(1, 0));
+    try std.testing.expectError(error.OutOfBounds, layout.offsetFor(2, 0));
+    try std.testing.expectError(error.InvalidArgs, SlabLayout.compute(0, 4, 4096));
+    try std.testing.expectError(error.InvalidArgs, SlabLayout.compute(1, 0, 4096));
+    try std.testing.expectError(error.InvalidArgs, SlabLayout.compute(1, 4, 0));
+    try std.testing.expectError(error.Overflow, SlabLayout.compute(1000, 1000, std.math.maxInt(usize) - 8192));
+
+    // Header validation matrix.
+    const valid_hdr = encodeHeader(.{
+        .flags = HEADER_FLAG_CRC32C,
+        .num_layers = 2,
+        .num_experts = 4,
+        .slot_stride_bytes = 8192,
+        .payload_offset = 8192,
+        .entry_count = 8,
+        .index_crc32 = 0x1234_5678,
+    });
+    const parsed_layout = try validateSlabHeader(valid_hdr);
+    try std.testing.expectEqual(@as(usize, 8), parsed_layout.entry_count);
+
+    var bad_magic = valid_hdr;
+    bad_magic.magic[0] = 'X';
+    try std.testing.expectError(error.InvalidSlabMagic, validateSlabHeader(bad_magic));
+
+    var bad_ver = valid_hdr;
+    bad_ver.version = SLAB_VERSION + 1;
+    bad_ver.header_crc32 = computeHeaderCrc32(bad_ver);
+    try std.testing.expectError(error.UnsupportedSlabVersion, validateSlabHeader(bad_ver));
+
+    var bad_flags = valid_hdr;
+    bad_flags.flags = HEADER_FLAG_CRC32C | (1 << 7);
+    bad_flags.header_crc32 = computeHeaderCrc32(bad_flags);
+    try std.testing.expectError(error.UnsupportedSlabFlags, validateSlabHeader(bad_flags));
+
+    var bad_crc = valid_hdr;
+    bad_crc.index_crc32 ^= 1;
+    try std.testing.expectError(error.SlabHeaderCorrupt, validateSlabHeader(bad_crc));
+
+    var bad_stride = valid_hdr;
+    bad_stride.slot_stride_bytes = 4097;
+    bad_stride.header_crc32 = computeHeaderCrc32(bad_stride);
+    try std.testing.expectError(error.UnalignedSlabStride, validateSlabHeader(bad_stride));
+
+    var bad_count = valid_hdr;
+    bad_count.entry_count = 7;
+    bad_count.header_crc32 = computeHeaderCrc32(bad_count);
+    try std.testing.expectError(error.InvalidSlabHeader, validateSlabHeader(bad_count));
+
+    var bad_poff = valid_hdr;
+    bad_poff.payload_offset = 4096 + 128;
+    bad_poff.header_crc32 = computeHeaderCrc32(bad_poff);
+    try std.testing.expectError(error.InvalidSlabHeader, validateSlabHeader(bad_poff));
+
+    // Entry validation matrix.
+    const good_en = SlabEntry{
+        .layer_idx = 0,
+        .expert_idx = 1,
+        .flags = ENTRY_FLAG_VALID,
+        .file_offset = 16384,
+        .payload_len = 5000,
+        .padded_len = 8192,
+        .crc32 = 0xDEAD_BEEF,
+    };
+    try validateSlabEntry(good_en, 0, 1, 16384, 8192, 24576);
+    try std.testing.expectError(error.SlabFileTruncated, validateSlabEntry(good_en, 0, 1, 16384, 8192, 24575));
+
+    var bad_en = good_en;
+    bad_en.flags = ENTRY_FLAG_VALID | (1 << 3);
+    try std.testing.expectError(error.InvalidSlabEntry, validateSlabEntry(bad_en, 0, 1, 16384, 8192, 24576));
+
+    bad_en = good_en;
+    bad_en.expert_idx = 2;
+    try std.testing.expectError(error.InvalidSlabEntry, validateSlabEntry(bad_en, 0, 1, 16384, 8192, 24576));
+
+    bad_en = good_en;
+    bad_en.file_offset = 8192; // overlapping/wrong grid slot
+    try std.testing.expectError(error.InvalidSlabEntry, validateSlabEntry(bad_en, 0, 1, 16384, 8192, 24576));
+
+    bad_en = good_en;
+    bad_en.padded_len = 5000; // unaligned padded length
+    try std.testing.expectError(error.InvalidSlabEntry, validateSlabEntry(bad_en, 0, 1, 16384, 8192, 24576));
+
+    bad_en = good_en;
+    bad_en.payload_len = 8193;
+    try std.testing.expectError(error.InvalidSlabEntry, validateSlabEntry(bad_en, 0, 1, 16384, 8192, 24576));
+
+    // On-disk reopen rejects corrupted header, corrupted index, and version bump.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir = dir_buf[0..dir_len];
+
+    var store = try SsdExpertStore.create(allocator, .{
+        .dir = dir,
+        .filename = "hdr_validate.slab",
+        .num_layers = 1,
+        .num_experts = 2,
+        .slot_stride_bytes = 4096,
+        .unlink_on_deinit = false,
+        .probe_p2pdma = false,
+    });
+    const slab_path = try allocator.dupe(u8, store.filePath());
+    defer allocator.free(slab_path);
+    var slab_data: [256]u8 = undefined;
+    @memset(&slab_data, 0x3C);
+    _ = try store.writeExpert(0, 0, &slab_data);
+    try store.flushHeaderAndIndex();
+    store.deinit();
+
+    const slab_z = try allocator.dupeSentinel(u8, slab_path, 0);
+    defer allocator.free(slab_z);
+    defer util.common.unlinkZ(slab_z.ptr);
+
+    // Flip index byte -> SlabIndexCorrupt after keeping header CRC valid?
+    // First flip header magic byte -> InvalidSlabMagic.
+    const rw_fd = try util.common.openFd(slab_z.ptr, .rdwr_creat, 0o600);
+    defer util.common.closeFd(rw_fd);
+
+    const hdr_sec = try allocAlignedSlab(allocator, DISK_ALIGN);
+    defer allocator.free(hdr_sec);
+    try util.common.preadExactFd(rw_fd, hdr_sec, 0);
+    var orig_hdr: [DISK_ALIGN]u8 = undefined;
+    @memcpy(&orig_hdr, hdr_sec);
+
+    // 1. Corrupt header magic.
+    hdr_sec[0] = 'Z';
+    try util.common.pwriteExactFd(rw_fd, hdr_sec, 0);
+    try std.testing.expectError(error.InvalidSlabMagic, SsdExpertStore.openExistingReadOnly(allocator, slab_path, false));
+
+    // 2. Corrupt version (recompute header CRC so version error surfaces specifically).
+    @memcpy(hdr_sec, &orig_hdr);
+    var bad_on_disk = std.mem.bytesToValue(SlabFileHeader, hdr_sec[0..@sizeOf(SlabFileHeader)]);
+    bad_on_disk.version = 99;
+    bad_on_disk.header_crc32 = computeHeaderCrc32(bad_on_disk);
+    @memcpy(hdr_sec[0..@sizeOf(SlabFileHeader)], std.mem.asBytes(&bad_on_disk));
+    try util.common.pwriteExactFd(rw_fd, hdr_sec, 0);
+    try std.testing.expectError(error.UnsupportedSlabVersion, SsdExpertStore.openExistingReadOnly(allocator, slab_path, false));
+
+    // 3. Restore header, corrupt index byte -> SlabIndexCorrupt.
+    try util.common.pwriteExactFd(rw_fd, &orig_hdr, 0);
+    const idx_sec = try allocAlignedSlab(allocator, DISK_ALIGN);
+    defer allocator.free(idx_sec);
+    try util.common.preadExactFd(rw_fd, idx_sec, DISK_ALIGN);
+    idx_sec[0] ^= 0xFF;
+    try util.common.pwriteExactFd(rw_fd, idx_sec, DISK_ALIGN);
+    try std.testing.expectError(error.SlabIndexCorrupt, SsdExpertStore.openExistingReadOnly(allocator, slab_path, false));
 }

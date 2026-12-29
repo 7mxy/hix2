@@ -1,0 +1,32 @@
+# OMP (`19.8.16`) agent config template for local `hix2` serving.
+# Copy into ~/.omp/agent/config.yml (or merge into existing config).
+#
+# Edit format recommendation: use OMP `hashline` (pi-hashline) — minimizes output tokens
+# on tool_calls (important because hix2 buffers tool_calls until end-of-turn today).
+# Prefix-cache hygiene: keep system prompt and tool definitions static (no per-turn
+# timestamps at index 0) so Qwen4's radix tree hits across turns and sibling subagents.
+
+modelRoles:
+  default: hix2-qwen4/qwen4-35b-a3b
+  task: hix2-qwen4/qwen4-35b-a3b
+  smol: hix2-qwen4/qwen4-35b-a3b
+  plan: hix2-qwen4/qwen4-35b-a3b
+  # Switch `default` / `slow` to hix2-hy41/hy41-flash for Hy4.1-Flash, and set
+  # `task.maxConcurrency: 1` below because hy41 pins max_active_seqs = 1.
+  judge: hix2-d1/d1-2B
+
+task:
+  # Keep parallel fan-out on Qwen4; set maxConcurrency: 1 when targeting hix2-hy41.
+  maxConcurrency: 4
+
+compaction:
+  modelThresholds:
+    # Keep headroom below the 262144 serve context window.
+    hix2-qwen4/qwen4-35b-a3b: 200000
+    hix2-hy41/hy41-flash: 200000
+
+# Optional CPU Spotlight sidecar:
+# hix2 serve darioooooo0o/ctxprune-small --host 127.0.0.1 --port 8001 --cpu-threads 8
+spotlight:
+  url: http://127.0.0.1:8001/v1/spotlight
+  model: ctxprune-small

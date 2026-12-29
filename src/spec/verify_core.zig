@@ -781,6 +781,175 @@ pub fn verifyStochasticPhiloxF64(
     };
 }
 
+/// EcoSpec (D8 P2) policy for scoring speculative draft candidates by expert
+/// residency under tight VRAM / MoE-offload budgets.
+///
+/// EcoSpec only biases draft selection/ordering. Target verification MUST still
+/// run exact greedy or Philox stochastic verification against the unperturbed
+/// draft probability `raw_prob` so output correctness is never altered.
+pub const EcoSpecPolicy = struct {
+    /// Additive boost scaled by resident-expert fraction when VRAM pressure is active.
+    resident_bonus: f32 = 0.25,
+    /// Penalty applied per missing (non-resident) expert when VRAM pressure is active.
+    miss_penalty_per_expert: f32 = 0.35,
+    /// Penalty per MiB of estimated host/NVMe fetch bytes for missing experts.
+    fetch_byte_penalty_per_mib: f32 = 0.01,
+    /// VRAM utilization ratio `[0.0, 1.0]` at or above which residency biasing activates.
+    pressure_threshold_ratio: f32 = 0.80,
+    /// Minimum raw draft probability required to receive the resident bonus.
+    min_prob_for_bonus: f32 = 0.05,
+
+    pub fn validate(self: EcoSpecPolicy) !void {
+        if (!std.math.isFinite(self.resident_bonus) or self.resident_bonus < 0.0) {
+            return error.InvalidEcoSpecPolicy;
+        }
+        if (!std.math.isFinite(self.miss_penalty_per_expert) or self.miss_penalty_per_expert < 0.0) {
+            return error.InvalidEcoSpecPolicy;
+        }
+        if (!std.math.isFinite(self.fetch_byte_penalty_per_mib) or self.fetch_byte_penalty_per_mib < 0.0) {
+            return error.InvalidEcoSpecPolicy;
+        }
+        if (!std.math.isFinite(self.pressure_threshold_ratio) or
+            self.pressure_threshold_ratio < 0.0 or self.pressure_threshold_ratio > 1.0)
+        {
+            return error.InvalidEcoSpecPolicy;
+        }
+        if (!std.math.isFinite(self.min_prob_for_bonus) or
+            self.min_prob_for_bonus < 0.0 or self.min_prob_for_bonus > 1.0)
+        {
+            return error.InvalidEcoSpecPolicy;
+        }
+    }
+};
+
+pub const EcoSpecDraftCandidate = struct {
+    token_id: u32,
+    draft_prob: f32,
+    experts_required: u16,
+    experts_resident: u16,
+    est_fetch_bytes: u64 = 0,
+};
+
+pub const EcoSpecDraftScore = struct {
+    token_id: u32,
+    raw_prob: f32,
+    adjusted_score: f32,
+    resident_experts: u16,
+    missing_experts: u16,
+    residency_ratio: f32,
+    pressure_active: bool,
+    exact_verify_required: bool,
+};
+
+/// Scores a single draft candidate preferring already-resident experts under VRAM
+/// pressure while preserving `raw_prob` and flagging `exact_verify_required = true`.
+/// Zero-allocation, pure, deterministic.
+pub fn scoreResidentDraft(
+    policy: EcoSpecPolicy,
+    candidate: EcoSpecDraftCandidate,
+    vram_used_ratio: f32,
+) !EcoSpecDraftScore {
+    try policy.validate();
+    if (!std.math.isFinite(vram_used_ratio) or vram_used_ratio < 0.0 or vram_used_ratio > 1.0) {
+        return error.InvalidVramRatio;
+    }
+    if (!std.math.isFinite(candidate.draft_prob) or candidate.draft_prob < 0.0 or candidate.draft_prob > 1.0) {
+        return error.InvalidDraftProb;
+    }
+    if (candidate.experts_resident > candidate.experts_required) {
+        return error.InvalidExpertCounts;
+    }
+
+    const missing: u16 = candidate.experts_required - candidate.experts_resident;
+    const residency_ratio: f32 = if (candidate.experts_required == 0)
+        1.0
+    else
+        @as(f32, @floatFromInt(candidate.experts_resident)) / @as(f32, @floatFromInt(candidate.experts_required));
+    const pressure_active = vram_used_ratio >= policy.pressure_threshold_ratio;
+
+    var adjusted_score: f32 = candidate.draft_prob;
+    if (pressure_active) {
+        const pressure_scale: f32 = if (policy.pressure_threshold_ratio >= 1.0)
+            1.0
+        else
+            @min(1.0, 0.5 + 0.5 * ((vram_used_ratio - policy.pressure_threshold_ratio) / (1.0 - policy.pressure_threshold_ratio)));
+        const bonus: f32 = if (candidate.draft_prob >= policy.min_prob_for_bonus)
+            policy.resident_bonus * residency_ratio * pressure_scale
+        else
+            0.0;
+        const miss_pen: f32 = policy.miss_penalty_per_expert * @as(f32, @floatFromInt(missing)) * pressure_scale;
+        const fetch_mib: f32 = @as(f32, @floatFromInt(candidate.est_fetch_bytes)) / (1024.0 * 1024.0);
+        const fetch_pen: f32 = if (missing > 0)
+            policy.fetch_byte_penalty_per_mib * fetch_mib * pressure_scale
+        else
+            0.0;
+        adjusted_score = candidate.draft_prob + bonus - miss_pen - fetch_pen;
+    }
+
+    return .{
+        .token_id = candidate.token_id,
+        .raw_prob = candidate.draft_prob,
+        .adjusted_score = adjusted_score,
+        .resident_experts = candidate.experts_resident,
+        .missing_experts = missing,
+        .residency_ratio = residency_ratio,
+        .pressure_active = pressure_active,
+        .exact_verify_required = true,
+    };
+}
+
+/// Scores and deterministically ranks `candidates` into caller-provided buffers
+/// (descending `adjusted_score`, tie-breaking by higher `raw_prob`, then smaller `token_id`).
+/// Zero-allocation hot-path helper.
+pub fn rankResidentDrafts(
+    policy: EcoSpecPolicy,
+    candidates: []const EcoSpecDraftCandidate,
+    vram_used_ratio: f32,
+    out_scores: []EcoSpecDraftScore,
+    out_order: []usize,
+) !usize {
+    if (out_scores.len < candidates.len or out_order.len < candidates.len) {
+        return error.OutputBufferTooSmall;
+    }
+    try policy.validate();
+    for (candidates, 0..) |cand, i| {
+        out_scores[i] = try scoreResidentDraft(policy, cand, vram_used_ratio);
+        out_order[i] = i;
+    }
+    // Insertion sort: zero-alloc, stable, optimal for small draft widths (K <= 63).
+    for (1..candidates.len) |i| {
+        const key_idx = out_order[i];
+        const key = out_scores[key_idx];
+        var j = i;
+        while (j > 0) {
+            const prev = out_scores[out_order[j - 1]];
+            const better = (key.adjusted_score > prev.adjusted_score) or
+                (key.adjusted_score == prev.adjusted_score and key.raw_prob > prev.raw_prob) or
+                (key.adjusted_score == prev.adjusted_score and key.raw_prob == prev.raw_prob and key.token_id < prev.token_id);
+            if (!better) break;
+            out_order[j] = out_order[j - 1];
+            j -= 1;
+        }
+        out_order[j] = key_idx;
+    }
+    return candidates.len;
+}
+
+/// Enforces that an EcoSpec-scored candidate preserved exact verification metadata
+/// and completed exact target verification without fallback corruption.
+pub fn validateEcoSpecExactVerify(
+    score: EcoSpecDraftScore,
+    expected_raw_prob: f32,
+    decision: abi.Hix2SpecVerifyDecision,
+) !void {
+    if (!score.exact_verify_required) return error.ExactVerifyRequired;
+    if (!std.math.isFinite(expected_raw_prob) or score.raw_prob != expected_raw_prob) {
+        return error.DraftProbMutated;
+    }
+    const d = decodeDecision(decision);
+    if (!d.ok() or d.invalidInput()) return error.InvalidDecisionStatus;
+}
+
 test "verify_core ABI sizes, offsets, and Philox-4x32-10 KAT determinism" {
     // Official Random123 Philox-4x32-10 known-answer vector for counter=0, key=0.
     const z = philox4x32_10(.{ 0, 0, 0, 0 }, .{ 0, 0 });
@@ -1336,4 +1505,86 @@ test "verify_core branching tree mask KV rollback accounts for all m_tokens - 1 
         error.ProposalCountMismatch,
         verifyRaggedGreedyCpu(&bad_prop_slots, &tight_drafts, packed_logits[0 .. 5 * V], V, &tight_masks, false, &tight_out),
     );
+}
+
+test "verify_core EcoSpec resident-expert scoring prefers resident drafts under pressure and preserves exact verify" {
+    const policy = EcoSpecPolicy{
+        .resident_bonus = 0.25,
+        .miss_penalty_per_expert = 0.35,
+        .fetch_byte_penalty_per_mib = 0.01,
+        .pressure_threshold_ratio = 0.80,
+        .min_prob_for_bonus = 0.05,
+    };
+
+    const candidates = [_]EcoSpecDraftCandidate{
+        // Slightly higher probability, but 2 cold experts requiring 8 MiB fetch.
+        .{ .token_id = 10, .draft_prob = 0.45, .experts_required = 4, .experts_resident = 2, .est_fetch_bytes = 8 * 1024 * 1024 },
+        // Slightly lower probability, but all 4 experts are VRAM-resident.
+        .{ .token_id = 20, .draft_prob = 0.38, .experts_required = 4, .experts_resident = 4, .est_fetch_bytes = 0 },
+        // Very low probability resident token must NOT receive the resident bonus.
+        .{ .token_id = 30, .draft_prob = 0.01, .experts_required = 4, .experts_resident = 4, .est_fetch_bytes = 0 },
+    };
+
+    var scores: [3]EcoSpecDraftScore = undefined;
+    var order: [3]usize = undefined;
+
+    // Below pressure threshold: pure draft probability order [10, 20, 30], no bias.
+    try std.testing.expectEqual(@as(usize, 3), try rankResidentDrafts(policy, &candidates, 0.50, &scores, &order));
+    try std.testing.expect(!scores[0].pressure_active);
+    try std.testing.expectEqual(@as(u32, 10), candidates[order[0]].token_id);
+    try std.testing.expectEqual(@as(u32, 20), candidates[order[1]].token_id);
+    try std.testing.expectEqual(@as(u32, 30), candidates[order[2]].token_id);
+    try std.testing.expectEqual(candidates[0].draft_prob, scores[0].adjusted_score);
+
+    // At pressure threshold (0.80): pressure_scale = 0.5 -> resident draft 20 overtakes cold draft 10.
+    _ = try rankResidentDrafts(policy, &candidates, 0.80, &scores, &order);
+    try std.testing.expect(scores[1].pressure_active);
+    try std.testing.expect(scores[1].exact_verify_required);
+    try std.testing.expectEqual(@as(u32, 20), candidates[order[0]].token_id);
+    try std.testing.expectEqual(@as(u16, 0), scores[1].missing_experts);
+    try std.testing.expectEqual(@as(u16, 2), scores[0].missing_experts);
+    // Low-prob token 30 receives no bonus under pressure.
+    try std.testing.expectEqual(@as(f32, 0.01), scores[2].adjusted_score);
+
+    // Dense (0-expert) candidate keeps residency_ratio = 1.0 cleanly.
+    const dense_s = try scoreResidentDraft(policy, .{
+        .token_id = 40,
+        .draft_prob = 0.50,
+        .experts_required = 0,
+        .experts_resident = 0,
+    }, 0.95);
+    try std.testing.expectEqual(@as(f32, 1.0), dense_s.residency_ratio);
+    try std.testing.expect(dense_s.adjusted_score > 0.50);
+
+    // Invalid inputs rejected cleanly.
+    try std.testing.expectError(error.InvalidExpertCounts, scoreResidentDraft(policy, .{
+        .token_id = 1,
+        .draft_prob = 0.5,
+        .experts_required = 2,
+        .experts_resident = 3,
+    }, 0.9));
+    try std.testing.expectError(error.InvalidVramRatio, scoreResidentDraft(policy, candidates[0], 1.2));
+    try std.testing.expectError(error.InvalidDraftProb, scoreResidentDraft(policy, .{
+        .token_id = 1,
+        .draft_prob = std.math.nan(f32),
+        .experts_required = 2,
+        .experts_resident = 2,
+    }, 0.9));
+    try std.testing.expectError(error.InvalidEcoSpecPolicy, scoreResidentDraft(.{ .pressure_threshold_ratio = -0.1 }, candidates[0], 0.9));
+
+    // Exact verification safety: even though EcoSpec reorders draft 20 ahead of 10,
+    // greedy verification still returns target argmax (10) and validateEcoSpecExactVerify passes.
+    const V: usize = 32;
+    var target_rows: [2 * V]f32 = @splat(0.0);
+    target_rows[10] = 9.0; // true target prefers token 10, rejects reordered draft 20
+    const dec = verifyGreedyCpu(&[_]u32{20}, &target_rows, V, 1, null, 0, 4, true);
+    try validateEcoSpecExactVerify(scores[1], candidates[1].draft_prob, dec);
+    try std.testing.expectEqual(@as(u32, 0), dec.n_accepted);
+    try std.testing.expectEqual(@as(u32, 10), dec.bonus_or_fix_tok);
+
+    // Mutated raw_prob or dropped exact_verify_required flag is rejected.
+    var bad_score = scores[1];
+    bad_score.exact_verify_required = false;
+    try std.testing.expectError(error.ExactVerifyRequired, validateEcoSpecExactVerify(bad_score, candidates[1].draft_prob, dec));
+    try std.testing.expectError(error.DraftProbMutated, validateEcoSpecExactVerify(scores[1], 0.99, dec));
 }

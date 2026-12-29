@@ -646,9 +646,9 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
     __shared__ int8_t   sQi8[8][272];   // 2.13 KiB (exact per-32 symmetric i8 Q for WMMA_i8 KQ)
     __shared__ float    sQsc[8][8];     // 256 B
     __shared__ float    sQsum[8][8];    // 256 B
-    __shared__ uint8_t  sK8[16][272];   // 4.25 KiB (+16B pad eliminates 16-way LDS bank conflicts)
+    __shared__ uint8_t  sK8[16][272];   // 4.25 KiB (+16B pad avoids bank conflicts)
     __shared__ uint32_t sKmeta[16][8];  // 512 B
-    __shared__ uint8_t  sV8[16][272];   // 4.25 KiB (+16B pad eliminates 16-way LDS bank conflicts)
+    __shared__ uint8_t  sV8[16][272];   // 4.25 KiB (+16B pad avoids bank conflicts)
     __shared__ uint32_t sVmeta[16][8];  // 512 B
     __shared__ uint16_t sP[8][16];      // 256 B
     __shared__ float    sSc[4][8][16];  // 2 KiB
@@ -700,13 +700,13 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
     const uint32_t tail_cnt = (hi_pos > tail_lo) ? (hi_pos - tail_lo) : 0u;
     const uint32_t tot_tiles = n_sel_tiles + (tail_cnt > 0u ? 1u : 0u);
 
-    for (uint32_t tile = 0u; tile < tot_tiles; ++tile) {
+    auto fill_rec = [&](uint32_t tl) __attribute__((always_inline)) {
         if (tid < 16u) {
             const uint32_t ki = tid;
             bool v = false;
             uint32_t kp = 0u;
-            if (tile < n_sel_tiles) {
-                const uint32_t s_idx = (tile << 2) + (ki >> 2);
+            if (tl < n_sel_tiles) {
+                const uint32_t s_idx = (tl << 2) + (ki >> 2);
                 if (s_idx < n_sel) {
                     const uint32_t b = sb[s_idx];
                     if (b < n_vis_t) {
@@ -714,11 +714,9 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
                         v = (kp < hi_pos);
                     }
                 }
-            } else {
-                if (ki < tail_cnt) {
-                    kp = tail_lo + ki;
-                    v = (kp < hi_pos);
-                }
+            } else if (ki < tail_cnt) {
+                kp = tail_lo + ki;
+                v = (kp < hi_pos);
             }
             uint32_t rec = 0u;
             if (v) {
@@ -731,6 +729,10 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
             sRec[ki] = rec;
             sValid[ki] = v ? 1u : 0u;
         }
+    };
+
+    for (uint32_t tile = 0u; tile < tot_tiles; ++tile) {
+        fill_rec(tile);
         __syncthreads();
 
         #pragma unroll
@@ -840,10 +842,10 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
         }
         const br1_f16x16 pf = *reinterpret_cast<const br1_f16x16*>(&sP[q_row][0]);
         #pragma unroll
-        for (int sub = 0; sub < 4; ++sub) {
-            const uint32_t d = d_base + static_cast<uint32_t>(sub) * 16u + col;
-            const uint32_t grp = (d_base + static_cast<uint32_t>(sub) * 16u) >> 5;
-            uint16_t vh[16];
+        for (int g = 0; g < 2; ++g) {
+            const uint32_t grp = wave * 2u + static_cast<uint32_t>(g);
+            const uint32_t dg = d_base + static_cast<uint32_t>(g) * 32u + col;
+            uint16_t vh0[16], vh1[16];
             #pragma unroll
             for (int k = 0; k < 16; ++k) {
                 const uint32_t vm = sVmeta[k][grp];
@@ -851,14 +853,20 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
                 const uint16_t vzp_h = static_cast<uint16_t>(vm >> 16);
                 const float vsc = __half2float(*reinterpret_cast<const __half*>(&vsc_h));
                 const float vzp = __half2float(*reinterpret_cast<const __half*>(&vzp_h));
-                const __half hv = __float2half(static_cast<float>(static_cast<int8_t>(sV8[k][d])) * vsc + vzp);
-                vh[k] = *reinterpret_cast<const uint16_t*>(&hv);
+                const __half hv0 = __float2half(static_cast<float>(static_cast<int8_t>(sV8[k][dg])) * vsc + vzp);
+                const __half hv1 = __float2half(static_cast<float>(static_cast<int8_t>(sV8[k][dg + 16u])) * vsc + vzp);
+                vh0[k] = *reinterpret_cast<const uint16_t*>(&hv0);
+                vh1[k] = *reinterpret_cast<const uint16_t*>(&hv1);
             }
-            const br1_f16x16 vf = *reinterpret_cast<const br1_f16x16*>(vh);
-            if (sub == 0) o0 = br1_wmma(pf, vf, o0);
-            else if (sub == 1) o1 = br1_wmma(pf, vf, o1);
-            else if (sub == 2) o2 = br1_wmma(pf, vf, o2);
-            else o3 = br1_wmma(pf, vf, o3);
+            const br1_f16x16 vf0 = *reinterpret_cast<const br1_f16x16*>(vh0);
+            const br1_f16x16 vf1 = *reinterpret_cast<const br1_f16x16*>(vh1);
+            if (g == 0) {
+                o0 = br1_wmma(pf, vf0, o0);
+                o1 = br1_wmma(pf, vf1, o1);
+            } else {
+                o2 = br1_wmma(pf, vf0, o2);
+                o3 = br1_wmma(pf, vf1, o3);
+            }
         }
         __syncthreads();
     }

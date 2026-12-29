@@ -34,6 +34,7 @@ pub const RouteKind = enum {
     debug_profile,
     completions,
     chat_completions,
+    responses,
     anthropic_messages,
     spotlight_probe,
     spotlight,
@@ -89,6 +90,163 @@ pub const ServerMetricsSnapshot = struct {
     gpu_telemetry: ?telemetry.TelemetrySnapshot = null,
 };
 
+pub const MAX_STOP_SEQUENCES: usize = 64;
+
+pub const ReasoningEffort = enum {
+    none,
+    minimal,
+    low,
+    medium,
+    high,
+    max,
+    xhigh,
+
+    pub fn parse(s: []const u8) ?ReasoningEffort {
+        if (std.mem.eql(u8, s, "none")) return .none;
+        if (std.mem.eql(u8, s, "minimal")) return .minimal;
+        if (std.mem.eql(u8, s, "low")) return .low;
+        if (std.mem.eql(u8, s, "medium")) return .medium;
+        if (std.mem.eql(u8, s, "high")) return .high;
+        if (std.mem.eql(u8, s, "max")) return .max;
+        if (std.mem.eql(u8, s, "xhigh")) return .xhigh;
+        return null;
+    }
+};
+
+pub const CacheControl = struct {
+    kind: []u8 = &.{},
+    ttl: ?[]u8 = null,
+
+    pub fn deinit(self: *CacheControl, allocator: std.mem.Allocator) void {
+        if (self.kind.len > 0) allocator.free(self.kind);
+        if (self.ttl) |t| allocator.free(t);
+        self.* = .{};
+    }
+};
+
+/// Incremental stop-sequence matcher that holds back any trailing byte suffix
+/// matching a prefix of a configured stop sequence so partial or complete stop
+/// strings are never leaked into streaming SSE output.
+pub const StopMatcher = struct {
+    sequences: []const []const u8 = &.{},
+    pending: std.ArrayList(u8) = .empty,
+    matched: bool = false,
+
+    pub const PushResult = struct {
+        /// Safe bytes to emit (slice valid until next `push`/`flush`/`deinit`, or caller copies).
+        emit: []u8 = &.{},
+        matched: bool = false,
+
+        pub fn deinit(self: *PushResult, allocator: std.mem.Allocator) void {
+            if (self.emit.len > 0) allocator.free(self.emit);
+            self.* = .{};
+        }
+    };
+
+    pub fn init(sequences: []const []const u8) StopMatcher {
+        return .{ .sequences = sequences };
+    }
+
+    pub fn deinit(self: *StopMatcher, allocator: std.mem.Allocator) void {
+        self.pending.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub fn active(self: *const StopMatcher) bool {
+        return self.sequences.len > 0;
+    }
+
+    fn earliestMatch(self: *const StopMatcher, buf: []const u8) ?usize {
+        var best: ?usize = null;
+        for (self.sequences) |seq| {
+            if (seq.len == 0) continue;
+            if (std.mem.indexOf(u8, buf, seq)) |idx| {
+                if (best == null or idx < best.?) best = idx;
+            }
+        }
+        return best;
+    }
+
+    fn holdbackLen(self: *const StopMatcher, buf: []const u8) usize {
+        var best: usize = 0;
+        for (self.sequences) |seq| {
+            if (seq.len <= 1) continue;
+            const max_len = @min(seq.len - 1, buf.len);
+            var n: usize = max_len;
+            while (n > best) : (n -= 1) {
+                if (std.mem.eql(u8, buf[buf.len - n ..], seq[0..n])) {
+                    best = n;
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+
+    pub fn push(self: *StopMatcher, allocator: std.mem.Allocator, piece: []const u8) !PushResult {
+        if (self.matched) return .{ .matched = true };
+        if (self.sequences.len == 0) {
+            return .{ .emit = if (piece.len > 0) try allocator.dupe(u8, piece) else &.{}, .matched = false };
+        }
+        if (piece.len > 0) try self.pending.appendSlice(allocator, piece);
+        if (self.earliestMatch(self.pending.items)) |idx| {
+            self.matched = true;
+            const emit: []u8 = if (idx > 0) try allocator.dupe(u8, self.pending.items[0..idx]) else try allocator.alloc(u8, 0);
+            self.pending.clearRetainingCapacity();
+            return .{ .emit = emit, .matched = true };
+        }
+        const hold = self.holdbackLen(self.pending.items);
+        const safe = self.pending.items.len - hold;
+        if (safe == 0) return .{ .matched = false };
+        const emit = try allocator.dupe(u8, self.pending.items[0..safe]);
+        if (hold > 0) {
+            std.mem.copyForwards(u8, self.pending.items[0..hold], self.pending.items[safe..]);
+        }
+        self.pending.shrinkRetainingCapacity(hold);
+        return .{ .emit = emit, .matched = false };
+    }
+
+    pub fn flush(self: *StopMatcher, allocator: std.mem.Allocator) !PushResult {
+        if (self.matched) return .{ .matched = true };
+        if (self.pending.items.len == 0) return .{ .matched = false };
+        if (self.earliestMatch(self.pending.items)) |idx| {
+            self.matched = true;
+            const emit: []u8 = if (idx > 0) try allocator.dupe(u8, self.pending.items[0..idx]) else try allocator.alloc(u8, 0);
+            self.pending.clearRetainingCapacity();
+            return .{ .emit = emit, .matched = true };
+        }
+        const emit = try self.pending.toOwnedSlice(allocator);
+        return .{ .emit = emit, .matched = false };
+    }
+
+    pub fn trimInPlace(text: []const u8, sequences: []const []const u8) struct { text: []const u8, matched: bool } {
+        var best: ?usize = null;
+        for (sequences) |seq| {
+            if (seq.len == 0) continue;
+            if (std.mem.indexOf(u8, text, seq)) |idx| {
+                if (best == null or idx < best.?) best = idx;
+            }
+        }
+        if (best) |idx| return .{ .text = text[0..idx], .matched = true };
+        return .{ .text = text, .matched = false };
+    }
+};
+
+pub const ToolChoiceConstraint = struct {
+    pub const Mode = enum { none, required, named };
+    mode: Mode = .none,
+    tool_name: ?[]u8 = null,
+
+    pub fn isConstrained(self: ToolChoiceConstraint) bool {
+        return self.mode != .none;
+    }
+
+    pub fn deinit(self: *ToolChoiceConstraint, allocator: std.mem.Allocator) void {
+        if (self.tool_name) |n| allocator.free(n);
+        self.* = .{};
+    }
+};
+
 pub const ParsedApiRequest = struct {
     allocator: std.mem.Allocator,
     route: RouteKind,
@@ -99,16 +257,93 @@ pub const ParsedApiRequest = struct {
     include_usage: bool = false,
     allow_native_tools: bool = false,
     emit_anthropic_thinking: bool = false,
+    parallel_tool_calls: bool = true,
+    prompt_cache_key: ?[]u8 = null,
+    cache_control: ?CacheControl = null,
+    reasoning_effort: ?ReasoningEffort = null,
+    stop_sequences: [][]u8 = &.{},
     response_format: ResponseFormat = .{},
+    tool_choice_constraint: ToolChoiceConstraint = .{},
+
+    pub fn hasDecodeConstraint(self: *const ParsedApiRequest) bool {
+        return grammar_mask.shouldActivate(self.response_format.kind) or
+            self.tool_choice_constraint.isConstrained();
+    }
+
+    /// Deterministic best-effort hash of `prompt_cache_key` for cache-affinity
+    /// observation/routing on the shared radix prefix cache.
+    pub fn promptCacheKeyHash(self: *const ParsedApiRequest) ?u64 {
+        const key = self.prompt_cache_key orelse return null;
+        if (key.len == 0) return null;
+        return std.hash.Wyhash.hash(0, key);
+    }
 
     pub fn deinit(self: *ParsedApiRequest) void {
         self.allocator.free(self.model_name);
         self.allocator.free(self.prompt_text);
+        if (self.prompt_cache_key) |k| self.allocator.free(k);
+        if (self.cache_control) |*cc| cc.deinit(self.allocator);
+        for (self.stop_sequences) |s| self.allocator.free(s);
+        if (self.stop_sequences.len > 0) self.allocator.free(self.stop_sequences);
         self.response_format.deinit(self.allocator);
+        self.tool_choice_constraint.deinit(self.allocator);
         for (self.images) |*img| img.deinit();
         self.allocator.free(self.images);
     }
 };
+
+/// Builds a `grammar_mask.DecodeConstraint` from a parsed `ResponseFormat`.
+/// Callers own the returned constraint and must call `deinit()`.
+pub fn buildDecodeConstraint(
+    allocator: std.mem.Allocator,
+    rf: ResponseFormat,
+    vocab_size: u32,
+    cache_slots: usize,
+) !grammar_mask.DecodeConstraint {
+    return grammar_mask.DecodeConstraint.init(allocator, rf.kind, rf.schema_json, vocab_size, cache_slots);
+}
+
+fn parseCacheControlObject(allocator: std.mem.Allocator, val: std.json.Value) !CacheControl {
+    if (val != .object) return error.InvalidJsonBody;
+    const type_v = val.object.get("type") orelse return error.InvalidJsonBody;
+    if (type_v != .string or !std.mem.eql(u8, type_v.string, "ephemeral")) return error.InvalidJsonBody;
+    const kind = try allocator.dupe(u8, type_v.string);
+    errdefer allocator.free(kind);
+    var ttl: ?[]u8 = null;
+    if (val.object.get("ttl")) |tv| {
+        if (tv != .null) {
+            if (tv != .string) return error.InvalidJsonBody;
+            ttl = try allocator.dupe(u8, tv.string);
+        }
+    }
+    return .{ .kind = kind, .ttl = ttl };
+}
+
+fn parseStopSequences(allocator: std.mem.Allocator, root: std.json.ObjectMap, is_anthropic: bool) ![][]u8 {
+    var out = std.ArrayList([]u8).empty;
+    errdefer {
+        for (out.items) |s| allocator.free(s);
+        out.deinit(allocator);
+    }
+    const field: []const u8 = if (is_anthropic) "stop_sequences" else "stop";
+    const val = root.get(field) orelse return try out.toOwnedSlice(allocator);
+    switch (val) {
+        .null => {},
+        .string => |s| {
+            if (is_anthropic) return error.InvalidJsonBody;
+            if (s.len > 0) try out.append(allocator, try allocator.dupe(u8, s));
+        },
+        .array => |arr| {
+            if (arr.items.len > MAX_STOP_SEQUENCES) return error.InvalidJsonBody;
+            for (arr.items) |item| {
+                if (item != .string) return error.InvalidJsonBody;
+                if (item.string.len > 0) try out.append(allocator, try allocator.dupe(u8, item.string));
+            }
+        },
+        else => return error.InvalidJsonBody,
+    }
+    return try out.toOwnedSlice(allocator);
+}
 
 /// Parses OpenAI `response_format: {"type": "text" | "json_object" | "json_schema"}`.
 /// Validates `json_schema` immediately via `grammar_mask.CompiledSchema.compileFromJson`
@@ -150,6 +385,7 @@ fn isCorsPath(path: []const u8) bool {
         isDecisionPath(path) or
         std.mem.eql(u8, path, "/v1/audio/generations") or
         std.mem.eql(u8, path, "/v1/chat/completions") or
+        std.mem.eql(u8, path, "/v1/responses") or
         std.mem.eql(u8, path, "/v1/completions") or
         std.mem.eql(u8, path, "/v1/messages") or
         std.mem.eql(u8, path, "/v1/models") or
@@ -166,6 +402,7 @@ pub fn matchRoute(method: []const u8, target: []const u8) RouteKind {
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/debug/profile")) return .debug_profile;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/completions")) return .completions;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/chat/completions")) return .chat_completions;
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/responses")) return .responses;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/messages")) return .anthropic_messages;
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/spotlight")) return .spotlight_probe;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/spotlight")) return .spotlight;
@@ -374,11 +611,11 @@ fn appendContentValueEx(
                             if (closed) try prompt_out.appendSlice(allocator, "[/THINK]");
                         }
                     }
-                } else if (std.mem.eql(u8, ptype, "text")) {
+                } else if (std.mem.eql(u8, ptype, "text") or std.mem.eql(u8, ptype, "input_text") or std.mem.eql(u8, ptype, "output_text")) {
                     if (obj.get("text")) |tx| {
                         if (tx == .string) try prompt_out.appendSlice(allocator, tx.string);
                     }
-                } else if (std.mem.eql(u8, ptype, "image_url")) {
+                } else if (std.mem.eql(u8, ptype, "image_url") or std.mem.eql(u8, ptype, "input_image")) {
                     const iu = obj.get("image_url") orelse return error.InvalidDataUri;
                     const url = switch (iu) {
                         .object => |io| if (io.get("url")) |uv| (if (uv == .string) uv.string else "") else "",
@@ -586,6 +823,11 @@ fn appendReasoningHistory(allocator: std.mem.Allocator, prompt: *std.ArrayList(u
             try prompt.appendSlice(allocator, "<think>");
             try prompt.appendSlice(allocator, text);
             try prompt.appendSlice(allocator, "</think>");
+        },
+        .hy41 => {
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_think_open);
+            try prompt.appendSlice(allocator, text);
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_think_close);
         },
         .muse_glimmer => {
             try prompt.appendSlice(allocator, "<|start|>assistant to=self<|message|>");
@@ -802,15 +1044,41 @@ fn appendChatTurnWithTools(
         try tool_calls_mod.appendToolResultClose(allocator, prompt, opts.template);
         return;
     }
+    if (opts.template == .hy41) {
+        if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+        } else if (std.mem.eql(u8, role, "assistant")) {
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "assistant" ++ tool_calls_mod.hy_middle);
+            if (reasoning_text) |rt| {
+                try appendReasoningHistory(allocator, prompt, .hy41, rt);
+            } else {
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_think_open ++ tool_calls_mod.hy_think_close);
+            }
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            if (tool_calls) |tc| try tool_calls_mod.appendToolCallHistory(allocator, prompt, .hy41, tc);
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+        } else if (std.mem.eql(u8, role, "tool")) {
+            try tool_calls_mod.appendToolResultOpen(allocator, prompt, .hy41, tool_name);
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try tool_calls_mod.appendToolResultClose(allocator, prompt, .hy41);
+        } else {
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "user" ++ tool_calls_mod.hy_middle);
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+        }
+        return;
+    }
     const start_tag = switch (opts.template) {
         .inkling2 => "<|start|>",
         .chatml, .lfm3 => "<|im_start|>",
-        .mistral5, .muse_glimmer, .deepseek41 => unreachable,
+        .mistral5, .muse_glimmer, .deepseek41, .hy41 => unreachable,
     };
     const end_tag = switch (opts.template) {
         .inkling2 => "<|end|>\n",
         .chatml, .lfm3 => "<|im_end|>\n",
-        .mistral5, .muse_glimmer, .deepseek41 => unreachable,
+        .mistral5, .muse_glimmer, .deepseek41, .hy41 => unreachable,
     };
     try prompt.appendSlice(allocator, start_tag);
     try prompt.appendSlice(allocator, role);
@@ -877,6 +1145,13 @@ fn appendChatAssistantPrefixOpts(
                 try prompt.appendSlice(allocator, if (et) "<｜Assistant｜><think>" else "<｜Assistant｜></think>");
             } else {
                 try prompt.appendSlice(allocator, "<｜Assistant｜><think>");
+            }
+        },
+        .hy41 => {
+            if (enable_thinking) |et| {
+                try prompt.appendSlice(allocator, if (et) tool_calls_mod.hy_start ++ "assistant" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_think_open else tool_calls_mod.hy_start ++ "assistant" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_think_open ++ tool_calls_mod.hy_think_close);
+            } else {
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "assistant" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_think_open);
             }
         },
     }
@@ -956,6 +1231,17 @@ pub fn parseApiRequestWithOpts(
     var include_usage = false;
     var allow_native_tools = false;
     var emit_anthropic_thinking = false;
+    var parallel_tool_calls = true;
+    var prompt_cache_key: ?[]u8 = null;
+    errdefer if (prompt_cache_key) |k| allocator.free(k);
+    var cache_control: ?CacheControl = null;
+    errdefer if (cache_control) |*cc| cc.deinit(allocator);
+    var reasoning_effort_opt: ?ReasoningEffort = null;
+    var stop_sequences: [][]u8 = &.{};
+    errdefer {
+        for (stop_sequences) |s| allocator.free(s);
+        if (stop_sequences.len > 0) allocator.free(stop_sequences);
+    }
     var enable_thinking_opt: ?bool = null;
     var mistral_reasoning_effort: []const u8 = "high";
     var mistral_thinking_disabled = false;
@@ -988,19 +1274,27 @@ pub fn parseApiRequestWithOpts(
             model_name = try allocator.dupe(u8, mv.string);
         }
     }
-    const max_tok_val: ?std.json.Value = blk: {
-        if (root.get("max_tokens")) |mt| {
-            if (mt != .null) break :blk mt;
+    if (root.get("max_output_tokens")) |mt0| {
+        if (mt0 != .null) {
+            const parsed_i = jsonInt(mt0) orelse return error.InvalidJsonBody;
+            if (parsed_i <= 0) return error.InvalidJsonBody;
+            sampling.max_tokens = @intCast(@min(parsed_i, std.math.maxInt(u32)));
         }
-        if (root.get("max_completion_tokens")) |mt2| {
-            if (mt2 != .null) break :blk mt2;
-        }
-        break :blk null;
-    };
-    if (max_tok_val) |mt| {
-        if (jsonInt(mt)) |i| if (i > 0) {
-            sampling.max_tokens = @intCast(@min(i, std.math.maxInt(u32)));
+    } else {
+        const max_tok_val: ?std.json.Value = blk: {
+            if (root.get("max_tokens")) |mt| {
+                if (mt != .null) break :blk mt;
+            }
+            if (root.get("max_completion_tokens")) |mt2| {
+                if (mt2 != .null) break :blk mt2;
+            }
+            break :blk null;
         };
+        if (max_tok_val) |mt| {
+            if (jsonInt(mt)) |i| if (i > 0) {
+                sampling.max_tokens = @intCast(@min(i, std.math.maxInt(u32)));
+            };
+        }
     }
     if (root.get("temperature")) |tv| {
         if (jsonFloat(tv)) |f| sampling.temperature = @max(f, 0.0);
@@ -1036,7 +1330,25 @@ pub fn parseApiRequestWithOpts(
             }
         }
     }
-    if (route == .chat_completions or route == .anthropic_messages) {
+    if (root.get("parallel_tool_calls")) |ptcv| {
+        if (ptcv != .null) {
+            if (ptcv != .bool) return error.InvalidJsonBody;
+            parallel_tool_calls = ptcv.bool;
+        }
+    }
+    if (root.get("prompt_cache_key")) |pckv| {
+        if (pckv != .null) {
+            if (pckv != .string) return error.InvalidJsonBody;
+            prompt_cache_key = try allocator.dupe(u8, pckv.string);
+        }
+    }
+    if (root.get("cache_control")) |ccv| {
+        if (ccv != .null) {
+            cache_control = try parseCacheControlObject(allocator, ccv);
+        }
+    }
+    stop_sequences = try parseStopSequences(allocator, root, route == .anthropic_messages);
+    if (route == .chat_completions or route == .responses or route == .anthropic_messages) {
         if (root.get("enable_thinking")) |enable_value| {
             if (enable_value != .bool) return error.InvalidJsonBody;
             enable_thinking_opt = enable_value.bool;
@@ -1063,24 +1375,41 @@ pub fn parseApiRequestWithOpts(
                 }
             }
         }
-        if (template == .mistral5) {
-            if (root.get("reasoning_effort")) |effort_value| {
-                if (effort_value != .null) {
-                    if (effort_value != .string) return error.InvalidJsonBody;
-                    const effort = effort_value.string;
-                    if (std.mem.eql(u8, effort, "low") or std.mem.eql(u8, effort, "minimal")) {
-                        mistral_reasoning_effort = "low";
-                    } else if (std.mem.eql(u8, effort, "high") or std.mem.eql(u8, effort, "medium")) {
-                        mistral_reasoning_effort = "high";
-                    } else if (std.mem.eql(u8, effort, "max") or std.mem.eql(u8, effort, "xhigh")) {
-                        mistral_reasoning_effort = "max";
-                    } else if (std.mem.eql(u8, effort, "none")) {
-                        mistral_reasoning_effort = "low";
-                        mistral_thinking_disabled = true;
-                    } else {
-                        return error.InvalidJsonBody;
+        const effort_source: ?std.json.Value = blk_eff: {
+            if (root.get("reasoning_effort")) |ev| {
+                if (ev != .null) break :blk_eff ev;
+            }
+            if (route == .responses) {
+                if (root.get("reasoning")) |rv| {
+                    if (rv == .object) {
+                        if (rv.object.get("effort")) |ev| {
+                            if (ev != .null) break :blk_eff ev;
+                        }
                     }
                 }
+            }
+            break :blk_eff null;
+        };
+        if (effort_source) |effort_value| {
+            if (effort_value != .string) return error.InvalidJsonBody;
+            const parsed_effort = ReasoningEffort.parse(effort_value.string) orelse return error.InvalidJsonBody;
+            reasoning_effort_opt = parsed_effort;
+            switch (template) {
+                .mistral5 => switch (parsed_effort) {
+                    .low, .minimal => mistral_reasoning_effort = "low",
+                    .high, .medium => mistral_reasoning_effort = "high",
+                    .max, .xhigh => mistral_reasoning_effort = "max",
+                    .none => {
+                        mistral_reasoning_effort = "low";
+                        mistral_thinking_disabled = true;
+                    },
+                },
+                .chatml, .lfm3, .deepseek41, .hy41 => {
+                    if (enable_thinking_opt == null) {
+                        enable_thinking_opt = (parsed_effort != .none and parsed_effort != .minimal);
+                    }
+                },
+                else => {},
             }
         }
     }
@@ -1088,7 +1417,9 @@ pub fn parseApiRequestWithOpts(
     var active_tools: ?std.json.Value = null;
     var tool_choice_hint_buf: [256]u8 = undefined;
     var tool_choice_hint: ?[]const u8 = null;
-    if (route == .chat_completions or route == .anthropic_messages) {
+    var tool_choice_constraint: ToolChoiceConstraint = .{};
+    errdefer tool_choice_constraint.deinit(allocator);
+    if (route == .chat_completions or route == .responses or route == .anthropic_messages) {
         var tools_disabled = false;
         if (root.get("tool_choice")) |choice| {
             switch (choice) {
@@ -1101,6 +1432,7 @@ pub fn parseApiRequestWithOpts(
                     } else if (std.mem.eql(u8, s, "required") or std.mem.eql(u8, s, "any")) {
                         if (template == .mistral5) return error.InvalidJsonBody;
                         tool_choice_hint = "You must call at least one tool in your response.";
+                        tool_choice_constraint = .{ .mode = .required };
                     } else {
                         return error.InvalidJsonBody;
                     }
@@ -1115,16 +1447,22 @@ pub fn parseApiRequestWithOpts(
                         return error.InvalidJsonBody;
                     } else if (std.mem.eql(u8, ct, "any")) {
                         tool_choice_hint = "You must call at least one tool in your response.";
+                        tool_choice_constraint = .{ .mode = .required };
                     } else if (std.mem.eql(u8, ct, "tool")) {
                         const nv = co.get("name") orelse return error.InvalidJsonBody;
                         if (nv != .string or nv.string.len == 0) return error.InvalidJsonBody;
                         tool_choice_hint = std.fmt.bufPrint(&tool_choice_hint_buf, "You must call the tool \"{s}\".", .{nv.string}) catch null;
+                        tool_choice_constraint = .{ .mode = .named, .tool_name = try allocator.dupe(u8, nv.string) };
                     } else if (std.mem.eql(u8, ct, "function")) {
-                        const fv = co.get("function") orelse return error.InvalidJsonBody;
-                        if (fv != .object) return error.InvalidJsonBody;
-                        const nv = fv.object.get("name") orelse return error.InvalidJsonBody;
+                        // Accept both Chat Completions nested `{"type":"function","function":{"name":...}}`
+                        // and Responses API flat `{"type":"function","name":...}`.
+                        const nv = if (co.get("function")) |fv| blk_fn: {
+                            if (fv != .object) return error.InvalidJsonBody;
+                            break :blk_fn fv.object.get("name") orelse return error.InvalidJsonBody;
+                        } else (co.get("name") orelse return error.InvalidJsonBody);
                         if (nv != .string or nv.string.len == 0) return error.InvalidJsonBody;
                         tool_choice_hint = std.fmt.bufPrint(&tool_choice_hint_buf, "You must call the tool \"{s}\".", .{nv.string}) catch null;
+                        tool_choice_constraint = .{ .mode = .named, .tool_name = try allocator.dupe(u8, nv.string) };
                     } else {
                         return error.InvalidJsonBody;
                     }
@@ -1144,6 +1482,35 @@ pub fn parseApiRequestWithOpts(
     }
 
     var response_format = try parseResponseFormat(allocator, root);
+    if (route == .responses and response_format.kind == .none) {
+        if (root.get("text")) |tv| {
+            if (tv != .null) {
+                if (tv != .object) return error.InvalidJsonBody;
+                if (tv.object.get("format")) |fv| {
+                    if (fv != .null) {
+                        if (fv != .object) return error.InvalidJsonBody;
+                        const ft = fv.object.get("type") orelse return error.InvalidJsonBody;
+                        if (ft != .string) return error.InvalidJsonBody;
+                        if (std.mem.eql(u8, ft.string, "text")) {
+                            // Unconstrained text format (explicit no-op).
+                        } else if (std.mem.eql(u8, ft.string, "json_object")) {
+                            response_format = .{ .kind = .json_object };
+                        } else if (std.mem.eql(u8, ft.string, "json_schema")) {
+                            const schema_val = fv.object.get("schema") orelse return error.InvalidJsonBody;
+                            if (schema_val != .object) return error.InvalidJsonBody;
+                            const schema_json = try std.json.Stringify.valueAlloc(allocator, schema_val, .{});
+                            errdefer allocator.free(schema_json);
+                            var compiled = try grammar_mask.CompiledSchema.compileFromJson(allocator, schema_json);
+                            compiled.deinit(allocator);
+                            response_format = .{ .kind = .json_schema, .schema_json = schema_json };
+                        } else {
+                            return error.InvalidJsonBody;
+                        }
+                    }
+                }
+            }
+        }
+    }
     errdefer response_format.deinit(allocator);
 
     switch (route) {
@@ -1208,10 +1575,23 @@ pub fn parseApiRequestWithOpts(
                             try prompt.appendSlice(allocator, "<｜System｜>");
                             try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
                         },
+                        .hy41 => {
+                            const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+                            try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .hy41, tv, tool_choice_hint);
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                            try prompt.appendSlice(allocator, eff_str);
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+                        },
                         else => unreachable,
                     }
                     tools_emitted = true;
                 }
+            } else if (template == .hy41 and !has_system_msg) {
+                const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                try prompt.appendSlice(allocator, eff_str);
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
             }
 
             if (root.get("messages")) |msgs_v| {
@@ -1258,6 +1638,20 @@ pub fn parseApiRequestWithOpts(
                                 if (m_obj.get("content")) |cv| try appendContentValue(allocator, cv, &prompt, &images, opts);
                                 try prompt.appendSlice(allocator, "\n\n");
                                 try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
+                                tools_emitted = true;
+                                first = false;
+                                continue;
+                            } else if (template == .hy41) {
+                                const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                                try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+                                try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .hy41, tv, tool_choice_hint);
+                                if (m_obj.get("content")) |cv| {
+                                    try prompt.appendSlice(allocator, "\n\n");
+                                    try appendContentValue(allocator, cv, &prompt, &images, opts);
+                                }
+                                try prompt.appendSlice(allocator, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                                try prompt.appendSlice(allocator, eff_str);
+                                try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
                                 tools_emitted = true;
                                 first = false;
                                 continue;
@@ -1317,6 +1711,196 @@ pub fn parseApiRequestWithOpts(
                 }
             }
         },
+        .responses => {
+            // Translate OpenAI Responses API request into normalized chat turns and reuse chat rendering.
+            const pa = parse_arena.allocator();
+            var norm_msgs = std.json.Array.init(pa);
+            if (root.get("instructions")) |iv| {
+                if (iv == .string and iv.string.len > 0) {
+                    var sys_obj: std.json.ObjectMap = .empty;
+                    try sys_obj.put(pa, "role", .{ .string = "system" });
+                    try sys_obj.put(pa, "content", .{ .string = iv.string });
+                    try norm_msgs.append(.{ .object = sys_obj });
+                } else if (iv != .null and iv != .string) {
+                    return error.InvalidJsonBody;
+                }
+            }
+            if (root.get("input")) |inp| {
+                switch (inp) {
+                    .string => |s| {
+                        var u_obj: std.json.ObjectMap = .empty;
+                        try u_obj.put(pa, "role", .{ .string = "user" });
+                        try u_obj.put(pa, "content", .{ .string = s });
+                        try norm_msgs.append(.{ .object = u_obj });
+                    },
+                    .array => |arr| {
+                        for (arr.items) |item| {
+                            if (item == .string) {
+                                var u_obj: std.json.ObjectMap = .empty;
+                                try u_obj.put(pa, "role", .{ .string = "user" });
+                                try u_obj.put(pa, "content", item);
+                                try norm_msgs.append(.{ .object = u_obj });
+                                continue;
+                            }
+                            if (item != .object) continue;
+                            const itype = if (item.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+                            if (std.mem.eql(u8, itype, "function_call")) {
+                                var a_obj: std.json.ObjectMap = .empty;
+                                try a_obj.put(pa, "role", .{ .string = "assistant" });
+                                try a_obj.put(pa, "content", .{ .string = "" });
+                                var tc_arr = std.json.Array.init(pa);
+                                var tc_obj: std.json.ObjectMap = .empty;
+                                const cid = item.object.get("call_id") orelse item.object.get("id") orelse std.json.Value{ .string = "" };
+                                try tc_obj.put(pa, "id", cid);
+                                try tc_obj.put(pa, "type", .{ .string = "function" });
+                                var fn_obj: std.json.ObjectMap = .empty;
+                                if (item.object.get("name")) |nv| try fn_obj.put(pa, "name", nv);
+                                if (item.object.get("arguments")) |av| try fn_obj.put(pa, "arguments", av);
+                                try tc_obj.put(pa, "function", .{ .object = fn_obj });
+                                try tc_arr.append(.{ .object = tc_obj });
+                                try a_obj.put(pa, "tool_calls", .{ .array = tc_arr });
+                                try norm_msgs.append(.{ .object = a_obj });
+                            } else if (std.mem.eql(u8, itype, "function_call_output")) {
+                                var t_obj: std.json.ObjectMap = .empty;
+                                try t_obj.put(pa, "role", .{ .string = "tool" });
+                                if (item.object.get("call_id")) |cid| try t_obj.put(pa, "tool_call_id", cid);
+                                if (item.object.get("output")) |ov| {
+                                    try t_obj.put(pa, "content", ov);
+                                } else {
+                                    try t_obj.put(pa, "content", .{ .string = "" });
+                                }
+                                try norm_msgs.append(.{ .object = t_obj });
+                            } else if (std.mem.eql(u8, itype, "reasoning")) {
+                                // Standalone reasoning output items have no role/content; omit rather than
+                                // turning them into empty user messages in follow-up requests.
+                                continue;
+                            } else {
+                                try norm_msgs.append(item);
+                            }
+                        }
+                    },
+                    .null => {},
+                    else => return error.InvalidJsonBody,
+                }
+            }
+
+            try appendChatPromptPrefix(allocator, &prompt, template);
+            const msgs_slice: []const std.json.Value = norm_msgs.items;
+            const structured_tools = allow_native_tools or (msgs_slice.len > 0 and hasToolHistory(msgs_slice));
+            var tools_emitted = false;
+            var mistral_settings_emitted = false;
+            const has_system_msg = msgs_slice.len > 0 and msgs_slice[0] == .object and blk: {
+                const rv = msgs_slice[0].object.get("role") orelse break :blk false;
+                break :blk rv == .string and (std.mem.eql(u8, rv.string, "system") or std.mem.eql(u8, rv.string, "developer"));
+            };
+            if (active_tools) |tv| {
+                if (template == .inkling2) {
+                    try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .inkling2, tv, tool_choice_hint);
+                    tools_emitted = true;
+                } else if (!has_system_msg and template != .mistral5 and template != .muse_glimmer) {
+                    switch (template) {
+                        .chatml, .lfm3 => {
+                            try prompt.appendSlice(allocator, "<|im_start|>system\n");
+                            try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, template, tv, tool_choice_hint);
+                            try prompt.appendSlice(allocator, "<|im_end|>\n");
+                        },
+                        .deepseek41 => {
+                            try prompt.appendSlice(allocator, "<｜System｜>");
+                            try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
+                        },
+                        .hy41 => {
+                            const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+                            try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .hy41, tv, tool_choice_hint);
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                            try prompt.appendSlice(allocator, eff_str);
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+                        },
+                        else => unreachable,
+                    }
+                    tools_emitted = true;
+                }
+            } else if (template == .hy41 and !has_system_msg) {
+                const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                try prompt.appendSlice(allocator, eff_str);
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+            }
+            var first = true;
+            for (msgs_slice) |msg_v| {
+                const m_obj = switch (msg_v) {
+                    .object => |o| o,
+                    else => continue,
+                };
+                const role = if (m_obj.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
+                if (first and !tools_emitted and active_tools != null and (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer"))) {
+                    const tv = active_tools.?;
+                    if (template == .chatml or template == .lfm3) {
+                        try prompt.appendSlice(allocator, "<|im_start|>system\n");
+                        if (m_obj.get("content")) |cv| try appendContentValue(allocator, cv, &prompt, &images, opts);
+                        try prompt.appendSlice(allocator, "\n\n");
+                        try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, template, tv, tool_choice_hint);
+                        try prompt.appendSlice(allocator, "<|im_end|>\n");
+                        tools_emitted = true;
+                        first = false;
+                        continue;
+                    } else if (template == .deepseek41) {
+                        try prompt.appendSlice(allocator, "<｜System｜>");
+                        if (m_obj.get("content")) |cv| try appendContentValue(allocator, cv, &prompt, &images, opts);
+                        try prompt.appendSlice(allocator, "\n\n");
+                        try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
+                        tools_emitted = true;
+                        first = false;
+                        continue;
+                    } else if (template == .hy41) {
+                        const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                        try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+                        try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .hy41, tv, tool_choice_hint);
+                        if (m_obj.get("content")) |cv| {
+                            try prompt.appendSlice(allocator, "\n\n");
+                            try appendContentValue(allocator, cv, &prompt, &images, opts);
+                        }
+                        try prompt.appendSlice(allocator, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                        try prompt.appendSlice(allocator, eff_str);
+                        try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+                        tools_emitted = true;
+                        first = false;
+                        continue;
+                    } else if (template == .muse_glimmer) {
+                        try prompt.appendSlice(allocator, "<|start|>system<|message|>");
+                        if (m_obj.get("content")) |cv| try appendContentValue(allocator, cv, &prompt, &images, opts);
+                        try prompt.appendSlice(allocator, "\n\n");
+                        try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .muse_glimmer, tv, tool_choice_hint);
+                        try prompt.appendSlice(allocator, "\n\n");
+                        try tool_calls_mod.appendMuseValidRecipients(allocator, &prompt, tv);
+                        try prompt.appendSlice(allocator, "<|eot|>");
+                        tools_emitted = true;
+                        first = false;
+                        continue;
+                    }
+                }
+                first = false;
+                if (template == .mistral5 and !mistral_settings_emitted and std.mem.eql(u8, role, "user")) {
+                    if (active_tools) |tv| {
+                        try tool_calls_mod.appendMistralAvailableToolsAny(allocator, &prompt, tv);
+                        tools_emitted = true;
+                    }
+                    try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
+                    mistral_settings_emitted = true;
+                }
+                const rt = try extractReasoningText(m_obj.get("reasoning_content"), m_obj.get("reasoning"));
+                const explicit_name = if (m_obj.get("name")) |nv| (if (nv == .string) nv.string else null) else null;
+                const call_id = if (m_obj.get("tool_call_id")) |iv| (if (iv == .string) iv.string else null) else null;
+                const tname = if (std.mem.eql(u8, role, "tool")) resolveToolName(msgs_slice, explicit_name, call_id) else "";
+                try appendChatTurnWithTools(allocator, &prompt, role, m_obj.get("content"), &images, opts, m_obj.get("tool_calls"), rt, tname, structured_tools);
+            }
+            if (template == .mistral5 and !mistral_settings_emitted) {
+                if (active_tools) |tv| try tool_calls_mod.appendMistralAvailableToolsAny(allocator, &prompt, tv);
+                try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
+            }
+            try appendChatAssistantPrefixOpts(allocator, &prompt, template, structured_tools, enable_thinking_opt);
+            if (template == .mistral5 and mistral_thinking_disabled) try prompt.appendSlice(allocator, "[THINK][/THINK]");
+        },
         .anthropic_messages => {
             try appendChatPromptPrefix(allocator, &prompt, template);
             const msgs_slice: []const std.json.Value = if (root.get("messages")) |mv| (if (mv == .array) mv.array.items else &.{}) else &.{};
@@ -1364,6 +1948,17 @@ pub fn parseApiRequestWithOpts(
                         try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
                     }
                 }
+            } else if (template == .hy41) {
+                const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+                if (active_tools) |tv| {
+                    try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .hy41, tv, tool_choice_hint);
+                    if (sys_v != null) try prompt.appendSlice(allocator, "\n\n");
+                }
+                if (sys_v) |sv| try appendContentValue(allocator, sv, &prompt, &images, opts);
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                try prompt.appendSlice(allocator, eff_str);
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
             }
             var mistral_settings_emitted = false;
             if (root.get("messages")) |msgs_v| {
@@ -1410,7 +2005,13 @@ pub fn parseApiRequestWithOpts(
         .include_usage = include_usage,
         .allow_native_tools = allow_native_tools,
         .emit_anthropic_thinking = emit_anthropic_thinking,
+        .parallel_tool_calls = parallel_tool_calls,
+        .prompt_cache_key = prompt_cache_key,
+        .cache_control = cache_control,
+        .reasoning_effort = reasoning_effort_opt,
+        .stop_sequences = stop_sequences,
         .response_format = response_format,
+        .tool_choice_constraint = tool_choice_constraint,
     };
 }
 
@@ -1465,7 +2066,7 @@ pub fn formatModelsJsonWithInfo(
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":");
     try appendJsonEscaped(allocator, &out, model_id);
-    const max_out: usize = if (max_model_len > 0) @min(max_model_len, DEFAULT_API_MAX_TOKENS) else DEFAULT_API_MAX_TOKENS;
+    const max_out: usize = if (max_model_len > 0) max_model_len else DEFAULT_API_MAX_TOKENS;
     const base_suffix = try std.fmt.allocPrint(
         allocator,
         ",\"object\":\"model\",\"owned_by\":\"hix2\",\"max_model_len\":{d},\"context_window\":{d},\"max_output_tokens\":{d},\"reasoning\":{s},\"tools\":{s},\"capabilities\":{{\"tools\":{s},\"reasoning\":{s},\"vision\":{s},\"audio\":{s},\"spotlight\":{s},\"decisions\":{s}}}",
@@ -2318,6 +2919,33 @@ pub fn formatChatCompletionJsonWithTools(
 /// Append a streaming OpenAI delta containing complete function calls. Mistral
 /// 5 call payloads are buffered until their JSON object is complete, so each
 /// streamed tool call is self-contained and has a stable index.
+pub fn appendOpenAiSseToolCallDeltaEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    delta: tool_calls_mod.ToolCallDelta,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion.chunk\",\"model\":", .{req_id}));
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d}", .{delta.index}));
+    if (delta.id.len > 0) {
+        try out.appendSlice(allocator, ",\"id\":");
+        try appendJsonEscaped(allocator, out, delta.id);
+        try out.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
+        try appendJsonEscaped(allocator, out, delta.name);
+        try out.appendSlice(allocator, ",\"arguments\":");
+        try appendJsonEscaped(allocator, out, delta.arguments_delta);
+        try out.appendSlice(allocator, "}");
+    } else {
+        try out.appendSlice(allocator, ",\"function\":{\"arguments\":");
+        try appendJsonEscaped(allocator, out, delta.arguments_delta);
+        try out.appendSlice(allocator, "}");
+    }
+    try out.appendSlice(allocator, "}]},\"finish_reason\":null}]}\n\n");
+}
+
 pub fn appendOpenAiSseToolCallsEscaped(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -2362,7 +2990,7 @@ pub fn appendOpenAiSseUsageEscaped(
     try out.appendSlice(allocator, "}\n\n");
 }
 
-pub fn formatAnthropicMessageJsonWithBlocks(
+pub fn formatAnthropicMessageJsonWithBlocksAndCache(
     allocator: std.mem.Allocator,
     req_id: u64,
     model_name: []const u8,
@@ -2371,6 +2999,8 @@ pub fn formatAnthropicMessageJsonWithBlocks(
     tool_calls: []const mistral5_tools.ToolCall,
     input_tokens: usize,
     output_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
     stop_reason: []const u8,
 ) ![]u8 {
     var out = std.ArrayList(u8).empty;
@@ -2421,10 +3051,38 @@ pub fn formatAnthropicMessageJsonWithBlocks(
 
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        "],\"stop_reason\":\"{s}\",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}}}}}\n",
-        .{ stop_reason, input_tokens, output_tokens },
+        "],\"stop_reason\":\"{s}\",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"cache_read_input_tokens\":{d},\"cache_creation_input_tokens\":{d}}}}}\n",
+        .{ stop_reason, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens },
     ));
     return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatAnthropicMessageJsonWithBlocks(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    reasoning_text: ?[]const u8,
+    text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    input_tokens: usize,
+    output_tokens: usize,
+    stop_reason: []const u8,
+) ![]u8 {
+    return formatAnthropicMessageJsonWithBlocksAndCache(allocator, req_id, model_name, reasoning_text, text, tool_calls, input_tokens, output_tokens, 0, 0, stop_reason);
+}
+
+pub fn formatAnthropicMessageJsonWithCache(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    input_tokens: usize,
+    output_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+    stop_reason: []const u8,
+) ![]u8 {
+    return formatAnthropicMessageJsonWithBlocksAndCache(allocator, req_id, model_name, null, text, &.{}, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, stop_reason);
 }
 
 pub fn formatAnthropicMessageJson(
@@ -2531,7 +3189,413 @@ pub fn formatOpenAiSseDelta(
     return try out.toOwnedSlice(allocator);
 }
 
-/// Appends an Anthropic `message_start` + `content_block_start` SSE event pair directly into `out`.
+/// Appends a `response.created` SSE event with a monotonic `sequence_number`.
+pub fn appendResponsesSseCreatedEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    seq: u32,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: response.created\ndata: {{\"type\":\"response.created\",\"sequence_number\":{d},\"response\":{{\"id\":\"resp_hix2_{d}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":", .{ seq, req_id }));
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, ",\"output\":[]}}\n\n");
+}
+
+pub fn appendResponsesSseReasoningItemAdded(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    seq: u32,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"sequence_number\":{d},\"output_index\":{d},\"item\":{{\"type\":\"reasoning\",\"id\":\"rs_hix2_{d}\",\"summary\":[]}}}}\n\n",
+        .{ seq, output_index, req_id },
+    ));
+}
+
+pub fn appendResponsesSseReasoningSummaryTextDelta(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    delta_text: []const u8,
+    seq: u32,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.reasoning_summary_text.delta\ndata: {{\"type\":\"response.reasoning_summary_text.delta\",\"sequence_number\":{d},\"item_id\":\"rs_hix2_{d}\",\"output_index\":{d},\"summary_index\":0,\"delta\":",
+        .{ seq, req_id, output_index },
+    ));
+    try appendJsonEscaped(allocator, out, delta_text);
+    try out.appendSlice(allocator, "}\n\n");
+}
+
+pub fn appendResponsesSseReasoningItemDone(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    full_text: []const u8,
+    seq: u32,
+) !void {
+    var buf: [288]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"sequence_number\":{d},\"output_index\":{d},\"item\":{{\"type\":\"reasoning\",\"id\":\"rs_hix2_{d}\",\"summary\":[{{\"type\":\"summary_text\",\"text\":",
+        .{ seq, output_index, req_id },
+    ));
+    try appendJsonEscaped(allocator, out, full_text);
+    try out.appendSlice(allocator, "}]}}}\n\n");
+}
+
+pub fn appendResponsesSseMessageItemAdded(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    seq: u32,
+) !void {
+    var buf: [288]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"sequence_number\":{d},\"output_index\":{d},\"item\":{{\"type\":\"message\",\"id\":\"msg_hix2_{d}\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}}}\n\n",
+        .{ seq, output_index, req_id },
+    ));
+}
+
+pub fn appendResponsesSseContentPartAdded(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    seq: u32,
+) !void {
+    var buf: [288]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.content_part.added\ndata: {{\"type\":\"response.content_part.added\",\"sequence_number\":{d},\"item_id\":\"msg_hix2_{d}\",\"output_index\":{d},\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\"}}}}\n\n",
+        .{ seq, req_id, output_index },
+    ));
+}
+
+pub fn appendResponsesSseTextDelta(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    delta_text: []const u8,
+    seq: u32,
+) !void {
+    var buf: [224]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"sequence_number\":{d},\"item_id\":\"msg_hix2_{d}\",\"output_index\":{d},\"content_index\":0,\"delta\":",
+        .{ seq, req_id, output_index },
+    ));
+    try appendJsonEscaped(allocator, out, delta_text);
+    try out.appendSlice(allocator, "}\n\n");
+}
+
+pub fn appendResponsesSseContentPartDone(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    full_text: []const u8,
+    seq: u32,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.content_part.done\ndata: {{\"type\":\"response.content_part.done\",\"sequence_number\":{d},\"item_id\":\"msg_hix2_{d}\",\"output_index\":{d},\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":",
+        .{ seq, req_id, output_index },
+    ));
+    try appendJsonEscaped(allocator, out, full_text);
+    try out.appendSlice(allocator, "}}\n\n");
+}
+
+pub fn appendResponsesSseMessageItemDone(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    full_text: []const u8,
+    seq: u32,
+) !void {
+    var buf: [288]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"sequence_number\":{d},\"output_index\":{d},\"item\":{{\"type\":\"message\",\"id\":\"msg_hix2_{d}\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":",
+        .{ seq, output_index, req_id },
+    ));
+    try appendJsonEscaped(allocator, out, full_text);
+    try out.appendSlice(allocator, "}]}}}\n\n");
+}
+
+pub fn appendResponsesSseOutputItemAdded(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    call_id: []const u8,
+    name: []const u8,
+    seq: u32,
+) !void {
+    var buf: [288]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"sequence_number\":{d},\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"fc_hix2_{d}_{d}\",\"call_id\":",
+        .{ seq, output_index, req_id, output_index },
+    ));
+    try appendJsonEscaped(allocator, out, call_id);
+    try out.appendSlice(allocator, ",\"name\":");
+    try appendJsonEscaped(allocator, out, name);
+    try out.appendSlice(allocator, ",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\n");
+}
+
+pub fn appendResponsesSseFunctionArgsDelta(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    delta_json: []const u8,
+    seq: u32,
+) !void {
+    var buf: [224]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: response.function_call_arguments.delta\ndata: {{\"type\":\"response.function_call_arguments.delta\",\"sequence_number\":{d},\"item_id\":\"fc_hix2_{d}_{d}\",\"output_index\":{d},\"delta\":", .{ seq, req_id, output_index, output_index }));
+    try appendJsonEscaped(allocator, out, delta_json);
+    try out.appendSlice(allocator, "}\n\n");
+}
+
+pub fn appendResponsesSseFunctionArgsDone(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    arguments_json: []const u8,
+    seq: u32,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.function_call_arguments.done\ndata: {{\"type\":\"response.function_call_arguments.done\",\"sequence_number\":{d},\"item_id\":\"fc_hix2_{d}_{d}\",\"output_index\":{d},\"arguments\":",
+        .{ seq, req_id, output_index, output_index },
+    ));
+    try appendJsonEscaped(allocator, out, arguments_json);
+    try out.appendSlice(allocator, "}\n\n");
+}
+
+pub fn appendResponsesSseFunctionItemDone(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    call_id: []const u8,
+    name: []const u8,
+    arguments_json: []const u8,
+    seq: u32,
+) !void {
+    var buf: [288]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"sequence_number\":{d},\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"fc_hix2_{d}_{d}\",\"call_id\":",
+        .{ seq, output_index, req_id, output_index },
+    ));
+    try appendJsonEscaped(allocator, out, call_id);
+    try out.appendSlice(allocator, ",\"name\":");
+    try appendJsonEscaped(allocator, out, name);
+    try out.appendSlice(allocator, ",\"arguments\":");
+    try appendJsonEscaped(allocator, out, arguments_json);
+    try out.appendSlice(allocator, ",\"status\":\"completed\"}}\n\n");
+}
+
+fn appendResponsesObjectJsonEx(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    model_name: []const u8,
+    finish_reason: []const u8,
+    reasoning_text: ?[]const u8,
+    text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    reasoning_output_index: ?usize,
+    msg_output_index: ?usize,
+    fc_output_indices: ?[]const usize,
+    input_tokens: usize,
+    output_tokens: usize,
+    cached_prompt_tokens: usize,
+) !void {
+    const is_incomplete = std.mem.eql(u8, finish_reason, "length");
+    const status: []const u8 = if (is_incomplete) "incomplete" else "completed";
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"id\":\"resp_hix2_{d}\",\"object\":\"response\",\"status\":\"{s}\"", .{ req_id, status }));
+    if (is_incomplete) {
+        try out.appendSlice(allocator, ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}");
+    }
+    try out.appendSlice(allocator, ",\"model\":");
+    try appendJsonEscaped(allocator, out, model_name);
+    try out.appendSlice(allocator, ",\"output\":[");
+
+    const OutEntry = struct {
+        sort_idx: usize,
+        kind: enum { reasoning, message, function_call },
+        call_ord: usize = 0,
+    };
+    var entries = std.ArrayList(OutEntry).empty;
+    defer entries.deinit(allocator);
+
+    var fallback_idx: usize = 0;
+    const has_reasoning = reasoning_text != null and reasoning_text.?.len > 0;
+    if (has_reasoning) {
+        const idx = reasoning_output_index orelse fallback_idx;
+        fallback_idx += 1;
+        try entries.append(allocator, .{ .sort_idx = idx, .kind = .reasoning });
+    }
+    const has_msg = text.len > 0 or (!has_reasoning and tool_calls.len == 0);
+    if (has_msg) {
+        const idx = msg_output_index orelse fallback_idx;
+        fallback_idx += 1;
+        try entries.append(allocator, .{ .sort_idx = idx, .kind = .message });
+    }
+    for (tool_calls, 0..) |_, i| {
+        const idx = if (fc_output_indices) |idxs| (if (i < idxs.len) idxs[i] else fallback_idx + i) else fallback_idx + i;
+        try entries.append(allocator, .{ .sort_idx = idx, .kind = .function_call, .call_ord = i });
+    }
+    std.mem.sort(OutEntry, entries.items, {}, struct {
+        fn lessThan(_: void, a: OutEntry, b: OutEntry) bool {
+            return a.sort_idx < b.sort_idx;
+        }
+    }.lessThan);
+
+    for (entries.items, 0..) |entry, pos| {
+        if (pos > 0) try out.append(allocator, ',');
+        switch (entry.kind) {
+            .reasoning => {
+                try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"type\":\"reasoning\",\"id\":\"rs_hix2_{d}\",\"summary\":[{{\"type\":\"summary_text\",\"text\":", .{req_id}));
+                try appendJsonEscaped(allocator, out, reasoning_text.?);
+                try out.appendSlice(allocator, "}]}");
+            },
+            .message => {
+                try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"type\":\"message\",\"id\":\"msg_hix2_{d}\",\"role\":\"assistant\",\"status\":\"{s}\",\"content\":[{{\"type\":\"output_text\",\"text\":", .{ req_id, status }));
+                try appendJsonEscaped(allocator, out, text);
+                try out.appendSlice(allocator, "}]}");
+            },
+            .function_call => {
+                const call = tool_calls[entry.call_ord];
+                try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"type\":\"function_call\",\"id\":\"fc_hix2_{d}_{d}\",\"call_id\":", .{ req_id, entry.sort_idx }));
+                try appendJsonEscaped(allocator, out, call.id);
+                try out.appendSlice(allocator, ",\"name\":");
+                try appendJsonEscaped(allocator, out, call.name);
+                try out.appendSlice(allocator, ",\"arguments\":");
+                try appendJsonEscaped(allocator, out, call.arguments);
+                try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"status\":\"{s}\"}}", .{status}));
+            },
+        }
+    }
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"total_tokens\":{d},\"input_tokens_details\":{{\"cached_tokens\":{d}}}}}}}",
+        .{ input_tokens, output_tokens, input_tokens + output_tokens, cached_prompt_tokens },
+    ));
+}
+
+pub fn formatResponsesJsonEx(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    finish_reason: []const u8,
+    reasoning_text: ?[]const u8,
+    text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    input_tokens: usize,
+    output_tokens: usize,
+    cached_prompt_tokens: usize,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try appendResponsesObjectJsonEx(allocator, &out, req_id, model_name, finish_reason, reasoning_text, text, tool_calls, null, null, null, input_tokens, output_tokens, cached_prompt_tokens);
+    try out.append(allocator, '\n');
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatResponsesJson(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    reasoning_text: ?[]const u8,
+    text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    input_tokens: usize,
+    output_tokens: usize,
+    cached_prompt_tokens: usize,
+) ![]u8 {
+    return formatResponsesJsonEx(allocator, req_id, model_name, "stop", reasoning_text, text, tool_calls, input_tokens, output_tokens, cached_prompt_tokens);
+}
+
+pub fn appendResponsesSseCompletedOrdered(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    model_name: []const u8,
+    finish_reason: []const u8,
+    reasoning_text: ?[]const u8,
+    text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    reasoning_output_index: ?usize,
+    msg_output_index: ?usize,
+    fc_output_indices: ?[]const usize,
+    input_tokens: usize,
+    output_tokens: usize,
+    cached_prompt_tokens: usize,
+    seq: u32,
+) !void {
+    const ev_name: []const u8 = if (std.mem.eql(u8, finish_reason, "length")) "response.incomplete" else "response.completed";
+    var buf: [160]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: {s}\ndata: {{\"type\":\"{s}\",\"sequence_number\":{d},\"response\":", .{ ev_name, ev_name, seq }));
+    try appendResponsesObjectJsonEx(allocator, out, req_id, model_name, finish_reason, reasoning_text, text, tool_calls, reasoning_output_index, msg_output_index, fc_output_indices, input_tokens, output_tokens, cached_prompt_tokens);
+    try out.appendSlice(allocator, "}\n\n");
+}
+
+pub fn appendResponsesSseCompletedEx(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    model_name: []const u8,
+    finish_reason: []const u8,
+    reasoning_text: ?[]const u8,
+    text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    fc_output_indices: ?[]const usize,
+    input_tokens: usize,
+    output_tokens: usize,
+    cached_prompt_tokens: usize,
+    seq: u32,
+) !void {
+    return appendResponsesSseCompletedOrdered(allocator, out, req_id, model_name, finish_reason, reasoning_text, text, tool_calls, null, null, fc_output_indices, input_tokens, output_tokens, cached_prompt_tokens, seq);
+}
+
+pub fn appendResponsesSseCompleted(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    model_name: []const u8,
+    reasoning_text: ?[]const u8,
+    text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    input_tokens: usize,
+    output_tokens: usize,
+    cached_prompt_tokens: usize,
+    seq: u32,
+) !void {
+    return appendResponsesSseCompletedEx(allocator, out, req_id, model_name, "stop", reasoning_text, text, tool_calls, null, input_tokens, output_tokens, cached_prompt_tokens, seq);
+}
+
 pub fn appendAnthropicSseStartEscaped(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -2539,7 +3603,19 @@ pub fn appendAnthropicSseStartEscaped(
     escaped_model: []const u8,
     input_tokens: usize,
 ) !void {
-    var buf: [256]u8 = undefined;
+    return appendAnthropicSseStartEscapedWithCache(allocator, out, req_id, escaped_model, input_tokens, 0, 0);
+}
+
+pub fn appendAnthropicSseStartEscapedWithCache(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    input_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+) !void {
+    var buf: [384]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
         "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_hix2_{d}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":",
@@ -2548,8 +3624,8 @@ pub fn appendAnthropicSseStartEscaped(
     try out.appendSlice(allocator, escaped_model);
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        ",\"content\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
-        .{input_tokens},
+        ",\"content\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0,\"cache_read_input_tokens\":{d},\"cache_creation_input_tokens\":{d}}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+        .{ input_tokens, cache_read_input_tokens, cache_creation_input_tokens },
     ));
 }
 
@@ -2574,7 +3650,19 @@ pub fn appendAnthropicSseMessageStartEscaped(
     escaped_model: []const u8,
     input_tokens: usize,
 ) !void {
-    var buf: [256]u8 = undefined;
+    return appendAnthropicSseMessageStartEscapedWithCache(allocator, out, req_id, escaped_model, input_tokens, 0, 0);
+}
+
+pub fn appendAnthropicSseMessageStartEscapedWithCache(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    input_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+) !void {
+    var buf: [384]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
         "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_hix2_{d}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":",
@@ -2583,8 +3671,8 @@ pub fn appendAnthropicSseMessageStartEscaped(
     try out.appendSlice(allocator, escaped_model);
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        ",\"content\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}}}\n\n",
-        .{input_tokens},
+        ",\"content\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0,\"cache_read_input_tokens\":{d},\"cache_creation_input_tokens\":{d}}}}}}}\n\n",
+        .{ input_tokens, cache_read_input_tokens, cache_creation_input_tokens },
     ));
 }
 
@@ -2619,16 +3707,25 @@ pub fn appendAnthropicSseTextDeltaAt(allocator: std.mem.Allocator, out: *std.Arr
     try out.appendSlice(allocator, "}}\n\n");
 }
 
-pub fn appendAnthropicSseToolUseBlock(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, call: mistral5_tools.ToolCall) !void {
+pub fn appendAnthropicSseToolUseStart(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, id: []const u8, name: []const u8) !void {
     var buf: [128]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":", .{index}));
-    try appendJsonEscaped(allocator, out, call.id);
+    try appendJsonEscaped(allocator, out, id);
     try out.appendSlice(allocator, ",\"name\":");
-    try appendJsonEscaped(allocator, out, call.name);
-    try out.appendSlice(allocator, ",\"input\":{}}}}\n\n");
+    try appendJsonEscaped(allocator, out, name);
+    try out.appendSlice(allocator, ",\"input\":{}}}\n\n");
+}
+
+pub fn appendAnthropicSseInputJsonDelta(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, partial_json: []const u8) !void {
+    var buf: [128]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":", .{index}));
-    try appendJsonEscaped(allocator, out, call.arguments);
+    try appendJsonEscaped(allocator, out, partial_json);
     try out.appendSlice(allocator, "}}\n\n");
+}
+
+pub fn appendAnthropicSseToolUseBlock(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, call: mistral5_tools.ToolCall) !void {
+    try appendAnthropicSseToolUseStart(allocator, out, index, call.id, call.name);
+    try appendAnthropicSseInputJsonDelta(allocator, out, index, call.arguments);
     try appendAnthropicSseBlockStop(allocator, out, index);
 }
 
@@ -2638,11 +3735,22 @@ pub fn appendAnthropicSseBlockStop(allocator: std.mem.Allocator, out: *std.Array
 }
 
 pub fn appendAnthropicSseMessageEnd(allocator: std.mem.Allocator, out: *std.ArrayList(u8), output_tokens: usize, stop_reason: []const u8) !void {
-    var buf: [256]u8 = undefined;
+    return appendAnthropicSseMessageEndWithCache(allocator, out, output_tokens, 0, 0, stop_reason);
+}
+
+pub fn appendAnthropicSseMessageEndWithCache(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    output_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+    stop_reason: []const u8,
+) !void {
+    var buf: [384]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
-        .{ stop_reason, output_tokens },
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d},\"cache_read_input_tokens\":{d},\"cache_creation_input_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        .{ stop_reason, output_tokens, cache_read_input_tokens, cache_creation_input_tokens },
     ));
 }
 
@@ -2665,11 +3773,22 @@ pub fn appendAnthropicSseStop(
     output_tokens: usize,
     stop_reason: []const u8,
 ) !void {
+    return appendAnthropicSseStopWithCache(allocator, out, output_tokens, 0, 0, stop_reason);
+}
+
+pub fn appendAnthropicSseStopWithCache(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    output_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+    stop_reason: []const u8,
+) !void {
     var buf: [512]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
-        .{ stop_reason, output_tokens },
+        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d},\"cache_read_input_tokens\":{d},\"cache_creation_input_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        .{ stop_reason, output_tokens, cache_read_input_tokens, cache_creation_input_tokens },
     ));
 }
 
@@ -3275,7 +4394,7 @@ test "OMP and FreeHand routes, CORS preflight, and /v1/models capability metadat
     defer parsed.deinit();
     const m = parsed.value.object.get("data").?.array.items[0].object;
     try std.testing.expectEqual(@as(i64, 262_144), m.get("context_window").?.integer);
-    try std.testing.expectEqual(@as(i64, DEFAULT_API_MAX_TOKENS), m.get("max_output_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 262_144), m.get("max_output_tokens").?.integer);
     try std.testing.expect(m.get("reasoning").?.bool);
     try std.testing.expect(m.get("tools").?.bool);
     const caps = m.get("capabilities").?.object;
@@ -3294,7 +4413,7 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
         \\{"model":"m","stream":true,"thinking":{"type":"enabled"},"tools":[{"name":"bash","description":"Run shell","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],"messages":[{"role":"user","content":"uname"},{"role":"assistant","content":[{"type":"thinking","thinking":"check os"},{"type":"tool_use","id":"tu1","name":"bash","input":{"command":"uname -a"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"Linux"}]}]}
     ;
 
-    const templates = [_]ChatTemplate{ .mistral5, .chatml, .lfm3, .deepseek41, .muse_glimmer, .inkling2 };
+    const templates = [_]ChatTemplate{ .mistral5, .chatml, .lfm3, .deepseek41, .muse_glimmer, .inkling2, .hy41 };
     for (templates) |tpl| {
         var oai_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "m", tpl);
         defer oai_req.deinit();
@@ -3343,6 +4462,12 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
                 try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|message_tool|>bash<|content_text|>Linux<|end_message|>") != null);
                 try std.testing.expect(std.mem.endsWith(u8, oai_req.prompt_text, "<|message_model|>"));
             },
+            .hy41 => {
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:high") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, tool_calls_mod.hy_toolcalls_open ++ tool_calls_mod.hy_toolcall_open ++ "bash") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, tool_calls_mod.hy_toolresponse_open ++ "Linux" ++ tool_calls_mod.hy_toolresponse_close) != null);
+                try std.testing.expect(std.mem.endsWith(u8, oai_req.prompt_text, tool_calls_mod.hy_start ++ "assistant" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_think_open));
+            },
         }
     }
 
@@ -3372,6 +4497,17 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"tool_use\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"input_json_delta\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"partial_json\":\"{\\\"command\\\":\\\"pwd\\\"}\"") != null);
+    // Parse every emitted SSE `data:` line as strict JSON (catches brace mismatches!).
+    var lines = std.mem.splitScalar(u8, sse.items, '\n');
+    var data_count: usize = 0;
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "data: ")) {
+            const p_ev = try std.json.parseFromSlice(std.json.Value, allocator, line["data: ".len..], .{});
+            p_ev.deinit();
+            data_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), data_count);
 
     // Muse Glimmer content-only assistant history inside a tool request must emit `to=user`.
     const muse_plain_hist =
@@ -3391,4 +4527,267 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
     try std.testing.expectEqualStrings("plan", audio_msg.get("reasoning_content").?.string);
     try std.testing.expectEqualStrings("wav", audio_msg.get("audio").?.object.get("format").?.string);
     try std.testing.expectEqualStrings("Hi", audio_msg.get("audio").?.object.get("transcript").?.string);
+}
+
+test "Commit 1 parity: stop sequences, parallel_tool_calls, cache hints, chatml reasoning_effort, Anthropic cache tokens, max_output_tokens" {
+    const allocator = std.testing.allocator;
+
+    // 1. OpenAI stop (string + array) & Anthropic stop_sequences.
+    var stop_str = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", "{\"model\":\"q\",\"stop\":\"END\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "q", .chatml);
+    defer stop_str.deinit();
+    try std.testing.expectEqual(@as(usize, 1), stop_str.stop_sequences.len);
+    try std.testing.expectEqualStrings("END", stop_str.stop_sequences[0]);
+
+    var stop_arr = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", "{\"model\":\"q\",\"stop\":[\"STOP\",\"###\"],\"parallel_tool_calls\":false,\"prompt_cache_key\":\"sess-1\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"},\"reasoning_effort\":\"none\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "q", .chatml);
+    defer stop_arr.deinit();
+    try std.testing.expectEqual(@as(usize, 2), stop_arr.stop_sequences.len);
+    try std.testing.expectEqualStrings("STOP", stop_arr.stop_sequences[0]);
+    try std.testing.expectEqualStrings("###", stop_arr.stop_sequences[1]);
+    try std.testing.expect(!stop_arr.parallel_tool_calls);
+    try std.testing.expectEqualStrings("sess-1", stop_arr.prompt_cache_key.?);
+    try std.testing.expect(stop_arr.promptCacheKeyHash() != null);
+    try std.testing.expectEqualStrings("ephemeral", stop_arr.cache_control.?.kind);
+    try std.testing.expectEqualStrings("5m", stop_arr.cache_control.?.ttl.?);
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", "{\"cache_control\":{\"type\":\"bogus\"},\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"max_output_tokens\":0,\"input\":\"hi\"}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"max_output_tokens\":-4,\"input\":\"hi\"}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"max_output_tokens\":\"abc\",\"input\":\"hi\"}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"max_output_tokens\":1.5,\"input\":\"hi\"}", "q", .chatml));
+    try std.testing.expectEqual(ReasoningEffort.none, stop_arr.reasoning_effort.?);
+    try std.testing.expect(std.mem.endsWith(u8, stop_arr.prompt_text, "<think></think>"));
+
+    // ChatML reasoning_effort: high opens <think>.
+    var chatml_high = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", "{\"model\":\"q\",\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "q", .chatml);
+    defer chatml_high.deinit();
+    try std.testing.expectEqual(ReasoningEffort.high, chatml_high.reasoning_effort.?);
+    try std.testing.expect(std.mem.endsWith(u8, chatml_high.prompt_text, "<think>"));
+
+    // Invalid reasoning_effort / parallel_tool_calls / stop rejected.
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", "{\"reasoning_effort\":\"turbo\",\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", "{\"parallel_tool_calls\":\"no\",\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", "{\"stop_sequences\":\"bad\",\"messages\":[]}", "q", .chatml));
+
+    // Anthropic stop_sequences.
+    var anth_stop = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", "{\"model\":\"q\",\"stop_sequences\":[\"</done>\",\"WAIT\"],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "q", .chatml);
+    defer anth_stop.deinit();
+    try std.testing.expectEqual(@as(usize, 2), anth_stop.stop_sequences.len);
+    try std.testing.expectEqualStrings("</done>", anth_stop.stop_sequences[0]);
+
+    // 2. StopMatcher streaming holdback never leaks stop sequence.
+    const seqs = [_][]const u8{"</STOP>"};
+    var sm = StopMatcher.init(&seqs);
+    defer sm.deinit(allocator);
+    var p1 = try sm.push(allocator, "hello </ST");
+    defer p1.deinit(allocator);
+    try std.testing.expect(!p1.matched);
+    try std.testing.expectEqualStrings("hello ", p1.emit);
+    var p2 = try sm.push(allocator, "OP> trailing");
+    defer p2.deinit(allocator);
+    try std.testing.expect(p2.matched);
+    try std.testing.expectEqualStrings("", p2.emit);
+    // False-alarm partial prefix flushed on end.
+    var sm2 = StopMatcher.init(&seqs);
+    defer sm2.deinit(allocator);
+    var q1 = try sm2.push(allocator, "hi </ST");
+    defer q1.deinit(allocator);
+    try std.testing.expectEqualStrings("hi ", q1.emit);
+    var q2 = try sm2.flush(allocator);
+    defer q2.deinit(allocator);
+    try std.testing.expect(!q2.matched);
+    try std.testing.expectEqualStrings("</ST", q2.emit);
+
+    // 3. Anthropic cache_read_input_tokens / cache_creation_input_tokens (non-stream + SSE).
+    const anth_json = try formatAnthropicMessageJsonWithCache(allocator, 42, "qwen4", "hi", 100, 12, 80, 20, "end_turn");
+    defer allocator.free(anth_json);
+    const parsed_anth = try std.json.parseFromSlice(std.json.Value, allocator, anth_json, .{});
+    defer parsed_anth.deinit();
+    const usage = parsed_anth.value.object.get("usage").?.object;
+    try std.testing.expectEqual(@as(i64, 80), usage.get("cache_read_input_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 20), usage.get("cache_creation_input_tokens").?.integer);
+
+    var anth_sse = std.ArrayList(u8).empty;
+    defer anth_sse.deinit(allocator);
+    try appendAnthropicSseMessageStartEscapedWithCache(allocator, &anth_sse, 42, "\"qwen4\"", 100, 80, 20);
+    try appendAnthropicSseMessageEndWithCache(allocator, &anth_sse, 12, 80, 20, "end_turn");
+    try std.testing.expect(std.mem.indexOf(u8, anth_sse.items, "\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":20") != null);
+
+    // 4. /v1/models max_output_tokens falls back to DEFAULT_API_MAX_TOKENS only when max_model_len == 0.
+    const m0 = try formatModelsJsonWithInfo(allocator, "tiny", 0, .{});
+    defer allocator.free(m0);
+    const p0 = try std.json.parseFromSlice(std.json.Value, allocator, m0, .{});
+    defer p0.deinit();
+    try std.testing.expectEqual(@as(i64, DEFAULT_API_MAX_TOKENS), p0.value.object.get("data").?.array.items[0].object.get("max_output_tokens").?.integer);
+}
+
+test "Commit 3: POST /v1/responses request translation, non-streaming JSON, and SSE events" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(RouteKind.responses, matchRoute("POST", "/v1/responses"));
+    try std.testing.expectEqual(RouteKind.cors_preflight, matchRoute("OPTIONS", "/v1/responses"));
+
+    // String input + instructions + reasoning.effort + max_output_tokens + flat tool schema.
+    const req_body =
+        \\{"model":"qwen4","instructions":"Be terse.","input":"check os","max_output_tokens":256,"temperature":0.2,"stream":true,"reasoning":{"effort":"high"},"tools":[{"type":"function","name":"bash","description":"Run cmd","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}]}
+    ;
+    var r1 = try parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", req_body, "qwen4", .chatml);
+    defer r1.deinit();
+    try std.testing.expectEqual(RouteKind.responses, r1.route);
+    try std.testing.expect(r1.sampling.stream);
+    try std.testing.expectEqual(@as(u32, 256), r1.sampling.max_tokens);
+    try std.testing.expect(r1.allow_native_tools);
+    try std.testing.expectEqual(ReasoningEffort.high, r1.reasoning_effort.?);
+    try std.testing.expect(std.mem.indexOf(u8, r1.prompt_text, "Be terse.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r1.prompt_text, "check os") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r1.prompt_text, "<tools>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, r1.prompt_text, "<think>"));
+
+    // Array input with input_text, function_call, function_call_output.
+    const arr_body =
+        \\{"model":"qwen4","input":[{"role":"user","content":[{"type":"input_text","text":"uname?"}]},{"type":"function_call","call_id":"fc1","name":"bash","arguments":"{\"command\":\"uname\"}"},{"type":"function_call_output","call_id":"fc1","output":"Linux"}],"text":{"format":{"type":"json_object"}}}
+    ;
+    var r2 = try parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", arr_body, "qwen4", .chatml);
+    defer r2.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, r2.prompt_text, "uname?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r2.prompt_text, "<function=bash>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r2.prompt_text, "<tool_response>") != null);
+    try std.testing.expectEqual(grammar_mask.ConstraintKind.json_object, r2.response_format.kind);
+
+    // Unsupported or malformed Responses text.format fails fast with InvalidJsonBody.
+    var r_txt_ok = try parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"model\":\"qwen4\",\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"text\"}}}", "qwen4", .chatml);
+    defer r_txt_ok.deinit();
+    try std.testing.expectEqual(grammar_mask.ConstraintKind.none, r_txt_ok.response_format.kind);
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"model\":\"qwen4\",\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"xml\"}}}", "qwen4", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"model\":\"qwen4\",\"input\":\"hi\",\"text\":{\"format\":{}}}", "qwen4", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"model\":\"qwen4\",\"input\":\"hi\",\"text\":{\"format\":\"json_object\"}}", "qwen4", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"model\":\"qwen4\",\"input\":\"hi\",\"text\":\"bad\"}", "qwen4", .chatml));
+
+    // Non-streaming JSON output.
+    const tc_id = try allocator.dupe(u8, "call_1");
+    defer allocator.free(tc_id);
+    const tc_name = try allocator.dupe(u8, "bash");
+    defer allocator.free(tc_name);
+    const tc_args = try allocator.dupe(u8, "{\"command\":\"pwd\"}");
+    defer allocator.free(tc_args);
+    const calls = [_]mistral5_tools.ToolCall{.{ .id = tc_id, .name = tc_name, .arguments = tc_args }};
+    const resp_json = try formatResponsesJson(allocator, 5, "qwen4", "thinking", "Running.", &calls, 40, 12, 16);
+    defer allocator.free(resp_json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp_json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("resp_hix2_5", parsed.value.object.get("id").?.string);
+    try std.testing.expectEqualStrings("response", parsed.value.object.get("object").?.string);
+    try std.testing.expectEqualStrings("completed", parsed.value.object.get("status").?.string);
+    const out_items = parsed.value.object.get("output").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), out_items.len);
+    try std.testing.expectEqualStrings("reasoning", out_items[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("message", out_items[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("function_call", out_items[2].object.get("type").?.string);
+    try std.testing.expectEqual(@as(i64, 16), parsed.value.object.get("usage").?.object.get("input_tokens_details").?.object.get("cached_tokens").?.integer);
+
+    // SSE event sequence.
+    var sse = std.ArrayList(u8).empty;
+    defer sse.deinit(allocator);
+    try appendResponsesSseCreatedEscaped(allocator, &sse, 5, "\"qwen4\"", 0);
+    try appendResponsesSseMessageItemAdded(allocator, &sse, 5, 0, 1);
+    try appendResponsesSseContentPartAdded(allocator, &sse, 5, 0, 2);
+    try appendResponsesSseTextDelta(allocator, &sse, 5, 0, "Hel", 3);
+    try appendResponsesSseContentPartDone(allocator, &sse, 5, 0, "Hel", 4);
+    try appendResponsesSseMessageItemDone(allocator, &sse, 5, 0, "Hel", 5);
+    try appendResponsesSseOutputItemAdded(allocator, &sse, 5, 1, "call_1", "bash", 6);
+    try appendResponsesSseFunctionArgsDelta(allocator, &sse, 5, 1, "{\"a\":1}", 7);
+    try appendResponsesSseFunctionItemDone(allocator, &sse, 5, 1, "call_1", "bash", "{\"a\":1}", 8);
+    try appendResponsesSseCompleted(allocator, &sse, 5, "qwen4", null, "Hel", &calls, 40, 12, 16, 9);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.created\",\"sequence_number\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.output_item.added\",\"sequence_number\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.content_part.added\",\"sequence_number\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.output_text.delta\",\"sequence_number\":3,\"item_id\":\"msg_hix2_5\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.content_part.done\",\"sequence_number\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.output_item.done\",\"sequence_number\":5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.function_call_arguments.delta\",\"sequence_number\":7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.output_item.done\",\"sequence_number\":8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.completed\",\"sequence_number\":9") != null);
+
+    // Flat Responses named-function tool_choice shape `{"type":"function","name":"foo"}`.
+    const flat_tc_body =
+        \\{"model":"qwen4","input":"hi","tool_choice":{"type":"function","name":"bash"},"tools":[{"type":"function","name":"bash","parameters":{"type":"object"}}]}
+    ;
+    var r_flat = try parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", flat_tc_body, "qwen4", .chatml);
+    defer r_flat.deinit();
+    try std.testing.expect(r_flat.hasDecodeConstraint());
+    try std.testing.expectEqual(ToolChoiceConstraint.Mode.named, r_flat.tool_choice_constraint.mode);
+    try std.testing.expectEqualStrings("bash", r_flat.tool_choice_constraint.tool_name.?);
+    try std.testing.expect(std.mem.indexOf(u8, r_flat.prompt_text, "You must call the tool \"bash\".") != null);
+
+    // Standalone reasoning items in /v1/responses input are omitted (never rendered as empty user turns).
+    const rsn_body =
+        \\{"model":"qwen4","input":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"think"}]},{"role":"user","content":"next"}]}
+    ;
+    var r_rsn = try parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", rsn_body, "qwen4", .chatml);
+    defer r_rsn.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, r_rsn.prompt_text, "<|im_start|>user\n<|im_end|>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r_rsn.prompt_text, "next") != null);
+
+    // Incomplete Responses JSON + SSE event on finish_reason="length".
+    const inc_json = try formatResponsesJsonEx(allocator, 6, "qwen4", "length", null, "trunc", &.{}, 10, 100, 0);
+    defer allocator.free(inc_json);
+    const inc_p = try std.json.parseFromSlice(std.json.Value, allocator, inc_json, .{});
+    defer inc_p.deinit();
+    try std.testing.expectEqualStrings("incomplete", inc_p.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings("max_output_tokens", inc_p.value.object.get("incomplete_details").?.object.get("reason").?.string);
+
+    var inc_sse = std.ArrayList(u8).empty;
+    defer inc_sse.deinit(allocator);
+    try appendResponsesSseCompletedEx(allocator, &inc_sse, 6, "qwen4", "length", null, "trunc", &.{}, null, 10, 100, 0, 4);
+    try std.testing.expect(std.mem.indexOf(u8, inc_sse.items, "event: response.incomplete\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inc_sse.items, "\"sequence_number\":4") != null);
+}
+
+test "Commit 4: tool_choice constraints and buildDecodeConstraint produce active logit masks" {
+    const allocator = std.testing.allocator;
+
+    var req_req = try parseApiRequestWithTemplate(
+        allocator,
+        "POST",
+        "/v1/chat/completions",
+        "{\"model\":\"q\",\"tool_choice\":\"required\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"ls\"}]}",
+        "q",
+        .chatml,
+    );
+    defer req_req.deinit();
+    try std.testing.expect(req_req.hasDecodeConstraint());
+    try std.testing.expectEqual(ToolChoiceConstraint.Mode.required, req_req.tool_choice_constraint.mode);
+    try std.testing.expect(req_req.tool_choice_constraint.tool_name == null);
+
+    var req_named = try parseApiRequestWithTemplate(
+        allocator,
+        "POST",
+        "/v1/chat/completions",
+        "{\"model\":\"q\",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"edit\"}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"fix\"}]}",
+        "q",
+        .chatml,
+    );
+    defer req_named.deinit();
+    try std.testing.expect(req_named.hasDecodeConstraint());
+    try std.testing.expectEqual(ToolChoiceConstraint.Mode.named, req_named.tool_choice_constraint.mode);
+    try std.testing.expectEqualStrings("edit", req_named.tool_choice_constraint.tool_name.?);
+
+    var req_schema = try parseApiRequestWithTemplate(
+        allocator,
+        "POST",
+        "/v1/chat/completions",
+        "{\"model\":\"q\",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out\",\"schema\":{\"type\":\"object\",\"required\":[\"ok\"],\"additionalProperties\":false,\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}},\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}",
+        "q",
+        .chatml,
+    );
+    defer req_schema.deinit();
+    try std.testing.expect(req_schema.hasDecodeConstraint());
+
+    var dc = try buildDecodeConstraint(allocator, req_schema.response_format, 4, 2);
+    defer dc.deinit();
+    try std.testing.expect(dc.enabled);
+    const vocab_tokens = [_][]const u8{ "{", "x", "}", "\"ok\"" };
+    const vocab = grammar_mask.VocabTable{ .tokens = &vocab_tokens, .vocab_size = 4 };
+    var logits = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const allowed = try dc.applyToLogitsF32(vocab, &logits);
+    try std.testing.expect(allowed >= 1);
+    try std.testing.expect(std.math.isFinite(logits[0])); // `{` allowed at start of JSON object
+    try std.testing.expect(!std.math.isFinite(logits[1])); // `x` masked out
 }

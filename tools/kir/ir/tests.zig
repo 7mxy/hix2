@@ -9,6 +9,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const emit_hip = @import("emit_hip.zig");
 const emit_metal = @import("emit_metal.zig");
+const emit_spirv = @import("emit_spirv.zig");
 const ops = @import("ops.zig");
 
 fn containsAny(haystack: []const u8, needles: []const []const u8) ?[]const u8 {
@@ -658,6 +659,495 @@ test "validator rejects wave collectives in lane-divergent control flow and acce
     }
 }
 
+test "SPIR-V 1.6 lowering of all 5 shared ops is deterministic and structurally valid" {
+    const allocator = std.testing.allocator;
+    var kernels = try ops.buildAllSharedOps(allocator);
+    defer for (&kernels) |*k| k.deinit(allocator);
+
+    // Combined multi-entry-point module determinism + validation.
+    const mod_a = try emit_spirv.emitModule(&kernels, allocator);
+    defer allocator.free(mod_a);
+    const mod_b = try emit_spirv.emitModule(&kernels, allocator);
+    defer allocator.free(mod_b);
+    try std.testing.expectEqualSlices(u8, mod_a, mod_b);
+
+    const mod_info = try emit_spirv.validateSpirv(mod_a);
+    try std.testing.expectEqual(@as(u32, 5), mod_info.entry_points);
+    try std.testing.expect(mod_info.has_local_size);
+    try std.testing.expect(mod_info.has_float16_cap);
+    try std.testing.expect(mod_info.has_f16_type);
+    try std.testing.expect(mod_info.has_group_non_uniform_cap);
+    try std.testing.expect(mod_info.has_group_non_uniform_arithmetic_cap);
+    try std.testing.expect(!mod_info.has_group_non_uniform_shuffle_cap);
+    try std.testing.expect(mod_info.has_physical_storage_buffer_ext);
+    try std.testing.expect(mod_info.has_16bit_storage_ext);
+    try std.testing.expect(mod_info.has_storage_buffer_16bit_access);
+    try std.testing.expect(mod_info.has_nontemporal);
+    try std.testing.expect(mod_info.has_group_non_uniform_fadd);
+    try std.testing.expect(mod_info.has_control_barrier);
+
+    // Per-kernel standalone SPIR-V modules: determinism + structural validation.
+    for (&kernels, 0..) |*k, idx| {
+        const spv_a = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(spv_a);
+        const spv_b = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(spv_b);
+        try std.testing.expectEqualSlices(u8, spv_a, spv_b);
+
+        const info = try emit_spirv.validateSpirv(spv_a);
+        try std.testing.expectEqual(@as(u32, 1), info.entry_points);
+        try std.testing.expect(info.has_local_size);
+        try std.testing.expect(info.has_physical_storage_buffer_ext);
+        try std.testing.expect(info.has_16bit_storage_ext);
+        try std.testing.expect(info.has_storage_buffer_16bit_access);
+
+        if (idx == 0) {
+            // rms_norm_f16 uses WaveSum + Workgroup Barrier (no shuffle).
+            try std.testing.expect(info.has_group_non_uniform_cap);
+            try std.testing.expect(info.has_group_non_uniform_arithmetic_cap);
+            try std.testing.expect(!info.has_group_non_uniform_shuffle_cap);
+            try std.testing.expect(info.has_group_non_uniform_fadd);
+            try std.testing.expect(info.has_control_barrier);
+        } else {
+            // Pure elementwise ops (silu_mul, rope, gated_residual_inject, softcapped_swiglu) emit zero subgroup caps.
+            try std.testing.expect(!info.has_group_non_uniform_cap);
+            try std.testing.expect(!info.has_group_non_uniform_arithmetic_cap);
+            try std.testing.expect(!info.has_group_non_uniform_shuffle_cap);
+            if (idx == 1 or idx == 3 or idx == 4) {
+                try std.testing.expect(info.has_nontemporal);
+            }
+        }
+    }
+}
+
+fn buildSpvFullProbe(allocator: std.mem.Allocator) !ast.Kernel {
+    var b = ast.Builder.init(allocator, "spv_full_probe", 64);
+    errdefer b.deinit();
+
+    const p_in = try b.addParam("in_buf", .ptr_const, .f32);
+    const p_out = try b.addParam("out_buf", .ptr_mut, .f32);
+    const p_flag = try b.addParam("flag", .scalar, .bool);
+    const p_idx = try b.addParam("dyn_idx", .scalar, .i32);
+    const s_buf = try b.addLds("s_buf", .f16, 8);
+
+    const lane = try b.laneId();
+    const wave = try b.waveId();
+    const x_d = try b.declVar("x", .f32, false, try b.loadGlobal(p_in, lane, .dlc));
+    const peer_d = try b.declVar("peer", .f32, false, try b.laneShuffleXor(try b.varRef(x_d.var_id), 16));
+    const mx_d = try b.declVar("mx", .f32, false, try b.waveMax(try b.bin(.add, try b.varRef(x_d.var_id), try b.varRef(peer_d.var_id))));
+
+    const st_lds = try b.storeLds(s_buf, try b.param(p_idx), try b.varRef(mx_d.var_id));
+    const bar = try b.barrier();
+    const ld_lds = try b.declVar("lv", .f32, true, try b.loadLds(s_buf, try b.param(p_idx)));
+    const neg_upd = try b.assign(ld_lds.var_id, try b.neg(try b.cast(.f16, try b.varRef(ld_lds.var_id))));
+    const pos_upd = try b.assign(ld_lds.var_id, try b.bin(.add, try b.varRef(ld_lds.var_id), try b.cast(.f32, wave)));
+    const ifs = try b.ifStmt(try b.param(p_flag), &.{pos_upd}, &.{neg_upd});
+    const st_out = try b.storeGlobal(p_out, lane, try b.varRef(ld_lds.var_id), .nontemporal);
+
+    return try b.finish(&.{ x_d.stmt_id, peer_d.stmt_id, mx_d.stmt_id, st_lds, bar, ld_lds.stmt_id, ifs, st_out });
+}
+
+fn buildSpvLoopBoundsProbe(allocator: std.mem.Allocator) !ast.Kernel {
+    var b = ast.Builder.init(allocator, "spv_loop_bounds", 32);
+    errdefer b.deinit();
+    const iv_u = try b.addLoopIterVar("i", .u32);
+    const lp_u = try b.loop(iv_u, try b.constU32(0), try b.constU32(0xffff_fff0), try b.constU32(0x1000_0000), &.{});
+    const iv_i = try b.addLoopIterVar("j", .i32);
+    const lp_i = try b.loop(iv_i, try b.constI32(std.math.maxInt(i32) - 10), try b.constI32(std.math.maxInt(i32)), try b.constI32(16), &.{});
+    return try b.finish(&.{ lp_u, lp_i });
+}
+
+fn buildSpvBoolEqProbe(allocator: std.mem.Allocator) !ast.Kernel {
+    var b = ast.Builder.init(allocator, "spv_bool_eq_probe", 32);
+    errdefer b.deinit();
+    const p_a = try b.addParam("a", .scalar, .bool);
+    const p_b = try b.addParam("b", .scalar, .bool);
+    const p_out = try b.addParam("out", .ptr_mut, .f32);
+    const idx = try b.tid(.x);
+    const eq_v = try b.bin(.eq, try b.param(p_a), try b.param(p_b));
+    const ne_v = try b.bin(.ne, try b.param(p_a), try b.param(p_b));
+    const st_eq = try b.storeGlobal(p_out, idx, try b.cast(.f32, eq_v), .cached);
+    const st_ne = try b.storeGlobal(p_out, try b.bin(.add, idx, try b.constU32(32)), try b.cast(.f32, ne_v), .cached);
+    return try b.finish(&.{ st_eq, st_ne });
+}
+
+fn buildSpvShortCircuitAndFneProbe(allocator: std.mem.Allocator) !ast.Kernel {
+    var b = ast.Builder.init(allocator, "spv_short_circuit_fne", 32);
+    errdefer b.deinit();
+    const p_in = try b.addParam("in_buf", .ptr_const, .f32);
+    const p_out = try b.addParam("out_buf", .ptr_mut, .f32);
+    const p_n = try b.addParam("n", .scalar, .u32);
+    const p_t = try b.addParam("t", .scalar, .f32);
+    const p_flag = try b.addParam("flag", .scalar, .bool);
+
+    const idx = try b.laneId();
+    // Guarded global load behind && (must not evaluate when idx >= n) nested inside ||.
+    const in_bounds = try b.bin(.lt, idx, try b.param(p_n));
+    const ne_t = try b.bin(.ne, try b.loadGlobal(p_in, idx, .cached), try b.param(p_t));
+    const and_cond = try b.bin(.logical_and, in_bounds, ne_t);
+    const cond = try b.bin(.logical_or, and_cond, try b.param(p_flag));
+    const st = try b.storeGlobal(p_out, idx, try b.constF32(1.0), .cached);
+    const ifs = try b.ifStmt(cond, &.{st}, &.{});
+    return try b.finish(&.{ifs});
+}
+
+test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else, and near-max loops" {
+    const allocator = std.testing.allocator;
+
+    // 1) WaveMax + LaneShuffleXor + DLC load + i32/u32/bool casts + if/else.
+    {
+        var k = try buildSpvFullProbe(allocator);
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expect(info.has_nontemporal);
+        try std.testing.expect(info.has_group_non_uniform_cap);
+        try std.testing.expect(info.has_group_non_uniform_arithmetic_cap);
+        try std.testing.expect(info.has_group_non_uniform_shuffle_cap);
+        try std.testing.expect(info.has_group_non_uniform_fmax);
+        try std.testing.expect(info.has_group_non_uniform_shuffle_xor);
+        try std.testing.expect(info.has_control_barrier);
+    }
+
+    // 2) Zero-param kernel with u32 and i32 loops near max bounds (no f16 cap/type or 16-bit storage).
+    {
+        var k = try buildSpvLoopBoundsProbe(allocator);
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expectEqual(@as(u32, 1), info.entry_points);
+        try std.testing.expect(info.has_local_size);
+        try std.testing.expect(!info.has_float16_cap);
+        try std.testing.expect(!info.has_f16_type);
+        try std.testing.expect(!info.has_group_non_uniform_cap);
+        try std.testing.expect(!info.has_group_non_uniform_arithmetic_cap);
+        try std.testing.expect(!info.has_group_non_uniform_shuffle_cap);
+        try std.testing.expect(!info.has_16bit_storage_ext);
+        try std.testing.expect(!info.has_storage_buffer_16bit_access);
+    }
+
+    // 3) Scalar f16 push-constant param emits StoragePushConstant16 + SPV_KHR_16bit_storage.
+    {
+        var b = ast.Builder.init(allocator, "spv_f16_scalar_pc", 32);
+        defer b.deinit();
+        const p_scale = try b.addParam("scale", .scalar, .f16);
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        const st = try b.storeGlobal(p_out, try b.laneId(), try b.param(p_scale), .cached);
+        var k = try b.finish(&.{st});
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expect(info.has_16bit_storage_ext);
+        try std.testing.expect(info.has_storage_push_constant_16);
+        try std.testing.expect(!info.has_storage_buffer_16bit_access);
+    }
+
+    // 4) Short-circuit && / || (nested with guarded load) + IEEE float != (OpFUnordNotEqual).
+    {
+        var k = try buildSpvShortCircuitAndFneProbe(allocator);
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        _ = try emit_spirv.validateSpirv(spv);
+
+        var phi_count: u32 = 0;
+        var sel_merge_count: u32 = 0;
+        var funord_ne_count: u32 = 0;
+        var ford_ne_count: u32 = 0;
+        var logical_eager_count: u32 = 0;
+        var pos: usize = 20;
+        while (pos + 4 <= spv.len) {
+            const head = std.mem.readInt(u32, spv[pos..][0..4], .little);
+            const wc: usize = @intCast(head >> 16);
+            const op: u16 = @intCast(head & 0xFFFF);
+            if (op == 245) phi_count += 1; // OpPhi
+            if (op == 247) sel_merge_count += 1; // OpSelectionMerge
+            if (op == 183) funord_ne_count += 1; // OpFUnordNotEqual
+            if (op == 182) ford_ne_count += 1; // OpFOrdNotEqual
+            if (op == 166 or op == 167) logical_eager_count += 1; // OpLogicalOr / OpLogicalAnd
+            pos += wc * 4;
+        }
+        // Nested (idx < n && in[idx] != t) || flag -> 2 OpPhi, 3 OpSelectionMerge (2 short-circuit + 1 if),
+        // 1 OpFUnordNotEqual, 0 OpFOrdNotEqual, 0 eager OpLogicalAnd/Or.
+        try std.testing.expectEqual(@as(u32, 2), phi_count);
+        try std.testing.expect(sel_merge_count >= 3);
+        try std.testing.expectEqual(@as(u32, 1), funord_ne_count);
+        try std.testing.expectEqual(@as(u32, 0), ford_ne_count);
+        try std.testing.expectEqual(@as(u32, 0), logical_eager_count);
+    }
+
+    // 5) FP32-only kernel with lane_id emits GroupNonUniform only (no arith/shuffle/f16).
+    {
+        var b = ast.Builder.init(allocator, "spv_f32_only", 32);
+        defer b.deinit();
+        const p_in = try b.addParam("in_buf", .ptr_const, .f32);
+        const p_out = try b.addParam("out_buf", .ptr_mut, .f32);
+        const idx = try b.laneId();
+        const v = try b.loadGlobal(p_in, idx, .cached);
+        const st = try b.storeGlobal(p_out, idx, try b.bin(.add, v, try b.constF32(1.0)), .cached);
+        var k = try b.finish(&.{st});
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expect(!info.has_float16_cap);
+        try std.testing.expect(!info.has_f16_type);
+        try std.testing.expect(!info.has_16bit_storage_ext);
+        try std.testing.expect(info.has_group_non_uniform_cap);
+        try std.testing.expect(!info.has_group_non_uniform_arithmetic_cap);
+        try std.testing.expect(!info.has_group_non_uniform_shuffle_cap);
+    }
+
+    // 6) Shuffle-only kernel emits GroupNonUniform + GroupNonUniformShuffle (no arithmetic).
+    {
+        var b = ast.Builder.init(allocator, "spv_shuffle_only", 32);
+        defer b.deinit();
+        const p_in = try b.addParam("in_buf", .ptr_const, .f32);
+        const p_out = try b.addParam("out_buf", .ptr_mut, .f32);
+        const idx = try b.tid(.x);
+        const v = try b.loadGlobal(p_in, idx, .cached);
+        const sh = try b.laneShuffleXor(v, 1);
+        const st = try b.storeGlobal(p_out, idx, sh, .cached);
+        var k = try b.finish(&.{st});
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expect(info.has_group_non_uniform_cap);
+        try std.testing.expect(!info.has_group_non_uniform_arithmetic_cap);
+        try std.testing.expect(info.has_group_non_uniform_shuffle_cap);
+        try std.testing.expect(info.has_group_non_uniform_shuffle_xor);
+    }
+
+    // 7) Bool == and != lower to OpLogicalEqual (164) / OpLogicalNotEqual (165).
+    {
+        var k = try buildSpvBoolEqProbe(allocator);
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        _ = try emit_spirv.validateSpirv(spv);
+
+        var leq: u32 = 0;
+        var lne: u32 = 0;
+        var pos: usize = 20;
+        while (pos + 4 <= spv.len) {
+            const head = std.mem.readInt(u32, spv[pos..][0..4], .little);
+            const wc: usize = @intCast(head >> 16);
+            const op: u16 = @intCast(head & 0xFFFF);
+            if (op == 164) leq += 1;
+            if (op == 165) lne += 1;
+            pos += wc * 4;
+        }
+        try std.testing.expectEqual(@as(u32, 1), leq);
+        try std.testing.expectEqual(@as(u32, 1), lne);
+    }
+
+    // 8) Unreachable dead expressions in Kernel.exprs must not trigger Float16 or GroupNonUniform* caps.
+    {
+        var b = ast.Builder.init(allocator, "spv_dead_exprs_probe", 32);
+        defer b.deinit();
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        // Dead expressions (never referenced by kernel.body):
+        _ = try b.cast(.f16, try b.constF32(1.0));
+        _ = try b.waveSum(try b.constF32(1.0));
+        _ = try b.waveMax(try b.constF32(1.0));
+        _ = try b.laneShuffleXor(try b.constF32(1.0), 1);
+        _ = try b.laneId();
+        _ = try b.waveId();
+        // Live body uses only tid.x and f32:
+        const st = try b.storeGlobal(p_out, try b.tid(.x), try b.constF32(2.0), .cached);
+        var k = try b.finish(&.{st});
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expect(!info.has_float16_cap);
+        try std.testing.expect(!info.has_f16_type);
+        try std.testing.expect(!info.has_16bit_storage_ext);
+        try std.testing.expect(!info.has_group_non_uniform_cap);
+        try std.testing.expect(!info.has_group_non_uniform_arithmetic_cap);
+        try std.testing.expect(!info.has_group_non_uniform_shuffle_cap);
+    }
+}
+
+test "built-in SPIR-V validator rejects corrupted headers and truncated modules" {
+    const allocator = std.testing.allocator;
+    var k = try ops.buildSiluMulF16(allocator);
+    defer k.deinit(allocator);
+
+    const valid = try emit_spirv.emitKernel(&k, allocator);
+    defer allocator.free(valid);
+    _ = try emit_spirv.validateSpirv(valid);
+
+    // Bad magic.
+    const bad_magic = try allocator.dupe(u8, valid);
+    defer allocator.free(bad_magic);
+    std.mem.writeInt(u32, bad_magic[0..4], 0xDEADBEEF, .little);
+    try std.testing.expectError(error.InvalidMagic, emit_spirv.validateSpirv(bad_magic));
+
+    // Bad version (1.5 instead of 1.6).
+    const bad_ver = try allocator.dupe(u8, valid);
+    defer allocator.free(bad_ver);
+    std.mem.writeInt(u32, bad_ver[4..8], 0x00010500, .little);
+    try std.testing.expectError(error.InvalidVersion, emit_spirv.validateSpirv(bad_ver));
+
+    // Truncated bytes (not word-aligned).
+    try std.testing.expectError(error.InvalidLength, emit_spirv.validateSpirv(valid[0 .. valid.len - 2]));
+
+    // Bad bound (0).
+    const bad_bound = try allocator.dupe(u8, valid);
+    defer allocator.free(bad_bound);
+    std.mem.writeInt(u32, bad_bound[12..16], 0, .little);
+    try std.testing.expectError(error.InvalidBound, emit_spirv.validateSpirv(bad_bound));
+
+    // Missing StorageBuffer16BitAccess on an f16 buffer kernel.
+    const no_sb16 = try allocator.dupe(u8, valid);
+    defer allocator.free(no_sb16);
+    var pos: usize = 20;
+    var patched = false;
+    while (pos + 8 <= no_sb16.len) {
+        const head = std.mem.readInt(u32, no_sb16[pos..][0..4], .little);
+        const wc: usize = @intCast(head >> 16);
+        const op: u16 = @intCast(head & 0xFFFF);
+        if (op == 17 and wc == 2 and std.mem.readInt(u32, no_sb16[pos + 4 ..][0..4], .little) == 4433) {
+            std.mem.writeInt(u32, no_sb16[pos + 4 ..][0..4], 11, .little); // replace with Int64
+            patched = true;
+            break;
+        }
+        pos += wc * 4;
+    }
+    try std.testing.expect(patched);
+    try std.testing.expectError(error.MissingRequiredCapability, emit_spirv.validateSpirv(no_sb16));
+
+    // OpLoad immediately after OpLoopMerge must be rejected with InvalidLoopMergePlacement.
+    var k_loop = try ops.buildRmsNormF16(allocator);
+    defer k_loop.deinit(allocator);
+    const loop_valid = try emit_spirv.emitKernel(&k_loop, allocator);
+    defer allocator.free(loop_valid);
+    _ = try emit_spirv.validateSpirv(loop_valid);
+
+    const loop_bad = try allocator.alloc(u8, loop_valid.len);
+    defer allocator.free(loop_bad);
+    @memcpy(loop_bad, loop_valid);
+    // Locate exact OpLoad (61) -> OpULessThan (176) -> OpLoopMerge (246) sequence and place OpLoopMerge before OpLoad.
+    var lpos: usize = 20;
+    var p2_pos: usize = 0;
+    var p2_op: u16 = 0;
+    var p1_pos: usize = 0;
+    var p1_op: u16 = 0;
+    var swapped = false;
+    while (lpos + 4 <= loop_valid.len) {
+        const head = std.mem.readInt(u32, loop_valid[lpos..][0..4], .little);
+        const wc: usize = @intCast(head >> 16);
+        const op: u16 = @intCast(head & 0xFFFF);
+        const byte_len = wc * 4;
+        if (op == 246 and p1_op == 176 and p2_op == 61) {
+            const end_pos = lpos + byte_len;
+            @memcpy(loop_bad[p2_pos .. p2_pos + byte_len], loop_valid[lpos..end_pos]);
+            @memcpy(loop_bad[p2_pos + byte_len .. end_pos], loop_valid[p2_pos..lpos]);
+            swapped = true;
+            break;
+        }
+        p2_pos = p1_pos;
+        p2_op = p1_op;
+        p1_pos = lpos;
+        p1_op = op;
+        lpos += byte_len;
+    }
+    try std.testing.expect(swapped);
+    try std.testing.expectError(error.InvalidLoopMergePlacement, emit_spirv.validateSpirv(loop_bad));
+}
+
+test "standalone HIP export is self-contained, deterministic, and matches default kernel bodies" {
+    const allocator = std.testing.allocator;
+    var kernels = try ops.buildAllSharedOps(allocator);
+    defer for (&kernels) |*k| k.deinit(allocator);
+
+    const def_a = try emit_hip.emitModule(&kernels, allocator);
+    defer allocator.free(def_a);
+    const def_b = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = false }, allocator);
+    defer allocator.free(def_b);
+    try std.testing.expectEqualStrings(def_a, def_b);
+
+    const sa_a = try emit_hip.emitStandaloneModule(&kernels, allocator);
+    defer allocator.free(sa_a);
+    const sa_b = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = true }, allocator);
+    defer allocator.free(sa_b);
+    try std.testing.expectEqualStrings(sa_a, sa_b);
+
+    // Zero external hix2_kir_*.h includes and zero forbidden constructs.
+    const forbidden = [_][]const u8{
+        "#include \"hix2_kir_",
+        "#ifdef",
+        "#ifndef",
+        "#if defined(",
+        "__gfx",
+        "HIX2_RDNA",
+        "flat_load_",
+        "flat_store_",
+        "v_movrel",
+    };
+    if (containsAny(sa_a, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in standalone HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+
+    // Required standalone Wave32 helpers present.
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "#include <hip/hip_runtime.h>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "namespace hix2_kir") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "wave_sum_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "wave_max_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "shfl_xor_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "f16_bits_to_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "f32_to_f16_bits_rn") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "store_nt_u16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "store_nt_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "G_CPTR(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "G_PTR(") != null);
+
+    // Every emitted kernel body in standalone mode matches default emitModule byte-for-byte.
+    const marker_def = "} // namespace hix2_kir_ir\n\n";
+    const def_idx = std.mem.indexOf(u8, def_a, marker_def) orelse return error.TestUnexpectedResult;
+    const sa_idx = std.mem.indexOf(u8, sa_a, marker_def) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(def_a[def_idx..], sa_a[sa_idx..]);
+
+    // Default target_arch is gfx1030 (128 MB MALL); zero-MALL targets (e.g. gfx1150, gfx1011)
+    // emit 0u so has_mall() evaluates to false and loads use the ordinary-load fallback.
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "inline constexpr TargetArch kTargetArch{32u, 65536u, 128u};") != null);
+
+    const sa_1150 = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = true, .target_arch = .gfx1150 }, allocator);
+    defer allocator.free(sa_1150);
+    try std.testing.expect(!emit_hip.TargetArch.gfx1150.hasMall());
+    try std.testing.expect(std.mem.indexOf(u8, sa_1150, "target=gfx1150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_1150, "inline constexpr TargetArch kTargetArch{32u, 65536u, 0u};") != null);
+    if (containsAny(sa_1150, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in standalone gfx1150 HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+
+    const sa_1011 = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = true, .target_arch = .gfx1011 }, allocator);
+    defer allocator.free(sa_1011);
+    try std.testing.expect(!emit_hip.TargetArch.gfx1011.hasMall());
+    try std.testing.expect(std.mem.indexOf(u8, sa_1011, "target=gfx1011") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_1011, "inline constexpr TargetArch kTargetArch{32u, 65536u, 0u};") != null);
+
+    const sa_1100 = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = true, .target_arch = .gfx1100 }, allocator);
+    defer allocator.free(sa_1100);
+    try std.testing.expect(emit_hip.TargetArch.gfx1100.hasMall());
+    try std.testing.expect(std.mem.indexOf(u8, sa_1100, "inline constexpr TargetArch kTargetArch{32u, 65536u, 96u};") != null);
+}
+
 test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_DIR)" {
     const allocator = std.testing.allocator;
     const dump_dir = std.c.getenv("KIR_IR_DUMP_DIR") orelse return;
@@ -668,8 +1158,12 @@ test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_
 
     const hip = try emit_hip.emitModule(&kernels, allocator);
     defer allocator.free(hip);
+    const hip_sa = try emit_hip.emitStandaloneModule(&kernels, allocator);
+    defer allocator.free(hip_sa);
     const msl = try emit_metal.emitModule(&kernels, allocator);
     defer allocator.free(msl);
+    const spv = try emit_spirv.emitModule(&kernels, allocator);
+    defer allocator.free(spv);
 
     var io = std.Io.Threaded.init(allocator, .{});
     defer io.deinit();
@@ -677,5 +1171,39 @@ test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_
     defer dir.close(io.io());
 
     try dir.writeFile(io.io(), .{ .sub_path = "shared_ops.hip.h", .data = hip });
+    try dir.writeFile(io.io(), .{ .sub_path = "shared_ops.standalone.hip.h", .data = hip_sa });
     try dir.writeFile(io.io(), .{ .sub_path = "shared_ops.metal", .data = msl });
+    try dir.writeFile(io.io(), .{ .sub_path = "shared_ops.spv", .data = spv });
+
+    for (&kernels) |*k| {
+        const k_spv = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(k_spv);
+        const fname = try std.fmt.allocPrint(allocator, "{s}.spv", .{k.name});
+        defer allocator.free(fname);
+        try dir.writeFile(io.io(), .{ .sub_path = fname, .data = k_spv });
+    }
+
+    var full_probe = try buildSpvFullProbe(allocator);
+    defer full_probe.deinit(allocator);
+    const full_spv = try emit_spirv.emitKernel(&full_probe, allocator);
+    defer allocator.free(full_spv);
+    try dir.writeFile(io.io(), .{ .sub_path = "spv_full_probe.spv", .data = full_spv });
+
+    var loop_probe = try buildSpvLoopBoundsProbe(allocator);
+    defer loop_probe.deinit(allocator);
+    const loop_spv = try emit_spirv.emitKernel(&loop_probe, allocator);
+    defer allocator.free(loop_spv);
+    try dir.writeFile(io.io(), .{ .sub_path = "spv_loop_bounds.spv", .data = loop_spv });
+
+    var sc_probe = try buildSpvShortCircuitAndFneProbe(allocator);
+    defer sc_probe.deinit(allocator);
+    const sc_spv = try emit_spirv.emitKernel(&sc_probe, allocator);
+    defer allocator.free(sc_spv);
+    try dir.writeFile(io.io(), .{ .sub_path = "spv_short_circuit_fne.spv", .data = sc_spv });
+
+    var bool_eq_probe = try buildSpvBoolEqProbe(allocator);
+    defer bool_eq_probe.deinit(allocator);
+    const bool_eq_spv = try emit_spirv.emitKernel(&bool_eq_probe, allocator);
+    defer allocator.free(bool_eq_spv);
+    try dir.writeFile(io.io(), .{ .sub_path = "spv_bool_eq_probe.spv", .data = bool_eq_spv });
 }

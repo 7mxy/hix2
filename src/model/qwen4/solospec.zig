@@ -32,8 +32,19 @@ pub const MIN_SNAP_BANKS: usize = @max(@as(usize, 4), NUM_VERIFY_BANKS / 2);
 const SNAP_COPY_CHUNK_BYTES: usize = 256 * 1024;
 
 comptime {
+    if (abi.HIX2_SOLOSPEC_MAX_BLOCK != 32) @compileError("HIX2_SOLOSPEC_MAX_BLOCK must be 32");
+    if (MAX_SOLOSPEC_BLOCK != abi.HIX2_SOLOSPEC_MAX_BLOCK) @compileError("MAX_SOLOSPEC_BLOCK mismatch");
+    if (adapter_mod.MAX_SOLOSPEC_BLOCK != abi.HIX2_SOLOSPEC_MAX_BLOCK) @compileError("adapter MAX_SOLOSPEC_BLOCK mismatch");
+    if (abi.HIX2_SOLOSPEC_MAX_TREE_NODES != litetree_mod.MAX_TREE_NODES) @compileError("HIX2_SOLOSPEC_MAX_TREE_NODES mismatch");
+    if (abi.HIX2_SOLOSPEC_CARRY_TOPK != CARRY_TOPK) @compileError("HIX2_SOLOSPEC_CARRY_TOPK mismatch");
+    if (abi.HIX2_SOLOSPEC_CARRY_PARTS != CARRY_PARTS) @compileError("HIX2_SOLOSPEC_CARRY_PARTS mismatch");
+    if (abi.HIX2_SOLOSPEC_MAX_LITETREE_K != litetree_mod.MAX_LITETREE_K) @compileError("HIX2_SOLOSPEC_MAX_LITETREE_K mismatch");
+    if (abi.HIX2_SOLOSPEC_MAX_ROUTER_EXPERTS != adapter_mod.MAX_SHARED_ROUTER_EXPERTS) @compileError("HIX2_SOLOSPEC_MAX_ROUTER_EXPERTS mismatch");
+    if (@sizeOf(abi.Hix2SoloSpecSoftEmbedArgs) != 64) @compileError("Hix2SoloSpecSoftEmbedArgs size mismatch");
     if (@sizeOf(abi.Hix2SoloSpecLoraDownArgs) != 48) @compileError("Hix2SoloSpecLoraDownArgs size mismatch");
     if (@sizeOf(abi.Hix2SoloSpecLoraUpAddArgs) != 56) @compileError("Hix2SoloSpecLoraUpAddArgs size mismatch");
+    if (@sizeOf(abi.Hix2SoloSpecCarryPartArgs) != 48) @compileError("Hix2SoloSpecCarryPartArgs size mismatch");
+    if (@sizeOf(abi.Hix2SoloSpecCarryFinalArgs) != 56) @compileError("Hix2SoloSpecCarryFinalArgs size mismatch");
     if (@sizeOf(abi.Hix2SoloSpecCarryTpMergeArgs) != 72) @compileError("Hix2SoloSpecCarryTpMergeArgs size mismatch");
     if (@sizeOf(abi.Hix2SoloSpecSharedRouterArgs) != 64) @compileError("Hix2SoloSpecSharedRouterArgs size mismatch");
     if (@sizeOf(abi.Hix2SoloSpecLiteTreeCandPartArgs) != 56) @compileError("Hix2SoloSpecLiteTreeCandPartArgs size mismatch");
@@ -993,6 +1004,24 @@ pub const SoloSpecRuntime = struct {
         return self.ranks[0].layers[layer_idx].projs[@backingInt(proj)].active;
     }
 
+    pub fn buildLossyMoePolicy(
+        self: *const SoloSpecRuntime,
+        full_topk: u32,
+        cli_lossy_topk: u32,
+        has_expert_pager: bool,
+        enforce_zero_eager: bool,
+        min_vram_slots: usize,
+    ) LossyMoeDraftPolicy {
+        return .{
+            .full_topk = full_topk,
+            .draft_topk = cli_lossy_topk,
+            .adapter_moe_topk = self.cfg.moe_top_k,
+            .has_expert_pager = has_expert_pager,
+            .enforce_zero_eager = enforce_zero_eager,
+            .min_vram_slots = min_vram_slots,
+        };
+    }
+
     fn uploadDraftInputs(
         self: *SoloSpecRuntime,
         engine: anytype,
@@ -1032,7 +1061,14 @@ pub const SoloSpecRuntime = struct {
         }
         // Under strict zero-eager split graphs, size the block for Pass 2 Verify's exact full
         // top_k so every layer stays .all_resident without triggering eager multi-wave fallback.
-        const clamp_lossy_topk: u32 = if (engine.cfg.enforce_zero_eager_decode) 0 else engine.cfg.solospec_lossy_topk;
+        const moe_policy = self.buildLossyMoePolicy(
+            mc.activeMoeTopk(),
+            engine.cfg.solospec_lossy_topk,
+            engine.w.expert_pager != null,
+            engine.cfg.enforce_zero_eager_decode,
+            if (engine.w.expert_pager != null) min_nv else 0,
+        );
+        const clamp_lossy_topk: u32 = if (moe_policy.isLossyDraftActive()) moe_policy.effectivePass1TopK() else 0;
         const block_w: usize = adapter_mod.clampBlockSize(
             self.cfg.block_size,
             max_room,
@@ -2034,6 +2070,9 @@ pub fn computeKcompRestoreSlice(
 pub const prepareDraftInputs = adapter_mod.prepareDraftInputs;
 pub const mergePartCandidatesHost = adapter_mod.mergePartCandidatesHost;
 pub const extractCarryFromLogitsHost = adapter_mod.extractCarryFromLogitsHost;
+pub const LossyMoeDraftPolicy = core.LossyMoeDraftPolicy;
+pub const BlockExpertUnionStats = core.BlockExpertUnionStats;
+pub const computeBlockExpertUnion = core.computeBlockExpertUnion;
 
 const sampleDraftRowExcludingMask = core.sampleDraftRowExcludingMask;
 const verifyStochasticRows = core.verifyStochasticRows;
@@ -2225,4 +2264,64 @@ test "applyDegenerateChainTokens replaces greedy proposals only within draft cap
     var draft = [_]u32{ 1, 2, 3, 4 };
     applyDegenerateChainTokens(draft[0..2], &plan);
     try std.testing.expectEqualSlices(u32, &.{ 20, 30, 3, 4 }, &draft);
+}
+
+test "SoloSpec MAX_BLOCK=32 stride-banked snapshot boundaries, auto-clamp, and kcomp sizing" {
+    try std.testing.expectEqual(@as(usize, 32), MAX_SOLOSPEC_BLOCK);
+    try std.testing.expectEqual(@as(usize, 8), NUM_VERIFY_BANKS);
+    try std.testing.expectEqual(@as(usize, 7), NUM_BANK_POOLS);
+
+    // Stride-banked snapshots keep remainder replay bounded to <= 3 tokens at block_w = 32.
+    const sched = adapter_mod.StrideBankSchedule.plan(32, MIN_SNAP_BANKS, NUM_VERIFY_BANKS);
+    try std.testing.expectEqual(@as(usize, 8), sched.num_banks);
+    try std.testing.expectEqual(@as(usize, 4), sched.stride);
+    var interior_banks: usize = 0;
+    for (0..32) |step| {
+        try std.testing.expect(sched.replayLen(step) <= 3);
+        if (sched.bankForStep(step)) |bi| {
+            try std.testing.expect(bi >= 1 and bi <= NUM_BANK_POOLS);
+            try std.testing.expectEqual(step, sched.bankPosOffset(bi));
+            interior_banks += 1;
+        }
+    }
+    try std.testing.expectEqual(NUM_BANK_POOLS, interior_banks);
+
+    // Auto-clamp caps block_w to 16 at ctx >= 128K and to min_vram_slots / eff_topk under offload.
+    try std.testing.expectEqual(@as(usize, 32), adapter_mod.clampBlockSize(32, 64, 512, 65_536, false, 0, 8, 0));
+    try std.testing.expectEqual(@as(usize, 16), adapter_mod.clampBlockSize(32, 64, 512, 131_072, false, 0, 8, 0));
+    try std.testing.expectEqual(@as(usize, 8), adapter_mod.clampBlockSize(32, 64, 512, 65_536, true, 64, 8, 0));
+
+    // k_comp snapshot sizing covers unaligned 32-token blocks (ratio 4 -> max 9 rows).
+    const row_bytes: usize = 128 * 2;
+    const slot_bytes: usize = (((32 + 4 - 1) / 4) + 1) * row_bytes;
+    const kr = computeKcompSnapRange(34, 32, 4, row_bytes, 1024 * row_bytes, slot_bytes).?;
+    try std.testing.expectEqual(@as(usize, 8), kr.blk_start);
+    try std.testing.expectEqual(@as(usize, 9 * row_bytes), kr.copy_bytes);
+    const rs = computeKcompRestoreSlice(kr.blk_start, kr.copy_bytes, 46, 66, 4, row_bytes, 1024 * row_bytes).?;
+    try std.testing.expectEqual(@as(usize, 11 * row_bytes), rs.tensor_off);
+    try std.testing.expectEqual(@as(usize, 3 * row_bytes), rs.snap_rel_off);
+    try std.testing.expectEqual(@as(usize, 6 * row_bytes), rs.copy_bytes);
+}
+
+test "SoloSpec Pass 1 lossy MoE policy caps active experts while Pass 2 verifies full top_k" {
+    const rt = SoloSpecRuntime{
+        .allocator = std.testing.allocator,
+        .cfg = .{ .r = 16, .lora_alpha = 32.0, .scaling = 2.0, .moe_top_k = 4 },
+        .mask_token_id = 248077,
+        .ranks = &.{},
+        .slots = &.{},
+    };
+    const pol = rt.buildLossyMoePolicy(8, 0, true, false, 16);
+    try std.testing.expect(pol.isLossyDraftActive());
+    try std.testing.expectEqual(@as(u32, 4), pol.activeBlockTopK(true)); // Pass 1 capped
+    try std.testing.expectEqual(@as(u32, 8), pol.activeBlockTopK(false)); // Pass 2 exact
+    try std.testing.expectEqual(@as(usize, 16), pol.pass1ExpertSlotBudget(8));
+
+    // CLI override wins for Pass 1; zero-eager decode disables lossy capping.
+    const cli_pol = rt.buildLossyMoePolicy(8, 2, true, false, 16);
+    try std.testing.expectEqual(@as(u32, 2), cli_pol.activeBlockTopK(true));
+    try std.testing.expectEqual(@as(u32, 8), cli_pol.activeBlockTopK(false));
+    const ze_pol = rt.buildLossyMoePolicy(8, 2, true, true, 16);
+    try std.testing.expect(!ze_pol.isLossyDraftActive());
+    try std.testing.expectEqual(@as(u32, 8), ze_pol.activeBlockTopK(true));
 }

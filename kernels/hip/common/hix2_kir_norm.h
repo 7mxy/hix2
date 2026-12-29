@@ -3,6 +3,7 @@
 // All global memory pointers use G_PTR / G_CPTR (address_space(1)) to guarantee zero flat_* ops.
 
 #include "hix2_common.h"
+#include "hix2_fwht.h"
 
 namespace hix2_kir {
 
@@ -397,6 +398,86 @@ __device__ __forceinline__ void kir_lfm3_qk_prep_head_w32(
             dst[i + half] = hix2_f2h_bits(x1 * cs + x0 * sn);
         }
     }
+}
+
+// Register-resident per-head RMSNorm + gate + Rademacher + FWHT-128 + INT8 quant
+// for h_v <= 16 on a 256-thread Wave32 CTA (eliminates the 16 KiB LDS tile round-trip).
+template <typename GateElemFn, typename PackI8x4Fn>
+__device__ __forceinline__ void kir_norm_gate_fwht_h16_256(
+    uint32_t t,
+    uint32_t tid,
+    uint32_t h_v,
+    uint32_t col_off,
+    uint32_t seed,
+    float eps,
+    const float (&nw4)[4],
+    G_CPTR(float) y_raw_t,
+    G_CPTR(uint16_t) z_t,
+    G_CPTR(uint16_t) ics,
+    G_PTR(int8_t) out_i8_t,
+    G_PTR(float) out_sc,
+    float* s_am,
+    GateElemFn&& gate_elem_fn,
+    PackI8x4Fn&& pack_i8x4_fn) {
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const bool has0 = (wave < h_v);
+    const bool has1 = (wave + 8u < h_v);
+    const uint32_t c0 = wave * 128u + lane * 4u;
+    const uint32_t c1 = (wave + 8u) * 128u + lane * 4u;
+
+    float4 y4_0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    uint2 z_u2_0 = make_uint2(0u, 0u);
+    float4 y4_1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    uint2 z_u2_1 = make_uint2(0u, 0u);
+    if (has0) {
+        y4_0 = *reinterpret_cast<G_CPTR(float4)>(y_raw_t + c0);
+        z_u2_0 = *reinterpret_cast<G_CPTR(uint2)>(z_t + c0);
+    }
+    if (has1) {
+        y4_1 = *reinterpret_cast<G_CPTR(float4)>(y_raw_t + c1);
+        z_u2_1 = *reinterpret_cast<G_CPTR(uint2)>(z_t + c1);
+    }
+
+    auto proc_head = [&](const float4& y4, const uint2& z_u2, uint32_t base_c, float (&out_r)[4], float& am) {
+        const float sq = hix2_wave_sum_f32(y4.x * y4.x + y4.y * y4.y + y4.z * y4.z + y4.w * y4.w);
+        const float inv_rms = rsqrtf(sq / 128.0f + eps);
+        const uint16_t* z_h = reinterpret_cast<const uint16_t*>(&z_u2);
+        const float y_arr[4] = { y4.x, y4.y, y4.z, y4.w };
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint16_t out_h = gate_elem_fn(y_arr[i], inv_rms, nw4[i], hix2_h_bits2f(z_h[i]));
+            float v = hix2_h_bits2f(out_h);
+            const uint32_t c = base_c + static_cast<uint32_t>(i);
+            if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
+            out_r[i] = v * hix2_rademacher_sign(seed, col_off + c);
+        }
+        hix2_fwht128_wave32_regs(out_r, lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(out_r[i]));
+    };
+
+    float am = 0.0f;
+    float r0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float r1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (has0) proc_head(y4_0, z_u2_0, c0, r0, am);
+    if (has1) proc_head(y4_1, z_u2_1, c1, r1, am);
+
+    am = hix2_wave_max_f32(am);
+    if (lane == 0u) s_am[wave] = am;
+    __syncthreads();
+
+    float tok_am = s_am[0];
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+    if (has0) {
+        *reinterpret_cast<G_PTR(uint32_t)>(out_i8_t + c0) = pack_i8x4_fn(r0[0], r0[1], r0[2], r0[3], inv);
+    }
+    if (has1) {
+        *reinterpret_cast<G_PTR(uint32_t)>(out_i8_t + c1) = pack_i8x4_fn(r1[0], r1[1], r1[2], r1[3], inv);
+    }
+    if (tid == 0u) out_sc[t] = tok_am * (1.0f / 127.0f);
 }
 
 } // namespace hix2_kir

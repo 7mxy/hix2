@@ -272,6 +272,20 @@ pub const StrideBankSchedule = struct {
         }
         return best;
     }
+
+    /// Returns the snapshot bank index `1..num_banks-1` captured at `step_idx`, or `null` if
+    /// `step_idx` is not an interior bank boundary (bank 0 is the pre-block draft snapshot).
+    pub fn bankForStep(self: StrideBankSchedule, step_idx: usize) ?usize {
+        if (self.num_banks <= 1 or self.stride == 0 or step_idx == 0 or step_idx >= self.block_w) return null;
+        if ((step_idx % self.stride) != 0) return null;
+        const bi = step_idx / self.stride;
+        if (bi == 0 or bi >= self.num_banks) return null;
+        return bi;
+    }
+
+    pub fn isBankBoundary(self: StrideBankSchedule, step_idx: usize) bool {
+        return self.bankForStep(step_idx) != null;
+    }
 };
 
 /// Build a capped block-shared expert union across all `[m_tokens, top_k]` draft routing slots.
@@ -1981,6 +1995,13 @@ test "SoloSpec clampBlockSize, StrideBankSchedule, lossy MoE union, and TP=4 car
     try std.testing.expectEqual(@as(usize, 0), s32.bestValidBankForCommit(19, 1));
     try std.testing.expectEqual(@as(usize, 2), s32.bestValidBankForCommit(11, 0b0000_0101));
     try std.testing.expectEqual(@as(usize, 4), s32.bestValidBankForCommit(19, 0b0001_0001));
+    try std.testing.expect(!s32.isBankBoundary(0));
+    try std.testing.expectEqual(@as(?usize, null), s32.bankForStep(3));
+    try std.testing.expectEqual(@as(?usize, 1), s32.bankForStep(4));
+    try std.testing.expectEqual(@as(?usize, 7), s32.bankForStep(28));
+    try std.testing.expectEqual(@as(?usize, null), s32.bankForStep(32));
+    try std.testing.expectEqual(@as(?usize, 1), s16.bankForStep(2));
+    try std.testing.expectEqual(@as(?usize, 7), s8.bankForStep(7));
 
     // Lossy block-shared expert union prefers resident & frequent experts, caps to slot_budget, renormalizes weights.
     var rids = [_]u32{ 1, 2, 1, 3, 4, 5 };

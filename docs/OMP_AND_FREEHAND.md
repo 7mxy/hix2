@@ -1,4 +1,4 @@
-# Integrating `hix2` with OMP (`19.8.12`) & Microsoft FreeHand (`freehand-ai`)
+# Integrating `hix2` with OMP (`19.8.16`), `pi` (`0.84.2`), OpenCode (`v2.4.4`) & FreeHand (`0.1.6`)
 
 `hix2` exposes a unified HTTP server with OpenAI (`/v1/chat/completions`, `/v1/completions`), Anthropic (`/v1/messages`), Spotlight (`/v1/spotlight`), and System One Decision (`/v1/decisions`, `/decisions/v1/systemone`, `/v1/systemone`, `/alpha/decisions`) routes, including CORS preflight (`OPTIONS`) and response headers (`Access-Control-Allow-Origin`, `Access-Control-Allow-Headers` with `content-encoding`, `authorization`, `content-type`, `Access-Control-Expose-Headers: Stencil-Cost-Usd, X-Request-Id`).
 
@@ -22,20 +22,41 @@ Notes:
 
 ---
 
-## 2. OMP (`19.8.12`) Setup
+## 2. OMP (`19.8.16`) Setup
 
-You can generate the client configs automatically with `hix2 init-config`:
+Pre-built templates and zero-dependency `/v1/spotlight` plugins live under [`adapters/`](../adapters/README.md).
+You can generate local configs automatically with `hix2 init-config`:
 
 ```bash
 hix2 init-config omp --url http://127.0.0.1:8000 --model qwen4-35b-a3b \
   --spotlight-url http://127.0.0.1:8001/v1/spotlight --write
 ```
 
-Or configure manually by starting your `hix2` chat, Spotlight, and/or Decision server(s) on loopback (or your LAN host):
+For `hy41-flash`, pass `--model-profile hy41` (or `--model hy41-flash`) to enable the greedy-only guard (`temperature: 0`, `top_p: 1`, `top_k: 0`), `input: [text]`, `compaction.modelThresholds: 200000`, and `task.maxConcurrency: 1`.
+
+### Model Serving Recipes
 
 ```bash
-# Chat + tools server (default port 8000)
-hix2 serve <model-path-or-id> --host 127.0.0.1 --port 8000
+# Qwen4 (FITQ 2.0 auto-detected from fitq_manifest.json; use .hix2pack path for HI2 v7)
+# Supports DFlash2 (--speculator dflash2 --dflash2-model <dir>) or MTP (--speculator auto).
+hix2 serve /path/to/Qwen4-35B-A3B-FITQ2-3bpw-mixed \
+  --gpus 1,2,3,4 \
+  --max-seq-len 262144 \
+  --max-active-seqs 8 \
+  --kv-cache int8 \
+  --speculator dflash2 --dflash2-model /path/to/dflash2-dir \
+  --host 127.0.0.1 --port 8000 \
+  --served-model-name qwen4-35b-a3b
+
+# Hy4.1-Flash (INT4 + DFly2.1 + disk-Engram)
+# Hard limits today: greedy-only sampling, max_active_seqs = 1, supports_vision = false, no radix cache.
+hix2 serve /path/to/Hy4.1-flash-INT4 \
+  --gpus 1,2,3,4 \
+  --max-seq-len 262144 \
+  --kv-cache auto \
+  --speculator auto \
+  --host 127.0.0.1 --port 8010 \
+  --served-model-name hy41-flash
 
 # Optional: CPU Spotlight scorer (port 8001)
 hix2 serve darioooooo0o/ctxprune-small --host 127.0.0.1 --port 8001 --cpu-threads 8
@@ -44,22 +65,51 @@ hix2 serve darioooooo0o/ctxprune-small --host 127.0.0.1 --port 8001 --cpu-thread
 hix2 serve LiquidAI/d1-2B --backend cpu --cpu-threads 8 --host 127.0.0.1 --port 8002
 ```
 
-Add the custom providers to `~/.omp/agent/models.yml`:
+Add the custom providers to `~/.omp/agent/models.yml` (see [`adapters/omp/qwen4.models.yml`](../adapters/omp/qwen4.models.yml) and [`adapters/omp/hy41-flash.models.yml`](../adapters/omp/hy41-flash.models.yml)):
 
 ```yaml
 providers:
-  hix2-local:
+  hix2-qwen4:
     baseUrl: http://127.0.0.1:8000/v1
     api: openai-completions
     apiKey: none
     models:
       - id: qwen4-35b-a3b
-        name: Qwen4 35B-A3B (hix2)
+        name: Qwen4 35B-A3B (hix2 FITQ2)
         reasoning: true
-        input: [text]
+        input: [text, image]   # drop `image` if served with --no-vision
         contextWindow: 262144
         maxTokens: 16384
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+        compat:
+          supportsDeveloperRole: true
+          supportsReasoningEffort: false
+          thinkingFormat: qwen
+          reasoningContentField: reasoning_content
+          requiresReasoningContentForToolCalls: false
+
+  hix2-hy41:
+    baseUrl: http://127.0.0.1:8010/v1
+    api: openai-completions
+    apiKey: none
+    models:
+      - id: hy41-flash
+        name: Hy4.1-Flash INT4 (hix2 DFly2.1)
+        reasoning: true
+        input: [text]          # supports_vision = false on hy41
+        contextWindow: 262144
+        maxTokens: 16384
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+        samplingParams:
+          temperature: 0       # REQUIRED: hy41 rejects non-greedy sampling
+          top_p: 1
+          top_k: 0
+        compat:
+          supportsDeveloperRole: true
+          supportsReasoningEffort: false
+          thinkingFormat: qwen # temporary until native .hy41 ChatTemplateKind is verified
+          reasoningContentField: reasoning_content
+          requiresReasoningContentForToolCalls: false
 
   hix2-d1:
     baseUrl: http://127.0.0.1:8002/v1
@@ -71,17 +121,35 @@ providers:
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 ```
 
-Select roles and Spotlight in `~/.omp/agent/config.yml`:
+Select roles, compaction thresholds, and Spotlight in `~/.omp/agent/config.yml` (see [`adapters/omp/config.yml`](../adapters/omp/config.yml)):
 
 ```yaml
 modelRoles:
-  default: hix2-local/qwen4-35b-a3b
+  default: hix2-qwen4/qwen4-35b-a3b
+  task: hix2-qwen4/qwen4-35b-a3b
+  smol: hix2-qwen4/qwen4-35b-a3b
+  plan: hix2-qwen4/qwen4-35b-a3b
   judge: hix2-d1/d1-2B
+
+task:
+  maxConcurrency: 4   # set to 1 when routing subagents to hix2-hy41
+
+compaction:
+  modelThresholds:
+    hix2-qwen4/qwen4-35b-a3b: 200000
+    hix2-hy41/hy41-flash: 200000
 
 spotlight:
   url: http://127.0.0.1:8001/v1/spotlight
   model: ctxprune-small
 ```
+
+Notes:
+- Use OMP's **hashline** edit format to minimize generated tokens on buffered `tool_calls`.
+- Keep system prompts and tool definitions static (no per-turn timestamps at index 0) so Qwen4's radix cache hits across turns and sibling subagents.
+- `POST /v1/responses` is not implemented on `hix2`; always configure `api: openai-completions`.
+- `reasoning_effort` is currently ignored on `chatml` (`Qwen4`/`Hy4.1`); use `thinkingFormat: qwen` (`enable_thinking`).
+- On `hy41`, verify `tencent/Hy4.1-flash-INT4`'s live `chat_template.jinja` before production rollout and note `hix2 test server` is unimplemented for `hy41`.
 
 Verify the Spotlight probe and System One route directly:
 
@@ -91,9 +159,34 @@ curl -i -X OPTIONS http://127.0.0.1:8001/v1/spotlight  # 204 No Content, allows 
 curl -i http://127.0.0.1:8002/v1/systemone          # 204 No Content (also /alpha/decisions, /v1/decisions, /decisions/v1/systemone)
 ```
 
+### Headless `omp -p` Loopback Validation Checklist
+
+1. `curl -sf http://127.0.0.1:8000/v1/models` returns `context_window: 262144`, `tools: true`, `reasoning: true` (`vision: true` on Qwen4 unless `--no-vision`; `vision: false` on Hy4.1).
+2. `omp -p --model hix2-qwen4/qwen4-35b-a3b "Reply OK"` returns `OK` with no raw `<think>` leaks.
+3. Multi-turn hashline tool-call edit (`read` → `edit` → `bash`) completes cleanly with `finish_reason: "tool_calls"` and reports `usage.prompt_tokens_details.cached_tokens > 0` on turn 2 (Qwen4; `0` expected on Hy4.1).
+4. `c=4` concurrent Qwen4 requests complete without FIFO serialization; abort mid-stream increments `hix2_requests_cancelled_total`.
+5. For `hix2-hy41`: `temperature: 0` succeeds and `temperature: 0.2` returns `UnsupportedNonGreedySampling`; 2 concurrent requests serialize FIFO (`max_active_seqs = 1`).
+6. Compaction triggers at `200000` tokens and `GET http://127.0.0.1:8001/v1/spotlight` returns `204`.
+
 ---
 
-## 3. Microsoft FreeHand (`freehand-ai`) Setup
+## 3. `pi` (`0.84.2`) & OpenCode (`v2.4.4`) Setup
+
+```bash
+# pi (~/.pi/agent/models.json) + zero-dep /v1/spotlight extension
+hix2 init-config pi --url http://127.0.0.1:8000 --model qwen4-35b-a3b --write
+cp adapters/pi/spotlight-extension.ts ~/.pi/agent/extensions/hix2-spotlight.ts
+
+# OpenCode v2 (~/.config/opencode/opencode.json) + zero-dep /v1/spotlight plugin
+hix2 init-config opencode --url http://127.0.0.1:8000 --model qwen4-35b-a3b --write
+cp adapters/opencode/spotlight-plugin.ts ~/.config/opencode/plugins/hix2-spotlight.ts
+```
+
+Multi-provider templates covering both `hix2-qwen4` and `hix2-hy41` live at [`adapters/pi/models.json`](../adapters/pi/models.json) and [`adapters/opencode/opencode.json`](../adapters/opencode/opencode.json). Both `/v1/spotlight` plugins speak the hix2 stencil schema with a 3s timeout and fail-open fallback.
+
+---
+
+## 4. Microsoft FreeHand (`freehand-ai`) Setup
 
 You can generate `~/.freehand/config.json` automatically via:
 

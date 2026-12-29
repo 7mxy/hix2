@@ -132,6 +132,7 @@ pub const ChatTemplateKind = enum {
     mistral5,
     muse_glimmer,
     deepseek41,
+    hy41,
 };
 
 pub const OutputGateKind = enum(u32) {
@@ -814,7 +815,7 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
         },
         .hy41 => .{
             .arch = .hy41,
-            .chat_template = .chatml,
+            .chat_template = .hy41,
             .vocab_size = 120_832,
             .padded_vocab_size = 120_832,
             .max_position_embeddings = 1_048_576,
@@ -2995,6 +2996,11 @@ test "parseConfigJson supports Mistral-5-Nano HI2 v6.2 config.json and raw MXFP4
     try std.testing.expectEqual(@as(u32, 768), mc_hi2.moe_latent_dim);
     try std.testing.expectEqual(@as(u32, 3), mc_hi2.wide_residual_streams);
     try std.testing.expectEqual(@as(u32, 3), mc_hi2.mtp_depth);
+
+    const hy41_mc = defaultsForArch(.hy41);
+    try std.testing.expectEqual(ChatTemplateKind.hy41, hy41_mc.chat_template);
+    try std.testing.expectEqual(@as(u32, 120_000), hy41_mc.bos_token_id);
+    try std.testing.expectEqual(@as(u32, 120_025), hy41_mc.eos_token_id);
 
     const raw_params =
         \\{

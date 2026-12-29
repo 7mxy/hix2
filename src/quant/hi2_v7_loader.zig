@@ -123,6 +123,7 @@ pub const Hi2V7Kernels = struct {
     gemv_plain8_sk4_m8: ?hal.KernelDesc = null,
     gemv_plain8_u4_m1: ?hal.KernelDesc = null,
     gemm_plain8_sdot4_bm64_bn64: ?hal.KernelDesc = null,
+    gemm_plain8_sdot4_bm64_bn128: ?hal.KernelDesc = null,
     gemm_p3tri_sdot4_bm64_bn64: ?hal.KernelDesc = null,
     gemm_w4nl_perm_wmma: ?hal.KernelDesc = null,
     gemm_mxfp_e2m1_k2_wmma: ?hal.KernelDesc = null,
@@ -136,7 +137,9 @@ pub const Hi2V7Kernels = struct {
     moe_fwht_i8: ?hal.KernelDesc = null,
     moe_gemv_pair: ?hal.KernelDesc = null,
     moe_gemv_pair_sk4: ?hal.KernelDesc = null,
+    moe_gemv_pair_sk4_p3tri: ?hal.KernelDesc = null,
     moe_gemv_pair_unrot128: ?hal.KernelDesc = null,
+    moe_gemv_pair_unrot128_p3tri: ?hal.KernelDesc = null,
     moe_gemm_sorted_sdot4_bm32: ?hal.KernelDesc = null,
     moe_gemm_sorted_sdot4_bm32_unrot128: ?hal.KernelDesc = null,
     moe_gemm_sorted_sdot4_bm32_p3tri: ?hal.KernelDesc = null,
@@ -198,11 +201,14 @@ pub const Hi2V7Kernels = struct {
         const gemv_plain8_sk4_m8 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_plain8_sk4_m8") catch null else null;
         const gemv_plain8_u4_m1 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_plain8_u4_m1") catch null else null;
         const gemm_plain8_sdot4_bm64_bn64 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_sdot4_bm64_bn64") catch null else null;
+        const gemm_plain8_sdot4_bm64_bn128 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_sdot4_bm64_bn128") catch null else null;
         const gemm_p3tri_sdot4_bm64_bn64 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_p3tri_sdot4_bm64_bn64") catch null else null;
         const moe_fwht_i8 = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_fwht_i8") catch null;
         const moe_gemv_pair = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair") catch null;
         const moe_gemv_pair_sk4 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_sk4") catch null else null;
+        const moe_gemv_pair_sk4_p3tri = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_sk4_p3tri") catch null else null;
         const moe_gemv_pair_unrot128 = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128") catch null;
+        const moe_gemv_pair_unrot128_p3tri = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri") catch null else null;
         const moe_gemm_sorted_sdot4_bm32 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32") catch null else null;
         const moe_gemm_sorted_sdot4_bm32_unrot128 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128") catch null else null;
         const moe_gemm_sorted_sdot4_bm32_p3tri = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_p3tri") catch null else null;
@@ -255,11 +261,14 @@ pub const Hi2V7Kernels = struct {
             .gemv_plain8_sk4_m8 = gemv_plain8_sk4_m8,
             .gemv_plain8_u4_m1 = gemv_plain8_u4_m1,
             .gemm_plain8_sdot4_bm64_bn64 = gemm_plain8_sdot4_bm64_bn64,
+            .gemm_plain8_sdot4_bm64_bn128 = gemm_plain8_sdot4_bm64_bn128,
             .gemm_p3tri_sdot4_bm64_bn64 = gemm_p3tri_sdot4_bm64_bn64,
             .moe_fwht_i8 = moe_fwht_i8,
             .moe_gemv_pair = moe_gemv_pair,
             .moe_gemv_pair_sk4 = moe_gemv_pair_sk4,
+            .moe_gemv_pair_sk4_p3tri = moe_gemv_pair_sk4_p3tri,
             .moe_gemv_pair_unrot128 = moe_gemv_pair_unrot128,
+            .moe_gemv_pair_unrot128_p3tri = moe_gemv_pair_unrot128_p3tri,
             .moe_gemm_sorted_sdot4_bm32 = moe_gemm_sorted_sdot4_bm32,
             .moe_gemm_sorted_sdot4_bm32_unrot128 = moe_gemm_sorted_sdot4_bm32_unrot128,
             .moe_gemm_sorted_sdot4_bm32_p3tri = moe_gemm_sorted_sdot4_bm32_p3tri,
@@ -327,6 +336,7 @@ pub const Hi2V7Mat = struct {
     draft_scale_va: u64 = 0,
     draft_zp_va: u64 = 0,
     inv_col_scale_va: u64 = 0,
+    w4nl_lut_words: [4]u32 = hi2_v7.packLut16Words(hi2_v7.DEFAULT_W4NL_LUT),
     rows: u32,
     cols: u32,
     n_words: u32,
@@ -663,6 +673,7 @@ pub fn uploadHi2V7Blob(
         .draft_scale_va = draft_scale_va,
         .draft_zp_va = draft_zp_va,
         .inv_col_scale_va = inv_col_scale_va,
+        .w4nl_lut_words = lut_words,
         .rows = rows,
         .cols = cols,
         .n_words = view.hdr.n_words,
@@ -1050,6 +1061,10 @@ pub fn launchMatmulWithScratch(
                 grid = .{ (mat.rows + 127) / 128, (mc + 63) / 64, 1 };
                 block = .{ 256, 1, 1 };
             }
+        } else if (p8_fast_ok and mc >= 256 and (mat.rows % 128) == 0 and (mat.cols % 64) == 0 and k.gemm_plain8_sdot4_bm64_bn128 != null) {
+            kd = k.gemm_plain8_sdot4_bm64_bn128.?;
+            grid = .{ (mat.rows + 127) / 128, (mc + 63) / 64, 1 };
+            block = .{ 256, 1, 1 };
         } else if (p8_fast_ok and mc >= 16 and (mat.rows % 64) == 0 and (mat.cols % 64) == 0 and k.gemm_plain8_sdot4_bm64_bn64 != null) {
             kd = k.gemm_plain8_sdot4_bm64_bn64.?;
             grid = .{ (mat.rows + 63) / 64, (mc + 63) / 64, 1 };

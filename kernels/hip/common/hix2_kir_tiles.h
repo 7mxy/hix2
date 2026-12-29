@@ -970,8 +970,28 @@ struct KirTransposedU32Tile {
         data[kk + 1u][col] = v1;
     }
 
+    __device__ __forceinline__ uint2 load_vec2(uint32_t kk, uint32_t col) const {
+        return *reinterpret_cast<const uint2*>(&data[kk][col]);
+    }
+
     __device__ __forceinline__ uint4 load_vec4(uint32_t kk, uint32_t col) const {
         return *reinterpret_cast<const uint4*>(&data[kk][col]);
+    }
+};
+
+/// Row-major M x K u32 tile with padded K stride (default +4) for conflict-free
+/// aligned `ds_write_b128` (`store_row_u4`) and `ds_read_b128` (`load_row_u4`).
+template <uint32_t M, uint32_t K, uint32_t Pad = 4u>
+struct KirRowMajorU32Tile {
+    static_assert(((K + Pad) % 4u) == 0u, "KirRowMajorU32Tile stride must be 4-aligned for ds_read_b128");
+    alignas(16) uint32_t data[M][K + Pad];
+
+    __device__ __forceinline__ void store_row_u4(uint32_t row, uint32_t kk, uint4 v) {
+        *reinterpret_cast<uint4*>(&data[row][kk]) = v;
+    }
+
+    __device__ __forceinline__ uint4 load_row_u4(uint32_t row, uint32_t kk) const {
+        return *reinterpret_cast<const uint4*>(&data[row][kk]);
     }
 };
 

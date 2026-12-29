@@ -1,0 +1,33 @@
+# OMP (`19.8.16`) provider template for Qwen4 on `hix2` (`FITQ 2.0` / `HI2 v7` + `DFlash2` / `MTP`).
+# Copy into ~/.omp/agent/models.yml (or generate via `hix2 init-config omp`).
+# Remove `image` from `input` if serving with `--no-vision`.
+providers:
+  hix2-qwen4:
+    baseUrl: http://127.0.0.1:8000/v1
+    api: openai-completions
+    apiKey: none
+    models:
+      - id: qwen4-35b-a3b
+        name: Qwen4 35B-A3B (hix2 FITQ2)
+        reasoning: true
+        input: [text, image]
+        contextWindow: 262144
+        maxTokens: 16384
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+        compat:
+          supportsDeveloperRole: true
+          supportsReasoningEffort: false # ignored by hix2 on chatml today
+          thinkingFormat: qwen           # sends enable_thinking boolean
+          reasoningContentField: reasoning_content
+          requiresReasoningContentForToolCalls: false
+
+  # Optional CPU System One decision sidecar:
+  # hix2 serve LiquidAI/d1-2B --backend cpu --cpu-threads 8 --host 127.0.0.1 --port 8002
+  hix2-d1:
+    baseUrl: http://127.0.0.1:8002/v1
+    api: liquid-systemone
+    apiKey: none
+    models:
+      - id: d1-2B
+        name: d1-2B (hix2 System One)
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }

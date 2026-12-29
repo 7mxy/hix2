@@ -34,6 +34,79 @@ pub const SCAN_CHUNK_BYTES_MIN: usize = 2 * 1024 * 1024;
 pub const SCAN_CHUNK_BYTES_MAX: usize = 4 * 1024 * 1024;
 pub const COLD_HITS_ADMIT_DEFAULT: u4 = 2;
 pub const COLD_HITS_MAX: u4 = 15;
+/// Conservative NVMe read energy proxy (uJ per MiB) honoring Kyung et al. (Aug 2025).
+pub const DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB: u64 = 1200;
+
+/// Fixed-point Q16 weights for FlashMoE (2601.17063) recency + log-frequency + size cost scorer.
+pub const RecencyFreqWeights = struct {
+    /// Positive weight rewarding recently accessed entries (Q16).
+    w_recency_q16: i64 = 65536,
+    /// Positive weight rewarding frequently accessed entries (log2(freq + 1), Q16).
+    w_log_freq_q16: i64 = 49152,
+    /// Penalty weight per normalized size unit so oversized cold slabs evict faster (Q16).
+    w_size_cost_q16: i64 = 16384,
+};
+
+pub const EvictionPolicy = enum(u8) {
+    /// Legacy default: deterministic LRU eviction.
+    lru = 0,
+    /// Opt-in FlashMoE (2601.17063) fixed-point recency + log-frequency + size cost.
+    recency_freq = 1,
+};
+
+/// Lightweight fixed-point eviction scorer (zero floating-point, zero allocations).
+/// Higher score => keep resident; lower score => better eviction victim.
+pub const RecencyFreqScorer = struct {
+    weights: RecencyFreqWeights = .{},
+
+    /// Integer Q16 approximation of `log2(x + 1)` with fractional linear interpolation.
+    pub fn log2Plus1Q16(x: u32) u32 {
+        const v: u64 = @as(u64, x) + 1;
+        const msb: u6 = @intCast(63 - @clz(v));
+        const base: u64 = @as(u64, 1) << msb;
+        const rem: u64 = v - base;
+        const frac_q16: u64 = (rem << 16) >> msb;
+        return @intCast((@as(u64, msb) << 16) + frac_q16);
+    }
+
+    pub fn score(
+        self: RecencyFreqScorer,
+        now_tick: u64,
+        last_tick: u64,
+        freq: u32,
+        size_bytes: usize,
+        max_recency_span: u64,
+        max_size_bytes: usize,
+    ) i64 {
+        const span: u64 = @max(max_recency_span, 1);
+        const age: u64 = if (now_tick >= last_tick) now_tick - last_tick else 0;
+        const clamped_age = @min(age, span);
+        const recency_q16: i64 = @intCast(((span - clamped_age) * 65536) / span);
+
+        const lf_q16: i64 = @intCast(log2Plus1Q16(freq));
+
+        const sz_max: u64 = @max(@as(u64, max_size_bytes), 1);
+        const sz_clamped: u64 = @min(@as(u64, size_bytes), sz_max);
+        const size_q16: i64 = @intCast((sz_clamped * 65536) / sz_max);
+
+        const t_rec: i64 = @divTrunc(self.weights.w_recency_q16 * recency_q16, 65536);
+        const t_freq: i64 = @divTrunc(self.weights.w_log_freq_q16 * lf_q16, 65536);
+        const t_sz: i64 = @divTrunc(self.weights.w_size_cost_q16 * size_q16, 65536);
+        return t_rec + t_freq - t_sz;
+    }
+};
+
+/// RAM-first SSD admission guard (Kyung et al., Aug 2025): only admit cold SSD reads
+/// when hysteresis is satisfied and host RAM still has room for the slot.
+pub fn shouldAdmitFromSsd(
+    cold_hit_count: u4,
+    admit_threshold: u4,
+    ram_headroom_bytes: u64,
+    slot_bytes: u64,
+) bool {
+    if (slot_bytes == 0 or ram_headroom_bytes < slot_bytes) return false;
+    return cold_hit_count >= @max(@as(u4, 1), admit_threshold);
+}
 
 comptime {
     if (DISK_ALIGN != 4096) @compileError("nvme_pager requires 4096 B DISK_ALIGN");
@@ -77,6 +150,28 @@ pub const ReadCompletion = struct {
     err: ?anyerror = null,
 };
 
+/// Accumulates SSD read energy without losing sub-microjoule fractions across small reads.
+/// Maintains exact numerator remainder modulo `1 MiB` (`frac_rem < 1024 * 1024`).
+pub fn accumulateSsdReadEnergy(
+    mj_est: *u64,
+    uj_rem: *u64,
+    frac_rem: *u64,
+    bytes: u64,
+    uj_per_mib: u64,
+) void {
+    if (bytes == 0) return;
+    const mib: u128 = 1024 * 1024;
+    const num: u128 = @as(u128, bytes) * @as(u128, uj_per_mib) + @as(u128, frac_rem.*);
+    const whole_uj: u128 = num / mib;
+    frac_rem.* = @intCast(num % mib);
+
+    const uj_total: u128 = whole_uj + @as(u128, uj_rem.*);
+    const mj_inc: u128 = uj_total / 1000;
+    uj_rem.* = @intCast(uj_total % 1000);
+    const mj_u64: u64 = if (mj_inc > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(mj_inc);
+    mj_est.* +|= mj_u64;
+}
+
 pub const BackendStats = struct {
     batches_submitted: u64 = 0,
     reqs_submitted: u64 = 0,
@@ -86,6 +181,26 @@ pub const BackendStats = struct {
     uring_fixed_ops: u64 = 0,
     uring_plain_ops: u64 = 0,
     errors: u64 = 0,
+    /// Estimated cumulative SSD read energy in millijoules (Kyung et al., Aug 2025).
+    ssd_read_energy_mj_est: u64 = 0,
+    /// Sub-millijoule microjoule remainder retained across small aligned reads.
+    ssd_read_energy_uj_rem: u64 = 0,
+    /// Exact sub-microjoule remainder numerator modulo `1 MiB` (1024 * 1024).
+    ssd_read_energy_frac_rem: u64 = 0,
+    /// Cumulative bytes read from SSD backing store (read-volume accounting).
+    ssd_read_bytes: u64 = 0,
+
+    pub fn recordReadEnergy(self: *BackendStats, bytes: u64, uj_per_mib: u64) void {
+        if (bytes == 0) return;
+        self.ssd_read_bytes +|= bytes;
+        accumulateSsdReadEnergy(
+            &self.ssd_read_energy_mj_est,
+            &self.ssd_read_energy_uj_rem,
+            &self.ssd_read_energy_frac_rem,
+            bytes,
+            uj_per_mib,
+        );
+    }
 };
 
 pub const Error = error{
@@ -97,6 +212,12 @@ pub const Error = error{
     BatchAlreadyInFlight,
     InvalidQueueDepth,
     InvalidSlotConfig,
+    InvalidHysteresisConfig,
+    InvalidStateTransition,
+    StaleGeneration,
+    SlotStillPinned,
+    BackpressureFull,
+    PinUnderflow,
     AllSlotsPinned,
     SlotOutOfRange,
     SlotInFlight,
@@ -315,6 +436,7 @@ pub const PosixPreadvBackend = struct {
                 self.completed_len += 1;
                 if (run_err == null) {
                     self.stats_val.bytes_read += r.dst.len;
+                    self.stats_val.recordReadEnergy(r.dst.len, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
                 } else {
                     self.stats_val.errors += 1;
                 }
@@ -573,6 +695,7 @@ pub const DirectAsyncBackend = struct {
                                 continue;
                             };
                             self.stats_val.bytes_read += req.dst.len;
+                            self.stats_val.recordReadEnergy(req.dst.len, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
                             out[done] = .{ .tag = req.tag, .bytes_read = req.dst.len, .err = null };
                         } else {
                             self.stats_val.errors += 1;
@@ -591,9 +714,11 @@ pub const DirectAsyncBackend = struct {
                                 continue;
                             };
                             self.stats_val.bytes_read += req.dst.len;
+                            self.stats_val.recordReadEnergy(req.dst.len, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
                             out[done] = .{ .tag = req.tag, .bytes_read = req.dst.len, .err = null };
                         } else {
                             self.stats_val.bytes_read += got;
+                            self.stats_val.recordReadEnergy(got, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
                             out[done] = .{ .tag = req.tag, .bytes_read = got, .err = null };
                         }
                     }
@@ -647,6 +772,12 @@ pub const AlignedBouncePool = struct {
         storage_id: u64 = 0,
         offset: u64 = 0,
         lru_tick: u64 = 0,
+        /// Access count used only when `eviction_policy == .recency_freq`.
+        freq: u32 = 0,
+        /// Logical payload size (defaults to `slot_bytes` when 0).
+        size_bytes: usize = 0,
+        /// Tideway phase-aware reservation flag for prefill-phase bounce slots.
+        prefill_reserved: bool = false,
     };
 
     pub const AcquireResult = struct {
@@ -661,6 +792,9 @@ pub const AlignedBouncePool = struct {
     slots: []SlotMeta,
     slot_bytes: usize,
     tick: u64 = 0,
+    eviction_policy: EvictionPolicy = .lru,
+    scorer: RecencyFreqScorer = .{},
+    prefill_reserved_count: usize = 0,
     stats: BouncePoolStats = .{},
 
     pub fn init(allocator: std.mem.Allocator, num_slots: usize, raw_slot_bytes: usize) !AlignedBouncePool {
@@ -697,15 +831,90 @@ pub const AlignedBouncePool = struct {
         return @alignCast(self.backing[off .. off + self.slot_bytes]);
     }
 
+    /// Enables opt-in FlashMoE `recency_freq` eviction (default remains `.lru`).
+    pub fn setEvictionPolicy(self: *AlignedBouncePool, policy: EvictionPolicy, scorer: RecencyFreqScorer) void {
+        self.eviction_policy = policy;
+        self.scorer = scorer;
+    }
+
+    pub fn prefillReservedCount(self: *const AlignedBouncePool) usize {
+        return self.prefill_reserved_count;
+    }
+
+    pub fn decodeAvailableCount(self: *const AlignedBouncePool) usize {
+        return self.slots.len -| self.prefill_reserved_count;
+    }
+
+    /// Tideway phase-aware bounce reservation: reserves `count` unpinned, idle slots
+    /// exclusively for prefill traffic. Fails closed without mutating state if fewer
+    /// unpinned idle slots exist.
+    pub fn reservePrefillSlots(self: *AlignedBouncePool, count: usize) Error!usize {
+        if (count > self.slots.len) return error.InvalidSlotConfig;
+        if (count == 0) return 0;
+
+        var avail: usize = 0;
+        for (self.slots) |s| {
+            if (!s.prefill_reserved and s.pin_count == 0 and !s.in_flight) avail += 1;
+        }
+        if (avail < count) {
+            self.stats.pinned_rejections += 1;
+            return error.AllSlotsPinned;
+        }
+
+        // Prefer invalid/empty slots first so valid cached decode experts survive when possible.
+        var reserved: usize = 0;
+        for (self.slots) |*s| {
+            if (reserved >= count) break;
+            if (!s.prefill_reserved and !s.valid and !s.in_flight and s.pin_count == 0) {
+                s.prefill_reserved = true;
+                reserved += 1;
+            }
+        }
+        for (self.slots) |*s| {
+            if (reserved >= count) break;
+            if (!s.prefill_reserved and !s.in_flight and s.pin_count == 0) {
+                s.prefill_reserved = true;
+                reserved += 1;
+            }
+        }
+        self.prefill_reserved_count += reserved;
+        return reserved;
+    }
+
+    /// Releases all Tideway prefill-reserved slots back to the decode pool without
+    /// disturbing active pins or in-flight reads. Returns number of slots released.
+    pub fn releaseToDecodePool(self: *AlignedBouncePool) usize {
+        var released: usize = 0;
+        for (self.slots) |*s| {
+            if (s.prefill_reserved) {
+                s.prefill_reserved = false;
+                released += 1;
+            }
+        }
+        self.prefill_reserved_count = 0;
+        return released;
+    }
+
     /// Acquires a bounce slot for `key` under default storage/offset `(0, 0)`.
     pub fn acquireForRead(self: *AlignedBouncePool, key: ExpertKey, is_scan: bool) Error!AcquireResult {
-        return self.acquireForReadAt(key, 0, 0, is_scan);
+        return self.acquireForReadAtInternal(key, 0, 0, is_scan, false, self.slot_bytes);
+    }
+
+    /// Acquires a bounce slot reserved for prefill phase (`prefill_reserved == true`).
+    pub fn acquireForPrefillReadAt(
+        self: *AlignedBouncePool,
+        key: ExpertKey,
+        storage_id: u64,
+        offset: u64,
+        is_scan: bool,
+    ) Error!AcquireResult {
+        return self.acquireForReadAtInternal(key, storage_id, offset, is_scan, true, self.slot_bytes);
     }
 
     /// Acquires a bounce slot keyed by `(key, storage_id, offset)`.
     /// Matches valid ready entries (`hit=true`) as well as already in-flight entries
     /// (`hit=false, in_flight=true`) so duplicate requests in a batch coalesce onto one
-    /// slot and one disk read. On miss, evicts the least-recently-used unpinned idle slot.
+    /// slot and one disk read. On miss, evicts according to `eviction_policy` (`.lru` default).
     pub fn acquireForReadAt(
         self: *AlignedBouncePool,
         key: ExpertKey,
@@ -713,12 +922,26 @@ pub const AlignedBouncePool = struct {
         offset: u64,
         is_scan: bool,
     ) Error!AcquireResult {
+        return self.acquireForReadAtInternal(key, storage_id, offset, is_scan, false, self.slot_bytes);
+    }
+
+    fn acquireForReadAtInternal(
+        self: *AlignedBouncePool,
+        key: ExpertKey,
+        storage_id: u64,
+        offset: u64,
+        is_scan: bool,
+        for_prefill: bool,
+        payload_bytes: usize,
+    ) Error!AcquireResult {
         for (self.slots, 0..) |*s, idx| {
+            if (s.prefill_reserved != for_prefill) continue;
             if ((s.valid or s.in_flight) and s.key.eql(key) and s.storage_id == storage_id and s.offset == offset) {
                 if (s.valid) self.stats.hits += 1;
                 if (!is_scan) {
                     self.tick += 1;
                     s.lru_tick = self.tick;
+                    s.freq +|= 1;
                 }
                 s.pin_count += 1;
                 return .{
@@ -730,17 +953,35 @@ pub const AlignedBouncePool = struct {
             }
         }
 
-        // Prefer an empty slot first; otherwise pick the oldest unpinned, idle slot.
+        // Prefer an empty slot in the matching Tideway partition first.
         var victim: ?usize = null;
         var oldest_tick: u64 = std.math.maxInt(u64);
+        var lowest_score: i64 = std.math.maxInt(i64);
+        const span: u64 = @max(self.tick, 1);
+
         for (self.slots, 0..) |s, idx| {
+            if (s.prefill_reserved != for_prefill) continue;
             if (!s.valid and !s.in_flight and s.pin_count == 0) {
                 victim = idx;
                 break;
             }
-            if (s.pin_count == 0 and !s.in_flight and s.lru_tick < oldest_tick) {
-                oldest_tick = s.lru_tick;
-                victim = idx;
+            if (s.pin_count != 0 or s.in_flight) continue;
+            switch (self.eviction_policy) {
+                .lru => {
+                    if (s.lru_tick < oldest_tick) {
+                        oldest_tick = s.lru_tick;
+                        victim = idx;
+                    }
+                },
+                .recency_freq => {
+                    const sz = if (s.size_bytes > 0) s.size_bytes else self.slot_bytes;
+                    const sc = self.scorer.score(self.tick, s.lru_tick, s.freq, sz, span, self.slot_bytes);
+                    if (sc < lowest_score or (sc == lowest_score and s.lru_tick < oldest_tick)) {
+                        lowest_score = sc;
+                        oldest_tick = s.lru_tick;
+                        victim = idx;
+                    }
+                },
             }
         }
         const vi = victim orelse {
@@ -759,6 +1000,9 @@ pub const AlignedBouncePool = struct {
             .storage_id = storage_id,
             .offset = offset,
             .lru_tick = if (is_scan) 0 else self.tick,
+            .freq = if (is_scan) 0 else 1,
+            .size_bytes = payload_bytes,
+            .prefill_reserved = for_prefill,
         };
         return .{
             .slot_idx = @intCast(vi),
@@ -884,6 +1128,765 @@ pub const ColdHitTable = struct {
             b.* = lo | (hi << 4);
         }
     }
+
+    pub fn shouldPromote(self: *const ColdHitTable, key: ExpertKey) bool {
+        return self.get(key) >= self.admit_threshold;
+    }
+
+    pub fn shouldEvict(self: *const ColdHitTable, key: ExpertKey, evict_threshold: u4) bool {
+        return self.get(key) <= evict_threshold;
+    }
+
+    /// Halves a single expert's counter on eviction so warm experts recover faster
+    /// than brand-new 1-hit scans while still preventing immediate ping-pong re-promotion.
+    pub fn demoteOnEvict(self: *ColdHitTable, key: ExpertKey) void {
+        if (self.flatIdx(key) == null) return;
+        const cur = self.get(key);
+        self.set(key, cur >> 1);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Bounded Hysteresis Prefetch Queue (§10B Phase 2/3, Zero-Loss Backpressure)
+// ---------------------------------------------------------------------------
+pub const EnqueueStatus = enum {
+    enqueued,
+    duplicate,
+    below_threshold,
+    backpressure_full,
+    already_resident,
+};
+
+pub const PrefetchItem = struct {
+    key: ExpertKey,
+    offset: u64,
+    score: u4,
+    is_scan: bool = false,
+    enqueued_gen: u64 = 0,
+};
+
+pub const PrefetchQueueStats = struct {
+    enqueued: u64 = 0,
+    deduplicated: u64 = 0,
+    suppressed_cold: u64 = 0,
+    skipped_resident: u64 = 0,
+    backpressure_events: u64 = 0,
+    drained: u64 = 0,
+    cancelled: u64 = 0,
+};
+
+/// Fixed-capacity FIFO prefetch ring gated by `ColdHitTable` admission/eviction hysteresis.
+/// Never drops admitted candidates silently: callers receive `.backpressure_full` and may
+/// retain/retry on the next window.
+pub const HysteresisPrefetchQueue = struct {
+    ring: [MAX_QUEUE_DEPTH]PrefetchItem = undefined,
+    head: usize = 0,
+    len: usize = 0,
+    capacity: usize,
+    admit_threshold: u4,
+    evict_threshold: u4,
+    next_gen: u64 = 1,
+    stats: PrefetchQueueStats = .{},
+
+    pub fn init(capacity: usize, admit_threshold: u4, evict_threshold: u4) Error!HysteresisPrefetchQueue {
+        if (capacity == 0 or capacity > MAX_QUEUE_DEPTH) return error.InvalidQueueDepth;
+        if (admit_threshold == 0 or evict_threshold >= admit_threshold) return error.InvalidHysteresisConfig;
+        return .{
+            .capacity = capacity,
+            .admit_threshold = admit_threshold,
+            .evict_threshold = evict_threshold,
+        };
+    }
+
+    pub fn isEmpty(self: *const HysteresisPrefetchQueue) bool {
+        return self.len == 0;
+    }
+
+    pub fn isFull(self: *const HysteresisPrefetchQueue) bool {
+        return self.len >= self.capacity;
+    }
+
+    pub fn availableSlots(self: *const HysteresisPrefetchQueue) usize {
+        return self.capacity -| self.len;
+    }
+
+    pub fn findIndex(self: *const HysteresisPrefetchQueue, key: ExpertKey, offset: u64) ?usize {
+        var i: usize = 0;
+        while (i < self.len) : (i += 1) {
+            const idx = (self.head + i) % MAX_QUEUE_DEPTH;
+            const item = self.ring[idx];
+            if (item.key.eql(key) and item.offset == offset) return idx;
+        }
+        return null;
+    }
+
+    /// Evaluates a cold expert candidate against residency and `ColdHitTable` hysteresis.
+    /// Does NOT advance the miss counter if the queue is already full after admission is
+    /// already satisfied, and reports `.backpressure_full` for zero-loss caller retry.
+    pub fn submitCandidate(
+        self: *HysteresisPrefetchQueue,
+        cold_hits: *ColdHitTable,
+        key: ExpertKey,
+        offset: u64,
+        is_scan: bool,
+        already_resident: bool,
+    ) Error!EnqueueStatus {
+        if ((offset & (DISK_ALIGN - 1)) != 0) return error.UnalignedOffset;
+        if (already_resident) {
+            self.stats.skipped_resident += 1;
+            return .already_resident;
+        }
+
+        // If already queued, refresh score without consuming a second ring slot or double-counting misses.
+        if (self.findIndex(key, offset)) |existing_idx| {
+            _ = cold_hits.recordMiss(key);
+            const score = cold_hits.get(key);
+            if (score > self.ring[existing_idx].score) self.ring[existing_idx].score = score;
+            if (!is_scan) self.ring[existing_idx].is_scan = false;
+            self.stats.deduplicated += 1;
+            return .duplicate;
+        }
+
+        // Record miss once if below threshold; do not lose admitted misses under backpressure.
+        const cur = cold_hits.get(key);
+        const admitted = if (cur >= self.admit_threshold)
+            true
+        else blk: {
+            _ = cold_hits.recordMiss(key);
+            break :blk cold_hits.get(key) >= self.admit_threshold;
+        };
+        if (!admitted) {
+            self.stats.suppressed_cold += 1;
+            return .below_threshold;
+        }
+
+        if (self.isFull()) {
+            self.stats.backpressure_events += 1;
+            return .backpressure_full;
+        }
+
+        const score = cold_hits.get(key);
+        const tail = (self.head + self.len) % MAX_QUEUE_DEPTH;
+        self.ring[tail] = .{
+            .key = key,
+            .offset = offset,
+            .score = score,
+            .is_scan = is_scan,
+            .enqueued_gen = self.next_gen,
+        };
+        self.next_gen +%= 1;
+        if (self.next_gen == 0) self.next_gen = 1;
+        self.len += 1;
+        self.stats.enqueued += 1;
+        return .enqueued;
+    }
+
+    pub fn popReady(self: *HysteresisPrefetchQueue) ?PrefetchItem {
+        if (self.len == 0) return null;
+        const item = self.ring[self.head];
+        self.head = (self.head + 1) % MAX_QUEUE_DEPTH;
+        self.len -= 1;
+        self.stats.drained += 1;
+        return item;
+    }
+
+    /// Opt-in FlashMoE-style scored pop: selects the queued item with the highest
+    /// `RecencyFreqScorer` score (breaking ties by FIFO order).
+    pub fn popBestScored(self: *HysteresisPrefetchQueue, scorer: RecencyFreqScorer, slot_bytes: usize) ?PrefetchItem {
+        if (self.len == 0) return null;
+        var best_off: usize = 0;
+        var best_score: i64 = std.math.minInt(i64);
+        const span: u64 = @max(self.next_gen, 1);
+
+        var i: usize = 0;
+        while (i < self.len) : (i += 1) {
+            const idx = (self.head + i) % MAX_QUEUE_DEPTH;
+            const item = self.ring[idx];
+            const sc = scorer.score(self.next_gen, item.enqueued_gen, item.score, slot_bytes, span, slot_bytes);
+            if (sc > best_score) {
+                best_score = sc;
+                best_off = i;
+            }
+        }
+        const chosen_idx = (self.head + best_off) % MAX_QUEUE_DEPTH;
+        const item = self.ring[chosen_idx];
+        var j = best_off;
+        while (j + 1 < self.len) : (j += 1) {
+            const dst = (self.head + j) % MAX_QUEUE_DEPTH;
+            const src = (self.head + j + 1) % MAX_QUEUE_DEPTH;
+            self.ring[dst] = self.ring[src];
+        }
+        self.len -= 1;
+        self.stats.drained += 1;
+        return item;
+    }
+
+    pub fn drainReady(self: *HysteresisPrefetchQueue, out: []PrefetchItem) usize {
+        var n: usize = 0;
+        while (n < out.len) {
+            out[n] = self.popReady() orelse break;
+            n += 1;
+        }
+        return n;
+    }
+
+    /// Cancels the first queued entry matching `key` (preserving FIFO order of remaining items).
+    pub fn cancelKey(self: *HysteresisPrefetchQueue, key: ExpertKey) bool {
+        var i: usize = 0;
+        while (i < self.len) : (i += 1) {
+            const idx = (self.head + i) % MAX_QUEUE_DEPTH;
+            if (self.ring[idx].key.eql(key)) {
+                var j = i;
+                while (j + 1 < self.len) : (j += 1) {
+                    const dst = (self.head + j) % MAX_QUEUE_DEPTH;
+                    const src = (self.head + j + 1) % MAX_QUEUE_DEPTH;
+                    self.ring[dst] = self.ring[src];
+                }
+                self.len -= 1;
+                self.stats.cancelled += 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn isEvictable(self: *const HysteresisPrefetchQueue, cold_hits: *const ColdHitTable, key: ExpertKey) bool {
+        return cold_hits.shouldEvict(key, self.evict_threshold);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Pinned Bounce-Ring Async Staging State Machine (§10B Phase 2)
+// ---------------------------------------------------------------------------
+pub const BounceSlotState = enum(u8) {
+    free,
+    reserved,
+    reading,
+    staged_ram,
+    promoting_dma,
+    promoted,
+    evicting,
+    failed,
+};
+
+pub const BounceStageSlot = struct {
+    state: BounceSlotState = .free,
+    key: ExpertKey = .{ .layer_idx = 0, .expert_idx = 0 },
+    offset: u64 = 0,
+    bytes_len: usize = 0,
+    generation: u64 = 0,
+    pin_count: u32 = 0,
+    crc_verified: bool = false,
+    last_err: ?anyerror = null,
+};
+
+pub const BounceStageStats = struct {
+    reservations: u64 = 0,
+    transitions: u64 = 0,
+    invalid_transitions: u64 = 0,
+    stale_completions: u64 = 0,
+    pinned_evict_rejections: u64 = 0,
+    backpressure_events: u64 = 0,
+    reads_completed: u64 = 0,
+    promotions_completed: u64 = 0,
+    promotions_deferred: u64 = 0,
+    evictions_completed: u64 = 0,
+    failures_recorded: u64 = 0,
+    failures_recovered: u64 = 0,
+};
+
+pub const BounceReserveResult = struct {
+    slot_idx: u32,
+    generation: u64,
+};
+
+/// Explicit, generation-tagged state machine for pinned bounce-ring async staging.
+/// Enforces legal transitions, pin protection, and zero-loss backpressure without
+/// coupling to a specific kernel ring implementation.
+pub const BounceStageMachine = struct {
+    allocator: std.mem.Allocator,
+    slots: []BounceStageSlot,
+    slot_bytes: usize,
+    next_generation: u64 = 1,
+    stats: BounceStageStats = .{},
+
+    pub fn init(allocator: std.mem.Allocator, num_slots: usize, raw_slot_bytes: usize) !BounceStageMachine {
+        if (num_slots == 0 or num_slots > MAX_QUEUE_DEPTH or raw_slot_bytes == 0) return error.InvalidSlotConfig;
+        const slot_bytes = vpage.alignDiskSize(raw_slot_bytes);
+        const slots = try allocator.alloc(BounceStageSlot, num_slots);
+        @memset(slots, .{});
+        return .{
+            .allocator = allocator,
+            .slots = slots,
+            .slot_bytes = slot_bytes,
+        };
+    }
+
+    pub fn deinit(self: *BounceStageMachine) void {
+        if (self.slots.len > 0) self.allocator.free(self.slots);
+        self.* = .{
+            .allocator = self.allocator,
+            .slots = &.{},
+            .slot_bytes = 0,
+        };
+    }
+
+    fn getChecked(self: *BounceStageMachine, slot_idx: u32, generation: u64) Error!*BounceStageSlot {
+        if (slot_idx >= self.slots.len) return error.SlotOutOfRange;
+        const slot = &self.slots[slot_idx];
+        if (slot.generation != generation or slot.state == .free) {
+            self.stats.stale_completions += 1;
+            return error.StaleGeneration;
+        }
+        return slot;
+    }
+
+    pub fn stateOf(self: *const BounceStageMachine, slot_idx: u32) Error!BounceSlotState {
+        if (slot_idx >= self.slots.len) return error.SlotOutOfRange;
+        return self.slots[slot_idx].state;
+    }
+
+    pub fn freeCount(self: *const BounceStageMachine) usize {
+        var n: usize = 0;
+        for (self.slots) |s| {
+            if (s.state == .free) n += 1;
+        }
+        return n;
+    }
+
+    pub fn inFlightCount(self: *const BounceStageMachine) usize {
+        var n: usize = 0;
+        for (self.slots) |s| {
+            if (s.state == .reading or s.state == .promoting_dma) n += 1;
+        }
+        return n;
+    }
+
+    /// Reserves a `.free` slot with `pin_count = 1` and a unique monotonic generation.
+    pub fn reserve(self: *BounceStageMachine, key: ExpertKey, offset: u64, bytes_len: usize) Error!BounceReserveResult {
+        if ((offset & (DISK_ALIGN - 1)) != 0) return error.UnalignedOffset;
+        if (bytes_len == 0 or bytes_len > self.slot_bytes) return error.InvalidReadRange;
+
+        for (self.slots, 0..) |*slot, idx| {
+            if (slot.state == .free) {
+                const gen = self.next_generation;
+                self.next_generation +%= 1;
+                if (self.next_generation == 0) self.next_generation = 1;
+                slot.* = .{
+                    .state = .reserved,
+                    .key = key,
+                    .offset = offset,
+                    .bytes_len = bytes_len,
+                    .generation = gen,
+                    .pin_count = 1,
+                    .crc_verified = false,
+                    .last_err = null,
+                };
+                self.stats.reservations += 1;
+                self.stats.transitions += 1;
+                return .{ .slot_idx = @intCast(idx), .generation = gen };
+            }
+        }
+        self.stats.backpressure_events += 1;
+        return error.BackpressureFull;
+    }
+
+    pub fn pin(self: *BounceStageMachine, slot_idx: u32, generation: u64) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.state == .evicting or slot.state == .failed) {
+            self.stats.invalid_transitions += 1;
+            return error.InvalidStateTransition;
+        }
+        slot.pin_count += 1;
+    }
+
+    pub fn unpin(self: *BounceStageMachine, slot_idx: u32, generation: u64) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.pin_count == 0) return error.PinUnderflow;
+        slot.pin_count -= 1;
+    }
+
+    pub fn beginRead(self: *BounceStageMachine, slot_idx: u32, generation: u64) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.state != .reserved) {
+            self.stats.invalid_transitions += 1;
+            return error.InvalidStateTransition;
+        }
+        slot.state = .reading;
+        self.stats.transitions += 1;
+    }
+
+    pub fn completeRead(self: *BounceStageMachine, slot_idx: u32, generation: u64, crc_verified: bool) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.state != .reading) {
+            self.stats.invalid_transitions += 1;
+            return error.InvalidStateTransition;
+        }
+        slot.state = .staged_ram;
+        slot.crc_verified = crc_verified;
+        self.stats.reads_completed += 1;
+        self.stats.transitions += 1;
+    }
+
+    pub fn failRead(self: *BounceStageMachine, slot_idx: u32, generation: u64, err: anyerror) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.state != .reading) {
+            self.stats.invalid_transitions += 1;
+            return error.InvalidStateTransition;
+        }
+        slot.state = .failed;
+        slot.last_err = err;
+        slot.crc_verified = false;
+        self.stats.failures_recorded += 1;
+        self.stats.transitions += 1;
+    }
+
+    pub fn beginPromote(self: *BounceStageMachine, slot_idx: u32, generation: u64) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.state != .staged_ram or slot.pin_count == 0) {
+            self.stats.invalid_transitions += 1;
+            return error.InvalidStateTransition;
+        }
+        slot.state = .promoting_dma;
+        self.stats.transitions += 1;
+    }
+
+    /// Defers an in-progress DMA promotion back to `.staged_ram` on transient backpressure
+    /// without losing the staged RAM payload.
+    pub fn deferPromote(self: *BounceStageMachine, slot_idx: u32, generation: u64) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.state != .promoting_dma) {
+            self.stats.invalid_transitions += 1;
+            return error.InvalidStateTransition;
+        }
+        slot.state = .staged_ram;
+        self.stats.promotions_deferred += 1;
+        self.stats.transitions += 1;
+    }
+
+    pub fn completePromote(self: *BounceStageMachine, slot_idx: u32, generation: u64) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.state != .promoting_dma) {
+            self.stats.invalid_transitions += 1;
+            return error.InvalidStateTransition;
+        }
+        slot.state = .promoted;
+        self.stats.promotions_completed += 1;
+        self.stats.transitions += 1;
+    }
+
+    pub fn failPromote(self: *BounceStageMachine, slot_idx: u32, generation: u64, err: anyerror) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.state != .promoting_dma) {
+            self.stats.invalid_transitions += 1;
+            return error.InvalidStateTransition;
+        }
+        slot.state = .failed;
+        slot.last_err = err;
+        self.stats.failures_recorded += 1;
+        self.stats.transitions += 1;
+    }
+
+    pub fn beginEvict(self: *BounceStageMachine, slot_idx: u32, generation: u64) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.state != .promoted and slot.state != .staged_ram) {
+            self.stats.invalid_transitions += 1;
+            return error.InvalidStateTransition;
+        }
+        if (slot.pin_count != 0) {
+            self.stats.pinned_evict_rejections += 1;
+            return error.SlotStillPinned;
+        }
+        slot.state = .evicting;
+        self.stats.transitions += 1;
+    }
+
+    pub fn finishEvict(self: *BounceStageMachine, slot_idx: u32, generation: u64) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.state != .evicting) {
+            self.stats.invalid_transitions += 1;
+            return error.InvalidStateTransition;
+        }
+        if (slot.pin_count != 0) {
+            self.stats.pinned_evict_rejections += 1;
+            return error.SlotStillPinned;
+        }
+        slot.* = .{};
+        self.stats.evictions_completed += 1;
+        self.stats.transitions += 1;
+    }
+
+    pub fn reclaimFailed(self: *BounceStageMachine, slot_idx: u32, generation: u64) Error!void {
+        const slot = try self.getChecked(slot_idx, generation);
+        if (slot.state != .failed) {
+            self.stats.invalid_transitions += 1;
+            return error.InvalidStateTransition;
+        }
+        if (slot.pin_count != 0) {
+            self.stats.pinned_evict_rejections += 1;
+            return error.SlotStillPinned;
+        }
+        slot.* = .{};
+        self.stats.failures_recovered += 1;
+        self.stats.transitions += 1;
+    }
+
+    /// Reclaims any `.evicting` or `.failed` slots whose pin count has dropped to zero.
+    pub fn tryReclaimIdle(self: *BounceStageMachine) usize {
+        var reclaimed: usize = 0;
+        for (self.slots) |*slot| {
+            if (slot.pin_count != 0) continue;
+            if (slot.state == .evicting) {
+                slot.* = .{};
+                self.stats.evictions_completed += 1;
+                self.stats.transitions += 1;
+                reclaimed += 1;
+            } else if (slot.state == .failed) {
+                slot.* = .{};
+                self.stats.failures_recovered += 1;
+                self.stats.transitions += 1;
+                reclaimed += 1;
+            }
+        }
+        return reclaimed;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// P2PDMA / SDMA1 Admission & Budget Coordination Policy (§10B Phase 2/3)
+// ---------------------------------------------------------------------------
+pub const AdmissionChannel = enum(u8) {
+    p2pdma_direct,
+    dmabuf_bar1,
+    sdma1_h2d,
+    cpu_tail_fallback,
+    deferred,
+};
+
+pub const AdmissionReason = enum(u8) {
+    ok,
+    sub_threshold_sdma_fallback,
+    invalid_request,
+    vram_reserve_guard,
+    bandwidth_clamped,
+    burst_limit,
+    in_flight_cap,
+    eviction_blocked_floor,
+    eviction_blocked_pinned,
+};
+
+pub const AdmissionConfig = struct {
+    vram_budget_bytes: u64,
+    kfd_reserve_bytes: u64,
+    in_flight_budget_bytes: u64,
+    bw_budget_bytes_per_window: u64,
+    min_expert_floor_bytes: u64 = 0,
+    max_burst_ops: u32 = 8,
+    p2p_transport: ssd_expert_store.P2pTransport = .pinned_ram_bounce,
+    sdma1_available: bool = true,
+    min_sdma_bytes: usize = vpage.RDNA1_SDMA_MIN_BYTES,
+};
+
+pub const AdmissionDecision = struct {
+    admitted: bool,
+    channel: AdmissionChannel,
+    reason: AdmissionReason,
+    bytes_reserved: u64 = 0,
+};
+
+pub const AdmissionStats = struct {
+    admitted_count: u64 = 0,
+    deferred_count: u64 = 0,
+    bytes_admitted: u64 = 0,
+    p2pdma_admitted: u64 = 0,
+    dmabuf_admitted: u64 = 0,
+    sdma1_admitted: u64 = 0,
+    cpu_tail_admitted: u64 = 0,
+    reserve_rejections: u64 = 0,
+    bw_clamps: u64 = 0,
+    burst_limits: u64 = 0,
+    in_flight_rejections: u64 = 0,
+    eviction_floor_blocks: u64 = 0,
+    eviction_pinned_blocks: u64 = 0,
+};
+
+/// Coordinates cold-expert promotion admission across PCIe `P2PDMA`, `dmabuf` BAR1,
+/// `SDMA1`, and CPU-tail fallback while enforcing a hard KFD safety reserve, per-window
+/// bandwidth budget clamping, burst caps, and eviction safety floors.
+pub const TransportAdmissionPolicy = struct {
+    cfg: AdmissionConfig,
+    in_flight_bytes: u64 = 0,
+    window_bytes_used: u64 = 0,
+    burst_ops_used: u32 = 0,
+    stats: AdmissionStats = .{},
+
+    pub fn init(cfg: AdmissionConfig) error{InvalidAdmissionConfig}!TransportAdmissionPolicy {
+        if (cfg.vram_budget_bytes == 0 or cfg.kfd_reserve_bytes >= cfg.vram_budget_bytes) {
+            return error.InvalidAdmissionConfig;
+        }
+        if (cfg.in_flight_budget_bytes == 0 or cfg.bw_budget_bytes_per_window == 0 or cfg.max_burst_ops == 0) {
+            return error.InvalidAdmissionConfig;
+        }
+        const usable = cfg.vram_budget_bytes - cfg.kfd_reserve_bytes;
+        if (cfg.min_expert_floor_bytes > usable) return error.InvalidAdmissionConfig;
+        return .{ .cfg = cfg };
+    }
+
+    pub fn usableVramBytes(self: *const TransportAdmissionPolicy) u64 {
+        return self.cfg.vram_budget_bytes -| self.cfg.kfd_reserve_bytes;
+    }
+
+    pub fn effectiveTransferCapBytes(self: *const TransportAdmissionPolicy) u64 {
+        const rem_flight = self.cfg.in_flight_budget_bytes -| self.in_flight_bytes;
+        const rem_bw = self.cfg.bw_budget_bytes_per_window -| self.window_bytes_used;
+        return @min(rem_flight, rem_bw);
+    }
+
+    pub fn invariantHolds(self: *const TransportAdmissionPolicy) bool {
+        return self.in_flight_bytes <= self.cfg.in_flight_budget_bytes and
+            self.window_bytes_used <= self.cfg.bw_budget_bytes_per_window and
+            self.burst_ops_used <= self.cfg.max_burst_ops;
+    }
+
+    pub fn beginWindow(self: *TransportAdmissionPolicy) void {
+        self.window_bytes_used = 0;
+        self.burst_ops_used = 0;
+    }
+
+    fn selectChannel(self: *const TransportAdmissionPolicy, bytes: u64, is_decode_hot: bool) struct {
+        channel: AdmissionChannel,
+        reason: AdmissionReason,
+    } {
+        _ = is_decode_hot;
+        switch (self.cfg.p2p_transport) {
+            .p2pdma_direct => return .{ .channel = .p2pdma_direct, .reason = .ok },
+            .dmabuf_bar1_bounce => return .{ .channel = .dmabuf_bar1, .reason = .ok },
+            .pinned_ram_bounce => {
+                if (self.cfg.sdma1_available and bytes >= self.cfg.min_sdma_bytes) {
+                    return .{ .channel = .sdma1_h2d, .reason = .ok };
+                }
+                if (self.cfg.sdma1_available and bytes < self.cfg.min_sdma_bytes) {
+                    return .{
+                        .channel = .cpu_tail_fallback,
+                        .reason = .sub_threshold_sdma_fallback,
+                    };
+                }
+                return .{ .channel = .cpu_tail_fallback, .reason = .ok };
+            },
+        }
+    }
+
+    /// Evaluates whether a cold-expert transfer of `bytes` may be admitted now.
+    /// When `requires_eviction` is true, accounts for `victim_bytes` freeing VRAM
+    /// before checking both `min_expert_floor_bytes` and projected post-replacement
+    /// VRAM usage against `usableVramBytes()`. Fails closed (returns `.deferred` with
+    /// zero state mutation) on any reserve, eviction-safety, burst, in-flight, or
+    /// bandwidth-budget violation.
+    pub fn requestAdmission(
+        self: *TransportAdmissionPolicy,
+        bytes: u64,
+        is_decode_hot: bool,
+        requires_eviction: bool,
+        vram_used_bytes: u64,
+        victim_bytes: u64,
+        pinned_victim: bool,
+    ) AdmissionDecision {
+        if (bytes == 0 or bytes > self.usableVramBytes()) {
+            self.stats.deferred_count += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .invalid_request };
+        }
+        if (requires_eviction) {
+            if (pinned_victim) {
+                self.stats.deferred_count += 1;
+                self.stats.eviction_pinned_blocks += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .eviction_blocked_pinned };
+            }
+            if (victim_bytes > vram_used_bytes) {
+                self.stats.deferred_count += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .invalid_request };
+            }
+            const after_evict = vram_used_bytes - victim_bytes;
+            if (after_evict < self.cfg.min_expert_floor_bytes) {
+                self.stats.deferred_count += 1;
+                self.stats.eviction_floor_blocks += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .eviction_blocked_floor };
+            }
+            const after_replace = std.math.add(u64, after_evict, bytes) catch {
+                self.stats.deferred_count += 1;
+                self.stats.reserve_rejections += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .vram_reserve_guard };
+            };
+            if (after_replace > self.usableVramBytes()) {
+                self.stats.deferred_count += 1;
+                self.stats.reserve_rejections += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .vram_reserve_guard };
+            }
+        } else {
+            const after_vram = std.math.add(u64, vram_used_bytes, bytes) catch {
+                self.stats.deferred_count += 1;
+                self.stats.reserve_rejections += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .vram_reserve_guard };
+            };
+            if (after_vram > self.usableVramBytes()) {
+                self.stats.deferred_count += 1;
+                self.stats.reserve_rejections += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .vram_reserve_guard };
+            }
+        }
+        if (self.burst_ops_used >= self.cfg.max_burst_ops) {
+            self.stats.deferred_count += 1;
+            self.stats.burst_limits += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .burst_limit };
+        }
+        const after_flight = std.math.add(u64, self.in_flight_bytes, bytes) catch {
+            self.stats.deferred_count += 1;
+            self.stats.in_flight_rejections += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .in_flight_cap };
+        };
+        if (after_flight > self.cfg.in_flight_budget_bytes) {
+            self.stats.deferred_count += 1;
+            self.stats.in_flight_rejections += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .in_flight_cap };
+        }
+        const after_bw = std.math.add(u64, self.window_bytes_used, bytes) catch {
+            self.stats.deferred_count += 1;
+            self.stats.bw_clamps += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .bandwidth_clamped };
+        };
+        if (after_bw > self.cfg.bw_budget_bytes_per_window) {
+            self.stats.deferred_count += 1;
+            self.stats.bw_clamps += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .bandwidth_clamped };
+        }
+
+        const sel = self.selectChannel(bytes, is_decode_hot);
+        self.in_flight_bytes = after_flight;
+        self.window_bytes_used = after_bw;
+        self.burst_ops_used += 1;
+        self.stats.admitted_count += 1;
+        self.stats.bytes_admitted +|= bytes;
+        switch (sel.channel) {
+            .p2pdma_direct => self.stats.p2pdma_admitted += 1,
+            .dmabuf_bar1 => self.stats.dmabuf_admitted += 1,
+            .sdma1_h2d => self.stats.sdma1_admitted += 1,
+            .cpu_tail_fallback => self.stats.cpu_tail_admitted += 1,
+            .deferred => {},
+        }
+        std.debug.assert(self.invariantHolds());
+        return .{
+            .admitted = true,
+            .channel = sel.channel,
+            .reason = sel.reason,
+            .bytes_reserved = bytes,
+        };
+    }
+
+    /// Releases previously admitted in-flight bytes (checked against underflow).
+    pub fn completeAdmission(self: *TransportAdmissionPolicy, bytes: u64) error{InvalidReleaseAmount}!void {
+        if (bytes > self.in_flight_bytes) return error.InvalidReleaseAmount;
+        self.in_flight_bytes -= bytes;
+        std.debug.assert(self.invariantHolds());
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -957,6 +1960,24 @@ pub const NvmeExpertSlotRing = struct {
     cache_hits: u64 = 0,
     disk_reads: u64 = 0,
     coalesced_dups: u64 = 0,
+    /// Cumulative estimated SSD read energy in millijoules (Kyung et al., Aug 2025).
+    ssd_read_energy_mj_est: u64 = 0,
+    ssd_read_energy_uj_rem: u64 = 0,
+    ssd_read_energy_frac_rem: u64 = 0,
+    /// Cumulative bytes read from SSD backing store (read-volume accounting).
+    ssd_read_bytes: u64 = 0,
+
+    pub fn recordSsdReadBytes(self: *NvmeExpertSlotRing, bytes: u64) void {
+        if (bytes == 0) return;
+        self.ssd_read_bytes +|= bytes;
+        accumulateSsdReadEnergy(
+            &self.ssd_read_energy_mj_est,
+            &self.ssd_read_energy_uj_rem,
+            &self.ssd_read_energy_frac_rem,
+            bytes,
+            DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB,
+        );
+    }
 
     pub fn init(
         io_backend: BlockIoBackend,
@@ -1128,6 +2149,7 @@ pub const NvmeExpertSlotRing = struct {
             const slot_idx = self.pending_slots[idx];
             if (c.err == null) {
                 try self.pool.markReady(slot_idx);
+                self.recordSsdReadBytes(c.bytes_read);
             } else {
                 try self.pool.markFailed(slot_idx);
             }
@@ -1646,4 +2668,263 @@ test "resolveNvmeDir and planThreeTierOffload split VRAM -> RAM -> NVMe cleanly"
     try std.testing.expectEqual(@as(usize, 2), direct_plan.vram_slots);
     try std.testing.expectEqual(@as(usize, 0), direct_plan.ram_slots);
     try std.testing.expectEqual(@as(usize, 6), direct_plan.nvme_cold_experts);
+}
+
+test "HysteresisPrefetchQueue enforces admission gap, dedup, zero-loss backpressure, and cancel" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidQueueDepth, HysteresisPrefetchQueue.init(0, 2, 0));
+    try std.testing.expectError(error.InvalidHysteresisConfig, HysteresisPrefetchQueue.init(4, 2, 2));
+
+    var hits = try ColdHitTable.init(allocator, 2, 8, 2);
+    defer hits.deinit();
+    var q = try HysteresisPrefetchQueue.init(2, 2, 0);
+
+    const k0 = ExpertKey{ .layer_idx = 0, .expert_idx = 0 };
+    const k1 = ExpertKey{ .layer_idx = 0, .expert_idx = 1 };
+    const k2 = ExpertKey{ .layer_idx = 0, .expert_idx = 2 };
+
+    // Unaligned offset rejected.
+    try std.testing.expectError(error.UnalignedOffset, q.submitCandidate(&hits, k0, 123, false, false));
+
+    // Resident experts skip immediately.
+    try std.testing.expectEqual(EnqueueStatus.already_resident, try q.submitCandidate(&hits, k0, 0, false, true));
+
+    // 1-hit scan suppressed; 2nd hit admitted.
+    try std.testing.expectEqual(EnqueueStatus.below_threshold, try q.submitCandidate(&hits, k0, 0, true, false));
+    try std.testing.expect(q.isEmpty());
+    try std.testing.expectEqual(EnqueueStatus.enqueued, try q.submitCandidate(&hits, k0, 0, false, false));
+    try std.testing.expect(!q.isEvictable(&hits, k0));
+
+    // Duplicate refreshes score without consuming another slot.
+    try std.testing.expectEqual(EnqueueStatus.duplicate, try q.submitCandidate(&hits, k0, 0, false, false));
+    try std.testing.expectEqual(@as(usize, 1), q.len);
+    try std.testing.expectEqual(@as(u64, 1), q.stats.deduplicated);
+
+    // Fill ring capacity (2) and verify 3rd admitted item triggers zero-loss backpressure.
+    try std.testing.expectEqual(EnqueueStatus.below_threshold, try q.submitCandidate(&hits, k1, DISK_ALIGN, false, false));
+    try std.testing.expectEqual(EnqueueStatus.enqueued, try q.submitCandidate(&hits, k1, DISK_ALIGN, false, false));
+    try std.testing.expect(q.isFull());
+
+    try std.testing.expectEqual(EnqueueStatus.below_threshold, try q.submitCandidate(&hits, k2, 2 * DISK_ALIGN, false, false));
+    try std.testing.expectEqual(EnqueueStatus.backpressure_full, try q.submitCandidate(&hits, k2, 2 * DISK_ALIGN, false, false));
+    try std.testing.expectEqual(@as(u64, 1), q.stats.backpressure_events);
+
+    // Cancel k0 frees a slot so k2 retries and succeeds immediately without re-earning misses.
+    try std.testing.expect(q.cancelKey(k0));
+    try std.testing.expectEqual(EnqueueStatus.enqueued, try q.submitCandidate(&hits, k2, 2 * DISK_ALIGN, false, false));
+
+    var out: [4]PrefetchItem = undefined;
+    const n = q.drainReady(&out);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expect(out[0].key.eql(k1));
+    try std.testing.expect(out[1].key.eql(k2));
+
+    // Eviction hysteresis: demote twice from 3 -> 1 -> 0.
+    hits.demoteOnEvict(k0);
+    try std.testing.expect(!q.isEvictable(&hits, k0));
+    hits.demoteOnEvict(k0);
+    try std.testing.expect(q.isEvictable(&hits, k0));
+}
+
+test "BounceStageMachine validates async transitions, pins, stale generations, and recovery" {
+    const allocator = std.testing.allocator;
+    var sm = try BounceStageMachine.init(allocator, 2, 5000);
+    defer sm.deinit();
+    try std.testing.expectEqual(@as(usize, 8192), sm.slot_bytes);
+    try std.testing.expectEqual(@as(usize, 2), sm.freeCount());
+
+    const k0 = ExpertKey{ .layer_idx = 0, .expert_idx = 0 };
+    const k1 = ExpertKey{ .layer_idx = 0, .expert_idx = 1 };
+    const k2 = ExpertKey{ .layer_idx = 0, .expert_idx = 2 };
+
+    const r0 = try sm.reserve(k0, 0, 4096);
+    const r1 = try sm.reserve(k1, DISK_ALIGN, 4096);
+    try std.testing.expectEqual(@as(usize, 0), sm.freeCount());
+    try std.testing.expectError(error.BackpressureFull, sm.reserve(k2, 2 * DISK_ALIGN, 4096));
+
+    // Illegal jump from reserved -> promoted rejected.
+    try std.testing.expectError(error.InvalidStateTransition, sm.completePromote(r0.slot_idx, r0.generation));
+
+    // Happy path with transient DMA defer retry.
+    try sm.beginRead(r0.slot_idx, r0.generation);
+    try std.testing.expectEqual(@as(usize, 1), sm.inFlightCount());
+    try sm.completeRead(r0.slot_idx, r0.generation, true);
+    try sm.beginPromote(r0.slot_idx, r0.generation);
+    try sm.deferPromote(r0.slot_idx, r0.generation);
+    try std.testing.expectEqual(BounceSlotState.staged_ram, try sm.stateOf(r0.slot_idx));
+    try sm.beginPromote(r0.slot_idx, r0.generation);
+    try sm.completePromote(r0.slot_idx, r0.generation);
+    try std.testing.expectEqual(BounceSlotState.promoted, try sm.stateOf(r0.slot_idx));
+
+    // Pinned eviction rejected; unpin allows clean eviction back to .free.
+    try std.testing.expectError(error.SlotStillPinned, sm.beginEvict(r0.slot_idx, r0.generation));
+    try sm.unpin(r0.slot_idx, r0.generation);
+    try std.testing.expectError(error.PinUnderflow, sm.unpin(r0.slot_idx, r0.generation));
+    try sm.beginEvict(r0.slot_idx, r0.generation);
+    try sm.finishEvict(r0.slot_idx, r0.generation);
+    try std.testing.expectEqual(BounceSlotState.free, try sm.stateOf(r0.slot_idx));
+
+    // Stale generation completion rejected cleanly.
+    try std.testing.expectError(error.StaleGeneration, sm.completeRead(r0.slot_idx, r0.generation, true));
+
+    // Failure recovery path via tryReclaimIdle.
+    try sm.beginRead(r1.slot_idx, r1.generation);
+    try sm.failRead(r1.slot_idx, r1.generation, error.UnexpectedEof);
+    try std.testing.expectError(error.SlotStillPinned, sm.reclaimFailed(r1.slot_idx, r1.generation));
+    try sm.unpin(r1.slot_idx, r1.generation);
+    try std.testing.expectEqual(@as(usize, 1), sm.tryReclaimIdle());
+    try std.testing.expectEqual(@as(usize, 2), sm.freeCount());
+    try std.testing.expectEqual(@as(u64, 1), sm.stats.failures_recovered);
+    try std.testing.expectEqual(@as(u64, 1), sm.stats.promotions_deferred);
+    try std.testing.expectEqual(@as(u64, 1), sm.stats.stale_completions);
+}
+
+test "FlashMoE RecencyFreqScorer, Tideway prefill reservation, and SSD energy/read-bytes telemetry" {
+    const allocator = std.testing.allocator;
+
+    // 1. RecencyFreqScorer prefers frequent entry over equally aged 1-hit scan.
+    const scorer = RecencyFreqScorer{};
+    const s_freq = scorer.score(100, 90, 16, 4096, 100, 4096);
+    const s_cold = scorer.score(100, 90, 1, 4096, 100, 4096);
+    try std.testing.expect(s_freq > s_cold);
+
+    // 2. Opt-in recency_freq mode on AlignedBouncePool protects frequent k0 over slightly newer 1-hit k1.
+    var pool = try AlignedBouncePool.init(allocator, 2, DISK_ALIGN);
+    defer pool.deinit();
+    pool.setEvictionPolicy(.recency_freq, scorer);
+
+    const k0 = ExpertKey{ .layer_idx = 0, .expert_idx = 0 };
+    const k1 = ExpertKey{ .layer_idx = 0, .expert_idx = 1 };
+    const k2 = ExpertKey{ .layer_idx = 0, .expert_idx = 2 };
+
+    const a0 = try pool.acquireForRead(k0, false);
+    try pool.markReady(a0.slot_idx);
+    try pool.unpin(a0.slot_idx);
+    for (0..8) |_| {
+        const h = try pool.acquireForRead(k0, false);
+        try pool.unpin(h.slot_idx);
+    }
+    const a1 = try pool.acquireForRead(k1, false);
+    try pool.markReady(a1.slot_idx);
+    try pool.unpin(a1.slot_idx);
+
+    const a2 = try pool.acquireForRead(k2, false);
+    try std.testing.expectEqual(a1.slot_idx, a2.slot_idx); // k1 evicted, frequent k0 retained!
+    try pool.markReady(a2.slot_idx);
+    try pool.unpin(a2.slot_idx);
+
+    // 3. Tideway phase-aware bounce reservation isolates prefill slot from decode pool.
+    var tpool = try AlignedBouncePool.init(allocator, 3, DISK_ALIGN);
+    defer tpool.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try tpool.reservePrefillSlots(1));
+    try std.testing.expectEqual(@as(usize, 1), tpool.prefillReservedCount());
+    try std.testing.expectEqual(@as(usize, 2), tpool.decodeAvailableCount());
+
+    const pf = try tpool.acquireForPrefillReadAt(k0, 0, 0, false);
+    try std.testing.expect(tpool.slots[pf.slot_idx].prefill_reserved);
+    try tpool.markReady(pf.slot_idx);
+    try tpool.unpin(pf.slot_idx);
+
+    try std.testing.expectEqual(@as(usize, 1), tpool.releaseToDecodePool());
+    try std.testing.expectEqual(@as(usize, 0), tpool.prefillReservedCount());
+    try std.testing.expectEqual(@as(usize, 3), tpool.decodeAvailableCount());
+
+    // 4. HysteresisPrefetchQueue.popBestScored selects higher-score item.
+    var hits = try ColdHitTable.init(allocator, 1, 8, 2);
+    defer hits.deinit();
+    var q = try HysteresisPrefetchQueue.init(4, 2, 0);
+    _ = hits.recordMiss(k0);
+    _ = try q.submitCandidate(&hits, k0, 0, false, false);
+    for (0..6) |_| _ = hits.recordMiss(k1);
+    _ = try q.submitCandidate(&hits, k1, DISK_ALIGN, false, false);
+    const popped = q.popBestScored(scorer, DISK_ALIGN).?;
+    try std.testing.expect(popped.key.eql(k1));
+
+    // 4b. Verify wait-free popBestScored also drains k0 cleanly afterwards.
+    const popped2 = q.popBestScored(scorer, DISK_ALIGN).?;
+    try std.testing.expect(popped2.key.eql(k0));
+    try std.testing.expect(q.isEmpty());
+
+    // 5. SSD read energy & read-bytes telemetry + RAM-first admission guard.
+    var st = BackendStats{};
+    st.recordReadEnergy(1024 * 1024, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
+    st.recordReadEnergy(1024 * 1024, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
+    try std.testing.expectEqual(@as(u64, 2 * 1024 * 1024), st.ssd_read_bytes);
+    try std.testing.expectEqual(@as(u64, 2), st.ssd_read_energy_mj_est);
+    try std.testing.expectEqual(@as(u64, 400), st.ssd_read_energy_uj_rem);
+
+    try std.testing.expect(!shouldAdmitFromSsd(1, 2, 8192, 4096));
+    try std.testing.expect(!shouldAdmitFromSsd(3, 2, 2048, 4096));
+    try std.testing.expect(shouldAdmitFromSsd(2, 2, 4096, 4096));
+}
+
+test "AlignedBouncePool excludes reserved prefill slots from decode cache hits" {
+    const allocator = std.testing.allocator;
+    var pool = try AlignedBouncePool.init(allocator, 2, DISK_ALIGN);
+    defer pool.deinit();
+
+    const k0 = ExpertKey{ .layer_idx = 0, .expert_idx = 0 };
+    const k1 = ExpertKey{ .layer_idx = 0, .expert_idx = 1 };
+
+    // Populate both slots with valid decode entries and unpin them.
+    const a0 = try pool.acquireForRead(k0, false);
+    try pool.markReady(a0.slot_idx);
+    try pool.unpin(a0.slot_idx);
+    const a1 = try pool.acquireForRead(k1, false);
+    try pool.markReady(a1.slot_idx);
+    try pool.unpin(a1.slot_idx);
+
+    // Reserve one slot for prefill (must mark a valid slot since pool has no empty slots).
+    try std.testing.expectEqual(@as(usize, 1), try pool.reservePrefillSlots(1));
+    const reserved_idx = if (pool.slots[a0.slot_idx].prefill_reserved) a0.slot_idx else a1.slot_idx;
+    const reserved_key = pool.slots[reserved_idx].key;
+
+    // Decode lookup for the reserved slot's key must NOT hit or pin the prefill-reserved slot.
+    const dec = try pool.acquireForRead(reserved_key, false);
+    try std.testing.expect(!dec.hit);
+    try std.testing.expect(dec.slot_idx != reserved_idx);
+    try std.testing.expect(!pool.slots[dec.slot_idx].prefill_reserved);
+    try std.testing.expectEqual(@as(u32, 0), pool.slots[reserved_idx].pin_count);
+    try pool.markReady(dec.slot_idx);
+    try pool.unpin(dec.slot_idx);
+
+    // Prefill can still acquire its reserved slot immediately.
+    const pf = try pool.acquireForPrefillReadAt(reserved_key, 0, 0, false);
+    try std.testing.expectEqual(reserved_idx, pf.slot_idx);
+    try std.testing.expect(pf.hit);
+    try pool.unpin(pf.slot_idx);
+}
+
+test "SSD energy telemetry retains exact sub-microjoule fractions across 4 KiB reads" {
+    // 16 * 4 KiB = 64 KiB @ 1200 uJ/MiB = exact 75 uJ (old truncation lost 11 uJ -> 64 uJ).
+    var st = BackendStats{};
+    for (0..16) |_| {
+        st.recordReadEnergy(4096, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
+    }
+    try std.testing.expectEqual(@as(u64, 65536), st.ssd_read_bytes);
+    try std.testing.expectEqual(@as(u64, 0), st.ssd_read_energy_mj_est);
+    try std.testing.expectEqual(@as(u64, 75), st.ssd_read_energy_uj_rem);
+    try std.testing.expectEqual(@as(u64, 0), st.ssd_read_energy_frac_rem);
+
+    // 240 more 4 KiB reads => total 256 * 4 KiB = 1 MiB => exact 1 mJ + 200 uJ.
+    for (0..240) |_| {
+        st.recordReadEnergy(4096, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
+    }
+    try std.testing.expectEqual(@as(u64, 1024 * 1024), st.ssd_read_bytes);
+    try std.testing.expectEqual(@as(u64, 1), st.ssd_read_energy_mj_est);
+    try std.testing.expectEqual(@as(u64, 200), st.ssd_read_energy_uj_rem);
+    try std.testing.expectEqual(@as(u64, 0), st.ssd_read_energy_frac_rem);
+
+    // Verify NvmeExpertSlotRing.recordSsdReadBytes uses identical exact accumulation.
+    const allocator = std.testing.allocator;
+    var p_be = try PosixPreadvBackend.init(false, 8);
+    const pool = try AlignedBouncePool.init(allocator, 2, DISK_ALIGN);
+    const hits = try ColdHitTable.init(allocator, 1, 4, 2);
+    var ring = NvmeExpertSlotRing.init(p_be.backend(), pool, hits);
+    defer ring.deinit();
+    for (0..256) |_| ring.recordSsdReadBytes(4096);
+    try std.testing.expectEqual(@as(u64, 1024 * 1024), ring.ssd_read_bytes);
+    try std.testing.expectEqual(@as(u64, 1), ring.ssd_read_energy_mj_est);
+    try std.testing.expectEqual(@as(u64, 200), ring.ssd_read_energy_uj_rem);
+    try std.testing.expectEqual(@as(u64, 0), ring.ssd_read_energy_frac_rem);
 }

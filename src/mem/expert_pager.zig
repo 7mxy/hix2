@@ -11,6 +11,7 @@ const hi2_v7_loader = @import("../quant/hi2_v7_loader.zig");
 const ggml_quant = @import("../loader/ggml_quant.zig");
 const vpage = @import("vpage.zig");
 const ssd_expert_store = @import("ssd_expert_store.zig");
+const nvme_pager = @import("nvme_pager.zig");
 
 pub const MoeOffloadConfig = struct {
     dev_idx: u32 = 0,
@@ -1546,6 +1547,35 @@ pub fn ExpertPager(comptime Format: type) type {
         pub fn verifySsdExpert(self: *Self, l: usize, eid: usize, dst: []align(vpage.DISK_ALIGN) u8) ![]const u8 {
             const ss = self.ssd_store orelse return error.Unsupported;
             return ss.readExpertVerified(l, eid, dst);
+        }
+
+        pub fn ssdSlotOffset(self: *const Self, l: usize, eid: usize) !u64 {
+            const ss = self.ssd_store orelse return error.Unsupported;
+            return ss.slotOffset(l, eid);
+        }
+
+        /// Opt-in helper submitting a cold expert candidate into a caller-owned
+        /// `nvme_pager.HysteresisPrefetchQueue` without altering default serving paths.
+        pub fn queueColdPrefetchCandidate(
+            self: *const Self,
+            queue: *nvme_pager.HysteresisPrefetchQueue,
+            cold_hits: *nvme_pager.ColdHitTable,
+            layer_idx: usize,
+            eid: u32,
+            is_scan: bool,
+        ) !nvme_pager.EnqueueStatus {
+            if (layer_idx >= self.num_layers or eid >= self.num_experts) return error.OutOfBounds;
+            if (layer_idx > std.math.maxInt(u16) or eid > std.math.maxInt(u16)) return error.OutOfBounds;
+            const ss = self.ssd_store orelse return error.Unsupported;
+            const offset = try ss.slotOffset(layer_idx, eid);
+            const resident = self.isExpertResidentInVram(layer_idx, eid);
+            return queue.submitCandidate(
+                cold_hits,
+                .{ .layer_idx = @intCast(layer_idx), .expert_idx = @intCast(eid) },
+                offset,
+                is_scan,
+                resident,
+            );
         }
 
         pub fn layerVramSlots(self: *const Self, layer_idx: usize) usize {
@@ -3806,6 +3836,21 @@ pub const MoeExpertPager = struct {
 
     pub fn verifySsdExpert(self: *MoeExpertPager, l: usize, eid: usize, dst: []align(vpage.DISK_ALIGN) u8) ![]const u8 {
         return self.core.verifySsdExpert(l, eid, dst);
+    }
+
+    pub fn ssdSlotOffset(self: *const MoeExpertPager, l: usize, eid: usize) !u64 {
+        return self.core.ssdSlotOffset(l, eid);
+    }
+
+    pub fn queueColdPrefetchCandidate(
+        self: *const MoeExpertPager,
+        queue: *nvme_pager.HysteresisPrefetchQueue,
+        cold_hits: *nvme_pager.ColdHitTable,
+        layer_idx: usize,
+        eid: u32,
+        is_scan: bool,
+    ) !nvme_pager.EnqueueStatus {
+        return self.core.queueColdPrefetchCandidate(queue, cold_hits, layer_idx, eid, is_scan);
     }
 };
 
@@ -6419,6 +6464,37 @@ test "MoeExpertPager 3-tier SSD offload VRAM->RAM->SSD->VRAM round-trip and CRC 
     try std.testing.expectEqual(vpage.NONE, pager.core.layers[0].pool.entries[victim_eid].ram_slot);
     try std.testing.expect(pager.core.layers[0].pool.ram_free_len >= ram_free_before);
     try std.testing.expectEqual(vpage.Tier.disk, pager.core.layers[0].pool.entries[victim_eid].tier);
+}
+
+test "MoeExpertPager queueColdPrefetchCandidate rejects pagers without an SSD store" {
+    const allocator = std.testing.allocator;
+    const n_exp: usize = 4;
+    const w13 = try buildTestBlob(allocator, n_exp, 128, 128, 0x311);
+    defer allocator.free(w13);
+    const w2 = try buildTestBlob(allocator, n_exp, 128, 128, 0x422);
+    defer allocator.free(w2);
+
+    const parsed = try Qwen4Format.parseLayerMetas(allocator, .{ .pack = .{ .w13_blobs = &.{w13}, .w2_blobs = &.{w2} } }, 0, n_exp);
+    defer allocator.free(parsed.metas);
+
+    // RAM-only pager (no SSD store): must return error.Unsupported without queueing offset 0.
+    var pager = try MoeExpertPager.initStaged(allocator, null, null, 1, n_exp, &.{parsed.page_bytes}, .{
+        .vram_slots_per_layer = 2,
+        .ram_slots_per_layer = 2,
+        .min_slots_per_layer = 2,
+    });
+    defer pager.deinit();
+    try pager.stageLayer(0, w13, w2);
+    try std.testing.expect(!pager.ssdOffloadActive());
+
+    var hits = try nvme_pager.ColdHitTable.init(allocator, 1, n_exp, 2);
+    defer hits.deinit();
+    var pf_q = try nvme_pager.HysteresisPrefetchQueue.init(4, 2, 0);
+
+    try std.testing.expectError(error.Unsupported, pager.queueColdPrefetchCandidate(&pf_q, &hits, 0, 1, false));
+    try std.testing.expectError(error.Unsupported, pager.queueColdPrefetchCandidate(&pf_q, &hits, 0, 1, false));
+    try std.testing.expect(pf_q.isEmpty());
+    try std.testing.expectEqual(@as(u4, 0), hits.get(.{ .layer_idx = 0, .expert_idx = 1 }));
 }
 
 test "MoeExpertPager SSD offload preserves zero-eager split-graph residency contract" {

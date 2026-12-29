@@ -8,12 +8,18 @@
 //! bus IDs or GPU architecture names.
 //!
 //! Scheduling policy per switch:
-//!   - Urgent lane: `hal.SdmaLane.prefetch` (`SDMA1`) takes precedence over
-//!     `hal.SdmaLane.bulk` (`SDMA0`), including blocking small bulk transfers
-//!     from sneaking ahead of waiting urgent requests.
+//!   - Phase-aware urgent lane (`WorkloadPhase`):
+//!       * `.decode_kv_urgent`  -> `.bulk` (`SDMA0` KV demand fetch) preempts `.prefetch`
+//!       * `.decode_moe_urgent` -> `.prefetch` (`SDMA1` MoE prefetch) preempts `.bulk`
+//!         (preserves legacy `pcie_pacer` default when callers omit phase)
+//!       * `.prefill_balanced`  -> fair alternating arbitration between `.bulk` and `.prefetch`
+//!     Matches `src/mem/vram_arbiter.zig`'s `WorkloadPhase` contract byte-for-byte
+//!     so coordinated callers never suffer `.bulk` vs `.prefetch` priority inversion.
 //!   - Anti-starvation: once `max_consecutive_urgent` urgent grants have been
-//!     issued while bulk traffic is waiting, the next grant is reserved for
-//!     `.bulk`, resetting the streak counter.
+//!     issued while the peer lane is waiting, the next grant is reserved for
+//!     the peer lane, resetting the streak counter.
+//!   - AdaOffload per-socket uplink BW weight scaling (`socket_id`, `uplink_weight_q8`).
+//!   - DMA-Latte optional micro-batch coalescing window (`coalesce_window_ns`).
 //!   - Overflow-safe integer byte/ns math with fractional remainder retention
 //!     and borrow-and-repay deficit accounting for oversized single transfers.
 //!
@@ -28,6 +34,45 @@ pub const DEFAULT_MAX_PEERS: usize = 64;
 pub const DEFAULT_MAX_CONSECUTIVE_URGENT: u32 = 4;
 pub const DEFAULT_UTILIZATION_PCT: u8 = 90;
 pub const DEFAULT_BURST_MS: u64 = 2;
+/// Fixed-point unit for AdaOffload per-socket uplink bandwidth weights (`256 == 1.0x`).
+pub const SOCKET_WEIGHT_Q8_UNIT: u16 = 256;
+pub const SOCKET_WEIGHT_Q8_MIN: u16 = 1;
+pub const SOCKET_WEIGHT_Q8_MAX: u16 = 1024;
+
+/// Shared workload phase matching `src/mem/vram_arbiter.zig:WorkloadPhase` exactly.
+/// Coordinated callers pass the same `WorkloadPhase` to both `PciePacer` and
+/// `SdmaPriorityArbiter` to eliminate `.bulk` vs `.prefetch` priority inversion.
+pub const WorkloadPhase = enum(u8) {
+    /// Decode KV demand-fetch urgent: `.bulk` (SDMA0 KV) preempts `.prefetch` (SDMA1 MoE).
+    decode_kv_urgent = 0,
+    /// Decode MoE expert-miss urgent: `.prefetch` (SDMA1 MoE) preempts `.bulk` (SDMA0 KV).
+    decode_moe_urgent = 1,
+    /// Prefill balanced: fair alternating grants between `.bulk` and `.prefetch`.
+    prefill_balanced = 2,
+
+    /// Returns the urgent lane for this phase, or `null` when balanced/alternating.
+    pub fn urgentLane(self: WorkloadPhase) ?SdmaLane {
+        return switch (self) {
+            .decode_kv_urgent => .bulk,
+            .decode_moe_urgent => .prefetch,
+            .prefill_balanced => null,
+        };
+    }
+
+    /// Returns `true` when both modules share an identical numeric phase tag.
+    pub fn agreesWithTag(self: WorkloadPhase, other_tag: u8) bool {
+        return @backingInt(self) == other_tag;
+    }
+};
+
+/// Scales an uplink byte/sec rate by an AdaOffload Q8 weight (`256 == 1.0x`),
+/// clamping weight to `[1, 1024]` and saturating overflow cleanly.
+pub fn scaleRateByWeightQ8(base_rate_bytes_per_sec: u64, weight_q8: u16) u64 {
+    if (base_rate_bytes_per_sec == 0) return 0;
+    const w: u128 = std.math.clamp(weight_q8, SOCKET_WEIGHT_Q8_MIN, SOCKET_WEIGHT_Q8_MAX);
+    const scaled: u128 = (@as(u128, base_rate_bytes_per_sec) * w) / SOCKET_WEIGHT_Q8_UNIT;
+    return if (scaled > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(scaled);
+}
 
 /// Matches `hal.SdmaLane` (`bulk = 0`, `prefetch = 1`) while keeping this
 /// module standalone-testable without cross-directory imports.
@@ -81,6 +126,10 @@ pub const PeerTopoDesc = struct {
     /// Weakest uplink payload bandwidth along the path to the root port (GB/s, decimal 10^9 B/s).
     /// When `<= 0` or non-finite, the pacer falls back to `config.default_rate_bytes_per_sec`.
     link_bw_gbs: f64 = 0.0,
+    /// CPU socket / NUMA root ID used for AdaOffload per-socket uplink BW scaling.
+    socket_id: u16 = 0,
+    /// Optional per-socket uplink weight in Q8 (`256 == 1.0x`).
+    uplink_weight_q8: u16 = SOCKET_WEIGHT_Q8_UNIT,
 
     pub fn fromLinkInfo(peer_id: u32, info: tp_policy.PcieLinkInfo) PeerTopoDesc {
         return .{
@@ -249,6 +298,7 @@ pub const WaitReason = enum(u8) {
     insufficient_tokens,
     deferred_to_urgent,
     deferred_to_bulk_fairness,
+    coalescing_window,
 };
 
 pub const AcquireDecision = union(enum) {
@@ -284,7 +334,9 @@ pub const SwitchStats = struct {
     bytes_d2h: u64 = 0,
     waits_tokens: u64 = 0,
     waits_urgent_prio: u64 = 0,
+    waits_coalesce: u64 = 0,
     bulk_fairness_grants: u64 = 0,
+    coalesced_flushes: u64 = 0,
 };
 
 pub const PciePacerConfig = struct {
@@ -298,13 +350,20 @@ pub const PciePacerConfig = struct {
     burst_bytes_override: u64 = 0,
     /// Fallback rate in bytes/sec when a peer reports no usable `link_bw_gbs` (`0` = unpaced).
     default_rate_bytes_per_sec: u64 = 0,
-    /// Maximum consecutive urgent (`.prefetch`) grants allowed while `.bulk` is waiting
-    /// before granting one `.bulk` transfer (bounded anti-starvation).
+    /// Maximum consecutive urgent grants allowed while the peer lane is waiting
+    /// before granting one peer transfer (bounded anti-starvation).
     max_consecutive_urgent: u32 = DEFAULT_MAX_CONSECUTIVE_URGENT,
     /// Shared combined H2D+D2H bucket per switch vs independent H2D/D2H buckets.
     duplex_mode: DuplexMode = .shared,
     /// Initial monotonic timestamp in nanoseconds.
     initial_now_ns: u64 = 0,
+    /// Shared workload phase contract matching `vram_arbiter.WorkloadPhase`.
+    /// Defaults to `.decode_moe_urgent` to preserve legacy `pcie_pacer` behavior.
+    workload_phase: WorkloadPhase = .decode_moe_urgent,
+    /// Optional DMA-Latte micro-batch coalescing window in nanoseconds (`0` = disabled).
+    coalesce_window_ns: u64 = 0,
+    /// Minimum accumulated bytes to flush the coalescing window early (`0` = wait window only).
+    coalesce_min_bytes: u64 = 0,
 };
 
 /// Generic zero-alloc per-switch PCIe uplink token-bucket pacer.
@@ -326,11 +385,47 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             UnknownPeer,
         };
 
+        const CoalesceSeenKey = struct {
+            peer_id: u32 = 0,
+            lane: SdmaLane = .bulk,
+            direction: Direction = .h2d,
+            nbytes: u64 = 0,
+            request_id: u64 = 0,
+
+            fn eql(a: @This(), b: @This()) bool {
+                return a.peer_id == b.peer_id and
+                    a.lane == b.lane and
+                    a.direction == b.direction and
+                    a.nbytes == b.nbytes and
+                    a.request_id == b.request_id;
+            }
+        };
+        const MAX_COALESCE_TRACKED: usize = 32;
+        const MAX_COALESCE_READY: usize = MAX_COALESCE_TRACKED * 2;
+        const READY_COALESCE_TTL_MULT: u64 = 4;
+
+        const ReadyCoalesceEntry = struct {
+            key: CoalesceSeenKey = .{},
+            promoted_at_ns: u64 = 0,
+        };
+
         const SwitchEntry = struct {
             key: BucketKey = .{ .switch_id = 0 },
             buckets: [2]TokenBucket = .{ .{}, .{} },
+            base_rate_bytes_per_sec: u64 = 0,
+            socket_id: u16 = 0,
+            socket_weight_q8: u16 = SOCKET_WEIGHT_Q8_UNIT,
             peer_count: u32 = 0,
             consecutive_urgent: u32 = 0,
+            last_balanced_lane: SdmaLane = .prefetch,
+            coalesce_start_ns: ?u64 = null,
+            coalesce_accum_bytes: u64 = 0,
+            coalesce_seen: [MAX_COALESCE_TRACKED]CoalesceSeenKey = @splat(.{}),
+            coalesce_seen_len: usize = 0,
+            /// Keys promoted from a completed coalescing window so every queued
+            /// request releases together instead of re-entering a new window.
+            coalesce_ready: [MAX_COALESCE_READY]ReadyCoalesceEntry = @splat(.{}),
+            coalesce_ready_len: usize = 0,
             stats: SwitchStats = .{},
         };
 
@@ -369,13 +464,17 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             const sw_idx = sw_idx_opt orelse blk: {
                 if (self.switch_count >= max_switches) return error.TooManySwitches;
                 const idx = self.switch_count;
-                const burst = self.resolveBurst(peer_rate);
+                const eff_rate = scaleRateByWeightQ8(peer_rate, peer.uplink_weight_q8);
+                const burst = self.resolveBurst(eff_rate);
                 self.switches[idx] = .{
                     .key = key,
                     .buckets = .{
-                        TokenBucket.initFull(peer_rate, burst, self.cfg.initial_now_ns),
-                        TokenBucket.initFull(peer_rate, burst, self.cfg.initial_now_ns),
+                        TokenBucket.initFull(eff_rate, burst, self.cfg.initial_now_ns),
+                        TokenBucket.initFull(eff_rate, burst, self.cfg.initial_now_ns),
                     },
+                    .base_rate_bytes_per_sec = peer_rate,
+                    .socket_id = peer.socket_id,
+                    .socket_weight_q8 = std.math.clamp(peer.uplink_weight_q8, SOCKET_WEIGHT_Q8_MIN, SOCKET_WEIGHT_Q8_MAX),
                     .peer_count = 0,
                 };
                 self.switch_count += 1;
@@ -385,10 +484,13 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             // Conservative bottleneck: if peers sharing a switch report differing link rates,
             // clamp to the slowest non-zero upstream link rate.
             if (sw_idx_opt != null and peer_rate > 0) {
-                for (&self.switches[sw_idx].buckets) |*b| {
-                    if (b.rate_bytes_per_sec == 0 or peer_rate < b.rate_bytes_per_sec) {
-                        b.rate_bytes_per_sec = peer_rate;
-                        const new_burst = self.resolveBurst(peer_rate);
+                const sw = &self.switches[sw_idx];
+                if (sw.base_rate_bytes_per_sec == 0 or peer_rate < sw.base_rate_bytes_per_sec) {
+                    sw.base_rate_bytes_per_sec = peer_rate;
+                    const eff_rate = scaleRateByWeightQ8(peer_rate, sw.socket_weight_q8);
+                    const new_burst = self.resolveBurst(eff_rate);
+                    for (&sw.buckets) |*b| {
+                        b.rate_bytes_per_sec = eff_rate;
                         b.burst_bytes = new_burst;
                         b.tokens_bytes = @min(b.tokens_bytes, new_burst);
                     }
@@ -445,12 +547,246 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             return self.switches[switch_idx].buckets[self.dirSlot(direction)];
         }
 
-        fn isUrgent(lane: SdmaLane) bool {
-            return lane == .prefetch;
+        pub fn workloadPhase(self: *const Self) WorkloadPhase {
+            return self.cfg.workload_phase;
         }
 
-        fn recordGrant(sw: *SwitchEntry, lane: SdmaLane, direction: Direction, nbytes: u64, fairness_grant: bool) void {
-            if (isUrgent(lane)) {
+        /// Switches the active `WorkloadPhase` and clears per-switch priority streaks
+        /// so stale counters never bias arbitration in the new phase.
+        pub fn setWorkloadPhase(self: *Self, phase: WorkloadPhase) void {
+            if (self.cfg.workload_phase == phase) return;
+            self.cfg.workload_phase = phase;
+            for (0..self.switch_count) |si| {
+                self.switches[si].consecutive_urgent = 0;
+            }
+        }
+
+        /// AdaOffload per-socket uplink bandwidth scaling: applies `weight_q8`
+        /// (`256 == 1.0x`) to every switch attached to `socket_id`. Returns the
+        /// number of switches updated. Prefer `setSocketWeightAt` when a live
+        /// monotonic timestamp is available so elapsed idle time accrues at the old rate.
+        pub fn setSocketWeight(self: *Self, socket_id: u16, weight_q8: u16) usize {
+            return self.setSocketWeightInternal(socket_id, weight_q8, null);
+        }
+
+        /// Timestamped AdaOffload socket weight update: refills each matching
+        /// bucket at its previous rate up to `now_ns` before installing the new
+        /// scaled rate, preventing retroactive rate changes over elapsed time.
+        pub fn setSocketWeightAt(self: *Self, socket_id: u16, weight_q8: u16, now_ns: u64) usize {
+            return self.setSocketWeightInternal(socket_id, weight_q8, now_ns);
+        }
+
+        fn setSocketWeightInternal(self: *Self, socket_id: u16, weight_q8: u16, now_ns_opt: ?u64) usize {
+            const clamped = std.math.clamp(weight_q8, SOCKET_WEIGHT_Q8_MIN, SOCKET_WEIGHT_Q8_MAX);
+            var updated: usize = 0;
+            for (0..self.switch_count) |si| {
+                const sw = &self.switches[si];
+                if (sw.socket_id != socket_id) continue;
+                sw.socket_weight_q8 = clamped;
+                const eff_rate = scaleRateByWeightQ8(sw.base_rate_bytes_per_sec, clamped);
+                const new_burst = self.resolveBurst(eff_rate);
+                for (&sw.buckets) |*b| {
+                    if (now_ns_opt) |now_ns| b.refill(now_ns);
+                    b.rate_bytes_per_sec = eff_rate;
+                    b.burst_bytes = new_burst;
+                    b.tokens_bytes = @min(b.tokens_bytes, new_burst);
+                }
+                updated += 1;
+            }
+            return updated;
+        }
+
+        pub fn effectiveRateForSwitch(self: *const Self, switch_idx: usize) ?u64 {
+            if (switch_idx >= self.switch_count) return null;
+            return self.switches[switch_idx].buckets[0].rate_bytes_per_sec;
+        }
+
+        fn isUrgent(self: *const Self, lane: SdmaLane) bool {
+            const u = self.cfg.workload_phase.urgentLane() orelse return lane == .prefetch;
+            return lane == u;
+        }
+
+        fn findReadyCoalesceKey(sw: *const SwitchEntry, key: CoalesceSeenKey) ?usize {
+            for (sw.coalesce_ready[0..sw.coalesce_ready_len], 0..) |entry, i| {
+                if (entry.key.eql(key)) return i;
+            }
+            return null;
+        }
+
+        fn addReadyCoalesceKey(sw: *SwitchEntry, key: CoalesceSeenKey, promoted_at_ns: u64) void {
+            if (findReadyCoalesceKey(sw, key)) |idx| {
+                sw.coalesce_ready[idx].promoted_at_ns = promoted_at_ns;
+                return;
+            }
+            if (sw.coalesce_ready_len < MAX_COALESCE_READY) {
+                sw.coalesce_ready[sw.coalesce_ready_len] = .{
+                    .key = key,
+                    .promoted_at_ns = promoted_at_ns,
+                };
+                sw.coalesce_ready_len += 1;
+            }
+        }
+
+        fn consumeReadyCoalesceKey(sw: *SwitchEntry, key: CoalesceSeenKey) void {
+            const idx = findReadyCoalesceKey(sw, key) orelse return;
+            sw.coalesce_ready_len -= 1;
+            if (idx < sw.coalesce_ready_len) {
+                sw.coalesce_ready[idx] = sw.coalesce_ready[sw.coalesce_ready_len];
+            }
+        }
+
+        fn pruneExpiredReadyKeys(sw: *SwitchEntry, now_ns: u64, ttl_ns: u64) void {
+            if (ttl_ns == 0) return;
+            var i: usize = 0;
+            while (i < sw.coalesce_ready_len) {
+                const entry = sw.coalesce_ready[i];
+                if (now_ns >= entry.promoted_at_ns and (now_ns - entry.promoted_at_ns) >= ttl_ns) {
+                    sw.coalesce_ready_len -= 1;
+                    if (i < sw.coalesce_ready_len) {
+                        sw.coalesce_ready[i] = sw.coalesce_ready[sw.coalesce_ready_len];
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        fn removeSeenCoalesceKey(sw: *SwitchEntry, key: CoalesceSeenKey) void {
+            var i: usize = 0;
+            while (i < sw.coalesce_seen_len) : (i += 1) {
+                if (sw.coalesce_seen[i].eql(key)) {
+                    sw.coalesce_seen_len -= 1;
+                    if (i < sw.coalesce_seen_len) {
+                        sw.coalesce_seen[i] = sw.coalesce_seen[sw.coalesce_seen_len];
+                    }
+                    if (sw.coalesce_seen_len == 0) {
+                        sw.coalesce_start_ns = null;
+                        sw.coalesce_accum_bytes = 0;
+                    } else {
+                        sw.coalesce_accum_bytes -|= key.nbytes;
+                    }
+                    return;
+                }
+            }
+        }
+
+        /// Cooperatively removes an abandoned/cancelled transfer from both the
+        /// promoted ready set and the active collecting coalescing window.
+        pub fn cancelCoalescedTransfer(
+            self: *Self,
+            peer_id: u32,
+            lane: SdmaLane,
+            direction: Direction,
+            nbytes: u64,
+        ) void {
+            self.cancelCoalescedTransferWithId(peer_id, lane, direction, nbytes, 0);
+        }
+
+        /// Same as `cancelCoalescedTransfer` for callers using explicit `request_id`.
+        pub fn cancelCoalescedTransferWithId(
+            self: *Self,
+            peer_id: u32,
+            lane: SdmaLane,
+            direction: Direction,
+            nbytes: u64,
+            request_id: u64,
+        ) void {
+            const sw_idx = self.findSwitchForPeer(peer_id) orelse return;
+            const sw = &self.switches[sw_idx];
+            const key = CoalesceSeenKey{
+                .peer_id = peer_id,
+                .lane = lane,
+                .direction = direction,
+                .nbytes = nbytes,
+                .request_id = request_id,
+            };
+            consumeReadyCoalesceKey(sw, key);
+            removeSeenCoalesceKey(sw, key);
+        }
+
+        fn readyNeededForSeen(sw: *const SwitchEntry) usize {
+            var need: usize = 0;
+            for (sw.coalesce_seen[0..sw.coalesce_seen_len]) |queued_key| {
+                if (findReadyCoalesceKey(sw, queued_key) == null) need += 1;
+            }
+            return need;
+        }
+
+        /// Atomically promotes all collecting `coalesce_seen` keys into `coalesce_ready`.
+        /// Returns `false` (applying backpressure without dropping any keys) when
+        /// `coalesce_ready` lacks capacity for the batch. Empty windows clear state
+        /// without incrementing `coalesced_flushes`.
+        fn tryFlushCoalesceWindow(sw: *SwitchEntry, now_ns: u64) bool {
+            if (sw.coalesce_seen_len == 0) {
+                sw.coalesce_start_ns = null;
+                sw.coalesce_accum_bytes = 0;
+                return true;
+            }
+            const need = readyNeededForSeen(sw);
+            if (sw.coalesce_ready_len + need > MAX_COALESCE_READY) return false;
+            for (sw.coalesce_seen[0..sw.coalesce_seen_len]) |queued_key| {
+                addReadyCoalesceKey(sw, queued_key, now_ns);
+            }
+            sw.coalesce_start_ns = null;
+            sw.coalesce_accum_bytes = 0;
+            sw.coalesce_seen_len = 0;
+            sw.stats.coalesced_flushes +|= 1;
+            return true;
+        }
+
+        fn seenCoalesceKey(sw: *const SwitchEntry, key: CoalesceSeenKey) bool {
+            for (sw.coalesce_seen[0..sw.coalesce_seen_len]) |existing| {
+                if (existing.eql(key)) return true;
+            }
+            return false;
+        }
+
+        fn trackCoalesceKey(sw: *SwitchEntry, key: CoalesceSeenKey) bool {
+            if (seenCoalesceKey(sw, key)) return false;
+            if (sw.coalesce_seen_len < MAX_COALESCE_TRACKED) {
+                sw.coalesce_seen[sw.coalesce_seen_len] = key;
+                sw.coalesce_seen_len += 1;
+                return true;
+            }
+            // Table is full: do not count untracked keys so polling retries cannot inflate accumulated bytes.
+            return false;
+        }
+
+        fn checkCoalesceWindow(self: *const Self, sw: *SwitchEntry, req_key: CoalesceSeenKey, now_ns: u64) u64 {
+            if (self.cfg.coalesce_window_ns == 0) return 0;
+            const ready_ttl_ns = self.cfg.coalesce_window_ns *| READY_COALESCE_TTL_MULT;
+            pruneExpiredReadyKeys(sw, now_ns, ready_ttl_ns);
+            // Requests promoted from a completed window bypass re-coalescing until granted or expired.
+            if (findReadyCoalesceKey(sw, req_key) != null) return 0;
+            const min_bytes = self.cfg.coalesce_min_bytes;
+            if (min_bytes > 0 and req_key.nbytes >= min_bytes) {
+                if (tryFlushCoalesceWindow(sw, now_ns)) return 0;
+                const el: u64 = if (sw.coalesce_start_ns) |st| (if (now_ns > st) now_ns - st else 0) else 0;
+                return @max(@as(u64, 1), self.cfg.coalesce_window_ns -| el);
+            }
+            const t0 = sw.coalesce_start_ns orelse {
+                sw.coalesce_start_ns = now_ns;
+                sw.coalesce_seen_len = 0;
+                _ = trackCoalesceKey(sw, req_key);
+                sw.coalesce_accum_bytes = req_key.nbytes;
+                return self.cfg.coalesce_window_ns;
+            };
+            const is_new = trackCoalesceKey(sw, req_key);
+            if (is_new) {
+                sw.coalesce_accum_bytes +|= req_key.nbytes;
+            }
+            const elapsed: u64 = if (now_ns > t0) now_ns - t0 else 0;
+            const hit_bytes = min_bytes > 0 and sw.coalesce_accum_bytes >= min_bytes;
+            if (hit_bytes or elapsed >= self.cfg.coalesce_window_ns) {
+                if (tryFlushCoalesceWindow(sw, now_ns)) return 0;
+                // Ready set is full: keep both ready and collecting sets intact until drained or TTL expires.
+                return @max(@as(u64, 1), self.cfg.coalesce_window_ns -| elapsed);
+            }
+            return self.cfg.coalesce_window_ns - elapsed;
+        }
+
+        fn recordGrant(self: *const Self, sw: *SwitchEntry, lane: SdmaLane, direction: Direction, nbytes: u64, fairness_grant: bool) void {
+            if (self.isUrgent(lane)) {
                 sw.stats.grants_urgent +|= 1;
                 sw.stats.bytes_urgent +|= nbytes;
             } else {
@@ -472,12 +808,12 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
 
         /// Attempt to acquire uplink budget for one transfer on `peer_id`'s switch.
         ///
-        /// Pass `peer_lane_waiting = true` when the opposite lane also has a
-        /// transfer queued on the same switch so priority + anti-starvation apply:
-        ///   - `.prefetch` (urgent) takes precedence while
-        ///     `consecutive_urgent < max_consecutive_urgent`.
-        ///   - `.bulk` is guaranteed a grant once
-        ///     `consecutive_urgent >= max_consecutive_urgent`.
+        /// Pass `other_lane_waiting = true` when the opposite lane also has a
+        /// transfer queued on the same switch so phase priority + anti-starvation apply:
+        ///   - In `.decode_moe_urgent` / `.decode_kv_urgent`, the phase's urgent lane
+        ///     takes precedence while `consecutive_urgent < max_consecutive_urgent`.
+        ///   - In `.prefill_balanced`, `.bulk` and `.prefetch` strictly alternate when
+        ///     both are waiting.
         pub fn tryAcquire(
             self: *Self,
             peer_id: u32,
@@ -487,6 +823,22 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             now_ns: u64,
             other_lane_waiting: bool,
         ) Error!AcquireDecision {
+            return self.tryAcquireWithId(peer_id, lane, direction, nbytes, now_ns, other_lane_waiting, 0);
+        }
+
+        /// Identical to `tryAcquire` but accepts an explicit `request_id` so two
+        /// distinct equal-sized transfers from the same peer count separately in
+        /// the coalescing window while retries of the same ID count only once.
+        pub fn tryAcquireWithId(
+            self: *Self,
+            peer_id: u32,
+            lane: SdmaLane,
+            direction: Direction,
+            nbytes: u64,
+            now_ns: u64,
+            other_lane_waiting: bool,
+            request_id: u64,
+        ) Error!AcquireDecision {
             const sw_idx = self.findSwitchForPeer(peer_id) orelse return error.UnknownPeer;
             const sw = &self.switches[sw_idx];
             const b_idx = self.dirSlot(direction);
@@ -494,24 +846,56 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
 
             bucket.refill(now_ns);
 
-            const urgent = isUrgent(lane);
+            const balanced = self.cfg.workload_phase == .prefill_balanced;
+            const urgent = self.isUrgent(lane);
             const max_u = self.cfg.max_consecutive_urgent;
 
-            if (!urgent and other_lane_waiting and sw.consecutive_urgent < max_u) {
-                sw.stats.waits_urgent_prio +|= 1;
-                return .{ .wait = .{
-                    .switch_idx = sw_idx,
-                    .reason = .deferred_to_urgent,
-                    .wait_ns = 0,
-                } };
+            if (balanced) {
+                if (other_lane_waiting and sw.last_balanced_lane == lane) {
+                    return .{ .wait = .{
+                        .switch_idx = sw_idx,
+                        .reason = if (lane == .bulk) .deferred_to_urgent else .deferred_to_bulk_fairness,
+                        .wait_ns = 0,
+                    } };
+                }
+            } else {
+                if (!urgent and other_lane_waiting and sw.consecutive_urgent < max_u) {
+                    sw.stats.waits_urgent_prio +|= 1;
+                    return .{ .wait = .{
+                        .switch_idx = sw_idx,
+                        .reason = .deferred_to_urgent,
+                        .wait_ns = 0,
+                    } };
+                }
+
+                if (urgent and other_lane_waiting and max_u > 0 and sw.consecutive_urgent >= max_u) {
+                    return .{ .wait = .{
+                        .switch_idx = sw_idx,
+                        .reason = .deferred_to_bulk_fairness,
+                        .wait_ns = 0,
+                    } };
+                }
             }
 
-            if (urgent and other_lane_waiting and max_u > 0 and sw.consecutive_urgent >= max_u) {
-                return .{ .wait = .{
-                    .switch_idx = sw_idx,
-                    .reason = .deferred_to_bulk_fairness,
-                    .wait_ns = 0,
-                } };
+            var coal_key_opt: ?CoalesceSeenKey = null;
+            if (urgent and self.cfg.coalesce_window_ns > 0) {
+                const req_key = CoalesceSeenKey{
+                    .peer_id = peer_id,
+                    .lane = lane,
+                    .direction = direction,
+                    .nbytes = nbytes,
+                    .request_id = request_id,
+                };
+                coal_key_opt = req_key;
+                const coal_wait = self.checkCoalesceWindow(sw, req_key, now_ns);
+                if (coal_wait > 0) {
+                    sw.stats.waits_coalesce +|= 1;
+                    return .{ .wait = .{
+                        .switch_idx = sw_idx,
+                        .reason = .coalescing_window,
+                        .wait_ns = coal_wait,
+                    } };
+                }
             }
 
             const wait_ns = bucket.checkWaitNs(nbytes);
@@ -524,10 +908,16 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                 } };
             }
 
+            if (coal_key_opt) |ck| {
+                consumeReadyCoalesceKey(sw, ck);
+            }
             bucket.consume(nbytes);
 
             var fairness_grant = false;
-            if (urgent) {
+            if (balanced) {
+                sw.last_balanced_lane = lane;
+                sw.consecutive_urgent = 0;
+            } else if (urgent) {
                 if (other_lane_waiting) {
                     sw.consecutive_urgent +|= 1;
                 } else {
@@ -538,7 +928,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                 sw.consecutive_urgent = 0;
             }
 
-            recordGrant(sw, lane, direction, nbytes, fairness_grant);
+            self.recordGrant(sw, lane, direction, nbytes, fairness_grant);
 
             return .{ .granted = .{
                 .switch_idx = sw_idx,
@@ -550,9 +940,9 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
         }
 
         /// Select and grant the next eligible request on `switch_idx` from a batch
-        /// of pending requests. Preserves strict urgent (`.prefetch`) priority
-        /// without head-of-line inversion, enforces bounded `.bulk` anti-starvation,
-        /// and never touches other switches.
+        /// of pending requests. Honors `cfg.workload_phase` strictly, prevents
+        /// head-of-line inversion, enforces bounded anti-starvation, and never
+        /// touches other switches.
         pub fn pickNextGrant(
             self: *Self,
             switch_idx: usize,
@@ -568,6 +958,61 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                 sw.buckets[1].refill(now_ns);
             }
 
+            if (self.cfg.workload_phase == .prefill_balanced) {
+                var first_bulk_ready: ?usize = null;
+                var first_pref_ready: ?usize = null;
+                for (requests, 0..) |req, idx| {
+                    const req_sw = self.findSwitchForPeer(req.peer_id) orelse continue;
+                    if (req_sw != switch_idx) continue;
+                    const bucket = &sw.buckets[self.dirSlot(req.direction)];
+                    const token_ready = bucket.checkWaitNs(req.nbytes) == 0;
+                    var coal_ready = true;
+                    if (self.isUrgent(req.lane) and self.cfg.coalesce_window_ns > 0) {
+                        const req_key = CoalesceSeenKey{
+                            .peer_id = req.peer_id,
+                            .lane = req.lane,
+                            .direction = req.direction,
+                            .nbytes = req.nbytes,
+                            .request_id = @as(u64, idx) + 1,
+                        };
+                        if (self.checkCoalesceWindow(sw, req_key, now_ns) > 0) {
+                            coal_ready = false;
+                            sw.stats.waits_coalesce +|= 1;
+                        }
+                    }
+                    if (!token_ready or !coal_ready) continue;
+                    if (req.lane == .bulk) {
+                        if (first_bulk_ready == null) first_bulk_ready = idx;
+                    } else {
+                        if (first_pref_ready == null) first_pref_ready = idx;
+                    }
+                }
+                const prefer_bulk = sw.last_balanced_lane == .prefetch;
+                const chosen = if (prefer_bulk)
+                    first_bulk_ready orelse first_pref_ready
+                else
+                    first_pref_ready orelse first_bulk_ready;
+                const ci = chosen orelse {
+                    sw.stats.waits_tokens +|= 1;
+                    return null;
+                };
+                const req = requests[ci];
+                if (self.isUrgent(req.lane) and self.cfg.coalesce_window_ns > 0) {
+                    consumeReadyCoalesceKey(sw, .{
+                        .peer_id = req.peer_id,
+                        .lane = req.lane,
+                        .direction = req.direction,
+                        .nbytes = req.nbytes,
+                        .request_id = @as(u64, ci) + 1,
+                    });
+                }
+                sw.buckets[self.dirSlot(req.direction)].consume(req.nbytes);
+                sw.last_balanced_lane = req.lane;
+                sw.consecutive_urgent = 0;
+                self.recordGrant(sw, req.lane, req.direction, req.nbytes, false);
+                return ci;
+            }
+
             var first_urgent_any: ?usize = null;
             var first_urgent_ready: ?usize = null;
             var first_bulk_ready: ?usize = null;
@@ -580,9 +1025,23 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                 const bucket = &sw.buckets[self.dirSlot(req.direction)];
                 const ready = bucket.checkWaitNs(req.nbytes) == 0;
 
-                if (isUrgent(req.lane)) {
+                if (self.isUrgent(req.lane)) {
                     if (first_urgent_any == null) first_urgent_any = idx;
-                    if (ready and first_urgent_ready == null) first_urgent_ready = idx;
+                    var coal_ready = true;
+                    if (self.cfg.coalesce_window_ns > 0) {
+                        const req_key = CoalesceSeenKey{
+                            .peer_id = req.peer_id,
+                            .lane = req.lane,
+                            .direction = req.direction,
+                            .nbytes = req.nbytes,
+                            .request_id = @as(u64, idx) + 1,
+                        };
+                        if (self.checkCoalesceWindow(sw, req_key, now_ns) > 0) {
+                            coal_ready = false;
+                            sw.stats.waits_coalesce +|= 1;
+                        }
+                    }
+                    if (ready and coal_ready and first_urgent_ready == null) first_urgent_ready = idx;
                 } else {
                     any_bulk_waiting = true;
                     if (ready and first_bulk_ready == null) first_bulk_ready = idx;
@@ -601,8 +1060,6 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                     chosen_opt = bi;
                     fairness_grant = true;
                 } else if (first_urgent_ready) |ui| {
-                    // Wait for bulk if bulk is still token-starved; do not emit another urgent
-                    // ahead of the anti-starvation turn.
                     _ = ui;
                     sw.stats.waits_tokens +|= 1;
                     return null;
@@ -610,8 +1067,6 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             } else if (first_urgent_ready) |ui| {
                 chosen_opt = ui;
             } else if (has_urgent) {
-                // Head-of-line guard: do not let a small bulk transfer drain tokens
-                // while an urgent transfer on the same switch is waiting for refill.
                 if (any_bulk_waiting) sw.stats.waits_urgent_prio +|= 1;
                 return null;
             } else if (first_bulk_ready) |bi| {
@@ -624,10 +1079,19 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             };
 
             const req = requests[chosen];
+            if (self.isUrgent(req.lane) and self.cfg.coalesce_window_ns > 0) {
+                consumeReadyCoalesceKey(sw, .{
+                    .peer_id = req.peer_id,
+                    .lane = req.lane,
+                    .direction = req.direction,
+                    .nbytes = req.nbytes,
+                    .request_id = @as(u64, chosen) + 1,
+                });
+            }
             const bucket = &sw.buckets[self.dirSlot(req.direction)];
             bucket.consume(req.nbytes);
 
-            if (isUrgent(req.lane)) {
+            if (self.isUrgent(req.lane)) {
                 if (any_bulk_waiting) {
                     sw.consecutive_urgent +|= 1;
                 } else {
@@ -637,7 +1101,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                 sw.consecutive_urgent = 0;
             }
 
-            recordGrant(sw, req.lane, req.direction, req.nbytes, fairness_grant);
+            self.recordGrant(sw, req.lane, req.direction, req.nbytes, fairness_grant);
             return chosen;
         }
     };
@@ -855,4 +1319,430 @@ test "PciePacer per_direction duplex mode paces H2D and D2H independently" {
     const st = pacer.snapshotSwitchStats(0).?;
     try std.testing.expectEqual(@as(u64, 64 * 1024), st.bytes_h2d);
     try std.testing.expectEqual(@as(u64, 64 * 1024), st.bytes_d2h);
+}
+
+test "PciePacer WorkloadPhase resolves bulk vs prefetch priority inversion and balances prefill" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xF001, .link_bw_gbs = 20.0 },
+        .{ .peer_id = 1, .pcie_switch_id = 0xF001, .link_bw_gbs = 20.0 },
+    };
+    const batch = [_]PendingRequest{
+        .{ .peer_id = 0, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+        .{ .peer_id = 1, .lane = .bulk, .direction = .d2h, .nbytes = 4096 },
+    };
+
+    // decode_kv_urgent: .bulk wins (matching vram_arbiter default!).
+    var pacer = try PciePacer.init(.{
+        .workload_phase = .decode_kv_urgent,
+        .max_consecutive_urgent = 2,
+        .burst_bytes_override = 1024 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+    try std.testing.expectEqual(@as(?SdmaLane, .bulk), pacer.workloadPhase().urgentLane());
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &batch, 0));
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &batch, 0));
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, &batch, 0));
+
+    // decode_moe_urgent: .prefetch wins.
+    pacer.setWorkloadPhase(.decode_moe_urgent);
+    try std.testing.expectEqual(@as(?SdmaLane, .prefetch), pacer.workloadPhase().urgentLane());
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, &batch, 0));
+
+    // prefill_balanced: strictly alternates .bulk and .prefetch.
+    pacer.setWorkloadPhase(.prefill_balanced);
+    try std.testing.expect(pacer.workloadPhase().urgentLane() == null);
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &batch, 0));
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, &batch, 0));
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &batch, 0));
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, &batch, 0));
+}
+
+test "PciePacer AdaOffload socket weight scaling and DMA-Latte coalescing window" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAA01, .link_bw_gbs = 20.0, .socket_id = 0 },
+        .{ .peer_id = 1, .pcie_switch_id = 0xBB02, .link_bw_gbs = 20.0, .socket_id = 1 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 50_000,
+        .coalesce_min_bytes = 16 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    const base_r0 = pacer.effectiveRateForSwitch(0).?;
+    const base_r1 = pacer.effectiveRateForSwitch(1).?;
+    try std.testing.expectEqual(base_r0, base_r1);
+    try std.testing.expectEqual(@as(usize, 1), pacer.setSocketWeight(0, 128)); // 0.5x on socket 0
+    try std.testing.expectEqual(base_r0 / 2, pacer.effectiveRateForSwitch(0).?);
+    try std.testing.expectEqual(base_r1, pacer.effectiveRateForSwitch(1).?);
+
+    // Small urgent transfer waits for DMA-Latte coalescing window until distinct bytes or time threshold hits.
+    const w1 = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 10_000, false);
+    try std.testing.expect(w1 == .wait);
+    try std.testing.expectEqual(WaitReason.coalescing_window, w1.wait.reason);
+    try std.testing.expectEqual(@as(u64, 50_000), w1.wait.wait_ns);
+
+    // Retrying the exact same queued transfer 4 times MUST NOT double-count bytes or open the window early.
+    for ([_]u64{ 15_000, 20_000, 25_000, 30_000 }) |ts| {
+        const wr = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, ts, false);
+        try std.testing.expect(wr == .wait);
+        try std.testing.expectEqual(WaitReason.coalescing_window, wr.wait.reason);
+        try std.testing.expectEqual(@as(u64, 60_000 - ts), wr.wait.wait_ns);
+    }
+
+    // A second distinct 4 KiB transfer (request_id=2) brings total to 8 KiB (< 16 KiB) -> still waiting.
+    const w2 = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 4096, 32_000, false, 2);
+    try std.testing.expect(w2 == .wait);
+    try std.testing.expectEqual(WaitReason.coalescing_window, w2.wait.reason);
+
+    // A distinct 8 KiB transfer brings total to 16 KiB -> flushes immediately.
+    const g1 = try pacer.tryAcquire(0, .prefetch, .h2d, 8192, 35_000, false);
+    try std.testing.expect(g1 == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Previously waited keys in that completed batch MUST all release together without opening a new window.
+    const gw1 = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 36_000, false);
+    try std.testing.expect(gw1 == .granted);
+    const gw2 = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 4096, 36_000, false, 2);
+    try std.testing.expect(gw2 == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // A brand-new unrelated key after the batch drains starts a fresh coalescing window.
+    const w_next = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 4096, 37_000, false, 3);
+    try std.testing.expect(w_next == .wait);
+    try std.testing.expectEqual(WaitReason.coalescing_window, w_next.wait.reason);
+}
+
+test "PciePacer honors time-only coalescing window when coalesce_min_bytes == 0" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xCC03, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 25_000,
+        .coalesce_min_bytes = 0,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    const w0 = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 10_000, false);
+    try std.testing.expect(w0 == .wait);
+    try std.testing.expectEqual(WaitReason.coalescing_window, w0.wait.reason);
+    try std.testing.expectEqual(@as(u64, 25_000), w0.wait.wait_ns);
+
+    // Still inside 25 us window -> stays queued even for larger transfers (no byte threshold).
+    const w1 = try pacer.tryAcquire(0, .prefetch, .h2d, 64 * 1024, 25_000, false);
+    try std.testing.expect(w1 == .wait);
+    try std.testing.expectEqual(WaitReason.coalescing_window, w1.wait.reason);
+    try std.testing.expectEqual(@as(u64, 10_000), w1.wait.wait_ns);
+
+    // Window expires at t = 35_000 -> grants immediately.
+    const g0 = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 35_000, false);
+    try std.testing.expect(g0 == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer stops counting untracked retries after 32-key coalescing table fills" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xDD04, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 100_000,
+        .coalesce_min_bytes = 64 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    // Fill all 32 tracked key slots with distinct 1 KiB transfers (32 KiB < 64 KiB threshold).
+    for (1..33) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 1000, false, @intCast(rid));
+        try std.testing.expect(w == .wait);
+        try std.testing.expectEqual(WaitReason.coalescing_window, w.wait.reason);
+    }
+
+    // Repeated retries of an unseen 33rd 1 KiB request must NOT inflate accumulated bytes or flush early.
+    for (0..40) |i| {
+        const ts: u64 = 2000 + @as(u64, i) * 1000;
+        const wr = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, ts, false, 999);
+        try std.testing.expect(wr == .wait);
+        try std.testing.expectEqual(WaitReason.coalescing_window, wr.wait.reason);
+    }
+    try std.testing.expectEqual(@as(u64, 0), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Advancing past the window timeout still flushes cleanly.
+    const g = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 101_000, false, 999);
+    try std.testing.expect(g == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // All 32 waited keys from the completed window release together without starting a new window.
+    for (1..33) |rid| {
+        const gr = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 101_500, false, @intCast(rid));
+        try std.testing.expect(gr == .granted);
+    }
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer releases entire waited batch together when time-only window opens and preserves ready keys on token wait" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xEE05, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 8192,
+        .coalesce_window_ns = 20_000,
+        .coalesce_min_bytes = 0,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    // Queue 3 distinct 4 KiB requests inside the time-only window.
+    for ([_]u64{ 10, 11, 12 }) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 4096, 1000, false, rid);
+        try std.testing.expect(w == .wait);
+        try std.testing.expectEqual(WaitReason.coalescing_window, w.wait.reason);
+    }
+
+    // Timeout opens window on rid=10 (consumes 4K of 8K burst); rid=11 consumes remaining 4K.
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 4096, 21_000, false, 10)) == .granted);
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 4096, 21_000, false, 11)) == .granted);
+
+    // rid=12 hits insufficient_tokens (NOT coalescing_window!) and remains ready for retry after refill.
+    const wt = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 4096, 21_000, false, 12);
+    try std.testing.expect(wt == .wait);
+    try std.testing.expectEqual(WaitReason.insufficient_tokens, wt.wait.reason);
+
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 4096, 21_000 + wt.wait.wait_ns, false, 12)) == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer backpressures third 32-key window without dropping any of 64 undrained ready keys" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xFF06, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 10_000,
+        .coalesce_min_bytes = 32 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    // Window 1: 32 distinct 1 KiB keys -> flush #1 leaves 32 ready keys undrained.
+    for (1..32) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 1000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 1000, false, 32)) == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Window 2: 32 more distinct 1 KiB keys -> flush #2 leaves 31+31 = 62 ready keys undrained.
+    // On window 3's trigger, readyNeededForSeen = 32 and 62 + 32 > 64 => backpressure without dropping keys.
+    for (101..132) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 2000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 2000, false, 132)) == .granted);
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Window 3: 32 more distinct 1 KiB keys (201..232) hit the 32 KiB threshold while 62 ready keys are undrained.
+    for (201..232) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 3000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    const bp = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 3000, false, 232);
+    try std.testing.expect(bp == .wait and bp.wait.reason == .coalescing_window);
+    try std.testing.expect(bp.wait.wait_ns > 0);
+    // Flush count did NOT advance because ready table lacked room.
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // All 62 undrained ready keys from windows 1 and 2 MUST still release immediately!
+    for (1..32) |rid| {
+        try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 4000, false, @intCast(rid))) == .granted);
+    }
+    for (101..132) |rid| {
+        try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 4000, false, @intCast(rid))) == .granted);
+    }
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Now ready table is empty: retrying window 3's trigger flushes all 32 keys cleanly.
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 5000, false, 232)) == .granted);
+    try std.testing.expectEqual(@as(u64, 3), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+    for (201..232) |rid| {
+        try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 5500, false, @intCast(rid))) == .granted);
+    }
+    try std.testing.expectEqual(@as(u64, 3), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer expires 64 abandoned promoted keys and supports cancelCoalescedTransfer" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAB07, .link_bw_gbs = 20.0 },
+    };
+    const win_ns: u64 = 10_000;
+    const ttl_ns: u64 = win_ns * 4;
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = win_ns,
+        .coalesce_min_bytes = 64 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    // Fill all 64 ready slots via two 32-key batches flushed by oversized triggers (and abandon them).
+    for (1..33) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 1000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 64 * 1024, 1000, false, 900)) == .granted);
+
+    for (101..133) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 2000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 64 * 1024, 2000, false, 901)) == .granted);
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+    try std.testing.expectEqual(@as(usize, 64), pacer.switches[0].coalesce_ready_len);
+
+    // Window 3 (32 keys) is backpressured while all 64 abandoned keys are still unexpired.
+    for (201..233) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 3000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    const blocked = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 64 * 1024, 3000, false, 902);
+    try std.testing.expect(blocked == .wait and blocked.wait.reason == .coalescing_window);
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Advancing past ready_ttl_ns (4 * win_ns) expires abandoned keys so Window 3 flushes cleanly.
+    const t_expire: u64 = 2000 + ttl_ns;
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, t_expire, false, 232)) == .granted);
+    try std.testing.expectEqual(@as(u64, 3), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+    try std.testing.expectEqual(@as(usize, 31), pacer.switches[0].coalesce_ready_len);
+
+    // Explicit cooperative cancel immediately frees a ready slot and resets an emptied collecting window.
+    pacer.cancelCoalescedTransferWithId(0, .prefetch, .h2d, 1024, 201);
+    try std.testing.expectEqual(@as(usize, 30), pacer.switches[0].coalesce_ready_len);
+
+    const wc = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, t_expire + 100, false);
+    try std.testing.expect(wc == .wait and wc.wait.reason == .coalescing_window);
+    try std.testing.expectEqual(@as(usize, 1), pacer.switches[0].coalesce_seen_len);
+    pacer.cancelCoalescedTransfer(0, .prefetch, .h2d, 4096);
+    try std.testing.expectEqual(@as(usize, 0), pacer.switches[0].coalesce_seen_len);
+    try std.testing.expect(pacer.switches[0].coalesce_start_ns == null);
+    try std.testing.expectEqual(@as(u64, 0), pacer.switches[0].coalesce_accum_bytes);
+}
+
+test "PciePacer does not count empty window oversized request as a coalesced flush" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAC08, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 20_000,
+        .coalesce_min_bytes = 16 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    // Standalone request >= coalesce_min_bytes with no collecting window must NOT increment coalesced_flushes.
+    try std.testing.expect((try pacer.tryAcquire(0, .prefetch, .h2d, 32 * 1024, 1000, false)) == .granted);
+    try std.testing.expectEqual(@as(u64, 0), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Enqueue a small request so the collecting window is non-empty, then send an oversized request -> flush #1.
+    const w = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 2000, false);
+    try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    try std.testing.expect((try pacer.tryAcquire(0, .prefetch, .h2d, 32 * 1024, 2500, false)) == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // The waited 4 KiB request releases immediately from coalesce_ready.
+    try std.testing.expect((try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 2600, false)) == .granted);
+    // Another standalone oversized request on an empty window still leaves coalesced_flushes at 1.
+    try std.testing.expect((try pacer.tryAcquire(0, .prefetch, .h2d, 32 * 1024, 3000, false)) == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer setSocketWeightAt refills elapsed time at old rate before switching rates" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAD09, .link_bw_gbs = 0.0, .socket_id = 0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .default_rate_bytes_per_sec = 1000,
+        .burst_bytes_override = 1000,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    // Drain full 1000 B burst at t = 0.
+    try std.testing.expect((try pacer.tryAcquire(0, .prefetch, .h2d, 1000, 0, false)) == .granted);
+    try std.testing.expectEqual(@as(u64, 0), pacer.snapshotBucket(0, .h2d).?.tokens_bytes);
+
+    // At t = 500 ms, halve socket 0 weight (1000 B/s -> 500 B/s).
+    // Elapsed 500 ms must accrue 500 B at the OLD rate, NOT 250 B at the new rate.
+    try std.testing.expectEqual(@as(usize, 1), pacer.setSocketWeightAt(0, 128, 500_000_000));
+    try std.testing.expectEqual(@as(u64, 500), pacer.snapshotBucket(0, .h2d).?.tokens_bytes);
+    try std.testing.expectEqual(@as(u64, 500), pacer.effectiveRateForSwitch(0).?);
+
+    // Next 500 ms (to t = 1000 ms) must accrue +250 B at the NEW 500 B/s rate => 750 B total.
+    var b = pacer.snapshotBucket(0, .h2d).?;
+    b.refill(1_000_000_000);
+    try std.testing.expectEqual(@as(u64, 750), b.tokens_bytes);
+}
+
+test "PciePacer pickNextGrant enforces DMA-Latte coalescing wait and flush" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAE0A, .link_bw_gbs = 20.0 },
+        .{ .peer_id = 1, .pcie_switch_id = 0xAE0A, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 20_000,
+        .coalesce_min_bytes = 8192,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    const single = [_]PendingRequest{
+        .{ .peer_id = 0, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+    };
+    // Single 4 KiB urgent request must wait inside the coalescing window (no double-counting on retry).
+    try std.testing.expectEqual(@as(?usize, null), pacer.pickNextGrant(0, &single, 1000));
+    try std.testing.expectEqual(@as(?usize, null), pacer.pickNextGrant(0, &single, 5000));
+    try std.testing.expectEqual(@as(u64, 0), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.waits_coalesce);
+
+    // Adding a second distinct 4 KiB peer request reaches 8 KiB, flushing both and granting index 1.
+    const pair = [_]PendingRequest{
+        .{ .peer_id = 0, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+        .{ .peer_id = 1, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+    };
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &pair, 6000));
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Previously waited peer 0 request releases immediately from coalesce_ready without a new flush.
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, &single, 6500));
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer pickNextGrant coalesces identical duplicate urgent candidates distinctly" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAF0B, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 20_000,
+        .coalesce_min_bytes = 8192,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    const dups = [_]PendingRequest{
+        .{ .peer_id = 0, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+        .{ .peer_id = 0, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+    };
+    // Both distinct 4 KiB candidates count toward the 8 KiB threshold -> flushes once and grants idx 1.
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &dups, 1000));
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Remaining duplicate releases immediately from coalesce_ready without starting a new window.
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, dups[0..1], 1500));
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
 }

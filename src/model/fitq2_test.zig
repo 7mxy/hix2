@@ -2317,9 +2317,8 @@ pub fn runTestDeepSeekFitq2Expert(
             if (!pass) return error.VerificationFailed;
         }
     }
-    if (kernels.clamped_swiglu_quant_a8_blk128 != null) {
-        try testDeepSeekFitq2RoutedExpert(allocator, io, device, q, sig, &arena, hsaco_dir, mem_kind, &opened.mc, src, kernels, gate_up, down, out);
-    }
+    if (kernels.clamped_swiglu_quant_a8_blk128 == null) return error.MissingFitq2ClampedSwiglu;
+    try testDeepSeekFitq2RoutedExpert(allocator, io, device, q, sig, &arena, hsaco_dir, mem_kind, &opened.mc, src, kernels, gate_up, down, out);
     const ev_delta = ebpf_monitor.readKfdEvictedMs() -| ev_start;
     try out.print("[DS4.1 FITQ2] kfd_evicted_ms_delta={d} ms\n", .{ev_delta});
     try out.flush();

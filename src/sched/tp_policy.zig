@@ -35,6 +35,267 @@ pub fn validateTpWorld(world: u32) TpPlanError!void {
     if (world == 0 or world > MAX_TP_WORLD) return error.InvalidTpWorld;
 }
 
+pub fn isPowerOfTwoWorld(world: u32) bool {
+    return world > 0 and (world & (world - 1)) == 0;
+}
+
+/// Returns true for valid non-power-of-2 multi-GPU worlds (`3, 5, 6, 7`).
+pub fn isNonPowerOfTwoWorld(world: u32) bool {
+    return world >= 3 and world <= MAX_TP_WORLD and !isPowerOfTwoWorld(world);
+}
+
+pub const CollectiveTopology = enum {
+    single_gpu,
+    pairwise_bar,
+    all_to_all_bar,
+    p2p_ring_fallback,
+};
+
+pub const RingEdge = struct {
+    src_rank: u32 = 0,
+    dst_rank: u32 = 0,
+    p2p_direct: bool = false,
+    bw_gbs: f64 = 0.0,
+};
+
+/// Deterministic ring ordering and fallback metadata for non-power-of-2
+/// (`TP=3/5/6/7`), cross-switch, or partial-P2P topologies.
+pub const RingFallbackPlan = struct {
+    world: u32 = 1,
+    is_non_pow2: bool = false,
+    topology: CollectiveTopology = .single_gpu,
+    use_ring_fallback: bool = false,
+    require_host_mailbox: bool = false,
+    cross_switch_hops: u32 = 0,
+    ring_order: [MAX_TP_WORLD]u32 = @splat(0),
+    edges: [MAX_TP_WORLD]RingEdge = @splat(.{}),
+    bottleneck_bw_gbs: f64 = 0.0,
+
+    pub fn orderSlice(self: *const RingFallbackPlan) []const u32 {
+        return self.ring_order[0..self.world];
+    }
+
+    pub fn edgesSlice(self: *const RingFallbackPlan) []const RingEdge {
+        if (self.world <= 1) return &.{};
+        return self.edges[0..self.world];
+    }
+
+    pub fn nextRank(self: *const RingFallbackPlan, rank: u32) TpPlanError!u32 {
+        if (rank >= self.world) return error.InvalidTpRank;
+        for (self.ring_order[0..self.world], 0..) |r, idx| {
+            if (r == rank) return self.ring_order[(idx + 1) % self.world];
+        }
+        return error.InvalidTpRank;
+    }
+
+    pub fn prevRank(self: *const RingFallbackPlan, rank: u32) TpPlanError!u32 {
+        if (rank >= self.world) return error.InvalidTpRank;
+        for (self.ring_order[0..self.world], 0..) |r, idx| {
+            if (r == rank) return self.ring_order[(idx + self.world - 1) % self.world];
+        }
+        return error.InvalidTpRank;
+    }
+
+    pub fn isValidPermutation(self: *const RingFallbackPlan) bool {
+        if (self.world == 0 or self.world > MAX_TP_WORLD) return false;
+        var seen: [MAX_TP_WORLD]bool = @splat(false);
+        for (self.ring_order[0..self.world]) |r| {
+            if (r >= self.world or seen[r]) return false;
+            seen[r] = true;
+        }
+        return true;
+    }
+};
+
+fn minPositiveBw(a: f64, b: f64) f64 {
+    const a_ok = std.math.isFinite(a) and a > 0.0;
+    const b_ok = std.math.isFinite(b) and b > 0.0;
+    if (a_ok and b_ok) return @min(a, b);
+    if (a_ok) return a;
+    if (b_ok) return b;
+    return 0.0;
+}
+
+/// Builds a locality-aware ring fallback plan for any `world` in `1..MAX_TP_WORLD`.
+/// Groups GPUs sharing the same `(root_port_id, switch_id)` adjacently to minimize
+/// cross-switch hops on mixed PLX topologies (e.g., 3/5/6/7-GPU rigs).
+/// When `p2p_matrix` is supplied, it must be row-major of length `world * world`.
+pub fn planRingFallback(
+    world: u32,
+    p2p_matrix: ?[]const bool,
+    bw_gbs: []const f64,
+    switch_ids: []const u64,
+    root_port_ids: []const u64,
+) TpPlanError!RingFallbackPlan {
+    try validateTpWorld(world);
+    const w: usize = @intCast(world);
+    var plan = RingFallbackPlan{
+        .world = world,
+        .is_non_pow2 = isNonPowerOfTwoWorld(world),
+    };
+    for (0..w) |i| plan.ring_order[i] = @intCast(i);
+
+    if (world == 1) {
+        plan.topology = .single_gpu;
+        return plan;
+    }
+
+    // Stable insertion sort by (root_port_id, switch_id, rank) so same-switch GPUs are contiguous.
+    if (switch_ids.len >= w and root_port_ids.len >= w) {
+        for (1..w) |i| {
+            const key = plan.ring_order[i];
+            const k_rp = root_port_ids[key];
+            const k_sw = switch_ids[key];
+            var j = i;
+            while (j > 0) : (j -= 1) {
+                const prev = plan.ring_order[j - 1];
+                const p_rp = root_port_ids[prev];
+                const p_sw = switch_ids[prev];
+                const less = (k_rp < p_rp) or (k_rp == p_rp and k_sw < p_sw) or (k_rp == p_rp and k_sw == p_sw and key < prev);
+                if (!less) break;
+                plan.ring_order[j] = prev;
+            }
+            plan.ring_order[j] = key;
+        }
+    }
+
+    var full_mesh_p2p = true;
+    if (p2p_matrix) |mat| {
+        if (mat.len < w * w) return error.UnsupportedTpSharding;
+        for (0..w) |i| {
+            for (0..w) |j| {
+                if (i == j) continue;
+                if (!mat[i * w + j]) {
+                    full_mesh_p2p = false;
+                    break;
+                }
+            }
+            if (!full_mesh_p2p) break;
+        }
+    }
+
+    const on_same_switch = samePcieSwitch(
+        if (switch_ids.len >= w) switch_ids[0..w] else &.{},
+        if (root_port_ids.len >= w) root_port_ids[0..w] else &.{},
+    );
+
+    var min_edge_bw: f64 = std.math.inf(f64);
+    var have_edge_bw = false;
+    var cross_hops: u32 = 0;
+    var any_non_p2p_edge = false;
+
+    for (0..w) |i| {
+        const src = plan.ring_order[i];
+        const dst = plan.ring_order[(i + 1) % w];
+        const direct = if (p2p_matrix) |mat| mat[@as(usize, src) * w + @as(usize, dst)] else true;
+        if (!direct) any_non_p2p_edge = true;
+        const src_bw = if (bw_gbs.len >= w) bw_gbs[src] else 0.0;
+        const dst_bw = if (bw_gbs.len >= w) bw_gbs[dst] else 0.0;
+        const ebw = minPositiveBw(src_bw, dst_bw);
+        if (ebw > 0.0 and ebw < min_edge_bw) {
+            min_edge_bw = ebw;
+            have_edge_bw = true;
+        }
+        if (switch_ids.len >= w and root_port_ids.len >= w) {
+            if (switch_ids[src] == 0 or switch_ids[src] != switch_ids[dst] or root_port_ids[src] != root_port_ids[dst]) {
+                cross_hops += 1;
+            }
+        }
+        plan.edges[i] = .{
+            .src_rank = src,
+            .dst_rank = dst,
+            .p2p_direct = direct,
+            .bw_gbs = ebw,
+        };
+    }
+
+    plan.bottleneck_bw_gbs = if (have_edge_bw) min_edge_bw else 0.0;
+    plan.cross_switch_hops = cross_hops;
+    plan.require_host_mailbox = any_non_p2p_edge;
+
+    if (world == 2) {
+        plan.topology = .pairwise_bar;
+        plan.use_ring_fallback = !full_mesh_p2p;
+    } else if (plan.is_non_pow2 or !full_mesh_p2p or (!on_same_switch and switch_ids.len >= w and root_port_ids.len >= w)) {
+        plan.topology = .p2p_ring_fallback;
+        plan.use_ring_fallback = true;
+    } else {
+        plan.topology = .all_to_all_bar;
+        plan.use_ring_fallback = false;
+    }
+    return plan;
+}
+
+/// Computes an aligned shard table for any `world` (including `TP=3/5/6/7`),
+/// balancing shards by the actual measured minimum of normalized per-rank VRAM
+/// capacity and effective PCIe link bandwidth (no artificial floor inflation) so
+/// neither a smaller-VRAM nor slower-link GPU is over-assigned. Ranks whose
+/// proportional share rounds to zero aligned units receive 0 elements.
+pub fn computeVramBandwidthShardTable(
+    n_elems: u32,
+    world: u32,
+    unit_elems: u32,
+    vram_bytes: []const u64,
+    bw_gbs: []const f64,
+) TpPlanError!ShardTable {
+    try validateTpWorld(world);
+    const w: usize = @intCast(world);
+    var weights: [MAX_TP_WORLD]f64 = @splat(0.0);
+    fillEvenWeights(w, &weights);
+
+    if (w > 1) {
+        const have_vram = (vram_bytes.len >= w) and blk: {
+            for (vram_bytes[0..w]) |v| {
+                if (v == 0) break :blk false;
+            }
+            break :blk true;
+        };
+        const have_bw = (bw_gbs.len >= w) and blk: {
+            for (bw_gbs[0..w]) |b| {
+                if (!std.math.isFinite(b) or b <= 0.0) break :blk false;
+            }
+            break :blk true;
+        };
+        if (have_vram or have_bw) {
+            var max_vram: f64 = 1.0;
+            var max_bw: f64 = 1.0;
+            if (have_vram) {
+                max_vram = 0.0;
+                for (vram_bytes[0..w]) |v| {
+                    const vf: f64 = @floatFromInt(v);
+                    if (vf > max_vram) max_vram = vf;
+                }
+            }
+            if (have_bw) {
+                max_bw = 0.0;
+                for (bw_gbs[0..w]) |b| {
+                    if (b > max_bw) max_bw = b;
+                }
+            }
+            var raw: [MAX_TP_WORLD]f64 = @splat(0.0);
+            var min_raw: f64 = std.math.inf(f64);
+            var max_raw: f64 = 0.0;
+            for (0..w) |i| {
+                const v_ratio: f64 = if (have_vram) @as(f64, @floatFromInt(vram_bytes[i])) / max_vram else 1.0;
+                const b_ratio: f64 = if (have_bw) bw_gbs[i] / max_bw else 1.0;
+                const cap = @min(v_ratio, b_ratio);
+                if (!std.math.isFinite(cap) or cap <= 0.0) return error.UnsupportedTpSharding;
+                raw[i] = cap;
+                if (cap < min_raw) min_raw = cap;
+                if (cap > max_raw) max_raw = cap;
+            }
+            // Ignore sub-15% jitter to preserve uniform sharding on symmetric rigs.
+            if (max_raw / min_raw > 1.15) {
+                var sum: f64 = 0.0;
+                for (0..w) |i| sum += raw[i];
+                for (0..w) |i| weights[i] = raw[i] / sum;
+            }
+        }
+    }
+
+    return computeShardTable(n_elems, world, unit_elems, weights[0..w]);
+}
+
 /// Generic aligned balanced remainder sharding matching our PP/TP formal model:
 /// `base = n_units / world`, `rem = n_units % world`; the first `rem` ranks
 /// (cyclically rotated by `rotate_shift % world`) receive `base + 1` units.
@@ -962,4 +1223,143 @@ test "TpShardPlan covers TP=1/2/3/4/5/8 with disjoint remainder balance and alig
     const kv_rep = try computeKvHeadShard(2, 3, 1);
     try t.expect(!kv_rep.sharded);
     try t.expectEqual(@as(u32, 2), kv_rep.local_heads);
+}
+
+test "§10O non-power-of-2 TP=3/5/6/7 balanced shards, ring fallback, and VRAM/BW weighting" {
+    const t = std.testing;
+    const non_pow2 = [_]u32{ 3, 5, 6, 7 };
+
+    for (non_pow2) |w| {
+        try t.expect(isNonPowerOfTwoWorld(w));
+        try t.expect(!isPowerOfTwoWorld(w));
+
+        // Exhaustive balanced remainder invariants across every rotation.
+        const total: u32 = 40 * 64;
+        for (0..w) |rot| {
+            var cursor: u32 = 0;
+            var min_len: u32 = total;
+            var max_len: u32 = 0;
+            for (0..w) |r| {
+                const sh = try computeBalancedShard(total, w, @intCast(r), 64, @intCast(rot));
+                try t.expectEqual(cursor, sh.off);
+                try t.expectEqual(@as(u32, 0), sh.off % 64);
+                try t.expectEqual(@as(u32, 0), sh.len % 64);
+                min_len = @min(min_len, sh.len);
+                max_len = @max(max_len, sh.len);
+                cursor += sh.len;
+            }
+            try t.expectEqual(total, cursor);
+            try t.expect(max_len - min_len <= 64);
+        }
+
+        // Ring fallback metadata always required for non-power-of-2 worlds.
+        const ring = try planRingFallback(w, null, &.{}, &.{}, &.{});
+        try t.expect(ring.is_non_pow2);
+        try t.expect(ring.use_ring_fallback);
+        try t.expectEqual(CollectiveTopology.p2p_ring_fallback, ring.topology);
+        try t.expect(!ring.require_host_mailbox);
+        try t.expect(ring.isValidPermutation());
+        try t.expectEqual(@as(usize, w), ring.edgesSlice().len);
+        for (0..w) |r| {
+            const nxt = try ring.nextRank(@intCast(r));
+            const prv = try ring.prevRank(nxt);
+            try t.expectEqual(@as(u32, @intCast(r)), prv);
+        }
+    }
+
+    // Power-of-2 worlds on same switch stay all_to_all_bar when full-mesh P2P exists.
+    const sw4 = [_]u64{ 10, 10, 10, 10 };
+    const rp4 = [_]u64{ 1, 1, 1, 1 };
+    const bw4 = [_]f64{ 31.5, 31.5, 31.5, 31.5 };
+    const p2p_all: [16]bool = @splat(true);
+    const pow2_same = try planRingFallback(4, &p2p_all, &bw4, &sw4, &rp4);
+    try t.expect(!pow2_same.is_non_pow2);
+    try t.expect(!pow2_same.use_ring_fallback);
+    try t.expectEqual(CollectiveTopology.all_to_all_bar, pow2_same.topology);
+    try t.expectEqual(@as(u32, 0), pow2_same.cross_switch_hops);
+    try t.expectApproxEqAbs(@as(f64, 31.5), pow2_same.bottleneck_bw_gbs, 1e-6);
+
+    // 6-GPU dual-PLX topology (interleaved input order): ring reorders to group switch 10 and switch 20
+    // so only 2 cross-switch hops occur (leaving switch 10 -> 20 and wrapping 20 -> 10).
+    const sw6 = [_]u64{ 10, 20, 10, 20, 10, 20 };
+    const rp6 = [_]u64{ 1, 2, 1, 2, 1, 2 };
+    const bw6 = [_]f64{ 31.5, 31.5, 15.75, 31.5, 31.5, 31.5 };
+    const ring6 = try planRingFallback(6, null, &bw6, &sw6, &rp6);
+    try t.expect(ring6.isValidPermutation());
+    try t.expectEqual(@as(u32, 2), ring6.cross_switch_hops);
+    try t.expectEqualSlices(u32, &.{ 0, 2, 4, 1, 3, 5 }, ring6.orderSlice());
+    try t.expectApproxEqAbs(@as(f64, 15.75), ring6.bottleneck_bw_gbs, 1e-6);
+
+    // Broken P2P link on ring triggers require_host_mailbox.
+    var p2p3: [9]bool = @splat(true);
+    p2p3[0 * 3 + 1] = false;
+    const ring3_mb = try planRingFallback(3, &p2p3, &.{}, &.{}, &.{});
+    try t.expect(ring3_mb.use_ring_fallback);
+    try t.expect(ring3_mb.require_host_mailbox);
+    try t.expect(!ring3_mb.edges[0].p2p_direct);
+
+    // Short P2P matrix fails closed.
+    const bad_mat: [4]bool = @splat(true);
+    try t.expectError(error.UnsupportedTpSharding, planRingFallback(3, &bad_mat, &.{}, &.{}, &.{}));
+
+    // VRAM/BW shard table: rank 0 has 16 GiB, ranks 1..2 have 32 GiB -> rank 0 gets ~1/5, ranks 1..2 ~2/5 each.
+    const vram3 = [_]u64{ 16, 32, 32 };
+    const bw3 = [_]f64{ 31.5, 31.5, 31.5 };
+    const tbl = try computeVramBandwidthShardTable(3200, 3, 64, &vram3, &bw3);
+    try t.expectEqual(@as(u32, 0), tbl.shard_off[0]);
+    try t.expectEqual(@as(u32, 3200), tbl.shard_off[3]);
+    const l0 = tbl.shard_off[1] - tbl.shard_off[0];
+    const l1 = tbl.shard_off[2] - tbl.shard_off[1];
+    const l2 = tbl.shard_off[3] - tbl.shard_off[2];
+    try t.expect(l0 < l1 and l0 < l2);
+    try t.expectEqual(@as(u32, 0), tbl.shard_off[1] % 64);
+    try t.expectEqual(@as(u32, 0), tbl.shard_off[2] % 64);
+
+    // Mixed VRAM & BW bottleneck uses min(vram_ratio, bw_ratio): rank 1 has 32 GiB but half BW -> matches rank 0, smaller than rank 2.
+    const bw3_asym = [_]f64{ 31.5, 15.75, 31.5 };
+    const tbl_min = try computeVramBandwidthShardTable(2560, 3, 64, &vram3, &bw3_asym);
+    const m0 = tbl_min.shard_off[1] - tbl_min.shard_off[0];
+    const m1 = tbl_min.shard_off[2] - tbl_min.shard_off[1];
+    const m2 = tbl_min.shard_off[3] - tbl_min.shard_off[2];
+    try t.expectEqual(@as(u32, 640), m0);
+    try t.expectEqual(@as(u32, 640), m1);
+    try t.expectEqual(@as(u32, 1280), m2);
+    // Non-multiple total (3200 = 50x64) keeps equal-weight ranks within 1 alignment unit.
+    const tbl_min_odd = try computeVramBandwidthShardTable(3200, 3, 64, &vram3, &bw3_asym);
+    const o0 = tbl_min_odd.shard_off[1] - tbl_min_odd.shard_off[0];
+    const o1 = tbl_min_odd.shard_off[2] - tbl_min_odd.shard_off[1];
+    const o2 = tbl_min_odd.shard_off[3] - tbl_min_odd.shard_off[2];
+    try t.expect((if (o0 >= o1) o0 - o1 else o1 - o0) <= 64);
+    try t.expect(o2 > o0 and o2 > o1);
+
+    // Symmetric VRAM & BW stays strictly uniform on TP=3.
+    const vram3_sym = [_]u64{ 32, 32, 32 };
+    const tbl_sym = try computeVramBandwidthShardTable(1920, 3, 64, &vram3_sym, &bw3);
+    try t.expectEqual(@as(u32, 640), tbl_sym.shard_off[1] - tbl_sym.shard_off[0]);
+    try t.expectEqual(@as(u32, 640), tbl_sym.shard_off[2] - tbl_sym.shard_off[1]);
+    try t.expectEqual(@as(u32, 640), tbl_sym.shard_off[3] - tbl_sym.shard_off[2]);
+
+    // Extreme 100:1 VRAM/BW ratio preserves exact measured ratio (no 5% floor inflation).
+    const vram_ext = [_]u64{ 1, 100 };
+    const bw_ext = [_]f64{ 1.0, 100.0 };
+    const tbl_ext = try computeVramBandwidthShardTable(101 * 64, 2, 64, &vram_ext, &bw_ext);
+    try t.expectEqual(@as(u32, 64), tbl_ext.shard_off[1] - tbl_ext.shard_off[0]);
+    try t.expectEqual(@as(u32, 100 * 64), tbl_ext.shard_off[2] - tbl_ext.shard_off[1]);
+
+    // When a rank's proportional share rounds below 0.5 units (1000:1 on 101 units), it gets 0 elements.
+    const vram_tiny = [_]u64{ 1, 1000 };
+    const tbl_tiny = try computeVramBandwidthShardTable(101 * 64, 2, 64, &vram_tiny, &.{});
+    try t.expectEqual(@as(u32, 0), tbl_tiny.shard_off[1] - tbl_tiny.shard_off[0]);
+    try t.expectEqual(@as(u32, 101 * 64), tbl_tiny.shard_off[2] - tbl_tiny.shard_off[1]);
+
+    // Single-GPU & pairwise checks.
+    const r1 = try planRingFallback(1, null, &.{}, &.{}, &.{});
+    try t.expectEqual(CollectiveTopology.single_gpu, r1.topology);
+    try t.expect(!r1.use_ring_fallback);
+    try t.expectEqual(@as(usize, 0), r1.edgesSlice().len);
+
+    const r2 = try planRingFallback(2, null, &.{}, &.{}, &.{});
+    try t.expectEqual(CollectiveTopology.pairwise_bar, r2.topology);
+    try t.expect(!r2.use_ring_fallback);
+    try t.expectError(error.InvalidTpRank, r2.nextRank(2));
 }

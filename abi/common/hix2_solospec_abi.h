@@ -212,19 +212,37 @@ struct Hix2Qwen4QsaAttnTreeArgs {
 
 #ifdef __cplusplus
 }
-
-static_assert(sizeof(struct Hix2SoloSpecSoftEmbedArgs) == 64, "Hix2SoloSpecSoftEmbedArgs size");
-static_assert(sizeof(struct Hix2SoloSpecLoraDownArgs) == 48, "Hix2SoloSpecLoraDownArgs size");
-static_assert(sizeof(struct Hix2SoloSpecLoraUpAddArgs) == 56, "Hix2SoloSpecLoraUpAddArgs size");
-static_assert(sizeof(struct Hix2SoloSpecCarryPartArgs) == 48, "Hix2SoloSpecCarryPartArgs size");
-static_assert(sizeof(struct Hix2SoloSpecCarryFinalArgs) == 56, "Hix2SoloSpecCarryFinalArgs size");
-static_assert(sizeof(struct Hix2SoloSpecCarryTpMergeArgs) == 72, "Hix2SoloSpecCarryTpMergeArgs size");
-static_assert(sizeof(struct Hix2SoloSpecSharedRouterArgs) == 64, "Hix2SoloSpecSharedRouterArgs size");
-static_assert(sizeof(struct Hix2SoloSpecLiteTreeCandPartArgs) == 56, "Hix2SoloSpecLiteTreeCandPartArgs size");
-static_assert(sizeof(struct Hix2SoloSpecLiteTreeCandFinalArgs) == 56, "Hix2SoloSpecLiteTreeCandFinalArgs size");
-static_assert(sizeof(struct Hix2SoloSpecLiteTreeProjArgs) == 136, "Hix2SoloSpecLiteTreeProjArgs size");
-static_assert(sizeof(struct Hix2SoloSpecLiteTreeScoreArgs) == 128, "Hix2SoloSpecLiteTreeScoreArgs size");
-static_assert(sizeof(struct Hix2Qwen4QsaAttnTreeArgs) == 128, "Hix2Qwen4QsaAttnTreeArgs size");
 #endif
+
+#ifndef __METAL_VERSION__
+#if defined(__cplusplus)
+#define HIX2_SOLOSPEC_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define HIX2_SOLOSPEC_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#else
+#define HIX2_SOLOSPEC_STATIC_ASSERT(cond, msg)
+#endif
+
+HIX2_SOLOSPEC_STATIC_ASSERT(HIX2_SOLOSPEC_MAX_BLOCK == 32u, "HIX2_SOLOSPEC_MAX_BLOCK must be 32");
+HIX2_SOLOSPEC_STATIC_ASSERT(HIX2_SOLOSPEC_CARRY_TOPK == 8u, "HIX2_SOLOSPEC_CARRY_TOPK must be 8");
+HIX2_SOLOSPEC_STATIC_ASSERT(HIX2_SOLOSPEC_CARRY_PARTS == 64u, "HIX2_SOLOSPEC_CARRY_PARTS must be 64");
+HIX2_SOLOSPEC_STATIC_ASSERT(HIX2_SOLOSPEC_MAX_TREE_NODES == 32u, "HIX2_SOLOSPEC_MAX_TREE_NODES must be 32");
+HIX2_SOLOSPEC_STATIC_ASSERT(HIX2_SOLOSPEC_MAX_ROUTER_EXPERTS == 512u, "HIX2_SOLOSPEC_MAX_ROUTER_EXPERTS must be 512");
+HIX2_SOLOSPEC_STATIC_ASSERT(HIX2_SOLOSPEC_MAX_LITETREE_K == 32u, "HIX2_SOLOSPEC_MAX_LITETREE_K must be 32");
+
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2SoloSpecSoftEmbedArgs) == 64, "Hix2SoloSpecSoftEmbedArgs size");
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2SoloSpecLoraDownArgs) == 48, "Hix2SoloSpecLoraDownArgs size");
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2SoloSpecLoraUpAddArgs) == 56, "Hix2SoloSpecLoraUpAddArgs size");
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2SoloSpecCarryPartArgs) == 48, "Hix2SoloSpecCarryPartArgs size");
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2SoloSpecCarryFinalArgs) == 56, "Hix2SoloSpecCarryFinalArgs size");
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2SoloSpecCarryTpMergeArgs) == 72, "Hix2SoloSpecCarryTpMergeArgs size");
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2SoloSpecSharedRouterArgs) == 64, "Hix2SoloSpecSharedRouterArgs size");
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2SoloSpecLiteTreeCandPartArgs) == 56, "Hix2SoloSpecLiteTreeCandPartArgs size");
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2SoloSpecLiteTreeCandFinalArgs) == 56, "Hix2SoloSpecLiteTreeCandFinalArgs size");
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2SoloSpecLiteTreeProjArgs) == 136, "Hix2SoloSpecLiteTreeProjArgs size");
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2SoloSpecLiteTreeScoreArgs) == 128, "Hix2SoloSpecLiteTreeScoreArgs size");
+HIX2_SOLOSPEC_STATIC_ASSERT(sizeof(struct Hix2Qwen4QsaAttnTreeArgs) == 128, "Hix2Qwen4QsaAttnTreeArgs size");
+#undef HIX2_SOLOSPEC_STATIC_ASSERT
+#endif /* !__METAL_VERSION__ */
 
 #endif /* HIX2_SOLOSPEC_ABI_H */

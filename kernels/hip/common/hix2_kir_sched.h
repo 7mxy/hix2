@@ -667,4 +667,12 @@ __device__ __forceinline__ void kir_run_k_loop_pingpong(
     }
 }
 
+// Scheduling fence to keep inner-loop LDS/VALU register pressure bounded.
+template <int Mask = 0>
+__device__ __forceinline__ void kir_sched_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_sched_barrier(Mask);
+#endif
+}
+
 } // namespace hix2_kir

@@ -10,6 +10,9 @@
 #ifdef HIX2_QWEN4_FITQ2_VERIFY_MOE
 #include "hix2_qwen4_fitq2_helpers.h"
 #endif
+#ifdef HIX2_QWEN4_HI2V7_VERIFY_MOE
+#include "hix2_qwen4_hi2v7_helpers.h"
+#endif
 
 namespace {
 
@@ -642,7 +645,7 @@ __device__ __forceinline__ void moe_verify_hc_combine_norm(
         cta, tid, mega_ctas);
 }
 
-template <uint32_t MaxM, bool IS_M2, bool IS_FITQ2 = false>
+template <uint32_t MaxM, bool IS_M2, bool IS_FITQ2 = false, bool IS_HI2V7 = false>
 __device__ __forceinline__ bool moe_run_gemv_phase() {
     auto& s_meta = moe_meta_ref<MaxM>();
     #pragma nounroll
@@ -663,11 +666,11 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
             const bool sh_up_matched = qquant_matches<true, IS_FITQ2>(lay->moe_sh_gate_descs_va, lay->moe_sh_up_descs_va);
             const uint64_t sh_up_i8_va = sh_up_matched ? st->sh_x_i8_va : st->aux_x_i8_0_va;
             const uint64_t sh_up_sc_va = sh_up_matched ? st->sh_x_sc_va : st->aux_x_sc_0_va;
-            const bool sh_p8 = IS_FITQ2 ? false : (IS_M2
+            const bool sh_p8 = (IS_FITQ2 || IS_HI2V7) ? false : (IS_M2
                 ? (qdesc_v6_is_plain8_soa(lay->moe_sh_gate_descs_va) && qdesc_v6_is_plain8_soa(lay->moe_sh_up_descs_va))
                 : qdesc_v6_is_plain8_soa(lay->moe_sh_down_descs_va));
             const uint32_t ps_raw = hix2_uniform_u32<false>(s_meta.gemv_pass);
-            if constexpr (!IS_FITQ2) {
+            if constexpr (!IS_FITQ2 && !IS_HI2V7) {
                 if (ps_raw == 0u && sh_p8) {
                     moe_verify_plain8_dense<MaxM>(
                         IS_M2 ? lay->moe_sh_gate_descs_va : lay->moe_sh_down_descs_va,
@@ -947,6 +950,63 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                     }
                 }
 #endif
+            } else if constexpr (IS_HI2V7) {
+#ifdef HIX2_QWEN4_HI2V7_VERIFY_MOE
+                const uint32_t pflags = hix2_uniform_u32<true>(s_meta.p_pass_flags);
+                const bool is_grouped = (pflags & 1u) != 0u;
+                const bool is_m2_f = (pflags & 2u) != 0u;
+                const bool pair_q_f = (pflags & 4u) != 0u;
+                const uint32_t n_u = is_grouped ? hix2_uniform_u32<false>(s_meta.n_uniq) : 1u;
+                if (n_u > 0u) {
+                    G_CPTR(Hix2Hi2V7Desc) desc0 = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(hix2_uniform_u64<true>(s_meta.p_desc_va));
+                    const uint32_t n_rt = (hix2_uniform_u32<false>(desc0->r_total) + 15u) >> 4;
+                    const uint32_t tot_tasks = n_u * n_rt;
+                    const uint32_t total_waves = sub_n_ctas * static_cast<uint32_t>(kQwen4MegaWaves);
+                    const uint32_t g_wave = sub_cta * static_cast<uint32_t>(kQwen4MegaWaves) + wave;
+                    constexpr uint32_t kPackBits = (MaxM > 6u) ? 8u : 10u;
+                    #pragma unroll 1
+                    for (uint32_t unit = g_wave; unit < tot_tasks; unit += total_waves) {
+                        const uint32_t u = is_grouped ? (unit / n_rt) : 0u;
+                        const uint32_t blk = unit - u * n_rt;
+                        uint64_t d_va = s_meta.p_desc_va;
+                        uint32_t m_act = 0u;
+                        uint64_t xrp = 0ull, orp = 0ull;
+                        if (is_grouped) {
+                            const uint32_t eid = s_meta.uniq_eids[u];
+                            d_va = qdesc_at<false, false, true>(s_meta.p_desc_va, eid);
+                            uint32_t m_rem = s_meta.uniq_masks[u];
+                            uint32_t cnt = 0u;
+                            while (m_rem != 0u && cnt < MaxM) {
+                                const uint32_t tk = static_cast<uint32_t>(__ffs(static_cast<int>(m_rem)) - 1);
+                                m_rem &= (m_rem - 1u);
+                                const uint32_t pid = static_cast<uint32_t>(s_meta.uniq_pairs[u * MaxM + tk]);
+                                const uint32_t xr = moe_resolve_x_row(true, is_m2_f, pair_q_f, tk, pid);
+                                xrp |= static_cast<uint64_t>(xr) << (cnt * kPackBits);
+                                orp |= static_cast<uint64_t>(pid) << (cnt * kPackBits);
+                                ++cnt;
+                            }
+                            m_act = cnt;
+                        } else {
+                            uint64_t seq_p = 0ull;
+                            for (uint32_t t = 0u; t < m_tokens && t < MaxM; ++t) {
+                                seq_p |= static_cast<uint64_t>(t) << (t * kPackBits);
+                            }
+                            m_act = m_tokens;
+                            xrp = seq_p;
+                            orp = seq_p;
+                        }
+                        G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
+                        G_CPTR(Hix2Qwen4VerifyState) st_v7 = reinterpret_cast<G_CPTR(Hix2Qwen4VerifyState)>(hix2_uniform_u64<true>(s_meta.state_va));
+                        const uint64_t v7_x_raw_va = (IS_M2 && desc->k_out != 0u) ? st_v7->blk_in_va : 0ull;
+                        const uint32_t v7_x_raw_div = (IS_M2 && is_grouped && pair_q_f) ? hix2_uniform_u32<false>(st_v7->top_k) : 1u;
+                        qwen4_hi2v7_gemm_wave_m<MaxM, false>(
+                            desc, blk, m_act, xrp, orp,
+                            s_meta.p_xi8_va, s_meta.p_xsc_va,
+                            s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff,
+                            false, lane, 0u, 1u, nullptr, v7_x_raw_va, v7_x_raw_div);
+                    }
+                }
+#endif
             } else {
                 moe_verify_non_soa_gemv<MaxM>(m_tokens, sub_cta, sub_n_ctas, tid, wave, lane);
             }
@@ -971,7 +1031,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
     }
 }
 
-template <uint32_t MaxM, bool IS_TP, bool EnableProfile = false, bool IS_FITQ2 = false>
+template <uint32_t MaxM, bool IS_TP, bool EnableProfile = false, bool IS_FITQ2 = false, bool IS_HI2V7 = false>
 __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArgs args) {
     auto& s_meta = moe_meta_ref<MaxM>();
     auto& s_moe = moe_smem_ref<MaxM>();
@@ -1057,7 +1117,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
         __syncthreads();
     }
 
-    if (!moe_run_gemv_phase<MaxM, true, IS_FITQ2>()) return;
+    if (!moe_run_gemv_phase<MaxM, true, IS_FITQ2, IS_HI2V7>()) return;
 
     {
         // Phase M3+M4 (unrot w13/sh + SwiGLU + FWHT-128 + INT8 quant)
@@ -1139,7 +1199,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                             #pragma unroll
                             for (int i = 0; i < 4; ++i) {
                                 float u = a[i] * hix2_rademacher_sign(r_seed, base_off + tile_col + static_cast<uint32_t>(i));
-                                if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                                if (prs != nullptr) u = (IS_HI2V7 ? (u * 64.0f) : hix2_round_f16_f(u)) * prs[tile_col + static_cast<uint32_t>(i)];
                                 a[i] = u;
                             }
                             *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(st->gu_va) + off) =
@@ -1272,7 +1332,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                         }
 #endif
                     } else if (fuse_m3_m4) {
-                        qwen4_verify_moe_fused_m3_m4_row<true, IS_TP>(
+                        qwen4_verify_moe_fused_m3_m4_row<true, IS_TP, IS_HI2V7>(
                             row_in_va, row_in_stride, row_idx,
                             g_rot, g_roff, g_rseed, g_prs_va,
                             u_rot, u_roff, u_rseed, u_prs_va,
@@ -1295,7 +1355,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             hix2_qwen4_prof_mark<EnableProfile, Hix2Qwen4VerifyState>(st, 13u, cta, tid);
     }
 
-    if (!moe_run_gemv_phase<MaxM, false, IS_FITQ2>()) return;
+    if (!moe_run_gemv_phase<MaxM, false, IS_FITQ2, IS_HI2V7>()) return;
 
     {
             // Phase M6+M7 (unrot w2/sh_down + sh_gate + moe_comb + P2P AR + HC combine/norm)
@@ -1380,7 +1440,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                         #pragma unroll
                         for (int i = 0; i < 4; ++i) {
                             float u = a[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
-                            if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                            if (prs != nullptr) u = (IS_HI2V7 ? (u * 64.0f) : hix2_round_f16_f(u)) * prs[tile_col + static_cast<uint32_t>(i)];
                             a[i] = u;
                         }
                         *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(row_va) + off) =
@@ -1531,7 +1591,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                             #pragma unroll
                             for (int i = 0; i < 4; ++i) {
                                 float u = a[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
-                                if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                                if (prs != nullptr) u = (IS_HI2V7 ? (u * 64.0f) : hix2_round_f16_f(u)) * prs[tile_col + static_cast<uint32_t>(i)];
                                 a[i] = hix2_round_f16_f(u);
                             }
                         }
@@ -1570,7 +1630,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                                 #pragma unroll
                                 for (int i = 0; i < 4; ++i) {
                                     float u = r[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
-                                    if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                                    if (prs != nullptr) u = (IS_HI2V7 ? (u * 64.0f) : hix2_round_f16_f(u)) * prs[tile_col + static_cast<uint32_t>(i)];
                                     r[i] = hix2_round_f16_f(u);
                                 }
                             }
@@ -1722,7 +1782,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
 
 } // namespace
 
-#ifndef HIX2_QWEN4_FITQ2_VERIFY_MOE
+#if !defined(HIX2_QWEN4_FITQ2_VERIFY_MOE) && !defined(HIX2_QWEN4_HI2V7_VERIFY_MOE)
 HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_v6, Hix2Qwen4VerifyMoeLayerArgs, args) {
     moe_verify_layer_body<6u, false>(args);
 }
@@ -1753,6 +1813,22 @@ HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_v6_prof_m8, Hix2Qwen4Ve
 
 HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_v6_tp_prof_m8, Hix2Qwen4VerifyMoeLayerArgs, args) {
     moe_verify_layer_body<8u, true, true>(args);
+}
+#elif defined(HIX2_QWEN4_HI2V7_VERIFY_MOE)
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_hi2v7, Hix2Qwen4VerifyMoeLayerArgs, args) {
+    moe_verify_layer_body<6u, false, false, false, true>(args);
+}
+
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_hi2v7_tp, Hix2Qwen4VerifyMoeLayerArgs, args) {
+    moe_verify_layer_body<6u, true, false, false, true>(args);
+}
+
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_hi2v7_m8, Hix2Qwen4VerifyMoeLayerArgs, args) {
+    moe_verify_layer_body<8u, false, false, false, true>(args);
+}
+
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_hi2v7_tp_m8, Hix2Qwen4VerifyMoeLayerArgs, args) {
+    moe_verify_layer_body<8u, true, false, false, true>(args);
 }
 #else
 HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_fitq2, Hix2Qwen4VerifyMoeLayerArgs, args) {

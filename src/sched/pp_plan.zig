@@ -3,6 +3,108 @@ const std = @import("std");
 pub const MAX_PP_WORLD: usize = 16;
 pub const MAX_AUTO_LAYERS: usize = 256;
 
+fn isPowerOfTwoU32(n: u32) bool {
+    return n > 0 and (n & (n - 1)) == 0;
+}
+
+fn isNonPow2WorldU32(n: u32) bool {
+    return n >= 3 and !isPowerOfTwoU32(n);
+}
+
+pub const NonPow2TopologyKind = enum {
+    uniform_single,
+    pow2,
+    non_pow2_pp,
+    non_pow2_tp,
+    hybrid_tp_pp,
+};
+
+pub fn classifyTopology(tp_world: u32, pp_world: u32) NonPow2TopologyKind {
+    const num_gpus = @as(usize, tp_world) * @as(usize, pp_world);
+    if (num_gpus <= 1) return .uniform_single;
+    if (tp_world > 1 and pp_world > 1) return .hybrid_tp_pp;
+    if (pp_world > 1 and !isPowerOfTwoU32(pp_world)) return .non_pow2_pp;
+    if (tp_world > 1 and !isPowerOfTwoU32(tp_world)) return .non_pow2_tp;
+    return .pow2;
+}
+
+pub const TopologyCandidate = struct {
+    tp_world: u32,
+    pp_world: u32,
+    num_gpus: usize,
+    kind: NonPow2TopologyKind,
+    requires_p2p_ring: bool,
+    requires_pp_ring: bool,
+};
+
+/// Enumerates all valid `(TP, PP)` factorizations for `num_gpus` (including
+/// non-power-of-2 `3/5/6/7`-GPU topologies) ordered by `pp_world` ascending.
+pub fn enumerateTopologies(
+    num_gpus: usize,
+    out: *[MAX_PP_WORLD]TopologyCandidate,
+) PlanError![]TopologyCandidate {
+    if (num_gpus == 0 or num_gpus > MAX_PP_WORLD) return error.InvalidGpuCount;
+    var count: usize = 0;
+    for (1..num_gpus + 1) |pp| {
+        if (num_gpus % pp != 0) continue;
+        const tp = num_gpus / pp;
+        if (tp == 0 or tp > 8 or pp > MAX_PP_WORLD) continue;
+        const tp_u: u32 = @intCast(tp);
+        const pp_u: u32 = @intCast(pp);
+        out[count] = .{
+            .tp_world = tp_u,
+            .pp_world = pp_u,
+            .num_gpus = num_gpus,
+            .kind = classifyTopology(tp_u, pp_u),
+            .requires_p2p_ring = isNonPow2WorldU32(tp_u) or pp_u >= 3,
+            .requires_pp_ring = pp_u >= 2,
+        };
+        count += 1;
+    }
+    if (count == 0) return error.TopologyMismatch;
+    return out[0..count];
+}
+
+pub const StageDeviceBudget = struct {
+    vram_bytes: u64 = 0,
+    link_bw_gbs: f64 = 0.0,
+    p2p_direct: bool = true,
+};
+
+pub const StageLinkMetadata = struct {
+    src_stage: u32 = 0,
+    dst_stage: u32 = 0,
+    is_wrap_around: bool = false,
+    p2p_ring_fallback: bool = false,
+    bw_gbs: f64 = 0.0,
+};
+
+pub const WeightedStagePlan = struct {
+    plan: StagePlan,
+    topology_kind: NonPow2TopologyKind,
+    effective_stage_cap: [MAX_PP_WORLD]f64 = @splat(1.0),
+    links: [MAX_PP_WORLD]StageLinkMetadata = @splat(.{}),
+    ring_fallback_needed: bool = false,
+
+    pub fn linksSlice(self: *const WeightedStagePlan) []const StageLinkMetadata {
+        if (self.plan.pp_world <= 1) return &.{};
+        return self.links[0..self.plan.pp_world];
+    }
+
+    pub fn bottleneckLinkBwGbs(self: *const WeightedStagePlan) f64 {
+        if (self.plan.pp_world <= 1) return 0.0;
+        var best: f64 = std.math.inf(f64);
+        var found = false;
+        for (self.links[0..self.plan.pp_world]) |lnk| {
+            if (std.math.isFinite(lnk.bw_gbs) and lnk.bw_gbs > 0.0 and lnk.bw_gbs < best) {
+                best = lnk.bw_gbs;
+                found = true;
+            }
+        }
+        return if (found) best else 0.0;
+    }
+};
+
 /// Contiguous transformer layer slice assigned to a single pipeline stage.
 /// `layer_end` is exclusive (`layer_start < layer_end <= total_layers`).
 pub const StageSlice = struct {
@@ -410,6 +512,186 @@ pub fn planStages(
     return buildPlanFromCounts(counts[0..P], total_layers, tp_world, pp_world, profile, false);
 }
 
+fn minPositiveLinkBw(a: f64, b: f64) f64 {
+    const a_ok = std.math.isFinite(a) and a > 0.0;
+    const b_ok = std.math.isFinite(b) and b > 0.0;
+    if (a_ok and b_ok) return @min(a, b);
+    if (a_ok) return a;
+    if (b_ok) return b;
+    return 0.0;
+}
+
+/// Capacity-aware contiguous stage partitioner for `PP=N` (including non-power-of-2
+/// `3/5/6/7`-GPU topologies). Balances `stage_cost[s] / effective_cap[s]` using the
+/// exact same two-pass minimax + sum-of-squares DP as `planStages`, where
+/// `effective_cap[s]` preserves each stage's actual measured minimum of normalized
+/// VRAM capacity and PCIe link bandwidth (no artificial floor inflation; each
+/// contiguous stage still holds at least 1 layer).
+/// Also populates inter-stage P2P ring fallback metadata.
+pub fn planStagesBalancedByCapacity(
+    total_layers: u32,
+    tp_world: u32,
+    pp_world: u32,
+    num_gpus: usize,
+    profile: LayerCostProfile,
+    stage_budgets: []const StageDeviceBudget,
+    explicit_splits_csv: ?[]const u8,
+) PlanError!WeightedStagePlan {
+    try validateTopology(tp_world, pp_world, num_gpus);
+    if (total_layers == 0 or pp_world > total_layers) return error.InvalidNumLayers;
+    try validateProfile(profile, total_layers);
+    if (stage_budgets.len != 0 and stage_budgets.len != pp_world) return error.TopologyMismatch;
+
+    const P: usize = @intCast(pp_world);
+    var caps: [MAX_PP_WORLD]f64 = @splat(1.0);
+    var is_asymmetric = false;
+
+    if (stage_budgets.len == P) {
+        var have_vram = true;
+        var have_bw = true;
+        var max_vram: f64 = 0.0;
+        var max_bw: f64 = 0.0;
+        for (stage_budgets) |b| {
+            if (!std.math.isFinite(b.link_bw_gbs) or b.link_bw_gbs < 0.0) return error.InvalidCost;
+            if (b.vram_bytes == 0) {
+                have_vram = false;
+            } else {
+                const vf: f64 = @floatFromInt(b.vram_bytes);
+                if (vf > max_vram) max_vram = vf;
+            }
+            if (b.link_bw_gbs == 0.0) {
+                have_bw = false;
+            } else if (b.link_bw_gbs > max_bw) {
+                max_bw = b.link_bw_gbs;
+            }
+        }
+        if (have_vram or have_bw) {
+            var min_cap: f64 = std.math.inf(f64);
+            var max_cap: f64 = 0.0;
+            for (stage_budgets, 0..) |b, s| {
+                const v_ratio: f64 = if (have_vram) @as(f64, @floatFromInt(b.vram_bytes)) / max_vram else 1.0;
+                const b_ratio: f64 = if (have_bw) b.link_bw_gbs / max_bw else 1.0;
+                const cap = @min(v_ratio, b_ratio);
+                if (!std.math.isFinite(cap) or cap <= 0.0) return error.InvalidCost;
+                caps[s] = cap;
+                if (cap < min_cap) min_cap = cap;
+                if (cap > max_cap) max_cap = cap;
+            }
+            is_asymmetric = (max_cap / min_cap) > 1.05;
+        }
+    }
+
+    const use_explicit = if (explicit_splits_csv) |csv| std.mem.trim(u8, csv, " \t\r\n").len > 0 else false;
+
+    const base_plan: StagePlan = if (!is_asymmetric or use_explicit or pp_world == 1)
+        try planStages(total_layers, tp_world, pp_world, num_gpus, profile, explicit_splits_csv)
+    else blk: {
+        const L: usize = @intCast(total_layers);
+        if (L > MAX_AUTO_LAYERS) return error.TooManyLayers;
+
+        var pref: [MAX_AUTO_LAYERS + 1]f64 = @splat(0.0);
+        for (0..L) |l| pref[l + 1] = pref[l] + profile.layerWeight(l);
+
+        const inf = std.math.inf(f64);
+        const eps = 1e-9;
+        var dp_max: [MAX_PP_WORLD][MAX_AUTO_LAYERS + 1]f64 = undefined;
+        var dp_sq: [MAX_PP_WORLD][MAX_AUTO_LAYERS + 1]f64 = undefined;
+        var parent: [MAX_PP_WORLD][MAX_AUTO_LAYERS + 1]u16 = undefined;
+        for (0..P) |s| {
+            for (0..L + 1) |i| {
+                dp_max[s][i] = inf;
+                dp_sq[s][i] = inf;
+                parent[s][i] = 0;
+            }
+        }
+
+        // Pass 1: exact minimax of normalized stage load (cost / capacity).
+        for (1..L + 1) |i| {
+            if (L - i < P - 1) break;
+            dp_max[0][i] = (profile.embed_cost + pref[i]) / caps[0];
+        }
+        for (1..P) |s| {
+            const is_last = (s + 1 == P);
+            const min_end = s + 1;
+            const max_end = L - (P - 1 - s);
+            const extra = if (is_last) profile.head_cost else 0.0;
+            for (min_end..max_end + 1) |i| {
+                for (s..i) |k| {
+                    const prev_max = dp_max[s - 1][k];
+                    if (!std.math.isFinite(prev_max)) continue;
+                    const load = ((pref[i] - pref[k]) + extra) / caps[s];
+                    const cand_max = @max(prev_max, load);
+                    if (cand_max < dp_max[s][i]) dp_max[s][i] = cand_max;
+                }
+            }
+        }
+        const opt_max = dp_max[P - 1][L];
+
+        // Pass 2: exact minimum sum-of-squares of normalized stage load.
+        for (1..L + 1) |i| {
+            if (L - i < P - 1) break;
+            const load = (profile.embed_cost + pref[i]) / caps[0];
+            if (load <= opt_max + eps) dp_sq[0][i] = load * load;
+        }
+        for (1..P) |s| {
+            const is_last = (s + 1 == P);
+            const min_end = s + 1;
+            const max_end = L - (P - 1 - s);
+            const extra = if (is_last) profile.head_cost else 0.0;
+            for (min_end..max_end + 1) |i| {
+                for (s..i) |k| {
+                    const prev_sq = dp_sq[s - 1][k];
+                    if (!std.math.isFinite(prev_sq)) continue;
+                    const load = ((pref[i] - pref[k]) + extra) / caps[s];
+                    if (load > opt_max + eps) continue;
+                    const cand_sq = prev_sq + load * load;
+                    if (cand_sq <= dp_sq[s][i] + eps) {
+                        dp_sq[s][i] = cand_sq;
+                        parent[s][i] = @intCast(k);
+                    }
+                }
+            }
+        }
+
+        var counts: [MAX_PP_WORLD]u32 = @splat(0);
+        var end: usize = L;
+        var s_rev: usize = P;
+        while (s_rev > 0) {
+            s_rev -= 1;
+            const start: usize = if (s_rev == 0) 0 else parent[s_rev][end];
+            counts[s_rev] = @intCast(end - start);
+            end = start;
+        }
+        break :blk try buildPlanFromCounts(counts[0..P], total_layers, tp_world, pp_world, profile, false);
+    };
+
+    var out = WeightedStagePlan{
+        .plan = base_plan,
+        .topology_kind = classifyTopology(tp_world, pp_world),
+        .effective_stage_cap = caps,
+        .ring_fallback_needed = isNonPow2WorldU32(tp_world) or isNonPow2WorldU32(pp_world),
+    };
+
+    if (pp_world > 1) {
+        for (0..P) |s| {
+            const dst = (s + 1) % P;
+            const src_b = if (stage_budgets.len == P) stage_budgets[s] else StageDeviceBudget{};
+            const dst_b = if (stage_budgets.len == P) stage_budgets[dst] else StageDeviceBudget{};
+            const non_p2p = !src_b.p2p_direct or !dst_b.p2p_direct;
+            const ring_fb = non_p2p or isNonPow2WorldU32(pp_world) or isNonPow2WorldU32(tp_world);
+            if (non_p2p) out.ring_fallback_needed = true;
+            out.links[s] = .{
+                .src_stage = @intCast(s),
+                .dst_stage = @intCast(dst),
+                .is_wrap_around = (dst == 0),
+                .p2p_ring_fallback = ring_fb,
+                .bw_gbs = minPositiveLinkBw(src_b.link_bw_gbs, dst_b.link_bw_gbs),
+            };
+        }
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Host unit tests
 // ---------------------------------------------------------------------------
@@ -656,4 +938,128 @@ test "pp_plan shared stage entry filter and layer slicing across model naming co
     const p2 = try planStages(4, 1, 2, 2, .{}, null);
     try t.expectEqualSlices(u32, &.{ 10, 20 }, sliceStageLayers(u32, &tags, p2.stages[0]));
     try t.expectEqualSlices(u32, &.{ 30, 40 }, sliceStageLayers(u32, &tags, p2.stages[1]));
+}
+
+test "§10O enumerateTopologies covers 3/5/6/7-GPU non-power-of-2 layouts" {
+    const t = std.testing;
+    var buf: [MAX_PP_WORLD]TopologyCandidate = undefined;
+
+    const c3 = try enumerateTopologies(3, &buf);
+    try t.expectEqual(@as(usize, 2), c3.len);
+    try t.expectEqual(@as(u32, 3), c3[0].tp_world);
+    try t.expectEqual(@as(u32, 1), c3[0].pp_world);
+    try t.expectEqual(NonPow2TopologyKind.non_pow2_tp, c3[0].kind);
+    try t.expect(c3[0].requires_p2p_ring);
+    try t.expect(!c3[0].requires_pp_ring);
+    try t.expectEqual(@as(u32, 1), c3[1].tp_world);
+    try t.expectEqual(@as(u32, 3), c3[1].pp_world);
+    try t.expectEqual(NonPow2TopologyKind.non_pow2_pp, c3[1].kind);
+    try t.expect(c3[1].requires_p2p_ring);
+    try t.expect(c3[1].requires_pp_ring);
+
+    const c5 = try enumerateTopologies(5, &buf);
+    try t.expectEqual(@as(usize, 2), c5.len);
+    try t.expectEqual(NonPow2TopologyKind.non_pow2_tp, c5[0].kind);
+    try t.expectEqual(NonPow2TopologyKind.non_pow2_pp, c5[1].kind);
+
+    const c6 = try enumerateTopologies(6, &buf);
+    try t.expectEqual(@as(usize, 4), c6.len);
+    try t.expectEqual(@as(u32, 6), c6[0].tp_world);
+    try t.expectEqual(@as(u32, 3), c6[1].tp_world);
+    try t.expectEqual(@as(u32, 2), c6[1].pp_world);
+    try t.expectEqual(NonPow2TopologyKind.hybrid_tp_pp, c6[1].kind);
+    try t.expectEqual(@as(u32, 2), c6[2].tp_world);
+    try t.expectEqual(@as(u32, 3), c6[2].pp_world);
+    try t.expectEqual(NonPow2TopologyKind.hybrid_tp_pp, c6[2].kind);
+    try t.expectEqual(@as(u32, 1), c6[3].tp_world);
+    try t.expectEqual(@as(u32, 6), c6[3].pp_world);
+
+    const c7 = try enumerateTopologies(7, &buf);
+    try t.expectEqual(@as(usize, 2), c7.len);
+    try t.expectEqual(@as(u32, 7), c7[0].tp_world);
+    try t.expectEqual(@as(u32, 7), c7[1].pp_world);
+
+    try t.expectError(error.InvalidGpuCount, enumerateTopologies(0, &buf));
+    try t.expectError(error.InvalidGpuCount, enumerateTopologies(MAX_PP_WORLD + 1, &buf));
+}
+
+test "§10O planStagesBalancedByCapacity balances uneven VRAM/BW on PP=3/5/6/7 with ring metadata" {
+    const t = std.testing;
+
+    // Symmetric PP=3/5/6/7 match uniform splits and flag P2P ring fallback metadata.
+    const worlds = [_]u32{ 3, 5, 6, 7 };
+    for (worlds) |p| {
+        const wp = try planStagesBalancedByCapacity(40, 1, p, p, .{}, &.{}, null);
+        try t.expect(wp.ring_fallback_needed);
+        try t.expectEqual(NonPow2TopologyKind.non_pow2_pp, wp.topology_kind);
+        try t.expectEqual(@as(usize, p), wp.linksSlice().len);
+        var sum: u32 = 0;
+        for (wp.plan.slice(), 0..) |st, i| {
+            try st.validate(40);
+            sum += st.layerCount();
+            const lnk = wp.links[i];
+            try t.expectEqual(@as(u32, @intCast(i)), lnk.src_stage);
+            try t.expectEqual(@as(u32, @intCast((i + 1) % p)), lnk.dst_stage);
+            try t.expectEqual(i + 1 == p, lnk.is_wrap_around);
+            try t.expect(lnk.p2p_ring_fallback);
+        }
+        try t.expectEqual(@as(u32, 40), sum);
+    }
+
+    // Asymmetric VRAM on PP=3: 16 GiB / 32 GiB / 32 GiB over 40 layers -> stage 0 gets ~8, stages 1 & 2 get ~16 each.
+    const asym_vram = [_]StageDeviceBudget{
+        .{ .vram_bytes = 16, .link_bw_gbs = 31.5, .p2p_direct = true },
+        .{ .vram_bytes = 32, .link_bw_gbs = 31.5, .p2p_direct = true },
+        .{ .vram_bytes = 32, .link_bw_gbs = 31.5, .p2p_direct = true },
+    };
+    const wp_vram = try planStagesBalancedByCapacity(40, 1, 3, 3, .{}, &asym_vram, null);
+    try t.expectEqual(@as(u32, 8), wp_vram.plan.stages[0].layerCount());
+    try t.expectEqual(@as(u32, 16), wp_vram.plan.stages[1].layerCount());
+    try t.expectEqual(@as(u32, 16), wp_vram.plan.stages[2].layerCount());
+    try t.expectApproxEqAbs(@as(f64, 0.5), wp_vram.effective_stage_cap[0], 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 1.0), wp_vram.effective_stage_cap[1], 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 31.5), wp_vram.bottleneckLinkBwGbs(), 1e-6);
+
+    // Asymmetric PCIe bandwidth on PP=5: stage 2 on Gen3 x4 (3.94 GB/s) gets fewer layers than Gen4 x16 stages.
+    const asym_bw = [_]StageDeviceBudget{
+        .{ .vram_bytes = 32, .link_bw_gbs = 31.5, .p2p_direct = true },
+        .{ .vram_bytes = 32, .link_bw_gbs = 31.5, .p2p_direct = true },
+        .{ .vram_bytes = 32, .link_bw_gbs = 3.94, .p2p_direct = false },
+        .{ .vram_bytes = 32, .link_bw_gbs = 31.5, .p2p_direct = true },
+        .{ .vram_bytes = 32, .link_bw_gbs = 31.5, .p2p_direct = true },
+    };
+    const wp_bw = try planStagesBalancedByCapacity(40, 1, 5, 5, .{}, &asym_bw, null);
+    const s2_cnt = wp_bw.plan.stages[2].layerCount();
+    try t.expect(s2_cnt < wp_bw.plan.stages[0].layerCount());
+    try t.expect(s2_cnt < wp_bw.plan.stages[4].layerCount());
+    try t.expectApproxEqAbs(@as(f64, 3.94), wp_bw.bottleneckLinkBwGbs(), 1e-6);
+    try t.expect(wp_bw.links[1].p2p_ring_fallback);
+    try t.expect(wp_bw.links[2].p2p_ring_fallback);
+
+    // Hybrid TP=3 x PP=2 (6 GPUs) honors explicit splits while keeping ring metadata.
+    const wp_hyb = try planStagesBalancedByCapacity(40, 3, 2, 6, .{}, &.{}, "18,22");
+    try t.expect(wp_hyb.plan.is_explicit);
+    try t.expectEqual(NonPow2TopologyKind.hybrid_tp_pp, wp_hyb.topology_kind);
+    try t.expect(wp_hyb.ring_fallback_needed);
+    try t.expectEqual(@as(u32, 18), wp_hyb.plan.stages[0].layerCount());
+    try t.expectEqual(@as(u32, 22), wp_hyb.plan.stages[1].layerCount());
+
+    // Extreme 100:1 VRAM/BW ratio preserves the actual 0.01 capacity ratio (no 10% floor inflation).
+    const extreme_vram = [_]StageDeviceBudget{
+        .{ .vram_bytes = 1, .link_bw_gbs = 1.0, .p2p_direct = true },
+        .{ .vram_bytes = 100, .link_bw_gbs = 100.0, .p2p_direct = true },
+    };
+    const wp_ext = try planStagesBalancedByCapacity(100, 1, 2, 2, .{}, &extreme_vram, null);
+    try t.expectApproxEqAbs(@as(f64, 0.01), wp_ext.effective_stage_cap[0], 1e-12);
+    try t.expectApproxEqAbs(@as(f64, 1.0), wp_ext.effective_stage_cap[1], 1e-12);
+    try t.expectEqual(@as(u32, 1), wp_ext.plan.stages[0].layerCount());
+    try t.expectEqual(@as(u32, 99), wp_ext.plan.stages[1].layerCount());
+
+    // Strict rejections.
+    try t.expectError(error.TopologyMismatch, planStagesBalancedByCapacity(40, 1, 3, 3, .{}, asym_vram[0..2], null));
+    const bad_bw = [_]StageDeviceBudget{
+        .{ .link_bw_gbs = -1.0 },
+        .{ .link_bw_gbs = 10.0 },
+    };
+    try t.expectError(error.InvalidCost, planStagesBalancedByCapacity(40, 1, 2, 2, .{}, &bad_bw, null));
 }

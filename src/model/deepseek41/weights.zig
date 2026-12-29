@@ -2330,7 +2330,8 @@ pub fn measureModelFootprintIo(
         defer lp.deinit();
         const page = try lp.pageBytes();
         layer_geoms[li] = .{ .slot_stride_bytes = page, .total_expert_bytes = page * plan.n_experts_local };
-        exp_b += page * plan.n_experts_local + lp.bankBytes() + 256 * 1024;
+        dense_b += lp.bankBytes();
+        exp_b += page * plan.n_experts_local + 256 * 1024;
     }
     return .{
         .mc = mc,

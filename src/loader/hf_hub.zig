@@ -178,7 +178,8 @@ pub fn ensureDirPath(io: std.Io, path: []const u8) !void {
 /// Resolves the cache root directory matching the classic HuggingFace cache layout:
 /// `--cache-dir` -> `HF_HOME` (falling through if `/cache/huggingface` is
 /// unmounted/unwritable) -> `/cache/huggingface` (if writable) -> `/cache` (if writable)
-/// -> `$HOME/.cache/huggingface` -> `$TMPDIR/hix2-cache` -> `/tmp/hix2-cache`.
+/// -> `$XDG_CACHE_HOME/huggingface` -> `$HOME/.cache/huggingface` -> `$TMPDIR/hix2-cache`
+/// -> `/tmp/hix2-cache` (last-resort POSIX fallback when all above are unset/unwritable).
 pub fn resolveCacheDir(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -212,12 +213,28 @@ pub fn resolveCacheDir(
     if (dirIsWritable(allocator, io, "/cache")) {
         return try allocator.dupe(u8, "/cache");
     }
+    if (environ.get("XDG_CACHE_HOME")) |xdg| {
+        const trimmed = std.mem.trimEnd(u8, xdg, "/");
+        if (trimmed.len > 0) {
+            const p = try std.fmt.allocPrint(allocator, "{s}/huggingface", .{trimmed});
+            if (ensureDirPath(io, p)) {
+                if (dirIsWritable(allocator, io, p)) {
+                    return p;
+                }
+            } else |_| {}
+            allocator.free(p);
+        }
+    }
     if (environ.get("HOME")) |home| {
-        if (home.len > 0) {
-            const p = try std.fmt.allocPrint(allocator, "{s}/.cache/huggingface", .{home});
-            errdefer allocator.free(p);
-            try ensureDirPath(io, p);
-            return p;
+        const trimmed = std.mem.trimEnd(u8, home, "/");
+        if (trimmed.len > 0) {
+            const p = try std.fmt.allocPrint(allocator, "{s}/.cache/huggingface", .{trimmed});
+            if (ensureDirPath(io, p)) {
+                if (dirIsWritable(allocator, io, p)) {
+                    return p;
+                }
+            } else |_| {}
+            allocator.free(p);
         }
     }
     if (environ.get("TMPDIR")) |tmpdir| {
@@ -881,4 +898,51 @@ test "resolveCacheDir falls back to /tmp/hix2-cache when TMPDIR is unusable" {
     } else {
         try std.testing.expectEqualStrings("/tmp/hix2-cache", resolved);
     }
+}
+
+test "resolveCacheDir prefers XDG_CACHE_HOME over HOME and TMPDIR and falls through if unwritable" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "xdg");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "tmp");
+    const bad_f = try tmp.dir.createFile(io, "bad-xdg", .{});
+    bad_f.close(io);
+
+    const xdg_abs = try tmp.dir.realPathFileAlloc(io, "xdg", std.testing.allocator);
+    defer std.testing.allocator.free(xdg_abs);
+    const home_abs = try tmp.dir.realPathFileAlloc(io, "home", std.testing.allocator);
+    defer std.testing.allocator.free(home_abs);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, "tmp", std.testing.allocator);
+    defer std.testing.allocator.free(tmp_abs);
+    const bad_xdg = try tmp.dir.realPathFileAlloc(io, "bad-xdg", std.testing.allocator);
+    defer std.testing.allocator.free(bad_xdg);
+
+    if (dirIsWritable(std.testing.allocator, io, "/cache/huggingface") or dirIsWritable(std.testing.allocator, io, "/cache")) {
+        return;
+    }
+
+    var env_map = std.process.Environ.Map.init(std.testing.allocator);
+    defer env_map.deinit();
+    try env_map.put("XDG_CACHE_HOME", xdg_abs);
+    try env_map.put("HOME", home_abs);
+    try env_map.put("TMPDIR", tmp_abs);
+
+    const r_xdg = try resolveCacheDir(std.testing.allocator, io, null, &env_map);
+    defer std.testing.allocator.free(r_xdg);
+    const exp_xdg = try std.fmt.allocPrint(std.testing.allocator, "{s}/huggingface", .{xdg_abs});
+    defer std.testing.allocator.free(exp_xdg);
+    try std.testing.expectEqualStrings(exp_xdg, r_xdg);
+
+    // Unwritable XDG_CACHE_HOME falls through cleanly to HOME/.cache/huggingface.
+    try env_map.put("XDG_CACHE_HOME", bad_xdg);
+    const r_home = try resolveCacheDir(std.testing.allocator, io, null, &env_map);
+    defer std.testing.allocator.free(r_home);
+    const exp_home = try std.fmt.allocPrint(std.testing.allocator, "{s}/.cache/huggingface", .{home_abs});
+    defer std.testing.allocator.free(exp_home);
+    try std.testing.expectEqualStrings(exp_home, r_home);
 }

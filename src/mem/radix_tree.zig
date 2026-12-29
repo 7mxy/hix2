@@ -19,6 +19,10 @@ pub const RadixNode = struct {
     tier: vpage.Tier = .vram,
     offload_slot: u32 = vpage.NONE,
     protected: bool = false,
+    pre_pin_protected: bool = false,
+    spotlight_pinned: bool = false,
+    chunk_cohesive: bool = false,
+    chunk_id: u32 = 0,
     hit_count: u32 = 1,
     depth: u16 = 0,
     alive: bool,
@@ -30,6 +34,7 @@ pub const RadixNode = struct {
     frontier_next: u32 = vpage.NONE,
     gen: u32 = 0,
     steer_salt: u128 = 0,
+    context_hash: u64 = 0,
 };
 
 pub const UniformBlockPool = struct {
@@ -360,7 +365,7 @@ pub const RadixTree = struct {
             var victim: ?u32 = null;
             var cur = self.prot_tail;
             while (cur != vpage.NONE) {
-                if (exclude_nid == null or exclude_nid.? != cur) {
+                if ((exclude_nid == null or exclude_nid.? != cur) and !self.nodes.items[cur].spotlight_pinned) {
                     victim = cur;
                     break;
                 }
@@ -369,7 +374,7 @@ pub const RadixTree = struct {
             if (victim == null) {
                 cur = self.f_prot_tail;
                 while (cur != vpage.NONE) {
-                    if (exclude_nid == null or exclude_nid.? != cur) {
+                    if ((exclude_nid == null or exclude_nid.? != cur) and !self.nodes.items[cur].spotlight_pinned) {
                         victim = cur;
                         break;
                     }
@@ -757,7 +762,7 @@ pub const RadixTree = struct {
         var best_id: ?u32 = null;
         for (self.nodes.items, 0..) |n, idx| {
             const nid: u32 = @intCast(idx);
-            if (!n.alive or n.tier != .ram or n.offload_slot == vpage.NONE) continue;
+            if (!n.alive or n.tier != .ram or n.offload_slot == vpage.NONE or n.spotlight_pinned) continue;
             if (containsNid(exclude_nids, nid)) continue;
             if (best_id == null or isColderCandidate(n, self.nodes.items[best_id.?])) {
                 best_id = nid;
@@ -766,7 +771,7 @@ pub const RadixTree = struct {
         if (best_id == null and exclude_nids.len > 0) {
             for (self.nodes.items, 0..) |n, idx| {
                 const nid: u32 = @intCast(idx);
-                if (!n.alive or n.tier != .ram or n.offload_slot == vpage.NONE) continue;
+                if (!n.alive or n.tier != .ram or n.offload_slot == vpage.NONE or n.spotlight_pinned) continue;
                 if (best_id == null or isColderCandidate(n, self.nodes.items[best_id.?])) {
                     best_id = nid;
                 }
@@ -784,6 +789,8 @@ pub const RadixTree = struct {
     fn nodeCanDemote(self: *const RadixTree, pager: *const KvPagerMod.KvPager, nid: u32) bool {
         const node = &self.nodes.items[nid];
         if (!node.alive or node.tier != .vram) return false;
+        // Spotlight-pinned spans (reusing `protected`) must stay VRAM-resident and never demote.
+        if (node.spotlight_pinned) return false;
         const pblocks = self.nodePhysBlocks(nid);
         for (self.trackedLayers(), 0..) |fv, fi| {
             const pb = pblocks[fi];
@@ -989,6 +996,14 @@ pub const RadixTree = struct {
     ) !u32 {
         std.debug.assert(phys.len == self.tracked_len);
         const depth: u16 = if (parent) |pid| self.nodes.items[pid].depth +| 1 else 0;
+        const ctx_hash: u64 = if (parent) |pid|
+            ChunkReuseIndex.chainContextHash(
+                self.nodes.items[pid].context_hash,
+                &self.nodes.items[pid].tokens,
+                self.nodes.items[pid].steer_salt,
+            )
+        else
+            0;
         const ek = edgeKey(parent, h);
         const prev_head = self.edge_head.get(ek);
         const new_id: u32 = if (self.free_node_ids.pop()) |recycled_id| blk_reuse: {
@@ -1001,6 +1016,7 @@ pub const RadixTree = struct {
                 .tokens = blk_ptr.*,
                 .block_hash = h,
                 .steer_salt = steer_salt,
+                .context_hash = ctx_hash,
                 .child_count = 0,
                 .last_used_tick = self.tick,
                 .pinned_snapshot_slot = snap_slot,
@@ -1019,6 +1035,8 @@ pub const RadixTree = struct {
             break :blk_reuse recycled_id;
         } else blk_new: {
             const nid: u32 = @intCast(self.nodes.items.len);
+            // Pre-reserve free_node_ids so eviction paths (including evictSemanticChunk) never allocate.
+            try self.free_node_ids.ensureTotalCapacity(self.allocator, @as(usize, nid) + 1);
             try self.phys_blocks_pool.appendSlice(self.allocator, phys);
             errdefer self.phys_blocks_pool.shrinkRetainingCapacity(@as(usize, nid) * self.tracked_len);
             try self.nodes.append(self.allocator, .{
@@ -1027,6 +1045,7 @@ pub const RadixTree = struct {
                 .tokens = blk_ptr.*,
                 .block_hash = h,
                 .steer_salt = steer_salt,
+                .context_hash = ctx_hash,
                 .child_count = 0,
                 .last_used_tick = self.tick,
                 .pinned_snapshot_slot = snap_slot,
@@ -1215,6 +1234,26 @@ pub const RadixTree = struct {
 
     /// Evicts coldest unreferenced uniform-pool leaf nodes (ref_count <= 1), releasing physical blocks
     /// back to `pool` and collecting any detached snapshot slot IDs.
+    fn isUniformChunkMemberActive(
+        self: *const RadixTree,
+        pool: UniformBlockPool,
+        chunk_id: u32,
+        exclude_nid: ?u32,
+    ) bool {
+        if (chunk_id == 0) return false;
+        for (self.nodes.items, 0..) |n, idx| {
+            const nid: u32 = @intCast(idx);
+            if (exclude_nid) |ex| {
+                if (nid == ex) continue;
+            }
+            if (!n.alive or !n.chunk_cohesive or n.chunk_id != chunk_id) continue;
+            if (n.spotlight_pinned) return true;
+            const pb = self.nodePhysBlocks(nid)[0];
+            if (pb != KvPagerMod.TAP_NONE and pool.ref_counts[pb] > 1) return true;
+        }
+        return false;
+    }
+
     pub fn evictUniformLru(
         self: *RadixTree,
         pool: UniformBlockPool,
@@ -1232,7 +1271,11 @@ pub const RadixTree = struct {
                 while (cur != vpage.NONE) {
                     const n = &self.nodes.items[cur];
                     const pb = self.nodePhysBlocks(cur)[0];
-                    if (n.alive and n.child_count == 0 and (pb == KvPagerMod.TAP_NONE or pool.ref_counts[pb] <= 1)) {
+                    const chunk_blocked = n.chunk_cohesive and n.chunk_id != 0 and
+                        self.isUniformChunkMemberActive(pool, n.chunk_id, cur);
+                    if (n.alive and n.child_count == 0 and !n.spotlight_pinned and !chunk_blocked and
+                        (pb == KvPagerMod.TAP_NONE or pool.ref_counts[pb] <= 1))
+                    {
                         ev_id_opt = cur;
                         break;
                     }
@@ -1269,6 +1312,7 @@ pub const RadixTree = struct {
     fn nodeCanEvict(self: *const RadixTree, pager: *const KvPagerMod.KvPager, nid: u32, include_offloaded: bool) bool {
         const node = &self.nodes.items[nid];
         if (!node.alive or node.child_count != 0) return false;
+        if (node.spotlight_pinned) return false;
         if (!include_offloaded and node.tier != .vram) return false;
         if (node.tier == .vram) {
             const pblocks = self.nodePhysBlocks(nid);
@@ -1278,7 +1322,169 @@ pub const RadixTree = struct {
                 if (pb != KvPagerMod.TAP_NONE and pager.ref_counts[fv][pb] > 1) return false;
             }
         }
+        // ChunkKV cohesion: prevent mid-chunk orphan eviction while any sibling in the chunk is active/pinned.
+        if (node.chunk_cohesive and node.chunk_id != 0) {
+            if (self.isChunkMemberActive(pager, node.chunk_id, nid)) return false;
+        }
         return true;
+    }
+
+    /// Marks alive nodes as members of an atomic ChunkKV semantic chunk (arXiv:2502.00299).
+    pub fn markSemanticChunk(self: *RadixTree, node_ids: []const u32, chunk_id: u32) !void {
+        if (chunk_id == 0) return error.InvalidArgs;
+        for (node_ids) |nid| {
+            if (nid >= self.nodes.items.len or !self.nodes.items[nid].alive) return error.InvalidArgs;
+        }
+        for (node_ids) |nid| {
+            self.nodes.items[nid].chunk_id = chunk_id;
+            self.nodes.items[nid].chunk_cohesive = true;
+        }
+    }
+
+    pub fn chunkMemberCount(self: *const RadixTree, chunk_id: u32) usize {
+        if (chunk_id == 0) return 0;
+        var count: usize = 0;
+        for (self.nodes.items) |n| {
+            if (n.alive and n.chunk_cohesive and n.chunk_id == chunk_id) count += 1;
+        }
+        return count;
+    }
+
+    pub fn isChunkMemberActive(
+        self: *const RadixTree,
+        pager: *const KvPagerMod.KvPager,
+        chunk_id: u32,
+        exclude_nid: ?u32,
+    ) bool {
+        if (chunk_id == 0) return false;
+        for (self.nodes.items, 0..) |n, idx| {
+            const nid: u32 = @intCast(idx);
+            if (exclude_nid) |ex| {
+                if (nid == ex) continue;
+            }
+            if (!n.alive or !n.chunk_cohesive or n.chunk_id != chunk_id) continue;
+            if (n.spotlight_pinned) return true;
+            if (n.tier == .vram) {
+                const pblocks = self.nodePhysBlocks(nid);
+                for (self.trackedLayers(), 0..) |fv, fi| {
+                    const pb = pblocks[fi];
+                    if (pb != KvPagerMod.TAP_NONE and pager.ref_counts[fv][pb] > 1) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Atomically evicts all members of a ChunkKV semantic chunk bottom-up.
+    /// If ANY member is spotlight-pinned or actively referenced, evicts 0 blocks.
+    pub fn evictSemanticChunk(
+        self: *RadixTree,
+        pager: *KvPagerMod.KvPager,
+        store_opt: ?*KvOffloadMod.KvOffloadStore,
+        chunk_id: u32,
+        tombstones_opt: ?*RecallableTombstoneTable,
+    ) usize {
+        if (chunk_id == 0) return 0;
+        if (self.isChunkMemberActive(pager, chunk_id, null)) return 0;
+        // Preflight: verify every alive child of a chunk member also belongs to `chunk_id`
+        // so bottom-up eviction cannot detach a leaf and then stall on an internal node.
+        for (self.nodes.items) |n| {
+            if (!n.alive) continue;
+            const pid = n.parent orelse continue;
+            if (pid >= self.nodes.items.len) continue;
+            const p = &self.nodes.items[pid];
+            if (p.alive and p.chunk_cohesive and p.chunk_id == chunk_id) {
+                if (!(n.chunk_cohesive and n.chunk_id == chunk_id)) return 0;
+            }
+        }
+        // Preflight: offloaded (.ram/.disk) chunk members require either a store to free
+        // their backing slot or a tombstone table with enough capacity to retain ownership.
+        if (store_opt == null) {
+            var need_slots: usize = 0;
+            for (self.nodes.items) |n| {
+                if (n.alive and n.chunk_cohesive and n.chunk_id == chunk_id and
+                    (n.tier == .ram or n.tier == .disk) and n.offload_slot != vpage.NONE)
+                {
+                    need_slots += 1;
+                }
+            }
+            if (need_slots > 0) {
+                const tb = tombstones_opt orelse return 0;
+                var avail_slots: usize = 0;
+                for (tb.entries) |e| {
+                    if (!e.valid or !e.owns_backing or e.offload_slot == vpage.NONE) {
+                        avail_slots += 1;
+                        if (avail_slots >= need_slots) break;
+                    }
+                }
+                if (avail_slots < need_slots) return 0;
+            }
+        }
+        const layers = self.trackedLayers();
+        var evicted: usize = 0;
+        while (true) {
+            var leaf_opt: ?u32 = null;
+            for (self.nodes.items, 0..) |n, idx| {
+                if (n.alive and n.chunk_cohesive and n.chunk_id == chunk_id and n.child_count == 0) {
+                    leaf_opt = @intCast(idx);
+                    break;
+                }
+            }
+            const ev_id = leaf_opt orelse break;
+            const node = &self.nodes.items[ev_id];
+            const was_vram = (node.tier == .vram);
+            var backing_retained = false;
+            if (tombstones_opt) |tb| {
+                if ((node.tier == .ram or node.tier == .disk) and node.offload_slot != vpage.NONE) {
+                    if (!tb.recordRetainingSlot(node, node.block_hash, node.offload_slot, node.tier, self.tick, store_opt)) {
+                        break;
+                    }
+                    backing_retained = true;
+                }
+            }
+            switch (node.tier) {
+                .vram => {
+                    if (node.protected and self.protected_vram_count > 0) {
+                        self.protected_vram_count -= 1;
+                    }
+                    const pblocks = self.nodePhysBlocksMut(ev_id);
+                    for (layers, 0..) |fv, fi| {
+                        releasePagerSlot(pager, fv, pblocks[fi]);
+                        pblocks[fi] = KvPagerMod.TAP_NONE;
+                    }
+                },
+                .ram => {
+                    if (!backing_retained) {
+                        if (store_opt) |st| st.freeRamSlot(node.offload_slot);
+                    }
+                    node.offload_slot = vpage.NONE;
+                    if (self.offloaded_ram_blocks > 0) self.offloaded_ram_blocks -= 1;
+                },
+                .disk => {
+                    if (!backing_retained) {
+                        if (store_opt) |st| st.freeDiskSlot(node.offload_slot);
+                    }
+                    node.offload_slot = vpage.NONE;
+                    if (self.offloaded_disk_blocks > 0) self.offloaded_disk_blocks -= 1;
+                },
+                .none => {},
+            }
+            self.detachEvictedNode(ev_id, was_vram);
+            evicted += 1;
+        }
+        return evicted;
+    }
+
+    pub fn recordTombstoneForNode(
+        self: *const RadixTree,
+        table: *RecallableTombstoneTable,
+        nid: u32,
+        summary_digest: u64,
+        offload_slot: u32,
+        prior_tier: vpage.Tier,
+    ) !void {
+        if (nid >= self.nodes.items.len or !self.nodes.items[nid].alive) return error.InvalidArgs;
+        table.record(&self.nodes.items[nid], summary_digest, offload_slot, prior_tier, self.tick);
     }
 
     pub fn detachSnapshotSlot(self: *RadixTree, ss: u32) void {
@@ -1400,6 +1606,947 @@ pub const RadixTree = struct {
 
     pub fn clearAllWithOffload(self: *RadixTree, pager: *KvPagerMod.KvPager, store_opt: ?*KvOffloadMod.KvOffloadStore) usize {
         return self.evictLruWithSnapsEx(pager, store_opt, std.math.maxInt(usize), null, null, true);
+    }
+};
+
+/// Maximum KV heads tracked inline by `HeadBudgetProfile` (zero heap allocation).
+pub const MAX_KV_HEADS: usize = 64;
+/// Maximum lightweight page digests retained inline by `RecallableTombstoneTable`.
+pub const MAX_RECALLABLE_TOMBSTONES: usize = 512;
+/// Maximum chunks representable in a single inline `CacheBlendMask` bitset.
+pub const MAX_BLEND_CHUNKS: usize = 64;
+
+/// Ada-KV (arXiv:2407.11550) + HeadKV (arXiv:2410.19258) head importance classification.
+pub const HeadClass = enum(u8) {
+    standard = 0,
+    reasoning = 1,
+    retrieval = 2,
+    sink = 3,
+
+    pub fn defaultWeightQ8(self: HeadClass) u16 {
+        return switch (self) {
+            .standard => 256, // 1.0x
+            .reasoning => 384, // 1.5x
+            .retrieval => 512, // 2.0x
+            .sink => 640, // 2.5x
+        };
+    }
+};
+
+/// Zero-allocation head-wise adaptive KV eviction budget allocator (Ada-KV + HeadKV).
+pub const HeadBudgetProfile = struct {
+    num_heads: u16 = 0,
+    classes: [MAX_KV_HEADS]HeadClass = @splat(.standard),
+    weights_q8: [MAX_KV_HEADS]u16 = @splat(256),
+    alloc_blocks: [MAX_KV_HEADS]u32 = @splat(0),
+    total_budget_blocks: u32 = 0,
+    min_blocks_per_head: u32 = 1,
+
+    pub fn initUniform(num_heads: u16, total_budget_blocks: u32, min_per_head: u32) !HeadBudgetProfile {
+        if (num_heads == 0 or num_heads > MAX_KV_HEADS) return error.InvalidArgs;
+        const min_req = std.math.mul(u32, num_heads, min_per_head) catch return error.Overflow;
+        if (total_budget_blocks < min_req) return error.BudgetTooSmall;
+        var p = HeadBudgetProfile{
+            .num_heads = num_heads,
+            .total_budget_blocks = total_budget_blocks,
+            .min_blocks_per_head = min_per_head,
+        };
+        try p.allocate();
+        return p;
+    }
+
+    pub fn setHeadClass(self: *HeadBudgetProfile, head_idx: u16, class: HeadClass) !void {
+        if (head_idx >= self.num_heads) return error.InvalidHeadIndex;
+        self.classes[head_idx] = class;
+        self.weights_q8[head_idx] = class.defaultWeightQ8();
+    }
+
+    pub fn setHeadWeightQ8(self: *HeadBudgetProfile, head_idx: u16, weight_q8: u16) !void {
+        if (head_idx >= self.num_heads) return error.InvalidHeadIndex;
+        if (weight_q8 == 0) return error.InvalidArgs;
+        self.weights_q8[head_idx] = weight_q8;
+    }
+
+    /// Allocates `total_budget_blocks` proportionally to `weights_q8`, guaranteeing
+    /// `min_blocks_per_head` per head and exact budget conservation.
+    pub fn allocate(self: *HeadBudgetProfile) !void {
+        if (self.num_heads == 0 or self.num_heads > MAX_KV_HEADS) return error.InvalidArgs;
+        const min_req = std.math.mul(u32, self.num_heads, self.min_blocks_per_head) catch return error.Overflow;
+        if (self.total_budget_blocks < min_req) return error.BudgetTooSmall;
+
+        var weight_sum: u64 = 0;
+        for (0..self.num_heads) |h| {
+            weight_sum += @max(@as(u16, 1), self.weights_q8[h]);
+            self.alloc_blocks[h] = self.min_blocks_per_head;
+        }
+        const extra: u64 = self.total_budget_blocks - min_req;
+        if (extra == 0 or weight_sum == 0) return;
+
+        var distributed: u64 = 0;
+        var rem_q16: [MAX_KV_HEADS]u64 = @splat(0);
+        for (0..self.num_heads) |h| {
+            const w: u64 = @max(@as(u16, 1), self.weights_q8[h]);
+            const num = extra * w;
+            const add = num / weight_sum;
+            rem_q16[h] = ((num % weight_sum) << 16) / weight_sum;
+            self.alloc_blocks[h] += @intCast(add);
+            distributed += add;
+        }
+        var leftover: u64 = extra - distributed;
+        var used: [MAX_KV_HEADS]bool = @splat(false);
+        while (leftover > 0) : (leftover -= 1) {
+            var best_h: usize = 0;
+            var best_found = false;
+            for (0..self.num_heads) |h| {
+                if (used[h]) continue;
+                if (!best_found or
+                    rem_q16[h] > rem_q16[best_h] or
+                    (rem_q16[h] == rem_q16[best_h] and self.weights_q8[h] > self.weights_q8[best_h]))
+                {
+                    best_h = h;
+                    best_found = true;
+                }
+            }
+            if (!best_found) break;
+            self.alloc_blocks[best_h] += 1;
+            used[best_h] = true;
+        }
+    }
+
+    pub fn budgetForHead(self: *const HeadBudgetProfile, head_idx: u16) u32 {
+        if (head_idx >= self.num_heads) return 0;
+        return self.alloc_blocks[head_idx];
+    }
+
+    pub fn retentionPriority(self: *const HeadBudgetProfile, head_idx: u16) u16 {
+        if (head_idx >= self.num_heads) return 0;
+        return self.weights_q8[head_idx];
+    }
+};
+
+/// ArkVale (NeurIPS'24) recallable page tombstone retaining lightweight page digests
+/// for demoted RAM/SSD blocks so sparse/needle lookups can recall evicted pages losslessly
+/// without full prefill recomputation (arXiv:2604.08426).
+pub const RecallableTombstone = struct {
+    block_hash: u64 = 0,
+    steer_salt: u128 = 0,
+    context_hash: u64 = 0,
+    position: u32 = 0,
+    tokens: [BLOCK_SIZE]u32 = @splat(0),
+    summary_digest: u64 = 0,
+    prior_tier: vpage.Tier = .none,
+    offload_slot: u32 = vpage.NONE,
+    evicted_tick: u64 = 0,
+    chunk_id: u32 = 0,
+    recall_count: u32 = 0,
+    lossless_backed: bool = false,
+    owns_backing: bool = false,
+    valid: bool = false,
+};
+
+/// Bounded zero-allocation ring table of ArkVale `RecallableTombstone` entries.
+pub const RecallableTombstoneTable = struct {
+    entries: [MAX_RECALLABLE_TOMBSTONES]RecallableTombstone = @splat(.{}),
+    write_cursor: usize = 0,
+    count: usize = 0,
+    recalls_hit: u64 = 0,
+    recalls_miss: u64 = 0,
+    overwrites: u64 = 0,
+
+    fn releaseEntryBacking(entry: *RecallableTombstone, store_opt: ?*KvOffloadMod.KvOffloadStore) !void {
+        if (entry.owns_backing and entry.offload_slot != vpage.NONE) {
+            const st = store_opt orelse return error.StoreRequired;
+            switch (entry.prior_tier) {
+                .ram => st.freeRamSlot(entry.offload_slot),
+                .disk => st.freeDiskSlot(entry.offload_slot),
+                else => return error.InvalidTier,
+            }
+        }
+        entry.owns_backing = false;
+        entry.lossless_backed = false;
+        entry.offload_slot = vpage.NONE;
+    }
+
+    /// Clears non-owning tombstone digests. Refuses (`error.OwnedBackingPresent`) if any
+    /// entry still owns a `.ram`/`.disk` backing slot so callers cannot silently leak slots;
+    /// use `releaseAll(store_opt)` to return owned backing slots to `KvOffloadStore`.
+    pub fn clear(self: *RecallableTombstoneTable) !void {
+        for (self.entries) |e| {
+            if (e.valid and e.owns_backing and e.offload_slot != vpage.NONE) {
+                return error.OwnedBackingPresent;
+            }
+        }
+        self.* = .{};
+    }
+
+    /// Releases every owned backing slot via `store_opt` and clears the table.
+    /// Fails closed (`error.StoreRequired`) without mutating entries if any owned
+    /// backing slot exists and `store_opt == null`.
+    pub fn releaseAll(self: *RecallableTombstoneTable, store_opt: ?*KvOffloadMod.KvOffloadStore) !void {
+        if (store_opt == null) {
+            for (self.entries) |e| {
+                if (e.valid and e.owns_backing and e.offload_slot != vpage.NONE) {
+                    return error.StoreRequired;
+                }
+            }
+        }
+        for (&self.entries) |*e| {
+            if (e.valid) try releaseEntryBacking(e, store_opt);
+        }
+        self.* = .{};
+    }
+
+    pub fn len(self: *const RecallableTombstoneTable) usize {
+        return self.count;
+    }
+
+    fn writeSlot(
+        self: *RecallableTombstoneTable,
+        node: *const RadixNode,
+        summary_digest: u64,
+        offload_slot: u32,
+        prior_tier: vpage.Tier,
+        tick: u64,
+        owns_backing: bool,
+        store_opt: ?*KvOffloadMod.KvOffloadStore,
+    ) bool {
+        // Only owned retained slots are tracked as losslessly recallable; borrowed slots cannot be verified live.
+        const backed = owns_backing and (prior_tier == .ram or prior_tier == .disk) and offload_slot != vpage.NONE;
+        var slot = self.write_cursor;
+        // Without a store to free owned backing, never overwrite an entry that still owns a RAM/SSD slot.
+        if (store_opt == null and self.entries[slot].valid and
+            self.entries[slot].owns_backing and self.entries[slot].offload_slot != vpage.NONE)
+        {
+            var found: ?usize = null;
+            for (1..MAX_RECALLABLE_TOMBSTONES) |step| {
+                const cand = (self.write_cursor + step) % MAX_RECALLABLE_TOMBSTONES;
+                const ce = self.entries[cand];
+                if (!ce.valid or !ce.owns_backing or ce.offload_slot == vpage.NONE) {
+                    found = cand;
+                    break;
+                }
+            }
+            slot = found orelse return false;
+        }
+        if (self.entries[slot].valid) {
+            releaseEntryBacking(&self.entries[slot], store_opt) catch return false;
+            self.overwrites +%= 1;
+        } else {
+            self.count += 1;
+        }
+        self.entries[slot] = .{
+            .block_hash = node.block_hash,
+            .steer_salt = node.steer_salt,
+            .context_hash = node.context_hash,
+            .position = @as(u32, node.depth) * @as(u32, BLOCK_SIZE),
+            .tokens = node.tokens,
+            .summary_digest = summary_digest,
+            .prior_tier = prior_tier,
+            .offload_slot = offload_slot,
+            .evicted_tick = tick,
+            .chunk_id = node.chunk_id,
+            .recall_count = 0,
+            .lossless_backed = backed,
+            .owns_backing = backed,
+            .valid = true,
+        };
+        self.write_cursor = (slot + 1) % MAX_RECALLABLE_TOMBSTONES;
+        return true;
+    }
+
+    /// Records a non-owning lightweight page digest (never marked `lossless_backed`).
+    pub fn record(
+        self: *RecallableTombstoneTable,
+        node: *const RadixNode,
+        summary_digest: u64,
+        offload_slot: u32,
+        prior_tier: vpage.Tier,
+        tick: u64,
+    ) void {
+        _ = self.writeSlot(node, summary_digest, offload_slot, prior_tier, tick, false, null);
+    }
+
+    /// Records a tombstone transferring ownership of `offload_slot` so the backing slot
+    /// cannot be recycled until the tombstone is consumed via `takeByTokens`, overwritten
+    /// (freeing the old slot to `store_opt`), or released via `releaseAll`.
+    /// Returns `false` if no slot could be recorded without dropping owned backing.
+    pub fn recordRetainingSlot(
+        self: *RecallableTombstoneTable,
+        node: *const RadixNode,
+        summary_digest: u64,
+        offload_slot: u32,
+        prior_tier: vpage.Tier,
+        tick: u64,
+        store_opt: ?*KvOffloadMod.KvOffloadStore,
+    ) bool {
+        return self.writeSlot(node, summary_digest, offload_slot, prior_tier, tick, true, store_opt);
+    }
+
+    fn matchesCausalKey(
+        e: *const RecallableTombstone,
+        h: u64,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) bool {
+        return e.valid and e.lossless_backed and
+            e.block_hash == h and
+            e.steer_salt == steer_salt and
+            e.position == position and
+            e.context_hash == context_hash and
+            std.mem.eql(u32, &e.tokens, tokens);
+    }
+
+    /// Consumes a recallable tombstone matching exact causal identity `(tokens, steer_salt, position, context_hash)`
+    /// and transfers backing-slot ownership to the caller.
+    pub fn takeByTokens(
+        self: *RecallableTombstoneTable,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) ?RecallableTombstone {
+        const h = RadixTree.hashBlockSalted(tokens, steer_salt);
+        for (&self.entries) |*e| {
+            if (matchesCausalKey(e, h, tokens, steer_salt, position, context_hash)) {
+                e.recall_count +|= 1;
+                self.recalls_hit +%= 1;
+                var out = e.*;
+                out.owns_backing = false;
+                e.* = .{};
+                if (self.count > 0) self.count -= 1;
+                return out;
+            }
+        }
+        self.recalls_miss +%= 1;
+        return null;
+    }
+
+    pub fn peekByTokens(
+        self: *const RecallableTombstoneTable,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) ?RecallableTombstone {
+        const h = RadixTree.hashBlockSalted(tokens, steer_salt);
+        for (&self.entries) |*e| {
+            if (matchesCausalKey(e, h, tokens, steer_salt, position, context_hash)) {
+                return e.*;
+            }
+        }
+        return null;
+    }
+
+    pub fn recallByTokens(
+        self: *RecallableTombstoneTable,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) ?RecallableTombstone {
+        const h = RadixTree.hashBlockSalted(tokens, steer_salt);
+        for (&self.entries) |*e| {
+            if (matchesCausalKey(e, h, tokens, steer_salt, position, context_hash)) {
+                e.recall_count +|= 1;
+                self.recalls_hit +%= 1;
+                return e.*;
+            }
+        }
+        self.recalls_miss +%= 1;
+        return null;
+    }
+
+    pub fn findByDigest(self: *const RecallableTombstoneTable, summary_digest: u64) ?RecallableTombstone {
+        for (self.entries) |e| {
+            if (e.valid and e.lossless_backed and e.summary_digest == summary_digest) return e;
+        }
+        return null;
+    }
+};
+
+/// `/v1/spotlight` pinning hook reusing the existing `RadixNode.protected` bit so
+/// spotlighted spans stay exempt from SLRU cap demotion and eviction.
+pub const SpotlightPinHook = struct {
+    pinned_count: usize = 0,
+    pin_calls: u64 = 0,
+    unpin_calls: u64 = 0,
+
+    pub fn pinSpan(self: *SpotlightPinHook, tree: *RadixTree, node_ids: []const u32) usize {
+        self.pin_calls +%= 1;
+        var added: usize = 0;
+        for (node_ids) |nid| {
+            if (nid >= tree.nodes.items.len or !tree.nodes.items[nid].alive) continue;
+            const node = &tree.nodes.items[nid];
+            if (node.spotlight_pinned) continue;
+            node.pre_pin_protected = node.protected;
+            node.spotlight_pinned = true;
+            node.protected = true;
+            if (!node.pre_pin_protected and node.tier == .vram) {
+                tree.protected_vram_count += 1;
+            }
+            tree.syncNodeLists(nid);
+            self.pinned_count += 1;
+            added += 1;
+        }
+        return added;
+    }
+
+    pub fn unpinSpan(self: *SpotlightPinHook, tree: *RadixTree, node_ids: []const u32) usize {
+        self.unpin_calls +%= 1;
+        var removed: usize = 0;
+        for (node_ids) |nid| {
+            if (nid >= tree.nodes.items.len or !tree.nodes.items[nid].alive) continue;
+            const node = &tree.nodes.items[nid];
+            if (!node.spotlight_pinned) continue;
+            const restore = node.pre_pin_protected;
+            node.spotlight_pinned = false;
+            node.pre_pin_protected = false;
+            if (node.protected != restore) {
+                if (node.tier == .vram) {
+                    if (restore) {
+                        tree.protected_vram_count += 1;
+                    } else if (tree.protected_vram_count > 0) {
+                        tree.protected_vram_count -= 1;
+                    }
+                }
+                node.protected = restore;
+            }
+            tree.syncNodeLists(nid);
+            if (self.pinned_count > 0) self.pinned_count -= 1;
+            removed += 1;
+        }
+        return removed;
+    }
+
+    pub fn isPinned(tree: *const RadixTree, nid: u32) bool {
+        if (nid >= tree.nodes.items.len) return false;
+        const n = &tree.nodes.items[nid];
+        return n.alive and n.protected and n.spotlight_pinned;
+    }
+};
+
+/// CacheBlend (EuroSys'25, arXiv:2405.16444) inline dirty bitmask tracking which reused
+/// non-prefix chunks require selective cross-chunk KV recomputation.
+pub const CacheBlendMask = struct {
+    bits: u64 = 0,
+    total_chunks: u8 = 0,
+    recompute_ratio_q16: u16 = 0,
+
+    pub fn markDirty(self: *CacheBlendMask, chunk_idx: usize) void {
+        if (chunk_idx >= MAX_BLEND_CHUNKS) return;
+        self.bits |= (@as(u64, 1) << @intCast(chunk_idx));
+    }
+
+    pub fn isDirty(self: CacheBlendMask, chunk_idx: usize) bool {
+        if (chunk_idx >= MAX_BLEND_CHUNKS) return true;
+        return (self.bits & (@as(u64, 1) << @intCast(chunk_idx))) != 0;
+    }
+
+    pub fn dirtyCount(self: CacheBlendMask) usize {
+        return @popCount(self.bits);
+    }
+
+    pub fn cleanCount(self: CacheBlendMask) usize {
+        const d = self.dirtyCount();
+        return if (self.total_chunks > d) self.total_chunks - d else 0;
+    }
+
+    pub fn needsFullRecompute(self: CacheBlendMask) bool {
+        return self.total_chunks > 0 and self.dirtyCount() >= self.total_chunks;
+    }
+
+    pub fn refreshRatio(self: *CacheBlendMask) void {
+        if (self.total_chunks == 0) {
+            self.recompute_ratio_q16 = 0;
+            return;
+        }
+        const d: u64 = @intCast(@min(self.dirtyCount(), self.total_chunks));
+        self.recompute_ratio_q16 = @intCast((d * 65_535) / @as(u64, self.total_chunks));
+    }
+};
+
+pub const ChunkBlendScanResult = struct {
+    matched_chunks: usize = 0,
+    recomputed_chunks: usize = 0,
+    /// Number of aligned chunks beyond `MAX_BLEND_CHUNKS` (64) that were not scanned
+    /// and MUST be recomputed (note: `dirty_mask.isDirty(i)` already returns `true` for `i >= 64`).
+    truncated_tail_chunks: usize = 0,
+    dirty_mask: CacheBlendMask = .{},
+
+    pub fn hasTruncatedTail(self: ChunkBlendScanResult) bool {
+        return self.truncated_tail_chunks > 0;
+    }
+};
+
+/// Maximum entries held inline by `ChunkReuseIndex` (zero heap allocation).
+pub const MAX_CHUNK_REUSE_CAP: usize = 512;
+const CHUNK_HASH_SLOTS: usize = MAX_CHUNK_REUSE_CAP * 2;
+const CHUNK_HASH_MASK: usize = CHUNK_HASH_SLOTS - 1;
+const CHUNK_INVALID_IDX: u16 = std.math.maxInt(u16);
+
+/// Single cached non-prefix KV chunk indexed for cross-request reuse (LMCache M6 P2).
+/// Causal KV reuse requires exact `(tokens, steer_salt, position, context_hash)` identity
+/// so identical tokens at different positions or under different preceding attention contexts
+/// never alias.
+pub const ChunkHashEntry = struct {
+    chunk_hash: u64 = 0,
+    tokens: [BLOCK_SIZE]u32 = @splat(0),
+    steer_salt: u128 = 0,
+    position: u32 = 0,
+    context_hash: u64 = 0,
+    phys_block: u32 = KvPagerMod.TAP_NONE,
+    offload_slot: u32 = vpage.NONE,
+    tier: vpage.Tier = .none,
+    request_id: u64 = 0,
+    chunk_index: u32 = 0,
+    hit_count: u32 = 0,
+    last_used_tick: u64 = 0,
+    alive: bool = false,
+};
+
+pub const ChunkInsertResult = struct {
+    entry_idx: usize,
+    evicted: ?ChunkHashEntry = null,
+    updated: bool = false,
+};
+
+/// Bounded, zero-allocation, zero-churn LRU chunk hash index for cross-request
+/// non-prefix KV-chunk reuse (LMCache M6 P2). Uses an open-addressed hash table
+/// with backward-shift deletion (no tombstone buildup) and exact
+/// `(tokens, steer_salt, position, context_hash)` verification to guarantee zero
+/// false hash hits and preserve causal attention correctness.
+pub const ChunkReuseIndex = struct {
+    max_entries: usize,
+    count: usize = 0,
+    next_fresh: u16 = 0,
+    free_len: u16 = 0,
+    lru_head: u16 = CHUNK_INVALID_IDX,
+    lru_tail: u16 = CHUNK_INVALID_IDX,
+    tick: u64 = 1,
+
+    hits: u64 = 0,
+    misses: u64 = 0,
+    inserts: u64 = 0,
+    evictions: u64 = 0,
+    collisions_rejected: u64 = 0,
+
+    entries: [MAX_CHUNK_REUSE_CAP]ChunkHashEntry = undefined,
+    lru_prev: [MAX_CHUNK_REUSE_CAP]u16 = @splat(CHUNK_INVALID_IDX),
+    lru_next: [MAX_CHUNK_REUSE_CAP]u16 = @splat(CHUNK_INVALID_IDX),
+    entry_hash_slot: [MAX_CHUNK_REUSE_CAP]u16 = @splat(CHUNK_INVALID_IDX),
+    free_stack: [MAX_CHUNK_REUSE_CAP]u16 = undefined,
+    hash_slots: [CHUNK_HASH_SLOTS]u16 = @splat(CHUNK_INVALID_IDX),
+
+    pub fn init(max_entries: usize) !ChunkReuseIndex {
+        if (max_entries == 0 or max_entries > MAX_CHUNK_REUSE_CAP) {
+            return error.InvalidCapacity;
+        }
+        return .{ .max_entries = max_entries };
+    }
+
+    pub fn initDefault() ChunkReuseIndex {
+        return .{ .max_entries = MAX_CHUNK_REUSE_CAP };
+    }
+
+    pub fn reset(self: *ChunkReuseIndex) void {
+        self.count = 0;
+        self.next_fresh = 0;
+        self.free_len = 0;
+        self.lru_head = CHUNK_INVALID_IDX;
+        self.lru_tail = CHUNK_INVALID_IDX;
+        self.tick = 1;
+        self.hits = 0;
+        self.misses = 0;
+        self.inserts = 0;
+        self.evictions = 0;
+        self.collisions_rejected = 0;
+        self.hash_slots = @splat(CHUNK_INVALID_IDX);
+    }
+
+    pub fn len(self: *const ChunkReuseIndex) usize {
+        return self.count;
+    }
+
+    pub fn capacity(self: *const ChunkReuseIndex) usize {
+        return self.max_entries;
+    }
+
+    /// Chains a chunk into the running preceding-context digest for causal KV identity.
+    pub fn chainContextHash(
+        prev_context_hash: u64,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+    ) u64 {
+        const blk_h = RadixTree.hashBlockSalted(tokens, steer_salt);
+        var h = prev_context_hash *% 0x9e37_79b9_7f4a_7c15;
+        h ^= blk_h +% 0x517c_c1b7_2722_0a95;
+        h *%= 0xbf58_476d_1ce4_e5b9;
+        h ^= h >> 30;
+        h *%= 0x94d0_49bb_1331_11eb;
+        h ^= h >> 31;
+        return h;
+    }
+
+    pub fn computeChunkHash(
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) u64 {
+        var h = RadixTree.hashBlockSalted(tokens, steer_salt);
+        h ^= @as(u64, position) +% 0x9e37_79b9_7f4a_7c15;
+        h *%= 0xbf58_476d_1ce4_e5b9;
+        h ^= context_hash +% 0x94d0_49bb_1331_11eb;
+        h *%= 0x94d0_49bb_1331_11eb;
+        h ^= h >> 31;
+        return h;
+    }
+
+    fn slotForHash(h: u64) usize {
+        return @intCast(h & @as(u64, CHUNK_HASH_MASK));
+    }
+
+    fn lruUnlink(self: *ChunkReuseIndex, idx: u16) void {
+        const p = self.lru_prev[idx];
+        const n = self.lru_next[idx];
+        if (p != CHUNK_INVALID_IDX) {
+            self.lru_next[p] = n;
+        } else {
+            self.lru_head = n;
+        }
+        if (n != CHUNK_INVALID_IDX) {
+            self.lru_prev[n] = p;
+        } else {
+            self.lru_tail = p;
+        }
+        self.lru_prev[idx] = CHUNK_INVALID_IDX;
+        self.lru_next[idx] = CHUNK_INVALID_IDX;
+    }
+
+    fn lruPushHead(self: *ChunkReuseIndex, idx: u16) void {
+        const old = self.lru_head;
+        self.lru_prev[idx] = CHUNK_INVALID_IDX;
+        self.lru_next[idx] = old;
+        if (old != CHUNK_INVALID_IDX) {
+            self.lru_prev[old] = idx;
+        } else {
+            self.lru_tail = idx;
+        }
+        self.lru_head = idx;
+    }
+
+    fn lruMoveToHead(self: *ChunkReuseIndex, idx: u16) void {
+        if (self.lru_head == idx) return;
+        self.lruUnlink(idx);
+        self.lruPushHead(idx);
+    }
+
+    fn hashInsert(self: *ChunkReuseIndex, idx: u16, h: u64) void {
+        var slot = slotForHash(h);
+        while (self.hash_slots[slot] != CHUNK_INVALID_IDX) {
+            slot = (slot + 1) & CHUNK_HASH_MASK;
+        }
+        self.hash_slots[slot] = idx;
+        self.entry_hash_slot[idx] = @intCast(slot);
+    }
+
+    /// Backward-shift deletion preserves probe chains without tombstones (zero churn).
+    fn hashRemoveAt(self: *ChunkReuseIndex, del_slot: usize) void {
+        var empty = del_slot;
+        var scan = (empty + 1) & CHUNK_HASH_MASK;
+        while (self.hash_slots[scan] != CHUNK_INVALID_IDX) : (scan = (scan + 1) & CHUNK_HASH_MASK) {
+            const idx = self.hash_slots[scan];
+            const home = slotForHash(self.entries[idx].chunk_hash);
+            const dist_scan = (scan -% home) & CHUNK_HASH_MASK;
+            const dist_empty = (empty -% home) & CHUNK_HASH_MASK;
+            if (dist_empty < dist_scan) {
+                self.hash_slots[empty] = idx;
+                self.entry_hash_slot[idx] = @intCast(empty);
+                empty = scan;
+            }
+        }
+        self.hash_slots[empty] = CHUNK_INVALID_IDX;
+    }
+
+    fn findSlotConst(
+        self: *const ChunkReuseIndex,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+        h: u64,
+    ) struct { slot: ?usize, rejected: u64 } {
+        var slot = slotForHash(h);
+        var rejected: u64 = 0;
+        var probes: usize = 0;
+        while (probes < CHUNK_HASH_SLOTS) : ({
+            slot = (slot + 1) & CHUNK_HASH_MASK;
+            probes += 1;
+        }) {
+            const idx = self.hash_slots[slot];
+            if (idx == CHUNK_INVALID_IDX) break;
+            const entry = &self.entries[idx];
+            if (entry.alive and entry.chunk_hash == h) {
+                if (entry.steer_salt == steer_salt and
+                    entry.position == position and
+                    entry.context_hash == context_hash and
+                    std.mem.eql(u32, &entry.tokens, tokens))
+                {
+                    return .{ .slot = slot, .rejected = rejected };
+                }
+                rejected += 1;
+            }
+        }
+        return .{ .slot = null, .rejected = rejected };
+    }
+
+    /// Non-mutating lookup for exact chunk match `(tokens, steer_salt, position, context_hash)`.
+    pub fn peek(
+        self: *const ChunkReuseIndex,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) ?*const ChunkHashEntry {
+        const h = computeChunkHash(tokens, steer_salt, position, context_hash);
+        const found = self.findSlotConst(tokens, steer_salt, position, context_hash, h);
+        const slot = found.slot orelse return null;
+        return &self.entries[self.hash_slots[slot]];
+    }
+
+    /// Looks up a shared non-prefix chunk by exact `(tokens, steer_salt, position, context_hash)`,
+    /// promoting it to the LRU head on hit. Zero allocation.
+    pub fn lookup(
+        self: *ChunkReuseIndex,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) ?*const ChunkHashEntry {
+        self.tick += 1;
+        const h = computeChunkHash(tokens, steer_salt, position, context_hash);
+        const found = self.findSlotConst(tokens, steer_salt, position, context_hash, h);
+        self.collisions_rejected +|= found.rejected;
+        const slot = found.slot orelse {
+            self.misses +|= 1;
+            return null;
+        };
+        const idx = self.hash_slots[slot];
+        self.entries[idx].hit_count +|= 1;
+        self.entries[idx].last_used_tick = self.tick;
+        self.lruMoveToHead(idx);
+        self.hits +|= 1;
+        return &self.entries[idx];
+    }
+
+    /// Inserts or updates a chunk entry keyed by `(tokens, steer_salt, position, context_hash)`,
+    /// evicting the LRU tail in O(1) when full. Returns the evicted entry (if any) so callers
+    /// can release backing refcounts.
+    pub fn insert(
+        self: *ChunkReuseIndex,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+        phys_block: u32,
+        offload_slot: u32,
+        tier: vpage.Tier,
+        request_id: u64,
+        chunk_index: u32,
+    ) ChunkInsertResult {
+        self.tick += 1;
+        const h = computeChunkHash(tokens, steer_salt, position, context_hash);
+        const found = self.findSlotConst(tokens, steer_salt, position, context_hash, h);
+        self.collisions_rejected +|= found.rejected;
+        if (found.slot) |slot| {
+            const idx = self.hash_slots[slot];
+            const prev = self.entries[idx];
+            const backing_changed = prev.phys_block != phys_block or
+                prev.offload_slot != offload_slot or
+                prev.tier != tier;
+            self.entries[idx].phys_block = phys_block;
+            self.entries[idx].offload_slot = offload_slot;
+            self.entries[idx].tier = tier;
+            self.entries[idx].request_id = request_id;
+            self.entries[idx].chunk_index = chunk_index;
+            self.entries[idx].last_used_tick = self.tick;
+            self.entries[idx].hit_count +|= 1;
+            self.lruMoveToHead(idx);
+            return .{
+                .entry_idx = idx,
+                .evicted = if (backing_changed) prev else null,
+                .updated = true,
+            };
+        }
+
+        var evicted: ?ChunkHashEntry = null;
+        const idx: u16 = if (self.count >= self.max_entries) blk_evict: {
+            const victim = self.lru_tail;
+            std.debug.assert(victim != CHUNK_INVALID_IDX);
+            evicted = self.entries[victim];
+            self.lruUnlink(victim);
+            self.hashRemoveAt(self.entry_hash_slot[victim]);
+            self.entry_hash_slot[victim] = CHUNK_INVALID_IDX;
+            self.evictions +|= 1;
+            break :blk_evict victim;
+        } else blk_alloc: {
+            self.count += 1;
+            if (self.free_len > 0) {
+                self.free_len -= 1;
+                break :blk_alloc self.free_stack[self.free_len];
+            }
+            const fresh = self.next_fresh;
+            self.next_fresh += 1;
+            break :blk_alloc fresh;
+        };
+
+        self.entries[idx] = .{
+            .chunk_hash = h,
+            .tokens = tokens.*,
+            .steer_salt = steer_salt,
+            .position = position,
+            .context_hash = context_hash,
+            .phys_block = phys_block,
+            .offload_slot = offload_slot,
+            .tier = tier,
+            .request_id = request_id,
+            .chunk_index = chunk_index,
+            .hit_count = 1,
+            .last_used_tick = self.tick,
+            .alive = true,
+        };
+        self.hashInsert(idx, h);
+        self.lruPushHead(idx);
+        self.inserts +|= 1;
+        return .{ .entry_idx = idx, .evicted = evicted, .updated = false };
+    }
+
+    /// Removes a chunk entry by exact `(tokens, steer_salt, position, context_hash)`,
+    /// returning a copy if present.
+    pub fn remove(
+        self: *ChunkReuseIndex,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) ?ChunkHashEntry {
+        const h = computeChunkHash(tokens, steer_salt, position, context_hash);
+        const found = self.findSlotConst(tokens, steer_salt, position, context_hash, h);
+        self.collisions_rejected +|= found.rejected;
+        const slot = found.slot orelse return null;
+        const idx = self.hash_slots[slot];
+        const copy = self.entries[idx];
+        self.lruUnlink(idx);
+        self.hashRemoveAt(slot);
+        self.entry_hash_slot[idx] = CHUNK_INVALID_IDX;
+        self.entries[idx].alive = false;
+        self.free_stack[self.free_len] = idx;
+        self.free_len += 1;
+        self.count -= 1;
+        return copy;
+    }
+
+    /// Evicts and returns the least-recently-used chunk entry, or `null` if empty.
+    pub fn evictLru(self: *ChunkReuseIndex) ?ChunkHashEntry {
+        const victim = self.lru_tail;
+        if (victim == CHUNK_INVALID_IDX) return null;
+        const copy = self.entries[victim];
+        self.lruUnlink(victim);
+        self.hashRemoveAt(self.entry_hash_slot[victim]);
+        self.entry_hash_slot[victim] = CHUNK_INVALID_IDX;
+        self.entries[victim].alive = false;
+        self.free_stack[self.free_len] = victim;
+        self.free_len += 1;
+        self.count -= 1;
+        self.evictions +|= 1;
+        return copy;
+    }
+
+    /// Scans all aligned `BLOCK_SIZE` chunks in `tokens` starting at `base_position`
+    /// with preceding context digest `initial_context_hash`, chaining each chunk into
+    /// the running context hash, and returns how many match exact causal identity.
+    pub fn scanReusableChunks(
+        self: *ChunkReuseIndex,
+        tokens: []const u32,
+        steer_salt: u128,
+        base_position: u32,
+        initial_context_hash: u64,
+    ) usize {
+        const n_chunks = tokens.len / BLOCK_SIZE;
+        var matched: usize = 0;
+        var ctx_hash = initial_context_hash;
+        for (0..n_chunks) |ci| {
+            const off = std.math.cast(u32, ci * BLOCK_SIZE) orelse break;
+            const pos = std.math.add(u32, base_position, off) catch break;
+            const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[ci * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
+            if (self.lookup(blk_ptr, steer_salt, pos, ctx_hash) != null) matched += 1;
+            ctx_hash = chainContextHash(ctx_hash, blk_ptr, steer_salt);
+        }
+        return matched;
+    }
+
+    /// Scans aligned `BLOCK_SIZE` chunks and emits a CacheBlend selective-recompute dirty mask.
+    /// Any cache miss is marked dirty; hits whose divergence exceeds `recompute_threshold_q16`
+    /// (or the boundary chunk immediately following a miss when no divergence scores are supplied)
+    /// are also marked dirty so cross-chunk attention stays accurate without full recompute.
+    pub fn scanReusableChunksWithBlend(
+        self: *ChunkReuseIndex,
+        tokens: []const u32,
+        steer_salt: u128,
+        base_position: u32,
+        initial_context_hash: u64,
+        divergence_scores_q16: []const u16,
+        recompute_threshold_q16: u16,
+    ) ChunkBlendScanResult {
+        const all_chunks = tokens.len / BLOCK_SIZE;
+        const n_chunks = @min(all_chunks, MAX_BLEND_CHUNKS);
+        const tail_chunks = all_chunks - n_chunks;
+        var res = ChunkBlendScanResult{
+            .recomputed_chunks = tail_chunks,
+            .truncated_tail_chunks = tail_chunks,
+            .dirty_mask = .{ .total_chunks = @intCast(n_chunks) },
+        };
+        var ctx_hash = initial_context_hash;
+        var prev_missed = false;
+        for (0..n_chunks) |ci| {
+            const off = std.math.cast(u32, ci * BLOCK_SIZE) orelse {
+                for (ci..n_chunks) |rem| {
+                    res.dirty_mask.markDirty(rem);
+                    res.recomputed_chunks += 1;
+                }
+                break;
+            };
+            const pos = std.math.add(u32, base_position, off) catch {
+                for (ci..n_chunks) |rem| {
+                    res.dirty_mask.markDirty(rem);
+                    res.recomputed_chunks += 1;
+                }
+                break;
+            };
+            const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[ci * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
+            const hit = self.lookup(blk_ptr, steer_salt, pos, ctx_hash) != null;
+            if (hit) {
+                res.matched_chunks += 1;
+                const force_blend = if (ci < divergence_scores_q16.len)
+                    divergence_scores_q16[ci] > recompute_threshold_q16
+                else
+                    prev_missed;
+                if (force_blend) {
+                    res.dirty_mask.markDirty(ci);
+                    res.recomputed_chunks += 1;
+                }
+                prev_missed = false;
+            } else {
+                res.dirty_mask.markDirty(ci);
+                res.recomputed_chunks += 1;
+                prev_missed = true;
+            }
+            ctx_hash = chainContextHash(ctx_hash, blk_ptr, steer_salt);
+        }
+        res.dirty_mask.refreshRatio();
+        return res;
     }
 };
 
@@ -1948,4 +3095,117 @@ test "RadixTree SteerCacheSalt isolates uniform prefix and snapshots" {
     const ev = tree.clearUniformAll(h.pool());
     try std.testing.expectEqual(@as(usize, 4), ev);
     try std.testing.expectEqual(@as(usize, 8), h.free_len);
+}
+
+test "ChunkReuseIndex bounded zero-churn LRU reuses non-prefix chunks and isolates salts" {
+    try std.testing.expectError(error.InvalidCapacity, ChunkReuseIndex.init(0));
+    try std.testing.expectError(error.InvalidCapacity, ChunkReuseIndex.init(MAX_CHUNK_REUSE_CAP + 1));
+
+    var idx = try ChunkReuseIndex.init(3);
+
+    var c0: [BLOCK_SIZE]u32 = undefined;
+    var c1: [BLOCK_SIZE]u32 = undefined;
+    var c2: [BLOCK_SIZE]u32 = undefined;
+    var c3: [BLOCK_SIZE]u32 = undefined;
+    var prefix_a: [BLOCK_SIZE]u32 = undefined;
+    var prefix_b: [BLOCK_SIZE]u32 = undefined;
+    for (0..BLOCK_SIZE) |i| {
+        c0[i] = @intCast(100 + i);
+        c1[i] = @intCast(200 + i);
+        c2[i] = @intCast(300 + i);
+        c3[i] = @intCast(400 + i);
+        prefix_a[i] = @intCast(900 + i);
+        prefix_b[i] = @intCast(1900 + i);
+    }
+
+    // Insert 3 non-prefix chunks (capacity = 3) with explicit causal position & context_hash.
+    const ctx_b = ChunkReuseIndex.chainContextHash(0, &prefix_b, 0);
+    const ctx_c0 = ChunkReuseIndex.chainContextHash(ctx_b, &c0, 0);
+    const ctx_c1 = ChunkReuseIndex.chainContextHash(ctx_c0, &c1, 0);
+    const ctx_c2 = ChunkReuseIndex.chainContextHash(ctx_c1, &c2, 0);
+    const pos_c0: u32 = BLOCK_SIZE;
+    const pos_c1: u32 = 2 * BLOCK_SIZE;
+    const pos_c2: u32 = 3 * BLOCK_SIZE;
+    const pos_c3: u32 = 2 * BLOCK_SIZE;
+
+    const r0 = idx.insert(&c0, 0, pos_c0, ctx_b, 10, vpage.NONE, .vram, 1, 5);
+    try std.testing.expect(r0.evicted == null and !r0.updated);
+    _ = idx.insert(&c1, 0, pos_c1, ctx_c0, 11, vpage.NONE, .vram, 1, 6);
+    _ = idx.insert(&c2, 0, pos_c2, ctx_c1, 12, 2, .ram, 2, 9);
+    try std.testing.expectEqual(@as(usize, 3), idx.len());
+
+    // Touch c0 -> order becomes [c0 (MRU), c2, c1 (LRU)].
+    const hit0 = idx.lookup(&c0, 0, pos_c0, ctx_b).?;
+    try std.testing.expectEqual(@as(u32, 10), hit0.phys_block);
+    try std.testing.expectEqual(@as(u32, 2), hit0.hit_count);
+
+    // Different steer_salt, position, or preceding context_hash MUST miss.
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.lookup(&c0, 0xCAFE_BABE, pos_c0, ctx_b));
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.lookup(&c0, 0, pos_c0 + BLOCK_SIZE, ctx_b));
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.lookup(&c0, 0, pos_c0, ctx_b ^ 1));
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.peek(&c0, 0, pos_c0 + 1, ctx_b));
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.peek(&c0, 0, pos_c0, ChunkReuseIndex.chainContextHash(0, &prefix_a, 0)));
+
+    // Inserting c3 at capacity (placed at pos_c3 after prefix_b + c0) evicts LRU tail (c1).
+    const r3 = idx.insert(&c3, 0, pos_c3, ctx_c0, 13, vpage.NONE, .vram, 3, 12);
+    try std.testing.expectEqual(@as(u32, 11), r3.evicted.?.phys_block);
+    try std.testing.expectEqual(@as(usize, 3), idx.len());
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.peek(&c1, 0, pos_c1, ctx_c0));
+    try std.testing.expect(idx.peek(&c0, 0, pos_c0, ctx_b) != null);
+    try std.testing.expect(idx.peek(&c2, 0, pos_c2, ctx_c1) != null);
+    _ = ctx_c2;
+
+    // Cross-request scan with identical prefix_b + position + context matches c0 & c3.
+    var req_b: [4 * BLOCK_SIZE]u32 = undefined;
+    @memcpy(req_b[0..BLOCK_SIZE], &prefix_b);
+    @memcpy(req_b[BLOCK_SIZE .. 2 * BLOCK_SIZE], &c0);
+    @memcpy(req_b[2 * BLOCK_SIZE .. 3 * BLOCK_SIZE], &c3);
+    @memcpy(req_b[3 * BLOCK_SIZE .. 4 * BLOCK_SIZE], &prefix_a);
+    try std.testing.expectEqual(@as(usize, 2), idx.scanReusableChunks(&req_b, 0, 0, 0));
+
+    // Shifted base_position or altered preceding token (context_hash mismatch) MUST yield 0 hits.
+    try std.testing.expectEqual(@as(usize, 0), idx.scanReusableChunks(&req_b, 0, BLOCK_SIZE, 0));
+    try std.testing.expectEqual(@as(usize, 0), idx.scanReusableChunks(&req_b, 0, 0, 0xDEAD_BEEF));
+    var req_diff_ctx = req_b;
+    req_diff_ctx[0] ^= 1;
+    try std.testing.expectEqual(@as(usize, 0), idx.scanReusableChunks(&req_diff_ctx, 0, 0, 0));
+
+    // Heavy churn (no tombstone accumulation / no capacity drift).
+    for (0..4000) |step| {
+        var tmp: [BLOCK_SIZE]u32 = undefined;
+        for (&tmp, 0..) |*t, i| t.* = @intCast(step * 31 + i);
+        const res = idx.insert(
+            &tmp,
+            0,
+            @intCast((step % 64) * BLOCK_SIZE),
+            @intCast(step),
+            @intCast(step),
+            vpage.NONE,
+            .vram,
+            step,
+            @intCast(step % 16),
+        );
+        try std.testing.expect(res.evicted != null);
+        try std.testing.expectEqual(@as(usize, 3), idx.len());
+    }
+
+    // Explicit remove + backward-shift deletion check under forced hash collision.
+    idx.reset();
+    _ = idx.insert(&c0, 0, pos_c0, ctx_b, 1, vpage.NONE, .vram, 1, 0);
+    _ = idx.insert(&c1, 0, pos_c1, ctx_c0, 2, vpage.NONE, .vram, 1, 1);
+    const h_shared = idx.entries[0].chunk_hash;
+    // Force c1 to share c0's hash bucket to exercise collision rejection & backward-shift delete.
+    idx.hashRemoveAt(idx.entry_hash_slot[1]);
+    idx.entries[1].chunk_hash = h_shared;
+    idx.hashInsert(1, h_shared);
+    // Remove c0; backward-shift must slide c1 down into c0's home slot (zero tombstones).
+    const removed0 = idx.remove(&c0, 0, pos_c0, ctx_b).?;
+    try std.testing.expectEqual(@as(u32, 1), removed0.phys_block);
+    try std.testing.expectEqual(@as(usize, 1), idx.len());
+    try std.testing.expectEqual(@as(u16, 1), idx.hash_slots[ChunkReuseIndex.slotForHash(h_shared)]);
+    const found_collided = idx.findSlotConst(&c1, 0, pos_c1, ctx_c0, h_shared);
+    try std.testing.expect(found_collided.slot != null);
+    try std.testing.expectEqual(@as(u32, 2), idx.evictLru().?.phys_block);
+    try std.testing.expectEqual(@as(usize, 0), idx.len());
+    try std.testing.expectEqual(@as(?ChunkHashEntry, null), idx.evictLru());
 }

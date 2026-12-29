@@ -42,6 +42,7 @@ const Hi2V7Kernels = struct {
     gemm_v6_p3sum: ?hal.KernelDesc = null,
     gemm_plain8: ?hal.KernelDesc = null,
     gemm_plain8_bm64: ?hal.KernelDesc = null,
+    gemm_plain8_bm64_bn128: ?hal.KernelDesc = null,
     gemm_p3tri_bm64: ?hal.KernelDesc = null,
     apply_epilogue: hal.KernelDesc,
 
@@ -60,6 +61,7 @@ const Hi2V7Kernels = struct {
             .gemm_v6_p3sum = device.getKernel(mod, "hix2_v7_gemm_v6_p3sum") catch null,
             .gemm_plain8 = device.getKernel(mod, "hix2_v7_gemm_plain8") catch null,
             .gemm_plain8_bm64 = device.getKernel(mod, "hix2_v7_gemm_plain8_sdot4_bm64_bn64") catch null,
+            .gemm_plain8_bm64_bn128 = device.getKernel(mod, "hix2_v7_gemm_plain8_sdot4_bm64_bn128") catch null,
             .gemm_p3tri_bm64 = device.getKernel(mod, "hix2_v7_gemm_p3tri_sdot4_bm64_bn64") catch null,
             .apply_epilogue = try device.getKernel(mod, "hix2_v7_apply_epilogue"),
         };
@@ -690,6 +692,23 @@ pub fn runTestHi2V7(
             try out.print("  [PASS] bm64_bn64 {s:<10}: max_abs={e:.2} untiled={d:.1}us bm64={d:.1}us speedup={d:.2}x\n", .{
                 bc.name, err, us_ref, us_opt, us_ref / us_opt,
             });
+            if (bc.cid == 23) if (k.gemm_plain8_bm64_bn128) |bn128_k| {
+                const bn128_grid: [3]u32 = .{ (bm_n + 127) / 128, (bm_m + 63) / 64, 1 };
+                try launch(c, bn128_k, bn128_grid, .{ 256, 1, 1 }, opt_args);
+                try arena.copyOut(device, std.mem.sliceAsBytes(bm_got_h), bm_out_got_d);
+                const err128 = maxAbsDiff(bm_got_h, bm_ref_h);
+                if (err128 > 1e-3) {
+                    try out.print("[FAIL] bm64_bn128 {s}: max_abs={e:.3}\n", .{ bc.name, err128 });
+                    return error.VerificationFailed;
+                }
+                const t128_0 = std.Io.Clock.awake.now(c.io).nanoseconds;
+                for (0..iters) |_| try launch(c, bn128_k, bn128_grid, .{ 256, 1, 1 }, opt_args);
+                const t128_1 = std.Io.Clock.awake.now(c.io).nanoseconds;
+                const us128 = @as(f64, @floatFromInt(t128_1 - t128_0)) / (@as(f64, @floatFromInt(iters)) * 1000.0);
+                try out.print("  [PASS] bm64_bn128 {s:<9}: max_abs={e:.2} untiled={d:.1}us bn128={d:.1}us speedup={d:.2}x\n", .{
+                    bc.name, err128, us_ref, us128, us_ref / us128,
+                });
+            };
         }
     }
 

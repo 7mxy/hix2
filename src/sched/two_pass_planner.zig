@@ -3,11 +3,30 @@
 //! Radix LRU leaves when needed) so prefill chunks never starve active decodes.
 const std = @import("std");
 const chunk_policy = @import("chunk_policy.zig");
+const step_pipeline = @import("step_pipeline.zig");
+
+pub const QueueRole = step_pipeline.QueueRole;
 
 pub const OffloadChunkHint = struct {
     offload_active: bool = false,
     offload_prefetch_ratio: f32 = 0.0,
     itl_budget_scale: f32 = 1.0,
+};
+
+/// Dual-queue / `SET_CU_MASK` planning hint fed from `StepPipelineState.dual_queue`
+/// or `hal.DualQueueSet` so each planned step records role assignment and barrier safety.
+pub const DualQueueHint = struct {
+    split_mode: bool = false,
+    scratch_disjoint: bool = false,
+    cu_mask_restricted: bool = false,
+
+    pub fn fromAdapter(adapter: *const step_pipeline.DualQueueEngineAdapter) DualQueueHint {
+        return .{
+            .split_mode = adapter.split_mode,
+            .scratch_disjoint = adapter.allRanksScratchDisjoint(),
+            .cu_mask_restricted = adapter.cu_mask_restricted,
+        };
+    }
 };
 
 pub const StepSlotView = struct {
@@ -31,7 +50,45 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
             pf_index: ?usize = null,
             any_in_use: bool = false,
             newest_active_index: ?usize = null,
+            active_queue_role: QueueRole = .unified,
+            prefill_queue_role: ?QueueRole = null,
+            cu_mask_restricted: bool = false,
+            allow_verify_mega: bool = true,
+            allow_stream_k_barrier: bool = true,
+            allow_concurrent_queues: bool = false,
         };
+
+        pub fn applyDualQueueHint(plan: *StepPlan, dual_q: DualQueueHint) void {
+            const barrier_ok = step_pipeline.canUseInterCtaBarrier(dual_q.cu_mask_restricted);
+            plan.cu_mask_restricted = dual_q.cu_mask_restricted;
+            plan.allow_verify_mega = barrier_ok;
+            plan.allow_stream_k_barrier = barrier_ok;
+            if (!dual_q.split_mode) {
+                plan.active_queue_role = .unified;
+                plan.prefill_queue_role = null;
+                plan.allow_concurrent_queues = false;
+                return;
+            }
+            const has_dec = plan.n_dec > 0;
+            const has_pf = plan.pf_index != null;
+            if (has_dec and has_pf) {
+                plan.active_queue_role = .decode;
+                plan.prefill_queue_role = if (dual_q.scratch_disjoint) .prefill else null;
+                plan.allow_concurrent_queues = dual_q.scratch_disjoint;
+            } else if (has_dec) {
+                plan.active_queue_role = .decode;
+                plan.prefill_queue_role = null;
+                plan.allow_concurrent_queues = false;
+            } else if (has_pf) {
+                plan.active_queue_role = .prefill;
+                plan.prefill_queue_role = null;
+                plan.allow_concurrent_queues = false;
+            } else {
+                plan.active_queue_role = .decode;
+                plan.prefill_queue_role = null;
+                plan.allow_concurrent_queues = false;
+            }
+        }
 
         pub fn extraBlocksForLen(owned_blocks: usize, max_seq_len: u32, end_pos: u32) u32 {
             const clamped = @min(max_seq_len, end_pos);
@@ -114,6 +171,20 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
                 0,
                 .{},
             );
+        }
+
+        pub fn planTwoPassStepWithDualQueue(
+            slots: []const StepSlotView,
+            max_seq_len: u32,
+            max_chunk: u32,
+            prefer_prefill: bool,
+            kv_pool: anytype,
+            offload: OffloadChunkHint,
+            dual_q: DualQueueHint,
+        ) StepPlan {
+            var plan = planTwoPassStepWithOffload(slots, max_seq_len, max_chunk, prefer_prefill, kv_pool, offload);
+            applyDualQueueHint(&plan, dual_q);
+            return plan;
         }
 
         pub fn planTwoPassStepWithOffload(
@@ -304,4 +375,88 @@ test "two_pass_planner adapts mixed prefill chunk and eviction target to KV leng
     );
     try std.testing.expectEqual(@as(?usize, 0), off_plan.pf_index);
     try std.testing.expectEqual(@as(usize, 20), off_pool.evict_requested); // 320 / 16 = 20 blocks
+}
+
+test "two_pass_planner records dual-queue roles and disables barriers under SET_CU_MASK" {
+    const P = Planner(8, 16);
+    const MockPool = struct {
+        free_blocks: u32,
+        pub fn freeBlocksCount(self: *const @This()) u32 {
+            return self.free_blocks;
+        }
+        pub fn evictRadixLru(_: *@This(), _: usize) usize {
+            return 0;
+        }
+    };
+
+    var pool = MockPool{ .free_blocks = 128 };
+    const mixed_slots = [_]StepSlotView{
+        .{ .in_use = true, .req_id = 1, .is_prefill = true, .prompt_len = 256, .processed_pos = 0, .seq_pos = 0, .owned_blocks = 0 },
+        .{ .in_use = true, .req_id = 2, .is_prefill = false, .prompt_len = 64, .processed_pos = 64, .seq_pos = 64, .owned_blocks = 5, .dec_lookahead = 1 },
+    };
+
+    // Unified legacy default preserves `.unified` role and enabled barriers.
+    const u_plan = P.planTwoPassStepWithDualQueue(&mixed_slots, 4096, 512, true, &pool, .{}, .{});
+    try std.testing.expectEqual(QueueRole.unified, u_plan.active_queue_role);
+    try std.testing.expect(u_plan.prefill_queue_role == null);
+    try std.testing.expect(!u_plan.allow_concurrent_queues);
+    try std.testing.expect(u_plan.allow_verify_mega);
+    try std.testing.expect(u_plan.allow_stream_k_barrier);
+
+    // Split + disjoint + restricted CU mask enables concurrent queues and disables barriers.
+    var ps = step_pipeline.StepPipelineState.init(true);
+    ps.dual_queue.split_mode = true;
+    ps.dual_queue.rank_count = 1;
+    ps.dual_queue.scratch_disjoint[0] = true;
+    ps.dual_queue.cu_mask_restricted = true;
+    ps.dual_queue.rank_cu_mask_restricted[0] = true;
+    const s_plan = P.planTwoPassStepWithDualQueue(
+        &mixed_slots,
+        4096,
+        512,
+        true,
+        &pool,
+        .{},
+        DualQueueHint.fromAdapter(&ps.dual_queue),
+    );
+    try std.testing.expectEqual(QueueRole.decode, s_plan.active_queue_role);
+    try std.testing.expectEqual(@as(?QueueRole, .prefill), s_plan.prefill_queue_role);
+    try std.testing.expect(s_plan.allow_concurrent_queues);
+    try std.testing.expect(s_plan.cu_mask_restricted);
+    try std.testing.expect(!s_plan.allow_verify_mega);
+    try std.testing.expect(!s_plan.allow_stream_k_barrier);
+
+    // Split + non-disjoint scratch disallows concurrent queues.
+    const nd_plan = P.planTwoPassStepWithDualQueue(
+        &mixed_slots,
+        4096,
+        512,
+        true,
+        &pool,
+        .{},
+        .{ .split_mode = true, .scratch_disjoint = false, .cu_mask_restricted = true },
+    );
+    try std.testing.expectEqual(QueueRole.decode, nd_plan.active_queue_role);
+    try std.testing.expect(nd_plan.prefill_queue_role == null);
+    try std.testing.expect(!nd_plan.allow_concurrent_queues);
+    try std.testing.expect(!nd_plan.allow_verify_mega);
+
+    // Pure prefill routes exclusively to `.prefill`.
+    const pf_only = [_]StepSlotView{
+        .{ .in_use = true, .req_id = 3, .is_prefill = true, .prompt_len = 256, .processed_pos = 0, .seq_pos = 0, .owned_blocks = 0 },
+    };
+    const pf_plan = P.planTwoPassStepWithDualQueue(
+        &pf_only,
+        4096,
+        512,
+        true,
+        &pool,
+        .{},
+        .{ .split_mode = true, .scratch_disjoint = true, .cu_mask_restricted = false },
+    );
+    try std.testing.expectEqual(QueueRole.prefill, pf_plan.active_queue_role);
+    try std.testing.expect(pf_plan.prefill_queue_role == null);
+    try std.testing.expect(!pf_plan.allow_concurrent_queues);
+    try std.testing.expect(pf_plan.allow_verify_mega);
+    try std.testing.expect(pf_plan.allow_stream_k_barrier);
 }

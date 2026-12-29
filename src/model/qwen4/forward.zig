@@ -3325,8 +3325,30 @@ fn submitRoutedMoeHi2V7Grouped(
         .flags = abi.HIX2_HI2V7_USE_SLC_BIT | w13_dedup_flag,
         .pad0 = 0,
     };
+    const p3tri_gemv_w13_ok: bool = blk_pw13: {
+        if (rk.k.is_metal or kv7.moe_gemv_pair_sk4_p3tri == null) break :blk_pw13 false;
+        for (e13_list) |m13| {
+            if (m13.desc_va == 0) continue;
+            if (m13.blk_k != 0 and m13.exp_u4_va != 0) break :blk_pw13 false;
+            const c = m13.uniform_cid;
+            if (!(c == 5 or c == 6 or c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk_pw13 false;
+        }
+        break :blk_pw13 true;
+    };
+    const p3tri_gemv_w2_ok: bool = blk_pw2: {
+        if (rk.k.is_metal or kv7.moe_gemv_pair_unrot128_p3tri == null) break :blk_pw2 false;
+        for (e2_list) |m2| {
+            if (m2.desc_va == 0) continue;
+            if (m2.rot_out != 128 or (m2.blk_k != 0 and m2.exp_u4_va != 0)) break :blk_pw2 false;
+            const c = m2.uniform_cid;
+            if (!(c == 5 or c == 6 or c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk_pw2 false;
+        }
+        break :blk_pw2 true;
+    };
     if (rk.k.is_metal) {
         try self.device.submitKernelEx(rk.q, k_gemv, .{ (2 * inter) / 16, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
+    } else if (p3tri_gemv_w13_ok) {
+        try self.device.submitKernelEx(rk.q, kv7.moe_gemv_pair_sk4_p3tri.?, .{ (2 * inter) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
     } else if (kv7.moe_gemv_pair_sk4) |k_sk4| {
         try self.device.submitKernelEx(rk.q, k_sk4, .{ (2 * inter) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
     } else {
@@ -3367,7 +3389,8 @@ fn submitRoutedMoeHi2V7Grouped(
         .flags = 0,
         .pad0 = 0,
     };
-    try self.device.submitKernelEx(rk.q, k_gemv_ur, .{ H / 128, pairs, 1 }, .{ 1024, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
+    const k_w2_gemv = if (p3tri_gemv_w2_ok) kv7.moe_gemv_pair_unrot128_p3tri.? else k_gemv_ur;
+    try self.device.submitKernelEx(rk.q, k_w2_gemv, .{ H / 128, pairs, 1 }, .{ 1024, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
 }
 
 fn submitRoutedMoeHi2V7(

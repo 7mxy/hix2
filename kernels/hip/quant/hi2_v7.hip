@@ -1692,6 +1692,163 @@ extern "C" __global__ __launch_bounds__(1024) void hix2_qwen4_hi2v7_moe_gemv_pai
     }
 }
 
+// Specialized p3tri + plain8 split-K4 unrot128 GEMV (rot_out == 128, no exp_u4).
+// Cuts VGPRs 79/81 -> 63/64 and LDS 4096 -> 2048 B (2 CTAs/WGP = 64 waves/WGP on RDNA1/2).
+extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri(
+    Hix2Qwen4Hi2V7MoeGemvArgs args) {
+    const uint32_t blk_r = blockIdx.x;
+    const uint32_t pid = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (pid >= args.pairs || args.expert_mod == 0u) return;
+
+    const bool out_f32 = ((args.flags & HIX2_HI2V7_OUT_F32_BIT) != 0u);
+    const uint32_t use_slc = ((args.flags & HIX2_HI2V7_USE_SLC_BIT) != 0u) ? 1u : 0u;
+    const uint32_t raw_eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid];
+    if (raw_eid == HIX2_MOE_SKIP_EID) {
+        if (tid < 128u) {
+            const uint32_t c = (blk_r << 7) + tid;
+            if (c < args.out_stride) v7_store_out_elem(args.out_va, static_cast<size_t>(pid) * args.out_stride + c, 0.0f, out_f32);
+        }
+        return;
+    }
+    const uint32_t eid = raw_eid % args.expert_mod;
+    G_CPTR(Hix2Hi2V7MoeExpertEntry) entry =
+        &reinterpret_cast<G_CPTR(Hix2Hi2V7MoeExpertEntry)>(args.expert_tbl_va)[eid];
+    if (entry->desc_va == 0ull) {
+        if (tid < 128u) {
+            const uint32_t c = (blk_r << 7) + tid;
+            if (c < args.out_stride) v7_store_out_elem(args.out_va, static_cast<size_t>(pid) * args.out_stride + c, 0.0f, out_f32);
+        }
+        return;
+    }
+    G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(entry->desc_va);
+    const uint32_t r_total = hix2_readfirst_u32(desc->r_total);
+    const uint32_t col0 = blk_r << 7;
+    if (col0 >= r_total) return;
+
+    const uint32_t k_cols = hix2_readfirst_u32(desc->k_cols);
+    const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
+    const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : r_total;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t r_wave = wave & 7u;
+    const uint32_t k_wave = wave >> 3;
+    const uint32_t rt = (blk_r << 3) + r_wave;
+    const uint32_t n_rt = r_total >> 4;
+    const uint32_t n_kt = k_cols >> 4;
+    const uint32_t n_words = hix2_readfirst_u32(desc->n_words);
+    const uint32_t cid = hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid));
+    const bool is_soa = ((desc->flags & HIX2_HI2V7_FLAG_SOA) != 0u);
+    const uint64_t codes_bytes = static_cast<uint64_t>(n_kt) * n_rt * n_words * 4ull;
+    const auto view = hix2_kir::kir_make_raw_buffer_view(desc->codes_va, codes_bytes, use_slc != 0u);
+    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
+    G_CPTR(uint32_t) x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(args.x_i8_va) + static_cast<size_t>(pid) * (x_stride >> 2);
+
+    const uint32_t row_in = lane >> 1;
+    const uint32_t khalf = lane & 1u;
+    const uint32_t r = (rt << 4) + row_in;
+    int32_t acc_i = 0;
+    if (rt < n_rt && k_wave < n_kt) {
+        if (cid == HIX2_HI2V7_CID_PLAIN8) {
+            for (uint32_t kt = k_wave; kt < n_kt; kt += 4u) {
+                uint32_t q03 = 0u, q47 = 0u;
+                v7_load_plain8_pair(codes, view, is_soa, use_slc, kt, rt, n_rt, lane, q03, q47);
+                const uint32_t xc = (kt << 2) + (khalf << 1);
+                acc_i = hix2_kir::kir_dot4_i8(q03, x_u32[xc + 0u], acc_i);
+                acc_i = hix2_kir::kir_dot4_i8(q47, x_u32[xc + 1u], acc_i);
+            }
+        } else if (cid == 17u || cid == 18u || cid == 38u) {
+            uint32_t wc = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, k_wave, rt, n_rt, lane);
+            uint32_t kt = k_wave;
+            #pragma unroll 1
+            for (; kt + 4u < n_kt; kt += 4u) {
+                const uint32_t wn = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt + 4u, rt, n_rt, lane);
+                const uint32_t xc = (kt << 2) + (khalf << 1);
+                uint32_t q03 = 0u, q47 = 0u;
+                v7_decode_v6_p3sum_from_w(cid, lane, wc, q03, q47);
+                acc_i = hix2_kir::kir_dot4_i8(q03, x_u32[xc + 0u], acc_i);
+                acc_i = hix2_kir::kir_dot4_i8(q47, x_u32[xc + 1u], acc_i);
+                wc = wn;
+            }
+            const uint32_t xc = (kt << 2) + (khalf << 1);
+            uint32_t q03 = 0u, q47 = 0u;
+            v7_decode_v6_p3sum_from_w(cid, lane, wc, q03, q47);
+            acc_i = hix2_kir::kir_dot4_i8(q03, x_u32[xc + 0u], acc_i);
+            acc_i = hix2_kir::kir_dot4_i8(q47, x_u32[xc + 1u], acc_i);
+        } else {
+            const bool is_c10 = (cid == 10u && n_words > 32u && 32u + lane < n_words);
+            uint32_t wc = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, k_wave, rt, n_rt, lane);
+            uint32_t whc = is_c10
+                ? hix2_kir::kir_load_u32_nt_view(codes + (is_soa ? (static_cast<size_t>(k_wave) * n_words + 32u + lane) * n_rt + rt : (static_cast<size_t>(k_wave) * n_rt + rt) * n_words + 32u + lane), view, use_slc)
+                : 0u;
+            uint32_t kt = k_wave;
+            #pragma unroll 1
+            for (; kt + 4u < n_kt; kt += 4u) {
+                const uint32_t ktn = kt + 4u;
+                const uint32_t wn = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, ktn, rt, n_rt, lane);
+                const uint32_t whn = is_c10
+                    ? hix2_kir::kir_load_u32_nt_view(codes + (is_soa ? (static_cast<size_t>(ktn) * n_words + 32u + lane) * n_rt + rt : (static_cast<size_t>(ktn) * n_rt + rt) * n_words + 32u + lane), view, use_slc)
+                    : 0u;
+                const uint32_t xc = (kt << 2) + (khalf << 1);
+                uint32_t q03 = 0u, q47 = 0u;
+                v7_decode_v6_tri_from_w(cid, lane, wc, whc, q03, q47);
+                acc_i = hix2_kir::kir_dot4_i8(q03, x_u32[xc + 0u], acc_i);
+                acc_i = hix2_kir::kir_dot4_i8(q47, x_u32[xc + 1u], acc_i);
+                wc = wn; whc = whn;
+            }
+            const uint32_t xc = (kt << 2) + (khalf << 1);
+            uint32_t q03 = 0u, q47 = 0u;
+            v7_decode_v6_tri_from_w(cid, lane, wc, whc, q03, q47);
+            acc_i = hix2_kir::kir_dot4_i8(q03, x_u32[xc + 0u], acc_i);
+            acc_i = hix2_kir::kir_dot4_i8(q47, x_u32[xc + 1u], acc_i);
+        }
+    }
+    float acc = hix2_dpp_add_step<1>(static_cast<float>(acc_i));
+
+    __shared__ float s_buf[4][128];
+    const uint32_t slot = (r_wave << 4) + row_in;
+    if (khalf == 0u) {
+        s_buf[k_wave][slot] = (r < r_total) ? acc : 0.0f;
+    }
+    __syncthreads();
+
+    if (k_wave == 0u && r_wave == 0u) {
+        const uint32_t i0 = lane << 2;
+        G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
+        G_CPTR(float) row_sc = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
+        const bool outer_svh = ((desc->flags & HIX2_HI2V7_FLAG_OUTER_SVH) != 0u);
+        const float xs = x_sc[pid];
+        float f[4];
+        #pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            const uint32_t idx = i0 + q;
+            float sum = s_buf[0][idx] + s_buf[1][idx];
+            sum += s_buf[2][idx] + s_buf[3][idx];
+            float val = sum * xs;
+            if (!outer_svh) {
+                const uint32_t c = col0 + idx;
+                if (c < r_total) val *= ((row_sc != nullptr) ? row_sc[c] : 1.0f) * v7_qad_scale_mult(desc, c);
+                else val = 0.0f;
+            }
+            f[q] = val;
+        }
+        hix2_fwht128_wave32_regs(f, lane);
+        G_CPTR(float) post_sc = reinterpret_cast<G_CPTR(float)>(entry->post_unrot_scale_va);
+        #pragma unroll
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            const uint32_t c = col0 + i0 + q;
+            if (c < r_total) {
+                float mult = hix2_rademacher_sign(desc->row_seed, c);
+                if (outer_svh) {
+                    if (post_sc != nullptr) mult *= post_sc[c];
+                    else mult *= ((row_sc != nullptr) ? row_sc[c] : 1.0f) * v7_qad_scale_mult(desc, c);
+                }
+                v7_store_out_elem(args.out_va, static_cast<size_t>(pid) * out_stride + c, f[q] * mult, out_f32);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 7. Portable Wave32 Multi-Wave Plain8 GEMV & MoE Split-K4 GEMV (gfx1030/gfx1100)
 // ---------------------------------------------------------------------------
@@ -1891,7 +2048,7 @@ __device__ __forceinline__ float v7_moe_gemv_sk4_dot_policy(
     return acc;
 }
 
-template <bool HasExp>
+template <bool HasExp, bool P3TriOnly = false>
 __device__ __forceinline__ float v7_moe_gemv_sk4_dot_dispatch(
     G_CPTR(Hix2Hi2V7Desc) desc,
     G_CPTR(uint32_t) codes,
@@ -1947,20 +2104,22 @@ __device__ __forceinline__ float v7_moe_gemv_sk4_dot_dispatch(
             desc, codes, view, is_soa, false, use_slc, exp_u4, x_u32,
             cid, 64u, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
     }
-    if (cid == HIX2_HI2V7_CID_W4NL_PERM) {
-        return v7_moe_gemv_sk4_dot_policy<V7W4nlPolicy, HasExp>(
-            desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32,
-            cid, 32u, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
-    }
-    if (cid == HIX2_HI2V7_CID_MXFP_E2M1_K2) {
-        return v7_moe_gemv_sk4_dot_policy<V7MxfpPolicy<16u, 8u>, HasExp>(
-            desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32,
-            cid, 16u, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
-    }
-    if (cid == HIX2_HI2V7_CID_MXFP_E2M1_K3) {
-        return v7_moe_gemv_sk4_dot_policy<V7MxfpPolicy<24u, 12u>, HasExp>(
-            desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32,
-            cid, 24u, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
+    if constexpr (!P3TriOnly) {
+        if (cid == HIX2_HI2V7_CID_W4NL_PERM) {
+            return v7_moe_gemv_sk4_dot_policy<V7W4nlPolicy, HasExp>(
+                desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32,
+                cid, 32u, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
+        }
+        if (cid == HIX2_HI2V7_CID_MXFP_E2M1_K2) {
+            return v7_moe_gemv_sk4_dot_policy<V7MxfpPolicy<16u, 8u>, HasExp>(
+                desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32,
+                cid, 16u, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
+        }
+        if (cid == HIX2_HI2V7_CID_MXFP_E2M1_K3) {
+            return v7_moe_gemv_sk4_dot_policy<V7MxfpPolicy<24u, 12u>, HasExp>(
+                desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32,
+                cid, 24u, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
+        }
     }
     return 0.0f;
 }
@@ -1987,8 +2146,10 @@ extern "C" __global__ __launch_bounds__(32) void hix2_v7_gemv_plain8_u4_m1(Hix2H
     v7_gemv_plain8_sk_run<1, 1>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128) void hix2_qwen4_hi2v7_moe_gemv_pair_sk4(
-    Hix2Qwen4Hi2V7MoeGemvArgs args) {
+namespace {
+
+template <bool P3TriOnly>
+__device__ __forceinline__ void v7_moe_gemv_pair_sk4_run(Hix2Qwen4Hi2V7MoeGemvArgs args) {
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -2019,24 +2180,26 @@ extern "C" __global__ __launch_bounds__(128) void hix2_qwen4_hi2v7_moe_gemv_pair
     }
     G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(entry->desc_va);
     const uint32_t cid = hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid));
-    if (cid == HIX2_HI2V7_CID_DRAFT_U2) {
-        if (wave == 0u) {
-            const uint32_t k_cols = desc->k_cols;
-            const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
-            const uint32_t x_raw_stride = (args.x_raw_stride != 0u) ? args.x_raw_stride : k_cols;
-            const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : desc->r_total;
-            const uint32_t x_raw_row = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
-            G_CPTR(uint32_t) x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(args.x_i8_va) + static_cast<size_t>(pid) * (x_stride >> 2);
-            uint32_t r = 0u; float acc = 0.0f; bool valid = false; bool apply_rs = true;
-            v7_moe_gemv_dot_for_desc(desc, rt, x_u32, use_slc, lane, r, acc, valid, apply_rs);
-            if (valid) {
-                G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
-                float val = acc * x_sc[pid] * v7_qad_scale_mult(desc, r);
-                val += v7_outlier_dot_f32(desc, args.x_raw_va, x_raw_row, r, x_raw_stride, x_raw_f32);
-                v7_store_out_elem(args.out_va, static_cast<size_t>(pid) * out_stride + r, val, out_f32);
+    if constexpr (!P3TriOnly) {
+        if (cid == HIX2_HI2V7_CID_DRAFT_U2) {
+            if (wave == 0u) {
+                const uint32_t k_cols = desc->k_cols;
+                const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
+                const uint32_t x_raw_stride = (args.x_raw_stride != 0u) ? args.x_raw_stride : k_cols;
+                const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : desc->r_total;
+                const uint32_t x_raw_row = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+                G_CPTR(uint32_t) x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(args.x_i8_va) + static_cast<size_t>(pid) * (x_stride >> 2);
+                uint32_t r = 0u; float acc = 0.0f; bool valid = false; bool apply_rs = true;
+                v7_moe_gemv_dot_for_desc(desc, rt, x_u32, use_slc, lane, r, acc, valid, apply_rs);
+                if (valid) {
+                    G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
+                    float val = acc * x_sc[pid] * v7_qad_scale_mult(desc, r);
+                    val += v7_outlier_dot_f32(desc, args.x_raw_va, x_raw_row, r, x_raw_stride, x_raw_f32);
+                    v7_store_out_elem(args.out_va, static_cast<size_t>(pid) * out_stride + r, val, out_f32);
+                }
             }
+            return;
         }
-        return;
     }
 
     const uint32_t r_total = hix2_readfirst_u32(desc->r_total);
@@ -2054,7 +2217,7 @@ extern "C" __global__ __launch_bounds__(128) void hix2_qwen4_hi2v7_moe_gemv_pair
     const bool aligned_aos = (!is_soa) && ((desc->codes_va & 15ull) == 0ull);
     const uint32_t blk_k = desc->blk_k;
     G_CPTR(uint8_t) exp_u4 = reinterpret_cast<G_CPTR(uint8_t)>(desc->exp_u4_va);
-    const bool has_exp = (blk_k != 0u && exp_u4 != nullptr);
+    const bool has_exp = !P3TriOnly && (blk_k != 0u && exp_u4 != nullptr);
     const uint64_t codes_bytes = static_cast<uint64_t>(n_kt) * n_rt * n_words * 4ull;
     const auto view = hix2_kir::kir_make_raw_buffer_view(desc->codes_va, codes_bytes, use_slc != 0u);
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
@@ -2066,8 +2229,8 @@ extern "C" __global__ __launch_bounds__(128) void hix2_qwen4_hi2v7_moe_gemv_pair
     const uint32_t r = (rt << 4) + row_in;
 
     float acc = has_exp
-        ? v7_moe_gemv_sk4_dot_dispatch<true>(desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32, cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane)
-        : v7_moe_gemv_sk4_dot_dispatch<false>(desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32, cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
+        ? v7_moe_gemv_sk4_dot_dispatch<true, P3TriOnly>(desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32, cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane)
+        : v7_moe_gemv_sk4_dot_dispatch<false, P3TriOnly>(desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32, cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
     if (!p8_fast) acc = hix2_dpp_add_step<1>(acc);
 
     __shared__ float s_red[4][16];
@@ -2083,6 +2246,18 @@ extern "C" __global__ __launch_bounds__(128) void hix2_qwen4_hi2v7_moe_gemv_pair
         val += v7_outlier_dot_f32(desc, args.x_raw_va, x_raw_row, r, x_raw_stride, x_raw_f32);
         v7_store_out_elem(args.out_va, static_cast<size_t>(pid) * out_stride + r, val, out_f32);
     }
+}
+
+} // namespace
+
+extern "C" __global__ __launch_bounds__(128) void hix2_qwen4_hi2v7_moe_gemv_pair_sk4(
+    Hix2Qwen4Hi2V7MoeGemvArgs args) {
+    v7_moe_gemv_pair_sk4_run<false>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128) void hix2_qwen4_hi2v7_moe_gemv_pair_sk4_p3tri(
+    Hix2Qwen4Hi2V7MoeGemvArgs args) {
+    v7_moe_gemv_pair_sk4_run<true>(args);
 }
 
 // ---------------------------------------------------------------------------

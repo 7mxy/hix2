@@ -1403,6 +1403,332 @@ pub const RadixTree = struct {
     }
 };
 
+/// Maximum entries held inline by `ChunkReuseIndex` (zero heap allocation).
+pub const MAX_CHUNK_REUSE_CAP: usize = 512;
+const CHUNK_HASH_SLOTS: usize = MAX_CHUNK_REUSE_CAP * 2;
+const CHUNK_HASH_MASK: usize = CHUNK_HASH_SLOTS - 1;
+const CHUNK_INVALID_IDX: u16 = std.math.maxInt(u16);
+
+/// Single cached non-prefix KV chunk indexed for cross-request reuse (LMCache M6 P2).
+pub const ChunkHashEntry = struct {
+    chunk_hash: u64 = 0,
+    tokens: [BLOCK_SIZE]u32 = @splat(0),
+    steer_salt: u128 = 0,
+    phys_block: u32 = KvPagerMod.TAP_NONE,
+    offload_slot: u32 = vpage.NONE,
+    tier: vpage.Tier = .none,
+    request_id: u64 = 0,
+    chunk_index: u32 = 0,
+    hit_count: u32 = 0,
+    last_used_tick: u64 = 0,
+    alive: bool = false,
+};
+
+pub const ChunkInsertResult = struct {
+    entry_idx: usize,
+    evicted: ?ChunkHashEntry = null,
+    updated: bool = false,
+};
+
+/// Bounded, zero-allocation, zero-churn LRU chunk hash index for cross-request
+/// non-prefix KV-chunk reuse (LMCache M6 P2). Uses an open-addressed hash table
+/// with backward-shift deletion (no tombstone buildup) and exact `[BLOCK_SIZE]u32`
+/// + `steer_salt` verification to guarantee zero false hash hits.
+pub const ChunkReuseIndex = struct {
+    max_entries: usize,
+    count: usize = 0,
+    next_fresh: u16 = 0,
+    free_len: u16 = 0,
+    lru_head: u16 = CHUNK_INVALID_IDX,
+    lru_tail: u16 = CHUNK_INVALID_IDX,
+    tick: u64 = 1,
+
+    hits: u64 = 0,
+    misses: u64 = 0,
+    inserts: u64 = 0,
+    evictions: u64 = 0,
+    collisions_rejected: u64 = 0,
+
+    entries: [MAX_CHUNK_REUSE_CAP]ChunkHashEntry = undefined,
+    lru_prev: [MAX_CHUNK_REUSE_CAP]u16 = @splat(CHUNK_INVALID_IDX),
+    lru_next: [MAX_CHUNK_REUSE_CAP]u16 = @splat(CHUNK_INVALID_IDX),
+    entry_hash_slot: [MAX_CHUNK_REUSE_CAP]u16 = @splat(CHUNK_INVALID_IDX),
+    free_stack: [MAX_CHUNK_REUSE_CAP]u16 = undefined,
+    hash_slots: [CHUNK_HASH_SLOTS]u16 = @splat(CHUNK_INVALID_IDX),
+
+    pub fn init(max_entries: usize) !ChunkReuseIndex {
+        if (max_entries == 0 or max_entries > MAX_CHUNK_REUSE_CAP) {
+            return error.InvalidCapacity;
+        }
+        return .{ .max_entries = max_entries };
+    }
+
+    pub fn initDefault() ChunkReuseIndex {
+        return .{ .max_entries = MAX_CHUNK_REUSE_CAP };
+    }
+
+    pub fn reset(self: *ChunkReuseIndex) void {
+        self.count = 0;
+        self.next_fresh = 0;
+        self.free_len = 0;
+        self.lru_head = CHUNK_INVALID_IDX;
+        self.lru_tail = CHUNK_INVALID_IDX;
+        self.tick = 1;
+        self.hits = 0;
+        self.misses = 0;
+        self.inserts = 0;
+        self.evictions = 0;
+        self.collisions_rejected = 0;
+        self.hash_slots = @splat(CHUNK_INVALID_IDX);
+    }
+
+    pub fn len(self: *const ChunkReuseIndex) usize {
+        return self.count;
+    }
+
+    pub fn capacity(self: *const ChunkReuseIndex) usize {
+        return self.max_entries;
+    }
+
+    pub fn computeChunkHash(tokens: *const [BLOCK_SIZE]u32, steer_salt: u128) u64 {
+        return RadixTree.hashBlockSalted(tokens, steer_salt);
+    }
+
+    fn slotForHash(h: u64) usize {
+        return @intCast(h & @as(u64, CHUNK_HASH_MASK));
+    }
+
+    fn lruUnlink(self: *ChunkReuseIndex, idx: u16) void {
+        const p = self.lru_prev[idx];
+        const n = self.lru_next[idx];
+        if (p != CHUNK_INVALID_IDX) {
+            self.lru_next[p] = n;
+        } else {
+            self.lru_head = n;
+        }
+        if (n != CHUNK_INVALID_IDX) {
+            self.lru_prev[n] = p;
+        } else {
+            self.lru_tail = p;
+        }
+        self.lru_prev[idx] = CHUNK_INVALID_IDX;
+        self.lru_next[idx] = CHUNK_INVALID_IDX;
+    }
+
+    fn lruPushHead(self: *ChunkReuseIndex, idx: u16) void {
+        const old = self.lru_head;
+        self.lru_prev[idx] = CHUNK_INVALID_IDX;
+        self.lru_next[idx] = old;
+        if (old != CHUNK_INVALID_IDX) {
+            self.lru_prev[old] = idx;
+        } else {
+            self.lru_tail = idx;
+        }
+        self.lru_head = idx;
+    }
+
+    fn lruMoveToHead(self: *ChunkReuseIndex, idx: u16) void {
+        if (self.lru_head == idx) return;
+        self.lruUnlink(idx);
+        self.lruPushHead(idx);
+    }
+
+    fn hashInsert(self: *ChunkReuseIndex, idx: u16, h: u64) void {
+        var slot = slotForHash(h);
+        while (self.hash_slots[slot] != CHUNK_INVALID_IDX) {
+            slot = (slot + 1) & CHUNK_HASH_MASK;
+        }
+        self.hash_slots[slot] = idx;
+        self.entry_hash_slot[idx] = @intCast(slot);
+    }
+
+    /// Backward-shift deletion preserves probe chains without tombstones (zero churn).
+    fn hashRemoveAt(self: *ChunkReuseIndex, del_slot: usize) void {
+        var empty = del_slot;
+        var scan = (empty + 1) & CHUNK_HASH_MASK;
+        while (self.hash_slots[scan] != CHUNK_INVALID_IDX) : (scan = (scan + 1) & CHUNK_HASH_MASK) {
+            const idx = self.hash_slots[scan];
+            const home = slotForHash(self.entries[idx].chunk_hash);
+            const dist_scan = (scan -% home) & CHUNK_HASH_MASK;
+            const dist_empty = (empty -% home) & CHUNK_HASH_MASK;
+            if (dist_empty < dist_scan) {
+                self.hash_slots[empty] = idx;
+                self.entry_hash_slot[idx] = @intCast(empty);
+                empty = scan;
+            }
+        }
+        self.hash_slots[empty] = CHUNK_INVALID_IDX;
+    }
+
+    fn findSlotConst(
+        self: *const ChunkReuseIndex,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        h: u64,
+    ) struct { slot: ?usize, rejected: u64 } {
+        var slot = slotForHash(h);
+        var rejected: u64 = 0;
+        var probes: usize = 0;
+        while (probes < CHUNK_HASH_SLOTS) : ({
+            slot = (slot + 1) & CHUNK_HASH_MASK;
+            probes += 1;
+        }) {
+            const idx = self.hash_slots[slot];
+            if (idx == CHUNK_INVALID_IDX) break;
+            const entry = &self.entries[idx];
+            if (entry.alive and entry.chunk_hash == h) {
+                if (entry.steer_salt == steer_salt and std.mem.eql(u32, &entry.tokens, tokens)) {
+                    return .{ .slot = slot, .rejected = rejected };
+                }
+                rejected += 1;
+            }
+        }
+        return .{ .slot = null, .rejected = rejected };
+    }
+
+    /// Non-mutating lookup for exact chunk match (tokens + steer_salt).
+    pub fn peek(self: *const ChunkReuseIndex, tokens: *const [BLOCK_SIZE]u32, steer_salt: u128) ?*const ChunkHashEntry {
+        const h = computeChunkHash(tokens, steer_salt);
+        const found = self.findSlotConst(tokens, steer_salt, h);
+        const slot = found.slot orelse return null;
+        return &self.entries[self.hash_slots[slot]];
+    }
+
+    /// Looks up a shared non-prefix chunk by exact tokens + `steer_salt`, promoting
+    /// it to the LRU head on hit. Zero allocation.
+    pub fn lookup(self: *ChunkReuseIndex, tokens: *const [BLOCK_SIZE]u32, steer_salt: u128) ?*const ChunkHashEntry {
+        self.tick += 1;
+        const h = computeChunkHash(tokens, steer_salt);
+        const found = self.findSlotConst(tokens, steer_salt, h);
+        self.collisions_rejected +|= found.rejected;
+        const slot = found.slot orelse {
+            self.misses +|= 1;
+            return null;
+        };
+        const idx = self.hash_slots[slot];
+        self.entries[idx].hit_count +|= 1;
+        self.entries[idx].last_used_tick = self.tick;
+        self.lruMoveToHead(idx);
+        self.hits +|= 1;
+        return &self.entries[idx];
+    }
+
+    /// Inserts or updates a chunk entry, evicting the LRU tail in O(1) when full.
+    /// Returns the evicted entry (if any) so callers can release backing refcounts.
+    pub fn insert(
+        self: *ChunkReuseIndex,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        phys_block: u32,
+        offload_slot: u32,
+        tier: vpage.Tier,
+        request_id: u64,
+        chunk_index: u32,
+    ) ChunkInsertResult {
+        self.tick += 1;
+        const h = computeChunkHash(tokens, steer_salt);
+        const found = self.findSlotConst(tokens, steer_salt, h);
+        self.collisions_rejected +|= found.rejected;
+        if (found.slot) |slot| {
+            const idx = self.hash_slots[slot];
+            self.entries[idx].phys_block = phys_block;
+            self.entries[idx].offload_slot = offload_slot;
+            self.entries[idx].tier = tier;
+            self.entries[idx].request_id = request_id;
+            self.entries[idx].chunk_index = chunk_index;
+            self.entries[idx].last_used_tick = self.tick;
+            self.entries[idx].hit_count +|= 1;
+            self.lruMoveToHead(idx);
+            return .{ .entry_idx = idx, .updated = true };
+        }
+
+        var evicted: ?ChunkHashEntry = null;
+        const idx: u16 = if (self.count >= self.max_entries) blk_evict: {
+            const victim = self.lru_tail;
+            std.debug.assert(victim != CHUNK_INVALID_IDX);
+            evicted = self.entries[victim];
+            self.lruUnlink(victim);
+            self.hashRemoveAt(self.entry_hash_slot[victim]);
+            self.entry_hash_slot[victim] = CHUNK_INVALID_IDX;
+            self.evictions +|= 1;
+            break :blk_evict victim;
+        } else blk_alloc: {
+            self.count += 1;
+            if (self.free_len > 0) {
+                self.free_len -= 1;
+                break :blk_alloc self.free_stack[self.free_len];
+            }
+            const fresh = self.next_fresh;
+            self.next_fresh += 1;
+            break :blk_alloc fresh;
+        };
+
+        self.entries[idx] = .{
+            .chunk_hash = h,
+            .tokens = tokens.*,
+            .steer_salt = steer_salt,
+            .phys_block = phys_block,
+            .offload_slot = offload_slot,
+            .tier = tier,
+            .request_id = request_id,
+            .chunk_index = chunk_index,
+            .hit_count = 1,
+            .last_used_tick = self.tick,
+            .alive = true,
+        };
+        self.hashInsert(idx, h);
+        self.lruPushHead(idx);
+        self.inserts +|= 1;
+        return .{ .entry_idx = idx, .evicted = evicted, .updated = false };
+    }
+
+    /// Removes a chunk entry by exact tokens + `steer_salt`, returning a copy if present.
+    pub fn remove(self: *ChunkReuseIndex, tokens: *const [BLOCK_SIZE]u32, steer_salt: u128) ?ChunkHashEntry {
+        const h = computeChunkHash(tokens, steer_salt);
+        const found = self.findSlotConst(tokens, steer_salt, h);
+        self.collisions_rejected +|= found.rejected;
+        const slot = found.slot orelse return null;
+        const idx = self.hash_slots[slot];
+        const copy = self.entries[idx];
+        self.lruUnlink(idx);
+        self.hashRemoveAt(slot);
+        self.entry_hash_slot[idx] = CHUNK_INVALID_IDX;
+        self.entries[idx].alive = false;
+        self.free_stack[self.free_len] = idx;
+        self.free_len += 1;
+        self.count -= 1;
+        return copy;
+    }
+
+    /// Evicts and returns the least-recently-used chunk entry, or `null` if empty.
+    pub fn evictLru(self: *ChunkReuseIndex) ?ChunkHashEntry {
+        const victim = self.lru_tail;
+        if (victim == CHUNK_INVALID_IDX) return null;
+        const copy = self.entries[victim];
+        self.lruUnlink(victim);
+        self.hashRemoveAt(self.entry_hash_slot[victim]);
+        self.entry_hash_slot[victim] = CHUNK_INVALID_IDX;
+        self.entries[victim].alive = false;
+        self.free_stack[self.free_len] = victim;
+        self.free_len += 1;
+        self.count -= 1;
+        self.evictions +|= 1;
+        return copy;
+    }
+
+    /// Scans all aligned `BLOCK_SIZE` chunks in `tokens` (including non-prefix
+    /// middle/suffix chunks) and returns how many hit the reuse index.
+    pub fn scanReusableChunks(self: *ChunkReuseIndex, tokens: []const u32, steer_salt: u128) usize {
+        const n_chunks = tokens.len / BLOCK_SIZE;
+        var matched: usize = 0;
+        for (0..n_chunks) |ci| {
+            const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[ci * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
+            if (self.lookup(blk_ptr, steer_salt) != null) matched += 1;
+        }
+        return matched;
+    }
+};
+
 test "RadixTree prefix match, branching, collision-free verification, and zero-leak eviction" {
     const allocator = std.testing.allocator;
     const specs = [_]KvPagerMod.KvLayerSpec{ .{ .window = 128 }, .{ .window = 0 } };
@@ -1948,4 +2274,86 @@ test "RadixTree SteerCacheSalt isolates uniform prefix and snapshots" {
     const ev = tree.clearUniformAll(h.pool());
     try std.testing.expectEqual(@as(usize, 4), ev);
     try std.testing.expectEqual(@as(usize, 8), h.free_len);
+}
+
+test "ChunkReuseIndex bounded zero-churn LRU reuses non-prefix chunks and isolates salts" {
+    try std.testing.expectError(error.InvalidCapacity, ChunkReuseIndex.init(0));
+    try std.testing.expectError(error.InvalidCapacity, ChunkReuseIndex.init(MAX_CHUNK_REUSE_CAP + 1));
+
+    var idx = try ChunkReuseIndex.init(3);
+
+    var c0: [BLOCK_SIZE]u32 = undefined;
+    var c1: [BLOCK_SIZE]u32 = undefined;
+    var c2: [BLOCK_SIZE]u32 = undefined;
+    var c3: [BLOCK_SIZE]u32 = undefined;
+    var prefix_a: [BLOCK_SIZE]u32 = undefined;
+    var prefix_b: [BLOCK_SIZE]u32 = undefined;
+    for (0..BLOCK_SIZE) |i| {
+        c0[i] = @intCast(100 + i);
+        c1[i] = @intCast(200 + i);
+        c2[i] = @intCast(300 + i);
+        c3[i] = @intCast(400 + i);
+        prefix_a[i] = @intCast(900 + i);
+        prefix_b[i] = @intCast(1900 + i);
+    }
+
+    // Insert 3 non-prefix chunks (capacity = 3).
+    const r0 = idx.insert(&c0, 0, 10, vpage.NONE, .vram, 1, 5);
+    try std.testing.expect(r0.evicted == null and !r0.updated);
+    _ = idx.insert(&c1, 0, 11, vpage.NONE, .vram, 1, 6);
+    _ = idx.insert(&c2, 0, 12, 2, .ram, 2, 9);
+    try std.testing.expectEqual(@as(usize, 3), idx.len());
+
+    // Touch c0 -> order becomes [c0 (MRU), c2, c1 (LRU)].
+    const hit0 = idx.lookup(&c0, 0).?;
+    try std.testing.expectEqual(@as(u32, 10), hit0.phys_block);
+    try std.testing.expectEqual(@as(u32, 2), hit0.hit_count);
+
+    // Different steer_salt must never hit unsalted chunk.
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.lookup(&c0, 0xCAFE_BABE));
+
+    // Inserting c3 at capacity evicts LRU tail (c1), keeping c0 and c2.
+    const r3 = idx.insert(&c3, 0, 13, vpage.NONE, .vram, 3, 12);
+    try std.testing.expectEqual(@as(u32, 11), r3.evicted.?.phys_block);
+    try std.testing.expectEqual(@as(usize, 3), idx.len());
+    try std.testing.expectEqual(@as(?*const ChunkHashEntry, null), idx.peek(&c1, 0));
+    try std.testing.expect(idx.peek(&c0, 0) != null);
+    try std.testing.expect(idx.peek(&c2, 0) != null);
+
+    // Cross-request non-prefix scan: different prefix_b, shared middle chunks c0 & c3.
+    var req_b: [4 * BLOCK_SIZE]u32 = undefined;
+    @memcpy(req_b[0..BLOCK_SIZE], &prefix_b);
+    @memcpy(req_b[BLOCK_SIZE .. 2 * BLOCK_SIZE], &c0);
+    @memcpy(req_b[2 * BLOCK_SIZE .. 3 * BLOCK_SIZE], &c3);
+    @memcpy(req_b[3 * BLOCK_SIZE .. 4 * BLOCK_SIZE], &prefix_a);
+    try std.testing.expectEqual(@as(usize, 2), idx.scanReusableChunks(&req_b, 0));
+
+    // Heavy churn (no tombstone accumulation / no capacity drift).
+    for (0..4000) |step| {
+        var tmp: [BLOCK_SIZE]u32 = undefined;
+        for (&tmp, 0..) |*t, i| t.* = @intCast(step * 31 + i);
+        const res = idx.insert(&tmp, 0, @intCast(step), vpage.NONE, .vram, step, @intCast(step % 16));
+        try std.testing.expect(res.evicted != null);
+        try std.testing.expectEqual(@as(usize, 3), idx.len());
+    }
+
+    // Explicit remove + backward-shift deletion check under forced hash collision.
+    idx.reset();
+    _ = idx.insert(&c0, 0, 1, vpage.NONE, .vram, 1, 0);
+    _ = idx.insert(&c1, 0, 2, vpage.NONE, .vram, 1, 1);
+    const h_shared = idx.entries[0].chunk_hash;
+    // Force c1 to share c0's hash bucket to exercise collision rejection & backward-shift delete.
+    idx.hashRemoveAt(idx.entry_hash_slot[1]);
+    idx.entries[1].chunk_hash = h_shared;
+    idx.hashInsert(1, h_shared);
+    // Remove c0; backward-shift must slide c1 down into c0's home slot (zero tombstones).
+    const removed0 = idx.remove(&c0, 0).?;
+    try std.testing.expectEqual(@as(u32, 1), removed0.phys_block);
+    try std.testing.expectEqual(@as(usize, 1), idx.len());
+    try std.testing.expectEqual(@as(u16, 1), idx.hash_slots[ChunkReuseIndex.slotForHash(h_shared)]);
+    const found_collided = idx.findSlotConst(&c1, 0, h_shared);
+    try std.testing.expect(found_collided.slot != null);
+    try std.testing.expectEqual(@as(u32, 2), idx.evictLru().?.phys_block);
+    try std.testing.expectEqual(@as(usize, 0), idx.len());
+    try std.testing.expectEqual(@as(?ChunkHashEntry, null), idx.evictLru());
 }

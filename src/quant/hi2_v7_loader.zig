@@ -1085,9 +1085,17 @@ pub fn launchMatmulWithScratch(
             grid = .{ (mat.rows + 63) / 64, (mc + 63) / 64, 1 };
             block = .{ 256, 1, 1 };
         } else if (p8_fast_ok and mc == 1 and (k.gemv_plain8_sk8_m1 != null or k.gemv_plain8_sk4_m1 != null or k.gemv_plain8_u4_m1 != null)) {
+            const gpu = device.gpuInfo(k.dev_idx);
+            const simd_per_cu: u32 = @max(@as(u32, 1), gpu.simd_per_cu);
+            const cu_count: u32 = if (gpu.simd_count > 0) @max(@as(u32, 1), gpu.simd_count / simd_per_cu) else 72;
+            const grid_x: u32 = mat.rows / 16;
+            const prefer_sk4_m1 = (k.gemv_plain8_sk4_m1 != null) and (grid_x >= cu_count * 3);
             if (mat.rows >= 32768 and k.gemv_plain8_u4_m1 != null) {
                 kd = k.gemv_plain8_u4_m1.?;
                 block = .{ 32, 1, 1 };
+            } else if (prefer_sk4_m1) {
+                kd = k.gemv_plain8_sk4_m1.?;
+                block = .{ 128, 1, 1 };
             } else if (mat.cols >= 512 and k.gemv_plain8_sk8_m1 != null) {
                 kd = k.gemv_plain8_sk8_m1.?;
                 block = .{ 256, 1, 1 };
@@ -1595,6 +1603,8 @@ const TestFakeHal = struct {
     last_epilogue_args: ?abi.Hix2Hi2V7EpilogueArgs = null,
     is_capturing: bool = false,
     alloc_calls: usize = 0,
+    fake_simd_count: u32 = 144,
+    fake_simd_per_cu: u32 = 2,
     order_log: [16]u8 = @splat(0),
     order_len: usize = 0,
 
@@ -1698,8 +1708,20 @@ const TestFakeHal = struct {
         unreachable;
     }
     fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
-    fn simdCount(_: *anyopaque, _: u32) u32 {
-        return 144;
+    fn simdCount(ctx: *anyopaque, _: u32) u32 {
+        const self: *TestFakeHal = @ptrCast(@alignCast(ctx));
+        return self.fake_simd_count;
+    }
+    fn gpuInfo(ctx: *anyopaque, dev: u32) hal.GpuInfo {
+        const self: *TestFakeHal = @ptrCast(@alignCast(ctx));
+        return .{
+            .dev_idx = dev,
+            .gpu_id = dev,
+            .drm_render_minor = 0,
+            .simd_count = self.fake_simd_count,
+            .gfx_target = 100300,
+            .simd_per_cu = self.fake_simd_per_cu,
+        };
     }
     fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {
         unreachable;
@@ -1740,6 +1762,7 @@ const TestFakeHal = struct {
         .freeSignal = freeSignal,
         .simdCount = simdCount,
         .gfxTarget = gfxTarget,
+        .gpuInfo = gpuInfo,
         .beginGraphCapture = beginGraphCapture,
         .endGraphCapture = endGraphCapture,
         .isCapturingQueue = isCapturingQueue,
@@ -2276,4 +2299,73 @@ test "launchW4a4Prefill dispatches K_out strip, decode_i4, w4a4_gemm, epilogue, 
     try std.testing.expect(!(try tryLaunchW4a4TempScratch(fake.device(), undefined, k, mat, 0x3000_0000, 0x4000_0000, 0, 0, 8, rows, cols, false, true, true, .{})));
     try std.testing.expectEqual(@as(usize, 1), fake.alloc_calls);
     _ = a;
+}
+
+test "plain8 M=1 sk4 dispatch honors topology simd_per_cu" {
+    const mkKd = struct {
+        fn make(id: u64) hal.KernelDesc {
+            return .{ .module_idx = 0, .symbol_ptr = id, .kernarg_size = 0, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null };
+        }
+    }.make;
+
+    var backing: [64]u8 = @splat(0);
+    var fake: TestFakeHal = .{
+        .mem = &backing,
+        .fake_simd_count = 192,
+        .fake_simd_per_cu = 4, // 48 CUs -> threshold grid_x >= 144 (rows >= 2304)
+    };
+    const k: Hi2V7Kernels = .{
+        .decode_to_i8 = mkKd(1),
+        .gemv_w4nl_perm = mkKd(2),
+        .gemv_mxfp_e2m1_k2 = mkKd(3),
+        .gemv_mxfp_e2m1_k3 = mkKd(4),
+        .gemv_draft_u2 = mkKd(5),
+        .gemv_v6_tri = mkKd(6),
+        .gemv_v6_p3sum = mkKd(7),
+        .gemv_plain8 = mkKd(8),
+        .gemm_w4nl_perm = mkKd(9),
+        .gemm_mxfp_e2m1_k2 = mkKd(10),
+        .gemm_mxfp_e2m1_k3 = mkKd(11),
+        .gemm_v6_tri = mkKd(12),
+        .gemm_v6_p3sum = mkKd(13),
+        .gemm_plain8 = mkKd(14),
+        .apply_epilogue = mkKd(15),
+        .fwht_quant_i8 = mkKd(16),
+        .gemv_plain8_sk8_m1 = mkKd(24),
+        .gemv_plain8_sk4_m1 = mkKd(25),
+        .is_metal = false,
+    };
+    const base_mat: Hi2V7Mat = .{
+        .desc_va = 0x2000_0000,
+        .codes_va = 0x2001_0000,
+        .row_scale_va = 0x2002_0000,
+        .rows = 2560, // grid_x = 160 >= 144 (would stay sk8 if simd_per_cu=2 were assumed)
+        .cols = 2048,
+        .n_words = 16,
+        .flags = 0,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = 0,
+        .uniform_cid = abi.HIX2_HI2V7_CID_PLAIN8,
+        .col_seed = 0,
+        .row_seed = 0,
+    };
+
+    try launchMatmul(fake.device(), undefined, k, base_mat, 0x3000_0000, 0x4000_0000, 0, 0, 1, base_mat.rows, base_mat.cols, base_mat.cols, false, false, true, .{});
+    try std.testing.expectEqual(@as(u8, 25), fake.order_log[0]); // sk4_m1
+
+    // Below 3 * 48 = 144 -> stays sk8_m1.
+    var small_mat = base_mat;
+    small_mat.rows = 2048; // grid_x = 128 < 144
+    fake.order_len = 0;
+    try launchMatmul(fake.device(), undefined, k, small_mat, 0x3000_0000, 0x4000_0000, 0, 0, 1, small_mat.rows, small_mat.cols, small_mat.cols, false, false, true, .{});
+    try std.testing.expectEqual(@as(u8, 24), fake.order_log[0]); // sk8_m1
+
+    // Standard simd_per_cu=2 (36 CUs -> threshold 108) flips rows=2048 (grid_x=128) to sk4_m1.
+    fake.fake_simd_count = 72;
+    fake.fake_simd_per_cu = 2;
+    fake.order_len = 0;
+    try launchMatmul(fake.device(), undefined, k, small_mat, 0x3000_0000, 0x4000_0000, 0, 0, 1, small_mat.rows, small_mat.cols, small_mat.cols, false, false, true, .{});
+    try std.testing.expectEqual(@as(u8, 25), fake.order_log[0]); // sk4_m1
 }

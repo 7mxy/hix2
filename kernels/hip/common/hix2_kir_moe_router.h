@@ -263,7 +263,7 @@ __device__ __forceinline__ void softmax_topk_reg_wave32(
     #pragma unroll
     for (uint32_t j = 0u; j < 8u; ++j) {
         const uint32_t e = j * 32u + lane;
-        const float ex = (j < n_chunks && e < ne) ? expf(p_reg[j] - max_v) : 0.0f;
+        const float ex = (j < n_chunks && e < ne) ? hw_exp2_f32((p_reg[j] - max_v) * HIX2_LOG2E) : 0.0f;
         p_reg[j] = ex;
         sum_exp += ex;
     }
@@ -282,6 +282,63 @@ __device__ __forceinline__ void softmax_topk_reg_wave32(
     uint32_t used_mask = 0u;
     float sum_r = 0.0f;
     float sum_k = 0.0f;
+    if (sel_k <= 8u && top_k <= 8u) {
+        uint32_t sel_ids[8];
+        float sel_wts[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t e = j * 32u + lane;
+            if (j >= n_chunks || e >= ne) p_reg[j] = -1.0e30f;
+        }
+        for (uint32_t k = 0u; k < sel_k; ++k) {
+            float bv = -1.0e30f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                if (((used_mask >> j) & 1u) == 0u) {
+                    bv = fmaxf(bv, p_reg[j]);
+                }
+            }
+            bv = hix2_wave_max_f32(bv);
+            uint32_t be = 0xFFFFFFFFu;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t m = static_cast<uint32_t>(__ballot(
+                    (((used_mask >> j) & 1u) == 0u && p_reg[j] == bv) ? 1 : 0));
+                if (m != 0u) {
+                    be = j * 32u + static_cast<uint32_t>(__ffs(m) - 1);
+                    if ((be & 31u) == lane) used_mask |= (1u << j);
+                    break;
+                }
+            }
+            // Use constant-index select so LLVM emits v_cndmask instead of forbidden v_movrel.
+            #pragma unroll
+            for (uint32_t kk = 0u; kk < 8u; ++kk) {
+                if (kk == k) {
+                    sel_ids[kk] = be;
+                    sel_wts[kk] = bv;
+                }
+            }
+            if (k < top_k) sum_r += bv;
+            if (k < alpha_k) sum_k += bv;
+        }
+        if (lane == 0u) {
+            float mult = 1.0f;
+            if (norm_topk) {
+                const float denom = (alpha_k > 0u) ? sum_k : sum_r;
+                mult = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+            } else if (alpha_k > 0u) {
+                mult = (sum_k > 0.0f) ? (sum_r / sum_k) : 1.0f;
+            }
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                if (k < top_k) {
+                    out_ids[k] = sel_ids[k];
+                    out_wts[k] = sel_wts[k] * mult;
+                }
+            }
+        }
+        return;
+    }
     for (uint32_t k = 0u; k < sel_k; ++k) {
         float bv = -1.0e30f;
         uint32_t be = 0xFFFFFFFFu;
@@ -499,6 +556,54 @@ __device__ __forceinline__ void build_moe_unique_groups_cta(
     if (tid == 0u) {
         *num_uniq_g = (total_groups < max_groups) ? total_groups : max_groups;
     }
+}
+
+// 4-way load-overlapped FP16 router dot product for single-token (M=1) decode.
+// Gating `USE_SLC` via `hix2_kir::kTargetArch.has_mall()` avoids non-temporal load
+// overhead on RDNA1 while preserving RDNA2/RDNA3 Infinity Cache streaming.
+template <uint32_t USE_SLC>
+__device__ __forceinline__ float router_logits_m1_u4(
+    G_CPTR(uint4) x0,
+    G_CPTR(uint4) gw4,
+    uint32_t h_v4,
+    uint32_t lane) {
+    float acc = 0.0f;
+    uint32_t v = lane;
+    for (; v + 96u < h_v4; v += 128u) {
+        const uint4 g0 = hix2_load_uint4_slc(&gw4[v], USE_SLC);
+        const uint4 g1 = hix2_load_uint4_slc(&gw4[v + 32u], USE_SLC);
+        const uint4 g2 = hix2_load_uint4_slc(&gw4[v + 64u], USE_SLC);
+        const uint4 g3 = hix2_load_uint4_slc(&gw4[v + 96u], USE_SLC);
+        const uint4 q0 = x0[v];
+        const uint4 q1 = x0[v + 32u];
+        const uint4 q2 = x0[v + 64u];
+        const uint4 q3 = x0[v + 96u];
+        acc = hix2_dot2_u32(q0.x, g0.x, acc);
+        acc = hix2_dot2_u32(q0.y, g0.y, acc);
+        acc = hix2_dot2_u32(q0.z, g0.z, acc);
+        acc = hix2_dot2_u32(q0.w, g0.w, acc);
+        acc = hix2_dot2_u32(q1.x, g1.x, acc);
+        acc = hix2_dot2_u32(q1.y, g1.y, acc);
+        acc = hix2_dot2_u32(q1.z, g1.z, acc);
+        acc = hix2_dot2_u32(q1.w, g1.w, acc);
+        acc = hix2_dot2_u32(q2.x, g2.x, acc);
+        acc = hix2_dot2_u32(q2.y, g2.y, acc);
+        acc = hix2_dot2_u32(q2.z, g2.z, acc);
+        acc = hix2_dot2_u32(q2.w, g2.w, acc);
+        acc = hix2_dot2_u32(q3.x, g3.x, acc);
+        acc = hix2_dot2_u32(q3.y, g3.y, acc);
+        acc = hix2_dot2_u32(q3.z, g3.z, acc);
+        acc = hix2_dot2_u32(q3.w, g3.w, acc);
+    }
+    for (; v < h_v4; v += 32u) {
+        const uint4 gq = hix2_load_uint4_slc(&gw4[v], USE_SLC);
+        const uint4 xq = x0[v];
+        acc = hix2_dot2_u32(xq.x, gq.x, acc);
+        acc = hix2_dot2_u32(xq.y, gq.y, acc);
+        acc = hix2_dot2_u32(xq.z, gq.z, acc);
+        acc = hix2_dot2_u32(xq.w, gq.w, acc);
+    }
+    return acc;
 }
 
 }  // namespace hix2_kir_moe_router

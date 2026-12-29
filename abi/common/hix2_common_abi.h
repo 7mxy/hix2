@@ -2,6 +2,7 @@
 #define HIX2_COMMON_ABI_H
 
 #ifndef __METAL_VERSION__
+#include <stddef.h>
 #include <stdint.h>
 #endif
 
@@ -348,6 +349,56 @@ typedef struct {
     float inv_std[3];      /* normalized [0,1] inverse std, e.g. {2.0, 2.0, 2.0} */
 } Hix2MetalVisionPrepArgs; /* 64 bytes */
 
+/* -------------------------------------------------------------------------
+ * Wave C2 (K3 P1): MPK-style 1-wave device-side step-scheduler epilogue ABI
+ * Cacheline-split 128 B state so host polls complete_seq/done_flag on line 1
+ * without false sharing against step counters/config on line 0.
+ * ------------------------------------------------------------------------- */
+enum {
+    HIX2_MPK_NO_STOP_TOKEN = 0xFFFFFFFFu,
+    HIX2_MPK_STEP_FLAG_NONE = 0u,
+    HIX2_MPK_STEP_FLAG_PATCH_KERNARGS = 1u << 0,
+    HIX2_MPK_STEP_FLAG_SET_ACTIVE_K = 1u << 1,
+};
+
+enum {
+    HIX2_MPK_STATUS_OK = 0u,
+    HIX2_MPK_STATUS_BYPASSED_CU_MASK = 1u,
+    HIX2_MPK_STATUS_DONE_EOS = 2u,
+    HIX2_MPK_STATUS_DONE_MAX_LEN = 3u,
+    HIX2_MPK_STATUS_DONE_ALREADY = 4u,
+    HIX2_MPK_STATUS_OVERFLOW = 5u,
+};
+
+struct Hix2MpkStepState {
+    /* Cacheline 0 (bytes 0..63): step state, bounds, and patch targets */
+    uint32_t pos;                    /* offset  0: next token position after commit */
+    uint32_t seq_len;                /* offset  4: next step seq_len (pos + 1 + active_k when running, pos when done) */
+    uint32_t active_k;               /* offset  8: active speculative draft depth (clamped) */
+    uint32_t max_k;                  /* offset 12: upper bound on active_k */
+    uint32_t max_seq_len;            /* offset 16: hard sequence length limit (0 = unbounded) */
+    uint32_t stop_token;             /* offset 20: EOS/stop token id (HIX2_MPK_NO_STOP_TOKEN disables) */
+    uint32_t last_token;             /* offset 24: most recently committed/emitted token id */
+    uint32_t accepted_tokens;        /* offset 28: tokens committed this step (0 treated as 1) */
+    uint32_t target_active_k;        /* offset 32: requested next active_k */
+    uint32_t cu_mask_full_residency; /* offset 36: non-zero ONLY when 100% resident in active CU mask */
+    uint32_t flags;                  /* offset 40: HIX2_MPK_STEP_FLAG_* */
+    uint32_t reserved0;              /* offset 44: explicit pad */
+    uint64_t patch_pos_va;           /* offset 48: optional AqlGraph kernarg pos_u32 VA */
+    uint64_t patch_seq_len_va;       /* offset 56: optional AqlGraph kernarg seq_len_u32 VA */
+
+    /* Cacheline 1 (bytes 64..127): host-polled completion & termination */
+    uint64_t complete_seq;           /* offset 64: monotonic wrap-free step counter */
+    uint32_t done_flag;              /* offset 72: 0 = running, 1 = terminated */
+    uint32_t status;                 /* offset 76: HIX2_MPK_STATUS_* */
+    uint64_t patch_active_k_va;      /* offset 80: optional AqlGraph kernarg spec_active_k_u32 VA */
+    uint32_t reserved1[10];          /* offset 88..127: explicit pad to 128 B */
+};
+
+struct Hix2MpkStepEpilogueArgs {
+    uint64_t state_va;
+};
+
 #ifdef __cplusplus
 }
 
@@ -356,6 +407,35 @@ static_assert(sizeof(Hix2AqlChainTicket) == 24, "Hix2AqlChainTicket size");
 static_assert(sizeof(Hix2P2pAllReducePipeArgs) == 88, "Hix2P2pAllReducePipeArgs size");
 static_assert(sizeof(Hix2P2pAllReduceMhcArgs) == 64, "Hix2P2pAllReduceMhcArgs size");
 static_assert(sizeof(Hix2MetalVisionPrepArgs) == 64, "Hix2MetalVisionPrepArgs size");
+static_assert(sizeof(Hix2MpkStepState) == 128, "Hix2MpkStepState size");
+static_assert(alignof(Hix2MpkStepState) == 8, "Hix2MpkStepState align");
+static_assert(sizeof(Hix2MpkStepEpilogueArgs) == 8, "Hix2MpkStepEpilogueArgs size");
+static_assert(alignof(Hix2MpkStepEpilogueArgs) == 8, "Hix2MpkStepEpilogueArgs align");
+#ifndef __METAL_VERSION__
+static_assert(offsetof(Hix2MpkStepState, cu_mask_full_residency) == 36, "Hix2MpkStepState cu_mask_full_residency offset");
+static_assert(offsetof(Hix2MpkStepState, patch_pos_va) == 48, "Hix2MpkStepState patch_pos_va offset");
+static_assert(offsetof(Hix2MpkStepState, patch_seq_len_va) == 56, "Hix2MpkStepState patch_seq_len_va offset");
+static_assert(offsetof(Hix2MpkStepState, complete_seq) == 64, "Hix2MpkStepState complete_seq cacheline split");
+static_assert(offsetof(Hix2MpkStepState, done_flag) == 72, "Hix2MpkStepState done_flag offset");
+static_assert(offsetof(Hix2MpkStepState, status) == 76, "Hix2MpkStepState status offset");
+static_assert(offsetof(Hix2MpkStepState, patch_active_k_va) == 80, "Hix2MpkStepState patch_active_k_va offset");
+#else
+static_assert(__builtin_offsetof(Hix2MpkStepState, cu_mask_full_residency) == 36, "Hix2MpkStepState cu_mask_full_residency offset");
+static_assert(__builtin_offsetof(Hix2MpkStepState, patch_pos_va) == 48, "Hix2MpkStepState patch_pos_va offset");
+static_assert(__builtin_offsetof(Hix2MpkStepState, patch_seq_len_va) == 56, "Hix2MpkStepState patch_seq_len_va offset");
+static_assert(__builtin_offsetof(Hix2MpkStepState, complete_seq) == 64, "Hix2MpkStepState complete_seq cacheline split");
+static_assert(__builtin_offsetof(Hix2MpkStepState, done_flag) == 72, "Hix2MpkStepState done_flag offset");
+static_assert(__builtin_offsetof(Hix2MpkStepState, status) == 76, "Hix2MpkStepState status offset");
+static_assert(__builtin_offsetof(Hix2MpkStepState, patch_active_k_va) == 80, "Hix2MpkStepState patch_active_k_va offset");
+#endif
+#elif !defined(__METAL_VERSION__)
+_Static_assert(sizeof(struct Hix2MpkStepState) == 128, "Hix2MpkStepState size");
+_Static_assert(_Alignof(struct Hix2MpkStepState) == 8, "Hix2MpkStepState align");
+_Static_assert(offsetof(struct Hix2MpkStepState, cu_mask_full_residency) == 36, "Hix2MpkStepState cu_mask_full_residency offset");
+_Static_assert(offsetof(struct Hix2MpkStepState, complete_seq) == 64, "Hix2MpkStepState complete_seq cacheline split");
+_Static_assert(offsetof(struct Hix2MpkStepState, done_flag) == 72, "Hix2MpkStepState done_flag offset");
+_Static_assert(offsetof(struct Hix2MpkStepState, status) == 76, "Hix2MpkStepState status offset");
+_Static_assert(sizeof(struct Hix2MpkStepEpilogueArgs) == 8, "Hix2MpkStepEpilogueArgs size");
 #endif
 
 #endif /* HIX2_COMMON_ABI_H */

@@ -529,6 +529,13 @@ fn buildAllHipModulesForArch(
             .require_insns = &.{"global_load_.*slc"},
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
+        .{
+            .name = "hix2_kir_mpk_step_epilogue",
+            .max_vgprs = "32",
+            .max_sgprs = "64",
+            .require_insns = &.{"global_atomic_"},
+            .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" },
+        },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/moe_adaptive_kir.hip", "moe_adaptive_kir", isa_audit_step, &.{

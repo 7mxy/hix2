@@ -207,6 +207,23 @@ pub const StepPipelineState = struct {
     pub fn planNanoBatchStep(input: NanoBatchInput, config: NanoBatchConfig) NanoBatchPlan {
         return planNanoBatches(input, config);
     }
+
+    /// Returns true only when the active CU-mask regime is unmasked (full CU
+    /// residency) and all requested persistent CTAs fit resident on the GPU.
+    /// Prevents device-side MPK step-epilogue deadlocks under `SET_CU_MASK`.
+    pub fn canUseMpkStepEpilogue(
+        split: CuMaskSplit,
+        active_cus: u32,
+        full_cus: u32,
+        max_resident_ctas: u32,
+        requested_ctas: u32,
+    ) bool {
+        return split.regime != .mixed and
+            full_cus > 0 and
+            active_cus >= full_cus and
+            requested_ctas > 0 and
+            requested_ctas <= max_resident_ctas;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1613,4 +1630,15 @@ test "planNanoBatches and overlap budget guard zero inputs and integer overflow"
     try std.testing.expect(!impossible_min.isSplit());
     try std.testing.expectEqual(NanoBatchBypassReason.insufficient_cus, impossible_min.bypass_reason);
     try std.testing.expect(impossible_min.split.isValid());
+}
+
+test "StepPipelineState.canUseMpkStepEpilogue gates mixed CU-mask partitions" {
+    const pure_dec = StepPipelineState.classifyCuMaskRegime(72, 2, 0, .{});
+    try std.testing.expect(StepPipelineState.canUseMpkStepEpilogue(pure_dec, 72, 72, 144, 72));
+    try std.testing.expect(!StepPipelineState.canUseMpkStepEpilogue(pure_dec, 36, 72, 144, 72));
+    try std.testing.expect(!StepPipelineState.canUseMpkStepEpilogue(pure_dec, 72, 72, 144, 145));
+
+    const mixed = StepPipelineState.classifyCuMaskRegime(72, 2, 1, .{});
+    try std.testing.expectEqual(CuMaskRegime.mixed, mixed.regime);
+    try std.testing.expect(!StepPipelineState.canUseMpkStepEpilogue(mixed, 72, 72, 144, 72));
 }

@@ -4999,7 +4999,9 @@ fn canUseFusedHcCombineNormQuantInj(rk: Qwen4RankView, m: u32, hc: types.LayerHc
     const HC: u32 = mc.hc_count;
     const HCH: u32 = HC * H;
     const R_loc: u32 = if (sharded) rk.w.sh.hc_r_shard else mc.hc_lowrank;
-    return (m > 32) and (HC <= 4) and (H <= 2560) and ((H & 15) == 0) and ((R_loc & 7) == 0) and
+    const decode_ok = (m >= 1 and m <= 4) and !sharded and ((R_loc & 15) == 0) and (R_loc <= 512) and
+        (rk.k.hc_down_silu_inj_gemv_i8.symbol_ptr != 0);
+    return (m > 32 or decode_ok) and (HC <= 4) and (H <= 2560) and ((H & 15) == 0) and ((R_loc & 7) == 0) and
         (hc.down_i8.va != 0) and (hc.down_sc.va != 0) and
         (rk.scratch.r_out.size >= @as(usize, m) * HCH) and
         (rk.scratch.x_sc.size >= @as(usize, m) * 4);
@@ -5010,7 +5012,9 @@ fn canUseHcUpShatI8(rk: Qwen4RankView, m: u32, hc: types.LayerHcWeights, sharded
     const mc = &rk.w.mc;
     const H_loc: u32 = if (sharded_up) rk.w.sh.hc_h_shard else mc.hidden_size;
     const R_hc: u32 = mc.hc_lowrank;
-    return (m > 64) and (hc.up_i8.va != 0) and (hc.up_sc.va != 0) and
+    const decode_ok = (m >= 1 and m <= 4) and !sharded_up and ((R_hc & 15) == 0) and (R_hc <= 512) and
+        (rk.k.hc_up_gate_mix_gemv_i8.symbol_ptr != 0);
+    return (m > 64 or decode_ok) and (hc.up_i8.va != 0) and (hc.up_sc.va != 0) and
         (H_loc & 7) == 0 and (R_hc & 3) == 0 and
         (rk.scratch.x_i8.size >= @as(usize, m) * R_hc) and
         (rk.scratch.aux_x_sc_0.size >= @as(usize, m) * 4);
@@ -5337,6 +5341,42 @@ fn submitHcDownPhase(
         return;
     }
 
+    if (m >= 1 and m <= 4 and !sharded and down_i8_va != 0 and down_sc_va != 0 and
+        (HCH & 15) == 0 and (R_loc & 15) == 0 and R_loc <= 512 and HC <= 4 and
+        rk.k.hc_down_silu_inj_gemv_i8.symbol_ptr != 0 and
+        ((down_i8_va | rk.scratch.r_out.va) & 15) == 0 and
+        rk.scratch.r_out.size >= @as(usize, m) * HCH and rk.scratch.x_sc.size >= @as(usize, m) * 4)
+    {
+        if (!prequant_s_hat) {
+            const q_shat = abi.Hix2Qwen4HcQuantRowsI8Args{
+                .x_va = s_hat_va,
+                .out_i8_va = rk.scratch.r_out.va,
+                .out_sc_va = rk.scratch.x_sc.va,
+                .n_rows = m,
+                .k_cols = HCH,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.hc_quant_rows_i8, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_shat), null, q_pipe);
+        }
+        const inj_rows: u32 = if (inj_va != 0 and !precomp_inj) HC else 0;
+        const d_args = abi.Hix2Qwen4HcDownSiluInjI8Args{
+            .s_hat_i8_va = rk.scratch.r_out.va,
+            .s_hat_sc_va = rk.scratch.x_sc.va,
+            .down_w_i8_va = down_i8_va,
+            .down_w_sc_va = down_sc_va,
+            .inj_w_va = if (inj_rows != 0) inj_va else 0,
+            .hc_u_out_va = u_out_va,
+            .hc_inj_out_va = if (inj_rows != 0) rk.scratch.hc_inj.va else 0,
+            .m_tokens = m,
+            .r_hc = R_loc,
+            .hc_count = HC,
+            .hch_cols = HCH,
+            .inv_hc = inv_hc,
+            .pad = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj_gemv_i8, .{ R_loc + inj_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_args), null, q_pipe);
+        return;
+    }
+
     const inj_rows: u32 = if (inj_va != 0) HC else 0;
     const dsi = abi.Hix2Qwen4HcDownSiluInjArgs{
         .s_hat_va = s_hat_va,
@@ -5518,6 +5558,37 @@ fn submitHcUpPhase(
             };
             try self.device.submitKernelEx(rk.q, rk.k.hc_gate_mix, .{ m, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gma), null, q_pipe);
         }
+        return;
+    }
+
+    if (m >= 1 and m <= 4 and !sharded and up_i8_va != 0 and up_sc_va != 0 and
+        HC <= 4 and (R_hc & 15) == 0 and R_hc <= 512 and
+        rk.k.hc_up_gate_mix_gemv_i8.symbol_ptr != 0 and
+        ((up_i8_va | rk.scratch.hc_u.va) & 15) == 0)
+    {
+        // hc_u_sc_va = 0 signals inline FP16->INT8 quant inside up_gemv_i8 (skips 1-CTA quant launch).
+        const ugm_i8 = abi.Hix2Qwen4HcUpGateMixI8Args{
+            .s_hat_va = if (shat_is_i8) rk.scratch.r_out.va else s_hat_va,
+            .hc_u_i8_va = rk.scratch.hc_u.va,
+            .hc_u_sc_va = 0,
+            .up_w_i8_va = up_i8_va,
+            .up_w_sc_va = up_sc_va,
+            .out_va = up_out_va,
+            .s_hat_sc_va = if (shat_is_i8) rk.scratch.x_sc.va else 0,
+            .m_tokens = m,
+            .hidden_size = H_loc,
+            .hc_count = HC,
+            .r_hc = R_hc,
+            .inv_hc = inv_hc,
+            .pad = h_pad,
+        };
+        const k_up_gemv = if (m == 1 and rk.k.hc_up_gate_mix_gemv_i8_m1.symbol_ptr != 0)
+            rk.k.hc_up_gate_mix_gemv_i8_m1
+        else if (m <= 4 and rk.k.hc_up_gate_mix_gemv_i8_m4.symbol_ptr != 0)
+            rk.k.hc_up_gate_mix_gemv_i8_m4
+        else
+            rk.k.hc_up_gate_mix_gemv_i8;
+        try self.device.submitKernelEx(rk.q, k_up_gemv, .{ (H_loc + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm_i8), null, q_pipe);
         return;
     }
 
@@ -8450,7 +8521,7 @@ fn computeLayerMoeNextHcReady(
             }
         }
     }
-    const next_precomp_inj = next_prequant and (self.rankAt(0).w.layers[l + 1].attn_hc.inj.va != 0);
+    const next_precomp_inj = next_prequant and (m_tot > 4) and (self.rankAt(0).w.layers[l + 1].attn_hc.inj.va != 0);
     return .{ .s_hat = fuse_next_norm, .s_hat_i8 = next_prequant, .inj = next_precomp_inj, .s_hat_skip_f16 = next_skip_shat_f16 };
 }
 
@@ -8523,7 +8594,7 @@ fn submitLayerMoePreRouter(
             mlp_skip_shat_f16 = false;
         }
     }
-    const mlp_precomp_inj = mlp_prequant and (self.rankAt(0).w.layers[l].mlp_hc.inj.va != 0);
+    const mlp_precomp_inj = mlp_prequant and (m_tot > 4) and (self.rankAt(0).w.layers[l].mlp_hc.inj.va != 0);
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const lw = &rk.w.layers[l];
@@ -9412,7 +9483,7 @@ fn finishLayerMoePostRouter(
                 }
             }
         }
-        const next_precomp_inj = next_prequant and (self.rankAt(0).w.layers[l + 1].attn_hc.inj.va != 0);
+        const next_precomp_inj = next_prequant and (m_tot > 4) and (self.rankAt(0).w.layers[l + 1].attn_hc.inj.va != 0);
         for (0..w) |r| {
             const rk = self.rankAt(r);
             if (next_prequant) {

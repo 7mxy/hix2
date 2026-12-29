@@ -225,6 +225,94 @@ __device__ __forceinline__ void hix2_qsa_wave_hist_add_full(
     }
 }
 
+// Grid-stride split-K QSA indexer scorer for decode / graph-captured low-M steps.
+// Fixed grid = (cu_count * 4 / m_tokens, pad_len, 1), block = (256, 1, 1).
+// Writes monotonic uint16_t scores matching hix2_qsa_idx_topk_select_impl.
+__device__ __forceinline__ void hix2_qsa_idx_score_decode_impl(Hix2Qwen4QsaIdxTopkArgs args) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.y);
+    if (t >= args.m_tokens || args.idx_head_dim != 128u || args.compress_ratio == 0u ||
+        args.idx_n_heads == 0u || args.idx_n_heads > 8u) return;
+
+    const bool bidir = (args.max_sel_blocks & HIX2_QSA_IDX_TOPK_BIDIR_BIT) != 0u;
+    const uint32_t max_sel = args.max_sel_blocks & ~HIX2_QSA_IDX_TOPK_BIDIR_BIT;
+    const uint32_t p = (bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t);
+    const uint32_t n_vis_q = (p + 1u) / args.compress_ratio;
+    const uint32_t n_vis_tot = args.seq_len_total / args.compress_ratio;
+    const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
+    if (n_vis <= max_sel) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t stride_b = static_cast<uint32_t>(gridDim.x) * 8u;
+    const uint32_t scratch_stride = hix2_qsa_u16_scratch_stride(args.seq_len_total, args.compress_ratio);
+    G_CPTR(uint16_t) q_idx = reinterpret_cast<G_CPTR(uint16_t)>(args.q_idx_va) +
+                             static_cast<uint64_t>(t) * args.idx_n_heads * 128u;
+    G_CPTR(uint2) k_u2 = reinterpret_cast<G_CPTR(uint2)>(args.k_comp_va);
+    G_PTR(uint16_t) scores_u16 = reinterpret_cast<G_PTR(uint16_t)>(args.scores_scratch_va) +
+                                 static_cast<uint64_t>(t) * scratch_stride;
+
+    if (args.idx_n_heads == 4u) {
+        G_CPTR(uint2) q_u2 = reinterpret_cast<G_CPTR(uint2)>(q_idx);
+        const uint2 q0 = q_u2[0u * 32u + lane];
+        const uint2 q1 = q_u2[1u * 32u + lane];
+        const uint2 q2 = q_u2[2u * 32u + lane];
+        const uint2 q3 = q_u2[3u * 32u + lane];
+        const float idx_sc = args.idx_scale;
+        uint32_t b = static_cast<uint32_t>(blockIdx.x) * 8u + wave;
+        for (; b + stride_b < n_vis; b += stride_b * 2u) {
+            const uint2 ka = k_u2[static_cast<uint64_t>(b) * 32u + lane];
+            const uint2 kb = k_u2[static_cast<uint64_t>(b + stride_b) * 32u + lane];
+            float da0 = hix2_kir::kir_dot2_f16(q0.y, ka.y, hix2_kir::kir_dot2_f16(q0.x, ka.x, 0.0f));
+            float da1 = hix2_kir::kir_dot2_f16(q1.y, ka.y, hix2_kir::kir_dot2_f16(q1.x, ka.x, 0.0f));
+            float da2 = hix2_kir::kir_dot2_f16(q2.y, ka.y, hix2_kir::kir_dot2_f16(q2.x, ka.x, 0.0f));
+            float da3 = hix2_kir::kir_dot2_f16(q3.y, ka.y, hix2_kir::kir_dot2_f16(q3.x, ka.x, 0.0f));
+            float db0 = hix2_kir::kir_dot2_f16(q0.y, kb.y, hix2_kir::kir_dot2_f16(q0.x, kb.x, 0.0f));
+            float db1 = hix2_kir::kir_dot2_f16(q1.y, kb.y, hix2_kir::kir_dot2_f16(q1.x, kb.x, 0.0f));
+            float db2 = hix2_kir::kir_dot2_f16(q2.y, kb.y, hix2_kir::kir_dot2_f16(q2.x, kb.x, 0.0f));
+            float db3 = hix2_kir::kir_dot2_f16(q3.y, kb.y, hix2_kir::kir_dot2_f16(q3.x, kb.x, 0.0f));
+            da0 = hix2_kir::wave_sum_f32(da0); da1 = hix2_kir::wave_sum_f32(da1);
+            da2 = hix2_kir::wave_sum_f32(da2); da3 = hix2_kir::wave_sum_f32(da3);
+            db0 = hix2_kir::wave_sum_f32(db0); db1 = hix2_kir::wave_sum_f32(db1);
+            db2 = hix2_kir::wave_sum_f32(db2); db3 = hix2_kir::wave_sum_f32(db3);
+            if (lane == 0u) {
+                const float sa = ((da0 > 0.0f) ? da0 : 0.0f) + ((da1 > 0.0f) ? da1 : 0.0f) +
+                                 ((da2 > 0.0f) ? da2 : 0.0f) + ((da3 > 0.0f) ? da3 : 0.0f);
+                const float sb = ((db0 > 0.0f) ? db0 : 0.0f) + ((db1 > 0.0f) ? db1 : 0.0f) +
+                                 ((db2 > 0.0f) ? db2 : 0.0f) + ((db3 > 0.0f) ? db3 : 0.0f);
+                scores_u16[b] = hix2_nonneg_f32_to_u16(sa * idx_sc);
+                scores_u16[b + stride_b] = hix2_nonneg_f32_to_u16(sb * idx_sc);
+            }
+        }
+        for (; b < n_vis; b += stride_b) {
+            const uint2 kvec = k_u2[static_cast<uint64_t>(b) * 32u + lane];
+            float d0 = hix2_kir::wave_sum_f32(hix2_kir::kir_dot2_f16(q0.y, kvec.y, hix2_kir::kir_dot2_f16(q0.x, kvec.x, 0.0f)));
+            float d1 = hix2_kir::wave_sum_f32(hix2_kir::kir_dot2_f16(q1.y, kvec.y, hix2_kir::kir_dot2_f16(q1.x, kvec.x, 0.0f)));
+            float d2 = hix2_kir::wave_sum_f32(hix2_kir::kir_dot2_f16(q2.y, kvec.y, hix2_kir::kir_dot2_f16(q2.x, kvec.x, 0.0f)));
+            float d3 = hix2_kir::wave_sum_f32(hix2_kir::kir_dot2_f16(q3.y, kvec.y, hix2_kir::kir_dot2_f16(q3.x, kvec.x, 0.0f)));
+            if (lane == 0u) {
+                const float s = ((d0 > 0.0f) ? d0 : 0.0f) + ((d1 > 0.0f) ? d1 : 0.0f) +
+                                ((d2 > 0.0f) ? d2 : 0.0f) + ((d3 > 0.0f) ? d3 : 0.0f);
+                scores_u16[b] = hix2_nonneg_f32_to_u16(s * idx_sc);
+            }
+        }
+        return;
+    }
+
+    G_CPTR(uint2) q_u2 = reinterpret_cast<G_CPTR(uint2)>(q_idx);
+    const float idx_sc = args.idx_scale;
+    for (uint32_t b = static_cast<uint32_t>(blockIdx.x) * 8u + wave; b < n_vis; b += stride_b) {
+        const uint2 kvec = k_u2[static_cast<uint64_t>(b) * 32u + lane];
+        float sum_relu = 0.0f;
+        for (uint32_t h = 0u; h < args.idx_n_heads; ++h) {
+            const uint2 qh = q_u2[static_cast<uint64_t>(h) * 32u + lane];
+            const float d = hix2_kir::wave_sum_f32(hix2_kir::kir_dot2_f16(qh.y, kvec.y, hix2_kir::kir_dot2_f16(qh.x, kvec.x, 0.0f)));
+            if (d > 0.0f) sum_relu += d;
+        }
+        if (lane == 0u) scores_u16[b] = hix2_nonneg_f32_to_u16(sum_relu * idx_sc);
+    }
+}
+
 __device__ __forceinline__ void hix2_qsa_idx_topk_select_impl(
     Hix2Qwen4QsaIdxTopkArgs args) {
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);

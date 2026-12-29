@@ -543,6 +543,11 @@ void hix2_qwen4_qsa_idx_score_gemm(Hix2Qwen4QsaIdxTopkArgs args) {
 }
 
 extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_qwen4_qsa_idx_score_decode_f16(Hix2Qwen4QsaIdxTopkArgs args) {
+    hix2_qsa_idx_score_decode_impl(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_qwen4_qsa_idx_topk_select(Hix2Qwen4QsaIdxTopkArgs args) {
     hix2_qsa_idx_topk_select_impl(args);
 }

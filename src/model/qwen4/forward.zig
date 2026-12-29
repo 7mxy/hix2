@@ -3368,7 +3368,18 @@ fn submitRoutedMoeHi2V7Grouped(
         break :blk_pw2 true;
     };
     if (rk.k.is_metal) {
-        try self.device.submitKernelEx(rk.q, k_gemv, .{ (2 * inter) / 16, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
+        const w13_f32_ok: bool = blk_wf32: {
+            if (kv7.moe_gemv_pair_f32 == null or (H & 7) != 0) break :blk_wf32 false;
+            for (e13_list) |m13| {
+                if (m13.desc_va == 0) continue;
+                if ((m13.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0 or m13.blk_k != 0) break :blk_wf32 false;
+                const c = m13.uniform_cid;
+                if (!(c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk_wf32 false;
+            }
+            break :blk_wf32 true;
+        };
+        const k_w13 = if (w13_f32_ok) kv7.moe_gemv_pair_f32.? else k_gemv;
+        try self.device.submitKernelEx(rk.q, k_w13, .{ (2 * inter) / 16, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
     } else if (p3tri_gemv_w13_ok) {
         try self.device.submitKernelEx(rk.q, kv7.moe_gemv_pair_sk4_p3tri.?, .{ (2 * inter) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
     } else if (kv7.moe_gemv_pair_sk4) |k_sk4| {
@@ -5246,7 +5257,7 @@ fn submitHcUpCopyS(
         .r_hc = R,
         .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
     };
-    try self.device.submitKernelEx(rk.q, rk.k.hc_up_copy_s.?, .{ (H + 7) / 8, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, rk.k.hc_up_copy_s.?, .{ (H + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
 fn submitHcCombineNorm(

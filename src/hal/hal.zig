@@ -372,6 +372,7 @@ pub const GpuInfo = struct {
     max_waves_per_simd: u32 = 16,
     lds_size_bytes: u32 = 64 * 1024,
     wave_size: u32 = 32,
+    has_nax: bool = false,
 };
 
 pub const TopologyInfo = struct {

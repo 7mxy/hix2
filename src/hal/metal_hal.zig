@@ -162,6 +162,7 @@ pub const MetalHal = struct {
                 .max_waves_per_simd = 16,
                 .lds_size_bytes = if (dev_info.max_tg_memory_bytes > 0) dev_info.max_tg_memory_bytes else 32 * 1024,
                 .wave_size = 32,
+                .has_nax = dev_info.has_nax != 0,
             },
             .caps = .{
                 .gpu_cores = cores,

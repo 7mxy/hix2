@@ -7607,6 +7607,72 @@ pub fn submitLayerQsa(
 
             const use_sparse_eff_pf: u32 = (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) |
                 (if (isSoloSpecBidirActive(self)) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
+            if (rk.k.is_metal and use_sparse_i != 0 and !isSoloSpecBidirActive(self) and
+                items.len == 1 and len_i >= 8 and graph_cap == null and
+                h_kv > 0 and h_q == h_kv * 8 and D == 256 and i_comp > 0 and max_sel > 0 and max_sel <= 512 and
+                self.cfg.kv_mode == .fp16 and
+                self.device.gpuInfo(@intCast(rk.dev_idx)).has_nax and
+                rk.k.qsa_union_2tok.symbol_ptr != 0 and rk.k.qsa_attn_2tok.symbol_ptr != 0)
+            {
+                const n_grp: u32 = (len_i + 1) / 2;
+                const max_u: u32 = max_sel * 2;
+                const u_tbl_bytes: usize = @as(usize, n_grp) * max_u * 4;
+                const u_cnt_off: usize = (u_tbl_bytes + 255) & ~@as(usize, 255);
+                const u_cnt_bytes: usize = @as(usize, n_grp) * 4;
+                if (u_cnt_off + u_cnt_bytes <= rk.scratch.qsa_scores.size) {
+                    const union_out_va: u64 = rk.scratch.qsa_scores.va;
+                    const union_cnt_va: u64 = rk.scratch.qsa_scores.va + u_cnt_off;
+                    const u_args = abi.Hix2Qwen4QsaAttnArgs{
+                        .q_va = 0,
+                        .gate_va = union_cnt_va,
+                        .kv_pool_va = 0,
+                        .block_table_va = 0,
+                        .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
+                        .sel_counts_va = rk.scratch.qsa_sel_counts.va + toff * 4,
+                        .out_va = union_out_va,
+                        .m_tokens = len_i,
+                        .pos_start = it.pos_start,
+                        .seq_len_total = seq_len_total_i,
+                        .num_q_heads = h_q,
+                        .num_kv_heads = h_kv,
+                        .head_dim = D,
+                        .block_size = 16,
+                        .compress_ratio = i_comp,
+                        .max_sel_blocks = max_sel,
+                        .use_sparse = use_sparse_eff_pf,
+                        .attn_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D)))),
+                        .kv_mode = @backingInt(self.cfg.kv_mode),
+                        .kv_res_va = @as(u64, max_u),
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.qsa_union_2tok, .{ n_grp, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&u_args), null, q_pipe);
+                    const q2_args = abi.Hix2Qwen4QsaAttnArgs{
+                        .q_va = rk.scratch.qsa_q.va + toff * @as(u64, h_q * D) * 2,
+                        .gate_va = rk.scratch.qsa_gate.va + toff * @as(u64, h_q * D) * 2,
+                        .kv_pool_va = qsa_kv_va,
+                        .block_table_va = attn_bt_va,
+                        .sel_blocks_va = union_out_va,
+                        .sel_counts_va = union_cnt_va,
+                        .out_va = rk.scratch.qsa_attn_out.va + toff * @as(u64, h_q * D) * 2,
+                        .m_tokens = len_i,
+                        .pos_start = it.pos_start,
+                        .seq_len_total = seq_len_total_i,
+                        .num_q_heads = h_q,
+                        .num_kv_heads = h_kv,
+                        .head_dim = D,
+                        .block_size = 16,
+                        .compress_ratio = i_comp,
+                        .max_sel_blocks = max_u,
+                        .use_sparse = use_sparse_eff_pf,
+                        .attn_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D)))),
+                        .kv_mode = @backingInt(self.cfg.kv_mode),
+                        .kv_res_va = attn_res_va,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_2tok, .{ n_grp, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q2_args), null, q_pipe);
+                    first_attn = false;
+                    if (bi < split_cnts.len) split_cnts[bi] = 0;
+                    continue;
+                }
+            }
             if (rk.k.is_metal and use_sparse_i == 0 and !isSoloSpecBidirActive(self) and
                 len_i >= 8 and graph_cap == null and h_kv > 0 and h_q == h_kv * 8 and D == 256 and
                 self.cfg.kv_mode == .fp16 and rk.k.qsa_attn_prefill.symbol_ptr != 0)

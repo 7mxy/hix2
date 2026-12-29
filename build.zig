@@ -3336,6 +3336,7 @@ fn buildMetalModule(
         "abi/common/hix2_solospec_abi.h",
         "abi/lfm3/hix2_lfm3_abi.h",
         "abi/deepseek41/hix2_deepseek41_abi.h",
+        "kernels/metal/common/hix2_metal_block_union.h",
         "kernels/metal/common/hix2_metal_common.h",
         "kernels/metal/common/hix2_metal_epilogue.h",
         "kernels/metal/common/hix2_metal_fwht.h",

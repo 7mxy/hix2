@@ -34,6 +34,7 @@ const glimmer_weights = @import("../model/glimmer/weights.zig");
 const glimmer_engine = @import("../model/glimmer/engine.zig");
 const hy41_engine = @import("../model/hy41/engine.zig");
 const hy41_runner = @import("../model/hy41/runner.zig");
+const ds41_cfg = @import("../model/deepseek41/config.zig");
 const ds41_engine = @import("../model/deepseek41/engine.zig");
 const ds41_mtp = @import("../model/deepseek41/mtp.zig");
 const ds41_weights = @import("../model/deepseek41/weights.zig");
@@ -2731,7 +2732,7 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
 
 pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const c = opts.common;
-    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectQwen4OnlyServeOpts(null, c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache orelse c.nvme_offload_dir, "deepseek41", out);
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
@@ -2814,6 +2815,18 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         try out.print("Error: deepseek41 FITQ2 supports RAM expert offload and local NVMe Engram; expert disk spill is unavailable\n", .{});
         return error.InvalidArgs;
     }
+    const ds41_steer_vram: u64 = if (c.steer_file) |sf|
+        try glp_runtime.probeFileDeviceVramBytes(
+            c.allocator,
+            c.io,
+            sf,
+            ds41_cfg.glpHookTable(&c.active_model_cfg),
+            c.active_model_cfg.num_hidden_layers,
+            c.steer_allow_hook_mismatch,
+            c.steer_layers,
+        )
+    else
+        0;
     var ecfg = ds41_engine.EngineConfig{
         .max_seq_len = max_seq,
         .max_chunk = dsv41_chunk,
@@ -2831,6 +2844,11 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .fitq2_stage_prefill = is_fitq2 and util_mod.env.parseBoolTrue(util_mod.env.getSlice(util_mod.env.Names.ds41_fitq2_stage_prefill) orelse "0"),
         // FITQ2 projections currently execute through the eager runner.
         .enforce_zero_eager_decode = c.topo.backend != .metal and !is_fitq2,
+        .steer_file = c.steer_file,
+        .steer_alpha = c.steer_alpha,
+        .steer_layers = c.steer_layers,
+        .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+        .steer_vram_bytes = @intCast(ds41_steer_vram),
     };
 
     var spill = SpillPaths{ .allocator = c.allocator };
@@ -2895,6 +2913,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 engram_h: bool,
                 mtp_h: bool,
                 mtp_rt_b: u64,
+                steer_b: u64,
                 qm: ds41_weights.QuantMode,
                 max_s: u32,
                 chk: u32,
@@ -2913,7 +2932,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 const bk: hal.BackendKind = if (is_mtl) .metal else .kfd_aql;
                 const kv = ds41_runner.KvState.estimateBytesForArch(mc_ptr, rc, target_spec, bk);
                 const scr = ds41_runner.Runner.estimateScratchBytesEx(mc_ptr, rc, tp_world, 0, is_mtl, engram_h, mtp_h, qm);
-                return .{ .kv = kv, .scratch = scr, .floor = kv +| scr +| mtp_rt_b };
+                return .{ .kv = kv, .scratch = scr, .floor = kv +| scr +| mtp_rt_b +| steer_b };
             }
         }.calc;
 
@@ -2928,7 +2947,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (explicit_moe_mb == null) {
             const init_he = (c.host_embed_opt == @as(?bool, true));
             const init_full = if (init_he) base_full_weights -| fp.embed_bytes else base_full_weights;
-            const probe_floor = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, default_chunk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
+            const probe_floor = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, default_chunk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
             budget = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), gpu_util, @min(init_full +| probe_floor.floor, base_off_weights +| probe_floor.floor +| min_pool));
 
             const he_modes: []const bool = if (c.host_embed_opt != null or fp.embed_bytes == 0 or !host_embed_fits)
@@ -2941,7 +2960,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 &.{ default_chunk, @min(default_chunk, 1024), @min(default_chunk, 512), @min(default_chunk, 256) };
             var found_resident = false;
             for (cand_chunks) |cand_chk| {
-                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, cand_chk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
+                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, cand_chk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
                 for (he_modes) |cand_he| {
                     // Only allow auto host_embed when moving embed.weight saves VRAM cleanly (check chunk=2048/1024 before chunk=512 dev).
                     if (cand_chk == dsv41_chunk or cand_he or he_modes.len == 1) {
@@ -2984,11 +3003,11 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (!offload_plan.can_fit) {
             ecfg.max_chunk = dsv41_chunk;
             while (true) {
-                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
+                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
                 kv_per_slot = fl.kv;
                 scratch_b = fl.scratch;
                 const fixed_floor = fl.floor;
-                const desired_kv_floor = scratch_b +| mtp_fp.runtimeBytes() +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot);
+                const desired_kv_floor = scratch_b +| mtp_fp.runtimeBytes() +| ds41_steer_vram +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot);
                 wait_target = if (explicit_moe_mb) |mb|
                     (if (mb > 0) off_weights +| fixed_floor +| (@as(u64, mb) * 1024 * 1024) else full_weights +| fixed_floor)
                 else
@@ -3036,7 +3055,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (offload_plan.moe_offload_vram_mb > 0) {
             if (ecfg.fitq2_stage_prefill) {
                 fitq2_stage_bytes = try fp.fitq2StageBytes(offload_plan.moe_offload_vram_mb);
-                const min_required = off_weights +| scratch_b +| mtp_fp.runtimeBytes() +| kv_per_slot +|
+                const min_required = off_weights +| scratch_b +| mtp_fp.runtimeBytes() +| ds41_steer_vram +| kv_per_slot +|
                     (@as(u64, offload_plan.moe_offload_vram_mb) *| (1024 * 1024)) +| fitq2_stage_bytes;
                 if (min_required > budget) {
                     try out.print("Error: FITQ2 prefill staging needs {d} MiB per rank including both VRAM banks and one slot, with {d} MiB available\n", .{ min_required / (1024 * 1024), budget / (1024 * 1024) });
@@ -3123,11 +3142,11 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             off_weights +| (@as(u64, ecfg.moe_offload_vram_mb) * 1024 * 1024)
         else
             full_weights) +| fitq2_stage_bytes;
-        const ring_vram_budget = budget -| (w_active +| scratch_b +| mtp_fp.runtimeBytes());
+        const ring_vram_budget = budget -| (w_active +| scratch_b +| mtp_fp.runtimeBytes() +| ds41_steer_vram);
         const derived_slot_cap = ds41_engine.maxBatchSlotsFor(ds41_spec, &c.active_model_cfg, 2, ring_vram_budget);
         ecfg.max_active_seqs = @min(ecfg.max_active_seqs, derived_slot_cap);
         while (ecfg.max_active_seqs > 1 and
-            (w_active +| scratch_b +| mtp_fp.runtimeBytes() +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot)) > budget)
+            (w_active +| scratch_b +| mtp_fp.runtimeBytes() +| ds41_steer_vram +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot)) > budget)
         {
             ecfg.max_active_seqs -= 1;
         }
@@ -3177,6 +3196,43 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 );
             }
         }
+    } else if (ds41_steer_vram > 0 and gpu0.vram_bytes > 0) {
+        const qmode_mtl = try ds41_weights.QuantMode.fromModelConfig(&c.active_model_cfg);
+        const has_engram_mtl = ((c.active_model_cfg.engram_layer_mask != 0 or c.active_model_cfg.engram_layer_ids_len > 0) and !ecfg.allow_no_engram);
+        const has_mtp_mtl = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0);
+        const mtl_spec = arch_spec.specForGfxTarget(c.device.gfxTarget(c.gpu_ids[0]));
+        const mtl_rc = ds41_runner.RunnerConfig{
+            .max_seq_len = ecfg.max_seq_len,
+            .max_chunk = ecfg.max_chunk,
+            .allow_no_engram = ecfg.allow_no_engram,
+            .kv_resident_tokens = ecfg.kv_resident_tokens,
+            .kv_i8 = ecfg.kv_i8,
+        };
+        const mtl_kv = ds41_runner.KvState.estimateBytesForArch(&c.active_model_cfg, mtl_rc, mtl_spec, .metal);
+        const mtl_scr = ds41_runner.Runner.estimateScratchBytesEx(&c.active_model_cfg, mtl_rc, 1, 0, true, has_engram_mtl, has_mtp_mtl, qmode_mtl);
+        const mtl_w: u64 = if (ds41_weights.measureModelFootprintIo(c.allocator, c.io, pfp, c.active_model_cfg, 1, 0, ecfg.allow_no_engram)) |fp_val| blk_mw: {
+            var fp_mut = fp_val;
+            defer fp_mut.deinit(c.allocator);
+            const full_w = fp_mut.nonMoeBytes() +| fp_mut.experts_resident_bytes;
+            break :blk_mw if (ecfg.host_embed) full_w -| fp_mut.embed_bytes else full_w;
+        } else |_| 0;
+        const mtl_mtp_rt: u64 = if (has_mtp_mtl) blk_mr: {
+            const mtp_fp = ds41_mtp.MtpWeights.estimateDirectoryFootprintEx(c.allocator, fitq2_dspark_path orelse pfp, &c.active_model_cfg, ecfg.max_chunk, 1) catch break :blk_mr 0;
+            break :blk_mr mtp_fp.runtimeBytes();
+        } else 0;
+        const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
+        const mtl_fixed = mtl_w +| mtl_scr +| mtl_mtp_rt +| ds41_steer_vram;
+        const mtl_budget = computeMinAvailVram(c.io, c.allocator, c.topo, 1, gpu_util, mtl_fixed +| mtl_kv);
+        const planned = planMetalDs41SteerMaxSeqs(mtl_budget, mtl_fixed, mtl_kv, ecfg.max_active_seqs) orelse {
+            try out.print("Error: insufficient Metal VRAM for deepseek41 with --steer-file (need >= {d} MiB incl. {d} MiB GLP buffers, budget {d} MiB at util={d:.2})\n", .{
+                (mtl_fixed +| mtl_kv) / (1024 * 1024),
+                ds41_steer_vram / (1024 * 1024),
+                mtl_budget / (1024 * 1024),
+                gpu_util,
+            });
+            return error.OutOfMemory;
+        };
+        ecfg.max_active_seqs = planned;
     }
 
     const ds41_auto_sh_path = if (c.spotlight_head_path == null)
@@ -3213,8 +3269,9 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         null,
         struct {
             fn log(cmn: CommonServeOpts, eng_ptr: *ds41_engine.DeepSeek41Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                const steer_mode_s: []const u8 = if (eng_ptr.rn.steer) |*st| @tagName(st.plan.mode) else if (eng_ptr.rn.act_prog != null) "asp" else "off";
                 try w.print(
-                    "[hix2-serve] arch=deepseek41 model={s} quant={s} tp={d} layers={d} engram={s} mtp={s} kv={s} max_seq_len={d} chunk={d} max_seqs={d} host_embed={} offload_vram={d}MiB resident={d:.2}GiB",
+                    "[hix2-serve] arch=deepseek41 model={s} quant={s} tp={d} layers={d} engram={s} mtp={s} kv={s} max_seq_len={d} chunk={d} max_seqs={d} host_embed={} offload_vram={d}MiB resident={d:.2}GiB steer={s}",
                     .{
                         cmn.served_model_name,
                         @tagName(eng_ptr.w.mc.quant_format),
@@ -3229,6 +3286,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                         eng_ptr.w.host_embed,
                         eng_ptr.cfg.moe_offload_vram_mb,
                         @as(f64, @floatFromInt(eng_ptr.w.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                        steer_mode_s,
                     },
                 );
                 try writeAutotuneBannerInfo(at, w);
@@ -3237,6 +3295,15 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         }.log,
         out,
     );
+}
+
+fn planMetalDs41SteerMaxSeqs(budget: u64, fixed_bytes: u64, kv_per_slot: u64, requested: usize) ?usize {
+    if (fixed_bytes +| kv_per_slot > budget) return null;
+    var n = @max(@as(usize, 1), requested);
+    while (n > 1 and (fixed_bytes +| (@as(u64, n) *| kv_per_slot)) > budget) {
+        n -= 1;
+    }
+    return n;
 }
 
 fn collectHalDevIndices(topo: hal.TopologyInfo, tp_world: u32, out: *[abi.HIX2_TP_MAX_WORLD]u32) []const u32 {
@@ -3445,7 +3512,7 @@ fn rejectQwen4OnlyServeOpts(
     out: anytype,
 ) !void {
     if (steer_file != null) {
-        try out.print("Error: --steer-file GLP steering is supported on qwen4_moe, mistral5, lfm3_omni, and muse_glimmer only\n", .{});
+        try out.print("Error: --steer-file GLP steering is supported on qwen4_moe, mistral5, lfm3_omni, muse_glimmer, and deepseek41 only\n", .{});
         return error.InvalidArgs;
     }
     return rejectNonQwen4MoeServeOpts(moe_topk, moe_token_alpha_explicit, out);
@@ -6987,6 +7054,9 @@ test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file
     try rejectNonQwen4AdaptiveSkip(.off, &ew);
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.InvalidArgs, rejectNonQwen4AdaptiveSkip(.auto, &ew));
+    try std.testing.expectEqual(@as(usize, 2), planMetalDs41SteerMaxSeqs(1000, 500, 200, 4).?);
+    try std.testing.expectEqual(@as(usize, 1), planMetalDs41SteerMaxSeqs(1000, 750, 200, 4).?);
+    try std.testing.expect(planMetalDs41SteerMaxSeqs(1000, 850, 200, 4) == null);
     try rejectUnsupportedMoeSsdCache(null, "deepseek41", &ew);
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.InvalidArgs, rejectUnsupportedMoeSsdCache("/tmp/ssd", "deepseek41", &ew));

@@ -14,6 +14,7 @@ const expert_pager = @import("../../mem/expert_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const spec = @import("../../spec/spec.zig");
 const backend_mod = @import("../backend.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 const spotlight_head_mod = @import("../spotlight_head.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const mm = @import("../../server/multimodal_decode.zig");
@@ -59,6 +60,11 @@ pub const EngineConfig = struct {
     kv_i8: bool = false,
     enforce_zero_eager_decode: bool = false,
     spotlight_head_path: ?[]const u8 = null,
+    steer_file: ?[]const u8 = null,
+    steer_alpha: ?f32 = null,
+    steer_layers: ?[]const u8 = null,
+    steer_allow_hook_mismatch: bool = false,
+    steer_vram_bytes: usize = 0,
 };
 
 pub const SpotlightMlaKernels = struct {
@@ -125,6 +131,7 @@ const Slot = struct {
     prng_state: u64 = 0x517cc1b727220a95,
     draft_prng_state: u64 = 0x9e3779b97f4a7c15,
     last_used: u64 = 0,
+    steer_cache_salt: u128 = 0,
 };
 
 pub const DeepSeek41Engine = struct {
@@ -557,6 +564,28 @@ pub const DeepSeek41Engine = struct {
             eng.rn.ranks[ri].w = &eng.w_ranks[ri];
         }
         rebindMtpTpGroup(&eng.mtp_rt, &eng.rn);
+        if (cfg.steer_file) |sf| {
+            try eng.rn.attachSteer(io, hsaco_dir, mem_kind, sf, cfg.steer_alpha, cfg.steer_layers, cfg.steer_allow_hook_mismatch);
+            if (eng.rn.steer) |*st| {
+                var active_cnt: u32 = 0;
+                for (st.plan.layer_active) |a| {
+                    if (a) active_cnt += 1;
+                }
+                std.debug.print(
+                    "[hix2-steer] deepseek41 loaded GLP v{d} mode={s} hook={s} rank={d} orthonormal={} active_layers={d}/{d} default_alpha={d:.4} (weightle.ss by @msuiche)\n",
+                    .{
+                        st.plan.spec_version,
+                        @tagName(st.plan.mode),
+                        @tagName(st.plan.hook_point),
+                        st.plan.rank,
+                        st.plan.orthonormal,
+                        active_cnt,
+                        st.plan.num_layers,
+                        st.default_alpha,
+                    },
+                );
+            }
+        }
         if (mc.eosTokenSlice().len > 0) eng.eos.set(mc.eosTokenSlice());
         return eng;
     }
@@ -660,16 +689,35 @@ pub const DeepSeek41Engine = struct {
         return i;
     }
 
+    pub fn effectiveSteerCacheSalt(self: *const DeepSeek41Engine, req_alpha: ?f32) u128 {
+        const glp_salt: u128 = if (self.rn.steer) |*st| st.cacheSalt(req_alpha, null) else 0;
+        const ap_salt: u128 = if (self.rn.act_prog) |*ap| ap.cacheSalt(req_alpha) else 0;
+        if (glp_salt == 0) return ap_salt;
+        if (ap_salt == 0) return glp_salt;
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var buf: [32]u8 = undefined;
+        std.mem.writeInt(u128, buf[0..16], glp_salt, .little);
+        std.mem.writeInt(u128, buf[16..32], ap_salt, .little);
+        hasher.update(&buf);
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        const s = std.mem.readInt(u128, digest[0..16], .little);
+        return if (s == 0) 1 else s;
+    }
+
     fn admitWaiting(self: *DeepSeek41Engine) !void {
         while (self.waiting.items.len > 0) {
             const wr0 = self.waiting.items[0];
+            const wr_salt = self.effectiveSteerCacheSalt(wr0.sampling.steer_alpha);
             // Exact-continuation prefix hit: an idle slot whose `processed_pos` tokens
             // match `wr0.prompt_tokens[0..processed_pos]` exactly (leaving at least 1
-            // uncached prompt token so forwardStep computes the next logits).
+            // uncached prompt token so forwardStep computes the next logits) and whose
+            // steering cache salt matches identically.
             var hit_slot: ?*Slot = null;
             var hit_len: usize = 0;
             for (self.slots) |*sl| {
                 if (sl.in_use or sl.processed_pos == 0) continue;
+                if (sl.steer_cache_salt != wr_salt) continue;
                 if (sl.processed_pos < wr0.prompt_tokens.len and sl.processed_pos <= sl.history.items.len) {
                     const cp = commonPrefix(sl.history.items[0..sl.processed_pos], wr0.prompt_tokens);
                     if (cp == sl.processed_pos and cp > hit_len) {
@@ -723,6 +771,7 @@ pub const DeepSeek41Engine = struct {
             self.tick += 1;
             sl.last_used = self.tick;
 
+            sl.steer_cache_salt = wr_salt;
             if (hit_slot == sl and hit_len > 0) {
                 sl.cached_prompt_tokens = hit_len;
                 sl.ngram.truncate(hit_len);
@@ -926,13 +975,14 @@ pub const DeepSeek41Engine = struct {
 
                             const vocab_sz = self.w.mc.vocab_size;
                             const m_ver = eff_k + 1;
-                            try self.rn.forwardVerifyStep(
+                            try self.rn.forwardVerifyStepWithAlpha(
                                 &sl.kv,
                                 verify_toks[0..m_ver],
                                 @intCast(p_pos),
                                 &sl.ngram,
                                 if (greedy_req) null else self.verify_logits_host[0 .. m_ver * vocab_sz],
                                 verify_argmax[0..m_ver],
+                                sl.sampling.steer_alpha,
                             );
                             const t_mtp2 = std.Io.Timestamp.now(self.rn.io, .awake);
 
@@ -1043,7 +1093,7 @@ pub const DeepSeek41Engine = struct {
             }
 
             if (batch_len == 1) {
-                const greedy = try self.rn.forwardStep(&sl.kv, &.{anchor_tok}, @intCast(p_pos), &sl.ngram, self.mtp_rt != null);
+                const greedy = try self.rn.forwardStepWithPrefetchAlpha(&sl.kv, &.{anchor_tok}, @intCast(p_pos), &sl.ngram, self.mtp_rt != null, null, sl.sampling.steer_alpha);
                 sl.processed_pos = p_pos + 1;
                 self.total_decode_steps += 1;
                 if (self.mtp_rt) |*mr| {
@@ -1063,11 +1113,19 @@ pub const DeepSeek41Engine = struct {
                 return true;
             }
 
-            try self.rn.forwardBatchStep(
+            var batch_alphas_buf: [max_batch_slots]?f32 = undefined;
+            const batch_alphas: ?[]const ?f32 = if (self.rn.steer != null or self.rn.act_prog != null) blk_ba: {
+                for (0..batch_len) |bi| {
+                    batch_alphas_buf[bi] = self.slots[batch_idxs[bi]].sampling.steer_alpha;
+                }
+                break :blk_ba batch_alphas_buf[0..batch_len];
+            } else null;
+            try self.rn.forwardBatchStepWithOptAlphas(
                 batch_refs[0..batch_len],
                 batch_toks[0..batch_len],
                 batch_greedy[0..batch_len],
                 self.mtp_rt != null,
+                batch_alphas,
             );
             for (0..batch_len) |bi| {
                 const sl_b = &self.slots[batch_idxs[bi]];
@@ -1120,7 +1178,7 @@ pub const DeepSeek41Engine = struct {
                     .ngram_opt = &sl.ngram,
                 };
             } else null;
-            const greedy = try self.rn.forwardStepWithPrefetch(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint);
+            const greedy = try self.rn.forwardStepWithPrefetchAlpha(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha);
             if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {
                     var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
@@ -1234,6 +1292,7 @@ pub const DeepSeek41Engine = struct {
         for (self.slots) |*sl| {
             if (!sl.in_use) {
                 sl.processed_pos = 0;
+                sl.steer_cache_salt = 0;
                 sl.ngram.reset();
                 if (sl.mtp_kv) |*mk| mk.reset();
                 for (&sl.mtp_kv_peers) |*pk| {
@@ -2262,4 +2321,108 @@ test "deepseek41 PrefixKvSnapshot captures once and restores exact prefix KV acr
 
     snap.deinit(dev);
     try std.testing.expectEqual(mock.allocs, mock.frees);
+}
+
+test "deepseek41 effectiveSteerCacheSalt isolates steered, unsteered, and different-alpha prefix reuse" {
+    const alloc = std.testing.allocator;
+    var active_layers = [_]bool{ false, true };
+    var dirs = [_]f32{ 1.0, 0.0, 0.0, 0.0, 0.6, 0.8, 0.0, 0.0 };
+    var scales = [_]f32{ 1.0, 1.0 };
+    var plan = @import("../../loader/glp.zig").SteeringPlan{
+        .allocator = alloc,
+        .spec_version = 4,
+        .mode = .project,
+        .hook_point = .hc_fold_pre_engram,
+        .clamp = .none,
+        .stream_conv = .mean,
+        .derived_at = null,
+        .content_sha256 = null,
+        .probe_sha256 = null,
+        .computed_payload_sha256 = @splat(0),
+        .static_salt_digest = @splat(0x77),
+        .alpha_default = 1.0,
+        .clamp_tau_default = 0.0,
+        .rank = 1,
+        .orthonormal = true,
+        .has_probes = false,
+        .has_biases = false,
+        .has_taus = false,
+        .num_layers = 2,
+        .hidden_size = 4,
+        .model_hidden_size = 4,
+        .hc_count = 4,
+        .dirs_f32 = &dirs,
+        .probes_f32 = &.{},
+        .dir_layer_scales = &scales,
+        .dir_layer_biases = &.{},
+        .dir_layer_taus = &.{},
+        .layer_active = &active_layers,
+        .layer_mask_words = .{ 0b10, 0 },
+        .warnings = &.{},
+    };
+    const MockHal = struct {
+        va: u64 = 0x5000_0000,
+        alloc: std.mem.Allocator,
+        fn allocMem(ctx: *anyopaque, dev_idx: u32, size: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const buf = self.alloc.alloc(u8, size) catch return error.OutOfMemory;
+            @memset(buf, 0);
+            const v = self.va;
+            self.va += std.mem.alignForward(u64, @max(size, 4096), 4096);
+            return .{
+                .va = v,
+                .size = size,
+                .handle = @intFromPtr(buf.ptr),
+                .host_ptr = buf.ptr,
+                .kind = kind,
+                .dev_idx = dev_idx,
+            };
+        }
+        fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr: [*]u8 = @ptrFromInt(buf.handle);
+            self.alloc.free(ptr[0..@intCast(buf.size)]);
+        }
+        fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+    };
+    var mock = MockHal{ .alloc = alloc };
+    var vt: hal.DeviceHAL.VTable = undefined;
+    vt.allocMem = MockHal.allocMem;
+    vt.freeMem = MockHal.freeMem;
+    vt.copyH2D = MockHal.copyH2D;
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &vt };
+    const dummy_k = std.mem.zeroes(glp_runtime.GlpKernels);
+    var eng: DeepSeek41Engine = undefined;
+    eng.rn.steer = null;
+    eng.rn.act_prog = null;
+    try std.testing.expectEqual(@as(u128, 0), eng.effectiveSteerCacheSalt(null));
+    try std.testing.expectEqual(@as(u128, 0), eng.effectiveSteerCacheSalt(1.0));
+
+    const rt_rank = try glp_runtime.GlpRuntime.initEx(alloc, dev, 0, dummy_k, &plan, 4, .host_pinned);
+    var host_a: [4]f32 = @splat(1.0);
+    var st = ds41_runner.DeepSeek41SteerRuntime{
+        .allocator = alloc,
+        .plan = plan,
+        .default_alpha = 1.0,
+        .host_tok_alphas = &host_a,
+        .tp_world = 1,
+    };
+    st.ranks[0] = rt_rank;
+    st.allocated_ranks[0] = true;
+    eng.rn.steer = st;
+    defer {
+        eng.rn.steer.?.ranks[0].deinit();
+        eng.rn.steer.?.allocated_ranks[0] = false;
+        eng.rn.steer = null;
+    }
+
+    const s_zero = eng.effectiveSteerCacheSalt(0.0);
+    const s_def = eng.effectiveSteerCacheSalt(null);
+    const s_one = eng.effectiveSteerCacheSalt(1.0);
+    const s_two = eng.effectiveSteerCacheSalt(2.0);
+    try std.testing.expectEqual(@as(u128, 0), s_zero);
+    try std.testing.expectEqual(s_def, s_one);
+    try std.testing.expect(s_one != 0);
+    try std.testing.expect(s_two != 0);
+    try std.testing.expect(s_one != s_two);
 }

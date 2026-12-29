@@ -259,8 +259,8 @@ pub fn dsparkTargetSlotForLayer(mc: *const model_config.ModelConfig, layer_idx: 
 }
 
 /// Hook-table schema and plan-validation contract for DeepSeek-V4.1.
-/// Note: `deepseek41` currently provides loader/config metadata only (no DeepSeek forward runner or `serve` path yet);
-/// runtime GLP serving execution in this codebase covers `qwen4`, `mistral5`, and `lfm3`.
+/// Runtime GLP v1-v5 & ASP steering is wired end-to-end across `runner.zig`, `engine.zig`, and `serve.zig`
+/// (all quant formats, topologies, and HIP + Metal backends).
 pub fn glpHookTable(mc: *const model_config.ModelConfig) glp_runtime.GlpHookTable {
     return .{
         .model_name = "deepseek41",

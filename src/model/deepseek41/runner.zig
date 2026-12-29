@@ -16,8 +16,10 @@ const arena_mod = @import("../../mem/arena.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const model_config = @import("../../loader/model_config.zig");
+const glp = @import("../../loader/glp.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const ds41_cfg = @import("config.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 const dense_gemm_mod = @import("../dense_gemm.zig");
 const engram_mod = @import("engram.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
@@ -642,12 +644,21 @@ const RingResolvePatch = struct {
     m_tokens: u32,
 };
 
+const SteerGraphPatch = struct {
+    seg_idx: u8,
+    ka_off: u32,
+    alphas_off: u32,
+    masks_off: u32,
+    is_act_prog: bool,
+};
+
 const RankDecodeGraph = struct {
     segs: [3]?aql_graph.AqlGraph = .{ null, null, null },
     seg_slot_masks: [3]u32 = .{ 0, 0, 0 },
     seg_count: u8 = 0,
     patches: std.ArrayList(DecodePatch) = std.ArrayList(DecodePatch).empty,
     ring_items: std.ArrayList(RingResolvePatch) = std.ArrayList(RingResolvePatch).empty,
+    steer_patches: std.ArrayList(SteerGraphPatch) = std.ArrayList(SteerGraphPatch).empty,
 
     fn deinit(self: *RankDecodeGraph, allocator: std.mem.Allocator) void {
         for (&self.segs) |*sg| {
@@ -660,6 +671,8 @@ const RankDecodeGraph = struct {
         self.patches = std.ArrayList(DecodePatch).empty;
         self.ring_items.deinit(allocator);
         self.ring_items = std.ArrayList(RingResolvePatch).empty;
+        self.steer_patches.deinit(allocator);
+        self.steer_patches = std.ArrayList(SteerGraphPatch).empty;
     }
 };
 
@@ -1356,6 +1369,463 @@ pub const SpotlightHook = struct {
     onMla: *const fn (ctx: *anyopaque, q: hal.QueueHandle, args: SpotlightMlaArgs) anyerror!void,
 };
 
+pub fn shouldSuppressFusedMhcCombine(hook: glp.HookPoint, layer_active: bool, is_ffn: bool) bool {
+    if (!layer_active) return false;
+    return if (is_ffn)
+        hook == .ffn_out_pre_residual
+    else
+        (hook == .attn_out_pre_residual or hook == .hc_fold_pre_engram);
+}
+
+pub const SteerStepCtx = struct {
+    active: bool = false,
+    glp_active: bool = false,
+    act_prog_active: bool = false,
+    glp_hook: glp.HookPoint = .hc_fold_pre_engram,
+    act_prog_hook: glp.HookPoint = .hc_fold_pre_engram,
+    glp_ctxs: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx = @splat(.{}),
+    act_prog_ctxs: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx = @splat(.{}),
+
+    pub fn alphasVaForRank(self: SteerStepCtx, ri: usize) u64 {
+        if (self.glp_active and self.glp_ctxs[ri].alphas_va != 0) return self.glp_ctxs[ri].alphas_va;
+        if (self.act_prog_active and self.act_prog_ctxs[ri].alphas_va != 0) return self.act_prog_ctxs[ri].alphas_va;
+        return 0;
+    }
+
+    pub fn masksVaForRank(self: SteerStepCtx, ri: usize) u64 {
+        if (self.glp_active and self.glp_ctxs[ri].masks_va != 0) return self.glp_ctxs[ri].masks_va;
+        if (self.act_prog_active and self.act_prog_ctxs[ri].masks_va != 0) return self.act_prog_ctxs[ri].masks_va;
+        return 0;
+    }
+
+    fn wantsAttnHook(self: SteerStepCtx, steer_opt: *const ?DeepSeek41SteerRuntime, ap_opt: *const ?DeepSeek41ActProgRuntime, li: usize) bool {
+        if (!self.active) return false;
+        if (self.glp_active) {
+            if (steer_opt.*) |*st| {
+                if (st.isLayerActive(li) and shouldSuppressFusedMhcCombine(st.plan.hook_point, true, false)) return true;
+            }
+        }
+        if (self.act_prog_active) {
+            if (ap_opt.*) |*ap| {
+                if (ap.isLayerActive(li) and shouldSuppressFusedMhcCombine(ap.hook_point, true, false)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn wantsFfnHook(self: SteerStepCtx, steer_opt: *const ?DeepSeek41SteerRuntime, ap_opt: *const ?DeepSeek41ActProgRuntime, li: usize) bool {
+        if (!self.active) return false;
+        if (self.glp_active) {
+            if (steer_opt.*) |*st| {
+                if (st.isLayerActive(li) and st.plan.hook_point == .ffn_out_pre_residual) return true;
+            }
+        }
+        if (self.act_prog_active) {
+            if (ap_opt.*) |*ap| {
+                if (ap.isLayerActive(li) and ap.hook_point == .ffn_out_pre_residual) return true;
+            }
+        }
+        return false;
+    }
+
+    fn wantsPostLayerHook(self: SteerStepCtx, steer_opt: *const ?DeepSeek41SteerRuntime, ap_opt: *const ?DeepSeek41ActProgRuntime, li: usize) bool {
+        if (!self.active) return false;
+        if (self.glp_active) {
+            if (steer_opt.*) |*st| {
+                if (st.isLayerActive(li) and (st.plan.hook_point == .residual_stream_post_layer or st.plan.hook_point == .hc_fold_pre_engram)) return true;
+            }
+        }
+        if (self.act_prog_active) {
+            if (ap_opt.*) |*ap| {
+                if (ap.isLayerActive(li) and (ap.hook_point == .residual_stream_post_layer or ap.hook_point == .hc_fold_pre_engram)) return true;
+            }
+        }
+        return false;
+    }
+};
+
+/// Per-rank GLP v1-v5 activation steering runtime for DeepSeek-V4.1.
+pub const DeepSeek41SteerRuntime = struct {
+    allocator: std.mem.Allocator,
+    plan: glp.SteeringPlan,
+    default_alpha: f32,
+    host_tok_alphas: []f32,
+    ranks: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpRuntime = undefined,
+    allocated_ranks: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false),
+    tp_world: u32,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        hsaco_dir: []const u8,
+        dev_indices: []const u32,
+        mc: *const model_config.ModelConfig,
+        max_chunk: u32,
+        steer_file: []const u8,
+        steer_alpha: ?f32,
+        steer_layers: ?[]const u8,
+        steer_allow_hook_mismatch: bool,
+        mem_kind: hal.MemKind,
+    ) !DeepSeek41SteerRuntime {
+        if (dev_indices.len == 0 or dev_indices.len > abi.HIX2_TP_MAX_WORLD) return error.UnsupportedTpWorld;
+        const filter_opt: ?[]bool = if (steer_layers) |ls|
+            try glp.parseLayerFilter(allocator, ls, mc.num_hidden_layers)
+        else
+            null;
+        defer if (filter_opt) |lf| allocator.free(lf);
+
+        const table = ds41_cfg.glpHookTable(mc);
+        var owned_by_rt = false;
+        var plan = try glp.loadFromFile(allocator, io, steer_file, table.loadOptions(
+            mc.num_hidden_layers,
+            steer_allow_hook_mismatch,
+            filter_opt,
+        ));
+        errdefer if (!owned_by_rt) plan.deinit();
+        try table.validatePlan(&plan);
+
+        const default_alpha: f32 = steer_alpha orelse plan.alpha_default;
+        plan.alpha_default = default_alpha;
+        const max_m: usize = @max(@as(usize, @intCast(max_chunk)), 64);
+        const host_tok_alphas = try allocator.alloc(f32, max_m);
+        errdefer if (!owned_by_rt) allocator.free(host_tok_alphas);
+        @memset(host_tok_alphas, default_alpha);
+
+        var rt = DeepSeek41SteerRuntime{
+            .allocator = allocator,
+            .plan = plan,
+            .default_alpha = default_alpha,
+            .host_tok_alphas = host_tok_alphas,
+            .tp_world = @intCast(dev_indices.len),
+        };
+        owned_by_rt = true;
+        errdefer rt.deinit();
+
+        for (dev_indices, 0..) |dev_idx, r| {
+            const kernels = try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir);
+            rt.ranks[r] = try glp_runtime.GlpRuntime.initEx(
+                allocator,
+                device,
+                dev_idx,
+                kernels,
+                &rt.plan,
+                @intCast(max_m),
+                mem_kind,
+            );
+            rt.allocated_ranks[r] = true;
+        }
+        return rt;
+    }
+
+    pub fn deinit(self: *DeepSeek41SteerRuntime) void {
+        const w: usize = @intCast(self.tp_world);
+        for (0..w) |r| {
+            if (self.allocated_ranks[r]) {
+                self.ranks[r].deinit();
+                self.allocated_ranks[r] = false;
+            }
+        }
+        self.allocator.free(self.host_tok_alphas);
+        self.plan.deinit();
+    }
+
+    pub fn isLayerActive(self: *const DeepSeek41SteerRuntime, layer: usize) bool {
+        return self.plan.enabled and layer < self.plan.layer_active.len and self.plan.layer_active[layer];
+    }
+
+    pub fn activeForAlpha(self: *const DeepSeek41SteerRuntime, alpha: f32) bool {
+        return self.plan.enabled and (alpha != 0.0 or self.plan.mode.isV5());
+    }
+
+    pub fn cacheSalt(self: *const DeepSeek41SteerRuntime, req_alpha: ?f32, req_layer_mask: ?[2]u64) u128 {
+        return self.ranks[0].cacheSalt(req_alpha, req_layer_mask);
+    }
+
+    pub fn prepareStepUniform(
+        self: *DeepSeek41SteerRuntime,
+        m_tokens: u32,
+        req_alpha: ?f32,
+        out_ctxs: *[abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx,
+    ) !void {
+        const alpha = req_alpha orelse self.default_alpha;
+        const w: usize = @intCast(self.tp_world);
+        for (0..w) |r| {
+            out_ctxs[r] = try self.ranks[r].prepareStepUniform(m_tokens, alpha, null);
+        }
+    }
+
+    pub fn prepareStepSlices(
+        self: *DeepSeek41SteerRuntime,
+        tok_alphas: []const f32,
+        out_ctxs: *[abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx,
+    ) !void {
+        const w: usize = @intCast(self.tp_world);
+        for (0..w) |r| {
+            out_ctxs[r] = try self.ranks[r].prepareStepSlices(tok_alphas, null);
+        }
+    }
+
+    pub fn prepareStepOptSlices(
+        self: *DeepSeek41SteerRuntime,
+        tok_alphas: []const ?f32,
+        out_ctxs: *[abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx,
+    ) !void {
+        if (tok_alphas.len > self.host_tok_alphas.len) {
+            self.host_tok_alphas = try self.allocator.realloc(self.host_tok_alphas, tok_alphas.len);
+        }
+        for (tok_alphas, 0..) |a_opt, i| {
+            self.host_tok_alphas[i] = a_opt orelse self.default_alpha;
+        }
+        try self.prepareStepSlices(self.host_tok_alphas[0..tok_alphas.len], out_ctxs);
+    }
+};
+
+/// Per-rank Activation-Space Programming (ASP) runtime for DeepSeek-V4.1.
+pub const DeepSeek41ActProgRuntime = struct {
+    allocator: std.mem.Allocator,
+    hook_point: glp.HookPoint,
+    default_alpha: f32,
+    layer_active: []bool,
+    layer_mask_words: [2]u64,
+    static_salt_digest: [32]u8,
+    host_tok_alphas: []f32,
+    ranks: [abi.HIX2_TP_MAX_WORLD]glp_runtime.ActProgRuntime = undefined,
+    allocated_ranks: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false),
+    tp_world: u32,
+
+    pub fn validateForModel(
+        mc: *const model_config.ModelConfig,
+        prog: *const glp.ActProg,
+        hook_point: glp.HookPoint,
+    ) !void {
+        const table = ds41_cfg.glpHookTable(mc);
+        if ((table.supported_hooks_mask & hook_point.bit()) == 0 and hook_point != table.default_hook) {
+            return error.GlpHookUnsupportedForModel;
+        }
+        const eff_hc: u32 = @max(@as(u32, 1), mc.hc_count);
+        const is_single_row_hook = (hook_point == .attn_out_pre_residual or hook_point == .ffn_out_pre_residual);
+        if (prog.stream_conv == .concat and (hook_point == .hc_fold_pre_engram or is_single_row_hook)) {
+            return error.GlpCannotArmCompanionWriter;
+        }
+        const expected_d: u32 = if (prog.stream_conv == .concat)
+            mc.hidden_size * eff_hc
+        else
+            mc.hidden_size;
+        if (prog.hidden_size != expected_d) return error.ActProgInvalidHiddenSize;
+        if (!is_single_row_hook and @max(@as(u32, 1), prog.hc_count) != eff_hc) {
+            return error.ActProgInvalidHiddenSize;
+        }
+        try glp.validateActProg(prog.insts, prog.vecs, prog.n_vecs, prog.hidden_size);
+    }
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        hsaco_dir: []const u8,
+        dev_indices: []const u32,
+        mc: *const model_config.ModelConfig,
+        max_chunk: u32,
+        prog: *const glp.ActProg,
+        hook_point: glp.HookPoint,
+        layer_active_in: []const bool,
+        default_alpha: f32,
+        alloc_probe_out: bool,
+        mem_kind: hal.MemKind,
+    ) !DeepSeek41ActProgRuntime {
+        if (dev_indices.len == 0 or dev_indices.len > abi.HIX2_TP_MAX_WORLD) return error.UnsupportedTpWorld;
+        try validateForModel(mc, prog, hook_point);
+        var owned_by_rt = false;
+        const n_layers: usize = @min(layer_active_in.len, glp.MAX_LAYERS);
+        const layer_active = try allocator.alloc(bool, n_layers);
+        errdefer if (!owned_by_rt) allocator.free(layer_active);
+        @memcpy(layer_active, layer_active_in[0..n_layers]);
+
+        var mask_words: [2]u64 = .{ 0, 0 };
+        for (layer_active, 0..) |act, li| {
+            if (act) mask_words[li >> 6] |= (@as(u64, 1) << @intCast(li & 63));
+        }
+
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("hix2.asp.v1");
+        hasher.update(&[_]u8{@backingInt(hook_point)});
+        hasher.update(&[_]u8{@backingInt(prog.stream_conv)});
+        hasher.update(std.mem.sliceAsBytes(prog.insts));
+        hasher.update(std.mem.sliceAsBytes(prog.vecs));
+        var static_digest: [32]u8 = undefined;
+        hasher.final(&static_digest);
+
+        const max_m: usize = @max(@as(usize, @intCast(max_chunk)), 64);
+        const host_tok_alphas = try allocator.alloc(f32, max_m);
+        errdefer if (!owned_by_rt) allocator.free(host_tok_alphas);
+        @memset(host_tok_alphas, default_alpha);
+
+        var rt = DeepSeek41ActProgRuntime{
+            .allocator = allocator,
+            .hook_point = hook_point,
+            .default_alpha = default_alpha,
+            .layer_active = layer_active,
+            .layer_mask_words = mask_words,
+            .static_salt_digest = static_digest,
+            .host_tok_alphas = host_tok_alphas,
+            .tp_world = @intCast(dev_indices.len),
+        };
+        owned_by_rt = true;
+        errdefer rt.deinit();
+
+        for (dev_indices, 0..) |dev_idx, r| {
+            const kernels = try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir);
+            rt.ranks[r] = try glp_runtime.ActProgRuntime.initEx(
+                allocator,
+                device,
+                dev_idx,
+                kernels,
+                prog,
+                default_alpha,
+                mask_words,
+                @intCast(max_m),
+                alloc_probe_out,
+                mem_kind,
+            );
+            rt.allocated_ranks[r] = true;
+        }
+        return rt;
+    }
+
+    pub fn deinit(self: *DeepSeek41ActProgRuntime) void {
+        const w: usize = @intCast(self.tp_world);
+        for (0..w) |r| {
+            if (self.allocated_ranks[r]) {
+                self.ranks[r].deinit();
+                self.allocated_ranks[r] = false;
+            }
+        }
+        self.allocator.free(self.host_tok_alphas);
+        self.allocator.free(self.layer_active);
+    }
+
+    pub fn isLayerActive(self: *const DeepSeek41ActProgRuntime, layer: usize) bool {
+        return layer < self.layer_active.len and self.layer_active[layer];
+    }
+
+    pub fn activeForAlpha(self: *const DeepSeek41ActProgRuntime, alpha: f32) bool {
+        return alpha != 0.0 or (self.ranks[0].flags & abi.HIX2_ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA) != 0;
+    }
+
+    pub fn cacheSalt(self: *const DeepSeek41ActProgRuntime, req_alpha: ?f32) u128 {
+        const alpha_eff = req_alpha orelse self.default_alpha;
+        if (alpha_eff == 0.0 and (self.ranks[0].flags & abi.HIX2_ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA) == 0) return 0;
+        if ((self.layer_mask_words[0] | self.layer_mask_words[1]) == 0) return 0;
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(&self.static_salt_digest);
+        var buf: [20]u8 = undefined;
+        std.mem.writeInt(u64, buf[0..8], self.layer_mask_words[0], .little);
+        std.mem.writeInt(u64, buf[8..16], self.layer_mask_words[1], .little);
+        std.mem.writeInt(u32, buf[16..20], glp.canonicalF32Bits(alpha_eff), .little);
+        hasher.update(&buf);
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        const salt = std.mem.readInt(u128, digest[0..16], .little);
+        return if (salt == 0) 1 else salt;
+    }
+
+    pub fn prepareStepUniform(
+        self: *DeepSeek41ActProgRuntime,
+        m_tokens: u32,
+        req_alpha: ?f32,
+        out_ctxs: *[abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx,
+    ) !void {
+        const alpha = req_alpha orelse self.default_alpha;
+        const w: usize = @intCast(self.tp_world);
+        for (0..w) |r| {
+            out_ctxs[r] = try self.ranks[r].prepareStepUniform(m_tokens, alpha, null);
+        }
+    }
+
+    pub fn prepareStepSlices(
+        self: *DeepSeek41ActProgRuntime,
+        tok_alphas: []const f32,
+        out_ctxs: *[abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx,
+    ) !void {
+        const w: usize = @intCast(self.tp_world);
+        for (0..w) |r| {
+            out_ctxs[r] = try self.ranks[r].prepareStepSlices(tok_alphas, null);
+        }
+    }
+
+    pub fn prepareStepOptSlices(
+        self: *DeepSeek41ActProgRuntime,
+        tok_alphas: []const ?f32,
+        out_ctxs: *[abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx,
+    ) !void {
+        if (tok_alphas.len > self.host_tok_alphas.len) {
+            self.host_tok_alphas = try self.allocator.realloc(self.host_tok_alphas, tok_alphas.len);
+        }
+        for (tok_alphas, 0..) |a_opt, i| {
+            self.host_tok_alphas[i] = a_opt orelse self.default_alpha;
+        }
+        try self.prepareStepSlices(self.host_tok_alphas[0..tok_alphas.len], out_ctxs);
+    }
+
+    pub fn submitSite(
+        self: *const DeepSeek41ActProgRuntime,
+        ri: usize,
+        q: hal.QueueHandle,
+        graph: ?*aql_graph.AqlGraph,
+        capturing: bool,
+        step_ctx: glp_runtime.GlpStepCtx,
+        layer: u32,
+        m_tokens: u32,
+        x_io_va: u64,
+        dtype: glp_runtime.TensorDtype,
+        is_single_row_buf: bool,
+    ) !void {
+        const ap = &self.ranks[ri];
+        if (m_tokens == 0 or layer >= glp.MAX_LAYERS) return;
+        if (!is_single_row_buf) {
+            return ap.submit(q, graph, capturing, step_ctx, layer, m_tokens, x_io_va, dtype, true);
+        }
+        // Single-row companion/pre-residual buffers (e.g. delta_va [M, H]) must force hc_count=1 / single stream.
+        const alphas_va: u64 = if (step_ctx.alphas_va != 0) step_ctx.alphas_va else ap.ctrl.tok_alphas_bufs[step_ctx.io_slot].va;
+        const masks_va: u64 = if (step_ctx.masks_va != 0) step_ctx.masks_va else ap.ctrl.tok_layer_masks_bufs[step_ctx.io_slot].va;
+        const args = glp_runtime.ActProgArgs{
+            .x_io_va = x_io_va,
+            .insts_va = ap.insts_buf.va,
+            .vecs_va = if (ap.vecs_buf) |vb| vb.va else 0,
+            .tok_alphas_va = alphas_va,
+            .tok_layer_masks_va = masks_va,
+            .probe_out_va = if (ap.probe_out_buf) |pb| pb.va else 0,
+            .n_insts = ap.n_insts,
+            .n_vecs = ap.n_vecs,
+            .alpha = ap.ctrl.alpha_default,
+            .m_tokens = m_tokens,
+            .hidden_size = ap.hidden_size,
+            .hc_count = 1,
+            .stream_conv = @backingInt(glp.StreamConvention.single),
+            .layer_idx = layer,
+            .flags = ap.flags,
+        };
+        const kern = ap.kernels.selectActProg(dtype);
+        try ap.device.submitKernelEx(
+            q,
+            kern,
+            .{ m_tokens, 1, 1 },
+            .{ 256, 1, 1 },
+            0,
+            std.mem.asBytes(&args),
+            null,
+            .{ .barrier = true },
+        );
+        if (capturing) {
+            if (graph) |g| {
+                try g.recordPatch(0, @offsetOf(glp_runtime.ActProgArgs, "tok_alphas_va"), .glp_alphas_va_u64);
+                try g.recordPatch(0, @offsetOf(glp_runtime.ActProgArgs, "tok_layer_masks_va"), .glp_masks_va_u64);
+            }
+        }
+    }
+};
+
 pub const Runner = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1403,6 +1873,8 @@ pub const Runner = struct {
     mega_profile_va: u64 = 0,
     mega_rank_profile_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     spotlight: ?SpotlightHook = null,
+    steer: ?DeepSeek41SteerRuntime = null,
+    act_prog: ?DeepSeek41ActProgRuntime = null,
 
     pub fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         return if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mc.intermediate_size;
@@ -2167,6 +2639,14 @@ pub const Runner = struct {
 
     pub fn deinit(self: *Runner) void {
         self.cancelPrefetchEngram();
+        if (self.steer) |*st| {
+            st.deinit();
+            self.steer = null;
+        }
+        if (self.act_prog) |*ap| {
+            ap.deinit();
+            self.act_prog = null;
+        }
         for (&self.engram_async_slots) |*st| st.deinit();
         for (&self.decode_graphs) |*gs| gs.deinit(self.allocator);
         for (&self.verify_graphs) |*gs| gs.deinit(self.allocator);
@@ -5925,6 +6405,263 @@ pub const Runner = struct {
         if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
     }
 
+    pub fn attachSteer(
+        self: *Runner,
+        io: std.Io,
+        hsaco_dir: []const u8,
+        mem_kind: hal.MemKind,
+        steer_file: []const u8,
+        steer_alpha: ?f32,
+        steer_layers: ?[]const u8,
+        steer_allow_hook_mismatch: bool,
+    ) !void {
+        var dev_indices: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+        for (self.ranks, 0..) |*rk, ri| dev_indices[ri] = rk.dev_idx;
+        const st = try DeepSeek41SteerRuntime.init(
+            self.allocator,
+            io,
+            self.device,
+            hsaco_dir,
+            dev_indices[0..self.ranks.len],
+            &self.ranks[0].w.mc,
+            self.rcfg.max_chunk,
+            steer_file,
+            steer_alpha,
+            steer_layers,
+            steer_allow_hook_mismatch,
+            mem_kind,
+        );
+        if (self.steer) |*old| old.deinit();
+        self.steer = st;
+    }
+
+    pub fn attachActProg(
+        self: *Runner,
+        io: std.Io,
+        hsaco_dir: []const u8,
+        mem_kind: hal.MemKind,
+        prog: *const glp.ActProg,
+        hook_point: glp.HookPoint,
+        layer_active: []const bool,
+        default_alpha: f32,
+        alloc_probe_out: bool,
+    ) !void {
+        var dev_indices: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+        for (self.ranks, 0..) |*rk, ri| dev_indices[ri] = rk.dev_idx;
+        const ap = try DeepSeek41ActProgRuntime.init(
+            self.allocator,
+            io,
+            self.device,
+            hsaco_dir,
+            dev_indices[0..self.ranks.len],
+            &self.ranks[0].w.mc,
+            self.rcfg.max_chunk,
+            prog,
+            hook_point,
+            layer_active,
+            default_alpha,
+            alloc_probe_out,
+            mem_kind,
+        );
+        if (self.act_prog) |*old| old.deinit();
+        self.act_prog = ap;
+    }
+
+    fn anyNonZeroAlpha(alphas: []const f32) bool {
+        for (alphas) |a| {
+            if (a != 0.0) return true;
+        }
+        return false;
+    }
+
+    fn anyNonZeroOptAlpha(alphas: []const ?f32, default_alpha: f32) bool {
+        for (alphas) |a_opt| {
+            if ((a_opt orelse default_alpha) != 0.0) return true;
+        }
+        return false;
+    }
+
+    fn prepareSteerUniform(self: *Runner, m_tokens: u32, req_alpha: ?f32, allow_skip_zero: bool) !SteerStepCtx {
+        if (self.steer == null and self.act_prog == null) return .{};
+        var ctx = SteerStepCtx{};
+        if (self.steer) |*st| {
+            const eff_a = req_alpha orelse st.default_alpha;
+            if (st.plan.enabled and (!allow_skip_zero or st.activeForAlpha(eff_a))) {
+                ctx.glp_active = true;
+                ctx.glp_hook = st.plan.hook_point;
+                try st.prepareStepUniform(m_tokens, req_alpha, &ctx.glp_ctxs);
+            }
+        }
+        if (self.act_prog) |*ap| {
+            const eff_a = req_alpha orelse ap.default_alpha;
+            if (!allow_skip_zero or ap.activeForAlpha(eff_a)) {
+                ctx.act_prog_active = true;
+                ctx.act_prog_hook = ap.hook_point;
+                try ap.prepareStepUniform(m_tokens, req_alpha, &ctx.act_prog_ctxs);
+            }
+        }
+        ctx.active = ctx.glp_active or ctx.act_prog_active;
+        return ctx;
+    }
+
+    fn prepareSteerSlices(self: *Runner, tok_alphas: []const f32) !SteerStepCtx {
+        if (self.steer == null and self.act_prog == null) return .{};
+        var ctx = SteerStepCtx{};
+        if (self.steer) |*st| {
+            if (st.plan.enabled and (st.plan.mode.isV5() or anyNonZeroAlpha(tok_alphas))) {
+                ctx.glp_active = true;
+                ctx.glp_hook = st.plan.hook_point;
+                try st.prepareStepSlices(tok_alphas, &ctx.glp_ctxs);
+            }
+        }
+        if (self.act_prog) |*ap| {
+            if ((ap.ranks[0].flags & abi.HIX2_ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA) != 0 or anyNonZeroAlpha(tok_alphas)) {
+                ctx.act_prog_active = true;
+                ctx.act_prog_hook = ap.hook_point;
+                try ap.prepareStepSlices(tok_alphas, &ctx.act_prog_ctxs);
+            }
+        }
+        ctx.active = ctx.glp_active or ctx.act_prog_active;
+        return ctx;
+    }
+
+    fn prepareSteerOptSlices(self: *Runner, tok_alphas: []const ?f32) !SteerStepCtx {
+        if (self.steer == null and self.act_prog == null) return .{};
+        var ctx = SteerStepCtx{};
+        if (self.steer) |*st| {
+            if (st.plan.enabled and (st.plan.mode.isV5() or anyNonZeroOptAlpha(tok_alphas, st.default_alpha))) {
+                ctx.glp_active = true;
+                ctx.glp_hook = st.plan.hook_point;
+                try st.prepareStepOptSlices(tok_alphas, &ctx.glp_ctxs);
+            }
+        }
+        if (self.act_prog) |*ap| {
+            if ((ap.ranks[0].flags & abi.HIX2_ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA) != 0 or anyNonZeroOptAlpha(tok_alphas, ap.default_alpha)) {
+                ctx.act_prog_active = true;
+                ctx.act_prog_hook = ap.hook_point;
+                try ap.prepareStepOptSlices(tok_alphas, &ctx.act_prog_ctxs);
+            }
+        }
+        ctx.active = ctx.glp_active or ctx.act_prog_active;
+        return ctx;
+    }
+
+    fn patchDecodeGraphSteer(self: *const Runner, dg: *DecodeParityGraph, start_pos: u32, steer_ctx: SteerStepCtx) void {
+        _ = start_pos;
+        if (!steer_ctx.active) return;
+        for (0..self.ranks.len) |ri| {
+            for (dg.ranks[ri].steer_patches.items) |sp| {
+                const seg = &(dg.ranks[ri].segs[sp.seg_idx] orelse continue);
+                const hp = seg.kernarg_buf.host_ptr orelse continue;
+                const alphas_va = if (sp.is_act_prog) steer_ctx.act_prog_ctxs[ri].alphas_va else steer_ctx.glp_ctxs[ri].alphas_va;
+                const masks_va = if (sp.is_act_prog) steer_ctx.act_prog_ctxs[ri].masks_va else steer_ctx.glp_ctxs[ri].masks_va;
+                if (alphas_va != 0) writeScalar(hp, sp.ka_off + sp.alphas_off, u64, alphas_va);
+                if (masks_va != 0) writeScalar(hp, sp.ka_off + sp.masks_off, u64, masks_va);
+            }
+        }
+    }
+
+    fn submitSteerSite(
+        self: *const Runner,
+        parity_graph: ?*DecodeParityGraph,
+        cur_seg: u8,
+        steer_ctx: SteerStepCtx,
+        site_kind: enum { attn_sub_out, ffn_sub_out, post_layer },
+        layer: usize,
+        m_tokens: u32,
+    ) !void {
+        if (!steer_ctx.active) return;
+        const is_sub_out = (site_kind != .post_layer);
+        const dtype: glp_runtime.TensorDtype = if (is_sub_out) .f16 else .f32;
+        const l_u32: u32 = @intCast(layer);
+
+        if (steer_ctx.glp_active) {
+            if (self.steer) |*st| {
+                const fires = switch (site_kind) {
+                    .attn_sub_out => st.isLayerActive(layer) and (st.plan.hook_point == .attn_out_pre_residual or st.plan.hook_point == .hc_fold_pre_engram),
+                    .ffn_sub_out => st.isLayerActive(layer) and st.plan.hook_point == .ffn_out_pre_residual,
+                    .post_layer => st.isLayerActive(layer) and (st.plan.hook_point == .residual_stream_post_layer or st.plan.hook_point == .hc_fold_pre_engram),
+                };
+                if (fires) {
+                    const a_off: u32 = if (st.plan.mode.isV5())
+                        @offsetOf(abi.Hix2GlpV5Args, "tok_alphas_va")
+                    else
+                        @offsetOf(abi.Hix2GlpArgs, "tok_alphas_va");
+                    const m_off: u32 = if (st.plan.mode.isV5())
+                        @offsetOf(abi.Hix2GlpV5Args, "tok_layer_masks_va")
+                    else
+                        @offsetOf(abi.Hix2GlpArgs, "tok_layer_masks_va");
+                    for (self.ranks, 0..) |*rk, ri| {
+                        const x_va = if (is_sub_out) rk.delta_va else rk.res_va;
+                        const seg_idx: u8 = if (ri == 0) cur_seg else 0;
+                        // Record into per-runtime RankDecodeGraph.steer_patches so GLP and ASP
+                        // never collide on shared AqlGraph.patches slots during replay.
+                        try st.ranks[ri].submitSiteEx(
+                            rk.q,
+                            null,
+                            false,
+                            steer_ctx.glp_ctxs[ri],
+                            st.plan.hook_point,
+                            l_u32,
+                            m_tokens,
+                            x_va,
+                            dtype,
+                            true,
+                            is_sub_out,
+                        );
+                        if (parity_graph) |pg| {
+                            const g = &(pg.ranks[ri].segs[seg_idx].?);
+                            try pg.ranks[ri].steer_patches.append(self.allocator, .{
+                                .seg_idx = seg_idx,
+                                .ka_off = g.last_ka_off,
+                                .alphas_off = a_off,
+                                .masks_off = m_off,
+                                .is_act_prog = false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if (steer_ctx.act_prog_active) {
+            if (self.act_prog) |*ap| {
+                const fires = switch (site_kind) {
+                    .attn_sub_out => ap.isLayerActive(layer) and (ap.hook_point == .attn_out_pre_residual or ap.hook_point == .hc_fold_pre_engram),
+                    .ffn_sub_out => ap.isLayerActive(layer) and ap.hook_point == .ffn_out_pre_residual,
+                    .post_layer => ap.isLayerActive(layer) and (ap.hook_point == .residual_stream_post_layer or ap.hook_point == .hc_fold_pre_engram),
+                };
+                if (fires) {
+                    for (self.ranks, 0..) |*rk, ri| {
+                        const x_va = if (is_sub_out) rk.delta_va else rk.res_va;
+                        const seg_idx: u8 = if (ri == 0) cur_seg else 0;
+                        try ap.submitSite(
+                            ri,
+                            rk.q,
+                            null,
+                            false,
+                            steer_ctx.act_prog_ctxs[ri],
+                            l_u32,
+                            m_tokens,
+                            x_va,
+                            dtype,
+                            is_sub_out,
+                        );
+                        if (parity_graph) |pg| {
+                            const g = &(pg.ranks[ri].segs[seg_idx].?);
+                            try pg.ranks[ri].steer_patches.append(self.allocator, .{
+                                .seg_idx = seg_idx,
+                                .ka_off = g.last_ka_off,
+                                .alphas_off = @offsetOf(glp_runtime.ActProgArgs, "tok_alphas_va"),
+                                .masks_off = @offsetOf(glp_runtime.ActProgArgs, "tok_layer_masks_va"),
+                                .is_act_prog = true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn runForwardImpl(
         self: *Runner,
         kv: *KvState,
@@ -5939,6 +6676,7 @@ pub const Runner = struct {
         allow_engram_prelaunch: bool,
         batch_slots_opt: ?[]const BatchSlotRef,
         fitq2_stage: bool,
+        steer_ctx: SteerStepCtx,
     ) !void {
         var cur_seg: u8 = 0;
         var seg_splits: [2]usize = .{ 0, 0 };
@@ -7090,12 +7828,18 @@ pub const Runner = struct {
             }
 
             if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph, use_gpu_ts, &ts_len);
+            const steer_attn_active = steer_ctx.wantsAttnHook(&self.steer, &self.act_prog, li);
             var attn_ar_mhc_fused = false;
             if (self.ranks.len > 1) {
-                attn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                if (!steer_attn_active) {
+                    attn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                }
                 if (!attn_ar_mhc_fused) {
                     try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
                 }
+            }
+            if (steer_attn_active) {
+                try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .attn_sub_out, li, m_tokens);
             }
             if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph, use_gpu_ts, &ts_len);
 
@@ -8257,7 +9001,9 @@ pub const Runner = struct {
                 }
             }
 
-            if (self.ranks.len == 1 and lay0.experts != .trellismx and self.ranks[0].k.metal != null and self.ranks[0].k.metal.?.moe_accum_mhc_combine != null) {
+            const steer_ffn_active = steer_ctx.wantsFfnHook(&self.steer, &self.act_prog, li);
+            const steer_post_active = steer_ctx.wantsPostLayerHook(&self.steer, &self.act_prog, li);
+            if (!steer_ffn_active and self.ranks.len == 1 and lay0.experts != .trellismx and self.ranks[0].k.metal != null and self.ranks[0].k.metal.?.moe_accum_mhc_combine != null) {
                 const rk = &self.ranks[0];
                 try self.sub(rk, rk.k.metal.?.moe_accum_mhc_combine.?, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumMhcArgs{
                     .routed_va = rk.routed_out_va,
@@ -8299,7 +9045,7 @@ pub const Runner = struct {
                         }
                     },
                     else => {
-                        var can_prestage_l1 = (!self.is_metal and self.ranks.len > 1 and m_tokens >= 64 and
+                        var can_prestage_l1 = (!steer_ffn_active and !self.is_metal and self.ranks.len > 1 and m_tokens >= 64 and
                             (h & 7) == 0 and tk <= 16 and self.tp_group != null and
                             self.tp_group.?.canPrestageHierMhcL1(@as(usize, m_tokens) * h));
                         if (can_prestage_l1) {
@@ -8365,11 +9111,16 @@ pub const Runner = struct {
                         );
                         ffn_ar_mhc_fused = true;
                     } else {
-                        ffn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_prev_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                        if (!steer_ffn_active) {
+                            ffn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_prev_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                        }
                         if (!ffn_ar_mhc_fused) {
                             try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
                         }
                     }
+                }
+                if (steer_ffn_active) {
+                    try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .ffn_sub_out, li, m_tokens);
                 }
                 if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
 
@@ -8386,6 +9137,9 @@ pub const Runner = struct {
                         });
                     }
                 }
+            }
+            if (steer_post_active) {
+                try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .post_layer, li, m_tokens);
             }
             has_prev = true;
         }
@@ -8908,7 +9662,10 @@ pub const Runner = struct {
     }
 
     fn isMegaEnabled(self: *const Runner, kv: *const KvState) bool {
-        if (self.is_metal or kv.kv_ring_active) return false;
+        if (self.is_metal or kv.kv_ring_active or self.act_prog != null) return false;
+        if (self.steer) |*st| {
+            if (st.plan.enabled) return false;
+        }
         const rk0 = &self.ranks[0];
         if (rk0.engram_fitq2 != null or rk0.fitq2_expert_forward != null or rk0.dense_fitq2 != null) return false;
         if (rk0.w.quant_mode == .trellismx or rk0.w.has_offloaded_moe or rk0.w.expert_pager != null) return false;
@@ -9168,6 +9925,19 @@ pub const Runner = struct {
         capture_dspark_taps: bool,
         next_prefetch: ?EngramPrefetchHint,
     ) !u32 {
+        return self.forwardStepWithPrefetchAlpha(kv, tokens, start_pos, ngram_opt, capture_dspark_taps, next_prefetch, null);
+    }
+
+    pub fn forwardStepWithPrefetchAlpha(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        capture_dspark_taps: bool,
+        next_prefetch: ?EngramPrefetchHint,
+        req_alpha: ?f32,
+    ) !u32 {
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
         // FITQ2 dense and staged decode loans run eager until graph replay refreshes their dynamic state.
@@ -9216,6 +9986,8 @@ pub const Runner = struct {
             }
         }
 
+        const steer_ctx = try self.prepareSteerUniform(@intCast(tokens.len), req_alpha, !use_graph);
+
         if (use_graph) {
             const gs = self.getOrInitKvGraphSet(kv);
             const dg = &gs.parity[start_pos & 1];
@@ -9234,7 +10006,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null, false);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null, false, steer_ctx);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -9243,6 +10015,7 @@ pub const Runner = struct {
                 for (0..self.ranks.len) |ri| {
                     patchDecodeGraphRank(&dg.ranks[ri], &self.ranks[ri], &kv.ranks[ri], start_pos, &rk0.w.mc);
                 }
+                self.patchDecodeGraphSteer(dg, start_pos, steer_ctx);
                 try self.prepareRingResolveForReplay(dg, kv, start_pos);
             }
             if (self.ranks.len == 1) {
@@ -9273,7 +10046,7 @@ pub const Runner = struct {
                 self.syncAll() catch {};
                 for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
             };
-            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, fitq2_stage);
+            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, fitq2_stage, steer_ctx);
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -9311,15 +10084,75 @@ pub const Runner = struct {
         out_greedy: []u32,
         capture_dspark_taps: bool,
     ) !void {
+        return self.forwardBatchStepWithAlphas(slots, tokens, out_greedy, capture_dspark_taps, null);
+    }
+
+    pub fn forwardBatchStepWithAlphas(
+        self: *Runner,
+        slots: []const BatchSlotRef,
+        tokens: []const u32,
+        out_greedy: []u32,
+        capture_dspark_taps: bool,
+        tok_alphas: ?[]const f32,
+    ) !void {
         if (slots.len == 0 or slots.len != tokens.len or out_greedy.len != slots.len or
-            slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk)
+            slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk or
+            (if (tok_alphas) |ta| ta.len != slots.len else false))
         {
             return error.InvalidArgs;
         }
         if (slots.len == 1) {
-            out_greedy[0] = try self.forwardStep(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps);
+            const a0: ?f32 = if (tok_alphas) |ta| ta[0] else null;
+            out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
             return;
         }
+        if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
+            return error.EagerDecodeForbidden;
+        }
+        const steer_ctx = if (tok_alphas) |ta|
+            try self.prepareSteerSlices(ta)
+        else
+            try self.prepareSteerUniform(@intCast(tokens.len), null, true);
+        return self.forwardBatchStepWithSteerCtx(slots, tokens, out_greedy, capture_dspark_taps, steer_ctx);
+    }
+
+    pub fn forwardBatchStepWithOptAlphas(
+        self: *Runner,
+        slots: []const BatchSlotRef,
+        tokens: []const u32,
+        out_greedy: []u32,
+        capture_dspark_taps: bool,
+        tok_alphas: ?[]const ?f32,
+    ) !void {
+        if (slots.len == 0 or slots.len != tokens.len or out_greedy.len != slots.len or
+            slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk or
+            (if (tok_alphas) |ta| ta.len != slots.len else false))
+        {
+            return error.InvalidArgs;
+        }
+        if (slots.len == 1) {
+            const a0: ?f32 = if (tok_alphas) |ta| ta[0] else null;
+            out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
+            return;
+        }
+        if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
+            return error.EagerDecodeForbidden;
+        }
+        const steer_ctx = if (tok_alphas) |ta|
+            try self.prepareSteerOptSlices(ta)
+        else
+            try self.prepareSteerUniform(@intCast(tokens.len), null, true);
+        return self.forwardBatchStepWithSteerCtx(slots, tokens, out_greedy, capture_dspark_taps, steer_ctx);
+    }
+
+    fn forwardBatchStepWithSteerCtx(
+        self: *Runner,
+        slots: []const BatchSlotRef,
+        tokens: []const u32,
+        out_greedy: []u32,
+        capture_dspark_taps: bool,
+        steer_ctx: SteerStepCtx,
+    ) !void {
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
             return error.EagerDecodeForbidden;
         }
@@ -9338,7 +10171,7 @@ pub const Runner = struct {
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
-        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, false);
+        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, false, steer_ctx);
         if (has_async) {
             if (async_ptr) |ap| ap.waitIdle();
             has_async = false;
@@ -9363,6 +10196,19 @@ pub const Runner = struct {
         ngram_opt: ?*engram_mod.NgramHashState,
         out_logits_rows: ?[]f32,
         out_argmax: []u32,
+    ) !void {
+        return self.forwardVerifyStepWithAlpha(kv, tokens, start_pos, ngram_opt, out_logits_rows, out_argmax, null);
+    }
+
+    pub fn forwardVerifyStepWithAlpha(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        out_logits_rows: ?[]f32,
+        out_argmax: []u32,
+        req_alpha: ?f32,
     ) !void {
         const rk0 = &self.ranks[0];
         if (tokens.len == 0 or tokens.len > self.verify_logits_cap or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
@@ -9429,6 +10275,7 @@ pub const Runner = struct {
                 return;
             }
         }
+        const steer_ctx = try self.prepareSteerUniform(@intCast(tokens.len), req_alpha, !use_graph);
         if (use_graph) {
             const vgs = self.getOrInitKvVerifyGraphSet(kv);
             const dg = &vgs.by_m[tokens.len][start_pos & 1];
@@ -9447,7 +10294,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null, false);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null, false, steer_ctx);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -9456,6 +10303,7 @@ pub const Runner = struct {
                 for (0..self.ranks.len) |ri| {
                     patchDecodeGraphRank(&dg.ranks[ri], &self.ranks[ri], &kv.ranks[ri], start_pos, &rk0.w.mc);
                 }
+                self.patchDecodeGraphSteer(dg, start_pos, steer_ctx);
                 try self.prepareRingResolveForReplay(dg, kv, start_pos);
             }
             if (self.ranks.len == 1) {
@@ -9481,7 +10329,7 @@ pub const Runner = struct {
             if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
-            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null, false);
+            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null, false, steer_ctx);
             if (self.ranks.len == 1) {
                 try self.syncRank(rk0);
             } else {
@@ -10023,6 +10871,8 @@ test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPAR
     self_rn.is_metal = false;
     self_rn.rcfg = .{ .allow_no_engram = true };
     self_rn.tp_group = null;
+    self_rn.steer = null;
+    self_rn.act_prog = null;
     self_rn.rank_dspark_taps_va = @splat(0);
     self_rn.rank_dspark_taps_va[0] = 0xAAAA0000;
     self_rn.rank_dspark_taps_va[7] = 0x77770000;
@@ -10202,6 +11052,8 @@ test "deepseek41 kv_ring_active resolve slots and enforce_zero_eager_decode guar
     rn.device = .{ .ctx = &mock_ctx, .vtable = &vt };
     rn.is_metal = false;
     rn.prof_phases = true;
+    rn.steer = null;
+    rn.act_prog = null;
     rn.mega_mode = .off;
     rn.verify_logits_cap = 8;
     rn.dspark_taps_va = 0;
@@ -10395,6 +11247,8 @@ test "deepseek41 isMegaEnabled keeps megakernel opt-in (.auto => false) and resp
     rn.is_metal = false;
     rn.mega_mode = .auto;
     rn.ranks = &ranks;
+    rn.steer = null;
+    rn.act_prog = null;
 
     // Auto stays off on RDNA2 and non-RDNA2; explicit .on enables only when eligible.
     try std.testing.expect(!rn.isMegaEnabled(&kv));
@@ -10854,6 +11708,8 @@ test "deepseek41 forwardBatchStep rejects multi-slot eager decode under enforce_
     rn.is_metal = false;
     rn.verify_logits_cap = 8;
     rn.rcfg = .{ .max_chunk = 16, .enforce_zero_eager_decode = true };
+    rn.steer = null;
+    rn.act_prog = null;
     var kv0: KvState = undefined;
     var kv1: KvState = undefined;
     const refs = [_]BatchSlotRef{
@@ -10863,6 +11719,11 @@ test "deepseek41 forwardBatchStep rejects multi-slot eager decode under enforce_
     const toks = [_]u32{ 10, 20 };
     var greedy: [2]u32 = undefined;
     try std.testing.expectError(error.EagerDecodeForbidden, rn.forwardBatchStep(&refs, &toks, &greedy, false));
+    // Mismatched tok_alphas length rejected before single-slot indexing or multi-slot control upload.
+    try std.testing.expectError(error.InvalidArgs, rn.forwardBatchStepWithAlphas(refs[0..1], toks[0..1], greedy[0..1], false, &.{}));
+    try std.testing.expectError(error.InvalidArgs, rn.forwardBatchStepWithAlphas(&refs, &toks, &greedy, false, &.{1.0}));
+    try std.testing.expectError(error.InvalidArgs, rn.forwardBatchStepWithOptAlphas(refs[0..1], toks[0..1], greedy[0..1], false, &.{}));
+    try std.testing.expectError(error.InvalidArgs, rn.forwardBatchStepWithOptAlphas(&refs, &toks, &greedy, false, &.{null}));
 }
 
 test "deepseek41 compressor verify backup uses rank-local rows through TP8" {
@@ -10889,4 +11750,424 @@ test "deepseek41 compressor verify backup uses rank-local rows through TP8" {
             }
         }
     }
+}
+
+test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch sites" {
+    // 1. Fused mHC combine suppression matrix across all 4 hooks
+    try std.testing.expect(shouldSuppressFusedMhcCombine(.hc_fold_pre_engram, true, false));
+    try std.testing.expect(!shouldSuppressFusedMhcCombine(.hc_fold_pre_engram, true, true));
+    try std.testing.expect(shouldSuppressFusedMhcCombine(.attn_out_pre_residual, true, false));
+    try std.testing.expect(!shouldSuppressFusedMhcCombine(.attn_out_pre_residual, true, true));
+    try std.testing.expect(!shouldSuppressFusedMhcCombine(.ffn_out_pre_residual, true, false));
+    try std.testing.expect(shouldSuppressFusedMhcCombine(.ffn_out_pre_residual, true, true));
+    try std.testing.expect(!shouldSuppressFusedMhcCombine(.residual_stream_post_layer, true, false));
+    try std.testing.expect(!shouldSuppressFusedMhcCombine(.residual_stream_post_layer, true, true));
+    try std.testing.expect(!shouldSuppressFusedMhcCombine(.hc_fold_pre_engram, false, false));
+    try std.testing.expect(!shouldSuppressFusedMhcCombine(.ffn_out_pre_residual, false, true));
+
+    // 2. isMegaEnabled suppresses megakernel whenever steer or act_prog is active
+    var kv: KvState = undefined;
+    kv.kv_ring_active = false;
+    var w: weights_mod.DeepSeek41Weights = undefined;
+    w.quant_mode = .hi2_v6;
+    w.has_offloaded_moe = false;
+    w.expert_pager = null;
+    var rk: RankState = undefined;
+    rk.w = &w;
+    rk.engram_fitq2 = null;
+    rk.fitq2_expert_forward = null;
+    rk.dense_fitq2 = null;
+    var ranks = [_]RankState{rk};
+    var rn: Runner = undefined;
+    rn.is_metal = false;
+    rn.mega_mode = .on;
+    rn.ranks = ranks[0..];
+    rn.steer = null;
+    rn.act_prog = null;
+    try std.testing.expect(rn.isMegaEnabled(&kv));
+    var mega_st: DeepSeek41SteerRuntime = undefined;
+    mega_st.plan.enabled = false;
+    rn.steer = mega_st;
+    try std.testing.expect(rn.isMegaEnabled(&kv)); // disabled GLP plan does not suppress megakernel
+    rn.steer.?.plan.enabled = true;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    rn.steer = null;
+    rn.act_prog = undefined;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+
+    // 3. Mock-HAL dispatch test across all 4 GLP hooks + width checks (delta_va single-row vs res_va HC)
+    const SubmitRec = struct {
+        va: u64,
+        hc_count: u32,
+        stream_conv: u32,
+        layer: u32,
+        dtype_id: u64,
+    };
+    const MockHal = struct {
+        alloc_va: u64 = 0x4000_0000,
+        recs: std.ArrayListUnmanaged(SubmitRec) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn get(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn allocMem(ctx: *anyopaque, dev_idx: u32, size: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self = get(ctx);
+            const buf = self.alloc.alloc(u8, size) catch return error.OutOfMemory;
+            @memset(buf, 0);
+            const va = self.alloc_va;
+            self.alloc_va += std.mem.alignForward(u64, @max(size, 4096), 4096);
+            return .{
+                .va = va,
+                .size = size,
+                .handle = @intFromPtr(buf.ptr),
+                .host_ptr = buf.ptr,
+                .kind = kind,
+                .dev_idx = dev_idx,
+            };
+        }
+        fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+            const self = get(ctx);
+            const ptr: [*]u8 = @ptrFromInt(buf.handle);
+            self.alloc.free(ptr[0..@intCast(buf.size)]);
+        }
+        fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn submitKernelEx(
+            ctx: *anyopaque,
+            _: hal.QueueHandle,
+            desc: hal.KernelDesc,
+            _: [3]u32,
+            _: [3]u32,
+            _: u32,
+            kernarg: []const u8,
+            _: ?*hal.Signal,
+            _: hal.DispatchOpts,
+        ) hal.Error!void {
+            const self = get(ctx);
+            std.debug.assert(kernarg.len == @sizeOf(abi.Hix2GlpArgs));
+            const args = std.mem.bytesToValue(abi.Hix2GlpArgs, kernarg[0..@sizeOf(abi.Hix2GlpArgs)]);
+            self.recs.append(self.alloc, .{
+                .va = args.x_io_va,
+                .hc_count = args.hc_count,
+                .stream_conv = args.stream_conv,
+                .layer = args.layer_idx,
+                .dtype_id = desc.symbol_ptr,
+            }) catch return error.OutOfMemory;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var mock = MockHal{ .alloc = alloc };
+    defer mock.recs.deinit(alloc);
+    var vtable: hal.DeviceHAL.VTable = undefined;
+    vtable.allocMem = MockHal.allocMem;
+    vtable.freeMem = MockHal.freeMem;
+    vtable.copyH2D = MockHal.copyH2D;
+    vtable.submitKernelEx = MockHal.submitKernelEx;
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &vtable };
+    const mk_kern = struct {
+        fn k(id: u64) hal.KernelDesc {
+            return .{
+                .module_idx = 0,
+                .symbol_ptr = id,
+                .kernarg_size = @sizeOf(abi.Hix2GlpArgs),
+                .group_segment_size = 0,
+                .private_segment_size = 0,
+                .hidden_offset = null,
+            };
+        }
+    }.k;
+    const glp_k = glp_runtime.GlpKernels{
+        .add_f16 = mk_kern(1),
+        .add_f32 = mk_kern(2),
+        .add_bf16 = mk_kern(3),
+        .project_f16 = mk_kern(4),
+        .project_f32 = mk_kern(5),
+        .project_bf16 = mk_kern(6),
+        .basis_f16 = mk_kern(7),
+        .basis_f32 = mk_kern(8),
+        .basis_bf16 = mk_kern(9),
+        .act_prog_f16 = mk_kern(10),
+        .act_prog_f32 = mk_kern(11),
+        .act_prog_bf16 = mk_kern(12),
+    };
+
+    const hooks = [_]glp.HookPoint{
+        .hc_fold_pre_engram,
+        .residual_stream_post_layer,
+        .attn_out_pre_residual,
+        .ffn_out_pre_residual,
+    };
+    for (hooks) |hook| {
+        mock.recs.clearRetainingCapacity();
+        var active_layers = [_]bool{ false, true };
+        var dirs = [_]f32{ 1.0, 0.0, 0.0, 0.0, 0.6, 0.8, 0.0, 0.0 };
+        var scales = [_]f32{ 1.0, 1.0 };
+        var plan = glp.SteeringPlan{
+            .allocator = alloc,
+            .spec_version = 4,
+            .mode = .project,
+            .hook_point = hook,
+            .clamp = .none,
+            .stream_conv = .mean,
+            .derived_at = null,
+            .content_sha256 = null,
+            .probe_sha256 = null,
+            .computed_payload_sha256 = @splat(0),
+            .static_salt_digest = @splat(0x42),
+            .alpha_default = 1.0,
+            .clamp_tau_default = 0.0,
+            .rank = 1,
+            .orthonormal = true,
+            .has_probes = false,
+            .has_biases = false,
+            .has_taus = false,
+            .num_layers = 2,
+            .hidden_size = 4,
+            .model_hidden_size = 4,
+            .hc_count = 4,
+            .dirs_f32 = &dirs,
+            .probes_f32 = &.{},
+            .dir_layer_scales = &scales,
+            .dir_layer_biases = &.{},
+            .dir_layer_taus = &.{},
+            .layer_active = &active_layers,
+            .layer_mask_words = .{ 0b10, 0 },
+            .warnings = &.{},
+        };
+        const rt_rank = try glp_runtime.GlpRuntime.initEx(alloc, dev, 0, glp_k, &plan, 8, .host_pinned);
+        var host_alphas: [8]f32 = @splat(1.0);
+        var st = DeepSeek41SteerRuntime{
+            .allocator = alloc,
+            .plan = plan,
+            .default_alpha = 1.0,
+            .host_tok_alphas = &host_alphas,
+            .tp_world = 1,
+        };
+        st.ranks[0] = rt_rank;
+        st.allocated_ranks[0] = true;
+        defer {
+            st.ranks[0].deinit();
+            st.allocated_ranks[0] = false;
+        }
+
+        // Alpha=0.0 matches unsteered salt 0; alpha!=0.0 produces distinct non-zero salts.
+        try std.testing.expectEqual(@as(u128, 0), st.cacheSalt(0.0, null));
+        const s1 = st.cacheSalt(1.0, null);
+        const s2 = st.cacheSalt(2.0, null);
+        try std.testing.expect(s1 != 0);
+        try std.testing.expect(s2 != 0);
+        try std.testing.expect(s1 != s2);
+
+        ranks[0].q = .{ .dev_idx = 0, .idx = 0 };
+        ranks[0].delta_va = 0xAAA0;
+        ranks[0].res_va = 0xBBB0;
+        rn.steer = st;
+        defer rn.steer = null;
+        rn.act_prog = null;
+
+        var ctx = SteerStepCtx{
+            .active = true,
+            .glp_active = true,
+            .glp_hook = hook,
+        };
+        ctx.glp_ctxs[0] = try rn.steer.?.ranks[0].prepareStepUniform(4, 1.0, null);
+
+        // Inactive layer 0 must never fire.
+        try rn.submitSteerSite(null, 0, ctx, .attn_sub_out, 0, 4);
+        try rn.submitSteerSite(null, 0, ctx, .ffn_sub_out, 0, 4);
+        try rn.submitSteerSite(null, 0, ctx, .post_layer, 0, 4);
+        try std.testing.expectEqual(@as(usize, 0), mock.recs.items.len);
+
+        // Active layer 1 fires exact hook site(s) and widths.
+        try rn.submitSteerSite(null, 0, ctx, .attn_sub_out, 1, 4);
+        try rn.submitSteerSite(null, 0, ctx, .ffn_sub_out, 1, 4);
+        try rn.submitSteerSite(null, 0, ctx, .post_layer, 1, 4);
+
+        switch (hook) {
+            .hc_fold_pre_engram => {
+                try std.testing.expectEqual(@as(usize, 2), mock.recs.items.len);
+                // Companion attention writer: delta_va, F16, single-row
+                try std.testing.expectEqual(@as(u64, 0xAAA0), mock.recs.items[0].va);
+                try std.testing.expectEqual(@as(u32, 1), mock.recs.items[0].hc_count);
+                try std.testing.expectEqual(@as(u64, 4), mock.recs.items[0].dtype_id); // project_f16
+                // Post-fold stream: res_va, F32, 4 streams
+                try std.testing.expectEqual(@as(u64, 0xBBB0), mock.recs.items[1].va);
+                try std.testing.expectEqual(@as(u32, 4), mock.recs.items[1].hc_count);
+                try std.testing.expectEqual(@as(u64, 5), mock.recs.items[1].dtype_id); // project_f32
+            },
+            .residual_stream_post_layer => {
+                try std.testing.expectEqual(@as(usize, 1), mock.recs.items.len);
+                try std.testing.expectEqual(@as(u64, 0xBBB0), mock.recs.items[0].va);
+                try std.testing.expectEqual(@as(u32, 4), mock.recs.items[0].hc_count);
+                try std.testing.expectEqual(@as(u64, 5), mock.recs.items[0].dtype_id);
+            },
+            .attn_out_pre_residual, .ffn_out_pre_residual => {
+                try std.testing.expectEqual(@as(usize, 1), mock.recs.items.len);
+                try std.testing.expectEqual(@as(u64, 0xAAA0), mock.recs.items[0].va);
+                try std.testing.expectEqual(@as(u32, 1), mock.recs.items[0].hc_count);
+                try std.testing.expectEqual(@as(u64, 4), mock.recs.items[0].dtype_id);
+            },
+        }
+    }
+
+    // 4. Patch separation: GLP and ASP replay patches keep distinct alpha/mask VAs.
+    var dg = DecodeParityGraph{};
+    dg.n_ranks = 1;
+    defer dg.deinit(alloc);
+    var ka_bytes: [256]u8 = @splat(0);
+    var seg: aql_graph.AqlGraph = undefined;
+    seg.kernarg_buf = .{ .va = 0, .size = ka_bytes.len, .handle = 0, .host_ptr = &ka_bytes, .kind = .host_pinned, .dev_idx = 0 };
+    dg.ranks[0].segs[0] = seg;
+    defer dg.ranks[0].segs[0] = null; // static stack kernarg_buf; avoid freeMem
+    try dg.ranks[0].steer_patches.append(alloc, .{
+        .seg_idx = 0,
+        .ka_off = 0,
+        .alphas_off = @offsetOf(abi.Hix2GlpArgs, "tok_alphas_va"),
+        .masks_off = @offsetOf(abi.Hix2GlpArgs, "tok_layer_masks_va"),
+        .is_act_prog = false,
+    });
+    try dg.ranks[0].steer_patches.append(alloc, .{
+        .seg_idx = 0,
+        .ka_off = 128,
+        .alphas_off = @offsetOf(glp_runtime.ActProgArgs, "tok_alphas_va"),
+        .masks_off = @offsetOf(glp_runtime.ActProgArgs, "tok_layer_masks_va"),
+        .is_act_prog = true,
+    });
+    var dual_ctx = SteerStepCtx{ .active = true, .glp_active = true, .act_prog_active = true };
+    dual_ctx.glp_ctxs[0] = .{ .alphas_va = 0x1111, .masks_va = 0x2222 };
+    dual_ctx.act_prog_ctxs[0] = .{ .alphas_va = 0x3333, .masks_va = 0x4444 };
+    rn.patchDecodeGraphSteer(&dg, 5, dual_ctx);
+    try std.testing.expectEqual(@as(u64, 0x1111), std.mem.readInt(u64, ka_bytes[@offsetOf(abi.Hix2GlpArgs, "tok_alphas_va")..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x2222), std.mem.readInt(u64, ka_bytes[@offsetOf(abi.Hix2GlpArgs, "tok_layer_masks_va")..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x3333), std.mem.readInt(u64, ka_bytes[128 + @offsetOf(glp_runtime.ActProgArgs, "tok_alphas_va") ..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x4444), std.mem.readInt(u64, ka_bytes[128 + @offsetOf(glp_runtime.ActProgArgs, "tok_layer_masks_va") ..][0..8], .little));
+
+    // 5. ASP width/stream validation rejects mismatched hidden_size, mismatched hc_count, and concat on companion hooks before upload.
+    var asp_mc = ds41_cfg.defaultModelConfig();
+    asp_mc.hidden_size = 4;
+    asp_mc.hc_count = 4;
+    var ok_insts = [_]glp.ActProgInst{.{ .opcode = @backingInt(glp.ActProgOpcode.norm_preserve) }};
+    var bad_prog = glp.ActProg{
+        .allocator = alloc,
+        .insts = &ok_insts,
+        .vecs = &.{},
+        .n_vecs = 0,
+        .hidden_size = 8, // wrong width for non-concat
+        .hc_count = 4,
+        .stream_conv = .mean,
+        .flags = 0,
+    };
+    try std.testing.expectError(error.ActProgInvalidHiddenSize, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .hc_fold_pre_engram));
+    bad_prog.hidden_size = 4;
+    bad_prog.hc_count = 2; // mismatched hc_count
+    try std.testing.expectError(error.ActProgInvalidHiddenSize, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .residual_stream_post_layer));
+    bad_prog.stream_conv = .single;
+    try std.testing.expectError(error.ActProgInvalidHiddenSize, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .residual_stream_post_layer));
+    try std.testing.expectError(error.ActProgInvalidHiddenSize, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .hc_fold_pre_engram));
+    bad_prog.stream_conv = .mean;
+    bad_prog.hc_count = 4;
+    try DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .hc_fold_pre_engram);
+    bad_prog.stream_conv = .concat;
+    bad_prog.hidden_size = 16;
+    try std.testing.expectError(error.GlpCannotArmCompanionWriter, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .hc_fold_pre_engram));
+    try std.testing.expectError(error.GlpCannotArmCompanionWriter, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .attn_out_pre_residual));
+    try DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .residual_stream_post_layer);
+
+    // 6. Disabled GLP plan (enabled=false) never activates hooks or suppresses fused mHC paths.
+    var dis_layers = [_]bool{ true, true };
+    var dis_st: DeepSeek41SteerRuntime = undefined;
+    dis_st.plan.enabled = false;
+    dis_st.plan.hook_point = .hc_fold_pre_engram;
+    dis_st.plan.layer_active = &dis_layers;
+    try std.testing.expect(!dis_st.isLayerActive(1));
+    var dis_steer_opt: ?DeepSeek41SteerRuntime = dis_st;
+    const no_ap_opt: ?DeepSeek41ActProgRuntime = null;
+    const dis_ctx = SteerStepCtx{ .active = true, .glp_active = true, .glp_hook = .hc_fold_pre_engram };
+    try std.testing.expect(!dis_ctx.wantsAttnHook(&dis_steer_opt, &no_ap_opt, 1));
+    try std.testing.expect(!dis_ctx.wantsFfnHook(&dis_steer_opt, &no_ap_opt, 1));
+    try std.testing.expect(!dis_ctx.wantsPostLayerHook(&dis_steer_opt, &no_ap_opt, 1));
+    dis_steer_opt.?.plan.hook_point = .ffn_out_pre_residual;
+    try std.testing.expect(!dis_ctx.wantsFfnHook(&dis_steer_opt, &no_ap_opt, 1));
+    dis_steer_opt.?.plan.enabled = true;
+    try std.testing.expect(dis_ctx.wantsFfnHook(&dis_steer_opt, &no_ap_opt, 1));
+
+    // 7. Zero effective alpha skips steering & fused-path suppression for non-v5 GLP and ASP without ALLOW_ZERO_ALPHA
+    //    on eager steps, while graph capture/replay (allow_skip_zero=false) keeps hooks armed for dynamic alpha replays.
+    dis_steer_opt.?.plan.mode = .project;
+    try std.testing.expect(!dis_steer_opt.?.activeForAlpha(0.0));
+    try std.testing.expect(dis_steer_opt.?.activeForAlpha(1.0));
+    dis_steer_opt.?.plan.mode = .basis; // v5
+    try std.testing.expect(dis_steer_opt.?.activeForAlpha(0.0));
+    dis_steer_opt.?.plan.mode = .project;
+    var ap_mock: DeepSeek41ActProgRuntime = undefined;
+    ap_mock.ranks[0].flags = 0;
+    try std.testing.expect(!ap_mock.activeForAlpha(0.0));
+    try std.testing.expect(ap_mock.activeForAlpha(0.5));
+    ap_mock.ranks[0].flags = abi.HIX2_ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA;
+    try std.testing.expect(ap_mock.activeForAlpha(0.0));
+    // Verify prepareSteerUniform(allow_skip_zero=true) skips non-v5 alpha=0.0 completely.
+    var z_dirs = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    var z_scales = [_]f32{1.0};
+    var z_active = [_]bool{true};
+    var z_plan = glp.SteeringPlan{
+        .allocator = alloc,
+        .spec_version = 4,
+        .mode = .project,
+        .hook_point = .ffn_out_pre_residual,
+        .clamp = .none,
+        .stream_conv = .single,
+        .derived_at = null,
+        .content_sha256 = null,
+        .probe_sha256 = null,
+        .computed_payload_sha256 = @splat(0),
+        .static_salt_digest = @splat(0),
+        .alpha_default = 0.0,
+        .clamp_tau_default = 0.0,
+        .rank = 1,
+        .orthonormal = true,
+        .has_probes = false,
+        .has_biases = false,
+        .has_taus = false,
+        .num_layers = 1,
+        .hidden_size = 4,
+        .model_hidden_size = 4,
+        .hc_count = 1,
+        .dirs_f32 = &z_dirs,
+        .probes_f32 = &.{},
+        .dir_layer_scales = &z_scales,
+        .dir_layer_biases = &.{},
+        .dir_layer_taus = &.{},
+        .layer_active = &z_active,
+        .layer_mask_words = .{ 1, 0 },
+        .warnings = &.{},
+    };
+    const z_rt = try glp_runtime.GlpRuntime.initEx(alloc, dev, 0, glp_k, &z_plan, 4, .host_pinned);
+    var z_alphas: [4]f32 = @splat(0.0);
+    var z_st = DeepSeek41SteerRuntime{
+        .allocator = alloc,
+        .plan = z_plan,
+        .default_alpha = 0.0,
+        .host_tok_alphas = &z_alphas,
+        .tp_world = 1,
+    };
+    z_st.ranks[0] = z_rt;
+    z_st.allocated_ranks[0] = true;
+    defer {
+        z_st.ranks[0].deinit();
+        z_st.allocated_ranks[0] = false;
+    }
+    rn.steer = z_st;
+    defer rn.steer = null;
+    rn.act_prog = null;
+    const eager_zero = try rn.prepareSteerUniform(2, 0.0, true);
+    try std.testing.expect(!eager_zero.active);
+    try std.testing.expect(!eager_zero.wantsFfnHook(&rn.steer, &rn.act_prog, 0));
+    const graph_zero = try rn.prepareSteerUniform(2, 0.0, false);
+    try std.testing.expect(graph_zero.active);
+    try std.testing.expect(graph_zero.wantsFfnHook(&rn.steer, &rn.act_prog, 0));
+    const batch_zero = try rn.prepareSteerSlices(&.{ 0.0, 0.0 });
+    try std.testing.expect(!batch_zero.active);
+    const batch_nz = try rn.prepareSteerSlices(&.{ 0.0, 1.0 });
+    try std.testing.expect(batch_nz.active);
 }

@@ -316,6 +316,7 @@ pub fn main(init: std.process.Init) !void {
             .url = cli.init_config_url,
             .model = cli.init_config_model,
             .spotlight_url = cli.init_config_spotlight_url,
+            .model_profile = cli.init_config_model_profile,
             .write = cli.init_config_write,
             .force = cli.init_config_force,
         }, out);

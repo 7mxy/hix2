@@ -94,6 +94,7 @@ pub const CliConfig = struct {
     init_config_url: []const u8 = cli_init_config.DEFAULT_URL,
     init_config_model: []const u8 = cli_init_config.DEFAULT_MODEL,
     init_config_spotlight_url: ?[]const u8 = null,
+    init_config_model_profile: ?cli_init_config.ModelProfile = null,
     init_config_write: bool = false,
     init_config_force: bool = false,
 
@@ -1143,6 +1144,12 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                     c.init_config_model = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
                 } else if (std.mem.eql(u8, sp.flag, "--spotlight-url")) {
                     c.init_config_spotlight_url = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--model-profile")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    c.init_config_model_profile = cli_init_config.ModelProfile.parse(raw) orelse {
+                        try out.print("Error: unknown --model-profile '{s}' (expected qwen4 or hy41)\n", .{raw});
+                        return error.InvalidArgs;
+                    };
                 } else if (std.mem.eql(u8, sp.flag, "--write")) {
                     if (sp.eq_val != null) return error.InvalidArgs;
                     c.init_config_write = true;
@@ -1154,7 +1161,7 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                     return error.InvalidArgs;
                 } else if (c.init_config_target == null) {
                     c.init_config_target = cli_init_config.Target.parse(arg) orelse {
-                        try out.print("Error: unknown init-config target '{s}' (expected omp or freehand)\n", .{arg});
+                        try out.print("Error: unknown init-config target '{s}' (expected omp, freehand, pi, or opencode)\n", .{arg});
                         return error.InvalidArgs;
                     };
                 } else {
@@ -1300,7 +1307,7 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
         .help, .serve => {},
         .@"init-config" => {
             const tgt = c.init_config_target orelse {
-                try out.print("Error: 'hix2 init-config' requires <omp|freehand> (use hix2 init-config --help)\n", .{});
+                try out.print("Error: 'hix2 init-config' requires <omp|freehand|pi|opencode> (use hix2 init-config --help)\n", .{});
                 return error.InvalidArgs;
             };
             try cli_init_config.validateOptions(.{
@@ -1308,6 +1315,7 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 .url = c.init_config_url,
                 .model = c.init_config_model,
                 .spotlight_url = c.init_config_spotlight_url,
+                .model_profile = c.init_config_model_profile,
                 .write = c.init_config_write,
                 .force = c.init_config_force,
             }, out);
@@ -1396,7 +1404,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  hix2 bench <suite...> [options]      Run throughput & latency benchmarks
             \\  hix2 quality --base B --quant Q --tokenizer T --text C --gpus N
             \\                                       Run LFM3 PPL/KL/top-1 quality gate
-            \\  hix2 init-config <omp|freehand>      Generate local OMP or FreeHand client config
+            \\  hix2 init-config <omp|freehand|pi|opencode> Generate local harness client config
             \\  hix2 music --model D --prompt P --out W
             \\                                       Generate music audio WAV via ACE-Music-V1-Flash
             \\  hix2 video --model D --prompt P --out V
@@ -1566,15 +1574,16 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\
         , .{}),
         .@"init-config" => try out.print(
-            \\Usage: hix2 init-config <omp|freehand> [options]
+            \\Usage: hix2 init-config <omp|freehand|pi|opencode> [options]
             \\
             \\Arguments:
-            \\  omp | freehand                    Client configuration target
+            \\  omp | freehand | pi | opencode    Client configuration target
             \\
             \\Options:
             \\  --url <url>                       Server base URL (default: http://127.0.0.1:8000)
             \\  --model <id>                      Model ID exposed by /v1/models (default: qwen4-35b-a3b)
-            \\  --spotlight-url <url>             Optional Spotlight server URL (omp only; writes spotlight.url + spotlight.model)
+            \\  --model-profile <qwen4|hy41>      Optional model profile guard (omp/pi/opencode; hy41 forces temperature: 0)
+            \\  --spotlight-url <url>             Optional Spotlight server URL (omp/pi/opencode)
             \\  --write                           Atomically write config file(s) under $HOME (refuses to overwrite without --force)
             \\  --force                           Overwrite existing config file(s) when used with --write
             \\  -h, --help                        Show this help message
@@ -2680,6 +2689,7 @@ test "applyArgs parses init-config subcommand, defaults, flags, and error cases"
         try std.testing.expectEqualStrings(cli_init_config.DEFAULT_URL, c.init_config_url);
         try std.testing.expectEqualStrings(cli_init_config.DEFAULT_MODEL, c.init_config_model);
         try std.testing.expect(c.init_config_spotlight_url == null);
+        try std.testing.expect(c.init_config_model_profile == null);
         try std.testing.expect(!c.init_config_write);
         try std.testing.expect(!c.init_config_force);
         try std.testing.expect(!c.hasGpuAction());
@@ -2693,6 +2703,8 @@ test "applyArgs parses init-config subcommand, defaults, flags, and error cases"
             "--url",
             "http://127.0.0.1:9000",
             "--model=Mistral-5",
+            "--model-profile",
+            "qwen4",
             "--spotlight-url",
             "http://127.0.0.1:8001",
             "--write",
@@ -2702,9 +2714,26 @@ test "applyArgs parses init-config subcommand, defaults, flags, and error cases"
         try applyArgs(&c, &it, &dw);
         try std.testing.expectEqualStrings("http://127.0.0.1:9000", c.init_config_url);
         try std.testing.expectEqualStrings("Mistral-5", c.init_config_model);
+        try std.testing.expectEqual(@as(?cli_init_config.ModelProfile, .qwen4), c.init_config_model_profile);
         try std.testing.expectEqualStrings("http://127.0.0.1:8001", c.init_config_spotlight_url.?);
         try std.testing.expect(c.init_config_write);
         try std.testing.expect(c.init_config_force);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "init-config", "pi", "--model-profile=hy41", "--model", "hy41-flash", "--spotlight-url", "http://127.0.0.1:8001" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(@as(?cli_init_config.Target, .pi), c.init_config_target);
+        try std.testing.expectEqual(@as(?cli_init_config.ModelProfile, .hy41), c.init_config_model_profile);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "init-config", "opencode", "--model-profile", "qwen4" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(@as(?cli_init_config.Target, .opencode), c.init_config_target);
+        try std.testing.expectEqual(@as(?cli_init_config.ModelProfile, .qwen4), c.init_config_model_profile);
     }
     {
         var c = CliConfig{};
@@ -2713,10 +2742,13 @@ test "applyArgs parses init-config subcommand, defaults, flags, and error cases"
         try applyArgs(&c, &it, &dw);
         try std.testing.expectEqual(@as(?cli_init_config.Target, .freehand), c.init_config_target);
     }
-    // Missing target, unknown target, --spotlight-url with freehand, --force without --write, non-loopback http for freehand
+    // Missing target, unknown target, invalid --model-profile, --model-profile/--spotlight-url with freehand, --force without --write, non-loopback http for freehand
     const bad_cases = [_][]const []const u8{
         &.{"init-config"},
         &.{ "init-config", "cursor" },
+        &.{ "init-config", "omp", "--model-profile", "mistral" },
+        &.{ "init-config", "omp", "--model-profile" },
+        &.{ "init-config", "freehand", "--model-profile", "qwen4" },
         &.{ "init-config", "freehand", "--spotlight-url", "http://127.0.0.1:8001" },
         &.{ "init-config", "omp", "--force" },
         &.{ "init-config", "freehand", "--url", "http://192.168.1.84:8000" },
@@ -2735,7 +2767,7 @@ test "applyArgs parses init-config subcommand, defaults, flags, and error cases"
         var hw = std.Io.Writer.fixed(&hbuf);
         try printUsage(.@"init-config", &hw);
         const text = hbuf[0..hw.end];
-        for ([_][]const u8{ "omp", "freehand", "--url", "--model", "--spotlight-url", "--write", "--force" }) |tok| {
+        for ([_][]const u8{ "omp", "freehand", "pi", "opencode", "--url", "--model", "--model-profile", "--spotlight-url", "--write", "--force" }) |tok| {
             try std.testing.expect(std.mem.indexOf(u8, text, tok) != null);
         }
     }

@@ -1,0 +1,33 @@
+# OMP (`19.8.16`) provider template for Hy4.1-Flash on `hix2` (`INT4` + `DFly2.1` + disk-Engram).
+# Copy into ~/.omp/agent/models.yml (or merge with qwen4.models.yml).
+#
+# Current hix2 server constraints on hy41:
+# - Greedy-only sampling: temperature MUST be 0 (top_p: 1, top_k: 0) or hix2 returns
+#   error.UnsupportedNonGreedySampling.
+# - Single-slot KV runtime: max_active_seqs = 1. Set `task.maxConcurrency: 1` in config.yml
+#   when routing subagents to hix2-hy41 (prefer hix2-qwen4 for parallel swarm fan-out).
+# - supports_vision = false -> input must be [text].
+# - No radix prefix cache yet (expect cached_tokens: 0); rely on compaction + /v1/spotlight.
+providers:
+  hix2-hy41:
+    baseUrl: http://127.0.0.1:8010/v1
+    api: openai-completions
+    apiKey: none
+    models:
+      - id: hy41-flash
+        name: Hy4.1-Flash INT4 (hix2 DFly2.1)
+        reasoning: true
+        input: [text]
+        contextWindow: 262144
+        maxTokens: 16384
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+        samplingParams:
+          temperature: 0
+          top_p: 1
+          top_k: 0
+        compat:
+          supportsDeveloperRole: true
+          supportsReasoningEffort: false
+          thinkingFormat: qwen # temporary until native .hy41 ChatTemplateKind is verified
+          reasoningContentField: reasoning_content
+          requiresReasoningContentForToolCalls: false

@@ -56,6 +56,181 @@ pub const SwappedSeq = struct {
     tiers: []vpage.Tier = &.{},
 };
 
+/// ShadowKV (M5 P2) offload policy: keeps a compact low-rank K basis resident in
+/// VRAM while streaming full V blocks over `SDMA0` (`.bulk`) to pinned host RAM
+/// for long-context budgets (`200K–262K+`).
+pub const ShadowKvPolicy = struct {
+    min_context_tokens: u32 = 200_000,
+    target_context_tokens: u32 = 262_144,
+    key_low_rank: u16 = 64,
+    full_head_dim: u16 = 128,
+    num_kv_heads: u16 = 8,
+    num_layers: u16 = 32,
+    k_elem_bytes: u8 = 2,
+    v_elem_bytes: u8 = 2,
+    block_tokens: u16 = KvPagerMod.BLOCK_SIZE,
+    vram_kv_budget_bytes: u64 = 0,
+    sdma_lane: hal.SdmaLane = .bulk,
+    align_bytes: usize = vpage.DISK_ALIGN,
+
+    pub fn validate(self: ShadowKvPolicy) !void {
+        if (self.min_context_tokens == 0 or self.target_context_tokens < self.min_context_tokens) {
+            return error.InvalidArgs;
+        }
+        if (self.full_head_dim == 0 or self.key_low_rank == 0 or self.key_low_rank > self.full_head_dim) {
+            return error.InvalidArgs;
+        }
+        if (self.num_kv_heads == 0 or self.num_layers == 0 or self.block_tokens == 0) {
+            return error.InvalidArgs;
+        }
+        if (self.k_elem_bytes == 0 or self.v_elem_bytes == 0) {
+            return error.InvalidArgs;
+        }
+        // ShadowKV V offload streams on SDMA0 (.bulk) to avoid contending with SDMA1 MoE prefetch.
+        if (self.sdma_lane != .bulk) return error.InvalidSdmaLane;
+        if (self.align_bytes < 16 or !std.math.isPowerOfTwo(self.align_bytes)) {
+            return error.InvalidAlignment;
+        }
+    }
+};
+
+/// Computed ShadowKV layout and SDMA0 transfer descriptor for a single context budget.
+pub const ShadowKvDescriptor = struct {
+    context_tokens: u32,
+    num_blocks: u32,
+    enabled: bool,
+    sdma_lane: hal.SdmaLane,
+    key_low_rank: u16,
+    full_head_dim: u16,
+    align_bytes: usize,
+    dense_kv_bytes: u64,
+    vram_k_shadow_bytes: u64,
+    host_v_offload_bytes: u64,
+    per_layer_k_bytes: u64,
+    per_layer_v_block_bytes: u64,
+    vram_bytes_saved: u64,
+    compression_ratio_x100: u32,
+    fits_vram_budget: bool,
+
+    pub fn residentVramBytes(self: ShadowKvDescriptor) u64 {
+        return if (self.enabled) self.vram_k_shadow_bytes else self.dense_kv_bytes;
+    }
+
+    /// Builds an alignment-checked `SDMA0` bulk copy segment covering `block_count`
+    /// contiguous V blocks for one layer.
+    pub fn buildSdmaVCopySeg(
+        self: ShadowKvDescriptor,
+        dst_va: u64,
+        src_va: u64,
+        block_count: u32,
+    ) !hal.SdmaCopySeg {
+        if (!self.enabled) return error.ShadowKvDisabled;
+        if (self.sdma_lane != .bulk) return error.InvalidSdmaLane;
+        if (block_count == 0 or block_count > self.num_blocks) return error.InvalidArgs;
+        if (dst_va == 0 or src_va == 0) return error.NullBufferVa;
+        const align_mask: u64 = @intCast(self.align_bytes - 1);
+        if ((dst_va & align_mask) != 0 or (src_va & align_mask) != 0) return error.InvalidAlignment;
+        const nbytes = std.math.mul(u64, self.per_layer_v_block_bytes, block_count) catch
+            return error.Overflow;
+        _ = std.math.add(u64, dst_va, nbytes) catch return error.Overflow;
+        _ = std.math.add(u64, src_va, nbytes) catch return error.Overflow;
+        return .{
+            .dst_va = dst_va,
+            .src_va = src_va,
+            .nbytes = nbytes,
+        };
+    }
+};
+
+fn alignUpU64(val: u64, alignment: usize) !u64 {
+    const a: u64 = @intCast(alignment);
+    const mask = a - 1;
+    const sum = std.math.add(u64, val, mask) catch return error.Overflow;
+    return sum & ~mask;
+}
+
+/// Plans a zero-allocation ShadowKV low-rank K + `SDMA0` V offload descriptor for
+/// `context_tokens`. Activates when `context_tokens >= policy.min_context_tokens`
+/// (default `200K`) or when `vram_kv_budget_bytes` is non-zero and dense KV exceeds it.
+pub fn planShadowKvOffload(policy: ShadowKvPolicy, context_tokens: u32) !ShadowKvDescriptor {
+    try policy.validate();
+    const bt: u64 = policy.block_tokens;
+    const num_blocks_u64: u64 = if (context_tokens == 0)
+        0
+    else
+        ((@as(u64, context_tokens) + bt - 1) / bt);
+    const num_blocks = std.math.cast(u32, num_blocks_u64) orelse return error.Overflow;
+
+    const tok_per_blk: u128 = @as(u128, policy.block_tokens) * @as(u128, policy.num_kv_heads);
+    const dense_k_per_blk: u128 = tok_per_blk * @as(u128, policy.full_head_dim) * @as(u128, policy.k_elem_bytes);
+    const dense_v_per_blk: u128 = tok_per_blk * @as(u128, policy.full_head_dim) * @as(u128, policy.v_elem_bytes);
+    const layers_128: u128 = policy.num_layers;
+    const blocks_128: u128 = num_blocks_u64;
+
+    const dense_kv_128 = (dense_k_per_blk + dense_v_per_blk) * blocks_128 * layers_128;
+    const dense_kv_bytes = std.math.cast(u64, dense_kv_128) orelse return error.Overflow;
+
+    const enabled = (context_tokens >= policy.min_context_tokens) or
+        (policy.vram_kv_budget_bytes > 0 and dense_kv_bytes > policy.vram_kv_budget_bytes);
+
+    if (!enabled) {
+        return .{
+            .context_tokens = context_tokens,
+            .num_blocks = num_blocks,
+            .enabled = false,
+            .sdma_lane = .bulk,
+            .key_low_rank = policy.full_head_dim,
+            .full_head_dim = policy.full_head_dim,
+            .align_bytes = policy.align_bytes,
+            .dense_kv_bytes = dense_kv_bytes,
+            .vram_k_shadow_bytes = 0,
+            .host_v_offload_bytes = 0,
+            .per_layer_k_bytes = 0,
+            .per_layer_v_block_bytes = 0,
+            .vram_bytes_saved = 0,
+            .compression_ratio_x100 = 100,
+            .fits_vram_budget = (policy.vram_kv_budget_bytes == 0) or (dense_kv_bytes <= policy.vram_kv_budget_bytes),
+        };
+    }
+
+    const raw_k_layer_128 = tok_per_blk * @as(u128, policy.key_low_rank) * @as(u128, policy.k_elem_bytes) * blocks_128;
+    const raw_k_layer = std.math.cast(u64, raw_k_layer_128) orelse return error.Overflow;
+    const per_layer_k_bytes = if (raw_k_layer == 0) 0 else try alignUpU64(raw_k_layer, policy.align_bytes);
+    const vram_k_shadow_bytes = std.math.mul(u64, per_layer_k_bytes, @as(u64, policy.num_layers)) catch
+        return error.Overflow;
+
+    const raw_v_blk = std.math.cast(u64, dense_v_per_blk) orelse return error.Overflow;
+    const per_layer_v_block_bytes = try alignUpU64(raw_v_blk, policy.align_bytes);
+    const host_v_layer_bytes = std.math.mul(u64, per_layer_v_block_bytes, num_blocks_u64) catch
+        return error.Overflow;
+    const host_v_offload_bytes = std.math.mul(u64, host_v_layer_bytes, @as(u64, policy.num_layers)) catch
+        return error.Overflow;
+
+    const saved = dense_kv_bytes -| vram_k_shadow_bytes;
+    const ratio_x100: u32 = if (vram_k_shadow_bytes == 0)
+        100
+    else
+        std.math.cast(u32, (@as(u128, dense_kv_bytes) * 100) / @as(u128, vram_k_shadow_bytes)) orelse std.math.maxInt(u32);
+
+    return .{
+        .context_tokens = context_tokens,
+        .num_blocks = num_blocks,
+        .enabled = true,
+        .sdma_lane = .bulk,
+        .key_low_rank = policy.key_low_rank,
+        .full_head_dim = policy.full_head_dim,
+        .align_bytes = policy.align_bytes,
+        .dense_kv_bytes = dense_kv_bytes,
+        .vram_k_shadow_bytes = vram_k_shadow_bytes,
+        .host_v_offload_bytes = host_v_offload_bytes,
+        .per_layer_k_bytes = per_layer_k_bytes,
+        .per_layer_v_block_bytes = per_layer_v_block_bytes,
+        .vram_bytes_saved = saved,
+        .compression_ratio_x100 = ratio_x100,
+        .fits_vram_budget = (policy.vram_kv_budget_bytes == 0) or (vram_k_shadow_bytes <= policy.vram_kv_budget_bytes),
+    };
+}
+
 /// 3-tier KV-cache offload store (VRAM <-> Pinned Host RAM <-> Disk) backed by `q_copy` async DMA
 /// (`hix2_blit_batch`), hardware cross-queue barriers on `q_compute`, and batched `O_DIRECT` + `io_uring`
 /// Tier-3 disk I/O. Each slot stores one block-set across all tracked full-attention layers

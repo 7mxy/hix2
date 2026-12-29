@@ -435,3 +435,65 @@ pub fn runTestKvOffload(
         );
     }
 }
+
+test "ShadowKV policy plans 200K-262K+ low-rank K + SDMA0 V offload and validates constraints" {
+    const policy = kv_offload.ShadowKvPolicy{};
+
+    // Below 200K without a tight VRAM budget: disabled, dense KV stays resident.
+    const d_128k = try kv_offload.planShadowKvOffload(policy, 128_000);
+    try std.testing.expect(!d_128k.enabled);
+    try std.testing.expectEqual(@as(u64, 0), d_128k.host_v_offload_bytes);
+    try std.testing.expectEqual(@as(u64, 0), d_128k.vram_bytes_saved);
+    try std.testing.expectEqual(d_128k.dense_kv_bytes, d_128k.residentVramBytes());
+    try std.testing.expectEqual(@as(u32, 100), d_128k.compression_ratio_x100);
+    try std.testing.expectError(error.ShadowKvDisabled, d_128k.buildSdmaVCopySeg(0x1000, 0x2000, 1));
+
+    // At 200K and 262K+ target tiers: ShadowKV activates on SDMA0 (.bulk) with ~4x VRAM reduction.
+    const tiers = [_]u32{ 200_000, 262_144, 524_288 };
+    for (tiers) |ctx_toks| {
+        const desc = try kv_offload.planShadowKvOffload(policy, ctx_toks);
+        try std.testing.expect(desc.enabled);
+        try std.testing.expectEqual(hal.SdmaLane.bulk, desc.sdma_lane);
+        try std.testing.expect(desc.vram_k_shadow_bytes < desc.dense_kv_bytes);
+        try std.testing.expect(desc.host_v_offload_bytes > 0);
+        try std.testing.expectEqual(desc.vram_k_shadow_bytes, desc.residentVramBytes());
+        try std.testing.expectEqual(desc.dense_kv_bytes - desc.vram_k_shadow_bytes, desc.vram_bytes_saved);
+        try std.testing.expectEqual(@as(u64, 0), desc.per_layer_k_bytes % policy.align_bytes);
+        try std.testing.expectEqual(@as(u64, 0), desc.per_layer_v_block_bytes % policy.align_bytes);
+        // head_dim=128 (K+V = 256) -> shadow low-rank K=64 yields 4.00x (400) ratio.
+        try std.testing.expectEqual(@as(u32, 400), desc.compression_ratio_x100);
+
+        const seg = try desc.buildSdmaVCopySeg(0x100000, 0x200000, 4);
+        try std.testing.expectEqual(@as(u64, 4) * desc.per_layer_v_block_bytes, seg.nbytes);
+    }
+
+    // Tight VRAM budget triggers ShadowKV below 200K and reports fits_vram_budget accurately.
+    // At 65,536 tokens: dense K+V = 8 GiB, low-rank K (rank 64) = 2 GiB -> enabled & fits 3 GiB budget.
+    const budget_policy = kv_offload.ShadowKvPolicy{
+        .vram_kv_budget_bytes = 3 * 1024 * 1024 * 1024,
+    };
+    const d_budget = try kv_offload.planShadowKvOffload(budget_policy, 65_536);
+    try std.testing.expect(d_budget.enabled);
+    try std.testing.expect(d_budget.fits_vram_budget);
+
+    // At 262,144 tokens: low-rank K (rank 64) = 8 GiB -> enabled & exceeds 4 GiB budget.
+    const d_over = try kv_offload.planShadowKvOffload(.{
+        .vram_kv_budget_bytes = 4 * 1024 * 1024 * 1024,
+    }, 262_144);
+    try std.testing.expect(d_over.enabled);
+    try std.testing.expect(!d_over.fits_vram_budget);
+
+    // Alignment and bounds checks on SDMA0 copy segment builder.
+    const d_262k = try kv_offload.planShadowKvOffload(policy, 262_144);
+    try std.testing.expectError(error.InvalidAlignment, d_262k.buildSdmaVCopySeg(0x100080, 0x200000, 1));
+    try std.testing.expectError(error.NullBufferVa, d_262k.buildSdmaVCopySeg(0, 0x200000, 1));
+    try std.testing.expectError(error.InvalidArgs, d_262k.buildSdmaVCopySeg(0x100000, 0x200000, 0));
+    try std.testing.expectError(error.InvalidArgs, d_262k.buildSdmaVCopySeg(0x100000, 0x200000, d_262k.num_blocks + 1));
+
+    // Reject invalid policies (non-SDMA0 lane, invalid rank, bad alignment, bad context bounds).
+    try std.testing.expectError(error.InvalidSdmaLane, kv_offload.planShadowKvOffload(.{ .sdma_lane = .prefetch }, 262_144));
+    try std.testing.expectError(error.InvalidArgs, kv_offload.planShadowKvOffload(.{ .key_low_rank = 0 }, 262_144));
+    try std.testing.expectError(error.InvalidArgs, kv_offload.planShadowKvOffload(.{ .key_low_rank = 256, .full_head_dim = 128 }, 262_144));
+    try std.testing.expectError(error.InvalidAlignment, kv_offload.planShadowKvOffload(.{ .align_bytes = 3000 }, 262_144));
+    try std.testing.expectError(error.InvalidArgs, kv_offload.planShadowKvOffload(.{ .min_context_tokens = 262_144, .target_context_tokens = 128_000 }, 262_144));
+}

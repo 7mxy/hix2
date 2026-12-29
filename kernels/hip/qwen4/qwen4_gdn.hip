@@ -3,6 +3,7 @@
 #include "hix2_conv2d.h"
 #include "hix2_hi2_v5.h"
 #include "hix2_kir_mma.h"
+#include "hix2_kir_norm.h"
 #include "hix2_qwen4.h"
 
 #define block_sum_128 hix2_block_sum_128_f32
@@ -688,6 +689,18 @@ __device__ __forceinline__ void hix2_qwen4_gdn_norm_gate_fwht_tok_256(
     for (int i = 0; i < 4; ++i) nw4[i] = hix2_h_bits2f(nw_h[i]);
 
     float am = 0.0f;
+    // Register-resident fast path for h_v <= 16 (TP=2/TP=4 Qwen4): routed through hix2-kir.
+    if (!is_blk128 && h_v <= 16u) {
+        hix2_kir::kir_norm_gate_fwht_h16_256(
+            t, tid, h_v, col_off, seed, eps, nw4, y_raw_t, z_t, ics, out_i8_t, out_sc, s_am,
+            [&](float yv, float inv_rms, float nw, float zv) __attribute__((always_inline)) {
+                return hix2_qwen4_gdn_norm_gate_elem(yv, inv_rms, nw, zv, output_gate_type);
+            },
+            [](float v0, float v1, float v2, float v3, float inv) __attribute__((always_inline)) {
+                return hix2_v5_pack_i8x4(v0, v1, v2, v3, inv);
+            });
+        return;
+    }
     for (uint32_t hv = wave; hv < h_v; hv += 8u) {
         const uint32_t hv_base = hv * 128u;
         const uint32_t base_c = hv_base + lane * 4u;

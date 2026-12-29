@@ -4249,6 +4249,24 @@ pub fn build(b: *std.Build) void {
     });
     inkling2_router_tests.use_llvm = true;
     test_step.dependOn(&b.addRunArtifact(inkling2_router_tests).step);
+    const pd_protocol_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/pd/protocol.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    pd_protocol_tests.use_llvm = true;
+    test_step.dependOn(&b.addRunArtifact(pd_protocol_tests).step);
+    const pd_registry_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/pd/registry.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    pd_registry_tests.use_llvm = true;
+    test_step.dependOn(&b.addRunArtifact(pd_registry_tests).step);
     const main_test_step = b.step("main-test", "Run host main unit tests");
     main_test_step.dependOn(&b.addRunArtifact(main_tests).step);
     if (target.result.os.tag == .linux) {

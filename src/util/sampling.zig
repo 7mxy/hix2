@@ -8,6 +8,8 @@ pub const SamplingParams = struct {
     top_k: u32 = 0,
     seed: u64 = 0,
     stream: bool = false,
+    /// Optional prefix-affinity hash derived from `prompt_cache_key` (null when unset).
+    prompt_cache_key_hash: ?u64 = null,
     /// Speech output (LFM3-Omni): 0 = text only, 1 = interleaved text + audio, 2 = audio only (TTS).
     speech: u8 = 0,
     /// Optional per-request weightle.ss GLP steering alpha override (null = server default, 0.0 = disable).

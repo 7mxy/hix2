@@ -15,6 +15,23 @@
 //!   `cold_hits >= min_cold_hits`, with cutoff-layer awareness and per-call
 //!   duplicate deduplication.
 //!
+//! Commit 3 (`SelfTuningOffloadController`):
+//!   Zero-env-var self-tuning MoE offload controller generalizing adaptive
+//!   prefill-VRAM reuse across `TP=1/2/4/8` and all MoE families (`DSv4.1`,
+//!   `Qwen4`, `Mistral-5`, `Muse-Glimmer-1.5`):
+//!     - `computeRankExpertBudget`: automatic per-rank static/dynamic sizing
+//!       with KV, globals, dense weights, prefill/decode scratch, and hard KFD
+//!       safety reserve.
+//!     - `planPhaseHandoff`: prefill <-> decode VRAM phase handoff reclaiming
+//!       idle prefill scratch for dynamic hot-expert slots and cleanly yielding
+//!       with generation-tag invalidation before the next prefill chunk.
+//!     - `planRamPoolLocality`: NUMA / PCIe switch-locality placement hints for
+//!       large host-RAM expert pools (e.g. `~190 GiB` on dual-socket `TP=2`).
+//!     - `SelfTuningOffloadControllerType`: online per-layer EWMA frequency +
+//!       recency decay + `ColdHitTable` hysteresis, `min_residency_steps`,
+//!       `promote_margin`, and PCIe byte-budget pacing compatible with
+//!       `src/sched/pcie_pacer.zig`.
+//!
 //! Status: standalone, unit-tested policy primitive (zero changes to
 //! `src/mem/expert_pager.zig` and zero new env vars).
 const std = @import("std");
@@ -23,6 +40,13 @@ pub const DEFAULT_MAX_LAYERS: usize = 96;
 pub const DEFAULT_MAX_EXPERTS: usize = 256;
 pub const DEFAULT_MAX_WINDOW: usize = 16;
 pub const DEFAULT_MAX_OBS_PER_STEP: usize = 8;
+pub const DEFAULT_MAX_DYNAMIC_SLOTS: usize = 16;
+pub const DEFAULT_MAX_TOPOLOGY_RANKS: usize = 64;
+
+/// Fixed-point unit for EWMA expert hotness scores (1 hit = `1024`).
+pub const EWMA_UNIT: u32 = 1024;
+/// Default per-step EWMA decay factor in Q16 (`15/16 = 0.9375`).
+pub const DEFAULT_EWMA_DECAY_Q16: u32 = (15 * 65536) / 16;
 
 /// Returns `true` when bit `eid` is set in a packed `u64` expert bitset.
 /// Out-of-range indices (including empty slices) safely return `false`.
@@ -38,6 +62,13 @@ inline fn setBit(mask: []u64, eid: usize) void {
     if (word_idx >= mask.len) return;
     const bit: u6 = @truncate(eid);
     mask[word_idx] |= (@as(u64, 1) << bit);
+}
+
+inline fn clearBit(mask: []u64, eid: usize) void {
+    const word_idx = eid >> 6;
+    if (word_idx >= mask.len) return;
+    const bit: u6 = @truncate(eid);
+    mask[word_idx] &= ~(@as(u64, 1) << bit);
 }
 
 pub const ProMoEConfig = struct {
@@ -725,6 +756,1190 @@ pub fn SpMoeSpecFilterType(comptime max_layers: usize, comptime max_experts: usi
 pub const SpMoeSpecFilter = SpMoeSpecFilterType(DEFAULT_MAX_LAYERS, DEFAULT_MAX_EXPERTS);
 
 // ---------------------------------------------------------------------------
+// Self-Tuning MoE Offload Controller (generalizes adaptive prefill-VRAM reuse
+// across TP=1/2/4/8 and DSv4.1 / Qwen4 / Mistral-5 / Muse-Glimmer-1.5)
+// ---------------------------------------------------------------------------
+
+pub const OffloadBudgetError = error{
+    UnsupportedTpWorld,
+    InvalidEpWorld,
+    InvalidLayerCount,
+    InvalidExpertCount,
+    InvalidPageBytes,
+    InvalidVramBudget,
+    VramBudgetOverflow,
+    InsufficientVramForMinExperts,
+    InsufficientHostRam,
+    InvalidDecayConfig,
+};
+
+pub inline fn isValidTpWorld(tp_world: u32) bool {
+    return tp_world == 1 or tp_world == 2 or tp_world == 4 or tp_world == 8;
+}
+
+/// Resolves effective EP world size (`0` => `tp_world` if experts divide evenly, else `1`).
+pub fn resolveEpWorld(total_experts: usize, tp_world: u32, ep_world: u32) OffloadBudgetError!u32 {
+    if (!isValidTpWorld(tp_world)) return error.UnsupportedTpWorld;
+    if (total_experts == 0) return error.InvalidExpertCount;
+    if (ep_world == 0) {
+        return if (total_experts % tp_world == 0) tp_world else 1;
+    }
+    if (ep_world > tp_world or (tp_world % ep_world) != 0 or (total_experts % ep_world) != 0) {
+        return error.InvalidEpWorld;
+    }
+    return ep_world;
+}
+
+/// Returns number of routed experts owned by one rank under `(tp_world, ep_world)`.
+pub fn expertsPerRank(total_experts: usize, tp_world: u32, ep_world: u32) OffloadBudgetError!usize {
+    const resolved_ep = try resolveEpWorld(total_experts, tp_world, ep_world);
+    const per_rank = total_experts / resolved_ep;
+    if (per_rank == 0) return error.InvalidExpertCount;
+    return per_rank;
+}
+
+pub const RankBudgetInput = struct {
+    /// Total physical VRAM on this rank (bytes).
+    total_vram_bytes: u64,
+    /// Hard KFD safety reserve watermark (`kfd_evicted_ms_delta == 0`).
+    kfd_safety_reserve_bytes: u64,
+    /// Tensor-parallel world size (`1 | 2 | 4 | 8`).
+    tp_world: u32,
+    /// Expert-parallel world size (`0` => auto: `tp_world` if divisible, else `1`).
+    ep_world: u32 = 0,
+    /// Number of MoE layers held on this rank (PP-local when PP > 1).
+    num_layers: usize,
+    /// Total routed experts per layer globally.
+    total_experts: usize,
+    /// Optional explicit per-rank expert count (`0` => derived from `tp_world`/`ep_world`).
+    experts_per_rank_override: usize = 0,
+    /// Uniform page size in bytes for one routed expert on one layer (`> 0`).
+    expert_page_bytes: u64,
+    /// Bytes reserved for KV cache (Tier-0 + landmarks + recall scratch).
+    kv_cache_bytes: u64 = 0,
+    /// Bytes reserved for globals (embeds, norms, lm_head, Engram, MTP, descriptors).
+    globals_bytes: u64 = 0,
+    /// Bytes reserved for dense (non-routed-expert) weights on this rank.
+    dense_weights_bytes: u64 = 0,
+    /// Peak scratch/staging VRAM needed during prefill chunking (bytes).
+    prefill_scratch_bytes: u64 = 0,
+    /// Active scratch VRAM needed during decode / speculative verification (bytes).
+    decode_scratch_bytes: u64 = 0,
+    /// Minimum permanently resident static expert slots per layer.
+    min_static_slots_per_layer: usize = 1,
+    /// Unpinned miss-staging slots kept inside reclaimed scratch during decode.
+    decode_stage_reserve_slots: usize = 16,
+    /// Optional cap on host-RAM bytes available for offloaded experts (`0` => unbounded).
+    host_ram_limit_bytes: u64 = 0,
+    /// Optional cap on dynamic hot-expert slots per layer (`0` => uncapped).
+    max_dynamic_slots_per_layer: usize = 0,
+};
+
+pub const RankExpertBudget = struct {
+    tp_world: u32,
+    ep_world: u32,
+    num_layers: usize,
+    experts_per_rank: usize,
+    expert_page_bytes: u64,
+    usable_vram_bytes: u64,
+    fixed_non_expert_bytes: u64,
+    prefill_reserved_bytes: u64,
+    decode_reserved_bytes: u64,
+    reclaimable_prefill_bytes: u64,
+    decode_stage_reserve_bytes: u64,
+    static_slots_per_layer: usize,
+    static_vram_bytes: u64,
+    dynamic_slots_per_layer: usize,
+    dynamic_vram_bytes: u64,
+    ram_experts_per_layer: usize,
+    ram_pool_bytes: u64,
+    prefill_headroom_bytes: u64,
+    decode_headroom_bytes: u64,
+    fully_resident: bool,
+
+    /// Hard invariant: both prefill and decode totals fit within `usable_vram_bytes`.
+    pub fn kfdSafe(self: RankExpertBudget) bool {
+        const pf_used = std.math.add(u64, self.prefill_reserved_bytes, self.static_vram_bytes) catch return false;
+        const dyn_plus_stage = std.math.add(u64, self.dynamic_vram_bytes, self.decode_stage_reserve_bytes) catch return false;
+        const dec_fixed = std.math.add(u64, self.decode_reserved_bytes, self.static_vram_bytes) catch return false;
+        const dec_used = std.math.add(u64, dec_fixed, dyn_plus_stage) catch return false;
+        return pf_used <= self.usable_vram_bytes and dec_used <= self.usable_vram_bytes;
+    }
+
+    pub fn effectiveDecodeSlotsPerLayer(self: RankExpertBudget) usize {
+        return @min(self.experts_per_rank, self.static_slots_per_layer + self.dynamic_slots_per_layer);
+    }
+
+    pub fn offloadPct(self: RankExpertBudget) u8 {
+        if (self.experts_per_rank == 0) return 0;
+        const pct = (self.ram_experts_per_layer * 100 + self.experts_per_rank / 2) / self.experts_per_rank;
+        return @intCast(@min(pct, 100));
+    }
+
+    /// Bytes required per dynamic slot across all layers on this rank.
+    pub fn bytesPerDynamicSlotAllLayers(self: RankExpertBudget) u64 {
+        return std.math.mul(u64, @intCast(self.num_layers), self.expert_page_bytes) catch 0;
+    }
+
+    /// Total capacity of the VRAM region shared between prefill scratch and decode dynamic cache.
+    pub fn dynamicRegionCapacityBytes(self: RankExpertBudget) u64 {
+        const non_dyn = std.math.add(u64, self.fixed_non_expert_bytes, self.static_vram_bytes) catch return 0;
+        return self.usable_vram_bytes -| non_dyn;
+    }
+};
+
+/// Automatically sizes static VRAM expert slots, reclaimable decode dynamic slots,
+/// and offloaded host-RAM pool bytes for a single rank across `TP=1/2/4/8`.
+/// Zero manual offload-percentage flags required; never breaches KFD reserve.
+pub fn computeRankExpertBudget(input: RankBudgetInput) OffloadBudgetError!RankExpertBudget {
+    if (!isValidTpWorld(input.tp_world)) return error.UnsupportedTpWorld;
+    if (input.num_layers == 0) return error.InvalidLayerCount;
+    if (input.total_experts == 0) return error.InvalidExpertCount;
+    if (input.expert_page_bytes == 0) return error.InvalidPageBytes;
+    if (input.total_vram_bytes == 0 or input.kfd_safety_reserve_bytes >= input.total_vram_bytes) {
+        return error.InvalidVramBudget;
+    }
+
+    const resolved_ep = try resolveEpWorld(input.total_experts, input.tp_world, input.ep_world);
+    const rank_experts: usize = if (input.experts_per_rank_override > 0)
+        input.experts_per_rank_override
+    else
+        input.total_experts / resolved_ep;
+    if (rank_experts == 0) return error.InvalidExpertCount;
+
+    const usable_vram = input.total_vram_bytes - input.kfd_safety_reserve_bytes;
+    const fixed_non_expert = std.math.add(
+        u64,
+        std.math.add(u64, input.kv_cache_bytes, input.globals_bytes) catch return error.VramBudgetOverflow,
+        input.dense_weights_bytes,
+    ) catch return error.VramBudgetOverflow;
+
+    const prefill_reserved = std.math.add(u64, fixed_non_expert, input.prefill_scratch_bytes) catch return error.VramBudgetOverflow;
+    const decode_reserved = std.math.add(u64, fixed_non_expert, input.decode_scratch_bytes) catch return error.VramBudgetOverflow;
+
+    // Worst-case non-expert floor must fit under usable VRAM in both phases.
+    const peak_reserved = @max(prefill_reserved, decode_reserved);
+    if (peak_reserved > usable_vram) return error.InsufficientVramForMinExperts;
+
+    const layer_slot_bytes = std.math.mul(u64, @intCast(input.num_layers), input.expert_page_bytes) catch return error.VramBudgetOverflow;
+    const static_budget = usable_vram - peak_reserved;
+    const fit_slots_u64 = static_budget / layer_slot_bytes;
+    const static_slots: usize = @intCast(@min(fit_slots_u64, @as(u64, rank_experts)));
+
+    const min_required = @min(input.min_static_slots_per_layer, rank_experts);
+    if (static_slots < min_required) return error.InsufficientVramForMinExperts;
+
+    const static_vram = std.math.mul(u64, @intCast(static_slots), layer_slot_bytes) catch return error.VramBudgetOverflow;
+    const prefill_headroom = usable_vram - (prefill_reserved + static_vram);
+
+    const ram_experts = rank_experts - static_slots;
+    const ram_pool_bytes = std.math.mul(u64, @intCast(ram_experts), layer_slot_bytes) catch return error.VramBudgetOverflow;
+    if (input.host_ram_limit_bytes > 0 and ram_pool_bytes > input.host_ram_limit_bytes) {
+        return error.InsufficientHostRam;
+    }
+
+    const fully_resident = (ram_experts == 0);
+    const reclaimable_prefill = input.prefill_scratch_bytes -| input.decode_scratch_bytes;
+
+    var decode_stage_reserve_bytes: u64 = 0;
+    var dynamic_slots: usize = 0;
+    var dynamic_vram: u64 = 0;
+    var decode_headroom: u64 = usable_vram - (decode_reserved + static_vram);
+
+    if (!fully_resident) {
+        const available_for_decode = usable_vram - (decode_reserved + static_vram);
+        const wanted_stage_slots = @min(input.decode_stage_reserve_slots, ram_experts);
+        const wanted_stage_bytes = std.math.mul(u64, @intCast(wanted_stage_slots), input.expert_page_bytes) catch return error.VramBudgetOverflow;
+        decode_stage_reserve_bytes = @min(available_for_decode, wanted_stage_bytes);
+
+        const dyn_budget = available_for_decode - decode_stage_reserve_bytes;
+        var cand_dyn: usize = @intCast(@min(dyn_budget / layer_slot_bytes, @as(u64, ram_experts)));
+        if (input.max_dynamic_slots_per_layer > 0) {
+            cand_dyn = @min(cand_dyn, input.max_dynamic_slots_per_layer);
+        }
+        dynamic_slots = cand_dyn;
+        dynamic_vram = std.math.mul(u64, @intCast(dynamic_slots), layer_slot_bytes) catch return error.VramBudgetOverflow;
+        decode_headroom = dyn_budget - dynamic_vram;
+    }
+
+    const result = RankExpertBudget{
+        .tp_world = input.tp_world,
+        .ep_world = resolved_ep,
+        .num_layers = input.num_layers,
+        .experts_per_rank = rank_experts,
+        .expert_page_bytes = input.expert_page_bytes,
+        .usable_vram_bytes = usable_vram,
+        .fixed_non_expert_bytes = fixed_non_expert,
+        .prefill_reserved_bytes = prefill_reserved,
+        .decode_reserved_bytes = decode_reserved,
+        .reclaimable_prefill_bytes = reclaimable_prefill,
+        .decode_stage_reserve_bytes = decode_stage_reserve_bytes,
+        .static_slots_per_layer = static_slots,
+        .static_vram_bytes = static_vram,
+        .dynamic_slots_per_layer = dynamic_slots,
+        .dynamic_vram_bytes = dynamic_vram,
+        .ram_experts_per_layer = ram_experts,
+        .ram_pool_bytes = ram_pool_bytes,
+        .prefill_headroom_bytes = prefill_headroom,
+        .decode_headroom_bytes = decode_headroom,
+        .fully_resident = fully_resident,
+    };
+    std.debug.assert(result.kfdSafe());
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Prefill-vs-Decode VRAM Phase Handoff Policy
+// ---------------------------------------------------------------------------
+
+pub const OffloadPhase = enum(u8) {
+    prefill,
+    decode,
+};
+
+pub const PhaseHandoffReason = enum(u8) {
+    steady_state,
+    reclaim_prefill_for_decode,
+    yield_dynamic_for_prefill,
+    mixed_chunk_clamp,
+    fully_resident_noop,
+    insufficient_scratch,
+};
+
+pub const PhaseHandoffInput = struct {
+    current_phase: OffloadPhase,
+    /// True when the upcoming batch carries prefill prompt tokens.
+    has_prefill_tokens: bool,
+    /// Pending prefill token count (0 on pure decode).
+    prefill_tokens: u32 = 0,
+    /// Active decode / speculative verify rows.
+    decode_tokens: u32 = 0,
+    /// True when in-flight prefill staging queues/signals are drained.
+    prefill_banks_idle: bool = true,
+    /// True when in-flight decode/copy work touching dynamic slots is drained.
+    decode_slots_idle: bool = true,
+    /// Current bank generation tag (bumped whenever dynamic slots are invalidated).
+    bank_generation: u64 = 1,
+    /// Upper bound on dynamic slots per layer from `RankExpertBudget`.
+    max_dynamic_slots_per_layer: usize,
+    /// Dynamic slots per layer currently held by decode.
+    active_dynamic_slots_per_layer: usize,
+    /// Required prefill scratch bytes when `has_prefill_tokens == true`.
+    required_prefill_scratch_bytes: u64 = 0,
+    /// Required decode scratch bytes when running decode or mixed batches.
+    decode_scratch_bytes: u64 = 0,
+    /// Total KFD-safe capacity shared between prefill scratch and dynamic cache.
+    dynamic_region_capacity_bytes: u64 = 0,
+    /// Bytes consumed by one dynamic slot across all layers on this rank.
+    bytes_per_dynamic_slot_all_layers: u64 = 0,
+    /// Miss-staging reserve kept unpinned inside the dynamic region during decode.
+    decode_stage_reserve_bytes: u64 = 0,
+};
+
+pub const PhaseHandoffPlan = struct {
+    target_phase: OffloadPhase,
+    reason: PhaseHandoffReason,
+    target_dynamic_slots_per_layer: usize,
+    slots_to_evict_per_layer: usize,
+    slots_to_grant_per_layer: usize,
+    invalidate_dynamic_tags: bool,
+    next_bank_generation: u64,
+    must_drain_before_switch: bool,
+    prefill_scratch_reserved_bytes: u64,
+    decode_scratch_reserved_bytes: u64 = 0,
+    decode_stage_reserved_bytes: u64 = 0,
+    dynamic_slots_bytes: u64,
+    region_headroom_bytes: u64,
+
+    pub fn totalReservedBytes(self: PhaseHandoffPlan) ?u64 {
+        const s0 = std.math.add(u64, self.prefill_scratch_reserved_bytes, self.decode_scratch_reserved_bytes) catch return null;
+        const s1 = std.math.add(u64, s0, self.decode_stage_reserved_bytes) catch return null;
+        return std.math.add(u64, s1, self.dynamic_slots_bytes) catch return null;
+    }
+
+    pub fn withinCapacity(self: PhaseHandoffPlan, capacity_bytes: u64) bool {
+        const total = self.totalReservedBytes() orelse return false;
+        return total <= capacity_bytes;
+    }
+};
+
+inline fn nextBankGeneration(gen: u64) u64 {
+    const bumped = gen +% 1;
+    return if (bumped == 0) 1 else bumped;
+}
+
+/// Computes a KFD-safe phase handoff between prefill scratch and decode dynamic
+/// expert cache slots. Guarantees `plan.withinCapacity(input.dynamic_region_capacity_bytes)`.
+pub fn planPhaseHandoff(input: PhaseHandoffInput) PhaseHandoffPlan {
+    const cap = input.dynamic_region_capacity_bytes;
+    const slot_bytes = input.bytes_per_dynamic_slot_all_layers;
+    const cur_active = input.active_dynamic_slots_per_layer;
+    const cur_gen = if (input.bank_generation == 0) @as(u64, 1) else input.bank_generation;
+    const wants_prefill = input.has_prefill_tokens or input.prefill_tokens > 0;
+    const no_dynamic = (input.max_dynamic_slots_per_layer == 0 or slot_bytes == 0);
+
+    if (wants_prefill) {
+        const is_mixed = input.decode_tokens > 0;
+        const prefill_reserved = @min(cap, input.required_prefill_scratch_bytes);
+        if (input.required_prefill_scratch_bytes > cap) {
+            // Signal chunk split without ever breaching KFD reserve.
+            return .{
+                .target_phase = .prefill,
+                .reason = .insufficient_scratch,
+                .target_dynamic_slots_per_layer = 0,
+                .slots_to_evict_per_layer = cur_active,
+                .slots_to_grant_per_layer = 0,
+                .invalidate_dynamic_tags = cur_active > 0,
+                .next_bank_generation = if (cur_active > 0) nextBankGeneration(cur_gen) else cur_gen,
+                .must_drain_before_switch = (cur_active > 0) and !input.decode_slots_idle,
+                .prefill_scratch_reserved_bytes = prefill_reserved,
+                .decode_scratch_reserved_bytes = 0,
+                .decode_stage_reserved_bytes = 0,
+                .dynamic_slots_bytes = 0,
+                .region_headroom_bytes = 0,
+            };
+        }
+
+        const leftover = cap - input.required_prefill_scratch_bytes;
+        var target_dyn: usize = 0;
+        var decode_reserved: u64 = 0;
+        var stage_reserved: u64 = 0;
+        var reason: PhaseHandoffReason = if (no_dynamic and cur_active == 0 and input.decode_stage_reserve_bytes == 0)
+            .fully_resident_noop
+        else if (cur_active > 0 or input.current_phase == .decode)
+            .yield_dynamic_for_prefill
+        else
+            .steady_state;
+
+        // Pure prefill always reclaims the full dynamic pool (matches #444 safety rule).
+        // Mixed prefill+decode must reserve prefill scratch, decode scratch, AND the
+        // decode miss-staging reserve even when zero dynamic cache slots are configured.
+        if (is_mixed) {
+            const mixed_floor_opt = std.math.add(u64, input.decode_scratch_bytes, input.decode_stage_reserve_bytes) catch null;
+            if (mixed_floor_opt == null or mixed_floor_opt.? > leftover) {
+                decode_reserved = @min(leftover, input.decode_scratch_bytes);
+                stage_reserved = @min(leftover - decode_reserved, input.decode_stage_reserve_bytes);
+                return .{
+                    .target_phase = .prefill,
+                    .reason = .insufficient_scratch,
+                    .target_dynamic_slots_per_layer = 0,
+                    .slots_to_evict_per_layer = cur_active,
+                    .slots_to_grant_per_layer = 0,
+                    .invalidate_dynamic_tags = cur_active > 0,
+                    .next_bank_generation = if (cur_active > 0) nextBankGeneration(cur_gen) else cur_gen,
+                    .must_drain_before_switch = (cur_active > 0) and !input.decode_slots_idle,
+                    .prefill_scratch_reserved_bytes = input.required_prefill_scratch_bytes,
+                    .decode_scratch_reserved_bytes = decode_reserved,
+                    .decode_stage_reserved_bytes = stage_reserved,
+                    .dynamic_slots_bytes = 0,
+                    .region_headroom_bytes = leftover - decode_reserved - stage_reserved,
+                };
+            }
+            decode_reserved = input.decode_scratch_bytes;
+            stage_reserved = input.decode_stage_reserve_bytes;
+            const avail_mixed = leftover - mixed_floor_opt.?;
+            if (!no_dynamic) {
+                target_dyn = @intCast(@min(avail_mixed / slot_bytes, @as(u64, input.max_dynamic_slots_per_layer)));
+                if (target_dyn != cur_active or input.current_phase == .decode) {
+                    reason = .mixed_chunk_clamp;
+                }
+            }
+        }
+
+        const dyn_avail = leftover - decode_reserved - stage_reserved;
+        const dyn_bytes = if (no_dynamic) 0 else (std.math.mul(u64, @intCast(target_dyn), slot_bytes) catch 0);
+        const clamped_dyn = if (!no_dynamic and dyn_bytes <= dyn_avail) target_dyn else 0;
+        const final_dyn_bytes = if (no_dynamic) 0 else (std.math.mul(u64, @intCast(clamped_dyn), slot_bytes) catch 0);
+        const evict = cur_active -| clamped_dyn;
+        const grant = clamped_dyn -| cur_active;
+        const invalidate = evict > 0;
+        return .{
+            .target_phase = .prefill,
+            .reason = reason,
+            .target_dynamic_slots_per_layer = clamped_dyn,
+            .slots_to_evict_per_layer = evict,
+            .slots_to_grant_per_layer = grant,
+            .invalidate_dynamic_tags = invalidate,
+            .next_bank_generation = if (invalidate) nextBankGeneration(cur_gen) else cur_gen,
+            .must_drain_before_switch = (evict > 0) and !input.decode_slots_idle,
+            .prefill_scratch_reserved_bytes = input.required_prefill_scratch_bytes,
+            .decode_scratch_reserved_bytes = decode_reserved,
+            .decode_stage_reserved_bytes = stage_reserved,
+            .dynamic_slots_bytes = final_dyn_bytes,
+            .region_headroom_bytes = dyn_avail - final_dyn_bytes,
+        };
+    }
+
+    // Pure decode: always hold prefill phase while prefill banks are busy, even when
+    // dynamic slot capacity is zero (prefill and decode scratch still share `cap`).
+    if (input.current_phase == .prefill and !input.prefill_banks_idle) {
+        const held_scratch = @min(cap, input.required_prefill_scratch_bytes);
+        return .{
+            .target_phase = .prefill,
+            .reason = .reclaim_prefill_for_decode,
+            .target_dynamic_slots_per_layer = 0,
+            .slots_to_evict_per_layer = cur_active,
+            .slots_to_grant_per_layer = 0,
+            .invalidate_dynamic_tags = cur_active > 0,
+            .next_bank_generation = if (cur_active > 0) nextBankGeneration(cur_gen) else cur_gen,
+            .must_drain_before_switch = true,
+            .prefill_scratch_reserved_bytes = held_scratch,
+            .decode_scratch_reserved_bytes = 0,
+            .decode_stage_reserved_bytes = 0,
+            .dynamic_slots_bytes = 0,
+            .region_headroom_bytes = cap - held_scratch,
+        };
+    }
+
+    // Validate required decode scratch + staging reserve before truncating so callers
+    // never mistake an infeasible plan for `steady_state` or `fully_resident_noop`.
+    const reserved_decode = @min(cap, input.decode_scratch_bytes);
+    const rem_after_decode = cap - reserved_decode;
+    const reserved_stage = @min(rem_after_decode, input.decode_stage_reserve_bytes);
+    const decode_floor_opt = std.math.add(u64, input.decode_scratch_bytes, input.decode_stage_reserve_bytes) catch null;
+    if (decode_floor_opt == null or decode_floor_opt.? > cap) {
+        return .{
+            .target_phase = .decode,
+            .reason = .insufficient_scratch,
+            .target_dynamic_slots_per_layer = 0,
+            .slots_to_evict_per_layer = cur_active,
+            .slots_to_grant_per_layer = 0,
+            .invalidate_dynamic_tags = cur_active > 0,
+            .next_bank_generation = if (cur_active > 0) nextBankGeneration(cur_gen) else cur_gen,
+            .must_drain_before_switch = (cur_active > 0) and !input.decode_slots_idle,
+            .prefill_scratch_reserved_bytes = 0,
+            .decode_scratch_reserved_bytes = reserved_decode,
+            .decode_stage_reserved_bytes = reserved_stage,
+            .dynamic_slots_bytes = 0,
+            .region_headroom_bytes = rem_after_decode - reserved_stage,
+        };
+    }
+
+    const avail_dyn = rem_after_decode - reserved_stage;
+    const target_dyn: usize = if (no_dynamic)
+        0
+    else
+        @intCast(@min(avail_dyn / slot_bytes, @as(u64, input.max_dynamic_slots_per_layer)));
+    const dyn_bytes = if (no_dynamic) 0 else (std.math.mul(u64, @intCast(target_dyn), slot_bytes) catch 0);
+    const evict = cur_active -| target_dyn;
+    const grant = target_dyn -| cur_active;
+    const invalidate = evict > 0;
+    const reason: PhaseHandoffReason = if (no_dynamic and cur_active == 0 and input.decode_stage_reserve_bytes == 0)
+        .fully_resident_noop
+    else if (input.current_phase == .prefill or grant > 0)
+        .reclaim_prefill_for_decode
+    else if (evict > 0)
+        .yield_dynamic_for_prefill
+    else
+        .steady_state;
+
+    return .{
+        .target_phase = .decode,
+        .reason = reason,
+        .target_dynamic_slots_per_layer = target_dyn,
+        .slots_to_evict_per_layer = evict,
+        .slots_to_grant_per_layer = grant,
+        .invalidate_dynamic_tags = invalidate,
+        .next_bank_generation = if (invalidate) nextBankGeneration(cur_gen) else cur_gen,
+        .must_drain_before_switch = (evict > 0) and !input.decode_slots_idle,
+        .prefill_scratch_reserved_bytes = 0,
+        .decode_scratch_reserved_bytes = reserved_decode,
+        .decode_stage_reserved_bytes = reserved_stage,
+        .dynamic_slots_bytes = dyn_bytes,
+        .region_headroom_bytes = avail_dyn - dyn_bytes,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// NUMA / PCIe Switch-Locality Placement Hints for Host-RAM Expert Pools
+// ---------------------------------------------------------------------------
+
+pub const RamPoolAffinityMode = enum(u8) {
+    /// Pin the rank's host-RAM expert pool to the GPU's exact local NUMA node.
+    node_local,
+    /// Interleave / OS default when NUMA metadata is missing or a node lacks capacity.
+    interleaved_fallback,
+    /// Single-socket / UMA host: no cross-socket UPI/xGMI penalty.
+    uma_or_single_socket,
+};
+
+pub const RankTopoInput = struct {
+    tp_rank: u32,
+    numa_node: i32 = -1,
+    pcie_switch_id: u64 = 0,
+    pcie_root_port_id: u64 = 0,
+    ram_pool_bytes: u64,
+    /// Optional known free RAM on this rank's local NUMA node (`0` => unknown / unbounded).
+    local_node_free_bytes: u64 = 0,
+};
+
+pub const SwitchDomainTag = enum(u2) {
+    switch_id,
+    root_port,
+    peer_rank,
+};
+
+pub const SwitchDomainKey = struct {
+    tag: SwitchDomainTag,
+    id: u64,
+
+    pub fn fromRank(r: RankTopoInput) SwitchDomainKey {
+        if (r.pcie_switch_id != 0) return .{ .tag = .switch_id, .id = r.pcie_switch_id };
+        if (r.pcie_root_port_id != 0) return .{ .tag = .root_port, .id = r.pcie_root_port_id };
+        return .{ .tag = .peer_rank, .id = r.tp_rank };
+    }
+
+    pub fn eql(a: SwitchDomainKey, b: SwitchDomainKey) bool {
+        return a.tag == b.tag and a.id == b.id;
+    }
+};
+
+pub const RamPoolPlacementHint = struct {
+    tp_rank: u32,
+    preferred_numa_node: i32,
+    /// Domain namespace (`switch_id`, `root_port`, or `peer_rank`) preserving
+    /// separation when numeric IDs collide across topology levels.
+    switch_domain_tag: SwitchDomainTag,
+    switch_domain_id: u64,
+    ranks_sharing_numa_node: u32,
+    ranks_sharing_switch: u32,
+    avoids_cross_socket: bool,
+    affinity_mode: RamPoolAffinityMode,
+    switch_bw_share_pct: u8,
+
+    pub fn switchDomainKey(self: RamPoolPlacementHint) SwitchDomainKey {
+        return .{ .tag = self.switch_domain_tag, .id = self.switch_domain_id };
+    }
+};
+
+pub const LocalityPlanError = error{
+    OutputBufferTooSmall,
+    TooManyRanks,
+};
+
+/// Computes zero-allocation NUMA and PCIe-switch locality hints for offloaded
+/// host-RAM expert pools (e.g. `~190 GiB` split across dual-socket `TP=2` ranks).
+/// Avoids cross-socket UPI bottlenecks when NUMA metadata and capacity allow.
+pub fn planRamPoolLocality(
+    ranks: []const RankTopoInput,
+    out_hints: []RamPoolPlacementHint,
+) LocalityPlanError!usize {
+    if (out_hints.len < ranks.len) return error.OutputBufferTooSmall;
+    if (ranks.len > DEFAULT_MAX_TOPOLOGY_RANKS) return error.TooManyRanks;
+    if (ranks.len == 0) return 0;
+
+    // Count distinct valid NUMA nodes and track greedy per-node capacity commitments.
+    var seen_nodes: [DEFAULT_MAX_TOPOLOGY_RANKS]i32 = undefined;
+    var node_committed: [DEFAULT_MAX_TOPOLOGY_RANKS]u64 = @splat(0);
+    var node_count: usize = 0;
+
+    for (ranks) |r| {
+        if (r.numa_node < 0) continue;
+        var found = false;
+        for (seen_nodes[0..node_count]) |nn| {
+            if (nn == r.numa_node) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            seen_nodes[node_count] = r.numa_node;
+            node_count += 1;
+        }
+    }
+
+    for (ranks, 0..) |r, i| {
+        const sw_key = SwitchDomainKey.fromRank(r);
+        var share_sw: u32 = 0;
+        var share_numa: u32 = 0;
+        for (ranks) |other| {
+            if (SwitchDomainKey.fromRank(other).eql(sw_key)) share_sw += 1;
+            if (r.numa_node >= 0 and other.numa_node == r.numa_node) share_numa += 1;
+        }
+        if (share_sw == 0) share_sw = 1;
+        const bw_pct: u8 = @intCast(@max(@as(u32, 1), 100 / share_sw));
+
+        var mode: RamPoolAffinityMode = .interleaved_fallback;
+        var preferred_node: i32 = -1;
+        var avoids_cross_socket = false;
+
+        if (r.numa_node >= 0) {
+            var n_idx: usize = 0;
+            while (n_idx < node_count) : (n_idx += 1) {
+                if (seen_nodes[n_idx] == r.numa_node) break;
+            }
+            const next_commit = std.math.add(u64, node_committed[n_idx], r.ram_pool_bytes) catch std.math.maxInt(u64);
+            const fits_node = (r.local_node_free_bytes == 0) or (next_commit <= r.local_node_free_bytes);
+            if (fits_node) {
+                node_committed[n_idx] = next_commit;
+                preferred_node = r.numa_node;
+                avoids_cross_socket = true;
+                mode = if (node_count <= 1) .uma_or_single_socket else .node_local;
+            } else {
+                mode = .interleaved_fallback;
+                preferred_node = -1;
+                avoids_cross_socket = false;
+            }
+        }
+
+        out_hints[i] = .{
+            .tp_rank = r.tp_rank,
+            .preferred_numa_node = preferred_node,
+            .switch_domain_tag = sw_key.tag,
+            .switch_domain_id = sw_key.id,
+            .ranks_sharing_numa_node = share_numa,
+            .ranks_sharing_switch = share_sw,
+            .avoids_cross_socket = avoids_cross_socket,
+            .affinity_mode = mode,
+            .switch_bw_share_pct = bw_pct,
+        };
+    }
+
+    return ranks.len;
+}
+
+// ---------------------------------------------------------------------------
+// Online Self-Tuning Offload Controller
+// ---------------------------------------------------------------------------
+
+pub const PromotionAction = enum(u8) {
+    fill_free,
+    evict_and_promote,
+};
+
+pub const PromotionDecision = struct {
+    action: PromotionAction,
+    slot_idx: u16,
+    expert_id: u32,
+    evicted_expert_id: u32 = std.math.maxInt(u32),
+    h2d_bytes: u64,
+    candidate_score: u32,
+    victim_score: u32 = 0,
+};
+
+/// Per-step PCIe byte-budget and concurrency pacing compatible with `sched/pcie_pacer.zig`.
+pub const StepPacing = struct {
+    /// Maximum dynamic slot promotions allowed for this layer call.
+    max_promotions: usize = DEFAULT_MAX_DYNAMIC_SLOTS,
+    /// Optional remaining H2D byte budget from `PciePacer` (`null` = uncapped, `0` = throttled/wait).
+    max_h2d_bytes: ?u64 = null,
+};
+
+pub const SelfTuneConfig = struct {
+    /// Per-step EWMA decay factor in Q16 (`1..65536`, default `15/16 = 61440`).
+    ewma_decay_q16: u32 = DEFAULT_EWMA_DECAY_Q16,
+    /// Recency bonus added to effective score when hit within `recency_horizon_steps`.
+    recency_bonus: u32 = EWMA_UNIT / 2,
+    /// Step horizon for the recency bonus (`0` disables recency bonus).
+    recency_horizon_steps: u32 = 8,
+    /// Minimum cold misses required before evicting an occupied dynamic slot.
+    min_cold_hits: u8 = 2,
+    /// Expire stale cold hits older than this many steps (`0` disables expiration).
+    max_hit_age_steps: u32 = 64,
+    /// Minimum steps a newly loaded dynamic slot must stay resident before eviction.
+    min_residency_steps: u32 = 8,
+    /// Minimum EWMA score advantage over victim required to evict an occupied slot.
+    promote_margin: u32 = EWMA_UNIT / 2,
+};
+
+pub const SelfTuneTelemetry = struct {
+    decode_calls: u64 = 0,
+    hits_static: u64 = 0,
+    hits_dynamic: u64 = 0,
+    misses_cold: u64 = 0,
+    fills_free: u64 = 0,
+    promotions_evict: u64 = 0,
+    blocked_hysteresis: u64 = 0,
+    blocked_min_residency: u64 = 0,
+    blocked_margin: u64 = 0,
+    blocked_pcie_budget: u64 = 0,
+    blocked_no_victim: u64 = 0,
+    blocked_prefill_phase: u64 = 0,
+    h2d_bytes_planned: u64 = 0,
+    phase_switches: u64 = 0,
+    phase_invalidations: u64 = 0,
+
+    pub fn hitRate(self: SelfTuneTelemetry) f64 {
+        const hits = self.hits_static +| self.hits_dynamic;
+        const total = hits +| self.misses_cold;
+        if (total == 0) return 0.0;
+        return @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(total));
+    }
+
+    pub fn dynamicHitRateAmongCold(self: SelfTuneTelemetry) f64 {
+        const total = self.hits_dynamic +| self.misses_cold;
+        if (total == 0) return 0.0;
+        return @as(f64, @floatFromInt(self.hits_dynamic)) / @as(f64, @floatFromInt(total));
+    }
+};
+
+/// Overflow-proof Q16 binary exponentiation decay: `score * (decay_q16 / 65536)^steps`.
+fn applyDecayQ16(score: u32, steps: u32, decay_q16: u32) u32 {
+    if (score == 0 or steps == 0) return score;
+    if (decay_q16 == 0) return 0;
+    if (decay_q16 >= 65536) return score;
+    var mult: u64 = 65536;
+    var base: u64 = decay_q16;
+    var e: u32 = steps;
+    while (e > 0) : (e >>= 1) {
+        if ((e & 1) != 0) mult = (mult * base) >> 16;
+        if (e > 1) base = (base * base) >> 16;
+        if (mult == 0) return 0;
+    }
+    return @intCast((@as(u64, score) * mult) >> 16);
+}
+
+/// Zero-allocation, zero-env-var self-tuning MoE offload controller.
+/// Tracks per-layer EWMA frequency + recency decay, `ColdHitTable` hysteresis,
+/// thrash protection, PCIe byte pacing, and prefill/decode phase handoffs.
+pub fn SelfTuningOffloadControllerType(
+    comptime max_layers: usize,
+    comptime max_experts: usize,
+    comptime max_dynamic_slots: usize,
+) type {
+    comptime {
+        if (max_layers == 0) @compileError("SelfTuningOffloadControllerType requires max_layers >= 1");
+        if (max_experts == 0 or max_experts > std.math.maxInt(u16)) {
+            @compileError("SelfTuningOffloadControllerType requires 1 <= max_experts <= 65535");
+        }
+        if (max_dynamic_slots == 0 or max_dynamic_slots > std.math.maxInt(u16)) {
+            @compileError("SelfTuningOffloadControllerType requires 1 <= max_dynamic_slots <= 65535");
+        }
+    }
+
+    const mask_words = (max_experts + 63) / 64;
+
+    return struct {
+        const Self = @This();
+        pub const MAX_LAYERS = max_layers;
+        pub const MAX_EXPERTS = max_experts;
+        pub const MAX_DYNAMIC_SLOTS = max_dynamic_slots;
+        pub const Table = ColdHitTableType(max_layers, max_experts);
+
+        cfg: SelfTuneConfig,
+        budget: RankExpertBudget,
+        phase: OffloadPhase = .prefill,
+        mixed_dynamic_granted: bool = false,
+        bank_generation: u64 = 1,
+        active_dynamic_slots: usize = 0,
+        max_dynamic_slots_eff: usize = 0,
+
+        ewma_score: [max_layers][max_experts]u32 = undefined,
+        last_hit_step: [max_layers][max_experts]u32 = undefined,
+        static_mask: [max_layers][mask_words]u64 = undefined,
+        dynamic_mask: [max_layers][mask_words]u64 = undefined,
+        slot_eid: [max_layers][max_dynamic_slots]u16 = undefined,
+        slot_valid: [max_layers][max_dynamic_slots]bool = undefined,
+        slot_loaded_step: [max_layers][max_dynamic_slots]u32 = undefined,
+
+        cold_hits: Table = undefined,
+        telemetry: SelfTuneTelemetry = .{},
+
+        pub fn initInPlace(self: *Self, cfg: SelfTuneConfig, budget: RankExpertBudget) OffloadBudgetError!void {
+            if (budget.num_layers == 0 or budget.num_layers > max_layers) return error.InvalidLayerCount;
+            if (budget.experts_per_rank == 0 or budget.experts_per_rank > max_experts) return error.InvalidExpertCount;
+            if (budget.expert_page_bytes == 0) return error.InvalidPageBytes;
+            if (cfg.ewma_decay_q16 == 0 or cfg.ewma_decay_q16 > 65536) return error.InvalidDecayConfig;
+            if (!budget.kfdSafe()) return error.InvalidVramBudget;
+
+            self.cfg = cfg;
+            self.budget = budget;
+            self.max_dynamic_slots_eff = @min(budget.dynamic_slots_per_layer, max_dynamic_slots);
+            self.cold_hits.initInPlace(.{
+                .num_layers = budget.num_layers,
+                .num_experts = budget.experts_per_rank,
+                .min_cold_hits = @max(@as(u8, 1), cfg.min_cold_hits),
+                .max_hit_age_steps = cfg.max_hit_age_steps,
+                .decay_on_promote = true,
+            }) catch |err| return switch (err) {
+                error.InvalidLayerCount => error.InvalidLayerCount,
+                error.InvalidExpertCount => error.InvalidExpertCount,
+            };
+            self.reset();
+        }
+
+        pub fn reset(self: *Self) void {
+            self.phase = .prefill;
+            self.mixed_dynamic_granted = false;
+            self.bank_generation = 1;
+            self.active_dynamic_slots = 0;
+            for (0..self.budget.num_layers) |l| {
+                @memset(self.ewma_score[l][0..self.budget.experts_per_rank], 0);
+                @memset(self.last_hit_step[l][0..self.budget.experts_per_rank], 0);
+                @memset(&self.static_mask[l], 0);
+                @memset(&self.dynamic_mask[l], 0);
+                @memset(&self.slot_eid[l], 0);
+                @memset(&self.slot_valid[l], false);
+                @memset(&self.slot_loaded_step[l], 0);
+            }
+            self.cold_hits.resetAll();
+            self.telemetry = .{};
+        }
+
+        pub fn resetTelemetry(self: *Self) void {
+            self.telemetry = .{};
+        }
+
+        pub fn snapshotTelemetry(self: *const Self) SelfTuneTelemetry {
+            return self.telemetry;
+        }
+
+        /// Assigns or clears static permanent VRAM residency for `(layer, eid)`.
+        /// Removes `eid` from any dynamic slot to keep static/dynamic sets disjoint.
+        pub fn setStaticExpert(self: *Self, layer: usize, eid: usize, is_static: bool) void {
+            if (layer >= self.budget.num_layers or eid >= self.budget.experts_per_rank) return;
+            if (is_static) {
+                setBit(&self.static_mask[layer], eid);
+                if (isBitSet(&self.dynamic_mask[layer], eid)) {
+                    clearBit(&self.dynamic_mask[layer], eid);
+                    for (0..max_dynamic_slots) |s| {
+                        if (self.slot_valid[layer][s] and self.slot_eid[layer][s] == eid) {
+                            self.slot_valid[layer][s] = false;
+                            self.slot_eid[layer][s] = 0;
+                            self.slot_loaded_step[layer][s] = 0;
+                        }
+                    }
+                }
+                self.cold_hits.resetExpert(layer, eid);
+            } else {
+                clearBit(&self.static_mask[layer], eid);
+            }
+        }
+
+        /// Sets all static experts for `layer` from a packed `u64` bitset.
+        pub fn setStaticMask(self: *Self, layer: usize, mask: []const u64) void {
+            if (layer >= self.budget.num_layers) return;
+            for (0..self.budget.experts_per_rank) |eid| {
+                self.setStaticExpert(layer, eid, isBitSet(mask, eid));
+            }
+        }
+
+        pub inline fn isStatic(self: *const Self, layer: usize, eid: usize) bool {
+            if (layer >= self.budget.num_layers or eid >= self.budget.experts_per_rank) return false;
+            return isBitSet(&self.static_mask[layer], eid);
+        }
+
+        pub inline fn isDynamic(self: *const Self, layer: usize, eid: usize) bool {
+            if (layer >= self.budget.num_layers or eid >= self.budget.experts_per_rank) return false;
+            return isBitSet(&self.dynamic_mask[layer], eid);
+        }
+
+        pub inline fn isResident(self: *const Self, layer: usize, eid: usize) bool {
+            return self.isStatic(layer, eid) or self.isDynamic(layer, eid);
+        }
+
+        pub fn dynamicSlotCount(self: *const Self, layer: usize) usize {
+            if (layer >= self.budget.num_layers) return 0;
+            var n: usize = 0;
+            for (0..self.active_dynamic_slots) |s| {
+                if (self.slot_valid[layer][s]) n += 1;
+            }
+            return n;
+        }
+
+        /// Decayed EWMA frequency plus optional recency bonus at `step_id`.
+        pub fn effectiveHotness(self: *const Self, layer: usize, eid: usize, step_id: u32) u32 {
+            if (layer >= self.budget.num_layers or eid >= self.budget.experts_per_rank) return 0;
+            const raw = self.ewma_score[layer][eid];
+            if (raw == 0) return 0;
+            const prev = self.last_hit_step[layer][eid];
+            const dt = if (step_id >= prev) step_id - prev else 0;
+            const decayed = applyDecayQ16(raw, dt, self.cfg.ewma_decay_q16);
+            if (self.cfg.recency_horizon_steps > 0 and dt < self.cfg.recency_horizon_steps) {
+                return decayed +| self.cfg.recency_bonus;
+            }
+            return decayed;
+        }
+
+        fn recordRoutingHit(self: *Self, layer: usize, eid: usize, step_id: u32) void {
+            const prev_score = self.ewma_score[layer][eid];
+            const decayed = if (prev_score == 0)
+                0
+            else blk: {
+                const prev_step = self.last_hit_step[layer][eid];
+                const dt = if (step_id >= prev_step) step_id - prev_step else 0;
+                break :blk applyDecayQ16(prev_score, dt, self.cfg.ewma_decay_q16);
+            };
+            self.ewma_score[layer][eid] = decayed +| EWMA_UNIT;
+            self.last_hit_step[layer][eid] = step_id;
+        }
+
+        /// Helper invoking `planPhaseHandoff` against this controller's live state and budget.
+        pub fn planPhaseHandoffFromState(
+            self: *const Self,
+            has_prefill_tokens: bool,
+            prefill_tokens: u32,
+            decode_tokens: u32,
+            prefill_banks_idle: bool,
+            decode_slots_idle: bool,
+        ) PhaseHandoffPlan {
+            const prefill_scratch = self.budget.prefill_reserved_bytes -| self.budget.fixed_non_expert_bytes;
+            const decode_scratch = self.budget.decode_reserved_bytes -| self.budget.fixed_non_expert_bytes;
+            return planPhaseHandoff(.{
+                .current_phase = self.phase,
+                .has_prefill_tokens = has_prefill_tokens,
+                .prefill_tokens = prefill_tokens,
+                .decode_tokens = decode_tokens,
+                .prefill_banks_idle = prefill_banks_idle,
+                .decode_slots_idle = decode_slots_idle,
+                .bank_generation = self.bank_generation,
+                .max_dynamic_slots_per_layer = self.max_dynamic_slots_eff,
+                .active_dynamic_slots_per_layer = self.active_dynamic_slots,
+                .required_prefill_scratch_bytes = prefill_scratch,
+                .decode_scratch_bytes = decode_scratch,
+                .dynamic_region_capacity_bytes = self.budget.dynamicRegionCapacityBytes(),
+                .bytes_per_dynamic_slot_all_layers = self.budget.bytesPerDynamicSlotAllLayers(),
+                .decode_stage_reserve_bytes = self.budget.decode_stage_reserve_bytes,
+            });
+        }
+
+        fn invalidateAllDynamicSlots(self: *Self) void {
+            for (0..self.budget.num_layers) |l| {
+                @memset(&self.dynamic_mask[l], 0);
+                @memset(&self.slot_eid[l], 0);
+                @memset(&self.slot_valid[l], false);
+                @memset(&self.slot_loaded_step[l], 0);
+            }
+            self.cold_hits.resetAll();
+        }
+
+        /// Applies a `PhaseHandoffPlan`. Preserves static masks and EWMA heat
+        /// across prefill/decode transitions so decode resumes warm after prefill.
+        pub fn applyPhaseHandoff(self: *Self, plan: PhaseHandoffPlan) void {
+            const prev_phase = self.phase;
+            const prev_active = self.active_dynamic_slots;
+            const next_active = @min(plan.target_dynamic_slots_per_layer, self.max_dynamic_slots_eff);
+
+            self.phase = plan.target_phase;
+            self.active_dynamic_slots = next_active;
+            self.mixed_dynamic_granted = (plan.target_phase == .prefill and next_active > 0);
+            if (prev_phase != plan.target_phase) {
+                self.telemetry.phase_switches +|= 1;
+            }
+
+            if (plan.invalidate_dynamic_tags) {
+                self.invalidateAllDynamicSlots();
+                self.bank_generation = if (plan.next_bank_generation == 0)
+                    nextBankGeneration(self.bank_generation)
+                else
+                    plan.next_bank_generation;
+                self.telemetry.phase_invalidations +|= 1;
+            } else if (next_active < prev_active) {
+                for (0..self.budget.num_layers) |l| {
+                    for (next_active..prev_active) |s| {
+                        if (self.slot_valid[l][s]) {
+                            clearBit(&self.dynamic_mask[l], self.slot_eid[l][s]);
+                            self.slot_valid[l][s] = false;
+                            self.slot_eid[l][s] = 0;
+                            self.slot_loaded_step[l][s] = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Evaluates one decode (or mixed-phase) routing batch for `layer`.
+        /// - Updates EWMA hotness and recency for every unique routed expert.
+        /// - Protects active hits in this step from eviction.
+        /// - Fills free dynamic slots immediately; gates eviction behind
+        ///   `min_residency_steps`, `ColdHitTable` hysteresis, `promote_margin`,
+        ///   and PCIe byte-budget pacing.
+        /// - Returns the number of `PromotionDecision` entries written to `out_decisions`.
+        pub fn evaluateDecodeStep(
+            self: *Self,
+            layer: usize,
+            step_id: u32,
+            routed_experts: []const u32,
+            pacing: StepPacing,
+            out_decisions: []PromotionDecision,
+        ) usize {
+            if (layer >= self.budget.num_layers) return 0;
+            self.telemetry.decode_calls +|= 1;
+
+            var seen_mask: [mask_words]u64 = @splat(0);
+            var active_slot: [max_dynamic_slots]bool = @splat(false);
+            var misses_buf: [max_experts]u16 = undefined;
+            var misses_len: usize = 0;
+
+            // Pass 1: deduplicate, update EWMA heat, classify hits vs misses, and
+            // pin dynamic slots hit in the current step so they cannot be evicted.
+            for (routed_experts) |eid_u32| {
+                const eid: usize = @intCast(eid_u32);
+                if (eid >= self.budget.experts_per_rank) continue;
+                if (isBitSet(&seen_mask, eid)) continue;
+                setBit(&seen_mask, eid);
+
+                self.recordRoutingHit(layer, eid, step_id);
+
+                if (isBitSet(&self.static_mask[layer], eid)) {
+                    self.telemetry.hits_static +|= 1;
+                    continue;
+                }
+                if (isBitSet(&self.dynamic_mask[layer], eid)) {
+                    self.telemetry.hits_dynamic +|= 1;
+                    for (0..self.active_dynamic_slots) |s| {
+                        if (self.slot_valid[layer][s] and self.slot_eid[layer][s] == eid) {
+                            active_slot[s] = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                self.telemetry.misses_cold +|= 1;
+                misses_buf[misses_len] = @intCast(eid);
+                misses_len += 1;
+            }
+
+            if (misses_len == 0) return 0;
+            const can_promote = (self.active_dynamic_slots > 0) and
+                (self.phase == .decode or self.mixed_dynamic_granted);
+            if (!can_promote) {
+                self.telemetry.blocked_prefill_phase +|= misses_len;
+                return 0;
+            }
+
+            const emit_cap = @min(out_decisions.len, pacing.max_promotions);
+            var emitted: usize = 0;
+            var bytes_used: u64 = 0;
+            const page_bytes = self.budget.expert_page_bytes;
+
+            // Pass 2: admit misses into free slots or evict coldest eligible victim.
+            for (misses_buf[0..misses_len]) |eid_u16| {
+                const eid: usize = eid_u16;
+                if (emitted >= emit_cap) break;
+
+                if (pacing.max_h2d_bytes) |cap_bytes| {
+                    const next_bytes = std.math.add(u64, bytes_used, page_bytes) catch {
+                        self.telemetry.blocked_pcie_budget +|= 1;
+                        continue;
+                    };
+                    if (next_bytes > cap_bytes) {
+                        self.telemetry.blocked_pcie_budget +|= 1;
+                        continue;
+                    }
+                }
+
+                // Prefer any unoccupied dynamic slot (zero eviction cost).
+                var free_slot: ?usize = null;
+                for (0..self.active_dynamic_slots) |s| {
+                    if (!self.slot_valid[layer][s]) {
+                        free_slot = s;
+                        break;
+                    }
+                }
+
+                const cand_score = self.effectiveHotness(layer, eid, step_id);
+
+                if (free_slot) |s| {
+                    self.slot_valid[layer][s] = true;
+                    self.slot_eid[layer][s] = eid_u16;
+                    self.slot_loaded_step[layer][s] = step_id;
+                    active_slot[s] = true;
+                    setBit(&self.dynamic_mask[layer], eid);
+                    self.cold_hits.resetExpert(layer, eid);
+
+                    out_decisions[emitted] = .{
+                        .action = .fill_free,
+                        .slot_idx = @intCast(s),
+                        .expert_id = eid_u16,
+                        .h2d_bytes = page_bytes,
+                        .candidate_score = cand_score,
+                    };
+                    emitted += 1;
+                    bytes_used +|= page_bytes;
+                    self.telemetry.fills_free +|= 1;
+                    self.telemetry.h2d_bytes_planned +|= page_bytes;
+                    continue;
+                }
+
+                // Find coldest eligible victim (skipping active-step hits and slots still
+                // inside `min_residency_steps`).
+                var victim_slot: ?usize = null;
+                var victim_score: u32 = std.math.maxInt(u32);
+                var victim_last_step: u32 = std.math.maxInt(u32);
+                var saw_min_residency_block = false;
+
+                for (0..self.active_dynamic_slots) |s| {
+                    if (!self.slot_valid[layer][s] or active_slot[s]) continue;
+                    const loaded = self.slot_loaded_step[layer][s];
+                    const age = if (step_id >= loaded) step_id - loaded else 0;
+                    if (age < self.cfg.min_residency_steps) {
+                        saw_min_residency_block = true;
+                        continue;
+                    }
+                    const v_eid: usize = self.slot_eid[layer][s];
+                    const v_score = self.effectiveHotness(layer, v_eid, step_id);
+                    const v_last = self.last_hit_step[layer][v_eid];
+                    const better = (victim_slot == null) or
+                        (v_score < victim_score) or
+                        (v_score == victim_score and v_last < victim_last_step);
+                    if (better) {
+                        victim_slot = s;
+                        victim_score = v_score;
+                        victim_last_step = v_last;
+                    }
+                }
+
+                const v_slot = victim_slot orelse {
+                    if (saw_min_residency_block) {
+                        self.telemetry.blocked_min_residency +|= 1;
+                    } else {
+                        self.telemetry.blocked_no_victim +|= 1;
+                    }
+                    continue;
+                };
+
+                // Gate eviction behind `ColdHitTable` hysteresis so one-off misses never thrash.
+                switch (self.cold_hits.recordColdHit(layer, eid, step_id)) {
+                    .cold_pending => {
+                        self.telemetry.blocked_hysteresis +|= 1;
+                        continue;
+                    },
+                    .promoted => {},
+                    .ignored => continue,
+                }
+
+                // Require strict hotness advantage over victim before paying H2D eviction cost.
+                if (cand_score < victim_score +| self.cfg.promote_margin) {
+                    self.telemetry.blocked_margin +|= 1;
+                    continue;
+                }
+
+                const evicted_eid: u16 = self.slot_eid[layer][v_slot];
+                clearBit(&self.dynamic_mask[layer], evicted_eid);
+                self.slot_eid[layer][v_slot] = eid_u16;
+                self.slot_loaded_step[layer][v_slot] = step_id;
+                active_slot[v_slot] = true;
+                setBit(&self.dynamic_mask[layer], eid);
+
+                out_decisions[emitted] = .{
+                    .action = .evict_and_promote,
+                    .slot_idx = @intCast(v_slot),
+                    .expert_id = eid_u16,
+                    .evicted_expert_id = evicted_eid,
+                    .h2d_bytes = page_bytes,
+                    .candidate_score = cand_score,
+                    .victim_score = victim_score,
+                };
+                emitted += 1;
+                bytes_used +|= page_bytes;
+                self.telemetry.promotions_evict +|= 1;
+                self.telemetry.h2d_bytes_planned +|= page_bytes;
+            }
+
+            return emitted;
+        }
+    };
+}
+
+pub const SelfTuningOffloadController = SelfTuningOffloadControllerType(
+    DEFAULT_MAX_LAYERS,
+    DEFAULT_MAX_EXPERTS,
+    DEFAULT_MAX_DYNAMIC_SLOTS,
+);
+
+// ---------------------------------------------------------------------------
 // Tests — M2 ProMoE
 // ---------------------------------------------------------------------------
 
@@ -1047,4 +2262,765 @@ test "SpMoeSpecFilter default shape validates config bounds" {
     try std.testing.expectEqual(@as(usize, 16), filter.cfg.cutoff_layer);
     try std.testing.expect(filter.shouldSkipLayer(16));
     try std.testing.expect(!filter.shouldSkipLayer(15));
+}
+
+// ---------------------------------------------------------------------------
+// Tests — SelfTuningOffloadController
+// ---------------------------------------------------------------------------
+
+test "computeRankExpertBudget auto-sizes TP=1/2/4/8 across MoE models without KFD overrun" {
+    const GiB: u64 = 1024 * 1024 * 1024;
+    const MiB: u64 = 1024 * 1024;
+
+    // DSv4.1 TP=2 (EP=2, 192 experts/rank, 40 layers, 12 MiB/expert page -> 480 MiB/slot)
+    // 32 GiB V620 w/ 2 GiB KFD reserve -> 37 static + 9 dynamic slots.
+    const ds_tp2 = try computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 2,
+        .num_layers = 40,
+        .total_experts = 384,
+        .expert_page_bytes = 12 * MiB,
+        .kv_cache_bytes = 3 * GiB,
+        .globals_bytes = 1536 * MiB,
+        .dense_weights_bytes = 3 * GiB,
+        .prefill_scratch_bytes = 5120 * MiB,
+        .decode_scratch_bytes = 512 * MiB,
+        .decode_stage_reserve_slots = 16,
+    });
+    try std.testing.expectEqual(@as(u32, 2), ds_tp2.ep_world);
+    try std.testing.expectEqual(@as(usize, 192), ds_tp2.experts_per_rank);
+    try std.testing.expectEqual(@as(usize, 37), ds_tp2.static_slots_per_layer);
+    try std.testing.expectEqual(@as(usize, 9), ds_tp2.dynamic_slots_per_layer);
+    try std.testing.expectEqual(@as(usize, 155), ds_tp2.ram_experts_per_layer);
+    try std.testing.expectEqual(@as(usize, 46), ds_tp2.effectiveDecodeSlotsPerLayer());
+    try std.testing.expect(!ds_tp2.fully_resident);
+    try std.testing.expect(ds_tp2.kfdSafe());
+
+    // TP=1 pure single-GPU (all 384 experts owned by rank 0).
+    const ds_tp1 = try computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 1,
+        .num_layers = 40,
+        .total_experts = 384,
+        .expert_page_bytes = 12 * MiB,
+        .kv_cache_bytes = 3 * GiB,
+        .globals_bytes = 1536 * MiB,
+        .dense_weights_bytes = 3 * GiB,
+        .prefill_scratch_bytes = 5120 * MiB,
+        .decode_scratch_bytes = 512 * MiB,
+    });
+    try std.testing.expectEqual(@as(u32, 1), ds_tp1.ep_world);
+    try std.testing.expectEqual(@as(usize, 384), ds_tp1.experts_per_rank);
+    try std.testing.expectEqual(@as(usize, 37), ds_tp1.static_slots_per_layer);
+    try std.testing.expect(ds_tp1.kfdSafe());
+
+    // TP=4 (EP=4, 96 experts/rank) & TP=8 (EP=8, 48 experts/rank, fully resident).
+    const ds_tp4 = try computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 4,
+        .num_layers = 40,
+        .total_experts = 384,
+        .expert_page_bytes = 12 * MiB,
+        .kv_cache_bytes = 3 * GiB,
+        .globals_bytes = 1536 * MiB,
+        .dense_weights_bytes = 3 * GiB,
+        .prefill_scratch_bytes = 5120 * MiB,
+        .decode_scratch_bytes = 512 * MiB,
+    });
+    try std.testing.expectEqual(@as(usize, 96), ds_tp4.experts_per_rank);
+    try std.testing.expect(ds_tp4.kfdSafe());
+
+    const ds_tp8 = try computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 8,
+        .num_layers = 40,
+        .total_experts = 384,
+        .expert_page_bytes = 8 * MiB,
+        .kv_cache_bytes = 3 * GiB,
+        .globals_bytes = 1 * GiB,
+        .dense_weights_bytes = 2 * GiB,
+        .prefill_scratch_bytes = 2 * GiB,
+        .decode_scratch_bytes = 256 * MiB,
+    });
+    try std.testing.expectEqual(@as(usize, 48), ds_tp8.experts_per_rank);
+    try std.testing.expect(ds_tp8.fully_resident);
+    try std.testing.expectEqual(@as(usize, 0), ds_tp8.dynamic_slots_per_layer);
+    try std.testing.expectEqual(@as(u64, 0), ds_tp8.ram_pool_bytes);
+    try std.testing.expectEqual(@as(u8, 0), ds_tp8.offloadPct());
+    try std.testing.expect(ds_tp8.kfdSafe());
+
+    // Non-divisible total_experts (e.g. 129 experts @ TP=2) auto-falls back to EP=1 replication.
+    const mistral_fallback = try computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 2,
+        .num_layers = 32,
+        .total_experts = 129,
+        .expert_page_bytes = 4 * MiB,
+        .kv_cache_bytes = 4 * GiB,
+        .dense_weights_bytes = 4 * GiB,
+        .prefill_scratch_bytes = 2 * GiB,
+    });
+    try std.testing.expectEqual(@as(u32, 1), mistral_fallback.ep_world);
+    try std.testing.expectEqual(@as(usize, 129), mistral_fallback.experts_per_rank);
+    try std.testing.expect(mistral_fallback.kfdSafe());
+
+    // Qwen4 / Muse-Glimmer-1.5 style hybrid TP=4, EP=2.
+    const qwen_hybrid = try computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 4,
+        .ep_world = 2,
+        .num_layers = 48,
+        .total_experts = 128,
+        .expert_page_bytes = 4 * MiB,
+        .kv_cache_bytes = 3 * GiB,
+        .globals_bytes = 1 * GiB,
+        .dense_weights_bytes = 2 * GiB,
+        .prefill_scratch_bytes = 4 * GiB,
+        .decode_scratch_bytes = 256 * MiB,
+    });
+    try std.testing.expectEqual(@as(u32, 2), qwen_hybrid.ep_world);
+    try std.testing.expectEqual(@as(usize, 64), qwen_hybrid.experts_per_rank);
+    try std.testing.expect(qwen_hybrid.kfdSafe());
+
+    // Edge cases fail closed.
+    try std.testing.expectError(error.UnsupportedTpWorld, computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 3,
+        .num_layers = 40,
+        .total_experts = 384,
+        .expert_page_bytes = 12 * MiB,
+    }));
+    try std.testing.expectError(error.InvalidEpWorld, computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 4,
+        .ep_world = 3,
+        .num_layers = 40,
+        .total_experts = 384,
+        .expert_page_bytes = 12 * MiB,
+    }));
+    try std.testing.expectError(error.InvalidVramBudget, computeRankExpertBudget(.{
+        .total_vram_bytes = 16 * GiB,
+        .kfd_safety_reserve_bytes = 16 * GiB,
+        .tp_world = 2,
+        .num_layers = 40,
+        .total_experts = 384,
+        .expert_page_bytes = 12 * MiB,
+    }));
+    try std.testing.expectError(error.InsufficientHostRam, computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 2,
+        .num_layers = 40,
+        .total_experts = 384,
+        .expert_page_bytes = 12 * MiB,
+        .kv_cache_bytes = 3 * GiB,
+        .globals_bytes = 1536 * MiB,
+        .dense_weights_bytes = 3 * GiB,
+        .prefill_scratch_bytes = 5120 * MiB,
+        .host_ram_limit_bytes = 10 * GiB,
+    }));
+    try std.testing.expectError(error.InsufficientVramForMinExperts, computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 2,
+        .num_layers = 40,
+        .total_experts = 384,
+        .expert_page_bytes = 12 * MiB,
+        .kv_cache_bytes = 25 * GiB,
+        .dense_weights_bytes = 5 * GiB,
+        .min_static_slots_per_layer = 1,
+    }));
+    try std.testing.expectError(error.VramBudgetOverflow, computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 2,
+        .num_layers = 40,
+        .total_experts = 384,
+        .expert_page_bytes = 12 * MiB,
+        .kv_cache_bytes = std.math.maxInt(u64),
+        .globals_bytes = 1,
+    }));
+}
+
+test "planPhaseHandoff cleanly reclaims prefill scratch and yields on next prefill chunk" {
+    const MiB: u64 = 1024 * 1024;
+    const slot_bytes = 480 * MiB;
+    const cap = 5280 * MiB; // 5120 prefill scratch + 160 headroom
+
+    // 1. Cannot switch to decode while prefill banks are still busy.
+    const wait_plan = planPhaseHandoff(.{
+        .current_phase = .prefill,
+        .has_prefill_tokens = false,
+        .prefill_banks_idle = false,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 9,
+        .active_dynamic_slots_per_layer = 0,
+        .required_prefill_scratch_bytes = 5120 * MiB,
+        .decode_scratch_bytes = 512 * MiB,
+        .dynamic_region_capacity_bytes = cap,
+        .bytes_per_dynamic_slot_all_layers = slot_bytes,
+        .decode_stage_reserve_bytes = 192 * MiB,
+    });
+    try std.testing.expectEqual(OffloadPhase.prefill, wait_plan.target_phase);
+    try std.testing.expect(wait_plan.must_drain_before_switch);
+    try std.testing.expectEqual(@as(usize, 0), wait_plan.target_dynamic_slots_per_layer);
+    try std.testing.expect(wait_plan.withinCapacity(cap));
+
+    // 2. Idle prefill banks transition cleanly into 9 dynamic decode slots.
+    const dec_plan = planPhaseHandoff(.{
+        .current_phase = .prefill,
+        .has_prefill_tokens = false,
+        .prefill_banks_idle = true,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 9,
+        .active_dynamic_slots_per_layer = 0,
+        .required_prefill_scratch_bytes = 5120 * MiB,
+        .decode_scratch_bytes = 512 * MiB,
+        .dynamic_region_capacity_bytes = cap,
+        .bytes_per_dynamic_slot_all_layers = slot_bytes,
+        .decode_stage_reserve_bytes = 192 * MiB,
+    });
+    try std.testing.expectEqual(OffloadPhase.decode, dec_plan.target_phase);
+    try std.testing.expectEqual(PhaseHandoffReason.reclaim_prefill_for_decode, dec_plan.reason);
+    try std.testing.expectEqual(@as(usize, 9), dec_plan.target_dynamic_slots_per_layer);
+    try std.testing.expectEqual(@as(usize, 9), dec_plan.slots_to_grant_per_layer);
+    try std.testing.expect(!dec_plan.invalidate_dynamic_tags);
+    try std.testing.expect(dec_plan.withinCapacity(cap));
+
+    // 3. Incoming pure 262K prefill chunk yields all 9 slots, bumps generation, and waits for drain.
+    const pf_plan = planPhaseHandoff(.{
+        .current_phase = .decode,
+        .has_prefill_tokens = true,
+        .prefill_tokens = 2048,
+        .decode_tokens = 0,
+        .decode_slots_idle = false,
+        .bank_generation = dec_plan.next_bank_generation,
+        .max_dynamic_slots_per_layer = 9,
+        .active_dynamic_slots_per_layer = 9,
+        .required_prefill_scratch_bytes = 5120 * MiB,
+        .decode_scratch_bytes = 512 * MiB,
+        .dynamic_region_capacity_bytes = cap,
+        .bytes_per_dynamic_slot_all_layers = slot_bytes,
+        .decode_stage_reserve_bytes = 192 * MiB,
+    });
+    try std.testing.expectEqual(OffloadPhase.prefill, pf_plan.target_phase);
+    try std.testing.expectEqual(PhaseHandoffReason.yield_dynamic_for_prefill, pf_plan.reason);
+    try std.testing.expectEqual(@as(usize, 0), pf_plan.target_dynamic_slots_per_layer);
+    try std.testing.expectEqual(@as(usize, 9), pf_plan.slots_to_evict_per_layer);
+    try std.testing.expect(pf_plan.invalidate_dynamic_tags);
+    try std.testing.expect(pf_plan.must_drain_before_switch);
+    try std.testing.expectEqual(@as(u64, 2), pf_plan.next_bank_generation);
+    try std.testing.expect(pf_plan.withinCapacity(cap));
+
+    // 4. Mixed prefill+decode with smaller chunk subtracts prefill scratch, decode scratch,
+    //    AND decode miss-staging reserve before sizing retained dynamic expert slots.
+    const mixed_plan = planPhaseHandoff(.{
+        .current_phase = .decode,
+        .has_prefill_tokens = true,
+        .prefill_tokens = 512,
+        .decode_tokens = 4,
+        .decode_slots_idle = true,
+        .bank_generation = 2,
+        .max_dynamic_slots_per_layer = 9,
+        .active_dynamic_slots_per_layer = 9,
+        .required_prefill_scratch_bytes = 3072 * MiB,
+        .decode_scratch_bytes = 512 * MiB,
+        .dynamic_region_capacity_bytes = cap,
+        .bytes_per_dynamic_slot_all_layers = slot_bytes,
+        .decode_stage_reserve_bytes = 192 * MiB,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.mixed_chunk_clamp, mixed_plan.reason);
+    // (5280 - 3072 - 512 - 192) / 480 = 1504 / 480 = 3 slots (1440 MiB).
+    // Full footprint: 3072 + 512 + 192 + 1440 = 5216 MiB <= 5280 MiB (64 MiB headroom).
+    try std.testing.expectEqual(@as(usize, 3), mixed_plan.target_dynamic_slots_per_layer);
+    try std.testing.expectEqual(@as(usize, 6), mixed_plan.slots_to_evict_per_layer);
+    try std.testing.expectEqual(@as(u64, 3072 * MiB), mixed_plan.prefill_scratch_reserved_bytes);
+    try std.testing.expectEqual(@as(u64, 512 * MiB), mixed_plan.decode_scratch_reserved_bytes);
+    try std.testing.expectEqual(@as(u64, 192 * MiB), mixed_plan.decode_stage_reserved_bytes);
+    try std.testing.expectEqual(@as(u64, 5216 * MiB), mixed_plan.totalReservedBytes().?);
+    try std.testing.expectEqual(@as(u64, 64 * MiB), mixed_plan.region_headroom_bytes);
+    try std.testing.expect(mixed_plan.invalidate_dynamic_tags);
+    try std.testing.expect(mixed_plan.withinCapacity(cap));
+
+    // 4b. Exact boundary: prefill + decode + stage = 3840 MiB -> 1440 MiB = exact 3 slots.
+    const mixed_exact = planPhaseHandoff(.{
+        .current_phase = .decode,
+        .has_prefill_tokens = true,
+        .prefill_tokens = 512,
+        .decode_tokens = 4,
+        .decode_slots_idle = true,
+        .bank_generation = 3,
+        .max_dynamic_slots_per_layer = 9,
+        .active_dynamic_slots_per_layer = 3,
+        .required_prefill_scratch_bytes = 3136 * MiB,
+        .decode_scratch_bytes = 512 * MiB,
+        .dynamic_region_capacity_bytes = cap,
+        .bytes_per_dynamic_slot_all_layers = slot_bytes,
+        .decode_stage_reserve_bytes = 192 * MiB,
+    });
+    try std.testing.expectEqual(@as(usize, 3), mixed_exact.target_dynamic_slots_per_layer);
+    try std.testing.expectEqual(@as(u64, cap), mixed_exact.totalReservedBytes().?);
+    try std.testing.expectEqual(@as(u64, 0), mixed_exact.region_headroom_bytes);
+    try std.testing.expect(mixed_exact.withinCapacity(cap));
+
+    // 4c. 1 byte over exact boundary drops to 2 slots without breaching capacity.
+    const mixed_over1 = planPhaseHandoff(.{
+        .current_phase = .decode,
+        .has_prefill_tokens = true,
+        .prefill_tokens = 512,
+        .decode_tokens = 4,
+        .decode_slots_idle = true,
+        .bank_generation = 3,
+        .max_dynamic_slots_per_layer = 9,
+        .active_dynamic_slots_per_layer = 3,
+        .required_prefill_scratch_bytes = 3136 * MiB + 1,
+        .decode_scratch_bytes = 512 * MiB,
+        .dynamic_region_capacity_bytes = cap,
+        .bytes_per_dynamic_slot_all_layers = slot_bytes,
+        .decode_stage_reserve_bytes = 192 * MiB,
+    });
+    try std.testing.expectEqual(@as(usize, 2), mixed_over1.target_dynamic_slots_per_layer);
+    try std.testing.expectEqual(@as(u64, 480 * MiB - 1), mixed_over1.region_headroom_bytes);
+    try std.testing.expect(mixed_over1.withinCapacity(cap));
+
+    // 4d. Mixed prefill + decode + stage exceeding 5280 MiB reports insufficient_scratch.
+    const mixed_over_cap = planPhaseHandoff(.{
+        .current_phase = .decode,
+        .has_prefill_tokens = true,
+        .prefill_tokens = 2048,
+        .decode_tokens = 4,
+        .decode_slots_idle = true,
+        .bank_generation = 3,
+        .max_dynamic_slots_per_layer = 9,
+        .active_dynamic_slots_per_layer = 3,
+        .required_prefill_scratch_bytes = 4800 * MiB,
+        .decode_scratch_bytes = 512 * MiB,
+        .dynamic_region_capacity_bytes = cap,
+        .bytes_per_dynamic_slot_all_layers = slot_bytes,
+        .decode_stage_reserve_bytes = 192 * MiB,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.insufficient_scratch, mixed_over_cap.reason);
+    try std.testing.expectEqual(@as(usize, 0), mixed_over_cap.target_dynamic_slots_per_layer);
+    try std.testing.expect(mixed_over_cap.invalidate_dynamic_tags);
+    try std.testing.expect(mixed_over_cap.withinCapacity(cap));
+
+    // 4e. withinCapacity() rejects footprints that exceed capacity once decode scratch/stage are included.
+    try std.testing.expect(!(PhaseHandoffPlan{
+        .target_phase = .prefill,
+        .reason = .mixed_chunk_clamp,
+        .target_dynamic_slots_per_layer = 4,
+        .slots_to_evict_per_layer = 5,
+        .slots_to_grant_per_layer = 0,
+        .invalidate_dynamic_tags = true,
+        .next_bank_generation = 3,
+        .must_drain_before_switch = false,
+        .prefill_scratch_reserved_bytes = 3072 * MiB,
+        .decode_scratch_reserved_bytes = 512 * MiB,
+        .decode_stage_reserved_bytes = 192 * MiB,
+        .dynamic_slots_bytes = 4 * slot_bytes, // 5696 MiB > 5280 MiB
+        .region_headroom_bytes = 0,
+    }).withinCapacity(cap));
+
+    // 5. Oversized prefill request signals insufficient_scratch without overrunning capacity.
+    const over_plan = planPhaseHandoff(.{
+        .current_phase = .decode,
+        .has_prefill_tokens = true,
+        .prefill_tokens = 8192,
+        .bank_generation = std.math.maxInt(u64),
+        .max_dynamic_slots_per_layer = 9,
+        .active_dynamic_slots_per_layer = 9,
+        .required_prefill_scratch_bytes = cap + 1024,
+        .dynamic_region_capacity_bytes = cap,
+        .bytes_per_dynamic_slot_all_layers = slot_bytes,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.insufficient_scratch, over_plan.reason);
+    try std.testing.expectEqual(@as(u64, 1), over_plan.next_bank_generation); // wraps past 0
+    try std.testing.expect(over_plan.withinCapacity(cap));
+
+    // 6. Fully resident model returns fully_resident_noop without loaning prefill scratch.
+    const full_res = planPhaseHandoff(.{
+        .current_phase = .prefill,
+        .has_prefill_tokens = false,
+        .prefill_banks_idle = true,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 0,
+        .active_dynamic_slots_per_layer = 0,
+        .required_prefill_scratch_bytes = 2048 * MiB,
+        .decode_scratch_bytes = 256 * MiB,
+        .dynamic_region_capacity_bytes = cap,
+        .bytes_per_dynamic_slot_all_layers = slot_bytes,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.fully_resident_noop, full_res.reason);
+    try std.testing.expectEqual(@as(usize, 0), full_res.target_dynamic_slots_per_layer);
+    try std.testing.expect(full_res.withinCapacity(cap));
+
+    // 7. Zero dynamic slots with busy prefill banks still blocks switch until drained.
+    const zero_dyn_busy = planPhaseHandoff(.{
+        .current_phase = .prefill,
+        .has_prefill_tokens = false,
+        .prefill_banks_idle = false,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 0,
+        .active_dynamic_slots_per_layer = 0,
+        .required_prefill_scratch_bytes = 2048 * MiB,
+        .decode_scratch_bytes = 256 * MiB,
+        .dynamic_region_capacity_bytes = cap,
+        .bytes_per_dynamic_slot_all_layers = slot_bytes,
+    });
+    try std.testing.expectEqual(OffloadPhase.prefill, zero_dyn_busy.target_phase);
+    try std.testing.expect(zero_dyn_busy.must_drain_before_switch);
+    try std.testing.expect(zero_dyn_busy.withinCapacity(cap));
+
+    // 8. Zero dynamic slots does NOT imply full residency: mixed batch keeps staging reserve
+    //    and reports insufficient_scratch when prefill + decode + stage exceed capacity.
+    const zero_dyn_mixed_over = planPhaseHandoff(.{
+        .current_phase = .prefill,
+        .has_prefill_tokens = true,
+        .prefill_tokens = 256,
+        .decode_tokens = 1,
+        .prefill_banks_idle = true,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 0,
+        .active_dynamic_slots_per_layer = 0,
+        .required_prefill_scratch_bytes = 8 * MiB,
+        .decode_scratch_bytes = 0,
+        .decode_stage_reserve_bytes = 8 * MiB,
+        .dynamic_region_capacity_bytes = 8 * MiB,
+        .bytes_per_dynamic_slot_all_layers = 8 * MiB,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.insufficient_scratch, zero_dyn_mixed_over.reason);
+    try std.testing.expectEqual(@as(u64, 8 * MiB), zero_dyn_mixed_over.prefill_scratch_reserved_bytes);
+    try std.testing.expect(zero_dyn_mixed_over.withinCapacity(8 * MiB));
+
+    // Zero dynamic slots with sufficient room reserves staging explicitly (not fully_resident_noop).
+    const zero_dyn_mixed_fit = planPhaseHandoff(.{
+        .current_phase = .prefill,
+        .has_prefill_tokens = true,
+        .prefill_tokens = 256,
+        .decode_tokens = 1,
+        .prefill_banks_idle = true,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 0,
+        .active_dynamic_slots_per_layer = 0,
+        .required_prefill_scratch_bytes = 8 * MiB,
+        .decode_scratch_bytes = 2 * MiB,
+        .decode_stage_reserve_bytes = 6 * MiB,
+        .dynamic_region_capacity_bytes = 16 * MiB,
+        .bytes_per_dynamic_slot_all_layers = 8 * MiB,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.steady_state, zero_dyn_mixed_fit.reason);
+    try std.testing.expectEqual(@as(u64, 2 * MiB), zero_dyn_mixed_fit.decode_scratch_reserved_bytes);
+    try std.testing.expectEqual(@as(u64, 6 * MiB), zero_dyn_mixed_fit.decode_stage_reserved_bytes);
+    try std.testing.expectEqual(@as(u64, 16 * MiB), zero_dyn_mixed_fit.totalReservedBytes().?);
+    try std.testing.expect(zero_dyn_mixed_fit.withinCapacity(16 * MiB));
+
+    // 9. Pure decode reports insufficient_scratch before truncating decode scratch or staging
+    //    (both dynamic and zero-dynamic branches).
+    const dec_over_scratch = planPhaseHandoff(.{
+        .current_phase = .decode,
+        .has_prefill_tokens = false,
+        .prefill_banks_idle = true,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 2,
+        .active_dynamic_slots_per_layer = 0,
+        .decode_scratch_bytes = 12 * MiB,
+        .decode_stage_reserve_bytes = 2 * MiB,
+        .dynamic_region_capacity_bytes = 8 * MiB,
+        .bytes_per_dynamic_slot_all_layers = 4 * MiB,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.insufficient_scratch, dec_over_scratch.reason);
+    try std.testing.expect(dec_over_scratch.withinCapacity(8 * MiB));
+
+    const dec_over_stage_zero_dyn = planPhaseHandoff(.{
+        .current_phase = .decode,
+        .has_prefill_tokens = false,
+        .prefill_banks_idle = true,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 0,
+        .active_dynamic_slots_per_layer = 0,
+        .decode_scratch_bytes = 6 * MiB,
+        .decode_stage_reserve_bytes = 4 * MiB,
+        .dynamic_region_capacity_bytes = 8 * MiB,
+        .bytes_per_dynamic_slot_all_layers = 4 * MiB,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.insufficient_scratch, dec_over_stage_zero_dyn.reason);
+    try std.testing.expect(dec_over_stage_zero_dyn.withinCapacity(8 * MiB));
+}
+
+test "planRamPoolLocality maps dual-socket par1-cs25 ~190 GiB TP=2 pools locally and handles overflow" {
+    const GiB: u64 = 1024 * 1024 * 1024;
+    var hints: [4]RamPoolPlacementHint = undefined;
+
+    // Dual-socket par1-cs25 TP=2: rank 0 on PEX switch A / NUMA 0, rank 1 on PEX switch B / NUMA 1.
+    const dual_tp2 = [_]RankTopoInput{
+        .{ .tp_rank = 0, .numa_node = 0, .pcie_switch_id = 0xA000, .ram_pool_bytes = 95 * GiB, .local_node_free_bytes = 240 * GiB },
+        .{ .tp_rank = 1, .numa_node = 1, .pcie_switch_id = 0xB000, .ram_pool_bytes = 95 * GiB, .local_node_free_bytes = 240 * GiB },
+    };
+    try std.testing.expectEqual(@as(usize, 2), try planRamPoolLocality(&dual_tp2, &hints));
+    try std.testing.expectEqual(RamPoolAffinityMode.node_local, hints[0].affinity_mode);
+    try std.testing.expectEqual(@as(i32, 0), hints[0].preferred_numa_node);
+    try std.testing.expect(hints[0].avoids_cross_socket);
+    try std.testing.expectEqual(@as(u32, 1), hints[0].ranks_sharing_switch);
+    try std.testing.expectEqual(@as(u8, 100), hints[0].switch_bw_share_pct);
+    try std.testing.expectEqual(RamPoolAffinityMode.node_local, hints[1].affinity_mode);
+    try std.testing.expectEqual(@as(i32, 1), hints[1].preferred_numa_node);
+    try std.testing.expect(hints[1].avoids_cross_socket);
+
+    // Same switch TP=4 shares switch bandwidth; node overcommit falls back cleanly for rank 1.
+    const overcommit_tp2 = [_]RankTopoInput{
+        .{ .tp_rank = 0, .numa_node = 0, .pcie_switch_id = 0xA000, .ram_pool_bytes = 95 * GiB, .local_node_free_bytes = 120 * GiB },
+        .{ .tp_rank = 1, .numa_node = 0, .pcie_switch_id = 0xA000, .ram_pool_bytes = 95 * GiB, .local_node_free_bytes = 120 * GiB },
+        .{ .tp_rank = 2, .numa_node = -1, .pcie_root_port_id = 0xA000, .ram_pool_bytes = 48 * GiB },
+    };
+    try std.testing.expectEqual(@as(usize, 3), try planRamPoolLocality(&overcommit_tp2, &hints));
+    // First rank fits locally on node 0; second overflows 120 GiB -> interleaved fallback.
+    try std.testing.expectEqual(RamPoolAffinityMode.uma_or_single_socket, hints[0].affinity_mode);
+    try std.testing.expectEqual(@as(i32, 0), hints[0].preferred_numa_node);
+    try std.testing.expectEqual(RamPoolAffinityMode.interleaved_fallback, hints[1].affinity_mode);
+    try std.testing.expect(!hints[1].avoids_cross_socket);
+    // ranks 0 & 1 share switch_id=0xA000; rank 2 uses root_port_id=0xA000 (distinct namespace!).
+    try std.testing.expectEqual(@as(u32, 2), hints[0].ranks_sharing_switch);
+    try std.testing.expectEqual(@as(u8, 50), hints[0].switch_bw_share_pct);
+    try std.testing.expectEqual(@as(u32, 1), hints[2].ranks_sharing_switch);
+    try std.testing.expectEqual(SwitchDomainTag.switch_id, hints[0].switch_domain_tag);
+    try std.testing.expectEqual(SwitchDomainTag.root_port, hints[2].switch_domain_tag);
+    try std.testing.expectEqual(@as(u64, 0xA000), hints[0].switch_domain_id);
+    try std.testing.expectEqual(@as(u64, 0xA000), hints[2].switch_domain_id);
+    try std.testing.expect(!hints[0].switchDomainKey().eql(hints[2].switchDomainKey()));
+    try std.testing.expect(hints[0].switchDomainKey().eql(hints[1].switchDomainKey()));
+    try std.testing.expectEqual(RamPoolAffinityMode.interleaved_fallback, hints[2].affinity_mode);
+
+    try std.testing.expectError(error.OutputBufferTooSmall, planRamPoolLocality(&dual_tp2, hints[0..1]));
+}
+
+test "SelfTuningOffloadController DSv4.1 TP=2 192-expert Zipf phase-shift simulation" {
+    const GiB: u64 = 1024 * 1024 * 1024;
+    const MiB: u64 = 1024 * 1024;
+
+    // Exact 40-layer DSv4.1 TP=2 geometry (192 experts/rank, 37 static + 9 dynamic slots
+    // on 32 GiB V620 with 2 GiB hard KFD reserve).
+    const SimCtrl = SelfTuningOffloadControllerType(40, 192, 16);
+    const budget = try computeRankExpertBudget(.{
+        .total_vram_bytes = 32 * GiB,
+        .kfd_safety_reserve_bytes = 2 * GiB,
+        .tp_world = 2,
+        .num_layers = 40,
+        .total_experts = 384,
+        .expert_page_bytes = 12 * MiB,
+        .kv_cache_bytes = 3 * GiB,
+        .globals_bytes = 1536 * MiB,
+        .dense_weights_bytes = 3 * GiB,
+        .prefill_scratch_bytes = 5120 * MiB,
+        .decode_scratch_bytes = 512 * MiB,
+        .decode_stage_reserve_slots = 16,
+    });
+    try std.testing.expectEqual(@as(usize, 37), budget.static_slots_per_layer);
+    try std.testing.expectEqual(@as(usize, 9), budget.dynamic_slots_per_layer);
+    try std.testing.expect(budget.kfdSafe());
+
+    const ctrl = try std.testing.allocator.create(SimCtrl);
+    defer std.testing.allocator.destroy(ctrl);
+    try ctrl.initInPlace(.{
+        .ewma_decay_q16 = DEFAULT_EWMA_DECAY_Q16,
+        .recency_bonus = EWMA_UNIT / 2,
+        .recency_horizon_steps = 8,
+        .min_cold_hits = 2,
+        .max_hit_age_steps = 32,
+        .min_residency_steps = 8,
+        .promote_margin = EWMA_UNIT / 2,
+    }, budget);
+
+    // Experts 0..36 are permanently resident (static).
+    for (0..40) |l| {
+        for (0..37) |e| ctrl.setStaticExpert(l, e, true);
+    }
+
+    var decisions: [16]PromotionDecision = undefined;
+
+    // Phase 1: 262K prefill (no dynamic slots granted; EWMA still warms up).
+    try std.testing.expectEqual(OffloadPhase.prefill, ctrl.phase);
+    const prefill_blocked = ctrl.evaluateDecodeStep(0, 1, &.{ 0, 1, 37, 38, 39 }, .{}, &decisions);
+    try std.testing.expectEqual(@as(usize, 0), prefill_blocked);
+    try std.testing.expectEqual(@as(u64, 3), ctrl.snapshotTelemetry().blocked_prefill_phase);
+
+    // Phase 2: Transition to 512-token decode (reclaim prefill scratch -> 9 dynamic slots).
+    const to_decode = ctrl.planPhaseHandoffFromState(false, 0, 1, true, true);
+    try std.testing.expectEqual(OffloadPhase.decode, to_decode.target_phase);
+    try std.testing.expectEqual(@as(usize, 9), to_decode.target_dynamic_slots_per_layer);
+    try std.testing.expect(to_decode.withinCapacity(budget.dynamicRegionCapacityBytes()));
+    ctrl.applyPhaseHandoff(to_decode);
+
+    // Skewed Zipf-like workload:
+    //   - Hot cold-tier experts: 40..48 (9 experts, routed constantly)
+    //   - Rotating one-off noise experts: 100..191 (never repeat within hysteresis window)
+    var step: u32 = 2;
+    while (step < 514) : (step += 1) {
+        // Every step routes 2 static + 4 hot cold-tier + 2 one-off noise experts.
+        const h0: u32 = 40 + (step % 9);
+        const h1: u32 = 40 + ((step + 1) % 9);
+        const h2: u32 = 40 + ((step + 2) % 9);
+        const h3: u32 = 40 + ((step + 3) % 9);
+        const noise: u32 = 100 + (step % 92);
+        const routed = [_]u32{ 0, 5, h0, h1, h2, h3, noise, noise }; // includes dup
+
+        // Pacing budget: max 2 promotions and 24 MiB H2D per step (2 * 12 MiB pages).
+        const n = ctrl.evaluateDecodeStep(0, step, &routed, .{
+            .max_promotions = 2,
+            .max_h2d_bytes = 24 * MiB,
+        }, &decisions);
+        try std.testing.expect(n <= 2);
+        for (decisions[0..n]) |d| {
+            try std.testing.expectEqual(@as(u64, 12 * MiB), d.h2d_bytes);
+        }
+        // Static and dynamic masks remain strictly disjoint; zero KFD budget overrun.
+        for (0..37) |e| try std.testing.expect(!ctrl.isDynamic(0, e));
+        const live_dyn_bytes = @as(u64, ctrl.dynamicSlotCount(0)) * budget.bytesPerDynamicSlotAllLayers();
+        try std.testing.expect(
+            budget.decode_reserved_bytes + budget.static_vram_bytes +
+                budget.decode_stage_reserve_bytes + live_dyn_bytes <= budget.usable_vram_bytes,
+        );
+    }
+
+    const t_dec = ctrl.snapshotTelemetry();
+    // All 9 free slots filled cleanly; at most the transient startup noise tenant(s)
+    // get replaced by the real hot working set 40..48, with zero ongoing thrashing.
+    try std.testing.expectEqual(@as(usize, 9), ctrl.dynamicSlotCount(0));
+    try std.testing.expectEqual(@as(u64, 9), t_dec.fills_free);
+    try std.testing.expect(t_dec.promotions_evict <= 2);
+    for (40..49) |e| try std.testing.expect(ctrl.isDynamic(0, e));
+    try std.testing.expect(t_dec.blocked_hysteresis > 400);
+    // Nearly all hot cold-tier requests hit in dynamic VRAM after warmup.
+    try std.testing.expect(t_dec.dynamicHitRateAmongCold() > 0.75);
+
+    // Phase 3: New 262K prefill chunk reclaims dynamic slots and bumps generation,
+    // while retaining static residency AND learned EWMA heat!
+    const hot_before = ctrl.effectiveHotness(0, 40, step);
+    const to_prefill = ctrl.planPhaseHandoffFromState(true, 2048, 0, true, true);
+    try std.testing.expectEqual(OffloadPhase.prefill, to_prefill.target_phase);
+    try std.testing.expectEqual(@as(usize, 0), to_prefill.target_dynamic_slots_per_layer);
+    try std.testing.expect(to_prefill.invalidate_dynamic_tags);
+    try std.testing.expect(to_prefill.withinCapacity(budget.dynamicRegionCapacityBytes()));
+    ctrl.applyPhaseHandoff(to_prefill);
+
+    try std.testing.expectEqual(@as(usize, 0), ctrl.dynamicSlotCount(0));
+    try std.testing.expect(ctrl.isStatic(0, 0));
+    try std.testing.expectEqual(hot_before, ctrl.effectiveHotness(0, 40, step));
+    try std.testing.expectEqual(@as(u64, 1), ctrl.snapshotTelemetry().phase_invalidations);
+
+    // Phase 4: Back to decode with zero-budget PCIe wait blocks promotions cleanly.
+    const to_decode2 = ctrl.planPhaseHandoffFromState(false, 0, 1, true, true);
+    ctrl.applyPhaseHandoff(to_decode2);
+    const throttled = ctrl.evaluateDecodeStep(0, step + 1, &.{ 40, 41 }, .{ .max_h2d_bytes = 0 }, &decisions);
+    try std.testing.expectEqual(@as(usize, 0), throttled);
+    try std.testing.expect(ctrl.snapshotTelemetry().blocked_pcie_budget >= 2);
+}
+
+test "SelfTuningOffloadController enforces active-step pinning, min_residency_steps, and promote_margin" {
+    const MiB: u64 = 1024 * 1024;
+    const Ctrl = SelfTuningOffloadControllerType(2, 64, 4);
+    const budget = RankExpertBudget{
+        .tp_world = 2,
+        .ep_world = 2,
+        .num_layers = 2,
+        .experts_per_rank = 64,
+        .expert_page_bytes = 4 * MiB,
+        .usable_vram_bytes = 1024 * MiB,
+        .fixed_non_expert_bytes = 128 * MiB,
+        .prefill_reserved_bytes = 384 * MiB,
+        .decode_reserved_bytes = 192 * MiB,
+        .reclaimable_prefill_bytes = 192 * MiB,
+        .decode_stage_reserve_bytes = 16 * MiB,
+        .static_slots_per_layer = 2,
+        .static_vram_bytes = 16 * MiB,
+        .dynamic_slots_per_layer = 2,
+        .dynamic_vram_bytes = 16 * MiB,
+        .ram_experts_per_layer = 62,
+        .ram_pool_bytes = 496 * MiB,
+        .prefill_headroom_bytes = 624 * MiB,
+        .decode_headroom_bytes = 784 * MiB,
+        .fully_resident = false,
+    };
+    try std.testing.expect(budget.kfdSafe());
+
+    var ctrl: Ctrl = undefined;
+    try ctrl.initInPlace(.{
+        .min_cold_hits = 2,
+        .min_residency_steps = 5,
+        .promote_margin = EWMA_UNIT,
+    }, budget);
+    ctrl.applyPhaseHandoff(ctrl.planPhaseHandoffFromState(false, 0, 1, true, true));
+
+    var out: [4]PromotionDecision = undefined;
+
+    // Fill the 2 dynamic slots at step 1 with experts 10 and 11.
+    try std.testing.expectEqual(@as(usize, 2), ctrl.evaluateDecodeStep(0, 1, &.{ 10, 11 }, .{}, &out));
+    try std.testing.expect(ctrl.isDynamic(0, 10));
+    try std.testing.expect(ctrl.isDynamic(0, 11));
+
+    // Step 2: both slots blocked by min_residency_steps (age 1 < 5).
+    try std.testing.expectEqual(@as(usize, 0), ctrl.evaluateDecodeStep(0, 2, &.{20}, .{}, &out));
+    try std.testing.expectEqual(@as(u64, 1), ctrl.snapshotTelemetry().blocked_min_residency);
+
+    // Step 10: expert 10 is active in this step (pinned); expert 11 is stale victim.
+    // Cold expert 20 miss #1 -> blocked by ColdHitTable hysteresis.
+    try std.testing.expectEqual(@as(usize, 0), ctrl.evaluateDecodeStep(0, 10, &.{ 10, 20 }, .{}, &out));
+    try std.testing.expectEqual(@as(u64, 1), ctrl.snapshotTelemetry().blocked_hysteresis);
+
+    // Step 11: expert 20 miss #2 reaches min_cold_hits and exceeds stale 11 by >= promote_margin.
+    const ev = ctrl.evaluateDecodeStep(0, 11, &.{ 10, 20 }, .{}, &out);
+    try std.testing.expectEqual(@as(usize, 1), ev);
+    try std.testing.expectEqual(PromotionAction.evict_and_promote, out[0].action);
+    try std.testing.expectEqual(@as(u32, 20), out[0].expert_id);
+    try std.testing.expectEqual(@as(u32, 11), out[0].evicted_expert_id);
+    try std.testing.expect(ctrl.isDynamic(0, 10));
+    try std.testing.expect(ctrl.isDynamic(0, 20));
+    try std.testing.expect(!ctrl.isDynamic(0, 11));
+
+    // Confirm promote_margin blocks replacement when victim is still hotter.
+    var margin_ctrl: Ctrl = undefined;
+    try margin_ctrl.initInPlace(.{
+        .min_cold_hits = 1,
+        .min_residency_steps = 1,
+        .promote_margin = EWMA_UNIT * 4,
+    }, budget);
+    margin_ctrl.applyPhaseHandoff(margin_ctrl.planPhaseHandoffFromState(false, 0, 1, true, true));
+    try std.testing.expectEqual(@as(usize, 2), margin_ctrl.evaluateDecodeStep(0, 1, &.{ 10, 11 }, .{}, &out));
+    try std.testing.expectEqual(@as(usize, 0), margin_ctrl.evaluateDecodeStep(0, 2, &.{ 10, 11 }, .{}, &out));
+    // Step 4: expert 20 passes hysteresis (min_cold_hits=1), but cannot beat victim by 4*EWMA_UNIT.
+    try std.testing.expectEqual(@as(usize, 0), margin_ctrl.evaluateDecodeStep(0, 4, &.{ 10, 20 }, .{}, &out));
+    try std.testing.expectEqual(@as(u64, 1), margin_ctrl.snapshotTelemetry().blocked_margin);
+    try std.testing.expect(margin_ctrl.isDynamic(0, 11));
+    try std.testing.expect(!margin_ctrl.isDynamic(0, 20));
+
+    // Confirm mixed-batch handoff allows promotions into its safely granted dynamic slots,
+    // while pure prefill remains blocked.
+    var mixed_ctrl: Ctrl = undefined;
+    try mixed_ctrl.initInPlace(.{
+        .min_cold_hits = 1,
+        .min_residency_steps = 1,
+    }, budget);
+    const mixed_handoff = mixed_ctrl.planPhaseHandoffFromState(true, 512, 1, true, true);
+    try std.testing.expectEqual(OffloadPhase.prefill, mixed_handoff.target_phase);
+    try std.testing.expect(mixed_handoff.target_dynamic_slots_per_layer > 0);
+    mixed_ctrl.applyPhaseHandoff(mixed_handoff);
+    try std.testing.expectEqual(@as(usize, 1), mixed_ctrl.evaluateDecodeStep(0, 1, &.{12}, .{}, &out));
+    try std.testing.expect(mixed_ctrl.isDynamic(0, 12));
+
+    const pure_pf = mixed_ctrl.planPhaseHandoffFromState(true, 512, 0, true, true);
+    mixed_ctrl.applyPhaseHandoff(pure_pf);
+    try std.testing.expectEqual(@as(usize, 0), mixed_ctrl.evaluateDecodeStep(0, 2, &.{13}, .{}, &out));
+    try std.testing.expectEqual(@as(u64, 1), mixed_ctrl.snapshotTelemetry().blocked_prefill_phase);
+
+    // Confirm applyDecayQ16 boundary stability.
+    try std.testing.expectEqual(@as(u32, 0), applyDecayQ16(1024, 1000, DEFAULT_EWMA_DECAY_Q16));
+    try std.testing.expectEqual(@as(u32, 1024), applyDecayQ16(1024, 0, DEFAULT_EWMA_DECAY_Q16));
+    try std.testing.expectEqual(@as(u32, 1024), applyDecayQ16(1024, 50, 65536));
 }

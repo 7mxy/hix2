@@ -2995,6 +2995,7 @@ fn submitRoutedMoeHi2V7Grouped(
     top_k: u32,
     H: u32,
     inter: u32,
+    sh_state: ?*SharedStage,
 ) !void {
     const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
     const k_fwht = kv7.moe_fwht_i8 orelse return error.MissingHi2V7Kernels;
@@ -3218,6 +3219,11 @@ fn submitRoutedMoeHi2V7Grouped(
         .swiglu_mode = if (can_dedup_w13) 2 else 0,
     };
     try self.device.submitKernelEx(rk.q, k_fwht, .{ fw13_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13_args), null, q_pipe);
+    if (sh_state) |ss| {
+        if (ss.* != .done and ss.* != .gate_up_mm_main) {
+            try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
+        }
+    }
 
     const max_tiles: u32 = types.moeMaxCtas(pairs, n_exp, 16);
     const can_nax_prefill: bool = blk: {
@@ -3356,6 +3362,11 @@ fn submitRoutedMoeHi2V7Grouped(
     }
 
     // 3. Batched w2 fused SwiGLU + FWHT + int8 quantization (no separate mtp_swiglu launch).
+    if (sh_state) |ss| {
+        if (ss.* != .done and ss.* != .gate_up_mm_main) {
+            try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
+        }
+    }
     const fw2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
         .x_va = rk.scratch.gu.va,
         .expert_tbl_va = lw.moe.v7_w2_tbl.va,
@@ -3371,6 +3382,11 @@ fn submitRoutedMoeHi2V7Grouped(
     };
     // Restore block=256 (M5U microbench showed block=128 regressed 0.94x on K=512).
     try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2_args), null, q_pipe);
+    if (sh_state) |ss| {
+        if (ss.* != .done and ss.* != .gate_up_mm_main) {
+            try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
+        }
+    }
 
     // 4. Batched w2 GEMV + fused in-register FWHT-128 unrotation + OUTER_SVH post_unrot_scale.
     const w2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeGemvArgs{
@@ -3386,11 +3402,16 @@ fn submitRoutedMoeHi2V7Grouped(
         .x_stride = inter,
         .x_raw_stride = 0,
         .expert_mod = n_exp,
-        .flags = 0,
+        .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
         .pad0 = 0,
     };
     const k_w2_gemv = if (p3tri_gemv_w2_ok) kv7.moe_gemv_pair_unrot128_p3tri.? else k_gemv_ur;
     try self.device.submitKernelEx(rk.q, k_w2_gemv, .{ H / 128, pairs, 1 }, .{ 1024, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
+    if (sh_state) |ss| {
+        if (ss.* != .done and ss.* != .gate_up_mm_main) {
+            try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
+        }
+    }
 }
 
 fn submitRoutedMoeHi2V7(
@@ -3543,14 +3564,24 @@ pub fn submitRoutedMoeWave(
     const n_exp: u32 = mc.n_routed_experts;
     const inter: u32 = lw.moe.inter_local;
     if ((lw.moe.v7_w13 != null and lw.moe.v7_w2 != null) or (lw.moe.w13.isV7() and lw.moe.w2.isV7())) {
-        if (sh_state) |ss| {
-            while (ss.* != .done) {
-                try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_pipe);
-            }
-        }
         if (canUseGroupedHi2V7Moe(rk, lw, pairs, H, inter)) {
-            try submitRoutedMoeHi2V7Grouped(self, rk, lw, blk_in_va, rids_va, r_out_va, m_tokens, pairs, top_k, H, inter);
+            if (sh_state) |ss| {
+                if (ss.* == .gate_up_mm_main) {
+                    try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_pipe);
+                }
+            }
+            try submitRoutedMoeHi2V7Grouped(self, rk, lw, blk_in_va, rids_va, r_out_va, m_tokens, pairs, top_k, H, inter, sh_state);
+            if (sh_state) |ss| {
+                while (ss.* != .done) {
+                    try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_pipe);
+                }
+            }
         } else {
+            if (sh_state) |ss| {
+                while (ss.* != .done) {
+                    try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_pipe);
+                }
+            }
             try submitRoutedMoeHi2V7(self, rk, lw, blk_in_va, rids_va, r_out_va, pairs, top_k, H, inter);
         }
         return;

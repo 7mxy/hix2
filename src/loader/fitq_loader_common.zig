@@ -1240,8 +1240,23 @@ pub fn buildSingleMatrixDesc(
     upload_ns: ?*u64,
 ) !abi.Hix2FitqDesc {
     const plan = try ResolvedMatrixPlan.resolve(meta, shard, opts);
+    return uploadMatrixPlan(SourceT, allocator, device, arena, src, sign_cache, opts, meta.name, &plan, upload_ns);
+}
+
+pub fn uploadMatrixPlan(
+    comptime SourceT: type,
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    src: *const SourceT,
+    sign_cache: *SignCache,
+    opts: CodecOptions,
+    name: []const u8,
+    plan: *const ResolvedMatrixPlan,
+    upload_ns: ?*u64,
+) !abi.Hix2FitqDesc {
     if (plan.needs_reencode_plain8) {
-        const full_f32 = try src.decodeToF32Alloc(allocator, meta.name);
+        const full_f32 = try src.decodeToF32Alloc(allocator, name);
         defer allocator.free(full_f32);
         const q_u8 = try allocator.alloc(u8, plan.qdataLen());
         defer allocator.free(q_u8);
@@ -1392,6 +1407,7 @@ pub const Fitq2Kernels = struct {
     has_metal_nax_twopass: bool = false,
     quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     swiglu_quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    clamped_swiglu_quant_a8_blk128: ?hal.KernelDesc = null,
     swiglu_quant_a8_blk128_dual: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     unrot_out: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     moe_unrot_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -1517,6 +1533,7 @@ pub const Fitq2Kernels = struct {
             .loaded = true,
             .quant_a8_blk128 = try device.getKernel(mod, "hix2_fitq2_quant_a8_blk128"),
             .swiglu_quant_a8_blk128 = try device.getKernel(mod, "hix2_fitq2_swiglu_quant_a8_blk128"),
+            .clamped_swiglu_quant_a8_blk128 = device.getKernel(mod, "hix2_fitq2_clamped_swiglu_quant_a8_blk128") catch null,
             .swiglu_quant_a8_blk128_dual = try device.getKernel(mod, "hix2_fitq2_swiglu_quant_a8_blk128_dual"),
             .unrot_out = try device.getKernel(mod, "hix2_fitq2_unrot_out"),
             .moe_unrot_reduce = try device.getKernel(mod, "hix2_fitq2_moe_unrot_reduce"),

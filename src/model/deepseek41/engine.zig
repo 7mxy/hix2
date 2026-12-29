@@ -53,6 +53,7 @@ pub const EngineConfig = struct {
     moe_offload_vram_mb: usize = 0,
     moe_offload_ram_mb: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
+    fitq2_stage_prefill: bool = false,
     kv_resident_tokens: u32 = 0,
     kv_i8: bool = false,
     enforce_zero_eager_decode: bool = false,
@@ -229,6 +230,7 @@ pub const DeepSeek41Engine = struct {
             .speculator_mode = cfg.speculator_mode,
             .moe_offload_pct = cfg.moe_offload_pct,
             .host_embed = cfg.host_embed,
+            .fitq2_stage_prefill = cfg.fitq2_stage_prefill,
         };
         var rank_ocfgs: [abi.HIX2_TP_MAX_WORLD]?expert_pager.MoeOffloadConfig = @splat(null);
         for (dev_indices, 0..) |dev_i, ri| {

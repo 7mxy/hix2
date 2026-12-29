@@ -18,11 +18,15 @@ const util_common = @import("util").common;
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const model_config = @import("../../loader/model_config.zig");
 const spec = @import("../../spec/spec.zig");
 const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const ds41_cfg = @import("config.zig");
 const engram_mod = @import("engram.zig");
+const fitq2_projection = @import("fitq2_projection.zig");
+const fitq2_experts = @import("fitq2_experts.zig");
+const fitq2_dense = @import("fitq2_dense.zig");
 const mtp_mod = @import("mtp.zig");
 const ds41_loader = @import("loader.zig");
 const trellismx_mod = @import("trellismx.zig");
@@ -31,13 +35,123 @@ const SafetensorsDir = st_dir_mod.SafetensorsDir;
 const VramArena = arena_mod.VramArena;
 
 pub const EngramLayerWeights = struct {
+    pub const Wkv = union(enum) {
+        mxfp: mtp_mod.Mxfp8MatrixGpu,
+        fitq2: fitq2_projection.Projection,
+
+        pub fn rows(self: Wkv) u32 {
+            return switch (self) {
+                .mxfp => |matrix| matrix.n_rows,
+                .fitq2 => |matrix| matrix.desc.r_total,
+            };
+        }
+    };
+
     slot: usize,
     embed_head_dim: u32,
-    wkv: mtp_mod.Mxfp8MatrixGpu,
+    wkv: Wkv,
     qk_weight_va: u64, // float[hc_count, hidden] = f32(q_weight) * f32(k_weight)
     wkv_sharded: bool = false,
     wkv_row_start: u32 = 0,
     wkv_total_rows: u32 = 0,
+};
+
+pub const Fitq2EngramLayerPlan = struct {
+    slot: usize,
+    head_dim: u32,
+    q_name: []const u8,
+    k_name: []const u8,
+    wkv_name: []const u8,
+    qk_elements: usize,
+    wkv_plan: fitq_loader_common.ResolvedMatrixPlan,
+
+    pub fn resolve(
+        src: *const fitq_loader_common.Fitq2Source,
+        mc: *const model_config.ModelConfig,
+        layout: *const engram_mod.EngramLayout,
+        slot: usize,
+        tp_world: u32,
+        tp_rank: u32,
+    ) !Fitq2EngramLayerPlan {
+        if (slot >= layout.n_layers or tp_world == 0 or tp_rank >= tp_world) return error.InvalidEngramPlan;
+        const layer = layout.layers[slot];
+        const hc = @max(mc.hc_count, 4);
+        const in_cols = layer.n_hash_cols * layout.head_dim;
+        const out_rows = (hc + 1) * mc.hidden_size;
+
+        var name: [64]u8 = undefined;
+        const index = src.head.index();
+        const q = try index.lookup(try std.fmt.bufPrint(&name, "layers.{d}.engram.q_weight", .{layer.layer_id}), null);
+        const k = try index.lookup(try std.fmt.bufPrint(&name, "layers.{d}.engram.k_weight", .{layer.layer_id}), null);
+        for ([_]@TypeOf(q){ q, k }) |gate| {
+            if (gate.kind != .exact or gate.rank != 2 or gate.shape[0] != hc or gate.shape[1] != mc.hidden_size) {
+                return error.InvalidEngramGateShape;
+            }
+            switch (gate.dtype orelse return error.InvalidEngramGateDtype) {
+                .BF16, .F16, .F32 => {},
+                else => return error.InvalidEngramGateDtype,
+            }
+        }
+        const wkv = try src.lookupMeta(try std.fmt.bufPrint(&name, "layers.{d}.engram.wkv.weight", .{layer.layer_id}));
+        if (wkv.kind != .plain8 or wkv.rank != 2 or wkv.shape[0] != out_rows or wkv.shape[1] != in_cols) {
+            return error.InvalidEngramWkvShape;
+        }
+        if (out_rows % tp_world != 0) return error.InvalidEngramWkvShard;
+        const row_count = out_rows / tp_world;
+        if (row_count % @max(wkv.rot_out, 1) != 0) return error.InvalidEngramWkvShard;
+        const shard: fitq_loader_common.QuantBlobShard = if (tp_world == 1)
+            .full
+        else
+            .{ .row_shard = .{ .row_lo = tp_rank * row_count, .row_count = row_count } };
+        const plan = try fitq_loader_common.ResolvedMatrixPlan.resolve(wkv, shard, fitq_loader_common.v2_codec_opts);
+        if (plan.needs_reencode_plain8) return error.InvalidEngramWkvShard;
+        return .{
+            .slot = slot,
+            .head_dim = layout.head_dim,
+            .q_name = q.name,
+            .k_name = k.name,
+            .wkv_name = wkv.name,
+            .qk_elements = @as(usize, hc) * mc.hidden_size,
+            .wkv_plan = plan,
+        };
+    }
+
+    pub fn arenaBytes(self: *const Fitq2EngramLayerPlan) usize {
+        const p = &self.wkv_plan;
+        return p.qdataLen() + p.effScaleLen() + p.signInLen() + p.outSignsLen() +
+            self.qk_elements * @sizeOf(f32) + @sizeOf(abi.Hix2FitqDesc) + 6 * 256;
+    }
+
+    pub fn upload(
+        self: *const Fitq2EngramLayerPlan,
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        arena: *VramArena,
+        src: *const fitq_loader_common.Fitq2Source,
+    ) !EngramLayerWeights {
+        const q = try src.decodeToF32Alloc(allocator, self.q_name);
+        defer allocator.free(q);
+        const k = try src.decodeToF32Alloc(allocator, self.k_name);
+        defer allocator.free(k);
+        if (q.len != self.qk_elements or k.len != q.len) return error.InvalidEngramGateShape;
+        for (q, k) |*qv, kv| qv.* *= kv;
+        const qk = try arena.allocUpload(device, std.mem.sliceAsBytes(q), 256);
+
+        var sign_cache = fitq_loader_common.SignCache.init(allocator);
+        defer sign_cache.deinit();
+        const p = &self.wkv_plan;
+        const desc = try fitq_loader_common.uploadMatrixPlan(fitq_loader_common.Fitq2Source, allocator, device, arena, src, &sign_cache, fitq_loader_common.v2_codec_opts, self.wkv_name, p, null);
+        const desc_sl = try arena.allocUpload(device, std.mem.asBytes(&desc), 64);
+        return .{
+            .slot = self.slot,
+            .embed_head_dim = self.head_dim,
+            .wkv = .{ .fitq2 = .{ .desc = desc, .desc_va = desc_sl.va } },
+            .qk_weight_va = qk.va,
+            .wkv_sharded = p.r_out != p.n_full,
+            .wkv_row_start = p.rowRanges()[0].row_start,
+            .wkv_total_rows = p.n_full,
+        };
+    }
 };
 
 pub const LoadOptions = struct {
@@ -48,6 +162,7 @@ pub const LoadOptions = struct {
     moe_pool_slots: ?u32 = null,
     kv_reserve_bytes: usize = 16 * 1024 * 1024 * 1024,
     host_embed: bool = false,
+    fitq2_stage_prefill: bool = false,
 };
 
 fn bf16BytesFitFp16(bytes: []const u8) bool {
@@ -92,10 +207,13 @@ pub const QuantMode = enum {
     mxfp8,
     mxfp4_mxfp8,
     trellismx,
+    /// Native FITQ2 container (packed/plain8 + exact records); see fitq2_dense.zig.
+    fitq2,
 
     pub fn fromModelConfig(mc: *const model_config.ModelConfig) !QuantMode {
         if (mc.quant_format.isHi2V6()) return .hi2_v6;
         return switch (mc.quant_format) {
+            .fitq => .fitq2,
             .mxfp4 => .mxfp4,
             .mxfp8 => .mxfp8,
             .mxfp4_mxfp8 => .mxfp4_mxfp8,
@@ -104,14 +222,24 @@ pub const QuantMode = enum {
         };
     }
 
-    pub fn expertFormat(self: QuantMode) expert_pager.Ds41ExpertFormat {
+    fn legacyExpertFormat(self: QuantMode) ?expert_pager.Ds41ExpertFormat {
         return switch (self) {
             .hi2_v6 => .hi2v6,
             .mxfp4, .mxfp4_mxfp8, .trellismx => .mxfp4,
             .mxfp8 => .mxfp8,
+            .fitq2 => null,
         };
     }
 };
+
+/// The FITQ2 source of the load running on this thread (set by `loadFromPathEx` for
+/// `QuantMode.fitq2`, cleared on return). Lets `loadDs41MatEx` and `measureMatrixFootprint`
+/// keep their signatures; every TP rank loads on its own thread.
+threadlocal var fitq2_load_src: ?*const fitq_loader_common.Fitq2Source = null;
+
+fn fitq2SliceOf(sl: MatrixSliceSpec) fitq2_dense.Slice {
+    return .{ .row_start = sl.row_start, .row_count = sl.row_count, .col_start = sl.col_start, .col_count = sl.col_count };
+}
 
 pub const Hi2MatrixGpu = struct {
     desc: abi.Hix2Hi2V6Desc,
@@ -163,10 +291,13 @@ pub const Ds41Mat = union(enum) {
     mxfp8: MxfpMatrixGpu,
     i8_blk: I8BlkMatrixGpu,
     f16_or_bf16: DenseFloatMatrixGpu,
+    /// Native FITQ2 packed/plain8 projection (DS4.1 FITQ2 checkpoints; see fitq2_dense.zig).
+    fitq2: fitq2_projection.Projection,
 
     pub fn rows(self: Ds41Mat) u32 {
         return switch (self) {
             .hi2v6 => |m| m.desc.r_total,
+            .fitq2 => |m| m.desc.r_total,
             .mxfp4, .mxfp8 => |m| m.rows,
             .i8_blk => |m| m.rows,
             .f16_or_bf16 => |m| m.rows,
@@ -176,6 +307,7 @@ pub const Ds41Mat = union(enum) {
     pub fn cols(self: Ds41Mat) u32 {
         return switch (self) {
             .hi2v6 => |m| m.desc.k_cols,
+            .fitq2 => |m| m.desc.k_cols,
             .mxfp4, .mxfp8 => |m| m.cols,
             .i8_blk => |m| m.cols,
             .f16_or_bf16 => |m| m.cols,
@@ -191,6 +323,7 @@ pub const Ds41Mat = union(enum) {
 };
 
 pub const Ds41ExpertBank = union(enum) {
+    fitq2: fitq2_experts.Bank,
     hi2v6: struct {
         w1_descs_va: u64,
         w3_descs_va: u64,
@@ -331,6 +464,45 @@ pub fn planMoeExpertSlice(plan: TpShardPlan, ei_loc: u32) MoeExpertSlice {
     return .{ .start = start_b * align_k, .count = my_b * align_k };
 }
 
+pub const Fitq2ExpertPlan = struct {
+    gate: fitq_loader_common.ResolvedMatrixPlan,
+    up: fitq_loader_common.ResolvedMatrixPlan,
+    down: fitq_loader_common.ResolvedMatrixPlan,
+};
+
+pub fn fitq2ExpertRecords(src: *const fitq_loader_common.Fitq2Source, mc: *const model_config.ModelConfig, layer: u32, expert: u32) !struct { gate_up: fitq_loader_common.RecordMeta, down: fitq_loader_common.RecordMeta } {
+    if (layer >= mc.num_hidden_layers or expert >= mc.n_routed_experts) return error.InvalidFitqExpert;
+    var name_buf: [128]u8 = undefined;
+    const gate_up = try src.lookupMeta(try std.fmt.bufPrint(&name_buf, "layers.{d}.ffn.experts.{d}.gate_up", .{ layer, expert }));
+    const down = try src.lookupMeta(try std.fmt.bufPrint(&name_buf, "layers.{d}.ffn.experts.{d}.down", .{ layer, expert }));
+    const inter = mc.intermediate_size;
+    const hidden = mc.hidden_size;
+    if (inter == 0 or hidden == 0 or gate_up.rank != 2 or down.rank != 2 or
+        gate_up.shape[0] != @as(u64, inter) * 2 or gate_up.shape[1] != hidden or
+        down.shape[0] != hidden or down.shape[1] != inter)
+    {
+        return error.InvalidFitqShape;
+    }
+    return .{ .gate_up = gate_up, .down = down };
+}
+
+/// The FITQ2 DS4.1 export stores gate and up as two row ranges in one record.
+/// Build native descriptors for the two halves without decoding or requantizing either one.
+pub fn planFitq2Expert(src: fitq_loader_common.Fitq2Source, mc: *const model_config.ModelConfig, layer: u32, expert: u32) !Fitq2ExpertPlan {
+    const records = try fitq2ExpertRecords(&src, mc, layer, expert);
+    const inter = mc.intermediate_size;
+    const opts = fitq_loader_common.v2_codec_opts;
+    const plan: Fitq2ExpertPlan = .{
+        .gate = try fitq_loader_common.ResolvedMatrixPlan.resolve(records.gate_up, .{ .row_shard = .{ .row_lo = 0, .row_count = inter } }, opts),
+        .up = try fitq_loader_common.ResolvedMatrixPlan.resolve(records.gate_up, .{ .row_shard = .{ .row_lo = inter, .row_count = inter } }, opts),
+        .down = try fitq_loader_common.ResolvedMatrixPlan.resolve(records.down, .full, opts),
+    };
+    if (plan.gate.needs_reencode_plain8 or plan.up.needs_reencode_plain8 or plan.down.needs_reencode_plain8) {
+        return error.UnsupportedFitqExpertRotation;
+    }
+    return plan;
+}
+
 pub const SharedShardMode = enum { exact, padded };
 
 pub fn sharedShardModeFromEnv(m: util.env.Dsv41SharedShardEnv) SharedShardMode {
@@ -372,6 +544,8 @@ pub fn planTpShardingEx(
     const o_groups_loc = o_groups / tp_world;
     const quant_align: u32 = if (mc.quant_format.isHi2V6())
         @max(@as(u32, mc.hi2_rot_in), 16)
+    else if (mc.quant_format == .fitq and mc.quant_version == 2)
+        128 // FITQ2 A8 blocks and the DS4.1 checkpoint's Hadamard rotations.
     else if (mc.quant_format == .trellismx)
         64
     else
@@ -982,6 +1156,8 @@ pub const DeepSeek41Weights = struct {
     moe_pool: ?*MxfpNvmeExpertPool = null,
     has_offloaded_moe: bool = false,
     engram: ?engram_mod.EngramRuntimeData = null,
+    fitq2_pager: ?*expert_pager.MoeExpertPager = null,
+    fitq2_copy_queue: ?hal.QueueHandle = null,
     mtp: ?mtp_mod.MtpWeights = null,
     expert_pager: ?*expert_pager.Ds41MoePager = null,
     total_vram_bytes: u64,
@@ -997,6 +1173,11 @@ pub const DeepSeek41Weights = struct {
             ep.deinit();
             self.allocator.destroy(ep);
         }
+        if (self.fitq2_pager) |pager| {
+            pager.deinit();
+            self.allocator.destroy(pager);
+        }
+        if (self.fitq2_copy_queue) |queue| self.device.destroyQueue(queue);
         for (self.layers) |*lay| {
             self.allocator.free(lay.wo_a_groups);
             lay.arena.deinit(self.device);
@@ -1758,6 +1939,12 @@ fn loadDs41MatEx(
     slice_spec: MatrixSliceSpec,
     allow_pad_64: bool,
 ) !Ds41Mat {
+    if (qmode == .fitq2) {
+        const fsrc = fitq2_load_src orelse return error.MissingFitq2Source;
+        // Exact records are plain BF16 tensors under the same name: the dense float path loads them.
+        if (try fitq2_dense.isExactMatrix(fsrc, prefix)) return loadMxfpMatFromSource(allocator, device, arena, src, mc, prefix, slice_spec, false, allow_pad_64);
+        return .{ .fitq2 = try fitq2_dense.loadMat(allocator, device, arena, fsrc, prefix, fitq2SliceOf(slice_spec)) };
+    }
     if (qmode == .hi2_v6) {
         if (src != .dir) return error.UnsupportedPackFormat;
         const blob = try loadHi2BlobSliced(allocator, src.dir, prefix, mc, slice_spec);
@@ -1809,6 +1996,13 @@ fn measureMatrixFootprint(
     row_override: u32,
     col_override: u32,
 ) !usize {
+    if (qmode == .fitq2) fitq2_blk: {
+        const fsrc = fitq2_load_src orelse return error.MissingFitq2Source;
+        if (try fitq2_dense.isExactMatrix(fsrc, prefix)) break :fitq2_blk; // dense float sizing below
+        // Overrides are local row/col counts; any start gives the same size for an aligned slice.
+        // wo_a is measured as one row block for all local groups: add per-group descriptor slack.
+        return (try fitq2_dense.matBytes(fsrc, prefix, .{ .row_count = row_override, .col_count = col_override })) + 16 * 1024;
+    }
     if (qmode == .hi2_v6) {
         if (src != .dir) return error.UnsupportedPackFormat;
         const info = try hi2_blob.measureSingleHi2V6BlobInfo(src.dir, prefix, mc.hi2_rot_in, mc.hi2_blk_k);
@@ -2009,6 +2203,22 @@ pub const ModelFootprint = struct {
     pub fn nonMoeBytes(self: *const ModelFootprint) usize {
         return self.globals_bytes + self.dense_bytes;
     }
+
+    pub fn fitq2Placement(self: *const ModelFootprint, vram_budget_mb: usize) !fitq2_experts.StaticPlacement {
+        var page_bytes_sum: usize = 0;
+        for (self.layer_geoms) |g| page_bytes_sum = try std.math.add(usize, page_bytes_sum, g.slot_stride_bytes);
+        return fitq2_experts.staticPlacementForLayerBytes(self.layer_geoms.len, page_bytes_sum, self.tp_plan.n_experts_local, .{ .vram_budget_mb = vram_budget_mb });
+    }
+
+    pub fn fitq2StageBytes(self: *const ModelFootprint, vram_budget_mb: usize) !usize {
+        const placement = try self.fitq2Placement(vram_budget_mb);
+        var max_page_bytes: usize = 0;
+        for (self.layer_geoms) |g| max_page_bytes = @max(max_page_bytes, g.slot_stride_bytes);
+        const n = self.tp_plan.n_experts_local;
+        const bank = try fitq2_experts.stageBankBytes(n, placement.vram_slots, max_page_bytes);
+        if (bank == 0) return 0;
+        return 2 * bank + self.layer_geoms.len * fitq2_experts.stagedTableBytes(n);
+    }
 };
 
 fn isEngramLayerConfigured(mc: *const model_config.ModelConfig, layer: u32) bool {
@@ -2062,6 +2272,73 @@ fn resolveEffectiveModelConfig(
     return mc;
 }
 
+/// Footprint for any DS4.1 checkpoint; FITQ2 sizes from its headers (no payload reads):
+/// dense plans and exact tensors per layer, F16-decoded embed and head rows, the FITQ2 Engram
+/// WKV shard plus its gate, and the largest routed-expert page per layer (slot stride).
+pub fn measureModelFootprintIo(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_path: []const u8,
+    mc_in: model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    allow_no_engram: bool,
+) !ModelFootprint {
+    const qmode = try QuantMode.fromModelConfig(&mc_in);
+    if (qmode != .fitq2) return measureModelFootprintEx(allocator, model_path, mc_in, tp_world, tp_rank, allow_no_engram);
+
+    var dir = try SafetensorsDir.open(allocator, model_path);
+    defer dir.deinit();
+    const src: TensorSource = .{ .dir = &dir };
+    var opened = try fitq_loader_common.openFitq2HeaderAndConfig(allocator, io, model_path, .deepseek41);
+    defer opened.hdr.deinit();
+    const fsrc: fitq_loader_common.Fitq2Source = .{ .head = &opened.hdr.head, .dir_path = model_path };
+    const prev = fitq2_load_src;
+    fitq2_load_src = &fsrc;
+    defer fitq2_load_src = prev;
+
+    const mc = try resolveEffectiveModelConfig(src, mc_in);
+    const plan = try planTpShardingEx(&mc, tp_world, tp_rank, sharedShardModeFromEnv(util.env.getDsv41SharedShardMode()));
+    const embed_b: usize = @as(usize, mc.vocab_size) * mc.hidden_size * 2;
+    const head_b: usize = @as(usize, plan.head_vocab_local) * mc.hidden_size * 2;
+    const norm_b: usize = if (plan.head_vocab_local > 0) ((try getTensorMeta(src, "norm.weight")) orelse return error.MissingTensor).byte_len else 0;
+
+    const layer_geoms = try allocator.alloc(expert_pager.Ds41LayerGeom, mc.num_hidden_layers);
+    errdefer allocator.free(layer_geoms);
+    const has_engram_cfg = !allow_no_engram and (mc.engram_layer_mask != 0 or mc.engram_layer_ids_len > 0);
+    const hc = @max(mc.hc_count, 4);
+    var dense_b: usize = 0;
+    var exp_b: usize = 0;
+    for (0..mc.num_hidden_layers) |li| {
+        const l: u32 = @intCast(li);
+        dense_b += try measureLayerDenseBytes(src, &mc, qmode, plan, l);
+        if (has_engram_cfg and isEngramLayerConfigured(&mc, l)) {
+            var nb: [96]u8 = undefined;
+            const wkv = try fsrc.lookupMeta(try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv.weight", .{l}));
+            const rows: u32 = @intCast(wkv.shape[0] / @max(tp_world, 1));
+            const wkv_pfx = try std.fmt.bufPrint(&nb, "layers.{d}.engram.wkv", .{l});
+            dense_b += (try fitq2_dense.matBytes(&fsrc, wkv_pfx, .{ .row_count = if (tp_world > 1) rows else 0 })) +
+                @as(usize, hc) * mc.hidden_size * @sizeOf(f32) + 6 * 256;
+        }
+        var lp = try fitq2_experts.LayerPlan.resolve(allocator, fsrc, &mc, plan, l);
+        defer lp.deinit();
+        const page = try lp.pageBytes();
+        layer_geoms[li] = .{ .slot_stride_bytes = page, .total_expert_bytes = page * plan.n_experts_local };
+        dense_b += lp.bankBytes();
+        exp_b += page * plan.n_experts_local + 256 * 1024;
+    }
+    return .{
+        .mc = mc,
+        .quant_mode = qmode,
+        .tp_plan = plan,
+        .globals_bytes = embed_b + head_b + norm_b + 64 * 1024,
+        .embed_bytes = embed_b,
+        .dense_bytes = dense_b,
+        .layer_geoms = layer_geoms,
+        .experts_resident_bytes = exp_b,
+    };
+}
+
 pub fn measureModelFootprintEx(
     allocator: std.mem.Allocator,
     model_path: []const u8,
@@ -2076,6 +2353,8 @@ pub fn measureModelFootprintEx(
     defer if (pack_opt) |*p| p.deinit();
 
     const qmode = try QuantMode.fromModelConfig(&mc_in);
+    // FITQ2 opens its container, which needs an Io: use measureModelFootprintIo.
+    if (qmode == .fitq2) return error.Fitq2FootprintNeedsIo;
     const src: TensorSource = if (std.mem.endsWith(u8, model_path, ".hix2pack")) blk: {
         pack_opt = try hix2pack.Hix2PackStream.open(allocator, model_path, false, false);
         break :blk .{ .pack = &(pack_opt.?) };
@@ -2274,6 +2553,18 @@ fn loadEngramMxfp8ViaPread(
     };
 }
 
+/// Wraps a host F16 `[rows, cols]` table as an owned TensorView so the F16/BF16 upload
+/// helpers take FITQ2-decoded embed and head rows unchanged.
+fn tensorViewFromF16(allocator: std.mem.Allocator, vals: []const f16, rows: usize, cols: usize) !TensorView {
+    if (vals.len != rows * cols) return error.InvalidShape;
+    const buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), vals.len * 2);
+    @memcpy(buf, std.mem.sliceAsBytes(vals));
+    var meta: TensorMeta = .{ .dtype = .f16, .ndim = 2, .shape = @splat(0), .byte_len = buf.len };
+    meta.shape[0] = rows;
+    meta.shape[1] = cols;
+    return .{ .allocator = allocator, .meta = meta, .bytes = buf, .owned_buf = buf };
+}
+
 pub fn loadFromPathEx(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2288,7 +2579,6 @@ pub fn loadFromPathEx(
     opts: LoadOptions,
     out_log: anytype,
 ) !DeepSeek41Weights {
-    _ = io;
     if (isUnsupportedContainerPath(model_path)) return error.UnsupportedPackFormat;
     const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
     const qmode = try QuantMode.fromModelConfig(&mc_in);
@@ -2312,10 +2602,35 @@ pub fn loadFromPathEx(
     const mc = try resolveEffectiveModelConfig(src, mc_in);
     const plan = try planTpShardingEx(&mc, tp_world, tp_rank, sharedShardModeFromEnv(util.env.getDsv41SharedShardMode()));
 
+    // FITQ2: open the container once per rank; packed/plain8 records load through it,
+    // exact records through the same safetensors directory as before.
+    var fitq2_opened: ?fitq_loader_common.OpenedFitq2Container = null;
+    defer if (fitq2_opened) |*o| o.c.close();
+    var fitq2_src_store: fitq_loader_common.Fitq2Source = undefined;
+    const prev_fitq2_src = fitq2_load_src;
+    defer fitq2_load_src = prev_fitq2_src;
+    if (qmode == .fitq2) {
+        if (src != .dir or is_metal) return error.UnsupportedPackFormat;
+        fitq2_opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, model_path, .deepseek41, false);
+        const oc = &fitq2_opened.?;
+        fitq2_src_store = .{ .head = &oc.c.head, .c_opt = &oc.c, .dir_path = oc.dir_path };
+        fitq2_load_src = &fitq2_src_store;
+    }
+
     var engram_rt_opt: ?engram_mod.EngramRuntimeData = null;
     errdefer if (engram_rt_opt) |*er| er.deinit();
     const has_engram_cfg = !opts.allow_no_engram and (mc.engram_layer_mask != 0 or mc.engram_layer_ids_len > 0);
-    if (has_engram_cfg) {
+    if (has_engram_cfg and qmode == .fitq2) {
+        const opened = &fitq2_opened.?;
+        engram_rt_opt = try engram_mod.EngramRuntimeData.openFitq2(allocator, &mc, &opened.c, opened.dir_path, opts.tokenizer_path);
+        if (tp_rank == 0) {
+            try out_log.print("[dsv41-engram] attached {d} packed FITQ2 tables (compressed_vocab={d})\n", .{
+                engram_rt_opt.?.layout.n_layers,
+                engram_rt_opt.?.layout.compressed_vocab_size,
+            });
+            try out_log.flush();
+        }
+    } else if (has_engram_cfg) {
         const dir_ptr = if (dir_opt) |*d| d else return error.UnsupportedPackFormat;
         const default_tok = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_path});
         defer allocator.free(default_tok);
@@ -2365,9 +2680,18 @@ pub fn loadFromPathEx(
         };
     }
 
-    var emb_tv = try reqTensorView(allocator, src, "embed.weight");
+    var emb_tv = if (qmode == .fitq2) blk_fe: {
+        const vals = try fitq2_dense.embedF16Alloc(allocator, fitq2_load_src.?, &mc);
+        defer allocator.free(vals);
+        break :blk_fe try tensorViewFromF16(allocator, vals, mc.vocab_size, mc.hidden_size);
+    } else try reqTensorView(allocator, src, "embed.weight");
     defer emb_tv.deinit();
-    var head_tv_opt: ?TensorView = if (plan.head_vocab_local > 0) try reqTensorView(allocator, src, "head.weight") else null;
+    // FITQ2 head is plain8: decode only this rank's vocabulary rows to F16 (the view starts at row 0).
+    var head_tv_opt: ?TensorView = if (plan.head_vocab_local == 0) null else if (qmode == .fitq2) blk_fh: {
+        const vals = try fitq2_dense.headF16RowsAlloc(allocator, fitq2_load_src.?, &mc, plan.head_vocab_offset, plan.head_vocab_local);
+        defer allocator.free(vals);
+        break :blk_fh try tensorViewFromF16(allocator, vals, plan.head_vocab_local, mc.hidden_size);
+    } else try reqTensorView(allocator, src, "head.weight");
     defer if (head_tv_opt) |*ht| ht.deinit();
     var norm_tv_opt: ?TensorView = if (plan.head_vocab_local > 0) try reqTensorView(allocator, src, "norm.weight") else null;
     defer if (norm_tv_opt) |*nt| nt.deinit();
@@ -2394,7 +2718,7 @@ pub fn loadFromPathEx(
         break :blk_he uploaded_emb;
     } else try uploadRawF16OrBf16(device, &globals_arena, emb_tv);
     const head: UploadedTensor = if (head_tv_opt) |ht|
-        try uploadRawF16OrBf16Rows(device, &globals_arena, ht, plan.head_vocab_offset, plan.head_vocab_local)
+        try uploadRawF16OrBf16Rows(device, &globals_arena, ht, if (qmode == .fitq2) 0 else plan.head_vocab_offset, plan.head_vocab_local)
     else
         .{ .va = 0, .is_bf16 = false };
     const norm: UploadedTensor = if (norm_tv_opt) |nt| try uploadNormF16OrBf16(allocator, device, &globals_arena, nt) else .{ .va = 0, .is_bf16 = false };
@@ -2418,8 +2742,8 @@ pub fn loadFromPathEx(
 
     const layer_geoms = try allocator.alloc(expert_pager.Ds41LayerGeom, mc.num_hidden_layers);
     defer allocator.free(layer_geoms);
-    for (0..mc.num_hidden_layers) |li| {
-        layer_geoms[li] = try measureLayerExpertGeom(allocator, model_path, src, &mc, qmode, plan, @intCast(li));
+    if (qmode != .fitq2) {
+        for (0..mc.num_hidden_layers) |li| layer_geoms[li] = try measureLayerExpertGeom(allocator, model_path, src, &mc, qmode, plan, @intCast(li));
     }
 
     var pager_opt: ?*expert_pager.Ds41MoePager = null;
@@ -2427,7 +2751,7 @@ pub fn loadFromPathEx(
         ep.deinit();
         allocator.destroy(ep);
     };
-    if (want_pager) {
+    if (want_pager and qmode != .fitq2) {
         var eff_cfg = offload_cfg_opt.?;
         eff_cfg.dev_idx = dev_idx;
         eff_cfg.vram_kind = mem_kind;
@@ -2437,12 +2761,56 @@ pub fn loadFromPathEx(
         ep_ptr.* = try expert_pager.Ds41MoePager.init(
             allocator,
             device,
-            qmode.expertFormat(),
+            qmode.legacyExpertFormat() orelse return error.UnsupportedQuantMethod,
             layer_geoms,
             plan.n_experts_local,
             eff_cfg,
         );
         pager_opt = ep_ptr;
+    }
+
+    const fitq2_expert_plans: []fitq2_experts.LayerPlan = if (qmode == .fitq2)
+        try allocator.alloc(fitq2_experts.LayerPlan, mc.num_hidden_layers)
+    else
+        &.{};
+    var fitq2_layers_planned: usize = 0;
+    defer if (fitq2_expert_plans.len != 0) {
+        for (fitq2_expert_plans[0..fitq2_layers_planned]) |*layer| layer.deinit();
+        allocator.free(fitq2_expert_plans);
+    };
+    var fitq2_copy_queue: ?hal.QueueHandle = null;
+    errdefer if (fitq2_copy_queue) |queue| device.destroyQueue(queue);
+    var fitq2_pager: ?*expert_pager.MoeExpertPager = null;
+    errdefer if (fitq2_pager) |pager| {
+        pager.deinit();
+        allocator.destroy(pager);
+    };
+    var fitq2_expert_vram: usize = 0;
+    if (qmode == .fitq2) {
+        const page_bytes = try allocator.alloc(usize, fitq2_expert_plans.len);
+        defer allocator.free(page_bytes);
+        var max_page_bytes: usize = 0;
+        for (fitq2_expert_plans, page_bytes, 0..) |*layer, *bytes, li| {
+            layer.* = try fitq2_experts.LayerPlan.resolve(allocator, fitq2_src_store, &mc, plan, @intCast(li));
+            fitq2_layers_planned += 1;
+            bytes.* = try layer.pageBytes();
+            max_page_bytes = @max(max_page_bytes, bytes.*);
+        }
+        const placement = try fitq2_experts.staticPlacement(page_bytes, plan.n_experts_local, offload_cfg_opt);
+        fitq2_expert_vram = placement.vram_bytes;
+        fitq2_copy_queue = try device.createQueue(dev_idx, .normal);
+        fitq2_pager = try fitq2_experts.initStaticPager(allocator, device, dev_idx, fitq2_copy_queue.?, mem_kind, plan.n_experts_local, placement.vram_slots, page_bytes);
+        if (opts.fitq2_stage_prefill) {
+            const cold = plan.n_experts_local - placement.vram_slots;
+            const bank_bytes = try fitq2_experts.stageBankBytes(plan.n_experts_local, placement.vram_slots, max_page_bytes);
+            try fitq2_pager.?.reserveFixedPrefillStage(cold, bank_bytes, mem_kind);
+            fitq2_expert_vram += 2 * bank_bytes;
+            try out_log.print("[dsv41-fitq2] rank={d} prefill cold slots/bank={d} bytes/bank={d}\n", .{ tp_rank, cold, bank_bytes });
+        }
+        try out_log.print("[dsv41-fitq2] rank={d} experts/layer={d} vram_slots/layer={d} expert_vram_bytes={d} expert_ram_bytes={d}\n", .{
+            tp_rank, plan.n_experts_local, placement.vram_slots, placement.vram_bytes, placement.ram_bytes,
+        });
+        try out_log.flush();
     }
 
     const layers = try allocator.alloc(LayerWeights, mc.num_hidden_layers);
@@ -2455,7 +2823,8 @@ pub fn loadFromPathEx(
         }
     }
 
-    var total_vram: u64 = globals_arena.usedBytes() + if (pager_opt) |ep| ep.totalVramBytes() else 0;
+    const legacy_expert_vram = if (pager_opt) |ep| ep.totalVramBytes() else 0;
+    var total_vram: u64 = globals_arena.usedBytes() + legacy_expert_vram + fitq2_expert_vram;
     const o_rank: u32 = mc.o_lora_rank;
     const ne_loc: usize = plan.n_experts_local;
     const hd: u32 = mc.head_dim;
@@ -2590,13 +2959,21 @@ pub fn loadFromPathEx(
         var nb: [256]u8 = undefined;
         const l: u32 = @intCast(li);
         const engram_slot: ?usize = if (engram_rt_opt) |*er| er.layout.slotForLayer(l) else null;
+        const fitq2_engram: ?Fitq2EngramLayerPlan = if (engram_slot != null and qmode == .fitq2)
+            try Fitq2EngramLayerPlan.resolve(&fitq2_src_store, &mc, &engram_rt_opt.?.layout, engram_slot.?, tp_world, tp_rank)
+        else
+            null;
         const is_moe_resident = (qmode == .hi2_v6 or qmode == .trellismx) or (!is_metal) or (l < resident_moe_layers);
-        const engram_b: usize = if (engram_slot != null and dir_opt != null)
+        const engram_b: usize = if (fitq2_engram) |engram|
+            engram.arenaBytes()
+        else if (engram_slot != null and dir_opt != null)
             try measureEngramLayerBytes(allocator, &dir_opt.?, l, tp_world)
         else
             0;
         const dense_b = try measureLayerDenseBytes(src, &mc, qmode, plan, l);
-        const resident_exp_b: usize = if (pager_opt == null and is_moe_resident) blk_rb: {
+        const resident_exp_b: usize = if (qmode == .fitq2)
+            fitq2_expert_plans[li].bankBytes() + (if (fitq2_pager.?.canUsePrefillDualStage()) fitq2_experts.stagedTableBytes(plan.n_experts_local) else 0)
+        else if (pager_opt == null and is_moe_resident) blk_rb: {
             const g = layer_geoms[li];
             break :blk_rb if (qmode == .hi2_v6 or qmode == .trellismx)
                 (if (g.total_expert_bytes > 0) g.total_expert_bytes else g.slot_stride_bytes * ne_loc) + 256 * 1024
@@ -2684,7 +3061,12 @@ pub fn loadFromPathEx(
         errdefer allocator.free(wo_a_groups);
         const woa_pfx = try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_a", .{l});
         var wo_a_mxfp_opt: ?WoAMxfpContigGpu = null;
-        if (qmode == .hi2_v6) {
+        if (qmode == .fitq2) {
+            for (0..plan.o_groups_local) |gl| {
+                const g_global: u32 = plan.o_group_start + @as(u32, @intCast(gl));
+                wo_a_groups[gl] = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, is_metal, woa_pfx, .{ .row_start = g_global * o_rank, .row_count = o_rank });
+            }
+        } else if (qmode == .hi2_v6) {
             if (src != .dir) return error.UnsupportedPackFormat;
             const full_woa_blob = try hi2_blob.packSingleHi2V6BlobFromDir(
                 allocator,
@@ -2928,7 +3310,9 @@ pub fn loadFromPathEx(
 
         const w1_spec = MatrixSliceSpec{ .row_start = plan.moe_inter_start, .row_count = plan.moe_inter_local };
         const w2_spec = MatrixSliceSpec{ .col_start = plan.moe_inter_start, .col_count = plan.moe_inter_local };
-        const experts_bank: Ds41ExpertBank = if (qmode == .trellismx) blk_trellis: {
+        const experts_bank: Ds41ExpertBank = if (qmode == .fitq2)
+            .{ .fitq2 = try fitq2_expert_plans[li].uploadStaticBank(device, &l_arena, fitq2_pager.?, li) }
+        else if (qmode == .trellismx) blk_trellis: {
             if (src != .dir) return error.UnsupportedQuantMethod;
             const tb = try trellismx_mod.loadLayerTrellisBank(
                 allocator,
@@ -3256,7 +3640,9 @@ pub fn loadFromPathEx(
         };
 
         var engram_lay_opt: ?EngramLayerWeights = null;
-        if (engram_slot) |es| {
+        if (fitq2_engram) |engram| {
+            engram_lay_opt = try engram.upload(allocator, device, &l_arena, &fitq2_src_store);
+        } else if (engram_slot) |es| {
             const dir_ptr = &dir_opt.?;
             var q_loc = (try dir_ptr.getTensorLocation(allocator, try std.fmt.bufPrint(&nb, "layers.{d}.engram.q_weight", .{l}))) orelse
                 return error.MissingEngramWeights;
@@ -3276,7 +3662,7 @@ pub fn loadFromPathEx(
             engram_lay_opt = .{
                 .slot = es,
                 .embed_head_dim = tbl_hd,
-                .wkv = e_wkv.mat,
+                .wkv = .{ .mxfp = e_wkv.mat },
                 .qk_weight_va = qk_slice.va,
                 .wkv_sharded = e_wkv.sharded,
                 .wkv_row_start = e_wkv.row_start,
@@ -3363,6 +3749,8 @@ pub fn loadFromPathEx(
         .moe_pool = moe_pool_opt,
         .has_offloaded_moe = (moe_pool_opt != null),
         .engram = engram_rt_opt,
+        .fitq2_pager = fitq2_pager,
+        .fitq2_copy_queue = fitq2_copy_queue,
         .mtp = mtp_opt,
         .expert_pager = pager_opt,
         .total_vram_bytes = total_vram,
@@ -3822,6 +4210,97 @@ test "isMxfp8WeightTensor classifies U8 MXFP8 vs packed MXFP4 accurately" {
     // f8_e4m3 always MXFP8, i8 always MXFP4
     try std.testing.expect(mtp_mod.isMxfp8WeightTensor(.f8_e4m3, 64, 128, 64, 4, .mxfp4_mxfp8));
     try std.testing.expect(!mtp_mod.isMxfp8WeightTensor(.i8, 64, 64, 64, 4, .mxfp4_mxfp8));
+}
+
+test "deepseek41 FITQ2 TP4 keeps shared-expert slices on rotation boundaries" {
+    const t = std.testing;
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.quant_format = .fitq;
+    mc.quant_version = 2;
+    mc.o_groups = 8;
+    mc.n_routed_experts = 384;
+    mc.intermediate_size = 2304;
+    mc.shared_expert_intermediate_size = 2304;
+
+    var covered: u32 = 0;
+    for ([_]u32{ 640, 640, 512, 512 }, 0..) |width, rank| {
+        const plan = try planTpShardingEx(&mc, 4, @intCast(rank), .padded);
+        try t.expect(plan.shared_active and plan.shared_sharded);
+        try t.expectEqual(covered, plan.shared_inter_start);
+        try t.expectEqual(width, plan.shared_inter_local);
+        try t.expectEqual(@as(u32, 0), (plan.shared_inter_start | plan.shared_inter_local) % 128);
+        try t.expectEqual(@as(u32, 16), plan.n_heads_local);
+        try t.expectEqual(@as(u32, 2), plan.o_groups_local);
+        try t.expectEqual(@as(u32, 4), plan.moe_ep_world);
+        try t.expectEqual(@as(u32, 96), plan.n_experts_local);
+        try t.expectEqual(mc.intermediate_size, plan.moe_inter_local);
+        covered += width;
+    }
+    try t.expectEqual(mc.shared_expert_intermediate_size, covered);
+}
+
+test "deepseek41 FITQ2 TP8 covers all 18 shared blocks and 384 routed experts" {
+    const t = std.testing;
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.quant_format = .fitq;
+    mc.quant_version = 2;
+    mc.o_groups = 8;
+    mc.n_routed_experts = 384;
+    mc.intermediate_size = 2304;
+    mc.shared_expert_intermediate_size = 2304;
+
+    var seen: [384]bool = @splat(false);
+    var covered: u32 = 0;
+    for ([_]u32{ 384, 384, 256, 256, 256, 256, 256, 256 }, 0..) |width, rank| {
+        const plan = try planTpShardingEx(&mc, 8, @intCast(rank), .padded);
+        try t.expect(plan.shared_active and plan.shared_sharded);
+        try t.expectEqual(covered, plan.shared_inter_start);
+        try t.expectEqual(width, plan.shared_inter_local);
+        try t.expectEqual(@as(u32, 0), (plan.shared_inter_start | plan.shared_inter_local) % 128);
+        try t.expectEqual(@as(u32, 8), plan.n_heads_local);
+        try t.expectEqual(@as(u32, 1), plan.o_groups_local);
+        try t.expectEqual(@as(u32, 8), plan.moe_ep_world);
+        try t.expectEqual(@as(u32, 48), plan.n_experts_local);
+        try t.expectEqual(mc.intermediate_size, plan.moe_inter_local);
+        try t.expectEqual(@as(u32, @intCast(rank)), plan.moe_ep_rank);
+        try t.expectEqual(@as(u32, @intCast(rank * 8)), plan.head_start);
+        try t.expectEqual(@as(u32, @intCast(rank)), plan.o_group_start);
+        for (0..plan.n_experts_local) |local| {
+            const global = local * plan.moe_ep_world + plan.moe_ep_rank;
+            try t.expect(global < seen.len and !seen[global]);
+            seen[global] = true;
+        }
+        covered += width;
+    }
+    try t.expectEqual(mc.shared_expert_intermediate_size, covered);
+    try t.expect(std.mem.allEqual(bool, &seen, true));
+    try t.expectError(error.InvalidTpRank, planTpShardingEx(&mc, 8, 8, .padded));
+}
+
+test "deepseek41 FITQ2 expert plan preserves fused gate and up halves" {
+    const fitq2 = @import("../../loader/fitq2.zig");
+    const t = std.testing;
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.hidden_size = 256;
+    mc.intermediate_size = 128;
+    const records = [_]fitq2.Record{
+        .{ .name = "layers.0.ffn.experts.0.down", .kind = .@"packed", .layer = 0, .role = "experts", .rank = 2, .shape = .{ 256, 128, 1, 1, 1, 1, 1, 1 }, .code2 = .fq3, .input_major = true, .rot_in = 128, .rot_out = 128 },
+        .{ .name = "layers.0.ffn.experts.0.gate_up", .kind = .@"packed", .layer = 0, .role = "experts", .rank = 2, .shape = .{ 256, 256, 1, 1, 1, 1, 1, 1 }, .code2 = .fq2p5, .input_major = true, .rot_in = 128, .rot_out = 128 },
+    };
+    var head: fitq2.Head = undefined;
+    head.records = &records;
+    head.skipped = &.{};
+    const src: fitq_loader_common.Fitq2Source = .{ .head = &head };
+    const expert = try planFitq2Expert(src, &mc, 0, 0);
+    try t.expectEqual(@as(u32, 128), expert.gate.r_out);
+    try t.expectEqual(@as(u32, 0), expert.gate.rowRanges()[0].row_start);
+    try t.expectEqual(@as(u32, 128), expert.up.r_out);
+    try t.expectEqual(@as(u32, 128), expert.up.rowRanges()[0].row_start);
+    try t.expectEqual(@as(u32, 256), expert.down.r_out);
+    try t.expectEqual(@as(u32, 128), expert.down.k_out);
+    try t.expectError(error.InvalidFitqExpert, planFitq2Expert(src, &mc, 0, mc.n_routed_experts));
+    mc.intermediate_size = 256;
+    try t.expectError(error.InvalidFitqShape, planFitq2Expert(src, &mc, 0, 0));
 }
 
 test "deepseek41 planTpSharding selects TP vs EP fallback for HI2 v6 vs MXFP" {

@@ -11,6 +11,8 @@ const linux = if (is_linux) std.os.linux else struct {};
 const model_config = @import("../../loader/model_config.zig");
 const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const st = @import("../../loader/safetensors.zig");
+const fitq2 = @import("../../loader/fitq2.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const mxfp = @import("../../quant/mxfp.zig");
 const ds41_cfg = @import("config.zig");
 const uni = @import("engram_unicode.zig");
@@ -692,6 +694,8 @@ pub fn preadExact(fd: st.Fd, dst: []u8, off: u64) !void {
 }
 
 const LayerNvmeTable = struct {
+    const PackedRows = struct { code: fitq2.Code, unit: f32, row_fp32: []f32 };
+
     allocator: std.mem.Allocator,
     w_fd: st.Fd,
     s_fd: st.Fd,
@@ -708,6 +712,7 @@ const LayerNvmeTable = struct {
     cache_sc: []u8,
     set_rr: []u8,
     batch_miss_pos: []i32,
+    packed_rows: ?PackedRows = null,
     cache_hits: u64 = 0,
     cache_misses: u64 = 0,
 
@@ -800,6 +805,7 @@ const LayerNvmeTable = struct {
     }
 
     fn deinit(self: *LayerNvmeTable) void {
+        if (self.packed_rows) |packed_rows| self.allocator.free(packed_rows.row_fp32);
         self.allocator.free(self.batch_miss_pos);
         self.allocator.free(self.set_rr);
         self.allocator.free(self.cache_tags);
@@ -807,6 +813,14 @@ const LayerNvmeTable = struct {
         self.allocator.free(self.cache_sc);
         closeFd(self.w_fd);
         if (!self.same_fd) closeFd(self.s_fd);
+    }
+
+    pub fn projectionRowWidth(self: *const LayerNvmeTable) usize {
+        return if (self.packed_rows) |packed_rows| packed_rows.row_fp32.len else self.head_dim;
+    }
+
+    pub fn projectionRowBytes(self: *const LayerNvmeTable) usize {
+        return if (self.packed_rows != null) self.projectionRowWidth() * @sizeOf(f16) else self.head_dim;
     }
 
     fn gatherRows(self: *LayerNvmeTable, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
@@ -1094,8 +1108,7 @@ pub const EngramNvmeStore = struct {
         cache_buckets: usize,
     ) !void {
         if (slot >= MAX_ENGRAM_LAYERS) return error.InvalidTableIndex;
-        if (self.tables[slot]) |*old| old.deinit();
-        self.tables[slot] = try LayerNvmeTable.initWithBuckets(
+        const table = try LayerNvmeTable.initWithBuckets(
             self.allocator,
             w_path,
             w_file_off,
@@ -1106,6 +1119,8 @@ pub const EngramNvmeStore = struct {
             n_scales,
             cache_buckets,
         );
+        if (self.tables[slot]) |*old| old.deinit();
+        self.tables[slot] = table;
     }
 
     pub fn registerLayerTable(
@@ -1142,11 +1157,106 @@ pub const EngramNvmeStore = struct {
         try tbl.gatherRowsWithPool(row_ids, out_q, out_sc, self.io_pools[slot]);
     }
 
+    /// Open the packed streams and scales using the verified container's file offsets.
+    /// The row cache retains the packed bytes, with expansion into FP16 on gather.
+    pub fn registerFitq2Table(
+        self: *EngramNvmeStore,
+        slot: usize,
+        container: *const fitq2.Container,
+        dir: []const u8,
+        name: []const u8,
+        expected_rows: u64,
+        expected_width: u32,
+    ) !void {
+        const rec = try container.index().lookup(name, null);
+        if (rec.kind != .packedrow or rec.rank != 2) return error.UnsupportedEngramTableFormat;
+        if (rec.shape[0] != expected_rows or rec.shape[1] != expected_width) return error.InvalidEngramTableShape;
+        const code = rec.code2 orelse return error.UnsupportedEngramTableFormat;
+        const row_bytes: u32 = @intCast(4 * try fitq2.packedRowWords(code.spec(), expected_width));
+        const fp16_row_bytes = @as(usize, expected_width) * @sizeOf(f16);
+        if (row_bytes > fp16_row_bytes) return error.InvalidEngramTableShape;
+        const stream_ref = fitq_loader_common.findPartRef(rec.refs, "streams") orelse return error.MissingEngramWeights;
+        const scale_ref = fitq_loader_common.findPartRef(rec.refs, "scale") orelse return error.MissingEngramWeights;
+        const stream = container.head.shards[stream_ref.shard_idx];
+        const scale = container.head.shards[scale_ref.shard_idx];
+        const stream_path = try std.fs.path.join(self.allocator, &.{ dir, stream.file });
+        defer self.allocator.free(stream_path);
+        const scale_path = try std.fs.path.join(self.allocator, &.{ dir, scale.file });
+        defer self.allocator.free(scale_path);
+        const row_fp32 = try self.allocator.alloc(f32, expected_width);
+        errdefer self.allocator.free(row_fp32);
+        try self.registerLayerTable(
+            slot,
+            stream_path,
+            stream.data_offset + stream_ref.offset,
+            scale_path,
+            scale.data_offset + scale_ref.offset,
+            expected_rows,
+            row_bytes,
+            2,
+        );
+        self.tables[slot].?.packed_rows = .{ .code = code, .unit = rec.unit32(), .row_fp32 = row_fp32 };
+    }
+
+    pub fn gatherFitq2Rows(
+        self: *EngramNvmeStore,
+        slot: usize,
+        row_ids: []const u64,
+        streams: []u8,
+        scales: []u8,
+        row_fp32: []f32,
+        out: []f16,
+    ) !void {
+        if (slot >= self.tables.len) return error.InvalidTableIndex;
+        const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
+        const packed_rows = tbl.packed_rows orelse return error.UnsupportedEngramTableFormat;
+        const width = packed_rows.row_fp32.len;
+        if (out.len % width != 0 or out.len / width != row_ids.len or row_fp32.len != width) return error.LengthMismatch;
+        for (row_ids) |row| if (row >= tbl.total_rows) return error.IndexOutOfRange;
+        try self.gatherRows(slot, row_ids, streams, scales);
+        const row_bytes: usize = tbl.head_dim;
+        for (0..row_ids.len) |i| {
+            try decodeFitq2Row(packed_rows, streams, scales, row_bytes, i, row_fp32);
+            for (out[i * width ..][0..width], row_fp32) |*dst, v| dst.* = @floatCast(v);
+        }
+    }
+
+    fn decodeFitq2Row(packed_rows: LayerNvmeTable.PackedRows, streams: []const u8, scales: []const u8, row_bytes: usize, i: usize, out: []f32) !void {
+        const scale = std.mem.readInt(u16, scales[i * 2 ..][0..2], .little);
+        try fitq2.decodePackedRow(packed_rows.code, packed_rows.unit, streams[i * row_bytes ..][0..row_bytes], scale, out);
+    }
+
+    /// Stage legacy quantized rows or FP16 FITQ2 rows in row-id order for WKV.
+    pub fn gatherProjectionRows(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
+        if (slot >= self.tables.len) return error.InvalidTableIndex;
+        const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
+        const packed_rows = tbl.packed_rows orelse return self.gatherRows(slot, row_ids, out_q, out_sc);
+        const fp16_row_bytes = tbl.projectionRowBytes();
+        if (out_q.len != row_ids.len * fp16_row_bytes or out_sc.len != row_ids.len * 2) return error.LengthMismatch;
+        for (row_ids) |row| if (row >= tbl.total_rows) return error.IndexOutOfRange;
+
+        const packed_row_bytes = tbl.head_dim;
+        const streams = out_q[0 .. row_ids.len * packed_row_bytes];
+        try self.gatherRows(slot, row_ids, streams, out_sc);
+        // Expand in reverse so FP16 writes cannot clobber any earlier packed row.
+        var i = row_ids.len;
+        while (i > 0) {
+            i -= 1;
+            try decodeFitq2Row(packed_rows, streams, out_sc, packed_row_bytes, i, packed_rows.row_fp32);
+            const expanded = out_q[i * fp16_row_bytes ..][0..fp16_row_bytes];
+            for (packed_rows.row_fp32, 0..) |value, col| {
+                const half: f16 = @floatCast(value);
+                std.mem.writeInt(u16, expanded[col * 2 ..][0..2], @bitCast(half), .little);
+            }
+        }
+    }
+
     pub const GatherReq = struct {
         slot: usize,
         row_ids: []const u64,
         out_q: []u8,
         out_sc: []u8,
+        stage_projection: bool = false,
     };
 
     /// Gathers several Engram layers at the same time: one thread per extra layer, each on its own
@@ -1160,7 +1270,12 @@ pub const EngramNvmeStore = struct {
             req: GatherReq,
             err: ?anyerror = null,
             fn run(j: *@This()) void {
-                j.store.gatherRows(j.req.slot, j.req.row_ids, j.req.out_q, j.req.out_sc) catch |e| {
+                const r = j.req;
+                const result = if (r.stage_projection)
+                    j.store.gatherProjectionRows(r.slot, r.row_ids, r.out_q, r.out_sc)
+                else
+                    j.store.gatherRows(r.slot, r.row_ids, r.out_q, r.out_sc);
+                result catch |e| {
                     j.err = e;
                 };
             }
@@ -1193,6 +1308,30 @@ pub const EngramRuntimeData = struct {
     tmap: CompressedTokenMap,
     layout: EngramLayout,
     nvme: EngramNvmeStore,
+
+    pub fn openFitq2(
+        allocator: std.mem.Allocator,
+        mc: *const model_config.ModelConfig,
+        container: *const fitq2.Container,
+        model_dir: []const u8,
+        tokenizer_path: ?[]const u8,
+    ) !EngramRuntimeData {
+        const default_path = try std.fs.path.join(allocator, &.{ model_dir, "tokenizer.json" });
+        defer allocator.free(default_path);
+        var tokenizer = try tokenizer_mod.BpeTokenizer.loadFromFile(allocator, tokenizer_path orelse default_path);
+        defer tokenizer.deinit();
+        var tmap = try buildCompressedTokenMap(allocator, &tokenizer);
+        errdefer tmap.deinit(allocator);
+        const layout = try EngramLayout.fromConfig(mc, &tmap);
+        var nvme = EngramNvmeStore.init(allocator);
+        errdefer nvme.deinit();
+        for (layout.layers[0..layout.n_layers], 0..) |layer, slot| {
+            var name_buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "layers.{d}.engram.embed.weight", .{layer.layer_id});
+            try nvme.registerFitq2Table(slot, container, model_dir, name, layer.num_embeddings, layout.head_dim);
+        }
+        return .{ .tmap = tmap, .layout = layout, .nvme = nvme };
+    }
 
     pub fn deinit(self: *EngramRuntimeData) void {
         self.tmap.deinit(self.nvme.allocator);
@@ -1430,6 +1569,74 @@ test "deepseek41 EngramNvmeStore gathers exact MXFP8 weight and scale bytes with
     try std.testing.expectEqual(ds41_cfg.DeepSeek41Defaults.engram_n_heads, def_lay.n_heads);
     try std.testing.expectEqual(ds41_cfg.DeepSeek41Defaults.engram_head_dim, def_lay.head_dim);
     try std.testing.expect(def_lay.layers[0].primes[0][0] >= ds41_cfg.DeepSeek41Defaults.engram_vocab_size);
+}
+
+test "deepseek41 FITQ2 Engram gathers packed rows from shard offsets" {
+    const t = std.testing;
+    const allocator = t.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const rows = 2;
+    const width = 256;
+    const spec = comptime fitq2.Code.fq6.spec();
+    const row_bytes = 4 * @as(usize, spec.W);
+    const stream_bytes = rows * row_bytes;
+    const data_offset = 8;
+    var bytes: [data_offset + stream_bytes + rows * 2]u8 = @splat(0);
+    bytes[0] = 0xff;
+    std.mem.writeInt(u16, bytes[data_offset + stream_bytes ..][0..2], 0x3800, .little);
+    std.mem.writeInt(u16, bytes[data_offset + stream_bytes + 2 ..][0..2], 0x4000, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "table.safetensors", .data = &bytes });
+    const records = [_]fitq2.Record{.{
+        .name = "engram",
+        .kind = .packedrow,
+        .layer = 1,
+        .role = "table",
+        .rank = 2,
+        .shape = .{ rows, width, 1, 1, 1, 1, 1, 1 },
+        .code2 = .fq6,
+        .unit = spec.unit64(),
+        .refs = &.{
+            .{ .name = "streams", .offset = 0, .nbytes = stream_bytes },
+            .{ .name = "scale", .offset = stream_bytes, .nbytes = rows * 2 },
+        },
+    }};
+    var fixture: fitq2.Container = undefined;
+    fixture.head.records = &records;
+    fixture.head.skipped = &.{};
+    fixture.head.shards = &.{.{ .file = "table.safetensors", .bytes = bytes.len, .data_offset = data_offset, .sha256 = @splat(0), .group = "engram" }};
+
+    var store = EngramNvmeStore.init(allocator);
+    defer store.deinit();
+    try store.registerFitq2Table(0, &fixture, dir, "engram", rows, width);
+    try t.expectError(error.InvalidEngramTableShape, store.registerFitq2Table(0, &fixture, dir, "engram", rows, 128));
+    var streams: [3 * row_bytes]u8 = undefined;
+    var scales: [3 * 2]u8 = undefined;
+    var scratch: [width]f32 = undefined;
+    var gathered: [3 * width]f16 = undefined;
+    try t.expectError(error.IndexOutOfRange, store.gatherFitq2Rows(0, &.{ 1, 0, 2 }, &streams, &scales, &scratch, &gathered));
+    try store.gatherFitq2Rows(0, &.{ 1, 0, 1 }, &streams, &scales, &scratch, &gathered);
+    for ([_]f32{ 2, 0.5, 2 }, 0..) |scale, row| {
+        const want: f16 = @floatCast(fitq2.weight(spec, 0, spec.unit32(), scale));
+        for (gathered[row * width ..][0..width]) |value| try t.expectEqual(want, value);
+    }
+    try t.expectEqual(@as(u64, 2), store.tables[0].?.cache_misses);
+    try store.gatherFitq2Rows(0, &.{ 1, 0, 1 }, &streams, &scales, &scratch, &gathered);
+    try t.expectEqual(@as(u64, 4), store.tables[0].?.cache_hits);
+
+    const tbl = &store.tables[0].?;
+    try t.expectEqual(@as(usize, width), tbl.projectionRowWidth());
+    try t.expectEqual(@as(usize, width * 2), tbl.projectionRowBytes());
+    var staged: [3 * width * 2]u8 = @splat(0xAB);
+    try t.expectError(error.IndexOutOfRange, store.gatherProjectionRows(0, &.{ 1, 0, 2 }, &staged, &scales));
+    for (staged) |v| try t.expectEqual(@as(u8, 0xAB), v);
+    try t.expectError(error.LengthMismatch, store.gatherProjectionRows(0, &.{ 1, 0, 1 }, staged[1..], &scales));
+    try store.gatherRowsMulti(&.{.{ .slot = 0, .row_ids = &.{ 1, 0, 1 }, .out_q = &staged, .out_sc = &scales, .stage_projection = true }});
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&gathered), &staged);
+    try t.expectEqual(@as(u64, 7), tbl.cache_hits);
 }
 
 test "deepseek41 EngramNvmeStore gatherRowsMulti matches per-layer gatherRows" {

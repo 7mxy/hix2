@@ -1,0 +1,545 @@
+//! Native FITQ2 layer sources for the packed expert pager. Each EP rank owns
+//! intact experts and stages their original fused gate/up and down records.
+
+const std = @import("std");
+const abi = @import("abi");
+const model_config = @import("../../loader/model_config.zig");
+const fitq = @import("../../loader/fitq_loader_common.zig");
+const hal = @import("../../hal/hal.zig");
+const arena_mod = @import("../../mem/arena.zig");
+const fitq2_projection = @import("fitq2_projection.zig");
+const pager_mod = @import("../../mem/expert_pager.zig");
+const weights = @import("weights.zig");
+
+pub const StaticPlacement = struct {
+    vram_slots: u32,
+    vram_bytes: usize,
+    ram_bytes: usize,
+};
+
+pub fn stageBankBytes(expert_count: u32, vram_slots: u32, max_page_bytes: usize) !usize {
+    if (vram_slots > expert_count) return error.InvalidFitq2ExpertPlacement;
+    return std.math.mul(usize, expert_count - vram_slots, max_page_bytes);
+}
+
+pub fn stagedTableBytes(expert_count: u32) usize {
+    return 2 * @as(usize, expert_count) * @sizeOf(abi.Hix2FitqDesc) + 2 * 64;
+}
+
+pub fn staticPlacement(page_bytes: []const usize, expert_count: u32, config: ?pager_mod.MoeOffloadConfig) !StaticPlacement {
+    if (expert_count == 0 or page_bytes.len == 0) return error.InvalidFitq2ExpertPlacement;
+    var page_bytes_sum: usize = 0;
+    for (page_bytes) |bytes| {
+        if (bytes == 0) return error.InvalidFitq2ExpertPlacement;
+        page_bytes_sum = try std.math.add(usize, page_bytes_sum, bytes);
+    }
+    return staticPlacementForLayerBytes(page_bytes.len, page_bytes_sum, expert_count, config);
+}
+
+pub fn staticPlacementForLayerBytes(layer_count: usize, page_bytes_sum: usize, expert_count: u32, config: ?pager_mod.MoeOffloadConfig) !StaticPlacement {
+    if (layer_count == 0 or page_bytes_sum == 0 or expert_count == 0) return error.InvalidFitq2ExpertPlacement;
+    const cfg: pager_mod.MoeOffloadConfig = config orelse .{ .vram_slots_per_layer = expert_count };
+    const mib = 1024 * 1024;
+    var slots: usize = expert_count;
+    if (cfg.vram_slots_per_layer > 0) slots = @min(slots, cfg.vram_slots_per_layer);
+    if (cfg.vram_slots_total > 0) slots = @min(slots, cfg.vram_slots_total / layer_count);
+    if (cfg.vram_budget_mb > 0) slots = @min(slots, try std.math.mul(usize, cfg.vram_budget_mb, mib) / page_bytes_sum);
+    if (slots == 0) return error.InsufficientFitq2ExpertVram;
+
+    const ram_slots = expert_count - slots;
+    const ram_bytes = try std.math.mul(usize, ram_slots, page_bytes_sum);
+    if (cfg.ram_slots_per_layer > 0 and ram_slots > cfg.ram_slots_per_layer) return error.InsufficientFitq2ExpertRam;
+    if (cfg.ram_budget_mb > 0 and ram_bytes > try std.math.mul(usize, cfg.ram_budget_mb, mib)) return error.InsufficientFitq2ExpertRam;
+    return .{
+        .vram_slots = @intCast(slots),
+        .vram_bytes = try std.math.mul(usize, slots, page_bytes_sum),
+        .ram_bytes = ram_bytes,
+    };
+}
+
+test "DeepSeek FITQ2 static expert placement accounts for unequal layer sizes and both tiers" {
+    const mib = 1024 * 1024;
+    const pages = [_]usize{ 2 * mib, 3 * mib };
+    const defaults = try staticPlacement(&pages, 96, null);
+    try std.testing.expectEqual(@as(u32, 96), defaults.vram_slots);
+    try std.testing.expectEqual(@as(usize, 480 * mib), defaults.vram_bytes);
+    try std.testing.expectEqual(@as(usize, 0), defaults.ram_bytes);
+
+    const constrained = try staticPlacement(&pages, 96, .{ .vram_slots_total = 63, .vram_budget_mb = 100 });
+    try std.testing.expectEqual(@as(u32, 20), constrained.vram_slots);
+    try std.testing.expectEqual(@as(usize, 380 * mib), constrained.ram_bytes);
+    try std.testing.expectError(error.InsufficientFitq2ExpertRam, staticPlacement(&pages, 96, .{ .vram_budget_mb = 100, .ram_budget_mb = 379 }));
+    try std.testing.expectError(error.InsufficientFitq2ExpertVram, staticPlacement(&pages, 96, .{ .vram_budget_mb = 4 }));
+}
+
+pub fn initStaticPager(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    q_copy: hal.QueueHandle,
+    mem_kind: hal.MemKind,
+    expert_count: u32,
+    vram_slots: u32,
+    page_bytes: []const usize,
+) !*pager_mod.MoeExpertPager {
+    if (vram_slots == 0 or vram_slots > expert_count) return error.InvalidFitq2ExpertPlacement;
+    const pager = try allocator.create(pager_mod.MoeExpertPager);
+    errdefer allocator.destroy(pager);
+    pager.* = try pager_mod.MoeExpertPager.initStaged(allocator, device, q_copy, page_bytes.len, expert_count, page_bytes, .{
+        .dev_idx = dev_idx,
+        .vram_kind = mem_kind,
+        .vram_slots_per_layer = vram_slots,
+        .ram_slots_per_layer = expert_count - vram_slots,
+        .min_slots_per_layer = 1,
+        .shared_vram_slab = false,
+        .non_inclusive = true,
+    });
+    return pager;
+}
+
+pub const Bank = struct {
+    gate_up_descs_va: u64,
+    down_descs_va: u64,
+    stage_gate_up_descs_va: u64 = 0,
+    stage_down_descs_va: u64 = 0,
+    gate_up_sign_va: u64,
+    gate_up_rot_in: u32,
+    gate_up_codes: u32,
+    down_codes: u32,
+    n_experts_local: u32,
+    ep_rank: u32,
+    ep_world: u32,
+    host_experts: u32,
+
+    pub fn staged(self: Bank) Bank {
+        var bank = self;
+        bank.gate_up_descs_va = self.stage_gate_up_descs_va;
+        bank.down_descs_va = self.stage_down_descs_va;
+        return bank;
+    }
+};
+
+fn useGroupedPrefill(value: ?[]const u8, world: usize, all_gfx1030: bool) bool {
+    const mode = value orelse "auto";
+    if (std.mem.eql(u8, mode, "auto")) return all_gfx1030 and (world == 2 or world == 4);
+    return std.mem.eql(u8, mode, "1");
+}
+
+pub fn groupedPrefillEnabled(world: usize, all_gfx1030: bool) bool {
+    const env = @import("util").env;
+    return useGroupedPrefill(env.getSlice(env.Names.ds41_fitq2_grouped_prefill), world, all_gfx1030);
+}
+
+test "DeepSeek FITQ2 grouped prefill auto requires homogeneous gfx1030 TP2 or TP4" {
+    for ([_]usize{ 1, 2, 4, 8 }) |world| {
+        const expected = world == 2 or world == 4;
+        try std.testing.expectEqual(expected, useGroupedPrefill(null, world, true));
+        try std.testing.expectEqual(expected, useGroupedPrefill("auto", world, true));
+        try std.testing.expect(!useGroupedPrefill(null, world, false));
+        try std.testing.expect(!useGroupedPrefill("0", world, true));
+        try std.testing.expect(!useGroupedPrefill("invalid", world, true));
+        try std.testing.expect(useGroupedPrefill("1", world, false));
+    }
+}
+
+pub fn loadGroupedSortKernel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    hsaco_dir: []const u8,
+) !hal.KernelDesc {
+    const module = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
+    return try device.getKernel(module, "hix2_qwen4_moe_sort_tiles_1cta");
+}
+
+pub const GroupedTiles = struct {
+    sorted_ids_va: u64,
+    cta_info_va: u64,
+    num_ctas_va: u64,
+
+    const rows: u32 = 16;
+
+    pub fn sort(
+        self: GroupedTiles,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernel: hal.KernelDesc,
+        eids_va: u64,
+        tokens: u32,
+        top_k: u32,
+        expert_count: u32,
+    ) !void {
+        const args: abi.Hix2MoeSortTilesArgs = .{
+            .router_ids_va = eids_va,
+            .sorted_ids_va = self.sorted_ids_va,
+            .cta_info_va = self.cta_info_va,
+            .num_ctas_va = self.num_ctas_va,
+            .m_tokens = tokens,
+            .top_k = top_k,
+            .expert_mod = expert_count,
+            .tile_bm = rows,
+        };
+        try device.submitKernelEx(q, kernel, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    }
+};
+
+pub const Forward = struct {
+    kernels: fitq.Fitq2Kernels,
+    input: fitq2_projection.Scratch,
+    intermediate: fitq2_projection.Scratch,
+    gate_up: arena_mod.VramSlice,
+
+    pub fn scratchBytes(tokens: usize, top_k: u32, hidden: u32, inter: u32) usize {
+        const pairs = tokens * top_k;
+        return tokens * (hidden + 8 * ((@as(usize, hidden) + 127) / 128)) +
+            pairs * (5 * @as(usize, inter) + 8 * ((@as(usize, inter) + 127) / 128)) + 7 * 128;
+    }
+
+    pub fn init(arena: *arena_mod.VramArena, kernels: fitq.Fitq2Kernels, tokens: u32, top_k: u32, hidden: u32, inter: u32) !Forward {
+        if (kernels.clamped_swiglu_quant_a8_blk128 == null) return error.MissingFitq2ClampedSwiglu;
+        const pairs = tokens * top_k;
+        return .{
+            .kernels = kernels,
+            .input = try fitq2_projection.Scratch.alloc(arena, tokens, hidden),
+            .intermediate = try fitq2_projection.Scratch.alloc(arena, pairs, inter),
+            .gate_up = try arena.alloc(@as(usize, pairs) * 2 * inter * @sizeOf(f16), 128),
+        };
+    }
+
+    pub fn submit(
+        self: *const Forward,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        bank: Bank,
+        norm_va: u64,
+        eids_va: u64,
+        output_va: u64,
+        tokens: u32,
+        top_k: u32,
+        hidden: u32,
+        inter: u32,
+        limit: f32,
+        grouped_tiles: ?GroupedTiles,
+    ) !void {
+        const pairs = tokens * top_k;
+        const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
+        const quant: abi.Hix2FitqQuantA8Blk128Args = .{
+            .x_va = norm_va,
+            .sign_in_va = bank.gate_up_sign_va,
+            .out_i8_va = self.input.activation.va,
+            .out_sc_va = self.input.scales.va,
+            .out_sum_va = self.input.sums.va,
+            .n_rows = tokens,
+            .k_cols = hidden,
+            .rot_in = bank.gate_up_rot_in,
+            .x_stride = hidden,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+            ._pad = 0,
+        };
+        try device.submitKernelEx(q, self.kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, fitq.quantDynLdsBytes(bank.gate_up_rot_in), std.mem.asBytes(&quant), null, opts);
+        try self.submitMixedMatmul(device, q, bank.gate_up_codes, .{
+            .x_i8_va = self.input.activation.va,
+            .x_sc_va = self.input.scales.va,
+            .x_sum_va = self.input.sums.va,
+            .desc_va = bank.gate_up_descs_va,
+            .router_ids_va = eids_va,
+            .out_va = self.gate_up.va,
+            .m_tokens = pairs,
+            .out_stride = 2 * inter,
+            .expert_mod = bank.n_experts_local,
+            .x_src_div = top_k,
+            .out_f32 = 0,
+            .use_slc = 0,
+        }, grouped_tiles, opts);
+
+        const swiglu: abi.Hix2FitqClampedSwigluQuantA8Args = .{
+            .swiglu = .{
+                .gate_up_va = self.gate_up.va,
+                .w13_descs_va = bank.gate_up_descs_va,
+                .w2_descs_va = bank.down_descs_va,
+                .sorted_ids_va = eids_va,
+                .out_i8_va = self.intermediate.activation.va,
+                .out_sc_va = self.intermediate.scales.va,
+                .out_sum_va = self.intermediate.sums.va,
+                .n_pairs = pairs,
+                .k_cols = inter,
+                .expert_mod = bank.n_experts_local,
+                .gate_up_stride = 2 * inter,
+            },
+            .limit = limit,
+            ._pad = 0,
+        };
+        try device.submitKernelEx(q, self.kernels.clamped_swiglu_quant_a8_blk128.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&swiglu), null, opts);
+        try self.submitMixedMatmul(device, q, bank.down_codes, .{
+            .x_i8_va = self.intermediate.activation.va,
+            .x_sc_va = self.intermediate.scales.va,
+            .x_sum_va = self.intermediate.sums.va,
+            .desc_va = bank.down_descs_va,
+            .router_ids_va = eids_va,
+            .out_va = output_va,
+            .m_tokens = pairs,
+            .out_stride = hidden,
+            .expert_mod = bank.n_experts_local,
+            .x_src_div = 1,
+            .out_f32 = 0,
+            .use_slc = 0,
+        }, grouped_tiles, opts);
+        const unrot: abi.Hix2FitqUnrotOutArgs = .{
+            .y_va = output_va,
+            .out_signs_va = 0,
+            .descs_va = bank.down_descs_va,
+            .eids_va = eids_va,
+            .n_rows = pairs,
+            .n_cols = hidden,
+            .rot_out = 1,
+            .out_stride = hidden,
+            .expert_mod = bank.n_experts_local,
+            .is_f32 = 0,
+        };
+        try device.submitKernelEx(q, self.kernels.unrot_out, .{ (hidden + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&unrot), null, opts);
+    }
+
+    fn submitMixedMatmul(
+        self: *const Forward,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        codes: u32,
+        args: abi.Hix2FitqGemvA8Args,
+        grouped_tiles: ?GroupedTiles,
+        opts: hal.DispatchOpts,
+    ) !void {
+        var pending = codes;
+        for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels }{
+            .{ .mask = fitq.FITQ2_V4_LO_CODE_MASK, .kernels = self.kernels.v4_lo },
+            .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi },
+        }) |group| {
+            // Preserve the decode launches while measuring grouped prefill independently.
+            if (grouped_tiles == null and group.mask == fitq.FITQ2_V4_HI_CODE_MASK) break;
+            if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
+                try submitMatmul(device, q, group.kernels, args, grouped_tiles, opts);
+                pending &= ~group.mask;
+            }
+        }
+        while (pending != 0) {
+            const code = @ctz(pending);
+            pending &= pending - 1;
+            try submitMatmul(device, q, self.kernels.forCode(code), args, grouped_tiles, opts);
+        }
+    }
+
+    fn submitMatmul(
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernels: fitq.Fitq2CodeKernels,
+        args: abi.Hix2FitqGemvA8Args,
+        grouped_tiles: ?GroupedTiles,
+        opts: hal.DispatchOpts,
+    ) !void {
+        if (grouped_tiles) |tiles| {
+            const gemm: abi.Hix2FitqGemmA8Args = .{
+                .x_i8_va = args.x_i8_va,
+                .x_sc_va = args.x_sc_va,
+                .x_sum_va = args.x_sum_va,
+                .sorted_ids_va = tiles.sorted_ids_va,
+                .cta_info_va = tiles.cta_info_va,
+                .num_ctas_va = tiles.num_ctas_va,
+                .descs_va = args.desc_va,
+                .out_va = args.out_va,
+                .pairs = args.m_tokens,
+                .x_src_div = args.x_src_div,
+                .out_stride = args.out_stride,
+                .expert_mod = args.expert_mod,
+                .out_f32 = args.out_f32,
+                .split_k = 0,
+            };
+            // Per-expert tail CTAs add at most BM-1 padded rows per nonempty expert.
+            const padding = @as(u64, GroupedTiles.rows - 1) * @min(args.m_tokens, args.expert_mod);
+            const max_ctas: u32 = @intCast((args.m_tokens + padding) / GroupedTiles.rows);
+            try device.submitKernelEx(q, kernels.gemm_a8_bm16, .{ max_ctas, (args.out_stride + 127) / 128, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
+        } else {
+            try device.submitKernelEx(q, kernels.gemv_a8, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        }
+    }
+};
+
+const Expert = struct {
+    gate_up: fitq.ResolvedMatrixPlan,
+    down: fitq.ResolvedMatrixPlan,
+
+    fn layout(self: *const Expert) pager_mod.FitqExpertLayout {
+        return .{ .w13 = self.gate_up.toPagerLayout(0, 0, false), .w2 = self.down.toPagerLayout(0, 0, false) };
+    }
+};
+
+pub const LayerPlan = struct {
+    allocator: std.mem.Allocator,
+    source: fitq.Fitq2Source,
+    experts: []Expert,
+    ep_rank: u32,
+    ep_world: u32,
+
+    pub fn resolve(
+        allocator: std.mem.Allocator,
+        src: fitq.Fitq2Source,
+        mc: *const model_config.ModelConfig,
+        tp: weights.TpShardPlan,
+        layer: u32,
+    ) !LayerPlan {
+        if (tp.moe_tp_world != 1 or tp.moe_ep_world == 0 or tp.moe_ep_rank >= tp.moe_ep_world or
+            tp.n_experts_local == 0 or tp.n_experts_local * tp.moe_ep_world != mc.n_routed_experts)
+        {
+            return error.UnsupportedFitq2ExpertPlacement;
+        }
+        const experts = try allocator.alloc(Expert, tp.n_experts_local);
+        errdefer allocator.free(experts);
+        for (experts, 0..) |*expert, local_id| {
+            const global_id: u32 = @intCast(local_id * tp.moe_ep_world + tp.moe_ep_rank);
+            const records = try weights.fitq2ExpertRecords(&src, mc, layer, global_id);
+            expert.* = .{
+                .gate_up = try fitq.ResolvedMatrixPlan.resolve(records.gate_up, .full, fitq.v2_codec_opts),
+                .down = try fitq.ResolvedMatrixPlan.resolve(records.down, .full, fitq.v2_codec_opts),
+            };
+            if (expert.gate_up.needs_reencode_plain8 or expert.down.needs_reencode_plain8 or
+                (expert.down.rot_in != 1 and expert.down.rot_in != 128) or
+                mc.intermediate_size % @max(expert.gate_up.rot_out, 1) != 0)
+            {
+                return error.UnsupportedFitqExpertRotation;
+            }
+        }
+        return .{
+            .allocator = allocator,
+            .source = src,
+            .experts = experts,
+            .ep_rank = tp.moe_ep_rank,
+            .ep_world = tp.moe_ep_world,
+        };
+    }
+
+    pub fn deinit(self: *LayerPlan) void {
+        self.allocator.free(self.experts);
+        self.* = undefined;
+    }
+
+    pub fn pageBytes(self: *const LayerPlan) !usize {
+        var largest: usize = 0;
+        for (self.experts) |*expert| {
+            largest = @max(largest, try pager_mod.computeFitqExpertSlabBytes(expert.layout()));
+        }
+        return largest;
+    }
+
+    pub fn bankBytes(self: *const LayerPlan) usize {
+        return 2 * self.experts.len * @sizeOf(abi.Hix2FitqDesc) + self.experts[0].gate_up.signInLen() + 3 * 64;
+    }
+
+    pub fn stage(self: *const LayerPlan, pager: *pager_mod.MoeExpertPager, layer_idx: usize) !void {
+        try self.stageWithSign(pager, layer_idx, 0);
+    }
+
+    /// Resolve every descriptor to a stable VRAM or GPU-visible RAM address.
+    /// The owning loader keeps the pager alive without promoting or evicting pages.
+    pub fn uploadStaticBank(
+        self: *const LayerPlan,
+        device: hal.DeviceHAL,
+        arena: *arena_mod.VramArena,
+        pager: *pager_mod.MoeExpertPager,
+        layer_idx: usize,
+    ) !Bank {
+        const first = &self.experts[0].gate_up;
+        const first_sign = try self.signIn(first);
+        var gate_up_codes: u32 = 0;
+        var down_codes: u32 = 0;
+        for (self.experts) |*expert| {
+            if (expert.gate_up.rot_in != first.rot_in or !std.mem.eql(u8, first_sign, try self.signIn(&expert.gate_up))) {
+                return error.NonUniformFitq2GateUpRotation;
+            }
+            gate_up_codes |= @as(u32, 1) << @intCast(expert.gate_up.code_id);
+            down_codes |= @as(u32, 1) << @intCast(expert.down.code_id);
+        }
+        const input_sign_va: u64 = if (first_sign.len > 0) (try arena.allocUpload(device, first_sign, 64)).va else 0;
+        try self.stageWithSign(pager, layer_idx, input_sign_va);
+        const gate_up_descs = try self.allocator.alloc(abi.Hix2FitqDesc, self.experts.len);
+        defer self.allocator.free(gate_up_descs);
+        const down_descs = try self.allocator.alloc(abi.Hix2FitqDesc, self.experts.len);
+        defer self.allocator.free(down_descs);
+        var host_experts: u32 = 0;
+        for (gate_up_descs, down_descs, 0..) |*gu, *down, i| {
+            const eid: u32 = @intCast(i);
+            const address = pager.getExpertActiveSlotVa(layer_idx, eid) orelse host: {
+                host_experts += 1;
+                break :host pager.getExpertRamSlabGpuVa(layer_idx, eid);
+            };
+            if (address == 0) return error.MissingFitq2ExpertGpuAddress;
+            const meta = pager.getExpertMeta(layer_idx, eid);
+            gu.* = meta.makeDescFitqW13(address);
+            down.* = meta.makeDescFitqW2(address);
+        }
+        const gate_up = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_up_descs), 64);
+        const down = try arena.allocUpload(device, std.mem.sliceAsBytes(down_descs), 64);
+        var stage_gate_up_va: u64 = 0;
+        var stage_down_va: u64 = 0;
+        if (pager.canUsePrefillDualStage()) {
+            const stage_gate_up = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_up_descs), 64);
+            const stage_down = try arena.allocUpload(device, std.mem.sliceAsBytes(down_descs), 64);
+            pager.attachLayerDescTables(layer_idx, arena.buf, stage_gate_up.offset, arena.buf, stage_down.offset);
+            stage_gate_up_va = stage_gate_up.va;
+            stage_down_va = stage_down.va;
+        }
+        return .{
+            .gate_up_descs_va = gate_up.va,
+            .down_descs_va = down.va,
+            .stage_gate_up_descs_va = stage_gate_up_va,
+            .stage_down_descs_va = stage_down_va,
+            .gate_up_sign_va = input_sign_va,
+            .gate_up_rot_in = first.rot_in,
+            .gate_up_codes = gate_up_codes,
+            .down_codes = down_codes,
+            .n_experts_local = @intCast(self.experts.len),
+            .ep_rank = self.ep_rank,
+            .ep_world = self.ep_world,
+            .host_experts = host_experts,
+        };
+    }
+
+    fn signIn(self: *const LayerPlan, p: *const fitq.ResolvedMatrixPlan) ![]const u8 {
+        if (p.rot_in <= 1) return &.{};
+        const name = p.sign_in_name orelse return error.MissingFitqSignIn;
+        const sign = try self.source.lookupMeta(name);
+        if (sign.kind != .signs or sign.signs_bits_bytes.len != p.signInLen()) return error.InvalidFitqSignIn;
+        return sign.signs_bits_bytes;
+    }
+
+    fn stageWithSign(self: *const LayerPlan, pager: *pager_mod.MoeExpertPager, layer_idx: usize, gate_up_sign_va: u64) !void {
+        if (self.source.c_opt == null) return error.MissingFitq2Payload;
+        const layouts = try self.allocator.alloc(pager_mod.FitqExpertLayout, self.experts.len);
+        defer self.allocator.free(layouts);
+        for (self.experts, layouts) |*expert, *layout| {
+            layout.* = expert.layout();
+            if (gate_up_sign_va != 0) layout.w13 = expert.gate_up.toPagerLayout(gate_up_sign_va, 0, true);
+        }
+        try pager.stageLayerFitq(layer_idx, .{ .experts = layouts, .copy_ctx = self, .copy_fn = copySlice });
+    }
+
+    fn copySlice(
+        ptr: *const anyopaque,
+        local_id: usize,
+        gate_up: bool,
+        qdata: []u8,
+        scales: []u8,
+        sign_in: []u8,
+        sign_out: []u8,
+    ) anyerror!void {
+        const self: *const LayerPlan = @ptrCast(@alignCast(ptr));
+        const expert = &self.experts[local_id];
+        const plan = if (gate_up) &expert.gate_up else &expert.down;
+        if (sign_in.len > 0) {
+            const sign = try self.signIn(plan);
+            if (sign.len != sign_in.len) return error.InvalidFitqSignIn;
+            @memcpy(sign_in, sign);
+        }
+        try plan.copyQdataBytes(qdata);
+        try plan.fillEffScaleBytes(scales);
+        try plan.copyOutSignsBytes(self.allocator, sign_out);
+    }
+};

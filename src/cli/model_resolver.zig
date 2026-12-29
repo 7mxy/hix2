@@ -521,7 +521,6 @@ fn prepareDirPack(
         try cfg_f2.validateKernelSupport();
         cfg_f2.quant_format = .fitq;
         cfg_f2.quant_version = 2;
-        if (cfg_f2.arch == .deepseek41) return error.UnsupportedPackFormat;
         var tok_f2: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
         errdefer if (tok_f2) |tp| allocator.free(tp);
         if (tok_f2 == null) {
@@ -1220,6 +1219,20 @@ test "DeepSeek config resolves directory directly without pre-packing" {
     defer resolved.deinit();
     try std.testing.expectEqual(model_config.ModelArch.deepseek41, resolved.config.arch);
     try std.testing.expectEqualStrings(path, resolved.pack_path);
+}
+
+test "DeepSeek FITQ2 resolves the published model directory without pre-packing" {
+    const path = util_mod.env.getSlice("HIX2_DS41_FITQ2_DIR") orelse return error.SkipZigTest;
+    var out: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&out);
+    var resolved = try prepareDirPack(std.testing.allocator, std.testing.io, path, .{}, "deepseek-fitq2", &writer);
+    defer resolved.deinit();
+    try std.testing.expectEqual(model_config.ModelArch.deepseek41, resolved.config.arch);
+    try std.testing.expectEqual(model_config.QuantFormat.fitq, resolved.config.quant_format);
+    try std.testing.expectEqual(@as(u32, 2), resolved.config.quant_version);
+    try std.testing.expectEqualStrings(path, resolved.pack_path);
+    try std.testing.expect(resolved.tokenizer_path != null);
+    try std.testing.expect(!resolved.packed_now);
 }
 
 test "extractWeightMapFiles deduplicates safetensors shard filenames" {

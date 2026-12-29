@@ -16,6 +16,10 @@ const expert_pager = @import("../mem/expert_pager.zig");
 const fitq = @import("../loader/fitq.zig");
 const fitq2 = @import("../loader/fitq2.zig");
 const fitq2_loader = @import("qwen4/fitq2_loader.zig");
+const fitq_common = @import("../loader/fitq_loader_common.zig");
+const ds41_weights = @import("deepseek41/weights.zig");
+const ds41_projection = @import("deepseek41/fitq2_projection.zig");
+const ds41_experts = @import("deepseek41/fitq2_experts.zig");
 const fitq2_twopass = @import("fitq2_twopass.zig");
 const types = @import("qwen4/types.zig");
 const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
@@ -2205,6 +2209,294 @@ fn testFitq2OffloadPagerCase(
             return error.VerificationFailed;
         }
         try out.print("[PASS] fitq2 moe_offload + moe_unrot_reduce M={d}: cos={d:.6} rel={e:.3}\n", .{ m_tokens, st_red.cos, st_red.rel_l2 });
+    }
+}
+
+/// Run an actual checkpoint expert through the DS4.1 projection path. A fixture
+/// may store all other payloads as sparse holes. Only the named expert and its
+/// input signs are read by this test.
+pub fn runTestDeepSeekFitq2Expert(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    dir: []const u8,
+    out: anytype,
+) !void {
+    if (comptime builtin.os.tag != .linux) return error.UnsupportedPlatform;
+    if (device.gfxTarget(0) != hal.parseGfxTarget("gfx1030")) return error.ExpectedGfx1030;
+    const ev_start = ebpf_monitor.readKfdEvictedMs();
+    var opened = try fitq_common.openFitq2ContainerAndConfig(allocator, io, dir, .deepseek41, false);
+    defer opened.c.close();
+    const src: fitq_common.Fitq2Source = .{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+    const expert = try ds41_weights.planFitq2Expert(src, &opened.mc, 0, 0);
+    const kernels = try fitq_common.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir);
+    var arena = try arena_mod.VramArena.init(device, 0, 16 * 1024 * 1024, mem_kind);
+    defer arena.deinit(device);
+    var host_arena = try arena_mod.VramArena.init(device, 0, 16 * 1024 * 1024, .host_pinned);
+    defer host_arena.deinit(device);
+    if (host_arena.buf.host_ptr == null) return error.MissingHostPtr;
+    var vram_signs = fitq_common.SignCache.init(allocator);
+    defer vram_signs.deinit();
+    var host_signs = fitq_common.SignCache.init(allocator);
+    defer host_signs.deinit();
+
+    const gate_up_name = "layers.0.ffn.experts.0.gate_up";
+    const down_name = "layers.0.ffn.experts.0.down";
+    const gate_up = try src.decodeToF32Alloc(allocator, gate_up_name);
+    defer allocator.free(gate_up);
+    const down = try src.decodeToF32Alloc(allocator, down_name);
+    defer allocator.free(down);
+    const split = @as(usize, expert.gate.r_out) * expert.gate.k_out;
+
+    for ([_]struct {
+        label: []const u8,
+        name: []const u8,
+        plan: *const fitq_common.ResolvedMatrixPlan,
+        reference: []const f32,
+    }{
+        .{ .label = "gate", .name = gate_up_name, .plan = &expert.gate, .reference = gate_up[0..split] },
+        .{ .label = "up", .name = gate_up_name, .plan = &expert.up, .reference = gate_up[split..] },
+        .{ .label = "down", .name = down_name, .plan = &expert.down, .reference = down },
+    }) |part| {
+        const vram_desc = try fitq_common.uploadMatrixPlan(fitq_common.Fitq2Source, allocator, device, &arena, &src, &vram_signs, fitq_common.v2_codec_opts, part.name, part.plan, null);
+        const host_desc = try fitq_common.uploadMatrixPlan(fitq_common.Fitq2Source, allocator, device, &host_arena, &src, &host_signs, fitq_common.v2_codec_opts, part.name, part.plan, null);
+        const vram_dev = try arena.allocUpload(device, std.mem.asBytes(&vram_desc), 64);
+        const host_dev = try arena.allocUpload(device, std.mem.asBytes(&host_desc), 64);
+        const projections = [_]ds41_projection.Projection{
+            .{ .desc = vram_desc, .desc_va = vram_dev.va },
+            .{ .desc = host_desc, .desc_va = host_dev.va },
+        };
+        const n = part.plan.r_out;
+        const k = part.plan.k_out;
+        for ([_]u32{ 1, 8, 33 }) |m| {
+            const act = try allocator.alloc(u16, @as(usize, m) * k);
+            defer allocator.free(act);
+            v2FillRandF16(act, 0xD541 + m);
+            const input = try arena.allocUpload(device, std.mem.sliceAsBytes(act), 128);
+            const scratch = try ds41_projection.Scratch.alloc(&arena, m, k);
+            const result_len = @as(usize, m) * n;
+            const output = try arena.alloc(result_len * @sizeOf(u16), 256);
+            const vram_result = try allocator.alloc(u16, result_len);
+            defer allocator.free(vram_result);
+            const host_result = try allocator.alloc(u16, result_len);
+            defer allocator.free(host_result);
+
+            for (projections, [_][]u16{ vram_result, host_result }) |proj, dest| {
+                try proj.submit(device, q, &kernels, scratch, input.va, k, output.va, n, m, .{});
+                try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                try device.waitSignal(q, sig, 5_000_000_000);
+                try arena.copyOut(device, std.mem.sliceAsBytes(dest), output);
+            }
+            const equal = std.mem.eql(u16, vram_result, host_result);
+            const ref = try refFitq2MatmulF64(allocator, act, part.reference, m, n, k);
+            defer allocator.free(ref);
+            const values = try v2F16BitsToF64Slice(allocator, vram_result);
+            defer allocator.free(values);
+            const stats = v2ComputeCosF64(values, ref);
+            const pass = equal and stats.nan_count == 0 and stats.cos >= 0.999 and stats.rel_l2 <= 0.05;
+            try out.print("[{s}] DS4.1 FITQ2 {s} M={d} N={d} K={d}: RAM/VRAM exact={any}, CPU cos={d:.6} rel={e:.3}, nan={d}\n", .{
+                if (pass) "PASS" else "FAIL", part.label, m, n, k, equal, stats.cos, stats.rel_l2, stats.nan_count,
+            });
+            try out.flush();
+            if (!pass) return error.VerificationFailed;
+        }
+    }
+    if (kernels.clamped_swiglu_quant_a8_blk128 == null) return error.MissingFitq2ClampedSwiglu;
+    try testDeepSeekFitq2RoutedExpert(allocator, io, device, q, sig, &arena, hsaco_dir, mem_kind, &opened.mc, src, kernels, gate_up, down, out);
+    const ev_delta = ebpf_monitor.readKfdEvictedMs() -| ev_start;
+    try out.print("[DS4.1 FITQ2] kfd_evicted_ms_delta={d} ms\n", .{ev_delta});
+    try out.flush();
+    if (ev_delta != 0) return error.KfdEvictions;
+}
+
+fn testDeepSeekFitq2RoutedExpert(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    arena: *arena_mod.VramArena,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    mc: *const @import("../loader/model_config.zig").ModelConfig,
+    src: fitq_common.Fitq2Source,
+    kernels: fitq_common.Fitq2Kernels,
+    gate_up: []const f32,
+    down: []const f32,
+    out: anytype,
+) !void {
+    const tp = try ds41_weights.planTpSharding(mc, 4, 0);
+    var layer = try ds41_experts.LayerPlan.resolve(allocator, src, mc, tp, 0);
+    defer layer.deinit();
+    // The ranged fixture carries the verified payload of expert 0.
+    var sample = layer;
+    sample.experts = layer.experts[0..1];
+    const page_bytes = [_]usize{try sample.pageBytes()};
+    const q_copy = try device.createQueue(0, .normal);
+    defer device.destroyQueue(q_copy);
+    const resident = try ds41_experts.initStaticPager(allocator, device, 0, q_copy, mem_kind, 1, 1, &page_bytes);
+    defer allocator.destroy(resident);
+    defer resident.deinit();
+    var pinned = try expert_pager.MoeExpertPager.initStaged(allocator, device, q_copy, 1, 1, &page_bytes, .{
+        .vram_kind = mem_kind,
+        .vram_slots_per_layer = 1,
+        .ram_slots_per_layer = 1,
+        .min_slots_per_layer = 1,
+        .shared_vram_slab = false,
+        .non_inclusive = false,
+    });
+    defer pinned.deinit();
+    const vram_bank = try sample.uploadStaticBank(device, arena, resident, 0);
+    const host_bank = try sample.uploadStaticBank(device, arena, &pinned, 0);
+    if (vram_bank.host_experts != 0 or host_bank.host_experts != 1) return error.InvalidExpertMemoryTier;
+
+    const n: u32 = 8;
+    const hidden = mc.hidden_size;
+    const inter = mc.intermediate_size;
+    const fwd = try ds41_experts.Forward.init(arena, kernels, n, 1, hidden, inter);
+    const eids: [n]i32 = @splat(0);
+    const routes = try arena.allocUpload(device, std.mem.asBytes(&eids), 64);
+    const values = try allocator.alloc(u16, @as(usize, n) * hidden);
+    defer allocator.free(values);
+    v2FillRandF16(values, 0xD541C);
+    for (values) |*bits| {
+        const v: f16 = @bitCast(bits.*);
+        bits.* = @bitCast(v * 8.0);
+    }
+    const input = try arena.allocUpload(device, std.mem.sliceAsBytes(values), 128);
+    const output = try arena.alloc(values.len * @sizeOf(u16), 128);
+    const vram_result = try allocator.alloc(u16, values.len);
+    defer allocator.free(vram_result);
+    const host_result = try allocator.alloc(u16, values.len);
+    defer allocator.free(host_result);
+    for ([_]ds41_experts.Bank{ vram_bank, host_bank }, [_][]u16{ vram_result, host_result }) |bank, result| {
+        try fwd.submit(device, q, bank, input.va, routes.va, output.va, n, 1, hidden, inter, mc.swiglu_limit, null);
+        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+        try device.waitSignal(q, sig, 5_000_000_000);
+        try arena.copyOut(device, std.mem.sliceAsBytes(result), output);
+    }
+    const gate_ref = try refFitq2MatmulF64(allocator, values, gate_up, n, 2 * inter, hidden);
+    defer allocator.free(gate_ref);
+    const activated = try allocator.alloc(u16, @as(usize, n) * inter);
+    defer allocator.free(activated);
+    const limit: f64 = mc.swiglu_limit;
+    var clamp_count: usize = 0;
+    for (0..n) |row| {
+        for (0..inter) |col| {
+            const orig_gate = gate_ref[row * 2 * inter + col];
+            const orig_up = gate_ref[row * 2 * inter + inter + col];
+            const gate = @min(orig_gate, limit);
+            const up = std.math.clamp(orig_up, -limit, limit);
+            clamp_count += @intFromBool(gate != orig_gate or up != orig_up);
+            const product: f16 = @floatCast((gate / (1.0 + @exp(-gate))) * up);
+            activated[row * inter + col] = @bitCast(product);
+        }
+    }
+    const reference = try refFitq2MatmulF64(allocator, activated, down, n, hidden, inter);
+    defer allocator.free(reference);
+    const actual = try v2F16BitsToF64Slice(allocator, host_result);
+    defer allocator.free(actual);
+    const equal = std.mem.eql(u16, vram_result, host_result);
+    const stats = v2ComputeCosF64(actual, reference);
+    const pass = equal and clamp_count > 0 and stats.nan_count == 0 and stats.cos >= 0.999 and stats.rel_l2 <= 0.05;
+    try out.print("[{s}] DS4.1 FITQ2 routed expert M={d}: RAM/VRAM exact={any}, CPU cos={d:.6} rel={e:.3}, clamp_count={d}, nan={d}\n", .{
+        if (pass) "PASS" else "FAIL", n, equal, stats.cos, stats.rel_l2, clamp_count, stats.nan_count,
+    });
+    try out.flush();
+    if (!pass) return error.VerificationFailed;
+
+    if (ds41_experts.groupedPrefillEnabled(1, false)) {
+        const sort = try ds41_experts.loadGroupedSortKernel(allocator, io, device, 0, hsaco_dir);
+        var scratch = try arena_mod.VramArena.init(device, 0, 16 * 1024 * 1024, mem_kind);
+        defer scratch.deinit(device);
+        const m: u32 = 33;
+        const tk: u32 = 2;
+        const pairs = m * tk;
+        const counts = try scratch.alloc(64, 64);
+        const groups = try scratch.alloc(pairs * @sizeOf(abi.Hix2MoeCtaInfo), 64);
+        const sorted = try scratch.alloc(pairs * @sizeOf(u32), 64);
+        const tiles: ds41_experts.GroupedTiles = .{ .sorted_ids_va = sorted.va, .cta_info_va = groups.va, .num_ctas_va = counts.va };
+        var local_routes: [pairs]u32 = undefined;
+        for (0..m) |i| {
+            local_routes[i * tk + i % 2] = 0;
+            local_routes[i * tk + (i + 1) % 2] = std.math.maxInt(u32);
+        }
+        const local_routes_dev = try scratch.allocUpload(device, std.mem.asBytes(&local_routes), 64);
+        const inputs = try allocator.alloc(u16, @as(usize, m) * hidden);
+        defer allocator.free(inputs);
+        v2FillRandF16(inputs, 0xD541D);
+        const inputs_dev = try scratch.allocUpload(device, std.mem.sliceAsBytes(inputs), 128);
+        const prefill = try ds41_experts.Forward.init(&scratch, kernels, m, tk, hidden, inter);
+        const baseline = try allocator.alloc(u16, @as(usize, pairs) * hidden);
+        defer allocator.free(baseline);
+        const grouped_host = try allocator.alloc(u16, baseline.len);
+        defer allocator.free(grouped_host);
+        const grouped_vram = try allocator.alloc(u16, baseline.len);
+        defer allocator.free(grouped_vram);
+        const bytes = baseline.len * @sizeOf(u16);
+        for ([_]ds41_experts.Bank{ host_bank, host_bank, vram_bank }, [_][]u16{ baseline, grouped_host, grouped_vram }, [_]?ds41_experts.GroupedTiles{ null, tiles, tiles }) |bank, result, grouping| {
+            @memset(result, 0);
+            const output_dev = try scratch.allocUpload(device, std.mem.sliceAsBytes(result), 128);
+            if (grouping) |g| try g.sort(device, q, sort, local_routes_dev.va, m, tk, bank.n_experts_local);
+            try prefill.submit(device, q, bank, inputs_dev.va, local_routes_dev.va, output_dev.va, m, tk, hidden, inter, mc.swiglu_limit, grouping);
+            try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+            try device.waitSignal(q, sig, 5_000_000_000);
+            try scratch.copyOut(device, std.mem.sliceAsBytes(result)[0..bytes], output_dev);
+        }
+        const expected = try v2F16BitsToF64Slice(allocator, baseline);
+        defer allocator.free(expected);
+        const got = try v2F16BitsToF64Slice(allocator, grouped_host);
+        defer allocator.free(got);
+        const grouped_stats = v2ComputeCosF64(got, expected);
+        const tier_exact = std.mem.eql(u16, grouped_host, grouped_vram);
+        const grouped_ok = tier_exact and grouped_stats.nan_count == 0 and grouped_stats.rel_l2 <= 0.003;
+        try out.print("[{s}] DS4.1 FITQ2 routed group M={d} K={d}: RAM/VRAM exact={any}, GEMV exact={any}, rel={e:.3}, nan={d}\n", .{
+            if (grouped_ok) "PASS" else "FAIL", m, tk, tier_exact, std.mem.eql(u16, baseline, grouped_host), grouped_stats.rel_l2, grouped_stats.nan_count,
+        });
+        try out.flush();
+        if (!grouped_ok) return error.VerificationFailed;
+
+        if (util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_stage_prefill) orelse "0")) {
+            var duplicated = [_]@TypeOf(sample.experts[0]){ sample.experts[0], sample.experts[0] };
+            var staged_plan = sample;
+            staged_plan.experts = &duplicated;
+            const staged_pages: [3]usize = @splat(page_bytes[0]);
+            const pager = try ds41_experts.initStaticPager(allocator, device, 0, q_copy, mem_kind, 2, 1, &staged_pages);
+            defer allocator.destroy(pager);
+            defer pager.deinit();
+            try pager.reserveFixedPrefillStage(1, page_bytes[0], mem_kind);
+            var banks: [3]ds41_experts.Bank = undefined;
+            for (&banks, 0..) |*bank, li| {
+                bank.* = try staged_plan.uploadStaticBank(device, &scratch, pager, li);
+                if (bank.host_experts != 1 or pager.isExpertResidentInVram(li, 1)) return error.InvalidExpertMemoryTier;
+            }
+            for (&local_routes) |*route| if (route.* == 0) {
+                route.* = 1;
+            };
+            const cold_routes = try scratch.allocUpload(device, std.mem.asBytes(&local_routes), 64);
+            const staged_output = try scratch.alloc(bytes, 128);
+            try pager.beginPrefillColdStage(0);
+            for (banks, 0..) |bank, li| {
+                if (li + 1 < banks.len) try pager.beginPrefillColdStage(li + 1);
+                try pager.waitPrefillColdStage(li, q);
+                @memset(grouped_vram, 0);
+                try scratch.copyIn(device, staged_output, std.mem.sliceAsBytes(grouped_vram));
+                try tiles.sort(device, q, sort, cold_routes.va, m, tk, bank.n_experts_local);
+                try prefill.submit(device, q, bank.staged(), inputs_dev.va, cold_routes.va, staged_output.va, m, tk, hidden, inter, mc.swiglu_limit, tiles);
+                try pager.releasePrefillColdStage(li, q);
+                try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                try device.waitSignal(q, sig, 5_000_000_000);
+                try scratch.copyOut(device, std.mem.sliceAsBytes(grouped_vram), staged_output);
+                if (!std.mem.eql(u16, grouped_host, grouped_vram) or pager.getExpertActiveSlotVa(li, 1) != null) return error.VerificationFailed;
+            }
+            try pager.drainPrefillColdStage(q);
+            try out.print("[PASS] DS4.1 FITQ2 staged group M={d} K={d}: exact against pinned RAM across three layers and two VRAM banks\n", .{ m, tk });
+            try out.flush();
+        }
     }
 }
 

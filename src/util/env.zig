@@ -106,9 +106,12 @@ pub const Names = struct {
     pub const p2p_hier_prefill_mode: [:0]const u8 = "HIX2_P2P_HIER_PREFILL_MODE";
     pub const dsv41_i8_idx: [:0]const u8 = "HIX2_DSV41_I8_IDX";
     pub const dsv41_kv_i8: [:0]const u8 = "HIX2_DSV41_KV_I8";
+    pub const ds41_fitq2_grouped_prefill: [:0]const u8 = "HIX2_DS41_FITQ2_GROUPED_PREFILL";
+    pub const ds41_fitq2_stage_prefill: [:0]const u8 = "HIX2_DS41_FITQ2_STAGE_PREFILL";
     pub const dsv41_mega: [:0]const u8 = "HIX2_DSV41_MEGA";
     pub const kir_prefetch: [:0]const u8 = "HIX2_KIR_PREFETCH";
     pub const dsv41_prefill_profile: [:0]const u8 = "HIX2_DSV41_PREFILL_PROFILE";
+    pub const ds41_fitq2_prefill_tile: [:0]const u8 = "HIX2_DS41_FITQ2_PREFILL_TILE";
     pub const w4a4_prefill: [:0]const u8 = "HIX2_W4A4_PREFILL";
     pub const dsv41_shared_shard: [:0]const u8 = "HIX2_DSV41_SHARED_SHARD";
     pub const dsv41_router_i8: [:0]const u8 = "HIX2_DSV41_ROUTER_I8";
@@ -184,8 +187,11 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.p2p_hier_prefill_mode, .subsystem = .sched, .values = "auto|raw|i8f16s", .default_value = "auto", .description = "Cross-island wire encoding for hierarchical prefill AllReduce (auto=FP16 lossless mode=3; raw|f32=strict FP32 mode=2; i8f16s=opt-in 3-hop INT8/FP16-scale compressed mode=5)" },
     .{ .name = Names.dsv41_i8_idx, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 sdot4 BM64 indexer scoring on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_kv_i8, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 per-32 compressed main KV + split-K MQA8 MLA on DeepSeek-V4.1 RDNA (A/B toggle)" },
+    .{ .name = Names.ds41_fitq2_grouped_prefill, .subsystem = .model_deepseek41, .values = "auto|0|1", .default_value = "auto", .description = "Sort FITQ2 expert pairs for BM16 prefill above eight rows (auto on gfx1030 TP2/TP4)" },
+    .{ .name = Names.ds41_fitq2_stage_prefill, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Stage RAM-resident FITQ2 experts into alternating VRAM banks during prefill" },
     .{ .name = Names.dsv41_mega, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Persistent Wave32 decode megakernel on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_prefill_profile, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Print per-phase chunk latency breakdown (incl. AR1/AR2) for prefill chunks m>=16 (opt-in)" },
+    .{ .name = Names.ds41_fitq2_prefill_tile, .subsystem = .model_deepseek41, .values = "32x64|64x128", .default_value = "32x64", .description = "DeepSeek FITQ2 dense prefill tile on gfx1030 TP4 for compatible projections of at least 128 tokens" },
     .{ .name = Names.w4a4_prefill, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Opt-in W4A4 prefill GEMM (v_dot8_i32_i4 on gfx1030, v_wmma_iu4 on gfx1100; default OFF)" },
     .{ .name = Names.dsv41_shared_shard, .subsystem = .model_deepseek41, .values = "auto|exact|padded", .default_value = "auto", .description = "DeepSeek-V4.1 shared_expert sharding mode: exact (pow2 zero-repack) or padded (rot_in-aligned across up to TP ranks)" },
     .{ .name = Names.dsv41_router_i8, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Load-time Q8 router.gate_w + sdot4 int8 router GEMM on DeepSeek-V4.1 RDNA (A/B toggle)" },

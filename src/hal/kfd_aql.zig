@@ -1446,6 +1446,49 @@ pub const KfdAql = struct {
         );
     }
 
+    fn createQueueForRoleVt(
+        ctx: *anyopaque,
+        dev: u32,
+        role: hal.QueueRole,
+        cu_mask_spec: ?[]const u8,
+    ) hal.Error!hal.QueueHandle {
+        const self = fromCtx(ctx);
+        return switch (role) {
+            .unified => blk: {
+                if (cu_mask_spec != null) return error.Unsupported;
+                self.mu.lock();
+                defer self.mu.unlock();
+                break :blk self.createQueueInternal(dev, .high);
+            },
+            .decode => blk: {
+                if (cu_mask_spec == null) break :blk self.createIsolatedDecodeQueue(dev);
+                self.mu.lock();
+                defer self.mu.unlock();
+                const qos = resolveQueueQosPolicy(.high, true, false, self.decode_qos_mode);
+                break :blk self.createQueueInternalEx(dev, .high, qos.is_realtime, cu_mask_spec, false);
+            },
+            .prefill => self.createPrefillQueue(dev, cu_mask_spec),
+        };
+    }
+
+    fn setQueueCuMaskVt(ctx: *anyopaque, q_handle: hal.QueueHandle, mask_words: []const u32) hal.Error!void {
+        fromCtx(ctx).setQueueCuMask(q_handle, mask_words) catch |err| {
+            return mapCuMaskErrorToHal(err);
+        };
+    }
+
+    fn isQueueCuMaskRestrictedVt(ctx: *anyopaque, q_handle: hal.QueueHandle) bool {
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (q_handle.idx >= self.queues.items.len) return false;
+        const q = self.queues.items[q_handle.idx] orelse return false;
+        if (!q.has_cu_mask or q.dev_idx >= self.num_devs) return false;
+        const d = self.devs[q.dev_idx];
+        const cu_count = computeCuCount(d.topo.simd_count, d.topo.simd_per_cu);
+        return q.cu_mask_cus < cu_count;
+    }
+
     fn applyDynamicCuMaskRegimeVt(
         ctx: *anyopaque,
         dev: u32,
@@ -1619,6 +1662,9 @@ pub const KfdAql = struct {
         .sdmaSupported = sdmaSupported,
         .submitSdmaCopyList = submitSdmaCopyList,
         .submitSdmaDuplexPair = submitSdmaDuplexPairVt,
+        .createQueueForRole = createQueueForRoleVt,
+        .setQueueCuMask = setQueueCuMaskVt,
+        .isQueueCuMaskRestricted = isQueueCuMaskRestrictedVt,
         .applyDynamicCuMaskRegime = applyDynamicCuMaskRegimeVt,
         .linkHold = linkHold,
         .linkGateSignal = linkGateSignal,

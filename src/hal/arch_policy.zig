@@ -84,6 +84,15 @@ pub const StreamKEpilogueMode = enum {
     stream_k_barrier,
 };
 
+/// Shared safety guard for cooperative inter-CTA barriers (`verify_mega`,
+/// Stream-K barrier epilogue, and device-wide spin barriers). Under a
+/// restricted `AMDKFD_IOC_SET_CU_MASK` partition, fewer CUs are schedulable
+/// than the kernel's residency assumption, so cross-CTA spin-wait barriers can
+/// deadlock. Always returns `false` when `cu_mask_restricted` is `true`.
+pub inline fn canUseInterCtaBarrier(cu_mask_restricted: bool) bool {
+    return !cu_mask_restricted;
+}
+
 /// Work-centric Stream-K GEMM partition plan derived strictly from `ArchCaps`.
 pub const StreamKTilePlan = struct {
     mode: StreamKEpilogueMode,
@@ -215,7 +224,7 @@ pub fn planStreamKGemm(
             .data_parallel_waves = dp_waves,
             .tail_wave_tiles = tail_rem,
             .cu_mask_restricted = cu_mask_restricted,
-            .barrier_safe = !cu_mask_restricted and max_wgs >= active_cus,
+            .barrier_safe = canUseInterCtaBarrier(cu_mask_restricted) and max_wgs >= active_cus,
             .deadlock_guard_triggered = false,
             .split_k_factor = 1,
         };
@@ -289,7 +298,7 @@ pub fn planStreamKGemm(
 
     const full_output_tiles = dp_tiles + (sk_tiles - split_sk_tiles);
     const needs_cross_cta_sync = split_sk_tiles > 0;
-    const barrier_safe = !cu_mask_restricted and (max_wgs >= sk_ctas);
+    const barrier_safe = canUseInterCtaBarrier(cu_mask_restricted) and (max_wgs >= sk_ctas);
 
     const mode: StreamKEpilogueMode = if (!needs_cross_cta_sync)
         .data_parallel
@@ -594,4 +603,13 @@ test "planStreamKGemm handles zero tiles, k_tiles=1, and zero active CUs cleanly
     try std.testing.expectEqual(@as(u32, 0), k1.stream_k_ctas);
     try std.testing.expectEqual(@as(u32, 73), k1.data_parallel_ctas);
     try expectStreamKPartitionExact(k1);
+}
+
+test "canUseInterCtaBarrier rejects restricted CU masks" {
+    try std.testing.expect(canUseInterCtaBarrier(false));
+    try std.testing.expect(!canUseInterCtaBarrier(true));
+    const restricted = planStreamKGemm(CAPS_GFX1030, 1, 73, 64, 36, null, true);
+    try std.testing.expect(restricted.cu_mask_restricted);
+    try std.testing.expect(!restricted.barrier_safe);
+    try std.testing.expectEqual(canUseInterCtaBarrier(restricted.cu_mask_restricted), restricted.barrier_safe);
 }

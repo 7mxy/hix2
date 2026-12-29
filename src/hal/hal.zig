@@ -12,6 +12,7 @@ pub const DecodeDispatchMode = aql_graph.DecodeDispatchMode;
 pub const GraphCaptureMode = aql_graph.GraphCaptureMode;
 pub const ServeDecodePath = aql_graph.ServeDecodePath;
 pub const GraphCaptureSink = aql_graph.GraphCaptureSink;
+pub const canUseInterCtaBarrier = arch_policy.canUseInterCtaBarrier;
 
 pub const DEFAULT_WAIT_TIMEOUT_NS: u64 = 10_000_000_000;
 
@@ -36,6 +37,178 @@ pub const MemKind = enum {
 pub const QueuePriority = enum {
     normal,
     high,
+};
+
+pub const QueueRole = enum {
+    /// Single shared compute queue (legacy default across all engines).
+    unified,
+    /// Latency-critical decode queue (eligible for realtime priority and CU partitioning).
+    decode,
+    /// Throughput-oriented prefill queue (eligible for background/complement CU partitioning).
+    prefill,
+};
+
+pub const ScratchPartitionError = error{
+    EmptyPartition,
+    OverlappingPartitions,
+    AddressOverflow,
+};
+
+pub const ScratchSlice = struct {
+    va: u64,
+    bytes: usize,
+};
+
+/// Validates that concurrent `decode` and `prefill` queues never alias the
+/// same scratch arena. In legacy unified mode both roles intentionally point
+/// at the single shared arena (`split_active == false`).
+pub const DualQueueScratchGuard = struct {
+    decode: ScratchSlice = .{ .va = 0, .bytes = 0 },
+    prefill: ScratchSlice = .{ .va = 0, .bytes = 0 },
+    split_active: bool = false,
+
+    pub fn initUnified(va: u64, bytes: usize) DualQueueScratchGuard {
+        return .{
+            .decode = .{ .va = va, .bytes = bytes },
+            .prefill = .{ .va = va, .bytes = bytes },
+            .split_active = false,
+        };
+    }
+
+    pub fn initSplit(decode: ScratchSlice, prefill: ScratchSlice) ScratchPartitionError!DualQueueScratchGuard {
+        if (decode.bytes == 0 or prefill.bytes == 0) return error.EmptyPartition;
+        const d_end = std.math.add(u64, decode.va, decode.bytes) catch return error.AddressOverflow;
+        const p_end = std.math.add(u64, prefill.va, prefill.bytes) catch return error.AddressOverflow;
+        if (decode.va < p_end and prefill.va < d_end) return error.OverlappingPartitions;
+        return .{
+            .decode = decode,
+            .prefill = prefill,
+            .split_active = true,
+        };
+    }
+
+    pub fn sliceForRole(self: DualQueueScratchGuard, role: QueueRole) ScratchSlice {
+        return switch (role) {
+            .prefill => self.prefill,
+            .unified, .decode => self.decode,
+        };
+    }
+
+    pub fn isDisjoint(self: DualQueueScratchGuard) bool {
+        if (!self.split_active) return false;
+        const d_end = std.math.add(u64, self.decode.va, self.decode.bytes) catch return false;
+        const p_end = std.math.add(u64, self.prefill.va, self.prefill.bytes) catch return false;
+        return !(self.decode.va < p_end and self.prefill.va < d_end);
+    }
+};
+
+/// Per-rank dual-queue handle set holding dedicated `decode_q` and `prefill_q`
+/// handles (or aliasing both slots to a pre-existing `.unified` queue in legacy
+/// mode) alongside scratch-partition metadata and CU-mask barrier state.
+pub const DualQueueSet = struct {
+    pub const MAX_RANKS: usize = 8;
+
+    decode_q: [MAX_RANKS]QueueHandle = undefined,
+    prefill_q: [MAX_RANKS]QueueHandle = undefined,
+    scratch: [MAX_RANKS]DualQueueScratchGuard = @splat(.{}),
+    cu_mask_restricted: [MAX_RANKS]bool = @splat(false),
+    rank_count: usize = 0,
+    split_mode: bool = false,
+    owns_queues: bool = false,
+
+    /// Wraps already-created unified per-rank queues without taking ownership
+    /// (zero behavior change for existing unified-queue engines).
+    pub fn initUnified(queues: []const QueueHandle) Error!DualQueueSet {
+        if (queues.len > MAX_RANKS) return error.InvalidGpu;
+        var set: DualQueueSet = .{
+            .rank_count = queues.len,
+            .split_mode = false,
+            .owns_queues = false,
+        };
+        for (queues, 0..) |q, i| {
+            set.decode_q[i] = q;
+            set.prefill_q[i] = q;
+        }
+        return set;
+    }
+
+    /// Creates dedicated `.decode` and `.prefill` queues for `rank_count` devices
+    /// via `dev.createQueueForRole`. Rolls back every previously created queue if
+    /// any rank fails to allocate either queue.
+    pub fn initSplit(
+        dev: DeviceHAL,
+        rank_count: usize,
+        prefill_cu_mask_spec: ?[]const u8,
+    ) Error!DualQueueSet {
+        if (rank_count > MAX_RANKS) return error.InvalidGpu;
+        if (prefill_cu_mask_spec != null and dev.vtable.createQueueForRole == null) {
+            return error.Unsupported;
+        }
+        var set: DualQueueSet = .{
+            .rank_count = 0,
+            .split_mode = true,
+            .owns_queues = true,
+        };
+        errdefer set.deinit(dev);
+
+        for (0..rank_count) |i| {
+            const dev_idx: u32 = @intCast(i);
+            const dq = try dev.createQueueForRole(dev_idx, .decode, null);
+            errdefer dev.destroyQueue(dq);
+            const pq = try dev.createQueueForRole(dev_idx, .prefill, prefill_cu_mask_spec);
+            set.decode_q[i] = dq;
+            set.prefill_q[i] = pq;
+            set.cu_mask_restricted[i] = dev.isQueueCuMaskRestricted(dq) or dev.isQueueCuMaskRestricted(pq);
+            set.rank_count = i + 1;
+        }
+        return set;
+    }
+
+    /// Destroys all owned queues (no-op for non-owning `initUnified` views).
+    /// Safe to call multiple times.
+    pub fn deinit(self: *DualQueueSet, dev: DeviceHAL) void {
+        if (self.owns_queues) {
+            for (0..self.rank_count) |i| {
+                const dq = self.decode_q[i];
+                const pq = self.prefill_q[i];
+                dev.destroyQueue(dq);
+                if (self.split_mode or pq.dev_idx != dq.dev_idx or pq.idx != dq.idx) {
+                    dev.destroyQueue(pq);
+                }
+            }
+        }
+        self.rank_count = 0;
+        self.split_mode = false;
+        self.owns_queues = false;
+    }
+
+    pub fn setScratch(self: *DualQueueSet, rank: usize, guard: DualQueueScratchGuard) void {
+        std.debug.assert(rank < self.rank_count);
+        self.scratch[rank] = guard;
+    }
+
+    pub fn queueForRole(self: *const DualQueueSet, rank: usize, role: QueueRole) QueueHandle {
+        std.debug.assert(rank < self.rank_count);
+        return switch (role) {
+            .prefill => self.prefill_q[rank],
+            .unified, .decode => self.decode_q[rank],
+        };
+    }
+
+    /// Refreshes CU-mask restriction state from the backend for `rank` (e.g. after
+    /// `applyDynamicCuMaskRegime` or `setQueueCuMask`).
+    pub fn refreshCuMaskState(self: *DualQueueSet, dev: DeviceHAL, rank: usize) void {
+        std.debug.assert(rank < self.rank_count);
+        self.cu_mask_restricted[rank] = dev.isQueueCuMaskRestricted(self.decode_q[rank]) or
+            dev.isQueueCuMaskRestricted(self.prefill_q[rank]);
+    }
+
+    /// Returns `true` only when `rank` is safe for cooperative inter-CTA barriers
+    /// (`verify_mega`, Stream-K barrier epilogue).
+    pub fn canUseInterCtaBarrierForRank(self: *const DualQueueSet, rank: usize) bool {
+        std.debug.assert(rank < self.rank_count);
+        return canUseInterCtaBarrier(self.cu_mask_restricted[rank]);
+    }
 };
 
 pub const SdmaLane = enum(u32) {
@@ -315,6 +488,33 @@ pub const DeviceHAL = struct {
             d2h: ?SdmaDuplexTransfer,
             h2d: ?SdmaDuplexTransfer,
         ) SdmaDuplexPairOutcome = null,
+        /// Creates a compute queue specialized for `role` (`.unified`, `.decode`,
+        /// or `.prefill`). Backends without distinct hardware queue roles leave
+        /// this `null`, making `DeviceHAL.createQueueForRole` fall back to
+        /// `createQueue(dev, .high)` for `.unified`/`.decode` and `.normal` for
+        /// `.prefill` when `cu_mask_spec == null` (or return `error.Unsupported`
+        /// if an explicit `cu_mask_spec` is requested).
+        createQueueForRole: ?*const fn (
+            ctx: *anyopaque,
+            dev: u32,
+            role: QueueRole,
+            cu_mask_spec: ?[]const u8,
+        ) Error!QueueHandle = null,
+        /// Applies an explicit raw CU-mask word slice to `q`. Backends without
+        /// hardware CU masking (Metal/CPU) leave this `null`, making
+        /// `DeviceHAL.setQueueCuMask` return `error.Unsupported`.
+        setQueueCuMask: ?*const fn (
+            ctx: *anyopaque,
+            q: QueueHandle,
+            mask_words: []const u32,
+        ) Error!void = null,
+        /// Reports whether `q` currently has a restricted CU mask applied
+        /// (`active_cus < full_cus`). Backends without hardware CU masking leave
+        /// this `null`, returning `false`.
+        isQueueCuMaskRestricted: ?*const fn (
+            ctx: *anyopaque,
+            q: QueueHandle,
+        ) bool = null,
         /// Dynamically updates CU masks on dedicated decode/prefill queues from live
         /// `(n_dec, n_prefill)` step counts. Backends without hardware CU masking
         /// (Metal/CPU) leave this `null`, making `DeviceHAL.applyDynamicCuMaskRegime`
@@ -655,6 +855,46 @@ pub const DeviceHAL = struct {
             }
         }
         return out;
+    }
+    /// Creates a compute queue specialized for `role`. Falls back to `createQueue`
+    /// with `.high` (`.unified`/`.decode`) or `.normal` (`.prefill`) on backends
+    /// that do not implement `createQueueForRole`, unless an explicit `cu_mask_spec`
+    /// is provided (in which case `error.Unsupported` is returned).
+    pub fn createQueueForRole(
+        self: DeviceHAL,
+        dev: u32,
+        role: QueueRole,
+        cu_mask_spec: ?[]const u8,
+    ) Error!QueueHandle {
+        if (self.vtable.createQueueForRole) |f| {
+            return f(self.ctx, dev, role, cu_mask_spec);
+        }
+        if (cu_mask_spec != null) return error.Unsupported;
+        const prio: QueuePriority = switch (role) {
+            .unified, .decode => .high,
+            .prefill => .normal,
+        };
+        return self.createQueue(dev, prio);
+    }
+    /// Applies an explicit raw CU-mask word slice to `q`, or returns
+    /// `error.Unsupported` on backends without hardware CU masking.
+    pub fn setQueueCuMask(
+        self: DeviceHAL,
+        q: QueueHandle,
+        mask_words: []const u32,
+    ) Error!void {
+        if (self.vtable.setQueueCuMask) |f| {
+            return f(self.ctx, q, mask_words);
+        }
+        return error.Unsupported;
+    }
+    /// Reports whether `q` currently has a restricted CU mask applied
+    /// (`active_cus < full_cus`). Returns `false` on backends without CU masking.
+    pub fn isQueueCuMaskRestricted(self: DeviceHAL, q: QueueHandle) bool {
+        if (self.vtable.isQueueCuMaskRestricted) |f| {
+            return f(self.ctx, q);
+        }
+        return false;
     }
     /// Dynamically updates CU masks on dedicated decode/prefill queues from live
     /// `(n_dec, n_prefill)` step counts when supported by the backend. Returns
@@ -1169,4 +1409,184 @@ test "hsaco_bundle integration and loadHsacoFile embedded fallback" {
     _ = try dev.loadHsacoFile(allocator, std.testing.io, 0, hsaco_bundle.EMBEDDED_SENTINEL, "demo.hsaco");
     try std.testing.expectEqualStrings("FAKE_ELF_1030", mock.seen);
     try std.testing.expectError(error.FileNotFound, dev.loadHsacoFile(allocator, std.testing.io, 0, hsaco_bundle.EMBEDDED_SENTINEL, "missing.hsaco"));
+}
+
+test "DeviceHAL queue-role fallback, explicit mask rejection, and DualQueueSet lifecycle" {
+    const MockQ = struct {
+        next_idx: usize = 1,
+        created: usize = 0,
+        destroyed: usize = 0,
+        last_prio: ?QueuePriority = null,
+        last_role: ?QueueRole = null,
+        last_mask_spec: ?[]const u8 = null,
+        last_set_mask_len: usize = 0,
+        fail_on_create: ?usize = null,
+        restricted: [16]bool = @splat(false),
+
+        fn createQueue(ctx: *anyopaque, dev: u32, priority: QueuePriority) Error!QueueHandle {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.last_prio = priority;
+            st.created += 1;
+            if (st.fail_on_create != null and st.created == st.fail_on_create.?) return error.IoctlFailed;
+            const idx = st.next_idx;
+            st.next_idx += 1;
+            return .{ .dev_idx = dev, .idx = idx };
+        }
+        fn destroyQueue(ctx: *anyopaque, _: QueueHandle) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.destroyed += 1;
+        }
+        fn createQueueForRole(ctx: *anyopaque, dev: u32, role: QueueRole, cu_mask_spec: ?[]const u8) Error!QueueHandle {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.last_role = role;
+            st.last_mask_spec = cu_mask_spec;
+            st.created += 1;
+            if (st.fail_on_create != null and st.created == st.fail_on_create.?) return error.IoctlFailed;
+            const idx = st.next_idx;
+            st.next_idx += 1;
+            if (role == .prefill and cu_mask_spec != null and idx < st.restricted.len) {
+                st.restricted[idx] = true;
+            }
+            return .{ .dev_idx = dev, .idx = idx };
+        }
+        fn setQueueCuMask(ctx: *anyopaque, q: QueueHandle, mask_words: []const u32) Error!void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.last_set_mask_len = mask_words.len;
+            if (q.idx < st.restricted.len) {
+                st.restricted[q.idx] = (mask_words.len > 0 and mask_words[0] != std.math.maxInt(u32));
+            }
+        }
+        fn isRestricted(ctx: *anyopaque, q: QueueHandle) bool {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            return q.idx < st.restricted.len and st.restricted[q.idx];
+        }
+    };
+
+    var mock = MockQ{};
+    var vt = DeviceHAL.VTable{
+        .initDevices = undefined,
+        .deinit = undefined,
+        .allocMem = undefined,
+        .importDmabuf = undefined,
+        .freeMem = undefined,
+        .enablePeerAccess = undefined,
+        .loadHsaco = undefined,
+        .getKernel = undefined,
+        .createQueue = MockQ.createQueue,
+        .destroyQueue = MockQ.destroyQueue,
+        .submitKernel = undefined,
+        .submitKernelEx = undefined,
+        .flushQueue = undefined,
+        .submitBarrier = undefined,
+        .waitSignal = undefined,
+        .pollSignal = undefined,
+        .submitCopyAsync = undefined,
+        .submitCopyBatchAsync = undefined,
+        .copyH2D = undefined,
+        .copyD2H = undefined,
+        .allocSignal = undefined,
+        .freeSignal = undefined,
+        .simdCount = undefined,
+        .gfxTarget = undefined,
+        .beginGraphCapture = undefined,
+        .endGraphCapture = undefined,
+        .replayGraph = undefined,
+    };
+    const dev = DeviceHAL{ .ctx = &mock, .vtable = &vt };
+
+    // 1. Default (Metal/CPU) fallback routing when optional hooks are null.
+    const uq = try dev.createQueueForRole(0, .unified, null);
+    try std.testing.expectEqual(QueuePriority.high, mock.last_prio.?);
+    const dq_fb = try dev.createQueueForRole(0, .decode, null);
+    try std.testing.expectEqual(QueuePriority.high, mock.last_prio.?);
+    const pq_fb = try dev.createQueueForRole(0, .prefill, null);
+    try std.testing.expectEqual(QueuePriority.normal, mock.last_prio.?);
+    try std.testing.expectError(error.Unsupported, dev.createQueueForRole(0, .prefill, "0x0f"));
+    try std.testing.expectError(error.Unsupported, dev.setQueueCuMask(pq_fb, &.{0x0f}));
+    try std.testing.expect(!dev.isQueueCuMaskRestricted(pq_fb));
+    try std.testing.expectError(error.Unsupported, DualQueueSet.initSplit(dev, 1, "0x0f"));
+    try std.testing.expectEqual(@as(usize, 3), mock.created);
+
+    // Non-owning unified wrapper aliases decode/prefill and does not destroy on deinit.
+    const unified_qs = [_]QueueHandle{ uq, dq_fb };
+    var uset = try DualQueueSet.initUnified(&unified_qs);
+    try std.testing.expectEqual(uq.idx, uset.queueForRole(0, .unified).idx);
+    try std.testing.expectEqual(uq.idx, uset.queueForRole(0, .decode).idx);
+    try std.testing.expectEqual(uq.idx, uset.queueForRole(0, .prefill).idx);
+    try std.testing.expect(uset.canUseInterCtaBarrierForRank(0));
+    uset.deinit(dev);
+    try std.testing.expectEqual(@as(usize, 0), mock.destroyed);
+    try std.testing.expectEqual(@as(usize, 0), uset.rank_count);
+
+    // 2. Backend with role/CU-mask vtable hooks wired.
+    vt.createQueueForRole = MockQ.createQueueForRole;
+    vt.setQueueCuMask = MockQ.setQueueCuMask;
+    vt.isQueueCuMaskRestricted = MockQ.isRestricted;
+
+    try std.testing.expectError(error.InvalidGpu, DualQueueSet.initSplit(dev, DualQueueSet.MAX_RANKS + 1, null));
+
+    mock = .{};
+    var split = try DualQueueSet.initSplit(dev, 2, "0x00ff");
+    try std.testing.expectEqual(@as(usize, 4), mock.created);
+    try std.testing.expectEqual(QueueRole.prefill, mock.last_role.?);
+    try std.testing.expectEqualStrings("0x00ff", mock.last_mask_spec.?);
+    try std.testing.expect(split.queueForRole(0, .decode).idx != split.queueForRole(0, .prefill).idx);
+    try std.testing.expect(!split.canUseInterCtaBarrierForRank(0));
+    try std.testing.expect(!split.canUseInterCtaBarrierForRank(1));
+
+    // Clearing CU mask restores inter-CTA barrier eligibility on rank 0 only.
+    try dev.setQueueCuMask(split.queueForRole(0, .prefill), &.{std.math.maxInt(u32)});
+    try std.testing.expectEqual(@as(usize, 1), mock.last_set_mask_len);
+    split.refreshCuMaskState(dev, 0);
+    try std.testing.expect(split.canUseInterCtaBarrierForRank(0));
+    try std.testing.expect(!split.canUseInterCtaBarrierForRank(1));
+
+    // Idempotent deinit destroys each owned queue exactly once.
+    split.deinit(dev);
+    try std.testing.expectEqual(@as(usize, 4), mock.destroyed);
+    split.deinit(dev);
+    try std.testing.expectEqual(@as(usize, 4), mock.destroyed);
+
+    // 3. Partial initSplit failure rolls back every already-created queue.
+    mock = .{ .fail_on_create = 4 };
+    try std.testing.expectError(error.IoctlFailed, DualQueueSet.initSplit(dev, 2, null));
+    try std.testing.expectEqual(@as(usize, 4), mock.created);
+    try std.testing.expectEqual(@as(usize, 3), mock.destroyed);
+
+    // 4. DualQueueScratchGuard validation.
+    const ug = DualQueueScratchGuard.initUnified(0x1000, 4096);
+    try std.testing.expect(!ug.split_active);
+    try std.testing.expect(!ug.isDisjoint());
+    try std.testing.expectEqual(@as(u64, 0x1000), ug.sliceForRole(.decode).va);
+    try std.testing.expectEqual(@as(u64, 0x1000), ug.sliceForRole(.prefill).va);
+
+    const sg = try DualQueueScratchGuard.initSplit(
+        .{ .va = 0x1000, .bytes = 4096 },
+        .{ .va = 0x2000, .bytes = 8192 },
+    );
+    try std.testing.expect(sg.split_active);
+    try std.testing.expect(sg.isDisjoint());
+    try std.testing.expectEqual(@as(u64, 0x1000), sg.sliceForRole(.decode).va);
+    try std.testing.expectEqual(@as(u64, 0x2000), sg.sliceForRole(.prefill).va);
+
+    try std.testing.expectError(
+        error.EmptyPartition,
+        DualQueueScratchGuard.initSplit(.{ .va = 0x1000, .bytes = 0 }, .{ .va = 0x2000, .bytes = 128 }),
+    );
+    try std.testing.expectError(
+        error.EmptyPartition,
+        DualQueueScratchGuard.initSplit(.{ .va = 0x1000, .bytes = 128 }, .{ .va = 0x2000, .bytes = 0 }),
+    );
+    try std.testing.expectError(
+        error.OverlappingPartitions,
+        DualQueueScratchGuard.initSplit(.{ .va = 0x1000, .bytes = 4096 }, .{ .va = 0x1fff, .bytes = 128 }),
+    );
+    try std.testing.expectError(
+        error.AddressOverflow,
+        DualQueueScratchGuard.initSplit(.{ .va = std.math.maxInt(u64) - 8, .bytes = 16 }, .{ .va = 0x1000, .bytes = 16 }),
+    );
+
+    // 5. Shared CU-mask inter-CTA barrier helper.
+    try std.testing.expect(canUseInterCtaBarrier(false));
+    try std.testing.expect(!canUseInterCtaBarrier(true));
 }

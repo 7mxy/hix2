@@ -117,6 +117,9 @@ pub const StageDeviceView = struct {
                 .sdmaSupported = if (parent.vtable.sdmaSupported != null) sdmaSupported else null,
                 .submitSdmaCopyList = if (parent.vtable.submitSdmaCopyList != null) submitSdmaCopyList else null,
                 .submitSdmaDuplexPair = if (parent.vtable.submitSdmaDuplexPair != null) submitSdmaDuplexPair else null,
+                .createQueueForRole = if (parent.vtable.createQueueForRole != null) createQueueForRole else null,
+                .setQueueCuMask = if (parent.vtable.setQueueCuMask != null) setQueueCuMask else null,
+                .isQueueCuMaskRestricted = if (parent.vtable.isQueueCuMaskRestricted != null) isQueueCuMaskRestricted else null,
                 .applyDynamicCuMaskRegime = if (parent.vtable.applyDynamicCuMaskRegime != null) applyDynamicCuMaskRegime else null,
                 .linkHold = if (parent.vtable.linkHold != null) linkHold else null,
                 .linkGateSignal = if (parent.vtable.linkGateSignal != null) linkGateSignal else null,
@@ -346,6 +349,19 @@ pub const StageDeviceView = struct {
     fn submitSdmaDuplexPair(ctx: *anyopaque, dev: u32, d2h: ?hal.SdmaDuplexTransfer, h2d: ?hal.SdmaDuplexTransfer) hal.SdmaDuplexPairOutcome {
         const self = selfOf(ctx);
         return self.parent.vtable.submitSdmaDuplexPair.?(self.parent.ctx, self.dev_base + dev, d2h, h2d);
+    }
+    fn createQueueForRole(ctx: *anyopaque, dev: u32, role: hal.QueueRole, cu_mask_spec: ?[]const u8) hal.Error!hal.QueueHandle {
+        const self = selfOf(ctx);
+        const gdev = try self.mapDev(dev);
+        return self.unmapQ(try self.parent.vtable.createQueueForRole.?(self.parent.ctx, gdev, role, cu_mask_spec));
+    }
+    fn setQueueCuMask(ctx: *anyopaque, q: hal.QueueHandle, mask_words: []const u32) hal.Error!void {
+        const self = selfOf(ctx);
+        return self.parent.vtable.setQueueCuMask.?(self.parent.ctx, self.mapQ(q), mask_words);
+    }
+    fn isQueueCuMaskRestricted(ctx: *anyopaque, q: hal.QueueHandle) bool {
+        const self = selfOf(ctx);
+        return self.parent.vtable.isQueueCuMaskRestricted.?(self.parent.ctx, self.mapQ(q));
     }
     fn applyDynamicCuMaskRegime(ctx: *anyopaque, dev: u32, decode_q: hal.QueueHandle, prefill_q: hal.QueueHandle, n_dec: usize, n_prefill: usize) hal.Error!bool {
         const self = selfOf(ctx);

@@ -3790,23 +3790,45 @@ __device__ __forceinline__ void v7_gemv_plain8_wmma_m16_sk8_impl(Hix2Hi2V7Matmul
 
     v7_i32x8 acc = v7_i32x8{0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t kt = wave;
-    for (; kt + 8u < n_kt; kt += 16u) {
-        const uint4 xv0 = X[kt];
-        const uint4 xv1 = X[kt + 8u];
-        const hix2_kir::kir_u32x4 wv0 = (use_slc != 0u)
+    if (kt + 8u < n_kt) {
+        uint4 xv0c = X[kt];
+        uint4 xv1c = X[kt + 8u];
+        hix2_kir::kir_u32x4 wv0c = (use_slc != 0u)
             ? hix2_kir::kir_load_u4_nt_view(W + static_cast<size_t>(kt) * tile_stride_u4 + w_base, view, 1u)
             : W[static_cast<size_t>(kt) * tile_stride_u4 + w_base];
-        const hix2_kir::kir_u32x4 wv1 = (use_slc != 0u)
+        hix2_kir::kir_u32x4 wv1c = (use_slc != 0u)
             ? hix2_kir::kir_load_u4_nt_view(W + static_cast<size_t>(kt + 8u) * tile_stride_u4 + w_base, view, 1u)
             : W[static_cast<size_t>(kt + 8u) * tile_stride_u4 + w_base];
+        #pragma unroll 1
+        for (; kt + 24u < n_kt; kt += 16u) {
+            const uint32_t kn = kt + 16u;
+            const uint4 xv0n = X[kn];
+            const uint4 xv1n = X[kn + 8u];
+            const hix2_kir::kir_u32x4 wv0n = (use_slc != 0u)
+                ? hix2_kir::kir_load_u4_nt_view(W + static_cast<size_t>(kn) * tile_stride_u4 + w_base, view, 1u)
+                : W[static_cast<size_t>(kn) * tile_stride_u4 + w_base];
+            const hix2_kir::kir_u32x4 wv1n = (use_slc != 0u)
+                ? hix2_kir::kir_load_u4_nt_view(W + static_cast<size_t>(kn + 8u) * tile_stride_u4 + w_base, view, 1u)
+                : W[static_cast<size_t>(kn + 8u) * tile_stride_u4 + w_base];
+            acc = v7_wmma_i32_s8(
+                v7_i32x4{(int)xv0c.x, (int)xv0c.y, (int)xv0c.z, (int)xv0c.w},
+                v7_i32x4{(int)wv0c[0], (int)wv0c[1], (int)wv0c[2], (int)wv0c[3]},
+                acc);
+            acc = v7_wmma_i32_s8(
+                v7_i32x4{(int)xv1c.x, (int)xv1c.y, (int)xv1c.z, (int)xv1c.w},
+                v7_i32x4{(int)wv1c[0], (int)wv1c[1], (int)wv1c[2], (int)wv1c[3]},
+                acc);
+            xv0c = xv0n; xv1c = xv1n; wv0c = wv0n; wv1c = wv1n;
+        }
         acc = v7_wmma_i32_s8(
-            v7_i32x4{(int)xv0.x, (int)xv0.y, (int)xv0.z, (int)xv0.w},
-            v7_i32x4{(int)wv0[0], (int)wv0[1], (int)wv0[2], (int)wv0[3]},
+            v7_i32x4{(int)xv0c.x, (int)xv0c.y, (int)xv0c.z, (int)xv0c.w},
+            v7_i32x4{(int)wv0c[0], (int)wv0c[1], (int)wv0c[2], (int)wv0c[3]},
             acc);
         acc = v7_wmma_i32_s8(
-            v7_i32x4{(int)xv1.x, (int)xv1.y, (int)xv1.z, (int)xv1.w},
-            v7_i32x4{(int)wv1[0], (int)wv1[1], (int)wv1[2], (int)wv1[3]},
+            v7_i32x4{(int)xv1c.x, (int)xv1c.y, (int)xv1c.z, (int)xv1c.w},
+            v7_i32x4{(int)wv1c[0], (int)wv1c[1], (int)wv1c[2], (int)wv1c[3]},
             acc);
+        kt += 16u;
     }
     for (; kt < n_kt; kt += 8u) {
         const uint4 xv = X[kt];
@@ -4497,12 +4519,37 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm128_512t_run(Hix2Qwen4Hi2V7
         decode_b_stage_typed(0, wm, kind);
         __syncthreads();
         uint32_t buf = 0u;
+        const bool b_in_nrt = (rt < n_rt);
+        const bool is_c10_hi = (n_words > 32u && 32u + lane < n_words);
         #pragma unroll 1
         for (uint32_t p = 0u; p + 1u < n_kt_pairs; ++p) {
             const uint32_t nxt = buf ^ 1u;
             const uint32_t kt_n = (p + 1u) << 1;
-            if (tid < 256u && kt_n + a_ld_kk < n_kt) sA[nxt][a_ld_kk][a_ld_m] = a_ld_ptr[kt_n + a_ld_kk];
-            decode_b_stage_typed(nxt, kt_n + wm, kind);
+            const uint32_t kt_b = kt_n + wm;
+
+            // 1. Issue global prefetches for stage (p+1) into registers BEFORE WMMAs.
+            uint4 pa = make_uint4(0u, 0u, 0u, 0u);
+            const bool do_a = (tid < 256u && kt_n + a_ld_kk < n_kt);
+            if (do_a) pa = a_ld_ptr[kt_n + a_ld_kk];
+
+            uint32_t pw_lo = 0u, pw_hi = 0u;
+            uint4 pb_p8 = make_uint4(0u, 0u, 0u, 0u);
+            const bool do_b = (b_in_nrt && kt_b < n_kt);
+            if (do_b) {
+                if (kind == 0) {
+                    const v7_i32x4 f = v7_load_plain8_wmma_b(codes, is_soa, aligned_aos, kt_b, rt, n_rt, l16);
+                    pb_p8 = make_uint4((uint32_t)f[0], (uint32_t)f[1], (uint32_t)f[2], (uint32_t)f[3]);
+                } else if (kind == 1) {
+                    pw_lo = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt_b, rt, n_rt, lane);
+                    if (is_c10_hi) {
+                        pw_hi = hix2_kir::kir_load_u32_nt_view(codes + (is_soa ? (static_cast<size_t>(kt_b) * n_words + 32u + lane) * n_rt + rt : (static_cast<size_t>(kt_b) * n_rt + rt) * n_words + 32u + lane), view, use_slc);
+                    }
+                } else {
+                    pw_lo = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt_b, rt, n_rt, lane);
+                }
+            }
+
+            // 2. Overlap ALL 8 WMMAs on `buf` with in-flight global loads of stage `nxt`!
             #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
                 const uint4 bv = sB[buf][kk][wn][l16];
@@ -4512,6 +4559,20 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm128_512t_run(Hix2Qwen4Hi2V7
                     const uint4 av = sA[buf][kk][a_base + static_cast<uint32_t>(mi) * 16u];
                     acc[mi] = v7_wmma_i32_s8(v7_i32x4{(int)av.x, (int)av.y, (int)av.z, (int)av.w}, bf, acc[mi]);
                 }
+                if (kk == 0 && do_a) sA[nxt][a_ld_kk][a_ld_m] = pa;
+            }
+
+            // 3. Decode prefetched B registers and write sB[nxt].
+            if (do_b) {
+                uint4 bv = pb_p8;
+                if (kind != 0) {
+                    uint32_t q03 = 0u, q47 = 0u;
+                    if (kind == 1) v7_decode_v6_tri_from_w(cid, lane, pw_lo, pw_hi, q03, q47);
+                    else v7_decode_v6_p3sum_from_w(cid, lane, pw_lo, q03, q47);
+                    const v7_i32x4 f = v7_pair_to_wmma_b(q03, q47, l16);
+                    bv = make_uint4((uint32_t)f[0], (uint32_t)f[1], (uint32_t)f[2], (uint32_t)f[3]);
+                }
+                if (lane < 16u) sB[nxt][wm][wn][l16] = bv;
             }
             __syncthreads();
             buf = nxt;
@@ -4659,7 +4720,7 @@ extern "C" __global__ __launch_bounds__(512) void hix2_qwen4_hi2v7_moe_gemm_sort
     }
 }
 
-extern "C" __global__ __launch_bounds__(512) void hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128(
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(12, 12))) void hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128(
     Hix2Qwen4Hi2V7MoeGemmArgs args) {
     if constexpr (hix2_kir::kTargetArch.has_wmma_i8) {
     v7_moe_sorted_wmma_bm128_512t_run<false>(args);
@@ -4668,7 +4729,7 @@ extern "C" __global__ __launch_bounds__(512) void hix2_qwen4_hi2v7_moe_gemm_sort
     }
 }
 
-extern "C" __global__ __launch_bounds__(512) void hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128_unrot128(
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(12, 12))) void hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128_unrot128(
     Hix2Qwen4Hi2V7MoeGemmArgs args) {
     if constexpr (hix2_kir::kTargetArch.has_wmma_i8) {
     v7_moe_sorted_wmma_bm128_512t_run<true>(args);

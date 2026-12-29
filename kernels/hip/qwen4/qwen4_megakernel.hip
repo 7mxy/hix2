@@ -3,6 +3,7 @@
 #include "hix2_qwen4_phase_quant.h"
 #include "hix2_mega_sample.h"
 #include "hix2_qsa_kvstream.h"
+#include "hix2_kir_qsa_topk.h"
 #if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
 #include "../quant/hix2_kir_fitq2.h"
 #endif
@@ -160,12 +161,16 @@ union MegaSmem {
         float s_red[2][4];
         alignas(16) uint16_t idx_ring[16][128];
     } qsa_prep;
-    struct {
-        alignas(16) uint4 s_q[64];
-        uint32_t s_hist[256];
-        uint32_t s_prefix_ok;
-        uint32_t s_thresh;
-        uint32_t s_gt_count;
+    union {
+        struct {
+            alignas(16) uint4 s_q[64];
+            uint32_t s_hist[256];
+            uint32_t s_prefix_ok;
+            uint32_t s_thresh;
+            uint32_t s_gt_count;
+        } legacy;
+        alignas(16) uint4 s_q_all[8][4][16];
+        hix2_kir::KirQsaTopkU32Lds fast;
     } topk;
     struct {
         float s_red[2][4];
@@ -6651,43 +6656,80 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     if constexpr (!IsVerify) {
                         const uint32_t n_vis = (pos_base + 1u) / R;
                         if (do_sparse && n_vis > st->max_sel_blocks && i_h <= 4u && mega_ctas > 1u) {
-                            const uint32_t total_q4 = i_h * 16u;
-                            G_CPTR(uint4) q4_src = reinterpret_cast<G_CPTR(uint4)>(st->qsa_idx_q_va);
-                            for (uint32_t idx = tid; idx < total_q4; idx += kMegaThreads) {
-                                smem.topk.s_q[idx] = q4_src[idx];
-                            }
-                            __syncthreads();
-
                             const uint32_t sub = tid >> 4;
                             const uint32_t slane = tid & 15u;
-                            G_CPTR(uint16_t) k_comp = reinterpret_cast<G_CPTR(uint16_t)>(sls->qsa_idx_k_comp_va);
-                            G_PTR(uint32_t) scores_u32 = reinterpret_cast<G_PTR(uint32_t)>(st->qsa_scores_va);
-                            for (uint32_t b = cta * 16u + sub; b < n_vis; b += mega_ctas * 16u) {
-                                const uint4 kv = reinterpret_cast<G_CPTR(uint4)>(k_comp + static_cast<uint64_t>(b) * 128u)[slane];
-                                float sum_relu = 0.0f;
-                                for (uint32_t h = 0u; h < i_h; ++h) {
-                                    const uint4 qv = smem.topk.s_q[h * 16u + slane];
-                                    float dot = hix2_dot2_u32(qv.x, kv.x, 0.0f);
-                                    dot = hix2_dot2_u32(qv.y, kv.y, dot);
-                                    dot = hix2_dot2_u32(qv.z, kv.z, dot);
-                                    dot = hix2_dot2_u32(qv.w, kv.w, dot);
-                                    dot += hix2_shfl_xor_f32<8>(dot);
-                                    dot += hix2_shfl_xor_f32<4>(dot);
-                                    dot += hix2_shfl_xor_f32<2>(dot);
-                                    dot += hix2_shfl_xor_f32<1>(dot);
-                                    if (dot > 0.0f) sum_relu += dot;
+                            G_CPTR(uint4) __restrict__ q4_src = reinterpret_cast<G_CPTR(uint4)>(st->qsa_idx_q_va);
+                            G_CPTR(uint4) __restrict__ k_u4 = reinterpret_cast<G_CPTR(uint4)>(sls->qsa_idx_k_comp_va);
+                            G_PTR(uint32_t) __restrict__ scores_u32 = reinterpret_cast<G_PTR(uint32_t)>(st->qsa_scores_va);
+                            const uint32_t stride_b = mega_ctas * 16u;
+                            const float idx_sc = st->qsa_idx_scale;
+                            if (i_h == 4u) {
+                                const uint4 q0 = q4_src[0u * 16u + slane];
+                                const uint4 q1 = q4_src[1u * 16u + slane];
+                                const uint4 q2 = q4_src[2u * 16u + slane];
+                                const uint4 q3 = q4_src[3u * 16u + slane];
+                                uint32_t b = cta * 16u + sub;
+                                for (; b + stride_b < n_vis; b += stride_b * 2u) {
+                                    const uint4 ka = k_u4[static_cast<uint64_t>(b) * 16u + slane];
+                                    const uint4 kb = k_u4[static_cast<uint64_t>(b + stride_b) * 16u + slane];
+                                    const float da0 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q0, ka));
+                                    const float da1 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q1, ka));
+                                    const float da2 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q2, ka));
+                                    const float da3 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q3, ka));
+                                    const float db0 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q0, kb));
+                                    const float db1 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q1, kb));
+                                    const float db2 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q2, kb));
+                                    const float db3 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q3, kb));
+                                    if (slane == 0u) {
+                                        const float sa = ((da0 > 0.0f) ? da0 : 0.0f) + ((da1 > 0.0f) ? da1 : 0.0f) +
+                                                         ((da2 > 0.0f) ? da2 : 0.0f) + ((da3 > 0.0f) ? da3 : 0.0f);
+                                        const float sb = ((db0 > 0.0f) ? db0 : 0.0f) + ((db1 > 0.0f) ? db1 : 0.0f) +
+                                                         ((db2 > 0.0f) ? db2 : 0.0f) + ((db3 > 0.0f) ? db3 : 0.0f);
+                                        scores_u32[b] = hix2_kir::kir_qsa_nonneg_f32_to_u32(sa * idx_sc);
+                                        scores_u32[b + stride_b] = hix2_kir::kir_qsa_nonneg_f32_to_u32(sb * idx_sc);
+                                    }
                                 }
-                                if (slane == 0u) {
-                                    scores_u32[b] = nonneg_f32_to_u32(sum_relu * st->qsa_idx_scale);
+                                for (; b < n_vis; b += stride_b) {
+                                    const uint4 kv = k_u4[static_cast<uint64_t>(b) * 16u + slane];
+                                    const float d0 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q0, kv));
+                                    const float d1 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q1, kv));
+                                    const float d2 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q2, kv));
+                                    const float d3 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q3, kv));
+                                    if (slane == 0u) {
+                                        const float s = ((d0 > 0.0f) ? d0 : 0.0f) + ((d1 > 0.0f) ? d1 : 0.0f) +
+                                                        ((d2 > 0.0f) ? d2 : 0.0f) + ((d3 > 0.0f) ? d3 : 0.0f);
+                                        scores_u32[b] = hix2_kir::kir_qsa_nonneg_f32_to_u32(s * idx_sc);
+                                    }
+                                }
+                            } else {
+                                const uint32_t total_q4 = i_h * 16u;
+                                for (uint32_t idx = tid; idx < total_q4; idx += kMegaThreads) {
+                                    smem.topk.legacy.s_q[idx] = q4_src[idx];
+                                }
+                                __syncthreads();
+                                for (uint32_t b = cta * 16u + sub; b < n_vis; b += stride_b) {
+                                    const uint4 kv = k_u4[static_cast<uint64_t>(b) * 16u + slane];
+                                    float sum_relu = 0.0f;
+                                    for (uint32_t h = 0u; h < i_h; ++h) {
+                                        const float dot = hix2_kir::kir_qsa_half_wave_sum_f32(
+                                            hix2_kir::kir_qsa_dot4_h2_u4(smem.topk.legacy.s_q[h * 16u + slane], kv));
+                                        if (dot > 0.0f) sum_relu += dot;
+                                    }
+                                    if (slane == 0u) {
+                                        scores_u32[b] = hix2_kir::kir_qsa_nonneg_f32_to_u32(sum_relu * idx_sc);
+                                    }
                                 }
                             }
                             mega_grid_sync<true, false, false, false, IS_TP>(state_va, &s_loop.step_gen);
 
                             if (cta == 0u) {
-                                qwen4_qsa_idx_topk_select_cta0(
-                                    st->qsa_scores_va, st->qsa_sel_blocks_va, st->qsa_sel_counts_va,
+                                hix2_kir::kir_qsa_radix_topk_compact_u32_256(
+                                    reinterpret_cast<G_CPTR(uint32_t)>(st->qsa_scores_va),
                                     n_vis, st->max_sel_blocks,
-                                    smem.topk.s_hist, &smem.topk.s_prefix_ok, &smem.topk.s_thresh, &smem.topk.s_gt_count);
+                                    phase_u32(static_cast<uint32_t>(threadIdx.x)),
+                                    reinterpret_cast<G_PTR(uint32_t)>(st->qsa_sel_blocks_va),
+                                    reinterpret_cast<G_PTR(uint32_t)>(st->qsa_sel_counts_va),
+                                    smem.topk.fast);
                             } else {
                                 if (cta == 1u) run_ring_commit();
                                 run_qsa_prep(cta - 1u, mega_ctas - 1u);
@@ -6698,7 +6740,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                     st->qsa_idx_q_va, sls->qsa_idx_k_comp_va, st->qsa_scores_va,
                                     st->qsa_sel_blocks_va, st->qsa_sel_counts_va,
                                     pos_base, i_h, R, st->max_sel_blocks, st->qsa_idx_scale,
-                                    smem.topk.s_q, smem.topk.s_hist, &smem.topk.s_prefix_ok, &smem.topk.s_thresh, &smem.topk.s_gt_count);
+                                    smem.topk.legacy.s_q, smem.topk.legacy.s_hist, &smem.topk.legacy.s_prefix_ok, &smem.topk.legacy.s_thresh, &smem.topk.legacy.s_gt_count);
                             } else {
                                 if (cta == 1u) run_ring_commit();
                                 run_qsa_prep(cta - 1u, mega_ctas - 1u);
@@ -6712,7 +6754,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                     st->qsa_idx_q_va, sls->qsa_idx_k_comp_va, st->qsa_scores_va,
                                     st->qsa_sel_blocks_va, st->qsa_sel_counts_va,
                                     pos_base, i_h, R, st->max_sel_blocks, st->qsa_idx_scale,
-                                    smem.topk.s_q, smem.topk.s_hist, &smem.topk.s_prefix_ok, &smem.topk.s_thresh, &smem.topk.s_gt_count);
+                                    smem.topk.legacy.s_q, smem.topk.legacy.s_hist, &smem.topk.legacy.s_prefix_ok, &smem.topk.legacy.s_thresh, &smem.topk.legacy.s_gt_count);
                             }
                         }
                     } else {
@@ -6721,35 +6763,90 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             const uint32_t max_vis = (pos_base + m_tokens) >> r_shift;
                             if (max_vis > st->max_sel_blocks && i_h <= 4u && mega_ctas > m_tokens) {
                                 mega_grid_sync<true, false, false, true, IS_TP>(state_va, &s_loop.step_gen);
-                                for (uint32_t t = 0u; t < m_tokens; ++t) {
-                                    const uint32_t n_vis = (pos_base + t + 1u) >> r_shift;
-                                    if (n_vis <= st->max_sel_blocks) continue;
-                                    const uint32_t total_q4 = i_h * 16u;
-                                    G_CPTR(uint4) q4_src = reinterpret_cast<G_CPTR(uint4)>(st->qsa_idx_q_va + static_cast<uint64_t>(t) * i_h * i_d * 2ull);
-                                    for (uint32_t idx = tid; idx < total_q4; idx += kMegaThreads) smem.topk.s_q[idx] = q4_src[idx];
+                                const uint32_t sub = tid >> 4;
+                                const uint32_t slane = tid & 15u;
+                                const uint32_t stride_b = mega_ctas * 16u;
+                                const float idx_sc = st->qsa_idx_scale;
+                                G_CPTR(uint4) __restrict__ k_u4 = reinterpret_cast<G_CPTR(uint4)>(sls->qsa_idx_k_comp_va);
+                                G_PTR(uint32_t) __restrict__ scores_base = reinterpret_cast<G_PTR(uint32_t)>(st->qsa_scores_va);
+                                if (m_tokens <= 8u && i_h == 4u) {
+                                    // Stage all m_tokens queries in 8 KiB LDS so k_comp is read ONCE.
+                                    const uint32_t total_q4 = m_tokens * 64u;
+                                    G_CPTR(uint4) __restrict__ q4_all = reinterpret_cast<G_CPTR(uint4)>(st->qsa_idx_q_va);
+                                    uint4* s_q_flat = &smem.topk.s_q_all[0][0][0];
+                                    for (uint32_t idx = tid; idx < total_q4; idx += kMegaThreads) s_q_flat[idx] = q4_all[idx];
                                     __syncthreads();
-                                    const uint32_t sub = tid >> 4;
-                                    const uint32_t slane = tid & 15u;
-                                    G_CPTR(uint16_t) k_comp = reinterpret_cast<G_CPTR(uint16_t)>(sls->qsa_idx_k_comp_va);
-                                    G_PTR(uint32_t) scores_u32 = reinterpret_cast<G_PTR(uint32_t)>(st->qsa_scores_va) + static_cast<uint64_t>(t) * score_stride;
-                                    for (uint32_t b = cta * 16u + sub; b < n_vis; b += mega_ctas * 16u) {
-                                        const uint4 kv = reinterpret_cast<G_CPTR(uint4)>(k_comp + static_cast<uint64_t>(b) * 128u)[slane];
-                                        float sum_relu = 0.0f;
-                                        for (uint32_t h = 0u; h < i_h; ++h) {
-                                            const uint4 qv = smem.topk.s_q[h * 16u + slane];
-                                            float dot = hix2_dot2_u32(qv.x, kv.x, 0.0f);
-                                            dot = hix2_dot2_u32(qv.y, kv.y, dot);
-                                            dot = hix2_dot2_u32(qv.z, kv.z, dot);
-                                            dot = hix2_dot2_u32(qv.w, kv.w, dot);
-                                            dot += hix2_shfl_xor_f32<8>(dot);
-                                            dot += hix2_shfl_xor_f32<4>(dot);
-                                            dot += hix2_shfl_xor_f32<2>(dot);
-                                            dot += hix2_shfl_xor_f32<1>(dot);
-                                            if (dot > 0.0f) sum_relu += dot;
+                                    const uint32_t n_vis_first = (pos_base + 1u) >> r_shift;
+                                    uint32_t b = cta * 16u + sub;
+                                    for (; b + stride_b < n_vis_first; b += stride_b * 2u) {
+                                        const uint4 ka = k_u4[static_cast<uint64_t>(b) * 16u + slane];
+                                        const uint4 kb = k_u4[static_cast<uint64_t>(b + stride_b) * 16u + slane];
+                                        #pragma nounroll
+                                        for (uint32_t t = 0u; t < m_tokens; ++t) {
+                                            const uint4 q0 = smem.topk.s_q_all[t][0][slane];
+                                            const uint4 q1 = smem.topk.s_q_all[t][1][slane];
+                                            const uint4 q2 = smem.topk.s_q_all[t][2][slane];
+                                            const uint4 q3 = smem.topk.s_q_all[t][3][slane];
+                                            const float da0 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q0, ka));
+                                            const float da1 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q1, ka));
+                                            const float da2 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q2, ka));
+                                            const float da3 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q3, ka));
+                                            const float db0 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q0, kb));
+                                            const float db1 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q1, kb));
+                                            const float db2 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q2, kb));
+                                            const float db3 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q3, kb));
+                                            if (slane == 0u) {
+                                                const float sa = ((da0 > 0.0f) ? da0 : 0.0f) + ((da1 > 0.0f) ? da1 : 0.0f) +
+                                                                 ((da2 > 0.0f) ? da2 : 0.0f) + ((da3 > 0.0f) ? da3 : 0.0f);
+                                                const float sb = ((db0 > 0.0f) ? db0 : 0.0f) + ((db1 > 0.0f) ? db1 : 0.0f) +
+                                                                 ((db2 > 0.0f) ? db2 : 0.0f) + ((db3 > 0.0f) ? db3 : 0.0f);
+                                                G_PTR(uint32_t) row = scores_base + static_cast<uint64_t>(t) * score_stride;
+                                                row[b] = hix2_kir::kir_qsa_nonneg_f32_to_u32(sa * idx_sc);
+                                                row[b + stride_b] = hix2_kir::kir_qsa_nonneg_f32_to_u32(sb * idx_sc);
+                                            }
                                         }
-                                        if (slane == 0u) scores_u32[b] = nonneg_f32_to_u32(sum_relu * st->qsa_idx_scale);
                                     }
-                                    if (t + 1u < m_tokens) __syncthreads();
+                                    for (; b < max_vis; b += stride_b) {
+                                        const uint4 kv = k_u4[static_cast<uint64_t>(b) * 16u + slane];
+                                        #pragma nounroll
+                                        for (uint32_t t = 0u; t < m_tokens; ++t) {
+                                            const uint4 q0 = smem.topk.s_q_all[t][0][slane];
+                                            const uint4 q1 = smem.topk.s_q_all[t][1][slane];
+                                            const uint4 q2 = smem.topk.s_q_all[t][2][slane];
+                                            const uint4 q3 = smem.topk.s_q_all[t][3][slane];
+                                            const float d0 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q0, kv));
+                                            const float d1 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q1, kv));
+                                            const float d2 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q2, kv));
+                                            const float d3 = hix2_kir::kir_qsa_half_wave_sum_f32(hix2_kir::kir_qsa_dot4_h2_u4(q3, kv));
+                                            if (slane == 0u && b < ((pos_base + t + 1u) >> r_shift)) {
+                                                const float s = ((d0 > 0.0f) ? d0 : 0.0f) + ((d1 > 0.0f) ? d1 : 0.0f) +
+                                                                ((d2 > 0.0f) ? d2 : 0.0f) + ((d3 > 0.0f) ? d3 : 0.0f);
+                                                scores_base[static_cast<uint64_t>(t) * score_stride + b] =
+                                                    hix2_kir::kir_qsa_nonneg_f32_to_u32(s * idx_sc);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for (uint32_t t = 0u; t < m_tokens; ++t) {
+                                        const uint32_t n_vis = (pos_base + t + 1u) >> r_shift;
+                                        if (n_vis <= st->max_sel_blocks) continue;
+                                        const uint32_t total_q4 = i_h * 16u;
+                                        G_CPTR(uint4) q4_src = reinterpret_cast<G_CPTR(uint4)>(st->qsa_idx_q_va + static_cast<uint64_t>(t) * i_h * i_d * 2ull);
+                                        for (uint32_t idx = tid; idx < total_q4; idx += kMegaThreads) smem.topk.legacy.s_q[idx] = q4_src[idx];
+                                        __syncthreads();
+                                        G_PTR(uint32_t) scores_u32 = scores_base + static_cast<uint64_t>(t) * score_stride;
+                                        for (uint32_t b = cta * 16u + sub; b < n_vis; b += stride_b) {
+                                            const uint4 kv = k_u4[static_cast<uint64_t>(b) * 16u + slane];
+                                            float sum_relu = 0.0f;
+                                            for (uint32_t h = 0u; h < i_h; ++h) {
+                                                const float dot = hix2_kir::kir_qsa_half_wave_sum_f32(
+                                                    hix2_kir::kir_qsa_dot4_h2_u4(smem.topk.legacy.s_q[h * 16u + slane], kv));
+                                                if (dot > 0.0f) sum_relu += dot;
+                                            }
+                                            if (slane == 0u) scores_u32[b] = hix2_kir::kir_qsa_nonneg_f32_to_u32(sum_relu * idx_sc);
+                                        }
+                                        if (t + 1u < m_tokens) __syncthreads();
+                                    }
                                 }
                                 mega_grid_sync<true, false, false, true, IS_TP>(state_va, &s_loop.step_gen);
                                 if (cta < m_tokens) {
@@ -6762,10 +6859,13 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                         for (uint32_t b = tid; b < n_vis; b += kMegaThreads) sel_b[b] = b;
                                         if (tid == 0u) reinterpret_cast<G_PTR(uint32_t)>(sc_t)[0] = n_vis;
                                     } else {
-                                        const uint64_t s_off = static_cast<uint64_t>(t) * score_stride * 4ull;
-                                        qwen4_qsa_idx_topk_select_cta0(
-                                            st->qsa_scores_va + s_off, sb_t, sc_t, n_vis, st->max_sel_blocks,
-                                            smem.topk.s_hist, &smem.topk.s_prefix_ok, &smem.topk.s_thresh, &smem.topk.s_gt_count);
+                                        hix2_kir::kir_qsa_radix_topk_compact_u32_256_noinline(
+                                            reinterpret_cast<G_CPTR(uint32_t)>(st->qsa_scores_va) + static_cast<uint64_t>(t) * score_stride,
+                                            n_vis, st->max_sel_blocks,
+                                            phase_u32(static_cast<uint32_t>(threadIdx.x)),
+                                            reinterpret_cast<G_PTR(uint32_t)>(sb_t),
+                                            reinterpret_cast<G_PTR(uint32_t)>(sc_t),
+                                            smem.topk.fast);
                                     }
                                 }
                             } else {
@@ -6778,7 +6878,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                         st->qsa_sel_blocks_va + static_cast<uint64_t>(t) * st->max_sel_blocks * 4ull,
                                         st->qsa_sel_counts_va + static_cast<uint64_t>(t) * 4ull,
                                         pos_base + t, i_h, R, st->max_sel_blocks, st->qsa_idx_scale,
-                                        smem.topk.s_q, smem.topk.s_hist, &smem.topk.s_prefix_ok, &smem.topk.s_thresh, &smem.topk.s_gt_count);
+                                        smem.topk.legacy.s_q, smem.topk.legacy.s_hist, &smem.topk.legacy.s_prefix_ok, &smem.topk.legacy.s_thresh, &smem.topk.legacy.s_gt_count);
                                     if (t + mega_ctas < m_tokens) __syncthreads();
                                 }
                             }

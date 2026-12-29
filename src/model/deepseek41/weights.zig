@@ -162,6 +162,7 @@ pub const LoadOptions = struct {
     moe_pool_slots: ?u32 = null,
     kv_reserve_bytes: usize = 16 * 1024 * 1024 * 1024,
     host_embed: bool = false,
+    fitq2_stage_prefill: bool = false,
 };
 
 fn bf16BytesFitFp16(bytes: []const u8) bool {
@@ -2208,6 +2209,16 @@ pub const ModelFootprint = struct {
         for (self.layer_geoms) |g| page_bytes_sum = try std.math.add(usize, page_bytes_sum, g.slot_stride_bytes);
         return fitq2_experts.staticPlacementForLayerBytes(self.layer_geoms.len, page_bytes_sum, self.tp_plan.n_experts_local, .{ .vram_budget_mb = vram_budget_mb });
     }
+
+    pub fn fitq2StageBytes(self: *const ModelFootprint, vram_budget_mb: usize) !usize {
+        const placement = try self.fitq2Placement(vram_budget_mb);
+        var max_page_bytes: usize = 0;
+        for (self.layer_geoms) |g| max_page_bytes = @max(max_page_bytes, g.slot_stride_bytes);
+        const n = self.tp_plan.n_experts_local;
+        const bank = try fitq2_experts.stageBankBytes(n, placement.vram_slots, max_page_bytes);
+        if (bank == 0) return 0;
+        return 2 * bank + self.layer_geoms.len * fitq2_experts.stagedTableBytes(n);
+    }
 };
 
 fn isEngramLayerConfigured(mc: *const model_config.ModelConfig, layer: u32) bool {
@@ -2777,15 +2788,24 @@ pub fn loadFromPathEx(
     if (qmode == .fitq2) {
         const page_bytes = try allocator.alloc(usize, fitq2_expert_plans.len);
         defer allocator.free(page_bytes);
+        var max_page_bytes: usize = 0;
         for (fitq2_expert_plans, page_bytes, 0..) |*layer, *bytes, li| {
             layer.* = try fitq2_experts.LayerPlan.resolve(allocator, fitq2_src_store, &mc, plan, @intCast(li));
             fitq2_layers_planned += 1;
             bytes.* = try layer.pageBytes();
+            max_page_bytes = @max(max_page_bytes, bytes.*);
         }
         const placement = try fitq2_experts.staticPlacement(page_bytes, plan.n_experts_local, offload_cfg_opt);
         fitq2_expert_vram = placement.vram_bytes;
         fitq2_copy_queue = try device.createQueue(dev_idx, .normal);
         fitq2_pager = try fitq2_experts.initStaticPager(allocator, device, dev_idx, fitq2_copy_queue.?, mem_kind, plan.n_experts_local, placement.vram_slots, page_bytes);
+        if (opts.fitq2_stage_prefill) {
+            const cold = plan.n_experts_local - placement.vram_slots;
+            const bank_bytes = try fitq2_experts.stageBankBytes(plan.n_experts_local, placement.vram_slots, max_page_bytes);
+            try fitq2_pager.?.reserveFixedPrefillStage(cold, bank_bytes, mem_kind);
+            fitq2_expert_vram += 2 * bank_bytes;
+            try out_log.print("[dsv41-fitq2] rank={d} prefill cold slots/bank={d} bytes/bank={d}\n", .{ tp_rank, cold, bank_bytes });
+        }
         try out_log.print("[dsv41-fitq2] rank={d} experts/layer={d} vram_slots/layer={d} expert_vram_bytes={d} expert_ram_bytes={d}\n", .{
             tp_rank, plan.n_experts_local, placement.vram_slots, placement.vram_bytes, placement.ram_bytes,
         });
@@ -2950,7 +2970,9 @@ pub fn loadFromPathEx(
         else
             0;
         const dense_b = try measureLayerDenseBytes(src, &mc, qmode, plan, l);
-        const resident_exp_b: usize = if (qmode == .fitq2) fitq2_expert_plans[li].bankBytes() else if (pager_opt == null and is_moe_resident) blk_rb: {
+        const resident_exp_b: usize = if (qmode == .fitq2)
+            fitq2_expert_plans[li].bankBytes() + (if (fitq2_pager.?.canUsePrefillDualStage()) fitq2_experts.stagedTableBytes(plan.n_experts_local) else 0)
+        else if (pager_opt == null and is_moe_resident) blk_rb: {
             const g = layer_geoms[li];
             break :blk_rb if (qmode == .hi2_v6 or qmode == .trellismx)
                 (if (g.total_expert_bytes > 0) g.total_expert_bytes else g.slot_stride_bytes * ne_loc) + 256 * 1024

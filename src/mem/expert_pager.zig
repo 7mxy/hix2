@@ -486,6 +486,7 @@ pub fn ExpertPager(comptime Format: type) type {
         rebalances: u64 = 0,
         dual_stage_cap: usize = 0,
         dual_stage_base_va: [2]u64 = .{ 0, 0 },
+        dual_stage_vram_buf: ?hal.GpuBuf = null,
         dual_stage_blit_buf: ?hal.GpuBuf = null,
         dual_stage_ready_sig: [2]?hal.Signal = .{ null, null },
         dual_stage_free_sig: [2]?hal.Signal = .{ null, null },
@@ -1454,6 +1455,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     dev.freeSignal(self.dev_idx, sig);
                 }
                 if (self.dual_stage_blit_buf) |db| dev.freeMem(db);
+                if (self.dual_stage_vram_buf) |vb| dev.freeMem(vb);
             }
             self.dual_stage_sdma_segs.deinit(self.allocator);
             self.dual_stage_blit_descs.deinit(self.allocator);
@@ -3595,6 +3597,21 @@ pub const MoeExpertPager = struct {
 
     pub fn canUsePrefillDualStage(self: *const MoeExpertPager) bool {
         return self.core.canUsePrefillDualStage();
+    }
+
+    /// Give a fixed, per-layer RAM pager its own two cold-expert staging banks.
+    pub fn reserveFixedPrefillStage(self: *MoeExpertPager, cold_slots: usize, bank_bytes: usize, kind: hal.MemKind) !void {
+        if (cold_slots == 0) return;
+        const core = &self.core;
+        if (core.dual_stage_cap != 0 or core.disk_fd != null or core.q_copy == null or bank_bytes == 0) return error.InvalidArgs;
+        const dev = core.device orelse return error.InvalidGpu;
+        const vram = try dev.allocMem(core.dev_idx, try std.math.mul(usize, 2, bank_bytes), kind);
+        errdefer dev.freeMem(vram);
+        const blit = try dev.allocMem(core.dev_idx, 2 * core.num_experts * @sizeOf(abi.Hix2BlitDesc), .host_pinned);
+        core.dual_stage_cap = cold_slots;
+        core.dual_stage_base_va = .{ vram.va, vram.va + bank_bytes };
+        core.dual_stage_vram_buf = vram;
+        core.dual_stage_blit_buf = blit;
     }
 
     pub fn drainAllPoolsAndUnpin(self: *MoeExpertPager) !void {

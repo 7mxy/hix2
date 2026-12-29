@@ -1049,6 +1049,10 @@ pub const Ds41Kernels = struct {
             }, .allow_missing);
         } else |_| {}
 
+        if (qmode == .fitq2 and fitq2_experts.groupedPrefillEnabled()) {
+            out.qwen4_moe_sort_tiles_1cta = try fitq2_experts.loadGroupedSortKernel(allocator, io, device, dev_idx, hsaco_dir);
+        }
+
         if (qmode == .hi2_v6 or qmode == .trellismx) {
             const v6_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco");
             const qmoe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
@@ -3098,7 +3102,7 @@ pub const Runner = struct {
                 .mxfp => |eb| eb.n_vram_slots,
                 .fitq2 => return error.InvalidFitq2ExpertDispatch,
             };
-            try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, plan.moe_inter_local, h, clamp_lim, rk.eids_va, n_exp_arg, pairs);
+            try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, plan.moe_inter_local, h, clamp_lim, rk.eids_va, n_exp_arg, pairs, false);
             if (w_end < uniq_n) try self.syncRank(rk);
             w_start = w_end;
         }
@@ -4241,13 +4245,26 @@ pub const Runner = struct {
         rids_va: u64,
         n_exp_arg: u32,
         active_pairs_for_mxfp: u32,
+        fitq2_staged: bool,
     ) !void {
         _ = active_pairs_for_mxfp;
         const pairs = m_tokens * tk;
         switch (lay.experts) {
-            .fitq2 => |bank| {
+            .fitq2 => |static_bank| {
+                const bank = if (fitq2_staged) static_bank.staged() else static_bank;
                 const forward = if (rk.fitq2_expert_forward) |*state| state else return error.MissingFitq2Kernels;
-                try forward.submit(self.device, rk.q, bank, rk.norm_out_va, rids_va, rk.routed_out_va, m_tokens, tk, h, inter_loc, clamp_lim);
+                const grouped_tiles: ?fitq2_experts.GroupedTiles = grouped: {
+                    if (m_tokens <= 8) break :grouped null;
+                    const sort = rk.k.qwen4_moe_sort_tiles_1cta orelse break :grouped null;
+                    const tiles: fitq2_experts.GroupedTiles = .{
+                        .sorted_ids_va = rk.moe_sorted_ids_va,
+                        .cta_info_va = rk.moe_cta_info_va,
+                        .num_ctas_va = rk.moe_n_cta_va,
+                    };
+                    try tiles.sort(self.device, rk.q, sort, rids_va, m_tokens, tk, bank.n_experts_local);
+                    break :grouped tiles;
+                };
+                try forward.submit(self.device, rk.q, bank, rk.norm_out_va, rids_va, rk.routed_out_va, m_tokens, tk, h, inter_loc, clamp_lim, grouped_tiles);
             },
             .trellismx => |tb| {
                 try self.sub(rk, rk.k.trellis_input_boundary_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInputArgs{
@@ -5931,6 +5948,7 @@ pub const Runner = struct {
         engram_async: ?*const AsyncEngramState,
         allow_engram_prelaunch: bool,
         batch_slots_opt: ?[]const BatchSlotRef,
+        fitq2_stage: bool,
     ) !void {
         var cur_seg: u8 = 0;
         var seg_splits: [2]usize = .{ 0, 0 };
@@ -6019,8 +6037,15 @@ pub const Runner = struct {
             cur_prev_gates_vas[ri] = rk.prev_gates_va;
         }
         var engram_wkv_prelaunched_li: ?usize = null;
-        for (0..mc.num_hidden_layers) |li| {
+        const layer_count = mc.num_hidden_layers;
+        if (fitq2_stage) {
+            for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(0);
+        }
+        for (0..layer_count) |li| {
             const l_u32: u32 = @intCast(li);
+            if (fitq2_stage and li + 1 < layer_count) {
+                for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(li + 1);
+            }
             // Non-blocking pre-launch of upcoming Engram dequant + sharded wkv once NVMe pread finishes.
             // Keeps allGatherRowsF16Async and engram_gate_k strictly at the Engram layer itself.
             if (engram_wkv_prelaunched_li == null and allow_engram_prelaunch and !self.is_metal and !self.rcfg.allow_no_engram and self.ranks[0].w.layers[li].engram == null) {
@@ -8183,7 +8208,9 @@ pub const Runner = struct {
                         });
                         rids_va = rk.wave_eids_va;
                     }
-                    try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs);
+                    if (fitq2_stage) try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
+                    try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs, fitq2_stage);
+                    if (fitq2_stage) try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
                 }
             } else {
                 // Offloaded or EP wave-partitioned dispatch across ranks.
@@ -9208,7 +9235,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null, false);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -9242,7 +9269,12 @@ pub const Runner = struct {
             if (self.spotlight == null and self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
                 return error.EagerDecodeForbidden;
             }
-            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null);
+            const fitq2_stage = tokens.len >= 256 and if (rk0.w.fitq2_pager) |pager| pager.canUsePrefillDualStage() else false;
+            errdefer if (fitq2_stage) {
+                self.syncAll() catch {};
+                for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
+            };
+            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, fitq2_stage);
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -9258,6 +9290,9 @@ pub const Runner = struct {
                     try self.startPrefetchEngram(kv, np, active_buf ^ 1);
                 }
                 try self.syncAll();
+            }
+            if (fitq2_stage) {
+                for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
             }
         }
 
@@ -9304,7 +9339,7 @@ pub const Runner = struct {
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
-        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots);
+        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, false);
         if (has_async) {
             if (async_ptr) |ap| ap.waitIdle();
             has_async = false;
@@ -9413,7 +9448,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null, false);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -9447,7 +9482,7 @@ pub const Runner = struct {
             if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
-            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null);
+            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null, false);
             if (self.ranks.len == 1) {
                 try self.syncRank(rk0);
             } else {

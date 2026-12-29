@@ -17,6 +17,15 @@ pub const StaticPlacement = struct {
     ram_bytes: usize,
 };
 
+pub fn stageBankBytes(expert_count: u32, vram_slots: u32, max_page_bytes: usize) !usize {
+    if (vram_slots > expert_count) return error.InvalidFitq2ExpertPlacement;
+    return std.math.mul(usize, expert_count - vram_slots, max_page_bytes);
+}
+
+pub fn stagedTableBytes(expert_count: u32) usize {
+    return 2 * @as(usize, expert_count) * @sizeOf(abi.Hix2FitqDesc) + 2 * 64;
+}
+
 pub fn staticPlacement(page_bytes: []const usize, expert_count: u32, config: ?pager_mod.MoeOffloadConfig) !StaticPlacement {
     if (expert_count == 0 or page_bytes.len == 0) return error.InvalidFitq2ExpertPlacement;
     var page_bytes_sum: usize = 0;
@@ -91,6 +100,8 @@ pub fn initStaticPager(
 pub const Bank = struct {
     gate_up_descs_va: u64,
     down_descs_va: u64,
+    stage_gate_up_descs_va: u64 = 0,
+    stage_down_descs_va: u64 = 0,
     gate_up_sign_va: u64,
     gate_up_rot_in: u32,
     gate_up_codes: u32,
@@ -99,6 +110,59 @@ pub const Bank = struct {
     ep_rank: u32,
     ep_world: u32,
     host_experts: u32,
+
+    pub fn staged(self: Bank) Bank {
+        var bank = self;
+        bank.gate_up_descs_va = self.stage_gate_up_descs_va;
+        bank.down_descs_va = self.stage_down_descs_va;
+        return bank;
+    }
+};
+
+pub fn groupedPrefillEnabled() bool {
+    return std.mem.eql(u8, @import("util").env.getSlice("HIX2_DS41_FITQ2_GROUPED_PREFILL") orelse "", "1");
+}
+
+pub fn loadGroupedSortKernel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    hsaco_dir: []const u8,
+) !hal.KernelDesc {
+    const module = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
+    return try device.getKernel(module, "hix2_qwen4_moe_sort_tiles_1cta");
+}
+
+pub const GroupedTiles = struct {
+    sorted_ids_va: u64,
+    cta_info_va: u64,
+    num_ctas_va: u64,
+
+    const rows: u32 = 16;
+
+    pub fn sort(
+        self: GroupedTiles,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernel: hal.KernelDesc,
+        eids_va: u64,
+        tokens: u32,
+        top_k: u32,
+        expert_count: u32,
+    ) !void {
+        const args: abi.Hix2MoeSortTilesArgs = .{
+            .router_ids_va = eids_va,
+            .sorted_ids_va = self.sorted_ids_va,
+            .cta_info_va = self.cta_info_va,
+            .num_ctas_va = self.num_ctas_va,
+            .m_tokens = tokens,
+            .top_k = top_k,
+            .expert_mod = expert_count,
+            .tile_bm = rows,
+        };
+        try device.submitKernelEx(q, kernel, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    }
 };
 
 pub const Forward = struct {
@@ -137,6 +201,7 @@ pub const Forward = struct {
         hidden: u32,
         inter: u32,
         limit: f32,
+        grouped_tiles: ?GroupedTiles,
     ) !void {
         const pairs = tokens * top_k;
         const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
@@ -154,7 +219,7 @@ pub const Forward = struct {
             ._pad = 0,
         };
         try device.submitKernelEx(q, self.kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, fitq.quantDynLdsBytes(bank.gate_up_rot_in), std.mem.asBytes(&quant), null, opts);
-        try self.submitMixedGemv(device, q, bank.gate_up_codes, .{
+        try self.submitMixedMatmul(device, q, bank.gate_up_codes, .{
             .x_i8_va = self.input.activation.va,
             .x_sc_va = self.input.scales.va,
             .x_sum_va = self.input.sums.va,
@@ -167,7 +232,7 @@ pub const Forward = struct {
             .x_src_div = top_k,
             .out_f32 = 0,
             .use_slc = 0,
-        }, opts);
+        }, grouped_tiles, opts);
 
         const swiglu: abi.Hix2FitqClampedSwigluQuantA8Args = .{
             .swiglu = .{
@@ -187,7 +252,7 @@ pub const Forward = struct {
             ._pad = 0,
         };
         try device.submitKernelEx(q, self.kernels.clamped_swiglu_quant_a8_blk128.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&swiglu), null, opts);
-        try self.submitMixedGemv(device, q, bank.down_codes, .{
+        try self.submitMixedMatmul(device, q, bank.down_codes, .{
             .x_i8_va = self.intermediate.activation.va,
             .x_sc_va = self.intermediate.scales.va,
             .x_sum_va = self.intermediate.sums.va,
@@ -200,7 +265,7 @@ pub const Forward = struct {
             .x_src_div = 1,
             .out_f32 = 0,
             .use_slc = 0,
-        }, opts);
+        }, grouped_tiles, opts);
         const unrot: abi.Hix2FitqUnrotOutArgs = .{
             .y_va = output_va,
             .out_signs_va = 0,
@@ -216,17 +281,65 @@ pub const Forward = struct {
         try device.submitKernelEx(q, self.kernels.unrot_out, .{ (hidden + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&unrot), null, opts);
     }
 
-    fn submitMixedGemv(self: *const Forward, device: hal.DeviceHAL, q: hal.QueueHandle, codes: u32, args: abi.Hix2FitqGemvA8Args, opts: hal.DispatchOpts) !void {
+    fn submitMixedMatmul(
+        self: *const Forward,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        codes: u32,
+        args: abi.Hix2FitqGemvA8Args,
+        grouped_tiles: ?GroupedTiles,
+        opts: hal.DispatchOpts,
+    ) !void {
         var pending = codes;
-        if (self.kernels.has_v4_split and @popCount(pending & fitq.FITQ2_V4_LO_CODE_MASK) > 1) {
-            try device.submitKernelEx(q, self.kernels.v4_lo.gemv_a8, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
-            pending &= ~fitq.FITQ2_V4_LO_CODE_MASK;
+        for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels }{
+            .{ .mask = fitq.FITQ2_V4_LO_CODE_MASK, .kernels = self.kernels.v4_lo },
+            .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi },
+        }) |group| {
+            // Preserve the decode launches while measuring grouped prefill independently.
+            if (grouped_tiles == null and group.mask == fitq.FITQ2_V4_HI_CODE_MASK) break;
+            if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
+                try submitMatmul(device, q, group.kernels, args, grouped_tiles, opts);
+                pending &= ~group.mask;
+            }
         }
         while (pending != 0) {
             const code = @ctz(pending);
             pending &= pending - 1;
-            const kernel = self.kernels.forCode(code).gemv_a8;
-            try device.submitKernelEx(q, kernel, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+            try submitMatmul(device, q, self.kernels.forCode(code), args, grouped_tiles, opts);
+        }
+    }
+
+    fn submitMatmul(
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernels: fitq.Fitq2CodeKernels,
+        args: abi.Hix2FitqGemvA8Args,
+        grouped_tiles: ?GroupedTiles,
+        opts: hal.DispatchOpts,
+    ) !void {
+        if (grouped_tiles) |tiles| {
+            const gemm: abi.Hix2FitqGemmA8Args = .{
+                .x_i8_va = args.x_i8_va,
+                .x_sc_va = args.x_sc_va,
+                .x_sum_va = args.x_sum_va,
+                .sorted_ids_va = tiles.sorted_ids_va,
+                .cta_info_va = tiles.cta_info_va,
+                .num_ctas_va = tiles.num_ctas_va,
+                .descs_va = args.desc_va,
+                .out_va = args.out_va,
+                .pairs = args.m_tokens,
+                .x_src_div = args.x_src_div,
+                .out_stride = args.out_stride,
+                .expert_mod = args.expert_mod,
+                .out_f32 = args.out_f32,
+                .split_k = 0,
+            };
+            // Per-expert tail CTAs add at most BM-1 padded rows per nonempty expert.
+            const padding = @as(u64, GroupedTiles.rows - 1) * @min(args.m_tokens, args.expert_mod);
+            const max_ctas: u32 = @intCast((args.m_tokens + padding) / GroupedTiles.rows);
+            try device.submitKernelEx(q, kernels.gemm_a8_bm16, .{ max_ctas, (args.out_stride + 127) / 128, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
+        } else {
+            try device.submitKernelEx(q, kernels.gemv_a8, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
         }
     }
 };
@@ -345,9 +458,20 @@ pub const LayerPlan = struct {
         }
         const gate_up = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_up_descs), 64);
         const down = try arena.allocUpload(device, std.mem.sliceAsBytes(down_descs), 64);
+        var stage_gate_up_va: u64 = 0;
+        var stage_down_va: u64 = 0;
+        if (pager.canUsePrefillDualStage()) {
+            const stage_gate_up = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_up_descs), 64);
+            const stage_down = try arena.allocUpload(device, std.mem.sliceAsBytes(down_descs), 64);
+            pager.attachLayerDescTables(layer_idx, arena.buf, stage_gate_up.offset, arena.buf, stage_down.offset);
+            stage_gate_up_va = stage_gate_up.va;
+            stage_down_va = stage_down.va;
+        }
         return .{
             .gate_up_descs_va = gate_up.va,
             .down_descs_va = down.va,
+            .stage_gate_up_descs_va = stage_gate_up_va,
+            .stage_down_descs_va = stage_down_va,
             .gate_up_sign_va = input_sign_va,
             .gate_up_rot_in = first.rot_in,
             .gate_up_codes = gate_up_codes,

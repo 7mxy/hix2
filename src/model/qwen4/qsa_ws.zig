@@ -4,6 +4,7 @@ const hal = @import("../../hal/hal.zig");
 const QsaWsMod = @import("qsa_working_set.zig");
 const types = @import("types.zig");
 const forward = @import("forward.zig");
+const prefill_heuristics = @import("../prefill_heuristics.zig");
 
 pub const QsaWsRuntime = struct {
     pool: QsaWsMod.QsaWorkingSetPool,
@@ -560,6 +561,16 @@ pub fn runQsaLayerWorkingSet(
                     null,
                     types.q_sys,
                 );
+            }
+            try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk_select, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, types.q_sys);
+        } else if (!self.k.is_metal and i_d == 128 and i_h <= 8 and self.k.qsa_idx_score_decode != null and self.k.qsa_idx_topk_select.symbol_ptr != 0) {
+            const n_vis_max: u32 = if (is_bidir)
+                seq_len_total_i / i_comp
+            else
+                @min(seq_len_total_i / i_comp, (it.pos_start + len_i) / i_comp);
+            if (n_vis_max > max_sel) {
+                const score_ctas: u32 = @max(@as(u32, 1), prefill_heuristics.cuCount(self.device, @intCast(rk0.dev_idx)) * 4);
+                try self.device.submitKernelEx(self.q, self.k.qsa_idx_score_decode.?, .{ score_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, types.q_sys);
             }
             try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk_select, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, types.q_sys);
         } else {

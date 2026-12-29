@@ -1592,12 +1592,34 @@ pub const MtpRuntime = struct {
                     .max_sel_blocks = max_sel,
                     .idx_scale = idx_scale_qsa,
                 };
-                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ topk_grid_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else prep_opts);
-                if (graph) |gc| {
-                    try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), if (tail_sample_only) .last_pos_u32 else .pos_u32);
-                    try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
-                    if (record_tok_len_patch and !tail_sample_only) {
-                        try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "m_tokens"), .tok_len_u32);
+                const use_split_decode_idx = (!rk.k.is_metal and i_d == 128 and i_h <= 8 and
+                    rk.k.qsa_idx_score_decode != null and rk.k.qsa_idx_topk_select.symbol_ptr != 0);
+                if (use_split_decode_idx) {
+                    const score_ctas: u32 = @max(@as(u32, 1), prefill_heuristics.cuCount(engine.device, @intCast(rk.dev_idx)) * 4);
+                    try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_decode.?, .{ score_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else prep_opts);
+                    if (graph) |gc| {
+                        try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), if (tail_sample_only) .last_pos_u32 else .pos_u32);
+                        try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
+                        if (record_tok_len_patch and !tail_sample_only) {
+                            try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "m_tokens"), .tok_len_u32);
+                        }
+                    }
+                    try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ topk_grid_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_pipe);
+                    if (graph) |gc| {
+                        try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), if (tail_sample_only) .last_pos_u32 else .pos_u32);
+                        try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
+                        if (record_tok_len_patch and !tail_sample_only) {
+                            try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "m_tokens"), .tok_len_u32);
+                        }
+                    }
+                } else {
+                    try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ topk_grid_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else prep_opts);
+                    if (graph) |gc| {
+                        try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), if (tail_sample_only) .last_pos_u32 else .pos_u32);
+                        try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
+                        if (record_tok_len_patch and !tail_sample_only) {
+                            try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "m_tokens"), .tok_len_u32);
+                        }
                     }
                 }
             }

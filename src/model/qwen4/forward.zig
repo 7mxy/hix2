@@ -7459,8 +7459,8 @@ pub fn submitLayerQsa(
                         const use_split_decode_idx = (!rk.k.is_metal and i_d == 128 and i_h <= 8 and
                             rk.k.qsa_idx_score_decode != null and rk.k.qsa_idx_topk_select.symbol_ptr != 0);
                         if (use_split_decode_idx) {
-                            const score_ctas: u32 = @max(@as(u32, 1), (cu_count * 4) / @max(pad_len_i, 1));
-                            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_decode.?, .{ score_ctas, pad_len_i, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else q_par);
+                            const score_ctas: u32 = @max(@as(u32, 1), cu_count * 4);
+                            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_decode.?, .{ score_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else q_par);
                             if (graph_cap) |gc| {
                                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
                                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);

@@ -296,6 +296,7 @@ pub const Qwen4Kernels = struct {
     // QSA
     qsa_prep: hal.KernelDesc,
     qsa_idx_prep: hal.KernelDesc,
+    qsa_idx_prep_commit: ?hal.KernelDesc = null,
     qsa_idx_prep_prefill: hal.KernelDesc,
     qsa_idx_ring_commit: hal.KernelDesc,
     qsa_idx_ring_commit_banked: hal.KernelDesc,
@@ -1050,6 +1051,7 @@ fn loadQwen4KernelsRocm(
         .gdn_chunk_scan_32_nt = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_32_nt_f32"),
         .qsa_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_prep_f16"),
         .qsa_idx_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_f16"),
+        .qsa_idx_prep_commit = device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_commit_f16") catch null,
         .qsa_idx_prep_prefill = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_prefill_f16"),
         .qsa_idx_ring_commit = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_ring_commit_f16"),
         .qsa_idx_ring_commit_banked = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_ring_commit_banked_f16"),
@@ -2526,7 +2528,7 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
     return @intCast((@as(u64, pairs) + (@as(u64, bm) - 1) * nonempty) / bm);
 }
 
-pub const qsa_max_splits: usize = 32;
+pub const qsa_max_splits: usize = 64;
 pub const v5_splitk_slots: usize = 3;
 
 pub const qsa_score_tile_rows: usize = 128;

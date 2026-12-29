@@ -3,6 +3,7 @@
 #include "hix2_qwen4.h"
 #include "hix2_qsa_prefill.h"
 #include "hix2_kir_attn_reduce.h"
+#include "hix2_kir_qsa_idx.h"
 #include "hix2_kir_mma.h"
 
 #define block_sum_128 hix2_block_sum_128_f32
@@ -131,75 +132,39 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
     }
 }
 
+template <bool CommitRing>
+static __device__ __forceinline__ void hix2_qwen4_qsa_idx_prep_impl(Hix2Qwen4QsaIdxPrepArgs args) {
+    if (args.idx_head_dim != 128u) return;
+    hix2_kir::kir_qsa_idx_prep_d128<CommitRing>(
+        args.qk_idx_va,
+        args.q_ln_w_va,
+        args.k_ln_w_va,
+        args.q_out_va,
+        args.k_raw_ring_va,
+        args.k_comp_va,
+        args.m_tokens,
+        args.pos_start,
+        args.idx_n_heads,
+        args.compress_ratio,
+        args.rotary_dim,
+        args.eps,
+        [&](uint32_t tid, uint32_t p, float& r0, float& r1) {
+            apply_partial_neox_mrope_128(
+                tid, p, args.mrope_pos_va, args.mrope_len, args.rope_delta,
+                args.rotary_dim, args.rope_theta, r0, r1);
+        });
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void hix2_qwen4_qsa_idx_prep_f16(Hix2Qwen4QsaIdxPrepArgs args) {
-    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
-    const uint32_t by = static_cast<uint32_t>(blockIdx.y);
-    if (t >= args.m_tokens || by > args.idx_n_heads || args.idx_head_dim != 128u ||
-        args.rotary_dim > 128u || (args.rotary_dim & 1u) != 0u) return;
+    hix2_qwen4_qsa_idx_prep_impl<false>(args);
+}
 
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const int wave = static_cast<int>(tid >> 5);
-    const int lane = static_cast<int>(tid & 31u);
-    const uint32_t pos = args.pos_start + t;
-    const uint32_t R = args.compress_ratio;
-    const uint64_t in_row_stride = static_cast<uint64_t>(args.idx_n_heads + 1u) * 128u;
-    const uint32_t half = args.rotary_dim >> 1;
-    const bool a0 = (tid < half) || (tid >= args.rotary_dim);
-    const bool a1 = (tid < half);
-    const uint32_t idx0 = tid;
-    const uint32_t idx1 = tid + half;
-
-    __shared__ float s_red[4];
-
-    if (by < args.idx_n_heads) {
-        G_CPTR(uint16_t) q_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.qk_idx_va) +
-                                 static_cast<uint64_t>(t) * in_row_stride + static_cast<uint64_t>(by) * 128u;
-        G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(args.q_ln_w_va);
-        G_PTR(uint16_t) q_out = reinterpret_cast<G_PTR(uint16_t)>(args.q_out_va) +
-                                (static_cast<uint64_t>(t) * args.idx_n_heads + by) * 128u;
-
-        const float x0 = a0 ? hix2_h_bits2f(q_ptr[idx0]) : 0.0f;
-        const float x1 = a1 ? hix2_h_bits2f(q_ptr[idx1]) : 0.0f;
-        const float inv_rms = rsqrtf(block_sum_128(x0 * x0 + x1 * x1, wave, lane, s_red) / 128.0f + args.eps);
-        float r0 = a0 ? hix2_round_f16_f((x0 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx0]))) : 0.0f;
-        float r1 = a1 ? hix2_round_f16_f((x1 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx1]))) : 0.0f;
-        apply_partial_neox_mrope_128(tid, pos, args.mrope_pos_va, args.mrope_len, args.rope_delta, args.rotary_dim, args.rope_theta, r0, r1);
-        if (a0) q_out[idx0] = hix2_f2h_bits(r0);
-        if (a1) q_out[idx1] = hix2_f2h_bits(r1);
-    } else {
-        if ((pos % R) != (R - 1u)) return;
-        const uint32_t blk = pos / R;
-        const uint32_t blk_start_pos = blk * R;
-        G_CPTR(uint16_t) qk_base = reinterpret_cast<G_CPTR(uint16_t)>(args.qk_idx_va) + static_cast<uint64_t>(args.idx_n_heads) * 128u;
-        G_CPTR(uint16_t) ring_base = reinterpret_cast<G_CPTR(uint16_t)>(args.k_raw_ring_va);
-        G_CPTR(uint16_t) kw = reinterpret_cast<G_CPTR(uint16_t)>(args.k_ln_w_va);
-        G_PTR(uint16_t) k_comp = reinterpret_cast<G_PTR(uint16_t)>(args.k_comp_va) + static_cast<uint64_t>(blk) * 128u;
-
-        float mean0 = 0.0f;
-        float mean1 = 0.0f;
-        for (uint32_t u = 0u; u < R; ++u) {
-            const uint32_t pu = blk_start_pos + u;
-            if (pu >= args.pos_start) {
-                G_CPTR(uint16_t) row = qk_base + static_cast<uint64_t>(pu - args.pos_start) * in_row_stride;
-                if (a0) mean0 += hix2_h_bits2f(row[idx0]);
-                if (a1) mean1 += hix2_h_bits2f(row[idx1]);
-            } else {
-                G_CPTR(uint16_t) row = ring_base + static_cast<uint64_t>(u) * 128u;
-                if (a0) mean0 += hix2_h_bits2f(row[idx0]);
-                if (a1) mean1 += hix2_h_bits2f(row[idx1]);
-            }
-        }
-        const float k0 = a0 ? hix2_round_f16_f(mean0 / static_cast<float>(R)) : 0.0f;
-        const float k1 = a1 ? hix2_round_f16_f(mean1 / static_cast<float>(R)) : 0.0f;
-        const float inv_rms = rsqrtf(block_sum_128(k0 * k0 + k1 * k1, wave, lane, s_red) / 128.0f + args.eps);
-        float r0 = a0 ? hix2_round_f16_f((k0 * inv_rms) * (1.0f + hix2_h_bits2f(kw[idx0]))) : 0.0f;
-        float r1 = a1 ? hix2_round_f16_f((k1 * inv_rms) * (1.0f + hix2_h_bits2f(kw[idx1]))) : 0.0f;
-        // CRITICAL: RoPE uses the FIRST token position (4 * blk) of the compressed block.
-        apply_partial_neox_mrope_128(tid, blk_start_pos, args.mrope_pos_va, args.mrope_len, args.rope_delta, args.rotary_dim, args.rope_theta, r0, r1);
-        if (a0) k_comp[idx0] = hix2_f2h_bits(r0);
-        if (a1) k_comp[idx1] = hix2_f2h_bits(r1);
-    }
+// Single-token decode variant that also commits the raw indexer key into the
+// compression ring buffer, eliminating the separate qsa_idx_ring_commit launch.
+extern "C" __global__ __launch_bounds__(128)
+void hix2_qwen4_qsa_idx_prep_commit_f16(Hix2Qwen4QsaIdxPrepArgs args) {
+    hix2_qwen4_qsa_idx_prep_impl<true>(args);
 }
 
 extern "C" __global__ __launch_bounds__(128)

@@ -7167,6 +7167,7 @@ pub fn submitLayerQsa(
 
     const can_qsa_ring_banked = (!rk.k.is_metal and items.len <= MAX_BANKED_VERIFY_BATCH and i_comp <= 16);
 
+    var fused_single_rc = false;
     for (items, 0..) |it, bi| {
         const toff: u64 = self.batch_tok_offs[bi];
         const pad_len_i: u32 = @intCast(it.tokens.len);
@@ -7201,7 +7202,10 @@ pub fn submitLayerQsa(
         if (!rk.k.is_metal and len_i > 4 and graph_cap == null and i_h == 4 and i_d == 128) {
             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep_prefill, .{ len_i, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
         } else {
-            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ pad_len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
+            const can_fuse_rc = (!rk.k.is_metal and verify_opt == null and items.len == 1 and pad_len_i == 1 and len_i == 1 and rk.k.qsa_idx_prep_commit != null);
+            const idx_prep_kd = if (can_fuse_rc) rk.k.qsa_idx_prep_commit.? else rk.k.qsa_idx_prep;
+            if (can_fuse_rc) fused_single_rc = true;
+            try self.device.submitKernelEx(rk.q, idx_prep_kd, .{ pad_len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
             if (graph_cap) |gc| {
                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "rope_delta"), .rope_delta_i32);
@@ -7238,6 +7242,7 @@ pub fn submitLayerQsa(
     }
     var first_rc = true;
     for (items, 0..) |it, bi| {
+        if (fused_single_rc) break;
         const toff: u64 = self.batch_tok_offs[bi];
         const pad_len_i: u32 = @intCast(it.tokens.len);
         const len_i: u32 = verifyItemActiveLen(verify_opt, bi, pad_len_i);

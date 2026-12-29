@@ -45,15 +45,22 @@ __device__ __forceinline__ void fitq2_v4_lo_grouped_wave32(const Hix2FitqGemvA8G
             for (uint32_t start = 0; start < nk; start += 4u) {
                 const uint32_t begin = (start + wave) * 8u;
                 int32_t sum[4] = {};
-            #pragma unroll 1
-                for (uint32_t off = 0; off < 8u && col < n && begin + off < tiles; ++off) {
-                    uint32_t q[4];
-                    fitq2_decode_tile_row_v4<id>(weights, col >> 4u, n >> 4u, begin + off, r, half, plan, dyn, 0u, q);
-                #pragma unroll
-                    for (uint32_t m = 0; m < 4u; ++m) {
-                        if (m < rows) {
-                            const uint32_t row = (xr >> (8u * m)) & 255u;
-                            sum[m] += fitq_dot16_u4(q, x[row * tiles + begin + off]);
+                // Each nonempty part has a first row. Issue its activation
+                // and the V4 fine words before the coarse weight shuffles.
+                const uint32_t end = begin + 8u < tiles ? begin + 8u : tiles;
+                if (col < n) {
+                #pragma unroll 1
+                    for (uint32_t kt = begin; kt < end; ++kt) {
+                        const uint4 x0 = x[(xr & 255u) * tiles + kt];
+                        uint32_t q[4];
+                        fitq2_decode_tile_row_v4<id, false, false, true>(weights, col >> 4u, n >> 4u, kt, r, half, plan, dyn, 0u, q);
+                        sum[0] += fitq_dot16_u4(q, x0);
+                    #pragma unroll
+                        for (uint32_t m = 1; m < 4u; ++m) {
+                            if (m < rows) {
+                                const uint32_t row = (xr >> (8u * m)) & 255u;
+                                sum[m] += fitq_dot16_u4(q, x[row * tiles + kt]);
+                            }
                         }
                     }
                 }

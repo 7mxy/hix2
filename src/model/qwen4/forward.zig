@@ -5020,6 +5020,13 @@ fn canUseHcUpShatI8(rk: Qwen4RankView, m: u32, hc: types.LayerHcWeights, sharded
         (rk.scratch.aux_x_sc_0.size >= @as(usize, m) * 4);
 }
 
+fn canUseHcPerStreamSc(rk: Qwen4RankView, m: u32) bool {
+    const mc = &rk.w.mc;
+    return !rk.k.is_metal and (m >= 1 and m <= 4) and (mc.hc_count == 4) and
+        (mc.hidden_size <= 2048) and ((mc.hidden_size & 7) == 0) and
+        (rk.scratch.x_sc.size >= @as(usize, m) * 16);
+}
+
 fn submitHcCombineNormQuantInj(
     self: anytype,
     rk: Qwen4RankView,
@@ -5031,6 +5038,7 @@ fn submitHcCombineNormQuantInj(
     const mc = &rk.w.mc;
     const HC: u32 = mc.hc_count;
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
+    const use_4cta = !precomp_inj and skip_shat_f16 and canUseHcPerStreamSc(rk, m_tokens);
     const args = abi.Hix2Qwen4HcCombineNormQuantInjArgs{
         .s_io_va = rk.scratch.s.va,
         .sublayer_out_va = rk.scratch.sub_out.va,
@@ -5046,9 +5054,9 @@ fn submitHcCombineNormQuantInj(
         .hc_count = HC,
         .inv_hc = inv_hc,
         .eps = mc.rms_norm_eps,
-        .pad = 0,
+        .pad = if (use_4cta) 1 else 0,
     };
-    try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm_quant_inj, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, rk.k.hc_combine_norm_quant_inj, .{ m_tokens, if (use_4cta) HC else 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
 fn submitHcCombineNorm(
@@ -5109,6 +5117,7 @@ fn submitHcDownPhase(
     sharded: bool,
     prequant_s_hat: bool,
     precomp_inj: bool,
+    per_stream_sc: bool,
 ) !void {
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
@@ -5371,7 +5380,7 @@ fn submitHcDownPhase(
             .hc_count = HC,
             .hch_cols = HCH,
             .inv_hc = inv_hc,
-            .pad = 0,
+            .pad = if (per_stream_sc) 1 else 0,
         };
         try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj_gemv_i8, .{ R_loc + inj_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_args), null, q_pipe);
         return;
@@ -5405,6 +5414,7 @@ fn submitHcUpPhase(
     m: u32,
     sharded: bool,
     shat_is_i8: bool,
+    per_stream_sc: bool,
 ) !void {
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
@@ -5567,6 +5577,7 @@ fn submitHcUpPhase(
         ((up_i8_va | rk.scratch.hc_u.va) & 15) == 0)
     {
         // hc_u_sc_va = 0 signals inline FP16->INT8 quant inside up_gemv_i8 (skips 1-CTA quant launch).
+        const per_stream_bit: u32 = if (per_stream_sc) 0x8000 else 0;
         const ugm_i8 = abi.Hix2Qwen4HcUpGateMixI8Args{
             .s_hat_va = if (shat_is_i8) rk.scratch.r_out.va else s_hat_va,
             .hc_u_i8_va = rk.scratch.hc_u.va,
@@ -5580,7 +5591,7 @@ fn submitHcUpPhase(
             .hc_count = HC,
             .r_hc = R_hc,
             .inv_hc = inv_hc,
-            .pad = h_pad,
+            .pad = h_pad | per_stream_bit,
         };
         const k_up_gemv = if (m == 1 and rk.k.hc_up_gate_mix_gemv_i8_m1.symbol_ptr != 0)
             rk.k.hc_up_gate_mix_gemv_i8_m1
@@ -5621,8 +5632,8 @@ pub fn submitHcDownUpFrom(
     out_va: u64,
     m: u32,
 ) !void {
-    try submitHcDownPhase(self, rk, s_hat_va, down_va, 0, 0, inj_va, m, false, false, false);
-    try submitHcUpPhase(self, rk, s_hat_va, up_va, 0, 0, out_va, m, false, false);
+    try submitHcDownPhase(self, rk, s_hat_va, down_va, 0, 0, inj_va, m, false, false, false, false);
+    try submitHcUpPhase(self, rk, s_hat_va, up_va, 0, 0, out_va, m, false, false, false);
 }
 
 pub fn submitHcDownUpAllRanks(
@@ -5684,7 +5695,7 @@ pub fn submitHcDownUpAllRanksOpt(
             out_shard_vas[r] = rk.scratch.hc_out_shard.va;
             const d_i8_va = if (down_i8_vas) |vs| vs[r] else 0;
             const d_sc_va = if (down_sc_vas) |vs| vs[r] else 0;
-            try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], d_i8_va, d_sc_va, inj_vas[r], m, true, prequant_s_hat, precomp_inj);
+            try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], d_i8_va, d_sc_va, inj_vas[r], m, true, prequant_s_hat, precomp_inj, false);
         }
         try self.tp_group.?.allGatherRowsF16Async(u_shard_vas[0..w], u_full_vas[0..w], m, self.w.sh.hc_r_shard, self.tp_queues[0..w]);
         const shard_up = self.w.sh.hc_sharded or self.hc_up_shard_enabled;
@@ -5692,7 +5703,7 @@ pub fn submitHcDownUpAllRanksOpt(
             const rk = self.rankAt(r);
             const i8_va = if (up_i8_vas) |vs| vs[r] else 0;
             const sc_va = if (up_sc_vas) |vs| vs[r] else 0;
-            try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], i8_va, sc_va, out_vas[r], m, shard_up, shat_is_i8);
+            try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], i8_va, sc_va, out_vas[r], m, shard_up, shat_is_i8, false);
         }
         if (shard_up) {
             try self.tp_group.?.allGatherRowsF16Async(out_shard_vas[0..w], out_vas[0..w], m, self.w.sh.hc_h_shard, self.tp_queues[0..w]);
@@ -5703,10 +5714,11 @@ pub fn submitHcDownUpAllRanksOpt(
         const rk = self.rankAt(r);
         const d_i8_va = if (down_i8_vas) |vs| vs[r] else 0;
         const d_sc_va = if (down_sc_vas) |vs| vs[r] else 0;
-        try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], d_i8_va, d_sc_va, inj_vas[r], m, false, prequant_s_hat, precomp_inj);
+        const per_stream_sc = prequant_s_hat and shat_is_i8 and !precomp_inj and canUseHcPerStreamSc(rk, m);
+        try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], d_i8_va, d_sc_va, inj_vas[r], m, false, prequant_s_hat, precomp_inj, per_stream_sc);
         const i8_va = if (up_i8_vas) |vs| vs[r] else 0;
         const sc_va = if (up_sc_vas) |vs| vs[r] else 0;
-        try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], i8_va, sc_va, out_vas[r], m, false, shat_is_i8);
+        try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], i8_va, sc_va, out_vas[r], m, false, shat_is_i8, per_stream_sc);
     }
 }
 

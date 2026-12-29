@@ -485,6 +485,16 @@ fn fitqCodeBpwX16(code: u32) u32 {
     };
 }
 
+fn fitq2MaskAllV4(vh: types.V5WeightHandle) bool {
+    const mask: u32 = if (vh.fitq_code_mask != 0)
+        vh.fitq_code_mask
+    else if (vh.fitq_desc0.code < 32)
+        (@as(u32, 1) << @intCast(vh.fitq_desc0.code))
+    else
+        0;
+    return mask != 0 and (mask & ~(FITQ2_V4_LO_CODE_MASK | FITQ2_V4_HI_CODE_MASK)) == 0;
+}
+
 const FITQ2_V4_LO_CODE_MASK: u32 = ((@as(u32, 1) << 7) - 1) << abi.HIX2_FITQ_CODE_FQ1P75;
 const FITQ2_V4_HI_CODE_MASK: u32 = ((@as(u32, 1) << 3) - 1) << abi.HIX2_FITQ_CODE_FQ5;
 
@@ -815,13 +825,16 @@ fn submitFitqMoeMatmul(
     else
         expert_mod;
     var mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(fd0.code));
-    const use_v4_for_mode = is_v2 and rk.k.fitq2.has_v4_split and (mode == .routed_gemv or mode == .grouped_gemv);
+    const use_bm32_bn64_v4 = mode == .sorted_gemm and is_v2 and !rk.k.is_metal and
+        rk.k.fitq2.has_v4_split and rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null;
+    const use_v4_for_mode = is_v2 and rk.k.fitq2.has_v4_split and
+        (mode == .routed_gemv or mode == .grouped_gemv or use_bm32_bn64_v4);
     const use_bm16_wave32 = mode == .sorted_gemm_bm16 and is_v2 and rk.k.fitq2.has_v4_split and
         rk.k.fitq2.bm16_wave32 != null and types.Fitq2Kernels.canUseBm16Wave32(self.tp_world, x_i8_va, fd0.k_cols, fd0.r_total, out_stride);
     const v4_lo_mask: u32 = if (use_v4_for_mode or use_bm16_wave32) (mask & FITQ2_V4_LO_CODE_MASK) else 0;
     const v4_hi_mask: u32 = if (use_v4_for_mode) (mask & FITQ2_V4_HI_CODE_MASK) else 0;
-    var dispatch_v4_lo = (@popCount(v4_lo_mask) > 1);
-    var dispatch_v4_hi = (@popCount(v4_hi_mask) > 1);
+    var dispatch_v4_lo = if (use_bm32_bn64_v4) (v4_lo_mask != 0) else (@popCount(v4_lo_mask) > 1);
+    var dispatch_v4_hi = if (use_bm32_bn64_v4) (v4_hi_mask != 0) else (@popCount(v4_hi_mask) > 1);
     if (dispatch_v4_lo) mask &= ~v4_lo_mask;
     if (dispatch_v4_hi) mask &= ~v4_hi_mask;
     var first_launch = true;
@@ -932,8 +945,11 @@ fn submitFitqMoeMatmul(
                     .out_f32 = 0,
                     .split_k = 0,
                 };
+                const use_v4_bm32_bn64_launch = use_bm32_bn64_v4 and (use_v4_lo or use_v4_hi);
                 const kern = if (use_bm16_wave32 and use_v4_lo)
                     rk.k.fitq2.bm16_wave32.?
+                else if (use_v4_bm32_bn64_launch)
+                    (if (use_v4_lo) rk.k.fitq2.v4_lo_bm32_bn64.? else rk.k.fitq2.v4_hi_bm32_bn64.?)
                 else if (is_bm16)
                     fk.gemm_a8_bm16
                 else if (use_bn128)
@@ -946,7 +962,7 @@ fn submitFitqMoeMatmul(
                     rk.q,
                     kern,
                     .{ moe_grid_x, if (is_bm16 or use_bn128) (fd0.r_total + 127) / 128 else g_r, 1 },
-                    .{ if (is_bm64) @as(u32, 256) else 128, 1, 1 },
+                    .{ if (is_bm64 or use_v4_bm32_bn64_launch) @as(u32, 256) else 128, 1, 1 },
                     0,
                     std.mem.asBytes(&args),
                     null,
@@ -3614,9 +3630,14 @@ pub fn submitRoutedMoeWave(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         } else {
             const is_rdna2_f = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
+            const has_v2_bm32_bn64 = is_fitq2_moe and is_rdna2_f and
+                rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null and
+                fitq2MaskAllV4(lw.moe.w13) and fitq2MaskAllV4(lw.moe.w2);
             const bm16_max_pairs: u32 = n_exp_local_q * (if (is_fitq2_moe and is_rdna2_f) @as(u32, 2) else 12);
             const tile_bm: u32 = if (pairs <= bm16_max_pairs)
                 16
+            else if (has_v2_bm32_bn64 and pairs <= n_exp_local_q * 32)
+                32
             else if ((is_fitq2_moe or m_tokens >= 256) and (pairs > n_exp_local_q * 12 or (n_exp_local_q == 512 and m_tokens >= 256 and pairs >= n_exp_local_q * 8)))
                 64
             else if (pairs <= n_exp_local_q * 32)
@@ -12361,6 +12382,21 @@ test "shouldRunPreRouterW13Quant skips V7 for both resident and paged handles" {
     var h_v7_res = h_v7_paged;
     h_v7_res.v7_mat0 = std.mem.zeroes(hi2_v7_loader.Hi2V7Mat);
     try std.testing.expect(!shouldRunPreRouterW13Quant(h_v7_res));
+}
+
+test "fitq2MaskAllV4 gates bm32_bn64 promotion to V4-only weight masks" {
+    var h = std.mem.zeroes(types.V5WeightHandle);
+    h.fitq_code_mask = FITQ2_V4_LO_CODE_MASK | FITQ2_V4_HI_CODE_MASK;
+    try std.testing.expect(fitq2MaskAllV4(h));
+    h.fitq_code_mask = (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ3P5) | (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ4);
+    try std.testing.expect(fitq2MaskAllV4(h));
+    h.fitq_code_mask |= (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ1P5);
+    try std.testing.expect(!fitq2MaskAllV4(h));
+    h.fitq_code_mask = 0;
+    h.fitq_desc0.code = abi.HIX2_FITQ_CODE_FQ6;
+    try std.testing.expect(fitq2MaskAllV4(h));
+    h.fitq_desc0.code = abi.HIX2_FITQ_CODE_V2_PLAIN8;
+    try std.testing.expect(!fitq2MaskAllV4(h));
 }
 
 test "fitqUseSlc keeps RDNA1 use_slc=0 and enables L3/MALL streaming on RDNA2/RDNA3" {

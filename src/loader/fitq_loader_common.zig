@@ -1383,6 +1383,8 @@ pub const Fitq2Kernels = struct {
     grouped_wave32: ?hal.KernelDesc = null,
     plain8_wave32: ?hal.KernelDesc = null,
     bm16_wave32: ?hal.KernelDesc = null,
+    v4_lo_bm32_bn64: ?hal.KernelDesc = null,
+    v4_hi_bm32_bn64: ?hal.KernelDesc = null,
 
     loaded: bool = false,
     has_v4_split: bool = false,
@@ -1536,6 +1538,8 @@ pub const Fitq2Kernels = struct {
         fk.v4_lo = try loadCodeSuite(device, mod, "v4_lo", true, true);
         fk.v4_hi = try loadCodeSuite(device, mod, "v4_hi", true, true);
         fk.has_v4_split = true;
+        fk.v4_lo_bm32_bn64 = device.getKernel(mod, "hix2_fitq2_v4_lo_gemm_a8_bm32_bn64") catch null;
+        fk.v4_hi_bm32_bn64 = device.getKernel(mod, "hix2_fitq2_v4_hi_gemm_a8_bm32_bn64") catch null;
         if (device.getKernel(mod, "hix2_fitq2_i8_gemm_a8_bm64_bn128")) |p2| {
             if (device.getKernel(mod, "hix2_fitq2_i8_gemm_a8_bm64_bn128_splitk")) |p2_sk| {
                 fk.i8_gemm_a8_bm64_bn128 = p2;

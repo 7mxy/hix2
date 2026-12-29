@@ -319,3 +319,13 @@ HIX2_FITQ2_DEFINE_BM64_BN128_KERNELS(v4_lo, hix2_kir::kFitq2V4LoId)
 HIX2_FITQ2_DEFINE_CODE_KERNELS(v4_hi, hix2_kir::kFitq2V4HiId)
 HIX2_FITQ2_DEFINE_GROUPED_M4_KERNELS(v4_hi, hix2_kir::kFitq2V4HiId)
 HIX2_FITQ2_DEFINE_BM64_BN128_KERNELS(v4_hi, hix2_kir::kFitq2V4HiId)
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_fitq2_v4_lo_gemm_a8_bm32_bn64(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq2_gemm_a8_bm32_bn64_v4_impl<hix2_kir::kFitq2V4LoId>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_fitq2_v4_hi_gemm_a8_bm32_bn64(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq2_gemm_a8_bm32_bn64_v4_impl<hix2_kir::kFitq2V4HiId>(args);
+}

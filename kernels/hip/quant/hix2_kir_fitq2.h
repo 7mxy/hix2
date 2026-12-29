@@ -3090,7 +3090,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
         __shared__ __attribute__((aligned(16))) union {
             struct {
                 uint32_t s_a[(BN == 128u) ? 64u : 1u][(BN == 128u) ? 36u : 1u];
-                uint32_t lds_w[(BN == 128u) ? 32u : 1u][(BN == 128u) ? 136u : 1u];
+                uint32_t lds_w[(BN == 128u) ? 32u : 1u][(BN == 128u) ? 128u : 1u];
             } pipe;
             float unrot[(BN == 128u) ? 32u : 1u][(BN == 128u) ? 132u : 1u];
         } smem_bn128;
@@ -4151,6 +4151,198 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
         }
     }
 #endif
+}
+
+// RDNA1/2 sorted MoE FITQ 2.0 V4 kernel: BM=32, BN=64, 8 waves (256 threads), K=32.
+// Each wave computes 4x64 using SGPR v_dot4c(s, v) via 1x ds_read_b128 + v_readlane,
+// reading lds_w once per kb (<=64 VGPR -> 16 waves/SIMD, 2x occupancy vs bm64_bn128).
+template <uint32_t CodeId>
+__device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGemmA8Args& args) {
+    if constexpr (!kTargetArch.has_wmma_i8) {
+    const bool is_moe = (args.sorted_ids_va != 0ull);
+    uint32_t eid = 0u, start = 0u, count = 0u, rt = 0u;
+    G_CPTR(Hix2FitqDesc) desc;
+    uint32_t code;
+    if (!kir_fitq_gemm_setup_cta<32u, 64u>(
+            args, is_moe, eid, start, count, rt, desc, code,
+            [](uint32_t c) { return fitq2_matches_code<CodeId>(c); })) {
+        return;
+    }
+    const Fitq2V4Dyn dyn = fitq2_is_v4_template<CodeId>()
+        ? fitq2_make_v4_dyn<CodeId>(code)
+        : Fitq2V4Dyn{0u, 0.0f};
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t k_words = k_cols >> 2;
+    const uint32_t k_tiles = k_cols >> 4;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+    const float unit = fitq2_desc_unit<CodeId>(desc);
+    const uint32_t n_rt_16 = desc->r_total >> 4;
+    G_CPTR(uint32_t) qdata_u32 = reinterpret_cast<G_CPTR(uint32_t)>(desc->qdata_va);
+    G_CPTR(uint32_t) xi_base = reinterpret_cast<G_CPTR(uint32_t)>(args.x_i8_va);
+    G_CPTR(float) xsc_base = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
+    G_CPTR(int32_t) xsum_base = reinterpret_cast<G_CPTR(int32_t)>(args.x_sum_va);
+
+    __shared__ uint32_t out_pid_lds[32];
+    __shared__ uint32_t src_row_lds[32];
+    __shared__ float sh_xsc[32];
+    __shared__ int32_t sh_xsum[32];
+    __shared__ __attribute__((aligned(16))) uint32_t s_a[32][36];
+    __shared__ __attribute__((aligned(16))) uint32_t lds_w[32][68];
+
+    if (tid < 32u) {
+        if (tid < count) {
+            const uint32_t pid = is_moe
+                ? reinterpret_cast<G_CPTR(uint32_t)>(args.sorted_ids_va)[start + tid]
+                : (start + tid);
+            out_pid_lds[tid] = pid;
+            src_row_lds[tid] = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+        } else {
+            out_pid_lds[tid] = 0u;
+            src_row_lds[tid] = 0u;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t x_tm = tid >> 2;
+    const uint32_t x_kw4 = (tid & 3u) * 4u;
+    const uint32_t hw = tid >> 4;
+    const uint32_t dec_r = tid & 15u;
+    const uint32_t dec_half = tid & 16u;
+    const uint32_t hw_tile_loc = hw & 3u;
+    const uint32_t kt_loc_thr = hw >> 2;
+    const uint32_t dec_kw0 = kt_loc_thr * 4u;
+    const uint32_t m_base_wave = wave * 4u;
+    const uint32_t a_m_lane4 = m_base_wave + (lane & 3u);
+    const uint32_t c_col_base = lane * 2u;
+    const Fitq2LanePlan dec_plan = fitq2_is_v4_template<CodeId>()
+        ? fitq2_make_lane_plan_v4(dec_r, dec_half, dyn)
+        : fitq2_make_lane_plan<CodeId>(dec_r, dec_half);
+    const uint32_t my_sr = (tid < count) ? src_row_lds[tid] : 0u;
+
+    float facc[4][2] = {};
+    for (uint32_t kb = 0u; kb < k_blk; ++kb) {
+        if (tid < 32u) {
+            if (tid < count) {
+                const uint64_t blk_off = static_cast<uint64_t>(my_sr) * k_blk + kb;
+                sh_xsc[tid] = xsc_base[blk_off];
+                sh_xsum[tid] = xsum_base[blk_off];
+            } else {
+                sh_xsc[tid] = 0.0f;
+                sh_xsum[tid] = 0;
+            }
+        }
+        const uint32_t kt_b = kb * 8u;
+        const uint32_t kt_e = ((kt_b + 8u) < k_tiles) ? (kt_b + 8u) : k_tiles;
+        const uint32_t n_kw_kb = (kt_e - kt_b) * 4u;
+        int32_t acc[4][2] = {};
+
+        #pragma unroll 1
+        for (uint32_t kh = 0u; kh < 2u; ++kh) {
+            const uint32_t kt_base = kt_b + kh * 4u;
+            if (kt_base >= kt_e) break;
+            const uint32_t n_kt_kh = ((kt_e - kt_base) < 4u) ? (kt_e - kt_base) : 4u;
+            const uint32_t n_kw_kh = n_kt_kh * 4u;
+            const uint32_t kw_off = kh * 16u;
+            if (tid < 128u) {
+                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+                if (x_tm < count && x_kw4 < n_kw_kh) {
+                    xv = *reinterpret_cast<G_CPTR(uint4)>(
+                        xi_base + static_cast<uint64_t>(src_row_lds[x_tm]) * k_words +
+                        static_cast<uint64_t>(kt_base) * 4u + x_kw4);
+                }
+                *reinterpret_cast<uint4*>(&s_a[x_tm][kw_off + x_kw4]) = xv;
+            }
+            const uint32_t dtr = rt * 4u + hw_tile_loc;
+            const uint32_t dcl = hw_tile_loc * 16u + dec_r;
+            uint32_t q[4] = {0u, 0u, 0u, 0u};
+            if (dtr < n_rt_16 && kt_loc_thr < n_kt_kh) {
+                if constexpr (fitq2_is_v4_template<CodeId>()) {
+                    fitq2_decode_tile_row_v4<CodeId, false, false, true>(
+                        qdata_u32, dtr, n_rt_16, kt_base + kt_loc_thr, dec_r, dec_half, dec_plan, dyn, 0u, q);
+                } else {
+                    fitq2_decode_tile_row<CodeId, false, false>(
+                        qdata_u32, dtr, n_rt_16, kt_base + kt_loc_thr, k_cols, dec_r, dec_half, dec_plan, q);
+                }
+            }
+            lds_w[kw_off + dec_kw0 + 0u][dcl] = q[0];
+            lds_w[kw_off + dec_kw0 + 1u][dcl] = q[1];
+            lds_w[kw_off + dec_kw0 + 2u][dcl] = q[2];
+            lds_w[kw_off + dec_kw0 + 3u][dcl] = q[3];
+        }
+        __syncthreads();
+
+        if (m_base_wave < count) {
+            if (n_kw_kb == 32u) {
+                #pragma unroll 1
+                for (uint32_t k4 = 0u; k4 < 8u; ++k4) {
+                    const uint4 av4 = *reinterpret_cast<const uint4*>(&s_a[a_m_lane4][k4 * 4u]);
+                    const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
+                    uint2 bv = *reinterpret_cast<const uint2*>(&lds_w[k4 * 4u][c_col_base]);
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const uint2 bc = bv;
+                        if (k + 1u < 4u) {
+                            bv = *reinterpret_cast<const uint2*>(&lds_w[k4 * 4u + k + 1u][c_col_base]);
+                        }
+                        const uint32_t a_w = aw[k];
+                        #pragma unroll
+                        for (int mi = 0; mi < 4; ++mi) {
+                            const uint32_t av_r = hix2_readfirst_u32(
+                                static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(a_w), mi)));
+                            acc[mi][0] = sdot4_i8(static_cast<int32_t>(bc.x), static_cast<int32_t>(av_r), acc[mi][0]);
+                            acc[mi][1] = sdot4_i8(static_cast<int32_t>(bc.y), static_cast<int32_t>(av_r), acc[mi][1]);
+                        }
+                    }
+                }
+            } else {
+                #pragma unroll 1
+                for (uint32_t kw = 0u; kw < n_kw_kb; ++kw) {
+                    const uint32_t a_w = s_a[a_m_lane4][kw];
+                    const uint2 bc = *reinterpret_cast<const uint2*>(&lds_w[kw][c_col_base]);
+                    #pragma unroll
+                    for (int mi = 0; mi < 4; ++mi) {
+                        const uint32_t av_r = hix2_readfirst_u32(
+                            static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(a_w), mi)));
+                        acc[mi][0] = sdot4_i8(static_cast<int32_t>(bc.x), static_cast<int32_t>(av_r), acc[mi][0]);
+                        acc[mi][1] = sdot4_i8(static_cast<int32_t>(bc.y), static_cast<int32_t>(av_r), acc[mi][1]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                const uint32_t m_loc = m_base_wave + mi;
+                const float xsc = sh_xsc[m_loc];
+                const int32_t xsm = sh_xsum[m_loc];
+                facc[mi][0] += fitq2_blk_contrib<CodeId>(acc[mi][0], unit, xsc, xsm, dyn.kShiftC);
+                facc[mi][1] += fitq2_blk_contrib<CodeId>(acc[mi][1], unit, xsc, xsm, dyn.kShiftC);
+            }
+        }
+        if (kb + 1u < k_blk) __syncthreads();
+    }
+
+    const uint32_t col_base = rt * 64u + lane * 2u;
+    G_CPTR(float) eff_sc_ptr = reinterpret_cast<G_CPTR(float)>(desc->eff_scale_va);
+    const uint32_t max_col = (args.out_stride < desc->r_total) ? args.out_stride : desc->r_total;
+    const uint32_t eff_f32 = (args.out_f32 != 0u) ? 1u : 0u;
+    const bool s0 = (col_base < max_col);
+    const bool s1 = (col_base + 1u < max_col);
+    const float e0 = s0 ? eff_sc_ptr[col_base] : 1.0f;
+    const float e1 = s1 ? eff_sc_ptr[col_base + 1u] : 1.0f;
+    #pragma unroll
+    for (uint32_t mi = 0u; mi < 4u; ++mi) {
+        const uint32_t m_loc = m_base_wave + mi;
+        if (m_loc < count) {
+            const uint64_t row_off = static_cast<uint64_t>(out_pid_lds[m_loc]) * args.out_stride;
+            if (s0) fitq_store_elem(args.out_va, row_off + col_base, eff_f32, facc[mi][0] * e0);
+            if (s1) fitq_store_elem(args.out_va, row_off + col_base + 1u, eff_f32, facc[mi][1] * e1);
+        }
+    }
+    } else {
+        (void)args;
+    }
 }
 
 } // namespace hix2_kir

@@ -2243,68 +2243,53 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
                     }
                 }
             } else {
-                float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                #pragma nounroll
-                for (uint32_t p = 0u; p < 8u; ++p) {
-                    const uint32_t kw = p * 8u + k_half * 4u;
-                    const uint4 w0 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t0][kw]);
-                    const uint4 w1 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t1][kw]);
-                    #pragma unroll
-                    for (uint32_t r = 0u; r < 4u; ++r) {
-                        const uint32_t jr = j_grp + r * 4u;
-                        const uint4 sr = *reinterpret_cast<const uint4*>(&s_state_h2[jr][kw]);
-                        acc0[r] = hix2_dot2_u32(w0.x, sr.x, acc0[r]);
-                        acc0[r] = hix2_dot2_u32(w0.y, sr.y, acc0[r]);
-                        acc0[r] = hix2_dot2_u32(w0.z, sr.z, acc0[r]);
-                        acc0[r] = hix2_dot2_u32(w0.w, sr.w, acc0[r]);
-                        acc1[r] = hix2_dot2_u32(w1.x, sr.x, acc1[r]);
-                        acc1[r] = hix2_dot2_u32(w1.y, sr.y, acc1[r]);
-                        acc1[r] = hix2_dot2_u32(w1.z, sr.z, acc1[r]);
-                        acc1[r] = hix2_dot2_u32(w1.w, sr.w, acc1[r]);
+                // Fused U_v -= W @ S^T and Y = O_intra + Q_eff @ S^T in two 2-row halves
+                // so s_state_h2 is read once per half while keeping accumulators to 8 VGPRs.
+                #pragma unroll
+                for (uint32_t r_base = 0u; r_base < 4u; r_base += 2u) {
+                    float accW0[2] = {0.0f, 0.0f};
+                    float accW1[2] = {0.0f, 0.0f};
+                    float accQ0[2] = {0.0f, 0.0f};
+                    float accQ1[2] = {0.0f, 0.0f};
+                    #pragma nounroll
+                    for (uint32_t p = 0u; p < 8u; ++p) {
+                        const uint32_t kw = p * 8u + k_half * 4u;
+                        const uint4 sr0 = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp + r_base * 4u][kw]);
+                        const uint4 sr1 = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp + (r_base + 1u) * 4u][kw]);
+                        {
+                            const uint4 m0 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t0][kw]);
+                            const uint4 m1 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t1][kw]);
+                            __builtin_amdgcn_sched_barrier(0);
+                            hix2_kir::kir_dot_u4_pair_f16(m0, sr0, accW0[0], m1, sr0, accW1[0]);
+                            hix2_kir::kir_dot_u4_pair_f16(m0, sr1, accW0[1], m1, sr1, accW1[1]);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                        {
+                            const uint4 m0 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t0][kw]);
+                            const uint4 m1 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t1][kw]);
+                            __builtin_amdgcn_sched_barrier(0);
+                            hix2_kir::kir_dot_u4_pair_f16(m0, sr0, accQ0[0], m1, sr0, accQ1[0]);
+                            hix2_kir::kir_dot_u4_pair_f16(m0, sr1, accQ0[1], m1, sr1, accQ1[1]);
+                        }
                         __builtin_amdgcn_sched_barrier(0);
                     }
-                }
-                #pragma unroll
-                for (uint32_t r = 0u; r < 4u; ++r) {
-                    acc0[r] += hix2_shfl_xor_f32<1>(acc0[r]);
-                    acc1[r] += hix2_shfl_xor_f32<1>(acc1[r]);
-                    const uint32_t jr = j_grp + r * 4u;
-                    if (k_half == 0u && jr < tile_rows) {
-                        if (t0 < c_len) s_uv_t[jr][t0] -= acc0[r] * inv_s_scale;
-                        if (t1 < c_len) s_uv_t[jr][t1] -= acc1[r] * inv_s_scale;
-                    }
-                }
-                float qacc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float qacc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                #pragma nounroll
-                for (uint32_t p = 0u; p < 8u; ++p) {
-                    const uint32_t kw = p * 8u + k_half * 4u;
-                    const uint4 q0 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t0][kw]);
-                    const uint4 q1 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t1][kw]);
                     #pragma unroll
-                    for (uint32_t r = 0u; r < 4u; ++r) {
-                        const uint32_t jr = j_grp + r * 4u;
-                        const uint4 sr = *reinterpret_cast<const uint4*>(&s_state_h2[jr][kw]);
-                        qacc0[r] = hix2_dot2_u32(q0.x, sr.x, qacc0[r]);
-                        qacc0[r] = hix2_dot2_u32(q0.y, sr.y, qacc0[r]);
-                        qacc0[r] = hix2_dot2_u32(q0.z, sr.z, qacc0[r]);
-                        qacc0[r] = hix2_dot2_u32(q0.w, sr.w, qacc0[r]);
-                        qacc1[r] = hix2_dot2_u32(q1.x, sr.x, qacc1[r]);
-                        qacc1[r] = hix2_dot2_u32(q1.y, sr.y, qacc1[r]);
-                        qacc1[r] = hix2_dot2_u32(q1.z, sr.z, qacc1[r]);
-                        qacc1[r] = hix2_dot2_u32(q1.w, sr.w, qacc1[r]);
-                        __builtin_amdgcn_sched_barrier(0);
-                    }
-                }
-                #pragma unroll
-                for (uint32_t r = 0u; r < 4u; ++r) {
-                    qacc0[r] += hix2_shfl_xor_f32<1>(qacc0[r]);
-                    qacc1[r] += hix2_shfl_xor_f32<1>(qacc1[r]);
-                    const uint32_t jr = j_grp + r * 4u;
-                    if (k_half == 0u && jr < tile_rows) {
-                        if (t0 < c_len) s_oi[t0][jr] += qacc0[r] * inv_s_scale;
-                        if (t1 < c_len) s_oi[t1][jr] += qacc1[r] * inv_s_scale;
+                    for (uint32_t ri = 0u; ri < 2u; ++ri) {
+                        accW0[ri] += hix2_shfl_xor_f32<1>(accW0[ri]);
+                        accW1[ri] += hix2_shfl_xor_f32<1>(accW1[ri]);
+                        accQ0[ri] += hix2_shfl_xor_f32<1>(accQ0[ri]);
+                        accQ1[ri] += hix2_shfl_xor_f32<1>(accQ1[ri]);
+                        const uint32_t jr = j_grp + (r_base + ri) * 4u;
+                        if (k_half == 0u && jr < tile_rows) {
+                            if (t0 < c_len) {
+                                s_uv_t[jr][t0] -= accW0[ri] * inv_s_scale;
+                                s_oi[t0][jr] += accQ0[ri] * inv_s_scale;
+                            }
+                            if (t1 < c_len) {
+                                s_uv_t[jr][t1] -= accW1[ri] * inv_s_scale;
+                                s_oi[t1][jr] += accQ1[ri] * inv_s_scale;
+                            }
+                        }
                     }
                 }
             }

@@ -541,6 +541,30 @@ const DuplexLaneState = struct {
     }
 };
 
+pub const DuplexTelemetry = struct {
+    d2h_submitted: u64 = 0,
+    h2d_submitted: u64 = 0,
+    d2h_completed: u64 = 0,
+    h2d_completed: u64 = 0,
+    d2h_bytes: u64 = 0,
+    h2d_bytes: u64 = 0,
+    overlapped_pairs_submitted: u64 = 0,
+    overlapped_bytes_total: u64 = 0,
+    d2h_inflight_at_h2d_submit: u64 = 0,
+    h2d_inflight_at_d2h_submit: u64 = 0,
+    overlap_cycles_ns: u64 = 0,
+    d2h_active_cycles_ns: u64 = 0,
+    h2d_active_cycles_ns: u64 = 0,
+
+    /// Fraction of total transferred bytes issued while the opposite engine was active (0..1_000_000).
+    pub fn overlapRatioPpm(self: DuplexTelemetry) u32 {
+        const total = self.d2h_bytes +| self.h2d_bytes;
+        if (total == 0) return 0;
+        const num: u128 = @as(u128, @min(self.overlapped_bytes_total, total)) * 1_000_000;
+        return @intCast(num / total);
+    }
+};
+
 /// Full-duplex SDMA0 (D2H) + SDMA1 (H2D) pairing state with bounded per-lane
 /// backpressure and independent FIFO completion ticket tracking.
 ///
@@ -555,6 +579,14 @@ pub const FullDuplexPair = struct {
     rings: [2]*RingState,
     lanes: [2]DuplexLaneState = .{ .{}, .{} },
     max_inflight: usize,
+    overlapped_pairs_submitted: u64 = 0,
+    overlapped_bytes_total: u64 = 0,
+    d2h_inflight_at_h2d_submit: u64 = 0,
+    h2d_inflight_at_d2h_submit: u64 = 0,
+    overlap_cycles_ns: u64 = 0,
+    d2h_active_cycles_ns: u64 = 0,
+    h2d_active_cycles_ns: u64 = 0,
+    last_sample_ns: ?i128 = null,
 
     pub fn init(
         d2h_ring: *RingState,
@@ -567,6 +599,44 @@ pub const FullDuplexPair = struct {
         return .{
             .rings = .{ d2h_ring, h2d_ring },
             .max_inflight = max_inflight,
+        };
+    }
+
+    fn accountActiveCycles(self: *FullDuplexPair, hooks: WaitHooks) void {
+        const now_fn = hooks.nowNs orelse return;
+        const now_ns = now_fn(hooks.ctx);
+        if (self.last_sample_ns) |prev| {
+            if (now_ns > prev) {
+                const delta_i128 = now_ns - prev;
+                const delta: u64 = if (delta_i128 > std.math.maxInt(u64))
+                    std.math.maxInt(u64)
+                else
+                    @intCast(delta_i128);
+                const d2h_busy = self.lanes[0].in_flight > 0;
+                const h2d_busy = self.lanes[1].in_flight > 0;
+                if (d2h_busy) self.d2h_active_cycles_ns +|= delta;
+                if (h2d_busy) self.h2d_active_cycles_ns +|= delta;
+                if (self.isFullDuplex() and d2h_busy and h2d_busy) self.overlap_cycles_ns +|= delta;
+            }
+        }
+        self.last_sample_ns = now_ns;
+    }
+
+    pub fn telemetrySnapshot(self: *const FullDuplexPair) DuplexTelemetry {
+        return .{
+            .d2h_submitted = self.lanes[0].submitted_total,
+            .h2d_submitted = self.lanes[1].submitted_total,
+            .d2h_completed = self.lanes[0].completed_total,
+            .h2d_completed = self.lanes[1].completed_total,
+            .d2h_bytes = self.lanes[0].bytes_total,
+            .h2d_bytes = self.lanes[1].bytes_total,
+            .overlapped_pairs_submitted = self.overlapped_pairs_submitted,
+            .overlapped_bytes_total = self.overlapped_bytes_total,
+            .d2h_inflight_at_h2d_submit = self.d2h_inflight_at_h2d_submit,
+            .h2d_inflight_at_d2h_submit = self.h2d_inflight_at_d2h_submit,
+            .overlap_cycles_ns = self.overlap_cycles_ns,
+            .d2h_active_cycles_ns = self.d2h_active_cycles_ns,
+            .h2d_active_cycles_ns = self.h2d_active_cycles_ns,
         };
     }
 
@@ -599,10 +669,12 @@ pub const FullDuplexPair = struct {
         const idx = dir.index();
         const ring = self.rings[idx];
         const lane = &self.lanes[idx];
+        self.accountActiveCycles(hooks);
         if (lane.reclaim(ring) > 0 or lane.in_flight < self.max_inflight) return;
 
         const t0: i128 = if (hooks.nowNs) |now_fn| now_fn(hooks.ctx) else 0;
         while (lane.in_flight >= self.max_inflight) {
+            self.accountActiveCycles(hooks);
             _ = lane.reclaim(ring);
             if (lane.in_flight < self.max_inflight) return;
             if (hooks.isFaulted) |fault_fn| {
@@ -631,6 +703,7 @@ pub const FullDuplexPair = struct {
         const idx = dir.index();
         const ring = self.rings[idx];
         const lane = &self.lanes[idx];
+        self.accountActiveCycles(hooks);
         _ = lane.reclaim(ring);
         if (lane.in_flight >= self.max_inflight) return error.BackpressureFull;
         return self.commitDir(dir, req, hooks);
@@ -664,7 +737,16 @@ pub const FullDuplexPair = struct {
             @atomicStore(i64, @as(*i64, @volatileCast(sp)), 0, .release);
         };
 
+        self.accountActiveCycles(hooks);
+        const peer_idx: usize = 1 - idx;
+
         try ring.submitList(req.segs, req.wait_sig_vas, req.done_sig_va, req.opts, hooks);
+
+        // Recheck peer activity after `submitList` returns in case `waitForDwordSpace`
+        // blocked while the peer DMA completed.
+        self.accountActiveCycles(hooks);
+        _ = self.lanes[peer_idx].reclaim(self.rings[peer_idx]);
+        const peer_busy = self.lanes[peer_idx].in_flight > 0;
 
         var total_bytes: u64 = 0;
         for (req.segs) |seg| total_bytes +%= seg.nbytes;
@@ -682,6 +764,14 @@ pub const FullDuplexPair = struct {
         lane.in_flight += 1;
         lane.submitted_total += 1;
         lane.bytes_total +%= total_bytes;
+        if (self.isFullDuplex() and peer_busy) {
+            if (dir == .d2h) {
+                self.h2d_inflight_at_d2h_submit +|= 1;
+            } else {
+                self.d2h_inflight_at_h2d_submit +|= 1;
+            }
+            self.overlapped_bytes_total +|= total_bytes;
+        }
         return ticket;
     }
 
@@ -689,13 +779,14 @@ pub const FullDuplexPair = struct {
         self: *FullDuplexPair,
         dir: DuplexDirection,
         req: DuplexCopyReq,
+        hooks: WaitHooks,
     ) (DuplexError || error{WouldBlock})!u64 {
         const idx = dir.index();
         const ring = self.rings[idx];
         if (!ring.canFitListNonBlocking(req.segs, req.wait_sig_vas, req.done_sig_va, req.opts)) {
             return error.WouldBlock;
         }
-        return self.commitDir(dir, req, .{});
+        return self.commitDir(dir, req, hooks);
     }
 
     /// Concurrently kicks D2H (SDMA0) and H2D (SDMA1) non-blockingly so a full/backpressured
@@ -706,16 +797,16 @@ pub const FullDuplexPair = struct {
         h2d_req: ?DuplexCopyReq,
         hooks: WaitHooks,
     ) DuplexPairResult {
-        _ = hooks;
         var res: DuplexPairResult = .{};
         if (d2h_req) |req| {
             if (req.done_sig_ptr != null and req.done_sig_va == 0) {
                 res.d2h_err = error.SignalMissing;
             } else {
+                self.accountActiveCycles(hooks);
                 _ = self.lanes[0].reclaim(self.rings[0]);
                 if (self.lanes[0].in_flight >= self.max_inflight) {
                     res.d2h_err = error.BackpressureFull;
-                } else if (self.tryCommitDir(.d2h, req)) |t| {
+                } else if (self.tryCommitDir(.d2h, req, hooks)) |t| {
                     res.d2h_ticket = t;
                 } else |err| {
                     res.d2h_err = if (err == error.WouldBlock) error.BackpressureFull else @errorCast(err);
@@ -726,16 +817,21 @@ pub const FullDuplexPair = struct {
             if (req.done_sig_ptr != null and req.done_sig_va == 0) {
                 res.h2d_err = error.SignalMissing;
             } else {
+                self.accountActiveCycles(hooks);
                 _ = self.lanes[1].reclaim(self.rings[1]);
                 if (self.lanes[1].in_flight >= self.max_inflight) {
                     res.h2d_err = error.BackpressureFull;
-                } else if (self.tryCommitDir(.h2d, req)) |t| {
+                } else if (self.tryCommitDir(.h2d, req, hooks)) |t| {
                     res.h2d_ticket = t;
                 } else |err| {
                     res.h2d_err = if (err == error.WouldBlock) error.BackpressureFull else @errorCast(err);
                 }
             }
         }
+        if (self.isFullDuplex() and res.d2h_ticket != null and res.h2d_ticket != null) {
+            self.overlapped_pairs_submitted +|= 1;
+        }
+        self.accountActiveCycles(hooks);
         return res;
     }
 
@@ -754,6 +850,7 @@ pub const FullDuplexPair = struct {
 
         const t0: i128 = if (hooks.nowNs) |now_fn| now_fn(hooks.ctx) else 0;
         while (true) {
+            self.accountActiveCycles(hooks);
             _ = lane.reclaim(ring);
             if (ticket <= lane.retired_ticket) return;
             if (hooks.isFaulted) |fault_fn| {
@@ -1386,4 +1483,744 @@ test "shouldUseSdmaForStageTransfer splits RDNA1 at 4 MiB while preserving RDNA2
         try std.testing.expect(shouldUseSdmaForStageTransfer(true, gfx, false, min_rdna1 - 1, d2h_thresh));
         try std.testing.expect(shouldUseSdmaForStageTransfer(true, gfx, false, min_rdna1, d2h_thresh));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave F3: ArchTransportPolicy & DMA-Latte SdmaBatchCoalescer
+// ---------------------------------------------------------------------------
+
+/// Default zero-copy GTT read cap when L3 Infinity Cache is absent (RDNA1).
+pub const NO_L3_ZERO_COPY_MAX_BYTES: usize = 64 * 1024;
+/// Upper bound on zero-copy GTT read threshold even on very large L3 GPUs.
+pub const MAX_L3_ZERO_COPY_BYTES: usize = 16 * 1024 * 1024;
+/// Cold (unreused) zero-copy GTT byte threshold when L3 Infinity Cache is present.
+pub const L3_COLD_ZERO_COPY_BYTES: usize = 256 * 1024;
+
+/// Capability-derived SDMA/SLC/zero-copy transport policy keyed strictly by
+/// `(gfx_target, l3_infinity_cache_mb)`. Preserves RDNA1's `4 MiB` split intact
+/// while adding RDNA3 `96 MiB` L3-aware DMA coalescing & zero-copy GTT gating.
+pub const ArchTransportPolicy = struct {
+    gfx_target: u32,
+    l3_infinity_cache_mb: u32,
+    sdma_min_bytes: usize,
+    zero_copy_gtt_max_bytes: usize,
+    use_slc_bypass_threshold_bytes: u64,
+    max_coalesce_bytes: u64,
+    prefer_compute_blit_small: bool,
+    l3_aware_dma_enabled: bool,
+
+    pub fn derive(gfx_target: u32, l3_infinity_cache_mb: u32) ArchTransportPolicy {
+        const rdna1 = isRdna1GfxTarget(gfx_target);
+        if (l3_infinity_cache_mb == 0) {
+            return .{
+                .gfx_target = gfx_target,
+                .l3_infinity_cache_mb = 0,
+                .sdma_min_bytes = if (rdna1) RDNA1_SDMA_MIN_BYTES else 0,
+                .zero_copy_gtt_max_bytes = NO_L3_ZERO_COPY_MAX_BYTES,
+                .use_slc_bypass_threshold_bytes = 0,
+                .max_coalesce_bytes = if (rdna1) YIELD_CHUNK_BYTES else MAX_COPY_BYTES,
+                .prefer_compute_blit_small = rdna1,
+                .l3_aware_dma_enabled = false,
+            };
+        }
+        const l3_bytes: u64 = @as(u64, l3_infinity_cache_mb) * 1024 * 1024;
+        const slc_thresh: u64 = (l3_bytes * 3) / 4;
+        const zc_raw: u64 = @min(l3_bytes / 16, @as(u64, MAX_L3_ZERO_COPY_BYTES));
+        return .{
+            .gfx_target = gfx_target,
+            .l3_infinity_cache_mb = l3_infinity_cache_mb,
+            .sdma_min_bytes = if (rdna1) RDNA1_SDMA_MIN_BYTES else 0,
+            .zero_copy_gtt_max_bytes = @intCast(zc_raw),
+            .use_slc_bypass_threshold_bytes = slc_thresh,
+            .max_coalesce_bytes = if (rdna1) YIELD_CHUNK_BYTES else MAX_COPY_BYTES,
+            .prefer_compute_blit_small = rdna1,
+            .l3_aware_dma_enabled = true,
+        };
+    }
+
+    pub fn shouldUseSdma(
+        self: ArchTransportPolicy,
+        sdma_enabled: bool,
+        is_h2d: bool,
+        len: usize,
+        d2h_blit_threshold: usize,
+    ) bool {
+        return shouldUseSdmaForStageTransfer(sdma_enabled, self.gfx_target, is_h2d, len, d2h_blit_threshold);
+    }
+
+    /// Gates DirectKV zero-copy `.host_gpu_cached` reads against PCIe thrashing
+    /// on L3-less RDNA1 while permitting L3-cached reuse on RDNA2/RDNA3.
+    pub fn shouldUseZeroCopyGtt(self: ArchTransportPolicy, len: usize, reused_in_window: bool) bool {
+        if (len == 0) return false;
+        if (!self.l3_aware_dma_enabled) {
+            return len <= self.zero_copy_gtt_max_bytes;
+        }
+        const cap = if (reused_in_window)
+            self.zero_copy_gtt_max_bytes
+        else
+            @min(self.zero_copy_gtt_max_bytes, L3_COLD_ZERO_COPY_BYTES);
+        return len <= cap;
+    }
+
+    /// Mirrors `arch_policy.shouldUseSlc`: bypass LLC only for streaming weights
+    /// exceeding 75% of L3 capacity (`false` when L3 is absent).
+    pub fn shouldBypassL3Slc(self: ArchTransportPolicy, working_set_bytes: u64, is_streaming_weight: bool) bool {
+        if (!is_streaming_weight or self.l3_infinity_cache_mb == 0) return false;
+        return working_set_bytes > self.use_slc_bypass_threshold_bytes;
+    }
+};
+
+pub const COALESCER_MAX_SEGS: usize = 64;
+
+pub const CoalescerOpts = struct {
+    /// Upper bound on bytes merged into one coalesced segment (`<= MAX_COPY_BYTES`).
+    max_batch_bytes: u64 = MAX_COPY_BYTES,
+    /// Link-gate yield cadence preserved during coalescing (`<= MAX_COPY_BYTES`).
+    yield_chunk_bytes: u64 = YIELD_CHUNK_BYTES,
+    /// When true, coalesced segments never exceed `yield_chunk_bytes`.
+    yield_on_gate: bool = false,
+    /// Maximum dwell time before flushing a non-empty small batch (`0` = manual flush).
+    max_wait_ns: u64 = 0,
+};
+
+pub const CoalescerStats = struct {
+    enqueued_calls: u64 = 0,
+    coalesced_merges: u64 = 0,
+    flushed_batches: u64 = 0,
+    flushed_segs: u64 = 0,
+    flushed_bytes: u64 = 0,
+    doorbells_saved: u64 = 0,
+};
+
+pub const CoalesceStatus = enum(u8) {
+    appended,
+    merged,
+    need_flush,
+    /// Span requires more than `COALESCER_MAX_SEGS` segments even when empty;
+    /// callers must chunk it instead of looping on flush + retry.
+    too_large,
+};
+
+pub const CoalesceFlushResult = struct {
+    segs_flushed: usize = 0,
+    bytes_flushed: u64 = 0,
+};
+
+/// Zero-alloc *DMA-Latte*-inspired SDMA segment coalescer & doorbell amortizer.
+/// Merges adjacent contiguous `(dst_va, src_va)` copies and batches disjoint small
+/// transfers into a single ring submission + doorbell kick while strictly
+/// preserving `MAX_COPY_BYTES` and `YIELD_CHUNK_BYTES`.
+pub const SdmaBatchCoalescer = struct {
+    segs: [COALESCER_MAX_SEGS]hal.SdmaCopySeg = undefined,
+    seg_count: usize = 0,
+    queued_bytes: u64 = 0,
+    enqueued_in_batch: u64 = 0,
+    first_enqueue_ns: ?u64 = null,
+    opts: CoalescerOpts,
+    stats_val: CoalescerStats = .{},
+
+    pub fn init(opts: CoalescerOpts) SdmaBatchCoalescer {
+        var clamped = opts;
+        clamped.max_batch_bytes = @min(@max(clamped.max_batch_bytes, 1), MAX_COPY_BYTES);
+        clamped.yield_chunk_bytes = @min(@max(clamped.yield_chunk_bytes, 1), MAX_COPY_BYTES);
+        return .{ .opts = clamped };
+    }
+
+    pub inline fn effectiveSegLimit(self: *const SdmaBatchCoalescer) u64 {
+        return if (self.opts.yield_on_gate)
+            @min(self.opts.max_batch_bytes, self.opts.yield_chunk_bytes)
+        else
+            self.opts.max_batch_bytes;
+    }
+
+    pub fn pendingSegs(self: *const SdmaBatchCoalescer) []const hal.SdmaCopySeg {
+        return self.segs[0..self.seg_count];
+    }
+
+    pub fn isEmpty(self: *const SdmaBatchCoalescer) bool {
+        return self.seg_count == 0;
+    }
+
+    /// Enqueues a single copy span, splitting at `effectiveSegLimit()` if oversized
+    /// and coalescing with the tail segment whenever both `dst_va` and `src_va` are contiguous.
+    pub fn enqueue(
+        self: *SdmaBatchCoalescer,
+        dst_va: u64,
+        src_va: u64,
+        nbytes: u64,
+        now_ns: u64,
+    ) CoalesceStatus {
+        if (nbytes == 0) return .appended;
+        const limit = self.effectiveSegLimit();
+
+        // Attempt contiguous merge into the tail segment when the combined span fits limit.
+        if (self.seg_count > 0) {
+            const last = &self.segs[self.seg_count - 1];
+            if (last.dst_va + last.nbytes == dst_va and
+                last.src_va + last.nbytes == src_va and
+                last.nbytes <= limit and
+                nbytes <= limit - last.nbytes)
+            {
+                last.nbytes += nbytes;
+                self.queued_bytes +|= nbytes;
+                self.enqueued_in_batch +|= 1;
+                self.stats_val.enqueued_calls +|= 1;
+                self.stats_val.coalesced_merges +|= 1;
+                return .merged;
+            }
+        }
+
+        const chunks_needed: u64 = ((nbytes - 1) / limit) + 1;
+        if (chunks_needed > COALESCER_MAX_SEGS) {
+            return .too_large;
+        }
+        if (self.seg_count + chunks_needed > COALESCER_MAX_SEGS) {
+            return .need_flush;
+        }
+        if (self.first_enqueue_ns == null) self.first_enqueue_ns = now_ns;
+
+        var off: u64 = 0;
+        while (off < nbytes) {
+            const take = @min(limit, nbytes - off);
+            self.segs[self.seg_count] = .{
+                .dst_va = dst_va + off,
+                .src_va = src_va + off,
+                .nbytes = take,
+            };
+            self.seg_count += 1;
+            off += take;
+        }
+        self.queued_bytes +|= nbytes;
+        self.enqueued_in_batch +|= 1;
+        self.stats_val.enqueued_calls +|= 1;
+        return .appended;
+    }
+
+    pub fn shouldFlush(self: *const SdmaBatchCoalescer, now_ns: u64) bool {
+        if (self.seg_count == 0) return false;
+        if (self.seg_count >= COALESCER_MAX_SEGS) return true;
+        if (self.queued_bytes >= self.opts.max_batch_bytes) return true;
+        if (self.opts.max_wait_ns > 0) {
+            if (self.first_enqueue_ns) |t0| {
+                if (now_ns >= t0 and (now_ns - t0) >= self.opts.max_wait_ns) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn flushToRing(
+        self: *SdmaBatchCoalescer,
+        ring: *RingState,
+        wait_sig_vas: []const u64,
+        done_sig_va: u64,
+        submit_opts: SubmitListOpts,
+        hooks: WaitHooks,
+    ) hal.Error!CoalesceFlushResult {
+        if (self.seg_count == 0) return .{};
+        var eff_opts = submit_opts;
+        eff_opts.max_copy_bytes = @min(@max(eff_opts.max_copy_bytes, 1), MAX_COPY_BYTES);
+        if (self.opts.yield_on_gate) {
+            eff_opts.yield_on_gate = true;
+            eff_opts.yield_bytes = @min(@max(eff_opts.yield_bytes, 1), self.opts.yield_chunk_bytes);
+        }
+
+        try ring.submitList(self.segs[0..self.seg_count], wait_sig_vas, done_sig_va, eff_opts, hooks);
+
+        const res = CoalesceFlushResult{
+            .segs_flushed = self.seg_count,
+            .bytes_flushed = self.queued_bytes,
+        };
+        if (self.enqueued_in_batch > 1) {
+            self.stats_val.doorbells_saved +|= (self.enqueued_in_batch - 1);
+        }
+        self.stats_val.flushed_batches +|= 1;
+        self.stats_val.flushed_segs +|= res.segs_flushed;
+        self.stats_val.flushed_bytes +|= res.bytes_flushed;
+        self.reset();
+        return res;
+    }
+
+    pub fn reset(self: *SdmaBatchCoalescer) void {
+        self.seg_count = 0;
+        self.queued_bytes = 0;
+        self.enqueued_in_batch = 0;
+        self.first_enqueue_ns = null;
+    }
+
+    pub fn stats(self: *const SdmaBatchCoalescer) CoalescerStats {
+        return self.stats_val;
+    }
+};
+
+test "ArchTransportPolicy preserves RDNA1 4 MiB split and enables RDNA3 96 MiB L3 gating" {
+    const rdna1 = ArchTransportPolicy.derive(100101, 0);
+    try std.testing.expectEqual(RDNA1_SDMA_MIN_BYTES, rdna1.sdma_min_bytes);
+    try std.testing.expect(!rdna1.l3_aware_dma_enabled);
+    try std.testing.expect(rdna1.prefer_compute_blit_small);
+    try std.testing.expectEqual(YIELD_CHUNK_BYTES, rdna1.max_coalesce_bytes);
+    try std.testing.expect(!rdna1.shouldUseSdma(true, true, RDNA1_SDMA_MIN_BYTES - 1, 4096));
+    try std.testing.expect(rdna1.shouldUseSdma(true, true, RDNA1_SDMA_MIN_BYTES, 4096));
+    try std.testing.expect(rdna1.shouldUseZeroCopyGtt(64 * 1024, true));
+    try std.testing.expect(!rdna1.shouldUseZeroCopyGtt(64 * 1024 + 1, true));
+    try std.testing.expect(!rdna1.shouldBypassL3Slc(128 * 1024 * 1024, true));
+
+    const rdna3 = ArchTransportPolicy.derive(110000, 96);
+    try std.testing.expectEqual(@as(usize, 0), rdna3.sdma_min_bytes);
+    try std.testing.expect(rdna3.l3_aware_dma_enabled);
+    try std.testing.expect(!rdna3.prefer_compute_blit_small);
+    try std.testing.expectEqual(MAX_COPY_BYTES, rdna3.max_coalesce_bytes);
+    try std.testing.expectEqual(@as(usize, 6 * 1024 * 1024), rdna3.zero_copy_gtt_max_bytes);
+    try std.testing.expectEqual(@as(u64, 72 * 1024 * 1024), rdna3.use_slc_bypass_threshold_bytes);
+    try std.testing.expect(rdna3.shouldUseZeroCopyGtt(4 * 1024 * 1024, true));
+    try std.testing.expect(!rdna3.shouldUseZeroCopyGtt(4 * 1024 * 1024, false));
+    try std.testing.expect(rdna3.shouldUseZeroCopyGtt(256 * 1024, false));
+    try std.testing.expect(!rdna3.shouldBypassL3Slc(72 * 1024 * 1024, true));
+    try std.testing.expect(rdna3.shouldBypassL3Slc(72 * 1024 * 1024 + 1, true));
+}
+
+test "SdmaBatchCoalescer merges contiguous spans, respects MAX_COPY_BYTES/YIELD_CHUNK_BYTES, and saves doorbells" {
+    var ring_buf: [1024]u32 = @splat(0);
+    var rptr: u64 = 0;
+    var wptr: u64 = 0;
+    var db: u64 = 0;
+    var rs = RingState.init(&ring_buf, &rptr, &wptr, &db, null, 0);
+
+    // yield_on_gate caps each coalesced segment to YIELD_CHUNK_BYTES (1 MiB).
+    var coal = SdmaBatchCoalescer.init(.{
+        .max_batch_bytes = MAX_COPY_BYTES,
+        .yield_chunk_bytes = YIELD_CHUNK_BYTES,
+        .yield_on_gate = true,
+        .max_wait_ns = 10_000,
+    });
+    try std.testing.expectEqual(YIELD_CHUNK_BYTES, coal.effectiveSegLimit());
+
+    try std.testing.expectEqual(CoalesceStatus.appended, coal.enqueue(0x1000_0000, 0x2000_0000, 512 * 1024, 100));
+    try std.testing.expectEqual(CoalesceStatus.merged, coal.enqueue(0x1008_0000, 0x2008_0000, 512 * 1024, 200));
+    try std.testing.expectEqual(@as(usize, 1), coal.pendingSegs().len);
+    try std.testing.expectEqual(YIELD_CHUNK_BYTES, coal.pendingSegs()[0].nbytes);
+
+    // Next contiguous chunk must NOT exceed YIELD_CHUNK_BYTES -> becomes segment #2.
+    try std.testing.expectEqual(CoalesceStatus.appended, coal.enqueue(0x1010_0000, 0x2010_0000, 256 * 1024, 300));
+    try std.testing.expectEqual(@as(usize, 2), coal.pendingSegs().len);
+    try std.testing.expect(!coal.shouldFlush(5_000));
+    try std.testing.expect(coal.shouldFlush(10_100));
+
+    const res = try coal.flushToRing(&rs, &.{}, 0x7000, .{ .gate_value_va = 0x6000 }, .{});
+    try std.testing.expectEqual(@as(usize, 2), res.segs_flushed);
+    try std.testing.expectEqual(@as(u64, 1280 * 1024), res.bytes_flushed);
+    try std.testing.expectEqual(@as(u64, 2), coal.stats().doorbells_saved);
+    try std.testing.expectEqual(@as(u64, 1), coal.stats().coalesced_merges);
+    try std.testing.expect(coal.isEmpty());
+    try std.testing.expect(db > 0);
+}
+
+test "FullDuplexPair tracks overlapped SDMA0/SDMA1 telemetry counters" {
+    var d2h_buf: [256]u32 = @splat(0);
+    var h2d_buf: [256]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, null, 0);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, null, 0);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    const Clock = struct {
+        t: i128 = 0,
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.t += 1000;
+            return self.t;
+        }
+    };
+    var clk = Clock{};
+    const hooks = WaitHooks{ .ctx = &clk, .nowNs = Clock.now };
+    const seg_d2h = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x8000, .nbytes = 4096 }};
+    const seg_h2d = [_]hal.SdmaCopySeg{.{ .dst_va = 0x9000, .src_va = 0x2000, .nbytes = 4096 }};
+
+    const r = pair.submitPair(.{ .segs = &seg_d2h }, .{ .segs = &seg_h2d }, hooks);
+    try std.testing.expect(r.d2h_ticket != null and r.h2d_ticket != null);
+
+    const tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(u64, 1), tel.overlapped_pairs_submitted);
+    try std.testing.expectEqual(@as(u64, 1), tel.d2h_inflight_at_h2d_submit);
+    try std.testing.expectEqual(@as(u64, 4096), tel.overlapped_bytes_total);
+    try std.testing.expect(tel.overlap_cycles_ns > 0);
+    try std.testing.expectEqual(@as(u32, 500_000), tel.overlapRatioPpm());
+}
+
+test "FullDuplexPair samples active and overlap cycles in waitTicket before retiring tickets" {
+    var d2h_buf: [256]u32 = @splat(0);
+    var h2d_buf: [256]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, null, 0);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, null, 0);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    var d2h_sig: i64 = 0;
+    var h2d_sig: i64 = 0;
+    const seg_d2h = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x8000, .nbytes = 4096 }};
+    const seg_h2d = [_]hal.SdmaCopySeg{.{ .dst_va = 0x9000, .src_va = 0x2000, .nbytes = 4096 }};
+
+    // Submit both directions at t = 0 (without clock hooks so zero cycles recorded yet).
+    const r = pair.submitPair(
+        .{ .segs = &seg_d2h, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig },
+        .{ .segs = &seg_h2d, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig },
+        .{},
+    );
+    try std.testing.expect(r.d2h_ticket != null and r.h2d_ticket != null);
+    try std.testing.expectEqual(@as(u64, 0), pair.telemetrySnapshot().overlap_cycles_ns);
+
+    const WaitClock = struct {
+        t: i128 = 1000,
+        d2h_sig: *i64,
+        h2d_sig: *i64,
+        naps: u32 = 0,
+
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            return self.t;
+        }
+        fn nap(ptr: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.naps += 1;
+            self.t += 5000;
+            if (self.naps >= 1) @atomicStore(i64, self.d2h_sig, 0, .release);
+            if (self.naps >= 2) @atomicStore(i64, self.h2d_sig, 0, .release);
+        }
+    };
+    var clk = WaitClock{ .d2h_sig = &d2h_sig, .h2d_sig = &h2d_sig };
+    const hooks = WaitHooks{ .ctx = &clk, .nowNs = WaitClock.now, .nap = WaitClock.nap };
+
+    // Both lanes remain active across t=1000..6000 before D2H retires; H2D continues to t=11000.
+    try pair.waitTicket(.d2h, r.d2h_ticket.?, hooks);
+    try pair.waitTicket(.h2d, r.h2d_ticket.?, hooks);
+
+    const tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(u64, 5000), tel.d2h_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 10_000), tel.h2d_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 5000), tel.overlap_cycles_ns);
+}
+
+test "FullDuplexPair excludes aliased single-engine rings from overlap telemetry" {
+    var shared_buf: [256]u32 = @splat(0);
+    var rptr: u64 = 0;
+    var wptr: u64 = 0;
+    var db: u64 = 0;
+    var shared_ring = RingState.init(&shared_buf, &rptr, &wptr, &db, null, 0);
+    var pair = try FullDuplexPair.init(&shared_ring, &shared_ring, 4);
+    try std.testing.expect(!pair.isFullDuplex());
+
+    var d2h_sig: i64 = 0;
+    var h2d_sig: i64 = 0;
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+
+    const r = pair.submitPair(
+        .{ .segs = &seg, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig },
+        .{ .segs = &seg, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig },
+        .{},
+    );
+    try std.testing.expect(r.d2h_ticket != null and r.h2d_ticket != null);
+
+    const WaitClock = struct {
+        t: i128 = 1000,
+        d2h_sig: *i64,
+        h2d_sig: *i64,
+        naps: u32 = 0,
+
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            return self.t;
+        }
+        fn nap(ptr: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.naps += 1;
+            self.t += 4000;
+            if (self.naps >= 1) @atomicStore(i64, self.d2h_sig, 0, .release);
+            if (self.naps >= 2) @atomicStore(i64, self.h2d_sig, 0, .release);
+        }
+    };
+    var clk = WaitClock{ .d2h_sig = &d2h_sig, .h2d_sig = &h2d_sig };
+    const hooks = WaitHooks{ .ctx = &clk, .nowNs = WaitClock.now, .nap = WaitClock.nap };
+
+    try pair.waitTicket(.d2h, r.d2h_ticket.?, hooks);
+    try pair.waitTicket(.h2d, r.h2d_ticket.?, hooks);
+
+    const tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(u64, 0), tel.overlapped_pairs_submitted);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlapped_bytes_total);
+    try std.testing.expectEqual(@as(u64, 0), tel.d2h_inflight_at_h2d_submit);
+    try std.testing.expectEqual(@as(u64, 0), tel.h2d_inflight_at_d2h_submit);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlap_cycles_ns);
+    try std.testing.expectEqual(@as(u32, 0), tel.overlapRatioPpm());
+    try std.testing.expectEqual(@as(u64, 4000), tel.d2h_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 8000), tel.h2d_active_cycles_ns);
+}
+
+test "FullDuplexPair trySubmitDir samples active and overlap cycles before nonblocking reclaim" {
+    var d2h_buf: [256]u32 = @splat(0);
+    var h2d_buf: [256]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, null, 0);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, null, 0);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    const Clock = struct {
+        t: i128 = 1000,
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            return self.t;
+        }
+    };
+    var clk = Clock{};
+    const hooks = WaitHooks{ .ctx = &clk, .nowNs = Clock.now };
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    var d2h_sig: i64 = 0;
+    var h2d_sig: i64 = 0;
+
+    // Submit both directions at t = 1000.
+    _ = try pair.trySubmitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig }, hooks);
+    _ = try pair.trySubmitDir(.h2d, .{ .segs = &seg, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig }, hooks);
+
+    // D2H completes between samples; next trySubmitDir(.d2h) at t = 6000 must record the 5000 ns
+    // active & overlap duration BEFORE nonblocking reclaim clears d2h in_flight.
+    @atomicStore(i64, &d2h_sig, 0, .release);
+    clk.t = 6000;
+    var d2h_sig2: i64 = 0;
+    _ = try pair.trySubmitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x7048, .done_sig_ptr = &d2h_sig2 }, hooks);
+
+    const tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(u64, 5000), tel.d2h_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 5000), tel.h2d_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 5000), tel.overlap_cycles_ns);
+}
+
+test "SdmaBatchCoalescer returns too_large for spans exceeding COALESCER_MAX_SEGS" {
+    var coal = SdmaBatchCoalescer.init(.{
+        .max_batch_bytes = MAX_COPY_BYTES,
+        .yield_chunk_bytes = YIELD_CHUNK_BYTES,
+        .yield_on_gate = true,
+    });
+    const limit = coal.effectiveSegLimit();
+
+    // Span needing COALESCER_MAX_SEGS + 1 segments returns terminal .too_large even when empty.
+    try std.testing.expectEqual(
+        CoalesceStatus.too_large,
+        coal.enqueue(0x1000_0000, 0x2000_0000, limit * (COALESCER_MAX_SEGS + 1), 100),
+    );
+    try std.testing.expect(coal.isEmpty());
+
+    // Overflow-safe check for maxInt(u64).
+    try std.testing.expectEqual(
+        CoalesceStatus.too_large,
+        coal.enqueue(0x1000_0000, 0x2000_0000, std.math.maxInt(u64), 100),
+    );
+    try std.testing.expect(coal.isEmpty());
+
+    // Span needing exactly COALESCER_MAX_SEGS fits cleanly when empty, and triggers .need_flush if non-empty.
+    try std.testing.expectEqual(CoalesceStatus.appended, coal.enqueue(0x1000_0000, 0x2000_0000, 4096, 100));
+    try std.testing.expectEqual(
+        CoalesceStatus.need_flush,
+        coal.enqueue(0x4000_0000, 0x5000_0000, limit * COALESCER_MAX_SEGS, 200),
+    );
+    coal.reset();
+    try std.testing.expectEqual(
+        CoalesceStatus.appended,
+        coal.enqueue(0x4000_0000, 0x5000_0000, limit * COALESCER_MAX_SEGS, 300),
+    );
+    try std.testing.expectEqual(@as(usize, COALESCER_MAX_SEGS), coal.pendingSegs().len);
+}
+
+test "FullDuplexPair reclaims completed peer DMA before counting overlap in trySubmitDir and submitDir" {
+    var d2h_buf: [256]u32 = @splat(0);
+    var h2d_buf: [256]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, null, 0);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, null, 0);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    const Clock = struct {
+        t: i128 = 1000,
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            return self.t;
+        }
+    };
+    var clk = Clock{};
+    const hooks = WaitHooks{ .ctx = &clk, .nowNs = Clock.now };
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    var d2h_sig: i64 = 0;
+    var h2d_sig: i64 = 0;
+    var d2h_sig2: i64 = 0;
+
+    // Submit D2H at t = 1000, then complete its signal without explicitly reclaiming D2H.
+    _ = try pair.trySubmitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig }, hooks);
+    @atomicStore(i64, &d2h_sig, 0, .release);
+    clk.t = 6000;
+
+    // trySubmitDir(.h2d) must preserve D2H's 5000 ns active time AND NOT count stale peer overlap.
+    _ = try pair.trySubmitDir(.h2d, .{ .segs = &seg, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig }, hooks);
+    var tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(usize, 0), pair.inFlight(.d2h));
+    try std.testing.expectEqual(@as(u64, 5000), tel.d2h_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlap_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 0), tel.d2h_inflight_at_h2d_submit);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlapped_bytes_total);
+    try std.testing.expectEqual(@as(u32, 0), tel.overlapRatioPpm());
+
+    // Repeat via submitDir(.d2h) after H2D completes without reclaiming H2D.
+    @atomicStore(i64, &h2d_sig, 0, .release);
+    clk.t = 9000;
+    _ = try pair.submitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x7048, .done_sig_ptr = &d2h_sig2 }, hooks);
+    tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(usize, 0), pair.inFlight(.h2d));
+    try std.testing.expectEqual(@as(u64, 3000), tel.h2d_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 0), tel.h2d_inflight_at_d2h_submit);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlapped_bytes_total);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlap_cycles_ns);
+}
+
+test "FullDuplexPair submitPair samples activity immediately before each lane reclaim" {
+    var d2h_buf: [256]u32 = @splat(0);
+    var h2d_buf: [256]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, null, 0);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, null, 0);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    const Clock = struct {
+        t: i128 = 1000,
+        calls: u32 = 0,
+        armed: bool = false,
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (self.armed) {
+                self.calls += 1;
+                // Advance clock immediately before the H2D lane reclaim sample (after D2H is re-submitted).
+                if (self.calls == 4) self.t += 3000;
+            }
+            return self.t;
+        }
+    };
+    var clk = Clock{};
+    const hooks = WaitHooks{ .ctx = &clk, .nowNs = Clock.now };
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    var d2h_sig: i64 = 0;
+    var h2d_sig: i64 = 0;
+    var d2h_sig2: i64 = 0;
+    var h2d_sig2: i64 = 0;
+
+    // Kick both lanes active at t = 1000.
+    _ = pair.submitPair(
+        .{ .segs = &seg, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig },
+        .{ .segs = &seg, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig },
+        hooks,
+    );
+    clk.armed = true;
+    // Complete D2H first, then let H2D reclaim sample see the 3000 ns jump after D2H submission.
+    @atomicStore(i64, &d2h_sig, 0, .release);
+    @atomicStore(i64, &h2d_sig, 0, .release);
+    clk.t = 2000;
+    const r2 = pair.submitPair(
+        .{ .segs = &seg, .done_sig_va = 0x7048, .done_sig_ptr = &d2h_sig2 },
+        .{ .segs = &seg, .done_sig_va = 0x7148, .done_sig_ptr = &h2d_sig2 },
+        hooks,
+    );
+    try std.testing.expect(r2.d2h_ticket != null and r2.h2d_ticket != null);
+
+    const tel = pair.telemetrySnapshot();
+    // 1000 ns (t=1000..2000) overlapped on both lanes + 3000 ns on D2H before H2D reclaim.
+    try std.testing.expectEqual(@as(u64, 4000), tel.d2h_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 1000), tel.h2d_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 1000), tel.overlap_cycles_ns);
+}
+
+test "FullDuplexPair rechecks peer activity after blocking submitList wait" {
+    var d2h_buf: [64]u32 = @splat(0);
+    var h2d_buf: [16]u32 = @splat(0); // 64 B ring: fills with 1 copy (7) + done (4) + fin (4) = 15 dwords.
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var d2h_fin: u32 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var h2d_fin: u32 = 0;
+
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, &d2h_fin, 0x9000);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, &h2d_fin, 0xA000);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    var d2h_sig: i64 = 0;
+    var h2d_sig1: i64 = 0;
+    var h2d_sig2: i64 = 0;
+
+    const WaitCtx = struct {
+        t: i128 = 1000,
+        h2d_rptr: *u64,
+        h2d_wptr: *const u64,
+        h2d_fin: *u32,
+        h2d_ring: *const RingState,
+        d2h_sig: *i64,
+
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            return self.t;
+        }
+        fn nap(ptr: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            // Simulate both D2H finishing AND H2D ring freeing space while H2D #2 blocks.
+            self.t = 6000;
+            @atomicStore(i64, self.d2h_sig, 0, .release);
+            self.h2d_rptr.* = self.h2d_wptr.*;
+            self.h2d_fin.* = self.h2d_ring.lists;
+        }
+    };
+    var ctx = WaitCtx{
+        .h2d_rptr = &h2d_rptr,
+        .h2d_wptr = &h2d_wptr,
+        .h2d_fin = &h2d_fin,
+        .h2d_ring = &h2d_ring,
+        .d2h_sig = &d2h_sig,
+    };
+    const hooks = WaitHooks{ .ctx = &ctx, .nowNs = WaitCtx.now, .nap = WaitCtx.nap };
+
+    // Kick H2D #1 (fills H2D ring) and D2H #1 (active) at t = 1000.
+    _ = try pair.submitDir(.h2d, .{ .segs = &seg, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig1 }, hooks);
+    _ = try pair.submitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig }, hooks);
+    const bytes_before_wait = pair.telemetrySnapshot().overlapped_bytes_total;
+
+    // Submit H2D #2: blocks in waitForDwordSpace while D2H completes in nap().
+    // Because peer activity is rechecked after submitList returns, H2D #2 must NOT
+    // count as overlapping the already-completed D2H transfer.
+    _ = try pair.submitDir(.h2d, .{ .segs = &seg, .done_sig_va = 0x7148, .done_sig_ptr = &h2d_sig2 }, hooks);
+
+    const tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(usize, 0), pair.inFlight(.d2h));
+    try std.testing.expectEqual(@as(u64, 0), tel.d2h_inflight_at_h2d_submit);
+    try std.testing.expectEqual(bytes_before_wait, tel.overlapped_bytes_total);
+    try std.testing.expectEqual(@as(u64, 5000), tel.d2h_active_cycles_ns);
 }

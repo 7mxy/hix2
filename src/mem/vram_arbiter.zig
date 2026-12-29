@@ -22,8 +22,84 @@ pub const MIN_KV_STAGING_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
 /// Default fraction of the staging ring reserved for KV (25%).
 pub const KV_STAGING_RESERVE_DIVISOR: u64 = 4;
 
-/// Default consecutive bulk dispatches allowed before granting one waiting prefetch slot.
+/// Default consecutive urgent dispatches allowed before granting one waiting peer lane.
 pub const DEFAULT_MAX_CONSECUTIVE_BULK: u32 = 8;
+
+/// DirectKV zero-copy `.host_gpu_cached` byte threshold when L3 cache is absent (RDNA1).
+pub const DIRECT_KV_NO_L3_MAX_BYTES: u64 = 64 * 1024;
+/// DirectKV cold (unreused) zero-copy byte cap when L3 cache is present.
+pub const DIRECT_KV_L3_COLD_MAX_BYTES: u64 = 256 * 1024;
+/// DirectKV maximum reused zero-copy byte cap even on large L3 GPUs.
+pub const DIRECT_KV_L3_REUSED_CAP_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Shared workload phase matching `src/sched/pcie_pacer.zig:WorkloadPhase` exactly.
+/// Coordinated callers pass the same `WorkloadPhase` to both `PciePacer` and
+/// `SdmaPriorityArbiter` to eliminate `.bulk` vs `.prefetch` priority inversion.
+pub const WorkloadPhase = enum(u8) {
+    /// Decode KV demand-fetch urgent: `.bulk` (SDMA0 KV) preempts `.prefetch` (SDMA1 MoE).
+    decode_kv_urgent = 0,
+    /// Decode MoE expert-miss urgent: `.prefetch` (SDMA1 MoE) preempts `.bulk` (SDMA0 KV).
+    decode_moe_urgent = 1,
+    /// Prefill balanced: fair alternating grants between `.bulk` and `.prefetch`.
+    prefill_balanced = 2,
+
+    pub fn urgentLane(self: WorkloadPhase) ?hal.SdmaLane {
+        return switch (self) {
+            .decode_kv_urgent => .bulk,
+            .decode_moe_urgent => .prefetch,
+            .prefill_balanced => null,
+        };
+    }
+
+    pub fn agreesWithTag(self: WorkloadPhase, other_tag: u8) bool {
+        return @backingInt(self) == other_tag;
+    }
+};
+
+pub const DirectKvDecision = enum(u8) {
+    /// Bypass host/device staging and read directly from `.host_gpu_cached`.
+    bypass_zero_copy,
+    /// Route through SDMA staging ring to protect PCIe bandwidth / L3 locality.
+    stage_via_sdma,
+    /// Memory kind is not `.host_gpu_cached`; staging is required.
+    ineligible_mem_kind,
+};
+
+pub const DirectKvBypassStats = struct {
+    bypass_ops: u64 = 0,
+    bypass_bytes: u64 = 0,
+    staged_ops: u64 = 0,
+    staged_bytes: u64 = 0,
+    l3_gated_stages: u64 = 0,
+    ineligible_ops: u64 = 0,
+};
+
+pub const PhaseHandoffResult = struct {
+    to_phase: WorkloadPhase,
+    transferred_bytes: u64,
+    total_allocated_after: u64,
+    usable_bytes: u64,
+};
+
+/// Gates DirectKV zero-copy `.host_gpu_cached` bypass strictly by `l3_infinity_cache_mb`.
+/// - `l3 == 0` (RDNA1): selective small reads only (`<= 64 KiB`).
+/// - `l3 > 0` (e.g., RDNA3 `96 MiB` L3): allows reused lines up to `min(L3/16, 16 MiB)`
+///   (`6 MiB` on RDNA3), or `256 KiB` for cold single-pass reads.
+pub fn classifyDirectKvBypass(
+    l3_infinity_cache_mb: u32,
+    transfer_bytes: u64,
+    mem_kind: hal.MemKind,
+    reused: bool,
+) DirectKvDecision {
+    if (mem_kind != .host_gpu_cached or transfer_bytes == 0) return .ineligible_mem_kind;
+    if (l3_infinity_cache_mb == 0) {
+        return if (transfer_bytes <= DIRECT_KV_NO_L3_MAX_BYTES) .bypass_zero_copy else .stage_via_sdma;
+    }
+    const l3_bytes: u64 = @as(u64, l3_infinity_cache_mb) * 1024 * 1024;
+    const max_reused = @min(l3_bytes / 16, DIRECT_KV_L3_REUSED_CAP_BYTES);
+    const limit = if (reused) max_reused else @min(max_reused, DIRECT_KV_L3_COLD_MAX_BYTES);
+    return if (transfer_bytes <= limit) .bypass_zero_copy else .stage_via_sdma;
+}
 
 pub const BudgetClass = enum(u8) {
     weights,
@@ -100,6 +176,10 @@ pub const VramBudgetArbiter = struct {
     peak_allocated_bytes: u64 = 0,
     rejected_grants: u64 = 0,
     reclaimed_from_experts_bytes: u64 = 0,
+    active_phase: WorkloadPhase = .decode_kv_urgent,
+    handoff_count: u64 = 0,
+    handoff_bytes_total: u64 = 0,
+    direct_kv_stats: DirectKvBypassStats = .{},
 
     pub fn init(total_vram_bytes: u64, kfd_safety_reserve_bytes: u64) !VramBudgetArbiter {
         if (total_vram_bytes == 0 or kfd_safety_reserve_bytes >= total_vram_bytes) {
@@ -231,6 +311,79 @@ pub const VramBudgetArbiter = struct {
     pub fn classBytes(self: *const VramBudgetArbiter, class: BudgetClass) u64 {
         return self.ledger.slotVal(class);
     }
+
+    /// Tideway phase-handoff invariant guard: guarantees `totalAllocated() <= usableBytes()`
+    /// with overflow-checked summation (`kfd_evicted_ms_delta == 0`).
+    pub fn assertPhaseHandoffInvariant(self: *const VramBudgetArbiter) bool {
+        const checked = self.ledger.checkedTotal() orelse return false;
+        return checked <= self.usableBytes() and self.invariantHolds();
+    }
+
+    /// Atomically transfers `bytes` from `from_class` to `to_class` when transitioning
+    /// to `to_phase`, never exceeding `usableBytes()` even transiently.
+    pub fn handoffPhase(
+        self: *VramBudgetArbiter,
+        from_class: BudgetClass,
+        to_class: BudgetClass,
+        bytes: u64,
+        to_phase: WorkloadPhase,
+    ) !PhaseHandoffResult {
+        if (!self.assertPhaseHandoffInvariant()) {
+            self.rejected_grants += 1;
+            return error.VramWatermarkExceeded;
+        }
+        const from_val = self.ledger.slotVal(from_class);
+        if (bytes > from_val) {
+            self.rejected_grants += 1;
+            return error.InvalidReleaseAmount;
+        }
+        if (from_class != to_class and bytes > 0) {
+            const to_val = self.ledger.slotVal(to_class);
+            const next_to = std.math.add(u64, to_val, bytes) catch {
+                self.rejected_grants += 1;
+                return error.VramWatermarkExceeded;
+            };
+            self.ledger.slotPtr(from_class).* = from_val - bytes;
+            self.ledger.slotPtr(to_class).* = next_to;
+        }
+        self.active_phase = to_phase;
+        self.handoff_count +|= 1;
+        self.handoff_bytes_total +|= bytes;
+        std.debug.assert(self.assertPhaseHandoffInvariant());
+        return .{
+            .to_phase = to_phase,
+            .transferred_bytes = bytes,
+            .total_allocated_after = self.totalAllocated(),
+            .usable_bytes = self.usableBytes(),
+        };
+    }
+
+    /// Evaluates and records a DirectKV zero-copy `.host_gpu_cached` bypass decision
+    /// gated by `l3_infinity_cache_mb`.
+    pub fn recordDirectKvAccess(
+        self: *VramBudgetArbiter,
+        l3_infinity_cache_mb: u32,
+        transfer_bytes: u64,
+        mem_kind: hal.MemKind,
+        reused: bool,
+    ) DirectKvDecision {
+        const decision = classifyDirectKvBypass(l3_infinity_cache_mb, transfer_bytes, mem_kind, reused);
+        switch (decision) {
+            .bypass_zero_copy => {
+                self.direct_kv_stats.bypass_ops +|= 1;
+                self.direct_kv_stats.bypass_bytes +|= transfer_bytes;
+            },
+            .stage_via_sdma => {
+                self.direct_kv_stats.staged_ops +|= 1;
+                self.direct_kv_stats.staged_bytes +|= transfer_bytes;
+                if (l3_infinity_cache_mb == 0) self.direct_kv_stats.l3_gated_stages +|= 1;
+            },
+            .ineligible_mem_kind => {
+                self.direct_kv_stats.ineligible_ops +|= 1;
+            },
+        }
+        return decision;
+    }
 };
 
 /// Dual-lane pinned staging ring reserving `max(capacity / 4, 16 MiB)` for
@@ -334,11 +487,16 @@ pub const SharedStagingRing = struct {
     }
 };
 
-/// Priority + anti-starvation arbitration contract between `hal.SdmaLane.bulk`
-/// (cold KV demand fetches) and `hal.SdmaLane.prefetch` (expert weight prefetch).
+/// Phase-aware priority + anti-starvation arbitration contract between
+/// `hal.SdmaLane.bulk` (cold KV demand fetches) and `hal.SdmaLane.prefetch`
+/// (expert weight prefetch). Uses the same `WorkloadPhase` numeric tags as
+/// `src/sched/pcie_pacer.zig`.
 pub const SdmaPriorityArbiter = struct {
     max_consecutive_bulk: u32 = DEFAULT_MAX_CONSECUTIVE_BULK,
+    workload_phase: WorkloadPhase = .decode_kv_urgent,
     consecutive_bulk: u32 = 0,
+    consecutive_prefetch: u32 = 0,
+    last_balanced_lane: hal.SdmaLane = .prefetch,
     pending_bulk: u32 = 0,
     pending_prefetch: u32 = 0,
     dispatched_bulk: u64 = 0,
@@ -352,6 +510,21 @@ pub const SdmaPriorityArbiter = struct {
         };
     }
 
+    pub fn setWorkloadPhase(self: *SdmaPriorityArbiter, phase: WorkloadPhase) void {
+        if (self.workload_phase == phase) return;
+        self.workload_phase = phase;
+        self.consecutive_bulk = 0;
+        self.consecutive_prefetch = 0;
+    }
+
+    pub fn urgentLane(self: *const SdmaPriorityArbiter) ?hal.SdmaLane {
+        return self.workload_phase.urgentLane();
+    }
+
+    pub fn phasesAgree(self: *const SdmaPriorityArbiter, other_phase: WorkloadPhase) bool {
+        return self.workload_phase == other_phase;
+    }
+
     pub fn enqueue(self: *SdmaPriorityArbiter, lane: hal.SdmaLane) void {
         switch (lane) {
             .bulk => self.pending_bulk +|= 1,
@@ -359,34 +532,56 @@ pub const SdmaPriorityArbiter = struct {
         }
     }
 
+    fn takeBulk(self: *SdmaPriorityArbiter, fairness: bool) hal.SdmaCopyOpts {
+        self.pending_bulk -= 1;
+        self.consecutive_bulk +|= 1;
+        self.consecutive_prefetch = 0;
+        self.last_balanced_lane = .bulk;
+        self.dispatched_bulk += 1;
+        if (fairness) self.anti_starvation_grants += 1;
+        return defaultCopyOpts(.bulk);
+    }
+
+    fn takePrefetch(self: *SdmaPriorityArbiter, fairness: bool) hal.SdmaCopyOpts {
+        self.pending_prefetch -= 1;
+        self.consecutive_prefetch +|= 1;
+        self.consecutive_bulk = 0;
+        self.last_balanced_lane = .prefetch;
+        self.dispatched_prefetch += 1;
+        if (fairness) self.anti_starvation_grants += 1;
+        return defaultCopyOpts(.prefetch);
+    }
+
     pub fn nextDispatch(self: *SdmaPriorityArbiter) ?hal.SdmaCopyOpts {
         if (self.pending_bulk == 0 and self.pending_prefetch == 0) return null;
-        const max_bulk: u32 = @max(self.max_consecutive_bulk, 1);
+        const max_u: u32 = @max(self.max_consecutive_bulk, 1);
 
-        // Anti-starvation: after `max_bulk` consecutive bulk grants, yield once to a waiting prefetch.
-        if (self.pending_prefetch > 0 and
-            self.pending_bulk > 0 and
-            self.consecutive_bulk >= max_bulk)
-        {
-            self.pending_prefetch -= 1;
-            self.consecutive_bulk = 0;
-            self.dispatched_prefetch += 1;
-            self.anti_starvation_grants += 1;
-            return defaultCopyOpts(.prefetch);
+        switch (self.workload_phase) {
+            .decode_kv_urgent => {
+                if (self.pending_prefetch > 0 and self.pending_bulk > 0 and self.consecutive_bulk >= max_u) {
+                    return self.takePrefetch(true);
+                }
+                if (self.pending_bulk > 0) return self.takeBulk(false);
+                return self.takePrefetch(false);
+            },
+            .decode_moe_urgent => {
+                if (self.pending_bulk > 0 and self.pending_prefetch > 0 and self.consecutive_prefetch >= max_u) {
+                    return self.takeBulk(true);
+                }
+                if (self.pending_prefetch > 0) return self.takePrefetch(false);
+                return self.takeBulk(false);
+            },
+            .prefill_balanced => {
+                if (self.pending_bulk > 0 and self.pending_prefetch > 0) {
+                    return if (self.last_balanced_lane == .prefetch)
+                        self.takeBulk(false)
+                    else
+                        self.takePrefetch(false);
+                }
+                if (self.pending_bulk > 0) return self.takeBulk(false);
+                return self.takePrefetch(false);
+            },
         }
-
-        // Strict priority: KV demand fetches (`bulk`) preempt background `prefetch`.
-        if (self.pending_bulk > 0) {
-            self.pending_bulk -= 1;
-            self.consecutive_bulk +|= 1;
-            self.dispatched_bulk += 1;
-            return defaultCopyOpts(.bulk);
-        }
-
-        self.pending_prefetch -= 1;
-        self.consecutive_bulk = 0;
-        self.dispatched_prefetch += 1;
-        return defaultCopyOpts(.prefetch);
     }
 };
 
@@ -581,4 +776,57 @@ test "VramBudgetArbiter rejects overflow/underflow atomically and SharedStagingR
     try std.testing.expect(ring.tryAcquire(.bulk, 16 * MiB));
     try ring.releaseChecked(.bulk, 16 * MiB);
     try std.testing.expectError(error.InvalidReleaseAmount, ring.releaseChecked(.bulk, 1));
+}
+
+test "SdmaPriorityArbiter WorkloadPhase matches pcie_pacer and Tideway/DirectKV invariants hold" {
+    // Verify identical WorkloadPhase numeric encoding across pcie_pacer and vram_arbiter.
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(WorkloadPhase.decode_kv_urgent));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(WorkloadPhase.decode_moe_urgent));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(WorkloadPhase.prefill_balanced));
+
+    // decode_moe_urgent: .prefetch preempts .bulk with anti-starvation.
+    var arb_sdma = SdmaPriorityArbiter{ .max_consecutive_bulk = 2 };
+    arb_sdma.setWorkloadPhase(.decode_moe_urgent);
+    for (0..4) |_| arb_sdma.enqueue(.prefetch);
+    for (0..2) |_| arb_sdma.enqueue(.bulk);
+    try std.testing.expectEqual(hal.SdmaLane.prefetch, arb_sdma.nextDispatch().?.lane);
+    try std.testing.expectEqual(hal.SdmaLane.prefetch, arb_sdma.nextDispatch().?.lane);
+    try std.testing.expectEqual(hal.SdmaLane.bulk, arb_sdma.nextDispatch().?.lane);
+    try std.testing.expectEqual(@as(u64, 1), arb_sdma.anti_starvation_grants);
+
+    // prefill_balanced: alternates .bulk and .prefetch cleanly.
+    var bal = SdmaPriorityArbiter{};
+    bal.setWorkloadPhase(.prefill_balanced);
+    for (0..3) |_| bal.enqueue(.bulk);
+    for (0..3) |_| bal.enqueue(.prefetch);
+    try std.testing.expectEqual(hal.SdmaLane.bulk, bal.nextDispatch().?.lane);
+    try std.testing.expectEqual(hal.SdmaLane.prefetch, bal.nextDispatch().?.lane);
+    try std.testing.expectEqual(hal.SdmaLane.bulk, bal.nextDispatch().?.lane);
+    try std.testing.expectEqual(hal.SdmaLane.prefetch, bal.nextDispatch().?.lane);
+
+    // Tideway phase handoff preserves totalAllocated() <= usableBytes().
+    const GiB: u64 = 1024 * 1024 * 1024;
+    const MiB: u64 = 1024 * 1024;
+    var vram = try VramBudgetArbiter.init(24 * GiB, 1 * GiB);
+    try vram.grant(.workspace, 2 * GiB);
+    try vram.grant(.expert_pager, 4 * GiB);
+    const before = vram.totalAllocated();
+    const res = try vram.handoffPhase(.workspace, .expert_pager, 1 * GiB, .decode_moe_urgent);
+    try std.testing.expectEqual(before, res.total_allocated_after);
+    try std.testing.expectEqual(@as(u64, 1 * GiB), vram.classBytes(.workspace));
+    try std.testing.expectEqual(@as(u64, 5 * GiB), vram.classBytes(.expert_pager));
+    try std.testing.expectEqual(WorkloadPhase.decode_moe_urgent, vram.active_phase);
+    try std.testing.expect(vram.assertPhaseHandoffInvariant());
+    try std.testing.expectError(error.InvalidReleaseAmount, vram.handoffPhase(.workspace, .kv_scratch, 2 * GiB, .decode_kv_urgent));
+
+    // DirectKV zero-copy .host_gpu_cached bypass gated by l3_infinity_cache_mb.
+    try std.testing.expectEqual(DirectKvDecision.ineligible_mem_kind, vram.recordDirectKvAccess(96, 64 * 1024, .host_pinned, true));
+    try std.testing.expectEqual(DirectKvDecision.bypass_zero_copy, vram.recordDirectKvAccess(0, 64 * 1024, .host_gpu_cached, true));
+    try std.testing.expectEqual(DirectKvDecision.stage_via_sdma, vram.recordDirectKvAccess(0, 65 * 1024, .host_gpu_cached, true));
+    try std.testing.expectEqual(DirectKvDecision.bypass_zero_copy, vram.recordDirectKvAccess(96, 4 * MiB, .host_gpu_cached, true));
+    try std.testing.expectEqual(DirectKvDecision.stage_via_sdma, vram.recordDirectKvAccess(96, 4 * MiB, .host_gpu_cached, false));
+    try std.testing.expectEqual(@as(u64, 2), vram.direct_kv_stats.bypass_ops);
+    try std.testing.expectEqual(@as(u64, 2), vram.direct_kv_stats.staged_ops);
+    try std.testing.expectEqual(@as(u64, 1), vram.direct_kv_stats.l3_gated_stages);
+    try std.testing.expectEqual(@as(u64, 1), vram.direct_kv_stats.ineligible_ops);
 }

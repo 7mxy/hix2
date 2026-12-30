@@ -1245,6 +1245,13 @@ test "FITQ2 mixed and shared tail worker settings require unanimous opt in" {
 const MixedBudget = struct {
     cap: usize = 1024,
 
+    // Seed only the first prefix. Keep latency backoff and the full suffix.
+    fn init(s: api.SamplingParams) MixedBudget {
+        const n = s.hix2_fitq2_mixed_start;
+        if (!s.hix2_fitq2_mixed_budget or !s.hix2_fitq2_mixed_floor or n < 1024 or n > 2048 or n % 128 != 0) return .{};
+        return .{ .cap = n };
+    }
+
     fn rows(self: MixedBudget, remaining: usize) usize {
         // Preserve the complete 2688-row causal suffix. Full layers cost more.
         if (remaining <= 2688) return @min(remaining, 896);
@@ -1281,6 +1288,25 @@ const MixedBudget = struct {
         return 2 * @min(ns, 750_000_000);
     }
 };
+
+test "FITQ2 mixed start saves prefix submissions while preserving the full suffix" {
+    const t = std.testing;
+    var s: api.SamplingParams = .{ .hix2_fitq2_mixed_start = 2048 };
+    try t.expectEqual(@as(usize, 1024), MixedBudget.init(s).cap);
+    s.hix2_fitq2_mixed_budget = true;
+    try t.expectEqual(@as(usize, 1024), MixedBudget.init(s).cap);
+    s.hix2_fitq2_mixed_floor = true;
+    var b = MixedBudget.init(s);
+    var rem: usize = 8183;
+    for ([_]usize{ 2048, 1920, 1527, 896, 896, 896 }) |want| {
+        try t.expectEqual(want, b.rows(rem));
+        _ = b.observeFloor(want, 1_250_000_000, rem > 2688);
+        rem -= want;
+    }
+    try t.expectEqual(@as(usize, 0), rem);
+    s.hix2_fitq2_mixed_start = 0;
+    try t.expectEqual(@as(usize, 1024), MixedBudget.init(s).cap);
+}
 
 test "FITQ2 mixed service caps chunk changes and decode time" {
     const t = std.testing;
@@ -2180,7 +2206,7 @@ pub const DeepSeek41Engine = struct {
             sl.in_use = true;
             sl.req_id = wr.req_id;
             sl.sampling = wr.sampling;
-            sl.mixed = .{};
+            sl.mixed = MixedBudget.init(wr.sampling);
             sl.resume_prefill_ns = 0;
             sl.eos_token_id = wr.eos_token_id;
             sl.orig_prompt_len = wr.prompt_tokens.len;

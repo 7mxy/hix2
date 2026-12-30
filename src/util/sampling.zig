@@ -57,6 +57,7 @@ pub const SamplingParams = struct {
     hix2_fitq2_drain: bool = false,
     hix2_fitq2_mixed_budget: bool = false,
     hix2_fitq2_mixed_floor: bool = false,
+    hix2_fitq2_mixed_start: u16 = 0,
     hix2_fitq2_yield_tail: bool = false,
     hix2_fitq2_pair_prefix: bool = false,
     hix2_fitq2_pair_overlap: bool = false,

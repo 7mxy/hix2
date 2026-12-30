@@ -39,3 +39,7 @@ The preset is independent of `--profile`, which selects diagnostic instrumentati
 ## Validation still needed
 
 Compare the rebased build with and without the preset on the same host. Include cold long-context retrieval, sustained C1 and C4 decode, mixed arrivals, repeated ABBA ordering, eviction and map checks. Assess quality separately against full-depth prefill before considering any deployment.
+
+## Mixed arrivals
+
+When three streams are decoding and a fourth request arrives, the preset can tune the first prefill chunk of that arrival. With both `hix2_fitq2_mixed_budget` and `hix2_fitq2_mixed_floor` enabled, set `hix2_fitq2_mixed_start` on the arriving request to an integer from 1024 through 2048 in increments of 128. Missing and unsupported values use 1024. Larger initial chunks can shorten the wait for the first token while reducing the active streams’ output rate. Subsequent chunks still follow the latency budget and preserve the full-depth suffix.

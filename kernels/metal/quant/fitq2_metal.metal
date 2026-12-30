@@ -2310,12 +2310,14 @@ static inline void fitq2_gemm_bm64_bn128_bk128_nax_impl(
             tg_sm[tid] = 0.0f;
         }
         #pragma unroll
-        for (uint32_t rep = 0u; rep < 8u; ++rep) {
+        for (uint32_t rep = 0u; rep < 2u; ++rep) {
             const uint32_t idx = tid + rep * CTA_THREADS;
-            const uint32_t am = idx >> 5;
-            const uint32_t akw = idx & 31u;
-            uint32_t av = (am < count) ? xi_base[uint64_t(src_row_tg[am]) * k_words + uint64_t(kt0) * 4u + akw] : 0u;
-            *reinterpret_cast<threadgroup uint32_t*>(tg_a + am * 128u + akw * 4u) = av;
+            const uint32_t am = idx >> 3;
+            const uint32_t ak4 = idx & 7u;
+            const uint4 av = (am < count)
+                ? *reinterpret_cast<device const uint4*>(xi_base + uint64_t(src_row_tg[am]) * k_words + uint64_t(kt0) * 4u + ak4 * 4u)
+                : uint4(0u);
+            *reinterpret_cast<threadgroup uint4*>(tg_a + am * 128u + ak4 * 16u) = av;
         }
         #pragma unroll
         for (uint32_t bi = 0u; bi < 4u; ++bi) {
@@ -2784,6 +2786,106 @@ static inline void fitq2_decode_to_i8_impl(
     dst[0] = uint4(q[0], q[1], q[2], q[3]);
 }
 
+#if HIX2_METAL_HAS_NAX
+template <uint32_t BM, uint32_t BN, uint32_t SG, typename DevI8, typename AccI32, typename AccF32>
+static inline void fitq2_pf_nax_i8_kloop(
+    thread DevI8& tA,
+    thread DevI8& tB,
+    uint32_t m0,
+    uint32_t n0,
+    uint32_t max_pair,
+    uint32_t k_blk,
+    float unit,
+    float sh_c,
+    device const float* __restrict xsc_base,
+    device const int32_t* __restrict xsum_base,
+    thread AccI32& cT,
+    thread AccF32& fT) {
+    constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
+        int(BM), int(BN), 128, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<mm_desc, metal::execution_simdgroups<int(SG)>> op;
+    constexpr uint32_t CAP = (BM * BN) / (SG * 32u);
+    uint32_t lm_arr[CAP];
+    #pragma unroll
+    for (uint16_t i = 0u; i < CAP; ++i) {
+        fT[i] = 0.0f;
+        const uint32_t gm = m0 + uint32_t(cT.get_multidimensional_index(i)[1]);
+        lm_arr[i] = (gm < max_pair) ? gm : max_pair;
+    }
+
+    // Fast reg4 path: on apple10 BM=64,BN=128,SG=8 (CAP=32), each thread owns only 4 unique rows
+    // ({0..3,8..11}, {4..7,12..15}, {16..19,24..27}, {20..23,28..31}). Hoisting those 4 loads and
+    // deferring sh_c*bias + unit to the epilogue cuts xsc/xsum L1 loads 8x (1.012x, maxd=2.1e-7).
+    if constexpr (BM == 64u && BN == 128u && SG == 8u && CAP == 32u) {
+        const uint32_t r0 = lm_arr[0], r1 = lm_arr[4], r2 = lm_arr[16], r3 = lm_arr[20];
+        bool grp4 = true;
+        #pragma unroll
+        for (uint16_t i = 0u; i < 4u; ++i) {
+            grp4 = grp4 && (lm_arr[i] == r0) && (lm_arr[i + 8u] == r0) &&
+                (lm_arr[i + 4u] == r1) && (lm_arr[i + 12u] == r1) &&
+                (lm_arr[i + 16u] == r2) && (lm_arr[i + 24u] == r2) &&
+                (lm_arr[i + 20u] == r3) && (lm_arr[i + 28u] == r3);
+        }
+        if (grp4) {
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            for (uint32_t kb = 0u; kb < k_blk; ++kb) {
+                auto mA = tA.slice(int32_t(kb * 128u), int32_t(m0));
+                auto mB = tB.slice(int32_t(kb * 128u), int32_t(n0));
+                op.run(mA, mB, cT);
+                const uint64_t o0 = uint64_t(r0) * k_blk + kb;
+                const uint64_t o1 = uint64_t(r1) * k_blk + kb;
+                const uint64_t o2 = uint64_t(r2) * k_blk + kb;
+                const uint64_t o3 = uint64_t(r3) * k_blk + kb;
+                const float s0 = xsc_base[o0], s1 = xsc_base[o1], s2 = xsc_base[o2], s3 = xsc_base[o3];
+                b0 = fma(s0, float(xsum_base[o0]), b0);
+                b1 = fma(s1, float(xsum_base[o1]), b1);
+                b2 = fma(s2, float(xsum_base[o2]), b2);
+                b3 = fma(s3, float(xsum_base[o3]), b3);
+                #pragma unroll
+                for (uint16_t i = 0u; i < 4u; ++i) {
+                    fT[i] = fma(float(cT[i]), s0, fT[i]);
+                    fT[i + 4u] = fma(float(cT[i + 4u]), s1, fT[i + 4u]);
+                    fT[i + 8u] = fma(float(cT[i + 8u]), s0, fT[i + 8u]);
+                    fT[i + 12u] = fma(float(cT[i + 12u]), s1, fT[i + 12u]);
+                    fT[i + 16u] = fma(float(cT[i + 16u]), s2, fT[i + 16u]);
+                    fT[i + 20u] = fma(float(cT[i + 20u]), s3, fT[i + 20u]);
+                    fT[i + 24u] = fma(float(cT[i + 24u]), s2, fT[i + 24u]);
+                    fT[i + 28u] = fma(float(cT[i + 28u]), s3, fT[i + 28u]);
+                }
+            }
+            b0 *= sh_c; b1 *= sh_c; b2 *= sh_c; b3 *= sh_c;
+            #pragma unroll
+            for (uint16_t i = 0u; i < 4u; ++i) {
+                fT[i] = (fT[i] + b0) * unit;
+                fT[i + 8u] = (fT[i + 8u] + b0) * unit;
+                fT[i + 4u] = (fT[i + 4u] + b1) * unit;
+                fT[i + 12u] = (fT[i + 12u] + b1) * unit;
+                fT[i + 16u] = (fT[i + 16u] + b2) * unit;
+                fT[i + 24u] = (fT[i + 24u] + b2) * unit;
+                fT[i + 20u] = (fT[i + 20u] + b3) * unit;
+                fT[i + 28u] = (fT[i + 28u] + b3) * unit;
+            }
+            return;
+        }
+    }
+
+    // Hoisted branchless scale-accumulate loop (2.72-2.93x faster on M5U: 38.8 -> 116.9 TOPS).
+    // Tail rows clamp lm_arr to max_pair to avoid OOB reads; epilogue guards lm < count.
+    for (uint32_t kb = 0u; kb < k_blk; ++kb) {
+        auto mA = tA.slice(int32_t(kb * 128u), int32_t(m0));
+        auto mB = tB.slice(int32_t(kb * 128u), int32_t(n0));
+        op.run(mA, mB, cT);
+        #pragma unroll
+        for (uint16_t i = 0u; i < CAP; ++i) {
+            const uint64_t blk_off = uint64_t(lm_arr[i]) * k_blk + kb;
+            const float sc = unit * xsc_base[blk_off];
+            fT[i] += fma(float(cT[i]), sc, (sh_c * sc) * float(xsum_base[blk_off]));
+        }
+    }
+}
+#endif
+
 // Pass 2: pure signed int8 x int8 Metal 4 NAX matmul2d over decoded W_i8[R, K] (passed in args.sorted_ids_va).
 // Direct cooperative-tensor float accumulation: zero tg_c round-trips and zero barriers in the K-block loop.
 // Reuses Hix2FitqGemmA8Args with zero ABI changes.
@@ -2832,29 +2934,7 @@ static inline void fitq2_pf_nax_i8_impl(
     mpp::tensor_ops::matmul2d<mm_desc, metal::execution_simdgroups<int(SG)>> op;
     auto cT = op.template get_destination_cooperative_tensor<decltype(tA.slice(0, 0)), decltype(tB.slice(0, 0)), int32_t>();
     auto fT = op.template get_destination_cooperative_tensor<decltype(tA.slice(0, 0)), decltype(tB.slice(0, 0)), float>();
-    constexpr uint32_t CAP = (BM * BN) / (SG * 32u);
-    uint32_t lm_arr[CAP];
-    const uint32_t max_pair = args.pairs - 1u;
-    #pragma unroll
-    for (uint16_t i = 0u; i < CAP; ++i) {
-        fT[i] = 0.0f;
-        const uint32_t gm = m0 + uint32_t(cT.get_multidimensional_index(i)[1]);
-        lm_arr[i] = (gm < max_pair) ? gm : max_pair;
-    }
-
-    // Hoisted branchless scale-accumulate loop (2.72-2.93x faster on M5U: 38.8 -> 116.9 TOPS).
-    // Tail rows clamp lm_arr to max_pair to avoid OOB reads; epilogue guards lm < count.
-    for (uint32_t kb = 0u; kb < k_blk; ++kb) {
-        auto mA = tA.slice(int32_t(kb * 128u), int32_t(m0));
-        auto mB = tB.slice(int32_t(kb * 128u), int32_t(n0));
-        op.run(mA, mB, cT);
-        #pragma unroll
-        for (uint16_t i = 0u; i < CAP; ++i) {
-            const uint64_t blk_off = uint64_t(lm_arr[i]) * k_blk + kb;
-            const float sc = unit * xsc_base[blk_off];
-            fT[i] += fma(float(cT[i]), sc, (sh_c * sc) * float(xsum_base[blk_off]));
-        }
-    }
+    fitq2_pf_nax_i8_kloop<BM, BN, SG>(tA, tB, m0, n0, args.pairs - 1u, k_blk, unit, sh_c, xsc_base, xsum_base, cT, fT);
 
     if constexpr (SupportUnrot) {
         if (do_unrot) {
@@ -3075,26 +3155,7 @@ static inline void fitq2_pf_nax_i8_chunk_impl(
     auto cT = op.template get_destination_cooperative_tensor<decltype(tA.slice(0, 0)), decltype(tB.slice(0, 0)), int32_t>();
     auto fT = op.template get_destination_cooperative_tensor<decltype(tA.slice(0, 0)), decltype(tB.slice(0, 0)), float>();
     constexpr uint32_t CAP = (BM * BN) / (SG * 32u);
-    uint32_t lm_arr[CAP];
-    const uint32_t max_pair = args.M - 1u;
-    #pragma unroll
-    for (uint16_t i = 0u; i < CAP; ++i) {
-        fT[i] = 0.0f;
-        const uint32_t gm = m0 + uint32_t(cT.get_multidimensional_index(i)[1]);
-        lm_arr[i] = (gm < max_pair) ? gm : max_pair;
-    }
-
-    for (uint32_t kb = 0u; kb < k_blk; ++kb) {
-        auto mA = tA.slice(int32_t(kb * 128u), int32_t(m0));
-        auto mB = tB.slice(int32_t(kb * 128u), int32_t(n0));
-        op.run(mA, mB, cT);
-        #pragma unroll
-        for (uint16_t i = 0u; i < CAP; ++i) {
-            const uint64_t blk_off = uint64_t(lm_arr[i]) * k_blk + kb;
-            const float sc = unit * xsc_base[blk_off];
-            fT[i] += fma(float(cT[i]), sc, (sh_c * sc) * float(xsum_base[blk_off]));
-        }
-    }
+    fitq2_pf_nax_i8_kloop<BM, BN, SG>(tA, tB, m0, n0, args.M - 1u, k_blk, unit, sh_c, xsc_base, xsum_base, cT, fT);
 
     if constexpr (SupportUnrot) {
         if (do_unrot) {

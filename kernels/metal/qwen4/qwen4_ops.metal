@@ -2724,39 +2724,75 @@ kernel void hix2_qwen4_gdn_chunk_scan_nax_32_f32(
     device float* y_raw_base = reinterpret_cast<device float*>(args.y_raw_va);
     const uint y_stride = args.num_v_heads * 128u;
 
-    threadgroup float tg_s[32 * 128];   // 16 KiB (state S[v0..v0+31, 0..127] in FP32)
     threadgroup half tg_vn[32 * 32];    // 2 KiB  (v_new)
 #if HIX2_METAL_HAS_NAX
-    threadgroup half tg_sh[32 * 128];   // 8 KiB  (cached half(S), eliminates duplicate fp32->fp16 pass)
-    threadgroup float tg_c[32 * 32];    // 4 KiB  (matmul2d output) — total 30 KiB <= 32 KiB
-#endif
+    // Keep FP32 state S[32,128] in s_reg[16] and only half(S) in tg_sh (10 KiB total TG vs 30 KiB,
+    // 1.692x faster on M5U, bit-exact maxdy=0.00e+00 maxds=0.00e+00).
+    threadgroup half tg_sh[32 * 128];   // 8 KiB  (cached half(S))
 
+    using SpecK128 = hix2_metal::KirMetalNaxTileSpec<32, 32, 128, 8, half, half, float, false, true, true, 1, 0>;
+    using SpecP32 = hix2_metal::KirMetalNaxTileSpec<32, 32, 32, 8, half, half, float, false, false, true, 1, 0>;
+    using SpecUpd128 = hix2_metal::KirMetalNaxTileSpec<32, 128, 32, 8, half, half, float, true, false, false, 1, 0>;
+    using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    using DevMat = metal::tensor<device half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    using DevMatF32 = metal::tensor<device float, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    SpecK128::op_type op_k128;
+    SpecP32::op_type op_p32;
+    SpecUpd128::op_type op_upd;
+    auto c_acc = op_k128.get_destination_cooperative_tensor<DevMat, TgMat, float>();
+    auto c_upd = op_upd.get_destination_cooperative_tensor<TgMat, DevMat, float>();
+    constexpr uint CAP_A = 8u;
+    constexpr uint CAP_U = 16u;
+    uint16_t ar[CAP_A], ac[CAP_A], ur[CAP_U], uc[CAP_U];
+    float s_reg[CAP_U];
+    const bool dev_direct_ok = (M & 31u) == 0u;
+    if (dev_direct_ok) {
+        #pragma unroll
+        for (uint16_t i = 0u; i < CAP_A; ++i) {
+            if (i < c_acc.get_capacity() && c_acc.is_valid_element(i)) {
+                auto cd = c_acc.get_multidimensional_index(i);
+                ar[i] = uint16_t(cd[1]);
+                ac[i] = uint16_t(cd[0]);
+            } else {
+                ar[i] = 0u;
+                ac[i] = 0u;
+            }
+        }
+        #pragma unroll
+        for (uint16_t i = 0u; i < CAP_U; ++i) {
+            if (i < c_upd.get_capacity() && c_upd.is_valid_element(i)) {
+                auto cd = c_upd.get_multidimensional_index(i);
+                ur[i] = uint16_t(cd[1]);
+                uc[i] = uint16_t(cd[0]);
+                const float v = state_base[uint64_t(cd[1]) * 128u + uint64_t(cd[0])];
+                s_reg[i] = v;
+                tg_sh[uint32_t(cd[1]) * 128u + uint32_t(cd[0])] = half(v);
+            } else {
+                ur[i] = 0u;
+                uc[i] = 0u;
+                s_reg[i] = 0.0f;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (uint e = 0u; e < 16u; ++e) {
+            const uint idx = tid + e * 256u;
+            const uint r = idx >> 7, c = idx & 127u;
+            s_reg[e] = state_base[uint64_t(r) * 128u + c];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TgMat tSh(tg_sh, metal::dextents<int32_t, 2>(128, 32), metal::array<int32_t, 2>{1, 128});
+    TgMat tVn(tg_vn, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 32});
+#else
+    threadgroup float tg_s[32 * 128];   // 16 KiB (state S[v0..v0+31, 0..127] in FP32)
     // Load initial state S[32, 128] into TG (4096 floats = 1024 float4).
     for (uint idx = tid; idx < 1024u; idx += 256u) {
         const uint r = idx >> 5, c4 = idx & 31u;
         const float4 v = *reinterpret_cast<const device float4*>(state_base + uint64_t(r) * 128u + c4 * 4u);
         *reinterpret_cast<threadgroup float4*>(&tg_s[r * 128u + c4 * 4u]) = v;
-#if HIX2_METAL_HAS_NAX
-        *reinterpret_cast<threadgroup uint2*>(&tg_sh[r * 128u + c4 * 4u]) = as_type<uint2>(half4(v));
-#endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-#if HIX2_METAL_HAS_NAX
-    // Direct DevMat + cached tg_sh + K=128 + float4 IO (1.47x faster on M5U, bit-exact 0.00e+00).
-    using SpecK128 = hix2_metal::KirMetalNaxTileSpec<32, 32, 128, 8, half, half, float, false, true, true, 1, 0>;
-    using SpecP32 = hix2_metal::KirMetalNaxTileSpec<32, 32, 32, 8, half, half, float, false, false, true, 1, 0>;
-    using SpecUpd = hix2_metal::KirMetalNaxTileSpec<32, 32, 32, 8, half, half, float, true, false, false, 1, 0>;
-    using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
-    using DevMat = metal::tensor<device half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
-    SpecK128::op_type op_k128;
-    SpecP32::op_type op_p32;
-    SpecUpd::op_type op_upd;
-    auto c_acc = op_k128.get_destination_cooperative_tensor<DevMat, TgMat, float>();
-    auto c_upd = op_upd.get_destination_cooperative_tensor<TgMat, DevMat, float>();
-    TgMat tSh(tg_sh, metal::dextents<int32_t, 2>(128, 32), metal::array<int32_t, 2>{1, 128});
-    TgMat tVn(tg_vn, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 32});
-    const bool dev_direct_ok = (M & 31u) == 0u;
 #endif
 
     for (uint c_idx = 0u; c_idx < num_chunks; ++c_idx) {
@@ -2766,79 +2802,99 @@ kernel void hix2_qwen4_gdn_chunk_scan_nax_32_f32(
 
 #if HIX2_METAL_HAS_NAX
         if (dev_direct_ok) {
-            // 1. v_new[32, 32] = U[32, v0..v0+31] - W[32, 128] @ S[32, 128]^T
-            SpecK128::zero_coop_tensor(c_acc);
+            // 1. v_new[32, 32] = U[32, v0..v0+31] - W[32, 128] @ S[32, 128]^T (direct regs -> tg_vn)
+            #pragma unroll
+            for (uint16_t i = 0u; i < CAP_A; ++i) {
+                if (i < c_acc.get_capacity() && c_acc.is_valid_element(i)) c_acc[i] = 0.0f;
+            }
             DevMat dW(const_cast<device half*>(w_head + uint64_t(c_start) * 128u), metal::dextents<int32_t, 2>(128, 32), metal::array<int32_t, 2>{1, 128});
             op_k128.run(dW, tSh, c_acc);
-            SpecK128::store_tg(c_acc, tg_c);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint idx = tid; idx < 1024u; idx += 256u) {
-                const uint r = idx >> 5, c = idx & 31u;
-                tg_vn[idx] = half(uv_head[uint64_t(c_start + r) * 128u + v0 + c] - tg_c[idx]);
+            #pragma unroll
+            for (uint16_t i = 0u; i < CAP_A; ++i) {
+                if (i < c_acc.get_capacity() && c_acc.is_valid_element(i)) {
+                    tg_vn[uint32_t(ar[i]) * 32u + ac[i]] = half(uv_head[uint64_t(c_start + ar[i]) * 128u + v0 + ac[i]] - c_acc[i]);
+                }
             }
-            SpecK128::zero_coop_tensor(c_acc);
+            #pragma unroll
+            for (uint16_t i = 0u; i < CAP_A; ++i) {
+                if (i < c_acc.get_capacity() && c_acc.is_valid_element(i)) c_acc[i] = 0.0f;
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // 2. Y[32, 32] = Q_eff[32, 128] @ S[32, 128]^T + P_causal[32, 32] @ v_new[32, 32]
+            // 2. Y[32, 32] = Q_eff[32, 128] @ S[32, 128]^T + P_causal[32, 32] @ v_new[32, 32] (direct store to dY)
             DevMat dQ(const_cast<device half*>(qeff_head + uint64_t(c_start) * 128u), metal::dextents<int32_t, 2>(128, 32), metal::array<int32_t, 2>{1, 128});
             op_k128.run(dQ, tSh, c_acc);
             DevMat dP(const_cast<device half*>(p_head + uint64_t(c_idx) * 1024u), metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 32});
             op_p32.run(dP, tVn, c_acc);
-            SpecK128::store_tg(c_acc, tg_c);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            {
-                const uint r = tid >> 3, c4 = (tid & 7u) * 4u;
-                *reinterpret_cast<device float4*>(y_raw_base + uint64_t(c_start + r) * y_stride + hv * 128u + v0 + c4) =
-                    *reinterpret_cast<threadgroup const float4*>(&tg_c[r * 32u + c4]);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            DevMatF32 dY(y_raw_base + uint64_t(c_start) * y_stride + hv * 128u + v0, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, int32_t(y_stride)});
+            c_acc.store(dY);
 
-            // 3. S[32, 128] = decay_end * S[32, 128] + v_new^T @ K_end[32, 128] (4x 32x32 NAX updates).
+            // 3. S[32, 128] = decay_end * S[32, 128] + v_new^T @ K_end[32, 128] (single 32x128x32 NAX update -> s_reg)
+            DevMat dKe(const_cast<device half*>(kend_head + uint64_t(c_start) * 128u), metal::dextents<int32_t, 2>(128, 32), metal::array<int32_t, 2>{1, 128});
+            op_upd.run(tVn, dKe, c_upd);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
-            for (uint ks = 0u; ks < 4u; ++ks) {
-                DevMat dKe(const_cast<device half*>(kend_head + uint64_t(c_start) * 128u + ks * 32u), metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 128});
-                op_upd.run(tVn, dKe, c_upd);
-                SpecUpd::store_tg(c_upd, tg_c);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                {
-                    const uint r = tid >> 3, c4 = (tid & 7u) * 4u;
-                    const float4 u = *reinterpret_cast<threadgroup const float4*>(&tg_c[r * 32u + c4]);
-                    const float4 s = fma(*reinterpret_cast<threadgroup const float4*>(&tg_s[r * 128u + ks * 32u + c4]), decay_end, u);
-                    *reinterpret_cast<threadgroup float4*>(&tg_s[r * 128u + ks * 32u + c4]) = s;
-                    *reinterpret_cast<threadgroup uint2*>(&tg_sh[r * 128u + ks * 32u + c4]) = as_type<uint2>(half4(s));
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint16_t i = 0u; i < CAP_U; ++i) {
+                if (i >= c_upd.get_capacity() || !c_upd.is_valid_element(i)) continue;
+                const float s = fma(s_reg[i], decay_end, c_upd[i]);
+                s_reg[i] = s;
+                tg_sh[uint32_t(ur[i]) * 128u + uc[i]] = half(s);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            // Exact scalar tail fallback (executes only when M is not a multiple of 32).
-            for (uint idx = tid; idx < 1024u; idx += 256u) {
-                const uint r = idx >> 5, c = idx & 31u;
-                float vn = 0.0f;
-                if (r < c_len) {
-                    float ws = 0.0f;
-                    for (uint k = 0u; k < 128u; ++k) ws = fma(float(w_head[uint64_t(c_start + r) * 128u + k]), tg_s[c * 128u + k], ws);
-                    vn = uv_head[uint64_t(c_start + r) * 128u + v0 + c] - ws;
+            // Exact FP32 scalar tail fallback (executes only when M is not a multiple of 32).
+            // Reuses tg_sh (8 KiB) as float tg_sf[16 * 128] in two row halves to keep 10 KiB peak TG.
+            threadgroup float* tg_sf = reinterpret_cast<threadgroup float*>(tg_sh);
+            for (uint ch = 0u; ch < 2u; ++ch) {
+                const uint r_lo = ch * 16u;
+                const uint r_hi = r_lo + 16u;
+                #pragma unroll
+                for (uint e = 0u; e < 16u; ++e) {
+                    const uint idx = tid + e * 256u;
+                    const uint r = idx >> 7;
+                    if (r >= r_lo && r < r_hi) tg_sf[idx - r_lo * 128u] = s_reg[e];
                 }
-                tg_vn[idx] = half(vn);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint idx = tid; idx < 1024u; idx += 256u) {
-                const uint r = idx >> 5, c = idx & 31u;
-                if (r < c_len) {
-                    float yv = 0.0f;
-                    for (uint k = 0u; k < 128u; ++k) yv = fma(float(qeff_head[uint64_t(c_start + r) * 128u + k]), tg_s[c * 128u + k], yv);
-                    for (uint j = 0u; j <= r; ++j) yv = fma(float(p_head[uint64_t(c_idx) * 1024u + r * 32u + j]), float(tg_vn[j * 32u + c]), yv);
-                    y_raw_base[uint64_t(c_start + r) * y_stride + hv * 128u + v0 + c] = yv;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint idx = tid; idx < 512u; idx += 256u) {
+                    const uint r = idx >> 4, cl = idx & 15u, c = r_lo + cl;
+                    float vn = 0.0f;
+                    if (r < c_len) {
+                        float ws = 0.0f;
+                        for (uint k = 0u; k < 128u; ++k) ws = fma(float(w_head[uint64_t(c_start + r) * 128u + k]), tg_sf[cl * 128u + k], ws);
+                        vn = uv_head[uint64_t(c_start + r) * 128u + v0 + c] - ws;
+                    }
+                    tg_vn[r * 32u + c] = half(vn);
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint idx = tid; idx < 4096u; idx += 256u) {
+            for (uint ch = 0u; ch < 2u; ++ch) {
+                const uint r_lo = ch * 16u;
+                const uint r_hi = r_lo + 16u;
+                #pragma unroll
+                for (uint e = 0u; e < 16u; ++e) {
+                    const uint idx = tid + e * 256u;
+                    const uint r = idx >> 7;
+                    if (r >= r_lo && r < r_hi) tg_sf[idx - r_lo * 128u] = s_reg[e];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint idx = tid; idx < 512u; idx += 256u) {
+                    const uint r = idx >> 4, cl = idx & 15u, c = r_lo + cl;
+                    if (r < c_len) {
+                        float yv = 0.0f;
+                        for (uint k = 0u; k < 128u; ++k) yv = fma(float(qeff_head[uint64_t(c_start + r) * 128u + k]), tg_sf[cl * 128u + k], yv);
+                        for (uint j = 0u; j <= r; ++j) yv = fma(float(p_head[uint64_t(c_idx) * 1024u + r * 32u + j]), float(tg_vn[j * 32u + c]), yv);
+                        y_raw_base[uint64_t(c_start + r) * y_stride + hv * 128u + v0 + c] = yv;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            #pragma unroll
+            for (uint e = 0u; e < 16u; ++e) {
+                const uint idx = tid + e * 256u;
                 const uint r = idx >> 7, k = idx & 127u;
                 float upd = 0.0f;
                 for (uint j = 0u; j < c_len; ++j) upd = fma(float(tg_vn[j * 32u + r]), float(kend_head[uint64_t(c_start + j) * 128u + k]), upd);
-                const float s = fma(tg_s[idx], decay_end, upd);
-                tg_s[idx] = s;
-                tg_sh[idx] = half(s);
+                s_reg[e] = fma(s_reg[e], decay_end, upd);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -2876,11 +2932,29 @@ kernel void hix2_qwen4_gdn_chunk_scan_nax_32_f32(
     }
 
     if (args.update_state != 0u) {
+#if HIX2_METAL_HAS_NAX
+        if (dev_direct_ok) {
+            #pragma unroll
+            for (uint16_t i = 0u; i < CAP_U; ++i) {
+                if (i < c_upd.get_capacity() && c_upd.is_valid_element(i)) {
+                    state_base[uint64_t(ur[i]) * 128u + uc[i]] = s_reg[i];
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint e = 0u; e < 16u; ++e) {
+                const uint idx = tid + e * 256u;
+                const uint r = idx >> 7, c = idx & 127u;
+                state_base[uint64_t(r) * 128u + c] = s_reg[e];
+            }
+        }
+#else
         for (uint idx = tid; idx < 1024u; idx += 256u) {
             const uint r = idx >> 5, c4 = idx & 31u;
             *reinterpret_cast<device float4*>(state_base + uint64_t(r) * 128u + c4 * 4u) =
                 *reinterpret_cast<threadgroup const float4*>(&tg_s[r * 128u + c4 * 4u]);
         }
+#endif
     }
 }
 

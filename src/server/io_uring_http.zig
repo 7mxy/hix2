@@ -169,6 +169,9 @@ pub const ServerConfig = struct {
     /// Opt-in when a downstream consumer/router reads `SamplingParams.prompt_cache_key_hash`.
     /// Stays `false` by default so unconsumed `prompt_cache_key` fails closed with HTTP 501.
     accept_prompt_cache_key: bool = false,
+    /// Optional real PD compatibility metadata advertised by `GET /health`.
+    /// Unset fields are omitted rather than fabricated.
+    pd_health_caps: api.PdHealthCapabilities = .{},
     log_requests: bool = !builtin.is_test,
 
     pub fn validate(self: ServerConfig) !ServerConfig {
@@ -682,6 +685,7 @@ pub const IoUringHttpServer = struct {
     /// Opt-in when a downstream consumer/router reads `SamplingParams.prompt_cache_key_hash`.
     /// Stays `false` by default so unconsumed `prompt_cache_key` fails closed with HTTP 501.
     accept_prompt_cache_key: bool = false,
+    pd_health_caps: api.PdHealthCapabilities = .{},
     log_requests: bool = !builtin.is_test,
 
     pub fn init(
@@ -865,6 +869,7 @@ pub const IoUringHttpServer = struct {
             .ace_music_pipe = sc.ace_music_pipe,
             .vocab_mask_hook = sc.vocab_mask_hook,
             .accept_prompt_cache_key = sc.accept_prompt_cache_key,
+            .pd_health_caps = sc.pd_health_caps,
             .log_requests = sc.log_requests,
         };
     }
@@ -1597,7 +1602,19 @@ pub const IoUringHttpServer = struct {
 
         switch (req.route) {
             .health => {
-                const body = try api.formatHealthJson(self.allocator);
+                var pd_caps = self.pd_health_caps;
+                if (pd_caps.quant_kind == null) {
+                    pd_caps.quant_kind = @backingInt(self.model_info.quant_format);
+                }
+                if (pd_caps.model_id == null and self.served_model_name.len > 0) {
+                    pd_caps.model_id = self.served_model_name;
+                }
+                const body = try api.formatHealthJsonWithPdCapabilities(
+                    self.allocator,
+                    self.model_info.max_seq_len,
+                    self.model_info.supports_vision,
+                    pd_caps,
+                );
                 defer self.allocator.free(body);
                 const resp = try formatHttpJsonResponse(self.allocator, "200 OK", body, parsed.keep_alive);
                 defer self.allocator.free(resp);

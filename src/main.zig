@@ -345,6 +345,102 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (cli.command == .router) {
+        const router_wire = @import("router/http_wire.zig");
+        const router_server = @import("router/server.zig");
+        var specs: [cli_args.MAX_ROUTER_WORKERS]router_wire.WorkerSpec = undefined;
+        for (cli.router_workers[0..cli.router_worker_count], 0..) |raw_w, i| {
+            specs[i] = try router_wire.parseWorkerSpec(raw_w);
+        }
+        var srv = try router_server.RouterServer.init(allocator, io, .{
+            .host = cli.serve_host,
+            .port = cli.serve_port,
+            .workers = specs[0..cli.router_worker_count],
+            .pd_threshold_tokens = cli.router_pd_threshold_tokens,
+        });
+        defer srv.deinit();
+        try out.print(
+            "[hix2-router] listening on http://{s}:{d} workers={d} pd_threshold_tokens={d}\n",
+            .{ cli.serve_host, srv.bound_port, cli.router_worker_count, cli.router_pd_threshold_tokens },
+        );
+        try out.flush();
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var watcher_done = std.atomic.Value(bool).init(false);
+        const StopWatcher = struct {
+            srv: *router_server.RouterServer,
+            stop_flag: *std.atomic.Value(bool),
+            done: *std.atomic.Value(bool),
+            io: std.Io,
+
+            fn run(ctx: *@This()) void {
+                while (!ctx.done.load(.acquire)) {
+                    if (ctx.stop_flag.load(.acquire)) {
+                        ctx.srv.wakeStop(ctx.stop_flag);
+                        return;
+                    }
+                    std.Io.sleep(ctx.io, .fromMilliseconds(25), .awake) catch return;
+                }
+            }
+        };
+        if (comptime @import("builtin").os.tag == .windows) {
+            const WinCtrl = struct {
+                var flag: ?*std.atomic.Value(bool) = null;
+                extern "kernel32" fn SetConsoleCtrlHandler(
+                    HandlerRoutine: ?*const fn (ctrl_type: u32) callconv(.winapi) i32,
+                    Add: i32,
+                ) callconv(.winapi) i32;
+                fn handle(_: u32) callconv(.winapi) i32 {
+                    if (flag) |f| f.store(true, .release);
+                    return 1;
+                }
+            };
+            WinCtrl.flag = &stop_flag;
+            defer WinCtrl.flag = null;
+            _ = WinCtrl.SetConsoleCtrlHandler(WinCtrl.handle, 1);
+            defer _ = WinCtrl.SetConsoleCtrlHandler(WinCtrl.handle, 0);
+            var wctx = StopWatcher{ .srv = &srv, .stop_flag = &stop_flag, .done = &watcher_done, .io = io };
+            const wthr = try std.Thread.spawn(.{}, StopWatcher.run, .{&wctx});
+            defer {
+                watcher_done.store(true, .release);
+                wthr.join();
+            }
+            try srv.run(&stop_flag);
+            return;
+        }
+        const StopSig = struct {
+            var flag: ?*std.atomic.Value(bool) = null;
+            fn handle(_: std.posix.SIG) callconv(.c) void {
+                if (flag) |f| f.store(true, .release);
+            }
+        };
+        StopSig.flag = &stop_flag;
+        defer StopSig.flag = null;
+        const sa = std.posix.Sigaction{
+            .handler = .{ .handler = StopSig.handle },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        const sa_dfl = std.posix.Sigaction{
+            .handler = .{ .handler = std.posix.SIG.DFL },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
+        defer {
+            std.posix.sigaction(std.posix.SIG.INT, &sa_dfl, null);
+            std.posix.sigaction(std.posix.SIG.TERM, &sa_dfl, null);
+        }
+        var wctx = StopWatcher{ .srv = &srv, .stop_flag = &stop_flag, .done = &watcher_done, .io = io };
+        const wthr = try std.Thread.spawn(.{}, StopWatcher.run, .{&wctx});
+        defer {
+            watcher_done.store(true, .release);
+            wthr.join();
+        }
+        try srv.run(&stop_flag);
+        return;
+    }
+
     if (cli.command == .music) {
         const ace_music = @import("model/ace_music/mod.zig");
         const dit = @import("model/dit/mod.zig");

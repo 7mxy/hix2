@@ -16,9 +16,12 @@ const ppl = @import("../model/lfm3/ppl.zig");
 const cli_quality = @import("quality.zig");
 const cli_init_config = @import("init_config.zig");
 
+pub const MAX_ROUTER_WORKERS: usize = 64;
+
 pub const Command = enum {
     help,
     serve,
+    router,
     pack,
     @"test",
     bench,
@@ -101,6 +104,11 @@ pub const CliConfig = struct {
     init_config_model_profile: ?cli_init_config.ModelProfile = null,
     init_config_write: bool = false,
     init_config_force: bool = false,
+
+    // router
+    router_workers: [MAX_ROUTER_WORKERS][]const u8 = @splat(""),
+    router_worker_count: usize = 0,
+    router_pd_threshold_tokens: u64 = 32_768,
 
     // Media generation (music)
     music_model_dir: ?[]const u8 = null,
@@ -624,6 +632,7 @@ fn applyBenchSuite(c: *CliConfig, name: []const u8) bool {
 
 fn parseCommandToken(s: []const u8) ?Command {
     if (std.mem.eql(u8, s, "serve")) return .serve;
+    if (std.mem.eql(u8, s, "router")) return .router;
     if (std.mem.eql(u8, s, "pack")) return .pack;
     if (std.mem.eql(u8, s, "test")) return .@"test";
     if (std.mem.eql(u8, s, "bench")) return .bench;
@@ -1037,7 +1046,7 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
     }
 
     c.command = parseCommandToken(first) orelse {
-        try out.print("Unknown command: '{s}' (expected serve, pack, test, bench, quality, init-config, music, or video; use --help)\n", .{first});
+        try out.print("Unknown command: '{s}' (expected serve, router, pack, test, bench, quality, init-config, music, or video; use --help)\n", .{first});
         return error.InvalidArgs;
     };
 
@@ -1062,6 +1071,31 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                     c.pack_out_path = arg;
                 } else {
                     try out.print("Unexpected pack argument: {s}\n", .{arg});
+                    return error.InvalidArgs;
+                }
+            },
+            .router => {
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--host")) {
+                    c.serve_host = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--port")) {
+                    const raw_port = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    c.serve_port = std.fmt.parseInt(u16, raw_port, 10) catch return error.InvalidArgs;
+                } else if (std.mem.eql(u8, sp.flag, "--worker")) {
+                    if (c.router_worker_count >= MAX_ROUTER_WORKERS) {
+                        try out.print("Error: too many --worker entries (max {d})\n", .{MAX_ROUTER_WORKERS});
+                        return error.InvalidArgs;
+                    }
+                    c.router_workers[c.router_worker_count] = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    c.router_worker_count += 1;
+                } else if (std.mem.eql(u8, sp.flag, "--pd-threshold-tokens")) {
+                    const raw_thr = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    c.router_pd_threshold_tokens = std.fmt.parseInt(u64, raw_thr, 10) catch return error.InvalidArgs;
+                } else if (std.mem.startsWith(u8, arg, "-")) {
+                    try out.print("Unknown router option: {s} (use hix2 router --help)\n", .{arg});
+                    return error.InvalidArgs;
+                } else {
+                    try out.print("Unexpected positional argument for router: {s}\n", .{arg});
                     return error.InvalidArgs;
                 }
             },
@@ -1318,6 +1352,19 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
 
     switch (c.command) {
         .help, .serve => {},
+        .router => {
+            if (c.router_worker_count == 0) {
+                try out.print("Error: 'hix2 router' requires at least one --worker <both|prefill|decode>=<url> (use hix2 router --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            const router_wire = @import("../router/http_wire.zig");
+            for (c.router_workers[0..c.router_worker_count]) |raw_w| {
+                _ = router_wire.parseWorkerSpec(raw_w) catch {
+                    try out.print("Error: invalid --worker '{s}' (expected <both|prefill|decode>=http://<host>:<port>)\n", .{raw_w});
+                    return error.InvalidArgs;
+                };
+            }
+        },
         .@"init-config" => {
             const tgt = c.init_config_target orelse {
                 try out.print("Error: 'hix2 init-config' requires <omp|freehand|pi|opencode> (use hix2 init-config --help)\n", .{});
@@ -1412,6 +1459,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\
             \\Usage:
             \\  hix2 serve [<model>] [options]       Start OpenAI + Anthropic io_uring HTTP/SSE server
+            \\  hix2 router [options]                Start cache-aware + selective PD HTTP/SSE router
             \\  hix2 pack <model-dir> [out.hix2pack] Repack safetensors dir into 128 B-aligned .hix2pack
             \\  hix2 test <suite...> [options]       Run validation & parity suites
             \\  hix2 bench <suite...> [options]      Run throughput & latency benchmarks
@@ -1425,6 +1473,18 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\
             \\Run 'hix2 <command> --help' for command-specific options.
             \\Environment variables: HIX2_MODEL, HIX2_HOST, HIX2_PORT, HIX2_GPUS, HIX2_HSACO_DIR, HF_HUB_OFFLINE, HF_HOME, HF_TOKEN, HF_ENDPOINT.
+            \\
+        , .{}),
+        .router => try out.print(
+            \\Usage: hix2 router --worker <role>=<url> [--worker ...] [options]
+            \\
+            \\Options:
+            \\  --host <ip>                       Listen IP (default: 0.0.0.0)
+            \\  --port <port>                     Listen port (default: 8000)
+            \\  --worker <both|prefill|decode>=http://<host>:<port>
+            \\                                    Register an upstream worker (repeatable; max 64)
+            \\  --pd-threshold-tokens <N>         Cold prompt threshold for PD offload (default: 32768)
+            \\  -h, --help                        Show this help message
             \\
         , .{}),
         .serve => try out.print(
@@ -1714,6 +1774,46 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try applyArgs(&c, &it, &dw);
         try std.testing.expectEqual(Command.help, c.command);
         try std.testing.expect(c.show_help);
+    }
+
+    // router parses host, port, repeated workers, and PD threshold
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "router",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8090",
+            "--worker",
+            "prefill=http://127.0.0.1:8001",
+            "--worker",
+            "decode=http://127.0.0.1:8002",
+            "--pd-threshold-tokens",
+            "65536",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.router, c.command);
+        try std.testing.expectEqualStrings("127.0.0.1", c.serve_host);
+        try std.testing.expectEqual(@as(u16, 8090), c.serve_port);
+        try std.testing.expectEqual(@as(usize, 2), c.router_worker_count);
+        try std.testing.expectEqualStrings("prefill=http://127.0.0.1:8001", c.router_workers[0]);
+        try std.testing.expectEqualStrings("decode=http://127.0.0.1:8002", c.router_workers[1]);
+        try std.testing.expectEqual(@as(u64, 65_536), c.router_pd_threshold_tokens);
+    }
+
+    // router rejects missing workers and invalid worker URLs
+    {
+        var c1 = CliConfig{};
+        const argv1 = [_][]const u8{"router"};
+        var it1 = SliceArgIter{ .items = &argv1 };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c1, &it1, &dw));
+
+        var c2 = CliConfig{};
+        const argv2 = [_][]const u8{ "router", "--worker", "bad=ftp://127.0.0.1:8001" };
+        var it2 = SliceArgIter{ .items = &argv2 };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c2, &it2, &dw));
     }
 
     // serve with positional model + minimal flags

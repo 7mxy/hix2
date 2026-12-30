@@ -4313,6 +4313,15 @@ pub fn build(b: *std.Build) void {
     });
     pd_registry_tests.use_llvm = true;
     test_step.dependOn(&b.addRunArtifact(pd_registry_tests).step);
+    const router_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/router_test_entry.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    router_tests.use_llvm = true;
+    test_step.dependOn(&b.addRunArtifact(router_tests).step);
     const main_test_step = b.step("main-test", "Run host main unit tests");
     main_test_step.dependOn(&b.addRunArtifact(main_tests).step);
     if (target.result.os.tag == .linux) {

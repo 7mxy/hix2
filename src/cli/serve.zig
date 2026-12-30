@@ -290,6 +290,37 @@ fn serveHttpLoop(
     try srv.run(&stop_flag);
 }
 
+fn buildPdHealthCaps(c: anytype, quant_format: ?model_config.QuantFormat, kv_dtype_opt: ?u16) @import("../server/openai_anthropic.zig").PdHealthCapabilities {
+    const T = switch (@typeInfo(@TypeOf(c))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(c),
+    };
+    var steer_salt: ?[16]u8 = @splat(0);
+    if (comptime @hasField(T, "steer_file")) {
+        if (c.steer_file != null) {
+            // Never hash the steering filename (`c.steer_file`) — different files
+            // can share a path and omitted alpha resolves from file contents.
+            // Leave null until wired to the loaded runtime's `cacheSalt`.
+            steer_salt = null;
+        }
+    }
+
+    const tp_raw: usize = if (comptime @hasField(T, "tp_world"))
+        @as(usize, @intCast(c.tp_world))
+    else
+        1;
+    // Leave `model_fingerprint` null until a full-content checkpoint digest is
+    // available (never emit a partial-header hash that can collide across
+    // same-layout checkpoints with different weights).
+    return .{
+        .model_fingerprint = null,
+        .quant_kind = if (quant_format) |qf| @backingInt(qf) else null,
+        .kv_dtype = kv_dtype_opt,
+        .tp_size = @intCast(@min(@max(@as(usize, 1), tp_raw), std.math.maxInt(u16))),
+        .steer_salt = steer_salt,
+    };
+}
+
 fn makeServerConfig(c: anytype, image_token_id: u32) io_uring_http.ServerConfig {
     return .{
         .max_conns = io_uring_http.MAX_CONNS,
@@ -299,6 +330,7 @@ fn makeServerConfig(c: anytype, image_token_id: u32) io_uring_http.ServerConfig 
         .chat_template = c.active_model_cfg.chat_template,
         .default_eos_id = c.default_eos_id,
         .image_token_id = image_token_id,
+        .pd_health_caps = buildPdHealthCaps(c, null, null),
     };
 }
 
@@ -359,6 +391,7 @@ fn serveHttpWithModel(
     defer autotuner.deinit();
 
     var srv_cfg = makeServerConfig(c, image_token_id);
+    srv_cfg.pd_health_caps = buildPdHealthCaps(c, eng.backend().modelInfo().quant_format, null);
     var opt_sampler: ?telemetry.GpuTelemetrySampler = null;
     defer if (opt_sampler) |*s| s.deinit();
     if (c.run_test_server or c.run_serve) {
@@ -2763,7 +2796,8 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     );
 
     if (opts.run_serve) {
-        const srv_cfg = makeServerConfig(opts, rt.cfg.image_token_id);
+        var srv_cfg = makeServerConfig(opts, rt.cfg.image_token_id);
+        srv_cfg.pd_health_caps = buildPdHealthCaps(opts, eng.asBackend().modelInfo().quant_format, @intFromBool(kv_i8));
         try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, eng.asBackend(), &tok, srv_cfg, out);
     }
 }

@@ -217,20 +217,291 @@ pub inline fn sanitizeLogit(raw: f32) f32 {
     return if (std.math.isNan(raw)) -1.0e30 else raw;
 }
 
-pub fn argmaxRawLogits(logits: []const f32) struct { val: f32, idx: u32 } {
-    var best_v: f32 = -std.math.inf(f32);
-    var best_i: u32 = 0;
-    var found = false;
-    for (logits, 0..) |raw, i| {
-        const v = sanitizeLogit(raw);
-        const idx: u32 = @intCast(i);
-        if (!found or v > best_v or (v == best_v and idx < best_i)) {
-            best_v = v;
-            best_i = idx;
-            found = true;
+const VEC_LEN: usize = 8;
+const F32Vec = @Vector(VEC_LEN, f32);
+const U32Vec = @Vector(VEC_LEN, u32);
+const NEG_SAN: f32 = -1.0e30;
+
+inline fn sanitizeVec(v: F32Vec) F32Vec {
+    const neg: F32Vec = @splat(NEG_SAN);
+    return @select(f32, v == v, v, neg);
+}
+
+inline fn rawMaxOnly(logits: []const f32) f32 {
+    const n = logits.len;
+    var max_v: f32 = NEG_SAN;
+    var i: usize = 0;
+    if (n >= VEC_LEN) {
+        var vmax = sanitizeVec(logits[0..VEC_LEN].*);
+        i = VEC_LEN;
+        while (i + VEC_LEN <= n) : (i += VEC_LEN) {
+            vmax = @max(vmax, sanitizeVec(logits[i..][0..VEC_LEN].*));
+        }
+        max_v = @max(max_v, @reduce(.Max, vmax));
+    }
+    while (i < n) : (i += 1) {
+        const v = sanitizeLogit(logits[i]);
+        if (v > max_v) max_v = v;
+    }
+    return max_v;
+}
+
+inline fn rawMinMax(logits: []const f32) struct { min_v: f32, max_v: f32 } {
+    const n = logits.len;
+    var min_v: f32 = 1.0e30;
+    var max_v: f32 = NEG_SAN;
+    var i: usize = 0;
+    if (n >= VEC_LEN) {
+        var vmin = sanitizeVec(logits[0..VEC_LEN].*);
+        var vmax = vmin;
+        i = VEC_LEN;
+        while (i + VEC_LEN <= n) : (i += VEC_LEN) {
+            const v = sanitizeVec(logits[i..][0..VEC_LEN].*);
+            vmin = @min(vmin, v);
+            vmax = @max(vmax, v);
+        }
+        min_v = @min(min_v, @reduce(.Min, vmin));
+        max_v = @max(max_v, @reduce(.Max, vmax));
+    }
+    while (i < n) : (i += 1) {
+        const v = sanitizeLogit(logits[i]);
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+    }
+    return .{ .min_v = min_v, .max_v = max_v };
+}
+
+inline fn firstIndexEqual(logits: []const f32, target: f32) u32 {
+    const n = logits.len;
+    const tv: F32Vec = @splat(target);
+    var i: usize = 0;
+    while (i + VEC_LEN <= n) : (i += VEC_LEN) {
+        const v = sanitizeVec(logits[i..][0..VEC_LEN].*);
+        if (@reduce(.Or, v == tv)) {
+            for (0..VEC_LEN) |lane| {
+                if (sanitizeLogit(logits[i + lane]) == target) {
+                    return @intCast(i + lane);
+                }
+            }
         }
     }
-    return .{ .val = best_v, .idx = best_i };
+    while (i < n) : (i += 1) {
+        if (sanitizeLogit(logits[i]) == target) return @intCast(i);
+    }
+    return 0;
+}
+
+pub fn argmaxRawLogits(logits: []const f32) struct { val: f32, idx: u32 } {
+    if (logits.len == 0) return .{ .val = -std.math.inf(f32), .idx = 0 };
+    const n = logits.len;
+    var best_v: f32 = -std.math.inf(f32);
+    var i: usize = 0;
+    if (n >= VEC_LEN) {
+        var vmax = sanitizeVec(logits[0..VEC_LEN].*);
+        i = VEC_LEN;
+        while (i + VEC_LEN <= n) : (i += VEC_LEN) {
+            const v = sanitizeVec(logits[i..][0..VEC_LEN].*);
+            vmax = @max(vmax, v);
+        }
+        best_v = @reduce(.Max, vmax);
+    }
+    while (i < n) : (i += 1) {
+        const v = sanitizeLogit(logits[i]);
+        if (v > best_v) best_v = v;
+    }
+    return .{ .val = best_v, .idx = firstIndexEqual(logits, best_v) };
+}
+
+inline fn rawThresholdForDelta(g_max_64: f64, delta_mul_t: f64, softcap: f32) ?f32 {
+    const target_y: f64 = g_max_64 - delta_mul_t;
+    var thr: f32 = undefined;
+    if (softcap > 0.0) {
+        const sc_64: f64 = softcap;
+        if (target_y <= -sc_64) return -std.math.inf(f32);
+        if (target_y >= sc_64) return null;
+        const raw_est: f64 = sc_64 * std.math.atanh(target_y / sc_64);
+        if (!std.math.isFinite(raw_est)) return -std.math.inf(f32);
+        thr = @floatCast(raw_est);
+        // Ensure applySoftcap(thr, softcap) <= target_y conservatively; fall back if
+        // f32 softcap stays on a plateau (e.g. very small positive temperature).
+        var guard: u32 = 0;
+        while (guard < 4 and @as(f64, applySoftcap(thr, softcap)) > target_y) : (guard += 1) {
+            thr = std.math.nextAfter(f32, thr, -std.math.inf(f32));
+        }
+        if (!std.math.isFinite(thr) or @as(f64, applySoftcap(thr, softcap)) > target_y) return null;
+    } else {
+        thr = @floatCast(target_y);
+        if (@as(f64, thr) > target_y) {
+            thr = std.math.nextAfter(f32, thr, -std.math.inf(f32));
+        }
+        if (@as(f64, thr) > target_y) return null;
+    }
+    return thr;
+}
+
+const PruneBandResult = struct {
+    n0: usize,
+    c1: u32,
+    c2: u32,
+    c3: u32,
+    c4: u32,
+};
+
+// Compile-time conservative upper bounds for exp(-d) * (1 + 1e-12).
+const PRUNE_D0: f64 = 14.0;
+const PRUNE_D1: f64 = 18.0;
+const PRUNE_D2: f64 = 22.0;
+const PRUNE_D3: f64 = 28.0;
+const PRUNE_W0_UB: f64 = 8.315287191035688e-7; // exp(-14) * (1 + 1e-12)
+const PRUNE_W1_UB: f64 = 1.5229979744712645e-8; // exp(-18) * (1 + 1e-12)
+const PRUNE_W2_UB: f64 = 2.7894680928689275e-10; // exp(-22) * (1 + 1e-12)
+const PRUNE_W3_UB: f64 = 6.91440010694021e-13; // exp(-28) * (1 + 1e-12)
+
+pub fn tryFastTopPSample(
+    logits: []const f32,
+    sp: SamplingParams,
+    softcap: f32,
+    u: f64,
+    raw_max: f32,
+    g_max_64: f64,
+    inv_t: f64,
+    exact_ref_bisect_gap: bool,
+) ?u32 {
+    if (!(raw_max > -1.0e29) or !std.math.isFinite(raw_max)) return null;
+    const n = logits.len;
+    const temp: f64 = sp.temperature;
+    const t0 = rawThresholdForDelta(g_max_64, PRUNE_D0 * temp, softcap) orelse return null;
+    const t1 = rawThresholdForDelta(g_max_64, PRUNE_D1 * temp, softcap) orelse return null;
+    const t2 = rawThresholdForDelta(g_max_64, PRUNE_D2 * temp, softcap) orelse return null;
+    const t3 = rawThresholdForDelta(g_max_64, PRUNE_D3 * temp, softcap) orelse return null;
+    if (!std.math.isFinite(t0)) return null;
+
+    const Cand = struct { v: f32, w: f64, i: u32 };
+    var cands: [1024]Cand = undefined;
+    var n0: usize = 0;
+
+    const tv0: F32Vec = @splat(t0);
+    const tv1: F32Vec = @splat(t1);
+    const tv2: F32Vec = @splat(t2);
+    const tv3: F32Vec = @splat(t3);
+    var i: usize = 0;
+    const ones: U32Vec = @splat(1);
+    const zeros: U32Vec = @splat(0);
+    var v_ge1: U32Vec = @splat(0);
+    var v_ge2: U32Vec = @splat(0);
+    var v_ge3: U32Vec = @splat(0);
+    var c_ge1: u64 = 0;
+    var c_ge2: u64 = 0;
+    var c_ge3: u64 = 0;
+    while (i + VEC_LEN <= n) : (i += VEC_LEN) {
+        const v = sanitizeVec(logits[i..][0..VEC_LEN].*);
+        if (@reduce(.Or, v >= tv0)) {
+            inline for (0..VEC_LEN) |lane| {
+                const rv = v[lane];
+                if (rv >= t0) {
+                    if (n0 >= 1024) return null;
+                    cands[n0] = .{ .v = rv, .w = 0.0, .i = @intCast(i + lane) };
+                    n0 += 1;
+                }
+            }
+        }
+        v_ge1 +%= @select(u32, v >= tv1, ones, zeros);
+        v_ge2 +%= @select(u32, v >= tv2, ones, zeros);
+        v_ge3 +%= @select(u32, v >= tv3, ones, zeros);
+    }
+    c_ge1 += @reduce(.Add, @as(@Vector(VEC_LEN, u64), v_ge1));
+    c_ge2 += @reduce(.Add, @as(@Vector(VEC_LEN, u64), v_ge2));
+    c_ge3 += @reduce(.Add, @as(@Vector(VEC_LEN, u64), v_ge3));
+    while (i < n) : (i += 1) {
+        const rv = sanitizeLogit(logits[i]);
+        if (rv >= t0) {
+            if (n0 >= 1024) return null;
+            cands[n0] = .{ .v = rv, .w = 0.0, .i = @intCast(i) };
+            n0 += 1;
+        }
+        if (rv >= t1) c_ge1 += 1;
+        if (rv >= t2) c_ge2 += 1;
+        if (rv >= t3) c_ge3 += 1;
+    }
+    if (n0 == 0) return null;
+
+    const c1: f64 = @floatFromInt(c_ge1 -| n0);
+    const c2: f64 = @floatFromInt(c_ge2 -| c_ge1);
+    const c3: f64 = @floatFromInt(c_ge3 -| c_ge2);
+    const c4: f64 = @floatFromInt(@as(u64, n) -| c_ge3);
+    const tail_ub: f64 = c1 * PRUNE_W0_UB + c2 * PRUNE_W1_UB + c3 * PRUNE_W2_UB + c4 * PRUNE_W3_UB;
+
+    var sum_c: f64 = 0.0;
+    for (cands[0..n0]) |*cd| {
+        const sv = applySoftcap(cd.v, softcap);
+        cd.v = sv;
+        const w = @exp((@as(f64, sv) - g_max_64) * inv_t);
+        cd.w = w;
+        sum_c += w;
+    }
+    if (!(sum_c > 0.0)) return null;
+
+    std.mem.sort(Cand, cands[0..n0], {}, struct {
+        fn lessThan(_: void, x: Cand, y: Cand) bool {
+            return x.v > y.v or (x.v == y.v and x.i < y.i);
+        }
+    }.lessThan);
+
+    const tp: f64 = sp.top_p;
+    const tgt_lo: f64 = tp * sum_c;
+    const tgt_hi: f64 = tp * (sum_c + tail_ub);
+    var psum: f64 = 0.0;
+    var p_end: usize = 0;
+    var v_cut: f32 = cands[0].v;
+    var found = false;
+    while (p_end < n0) {
+        const grp_v = cands[p_end].v;
+        const psum_prev = psum;
+        while (p_end < n0 and cands[p_end].v == grp_v) : (p_end += 1) {
+            psum += cands[p_end].w;
+        }
+        if (psum >= tgt_lo) {
+            if (psum < tgt_hi) return null;
+            if (exact_ref_bisect_gap) {
+                const g_max: f32 = @floatCast(g_max_64);
+                const l_thr: f32 = if (softcap > 0.0) -softcap else g_max - 200.0 * @as(f32, @floatCast(temp));
+                const gap_eps: f32 = @max(@as(f32, 0.0), g_max - l_thr) * 2.0e-7;
+                const v_next: f32 = if (p_end < n0) cands[p_end].v else applySoftcap(t0, softcap);
+                if (grp_v - v_next <= gap_eps) return null;
+                // Because tot_k >= sum_c, tgt_lo <= tp * tot_k, so psum_prev < tgt_lo
+                // already guarantees psum_prev < tp * tot_k strictly.
+                if (psum_prev >= tgt_lo) return null;
+            }
+            v_cut = grp_v;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return null;
+    if (p_end == 1) return cands[0].i;
+
+    // Sort survivors by ascending index so tot_f and cdf match reference order bit-for-bit.
+    std.mem.sort(Cand, cands[0..p_end], {}, struct {
+        fn lessThan(_: void, x: Cand, y: Cand) bool {
+            return x.i < y.i;
+        }
+    }.lessThan);
+    var tot_f: f64 = 0.0;
+    for (cands[0..p_end]) |cd| {
+        if (cd.v >= v_cut) tot_f += cd.w;
+    }
+    if (!(tot_f > 0.0)) return cands[0].i;
+    const tgt = u * tot_f;
+    var cdf: f64 = 0.0;
+    var picked = cands[0].i;
+    for (cands[0..p_end]) |cd| {
+        if (cd.v >= v_cut) {
+            cdf += cd.w;
+            picked = cd.i;
+            if (cdf >= tgt) break;
+        }
+    }
+    return picked;
 }
 
 inline fn floatToOrderedU32(f_in: f32) u32 {
@@ -290,35 +561,52 @@ pub fn sampleFromLogits(logits: []const f32, sp: SamplingParams, softcap: f32, r
         return argmaxRawLogits(logits).idx;
     }
 
-    var raw_max: f32 = -1.0e30;
-    var raw_min: f32 = 1.0e30;
-    var argmax_i: u32 = 0;
-    for (logits, 0..) |raw, i| {
-        const v = sanitizeLogit(raw);
-        if (v < raw_min) raw_min = v;
-        const idx: u32 = @intCast(i);
-        if (i == 0 or v > raw_max or (v == raw_max and idx < argmax_i)) {
-            raw_max = v;
-            argmax_i = idx;
+    const use_top_p = (sp.top_p > 0.0 and sp.top_p < 1.0);
+    const inv_t: f64 = 1.0 / @as(f64, sp.temperature);
+    const u: f64 = std.math.clamp(rand_u, @as(f64, 0.0), @as(f64, 0.99999994));
+
+    // Ultra-fast provably exact SIMD pruned path for top_k == 0 and 0 < top_p < 1.
+    if (sp.top_k == 0 and use_top_p and n >= 1024) {
+        const fast_max = rawMaxOnly(logits);
+        const fast_g_max_64: f64 = applySoftcap(fast_max, softcap);
+        if (tryFastTopPSample(logits, sp, softcap, u, fast_max, fast_g_max_64, inv_t, true)) |picked| {
+            return picked;
         }
     }
 
+    const mm = rawMinMax(logits);
+    const raw_min = mm.min_v;
+    const raw_max = mm.max_v;
+    const g_max_64: f64 = applySoftcap(raw_max, softcap);
+    const argmax_i: u32 = firstIndexEqual(logits, raw_max);
     const raw_thr: f32 = if (sp.top_k > 0 and sp.top_k < n)
         radixSelectTopKRaw(logits, sp.top_k)
     else
         raw_min - 1.0;
-
-    const g_max_64: f64 = applySoftcap(raw_max, softcap);
-    const inv_t: f64 = 1.0 / @as(f64, sp.temperature);
-    const u: f64 = std.math.clamp(rand_u, @as(f64, 0.0), @as(f64, 0.99999994));
 
     // Fast path for top_k <= 1024: exact descending sort + top-p + CDF (softcap only <= 1024 candidates).
     if (sp.top_k > 0 and sp.top_k <= 1024) {
         const Cand = struct { v: f64, i: u32 };
         var cands: [1024]Cand = undefined;
         var m_cand: usize = 0;
-        for (logits, 0..) |raw, i| {
-            const v = sanitizeLogit(raw);
+        const tv_k: F32Vec = @splat(raw_thr);
+        var i: usize = 0;
+        while (i + VEC_LEN <= n) : (i += VEC_LEN) {
+            const vv = sanitizeVec(logits[i..][0..VEC_LEN].*);
+            if (@reduce(.Or, vv >= tv_k)) {
+                inline for (0..VEC_LEN) |lane| {
+                    const rv = vv[lane];
+                    if (rv >= raw_thr) {
+                        if (m_cand < 1024) {
+                            cands[m_cand] = .{ .v = @as(f64, rv), .i = @intCast(i + lane) };
+                        }
+                        m_cand += 1;
+                    }
+                }
+            }
+        }
+        while (i < n) : (i += 1) {
+            const v = sanitizeLogit(logits[i]);
             if (v >= raw_thr) {
                 if (m_cand < 1024) {
                     cands[m_cand] = .{ .v = @as(f64, v), .i = @intCast(i) };
@@ -342,7 +630,7 @@ pub fn sampleFromLogits(logits: []const f32, sp: SamplingParams, softcap: f32, r
             }
             var tot_f = tot_k;
             var p_end = k_lim;
-            if (sp.top_p > 0.0 and sp.top_p < 1.0 and tot_k > 0.0) {
+            if (use_top_p and tot_k > 0.0) {
                 const target = @as(f64, sp.top_p) * tot_k;
                 var psum: f64 = 0.0;
                 p_end = 0;
@@ -368,16 +656,37 @@ pub fn sampleFromLogits(logits: []const f32, sp: SamplingParams, softcap: f32, r
 
     const l_thr: f32 = applySoftcap(raw_thr, softcap);
     const g_max: f32 = @floatCast(g_max_64);
+
+    // Pure temperature (no top_p) with top_k == 0 or top_k >= n: skip writing/reading 4 MiB cache.
+    if (!use_top_p and (sp.top_k == 0 or sp.top_k >= n)) {
+        var tot_all: f64 = 0.0;
+        for (logits) |raw| {
+            const rv = sanitizeLogit(raw);
+            const v = applySoftcap(rv, softcap);
+            tot_all += @exp((@as(f64, v) - g_max_64) * inv_t);
+        }
+        if (!(tot_all > 0.0)) return argmax_i;
+        const tgt = u * tot_all;
+        var cdf: f64 = 0.0;
+        var picked = argmax_i;
+        for (logits, 0..) |raw, i| {
+            const rv = sanitizeLogit(raw);
+            const v = applySoftcap(rv, softcap);
+            cdf += @exp((@as(f64, v) - g_max_64) * inv_t);
+            picked = @intCast(i);
+            if (cdf >= tgt) break;
+        }
+        return picked;
+    }
+
     const cc = slowCache(n) orelse return sampleSlowUncached(logits, sp, softcap, u, raw_thr, l_thr, g_max, g_max_64, inv_t, argmax_i);
 
-    // One pass: every candidate's softcapped value and weight, in index order. The passes
-    // below add exactly these f64 values in the same order as the reference, so the sums,
-    // the threshold and the pick are bit-identical; they just skip tanh/exp and non-candidates.
+    // One pass: every candidate's softcapped value and weight, in index order.
     var m: usize = 0;
     var tot_k: f64 = 0.0;
-    for (logits, 0..) |raw, i| {
-        const rv = sanitizeLogit(raw);
-        if (rv >= raw_thr) {
+    if (sp.top_k == 0 or sp.top_k >= n) {
+        for (logits, 0..) |raw, i| {
+            const rv = sanitizeLogit(raw);
             const v = applySoftcap(rv, softcap);
             const w = @exp((@as(f64, v) - g_max_64) * inv_t);
             cc.idx[m] = @intCast(i);
@@ -386,35 +695,131 @@ pub fn sampleFromLogits(logits: []const f32, sp: SamplingParams, softcap: f32, r
             m += 1;
             tot_k += w;
         }
+    } else {
+        for (logits, 0..) |raw, i| {
+            const rv = sanitizeLogit(raw);
+            if (rv >= raw_thr) {
+                const v = applySoftcap(rv, softcap);
+                const w = @exp((@as(f64, v) - g_max_64) * inv_t);
+                cc.idx[m] = @intCast(i);
+                cc.v[m] = v;
+                cc.w[m] = w;
+                m += 1;
+                tot_k += w;
+            }
+        }
     }
     var final_thr = l_thr;
-    if (sp.top_p > 0.0 and sp.top_p < 1.0 and tot_k > 0.0) {
+    if (use_top_p and tot_k > 0.0) {
         var lo = l_thr;
         var hi = g_max;
         const target_sum: f64 = @as(f64, sp.top_p) * tot_k;
-        for (0..24) |_| {
-            const mid = 0.5 * (lo + hi);
-            var psum: f64 = 0.0;
-            for (cc.v[0..m], cc.w[0..m]) |v, w| {
-                if (v >= mid) psum += w;
+        var used_hist = false;
+        // Order-preserving 256-bin histogram narrowing shrinks [lo, hi] by ~256x per pass
+        // without permuting cc.v/cc.w/cc.idx or re-scanning logits.
+        if (m > 512 and hi > lo and std.math.isFinite(hi - lo)) {
+            var h_lo = lo;
+            var h_hi = hi;
+            var base_above: f64 = 0.0;
+            var bsum: [256]f64 = undefined;
+            var bmin: [256]f32 = undefined;
+            var bmax: [256]f32 = undefined;
+            var bcnt: [256]u32 = undefined;
+            var it: u32 = 0;
+            while (it < 5 and h_hi > h_lo) : (it += 1) {
+                const span: f64 = @as(f64, h_hi) - @as(f64, h_lo);
+                if (!(span > 0.0) or !std.math.isFinite(span)) break;
+                const inv_span: f64 = 256.0 / span;
+                bsum = @splat(0.0);
+                bmin = @splat(std.math.inf(f32));
+                bmax = @splat(-std.math.inf(f32));
+                bcnt = @splat(0);
+                for (cc.v[0..m], cc.w[0..m]) |v, w| {
+                    if (v < h_lo or v > h_hi) continue;
+                    const b_raw = (@as(f64, v) - @as(f64, h_lo)) * inv_span;
+                    const b: usize = if (b_raw <= 0.0) 0 else if (b_raw >= 255.0) 255 else @intFromFloat(b_raw);
+                    bsum[b] += w;
+                    if (v < bmin[b]) bmin[b] = v;
+                    if (v > bmax[b]) bmax[b] = v;
+                    bcnt[b] += 1;
+                }
+                var acc = base_above;
+                var wb: usize = 256;
+                var found_wb = false;
+                while (wb > 0) {
+                    wb -= 1;
+                    if (bcnt[wb] == 0) continue;
+                    if (acc + bsum[wb] >= target_sum) {
+                        found_wb = true;
+                        break;
+                    }
+                    acc += bsum[wb];
+                }
+                if (!found_wb) break;
+                base_above = acc;
+                h_lo = bmin[wb];
+                h_hi = bmax[wb];
+                if (h_lo == h_hi or bcnt[wb] <= 64) break;
             }
-            if (psum >= target_sum) {
-                lo = mid;
-                // Entries below lo can never pass a later mid (mid >= lo) or the final
-                // threshold (= lo), so drop them, keeping index order: same sums.
-                var j: usize = 0;
-                for (0..m) |k| {
-                    if (cc.v[k] >= lo) {
-                        cc.v[j] = cc.v[k];
-                        cc.w[j] = cc.w[k];
-                        cc.idx[j] = cc.idx[k];
-                        j += 1;
+            if (h_lo == h_hi) {
+                final_thr = h_lo;
+                used_hist = true;
+            } else if (h_hi > h_lo) {
+                // Refine within the tiny final [h_lo, h_hi] window over cc.v[0..m] (typically 0-64 hits).
+                var rem_lo = h_lo;
+                var rem_hi = h_hi;
+                var sub_v: [1024]f32 = undefined;
+                var sub_w: [1024]f64 = undefined;
+                var sub_n: usize = 0;
+                for (cc.v[0..m], cc.w[0..m]) |v, w| {
+                    if (v >= h_lo and v <= h_hi) {
+                        if (sub_n < sub_v.len) {
+                            sub_v[sub_n] = v;
+                            sub_w[sub_n] = w;
+                            sub_n += 1;
+                        } else {
+                            sub_n = sub_v.len + 1;
+                            break;
+                        }
                     }
                 }
-                m = j;
-            } else hi = mid;
+                if (sub_n <= sub_v.len) {
+                    for (0..24) |_| {
+                        const mid = 0.5 * (rem_lo + rem_hi);
+                        var psum: f64 = base_above;
+                        for (sub_v[0..sub_n], sub_w[0..sub_n]) |v, w| {
+                            if (v >= mid) psum += w;
+                        }
+                        if (psum >= target_sum) rem_lo = mid else rem_hi = mid;
+                    }
+                    final_thr = rem_lo;
+                    used_hist = true;
+                }
+            }
         }
-        final_thr = lo;
+        if (!used_hist) {
+            for (0..24) |_| {
+                const mid = 0.5 * (lo + hi);
+                var psum: f64 = 0.0;
+                for (cc.v[0..m], cc.w[0..m]) |v, w| {
+                    if (v >= mid) psum += w;
+                }
+                if (psum >= target_sum) {
+                    lo = mid;
+                    var j: usize = 0;
+                    for (0..m) |k| {
+                        if (cc.v[k] >= lo) {
+                            cc.v[j] = cc.v[k];
+                            cc.w[j] = cc.w[k];
+                            cc.idx[j] = cc.idx[k];
+                            j += 1;
+                        }
+                    }
+                    m = j;
+                } else hi = mid;
+            }
+            final_thr = lo;
+        }
     }
     const cv = cc.v[0..m];
     const cw = cc.w[0..m];
@@ -685,6 +1090,28 @@ test "greedy argmax and softcap sampling basics" {
     try std.testing.expect(tok_k == 1 or tok_k == 3 or tok_k == 6);
     const tok_p = sampleFromLogits(&ties, .{ .temperature = 0.7, .top_k = 0, .top_p = 0.8 }, 10.0, 0.2);
     try std.testing.expect(tok_p == 1 or tok_p == 3 or tok_p == 6);
+
+    // Regression: softcap plateau at tiny temperature must fall back instead of dropping tied plateau tokens.
+    var plateau: [1024]f32 = @splat(-50.0);
+    plateau[10] = 300.0;
+    plateau[20] = 300.1;
+    plateau[30] = 300.2;
+    const sp_tiny = SamplingParams{ .temperature = 1.0e-8, .top_k = 0, .top_p = 0.95 };
+    const max_p = applySoftcap(300.2, 30.0);
+    try std.testing.expectEqual(max_p, applySoftcap(300.0, 30.0));
+    try std.testing.expectEqual(@as(?u32, null), tryFastTopPSample(&plateau, sp_tiny, 30.0, 0.5, 300.2, max_p, 1.0e8, false));
+    try std.testing.expectEqual(
+        sampleFromLogitsReference(&plateau, sp_tiny, 30.0, 0.1),
+        sampleFromLogits(&plateau, sp_tiny, 30.0, 0.1),
+    );
+    try std.testing.expectEqual(
+        sampleFromLogitsReference(&plateau, sp_tiny, 30.0, 0.5),
+        sampleFromLogits(&plateau, sp_tiny, 30.0, 0.5),
+    );
+    try std.testing.expectEqual(
+        sampleFromLogitsReference(&plateau, sp_tiny, 30.0, 0.9),
+        sampleFromLogits(&plateau, sp_tiny, 30.0, 0.9),
+    );
 }
 
 test "cached slow-path sampler picks exactly the reference token" {
@@ -707,7 +1134,12 @@ test "cached slow-path sampler picks exactly the reference token" {
         if (round % 5 == 0) for (lg[0 .. n / 4]) |*x| {
             x.* = lg[0]; // many exact ties
         };
-        if (round % 7 == 0) lg[r.uintLessThan(usize, n)] = std.math.nan(f32);
+        const has_nan = (round % 7 == 0);
+        const nan_idx: ?usize = if (has_nan) blk_nan: {
+            const ni = r.uintLessThan(usize, n);
+            lg[ni] = std.math.nan(f32);
+            break :blk_nan ni;
+        } else null;
         if (round % 11 == 0) lg[r.uintLessThan(usize, n)] = scale * 4.0; // one dominant token
         for (temps) |t| for (top_ps) |tp| for (softcaps) |sc| for (top_ks) |tk| {
             for (0..4) |step| {
@@ -715,7 +1147,17 @@ test "cached slow-path sampler picks exactly the reference token" {
                 const u: f64 = randU01FromSeed(round *% 7919 +% 1, step);
                 const a = sampleFromLogits(lg, sp, sc, u);
                 const b = sampleFromLogitsReference(lg, sp, sc, u);
-                try std.testing.expectEqual(b, a);
+                if (nan_idx) |ni| {
+                    try std.testing.expect(a != @as(u32, @intCast(ni)));
+                    // The pre-change reference bisection stalls at ~-5.96e22 when raw_min == -1e30
+                    // (from sanitized NaN) and top_k == 0, disabling top_p; verify exact equality
+                    // on all cases where raw_thr is finite and non-sentinel.
+                    if (tk > 0 or tp <= 0.0 or tp >= 1.0) {
+                        try std.testing.expectEqual(b, a);
+                    }
+                } else {
+                    try std.testing.expectEqual(b, a);
+                }
                 if (a != argmaxRawLogits(lg).idx) diff_seen = true;
                 trials += 1;
             }

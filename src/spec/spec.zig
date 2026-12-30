@@ -130,65 +130,354 @@ pub fn sampleCategorical(probs: []const f64, rng_state: *u64) u32 {
     return @intCast(probs.len - 1);
 }
 
+inline fn nonNegF64ToU64(p: f64) u64 {
+    return if (p > 0.0) @bitCast(p) else 0;
+}
+
+inline fn u64ToNonNegF64(u: u64) f64 {
+    return @bitCast(u);
+}
+
+/// Exact MSB radix-256 selection of the `k`-th largest non-negative `f64` value in `probs`.
+fn radixSelectTopKNonNegF64(probs: []const f64, k: usize) f64 {
+    var rem_k = k;
+    var prefix: u64 = 0;
+    var max_u: u64 = 0;
+    for (probs) |p| {
+        const u = nonNegF64ToU64(p);
+        if (u > max_u) max_u = u;
+    }
+    if (max_u == 0) return 0.0;
+    var pass: usize = 0;
+    while (pass < 8) : (pass += 1) {
+        const shift: u6 = @intCast((7 - pass) * 8);
+        const mask: u64 = if (pass == 0) 0 else (~@as(u64, 0) << @intCast((8 - pass) * 8));
+        var cnt: [256]usize = @splat(0);
+        for (probs) |p| {
+            const u = nonNegF64ToU64(p);
+            if ((u & mask) == prefix) {
+                cnt[@intCast((u >> shift) & 0xFF)] += 1;
+            }
+        }
+        var acc: usize = 0;
+        var chosen: u64 = 0;
+        var bkt: usize = 256;
+        while (bkt > 0) {
+            bkt -= 1;
+            const c = cnt[bkt];
+            if (acc + c >= rem_k) {
+                chosen = @intCast(bkt);
+                rem_k -= acc;
+                break;
+            }
+            acc += c;
+        }
+        prefix |= chosen << shift;
+    }
+    return u64ToNonNegF64(prefix);
+}
+
+/// Exact MSB radix-256 cutoff for `top_p`: returns the largest `p_cut >= min_p` such that
+/// `sum_{p >= p_cut} p >= target_p` (with ties at `p_cut` all included).
+fn radixCutoffTopPNonNegF64(probs: []const f64, min_p: f64, target_p: f64) f64 {
+    var prefix: u64 = 0;
+    var above_sum: f64 = 0.0;
+    var pass: usize = 0;
+    while (pass < 8) : (pass += 1) {
+        const shift: u6 = @intCast((7 - pass) * 8);
+        const mask: u64 = if (pass == 0) 0 else (~@as(u64, 0) << @intCast((8 - pass) * 8));
+        var bsum: [256]f64 = @splat(0.0);
+        var bcnt: [256]usize = @splat(0);
+        for (probs) |p| {
+            if (p < min_p) continue;
+            const u = nonNegF64ToU64(p);
+            if ((u & mask) == prefix) {
+                const b: usize = @intCast((u >> shift) & 0xFF);
+                bsum[b] += p;
+                bcnt[b] += 1;
+            }
+        }
+        var acc: f64 = above_sum;
+        var chosen: u64 = 0;
+        var bkt: usize = 256;
+        while (bkt > 0) {
+            bkt -= 1;
+            if (bcnt[bkt] == 0) continue;
+            if (acc + bsum[bkt] >= target_p) {
+                chosen = @intCast(bkt);
+                break;
+            }
+            acc += bsum[bkt];
+        }
+        above_sum = acc;
+        prefix |= chosen << shift;
+    }
+    return @max(min_p, u64ToNonNegF64(prefix));
+}
+
 pub fn applyTopKTopP(probs: []f64, top_k: u32, top_p: f64, tmp_idx: []usize) void {
     const V = probs.len;
+    if (V == 0) return;
     const use_top_p = (top_p > 0.0 and top_p < 1.0);
     if ((top_k == 0 or top_k >= V) and !use_top_p) return;
 
     const k_lim: usize = if (top_k > 0 and top_k < V) @intCast(top_k) else V;
-    for (0..V) |i| tmp_idx[i] = i;
 
-    if (use_top_p or k_lim < V) {
-        if (!use_top_p and k_lim <= 128) {
-            for (0..k_lim) |i| {
-                var best = i;
-                var best_p = probs[tmp_idx[i]];
-                for (i + 1..V) |j| {
-                    const pj = probs[tmp_idx[j]];
-                    if (pj > best_p) {
-                        best_p = pj;
-                        best = j;
-                    }
-                }
-                const sw = tmp_idx[i];
-                tmp_idx[i] = tmp_idx[best];
-                tmp_idx[best] = sw;
+    // Small-vocabulary fast path (e.g. sparse candidate lists of <= 512 elements).
+    if (V <= 512) {
+        for (0..V) |i| tmp_idx[i] = i;
+        const Ctx = struct { p: []const f64 };
+        std.mem.sort(usize, tmp_idx[0..V], Ctx{ .p = probs }, struct {
+            fn lessThan(ctx: Ctx, a: usize, b: usize) bool {
+                return ctx.p[a] > ctx.p[b];
             }
-        } else {
+        }.lessThan);
+        var tot_k: f64 = 0.0;
+        for (0..k_lim) |i| tot_k += probs[tmp_idx[i]];
+        const target_p = top_p * tot_k;
+        var keep: usize = 0;
+        var cum: f64 = 0.0;
+        while (keep < k_lim) {
+            cum += probs[tmp_idx[keep]];
+            keep += 1;
+            if (use_top_p and cum >= target_p) {
+                if (top_k == 0 or top_k >= V or top_k > 1024) {
+                    const cutoff_p = probs[tmp_idx[keep - 1]];
+                    while (keep < k_lim and probs[tmp_idx[keep]] == cutoff_p) : (keep += 1) {}
+                }
+                break;
+            }
+        }
+        if (keep == 0) keep = 1;
+        for (keep..V) |i| probs[tmp_idx[i]] = 0.0;
+        var sum: f64 = 0.0;
+        for (0..keep) |i| sum += probs[tmp_idx[i]];
+        if (sum > 0.0) {
+            const inv = 1.0 / sum;
+            for (0..keep) |i| probs[tmp_idx[i]] *= inv;
+        }
+        return;
+    }
+
+    // Large vocabulary: exact O(V) threshold pruning / MSB radix cutoff (zero full-vocab sort).
+    var max_p: f64 = 0.0;
+    var sum_all: f64 = 0.0;
+    for (probs) |p| {
+        if (p > max_p) max_p = p;
+        sum_all += p;
+    }
+    if (!(sum_all > 0.0) or !(max_p > 0.0)) return;
+
+    if (k_lim == V) {
+        // Pure top_p: 1-pass geometric threshold probe catches peaked LLM distributions
+        // in O(V) scan + O(200) sort. Theorem: if sum(p >= tau) >= top_p * sum_all, then
+        // p_cut >= tau strictly, so all ties with p_cut lie inside {p >= tau}.
+        const target_p = top_p * sum_all;
+        const ratios = [_]f64{ 1.0e-1, 1.0e-2, 1.0e-3, 1.0e-4, 1.0e-5, 1.0e-6 };
+        var bsum: [ratios.len]f64 = @splat(0.0);
+        var bcnt: [ratios.len]usize = @splat(0);
+        var thrs: [ratios.len]f64 = undefined;
+        for (ratios, 0..) |r, ri| thrs[ri] = max_p * r;
+        for (probs) |p| {
+            if (p < thrs[ratios.len - 1]) continue;
+            inline for (0..ratios.len) |ri| {
+                if (p >= thrs[ri]) {
+                    bsum[ri] += p;
+                    bcnt[ri] += 1;
+                }
+            }
+        }
+        var chosen_thr: ?f64 = null;
+        for (0..ratios.len) |ri| {
+            if (bsum[ri] >= target_p and bcnt[ri] <= 2048) {
+                chosen_thr = thrs[ri];
+                break;
+            }
+        }
+        if (chosen_thr) |thr| {
+            var m: usize = 0;
+            for (probs, 0..) |p, i| {
+                if (p >= thr) {
+                    tmp_idx[m] = i;
+                    m += 1;
+                }
+            }
             const Ctx = struct { p: []const f64 };
-            std.mem.sort(usize, tmp_idx, Ctx{ .p = probs }, struct {
+            std.mem.sort(usize, tmp_idx[0..m], Ctx{ .p = probs }, struct {
                 fn lessThan(ctx: Ctx, a: usize, b: usize) bool {
                     return ctx.p[a] > ctx.p[b];
                 }
             }.lessThan);
-        }
-    }
-
-    var tot_k: f64 = 0.0;
-    for (0..k_lim) |i| tot_k += probs[tmp_idx[i]];
-    const target_p = top_p * tot_k;
-
-    var keep: usize = 0;
-    var cum: f64 = 0.0;
-    while (keep < k_lim) {
-        cum += probs[tmp_idx[keep]];
-        keep += 1;
-        if (use_top_p and cum >= target_p) {
-            if (top_k == 0 or top_k >= V or top_k > 1024) {
-                const cutoff_p = probs[tmp_idx[keep - 1]];
-                while (keep < k_lim and probs[tmp_idx[keep]] == cutoff_p) : (keep += 1) {}
+            var keep: usize = 0;
+            var cum: f64 = 0.0;
+            while (keep < m) {
+                cum += probs[tmp_idx[keep]];
+                keep += 1;
+                if (cum >= target_p) {
+                    const cutoff_p = probs[tmp_idx[keep - 1]];
+                    while (keep < m and probs[tmp_idx[keep]] == cutoff_p) : (keep += 1) {}
+                    break;
+                }
             }
-            break;
+            if (keep == 0) keep = 1;
+            var saved_v: [2048]f64 = undefined;
+            var kept_sum: f64 = 0.0;
+            for (0..keep) |j| {
+                const v = probs[tmp_idx[j]];
+                saved_v[j] = v;
+                kept_sum += v;
+            }
+            @memset(probs, 0.0);
+            if (kept_sum > 0.0) {
+                const inv = 1.0 / kept_sum;
+                for (0..keep) |j| probs[tmp_idx[j]] = saved_v[j] * inv;
+            } else {
+                for (0..keep) |j| probs[tmp_idx[j]] = saved_v[j];
+            }
+            return;
+        }
+        // Flat/large-nucleus fallback: exact O(V) MSB radix cutoff on f64 bits.
+        const p_cut = radixCutoffTopPNonNegF64(probs, 0.0, target_p);
+        var kept_sum: f64 = 0.0;
+        for (probs) |*p| {
+            if (p.* >= p_cut) {
+                kept_sum += p.*;
+            } else {
+                p.* = 0.0;
+            }
+        }
+        if (kept_sum > 0.0) {
+            const inv = 1.0 / kept_sum;
+            for (probs) |*p| {
+                if (p.* > 0.0) p.* *= inv;
+            }
+        }
+        return;
+    }
+
+    // top_k < V: exact O(V) MSB radix select for p_k.
+    const p_k = radixSelectTopKNonNegF64(probs, k_lim);
+    var n_above: usize = 0;
+    var sum_above: f64 = 0.0;
+    for (probs) |p| {
+        if (p > p_k) {
+            n_above += 1;
+            sum_above += p;
         }
     }
-    if (keep == 0) keep = 1;
+    const need_eq = k_lim -| n_above;
+    if (!use_top_p) {
+        var eq_left = need_eq;
+        var kept_sum: f64 = 0.0;
+        for (probs) |*p| {
+            const pv = p.*;
+            if (pv > p_k) {
+                kept_sum += pv;
+            } else if (pv == p_k and eq_left > 0) {
+                eq_left -= 1;
+                kept_sum += pv;
+            } else {
+                p.* = 0.0;
+            }
+        }
+        if (kept_sum > 0.0) {
+            const inv = 1.0 / kept_sum;
+            for (probs) |*p| {
+                if (p.* > 0.0) p.* *= inv;
+            }
+        }
+        return;
+    }
 
-    for (keep..V) |i| probs[tmp_idx[i]] = 0.0;
-    var sum: f64 = 0.0;
-    for (0..keep) |i| sum += probs[tmp_idx[i]];
-    if (sum > 0.0) {
-        const inv = 1.0 / sum;
-        for (0..keep) |i| probs[tmp_idx[i]] *= inv;
+    // top_k < V AND use_top_p: compute exact tot_k and cutoff.
+    const tot_k: f64 = sum_above + @as(f64, @floatFromInt(need_eq)) * p_k;
+    const target_p = top_p * tot_k;
+    if (k_lim <= 1024 and n_above <= 1024) {
+        // Exact tie-count semantics matching top_k <= 1024 (no tie expansion past k_lim).
+        var m: usize = 0;
+        var eq_left = need_eq;
+        for (probs, 0..) |p, i| {
+            if (p > p_k) {
+                tmp_idx[m] = i;
+                m += 1;
+            } else if (p == p_k and eq_left > 0) {
+                eq_left -= 1;
+                tmp_idx[m] = i;
+                m += 1;
+            }
+        }
+        const Ctx = struct { p: []const f64 };
+        std.mem.sort(usize, tmp_idx[0..m], Ctx{ .p = probs }, struct {
+            fn lessThan(ctx: Ctx, a: usize, b: usize) bool {
+                return ctx.p[a] > ctx.p[b];
+            }
+        }.lessThan);
+        var tot_k_exact: f64 = 0.0;
+        for (0..m) |j| tot_k_exact += probs[tmp_idx[j]];
+        const target_p_exact = top_p * tot_k_exact;
+        var keep: usize = 0;
+        var cum: f64 = 0.0;
+        while (keep < m) {
+            cum += probs[tmp_idx[keep]];
+            keep += 1;
+            if (cum >= target_p_exact) break;
+        }
+        if (keep == 0) keep = 1;
+        var saved_v: [1024]f64 = undefined;
+        var kept_sum: f64 = 0.0;
+        for (0..keep) |j| {
+            const v = probs[tmp_idx[j]];
+            saved_v[j] = v;
+            kept_sum += v;
+        }
+        @memset(probs, 0.0);
+        if (kept_sum > 0.0) {
+            const inv = 1.0 / kept_sum;
+            for (0..keep) |j| probs[tmp_idx[j]] = saved_v[j] * inv;
+        } else {
+            for (0..keep) |j| probs[tmp_idx[j]] = saved_v[j];
+        }
+        return;
+    }
+
+    const p_cut = radixCutoffTopPNonNegF64(probs, p_k, target_p);
+    if (p_cut > p_k) {
+        var kept_sum: f64 = 0.0;
+        for (probs) |*p| {
+            if (p.* >= p_cut) {
+                kept_sum += p.*;
+            } else {
+                p.* = 0.0;
+            }
+        }
+        if (kept_sum > 0.0) {
+            const inv = 1.0 / kept_sum;
+            for (probs) |*p| {
+                if (p.* > 0.0) p.* *= inv;
+            }
+        }
+    } else {
+        // Cutoff landed on p_k: keep all > p_k and exactly need_eq entries equal to p_k
+        // (or all ties if top_k > 1024 — bounded by k_lim in original, so cap at need_eq).
+        var eq_left = need_eq;
+        var kept_sum: f64 = 0.0;
+        for (probs) |*p| {
+            const pv = p.*;
+            if (pv > p_k) {
+                kept_sum += pv;
+            } else if (pv == p_k and eq_left > 0) {
+                eq_left -= 1;
+                kept_sum += pv;
+            } else {
+                p.* = 0.0;
+            }
+        }
+        if (kept_sum > 0.0) {
+            const inv = 1.0 / kept_sum;
+            for (probs) |*p| {
+                if (p.* > 0.0) p.* *= inv;
+            }
+        }
     }
 }
 
@@ -400,53 +689,361 @@ pub fn verifyStochasticSparseTopKWithScratch(
     std.debug.assert(realized_scores.len == k * cand_k);
     std.debug.assert(target_logits_f32.len == (k + 1) * vocab_size);
 
+    // Fast sparse L1 path when target nucleus fits in <= 1024 entries.
+    var start_i: usize = 0;
+    var bonus_only = false;
+    var q_sparse: [64]f64 = undefined;
+    var q_idx: [64]usize = undefined;
+    if (vocab_size > 512 and top_k == 0 and top_p > 0.0 and top_p < 1.0) {
+        var p_sp: SparseProbRow = .{};
+        var all_sparse = true;
+        while (start_i < k) : (start_i += 1) {
+            const t_slice = target_logits_f32[start_i * vocab_size ..][0..vocab_size];
+            if (!tryPrepareSparseProbRowFromLogits(t_slice, softcap, temp, top_k, top_p, null, &p_sp)) {
+                all_sparse = false;
+                break;
+            }
+            const c_row = cand_ids[start_i * cand_k ..][0..cand_k];
+            const s_row = realized_scores[start_i * cand_k ..][0..cand_k];
+            softmaxTempF64(s_row, temp, q_sparse[0..cand_k]);
+            applyTopKTopP(q_sparse[0..cand_k], top_k, top_p, q_idx[0..cand_k]);
+
+            const dt = draft_tokens[start_i];
+            const pv = p_sp.lookup(dt);
+            var qv: f64 = 0.0;
+            for (c_row, 0..) |cid, j| {
+                if (cid == dt) qv += q_sparse[j];
+            }
+            const r = nextRandU01(rng_state);
+            if (qv > 0.0 and r * qv < pv) continue;
+
+            var r_ids: [MAX_SPARSE_PROB_LEN]u32 = undefined;
+            var r_probs: [MAX_SPARSE_PROB_LEN]f64 = undefined;
+            var r_len: usize = 0;
+            var res_sum: f64 = 0.0;
+            for (p_sp.ids[0..p_sp.len], p_sp.probs[0..p_sp.len]) |pid, pval| {
+                var qval: f64 = 0.0;
+                for (c_row, 0..) |cid, j| {
+                    if (cid == pid) qval += q_sparse[j];
+                }
+                const d = pval - qval;
+                if (d > 0.0) {
+                    r_ids[r_len] = pid;
+                    r_probs[r_len] = d;
+                    r_len += 1;
+                    res_sum += d;
+                }
+            }
+            if (res_sum > 0.0 and r_len > 0) {
+                const u = nextRandU01(rng_state) * res_sum;
+                var cum: f64 = 0.0;
+                for (r_ids[0..r_len], r_probs[0..r_len]) |rid, rp| {
+                    cum += rp;
+                    if (u < cum) return .{ .n_accepted = start_i, .bonus_or_fix_tok = rid };
+                }
+                return .{ .n_accepted = start_i, .bonus_or_fix_tok = r_ids[r_len - 1] };
+            }
+            return .{ .n_accepted = start_i, .bonus_or_fix_tok = p_sp.sample(rng_state) };
+        }
+        if (all_sparse) {
+            const t_bonus = target_logits_f32[k * vocab_size ..][0..vocab_size];
+            if (tryPrepareSparseProbRowFromLogits(t_bonus, softcap, temp, top_k, top_p, null, &p_sp)) {
+                return .{ .n_accepted = k, .bonus_or_fix_tok = p_sp.sample(rng_state) };
+            }
+            bonus_only = true;
+        }
+    }
+
     try vs.ensure(allocator, vocab_size);
     const p = vs.p[0..vocab_size];
     const q = vs.q[0..vocab_size];
     const t_row = vs.t_row[0..vocab_size];
     const tmp_idx = vs.tmp_idx[0..vocab_size];
-    var q_sparse: [64]f64 = undefined;
-    var q_idx: [64]usize = undefined;
 
-    for (0..k) |i| {
-        fillSoftcappedRow(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, softcap);
-        softmaxTempF64(t_row, temp, p);
-        applyTopKTopP(p, top_k, top_p, tmp_idx);
+    if (!bonus_only) {
+        for (start_i..k) |i| {
+            fillSoftcappedRow(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, softcap);
+            softmaxTempF64(t_row, temp, p);
+            applyTopKTopP(p, top_k, top_p, tmp_idx);
 
-        const c_row = cand_ids[i * cand_k ..][0..cand_k];
-        const s_row = realized_scores[i * cand_k ..][0..cand_k];
-        softmaxTempF64(s_row, temp, q_sparse[0..cand_k]);
-        applyTopKTopP(q_sparse[0..cand_k], top_k, top_p, q_idx[0..cand_k]);
+            const c_row = cand_ids[i * cand_k ..][0..cand_k];
+            const s_row = realized_scores[i * cand_k ..][0..cand_k];
+            softmaxTempF64(s_row, temp, q_sparse[0..cand_k]);
+            applyTopKTopP(q_sparse[0..cand_k], top_k, top_p, q_idx[0..cand_k]);
 
-        const dt = draft_tokens[i];
-        const pv = p[dt];
-        var qv: f64 = 0.0;
-        for (c_row, 0..) |cid, j| {
-            if (cid == dt) qv += q_sparse[j];
-        }
-        const r = nextRandU01(rng_state);
-        if (qv > 0.0 and r * qv < pv) continue;
-
-        @memcpy(q, p);
-        for (c_row, 0..) |cid, j| {
-            if (cid < vocab_size) {
-                q[cid] = @max(0.0, q[cid] - q_sparse[j]);
+            const dt = draft_tokens[i];
+            const pv = p[dt];
+            var qv: f64 = 0.0;
+            for (c_row, 0..) |cid, j| {
+                if (cid == dt) qv += q_sparse[j];
             }
-        }
-        var res_sum: f64 = 0.0;
-        for (0..vocab_size) |v| res_sum += q[v];
-        if (res_sum > 0.0) {
-            const inv = 1.0 / res_sum;
-            for (0..vocab_size) |v| p[v] = q[v] * inv;
+            const r = nextRandU01(rng_state);
+            if (qv > 0.0 and r * qv < pv) continue;
+
+            @memcpy(q, p);
+            for (c_row, 0..) |cid, j| {
+                if (cid < vocab_size) {
+                    q[cid] = @max(0.0, q[cid] - q_sparse[j]);
+                }
+            }
+            var res_sum: f64 = 0.0;
+            for (0..vocab_size) |v| res_sum += q[v];
+            if (res_sum > 0.0) {
+                const inv = 1.0 / res_sum;
+                for (0..vocab_size) |v| p[v] = q[v] * inv;
+                return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
+            }
             return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
         }
-        return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
     }
 
     fillSoftcappedRow(target_logits_f32[k * vocab_size ..][0..vocab_size], t_row, softcap);
     softmaxTempF64(t_row, temp, p);
     applyTopKTopP(p, top_k, top_p, tmp_idx);
     return .{ .n_accepted = k, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
+}
+
+pub const MAX_SPARSE_PROB_LEN: usize = 1024;
+
+pub const SparseProbRow = struct {
+    ids: [MAX_SPARSE_PROB_LEN]u32 = undefined,
+    probs: [MAX_SPARSE_PROB_LEN]f64 = undefined,
+    len: usize = 0,
+
+    pub inline fn lookup(self: *const SparseProbRow, id: u32) f64 {
+        for (self.ids[0..self.len], self.probs[0..self.len]) |sid, sp| {
+            if (sid == id) return sp;
+        }
+        return 0.0;
+    }
+
+    pub fn sample(self: *const SparseProbRow, rng_state: *u64) u32 {
+        const u = nextRandU01(rng_state);
+        var cum: f64 = 0.0;
+        for (self.ids[0..self.len], self.probs[0..self.len]) |sid, sp| {
+            cum += sp;
+            if (u < cum) return sid;
+        }
+        return if (self.len > 0) self.ids[self.len - 1] else 0;
+    }
+};
+
+const SP_VEC_LEN: usize = 8;
+const SpF32Vec = @Vector(SP_VEC_LEN, f32);
+const SpU32Vec = @Vector(SP_VEC_LEN, u32);
+
+inline fn spSanitizeVec(v: SpF32Vec) SpF32Vec {
+    const neg: SpF32Vec = @splat(-1.0e30);
+    return @select(f32, v == v, v, neg);
+}
+
+inline fn spRawThresholdForDelta(g_max_64: f64, delta_mul_t: f64, softcap: f32) ?f32 {
+    const target_y: f64 = g_max_64 - delta_mul_t;
+    var thr: f32 = undefined;
+    if (softcap > 0.0) {
+        const sc_64: f64 = softcap;
+        if (target_y <= -sc_64) return -std.math.inf(f32);
+        if (target_y >= sc_64) return null;
+        const raw_est: f64 = sc_64 * std.math.atanh(target_y / sc_64);
+        if (!std.math.isFinite(raw_est)) return -std.math.inf(f32);
+        thr = @floatCast(raw_est);
+        // Fall back unless applySoftcap(thr, softcap) <= target_y is actually established
+        // (very small positive temperatures can leave f32 softcap on a flat plateau).
+        var guard: u32 = 0;
+        while (guard < 4 and @as(f64, util.sampling.applySoftcap(thr, softcap)) > target_y) : (guard += 1) {
+            thr = std.math.nextAfter(f32, thr, -std.math.inf(f32));
+        }
+        if (!std.math.isFinite(thr) or @as(f64, util.sampling.applySoftcap(thr, softcap)) > target_y) return null;
+    } else {
+        thr = @floatCast(target_y);
+        if (@as(f64, thr) > target_y) {
+            thr = std.math.nextAfter(f32, thr, -std.math.inf(f32));
+        }
+        if (@as(f64, thr) > target_y) return null;
+    }
+    return thr;
+}
+
+/// Provably exact SIMD sparse probability builder for `top_k == 0, 0 < top_p < 1`.
+/// Returns `true` and fills `out` (normalized, sorted descending by logit, exact ties
+/// preserved) when the nucleus is provably contained inside the top-1024 candidate set.
+/// Returns `false` when the distribution is flat / wide-nucleus / non-finite so the caller
+/// can fall back cleanly to the exact O(V) dense path.
+pub fn tryPrepareSparseProbRowFromLogits(
+    raw_logits: []const f32,
+    softcap: f32,
+    temp: f64,
+    top_k: u32,
+    top_p: f64,
+    mask_token_id_opt: ?u32,
+    out: *SparseProbRow,
+) bool {
+    const n = raw_logits.len;
+    if (n == 0 or !(temp > 0.0) or !std.math.isFinite(temp)) return false;
+    const use_top_p = (top_p > 0.0 and top_p < 1.0);
+    if (!use_top_p or (top_k != 0 and top_k < n)) return false;
+
+    // Pass 1: SIMD max (respecting optional mask_token_id).
+    var raw_max: f32 = -1.0e30;
+    var i: usize = 0;
+    if (mask_token_id_opt == null and n >= SP_VEC_LEN) {
+        var vmax = spSanitizeVec(raw_logits[0..SP_VEC_LEN].*);
+        i = SP_VEC_LEN;
+        while (i + SP_VEC_LEN <= n) : (i += SP_VEC_LEN) {
+            vmax = @max(vmax, spSanitizeVec(raw_logits[i..][0..SP_VEC_LEN].*));
+        }
+        raw_max = @reduce(.Max, vmax);
+    }
+    while (i < n) : (i += 1) {
+        if (mask_token_id_opt) |mid| {
+            if (@as(u32, @intCast(i)) == mid) continue;
+        }
+        const v = util.sampling.sanitizeLogit(raw_logits[i]);
+        if (v > raw_max) raw_max = v;
+    }
+    if (!std.math.isFinite(raw_max) or !(raw_max > -1.0e29)) return false;
+
+    const g_max_64: f64 = util.sampling.applySoftcap(raw_max, softcap);
+    const inv_t: f64 = 1.0 / temp;
+    const t0 = spRawThresholdForDelta(g_max_64, 14.0 * temp, softcap) orelse return false;
+    const t1 = spRawThresholdForDelta(g_max_64, 18.0 * temp, softcap) orelse return false;
+    const t2 = spRawThresholdForDelta(g_max_64, 22.0 * temp, softcap) orelse return false;
+    const t3 = spRawThresholdForDelta(g_max_64, 28.0 * temp, softcap) orelse return false;
+    if (!std.math.isFinite(t0)) return false;
+
+    const w0_ub: f64 = 8.315287191035688e-7; // exp(-14) * (1 + 1e-12)
+    const w1_ub: f64 = 1.5229979744712645e-8; // exp(-18) * (1 + 1e-12)
+    const w2_ub: f64 = 2.7894680928689275e-10; // exp(-22) * (1 + 1e-12)
+    const w3_ub: f64 = 6.91440010694021e-13; // exp(-28) * (1 + 1e-12)
+
+    const Cand = struct { v: f32, w: f64, id: u32 };
+    var cands: [MAX_SPARSE_PROB_LEN]Cand = undefined;
+    var n0: usize = 0;
+
+    const tv0: SpF32Vec = @splat(t0);
+    const tv1: SpF32Vec = @splat(t1);
+    const tv2: SpF32Vec = @splat(t2);
+    const tv3: SpF32Vec = @splat(t3);
+    const ones: SpU32Vec = @splat(1);
+    const zeros: SpU32Vec = @splat(0);
+    var v_ge1: SpU32Vec = @splat(0);
+    var v_ge2: SpU32Vec = @splat(0);
+    var v_ge3: SpU32Vec = @splat(0);
+
+    var j: usize = 0;
+    while (j + SP_VEC_LEN <= n) : (j += SP_VEC_LEN) {
+        const v = spSanitizeVec(raw_logits[j..][0..SP_VEC_LEN].*);
+        if (@reduce(.Or, v >= tv0)) {
+            inline for (0..SP_VEC_LEN) |lane| {
+                const idx_u32: u32 = @intCast(j + lane);
+                const is_masked = if (mask_token_id_opt) |mid| (idx_u32 == mid) else false;
+                if (!is_masked and v[lane] >= t0) {
+                    if (n0 >= MAX_SPARSE_PROB_LEN) return false;
+                    cands[n0] = .{ .v = v[lane], .w = 0.0, .id = idx_u32 };
+                    n0 += 1;
+                }
+            }
+        }
+        v_ge1 +%= @select(u32, v >= tv1, ones, zeros);
+        v_ge2 +%= @select(u32, v >= tv2, ones, zeros);
+        v_ge3 +%= @select(u32, v >= tv3, ones, zeros);
+    }
+    var c_ge1: u64 = @reduce(.Add, @as(@Vector(SP_VEC_LEN, u64), v_ge1));
+    var c_ge2: u64 = @reduce(.Add, @as(@Vector(SP_VEC_LEN, u64), v_ge2));
+    var c_ge3: u64 = @reduce(.Add, @as(@Vector(SP_VEC_LEN, u64), v_ge3));
+    while (j < n) : (j += 1) {
+        const idx_u32: u32 = @intCast(j);
+        if (mask_token_id_opt) |mid| {
+            if (idx_u32 == mid) continue;
+        }
+        const rv = util.sampling.sanitizeLogit(raw_logits[j]);
+        if (rv >= t0) {
+            if (n0 >= MAX_SPARSE_PROB_LEN) return false;
+            cands[n0] = .{ .v = rv, .w = 0.0, .id = idx_u32 };
+            n0 += 1;
+        }
+        if (rv >= t1) c_ge1 += 1;
+        if (rv >= t2) c_ge2 += 1;
+        if (rv >= t3) c_ge3 += 1;
+    }
+    if (n0 == 0) return false;
+
+    const c1: f64 = @floatFromInt(c_ge1 -| n0);
+    const c2: f64 = @floatFromInt(c_ge2 -| c_ge1);
+    const c3: f64 = @floatFromInt(c_ge3 -| c_ge2);
+    const c4: f64 = @floatFromInt(@as(u64, n) -| c_ge3);
+    const tail_ub: f64 = c1 * w0_ub + c2 * w1_ub + c3 * w2_ub + c4 * w3_ub;
+
+    var sum_c: f64 = 0.0;
+    for (cands[0..n0]) |*cd| {
+        const sv = util.sampling.applySoftcap(cd.v, softcap);
+        cd.v = sv;
+        const w = @exp((@as(f64, sv) - g_max_64) * inv_t);
+        cd.w = w;
+        sum_c += w;
+    }
+    if (!(sum_c > 0.0)) return false;
+
+    std.mem.sort(Cand, cands[0..n0], {}, struct {
+        fn lessThan(_: void, x: Cand, y: Cand) bool {
+            return x.v > y.v or (x.v == y.v and x.id < y.id);
+        }
+    }.lessThan);
+
+    const tgt_lo: f64 = top_p * sum_c;
+    const tgt_hi: f64 = top_p * (sum_c + tail_ub);
+    var psum: f64 = 0.0;
+    var keep: usize = 0;
+    while (keep < n0) {
+        const grp_v = cands[keep].v;
+        while (keep < n0 and cands[keep].v == grp_v) : (keep += 1) {
+            psum += cands[keep].w;
+        }
+        if (psum >= tgt_lo) {
+            if (psum < tgt_hi) return false;
+            break;
+        }
+    }
+    if (keep == 0 or psum < tgt_hi) return false;
+
+    const inv_sum = 1.0 / psum;
+    for (0..keep) |idx| {
+        out.ids[idx] = cands[idx].id;
+        out.probs[idx] = cands[idx].w * inv_sum;
+    }
+    out.len = keep;
+    return true;
+}
+
+/// Samples from residual `max(0, p_sp - q_sp)` over the union of two sparse rows.
+/// Returns `null` if the residual sum is non-positive.
+pub fn sampleSparseResidual(
+    p_sp: *const SparseProbRow,
+    q_sp: *const SparseProbRow,
+    rng_state: *u64,
+) ?u32 {
+    var r_ids: [MAX_SPARSE_PROB_LEN]u32 = undefined;
+    var r_probs: [MAX_SPARSE_PROB_LEN]f64 = undefined;
+    var r_len: usize = 0;
+    var res_sum: f64 = 0.0;
+    for (p_sp.ids[0..p_sp.len], p_sp.probs[0..p_sp.len]) |pid, pv| {
+        const qv = q_sp.lookup(pid);
+        const d = pv - qv;
+        if (d > 0.0) {
+            r_ids[r_len] = pid;
+            r_probs[r_len] = d;
+            r_len += 1;
+            res_sum += d;
+        }
+    }
+    if (!(res_sum > 0.0) or r_len == 0) return null;
+    const u = nextRandU01(rng_state) * res_sum;
+    var cum: f64 = 0.0;
+    for (r_ids[0..r_len], r_probs[0..r_len]) |rid, rp| {
+        cum += rp;
+        if (u < cum) return rid;
+    }
+    return r_ids[r_len - 1];
 }
 
 pub fn prepareProbRowFromLogits(
@@ -488,6 +1085,41 @@ pub fn verifyStochasticF32WithMaskAndScratch(
     std.debug.assert(draft_logits_f32.len == k * vocab_size);
     std.debug.assert(target_logits_f32.len == (k + 1) * vocab_size);
 
+    // Ultra-fast sparse L1 path: avoids 2 MiB softmax/sort/memset sweeps on every verify row.
+    var start_i: usize = 0;
+    var bonus_only = false;
+    if (vocab_size > 512 and top_k == 0 and top_p > 0.0 and top_p < 1.0) {
+        var p_sp: SparseProbRow = .{};
+        var q_sp: SparseProbRow = .{};
+        var all_sparse = true;
+        while (start_i < k) : (start_i += 1) {
+            const t_slice = target_logits_f32[start_i * vocab_size ..][0..vocab_size];
+            const d_slice = draft_logits_f32[start_i * vocab_size ..][0..vocab_size];
+            if (!tryPrepareSparseProbRowFromLogits(t_slice, softcap, temp, top_k, top_p, null, &p_sp) or
+                !tryPrepareSparseProbRowFromLogits(d_slice, softcap, temp, top_k, top_p, draft_mask_token_id, &q_sp))
+            {
+                all_sparse = false;
+                break;
+            }
+            const dt = draft_tokens[start_i];
+            const pv = p_sp.lookup(dt);
+            const qv = q_sp.lookup(dt);
+            const r = nextRandU01(rng_state);
+            if (qv > 0.0 and r * qv < pv) continue;
+            if (sampleSparseResidual(&p_sp, &q_sp, rng_state)) |tok| {
+                return .{ .n_accepted = start_i, .bonus_or_fix_tok = tok };
+            }
+            return .{ .n_accepted = start_i, .bonus_or_fix_tok = p_sp.sample(rng_state) };
+        }
+        if (all_sparse) {
+            const t_bonus = target_logits_f32[k * vocab_size ..][0..vocab_size];
+            if (tryPrepareSparseProbRowFromLogits(t_bonus, softcap, temp, top_k, top_p, null, &p_sp)) {
+                return .{ .n_accepted = k, .bonus_or_fix_tok = p_sp.sample(rng_state) };
+            }
+            bonus_only = true;
+        }
+    }
+
     try vs.ensure(allocator, vocab_size);
     const p = vs.p[0..vocab_size];
     const q = vs.q[0..vocab_size];
@@ -495,26 +1127,28 @@ pub fn verifyStochasticF32WithMaskAndScratch(
     const d_row = vs.d_row[0..vocab_size];
     const tmp_idx = vs.tmp_idx[0..vocab_size];
 
-    for (0..k) |i| {
-        prepareProbRowFromLogits(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, p, tmp_idx, softcap, temp, top_k, top_p, null);
-        prepareProbRowFromLogits(draft_logits_f32[i * vocab_size ..][0..vocab_size], d_row, q, tmp_idx, softcap, temp, top_k, top_p, draft_mask_token_id);
+    if (!bonus_only) {
+        for (start_i..k) |i| {
+            prepareProbRowFromLogits(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, p, tmp_idx, softcap, temp, top_k, top_p, null);
+            prepareProbRowFromLogits(draft_logits_f32[i * vocab_size ..][0..vocab_size], d_row, q, tmp_idx, softcap, temp, top_k, top_p, draft_mask_token_id);
 
-        const dt = draft_tokens[i];
-        const pv = p[dt];
-        const qv = q[dt];
-        const r = nextRandU01(rng_state);
-        if (qv > 0.0 and r * qv < pv) continue;
+            const dt = draft_tokens[i];
+            const pv = p[dt];
+            const qv = q[dt];
+            const r = nextRandU01(rng_state);
+            if (qv > 0.0 and r * qv < pv) continue;
 
-        var res_sum: f64 = 0.0;
-        for (0..vocab_size) |v| {
-            res_sum += @max(0.0, p[v] - q[v]);
-        }
-        if (res_sum > 0.0) {
-            for (0..vocab_size) |v| p[v] = @max(0.0, p[v] - q[v]) / res_sum;
+            var res_sum: f64 = 0.0;
+            for (0..vocab_size) |v| {
+                res_sum += @max(0.0, p[v] - q[v]);
+            }
+            if (res_sum > 0.0) {
+                for (0..vocab_size) |v| p[v] = @max(0.0, p[v] - q[v]) / res_sum;
+                return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
+            }
+            prepareProbRowFromLogits(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, p, tmp_idx, softcap, temp, top_k, top_p, null);
             return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
         }
-        prepareProbRowFromLogits(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, p, tmp_idx, softcap, temp, top_k, top_p, null);
-        return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
     }
 
     prepareProbRowFromLogits(target_logits_f32[k * vocab_size ..][0..vocab_size], t_row, p, tmp_idx, softcap, temp, top_k, top_p, null);
@@ -1075,6 +1709,140 @@ test "spec sparse-MoE medium-batch schedule preserves dense defaults and tapers 
             prev_k = cur_k;
         }
     }
+}
+
+test "fast applyTopKTopP and tryPrepareSparseProbRowFromLogits match exact reference" {
+    const alloc = std.testing.allocator;
+    const naiveApply = struct {
+        fn run(probs: []f64, top_k: u32, top_p: f64, tmp_idx: []usize) void {
+            const V = probs.len;
+            const use_top_p = (top_p > 0.0 and top_p < 1.0);
+            if ((top_k == 0 or top_k >= V) and !use_top_p) return;
+            const k_lim: usize = if (top_k > 0 and top_k < V) @intCast(top_k) else V;
+            for (0..V) |i| tmp_idx[i] = i;
+            const Ctx = struct { p: []const f64 };
+            std.mem.sort(usize, tmp_idx[0..V], Ctx{ .p = probs }, struct {
+                fn lessThan(ctx: Ctx, a: usize, b: usize) bool {
+                    return ctx.p[a] > ctx.p[b];
+                }
+            }.lessThan);
+            var tot_k: f64 = 0.0;
+            for (0..k_lim) |i| tot_k += probs[tmp_idx[i]];
+            const target_p = top_p * tot_k;
+            var keep: usize = 0;
+            var cum: f64 = 0.0;
+            while (keep < k_lim) {
+                cum += probs[tmp_idx[keep]];
+                keep += 1;
+                if (use_top_p and cum >= target_p) {
+                    if (top_k == 0 or top_k >= V or top_k > 1024) {
+                        const cutoff_p = probs[tmp_idx[keep - 1]];
+                        while (keep < k_lim and probs[tmp_idx[keep]] == cutoff_p) : (keep += 1) {}
+                    }
+                    break;
+                }
+            }
+            if (keep == 0) keep = 1;
+            for (keep..V) |i| probs[tmp_idx[i]] = 0.0;
+            var sum: f64 = 0.0;
+            for (0..keep) |i| sum += probs[tmp_idx[i]];
+            if (sum > 0.0) {
+                const inv = 1.0 / sum;
+                for (0..keep) |i| probs[tmp_idx[i]] *= inv;
+            }
+        }
+    }.run;
+
+    var prng = std.Random.DefaultPrng.init(0xdead_beef_cafe);
+    const r = prng.random();
+    const sizes = [_]usize{ 64, 512, 1025, 4096 };
+    const temps = [_]f64{ 0.1, 0.7, 1.0, 2.0, 5.0 };
+    const top_ps = [_]f64{ 0.0, 0.5, 0.9, 0.95, 0.99, 1.0 };
+    const top_ks = [_]u32{ 0, 50, 1500 };
+
+    for (sizes) |V| {
+        const logits = try alloc.alloc(f32, V);
+        defer alloc.free(logits);
+        const work = try alloc.alloc(f32, V);
+        defer alloc.free(work);
+        const p_fast = try alloc.alloc(f64, V);
+        defer alloc.free(p_fast);
+        const p_ref = try alloc.alloc(f64, V);
+        defer alloc.free(p_ref);
+        const idx_fast = try alloc.alloc(usize, V);
+        defer alloc.free(idx_fast);
+        const idx_ref = try alloc.alloc(usize, V);
+        defer alloc.free(idx_ref);
+
+        // Two distributions: peaked LLM-like (hits sparse path) and uniform with ties (hits radix path).
+        for (0..2) |dist| {
+            for (logits, 0..) |*x, i| {
+                if (dist == 0) {
+                    x.* = if (i % 733 == 0) 16.0 + r.float(f32) * 3.0 else r.floatNorm(f32) * 2.0;
+                } else {
+                    x.* = @as(f32, @floatFromInt(i % 17)) * 0.25; // massive exact ties
+                }
+            }
+            if (dist == 0 and V > 10) logits[3] = std.math.nan(f32);
+            const mask_opt: ?u32 = if (dist == 0) 0 else null;
+            for (temps) |t| {
+                for (top_ps) |tp| {
+                    for ([_]f32{ 0.0, 30.0 }) |sc| {
+                        fillSoftcappedRow(logits, work, sc);
+                        if (mask_opt) |mid| work[mid] = -std.math.inf(f32);
+                        softmaxTempF64(work, t, p_ref);
+                        @memcpy(p_fast, p_ref);
+
+                        for (top_ks) |tk| {
+                            const pf = try alloc.alloc(f64, V);
+                            defer alloc.free(pf);
+                            const pr = try alloc.alloc(f64, V);
+                            defer alloc.free(pr);
+                            @memcpy(pf, p_fast);
+                            @memcpy(pr, p_ref);
+                            applyTopKTopP(pf, tk, tp, idx_fast);
+                            naiveApply(pr, tk, tp, idx_ref);
+                            for (0..V) |vi| {
+                                try std.testing.expectApproxEqAbs(pr[vi], pf[vi], 1e-12);
+                            }
+                        }
+
+                        if (V > 512 and tp > 0.0 and tp < 1.0) {
+                            var sp_row: SparseProbRow = .{};
+                            if (tryPrepareSparseProbRowFromLogits(logits, sc, t, 0, tp, mask_opt, &sp_row)) {
+                                const pr = try alloc.alloc(f64, V);
+                                defer alloc.free(pr);
+                                @memcpy(pr, p_ref);
+                                naiveApply(pr, 0, tp, idx_ref);
+                                var nz_ref: usize = 0;
+                                for (pr) |pv| {
+                                    if (pv > 0.0) nz_ref += 1;
+                                }
+                                try std.testing.expectEqual(nz_ref, sp_row.len);
+                                var sp_sum: f64 = 0.0;
+                                for (0..sp_row.len) |si| {
+                                    const id = sp_row.ids[si];
+                                    const prob = sp_row.probs[si];
+                                    sp_sum += prob;
+                                    try std.testing.expectApproxEqAbs(pr[id], prob, 1e-12);
+                                }
+                                try std.testing.expectApproxEqAbs(@as(f64, 1.0), sp_sum, 1e-12);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Regression: softcap plateau at tiny temperature must fall back instead of certifying
+    // an incomplete sparse nucleus.
+    var plateau: [1024]f32 = @splat(-50.0);
+    plateau[10] = 300.0;
+    plateau[20] = 300.1;
+    plateau[30] = 300.2;
+    try std.testing.expectEqual(util.sampling.applySoftcap(300.2, 30.0), util.sampling.applySoftcap(300.0, 30.0));
+    var sp_plateau: SparseProbRow = .{};
+    try std.testing.expect(!tryPrepareSparseProbRowFromLogits(&plateau, 30.0, 1.0e-8, 0, 0.95, null, &sp_plateau));
 }
 
 test {

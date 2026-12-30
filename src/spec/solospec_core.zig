@@ -520,6 +520,12 @@ pub fn sampleDraftRowExcludingMask(
     rng: *u64,
 ) !u32 {
     const vocab_size = row_logits.len;
+    if (vocab_size > 512 and top_k == 0 and top_p > 0.0 and top_p < 1.0) {
+        var sp: spec.SparseProbRow = .{};
+        if (spec.tryPrepareSparseProbRowFromLogits(row_logits, softcap, temp, top_k, top_p, mask_token_id, &sp)) {
+            return sp.sample(rng);
+        }
+    }
     try vs.ensure(allocator, vocab_size);
     spec.prepareProbRowFromLogits(
         row_logits,

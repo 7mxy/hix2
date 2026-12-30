@@ -1545,6 +1545,17 @@ pub const Fitq2Kernels = struct {
         return fk;
     }
 
+    pub fn forCodeM4Sk4(self: *const Fitq2Kernels, code_id: u32) Fitq2CodeKernels {
+        const fk = self.forCode(code_id);
+        if (fk.has_m4_sk4) return fk;
+        if (self.has_v4_split and code_id < 32) {
+            const cbit = @as(u32, 1) << @intCast(code_id);
+            if ((FITQ2_V4_LO_CODE_MASK & cbit) != 0 and self.v4_lo.has_m4_sk4) return self.v4_lo;
+            if ((FITQ2_V4_HI_CODE_MASK & cbit) != 0 and self.v4_hi.has_m4_sk4) return self.v4_hi;
+        }
+        return fk;
+    }
+
     fn loadCodeSuite(
         device: hal.DeviceHAL,
         mod: hal.ModuleHandle,

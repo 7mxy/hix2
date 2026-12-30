@@ -1670,13 +1670,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 (if (m_tokens <= 4) fk.gemv_a8_cta_sk4_m4 else fk.gemv_a8_cta_sk4_m8)
             else
                 null;
-            const cbit_dm: u32 = if (fd0.code < 32) (@as(u32, 1) << @intCast(fd0.code)) else 0;
-            const multi_fk = if (!rk.k.is_metal and is_v2 and rk.k.fitq2.has_v4_split) blk_mfk: {
-                if (fk.has_m4_sk4) break :blk_mfk fk;
-                if ((FITQ2_V4_LO_CODE_MASK & cbit_dm) != 0 and rk.k.fitq2.v4_lo.has_m4_sk4) break :blk_mfk rk.k.fitq2.v4_lo;
-                if ((FITQ2_V4_HI_CODE_MASK & cbit_dm) != 0 and rk.k.fitq2.v4_hi.has_m4_sk4) break :blk_mfk rk.k.fitq2.v4_hi;
-                break :blk_mfk fk;
-            } else fk;
+            const multi_fk = if (!rk.k.is_metal and is_v2) rk.k.fitq2.forCodeM4Sk4(fd0.code) else fk;
             // Silicon-tuned HIP FITQ 2.0 M=2..8 dense dispatch (RDNA1/2/3):
             // - M=2..4 & g_r >= 64: m4_cta_sk4 (gy=1, block=256, 1x weight read, cache-resident use_slc=0).
             // - M=3..4 & 32 <= g_r < 64 (non-plain8): bm16_splitk+reduce beats gy=M cta_sk4 by 1.23-1.56x.

@@ -2010,15 +2010,22 @@ pub const Runner = struct {
         if (!rk.k.fitq2.loaded) return error.MissingKernelModule;
         const fd = fm.desc;
         const fk = rk.k.fitq2.forCode(fd.code);
+        const multi_fk = rk.k.fitq2.forCodeM4Sk4(fd.code);
         const g_r: u32 = (fd.r_total + 63) / 64;
-        const use_v2_multi = m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8 and (g_r >= rk.cu_count * 4);
+        const is_metal = (self.device.gfxTarget(rk.dev_idx) == hal.METAL_GFX_TARGET);
+        const use_v2_m4_sk4 = !is_metal and m_tokens >= 2 and m_tokens <= 4 and
+            multi_fk.has_m4_sk4 and fd.k_cols >= 512 and g_r >= 64;
+        const use_v2_bm16_small_m = !is_metal and (m_tokens == 3 or m_tokens == 4) and
+            fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and g_r >= 32 and g_r < 64;
+        const use_v2_multi = use_v2_m4_sk4 or
+            (m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8 and (g_r >= rk.cu_count * 4));
         var fused_unrot = false;
-        if (m_tokens <= 4 or use_v2_multi) {
-            const use_sk4 = !use_v2_multi and (fd.r_total <= 32768 and (fd.r_total % 64) == 0);
+        if ((!use_v2_bm16_small_m and m_tokens <= 4) or use_v2_multi) {
+            const use_sk4 = if (use_v2_multi) use_v2_m4_sk4 else (fd.r_total <= 32768 and (fd.r_total % 64) == 0);
             const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
             const bpw_x16 = fitq_loader_common.fitqBpwX16(true, fd.code);
             const eff_tile_bm: u32 = if (use_v2_multi and m_tokens > 4) 8 else 4;
-            const use_slc: u32 = if (spec.l3_infinity_cache_mb == 0)
+            const use_slc: u32 = if (use_v2_m4_sk4 or spec.l3_infinity_cache_mb == 0)
                 0
             else if (arch_spec.useSlcForMatrix(spec, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, m_tokens > 1))
                 1
@@ -2038,7 +2045,9 @@ pub const Runner = struct {
                 .out_f32 = @intFromBool(out_f32),
                 .use_slc = use_slc,
             };
-            const dv_kern = if (use_v2_multi)
+            const dv_kern = if (use_v2_m4_sk4)
+                multi_fk.gemv_a8_m4_cta_sk4
+            else if (use_v2_multi)
                 (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
             else if (use_sk4)
                 fk.gemv_a8_cta_sk4

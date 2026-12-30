@@ -492,16 +492,26 @@ const Slot = struct {
 
 pub const MtpSlotTracker = struct {
     alpha_ema: f64 = 0.72,
+    alpha_trials_ema: f64 = 1.0,
     alpha_decay: f64 = 0.85,
     verify_steps: u32 = 0,
 
-    /// Updates per-token conditional acceptance EMA using the exact renewal identity
-    /// `trials = min(accepted + 1, drafted)` so the estimate is invariant to `drafted`.
+    /// Updates per-token conditional acceptance via an unbiased ratio-of-EMAs
+    /// using the renewal identity `trials = min(accepted + 1, drafted)`:
+    /// `E[accepted] / E[trials] = p`, avoiding the Jensen's-inequality downward
+    /// bias of `E[accepted / trials]` (matching `spec.mtp_core.MtpDepthState`).
     pub fn observe(self: *MtpSlotTracker, accepted: u32, drafted: u32) void {
         if (drafted == 0) return;
         const trials: u32 = if (accepted < drafted) accepted + 1 else drafted;
-        const step_alpha = @as(f64, @floatFromInt(accepted)) / @as(f64, @floatFromInt(trials));
-        self.alpha_ema = self.alpha_decay * self.alpha_ema + (1.0 - self.alpha_decay) * step_alpha;
+        const acc_f: f64 = @floatFromInt(accepted);
+        const tri_f: f64 = @floatFromInt(trials);
+        const d = self.alpha_decay;
+        const prev_tri = if (self.alpha_trials_ema > 0.0) self.alpha_trials_ema else 1.0;
+        const prev_acc = self.alpha_ema * prev_tri;
+        const new_tri = d * prev_tri + (1.0 - d) * tri_f;
+        const new_acc = d * prev_acc + (1.0 - d) * acc_f;
+        self.alpha_trials_ema = new_tri;
+        self.alpha_ema = if (new_tri > 0.0) new_acc / new_tri else 0.0;
         self.verify_steps +|= 1;
     }
 
@@ -3401,12 +3411,41 @@ test "mistral5 MtpSlotTracker renewal estimator and concurrency-adaptive K selec
     t1.observe(1, 1);
     t1.observe(0, 1);
     try std.testing.expect(t1.alpha_ema > 0.68 and t1.alpha_ema < 0.78);
-    // Single K=3 step with 2 accepted drafts -> 3 trials -> 2/3 = 0.667.
+    // Single K=3 step with 2 accepted drafts -> 3 trials -> trial-weighted ratio-of-EMAs.
     t3.observe(2, 3);
-    try std.testing.expect(@abs(t3.alpha_ema - (0.85 * 0.70 + 0.15 * (2.0 / 3.0))) < 1e-9);
-    // All 3 drafts accepted -> 3 trials -> 1.0.
+    const exp_tri = 0.85 * 1.0 + 0.15 * 3.0;
+    const exp_acc = 0.85 * 0.70 + 0.15 * 2.0;
+    try std.testing.expectApproxEqAbs(exp_acc / exp_tri, t3.alpha_ema, 1e-9);
+    // All 3 drafts accepted -> 3 trials -> pulls unbiased estimate upward.
     t3.observe(3, 3);
-    try std.testing.expect(t3.alpha_ema > 0.73);
+    try std.testing.expect(t3.alpha_ema > 0.75);
+
+    // Exact renewal ratio-of-EMAs eliminates Jensen downward bias across draft depths.
+    // Geometric(p=0.50) at K=3: E[acc]/E[tri] = 0.875/1.75 = 0.500 (naive E[acc/tri] = 0.333).
+    var unbiased = MtpSlotTracker{ .alpha_decay = 0.99 };
+    var naive_ema: f64 = 0.72;
+    var rng = std.Random.DefaultPrng.init(0x5eed);
+    const rand = rng.random();
+    var sum_unbiased: f64 = 0.0;
+    var sum_naive: f64 = 0.0;
+    const n_iters: usize = 4000;
+    for (0..n_iters) |_| {
+        var acc: u32 = 0;
+        for (0..3) |_| {
+            if (rand.float(f64) < 0.50) acc += 1 else break;
+        }
+        const trials: u32 = if (acc < 3) acc + 1 else 3;
+        naive_ema = 0.99 * naive_ema + 0.01 * (@as(f64, @floatFromInt(acc)) / @as(f64, @floatFromInt(trials)));
+        unbiased.observe(acc, 3);
+        if (unbiased.verify_steps > 500) {
+            sum_unbiased += unbiased.alpha_ema;
+            sum_naive += naive_ema;
+        }
+    }
+    const mean_unbiased = sum_unbiased / @as(f64, @floatFromInt(n_iters - 500));
+    const mean_naive = sum_naive / @as(f64, @floatFromInt(n_iters - 500));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.50), mean_unbiased, 0.03);
+    try std.testing.expect(mean_naive < 0.38);
 
     // High acceptance (0.80): K=3 at c=1,2; K=2 at c=3; K=1 at c=4 (m=8 fast GEMV); skip at c>=5 unless >=0.88.
     try std.testing.expectEqual(@as(u32, 3), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.80, 1024, 128));

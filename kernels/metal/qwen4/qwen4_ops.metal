@@ -1123,6 +1123,46 @@ kernel void hix2_qwen4_hc_down_silu_inj_m_f16(
         return;
     }
 
+    if (M == 5u) {
+        float acc[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        const uint nv4_u4 = nv4 & ~1023u;
+        uint i = tid;
+        for (; i < nv4_u4; i += 256u * 4u) {
+            uint4 w[4];
+            #pragma unroll
+            for (uint u = 0u; u < 4u; ++u) w[u] = w_row[i + u * 256u];
+            #pragma unroll
+            for (uint u = 0u; u < 4u; ++u) {
+                const uint idx = i + u * 256u;
+                #pragma unroll
+                for (uint m = 0u; m < 5u; ++m) {
+                    acc[m] = hix2_dot_u4_f16(s_base[uint64_t(m) * nv4 + idx], w[u], acc[m]);
+                }
+            }
+        }
+        for (; i < nv4; i += 256u) {
+            const uint4 wv = w_row[i];
+            #pragma unroll
+            for (uint m = 0u; m < 5u; ++m) {
+                acc[m] = hix2_dot_u4_f16(s_base[uint64_t(m) * nv4 + i], wv, acc[m]);
+            }
+        }
+        #pragma unroll
+        for (uint m = 0u; m < 5u; ++m) {
+            const float ws = simd_sum(acc[m]);
+            if (lane == 0u) s_out[m * 8u + wave] = ws;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 5u) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (uint k = 0u; k < 8u; ++k) tot += s_out[tid * 8u + k];
+            if (is_inj) inj_out[uint64_t(tid) * HC + row] = hix2_f2h_bits(tot);
+            else u_out[uint64_t(tid) * R + row] = hix2_f2h_bits(q4_silu(tot * args.inv_hc));
+        }
+        return;
+    }
+
     float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     const uint nv4_u2 = nv4 & ~511u;
     uint i = tid;

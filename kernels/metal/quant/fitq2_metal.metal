@@ -4218,3 +4218,92 @@ kernel void hix2_fitq2_v4_lo_gemv_a8_cta_sk4_grouped_m4_unrot128(
     threadgroup float tg_red[4u * 3u * 2u * 32u];
     fitq2_gemv_a8_cta_sk4_grouped_m4_unrot128_impl<kFitq2V4LoId>(args, tg_id.x, tg_id.y, tid, tg_red);
 }
+
+// High-occupancy routed MoE w13 M=1 GEMV (16 rows/TG, 256t, SK=16) for v4_lo codecs.
+// Reuses `kir_metal_fitq2_gemv_a8_t1<8u, true, false>` with static FQ3P5/FQ4/FQ3 dispatch;
+// wins 1.16x-1.22x over cta_sk8_t2 on M5U (1024x2048, pairs=8).
+template <uint32_t CodeId>
+static inline void fitq2_gemv_a8_t1_sk16_routed_impl(
+    constant Hix2FitqGemvA8Args& args,
+    uint32_t tile_r,
+    uint32_t pid,
+    uint32_t tid,
+    threadgroup float* tg_red) {
+    if (pid >= args.m_tokens) return;
+    int32_t eid = int32_t(pid);
+    if (args.router_ids_va != 0ull) {
+        const uint32_t raw_eid = reinterpret_cast<device const uint32_t*>(args.router_ids_va)[pid];
+        if (raw_eid == HIX2_MOE_SKIP_EID) return;
+        eid = fitq2_resolve_local_eid(int32_t(raw_eid), args.expert_mod);
+        if (eid < 0) return;
+    }
+    device const Hix2FitqDesc* desc = reinterpret_cast<device const Hix2FitqDesc*>(args.desc_va) + eid;
+    const uint32_t code = desc->code;
+    if (!fitq2_matches_code<CodeId>(code)) return;
+    const uint32_t n_rt_16 = desc->r_total >> 4;
+    if (tile_r >= n_rt_16) return;
+    if constexpr (CodeId == kFitq2V4LoId) {
+        if (code == HIX2_FITQ_CODE_FQ3P5) { fitq2_gemv_a8_t1_sk16_routed_impl<HIX2_FITQ_CODE_FQ3P5>(args, tile_r, pid, tid, tg_red); return; }
+        if (code == HIX2_FITQ_CODE_FQ4)   { fitq2_gemv_a8_t1_sk16_routed_impl<HIX2_FITQ_CODE_FQ4>(args, tile_r, pid, tid, tg_red); return; }
+        if (code == HIX2_FITQ_CODE_FQ3)   { fitq2_gemv_a8_t1_sk16_routed_impl<HIX2_FITQ_CODE_FQ3>(args, tile_r, pid, tid, tg_red); return; }
+    }
+    const Fitq2V4Dyn dyn = fitq2_is_v4_template<CodeId>() ? fitq2_make_v4_dyn<CodeId>(code) : Fitq2V4Dyn{0u, 0.0f};
+    const uint32_t lane = tid & 31u;
+    const uint32_t r = lane & 15u;
+    const uint32_t half_base = lane & 16u;
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t k_tiles = k_cols >> 4;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+    const uint32_t xrow = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+    device const uint32_t* qdata_u32 = reinterpret_cast<device const uint32_t*>(desc->qdata_va);
+    device const uint4* xi_v4 = reinterpret_cast<device const uint4*>(args.x_i8_va) + uint64_t(xrow) * k_tiles;
+    device const float* xsc_row = reinterpret_cast<device const float*>(args.x_sc_va) + uint64_t(xrow) * k_blk;
+    device const int32_t* xsum_row = reinterpret_cast<device const int32_t*>(args.x_sum_va) + uint64_t(xrow) * k_blk;
+    const float unit = fitq2_desc_unit<CodeId>(desc);
+    const Fitq2LanePlan plan = fitq2_is_v4_template<CodeId>()
+        ? fitq2_make_lane_plan_v4(r, half_base, dyn)
+        : fitq2_make_lane_plan<CodeId>(r, half_base);
+    hix2_metal::kir_metal_fitq2_gemv_a8_t1<8u, true, false>(
+        args.out_va,
+        0ull,
+        args.out_stride,
+        args.out_f32,
+        desc->r_total,
+        k_cols,
+        tile_r,
+        pid,
+        tid,
+        xi_v4,
+        xsc_row,
+        xsum_row,
+        reinterpret_cast<device const float*>(desc->eff_scale_va),
+        tg_red,
+        [&](uint32_t kt, uint32_t rr, uint32_t hb, thread uint32_t (&q)[4]) {
+            if constexpr (fitq2_is_v4_template<CodeId>()) {
+                fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, rr, hb, plan, dyn, q);
+            } else {
+                fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, rr, hb, plan, q);
+            }
+        },
+        [](thread const uint32_t (&q)[4], thread float4& qf0, thread float4& qf1, thread float4& qf2, thread float4& qf3) {
+            fitq2_unpack_q_f4<CodeId>(q, qf0, qf1, qf2, qf3);
+        },
+        [&](int32_t blk_i, float xsc, int32_t xsum) {
+            return fitq2_blk_contrib_i32<CodeId>(blk_i, unit, xsc, xsum, dyn.kShiftC);
+        },
+        [&](float4 blk_acc, float xsc, int32_t xsum) {
+            return fitq2_blk_contrib_f4<CodeId>(blk_acc, unit, xsc, xsum, dyn.kShiftC);
+        },
+        [&](uint64_t, thread float (&)[4]) {},
+        [&](uint32_t, thread float (&)[4]) {},
+        [&](uint64_t off, float v) { fitq2_store_elem(args.out_va, off, args.out_f32, v); },
+        [&](uint64_t, thread const float (&)[4]) {});
+}
+
+kernel void hix2_fitq2_v4_lo_gemv_a8_t1_sk16_routed(
+    constant Hix2FitqGemvA8Args& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg_red[7u * 16u];
+    fitq2_gemv_a8_t1_sk16_routed_impl<kFitq2V4LoId>(args, tg_id.x, tg_id.y, tid, tg_red);
+}

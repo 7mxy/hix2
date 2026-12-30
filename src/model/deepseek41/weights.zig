@@ -2904,7 +2904,11 @@ pub fn loadFromPathEx(
     }
     if (!mtp_head_compat and opts.speculator_mode == .auto and tp_rank == 0) {
         if (dir_opt) |*dir_ptr| {
-            if (mtp_mod.MtpWeights.hasMtpInDir(dir_ptr)) {
+            const has_any = if (qmode == .fitq2 and fitq2_load_src != null)
+                mtp_mod.MtpWeights.hasFitq2Mtp(fitq2_load_src.?)
+            else
+                mtp_mod.MtpWeights.hasMtpInDir(dir_ptr);
+            if (has_any) {
                 try out_log.print("[dsv41-mtp] skipped: head_sharded=true with non-EP DSpark fallback (expert count not divisible by tp_world)\n", .{});
                 try out_log.flush();
             }
@@ -2918,7 +2922,11 @@ pub fn loadFromPathEx(
     const mtp_dir = if (companion_dir) |*dir| dir else if (dir_opt) |*dir| dir else null;
     if (load_mtp_on_this_rank and mtp_dir != null) {
         const dir_ptr = mtp_dir.?;
-        const has_mtp_files = mtp_mod.MtpWeights.hasMtpInDir(dir_ptr);
+        const use_fitq2_mtp = (companion_dir == null and qmode == .fitq2 and fitq2_load_src != null);
+        const has_mtp_files = if (use_fitq2_mtp)
+            mtp_mod.MtpWeights.hasFitq2Mtp(fitq2_load_src.?)
+        else
+            mtp_mod.MtpWeights.hasMtpInDir(dir_ptr);
         const want_mtp = switch (opts.speculator_mode) {
             .none => false,
             .mtp, .dspark => true,
@@ -2927,17 +2935,31 @@ pub fn loadFromPathEx(
         };
         if (want_mtp) {
             if (!has_mtp_files) return error.MissingMtpWeights;
-            mtp_opt = try mtp_mod.MtpWeights.loadFromDirEx(
-                allocator,
-                device,
-                dev_idx,
-                mem_kind,
-                dir_ptr,
-                &mc,
-                mtp_ep_plan.ep_world,
-                mtp_ep_plan.ep_rank,
-                out_log,
-            );
+            mtp_opt = if (use_fitq2_mtp)
+                try mtp_mod.MtpWeights.loadFitq2FromSourceEx(
+                    allocator,
+                    device,
+                    dev_idx,
+                    mem_kind,
+                    fitq2_load_src.?,
+                    dir_ptr,
+                    &mc,
+                    mtp_ep_plan.ep_world,
+                    mtp_ep_plan.ep_rank,
+                    out_log,
+                )
+            else
+                try mtp_mod.MtpWeights.loadFromDirEx(
+                    allocator,
+                    device,
+                    dev_idx,
+                    mem_kind,
+                    dir_ptr,
+                    &mc,
+                    mtp_ep_plan.ep_world,
+                    mtp_ep_plan.ep_rank,
+                    out_log,
+                );
             total_vram += mtp_opt.?.total_vram_bytes;
         }
     } else if (tp_rank == 0 and (opts.speculator_mode == .mtp or opts.speculator_mode == .dspark)) {

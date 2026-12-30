@@ -1719,7 +1719,7 @@ pub const DeepSeek41Engine = struct {
                         const want_k: u32 = if (self.cfg.mtp_steps != .auto)
                             @min(mr.mw.block_size, @as(u32, @backingInt(self.cfg.mtp_steps)))
                         else
-                            @min(mr.mw.block_size, sl.spec_sched.stepSelectK(active_dec));
+                            @min(mr.mw.block_size, capFitq2AutoDraftK(sl.spec_sched.stepSelectK(active_dec), mr.mw.is_fitq2, hasColdMoeExperts(self.w)));
                         const cap_k: usize = @min(max_k_avail, want_k);
 
                         if (cap_k >= 1) {
@@ -1953,6 +1953,13 @@ pub const DeepSeek41Engine = struct {
         if (base_interval == 0) return 0;
         if (orig_prompt_len <= 131_072) return @min(base_interval, @as(usize, 2048));
         return base_interval;
+    }
+
+    pub fn capFitq2AutoDraftK(auto_k: u32, is_fitq2_mtp: bool, has_cold_moe: bool) u32 {
+        // Offloaded FITQ2 TP4 hits a cold-expert PCIe cliff and switches to gemm_a8 at m_ver >= 5;
+        // capping auto depth to 3 (m_ver = 4) stays on gemv_a8_cta_sk4 (bit-exact to m=1 and faster).
+        if (is_fitq2_mtp and has_cold_moe) return @min(auto_k, 3);
+        return auto_k;
     }
 
     pub fn hasColdMoeExperts(w: *const ds41_weights.DeepSeek41Weights) bool {
@@ -3689,4 +3696,12 @@ test "deepseek41 HostPrefixCache.insert frees snapshot and preserves used_bytes 
     try std.testing.expectError(error.OutOfMemory, cache.insert(fail_state.allocator(), snap, null));
     try std.testing.expectEqual(@as(usize, 0), cache.entries.items.len);
     try std.testing.expectEqual(@as(usize, 0), cache.used_bytes);
+}
+
+test "deepseek41 capFitq2AutoDraftK caps offloaded FITQ2 DSpark to k=3" {
+    try std.testing.expectEqual(@as(u32, 3), DeepSeek41Engine.capFitq2AutoDraftK(5, true, true));
+    try std.testing.expectEqual(@as(u32, 2), DeepSeek41Engine.capFitq2AutoDraftK(2, true, true));
+    try std.testing.expectEqual(@as(u32, 0), DeepSeek41Engine.capFitq2AutoDraftK(0, true, true));
+    try std.testing.expectEqual(@as(u32, 5), DeepSeek41Engine.capFitq2AutoDraftK(5, true, false));
+    try std.testing.expectEqual(@as(u32, 5), DeepSeek41Engine.capFitq2AutoDraftK(5, false, true));
 }

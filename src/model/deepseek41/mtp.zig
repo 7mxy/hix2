@@ -20,6 +20,10 @@ const mtp_core = @import("../../spec/mtp_core.zig");
 const ds41_cfg = @import("config.zig");
 const engram_mod = @import("engram.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
+const fitq = @import("../../loader/fitq_loader_common.zig");
+const fitq2_dense = @import("fitq2_dense.zig");
+const fitq2_proj = @import("fitq2_projection.zig");
+const fitq2_experts = @import("fitq2_experts.zig");
 
 const SafetensorsDir = st_dir_mod.SafetensorsDir;
 const VramArena = arena_mod.VramArena;
@@ -103,6 +107,18 @@ pub const MtpStageWeights = struct {
     w13_scales_stride: u32,
     w2_weight_stride: u32,
     w2_scales_stride: u32,
+
+    // Bundled FITQ 2.0 (`fq4`) DSpark weights (null on MXFP4/MXFP8 companions).
+    wq_a_fitq: ?fitq2_proj.Projection = null,
+    wq_b_fitq: ?fitq2_proj.Projection = null,
+    wkv_fitq: ?fitq2_proj.Projection = null,
+    wo_a_fitq: [fitq2_dense.MAX_O_GROUPS_LOCAL]?fitq2_proj.Projection = @splat(null),
+    n_wo_a_fitq: u32 = 0,
+    wo_b_fitq: ?fitq2_proj.Projection = null,
+    shared_w1_fitq: ?fitq2_proj.Projection = null,
+    shared_w3_fitq: ?fitq2_proj.Projection = null,
+    shared_w2_fitq: ?fitq2_proj.Projection = null,
+    experts_fitq: ?fitq2_experts.Bank = null,
 };
 
 pub const MtpEpPlan = struct {
@@ -191,11 +207,25 @@ pub const MtpWeights = struct {
     confidence_proj_va: u64,
     confidence_w_dtype: u32, // 0=f16, 1=bf16, 2=f32
     total_vram_bytes: u64,
+    is_fitq2: bool = false,
+    main_proj_fitq: ?fitq2_proj.Projection = null,
 
     pub fn deinit(self: *MtpWeights) void {
         for (self.stages) |*st_w| st_w.arena.deinit(self.device);
         self.allocator.free(self.stages);
         self.globals_arena.deinit(self.device);
+    }
+
+    pub fn hasFitq2Mtp(src: *const fitq.Fitq2Source) bool {
+        const meta = src.lookupMeta("mtp.0.attn.wq_a.weight") catch return false;
+        return meta.kind == .@"packed" or meta.kind == .plain8;
+    }
+
+    pub fn hasFitq2MtpInPath(allocator: std.mem.Allocator, io: std.Io, model_path: []const u8) bool {
+        var opened = fitq.openFitq2ContainerAndConfig(allocator, io, model_path, .deepseek41, false) catch return false;
+        defer opened.c.close();
+        const src: fitq.Fitq2Source = .{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+        return hasFitq2Mtp(&src);
     }
 
     pub fn hasMtpInDir(dir: *const SafetensorsDir) bool {
@@ -204,6 +234,351 @@ pub const MtpWeights = struct {
             return mf.getTensor("mtp.0.attn.wq_a.weight") != null;
         }
         return false;
+    }
+
+    fn resolveFitq2Expert(
+        src: *const fitq.Fitq2Source,
+        name: []const u8,
+        want_rows: u32,
+        want_cols: u32,
+    ) !fitq2_dense.MatPlan {
+        const meta = try src.lookupMeta(name);
+        switch (meta.kind) {
+            .@"packed", .plain8 => {},
+            else => return error.UnexpectedFitq2Kind,
+        }
+        if (meta.rank != 2) return error.InvalidFitqShape;
+        const n_full: u32 = @intCast(meta.shape[0]);
+        const k_full: u32 = @intCast(meta.shape[1]);
+        if (n_full != want_rows or k_full != want_cols) return error.InvalidFitq2DenseShape;
+        const plan = try fitq.ResolvedMatrixPlan.resolve(meta, .full, fitq.v2_codec_opts);
+        if (plan.needs_reencode_plain8) return error.UnsupportedFitqExpertRotation;
+        return .{ .name = meta.name, .plan = plan };
+    }
+
+    fn estimateFitq2StageBytes(
+        src: *const fitq.Fitq2Source,
+        dir: *SafetensorsDir,
+        mc: *const model_config.ModelConfig,
+        stage_idx: u32,
+        ep_plan: MtpEpPlan,
+    ) !struct { bytes: usize, sh_inter: u32 } {
+        const h = mc.hidden_size;
+        const hd = mc.head_dim;
+        const q_rank = mc.q_lora_rank;
+        const o_groups = ds41_cfg.oGroups(mc);
+        const o_rank = mc.o_lora_rank;
+        const o_grp_in = (mc.num_attention_heads * hd) / o_groups;
+        const inter = mtpInterDim(mc);
+        if (o_groups > fitq2_dense.MAX_O_GROUPS_LOCAL) return error.InvalidFitq2DenseShape;
+
+        var pb: [160]u8 = undefined;
+        var nb: [160]u8 = undefined;
+        var total: usize = 2 * 1024 * 1024;
+        const wq_a = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.wq_a", .{stage_idx}), .{}, q_rank, h);
+        const wq_b = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.wq_b", .{stage_idx}), .{}, mc.num_attention_heads * hd, q_rank);
+        const wkv = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.wkv", .{stage_idx}), .{}, hd, h);
+        const wo_b = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.wo_b", .{stage_idx}), .{}, h, o_groups * o_rank);
+        total += wq_a.arenaBytes() + wq_b.arenaBytes() + wkv.arenaBytes() + wo_b.arenaBytes();
+        for (0..o_groups) |g| {
+            const mp = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.wo_a", .{stage_idx}), .{ .row_start = @as(u32, @intCast(g)) * o_rank, .row_count = o_rank }, o_groups * o_rank, o_grp_in);
+            total += mp.arenaBytes();
+        }
+        const sh_w1_meta = try src.lookupMeta(try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.shared_experts.w1.weight", .{stage_idx}));
+        if (sh_w1_meta.rank != 2) return error.InvalidFitqShape;
+        const sh_inter: u32 = @intCast(sh_w1_meta.shape[0]);
+        const sh_w1 = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.ffn.shared_experts.w1", .{stage_idx}), .{}, sh_inter, h);
+        const sh_w3 = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.ffn.shared_experts.w3", .{stage_idx}), .{}, sh_inter, h);
+        const sh_w2 = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.ffn.shared_experts.w2", .{stage_idx}), .{}, h, sh_inter);
+        total += sh_w1.arenaBytes() + sh_w3.arenaBytes() + sh_w2.arenaBytes();
+
+        const small_names = [_][]const u8{
+            "hc_attn_fn",       "hc_attn_base",       "hc_attn_scale",
+            "hc_ffn_fn",        "hc_ffn_base",        "hc_ffn_scale",
+            "attn_norm.weight", "attn.q_norm.weight", "attn.kv_norm.weight",
+            "attn.attn_sink",   "ffn_norm.weight",    "ffn.gate.weight",
+            "ffn.gate.bias",
+        };
+        for (small_names) |sn| {
+            if (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.{s}", .{ stage_idx, sn }))) |tr| {
+                total += tr.meta.numel() * 4 + 512;
+            }
+        }
+        // Descriptor arrays for local routed experts
+        total += 2 * @as(usize, ep_plan.n_experts_local) * @sizeOf(abi.Hix2FitqDesc) + 2 * 256;
+        for (0..ep_plan.n_experts_local) |ei_loc| {
+            const geid: u32 = @intCast(ei_loc * ep_plan.ep_world + ep_plan.ep_rank);
+            const gu = try resolveFitq2Expert(src, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.experts.{d}.gate_up", .{ stage_idx, geid }), 2 * inter, h);
+            const dn = try resolveFitq2Expert(src, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.experts.{d}.down", .{ stage_idx, geid }), h, inter);
+            total += gu.arenaBytes() + dn.arenaBytes();
+        }
+        return .{ .bytes = total, .sh_inter = sh_inter };
+    }
+
+    /// Loads bundled FITQ 2.0 (`fq4`) DSpark weights (`mtp.0/1/2`) from an open Fitq2Source
+    /// plus exact control tensors from `dir`. Preserves striped EP sharding across TP ranks.
+    pub fn loadFitq2FromSourceEx(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        mem_kind: hal.MemKind,
+        src: *const fitq.Fitq2Source,
+        dir: *SafetensorsDir,
+        mc: *const model_config.ModelConfig,
+        ep_world_in: u32,
+        ep_rank_in: u32,
+        out_log: anytype,
+    ) !MtpWeights {
+        const n_stages: usize = @min(@max(@as(usize, mc.mtp_num_hidden_layers), 1), MAX_MTP_STAGES);
+        const last_stage = n_stages - 1;
+        const n_experts = ds41_cfg.dsparkExperts(mc);
+        const ep_plan = planMtpEpSharding(n_experts, ep_world_in, ep_rank_in);
+        const top_k = ds41_cfg.dsparkTopK(mc);
+        const block_size = @min(ds41_cfg.dsparkBlockSize(mc), @as(u32, MAX_DRAFT_BLOCK));
+        const n_taps: u32 = try validateDsparkTargets(mc);
+        const markov_rank = if (mc.mtp_markov_rank > 0) mc.mtp_markov_rank else 256;
+        const h = mc.hidden_size;
+        const hd = mc.head_dim;
+        const q_rank = mc.q_lora_rank;
+        const o_groups = ds41_cfg.oGroups(mc);
+        const o_rank = mc.o_lora_rank;
+        const o_grp_in = (mc.num_attention_heads * hd) / o_groups;
+        const mtp_inter = mtpInterDim(mc);
+        if (o_groups > fitq2_dense.MAX_O_GROUPS_LOCAL) return error.InvalidFitq2DenseShape;
+
+        var pb: [160]u8 = undefined;
+        var nb: [256]u8 = undefined;
+        const mp_plan = try fitq2_dense.resolveMat(src, &nb, "mtp.0.main_proj", .{}, h, n_taps * h);
+        const main_norm_tr = try reqMtpTensor(dir, "mtp.0.main_norm.weight");
+        const final_norm_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.norm.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        const m_emb_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.embed.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        const m_head_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.head.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        const conf_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.confidence_head.proj.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        const glob_bytes: usize = 1024 * 1024 + mp_plan.arenaBytes() + main_norm_tr.bytes.len +
+            final_norm_res.bytes.len + m_emb_res.bytes.len + m_head_res.bytes.len + conf_res.bytes.len + 8192;
+
+        var globals_arena = try VramArena.init(device, dev_idx, glob_bytes, mem_kind);
+        errdefer globals_arena.deinit(device);
+
+        var glob_signs = fitq.SignCache.init(allocator);
+        defer glob_signs.deinit();
+        const main_proj_fitq = try mp_plan.upload(allocator, device, &globals_arena, src, &glob_signs);
+        const main_norm = try uploadRawF16OrBf16(device, &globals_arena, main_norm_tr);
+        const final_norm = try uploadNormF16OrBf16(allocator, device, &globals_arena, final_norm_res);
+
+        if (m_emb_res.meta.dtype != m_head_res.meta.dtype) return error.UnsupportedDType;
+        if (m_emb_res.meta.dtype != .bf16 and m_emb_res.meta.dtype != .f16) return error.UnsupportedDType;
+        const markov_is_bf16 = (m_emb_res.meta.dtype == .bf16);
+        const m_emb = try globals_arena.allocUpload(device, m_emb_res.bytes, 256);
+        const m_head = try globals_arena.allocUpload(device, m_head_res.bytes, 256);
+        const conf_w = try globals_arena.allocUpload(device, conf_res.bytes, 256);
+        const conf_dtype: u32 = switch (conf_res.meta.dtype) {
+            .f16 => 0,
+            .bf16 => 1,
+            .f32 => 2,
+            else => return error.UnsupportedDType,
+        };
+        dir.releaseShards();
+
+        var total_vram: u64 = globals_arena.usedBytes();
+        const stages = try allocator.alloc(MtpStageWeights, n_stages);
+        errdefer allocator.free(stages);
+        var inited: usize = 0;
+        errdefer for (stages[0..inited]) |*s| s.arena.deinit(device);
+
+        for (0..n_stages) |si| {
+            const s_u32: u32 = @intCast(si);
+            const est = try estimateFitq2StageBytes(src, dir, mc, s_u32, ep_plan);
+            var s_arena = try VramArena.init(device, dev_idx, est.bytes, mem_kind);
+            errdefer s_arena.deinit(device);
+
+            var s_signs = fitq.SignCache.init(allocator);
+            defer s_signs.deinit();
+
+            const hc_attn = MhcGpu{
+                .fn_va = try uploadConvertedF32(allocator, device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.hc_attn_fn", .{s_u32}))),
+                .base_va = try uploadConvertedF32(allocator, device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.hc_attn_base", .{s_u32}))),
+                .scale_va = try uploadConvertedF32(allocator, device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.hc_attn_scale", .{s_u32}))),
+            };
+            const hc_ffn = MhcGpu{
+                .fn_va = try uploadConvertedF32(allocator, device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.hc_ffn_fn", .{s_u32}))),
+                .base_va = try uploadConvertedF32(allocator, device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.hc_ffn_base", .{s_u32}))),
+                .scale_va = try uploadConvertedF32(allocator, device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.hc_ffn_scale", .{s_u32}))),
+            };
+            const attn_norm = try uploadRawF16OrBf16(device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.attn_norm.weight", .{s_u32})));
+            const q_norm = try uploadRawF16OrBf16(device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.attn.q_norm.weight", .{s_u32})));
+            const kv_norm = try uploadRawF16OrBf16(device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.attn.kv_norm.weight", .{s_u32})));
+            const attn_sink_va = try uploadConvertedF32(allocator, device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.attn.attn_sink", .{s_u32})));
+
+            const wq_a_p = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.wq_a", .{s_u32}), .{}, q_rank, h);
+            const wq_a_fitq = try wq_a_p.upload(allocator, device, &s_arena, src, &s_signs);
+            const wq_b_p = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.wq_b", .{s_u32}), .{}, mc.num_attention_heads * hd, q_rank);
+            const wq_b_fitq = try wq_b_p.upload(allocator, device, &s_arena, src, &s_signs);
+            const wkv_p = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.wkv", .{s_u32}), .{}, hd, h);
+            const wkv_fitq = try wkv_p.upload(allocator, device, &s_arena, src, &s_signs);
+            var wo_a_fitq: [fitq2_dense.MAX_O_GROUPS_LOCAL]?fitq2_proj.Projection = @splat(null);
+            for (0..o_groups) |g| {
+                const mp = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.wo_a", .{s_u32}), .{ .row_start = @as(u32, @intCast(g)) * o_rank, .row_count = o_rank }, o_groups * o_rank, o_grp_in);
+                wo_a_fitq[g] = try mp.upload(allocator, device, &s_arena, src, &s_signs);
+            }
+            const wo_b_p = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.wo_b", .{s_u32}), .{}, h, o_groups * o_rank);
+            const wo_b_fitq = try wo_b_p.upload(allocator, device, &s_arena, src, &s_signs);
+
+            const ffn_norm = try uploadRawF16OrBf16(device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn_norm.weight", .{s_u32})));
+            const gate_w = try uploadRawF16OrBf16(device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.gate.weight", .{s_u32})));
+            const gate_bias_va: u64 = if (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.gate.bias", .{s_u32}))) |br|
+                try uploadConvertedF32(allocator, device, &s_arena, br)
+            else
+                0;
+
+            const sh_w1_p = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.ffn.shared_experts.w1", .{s_u32}), .{}, est.sh_inter, h);
+            const sh_w1_fitq = try sh_w1_p.upload(allocator, device, &s_arena, src, &s_signs);
+            const sh_w3_p = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.ffn.shared_experts.w3", .{s_u32}), .{}, est.sh_inter, h);
+            const sh_w3_fitq = try sh_w3_p.upload(allocator, device, &s_arena, src, &s_signs);
+            const sh_w2_p = try fitq2_dense.resolveMat(src, &nb, try std.fmt.bufPrint(&pb, "mtp.{d}.ffn.shared_experts.w2", .{s_u32}), .{}, h, est.sh_inter);
+            const sh_w2_fitq = try sh_w2_p.upload(allocator, device, &s_arena, src, &s_signs);
+
+            var experts_fitq: ?fitq2_experts.Bank = null;
+            if (ep_plan.n_experts_local > 0) {
+                const gu_descs = try allocator.alloc(abi.Hix2FitqDesc, ep_plan.n_experts_local);
+                defer allocator.free(gu_descs);
+                const dn_descs = try allocator.alloc(abi.Hix2FitqDesc, ep_plan.n_experts_local);
+                defer allocator.free(dn_descs);
+                var gu_codes: u32 = 0;
+                var dn_codes: u32 = 0;
+                var gu_rot_in: u32 = 0;
+                var gu_sign_va: u64 = 0;
+                for (0..ep_plan.n_experts_local) |ei_loc| {
+                    const geid: u32 = @intCast(ei_loc * ep_plan.ep_world + ep_plan.ep_rank);
+                    const gu = try resolveFitq2Expert(src, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.experts.{d}.gate_up", .{ s_u32, geid }), 2 * mtp_inter, h);
+                    const dn = try resolveFitq2Expert(src, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.experts.{d}.down", .{ s_u32, geid }), h, mtp_inter);
+                    if ((dn.plan.rot_in != 1 and dn.plan.rot_in != 128) or mtp_inter % @max(gu.plan.rot_out, 1) != 0) {
+                        return error.UnsupportedFitqExpertRotation;
+                    }
+                    const gu_desc = try fitq.uploadMatrixPlan(fitq.Fitq2Source, allocator, device, &s_arena, src, &s_signs, fitq.v2_codec_opts, gu.name, &gu.plan, null);
+                    const dn_desc = try fitq.uploadMatrixPlan(fitq.Fitq2Source, allocator, device, &s_arena, src, &s_signs, fitq.v2_codec_opts, dn.name, &dn.plan, null);
+                    if (ei_loc == 0) {
+                        gu_rot_in = gu_desc.rot_in;
+                        gu_sign_va = gu_desc.sign_in_va;
+                    } else if (gu_desc.rot_in != gu_rot_in or gu_desc.sign_in_va != gu_sign_va) {
+                        return error.NonUniformFitq2GateUpRotation;
+                    }
+                    gu_descs[ei_loc] = gu_desc;
+                    dn_descs[ei_loc] = dn_desc;
+                    gu_codes |= @as(u32, 1) << @intCast(gu_desc.code);
+                    dn_codes |= @as(u32, 1) << @intCast(dn_desc.code);
+                }
+                const gu_sl = try s_arena.allocUpload(device, std.mem.sliceAsBytes(gu_descs), 64);
+                const dn_sl = try s_arena.allocUpload(device, std.mem.sliceAsBytes(dn_descs), 64);
+                experts_fitq = .{
+                    .gate_up_descs_va = gu_sl.va,
+                    .down_descs_va = dn_sl.va,
+                    .gate_up_sign_va = gu_sign_va,
+                    .gate_up_rot_in = gu_rot_in,
+                    .gate_up_codes = gu_codes,
+                    .down_codes = dn_codes,
+                    .n_experts_local = ep_plan.n_experts_local,
+                    .ep_rank = ep_plan.ep_rank,
+                    .ep_world = ep_plan.ep_world,
+                    .host_experts = 0,
+                };
+            }
+
+            total_vram += s_arena.usedBytes();
+            dir.releaseShards();
+
+            const zero_mat: Mxfp8MatrixGpu = .{ .q_va = 0, .sc_va = 0, .n_rows = 0, .k_cols = 0 };
+            var sh_w1_meta_mat = zero_mat;
+            sh_w1_meta_mat.n_rows = est.sh_inter;
+            sh_w1_meta_mat.k_cols = h;
+            stages[si] = .{
+                .arena = s_arena,
+                .hc_attn = hc_attn,
+                .hc_ffn = hc_ffn,
+                .attn_norm_va = attn_norm.va,
+                .attn_norm_is_bf16 = attn_norm.is_bf16,
+                .q_norm_va = q_norm.va,
+                .q_norm_is_bf16 = q_norm.is_bf16,
+                .kv_norm_va = kv_norm.va,
+                .kv_norm_is_bf16 = kv_norm.is_bf16,
+                .attn_sink_va = attn_sink_va,
+                .wq_a = zero_mat,
+                .wq_b = zero_mat,
+                .wkv = zero_mat,
+                .wo_a_q_va = 0,
+                .wo_a_sc_va = 0,
+                .wo_a_group_n = o_rank,
+                .wo_a_group_k = o_grp_in,
+                .wo_a_q_stride = 0,
+                .wo_a_sc_stride = 0,
+                .wo_a_scale_2d32 = false,
+                .wo_b = zero_mat,
+                .ffn_norm_va = ffn_norm.va,
+                .ffn_norm_is_bf16 = ffn_norm.is_bf16,
+                .gate_w_va = gate_w.va,
+                .gate_w_is_bf16 = gate_w.is_bf16,
+                .gate_bias_va = gate_bias_va,
+                .shared_w1 = sh_w1_meta_mat,
+                .shared_w3 = zero_mat,
+                .shared_w2 = zero_mat,
+                .experts_w1_q_va = 0,
+                .experts_w1_sc_va = 0,
+                .experts_w3_q_va = 0,
+                .experts_w3_sc_va = 0,
+                .experts_w2_q_va = 0,
+                .experts_w2_sc_va = 0,
+                .w13_weight_stride = 0,
+                .w13_scales_stride = 0,
+                .w2_weight_stride = 0,
+                .w2_scales_stride = 0,
+                .wq_a_fitq = wq_a_fitq,
+                .wq_b_fitq = wq_b_fitq,
+                .wkv_fitq = wkv_fitq,
+                .wo_a_fitq = wo_a_fitq,
+                .n_wo_a_fitq = o_groups,
+                .wo_b_fitq = wo_b_fitq,
+                .shared_w1_fitq = sh_w1_fitq,
+                .shared_w3_fitq = sh_w3_fitq,
+                .shared_w2_fitq = sh_w2_fitq,
+                .experts_fitq = experts_fitq,
+            };
+            inited += 1;
+        }
+
+        try out_log.print(
+            "[dsv41-mtp] loaded {d} bundled FITQ2 DSpark/MTP stages (block={d} experts={d}/{d} ep={d}/{d} top_k={d} resident={d:.2} GiB)\n",
+            .{ n_stages, block_size, ep_plan.n_experts_local, n_experts, ep_plan.ep_rank, ep_plan.ep_world, top_k, @as(f64, @floatFromInt(total_vram)) / (1024.0 * 1024.0 * 1024.0) },
+        );
+        try out_log.flush();
+
+        return .{
+            .allocator = allocator,
+            .device = device,
+            .globals_arena = globals_arena,
+            .stages = stages,
+            .n_taps = n_taps,
+            .block_size = block_size,
+            .noise_token_id = mc.dspark_noise_token_id,
+            .markov_rank = markov_rank,
+            .n_experts = n_experts,
+            .n_experts_local = ep_plan.n_experts_local,
+            .ep_world = ep_plan.ep_world,
+            .ep_rank = ep_plan.ep_rank,
+            .top_k = top_k,
+            .main_proj = .{ .q_va = 0, .sc_va = 0, .n_rows = h, .k_cols = n_taps * h },
+            .main_norm_va = main_norm.va,
+            .main_norm_is_bf16 = main_norm.is_bf16,
+            .norm_va = final_norm.va,
+            .norm_is_bf16 = final_norm.is_bf16,
+            .markov_embed_va = m_emb.va,
+            .markov_head_va = m_head.va,
+            .markov_is_bf16 = markov_is_bf16,
+            .confidence_proj_va = conf_w.va,
+            .confidence_w_dtype = conf_dtype,
+            .total_vram_bytes = total_vram,
+            .is_fitq2 = true,
+            .main_proj_fitq = main_proj_fitq,
+        };
     }
 
     pub fn loadFromDir(
@@ -496,7 +871,95 @@ pub const MtpWeights = struct {
         max_prefill_chunk: u32,
         tp_world: u32,
     ) !MtpFootprint {
+        return estimateDirectoryFootprintWithIoEx(allocator, null, model_path, mc, max_prefill_chunk, tp_world);
+    }
+
+    pub fn estimateDirectoryFootprintWithIoEx(
+        allocator: std.mem.Allocator,
+        io_opt: ?std.Io,
+        model_path: []const u8,
+        mc: *const model_config.ModelConfig,
+        max_prefill_chunk: u32,
+        tp_world: u32,
+    ) !MtpFootprint {
         if (std.mem.endsWith(u8, model_path, ".hix2pack") or mc.mtp_num_hidden_layers == 0) return .{};
+        if (io_opt) |io| {
+            if (mc.quant_format == .fitq and mc.quant_version == 2) {
+                if (fitq.openFitq2ContainerAndConfig(allocator, io, model_path, .deepseek41, false)) |opened_val| {
+                    var opened = opened_val;
+                    defer opened.c.close();
+                    const src: fitq.Fitq2Source = .{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+                    if (hasFitq2Mtp(&src)) {
+                        var dir = try SafetensorsDir.open(allocator, model_path);
+                        defer dir.deinit();
+                        const n_stages: usize = @min(@max(@as(usize, mc.mtp_num_hidden_layers), 1), MAX_MTP_STAGES);
+                        const last_stage = n_stages - 1;
+                        const n_experts = ds41_cfg.dsparkExperts(mc);
+                        const ep_plan = planMtpEpSharding(n_experts, tp_world, 0);
+                        const top_k = ds41_cfg.dsparkTopK(mc);
+                        const block_size: usize = @min(ds41_cfg.dsparkBlockSize(mc), @as(u32, MAX_DRAFT_BLOCK));
+                        const n_taps: u32 = try validateDsparkTargets(mc);
+                        const markov_rank = if (mc.mtp_markov_rank > 0) mc.mtp_markov_rank else 256;
+                        var nb: [256]u8 = undefined;
+                        const mp_plan = try fitq2_dense.resolveMat(&src, &nb, "mtp.0.main_proj", .{}, mc.hidden_size, n_taps * mc.hidden_size);
+                        const main_norm_tr = try reqMtpTensor(&dir, "mtp.0.main_norm.weight");
+                        const final_norm_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.norm.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+                        const m_emb_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.embed.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+                        const m_head_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.head.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+                        const conf_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.confidence_head.proj.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+                        var weights_total: u64 = 1024 * 1024 + mp_plan.arenaBytes() + main_norm_tr.bytes.len +
+                            final_norm_res.bytes.len + m_emb_res.bytes.len + m_head_res.bytes.len + conf_res.bytes.len + 8192;
+                        var sh_inter: usize = if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mtpInterDim(mc);
+                        for (0..n_stages) |si| {
+                            const est = try estimateFitq2StageBytes(&src, &dir, mc, @intCast(si), ep_plan);
+                            weights_total += est.bytes;
+                            sh_inter = @max(sh_inter, est.sh_inter);
+                        }
+                        const win_cap: u64 = if (mc.sliding_window_size > 0) mc.sliding_window_size else 128;
+                        const hd: u64 = mc.head_dim;
+                        const taps_elems: u64 = @as(u64, n_taps) * mc.hidden_size;
+                        const kv_bytes: u64 = @as(u64, n_stages) * win_cap * hd * 2 + taps_elems * 2 + @as(u64, n_stages) * (MAX_DRAFT_BLOCK + 1) * hd * 2 + 4096;
+                        const max_m: u64 = @max(@as(u64, max_prefill_chunk), block_size);
+                        const h: u64 = mc.hidden_size;
+                        const hc: u64 = @max(mc.hc_count, 4);
+                        const n_heads: u64 = mc.num_attention_heads;
+                        const o_groups: u64 = ds41_cfg.oGroups(mc);
+                        const o_grp_in: u64 = (n_heads * hd) / o_groups;
+                        const o_tot: u64 = ds41_cfg.oTotalRank(mc);
+                        const inter: u64 = mtpInterDim(mc);
+                        const tk: u64 = top_k;
+                        const ne: u64 = n_experts;
+                        const max_seed_k: usize = @intCast(@max(n_taps * h, @max(h, @max(mc.q_lora_rank, @max(o_grp_in, @max(o_tot, sh_inter))))));
+                        var scr: u64 = 0;
+                        scr += block_size * 4 + 256;
+                        scr += max_m * n_taps * h * 2 + 256;
+                        scr += max_m * h * 2 + 256;
+                        scr += block_size * hc * h * 4 + 256;
+                        scr += block_size * 24 * 4 * 2 + 512;
+                        scr += block_size * 64 * 25 * 4 + 256;
+                        scr += max_m * h * 4 + max_m * h * 2 * 2 + 1024;
+                        scr += block_size * mc.q_lora_rank * 2 + 256;
+                        scr += block_size * n_heads * hd * 2 * 2 + 512;
+                        scr += max_m * hd * 2 + block_size * hd * 2 + 512;
+                        scr += block_size * o_grp_in * 2 + block_size * mc.o_lora_rank * 2 + block_size * o_tot * 2 + 1024;
+                        scr += block_size * ne * 4 * 2 + 512;
+                        scr += block_size * tk * 4 * 2 + 512;
+                        const max_padded = block_size * tk + ne * 32 + 64;
+                        scr += max_padded * 4 + (max_padded / 4 + 16) * 4 + 256;
+                        scr += @max(block_size * tk * inter, block_size * sh_inter) * 2 * 2 + 512;
+                        scr += block_size * tk * h * 2 + block_size * h * 2 + 512;
+                        scr += block_size * h * 2 * 2 + 512;
+                        scr += block_size * mc.vocab_size * 4 + 256;
+                        scr += block_size * markov_rank * 2 + 256;
+                        scr += block_size * 4 + 256;
+                        scr += @as(u64, max_m) * (max_seed_k + 8 * ((max_seed_k + 127) / 128)) + 3 * 128;
+                        scr += fitq2_experts.Forward.scratchBytes(block_size, top_k, @intCast(h), @intCast(inter));
+                        scr += 2 * 1024 * 1024 + 64;
+                        return .{ .weights_bytes = weights_total, .kv_bytes = kv_bytes, .scratch_bytes = scr };
+                    }
+                } else |_| {}
+            }
+        }
         var dir = try SafetensorsDir.open(allocator, model_path);
         defer dir.deinit();
         if (!hasMtpInDir(&dir)) return .{};
@@ -1384,6 +1847,9 @@ const MtpPeerRank = struct {
     logits_s: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     argmax_val_s: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     next_tok_s: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    fitq2_kernels: ?fitq.Fitq2Kernels = null,
+    fitq2_proj_scratch: ?fitq2_proj.Scratch = null,
+    fitq2_moe: ?fitq2_experts.Forward = null,
 };
 
 const MtpRankView = struct {
@@ -1393,6 +1859,9 @@ const MtpRankView = struct {
     mk: *const MtpKernels,
     bk: *const BaseDs41Kernels,
     scratch: *VramArena,
+    fitq2_kernels: ?*const fitq.Fitq2Kernels = null,
+    fitq2_proj_scratch: ?fitq2_proj.Scratch = null,
+    fitq2_moe: ?*const fitq2_experts.Forward = null,
     ids_s: arena_mod.VramSlice,
     taps_f16_va: u64,
     main_x_va: u64,
@@ -1427,6 +1896,52 @@ const MtpRankView = struct {
 
     fn sub(self: MtpRankView, device: hal.DeviceHAL, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
         try device.submitKernelEx(self.q, kd, grid, block, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    }
+
+    fn launchMat(
+        self: MtpRankView,
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        mxfp: Mxfp8MatrixGpu,
+        fitq_opt: ?fitq2_proj.Projection,
+        x_va: u64,
+        tokens: u32,
+        out_va: u64,
+        cap_patches: ?*std.ArrayList(DsparkPatch),
+        cap_graph: ?*const aql_graph.AqlGraph,
+        patch_kind: ?@FieldType(DsparkPatch, "kind"),
+        patch_stage: u8,
+    ) !void {
+        const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
+        if (fitq_opt) |proj| {
+            const fk = self.fitq2_kernels orelse return error.MissingFitq2Kernels;
+            const scr = self.fitq2_proj_scratch orelse return error.InsufficientFitq2ProjectionScratch;
+            const k = proj.desc.k_cols;
+            const quant = abi.Hix2FitqQuantA8Blk128Args{
+                .x_va = x_va,
+                .sign_in_va = proj.desc.sign_in_va,
+                .out_i8_va = scr.activation.va,
+                .out_sc_va = scr.scales.va,
+                .out_sum_va = scr.sums.va,
+                .n_rows = tokens,
+                .k_cols = k,
+                .rot_in = proj.desc.rot_in,
+                .x_stride = k,
+                .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+                ._pad = 0,
+            };
+            const lds: u32 = if (proj.desc.rot_in > 1024) 16384 else 0;
+            try device.submitKernelEx(self.q, fk.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, lds, std.mem.asBytes(&quant), null, opts);
+            if (patch_kind) |pk| {
+                try MtpRuntime.recordPatchTo(allocator, cap_patches, cap_graph, pk, patch_stage, @offsetOf(abi.Hix2FitqQuantA8Blk128Args, "x_va"));
+            }
+            try proj.submitWithOpts(device, self.q, fk, scr, x_va, k, out_va, proj.desc.r_total, tokens, opts, .{ .skip_quant = true });
+        } else {
+            try launchMxfp8Matmul(device, self.q, self.mk, mxfp, x_va, tokens, out_va);
+            if (patch_kind) |pk| {
+                try MtpRuntime.recordPatchTo(allocator, cap_patches, cap_graph, pk, patch_stage, if (mxfp.is_mxfp4) @offsetOf(abi.Hix2Mxfp4GemmArgs, "a_va") else @offsetOf(abi.Hix2Mxfp8GemmArgs, "a_va"));
+            }
+        }
     }
 };
 
@@ -1498,6 +2013,9 @@ pub const MtpRuntime = struct {
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     head_sharded: bool = false,
     head_vocab_local: u32 = 0,
+    fitq2_kernels: ?fitq.Fitq2Kernels = null,
+    fitq2_proj_scratch: ?fitq2_proj.Scratch = null,
+    fitq2_moe: ?fitq2_experts.Forward = null,
 
     pub fn setRdnaMode(self: *MtpRuntime, is_rdna: bool) void {
         self.mk.is_rdna = is_rdna;
@@ -1547,6 +2065,7 @@ pub const MtpRuntime = struct {
             return error.UnsupportedTpGeometry;
         }
         const mk = try MtpKernels.load(allocator, io, device, dev_idx, hsaco_dir);
+        const fitq2_k0: ?fitq.Fitq2Kernels = if (mw.is_fitq2) try fitq.Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else null;
         const max_m: usize = @max(@as(usize, max_prefill_chunk), mw.block_size);
         const b: usize = mw.block_size;
         const h: usize = mc.hidden_size;
@@ -1581,6 +2100,11 @@ pub const MtpRuntime = struct {
         tot += max_padded * 4 + (max_padded / 4 + 16) * 4 + 256;
         tot += @max(b * tk * inter, b * sh_inter) * 2 * 2 + 512; // gate_buf, up_buf
         tot += b * tk * h * 2 + b * h * 2 + 512; // routed_out, shared_out
+        const fitq2_max_k: usize = @max(mw.n_taps * h, @max(h, @max(mc.q_lora_rank, @max(o_grp_in, @max(o_tot, sh_inter)))));
+        if (mw.is_fitq2) {
+            tot += max_m * (fitq2_max_k + 8 * ((fitq2_max_k + 127) / 128)) + 3 * 128;
+            tot += fitq2_experts.Forward.scratchBytes(b, tk, @intCast(h), @intCast(inter));
+        }
         const r0_tot = tot + b * h * 2 * 2 + 512 + b * mc.vocab_size * 4 + 256 + b * mw.markov_rank * 2 + 256 + b * 4 + 256 + 128;
         const peer_head_extra: usize = if (head_sharded) b * h * 2 * 2 + 512 + b * @as(usize, head_vocab_local) * 4 + 256 + 128 else 0;
         const peer_tot = tot + peer_head_extra;
@@ -1603,8 +2127,11 @@ pub const MtpRuntime = struct {
             peers = try allocator.alloc(MtpPeerRank, peer_inits.len);
             for (peer_inits, 0..) |pi, idx| {
                 const p_mk = try MtpKernels.load(allocator, io, device, pi.dev_idx, hsaco_dir);
+                const p_fk: ?fitq.Fitq2Kernels = if (mw.is_fitq2) try fitq.Fitq2Kernels.load(allocator, io, device, pi.dev_idx, hsaco_dir) else null;
                 var p_scr = try VramArena.init(device, pi.dev_idx, peer_tot + 2 * 1024 * 1024, mem_kind);
                 errdefer p_scr.deinit(device);
+                const p_fitq_proj_scr: ?fitq2_proj.Scratch = if (mw.is_fitq2) try fitq2_proj.Scratch.alloc(&p_scr, @intCast(max_m), @intCast(fitq2_max_k)) else null;
+                const p_fitq_moe: ?fitq2_experts.Forward = if (mw.is_fitq2) try fitq2_experts.Forward.init(&p_scr, p_fk.?, @intCast(b), tk, @intCast(h), @intCast(inter)) else null;
                 peers[idx] = .{
                     .dev_idx = pi.dev_idx,
                     .q = pi.q,
@@ -1613,6 +2140,9 @@ pub const MtpRuntime = struct {
                     .mk = p_mk,
                     .bk = pi.bk,
                     .scratch = p_scr,
+                    .fitq2_kernels = p_fk,
+                    .fitq2_proj_scratch = p_fitq_proj_scr,
+                    .fitq2_moe = p_fitq_moe,
                     .ids_s = try p_scr.alloc(b * 4, 256),
                     .taps_f16_va = (try p_scr.alloc(max_m * mw.n_taps * h * 2, 256)).va,
                     .main_x_va = (try p_scr.alloc(max_m * h * 2, 256)).va,
@@ -1654,6 +2184,9 @@ pub const MtpRuntime = struct {
                 peers_inited += 1;
             }
         }
+
+        const fitq_proj_scr0: ?fitq2_proj.Scratch = if (mw.is_fitq2) try fitq2_proj.Scratch.alloc(&scratch, @intCast(max_m), @intCast(fitq2_max_k)) else null;
+        const fitq_moe0: ?fitq2_experts.Forward = if (mw.is_fitq2) try fitq2_experts.Forward.init(&scratch, fitq2_k0.?, @intCast(b), tk, @intCast(h), @intCast(inter)) else null;
 
         return .{
             .allocator = allocator,
@@ -1709,6 +2242,9 @@ pub const MtpRuntime = struct {
             .tp_queues = tp_queues,
             .head_sharded = head_sharded,
             .head_vocab_local = head_vocab_local,
+            .fitq2_kernels = fitq2_k0,
+            .fitq2_proj_scratch = fitq_proj_scr0,
+            .fitq2_moe = fitq_moe0,
         };
     }
 
@@ -1750,6 +2286,9 @@ pub const MtpRuntime = struct {
             .mk = &self.mk,
             .bk = &self.bk,
             .scratch = &self.scratch,
+            .fitq2_kernels = if (self.fitq2_kernels) |*fk| fk else null,
+            .fitq2_proj_scratch = self.fitq2_proj_scratch,
+            .fitq2_moe = if (self.fitq2_moe) |*fm| fm else null,
             .ids_s = self.ids_s,
             .taps_f16_va = self.taps_f16_va,
             .main_x_va = self.main_x_va,
@@ -1792,6 +2331,9 @@ pub const MtpRuntime = struct {
             .mk = &p.mk,
             .bk = &p.bk,
             .scratch = &p.scratch,
+            .fitq2_kernels = if (p.fitq2_kernels) |*fk| fk else null,
+            .fitq2_proj_scratch = p.fitq2_proj_scratch,
+            .fitq2_moe = if (p.fitq2_moe) |*fm| fm else null,
             .ids_s = p.ids_s,
             .taps_f16_va = p.taps_f16_va,
             .main_x_va = p.main_x_va,
@@ -1892,7 +2434,7 @@ pub const MtpRuntime = struct {
         m_kv.next_main_pos = start_pos + m_tokens - 1;
         m_kv.has_seeded = true;
 
-        try launchMxfp8Matmul(self.device, rv.q, rv.mk, rv.mw.main_proj, rv.taps_f16_va, m_tokens, rv.main_x_va);
+        try rv.launchMat(self.allocator, self.device, rv.mw.main_proj, rv.mw.main_proj_fitq, rv.taps_f16_va, m_tokens, rv.main_x_va, null, null, null, 0);
         try rv.sub(self.device, rv.bk.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
             .x_va = rv.main_x_va,
             .w_va = rv.mw.main_norm_va,
@@ -1909,7 +2451,7 @@ pub const MtpRuntime = struct {
 
         const win_rows = @min(m_tokens, m_kv.window_cap);
         for (rv.mw.stages, 0..) |*st_w, si| {
-            try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wkv, rv.main_x_va, m_tokens, rv.kv_va);
+            try rv.launchMat(self.allocator, self.device, st_w.wkv, st_w.wkv_fitq, rv.main_x_va, m_tokens, rv.kv_va, null, null, null, 0);
             try rv.sub(self.device, rv.bk.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                 .x_va = rv.kv_va,
                 .w_va = st_w.kv_norm_va,
@@ -2047,7 +2589,7 @@ pub const MtpRuntime = struct {
             .eps = eps,
         });
 
-        try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wkv, rv.main_x_va, 1, rv.kv_va);
+        try rv.launchMat(self.allocator, self.device, st_w.wkv, st_w.wkv_fitq, rv.main_x_va, 1, rv.kv_va, cap_patches, cap_graph, null, @intCast(si));
         try rv.sub(self.device, rv.bk.rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
             .x_va = rv.kv_va,
             .w_va = st_w.kv_norm_va,
@@ -2090,7 +2632,7 @@ pub const MtpRuntime = struct {
         try recordPatchTo(self.allocator, cap_patches, cap_graph, .main_pos, @intCast(si), @offsetOf(abi.Hix2Ds41DsparkKvCommitArgs, "start_pos"));
         try recordPatchTo(self.allocator, cap_patches, cap_graph, .window_va, @intCast(si), @offsetOf(abi.Hix2Ds41DsparkKvCommitArgs, "window_va"));
 
-        try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wq_a, rv.norm_out_va, b, rv.qr_va);
+        try rv.launchMat(self.allocator, self.device, st_w.wq_a, st_w.wq_a_fitq, rv.norm_out_va, b, rv.qr_va, cap_patches, cap_graph, null, @intCast(si));
         try rv.sub(self.device, rv.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
             .x_va = rv.qr_va,
             .w_va = st_w.q_norm_va,
@@ -2104,7 +2646,7 @@ pub const MtpRuntime = struct {
             .out_is_f32 = 0,
             .eps = eps,
         });
-        try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wq_b, rv.qr_va, b, rv.q_va);
+        try rv.launchMat(self.allocator, self.device, st_w.wq_b, st_w.wq_b_fitq, rv.qr_va, b, rv.q_va, cap_patches, cap_graph, null, @intCast(si));
         try rv.sub(self.device, rv.bk.rope_partial, .{ n_heads, b, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
             .x_va = rv.q_va,
             .m_tokens = b,
@@ -2124,7 +2666,7 @@ pub const MtpRuntime = struct {
         });
         try recordPatchTo(self.allocator, cap_patches, cap_graph, .draft_pos, @intCast(si), @offsetOf(abi.Hix2Ds41RopeArgs, "start_pos"));
 
-        try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wkv, rv.norm_out_va, b, rv.draft_kv_va);
+        try rv.launchMat(self.allocator, self.device, st_w.wkv, st_w.wkv_fitq, rv.norm_out_va, b, rv.draft_kv_va, cap_patches, cap_graph, null, @intCast(si));
         try rv.sub(self.device, rv.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
             .x_va = rv.draft_kv_va,
             .w_va = st_w.kv_norm_va,
@@ -2192,7 +2734,27 @@ pub const MtpRuntime = struct {
 
         const row_in_stride = n_heads * hd;
         const row_out_stride = o_tot;
-        if (!st_w.wo_a_is_mxfp4 and rv.mk.mxfp8_wo_a_gemv != null and row_in_stride == o_groups * o_grp_in and row_out_stride == o_groups * o_rank) {
+        if (st_w.n_wo_a_fitq > 0) {
+            for (0..o_groups) |g| {
+                try rv.sub(self.device, rv.bk.strided_copy_2d, .{ (b * o_grp_in + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                    .src_va = rv.o_va + @as(u64, g) * o_grp_in * 2,
+                    .dst_va = rv.wo_a_in_va,
+                    .m_tokens = b,
+                    .width = o_grp_in,
+                    .src_stride = row_in_stride,
+                    .dst_stride = o_grp_in,
+                });
+                try rv.launchMat(self.allocator, self.device, .{ .q_va = 0, .sc_va = 0, .n_rows = 0, .k_cols = 0 }, st_w.wo_a_fitq[g], rv.wo_a_in_va, b, rv.wo_a_out_va, cap_patches, cap_graph, null, @intCast(si));
+                try rv.sub(self.device, rv.bk.strided_copy_2d, .{ (b * o_rank + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                    .src_va = rv.wo_a_out_va,
+                    .dst_va = rv.grouped_va + @as(u64, g) * o_rank * 2,
+                    .m_tokens = b,
+                    .width = o_rank,
+                    .src_stride = o_rank,
+                    .dst_stride = row_out_stride,
+                });
+            }
+        } else if (!st_w.wo_a_is_mxfp4 and rv.mk.mxfp8_wo_a_gemv != null and row_in_stride == o_groups * o_grp_in and row_out_stride == o_groups * o_rank) {
             try rv.sub(self.device, rv.mk.mxfp8_wo_a_gemv.?, .{ (st_w.wo_a_group_n + 3) / 4, o_groups, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Mxfp8WoAArgs{
                 .a_va = rv.o_va,
                 .b_q_va = st_w.wo_a_q_va,
@@ -2237,7 +2799,7 @@ pub const MtpRuntime = struct {
                 });
             }
         }
-        try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wo_b, rv.grouped_va, b, rv.delta_va);
+        try rv.launchMat(self.allocator, self.device, st_w.wo_b, st_w.wo_b_fitq, rv.grouped_va, b, rv.delta_va, cap_patches, cap_graph, null, @intCast(si));
         try rv.sub(self.device, rv.bk.mhc_combine, .{ b, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
             .res_va = rv.res_va,
             .delta_va = rv.delta_va,
@@ -2298,7 +2860,21 @@ pub const MtpRuntime = struct {
         // Shared expert computed on rank 0 only so AllReduce adds shared exactly once.
         if (rv.mw.ep_rank == 0) {
             const sh_inter = st_w.shared_w1.n_rows;
-            if (canUseMxfp8W13Swiglu(rv.mk, st_w.shared_w1, st_w.shared_w3, b, rv.norm_out_va)) {
+            if (st_w.shared_w1_fitq != null) {
+                try rv.launchMat(self.allocator, self.device, st_w.shared_w1, st_w.shared_w1_fitq, rv.norm_out_va, b, rv.gate_buf_va, cap_patches, cap_graph, null, @intCast(si));
+                try rv.launchMat(self.allocator, self.device, st_w.shared_w3, st_w.shared_w3_fitq, rv.norm_out_va, b, rv.up_buf_va, cap_patches, cap_graph, null, @intCast(si));
+                try rv.sub(self.device, rv.bk.clamped_swiglu, .{ (b * sh_inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
+                    .gate_va = rv.gate_buf_va,
+                    .up_va = rv.up_buf_va,
+                    .out_va = rv.gate_buf_va,
+                    .n_rows = b,
+                    .inter_dim = sh_inter,
+                    .in_stride = sh_inter,
+                    .out_stride = sh_inter,
+                    .limit = self.mc.swiglu_limit,
+                    .pad0 = 0,
+                });
+            } else if (canUseMxfp8W13Swiglu(rv.mk, st_w.shared_w1, st_w.shared_w3, b, rv.norm_out_va)) {
                 const sw_k = if (b == 1) rv.mk.mxfp8_w13_swiglu_m8_w1.? else rv.mk.mxfp8_w13_swiglu_m8.?;
                 const sw_gx: u32 = if (b == 1) sh_inter else (sh_inter + 3) / 4;
                 const sw_bx: u32 = if (b == 1) 32 else 128;
@@ -2318,7 +2894,7 @@ pub const MtpRuntime = struct {
                     .pad0 = 0,
                 });
             }
-            try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.shared_w2, rv.gate_buf_va, b, rv.shared_out_va);
+            try rv.launchMat(self.allocator, self.device, st_w.shared_w2, st_w.shared_w2_fitq, rv.gate_buf_va, b, rv.shared_out_va, cap_patches, cap_graph, null, @intCast(si));
         }
 
         const rt_args = abi.Hix2Ds41RouterSplitArgs{
@@ -2378,6 +2954,11 @@ pub const MtpRuntime = struct {
         h: u32,
         inter: u32,
     ) !void {
+        if (st_w.experts_fitq) |bank| {
+            const fm = rv.fitq2_moe orelse return error.MissingFitq2ClampedSwiglu;
+            try fm.submit(self.device, rv.q, bank, rv.norm_out_va, eids_va, rv.routed_out_va, b, tk, h, inter, self.mc.swiglu_limit, .routed);
+            return;
+        }
         const disp = selectDraftMoeDispatchEx(
             rv.mk,
             st_w.experts_is_mxfp4,
@@ -2723,9 +3304,11 @@ pub const MtpRuntime = struct {
         }
 
         if (!(can_graph and graph_hit)) {
+            const r0_v = self.rank0View();
+            const cap_p0: ?*std.ArrayList(DsparkPatch) = if (capturing) &self.draft_patches[0] else null;
+            const cap_g0: ?*const aql_graph.AqlGraph = if (capturing) &(self.draft_graphs[0].?) else null;
             // main_x = main_norm(main_proj(last_main_hidden))
-            try launchMxfp8Matmul(self.device, self.q, &self.mk, self.mw.main_proj, m_kv.last_main_hidden_va, 1, self.main_x_va);
-            try self.recordDraftPatchAt(0, capturing, .last_main_hidden, 0, if (self.mw.main_proj.is_mxfp4) @offsetOf(abi.Hix2Mxfp4GemmArgs, "a_va") else @offsetOf(abi.Hix2Mxfp8GemmArgs, "a_va"));
+            try r0_v.launchMat(self.allocator, self.device, self.mw.main_proj, self.mw.main_proj_fitq, m_kv.last_main_hidden_va, 1, self.main_x_va, cap_p0, cap_g0, .last_main_hidden, 0);
             try self.sub(self.bk.rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                 .x_va = self.main_x_va,
                 .w_va = self.mw.main_norm_va,
@@ -2759,8 +3342,7 @@ pub const MtpRuntime = struct {
                 for (self.peers, 0..) |*p, idx| {
                     const pv = peerView(p);
                     const p_kv = peer_kvs[idx].?;
-                    try launchMxfp8Matmul(self.device, pv.q, pv.mk, pv.mw.main_proj, p_kv.last_main_hidden_va, 1, pv.main_x_va);
-                    try self.recordDraftPatchAt(idx + 1, capturing, .last_main_hidden, 0, if (pv.mw.main_proj.is_mxfp4) @offsetOf(abi.Hix2Mxfp4GemmArgs, "a_va") else @offsetOf(abi.Hix2Mxfp8GemmArgs, "a_va"));
+                    try pv.launchMat(self.allocator, self.device, pv.mw.main_proj, pv.mw.main_proj_fitq, p_kv.last_main_hidden_va, 1, pv.main_x_va, if (capturing) &self.draft_patches[idx + 1] else null, if (capturing) &(self.draft_graphs[idx + 1].?) else null, .last_main_hidden, 0);
                     try pv.sub(self.device, pv.bk.rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                         .x_va = pv.main_x_va,
                         .w_va = pv.mw.main_norm_va,
@@ -2866,7 +3448,7 @@ pub const MtpRuntime = struct {
                 });
 
                 // main_kv at main_pos -> commit to window
-                try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.wkv, self.main_x_va, 1, self.kv_va);
+                try r0_v.launchMat(self.allocator, self.device, st_w.wkv, st_w.wkv_fitq, self.main_x_va, 1, self.kv_va, cap_p0, cap_g0, null, @intCast(si));
                 try self.sub(self.bk.rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                     .x_va = self.kv_va,
                     .w_va = st_w.kv_norm_va,
@@ -2910,7 +3492,7 @@ pub const MtpRuntime = struct {
                 try self.recordDraftPatch(capturing, .window_va, @intCast(si), @offsetOf(abi.Hix2Ds41DsparkKvCommitArgs, "window_va"));
 
                 // Draft Q & draft KV at draft_pos..draft_pos+b
-                try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.wq_a, self.norm_out_va, b, self.qr_va);
+                try r0_v.launchMat(self.allocator, self.device, st_w.wq_a, st_w.wq_a_fitq, self.norm_out_va, b, self.qr_va, cap_p0, cap_g0, null, @intCast(si));
                 try self.sub(self.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                     .x_va = self.qr_va,
                     .w_va = st_w.q_norm_va,
@@ -2924,7 +3506,7 @@ pub const MtpRuntime = struct {
                     .out_is_f32 = 0,
                     .eps = eps,
                 });
-                try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.wq_b, self.qr_va, b, self.q_va);
+                try r0_v.launchMat(self.allocator, self.device, st_w.wq_b, st_w.wq_b_fitq, self.qr_va, b, self.q_va, cap_p0, cap_g0, null, @intCast(si));
                 try self.sub(self.bk.rope_partial, .{ n_heads, b, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
                     .x_va = self.q_va,
                     .m_tokens = b,
@@ -2944,7 +3526,7 @@ pub const MtpRuntime = struct {
                 });
                 try self.recordDraftPatch(capturing, .draft_pos, @intCast(si), @offsetOf(abi.Hix2Ds41RopeArgs, "start_pos"));
 
-                try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.wkv, self.norm_out_va, b, self.draft_kv_va);
+                try r0_v.launchMat(self.allocator, self.device, st_w.wkv, st_w.wkv_fitq, self.norm_out_va, b, self.draft_kv_va, cap_p0, cap_g0, null, @intCast(si));
                 try self.sub(self.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                     .x_va = self.draft_kv_va,
                     .w_va = st_w.kv_norm_va,
@@ -3014,7 +3596,27 @@ pub const MtpRuntime = struct {
                 // Grouped wo_a -> wo_b
                 const row_in_stride = n_heads * hd;
                 const row_out_stride = o_tot;
-                if (!st_w.wo_a_is_mxfp4 and self.mk.mxfp8_wo_a_gemv != null and row_in_stride == o_groups * o_grp_in and row_out_stride == o_groups * o_rank) {
+                if (st_w.n_wo_a_fitq > 0) {
+                    for (0..o_groups) |g| {
+                        try self.sub(self.bk.strided_copy_2d, .{ (b * o_grp_in + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                            .src_va = self.o_va + @as(u64, g) * o_grp_in * 2,
+                            .dst_va = self.wo_a_in_va,
+                            .m_tokens = b,
+                            .width = o_grp_in,
+                            .src_stride = row_in_stride,
+                            .dst_stride = o_grp_in,
+                        });
+                        try r0_v.launchMat(self.allocator, self.device, .{ .q_va = 0, .sc_va = 0, .n_rows = 0, .k_cols = 0 }, st_w.wo_a_fitq[g], self.wo_a_in_va, b, self.wo_a_out_va, cap_p0, cap_g0, null, @intCast(si));
+                        try self.sub(self.bk.strided_copy_2d, .{ (b * o_rank + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                            .src_va = self.wo_a_out_va,
+                            .dst_va = self.grouped_va + @as(u64, g) * o_rank * 2,
+                            .m_tokens = b,
+                            .width = o_rank,
+                            .src_stride = o_rank,
+                            .dst_stride = row_out_stride,
+                        });
+                    }
+                } else if (!st_w.wo_a_is_mxfp4 and self.mk.mxfp8_wo_a_gemv != null and row_in_stride == o_groups * o_grp_in and row_out_stride == o_groups * o_rank) {
                     try self.sub(self.mk.mxfp8_wo_a_gemv.?, .{ (st_w.wo_a_group_n + 3) / 4, o_groups, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Mxfp8WoAArgs{
                         .a_va = self.o_va,
                         .b_q_va = st_w.wo_a_q_va,
@@ -3059,7 +3661,7 @@ pub const MtpRuntime = struct {
                         });
                     }
                 }
-                try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.wo_b, self.grouped_va, b, self.delta_va);
+                try r0_v.launchMat(self.allocator, self.device, st_w.wo_b, st_w.wo_b_fitq, self.grouped_va, b, self.delta_va, cap_p0, cap_g0, null, @intCast(si));
                 try self.sub(self.bk.mhc_combine, .{ b, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
                     .res_va = self.res_va,
                     .delta_va = self.delta_va,
@@ -3119,9 +3721,23 @@ pub const MtpRuntime = struct {
                     .eps = eps,
                 });
 
-                // Shared expert (MXFP8)
+                // Shared expert (MXFP8 or FITQ2)
                 const sh_inter = st_w.shared_w1.n_rows;
-                if (canUseMxfp8W13Swiglu(&self.mk, st_w.shared_w1, st_w.shared_w3, b, self.norm_out_va)) {
+                if (st_w.shared_w1_fitq != null) {
+                    try r0_v.launchMat(self.allocator, self.device, st_w.shared_w1, st_w.shared_w1_fitq, self.norm_out_va, b, self.gate_buf_va, cap_p0, cap_g0, null, @intCast(si));
+                    try r0_v.launchMat(self.allocator, self.device, st_w.shared_w3, st_w.shared_w3_fitq, self.norm_out_va, b, self.up_buf_va, cap_p0, cap_g0, null, @intCast(si));
+                    try self.sub(self.bk.clamped_swiglu, .{ (b * sh_inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
+                        .gate_va = self.gate_buf_va,
+                        .up_va = self.up_buf_va,
+                        .out_va = self.gate_buf_va,
+                        .n_rows = b,
+                        .inter_dim = sh_inter,
+                        .in_stride = sh_inter,
+                        .out_stride = sh_inter,
+                        .limit = self.mc.swiglu_limit,
+                        .pad0 = 0,
+                    });
+                } else if (canUseMxfp8W13Swiglu(&self.mk, st_w.shared_w1, st_w.shared_w3, b, self.norm_out_va)) {
                     const sw_k = if (b == 1) self.mk.mxfp8_w13_swiglu_m8_w1.? else self.mk.mxfp8_w13_swiglu_m8.?;
                     const sw_gx: u32 = if (b == 1) sh_inter else (sh_inter + 3) / 4;
                     const sw_bx: u32 = if (b == 1) 32 else 128;
@@ -3141,7 +3757,7 @@ pub const MtpRuntime = struct {
                         .pad0 = 0,
                     });
                 }
-                try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.shared_w2, self.gate_buf_va, b, self.shared_out_va);
+                try r0_v.launchMat(self.allocator, self.device, st_w.shared_w2, st_w.shared_w2_fitq, self.gate_buf_va, b, self.shared_out_va, cap_p0, cap_g0, null, @intCast(si));
 
                 // Router + Routed MXFP4 MoE
                 const rt_args = abi.Hix2Ds41RouterSplitArgs{
@@ -4856,4 +5472,28 @@ test "deepseek41 launchMxfpMatmul prefers 4-wave mxfp8_gemv_m8 on RDNA over 1-wa
     try std.testing.expectEqual(@as(u64, 3), cap.sym);
     try std.testing.expectEqual(@as(u32, 5120), cap.gx);
     try std.testing.expectEqual(@as(u32, 32), cap.bx);
+}
+
+test "estimateDirectoryFootprintWithIoEx falls back to SafetensorsDir for non-FITQ2 companion" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hdr = "{\"mtp.0.attn.wq_a.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]}}";
+    var st_buf: [256]u8 = undefined;
+    std.mem.writeInt(u64, st_buf[0..8], hdr.len, .little);
+    @memcpy(st_buf[8 .. 8 + hdr.len], hdr);
+    @memset(st_buf[8 + hdr.len .. 8 + hdr.len + 8], 0);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.safetensors", .data = st_buf[0 .. 8 + hdr.len + 8] });
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir_path);
+
+    var mc: model_config.ModelConfig = .{};
+    mc.arch = .deepseek41;
+    mc.quant_format = .fitq;
+    mc.quant_version = 2;
+    mc.mtp_num_hidden_layers = 1;
+    mc.dspark_target_layer_ids = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    mc.dspark_target_layer_ids_len = 1;
+    // Non-FITQ2 companion must fall through to SafetensorsDir (missing main_proj -> MissingMtpWeights), NOT return empty .{}.
+    try std.testing.expectError(error.MissingMtpWeights, MtpWeights.estimateDirectoryFootprintWithIoEx(a, std.testing.io, dir_path, &mc, 128, 1));
 }

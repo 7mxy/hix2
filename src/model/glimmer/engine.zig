@@ -418,6 +418,7 @@ pub const GlimmerEngine = struct {
         const sl = &self.slots[slot_idx];
         if (pos_start == 0) {
             self.rn.kv_pager.freeSequence(slot_idx);
+            self.rn.resetRkvSideSlot(slot_idx) catch {};
             sl.in_use = true;
             sl.processed_pos = 0;
             sl.generated_count = 0;
@@ -466,6 +467,7 @@ pub const GlimmerEngine = struct {
         if (slot_idx >= self.slots.len) return;
         const sl = &self.slots[slot_idx];
         self.rn.kv_pager.freeSequence(slot_idx);
+        self.rn.resetRkvSideSlot(slot_idx) catch {};
         sl.in_use = false;
         sl.processed_pos = 0;
         sl.generated_count = 0;
@@ -640,6 +642,7 @@ pub const GlimmerEngine = struct {
         }
         if (self.rn.kv_o1) |*ko| ko.resetSlot(sl.slot_idx) catch {};
         self.rn.kv_pager.freeSequence(sl.slot_idx);
+        self.rn.resetRkvSideSlot(sl.slot_idx) catch {};
         if (self.df2) |*d| d.kv_p.freeSequence(sl.slot_idx);
         if (self.solospec) |*ss| ss.resetSlot(sl.slot_idx);
         sl.in_use = false;
@@ -708,6 +711,7 @@ pub const GlimmerEngine = struct {
             if (sl.in_use and sl.req_id == req_id) {
                 if (self.rn.kv_o1) |*ko| ko.resetSlot(sl.slot_idx) catch {};
                 self.rn.kv_pager.freeSequence(sl.slot_idx);
+                self.rn.resetRkvSideSlot(sl.slot_idx) catch {};
                 if (self.df2) |*d| d.kv_p.freeSequence(sl.slot_idx);
                 if (self.solospec) |*ss| ss.resetSlot(sl.slot_idx);
                 sl.in_use = false;
@@ -779,7 +783,10 @@ pub const GlimmerEngine = struct {
             if (free_blks < total_need) {
                 const freed = self.evictRadixLru(total_need - free_blks);
                 if (free_blks + freed < total_need) {
-                    if (kept_prefix > 0) self.rn.kv_pager.freeSequence(sl.slot_idx);
+                    if (kept_prefix > 0) {
+                        self.rn.kv_pager.freeSequence(sl.slot_idx);
+                        self.rn.resetRkvSideSlot(sl.slot_idx) catch {};
+                    }
                     break;
                 }
             }
@@ -1230,6 +1237,7 @@ pub const GlimmerEngine = struct {
                     });
                     if (self.rn.kv_o1) |*ko| ko.resetSlot(victim.slot_idx) catch {};
                     self.rn.kv_pager.freeSequence(victim.slot_idx);
+                    self.rn.resetRkvSideSlot(victim.slot_idx) catch {};
                     if (self.df2) |*d| d.kv_p.freeSequence(victim.slot_idx);
                     if (self.solospec) |*ss| ss.resetSlot(victim.slot_idx);
                     victim.in_use = false;
@@ -1716,6 +1724,7 @@ pub const GlimmerEngine = struct {
         defer self.rn.spotlight = null;
         defer if (gpu_idle) {
             self.rn.kv_pager.freeSequence(0);
+            self.rn.resetRkvSideSlot(0) catch {};
         };
         errdefer {
             if (self.device.submitBarrier(self.rn.q, &.{}, self.rn.sig)) |_| {
@@ -1753,6 +1762,7 @@ pub const GlimmerEngine = struct {
         for (req.queries, 0..) |q_item, qi| {
             self.rn.spotlight = null;
             self.rn.kv_pager.freeSequence(0);
+            self.rn.resetRkvSideSlot(0) catch {};
             var ppos: usize = 0;
             while (ppos < prefix_len) {
                 const chunk = @min(self.rn.max_chunk, prefix_len - ppos);

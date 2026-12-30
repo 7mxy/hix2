@@ -1320,7 +1320,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_lfm3_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, Mistral-5 DSA, and Inkling-2 GQA only\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, Mistral-5 DSA, Inkling-2 GQA, and Glimmer GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         if (cli.moe_prefill_act != null) {
@@ -1334,10 +1334,6 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (is_glimmer_serve) {
-        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, Mistral-5 DSA, and Inkling-2 GQA only\n", .{@tagName(kvm)});
-            return error.InvalidArgs;
-        };
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
             return error.InvalidArgs;
@@ -1364,7 +1360,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_hy41_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, Mistral-5 DSA, and Inkling-2 GQA only\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, Mistral-5 DSA, Inkling-2 GQA, and Glimmer GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         try cli_serve.runHy41Serve(.{

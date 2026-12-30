@@ -96,6 +96,7 @@ pub const Scratch = struct {
     dense_partial: arena_mod.VramSlice,
     attn_partial: arena_mod.VramSlice,
     batch_bt: arena_mod.VramSlice,
+    batch_side: arena_mod.VramSlice,
     batch_pos: arena_mod.VramSlice,
     logits: arena_mod.VramSlice,
     argmax_part_val: arena_mod.VramSlice,
@@ -136,6 +137,7 @@ pub const Scratch = struct {
             .dense_partial = try arena.alloc(16 * 1024 * 1024, 256),
             .attn_partial = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * mc.num_attention_heads * MAX_ATTN_SPLITS * (mc.head_dim + 2) * 4, 256),
             .batch_bt = try arena.alloc(@as(usize, mc.num_hidden_layers) * types.max_batch_slots * 8, 256),
+            .batch_side = try arena.alloc(@as(usize, mc.num_hidden_layers) * types.max_batch_slots * 8, 256),
             .batch_pos = try arena.alloc(types.max_batch_slots * 4, 256),
             .logits = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * V * 4, 256),
             .argmax_part_val = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 64 * 4, 256),
@@ -181,6 +183,7 @@ pub const Runner = struct {
     arena_kv: Arena,
     arena_scratch: Arena,
     kv_pager: kv_pager.KvPager,
+    rkv_side_slices: []arena_mod.VramSlice = &.{},
     scratch: Scratch,
     graph_cache: GlimmerGraphCache = .{},
 
@@ -254,7 +257,15 @@ pub const Runner = struct {
             pager_max_seq_len,
             info.mc.num_key_value_heads,
             info.mc.head_dim,
-        ) + 8 * 1024 * 1024;
+        ) + blk_side: {
+            var sb: usize = 0;
+            if (kv_pager.isHi2Kv(ecfg.kv_mode)) {
+                for (specs) |sp| {
+                    sb += ecfg.max_active_seqs * info.mc.num_key_value_heads * types.rkvSideSlotBytesPerKvHead(sp.window, info.mc.head_dim) + 256;
+                }
+            }
+            break :blk_side sb;
+        } + 8 * 1024 * 1024;
         var n_global_pre: usize = 0;
         for (specs) |sp| {
             if (sp.window == 0) n_global_pre += 1;
@@ -337,6 +348,28 @@ pub const Runner = struct {
         if (is_kvo1_tier0 and k.qk_prep_onepass == null) {
             return error.MissingGlimmerOnePassQkPrepKernel;
         }
+        if (kv_pager.isHi2Kv(ecfg.kv_mode)) {
+            if (is_kvo1_tier0 or (ecfg.kv_o1 != null and ecfg.kv_o1.?.mode != .off)) {
+                return error.UnsupportedHi2KvWithKvO1;
+            }
+            const gqa_chk = w.mc.num_attention_heads / @max(@as(u32, 1), w.mc.num_key_value_heads);
+            if (w.mc.head_dim != 128 or (w.mc.num_attention_heads % w.mc.num_key_value_heads) != 0 or gqa_chk > 16) {
+                return error.UnsupportedHi2KvGeometry;
+            }
+            if (k.rkv_qk_prep == null or k.rkv_attn_split[types.rkvModeIdx(ecfg.kv_mode)] == null) {
+                return error.MissingHi2KvKernels;
+            }
+        }
+        var rkv_side_slices: []arena_mod.VramSlice = &.{};
+        if (kv_pager.isHi2Kv(ecfg.kv_mode)) {
+            rkv_side_slices = try allocator.alloc(arena_mod.VramSlice, specs.len);
+            errdefer if (!transferred_to_rn) allocator.free(rkv_side_slices);
+            for (specs, 0..) |sp, li| {
+                const sb = ecfg.max_active_seqs * w.mc.num_key_value_heads * types.rkvSideSlotBytesPerKvHead(sp.window, w.mc.head_dim);
+                rkv_side_slices[li] = try arena_kv.alloc(sb, 256);
+                try arena_kv.zeroSlice(allocator, device, rkv_side_slices[li]);
+            }
+        }
 
         const host_embed_stage = try allocator.alloc(u16, @as(usize, ecfg.max_chunk) * w.mc.hidden_size);
         errdefer if (!transferred_to_rn) allocator.free(host_embed_stage);
@@ -363,6 +396,7 @@ pub const Runner = struct {
             .arena_kv = arena_kv,
             .arena_scratch = arena_scratch,
             .kv_pager = pager,
+            .rkv_side_slices = rkv_side_slices,
             .scratch = scratch,
             .host_embed_stage = host_embed_stage,
             .vram_arbiter = vram_arbiter_opt,
@@ -410,6 +444,7 @@ pub const Runner = struct {
         if (self.arena_steer) |*as| as.deinit(self.device);
         self.allocator.free(self.host_embed_stage);
         self.allocator.free(self.hsaco_dir);
+        if (self.rkv_side_slices.len > 0) self.allocator.free(self.rkv_side_slices);
         self.kv_pager.deinit();
         self.arena_kv.deinit(self.device);
         self.arena_scratch.deinit(self.device);
@@ -1012,118 +1047,118 @@ pub const Runner = struct {
                             }
                         }
                         if (!did_twopass) {
-                        const bn_fk = if (is_bm64) self.k.fitq2.forCodeBm64Bn128(fd.code) else fk;
-                        const partial_cap: usize = @min(
-                            hi2_v5.V5_SPLITK_MAX_ELEMS,
-                            @as(usize, self.scratch.dense_partial.size) / @sizeOf(f32),
-                        );
-                        const plan = planFitq2DenseGemm(
-                            fd,
-                            m_tokens,
-                            out_stride,
-                            skip_unrot,
-                            bn_fk.has_bm64_bn128,
-                            cu_count,
-                            partial_cap,
-                        );
-                        const sk = plan.split_k;
-                        const mm = abi.Hix2FitqGemmA8Args{
-                            .x_i8_va = bufs.i8_va,
-                            .x_sc_va = bufs.sc_va,
-                            .x_sum_va = bufs.sum_va,
-                            .sorted_ids_va = 0,
-                            .cta_info_va = 0,
-                            .num_ctas_va = 0,
-                            .descs_va = fm.desc_va,
-                            .out_va = if (sk > 1) self.scratch.dense_partial.va else out_va,
-                            .pairs = m_tokens,
-                            .x_src_div = 1,
-                            .out_stride = if (sk > 1) fd.r_total else out_stride,
-                            .expert_mod = 1,
-                            .out_f32 = if (sk > 1) 1 else @intFromBool(out_f32),
-                            .split_k = if (sk > 1) sk else if (plan.fuse_bm64_bn128_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
-                        };
-                        const kern = if (is_bm16)
-                            (if (sk > 1) fk.gemm_a8_bm16_splitk else fk.gemm_a8_bm16)
-                        else if (plan.use_bn128)
-                            (if (sk > 1) bn_fk.gemm_a8_bm64_bn128_splitk else bn_fk.gemm_a8_bm64_bn128)
-                        else if (is_bm64)
-                            (if (sk > 1) fk.gemm_a8_bm64_splitk else fk.gemm_a8_bm64)
-                        else
-                            (if (sk > 1) fk.gemm_a8_splitk else fk.gemm_a8);
-                        var gemm_opts = opts;
-                        if (sk > 1) {
-                            // Serialize access to the shared dense_partial scratch buffer.
-                            gemm_opts.barrier = true;
-                            gemm_opts.release = null;
-                            gemm_opts.flush_doorbell = false;
-                        }
-                        try self.submitKernel(
-                            kern,
-                            .{ plan.gx, plan.gy, if (sk > 1) sk else 1 },
-                            .{ plan.nt, 1, 1 },
-                            &mm,
-                            gemm_opts,
-                        );
-                        switch (plan.reduceRoute()) {
-                            .none => {
-                                fused_unrot = plan.fuse_bm64_bn128_unrot;
-                            },
-                            .splitk_reduce_unrot => {
-                                const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
-                                    .partial_va = self.scratch.dense_partial.va,
-                                    .eff_scale_va = fd.eff_scale_va,
-                                    .out_signs_va = fd.out_signs_va,
-                                    .out_va = out_va,
-                                    .m_tokens = m_tokens,
-                                    .r_total = fd.r_total,
-                                    .out_stride = out_stride,
-                                    .split_k = sk,
-                                    .rot_out = fd.rot_out,
-                                    .out_f32 = @intFromBool(out_f32),
-                                };
-                                const red_opts: hal.DispatchOpts = .{
-                                    .barrier = true,
-                                    .release = opts.release,
-                                    .flush_doorbell = opts.flush_doorbell,
-                                    .suppress_doorbell = opts.suppress_doorbell,
-                                };
-                                try self.submitKernel(
-                                    self.k.fitq2.splitk_reduce_unrot,
-                                    .{ (fd.r_total + 511) / 512, m_tokens, 1 },
-                                    .{ 128, 1, 1 },
-                                    &ur_args,
-                                    red_opts,
-                                );
-                                fused_unrot = true;
-                            },
-                            .splitk_reduce => {
-                                const red_args = dense_gemm.makeV5SplitKReduceArgs(
-                                    self.scratch.dense_partial.va,
-                                    fd.eff_scale_va,
-                                    0,
-                                    out_va,
-                                    m_tokens,
-                                    fd.r_total,
-                                    out_stride,
-                                    sk,
-                                    out_f32,
-                                );
-                                const red_opts: hal.DispatchOpts = .{
-                                    .barrier = true,
-                                    .release = opts.release,
-                                    .flush_doorbell = opts.flush_doorbell,
-                                    .suppress_doorbell = opts.suppress_doorbell,
-                                };
-                                try self.submitKernel(
-                                    self.k.fitq2.splitk_reduce,
-                                    .{ (fd.r_total + 255) / 256, m_tokens, 1 },
-                                    .{ 256, 1, 1 },
-                                    &red_args,
-                                    red_opts,
-                                );
-                            },
-                        }
+                            const bn_fk = if (is_bm64) self.k.fitq2.forCodeBm64Bn128(fd.code) else fk;
+                            const partial_cap: usize = @min(
+                                hi2_v5.V5_SPLITK_MAX_ELEMS,
+                                @as(usize, self.scratch.dense_partial.size) / @sizeOf(f32),
+                            );
+                            const plan = planFitq2DenseGemm(
+                                fd,
+                                m_tokens,
+                                out_stride,
+                                skip_unrot,
+                                bn_fk.has_bm64_bn128,
+                                cu_count,
+                                partial_cap,
+                            );
+                            const sk = plan.split_k;
+                            const mm = abi.Hix2FitqGemmA8Args{
+                                .x_i8_va = bufs.i8_va,
+                                .x_sc_va = bufs.sc_va,
+                                .x_sum_va = bufs.sum_va,
+                                .sorted_ids_va = 0,
+                                .cta_info_va = 0,
+                                .num_ctas_va = 0,
+                                .descs_va = fm.desc_va,
+                                .out_va = if (sk > 1) self.scratch.dense_partial.va else out_va,
+                                .pairs = m_tokens,
+                                .x_src_div = 1,
+                                .out_stride = if (sk > 1) fd.r_total else out_stride,
+                                .expert_mod = 1,
+                                .out_f32 = if (sk > 1) 1 else @intFromBool(out_f32),
+                                .split_k = if (sk > 1) sk else if (plan.fuse_bm64_bn128_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+                            };
+                            const kern = if (is_bm16)
+                                (if (sk > 1) fk.gemm_a8_bm16_splitk else fk.gemm_a8_bm16)
+                            else if (plan.use_bn128)
+                                (if (sk > 1) bn_fk.gemm_a8_bm64_bn128_splitk else bn_fk.gemm_a8_bm64_bn128)
+                            else if (is_bm64)
+                                (if (sk > 1) fk.gemm_a8_bm64_splitk else fk.gemm_a8_bm64)
+                            else
+                                (if (sk > 1) fk.gemm_a8_splitk else fk.gemm_a8);
+                            var gemm_opts = opts;
+                            if (sk > 1) {
+                                // Serialize access to the shared dense_partial scratch buffer.
+                                gemm_opts.barrier = true;
+                                gemm_opts.release = null;
+                                gemm_opts.flush_doorbell = false;
+                            }
+                            try self.submitKernel(
+                                kern,
+                                .{ plan.gx, plan.gy, if (sk > 1) sk else 1 },
+                                .{ plan.nt, 1, 1 },
+                                &mm,
+                                gemm_opts,
+                            );
+                            switch (plan.reduceRoute()) {
+                                .none => {
+                                    fused_unrot = plan.fuse_bm64_bn128_unrot;
+                                },
+                                .splitk_reduce_unrot => {
+                                    const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
+                                        .partial_va = self.scratch.dense_partial.va,
+                                        .eff_scale_va = fd.eff_scale_va,
+                                        .out_signs_va = fd.out_signs_va,
+                                        .out_va = out_va,
+                                        .m_tokens = m_tokens,
+                                        .r_total = fd.r_total,
+                                        .out_stride = out_stride,
+                                        .split_k = sk,
+                                        .rot_out = fd.rot_out,
+                                        .out_f32 = @intFromBool(out_f32),
+                                    };
+                                    const red_opts: hal.DispatchOpts = .{
+                                        .barrier = true,
+                                        .release = opts.release,
+                                        .flush_doorbell = opts.flush_doorbell,
+                                        .suppress_doorbell = opts.suppress_doorbell,
+                                    };
+                                    try self.submitKernel(
+                                        self.k.fitq2.splitk_reduce_unrot,
+                                        .{ (fd.r_total + 511) / 512, m_tokens, 1 },
+                                        .{ 128, 1, 1 },
+                                        &ur_args,
+                                        red_opts,
+                                    );
+                                    fused_unrot = true;
+                                },
+                                .splitk_reduce => {
+                                    const red_args = dense_gemm.makeV5SplitKReduceArgs(
+                                        self.scratch.dense_partial.va,
+                                        fd.eff_scale_va,
+                                        0,
+                                        out_va,
+                                        m_tokens,
+                                        fd.r_total,
+                                        out_stride,
+                                        sk,
+                                        out_f32,
+                                    );
+                                    const red_opts: hal.DispatchOpts = .{
+                                        .barrier = true,
+                                        .release = opts.release,
+                                        .flush_doorbell = opts.flush_doorbell,
+                                        .suppress_doorbell = opts.suppress_doorbell,
+                                    };
+                                    try self.submitKernel(
+                                        self.k.fitq2.splitk_reduce,
+                                        .{ (fd.r_total + 255) / 256, m_tokens, 1 },
+                                        .{ 256, 1, 1 },
+                                        &red_args,
+                                        red_opts,
+                                    );
+                                },
+                            }
                         }
                     }
                 } else {
@@ -1674,7 +1709,7 @@ pub const Runner = struct {
         const head_group: u32 = mc.num_attention_heads / @max(@as(u32, 1), mc.num_key_value_heads);
         const use_tiled_attn: bool = (!is_batched and m_tokens > 8 and (64 % head_group) == 0);
         const br: u32 = if (use_tiled_attn) selectTiledAttnLayout(self.wmma_enabled, m_tokens, head_group).bq else 1;
-        const rec_bytes: u64 = @intCast(kv_pager.headRecordBytes(self.kv_mode, mc.head_dim));
+        const rec_bytes: u64 = @intCast((kv_pager.headRecordBytesK(self.kv_mode, mc.head_dim) + kv_pager.headRecordBytesV(self.kv_mode, mc.head_dim)) / 2);
         const kv_bytes_per_key: u64 = 2 * @as(u64, mc.num_key_value_heads) * rec_bytes;
         return prefill_heuristics.computeAttnSplitsForArch(
             arch,
@@ -1694,6 +1729,29 @@ pub const Runner = struct {
     fn syncQueue(self: *Runner) !void {
         try self.device.submitBarrier(self.q, &.{}, self.sig);
         try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
+    }
+
+    pub fn rkvSideSlotVaForSeq(self: *const Runner, layer_idx: usize, seq_idx: usize) u64 {
+        if (layer_idx >= self.rkv_side_slices.len) return 0;
+        const sl = self.rkv_side_slices[layer_idx];
+        if (sl.size == 0) return 0;
+        const kh_stride = types.rkvSideSlotBytesPerKvHead(self.w.layers[layer_idx].window_size, self.w.mc.head_dim);
+        return sl.va + @as(u64, seq_idx * self.w.mc.num_key_value_heads * kh_stride);
+    }
+
+    pub fn resetRkvSideSlot(self: *Runner, seq_idx: usize) !void {
+        if (self.rkv_side_slices.len == 0) return;
+        for (self.rkv_side_slices, 0..) |sl, li| {
+            if (sl.size == 0) continue;
+            const per_seq = self.w.mc.num_key_value_heads * types.rkvSideSlotBytesPerKvHead(self.w.layers[li].window_size, self.w.mc.head_dim);
+            if ((seq_idx + 1) * per_seq > sl.size) continue;
+            const sub = arena_mod.VramSlice{
+                .va = sl.va + @as(u64, seq_idx * per_seq),
+                .offset = sl.offset + seq_idx * per_seq,
+                .size = per_seq,
+            };
+            try self.arena_kv.zeroSlice(self.allocator, self.device, sub);
+        }
     }
 
     fn ensureKvRangeForStep(
@@ -1829,10 +1887,12 @@ pub const Runner = struct {
             try self.submitKernel(self.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &emb_rn, .{ .barrier = true });
         }
 
-        const kv_mode_u32: u32 = if (self.kv_mode == .int8_per32) 1 else 0;
+        const kv_mode_u32: u32 = @backingInt(self.kv_mode);
+        const is_hi2_kv: bool = kv_pager.isHi2Kv(self.kv_mode);
         const head_group: u32 = Q_heads / KV_heads;
         const is_onepass_masked: bool = (onepass_opt != null and onepass_opt.?.draft_len > 0);
-        const use_tiled_attn: bool = (!is_batched and !is_onepass_masked and m_tokens > 8 and (64 % head_group) == 0);
+        if (is_hi2_kv and is_onepass_masked) return error.UnsupportedHi2KvOnePass;
+        const use_tiled_attn: bool = (!is_hi2_kv and !is_batched and !is_onepass_masked and m_tokens > 8 and (64 % head_group) == 0);
         const attn_splits: u32 = if (is_onepass_masked)
             self.computeGlimmerAttnSplits(1, kv_len_hint, true)
         else
@@ -1985,7 +2045,31 @@ pub const Runner = struct {
                 .q_scale = q_scale,
                 .kv_ring_slots = lw.kv_ring_slots,
             };
-            if (is_onepass_masked or layer_use_tier0) {
+            const layer_batch_side_va: u64 = if (is_batched and is_hi2_kv)
+                self.scratch.batch_side.va + @as(u64, li) * types.max_batch_slots * 8
+            else
+                0;
+            const layer_side_va: u64 = if (is_hi2_kv and !is_batched)
+                self.rkvSideSlotVaForSeq(li, seq_idx)
+            else
+                0;
+            if (is_hi2_kv) {
+                const qkp_rkv = abi.Hix2GlimmerQkPrepRkvArgs{
+                    .base = qkp,
+                    .side_slot_va = layer_side_va,
+                    .batch_side_va = layer_batch_side_va,
+                    .side_sink_rows = types.rkvSinkRows(lw.window_size),
+                    .side_win_cap = types.RKV_WIN_CAP,
+                    .rope_pos_va = if (is_onepass_masked) onepass_opt.?.rope_pos_va else 0,
+                };
+                const rprep = self.k.rkv_qk_prep orelse return error.MissingHi2KvKernels;
+                try self.submitKernel(rprep, .{ m_tokens, Q_heads + KV_heads, 1 }, .{ 64, 1, 1 }, &qkp_rkv, .{ .barrier = true });
+                if (capturing and !is_batched) {
+                    if (active_graph) |g| {
+                        try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerQkPrepRkvArgs, "base") + @offsetOf(abi.Hix2GlimmerQkPrepArgs, "pos_start"), layer_pos_patch);
+                    }
+                }
+            } else if (is_onepass_masked or layer_use_tier0) {
                 const rope_va: u64 = if (is_onepass_masked)
                     onepass_opt.?.rope_pos_va
                 else
@@ -2043,7 +2127,26 @@ pub const Runner = struct {
                 .kv_mode = kv_mode_u32,
                 .kv_ring_slots = lw.kv_ring_slots,
             };
-            if (use_tiled_attn) {
+            if (is_hi2_kv) {
+                const q_ctas: u32 = (head_group + 7) / 8;
+                const aa_rkv = abi.Hix2GlimmerAttnRkvArgs{
+                    .base = aa,
+                    .side_slot_va = layer_side_va,
+                    .batch_side_va = layer_batch_side_va,
+                    .side_sink_rows = types.rkvSinkRows(lw.window_size),
+                    .side_win_cap = types.RKV_WIN_CAP,
+                    .gqa_per_kv = head_group,
+                    .q_ctas_per_kv = q_ctas,
+                };
+                const rattn = self.k.rkv_attn_split[types.rkvModeIdx(self.kv_mode)] orelse return error.MissingHi2KvKernels;
+                try self.submitKernel(rattn, .{ attn_splits, KV_heads * q_ctas, m_tokens }, .{ 256, 1, 1 }, &aa_rkv, .{ .barrier = true });
+                if (capturing and !is_batched) {
+                    if (active_graph) |g| {
+                        try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnRkvArgs, "base") + @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
+                    }
+                }
+                try self.submitKernel(self.k.attn_combine, .{ m_tokens, Q_heads, 1 }, .{ 32, 1, 1 }, &aa, .{ .barrier = true });
+            } else if (use_tiled_attn) {
                 const G = Q_heads / KV_heads;
                 const attn_layout = selectTiledAttnLayout(self.wmma_enabled, m_tokens, G);
                 if (m_tokens <= MAX_LOGIT_ROWS and attn_splits > 1) {
@@ -2762,6 +2865,9 @@ pub const Runner = struct {
         const bt_host = try self.allocator.alloc(u64, n_layers * types.max_batch_slots);
         defer self.allocator.free(bt_host);
         @memset(bt_host, 0);
+        const side_host = if (kv_pager.isHi2Kv(self.kv_mode)) try self.allocator.alloc(u64, n_layers * types.max_batch_slots) else null;
+        defer if (side_host) |sh| self.allocator.free(sh);
+        if (side_host) |sh| @memset(sh, 0);
 
         var max_pos: u32 = 1;
         for (seq_indices, 0..) |si, i| {
@@ -2769,11 +2875,15 @@ pub const Runner = struct {
             if (pos_arr[i] + 1 > max_pos) max_pos = pos_arr[i] + 1;
             for (0..n_layers) |li| {
                 bt_host[li * types.max_batch_slots + i] = self.kv_pager.blockTableVaForSeq(li, si);
+                if (side_host) |sh| sh[li * types.max_batch_slots + i] = self.rkvSideSlotVaForSeq(li, si);
             }
         }
         try self.kv_pager.syncTablesToDevice(self.device, &self.arena_kv);
 
         try self.device.copyH2D(self.arena_scratch.buf, self.scratch.batch_bt.offset, std.mem.sliceAsBytes(bt_host));
+        if (side_host) |sh| {
+            try self.device.copyH2D(self.arena_scratch.buf, self.scratch.batch_side.offset, std.mem.sliceAsBytes(sh));
+        }
         try self.device.copyH2D(self.arena_scratch.buf, self.scratch.batch_pos.offset, std.mem.sliceAsBytes(pos_arr[0..m_tokens]));
         if (self.w.embed == .fq4 or self.w.embed == .f16) {
             try self.device.copyH2D(self.arena_scratch.buf, self.scratch.tok_ids.offset, std.mem.sliceAsBytes(toks[0..m_tokens]));

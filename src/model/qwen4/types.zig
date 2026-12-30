@@ -798,6 +798,7 @@ fn loadQwen4KernelsMetal(
     k.hc_gate_mix = try device.getKernel(q4m_mod, "hix2_qwen4_hc_gate_mix_f16");
     k.hc_combine = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_f16");
     k.hc_combine_norm = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_f16");
+    k.hc_combine_norm_quant_inj = device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_quant_inj_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.hc_cn_down_fused = device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_down_silu_inj_f16") catch null;
     k.hc_cn_down_i8_fused = device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_down_silu_inj_i8_f16") catch null;
     k.moe_combine_hc_cn_down_fused = device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_hc_cn_down_silu_inj_f16") catch null;

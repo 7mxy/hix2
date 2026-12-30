@@ -495,7 +495,7 @@ pub const ContinuousBatchEngine = struct {
     enable_megakernel: bool = true,
     prng_state: u64 = 0x9E37_79B9_7F4A_7C15,
     eos: backend_mod.EosSet = .{},
-    tp: ?TpRuntime = null,
+    tp: ?*TpRuntime = null,
     mixed_policy: chunk_policy.MixedBatchPolicy,
     prof: ?*prof_mod.ProfSession = null,
     // Host-only optional Spotlight sidecar head (~80 KB, 0 VRAM during chat).
@@ -941,7 +941,7 @@ pub const ContinuousBatchEngine = struct {
         dk_opt: ?dspark.DsparkKernels,
         pack_path: ?[]const u8,
         draft_vocab_path: ?[]const u8,
-        tp_opt: ?TpRuntime,
+        tp_opt: ?*TpRuntime,
     ) !ContinuousBatchEngine {
         var m0 = m0_in;
         const p_ws = p_ws_in;
@@ -1112,7 +1112,7 @@ pub const ContinuousBatchEngine = struct {
             if (prof_mod.ProfSession.init(allocator, device, q, prof_mode)) |p| {
                 out.prof = p;
                 out.p_ws.prof = p;
-                if (out.tp) |*tp_rt| {
+                if (out.tp) |tp_rt| {
                     for (0..tp_rt.world) |r| tp_rt.workspaces[r].prof = p;
                 }
                 out.syncProfMem();
@@ -1305,7 +1305,9 @@ pub const ContinuousBatchEngine = struct {
         b_ws0.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer b_ws0.deinit(device);
 
-        var tp = TpRuntime{
+        const tp = try allocator.create(TpRuntime);
+        errdefer allocator.destroy(tp);
+        tp.* = .{
             .world = @intCast(w),
             .group = tp_grp,
         };
@@ -1391,7 +1393,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     fn stopAllPersistentWorkers(self: *ContinuousBatchEngine) void {
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
                 tp.models[r].stopPersistentWorker();
@@ -1471,7 +1473,7 @@ pub const ContinuousBatchEngine = struct {
         if (self.vcn_ctx) |*vc| vc.deinit();
         if (self.q1_sig) |qs| self.device.freeSignal(0, qs);
         if (self.q1) |qh| self.device.destroyQueue(qh);
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
                 tp.radices[r].deinit();
@@ -1486,6 +1488,7 @@ pub const ContinuousBatchEngine = struct {
                 self.device.destroyQueue(tp.queues[r]);
             }
             tp.group.deinit();
+            self.allocator.destroy(tp);
             self.tp = null;
         }
         self.allocator.free(self.vram_snaps);
@@ -1501,7 +1504,7 @@ pub const ContinuousBatchEngine = struct {
         self.stopAllPersistentWorkers();
         const st0: ?*KvOffloadMod.KvOffloadStore = if (self.kv_offload) |*kvo| &kvo.store else null;
         _ = self.radix.clearAllWithOffload(self.m.pager.kvPager(), st0);
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
                 const st_r: ?*KvOffloadMod.KvOffloadStore = if (tp.kv_offloads[r]) |*kr| &kr.store else null;
@@ -1589,7 +1592,7 @@ pub const ContinuousBatchEngine = struct {
         const k0 = try loadSpotlightGqaKernelsForDev(self.allocator, io, self.device, hsaco_dir, self.q.dev_idx);
         var loaded: [abi.HIX2_TP_MAX_WORLD]?SpotlightGqaKernels = @splat(null);
         loaded[0] = k0;
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
                 loaded[r] = try loadSpotlightGqaKernelsForDev(self.allocator, io, self.device, hsaco_dir, @intCast(r));
@@ -1740,7 +1743,7 @@ pub const ContinuousBatchEngine = struct {
     ) !void {
         const sk = self.spotlight_k[rank] orelse return error.SpotlightNotSupported;
         const m_ptr: *const decode.MegaModel = if (rank == 0) &self.m else blk: {
-            const tp = if (self.tp) |*t| t else return error.InvalidArgs;
+            const tp = self.tp orelse return error.InvalidArgs;
             if (rank >= @as(usize, @intCast(tp.world))) return error.InvalidArgs;
             break :blk &tp.models[rank];
         };
@@ -2203,7 +2206,7 @@ pub const ContinuousBatchEngine = struct {
         if (rank == 0) {
             return if (self.kv_offload) |*kvo| &kvo.store else null;
         }
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             return if (tp.kv_offloads[rank]) |*kr| &kr.store else null;
         }
         return null;
@@ -2244,7 +2247,7 @@ pub const ContinuousBatchEngine = struct {
             if (sl.in_use and sl.req_id == req_id) {
                 self.stopAllPersistentWorkers();
                 self.m.pager.freeSequence(si);
-                if (self.tp) |*tp| {
+                if (self.tp) |tp| {
                     const w: usize = @intCast(tp.world);
                     for (1..w) |r| tp.models[r].pager.freeSequence(si);
                 }
@@ -2314,7 +2317,7 @@ pub const ContinuousBatchEngine = struct {
 
     fn freeSnapSlotAllRanks(self: *ContinuousBatchEngine, ss_idx: u32) void {
         self.radix.detachSnapshotSlot(ss_idx);
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| tp.radices[r].detachSnapshotSlot(ss_idx);
         }
@@ -2372,7 +2375,7 @@ pub const ContinuousBatchEngine = struct {
             demoted = self.radix.demoteLruToOffload(self.m.pager.kvPager(), &kvo.store, min_blocks_needed) catch 0;
             if (demoted > 0) {
                 self.total_kv_offload_demotions += demoted;
-                if (self.tp) |*tp| {
+                if (self.tp) |tp| {
                     const w: usize = @intCast(tp.world);
                     for (1..w) |r| {
                         if (tp.kv_offloads[r]) |*kr| {
@@ -2390,7 +2393,7 @@ pub const ContinuousBatchEngine = struct {
         const st0: ?*KvOffloadMod.KvOffloadStore = if (self.kv_offload) |*kvo| &kvo.store else null;
         const freed_blocks = self.radix.evictLruWithSnapsEx(self.m.pager.kvPager(), st0, rem_needed, &rel_snaps, self.allocator, false);
         if (freed_blocks > 0) {
-            if (self.tp) |*tp| {
+            if (self.tp) |tp| {
                 const w: usize = @intCast(tp.world);
                 for (1..w) |r| {
                     const st_r: ?*KvOffloadMod.KvOffloadStore = if (tp.kv_offloads[r]) |*kr| &kr.store else null;
@@ -2410,7 +2413,7 @@ pub const ContinuousBatchEngine = struct {
         if (!sl.in_use) return;
         self.stopAllPersistentWorkers();
 
-        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
         const num_full_blocks: usize = if (sl.seq_pos > 0)
             (@as(usize, sl.seq_pos) + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE
         else
@@ -2515,7 +2518,7 @@ pub const ContinuousBatchEngine = struct {
         try self.waiting.insert(self.allocator, 0, item);
 
         self.m.pager.freeSequence(slot_idx);
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             for (1..w) |r| tp.models[r].pager.freeSequence(slot_idx);
         }
         self.allocator.free(sl.prompt_tokens);
@@ -2596,7 +2599,7 @@ pub const ContinuousBatchEngine = struct {
 
     fn zeroSeqConvStates(self: *ContinuousBatchEngine, seq_idx: usize) !void {
         self.stopAllPersistentWorkers();
-        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
         const num_descs: usize = 4 * PagerMod.NUM_VISITS;
         const total_descs: usize = @max(@as(usize, 1), self.slots.len) * num_descs;
         const H = cfg.hidden_size;
@@ -2653,7 +2656,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     fn savePrefixSnapToSlot(self: *ContinuousBatchEngine, seq_idx: usize, prefix_len: usize, ss_idx: u32) !void {
-        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
         self.snap_lru_clock += 1;
         if (self.useVramSnaps()) {
             if (ss_idx >= self.vram_snaps.len) return;
@@ -2690,7 +2693,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     fn restorePrefixSnapToSeq(self: *ContinuousBatchEngine, ss_idx: u32, matched_tokens: usize, seq_idx: usize) !bool {
-        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
         if (self.useVramSnaps()) {
             if (ss_idx >= self.vram_snaps.len) return false;
             const vs = &self.vram_snaps[ss_idx];
@@ -2719,7 +2722,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     fn saveSpecSnaps(self: *ContinuousBatchEngine, seq_idx: usize, pos_before: usize, k_r: u32) !void {
-        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
         const pos_count: usize = @as(usize, k_r) + 1;
         for (0..w) |r| {
             const m: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
@@ -2734,7 +2737,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     fn restoreSpecSnapsAndTruncate(self: *ContinuousBatchEngine, seq_idx: usize, pos_before: usize, k_r: u32) !void {
-        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
         const pos_count: usize = @as(usize, k_r) + 1;
         for (0..w) |r| {
             const m: *decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
@@ -2808,7 +2811,7 @@ pub const ContinuousBatchEngine = struct {
                 }
                 break :blk try self.radix.bindPrefixToSeqSalted(self.m.pager.kvPager(), s_idx, item.prompt_tokens, steer_salt);
             } else try self.radix.bindPrefixToSeqSalted(self.m.pager.kvPager(), s_idx, item.prompt_tokens, steer_salt);
-            if (self.tp) |*tp| {
+            if (self.tp) |tp| {
                 const w: usize = @intCast(tp.world);
                 for (1..w) |r| {
                     const m_r = if (tp.kv_offloads[r]) |*kvo_r| blk: {
@@ -2829,7 +2832,7 @@ pub const ContinuousBatchEngine = struct {
                         start_pos = match.snapshot_tokens;
                         if (match.matched_tokens > start_pos) {
                             self.m.pager.truncateSequence(s_idx, start_pos);
-                            if (self.tp) |*tp| {
+                            if (self.tp) |tp| {
                                 const w: usize = @intCast(tp.world);
                                 for (1..w) |r| tp.models[r].pager.truncateSequence(s_idx, start_pos);
                             }
@@ -2841,7 +2844,7 @@ pub const ContinuousBatchEngine = struct {
             }
             if (start_pos == 0 and match.matched_tokens > 0) {
                 self.m.pager.freeSequence(s_idx);
-                if (self.tp) |*tp| {
+                if (self.tp) |tp| {
                     const w: usize = @intCast(tp.world);
                     for (1..w) |r| tp.models[r].pager.freeSequence(s_idx);
                 }
@@ -3184,7 +3187,7 @@ pub const ContinuousBatchEngine = struct {
 
         if (done) {
             self.m.pager.freeSequence(slot_idx);
-            if (self.tp) |*tp| {
+            if (self.tp) |tp| {
                 const w: usize = @intCast(tp.world);
                 for (1..w) |r| tp.models[r].pager.freeSequence(slot_idx);
             }
@@ -3216,7 +3219,7 @@ pub const ContinuousBatchEngine = struct {
     };
 
     fn gatherExecHandles(self: *ContinuousBatchEngine, need_ragged: bool) !ExecHandles {
-        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
         var h = ExecHandles{ .w = w };
         h.m_ptrs[0] = &self.m;
         h.p_ws_ptrs[0] = &self.p_ws;
@@ -3227,7 +3230,7 @@ pub const ContinuousBatchEngine = struct {
         h.kernels[0] = self.p3_k;
         h.b_kernels[0] = self.bk;
         if (need_ragged) h.r_kernels[0] = try batched_decode.asRaggedKernels(self.bk);
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             for (1..w) |r| {
                 h.m_ptrs[r] = &tp.models[r];
                 h.p_ws_ptrs[r] = &tp.workspaces[r];
@@ -3245,7 +3248,7 @@ pub const ContinuousBatchEngine = struct {
 
     fn commitExecSignals(self: *ContinuousBatchEngine, h: *const ExecHandles) !void {
         self.sig = h.sigs[0];
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             for (1..h.w) |r| tp.sigs[r] = h.sigs[r];
             try tp.group.checkAbort();
         }
@@ -3279,7 +3282,7 @@ pub const ContinuousBatchEngine = struct {
                     self.m.pager.truncateSequence(si, prev_end);
                     break :blk false;
                 };
-                if (self.tp) |*tp| {
+                if (self.tp) |tp| {
                     const w: usize = @intCast(tp.world);
                     for (1..w) |r| {
                         tp.models[r].pager.ensureRangeAllVisits(si, start_pos, len) catch |err| {
@@ -3310,8 +3313,8 @@ pub const ContinuousBatchEngine = struct {
         mem_kind: hal.MemKind,
     ) !void {
         var dev_ids: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
-        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
-        if (self.tp) |*tp| {
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
+        if (self.tp) |tp| {
             for (0..w) |r| dev_ids[r] = tp.models[r].dev_idx;
         } else {
             dev_ids[0] = self.m.dev_idx;
@@ -3363,7 +3366,7 @@ pub const ContinuousBatchEngine = struct {
     fn clearAllSteerBindings(self: *ContinuousBatchEngine) void {
         self.p_ws.active_steer = null;
         self.b_ws.active_steer = null;
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             for (0..@as(usize, @intCast(tp.world))) |r| {
                 tp.workspaces[r].active_steer = null;
                 tp.b_workspaces[r].active_steer = null;
@@ -3377,8 +3380,8 @@ pub const ContinuousBatchEngine = struct {
             return;
         };
         try st.prepareStepUniform(m_tokens, req_alpha, &self.steer_ctxs, &self.steer_ap_ctxs);
-        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
-        if (self.tp) |*tp| {
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
+        if (self.tp) |tp| {
             for (0..w) |r| {
                 const sb = steer_mod.SteerStepBundle{
                     .rt = st,
@@ -3413,8 +3416,8 @@ pub const ContinuousBatchEngine = struct {
             st.host_tok_alphas[i] = self.slots[si].sampling.steer_alpha orelse st.default_alpha;
         }
         try st.prepareStepSlices(st.host_tok_alphas[0..slot_indices.len], null, &self.steer_ctxs, &self.steer_ap_ctxs);
-        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
-        if (self.tp) |*tp| {
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
+        if (self.tp) |tp| {
             for (0..w) |r| {
                 const sb = steer_mod.SteerStepBundle{
                     .rt = st,
@@ -3466,8 +3469,8 @@ pub const ContinuousBatchEngine = struct {
         }
         fillRaggedSteerAlphas(st.host_tok_alphas[0..m_tot], self.slots, dec_slots, pref_si, pref_rows, st.default_alpha);
         try st.prepareStepSlices(st.host_tok_alphas[0..m_tot], null, &self.steer_ctxs, &self.steer_ap_ctxs);
-        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
-        if (self.tp) |*tp| {
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
+        if (self.tp) |tp| {
             for (0..w) |r| {
                 tp.workspaces[r].active_steer = .{
                     .rt = st,
@@ -3488,7 +3491,7 @@ pub const ContinuousBatchEngine = struct {
 
     fn syncAllPagerTables(self: *ContinuousBatchEngine) !void {
         try self.m.pager.syncTablesToDevice(self.device, &self.m.arena);
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
                 try tp.models[r].pager.syncTablesToDevice(self.device, &tp.models[r].arena);
@@ -3507,7 +3510,7 @@ pub const ContinuousBatchEngine = struct {
             self.snaps[ss_idx].steer_cache_salt = steer_salt;
         }
         _ = try self.radix.insertFromSeqSalted(self.m.pager.kvPager(), si, sl.prompt_tokens[0..cp_len], ss_opt, steer_salt);
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
                 _ = try tp.radices[r].insertFromSeqSalted(tp.models[r].pager.kvPager(), si, sl.prompt_tokens[0..cp_len], ss_opt, steer_salt);
@@ -3563,7 +3566,7 @@ pub const ContinuousBatchEngine = struct {
         const cell_byte_off = @as(usize, sl.vis_cursor) * out_dim * @sizeOf(u16);
         sl.vis_cursor += v_cnt;
 
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             try self.waitPendingVision();
             const w: usize = @intCast(tp.world);
             const vis_bytes = @as(usize, v_cnt) * out_dim * @sizeOf(u16);
@@ -3661,7 +3664,7 @@ pub const ContinuousBatchEngine = struct {
                 self.spec_ver_logits_f32 = try self.allocator.realloc(self.spec_ver_logits_f32, ver_need);
             }
             const ver_logits = self.spec_ver_logits_f32[0..ver_need];
-            if (self.tp) |*tp| {
+            if (self.tp) |tp| {
                 try prefill.runVerifySeqRange48VisitTpLogitsDev(
                     h.m_ptrs[0..h.w],
                     h.p_ws_ptrs[0..h.w],
@@ -3711,7 +3714,7 @@ pub const ContinuousBatchEngine = struct {
             for (0..accepted) |ai| ver_out[ai] = draft_toks[ai];
             ver_out[accepted] = vres.bonus_or_fix_tok;
         } else {
-            if (self.tp) |*tp| {
+            if (self.tp) |tp| {
                 try prefill.runVerifySeqRange48VisitTpDev(
                     h.m_ptrs[0..h.w],
                     h.p_ws_ptrs[0..h.w],
@@ -3772,7 +3775,7 @@ pub const ContinuousBatchEngine = struct {
         if (!finished_in_spec and commit_n < ver_n) {
             try self.restoreSpecSnapsAndTruncate(si, pos_before, k_r);
             try self.bindUniformSteer(@intCast(commit_n), self.slots[si].sampling.steer_alpha);
-            if (self.tp) |*tp| {
+            if (self.tp) |tp| {
                 try prefill.runPrefillSeqRange48VisitTpEx(
                     h.m_ptrs[0..h.w],
                     h.p_ws_ptrs[0..h.w],
@@ -3964,7 +3967,7 @@ pub const ContinuousBatchEngine = struct {
                     defer if (lm_lg_buf) |lb| self.allocator.free(lb);
 
                     var first_tok: u32 = 0;
-                    const tp_grp: ?*p2p_tp.TpGroup = if (self.tp) |*tp| &tp.group else null;
+                    const tp_grp: ?*p2p_tp.TpGroup = if (self.tp) |tp| &tp.group else null;
                     const rag_ts0 = util.common.nowNs();
                     try self.bindRaggedSteer(dec_slots[0..n_dec], pref_si, cur_m);
                     _ = self.hazards.recordWrite(self.p_ws.hidden_s.va, (n_dec + cur_m) * cfg.hidden_size * 4);
@@ -4104,7 +4107,7 @@ pub const ContinuousBatchEngine = struct {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);
                 }
-                const tp = &(self.tp.?);
+                const tp = self.tp.?;
                 const solo_si = dec_slots[0];
                 const solo_sl = &self.slots[solo_si];
                 for (0..h.w) |r| {
@@ -4202,7 +4205,7 @@ pub const ContinuousBatchEngine = struct {
                     if (chunk_min_shared == std.math.maxInt(u32)) chunk_min_shared = 0;
                     const l3_prefix: u32 = self.computeVerifiedSharedPrefix(chunk_slots, chunk_min_shared);
                     try self.bindBatchedSteer(chunk_slots);
-                    if (self.tp) |*tp| {
+                    if (self.tp) |tp| {
                         _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(chunk_n * @as(usize, self.m.vocab_local) * 4));
                         try batched_decode.runBatchedDecodeStepTp(
                             h.m_ptrs[0..h.w],
@@ -4308,7 +4311,7 @@ pub const ContinuousBatchEngine = struct {
 
             var first_tok: u32 = 0;
             try self.bindUniformSteer(@intCast(cur_m), sl.sampling.steer_alpha);
-            if (self.tp) |*tp| {
+            if (self.tp) |tp| {
                 var h = try self.gatherExecHandles(false);
                 _ = self.hazards.recordWrite(self.p_ws.hidden_s.va, cur_m * cfg.hidden_size * 4);
                 try prefill.runPrefillSeqRange48VisitTpEx(
@@ -4414,7 +4417,7 @@ pub const ContinuousBatchEngine = struct {
         const sig_ts = self.device.readSignalTs(&self.sig);
         const harvested_ticks = if (p.wantPhases()) p.harvestPhaseSignals(sig_ts.end_ts) else 0;
         const gpu_ticks = if (harvested_ticks > 0) harvested_ticks else (sig_ts.end_ts -| sig_ts.start_ts);
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             const w: usize = @intCast(tp.world);
             if (w > 1) {
                 var min_ts: u64 = std.math.maxInt(u64);
@@ -4478,7 +4481,7 @@ pub const ContinuousBatchEngine = struct {
             if (kvo.store.ram_buf) |rb| gtt_kv_b += rb.size;
             disk_b += kvo.store.stats.bytes_disk_write;
         }
-        if (self.tp) |*tp| {
+        if (self.tp) |tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
                 w_arena_b += tp.models[r].arena.offset;
@@ -4778,7 +4781,7 @@ test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
     try std.testing.expect(!dummy_eng.supportsSpotlight());
     dummy_eng.m.num_kv_heads = 8;
     // Fail-closed for TP > 1 until cross-rank Spotlight merge is wired.
-    dummy_eng.tp = @as(TpRuntime, undefined);
+    dummy_eng.tp = @ptrFromInt(@alignOf(TpRuntime) * 16);
     try std.testing.expect(!dummy_eng.supportsSpotlight());
     dummy_eng.tp = null;
     dummy_eng.spotlight_head = null;

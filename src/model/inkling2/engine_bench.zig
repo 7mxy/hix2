@@ -669,7 +669,7 @@ pub fn runServerLoopbackSelfTest(
         try out.print("FAIL io_uring_server KV leak rank 0: before={d} after={d}\n", .{ free_before, free_after });
         return error.VerificationFailed;
     }
-    if (engine.tp) |*tp| {
+    if (engine.tp) |tp| {
         for (1..tp.world) |r| {
             const rf = tp.models[r].pager.freeBlocksRemaining(5);
             if (rf != free_before) {

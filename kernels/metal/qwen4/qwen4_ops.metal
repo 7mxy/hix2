@@ -2414,6 +2414,48 @@ kernel void hix2_qwen4_gdn_rec_reg_batched_f32(
 }
 
 // -----------------------------------------------------------------------------
+// 3a. Single-token fused GDN recurrence + norm_gate + FWHT-128 + blk128 int8 quant
+//     Delegates to hix2_metal::kir_metal_gdn_rec_norm_fwht_i8_blk128_m1 (block=512).
+// -----------------------------------------------------------------------------
+struct Hix2Qwen4GdnRecNormFwhtM1Args {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t state_read_va;
+    uint64_t state_write_va;
+    uint64_t z_va;
+    uint64_t norm_w_va;
+    uint64_t fitq_sign_in_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t out_sum_va;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t output_gate_silu;
+    float eps;
+    float q_scale;
+    uint32_t pad[3];
+};
+
+kernel void hix2_qwen4_gdn_rec_norm_fwht_i8_blk128_m1(
+    constant Hix2Qwen4GdnRecNormFwhtM1Args& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_q[128];
+    threadgroup float s_k[128];
+    threadgroup float s_y[128];
+    threadgroup float s_red[8];
+    hix2_metal::kir_metal_gdn_rec_norm_fwht_i8_blk128_m1(
+        args.qkv_va, args.a_va, args.b_va, args.a_log_va, args.dt_bias_va,
+        args.state_read_va, args.state_write_va, args.z_va, args.norm_w_va,
+        args.fitq_sign_in_va, args.out_i8_va, args.out_sc_va, args.out_sum_va,
+        args.num_k_heads, args.num_v_heads, args.output_gate_silu,
+        args.eps, args.q_scale, bg, tid, s_q, s_k, s_y, s_red);
+}
+
+// -----------------------------------------------------------------------------
 // 3b. Metal 4 NAX Chunkwise WY GDN Prefill (BT=32, D=128)
 //     Reuses Hix2Qwen4GdnChunkPrepArgs / Hix2Qwen4GdnChunkScanArgs and
 //     carveGdnChunkScratch (zero new ABI structs, zero extra allocations).
@@ -5480,16 +5522,6 @@ static inline void hix2_mtp_dec_u8_u4_f16x8(uint4 wv, thread uint32_t (&d)[8]) {
     }
 }
 
-static inline uint32_t hix2_mtp_nibble4_to_i8x4(uint32_t nibs) {
-    const uint32_t sign_mask = ((nibs & 0x08080808u) ^ 0x08080808u) >> 3;
-    return (nibs & 0x07070707u) | (sign_mask * 0xF8u);
-}
-
-static inline void hix2_mtp_unpack_i4_2(uint32_t w, thread uint32_t& q0, thread uint32_t& q1) {
-    q0 = hix2_mtp_nibble4_to_i8x4(w & 0x0F0F0F0Fu);
-    q1 = hix2_mtp_nibble4_to_i8x4((w >> 4) & 0x0F0F0F0Fu);
-}
-
 kernel void hix2_qwen4_moe_hc_combine_norm_f16(
     constant Hix2Qwen4MoeHcCombineNormArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
@@ -6094,8 +6126,9 @@ kernel void hix2_qwen4_mtp_q4_lm_argmax_part(
     const uint H = args.hidden_size;
     if (H == 0u || H > 4096u || (H & 127u) != 0u || args.vocab_local == 0u) return;
 
-    threadgroup uint32_t s_x_u32[1024];
-    threadgroup float s_am[8];
+    // Pre-permuted FP16 activations matching uint4 nibble pairs (e0,e2),(e1,e3),(e4,e6),(e5,e7)
+    // so Apple Silicon runs coalesced 16B loads + magic-half2 FMA instead of emulated char4 dot.
+    threadgroup half2 s_x2[2048];
     threadgroup float s_val[8];
     threadgroup uint32_t s_idx[8];
 
@@ -6106,73 +6139,61 @@ kernel void hix2_qwen4_mtp_q4_lm_argmax_part(
     const uint tiles = H >> 7;
     const device uint16_t* x_ptr = reinterpret_cast<const device uint16_t*>(args.x_va);
 
-    float am = 0.0f;
-    float regs[4][4];
     for (uint slot = 0u; slot < 4u; ++slot) {
         const uint t = slot * 8u + wave;
         if (t < tiles) {
             const uint base_c = t * 128u + lane * 4u;
             const uint2 xv = *reinterpret_cast<const device uint2*>(x_ptr + base_c);
-            hix2_unpack_h2_word(xv.x, regs[slot][0], regs[slot][1]);
-            hix2_unpack_h2_word(xv.y, regs[slot][2], regs[slot][3]);
+            float r0, r1, r2, r3;
+            hix2_unpack_h2_word(xv.x, r0, r1);
+            hix2_unpack_h2_word(xv.y, r2, r3);
             if (args.rot_in == 128u) {
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    regs[slot][i] *= hix2_metal::kir_metal_pw_sign_f32(args.col_off + base_c + uint(i), args.seed);
-                }
-                hix2_metal::kir_metal_fwht128_norm_reg(lane, regs[slot][0], regs[slot][1], regs[slot][2], regs[slot][3]);
+                r0 *= hix2_metal::kir_metal_pw_sign_f32(args.col_off + base_c + 0u, args.seed);
+                r1 *= hix2_metal::kir_metal_pw_sign_f32(args.col_off + base_c + 1u, args.seed);
+                r2 *= hix2_metal::kir_metal_pw_sign_f32(args.col_off + base_c + 2u, args.seed);
+                r3 *= hix2_metal::kir_metal_pw_sign_f32(args.col_off + base_c + 3u, args.seed);
+                hix2_metal::kir_metal_fwht128_norm_reg(lane, r0, r1, r2, r3);
             }
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) am = max(am, fabs(regs[slot][i]));
-        }
-    }
-    am = simd_max(am);
-    if (lane == 0u) s_am[wave] = am;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float tok_am = s_am[0];
-    #pragma unroll
-    for (int i = 1; i < 8; ++i) tok_am = max(tok_am, s_am[i]);
-    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
-    const float x_sc = tok_am * (1.0f / 127.0f);
-
-    for (uint slot = 0u; slot < 4u; ++slot) {
-        const uint t = slot * 8u + wave;
-        if (t < tiles) {
-            s_x_u32[t * 32u + lane] = hix2_metal::kir_metal_pack_i8x4(
-                regs[slot][0], regs[slot][1], regs[slot][2], regs[slot][3], inv);
+            const uint dst_idx = t * 64u + lane * 2u;
+            s_x2[dst_idx + 0u] = half2(half(r0), half(r2));
+            s_x2[dst_idx + 1u] = half2(half(r1), half(r3));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint k_u2 = H >> 4;
+    const uint k_u4 = H >> 5;
     const uint n_groups = H >> 7;
-    const device uint2* w_base = reinterpret_cast<const device uint2*>(args.w_q4_va);
+    const device uint4* w_base = reinterpret_cast<const device uint4*>(args.w_q4_va);
     const device uint16_t* sc_base = reinterpret_cast<const device uint16_t*>(args.w_scale_va);
     const uint global_wave = cta * 8u + wave;
     const uint total_waves = grid_x * 8u;
+    const half2 hbias = half2(1032.0h);
     float best_val = -1.0e30f;
     uint32_t best_idx = 0xFFFFFFFFu;
 
     for (uint row = global_wave; row < args.vocab_local; row += total_waves) {
-        const device uint2* w_row = w_base + uint64_t(row) * k_u2;
+        const device uint4* w_row = w_base + uint64_t(row) * k_u4;
         const device uint16_t* sc_row = sc_base + uint64_t(row) * n_groups;
         const uint32_t sc_lane = (lane < n_groups) ? uint32_t(sc_row[lane]) : 0u;
         float row_acc = 0.0f;
-        for (uint idx = lane; idx < k_u2; idx += 32u) {
-            const uint2 wv = w_row[idx];
-            const uint4 xv = *reinterpret_cast<const threadgroup uint4*>(&s_x_u32[idx * 4u]);
-            uint32_t q0, q1, q2, q3;
-            hix2_mtp_unpack_i4_2(wv.x, q0, q1);
-            hix2_mtp_unpack_i4_2(wv.y, q2, q3);
-            int32_t d = hix2_metal::kir_metal_dot_i8x4(q0, xv.x, 0);
-            d = hix2_metal::kir_metal_dot_i8x4(q1, xv.y, d);
-            d = hix2_metal::kir_metal_dot_i8x4(q2, xv.z, d);
-            d = hix2_metal::kir_metal_dot_i8x4(q3, xv.w, d);
-            const uint16_t g_bits = uint16_t(simd_shuffle(sc_lane, ushort(idx >> 3)));
-            row_acc = fma(float(d), float(as_type<half>(g_bits)), row_acc);
+        for (uint b = lane; b < k_u4; b += 32u) {
+            const uint4 wv = w_row[b];
+            const uint x_off = b * 16u;
+            half2 gs0 = half2(0.0h);
+            half2 gs1 = half2(0.0h);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t u = wv[c];
+                gs0 = fma(as_type<half2>((u & 0x000F000Fu) | 0x64006400u) - hbias, s_x2[x_off + uint(c) * 4u + 0u], gs0);
+                gs1 = fma(as_type<half2>(((u >> 8) & 0x000F000Fu) | 0x64006400u) - hbias, s_x2[x_off + uint(c) * 4u + 1u], gs1);
+                gs0 = fma(as_type<half2>(((u >> 4) & 0x000F000Fu) | 0x64006400u) - hbias, s_x2[x_off + uint(c) * 4u + 2u], gs0);
+                gs1 = fma(as_type<half2>(((u >> 12) & 0x000F000Fu) | 0x64006400u) - hbias, s_x2[x_off + uint(c) * 4u + 3u], gs1);
+            }
+            const half2 gtot = gs0 + gs1;
+            const uint16_t g_bits = uint16_t(simd_shuffle(sc_lane, ushort(b >> 2)));
+            row_acc = fma(float(gtot.x + gtot.y), float(as_type<half>(g_bits)), row_acc);
         }
-        float logit = simd_sum(row_acc) * x_sc;
+        float logit = simd_sum(row_acc);
         if (isnan(logit)) logit = -1.0e30f;
         if (lane == 0u) {
             if (logit > best_val || (logit == best_val && row < best_idx)) {

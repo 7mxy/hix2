@@ -1815,6 +1815,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     if (fd0.r_total >= 512 and fd0.r_total <= 16384 and fk.gemv_a8_cta_sk16_t2_unrot128 != null) break :blk_occ 3;
                 } else {
                     if (fd0.r_total >= 65536 and fk.gemv_a8_cta_sk16_t2 != null) break :blk_occ 3;
+                    if (fd0.r_total >= 8192 and fd0.r_total <= 16384 and fk.gemv_a8_cta_sk16_t2 != null) break :blk_occ 3;
                     if (fd0.r_total >= 512 and fd0.r_total <= 16384 and fk.gemv_a8_t1_sk16 != null) break :blk_occ 2;
                     if (fd0.r_total >= 512 and fd0.r_total <= 16384 and fk.gemv_a8_cta_sk16_t2 != null) break :blk_occ 3;
                 }
@@ -7472,6 +7473,63 @@ pub fn submitLayerGdn(
             gw.out.isFitq2() and
             gw.out.fitq_desc0.rot_in == 128;
         const can_metal_gdn_fwht = can_metal_gdn_hi2v7 or can_metal_gdn_fitq2;
+        if (can_metal_gdn_fitq2 and verify_opt == null and items.len == 1 and m_tot == 1 and rk.k.gdn_rec_norm_gate_fwht.symbol_ptr != 0) {
+            const MetalGdnRecNormFwhtM1Args = extern struct {
+                qkv_va: u64,
+                a_va: u64,
+                b_va: u64,
+                a_log_va: u64,
+                dt_bias_va: u64,
+                state_read_va: u64,
+                state_write_va: u64,
+                z_va: u64,
+                norm_w_va: u64,
+                fitq_sign_in_va: u64,
+                out_i8_va: u64,
+                out_sc_va: u64,
+                out_sum_va: u64,
+                num_k_heads: u32,
+                num_v_heads: u32,
+                output_gate_silu: u32,
+                eps: f32,
+                q_scale: f32,
+                pad: [3]u32 = .{ 0, 0, 0 },
+            };
+            const st_va = rk.slots[items[0].sl.slot_idx].gdn_rec_state[lw.sub_idx].va;
+            const fa = MetalGdnRecNormFwhtM1Args{
+                .qkv_va = rk.scratch.gdn_qkv.va,
+                .a_va = rk.scratch.gdn_a.va,
+                .b_va = rk.scratch.gdn_b.va,
+                .a_log_va = gw.a_log.va,
+                .dt_bias_va = gw.dt_bias.va,
+                .state_read_va = st_va,
+                .state_write_va = st_va,
+                .z_va = rk.scratch.gdn_z.va,
+                .norm_w_va = gw.norm.va,
+                .fitq_sign_in_va = gw.out.fitq_desc0.sign_in_va,
+                .out_i8_va = rk.scratch.x_i8.va,
+                .out_sc_va = rk.scratch.x_sc.va,
+                .out_sum_va = rk.scratch.x_sum.va,
+                .num_k_heads = h_k,
+                .num_v_heads = h_v,
+                .output_gate_silu = @intFromBool(@backingInt(mc.output_gate_type) == abi.HIX2_QWEN4_OUTPUT_GATE_SILU),
+                .eps = mc.rms_norm_eps,
+                .q_scale = q_scale_gdn,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_norm_gate_fwht, .{ h_v, 1, 1 }, .{ 512, 1, 1 }, 0, std.mem.asBytes(&fa), null, q_pipe);
+            try submitV5DenseMatmulGroup(self, rk, m_tot, &.{.{
+                .x_i8_va = rk.scratch.x_i8.va,
+                .x_sc_va = rk.scratch.x_sc.va,
+                .x_sum_va = rk.scratch.x_sum.va,
+                .x_raw_va = 0,
+                .vh = gw.out,
+                .out_va = rk.scratch.sub_out.va,
+                .out_stride = H,
+                .out_f32 = false,
+                .apply_unrot = true,
+            }}, q_pipe);
+            return;
+        }
         var all_small_for_rec_batch = (verify_opt == null and items.len >= 2 and
             rk.k.gdn_recurrence_batched.symbol_ptr != 0 and
             d_v == 128 and

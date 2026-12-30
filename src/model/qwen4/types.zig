@@ -802,6 +802,7 @@ fn loadQwen4KernelsMetal(
     k.gdn_chunk_scan_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_scan_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_norm_gate = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_f16");
     k.gdn_norm_gate_fwht = device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_fwht_i8") catch std.mem.zeroes(hal.KernelDesc);
+    k.gdn_rec_norm_gate_fwht = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_norm_fwht_i8_blk128_m1") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_prep = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_prep_f16");
     const qsa_idx_k = try loadQsaIdxBundle(device, q4m_mod);
     k.qsa_idx_prep = qsa_idx_k.qsa_idx_prep;

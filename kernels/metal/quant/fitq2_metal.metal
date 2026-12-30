@@ -4368,7 +4368,7 @@ static inline void fitq2_gemv_a8_noat128_grouped_m4_unrot128_impl(
     uint32_t g_idx,
     uint32_t tid,
     threadgroup float* tg_h,
-    threadgroup short4* tg_x) {
+    threadgroup half4* tg_x) {
     constant Hix2FitqGemvA8GroupedArgs& args = full_args.base;
     const uint32_t n_uniq = reinterpret_cast<device const uint32_t*>(args.num_uniq_va)[0];
     if (g_idx >= n_uniq) return;
@@ -4428,19 +4428,20 @@ static inline void fitq2_gemv_a8_noat128_grouped_m4_unrot128_impl(
         if (use_tgx) {
             if (tid < k_tiles) {
                 const uint4 xv = xi_row[tid];
-                tg_x[tid * 4u + 0u] = short4(as_type<char4>(xv.x));
-                tg_x[tid * 4u + 1u] = short4(as_type<char4>(xv.y));
-                tg_x[tid * 4u + 2u] = short4(as_type<char4>(xv.z));
-                tg_x[tid * 4u + 3u] = short4(as_type<char4>(xv.w));
+                tg_x[tid * 4u + 0u] = half4(as_type<char4>(xv.x));
+                tg_x[tid * 4u + 1u] = half4(as_type<char4>(xv.y));
+                tg_x[tid * 4u + 2u] = half4(as_type<char4>(xv.z));
+                tg_x[tid * 4u + 3u] = half4(as_type<char4>(xv.w));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        const float sh_c = fitq2_is_v4_template<CodeId>() ? dyn.kShiftC : Fitq2CodeMeta<CodeId>::kShiftC;
         float acc0 = 0.0f;
         for (uint32_t kb = k_half; kb < k_blk; kb += 2u) {
             const uint32_t kt_begin = kb * 8u;
             const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
-            int32_t bi0 = 0;
             if (use_tgx) {
+                float bf0 = 0.0f;
                 for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
                     uint32_t q[4];
                     if constexpr (fitq2_is_v4_template<CodeId>()) {
@@ -4448,11 +4449,16 @@ static inline void fitq2_gemv_a8_noat128_grouped_m4_unrot128_impl(
                     } else {
                         fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, 0u, plan, q);
                     }
-                    short4 qs0, qs1, qs2, qs3;
-                    fitq2_unpack_q_s16(q, qs0, qs1, qs2, qs3);
-                    bi0 += hix2_metal::kir_metal_fitq2_dot16_s16_tgx(qs0, qs1, qs2, qs3, &tg_x[kt * 4u]);
+                    threadgroup const half4* xp = &tg_x[kt * 4u];
+                    const half4 ah = fma(half4(as_type<uchar4>(q[0])), xp[0],
+                                     fma(half4(as_type<uchar4>(q[1])), xp[1],
+                                     fma(half4(as_type<uchar4>(q[2])), xp[2],
+                                         half4(as_type<uchar4>(q[3])) * xp[3])));
+                    bf0 += (float(ah.x) + float(ah.y)) + (float(ah.z) + float(ah.w));
                 }
+                acc0 += (bf0 + sh_c * float(xsum_row[kb])) * (unit * xsc_row[kb]);
             } else {
+                int32_t bi0 = 0;
                 for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
                     uint32_t q[4];
                     if constexpr (fitq2_is_v4_template<CodeId>()) {
@@ -4464,17 +4470,16 @@ static inline void fitq2_gemv_a8_noat128_grouped_m4_unrot128_impl(
                     fitq2_unpack_q_s16(q, qs0, qs1, qs2, qs3);
                     bi0 += fitq2_dot16_s16_u4(qs0, qs1, qs2, qs3, xi_row[kt]);
                 }
+                acc0 += fitq2_blk_contrib_i32<CodeId>(bi0, unit, xsc_row[kb], xsum_row[kb], dyn.kShiftC);
             }
-            acc0 += fitq2_blk_contrib_i32<CodeId>(bi0, unit, xsc_row[kb], xsum_row[kb], dyn.kShiftC);
         }
-        if (k_half == 1u) tg_h[col_loc] = acc0;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k_half == 0u) tg_h[col_loc] = (acc0 + tg_h[col_loc]) * s_row;
+        tg_h[k_half * 128u + col_loc] = acc0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 32u) {
+            device const float* es = reinterpret_cast<device const float*>(desc->eff_scale_va) + b128 * 128u + tid * 4u;
             float v[4];
             #pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) v[j] = tg_h[tid * 4u + j];
+            for (uint32_t j = 0u; j < 4u; ++j) v[j] = (tg_h[tid * 4u + j] + tg_h[128u + tid * 4u + j]) * es[j];
             if (desc->rot_out == 128u) fitq2_fwht_block_simd_regs(v, tid, 128u);
             if (desc->out_signs_va != 0ull) {
                 #pragma unroll
@@ -4498,21 +4503,22 @@ static inline void fitq2_gemv_a8_noat128_grouped_m4_unrot128_impl(
                     if (m < c_cnt) {
                         const uint32_t xr = (xr_lo >> (m * 8u)) & 0xFFu;
                         const uint4 xv = xi_base[uint64_t(xr) * k_tiles + tid];
-                        tg_x[m * 512u + tid * 4u + 0u] = short4(as_type<char4>(xv.x));
-                        tg_x[m * 512u + tid * 4u + 1u] = short4(as_type<char4>(xv.y));
-                        tg_x[m * 512u + tid * 4u + 2u] = short4(as_type<char4>(xv.z));
-                        tg_x[m * 512u + tid * 4u + 3u] = short4(as_type<char4>(xv.w));
+                        tg_x[m * 512u + tid * 4u + 0u] = half4(as_type<char4>(xv.x));
+                        tg_x[m * 512u + tid * 4u + 1u] = half4(as_type<char4>(xv.y));
+                        tg_x[m * 512u + tid * 4u + 2u] = half4(as_type<char4>(xv.z));
+                        tg_x[m * 512u + tid * 4u + 3u] = half4(as_type<char4>(xv.w));
                     }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        const float sh_c = fitq2_is_v4_template<CodeId>() ? dyn.kShiftC : Fitq2CodeMeta<CodeId>::kShiftC;
         float acc_f32[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         for (uint32_t kb = k_half; kb < k_blk; kb += 2u) {
             const uint32_t kt_begin = kb * 8u;
             const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
-            int32_t blk_i[4] = { 0, 0, 0, 0 };
             if (use_tgx) {
+                float bf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                 for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
                     uint32_t q[4];
                     if constexpr (fitq2_is_v4_template<CodeId>()) {
@@ -4520,16 +4526,27 @@ static inline void fitq2_gemv_a8_noat128_grouped_m4_unrot128_impl(
                     } else {
                         fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, 0u, plan, q);
                     }
-                    short4 qs0, qs1, qs2, qs3;
-                    fitq2_unpack_q_s16(q, qs0, qs1, qs2, qs3);
+                    const half4 q0 = half4(as_type<uchar4>(q[0])), q1 = half4(as_type<uchar4>(q[1]));
+                    const half4 q2 = half4(as_type<uchar4>(q[2])), q3 = half4(as_type<uchar4>(q[3]));
                     #pragma unroll
                     for (uint32_t m = 0u; m < 4u; ++m) {
                         if (m < c_cnt) {
-                            blk_i[m] += hix2_metal::kir_metal_fitq2_dot16_s16_tgx(qs0, qs1, qs2, qs3, &tg_x[m * 512u + kt * 4u]);
+                            threadgroup const half4* xp = &tg_x[m * 512u + kt * 4u];
+                            const half4 ah = fma(q0, xp[0], fma(q1, xp[1], fma(q2, xp[2], q3 * xp[3])));
+                            bf[m] += (float(ah.x) + float(ah.y)) + (float(ah.z) + float(ah.w));
                         }
                     }
                 }
+                #pragma unroll
+                for (uint32_t m = 0u; m < 4u; ++m) {
+                    if (m < c_cnt) {
+                        const uint32_t xr = (xr_lo >> (m * 8u)) & 0xFFu;
+                        const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
+                        acc_f32[m] += (bf[m] + sh_c * float(xsum_base[blk_off])) * (unit * xsc_base[blk_off]);
+                    }
+                }
             } else {
+                int32_t blk_i[4] = { 0, 0, 0, 0 };
                 for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
                     uint32_t q[4];
                     if constexpr (fitq2_is_v4_template<CodeId>()) {
@@ -4547,13 +4564,13 @@ static inline void fitq2_gemv_a8_noat128_grouped_m4_unrot128_impl(
                         }
                     }
                 }
-            }
-            #pragma unroll
-            for (uint32_t m = 0u; m < 4u; ++m) {
-                if (m < c_cnt) {
-                    const uint32_t xr = (xr_lo >> (m * 8u)) & 0xFFu;
-                    const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
-                    acc_f32[m] += fitq2_blk_contrib_i32<CodeId>(blk_i[m], unit, xsc_base[blk_off], xsum_base[blk_off], dyn.kShiftC);
+                #pragma unroll
+                for (uint32_t m = 0u; m < 4u; ++m) {
+                    if (m < c_cnt) {
+                        const uint32_t xr = (xr_lo >> (m * 8u)) & 0xFFu;
+                        const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
+                        acc_f32[m] += fitq2_blk_contrib_i32<CodeId>(blk_i[m], unit, xsc_base[blk_off], xsum_base[blk_off], dyn.kShiftC);
+                    }
                 }
             }
         }
@@ -4596,7 +4613,7 @@ kernel void hix2_fitq2_v4_lo_gemv_a8_noat128_grouped_m4_unrot128(
     uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float tg_h[4u * 128u];
-    threadgroup short4 tg_x[4u * 512u];
+    threadgroup half4 tg_x[4u * 512u];
     fitq2_gemv_a8_noat128_grouped_m4_unrot128_impl<kFitq2V4LoId>(args, tg_id.x, tg_id.y, tid, tg_h, tg_x);
 }
 

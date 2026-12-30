@@ -413,7 +413,7 @@ pub const MtpRankRuntime = struct {
         const sz_vlogits = max_verify_rows_cap * @as(usize, sh.vocab_local) * 4;
         const sz_vpreds = max_verify_rows_cap * 4;
         const sz_vargmax = max_verify_rows_cap * 64 * 4;
-        const sz_q4_part = 256 * 4;
+        const sz_q4_part = 1024 * 4;
         const cooldown_s_sz = COOLDOWN_S_CAP * HCH * 2;
 
         const pool_stride_bytes: usize = std.mem.alignForward(usize, @max(fixed_snap_stride, 64), 256) + 256;
@@ -1117,7 +1117,8 @@ pub const MtpRuntime = struct {
         out_val_va: u64,
     ) !void {
         const q4 = rk.w.mtp.?.lm_head_q4.?;
-        const n_parts: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (q4.vocab_local + 255) / 256));
+        const q4_max_parts: u32 = if (rk.k.is_metal) 1024 else 256;
+        const n_parts: u32 = @min(q4_max_parts, @max(@as(u32, 1), (q4.vocab_local + 255) / 256));
         const q_args = abi.Hix2Qwen4MtpQ4LmArgmaxArgs{
             .x_va = rk.scratch.final_h.va,
             .w_q4_va = q4.w_q4.va,

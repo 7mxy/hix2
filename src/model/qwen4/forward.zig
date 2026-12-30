@@ -3510,7 +3510,12 @@ fn submitRoutedMoeHi2V7Grouped(
                 .pad0 = 0,
             };
             if (use_bm64) {
-                try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13_bm64.?, .{ (2 * inter) / 64, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
+                const use_bn128 = kv7.moe_gemm_nax_w13_bm64_bn128 != null and ((2 * inter) & 127) == 0 and (H & 127) == 0;
+                if (use_bn128) {
+                    try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13_bm64_bn128.?, .{ (2 * inter) / 128, max_tiles, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
+                } else {
+                    try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13_bm64.?, .{ (2 * inter) / 64, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
+                }
             } else {
                 try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13.?, .{ (2 * inter) / 32, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
             }
@@ -3916,6 +3921,7 @@ pub fn submitRoutedMoeWave(
     }
 
     if (is_ggml_moe or is_fitq_moe) {
+        var w2_did_fused_unrot = false;
         const is_ep_q = rk.w.sh.moe_ep;
         const ep_bits_q: u32 = if (is_ep_q)
             ((@as(u32, rk.w.sh.moe_ep_world) << 8) | (@as(u32, rk.w.sh.moe_ep_rank) << 16))
@@ -3966,7 +3972,49 @@ pub fn submitRoutedMoeWave(
                 const sw_lds: u32 = if (!rk.k.is_metal and is_fitq2_moe and (lw.moe.w2.fitq_desc0.rot_in > 1024 or lw.moe.w13.desc0.rot_out > 128)) 16384 else 0;
                 try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
-                try submitFitqMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, m_tokens, pairs, 1, H, n_exp_local_q, 0, q_pipe);
+                const w2_mask: u32 = if (lw.moe.w2.fitq_code_mask != 0) lw.moe.w2.fitq_code_mask else (@as(u32, 1) << @intCast(lw.moe.w2.fitq_desc0.code));
+                const w2_sk4_k = if (is_fitq2_moe and rk.k.fitq2.has_v4_split) rk.k.fitq2.v4_lo.gemv_a8_cta_sk4_t2_unrot128 else null;
+                const w2_ctr_off: usize = (types.v5_splitk_slots - 1) * 4096 + 2048;
+                const w2_ctr_need: usize = @as(usize, pairs) * @as(usize, lw.moe.w2.fitq_desc0.r_total / 128) * 4;
+                const can_w2_sk4_unrot = !defer_w2_unrot and rk.k.is_metal and is_fitq2_moe and !use_grouped and
+                    w2_sk4_k != null and pairs >= 1 and
+                    (w2_mask & ~FITQ2_V4_LO_CODE_MASK) == 0 and
+                    lw.moe.w2.fitq_has_out_rot and lw.moe.w2.fitq_desc0.rot_out == 128 and
+                    lw.moe.w2.fitq_out_signs_resident and
+                    (lw.moe.w2.fitq_desc0.r_total & 127) == 0 and
+                    (lw.moe.w2.fitq_desc0.k_cols & 127) == 0 and
+                    lw.moe.w2.fitq_desc0.k_cols >= 512 and
+                    lw.moe.w2.fitq_desc0.r_total >= 128 and (H & 3) == 0 and
+                    rk.scratch.fitq2_unrot_ctr.size >= w2_ctr_off + w2_ctr_need;
+                if (can_w2_sk4_unrot) {
+                    const FitqGemvA8MoeUnrotArgs = extern struct {
+                        base: abi.Hix2FitqGemvA8Args,
+                        ctr_va: u64,
+                        pad0: u64,
+                    };
+                    const w2_args = FitqGemvA8MoeUnrotArgs{
+                        .base = .{
+                            .x_i8_va = rk.scratch.x_i8.va,
+                            .x_sc_va = rk.scratch.x_sc.va,
+                            .x_sum_va = rk.scratch.x_sum.va,
+                            .desc_va = lw.moe.w2.descs.va,
+                            .router_ids_va = rids_va,
+                            .out_va = r_out_va,
+                            .m_tokens = pairs,
+                            .out_stride = H,
+                            .expert_mod = if (rk.w.sh.moe_ep and rk.w.sh.moe_ep_world > 1) fitqPackedExpertMod(rk, rk.w.mc.n_routed_experts) else n_exp_local_q,
+                            .x_src_div = 1,
+                            .out_f32 = 0,
+                            .use_slc = 0,
+                        },
+                        .ctr_va = rk.scratch.fitq2_unrot_ctr.va + w2_ctr_off,
+                        .pad0 = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, w2_sk4_k.?, .{ lw.moe.w2.fitq_desc0.r_total / 32, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
+                    w2_did_fused_unrot = true;
+                } else {
+                    try submitFitqMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, m_tokens, pairs, 1, H, n_exp_local_q, 0, q_pipe);
+                }
             } else {
                 try submitGgmlMoeMatmul(self, rk, lw.moe.w13, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, 0, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
@@ -4067,7 +4115,7 @@ pub fn submitRoutedMoeWave(
             }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
-        if (!defer_w2_unrot and is_fitq_moe and lw.moe.w2.fitq_has_out_rot) {
+        if (!defer_w2_unrot and !w2_did_fused_unrot and is_fitq_moe and lw.moe.w2.fitq_has_out_rot) {
             const ur_fitq = abi.Hix2FitqUnrotOutArgs{
                 .y_va = r_out_va,
                 .out_signs_va = 0,

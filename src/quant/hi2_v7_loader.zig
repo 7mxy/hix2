@@ -165,6 +165,7 @@ pub const Hi2V7Kernels = struct {
     moe_gemm_nax_w13: ?hal.KernelDesc = null,
     moe_gemm_nax_w2_unrot128: ?hal.KernelDesc = null,
     moe_gemm_nax_w13_bm64: ?hal.KernelDesc = null,
+    moe_gemm_nax_w13_bm64_bn128: ?hal.KernelDesc = null,
     moe_gemm_nax_w2_unrot128_bm64: ?hal.KernelDesc = null,
     dev_idx: u32 = 0,
     is_metal: bool,
@@ -256,6 +257,7 @@ pub const Hi2V7Kernels = struct {
         const moe_gemm_nax_w13 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_nax_w13") catch null else null;
         const moe_gemm_nax_w2_unrot128 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128") catch null else null;
         const moe_gemm_nax_w13_bm64 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_nax_w13_bm64") catch null else null;
+        const moe_gemm_nax_w13_bm64_bn128 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_nax_w13_bm64_bn128") catch null else null;
         const moe_gemm_nax_w2_unrot128_bm64 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128_bm64") catch null else null;
         const gemm_plain8_nax_32x64 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_nax_32x64") catch null else null;
         const gemm_plain8_nax_64x64 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_nax_64x64") catch null else null;
@@ -331,6 +333,7 @@ pub const Hi2V7Kernels = struct {
             .moe_gemm_nax_w13 = moe_gemm_nax_w13,
             .moe_gemm_nax_w2_unrot128 = moe_gemm_nax_w2_unrot128,
             .moe_gemm_nax_w13_bm64 = moe_gemm_nax_w13_bm64,
+            .moe_gemm_nax_w13_bm64_bn128 = moe_gemm_nax_w13_bm64_bn128,
             .moe_gemm_nax_w2_unrot128_bm64 = moe_gemm_nax_w2_unrot128_bm64,
             .dev_idx = dev_idx,
             .is_metal = is_metal,
@@ -1222,7 +1225,10 @@ pub fn launchMatmulWithScratch(
                 (mat.rows & 63) == 0 and (mat.cols & 63) == 0 and
                 (x_stride & 15) == 0 and
                 (args.x_i8_va & 15) == 0 and (mat.codes_va & 15) == 0;
-            const use_nax_64 = false; // M5U microbench: 32x64 (14 KiB TG, 2 TG/core) hits 87.7 TOPS vs 64x64 70.3 TOPS on gdn_z.
+            const use_nax_64 = use_nax_p8 and
+                k.gemm_plain8_nax_64x64 != null and
+                mc >= 64 and
+                (mat.cols & 127) == 0;
             kd = if (use_gemv) switch (mat.uniform_cid) {
                 5, 6, 9, 10 => k.gemv_v6_tri,
                 17, 18, 38 => k.gemv_v6_p3sum,

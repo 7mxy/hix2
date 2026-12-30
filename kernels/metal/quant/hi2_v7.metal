@@ -1531,7 +1531,10 @@ kernel void hix2_v7_gemm_plain8_nax_32x64(
 }
 
 // Grid: (ceil(r_total/64), ceil(m_tokens/64), 1), Threadgroup: (128, 1, 1)
-// Uses direct device tensor tA + 8 KiB tg_b at BK=128 (0 tg_a, 0 tg_c, 1.37x vs 32x64 on M5U).
+// Uses direct device tensor tA + 8 KiB tg_b ONLY at BK=128 (4 TGs/core, 132-145 TOPS on M5U).
+// Do NOT declare fallback threadgroup arrays in this kernel: Metal allocates all TG memory
+// unconditionally even after an early return, which previously blew TG from 8 KiB -> 24 KiB (75 TOPS).
+// Callers must guard (k_cols & 127) == 0 && (x_stride & 15) == 0 (else dispatch 32x64).
 kernel void hix2_v7_gemm_plain8_nax_64x64(
     constant Hix2Hi2V7MatmulArgs& args [[buffer(0)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
@@ -1541,80 +1544,79 @@ kernel void hix2_v7_gemm_plain8_nax_64x64(
     const uint32_t r_total = desc->r_total;
     const uint32_t k_cols = desc->k_cols;
     const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
-    if ((k_cols & 127u) == 0u && (x_stride & 15u) == 0u) {
-        const uint32_t n_rt = r_total >> 4;
-        const uint32_t m0 = tg_id.y * 64u;
-        const uint32_t r0 = tg_id.x * 64u;
-        if (m0 >= args.m_tokens || r0 >= r_total) return;
+    if ((k_cols & 127u) != 0u || (x_stride & 15u) != 0u) return;
 
-        const uint32_t x_raw_stride = (args.x_raw_stride != 0u) ? args.x_raw_stride : k_cols;
-        const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : r_total;
-        const bool out_f32 = ((args.flags & HIX2_HI2V7_OUT_F32_BIT) != 0u);
-        const bool x_raw_f32 = ((args.flags & HIX2_HI2V7_X_RAW_F32_BIT) != 0u);
-        device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
-        device int8_t* x_i8 = reinterpret_cast<device int8_t*>(args.x_i8_va);
+    const uint32_t n_rt = r_total >> 4;
+    const uint32_t m0 = tg_id.y * 64u;
+    const uint32_t r0 = tg_id.x * 64u;
+    if (m0 >= args.m_tokens || r0 >= r_total) return;
 
-        threadgroup int8_t tg_b[64 * 128]; // 8 KiB only (4 TGs/core!)
-        using dev_i8_t = metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
-        using tg_i8_t = metal::tensor<threadgroup int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
-        dev_i8_t tA(x_i8, metal::dextents<int32_t, 2>(int(k_cols), int(args.m_tokens)), metal::array<int32_t, 2>{1, int(x_stride)});
-        tg_i8_t tB(tg_b, metal::dextents<int32_t, 2>(128, 64), metal::array<int32_t, 2>{1, 128});
-        constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
-            64, 64, 128, false, true, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-        mpp::tensor_ops::matmul2d<mm_desc, metal::execution_simdgroups<4>> op;
-        auto cT = op.template get_destination_cooperative_tensor<decltype(tA.slice(0, 0)), tg_i8_t, int32_t>();
-        constexpr uint32_t CAP = (64u * 64u) / 128u;
-        #pragma unroll
-        for (uint16_t i = 0u; i < CAP; ++i) cT[i] = 0;
+    const uint32_t x_raw_stride = (args.x_raw_stride != 0u) ? args.x_raw_stride : k_cols;
+    const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : r_total;
+    const bool out_f32 = ((args.flags & HIX2_HI2V7_OUT_F32_BIT) != 0u);
+    const bool x_raw_f32 = ((args.flags & HIX2_HI2V7_X_RAW_F32_BIT) != 0u);
+    const bool has_qad = (desc->qad_scale_mult_va != 0ull);
+    const bool has_out = (desc->k_out != 0u && desc->out_idx_va != 0ull && desc->out_w_va != 0ull && desc->out_scale_va != 0ull && args.x_raw_va != 0ull);
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device int8_t* x_i8 = reinterpret_cast<device int8_t*>(args.x_i8_va);
 
-        const uint64_t kt_stride_words = uint64_t(n_rt) * 64u;
-        const uint32_t n_chunks = k_cols >> 7;
-        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
-            const uint32_t kt0 = ch << 3;
-            for (uint32_t i = tid; i < 512u; i += 128u) {
-                const uint32_t tile_idx = i >> 4;
-                const uint32_t row_in = i & 15u;
-                const uint32_t kt_l = tile_idx & 7u;
-                const uint32_t rt_l = tile_idx >> 3;
-                const uint32_t rt = (r0 >> 4) + rt_l;
-                uint4 v = uint4(0u);
-                if (rt < n_rt) {
-                    v = *reinterpret_cast<device const uint4*>(
-                        codes + uint64_t(kt0 + kt_l) * kt_stride_words + uint64_t(rt) * 64u + uint64_t(row_in) * 4u);
-                }
-                *reinterpret_cast<threadgroup uint4*>(tg_b + ((rt_l << 4) + row_in) * 128u + (kt_l << 4)) = v;
+    threadgroup int8_t tg_b[64 * 128]; // 8 KiB ONLY (4 TGs/core!)
+    using dev_i8_t = metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    using tg_i8_t = metal::tensor<threadgroup int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    dev_i8_t tA(x_i8, metal::dextents<int32_t, 2>(int(k_cols), int(args.m_tokens)), metal::array<int32_t, 2>{1, int(x_stride)});
+    tg_i8_t tB(tg_b, metal::dextents<int32_t, 2>(128, 64), metal::array<int32_t, 2>{1, 128});
+    constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
+        64, 64, 128, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<mm_desc, metal::execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA.slice(0, 0)), tg_i8_t, int32_t>();
+    constexpr uint32_t CAP = (64u * 64u) / 128u;
+    #pragma unroll
+    for (uint16_t i = 0u; i < CAP; ++i) cT[i] = 0;
+
+    const uint64_t kt_stride_words = uint64_t(n_rt) * 64u;
+    const uint32_t n_chunks = k_cols >> 7;
+    for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+        const uint32_t kt0 = ch << 3;
+        for (uint32_t i = tid; i < 512u; i += 128u) {
+            const uint32_t tile_idx = i >> 4;
+            const uint32_t row_in = i & 15u;
+            const uint32_t kt_l = tile_idx & 7u;
+            const uint32_t rt_l = tile_idx >> 3;
+            const uint32_t rt = (r0 >> 4) + rt_l;
+            uint4 v = uint4(0u);
+            if (rt < n_rt) {
+                v = *reinterpret_cast<device const uint4*>(
+                    codes + uint64_t(kt0 + kt_l) * kt_stride_words + uint64_t(rt) * 64u + uint64_t(row_in) * 4u);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            auto mA = tA.slice(int32_t(ch << 7), int32_t(m0));
-            op.run(mA, tB, cT);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            *reinterpret_cast<threadgroup uint4*>(tg_b + ((rt_l << 4) + row_in) * 128u + (kt_l << 4)) = v;
         }
-
-        device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
-        device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
-        #pragma unroll
-        for (uint16_t i = 0u; i < CAP; ++i) {
-            auto coord = cT.get_multidimensional_index(i);
-            const uint32_t gm = m0 + uint32_t(coord[1]);
-            const uint32_t gr = r0 + uint32_t(coord[0]);
-            if (gm < args.m_tokens && gr < r_total) {
-                const float rscale = ((row_sc != nullptr) ? row_sc[gr] : 1.0f) * hix2_v7_qad_scale_mult(desc, gr);
-                float val = float(cT[i]) * x_sc[gm] * rscale;
-                val += hix2_v7_outlier_dot_f32(desc, args.x_raw_va, gm, gr, x_raw_stride, x_raw_f32);
-                hix2_v7_store_out_elem(args.out_va, uint64_t(gm) * out_stride + gr, val, out_f32);
-            }
-        }
-        return;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA = tA.slice(int32_t(ch << 7), int32_t(m0));
+        op.run(mA, tB, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup union {
-        struct {
-            int8_t A[64 * 64];
-            int8_t B[64 * 64];
-        } ab;
-        int32_t C[64 * 64];
-    } s_mem;
-    hix2_v7_gemm_plain8_nax_impl<64, 64, 64, 4>(args, tg_id.x, tg_id.y, tid, s_mem.ab.A, s_mem.ab.B, s_mem.C);
+
+    device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
+    device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
+    device half* out_h = reinterpret_cast<device half*>(args.out_va);
+    #pragma unroll
+    for (uint16_t i = 0u; i < CAP; ++i) {
+        auto coord = cT.get_multidimensional_index(i);
+        const uint32_t gm = m0 + uint32_t(coord[1]);
+        const uint32_t gr = r0 + uint32_t(coord[0]);
+        if (gm < args.m_tokens && gr < r_total) {
+            float rscale = (row_sc != nullptr) ? row_sc[gr] : 1.0f;
+            if (has_qad) rscale *= hix2_v7_qad_scale_mult(desc, gr);
+            float val = float(cT[i]) * x_sc[gm] * rscale;
+            if (has_out) val += hix2_v7_outlier_dot_f32(desc, args.x_raw_va, gm, gr, x_raw_stride, x_raw_f32);
+            if (!out_f32) {
+                out_h[uint64_t(gm) * out_stride + gr] = half(val);
+            } else {
+                reinterpret_cast<device float*>(args.out_va)[uint64_t(gm) * out_stride + gr] = val;
+            }
+        }
+    }
 #else
     threadgroup int8_t tg_a[16 * 32];
     threadgroup int8_t tg_b[32 * 32];
@@ -3956,6 +3958,128 @@ static inline void hix2_v7_moe_w2_bk128_loop(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         Gemm128::run_tg(op128, tg_a, tg_b, cT);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#endif
+
+#if HIX2_METAL_HAS_NAX
+template <uint32_t CID>
+static inline void hix2_v7_moe_w13_bn128_bk128_loop(
+    device const Hix2Hi2V7Desc* desc,
+    device const uint32_t* codes,
+    bool is_soa,
+    uint32_t cid_rt,
+    device const int8_t* x_i8,
+    threadgroup int8_t* tg_a,
+    threadgroup int8_t* tg_b,
+    threadgroup int32_t* s_pid,
+    uint32_t count,
+    uint32_t x_stride,
+    uint32_t x_i8_div,
+    uint32_t r0,
+    uint32_t n_rt,
+    uint32_t k_cols,
+    uint32_t tid,
+    uint32_t wave,
+    uint32_t lane,
+    thread hix2_metal::KirMetalNaxGemmI8<64, 128, 128, 8, 1>::op_type& op128,
+    thread decltype(op128.template get_destination_cooperative_tensor<
+        hix2_metal::KirMetalNaxGemmI8<64, 128, 128, 8, 1>::tg_tensor_a,
+        hix2_metal::KirMetalNaxGemmI8<64, 128, 128, 8, 1>::tg_tensor_b,
+        int32_t>())& cT) {
+    using Gemm128 = hix2_metal::KirMetalNaxGemmI8<64, 128, 128, 8, 1>;
+    const uint32_t n_ch128 = k_cols >> 7;
+    for (uint32_t ch = 0u; ch < n_ch128; ++ch) {
+        hix2_v7_moe_stage_a_64xBK<128u, 256u>(x_i8, tg_a, s_pid, count, x_stride, ch << 7, tid, x_i8_div);
+        hix2_v7_moe_stage_b_BNxBK<128u, 128u, 8u, CID>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 3, wave, lane, tg_b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        Gemm128::run_tg(op128, tg_a, tg_b, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Grid: (r_total / 128, max_tiles, 1), Threadgroup: (256, 1, 1)
+// Metal 4 NAX 64x128x128 w13 MoE prefill kernel: halves A-tile gathers vs 64x64x128 (+2.5%..+4.8%, bit_diffs=0 on M5U).
+kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w13_bm64_bn128(
+    constant Hix2Qwen4Hi2V7MoeSortedArgs& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint32_t tile_idx = tg_id.y;
+    const uint32_t n_ctas = reinterpret_cast<device const uint32_t*>(args.num_ctas_va)[0];
+    if (tile_idx >= n_ctas || args.expert_mod == 0u) return;
+
+    const Hix2MoeCtaInfo info = reinterpret_cast<device const Hix2MoeCtaInfo*>(args.cta_info_va)[tile_idx];
+    const uint32_t eid = uint32_t(info.eid);
+    const uint32_t start = uint32_t(info.start);
+    const uint32_t count = min(uint32_t(info.count), 64u);
+    if (eid >= args.expert_mod || count == 0u) return;
+
+    device const Hix2Hi2V7MoeExpertEntry* entry =
+        &reinterpret_cast<device const Hix2Hi2V7MoeExpertEntry*>(args.expert_tbl_va)[eid];
+    device const Hix2Hi2V7Desc* desc = reinterpret_cast<device const Hix2Hi2V7Desc*>(entry->desc_va);
+    const uint32_t r_total = desc->r_total;
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t r0 = tg_id.x * 128u;
+    if (r0 >= r_total || (k_cols & 127u) != 0u) return;
+
+    threadgroup int8_t tg_a[64 * 128];
+    threadgroup int8_t tg_b[128 * 128];
+    threadgroup int32_t s_pid[64];
+    if (tid < 64u) {
+        s_pid[tid] = (tid < count)
+            ? reinterpret_cast<device const int32_t*>(args.sorted_ids_va)[start + tid]
+            : -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint32_t n_rt = r_total >> 4;
+    const uint32_t cid_rt = static_cast<uint32_t>(desc->uniform_cid);
+    const bool is_soa = ((desc->flags & HIX2_HI2V7_FLAG_SOA) != 0u);
+    const bool out_f32 = ((args.flags & HIX2_HI2V7_OUT_F32_BIT) != 0u);
+    const bool x_raw_f32 = ((args.flags & HIX2_HI2V7_X_RAW_F32_BIT) != 0u);
+    const bool x_dedup = ((args.flags & HIX2_HI2V7_X_DEDUP_BIT) != 0u);
+    const uint32_t x_i8_div = (x_dedup && args.x_src_div > 1u) ? args.x_src_div : 1u;
+    const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
+    const uint32_t x_raw_stride = (args.x_raw_stride != 0u) ? args.x_raw_stride : k_cols;
+    const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : r_total;
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const int8_t* x_i8 = reinterpret_cast<device const int8_t*>(args.x_i8_va);
+    device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
+    device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    using Gemm128 = hix2_metal::KirMetalNaxGemmI8<64, 128, 128, 8, 1>;
+    Gemm128::op_type op128;
+    auto cT = op128.get_destination_cooperative_tensor<Gemm128::tg_tensor_a, Gemm128::tg_tensor_b, int32_t>();
+    Gemm128::zero_coop_tensor(cT);
+    switch (cid_rt) {
+        case 9u:  hix2_v7_moe_w13_bn128_bk128_loop<9u>(desc, codes, is_soa, cid_rt, x_i8, tg_a, tg_b, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+        case 10u: hix2_v7_moe_w13_bn128_bk128_loop<10u>(desc, codes, is_soa, cid_rt, x_i8, tg_a, tg_b, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+        case 17u: hix2_v7_moe_w13_bn128_bk128_loop<17u>(desc, codes, is_soa, cid_rt, x_i8, tg_a, tg_b, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+        case 18u: hix2_v7_moe_w13_bn128_bk128_loop<18u>(desc, codes, is_soa, cid_rt, x_i8, tg_a, tg_b, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+        case 38u: hix2_v7_moe_w13_bn128_bk128_loop<38u>(desc, codes, is_soa, cid_rt, x_i8, tg_a, tg_b, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+        default:  hix2_v7_moe_w13_bn128_bk128_loop<0xFFu>(desc, codes, is_soa, cid_rt, x_i8, tg_a, tg_b, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+    }
+    constexpr uint32_t CAP = (64u * 128u) / 256u;
+    #pragma unroll
+    for (uint16_t i = 0u; i < CAP; ++i) {
+        auto coord = cT.get_multidimensional_index(i);
+        const uint32_t lm = uint32_t(coord[1]);
+        const uint32_t ln = uint32_t(coord[0]);
+        if (lm < count) {
+            const int32_t p = s_pid[lm];
+            const uint32_t gr = r0 + ln;
+            if (p >= 0 && gr < r_total) {
+                const uint32_t pid = uint32_t(p);
+                const uint32_t x_raw_row = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+                const uint32_t x_i8_row = x_dedup ? x_raw_row : pid;
+                const float rscale = ((row_sc != nullptr) ? row_sc[gr] : 1.0f) * hix2_v7_qad_scale_mult(desc, gr);
+                float val = float(cT[i]) * x_sc[x_i8_row] * rscale;
+                val += hix2_v7_outlier_dot_f32(desc, args.x_raw_va, x_raw_row, gr, x_raw_stride, x_raw_f32);
+                hix2_v7_store_out_elem(args.out_va, uint64_t(pid) * out_stride + gr, val, out_f32);
+            }
+        }
     }
 }
 #endif

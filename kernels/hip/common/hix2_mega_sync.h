@@ -142,7 +142,9 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
         uint32_t next_lds = next_gen;
         const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL);
         if (ticket + 1u == next_gen * n_ctas) {
-            hix2_store_u32_glc(gen, next_gen);
+            // Keep release atomic (do not replace with hix2_store_u32_glc): inline store corrupted 5/5 gfx1011 runs (#646 revert).
+            __atomic_store_n(gen, next_gen, __ATOMIC_RELEASE);
+            asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
         } else {
             uint32_t spins = 0u;
             uint32_t t0_lo = 0u;

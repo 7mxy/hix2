@@ -167,6 +167,7 @@ pub const CliConfig = struct {
     steer_alpha: ?f32 = null,
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
+    capture_resid_dir: ?[]const u8 = null,
     // Test-time MoE Top-k Scaling + Token-Alpha Norm Rescaling (Ebing & Glavas, arXiv:2612.13386)
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
@@ -403,12 +404,13 @@ fn isKnownOption(s: []const u8) bool {
         "--target-bpw",          "--activation",             "--gate-tier",
         "--bootstrap",           "--min-tokens",             "--steer-file",
         "--steer-alpha",         "--steer-layers",           "--steer-allow-hook-mismatch",
-        "--host-embed",          "--no-host-embed",          "--moe-topk",
-        "--moe-token-alpha",     "--moe-adaptive-skip",      "--url",
-        "--spotlight-url",       "--write",                  "--force",
-        "--prompt",              "--duration",               "--steps",
-        "--guidance",            "--seed",                   "--scheduler",
-        "--format",              "--codec",                  "--encode-backend",
+        "--capture-resid-dir",   "--host-embed",             "--no-host-embed",
+        "--moe-topk",            "--moe-token-alpha",        "--moe-adaptive-skip",
+        "--url",                 "--spotlight-url",          "--write",
+        "--force",               "--prompt",                 "--duration",
+        "--steps",               "--guidance",               "--seed",
+        "--scheduler",           "--format",                 "--codec",
+        "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -883,6 +885,13 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
             return error.InvalidArgs;
         }
         c.steer_file = raw_sf;
+    } else if (std.mem.eql(u8, sp.flag, "--capture-resid-dir")) {
+        const raw_cd = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (raw_cd.len == 0) {
+            try out.print("Error: --capture-resid-dir requires a non-empty directory path\n", .{});
+            return error.InvalidArgs;
+        }
+        c.capture_resid_dir = raw_cd;
     } else if (std.mem.eql(u8, sp.flag, "--steer-alpha")) {
         const raw_sa = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         const parsed_f = std.fmt.parseFloat(f32, raw_sa) catch {
@@ -1485,6 +1494,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\
             \\Activation Steering (GLP v1-v5 & ASP by Matt Suiche @msuiche — github.com/msuiche/weightless / weightle.ss):
             \\  --steer-file <path.gguf>          Load GLP v1-v5 & ASP GGUF steering directions (auto-disables megakernel)
+            \\  --capture-resid-dir <dir>         Dump per-layer last-prompt-token [hc, H] f32 residuals (DeepSeek-V4.1)
             \\  --steer-alpha <f32>               Override GLP alpha_default (0.0 = no-op for proj/add, midpoint for set/basis; default: file metadata or 1.0)
             \\  --steer-layers <spec>             Filter active layers (e.g. 12-24 or 10,12,14)
             \\  --steer-allow-hook-mismatch       Opt-in to override glp.hook_point / direction.0 checks

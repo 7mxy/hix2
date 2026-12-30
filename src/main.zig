@@ -258,6 +258,7 @@ fn makeCommonServeOpts(
         .steer_alpha = cli.steer_alpha,
         .steer_layers = cli.steer_layers,
         .steer_allow_hook_mismatch = cli.steer_allow_hook_mismatch,
+        .capture_resid_dir = cli.capture_resid_dir,
         .moe_topk = cli.moe_topk,
         .moe_token_alpha = cli.moe_token_alpha,
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,

@@ -66,6 +66,7 @@ pub const EngineConfig = struct {
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
     steer_vram_bytes: usize = 0,
+    capture_resid_dir: ?[]const u8 = null,
 };
 
 pub const SpotlightMlaKernels = struct {
@@ -565,6 +566,9 @@ pub const DeepSeek41Engine = struct {
             eng.rn.ranks[ri].w = &eng.w_ranks[ri];
         }
         rebindMtpTpGroup(&eng.mtp_rt, &eng.rn);
+        if (cfg.capture_resid_dir) |cdir| {
+            try eng.rn.enableResidCapture(io, cdir);
+        }
         if (cfg.steer_file) |sf| {
             try eng.rn.attachSteer(io, hsaco_dir, mem_kind, sf, cfg.steer_alpha, cfg.steer_layers, cfg.steer_allow_hook_mismatch);
             if (eng.rn.steer) |*st| {
@@ -716,14 +720,16 @@ pub const DeepSeek41Engine = struct {
             // steering cache salt matches identically.
             var hit_slot: ?*Slot = null;
             var hit_len: usize = 0;
-            for (self.slots) |*sl| {
-                if (sl.in_use or sl.processed_pos == 0) continue;
-                if (sl.steer_cache_salt != wr_salt) continue;
-                if (sl.processed_pos < wr0.prompt_tokens.len and sl.processed_pos <= sl.history.items.len) {
-                    const cp = commonPrefix(sl.history.items[0..sl.processed_pos], wr0.prompt_tokens);
-                    if (cp == sl.processed_pos and cp > hit_len) {
-                        hit_slot = sl;
-                        hit_len = cp;
+            if (self.rn.resid_capture == null) {
+                for (self.slots) |*sl| {
+                    if (sl.in_use or sl.processed_pos == 0) continue;
+                    if (sl.steer_cache_salt != wr_salt) continue;
+                    if (sl.processed_pos < wr0.prompt_tokens.len and sl.processed_pos <= sl.history.items.len) {
+                        const cp = commonPrefix(sl.history.items[0..sl.processed_pos], wr0.prompt_tokens);
+                        if (cp == sl.processed_pos and cp > hit_len) {
+                            hit_slot = sl;
+                            hit_len = cp;
+                        }
                     }
                 }
             }
@@ -1179,7 +1185,8 @@ pub const DeepSeek41Engine = struct {
                     .ngram_opt = &sl.ngram,
                 };
             } else null;
-            const greedy = try self.rn.forwardStepWithPrefetchAlpha(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha);
+            const cap_resid_here = (self.rn.resid_capture != null and next_pos == sl.orig_prompt_len);
+            const greedy = try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
             if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {
                     var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);

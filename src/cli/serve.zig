@@ -765,6 +765,7 @@ pub const CommonServeOpts = struct {
     steer_alpha: ?f32 = null,
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
+    capture_resid_dir: ?[]const u8 = null,
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
     moe_token_alpha_explicit: bool = false,
@@ -2882,6 +2883,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .steer_layers = c.steer_layers,
         .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
         .steer_vram_bytes = @intCast(ds41_steer_vram),
+        .capture_resid_dir = c.capture_resid_dir,
     };
 
     var spill = SpillPaths{ .allocator = c.allocator };

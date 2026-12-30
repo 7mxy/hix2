@@ -2013,10 +2013,16 @@ pub const Runner = struct {
         const multi_fk = rk.k.fitq2.forCodeM4Sk4(fd.code);
         const g_r: u32 = (fd.r_total + 63) / 64;
         const is_metal = (self.device.gfxTarget(rk.dev_idx) == hal.METAL_GFX_TARGET);
-        const use_v2_m4_sk4 = !is_metal and m_tokens >= 2 and m_tokens <= 4 and
+        const is_rdna1 = !is_metal and arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx)).family == .rdna1;
+        const use_v2_bm16_small_m = if (is_rdna1)
+            m_tokens >= 2 and m_tokens <= 4 and
+                fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and g_r >= 32 and g_r <= 64 and
+                (g_r < 64 or fd.code == abi.HIX2_FITQ_CODE_FQ5 or fd.code == abi.HIX2_FITQ_CODE_FQ5P5 or (fd.code == abi.HIX2_FITQ_CODE_FQ6 and m_tokens >= 3) or m_tokens == 4)
+        else
+            !is_metal and (m_tokens == 3 or m_tokens == 4) and
+                fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and g_r >= 32 and g_r < 64;
+        const use_v2_m4_sk4 = !is_metal and !use_v2_bm16_small_m and m_tokens >= 2 and m_tokens <= 4 and
             multi_fk.has_m4_sk4 and fd.k_cols >= 512 and g_r >= 64;
-        const use_v2_bm16_small_m = !is_metal and (m_tokens == 3 or m_tokens == 4) and
-            fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and g_r >= 32 and g_r < 64;
         const use_v2_multi = use_v2_m4_sk4 or
             (m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8 and (g_r >= rk.cu_count * 4));
         var fused_unrot = false;
@@ -2214,7 +2220,7 @@ pub const Runner = struct {
             if (!did_twopass) {
             const bn_fk = if (is_bm64) rk.k.fitq2.forCodeBm64Bn128(fd.code) else fk;
             const max_partial_elems: usize = rk.scratch.gemm_partial.size / @sizeOf(f32);
-            const plan = planFitq2DenseDispatch(m_tokens, fd.r_total, fd.k_cols, fd.rot_out, bn_fk.has_bm64_bn128, rk.cu_count, max_partial_elems);
+            const plan = planFitq2DenseDispatchForArch(m_tokens, fd.r_total, fd.k_cols, fd.rot_out, bn_fk.has_bm64_bn128, rk.cu_count, max_partial_elems, is_rdna1);
             const sk = plan.split_k;
             const gx: u32 = (m_tokens + plan.bm - 1) / plan.bm;
             const gy: u32 = if (is_bm16 or plan.use_bn128) (fd.r_total + 127) / 128 else g_r;
@@ -6447,6 +6453,33 @@ pub const Fitq2DenseSplitKPlan = struct {
     fuse_bm64_bn128_unrot: bool,
 };
 
+pub fn chooseFitq2Bm16SmallMSplitK(
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    cu_count: u32,
+    max_partial_elems: usize,
+) u32 {
+    const blk_k: u32 = abi.HIX2_FITQ_A8_BLOCK_SIZE;
+    const n_kb: u32 = k_cols / blk_k;
+    if (n_kb < 4 or k_cols < 512) return 1;
+    const ctas: u32 = (r_total + 127) / 128;
+    const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
+    if (ctas == 0 or ctas >= eff_cu) return 1;
+    const target_ctas: u32 = eff_cu * 8;
+    var max_sk: u32 = 1;
+    while (max_sk * 2 <= 16 and ctas * max_sk * 2 <= target_ctas) {
+        max_sk *= 2;
+    }
+    var sk: u32 = max_sk;
+    while (sk > 1) : (sk /= 2) {
+        if (n_kb >= sk and @as(usize, sk) * @as(usize, m_tokens) * @as(usize, r_total) <= max_partial_elems) {
+            return sk;
+        }
+    }
+    return 1;
+}
+
 pub fn chooseFitq2DenseSplitK(
     bm: u32,
     bn: u32,
@@ -6487,12 +6520,28 @@ pub fn planFitq2DenseDispatch(
     cu_count: u32,
     max_partial_elems: usize,
 ) Fitq2DenseSplitKPlan {
+    return planFitq2DenseDispatchForArch(m_tokens, r_total, k_cols, rot_out, has_bm64_bn128, cu_count, max_partial_elems, false);
+}
+
+pub fn planFitq2DenseDispatchForArch(
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    rot_out: u32,
+    has_bm64_bn128: bool,
+    cu_count: u32,
+    max_partial_elems: usize,
+    allow_bm16_sk16: bool,
+) Fitq2DenseSplitKPlan {
     const is_bm16 = (m_tokens <= 16);
     const is_bm64 = (m_tokens > 32);
     const use_bn128 = is_bm64 and has_bm64_bn128 and r_total >= 128 and (r_total & 127) == 0;
     const bm: u32 = if (is_bm16) 16 else if (is_bm64) 64 else 32;
     const bn: u32 = if (is_bm16 or use_bn128) 128 else 64;
-    const sk = chooseFitq2DenseSplitK(bm, bn, m_tokens, r_total, k_cols, cu_count, max_partial_elems);
+    const sk = if (allow_bm16_sk16 and is_bm16 and m_tokens <= 4)
+        chooseFitq2Bm16SmallMSplitK(m_tokens, r_total, k_cols, cu_count, max_partial_elems)
+    else
+        chooseFitq2DenseSplitK(bm, bn, m_tokens, r_total, k_cols, cu_count, max_partial_elems);
     const can_fuse_unrot = rot_out == 128 and (r_total & 127) == 0 and (r_total & 3) == 0;
     const fuse_bm64_bn128_unrot = (sk == 1) and !is_bm16 and use_bn128 and can_fuse_unrot;
     return .{

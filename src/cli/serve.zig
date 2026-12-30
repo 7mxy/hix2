@@ -1354,10 +1354,15 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.mtp_model_spec != null or c.dflash2_model_spec != null or c.solospec_adapter_spec != null or c.mtp_steps_explicit or
+    if (c.dflash2_model_spec != null or c.solospec_adapter_spec != null or c.mtp_steps_explicit or
         c.solospec_lossy_topk > 0 or c.solospec_litetree != .auto or c.solospec_block != .auto)
     {
         try out.print("Error: external speculator model/steps flags are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.mtp_model_spec != null and !want_pp_mtp) {
+        try out.print("Error: --mtp-model with PP={d} requires --speculator mtp\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
     }
@@ -1587,6 +1592,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
                 .enforce_zero_eager_decode = true,
                 .enable_megakernel = false,
                 .speculator_mode = if (want_pp_mtp and st.has_head) .mtp else .none,
+                .mtp_model_path = if (want_pp_mtp and st.has_head) c.mtp_model_spec else null,
                 .moe_topk_override = c.moe_topk,
                 .moe_token_alpha = c.moe_token_alpha,
                 .moe_adaptive_skip = c.moe_adaptive_skip,

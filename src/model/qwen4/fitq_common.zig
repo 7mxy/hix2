@@ -13,6 +13,7 @@ const arena_mod = @import("../../mem/arena.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq.zig");
+const st_dir = @import("../../loader/safetensors_dir.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const types = @import("types.zig");
@@ -839,10 +840,9 @@ pub fn loadQwen4WeightsFromSource(
     try stage.validate(@intCast(num_layers));
     const is_full_model = stage.isFullModel(@intCast(num_layers));
     if (offload_moe and !is_full_model) return error.Unsupported;
-    if (cfg.mtp_model_path != null) return error.UnsupportedQuantMethod;
     const has_mtp_in_src = hasMtpRecords(SourceT, src);
-    if (stage.has_head and cfg.speculator_mode == .mtp and !has_mtp_in_src) return error.MissingMtpWeights;
-    const load_mtp = stage.has_head and ((is_full_model and cfg.speculator_mode == .auto) or cfg.speculator_mode == .mtp) and has_mtp_in_src;
+    if (stage.has_head and cfg.speculator_mode == .mtp and cfg.mtp_model_path == null and !has_mtp_in_src) return error.MissingMtpWeights;
+    const load_mtp = stage.has_head and ((is_full_model and cfg.speculator_mode == .auto) or cfg.speculator_mode == .mtp) and (cfg.mtp_model_path != null or has_mtp_in_src);
     const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
     const allow_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
         !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
@@ -961,6 +961,7 @@ pub fn loadQwen4WeightsFromSource(
         opts: CodecOptions,
         arena: *arena_mod.VramArena,
         sign_cache: fitq_loader_common.SignCache,
+        mtp_src_opt: ?*st_dir.MtpTensorSource = null,
         upload_ns: u64 = 0,
         host_embed: bool = false,
         host_embed_buf: ?hal.GpuBuf = null,
@@ -1409,7 +1410,42 @@ pub fn loadQwen4WeightsFromSource(
             return try self.uploadEmbedBytes(i8_buf, std.mem.sliceAsBytes(sc_buf));
         }
 
+        fn quantizeF16RowsSliceToMtpW8Buffers(
+            vals: []const u16,
+            total_cols: usize,
+            row_off: usize,
+            row_cnt: usize,
+            col_off: usize,
+            col_cnt: usize,
+            q_u8: []u8,
+            scales: []f32,
+        ) void {
+            for (0..row_cnt) |r_i| {
+                const src_row = vals[(row_off + r_i) * total_cols + col_off ..][0..col_cnt];
+                var amax: f32 = 0.0;
+                for (src_row) |hb| {
+                    const av = @abs(@as(f32, @floatCast(@as(f16, @bitCast(hb)))));
+                    if (av > amax) amax = av;
+                }
+                const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+                const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                scales[r_i] = sc;
+                const dst_row = q_u8[r_i * col_cnt ..][0..col_cnt];
+                for (src_row, 0..) |hb, c_i| {
+                    const v: f32 = @floatCast(@as(f16, @bitCast(hb)));
+                    const qi: i32 = @intFromFloat(std.math.clamp(@round(v * inv), -127.0, 127.0));
+                    dst_row[c_i] = @intCast(qi + 128);
+                }
+            }
+        }
+
         fn uploadMtpF16(self: *@This(), candidates: []const []const u8, expected_elems: usize) !arena_mod.VramSlice {
+            if (self.mtp_src_opt) |ms| {
+                const f16_vals = try ms.loadTensorAsF16U16(self.allocator, candidates[0]);
+                defer self.allocator.free(f16_vals);
+                if (f16_vals.len != expected_elems) return error.ShapeMismatch;
+                return try self.uploadSlice(std.mem.sliceAsBytes(f16_vals), 128);
+            }
             const name = try self.requireFirstRecord(candidates);
             const f16_vals = try self.decodeToF16Alloc(name);
             defer self.allocator.free(f16_vals);
@@ -1427,16 +1463,23 @@ pub fn loadQwen4WeightsFromSource(
             col_off: usize,
             col_cnt: usize,
         ) !types.MtpW8Weight {
-            const name = try self.requireFirstRecord(candidates);
-            const f32_vals = try self.src.decodeToF32AllocFast(self.allocator, name);
-            defer self.allocator.free(f32_vals);
-            if (f32_vals.len != total_rows * total_cols) return error.ShapeMismatch;
             if (row_off + row_cnt > total_rows or col_off + col_cnt > total_cols) return error.ShapeMismatch;
             const q_u8 = try self.allocator.alloc(u8, row_cnt * col_cnt);
             defer self.allocator.free(q_u8);
             const scales = try self.allocator.alloc(f32, row_cnt);
             defer self.allocator.free(scales);
-            quantizeF32RowsSliceToMtpW8Buffers(f32_vals, total_cols, row_off, row_cnt, col_off, col_cnt, q_u8, scales);
+            if (self.mtp_src_opt) |ms| {
+                const f16_vals = try ms.loadTensorAsF16U16(self.allocator, candidates[0]);
+                defer self.allocator.free(f16_vals);
+                if (f16_vals.len != total_rows * total_cols) return error.ShapeMismatch;
+                quantizeF16RowsSliceToMtpW8Buffers(f16_vals, total_cols, row_off, row_cnt, col_off, col_cnt, q_u8, scales);
+            } else {
+                const name = try self.requireFirstRecord(candidates);
+                const f32_vals = try self.src.decodeToF32AllocFast(self.allocator, name);
+                defer self.allocator.free(f32_vals);
+                if (f32_vals.len != total_rows * total_cols) return error.ShapeMismatch;
+                quantizeF32RowsSliceToMtpW8Buffers(f32_vals, total_cols, row_off, row_cnt, col_off, col_cnt, q_u8, scales);
+            }
             return .{
                 .q_u8 = try self.uploadSlice(q_u8, 256),
                 .row_scale = try self.uploadSlice(std.mem.sliceAsBytes(scales), 256),
@@ -1468,7 +1511,17 @@ pub fn loadQwen4WeightsFromSource(
             const e0_a = try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.0.gate_up", .{});
             var ebuf2: [128]u8 = undefined;
             const e0_b = try std.fmt.bufPrint(&ebuf2, "mtp.layers.0.mlp.experts.0.gate_up.weight", .{});
-            if (self.src.hasRecord(e0_a) or self.src.hasRecord(e0_b)) {
+            if (self.mtp_src_opt) |ms| {
+                const f16_vals = try ms.loadTensorAsF16U16(self.allocator, "mtp.layers.0.mlp.experts.gate_up_proj");
+                defer self.allocator.free(f16_vals);
+                if (f16_vals.len != n_exp * 2 * inter * H_dim) return error.ShapeMismatch;
+                for (0..n_exp) |e| {
+                    const src_e = f16_vals[e * 2 * inter * H_dim ..][0 .. 2 * inter * H_dim];
+                    const dst_row0 = e * 2 * inter_local;
+                    quantizeF16RowsSliceToMtpW8Buffers(src_e, H_dim, part_off, inter_local, 0, H_dim, q_u8[dst_row0 * H_dim ..][0 .. inter_local * H_dim], scales[dst_row0..][0..inter_local]);
+                    quantizeF16RowsSliceToMtpW8Buffers(src_e, H_dim, inter + part_off, inter_local, 0, H_dim, q_u8[(dst_row0 + inter_local) * H_dim ..][0 .. inter_local * H_dim], scales[dst_row0 + inter_local ..][0..inter_local]);
+                }
+            } else if (self.src.hasRecord(e0_a) or self.src.hasRecord(e0_b)) {
                 const use_weight_suffix = self.src.hasRecord(e0_b);
                 const Worker = struct {
                     src: *const SourceT,
@@ -1582,7 +1635,16 @@ pub fn loadQwen4WeightsFromSource(
             const e0_a = try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.0.down", .{});
             var ebuf2: [128]u8 = undefined;
             const e0_b = try std.fmt.bufPrint(&ebuf2, "mtp.layers.0.mlp.experts.0.down.weight", .{});
-            if (self.src.hasRecord(e0_a) or self.src.hasRecord(e0_b)) {
+            if (self.mtp_src_opt) |ms| {
+                const f16_vals = try ms.loadTensorAsF16U16(self.allocator, "mtp.layers.0.mlp.experts.down_proj");
+                defer self.allocator.free(f16_vals);
+                if (f16_vals.len != n_exp * H_dim * inter) return error.ShapeMismatch;
+                for (0..n_exp) |e| {
+                    const src_e = f16_vals[e * H_dim * inter ..][0 .. H_dim * inter];
+                    const dst_row0 = e * H_dim;
+                    quantizeF16RowsSliceToMtpW8Buffers(src_e, inter, 0, H_dim, k_lo, inter_local, q_u8[dst_row0 * inter_local ..][0 .. H_dim * inter_local], scales[dst_row0..][0..H_dim]);
+                }
+            } else if (self.src.hasRecord(e0_a) or self.src.hasRecord(e0_b)) {
                 const use_weight_suffix = self.src.hasRecord(e0_b);
                 const Worker = struct {
                     src: *const SourceT,
@@ -2223,6 +2285,13 @@ pub fn loadQwen4WeightsFromSource(
     }
 
     const t_mtp0 = util.nowNs();
+    var mtp_src_owned: ?st_dir.MtpTensorSource = if (load_mtp and cfg.mtp_model_path != null)
+        try st_dir.MtpTensorSource.open(allocator, cfg.mtp_model_path.?)
+    else
+        null;
+    defer if (mtp_src_owned) |*ms| ms.deinit();
+    ctx.mtp_src_opt = if (mtp_src_owned) |*ms| ms else null;
+    defer ctx.mtp_src_opt = null;
     const mtp_weights: ?types.Qwen4MtpWeights = if (load_mtp) try ctx.loadMtpWeights() else null;
     const mtp_ns: u64 = @intCast(@max(@as(i128, 0), util.nowNs() - t_mtp0));
     const ple_fds = try ple_disk.takeOwnedFds();

@@ -798,6 +798,17 @@ const LayerNvmeTable = struct {
         return self.gatherRowsWithPool(row_ids, out_q, out_sc, null);
     }
 
+    fn hasAnyMiss(self: *const LayerNvmeTable, row_ids: []const u64) bool {
+        const set_mask = self.n_sets - 1;
+        for (row_ids) |rid| {
+            if (rid >= self.total_rows) return true;
+            const set_idx: usize = @intCast((rid *% 0x9e3779b97f4a7c15) & set_mask);
+            const slot0: usize = set_idx * 2;
+            if (self.cache_tags[slot0] != rid and self.cache_tags[slot0 + 1] != rid) return true;
+        }
+        return false;
+    }
+
     fn gatherRowsWithPool(
         self: *LayerNvmeTable,
         row_ids: []const u64,
@@ -1048,12 +1059,16 @@ pub const EngramNvmeStore = struct {
     /// One row-read pool per Engram layer, so the layers of one step can be gathered at the same
     /// time (`gatherRowsMulti`). A pool runs one job at a time.
     io_pools: [MAX_ENGRAM_LAYERS]?*pool_mod.ThreadPool = @splat(null),
+    /// Persistent pool for multi-layer gather fan-out in `gatherRowsMulti` (avoids per-step spawn/join).
+    multi_pool: ?*pool_mod.ThreadPool = null,
 
     pub fn init(allocator: std.mem.Allocator) EngramNvmeStore {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *EngramNvmeStore) void {
+        if (self.multi_pool) |mp| mp.deinit();
+        self.multi_pool = null;
         for (&self.io_pools) |*p_opt| {
             if (p_opt.*) |p| p.deinit();
             p_opt.* = null;
@@ -1118,14 +1133,24 @@ pub const EngramNvmeStore = struct {
         );
     }
 
-    pub fn gatherRows(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
+    fn ensureIoPool(self: *EngramNvmeStore, slot: usize) void {
+        if (self.io_pools[slot] != null) return;
+        const cpus = std.Thread.getCpuCount() catch 8;
+        const n_threads = @min(@as(usize, 16), @max(@as(usize, 8), cpus / 2));
+        self.io_pools[slot] = pool_mod.ThreadPool.init(self.allocator, n_threads) catch null;
+    }
+
+    fn gatherRowsNoInit(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
+        if (slot >= self.tables.len) return error.InvalidTableIndex;
         const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
-        if (self.io_pools[slot] == null and row_ids.len >= 2) {
-            const cpus = std.Thread.getCpuCount() catch 8;
-            const n_threads = @min(@as(usize, 16), @max(@as(usize, 8), cpus / 2));
-            self.io_pools[slot] = pool_mod.ThreadPool.init(self.allocator, n_threads) catch null;
-        }
         try tbl.gatherRowsWithPool(row_ids, out_q, out_sc, self.io_pools[slot]);
+    }
+
+    pub fn gatherRows(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
+        if (slot >= self.tables.len) return error.InvalidTableIndex;
+        const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
+        if (row_ids.len >= 2 and tbl.hasAnyMiss(row_ids)) self.ensureIoPool(slot);
+        try self.gatherRowsNoInit(slot, row_ids, out_q, out_sc);
     }
 
     /// Open the packed streams and scales using the verified container's file offsets.
@@ -1201,24 +1226,42 @@ pub const EngramNvmeStore = struct {
     pub fn gatherProjectionRows(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
         if (slot >= self.tables.len) return error.InvalidTableIndex;
         const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
-        const packed_rows = tbl.packed_rows orelse return self.gatherRows(slot, row_ids, out_q, out_sc);
+        if (row_ids.len >= 2 and tbl.hasAnyMiss(row_ids)) self.ensureIoPool(slot);
+        try self.gatherProjectionRowsNoInit(slot, row_ids, out_q, out_sc);
+    }
+
+    fn gatherProjectionRowsNoInit(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
+        if (slot >= self.tables.len) return error.InvalidTableIndex;
+        const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
+        const packed_rows = tbl.packed_rows orelse return self.gatherRowsNoInit(slot, row_ids, out_q, out_sc);
         const fp16_row_bytes = tbl.projectionRowBytes();
         if (out_q.len != row_ids.len * fp16_row_bytes or out_sc.len != row_ids.len * 2) return error.LengthMismatch;
         for (row_ids) |row| if (row >= tbl.total_rows) return error.IndexOutOfRange;
 
         const packed_row_bytes = tbl.head_dim;
         const streams = out_q[0 .. row_ids.len * packed_row_bytes];
-        try self.gatherRows(slot, row_ids, streams, out_sc);
+        try self.gatherRowsNoInit(slot, row_ids, streams, out_sc);
         // Expand in reverse so FP16 writes cannot clobber any earlier packed row.
         var i = row_ids.len;
         while (i > 0) {
             i -= 1;
             try decodeFitq2Row(packed_rows, streams, out_sc, packed_row_bytes, i, packed_rows.row_fp32);
             const expanded = out_q[i * fp16_row_bytes ..][0..fp16_row_bytes];
-            for (packed_rows.row_fp32, 0..) |value, col| {
-                const half: f16 = @floatCast(value);
-                std.mem.writeInt(u16, expanded[col * 2 ..][0..2], @bitCast(half), .little);
-            }
+            f32SliceToF16LeBytes(packed_rows.row_fp32, expanded);
+        }
+    }
+
+    fn f32SliceToF16LeBytes(src: []const f32, dst: []u8) void {
+        var col: usize = 0;
+        while (col + 8 <= src.len) : (col += 8) {
+            const v: @Vector(8, f32) = src[col..][0..8].*;
+            const h: @Vector(8, f16) = @floatCast(v);
+            const bits: u128 = @bitCast(h);
+            std.mem.writeInt(u128, dst[col * 2 ..][0..16], bits, .little);
+        }
+        while (col < src.len) : (col += 1) {
+            const half: f16 = @floatCast(src[col]);
+            std.mem.writeInt(u16, dst[col * 2 ..][0..2], @bitCast(half), .little);
         }
     }
 
@@ -1230,38 +1273,90 @@ pub const EngramNvmeStore = struct {
         stage_projection: bool = false,
     };
 
-    /// Gathers several Engram layers at the same time: one thread per extra layer, each on its own
-    /// table and pool. On high-latency storage this costs one round trip instead of one per layer.
+    /// Gathers several Engram layers at the same time using a persistent worker pool (`multi_pool`)
+    /// and pre-initialized per-layer I/O pools on the caller thread. Cache-hit-only requests run
+    /// inline with zero wakeup overhead.
     /// Output bytes are the same as calling `gatherRows` for each request in turn.
     pub fn gatherRowsMulti(self: *EngramNvmeStore, reqs: []const GatherReq) !void {
         if (reqs.len == 0) return;
         for (reqs, 0..) |a, i| for (reqs[i + 1 ..]) |b| std.debug.assert(a.slot != b.slot);
+        const n = @min(reqs.len, MAX_ENGRAM_LAYERS);
+
+        // Pre-initialize per-layer pools on the caller thread only for requests with cache misses,
+        // so all-hit steps never spawn/retain worker threads and workers never race on allocator.
+        var miss_idx: [MAX_ENGRAM_LAYERS]usize = undefined;
+        var n_miss_reqs: usize = 0;
+        for (reqs[0..n], 0..) |r, i| {
+            if (r.slot < self.tables.len) {
+                if (self.tables[r.slot]) |*tbl| {
+                    if (tbl.hasAnyMiss(r.row_ids)) {
+                        if (r.row_ids.len >= 2) self.ensureIoPool(r.slot);
+                        miss_idx[n_miss_reqs] = i;
+                        n_miss_reqs += 1;
+                    }
+                    continue;
+                }
+            }
+            miss_idx[n_miss_reqs] = i;
+            n_miss_reqs += 1;
+        }
+
+        const runOne = struct {
+            fn call(store: *EngramNvmeStore, r: GatherReq) !void {
+                if (r.stage_projection) {
+                    try store.gatherProjectionRowsNoInit(r.slot, r.row_ids, r.out_q, r.out_sc);
+                } else {
+                    try store.gatherRowsNoInit(r.slot, r.row_ids, r.out_q, r.out_sc);
+                }
+            }
+        }.call;
+
+        if (n_miss_reqs <= 1) {
+            for (reqs[0..n]) |r| try runOne(self, r);
+            return;
+        }
+
+        // Handle cache-hit-only requests inline first (zero wakeup overhead).
+        var is_miss: [MAX_ENGRAM_LAYERS]bool = @splat(false);
+        for (miss_idx[0..n_miss_reqs]) |idx| is_miss[idx] = true;
+        for (reqs[0..n], 0..) |r, i| {
+            if (!is_miss[i]) try runOne(self, r);
+        }
+
         const Job = struct {
             store: *EngramNvmeStore,
             req: GatherReq,
             err: ?anyerror = null,
-            fn run(j: *@This()) void {
-                const r = j.req;
-                const result = if (r.stage_projection)
-                    j.store.gatherProjectionRows(r.slot, r.row_ids, r.out_q, r.out_sc)
-                else
-                    j.store.gatherRows(r.slot, r.row_ids, r.out_q, r.out_sc);
-                result catch |e| {
+        };
+        var jobs: [MAX_ENGRAM_LAYERS]Job = undefined;
+        for (miss_idx[0..n_miss_reqs], 0..) |idx, ji| {
+            jobs[ji] = .{ .store = self, .req = reqs[idx] };
+        }
+
+        if (self.multi_pool == null) {
+            self.multi_pool = pool_mod.ThreadPool.init(self.allocator, MAX_ENGRAM_LAYERS - 1) catch null;
+        }
+        if (self.multi_pool) |mp| {
+            const Ctx = struct {
+                items: []Job,
+                fn work(ctx: *@This(), start: usize, end: usize) void {
+                    for (ctx.items[start..end]) |*j| {
+                        runOne(j.store, j.req) catch |e| {
+                            j.err = e;
+                        };
+                    }
+                }
+            };
+            var ctx = Ctx{ .items = jobs[0..n_miss_reqs] };
+            mp.parallelFor(n_miss_reqs, 1, &ctx, Ctx.work);
+        } else {
+            for (jobs[0..n_miss_reqs]) |*j| {
+                runOne(j.store, j.req) catch |e| {
                     j.err = e;
                 };
             }
-        };
-        var jobs: [MAX_ENGRAM_LAYERS]Job = undefined;
-        var threads: [MAX_ENGRAM_LAYERS]?std.Thread = @splat(null);
-        const n = @min(reqs.len, MAX_ENGRAM_LAYERS);
-        for (reqs[0..n], 0..) |r, i| jobs[i] = .{ .store = self, .req = r };
-        for (1..n) |i| {
-            threads[i] = std.Thread.spawn(.{}, Job.run, .{&jobs[i]}) catch null;
-            if (threads[i] == null) jobs[i].run();
         }
-        jobs[0].run();
-        for (1..n) |i| if (threads[i]) |t| t.join();
-        for (jobs[0..n]) |j| if (j.err) |e| return e;
+        for (jobs[0..n_miss_reqs]) |j| if (j.err) |e| return e;
     }
 };
 
@@ -1720,4 +1815,90 @@ test "deepseek41 EngramNvmeStore 2-way cache handles set collisions and sorted m
         try std.testing.expectEqualSlices(u8, exp_w, out_q[i * hd ..][0..hd]);
         try std.testing.expectEqualSlices(u8, exp_s, out_sc[i * ns ..][0..ns]);
     }
+}
+
+test "deepseek41 engram f32SliceToF16LeBytes matches scalar floatCast bit-for-bit" {
+    const src = [_]f32{ 0.0, -0.0, 1.0, -1.5, 3.1415927, 65504.0, -65504.0, 0.00006103515625, 0.125, -42.25, 1e-6 };
+    for ([_]usize{ 0, 1, 7, 8, 9, src.len }) |len| {
+        var got: [src.len * 2]u8 = @splat(0);
+        var exp: [src.len * 2]u8 = @splat(0);
+        EngramNvmeStore.f32SliceToF16LeBytes(src[0..len], got[0 .. len * 2]);
+        for (src[0..len], 0..) |v, i| {
+            const h: f16 = @floatCast(v);
+            std.mem.writeInt(u16, exp[i * 2 ..][0..2], @bitCast(h), .little);
+        }
+        try std.testing.expectEqualSlices(u8, exp[0 .. len * 2], got[0 .. len * 2]);
+    }
+}
+
+test "deepseek41 EngramNvmeStore gatherRowsMulti pre-inits pools and skips multi_pool on hits" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const rows: usize = 32;
+    const hd: usize = 64;
+    const ns: usize = 2;
+    var w_bytes: [rows * hd]u8 = undefined;
+    var s_bytes: [rows * ns]u8 = undefined;
+    for (0..w_bytes.len) |i| w_bytes[i] = @truncate(i *% 29 +% 7);
+    for (0..s_bytes.len) |i| s_bytes[i] = @truncate(i *% 11 +% 3);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "w.bin", .data = &w_bytes });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "s.bin", .data = &s_bytes });
+    const w_path = try tmp.dir.realPathFileAlloc(std.testing.io, "w.bin", allocator);
+    defer allocator.free(w_path);
+    const s_path = try tmp.dir.realPathFileAlloc(std.testing.io, "s.bin", allocator);
+    defer allocator.free(s_path);
+
+    var store = EngramNvmeStore.init(allocator);
+    defer store.deinit();
+    try store.registerLayerTableWithBuckets(0, w_path, 0, s_path, 0, rows, hd, ns, 64);
+    try store.registerLayerTableWithBuckets(1, w_path, 0, s_path, 0, rows, hd, ns, 64);
+
+    // Populate caches via multi-layer gather: pre-inits both io_pools and creates multi_pool.
+    const ids0 = [_]u64{ 1, 3, 5, 7 };
+    const ids1 = [_]u64{ 2, 4, 6, 8 };
+    var q0: [ids0.len * hd]u8 = undefined;
+    var s0: [ids0.len * ns]u8 = undefined;
+    var q1: [ids1.len * hd]u8 = undefined;
+    var s1: [ids1.len * ns]u8 = undefined;
+    try store.gatherRowsMulti(&.{
+        .{ .slot = 0, .row_ids = &ids0, .out_q = &q0, .out_sc = &s0 },
+        .{ .slot = 1, .row_ids = &ids1, .out_q = &q1, .out_sc = &s1 },
+    });
+    try std.testing.expect(store.io_pools[0] != null);
+    try std.testing.expect(store.io_pools[1] != null);
+    const mp_ptr = store.multi_pool;
+    try std.testing.expect(mp_ptr != null);
+
+    // Warm repeat: all hits run inline with exact bytes and reuse the same multi_pool pointer.
+    var q0b: [ids0.len * hd]u8 = undefined;
+    var s0b: [ids0.len * ns]u8 = undefined;
+    var q1b: [ids1.len * hd]u8 = undefined;
+    var s1b: [ids1.len * ns]u8 = undefined;
+    try store.gatherRowsMulti(&.{
+        .{ .slot = 0, .row_ids = &ids0, .out_q = &q0b, .out_sc = &s0b },
+        .{ .slot = 1, .row_ids = &ids1, .out_q = &q1b, .out_sc = &s1b },
+    });
+    try std.testing.expectEqualSlices(u8, &q0, &q0b);
+    try std.testing.expectEqualSlices(u8, &s0, &s0b);
+    try std.testing.expectEqualSlices(u8, &q1, &q1b);
+    try std.testing.expectEqualSlices(u8, &s1, &s1b);
+    try std.testing.expectEqual(mp_ptr, store.multi_pool);
+
+    // Cold all-hit store verifies multi_pool is never even allocated when all rows hit cache.
+    var store2 = EngramNvmeStore.init(allocator);
+    defer store2.deinit();
+    try store2.registerLayerTableWithBuckets(0, w_path, 0, s_path, 0, rows, hd, ns, 64);
+    try store2.registerLayerTableWithBuckets(1, w_path, 0, s_path, 0, rows, hd, ns, 64);
+    for (ids0, 0..) |id, i| try store2.gatherRows(0, &.{id}, q0[i * hd ..][0..hd], s0[i * ns ..][0..ns]);
+    for (ids1, 0..) |id, i| try store2.gatherRows(1, &.{id}, q1[i * hd ..][0..hd], s1[i * ns ..][0..ns]);
+    try store2.gatherRowsMulti(&.{
+        .{ .slot = 0, .row_ids = &ids0, .out_q = &q0b, .out_sc = &s0b },
+        .{ .slot = 1, .row_ids = &ids1, .out_q = &q1b, .out_sc = &s1b },
+    });
+    try std.testing.expect(store2.multi_pool == null);
+    try std.testing.expect(store2.io_pools[0] == null);
+    try std.testing.expect(store2.io_pools[1] == null);
 }

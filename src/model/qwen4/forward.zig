@@ -1775,6 +1775,9 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 if (nax8_can_unrot) fused_unrot[i] = true;
                 const use_nax8_128db = ((nax8_sk > 1 and fd0.r_total <= 8192 and rk.scratch.fitq2_unrot_ctr.size >= types.fitq2_unrot_ctr_bytes) or
                     (nax8_sk == 1 and fd0.r_total >= 65536)) and fk.gemv_a8_nax8_gsk_128db != null;
+                const use_nax8_b16 = use_nax8_128db and nax8_sk > 1 and
+                    (fd0.k_cols >= 2048 or nax8_can_unrot) and
+                    fk.gemv_a8_nax8_gsk_128db_b16 != null;
                 const nax8_af32_va: u64 = rk.scratch.fitq2_unrot_ctr.va + types.fitq2_af32_acc_offset + @as(u64, i) * types.fitq2_af32_acc_slot_bytes;
                 const na = abi.Hix2FitqGemmA8Args{
                     .x_i8_va = op.x_i8_va,
@@ -1794,9 +1797,9 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 };
                 try self.device.submitKernelEx(
                     rk.q,
-                    if (use_nax8_128db) fk.gemv_a8_nax8_gsk_128db.? else fk.gemv_a8_nax8_gsk.?,
-                    .{ nax8_b32, nax8_sk, 1 },
-                    .{ if (use_nax8_128db) @as(u32, 128) else 64, 1, 1 },
+                    if (use_nax8_b16) fk.gemv_a8_nax8_gsk_128db_b16.? else if (use_nax8_128db) fk.gemv_a8_nax8_gsk_128db.? else fk.gemv_a8_nax8_gsk.?,
+                    .{ if (use_nax8_b16) nax8_b32 * 2 else nax8_b32, nax8_sk, 1 },
+                    .{ if (use_nax8_b16) @as(u32, 64) else if (use_nax8_128db) @as(u32, 128) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&na),
                     null,

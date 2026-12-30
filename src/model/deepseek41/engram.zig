@@ -616,27 +616,10 @@ pub const NgramHashState = struct {
 // 4. O(1) NVMe / pread Lossless MXFP8 Engram Table Store + Row Cache
 // ---------------------------------------------------------------------------
 
-const BIG_CACHE_BUCKETS: usize = 1_048_576; // ~288 MiB/layer on 192+ GiB hosts (524,288 2-way sets)
-const DEFAULT_CACHE_BUCKETS: usize = 131_072; // ~36 MiB/layer default (65,536 2-way sets)
+const cache_policy = @import("engram_cache.zig");
+const DEFAULT_CACHE_BUCKETS = cache_policy.small;
+const defaultCacheBuckets = cache_policy.defaultBuckets;
 const EMPTY_TAG: u64 = std.math.maxInt(u64);
-
-fn detectHostRamBytes() u64 {
-    if (comptime builtin.os.tag == .macos) {
-        var memsize: u64 = 0;
-        var size: usize = @sizeOf(u64);
-        if (std.c.sysctlbyname("hw.memsize", &memsize, &size, null, 0) == 0 and memsize > 0) {
-            return memsize;
-        }
-    }
-    return 0;
-}
-
-fn defaultCacheBuckets() usize {
-    if (detectHostRamBytes() >= @as(u64, 192) * 1024 * 1024 * 1024) {
-        return BIG_CACHE_BUCKETS;
-    }
-    return DEFAULT_CACHE_BUCKETS;
-}
 
 pub fn openNvmeFd(path: []const u8, no_cache: bool) !st.Fd {
     const path_z = try std.heap.page_allocator.allocSentinel(u8, path.len, 0);
@@ -1120,17 +1103,13 @@ pub const EngramNvmeStore = struct {
         head_dim: u32,
         n_scales: u32,
     ) !void {
-        return self.registerLayerTableWithBuckets(
-            slot,
-            w_path,
-            w_file_off,
-            s_path,
-            s_file_off,
-            total_rows,
-            head_dim,
-            n_scales,
-            defaultCacheBuckets(),
-        );
+        // Don't spend more RAM on small tables. Explicit sizes are left
+        // alone, and a failed large allocation can retry the prior default.
+        const buckets = if (total_rows <= DEFAULT_CACHE_BUCKETS) DEFAULT_CACHE_BUCKETS else defaultCacheBuckets();
+        self.registerLayerTableWithBuckets(slot, w_path, w_file_off, s_path, s_file_off, total_rows, head_dim, n_scales, buckets) catch |err| {
+            if (err != error.OutOfMemory or buckets == DEFAULT_CACHE_BUCKETS) return err;
+            try self.registerLayerTableWithBuckets(slot, w_path, w_file_off, s_path, s_file_off, total_rows, head_dim, n_scales, DEFAULT_CACHE_BUCKETS);
+        };
     }
 
     fn ensureIoPool(self: *EngramNvmeStore, slot: usize) void {
@@ -1901,4 +1880,29 @@ test "deepseek41 EngramNvmeStore gatherRowsMulti pre-inits pools and skips multi
     try std.testing.expect(store2.multi_pool == null);
     try std.testing.expect(store2.io_pools[0] == null);
     try std.testing.expect(store2.io_pools[1] == null);
+}
+
+test "deepseek41 Engram cache preserves explicit sizes and can run on a small allocation budget" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try tmp.dir.writeFile(io, .{ .sub_path = "rows", .data = &.{ 41, 17 } });
+    const file = try tmp.dir.realPathFileAlloc(io, "rows", t.allocator);
+    defer t.allocator.free(file);
+    // Smaller than just the large tag array, enough for the small table.
+    const mem = try t.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer t.allocator.free(mem);
+    var fixed = std.heap.FixedBufferAllocator.init(mem);
+    var store = EngramNvmeStore.init(fixed.allocator());
+    defer store.deinit();
+    try store.registerLayerTable(0, file, 0, file, 1, cache_policy.large, 1, 1);
+    try t.expectEqual(DEFAULT_CACHE_BUCKETS, store.tables[0].?.cache_buckets);
+    try store.registerLayerTableWithBuckets(1, file, 0, file, 1, cache_policy.large, 1, 1, 8);
+    try t.expectEqual(8, store.tables[1].?.cache_buckets);
+    var q: [1]u8 = undefined;
+    var sc: [1]u8 = undefined;
+    try store.gatherRows(0, &.{0}, &q, &sc);
+    try t.expectEqual(41, q[0]);
+    try t.expectEqual(17, sc[0]);
 }

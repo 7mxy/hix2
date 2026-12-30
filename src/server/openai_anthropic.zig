@@ -980,6 +980,17 @@ fn appendChatTurnWithTools(
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
         } else if (std.mem.eql(u8, role, "assistant")) {
             try prompt.appendSlice(allocator, "<｜Assistant｜>");
+            // The no-thinking generation prefix ends in </think>. It is
+            // absent from the returned text. Restore it only for histories
+            // explicitly identified as no-thinking, before tokenization.
+            if (opts.ds41_no_think_history and reasoning_text == null and tool_calls == null) {
+                if (content_val) |cv| {
+                    const text = if (cv == .string) std.mem.trimStart(u8, cv.string, " \t\r\n") else "";
+                    if (text.len != 0 and !std.mem.startsWith(u8, text, "<think>") and
+                        !std.mem.startsWith(u8, text, "</think>"))
+                        try prompt.appendSlice(allocator, "</think>");
+                }
+            }
             if (reasoning_text) |rt| try appendReasoningHistory(allocator, prompt, .deepseek41, rt);
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
             if (tool_calls) |tc| try tool_calls_mod.appendToolCallHistory(allocator, prompt, .deepseek41, tc);
@@ -1229,6 +1240,7 @@ const muse_glimmer_default_system_turn =
 
 pub const ParseOpts = struct {
     template: ChatTemplate = .inkling2,
+    ds41_no_think_history: bool = false,
     allow_vcn_defer: bool = true,
     supports_vision: bool = true,
 };
@@ -1302,6 +1314,7 @@ pub fn parseApiRequestWithOpts(
         if (stop_sequences.len > 0) allocator.free(stop_sequences);
     }
     var enable_thinking_opt: ?bool = null;
+    var replay_no_think = false;
     var mistral_reasoning_effort: []const u8 = "high";
     var mistral_thinking_disabled = false;
     if (route == .health or route == .models or route == .metrics or route == .debug_profile or route == .spotlight_probe or route == .spotlight or route == .decisions_probe or route == .decisions or route == .audio_generations or route == .cors_preflight or route == .not_found or body.len == 0) {
@@ -1419,6 +1432,12 @@ pub fn parseApiRequestWithOpts(
         if (root.get("chat_template_kwargs")) |ctk_val| {
             if (ctk_val != .null) {
                 if (ctk_val != .object) return error.InvalidJsonBody;
+                if (template == .deepseek41 and route == .chat_completions) {
+                    if (ctk_val.object.get("preserve_no_think_history")) |flag| {
+                        if (flag != .bool) return error.InvalidJsonBody;
+                        replay_no_think = flag.bool;
+                    }
+                }
                 if (ctk_val.object.get("enable_thinking")) |et_val| {
                     if (et_val != .null) {
                         if (et_val != .bool) return error.InvalidJsonBody;
@@ -1863,7 +1882,9 @@ pub fn parseApiRequestWithOpts(
                         const explicit_name = if (m_obj.get("name")) |nv| (if (nv == .string) nv.string else null) else null;
                         const call_id = if (m_obj.get("tool_call_id")) |iv| (if (iv == .string) iv.string else null) else null;
                         const tname = if (std.mem.eql(u8, role, "tool")) resolveToolName(msgs_slice, explicit_name, call_id) else "";
-                        try appendChatTurnWithTools(allocator, &prompt, role, m_obj.get("content"), &images, opts, m_obj.get("tool_calls"), rt, tname, structured_tools);
+                        var turn_opts = opts;
+                        turn_opts.ds41_no_think_history = replay_no_think and enable_thinking_opt == false;
+                        try appendChatTurnWithTools(allocator, &prompt, role, m_obj.get("content"), &images, turn_opts, m_obj.get("tool_calls"), rt, tname, structured_tools);
                     }
                     if (template == .mistral5 and !mistral_settings_emitted) {
                         if (active_tools) |tv| {
@@ -5578,4 +5599,40 @@ test "qwen4 official chat_template.jinja header, tool rendering, and effort mapp
     var req_def = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", body_def, "qwen4", .qwen4);
     defer req_def.deinit();
     try std.testing.expectEqualStrings("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>", req_def.prompt_text);
+}
+
+test "deepseek41 chat no-think history preserves the original prefix only when requested" {
+    const t = std.testing;
+    const opts = "\"chat_template_kwargs\":{\"enable_thinking\":false,\"preserve_no_think_history\":true}";
+    const input = "{\"messages\":[{\"role\":\"user\",\"content\":\"Report\"}";
+    const follow = ",{\"role\":\"user\",\"content\":\"Next\"}],";
+    const answer = ",{\"role\":\"assistant\",\"content\":\"OK\"}";
+    const method = "/v1/chat/completions";
+    var initial = try parseApiRequestWithTemplate(t.allocator, "POST", method, input ++ "]," ++ opts ++ "}", "dsv41", .deepseek41);
+    defer initial.deinit();
+    var resumed = try parseApiRequestWithTemplate(t.allocator, "POST", method, input ++ answer ++ follow ++ opts ++ "}", "dsv41", .deepseek41);
+    defer resumed.deinit();
+    try t.expect(std.mem.startsWith(u8, resumed.prompt_text, initial.prompt_text));
+    try t.expectEqualStrings("OK<｜end▁of▁sentence｜><｜User｜>Next<｜Assistant｜></think>", resumed.prompt_text[initial.prompt_text.len..]);
+
+    for ([_]struct { body: []const u8, expected: []const u8 }{
+        .{ .body = input ++ ",{\"role\":\"assistant\",\"content\":\"\"}" ++ follow ++ opts ++ "}", .expected = "" },
+        .{ .body = input ++ ",{\"role\":\"assistant\",\"content\":\" </think>OK\"}" ++ follow ++ opts ++ "}", .expected = " </think>OK" },
+        .{ .body = input ++ ",{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"OK\"}]}" ++ follow ++ opts ++ "}", .expected = "OK" },
+        .{ .body = input ++ ",{\"role\":\"assistant\",\"content\":\"OK\",\"tool_calls\":[]}" ++ follow ++ opts ++ "}", .expected = "OK" },
+        .{ .body = input ++ answer ++ follow ++ "\"enable_thinking\":false}", .expected = "OK" },
+        .{ .body = input ++ answer ++ follow ++ "\"enable_thinking\":true," ++ opts ++ "}", .expected = "OK" },
+        .{ .body = input ++ answer ++ follow ++ "\"chat_template_kwargs\":{\"preserve_no_think_history\":true}}", .expected = "OK" },
+        .{ .body = input ++ ",{\"role\":\"assistant\",\"content\":\"</think>OK\"}" ++ follow ++ opts ++ "}", .expected = "</think>OK" },
+        .{ .body = input ++ ",{\"role\":\"assistant\",\"content\":\"<think>X</think>OK\"}" ++ follow ++ opts ++ "}", .expected = "<think>X</think>OK" },
+        .{ .body = input ++ ",{\"role\":\"assistant\",\"content\":\"OK\",\"reasoning_content\":\"X\"}" ++ follow ++ opts ++ "}", .expected = "<think>X</think>OK" },
+    }) |case| {
+        var request = try parseApiRequestWithTemplate(t.allocator, "POST", method, case.body, "dsv41", .deepseek41);
+        defer request.deinit();
+        const text = request.prompt_text;
+        const left = std.mem.indexOf(u8, text, "<｜Assistant｜>").? + "<｜Assistant｜>".len;
+        const right = std.mem.indexOf(u8, text, "<｜end▁of▁sentence｜>").?;
+        try t.expectEqualStrings(case.expected, text[left..right]);
+    }
+    try t.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(t.allocator, "POST", method, input ++ "],\"chat_template_kwargs\":{\"preserve_no_think_history\":1}}", "dsv41", .deepseek41));
 }

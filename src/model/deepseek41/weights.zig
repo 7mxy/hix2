@@ -169,6 +169,7 @@ pub const LoadOptions = struct {
     fitq2_stage_prefill: bool = false,
     expert_profile: ?[]const u8 = null,
     expert_profile_save: ?[]const u8 = null,
+    fitq2_bank_budget_bytes: usize = 0,
 };
 
 fn bf16BytesFitFp16(bytes: []const u8) bool {
@@ -431,9 +432,22 @@ pub const TpShardPlan = struct {
     moe_inter_min: u32 = 0,
     moe_stride_align: u32 = 0,
     moe_inter_total: u32 = 0,
+    fitq2_fixed_slice: bool = false,
     head_sharded: bool = false,
     head_vocab_local: u32 = 0,
     head_vocab_offset: u32 = 0,
+
+    // The equal 1152-column halves have no remainder blocks to rotate.
+    // Treat them as fixed for bank sizing only. Weight slicing stays unchanged.
+    pub fn fitq2PairBankEligible(self: TpShardPlan, pack_loan: bool) bool {
+        if (self.tp_world != 4 or self.moe_tp_world != 2 or self.tp_rank >= 4) return false;
+        if (self.fitq2_fixed_slice) return true;
+        return pack_loan and self.moe_ep_world == 2 and self.n_experts_local == 192 and
+            self.moe_tp_rank == self.tp_rank % 2 and self.moe_ep_rank == self.tp_rank / 2 and
+            self.moe_stride_align == 128 and self.moe_inter_total == 2304 and
+            self.moe_inter_min == 1152 and self.moe_inter_local == 1152 and
+            self.moe_inter_start == self.moe_tp_rank * 1152;
+    }
 };
 
 pub const MoeExpertSlice = struct {
@@ -446,7 +460,7 @@ pub const MoeExpertSlice = struct {
 /// overlap/gaps, rotating remainder blocks by `(ei_loc * rem_b) % moe_tp_world` so every rank
 /// holds balanced total weights and VRAM across experts.
 pub fn planMoeExpertSlice(plan: TpShardPlan, ei_loc: u32) MoeExpertSlice {
-    if (plan.moe_tp_world <= 1) {
+    if (plan.moe_tp_world <= 1 or plan.fitq2_fixed_slice) {
         return .{ .start = plan.moe_inter_start, .count = plan.moe_inter_local };
     }
     const inter = if (plan.moe_inter_total > 0) plan.moe_inter_total else plan.moe_inter_local * plan.moe_tp_world;
@@ -539,6 +553,70 @@ pub fn planTpShardingEx(
     tp_rank: u32,
     shared_mode: SharedShardMode,
 ) !TpShardPlan {
+    const split = tp_world == 4 and mc.quant_format == .fitq and mc.quant_version == 2 and
+        util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_TP4") orelse "0");
+    if (split) return planWithTopology(mc, tp_world, tp_rank, shared_mode, false, true);
+    if (util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_ASYM_PAIRS") orelse "0"))
+        return planWithAsymmetricPairs(mc, tp_world, tp_rank, shared_mode);
+    return planWithExpertPairs(mc, tp_world, tp_rank, shared_mode, util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_TP2") orelse "0"));
+}
+
+// The outer ranks have dedicated PCIe links. Keep rank zero largest
+// for capacity estimation and shard only on whole 128-channel blocks.
+pub fn fitq2PairSlice(rank: u32) MoeExpertSlice {
+    std.debug.assert(rank < 4);
+    const cut: u32 = if (rank < 2) 1280 else 1024;
+    return if (rank % 2 == 0)
+        .{ .start = 0, .count = cut }
+    else
+        .{ .start = cut, .count = 2304 - cut };
+}
+
+fn planWithAsymmetricPairs(
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    shared_mode: SharedShardMode,
+) !TpShardPlan {
+    var plan = try planWithExpertPairs(mc, tp_world, tp_rank, shared_mode, true);
+    if (tp_world != 4 or mc.quant_format != .fitq or mc.quant_version != 2) return plan;
+    if (mc.intermediate_size != 2304 or mc.n_routed_experts != 384 or
+        plan.moe_tp_world != 2 or plan.moe_ep_world != 2 or plan.moe_stride_align != 128)
+        return error.UnsupportedTpGeometry;
+    const part = fitq2PairSlice(tp_rank);
+    plan.fitq2_fixed_slice = true;
+    plan.moe_inter_start = part.start;
+    plan.moe_inter_local = part.count;
+    plan.moe_inter_min = part.count;
+    return plan;
+}
+
+fn planWithExpertPairs(
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    shared_mode: SharedShardMode,
+    paired: bool,
+) !TpShardPlan {
+    return planWithTopology(mc, tp_world, tp_rank, shared_mode, paired, false);
+}
+
+// Ranks 1 and 2 share host bandwidth on this machine. Keep whole rotation
+// blocks on each rank and give the largest slice to rank zero for sizing.
+pub fn fitq2FixedSlice(rank: u32) MoeExpertSlice {
+    const boundaries = [_]u32{ 0, 640, 1152, 1664, 2304 };
+    std.debug.assert(rank < 4);
+    return .{ .start = boundaries[rank], .count = boundaries[rank + 1] - boundaries[rank] };
+}
+
+fn planWithTopology(
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    shared_mode: SharedShardMode,
+    paired: bool,
+    split: bool,
+) !TpShardPlan {
     if (tp_world != 1 and tp_world != 2 and tp_world != 4 and tp_world != 8) return error.UnsupportedTpWorld;
     if (tp_rank >= tp_world) return error.InvalidTpRank;
     const o_groups = ds41_cfg.oGroups(mc);
@@ -625,7 +703,16 @@ pub fn planTpShardingEx(
     var moe_is_ep: bool = false;
     var n_experts_local: u32 = mc.n_routed_experts;
 
-    if (mc.quant_format.isHi2V6() and mc.hi2_blk_k == 0 and tp_world >= 4 and (inter % stride_align) == 0) {
+    const fixed = split and tp_world == 4 and mc.quant_format == .fitq and mc.quant_version == 2;
+    if (fixed) {
+        if (inter != 2304 or stride_align != 128 or mc.n_routed_experts != 384) return error.UnsupportedTpGeometry;
+        moe_tp_world = 4;
+        moe_ep_world = 1;
+    } else if (mc.quant_format == .fitq and tp_world == 4 and mc.quant_version == 2 and paired) {
+        if (inter == 0 or inter % 256 != 0 or mc.n_routed_experts % 2 != 0) return error.UnsupportedTpGeometry;
+        moe_tp_world = 2;
+        moe_ep_world = 2;
+    } else if (mc.quant_format.isHi2V6() and mc.hi2_blk_k == 0 and tp_world >= 4 and (inter % stride_align) == 0) {
         const n_blocks = inter / stride_align;
         var cand_tp: u32 = @min(tp_world, @as(u32, 4));
         while (cand_tp > 1) : (cand_tp /= 2) {
@@ -643,11 +730,18 @@ pub fn planTpShardingEx(
         moe_is_ep = (moe_ep_world > 1);
         n_experts_local = mc.n_routed_experts / moe_ep_world;
         const n_blocks = inter / stride_align;
+        if (mc.quant_format == .fitq and inter % (2 * stride_align) != 0) return error.UnsupportedTpGeometry;
         const base_b = n_blocks / moe_tp_world;
         const rem_b = n_blocks % moe_tp_world;
         moe_inter_min = base_b * stride_align;
         moe_inter_local = (base_b + @as(u32, if (rem_b > 0) 1 else 0)) * stride_align;
         moe_inter_start = if (rem_b == 0) moe_tp_rank * moe_inter_local else 0;
+        if (fixed) {
+            const part = fitq2FixedSlice(tp_rank);
+            moe_inter_start = part.start;
+            moe_inter_local = part.count;
+            moe_inter_min = part.count;
+        }
     } else {
         const moe_ep_ok = (tp_world > 1) and ((mc.n_routed_experts % tp_world) == 0);
         const moe_tp_ok = (tp_world == 1) or
@@ -693,6 +787,7 @@ pub fn planTpShardingEx(
         .moe_inter_min = moe_inter_min,
         .moe_stride_align = stride_align,
         .moe_inter_total = inter,
+        .fitq2_fixed_slice = fixed,
         .head_sharded = head_sharded,
         .head_vocab_local = head_vocab_local,
         .head_vocab_offset = head_vocab_offset,
@@ -2229,21 +2324,54 @@ pub const ModelFootprint = struct {
         return baseline;
     }
 
-    pub fn fitq2StageBytes(self: *const ModelFootprint, vram_budget_mb: usize) !usize {
+    pub fn fitq2BankBytes(self: *const ModelFootprint, vram_budget_mb: usize) !usize {
         const placement = try self.fitq2Placement(vram_budget_mb);
         var max_page_bytes: usize = 0;
         for (self.layer_geoms) |g| max_page_bytes = @max(max_page_bytes, g.slot_stride_bytes);
         const n = self.tp_plan.n_experts_local;
-        const slots = fitq2_experts.prefillBankSlots(n - placement.vram_slots, self.layer_geoms.len);
-        const bank = try std.math.mul(usize, slots, max_page_bytes);
-        if (bank == 0) return 0;
+        const most_lent_rank: usize = if (self.tp_plan.moe_ep_world > 1) 1 else 0;
+        const slots = fitq2_experts.prefillBankSlots(n - placement.vram_slots, self.layer_geoms.len, most_lent_rank);
+        return twoBanks(slots, max_page_bytes);
+    }
+
+    pub fn fitq2StageBytes(self: *const ModelFootprint, vram_budget_mb: usize) !usize {
+        const banks = try self.fitq2BankBytes(vram_budget_mb);
+        if (banks == 0) return 0;
+        const n = self.tp_plan.n_experts_local;
         const decode_bytes = if (fitq2_experts.decodeStageEnabled())
             self.layer_geoms.len * fitq2_experts.decodeStageTableBytes(n) + fitq2_experts.DecodeStage.scratchBytes(n, self.layer_geoms.len)
         else
             0;
-        return 2 * bank + self.layer_geoms.len * fitq2_experts.stagedTableBytes(n) + decode_bytes;
+        return banks + self.layer_geoms.len * fitq2_experts.stagedTableBytes(n) + decode_bytes;
     }
 };
+
+fn twoBanks(slots: usize, page: usize) !usize {
+    return std.math.mul(usize, 2, try std.math.mul(usize, slots, page));
+}
+
+// The command line reserves the widest shard's double-buffered bank on
+// every rank. Only lend whole unused MiB to static weights, and only for
+// fixed TP2 shards on TP4. Metadata, scratch and other ranks stay separate.
+fn localExpertBudget(tp: u32, shard: u32, fixed: bool, budget_mb: usize, reserved: usize, slots: usize, page: usize) !usize {
+    if (tp != 4 or shard != 2 or !fixed or budget_mb == 0 or reserved == 0) return budget_mb;
+    const needed = try twoBanks(slots, page);
+    if (needed > reserved) return error.InsufficientFitq2ExpertVram;
+    return std.math.add(usize, budget_mb, (reserved - needed) / (1024 * 1024));
+}
+
+test "deepseek41 FITQ2 TP4 paired staging credit stays inside both banks" {
+    const mib = 1024 * 1024;
+    for ([_]u32{ 1, 2, 4, 8 }) |world| {
+        try std.testing.expectEqual(@as(usize, if (world == 4) 104 else 100), try localExpertBudget(world, 2, true, 100, 20 * mib + 27, 4, 2 * mib));
+    }
+    try std.testing.expectEqual(@as(usize, 100), try localExpertBudget(4, 2, false, 100, 20 * mib, 4, 2 * mib));
+    try std.testing.expectEqual(@as(usize, 100), try localExpertBudget(4, 4, true, 100, 20 * mib, 4, 2 * mib));
+    try std.testing.expectEqual(@as(usize, 100), try localExpertBudget(4, 2, true, 100, 0, 4, 2 * mib));
+    try std.testing.expectEqual(@as(usize, 100), try localExpertBudget(4, 2, true, 100, 16 * mib, 4, 2 * mib));
+    try std.testing.expectError(error.InsufficientFitq2ExpertVram, localExpertBudget(4, 2, true, 100, 16 * mib - 1, 4, 2 * mib));
+    try std.testing.expectError(error.Overflow, localExpertBudget(4, 2, true, 100, 1, 1, std.math.maxInt(usize)));
+}
 
 fn isEngramLayerConfigured(mc: *const model_config.ModelConfig, layer: u32) bool {
     if (mc.engram_layer_ids_len > 0) {
@@ -3175,6 +3303,8 @@ pub fn loadFromPathEx(
     else
         &.{};
     var fitq2_layers_planned: usize = 0;
+    var packed_layouts: [40]fitq2_experts.PackedLoan = undefined;
+    var packed_slots: ?usize = null;
     defer if (fitq2_expert_plans.len != 0) {
         for (fitq2_expert_plans[0..fitq2_layers_planned]) |*layer| layer.deinit();
         allocator.free(fitq2_expert_plans);
@@ -3227,9 +3357,46 @@ pub fn loadFromPathEx(
             bytes.* = try layer.pageBytes();
             max_page_bytes = @max(max_page_bytes, bytes.*);
         }
-        const fixed_placement = try fitq2_experts.staticPlacement(page_bytes, plan.n_experts_local, offload_cfg_opt);
+        var local_cfg = offload_cfg_opt;
+        if (opts.fitq2_stage_prefill and opts.fitq2_bank_budget_bytes != 0) {
+            if (local_cfg) |*oc| {
+                if (fitq2_experts.wideLoanEnabled() and fitq2_experts.hotLoanEnabled() and
+                    fitq2_experts.decodeStageEnabled() and !fitq2_experts.rankCacheEnabled() and
+                    device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030") and
+                    util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_PACK_LOAN") orelse "0"))
+                {
+                    const configured_hot = fitq2_experts.hotLoanSlots(tp_rank);
+                    if (configured_hot == 24 and plan.fitq2PairBankEligible(true)) {
+                        const hot = try fitq2_experts.PackedLoan.chooseHot(configured_hot, util.env.getSlice("HIX2_DS41_FITQ2_PACK_HOT"));
+                        packed_slots = try fitq2_experts.PackedLoan.plan(plan.tp_world, plan.moe_tp_world, true, page_bytes, plan.n_experts_local, fitq2_experts.decodeStageSlots(), hot, &packed_layouts);
+                        if (hot != configured_hot) {
+                            const slots = packed_slots orelse return error.InvalidFitq2ExpertPlacement;
+                            try out_log.print("[fitq2-pack-hot] rank={d} hot={d} slots={d}\n", .{ tp_rank, hot, slots });
+                        }
+                    }
+                }
+                const slots = packed_slots orelse fitq2_experts.prefillBankSlots(plan.n_experts_local, fitq2_expert_plans.len, tp_rank);
+                const original = oc.vram_budget_mb;
+                oc.vram_budget_mb = try localExpertBudget(plan.tp_world, plan.moe_tp_world, plan.fitq2PairBankEligible(packed_slots != null), original, opts.fitq2_bank_budget_bytes, slots, max_page_bytes);
+                try out_log.print("[fitq2-bank] rank={d} original_mb={d} local_mb={d} slots={d} page={d} reserved={d}\n", .{ tp_rank, original, oc.vram_budget_mb, slots, max_page_bytes, opts.fitq2_bank_budget_bytes });
+            }
+        }
+        const fixed_placement = try fitq2_experts.staticPlacement(page_bytes, plan.n_experts_local, local_cfg);
+        var layer_slots: ?std.json.Parsed([4][40]u32) = null;
+        defer if (layer_slots) |ls| ls.deinit();
+        if (tp_world == 4 and plan.moe_tp_world == 2 and fitq2_expert_plans.len == 40 and
+            heat_order != null and fitq2_experts.compactResidencyEnabled() and
+            device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030"))
+        {
+            if (util.env.getSlice("HIX2_DS41_FITQ2_LAYER_SLOTS")) |path| {
+                const json = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16384));
+                defer allocator.free(json);
+                layer_slots = try std.json.parseFromSlice([4][40]u32, allocator, json, .{});
+                try out_log.print("[fitq2-layer-slots] rank={d} counts={any}\n", .{ tp_rank, layer_slots.?.value[tp_rank] });
+            }
+        }
         const compact = if (fitq2_experts.compactResidencyEnabled())
-            try fitq2_experts.CompactPlacement.withinStaticBudget(allocator, fitq2_expert_plans, page_bytes, fixed_placement)
+            try fitq2_experts.CompactPlacement.withinStaticBudget(allocator, fitq2_expert_plans, page_bytes, fixed_placement, if (layer_slots) |*ls| &ls.value[tp_rank] else null)
         else
             null;
         defer if (compact) |packed_layout| packed_layout.deinit(allocator);
@@ -3244,7 +3411,7 @@ pub fn loadFromPathEx(
         }
         if (opts.fitq2_stage_prefill and placement.vram_slots < plan.n_experts_local) {
             const cold = plan.n_experts_local - placement.vram_slots;
-            const slots = fitq2_experts.prefillBankSlots(cold, fitq2_expert_plans.len);
+            const slots = packed_slots orelse fitq2_experts.prefillBankSlots(cold, fitq2_expert_plans.len, tp_rank);
             const bank_bytes = try std.math.mul(usize, slots, max_page_bytes);
             try fitq2_pager.?.reserveFixedPrefillStage(slots, bank_bytes, mem_kind);
             fitq2_expert_vram += 2 * bank_bytes;
@@ -3426,7 +3593,27 @@ pub fn loadFromPathEx(
         }
     }
 
+    // FITQ2 normally copies each small packed slice on demand. On NFS a
+    // single rank per EP group can hint the next whole layer for both
+    // halves. Limit each advisory call and keep the original loader order.
+    const read_ahead = fitq2_expert_plans.len > 0 and tp_world == 4 and plan.moe_tp_rank == 0 and
+        device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030") and
+        util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_READ_AHEAD") orelse "0");
+    if (read_ahead) try out_log.print("[fitq2-read-ahead] rank={d} layers={d}\n", .{ tp_rank, fitq2_expert_plans.len });
     for (0..mc.num_hidden_layers) |li| {
+        if (read_ahead and li + 1 < fitq2_expert_plans.len) {
+            const first: usize = if (li == 0) 0 else li + 1;
+            for (fitq2_expert_plans[first .. li + 2]) |*upcoming| {
+                for (upcoming.experts) |*expert| {
+                    for ([_][]const u8{ expert.gate_up.qdata_src_bytes, expert.down.qdata_src_bytes }) |data| {
+                        var offset: usize = 0;
+                        while (offset < data.len) : (offset += 1024 * 1024) {
+                            st.SafetensorsFile.adviseWillNeed(data[offset..@min(data.len, offset + 1024 * 1024)]);
+                        }
+                    }
+                }
+            }
+        }
         var nb: [256]u8 = undefined;
         const l: u32 = @intCast(li);
         const engram_slot: ?usize = if (engram_rt_opt) |*er| er.layout.slotForLayer(l) else null;
@@ -3789,9 +3976,11 @@ pub fn loadFromPathEx(
 
         const w1_spec = MatrixSliceSpec{ .row_start = plan.moe_inter_start, .row_count = plan.moe_inter_local };
         const w2_spec = MatrixSliceSpec{ .col_start = plan.moe_inter_start, .col_count = plan.moe_inter_local };
-        const experts_bank: Ds41ExpertBank = if (qmode == .fitq2)
-            .{ .fitq2 = try fitq2_expert_plans[li].uploadStaticBank(device, &l_arena, fitq2_pager.?, li) }
-        else if (qmode == .trellismx) blk_trellis: {
+        const experts_bank: Ds41ExpertBank = if (qmode == .fitq2) blk_fitq2: {
+            var bank = try fitq2_expert_plans[li].uploadStaticBank(device, &l_arena, fitq2_pager.?, li);
+            if (packed_slots != null) bank.packed_loan = packed_layouts[li];
+            break :blk_fitq2 .{ .fitq2 = bank };
+        } else if (qmode == .trellismx) blk_trellis: {
             if (src != .dir) return error.UnsupportedQuantMethod;
             const tb = try trellismx_mod.loadLayerTrellisBank(
                 allocator,
@@ -5622,7 +5811,7 @@ test "deepseek41 ModelFootprint.fitq2StageBytes accounts for compact residency p
     try t.expectEqual(@as(usize, 2 * mib), compact_p.ram_bytes);
     const compact_stage = try compact_fp.fitq2StageBytes(4);
     if (uncompacted_p.vram_slots == 2 and compact_p.vram_slots == 3 and
-        fitq2_experts.prefillBankSlots(2, geoms.len) == fitq2_experts.prefillBankSlots(1, geoms.len))
+        fitq2_experts.prefillBankSlots(2, geoms.len, 0) == fitq2_experts.prefillBankSlots(1, geoms.len, 0))
     {
         // With wide hot loan auto-enabled, both cold=2 and cold=1 share the loan floor.
         try t.expectEqual(uncompacted_stage, compact_stage);
@@ -5679,4 +5868,214 @@ test "parseFitq2StatsHeatOrder sorts experts descending by n with deterministic 
     try t.expectEqualSlices(u32, &.{ 3, 2, 1, 0 }, parsed.layers()[1]);
     // Incomplete stats return null instead of failing model load.
     try t.expect((try parseFitq2StatsHeatOrder(t.allocator, json, 2, 5)) == null);
+}
+
+test "FITQ2 paired bank credit requires fixed or explicitly packed equal TP4 shards" {
+    const t = std.testing;
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.quant_format = .fitq;
+    mc.quant_version = 2;
+    mc.o_groups = 8;
+    mc.n_routed_experts = 384;
+    mc.intermediate_size = 2304;
+    mc.shared_expert_intermediate_size = 2304;
+    for (0..8) |ri| {
+        const rank: u32 = @intCast(ri);
+        const eight = try planWithExpertPairs(&mc, 8, rank, .padded, true);
+        try t.expect(!eight.fitq2PairBankEligible(true));
+        if (rank >= 4) continue;
+        const equal = try planWithExpertPairs(&mc, 4, rank, .padded, true);
+        const asymmetric = try planWithAsymmetricPairs(&mc, 4, rank, .padded);
+        const full = try planWithTopology(&mc, 4, rank, .padded, false, true);
+        try t.expect(!full.fitq2PairBankEligible(true));
+        try t.expect(asymmetric.fitq2PairBankEligible(false));
+        try t.expect(asymmetric.fitq2PairBankEligible(true));
+        try t.expect(!equal.fitq2PairBankEligible(false));
+        try t.expect(equal.fitq2PairBankEligible(true));
+        for (0..192) |expert| {
+            try t.expectEqualDeep(MoeExpertSlice{ .start = 1152 * (rank % 2), .count = 1152 }, planMoeExpertSlice(equal, @intCast(expert)));
+        }
+        var wrong = equal;
+        wrong.moe_inter_start += 128;
+        try t.expect(!wrong.fitq2PairBankEligible(true));
+        wrong = equal;
+        wrong.moe_inter_min -= 128;
+        try t.expect(!wrong.fitq2PairBankEligible(true));
+    }
+}
+
+test "FITQ2 paired expert halves cover all channels and leave TP8 untouched" {
+    const t = std.testing;
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.quant_format = .fitq;
+    mc.quant_version = 2;
+    mc.o_groups = 8;
+    mc.n_routed_experts = 384;
+    mc.intermediate_size = 2304;
+    mc.shared_expert_intermediate_size = 2304;
+    for (0..8) |ri| {
+        const r: u32 = @intCast(ri);
+        const orig = try planWithExpertPairs(&mc, 8, r, .padded, false);
+        try t.expectEqualDeep(orig, try planWithExpertPairs(&mc, 8, r, .padded, true));
+        try t.expectEqualDeep(orig, try planWithTopology(&mc, 8, r, .padded, false, true));
+        try t.expectEqualDeep(orig, try planWithAsymmetricPairs(&mc, 8, r, .padded));
+        if (ri >= 4) continue;
+        const unequal = try planWithAsymmetricPairs(&mc, 4, r, .padded);
+        const part = fitq2PairSlice(r);
+        try t.expectEqual(@as(u32, if (r == 1 or r == 2) 1024 else 1280), part.count);
+        try t.expectEqualDeep(part, planMoeExpertSlice(unequal, 0));
+        try t.expectEqualDeep(part, planMoeExpertSlice(unequal, 191));
+        try t.expectEqual(r / 2, unequal.moe_ep_rank);
+        if (r % 2 == 0) {
+            const right = fitq2PairSlice(r + 1);
+            try t.expectEqual(@as(u32, 0), part.start);
+            try t.expectEqual(part.count, right.start);
+            try t.expectEqual(@as(u32, 2304), right.start + right.count);
+        }
+        const all = try planWithTopology(&mc, 4, r, .padded, false, true);
+        try t.expect(!all.moe_is_ep and all.moe_ep_world == 1 and all.moe_tp_world == 4);
+        try t.expectEqual(@as(u32, 384), all.n_experts_local);
+        const expected = fitq2FixedSlice(r);
+        const n: u32 = if (r == 0 or r == 3) 640 else 512;
+        try t.expectEqual(n, all.moe_inter_local);
+        try t.expectEqual(expected.start, all.moe_inter_start);
+        try t.expectEqualDeep(expected, planMoeExpertSlice(all, 383));
+        if (ri != 0) {
+            const prev = fitq2FixedSlice(r - 1);
+            try t.expectEqual(prev.start + prev.count, expected.start);
+        } else try t.expectEqual(@as(u32, 0), expected.start);
+        if (ri == 3) try t.expectEqual(@as(u32, 2304), expected.start + n);
+        const plan = try planWithExpertPairs(&mc, 4, r, .padded, true);
+        try t.expectEqual(@as(u32, 192), plan.n_experts_local);
+        try t.expectEqual(@as(u32, 2), plan.moe_tp_world);
+        try t.expectEqual(@as(u32, 2), plan.moe_ep_world);
+        try t.expectEqual(r / 2, plan.moe_ep_rank);
+        try t.expectEqual(r % 2, plan.moe_tp_rank);
+        try t.expectEqual(@as(u32, 1152), plan.moe_inter_local);
+        try t.expectEqual((r % 2) * 1152, plan.moe_inter_start);
+        try t.expectEqual(@as(u32, 0), (plan.moe_inter_start | plan.moe_inter_local) % 128);
+        const ep4 = try planWithExpertPairs(&mc, 4, r, .padded, false);
+        try t.expectEqual(ep4.shared_inter_local, plan.shared_inter_local);
+        try t.expectEqual(ep4.shared_inter_start, plan.shared_inter_start);
+        try t.expectEqual(@as(u32, 96), ep4.n_experts_local);
+    }
+}
+test "FITQ2 split checkpoint pairs and all trunk expert plan shapes" {
+    const t = std.testing;
+    const dir = util.env.getSlice("HIX2_DS41_FITQ2_DIR") orelse return error.SkipZigTest;
+    const a = t.allocator;
+    var opened = try fitq_loader_common.openFitq2ContainerAndConfig(a, t.io, dir, .deepseek41, false);
+    defer opened.c.close();
+    const src: fitq_loader_common.Fitq2Source = .{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+    var parts: usize = 0;
+    var plans: usize = 0;
+    for (0..4) |ri| {
+        const tp = try planWithExpertPairs(&opened.mc, 4, @intCast(ri), .padded, true);
+        for (0..40) |li| {
+            var layer = try fitq2_experts.LayerPlan.resolve(a, src, &opened.mc, tp, @intCast(li));
+            defer layer.deinit();
+            try t.expectEqual(@as(usize, 192), layer.experts.len);
+            for (layer.experts) |*x| {
+                try t.expectEqual(@as(u32, 2304), x.gate_up.r_out);
+                try t.expectEqual(@as(u32, 1152), x.down.k_out);
+                try t.expectEqual(tp.moe_inter_start, x.down.k_lo);
+                const ranges = x.gate_up.rowRanges();
+                try t.expectEqual(@as(usize, 2), ranges.len);
+                for (ranges, 0..) |r, j| {
+                    try t.expectEqual(@as(u32, 1152), r.row_count);
+                    try t.expectEqual(@as(usize, tp.moe_inter_start) + 2304 * j, @as(usize, r.row_start));
+                }
+                plans += 1;
+            }
+            if (li == 0 or li == 19 or li == 39) {
+                for ([_]usize{ 0, 191 }) |ei| {
+                    try fitq2_experts.checkPairedParts(a, &layer, ei, tp.moe_inter_start);
+                    parts += 1;
+                }
+            }
+        }
+    }
+    try t.expectEqual(@as(usize, 30720), plans);
+    try t.expectEqual(@as(usize, 24), parts);
+    std.debug.print("[fitq2-pairs] {d} half plans and {d} physical slices passed\\n", .{ plans, parts });
+}
+
+test "FITQ2 split checkpoint four-way slices and all trunk expert plan shapes" {
+    const t = std.testing;
+    const dir = util.env.getSlice("HIX2_DS41_FITQ2_DIR") orelse return error.SkipZigTest;
+    const a = t.allocator;
+    var opened = try fitq_loader_common.openFitq2ContainerAndConfig(a, t.io, dir, .deepseek41, false);
+    defer opened.c.close();
+    const src: fitq_loader_common.Fitq2Source = .{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+    var parts: usize = 0;
+    var plans: usize = 0;
+    for (0..4) |ri| {
+        const tp = try planWithTopology(&opened.mc, 4, @intCast(ri), .padded, false, true);
+        for (0..40) |li| {
+            var layer = try fitq2_experts.LayerPlan.resolve(a, src, &opened.mc, tp, @intCast(li));
+            defer layer.deinit();
+            try t.expectEqual(@as(usize, 384), layer.experts.len);
+            for (layer.experts) |*x| {
+                try t.expectEqual(tp.moe_inter_local * 2, x.gate_up.r_out);
+                try t.expectEqual(tp.moe_inter_local, x.down.k_out);
+                try t.expectEqual(tp.moe_inter_start, x.down.k_lo);
+                const ranges = x.gate_up.rowRanges();
+                try t.expectEqual(@as(usize, 2), ranges.len);
+                for (ranges, 0..) |r, j| {
+                    try t.expectEqual(tp.moe_inter_local, r.row_count);
+                    try t.expectEqual(@as(usize, tp.moe_inter_start) + 2304 * j, @as(usize, r.row_start));
+                }
+                plans += 1;
+            }
+            if (li == 0 or li == 19 or li == 39) {
+                for ([_]usize{ 0, 383 }) |ei| {
+                    try fitq2_experts.checkPairedParts(a, &layer, ei, tp.moe_inter_start);
+                    parts += 1;
+                }
+            }
+        }
+    }
+    try t.expectEqual(@as(usize, 61440), plans);
+    try t.expectEqual(@as(usize, 24), parts);
+    std.debug.print("[fitq2-four] {d} four-way plans and {d} physical slices passed\\n", .{ plans, parts });
+}
+
+test "FITQ2 split checkpoint asymmetric pairs and all trunk expert plan shapes" {
+    const t = std.testing;
+    const dir = util.env.getSlice("HIX2_DS41_FITQ2_DIR") orelse return error.SkipZigTest;
+    const a = t.allocator;
+    var opened = try fitq_loader_common.openFitq2ContainerAndConfig(a, t.io, dir, .deepseek41, false);
+    defer opened.c.close();
+    const src: fitq_loader_common.Fitq2Source = .{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+    var parts: usize = 0;
+    var plans: usize = 0;
+    for (0..4) |ri| {
+        const tp = try planWithAsymmetricPairs(&opened.mc, 4, @intCast(ri), .padded);
+        for (0..40) |li| {
+            var layer = try fitq2_experts.LayerPlan.resolve(a, src, &opened.mc, tp, @intCast(li));
+            defer layer.deinit();
+            try t.expectEqual(@as(usize, 192), layer.experts.len);
+            for (layer.experts) |*x| {
+                try t.expectEqual(2 * tp.moe_inter_local, x.gate_up.r_out);
+                try t.expectEqual(tp.moe_inter_local, x.down.k_out);
+                try t.expectEqual(tp.moe_inter_start, x.down.k_lo);
+                const ranges = x.gate_up.rowRanges();
+                try t.expectEqual(@as(usize, 2), ranges.len);
+                for (ranges, 0..) |r, j| {
+                    try t.expectEqual(tp.moe_inter_local, r.row_count);
+                    try t.expectEqual(@as(usize, tp.moe_inter_start) + 2304 * j, @as(usize, r.row_start));
+                }
+                plans += 1;
+            }
+            if (li == 0 or li == 19 or li == 39) {
+                for ([_]usize{ 0, 191 }) |ei| {
+                    try fitq2_experts.checkPairedParts(a, &layer, ei, tp.moe_inter_start);
+                    parts += 1;
+                }
+            }
+        }
+    }
+    try t.expectEqual(@as(usize, 30720), plans);
+    try t.expectEqual(@as(usize, 24), parts);
+    std.debug.print("[fitq2-asymmetric] {d} asymmetric plans and {d} physical slices passed\\n", .{ plans, parts });
 }

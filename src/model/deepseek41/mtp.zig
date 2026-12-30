@@ -5,6 +5,7 @@
 //! from `inference/model.py`, reusing body `embed.weight` and `head.weight` without duplication.
 
 const std = @import("std");
+const FitqTrace = @import("fitq2_trace.zig");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
@@ -2100,6 +2101,7 @@ pub const MtpRuntime = struct {
     draft_graph_lm_rows: u32 = 0,
     joint_lm_prefix: bool = false,
     batch_enabled: bool = false,
+    fitq_trace: ?*FitqTrace = null,
     greedy_score_limit: u32 = 0,
     draft_graph_n_ranks: usize = 0,
     draft_graph_markov_ranks: usize = 0,
@@ -2165,8 +2167,8 @@ pub const MtpRuntime = struct {
         }
         const mk = try MtpKernels.load(allocator, io, device, dev_idx, hsaco_dir);
         const fitq2_k0: ?fitq.Fitq2Kernels = if (mw.is_fitq2) try fitq.Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else null;
-        // Defer 20-row scratch VRAM reservation until engine.zig wires draftBatch.
-        const batch_enabled = false;
+        const batch_enabled = batchEligible(mw.is_fitq2, mw.ep_world, mw.block_size, head_sharded, mw.stages.len, mw.top_k, max_prefill_chunk) and
+            util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_DRAFT_BATCH") orelse "0");
         const b: usize = if (batch_enabled) 20 else mw.block_size;
         const max_m: usize = @max(@as(usize, max_prefill_chunk), b);
         const h: usize = mc.hidden_size;
@@ -3519,7 +3521,9 @@ pub const MtpRuntime = struct {
         }
         try aql_graph.validateMultiRankGraphsNonEmpty(&gs, true);
         for (0..4) |ri| {
-            try self.device.replayGraph(self.tp_queues[ri], gs[ri], sigs[ri]);
+            if (self.fitq_trace) |t| {
+                try t.replay(ri, self.device, self.tp_queues[ri], gs[ri], sigs[ri]);
+            } else try self.device.replayGraph(self.tp_queues[ri], gs[ri], sigs[ri]);
             self.device.flushQueue(self.tp_queues[ri]);
         }
         for (0..4) |ri| try self.device.waitSignal(self.tp_queues[ri], sigs[ri], 60_000_000_000);

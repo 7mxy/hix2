@@ -28,6 +28,12 @@ pub const EnvVarDoc = struct {
 };
 
 pub const Names = struct {
+    pub const ds41_prompt_tail: [:0]const u8 = "HIX2_DS41_PROMPT_TAIL";
+    pub const ds41_fitq2_dense_verify: [:0]const u8 = "HIX2_DS41_FITQ2_DENSE_VERIFY";
+    pub const ds41_trim_draft_score: [:0]const u8 = "HIX2_DS41_TRIM_DRAFT_SCORE";
+    pub const ds41_fitq2_stage_two_lanes: [:0]const u8 = "HIX2_DS41_FITQ2_STAGE_TWO_LANES";
+    pub const ds41_fitq2_decode_profile_from: [:0]const u8 = "HIX2_DS41_FITQ2_DECODE_PROFILE_FROM";
+    pub const ds41_fitq2_transfer_profile: [:0]const u8 = "HIX2_DS41_FITQ2_TRANSFER_PROFILE";
     // CLI & server startup (`src/cli/args.zig`)
     pub const model: [:0]const u8 = "HIX2_MODEL";
     pub const host: [:0]const u8 = "HIX2_HOST";
@@ -224,14 +230,15 @@ pub fn getNonEmptyFromMap(em: anytype, key: []const u8) ?[]const u8 {
     return if (v.len > 0) v else null;
 }
 
+pub const fitq2_preset = @import("fitq2_preset.zig");
 pub fn getSlice(key: [*:0]const u8) ?[]const u8 {
-    const raw = std.c.getenv(key) orelse return null;
+    const raw = std.c.getenv(key) orelse return fitq2_preset.fallback(fitq2_preset.active, key);
     const s = std.mem.sliceTo(raw, 0);
     return if (s.len > 0) s else null;
 }
 
 pub fn getRawSlice(key: [*:0]const u8) ?[]const u8 {
-    const raw = std.c.getenv(key) orelse return null;
+    const raw = std.c.getenv(key) orelse return fitq2_preset.fallback(fitq2_preset.active, key);
     return std.mem.sliceTo(raw, 0);
 }
 

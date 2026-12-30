@@ -6,6 +6,8 @@
 //! temperature/top-k/top-p sampling, plus exact continuation prefix reuse.
 
 const std = @import("std");
+const ds41_cfg = @import("config.zig");
+const FitqTrace = @import("fitq2_trace.zig");
 const abi = @import("abi");
 const util = @import("util");
 const kv_pager = @import("../../mem/kv_pager.zig");
@@ -71,7 +73,9 @@ pub const EngineConfig = struct {
     moe_offload_vram_mb: usize = 0,
     moe_offload_ram_mb: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
+    fitq2_request_depth: bool = false,
     fitq2_stage_prefill: bool = false,
+    fitq2_bank_budget_bytes: usize = 0,
     kv_resident_tokens: u32 = 0,
     kv_i8: bool = false,
     kv_mode: kv_pager.KvCacheMode = .fp16,
@@ -756,6 +760,310 @@ pub fn validateSpotlightHeadShape(
     }
 }
 
+// Use per-request history to bound joint verification. Never increase
+// the user's draft limit or the remaining context/generation allowance.
+// DSpark supplies a raw score for every draft position. Use the product
+// of logistic scores only as a scheduling heuristic. The target still
+// verifies the full selected prefix, including the first candidate.
+// DSpark supplies the first five candidates. Search the current request's
+// committed tokens for a continuation agreeing with the five and their
+// preceding context. Reject ambiguous ties. The target checks every token.
+fn lookupSixth(history: []const u32, proposal: []const u32) ?u32 {
+    if (proposal.len != 5 or history.len < 9) return null;
+    const last = history.len;
+    var best: usize = 2;
+    var result: ?u32 = null;
+    var i = last - 6;
+    while (i >= 3) : (i -= 1) {
+        if (history[i] != proposal[0] or !std.mem.eql(u32, history[i..][0..5], proposal)) continue;
+        var matched: usize = 0;
+        while (matched < @min(i, 64) and history[i - 1 - matched] == history[last - 1 - matched]) matched += 1;
+        if (matched < 3 or matched < best) continue;
+        const next = history[i + 5];
+        if (matched > best) {
+            best = matched;
+            result = next;
+        } else if (result != next) result = null;
+        if (matched == 64 and result == null) break;
+    }
+    return result;
+}
+
+fn sixthEligible(s: api.SamplingParams, fitq2: bool, tp: usize, active: usize, available: usize, drafts: usize, rows: usize) bool {
+    return s.hix2_fitq2_sixth and fitq2 and tp == 4 and active == 1 and
+        s.hix2_draft_depth == 5 and util.sampling.isGreedy(s) and
+        available >= 6 and drafts == 5 and rows >= 7;
+}
+
+test "FITQ2 sixth candidate needs a unique best continuation in the same history" {
+    const t = std.testing;
+    const p = [_]u32{ 4, 5, 6, 7, 8 };
+    const a = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const b = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 10 };
+    const tail = [_]u32{ 1, 2, 3 };
+    try t.expectEqual(@as(?u32, 9), lookupSixth(&(a ++ tail), &p));
+    try t.expectEqual(@as(?u32, null), lookupSixth(&(a ++ b ++ tail), &p));
+    try t.expectEqual(@as(?u32, 9), lookupSixth(&(a ++ a ++ tail), &p));
+    try t.expectEqual(@as(?u32, 10), lookupSixth(&(a ++ b ++ [_]u32{9} ++ tail), &p));
+    try t.expectEqual(@as(?u32, null), lookupSixth(a[0..8], &p));
+    try t.expectEqual(@as(?u32, null), lookupSixth(&(a ++ tail), p[0..4]));
+    try t.expectEqual(@as(?u32, null), lookupSixth(&(a ++ [_]u32{ 0, 2, 3 }), &p));
+}
+
+test "FITQ2 sixth stays within greedy TP4 and target row and generation limits" {
+    const t = std.testing;
+    var s: api.SamplingParams = .{ .temperature = 0, .hix2_draft_depth = 5, .hix2_fitq2_sixth = true };
+    try t.expect(sixthEligible(s, true, 4, 1, 6, 5, 7));
+    try t.expect(!sixthEligible(s, true, 8, 1, 6, 5, 7));
+    try t.expect(!sixthEligible(s, true, 4, 2, 6, 5, 7));
+    try t.expect(!sixthEligible(s, true, 4, 1, 5, 5, 7));
+    try t.expect(!sixthEligible(s, true, 4, 1, 6, 4, 7));
+    try t.expect(!sixthEligible(s, true, 4, 1, 6, 5, 6));
+    try t.expect(!sixthEligible(s, false, 4, 1, 6, 5, 7));
+    s.temperature = 0.9;
+    s.top_k = 5;
+    try t.expect(!sixthEligible(s, true, 4, 1, 6, 5, 7));
+}
+
+fn fixedDraftDepth(cfg: EngineConfig, sampling: api.SamplingParams) ?u32 {
+    const fixed: ?u32 = if (cfg.mtp_steps == .auto) null else @backingInt(cfg.mtp_steps);
+    if (cfg.fitq2_request_depth) {
+        if (sampling.hix2_draft_depth) |depth| return @min(@as(u32, depth), fixed orelse 5);
+    }
+    return fixed;
+}
+
+test "FITQ2 per-request depth stays within the configured draft limit" {
+    try std.testing.expectEqual(@as(?u32, 4), fixedDraftDepth(.{ .mtp_steps = .k4 }, .{ .hix2_draft_depth = 0 }));
+    const d3: EngineConfig = .{ .mtp_steps = .k3, .fitq2_request_depth = true };
+    const d5: EngineConfig = .{ .mtp_steps = .k5, .fitq2_request_depth = true };
+    try std.testing.expectEqual(@as(?u32, 3), fixedDraftDepth(d3, .{ .hix2_draft_depth = 5 }));
+    try std.testing.expectEqual(@as(?u32, 5), fixedDraftDepth(d5, .{ .hix2_draft_depth = 5 }));
+    try std.testing.expectEqual(@as(?u32, 3), fixedDraftDepth(d5, .{ .hix2_draft_depth = 3 }));
+    const cfg: EngineConfig = .{ .mtp_steps = .k4, .fitq2_request_depth = true };
+    try std.testing.expectEqual(@as(?u32, 0), fixedDraftDepth(cfg, .{ .hix2_draft_depth = 0 }));
+    try std.testing.expectEqual(@as(?u32, 3), fixedDraftDepth(cfg, .{ .hix2_draft_depth = 3 }));
+    try std.testing.expectEqual(@as(?u32, 4), fixedDraftDepth(cfg, .{ .hix2_draft_depth = 5 }));
+    try std.testing.expectEqual(@as(?u32, 4), fixedDraftDepth(cfg, .{}));
+    try std.testing.expectEqual(@as(?u32, null), fixedDraftDepth(.{ .fitq2_request_depth = true }, .{}));
+}
+
+// Use per-request history to bound joint verification. Never increase
+// the user's draft limit or the remaining context/generation allowance.
+// DSpark supplies a raw score for every draft position. Use the product
+// of logistic scores only as a scheduling heuristic. The target still
+// verifies the full selected prefix, including the first candidate.
+fn scoredDraftCap(scores: []const f32, floor_pct: u8) usize {
+    if (scores.len == 0) return 0;
+    var prefix: f32 = 1;
+    for (scores, 0..) |score, i| {
+        if (!std.math.isFinite(score) or score < -1.5) return @max(1, i);
+        prefix /= 1 + @exp(-score);
+        if (prefix * 100 < @as(f32, @floatFromInt(floor_pct))) return @max(1, i);
+    }
+    return scores.len;
+}
+
+test "FITQ2 batch scored draft cap stays inside the scored prefix" {
+    const t = std.testing;
+    const high = [_]f32{ 9, 9, 9, 9, 9 };
+    for (0..6) |n| try t.expectEqual(n, scoredDraftCap(high[0..n], 60));
+    try t.expectEqual(2, scoredDraftCap(&.{ 0, 0, 0, 0, 0 }, 25));
+    try t.expectEqual(1, scoredDraftCap(&.{ 0, 0, 0, 0, 0 }, 40));
+    try t.expectEqual(1, scoredDraftCap(&.{ -5, 9, 9 }, 25));
+    try t.expectEqual(2, scoredDraftCap(&.{ 9, 9, -2, 9 }, 10));
+    try t.expectEqual(2, scoredDraftCap(&.{ 9, 9, std.math.nan(f32) }, 25));
+    try t.expectEqual(1, scoredDraftCap(&.{ std.math.inf(f32), 9 }, 25));
+}
+
+test "FITQ2 batch scored draft cap requires unanimous agreement" {
+    var options = Fitq2BatchOptions{};
+    for (0..4) |_| options.include(.{ .hix2_fitq2_score_floor = 40 });
+    try std.testing.expectEqual(40, options.score_floor.?);
+    options.include(.{ .hix2_fitq2_score_floor = 25 });
+    options.include(.{ .hix2_fitq2_score_floor = 40 });
+    try std.testing.expectEqual(0, options.score_floor.?);
+    var fallback = Fitq2BatchOptions{};
+    fallback.include(.{});
+    fallback.include(.{ .hix2_fitq2_score_floor = 25 });
+    try std.testing.expectEqual(0, fallback.score_floor.?);
+}
+
+fn jointDraftCap(limit: usize, steps: u32, acceptance: f64) usize {
+    const depth: usize = if (steps < 4) 3 else if (acceptance < 0.38) 1 else if (acceptance < 0.52) 2 else if (acceptance >= 0.84) 5 else 3;
+    return @min(limit, depth);
+}
+
+test "FITQ2 batch joint speculation stays bounded as per-slot acceptance changes" {
+    try std.testing.expectEqual(3, jointDraftCap(5, 0, 1));
+    try std.testing.expectEqual(3, jointDraftCap(5, 3, 0));
+    for (0..6) |limit| {
+        for ([_]f64{ 0, 0.38, 0.52, 0.83, 0.84, 1.0 }, [_]usize{ 1, 2, 3, 3, 5, 5 }) |rate, expected| {
+            try std.testing.expectEqual(@min(limit, expected), jointDraftCap(limit, 4, rate));
+        }
+    }
+}
+
+// Only use a batch optimization when every participating request opts in.
+const Fitq2BatchOptions = struct {
+    compact: bool = true,
+    expert48: bool = true,
+    tile: bool = true,
+    plain8: bool = true,
+    reuse8: bool = true,
+    row_select: bool = true,
+    vary_depth: bool = true,
+    score_floor: ?u8 = null,
+    score_prefix: bool = true,
+    joint_profile: bool = true,
+    shard_query: bool = true,
+    check_joint_mla: bool = true,
+    joint_mla: bool = true,
+    gate_norm: bool = true,
+    limit_gate: bool = true,
+    drain: bool = true,
+    rope_batch: bool = true,
+    draft_batch: bool = true,
+    draft_three: bool = true,
+    check_draft_batch: bool = true,
+    group_index: bool = true,
+    grid24: bool = true,
+    head24: bool = true,
+    check_index: bool = true,
+    draft_stats: bool = true,
+    byte_cache: bool = true,
+    gate_first: bool = true,
+    mask_copy: bool = true,
+    pair_issue: bool = true,
+    copy_blocks: ?u8 = null,
+    resident_first: bool = true,
+    frequency: bool = true,
+    host: bool = true,
+
+    fn include(self: *@This(), sampling: api.SamplingParams) void {
+        self.mask_copy = self.mask_copy and sampling.hix2_fitq2_mask_copy;
+        self.pair_issue = self.pair_issue and sampling.hix2_fitq2_pair_issue;
+        const blocks = sampling.hix2_fitq2_copy_blocks;
+        if (self.copy_blocks == null) self.copy_blocks = blocks else if (self.copy_blocks.? != blocks) {
+            self.copy_blocks = 16;
+        }
+        self.compact = self.compact and sampling.hix2_fitq2_compact_groups;
+        self.expert48 = self.expert48 and sampling.hix2_fitq2_expert48;
+        self.tile = self.tile and sampling.hix2_fitq2_tile_verify;
+        self.plain8 = self.plain8 and sampling.hix2_fitq2_plain8;
+        self.reuse8 = self.reuse8 and sampling.hix2_fitq2_reuse8;
+        self.row_select = self.row_select and sampling.hix2_fitq2_row_select;
+        self.vary_depth = self.vary_depth and sampling.hix2_fitq2_vary_depth;
+        const floor_pct = sampling.hix2_fitq2_score_floor;
+        self.score_floor = if ((self.score_floor orelse floor_pct) == floor_pct) floor_pct else 0;
+        self.score_prefix = self.score_prefix and sampling.hix2_fitq2_score_prefix;
+        self.joint_profile = self.joint_profile and sampling.hix2_fitq2_joint_profile;
+        self.shard_query = self.shard_query and sampling.hix2_fitq2_joint_shardq;
+        self.group_index = self.group_index and sampling.hix2_fitq2_group_index;
+        self.check_joint_mla = self.check_joint_mla and sampling.hix2_fitq2_check_joint_mla;
+        self.joint_mla = self.joint_mla and sampling.hix2_fitq2_joint_mla;
+        self.gate_norm = self.gate_norm and sampling.hix2_fitq2_gate_norm;
+        self.limit_gate = self.limit_gate and sampling.hix2_fitq2_limit_gate;
+        self.drain = self.drain and sampling.hix2_fitq2_drain;
+        self.rope_batch = self.rope_batch and sampling.hix2_fitq2_rope_batch;
+        self.draft_batch = self.draft_batch and sampling.hix2_fitq2_draft_batch;
+        self.draft_three = self.draft_three and sampling.hix2_fitq2_draft_three;
+        self.check_draft_batch = self.check_draft_batch and sampling.hix2_fitq2_check_draft_batch;
+        self.grid24 = self.grid24 and sampling.hix2_fitq2_grid24;
+        self.head24 = self.head24 and sampling.hix2_fitq2_head24;
+        self.check_index = self.check_index and sampling.hix2_fitq2_check_index;
+        self.draft_stats = self.draft_stats and sampling.hix2_fitq2_draft_stats;
+        self.byte_cache = self.byte_cache and sampling.hix2_fitq2_byte_cache;
+        self.gate_first = self.gate_first and sampling.hix2_fitq2_gate_first;
+        self.resident_first = self.resident_first and sampling.hix2_fitq2_resident_first;
+        self.frequency = self.frequency and sampling.hix2_fitq2_frequency;
+        self.host = self.host and sampling.hix2_fitq2_host_reduce;
+    }
+};
+
+test "FITQ2 batch masked transfer queue requires unanimous opt in" {
+    var o = Fitq2BatchOptions{};
+    for (0..4) |_| o.include(.{ .hix2_fitq2_mask_copy = true });
+    try std.testing.expect(o.mask_copy);
+    o.include(.{});
+    o.include(.{ .hix2_fitq2_mask_copy = true });
+    try std.testing.expect(!o.mask_copy);
+}
+
+test "FITQ2 batch parallel projections requires unanimous opt in" {
+    var o = Fitq2BatchOptions{};
+    for (0..4) |_| o.include(.{ .hix2_fitq2_pair_issue = true });
+    try std.testing.expect(o.pair_issue);
+    o.include(.{});
+    o.include(.{ .hix2_fitq2_pair_issue = true });
+    try std.testing.expect(!o.pair_issue);
+}
+
+test "FITQ2 batch copy grid requires the same request on every slot" {
+    var o: Fitq2BatchOptions = .{};
+    for (0..4) |_| o.include(.{ .hix2_fitq2_copy_blocks = 2 });
+    try std.testing.expectEqual(@as(?u8, 2), o.copy_blocks);
+    o.include(.{ .hix2_fitq2_copy_blocks = 4 });
+    o.include(.{ .hix2_fitq2_copy_blocks = 2 });
+    try std.testing.expectEqual(@as(?u8, 16), o.copy_blocks);
+    var mixed: Fitq2BatchOptions = .{};
+    mixed.include(.{});
+    mixed.include(.{ .hix2_fitq2_copy_blocks = 1 });
+    try std.testing.expectEqual(@as(?u8, 16), mixed.copy_blocks);
+}
+
+test "FITQ2 batch three-way drafting requires all three lanes" {
+    for (0..4) |omitted| {
+        var opts: Fitq2BatchOptions = .{};
+        for (0..3) |lane| {
+            opts.include(.{ .hix2_fitq2_draft_batch = true, .hix2_fitq2_draft_three = omitted != lane });
+        }
+        try std.testing.expect(opts.draft_batch);
+        try std.testing.expectEqual(omitted == 3, opts.draft_three);
+    }
+}
+
+test "FITQ2 batch DSpark requires all participants including the last" {
+    var opts: Fitq2BatchOptions = .{};
+    opts.include(.{ .hix2_fitq2_draft_batch = true, .hix2_fitq2_check_draft_batch = true });
+    try std.testing.expect(opts.draft_batch and opts.check_draft_batch);
+    opts.include(.{ .hix2_fitq2_draft_batch = true });
+    try std.testing.expect(opts.draft_batch and !opts.check_draft_batch);
+    opts.include(.{});
+    try std.testing.expect(!opts.draft_batch);
+}
+
+test "FITQ2 batch attention requires all participating requests" {
+    var options: Fitq2BatchOptions = .{};
+    options.include(.{ .hix2_fitq2_joint_mla = true });
+    options.include(.{ .hix2_fitq2_joint_mla = true });
+    try std.testing.expect(options.joint_mla);
+    options.include(.{});
+    options.include(.{ .hix2_fitq2_joint_mla = true });
+    try std.testing.expect(!options.joint_mla);
+    var together: @TypeOf(options) = .{};
+    together.include(.{ .hix2_fitq2_gate_norm = true, .hix2_fitq2_limit_gate = true });
+    together.include(.{ .hix2_fitq2_gate_norm = true, .hix2_fitq2_limit_gate = true });
+    try std.testing.expect(together.gate_norm and together.limit_gate);
+    together.include(.{});
+    try std.testing.expect(!together.gate_norm and !together.limit_gate);
+}
+
+test "FITQ2 batch flags require unanimous opt-in per optimization" {
+    var options: Fitq2BatchOptions = .{};
+    const all: api.SamplingParams = .{ .hix2_fitq2_gate_first = true, .hix2_fitq2_compact_groups = true, .hix2_fitq2_tile_verify = true, .hix2_fitq2_host_reduce = true };
+    options.include(.{ .hix2_fitq2_vary_depth = true, .hix2_fitq2_expert48 = true, .hix2_fitq2_row_select = true, .hix2_fitq2_joint_shardq = true, .hix2_fitq2_group_index = true, .hix2_fitq2_grid24 = true, .hix2_fitq2_head24 = true, .hix2_fitq2_frequency = true, .hix2_fitq2_score_prefix = true, .hix2_fitq2_joint_profile = true, .hix2_fitq2_draft_stats = true, .hix2_fitq2_gate_first = true, .hix2_fitq2_compact_groups = true, .hix2_fitq2_tile_verify = true, .hix2_fitq2_host_reduce = true });
+    try std.testing.expect(options.expert48 and options.vary_depth and options.row_select and options.shard_query and options.group_index and options.grid24 and options.head24 and options.frequency and options.score_prefix and options.joint_profile and options.draft_stats);
+    options.include(all);
+    try std.testing.expect(!options.expert48 and !options.vary_depth and !options.row_select and !options.shard_query and !options.group_index and !options.grid24 and !options.head24 and !options.frequency and !options.score_prefix and !options.joint_profile and !options.draft_stats);
+    try std.testing.expect(options.gate_first and options.compact and options.tile and options.host);
+    options.include(.{ .hix2_fitq2_host_reduce = true });
+    options.include(all);
+    try std.testing.expect(!options.gate_first and !options.compact and !options.tile and options.host);
+    options.include(.{});
+    try std.testing.expect(!options.host);
+}
+
 const WaitingReq = struct {
     req_id: u64,
     prompt_tokens: []u32,
@@ -764,6 +1072,9 @@ const WaitingReq = struct {
 };
 
 const Slot = struct {
+    mixed: MixedBudget = .{},
+    held_tail: ?ds41_runner.Runner.MixedTail = null,
+    resume_prefill_ns: i96 = 0,
     slot_idx: usize,
     kv: ds41_runner.KvState,
     ngram: engram_mod.NgramHashState = undefined,
@@ -788,6 +1099,234 @@ const Slot = struct {
     pending_ckpts: std.ArrayList(WindowCheckpoint) = .empty,
 };
 
+// Only the last hidden row and the final rolling window survive seeding.
+// Drop complete 64-row tiles to preserve the row's position in the GEMM.
+fn seedPrefixSkip(enabled: bool, world: usize, rows: usize, window: usize) usize {
+    if (!enabled or world != 4 or window < 64 or rows <= window) return 0;
+    return (rows - window) / 64 * 64;
+}
+
+test "deepseek41 FITQ2 prefill seed suffix preserves the rolling window and position" {
+    const t = std.testing;
+    for ([_]usize{ 0, 1, 8, 32, 63, 64, 127, 128, 129, 255, 512 }) |window| {
+        for (0..4097) |rows| {
+            const skip = seedPrefixSkip(true, 4, rows, window);
+            try t.expectEqual(@as(usize, 0), seedPrefixSkip(false, 4, rows, window));
+            try t.expectEqual(@as(usize, 0), seedPrefixSkip(true, 8, rows, window));
+            try t.expect(skip % 64 == 0 and skip <= rows -| window);
+            if (window < 64 or rows <= window) {
+                try t.expectEqual(@as(usize, 0), skip);
+                continue;
+            }
+            try t.expect(rows - skip < window + 64);
+            const pos: usize = 54173;
+            const old_first = rows - window;
+            const new_first = (rows - skip) - window;
+            try t.expectEqual((pos + old_first) % window, (pos + skip + new_first) % window);
+            try t.expectEqual(pos + rows - 1, (pos + skip) + (rows - skip) - 1);
+        }
+    }
+    try t.expectEqual(@as(usize, 3968), seedPrefixSkip(true, 4, 4096, 128));
+}
+
+fn alignedPrefix(slots: []const Slot) ?usize {
+    var extra: ?usize = null;
+    var n: usize = 0;
+    for (slots, 0..) |sl, idx| {
+        if (!sl.in_use) continue;
+        const s = sl.sampling;
+        if (!s.hix2_fitq2_align_group or !s.hix2_fitq2_shared_tail or !s.hix2_fitq2_align_tail or
+            !s.hix2_fitq2_tail_cone or !s.hix2_fitq2_wide_prefill or !s.hix2_fitq2_taper or
+            !util.sampling.isGreedy(s) or s.max_tokens == 0 or sl.cached_prompt_tokens != 0 or
+            sl.processed_pos == 0 or sl.orig_prompt_len > 73728 or sl.orig_prompt_len < 4096) return null;
+        const left = sl.orig_prompt_len -| sl.processed_pos;
+        if (left < 2688 or left > 8192) return null;
+        if (left > 4096) {
+            if (extra != null) return null;
+            extra = idx;
+        }
+        n += 1;
+    }
+    return if (n >= 2 and n <= 4) extra else null;
+}
+
+test "FITQ2 batch prioritize a single aligned prefix only before decode" {
+    const a: Slot = .{ .slot_idx = 0, .kv = undefined, .in_use = true, .orig_prompt_len = 7584, .processed_pos = 4096, .sampling = .{ .temperature = 0, .max_tokens = 512, .hix2_fitq2_align_group = true, .hix2_fitq2_shared_tail = true, .hix2_fitq2_align_tail = true, .hix2_fitq2_tail_cone = true, .hix2_fitq2_wide_prefill = true, .hix2_fitq2_taper = true } };
+    var slots = [_]Slot{ a, a };
+    const t = std.testing;
+    try t.expect(alignedPrefix(&slots) == null);
+    slots[1].orig_prompt_len = 8586;
+    try t.expectEqual(@as(?usize, 1), alignedPrefix(&slots));
+    slots[1].sampling.hix2_fitq2_align_group = false;
+    try t.expect(alignedPrefix(&slots) == null);
+    slots[1].sampling.hix2_fitq2_align_group = true;
+    slots[0].processed_pos = 7584;
+    try t.expect(alignedPrefix(&slots) == null);
+    slots[0].processed_pos = 2048;
+    try t.expect(alignedPrefix(&slots) == null);
+}
+
+// The prefill cursor rotates after every chunk. An intervening decode
+// cancels Engram prefetch, so avoid issuing those unused storage reads.
+fn nextPrefillIndex(slots: []const Slot, current: usize, next_pos: usize) ?usize {
+    if (next_pos >= slots[current].orig_prompt_len) return null;
+    var next: ?usize = null;
+    for (1..slots.len + 1) |offset| {
+        const i = (current + offset) % slots.len;
+        const sl = &slots[i];
+        if (!sl.in_use) continue;
+        if (sl.processed_pos >= sl.orig_prompt_len) return null;
+        if (next == null) next = i;
+    }
+    return next;
+}
+
+test "FITQ2 round robin hint respects decode, completion and retired slots" {
+    var slots = [_]Slot{ .{ .slot_idx = 0, .kv = undefined }, .{ .slot_idx = 1, .kv = undefined }, .{ .slot_idx = 2, .kv = undefined }, .{ .slot_idx = 3, .kv = undefined } };
+    for (&slots) |*s| {
+        s.in_use = true;
+        s.orig_prompt_len = 8192;
+    }
+    const t = std.testing;
+    try t.expectEqual(@as(?usize, 1), nextPrefillIndex(&slots, 0, 2048));
+    try t.expectEqual(@as(?usize, 0), nextPrefillIndex(&slots, 3, 2048));
+    slots[0].in_use = false;
+    try t.expectEqual(@as(?usize, 1), nextPrefillIndex(&slots, 3, 2048));
+    slots[2].processed_pos = 8192;
+    try t.expectEqual(@as(?usize, null), nextPrefillIndex(&slots, 3, 2048));
+    slots[2].in_use = false;
+    slots[1].in_use = false;
+    try t.expectEqual(@as(?usize, 3), nextPrefillIndex(&slots, 3, 2048));
+    try t.expectEqual(@as(?usize, null), nextPrefillIndex(&slots, 3, 8192));
+}
+
+// Price only chunks actually serviced while a decoder is ready.
+// One slot owns the learned cap. Decode service ends after two chunk
+// durations (at most 1.5 s) or immediately if the prompt disappears.
+// Prefetched rows inherit the options of their original submission. Only
+// parallelize additional tables when every participant requested it. Keep
+// the expanded row cache and GPU timing options out of this path.
+const TailWorkers = struct {
+    parallel: bool = true,
+    wide: bool = true,
+    dual: bool = true,
+
+    fn include(self: *@This(), s: api.SamplingParams) void {
+        self.parallel = self.parallel and s.hix2_fitq2_engram_parallel and !s.hix2_fitq2_engram_cache;
+        self.wide = self.wide and self.parallel and s.hix2_fitq2_engram_wide;
+        self.dual = self.dual and self.parallel and s.hix2_fitq2_engram_dual;
+    }
+
+    fn install(self: @This(), flags: anytype) void {
+        flags.parallel = self.parallel;
+        flags.wide = self.wide;
+        flags.dual = self.dual;
+    }
+};
+
+test "FITQ2 mixed and shared tail worker settings require unanimous opt in" {
+    const all: api.SamplingParams = .{ .hix2_fitq2_engram_parallel = true, .hix2_fitq2_engram_wide = true, .hix2_fitq2_engram_dual = true };
+    var cached = all;
+    cached.hix2_fitq2_engram_cache = true;
+    for ([_]api.SamplingParams{ .{}, cached }) |off| {
+        for (0..4) |at| {
+            var options: TailWorkers = .{};
+            for (0..4) |i| options.include(if (i == at) off else all);
+            try std.testing.expect(!options.parallel and !options.wide and !options.dual);
+        }
+    }
+    var options: TailWorkers = .{};
+    options.include(all);
+    var rn: ds41_runner.Runner = undefined;
+    rn.pf_options = .{};
+    options.install(&rn.pf_options);
+    try std.testing.expect(rn.pf_options.parallel and rn.pf_options.wide and rn.pf_options.dual);
+    try std.testing.expect(!rn.pf_options.expanded and !rn.pf_options.early and !rn.pf_options.fences);
+    options.include(.{ .hix2_fitq2_engram_parallel = true });
+    try std.testing.expect(options.parallel and !options.wide and !options.dual);
+}
+
+const MixedBudget = struct {
+    cap: usize = 1024,
+
+    fn rows(self: MixedBudget, remaining: usize) usize {
+        // Preserve the complete 2688-row causal suffix. Full layers cost more.
+        if (remaining <= 2688) return @min(remaining, 896);
+        const prefix = remaining - 2688;
+        if (prefix < 256) return 896;
+        if (prefix > self.cap and prefix - self.cap < 256) return prefix - 256;
+        return @min(self.cap, prefix);
+    }
+
+    // Repeated 512-row prefixes re-stage most of the same weights as 1024.
+    // Increase the batch on spare capacity and hold the 1024 floor for small
+    // overruns. Back off for latency well above one second.
+    fn observeFloor(self: *MixedBudget, n: usize, ns: i96, prefix: bool) i96 {
+        if (ns <= 0) return 0;
+        if (prefix and n == self.cap) {
+            if (ns < 880_000_000) {
+                self.cap = @min(n + 128, 2048);
+            } else if (ns > 970_000_000) {
+                const floor: usize = if (ns > 1_200_000_000) 512 else @min(n, 1024);
+                self.cap = @max(floor, n - 128);
+            }
+        }
+        return 2 * @min(ns, 750_000_000);
+    }
+
+    fn observe(self: *MixedBudget, n: usize, ns: i96, prefix: bool) i96 {
+        if (ns <= 0) return 0;
+        if (prefix and n == self.cap) {
+            // Aim for 700 ms, reserving time for the following decode.
+            const estimate = @divTrunc(@as(i96, @intCast(n)) * 700_000_000, ns);
+            const bounded: usize = @intCast(std.math.clamp(estimate, 512, 2048));
+            self.cap = std.math.clamp(std.mem.alignBackward(usize, bounded + 64, 128), n - 256, n + 256);
+        }
+        return 2 * @min(ns, 750_000_000);
+    }
+};
+
+test "FITQ2 mixed service caps chunk changes and decode time" {
+    const t = std.testing;
+    var b: MixedBudget = .{};
+    try t.expectEqual(@as(i96, 1_500_000_000), b.observe(1024, 2_000_000_000, true));
+    try t.expectEqual(@as(usize, 768), b.cap);
+    _ = b.observe(768, 100_000_000, true);
+    try t.expectEqual(@as(usize, 1024), b.cap);
+    _ = b.observe(1024, 200_000_000, false);
+    _ = b.observe(256, 150_000_000, true);
+    try t.expectEqual(@as(usize, 1024), b.cap);
+    try t.expectEqual(@as(i96, 0), b.observe(1024, 0, true));
+    try t.expectEqual(@as(i96, 1_500_000_000), b.observeFloor(1024, 918_664_000, true));
+    try t.expectEqual(@as(usize, 1024), b.cap);
+    _ = b.observeFloor(1024, 870_000_000, true);
+    try t.expectEqual(@as(usize, 1152), b.cap);
+    _ = b.observeFloor(1152, 1_050_000_000, true);
+    _ = b.observeFloor(1024, 1_050_000_000, true);
+    try t.expectEqual(@as(usize, 1024), b.cap);
+    _ = b.observeFloor(1024, 1_250_000_000, true);
+    try t.expectEqual(@as(usize, 896), b.cap);
+    _ = b.observeFloor(896, 1_250_000_000, false);
+    try t.expectEqual(@as(usize, 896), b.cap);
+}
+
+test "FITQ2 mixed prompt always leaves a full suffix and makes progress" {
+    var b: MixedBudget = .{ .cap = 512 };
+    while (b.cap <= 2048) : (b.cap += 128) {
+        for (1..9000) |len| {
+            var rem = len;
+            var full: usize = 0;
+            while (rem != 0) {
+                const n = b.rows(rem);
+                try std.testing.expect(n > 0 and n <= rem and n <= 2048);
+                rem -= n;
+                if (rem < 2688) full += n;
+            }
+            try std.testing.expect(full >= @min(2688, len));
+        }
+    }
+}
+
 pub const DeepSeek41Engine = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -796,6 +1335,8 @@ pub const DeepSeek41Engine = struct {
     w: *ds41_weights.DeepSeek41Weights,
     rn: ds41_runner.Runner,
     mtp_rt: ?mtp_mod.MtpRuntime = null,
+    prompt_tail: ?ds41_cfg.PromptTailPlan = null,
+    cone_tail: ?ds41_cfg.PromptTailPlan = null,
     logits_host: []f32,
     draft_logits_host: []f32 = &.{},
     verify_logits_host: []f32 = &.{},
@@ -810,6 +1351,8 @@ pub const DeepSeek41Engine = struct {
     tick: u64 = 1,
     pf_cursor: usize = 0,
     rr_cursor: usize = 0,
+    joint_reported: bool = false,
+    widest_reported: usize = 0,
     last_step_was_prefill: bool = false,
     mtp_prof: bool = false,
     eos: backend_mod.EosSet = .{},
@@ -900,6 +1443,7 @@ pub const DeepSeek41Engine = struct {
             .fitq2_stage_prefill = cfg.fitq2_stage_prefill,
             .expert_profile = cfg.expert_profile,
             .expert_profile_save = cfg.expert_profile_save,
+            .fitq2_bank_budget_bytes = cfg.fitq2_bank_budget_bytes,
         };
         var shared_embed_opt: ?ds41_weights.SharedHostEmbed = null;
         errdefer if (shared_embed_opt) |*she| she.deinit(device);
@@ -1070,7 +1614,16 @@ pub const DeepSeek41Engine = struct {
             .auto => cfg.kv_i8,
         };
         const eff_kv_mode: kv_pager.KvCacheMode = if (eff_kv_rkv) cfg.kv_mode else if (eff_kv_i8) .int8_per32 else .fp16;
+        var joint24 = cfg.fitq2_request_depth and tp_world == 4 and w_ranks[0].quant_mode == .fitq2 and
+            mc.num_experts_per_tok == 6 and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT24") orelse "0");
+        if (joint24) {
+            for (dev_indices[0..tp_world]) |dev| {
+                if (device.gfxTarget(dev) != hal.parseGfxTarget("gfx1030")) joint24 = false;
+            }
+        }
         const rcfg = ds41_runner.RunnerConfig{
+            .fitq2_index_scratch = ds41_runner.fitq2IndexScratch(&mc, tp_world, w_ranks[0].quant_mode == .fitq2, backend_kind == .kfd_aql and device.gfxTarget(dev_indices[0]) == hal.parseGfxTarget("gfx1030"), eff_kv_ring, eff_kv_i8),
+            .min_verify_logits_cap = if (joint24) 24 else if (cfg.fitq2_request_depth and tp_world == 4 and w_ranks[0].quant_mode == .fitq2 and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT16") orelse "0")) 16 else 1,
             .max_seq_len = cfg.max_seq_len,
             .max_chunk = cfg.max_chunk,
             .prefill_span = cfg.prefill_span,
@@ -1104,6 +1657,15 @@ pub const DeepSeek41Engine = struct {
                 defer allocator.free(id.checkpoint_fingerprint);
                 expert_profile_rec = try expert_profile_mod.ExpertProfile.initForCheckpoint(allocator, id, @intCast(tp_world));
             }
+        }
+        if (rcfg.fitq2_index_scratch) {
+            // Do not silently fall back to f16 scoring after budgeting a smaller arena.
+            for (rn.ranks) |rk| {
+                if (rk.arch_spec_v.id != .gfx1030 or rk.dense_fitq2 == null or rk.w.fitq2_pager == null or
+                    !rk.use_i8_idx or rk.q_idx_i8_va == 0 or rk.q_idx_sc_va == 0 or
+                    rk.k.indexer_quant_i8 == null) return error.Fitq2IndexScratchUnsupported;
+            }
+            std.debug.print("[fitq2-index-scratch] ranks={d} rows={d} persistent=i8\n", .{ rn.ranks.len, rcfg.max_chunk + 8 });
         }
 
         var mtp_rt_opt: ?mtp_mod.MtpRuntime = null;
@@ -1163,6 +1725,9 @@ pub const DeepSeek41Engine = struct {
                 w_ranks[0].tp_plan.head_vocab_local,
             );
             mtp_rt_opt.?.setRdnaMode(backend_kind != .metal and backend_kind != .cpu);
+            if (cfg.fitq2_request_depth and cfg.mtp_steps != .auto and util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_trim_draft_score) orelse "0")) {
+                mtp_rt_opt.?.greedy_score_limit = @backingInt(cfg.mtp_steps);
+            }
             mtp_rt_opt.?.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode and (backend_kind != .metal and backend_kind != .cpu);
         }
 
@@ -1223,6 +1788,16 @@ pub const DeepSeek41Engine = struct {
             !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
         else
             false;
+        const draft_block = if (mtp_rt_opt) |*mr| mr.mw.block_size else 0;
+        const prompt_tail = if (cfg.fitq2_request_depth and backend_kind == .kfd_aql and w_ranks[0].quant_mode == .fitq2 and
+            rcfg.kv_resident_tokens == 0 and
+            util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_PROMPT_TAIL") orelse "0"))
+            ds41_cfg.PromptTailPlan.forModel(&w_ranks[0].mc, draft_block)
+        else
+            null;
+        if (prompt_tail) |plan| {
+            try out_log.print("[dsv41-prefill] FITQ2 prompt-tail begins after {d} prefix layers, full tail >= {d} tokens\n", .{ plan.prefix_layers, plan.full_tail_rows });
+        }
         eng.* = .{
             .allocator = allocator,
             .device = device,
@@ -1231,6 +1806,16 @@ pub const DeepSeek41Engine = struct {
             .w = &w_ranks[0],
             .rn = rn,
             .mtp_rt = mtp_rt_opt,
+            .prompt_tail = prompt_tail,
+            .cone_tail = if (prompt_tail) |plan| plan.cone(
+                device.gfxTarget(dev_indices[0]) == hal.parseGfxTarget("gfx1030") and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_TAIL_CONE") orelse "0"),
+                w_ranks.len,
+                rcfg.max_chunk,
+                0,
+                w_ranks[0].mc.num_hidden_layers,
+                w_ranks[0].mc.sliding_window_size,
+                draft_block,
+            ) else null,
             .logits_host = logits_host,
             .draft_logits_host = draft_logits_host,
             .verify_logits_host = verify_logits_host,
@@ -1240,7 +1825,7 @@ pub const DeepSeek41Engine = struct {
             .disk_paths = disk_paths,
             .slots = slots,
             .host_prefix_cache = .{
-                .max_bytes = if (eff_kv_ring > 0) 0 else if (cfg.host_prefix_cache_max_bytes > 0) cfg.host_prefix_cache_max_bytes else autoHostPrefixCacheBudgetBytes(readEffectiveLinuxMemAvailableBytes()),
+                .max_bytes = if (cfg.fitq2_request_depth or eff_kv_ring > 0) 0 else if (cfg.host_prefix_cache_max_bytes > 0) cfg.host_prefix_cache_max_bytes else autoHostPrefixCacheBudgetBytes(readEffectiveLinuxMemAvailableBytes()),
             },
         };
         if (backend_kind != .metal and backend_kind != .cpu) {
@@ -1313,6 +1898,7 @@ pub const DeepSeek41Engine = struct {
         for (self.slots) |*sl| {
             for (sl.pending_ckpts.items) |*ck| ck.deinit(self.allocator);
             sl.pending_ckpts.deinit(self.allocator);
+            if (sl.held_tail) |*held| held.release(self.device);
             for (&sl.mtp_kv_peers) |*pk| {
                 if (pk.*) |*mk| mk.deinit(self.device);
             }
@@ -1378,8 +1964,12 @@ pub const DeepSeek41Engine = struct {
         }
         for (self.slots) |*sl| {
             if (sl.in_use and sl.req_id == req_id) {
+                // An in-flight hint can refer to this window. Drain before reuse.
+                if (sl.sampling.hix2_fitq2_round_hint and self.rn.ranks.len == 4) self.rn.cancelPrefetchEngram();
                 sl.in_use = false;
                 sl.pending_first_tok = null;
+                if (sl.held_tail) |*held| held.release(self.device);
+                sl.held_tail = null;
                 sl.processed_pos = 0; // Invalidate prefix cache when cancelled mid-flight
                 sl.mtp_window_valid_from = 0;
                 self.clearSlotPendingCkpts(sl);
@@ -1594,6 +2184,8 @@ pub const DeepSeek41Engine = struct {
             sl.in_use = true;
             sl.req_id = wr.req_id;
             sl.sampling = wr.sampling;
+            sl.mixed = .{};
+            sl.resume_prefill_ns = 0;
             sl.eos_token_id = wr.eos_token_id;
             sl.orig_prompt_len = wr.prompt_tokens.len;
             sl.generated_count = 0;
@@ -1764,8 +2356,8 @@ pub const DeepSeek41Engine = struct {
         const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
         const max_k_avail: usize = @min(rem_gen -| 1, rem_ctx -| 1);
         if (max_k_avail == 0) return false;
-        if (self.cfg.mtp_steps != .auto) {
-            return @min(mr.mw.block_size, @as(u32, @backingInt(self.cfg.mtp_steps))) >= 1;
+        if (fixedDraftDepth(self.cfg, sl.sampling)) |depth| {
+            return @min(mr.mw.block_size, depth) >= 1;
         }
         if (sl.spec_sched.selectK(active_dec) > 0) return true;
         if (active_dec <= 2 and sl.spec_sched.max_draft > 0) {
@@ -1775,7 +2367,383 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
+    // Pack bounded greedy verification segments without crossing slot boundaries.
+    // Leave adaptive schedules, stochastic requests and other topologies alone.
+    fn stepJointVerify(self: *DeepSeek41Engine, active: u32) !bool {
+        if (!self.cfg.fitq2_request_depth or active < 2 or self.rn.ranks.len != 4) return false;
+        const mr = if (self.mtp_rt) |*m| m else return false;
+        const max_rows = @min(24, self.rn.rcfg.min_verify_logits_cap, self.cfg.max_chunk);
+        var wide = max_rows > 8;
+        var full = max_rows == 24;
+        var needs_full = false;
+        const Segment = struct { idx: usize, off: usize, cap: usize, width: usize = 0 };
+        var segs: [4]Segment = undefined;
+        var n: usize = 0;
+        var reserved: usize = 0;
+        var options: Fitq2BatchOptions = .{};
+        const count = self.slots.len;
+        for (0..count) |delta| {
+            const idx = (self.rr_cursor + delta) % count;
+            const sl = &self.slots[idx];
+            if (!slotReadyToDecode(sl)) continue;
+            const s = sl.sampling;
+            if (!s.hix2_fitq2_joint or !util.sampling.isGreedy(s) or !self.slotWillMtpVerify(sl, active) or
+                s.hix2_fitq2_pipelined_copy or s.hix2_fitq2_defer_engram or s.hix2_fitq2_profile_copy or
+                (s.hix2_fitq2_stage_min_uses orelse 1) != 1 or !s.hix2_fitq2_adaptive_loan) break;
+            const depth = fixedDraftDepth(self.cfg, s) orelse break;
+            const allow_full = full and s.hix2_fitq2_joint24 and !s.hix2_fitq2_frequency and !s.hix2_fitq2_resident_first;
+            if (depth == 0 or depth > 5 or ((depth > 3 or needs_full) and !allow_full)) break;
+            const rem_gen: usize = if (s.max_tokens > 0) s.max_tokens -| sl.generated_count else std.math.maxInt(usize);
+            const rem_ctx: usize = self.cfg.max_seq_len -| (sl.processed_pos + 1);
+            const cap: usize = @min(rem_gen -| 1, rem_ctx -| 1, mr.mw.block_size, depth);
+            const limit = if (allow_full) max_rows else if (wide and s.hix2_fitq2_joint16) @min(16, max_rows) else @min(8, self.rn.verify_logits_cap, self.cfg.max_chunk);
+            if (cap == 0 or reserved + 1 + cap > limit) break;
+            full = allow_full;
+            needs_full = needs_full or depth > 3;
+            wide = wide and (allow_full or s.hix2_fitq2_joint16);
+            segs[n] = .{ .idx = idx, .off = 0, .cap = cap };
+            options.include(s);
+            n += 1;
+            reserved += cap + 1;
+            if (n == segs.len) break;
+        }
+        if (n < 2) return false;
+        const floor_pct = if (full and options.vary_depth and needs_full) options.score_floor orelse 0 else 0;
+        if (full and options.vary_depth and floor_pct == 0) {
+            for (segs[0..n]) |*seg| {
+                const schedule = &self.slots[seg.idx].spec_sched;
+                seg.cap = jointDraftCap(seg.cap, schedule.verify_steps, schedule.ema_accept);
+            }
+        }
+        // One graph shape per batch. Cap by the largest segment so no slot
+        // loses candidates when requests have different remaining budgets.
+        const old_limit = mr.greedy_score_limit;
+        const old_prefix = mr.joint_lm_prefix;
+        defer mr.greedy_score_limit = old_limit;
+        defer mr.joint_lm_prefix = old_prefix;
+        if (options.score_prefix) {
+            var limit: u32 = 1;
+            for (segs[0..n]) |seg| limit = @max(limit, @as(u32, @intCast(seg.cap)));
+            mr.greedy_score_limit = if (old_limit == 0) limit else @min(limit, old_limit);
+            mr.joint_lm_prefix = true;
+        }
+        // Borrow the phase signals only during an explicit four-slot trace.
+        // Every draft finishes before the verifier, and every rank is drained
+        // before the same signals can be used for a different kernel.
+        var trace: ?*FitqTrace = null;
+        defer if (trace) |t| self.allocator.destroy(t);
+        if (n == 4 and options.joint_profile and self.rn.ranks.len == 4 and mr.peers.len == 3 and
+            self.rn.prof_decode_remaining != 0 and self.w.quant_mode == .fitq2 and !self.rn.is_metal and
+            util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_TRACE_KERNELS") orelse "0"))
+        {
+            if (self.rn.prof_phases or self.rn.prof_prefill or self.rn.device.vtable.setQueueKernelTrace == null or
+                self.rn.device.vtable.replayGraphPhases == null) return error.InvalidTraceConfig;
+            trace = try self.allocator.create(FitqTrace);
+            try trace.?.init(self.rn.prof_decode_remaining, self.rn.prof_ts_sigs, self.rn.prof_other_rank_sigs);
+        }
+        const stats = options.draft_stats;
+        const t0 = if (stats) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
+        const mla_before = self.rn.joint_mla_calls;
+        var rollback_ns: i128 = 0;
+        var seed_ns: i128 = 0;
+        var kept: usize = 0;
+
+        var refs: [24]ds41_runner.BatchSlotRef = undefined;
+        var tokens: [24]u32 = undefined;
+        var greedy: [24]u32 = undefined;
+        var used: usize = 0;
+        var peer_emb: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var peer_head: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        const peers = mr.peers.len;
+        for (0..peers) |pi| {
+            peer_emb[pi] = self.w_ranks[pi + 1].embed_va;
+            peer_head[pi] = self.w_ranks[pi + 1].head_va;
+        }
+        const use_batch = mr.batch_enabled and options.draft_batch and !options.score_prefix and full and
+            (n == 2 or n == 4 or (n == 3 and options.draft_three)) and self.w.quant_mode == .fitq2 and peers == 3 and mr.mw.block_size == 5 and
+            (mr.greedy_score_limit == 0 or mr.greedy_score_limit >= 5);
+        const check_batch = use_batch and options.check_draft_batch and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_CHECK_DRAFT_BATCH") orelse "0");
+        if (trace != null and (!use_batch or check_batch or options.mask_copy)) return error.InvalidTraceConfig;
+        // Only relax the confidence floor for a trailing stream with the
+        // same generation budget. Every added candidate is target-verified.
+        var lead: usize = 0;
+        var balance = options.drain and floor_pct == 25 and self.rn.ranks.len == 4 and full and
+            util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_DRAIN") orelse "0");
+        if (balance) for (segs[0..n]) |seg| {
+            const sl = &self.slots[seg.idx];
+            if (sl.sampling.max_tokens != self.slots[segs[0].idx].sampling.max_tokens) balance = false;
+            lead = @max(lead, sl.generated_count);
+        };
+        var drafts: [4]mtp_mod.MtpDraftOutput = undefined;
+        if (use_batch) {
+            var inp: mtp_mod.DraftBatch = .{ .n = n, .embeds = undefined, .heads = undefined, .embed_bf16 = self.w.embed_is_bf16, .head_bf16 = self.w.head_is_bf16 };
+            for (0..4) |ri| {
+                inp.embeds[ri] = self.w_ranks[ri].embed_va;
+                inp.heads[ri] = self.w_ranks[ri].head_va;
+            }
+            for (segs[0..n], 0..) |seg, i| {
+                const sl = &self.slots[seg.idx];
+                inp.anchors[i] = sl.history.items[sl.processed_pos];
+                inp.kv[0][i] = &sl.mtp_kv.?;
+                for (0..3) |pi| inp.kv[pi + 1][i] = if (sl.mtp_kv_peers[pi]) |*pk| pk else return error.InvalidDraftWindow;
+            }
+            const bytes = if (check_batch) inp.snapshotSize() else 0;
+            const storage = if (check_batch) try self.allocator.alloc(u8, bytes * 3) else null;
+            defer if (storage) |buf| self.allocator.free(buf);
+            if (storage) |buf| try inp.windows(self.rn.device, buf[0..bytes], false);
+            {
+                mr.fitq_trace = trace;
+                defer mr.fitq_trace = null;
+                drafts = try mr.draftBatch(&inp);
+                if (trace) |t| t.harvest(self.rn.device, self.rn.ranks, "draft", 5);
+            }
+            if (storage) |buf| {
+                const initial = buf[0..bytes];
+                const got = buf[bytes .. 2 * bytes];
+                const ref = buf[2 * bytes ..];
+                try inp.windows(self.rn.device, got, false);
+                try inp.windows(self.rn.device, initial, true);
+                // Change lane order to exercise patching without recapture.
+                var swapped = inp;
+                std.mem.reverse(u32, swapped.anchors[0..n]);
+                for (&swapped.kv) |*rank| std.mem.reverse(*const mtp_mod.MtpKvState, rank[0..n]);
+                const again = try mr.draftBatch(&swapped);
+                try inp.windows(self.rn.device, ref, false);
+                if (!std.mem.eql(u8, got, ref)) return error.DraftReplayWindowMismatch;
+                for (0..n) |i| mtp_mod.DraftBatch.compare(drafts[i], again[n - i - 1]) catch |err| {
+                    std.debug.print("[fitq2-draft-mismatch] reverse n={d} lane={d} token_ids={any}/{any} scores={any}/{any}\n", .{ n, i, drafts[i].tokens[0..5], again[n - i - 1].tokens[0..5], drafts[i].confidences[0..5], again[n - i - 1].confidences[0..5] });
+                    return err;
+                };
+                try inp.windows(self.rn.device, initial, true);
+                for (segs[0..n], 0..) |seg, i| {
+                    const sl = &self.slots[seg.idx];
+                    var kvp: [3]?*mtp_mod.MtpKvState = undefined;
+                    for (0..3) |pi| kvp[pi] = &sl.mtp_kv_peers[pi].?;
+                    const baseline = try mr.draftBlockEx(&sl.mtp_kv.?, &kvp, inp.anchors[i], self.w.embed_va, peer_emb[0..3], self.w.embed_is_bf16, self.w.head_va, peer_head[0..3], self.w.head_is_bf16, sl.sampling, &sl.draft_prng_state, null);
+                    mtp_mod.DraftBatch.compare(baseline, drafts[i]) catch |err| {
+                        std.debug.print("[fitq2-draft-mismatch] serial n={d} lane={d} token_ids={any}/{any} scores={any}/{any}\n", .{ n, i, baseline.tokens[0..5], drafts[i].tokens[0..5], baseline.confidences[0..5], drafts[i].confidences[0..5] });
+                        return err;
+                    };
+                }
+                try inp.windows(self.rn.device, ref, false);
+                if (!std.mem.eql(u8, got, ref)) return error.DraftBatchWindowMismatch;
+                std.debug.print("[fitq2-batch-exact] lanes={d} ids={d} scores={d} bytes={d} reversed=true\n", .{ n, n * 5, n * 5, bytes });
+            }
+        }
+        for (segs[0..n], 0..) |*seg, lane_index| {
+            const sl = &self.slots[seg.idx];
+            var peer_kv: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+            for (0..peers) |pi| peer_kv[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+            const pos = sl.processed_pos;
+            const anchor = sl.history.items[pos];
+            const draft = if (use_batch) drafts[lane_index] else try mr.draftBlockEx(&sl.mtp_kv.?, peer_kv[0..peers], anchor, self.w.embed_va, peer_emb[0..peers], self.w.embed_is_bf16, self.w.head_va, peer_head[0..peers], self.w.head_is_bf16, sl.sampling, &sl.draft_prng_state, null);
+            var k: usize = @min(seg.cap, draft.len);
+            if (k == 0) return error.EmptyJointDraft;
+            const lane_floor = if (balance and lead -| sl.generated_count >= 24) @as(u8, 12) else floor_pct;
+            if (lane_floor != 0) {
+                k = scoredDraftCap(draft.confidences[0..k], lane_floor);
+            } else for (1..k) |di| {
+                if (draft.confidences[di] < -1.5) {
+                    k = di;
+                    break;
+                }
+            }
+            if (stats and full and options.vary_depth and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_LOG_SCORES") orelse "0")) {
+                const count_scores = @min(seg.cap, draft.len);
+                std.debug.print("[fitq2-scores] slot={d} floor={d} scores={any}\n", .{ seg.idx, lane_floor, draft.confidences[0..count_scores] });
+            }
+            seg.off = used;
+            seg.width = k + 1;
+            tokens[used] = anchor;
+            @memcpy(tokens[used + 1 ..][0..k], draft.tokens[0..k]);
+
+            for (0..seg.width) |j| {
+                refs[used + j] = .{
+                    .kv = &sl.kv,
+                    .start_pos = @intCast(pos + j),
+                    .ngram = &sl.ngram,
+                    .verify_rows = if (j == 0) @intCast(seg.width) else 0,
+                };
+            }
+            used += seg.width;
+        }
+        const t1 = if (stats) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
+        {
+            const previous_shard = self.rn.fitq2_joint_shardq;
+            defer self.rn.fitq2_joint_shardq = previous_shard;
+            self.rn.fitq2_joint_shardq = options.shard_query and self.rn.rcfg.min_verify_logits_cap == 24;
+            const previous_grid = self.rn.fitq2_grid24;
+            defer self.rn.fitq2_grid24 = previous_grid;
+            self.rn.fitq2_grid24 = options.grid24 and self.rn.rcfg.min_verify_logits_cap == 24;
+            const previous_head = self.rn.fitq2_head24;
+            defer self.rn.fitq2_head24 = previous_head;
+            self.rn.fitq2_head24 = options.head24 and self.rn.rcfg.min_verify_logits_cap == 24;
+            const previous_mla_check = self.rn.joint_mla_check;
+            defer self.rn.joint_mla_check = previous_mla_check;
+            self.rn.joint_mla_check = previous_mla_check and options.check_joint_mla;
+            const old_rope_batch = self.rn.fitq2_rope_batch;
+            defer self.rn.fitq2_rope_batch = old_rope_batch;
+            self.rn.fitq2_rope_batch = old_rope_batch and options.rope_batch;
+            const previous_mla = self.rn.fitq2_joint_mla;
+            const previous_gate_norm = self.rn.fitq2_gate_norm;
+            defer self.rn.fitq2_gate_norm = previous_gate_norm;
+            self.rn.fitq2_gate_norm = options.gate_norm and self.rn.ranks.len == 4 and self.w.quant_mode == .fitq2;
+            const previous_limit_gate = self.rn.fitq2_limit_gate;
+            defer self.rn.fitq2_limit_gate = previous_limit_gate;
+            self.rn.fitq2_limit_gate = options.limit_gate and self.rn.ranks.len == 4 and self.w.quant_mode == .fitq2;
+            defer self.rn.fitq2_joint_mla = previous_mla;
+            self.rn.fitq2_joint_mla = previous_mla and options.joint_mla and n >= 2 and n <= 4;
+            const previous_group = self.rn.fitq2_group_index;
+            defer self.rn.fitq2_group_index = previous_group;
+            self.rn.fitq2_group_index = options.group_index and self.rn.fitq2_joint_shardq and self.rn.fitq2_group_index_supported;
+            const old_check = self.rn.fitq2_check_index;
+            defer self.rn.fitq2_check_index = old_check;
+            self.rn.fitq2_check_index = options.check_index and self.rn.fitq2_group_index and n == 4 and
+                self.rn.fitq2_index_checks < 3;
+            if (self.rn.fitq2_check_index) self.rn.fitq2_index_checks += 1;
+            const previous = self.rn.fitq2_joint_profile;
+            defer self.rn.fitq2_joint_profile = previous;
+            self.rn.fitq2_joint_profile = options.joint_profile and n == 4;
+            const adaptive = self.rn.fitq2_adaptive_loan;
+            const compact = self.rn.fitq2_compact_groups;
+            const expert48 = self.rn.fitq2_expert48;
+            const tile = self.rn.fitq2_tile_verify;
+            const plain8 = self.rn.fitq2_plain8;
+            const reuse8 = self.rn.fitq2_reuse8;
+            const row_select = self.rn.fitq2_row_select;
+            const byte_cache = self.rn.fitq2_byte_cache;
+            const mask_copy = self.rn.fitq2_mask_copy;
+            const pair_issue = self.rn.fitq2_pair_issue;
+            const copy_blocks = self.rn.fitq2_copy_blocks;
+            defer self.rn.fitq2_mask_copy = mask_copy;
+            defer self.rn.fitq2_pair_issue = pair_issue;
+            defer self.rn.fitq2_copy_blocks = copy_blocks;
+            const gate_first = self.rn.fitq2_gate_first;
+            const resident_first = self.rn.fitq2_resident_first;
+            const frequency = self.rn.fitq2_frequency;
+            const host = self.rn.fitq2_host_reduce;
+            defer self.rn.fitq2_adaptive_loan = adaptive;
+            defer self.rn.fitq2_compact_groups = compact;
+            defer self.rn.fitq2_expert48 = expert48;
+            defer self.rn.fitq2_tile_verify = tile;
+            defer self.rn.fitq2_plain8 = plain8;
+            defer self.rn.fitq2_reuse8 = reuse8;
+            defer self.rn.fitq2_row_select = row_select;
+            defer self.rn.fitq2_byte_cache = byte_cache;
+            defer self.rn.fitq2_gate_first = gate_first;
+            defer self.rn.fitq2_resident_first = resident_first;
+            defer self.rn.fitq2_frequency = frequency;
+            defer self.rn.fitq2_host_reduce = host;
+            self.rn.fitq2_adaptive_loan = true;
+            const previous_keep = self.rn.fitq2_preserve_hot;
+            defer self.rn.fitq2_preserve_hot = previous_keep;
+            if (n == 3 and self.rn.ranks.len == 4 and !options.frequency) {
+                for (self.slots) |*sl| {
+                    if (sl.in_use and sl.processed_pos < sl.orig_prompt_len and sl.sampling.hix2_fitq2_mixed_budget and
+                        sl.sampling.hix2_fitq2_preserve_hot and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_KEEP_HOT") orelse "0"))
+                    {
+                        self.rn.fitq2_preserve_hot = true;
+                        break;
+                    }
+                }
+            }
+            if (self.rn.fitq2_preserve_hot) self.rn.fitq2_preserved = @splat(0);
+            defer if (self.rn.fitq2_preserve_hot) {
+                const masks = self.rn.fitq2_preserved;
+                std.debug.print("[fitq2-keep-hot] layers={d},{d},{d},{d}\n", .{ @popCount(masks[0]), @popCount(masks[1]), @popCount(masks[2]), @popCount(masks[3]) });
+            };
+            self.rn.fitq2_compact_groups = options.compact;
+            self.rn.fitq2_expert48 = options.expert48;
+            self.rn.fitq2_tile_verify = options.tile;
+            self.rn.fitq2_plain8 = options.plain8;
+            self.rn.fitq2_reuse8 = options.reuse8;
+            self.rn.fitq2_row_select = options.row_select;
+            self.rn.fitq2_byte_cache = options.byte_cache;
+            self.rn.fitq2_mask_copy = options.mask_copy;
+            self.rn.fitq2_pair_issue = options.pair_issue;
+            self.rn.fitq2_copy_blocks = options.copy_blocks orelse 16;
+            self.rn.fitq2_gate_first = options.gate_first;
+            self.rn.fitq2_resident_first = options.resident_first;
+            self.rn.fitq2_frequency = options.frequency;
+            if (self.rn.fitq2_decode_tp_group != null) self.rn.fitq2_host_reduce = options.host;
+            self.rn.fitq_trace = trace;
+            defer self.rn.fitq_trace = null;
+            try self.rn.forwardBatchStep(refs[0..used], tokens[0..used], greedy[0..used], true);
+            if (!self.joint_reported or used > self.widest_reported) {
+                self.widest_reported = used;
+                std.debug.print("[fitq2-joint] verified {d} sequences in {d} rows\n", .{ n, used });
+                self.joint_reported = true;
+            }
+        }
+
+        const t2 = if (stats) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
+        for (segs[0..n]) |seg| {
+            const sl = &self.slots[seg.idx];
+            const pos = sl.processed_pos;
+            const k = seg.width - 1;
+            const proposed = tokens[seg.off + 1 ..][0..k];
+            const target = greedy[seg.off..][0..seg.width];
+            var accepted: usize = 0;
+            while (accepted < k and target[accepted] == proposed[accepted]) : (accepted += 1) {}
+            if (stats and full and options.vary_depth) std.debug.print("[fitq2-vary] slot={d} steps={d} ema={d:.4} cap={d} proposed={d} accepted={d}\n", .{ seg.idx, sl.spec_sched.verify_steps, sl.spec_sched.ema_accept, seg.cap, k, accepted });
+            const trim = self.stopTrimAcceptedCount(sl, pos, proposed[0..accepted]);
+            const keep = trim.keep_acc;
+            sl.spec_sched.observe(@intCast(accepted), @intCast(k));
+            self.total_mtp_drafted += k;
+            self.total_mtp_accepted += accepted;
+            self.total_mtp_verify_steps += 1;
+            self.total_decode_steps += keep + 1;
+            kept += keep;
+            if (keep < k) {
+                const roll_start = if (stats) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
+                try self.rn.restoreVerifyBackup(&sl.kv, @intCast(pos), @intCast(keep), @intCast(k));
+                sl.ngram.truncate(pos + keep + 1);
+                if (stats) rollback_ns += roll_start.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds;
+            }
+            const mk = &sl.mtp_kv.?;
+            var peer_kv: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+            var taps: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            for (0..peers) |pi| peer_kv[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+            for (0..peers + 1) |ri| taps[ri] = self.rn.rank_dspark_taps_va[ri] + @as(u64, seg.off) * mk.taps_elems * 4;
+            const seed_start = if (stats) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
+            try mr.seedFromTapsEx(mk, peer_kv[0..peers], taps[0 .. peers + 1], @intCast(keep + 1), @intCast(pos));
+            if (stats) seed_ns += seed_start.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds;
+            sl.processed_pos = pos + keep + 1;
+            for (0..accepted) |j| {
+                if (try self.emitSlotToken(sl, proposed[j], pos + j + 1)) break;
+            }
+            if (sl.in_use and !trim.stopped_in_drafts) _ = try self.emitSlotToken(sl, target[accepted], pos + accepted + 1);
+        }
+        if (stats) {
+            const t3 = std.Io.Timestamp.now(self.rn.io, .awake);
+            std.debug.print("[joint-time] n={d} rows={d} kept={d} prefix={} limit={d} draft_us={d} verify_us={d} restore_us={d} seed_us={d} turn_us={d} mla_calls={d} batch_drafts={d}\n", .{ n, used, kept, options.score_prefix, mr.greedy_score_limit, @divTrunc(t0.durationTo(t1).nanoseconds, 1000), @divTrunc(t1.durationTo(t2).nanoseconds, 1000), @divTrunc(rollback_ns, 1000), @divTrunc(seed_ns, 1000), @divTrunc(t0.durationTo(t3).nanoseconds, 1000), self.rn.joint_mla_calls -% mla_before, if (use_batch) n else 0 });
+        }
+        self.rr_cursor = (segs[n - 1].idx + 1) % count;
+        return true;
+    }
+
+    // Diagnostic readback is synchronous and excluded from timing trials.
+    // Inspect only live seed buffers. The backup region contains unused rows.
+    fn traceDraftSeed(self: *DeepSeek41Engine, state: *const mtp_mod.MtpKvState, rank: usize, token_offset: usize) !void {
+        if (!state.has_seeded or state.window_cap != 128 or state.head_dim == 0 or state.head_dim > 1024 or state.taps_elems != 15360)
+            return error.UnexpectedDraftShape;
+        const buf = state.arena.buf;
+        const window_bytes = 128 * @as(usize, state.head_dim) * 2;
+        const temp = try self.allocator.alloc(u8, @max(window_bytes, 15360 * 2));
+        defer self.allocator.free(temp);
+        var sig: [4]u64 = undefined;
+        for (0..4) |i| {
+            const va = if (i < 3) state.window_vas[i] else state.last_main_hidden_va;
+            const n = if (i < 3) window_bytes else 15360 * 2;
+            if (va < buf.va or va - buf.va > buf.size or n > buf.size - (va - buf.va)) return error.InvalidDraftRange;
+            try self.device.copyD2H(temp[0..n], buf, @intCast(va - buf.va));
+            sig[i] = std.hash.Wyhash.hash(0, temp[0..n]);
+        }
+        std.debug.print("[fitq2-draft-seed] offset={d} rank={d} pos={d} s0={x} s1={x} s2={x} last={x}\n", .{ token_offset, rank, state.next_main_pos, sig[0], sig[1], sig[2], sig[3] });
+    }
+
     fn stepDecodeTurn(self: *DeepSeek41Engine) !bool {
+        if (self.cfg.fitq2_request_depth) return self.stepDecodeTurnTp4();
         const n = self.slots.len;
         const active_dec = self.activeDecodeCount();
         for (0..n) |off| {
@@ -2037,6 +3005,426 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
+    fn stepDecodeTurnTp4(self: *DeepSeek41Engine) !bool {
+        const n = self.slots.len;
+        const active_dec = self.activeDecodeCount();
+        if (try self.stepJointVerify(active_dec)) return true;
+        for (0..n) |off| {
+            const idx = (self.rr_cursor + off) % n;
+            const sl = &self.slots[idx];
+            if (!slotReadyToDecode(sl)) continue;
+
+            const p_pos = sl.processed_pos;
+            const anchor_tok = sl.history.items[p_pos];
+
+            if (self.mtp_rt) |*mr| {
+                if (sl.mtp_kv) |*mk| {
+                    if (mk.has_seeded) {
+                        const rem_gen: usize = if (sl.sampling.max_tokens > 0)
+                            (sl.sampling.max_tokens -| sl.generated_count)
+                        else
+                            std.math.maxInt(usize);
+                        const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
+                        const max_k_avail: usize = @min(rem_gen -| 1, rem_ctx -| 1);
+                        const want_k: u32 = if (fixedDraftDepth(self.cfg, sl.sampling)) |depth|
+                            @min(mr.mw.block_size, depth)
+                        else
+                            @min(mr.mw.block_size, sl.spec_sched.stepSelectK(active_dec));
+                        const cap_k: usize = @min(max_k_avail, want_k);
+
+                        if (cap_k >= 1) {
+                            const greedy_req = util.sampling.isGreedy(sl.sampling);
+                            const t_mtp0 = std.Io.Timestamp.now(self.rn.io, .awake);
+                            var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                            var peer_emb_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                            var peer_head_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                            const n_ep_peers = mr.peers.len;
+                            for (0..n_ep_peers) |pi| {
+                                peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+                                peer_emb_vas[pi] = self.w_ranks[pi + 1].embed_va;
+                                peer_head_vas[pi] = self.w_ranks[pi + 1].head_va;
+                            }
+                            const trace = self.w.quant_mode == .fitq2 and greedy_req and n_ep_peers == 3 and
+                                self.rn.ranks.len == 4 and mr.mw.stages.len == 3 and p_pos >= sl.orig_prompt_len and p_pos - sl.orig_prompt_len < 96 and
+                                sl.sampling.hix2_fitq2_draft_stats and sl.sampling.hix2_fitq2_narrow_index and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_SEED_TRACE") orelse "0");
+                            if (trace) {
+                                try self.traceDraftSeed(mk, 0, p_pos - sl.orig_prompt_len);
+                                for (0..3) |pi| try self.traceDraftSeed(peer_kv_ptrs[pi] orelse return error.MissingDraftPeer, pi + 1, p_pos - sl.orig_prompt_len);
+                            }
+                            var draft_out = try mr.draftBlockEx(
+                                mk,
+                                peer_kv_ptrs[0..n_ep_peers],
+                                anchor_tok,
+                                self.w.embed_va,
+                                peer_emb_vas[0..n_ep_peers],
+                                self.w.embed_is_bf16,
+                                self.w.head_va,
+                                peer_head_vas[0..n_ep_peers],
+                                self.w.head_is_bf16,
+                                sl.sampling,
+                                &sl.draft_prng_state,
+                                if (greedy_req) null else self.draft_logits_host,
+                            );
+                            const t_mtp1 = std.Io.Timestamp.now(self.rn.io, .awake);
+                            var eff_k: usize = @min(cap_k, draft_out.len);
+                            // Confidence-gated cutoff (keep >= 1 token so the speculative step always advances).
+                            for (1..eff_k) |di| {
+                                if (draft_out.confidences[di] < -1.5) {
+                                    eff_k = di;
+                                    break;
+                                }
+                            }
+
+                            const target_rows = @min(self.rn.verify_logits_cap, sl.kv.max_verify_tokens, sl.kv.window_cap, self.cfg.max_chunk);
+                            if (sixthEligible(sl.sampling, self.cfg.fitq2_request_depth and self.w.quant_mode == .fitq2, self.rn.ranks.len, active_dec, max_k_avail, eff_k, target_rows)) {
+                                if (lookupSixth(sl.history.items[0 .. p_pos + 1], draft_out.tokens[0..5])) |next| {
+                                    draft_out.tokens[5] = next;
+                                    eff_k = 6;
+                                }
+                            }
+                            var verify_toks: [mtp_mod.MAX_DRAFT_BLOCK + 1]u32 = undefined;
+                            var verify_argmax: [mtp_mod.MAX_DRAFT_BLOCK + 1]u32 = undefined;
+                            verify_toks[0] = anchor_tok;
+                            @memcpy(verify_toks[1 .. 1 + eff_k], draft_out.tokens[0..eff_k]);
+
+                            const vocab_sz = self.w.mc.vocab_size;
+                            const m_ver = eff_k + 1;
+                            if (self.cfg.fitq2_request_depth and sl.sampling.hix2_fitq2_profile_copy and
+                                sl.generated_count == 1 and self.rn.prof_ts_sigs.len != 0)
+                            {
+                                self.rn.prof_decode_remaining = 16;
+                            }
+                            const profile_verify = self.rn.sampleDecode(m_ver, @intCast(p_pos));
+                            {
+                                const min_uses = self.rn.fitq2_stage_min_uses;
+                                const pipelined = self.rn.fitq2_pipelined_copy;
+                                const adaptive = self.rn.fitq2_adaptive_loan;
+                                const host_reduce = self.rn.fitq2_host_reduce;
+                                const tile_verify = self.rn.fitq2_tile_verify;
+                                const grid24 = self.rn.fitq2_grid24;
+                                defer self.rn.fitq2_grid24 = grid24;
+                                const plain8 = self.rn.fitq2_plain8;
+                                const reuse8 = self.rn.fitq2_reuse8;
+                                const row_select = self.rn.fitq2_row_select;
+                                const byte_cache = self.rn.fitq2_byte_cache;
+                                const mask_copy = self.rn.fitq2_mask_copy;
+                                const pair_issue = self.rn.fitq2_pair_issue;
+                                const copy_blocks = self.rn.fitq2_copy_blocks;
+                                defer self.rn.fitq2_mask_copy = mask_copy;
+                                defer self.rn.fitq2_pair_issue = pair_issue;
+                                defer self.rn.fitq2_copy_blocks = copy_blocks;
+                                const gate_first = self.rn.fitq2_gate_first;
+                                const resident_first = self.rn.fitq2_resident_first;
+                                const frequency = self.rn.fitq2_frequency;
+                                const compact_groups = self.rn.fitq2_compact_groups;
+                                const expert48 = self.rn.fitq2_expert48;
+                                const defer_engram = self.rn.fitq2_defer_engram;
+                                defer self.rn.fitq2_stage_min_uses = min_uses;
+                                defer self.rn.fitq2_pipelined_copy = pipelined;
+                                defer self.rn.fitq2_adaptive_loan = adaptive;
+                                defer self.rn.fitq2_host_reduce = host_reduce;
+                                defer self.rn.fitq2_tile_verify = tile_verify;
+                                defer self.rn.fitq2_plain8 = plain8;
+                                defer self.rn.fitq2_reuse8 = reuse8;
+                                defer self.rn.fitq2_row_select = row_select;
+                                defer self.rn.fitq2_byte_cache = byte_cache;
+                                defer self.rn.fitq2_gate_first = gate_first;
+                                defer self.rn.fitq2_resident_first = resident_first;
+                                defer self.rn.fitq2_frequency = frequency;
+                                defer self.rn.fitq2_compact_groups = compact_groups;
+                                defer self.rn.fitq2_expert48 = expert48;
+                                defer self.rn.fitq2_defer_engram = defer_engram;
+                                if (self.cfg.fitq2_request_depth) {
+                                    if (sl.sampling.hix2_fitq2_stage_min_uses) |requested|
+                                        self.rn.fitq2_stage_min_uses = requested;
+                                    self.rn.fitq2_pipelined_copy = sl.sampling.hix2_fitq2_pipelined_copy;
+                                    self.rn.fitq2_adaptive_loan = sl.sampling.hix2_fitq2_adaptive_loan;
+                                    self.rn.fitq2_host_reduce = sl.sampling.hix2_fitq2_host_reduce;
+                                    self.rn.fitq2_tile_verify = sl.sampling.hix2_fitq2_tile_verify;
+                                    // Share the clamped grid with single-request validation.
+                                    self.rn.fitq2_grid24 = sl.sampling.hix2_fitq2_grid24 and self.rn.ranks.len == 4 and
+                                        !self.rn.is_metal and self.rn.device.gfxTarget(self.rn.ranks[0].dev_idx) == hal.parseGfxTarget("gfx1030");
+                                    self.rn.fitq2_plain8 = sl.sampling.hix2_fitq2_plain8;
+                                    self.rn.fitq2_reuse8 = sl.sampling.hix2_fitq2_reuse8;
+                                    self.rn.fitq2_row_select = sl.sampling.hix2_fitq2_row_select;
+                                    self.rn.fitq2_byte_cache = sl.sampling.hix2_fitq2_byte_cache;
+                                    self.rn.fitq2_mask_copy = sl.sampling.hix2_fitq2_mask_copy;
+                                    self.rn.fitq2_pair_issue = sl.sampling.hix2_fitq2_pair_issue;
+                                    self.rn.fitq2_copy_blocks = sl.sampling.hix2_fitq2_copy_blocks;
+                                    self.rn.fitq2_gate_first = sl.sampling.hix2_fitq2_gate_first;
+                                    self.rn.fitq2_resident_first = sl.sampling.hix2_fitq2_resident_first;
+                                    self.rn.fitq2_frequency = sl.sampling.hix2_fitq2_frequency;
+                                    self.rn.fitq2_compact_groups = sl.sampling.hix2_fitq2_compact_groups;
+                                    self.rn.fitq2_expert48 = sl.sampling.hix2_fitq2_expert48;
+                                    self.rn.fitq2_defer_engram = sl.sampling.hix2_fitq2_defer_engram;
+                                }
+                                const prior_narrow = self.rn.fitq2_narrow_index;
+                                const prior_gate_norm = self.rn.fitq2_gate_norm;
+                                defer self.rn.fitq2_gate_norm = prior_gate_norm;
+                                self.rn.fitq2_gate_norm = self.cfg.fitq2_request_depth and self.rn.ranks.len == 4 and
+                                    self.w.quant_mode == .fitq2 and sl.sampling.hix2_fitq2_gate_norm;
+                                const prior_limit_gate = self.rn.fitq2_limit_gate;
+                                defer self.rn.fitq2_limit_gate = prior_limit_gate;
+                                self.rn.fitq2_limit_gate = self.cfg.fitq2_request_depth and self.rn.ranks.len == 4 and
+                                    self.w.quant_mode == .fitq2 and sl.sampling.hix2_fitq2_limit_gate;
+                                defer self.rn.fitq2_narrow_index = prior_narrow;
+                                self.rn.fitq2_narrow_index = self.cfg.fitq2_request_depth and active_dec == 1 and
+                                    self.w.quant_mode == .fitq2 and self.rn.ranks.len == 4 and
+                                    sl.sampling.hix2_fitq2_narrow_index and !sl.sampling.hix2_fitq2_joint_shardq;
+                                const prior_solo = self.rn.fitq2_solo_index;
+                                const prior_check = self.rn.fitq2_check_index;
+                                defer self.rn.fitq2_solo_index = prior_solo;
+                                defer self.rn.fitq2_check_index = prior_check;
+                                self.rn.fitq2_solo_index = self.cfg.fitq2_request_depth and active_dec == 1 and
+                                    self.w.quant_mode == .fitq2 and self.rn.fitq2_group_index_supported and
+                                    sl.sampling.hix2_fitq2_joint_shardq and
+                                    util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_SOLO_INDEX") orelse "0");
+                                self.rn.fitq2_check_index = (self.rn.fitq2_solo_index or self.rn.fitq2_narrow_index) and
+                                    sl.sampling.hix2_fitq2_check_index and sl.generated_count == 1;
+                                // Trace only this verifier call. The draft has completed,
+                                // so the profiler can reuse the idle per-rank signal banks.
+                                var single_trace: ?*FitqTrace = null;
+                                defer if (single_trace) |t| {
+                                    self.rn.fitq_trace = null;
+                                    self.allocator.destroy(t);
+                                };
+                                if (sl.sampling.hix2_fitq2_profile_copy and self.cfg.fitq2_request_depth and
+                                    active_dec == 1 and self.rn.ranks.len == 4 and self.w.quant_mode == .fitq2 and
+                                    self.rn.prof_decode_remaining != 0 and m_ver <= 8 and !self.rn.is_metal and
+                                    util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_TRACE_SINGLE") orelse "0"))
+                                {
+                                    if (self.rn.prof_phases or self.rn.prof_prefill or self.rn.fitq_trace != null or
+                                        self.rn.device.vtable.setQueueKernelTrace == null or
+                                        self.rn.device.vtable.readSignalTs == null or self.w.mc.num_hidden_layers != 40)
+                                        return error.InvalidTraceConfig;
+                                    const t = try self.allocator.create(FitqTrace);
+                                    single_trace = t;
+                                    try t.init(self.rn.prof_decode_remaining, self.rn.prof_ts_sigs, self.rn.prof_other_rank_sigs);
+                                    self.rn.fitq_trace = t;
+                                }
+                                try self.rn.forwardVerifyStep(
+                                    &sl.kv,
+                                    verify_toks[0..m_ver],
+                                    @intCast(p_pos),
+                                    &sl.ngram,
+                                    if (greedy_req) null else self.verify_logits_host[0 .. m_ver * vocab_sz],
+                                    verify_argmax[0..m_ver],
+                                );
+                            }
+                            const t_mtp2 = std.Io.Timestamp.now(self.rn.io, .awake);
+
+                            var n_acc: usize = 0;
+                            var tail_tok: u32 = verify_argmax[0];
+                            if (greedy_req) {
+                                while (n_acc < eff_k and verify_argmax[n_acc] == draft_out.tokens[n_acc]) : (n_acc += 1) {}
+                                tail_tok = verify_argmax[n_acc];
+                                if (trace) std.debug.print("[fitq2-draft-out] offset={d} slot={d} accepted={d} input={x} target={x}\n", .{ p_pos - sl.orig_prompt_len, idx, n_acc, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(verify_toks[0..m_ver])), std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(verify_argmax[0..m_ver])) });
+                            } else {
+                                const top_k_u32: u32 = if (sl.sampling.top_k <= 0) 0 else @intCast(sl.sampling.top_k);
+                                const vr = try spec.verifyStochasticF32WithScratch(
+                                    self.allocator,
+                                    &self.verify_scratch,
+                                    draft_out.tokens[0..eff_k],
+                                    self.draft_logits_host[0 .. eff_k * vocab_sz],
+                                    self.verify_logits_host[0 .. m_ver * vocab_sz],
+                                    vocab_sz,
+                                    0.0,
+                                    sl.sampling.temperature,
+                                    top_k_u32,
+                                    effectiveVerifyTopP(sl.sampling.top_p),
+                                    &sl.prng_state,
+                                );
+                                n_acc = vr.n_accepted;
+                                tail_tok = vr.bonus_or_fix_tok;
+                            }
+                            const trim = self.stopTrimAcceptedCount(sl, p_pos, draft_out.tokens[0..n_acc]);
+                            const keep_acc = trim.keep_acc;
+                            sl.spec_sched.observe(@intCast(n_acc), @intCast(eff_k));
+                            self.total_mtp_drafted += eff_k;
+                            self.total_mtp_accepted += n_acc;
+                            self.total_mtp_verify_steps += 1;
+                            self.total_decode_steps += keep_acc + 1;
+
+                            const t_mtp2b = std.Io.Timestamp.now(self.rn.io, .awake);
+                            if (keep_acc < eff_k) {
+                                try self.rn.restoreVerifyBackup(&sl.kv, @intCast(p_pos), @intCast(keep_acc), @intCast(eff_k));
+                                sl.ngram.truncate(p_pos + keep_acc + 1);
+                            }
+                            const t_mtp3 = std.Io.Timestamp.now(self.rn.io, .awake);
+                            try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], @intCast(keep_acc + 1), @intCast(p_pos));
+                            const t_mtp4 = std.Io.Timestamp.now(self.rn.io, .awake);
+                            if (self.rn.prof_phases or self.mtp_prof or profile_verify) {
+                                const d_ms = @as(f64, @floatFromInt(t_mtp0.durationTo(t_mtp1).nanoseconds)) / 1.0e6;
+                                const v_ms = @as(f64, @floatFromInt(t_mtp1.durationTo(t_mtp2).nanoseconds)) / 1.0e6;
+                                const sv_ms = @as(f64, @floatFromInt(t_mtp2.durationTo(t_mtp2b).nanoseconds)) / 1.0e6;
+                                const r_ms = @as(f64, @floatFromInt(t_mtp2b.durationTo(t_mtp3).nanoseconds)) / 1.0e6;
+                                const s_ms = @as(f64, @floatFromInt(t_mtp3.durationTo(t_mtp4).nanoseconds)) / 1.0e6;
+                                std.debug.print("[MTP-PROF step] draft={d:.2}ms verify={d:.2}ms ver_samp={d:.2}ms restore={d:.2}ms seed={d:.2}ms sum={d:.2}ms acc={d}/{d}\n", .{ d_ms, v_ms, sv_ms, r_ms, s_ms, d_ms + v_ms + sv_ms + r_ms + s_ms, keep_acc, eff_k });
+                            }
+
+                            if (self.cfg.fitq2_request_depth and self.rn.ranks.len == 4 and sl.sampling.hix2_fitq2_draft_stats) {
+                                std.debug.print("[fitq2-depth] proposed={d} accepted={d} kept={d} turn_us={d} verify_us={d}\n", .{ eff_k, n_acc, keep_acc, @divTrunc(t_mtp0.durationTo(t_mtp4).nanoseconds, 1000), @divTrunc(t_mtp1.durationTo(t_mtp2).nanoseconds, 1000) });
+                            }
+                            sl.processed_pos = p_pos + keep_acc + 1;
+                            self.rr_cursor = (idx + 1) % n;
+                            for (0..n_acc) |ai| {
+                                if (try self.emitSlotToken(sl, draft_out.tokens[ai], p_pos + ai + 1)) return true;
+                            }
+                            if (!trim.stopped_in_drafts) {
+                                _ = try self.emitSlotToken(sl, tail_tok, p_pos + n_acc + 1);
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // Continuous batching for non-speculative decode turns: step all ready
+            // non-speculative slots together in one weight sweep (up to verify_logits_cap).
+            // Non-Metal strict zero-eager-decode mode stays single-slot on graph-backed forwardStep.
+            const max_batch = if (self.rn.rcfg.enforce_zero_eager_decode and !self.rn.is_metal)
+                1
+            else
+                @min(max_batch_slots, @min(self.rn.verify_logits_cap, self.cfg.max_chunk));
+            var batch_idxs: [max_batch_slots]usize = undefined;
+            var batch_refs: [max_batch_slots]ds41_runner.BatchSlotRef = undefined;
+            var batch_toks: [max_batch_slots]u32 = undefined;
+            var batch_greedy: [max_batch_slots]u32 = undefined;
+            batch_idxs[0] = idx;
+            batch_refs[0] = .{ .kv = &sl.kv, .start_pos = @intCast(p_pos), .ngram = &sl.ngram };
+            batch_toks[0] = anchor_tok;
+            var batch_len: usize = 1;
+            var first_skipped_ready: ?usize = null;
+
+            if (max_batch > 1) {
+                for (off + 1..n) |off2| {
+                    if (batch_len >= max_batch) break;
+                    const idx2 = (self.rr_cursor + off2) % n;
+                    const sl2 = &self.slots[idx2];
+                    if (!slotReadyToDecode(sl2)) continue;
+                    if (self.slotWillMtpVerify(sl2, active_dec)) {
+                        if (first_skipped_ready == null) first_skipped_ready = idx2;
+                        continue;
+                    }
+                    if (self.mtp_rt != null and fixedDraftDepth(self.cfg, sl2.sampling) == null) {
+                        if (sl2.mtp_kv) |mk2| {
+                            if (mk2.has_seeded) _ = sl2.spec_sched.stepSelectK(active_dec);
+                        }
+                    }
+                    batch_idxs[batch_len] = idx2;
+                    batch_refs[batch_len] = .{
+                        .kv = &sl2.kv,
+                        .start_pos = @intCast(sl2.processed_pos),
+                        .ngram = &sl2.ngram,
+                    };
+                    batch_toks[batch_len] = sl2.history.items[sl2.processed_pos];
+                    batch_len += 1;
+                }
+            }
+
+            if (batch_len == 1) {
+                const greedy = try self.rn.forwardStep(&sl.kv, &.{anchor_tok}, @intCast(p_pos), &sl.ngram, self.mtp_rt != null);
+                sl.processed_pos = p_pos + 1;
+                self.total_decode_steps += 1;
+                if (self.mtp_rt) |*mr| {
+                    if (sl.mtp_kv) |*mk| {
+                        var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                        const n_ep_peers = mr.peers.len;
+                        for (0..n_ep_peers) |pi| {
+                            peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+                        }
+                        try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], 1, @intCast(p_pos));
+                    }
+                }
+
+                const tok = try self.pickNextToken(sl, greedy);
+                self.rr_cursor = (idx + 1) % n;
+                _ = try self.emitSlotToken(sl, tok, p_pos + 1);
+                return true;
+            }
+
+            {
+                const compact = self.rn.fitq2_compact_groups;
+                const expert48 = self.rn.fitq2_expert48;
+                const tile = self.rn.fitq2_tile_verify;
+                const plain8 = self.rn.fitq2_plain8;
+                const reuse8 = self.rn.fitq2_reuse8;
+                const row_select = self.rn.fitq2_row_select;
+                const byte_cache = self.rn.fitq2_byte_cache;
+                const mask_copy = self.rn.fitq2_mask_copy;
+                const pair_issue = self.rn.fitq2_pair_issue;
+                const copy_blocks = self.rn.fitq2_copy_blocks;
+                defer self.rn.fitq2_mask_copy = mask_copy;
+                defer self.rn.fitq2_pair_issue = pair_issue;
+                defer self.rn.fitq2_copy_blocks = copy_blocks;
+                const gate_first = self.rn.fitq2_gate_first;
+                const resident_first = self.rn.fitq2_resident_first;
+                const frequency = self.rn.fitq2_frequency;
+                const host = self.rn.fitq2_host_reduce;
+                defer self.rn.fitq2_compact_groups = compact;
+                defer self.rn.fitq2_expert48 = expert48;
+                defer self.rn.fitq2_tile_verify = tile;
+                defer self.rn.fitq2_plain8 = plain8;
+                defer self.rn.fitq2_reuse8 = reuse8;
+                defer self.rn.fitq2_row_select = row_select;
+                defer self.rn.fitq2_byte_cache = byte_cache;
+                defer self.rn.fitq2_gate_first = gate_first;
+                defer self.rn.fitq2_resident_first = resident_first;
+                defer self.rn.fitq2_frequency = frequency;
+                defer self.rn.fitq2_host_reduce = host;
+                if (self.cfg.fitq2_request_depth and batch_len <= 4) {
+                    var options: Fitq2BatchOptions = .{};
+                    for (batch_idxs[0..batch_len]) |bi| options.include(self.slots[bi].sampling);
+                    self.rn.fitq2_compact_groups = options.compact;
+                    self.rn.fitq2_expert48 = options.expert48;
+                    self.rn.fitq2_tile_verify = options.tile;
+                    self.rn.fitq2_plain8 = options.plain8;
+                    self.rn.fitq2_reuse8 = options.reuse8;
+                    self.rn.fitq2_row_select = options.row_select;
+                    self.rn.fitq2_byte_cache = options.byte_cache;
+                    self.rn.fitq2_mask_copy = options.mask_copy;
+                    self.rn.fitq2_pair_issue = options.pair_issue;
+                    self.rn.fitq2_copy_blocks = options.copy_blocks orelse 16;
+                    self.rn.fitq2_gate_first = options.gate_first;
+                    self.rn.fitq2_resident_first = options.resident_first;
+                    self.rn.fitq2_frequency = options.frequency;
+                    if (self.rn.fitq2_decode_tp_group != null) self.rn.fitq2_host_reduce = options.host;
+                }
+                try self.rn.forwardBatchStep(
+                    batch_refs[0..batch_len],
+                    batch_toks[0..batch_len],
+                    batch_greedy[0..batch_len],
+                    self.mtp_rt != null,
+                );
+            }
+            for (0..batch_len) |bi| {
+                const sl_b = &self.slots[batch_idxs[bi]];
+                const pos_b = batch_refs[bi].start_pos;
+                sl_b.processed_pos = pos_b + 1;
+                self.total_decode_steps += 1;
+                if (self.mtp_rt) |*mr| {
+                    if (sl_b.mtp_kv) |*mk| {
+                        var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                        var taps_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        const n_ep_peers = mr.peers.len;
+                        const tap_row_bytes: u64 = @as(u64, mk.taps_elems) * 4;
+                        taps_vas[0] = self.rn.rank_dspark_taps_va[0] + @as(u64, bi) * tap_row_bytes;
+                        for (0..n_ep_peers) |pi| {
+                            peer_kv_ptrs[pi] = if (sl_b.mtp_kv_peers[pi]) |*pk| pk else null;
+                            taps_vas[pi + 1] = self.rn.rank_dspark_taps_va[pi + 1] + @as(u64, bi) * tap_row_bytes;
+                        }
+                        try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], taps_vas[0 .. n_ep_peers + 1], 1, pos_b);
+                    }
+                }
+                const tok_b = try self.pickNextTokenAtRow(sl_b, batch_greedy[bi], bi);
+                _ = try self.emitSlotToken(sl_b, tok_b, pos_b + 1);
+            }
+            self.rr_cursor = nextBatchCursor(n, first_skipped_ready, batch_idxs[batch_len - 1]);
+            return true;
+        }
+        return false;
+    }
+
     fn nextBatchCursor(n: usize, first_skipped_ready: ?usize, last_batched_idx: usize) usize {
         return first_skipped_ready orelse ((last_batched_idx + 1) % n);
     }
@@ -2093,7 +3481,115 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
+    fn trySharedTails(self: *DeepSeek41Engine) !bool {
+        const mr = if (self.mtp_rt) |*runtime| runtime else return false;
+        if (self.rn.ranks.len != 4 or self.w.quant_mode != .fitq2 or self.cfg.max_chunk != 4096 or
+            self.cone_tail == null or self.cone_tail.?.full_tail_rows != 2688 or mr.peers.len != 3 or
+            !util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_SHARED_TAIL") orelse "0")) return false;
+        var inputs: [4]ds41_runner.Runner.TailInput = undefined;
+        var order: [4]usize = undefined;
+        var count: usize = 0;
+        // Don't hold back a request for a late arrival or block live decode.
+        for (0..self.slots.len) |i| {
+            const idx = (self.pf_cursor + i) % self.slots.len;
+            const sl = &self.slots[idx];
+            if (!sl.in_use) continue;
+            const s = sl.sampling;
+            if (count >= inputs.len or sl.processed_pos >= sl.orig_prompt_len or sl.cached_prompt_tokens != 0 or
+                sl.mtp_kv == null or sl.mtp_kv.?.window_cap != 128 or !util.sampling.isGreedy(s) or
+                !s.hix2_fitq2_shared_tail or !s.hix2_fitq2_taper or !s.hix2_fitq2_tail_cone or
+                !s.hix2_fitq2_wide_prefill or s.max_tokens == 0) return false;
+            const toks = sl.history.items[sl.processed_pos..sl.orig_prompt_len];
+            if (toks.len < 2688 or toks.len > 4096) return false;
+            for (0..3) |pi| if (sl.mtp_kv_peers[pi] == null) return false;
+            inputs[count] = .{ .kv = &sl.kv, .ngram = &sl.ngram, .pos = @intCast(sl.processed_pos), .tokens = toks };
+            order[count] = idx;
+            count += 1;
+        }
+        if (count < 2) return false;
+        const prev_taper = self.rn.fitq2_taper;
+        const prev_wide = self.rn.fitq2_wide_groups;
+        defer {
+            self.rn.fitq2_taper = prev_taper;
+            self.rn.fitq2_wide_groups = prev_wide;
+        }
+        self.rn.fitq2_taper = true;
+        self.rn.fitq2_wide_groups = true;
+        const old_flags = self.rn.pf_options;
+        defer self.rn.pf_options = old_flags;
+        if (!self.rn.is_metal and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_PF_TRACE") orelse "0")) {
+            var workers: TailWorkers = .{};
+            for (order[0..count]) |idx| workers.include(self.slots[idx].sampling);
+            workers.install(&self.rn.pf_options);
+        }
+        if (!try self.rn.forwardSharedTails(inputs[0..count])) return false;
+        for (inputs[0..count], order[0..count], 0..) |item, idx, lane| {
+            const sl = &self.slots[idx];
+            const mk = &sl.mtp_kv.?;
+            var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+            for (0..3) |pi| peer_kv_ptrs[pi] = &sl.mtp_kv_peers[pi].?;
+            var taps = self.rn.rank_dspark_taps_va;
+            for (taps[0..4]) |*va| va.* += lane * 256 * @as(u64, mk.taps_elems) * 4;
+            try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..3], taps[0..4], 256, @intCast(sl.orig_prompt_len - 256));
+            sl.processed_pos = sl.orig_prompt_len;
+            self.total_prefill_tokens_computed += item.tokens.len;
+            self.pf_cursor = (idx + 1) % self.slots.len;
+            sl.generated_count = 0;
+            _ = try self.emitSlotToken(sl, item.greedy, sl.processed_pos);
+        }
+        return true;
+    }
+
+    // If just one prompt needs one more aligned prefix, process it before
+    // emitting a ready tail. No search for new requests or live decode delay.
+    fn nextAlignedPrefix(self: *const DeepSeek41Engine) ?usize {
+        if (self.mtp_rt == null or self.rn.ranks.len != 4 or self.w.quant_mode != .fitq2 or
+            self.cfg.max_chunk != 4096 or self.cone_tail == null or self.cone_tail.?.full_tail_rows != 2688 or
+            !util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_SHARED_TAIL") orelse "0")) return null;
+        return alignedPrefix(self.slots);
+    }
+
+    fn tryPairedPrefixes(self: *DeepSeek41Engine) !bool {
+        if (self.rn.ranks.len != 4 or self.w.quant_mode != .fitq2 or self.cfg.max_chunk != 4096 or
+            self.slots.len < 2 or self.cone_tail == null or self.cone_tail.?.prefix_layers != 21 or
+            self.cone_tail.?.full_tail_rows != 2688 or self.hasReadyDecoder()) return false;
+        var items: [2]ds41_runner.Runner.TailInput = undefined;
+        const indices = prefixCandidates(self.slots, self.pf_cursor) orelse return false;
+        for (indices, 0..) |idx, i| {
+            const sl = &self.slots[idx];
+            items[i] = .{ .kv = &sl.kv, .ngram = &sl.ngram, .tokens = sl.history.items[sl.processed_pos..][0..4096], .pos = @intCast(sl.processed_pos) };
+        }
+        const old = self.rn.fitq2_wide_groups;
+        defer self.rn.fitq2_wide_groups = old;
+        self.rn.fitq2_wide_groups = true;
+        const previous_kv_only = self.rn.fitq2_prefix_kv_only;
+        defer self.rn.fitq2_prefix_kv_only = previous_kv_only;
+        self.rn.fitq2_prefix_kv_only = self.slots[indices[0]].sampling.hix2_fitq2_prefix_kv_only and
+            self.slots[indices[1]].sampling.hix2_fitq2_prefix_kv_only;
+        const a = &self.slots[indices[0]].sampling;
+        const b = &self.slots[indices[1]].sampling;
+        if (!try self.rn.pairedPrefixes(items, a.hix2_fitq2_pair_overlap and b.hix2_fitq2_pair_overlap, a.hix2_fitq2_pair_trace and b.hix2_fitq2_pair_trace)) return false;
+        for (indices) |idx| self.slots[idx].processed_pos += 4096;
+        self.total_prefill_tokens_computed += 8192;
+        self.pf_cursor = (indices[1] + 1) % self.slots.len;
+        return true;
+    }
+
+    // Host counters only. Include standalone chunks, paired prefixes and
+    // shared prompt tails without synchronizing or profiling the GPU queues.
+    fn prefillPayload(self: *const DeepSeek41Engine) ?[4]u64 {
+        if (self.rn.ranks.len != 4 or self.w.quant_mode != .fitq2 or
+            !util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_PF_BYTES") orelse "0")) return null;
+        var bytes: [4]u64 = undefined;
+        for (self.rn.ranks, 0..) |*rk, ri| {
+            const pager = rk.w.fitq2_pager orelse return null;
+            bytes[ri] = pager.core.dual_stage_bytes_h2d;
+        }
+        return bytes;
+    }
+
     fn stepPrefillTurn(self: *DeepSeek41Engine) !bool {
+        if (self.cfg.fitq2_request_depth) return self.stepPrefillTurnTp4();
         const n = self.slots.len;
         for (0..n) |off| {
             const idx = (self.pf_cursor + off) % n;
@@ -2285,12 +3781,225 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
+    fn stepPrefillTurnTp4(self: *DeepSeek41Engine) !bool {
+        const initial = self.prefillPayload();
+        const initial_rows = self.total_prefill_tokens_computed;
+        const begin_turn = if (initial != null) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
+        defer if (initial) |before| {
+            if (self.prefillPayload()) |after| {
+                var delta: [4]u64 = undefined;
+                for (&delta, before, after) |*d, lo, hi| d.* = hi - lo;
+                const elapsed = begin_turn.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds;
+                const rows = self.total_prefill_tokens_computed - initial_rows;
+                if (rows != 0 or @reduce(.Or, @as(@Vector(4, u64), delta)) != 0)
+                    std.debug.print("[fitq2-pf-bytes] rows={d} bytes={d},{d},{d},{d} us={d}\n", .{ rows, delta[0], delta[1], delta[2], delta[3], @divTrunc(elapsed, 1000) });
+            }
+        };
+        // Complete the outstanding half even if all decoders finished or
+        // another prompt was admitted while this slot was yielding.
+        var held_index: ?usize = null;
+        for (self.slots, 0..) |*slot, i| {
+            if (slot.held_tail != null) {
+                if (!slot.in_use or slot.processed_pos >= slot.orig_prompt_len) return error.InvalidMixedTail;
+                held_index = i;
+                break;
+            }
+        }
+        if (held_index == null and try self.trySharedTails()) return true;
+        if (held_index == null and try self.tryPairedPrefixes()) return true;
+        const n = self.slots.len;
+        if (held_index) |held_idx| {
+            self.pf_cursor = held_idx;
+        } else if (self.nextAlignedPrefix()) |idx| {
+            if (self.pf_cursor != idx) std.debug.print("[fitq2-align-group] next={d}\n", .{idx});
+            self.pf_cursor = idx;
+        }
+        for (0..n) |off| {
+            const idx = (self.pf_cursor + off) % n;
+            const sl = &self.slots[idx];
+            if (!sl.in_use or sl.processed_pos >= sl.orig_prompt_len) continue;
+            const rem = sl.orig_prompt_len - sl.processed_pos;
+            const tail = if (sl.sampling.hix2_fitq2_tail_cone and sl.cached_prompt_tokens == 0) self.cone_tail else self.prompt_tail;
+            if (sl.processed_pos == 0 and sl.sampling.hix2_fitq2_tail_cone) {
+                if (tail) |plan| std.debug.print("[fitq2-cone] suffix={d}\n", .{plan.full_tail_rows});
+            }
+            const alignment = if (sl.sampling.hix2_fitq2_align_tail and self.rn.ranks.len == 4) tail else null;
+            const mixed = sl.sampling.hix2_fitq2_mixed_budget and self.rn.ranks.len == 4 and
+                self.w.quant_mode == .fitq2 and self.cfg.max_chunk == 4096 and sl.cached_prompt_tokens == 0 and
+                sl.sampling.hix2_fitq2_tail_cone and alignment != null and alignment.?.full_tail_rows == 2688 and
+                sl.orig_prompt_len > 4096 and self.mtp_rt != null and self.hasReadyDecoder();
+            const begin = if (mixed) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
+            const chunk: usize = if (sl.held_tail) |held| held.rows else if (mixed) sl.mixed.rows(rem) else if (alignment) |plan| plan.alignedChunk(rem, self.cfg.max_chunk, sl.cached_prompt_tokens) else @min(rem, self.cfg.max_chunk);
+            if (chunk != @min(rem, self.cfg.max_chunk))
+                std.debug.print("[fitq2-align] remaining={d} chunk={d} suffix={d}\n", .{ rem, chunk, rem - chunk });
+            const toks = sl.history.items[sl.processed_pos .. sl.processed_pos + chunk];
+            const start_pos = sl.processed_pos;
+            const next_pos = sl.processed_pos + chunk;
+            const scheduled = sl.sampling.hix2_fitq2_round_hint and self.rn.ranks.len == 4 and self.w.quant_mode == .fitq2;
+            const next_hint: ?ds41_runner.EngramPrefetchHint = if (!mixed and held_index == null and rem > chunk and !(sl.sampling.hix2_fitq2_pair_prefix and self.rn.ranks.len == 4 and self.w.quant_mode == .fitq2)) blk_nh: {
+                const target = if (scheduled) nextPrefillIndex(self.slots, idx, next_pos) orelse break :blk_nh null else idx;
+                const upcoming = &self.slots[target];
+                if (scheduled and !upcoming.sampling.hix2_fitq2_round_hint) break :blk_nh null;
+                const pos = if (target == idx) next_pos else upcoming.processed_pos;
+                const left = upcoming.orig_prompt_len - pos;
+                const next_tail = if (upcoming.sampling.hix2_fitq2_tail_cone and upcoming.cached_prompt_tokens == 0) self.cone_tail else self.prompt_tail;
+                const align_next = if (upcoming.sampling.hix2_fitq2_align_tail and self.rn.ranks.len == 4) next_tail else null;
+                const size = if (align_next) |plan| plan.alignedChunk(left, self.cfg.max_chunk, upcoming.cached_prompt_tokens) else @min(left, self.cfg.max_chunk);
+                break :blk_nh .{
+                    .tokens = upcoming.history.items[pos .. pos + size],
+                    .start_pos = @intCast(pos),
+                    .ngram_opt = &upcoming.ngram,
+                    .slot_window = if (scheduled) upcoming.kv.window_va else null,
+                };
+            } else null;
+            const prefix_layers = if (tail) |plan|
+                if (plan.canShorten(rem - chunk, sl.cached_prompt_tokens)) plan.prefix_layers else null
+            else
+                null;
+            const taper = sl.sampling.hix2_fitq2_taper and sl.sampling.hix2_fitq2_tail_cone and
+                tail != null and tail.?.full_tail_rows == 2688 and chunk >= 2688 and chunk <= 4096 and
+                chunk == rem and sl.cached_prompt_tokens == 0 and self.rn.ranks.len == 4 and
+                self.w.quant_mode == .fitq2 and self.w.mc.candidate_source_layer_id == 20 and
+                self.mtp_rt != null and sl.mtp_kv != null and sl.mtp_kv.?.window_cap == 128;
+            const old_taper = self.rn.fitq2_taper;
+            defer self.rn.fitq2_taper = old_taper;
+            self.rn.fitq2_taper = taper;
+            const was_wide = self.rn.fitq2_wide_groups;
+            defer self.rn.fitq2_wide_groups = was_wide;
+            if (sl.sampling.hix2_fitq2_wide_prefill and self.rn.ranks.len == 4 and self.w.quant_mode == .fitq2) self.rn.fitq2_wide_groups = true;
+            const old_prof = self.rn.prof_prefill;
+            const old_detail = self.rn.fitq2_pf_detail;
+            const old_flags = self.rn.pf_options;
+            defer self.rn.pf_options = old_flags;
+            if (self.rn.ranks.len == 4 and !self.rn.is_metal and self.w.quant_mode == .fitq2 and
+                held_index == null and !mixed and sl.cached_prompt_tokens == 0 and
+                util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_PF_TRACE") orelse "0"))
+            {
+                self.rn.pf_options = .{
+                    .overlap = sl.sampling.hix2_fitq2_pf_overlap,
+                    .fences = sl.sampling.hix2_fitq2_pf_fences,
+                    .early = sl.sampling.hix2_fitq2_pf_early,
+                    .expanded = sl.sampling.hix2_fitq2_engram_cache,
+                    .dual = sl.sampling.hix2_fitq2_engram_dual,
+                    .wide = sl.sampling.hix2_fitq2_engram_wide,
+                    .parallel = sl.sampling.hix2_fitq2_engram_parallel and !sl.sampling.hix2_fitq2_engram_cache,
+                };
+            } else if (mixed and held_index == null and !self.rn.is_metal and sl.cached_prompt_tokens == 0 and
+                sl.sampling.hix2_fitq2_engram_parallel and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_PF_TRACE") orelse "0"))
+            {
+                var workers: TailWorkers = .{};
+                workers.include(sl.sampling);
+                workers.install(&self.rn.pf_options);
+            }
+            defer {
+                self.rn.prof_prefill = old_prof;
+                self.rn.fitq2_pf_detail = old_detail;
+            }
+            if (sl.sampling.hix2_fitq2_profile_copy and self.w.quant_mode == .fitq2 and
+                self.rn.ranks.len == 4 and !self.rn.is_metal and self.rn.prof_other_rank_sigs.len > 0 and
+                held_index == null and !mixed and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_PF_TRACE") orelse "0"))
+            {
+                self.rn.prof_prefill = true;
+                self.rn.fitq2_pf_detail = true;
+            }
+            const input: ds41_runner.Runner.TailInput = .{ .kv = &sl.kv, .ngram = &sl.ngram, .tokens = toks, .pos = @intCast(start_pos) };
+            if (held_index == null and mixed and sl.sampling.hix2_fitq2_yield_tail and sl.sampling.hix2_fitq2_mixed_floor and
+                prefix_layers == null and rem <= 2688 and chunk == 896 and sl.mtp_kv != null)
+            {
+                if (try self.rn.suspendMixed(input)) |held| {
+                    sl.held_tail = held;
+                    const now = std.Io.Timestamp.now(self.rn.io, .awake);
+                    const ns = begin.durationTo(now).nanoseconds;
+                    // Divide the regular 1500 ms service interval across both halves.
+                    sl.resume_prefill_ns = now.nanoseconds + 750_000_000;
+                    std.debug.print("[fitq2-yield-first] slot={d} pos={d} rows={d} us={d}\n", .{ idx, start_pos, chunk, @divTrunc(ns, 1000) });
+                    return true;
+                }
+            }
+            const greedy: ?u32 = if (sl.held_tail) |*held| blk: {
+                if (prefix_layers != null) return error.InvalidMixedTail;
+                const tok = try self.rn.resumeMixed(held, input);
+                held.release(self.device);
+                sl.held_tail = null;
+                break :blk tok;
+            } else if (prefix_layers) |layers| blk: {
+                const previous_kv_only = self.rn.fitq2_prefix_kv_only;
+                defer self.rn.fitq2_prefix_kv_only = previous_kv_only;
+                self.rn.fitq2_prefix_kv_only = sl.sampling.hix2_fitq2_prefix_kv_only and
+                    sl.sampling.hix2_fitq2_tail_cone and !mixed and sl.cached_prompt_tokens == 0;
+                try self.rn.forwardPromptPrefix(&sl.kv, toks, @intCast(start_pos), &sl.ngram, next_hint, layers);
+                break :blk null;
+            } else try self.rn.forwardStepWithPrefetch(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint);
+            // Shortened chunks have no draft taps. The full suffix covers the draft KV window.
+            if (prefix_layers == null) if (self.mtp_rt) |*mr| {
+                if (sl.mtp_kv) |*mk| {
+                    var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                    const n_ep_peers = mr.peers.len;
+                    for (0..n_ep_peers) |pi| {
+                        peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+                    }
+                    // Tapered layers only guarantee two common windows of taps.
+                    // Use their original 256-row seed regardless of the other flag.
+                    const trim = sl.sampling.hix2_fitq2_seed_tail and self.w.quant_mode == .fitq2 and n_ep_peers == 3;
+                    const skip = if (taper) chunk - 256 else seedPrefixSkip(trim, self.rn.ranks.len, chunk, mk.window_cap);
+                    var taps = self.rn.rank_dspark_taps_va;
+                    if (skip != 0) {
+                        for (taps[0 .. n_ep_peers + 1]) |*va| va.* += @as(u64, skip) * mk.taps_elems * @sizeOf(f32);
+                    }
+                    try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], taps[0 .. n_ep_peers + 1], @intCast(chunk - skip), @intCast(start_pos + skip));
+                }
+            };
+            sl.resume_prefill_ns = 0;
+            if (mixed) {
+                const end = std.Io.Timestamp.now(self.rn.io, .awake);
+                const ns = begin.durationTo(end).nanoseconds;
+                const pause: i96 = if (held_index != null) 750_000_000 else if (sl.sampling.hix2_fitq2_mixed_floor)
+                    sl.mixed.observeFloor(chunk, ns, prefix_layers != null)
+                else
+                    sl.mixed.observe(chunk, ns, prefix_layers != null);
+                if (chunk < rem) sl.resume_prefill_ns = end.nanoseconds + pause;
+                std.debug.print("[fitq2-mixed] slot={d} rows={d} prefix={} us={d} cap={d} service_us={d}\n", .{
+                    idx, chunk, prefix_layers != null, @divTrunc(ns, 1000), sl.mixed.cap, if (chunk < rem) @divTrunc(pause, 1000) else 0,
+                });
+            }
+            sl.processed_pos += chunk;
+            self.total_prefill_tokens_computed += chunk;
+            self.pf_cursor = (idx + 1) % n;
+
+            if (sl.processed_pos == sl.orig_prompt_len) {
+                if (sl.sampling.max_tokens == 0) {
+                    sl.generated_count = 0;
+                    try self.finishSlot(sl, null, "length");
+                } else {
+                    const tok = try self.pickNextToken(sl, greedy orelse return error.InvalidPromptTail);
+                    sl.generated_count = 0;
+                    _ = try self.emitSlotToken(sl, tok, sl.processed_pos);
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn hasReadyDecoder(self: *const DeepSeek41Engine) bool {
+        for (self.slots) |*sl| if (slotReadyToDecode(sl)) return true;
+        return false;
+    }
+
+    fn inDecodeBudget(self: *const DeepSeek41Engine) bool {
+        for (self.slots) |*sl| {
+            if (sl.in_use and sl.resume_prefill_ns != 0 and sl.processed_pos < sl.orig_prompt_len and
+                std.Io.Timestamp.now(self.rn.io, .awake).nanoseconds < sl.resume_prefill_ns) return true;
+        }
+        return false;
+    }
+
     pub fn step(self: *DeepSeek41Engine) !bool {
         try self.admitWaiting();
 
         // Alternate prefill and decode turns when both exist so queued short requests
         // cannot starve active decode slots or other prefill slots.
-        if (self.last_step_was_prefill) {
+        if (self.last_step_was_prefill or self.inDecodeBudget()) {
             if (try self.stepDecodeTurn()) {
                 self.last_step_was_prefill = false;
                 return true;
@@ -3933,4 +5642,67 @@ test "deepseek41 capFitq2AutoDraftK caps offloaded FITQ2 DSpark to k=3" {
     try std.testing.expectEqual(@as(u32, 0), DeepSeek41Engine.capFitq2AutoDraftK(0, true, true));
     try std.testing.expectEqual(@as(u32, 5), DeepSeek41Engine.capFitq2AutoDraftK(5, true, false));
     try std.testing.expectEqual(@as(u32, 5), DeepSeek41Engine.capFitq2AutoDraftK(5, false, true));
+}
+
+// The normal prefill cursor points one past the previous slot. At C2
+// that is often an idle slot. Skip holes just as stepPrefillTurn does,
+// without bypassing any live prompt or crossing an incompatible request.
+fn prefixCandidates(slots: []const Slot, cursor: usize) ?[2]usize {
+    var pair: [2]usize = undefined;
+    var n: usize = 0;
+    for (0..slots.len) |off| {
+        const idx = (cursor + off) % slots.len;
+        const sl = &slots[idx];
+        if (!sl.in_use) continue;
+        const s = &sl.sampling;
+        if (!s.hix2_fitq2_pair_prefix or !s.hix2_fitq2_tail_cone or !s.hix2_fitq2_align_tail or
+            !s.hix2_fitq2_wide_prefill or s.hix2_fitq2_profile_copy or
+            !pairPrefixBounds(sl.processed_pos, sl.orig_prompt_len, sl.cached_prompt_tokens)) return null;
+        pair[n] = idx;
+        n += 1;
+        if (n == pair.len) return pair;
+    }
+    return null;
+}
+
+test "FITQ2 mixed prefix pair skips idle slots without overtaking a live prompt" {
+    const t = std.testing;
+    var slots: [4]Slot = undefined;
+    for (&slots, 0..) |*sl, i| sl.* = .{
+        .slot_idx = i,
+        .kv = undefined,
+        .in_use = i == 0 or i == 3,
+        .orig_prompt_len = 64989,
+        .processed_pos = 4096,
+        .sampling = .{ .hix2_fitq2_pair_prefix = true, .hix2_fitq2_tail_cone = true, .hix2_fitq2_align_tail = true, .hix2_fitq2_wide_prefill = true },
+    };
+    try t.expectEqual([2]usize{ 3, 0 }, prefixCandidates(&slots, 1).?);
+    try t.expectEqual([2]usize{ 0, 3 }, prefixCandidates(&slots, 0).?);
+    slots[2].in_use = true;
+    slots[2].sampling.hix2_fitq2_pair_prefix = false;
+    try t.expect(prefixCandidates(&slots, 1) == null);
+    slots[2].in_use = false;
+    slots[3].in_use = false;
+    try t.expect(prefixCandidates(&slots, 0) == null);
+}
+
+fn pairPrefixBounds(pos: usize, total: usize, hit: usize) bool {
+    return hit == 0 and pos != 0 and pos % 4096 == 0 and total <= 73728 and total -| pos >= 4096 + 2688;
+}
+
+test "FITQ2 mixed prefix pair keeps independent first chunks and full suffixes" {
+    const t = std.testing;
+    try t.expect(!pairPrefixBounds(0, 65000, 0));
+    try t.expect(pairPrefixBounds(4096, 65000, 0));
+    try t.expect(!pairPrefixBounds(4096, 65000, 1));
+    try t.expect(!pairPrefixBounds(4096, 73729, 0));
+    try t.expect(pairPrefixBounds(4096, 8192 + 2688, 0));
+    try t.expect(!pairPrefixBounds(4096, 8192 + 2687, 0));
+    try t.expect(!pairPrefixBounds(4096, 1, 0));
+    for ([_]usize{ 65003, 64974 }) |n| {
+        var pos: usize = 4096;
+        while (pairPrefixBounds(pos, n, 0)) pos += 4096;
+        try t.expectEqual(@as(usize, 15 * 4096), pos);
+        try t.expect(n - pos >= 2688 and n - pos < 4096);
+    }
 }

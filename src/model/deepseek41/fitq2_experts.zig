@@ -1,5 +1,4 @@
-//! Native FITQ2 layer sources for the packed expert pager. Each EP rank owns
-//! intact experts and stages their original fused gate/up and down records.
+//! Native FITQ2 expert pager. Optional TP4 slices split intermediate channels on rotation boundaries.
 
 const std = @import("std");
 const util = @import("util");
@@ -50,11 +49,60 @@ pub const CompactPlacement = struct {
         return .{ .vram_slots = @intCast(slots), .vram_bytes = used_bytes, .ram_bytes = ram_bytes };
     }
 
+    // Prefix lengths exclude one VRAM slot per layer. The minimum residency
+    // controls the worst-case prefill staging requirement.
+    fn packCounts(allocator: std.mem.Allocator, count: usize, sizes: []const usize, strides: []const usize, budget: StaticPlacement, wanted: []const u32) !CompactPlacement {
+        if (strides.len == 0 or wanted.len != strides.len or sizes.len != try std.math.mul(usize, count, strides.len)) return error.InvalidFitq2ExpertPlacement;
+        var min_slots = count;
+        var used: usize = 0;
+        var host: usize = 0;
+        var entries: usize = 0;
+        for (wanted, strides, 0..) |keep, stride, li| {
+            if (keep < 2 or keep >= count) return error.InvalidFitq2ExpertPlacement;
+            min_slots = @min(min_slots, keep);
+            entries += keep - 1;
+            used = try std.math.add(usize, used, stride);
+            for (sizes[li * count ..][0 .. keep - 1]) |b| used = try std.math.add(usize, used, b);
+            host = try std.math.add(usize, host, try std.math.mul(usize, count - keep, stride));
+        }
+        if (used > budget.vram_bytes or host > budget.ram_bytes) return error.InvalidFitq2ExpertPlacement;
+        const storage = try allocator.alloc(usize, entries);
+        errdefer allocator.free(storage);
+        const prefix = try allocator.alloc([]const usize, wanted.len);
+        var pos: usize = 0;
+        for (wanted, prefix, 0..) |keep, *layer, li| {
+            const n = keep - 1;
+            @memcpy(storage[pos..][0..n], sizes[li * count ..][0..n]);
+            layer.* = storage[pos..][0..n];
+            pos += n;
+        }
+        return .{ .placement = .{ .vram_slots = @intCast(min_slots), .vram_bytes = used, .ram_bytes = host }, .prefix = prefix, .expert_sizes = storage };
+    }
+
+    test "FITQ2 batch layer budgets bound fixed and host bytes independently" {
+        const allocator = std.testing.allocator;
+        const sizes = [_]usize{ 256, 256, 256, 512, 512, 512, 256, 512, 512, 512 };
+        const strides = [_]usize{ 512, 512 };
+        const wanted = [_]u32{ 4, 2 };
+        const budget = StaticPlacement{ .vram_slots = 2, .vram_bytes = 2304, .ram_bytes = 2048 };
+        const layout = try packCounts(allocator, 5, &sizes, &strides, budget, &wanted);
+        defer layout.deinit(allocator);
+        try std.testing.expectEqual(2, layout.placement.vram_slots);
+        try std.testing.expectEqual(2304, layout.placement.vram_bytes);
+        try std.testing.expectEqual(2048, layout.placement.ram_bytes);
+        try std.testing.expectEqualSlices(usize, &.{ 256, 256, 256 }, layout.prefix[0]);
+        try std.testing.expectEqualSlices(usize, &.{512}, layout.prefix[1]);
+        for ([_][2]u32{ .{ 4, 3 }, .{ 3, 2 }, .{ 1, 4 }, .{ 5, 2 } }) |bad| {
+            try std.testing.expectError(error.InvalidFitq2ExpertPlacement, packCounts(allocator, 5, &sizes, &strides, budget, &bad));
+        }
+    }
+
     pub fn withinStaticBudget(
         allocator: std.mem.Allocator,
         plans: []const LayerPlan,
         page_sizes: []const usize,
         baseline: StaticPlacement,
+        wanted: ?[]const u32,
     ) !?CompactPlacement {
         if (plans.len == 0 or plans.len != page_sizes.len) return error.InvalidFitq2ExpertPlacement;
         const count = plans[0].experts.len;
@@ -74,6 +122,8 @@ pub const CompactPlacement = struct {
                 total.* = try std.math.add(usize, total.*, size.*);
             }
         }
+
+        if (wanted) |counts| return try packCounts(allocator, count, sizes, page_sizes, baseline, counts);
 
         // Keep one regular slot per layer and pack the leading experts together.
         // The fixed budget already covers that regular slot on every layer.
@@ -135,14 +185,29 @@ test "canAutoEnableCopylessResidents stays off on <=256 GiB or tight RAM hosts" 
     try std.testing.expect(!canAutoEnableCopylessResidents(441 * gib, std.math.maxInt(u64), 1, 0));
 }
 
-pub fn hotLoanSlots() u32 {
-    const env = util.env;
-    return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "1")) legacy_wide_loan_hot_experts else 2;
+pub fn rankCacheEnabled() bool {
+    return util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_RANK_CACHE") orelse "0");
 }
 
-pub fn prefillBankSlots(cold: usize, layers: usize) usize {
-    if (cold == 0 or !hotLoanEnabled() or !decodeStageEnabled() or hotLoanSlots() == 2) return cold;
-    return slotsForLoan(cold, layers);
+pub fn wideLoanEnabled() bool {
+    return util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_WIDE_LOAN") orelse "1");
+}
+
+pub fn decodeStageSlots() usize {
+    return if (rankCacheEnabled()) abi.HIX2_DS41_FITQ2_STAGE_MAX_SLOTS else 16;
+}
+
+pub fn hotLoanSlots(rank: usize) u32 {
+    if (wideLoanEnabled()) {
+        // Keep the existing wide-bank memory budget unless explicitly resized.
+        const raw = util.env.getSlice("HIX2_DS41_FITQ2_FLEX_SLOTS") orelse return 8;
+        const width = std.fmt.parseInt(u32, raw, 10) catch return 8;
+        return switch (width) {
+            12, 16, 20, abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS => width,
+            else => 8,
+        };
+    }
+    return if (rankCacheEnabled() and (rank == 1 or rank == 2)) 3 else 2;
 }
 
 fn slotsForLoan(cold: usize, layers: usize) usize {
@@ -155,7 +220,108 @@ fn slotsForLoan(cold: usize, layers: usize) usize {
 test "wide FITQ2 loan reserves space across both banks" {
     try std.testing.expectEqual(@as(usize, 168), slotsForLoan(60, 40));
     try std.testing.expectEqual(@as(usize, 200), slotsForLoan(200, 40));
-    try std.testing.expectEqual(@as(usize, 0), prefillBankSlots(0, 40));
+    try std.testing.expectEqual(@as(usize, 0), prefillBankSlots(0, 40, 0));
+}
+
+// Reuse the existing decode ABI. Offset the start of transient scratch by
+// the remainder so (scratch + slot_base * stride) is exactly the next page.
+// Only transient slots overlap across layers, as with a uniform loan.
+pub const PackedLoan = struct {
+    // The fixed pager writes at most n_experts_local pages starting at
+    // each bank base. Reserve the full largest stride for every possible
+    // page, including outliers. Never retain a partial or straddling layer.
+    pub fn untouched(item: PackedLoan, bank_stride: usize, experts: usize) bool {
+        if (experts != 192 or item.slots <= experts or item.slots >= 488 or
+            item.stride == 0 or item.stride > bank_stride or item.offset >= item.stride or
+            bank_stride > std.math.maxInt(u32) or item.base < 16) return false;
+        const start = @as(u64, item.offset) + @as(u64, item.base) * item.stride;
+        if (!validWidth(item.hot)) return false;
+        const end = start + @as(u64, item.hot) * item.stride;
+        const bank = item.slots * bank_stride;
+        const used = experts * bank_stride;
+        return (start >= used and end <= bank) or
+            (start >= bank + used and end <= 2 * bank);
+    }
+
+    slots: usize,
+    stride: u32,
+    offset: u32,
+    base: u32,
+    hot: u32 = 24,
+
+    fn validWidth(n: usize) bool {
+        return n == 12 or n == 16 or n == 20 or n == 24;
+    }
+
+    // Preserve the existing two-bank reservation. Only apply the override
+    // to packed 24-page TP4 layouts, crediting spare bytes to static pages.
+    pub fn chooseHot(n: u32, raw: ?[]const u8) !u32 {
+        if (n != 24) return n;
+        const text = raw orelse return n;
+        const hot = std.fmt.parseInt(u32, text, 10) catch return error.InvalidFitq2ExpertPlacement;
+        if (!validWidth(hot)) return error.InvalidFitq2ExpertPlacement;
+        return hot;
+    }
+
+    pub fn plan(world: u32, shards: u32, fixed: bool, pages: []const usize, cold: usize, stage: usize, hot: usize, out: []PackedLoan) !?usize {
+        if (world != 4 or shards != 2 or !fixed or pages.len != 40 or !validWidth(hot) or stage != 16) return null;
+        if (pages.len != out.len) return error.InvalidFitq2ExpertPlacement;
+        const largest = std.mem.max(usize, pages);
+        if (largest > std.math.maxInt(u32)) return error.InvalidFitq2ExpertPlacement;
+        // The base remainder can shift even a full-width transient slot.
+        var cursor = try std.math.mul(usize, stage + 1, largest);
+        for (pages, out) |stride, *item| {
+            if (stride == 0 or stride % 256 != 0 or cursor / stride > std.math.maxInt(u32) - hot)
+                return error.InvalidFitq2ExpertPlacement;
+            item.* = .{
+                .stride = @intCast(stride),
+                .hot = @intCast(hot),
+                .offset = @intCast(cursor % stride),
+                .base = @intCast(cursor / stride),
+                .slots = 0,
+            };
+            cursor = try std.math.add(usize, cursor, try std.math.mul(usize, hot, stride));
+        }
+        const slots = @max(cold, try std.math.divCeil(usize, cursor, 2 * largest));
+        if (slots >= (stage + hot * pages.len) / 2) return null;
+        for (out) |*item| item.slots = slots;
+        return slots;
+    }
+};
+
+test "deepseek41 FITQ2 TP4 packed bank never overlaps transient writes or preceding layers" {
+    var pages: [40]usize = undefined;
+    var layout: [40]PackedLoan = undefined;
+    for ([_]usize{ 8634112, 6911744, 7770880 }) |largest| {
+        for (0..40) |first| {
+            for (&pages, 0..) |*p, i| p.* = if (i == first or i == 19) largest else 256 * (9700 + (i * 237 + first) % 8900);
+            const slots = (try PackedLoan.plan(4, 2, true, &pages, 192, 16, 24, &layout)).?;
+            var cursor = 17 * largest;
+            for (layout, pages) |item, stride| {
+                try std.testing.expectEqual(slots, item.slots);
+                try std.testing.expect(item.offset % 256 == 0 and item.offset + 16 * stride <= 17 * largest);
+                try std.testing.expectEqual(cursor, item.offset + item.base * stride);
+                cursor += 24 * stride;
+            }
+            try std.testing.expect(2 * slots * largest >= cursor and slots >= 192 and slots < 488);
+        }
+    }
+    for ([_]u32{ 1, 2, 8 }) |world| try std.testing.expect(try PackedLoan.plan(world, 2, true, &pages, 192, 16, 24, &layout) == null);
+    try std.testing.expect(try PackedLoan.plan(4, 4, true, &pages, 192, 16, 24, &layout) == null);
+    try std.testing.expect(try PackedLoan.plan(4, 2, false, &pages, 192, 16, 24, &layout) == null);
+    try std.testing.expect(try PackedLoan.plan(4, 2, true, &pages, 192, 16, 11, &layout) == null);
+    pages[0] = 0;
+    try std.testing.expectError(error.InvalidFitq2ExpertPlacement, PackedLoan.plan(4, 2, true, &pages, 192, 16, 24, &layout));
+}
+
+pub fn prefillBankSlots(cold: usize, layers: usize, rank: usize) usize {
+    if (cold == 0 or (!rankCacheEnabled() and !wideLoanEnabled()) or !hotLoanEnabled() or !decodeStageEnabled()) return cold;
+    const decode_slots = decodeStageSlots() + layers * hotLoanSlots(rank);
+    return @max(cold, (decode_slots + 1) / 2);
+}
+
+pub fn alternatePrefillSdmaLanes() bool {
+    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_stage_two_lanes) orelse "0");
 }
 
 test "DecodeStage.selectStageSlots preserves adaptive LoanCache while expanding free headroom" {
@@ -241,13 +407,26 @@ pub fn initStaticPager(
     packed_prefix: ?[]const []const usize,
 ) !*pager_mod.MoeExpertPager {
     if (vram_slots == 0 or vram_slots > expert_count) return error.InvalidFitq2ExpertPlacement;
+    var uneven_ram_mb: usize = 0;
+    if (packed_prefix) |prefix| {
+        if (prefix.len != page_bytes.len) return error.InvalidFitq2ExpertPlacement;
+        var uneven = false;
+        var host: usize = 0;
+        for (prefix, page_bytes) |sizes, stride| {
+            if (sizes.len >= expert_count or sizes.len + 1 < vram_slots) return error.InvalidFitq2ExpertPlacement;
+            uneven = uneven or sizes.len + 1 != vram_slots;
+            host = try std.math.add(usize, host, try std.math.mul(usize, expert_count - sizes.len - 1, stride));
+        }
+        if (uneven) uneven_ram_mb = try std.math.divCeil(usize, host, 1024 * 1024);
+    }
     const pager = try allocator.create(pager_mod.MoeExpertPager);
     errdefer allocator.destroy(pager);
     pager.* = try pager_mod.MoeExpertPager.initStaged(allocator, device, q_copy, page_bytes.len, expert_count, page_bytes, .{
         .dev_idx = dev_idx,
         .vram_kind = mem_kind,
         .vram_slots_per_layer = if (packed_prefix != null) 1 else vram_slots,
-        .ram_slots_per_layer = expert_count - vram_slots,
+        .ram_slots_per_layer = if (uneven_ram_mb != 0) 0 else expert_count - vram_slots,
+        .ram_budget_mb = uneven_ram_mb,
         .min_slots_per_layer = 1,
         .shared_vram_slab = false,
         .non_inclusive = true,
@@ -257,6 +436,11 @@ pub fn initStaticPager(
 }
 
 pub const Bank = struct {
+    // Set only for the split TP4 path. Sort and quantization need the
+    // filtered router IDs and immutable signs, not the staged descriptors.
+    deferred_gate: bool = false,
+    gate_ready: ?hal.Signal = null,
+    down_ready: ?hal.Signal = null,
     gate_up_descs_va: u64,
     down_descs_va: u64,
     stage_gate_up_descs_va: u64 = 0,
@@ -271,6 +455,7 @@ pub const Bank = struct {
     ep_world: u32,
     host_experts: u32,
     loan_cache_layer: u32 = 0,
+    packed_loan: ?PackedLoan = null,
     loan_hot_ids: [abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS]u32 = @splat(abi.HIX2_MOE_SKIP_EID),
 
     pub fn staged(self: Bank) Bank {
@@ -331,6 +516,10 @@ pub const DecodeStage = struct {
     pub const default_single_slots = 16;
     pub const max_slots = abi.HIX2_DS41_FITQ2_STAGE_MAX_SLOTS;
     pub const copy_list_words: usize = abi.HIX2_DS41_FITQ2_STAGE_PROFILE_WORDS;
+    comptime {
+        std.debug.assert(abi.HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX >= 1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
+        std.debug.assert(abi.HIX2_DS41_FITQ2_STAGE_PROFILE_WORDS > abi.HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX);
+    }
     pub const max_pairs = abi.HIX2_DS41_FITQ2_STAGE_MAX_PAIRS;
     comptime {
         std.debug.assert(abi.HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX >= 1 + abi.HIX2_DS41_FITQ2_STAGE_MAX_SLOTS + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
@@ -338,11 +527,17 @@ pub const DecodeStage = struct {
         std.debug.assert(copy_list_words >= 1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
     }
     const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
+    const ProfileDispatch = struct { list_va: u64, copy_start: *hal.Signal };
     const LoanCache = struct {
         prepare_kernel: hal.KernelDesc,
         copy_kernel: hal.KernelDesc,
-        tags_va: u64,
+        pipelined_copy_kernel: ?hal.KernelDesc,
+        gate_copy: ?hal.KernelDesc,
+        down_copy: ?hal.KernelDesc,
+        adaptive_prepare_kernel: ?hal.KernelDesc,
+        frequency_kernel: ?hal.KernelDesc,
         tag_stride: usize,
+        tags_va: u64,
         layers: usize,
     };
 
@@ -352,6 +547,28 @@ pub const DecodeStage = struct {
     down_descs_va: u64,
     copy_list_va: u64,
     loan_cache: ?LoanCache = null,
+    partition_kernel: ?hal.KernelDesc = null,
+    group24_kernel: ?hal.KernelDesc = null,
+    prepare24_kernel: ?hal.KernelDesc = null,
+
+    pub fn partition(self: DecodeStage, device: hal.DeviceHAL, q: hal.QueueHandle, bank: Bank, routes_va: u64, resident_va: u64, cold_va: u64, pairs: u32) !void {
+        if (pairs == 0 or pairs > max_pairs or bank.cold_pages_va == 0 or resident_va == cold_va or resident_va == routes_va or cold_va == routes_va) return error.InvalidFitq2ExpertPlacement;
+        const split: abi.Hix2Ds41Fitq2PartitionArgs = .{
+            .routes_va = routes_va,
+            .pages_va = bank.cold_pages_va,
+            .resident_va = resident_va,
+            .cold_va = cold_va,
+            .experts = bank.n_experts_local,
+            .pairs = pairs,
+        };
+        try device.submitKernelEx(q, self.partition_kernel orelse return error.MissingFitq2Kernels, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&split), null, opts);
+    }
+
+    fn stride() usize {
+        // The request can opt into LFU only if the server reserved counters.
+        const enabled = util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_FREQUENCY") orelse "0");
+        return abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS + @as(usize, if (enabled) 512 else 0);
+    }
 
     /// Per-layer u64 stride in the loan tag/history buffer: 24 tag slots
     /// followed by one frequency-history entry per local expert.
@@ -377,15 +594,20 @@ pub const DecodeStage = struct {
     ) !DecodeStage {
         const module = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_fitq2_decode_stage.hsaco");
         const cache: ?LoanCache = if (hotLoanEnabled()) cache: {
-            const stride = tagStride(experts);
-            const tags = try allocator.alloc(u64, layers * stride);
+            const tag_stride = tagStride(experts);
+            const tags = try allocator.alloc(u64, layers * tag_stride);
             defer allocator.free(tags);
             @memset(tags, 0);
             break :cache .{
                 .prepare_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_loan_prepare"),
                 .copy_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_loan_copy"),
+                .gate_copy = device.getKernel(module, "hix2_ds41_fitq2_decode_loan_copy_gate") catch null,
+                .down_copy = device.getKernel(module, "hix2_ds41_fitq2_decode_loan_copy_down") catch null,
+                .pipelined_copy_kernel = device.getKernel(module, "hix2_ds41_fitq2_decode_loan_copy_pipelined") catch null,
+                .adaptive_prepare_kernel = device.getKernel(module, "hix2_ds41_fitq2_decode_adaptive_loan_prepare") catch null,
+                .frequency_kernel = if (stride() > abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) try device.getKernel(module, "hix2_ds41_fitq2_decode_frequency_prepare") else null,
+                .tag_stride = tag_stride,
                 .tags_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(tags), 64)).va,
-                .tag_stride = stride,
                 .layers = layers,
             };
         } else null;
@@ -396,6 +618,9 @@ pub const DecodeStage = struct {
             .down_descs_va = (try arena.alloc(experts * @sizeOf(abi.Hix2FitqDesc), 64)).va,
             .copy_list_va = (try arena.alloc(copy_list_words * @sizeOf(u32), 64)).va,
             .loan_cache = cache,
+            .group24_kernel = if (util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT24") orelse "0")) device.getKernel(module, "hix2_ds41_fitq2_group24") catch null else null,
+            .prepare24_kernel = if (util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT24") orelse "0")) device.getKernel(module, "hix2_ds41_fitq2_prepare24") catch null else null,
+            .partition_kernel = if (device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030")) device.getKernel(module, "hix2_ds41_fitq2_partition") catch null else null,
         };
     }
 
@@ -418,7 +643,7 @@ pub const DecodeStage = struct {
     pub fn wouldClobberLoanCache(self: DecodeStage, pairs: u32, loan_slots: usize, layer: u32) bool {
         const cache = self.loan_cache orelse return false;
         if (layer >= cache.layers) return false;
-        const reserved = cache.layers *| hotLoanSlots();
+        const reserved = cache.layers *| hotLoanSlots(0);
         const stage_slots = selectStageSlotsWithReserved(pairs, loan_slots, reserved);
         return stage_slots +| reserved > loan_slots *| 2 and stage_slots > default_single_slots;
     }
@@ -432,13 +657,25 @@ pub const DecodeStage = struct {
         eids_va: u64,
         pairs: u32,
     ) !Bank {
-        if (bank.cold_pages_va == 0 or pairs > max_pairs) return bank;
-        const n_hot = hotLoanSlots();
-        const reserved = if (self.loan_cache) |cache|
-            if (bank.loan_cache_layer < cache.layers) cache.layers *| n_hot else 0
-        else
-            0;
-        const args: abi.Hix2Ds41Fitq2DecodeStageArgs = .{
+        return self.submitWithOptions(device, q, bank, loan, eids_va, pairs, .{}, null, null);
+    }
+
+    fn submitWithOptions(
+        self: DecodeStage,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        bank: Bank,
+        loan: pager_mod.MoeExpertPager.PrefillBankLoan,
+        eids_va: u64,
+        pairs: u32,
+        options: DecodeStageOverlap.Options,
+        profile: ?ProfileDispatch,
+        fences: ?*DecodeStageOverlap.Fences,
+    ) !Bank {
+        const wide = pairs > max_pairs;
+        if (bank.cold_pages_va == 0 or (wide and (pairs > 144 or self.prepare24_kernel == null or !options.adaptive_loan or options.frequency))) return bank;
+        const reserved = if (self.loan_cache) |cache| cache.layers *| hotLoanSlots(bank.ep_rank) else 0;
+        var args: abi.Hix2Ds41Fitq2DecodeStageArgs = .{
             .routes_va = eids_va,
             .pages_va = bank.cold_pages_va,
             .source_w13_va = bank.gate_up_descs_va,
@@ -446,71 +683,293 @@ pub const DecodeStage = struct {
             .staged_w13_va = self.gate_up_descs_va,
             .staged_w2_va = self.down_descs_va,
             .scratch_va = loan.va,
-            .copy_list_va = self.copy_list_va,
+            .copy_list_va = if (profile) |p| p.list_va else self.copy_list_va,
             .experts = bank.n_experts_local,
             .pairs = pairs,
-            .stage_slots = selectStageSlotsWithReserved(pairs, loan.slots, reserved),
+            .stage_slots = if (util.env.fitq2_preset.active == .off) selectStageSlotsWithReserved(pairs, loan.slots, reserved) else @intCast(@min(decodeStageSlots(), loan.slots)),
             .slot_bytes = @intCast(loan.slot_bytes),
         };
+        const n_hot = if (bank.packed_loan) |item| item.hot else hotLoanSlots(bank.ep_rank);
+        if (bank.packed_loan) |item| {
+            if (args.stage_slots != 16 or !PackedLoan.validWidth(n_hot) or item.slots != loan.slots or
+                item.stride > loan.slot_bytes or item.base < args.stage_slots or
+                @as(u64, item.offset) + (@as(u64, item.base) + n_hot) * item.stride > 2 * loan.slots * loan.slot_bytes)
+                return error.InvalidFitq2ExpertPlacement;
+            args.scratch_va += item.offset;
+            args.slot_bytes = item.stride;
+        }
         const use_cache = if (self.loan_cache) |cache|
-            bank.loan_cache_layer < cache.layers and
-                bank.n_experts_local <= cache.tag_stride - abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS and
-                args.stage_slots + cache.layers * n_hot <= 2 * loan.slots
+            bank.loan_cache_layer < cache.layers and (bank.packed_loan != null or args.stage_slots + cache.layers * n_hot <= 2 * loan.slots)
         else
             false;
+        if (wide and !use_cache) return bank;
+        var split = false;
         if (use_cache) {
             const cache = self.loan_cache.?;
             const tag_offset: u64 = @as(u64, bank.loan_cache_layer) * cache.tag_stride;
-            const slot_offset: u64 = @as(u64, bank.loan_cache_layer) * n_hot;
             const cache_args: abi.Hix2Ds41Fitq2DecodeLoanArgs = .{
                 .stage = args,
                 .tags_va = cache.tags_va + tag_offset * @sizeOf(u64),
-                .generation = loan.generation,
+                // Separate adaptive tag namespace for physical pages outside
+                // all possible prefill writes. Changing modes forces misses.
+                .generation = if (options.preserve_hot and options.adaptive_loan and !options.frequency and
+                    bank.packed_loan != null and bank.packed_loan.?.untouched(loan.slot_bytes, bank.n_experts_local))
+                    (@as(u64, 1) << 45)
+                else
+                    loan.generation,
                 .hot_ids = bank.loan_hot_ids,
-                .slot_base = args.stage_slots + @as(u32, @intCast(slot_offset)),
+                .slot_base = if (bank.packed_loan) |item| item.base else args.stage_slots + bank.loan_cache_layer * n_hot,
                 .hot_slots = n_hot,
+                .control = @as(u32, options.min_uses) | (if (profile != null) @as(u32, abi.HIX2_DS41_FITQ2_STAGE_PROFILE_FLAG) else 0),
             };
-            try device.submitKernelEx(q, cache.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
-            try device.submitKernelEx(q, cache.copy_kernel, .{ args.stage_slots + n_hot, 16, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+            // limit workgroups parked on host reads during the shared FFN.
+            // Each CTA strides by gridDim.y. Keep several independent vector
+            // loads in flight per lane when the copy grid is small.
+            const blocks: u32 = switch (options.copy_blocks) {
+                1, 2, 4, 8 => options.copy_blocks,
+                else => 16,
+            };
+            const copy_kernel = if (options.pipelined_copy or (!options.gate_first and blocks < 16))
+                cache.pipelined_copy_kernel orelse return error.MissingFitq2Kernels
+            else
+                cache.copy_kernel;
+            if (options.adaptive_loan and bank.n_experts_local > 512) return error.InvalidFitq2ExpertPlacement;
+            if (options.frequency and !options.adaptive_loan) return error.InvalidFitq2ExpertPlacement;
+            const prepare_kernel = if (wide) self.prepare24_kernel.? else if (options.frequency and cache.frequency_kernel != null)
+                cache.frequency_kernel.?
+            else if (options.adaptive_loan)
+                cache.adaptive_prepare_kernel orelse return error.MissingFitq2Kernels
+            else
+                cache.prepare_kernel;
+            try device.submitKernelEx(q, prepare_kernel, .{ 1, 1, 1 }, .{ if (wide) 160 else max_pairs, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+            if (profile) |p| try device.submitBarrierEx(q, &.{}, p.copy_start, .{ .flush_doorbell = false });
+            split = options.gate_first and !options.pipelined_copy and fences != null;
+            if (split) {
+                const gate = cache.gate_copy orelse return error.MissingFitq2Kernels;
+                const down = cache.down_copy orelse return error.MissingFitq2Kernels;
+                // In the deferred TP4 path vary only gate parallelism, preserving
+                // the slot map, data, down transfer width and both queue fences.
+                const gate_blocks: u32 = if (!options.verify_pipe) blocks else if (options.limit_gate) 4 else 16;
+                try device.submitKernelEx(q, gate, .{ args.stage_slots + n_hot, gate_blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+                try device.submitBarrier(q, &.{}, &fences.?.gate_ready);
+                try device.submitKernelEx(q, down, .{ args.stage_slots + n_hot, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+            } else {
+                try device.submitKernelEx(q, copy_kernel, .{ args.stage_slots + n_hot, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+            }
         } else {
             try device.submitKernelEx(q, self.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
             try device.submitKernelEx(q, self.copy_kernel, .{ args.stage_slots, 16, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
         }
         var result = bank;
+        if (split) {
+            result.deferred_gate = options.verify_pipe;
+            result.gate_ready = fences.?.gate_ready;
+            result.down_ready = fences.?.weights_ready;
+        }
         result.gate_up_descs_va = self.gate_up_descs_va;
         result.down_descs_va = self.down_descs_va;
         return result;
     }
 };
 
+pub fn verifyPipeEligible(world: usize, gfx1030: bool, rows: u32, gate: bool, profile: bool, masked: bool) bool {
+    return gate and world == 4 and gfx1030 and rows >= 2 and rows <= 24 and !profile and !masked;
+}
+
+test "deepseek41 FITQ2 verifier pipeline keeps the TP8 and profiling fences" {
+    for ([_]u32{ 2, 4, 6, 12, 20, 24 }) |rows| {
+        try std.testing.expect(verifyPipeEligible(4, true, rows, true, false, false));
+        try std.testing.expect(!verifyPipeEligible(8, true, rows, true, false, false));
+        try std.testing.expect(!verifyPipeEligible(2, true, rows, true, false, false));
+        try std.testing.expect(!verifyPipeEligible(4, false, rows, true, false, false));
+        try std.testing.expect(!verifyPipeEligible(4, true, rows, false, false, false));
+        try std.testing.expect(!verifyPipeEligible(4, true, rows, true, true, false));
+        try std.testing.expect(!verifyPipeEligible(4, true, rows, true, false, true));
+    }
+    for ([_]u32{ 0, 1, 25, 4096 }) |rows| try std.testing.expect(!verifyPipeEligible(4, true, rows, true, false, false));
+}
+
+pub fn allowMaskedTransfers(world: usize, backend: hal.BackendKind, gfx1030: bool, enabled: bool) bool {
+    return enabled and world == 4 and gfx1030 and backend == .kfd_aql;
+}
+
+test "deepseek41 FITQ2 alternate transfer queue eligibility" {
+    try std.testing.expect(allowMaskedTransfers(4, .kfd_aql, true, true));
+    try std.testing.expect(!allowMaskedTransfers(8, .kfd_aql, true, true));
+    try std.testing.expect(!allowMaskedTransfers(4, .kfd_aql, false, true));
+    try std.testing.expect(!allowMaskedTransfers(4, .kfd_aql, true, false));
+    try std.testing.expect(!allowMaskedTransfers(4, .metal, true, true));
+}
+
+// Reserve no additional hardware queue for this policy. The dedicated
+// queue only runs decode staging. All route and weight dependencies stay
+// on the original queue pair, including split gate/down verification.
+pub const DecodeCopyPolicy = enum {
+    normal,
+    alternate,
+    single8,
+    single24,
+
+    pub fn choose(world: usize, backend: hal.BackendKind, gfx1030: bool, alternate: bool, cus: []const u8) !DecodeCopyPolicy {
+        if (!allowMaskedTransfers(world, backend, gfx1030, true)) return .normal;
+        if (std.mem.eql(u8, cus, "0")) return if (alternate) .alternate else .normal;
+        if (alternate) return error.ConflictingDecodeCopyQueues;
+        if (std.mem.eql(u8, cus, "8")) return .single8;
+        if (std.mem.eql(u8, cus, "24")) return .single24;
+        return error.InvalidDecodeCopyCUs;
+    }
+
+    fn mask(self: DecodeCopyPolicy) ?[]const u8 {
+        return switch (self) {
+            .normal, .alternate => null,
+            .single8 => "0xff",
+            .single24 => "0xffffff",
+        };
+    }
+};
+
+test "deepseek41 FITQ2 single decode transfer queue is explicit and keeps TP8 unmasked" {
+    const P = DecodeCopyPolicy;
+    for ([_]usize{ 1, 2, 8 }) |world| {
+        for ([_][]const u8{ "0", "8", "24", "bad" }) |raw|
+            try std.testing.expectEqual(P.normal, try P.choose(world, .kfd_aql, true, true, raw));
+    }
+    try std.testing.expectEqual(P.normal, try P.choose(4, .metal, true, false, "8"));
+    try std.testing.expectEqual(P.normal, try P.choose(4, .kfd_aql, false, false, "24"));
+    try std.testing.expectEqual(P.normal, try P.choose(4, .kfd_aql, true, false, "0"));
+    try std.testing.expectEqual(P.alternate, try P.choose(4, .kfd_aql, true, true, "0"));
+    try std.testing.expect(P.normal.mask() == null and P.alternate.mask() == null);
+    try std.testing.expectError(error.ConflictingDecodeCopyQueues, P.choose(4, .kfd_aql, true, true, "8"));
+    try std.testing.expectError(error.InvalidDecodeCopyCUs, P.choose(4, .kfd_aql, true, false, "16"));
+    for ([_][]const u8{ "8", "24" }, [_]u8{ 8, 24 }) |raw, count| {
+        const policy = try P.choose(4, .kfd_aql, true, false, raw);
+        try std.testing.expectEqual(count, @as(u8, @popCount(try std.fmt.parseInt(u32, policy.mask().?, 0))));
+    }
+}
+
 pub const DecodeStageOverlap = struct {
-    const Fences = struct { routes_ready: hal.Signal, weights_ready: hal.Signal };
+    pub const Options = struct {
+        min_uses: u8 = 1,
+        sample: bool = false,
+        mask_copy: bool = false,
+        copy_blocks: u8 = 16,
+        pipelined_copy: bool = false,
+        gate_first: bool = false,
+        verify_pipe: bool = false,
+        limit_gate: bool = false,
+        adaptive_loan: bool = false,
+        preserve_hot: bool = false,
+        frequency: bool = false,
+    };
+    const Fences = struct { routes_ready: hal.Signal, gate_ready: hal.Signal, weights_ready: hal.Signal };
+    const LayerProfile = struct {
+        copy_start: hal.Signal,
+        wait_start: hal.Signal,
+        wait_end: hal.Signal,
+        hot: u32 = 24,
+        active: bool = false,
+    };
+    const List = [abi.HIX2_DS41_FITQ2_STAGE_PROFILE_WORDS]u32;
+    const Profile = struct {
+        layers: []LayerProfile,
+        lists_gpu: hal.GpuBuf,
+        lists_host: []List,
+    };
 
     queue: hal.QueueHandle,
+    masked_queue: ?hal.QueueHandle = null,
     fences: []Fences,
+    profile: ?Profile = null,
 
     pub fn init(allocator: std.mem.Allocator, device: hal.DeviceHAL, dev_idx: u32, layers: usize) !DecodeStageOverlap {
-        const queue = try device.createQueue(dev_idx, .normal);
+        return initForRunner(allocator, device, dev_idx, layers, .normal);
+    }
+
+    pub fn initForRunner(allocator: std.mem.Allocator, device: hal.DeviceHAL, dev_idx: u32, layers: usize, policy: DecodeCopyPolicy) !DecodeStageOverlap {
+        const extra = if (policy == .alternate and @import("builtin").os.tag == .linux) blk: {
+            const kfd = @import("../../hal/kfd_aql.zig").KfdAql.fromNativeHal(device) orelse return error.Unsupported;
+            const q = try kfd.createPrefillQueue(dev_idx, "0xff");
+            std.debug.print("[fitq2-mask] dev={d} copy_cus=8\n", .{dev_idx});
+            break :blk q;
+        } else null;
+        errdefer if (extra) |q| device.destroyQueue(q);
+        const queue = if (policy.mask()) |mask| blk: {
+            if (@import("builtin").os.tag != .linux) return error.Unsupported;
+            const kfd = @import("../../hal/kfd_aql.zig").KfdAql.fromNativeHal(device) orelse return error.Unsupported;
+            const q = try kfd.createPrefillQueue(dev_idx, mask);
+            std.debug.print("[fitq2-copy-queue] dev={d} mask={s} queues=1\n", .{ dev_idx, mask });
+            break :blk q;
+        } else try device.createQueue(dev_idx, .normal);
         errdefer device.destroyQueue(queue);
         const fences = try allocator.alloc(Fences, layers);
         errdefer allocator.free(fences);
         var initialized: usize = 0;
         errdefer for (fences[0..initialized]) |pair| {
+            device.freeSignal(dev_idx, pair.gate_ready);
             device.freeSignal(dev_idx, pair.weights_ready);
             device.freeSignal(dev_idx, pair.routes_ready);
         };
         for (fences) |*pair| {
             const routes_ready = try device.allocSignal(dev_idx);
             errdefer device.freeSignal(dev_idx, routes_ready);
-            pair.* = .{ .routes_ready = routes_ready, .weights_ready = try device.allocSignal(dev_idx) };
+            const gate_ready = try device.allocSignal(dev_idx);
+            errdefer device.freeSignal(dev_idx, gate_ready);
+            pair.* = .{ .routes_ready = routes_ready, .gate_ready = gate_ready, .weights_ready = try device.allocSignal(dev_idx) };
             initialized += 1;
         }
-        return .{ .queue = queue, .fences = fences };
+        const env = util.env;
+        const profile = if (device.vtable.readSignalTs != null and
+            env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_transfer_profile) orelse "0"))
+            try initProfile(allocator, device, dev_idx, layers)
+        else
+            null;
+        // The copy queue is separate from the profiled compute queue.
+        if (profile != null) device.setQueueProfiling(queue, true);
+        if (profile != null) {
+            if (extra) |q| device.setQueueProfiling(q, true);
+        }
+        return .{ .queue = queue, .masked_queue = extra, .fences = fences, .profile = profile };
+    }
+
+    fn initProfile(allocator: std.mem.Allocator, device: hal.DeviceHAL, dev_idx: u32, layers: usize) !Profile {
+        const lists_gpu = try device.allocMem(dev_idx, layers * @sizeOf(List), .device_cached);
+        errdefer device.freeMem(lists_gpu);
+        const lists_host = try allocator.alloc(List, layers);
+        errdefer allocator.free(lists_host);
+        @memset(lists_host, @splat(0));
+        try device.copyH2D(lists_gpu, 0, std.mem.sliceAsBytes(lists_host));
+        const records = try allocator.alloc(LayerProfile, layers);
+        errdefer allocator.free(records);
+        var initialized: usize = 0;
+        errdefer for (records[0..initialized]) |record| freeProfileSignals(device, dev_idx, record);
+        for (records) |*record| {
+            const copy_start = try device.allocSignal(dev_idx);
+            errdefer device.freeSignal(dev_idx, copy_start);
+            const wait_start = try device.allocSignal(dev_idx);
+            errdefer device.freeSignal(dev_idx, wait_start);
+            record.* = .{ .copy_start = copy_start, .wait_start = wait_start, .wait_end = try device.allocSignal(dev_idx) };
+            initialized += 1;
+        }
+        return .{ .layers = records, .lists_gpu = lists_gpu, .lists_host = lists_host };
+    }
+
+    fn freeProfileSignals(device: hal.DeviceHAL, dev_idx: u32, record: LayerProfile) void {
+        device.freeSignal(dev_idx, record.wait_end);
+        device.freeSignal(dev_idx, record.wait_start);
+        device.freeSignal(dev_idx, record.copy_start);
     }
 
     pub fn deinit(self: DecodeStageOverlap, allocator: std.mem.Allocator, device: hal.DeviceHAL, dev_idx: u32) void {
         device.destroyQueue(self.queue);
+        if (self.masked_queue) |q| device.destroyQueue(q);
+        if (self.profile) |profile| {
+            for (profile.layers) |record| freeProfileSignals(device, dev_idx, record);
+            allocator.free(profile.layers);
+            device.freeMem(profile.lists_gpu);
+            allocator.free(profile.lists_host);
+        }
         for (self.fences) |pair| {
+            device.freeSignal(dev_idx, pair.gate_ready);
             device.freeSignal(dev_idx, pair.weights_ready);
             device.freeSignal(dev_idx, pair.routes_ready);
         }
@@ -528,18 +987,122 @@ pub const DecodeStageOverlap = struct {
         routes_va: u64,
         pairs: u32,
     ) !Bank {
+        return self.beginWithOptions(device, compute_q, layer, stage, bank, loan, routes_va, pairs, .{});
+    }
+
+    pub fn beginWithOptions(
+        self: DecodeStageOverlap,
+        device: hal.DeviceHAL,
+        compute_q: hal.QueueHandle,
+        layer: usize,
+        stage: DecodeStage,
+        bank: Bank,
+        loan: pager_mod.MoeExpertPager.PrefillBankLoan,
+        routes_va: u64,
+        pairs: u32,
+        options: Options,
+    ) !Bank {
         // Per-layer signals avoid rearming a dependency while the previous layer
         // still owns its packets. The forward finishes before entering the next turn.
+        const transfer = if (options.mask_copy) self.masked_queue orelse self.queue else self.queue;
         const fences = &self.fences[layer];
         try device.submitBarrier(compute_q, &.{}, &fences.routes_ready);
-        try device.submitBarrierEx(self.queue, &.{fences.routes_ready}, null, .{ .acquire = .system, .flush_doorbell = false });
-        const staged = try stage.submit(device, self.queue, bank, loan, routes_va, pairs);
-        try device.submitBarrier(self.queue, &.{}, &fences.weights_ready);
+        try device.submitBarrierEx(transfer, &.{fences.routes_ready}, null, .{ .acquire = .system, .flush_doorbell = false });
+        const dispatch_profile: ?DecodeStage.ProfileDispatch = if (self.profile) |profile| blk: {
+            const record = &profile.layers[layer];
+            record.hot = if (bank.packed_loan) |item| item.hot else hotLoanSlots(bank.ep_rank);
+            record.active = options.sample and (pairs <= DecodeStage.max_pairs or (stage.prepare24_kernel != null and options.adaptive_loan and !options.frequency)) and stage.loan_cache != null and
+                (bank.packed_loan != null or stage.loan_cache.?.layers * hotLoanSlots(bank.ep_rank) + @min(decodeStageSlots(), loan.slots) <= 2 * loan.slots);
+            break :blk if (record.active)
+                .{ .list_va = profile.lists_gpu.va + layer * @sizeOf(List), .copy_start = &record.copy_start }
+            else
+                null;
+        } else null;
+        const staged = try stage.submitWithOptions(device, transfer, bank, loan, routes_va, pairs, options, dispatch_profile, fences);
+        try device.submitBarrier(transfer, &.{}, &fences.weights_ready);
         return staged;
     }
 
     pub fn depend(self: DecodeStageOverlap, device: hal.DeviceHAL, compute_q: hal.QueueHandle, layer: usize) !void {
-        try device.submitBarrierEx(compute_q, &.{self.fences[layer].weights_ready}, null, .{ .acquire = .system, .flush_doorbell = false });
+        return self.dependGate(device, compute_q, layer, null);
+    }
+
+    pub fn dependGate(self: DecodeStageOverlap, device: hal.DeviceHAL, compute_q: hal.QueueHandle, layer: usize, gate_ready: ?hal.Signal) !void {
+        const record = if (self.profile) |profile| if (profile.layers[layer].active) &profile.layers[layer] else null else null;
+        if (record) |r| try device.submitBarrierEx(compute_q, &.{}, &r.wait_start, .{ .flush_doorbell = false });
+        try device.submitBarrierEx(compute_q, &.{gate_ready orelse self.fences[layer].weights_ready}, null, .{ .acquire = .system, .flush_doorbell = false });
+        if (record) |r| try device.submitBarrierEx(compute_q, &.{}, &r.wait_end, .{ .flush_doorbell = false });
+    }
+
+    pub fn report(self: DecodeStageOverlap, device: hal.DeviceHAL, rank: usize, rows: u32, position: u32, min_uses: u8, marks: []const hal.Signal, buckets: []const u8) !void {
+        const profile = self.profile orelse return;
+        try device.copyD2H(std.mem.sliceAsBytes(profile.lists_host), profile.lists_gpu, 0);
+        const emit_ids = util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_MISS_IDS") orelse "0") and wideLoanEnabled() and !rankCacheEnabled() and hotLoanSlots(rank) == 24;
+        var bytes: u64 = 0;
+        var copy_ticks: u64 = 0;
+        var wait_ticks: u64 = 0;
+        var layers: usize = 0;
+        var copy_samples: usize = 0;
+        var wait_samples: usize = 0;
+        var next: usize = 0;
+        for (profile.layers, profile.lists_host, self.fences, 0..) |*record, list, *fences, li| {
+            // Match the end of attention reduction, shared FFN, MoE and final
+            // reduction. Advance even for inactive layers. Keep timestamps on
+            // one device: the different GPU clocks need not have equal offsets.
+            while (next < buckets.len and buckets[next] != 5) next += 1;
+            const first = next;
+            const complete = first + 4 <= marks.len and first + 4 <= buckets.len and
+                std.mem.eql(u8, buckets[first..][0..4], &.{ 5, 6, 7, 8 });
+            if (next < buckets.len) next += 1;
+            if (!record.active) continue;
+            record.active = false;
+            layers += 1;
+            bytes += list[abi.HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX];
+            // First 16 entries are transient, then live admissions. Unused
+            // admission slots carry the skip sentinel. Log only expert IDs.
+            if (emit_ids and list[0] <= 16) {
+                var ids: [40]u32 = undefined;
+                const count = list[0];
+                @memcpy(ids[0..count], list[1..][0..count]);
+                var total: usize = count;
+                for (list[17..][0..record.hot]) |id| {
+                    if (id >= 512) continue;
+                    ids[total] = id;
+                    total += 1;
+                }
+                std.debug.print("[fitq2-misses] r={d} layer={d} transient={d} ids={any}\n", .{ rank, li, count, ids[0..total] });
+            }
+            const copy_start = device.readSignalTs(&record.copy_start).end_ts;
+            const copy_end = device.readSignalTs(&fences.weights_ready).end_ts;
+            if (copy_start != 0 and copy_end > copy_start) {
+                copy_ticks += copy_end - copy_start;
+                copy_samples += 1;
+            }
+            const wait_start = device.readSignalTs(&record.wait_start).end_ts;
+            const wait_end = device.readSignalTs(&record.wait_end).end_ts;
+            if (complete) {
+                const end = struct {
+                    fn at(d: hal.DeviceHAL, sig: *const hal.Signal) u64 {
+                        return d.readSignalTs(sig).end_ts;
+                    }
+                }.at;
+                std.debug.print("[FITQ2-PATH] r={d} pos={d} layer={d} bytes={d} attn_done={d} routes={d} copy_start={d} copy_end={d} shared={d} wait_start={d} wait_end={d} moe={d} done={d}\n", .{
+                    rank,                           position,                          li,         list[abi.HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX],
+                    end(device, &marks[first]),     end(device, &fences.routes_ready), copy_start, copy_end,
+                    end(device, &marks[first + 1]), wait_start,                        wait_end,   end(device, &marks[first + 2]),
+                    end(device, &marks[first + 3]),
+                });
+            }
+            if (wait_start != 0 and wait_end > wait_start) {
+                wait_ticks += wait_end - wait_start;
+                wait_samples += 1;
+            }
+        }
+        const ticks_per_ms: f64 = @floatFromInt(hal.GPU_TICK_HZ / 1000);
+        std.debug.print("[FITQ2-XFER r={d} m={d} pos={d} min_uses={d}] layers={d} bytes={d} copy_samples={d} wait_samples={d} copy_ms={d:.3} wait_ms={d:.3}\n", .{
+            rank,                                               rows,                                               position, min_uses, layers, bytes, copy_samples, wait_samples,
+            @as(f64, @floatFromInt(copy_ticks)) / ticks_per_ms, @as(f64, @floatFromInt(wait_ticks)) / ticks_per_ms,
+        });
     }
 };
 
@@ -559,6 +1122,12 @@ pub const GroupedTiles = struct {
     cta_info_va: u64,
     num_ctas_va: u64,
     rows: u32 = 16,
+
+    fn maxCtas(self: GroupedTiles, pairs: u32, experts: u32) u32 {
+        const bm = self.rows;
+        const padding = @as(u64, bm - 1) * @min(pairs, experts);
+        return @intCast((pairs + padding) / bm);
+    }
 
     pub fn selectRows(
         pairs: u32,
@@ -614,10 +1183,36 @@ pub const GroupedTiles = struct {
     }
 };
 
+test "deepseek41 FITQ2 expert grid is opt-in for gfx1030 TP4 only" {
+    for ([_]usize{ 1, 2, 4, 8 }) |world| {
+        for (0..26) |rows| {
+            const m: u32 = @intCast(rows);
+            const expected: u32 = if (world == 4 and m >= 5 and m <= 24) 48 else 8;
+            try std.testing.expectEqual(expected, VerifyGroups.gridHeight(true, world, true, m));
+            try std.testing.expectEqual(@as(u32, 8), VerifyGroups.gridHeight(false, world, true, m));
+            try std.testing.expectEqual(@as(u32, 8), VerifyGroups.gridHeight(true, world, false, m));
+        }
+    }
+    for ([_]usize{ 8, 48 }) |height| {
+        var owners: [144]u8 = @splat(0);
+        for (0..height) |y| {
+            var group = y;
+            while (group < owners.len) : (group += height) owners[group] += 1;
+        }
+        for (owners) |count| try std.testing.expectEqual(@as(u8, 1), count);
+    }
+}
+
 pub const VerifyGroups = struct {
+    compact: bool = false,
+    grid_y: u32 = 8,
     groups_va: u64,
     num_uniq_va: u64,
     tokens: u32,
+
+    pub fn gridHeight(enabled: bool, world: usize, gfx1030: bool, tokens: u32) u32 {
+        return if (enabled and world == 4 and gfx1030 and tokens >= 5 and tokens <= 24) 48 else 8;
+    }
 
     pub fn sort(
         self: VerifyGroups,
@@ -628,7 +1223,7 @@ pub const VerifyGroups = struct {
         top_k: u32,
         expert_count: u32,
     ) !void {
-        std.debug.assert(self.tokens >= 2 and self.tokens <= 8 and self.tokens * top_k <= 128);
+        std.debug.assert(self.tokens >= 2 and self.tokens <= 24 and self.tokens * top_k <= 144);
         const args: abi.Hix2Qwen4MoeGroupSmallMArgs = .{
             .router_ids_va = eids_va,
             .groups_va = self.groups_va,
@@ -639,7 +1234,7 @@ pub const VerifyGroups = struct {
             // Match the GEMV's four- or six-row accumulation block.
             .pad = if (self.tokens <= 4) 1 else 2,
         };
-        try device.submitKernelEx(q, kernel, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+        try device.submitKernelEx(q, kernel, .{ 1, 1, 1 }, .{ if (args.pairs > 128) 160 else 64, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     }
 };
 
@@ -702,7 +1297,16 @@ pub const Forward = struct {
             .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
             ._pad = 0,
         };
-        try device.submitKernelEx(q, self.kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, fitq.quantDynLdsBytes(bank.gate_up_rot_in), std.mem.asBytes(&quant), null, opts);
+        try device.submitKernelEx(q, self.kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, fitq.quantDynLdsBytes(bank.gate_up_rot_in), std.mem.asBytes(&quant), null, .{
+            .barrier = !(bank.deferred_gate and dispatch == .grouped_verify),
+            .flush_doorbell = false,
+        });
+        if (bank.deferred_gate) {
+            // The next GEMV is ordered after both the sort and quantization.
+            // Acquire the transfer queue before dereferencing any page.
+            const signal = bank.gate_ready orelse return error.InvalidFitq2ExpertPlacement;
+            try device.submitBarrierEx(q, &.{signal}, null, .{ .acquire = .system, .flush_doorbell = false });
+        }
         try self.submitMixedMatmul(device, q, bank.gate_up_codes, hidden, tokens, .{
             .x_i8_va = self.input.activation.va,
             .x_sc_va = self.input.scales.va,
@@ -718,6 +1322,9 @@ pub const Forward = struct {
             .use_slc = 0,
         }, dispatch, opts);
 
+        // SwiGLU consumes the down matrix input signs, so acquire its copy here.
+        if (bank.down_ready) |signal|
+            try device.submitBarrierEx(q, &.{signal}, null, .{ .acquire = .system, .flush_doorbell = false });
         const swiglu: abi.Hix2FitqClampedSwigluQuantA8Args = .{
             .swiglu = .{
                 .gate_up_va = self.gate_up.va,
@@ -892,6 +1499,14 @@ pub const Forward = struct {
                 .use_slc = args.use_slc,
                 .x_is_pid = @intFromBool(args.x_src_div == 1),
             };
+            // The kernel walks group indices in steps of gridDim.y. Each
+            // output pair has one owner for either grid height.
+            if (groups.compact and groups.tokens <= 24 and args.out_stride % 32 == 0) {
+                if (kernels.compact_groups) |compact| {
+                    try device.submitKernelEx(q, compact, .{ args.out_stride / 32, groups.grid_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
+                    return;
+                }
+            }
             const kernel = kernels.selectGroupedKernel(true, false, groups.tokens);
             try device.submitKernelEx(q, kernel, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
         } else if (dispatch == .grouped_prefill) {
@@ -965,7 +1580,19 @@ pub const LayerPlan = struct {
         layer: u32,
         expert_perm: ?[]const u32,
     ) !LayerPlan {
-        if (tp.moe_tp_world != 1 or tp.moe_ep_world == 0 or tp.moe_ep_rank >= tp.moe_ep_world or
+        const half = !tp.fitq2_fixed_slice and tp.tp_world == 4 and tp.moe_tp_world == 2 and tp.moe_ep_world == 2 and tp.moe_tp_rank < 2 and
+            tp.moe_inter_local % 128 == 0 and tp.moe_inter_local * 2 == mc.intermediate_size and tp.moe_inter_start == tp.moe_tp_rank * tp.moe_inter_local;
+        const four = tp.fitq2_fixed_slice and tp.tp_world == 4 and tp.moe_tp_world == 4 and tp.moe_ep_world == 1 and
+            tp.moe_tp_rank == tp.tp_rank and tp.moe_tp_rank < 4 and mc.intermediate_size == 2304 and
+            tp.moe_inter_local == weights.fitq2FixedSlice(tp.moe_tp_rank).count and
+            tp.moe_inter_start == weights.fitq2FixedSlice(tp.moe_tp_rank).start;
+        const asymmetric = tp.fitq2_fixed_slice and tp.tp_world == 4 and tp.tp_rank < 4 and
+            tp.moe_ep_world == 2 and tp.moe_tp_world == 2 and tp.moe_ep_rank == tp.tp_rank / 2 and
+            tp.moe_tp_rank == tp.tp_rank % 2 and mc.intermediate_size == 2304 and mc.n_routed_experts == 384 and
+            tp.moe_inter_local == weights.fitq2PairSlice(tp.tp_rank).count and
+            tp.moe_inter_start == weights.fitq2PairSlice(tp.tp_rank).start;
+        const sliced = four or half or asymmetric;
+        if ((!sliced and tp.moe_tp_world != 1) or tp.moe_ep_world == 0 or tp.moe_ep_rank >= tp.moe_ep_world or
             tp.n_experts_local == 0 or tp.n_experts_local * tp.moe_ep_world != mc.n_routed_experts)
         {
             return error.UnsupportedFitq2ExpertPlacement;
@@ -981,12 +1608,12 @@ pub const LayerPlan = struct {
             const records = try weights.fitq2ExpertRecords(&src, mc, layer, global_id);
             expert.* = .{
                 .local_id = @intCast(local_id),
-                .gate_up = try fitq.ResolvedMatrixPlan.resolve(records.gate_up, .full, fitq.v2_codec_opts),
-                .down = try fitq.ResolvedMatrixPlan.resolve(records.down, .full, fitq.v2_codec_opts),
+                .gate_up = try fitq.ResolvedMatrixPlan.resolve(records.gate_up, if (sliced) .{ .split_half_row_shard = .{ .half_rows = mc.intermediate_size, .part_off = tp.moe_inter_start, .part_len = tp.moe_inter_local } } else .full, fitq.v2_codec_opts),
+                .down = try fitq.ResolvedMatrixPlan.resolve(records.down, if (sliced) .{ .k_shard = .{ .k_lo = tp.moe_inter_start, .k_slice = tp.moe_inter_local } } else .full, fitq.v2_codec_opts),
             };
             if (expert.gate_up.needs_reencode_plain8 or expert.down.needs_reencode_plain8 or
                 (expert.down.rot_in != 1 and expert.down.rot_in != 128) or
-                mc.intermediate_size % @max(expert.gate_up.rot_out, 1) != 0)
+                (if (sliced) tp.moe_inter_local else mc.intermediate_size) % @max(expert.gate_up.rot_out, 1) != 0)
             {
                 return error.UnsupportedFitqExpertRotation;
             }
@@ -1057,6 +1684,8 @@ pub const LayerPlan = struct {
         }
         const input_sign_va: u64 = if (first_sign.len > 0) (try arena.allocUpload(device, first_sign, 64)).va else 0;
         try self.stageWithSign(pager, layer_idx, input_sign_va);
+        if (util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_CACHED_HOST") orelse "0"))
+            try pager.publishImmutableFitqRam(layer_idx);
         const gate_up_descs = try self.allocator.alloc(abi.Hix2FitqDesc, self.experts.len);
         defer self.allocator.free(gate_up_descs);
         const down_descs = try self.allocator.alloc(abi.Hix2FitqDesc, self.experts.len);
@@ -1086,6 +1715,10 @@ pub const LayerPlan = struct {
             // Keep descriptor indices in the router's EP order even when placement is reordered.
             gate_up_descs[expert.local_id] = meta.makeDescFitqW13(address);
             down_descs[expert.local_id] = meta.makeDescFitqW2(address);
+            if (cold_pages.len != 0 and cold_pages[expert.local_id].bytes != 0) {
+                const offset = std.math.sub(u64, down_descs[expert.local_id].qdata_va, address) catch return error.InvalidFitq2ExpertPlacement;
+                if (offset == 0 or offset % 64 != 0 or offset >= cold_pages[expert.local_id].bytes) return error.InvalidFitq2ExpertPlacement;
+            }
         }
         const gate_up = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_up_descs), 64);
         const down = try arena.allocUpload(device, std.mem.sliceAsBytes(down_descs), 64);
@@ -1126,8 +1759,9 @@ pub const LayerPlan = struct {
         if (p.rot_in <= 1) return &.{};
         const name = p.sign_in_name orelse return error.MissingFitqSignIn;
         const sign = try self.source.lookupMeta(name);
-        if (sign.kind != .signs or sign.signs_bits_bytes.len != p.signInLen()) return error.InvalidFitqSignIn;
-        return sign.signs_bits_bytes;
+        if (sign.kind != .signs or sign.signs_bits_bytes.len != ((@as(usize, p.k_full) + 31) / 32) * 4 or
+            p.k_lo % 32 != 0 or p.k_lo + p.k_out > p.k_full) return error.InvalidFitqSignIn;
+        return sign.signs_bits_bytes[p.k_lo / 8 ..][0..p.signInLen()];
     }
 
     fn stageWithSign(self: *const LayerPlan, pager: *pager_mod.MoeExpertPager, layer_idx: usize, gate_up_sign_va: u64) !void {
@@ -1212,7 +1846,7 @@ test "FITQ2 TP8 heat order maps all 384 experts and fits both loan banks" {
     try t.expectError(error.InvalidFitq2ExpertOrder, selectLocalExpertOrder(&order, 8, 8, &local));
     try t.expectError(error.InvalidFitq2ExpertOrder, selectLocalExpertOrder(&order, 7, 8, local[0..47]));
     try t.expectEqual(@as(usize, 168), slotsForLoan(local.len, 40));
-    try t.expectEqual(@as(usize, 0), prefillBankSlots(0, 40));
+    try t.expectEqual(@as(usize, 0), prefillBankSlots(0, 40, 0));
 }
 
 test "CompactPlacement.fromTotals increases resident slots within fixed budget" {
@@ -1464,4 +2098,114 @@ test "GroupedTiles.selectRows picks BM16/BM32/BM64 for DSv4.1 TP4 shapes" {
     try t.expectEqual(@as(u32, 64), GroupedTiles.selectRows(12288, 96, true, true, true, true));
     // Fallback to BM16 when BM64 kernels are not loaded
     try t.expectEqual(@as(u32, 16), GroupedTiles.selectRows(12288, 96, true, false, true, false));
+}
+// Include physical signs, scales and packed tiles. This test works on CPU.
+pub fn checkPairedParts(allocator: std.mem.Allocator, layer: *const LayerPlan, local: usize, lower: u32) !void {
+    const t = std.testing;
+    const expert = &layer.experts[local];
+    const half: usize = expert.down.k_out;
+    const k0: usize = lower;
+    for ([_]*const fitq.ResolvedMatrixPlan{ &expert.gate_up, &expert.down }, 0..) |m, i| {
+        try t.expect(m.input_major);
+        const input = try layer.signIn(m);
+        const all_signs = (try layer.source.lookupMeta(m.sign_in_name.?)).signs_bits_bytes;
+        const sign_off: usize = if (i == 1) k0 / 8 else 0;
+        try t.expectEqualSlices(u8, all_signs[sign_off..][0 .. m.k_out / 8], input);
+        const raw = try allocator.alloc(u8, m.qdataLen());
+        defer allocator.free(raw);
+        try m.copyQdataBytes(raw);
+        const signs = try allocator.alloc(u8, m.outSignsLen());
+        defer allocator.free(signs);
+        try m.copyOutSignsBytes(allocator, signs);
+        const scales = try allocator.alloc(u8, m.effScaleLen());
+        defer allocator.free(scales);
+        try m.fillEffScaleBytes(scales);
+        var full = m.*;
+        full.row_ranges_len = 1;
+        full.row_ranges_buf[0] = .{ .row_start = 0, .row_count = m.n_full };
+        full.r_out = m.n_full;
+        full.k_lo = 0;
+        full.k_out = m.k_full;
+        const fs = try allocator.alloc(u8, full.effScaleLen());
+        defer allocator.free(fs);
+        try full.fillEffScaleBytes(fs);
+        const block = m.w_words * 4;
+        if (i == 0) {
+            for (0..2) |part| {
+                const source_row = part * 2304 + k0;
+                const dst_row = part * half;
+                try t.expectEqualSlices(u8, m.out_signs_bytes[source_row / 8 ..][0 .. half / 8], signs[dst_row / 8 ..][0 .. half / 8]);
+                try t.expectEqualSlices(u8, fs[source_row * 4 ..][0 .. half * 4], scales[dst_row * 4 ..][0 .. half * 4]);
+                for (0..5120 / 16) |kt| {
+                    const off = (kt * 4608 + source_row) / 16 * block;
+                    const dest = (kt * 2 * half + dst_row) / 16 * block;
+                    try t.expectEqualSlices(u8, m.qdata_src_bytes[off..][0 .. half / 16 * block], raw[dest..][0 .. half / 16 * block]);
+                }
+            }
+        } else {
+            try t.expectEqualSlices(u8, m.out_signs_bytes, signs);
+            try t.expectEqualSlices(u8, fs, scales);
+            const offset = (k0 / 16) * (5120 / 16) * block;
+            try t.expectEqualSlices(u8, m.qdata_src_bytes[offset..][0..raw.len], raw);
+        }
+    }
+}
+
+test "deepseek41 FITQ2 sorted tile bounds and TP8 fallback" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |wide_tile| {
+        const test_tiles: GroupedTiles = .{ .rows = if (wide_tile) 64 else 16, .sorted_ids_va = 0, .cta_info_va = 0, .num_ctas_va = 0 };
+        for (0..194) |a| for (0..194) |b| {
+            const m = test_tiles.rows;
+            const required = (a + m - 1) / m + (b + m - 1) / m;
+            try t.expect(test_tiles.maxCtas(@intCast(a + b), 2) >= required);
+        };
+    }
+}
+
+test "deepseek41 FITQ2 packed hot pages exclude both prefill regions and boundary overlaps" {
+    var item = PackedLoan{ .slots = 429, .stride = 512, .offset = 0, .base = 0 };
+    for (0..860) |i| {
+        item.base = @intCast(i);
+        const safe = (i >= 192 and i + 24 <= 429) or (i >= 621 and i + 24 <= 858);
+        try std.testing.expectEqual(safe, item.untouched(512, 192));
+        try std.testing.expect(!item.untouched(512, 96));
+    }
+    item.base = 405;
+    item.offset = 256;
+    try std.testing.expect(!item.untouched(512, 192));
+    item.base = 621;
+    try std.testing.expect(item.untouched(512, 192));
+    try std.testing.expect(!item.untouched(256, 192));
+}
+
+test "deepseek41 FITQ2 packed widths isolate live slots and both prefill overwrite regions" {
+    const t = std.testing;
+    try t.expectEqual(@as(u32, 24), try PackedLoan.chooseHot(24, null));
+    try t.expectEqual(@as(u32, 16), try PackedLoan.chooseHot(16, "12"));
+    try t.expectEqual(@as(u32, 12), try PackedLoan.chooseHot(24, "12"));
+    for ([_][]const u8{ "0", "11", "13", "25", "xx" }) |bad|
+        try t.expectError(error.InvalidFitq2ExpertPlacement, PackedLoan.chooseHot(24, bad));
+    var pages: [40]usize = undefined;
+    var layout: [40]PackedLoan = undefined;
+    const max: usize = 8634112;
+    for (&pages, 0..) |*p, i| p.* = max - 256 * (i % 7) * 1024;
+    var previous: usize = 0;
+    for ([_]usize{ 12, 16, 20, 24 }) |width| {
+        for ([_]u32{ 1, 2, 8 }) |tp| try t.expect(try PackedLoan.plan(tp, 2, true, &pages, 192, 16, width, &layout) == null);
+        const n = (try PackedLoan.plan(4, 2, true, &pages, 192, 16, width, &layout)).?;
+        try t.expect(n > previous and n >= 192 and n < 488);
+        previous = n;
+        var cursor: usize = 17 * max;
+        for (layout) |item| {
+            try t.expectEqual(width, item.hot);
+            try t.expectEqual(cursor, item.offset + @as(usize, item.base) * item.stride);
+            try t.expect(item.offset + 16 * item.stride <= 17 * max);
+            const end = cursor + width * item.stride;
+            const hit = cursor < 192 * max or (cursor < (n + 192) * max and end > n * max);
+            try t.expectEqual(!hit, item.untouched(max, 192));
+            cursor = end;
+        }
+        try t.expect(cursor <= 2 * n * max);
+    }
 }

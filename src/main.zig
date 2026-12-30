@@ -678,6 +678,13 @@ pub fn main(init: std.process.Init) !void {
     const is_mistral5_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .mistral5;
     const is_glimmer_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .muse_glimmer;
     const is_deepseek41_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .deepseek41;
+    if (cli.fitq2_preset != .off) {
+        if (!is_deepseek41_serve or active_model_cfg.quant_format != .fitq or active_model_cfg.quant_version != 2) {
+            try out.print("The V620 TP4 preset requires a DeepSeek V4.1 FITQ2 checkpoint.\n", .{});
+            return error.InvalidArgs;
+        }
+        util_mod.env.fitq2_preset.active = cli.fitq2_preset;
+    }
     const is_modernbert_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .modernbert;
     const is_hy41_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .hy41;
     const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve and !is_deepseek41_serve and !is_modernbert_serve and !is_hy41_serve;
@@ -747,6 +754,13 @@ pub fn main(init: std.process.Init) !void {
     }
     const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
     defer allocator.free(gpu_list);
+    if (cli.fitq2_preset != .off) {
+        try out.print("[hix2-serve] preset={s} mode={s} tp={d} mtp={s} slots={d} context={d} prefill={d} offload_pct={d} sdma={}\n", .{
+            util_mod.env.fitq2_preset.name, @tagName(cli.fitq2_preset), cli.tp_world,            @tagName(cli.mtp_steps),
+            cli.max_active_seqs,            cli.max_seq_len_opt.?,      cli.prefill_chunk_opt.?, cli.moe_offload_pct.?,
+            cli.sdma_enabled,
+        });
+    }
     if (cli.command == .quality and gpu_list.len != 1) {
         try out.print("Error: 'hix2 quality' supports exactly one GPU via --gpus <N> (got '{s}')\n", .{cli.gpus_csv orelse ""});
         return error.InvalidArgs;

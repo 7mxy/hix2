@@ -1340,6 +1340,228 @@ pub fn parseApiRequestWithOpts(
         else => return error.InvalidJsonBody,
     };
 
+    const preset = util.env.fitq2_preset;
+    if (preset.active != .off) {
+        var mode = preset.active;
+        if (root.get("hix2_tp4_case")) |v| {
+            if (v != .string) return error.InvalidJsonBody;
+            mode = std.meta.stringToEnum(preset.Mode, v.string) orelse return error.InvalidJsonBody;
+        }
+        preset.requestDefaults(mode, &sampling);
+    }
+
+    if (preset.active != .off) {
+        if (root.get("hix2_draft_depth")) |depth| {
+            if (jsonInt(depth)) |value| {
+                if (value >= 0 and value <= 5) sampling.hix2_draft_depth = @intCast(value);
+            }
+        }
+        if (root.get("hix2_fitq2_mask_copy")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_mask_copy = value.bool;
+        }
+        if (root.get("hix2_fitq2_pair_issue")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_pair_issue = value.bool;
+        }
+        if (root.get("hix2_fitq2_taper")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_taper = value.bool;
+        }
+        if (root.get("hix2_fitq2_shared_tail")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_shared_tail = value.bool;
+        }
+        if (root.get("hix2_fitq2_tail_cone")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_tail_cone = value.bool;
+        }
+        if (root.get("hix2_fitq2_copy_blocks")) |blocks| {
+            if (jsonInt(blocks)) |v| {
+                if (v == 1 or v == 2 or v == 4 or v == 8) sampling.hix2_fitq2_copy_blocks = @intCast(v);
+            }
+        }
+        if (root.get("hix2_fitq2_stage_min_uses")) |minimum| {
+            if (jsonInt(minimum)) |value| {
+                if (value >= 0 and value <= 9) sampling.hix2_fitq2_stage_min_uses = @intCast(value);
+            }
+        }
+        if (root.get("hix2_fitq2_align_tail")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_align_tail = value.bool;
+        }
+        if (root.get("hix2_fitq2_round_hint")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_round_hint = value.bool;
+        }
+        if (root.get("hix2_fitq2_sixth")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_sixth = value.bool;
+        }
+        if (root.get("hix2_fitq2_draft_stats")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_draft_stats = value.bool;
+        }
+        if (root.get("hix2_fitq2_gate_first")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_gate_first = value.bool;
+        }
+        if (root.get("hix2_fitq2_resident_first")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_resident_first = value.bool;
+        }
+        if (root.get("hix2_fitq2_frequency")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_frequency = value.bool;
+        }
+        if (root.get("hix2_fitq2_pipelined_copy")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_pipelined_copy = value.bool;
+        }
+        if (root.get("hix2_fitq2_adaptive_loan")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_adaptive_loan = value.bool;
+        }
+        if (root.get("hix2_fitq2_byte_cache")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_byte_cache = value.bool;
+        }
+        if (root.get("hix2_fitq2_plain8")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_plain8 = value.bool;
+        }
+        if (root.get("hix2_fitq2_reuse8")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_reuse8 = value.bool;
+        }
+        if (root.get("hix2_fitq2_row_select")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_row_select = value.bool;
+        }
+        if (root.get("hix2_fitq2_score_prefix")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_score_prefix = value.bool;
+        }
+        if (root.get("hix2_fitq2_joint_profile")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_joint_profile = value.bool;
+        }
+        if (root.get("hix2_fitq2_tile_verify")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_tile_verify = value.bool;
+        }
+        if (root.get("hix2_fitq2_joint16")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_joint16 = value.bool;
+        }
+        if (root.get("hix2_fitq2_joint24")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_joint24 = value.bool;
+        }
+        if (root.get("hix2_fitq2_score_floor")) |raw| {
+            if (jsonInt(raw)) |v| {
+                if (v >= 1 and v <= 100) sampling.hix2_fitq2_score_floor = @intCast(v);
+            }
+        }
+        if (root.get("hix2_fitq2_vary_depth")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_vary_depth = value.bool;
+        }
+        if (root.get("hix2_fitq2_wide_prefill")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_wide_prefill = value.bool;
+        }
+
+        if (root.get("hix2_fitq2_check_joint_mla")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_check_joint_mla = value.bool;
+        }
+        if (root.get("hix2_fitq2_joint_mla")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_joint_mla = value.bool;
+        }
+        if (root.get("hix2_fitq2_drain")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_drain = value.bool;
+        }
+        if (root.get("hix2_fitq2_narrow_index")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_narrow_index = value.bool;
+        }
+        if (root.get("hix2_fitq2_gate_norm")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_gate_norm = value.bool;
+        }
+        if (root.get("hix2_fitq2_limit_gate")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_limit_gate = value.bool;
+        }
+        if (root.get("hix2_fitq2_mixed_budget")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_mixed_budget = value.bool;
+        }
+        if (root.get("hix2_fitq2_prefix_kv_only")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_prefix_kv_only = value.bool;
+        }
+        if (root.get("hix2_fitq2_pf_overlap")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_pf_overlap = value.bool;
+        }
+        if (root.get("hix2_fitq2_pf_fences")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_pf_fences = value.bool;
+        }
+        if (root.get("hix2_fitq2_pf_early")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_pf_early = value.bool;
+        }
+        if (root.get("hix2_fitq2_engram_cache")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_engram_cache = value.bool;
+        }
+        if (root.get("hix2_fitq2_engram_parallel")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_engram_parallel = value.bool;
+        }
+        if (root.get("hix2_fitq2_engram_wide")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_engram_wide = value.bool;
+        }
+        if (root.get("hix2_fitq2_engram_dual")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_engram_dual = value.bool;
+        }
+        if (root.get("hix2_fitq2_preserve_hot")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_preserve_hot = value.bool;
+        }
+        if (root.get("hix2_fitq2_pair_prefix")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_pair_prefix = value.bool;
+        }
+        if (root.get("hix2_fitq2_pair_overlap")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_pair_overlap = value.bool;
+        }
+        if (root.get("hix2_fitq2_pair_trace")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_pair_trace = value.bool;
+        }
+        if (root.get("hix2_fitq2_yield_tail")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_yield_tail = value.bool;
+        }
+        if (root.get("hix2_fitq2_mixed_floor")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_mixed_floor = value.bool;
+        }
+        if (root.get("hix2_fitq2_align_group")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_align_group = value.bool;
+        }
+        if (root.get("hix2_fitq2_rope_batch")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_rope_batch = value.bool;
+        }
+        if (root.get("hix2_fitq2_draft_batch")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_draft_batch = value.bool;
+        }
+        if (root.get("hix2_fitq2_draft_three")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_draft_three = value.bool;
+        }
+        if (root.get("hix2_fitq2_check_draft_batch")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_check_draft_batch = value.bool;
+        }
+        if (root.get("hix2_fitq2_group_index")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_group_index = value.bool;
+        }
+        if (root.get("hix2_fitq2_grid24")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_grid24 = value.bool;
+        }
+        if (root.get("hix2_fitq2_head24")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_head24 = value.bool;
+        }
+        if (root.get("hix2_fitq2_seed_tail")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_seed_tail = value.bool;
+        }
+        if (root.get("hix2_fitq2_check_index")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_check_index = value.bool;
+        }
+        if (root.get("hix2_fitq2_joint_shardq")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_joint_shardq = value.bool;
+        }
+        if (root.get("hix2_fitq2_joint")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_joint = value.bool;
+        }
+        if (root.get("hix2_fitq2_expert48")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_expert48 = value.bool;
+        }
+        if (root.get("hix2_fitq2_compact_groups")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_compact_groups = value.bool;
+        }
+        if (root.get("hix2_fitq2_host_reduce")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_host_reduce = value.bool;
+        }
+        if (root.get("hix2_fitq2_defer_engram")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_defer_engram = value.bool;
+        }
+        if (root.get("hix2_fitq2_profile_copy")) |value| {
+            if (value == .bool) sampling.hix2_fitq2_profile_copy = value.bool;
+        }
+    }
     if (root.get("model")) |mv| {
         if (mv == .string) {
             allocator.free(model_name);
@@ -5635,4 +5857,76 @@ test "deepseek41 chat no-think history preserves the original prefix only when r
         try t.expectEqualStrings(case.expected, text[left..right]);
     }
     try t.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(t.allocator, "POST", method, input ++ "],\"chat_template_kwargs\":{\"preserve_no_think_history\":1}}", "dsv41", .deepseek41));
+}
+
+test "FITQ2 mixed tail yielding requires an explicit bool and is request local" {
+    const before = util.env.fitq2_preset.active;
+    defer util.env.fitq2_preset.active = before;
+    util.env.fitq2_preset.active = .c4;
+    const t = std.testing;
+    for ([_][]const u8{
+        \\{"prompt":"a","hix2_fitq2_yield_tail":true,"hix2_fitq2_prefix_kv_only":true,"hix2_fitq2_pf_overlap":true,"hix2_fitq2_pf_fences":true,"hix2_fitq2_pf_early":true,"hix2_fitq2_engram_cache":true,"hix2_fitq2_engram_parallel":true,"hix2_fitq2_engram_wide":true,"hix2_fitq2_engram_dual":true}
+        ,
+        \\{"prompt":"b"}
+        ,
+        \\{"prompt":"c","hix2_fitq2_yield_tail":"true","hix2_fitq2_prefix_kv_only":"true","hix2_fitq2_pf_overlap":"true","hix2_fitq2_pf_fences":"true","hix2_fitq2_pf_early":"true","hix2_fitq2_engram_cache":"true","hix2_fitq2_engram_parallel":"true","hix2_fitq2_engram_wide":"true","hix2_fitq2_engram_dual":"true"}
+        ,
+        \\{"prompt":"d","hix2_fitq2_yield_tail":false,"hix2_fitq2_prefix_kv_only":false,"hix2_fitq2_pf_overlap":false,"hix2_fitq2_pf_fences":false,"hix2_fitq2_pf_early":false,"hix2_fitq2_engram_cache":false,"hix2_fitq2_engram_parallel":false,"hix2_fitq2_engram_wide":false,"hix2_fitq2_engram_dual":false}
+        ,
+    }, 0..) |body, i| {
+        var req = try parseApiRequestWithOpts(t.allocator, "POST", "/v1/completions", body, "model", .{});
+        defer req.deinit();
+        try t.expectEqual(i == 0, req.sampling.hix2_fitq2_yield_tail);
+        try t.expectEqual(i == 0, req.sampling.hix2_fitq2_prefix_kv_only);
+        try t.expectEqual(i == 0, req.sampling.hix2_fitq2_pf_overlap);
+        try t.expectEqual(i == 0, req.sampling.hix2_fitq2_pf_fences);
+        try t.expectEqual(i == 0, req.sampling.hix2_fitq2_pf_early);
+        try t.expectEqual(i == 0, req.sampling.hix2_fitq2_engram_cache);
+        try t.expectEqual(i == 0, req.sampling.hix2_fitq2_engram_parallel);
+        try t.expectEqual(i == 0, req.sampling.hix2_fitq2_engram_wide);
+        try t.expectEqual(i == 0, req.sampling.hix2_fitq2_engram_dual);
+        try t.expect(!req.sampling.hix2_fitq2_mixed_budget and !req.sampling.hix2_fitq2_mixed_floor);
+    }
+}
+
+test "V620 preset sets request defaults without changing user sampling" {
+    var params = SamplingParams{ .temperature = 0.75, .seed = 17 };
+    const preset = util.env.fitq2_preset;
+    preset.requestDefaults(.c4, &params);
+    try std.testing.expect(params.hix2_fitq2_joint and params.hix2_fitq2_draft_batch);
+    try std.testing.expect(params.temperature == 0.75 and params.seed == 17);
+    var one = SamplingParams{};
+    preset.requestDefaults(.c1, &one);
+    try std.testing.expect(!one.hix2_fitq2_joint and one.hix2_fitq2_narrow_index);
+    var two = SamplingParams{};
+    preset.requestDefaults(.c2, &two);
+    try std.testing.expect(two.hix2_fitq2_joint and two.hix2_fitq2_align_group);
+}
+
+test "V620 preset normal requests, concurrency selection, opt-out and overrides" {
+    const preset = util.env.fitq2_preset;
+    const before = preset.active;
+    defer preset.active = before;
+    const alloc = std.testing.allocator;
+    const url = "/v1/chat/completions";
+    const api = parseApiRequestWithTemplate;
+    const msg = "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    const body = "{\"hix2_tp4_case\":\"c1\"," ++ msg;
+    var plain = try api(alloc, "POST", url, body, "mistral5", .mistral5);
+    defer plain.deinit();
+    try std.testing.expect(!plain.sampling.hix2_fitq2_narrow_index);
+    preset.active = .c4;
+    var group = try api(alloc, "POST", url, "{" ++ msg, "mistral5", .mistral5);
+    defer group.deinit();
+    try std.testing.expect(group.sampling.hix2_fitq2_joint and group.sampling.hix2_fitq2_score_floor == 25);
+    var single = try api(alloc, "POST", url, body, "mistral5", .mistral5);
+    defer single.deinit();
+    try std.testing.expect(single.sampling.hix2_fitq2_narrow_index and !single.sampling.hix2_fitq2_joint);
+    var custom = try api(alloc, "POST", url, "{\"hix2_fitq2_joint\":false,\"temperature\":0.75,\"max_tokens\":13," ++ msg, "mistral5", .mistral5);
+    defer custom.deinit();
+    try std.testing.expect(!custom.sampling.hix2_fitq2_joint and custom.sampling.temperature == 0.75 and custom.sampling.max_tokens == 13);
+    var off = try api(alloc, "POST", url, "{\"hix2_tp4_case\":\"off\"," ++ msg, "mistral5", .mistral5);
+    defer off.deinit();
+    try std.testing.expect(!off.sampling.hix2_fitq2_joint);
+    try std.testing.expectError(error.InvalidJsonBody, api(alloc, "POST", url, "{\"hix2_tp4_case\":\"typo\"," ++ msg, "mistral5", .mistral5));
 }

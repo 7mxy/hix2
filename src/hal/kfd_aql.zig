@@ -1374,6 +1374,11 @@ pub const KfdAql = struct {
         return self.createQueueInternalEx(dev, .normal, qos.is_realtime, cu_mask_spec, qos.apply_auto_prefill_mask);
     }
 
+    // Check the vtable before using a backend-specific operation.
+    pub fn fromNativeHal(device: hal.DeviceHAL) ?*KfdAql {
+        return if (device.vtable == &vtable) fromCtx(device.ctx) else null;
+    }
+
     pub fn setQueueCuMask(self: *KfdAql, q_handle: hal.QueueHandle, mask_words: []const u32) CuMaskError!void {
         self.mu.lock();
         defer self.mu.unlock();

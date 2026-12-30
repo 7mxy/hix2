@@ -669,6 +669,24 @@ const LayerNvmeTable = struct {
     packed_rows: ?PackedRows = null,
     cache_hits: u64 = 0,
     cache_misses: u64 = 0,
+    // Bounded, table-local copy of the exact FP16 expansion. Independent
+    // tags keep it valid when a packed entry is evicted or overwritten.
+    expanded_tags: []u64 = &.{},
+    expanded_data: []u8 = &.{},
+
+    fn enableExpanded(self: *LayerNvmeTable, capacity: usize) !void {
+        if (self.expanded_tags.len != 0) return;
+        const stride = self.projectionRowBytes();
+        if (self.packed_rows == null or stride == 0 or capacity < 2 or
+            !std.math.isPowerOfTwo(capacity) or capacity > (64 * 1024 * 1024) / stride)
+            return error.InvalidEngramCacheSize;
+        const tags = try self.allocator.alloc(u64, capacity);
+        errdefer self.allocator.free(tags);
+        const data = try self.allocator.alloc(u8, capacity * stride);
+        @memset(tags, EMPTY_TAG);
+        self.expanded_tags = tags;
+        self.expanded_data = data;
+    }
 
     fn openReadOnlyNoReadahead(path: []const u8) !st.Fd {
         return openNvmeFd(path, false);
@@ -759,6 +777,8 @@ const LayerNvmeTable = struct {
     }
 
     fn deinit(self: *LayerNvmeTable) void {
+        self.allocator.free(self.expanded_data);
+        self.allocator.free(self.expanded_tags);
         if (self.packed_rows) |packed_rows| self.allocator.free(packed_rows.row_fp32);
         self.allocator.free(self.batch_miss_pos);
         self.allocator.free(self.set_rr);
@@ -1045,6 +1065,25 @@ pub const EngramNvmeStore = struct {
     /// Persistent pool for multi-layer gather fan-out in `gatherRowsMulti` (avoids per-step spawn/join).
     multi_pool: ?*pool_mod.ThreadPool = null,
 
+    // Keep the file read width fixed. Each slot owns all its mutable state,
+    // including its optional expansion pool, even when both tables run at once.
+    expansion_pools: [MAX_ENGRAM_LAYERS]?*pool_mod.ThreadPool = @splat(null),
+
+    fn expansionPool(self: *EngramNvmeStore, slot: usize, requested: usize) ?*pool_mod.ThreadPool {
+        const fallback = self.io_pools[slot] orelse return null;
+        if (requested <= fallback.num_threads) return fallback;
+        const width = @min(requested, std.Thread.getCpuCount() catch return fallback);
+        if (width <= fallback.num_threads) return fallback;
+        const ptr = &self.expansion_pools[slot];
+        if (ptr.*) |p| {
+            if (p.num_threads == width) return p;
+            p.deinit();
+            ptr.* = null;
+        }
+        ptr.* = pool_mod.ThreadPool.init(self.allocator, width) catch return fallback;
+        return ptr.*;
+    }
+
     pub fn init(allocator: std.mem.Allocator) EngramNvmeStore {
         return .{ .allocator = allocator };
     }
@@ -1052,6 +1091,10 @@ pub const EngramNvmeStore = struct {
     pub fn deinit(self: *EngramNvmeStore) void {
         if (self.multi_pool) |mp| mp.deinit();
         self.multi_pool = null;
+        for (&self.expansion_pools) |*p_opt| {
+            if (p_opt.*) |p| p.deinit();
+            p_opt.* = null;
+        }
         for (&self.io_pools) |*p_opt| {
             if (p_opt.*) |p| p.deinit();
             p_opt.* = null;
@@ -1203,13 +1246,58 @@ pub const EngramNvmeStore = struct {
 
     /// Stage legacy quantized rows or FP16 FITQ2 rows in row-id order for WKV.
     pub fn gatherProjectionRows(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
+        return self.project(slot, row_ids, out_q, out_sc, null);
+    }
+
+    // Streams and FP16 output share one allocation. For a remaining prefix
+    // of end packed rows, output starting at ceil(end * packed / 512) is
+    // disjoint from every unread byte. Complete each suffix before reusing
+    // the pool for the next one. Small prefixes use the existing reverse loop.
+    const ExpandSuffix = struct {
+        encoding: LayerNvmeTable.PackedRows,
+        streams: []const u8,
+        scales: []const u8,
+        out: []u8,
+        row_bytes: usize,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn expand(ctx: *@This(), start: usize, end: usize) void {
+            var row: [256]f32 = undefined;
+            for (start..end) |i| {
+                decodeFitq2Row(ctx.encoding, ctx.streams, ctx.scales, ctx.row_bytes, i, &row) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                const dst = ctx.out[i * 512 ..][0..512];
+                for (row, 0..) |v, j| {
+                    const half: f16 = @floatCast(v);
+                    std.mem.writeInt(u16, dst[j * 2 ..][0..2], @bitCast(half), .little);
+                }
+            }
+        }
+    };
+
+    pub const ProjectionStats = struct {
+        parallel: bool = false,
+        requested_workers: usize = 0,
+        parallel_rows: usize = 0,
+        workers: usize = 0,
+        cache: bool,
+        reset: bool,
+        io: std.Io,
+        hits: usize = 0,
+        gather_us: i96 = 0,
+        expand_us: i96 = 0,
+    };
+
+    pub fn project(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8, stats: ?*ProjectionStats) !void {
         if (slot >= self.tables.len) return error.InvalidTableIndex;
         const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
         if (row_ids.len >= 2 and tbl.hasAnyMiss(row_ids)) self.ensureIoPool(slot);
-        try self.gatherProjectionRowsNoInit(slot, row_ids, out_q, out_sc);
+        try self.gatherProjectionRowsNoInit(slot, row_ids, out_q, out_sc, stats);
     }
 
-    fn gatherProjectionRowsNoInit(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
+    fn gatherProjectionRowsNoInit(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8, stats: ?*ProjectionStats) !void {
         if (slot >= self.tables.len) return error.InvalidTableIndex;
         const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
         const packed_rows = tbl.packed_rows orelse return self.gatherRowsNoInit(slot, row_ids, out_q, out_sc);
@@ -1217,16 +1305,59 @@ pub const EngramNvmeStore = struct {
         if (out_q.len != row_ids.len * fp16_row_bytes or out_sc.len != row_ids.len * 2) return error.LengthMismatch;
         for (row_ids) |row| if (row >= tbl.total_rows) return error.IndexOutOfRange;
 
+        const cached = if (stats) |stx| stx.cache else false;
+        if (cached) {
+            try tbl.enableExpanded(131072);
+            if (stats.?.reset) @memset(tbl.expanded_tags, EMPTY_TAG);
+        }
         const packed_row_bytes = tbl.head_dim;
         const streams = out_q[0 .. row_ids.len * packed_row_bytes];
+        const start = if (stats) |x| std.Io.Timestamp.now(x.io, .awake) else undefined;
         try self.gatherRowsNoInit(slot, row_ids, streams, out_sc);
+        const gathered = if (stats) |x| std.Io.Timestamp.now(x.io, .awake) else undefined;
         // Expand in reverse so FP16 writes cannot clobber any earlier packed row.
         var i = row_ids.len;
+        if (stats) |meter| {
+            if (meter.parallel and !cached and fp16_row_bytes == 512 and packed_row_bytes < 512) {
+                if (self.expansionPool(slot, meter.requested_workers)) |pool| {
+                    while (i >= 1024 and pool.num_threads > 1) {
+                        const begin = (i * packed_row_bytes + 511) / 512;
+                        if (i - begin < 512) break;
+                        var ctx: ExpandSuffix = .{
+                            .encoding = packed_rows,
+                            .streams = streams[begin * packed_row_bytes .. i * packed_row_bytes],
+                            .scales = out_sc[begin * 2 .. i * 2],
+                            .out = out_q[begin * 512 .. i * 512],
+                            .row_bytes = packed_row_bytes,
+                        };
+                        pool.parallelForStatic(i - begin, &ctx, ExpandSuffix.expand);
+                        if (ctx.failed.load(.acquire)) return error.InvalidEngramExpansion;
+                        meter.parallel_rows += i - begin;
+                        meter.workers = pool.num_threads;
+                        i = begin;
+                    }
+                }
+            }
+        }
         while (i > 0) {
             i -= 1;
-            try decodeFitq2Row(packed_rows, streams, out_sc, packed_row_bytes, i, packed_rows.row_fp32);
             const expanded = out_q[i * fp16_row_bytes ..][0..fp16_row_bytes];
+            const index: usize = if (cached) @intCast((row_ids[i] *% 0x9e3779b97f4a7c15) >> @intCast(64 - @ctz(tbl.expanded_tags.len))) else 0;
+            if (cached and tbl.expanded_tags[index] == row_ids[i]) {
+                @memcpy(expanded, tbl.expanded_data[index * fp16_row_bytes ..][0..fp16_row_bytes]);
+                stats.?.hits += 1;
+                continue;
+            }
+            try decodeFitq2Row(packed_rows, streams, out_sc, packed_row_bytes, i, packed_rows.row_fp32);
             f32SliceToF16LeBytes(packed_rows.row_fp32, expanded);
+            if (cached) {
+                @memcpy(tbl.expanded_data[index * fp16_row_bytes ..][0..fp16_row_bytes], expanded);
+                tbl.expanded_tags[index] = row_ids[i];
+            }
+        }
+        if (stats) |x| {
+            x.gather_us = @divTrunc(start.durationTo(gathered).nanoseconds, 1000);
+            x.expand_us = @divTrunc(gathered.durationTo(std.Io.Timestamp.now(x.io, .awake)).nanoseconds, 1000);
         }
     }
 
@@ -1283,7 +1414,7 @@ pub const EngramNvmeStore = struct {
         const runOne = struct {
             fn call(store: *EngramNvmeStore, r: GatherReq) !void {
                 if (r.stage_projection) {
-                    try store.gatherProjectionRowsNoInit(r.slot, r.row_ids, r.out_q, r.out_sc);
+                    try store.gatherProjectionRowsNoInit(r.slot, r.row_ids, r.out_q, r.out_sc, null);
                 } else {
                     try store.gatherRowsNoInit(r.slot, r.row_ids, r.out_q, r.out_sc);
                 }
@@ -1682,6 +1813,53 @@ test "deepseek41 FITQ2 Engram gathers packed rows from shard offsets" {
     try store.gatherRowsMulti(&.{.{ .slot = 0, .row_ids = &.{ 1, 0, 1 }, .out_q = &staged, .out_sc = &scales, .stage_projection = true }});
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&gathered), &staged);
     try t.expectEqual(@as(u64, 7), tbl.cache_hits);
+    try t.expectError(error.InvalidEngramCacheSize, tbl.enableExpanded(3));
+    try tbl.enableExpanded(2);
+    var stats: EngramNvmeStore.ProjectionStats = .{ .cache = true, .reset = true, .io = io };
+    for ([_]usize{ 1, 3, 1 }, 0..) |hits, j| {
+        stats.reset = j != 1;
+        stats.hits = 0;
+        @memset(&staged, 0xAB);
+        try store.project(0, &.{ 1, 0, 1 }, &staged, &scales, &stats);
+        try t.expectEqual(hits, stats.hits);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&gathered), &staged);
+    }
+
+    // Odd lengths exercise partial suffixes and the in-place boundary.
+    const many = try allocator.alloc(u64, 8195);
+    defer allocator.free(many);
+    for (many, 0..) |*id, j| id.* = (j ^ (j >> 3)) & 1;
+    const wide_sc = try allocator.alloc(u8, many.len * 2);
+    defer allocator.free(wide_sc);
+    const wide_out = try allocator.alloc(u8, many.len * 512);
+    defer allocator.free(wide_out);
+    const serial = try allocator.alloc(u8, wide_out.len);
+    defer allocator.free(serial);
+    for ([_]usize{ 1023, 1024, 4095, 8195 }) |n| {
+        const ids = many[0..n];
+        const sc = wide_sc[0 .. n * 2];
+        const dst = wide_out[0 .. n * 512];
+        try store.project(0, ids, serial[0..dst.len], sc, null);
+        @memset(dst, 0xa5);
+        var meter: EngramNvmeStore.ProjectionStats = .{ .parallel = true, .cache = false, .reset = true, .io = io };
+        try store.project(0, ids, dst, sc, &meter);
+        try t.expectEqualSlices(u8, serial[0..dst.len], dst);
+        try t.expectEqual(n >= 1024, meter.parallel_rows > 0);
+        try t.expect(n - meter.parallel_rows < 1024);
+        if (n == many.len) {
+            const baseline = meter.workers;
+            for ([_]usize{ 24, 48, 48, 24, 0 }) |requested| {
+                meter.requested_workers = requested;
+                meter.parallel_rows = 0;
+                meter.workers = 0;
+                @memset(dst, 0x5a);
+                try store.project(0, ids, dst, sc, &meter);
+                try t.expectEqualSlices(u8, serial[0..dst.len], dst);
+                try t.expectEqual(baseline, store.io_pools[0].?.num_threads);
+                try t.expect(meter.workers >= baseline and meter.workers <= @max(requested, baseline));
+            }
+        }
+    }
 }
 
 test "deepseek41 EngramNvmeStore gatherRowsMulti matches per-layer gatherRows" {

@@ -2212,15 +2212,14 @@ static inline void fitq2_gemm_bm64_bn128_bk128_nax_impl(
     uint3 tg_id,
     uint32_t tid,
     threadgroup int8_t* tg_a,
-    threadgroup int8_t* tg_b0,
-    threadgroup int8_t* tg_b1,
+    threadgroup int8_t* tg_b,
     threadgroup float* tg_sc,
     threadgroup float* tg_sm,
     threadgroup uint32_t* out_pid_tg,
     threadgroup uint32_t* src_row_tg) {
     constexpr uint32_t BM = 64u;
     constexpr uint32_t CTA_THREADS = 256u;
-    constexpr uint32_t CAP = 16u;
+    constexpr uint32_t CAP = 32u;
 
     const bool is_moe = (args.sorted_ids_va != 0ull);
     uint32_t eid = 0u;
@@ -2282,18 +2281,15 @@ static inline void fitq2_gemm_bm64_bn128_bk128_nax_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    using GemmI8 = hix2_metal::KirMetalNaxTileSpec<64, 64, 128, 8, int8_t, int8_t, int32_t, false, true, false, 1, 0>;
+    using GemmI8 = hix2_metal::KirMetalNaxTileSpec<64, 128, 128, 8, int8_t, int8_t, int32_t, false, true, false, 1, 0>;
     typename GemmI8::op_type op;
-    auto cT0 = op.template get_destination_cooperative_tensor<typename GemmI8::tg_tensor_a, typename GemmI8::tg_tensor_b, int32_t>();
-    auto cT1 = op.template get_destination_cooperative_tensor<typename GemmI8::tg_tensor_a, typename GemmI8::tg_tensor_b, int32_t>();
-    auto fT0 = op.template get_destination_cooperative_tensor<typename GemmI8::tg_tensor_a, typename GemmI8::tg_tensor_b, float>();
-    auto fT1 = op.template get_destination_cooperative_tensor<typename GemmI8::tg_tensor_a, typename GemmI8::tg_tensor_b, float>();
+    auto cT = op.template get_destination_cooperative_tensor<typename GemmI8::tg_tensor_a, typename GemmI8::tg_tensor_b, int32_t>();
+    auto fT = op.template get_destination_cooperative_tensor<typename GemmI8::tg_tensor_a, typename GemmI8::tg_tensor_b, float>();
     uint32_t lm_arr[CAP];
     #pragma unroll
     for (uint16_t i = 0u; i < CAP; ++i) {
-        fT0[i] = 0.0f;
-        fT1[i] = 0.0f;
-        lm_arr[i] = uint32_t(cT0.get_multidimensional_index(i)[1]);
+        fT[i] = 0.0f;
+        lm_arr[i] = uint32_t(cT.get_multidimensional_index(i)[1]);
     }
 
     const uint32_t hw = tid >> 4;
@@ -2334,19 +2330,15 @@ static inline void fitq2_gemm_bm64_bn128_bk128_nax_impl(
                 }
             }
             threadgroup uint32_t* bp = reinterpret_cast<threadgroup uint32_t*>(
-                ((rtl < 4u) ? tg_b0 : tg_b1) + ((rtl & 3u) * 16u + r) * 128u + ktl * 16u);
+                tg_b + (rtl * 16u + r) * 128u + ktl * 16u);
             bp[0] = q[0]; bp[1] = q[1]; bp[2] = q[2]; bp[3] = q[3];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        GemmI8::run_tg(op, tg_a, tg_b0, cT0);
-        GemmI8::run_tg(op, tg_a, tg_b1, cT1);
+        GemmI8::run_tg(op, tg_a, tg_b, cT);
         #pragma unroll
         for (uint16_t i = 0u; i < CAP; ++i) {
             const uint32_t lm = lm_arr[i];
-            const float sc = tg_sc[lm];
-            const float sm = tg_sm[lm];
-            fT0[i] += fma(float(cT0[i]), sc, sm);
-            fT1[i] += fma(float(cT1[i]), sc, sm);
+            fT[i] += fma(float(cT[i]), tg_sc[lm], tg_sm[lm]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -2372,15 +2364,13 @@ static inline void fitq2_gemm_bm64_bn128_bk128_nax_impl(
             const uint32_t m_hi = ((count - m_start) < 8u) ? (count - m_start) : 8u;
             #pragma unroll
             for (uint16_t i = 0u; i < CAP; ++i) {
-                auto coord = fT0.get_multidimensional_index(i);
+                auto coord = fT.get_multidimensional_index(i);
                 const uint32_t lm = uint32_t(coord[1]);
                 const uint32_t ln = uint32_t(coord[0]);
                 if (lm >= m_start && lm < m_start + m_hi) {
                     const uint32_t rm = lm - m_start;
-                    const uint32_t col0 = rt * 128u + ln;
-                    const uint32_t col1 = col0 + 64u;
-                    tg_unrot[rm * 128u + ln] = (col0 < max_col) ? (fT0[i] * eff_sc_ptr[col0]) : 0.0f;
-                    tg_unrot[rm * 128u + ln + 64u] = (col1 < max_col) ? (fT1[i] * eff_sc_ptr[col1]) : 0.0f;
+                    const uint32_t col = rt * 128u + ln;
+                    tg_unrot[rm * 128u + ln] = (col < max_col) ? (fT[i] * eff_sc_ptr[col]) : 0.0f;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2404,18 +2394,14 @@ static inline void fitq2_gemm_bm64_bn128_bk128_nax_impl(
 
     #pragma unroll
     for (uint16_t i = 0u; i < CAP; ++i) {
-        auto coord = fT0.get_multidimensional_index(i);
+        auto coord = fT.get_multidimensional_index(i);
         const uint32_t lm = uint32_t(coord[1]);
         const uint32_t ln = uint32_t(coord[0]);
         if (lm < count) {
             const uint32_t op_id = out_pid_tg[lm];
-            const uint32_t col0 = rt * 128u + ln;
-            const uint32_t col1 = col0 + 64u;
-            if (col0 < max_col) {
-                fitq2_store_elem(args.out_va, uint64_t(op_id) * row_stride + col0, eff_f32, fT0[i] * eff_sc_ptr[col0]);
-            }
-            if (col1 < max_col) {
-                fitq2_store_elem(args.out_va, uint64_t(op_id) * row_stride + col1, eff_f32, fT1[i] * eff_sc_ptr[col1]);
+            const uint32_t col = rt * 128u + ln;
+            if (col < max_col) {
+                fitq2_store_elem(args.out_va, uint64_t(op_id) * row_stride + col, eff_f32, fT[i] * eff_sc_ptr[col]);
             }
         }
     }
@@ -3586,7 +3572,7 @@ kernel void hix2_fitq2_##NAME##_gemm_a8_bm64_bn128( \
     const uint32_t k_chk = (reinterpret_cast<device const Hix2FitqDesc*>(args.descs_va) + eid_chk)->k_cols; \
     if ((k_chk & 127u) == 0u) { \
         fitq2_gemm_bm64_bn128_bk128_nax_impl<CODE_ID>( \
-            args, tg_id, tid, s_mem.ab.A, s_mem.ab.B0, s_mem.ab.B1, tg_sc, tg_sm, out_pid_tg, src_row_tg); \
+            args, tg_id, tid, s_mem.ab.A, s_mem.ab.B0, tg_sc, tg_sm, out_pid_tg, src_row_tg); \
     } else { \
         fitq2_gemm_bm64_bn128_impl<CODE_ID, false>( \
             args, tg_id, tid, s_mem.ab.A, s_mem.ab.B0, s_mem.ab.B1, s_mem.C, out_pid_tg, src_row_tg); \

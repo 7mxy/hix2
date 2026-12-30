@@ -864,7 +864,7 @@ pub const DeepSeek41Engine = struct {
         }
 
         const want_offload = (cfg.moe_offload_vram_mb > 0);
-        const load_opts = ds41_weights.LoadOptions{
+        var load_opts = ds41_weights.LoadOptions{
             .allow_no_engram = cfg.allow_no_engram,
             .tokenizer_path = cfg.tokenizer_path,
             .speculator_mode = cfg.speculator_mode,
@@ -873,6 +873,23 @@ pub const DeepSeek41Engine = struct {
             .host_embed = cfg.host_embed,
             .fitq2_stage_prefill = cfg.fitq2_stage_prefill,
         };
+        var shared_embed_opt: ?ds41_weights.SharedHostEmbed = null;
+        errdefer if (shared_embed_opt) |*she| she.deinit(device);
+        if (cfg.host_embed and tp_world > 1 and backend_kind != .metal and backend_kind != .cpu) {
+            if (try ds41_weights.tryLoadSharedHostEmbed(allocator, io, device, dev_indices, model_path, mc)) |she| {
+                shared_embed_opt = she;
+                load_opts.shared_embed_va = she.va;
+                load_opts.shared_embed_is_bf16 = she.is_bf16;
+                const total_gib = @as(f64, @floatFromInt(she.bytes)) / (1024.0 * 1024.0 * 1024.0);
+                const saved_gib = total_gib * @as(f64, @floatFromInt(tp_world - 1));
+                try out_log.print("[dsv41-weights] shared host_embed=true across {d} ranks ({d:.2} GiB total, saved {d:.2} GiB)\n", .{
+                    tp_world,
+                    total_gib,
+                    saved_gib,
+                });
+                try out_log.flush();
+            }
+        }
         var rank_ocfgs: [abi.HIX2_TP_MAX_WORLD]?expert_pager.MoeOffloadConfig = @splat(null);
         for (dev_indices, 0..) |dev_i, ri| {
             if (want_offload) {
@@ -1007,6 +1024,11 @@ pub const DeepSeek41Engine = struct {
                 out_log,
             );
             loaded_ranks += 1;
+        }
+
+        if (shared_embed_opt) |she| {
+            w_ranks[0].embed_host_arena = she.arena;
+            shared_embed_opt = null;
         }
 
         var w_ptrs: [abi.HIX2_TP_MAX_WORLD]*ds41_weights.DeepSeek41Weights = undefined;

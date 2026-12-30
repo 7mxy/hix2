@@ -1322,7 +1322,7 @@ pub const KfdAql = struct {
     devs: [8]DeviceCtx = undefined,
     queues: std.ArrayList(?QueueCtx) = .empty,
     modules: std.ArrayList(LoadedModule) = .empty,
-    peer_maps: std.AutoHashMapUnmanaged(u64, u8) = .empty,
+    peer_maps: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     host_write_gen: std.atomic.Value(u64) = .init(1),
     sdma_duplex_full_count: std.atomic.Value(u64) = .init(0),
     sdma_duplex_d2h_deferred_count: std.atomic.Value(u64) = .init(0),
@@ -1628,6 +1628,7 @@ pub const KfdAql = struct {
         .freeMem = freeMem,
         .enablePeerAccess = enablePeerAccess,
         .canAccessPeer = canAccessPeer,
+        .grantHostBufferAccess = grantHostBufferAccess,
         .loadHsaco = loadHsaco,
         .getKernel = getKernel,
         .createQueue = createQueue,
@@ -2241,7 +2242,8 @@ pub const KfdAql = struct {
         if (self.peer_maps.fetchRemove(buf.handle)) |kv| {
             const peer_mask = kv.value;
             for (0..self.num_devs) |pidx| {
-                const bit = @as(u8, 1) << @intCast(pidx);
+                if (pidx >= 64) break;
+                const bit = @as(u64, 1) << @intCast(pidx);
                 if ((peer_mask & bit) != 0 and pidx != buf.dev_idx) {
                     const pgid = self.devs[pidx].topo.gpu_id;
                     var p_ids = [_]u32{pgid};
@@ -2267,30 +2269,102 @@ pub const KfdAql = struct {
         return !self.devs[src_dev].small_bar and !self.devs[dst_dev].small_bar;
     }
 
+    fn enablePeerAccessUnlocked(self: *KfdAql, src_dev: u32, dst_dev: u32, buf: hal.GpuBuf) hal.Error!bool {
+        if (src_dev >= self.num_devs or dst_dev >= self.num_devs) return error.InvalidGpu;
+        if (src_dev == dst_dev) return false;
+        if (dst_dev >= 64) return error.InvalidGpu;
+        const bit = @as(u64, 1) << @intCast(dst_dev);
+        const cur_mask = self.peer_maps.get(buf.handle) orelse 0;
+        if ((cur_mask & bit) != 0) return false;
+        const dst_ap = self.devs[dst_dev].ap;
+        if (buf.va < dst_ap.gpuvm_base or buf.va + buf.size > dst_ap.gpuvm_limit) {
+            return error.OutOfMemory;
+        }
+        var dev_ids = [_]u32{self.devs[dst_dev].topo.gpu_id};
+        var map_args = KfdMapMemoryToGpuArgs{
+            .handle = buf.handle,
+            .device_ids_array_ptr = @intFromPtr(&dev_ids),
+            .n_devices = 1,
+        };
+        try kfdIoctl(self.kfd_fd, IOC_MAP_MEMORY_TO_GPU, &map_args);
+        self.peer_maps.put(self.allocator, buf.handle, cur_mask | bit) catch {
+            _ = linux.ioctl(self.kfd_fd, IOC_UNMAP_MEMORY_FROM_GPU, @intFromPtr(&map_args));
+            return error.OutOfMemory;
+        };
+        return true;
+    }
+
     fn enablePeerAccess(ctx: *anyopaque, src_dev: u32, dst_dev: u32, buf: hal.GpuBuf) hal.Error!u64 {
         const self = fromCtx(ctx);
         self.mu.lock();
         defer self.mu.unlock();
-        if (src_dev >= self.num_devs or dst_dev >= self.num_devs) return error.InvalidGpu;
-        if (src_dev != dst_dev) {
-            const bit = @as(u8, 1) << @intCast(dst_dev);
-            const cur_mask = self.peer_maps.get(buf.handle) orelse 0;
-            if ((cur_mask & bit) == 0) {
-                const dst_ap = self.devs[dst_dev].ap;
-                if (buf.va < dst_ap.gpuvm_base or buf.va + buf.size > dst_ap.gpuvm_limit) {
-                    return error.OutOfMemory;
+        _ = try self.enablePeerAccessUnlocked(src_dev, dst_dev, buf);
+        return buf.va;
+    }
+
+    fn grantSvmAccessRange(self: *KfdAql, va: u64, size: usize, dst_devs: []const u32) hal.Error!void {
+        if (va == 0 or size == 0) return error.Unsupported;
+        for (dst_devs) |dst_dev| {
+            if (dst_dev >= self.num_devs) return error.InvalidGpu;
+            var svm = KfdSvmArgs6{
+                .start_addr = va,
+                .size = size,
+                .op = 0, // KFD_IOCTL_SVM_OP_SET_ATTR
+                .nattr = 1,
+                .attrs = .{
+                    .{ .type = 2, .value = self.devs[dst_dev].topo.gpu_id }, // KFD_IOCTL_SVM_ATTR_ACCESS
+                    .{ .type = 0, .value = 0 },
+                    .{ .type = 0, .value = 0 },
+                    .{ .type = 0, .value = 0 },
+                    .{ .type = 0, .value = 0 },
+                    .{ .type = 0, .value = 0 },
+                },
+            };
+            try kfdIoctl(self.kfd_fd, IOC_SVM_6, &svm);
+        }
+    }
+
+    /// Grants GPU access to a `.host_pinned` or `.host_gpu_cached` buffer across
+    /// all devices in `dst_devs`. SVM ranges (`handle == 0`) receive per-GPU
+    /// `KFD_IOCTL_SVM_ATTR_ACCESS`; GTT BOs (`handle != 0`) are mapped via
+    /// `IOC_MAP_MEMORY_TO_GPU` with full rollback on partial failure.
+    fn grantHostBufferAccess(ctx: *anyopaque, buf: hal.GpuBuf, dst_devs: []const u32) hal.Error!void {
+        const self = fromCtx(ctx);
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (buf.dev_idx >= self.num_devs) return error.InvalidGpu;
+        if (buf.kind != .host_pinned and buf.kind != .host_gpu_cached) return error.Unsupported;
+        if (buf.handle == 0) {
+            return self.grantSvmAccessRange(buf.va, buf.size, dst_devs);
+        }
+        var added_mask: u64 = 0;
+        errdefer if (added_mask != 0) {
+            const cur = self.peer_maps.get(buf.handle) orelse 0;
+            const remaining = cur & ~added_mask;
+            if (remaining == 0) {
+                _ = self.peer_maps.remove(buf.handle);
+            } else {
+                self.peer_maps.put(self.allocator, buf.handle, remaining) catch {};
+            }
+            for (0..self.num_devs) |pidx| {
+                if (pidx >= 64) break;
+                const bit = @as(u64, 1) << @intCast(pidx);
+                if ((added_mask & bit) != 0) {
+                    var p_ids = [_]u32{self.devs[pidx].topo.gpu_id};
+                    var p_unmap = KfdMapMemoryToGpuArgs{
+                        .handle = buf.handle,
+                        .device_ids_array_ptr = @intFromPtr(&p_ids),
+                        .n_devices = 1,
+                    };
+                    _ = linux.ioctl(self.kfd_fd, IOC_UNMAP_MEMORY_FROM_GPU, @intFromPtr(&p_unmap));
                 }
-                var dev_ids = [_]u32{self.devs[dst_dev].topo.gpu_id};
-                var map_args = KfdMapMemoryToGpuArgs{
-                    .handle = buf.handle,
-                    .device_ids_array_ptr = @intFromPtr(&dev_ids),
-                    .n_devices = 1,
-                };
-                try kfdIoctl(self.kfd_fd, IOC_MAP_MEMORY_TO_GPU, &map_args);
-                self.peer_maps.put(self.allocator, buf.handle, cur_mask | bit) catch return error.OutOfMemory;
+            }
+        };
+        for (dst_devs) |dst_dev| {
+            if (try self.enablePeerAccessUnlocked(buf.dev_idx, dst_dev, buf)) {
+                added_mask |= @as(u64, 1) << @intCast(dst_dev);
             }
         }
-        return buf.va;
     }
 
     fn copyElfSegments(dst: []u8, parsed: elf_hsaco.ParsedElf, elf_bytes: []const u8) void {

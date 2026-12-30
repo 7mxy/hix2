@@ -431,6 +431,9 @@ pub const DeviceHAL = struct {
         freeMem: *const fn (ctx: *anyopaque, buf: GpuBuf) void,
         enablePeerAccess: *const fn (ctx: *anyopaque, src_dev: u32, dst_dev: u32, buf: GpuBuf) Error!u64,
         canAccessPeer: ?*const fn (ctx: *anyopaque, src_dev: u32, dst_dev: u32) bool = null,
+        /// Optional hook granting GPU access to a `.host_pinned` or `.host_gpu_cached`
+        /// buffer across all devices in `dst_devs`, keeping `buf.va` shared.
+        grantHostBufferAccess: ?*const fn (ctx: *anyopaque, buf: GpuBuf, dst_devs: []const u32) Error!void = null,
         loadHsaco: *const fn (ctx: *anyopaque, dev: u32, elf_bytes: []const u8) Error!ModuleHandle,
         getKernel: *const fn (ctx: *anyopaque, mod: ModuleHandle, symbol: [:0]const u8) Error!KernelDesc,
         createQueue: *const fn (ctx: *anyopaque, dev: u32, priority: QueuePriority) Error!QueueHandle,
@@ -573,6 +576,15 @@ pub const DeviceHAL = struct {
     }
     pub fn canAccessPeer(self: DeviceHAL, src_dev: u32, dst_dev: u32) bool {
         if (self.vtable.canAccessPeer) |f| return f(self.ctx, src_dev, dst_dev);
+        return true;
+    }
+    /// Grants GPU access to a single host-backed buffer (`host_pinned` or
+    /// `host_gpu_cached`) across all devices in `dst_devs`. Returns `true` when
+    /// granted, or `false` when unsupported/failed so callers can fall back cleanly.
+    pub fn grantHostBufferAccess(self: DeviceHAL, buf: GpuBuf, dst_devs: []const u32) bool {
+        if (buf.kind != .host_pinned and buf.kind != .host_gpu_cached) return false;
+        const f = self.vtable.grantHostBufferAccess orelse return false;
+        f(self.ctx, buf, dst_devs) catch return false;
         return true;
     }
     pub fn loadHsaco(self: DeviceHAL, dev: u32, elf_bytes: []const u8) Error!ModuleHandle {
@@ -1642,4 +1654,67 @@ test "DeviceHAL queue-role fallback, explicit mask rejection, and DualQueueSet l
     // 5. Shared CU-mask inter-CTA barrier helper.
     try std.testing.expect(canUseInterCtaBarrier(false));
     try std.testing.expect(!canUseInterCtaBarrier(true));
+}
+
+test "DeviceHAL grantHostBufferAccess gates MemKind and falls back cleanly" {
+    const Mock = struct {
+        calls: usize = 0,
+        should_fail: bool = false,
+        fn grant(ctx: *anyopaque, buf: GpuBuf, dst_devs: []const u32) Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.should_fail or dst_devs.len == 0 or buf.size == 0) return error.Unsupported;
+        }
+    };
+    var mock = Mock{};
+    const vt_none = DeviceHAL.VTable{
+        .initDevices = undefined,
+        .deinit = undefined,
+        .allocMem = undefined,
+        .importDmabuf = undefined,
+        .freeMem = undefined,
+        .enablePeerAccess = undefined,
+        .loadHsaco = undefined,
+        .getKernel = undefined,
+        .createQueue = undefined,
+        .destroyQueue = undefined,
+        .submitKernel = undefined,
+        .submitKernelEx = undefined,
+        .flushQueue = undefined,
+        .submitBarrier = undefined,
+        .waitSignal = undefined,
+        .pollSignal = undefined,
+        .submitCopyAsync = undefined,
+        .submitCopyBatchAsync = undefined,
+        .copyH2D = undefined,
+        .copyD2H = undefined,
+        .allocSignal = undefined,
+        .freeSignal = undefined,
+        .simdCount = undefined,
+        .gfxTarget = undefined,
+        .beginGraphCapture = undefined,
+        .endGraphCapture = undefined,
+        .replayGraph = undefined,
+    };
+    var vt_with = vt_none;
+    vt_with.grantHostBufferAccess = Mock.grant;
+
+    const host_buf = GpuBuf{ .va = 0x10000, .size = 4096, .handle = 1, .host_ptr = null, .kind = .host_pinned, .dev_idx = 0 };
+    const cached_buf = GpuBuf{ .va = 0x20000, .size = 4096, .handle = 2, .host_ptr = null, .kind = .host_gpu_cached, .dev_idx = 0 };
+    const vram_buf = GpuBuf{ .va = 0x30000, .size = 4096, .handle = 3, .host_ptr = null, .kind = .device_cached, .dev_idx = 0 };
+
+    const dev_none = DeviceHAL{ .ctx = &mock, .vtable = &vt_none };
+    try std.testing.expect(!dev_none.grantHostBufferAccess(host_buf, &.{ 0, 1 }));
+    try std.testing.expectEqual(@as(usize, 0), mock.calls);
+
+    const dev_with = DeviceHAL{ .ctx = &mock, .vtable = &vt_with };
+    try std.testing.expect(!dev_with.grantHostBufferAccess(vram_buf, &.{ 0, 1 }));
+    try std.testing.expectEqual(@as(usize, 0), mock.calls);
+    try std.testing.expect(dev_with.grantHostBufferAccess(host_buf, &.{ 0, 1, 2, 3 }));
+    try std.testing.expect(dev_with.grantHostBufferAccess(cached_buf, &.{ 0, 1 }));
+    try std.testing.expectEqual(@as(usize, 2), mock.calls);
+
+    mock.should_fail = true;
+    try std.testing.expect(!dev_with.grantHostBufferAccess(host_buf, &.{ 0, 1 }));
+    try std.testing.expectEqual(@as(usize, 3), mock.calls);
 }

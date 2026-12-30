@@ -163,6 +163,8 @@ pub const LoadOptions = struct {
     moe_pool_slots: ?u32 = null,
     kv_reserve_bytes: usize = 16 * 1024 * 1024 * 1024,
     host_embed: bool = false,
+    shared_embed_va: u64 = 0,
+    shared_embed_is_bf16: bool = false,
     fitq2_stage_prefill: bool = false,
 };
 
@@ -2726,12 +2728,13 @@ pub fn loadFromPathEx(
         };
     }
 
-    var emb_tv = if (qmode == .fitq2) blk_fe: {
+    const use_shared_emb = opts.host_embed and opts.shared_embed_va != 0;
+    var emb_tv_opt: ?TensorView = if (use_shared_emb) null else if (qmode == .fitq2) blk_fe: {
         const vals = try fitq2_dense.embedF16Alloc(allocator, fitq2_load_src.?, &mc);
         defer allocator.free(vals);
         break :blk_fe try tensorViewFromF16(allocator, vals, mc.vocab_size, mc.hidden_size);
     } else try reqTensorView(allocator, src, "embed.weight");
-    defer emb_tv.deinit();
+    defer if (emb_tv_opt) |*et| et.deinit();
     // FITQ2 head is plain8: decode only this rank's vocabulary rows to F16 (the view starts at row 0).
     var head_tv_opt: ?TensorView = if (plan.head_vocab_local == 0) null else if (qmode == .fitq2) blk_fh: {
         const vals = try fitq2_dense.headF16RowsAlloc(allocator, fitq2_load_src.?, &mc, plan.head_vocab_offset, plan.head_vocab_local);
@@ -2746,7 +2749,7 @@ pub fn loadFromPathEx(
         (ht.bytes.len * plan.head_vocab_local) / @max(@as(usize, @intCast(ht.meta.shape[0])), 1)
     else
         0;
-    const glob_size = (if (opts.host_embed) 0 else emb_tv.bytes.len) +
+    const glob_size = (if (opts.host_embed) 0 else emb_tv_opt.?.bytes.len) +
         head_bytes +
         (if (norm_tv_opt) |nt| nt.bytes.len else 0) +
         64 * 1024;
@@ -2755,14 +2758,16 @@ pub fn loadFromPathEx(
 
     var embed_host_arena: ?VramArena = null;
     errdefer if (embed_host_arena) |*eha| eha.deinit(device);
-    const emb = if (opts.host_embed) blk_he: {
+    const emb: UploadedTensor = if (use_shared_emb)
+        .{ .va = opts.shared_embed_va, .is_bf16 = opts.shared_embed_is_bf16 }
+    else if (opts.host_embed) blk_he: {
         const he_kind: hal.MemKind = if (is_metal) .host_gpu_cached else .host_pinned;
-        var eha = try VramArena.init(device, dev_idx, emb_tv.bytes.len + 4096, he_kind);
+        var eha = try VramArena.init(device, dev_idx, emb_tv_opt.?.bytes.len + 4096, he_kind);
         errdefer eha.deinit(device);
-        const uploaded_emb = try uploadRawF16OrBf16(device, &eha, emb_tv);
+        const uploaded_emb = try uploadRawF16OrBf16(device, &eha, emb_tv_opt.?);
         embed_host_arena = eha;
         break :blk_he uploaded_emb;
-    } else try uploadRawF16OrBf16(device, &globals_arena, emb_tv);
+    } else try uploadRawF16OrBf16(device, &globals_arena, emb_tv_opt.?);
     const head: UploadedTensor = if (head_tv_opt) |ht|
         try uploadRawF16OrBf16Rows(device, &globals_arena, ht, if (qmode == .fitq2) 0 else plan.head_vocab_offset, plan.head_vocab_local)
     else
@@ -3850,6 +3855,82 @@ pub fn loadFromPathEx(
         .mtp = mtp_opt,
         .expert_pager = pager_opt,
         .total_vram_bytes = total_vram,
+    };
+}
+
+pub const SharedHostEmbed = struct {
+    arena: VramArena,
+    va: u64,
+    is_bf16: bool,
+    bytes: usize,
+
+    pub fn deinit(self: *SharedHostEmbed, device: hal.DeviceHAL) void {
+        self.arena.deinit(device);
+    }
+};
+
+/// Loads `embed.weight` once into a single `.host_pinned` allocation on
+/// `dev_indices[0]` and grants read access to all devices in `dev_indices`.
+/// Returns `null` when multi-GPU sharing is unsupported so callers fall back
+/// cleanly to per-rank `host_embed` allocations.
+pub fn tryLoadSharedHostEmbed(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    dev_indices: []const u32,
+    model_path: []const u8,
+    mc_in: model_config.ModelConfig,
+) !?SharedHostEmbed {
+    if (dev_indices.len <= 1) return null;
+    if (device.gfxTarget(dev_indices[0]) == hal.METAL_GFX_TARGET) return null;
+    if (device.vtable.grantHostBufferAccess == null) return null;
+
+    const qmode = try QuantMode.fromModelConfig(&mc_in);
+    var dir_opt: ?SafetensorsDir = null;
+    defer if (dir_opt) |*d| d.deinit();
+    var pack_opt: ?hix2pack.Hix2PackStream = null;
+    defer if (pack_opt) |*p| p.deinit();
+
+    const src: TensorSource = if (std.mem.endsWith(u8, model_path, ".hix2pack")) blk: {
+        if (qmode == .hi2_v6 or qmode == .trellismx) return null;
+        pack_opt = try hix2pack.Hix2PackStream.open(allocator, model_path, false, false);
+        break :blk .{ .pack = &(pack_opt.?) };
+    } else blk: {
+        dir_opt = try SafetensorsDir.open(allocator, model_path);
+        break :blk .{ .dir = &(dir_opt.?) };
+    };
+    const mc = try resolveEffectiveModelConfig(src, mc_in);
+
+    var fitq2_opened: ?fitq_loader_common.OpenedFitq2Container = null;
+    defer if (fitq2_opened) |*o| o.c.close();
+    var fitq2_src_store: fitq_loader_common.Fitq2Source = undefined;
+    if (qmode == .fitq2) {
+        if (src != .dir) return null;
+        fitq2_opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, model_path, .deepseek41, false);
+        const oc = &fitq2_opened.?;
+        fitq2_src_store = .{ .head = &oc.c.head, .c_opt = &oc.c, .dir_path = oc.dir_path };
+    }
+
+    var emb_tv = if (qmode == .fitq2) blk_fe: {
+        const vals = try fitq2_dense.embedF16Alloc(allocator, &fitq2_src_store, &mc);
+        defer allocator.free(vals);
+        break :blk_fe try tensorViewFromF16(allocator, vals, mc.vocab_size, mc.hidden_size);
+    } else try reqTensorView(allocator, src, "embed.weight");
+    defer emb_tv.deinit();
+    releaseSourceCache(src);
+
+    var eha = try VramArena.init(device, dev_indices[0], emb_tv.bytes.len + 4096, .host_pinned);
+    errdefer eha.deinit(device);
+    const uploaded_emb = try uploadRawF16OrBf16(device, &eha, emb_tv);
+    if (!device.grantHostBufferAccess(eha.buf, dev_indices)) {
+        eha.deinit(device);
+        return null;
+    }
+    return .{
+        .arena = eha,
+        .va = uploaded_emb.va,
+        .is_bf16 = uploaded_emb.is_bf16,
+        .bytes = emb_tv.bytes.len,
     };
 }
 

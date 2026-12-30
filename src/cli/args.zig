@@ -26,6 +26,7 @@ pub const Command = enum {
     @"test",
     bench,
     quality,
+    @"tune-experts",
     @"init-config",
     music,
     video,
@@ -182,6 +183,11 @@ pub const CliConfig = struct {
     // Persistent per-checkpoint MoE expert-activation profile (`hix2-expert-profile/1`)
     expert_profile: ?[]const u8 = null,
     expert_profile_save: ?[]const u8 = null,
+    no_expert_profile_save: bool = false,
+    // Offline `hix2 tune-experts` options
+    tune_corpus_path: ?[]const u8 = null,
+    tune_out_path: ?[]const u8 = null,
+    tune_max_tokens: u32 = 64,
     // Test-time MoE Top-k Scaling + Token-Alpha Norm Rescaling (Ebing & Glavas, arXiv:2612.13386)
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
@@ -253,6 +259,7 @@ pub const CliConfig = struct {
     prefill_len: usize = 16384,
     prefill_chunk_opt: ?usize = null,
     prefill_span_opt: ?usize = null,
+    approx_prefill: bool = false,
     golden_dir: ?[]const u8 = null,
     lfm3_vision_dir: ?[]const u8 = null,
     lfm3_video_dir: ?[]const u8 = null,
@@ -274,6 +281,13 @@ pub const CliConfig = struct {
         if (!self.isServe() or self.prefill_span_opt == null) return;
         if (arch == .deepseek41) return;
         try out.print("Error: --prefill-span is unsupported for {s} serving (supported on deepseek41)\n", .{@tagName(arch)});
+        return error.InvalidArgs;
+    }
+
+    pub fn validateServeApproxPrefill(self: *const CliConfig, arch: model_config.ModelArch, out: anytype) !void {
+        if (!self.isServe() or !self.approx_prefill) return;
+        if (arch == .deepseek41) return;
+        try out.print("Error: --approx-prefill is unsupported for {s} serving (supported on deepseek41)\n", .{@tagName(arch)});
         return error.InvalidArgs;
     }
 
@@ -307,7 +321,7 @@ pub const CliConfig = struct {
     }
 
     pub fn hasGpuAction(self: *const CliConfig) bool {
-        return self.command == .serve or self.command == .quality or self.run_smoke or self.run_test_layer0 or
+        return self.command == .serve or self.command == .quality or self.command == .@"tune-experts" or self.run_smoke or self.run_test_layer0 or
             self.run_test_decode or self.run_contract or self.run_test_prefill or
             self.run_concurrency or self.test_spec or self.run_vision or
             self.run_test_server or self.run_test_graphs or self.run_test_p2p or
@@ -321,7 +335,7 @@ pub const CliConfig = struct {
 
     pub fn shouldResolveModel(self: *const CliConfig) bool {
         if (self.model_spec == null) return false;
-        return self.command == .serve or self.run_test_server or
+        return self.command == .serve or self.command == .@"tune-experts" or self.run_test_server or
             self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_tp or self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_deepseek_engram_mtp or self.run_bench_lfm3 or self.run_bench_deepseek41;
     }
@@ -405,41 +419,42 @@ fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     if (std.mem.eql(u8, sp.flag, "--preset")) return true;
     const known = [_][]const u8{
-        "-h",                          "--help",                   "--model",
-        "--revision",                  "--cache-dir",              "--hf-token",
-        "--offline",                   "--tokenizer",              "--gpus",
-        "--tp",                        "--pp",                     "--pp-splits",
-        "--arch",                      "--backend",                "--cpu-isa",
-        "--cpu-threads",               "--hsaco-dir",              "--sdma",
-        "--no-sdma",                   "--decode-qos",             "--p2p",
-        "--wmma",                      "--no-wmma",                "--host",
-        "--port",                      "--served-model-name",      "--max-seq-len",
-        "--max-active-seqs",           "--kv-cache",               "--moe-act",
-        "--kv-resident",               "--kv-host-tokens",         "--kv-o1",
-        "--kv-o1-budget",              "--gpu-memory-utilization", "--ram-budget-mb",
-        "--moe-offload-pct",           "--spill-dir",              "--moe-ssd-cache",
-        "--nvme-offload",              "--speculator",             "--spec-suffix",
-        "--mtp-steps",                 "--no-vision",              "--lm-head-i8",
-        "--spotlight",                 "--spotlight-head",         "--allow-no-engram",
-        "--mtp-model",                 "--dflash2-model",          "--solospec-adapter",
-        "--solospec-lossy-topk",       "--solospec-litetree",      "--solospec-block",
-        "--prune-safetensors",         "--iters",                  "--ref",
-        "--prefill-len",               "--prefill-chunk",          "--prefill-span",
-        "--golden-dir",                "--vision-golden-dir",      "--video-golden-dir",
-        "--audio-golden-dir",          "--speech-golden-dir",      "--profile",
-        "--autotune",                  "--tune-cache-dir",         "--base",
-        "--quant",                     "--text",                   "--max-tokens",
-        "--out",                       "--target-bpw",             "--activation",
-        "--gate-tier",                 "--bootstrap",              "--min-tokens",
-        "--steer-file",                "--steer-alpha",            "--steer-layers",
-        "--steer-allow-hook-mismatch", "--capture-resid-dir",      "--host-embed",
-        "--no-host-embed",             "--host-vision",            "--no-host-vision",
-        "--expert-profile",            "--expert-profile-save",    "--moe-topk",
-        "--moe-token-alpha",           "--moe-adaptive-skip",      "--url",
-        "--spotlight-url",             "--write",                  "--force",
-        "--prompt",                    "--duration",               "--steps",
-        "--guidance",                  "--seed",                   "--scheduler",
-        "--format",                    "--codec",                  "--encode-backend",
+        "-h",                       "--help",                      "--model",
+        "--revision",               "--cache-dir",                 "--hf-token",
+        "--offline",                "--tokenizer",                 "--gpus",
+        "--tp",                     "--pp",                        "--pp-splits",
+        "--arch",                   "--backend",                   "--cpu-isa",
+        "--cpu-threads",            "--hsaco-dir",                 "--sdma",
+        "--no-sdma",                "--decode-qos",                "--p2p",
+        "--wmma",                   "--no-wmma",                   "--host",
+        "--port",                   "--served-model-name",         "--max-seq-len",
+        "--max-active-seqs",        "--kv-cache",                  "--moe-act",
+        "--kv-resident",            "--kv-host-tokens",            "--kv-o1",
+        "--kv-o1-budget",           "--gpu-memory-utilization",    "--ram-budget-mb",
+        "--moe-offload-pct",        "--spill-dir",                 "--moe-ssd-cache",
+        "--nvme-offload",           "--speculator",                "--spec-suffix",
+        "--mtp-steps",              "--no-vision",                 "--lm-head-i8",
+        "--spotlight",              "--spotlight-head",            "--allow-no-engram",
+        "--mtp-model",              "--dflash2-model",             "--solospec-adapter",
+        "--solospec-lossy-topk",    "--solospec-litetree",         "--solospec-block",
+        "--prune-safetensors",      "--iters",                     "--ref",
+        "--prefill-len",            "--prefill-chunk",             "--prefill-span",
+        "--approx-prefill",         "--golden-dir",                "--vision-golden-dir",
+        "--video-golden-dir",       "--audio-golden-dir",          "--speech-golden-dir",
+        "--profile",                "--autotune",                  "--tune-cache-dir",
+        "--base",                   "--quant",                     "--text",
+        "--max-tokens",             "--out",                       "--target-bpw",
+        "--activation",             "--gate-tier",                 "--bootstrap",
+        "--min-tokens",             "--steer-file",                "--steer-alpha",
+        "--steer-layers",           "--steer-allow-hook-mismatch", "--capture-resid-dir",
+        "--host-embed",             "--no-host-embed",             "--host-vision",
+        "--no-host-vision",         "--expert-profile",            "--expert-profile-save",
+        "--no-expert-profile-save", "--corpus",                    "--moe-topk",
+        "--moe-token-alpha",        "--moe-adaptive-skip",         "--url",
+        "--spotlight-url",          "--write",                     "--force",
+        "--prompt",                 "--duration",                  "--steps",
+        "--guidance",               "--seed",                      "--scheduler",
+        "--format",                 "--codec",                     "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -659,6 +674,7 @@ fn parseCommandToken(s: []const u8) ?Command {
     if (std.mem.eql(u8, s, "test")) return .@"test";
     if (std.mem.eql(u8, s, "bench")) return .bench;
     if (std.mem.eql(u8, s, "quality")) return .quality;
+    if (std.mem.eql(u8, s, "tune-experts")) return .@"tune-experts";
     if (std.mem.eql(u8, s, "init-config")) return .@"init-config";
     if (std.mem.eql(u8, s, "music")) return .music;
     if (std.mem.eql(u8, s, "video")) return .video;
@@ -804,6 +820,9 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
     } else if (std.mem.eql(u8, sp.flag, "--prefill-span")) {
         c.prefill_span_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 16);
+    } else if (std.mem.eql(u8, sp.flag, "--approx-prefill")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.approx_prefill = true;
     } else if (std.mem.eql(u8, sp.flag, "--max-active-seqs")) {
         c.max_active_seqs = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 1, continuous_batch.MAX_ACTIVE_SEQS_LIMIT);
     } else if (std.mem.eql(u8, sp.flag, "--kv-cache")) {
@@ -948,6 +967,9 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
             return error.InvalidArgs;
         }
         c.expert_profile_save = raw_eps;
+    } else if (std.mem.eql(u8, sp.flag, "--no-expert-profile-save")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.no_expert_profile_save = true;
     } else if (std.mem.eql(u8, sp.flag, "--steer-alpha")) {
         const raw_sa = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         const parsed_f = std.fmt.parseFloat(f32, raw_sa) catch {
@@ -1173,6 +1195,46 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                     cli_model_seen = true;
                 } else {
                     try out.print("Unexpected positional argument for serve: {s}\n", .{arg});
+                    return error.InvalidArgs;
+                }
+            },
+            .@"tune-experts" => {
+                if (try parseCommonOption(c, arg, arg_it, &cli_model_seen, out)) continue;
+                if (try parseServeOption(c, arg, arg_it, out)) continue;
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--corpus")) {
+                    const cp = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    if (cp.len == 0) {
+                        try out.print("Error: --corpus requires a non-empty path\n", .{});
+                        return error.InvalidArgs;
+                    }
+                    c.tune_corpus_path = cp;
+                } else if (std.mem.eql(u8, sp.flag, "--out")) {
+                    const op = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    if (op.len == 0) {
+                        try out.print("Error: --out requires a non-empty path\n", .{});
+                        return error.InvalidArgs;
+                    }
+                    c.tune_out_path = op;
+                } else if (std.mem.eql(u8, sp.flag, "--max-tokens")) {
+                    const raw_mt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const parsed_mt = std.fmt.parseInt(u32, raw_mt, 10) catch {
+                        try out.print("Error: invalid --max-tokens '{s}' (expected integer >= 1)\n", .{raw_mt});
+                        return error.InvalidArgs;
+                    };
+                    if (parsed_mt < 1) {
+                        try out.print("Error: --max-tokens must be >= 1 (got {d})\n", .{parsed_mt});
+                        return error.InvalidArgs;
+                    }
+                    c.tune_max_tokens = parsed_mt;
+                } else if (std.mem.startsWith(u8, arg, "-")) {
+                    try out.print("Unknown tune-experts option: {s} (use hix2 tune-experts --help)\n", .{arg});
+                    return error.InvalidArgs;
+                } else if (!cli_model_seen) {
+                    c.model_spec = arg;
+                    cli_model_seen = true;
+                } else {
+                    try out.print("Unexpected positional argument for tune-experts: {s}\n", .{arg});
                     return error.InvalidArgs;
                 }
             },
@@ -1421,6 +1483,12 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
             }
             try preset_overrides.apply(c, out);
         },
+        .@"tune-experts" => {
+            if (c.model_spec == null or c.model_spec.?.len == 0) {
+                try out.print("Error: 'hix2 tune-experts' requires --model <dir> (use hix2 tune-experts --help)\n", .{});
+                return error.InvalidArgs;
+            }
+        },
         .router => {
             if (c.router_worker_count == 0) {
                 try out.print("Error: 'hix2 router' requires at least one --worker <both|prefill|decode>=<url> (use hix2 router --help)\n", .{});
@@ -1534,6 +1602,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  hix2 bench <suite...> [options]      Run throughput & latency benchmarks
             \\  hix2 quality --base B --quant Q --tokenizer T --text C --gpus N
             \\                                       Run LFM3 PPL/KL/top-1 quality gate
+            \\  hix2 tune-experts --model D --gpus N [--corpus F] [--out P] [--max-tokens N]
+            \\                                       Offline DeepSeek-V4.1 MoE expert profile tuner
             \\  hix2 init-config <omp|freehand|pi|opencode> Generate local harness client config
             \\  hix2 music --model D --prompt P --out W
             \\                                       Generate music audio WAV via ACE-Music-V1-Flash
@@ -1592,6 +1662,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --preset ds41-fitq2-v620-tp4[-c1|-c2|-c4]    Experimental approximate prefill, --mtp-model required, depth 5 by default
             \\  --prefill-chunk <32..4096>        Override prefill chunk size for DeepSeek V4.1, Hy4.1, and Qwen4 MoE
             \\  --prefill-span <0..16>            Layer-batched prefill span sub-chunks for offloaded DeepSeek V4.1 FITQ2 (0=auto, 1=off)
+            \\  --approx-prefill                  [LOSSY, opt-in] Skip upper layers on early DeepSeek V4.1 prompt prefix (disables prefix cache checkpoints)
             \\  --kv-cache <auto|fp16|int8|hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv>  KV cache precision (default: auto; hi2-*/hi4-kv on DSv4.1 MLA)
             \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.94)
@@ -1629,6 +1700,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --capture-resid-dir <dir>         Dump per-layer last-prompt-token [hc, H] f32 residuals (DeepSeek-V4.1)
             \\  --expert-profile <path.json>      Load per-checkpoint MoE expert profile (hix2-expert-profile/1 or legacy [[u32]])
             \\  --expert-profile-save <path.json> Atomically record & merge live MoE routing counts (per checkpoint)
+            \\  --no-expert-profile-save          Disable automatic sidecar load/save when MoE offload is active
             \\  --steer-alpha <f32>               Override GLP alpha_default (0.0 = no-op for proj/add, midpoint for set/basis; default: file metadata or 1.0)
             \\  --steer-layers <spec>             Filter active layers (e.g. 12-24 or 10,12,14)
             \\  --steer-allow-hook-mismatch       Opt-in to override glp.hook_point / direction.0 checks
@@ -1719,6 +1791,31 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  2.75 a16 production 1.10/0.12/0.85 | near 1.06/0.06/0.90
             \\  3.0 a8   production 1.08/0.10/0.88 | near 1.05/0.05/0.92
             \\  2.75 a8  production 1.15/0.18/0.80 | near 1.10/0.10/0.86
+            \\
+        , .{}),
+        .@"tune-experts" => try out.print(
+            \\Usage: hix2 tune-experts --model <dir> --gpus <ids> [options]
+            \\
+            \\Runs a balanced built-in 5-domain prompt set (code, math/reasoning, structured JSON,
+            \\chat, long-context prefill) or --corpus <txt|jsonl> directly through DeepSeek41Engine
+            \\(no HTTP server) and atomically writes a checkpoint-fingerprinted hix2-expert-profile/1 JSON.
+            \\
+            \\Required:
+            \\  --model <dir>                     Model checkpoint directory
+            \\
+            \\Options:
+            \\  --corpus <file.txt|file.jsonl>    Optional prompt corpus (blank-line .txt or JSONL)
+            \\  --out <path.json>                 Output profile path (default: auto-resolved sidecar)
+            \\  --max-tokens <N>                  Max generated tokens per prompt (default: 64)
+            \\  --gpus <csv>                      GPU indices for TP/EP (e.g. 0,1,2,3)
+            \\  --kv-cache <fp16|int8>            KV cache dtype
+            \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM
+            \\  --host-vision / --no-host-vision  Keep vision encoder in host RAM vs VRAM
+            \\  --ram-budget-mb <N>               Host RAM budget for offloaded experts
+            \\  --moe-offload-pct <0..100>        Explicit MoE offload percentage
+            \\  --gpu-mem-util <f>                Fraction of GPU VRAM budget to use
+            \\  --tokenizer <path>                Override tokenizer.json path
+            \\  -h, --help                        Show this help message
             \\
         , .{}),
         .@"init-config" => try out.print(
@@ -3188,6 +3285,20 @@ test "parse --prefill-span validates range and deepseek41-only serve guard" {
     try std.testing.expectError(error.InvalidArgs, applyArgs(&cli_bad, &it_bad, &out));
 }
 
+test "parse --approx-prefill is default-off and deepseek41-only" {
+    var out_buf: [256]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    const cli_def = CliConfig{};
+    try std.testing.expect(!cli_def.approx_prefill);
+    var cli = CliConfig{};
+    const argv_ok = [_][]const u8{ "serve", "org/repo", "--approx-prefill", "--no-sdma" };
+    var it_ok = SliceArgIter{ .items = &argv_ok };
+    try applyArgs(&cli, &it_ok, &out);
+    try std.testing.expect(cli.approx_prefill);
+    try cli.validateServeApproxPrefill(.deepseek41, &out);
+    try std.testing.expectError(error.InvalidArgs, cli.validateServeApproxPrefill(.qwen4_moe, &out));
+}
+
 test "hix2 music CLI parsing and validation" {
     var discard_buf: [1024]u8 = undefined;
     var dw = std.Io.Writer.fixed(&discard_buf);
@@ -3264,13 +3375,13 @@ test "help text lists all commands, speculators, test suites, and bench suites" 
 
     var w = std.Io.Writer.fixed(&buf);
     try printUsage(.help, &w);
-    for ([_][]const u8{ "hix2 serve", "hix2 pack", "hix2 test", "hix2 bench", "hix2 quality", "hix2 init-config", "hix2 music", "hix2 video" }) |tok| {
+    for ([_][]const u8{ "hix2 serve", "hix2 pack", "hix2 test", "hix2 bench", "hix2 quality", "hix2 tune-experts", "hix2 init-config", "hix2 music", "hix2 video" }) |tok| {
         try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], tok) != null);
     }
 
     w = std.Io.Writer.fixed(&buf);
     try printUsage(.serve, &w);
-    for ([_][]const u8{ "dspine", "dspine2", "--mtp-steps", "--lm-head-i8", "--host-embed", "--decode-qos" }) |tok| {
+    for ([_][]const u8{ "dspine", "dspine2", "--mtp-steps", "--lm-head-i8", "--host-embed", "--decode-qos", "--no-expert-profile-save" }) |tok| {
         try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], tok) != null);
     }
 
@@ -3360,5 +3471,53 @@ test "V620 preset accepts D5 and explicit D3 in either order" {
         var c = CliConfig{};
         try applyArgs(&c, &it, &w);
         try std.testing.expectEqual(if (idx == 2) spec.MtpStepsMode.k5 else spec.MtpStepsMode.k3, c.mtp_steps);
+    }
+}
+
+test "tune-experts CLI parsing and --no-expert-profile-save flag" {
+    var discard_buf: [1024]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+
+    // 1. serve --no-expert-profile-save
+    {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = &.{ "serve", "/tmp/ds41", "--gpus", "0,1,2,3", "--no-expert-profile-save" } };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.serve, c.command);
+        try std.testing.expect(c.no_expert_profile_save);
+    }
+
+    // 2. tune-experts reuses serve flags + corpus/out/max-tokens
+    {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = &.{
+            "tune-experts", "--model",      "/tmp/ds41",  "--gpus",      "4,5,6,7",
+            "--corpus",     "/tmp/c.jsonl", "--out",      "/tmp/p.json", "--max-tokens",
+            "96",           "--host-embed", "--kv-cache", "int8",
+        } };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.@"tune-experts", c.command);
+        try std.testing.expect(c.shouldResolveModel());
+        try std.testing.expect(c.hasGpuAction());
+        try std.testing.expectEqualStrings("/tmp/ds41", c.model_spec.?);
+        try std.testing.expectEqualStrings("/tmp/c.jsonl", c.tune_corpus_path.?);
+        try std.testing.expectEqualStrings("/tmp/p.json", c.tune_out_path.?);
+        try std.testing.expectEqual(@as(u32, 96), c.tune_max_tokens);
+        try std.testing.expectEqual(@as(?bool, true), c.host_embed_opt);
+        try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, c.kv_cache_mode_opt.?);
+    }
+
+    // 3. tune-experts missing --model fails cleanly; --max-tokens 0 fails cleanly
+    {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = &.{"tune-experts"} };
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+    {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = &.{ "tune-experts", "--model", "/tmp/m", "--max-tokens", "0" } };
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
     }
 }

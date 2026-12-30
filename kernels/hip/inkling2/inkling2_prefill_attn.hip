@@ -24,7 +24,7 @@ static constexpr int kTileThreads = 128;
 
 template <int N>
 __device__ __forceinline__ uint32_t dpp_row_share(uint32_t v) {
-    return static_cast<uint32_t>(__builtin_amdgcn_update_dpp(0, static_cast<int>(v), 0x150 + N, 0xF, 0xF, false));
+    return hix2_kir::dpp_row_share_fast<N>(v);
 }
 
 // ---------------------------------------------------------------------------

@@ -578,7 +578,31 @@ struct Hix2Mistral5GdpStepSplitArgs {
     float q_scale;
 };
 
+struct Hix2Mistral5DsaKvCommitRkvArgs {
+    struct Hix2Mistral5DsaKvCommitArgs base;
+    uint64_t side_slot_va;   /* optional exact FP16 [S4+W32] side-slot + u32 tags; 0 => disabled */
+    uint32_t side_sink_rows; /* 0..4 */
+    uint32_t side_win_cap;   /* 0..32 */
+};
+
+struct Hix2Mistral5DsaMqaDecodeRkvArgs {
+    struct Hix2Mistral5DsaMqaDecodeArgs base;
+    uint64_t side_slot_va;
+    uint32_t side_sink_rows;
+    uint32_t side_win_cap;
+};
+
+struct Hix2Mistral5DsaMqaPrefillRkvArgs {
+    struct Hix2Mistral5DsaMqaPrefillArgs base;
+    uint64_t side_slot_va;
+    uint32_t side_sink_rows;
+    uint32_t side_win_cap;
+};
+
 #ifdef __cplusplus
+static_assert(sizeof(struct Hix2Mistral5DsaKvCommitRkvArgs) == 120, "Hix2Mistral5DsaKvCommitRkvArgs size");
+static_assert(sizeof(struct Hix2Mistral5DsaMqaDecodeRkvArgs) == 128, "Hix2Mistral5DsaMqaDecodeRkvArgs size");
+static_assert(sizeof(struct Hix2Mistral5DsaMqaPrefillRkvArgs) == 112, "Hix2Mistral5DsaMqaPrefillRkvArgs size");
 }
 #endif
 

@@ -1164,6 +1164,36 @@ struct Hix2RouterSelectArgs {
     float route_scale;
 };
 
+/* ---- HI2-KV Rotated KV-Cache Wrapper Args (PR 5b: zero-break base embedding) ---- */
+
+struct Hix2Inkling2BatchedKvPrepRkvArgs {
+    struct Hix2BatchedKvPrepArgs base;
+    uint64_t side_slot_va;
+    uint32_t side_sink_rows;
+    uint32_t side_win_cap;
+};
+
+struct Hix2Inkling2BatchedAttnSplitRkvArgs {
+    struct Hix2BatchedAttnSplitArgs base;
+    uint64_t side_slot_va;
+    uint32_t side_sink_rows;
+    uint32_t side_win_cap;
+};
+
+struct Hix2Inkling2PrefillKvPrepRkvArgs {
+    struct Hix2PrefillKvPrepArgs base;
+    uint64_t side_slot_va;
+    uint32_t side_sink_rows;
+    uint32_t side_win_cap;
+};
+
+struct Hix2Inkling2PrefillAttnSplitRkvArgs {
+    struct Hix2PrefillAttnSplitArgs base;
+    uint64_t side_slot_va;
+    uint32_t side_sink_rows;
+    uint32_t side_win_cap;
+};
+
 #ifdef __cplusplus
 }
 #endif

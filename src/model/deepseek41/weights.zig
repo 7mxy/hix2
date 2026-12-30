@@ -1259,6 +1259,7 @@ pub const DeepSeek41Weights = struct {
     engram: ?engram_mod.EngramRuntimeData = null,
     fitq2_pager: ?*expert_pager.MoeExpertPager = null,
     fitq2_copy_queue: ?hal.QueueHandle = null,
+    fitq2_vram_slots_per_layer: u32 = 0,
     fitq2_expert_perms: [][]u32 = &.{},
     mtp: ?mtp_mod.MtpWeights = null,
     expert_pager: ?*expert_pager.Ds41MoePager = null,
@@ -2678,7 +2679,7 @@ fn loadFitq2LptPerms(
             var prof = prof_val;
             defer prof.deinit();
             if (prof.has_counts) {
-                const counts = try prof.combinedCountsAlloc(allocator);
+                const counts = try prof.weightedCountsAlloc(allocator, expert_profile_mod.DEFAULT_PHASE_WEIGHTS);
                 defer allocator.free(counts);
                 return try buildPermsFromCounts(allocator, counts, num_layers, n_routed_experts, tp_world, "expert-profile");
             }
@@ -3313,6 +3314,7 @@ pub fn loadFromPathEx(
     var fitq2_copy_queue: ?hal.QueueHandle = null;
     errdefer if (fitq2_copy_queue) |queue| device.destroyQueue(queue);
     var fitq2_pager: ?*expert_pager.MoeExpertPager = null;
+    var fitq2_vram_slots_per_layer: u32 = 0;
     errdefer if (fitq2_pager) |pager| {
         pager.deinit();
         allocator.destroy(pager);
@@ -3402,6 +3404,7 @@ pub fn loadFromPathEx(
             null;
         defer if (compact) |packed_layout| packed_layout.deinit(allocator);
         const placement = if (compact) |packed_layout| packed_layout.placement else fixed_placement;
+        fitq2_vram_slots_per_layer = placement.vram_slots;
         fitq2_expert_vram = placement.vram_bytes;
         fitq2_copy_queue = try device.createQueue(dev_idx, .normal);
         fitq2_pager = try fitq2_experts.initStaticPager(allocator, device, dev_idx, fitq2_copy_queue.?, mem_kind, plan.n_experts_local, placement.vram_slots, page_bytes, if (compact) |packed_layout| packed_layout.prefix else null);
@@ -4420,6 +4423,7 @@ pub fn loadFromPathEx(
         .engram = engram_rt_opt,
         .fitq2_pager = fitq2_pager,
         .fitq2_copy_queue = fitq2_copy_queue,
+        .fitq2_vram_slots_per_layer = fitq2_vram_slots_per_layer,
         .fitq2_expert_perms = blk_perms: {
             if (fitq2_lpt_perms) |lp| {
                 const owned = lp.perms;

@@ -262,6 +262,11 @@ fn makeCommonServeOpts(
         .capture_resid_dir = cli.capture_resid_dir,
         .expert_profile = cli.expert_profile,
         .expert_profile_save = cli.expert_profile_save,
+        .no_expert_profile_save = cli.no_expert_profile_save,
+        .tune_experts_mode = cli.command == .@"tune-experts",
+        .tune_corpus_path = cli.tune_corpus_path,
+        .tune_out_path = cli.tune_out_path,
+        .tune_max_tokens = cli.tune_max_tokens,
         .moe_topk = cli.moe_topk,
         .moe_token_alpha = cli.moe_token_alpha,
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
@@ -269,6 +274,7 @@ fn makeCommonServeOpts(
         .cpu_threads = cli.cpu_threads,
         .prefill_chunk_opt = cli.prefill_chunk_opt,
         .prefill_span_opt = cli.prefill_span_opt,
+        .approx_prefill = cli.approx_prefill,
         .sdma_explicit = cli.sdma_explicit,
     };
 }
@@ -672,12 +678,17 @@ pub fn main(init: std.process.Init) !void {
     );
     try cli.validateServePrefillChunk(active_model_cfg.arch, out);
     try cli.validateServePrefillSpan(active_model_cfg.arch, out);
+    try cli.validateServeApproxPrefill(active_model_cfg.arch, out);
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
     const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
     const is_lfm3_serve = cli.isServe() and (active_model_cfg.arch == .lfm3_omni or active_model_cfg.arch == .lfm3_vl or active_model_cfg.arch == .lfm3);
     const is_mistral5_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .mistral5;
     const is_glimmer_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .muse_glimmer;
-    const is_deepseek41_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .deepseek41;
+    const is_deepseek41_serve = (cli.run_test_server or cli.isServe() or cli.command == .@"tune-experts") and active_model_cfg.arch == .deepseek41;
+    if (cli.command == .@"tune-experts" and active_model_cfg.arch != .deepseek41) {
+        try out.print("Error: 'hix2 tune-experts' currently supports deepseek41 (got {s})\n", .{@tagName(active_model_cfg.arch)});
+        return error.UnsupportedModelArchitecture;
+    }
     if (cli.fitq2_preset != .off) {
         if (!is_deepseek41_serve or active_model_cfg.quant_format != .fitq or active_model_cfg.quant_version != 2) {
             try out.print("The V620 TP4 preset requires a DeepSeek V4.1 FITQ2 checkpoint.\n", .{});
@@ -1223,10 +1234,6 @@ pub fn main(init: std.process.Init) !void {
                         try cli_suites.runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, cli.ref_path, null, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
                     }
                     if (need_inkling2_serve) {
-                        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-                            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA and Qwen4 GQA only\n", .{@tagName(kvm)});
-                            return error.InvalidArgs;
-                        };
                         try cli_serve.runInkling2ServeOrLoopback(.{
                             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
                             .kv_cache_mode = cli.kv_cache_mode_opt orelse .int8_per32,
@@ -1300,10 +1307,6 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (is_mistral5_serve) {
-        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA and Qwen4 GQA only\n", .{@tagName(kvm)});
-            return error.InvalidArgs;
-        };
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
             return error.InvalidArgs;
@@ -1317,7 +1320,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_lfm3_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA and Qwen4 GQA only\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, Mistral-5 DSA, and Inkling-2 GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         if (cli.moe_prefill_act != null) {
@@ -1332,7 +1335,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_glimmer_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA and Qwen4 GQA only\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, Mistral-5 DSA, and Inkling-2 GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         if (cli.moe_prefill_act != null) {
@@ -1361,7 +1364,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_hy41_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA and Qwen4 GQA only\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, Mistral-5 DSA, and Inkling-2 GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         try cli_serve.runHy41Serve(.{
@@ -1678,6 +1681,8 @@ test {
     _ = arena;
     _ = hazards;
     _ = @import("sched/prof.zig");
+    _ = @import("sched/expert_profile.zig");
+    _ = @import("cli/tune_experts.zig");
     _ = vpage;
     _ = vpage_test;
     _ = kv_offload;

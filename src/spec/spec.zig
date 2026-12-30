@@ -1233,6 +1233,7 @@ pub const SpecPriorTracker = struct {
 pub const AdaptiveSpecSchedule = struct {
     max_draft: u32 = 7,
     ema_accept: f64 = 0.72,
+    trials_ema: f64 = 1.0,
     initial_ema: f64 = 0.72,
     decay: f64 = 0.85,
     min_ema: f64 = 0.35,
@@ -1354,12 +1355,43 @@ pub const AdaptiveSpecSchedule = struct {
         );
     }
 
+    /// Updates per-token conditional acceptance using the exact unbiased renewal
+    /// ratio-of-EMAs `E[accepted] / E[trials]` where `trials = min(accepted + 1, drafted)`.
+    /// Mirrors `#624`'s `MtpDepthState.observeTokenAlpha` to avoid both the
+    /// `accepted / drafted` truncation bias and Jensen bias of averaging per-step ratios.
+    pub fn observeRenewal(self: *AdaptiveSpecSchedule, accepted: u32, drafted: u32) void {
+        if (drafted == 0) return;
+        const trials: u32 = if (accepted < drafted) accepted + 1 else drafted;
+        const acc_f: f64 = @floatFromInt(accepted);
+        const tri_f: f64 = @floatFromInt(trials);
+        const step_alpha = acc_f / tri_f;
+        const d = self.decay;
+        const prev_tri = if (self.trials_ema > 0.0) self.trials_ema else 1.0;
+        const prev_acc = self.ema_accept * prev_tri;
+        const new_tri = d * prev_tri + (1.0 - d) * tri_f;
+        const new_acc = d * prev_acc + (1.0 - d) * acc_f;
+        const was_bypassed = self.depth0_bypass;
+
+        self.trials_ema = new_tri;
+        self.ema_accept = if (new_tri > 0.0) new_acc / new_tri else 0.0;
+        if (was_bypassed and step_alpha >= self.min_ema) {
+            self.ema_accept = @max(self.ema_accept, self.min_ema);
+        }
+        self.verify_steps +|= 1;
+        self.cooldown_steps = 0;
+        if (self.ema_accept >= self.min_ema) {
+            self.depth0_bypass = false;
+            self.probe_backoff_shift = 0;
+        }
+    }
+
     pub fn resetForRequest(self: *AdaptiveSpecSchedule) void {
         self.resetWithPrior(self.initial_ema);
     }
 
     pub fn resetWithPrior(self: *AdaptiveSpecSchedule, prior_ema: f64) void {
         self.ema_accept = prior_ema;
+        self.trials_ema = 1.0;
         self.cooldown_steps = 0;
         self.verify_steps = 0;
         self.depth0_bypass = false;
@@ -1845,6 +1877,41 @@ test "fast applyTopKTopP and tryPrepareSparseProbRowFromLogits match exact refer
     try std.testing.expectEqual(util.sampling.applySoftcap(300.2, 30.0), util.sampling.applySoftcap(300.0, 30.0));
     var sp_plateau: SparseProbRow = .{};
     try std.testing.expect(!tryPrepareSparseProbRowFromLogits(&plateau, 30.0, 1.0e-8, 0, 0.95, null, &sp_plateau));
+}
+
+test "AdaptiveSpecSchedule observeRenewal eliminates Jensen and truncation bias" {
+    var s = AdaptiveSpecSchedule{ .ema_accept = 0.72, .decay = 0.85, .min_ema = 0.35 };
+    // Exact geometric(p=0.2) outcomes truncated at drafted=5 => E[acc]/E[trials] = 0.80,
+    // whereas naive E[acc/drafted] = 0.538 and Jensen-biased E[acc/trials] = 0.635.
+    const drafted: u32 = 5;
+    const probs = [_]f64{ 0.2, 0.16, 0.128, 0.1024, 0.08192, 0.32768 };
+    var sum_renewal: f64 = 0.0;
+    for (0..400) |step| {
+        const u: f64 = @as(f64, @floatFromInt((step * 7) % 25)) / 25.0;
+        var cdf: f64 = 0.0;
+        var acc: u32 = drafted;
+        for (probs, 0..) |p, k| {
+            cdf += p;
+            if (u < cdf) {
+                acc = @intCast(k);
+                break;
+            }
+        }
+        s.observeRenewal(acc, drafted);
+        if (step >= 300) sum_renewal += s.ema_accept;
+    }
+    const mean_renewal = sum_renewal / 100.0;
+    try std.testing.expect(mean_renewal > 0.75 and mean_renewal < 0.85);
+    // Low acceptance enters bypass recovery cleanly when a probe succeeds.
+    s.resetWithPrior(0.20);
+    s.depth0_bypass = true;
+    s.observeRenewal(2, 3);
+    try std.testing.expect(!s.depth0_bypass);
+    try std.testing.expect(s.ema_accept >= s.min_ema);
+    // drafted == 0 is a no-op.
+    const before = s.ema_accept;
+    s.observeRenewal(0, 0);
+    try std.testing.expectEqual(before, s.ema_accept);
 }
 
 test {

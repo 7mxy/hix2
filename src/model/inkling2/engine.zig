@@ -267,6 +267,12 @@ pub fn validateEngineConfig(c: EngineConfig) !EngineConfig {
     if (out.steer_file != null) {
         out.enable_megakernel = false;
     }
+    if (PagerMod.isHi2Kv(out.kv_mode)) {
+        out.enable_megakernel = false;
+        if (cfg.head_dim != 128 or cfg.d_rel != 16 or (cfg.num_attention_heads % cfg.num_key_value_heads) != 0 or (cfg.num_attention_heads / cfg.num_key_value_heads) != 3) {
+            return error.UnsupportedHi2KvGeometry;
+        }
+    }
     return out;
 }
 
@@ -603,6 +609,14 @@ pub const ContinuousBatchEngine = struct {
         if (m.expert_format == .hi2blob7_v7) {
             const v7k = p3_k.hi2_v7 orelse return error.MissingHi2V7Kernels;
             m.attachHi2V7Kernels(v7k);
+        }
+        if (PagerMod.isHi2Kv(ec.kv_mode)) {
+            if (p3_k.rkv_prefill_kv_prep == null or bk.rkv_batched_kv_prep == null or
+                p3_k.rkv_prefill_attn[prefill.rkvModeIdx(ec.kv_mode)] == null or
+                bk.rkv_batched_attn[prefill.rkvModeIdx(ec.kv_mode)] == null)
+            {
+                return error.MissingHi2KvKernels;
+            }
         }
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
@@ -1192,6 +1206,14 @@ pub const ContinuousBatchEngine = struct {
             const v7k = p3_k.hi2_v7 orelse return error.MissingHi2V7Kernels;
             m.attachHi2V7Kernels(v7k);
         }
+        if (PagerMod.isHi2Kv(ec.kv_mode)) {
+            if (p3_k.rkv_prefill_kv_prep == null or bk.rkv_batched_kv_prep == null or
+                p3_k.rkv_prefill_attn[prefill.rkvModeIdx(ec.kv_mode)] == null or
+                bk.rkv_batched_attn[prefill.rkvModeIdx(ec.kv_mode)] == null)
+            {
+                return error.MissingHi2KvKernels;
+            }
+        }
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
         errdefer p_ws.deinit(device);
@@ -1334,6 +1356,14 @@ pub const ContinuousBatchEngine = struct {
         for (1..w) |r| {
             tp.kernels[r] = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, @intCast(r), vk_opt != null);
             tp.b_kernels[r] = try batched_decode.loadBatchedDecodeKernelsForDev(allocator, io, device, hsaco_dir, @intCast(r), tp.kernels[r]);
+            if (PagerMod.isHi2Kv(ec.kv_mode)) {
+                if (tp.kernels[r].rkv_prefill_kv_prep == null or tp.b_kernels[r].rkv_batched_kv_prep == null or
+                    tp.kernels[r].rkv_prefill_attn[prefill.rkvModeIdx(ec.kv_mode)] == null or
+                    tp.b_kernels[r].rkv_batched_attn[prefill.rkvModeIdx(ec.kv_mode)] == null)
+                {
+                    return error.MissingHi2KvKernels;
+                }
+            }
             tp.queues[r] = try device.createQueue(@intCast(r), .high);
             q_init = r + 1;
             tp.sigs[r] = try device.allocSignal(@intCast(r));
@@ -2249,9 +2279,13 @@ pub const ContinuousBatchEngine = struct {
             if (sl.in_use and sl.req_id == req_id) {
                 self.stopAllPersistentWorkers();
                 self.m.pager.freeSequence(si);
+                if (PagerMod.isHi2Kv(self.kv_mode)) self.m.resetRkvSideSlot(si) catch {};
                 if (self.tp) |tp| {
                     const w: usize = @intCast(tp.world);
-                    for (1..w) |r| tp.models[r].pager.freeSequence(si);
+                    for (1..w) |r| {
+                        tp.models[r].pager.freeSequence(si);
+                        if (PagerMod.isHi2Kv(self.kv_mode)) tp.models[r].resetRkvSideSlot(si) catch {};
+                    }
                 }
                 self.allocator.free(sl.prompt_tokens);
                 if (sl.last_taps_bf16.len > 0) self.allocator.free(sl.last_taps_bf16);
@@ -2520,8 +2554,12 @@ pub const ContinuousBatchEngine = struct {
         try self.waiting.insert(self.allocator, 0, item);
 
         self.m.pager.freeSequence(slot_idx);
+        if (PagerMod.isHi2Kv(self.kv_mode)) self.m.resetRkvSideSlot(slot_idx) catch {};
         if (self.tp) |tp| {
-            for (1..w) |r| tp.models[r].pager.freeSequence(slot_idx);
+            for (1..w) |r| {
+                tp.models[r].pager.freeSequence(slot_idx);
+                if (PagerMod.isHi2Kv(self.kv_mode)) tp.models[r].resetRkvSideSlot(slot_idx) catch {};
+            }
         }
         self.allocator.free(sl.prompt_tokens);
         if (sl.last_taps_bf16.len > 0) self.allocator.free(sl.last_taps_bf16);
@@ -2846,9 +2884,13 @@ pub const ContinuousBatchEngine = struct {
             }
             if (start_pos == 0 and match.matched_tokens > 0) {
                 self.m.pager.freeSequence(s_idx);
+                if (PagerMod.isHi2Kv(self.kv_mode)) self.m.resetRkvSideSlot(s_idx) catch {};
                 if (self.tp) |tp| {
                     const w: usize = @intCast(tp.world);
-                    for (1..w) |r| tp.models[r].pager.freeSequence(s_idx);
+                    for (1..w) |r| {
+                        tp.models[r].pager.freeSequence(s_idx);
+                        if (PagerMod.isHi2Kv(self.kv_mode)) tp.models[r].resetRkvSideSlot(s_idx) catch {};
+                    }
                 }
             }
         }
@@ -3189,9 +3231,13 @@ pub const ContinuousBatchEngine = struct {
 
         if (done) {
             self.m.pager.freeSequence(slot_idx);
+            if (PagerMod.isHi2Kv(self.kv_mode)) self.m.resetRkvSideSlot(slot_idx) catch {};
             if (self.tp) |tp| {
                 const w: usize = @intCast(tp.world);
-                for (1..w) |r| tp.models[r].pager.freeSequence(slot_idx);
+                for (1..w) |r| {
+                    tp.models[r].pager.freeSequence(slot_idx);
+                    if (PagerMod.isHi2Kv(self.kv_mode)) tp.models[r].resetRkvSideSlot(slot_idx) catch {};
+                }
             }
             self.allocator.free(sl.prompt_tokens);
             if (sl.last_taps_bf16.len > 0) {

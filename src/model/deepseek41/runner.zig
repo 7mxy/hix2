@@ -27,6 +27,7 @@ const glp_runtime = @import("../glp_runtime.zig");
 const dense_gemm_mod = @import("../dense_gemm.zig");
 const engram_mod = @import("engram.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
+const fitq2_twopass = @import("../fitq2_twopass.zig");
 const fitq2_experts = @import("fitq2_experts.zig");
 pub const megakernel = @import("megakernel.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
@@ -1050,6 +1051,26 @@ pub const BatchSlotRef = struct {
     ngram: ?*engram_mod.NgramHashState = null,
 };
 
+pub fn validateJointBatch(slots: []const BatchSlotRef) !void {
+    if (slots.len < 2 or slots.len > 24) return error.InvalidArgs;
+    var i: usize = 0;
+    while (i < slots.len) {
+        const head = slots[i];
+        const width = head.verify_rows;
+        if (width < 2 or width > 6 or i + width > slots.len) return error.InvalidArgs;
+        for (0..i) |prev| {
+            if (slots[prev].kv == head.kv) return error.InvalidArgs;
+        }
+        for (1..width) |j| {
+            const r = slots[i + j];
+            if (r.verify_rows != 0 or r.kv != head.kv or r.ngram != head.ngram or r.start_pos != head.start_pos + @as(u32, @intCast(j))) {
+                return error.InvalidArgs;
+            }
+        }
+        i += width;
+    }
+}
+
 const PrefetchEngramState = struct {
     scheduled: bool = false,
     active: bool = false,
@@ -1149,6 +1170,10 @@ pub const Ds41Kernels = struct {
     sparse_mla_rkv_5b: ?hal.KernelDesc = null,
     sparse_mla_rkv_4b: ?hal.KernelDesc = null,
     sparse_mla_rkv_hi4: ?hal.KernelDesc = null,
+    sparse_mla_mqa8_splitk_premat: ?hal.KernelDesc = null,
+    sparse_mla_mqa8_splitk_i8_premat: ?hal.KernelDesc = null,
+    materialize_selected_kv_f16: ?hal.KernelDesc = null,
+    materialize_selected_kv_i8: ?hal.KernelDesc = null,
     sparse_mla_splitk_reduce: ?hal.KernelDesc = null,
     mla_kv_resolve_meta: ?hal.KernelDesc = null,
     mla_kv_copy_misses: ?hal.KernelDesc = null,
@@ -1363,6 +1388,10 @@ pub const Ds41Kernels = struct {
                 .sparse_mla_mqa8_splitk_i8 = "hix2_ds41_sparse_mla_mqa8_splitk_i8",
                 .sparse_mla_mqa8_splitk_ring = "hix2_ds41_sparse_mla_mqa8_splitk_ring",
                 .sparse_mla_mqa8_splitk_i8_ring = "hix2_ds41_sparse_mla_mqa8_splitk_i8_ring",
+                .sparse_mla_mqa8_splitk_premat = "hix2_ds41_sparse_mla_mqa8_splitk_premat",
+                .sparse_mla_mqa8_splitk_i8_premat = "hix2_ds41_sparse_mla_mqa8_splitk_i8_premat",
+                .materialize_selected_kv_f16 = "hix2_ds41_materialize_selected_kv_f16",
+                .materialize_selected_kv_i8 = "hix2_ds41_materialize_selected_kv_i8",
                 .sparse_mla_splitk_reduce = "hix2_ds41_sparse_mla_splitk_reduce",
             }, .allow_missing);
             try kernel_bundle.loadOptionalInto(&out, device, moe_mod, .{
@@ -1663,6 +1692,15 @@ pub const RankState = struct {
     o_va: u64,
     mla_part_o_va: u64,
     mla_part_lse_va: u64,
+    mat_kv_va: u64 = 0,
+    mat_kv_valid: bool = false,
+    mat_kv_kv_ptr: usize = 0,
+    mat_kv_owner: usize = 0,
+    mat_kv_sel_va: u64 = 0,
+    mat_kv_pos: u32 = 0,
+    mat_kv_m: u32 = 0,
+    mat_kv_k: u32 = 0,
+    mat_kv_is_i8: bool = false,
     grouped_va: u64,
     delta_va: u64,
     comp_kv_tmp_va: u64,
@@ -2258,6 +2296,7 @@ pub const Runner = struct {
         wide: bool = false,
         dual: bool = false,
     } = .{},
+    span_shared_predecoded: bool = false,
     prof_sys_freq: u64 = 100_000_000,
     prof_ts_sigs: []hal.Signal = &.{},
     prof_ts_buckets: []u8 = &.{},
@@ -2362,7 +2401,7 @@ pub const Runner = struct {
 
     pub const ExpertProfileSampler = struct {
         pub const max_sample_tokens: u32 = 8;
-        pub const decode_stride: u64 = 8;
+        pub const default_decode_stride: u64 = 8;
         pub const flush_interval_samples: u32 = 64;
 
         allocator: std.mem.Allocator,
@@ -2374,6 +2413,8 @@ pub const Runner = struct {
         num_layers: u32,
         top_k: u32,
         layer_stride_elems: usize,
+        decode_stride: u64 = default_decode_stride,
+        sample_draft_phase: bool = false,
         step_counter: u64 = 0,
         samples_since_flush: u32 = 0,
         pending_valid: bool = false,
@@ -2390,9 +2431,10 @@ pub const Runner = struct {
             if (m_tokens >= 64) return .prefill;
             const n = self.step_counter;
             self.step_counter +%= 1;
-            if ((n % decode_stride) != 0) return null;
+            const stride = @max(@as(u64, 1), self.decode_stride);
+            if ((n % stride) != 0) return null;
             if (is_batch) return .mixed;
-            if (is_verify) return .decode;
+            if (is_verify) return if (self.sample_draft_phase) .draft else .decode;
             return .decode;
         }
     };
@@ -2724,6 +2766,9 @@ pub const Runner = struct {
         const mla_part_m: usize = @max(@as(usize, 8), mtp_mod.MAX_DRAFT_BLOCK + 1);
         tot += mla_max_sk * mla_part_m * n_heads_loc * @as(usize, mc.head_dim) * 4 + 256; // mla_part_o
         tot += mla_max_sk * mla_part_m * n_heads_loc * 8 + 256; // mla_part_lse
+        if (!is_metal and tp_world == 4 and mc.head_dim == 512) {
+            tot += 8 * 512 * 512 * 2 + 256; // #307 mat_kv scratch (4 MiB/rank)
+        }
         tot += verify_cap * 4 + 64 + 256; // next_tok
         if (has_engram) {
             const n_hash_cols: usize = (@max(mc.engram_max_ngram_size, 2) - 1) * @max(mc.engram_n_heads, 1);
@@ -3072,6 +3117,10 @@ pub const Runner = struct {
             const mla_part_m: usize = @max(@as(usize, 8), mtp_mod.MAX_DRAFT_BLOCK + 1);
             const mla_part_o_va: u64 = (try arena.alloc(mla_max_sk * mla_part_m * n_heads_loc * mc.head_dim * 4, 256)).va;
             const mla_part_lse_va: u64 = (try arena.alloc(mla_max_sk * mla_part_m * n_heads_loc * 8, 256)).va;
+            const mat_kv_va: u64 = if (!is_metal and w_ranks.len == 4 and mc.head_dim == 512)
+                (try arena.alloc(8 * 512 * 512 * 2, 256)).va
+            else
+                0;
             const grouped_va = (try arena.alloc(m * o_tot_loc * 2, 256)).va;
             const delta_va = (try arena.alloc(m * h * 2, 256)).va;
             const comp_kv_tmp_va = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
@@ -3269,6 +3318,7 @@ pub const Runner = struct {
                 .o_va = o_va,
                 .mla_part_o_va = mla_part_o_va,
                 .mla_part_lse_va = mla_part_lse_va,
+                .mat_kv_va = mat_kv_va,
                 .grouped_va = grouped_va,
                 .delta_va = delta_va,
                 .comp_kv_tmp_va = comp_kv_tmp_va,
@@ -4782,6 +4832,125 @@ pub const Runner = struct {
         return proj;
     }
 
+    const SHARED_TWOPASS_SLOT_BYTES: u64 = 4 * 1024 * 1024;
+
+    fn sharedFitq2TwopassFits(proj: fitq2_projection.Projection, twopass_bytes: u64) bool {
+        if (twopass_bytes < 3 * SHARED_TWOPASS_SLOT_BYTES) return false;
+        if (proj.desc.r_total == 0 or proj.desc.k_cols == 0) return false;
+        if ((proj.desc.r_total & 15) != 0 or (proj.desc.k_cols & 15) != 0) return false;
+        if (proj.desc.eff_scale_va == 0 or proj.desc.code < abi.HIX2_FITQ_CODE_FQ0P5) return false;
+        if (fitq2_twopass.shiftCForCode(proj.desc.code) == null) return false;
+        const w_bytes = fitq2_twopass.alignUp256(@as(u64, proj.desc.r_total) * @as(u64, proj.desc.k_cols));
+        return w_bytes <= SHARED_TWOPASS_SLOT_BYTES;
+    }
+
+    fn submitSharedFitq2Fused(
+        self: *const Runner,
+        rk: *const RankState,
+        sw1: fitq2_projection.Projection,
+        sw3: fitq2_projection.Projection,
+        sw2: fitq2_projection.Projection,
+        h: u32,
+        sh_inter_loc: u32,
+        m_tokens: u32,
+        clamp_limit: f32,
+        predecoded: bool,
+    ) !void {
+        const st = &rk.dense_fitq2.?;
+        const can_share_q = (sw1.desc.k_cols == sw3.desc.k_cols and
+            sw1.desc.rot_in == sw3.desc.rot_in and
+            sw1.desc.sign_in_va == sw3.desc.sign_in_va);
+        const gu_stride: u32 = 2 * sh_inter_loc;
+        const disjoint_tp = (m_tokens >= fitq2_twopass.DEFAULT_MIN_M and st.kernels.has_twopass and
+            sharedFitq2TwopassFits(sw1, st.twopass_bytes) and
+            sharedFitq2TwopassFits(sw3, st.twopass_bytes) and
+            sharedFitq2TwopassFits(sw2, st.twopass_bytes));
+        var p1 = self.configureFitq2Proj(rk, sw1);
+        var p3 = self.configureFitq2Proj(rk, sw3);
+        var p2 = self.configureFitq2Proj(rk, sw2);
+        if (disjoint_tp) {
+            p1.twopass_va = st.twopass_va;
+            p1.twopass_bytes = SHARED_TWOPASS_SLOT_BYTES;
+            p1.twopass_skip_decode = predecoded;
+            p3.twopass_va = st.twopass_va + SHARED_TWOPASS_SLOT_BYTES;
+            p3.twopass_bytes = SHARED_TWOPASS_SLOT_BYTES;
+            p3.twopass_skip_decode = predecoded;
+            p2.twopass_va = st.twopass_va + 2 * SHARED_TWOPASS_SLOT_BYTES;
+            p2.twopass_bytes = SHARED_TWOPASS_SLOT_BYTES;
+            p2.twopass_skip_decode = predecoded;
+        }
+        // Only overlap sw3 with sw1 when twopass buffers are disjoint (or twopass is inactive).
+        const sw3_can_overlap = can_share_q and (disjoint_tp or m_tokens < fitq2_twopass.DEFAULT_MIN_M or !st.kernels.has_twopass or st.twopass_va == 0);
+        try p1.submitWithOpts(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va, gu_stride, m_tokens, .{ .flush_doorbell = false }, .{ .skip_unrot = true });
+        try p3.submitWithOpts(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va + @as(u64, sh_inter_loc) * 2, gu_stride, m_tokens, .{ .flush_doorbell = false }, .{ .skip_quant = can_share_q, .skip_unrot = true, .barrier = !sw3_can_overlap });
+        const sw_args: abi.Hix2FitqClampedSwigluQuantA8Args = .{
+            .swiglu = .{
+                .gate_up_va = rk.gate_buf_va,
+                .w13_descs_va = sw1.desc_va,
+                .w2_descs_va = sw2.desc_va,
+                .sorted_ids_va = 0,
+                .out_i8_va = st.scratch.activation.va,
+                .out_sc_va = st.scratch.scales.va,
+                .out_sum_va = st.scratch.sums.va,
+                .n_pairs = m_tokens,
+                .k_cols = sh_inter_loc,
+                .expert_mod = 1,
+                .gate_up_stride = gu_stride,
+            },
+            .limit = clamp_limit,
+            ._pad = 0,
+        };
+        try self.sub(rk, st.kernels.clamped_swiglu_quant_a8_blk128.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, sw_args);
+        try p2.submitWithOpts(self.device, rk.q, &st.kernels, st.scratch, rk.gate_buf_va, sh_inter_loc, rk.shared_out_va, sw2.desc.r_total, m_tokens, .{ .flush_doorbell = false }, .{ .skip_quant = true });
+    }
+
+    fn predecodeSharedFitq2ForLayer(self: *const Runner, rk: *const RankState, li: usize) !bool {
+        const st = if (rk.dense_fitq2) |*s| s else return false;
+        if (self.is_metal or !st.kernels.has_twopass or st.twopass_bytes < 3 * SHARED_TWOPASS_SLOT_BYTES) return false;
+        const lay = &rk.w.layers[li];
+        if (!rk.w.tp_plan.shared_active) return false;
+        const m1 = lay.shared_w1 orelse return false;
+        const m3 = lay.shared_w3 orelse return false;
+        const m2 = lay.shared_w2 orelse return false;
+        if (m1 != .fitq2 or m3 != .fitq2 or m2 != .fitq2) return false;
+        const sw1 = m1.fitq2;
+        const sw3 = m3.fitq2;
+        const sw2 = m2.fitq2;
+        if (!sharedFitq2TwopassFits(sw1, st.twopass_bytes) or
+            !sharedFitq2TwopassFits(sw3, st.twopass_bytes) or
+            !sharedFitq2TwopassFits(sw2, st.twopass_bytes)) return false;
+        const dec1 = st.kernels.forCodeDecodeToI8(sw1.desc.code) orelse return false;
+        const dec3 = st.kernels.forCodeDecodeToI8(sw3.desc.code) orelse return false;
+        const dec2 = st.kernels.forCodeDecodeToI8(sw2.desc.code) orelse return false;
+        const items = [_]struct { proj: fitq2_projection.Projection, kern: hal.KernelDesc, off: u64 }{
+            .{ .proj = sw1, .kern = dec1, .off = 0 },
+            .{ .proj = sw3, .kern = dec3, .off = SHARED_TWOPASS_SLOT_BYTES },
+            .{ .proj = sw2, .kern = dec2, .off = 2 * SHARED_TWOPASS_SLOT_BYTES },
+        };
+        for (items, 0..) |it, idx| {
+            const n_kt = it.proj.desc.k_cols / 16;
+            const da = abi.Hix2Fitq2DecodeToI8Args{
+                .desc_va = it.proj.desc_va,
+                .out_i8_va = st.twopass_va + it.off,
+                .r0 = 0,
+                .ns = it.proj.desc.r_total,
+                .n_kt = n_kt,
+                ._pad = 0,
+            };
+            try self.device.submitKernelEx(
+                rk.q,
+                it.kern,
+                .{ fitq2_twopass.decodeGridX(it.proj.desc.r_total, n_kt), 1, 1 },
+                .{ 256, 1, 1 },
+                0,
+                std.mem.asBytes(&da),
+                null,
+                .{ .flush_doorbell = false, .barrier = (idx == 0) },
+            );
+        }
+        return true;
+    }
+
     fn submitFitq2DenseOpts(
         self: *const Runner,
         rk: *const RankState,
@@ -5960,7 +6129,7 @@ pub const Runner = struct {
         switch (lay.experts) {
             .fitq2 => |static_bank| {
                 var bank = overlap_bank orelse if (fitq2_staged) static_bank.staged() else static_bank;
-                if (overlap_bank == null and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 16 and pairs <= fitq2_experts.DecodeStage.max_pairs)) and (m_tokens == 1 or self.fitq2_stage_min_uses != 0)) {
+                if (overlap_bank == null and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 21 and pairs <= fitq2_experts.DecodeStage.max_pairs)) and (m_tokens == 1 or self.fitq2_stage_min_uses != 0)) {
                     if (rk.fitq2_decode_stage) |stage| {
                         const pager = rk.w.fitq2_pager.?;
                         if (pager.idlePrefillBank()) |loan| {
@@ -7891,14 +8060,68 @@ pub const Runner = struct {
                     try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, slot_m, 1 }, .{ 256, 1, 1 }, red_args);
                 }
             } else {
+                if (li == 0) rk.mat_kv_valid = false;
                 const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
                 const eff_split_k: u32 = if (slot_m <= 8) split_k else 1;
                 const use_i8_mla = rkv.main_kv_is_i8 and rk.k.sparse_mla_mqa8_splitk_i8 != null;
+                var mat_consumers: usize = 0;
+                if (kv_owner_opt) |ko| {
+                    const idx_slot = lay.index_source_slot;
+                    for (rk.w.layers) |l2| {
+                        if (l2.kv_source_slot == ko and l2.index_source_slot == idx_slot) mat_consumers += 1;
+                    }
+                }
+                const mat_k_opt = if (use_i8_mla) rk.k.materialize_selected_kv_i8 else rk.k.materialize_selected_kv_f16;
+                const premat_k_opt = if (use_i8_mla) rk.k.sparse_mla_mqa8_splitk_i8_premat else rk.k.sparse_mla_mqa8_splitk_premat;
+                const use_premat = (!can_record_patch and
+                    kv_owner_opt != null and
+                    sel_base_va != 0 and
+                    idx_topk <= 512 and
+                    mat_k_opt != null and
+                    premat_k_opt != null and
+                    shouldMaterializeSharedKv(self.is_metal, self.ranks.len, slot_m, slot_pos + slot_m, mat_consumers, head_dim, rk.mat_kv_va != 0));
+                if (use_premat) {
+                    const ko = kv_owner_opt.?;
+                    const kv_ptr: usize = @intFromPtr(slot_kv);
+                    const hit = rk.mat_kv_valid and
+                        rk.mat_kv_kv_ptr == kv_ptr and
+                        rk.mat_kv_owner == ko and
+                        rk.mat_kv_sel_va == sel_base_va and
+                        rk.mat_kv_pos == slot_pos and
+                        rk.mat_kv_m == slot_m and
+                        rk.mat_kv_k == idx_topk and
+                        rk.mat_kv_is_i8 == use_i8_mla;
+                    if (!hit) {
+                        const mat_args = abi.Hix2Ds41MatKvArgs{
+                            .src_kv_va = rkv.main_kv_vas[ko],
+                            .selected_va = sel_base_va,
+                            .out_kv_va = rk.mat_kv_va,
+                            .res_va = 0,
+                            .m_tokens = slot_m,
+                            .selected_k = idx_topk,
+                            .selected_stride = idx_topk,
+                            .head_dim = head_dim,
+                            .n_src_rows = 0,
+                            .n_slots = 0,
+                            .pad0 = 0,
+                            .pad1 = 0,
+                        };
+                        try self.sub(rk, mat_k_opt.?, .{ idx_topk, slot_m, 1 }, .{ 128, 1, 1 }, mat_args);
+                        rk.mat_kv_valid = true;
+                        rk.mat_kv_kv_ptr = kv_ptr;
+                        rk.mat_kv_owner = ko;
+                        rk.mat_kv_sel_va = sel_base_va;
+                        rk.mat_kv_pos = slot_pos;
+                        rk.mat_kv_m = slot_m;
+                        rk.mat_kv_k = idx_topk;
+                        rk.mat_kv_is_i8 = use_i8_mla;
+                    }
+                }
                 const mqa_args = abi.Hix2Ds41SparseMlaMqaArgs{
                     .q_va = slot_q_va,
                     .window_va = win_layer_va,
                     .recent_kv_va = slot_kv_va,
-                    .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
+                    .main_kv_va = if (use_premat) rk.mat_kv_va else if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
                     .selected_va = sel_base_va,
                     .sink_va = lay.attn_sink_va,
                     .out_va = slot_o_va,
@@ -7917,7 +8140,12 @@ pub const Runner = struct {
                     .scale = mla_scale,
                     .pad0 = if (use_i8_mla) abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8 else 0,
                 };
-                const mqa_k = if (use_i8_mla) rk.k.sparse_mla_mqa8_splitk_i8.? else rk.k.sparse_mla_mqa8_splitk.?;
+                const mqa_k = if (use_premat)
+                    premat_k_opt.?
+                else if (use_i8_mla)
+                    rk.k.sparse_mla_mqa8_splitk_i8.?
+                else
+                    rk.k.sparse_mla_mqa8_splitk.?;
                 try self.sub(rk, mqa_k, .{ (n_heads_loc + 7) / 8, slot_m, eff_split_k }, .{ 256, 1, 1 }, mqa_args);
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_pos });
                 if (eff_split_k > 1) {
@@ -9541,6 +9769,7 @@ pub const Runner = struct {
                         try profTick.local(self, ri, 1, &local_marks, &ts_len);
                     } else if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, all_ranks, &ts_len);
                     if (lay.is_kv_source) {
+                        rk.mat_kv_valid = false;
                         const owner = lay.kv_source_slot.?;
                         const comp = lay.compressor.?;
                         if (!fitq2_comp_batched) {
@@ -10636,7 +10865,7 @@ pub const Runner = struct {
                     }
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, all_ranks, &ts_len);
 
-                    if (!fitq2_stage and parity_graph == null and self.fitq2_stage_min_uses != 0 and m_tokens >= 2 and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 16)) and
+                    if (!fitq2_stage and parity_graph == null and self.fitq2_stage_min_uses != 0 and m_tokens >= 2 and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 21)) and
                         (pairs <= fitq2_experts.DecodeStage.max_pairs or (self.fitq2_joint16 and pairs <= 144)) and lay.experts == .fitq2)
                     {
                         const bank = lay.experts.fitq2;
@@ -10840,33 +11069,8 @@ pub const Runner = struct {
                             sw2.fitq2.desc.rot_in <= 128)
                         {
                             // Fuse sh_w1/sh_w3 output unrot + clamped SwiGLU + sh_w2 input quant into 1 kernel
-                            // and share sh_w1/sh_w3 input quant + run sh_w3 concurrently when sign_in_va matches.
-                            const st = &rk.dense_fitq2.?;
-                            const can_share_q = (sw1.fitq2.desc.k_cols == sw3.fitq2.desc.k_cols and
-                                sw1.fitq2.desc.rot_in == sw3.fitq2.desc.rot_in and
-                                sw1.fitq2.desc.sign_in_va == sw3.fitq2.desc.sign_in_va);
-                            const gu_stride: u32 = 2 * sh_inter_loc;
-                            try self.submitFitq2DenseOpts(rk, sw1.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va, gu_stride, m_tokens, .{ .skip_unrot = true });
-                            try self.submitFitq2DenseOpts(rk, sw3.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va + @as(u64, sh_inter_loc) * 2, gu_stride, m_tokens, .{ .skip_quant = can_share_q, .skip_unrot = true, .barrier = !can_share_q });
-                            const sw_args: abi.Hix2FitqClampedSwigluQuantA8Args = .{
-                                .swiglu = .{
-                                    .gate_up_va = rk.gate_buf_va,
-                                    .w13_descs_va = sw1.fitq2.desc_va,
-                                    .w2_descs_va = sw2.fitq2.desc_va,
-                                    .sorted_ids_va = 0,
-                                    .out_i8_va = st.scratch.activation.va,
-                                    .out_sc_va = st.scratch.scales.va,
-                                    .out_sum_va = st.scratch.sums.va,
-                                    .n_pairs = m_tokens,
-                                    .k_cols = sh_inter_loc,
-                                    .expert_mod = 1,
-                                    .gate_up_stride = gu_stride,
-                                },
-                                .limit = mc.swiglu_limit,
-                                ._pad = 0,
-                            };
-                            try self.sub(rk, st.kernels.clamped_swiglu_quant_a8_blk128.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, sw_args);
-                            try self.submitFitq2DenseOpts(rk, sw2.fitq2, &st.kernels, st.scratch, rk.gate_buf_va, sh_inter_loc, rk.shared_out_va, sw2.fitq2.desc.r_total, m_tokens, .{ .skip_quant = true });
+                            // and share sh_w1/sh_w3 input quant + run sh_w3 concurrently on disjoint twopass slices.
+                            try self.submitSharedFitq2Fused(rk, sw1.fitq2, sw3.fitq2, sw2.fitq2, h, sh_inter_loc, m_tokens, mc.swiglu_limit, self.span_shared_predecoded);
                         } else {
                             if (!try self.tryPairIssue(rk, sw1, sw3, rk.norm_out_va, rk.gate_buf_va, rk.up_buf_va, m_tokens)) {
                                 try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
@@ -10963,32 +11167,7 @@ pub const Runner = struct {
                             sw1.fitq2.desc.out_signs_va == sw3.fitq2.desc.out_signs_va and
                             sw2.fitq2.desc.rot_in <= 128)
                         {
-                            const st = &rk.dense_fitq2.?;
-                            const can_share_q = (sw1.fitq2.desc.k_cols == sw3.fitq2.desc.k_cols and
-                                sw1.fitq2.desc.rot_in == sw3.fitq2.desc.rot_in and
-                                sw1.fitq2.desc.sign_in_va == sw3.fitq2.desc.sign_in_va);
-                            const gu_stride: u32 = 2 * sh_inter_loc;
-                            try self.submitFitq2DenseOpts(rk, sw1.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va, gu_stride, m_tokens, .{ .skip_unrot = true });
-                            try self.submitFitq2DenseOpts(rk, sw3.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va + @as(u64, sh_inter_loc) * 2, gu_stride, m_tokens, .{ .skip_quant = can_share_q, .skip_unrot = true, .barrier = !can_share_q });
-                            const sw_args: abi.Hix2FitqClampedSwigluQuantA8Args = .{
-                                .swiglu = .{
-                                    .gate_up_va = rk.gate_buf_va,
-                                    .w13_descs_va = sw1.fitq2.desc_va,
-                                    .w2_descs_va = sw2.fitq2.desc_va,
-                                    .sorted_ids_va = 0,
-                                    .out_i8_va = st.scratch.activation.va,
-                                    .out_sc_va = st.scratch.scales.va,
-                                    .out_sum_va = st.scratch.sums.va,
-                                    .n_pairs = m_tokens,
-                                    .k_cols = sh_inter_loc,
-                                    .expert_mod = 1,
-                                    .gate_up_stride = gu_stride,
-                                },
-                                .limit = mc.swiglu_limit,
-                                ._pad = 0,
-                            };
-                            try self.sub(rk, st.kernels.clamped_swiglu_quant_a8_blk128.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, sw_args);
-                            try self.submitFitq2DenseOpts(rk, sw2.fitq2, &st.kernels, st.scratch, rk.gate_buf_va, sh_inter_loc, rk.shared_out_va, sw2.fitq2.desc.r_total, m_tokens, .{ .skip_quant = true });
+                            try self.submitSharedFitq2Fused(rk, sw1.fitq2, sw3.fitq2, sw2.fitq2, h, sh_inter_loc, m_tokens, mc.swiglu_limit, self.span_shared_predecoded);
                         } else {
                             try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
                             try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
@@ -12800,6 +12979,45 @@ pub const Runner = struct {
         return self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, capture_dspark_taps, next_prefetch, req_alpha, false);
     }
 
+    /// Opt-in LOSSY prefix forward (`--approx-prefill`): runs only layers `[0, prefix_layers)`
+    /// to populate shared KV/index sources without executing upper layers or the LM head.
+    pub fn forwardPrefixStep(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        prefix_layers: usize,
+        next_prefetch: ?EngramPrefetchHint,
+        req_alpha: ?f32,
+    ) !void {
+        const rk0 = &self.ranks[0];
+        if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
+        if (prefix_layers == 0 or prefix_layers >= rk0.w.mc.num_hidden_layers) return error.InvalidArgs;
+        self.cancelPrefetchEngram();
+        const active_buf: u1 = 0;
+        if (!self.rcfg.allow_no_engram and rk0.w.engram != null) {
+            try self.prepareEngram(tokens, start_pos, ngram_opt, null);
+        }
+        for (self.ranks) |*rk| {
+            try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
+        }
+        const steer_ctx = try self.prepareSteerUniform(@intCast(tokens.len), req_alpha, true);
+        const fitq2_stage = tokens.len >= 256 and if (rk0.w.fitq2_pager) |pager| pager.canUsePrefillDualStage() else false;
+        errdefer if (fitq2_stage) {
+            self.syncAll() catch {};
+            for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
+        };
+        try self.runForwardCore(kv, tokens, start_pos, null, false, false, false, active_buf, null, true, null, prefix_layers, fitq2_stage, false, null, steer_ctx, false, .full, 0, prefix_layers, true, false);
+        if (self.ranks.len == 1) {
+            try self.device.submitBarrier(rk0.q, &.{}, rk0.sig_ptr);
+            if (next_prefetch) |np| try self.startPrefetchEngram(kv, np, active_buf ^ 1);
+            try self.device.waitSignal(rk0.q, rk0.sig_ptr, 60_000_000_000);
+        } else {
+            try self.syncAll();
+        }
+    }
+
     pub fn forwardStepWithPrefetchOpts(
         self: *Runner,
         kv: *KvState,
@@ -13281,7 +13499,20 @@ pub const Runner = struct {
             }
             try spanMark(self, do_span_prof, 1, &span_ts_len);
 
-            // Phase B: run shared expert + routed MoE + AR2 + FFN mHC combine directly in span_* slots (zero-copy).
+            // Phase B: pre-decode shared_w1/w3/w2 ONCE per layer into disjoint 4 MiB twopass slots,
+            // then run shared expert + routed MoE + AR2 + FFN mHC combine directly in span_* slots (zero-copy).
+            var shared_predecoded = (tokens.len >= fitq2_twopass.DEFAULT_MIN_M * 2);
+            if (shared_predecoded) {
+                for (self.ranks) |*rk| {
+                    if (!(try self.predecodeSharedFitq2ForLayer(rk, li))) {
+                        shared_predecoded = false;
+                        break;
+                    }
+                }
+            }
+            const prev_predecoded = self.span_shared_predecoded;
+            self.span_shared_predecoded = shared_predecoded;
+            errdefer self.span_shared_predecoded = prev_predecoded;
             for (0..n_subs) |si| {
                 const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
                 const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
@@ -13322,6 +13553,7 @@ pub const Runner = struct {
                     }
                 }
             }
+            self.span_shared_predecoded = prev_predecoded;
             try spanMark(self, do_span_prof, 2, &span_ts_len);
 
             // Release layer `li`'s cold-expert bank ONCE after all sub-chunks finish MoE.
@@ -13367,21 +13599,13 @@ pub const Runner = struct {
         return next_tok;
     }
 
-    fn validateJointBatch(slots: []const BatchSlotRef) !void {
-        var i: usize = 0;
-        while (i < slots.len) {
-            const head = slots[i];
-            const width = head.verify_rows;
-            if (width < 2 or width > 6 or width > slots.len - i or head.ngram == null or
-                width > head.kv.max_verify_tokens or width > head.kv.window_cap) return error.InvalidArgs;
-            for (slots[0..i]) |prev| {
-                if (prev.kv == head.kv or prev.ngram == head.ngram) return error.InvalidArgs;
-            }
-            for (slots[i + 1 .. i + width], 1..) |r, j| {
-                if (r.verify_rows != 0 or r.kv != head.kv or r.ngram != head.ngram or
-                    r.start_pos != head.start_pos + j) return error.InvalidArgs;
-            }
-            i += width;
+    fn validateJointStorage(slots: []const BatchSlotRef) !void {
+        try validateJointBatch(slots);
+        for (slots, 0..) |head, i| {
+            if (head.verify_rows == 0) continue;
+            if (head.ngram == null or head.verify_rows > head.kv.max_verify_tokens or
+                head.verify_rows > head.kv.window_cap) return error.InvalidArgs;
+            for (slots[0..i]) |prev| if (prev.ngram == head.ngram) return error.InvalidArgs;
         }
     }
 
@@ -13468,11 +13692,11 @@ pub const Runner = struct {
         self.fitq2_joint16 = joint and slots.len > 8;
         defer self.fitq2_joint16 = was_wide;
         if (joint) {
-            if (slots.len > 24 or (slots.len > 8 and self.rcfg.min_verify_logits_cap < slots.len) or !capture_dspark_taps or self.ranks.len != 4 or self.ranks[0].w.quant_mode != .fitq2) return error.InvalidArgs;
+            if (slots.len > 24 or (slots.len > 8 and self.rcfg.min_verify_logits_cap < slots.len) or !capture_dspark_taps or self.ranks.len != 4 or (util.env.fitq2_preset.active != .off and self.ranks[0].w.quant_mode != .fitq2)) return error.InvalidArgs;
             if (self.rcfg.min_verify_logits_cap < 24) {
                 for (slots) |ref| if (ref.verify_rows > 4) return error.InvalidArgs;
             }
-            try validateJointBatch(slots);
+            try validateJointStorage(slots);
         } else {
             for (slots) |row| if (row.verify_rows != 1) return error.InvalidArgs;
         }
@@ -13998,6 +14222,30 @@ test "deepseek41 ringSubBatchTokens partitions prefill batches exceeding n_ring_
     const capped_causal = KvState.ringPerTokKeyBound(1024, 64, 512, true);
     try std.testing.expectEqual(@as(usize, 64), capped_causal);
     try std.testing.expectEqual(@as(u32, 4), try KvState.ringSubBatchTokens(256, capped_causal, 8));
+}
+
+test "validateJointBatch checks contiguous segments and rejects aliased kv" {
+    var kv: [4]KvState = undefined;
+    var ng: [4]engram_mod.NgramHashState = undefined;
+    var rows4: [16]BatchSlotRef = undefined;
+    for (0..4) |i| {
+        for (0..4) |j| {
+            rows4[i * 4 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 4 else 0, .start_pos = @intCast(128 + i * 65 + j) };
+        }
+    }
+    try validateJointBatch(&rows4);
+    var rows24: [24]BatchSlotRef = undefined;
+    for (0..4) |i| {
+        for (0..6) |j| {
+            rows24[i * 6 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 6 else 0, .start_pos = @intCast(256 + i * 65 + j) };
+        }
+    }
+    try validateJointBatch(&rows24);
+    rows4[5].start_pos += 1;
+    try std.testing.expectError(error.InvalidArgs, validateJointBatch(&rows4));
+    rows4[5].start_pos -= 1;
+    rows4[4].kv = &kv[0];
+    try std.testing.expectError(error.InvalidArgs, validateJointBatch(&rows4));
 }
 
 test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPARK_TAP on rank 7" {
@@ -15727,17 +15975,17 @@ test "joint verify rejects cross-slot aliases and noncontiguous segments" {
         kv[i].window_cap = 128;
         for (0..2) |j| rows[i * 2 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 2 else 0, .start_pos = @intCast(128 + i * 65 + j) };
     }
-    try Runner.validateJointBatch(&rows);
-    try std.testing.expectError(error.InvalidArgs, Runner.validateJointBatch(rows[0..3]));
+    try Runner.validateJointStorage(&rows);
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(rows[0..3]));
     rows[3].start_pos += 1;
-    try std.testing.expectError(error.InvalidArgs, Runner.validateJointBatch(&rows));
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(&rows));
     rows[3].start_pos -= 1;
     rows[3].ngram = &ng[0];
-    try std.testing.expectError(error.InvalidArgs, Runner.validateJointBatch(&rows));
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(&rows));
     rows[3].ngram = &ng[1];
     rows[2].kv = &kv[0];
     rows[3].kv = &kv[0];
-    try std.testing.expectError(error.InvalidArgs, Runner.validateJointBatch(&rows));
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(&rows));
 }
 
 test "joint verify rejects truncated 16-row segments and aliases" {
@@ -15749,10 +15997,10 @@ test "joint verify rejects truncated 16-row segments and aliases" {
         kv[i].window_cap = 128;
         for (0..4) |j| rows[i * 4 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 4 else 0, .start_pos = @intCast(128 + i * 65 + j) };
     }
-    try Runner.validateJointBatch(&rows);
-    try std.testing.expectError(error.InvalidArgs, Runner.validateJointBatch(rows[0..15]));
+    try Runner.validateJointStorage(&rows);
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(rows[0..15]));
     for (rows[12..]) |*row| row.ngram = &ng[2];
-    try std.testing.expectError(error.InvalidArgs, Runner.validateJointBatch(&rows));
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(&rows));
 }
 
 test "joint verify rejects truncated 24-row segments and aliases" {
@@ -15764,10 +16012,10 @@ test "joint verify rejects truncated 24-row segments and aliases" {
         kv[i].window_cap = 128;
         for (0..6) |j| rows[i * 6 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 6 else 0, .start_pos = @intCast(128 + i * 65 + j) };
     }
-    try Runner.validateJointBatch(&rows);
-    try std.testing.expectError(error.InvalidArgs, Runner.validateJointBatch(rows[0..23]));
+    try Runner.validateJointStorage(&rows);
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(rows[0..23]));
     for (rows[18..]) |*row| row.ngram = &ng[2];
-    try std.testing.expectError(error.InvalidArgs, Runner.validateJointBatch(&rows));
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(&rows));
 }
 
 test "FITQ2 shared tails enforce separate state and the TP4 memory ceiling" {

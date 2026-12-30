@@ -1438,7 +1438,7 @@ pub const MtpRuntime = struct {
             .mrope_len = 0,
             .rope_delta = 0,
         };
-        if (len_i > 4 and !capturing and i_h == 4 and i_d == 128) {
+        if (len_i > 4 and !capturing and i_h == 4 and i_d == 128 and rk.k.qsa_idx_prep_prefill.symbol_ptr != 0) {
             try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep_prefill, .{ len_i, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, prep_opts);
         } else {
             try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ pad_len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, prep_opts);
@@ -1531,7 +1531,7 @@ pub const MtpRuntime = struct {
                     const n_vis_max: u32 = @min(seq_len_total / i_comp, (tile_pos + tile_m) / i_comp);
                     used_base_scores.* = true;
                     if (n_vis_max > max_sel) {
-                        const is_metal_decode = rk.k.is_metal and (tile_m <= 4 or i_h != 4);
+                        const is_metal_decode = rk.k.is_metal and (tile_m <= 8 or i_h != 4);
                         const score_grid: [3]u32 = if (is_metal_decode)
                             .{ (n_vis_max + 255) / 256, tile_m, 1 }
                         else
@@ -2467,7 +2467,7 @@ pub const MtpRuntime = struct {
                     const sel_blks_va = if (use_sparse != 0) rk.scratch.qsa_sel_blocks.va + attn_toff * @as(u64, max_sel) * 4 else 0;
                     const sel_cnts_va = if (use_sparse != 0) rk.scratch.qsa_sel_counts.va + attn_toff * 4 else 0;
                     const attn_opts = if (bi == 0) q_pipe else q_par;
-                    if (attn_len > 8 and !active_capture and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+                    if (attn_len > 8 and !active_capture and !rk.k.is_metal and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                         const arch = arch_spec.specForGfxTarget(engine.device.gfxTarget(rk.dev_idx));
                         const qsa_rec_bytes: u64 = @intCast(KvPagerMod.headRecordBytes(engine.cfg.kv_mode, D));
                         const kv_bytes_per_key: u64 = if (use_sparse == 0) 2 * @as(u64, h_kv) * qsa_rec_bytes else 0;
@@ -3217,7 +3217,7 @@ pub const MtpRuntime = struct {
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             const rr = &self.ranks[r];
-            if (rk.w.mtp == null or rk.w.mtp.?.lm_head_q4 == null or rr.qsa_kvstream != null) return false;
+            if (rk.w.mtp == null or rk.w.mtp.?.lm_head_q4 == null or rr.qsa_kvstream != null or rk.k.is_metal) return false;
             const gpu = engine.device.gpuInfo(rk.dev_idx);
             const kern = if (w > 1) rk.k.mtp_draft_mega_tp else rk.k.mtp_draft_mega;
             const cu_cnt: u32 = prefill_heuristics.cuCount(engine.device, @intCast(rk.dev_idx));
@@ -3777,7 +3777,7 @@ pub const MtpRuntime = struct {
         if (try mrc.prepare(self.allocator, engine.device, caches_g[0..w], engine.tp_queues[0..w], dev_idxs_g[0..w], chain_key)) {
             if (engine.cfg.enforce_zero_eager_decode) {
                 for (0..w) |r| {
-                    if (mrc.entries[r].graph.packets.items.len == 0) return error.EagerDecodeForbidden;
+                    if (!mrc.entries[r].graph.hasRecordedOps()) return error.EagerDecodeForbidden;
                 }
             }
             for (0..w) |r| {
@@ -3958,7 +3958,7 @@ pub const MtpRuntime = struct {
             try mrc.endAndPatchAll(engine.device, engine.tp_queues[0..w], chain_ctxs[0..w]);
             if (engine.cfg.enforce_zero_eager_decode) {
                 for (0..w) |r| {
-                    if (mrc.entries[r].graph.packets.items.len == 0) return error.EagerDecodeForbidden;
+                    if (!mrc.entries[r].graph.hasRecordedOps()) return error.EagerDecodeForbidden;
                 }
             }
             for (0..w) |r| {

@@ -246,6 +246,7 @@ pub const Qwen4Kernels = struct {
     moe_combine_hc_cn_down_fused: ?hal.KernelDesc = null,
     hc_up_copy_s: ?hal.KernelDesc = null,
     hc_down_silu_inj: hal.KernelDesc,
+    hc_down_silu_inj_m: ?hal.KernelDesc = null,
     hc_up_gate_mix: hal.KernelDesc,
     hc_inj: hal.KernelDesc,
     hc_up_gate_mix_32x64: hal.KernelDesc,
@@ -332,6 +333,7 @@ pub const Qwen4Kernels = struct {
     router_topk8: hal.KernelDesc,
     router_topk8_chain: ?hal.KernelDesc = null,
     router_logits: hal.KernelDesc,
+    router_logits_m8: ?hal.KernelDesc = null,
     router_select: hal.KernelDesc,
     router_select_batch: hal.KernelDesc,
     moe_combine: hal.KernelDesc,
@@ -349,6 +351,7 @@ pub const Qwen4Kernels = struct {
     // Common ops
     dense_gemv: hal.KernelDesc,
     dense_gemv_m8: hal.KernelDesc,
+    dense_gemv_m8_r2: ?hal.KernelDesc = null,
     dense_gemv_pair: ?hal.KernelDesc = null,
     dense_gemm: dense_gemm.Kernels,
     softcap_argmax: hal.KernelDesc,
@@ -768,12 +771,16 @@ fn loadQwen4KernelsMetal(
     k.moe_combine_hc_cn_down_fused = device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_hc_cn_down_silu_inj_f16") catch null;
     k.hc_up_copy_s = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_copy_s_f16") catch null;
     k.hc_down_silu_inj = device.getKernel(q4m_mod, "hix2_qwen4_hc_down_silu_inj_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.hc_down_silu_inj_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_down_silu_inj_m_f16") catch null;
     k.hc_up_gate_mix = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.ple_gate = try device.getKernel(q4m_mod, "hix2_qwen4_ple_gate_f16");
     k.ple_conv_add = try device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_f16");
+    k.ple_conv_add_banked = device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_banked_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_conv_silu = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_f16");
+    k.gdn_conv_silu_banked = device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_banked_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_step = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_step_f32");
     k.gdn_rec_reg = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_reg_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.gdn_recurrence_banked = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_banked_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_chunk_prep_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_prep_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_chunk_scan_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_scan_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_norm_gate = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_f16");
@@ -783,6 +790,7 @@ fn loadQwen4KernelsMetal(
     k.qsa_idx_prep = qsa_idx_k.qsa_idx_prep;
     k.qsa_idx_prep_commit = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_prep_commit_f16") catch null;
     k.qsa_idx_ring_commit = qsa_idx_k.qsa_idx_ring_commit;
+    k.qsa_idx_ring_commit_banked = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_ring_commit_banked_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_idx_topk = qsa_idx_k.qsa_idx_topk;
     k.qsa_idx_score_gemm = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_score_gemm_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_idx_topk_select = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_topk_select_f16") catch std.mem.zeroes(hal.KernelDesc);
@@ -794,15 +802,27 @@ fn loadQwen4KernelsMetal(
     k.qsa_attn_reduce = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_reduce_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.router_topk8 = try device.getKernel(q4m_mod, "hix2_qwen4_router_topk8_f32");
     k.router_logits = device.getKernel(q4m_mod, "hix2_qwen4_router_logits_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.router_logits_m8 = device.getKernel(q4m_mod, "hix2_qwen4_router_logits_m8_f32") catch null;
     k.router_select = device.getKernel(q4m_mod, "hix2_qwen4_router_select_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.router_select_batch = device.getKernel(q4m_mod, "hix2_qwen4_router_select_batch_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.moe_combine = try device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_f16");
     k.moe_group_small_m = try device.getKernel(q4m_mod, "hix2_qwen4_moe_group_small_m");
     k.moe_sort_tiles_1cta = try device.getKernel(q4m_mod, "hix2_qwen4_moe_sort_tiles_1cta");
     k.embed_int8 = try device.getKernel(q4m_mod, "hix2_qwen4_embed_int8_f16");
+    k.moe_hc_combine_norm = device.getKernel(q4m_mod, "hix2_qwen4_moe_hc_combine_norm_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_gemma_rmsnorm = device.getKernel(q4m_mod, "hix2_qwen4_mtp_gemma_rmsnorm_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_broadcast_add = device.getKernel(q4m_mod, "hix2_qwen4_mtp_broadcast_add_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_swiglu = try device.getKernel(q4m_mod, "hix2_qwen4_mtp_swiglu_f16");
+    k.mtp_dense_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_dense_w8a16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_dense_w8a16_prefill = device.getKernel(q4m_mod, "hix2_qwen4_mtp_dense_w8a16_prefill") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_moe_gate_up_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_moe_down_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_down_w8a16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_q4_lm_argmax_part = device.getKernel(q4m_mod, "hix2_qwen4_mtp_q4_lm_argmax_part") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_embed_gemma_norm = device.getKernel(q4m_mod, "hix2_qwen4_mtp_embed_gemma_norm_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_dense_gate_up_swiglu_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_dense_gate_up_swiglu_w8a16") catch std.mem.zeroes(hal.KernelDesc);
     k.dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16");
     k.dense_gemv_m8 = try device.getKernel(common_mod, "hix2_dense_gemv_f16_m8");
+    k.dense_gemv_m8_r2 = device.getKernel(common_mod, "hix2_dense_gemv_f16_m8_r2") catch null;
     k.dense_gemv_pair = device.getKernel(common_mod, "hix2_dense_gemv_pair_f16") catch null;
     k.dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod);
     k.softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32");

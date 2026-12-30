@@ -887,13 +887,17 @@ pub const Runner = struct {
                                     };
                                     try self.submitKernel(dec_kern, .{ fitq2_twopass.metalDecodeGridX(tp.n_kt), fitq2_twopass.metalDecodeGridY(tp.r_total), 1 }, .{ 128, 1, 1 }, &da, dec_opts);
                                     const use_bm64 = fitq2_twopass.metalUseBm64(m_tokens);
-                                    const p2_k = if (use_bm64)
+                                    const use_bm64_nounrot = use_bm64 and self.k.fitq2.pf_nax_i8_bm64_bn128_nounrot != null;
+                                    const p2_k = if (use_bm64_nounrot)
+                                        self.k.fitq2.pf_nax_i8_bm64_bn128_nounrot.?
+                                    else if (use_bm64)
                                         self.k.fitq2.pf_nax_i8_bm64_bn128
                                     else if (tp.fuse_unrot)
                                         self.k.fitq2.pf_nax_i8_bm32_bn128_unrot
                                     else
                                         self.k.fitq2.pf_nax_i8_bm32_bn128;
                                     const p2_nt: u32 = if (use_bm64) 256 else 128;
+                                    const fuse_p2_unrot = if (use_bm64_nounrot) false else tp.fuse_unrot;
                                     const mm2 = abi.Hix2FitqGemmA8Args{
                                         .x_i8_va = bufs.i8_va,
                                         .x_sc_va = bufs.sc_va,
@@ -908,10 +912,10 @@ pub const Runner = struct {
                                         .out_stride = out_stride,
                                         .expert_mod = 1,
                                         .out_f32 = @intFromBool(out_f32),
-                                        .split_k = if (tp.fuse_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+                                        .split_k = if (fuse_p2_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
                                     };
                                     try self.submitKernel(p2_k, .{ fitq2_twopass.metalGemmGridX(m_tokens), fitq2_twopass.metalGemmGridY(tp.r_total), 1 }, .{ p2_nt, 1, 1 }, &mm2, last_opts);
-                                    fused_unrot = tp.fuse_unrot;
+                                    fused_unrot = fuse_p2_unrot;
                                     did_twopass = true;
                                 }
                             }

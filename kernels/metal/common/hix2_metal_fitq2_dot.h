@@ -99,6 +99,7 @@ static inline void kir_metal_fitq2_atomic_unrot128_wave0(
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         const uint32_t old = atomic_fetch_add_explicit(&ctr[ctr_idx], 1u, memory_order_relaxed);
         is_last = ((old & 3u) == 3u) ? 1u : 0u;
+        if (is_last) atomic_store_explicit(&ctr[ctr_idx], 0u, memory_order_relaxed);
     }
     if (simd_broadcast(is_last, 0) != 0u) {
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
@@ -107,6 +108,64 @@ static inline void kir_metal_fitq2_atomic_unrot128_wave0(
         hix2_metal::kir_metal_fwht_block_simd_regs(v, lane, 128u);
         apply_sign_fn(v);
         store4_fn(v);
+    }
+}
+
+// Deterministic self-resetting modulo-`sk` last-TG split-K reduction for small-M NAX GEMV.
+// Each threadgroup stores its fixed `sp` slice into `partial[(sp * m + lm) * r_total + n0 + ln]`
+// via `device atomic_uint*` (`memory_order_relaxed`) so `AGXMetalG17X` never reads stale L1 cache
+// lines on the last-arriving TG. The last arriving TG (old + 1 == sk) sums `sp = 0..sk-1` in fixed
+// order, multiplies by `eff_scale[col]`, stores to `out_va`, and optionally triggers modulo-4
+// `unrot128` via `wave 0`.
+template <typename StoreElemFn, typename UnrotWave0Fn>
+static inline void kir_metal_fitq2_nax8_gsk_reduce_unrot(
+    device atomic_uint* partial_u,
+    device atomic_uint* ctr,
+    device const float* eff_scale,
+    uint32_t b32,
+    uint32_t n0,
+    uint32_t m_tokens,
+    uint32_t r_total,
+    uint32_t sk,
+    uint32_t tid,
+    threadgroup uint32_t& s_last,
+    bool do_unrot128,
+    StoreElemFn store_elem_fn,
+    UnrotWave0Fn unrot_wave0_fn) {
+    // Wait for BOTH simdgroups (tid 0..63) to finish writing `partial_u` before tid 0 signals arrival.
+    threadgroup_barrier(mem_flags::mem_device);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    if (tid == 0u) {
+        const uint32_t old = atomic_fetch_add_explicit(&ctr[b32], 1u, memory_order_relaxed);
+        const bool last = (old + 1u == sk);
+        if (last) atomic_store_explicit(&ctr[b32], 0u, memory_order_relaxed);
+        s_last = last ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s_last == 0u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    const uint32_t total_elems = m_tokens * 32u;
+    const uint64_t plane_stride = uint64_t(m_tokens) * uint64_t(r_total);
+    for (uint32_t i = tid; i < total_elems; i += 64u) {
+        const uint32_t lm = i >> 5;
+        const uint32_t ln = i & 31u;
+        const uint32_t col = n0 + ln;
+        if (col < r_total) {
+            float sum = 0.0f;
+            const uint64_t base_off = uint64_t(lm) * uint64_t(r_total) + col;
+            for (uint32_t s = 0u; s < sk; ++s) {
+                const uint32_t bits = atomic_load_explicit(&partial_u[uint64_t(s) * plane_stride + base_off], memory_order_relaxed);
+                sum += as_type<float>(bits);
+            }
+            store_elem_fn(lm, col, sum * eff_scale[col]);
+        }
+    }
+    if (do_unrot128) {
+        // Ensure BOTH simdgroups' out_va writes are visible to device scope before wave 0 signals unrot128.
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            unrot_wave0_fn(tid);
+        }
     }
 }
 

@@ -1650,10 +1650,59 @@ pub fn submitV5DenseMatmulGroupUnrot(
             // Only use multi-row GEMV (m4/m8, gy=1, no split-K) when N already saturates all CUs;
             // smaller-N projections need cta_sk4 (m<=4) or bm16_splitk (m=5..8) to saturate all CUs.
             // On Metal 4, t2_sk8 (32 rows/TG, 8-way split-K) keeps all 64 cores saturated for R<=16384
-            // (1.39-1.95x faster than t4_sk4 on 2048-8192); cta_sk4_m4/m8 handles larger R (e.g. lm_head).
-            // When rot_out==128, *_unrot128 uses a self-resetting per-slot atomic counter so all 4 t2_sk8
-            // TGs per 128-row block fuse unrot_out_128 in place with zero extra dispatch or barrier.
-            const metal_use_t2_sk8 = rk.k.is_metal and is_v2 and fd0.r_total <= 16384 and fd0.k_cols >= 512;
+            // (and beats gemv_a8 on M=1 lm_head R=248320: 377.9us / 1,009 GB/s vs 406.9us / 937 GB/s).
+            // For M=2..8 on fq6/fq5p5/fq5/fq4p5, nax8_gsk (BM=8, BN=32, BK=128) eliminates scalar char4->f32
+            // FMA overhead (1.6-2.6x faster on M=4..8 dense & lm_head).
+            const nax8_sk: u32 = if (fd0.r_total >= 65536)
+                1
+            else if (fd0.r_total <= 4096 and fd0.k_cols >= 2048)
+                8
+            else if (fd0.k_cols >= 1024)
+                4
+            else
+                1;
+            const nax8_partial_bytes: u64 = @as(u64, nax8_sk) * m_tokens * fd0.r_total * 4;
+            const nax8_b32: u32 = (fd0.r_total + 31) / 32;
+            const nax8_b128: u32 = fd0.r_total / 128;
+            const nax8_can_unrot: bool = nax8_sk > 1 and op.apply_unrot and fd0.rot_out == 128 and
+                (fd0.r_total & 127) == 0 and (op.out_stride & 3) == 0 and
+                (nax8_b32 + m_tokens * nax8_b128) <= 1024;
+            const metal_use_nax8_gsk: bool = rk.k.is_metal and is_v2 and
+                m_tokens >= 2 and m_tokens <= 8 and
+                fk.gemv_a8_nax8_gsk != null and
+                (fd0.k_cols & 127) == 0 and (fd0.r_total & 31) == 0 and
+                (nax8_sk == 1 or (rk.scratch.v5_splitk_partials[i].size >= nax8_partial_bytes and nax8_b32 <= 1024));
+            if (metal_use_nax8_gsk) {
+                if (nax8_can_unrot) fused_unrot[i] = true;
+                const na = abi.Hix2FitqGemmA8Args{
+                    .x_i8_va = op.x_i8_va,
+                    .x_sc_va = op.x_sc_va,
+                    .x_sum_va = op.x_sum_va,
+                    .sorted_ids_va = if (nax8_sk > 1) rk.scratch.v5_splitk_partials[i].va else 0,
+                    .cta_info_va = if (nax8_sk > 1) rk.scratch.fitq2_unrot_ctr.va + @as(u64, i) * 4096 else 0,
+                    .num_ctas_va = 0,
+                    .descs_va = op.vh.descs.va,
+                    .out_va = op.out_va,
+                    .pairs = m_tokens,
+                    .x_src_div = 1,
+                    .out_stride = op.out_stride,
+                    .expert_mod = 1,
+                    .out_f32 = @intFromBool(op.out_f32),
+                    .split_k = nax8_sk | (if (nax8_can_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0),
+                };
+                try self.device.submitKernelEx(
+                    rk.q,
+                    fk.gemv_a8_nax8_gsk.?,
+                    .{ nax8_b32, nax8_sk, 1 },
+                    .{ 64, 1, 1 },
+                    0,
+                    std.mem.asBytes(&na),
+                    null,
+                    opts,
+                );
+                continue;
+            }
+            const metal_use_t2_sk8 = rk.k.is_metal and is_v2 and (fd0.r_total <= 16384 or (m_tokens == 1 and fd0.r_total >= 65536)) and fd0.k_cols >= 512;
             const can_metal_fused_unrot = metal_use_t2_sk8 and op.apply_unrot and fd0.rot_out == 128 and
                 (fd0.r_total & 127) == 0 and (op.out_stride & 3) == 0 and m_tokens <= 8;
             const metal_t2_unrot_kern: ?hal.KernelDesc = if (can_metal_fused_unrot)

@@ -2088,13 +2088,17 @@ pub const Runner = struct {
                         };
                         try self.submitKernel(rk, dec_kern, .{ fitq2_twopass.metalDecodeGridX(tp.n_kt), fitq2_twopass.metalDecodeGridY(tp.r_total), 1 }, .{ 128, 1, 1 }, &da);
                         const use_bm64 = fitq2_twopass.metalUseBm64(m_tokens);
-                        const p2_k = if (use_bm64)
+                        const use_bm64_nounrot = use_bm64 and rk.k.fitq2.pf_nax_i8_bm64_bn128_nounrot != null;
+                        const p2_k = if (use_bm64_nounrot)
+                            rk.k.fitq2.pf_nax_i8_bm64_bn128_nounrot.?
+                        else if (use_bm64)
                             rk.k.fitq2.pf_nax_i8_bm64_bn128
                         else if (tp.fuse_unrot)
                             rk.k.fitq2.pf_nax_i8_bm32_bn128_unrot
                         else
                             rk.k.fitq2.pf_nax_i8_bm32_bn128;
                         const p2_nt: u32 = if (use_bm64) 256 else 128;
+                        const fuse_p2_unrot = if (use_bm64_nounrot) false else tp.fuse_unrot;
                         const mm2 = abi.Hix2FitqGemmA8Args{
                             .x_i8_va = rk.scratch.x_i8.va,
                             .x_sc_va = rk.scratch.x_sc.va,
@@ -2109,10 +2113,10 @@ pub const Runner = struct {
                             .out_stride = fd.r_total,
                             .expert_mod = 1,
                             .out_f32 = @intFromBool(out_f32),
-                            .split_k = if (tp.fuse_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+                            .split_k = if (fuse_p2_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
                         };
                         try self.submitKernel(rk, p2_k, .{ fitq2_twopass.metalGemmGridX(m_tokens), fitq2_twopass.metalGemmGridY(tp.r_total), 1 }, .{ p2_nt, 1, 1 }, &mm2);
-                        fused_unrot = tp.fuse_unrot;
+                        fused_unrot = fuse_p2_unrot;
                         did_twopass = true;
                     }
                 }

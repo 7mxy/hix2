@@ -1786,6 +1786,85 @@ kernel void hix2_qwen4_hc_up_gate_mix_quant_a8_blk128_m_f16(
     }
 }
 
+// Multi-M 1-col-per-wave HC up_gate_mix (M=2..8, HC=4, R=256, H multiple of 128).
+// Reads up_w ONCE across all M tokens with zero atomics and zero seq_cst device fences,
+// paired with hix2_qwen4_fitq2_quant_a8_blk128_wave_f16 (1.14x-1.25x cold-DRAM vs atomic
+// handoff on M5U, bit-exact df=0).
+template <uint32_t MVal>
+static inline void hix2_qwen4_hc_up_gate_mix_1cw_m_impl(
+    constant Hix2Qwen4HcUpGateMixQuantMArgs& args,
+    uint3 bg,
+    uint tid) {
+    const uint H = args.hidden_size;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint col = bg.x * 8u + wave;
+    if (col >= H) return;
+    const device uint4* w4_base = reinterpret_cast<const device uint4*>(args.up_w_va);
+    const device uint16_t* sh_base = reinterpret_cast<const device uint16_t*>(args.s_hat_va);
+    float out_f[MVal];
+    #pragma unroll
+    for (uint t = 0u; t < MVal; ++t) out_f[t] = 0.0f;
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        const uint4 wv = w4_base[uint64_t(c * H + col) * 32u + lane];
+        #pragma unroll
+        for (uint t = 0u; t < MVal; ++t) {
+            const uint4 u4 = reinterpret_cast<const device uint4*>(args.hc_u_va + uint64_t(t) * 512ull)[lane];
+            const float logit = simd_sum(hix2_dot_u4_f16(u4, wv, 0.0f));
+            const float shv = float(as_type<half>(sh_base[uint64_t(t) * 4u * H + uint64_t(c) * H + col]));
+            out_f[t] = fma(1.0f / (1.0f + exp(-logit)), shv, out_f[t]);
+        }
+    }
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint t = 0u; t < MVal; ++t) {
+            reinterpret_cast<device half*>(args.out_va)[uint64_t(t) * H + col] = half(out_f[t] * args.inv_hc);
+        }
+    }
+}
+
+kernel void hix2_qwen4_hc_up_gate_mix_1cw_m_f16(
+    constant Hix2Qwen4HcUpGateMixQuantMArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    switch (args.m_tokens) {
+        case 2u: hix2_qwen4_hc_up_gate_mix_1cw_m_impl<2u>(args, bg, tid); return;
+        case 3u: hix2_qwen4_hc_up_gate_mix_1cw_m_impl<3u>(args, bg, tid); return;
+        case 4u: hix2_qwen4_hc_up_gate_mix_1cw_m_impl<4u>(args, bg, tid); return;
+        case 5u: hix2_qwen4_hc_up_gate_mix_1cw_m_impl<5u>(args, bg, tid); return;
+        case 6u: hix2_qwen4_hc_up_gate_mix_1cw_m_impl<6u>(args, bg, tid); return;
+        case 7u: hix2_qwen4_hc_up_gate_mix_1cw_m_impl<7u>(args, bg, tid); return;
+        case 8u: hix2_qwen4_hc_up_gate_mix_1cw_m_impl<8u>(args, bg, tid); return;
+        default: return;
+    }
+}
+
+// 1-wave-per-(token, 128-col block) FWHT128 int8 quantizer paired with 1cw_m_f16.
+// Grid: (H/128, M, 1), Threadgroup: (32, 1, 1).
+kernel void hix2_qwen4_fitq2_quant_a8_blk128_wave_f16(
+    constant Hix2Qwen4HcUpGateMixQuantMArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    const uint kb = bg.x;
+    const uint t = bg.y;
+    const uint H = args.hidden_size;
+    const uint k_blk = H >> 7;
+    if (t >= args.m_tokens || kb >= k_blk) return;
+    const device half2* hp = reinterpret_cast<const device half2*>(args.out_va) + ((uint64_t(t) * H + kb * 128u + lane * 4u) >> 1);
+    const half2 h0 = hp[0];
+    const half2 h1 = hp[1];
+    float v[4] = { float(h0.x), float(h0.y), float(h1.x), float(h1.y) };
+    hix2_metal::kir_metal_fitq2_fwht128_quant_wave(
+        v,
+        (args.sign_in_va != 0ull) ? reinterpret_cast<device const uint32_t*>(args.sign_in_va) : nullptr,
+        reinterpret_cast<device uint32_t*>(args.out_i8_va) + uint64_t(t) * (H >> 2),
+        reinterpret_cast<device float*>(args.out_sc_va) + uint64_t(t) * k_blk,
+        reinterpret_cast<device int32_t*>(args.out_sum_va) + uint64_t(t) * k_blk,
+        kb,
+        lane);
+}
+
 struct Hix2Qwen4HcUpGateMixQuantV5MArgs {
     uint64_t hc_u_va;
     uint64_t up_w_va;

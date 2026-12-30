@@ -1862,6 +1862,7 @@ static inline void fitq2_gemv_a8_grouped_impl(
 
         constexpr bool UseS16 = (!Fitq2CodeMeta<CodeId>::needsXor80 && !Fitq2CodeMeta<CodeId>::isPlain8);
         const bool use_tgx_m = UseS16 && (TgXSlots >= 4u) && (tg_x != nullptr) && (k_tiles <= 128u);
+        threadgroup half4* tg_x_h = reinterpret_cast<threadgroup half4*>(tg_x);
         if (use_tgx_m) {
             if (tid < k_tiles) {
                 #pragma unroll
@@ -1869,10 +1870,10 @@ static inline void fitq2_gemv_a8_grouped_impl(
                     if (m < c_cnt) {
                         const uint32_t xr = (xr_lo >> (m * 8u)) & 0xFFu;
                         const uint4 xv = xi_base[uint64_t(xr) * k_tiles + tid];
-                        tg_x[m * 512u + tid * 4u + 0u] = short4(as_type<char4>(xv.x));
-                        tg_x[m * 512u + tid * 4u + 1u] = short4(as_type<char4>(xv.y));
-                        tg_x[m * 512u + tid * 4u + 2u] = short4(as_type<char4>(xv.z));
-                        tg_x[m * 512u + tid * 4u + 3u] = short4(as_type<char4>(xv.w));
+                        tg_x_h[m * 512u + tid * 4u + 0u] = half4(as_type<char4>(xv.x));
+                        tg_x_h[m * 512u + tid * 4u + 1u] = half4(as_type<char4>(xv.y));
+                        tg_x_h[m * 512u + tid * 4u + 2u] = half4(as_type<char4>(xv.z));
+                        tg_x_h[m * 512u + tid * 4u + 3u] = half4(as_type<char4>(xv.w));
                     }
                 }
             }
@@ -1884,10 +1885,10 @@ static inline void fitq2_gemv_a8_grouped_impl(
                 const uint32_t kt_begin = kb * 8u;
                 const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
                 if constexpr (UseS16) {
-                    int32_t blk_i[MChunk];
-                    #pragma unroll
-                    for (uint32_t m = 0u; m < MChunk; ++m) blk_i[m] = 0;
                     if (use_tgx_m) {
+                        float bf[MChunk];
+                        #pragma unroll
+                        for (uint32_t m = 0u; m < MChunk; ++m) bf[m] = 0.0f;
                         for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
                             uint32_t q[4];
                             if constexpr (fitq2_is_v4_template<CodeId>()) {
@@ -1895,16 +1896,32 @@ static inline void fitq2_gemv_a8_grouped_impl(
                             } else {
                                 fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
                             }
-                            short4 qs0, qs1, qs2, qs3;
-                            fitq2_unpack_q_s16(q, qs0, qs1, qs2, qs3);
+                            const half4 q0 = half4(as_type<uchar4>(q[0]));
+                            const half4 q1 = half4(as_type<uchar4>(q[1]));
+                            const half4 q2 = half4(as_type<uchar4>(q[2]));
+                            const half4 q3 = half4(as_type<uchar4>(q[3]));
                             #pragma unroll
                             for (uint32_t m = 0u; m < MChunk; ++m) {
                                 if (m < c_cnt) {
-                                    blk_i[m] += hix2_metal::kir_metal_fitq2_dot16_s16_tgx(qs0, qs1, qs2, qs3, &tg_x[m * 512u + kt * 4u]);
+                                    threadgroup const half4* xp = &tg_x_h[m * 512u + kt * 4u];
+                                    const half4 ah = fma(q0, xp[0], fma(q1, xp[1], fma(q2, xp[2], q3 * xp[3])));
+                                    bf[m] += (float(ah.x) + float(ah.y)) + (float(ah.z) + float(ah.w));
                                 }
                             }
                         }
+                        const float sh_c = fitq2_is_v4_template<CodeId>() ? dyn.kShiftC : Fitq2CodeMeta<CodeId>::kShiftC;
+                        #pragma unroll
+                        for (uint32_t m = 0u; m < MChunk; ++m) {
+                            if (m < c_cnt) {
+                                const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                                const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
+                                acc_f32[m] += (bf[m] + sh_c * float(xsum_base[blk_off])) * (unit * xsc_base[blk_off]);
+                            }
+                        }
                     } else {
+                        int32_t blk_i[MChunk];
+                        #pragma unroll
+                        for (uint32_t m = 0u; m < MChunk; ++m) blk_i[m] = 0;
                         for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
                             uint32_t q[4];
                             if constexpr (fitq2_is_v4_template<CodeId>()) {
@@ -1922,13 +1939,13 @@ static inline void fitq2_gemv_a8_grouped_impl(
                                 }
                             }
                         }
-                    }
-                    #pragma unroll
-                    for (uint32_t m = 0u; m < MChunk; ++m) {
-                        if (m < c_cnt) {
-                            const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-                            const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
-                            acc_f32[m] += fitq2_blk_contrib_i32<CodeId>(blk_i[m], unit, xsc_base[blk_off], xsum_base[blk_off], dyn.kShiftC);
+                        #pragma unroll
+                        for (uint32_t m = 0u; m < MChunk; ++m) {
+                            if (m < c_cnt) {
+                                const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                                const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
+                                acc_f32[m] += fitq2_blk_contrib_i32<CodeId>(blk_i[m], unit, xsc_base[blk_off], xsum_base[blk_off], dyn.kShiftC);
+                            }
                         }
                     }
                 } else {

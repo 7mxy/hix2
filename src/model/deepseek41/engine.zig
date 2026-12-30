@@ -13,6 +13,7 @@ const arch_spec = @import("../../gpu/arch_spec.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const spec = @import("../../spec/spec.zig");
+const mtp_core = @import("../../spec/mtp_core.zig");
 const backend_mod = @import("../backend.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 const spotlight_head_mod = @import("../spotlight_head.zig");
@@ -815,13 +816,13 @@ pub const DeepSeek41Engine = struct {
         sl: *const Slot,
         p_pos: usize,
         accepted_drafts: []const u32,
-    ) struct { keep_acc: usize, stopped_in_drafts: bool } {
-        for (accepted_drafts, 0..) |dtok, ai| {
-            if (self.willStopAtEmit(sl, dtok, sl.generated_count + ai + 1, p_pos + ai + 1)) {
-                return .{ .keep_acc = ai, .stopped_in_drafts = true };
+    ) mtp_core.StopTrimResult {
+        const Ctx = struct { eng: *const DeepSeek41Engine, slot: *const Slot, base_pos: usize };
+        return mtp_core.trimAcceptedAtStop(Ctx{ .eng = self, .slot = sl, .base_pos = p_pos }, accepted_drafts, struct {
+            fn check(ctx: Ctx, dtok: u32, ai: usize) bool {
+                return ctx.eng.willStopAtEmit(ctx.slot, dtok, ctx.slot.generated_count + ai + 1, ctx.base_pos + ai + 1);
             }
-        }
-        return .{ .keep_acc = accepted_drafts.len, .stopped_in_drafts = false };
+        }.check);
     }
 
     fn finishSlot(self: *DeepSeek41Engine, sl: *Slot, tok: ?u32, reason: []const u8) !void {

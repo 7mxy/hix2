@@ -15,6 +15,7 @@ const st_dir = @import("../../loader/safetensors_dir.zig");
 const df_weights = @import("../../loader/dflash2_weights.zig");
 const solospec_adapter = @import("../../loader/solospec_adapter.zig");
 const spec_mod = @import("../../spec/spec.zig");
+const mtp_core = @import("../../spec/mtp_core.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_v7 = @import("../../quant/hi2_v7.zig");
@@ -1848,26 +1849,7 @@ pub const Qwen4Weights = struct {
     }
 
     pub fn quantizeQ4LmGroup(vals_f: *const [128]f32, dst_q4_grp: *[64]u8, dst_sc: *u16) void {
-        var g_amax: f32 = 0.0;
-        for (vals_f) |wf| {
-            const av = @abs(wf);
-            if (av > g_amax) g_amax = av;
-        }
-        const g_sc_h: f16 = @floatCast(if (g_amax > 0.0) g_amax / 7.0 else 0.0);
-        dst_sc.* = @bitCast(g_sc_h);
-        const g_sc_f: f32 = @floatCast(g_sc_h);
-        const inv_g: f32 = if (g_sc_f != 0.0) (1.0 / g_sc_f) else 0.0;
-        var sub: usize = 0;
-        while (sub < 128) : (sub += 8) {
-            const out_b = (sub >> 1);
-            for (0..4) |b| {
-                const q0: i32 = @intFromFloat(std.math.clamp(@round(vals_f[sub + b] * inv_g), -7.0, 7.0));
-                const q1: i32 = @intFromFloat(std.math.clamp(@round(vals_f[sub + 4 + b] * inv_g), -7.0, 7.0));
-                const p0: u8 = @intCast(q0 + 8);
-                const p1: u8 = @intCast(q1 + 8);
-                dst_q4_grp[out_b + b] = p0 | (p1 << 4);
-            }
-        }
+        mtp_core.quantizeQ4LmGroup(vals_f, dst_q4_grp, dst_sc);
     }
 
     fn buildQ4ShadowLmHeadV6(self: *Qwen4Weights) !?types.MtpQ4Weight {
@@ -2936,7 +2918,7 @@ pub const Qwen4Weights = struct {
                     .w2 => try hi2_v7.sliceHi2V7BlobKShard(self.allocator, raw, shard_off, shard_len),
                 };
             }
-        if (self.mc.quant_format.isGgml()) {
+            if (self.mc.quant_format.isGgml()) {
                 const sliced = try sliceGgmlBlob(self.allocator, raw, switch (shard_kind) {
                     .none => unreachable,
                     .w13 => .{ .split_half_row_shard = .{ .half_rows = self.mc.intermediate_size, .part_off = shard_off, .part_len = shard_len } },

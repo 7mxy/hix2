@@ -16,6 +16,7 @@ const arena_mod = @import("../../mem/arena.zig");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
+const mtp_core = @import("../../spec/mtp_core.zig");
 
 pub const MAX_O_GROUPS_LOCAL: usize = 32;
 
@@ -204,8 +205,9 @@ pub const DenseLayerPlan = struct {
 
         // Exact per-layer tensors the HI2 path also loads (counted for the VRAM estimate).
         const exact_names = [_][]const u8{
-            "attn.attn_sink", "attn.kv_norm.weight", "attn.q_norm.weight", "attn_norm.weight", "ffn_norm.weight",
-            "ffn.gate.weight", "ffn.gate.bias", "hc_attn_base", "hc_attn_fn", "hc_attn_scale", "hc_ffn_base", "hc_ffn_fn", "hc_ffn_scale",
+            "attn.attn_sink",  "attn.kv_norm.weight", "attn.q_norm.weight", "attn_norm.weight", "ffn_norm.weight",
+            "ffn.gate.weight", "ffn.gate.bias",       "hc_attn_base",       "hc_attn_fn",       "hc_attn_scale",
+            "hc_ffn_base",     "hc_ffn_fn",           "hc_ffn_scale",
         };
         for (exact_names) |suffix| {
             const nm = try std.fmt.bufPrint(&pb, "layers.{d}.{s}", .{ l, suffix });
@@ -234,6 +236,19 @@ pub fn resolveHead(src: *const fitq.Fitq2Source, mc: *const model_config.ModelCo
     var nb: [160]u8 = undefined;
     const s: Slice = if (tp.head_sharded) .{ .row_start = tp.head_vocab_offset, .row_count = tp.head_vocab_local } else .{};
     return resolveMat(src, &nb, "head", s, mc.vocab_size, mc.hidden_size);
+}
+
+/// Streams row-independent (`rot_out <= 1`) `head.weight` rows into a Q4 shadow LM head
+/// for draft-side greedy argmax (supports DS4.1 `H = 7168` via `max_hidden = 8192`).
+pub fn buildHeadQ4Shadow(
+    allocator: std.mem.Allocator,
+    src: *const fitq.Fitq2Source,
+    mc: *const model_config.ModelConfig,
+    tp: TpSlice,
+) !?mtp_core.Q4LmHeadHost {
+    const row_start: usize = if (tp.head_sharded) tp.head_vocab_offset else 0;
+    const v_loc: usize = if (tp.head_sharded) tp.head_vocab_local else mc.vocab_size;
+    return mtp_core.buildQ4LmHeadFromSource(allocator, src, "head.weight", row_start, v_loc, mc.hidden_size, 8192);
 }
 
 /// Converts int8row rows (`u8 - 128` times a per-row F16 or F32 scale) to F16, the layout the

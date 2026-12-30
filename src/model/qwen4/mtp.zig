@@ -10,6 +10,7 @@ const model_config = @import("../../loader/model_config.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const spec = @import("../../spec/spec.zig");
+const mtp_core = @import("../../spec/mtp_core.zig");
 const spec_common = @import("spec_common.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
@@ -152,6 +153,31 @@ pub const MtpSlotState = struct {
         self.sched.resetWithPrior(prior_alpha);
     }
 
+    fn depthView(self: *MtpSlotState) mtp_core.MtpDepthState {
+        return .{
+            .token_alpha_ema = self.token_alpha_ema,
+            .initial_alpha = self.initial_alpha,
+            .alpha_decay = self.alpha_decay,
+            .min_alpha = self.min_alpha,
+            .alpha_cooldown_interval = self.alpha_cooldown_interval,
+            .alpha_cooldown_steps = self.alpha_cooldown_steps,
+            .probe_k = self.probe_k,
+            .verify_steps = self.verify_steps,
+            .depth0_bypass = self.depth0_bypass,
+            .alpha_backoff_shift = self.alpha_backoff_shift,
+            .alpha_backoff_max = self.alpha_backoff_max,
+            .max_probe_interval = self.max_probe_interval,
+        };
+    }
+
+    fn applyDepthView(self: *MtpSlotState, d: mtp_core.MtpDepthState) void {
+        self.token_alpha_ema = d.token_alpha_ema;
+        self.alpha_cooldown_steps = d.alpha_cooldown_steps;
+        self.verify_steps = d.verify_steps;
+        self.depth0_bypass = d.depth0_bypass;
+        self.alpha_backoff_shift = d.alpha_backoff_shift;
+    }
+
     pub fn effectiveProbeInterval(self: *const MtpSlotState) u32 {
         return spec.driver.effectiveProbeInterval(
             self.alpha_cooldown_interval,
@@ -165,18 +191,9 @@ pub const MtpSlotState = struct {
     /// `trials = min(accepted + 1, drafted)` so the estimate is invariant to `drafted`.
     pub fn observeTokenAlpha(self: *MtpSlotState, accepted: u32, drafted: u32) void {
         if (drafted == 0) return;
-        const trials: u32 = if (accepted < drafted) accepted + 1 else drafted;
-        const step_alpha = @as(f64, @floatFromInt(accepted)) / @as(f64, @floatFromInt(trials));
-        spec.driver.observeEmaWithBypass(
-            &self.token_alpha_ema,
-            &self.verify_steps,
-            &self.alpha_cooldown_steps,
-            &self.depth0_bypass,
-            &self.alpha_backoff_shift,
-            step_alpha,
-            self.alpha_decay,
-            self.min_alpha,
-        );
+        var d = self.depthView();
+        d.observeTokenAlpha(accepted, drafted);
+        self.applyDepthView(d);
         self.sched.observe(accepted, drafted);
     }
 
@@ -189,49 +206,21 @@ pub const MtpSlotState = struct {
         zero_replay_verify: bool,
         max_room: usize,
     ) u32 {
-        if (batch_size == 0 or max_room <= 1) return 0;
-        const cap: u32 = @min(
-            max_draft_cap,
-            @min(@as(u32, MAX_MTP_DRAFT), @as(u32, @intCast(@min(max_room - 1, MAX_MTP_DRAFT)))),
-        );
-        if (cap == 0) return 0;
-
-        const a = self.token_alpha_ema;
-        var k: u32 = 0;
-        if (batch_size == 1) {
-            if (a >= 0.88) {
-                k = 7;
-            } else if (a >= 0.82) {
-                k = 6;
-            } else if (a >= 0.76) {
-                k = 5;
-            } else if (a >= 0.62) {
-                k = 4;
-            } else if (a >= 0.44) {
-                k = 3;
-            } else if (a >= self.min_alpha) {
-                k = 2;
-            }
-        } else if (zero_replay_verify) {
-            if (batch_size == 2) {
-                if (a >= 0.76) k = 5 else if (a >= 0.62) k = 4 else if (a >= 0.46) k = 3 else if (a >= 0.32) k = 2;
-            } else if (batch_size <= 4) {
-                if (a >= 0.74) k = 4 else if (a >= 0.55) k = 3 else if (a >= 0.38) k = 2;
-            } else {
-                if (a >= 0.68) k = 3 else if (a >= 0.45) k = 2;
-            }
-        } else {
-            // Non-banked batched verify incurs a replay pass when any item mismatches,
-            // so require higher acceptance thresholds as concurrency increases.
-            if (batch_size == 2) {
-                if (a >= 0.76) k = 4 else if (a >= 0.62) k = 3 else if (a >= 0.50) k = 2;
-            } else if (batch_size <= 4) {
-                if (a >= 0.66) k = 3 else if (a >= 0.56) k = 2;
-            } else {
-                if (a >= 0.74) k = 3 else if (a >= 0.62) k = 2;
-            }
-        }
-        return if (k > 0) @min(cap, k) else 0;
+        const d: mtp_core.MtpDepthState = .{
+            .token_alpha_ema = self.token_alpha_ema,
+            .initial_alpha = self.initial_alpha,
+            .alpha_decay = self.alpha_decay,
+            .min_alpha = self.min_alpha,
+            .alpha_cooldown_interval = self.alpha_cooldown_interval,
+            .alpha_cooldown_steps = self.alpha_cooldown_steps,
+            .probe_k = self.probe_k,
+            .verify_steps = self.verify_steps,
+            .depth0_bypass = self.depth0_bypass,
+            .alpha_backoff_shift = self.alpha_backoff_shift,
+            .alpha_backoff_max = self.alpha_backoff_max,
+            .max_probe_interval = self.max_probe_interval,
+        };
+        return d.peekAdaptiveK(batch_size, max_draft_cap, zero_replay_verify, max_room);
     }
 
     /// Selects adaptive MTP draft length (targeting 3-7 at solo / zero-replay and
@@ -244,45 +233,10 @@ pub const MtpSlotState = struct {
         zero_replay_verify: bool,
         max_room: usize,
     ) u32 {
-        const k = self.peekAdaptiveK(batch_size, max_draft_cap, zero_replay_verify, max_room);
-        if (k > 0) {
-            self.alpha_cooldown_steps = 0;
-            self.depth0_bypass = false;
-            self.alpha_backoff_shift = 0;
-            return k;
-        }
-        if (batch_size == 0 or max_room <= 1) return 0;
-        const cap: u32 = @min(
-            max_draft_cap,
-            @min(@as(u32, MAX_MTP_DRAFT), @as(u32, @intCast(@min(max_room - 1, MAX_MTP_DRAFT)))),
-        );
-        if (cap == 0) return 0;
-
-        if (self.token_alpha_ema < self.min_alpha) {
-            self.depth0_bypass = true;
-            const eff_interval = self.effectiveProbeInterval();
-            if (eff_interval > 0) {
-                self.alpha_cooldown_steps +%= 1;
-                if (self.alpha_cooldown_steps >= eff_interval) {
-                    self.alpha_cooldown_steps = 0;
-                    if (self.alpha_backoff_shift < self.alpha_backoff_max) {
-                        self.alpha_backoff_shift += 1;
-                    }
-                    return @min(cap, @max(@as(u32, 1), self.probe_k));
-                }
-            }
-        } else {
-            self.depth0_bypass = false;
-            self.alpha_backoff_shift = 0;
-            if (self.alpha_cooldown_interval > 0) {
-                self.alpha_cooldown_steps +%= 1;
-                if (self.alpha_cooldown_steps >= self.alpha_cooldown_interval) {
-                    self.alpha_cooldown_steps = 0;
-                    return @min(cap, @max(@as(u32, 1), self.probe_k));
-                }
-            }
-        }
-        return 0;
+        var d = self.depthView();
+        const k = d.selectAdaptiveK(batch_size, max_draft_cap, zero_replay_verify, max_room);
+        self.applyDepthView(d);
+        return k;
     }
 };
 
@@ -676,12 +630,7 @@ pub const MtpRankRuntime = struct {
         do_sfence: bool,
     ) !void {
         std.debug.assert(slot_idx < self.aux_descs_cap);
-        const desc = abi.Hix2BatchCopyDesc{
-            .src_va = addr_va,
-            .dst_va = addr_va,
-            .count_u32 = 0,
-            .pad = 0,
-        };
+        const desc = mtp_core.buildZeroCopyDesc(addr_va);
         const off = slot_idx * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.aux_descs_buf.host_ptr) |hp| {
             @memcpy(hp[off .. off + @sizeOf(abi.Hix2BatchCopyDesc)], std.mem.asBytes(&desc));
@@ -704,12 +653,7 @@ pub const MtpRankRuntime = struct {
     ) !void {
         if (bytes == 0) return;
         std.debug.assert(slot_idx < self.aux_descs_cap);
-        const desc = abi.Hix2BatchCopyDesc{
-            .src_va = src_va,
-            .dst_va = dst_va,
-            .count_u32 = @intCast(bytes / 4),
-            .pad = 0,
-        };
+        const desc = mtp_core.buildD2DCopyDesc(src_va, dst_va, bytes);
         const off = slot_idx * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.aux_descs_buf.host_ptr) |hp| {
             @memcpy(hp[off .. off + @sizeOf(abi.Hix2BatchCopyDesc)], std.mem.asBytes(&desc));
@@ -4754,9 +4698,7 @@ pub const MtpRuntime = struct {
     }
 
     pub fn batchVerifySnapPoolIndex(batch_idx: usize, bucket_ver_n: usize, bank_idx: usize) usize {
-        std.debug.assert(bucket_ver_n > 1);
-        std.debug.assert(bank_idx >= 1 and bank_idx < bucket_ver_n);
-        return batch_idx * (bucket_ver_n - 1) + (bank_idx - 1);
+        return mtp_core.batchVerifySnapPoolIndex(batch_idx, bucket_ver_n, bank_idx);
     }
 
     /// Executes batched chained drafting (`mtpForwardBatch`), batched target verify

@@ -16,6 +16,7 @@ const st = @import("../../loader/safetensors.zig");
 const model_config = @import("../../loader/model_config.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const spec = @import("../../spec/spec.zig");
+const mtp_core = @import("../../spec/mtp_core.zig");
 const ds41_cfg = @import("config.zig");
 const engram_mod = @import("engram.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
@@ -3885,16 +3886,7 @@ pub fn dsparkMarkovLogitBiasF64(
 }
 
 pub fn pickGlobalArgmaxPair(vals: []const f32, local_ids: []const u32, vocab_offs: []const u32) u32 {
-    var best_val: f32 = -std.math.inf(f32);
-    var best_id: u32 = 0;
-    for (vals, local_ids, vocab_offs, 0..) |v, lid, voff, i| {
-        const gid = voff + lid;
-        if (i == 0 or v > best_val or (v == best_val and gid < best_id)) {
-            best_val = v;
-            best_id = gid;
-        }
-    }
-    return best_id;
+    return mtp_core.pickGlobalArgmaxPair(vals, local_ids, vocab_offs);
 }
 
 pub fn mtpInterDim(mc: *const model_config.ModelConfig) u32 {

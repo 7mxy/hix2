@@ -19,6 +19,7 @@ const types = @import("types.zig");
 const ngram = @import("ngram.zig");
 const util = @import("util").common;
 const weights = @import("weights.zig");
+const mtp_core = @import("../../spec/mtp_core.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
 
 pub const TILE_HW: u32 = fitq_loader_common.TILE_HW;
@@ -1636,47 +1637,24 @@ pub fn loadQwen4WeightsFromSource(
         }
 
         fn buildQ4ShadowLmHead(self: *@This()) !?types.MtpQ4Weight {
-            if (comptime !@hasDecl(SourceT, "decodeLmHeadRowsF32")) return null;
-            const H_m: usize = @intCast(self.mc.hidden_size);
-            if (H_m == 0 or H_m > 4096 or (H_m & 127) != 0) return null;
-            if (!self.src.hasRecord(self.nm.head)) return null;
             const row_start: usize = @as(usize, self.sh.lm_block_lo) * 64;
-            const v_loc: usize = self.sh.vocab_local;
-            if (v_loc == 0 or (row_start % 16) != 0 or (v_loc % 16) != 0) return null;
-            const meta = self.src.lookupMeta(self.nm.head) catch return null;
-            if (meta.rank != 2 or meta.shape[1] != H_m or row_start + v_loc > meta.shape[0]) return null;
-            const n_groups: usize = H_m >> 7;
-            const w_q4 = try self.allocator.alloc(u8, v_loc * (H_m >> 1));
-            defer self.allocator.free(w_q4);
-            const w_scale = try self.allocator.alloc(u16, v_loc * n_groups);
-            defer self.allocator.free(w_scale);
-            const strip_rows: usize = 16;
-            const strip_f32 = try self.allocator.alloc(f32, strip_rows * H_m);
-            defer self.allocator.free(strip_f32);
-            var r_off: usize = 0;
-            while (r_off < v_loc) : (r_off += strip_rows) {
-                const ok = try self.src.decodeLmHeadRowsF32(self.nm.head, row_start + r_off, strip_rows, strip_f32);
-                if (!ok) return null;
-                for (0..strip_rows) |dr| {
-                    const row_f = strip_f32[dr * H_m ..][0..H_m];
-                    const dst_q4_row = w_q4[(r_off + dr) * (H_m >> 1) ..][0..(H_m >> 1)];
-                    const dst_sc_row = w_scale[(r_off + dr) * n_groups ..][0..n_groups];
-                    for (0..n_groups) |grp| {
-                        weights.Qwen4Weights.quantizeQ4LmGroup(
-                            row_f[grp * 128 ..][0..128],
-                            dst_q4_row[grp * 64 ..][0..64],
-                            &dst_sc_row[grp],
-                        );
-                    }
-                }
-            }
+            var built = (try mtp_core.buildQ4LmHeadFromSource(
+                self.allocator,
+                self.src,
+                self.nm.head,
+                row_start,
+                self.sh.vocab_local,
+                @intCast(self.mc.hidden_size),
+                4096,
+            )) orelse return null;
+            defer built.deinit(self.allocator);
             return .{
-                .w_q4 = try self.uploadSlice(w_q4, 256),
-                .w_scale = try self.uploadSlice(std.mem.sliceAsBytes(w_scale), 256),
-                .vocab_local = @intCast(v_loc),
-                .hidden_size = @intCast(H_m),
-                .col_off = 0,
-                .rot_in = 0,
+                .w_q4 = try self.uploadSlice(built.w_q4, 256),
+                .w_scale = try self.uploadSlice(std.mem.sliceAsBytes(built.w_scale), 256),
+                .vocab_local = built.spec.vocab_local,
+                .hidden_size = built.spec.hidden_size,
+                .col_off = built.spec.col_off,
+                .rot_in = built.spec.rot_in,
             };
         }
 

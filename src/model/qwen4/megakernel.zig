@@ -121,12 +121,18 @@ fn selectMegaCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
 }
 
 fn selectSliceCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
-    // On RDNA1 (gfx101x), 2-CTA-per-CU specialized verify slices (72 CTAs on 36-CU V520)
-    // trigger intermittent long-context needle corruption; cap to 1 CTA/CU (36) while
-    // leaving moe_ctas (72) and RDNA2/RDNA3 unaffected.
+    // On RDNA1 (gfx101x), 2-CTA-per-CU GDN/QSA verify slices (72 CTAs on 36-CU V520)
+    // trigger intermittent long-context needle corruption; cap them to 1 CTA/CU (36) while
+    // leaving moe_ctas (72), lm_ctas (via selectLmSliceCtas), and RDNA2/RDNA3 unaffected.
     const is_rdna1 = (gpu_info.gfx_target >= 100100 and gpu_info.gfx_target < 100200);
     const ctas = selectMegaCtasImpl(gpu_info, maxResidentCtasWithSgpr(gpu_info, 256, 0, kernel), !is_rdna1);
     return if (is_rdna1) @min(ctas, resolveMegaCtas(gpu_info.simd_count)) else ctas;
+}
+
+fn selectLmSliceCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
+    // The LM tail slice uses its own disjoint barrier state (lm_disjoint) and only runs
+    // final HC + LM head + argmax, so allow 2 CTAs/CU on RDNA1 when VGPR/SGPR/LDS fit.
+    return selectMegaCtasImpl(gpu_info, maxResidentCtasWithSgpr(gpu_info, 256, 0, kernel), true);
 }
 
 pub const PleLayerInput = struct {
@@ -1230,7 +1236,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         const specialized = split_verify and use_specialized;
         const gdn_ctas: u32 = if (specialized) selectSliceCtas(gpu_info, gdn_slice_k) else 0;
         const qsa_ctas: u32 = if (specialized) selectSliceCtas(gpu_info, qsa_slice_k) else 0;
-        const lm_ctas: u32 = if (specialized) selectSliceCtas(gpu_info, lm_slice_k) else 0;
+        const lm_ctas: u32 = if (specialized) selectLmSliceCtas(gpu_info, lm_slice_k) else 0;
         const mega_ctas = if (specialized)
             @max(gdn_ctas, @max(qsa_ctas, lm_ctas))
         else if (split_verify)
@@ -1249,7 +1255,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         const specialized_m8 = split_verify_m8 and use_specialized and has_specialized_m8;
         const gdn_ctas_m8: u32 = if (specialized_m8) selectSliceCtas(gpu_info, gdn_m8_k) else 0;
         const qsa_ctas_m8: u32 = if (specialized_m8) selectSliceCtas(gpu_info, qsa_m8_k) else 0;
-        const lm_ctas_m8: u32 = if (specialized_m8) selectSliceCtas(gpu_info, lm_m8_k) else 0;
+        const lm_ctas_m8: u32 = if (specialized_m8) selectLmSliceCtas(gpu_info, lm_m8_k) else 0;
         const mega_ctas_m8: u32 = if (!has_m8_dual) 0 else if (specialized_m8)
             @max(gdn_ctas_m8, @max(qsa_ctas_m8, lm_ctas_m8))
         else if (split_verify_m8)
@@ -2082,6 +2088,12 @@ test "qwen4 megakernel maxResidentCtasWithSgpr enforces RDNA2 SGPR limit" {
         .wave_size = 32,
     };
     try std.testing.expectEqual(@as(u32, 36), selectSliceCtas(v520, vk_96));
+    try std.testing.expectEqual(@as(u32, 72), selectLmSliceCtas(v520, vk_96));
+    var vk_lm_tight = vk_96;
+    vk_lm_tight.group_segment_size = 32648;
+    vk_lm_tight.sgpr_count = 94;
+    vk_lm_tight.vgpr_count = 123;
+    try std.testing.expectEqual(@as(u32, 72), selectLmSliceCtas(v520, vk_lm_tight));
 }
 
 test "qwen4 megakernel buildLayerDescs and buildMegaState populate GDN/QSA/PLE fields" {

@@ -603,18 +603,23 @@ pub const MegaModel = struct {
         const vocab_start: u32 = sh_plan.vocabStart();
         const vocab_local: u32 = sh_plan.vocabLocal();
 
-        const kv_head_rec_bytes: usize = PagerMod.headRecordBytes(kv_mode, D);
-        const kv_block_bytes: usize = PagerMod.BLOCK_SIZE * nkv * 2 * kv_head_rec_bytes;
+        const kv_block_bytes: usize = PagerMod.bytesPerBlock(kv_mode, nkv, D, PagerMod.BLOCK_SIZE);
         const full_kv_bytes: usize = 8 * blocks_per_visit * kv_block_bytes;
         const swa_kv_bytes: usize = 40 * @min(blocks_per_visit, num_seqs * 64) * kv_block_bytes;
+        var rkv_side_bytes: usize = 0;
+        if (PagerMod.isHi2Kv(kv_mode)) {
+            for (PagerMod.VISIT_TABLE) |e| {
+                rkv_side_bytes += num_seqs * nkv * PagerMod.rkvSideSlotBytesPerKvHead(e.window, D) + 256;
+            }
+        }
         const base_overhead_bytes: usize = if (tp_world == 1)
             4 * 1024 * 1024 * 1024
         else
             (@as(usize, 4) * 1024 * 1024 * 1024) / tp_world + 1024 * 1024 * 1024;
         const arena_bytes: usize = if (num_seqs == 1 and max_seq_len <= 4096)
-            base_overhead_bytes
+            base_overhead_bytes + rkv_side_bytes
         else
-            base_overhead_bytes + full_kv_bytes + swa_kv_bytes + 512 * 1024 * 1024;
+            base_overhead_bytes + full_kv_bytes + swa_kv_bytes + rkv_side_bytes + 512 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, dev_idx, arena_bytes, kind);
         errdefer arena.deinit(device);
 
@@ -3471,6 +3476,10 @@ pub const MegaModel = struct {
         try self.pager.resetConvStates(self.allocator, self.device, &self.arena);
         try self.arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
         try self.arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
+    }
+
+    pub fn resetRkvSideSlot(self: *const MegaModel, seq_idx: usize) !void {
+        try self.pager.zeroRkvSideSlotForSeq(self.allocator, self.device, &self.arena, seq_idx);
     }
 
     pub fn syncBlockTableForRange(self: *MegaModel, start_pos: usize, count: usize) !void {

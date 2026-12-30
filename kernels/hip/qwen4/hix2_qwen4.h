@@ -935,7 +935,7 @@ __device__ __forceinline__ float hix2_qwen4_dpp_row_xor(float v) {
 
 template <int N>
 __device__ __forceinline__ uint32_t hix2_qwen4_dpp_row_share(uint32_t v) {
-    return static_cast<uint32_t>(__builtin_amdgcn_update_dpp(0, static_cast<int>(v), 0x150 + N, 0xF, 0xF, false));
+    return hix2_kir::dpp_row_share_fast<N>(v);
 }
 
 __device__ __forceinline__ uint2 hix2_qwen4_i8x4_to_fp16x4(uint32_t b4) {

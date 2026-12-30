@@ -91,6 +91,8 @@ pub const BatchedDecodeKernels = struct {
     fitq2: fitq_loader_common.Fitq2Kernels = .{},
     softcap_swiglu: ?hal.KernelDesc = null,
     build_moe_groups: ?hal.KernelDesc = null,
+    rkv_batched_kv_prep: ?hal.KernelDesc = null,
+    rkv_batched_attn: [5]?hal.KernelDesc = .{ null, null, null, null, null },
 };
 
 pub fn loadBatchedDecodeKernelsForDev(
@@ -136,6 +138,8 @@ pub fn loadBatchedDecodeKernelsForDev(
         .fitq2 = p3_k.fitq2,
         .softcap_swiglu = p3_k.softcap_swiglu,
         .build_moe_groups = p3_k.build_moe_groups,
+        .rkv_batched_kv_prep = p3_k.rkv_batched_kv_prep,
+        .rkv_batched_attn = p3_k.rkv_batched_attn,
     };
 }
 
@@ -496,6 +500,8 @@ pub fn asRaggedKernels(k: BatchedDecodeKernels) !prefill.RaggedDecodeKernels {
         .moe_group = k.moe_group,
         .moe_fwht_scale = k.moe_fwht_scale,
         .hi2_moe = k.hi2_moe,
+        .rkv_batched_kv_prep = k.rkv_batched_kv_prep,
+        .rkv_batched_attn = k.rkv_batched_attn,
     };
 }
 
@@ -753,7 +759,18 @@ fn submitVisitPreD1(
         .qk_clip = cfg.qk_l2_clip_threshold,
         .rms_eps = cfg.rms_norm_eps,
     };
-    try m.device.submitKernelEx(q, k.kv_prep_paged, .{ nkv, B, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null, q_pipe);
+    if (PagerMod.isHi2Kv(kv_mode)) {
+        const kp_rkv = abi.Hix2Inkling2BatchedKvPrepRkvArgs{
+            .base = kp,
+            .side_slot_va = m.pager.rkvSideSlotVaForSeq(v, 0),
+            .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
+            .side_win_cap = PagerMod.RKV_WIN_CAP,
+        };
+        const rprep = k.rkv_batched_kv_prep orelse return error.MissingHi2KvKernels;
+        try m.device.submitKernelEx(q, rprep, .{ nkv, B, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_rkv), null, q_pipe);
+    } else {
+        try m.device.submitKernelEx(q, k.kv_prep_paged, .{ nkv, B, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null, q_pipe);
+    }
 
     // Stage C2+C3: Split-KV Paged Attention (Infinity Cache L3 Multi-Query on shared-prefix full attention)
     var max_splits_launch: u32 = 1;
@@ -763,7 +780,7 @@ fn submitVisitPreD1(
         if (sp > max_pos_b) max_pos_b = sp;
     }
     const target = L3MqTarget.fromGpuInfo(m.device.gpuInfo(m.dev_idx));
-    const use_l3_mq = shouldUseL3Mq(ve.window, shared_prefix_tokens, B, max_pos_b, target);
+    const use_l3_mq = !PagerMod.isHi2Kv(kv_mode) and shouldUseL3Mq(ve.window, shared_prefix_tokens, B, max_pos_b, target);
     if (use_l3_mq) {
         const split_kv = computeL3MqSplitKv(max_pos_b, target);
         const num_splits_mq = max_pos_b / split_kv + 1;
@@ -848,7 +865,18 @@ fn submitVisitPreD1(
             .log_alpha = cfg.log_scaling_alpha,
             .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
         };
-        try m.device.submitKernelEx(q, k.rel_attn_split, .{ nh, max_splits_launch, B }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_pipe);
+        if (PagerMod.isHi2Kv(kv_mode)) {
+            const sp_rkv = abi.Hix2Inkling2BatchedAttnSplitRkvArgs{
+                .base = sp_args,
+                .side_slot_va = m.pager.rkvSideSlotVaForSeq(v, 0),
+                .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
+                .side_win_cap = PagerMod.RKV_WIN_CAP,
+            };
+            const rattn = k.rkv_batched_attn[prefill.rkvModeIdx(kv_mode)] orelse return error.MissingHi2KvKernels;
+            try m.device.submitKernelEx(q, rattn, .{ nkv, max_splits_launch, B }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&sp_rkv), null, q_pipe);
+        } else {
+            try m.device.submitKernelEx(q, k.rel_attn_split, .{ nh, max_splits_launch, B }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_pipe);
+        }
     }
 
     const rd_args = abi.Hix2BatchedAttnReduceArgs{

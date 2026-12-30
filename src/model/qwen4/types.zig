@@ -243,11 +243,20 @@ pub const Qwen4Kernels = struct {
     hc_combine_norm: hal.KernelDesc,
     hc_combine_norm_quant_inj: hal.KernelDesc,
     hc_cn_down_fused: ?hal.KernelDesc = null,
+    hc_cn_down_i8_fused: ?hal.KernelDesc = null,
     moe_combine_hc_cn_down_fused: ?hal.KernelDesc = null,
+    moe_combine_hc_cn_down_i8_fused: ?hal.KernelDesc = null,
     hc_up_copy_s: ?hal.KernelDesc = null,
     hc_up_copy_s_quant_a8: ?hal.KernelDesc = null,
+    hc_up_copy_s_i8_quant_a8: ?hal.KernelDesc = null,
     hc_up_gate_mix_quant_a8_m: ?hal.KernelDesc = null,
     hc_up_gate_mix_1cw_m: ?hal.KernelDesc = null,
+    hc_up_i8_1cw_m: ?hal.KernelDesc = null,
+    hc_up_i8_32c_quant_a8_m: ?hal.KernelDesc = null,
+    hc_down_i8_m: ?hal.KernelDesc = null,
+    hc_quant_rows_i8_metal: ?hal.KernelDesc = null,
+    hc_down_nax_64x128_i8: ?hal.KernelDesc = null,
+    hc_up_nax_64x128_i8: ?hal.KernelDesc = null,
     fitq2_quant_a8_wave: ?hal.KernelDesc = null,
     hc_up_gate_mix_quant_v5_m: ?hal.KernelDesc = null,
     hc_down_silu_inj: hal.KernelDesc,
@@ -790,11 +799,20 @@ fn loadQwen4KernelsMetal(
     k.hc_combine = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_f16");
     k.hc_combine_norm = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_f16");
     k.hc_cn_down_fused = device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_down_silu_inj_f16") catch null;
+    k.hc_cn_down_i8_fused = device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_down_silu_inj_i8_f16") catch null;
     k.moe_combine_hc_cn_down_fused = device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_hc_cn_down_silu_inj_f16") catch null;
+    k.moe_combine_hc_cn_down_i8_fused = device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_hc_cn_down_silu_inj_i8_f16") catch null;
     k.hc_up_copy_s = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_copy_s_f16") catch null;
     k.hc_up_copy_s_quant_a8 = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_copy_s_quant_a8_blk128_f16") catch null;
+    k.hc_up_copy_s_i8_quant_a8 = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_copy_s_i8_quant_a8_blk128_f16") catch null;
     k.hc_up_gate_mix_quant_a8_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_quant_a8_blk128_m_f16") catch null;
     k.hc_up_gate_mix_1cw_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_1cw_m_f16") catch null;
+    k.hc_up_i8_1cw_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_i8_1cw_m_f16") catch null;
+    k.hc_up_i8_32c_quant_a8_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_i8_32c_quant_a8_blk128_m_f16") catch null;
+    k.hc_down_i8_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_down_silu_inj_i8_m_f16") catch null;
+    k.hc_quant_rows_i8_metal = device.getKernel(q4m_mod, "hix2_qwen4_hc_quant_rows_i8_f16") catch null;
+    k.hc_down_nax_64x128_i8 = device.getKernel(q4m_mod, "hix2_qwen4_hc_down_nax_64x128_i8") catch null;
+    k.hc_up_nax_64x128_i8 = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_nax_64x128_i8") catch null;
     k.fitq2_quant_a8_wave = device.getKernel(q4m_mod, "hix2_qwen4_fitq2_quant_a8_blk128_wave_f16") catch null;
     k.hc_up_gate_mix_quant_v5_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_quant_v5_m_f16") catch null;
     k.hc_down_silu_inj = device.getKernel(q4m_mod, "hix2_qwen4_hc_down_silu_inj_f16") catch std.mem.zeroes(hal.KernelDesc);

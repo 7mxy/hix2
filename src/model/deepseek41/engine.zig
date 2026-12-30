@@ -90,6 +90,7 @@ pub const EngineConfig = struct {
     expert_profile: ?[]const u8 = null,
     expert_profile_save: ?[]const u8 = null,
     host_prefix_cache_max_bytes: usize = 0, // 0 = auto from Linux MemAvailable (capped at 16 GiB)
+    approx_prefill: bool = false, // Opt-in LOSSY layer-skipping prompt prefix (--approx-prefill)
 };
 
 pub fn autoHostPrefixCacheBudgetBytes(mem_avail: ?u64) usize {
@@ -889,17 +890,12 @@ test "FITQ2 batch scored draft cap requires unanimous agreement" {
     try std.testing.expectEqual(0, fallback.score_floor.?);
 }
 
-fn jointDraftCap(limit: usize, steps: u32, acceptance: f64) usize {
-    const depth: usize = if (steps < 4) 3 else if (acceptance < 0.38) 1 else if (acceptance < 0.52) 2 else if (acceptance >= 0.84) 5 else 3;
-    return @min(limit, depth);
-}
-
 test "FITQ2 batch joint speculation stays bounded as per-slot acceptance changes" {
-    try std.testing.expectEqual(3, jointDraftCap(5, 0, 1));
-    try std.testing.expectEqual(3, jointDraftCap(5, 3, 0));
+    try std.testing.expectEqual(3, DeepSeek41Engine.jointDraftCap(5, 0, 1));
+    try std.testing.expectEqual(3, DeepSeek41Engine.jointDraftCap(5, 3, 0));
     for (0..6) |limit| {
         for ([_]f64{ 0, 0.38, 0.52, 0.83, 0.84, 1.0 }, [_]usize{ 1, 2, 3, 3, 5, 5 }) |rate, expected| {
-            try std.testing.expectEqual(@min(limit, expected), jointDraftCap(limit, 4, rate));
+            try std.testing.expectEqual(@min(limit, expected), DeepSeek41Engine.jointDraftCap(limit, 4, rate));
         }
     }
 }
@@ -1099,9 +1095,9 @@ const Slot = struct {
     pending_ckpts: std.ArrayList(WindowCheckpoint) = .empty,
 };
 
-// Only the last hidden row and the final rolling window survive seeding.
-// Drop complete 64-row tiles to preserve the row's position in the GEMM.
-fn seedPrefixSkip(enabled: bool, world: usize, rows: usize, window: usize) usize {
+/// Only the last hidden row and final rolling window survive DSpark seeding.
+/// Drop complete 64-row tiles to preserve the row's position in the GEMM.
+pub fn seedPrefixSkip(enabled: bool, world: usize, rows: usize, window: usize) usize {
     if (!enabled or world != 4 or window < 64 or rows <= window) return 0;
     return (rows - window) / 64 * 64;
 }
@@ -1623,7 +1619,7 @@ pub const DeepSeek41Engine = struct {
         }
         const rcfg = ds41_runner.RunnerConfig{
             .fitq2_index_scratch = ds41_runner.fitq2IndexScratch(&mc, tp_world, w_ranks[0].quant_mode == .fitq2, backend_kind == .kfd_aql and device.gfxTarget(dev_indices[0]) == hal.parseGfxTarget("gfx1030"), eff_kv_ring, eff_kv_i8),
-            .min_verify_logits_cap = if (joint24) 24 else if (cfg.fitq2_request_depth and tp_world == 4 and w_ranks[0].quant_mode == .fitq2 and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT16") orelse "0")) 16 else 1,
+            .min_verify_logits_cap = if (!cfg.fitq2_request_depth and tp_world == 4 and cfg.max_active_seqs >= 2) 24 else if (joint24) 24 else if (cfg.fitq2_request_depth and tp_world == 4 and w_ranks[0].quant_mode == .fitq2 and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT16") orelse "0")) 16 else 1,
             .max_seq_len = cfg.max_seq_len,
             .max_chunk = cfg.max_chunk,
             .prefill_span = cfg.prefill_span,
@@ -1789,9 +1785,9 @@ pub const DeepSeek41Engine = struct {
         else
             false;
         const draft_block = if (mtp_rt_opt) |*mr| mr.mw.block_size else 0;
-        const prompt_tail = if (cfg.fitq2_request_depth and backend_kind == .kfd_aql and w_ranks[0].quant_mode == .fitq2 and
+        const prompt_tail = if (cfg.approx_prefill or (cfg.fitq2_request_depth and backend_kind == .kfd_aql and w_ranks[0].quant_mode == .fitq2 and
             rcfg.kv_resident_tokens == 0 and
-            util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_PROMPT_TAIL") orelse "0"))
+            util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_PROMPT_TAIL") orelse "0")))
             ds41_cfg.PromptTailPlan.forModel(&w_ranks[0].mc, draft_block)
         else
             null;
@@ -1825,7 +1821,7 @@ pub const DeepSeek41Engine = struct {
             .disk_paths = disk_paths,
             .slots = slots,
             .host_prefix_cache = .{
-                .max_bytes = if (cfg.fitq2_request_depth or eff_kv_ring > 0) 0 else if (cfg.host_prefix_cache_max_bytes > 0) cfg.host_prefix_cache_max_bytes else autoHostPrefixCacheBudgetBytes(readEffectiveLinuxMemAvailableBytes()),
+                .max_bytes = if (cfg.fitq2_request_depth or prompt_tail != null or eff_kv_ring > 0) 0 else if (cfg.host_prefix_cache_max_bytes > 0) cfg.host_prefix_cache_max_bytes else autoHostPrefixCacheBudgetBytes(readEffectiveLinuxMemAvailableBytes()),
             },
         };
         if (backend_kind != .metal and backend_kind != .cpu) {
@@ -2367,9 +2363,218 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
+    pub fn jointDraftCap(limit: usize, steps: u32, acceptance: f64) usize {
+        const depth: usize = if (steps < 4) 3 else if (acceptance < 0.38) 1 else if (acceptance < 0.52) 2 else if (acceptance >= 0.84) 5 else 3;
+        return @min(limit, depth);
+    }
+
+    /// Jointly draft and target-verify 2..4 greedy DSpark sequences in one TP=4 sweep.
+    /// Returns false when ineligible so `stepDecodeTurn` falls back to its existing paths.
+    fn stepJointVerify(self: *DeepSeek41Engine, active_dec: u32) !bool {
+        if (active_dec < 2) return false;
+        const mr = if (self.mtp_rt) |*m| m else return false;
+        if (self.rn.is_metal or self.rn.ranks.len != 4 or mr.peers.len != 3) return false;
+        if (self.rn.rcfg.enforce_zero_eager_decode) return false;
+        const row_budget: usize = @min(@as(usize, 21), @min(self.rn.verify_logits_cap, self.rn.rcfg.max_chunk));
+        if (row_budget < 4) return false;
+
+        const JointSeg = struct {
+            idx: usize,
+            cap: usize,
+            off: usize = 0,
+            width: u32 = 0,
+        };
+        const max_joint_slots: usize = @min(@as(usize, 4), row_budget / 2);
+        var segs: [4]JointSeg = undefined;
+        var n: usize = 0;
+        const n_slots = self.slots.len;
+        for (0..n_slots) |off| {
+            if (n >= max_joint_slots) break;
+            const idx = (self.rr_cursor + off) % n_slots;
+            const sl = &self.slots[idx];
+            if (!slotReadyToDecode(sl)) continue;
+            if (!util.sampling.isGreedy(sl.sampling) or sl.sampling.steer_alpha != null) continue;
+            if (!self.slotWillMtpVerify(sl, active_dec)) continue;
+            const mk = if (sl.mtp_kv) |*m| m else continue;
+            if (!slotMtpWindowReady(sl, mk)) continue;
+            var peers_ok = true;
+            for (0..3) |pi| {
+                if (sl.mtp_kv_peers[pi] == null) {
+                    peers_ok = false;
+                    break;
+                }
+            }
+            if (!peers_ok) continue;
+            const p_pos = sl.processed_pos;
+            const rem_gen: usize = if (sl.sampling.max_tokens > 0)
+                (sl.sampling.max_tokens -| sl.generated_count)
+            else
+                std.math.maxInt(usize);
+            const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
+            const max_kv_draft: usize = @min(@as(usize, sl.kv.max_verify_tokens), @as(usize, sl.kv.window_cap)) -| 1;
+            const max_k_avail: usize = @min(@min(rem_gen -| 1, rem_ctx -| 1), max_kv_draft);
+            const want_limit: usize = if (self.cfg.mtp_steps != .auto)
+                @min(mr.mw.block_size, @as(u32, @backingInt(self.cfg.mtp_steps)))
+            else
+                mr.mw.block_size;
+            const cap_k = @min(max_k_avail, DeepSeek41Engine.jointDraftCap(want_limit, sl.spec_sched.verify_steps, sl.spec_sched.ema_accept));
+            if (cap_k == 0) continue;
+            segs[n] = .{ .idx = idx, .cap = cap_k };
+            n += 1;
+        }
+        if (n < 2) return false;
+
+        var peer_emb_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var peer_head_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..3) |pi| {
+            peer_emb_vas[pi] = self.w_ranks[pi + 1].embed_va;
+            peer_head_vas[pi] = self.w_ranks[pi + 1].head_va;
+        }
+
+        const use_batch_draft = blk_bd: {
+            if (!(mr.batch_enabled and self.w.quant_mode == .fitq2 and
+                mr.mw.block_size == 5 and mr.head_sharded and mr.tp_group != null and
+                mr.mk.markov_bias_step != null and mr.bk.argmax_pair_f32 != null and
+                (mr.greedy_score_limit == 0 or mr.greedy_score_limit >= 5)))
+                break :blk_bd false;
+            for (mr.peers) |p| {
+                if (p.mk.markov_bias_step == null or p.bk.argmax_pair_f32 == null) break :blk_bd false;
+            }
+            break :blk_bd true;
+        };
+        var drafts: [4]mtp_mod.MtpDraftOutput = undefined;
+        if (use_batch_draft) {
+            var inp: mtp_mod.DraftBatch = .{
+                .n = n,
+                .embeds = undefined,
+                .heads = undefined,
+                .embed_bf16 = self.w.embed_is_bf16,
+                .head_bf16 = self.w.head_is_bf16,
+            };
+            for (0..4) |ri| {
+                inp.embeds[ri] = self.w_ranks[ri].embed_va;
+                inp.heads[ri] = self.w_ranks[ri].head_va;
+            }
+            for (segs[0..n], 0..) |seg, i| {
+                const sl = &self.slots[seg.idx];
+                inp.anchors[i] = sl.history.items[sl.processed_pos];
+                inp.kv[0][i] = &sl.mtp_kv.?;
+                for (0..3) |pi| inp.kv[pi + 1][i] = &sl.mtp_kv_peers[pi].?;
+            }
+            drafts = try mr.draftBatch(&inp);
+        } else {
+            for (segs[0..n], 0..) |seg, i| {
+                const sl = &self.slots[seg.idx];
+                const mk = &sl.mtp_kv.?;
+                var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                for (0..3) |pi| peer_kv_ptrs[pi] = &sl.mtp_kv_peers[pi].?;
+                drafts[i] = try mr.draftBlockEx(
+                    mk,
+                    peer_kv_ptrs[0..3],
+                    sl.history.items[sl.processed_pos],
+                    self.w.embed_va,
+                    peer_emb_vas[0..3],
+                    self.w.embed_is_bf16,
+                    self.w.head_va,
+                    peer_head_vas[0..3],
+                    self.w.head_is_bf16,
+                    sl.sampling,
+                    &sl.draft_prng_state,
+                    null,
+                );
+            }
+        }
+
+        var refs: [24]ds41_runner.BatchSlotRef = undefined;
+        var tokens: [24]u32 = undefined;
+        var greedy: [24]u32 = undefined;
+        var used: usize = 0;
+        var seg_count: usize = 0;
+        for (segs[0..n], 0..) |*seg, i| {
+            const rem_slots = n - i;
+            const rem_rows = row_budget -| used;
+            const reserve_tail = (rem_slots - 1) * 2;
+            if (rem_rows < reserve_tail + 2) break;
+            var eff_k: usize = @min(seg.cap, rem_rows - reserve_tail - 1);
+            for (1..eff_k) |di| {
+                if (drafts[i].confidences[di] < -1.5) {
+                    eff_k = di;
+                    break;
+                }
+            }
+            const sl = &self.slots[seg.idx];
+            const pos = sl.processed_pos;
+            const width: u32 = @intCast(eff_k + 1);
+            seg.off = used;
+            seg.width = width;
+            tokens[used] = sl.history.items[pos];
+            @memcpy(tokens[used + 1 .. used + width], drafts[i].tokens[0..eff_k]);
+            for (0..width) |j| {
+                refs[used + j] = .{
+                    .verify_rows = if (j == 0) width else 0,
+                    .kv = &sl.kv,
+                    .start_pos = @intCast(pos + j),
+                    .ngram = &sl.ngram,
+                };
+            }
+            used += width;
+            seg_count += 1;
+        }
+        if (seg_count < 2) return false;
+
+        try self.rn.forwardBatchStep(refs[0..used], tokens[0..used], greedy[0..used], true);
+
+        for (segs[0..seg_count]) |seg| {
+            const sl = &self.slots[seg.idx];
+            const pos = sl.processed_pos;
+            const k: usize = seg.width - 1;
+            const proposed = tokens[seg.off + 1 ..][0..k];
+            const target = greedy[seg.off..][0..seg.width];
+            const vr = spec.driver.verifyGreedyPreds(proposed, target);
+            const n_acc = vr.n_accepted;
+            const tail_tok = vr.bonus_or_fix_tok;
+            const trim = self.stopTrimAcceptedCount(sl, pos, proposed[0..n_acc]);
+            const keep_acc = trim.keep_acc;
+            sl.spec_sched.observeRenewal(@intCast(n_acc), @intCast(k));
+            self.total_mtp_drafted += k;
+            self.total_mtp_accepted += n_acc;
+            self.total_mtp_verify_steps += 1;
+            self.total_decode_steps += keep_acc + 1;
+
+            if (keep_acc < k) {
+                try self.rn.restoreVerifyBackup(&sl.kv, @intCast(pos), @intCast(keep_acc), @intCast(k));
+                sl.ngram.truncate(pos + keep_acc + 1);
+            }
+            const mk = &sl.mtp_kv.?;
+            var peer_kv: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+            var taps_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            const tap_row_bytes: u64 = @as(u64, mk.taps_elems) * 4;
+            taps_vas[0] = self.rn.rank_dspark_taps_va[0] + @as(u64, seg.off) * tap_row_bytes;
+            for (0..3) |pi| {
+                peer_kv[pi] = &sl.mtp_kv_peers[pi].?;
+                taps_vas[pi + 1] = self.rn.rank_dspark_taps_va[pi + 1] + @as(u64, seg.off) * tap_row_bytes;
+            }
+            try mr.seedFromTapsEx(mk, peer_kv[0..3], taps_vas[0..4], @intCast(keep_acc + 1), @intCast(pos));
+
+            sl.processed_pos = pos + keep_acc + 1;
+            var stopped = false;
+            for (0..n_acc) |ai| {
+                if (try self.emitSlotToken(sl, proposed[ai], pos + ai + 1)) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if (!stopped and !trim.stopped_in_drafts) {
+                _ = try self.emitSlotToken(sl, tail_tok, pos + n_acc + 1);
+            }
+        }
+        self.rr_cursor = (segs[seg_count - 1].idx + 1) % n_slots;
+        return true;
+    }
+
     // Pack bounded greedy verification segments without crossing slot boundaries.
     // Leave adaptive schedules, stochastic requests and other topologies alone.
-    fn stepJointVerify(self: *DeepSeek41Engine, active: u32) !bool {
+    fn stepPresetJointVerify(self: *DeepSeek41Engine, active: u32) !bool {
         if (!self.cfg.fitq2_request_depth or active < 2 or self.rn.ranks.len != 4) return false;
         const mr = if (self.mtp_rt) |*m| m else return false;
         const max_rows = @min(24, self.rn.rcfg.min_verify_logits_cap, self.cfg.max_chunk);
@@ -2412,7 +2617,7 @@ pub const DeepSeek41Engine = struct {
         if (full and options.vary_depth and floor_pct == 0) {
             for (segs[0..n]) |*seg| {
                 const schedule = &self.slots[seg.idx].spec_sched;
-                seg.cap = jointDraftCap(seg.cap, schedule.verify_steps, schedule.ema_accept);
+                seg.cap = DeepSeek41Engine.jointDraftCap(seg.cap, schedule.verify_steps, schedule.ema_accept);
             }
         }
         // One graph shape per batch. Cap by the largest segment so no slot
@@ -2746,6 +2951,7 @@ pub const DeepSeek41Engine = struct {
         if (self.cfg.fitq2_request_depth) return self.stepDecodeTurnTp4();
         const n = self.slots.len;
         const active_dec = self.activeDecodeCount();
+        if (try self.stepJointVerify(active_dec)) return true;
         for (0..n) |off| {
             const idx = (self.rr_cursor + off) % n;
             const sl = &self.slots[idx];
@@ -2849,7 +3055,7 @@ pub const DeepSeek41Engine = struct {
                             }
                             const trim = self.stopTrimAcceptedCount(sl, p_pos, draft_out.tokens[0..n_acc]);
                             const keep_acc = trim.keep_acc;
-                            sl.spec_sched.observe(@intCast(n_acc), @intCast(eff_k));
+                            sl.spec_sched.observeRenewal(@intCast(n_acc), @intCast(eff_k));
                             self.total_mtp_drafted += eff_k;
                             self.total_mtp_accepted += n_acc;
                             self.total_mtp_verify_steps += 1;
@@ -3008,7 +3214,7 @@ pub const DeepSeek41Engine = struct {
     fn stepDecodeTurnTp4(self: *DeepSeek41Engine) !bool {
         const n = self.slots.len;
         const active_dec = self.activeDecodeCount();
-        if (try self.stepJointVerify(active_dec)) return true;
+        if (try self.stepPresetJointVerify(active_dec)) return true;
         for (0..n) |off| {
             const idx = (self.rr_cursor + off) % n;
             const sl = &self.slots[idx];
@@ -3612,18 +3818,24 @@ pub const DeepSeek41Engine = struct {
                 self.cfg.max_chunk,
                 has_cold_moe_sweep,
             );
-            const save_ckpts = (self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
+            const save_ckpts = (self.prompt_tail == null and self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
             const max_span_sub: usize = self.rn.spanCap();
+            // Reserve a full tail chunk for lossless DSpark window seeding when MTP is active.
+            const mtp_win_keep: usize = if (self.mtp_rt) |*mr|
+                @max(@as(usize, self.cfg.max_chunk), @as(usize, self.w.mc.sliding_window_size) +| mr.mw.block_size)
+            else
+                0;
+            const span_rem = rem -| mtp_win_keep;
             const can_span = !has_dec and
+                self.prompt_tail == null and
                 max_span_sub >= 2 and
                 self.rn.canSpanPrefill() and
-                self.mtp_rt == null and
                 self.rn.resid_capture == null and
-                rem >= @as(usize, self.cfg.max_chunk) * 2;
+                span_rem >= @as(usize, self.cfg.max_chunk) * 2;
             var chunk: usize = 0;
             var use_span = false;
             if (can_span) {
-                var span_toks = @min(rem, @as(usize, self.cfg.max_chunk) * max_span_sub);
+                var span_toks = @min(span_rem, @as(usize, self.cfg.max_chunk) * max_span_sub);
                 if (save_ckpts and rem > span_toks and span_toks >= eff_ckpt_interval) {
                     // Align end to a checkpoint boundary (never clamp back down to a single 2K chunk).
                     const aligned_end = ((sl.processed_pos + span_toks) / eff_ckpt_interval) * eff_ckpt_interval;
@@ -3636,14 +3848,20 @@ pub const DeepSeek41Engine = struct {
                     use_span = true;
                 }
             }
+            var use_approx_prefix = false;
             if (!use_span) {
-                chunk = computeAdaptivePrefillChunk(
-                    rem,
-                    self.cfg.max_chunk,
-                    eff_has_dec,
-                    self.prefill_ms_per_tok_ema,
-                    MIXED_PREFILL_TARGET_MS,
-                );
+                if (self.prompt_tail) |pt| {
+                    chunk = pt.alignedChunk(rem, self.cfg.max_chunk, sl.cached_prompt_tokens);
+                    use_approx_prefix = pt.canShorten(rem - chunk, sl.cached_prompt_tokens);
+                } else {
+                    chunk = computeAdaptivePrefillChunk(
+                        rem,
+                        self.cfg.max_chunk,
+                        eff_has_dec,
+                        self.prefill_ms_per_tok_ema,
+                        MIXED_PREFILL_TARGET_MS,
+                    );
+                }
                 if (save_ckpts) {
                     chunk = alignChunkToCheckpointForMode(sl.processed_pos, chunk, eff_ckpt_interval, self.cfg.max_chunk, has_cold_moe_sweep);
                 }
@@ -3652,13 +3870,16 @@ pub const DeepSeek41Engine = struct {
             const start_pos = sl.processed_pos;
             const next_pos = sl.processed_pos + chunk;
             const next_hint: ?ds41_runner.EngramPrefetchHint = if (!use_span and rem > chunk) blk_nh: {
-                const raw_next = computeAdaptivePrefillChunk(
-                    rem - chunk,
-                    self.cfg.max_chunk,
-                    eff_has_dec,
-                    self.prefill_ms_per_tok_ema,
-                    MIXED_PREFILL_TARGET_MS,
-                );
+                const raw_next = if (self.prompt_tail) |pt|
+                    pt.alignedChunk(rem - chunk, self.cfg.max_chunk, sl.cached_prompt_tokens)
+                else
+                    computeAdaptivePrefillChunk(
+                        rem - chunk,
+                        self.cfg.max_chunk,
+                        eff_has_dec,
+                        self.prefill_ms_per_tok_ema,
+                        MIXED_PREFILL_TARGET_MS,
+                    );
                 const next_chunk = if (save_ckpts)
                     alignChunkToCheckpointForMode(next_pos, raw_next, eff_ckpt_interval, self.cfg.max_chunk, has_cold_moe_sweep)
                 else
@@ -3672,18 +3893,30 @@ pub const DeepSeek41Engine = struct {
             const cap_resid_here = (self.rn.resid_capture != null and next_pos == sl.orig_prompt_len);
             const t_pf0 = std.Io.Timestamp.now(self.rn.io, .awake);
             const sched_ms = if (do_prof_h) @as(f64, @floatFromInt(t_sched0.durationTo(t_pf0).nanoseconds)) / 1.0e6 else 0.0;
-            const greedy = if (use_span)
+            const greedy: u32 = if (use_approx_prefix) blk_ap: {
+                try self.rn.forwardPrefixStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.prompt_tail.?.prefix_layers, next_hint, sl.sampling.steer_alpha);
+                break :blk_ap 0;
+            } else if (use_span)
                 try self.rn.forwardSpanStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, sl.sampling.steer_alpha)
             else
                 try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
-            if (self.mtp_rt) |*mr| {
-                if (sl.mtp_kv) |*mk| {
-                    var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
-                    const n_ep_peers = mr.peers.len;
-                    for (0..n_ep_peers) |pi| {
-                        peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+            if (use_span) {
+                if (self.mtp_rt != null) sl.mtp_window_valid_from = next_pos;
+            } else if (!use_approx_prefix) {
+                if (self.mtp_rt) |*mr| {
+                    if (sl.mtp_kv) |*mk| {
+                        var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                        var taps_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        const n_ep_peers = mr.peers.len;
+                        const skip = seedPrefixSkip(self.prompt_tail != null, self.rn.ranks.len, chunk, self.w.mc.sliding_window_size);
+                        const tap_off_bytes: u64 = @as(u64, skip) * @as(u64, mk.taps_elems) * 4;
+                        taps_vas[0] = self.rn.rank_dspark_taps_va[0] + tap_off_bytes;
+                        for (0..n_ep_peers) |pi| {
+                            peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+                            taps_vas[pi + 1] = self.rn.rank_dspark_taps_va[pi + 1] + tap_off_bytes;
+                        }
+                        try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], taps_vas[0 .. n_ep_peers + 1], @intCast(chunk - skip), @intCast(start_pos + skip));
                     }
-                    try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], @intCast(chunk), @intCast(start_pos));
                 }
             }
             const t_pf1 = std.Io.Timestamp.now(self.rn.io, .awake);
@@ -5705,4 +5938,22 @@ test "FITQ2 mixed prefix pair keeps independent first chunks and full suffixes" 
         try t.expectEqual(@as(usize, 15 * 4096), pos);
         try t.expect(n - pos >= 2688 and n - pos < 4096);
     }
+}
+
+test "deepseek41 jointDraftCap bounds per-slot acceptance depth" {
+    try std.testing.expectEqual(@as(usize, 3), DeepSeek41Engine.jointDraftCap(5, 0, 1.0));
+    try std.testing.expectEqual(@as(usize, 3), DeepSeek41Engine.jointDraftCap(5, 3, 0.0));
+    for (0..6) |limit| {
+        for ([_]f64{ 0.0, 0.38, 0.52, 0.83, 0.84, 1.0 }, [_]usize{ 1, 2, 3, 3, 5, 5 }) |rate, expected| {
+            try std.testing.expectEqual(@min(limit, expected), DeepSeek41Engine.jointDraftCap(limit, 4, rate));
+        }
+    }
+}
+
+test "deepseek41 seedPrefixSkip preserves rolling window and position" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 0), seedPrefixSkip(false, 4, 4096, 128));
+    try t.expectEqual(@as(usize, 0), seedPrefixSkip(true, 8, 4096, 128));
+    try t.expectEqual(@as(usize, 3968), seedPrefixSkip(true, 4, 4096, 128));
+    try t.expectEqual(@as(usize, 0), seedPrefixSkip(true, 4, 128, 128));
 }

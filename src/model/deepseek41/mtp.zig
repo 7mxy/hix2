@@ -2167,8 +2167,7 @@ pub const MtpRuntime = struct {
         }
         const mk = try MtpKernels.load(allocator, io, device, dev_idx, hsaco_dir);
         const fitq2_k0: ?fitq.Fitq2Kernels = if (mw.is_fitq2) try fitq.Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else null;
-        const batch_enabled = batchEligible(mw.is_fitq2, mw.ep_world, mw.block_size, head_sharded, mw.stages.len, mw.top_k, max_prefill_chunk) and
-            util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_DRAFT_BATCH") orelse "0");
+        const batch_enabled = batchEligible(mw.is_fitq2, mw.ep_world, mw.block_size, head_sharded, mw.stages.len, mw.top_k, max_prefill_chunk);
         const b: usize = if (batch_enabled) 20 else mw.block_size;
         const max_m: usize = @max(@as(usize, max_prefill_chunk), b);
         const h: usize = mc.hidden_size;

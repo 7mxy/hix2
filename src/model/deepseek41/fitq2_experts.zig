@@ -223,17 +223,24 @@ test "wide FITQ2 loan reserves space across both banks" {
     try std.testing.expectEqual(@as(usize, 0), prefillBankSlots(0, 40, 0));
 }
 
-// Reuse the existing decode ABI. Offset the start of transient scratch by
-// the remainder so (scratch + slot_base * stride) is exactly the next page.
-// Only transient slots overlap across layers, as with a uniform loan.
+pub fn prefillBankSlots(cold: usize, layers: usize, rank: usize) usize {
+    if (cold == 0 or (!rankCacheEnabled() and !wideLoanEnabled()) or !hotLoanEnabled() or !decodeStageEnabled()) return cold;
+    const decode_slots = decodeStageSlots() + layers * hotLoanSlots(rank);
+    return @max(cold, (decode_slots + 1) / 2);
+}
+
+pub fn alternatePrefillSdmaLanes() bool {
+    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_stage_two_lanes) orelse "0");
+}
+
+/// Packed multi-layer transient loan layout for TP=4 FITQ2 decode (`hot = 12/16/20/24`).
+/// Preserves the `wide_loan=1` adaptive LoanCache budget and guarantees
+/// `stage_slots + sum(hot_slots) <= 2 * slots` so `c=4` never wipes LoanCache.
 pub const PackedLoan = struct {
-    // The fixed pager writes at most n_experts_local pages starting at
-    // each bank base. Reserve the full largest stride for every possible
-    // page, including outliers. Never retain a partial or straddling layer.
     pub fn untouched(item: PackedLoan, bank_stride: usize, experts: usize) bool {
         if (experts != 192 or item.slots <= experts or item.slots >= 488 or
             item.stride == 0 or item.stride > bank_stride or item.offset >= item.stride or
-            bank_stride > std.math.maxInt(u32) or item.base < 16) return false;
+            bank_stride > std.math.maxInt(u32) or item.base < DecodeStage.default_single_slots) return false;
         const start = @as(u64, item.offset) + @as(u64, item.base) * item.stride;
         if (!validWidth(item.hot)) return false;
         const end = start + @as(u64, item.hot) * item.stride;
@@ -249,12 +256,10 @@ pub const PackedLoan = struct {
     base: u32,
     hot: u32 = 24,
 
-    fn validWidth(n: usize) bool {
+    pub fn validWidth(n: usize) bool {
         return n == 12 or n == 16 or n == 20 or n == 24;
     }
 
-    // Preserve the existing two-bank reservation. Only apply the override
-    // to packed 24-page TP4 layouts, crediting spare bytes to static pages.
     pub fn chooseHot(n: u32, raw: ?[]const u8) !u32 {
         if (n != 24) return n;
         const text = raw orelse return n;
@@ -264,11 +269,10 @@ pub const PackedLoan = struct {
     }
 
     pub fn plan(world: u32, shards: u32, fixed: bool, pages: []const usize, cold: usize, stage: usize, hot: usize, out: []PackedLoan) !?usize {
-        if (world != 4 or shards != 2 or !fixed or pages.len != 40 or !validWidth(hot) or stage != 16) return null;
+        if (world != 4 or shards != 2 or !fixed or pages.len != 40 or !validWidth(hot) or stage != DecodeStage.default_single_slots) return null;
         if (pages.len != out.len) return error.InvalidFitq2ExpertPlacement;
         const largest = std.mem.max(usize, pages);
         if (largest > std.math.maxInt(u32)) return error.InvalidFitq2ExpertPlacement;
-        // The base remainder can shift even a full-width transient slot.
         var cursor = try std.math.mul(usize, stage + 1, largest);
         for (pages, out) |stride, *item| {
             if (stride == 0 or stride % 256 != 0 or cursor / stride > std.math.maxInt(u32) - hot)
@@ -304,6 +308,8 @@ test "deepseek41 FITQ2 TP4 packed bank never overlaps transient writes or preced
                 cursor += 24 * stride;
             }
             try std.testing.expect(2 * slots * largest >= cursor and slots >= 192 and slots < 488);
+            // #612 invariant: adaptive LoanCache keeps stage_slots fixed at default_single_slots.
+            try std.testing.expectEqual(DecodeStage.default_single_slots, DecodeStage.selectStageSlotsWithReserved(48, slots, 40 * 24));
         }
     }
     for ([_]u32{ 1, 2, 8 }) |world| try std.testing.expect(try PackedLoan.plan(world, 2, true, &pages, 192, 16, 24, &layout) == null);
@@ -312,16 +318,6 @@ test "deepseek41 FITQ2 TP4 packed bank never overlaps transient writes or preced
     try std.testing.expect(try PackedLoan.plan(4, 2, true, &pages, 192, 16, 11, &layout) == null);
     pages[0] = 0;
     try std.testing.expectError(error.InvalidFitq2ExpertPlacement, PackedLoan.plan(4, 2, true, &pages, 192, 16, 24, &layout));
-}
-
-pub fn prefillBankSlots(cold: usize, layers: usize, rank: usize) usize {
-    if (cold == 0 or (!rankCacheEnabled() and !wideLoanEnabled()) or !hotLoanEnabled() or !decodeStageEnabled()) return cold;
-    const decode_slots = decodeStageSlots() + layers * hotLoanSlots(rank);
-    return @max(cold, (decode_slots + 1) / 2);
-}
-
-pub fn alternatePrefillSdmaLanes() bool {
-    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_stage_two_lanes) orelse "0");
 }
 
 test "DecodeStage.selectStageSlots preserves adaptive LoanCache while expanding free headroom" {

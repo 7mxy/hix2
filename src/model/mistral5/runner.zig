@@ -294,6 +294,9 @@ pub const RankState = struct {
     kv_pool_k: []u64,
     kv_pool_v: []u64,
     kv_pool_idx_k: []u64,
+    dsa_rkv_side_slot: []u64 = &.{},
+    dsa_rkv_side_bytes: usize = 0,
+    dsa_rkv_n_layers: usize = 0,
     dsa_kv_stream: ?dsa_kvstream.DsaKvStream = null,
     kv_o1: ?kv_o1_mod.KvO1Runtime = null,
     is_rdna2: bool,
@@ -678,6 +681,18 @@ pub fn resetSeqSlot(allocator: std.mem.Allocator, device: hal.DeviceHAL, ranks: 
     slot.uploaded_blocks = 0;
     for (ranks, 0..) |*rk, ri| {
         try resetSeqState(allocator, device, &rk.arena_kv, &slot.ranks[ri]);
+        if (rk.dsa_rkv_side_bytes > 0 and slot.slot_idx < rk.dsa_rkv_side_slot.len / @max(@as(usize, 1), rk.dsa_rkv_n_layers)) {
+            for (0..rk.dsa_rkv_n_layers) |li| {
+                const va = rk.dsa_rkv_side_slot[slot.slot_idx * rk.dsa_rkv_n_layers + li];
+                if (va != 0) {
+                    try rk.arena_kv.zeroSlice(allocator, device, .{
+                        .va = va,
+                        .offset = va - rk.arena_kv.buf.va,
+                        .size = rk.dsa_rkv_side_bytes,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -885,6 +900,12 @@ pub const Runner = struct {
         if (kv_mode == .int8_per32 and ((mc.head_dim % 32) != 0 or (mc.dsa_head_dim % 32) != 0)) {
             return error.UnsupportedKvCacheDimensions;
         }
+        if (@import("../../mem/kv_pager.zig").isHi2Kv(kv_mode)) {
+            if (kv_resident_tokens > 0) return error.UnsupportedHi2KvStreaming;
+            if (mc.head_dim != 256 or mc.dsa_head_dim != 128 or mc.dsa_n_heads == 0 or mc.dsa_n_heads > 64) {
+                return error.UnsupportedHi2KvGeometry;
+            }
+        }
 
         const min_blocks = std.math.divCeil(u32, max_seq_len, types.KV_BLOCK_SIZE) catch unreachable;
         const pool_blocks: u32 = if (kv_pool_blocks_in > 0) kv_pool_blocks_in else min_blocks;
@@ -1037,6 +1058,21 @@ pub const Runner = struct {
             errdefer allocator.free(pool_v);
             const pool_ik = try allocator.alloc(u64, n_dsa_all);
             errdefer allocator.free(pool_ik);
+            const rkv_side_b: usize = if (@import("../../mem/kv_pager.zig").isHi2Kv(kv_mode))
+                types.dsaRkvSideSlotBytes(mc.head_dim)
+            else
+                0;
+            const rkv_side_arr: []u64 = if (rkv_side_b > 0 and max_active_seqs > 0 and n_dsa_all > 0) blk_rs: {
+                const arr = try allocator.alloc(u64, max_active_seqs * n_dsa_all);
+                errdefer allocator.free(arr);
+                for (arr) |*v| {
+                    const slc = try akv.alloc(rkv_side_b, 256);
+                    try akv.zeroSlice(allocator, device, slc);
+                    v.* = slc.va;
+                }
+                break :blk_rs arr;
+            } else &.{};
+            errdefer if (rkv_side_arr.len > 0) allocator.free(rkv_side_arr);
             const kv_blk_k_b = types.kvPoolBlockBytesK(kv_mode, mc.head_dim);
             const kv_blk_v_b = types.kvPoolBlockBytesV(kv_mode, mc.head_dim);
             const idx_blk_b = types.kvPoolBlockBytes(kv_mode, mc.dsa_head_dim);
@@ -1078,6 +1114,9 @@ pub const Runner = struct {
                 .kv_pool_k = pool_k,
                 .kv_pool_v = pool_v,
                 .kv_pool_idx_k = pool_ik,
+                .dsa_rkv_side_slot = rkv_side_arr,
+                .dsa_rkv_side_bytes = rkv_side_b,
+                .dsa_rkv_n_layers = n_dsa_all,
                 .dsa_kv_stream = dsa_stream_opt,
                 .is_rdna2 = hal.isRdna2GfxTarget(device.gfxTarget(dev_i)),
                 .cu_count = dense_gemm.cuCountForDevice(device, dev_i),
@@ -1236,6 +1275,7 @@ pub const Runner = struct {
             self.allocator.free(rk.kv_pool_k);
             self.allocator.free(rk.kv_pool_v);
             self.allocator.free(rk.kv_pool_idx_k);
+            if (rk.dsa_rkv_side_slot.len > 0) self.allocator.free(rk.dsa_rkv_side_slot);
             rk.w.deinit(self.allocator);
             if (rk.q_copy) |qc| self.device.destroyQueue(qc);
             rk.arena_kv.deinit(self.device);
@@ -2484,12 +2524,33 @@ pub const Runner = struct {
         const kv_k_va = rk.kv_pool_k[pool_idx];
         const kv_v_va = rk.kv_pool_v[pool_idx];
         const kv_ik_va = rk.kv_pool_idx_k[pool_idx];
+        const is_hi2 = @import("../../mem/kv_pager.zig").isHi2Kv(self.kv_mode);
         const is_i8 = (self.kv_mode == .int8_per32);
-        const kv_mode_u32: u32 = if (is_i8) abi.HIX2_M5_KV_MODE_INT8_PER32 else abi.HIX2_M5_KV_MODE_FP16;
+        const kv_mode_u32: u32 = if (is_hi2) @backingInt(self.kv_mode) else if (is_i8) abi.HIX2_M5_KV_MODE_INT8_PER32 else abi.HIX2_M5_KV_MODE_FP16;
         const k_commit = if (is_i8) rk.k.dsa_kv_commit_i8 else rk.k.dsa_kv_commit;
-        const k_scores = if (is_i8) rk.k.dsa_idx_scores_i8 else rk.k.dsa_idx_scores;
-        const k_mqa_dec = if (is_i8) rk.k.dsa_mqa_decode_splitk_i8 else rk.k.dsa_mqa_decode_splitk;
-        const k_mqa_pf = if (is_i8) rk.k.dsa_mqa_prefill_i8 else rk.k.dsa_mqa_prefill;
+        const k_scores = if (is_hi2) (switch (self.kv_mode) {
+            .hi2_8b => rk.k.dsa_idx_scores_rkv_8b,
+            .hi2_6b => rk.k.dsa_idx_scores_rkv_6b,
+            .hi2_5b => rk.k.dsa_idx_scores_rkv_5b,
+            .hi2_4b, .hi4_kv => rk.k.dsa_idx_scores_rkv_4b,
+            else => null,
+        } orelse return error.MissingMistral5RkvKernel) else if (is_i8) rk.k.dsa_idx_scores_i8 else rk.k.dsa_idx_scores;
+        const k_mqa_dec = if (is_hi2) (switch (self.kv_mode) {
+            .hi2_8b => rk.k.dsa_mqa_decode_rkv_8b,
+            .hi2_6b => rk.k.dsa_mqa_decode_rkv_6b,
+            .hi2_5b => rk.k.dsa_mqa_decode_rkv_5b,
+            .hi2_4b => rk.k.dsa_mqa_decode_rkv_4b,
+            .hi4_kv => rk.k.dsa_mqa_decode_rkv_hi4,
+            else => null,
+        } orelse return error.MissingMistral5RkvKernel) else if (is_i8) rk.k.dsa_mqa_decode_splitk_i8 else rk.k.dsa_mqa_decode_splitk;
+        const k_mqa_pf = if (is_hi2) (switch (self.kv_mode) {
+            .hi2_8b => rk.k.dsa_mqa_prefill_rkv_8b,
+            .hi2_6b => rk.k.dsa_mqa_prefill_rkv_6b,
+            .hi2_5b => rk.k.dsa_mqa_prefill_rkv_5b,
+            .hi2_4b => rk.k.dsa_mqa_prefill_rkv_4b,
+            .hi4_kv => rk.k.dsa_mqa_prefill_rkv_hi4,
+            else => null,
+        } orelse return error.MissingMistral5RkvKernel) else if (is_i8) rk.k.dsa_mqa_prefill_i8 else rk.k.dsa_mqa_prefill;
         const ds_opt: ?*const dsa_kvstream.DsaKvStream = if (rk.dsa_kv_stream) |*ds| ds else null;
 
         const commit_opts: hal.DispatchOpts = if (ds_opt != null) q_sys else pipe_opts;
@@ -2529,7 +2590,22 @@ pub const Runner = struct {
                 .kv_mode = kv_mode_u32,
                 .pos_imm = eff_pos,
             };
-            try self.device.submitKernelEx(rk.q, k_commit, .{ sm, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kvc), null, commit_opts);
+            if (is_hi2) {
+                const k_com_rkv = rk.k.dsa_kv_commit_rkv orelse return error.MissingMistral5RkvKernel;
+                const side_va: u64 = if (rk.dsa_rkv_n_layers > pool_idx and sl.slot_idx * rk.dsa_rkv_n_layers + pool_idx < rk.dsa_rkv_side_slot.len)
+                    rk.dsa_rkv_side_slot[sl.slot_idx * rk.dsa_rkv_n_layers + pool_idx]
+                else
+                    0;
+                const kvc_rkv = abi.Hix2Mistral5DsaKvCommitRkvArgs{
+                    .base = kvc,
+                    .side_slot_va = side_va,
+                    .side_sink_rows = if (side_va != 0) types.DSA_RKV_SINK_ROWS else 0,
+                    .side_win_cap = if (side_va != 0) types.DSA_RKV_WIN_CAP else 0,
+                };
+                try self.device.submitKernelEx(rk.q, k_com_rkv, .{ sm, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kvc_rkv), null, commit_opts);
+            } else {
+                try self.device.submitKernelEx(rk.q, k_commit, .{ sm, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kvc), null, commit_opts);
+            }
 
             const eff_end = eff_pos + sm;
             const need_sparse = (eff_end > mc.dsa_topk);
@@ -2555,7 +2631,8 @@ pub const Runner = struct {
                         .q_start_imm = eff_pos + off,
                         .kv_mode = kv_mode_u32,
                     };
-                    try self.submitKernel(rk, k_scores, .{ (stride + 63) / 64, (bm + 31) / 32, 1 }, .{ 256, 1, 1 }, &sc_a);
+                    const sc_gy: u32 = if (is_hi2) bm else (bm + 31) / 32;
+                    try self.submitKernel(rk, k_scores, .{ (stride + 63) / 64, sc_gy, 1 }, .{ 256, 1, 1 }, &sc_a);
 
                     const tk_a = abi.Hix2Mistral5DsaIdxTopkArgs{
                         .scores_va = rk.scratch.dsa_idx_scores.va,
@@ -2641,8 +2718,8 @@ pub const Runner = struct {
             }
 
             if (is_decode and sm <= MAX_DECODE_M) {
-                const can_4h = self.m5_dsa_4head and (sm <= 2) and (hd == 256);
-                const splits: u32 = if (can_4h) (if (sm == 1) @as(u32, 64) else 32) else 16;
+                const can_4h = !is_hi2 and self.m5_dsa_4head and (sm <= 2) and (hd == 256);
+                const splits: u32 = if (is_hi2) (if (sm == 1) @as(u32, 32) else 16) else if (can_4h) (if (sm == 1) @as(u32, 64) else 32) else 16;
                 const dec_a = abi.Hix2Mistral5DsaMqaDecodeArgs{
                     .q_va = seq_q_va,
                     .k_cache_va = mqa_k_va,
@@ -2663,7 +2740,19 @@ pub const Runner = struct {
                     .pos_imm = eff_pos,
                     .kv_mode = kv_mode_u32,
                 };
-                if (can_4h) {
+                if (is_hi2) {
+                    const side_va: u64 = if (rk.dsa_rkv_n_layers > pool_idx and sl.slot_idx * rk.dsa_rkv_n_layers + pool_idx < rk.dsa_rkv_side_slot.len)
+                        rk.dsa_rkv_side_slot[sl.slot_idx * rk.dsa_rkv_n_layers + pool_idx]
+                    else
+                        0;
+                    const dec_rkv = abi.Hix2Mistral5DsaMqaDecodeRkvArgs{
+                        .base = dec_a,
+                        .side_slot_va = side_va,
+                        .side_sink_rows = if (side_va != 0) types.DSA_RKV_SINK_ROWS else 0,
+                        .side_win_cap = if (side_va != 0) types.DSA_RKV_WIN_CAP else 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, k_mqa_dec, .{ (dsa.n_q_local + 7) / 8, splits, sm }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dec_rkv), null, commit_opts);
+                } else if (can_4h) {
                     const k_4h = if (is_i8) rk.k.dsa_mqa_decode_4h_i8 else rk.k.dsa_mqa_decode_4h;
                     try self.device.submitKernelEx(rk.q, k_4h, .{ (dsa.n_q_local + 3) / 4, splits, sm }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&dec_a), null, commit_opts);
                 } else {
@@ -2697,7 +2786,21 @@ pub const Runner = struct {
                     .scale = attn_scale,
                     .kv_mode = kv_mode_u32,
                 };
-                try self.device.submitKernelEx(rk.q, k_mqa_pf, .{ (dsa.n_q_local + 3) / 4, sm, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pf_a), null, commit_opts);
+                if (is_hi2) {
+                    const side_va: u64 = if (rk.dsa_rkv_n_layers > pool_idx and sl.slot_idx * rk.dsa_rkv_n_layers + pool_idx < rk.dsa_rkv_side_slot.len)
+                        rk.dsa_rkv_side_slot[sl.slot_idx * rk.dsa_rkv_n_layers + pool_idx]
+                    else
+                        0;
+                    const pf_rkv = abi.Hix2Mistral5DsaMqaPrefillRkvArgs{
+                        .base = pf_a,
+                        .side_slot_va = side_va,
+                        .side_sink_rows = if (side_va != 0) types.DSA_RKV_SINK_ROWS else 0,
+                        .side_win_cap = if (side_va != 0) types.DSA_RKV_WIN_CAP else 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, k_mqa_pf, .{ (dsa.n_q_local + 7) / 8, sm, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pf_rkv), null, commit_opts);
+                } else {
+                    try self.device.submitKernelEx(rk.q, k_mqa_pf, .{ (dsa.n_q_local + 3) / 4, sm, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pf_a), null, commit_opts);
+                }
             }
             if (rk.kv_o1) |*ko| {
                 const slot_mode = ko.effectiveModeForSlot(sl.slot_idx);

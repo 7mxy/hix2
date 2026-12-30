@@ -24,6 +24,56 @@ const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const fitq2_twopass = @import("../fitq2_twopass.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const hi4_dequant = @import("../../loader/hi4_dequant.zig");
+const kv_pager = @import("../../mem/kv_pager.zig");
+
+pub const RKV_SINK_ROWS_FULL: u32 = 4;
+pub const RKV_WIN_CAP: u32 = 32;
+
+pub fn rkvModeIdx(kv_mode: kv_pager.KvCacheMode) usize {
+    return switch (kv_mode) {
+        .hi2_8b => 0,
+        .hi2_6b => 1,
+        .hi2_5b => 2,
+        .hi2_4b => 3,
+        .hi4_kv => 4,
+        else => unreachable,
+    };
+}
+
+pub fn rkvKvModeAbi(kv_mode: kv_pager.KvCacheMode) u32 {
+    return switch (kv_mode) {
+        .hi2_8b => abi.HIX2_KV_MODE_HI2_8B,
+        .hi2_6b => abi.HIX2_KV_MODE_HI2_6B,
+        .hi2_5b => abi.HIX2_KV_MODE_HI2_5B,
+        .hi2_4b => abi.HIX2_KV_MODE_HI2_4B,
+        .hi4_kv => abi.HIX2_KV_MODE_HI4_KV,
+        else => 0,
+    };
+}
+
+pub fn rkvSinkRows(kd: @TypeOf(C.kinds[0])) u32 {
+    return if (kd == .full_attn) RKV_SINK_ROWS_FULL else 0;
+}
+
+pub fn rkvSideKhStride(sink_rows: u32, win_cap: u32) usize {
+    const n_slots: usize = @as(usize, sink_rows) + win_cap;
+    const raw: usize = n_slots * (2 * @as(usize, C.head_dim) * 2 + 4);
+    return std.mem.alignForward(usize, raw, 256);
+}
+
+pub fn rkvSideLayerBytes(kd: @TypeOf(C.kinds[0])) usize {
+    return switch (kd) {
+        .conv => 0,
+        .full_attn => @as(usize, C.n_kv) * rkvSideKhStride(RKV_SINK_ROWS_FULL, RKV_WIN_CAP),
+        .sliding_attn => @as(usize, C.n_kv) * rkvSideKhStride(0, RKV_WIN_CAP),
+    };
+}
+
+pub fn rkvSideBytesTotal() usize {
+    var total: usize = 0;
+    for (C.kinds) |kd| total += rkvSideLayerBytes(kd);
+    return total;
+}
 
 const C = cfgm.Lfm3Config;
 const lfm3_pipe: hal.DispatchOpts = .{ .flush_doorbell = false };
@@ -47,6 +97,10 @@ pub const Hi4GemmArgs = abi.Hix2Hi4GemmArgs;
 comptime {
     std.debug.assert(@sizeOf(Hi4ActPrepArgs) == 80);
     std.debug.assert(@sizeOf(Hi4GemmArgs) == 112);
+    std.debug.assert(@sizeOf(abi.Hix2Lfm3QkPrepArgs) == 120);
+    std.debug.assert(@sizeOf(abi.Hix2Lfm3AttnArgs) == 104);
+    std.debug.assert(@sizeOf(abi.Hix2Lfm3QkPrepRkvArgs) == 152);
+    std.debug.assert(@sizeOf(abi.Hix2Lfm3AttnRkvArgs) == 136);
 }
 
 pub const Hi4Mat = struct {
@@ -139,6 +193,8 @@ pub const Kernels = struct {
     hi4_gemm_g128_128x128: ?hal.KernelDesc = null,
     hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
     fitq2: fitq_loader_common.Fitq2Kernels = .{},
+    rkv_qk_prep: ?hal.KernelDesc = null,
+    rkv_attn_split: [5]?hal.KernelDesc = .{ null, null, null, null, null },
     argmax_rows: hal.KernelDesc,
     sample: hal.KernelDesc,
     gemm: dense_gemm.Kernels,
@@ -224,6 +280,18 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
     }, .require_on_rocm);
     k.hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir);
     k.fitq2 = fitq_loader_common.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir) catch .{};
+    k.rkv_qk_prep = null;
+    k.rkv_attn_split = .{ null, null, null, null, null };
+    if (loadOptionalModule(allocator, io, device, hsaco_dir, "lfm3_rkv_attn")) |rm| {
+        k.rkv_qk_prep = device.getKernel(rm, "hix2_lfm3_qk_prep_rkv") catch null;
+        k.rkv_attn_split = .{
+            device.getKernel(rm, "hix2_lfm3_attn_split_rkv_8b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_split_rkv_6b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_split_rkv_5b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_split_rkv_4b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_split_rkv_hi4") catch null,
+        };
+    }
     k.gemm = try dense_gemm.Kernels.load(device, gemm);
     return k;
 }
@@ -238,10 +306,11 @@ const attn_split_keys: u32 = 256;
 const gemm_partial_bytes: usize = 8 * 1024 * 1024;
 const mega_max_ctas: u32 = 512;
 
-fn computeLfm3AttnSplits(device: hal.DeviceHAL, dev_idx: u32, m_tokens: u32, span: u32, br: u32, target_waves: u32) u32 {
+fn computeLfm3AttnSplitsForMode(device: hal.DeviceHAL, dev_idx: u32, m_tokens: u32, span: u32, br: u32, target_waves: u32, kv_mode: kv_pager.KvCacheMode) u32 {
     const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
     const cu_count = prefill_heuristics.cuCount(device, dev_idx);
-    const kv_bytes_per_key: u64 = 2 * @as(u64, C.n_kv) * @as(u64, C.head_dim) * @sizeOf(u16);
+    const kv_bytes_per_key: u64 = @as(u64, C.n_kv) *
+        (kv_pager.headRecordBytesK(kv_mode, C.head_dim) + kv_pager.headRecordBytesV(kv_mode, C.head_dim));
     return prefill_heuristics.computeAttnSplitsForArch(
         spec,
         cu_count,
@@ -255,6 +324,43 @@ fn computeLfm3AttnSplits(device: hal.DeviceHAL, dev_idx: u32, m_tokens: u32, spa
         target_waves,
         kv_bytes_per_key,
     );
+}
+
+fn computeLfm3AttnSplits(device: hal.DeviceHAL, dev_idx: u32, m_tokens: u32, span: u32, br: u32, target_waves: u32) u32 {
+    return computeLfm3AttnSplitsForMode(device, dev_idx, m_tokens, span, br, target_waves, .fp16);
+}
+
+fn launchAttnRkvImpl(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Kernels,
+    kv_mode: kv_pager.KvCacheMode,
+    args: abi.Hix2Lfm3AttnRkvArgs,
+    sig: ?*hal.Signal,
+    opts: hal.DispatchOpts,
+    graph_opt: ?*aql_graph.AqlGraph,
+) !void {
+    var a = args;
+    const split_k = k.rkv_attn_split[rkvModeIdx(kv_mode)] orelse return error.MissingHi2KvKernels;
+    const group = a.base.n_q / a.base.n_kv;
+    if (a.base.head_dim != 128 or group != 4) return error.Unsupported;
+    const ctx = a.base.start_pos + a.base.m_tokens;
+    const span = if (a.base.window != 0) @min(ctx, a.base.window) else ctx;
+    if (a.base.m_tokens > tiled_split_max_m or a.base.partial_va == 0) {
+        a.base.n_splits = 1;
+        a.base.partial_va = 0;
+    } else {
+        a.base.n_splits = computeLfm3AttnSplitsForMode(device, q.dev_idx, a.base.m_tokens, span, 1, 1, kv_mode);
+        if (a.base.n_splits == 1) a.base.partial_va = 0;
+    }
+    if (a.base.n_splits == 1) {
+        try device.submitKernelEx(q, split_k, .{ 1, a.base.n_kv, a.base.m_tokens }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
+        if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
+        return;
+    }
+    try device.submitKernelEx(q, split_k, .{ a.base.n_splits, a.base.n_kv, a.base.m_tokens }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), null, lfm3_pipe);
+    if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
+    try device.submitKernelEx(q, k.attn_combine, .{ a.base.m_tokens, a.base.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a.base), sig, opts);
 }
 
 /// Bytes of split-K scratch `launchAttn` may use for a call with `m` tokens.
@@ -649,10 +755,13 @@ pub const SeqState = struct {
     /// All conv rings, contiguous (`conv_bytes`), so one copy snapshots/restores the whole recurrent state.
     conv_all: arena_mod.VramSlice,
     conv: [C.layers]arena_mod.VramSlice,
+    rkv_side_all: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    rkv_side: [C.layers]arena_mod.VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
     k_cache: [C.layers]u64,
     v_cache: [C.layers]u64,
     block_table: u64,
     swa_page_mask: u32 = 0,
+    kv_mode: kv_pager.KvCacheMode = .fp16,
 
     pub const conv_layer_count: usize = blk: {
         var n: usize = 0;
@@ -701,45 +810,80 @@ pub const SeqState = struct {
 
     /// K/V bytes of the first `tokens` positions of one attention layer (identity block table => contiguous).
     pub fn kvPrefixBytes(tokens: u32) usize {
-        return @as(usize, tokens) * C.n_kv * C.head_dim * 2;
+        return kvPrefixBytesK(tokens, .fp16);
     }
 
-    pub fn bytes(max_ctx: u32) usize {
+    pub fn kvPrefixBytesK(tokens: u32, kv_mode: kv_pager.KvCacheMode) usize {
+        return @as(usize, tokens) * C.n_kv * kv_pager.headRecordBytesK(kv_mode, C.head_dim);
+    }
+
+    pub fn kvPrefixBytesV(tokens: u32, kv_mode: kv_pager.KvCacheMode) usize {
+        return @as(usize, tokens) * C.n_kv * kv_pager.headRecordBytesV(kv_mode, C.head_dim);
+    }
+
+    pub fn bytesForMode(max_ctx: u32, kv_mode: kv_pager.KvCacheMode) usize {
         const n_pages: usize = (max_ctx + page_size - 1) / page_size;
+        const k_rec = kv_pager.headRecordBytesK(kv_mode, C.head_dim);
+        const v_rec = kv_pager.headRecordBytesV(kv_mode, C.head_dim);
         var total: usize = n_pages * 4 + 256 + conv_bytes + 256;
+        if (kv_pager.isHi2Kv(kv_mode)) total += rkvSideBytesTotal() + 256;
         for (C.kinds) |kd| {
             const lp = layerPages(max_ctx, kd);
             if (lp == 0) continue;
-            const kv = lp * page_size * @as(usize, C.n_kv) * C.head_dim * 2;
-            total += 2 * (kv + 256);
+            const k_bytes = lp * page_size * @as(usize, C.n_kv) * k_rec;
+            const v_bytes = lp * page_size * @as(usize, C.n_kv) * v_rec;
+            total += k_bytes + 256 + v_bytes + 256;
         }
         return total;
     }
 
-    pub fn init(allocator: std.mem.Allocator, device: hal.DeviceHAL, arena: *arena_mod.VramArena, max_ctx: u32) !SeqState {
+    pub fn bytes(max_ctx: u32) usize {
+        return bytesForMode(max_ctx, .fp16);
+    }
+
+    pub fn initForMode(allocator: std.mem.Allocator, device: hal.DeviceHAL, arena: *arena_mod.VramArena, max_ctx: u32, kv_mode: kv_pager.KvCacheMode) !SeqState {
         var st: SeqState = undefined;
         const n_pages: usize = (max_ctx + page_size - 1) / page_size;
-        const full_kv_bytes = layerPages(max_ctx, .full_attn) * page_size * @as(usize, C.n_kv) * C.head_dim * 2;
-        const swa_kv_bytes = layerPages(max_ctx, .sliding_attn) * page_size * @as(usize, C.n_kv) * C.head_dim * 2;
+        const k_rec = kv_pager.headRecordBytesK(kv_mode, C.head_dim);
+        const v_rec = kv_pager.headRecordBytesV(kv_mode, C.head_dim);
+        const full_k_bytes = layerPages(max_ctx, .full_attn) * page_size * @as(usize, C.n_kv) * k_rec;
+        const full_v_bytes = layerPages(max_ctx, .full_attn) * page_size * @as(usize, C.n_kv) * v_rec;
+        const swa_k_bytes = layerPages(max_ctx, .sliding_attn) * page_size * @as(usize, C.n_kv) * k_rec;
+        const swa_v_bytes = layerPages(max_ctx, .sliding_attn) * page_size * @as(usize, C.n_kv) * v_rec;
         st.swa_page_mask = if (n_pages > swa_ring_pages) @intCast(swa_ring_pages - 1) else 0;
+        st.kv_mode = kv_mode;
         st.conv_all = try arena.alloc(conv_bytes, 256);
+        const side_total = if (kv_pager.isHi2Kv(kv_mode)) rkvSideBytesTotal() else 0;
+        st.rkv_side_all = if (side_total > 0) try arena.alloc(side_total, 256) else .{ .va = 0, .offset = 0, .size = 0 };
         var conv_off: usize = 0;
+        var side_off: usize = 0;
         for (0..C.layers) |i| {
             st.k_cache[i] = 0;
             st.v_cache[i] = 0;
             st.conv[i] = .{ .va = 0, .offset = 0, .size = 0 };
+            st.rkv_side[i] = .{ .va = 0, .offset = 0, .size = 0 };
             switch (C.kinds[i]) {
                 .conv => {
                     st.conv[i] = .{ .va = st.conv_all.va + conv_off, .offset = st.conv_all.offset + conv_off, .size = conv_ring_bytes };
                     conv_off += conv_ring_bytes;
                 },
                 .full_attn => {
-                    st.k_cache[i] = (try arena.alloc(full_kv_bytes, 256)).va;
-                    st.v_cache[i] = (try arena.alloc(full_kv_bytes, 256)).va;
+                    st.k_cache[i] = (try arena.alloc(full_k_bytes, 256)).va;
+                    st.v_cache[i] = (try arena.alloc(full_v_bytes, 256)).va;
+                    if (side_total > 0) {
+                        const sb = rkvSideLayerBytes(.full_attn);
+                        st.rkv_side[i] = .{ .va = st.rkv_side_all.va + side_off, .offset = st.rkv_side_all.offset + side_off, .size = sb };
+                        side_off += sb;
+                    }
                 },
                 .sliding_attn => {
-                    st.k_cache[i] = (try arena.alloc(swa_kv_bytes, 256)).va;
-                    st.v_cache[i] = (try arena.alloc(swa_kv_bytes, 256)).va;
+                    st.k_cache[i] = (try arena.alloc(swa_k_bytes, 256)).va;
+                    st.v_cache[i] = (try arena.alloc(swa_v_bytes, 256)).va;
+                    if (side_total > 0) {
+                        const sb = rkvSideLayerBytes(.sliding_attn);
+                        st.rkv_side[i] = .{ .va = st.rkv_side_all.va + side_off, .offset = st.rkv_side_all.offset + side_off, .size = sb };
+                        side_off += sb;
+                    }
                 },
             }
         }
@@ -751,9 +895,16 @@ pub const SeqState = struct {
         return st;
     }
 
-    /// Start a new sequence: zero the conv rings (K/V need no clearing; they are written before being read).
+    pub fn init(allocator: std.mem.Allocator, device: hal.DeviceHAL, arena: *arena_mod.VramArena, max_ctx: u32) !SeqState {
+        return initForMode(allocator, device, arena, max_ctx, .fp16);
+    }
+
+    /// Start a new sequence: zero the conv rings and any HI2-KV side-slot tags (K/V need no clearing; they are written before being read).
     pub fn reset(self: *const SeqState, allocator: std.mem.Allocator, device: hal.DeviceHAL, arena: *arena_mod.VramArena) !void {
         try arena.zeroSlice(allocator, device, self.conv_all);
+        if (self.rkv_side_all.size > 0) {
+            try arena.zeroSlice(allocator, device, self.rkv_side_all);
+        }
     }
 };
 
@@ -897,6 +1048,9 @@ pub const Runner = struct {
     gemm_partial: u64,
     /// Per-sequence descriptors of the current decode batch (batched conv / QK / attention launches).
     desc_va: u64,
+    /// Per-layer batched HI2-KV side-slot pointer table `[C.layers][HIX2_LFM3_MEGA_MAX_B]u64`.
+    bat_side_va: u64 = 0,
+    kv_mode: kv_pager.KvCacheMode = .fp16,
     batched: bool,
     bat_conv: bool,
     bat_attn: bool,
@@ -976,7 +1130,7 @@ pub const Runner = struct {
             4096 +
             @as(usize, mega_max_ctas) * @max(@as(usize, 1), max_batch) * 8 +
             4096;
-        return per_tok * max_m + megaAttnPartialBytes(max_batch) + @as(usize, @max(@as(u32, 1), max_batch)) * @sizeOf(abi.Hix2Lfm3SeqDesc) + @as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4 + 24 * 256 + mega_bytes + quantScratchBytes(max_m);
+        return per_tok * max_m + megaAttnPartialBytes(max_batch) + @as(usize, @max(@as(u32, 1), max_batch)) * @sizeOf(abi.Hix2Lfm3SeqDesc) + C.layers * abi.HIX2_LFM3_MEGA_MAX_B * 8 + 256 + @as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4 + 24 * 256 + mega_bytes + quantScratchBytes(max_m);
     }
 
     pub fn init(
@@ -1004,6 +1158,8 @@ pub const Runner = struct {
         r.attn_partial = (try arena.alloc(megaAttnPartialBytes(max_batch), 256)).va;
         r.gemm_partial = (try arena.alloc(gemm_partial_bytes, 256)).va;
         r.desc_va = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * @sizeOf(abi.Hix2Lfm3SeqDesc), 256)).va;
+        r.bat_side_va = (try arena.alloc(C.layers * abi.HIX2_LFM3_MEGA_MAX_B * 8, 256)).va;
+        r.kv_mode = .fp16;
         r.batched = false;
         r.bat_conv = false;
         r.bat_attn = false;
@@ -1850,84 +2006,84 @@ pub const Runner = struct {
                     }
                 }
                 if (!did_twopass) {
-                if (route == .gemm_bm16 and !is_metal) {
-                    const sk = chooseFitq2Bm16SplitKForArch(m_tokens, fd.r_total, fd.k_cols, cu_count, gemm_partial_bytes / @sizeOf(f32), is_rdna1);
-                    const can_fuse_unrot = !skip_unrot and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (out_stride & 3) == 0;
-                    const mm = abi.Hix2FitqGemmA8Args{
-                        .x_i8_va = self.fitq2_x_i8,
-                        .x_sc_va = self.fitq2_x_sc,
-                        .x_sum_va = self.fitq2_x_sum,
-                        .sorted_ids_va = 0,
-                        .cta_info_va = 0,
-                        .num_ctas_va = 0,
-                        .descs_va = fm.desc_va,
-                        .out_va = if (sk > 1) self.gemm_partial else out_va,
-                        .pairs = m_tokens,
-                        .x_src_div = 1,
-                        .out_stride = if (sk > 1) fd.r_total else out_stride,
-                        .expert_mod = 1,
-                        .out_f32 = if (sk > 1) 1 else @intFromBool(out_f32),
-                        .split_k = if (sk > 1) sk else 0,
-                    };
-                    const kern = if (sk > 1) fk.gemm_a8_bm16_splitk else fk.gemm_a8_bm16;
-                    try self.submit(kern, .{ 1, (fd.r_total + 127) / 128, if (sk > 1) sk else 1 }, .{ 128, 1, 1 }, &mm);
-                    if (sk > 1) {
-                        if (can_fuse_unrot) {
-                            const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
-                                .partial_va = self.gemm_partial,
-                                .eff_scale_va = fd.eff_scale_va,
-                                .out_signs_va = fd.out_signs_va,
-                                .out_va = out_va,
-                                .m_tokens = m_tokens,
-                                .r_total = fd.r_total,
-                                .out_stride = out_stride,
-                                .split_k = sk,
-                                .rot_out = fd.rot_out,
-                                .out_f32 = @intFromBool(out_f32),
-                            };
-                            try self.submit(self.k.fitq2.splitk_reduce_unrot, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ur_args);
-                            fused_unrot = true;
-                        } else {
-                            const red_args = dense_gemm.makeV5SplitKReduceArgs(
-                                self.gemm_partial,
-                                fd.eff_scale_va,
-                                0,
-                                out_va,
-                                m_tokens,
-                                fd.r_total,
-                                out_stride,
-                                sk,
-                                out_f32,
-                            );
-                            try self.submit(self.k.fitq2.splitk_reduce, .{ (fd.r_total + 255) / 256, m_tokens, 1 }, .{ 256, 1, 1 }, &red_args);
+                    if (route == .gemm_bm16 and !is_metal) {
+                        const sk = chooseFitq2Bm16SplitKForArch(m_tokens, fd.r_total, fd.k_cols, cu_count, gemm_partial_bytes / @sizeOf(f32), is_rdna1);
+                        const can_fuse_unrot = !skip_unrot and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (out_stride & 3) == 0;
+                        const mm = abi.Hix2FitqGemmA8Args{
+                            .x_i8_va = self.fitq2_x_i8,
+                            .x_sc_va = self.fitq2_x_sc,
+                            .x_sum_va = self.fitq2_x_sum,
+                            .sorted_ids_va = 0,
+                            .cta_info_va = 0,
+                            .num_ctas_va = 0,
+                            .descs_va = fm.desc_va,
+                            .out_va = if (sk > 1) self.gemm_partial else out_va,
+                            .pairs = m_tokens,
+                            .x_src_div = 1,
+                            .out_stride = if (sk > 1) fd.r_total else out_stride,
+                            .expert_mod = 1,
+                            .out_f32 = if (sk > 1) 1 else @intFromBool(out_f32),
+                            .split_k = if (sk > 1) sk else 0,
+                        };
+                        const kern = if (sk > 1) fk.gemm_a8_bm16_splitk else fk.gemm_a8_bm16;
+                        try self.submit(kern, .{ 1, (fd.r_total + 127) / 128, if (sk > 1) sk else 1 }, .{ 128, 1, 1 }, &mm);
+                        if (sk > 1) {
+                            if (can_fuse_unrot) {
+                                const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
+                                    .partial_va = self.gemm_partial,
+                                    .eff_scale_va = fd.eff_scale_va,
+                                    .out_signs_va = fd.out_signs_va,
+                                    .out_va = out_va,
+                                    .m_tokens = m_tokens,
+                                    .r_total = fd.r_total,
+                                    .out_stride = out_stride,
+                                    .split_k = sk,
+                                    .rot_out = fd.rot_out,
+                                    .out_f32 = @intFromBool(out_f32),
+                                };
+                                try self.submit(self.k.fitq2.splitk_reduce_unrot, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ur_args);
+                                fused_unrot = true;
+                            } else {
+                                const red_args = dense_gemm.makeV5SplitKReduceArgs(
+                                    self.gemm_partial,
+                                    fd.eff_scale_va,
+                                    0,
+                                    out_va,
+                                    m_tokens,
+                                    fd.r_total,
+                                    out_stride,
+                                    sk,
+                                    out_f32,
+                                );
+                                try self.submit(self.k.fitq2.splitk_reduce, .{ (fd.r_total + 255) / 256, m_tokens, 1 }, .{ 256, 1, 1 }, &red_args);
+                            }
+                        }
+                    } else {
+                        fused_unrot = !skip_unrot and route == .gemm_bm64_bn128 and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (out_stride & 3) == 0;
+                        const mm = abi.Hix2FitqGemmA8Args{
+                            .x_i8_va = self.fitq2_x_i8,
+                            .x_sc_va = self.fitq2_x_sc,
+                            .x_sum_va = self.fitq2_x_sum,
+                            .sorted_ids_va = 0,
+                            .cta_info_va = 0,
+                            .num_ctas_va = 0,
+                            .descs_va = fm.desc_va,
+                            .out_va = out_va,
+                            .pairs = m_tokens,
+                            .x_src_div = 1,
+                            .out_stride = out_stride,
+                            .expert_mod = 1,
+                            .out_f32 = @intFromBool(out_f32),
+                            .split_k = if (fused_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+                        };
+                        switch (route) {
+                            .gemm_bm16 => try self.submit(fk.gemm_a8_bm16, .{ 1, (fd.r_total + 127) / 128, 1 }, .{ 128, 1, 1 }, &mm),
+                            .gemm_bm64_bn128 => try self.submit(bn_fk.gemm_a8_bm64_bn128, .{ (m_tokens + 63) / 64, (fd.r_total + 127) / 128, 1 }, .{ 256, 1, 1 }, &mm),
+                            .gemm_bm64 => try self.submit(fk.gemm_a8_bm64, .{ (m_tokens + 63) / 64, g_r, 1 }, .{ 256, 1, 1 }, &mm),
+                            .gemm_bm32 => try self.submit(fk.gemm_a8, .{ (m_tokens + 31) / 32, g_r, 1 }, .{ 128, 1, 1 }, &mm),
+                            else => unreachable,
                         }
                     }
-                } else {
-                    fused_unrot = !skip_unrot and route == .gemm_bm64_bn128 and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (out_stride & 3) == 0;
-                    const mm = abi.Hix2FitqGemmA8Args{
-                        .x_i8_va = self.fitq2_x_i8,
-                        .x_sc_va = self.fitq2_x_sc,
-                        .x_sum_va = self.fitq2_x_sum,
-                        .sorted_ids_va = 0,
-                        .cta_info_va = 0,
-                        .num_ctas_va = 0,
-                        .descs_va = fm.desc_va,
-                        .out_va = out_va,
-                        .pairs = m_tokens,
-                        .x_src_div = 1,
-                        .out_stride = out_stride,
-                        .expert_mod = 1,
-                        .out_f32 = @intFromBool(out_f32),
-                        .split_k = if (fused_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
-                    };
-                    switch (route) {
-                        .gemm_bm16 => try self.submit(fk.gemm_a8_bm16, .{ 1, (fd.r_total + 127) / 128, 1 }, .{ 128, 1, 1 }, &mm),
-                        .gemm_bm64_bn128 => try self.submit(bn_fk.gemm_a8_bm64_bn128, .{ (m_tokens + 63) / 64, (fd.r_total + 127) / 128, 1 }, .{ 256, 1, 1 }, &mm),
-                        .gemm_bm64 => try self.submit(fk.gemm_a8_bm64, .{ (m_tokens + 63) / 64, g_r, 1 }, .{ 256, 1, 1 }, &mm),
-                        .gemm_bm32 => try self.submit(fk.gemm_a8, .{ (m_tokens + 31) / 32, g_r, 1 }, .{ 128, 1, 1 }, &mm),
-                        else => unreachable,
-                    }
-                }
                 }
             },
         }
@@ -2394,9 +2550,7 @@ pub const Runner = struct {
                 .layer = @intCast(li),
                 .pad = if (sliding) @intCast(SeqState.swa_ring_pages - 1) else 0,
             };
-            try self.submit(self.k.qk_prep, .{ n, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, &pa);
             const span = if (sliding) @min(self.batch_max_ctx, C.sliding_window) else self.batch_max_ctx;
-            const n_splits = computeLfm3AttnSplits(self.device, self.q.dev_idx, n, span, 1, 1);
             const aa = abi.Hix2Lfm3AttnArgs{
                 .q_va = self.qo,
                 .k_cache_va = 0,
@@ -2411,16 +2565,51 @@ pub const Runner = struct {
                 .head_dim = C.head_dim,
                 .window = if (sliding) C.sliding_window else 0,
                 .m_tokens = n,
-                .n_splits = n_splits,
-                .partial_va = if (n_splits == 1) 0 else self.attn_partial,
+                .n_splits = 0,
+                .partial_va = self.attn_partial,
                 .desc_va = self.desc_va,
                 .layer = @intCast(li),
                 .pad = if (sliding) @intCast(SeqState.swa_ring_pages - 1) else 0,
             };
-            const group = C.n_q / C.n_kv;
-            try self.submit(self.k.attn_split, .{ aa.n_splits, C.n_kv, n }, .{ 32 * group, 1, 1 }, &aa);
-            if (n_splits > 1) {
-                try self.submit(self.k.attn_combine, .{ n, C.n_q, 1 }, .{ 32, 1, 1 }, &aa);
+            if (self.isHi2KvEnabled()) {
+                const prep_k = self.k.rkv_qk_prep orelse return error.MissingHi2KvKernels;
+                const layer_side_va = self.bat_side_va + @as(u64, li) * abi.HIX2_LFM3_MEGA_MAX_B * 8;
+                const pa_rkv = abi.Hix2Lfm3QkPrepRkvArgs{
+                    .base = pa,
+                    .side_slot_va = 0,
+                    .batch_side_va = layer_side_va,
+                    .side_sink_rows = rkvSinkRows(C.kinds[li]),
+                    .side_win_cap = RKV_WIN_CAP,
+                    .kv_mode = rkvKvModeAbi(self.kv_mode),
+                    .pad = 0,
+                };
+                try self.submit(prep_k, .{ n, C.n_q + C.n_kv, 1 }, .{ 32, 1, 1 }, &pa_rkv);
+                var aa_rkv = abi.Hix2Lfm3AttnRkvArgs{
+                    .base = aa,
+                    .side_slot_va = 0,
+                    .batch_side_va = layer_side_va,
+                    .side_sink_rows = rkvSinkRows(C.kinds[li]),
+                    .side_win_cap = RKV_WIN_CAP,
+                    .kv_mode = rkvKvModeAbi(self.kv_mode),
+                    .pad = 0,
+                };
+                aa_rkv.base.n_splits = computeLfm3AttnSplitsForMode(self.device, self.q.dev_idx, n, span, 1, 1, self.kv_mode);
+                if (aa_rkv.base.n_splits == 1) aa_rkv.base.partial_va = 0;
+                const split_k = self.k.rkv_attn_split[rkvModeIdx(self.kv_mode)] orelse return error.MissingHi2KvKernels;
+                try self.submit(split_k, .{ aa_rkv.base.n_splits, C.n_kv, n }, .{ 128, 1, 1 }, &aa_rkv);
+                if (aa_rkv.base.n_splits > 1) {
+                    try self.submit(self.k.attn_combine, .{ n, C.n_q, 1 }, .{ 32, 1, 1 }, &aa_rkv.base);
+                }
+            } else {
+                try self.submit(self.k.qk_prep, .{ n, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, &pa);
+                var aa_fp16 = aa;
+                aa_fp16.n_splits = computeLfm3AttnSplits(self.device, self.q.dev_idx, n, span, 1, 1);
+                aa_fp16.partial_va = if (aa_fp16.n_splits == 1) 0 else self.attn_partial;
+                const group = C.n_q / C.n_kv;
+                try self.submit(self.k.attn_split, .{ aa_fp16.n_splits, C.n_kv, n }, .{ 32 * group, 1, 1 }, &aa_fp16);
+                if (aa_fp16.n_splits > 1) {
+                    try self.submit(self.k.attn_combine, .{ n, C.n_q, 1 }, .{ 32, 1, 1 }, &aa_fp16);
+                }
             }
         }
         var row: u64 = 0;
@@ -2447,6 +2636,53 @@ pub const Runner = struct {
                 .layer = 0,
                 .pad = if (sliding) r.st.swa_page_mask else 0,
             };
+            if (self.isHi2KvEnabled()) {
+                if (self.spotlight != null) return error.UnsupportedHi2KvSpotlight;
+                if (!sliding and r.d1_mode != 0) return error.UnsupportedHi2KvD1;
+                const prep_k = self.k.rkv_qk_prep orelse return error.MissingHi2KvKernels;
+                const pa_rkv = abi.Hix2Lfm3QkPrepRkvArgs{
+                    .base = pa,
+                    .side_slot_va = r.st.rkv_side[li].va,
+                    .batch_side_va = 0,
+                    .side_sink_rows = rkvSinkRows(C.kinds[li]),
+                    .side_win_cap = RKV_WIN_CAP,
+                    .kv_mode = rkvKvModeAbi(self.kv_mode),
+                    .pad = 0,
+                };
+                try self.submit(prep_k, .{ r.rows, C.n_q + C.n_kv, 1 }, .{ 32, 1, 1 }, &pa_rkv);
+                if (self.active_graph) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3QkPrepArgs, "start_pos"), .pos_u32);
+                const aa_rkv = abi.Hix2Lfm3AttnRkvArgs{
+                    .base = .{
+                        .q_va = self.qo + row * qd * 2,
+                        .k_cache_va = r.st.k_cache[li],
+                        .v_cache_va = r.st.v_cache[li],
+                        .gate_va = self.gate + row * C.n_q * 2,
+                        .out_va = self.ao + row * qd * 2,
+                        .block_table_va = r.st.block_table,
+                        .page_size = page_size,
+                        .start_pos = r.start_pos,
+                        .n_q = C.n_q,
+                        .n_kv = C.n_kv,
+                        .head_dim = C.head_dim,
+                        .window = if (sliding) C.sliding_window else 0,
+                        .m_tokens = r.rows,
+                        .n_splits = 0,
+                        .partial_va = self.attn_partial,
+                        .desc_va = 0,
+                        .layer = 0,
+                        .pad = if (sliding) r.st.swa_page_mask else 0,
+                    },
+                    .side_slot_va = r.st.rkv_side[li].va,
+                    .batch_side_va = 0,
+                    .side_sink_rows = rkvSinkRows(C.kinds[li]),
+                    .side_win_cap = RKV_WIN_CAP,
+                    .kv_mode = rkvKvModeAbi(self.kv_mode),
+                    .pad = 0,
+                };
+                try launchAttnRkvImpl(self.device, self.q, self.k, self.kv_mode, aa_rkv, null, lfm3_pipe, self.active_graph);
+                row += r.rows;
+                continue;
+            }
             try self.submit(self.k.qk_prep, .{ r.rows, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, &pa);
             if (self.active_graph) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3QkPrepArgs, "start_pos"), .pos_u32);
             if (!sliding and r.d1_mode != 0) {
@@ -2643,7 +2879,24 @@ pub const Runner = struct {
         try self.device.copyH2D(self.buf, @intCast(self.desc_va - self.buf.va), std.mem.sliceAsBytes(descs[0..refs.len]));
     }
 
+    pub fn isHi2KvEnabled(self: *const Runner) bool {
+        return kv_pager.isHi2Kv(self.kv_mode);
+    }
+
+    pub fn setKvMode(self: *Runner, mode: kv_pager.KvCacheMode) !void {
+        if (kv_pager.isHi2Kv(mode)) {
+            if (C.head_dim != 128 or C.n_q / C.n_kv != 4) return error.UnsupportedHi2KvGeometry;
+            if (self.k.rkv_qk_prep == null or self.k.rkv_attn_split[rkvModeIdx(mode)] == null) {
+                return error.MissingHi2KvKernels;
+            }
+            self.mega_enabled = false;
+            self.mega_hi4_enabled = false;
+        }
+        self.kv_mode = mode;
+    }
+
     pub fn canMegaDecode(self: *const Runner, n: usize) bool {
+        if (self.isHi2KvEnabled()) return false;
         return (self.mega_enabled and n >= 1 and n <= abi.HIX2_LFM3_MEGA_MAX_B) or
             (self.mega_hi4_enabled and n == 1);
     }
@@ -2982,6 +3235,15 @@ pub const Runner = struct {
             self.batch_n = @intCast(refs.len);
             self.batch_max_ctx = max_ctx;
             try self.device.copyH2D(self.buf, @intCast(self.desc_va - self.buf.va), std.mem.sliceAsBytes(descs[0..refs.len]));
+            if (self.isHi2KvEnabled()) {
+                var side_ptrs: [C.layers][abi.HIX2_LFM3_MEGA_MAX_B]u64 = @splat(@splat(0));
+                for (refs, 0..) |r, i| {
+                    for (0..C.layers) |li| {
+                        side_ptrs[li][i] = r.st.rkv_side[li].va;
+                    }
+                }
+                try self.device.copyH2D(self.buf, @intCast(self.bat_side_va - self.buf.va), std.mem.sliceAsBytes(&side_ptrs));
+            }
         }
         const fuse_norms = (obs == null);
         var prev_fused_op_norm = false;
@@ -3115,32 +3377,79 @@ pub const Runner = struct {
                         .layer = 0,
                         .pad = if (sliding) st.swa_page_mask else 0,
                     };
-                    try self.device.submitKernel(self.q, self.k.qk_prep, .{ 1, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&pa), null);
-                    qk_ms += try dt(self, t0);
-                    t0 = nowNs();
-                    const aa = abi.Hix2Lfm3AttnArgs{
-                        .q_va = self.qo,
-                        .k_cache_va = st.k_cache[li],
-                        .v_cache_va = st.v_cache[li],
-                        .gate_va = self.gate,
-                        .out_va = self.ao,
-                        .block_table_va = st.block_table,
-                        .page_size = page_size,
-                        .start_pos = pos,
-                        .n_q = C.n_q,
-                        .n_kv = C.n_kv,
-                        .head_dim = C.head_dim,
-                        .window = if (sliding) C.sliding_window else 0,
-                        .m_tokens = 1,
-                        .n_splits = 0,
-                        .partial_va = self.attn_partial,
-                        .desc_va = 0,
-                        .layer = 0,
-                        .pad = if (sliding) st.swa_page_mask else 0,
-                    };
-                    try launchAttn(self.device, self.q, self.k, aa, null);
-                    attn_ms += try dt(self, t0);
-                    t0 = nowNs();
+                    if (self.isHi2KvEnabled()) {
+                        const prep_k = self.k.rkv_qk_prep orelse return error.MissingHi2KvKernels;
+                        const pa_rkv = abi.Hix2Lfm3QkPrepRkvArgs{
+                            .base = pa,
+                            .side_slot_va = st.rkv_side[li].va,
+                            .batch_side_va = 0,
+                            .side_sink_rows = rkvSinkRows(C.kinds[li]),
+                            .side_win_cap = RKV_WIN_CAP,
+                            .kv_mode = rkvKvModeAbi(self.kv_mode),
+                            .pad = 0,
+                        };
+                        try self.device.submitKernel(self.q, prep_k, .{ 1, C.n_q + C.n_kv, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&pa_rkv), null);
+                        qk_ms += try dt(self, t0);
+                        t0 = nowNs();
+                        const aa_rkv = abi.Hix2Lfm3AttnRkvArgs{
+                            .base = .{
+                                .q_va = self.qo,
+                                .k_cache_va = st.k_cache[li],
+                                .v_cache_va = st.v_cache[li],
+                                .gate_va = self.gate,
+                                .out_va = self.ao,
+                                .block_table_va = st.block_table,
+                                .page_size = page_size,
+                                .start_pos = pos,
+                                .n_q = C.n_q,
+                                .n_kv = C.n_kv,
+                                .head_dim = C.head_dim,
+                                .window = if (sliding) C.sliding_window else 0,
+                                .m_tokens = 1,
+                                .n_splits = 0,
+                                .partial_va = self.attn_partial,
+                                .desc_va = 0,
+                                .layer = 0,
+                                .pad = if (sliding) st.swa_page_mask else 0,
+                            },
+                            .side_slot_va = st.rkv_side[li].va,
+                            .batch_side_va = 0,
+                            .side_sink_rows = rkvSinkRows(C.kinds[li]),
+                            .side_win_cap = RKV_WIN_CAP,
+                            .kv_mode = rkvKvModeAbi(self.kv_mode),
+                            .pad = 0,
+                        };
+                        try launchAttnRkvImpl(self.device, self.q, self.k, self.kv_mode, aa_rkv, null, .{ .flush_doorbell = false }, null);
+                        attn_ms += try dt(self, t0);
+                        t0 = nowNs();
+                    } else {
+                        try self.device.submitKernel(self.q, self.k.qk_prep, .{ 1, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&pa), null);
+                        qk_ms += try dt(self, t0);
+                        t0 = nowNs();
+                        const aa = abi.Hix2Lfm3AttnArgs{
+                            .q_va = self.qo,
+                            .k_cache_va = st.k_cache[li],
+                            .v_cache_va = st.v_cache[li],
+                            .gate_va = self.gate,
+                            .out_va = self.ao,
+                            .block_table_va = st.block_table,
+                            .page_size = page_size,
+                            .start_pos = pos,
+                            .n_q = C.n_q,
+                            .n_kv = C.n_kv,
+                            .head_dim = C.head_dim,
+                            .window = if (sliding) C.sliding_window else 0,
+                            .m_tokens = 1,
+                            .n_splits = 0,
+                            .partial_va = self.attn_partial,
+                            .desc_va = 0,
+                            .layer = 0,
+                            .pad = if (sliding) st.swa_page_mask else 0,
+                        };
+                        try launchAttn(self.device, self.q, self.k, aa, null);
+                        attn_ms += try dt(self, t0);
+                        t0 = nowNs();
+                    }
                     try self.proj(self.ao, 1, qd, &.{.{ .w = l.o_proj, .out = self.t1, .n = C.hidden }});
                     op_gemv_ms += try dt(self, t0);
                 },
@@ -3447,6 +3756,32 @@ test "Lfm3 SeqState bounds sliding_attn KV allocations to the SWA ring window" {
     // 6 full-attn layers (3072 MiB) + 5 sliding-attn layers (40 MiB) + conv/block_table << 3.5 GiB.
     try std.testing.expect(b_262k < 3200 * 1024 * 1024);
     try std.testing.expect(b_262k > 3072 * 1024 * 1024);
+}
+
+test "Lfm3 SeqState HI2-KV sizing and asymmetric K/V prefix bytes" {
+    try std.testing.expectEqual(@as(usize, 18688), rkvSideKhStride(RKV_SINK_ROWS_FULL, RKV_WIN_CAP));
+    try std.testing.expectEqual(@as(usize, 16640), rkvSideKhStride(0, RKV_WIN_CAP));
+    try std.testing.expectEqual(@as(usize, 781312), rkvSideBytesTotal());
+    try std.testing.expectEqual(@as(usize, 4 * 136), SeqState.kvPrefixBytesK(1, .hi2_8b));
+    try std.testing.expectEqual(@as(usize, 4 * 136), SeqState.kvPrefixBytesV(1, .hi2_8b));
+    try std.testing.expectEqual(@as(usize, 4 * 104), SeqState.kvPrefixBytesK(1, .hi2_6b));
+    try std.testing.expectEqual(@as(usize, 4 * 104), SeqState.kvPrefixBytesK(1, .hi2_5b));
+    try std.testing.expectEqual(@as(usize, 4 * 72), SeqState.kvPrefixBytesV(1, .hi2_5b));
+    try std.testing.expectEqual(@as(usize, 4 * 72), SeqState.kvPrefixBytesK(1, .hi2_4b));
+    try std.testing.expectEqual(@as(usize, 4 * 72), SeqState.kvPrefixBytesV(1, .hi4_kv));
+
+    const b_fp16 = SeqState.bytesForMode(262144, .fp16);
+    const b_8b = SeqState.bytesForMode(262144, .hi2_8b);
+    const b_6b = SeqState.bytesForMode(262144, .hi2_6b);
+    const b_5b = SeqState.bytesForMode(262144, .hi2_5b);
+    const b_4b = SeqState.bytesForMode(262144, .hi2_4b);
+    const b_hi4 = SeqState.bytesForMode(262144, .hi4_kv);
+    try std.testing.expect(b_8b < b_fp16);
+    try std.testing.expect(b_6b < b_8b);
+    try std.testing.expect(b_5b < b_6b);
+    try std.testing.expect(b_4b < b_5b);
+    try std.testing.expectEqual(b_4b, b_hi4);
+    try std.testing.expectEqual(SeqState.bytes(262144), b_fp16);
 }
 
 test "Lfm3 SWA chunking preserves prior sliding window across ring boundaries" {

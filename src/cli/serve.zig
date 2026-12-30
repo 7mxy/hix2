@@ -647,7 +647,7 @@ pub fn resolveAutoOffloadExWithPct(
     {
         const leftover = avail_vram_bytes - (offloaded_weights_bytes + fixed_overhead_bytes);
         const max_experts = full_weights_bytes - offloaded_weights_bytes;
-        const pct = std.math.clamp(pool_pct_of_leftover, 25, 95);
+        const pct = std.math.clamp(pool_pct_of_leftover, 25, 99);
         const pool_bytes = @min(max_experts, @max(min_moe_pool, (leftover * pct) / 100));
         const moe_ram: usize = if (ram_budget_mb > 0) @max(@as(usize, 1), (ram_budget_mb * 3) / 4) else 0;
         return .{
@@ -3269,9 +3269,10 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                     if (full_weights +| fixed_floor <= budget) {
                         break :blk_auto resolveAutoOffloadEx(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, min_pool);
                     }
-                    const with_multi_kv = resolveAutoOffloadExWithPct(budget, full_weights, off_weights, desired_kv_floor, per_rank_ram_mb, min_pool, 95);
+                    const pool_pct: u64 = if (ecfg.fitq2_stage_prefill) 99 else 95;
+                    const with_multi_kv = resolveAutoOffloadExWithPct(budget, full_weights, off_weights, desired_kv_floor, per_rank_ram_mb, min_pool, pool_pct);
                     if (with_multi_kv.can_fit) break :blk_auto with_multi_kv;
-                    break :blk_auto resolveAutoOffloadExWithPct(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, min_pool, 95);
+                    break :blk_auto resolveAutoOffloadExWithPct(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, min_pool, pool_pct);
                 };
                 if (offload_plan.can_fit and offload_plan.moe_offload_vram_mb > 0 and
                     ecfg.fitq2_stage_prefill and explicit_moe_mb == null and (c.tp_world == 2 or c.tp_world == 4))
@@ -3658,11 +3659,21 @@ fn collectHalDevIndices(topo: hal.TopologyInfo, tp_world: u32, out: *[abi.HIX2_T
 pub const Lfm3ServeOpts = struct {
     common: CommonServeOpts,
     sig: *hal.Signal,
+    kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
 };
 
 pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
+    const lfm3_kv_mode: kv_conv_pager.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
+    if (lfm3_kv_mode == .int8_per32) {
+        try out.print("Error: lfm3_omni supports --kv-cache fp16 or hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv (not int8)\n", .{});
+        return error.InvalidArgs;
+    }
+    if (kv_conv_pager.isHi2Kv(lfm3_kv_mode) and c.active_model_cfg.is_d1) {
+        try out.print("Error: --kv-cache '{s}' is not supported with LFM3 D1 attention\n", .{@tagName(lfm3_kv_mode)});
+        return error.InvalidArgs;
+    }
     const pfp = c.pack_file_path orelse {
         try out.print("Error: lfm3_omni serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
@@ -3747,6 +3758,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
             0,
         .spotlight_head_path = resolved_sh_path,
         .is_d1 = c.active_model_cfg.is_d1,
+        .kv_mode = lfm3_kv_mode,
     };
     var min_lfm_cfg = ecfg;
     min_lfm_cfg.max_active_seqs = 1;

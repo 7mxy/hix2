@@ -3755,9 +3755,10 @@ pub const DeepSeek41Engine = struct {
     }
 
     pub fn capFitq2AutoDraftK(auto_k: u32, is_fitq2_mtp: bool, has_cold_moe: bool) u32 {
-        // Offloaded FITQ2 TP4 hits a cold-expert PCIe cliff and switches to gemm_a8 at m_ver >= 5;
-        // capping auto depth to 3 (m_ver = 4) stays on gemv_a8_cta_sk4 (bit-exact to m=1 and faster).
-        if (is_fitq2_mtp and has_cold_moe) return @min(auto_k, 3);
+        // Wave 1b: with #660 unbiased renewal EMA + m<=21 DecodeStage LoanCache active,
+        // allow auto draft depth up to k=5 (m_ver=6) so high-acceptance bursts stop
+        // saturating at acc=3/3 while renewal EMA scales k back down on hard tokens.
+        if (is_fitq2_mtp and has_cold_moe) return @min(auto_k, 5);
         return auto_k;
     }
 
@@ -5956,8 +5957,9 @@ test "deepseek41 HostPrefixCache.insert frees snapshot and preserves used_bytes 
     try std.testing.expectEqual(@as(usize, 0), cache.used_bytes);
 }
 
-test "deepseek41 capFitq2AutoDraftK caps offloaded FITQ2 DSpark to k=3" {
-    try std.testing.expectEqual(@as(u32, 3), DeepSeek41Engine.capFitq2AutoDraftK(5, true, true));
+test "deepseek41 capFitq2AutoDraftK allows adaptive k=5 under renewal EMA" {
+    try std.testing.expectEqual(@as(u32, 5), DeepSeek41Engine.capFitq2AutoDraftK(5, true, true));
+    try std.testing.expectEqual(@as(u32, 5), DeepSeek41Engine.capFitq2AutoDraftK(7, true, true));
     try std.testing.expectEqual(@as(u32, 2), DeepSeek41Engine.capFitq2AutoDraftK(2, true, true));
     try std.testing.expectEqual(@as(u32, 0), DeepSeek41Engine.capFitq2AutoDraftK(0, true, true));
     try std.testing.expectEqual(@as(u32, 5), DeepSeek41Engine.capFitq2AutoDraftK(5, true, false));

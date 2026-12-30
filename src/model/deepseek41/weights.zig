@@ -558,7 +558,7 @@ pub fn planTpShardingEx(
     if (split) return planWithTopology(mc, tp_world, tp_rank, shared_mode, false, true);
     if (util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_ASYM_PAIRS") orelse "0"))
         return planWithAsymmetricPairs(mc, tp_world, tp_rank, shared_mode);
-    return planWithExpertPairs(mc, tp_world, tp_rank, shared_mode, util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_TP2") orelse "0"));
+    return planWithExpertPairs(mc, tp_world, tp_rank, shared_mode, if (util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_TP2")) |v| util.env.parseBoolTrue(v) else mc.intermediate_size != 0 and mc.intermediate_size % 256 == 0 and mc.n_routed_experts % 2 == 0);
 }
 
 // The outer ranks have dedicated PCIe links. Keep rank zero largest
@@ -2778,8 +2778,7 @@ pub fn measureModelFootprintIoEx(
     else
         null;
     defer if (heat_order) |order| order.deinit();
-    // Paired TP4 has two expert owners. Balance their shared IDs once per pair.
-    const lpt_perms = if (plan.moe_is_ep and tp_world > 1)
+    const lpt_perms = if (plan.moe_is_ep and plan.moe_ep_world > 1)
         try loadFitq2LptPerms(allocator, io, model_path, &mc, plan.moe_ep_world, expert_profile_path, expert_profile_save_path)
     else
         null;
@@ -3337,7 +3336,7 @@ pub fn loadFromPathEx(
     if (qmode == .fitq2) {
         const heat_order = try loadFitq2HeatOrder(allocator, io, model_path, fitq2_expert_plans.len, mc.n_routed_experts);
         defer if (heat_order) |order| order.deinit();
-        if (plan.moe_is_ep and tp_world > 1) {
+        if (plan.moe_is_ep and plan.moe_ep_world > 1) {
             fitq2_lpt_perms = try loadFitq2LptPerms(allocator, io, model_path, &mc, plan.moe_ep_world, opts.expert_profile, opts.expert_profile_save);
         }
         if (fitq2_lpt_perms) |lp| {
@@ -4992,9 +4991,13 @@ test "deepseek41 FITQ2 TP4 keeps shared-expert slices on rotation boundaries" {
         try t.expectEqual(@as(u32, 0), (plan.shared_inter_start | plan.shared_inter_local) % 128);
         try t.expectEqual(@as(u32, 16), plan.n_heads_local);
         try t.expectEqual(@as(u32, 2), plan.o_groups_local);
-        try t.expectEqual(@as(u32, 4), plan.moe_ep_world);
-        try t.expectEqual(@as(u32, 96), plan.n_experts_local);
-        try t.expectEqual(mc.intermediate_size, plan.moe_inter_local);
+        try t.expectEqual(@as(u32, 2), plan.moe_tp_world);
+        try t.expectEqual(@as(u32, 2), plan.moe_ep_world);
+        try t.expectEqual(@as(u32, 192), plan.n_experts_local);
+        try t.expectEqual(@as(u32, 1152), plan.moe_inter_local);
+        try t.expectEqual(@as(u32, @intCast((rank % 2) * 1152)), plan.moe_inter_start);
+        try t.expectEqual(@as(u32, @intCast(rank / 2)), plan.moe_ep_rank);
+        try t.expectEqual(@as(u32, @intCast(rank % 2)), plan.moe_tp_rank);
         covered += width;
     }
     try t.expectEqual(mc.shared_expert_intermediate_size, covered);

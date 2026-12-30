@@ -34,6 +34,7 @@ const prof_mod = @import("../../sched/prof.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 const d1_cal = @import("../d1/calibration.zig");
 const d1_engine = @import("../d1/engine.zig");
+const kv_pager = @import("../../mem/kv_pager.zig");
 
 const C = cfgm.Lfm3Config;
 
@@ -70,6 +71,7 @@ pub const EngineConfig = struct {
     spotlight_head_path: ?[]const u8 = null,
     weights_bytes_override: usize = 0,
     is_d1: bool = false,
+    kv_mode: kv_pager.KvCacheMode = .fp16,
 };
 
 pub const image_token_id: u32 = 125030;
@@ -97,7 +99,7 @@ pub fn estimateArenaVramBytes(cfg: EngineConfig) usize {
     const wb: usize = if (cfg.weights_bytes_override > 0) cfg.weights_bytes_override else weights_budget;
     const d1_bytes: usize = if (cfg.is_d1) @as(usize, cfg.max_chunk) * 4 + 256 else 0;
     return vis + d1_bytes + wb + runner.Runner.bytes(cfg.max_chunk, @intCast(cfg.max_active_seqs)) + @as(usize, cfg.max_chunk) * C.hidden * 2 +
-        cfg.max_active_seqs * (runner.SeqState.bytes(cfg.max_seq_len) + snapCap(cfg) * runner.SeqState.conv_bytes + 1280) + 4 * 1024 * 1024;
+        cfg.max_active_seqs * (runner.SeqState.bytesForMode(cfg.max_seq_len, cfg.kv_mode) + snapCap(cfg) * runner.SeqState.conv_bytes + 1280) + 4 * 1024 * 1024;
 }
 
 /// Total device VRAM the engine will take: arena allocations plus off-arena GLP steering tensors.
@@ -417,6 +419,8 @@ pub const Lfm3Engine = struct {
             const w = try loader_mod.loadBackboneWeightsFromFitq2(allocator, io, device, &eng.arena, pack_path);
             eng.rn = try runner.Runner.init(allocator, device, q, sig, k, w, &eng.arena, cfg.max_chunk, @intCast(cfg.max_active_seqs));
             rn_ready = true;
+            if (kv_pager.isHi2Kv(cfg.kv_mode) and (cfg.is_d1 or eng.model_cfg.is_d1)) return error.UnsupportedHi2KvD1;
+            try eng.rn.setKvMode(cfg.kv_mode);
             eng.rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
             if (cfg.lm_head_i8) try eng.rn.setLmHeadI8(true);
             if (cfg.steer_file) |sf| {
@@ -436,6 +440,8 @@ pub const Lfm3Engine = struct {
             const w = try loader_mod.loadBackboneWeights(allocator, device, &eng.arena, &pack);
             eng.rn = try runner.Runner.init(allocator, device, q, sig, k, w, &eng.arena, cfg.max_chunk, @intCast(cfg.max_active_seqs));
             rn_ready = true;
+            if (kv_pager.isHi2Kv(cfg.kv_mode) and (cfg.is_d1 or eng.model_cfg.is_d1)) return error.UnsupportedHi2KvD1;
+            try eng.rn.setKvMode(cfg.kv_mode);
             eng.rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
             if (cfg.lm_head_i8) try eng.rn.setLmHeadI8(true);
             if (cfg.steer_file) |sf| {
@@ -474,7 +480,7 @@ pub const Lfm3Engine = struct {
         eng.slots = try allocator.alloc(Slot, cfg.max_active_seqs);
         errdefer allocator.free(eng.slots);
         for (eng.slots) |*sl| {
-            sl.* = .{ .state = try runner.SeqState.init(allocator, device, &eng.arena, cfg.max_seq_len) };
+            sl.* = .{ .state = try runner.SeqState.initForMode(allocator, device, &eng.arena, cfg.max_seq_len, cfg.kv_mode) };
             if (eng.speech != null) sl.fb = try eng.arena.alloc(C.hidden * 2, 256);
             if (eng.vision != null or eng.audio != null) sl.img_emb = try eng.arena.alloc(img_emb_bytes, 256);
             sl.snap = try eng.arena.alloc(snapCap(cfg) * runner.SeqState.conv_bytes, 256);
@@ -922,17 +928,25 @@ pub const Lfm3Engine = struct {
     fn copyKvPrefix(self: *Lfm3Engine, dst_sl: *const Slot, src_sl: *const Slot, tokens: u32, snap_k: usize, snap_idx: usize) !void {
         const dst = &dst_sl.state;
         const src = &src_sl.state;
-        const n_full = runner.SeqState.kvPrefixBytes(tokens);
+        const n_full_k = runner.SeqState.kvPrefixBytesK(tokens, self.cfg.kv_mode);
+        const n_full_v = runner.SeqState.kvPrefixBytesV(tokens, self.cfg.kv_mode);
         const swa_cap: u32 = @intCast(runner.SeqState.swa_ring_pages * runner.page_size);
-        const n_swa = runner.SeqState.kvPrefixBytes(@min(tokens, swa_cap));
+        const swa_toks = @min(tokens, swa_cap);
+        const n_swa_k = runner.SeqState.kvPrefixBytesK(swa_toks, self.cfg.kv_mode);
+        const n_swa_v = runner.SeqState.kvPrefixBytesV(swa_toks, self.cfg.kv_mode);
         var descs: [32]abi.Hix2BlitDesc = undefined;
         var nd: usize = 0;
         for (0..C.layers) |li| {
             if (src.k_cache[li] == 0) continue;
-            const n = if (C.kinds[li] == .sliding_attn) n_swa else n_full;
-            descs[nd] = .{ .dst_va = dst.k_cache[li], .src_va = src.k_cache[li], .nbytes = n, .flags = 0 };
+            const nk = if (C.kinds[li] == .sliding_attn) n_swa_k else n_full_k;
+            const nv = if (C.kinds[li] == .sliding_attn) n_swa_v else n_full_v;
+            descs[nd] = .{ .dst_va = dst.k_cache[li], .src_va = src.k_cache[li], .nbytes = nk, .flags = 0 };
             nd += 1;
-            descs[nd] = .{ .dst_va = dst.v_cache[li], .src_va = src.v_cache[li], .nbytes = n, .flags = 0 };
+            descs[nd] = .{ .dst_va = dst.v_cache[li], .src_va = src.v_cache[li], .nbytes = nv, .flags = 0 };
+            nd += 1;
+        }
+        if (src.rkv_side_all.size > 0) {
+            descs[nd] = .{ .dst_va = dst.rkv_side_all.va, .src_va = src.rkv_side_all.va, .nbytes = src.rkv_side_all.size, .flags = 0 };
             nd += 1;
         }
         if (snap_k > 0) {
@@ -1977,11 +1991,11 @@ pub const Lfm3Engine = struct {
 
     pub fn syncProfMem(self: *Lfm3Engine) void {
         const p = self.prof orelse return;
-        const kv_tot: u64 = self.slots.len * runner.SeqState.bytes(self.cfg.max_seq_len);
+        const kv_tot: u64 = self.slots.len * runner.SeqState.bytesForMode(self.cfg.max_seq_len, self.cfg.kv_mode);
         const scratch_tot: u64 = runner.Runner.bytes(self.cfg.max_chunk, @intCast(self.cfg.max_active_seqs));
         var kv_used_bytes: u64 = 0;
         for (self.slots) |sl| {
-            if (sl.in_use) kv_used_bytes += runner.SeqState.bytes(self.cfg.max_seq_len);
+            if (sl.in_use) kv_used_bytes += runner.SeqState.bytesForMode(self.cfg.max_seq_len, self.cfg.kv_mode);
         }
         p.updateMem(.{
             .vram_weights_bytes = self.arena.offset -| kv_tot -| scratch_tot,

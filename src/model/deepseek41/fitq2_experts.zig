@@ -210,6 +210,29 @@ pub fn hotLoanSlots(rank: usize) u32 {
     return if (rankCacheEnabled() and (rank == 1 or rank == 2)) 3 else 2;
 }
 
+/// Dynamically expands `hot_slots` from `base_hot` (8) up to `HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS` (24)
+/// strictly inside the available dual-bank decode budget `2 * loan_slots - stage_slots`
+/// so larger prefill banks cache up to 960 hot experts/rank without overflowing LoanCache.
+pub fn effectiveHotLoanSlots(loan_slots: usize, layers: usize, stage_slots: usize, base_hot: u32) u32 {
+    if (layers == 0 or base_hot == 0) return 0;
+    const total_slots = loan_slots *| 2;
+    if (total_slots <= stage_slots) return 0;
+    const max_fit: usize = (total_slots - stage_slots) / layers;
+    if (max_fit < base_hot) return 0;
+    if (base_hot < legacy_wide_loan_hot_experts) return base_hot;
+    const capped: usize = @min(max_fit, abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
+    return @intCast(capped);
+}
+
+test "effectiveHotLoanSlots expands 8..24 strictly within dual-bank budget" {
+    try std.testing.expectEqual(@as(u32, 8), effectiveHotLoanSlots(168, 40, 16, 8));
+    try std.testing.expectEqual(@as(u32, 12), effectiveHotLoanSlots(248, 40, 16, 8));
+    try std.testing.expectEqual(@as(u32, 16), effectiveHotLoanSlots(328, 40, 16, 8));
+    try std.testing.expectEqual(@as(u32, 24), effectiveHotLoanSlots(500, 40, 16, 8));
+    try std.testing.expectEqual(@as(u32, 2), effectiveHotLoanSlots(168, 40, 16, 2));
+    try std.testing.expectEqual(@as(u32, 0), effectiveHotLoanSlots(100, 40, 16, 8));
+}
+
 fn slotsForLoan(cold: usize, layers: usize) usize {
     // The two prefill banks form one contiguous scratch region during decode.
     // Preserve the existing 8-slot wide-loan budget until Phase C2 opts into wider banks.
@@ -820,7 +843,9 @@ pub const DecodeStage = struct {
     pub fn wouldClobberLoanCache(self: DecodeStage, pairs: u32, loan_slots: usize, layer: u32) bool {
         const cache = self.loan_cache orelse return false;
         if (layer >= cache.layers) return false;
-        const reserved = cache.layers *| hotLoanSlots(0);
+        const base_hot = hotLoanSlots(0);
+        const eff_hot = effectiveHotLoanSlots(loan_slots, cache.layers, default_single_slots, base_hot);
+        const reserved = cache.layers *| (if (eff_hot > 0) eff_hot else base_hot);
         const stage_slots = selectStageSlotsWithReserved(pairs, loan_slots, reserved);
         return stage_slots +| reserved > loan_slots *| 2 and stage_slots > default_single_slots;
     }
@@ -851,7 +876,19 @@ pub const DecodeStage = struct {
     ) !Bank {
         const wide = pairs > max_pairs;
         if (bank.cold_pages_va == 0 or (wide and (pairs > 144 or self.prepare24_kernel == null or !options.adaptive_loan or options.frequency))) return bank;
-        const reserved = if (self.loan_cache) |cache| cache.layers *| hotLoanSlots(bank.ep_rank) else 0;
+        const base_hot = hotLoanSlots(bank.ep_rank);
+        const eff_hot = if (self.loan_cache) |cache|
+            if (bank.loan_cache_layer < cache.layers)
+                effectiveHotLoanSlots(loan.slots, cache.layers, default_single_slots, base_hot)
+            else
+                0
+        else
+            0;
+        const n_hot: u32 = if (bank.packed_loan) |item| item.hot else if (eff_hot > 0) eff_hot else base_hot;
+        const reserved = if (self.loan_cache) |cache|
+            if (bank.loan_cache_layer < cache.layers) cache.layers *| n_hot else 0
+        else
+            0;
         var args: abi.Hix2Ds41Fitq2DecodeStageArgs = .{
             .routes_va = eids_va,
             .pages_va = bank.cold_pages_va,
@@ -866,7 +903,6 @@ pub const DecodeStage = struct {
             .stage_slots = if (util.env.fitq2_preset.active == .off) selectStageSlotsWithReserved(pairs, loan.slots, reserved) else @intCast(@min(decodeStageSlots(), loan.slots)),
             .slot_bytes = @intCast(loan.slot_bytes),
         };
-        const n_hot = if (bank.packed_loan) |item| item.hot else hotLoanSlots(bank.ep_rank);
         if (bank.packed_loan) |item| {
             if (args.stage_slots != 16 or !PackedLoan.validWidth(n_hot) or item.slots != loan.slots or
                 item.stride > loan.slot_bytes or item.base < args.stage_slots or
@@ -876,7 +912,9 @@ pub const DecodeStage = struct {
             args.slot_bytes = item.stride;
         }
         const use_cache = if (self.loan_cache) |cache|
-            bank.loan_cache_layer < cache.layers and (bank.packed_loan != null or args.stage_slots + cache.layers * n_hot <= 2 * loan.slots)
+            bank.loan_cache_layer < cache.layers and
+                bank.n_experts_local <= cache.tag_stride - abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS and
+                (bank.packed_loan != null or (eff_hot > 0 and args.stage_slots + cache.layers * n_hot <= 2 * loan.slots))
         else
             false;
         if (wide and !use_cache) return bank;

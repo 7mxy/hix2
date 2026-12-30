@@ -12,8 +12,11 @@ Set MODEL to the FITQ2 directory and DRAFT to the matching DSpark companion dire
 export HIX2_DS41_FITQ2_EXPERT_ORDER="$PWD/examples/ds41-v620-tp4/free64-order.json"
 export HIX2_DS41_FITQ2_LAYER_SLOTS="$PWD/examples/ds41-v620-tp4/counts-24.json"
 ./zig-out/bin/hix2 serve "$MODEL" --offline --mtp-model "$DRAFT" \
-  --hsaco-dir ./zig-out/hsaco --preset ds41-fitq2-v620-tp4
+  --hsaco-dir ./zig-out/hsaco --preset ds41-fitq2-v620-tp4 \
+  --prefill-span 1 --no-expert-profile-save
 ```
+
+The example disables layer batching to preserve the placement budget. It also disables automatic expert profile loading and saving so that a profile from an earlier session cannot supersede the example order. Rebuild the GPU modules after updating the TI8 all-reduce kernel.
 
 The example files contain only integer arrays. The first is a permutation of the 384 expert IDs for each of 40 layers. The second contains 40 resident slot counts for each of four ranks. These counts depend on the checkpoint, expert order and memory budget. Supply both to reproduce the example placement. Omit both to let the loader plan placement. The preset reads these two files directly. The upstream `--expert-profile` and `--expert-profile-save` options use a different format. Leave them unset to reproduce this placement.
 

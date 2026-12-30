@@ -394,7 +394,7 @@ __device__ __forceinline__ void qwen4_v7_store_wmma_epilogue(
 // Single-wave 16-row x 16-token WMMA_i8 fast path for aligned AoS PLAIN8 (cid=23, blk_k=0).
 // Matches hi2_v7.hip::v7_gemv_plain8_wmma_m16_sk8_impl layout 1:1 (16x16x16 = 1 WMMA per kt!).
 // Guarded by kTargetArch.has_wmma_i8 (zero raw arch #ifdef; compiles out on RDNA1/2).
-template <uint32_t MaxM, bool IdentityRows>
+template <uint32_t MaxM, bool IdentityRows, bool AllowLds = false>
 __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
     G_CPTR(Hix2Hi2V7Desc) desc,
     uint32_t rt,
@@ -415,7 +415,9 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
     uint32_t sk_splits,
     float* partial_out,
     uint64_t x_raw_va,
-    uint32_t x_raw_div) {
+    uint32_t x_raw_div,
+    const uint4* lds_x_buf = nullptr,
+    uint32_t staged_kt = 0u) {
     if constexpr (hix2_kir::kTargetArch.has_wmma_i8) {
         using i32x4 = int __attribute__((ext_vector_type(4)));
         using i32x8 = int __attribute__((ext_vector_type(8)));
@@ -462,15 +464,30 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
                 w_off += tile_stride_u4;
             }
 #else
-            #pragma unroll 1
-            for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
-                const uint4 xv_c = X[x_base_u4 + kt];
-                const hix2_kir::kir_u32x4 wv_c = hix2_kir::kir_load_u32x4_slc(W + w_off);
-                acc = hix2_kir::kir_wmma_i32_s8(
-                    i32x4{static_cast<int>(xv_c.x), static_cast<int>(xv_c.y), static_cast<int>(xv_c.z), static_cast<int>(xv_c.w)},
-                    i32x4{static_cast<int>(wv_c[0]), static_cast<int>(wv_c[1]), static_cast<int>(wv_c[2]), static_cast<int>(wv_c[3])},
-                    acc);
-                w_off += tile_stride_u4;
+            const bool use_lds = AllowLds && (lds_x_buf != nullptr);
+            if (use_lds) {
+                const uint32_t lds_base_u4 = xr_safe * staged_kt;
+                #pragma unroll 1
+                for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
+                    const uint4 xv_c = lds_x_buf[lds_base_u4 + kt];
+                    const hix2_kir::kir_u32x4 wv_c = hix2_kir::kir_load_u32x4_slc(W + w_off);
+                    acc = hix2_kir::kir_wmma_i32_s8(
+                        i32x4{static_cast<int>(xv_c.x), static_cast<int>(xv_c.y), static_cast<int>(xv_c.z), static_cast<int>(xv_c.w)},
+                        i32x4{static_cast<int>(wv_c[0]), static_cast<int>(wv_c[1]), static_cast<int>(wv_c[2]), static_cast<int>(wv_c[3])},
+                        acc);
+                    w_off += tile_stride_u4;
+                }
+            } else {
+                #pragma unroll 1
+                for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
+                    const uint4 xv_c = X[x_base_u4 + kt];
+                    const hix2_kir::kir_u32x4 wv_c = hix2_kir::kir_load_u32x4_slc(W + w_off);
+                    acc = hix2_kir::kir_wmma_i32_s8(
+                        i32x4{static_cast<int>(xv_c.x), static_cast<int>(xv_c.y), static_cast<int>(xv_c.z), static_cast<int>(xv_c.w)},
+                        i32x4{static_cast<int>(wv_c[0]), static_cast<int>(wv_c[1]), static_cast<int>(wv_c[2]), static_cast<int>(wv_c[3])},
+                        acc);
+                    w_off += tile_stride_u4;
+                }
             }
 #endif
         }
@@ -674,7 +691,7 @@ __device__ __forceinline__ void qwen4_v7_dot_loop(
     }
 }
 
-template <uint32_t MaxM, bool IdentityRows>
+template <uint32_t MaxM, bool IdentityRows, bool AllowLds = false>
 __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
     G_CPTR(Hix2Hi2V7Desc) desc,
     uint32_t rt,
@@ -698,7 +715,9 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
     uint32_t sk_splits,
     float* partial_out,
     uint64_t x_raw_va,
-    uint32_t x_raw_div) {
+    uint32_t x_raw_div,
+    const uint4* lds_x_buf = nullptr,
+    uint32_t staged_kt = 0u) {
     const uint32_t k_u32 = k_cols >> 2;
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
     G_CPTR(uint32_t) x_u32_base = reinterpret_cast<G_CPTR(uint32_t)>(x_i8_va);
@@ -815,19 +834,39 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
 #else
         uint32_t x_off = sk_part << 2;
         const uint32_t x_step = sk_splits << 2;
-        #pragma unroll 1
-        for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
-            uint32_t q03 = 0u, q47 = 0u;
-            qwen4_v7_load_decode_pair(desc, codes, is_soa, cid, n_words, kt, rt, n_rt, lane, q03, q47);
-            #pragma unroll
-            for (uint32_t m = 0u; m < MaxM; ++m) {
-                if (m >= m_act) break;
-                const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
-                const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_u32_base + static_cast<size_t>(xr) * k_u32 + x_off + (khalf << 1));
-                acc[m] = hix2_kir::kir_dot4_i8(q03, xv.x, acc[m]);
-                acc[m] = hix2_kir::kir_dot4_i8(q47, xv.y, acc[m]);
+        const bool use_lds = AllowLds && (lds_x_buf != nullptr);
+        const uint32_t* lds_u32 = reinterpret_cast<const uint32_t*>(lds_x_buf);
+        const uint32_t lds_k_u32 = staged_kt << 2;
+        if (use_lds) {
+            #pragma unroll 1
+            for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
+                uint32_t q03 = 0u, q47 = 0u;
+                qwen4_v7_load_decode_pair(desc, codes, is_soa, cid, n_words, kt, rt, n_rt, lane, q03, q47);
+                #pragma unroll
+                for (uint32_t m = 0u; m < MaxM; ++m) {
+                    if (m >= m_act) break;
+                    const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
+                    const uint2 xv = *reinterpret_cast<const uint2*>(lds_u32 + static_cast<size_t>(xr) * lds_k_u32 + x_off + (khalf << 1));
+                    acc[m] = hix2_kir::kir_dot4_i8(q03, xv.x, acc[m]);
+                    acc[m] = hix2_kir::kir_dot4_i8(q47, xv.y, acc[m]);
+                }
+                x_off += x_step;
             }
-            x_off += x_step;
+        } else {
+            #pragma unroll 1
+            for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
+                uint32_t q03 = 0u, q47 = 0u;
+                qwen4_v7_load_decode_pair(desc, codes, is_soa, cid, n_words, kt, rt, n_rt, lane, q03, q47);
+                #pragma unroll
+                for (uint32_t m = 0u; m < MaxM; ++m) {
+                    if (m >= m_act) break;
+                    const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
+                    const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_u32_base + static_cast<size_t>(xr) * k_u32 + x_off + (khalf << 1));
+                    acc[m] = hix2_kir::kir_dot4_i8(q03, xv.x, acc[m]);
+                    acc[m] = hix2_kir::kir_dot4_i8(q47, xv.y, acc[m]);
+                }
+                x_off += x_step;
+            }
         }
 #endif
     } else {
@@ -883,7 +922,7 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
 // Lane mapping matches hi2_v7.hip: row_in = lane >> 1 (0..15), khalf = lane & 1 (0..1).
 // When partial_out != nullptr, wave writes float[MaxM][32] partials (unscaled by row_scale)
 // into partial_out[m * 32 + row_in] (caller handles __syncthreads() + row_scale epilogue).
-template <uint32_t MaxM, bool IdentityRows>
+template <uint32_t MaxM, bool IdentityRows, bool AllowLds = false>
 __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
     G_CPTR(Hix2Hi2V7Desc) desc,
     uint32_t rt,
@@ -901,7 +940,9 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
     uint32_t sk_splits = 1u,
     float* partial_out = nullptr,
     uint64_t x_raw_va = 0ull,
-    uint32_t x_raw_div = 1u) {
+    uint32_t x_raw_div = 1u,
+    const uint4* lds_x_buf = nullptr,
+    uint32_t staged_kt = 0u) {
     const uint32_t n_rt = hix2_readfirst_u32(desc->r_total) >> 4;
     if (rt >= n_rt || m_act == 0u) return;
     const uint32_t k_cols = hix2_readfirst_u32(desc->k_cols);
@@ -913,10 +954,11 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
     if constexpr (hix2_kir::kTargetArch.has_wmma_i8) {
         if (!is_soa && hix2_readfirst_u32(desc->blk_k) == 0u) {
             if (cid == HIX2_HI2V7_CID_PLAIN8 && ((hix2_readfirst_u32(static_cast<uint32_t>(desc->codes_va)) & 15u) == 0u)) {
-                qwen4_v7_plain8_aos_wmma_wave<MaxM, IdentityRows>(
+                qwen4_v7_plain8_aos_wmma_wave<MaxM, IdentityRows, AllowLds>(
                     desc, rt, n_rt, n_kt, k_cols, m_act, xrp, orp,
                     x_i8_va, x_sc_va, out_va, out_stride, out_off, out_f32,
-                    lane, sk_part, sk_splits, partial_out, x_raw_va, x_raw_div);
+                    lane, sk_part, sk_splits, partial_out, x_raw_va, x_raw_div,
+                    lds_x_buf, staged_kt);
                 return;
             }
 #if defined(HIX2_QWEN4_HI2V7_VERIFY_MOE)
@@ -949,20 +991,59 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
         }
     }
 
-    qwen4_hi2v7_gemm_wave_m_fallback<MaxM, IdentityRows>(
+    qwen4_hi2v7_gemm_wave_m_fallback<MaxM, IdentityRows, AllowLds>(
         desc, rt, n_rt, n_kt, k_cols, cid, n_words, is_soa, m_act, xrp, orp,
         x_i8_va, x_sc_va, out_va, out_stride, out_off, out_f32,
-        lane, sk_part, sk_splits, partial_out, x_raw_va, x_raw_div);
+        lane, sk_part, sk_splits, partial_out, x_raw_va, x_raw_div,
+        lds_x_buf, staged_kt);
 }
 
-template <uint32_t MaxM, bool IdentityRows, typename Fn>
+template <typename Fn>
+__device__ __forceinline__ bool qwen4_hi2v7_try_stage_x_lds(
+    uint32_t tot_tasks,
+    uint32_t wave,
+    uint32_t lane,
+    uint4* lds_x_buf,
+    uint32_t lds_x_cap_u4,
+    bool uniform_x_i8,
+    Fn&& resolve_m_task,
+    uint32_t& out_kt) {
+    out_kt = 0u;
+    if (!uniform_x_i8 || lds_x_buf == nullptr || tot_tasks == 0u) return false;
+    uint64_t d0 = 0ull, xi0 = 0ull, xs0 = 0ull, ov0 = 0ull, oo0 = 0ull, xr0 = 0ull, or0 = 0ull;
+    uint32_t os0 = 0u, b0 = 0u, m0 = 0u;
+    bool f0 = false;
+    resolve_m_task(0u, d0, xi0, xs0, ov0, os0, oo0, f0, b0, m0, xr0, or0);
+    const uint32_t kt0 = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d0)->k_cols >> 4;
+    const uint32_t tot_x4 = m0 * kt0;
+    if (xi0 == 0ull || kt0 == 0u || tot_x4 > lds_x_cap_u4) return false;
+    G_CPTR(uint4) src_x4 = reinterpret_cast<G_CPTR(uint4)>(xi0);
+    const uint32_t tid = wave * 32u + lane;
+    for (uint32_t i = tid; i < tot_x4; i += static_cast<uint32_t>(kQwen4MegaWaves) * 32u) {
+        lds_x_buf[i] = src_x4[i];
+    }
+    __syncthreads();
+    out_kt = kt0;
+    return true;
+}
+
+template <uint32_t MaxM, bool IdentityRows, bool AllowLds = false, typename Fn>
 __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_dispatch(
     uint32_t tot_rt,
     uint32_t cta,
     uint32_t mega_ctas,
     uint32_t wave,
     uint32_t lane,
-    Fn&& resolve_m_task) {
+    Fn&& resolve_m_task,
+    uint4* lds_x_buf = nullptr,
+    uint32_t lds_x_cap_u4 = 0u,
+    bool uniform_x_i8 = false) {
+    constexpr bool kDoLds = IdentityRows && AllowLds && (MaxM <= 6u);
+    uint32_t out_kt = 0u;
+    const bool use_staged_x = kDoLds && qwen4_hi2v7_try_stage_x_lds(
+        tot_rt, wave, lane, lds_x_buf, lds_x_cap_u4, uniform_x_i8, resolve_m_task, out_kt);
+    const uint4* const use_lds = (kDoLds && use_staged_x) ? lds_x_buf : nullptr;
+    const uint32_t staged_kt = (kDoLds && use_staged_x) ? out_kt : 0u;
     const uint32_t total_waves = mega_ctas * static_cast<uint32_t>(kQwen4MegaWaves);
     const uint32_t g_wave = cta * static_cast<uint32_t>(kQwen4MegaWaves) + wave;
     #pragma unroll 1
@@ -972,13 +1053,15 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_dispatch(
         bool f32 = false;
         resolve_m_task(rt, d_va, xi8, xsc, ova, ostride, ooff, f32, blk, m_act, xrp, orp);
         G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
-        qwen4_hi2v7_gemm_wave_m<MaxM, IdentityRows>(
-            desc, blk, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane);
+        qwen4_hi2v7_gemm_wave_m<MaxM, IdentityRows, kDoLds>(
+            desc, blk, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
+            0u, 1u, nullptr, 0ull, 1u, use_lds, staged_kt);
     }
 }
 
 // Split-K=StaticSplits (2 or 4) wave dispatch for small dense HI2 v7 projections.
 // Uses tile_f32[wave][m][0..15] inside smem.sk.v6_non_soa.tile_f32 (already 8 * MaxM * 32 floats!).
+// Optionally stages quantized activations into smem.sk.v6_non_soa.x_i8 (0 extra LDS bytes).
 template <uint32_t MaxM, bool IdentityRows, uint32_t StaticSplits = 4u, typename Fn>
 __device__ __forceinline__ void qwen4_hi2v7_gemm_sk_slice_dispatch(
     float (*tile_f32)[MaxM][32],
@@ -987,8 +1070,17 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_sk_slice_dispatch(
     uint32_t mega_ctas,
     uint32_t wave,
     uint32_t lane,
-    Fn&& resolve_m_task) {
+    Fn&& resolve_m_task,
+    uint4* lds_x_buf = nullptr,
+    uint32_t lds_x_cap_u4 = 0u,
+    bool uniform_x_i8 = false) {
     static_assert(StaticSplits == 2u || StaticSplits == 4u, "StaticSplits must be 2 or 4");
+    constexpr bool kAllowSkLds = IdentityRows && (MaxM <= 6u);
+    uint32_t out_kt = 0u;
+    const bool use_staged_x = kAllowSkLds && qwen4_hi2v7_try_stage_x_lds(
+        tot_rt, wave, lane, lds_x_buf, lds_x_cap_u4, uniform_x_i8, resolve_m_task, out_kt);
+    const uint4* const use_lds = (kAllowSkLds && use_staged_x) ? lds_x_buf : nullptr;
+    const uint32_t staged_kt = (kAllowSkLds && use_staged_x) ? out_kt : 0u;
     constexpr uint32_t kShift = (StaticSplits == 4u) ? 2u : 1u;
     constexpr uint32_t kTasksPerCta = static_cast<uint32_t>(kQwen4MegaWaves) / StaticSplits;
     constexpr uint32_t kPackBits = (MaxM > 6u) ? 8u : 10u;
@@ -1008,9 +1100,9 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_sk_slice_dispatch(
             bool f32 = false;
             resolve_m_task(unit, d_va, xi8, xsc, ova, ostride, ooff, f32, blk, m_act, xrp, orp);
             G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
-            qwen4_hi2v7_gemm_wave_m<MaxM, IdentityRows>(
+            qwen4_hi2v7_gemm_wave_m<MaxM, IdentityRows, kAllowSkLds>(
                 desc, blk, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
-                sk_part, StaticSplits, &tile_f32[wave][0][0]);
+                sk_part, StaticSplits, &tile_f32[wave][0][0], 0ull, 1u, use_lds, staged_kt);
         }
         __syncthreads();
         if (active && sk_part == 0u && lane < 16u) {

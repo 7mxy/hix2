@@ -9590,24 +9590,37 @@ __device__ __forceinline__ void qwen4_megakernel_body(
 #endif
                     } else if constexpr (IS_HI2V7) {
 #if defined(HIX2_QWEN4_HI2V7_VERIFY)
+                        constexpr uint32_t kHi2v7SliceLdsCapU4 = static_cast<uint32_t>(sizeof(smem.sk.v6_non_soa.x_i8) / sizeof(uint4));
+                        uint4* const kHi2v7SliceLdsBuf = smem.sk.v6_non_soa.x_i8;
+                        const uint32_t hi2v7_site = uniform_u32(s_loop.v6.site);
+                        G_CPTR(StateT) hi2v7_st = uniform_st_t<true>(state_va);
+                        const bool hi2v7_unif_x = (hi2v7_site == 2u || hi2v7_site == 5u) ||
+                            (hi2v7_site == 0u && uniform_u64(s_loop.v6.va0) == hi2v7_st->x_i8_va) ||
+                            (hi2v7_site == 1u && uniform_u64(s_loop.v6.va0) == hi2v7_st->x_i8_va && uniform_u64(s_loop.v6.va2) == hi2v7_st->x_i8_va);
                         if constexpr (SplitSlice && SliceKind == kSliceGdn) {
-                            if (uniform_u32(s_loop.v6.site) == 0u || uniform_u32(s_loop.v6.site) == 2u) {
+                            if (hi2v7_site == 0u || hi2v7_site == 2u) {
                                 qwen4_hi2v7_gemm_sk_slice_dispatch<kBodyMaxM, true, 4u>(
-                                    smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+                                    smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task,
+                                    kHi2v7SliceLdsBuf, kHi2v7SliceLdsCapU4, hi2v7_unif_x);
                             } else {
-                                qwen4_hi2v7_gemm_wave_m_dispatch<kBodyMaxM, true>(
+                                qwen4_hi2v7_gemm_wave_m_dispatch<kBodyMaxM, true, false>(
                                     tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
                             }
                         } else if constexpr (SplitSlice && SliceKind == kSliceQsa) {
-                            if (uniform_u32(s_loop.v6.site) == 1u || uniform_u32(s_loop.v6.site) == 2u) {
+                            if (hi2v7_site == 1u || hi2v7_site == 2u) {
                                 qwen4_hi2v7_gemm_sk_slice_dispatch<kBodyMaxM, true, 4u>(
-                                    smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+                                    smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task,
+                                    kHi2v7SliceLdsBuf, kHi2v7SliceLdsCapU4, hi2v7_unif_x);
                             } else {
-                                qwen4_hi2v7_gemm_wave_m_dispatch<kBodyMaxM, true>(
+                                qwen4_hi2v7_gemm_wave_m_dispatch<kBodyMaxM, true, false>(
                                     tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
                             }
+                        } else if constexpr (SplitSlice) {
+                            qwen4_hi2v7_gemm_wave_m_dispatch<kBodyMaxM, true, true>(
+                                tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task,
+                                kHi2v7SliceLdsBuf, kHi2v7SliceLdsCapU4, hi2v7_unif_x);
                         } else {
-                            qwen4_hi2v7_gemm_wave_m_dispatch<kBodyMaxM, true>(
+                            qwen4_hi2v7_gemm_wave_m_dispatch<kBodyMaxM, true, false>(
                                 tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
                         }
 #endif

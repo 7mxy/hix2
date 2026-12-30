@@ -2067,6 +2067,7 @@ kernel void hix2_qwen4_hc_up_gate_mix_copy_s_i8_quant_a8_blk128_f16(
             reinterpret_cast<device atomic_uint*>(args.out_va) + ((col_base + k0) >> 1),
             as_type<uint32_t>(half2(half(s0), half(s1))),
             memory_order_relaxed);
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (c == 0u) {
@@ -2331,6 +2332,125 @@ static inline void hix2_qwen4_hc_up_i8_u4_impl(
         for (uint t = 0u; t < MVal; ++t) {
             reinterpret_cast<device half*>(a.out_va)[uint64_t(t) * H + col] = half(o[t] * a.inv_hc);
         }
+    }
+}
+
+// Fused M=2..8 INT8 HC up_gate_mix + parallel-FWHT128 int8 quant (MOD=4 coherent atomic_uint*).
+// Grid: (H/32, 1, 1) = 64 TGs @ H=2048 (1 TG/core on M5U), Threadgroup: (512, 1, 1).
+// Eliminates 80 dispatches + 80 MTL4 barriers per decode/verify step (7/7 wins 1.071x-1.183x,
+// M=5 +104.1 us, di8=0, dsc=0.00e+00 on M5U).
+struct Hix2Qwen4HcUpI8QuantMArgs {
+    uint64_t hc_u_va;
+    uint64_t up_i8_va;
+    uint64_t up_sc_va;
+    uint64_t s_hat_va;
+    uint64_t out_va;
+    uint64_t sign_in_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t out_sum_va;
+    uint64_t ctr_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    float inv_hc;
+};
+
+template <uint32_t MVal, uint32_t ColsPerTg, uint32_t Mod>
+static inline void hix2_qwen4_hc_up_i8_32c_quant_a8_par_impl(
+    constant Hix2Qwen4HcUpI8QuantMArgs& a,
+    uint3 bg,
+    uint tid,
+    threadgroup uint32_t& s_last) {
+    const uint H = a.hidden_size;
+    const uint k_blk = H >> 7;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint half_l = lane & 15u;
+    const uint sub = lane >> 4;
+    const uint col = bg.x * ColsPerTg + wave * 2u + sub;
+    if (col < H) {
+        const device uint4* wb = reinterpret_cast<const device uint4*>(a.up_i8_va);
+        const device float* scb = reinterpret_cast<const device float*>(a.up_sc_va);
+        const device uint16_t* shb = reinterpret_cast<const device uint16_t*>(a.s_hat_va);
+        float o[MVal];
+        #pragma unroll
+        for (uint t = 0u; t < MVal; ++t) o[t] = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            const uint64_t row = uint64_t(c * H + col);
+            const uint4 wv = wb[row * 16u + half_l];
+            const half4 w0 = half4(as_type<char4>(wv.x));
+            const half4 w1 = half4(as_type<char4>(wv.y));
+            const half4 w2 = half4(as_type<char4>(wv.z));
+            const half4 w3 = half4(as_type<char4>(wv.w));
+            const float sc = scb[row];
+            #pragma unroll
+            for (uint t = 0u; t < MVal; ++t) {
+                const device uint4* up = reinterpret_cast<const device uint4*>(a.hc_u_va + uint64_t(t) * 512ull);
+                float d = hix2_dot_u4_h4_i8_2(up[half_l * 2u], up[half_l * 2u + 1u], w0, w1, w2, w3, 0.0f);
+                d += simd_shuffle_xor(d, 8u);
+                d += simd_shuffle_xor(d, 4u);
+                d += simd_shuffle_xor(d, 2u);
+                d += simd_shuffle_xor(d, 1u);
+                o[t] = fma(1.0f / (1.0f + exp(-d * sc)), float(as_type<half>(shb[uint64_t(t) * 4u * H + uint64_t(c) * H + col])), o[t]);
+            }
+        }
+        #pragma unroll
+        for (uint t = 0u; t < MVal; ++t) {
+            const float v_me = o[t] * a.inv_hc;
+            const float v_hi = simd_shuffle_down(v_me, 16u);
+            if (lane == 0u) {
+                atomic_store_explicit(
+                    reinterpret_cast<device atomic_uint*>(a.out_va) + ((uint64_t(t) * H + col) >> 1),
+                    as_type<uint32_t>(half2(half(v_me), half(v_hi))),
+                    memory_order_relaxed);
+            }
+        }
+        if (lane == 0u) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint32_t kb = (bg.x * ColsPerTg) >> 7;
+    if (tid == 0u) {
+        const uint32_t old = atomic_fetch_add_explicit(
+            reinterpret_cast<device atomic_uint*>(a.ctr_va) + kb, 1u, memory_order_relaxed);
+        const uint32_t last = (((old + 1u) & (Mod - 1u)) == 0u) ? 1u : 0u;
+        if (last) atomic_store_explicit(reinterpret_cast<device atomic_uint*>(a.ctr_va) + kb, 0u, memory_order_relaxed);
+        s_last = last;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s_last != 0u && wave < MVal) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        device atomic_uint* o_u32 = reinterpret_cast<device atomic_uint*>(a.out_va) + ((uint64_t(wave) * H + kb * 128u + lane * 4u) >> 1);
+        const half2 h0 = as_type<half2>(atomic_load_explicit(o_u32 + 0u, memory_order_relaxed));
+        const half2 h1 = as_type<half2>(atomic_load_explicit(o_u32 + 1u, memory_order_relaxed));
+        float v[4] = {float(h0.x), float(h0.y), float(h1.x), float(h1.y)};
+        hix2_metal::kir_metal_fitq2_fwht128_quant_wave(
+            v,
+            (a.sign_in_va != 0ull) ? reinterpret_cast<device const uint32_t*>(a.sign_in_va) : nullptr,
+            reinterpret_cast<device uint32_t*>(a.out_i8_va) + uint64_t(wave) * (H >> 2),
+            reinterpret_cast<device float*>(a.out_sc_va) + uint64_t(wave) * k_blk,
+            reinterpret_cast<device int32_t*>(a.out_sum_va) + uint64_t(wave) * k_blk,
+            kb, lane);
+    }
+}
+
+kernel void hix2_qwen4_hc_up_gate_mix_i8_32c_quant_a8_blk128_m_f16(
+    constant Hix2Qwen4HcUpI8QuantMArgs& a [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint32_t s_last;
+    switch (a.m_tokens) {
+        case 2u: hix2_qwen4_hc_up_i8_32c_quant_a8_par_impl<2u, 32u, 4u>(a, bg, tid, s_last); break;
+        case 3u: hix2_qwen4_hc_up_i8_32c_quant_a8_par_impl<3u, 32u, 4u>(a, bg, tid, s_last); break;
+        case 4u: hix2_qwen4_hc_up_i8_32c_quant_a8_par_impl<4u, 32u, 4u>(a, bg, tid, s_last); break;
+        case 5u: hix2_qwen4_hc_up_i8_32c_quant_a8_par_impl<5u, 32u, 4u>(a, bg, tid, s_last); break;
+        case 6u: hix2_qwen4_hc_up_i8_32c_quant_a8_par_impl<6u, 32u, 4u>(a, bg, tid, s_last); break;
+        case 7u: hix2_qwen4_hc_up_i8_32c_quant_a8_par_impl<7u, 32u, 4u>(a, bg, tid, s_last); break;
+        case 8u: hix2_qwen4_hc_up_i8_32c_quant_a8_par_impl<8u, 32u, 4u>(a, bg, tid, s_last); break;
+        default: break;
     }
 }
 

@@ -6246,6 +6246,45 @@ fn submitHcUpGateMixQuantA8M(
         .hc_count = HC,
         .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
     };
+    if (rk.k.hc_up_i8_32c_quant_a8_m != null and
+        up_i8_va != 0 and up_sc_va != 0 and m_tokens >= 2 and m_tokens <= 8 and
+        ((rk.scratch.hc_u.va | up_i8_va | up_sc_va | s_hat_va | out_va) & 15) == 0)
+    {
+        const FusedI8MArgs = extern struct {
+            hc_u_va: u64,
+            up_i8_va: u64,
+            up_sc_va: u64,
+            s_hat_va: u64,
+            out_va: u64,
+            sign_in_va: u64,
+            out_i8_va: u64,
+            out_sc_va: u64,
+            out_sum_va: u64,
+            ctr_va: u64,
+            m_tokens: u32,
+            hidden_size: u32,
+            hc_count: u32,
+            inv_hc: f32,
+        };
+        const fa = FusedI8MArgs{
+            .hc_u_va = rk.scratch.hc_u.va,
+            .up_i8_va = up_i8_va,
+            .up_sc_va = up_sc_va,
+            .s_hat_va = s_hat_va,
+            .out_va = out_va,
+            .sign_in_va = vh.fitq_desc0.sign_in_va,
+            .out_i8_va = rk.scratch.x_i8.va,
+            .out_sc_va = rk.scratch.x_sc.va,
+            .out_sum_va = rk.scratch.x_sum.va,
+            .ctr_va = rk.scratch.fitq2_unrot_ctr.va + hc_ctr_off,
+            .m_tokens = m_tokens,
+            .hidden_size = H,
+            .hc_count = HC,
+            .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.hc_up_i8_32c_quant_a8_m.?, .{ H >> 5, 1, 1 }, .{ 512, 1, 1 }, 0, std.mem.asBytes(&fa), null, q_pipe);
+        return false;
+    }
     if (rk.k.hc_up_i8_1cw_m != null and rk.k.fitq2_quant_a8_wave != null and
         up_i8_va != 0 and up_sc_va != 0 and m_tokens >= 2 and m_tokens <= 8 and
         ((rk.scratch.hc_u.va | up_i8_va | up_sc_va | s_hat_va | out_va) & 15) == 0)

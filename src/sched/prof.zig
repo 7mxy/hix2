@@ -295,6 +295,7 @@ pub const ProfSession = struct {
     mode: ProfMode,
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
+    dev_idx: u32 = 0,
     ring: ProfRing = .{},
 
     // Clock calibration from AMDKFD_IOC_GET_CLOCK_COUNTERS
@@ -323,6 +324,7 @@ pub const ProfSession = struct {
     ktrace_sigs: []hal.Signal = &.{},
     ktrace_entries: []hal.KernelTraceEntry = &.{},
     ktrace_buf: ?hal.KernelTraceBuf = null,
+    ktrace_truncated_steps: u64 = 0,
     kernel_stats: std.ArrayList(KernelStat) = .empty,
 
     // Step & concurrency accumulators
@@ -374,6 +376,16 @@ pub const ProfSession = struct {
         q: hal.QueueHandle,
         mode: ProfMode,
     ) !*ProfSession {
+        return initOnDevice(allocator, device, q, 0, mode);
+    }
+
+    pub fn initOnDevice(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        dev_idx: u32,
+        mode: ProfMode,
+    ) !*ProfSession {
         const self = try allocator.create(ProfSession);
         errdefer allocator.destroy(self);
         self.* = .{
@@ -381,17 +393,18 @@ pub const ProfSession = struct {
             .mode = mode,
             .device = device,
             .q = q,
+            .dev_idx = dev_idx,
         };
 
         device.setQueueProfiling(q, true);
-        if (device.getClockCounters(0)) |ck| {
+        if (device.getClockCounters(dev_idx)) |ck| {
             self.clock_ok = true;
             self.gpu_clock0 = ck.gpu_clock;
             self.sys_clock0 = ck.system_clock;
             if (ck.system_freq > 0) self.sys_freq = ck.system_freq;
         } else |_| {}
 
-        if (device.openSmiEvents(0, KFD_SMI_EVENT_MASK_ALL_SELF)) |fd| {
+        if (device.openSmiEvents(dev_idx, KFD_SMI_EVENT_MASK_ALL_SELF)) |fd| {
             self.smi_fd = fd;
         } else |_| {}
 
@@ -400,11 +413,11 @@ pub const ProfSession = struct {
             const sigs = try allocator.alloc(hal.Signal, n_sigs);
             var inited: usize = 0;
             errdefer {
-                for (0..inited) |i| device.freeSignal(0, sigs[i]);
+                for (0..inited) |i| device.freeSignal(dev_idx, sigs[i]);
                 allocator.free(sigs);
             }
             for (0..n_sigs) |i| {
-                sigs[i] = try device.allocSignal(0);
+                sigs[i] = try device.allocSignal(dev_idx);
                 inited += 1;
             }
             self.phase_sigs = sigs;
@@ -413,11 +426,11 @@ pub const ProfSession = struct {
             const ksigs = try allocator.alloc(hal.Signal, MAX_KTRACE_SIGNALS);
             var kinited: usize = 0;
             errdefer {
-                for (0..kinited) |i| device.freeSignal(0, ksigs[i]);
+                for (0..kinited) |i| device.freeSignal(dev_idx, ksigs[i]);
                 allocator.free(ksigs);
             }
             for (0..MAX_KTRACE_SIGNALS) |i| {
-                ksigs[i] = try device.allocSignal(0);
+                ksigs[i] = try device.allocSignal(dev_idx);
                 kinited += 1;
             }
             errdefer allocator.free(ksigs);
@@ -438,10 +451,10 @@ pub const ProfSession = struct {
             self.smi_fd = -1;
         }
         if (gpu_idle and self.phase_sigs.len > 0) {
-            for (self.phase_sigs) |s| self.device.freeSignal(0, s);
+            for (self.phase_sigs) |s| self.device.freeSignal(self.dev_idx, s);
         }
         if (gpu_idle and self.ktrace_sigs.len > 0) {
-            for (self.ktrace_sigs) |s| self.device.freeSignal(0, s);
+            for (self.ktrace_sigs) |s| self.device.freeSignal(self.dev_idx, s);
         }
         if (self.phase_sigs.len > 0) self.allocator.free(self.phase_sigs);
         if (self.ktrace_sigs.len > 0) self.allocator.free(self.ktrace_sigs);
@@ -693,6 +706,7 @@ pub const ProfSession = struct {
 
         self.mu.lock();
         defer self.mu.unlock();
+        if (n >= kt.entries.len) self.ktrace_truncated_steps += 1;
         for (kt.entries[0..n]) |ent| {
             const ts = self.device.readSignalTs(&ent.sig);
             const dt: u64 = if (ts.start_ts != 0 and ts.end_ts >= ts.start_ts) ts.end_ts - ts.start_ts else 0;
@@ -1016,6 +1030,45 @@ pub const ProfSession = struct {
                 "[PROF-SPEC] steps={d} proposed={d} accepted={d} alpha={d:.3} avg_tok_per_step={d:.2}\n",
                 .{ self.spec_steps_total, self.spec_proposed_total, self.spec_accepted_total, spec_alpha, avg_tps },
             ) catch {};
+        }
+        if (self.mode == .full and self.kernel_stats.items.len > 0) {
+            var total_ticks: u64 = 0;
+            for (self.kernel_stats.items) |ks| total_ticks += ks.gpu_ticks;
+            const ticks_per_us: f64 = @as(f64, @floatFromInt(@max(@as(u64, 1), self.gpu_tick_hz))) / 1.0e6;
+            const total_us: f64 = @as(f64, @floatFromInt(total_ticks)) / ticks_per_us;
+            if (self.ktrace_truncated_steps > 0) {
+                out.print("[PROF-KERNELS] unique={d} total_us={d:.1} truncated_steps={d} (summary partial; cap={d}/step, top 20 by GPU time):\n", .{ self.kernel_stats.items.len, total_us, self.ktrace_truncated_steps, MAX_KTRACE_SIGNALS }) catch {};
+            } else {
+                out.print("[PROF-KERNELS] unique={d} total_us={d:.1} (top 20 by GPU time):\n", .{ self.kernel_stats.items.len, total_us }) catch {};
+            }
+            const n_show = @min(self.kernel_stats.items.len, 20);
+            var picked: [20]usize = @splat(0);
+            for (0..n_show) |rank_i| {
+                var best_idx: ?usize = null;
+                var best_ticks: u64 = 0;
+                for (self.kernel_stats.items, 0..) |ks, ki| {
+                    var seen = false;
+                    for (picked[0..rank_i]) |pi| {
+                        if (pi == ki) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (seen) continue;
+                    if (best_idx == null or ks.gpu_ticks > best_ticks) {
+                        best_idx = ki;
+                        best_ticks = ks.gpu_ticks;
+                    }
+                }
+                if (best_idx) |bi| {
+                    picked[rank_i] = bi;
+                    const ks = self.kernel_stats.items[bi];
+                    const ks_us = @as(f64, @floatFromInt(ks.gpu_ticks)) / ticks_per_us;
+                    const avg_us = if (ks.count > 0) ks_us / @as(f64, @floatFromInt(ks.count)) else 0.0;
+                    const pct = if (total_ticks > 0) @as(f64, @floatFromInt(ks.gpu_ticks)) * 100.0 / @as(f64, @floatFromInt(total_ticks)) else 0.0;
+                    out.print("  {s:44} total_us={d:10.1} calls={d:6} avg_us={d:8.2} pct={d:5.1}%\n", .{ ks.name, ks_us, ks.count, avg_us, pct }) catch {};
+                }
+            }
         }
         out.flush() catch {};
     }

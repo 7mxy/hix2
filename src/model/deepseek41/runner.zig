@@ -13,6 +13,7 @@ const arch_spec = @import("../../gpu/arch_spec.zig");
 const hi2_cache_hint = @import("../../gpu/hi2_cache_hint.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -1949,6 +1950,9 @@ pub const DeepSeek41ActProgRuntime = struct {
     }
 };
 
+pub const PROF_BUCKET_COUNT: usize = 14;
+pub const StepPath = enum(u8) { eager = 0, graph = 1, mega = 2 };
+
 pub const Runner = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1961,6 +1965,11 @@ pub const Runner = struct {
     prof_sys_freq: u64 = 100_000_000,
     prof_ts_sigs: []hal.Signal = &.{},
     prof_ts_buckets: []u8 = &.{},
+    prof_session: ?*prof_mod.ProfSession = null,
+    mega_prof_buf: ?hal.GpuBuf = null,
+    last_step_path: StepPath = .eager,
+    last_engram_host_ms: f64 = 0.0,
+    last_d2h_sync_ms: f64 = 0.0,
     w4a4_prefill: bool = false,
     dlc_bypass_mode: hi2_cache_hint.DlcBypassMode = .auto,
     m1_kernel_override: u8 = 0,
@@ -2849,7 +2858,7 @@ pub const Runner = struct {
             if (prof_ts_buckets.len > 0) allocator.free(prof_ts_buckets);
         }
         if ((prof_phases or prof_prefill) and !is_metal and device.vtable.readSignalTs != null) {
-            const n_ts: usize = @as(usize, mc.num_hidden_layers) * 10 + 16;
+            const n_ts: usize = @as(usize, mc.num_hidden_layers) * PROF_BUCKET_COUNT + 24;
             device.setQueueProfiling(ranks[0].q, true);
             prof_ts_sigs = try allocator.alloc(hal.Signal, n_ts);
             for (prof_ts_sigs) |*s| {
@@ -2858,6 +2867,15 @@ pub const Runner = struct {
             }
             prof_ts_buckets = try allocator.alloc(u8, n_ts);
         }
+        var prof_session: ?*prof_mod.ProfSession = null;
+        errdefer if (prof_session) |ps| ps.deinit(true);
+        if (cli_prof_mode == .full and !is_metal and device.vtable.setQueueKernelTrace != null) {
+            prof_session = prof_mod.ProfSession.initOnDevice(allocator, device, ranks[0].q, dev_indices[0], .full) catch |err| blk_ps: {
+                std.debug.print("[dsv41-prof] warning: failed to init --profile full kernel trace on dev {d}: {s}\n", .{ dev_indices[0], @errorName(err) });
+                break :blk_ps null;
+            };
+        }
+        const mega_prof_buf: ?hal.GpuBuf = null;
         const w4a4_prefill = (!is_metal and util.env.getW4A4Prefill());
         const dlc_bypass_mode: hi2_cache_hint.DlcBypassMode = hi2_cache_hint.parseDlcBypassMode(
             if (std.c.getenv("HIX2_KIR_DLC_BYPASS")) |raw| std.mem.sliceTo(raw, 0) else null,
@@ -2877,6 +2895,9 @@ pub const Runner = struct {
             .prof_sys_freq = prof_sys_freq,
             .prof_ts_sigs = prof_ts_sigs,
             .prof_ts_buckets = prof_ts_buckets,
+            .prof_session = prof_session,
+            .mega_prof_buf = mega_prof_buf,
+            .mega_profile_va = 0,
             .w4a4_prefill = w4a4_prefill,
             .dlc_bypass_mode = dlc_bypass_mode,
             .m1_kernel_override = m1_ov,
@@ -2921,6 +2942,16 @@ pub const Runner = struct {
         for (&self.mega_sessions) |*ms| ms.deinit();
         if (self.eids_host.len > 0) self.allocator.free(self.eids_host);
         if (self.engram_row_ids_host.len > 0) self.allocator.free(self.engram_row_ids_host);
+        if (self.prof_session) |ps| {
+            ps.printSummaryDebug();
+            ps.deinit(true);
+            self.prof_session = null;
+        }
+        if (self.mega_prof_buf) |mb| {
+            self.device.freeMem(mb);
+            self.mega_prof_buf = null;
+            self.mega_profile_va = 0;
+        }
         if (self.prof_ts_sigs.len > 0) {
             const dev0 = self.ranks[0].dev_idx;
             for (self.prof_ts_sigs) |s| self.device.freeSignal(dev0, s);
@@ -7106,9 +7137,9 @@ pub const Runner = struct {
             (self.prof_prefill and (parity_graph == null) and m_tokens >= 16);
         const use_gpu_ts = do_prof and (!self.is_metal and self.device.vtable.readSignalTs != null and self.prof_ts_sigs.len > 1);
         var ts_len: usize = 0;
-        var p_acc: [10]f64 = @splat(0.0);
+        var p_acc: [PROF_BUCKET_COUNT]f64 = @splat(0.0);
         const profTick = struct {
-            fn tick(r: *const Runner, acc: *[10]f64, idx: usize, t_prev: *std.Io.Timestamp, gpu_ts: bool, n_ts: *usize) !void {
+            fn tick(r: *const Runner, acc: *[PROF_BUCKET_COUNT]f64, idx: usize, t_prev: *std.Io.Timestamp, gpu_ts: bool, n_ts: *usize) !void {
                 if (gpu_ts) {
                     if (n_ts.* < r.prof_ts_sigs.len) {
                         const self_mut = @constCast(r);
@@ -7131,6 +7162,11 @@ pub const Runner = struct {
                 t_prev.* = now;
             }
         };
+        const pager_stats_before: ?expert_pager.MoeOffloadStats = if (do_prof) blk_ps: {
+            if (self.ranks[0].w.fitq2_pager) |p| break :blk_ps p.snapshotStats();
+            if (self.ranks[0].w.expert_pager) |p| break :blk_ps p.stats;
+            break :blk_ps null;
+        } else null;
         var t_ph = std.Io.Timestamp.now(self.io, .awake);
         if (do_prof) {
             if (use_gpu_ts) {
@@ -8573,6 +8609,7 @@ pub const Runner = struct {
                         try self.sub(rk, rk.k.router_p1, .{ (ne + 7) / 8, m_tokens, 1 }, .{ 256, 1, 1 }, rt_args);
                         try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
                     }
+                    if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, &ts_len);
 
                     if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 8 and
                         pairs <= fitq2_experts.DecodeStage.max_pairs and lay.experts == .fitq2)
@@ -8897,7 +8934,7 @@ pub const Runner = struct {
             }
 
             // 7. Routed MoE
-            if (do_prof) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, &ts_len);
+            if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph, use_gpu_ts, &ts_len);
             const lay0 = &self.ranks[0].w.layers[li];
             const need_wave_host: bool = switch (lay0.experts) {
                 .hi2v6 => |eb| eb.offloaded,
@@ -9539,6 +9576,7 @@ pub const Runner = struct {
                         }
                     },
                 }
+                if (do_prof) try profTick.tick(self, &p_acc, 9, &t_ph, use_gpu_ts, &ts_len);
             } else if (!need_wave_host) {
                 for (self.ranks, 0..) |*rk, ri| {
                     const lay = &rk.w.layers[li];
@@ -9573,7 +9611,12 @@ pub const Runner = struct {
                         rids_va = try self.filterExpertParallelRoutes(rk, pairs, ne, ep_r, ep_w);
                     }
                     if (manage_cold_stage and fitq2_stage) try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
+                    if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
                     try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs, fitq2_stage, staged_banks[ri]);
+                    if (do_prof and ri == 0) {
+                        const fitq2_pcie_direct = (!fitq2_stage and lay.experts == .fitq2 and (lay.experts.fitq2.host_experts != 0 or lay.experts.fitq2.cold_pages_va != 0));
+                        try profTick.tick(self, &p_acc, if (fitq2_pcie_direct) 10 else 9, &t_ph, use_gpu_ts, &ts_len);
+                    }
                     if (manage_cold_stage and fitq2_stage) try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
                 }
             } else {
@@ -9581,6 +9624,7 @@ pub const Runner = struct {
                 try self.syncAll();
                 try self.ranks[0].scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(self.host_rids[0..pairs]), self.ranks[0].eids_s);
                 try self.ranks[0].scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(self.host_wts[0..pairs]), self.ranks[0].eweights_s);
+                if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
 
                 if (self.ranks.len <= 1) {
                     try self.runRankMoEOffloadWaves(&self.ranks[0], li, m_tokens, tk, h, mc.swiglu_limit, ne, pairs);
@@ -9621,6 +9665,7 @@ pub const Runner = struct {
                         if (worker_errs[ri]) |e| return e;
                     }
                 }
+                if (do_prof) try profTick.tick(self, &p_acc, 10, &t_ph, use_gpu_ts, &ts_len);
             }
 
             const steer_ffn_active = steer_ctx.wantsFfnHook(&self.steer, &self.act_prog, li);
@@ -9640,6 +9685,7 @@ pub const Runner = struct {
                     .res_is_f32 = res_f32,
                     .pad0 = 0,
                 });
+                if (do_prof) try profTick.tick(self, &p_acc, 11, &t_ph, use_gpu_ts, &ts_len);
             } else {
                 const lay0_is_ep: bool = switch (lay0.experts) {
                     .hi2v6 => |eb| eb.is_ep,
@@ -9717,7 +9763,7 @@ pub const Runner = struct {
                     },
                 }
 
-                if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 11, &t_ph, use_gpu_ts, &ts_len);
                 var ffn_ar_mhc_fused = false;
                 if (self.ranks.len > 1) {
                     if (prestaged_ar2) {
@@ -9744,7 +9790,7 @@ pub const Runner = struct {
                 if (steer_ffn_active) {
                     try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .ffn_sub_out, li, m_tokens);
                 }
-                if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 12, &t_ph, use_gpu_ts, &ts_len);
 
                 if (!ffn_ar_mhc_fused) {
                     for (self.ranks, 0..) |*rk, ri| {
@@ -9873,21 +9919,47 @@ pub const Runner = struct {
             }
         }
         if (do_prof) {
-            try profTick.tick(self, &p_acc, 9, &t_ph, use_gpu_ts, &ts_len);
+            try profTick.tick(self, &p_acc, 13, &t_ph, use_gpu_ts, &ts_len);
             if (use_gpu_ts and ts_len > 1) {
                 try self.device.waitSignal(self.ranks[0].q, &self.prof_ts_sigs[ts_len - 1], 60_000_000_000);
                 harvestGpuPhaseSignals(self.device, self.prof_ts_sigs[0..ts_len], self.prof_ts_buckets[0..ts_len], self.prof_sys_freq, &p_acc);
             }
-            const sum_ms = p_acc[0] + p_acc[1] + p_acc[2] + p_acc[3] + p_acc[4] + p_acc[5] + p_acc[6] + p_acc[7] + p_acc[8] + p_acc[9];
-            if (self.prof_prefill and m_tokens >= 16) {
-                std.debug.print(
-                    "[DSV41-PF-PROF m={d} pos={d}] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms ffn_sh={d:.2}ms moe={d:.2}ms ar2={d:.2}ms lm={d:.2}ms | sum={d:.2}ms\n",
-                    .{ m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7], p_acc[8], p_acc[9], sum_ms },
-                );
+            var sum_ms: f64 = 0.0;
+            for (p_acc) |v| sum_ms += v;
+            const tag = if (self.prof_prefill and m_tokens >= 16) "DSV41-PF-PROF" else "DSV41-PROF";
+            const pager_stats_after: ?expert_pager.MoeOffloadStats = blk_pa: {
+                if (self.ranks[0].w.fitq2_pager) |p| break :blk_pa p.snapshotStats();
+                if (self.ranks[0].w.expert_pager) |p| break :blk_pa p.stats;
+                break :blk_pa null;
+            };
+            const n_lay_f: f64 = @floatFromInt(@max(@as(usize, 1), self.ranks[0].w.layers.len));
+            if (pager_stats_before != null and pager_stats_after != null) {
+                const b = pager_stats_before.?;
+                const a = pager_stats_after.?;
+                const d_hits = (a.hits_vram -| b.hits_vram) + (a.dual_stage_resident -| b.dual_stage_resident);
+                const d_cold = (a.misses_h2d -| b.misses_h2d) + (a.dual_stage_staged -| b.dual_stage_staged);
+                const d_tot = d_hits + d_cold;
+                const d_bytes = (a.bytes_h2d -| b.bytes_h2d) + (a.dual_stage_bytes_h2d -| b.dual_stage_bytes_h2d);
+                const hit_pct: f64 = if (d_tot > 0) @as(f64, @floatFromInt(d_hits)) * 100.0 / @as(f64, @floatFromInt(d_tot)) else 0.0;
+                const uniq_cold_l: f64 = @as(f64, @floatFromInt(d_cold)) / n_lay_f;
+                const h2d_mb: f64 = @as(f64, @floatFromInt(d_bytes)) / (1024.0 * 1024.0);
+                const h2d_s: f64 = (p_acc[8] + p_acc[10]) / 1000.0;
+                const h2d_gbps: f64 = if (h2d_s > 1.0e-6) (@as(f64, @floatFromInt(d_bytes)) / 1.0e9) / h2d_s else 0.0;
+                if (d_tot == 0 and p_acc[10] > 0.0) {
+                    std.debug.print(
+                        "[{s} m={d} pos={d} path=eager] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms router={d:.2}ms ffn_sh={d:.2}ms moe_stage_h2d={d:.2}ms moe_res={d:.2}ms moe_cold={d:.2}ms moe_combine={d:.2}ms ar2={d:.2}ms lm={d:.2}ms | sum={d:.2}ms | moe=pcie_direct\n",
+                        .{ tag, m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7], p_acc[8], p_acc[9], p_acc[10], p_acc[11], p_acc[12], p_acc[13], sum_ms },
+                    );
+                } else {
+                    std.debug.print(
+                        "[{s} m={d} pos={d} path=eager] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms router={d:.2}ms ffn_sh={d:.2}ms moe_stage_h2d={d:.2}ms moe_res={d:.2}ms moe_cold={d:.2}ms moe_combine={d:.2}ms ar2={d:.2}ms lm={d:.2}ms | sum={d:.2}ms | moe_hits={d}/{d} ({d:.1}%) uniq_cold/L={d:.1} h2d={d:.1}MB ({d:.2}GB/s)\n",
+                        .{ tag, m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7], p_acc[8], p_acc[9], p_acc[10], p_acc[11], p_acc[12], p_acc[13], sum_ms, d_hits, d_tot, hit_pct, uniq_cold_l, h2d_mb, h2d_gbps },
+                    );
+                }
             } else {
                 std.debug.print(
-                    "[DSV41-PROF m={d} pos={d}] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms ffn_sh={d:.2}ms moe={d:.2}ms ar2={d:.2}ms lm={d:.2}ms | sum={d:.2}ms\n",
-                    .{ m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7], p_acc[8], p_acc[9], sum_ms },
+                    "[{s} m={d} pos={d} path=eager] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms router={d:.2}ms ffn_sh={d:.2}ms moe_stage_h2d={d:.2}ms moe_res={d:.2}ms moe_cold={d:.2}ms moe_combine={d:.2}ms ar2={d:.2}ms lm={d:.2}ms | sum={d:.2}ms | moe=resident\n",
+                    .{ tag, m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7], p_acc[8], p_acc[9], p_acc[10], p_acc[11], p_acc[12], p_acc[13], sum_ms },
                 );
             }
         }
@@ -10263,6 +10335,10 @@ pub const Runner = struct {
         for (self.ranks) |*rk| {
             try self.device.waitSignal(rk.q, rk.sig_ptr, @as(u64, megakernel.MEGA_TIMEOUT_MS + 3000) * 1_000_000);
         }
+        if (self.prof_session) |ps| {
+            ps.endKernelTraceStep(self.ranks[0].dev_idx, true);
+            ps.beginKernelTraceStep();
+        }
         if (e0 < nl) {
             try self.runExternalEngramLayer(e0, m_tokens, engram_buf_idx);
         }
@@ -10274,6 +10350,10 @@ pub const Runner = struct {
             }
             for (self.ranks) |*rk| {
                 try self.device.waitSignal(rk.q, rk.sig_ptr, @as(u64, megakernel.MEGA_TIMEOUT_MS + 3000) * 1_000_000);
+            }
+            if (self.prof_session) |ps| {
+                ps.endKernelTraceStep(self.ranks[0].dev_idx, true);
+                ps.beginKernelTraceStep();
             }
         }
         if (e1 < nl) {
@@ -10378,6 +10458,12 @@ pub const Runner = struct {
             const res = try ms.m1[ri].?.finishStep(rk.q, rk.sig_ptr, seqs[ri]);
             if (res.status != megakernel.STATUS_OK) return error.MegakernelAborted;
             if (ri == 0) res0 = res;
+        }
+        if (self.prof_phases) {
+            std.debug.print(
+                "[DSV41-MEGA-PROF m=1 pos={d} path=mega] unavailable (EnableProfile=false)\n",
+                .{start_pos},
+            );
         }
         self.total_megakernel_steps += 1;
         return res0.preds[0];
@@ -10616,8 +10702,12 @@ pub const Runner = struct {
         }
         if ((self.prof_phases and (tokens.len == 1 or tokens.len >= 256)) or (self.prof_prefill and tokens.len >= 16)) {
             const eng_ms = @as(f64, @floatFromInt(t_eng.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
+            self.last_engram_host_ms = eng_ms;
             std.debug.print("[DSV41-PROF m={d} pos={d}] engram_host={d:.2}ms\n", .{ tokens.len, start_pos, eng_ms });
+        } else {
+            self.last_engram_host_ms = 0.0;
         }
+        self.last_d2h_sync_ms = 0.0;
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
@@ -10628,7 +10718,17 @@ pub const Runner = struct {
                 has_async = false;
                 async_ptr = null;
             }
-            if (try self.tryRunMegaDecodeM1(kv, tokens[0], start_pos, active_buf, true)) |mega_tok| {
+            const ktrace_md = self.prof_session != null;
+            var ktrace_md_done = false;
+            if (ktrace_md) self.prof_session.?.beginKernelTraceStep();
+            errdefer if (ktrace_md and !ktrace_md_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
+            const mega_opt = try self.tryRunMegaDecodeM1(kv, tokens[0], start_pos, active_buf, true);
+            if (ktrace_md) {
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, mega_opt != null);
+                ktrace_md_done = true;
+            }
+            if (mega_opt) |mega_tok| {
+                self.last_step_path = .mega;
                 return mega_tok;
             }
         }
@@ -10636,6 +10736,7 @@ pub const Runner = struct {
         const steer_ctx = try self.prepareSteerUniform(@intCast(tokens.len), req_alpha, !use_graph);
 
         if (use_graph) {
+            self.last_step_path = .graph;
             const gs = self.getOrInitKvGraphSet(kv);
             const dg = &gs.parity[start_pos & 1];
             if (dg.n_ranks == 0) {
@@ -10665,6 +10766,10 @@ pub const Runner = struct {
                 self.patchDecodeGraphSteer(dg, start_pos, steer_ctx);
                 try self.prepareRingResolveForReplay(dg, kv, start_pos);
             }
+            const ktrace_graph = self.prof_session != null;
+            var ktrace_graph_done = false;
+            if (ktrace_graph) self.prof_session.?.beginKernelTraceStep();
+            errdefer if (ktrace_graph and !ktrace_graph_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
             if (self.ranks.len == 1) {
                 try self.replaySegmentedGraphRank(&self.ranks[0], &dg.ranks[0], async_ptr);
                 if (has_async) {
@@ -10684,7 +10789,12 @@ pub const Runner = struct {
                 }
                 if (self.tp_group) |*tp| try tp.checkAbort();
             }
+            if (ktrace_graph) {
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
+                ktrace_graph_done = true;
+            }
         } else {
+            self.last_step_path = .eager;
             if (self.spotlight == null and self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
                 return error.EagerDecodeForbidden;
             }
@@ -10693,11 +10803,15 @@ pub const Runner = struct {
                 self.syncAll() catch {};
                 for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
             };
+            const ktrace_active = self.prof_session != null;
+            if (ktrace_active) self.prof_session.?.beginKernelTraceStep();
+            errdefer if (ktrace_active) self.prof_session.?.endKernelTraceStep(self.ranks[0].dev_idx, false);
             try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, fitq2_stage, steer_ctx, do_cap_resid);
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
             }
+            const t_sync0 = if (self.prof_phases or self.prof_prefill) std.Io.Timestamp.now(self.io, .awake) else undefined;
             if (self.ranks.len == 1) {
                 try self.device.submitBarrier(rk0.q, &.{}, rk0.sig_ptr);
                 if (next_prefetch) |np| {
@@ -10710,6 +10824,10 @@ pub const Runner = struct {
                 }
                 try self.syncAll();
             }
+            if (self.prof_phases or self.prof_prefill) {
+                self.last_d2h_sync_ms = @as(f64, @floatFromInt(t_sync0.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
+            }
+            if (ktrace_active) self.prof_session.?.endKernelTraceStep(self.ranks[0].dev_idx, true);
             if (fitq2_stage) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
             }
@@ -10809,7 +10927,14 @@ pub const Runner = struct {
             for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(0);
         }
 
+        const ktrace_span = self.prof_session != null;
+        var ktrace_layer_open = false;
+        errdefer if (ktrace_span and ktrace_layer_open) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
         for (0..layer_count) |li| {
+            if (ktrace_span) {
+                self.prof_session.?.beginKernelTraceStep();
+                ktrace_layer_open = true;
+            }
             if (fitq2_stage and li + 1 < layer_count) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(li + 1);
             }
@@ -10930,6 +11055,15 @@ pub const Runner = struct {
             if (fitq2_stage) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
             }
+            if (ktrace_span) {
+                if (self.ranks.len == 1) {
+                    try self.syncRank(rk0);
+                } else {
+                    try self.syncAll();
+                }
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
+                ktrace_layer_open = false;
+            }
         }
 
         if (self.ranks.len == 1) {
@@ -11032,34 +11166,58 @@ pub const Runner = struct {
         }
         const rk0 = &self.ranks[0];
         self.cancelPrefetchEngram();
+        const do_prof_b = self.prof_phases or self.prof_prefill;
+        self.last_step_path = .eager;
+        self.last_engram_host_ms = 0.0;
+        self.last_d2h_sync_ms = 0.0;
         const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or (tokens.len >= 2 and self.ranks.len == 1)));
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;
         defer if (has_async) if (async_ptr) |ap| ap.waitIdle();
+        const t_eng_b = if (do_prof_b) std.Io.Timestamp.now(self.io, .awake) else undefined;
         if (can_async_engram) {
             has_async = try self.startEngramAsync(tokens, 0, null, slots, 0, &self.engram_async_slots[0]);
             if (has_async) async_ptr = &self.engram_async_slots[0];
         } else {
             try self.prepareEngram(tokens, 0, null, slots);
         }
+        if (do_prof_b) {
+            self.last_engram_host_ms = @as(f64, @floatFromInt(t_eng_b.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
+        }
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
+        const ktrace_active = self.prof_session != null;
+        var ktrace_harvested = false;
+        if (ktrace_active) self.prof_session.?.beginKernelTraceStep();
+        errdefer if (ktrace_active and !ktrace_harvested) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
         try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, false, steer_ctx, false);
         if (has_async) {
             if (async_ptr) |ap| ap.waitIdle();
             has_async = false;
         }
+        const t_sync_b = if (do_prof_b) std.Io.Timestamp.now(self.io, .awake) else undefined;
         if (self.ranks.len == 1) {
             try self.syncRank(rk0);
         } else {
             try self.syncAll();
         }
+        const t_sync_b_done = if (do_prof_b) std.Io.Timestamp.now(self.io, .awake) else undefined;
+        if (ktrace_active) {
+            self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
+            ktrace_harvested = true;
+        }
+        const t_copy_b0 = if (do_prof_b) std.Io.Timestamp.now(self.io, .awake) else undefined;
         try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_greedy), .{
             .va = rk0.next_tok_s.va,
             .offset = rk0.next_tok_s.offset,
             .size = tokens.len * 4,
         });
+        if (do_prof_b) {
+            const sync_ns = t_sync_b.durationTo(t_sync_b_done).nanoseconds;
+            const copy_ns = t_copy_b0.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds;
+            self.last_d2h_sync_ms = @as(f64, @floatFromInt(sync_ns + copy_ns)) / 1.0e6;
+        }
     }
 
     pub fn forwardVerifyStep(
@@ -11119,7 +11277,16 @@ pub const Runner = struct {
                 has_async = false;
                 async_ptr = null;
             }
-            if (try self.tryRunMegaVerify(kv, tokens, start_pos, out_logits_rows != null, 0, true, out_argmax)) {
+            const ktrace_mv = self.prof_session != null;
+            var ktrace_mv_done = false;
+            if (ktrace_mv) self.prof_session.?.beginKernelTraceStep();
+            errdefer if (ktrace_mv and !ktrace_mv_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
+            const mv_ok = try self.tryRunMegaVerify(kv, tokens, start_pos, out_logits_rows != null, 0, true, out_argmax);
+            if (ktrace_mv) {
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, mv_ok);
+                ktrace_mv_done = true;
+            }
+            if (mv_ok) {
                 if (out_logits_rows) |lr| {
                     const vocab_sz: usize = rk0.w.mc.vocab_size;
                     if (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded) {
@@ -11180,6 +11347,10 @@ pub const Runner = struct {
                 self.patchDecodeGraphSteer(dg, start_pos, steer_ctx);
                 try self.prepareRingResolveForReplay(dg, kv, start_pos);
             }
+            const ktrace_vg = self.prof_session != null;
+            var ktrace_vg_done = false;
+            if (ktrace_vg) self.prof_session.?.beginKernelTraceStep();
+            errdefer if (ktrace_vg and !ktrace_vg_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
             if (self.ranks.len == 1) {
                 try self.replaySegmentedGraphRank(rk0, &dg.ranks[0], async_ptr);
                 if (has_async) {
@@ -11199,15 +11370,27 @@ pub const Runner = struct {
                 }
                 if (self.tp_group) |*tp| try tp.checkAbort();
             }
+            if (ktrace_vg) {
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
+                ktrace_vg_done = true;
+            }
         } else {
             if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
+            const ktrace_ve = self.prof_session != null;
+            var ktrace_ve_done = false;
+            if (ktrace_ve) self.prof_session.?.beginKernelTraceStep();
+            errdefer if (ktrace_ve and !ktrace_ve_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
             try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null, false, steer_ctx, false);
             if (self.ranks.len == 1) {
                 try self.syncRank(rk0);
             } else {
                 try self.syncAll();
+            }
+            if (ktrace_ve) {
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
+                ktrace_ve_done = true;
             }
         }
         try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_argmax), .{
@@ -12197,7 +12380,7 @@ pub fn harvestGpuPhaseSignals(
     sigs: []const hal.Signal,
     buckets: []const u8,
     sys_freq: u64,
-    out_ms: *[10]f64,
+    out_ms: *[PROF_BUCKET_COUNT]f64,
 ) void {
     if (sigs.len < 2 or buckets.len < sigs.len or sys_freq == 0) return;
     const freq_f: f64 = @floatFromInt(sys_freq);
@@ -12271,7 +12454,7 @@ test "deepseek41 harvestGpuPhaseSignals accumulates AmdSignal end_ts deltas with
         .{ .handle_va = 3_250_000, .host_ptr = null },
     };
     const buckets = [_]u8{ 0xFF, 0, 2, 0 };
-    var acc: [10]f64 = @splat(0.0);
+    var acc: [PROF_BUCKET_COUNT]f64 = @splat(0.0);
     harvestGpuPhaseSignals(dev, &sigs, &buckets, 1_000_000_000, &acc);
     try std.testing.expectApproxEqAbs(@as(f64, 0.75), acc[0], 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 1.50), acc[2], 1e-9);

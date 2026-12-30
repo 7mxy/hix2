@@ -1387,14 +1387,14 @@ pub const DeepSeek41Engine = struct {
         }
     }
 
-    fn maybeSnapshotSlot(self: *DeepSeek41Engine, sl: *Slot, pinned_idx: ?*usize) void {
-        if (self.host_prefix_cache.max_bytes == 0 or sl.kv.kv_ring_active) return;
+    fn maybeSnapshotSlot(self: *DeepSeek41Engine, sl: *Slot, pinned_idx: ?*usize) struct { ms: f64, bytes: usize, failed: bool = false } {
+        if (self.host_prefix_cache.max_bytes == 0 or sl.kv.kv_ring_active) return .{ .ms = 0.0, .bytes = 0 };
         const pos = sl.processed_pos;
-        if (pos < self.host_prefix_cache.min_tokens or pos > sl.history.items.len) return;
+        if (pos < self.host_prefix_cache.min_tokens or pos > sl.history.items.len) return .{ .ms = 0.0, .bytes = 0 };
         const toks = sl.history.items[0..pos];
         if (self.host_prefix_cache.hasExact(toks, sl.steer_cache_salt)) {
             self.clearSlotPendingCkpts(sl);
-            return;
+            return .{ .ms = 0.0, .bytes = 0 };
         }
         var moved_pending_bytes: usize = 0;
         for (sl.pending_ckpts.items) |*ck| moved_pending_bytes +|= ck.total_bytes;
@@ -1404,14 +1404,16 @@ pub const DeepSeek41Engine = struct {
         const need_total = est_snap_bytes +| moved_pending_bytes;
         if (est_snap_bytes == 0 or need_total > self.host_prefix_cache.max_bytes) {
             self.clearSlotPendingCkpts(sl);
-            return;
+            return .{ .ms = 0.0, .bytes = 0 };
         }
         while (self.host_prefix_cache.used_bytes +| self.host_prefix_cache.pending_ckpt_bytes +| est_snap_bytes > self.host_prefix_cache.max_bytes) {
             if (!self.host_prefix_cache.evictOneLru(self.allocator, pinned_idx)) {
                 self.clearSlotPendingCkpts(sl);
-                return;
+                return .{ .ms = 0.0, .bytes = 0 };
             }
         }
+        const do_prof_h = self.rn.prof_phases or self.rn.prof_prefill;
+        const t0 = if (do_prof_h) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
         const snap = HostPrefixSnapshot.captureFromSlot(
             self.allocator,
             self.device,
@@ -1422,10 +1424,16 @@ pub const DeepSeek41Engine = struct {
             sl.sampling.prompt_cache_key_hash,
             sl.last_used,
             &sl.pending_ckpts,
-        ) catch return;
+        ) catch {
+            const err_ms = if (do_prof_h) @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6 else 0.0;
+            return .{ .ms = err_ms, .bytes = 0, .failed = true };
+        };
+        const snap_bytes = snap.total_bytes -| moved_pending_bytes;
         // Ownership of `sl.pending_ckpts` transferred into `snap`; debit pending before `insert()` charges `used_bytes`.
         self.host_prefix_cache.pending_ckpt_bytes -|= moved_pending_bytes;
         self.host_prefix_cache.insert(self.allocator, snap, pinned_idx) catch {};
+        const ms = if (do_prof_h) @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6 else 0.0;
+        return .{ .ms = ms, .bytes = snap_bytes };
     }
 
     pub fn computeAdaptivePrefillChunk(
@@ -1532,7 +1540,7 @@ pub const DeepSeek41Engine = struct {
             var pinned_entry_idx: usize = if (use_snap) snap_match.?.entry_idx else 0;
             if (use_snap or hit_slot != sl) {
                 const pinned_ptr: ?*usize = if (use_snap) &pinned_entry_idx else null;
-                self.maybeSnapshotSlot(sl, pinned_ptr);
+                _ = self.maybeSnapshotSlot(sl, pinned_ptr);
             }
             self.clearSlotPendingCkpts(sl);
 
@@ -1934,6 +1942,9 @@ pub const DeepSeek41Engine = struct {
                 }
                 break :blk_ba batch_alphas_buf[0..batch_len];
             } else null;
+            var dec_sampling_ms: f64 = 0.0;
+            const do_prof_d = self.rn.prof_phases;
+            const t_d_sched0 = if (do_prof_d) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
             try self.rn.forwardBatchStepWithOptAlphas(
                 batch_refs[0..batch_len],
                 batch_toks[0..batch_len],
@@ -1941,6 +1952,7 @@ pub const DeepSeek41Engine = struct {
                 self.mtp_rt != null,
                 batch_alphas,
             );
+            const t_d_after_fwd = if (do_prof_d) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
             for (0..batch_len) |bi| {
                 const sl_b = &self.slots[batch_idxs[bi]];
                 const pos_b = batch_refs[bi].start_pos;
@@ -1960,8 +1972,17 @@ pub const DeepSeek41Engine = struct {
                         try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], taps_vas[0 .. n_ep_peers + 1], 1, pos_b);
                     }
                 }
+                const t_ds0 = if (do_prof_d) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
                 const tok_b = try self.pickNextTokenAtRow(sl_b, batch_greedy[bi], bi);
+                if (do_prof_d) dec_sampling_ms += @as(f64, @floatFromInt(t_ds0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6;
                 _ = try self.emitSlotToken(sl_b, tok_b, pos_b + 1);
+            }
+            if (do_prof_d) {
+                const fwd_ms = @as(f64, @floatFromInt(t_d_sched0.durationTo(t_d_after_fwd).nanoseconds)) / 1.0e6;
+                std.debug.print(
+                    "[DSV41-HOST-PROF m={d} pos={d} path={s}] engram_host={d:.2}ms fwd={d:.2}ms sampling={d:.2}ms d2h_sync={d:.2}ms\n",
+                    .{ batch_len, batch_refs[0].start_pos, @tagName(self.rn.last_step_path), self.rn.last_engram_host_ms, fwd_ms, dec_sampling_ms, self.rn.last_d2h_sync_ms },
+                );
             }
             self.rr_cursor = nextBatchCursor(n, first_skipped_ready, batch_idxs[batch_len - 1]);
             return true;
@@ -1979,6 +2000,34 @@ pub const DeepSeek41Engine = struct {
         return base_interval;
     }
 
+    pub fn effectiveCkptIntervalForMode(
+        orig_prompt_len: usize,
+        base_interval: usize,
+        max_chunk: u32,
+        has_cold_moe_sweep: bool,
+    ) usize {
+        if (base_interval == 0) return 0;
+        if (has_cold_moe_sweep) return @max(base_interval, @as(usize, max_chunk));
+        return effectiveCkptInterval(orig_prompt_len, base_interval);
+    }
+
+    pub fn alignChunkToCheckpointForMode(
+        start_pos: usize,
+        chunk: usize,
+        ckpt_interval: usize,
+        max_chunk: u32,
+        has_cold_moe_sweep: bool,
+    ) usize {
+        const aligned = alignChunkToCheckpoint(start_pos, chunk, ckpt_interval);
+        if (has_cold_moe_sweep and aligned < @min(chunk, @as(usize, max_chunk))) return chunk;
+        return aligned;
+    }
+
+    pub fn crossedCheckpointBoundary(start_pos: usize, end_pos: usize, ckpt_interval: usize) bool {
+        if (ckpt_interval == 0 or end_pos <= start_pos) return false;
+        return (start_pos / ckpt_interval) < (end_pos / ckpt_interval);
+    }
+
     pub fn capFitq2AutoDraftK(auto_k: u32, is_fitq2_mtp: bool, has_cold_moe: bool) u32 {
         // Offloaded FITQ2 TP4 hits a cold-expert PCIe cliff and switches to gemm_a8 at m_ver >= 5;
         // capping auto depth to 3 (m_ver = 4) stays on gemv_a8_cta_sk4 (bit-exact to m=1 and faster).
@@ -1990,7 +2039,7 @@ pub const DeepSeek41Engine = struct {
         if (w.has_offloaded_moe) return true;
         for (w.layers) |lay| {
             switch (lay.experts) {
-                .fitq2 => |b| if (b.cold_pages_va != 0) return true,
+                .fitq2 => |b| if (b.host_experts != 0 or b.cold_pages_va != 0) return true,
                 else => {},
             }
         }
@@ -2003,6 +2052,8 @@ pub const DeepSeek41Engine = struct {
             const idx = (self.pf_cursor + off) % n;
             const sl = &self.slots[idx];
             if (!sl.in_use or sl.processed_pos >= sl.orig_prompt_len) continue;
+            const do_prof_h = self.rn.prof_phases or self.rn.prof_prefill;
+            const t_sched0 = if (do_prof_h) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
             const rem = sl.orig_prompt_len - sl.processed_pos;
             const has_dec = self.hasReadyDecode();
             // On RAM-offloaded MoE (FITQ2/HI2/TrellisMX) with actual cold experts in RAM, every
@@ -2012,7 +2063,12 @@ pub const DeepSeek41Engine = struct {
             // on c4_shared_64k). Only shrink mixed chunks when all experts are resident in VRAM.
             const has_cold_moe_sweep = hasColdMoeExperts(self.rn.ranks[0].w) or hasColdMoeExperts(self.w);
             const eff_has_dec = has_dec and !has_cold_moe_sweep;
-            const eff_ckpt_interval = effectiveCkptInterval(sl.orig_prompt_len, self.host_prefix_cache.ckpt_interval);
+            const eff_ckpt_interval = effectiveCkptIntervalForMode(
+                sl.orig_prompt_len,
+                self.host_prefix_cache.ckpt_interval,
+                self.cfg.max_chunk,
+                has_cold_moe_sweep,
+            );
             const save_ckpts = (self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
             const max_span_sub: usize = self.rn.spanCap();
             const can_span = !has_dec and
@@ -2046,7 +2102,7 @@ pub const DeepSeek41Engine = struct {
                     MIXED_PREFILL_TARGET_MS,
                 );
                 if (save_ckpts) {
-                    chunk = alignChunkToCheckpoint(sl.processed_pos, chunk, eff_ckpt_interval);
+                    chunk = alignChunkToCheckpointForMode(sl.processed_pos, chunk, eff_ckpt_interval, self.cfg.max_chunk, has_cold_moe_sweep);
                 }
             }
             const toks = sl.history.items[sl.processed_pos .. sl.processed_pos + chunk];
@@ -2061,7 +2117,7 @@ pub const DeepSeek41Engine = struct {
                     MIXED_PREFILL_TARGET_MS,
                 );
                 const next_chunk = if (save_ckpts)
-                    alignChunkToCheckpoint(next_pos, raw_next, eff_ckpt_interval)
+                    alignChunkToCheckpointForMode(next_pos, raw_next, eff_ckpt_interval, self.cfg.max_chunk, has_cold_moe_sweep)
                 else
                     raw_next;
                 break :blk_nh .{
@@ -2072,6 +2128,7 @@ pub const DeepSeek41Engine = struct {
             } else null;
             const cap_resid_here = (self.rn.resid_capture != null and next_pos == sl.orig_prompt_len);
             const t_pf0 = std.Io.Timestamp.now(self.rn.io, .awake);
+            const sched_ms = if (do_prof_h) @as(f64, @floatFromInt(t_sched0.durationTo(t_pf0).nanoseconds)) / 1.0e6 else 0.0;
             const greedy = if (use_span)
                 try self.rn.forwardSpanStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, sl.sampling.steer_alpha)
             else
@@ -2096,35 +2153,85 @@ pub const DeepSeek41Engine = struct {
             self.total_prefill_tokens_computed += chunk;
             self.pf_cursor = (idx + 1) % n;
 
+            var ckpt_d2h_ms: f64 = 0.0;
+            var ckpt_d2h_bytes: usize = 0;
+            var ckpt_failed = false;
+            const hit_ckpt_boundary = if (eff_ckpt_interval == 0)
+                false
+            else if (has_cold_moe_sweep)
+                crossedCheckpointBoundary(start_pos, sl.processed_pos, eff_ckpt_interval)
+            else
+                (sl.processed_pos % eff_ckpt_interval) == 0;
             if (save_ckpts and
                 sl.processed_pos < sl.orig_prompt_len and
-                (sl.processed_pos % eff_ckpt_interval) == 0 and
+                hit_ckpt_boundary and
                 sl.pending_ckpts.items.len < MAX_PENDING_PREFIX_CHECKPOINTS)
             {
                 const est_ck_bytes = WindowCheckpoint.estimateBytes(&sl.kv);
                 if (self.host_prefix_cache.reservePendingCheckpointBytes(self.allocator, est_ck_bytes, &sl.pending_ckpts)) {
+                    const t_ck0 = if (do_prof_h) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
                     if (WindowCheckpoint.capture(self.allocator, self.device, &sl.kv, sl.processed_pos)) |ck| {
                         const ck_bytes = ck.total_bytes;
+                        if (do_prof_h) {
+                            ckpt_d2h_ms = @as(f64, @floatFromInt(t_ck0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6;
+                            ckpt_d2h_bytes = ck_bytes;
+                        }
                         if (sl.pending_ckpts.append(self.allocator, ck)) {
                             self.host_prefix_cache.pending_ckpt_bytes +|= ck_bytes;
                         } else |_| {
                             var tmp = ck;
                             tmp.deinit(self.allocator);
                         }
-                    } else |_| {}
+                    } else |_| {
+                        if (do_prof_h) {
+                            ckpt_d2h_ms = @as(f64, @floatFromInt(t_ck0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6;
+                        }
+                        ckpt_failed = true;
+                    }
                 }
             }
 
+            var snap_d2h_ms: f64 = 0.0;
+            var snap_d2h_bytes: usize = 0;
+            var snap_failed = false;
+            var sampling_ms: f64 = 0.0;
             if (sl.processed_pos == sl.orig_prompt_len) {
-                self.maybeSnapshotSlot(sl, null);
+                const snap_res = self.maybeSnapshotSlot(sl, null);
+                snap_d2h_ms = snap_res.ms;
+                snap_d2h_bytes = snap_res.bytes;
+                snap_failed = snap_res.failed;
                 if (sl.sampling.max_tokens == 0) {
                     sl.generated_count = 0;
                     try self.finishSlot(sl, null, "length");
                 } else {
+                    const t_s0 = if (do_prof_h) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
                     const tok = try self.pickNextToken(sl, greedy);
+                    if (do_prof_h) sampling_ms = @as(f64, @floatFromInt(t_s0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6;
                     sl.generated_count = 0;
                     _ = try self.emitSlotToken(sl, tok, sl.processed_pos);
                 }
+            }
+            if (do_prof_h) {
+                const ckpt_tag: []const u8 = if (ckpt_failed) ", FAILED" else "";
+                const snap_tag: []const u8 = if (snap_failed) ", FAILED" else "";
+                std.debug.print(
+                    "[DSV41-HOST-PROF m={d} pos={d} path={s}] engram_host={d:.2}ms ckpt_d2h={d:.2}ms ({d:.1}MB{s}) snap_d2h={d:.2}ms ({d:.1}MB{s}) sampling={d:.2}ms d2h_sync={d:.2}ms sched={d:.2}ms\n",
+                    .{
+                        chunk,
+                        start_pos,
+                        @tagName(self.rn.last_step_path),
+                        self.rn.last_engram_host_ms,
+                        ckpt_d2h_ms,
+                        @as(f64, @floatFromInt(ckpt_d2h_bytes)) / (1024.0 * 1024.0),
+                        ckpt_tag,
+                        snap_d2h_ms,
+                        @as(f64, @floatFromInt(snap_d2h_bytes)) / (1024.0 * 1024.0),
+                        snap_tag,
+                        sampling_ms,
+                        self.rn.last_d2h_sync_ms,
+                        sched_ms,
+                    },
+                );
             }
             return true;
         }
@@ -3412,6 +3519,18 @@ test "deepseek41 computeAdaptivePrefillChunk and alignChunkToCheckpoint prevent 
     try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.effectiveCkptInterval(131_072, 4096));
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptInterval(200_000, 4096));
     try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.effectiveCkptInterval(65_536, 0));
+    try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 4096, 4096, false));
+    try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 4096, 4096, true));
+    try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 2048, 4096, true));
+    try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 0, 4096, true));
+    try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.alignChunkToCheckpointForMode(0, 4096, 4096, 4096, true));
+    try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.alignChunkToCheckpointForMode(512, 4096, 4096, 4096, true));
+    try std.testing.expectEqual(@as(usize, 3584), DeepSeek41Engine.alignChunkToCheckpointForMode(512, 4096, 4096, 4096, false));
+    try std.testing.expect(DeepSeek41Engine.crossedCheckpointBoundary(512, 4608, 4096));
+    try std.testing.expect(DeepSeek41Engine.crossedCheckpointBoundary(4608, 8704, 4096));
+    try std.testing.expect(DeepSeek41Engine.crossedCheckpointBoundary(0, 4096, 4096));
+    try std.testing.expect(!DeepSeek41Engine.crossedCheckpointBoundary(512, 1024, 4096));
+    try std.testing.expect(!DeepSeek41Engine.crossedCheckpointBoundary(512, 4608, 0));
 }
 
 test "deepseek41 HostPrefixCache supports exact reuse, divergent-suffix checkpoint reuse, salt isolation, key affinity, and LRU eviction" {
@@ -3594,11 +3713,21 @@ test "deepseek41 hasColdMoeExperts distinguishes resident vs cold FITQ2 banks" {
     var layer_res: ds41_weights.LayerWeights = undefined;
     var bank_res: @FieldType(ds41_weights.Ds41ExpertBank, "fitq2") = undefined;
     bank_res.cold_pages_va = 0;
+    bank_res.host_experts = 0;
     layer_res.experts = .{ .fitq2 = bank_res };
     var w_res: ds41_weights.DeepSeek41Weights = undefined;
     w_res.has_offloaded_moe = false;
     w_res.layers = @constCast(&[_]ds41_weights.LayerWeights{layer_res});
     try std.testing.expect(!DeepSeek41Engine.hasColdMoeExperts(&w_res));
+
+    var layer_host = layer_res;
+    var bank_host = bank_res;
+    bank_host.host_experts = 46;
+    layer_host.experts = .{ .fitq2 = bank_host };
+    var w_host: ds41_weights.DeepSeek41Weights = undefined;
+    w_host.has_offloaded_moe = false;
+    w_host.layers = @constCast(&[_]ds41_weights.LayerWeights{layer_host});
+    try std.testing.expect(DeepSeek41Engine.hasColdMoeExperts(&w_host));
 
     var layer_cold = layer_res;
     var bank_cold = bank_res;

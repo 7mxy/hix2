@@ -80,6 +80,8 @@ pub const RecordMeta = struct {
     s_row_bytes: []const u8 = &.{},
     out_signs_bytes: []const u8 = &.{},
     signs_bits_bytes: []const u8 = &.{},
+    exact_dtype: ?fitq.ExactDType = null,
+    exact_data: []const u8 = &.{},
     direct_u8: ?DirectU8View = null,
     disk_u8: ?DiskU8Loc = null,
 };
@@ -831,6 +833,10 @@ pub const Fitq1Source = struct {
                     .xor_mask = 0x80,
                 };
             },
+            .exact => |ex| {
+                m.exact_dtype = ex.dtype;
+                m.exact_data = self.ff.partBytes(ex.data);
+            },
             .signs => |sg| {
                 m.signs_bits_bytes = self.ff.partBytes(sg.bits);
             },
@@ -1122,6 +1128,12 @@ pub const Fitq2Source = struct {
                             };
                         }
                     }
+                }
+            },
+            .exact => {
+                if (self.c_opt != null) {
+                    m.exact_dtype = rec.dtype;
+                    m.exact_data = rec.parts.data;
                 }
             },
             .signs => {

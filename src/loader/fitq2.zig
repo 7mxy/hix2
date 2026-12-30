@@ -2277,12 +2277,50 @@ const VerifyJob = struct {
     }
 };
 
+const ShardVerifyJob = struct {
+    shards: []const ShardFile,
+    meta: []const ShardMeta,
+    next: std.atomic.Value(usize) = .init(0),
+    results: []?Refusal,
+    whys: []Why,
+
+    fn run(job: *ShardVerifyJob) void {
+        while (true) {
+            const si = job.next.fetchAdd(1, .monotonic);
+            if (si >= job.shards.len) return;
+            var h = Sha256.init(.{});
+            hashBytes(&h, job.shards[si].mapped);
+            if (!std.mem.eql(u8, &h.finalResult(), &job.meta[si].sha256)) {
+                job.results[si] = refuse(&job.whys[si], error.ShardHashMismatch, "meta.shards[{d}] '{s}': sha256 mismatch", .{ si, job.meta[si].file });
+            } else {
+                job.results[si] = null;
+            }
+        }
+    }
+};
+
+fn defaultVerifyThreads() usize {
+    const cpu_n = std.Thread.getCpuCount() catch 4;
+    return @min(@max(cpu_n, 4), 16);
+}
+
 fn verifyShardsAndEntries(gpa: Allocator, shards: []const ShardFile, meta: []const ShardMeta, entries: []const Entry2, threads: usize, why: ?*Why) !void {
-    for (shards, meta, 0..) |*sf, sh, si| {
-        var h = Sha256.init(.{});
-        hashBytes(&h, sf.mapped);
-        if (!std.mem.eql(u8, &h.finalResult(), &sh.sha256)) {
-            return refuse(why, error.ShardHashMismatch, "meta.shards[{d}] '{s}': sha256 mismatch", .{ si, sh.file });
+    if (shards.len > 0) {
+        const s_results = try gpa.alloc(?Refusal, shards.len);
+        defer gpa.free(s_results);
+        const s_whys = try gpa.alloc(Why, shards.len);
+        defer gpa.free(s_whys);
+        var sjob: ShardVerifyJob = .{ .shards = shards, .meta = meta, .results = s_results, .whys = s_whys };
+        const n_s_workers = @min(@max(threads, 1), shards.len) - 1;
+        const s_pool = try gpa.alloc(?std.Thread, n_s_workers);
+        defer gpa.free(s_pool);
+        for (s_pool) |*t| t.* = std.Thread.spawn(.{}, ShardVerifyJob.run, .{&sjob}) catch null;
+        sjob.run();
+        for (s_pool) |t| {
+            if (t) |th| th.join();
+        }
+        for (s_results, s_whys) |res, *w| {
+            if (res) |err| return refuse(why, err, "{s}", .{w.text()});
         }
     }
     const results = try gpa.alloc(?Refusal, entries.len);
@@ -2359,7 +2397,7 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
     }
 
     if (options.verify_payload) {
-        try verifyShardsAndEntries(gpa, shards, pm.head.shards, pm.entries, options.threads orelse 4, why);
+        try verifyShardsAndEntries(gpa, shards, pm.head.shards, pm.entries, options.threads orelse defaultVerifyThreads(), why);
     }
     return .{
         .gpa = gpa,

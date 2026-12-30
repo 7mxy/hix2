@@ -1300,8 +1300,16 @@ pub const LoadProfile = struct {
     upload_bytes: u64 = 0,
 };
 
+pub const SharedEmbedView = struct {
+    i8_sl: arena_mod.VramSlice,
+    sc_sl: arena_mod.VramSlice,
+};
+
 pub const SharedPackOptions = struct {
     shared_mmap: ?[]const u8 = null,
+    /// Optional host-pinned embedding slices owned by rank 0 (`host_embed_buf == null`
+    /// on peer ranks) and already granted access via `DeviceHAL.grantHostBufferAccess`.
+    shared_embed: ?SharedEmbedView = null,
 };
 
 const QuantBlobShard = union(enum) {
@@ -3655,10 +3663,10 @@ pub const Qwen4Weights = struct {
         opts: SharedPackOptions,
     ) !Qwen4Weights {
         if (std.mem.endsWith(u8, pack_path, ".fitq")) {
-            return try fitq_loader.initFromFitqShardedEx(allocator, device, dev_idx, mem_kind, pack_path, cfg, tp_world, tp_rank);
+            return try fitq_loader.initFromFitqShardedExWithSharedEmbed(allocator, device, dev_idx, mem_kind, pack_path, cfg, tp_world, tp_rank, opts.shared_embed);
         }
         if (isFitq2Pack(pack_path)) {
-            return try fitq2_loader.initFromFitq2ShardedEx(allocator, device, dev_idx, mem_kind, pack_path, cfg, tp_world, tp_rank);
+            return try fitq2_loader.initFromFitq2ShardedExWithSharedEmbed(allocator, device, dev_idx, mem_kind, pack_path, cfg, tp_world, tp_rank, opts.shared_embed);
         }
         const t_total0 = util.nowNs();
         const t_open0 = util.nowNs();
@@ -3924,19 +3932,24 @@ pub const Qwen4Weights = struct {
             }
 
             if (cfg.host_embed) {
-                const v_i8 = try self.readPackView("embed.row_i8");
-                defer v_i8.deinit(self.allocator);
-                const v_sc = try self.readPackView("embed.row_scale");
-                defer v_sc.deinit(self.allocator);
-                const i8_aligned = std.mem.alignForward(usize, @max(v_i8.bytes.len, 64), 128);
-                const total_host = std.mem.alignForward(usize, i8_aligned + @max(v_sc.bytes.len, 64), 4096);
-                const hbuf = try self.device.allocMem(self.dev_idx, total_host, .host_pinned);
-                errdefer self.device.freeMem(hbuf);
-                try self.device.copyH2D(hbuf, 0, v_i8.bytes);
-                try self.device.copyH2D(hbuf, i8_aligned, v_sc.bytes);
-                self.host_embed_buf = hbuf;
-                self.embed_row_i8 = .{ .va = hbuf.va, .offset = 0, .size = v_i8.bytes.len };
-                self.embed_row_scale = .{ .va = hbuf.va + i8_aligned, .offset = i8_aligned, .size = v_sc.bytes.len };
+                if (opts.shared_embed) |se| {
+                    self.embed_row_i8 = se.i8_sl;
+                    self.embed_row_scale = se.sc_sl;
+                } else {
+                    const v_i8 = try self.readPackView("embed.row_i8");
+                    defer v_i8.deinit(self.allocator);
+                    const v_sc = try self.readPackView("embed.row_scale");
+                    defer v_sc.deinit(self.allocator);
+                    const i8_aligned = std.mem.alignForward(usize, @max(v_i8.bytes.len, 64), 128);
+                    const total_host = std.mem.alignForward(usize, i8_aligned + @max(v_sc.bytes.len, 64), 4096);
+                    const hbuf = try self.device.allocMem(self.dev_idx, total_host, .host_pinned);
+                    errdefer self.device.freeMem(hbuf);
+                    try self.device.copyH2D(hbuf, 0, v_i8.bytes);
+                    try self.device.copyH2D(hbuf, i8_aligned, v_sc.bytes);
+                    self.host_embed_buf = hbuf;
+                    self.embed_row_i8 = .{ .va = hbuf.va, .offset = 0, .size = v_i8.bytes.len };
+                    self.embed_row_scale = .{ .va = hbuf.va + i8_aligned, .offset = i8_aligned, .size = v_sc.bytes.len };
+                }
             } else {
                 self.embed_row_i8 = try self.uploadEntry("embed.row_i8");
                 self.embed_row_scale = try self.uploadEntry("embed.row_scale");

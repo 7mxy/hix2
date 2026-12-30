@@ -827,6 +827,38 @@ pub fn loadQwen4WeightsFromSource(
     t_open0: i128,
     opts: CodecOptions,
 ) !weights.Qwen4Weights {
+    return loadQwen4WeightsFromSourceWithSharedEmbed(
+        SourceT,
+        allocator,
+        device,
+        dev_idx,
+        mem_kind,
+        src,
+        mc_in,
+        cfg,
+        tp_world,
+        tp_rank,
+        t_open0,
+        opts,
+        null,
+    );
+}
+
+pub fn loadQwen4WeightsFromSourceWithSharedEmbed(
+    comptime SourceT: type,
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    mem_kind: hal.MemKind,
+    src: *const SourceT,
+    mc_in: model_config.ModelConfig,
+    cfg: types.Qwen4EngineConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    t_open0: i128,
+    opts: CodecOptions,
+    shared_embed: ?weights.SharedEmbedView,
+) !weights.Qwen4Weights {
     const t_total0 = util.nowNs();
     var mc = mc_in;
     try weights.validateQwen4LoadInvariants(&mc);
@@ -1872,10 +1904,12 @@ pub fn loadQwen4WeightsFromSource(
     const open_done_ns: u64 = @intCast(@max(@as(i128, 0), t_total0 - t_open0));
     const t_emb0 = util.nowNs();
     const empty_sl = arena_mod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
-    const emb: Ctx.EmbedSlices = if (stage.has_embed or load_mtp)
-        try ctx.uploadEmbed(nm.embedding)
-    else
-        .{ .i8_sl = empty_sl, .sc_sl = empty_sl };
+    const emb: Ctx.EmbedSlices = if (stage.has_embed or load_mtp) blk_emb: {
+        if (cfg.host_embed) {
+            if (shared_embed) |se| break :blk_emb .{ .i8_sl = se.i8_sl, .sc_sl = se.sc_sl };
+        }
+        break :blk_emb try ctx.uploadEmbed(nm.embedding);
+    } else .{ .i8_sl = empty_sl, .sc_sl = empty_sl };
 
     var final_hc_norm = empty_sl;
     var final_hc_down = empty_sl;

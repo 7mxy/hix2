@@ -1186,6 +1186,7 @@ pub const Qwen4Engine = struct {
             tp_world: u32,
             tp_rank: u32,
             shared_mmap: ?[]const u8,
+            shared_embed: ?weights.SharedEmbedView = null,
             out: *RankLoadOut,
 
             fn run(ctx: *@This()) void {
@@ -1198,7 +1199,7 @@ pub const Qwen4Engine = struct {
                     ctx.cfg,
                     ctx.tp_world,
                     ctx.tp_rank,
-                    .{ .shared_mmap = ctx.shared_mmap },
+                    .{ .shared_mmap = ctx.shared_mmap, .shared_embed = ctx.shared_embed },
                 ) catch |e| {
                     ctx.out.err = e;
                     return;
@@ -1248,6 +1249,34 @@ pub const Qwen4Engine = struct {
                     .out = &rank_outs[r],
                 };
             }
+            const try_share_host_embed = eff_cfg.host_embed and
+                device.vtable.grantHostBufferAccess != null and
+                device.gfxTarget(0) != hal.METAL_GFX_TARGET;
+            var rank0_done = false;
+            if (try_share_host_embed) {
+                RankLoadCtx.run(&rank_ctxs[0]);
+                rank0_done = true;
+                if (rank_outs[0].err) |e| return e;
+                if (rank_outs[0].w) |*w0| {
+                    if (w0.host_embed_buf) |hb| {
+                        var dev_indices: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+                        for (0..tp_world) |ri| dev_indices[ri] = @intCast(ri);
+                        if (device.grantHostBufferAccess(hb, dev_indices[0..tp_world])) {
+                            const se = weights.SharedEmbedView{
+                                .i8_sl = w0.embed_row_i8,
+                                .sc_sl = w0.embed_row_scale,
+                            };
+                            for (1..tp_world) |r| rank_ctxs[r].shared_embed = se;
+                            const emb_mib = @as(f64, @floatFromInt(hb.size)) / (1024.0 * 1024.0);
+                            const saved_mib = emb_mib * @as(f64, @floatFromInt(tp_world - 1));
+                            std.debug.print(
+                                "[qwen4-weights] shared host_embed=true across {d} ranks ({d:.2} MiB total, saved {d:.2} MiB)\n",
+                                .{ tp_world, emb_mib, saved_mib },
+                            );
+                        }
+                    }
+                }
+            }
             var rank_thrs: [abi.HIX2_TP_MAX_WORLD - 1]?std.Thread = @splat(null);
             for (1..tp_world) |r| {
                 rank_thrs[r - 1] = std.Thread.spawn(.{}, RankLoadCtx.run, .{&rank_ctxs[r]}) catch blk_inline: {
@@ -1255,7 +1284,7 @@ pub const Qwen4Engine = struct {
                     break :blk_inline null;
                 };
             }
-            RankLoadCtx.run(&rank_ctxs[0]);
+            if (!rank0_done) RankLoadCtx.run(&rank_ctxs[0]);
             for (rank_thrs) |t_opt| {
                 if (t_opt) |t| t.join();
             }

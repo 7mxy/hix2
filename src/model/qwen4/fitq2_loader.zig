@@ -169,6 +169,20 @@ pub fn initFromFitq2ShardedEx(
     tp_world: u32,
     tp_rank: u32,
 ) !weights.Qwen4Weights {
+    return initFromFitq2ShardedExWithSharedEmbed(allocator, device, dev_idx, mem_kind, fitq2_path, cfg, tp_world, tp_rank, null);
+}
+
+pub fn initFromFitq2ShardedExWithSharedEmbed(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    mem_kind: hal.MemKind,
+    fitq2_path: []const u8,
+    cfg: types.Qwen4EngineConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    shared_embed: ?weights.SharedEmbedView,
+) !weights.Qwen4Weights {
     const t_open0 = util.nowNs();
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
@@ -176,7 +190,7 @@ pub fn initFromFitq2ShardedEx(
     defer opened.c.close();
 
     const src = Fitq2Source{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
-    return try fitq_common.loadQwen4WeightsFromSource(
+    return try fitq_common.loadQwen4WeightsFromSourceWithSharedEmbed(
         Fitq2Source,
         allocator,
         device,
@@ -189,6 +203,7 @@ pub fn initFromFitq2ShardedEx(
         tp_rank,
         t_open0,
         v2_codec_opts,
+        shared_embed,
     );
 }
 

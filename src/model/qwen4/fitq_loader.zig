@@ -197,6 +197,20 @@ pub fn initFromFitqShardedEx(
     tp_world: u32,
     tp_rank: u32,
 ) !weights.Qwen4Weights {
+    return initFromFitqShardedExWithSharedEmbed(allocator, device, dev_idx, mem_kind, fitq_path, cfg, tp_world, tp_rank, null);
+}
+
+pub fn initFromFitqShardedExWithSharedEmbed(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    mem_kind: hal.MemKind,
+    fitq_path: []const u8,
+    cfg: types.Qwen4EngineConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    shared_embed: ?weights.SharedEmbedView,
+) !weights.Qwen4Weights {
     const t_open0 = util.nowNs();
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
@@ -224,7 +238,7 @@ pub fn initFromFitqShardedEx(
     mc.quant_version = 1;
 
     const src = Fitq1Source{ .ff = &ff };
-    return try fitq_common.loadQwen4WeightsFromSource(
+    return try fitq_common.loadQwen4WeightsFromSourceWithSharedEmbed(
         Fitq1Source,
         allocator,
         device,
@@ -237,6 +251,7 @@ pub fn initFromFitqShardedEx(
         tp_rank,
         t_open0,
         v1_codec_opts,
+        shared_embed,
     );
 }
 
@@ -1023,6 +1038,19 @@ test "fitq_loader readFitqVramInfo, estimateServingVramFromFitqTp, and initFromF
     try std.testing.expect(w_he.host_embed_buf != null);
     try std.testing.expectEqual(w_he.host_embed_buf.?.va, w_he.embed_row_i8.va);
     try std.testing.expect(w_he.embed_row_scale.va > w_he.embed_row_i8.va);
+
+    // Peer rank reuses rank 0's shared host_embed slices without allocating host_embed_buf.
+    var w_he_peer = try initFromFitqShardedExWithSharedEmbed(allocator, dev, 0, .device_cached, fitq_path, .{
+        .host_embed = true,
+    }, 1, 0, .{
+        .i8_sl = w_he.embed_row_i8,
+        .sc_sl = w_he.embed_row_scale,
+    });
+    defer w_he_peer.deinit();
+    try std.testing.expect(w_he_peer.host_embed);
+    try std.testing.expect(w_he_peer.host_embed_buf == null);
+    try std.testing.expectEqual(w_he.embed_row_i8.va, w_he_peer.embed_row_i8.va);
+    try std.testing.expectEqual(w_he.embed_row_scale.va, w_he_peer.embed_row_scale.va);
 }
 
 test "buildFitqMoeOffloadConfig forwards SSD cache options" {

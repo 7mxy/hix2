@@ -1280,6 +1280,23 @@ pub const ContinuousBatchEngine = struct {
         errdefer m0.deinit();
         try m0.resetAllSeqsForKvMode(ec.kv_mode);
 
+        var shared_embed_va: u64 = 0;
+        if (ec.host_embed and device.gfxTarget(0) != hal.METAL_GFX_TARGET) {
+            if (m0.host_embed_buf) |hb| {
+                var dev_indices: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+                for (0..w) |ri| dev_indices[ri] = @intCast(ri);
+                if (device.grantHostBufferAccess(hb, dev_indices[0..w])) {
+                    shared_embed_va = hb.va;
+                    const emb_mib = @as(f64, @floatFromInt(hb.size)) / (1024.0 * 1024.0);
+                    const saved_mib = emb_mib * @as(f64, @floatFromInt(w - 1));
+                    std.debug.print(
+                        "[inkling2-weights] shared host_embed=true across {d} ranks ({d:.2} MiB total, saved {d:.2} MiB)\n",
+                        .{ w, emb_mib, saved_mib },
+                    );
+                }
+            }
+        }
+
         var p_ws0 = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m0);
         errdefer p_ws0.deinit(device);
 
@@ -1327,7 +1344,7 @@ pub const ContinuousBatchEngine = struct {
             defer if (moe_dp_r) |p| allocator.free(p);
             const moe_cfg_r = makeMoeOffloadConfig(ec, @intCast(r), mem_kind, moe_dp_r);
             tp.models[r] = if (pack_path) |pfp|
-                try decode.MegaModel.initFromPackShardedWithOffloadEx(allocator, device, @intCast(r), mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), @intCast(r), tp_grp.state_vas[r], prefill_fp16, moe_cfg_r, ec.moe_lookahead, ec.host_embed)
+                try decode.MegaModel.initFromPackShardedWithOffloadAndSharedEmbed(allocator, device, @intCast(r), mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), @intCast(r), tp_grp.state_vas[r], prefill_fp16, moe_cfg_r, ec.moe_lookahead, ec.host_embed, shared_embed_va)
             else
                 try decode.MegaModel.initShardedWithOffload(allocator, device, @intCast(r), mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, @intCast(w), @intCast(r), tp_grp.state_vas[r], prefill_fp16, moe_cfg_r, ec.moe_lookahead);
             m_init = r + 1;

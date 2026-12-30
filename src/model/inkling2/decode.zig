@@ -1764,6 +1764,48 @@ pub const MegaModel = struct {
         moe_lookahead: bool,
         host_embed: bool,
     ) !MegaModel {
+        return initFromPackShardedWithOffloadAndSharedEmbed(
+            allocator,
+            device,
+            dev_idx,
+            kind,
+            pack_path,
+            kv_mode,
+            num_seqs,
+            blocks_per_visit,
+            max_seq_len,
+            verify_sha256,
+            tp_world,
+            tp_rank,
+            p2p_state_va,
+            moe_prefill_fp16,
+            moe_offload,
+            moe_lookahead,
+            host_embed,
+            0,
+        );
+    }
+
+    pub fn initFromPackShardedWithOffloadAndSharedEmbed(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        kind: hal.MemKind,
+        pack_path: []const u8,
+        kv_mode: PagerMod.KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        verify_sha256: bool,
+        tp_world: u32,
+        tp_rank: u32,
+        p2p_state_va: u64,
+        moe_prefill_fp16: bool,
+        moe_offload: ?inkling2_expert_pager.Inkling2OffloadConfig,
+        moe_lookahead: bool,
+        host_embed: bool,
+        shared_embed_va: u64,
+    ) !MegaModel {
         tp_policy.validateTpWorld(tp_world) catch return error.InvalidTpGeometry;
         if (tp_world > sharding.MAX_TP_WORLD or tp_rank >= tp_world) {
             return error.InvalidTpGeometry;
@@ -1771,7 +1813,7 @@ pub const MegaModel = struct {
         {
             var threaded = std.Io.Threaded.init_single_threaded;
             if (fitq2_loader.isFitq2Path(threaded.io(), pack_path)) {
-                return initFromFitq2ShardedWithOffloadEx(
+                return initFromFitq2ShardedWithOffloadAndSharedEmbed(
                     allocator,
                     threaded.io(),
                     device,
@@ -1790,6 +1832,7 @@ pub const MegaModel = struct {
                     moe_offload,
                     moe_lookahead,
                     host_embed,
+                    shared_embed_va,
                 );
             }
         }
@@ -1948,7 +1991,9 @@ pub const MegaModel = struct {
             self.host_embed_buf = null;
         };
         if (host_embed) {
-            if (!is_v7) {
+            if (shared_embed_va != 0) {
+                self.embed_table_va = shared_embed_va;
+            } else if (!is_v7) {
                 const emb_ent = stream.getEntry("embed_tokens.weight") orelse return error.MissingEntry;
                 const emb_len: usize = @intCast(emb_ent.byte_len);
                 const aligned_emb = std.mem.alignForward(usize, @max(emb_len, 64), 4096);
@@ -2780,6 +2825,50 @@ pub const MegaModel = struct {
         moe_lookahead: bool,
         host_embed: bool,
     ) !MegaModel {
+        return initFromFitq2ShardedWithOffloadAndSharedEmbed(
+            allocator,
+            io,
+            device,
+            dev_idx,
+            kind,
+            fitq2_path,
+            kv_mode,
+            num_seqs,
+            blocks_per_visit,
+            max_seq_len,
+            verify_sha256,
+            tp_world,
+            tp_rank,
+            p2p_state_va,
+            moe_prefill_fp16,
+            moe_offload,
+            moe_lookahead,
+            host_embed,
+            0,
+        );
+    }
+
+    pub fn initFromFitq2ShardedWithOffloadAndSharedEmbed(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        kind: hal.MemKind,
+        fitq2_path: []const u8,
+        kv_mode: PagerMod.KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        verify_sha256: bool,
+        tp_world: u32,
+        tp_rank: u32,
+        p2p_state_va: u64,
+        moe_prefill_fp16: bool,
+        moe_offload: ?inkling2_expert_pager.Inkling2OffloadConfig,
+        moe_lookahead: bool,
+        host_embed: bool,
+        shared_embed_va: u64,
+    ) !MegaModel {
         tp_policy.validateTpWorld(tp_world) catch return error.InvalidTpGeometry;
         if (tp_world > sharding.MAX_TP_WORLD or tp_rank >= tp_world) return error.InvalidTpGeometry;
 
@@ -2923,9 +3012,13 @@ pub const MegaModel = struct {
             self.host_embed_buf = null;
         };
         if (host_embed) {
-            const hbuf = try fitq2_loader.loadEmbedTableHostPinned(allocator, device, dev_idx, &src, &mc);
-            self.host_embed_buf = hbuf;
-            self.embed_table_va = hbuf.va;
+            if (shared_embed_va != 0) {
+                self.embed_table_va = shared_embed_va;
+            } else {
+                const hbuf = try fitq2_loader.loadEmbedTableHostPinned(allocator, device, dev_idx, &src, &mc);
+                self.host_embed_buf = hbuf;
+                self.embed_table_va = hbuf.va;
+            }
         }
 
         var s1_slices: [cfg.num_hidden_layers]ArenaMod.VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 });

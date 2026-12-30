@@ -1341,7 +1341,100 @@ pub const Options = struct {
     every: bool = false,
     check_config: bool = true,
     verify_payload: bool = true,
+    reuse_verified: bool = false,
 };
+
+const VerifiedContainer = struct {
+    weights_sha256: [32]u8 = @splat(0),
+    manifest_sha256: [32]u8 = @splat(0),
+    shards_digest: [32]u8 = @splat(0),
+    total_shard_bytes: u64 = 0,
+    shard_count: usize = 0,
+    every: bool = false,
+    valid: bool = false,
+};
+var verify_flight_mu: common.FutexMutex = .{};
+var verified_containers_mu: common.FutexMutex = .{};
+var verified_containers: [16]VerifiedContainer = @splat(.{});
+var verified_containers_next: usize = 0;
+
+fn isContainerVerified(
+    weights_sha256: [32]u8,
+    manifest_sha256: [32]u8,
+    shards_digest: [32]u8,
+    total_shard_bytes: u64,
+    shard_count: usize,
+    every: bool,
+) bool {
+    verified_containers_mu.lock();
+    defer verified_containers_mu.unlock();
+    for (verified_containers) |entry| {
+        if (entry.valid and
+            entry.total_shard_bytes == total_shard_bytes and
+            entry.shard_count == shard_count and
+            entry.every == every and
+            std.mem.eql(u8, &entry.weights_sha256, &weights_sha256) and
+            std.mem.eql(u8, &entry.manifest_sha256, &manifest_sha256) and
+            std.mem.eql(u8, &entry.shards_digest, &shards_digest))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn markContainerVerified(
+    weights_sha256: [32]u8,
+    manifest_sha256: [32]u8,
+    shards_digest: [32]u8,
+    total_shard_bytes: u64,
+    shard_count: usize,
+    every: bool,
+) void {
+    verified_containers_mu.lock();
+    defer verified_containers_mu.unlock();
+    for (verified_containers) |entry| {
+        if (entry.valid and
+            entry.total_shard_bytes == total_shard_bytes and
+            entry.shard_count == shard_count and
+            entry.every == every and
+            std.mem.eql(u8, &entry.weights_sha256, &weights_sha256) and
+            std.mem.eql(u8, &entry.manifest_sha256, &manifest_sha256) and
+            std.mem.eql(u8, &entry.shards_digest, &shards_digest))
+        {
+            return;
+        }
+    }
+    verified_containers[verified_containers_next] = .{
+        .weights_sha256 = weights_sha256,
+        .manifest_sha256 = manifest_sha256,
+        .shards_digest = shards_digest,
+        .total_shard_bytes = total_shard_bytes,
+        .shard_count = shard_count,
+        .every = every,
+        .valid = true,
+    };
+    verified_containers_next = (verified_containers_next + 1) % verified_containers.len;
+}
+
+fn computeShardsDigest(shards: []const ShardFile) ?[32]u8 {
+    var hasher = Sha256.init(.{});
+    for (shards, 0..) |sf, si| {
+        if (!sf.identity.valid) return null;
+        const id = sf.identity;
+        var si_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &si_buf, si, .little);
+        hasher.update(&si_buf);
+        hasher.update(std.mem.asBytes(&id.dev));
+        hasher.update(std.mem.asBytes(&id.ino));
+        hasher.update(std.mem.asBytes(&id.size));
+        hasher.update(std.mem.asBytes(&id.mtime_ns));
+        hasher.update(std.mem.asBytes(&id.ctime_ns));
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
 
 pub const Head = struct {
     text: []const u8,
@@ -1414,15 +1507,54 @@ pub const ShardHeader = struct {
     }
 };
 
+const ShardFileIdentity = struct {
+    dev: u64 = 0,
+    ino: u64 = 0,
+    size: u64 = 0,
+    mtime_ns: i128 = 0,
+    ctime_ns: i128 = 0,
+    valid: bool = false,
+};
+
 pub const ShardFile = struct {
     header: ShardHeader,
     mapped: []align(std.heap.page_size_min) const u8,
+    identity: ShardFileIdentity = .{},
 
     fn open(gpa: Allocator, io: Io, path: []const u8) !ShardFile {
         const file = try openFilePath(io, path);
         defer file.close(io);
         const fst = try file.stat(io);
         if (fst.size < 8) return error.BadShards;
+        const identity: ShardFileIdentity = if (is_linux) blk: {
+            var stx: linux.Statx = undefined;
+            const want: linux.STATX = .{ .INO = true, .SIZE = true, .MTIME = true, .CTIME = true };
+            if (linux.errno(linux.statx(file.handle, "", linux.AT.EMPTY_PATH, want, &stx)) != .SUCCESS) break :blk .{};
+            if (!stx.mask.INO or !stx.mask.SIZE or !stx.mask.MTIME or !stx.mask.CTIME) break :blk .{};
+            break :blk .{
+                .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
+                .ino = stx.ino,
+                .size = stx.size,
+                .mtime_ns = @as(i128, stx.mtime.sec) * std.time.ns_per_s + stx.mtime.nsec,
+                .ctime_ns = @as(i128, stx.ctime.sec) * std.time.ns_per_s + stx.ctime.nsec,
+                .valid = true,
+            };
+        } else if (builtin.os.tag != .windows) blk: {
+            var info: std.c.Stat = undefined;
+            if (std.c.fstat(file.handle, &info) != 0) break :blk .{};
+            const dev_bits: u64 = switch (@typeInfo(@TypeOf(info.dev)).int.signedness) {
+                .signed => @bitCast(@as(i64, info.dev)),
+                .unsigned => @intCast(info.dev),
+            };
+            break :blk .{
+                .dev = dev_bits,
+                .ino = @intCast(fst.inode),
+                .size = fst.size,
+                .mtime_ns = fst.mtime.nanoseconds,
+                .ctime_ns = fst.ctime.nanoseconds,
+                .valid = true,
+            };
+        } else .{};
         const fsize = std.math.cast(usize, fst.size) orelse return error.BadShards;
         const mapped = try common.mmapReadPrivate(file.handle, fsize);
         errdefer common.munmapSlice(mapped);
@@ -1430,7 +1562,7 @@ pub const ShardFile = struct {
         if (hdr_len > fst.size - 8 or hdr_len > max_manifest_bytes) return error.BadShards;
         const hdr_end: usize = @intCast(8 + hdr_len);
         const header = try parseShardHeader(gpa, mapped[8..hdr_end], fst.size, 8 + hdr_len);
-        return .{ .header = header, .mapped = mapped };
+        return .{ .header = header, .mapped = mapped, .identity = identity };
     }
 
     fn close(self: *ShardFile) void {
@@ -2397,7 +2529,21 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
     }
 
     if (options.verify_payload) {
-        try verifyShardsAndEntries(gpa, shards, pm.head.shards, pm.entries, options.threads orelse defaultVerifyThreads(), why);
+        var manifest_sha256: [32]u8 = undefined;
+        Sha256.hash(raw, &manifest_sha256, .{});
+        const shards_digest = computeShardsDigest(shards);
+        verify_flight_mu.lock();
+        defer verify_flight_mu.unlock();
+        const already_verified = options.reuse_verified and if (shards_digest) |sd|
+            isContainerVerified(pm.head.weights_sha256, manifest_sha256, sd, pm.head.total_shard_bytes, shards.len, options.every)
+        else
+            false;
+        if (!already_verified) {
+            try verifyShardsAndEntries(gpa, shards, pm.head.shards, pm.entries, options.threads orelse defaultVerifyThreads(), why);
+            if (shards_digest) |sd| {
+                markContainerVerified(pm.head.weights_sha256, manifest_sha256, sd, pm.head.total_shard_bytes, shards.len, options.every);
+            }
+        }
     }
     return .{
         .gpa = gpa,

@@ -1230,10 +1230,22 @@ pub fn openFitq2ContainerAndConfig(
     expected_arch: ?model_config.ModelArch,
     verify_payload: bool,
 ) !OpenedFitq2Container {
+    return openFitq2ContainerAndConfigEx(allocator, io, fitq2_path, expected_arch, verify_payload, false);
+}
+
+pub fn openFitq2ContainerAndConfigEx(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    fitq2_path: []const u8,
+    expected_arch: ?model_config.ModelArch,
+    verify_payload: bool,
+    reuse_verified: bool,
+) !OpenedFitq2Container {
     const dir_path = fitq2DirPath(fitq2_path);
     var c = try fitq2.open(allocator, io, dir_path, .{
         .check_config = true,
         .verify_payload = verify_payload,
+        .reuse_verified = reuse_verified,
     });
     errdefer c.close();
     const mc = try loadFitq2DirConfig(allocator, io, dir_path, expected_arch, expected_arch == .mistral5);

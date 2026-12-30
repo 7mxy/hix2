@@ -579,6 +579,33 @@ fn fitqUseSlc(
     return if (stream) 1 else 0;
 }
 
+fn chooseFitq2Bm16SmallMSplitK(
+    blk_k: u32,
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    cu_count: u32,
+    max_partial_elems: usize,
+) u32 {
+    const n_kb: u32 = k_cols / blk_k;
+    if (n_kb < 4 or k_cols < 512) return 1;
+    const ctas: u32 = (r_total + 127) / 128;
+    const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
+    if (ctas == 0 or ctas >= eff_cu) return 1;
+    const target_ctas: u32 = eff_cu * 8;
+    var max_sk: u32 = 1;
+    while (max_sk * 2 <= 16 and ctas * max_sk * 2 <= target_ctas) {
+        max_sk *= 2;
+    }
+    var sk: u32 = max_sk;
+    while (sk > 1) : (sk /= 2) {
+        if (n_kb >= sk and @as(usize, sk) * @as(usize, m_tokens) * @as(usize, r_total) <= max_partial_elems) {
+            return sk;
+        }
+    }
+    return 1;
+}
+
 fn chooseBlockedGemmSplitK(
     blk_k: u32,
     bm: u32,
@@ -1774,10 +1801,15 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 m_tokens >= 2 and m_tokens <= 4 and sk8_fk.has_m4_sk8 and
                 fd0.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd0.k_cols >= 512 and
                 (fd0.r_total % 32) == 0 and g_r >= 32 and g_r <= 64;
-            const use_v2_m4_sk4 = !rk.k.is_metal and !use_v2_m4_sk8 and is_v2 and m_tokens >= 2 and m_tokens <= 4 and
+            const bm16_small_m_sk: u32 = if (!rk.k.is_metal and !use_v2_m4_sk8 and is_v2 and m_tokens >= 2 and m_tokens <= 4 and
+                fd0.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd0.k_cols >= 512 and g_r >= 32 and g_r <= 64 and
+                (g_r < 64 or fd0.code != abi.HIX2_FITQ_CODE_FQ6 or m_tokens >= 3))
+                chooseFitq2Bm16SmallMSplitK(128, m_tokens, fd0.r_total, fd0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS)
+            else
+                1;
+            const use_v2_bm16_small_m = (bm16_small_m_sk > 1);
+            const use_v2_m4_sk4 = !rk.k.is_metal and !use_v2_m4_sk8 and !use_v2_bm16_small_m and is_v2 and m_tokens >= 2 and m_tokens <= 4 and
                 multi_fk.has_m4_sk4 and fd0.k_cols >= 512 and g_r >= 64;
-            const use_v2_bm16_small_m = !rk.k.is_metal and !use_v2_m4_sk8 and is_v2 and (m_tokens == 3 or m_tokens == 4) and
-                fd0.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd0.k_cols >= 512 and g_r >= 32 and g_r < 64;
             const use_v2_multi = (metal_sk4_multi_kern != null) or use_v2_m4_sk8 or use_v2_m4_sk4 or
                 (is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8 and (g_r >= cu_count * 4));
             const use_plain8 = is_v2 and fd0.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and rk.k.fitq2.plain8_wave32 != null and
@@ -1865,7 +1897,9 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 } else fk;
                 const use_bn128 = is_v2 and is_bm64 and bn_fk.has_bm64_bn128;
                 const bn: u32 = if (is_bm16 or use_bn128) 128 else 64;
-                const sk = if (is_v2)
+                const sk = if (use_v2_bm16_small_m)
+                    chooseFitq2Bm16SmallMSplitK(128, m_tokens, fd0.r_total, fd0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS)
+                else if (is_v2)
                     chooseBlockedGemmSplitK(128, bm, bn, m_tokens, fd0.r_total, fd0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS)
                 else
                     chooseBlockedDenseSplitK(64, m_tokens, fd0.r_total, fd0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);

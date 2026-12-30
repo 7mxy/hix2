@@ -369,4 +369,83 @@ static inline void kir_metal_moe_stage_a_u4(
     }
 }
 
+// Reusable 4-byte TG LUT gather for HI2 v6/v7 codebook decoders (cid=17/18/38).
+static inline uint32_t kir_metal_hi2_lut_u8x4_tg(threadgroup const uint8_t* lut, uint32_t idx) {
+    const uint32_t b0 = uint32_t(lut[idx & 0x7Fu]);
+    const uint32_t b1 = uint32_t(lut[(idx >> 8) & 0x7Fu]);
+    const uint32_t b2 = uint32_t(lut[(idx >> 16) & 0x7Fu]);
+    const uint32_t b3 = uint32_t(lut[(idx >> 24) & 0x7Fu]);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+// Shared Wave32 TG-LUT pair decoder for HI2 v6/v7 p3sum codebooks (cid=17/18/38).
+template <
+    uint32_t CID,
+    typename LoadWordFn,
+    typename ShflU32Fn,
+    typename Umul24Fn,
+    typename AlignBitFn,
+    typename ExtractKsc9Fn,
+    typename ExtractKsc7Fn>
+static inline void kir_metal_hi2_decode_p3sum_pair_tg(
+    uint32_t lane,
+    uint32_t k0,
+    uint32_t k1,
+    threadgroup const uint8_t* tg_lut,
+    LoadWordFn load_word_fn,
+    ShflU32Fn shfl_u32_fn,
+    Umul24Fn umul24_fn,
+    AlignBitFn alignbit_fn,
+    ExtractKsc9Fn extract_ksc9_fn,
+    ExtractKsc7Fn extract_ksc7_fn,
+    thread uint32_t& q03,
+    thread uint32_t& q47) {
+    const uint32_t w_lo = load_word_fn();
+    const uint32_t h = lane & 1u;
+    if constexpr (CID == 17u) {
+        uint32_t x0 = 0u, x1 = 0u;
+        extract_ksc9_fn(w_lo, lane, x0, x1);
+        const uint32_t f_raw = shfl_u32_fn(w_lo, 18u + (lane >> 2));
+        const uint32_t f_sh = f_raw >> ((lane & 3u) * 2u);
+        const uint32_t a0 = umul24_fn(x0, k0);
+        const uint32_t a1 = umul24_fn(x1, k1);
+        const uint32_t v0 = kir_metal_hi2_lut_u8x4_tg(tg_lut, (a0 >> 1) & 0x77777777u);
+        const uint32_t v1 = kir_metal_hi2_lut_u8x4_tg(tg_lut, (a1 >> 1) & 0x77777777u);
+        q03 = (((v0 + (f_sh & 0x01010101u) * 32u) + 0x80808080u) - 0x90909090u) ^ 0x80808080u;
+        q47 = (((v1 + ((f_sh >> 1) & 0x01010101u) * 32u) + 0x80808080u) - 0x90909090u) ^ 0x80808080u;
+    } else if constexpr (CID == 18u) {
+        uint32_t x0 = 0u, x1 = 0u;
+        extract_ksc7_fn(w_lo, lane, x0, x1);
+        const uint32_t f_raw = shfl_u32_fn(w_lo, 14u + (lane >> 1));
+        const uint32_t f_sh = f_raw >> (h * 4u);
+        const uint32_t a0 = umul24_fn(x0, k0);
+        const uint32_t a1 = umul24_fn(x1, k1);
+        const uint32_t v0 = kir_metal_hi2_lut_u8x4_tg(tg_lut, (a0 >> 1) & 0x77777777u);
+        const uint32_t v1 = kir_metal_hi2_lut_u8x4_tg(tg_lut, (a1 >> 1) & 0x77777777u);
+        const uint32_t fw0 = (f_sh << 2) & 0x0C0C0C0Cu;
+        const uint32_t fw1 = f_sh & 0x0C0C0C0Cu;
+        q03 = (((fw0 << 2) + fw0) + v0) ^ 0x80808080u;
+        q47 = (((fw1 << 2) + fw1) + v1) ^ 0x80808080u;
+    } else {
+        int s0 = static_cast<int>((2u * lane + 1u) * 10u) - 24;
+        if (s0 < 0) s0 += 640;
+        const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
+        const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
+        const uint32_t wi1 = (wi0 + 1u < 20u) ? (wi0 + 1u) : 0u;
+        const uint32_t wa = shfl_u32_fn(w_lo, wi0);
+        const uint32_t wb = shfl_u32_fn(w_lo, wi1);
+        const uint32_t sh0 = 40u - sb0, sh1 = sh0 - 10u;
+        const uint32_t x0 = ((sh0 >= 32u) ? (wa >> (sh0 - 32u)) : alignbit_fn(wa, wb, sh0)) & 0xFFFFFFu;
+        const uint32_t x1 = ((sh1 >= 32u) ? (wa >> (sh1 - 32u)) : alignbit_fn(wa, wb, sh1)) & 0xFFFFFFu;
+        const uint32_t f_raw = shfl_u32_fn(w_lo, 20u + (lane >> 2));
+        const uint32_t fsb = (lane & 3u) * 2u;
+        const uint32_t a0 = umul24_fn(x0, k0);
+        const uint32_t a1 = umul24_fn(x1, k1);
+        const uint32_t v0 = kir_metal_hi2_lut_u8x4_tg(tg_lut, (a0 >> 1) & 0x77777777u);
+        const uint32_t v1 = kir_metal_hi2_lut_u8x4_tg(tg_lut, (a1 >> 1) & 0x77777777u);
+        q03 = ((v0 + ((f_raw >> fsb) & 0x01010101u) * 24u) - 0x0C0C0C0Cu) ^ 0x80808080u;
+        q47 = ((v1 + ((f_raw >> (fsb + 1u)) & 0x01010101u) * 24u) - 0x0C0C0C0Cu) ^ 0x80808080u;
+    }
+}
+
 } // namespace hix2_metal

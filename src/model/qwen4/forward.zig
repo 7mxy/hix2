@@ -1705,14 +1705,27 @@ pub fn submitV5DenseMatmulGroupUnrot(
             const metal_use_t2_sk8 = rk.k.is_metal and is_v2 and (fd0.r_total <= 16384 or (m_tokens == 1 and fd0.r_total >= 65536)) and fd0.k_cols >= 512;
             const can_metal_fused_unrot = metal_use_t2_sk8 and op.apply_unrot and fd0.rot_out == 128 and
                 (fd0.r_total & 127) == 0 and (op.out_stride & 3) == 0 and m_tokens <= 8;
-            const metal_t2_unrot_kern: ?hal.KernelDesc = if (can_metal_fused_unrot)
-                (if (m_tokens == 1) fk.gemv_a8_cta_sk8_t2_unrot128 else if (m_tokens <= 4) fk.gemv_a8_cta_sk8_t2_m4_unrot128 else fk.gemv_a8_cta_sk8_t2_m8_unrot128)
-            else
-                null;
-            const metal_t2_sk8_kern: ?hal.KernelDesc = metal_t2_unrot_kern orelse (if (metal_use_t2_sk8)
-                (if (m_tokens == 1) fk.gemv_a8_cta_sk8_t2 else if (m_tokens <= 4) fk.gemv_a8_cta_sk8_t2_m4 else if (m_tokens <= 8) fk.gemv_a8_cta_sk8_t2_m8 else null)
-            else
-                null);
+            // M=1 dense 64-core occupancy tiering on M5U (`1.19x-1.96x` on cold DRAM across R=2048..8192):
+            // R>=6144: t1_sk8 (128t, 512+ TGs, 818 GB/s); 3072<=R<6144: t1_sk16 (256t, 256+ TGs, 758 GB/s);
+            // 1024<=R<3072: cta_sk16_t2 (512t, 64 TGs x 16w, 661 GB/s).
+            const metal_m1_hi_occ: u8 = if (metal_use_t2_sk8 and m_tokens == 1 and fd0.k_cols >= 2048 and fd0.r_total <= 16384) blk_occ: {
+                if (fd0.r_total >= 6144 and (if (can_metal_fused_unrot) fk.gemv_a8_t1_sk8_unrot128 != null else fk.gemv_a8_t1_sk8 != null)) break :blk_occ 1;
+                if (fd0.r_total >= 3072 and (if (can_metal_fused_unrot) fk.gemv_a8_t1_sk16_unrot128 != null else fk.gemv_a8_t1_sk16 != null)) break :blk_occ 2;
+                if (fd0.r_total >= 1024 and (if (can_metal_fused_unrot) fk.gemv_a8_cta_sk16_t2_unrot128 != null else fk.gemv_a8_cta_sk16_t2 != null)) break :blk_occ 3;
+                break :blk_occ 0;
+            } else 0;
+            const metal_t2_unrot_kern: ?hal.KernelDesc = if (can_metal_fused_unrot) switch (metal_m1_hi_occ) {
+                1 => fk.gemv_a8_t1_sk8_unrot128,
+                2 => fk.gemv_a8_t1_sk16_unrot128,
+                3 => fk.gemv_a8_cta_sk16_t2_unrot128,
+                else => (if (m_tokens == 1) fk.gemv_a8_cta_sk8_t2_unrot128 else if (m_tokens <= 4) fk.gemv_a8_cta_sk8_t2_m4_unrot128 else fk.gemv_a8_cta_sk8_t2_m8_unrot128),
+            } else null;
+            const metal_t2_sk8_kern: ?hal.KernelDesc = metal_t2_unrot_kern orelse (if (metal_use_t2_sk8) switch (metal_m1_hi_occ) {
+                1 => fk.gemv_a8_t1_sk8,
+                2 => fk.gemv_a8_t1_sk16,
+                3 => fk.gemv_a8_cta_sk16_t2,
+                else => (if (m_tokens == 1) fk.gemv_a8_cta_sk8_t2 else if (m_tokens <= 4) fk.gemv_a8_cta_sk8_t2_m4 else if (m_tokens <= 8) fk.gemv_a8_cta_sk8_t2_m8 else null),
+            } else null);
             const metal_sk4_multi_kern: ?hal.KernelDesc = if (metal_t2_sk8_kern != null and m_tokens > 1)
                 metal_t2_sk8_kern
             else if (rk.k.is_metal and is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8)
@@ -1768,13 +1781,33 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     fk.gemv_a8_cta_sk4
                 else
                     fk.gemv_a8;
-                const dv_gx: u32 = if (use_plain8 or use_t2_sk8) (fd0.r_total + 31) / 32 else g_r;
+                const is_t1_hi_occ = (metal_m1_hi_occ == 1 or metal_m1_hi_occ == 2);
+                const dv_gx: u32 = if (use_plain8)
+                    (fd0.r_total + 31) / 32
+                else if (is_t1_hi_occ)
+                    (fd0.r_total + 15) / 16
+                else if (use_t2_sk8)
+                    (fd0.r_total + 31) / 32
+                else
+                    g_r;
                 const dv_gy: u32 = if (use_plain8) (m_tokens + 3) / 4 else if (use_v2_multi) 1 else m_tokens;
+                const dv_blk: u32 = if (use_plain8)
+                    128
+                else if (metal_m1_hi_occ == 1)
+                    128
+                else if (metal_m1_hi_occ == 2)
+                    256
+                else if (metal_m1_hi_occ == 3)
+                    512
+                else if (use_sk4)
+                    256
+                else
+                    64;
                 try self.device.submitKernelEx(
                     rk.q,
                     dv_kern,
                     .{ dv_gx, dv_gy, 1 },
-                    .{ if (use_plain8) @as(u32, 128) else if (use_sk4) @as(u32, 256) else 64, 1, 1 },
+                    .{ dv_blk, 1, 1 },
                     0,
                     std.mem.asBytes(&dv_args),
                     null,

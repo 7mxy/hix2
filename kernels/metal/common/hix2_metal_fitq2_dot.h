@@ -119,23 +119,25 @@ static inline float kir_metal_fitq2_splitk_sum_tg(
     return tot;
 }
 
-// Self-resetting modulo-4 atomic last-TG 128-element FWHT unrotation.
-// Each 128-row output block is written by exactly 4 t2_sk8 TGs (32 rows/TG); the 4th
-// arrival performs the in-place FWHT + output sign flip with zero extra dispatch or barrier.
-template <typename LoadVec4Fn, typename ApplySignFn, typename StoreVec4Fn>
-static inline void kir_metal_fitq2_atomic_unrot128_wave0(
+// Self-resetting modulo-`Mod` atomic last-TG 128-element FWHT unrotation.
+// Each 128-row output block is written by `Mod` TGs (e.g. 4 for t2 32-row/TG, 8 for t1 16-row/TG);
+// the last arrival performs the in-place FWHT + output sign flip with zero extra dispatch or barrier.
+template <uint32_t Mod, typename LoadVec4Fn, typename ApplySignFn, typename StoreVec4Fn>
+static inline void kir_metal_fitq2_atomic_unrot128_wave0_mod(
     device atomic_uint* ctr,
     uint32_t ctr_idx,
     uint32_t lane,
     LoadVec4Fn load4_fn,
     ApplySignFn apply_sign_fn,
     StoreVec4Fn store4_fn) {
+    static_assert((Mod & (Mod - 1u)) == 0u && Mod >= 1u, "Mod must be a power of 2");
     simdgroup_barrier(mem_flags::mem_device);
     uint32_t is_last = 0u;
     if (lane == 0u) {
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         const uint32_t old = atomic_fetch_add_explicit(&ctr[ctr_idx], 1u, memory_order_relaxed);
-        is_last = ((old & 3u) == 3u) ? 1u : 0u;
+        constexpr uint32_t kMask = Mod - 1u;
+        is_last = ((old & kMask) == kMask) ? 1u : 0u;
         if (is_last) atomic_store_explicit(&ctr[ctr_idx], 0u, memory_order_relaxed);
     }
     if (simd_broadcast(is_last, 0) != 0u) {
@@ -146,6 +148,18 @@ static inline void kir_metal_fitq2_atomic_unrot128_wave0(
         apply_sign_fn(v);
         store4_fn(v);
     }
+}
+
+template <typename LoadVec4Fn, typename ApplySignFn, typename StoreVec4Fn>
+static inline void kir_metal_fitq2_atomic_unrot128_wave0(
+    device atomic_uint* ctr,
+    uint32_t ctr_idx,
+    uint32_t lane,
+    LoadVec4Fn load4_fn,
+    ApplySignFn apply_sign_fn,
+    StoreVec4Fn store4_fn) {
+    kir_metal_fitq2_atomic_unrot128_wave0_mod<4u>(
+        ctr, ctr_idx, lane, load4_fn, apply_sign_fn, store4_fn);
 }
 
 // Deterministic self-resetting modulo-`sk` last-TG split-K reduction for small-M NAX GEMV.
@@ -202,6 +216,133 @@ static inline void kir_metal_fitq2_nax8_gsk_reduce_unrot(
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         if (tid < 32u) {
             unrot_wave0_fn(tid);
+        }
+    }
+}
+
+// High-occupancy M=1 16-row/TG dense GEMV (`t1_sk8`: WAVES=4 / 128t, `t1_sk16`: WAVES=8 / 256t).
+// Doubles TG count vs t2_sk8 for 64-core M5U occupancy, with coherent atomic_uint* FP16 handoff
+// and modulo-8 self-resetting FWHT unrot128 when `FusedUnrot128` is enabled.
+template <
+    uint32_t WAVES,
+    bool UseS16,
+    bool FusedUnrot128,
+    typename DecodeFn,
+    typename UnpackF4Fn,
+    typename BlkContribI32Fn,
+    typename BlkContribF4Fn,
+    typename LoadVec4Fn,
+    typename ApplyOutSignFn,
+    typename StoreElemFn,
+    typename StoreVec4Fn>
+static inline void kir_metal_fitq2_gemv_a8_t1(
+    uint64_t out_va,
+    uint64_t ctr_va,
+    uint32_t out_stride,
+    uint32_t out_f32,
+    uint32_t r_total,
+    uint32_t k_cols,
+    uint32_t tile_r,
+    uint32_t pid,
+    uint32_t tid,
+    device const uint4* xi_v4,
+    device const float* xsc_row,
+    device const int32_t* xsum_row,
+    device const float* eff_scale,
+    threadgroup float* tg_red,
+    DecodeFn decode_fn,
+    UnpackF4Fn unpack_f4_fn,
+    BlkContribI32Fn blk_contrib_i32_fn,
+    BlkContribF4Fn blk_contrib_f4_fn,
+    LoadVec4Fn load_vec4_fn,
+    ApplyOutSignFn apply_out_sign_fn,
+    StoreElemFn store_elem_fn,
+    StoreVec4Fn store_vec4_fn) {
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t r = lane & 15u;
+    const uint32_t kh = lane >> 4;
+    const uint32_t half_base = lane & 16u;
+    const uint32_t skp = wave * 2u + kh;
+    constexpr uint32_t SK = WAVES * 2u;
+    const uint32_t col = tile_r * 16u + r;
+    const uint32_t k_tiles = k_cols >> 4;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+
+    float acc_f32 = 0.0f;
+    for (uint32_t kb = skp; kb < k_blk; kb += SK) {
+        const uint32_t kt_begin = kb * 8u;
+        const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
+        if constexpr (UseS16) {
+            int32_t blk_i = 0;
+            for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                uint32_t q[4];
+                decode_fn(kt, r, half_base, q);
+                short4 qs0, qs1, qs2, qs3;
+                kir_metal_fitq2_unpack_q_s16(q, qs0, qs1, qs2, qs3);
+                blk_i += kir_metal_fitq2_dot16_s16_u4(qs0, qs1, qs2, qs3, xi_v4[kt]);
+            }
+            acc_f32 += blk_contrib_i32_fn(blk_i, xsc_row[kb], xsum_row[kb]);
+        } else {
+            float4 blk_acc = float4(0.0f);
+            for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                uint32_t q[4];
+                decode_fn(kt, r, half_base, q);
+                float4 qf0, qf1, qf2, qf3;
+                unpack_f4_fn(q, qf0, qf1, qf2, qf3);
+                blk_acc = kir_metal_fitq2_fma16_u4(qf0, qf1, qf2, qf3, xi_v4[kt], blk_acc);
+            }
+            acc_f32 += blk_contrib_f4_fn(blk_acc, xsc_row[kb], xsum_row[kb]);
+        }
+    }
+
+    acc_f32 += simd_shuffle_xor(acc_f32, static_cast<ushort>(16u));
+    if (wave > 0u && kh == 0u) tg_red[(wave - 1u) * 16u + r] = acc_f32;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wave == 0u) {
+        if (kh == 0u) {
+            float tot = acc_f32;
+            #pragma unroll
+            for (uint32_t s = 0u; s < WAVES - 1u; ++s) tot += tg_red[s * 16u + r];
+            const float out_v = (col < out_stride) ? (tot * eff_scale[col]) : 0.0f;
+            if constexpr (FusedUnrot128) {
+                // On AGXMetalG17X, non-atomic 32B/TG half stores sharing a 64B cacheline with sibling t1 TGs
+                // are not coherent across atomic_thread_fence(seq_cst); route FP16 through atomic_uint*.
+                const float out_nbr = simd_shuffle_xor(out_v, static_cast<ushort>(1u));
+                if (!out_f32) {
+                    if ((lane & 1u) == 0u && col + 1u < out_stride) {
+                        const uint32_t packed = as_type<uint32_t>(half2(half(out_v), half(out_nbr)));
+                        const uint64_t idx_u32 = (uint64_t(pid) * out_stride + col) >> 1;
+                        atomic_store_explicit(reinterpret_cast<device atomic_uint*>(out_va) + idx_u32, packed, memory_order_relaxed);
+                    }
+                } else if (col < out_stride) {
+                    store_elem_fn(uint64_t(pid) * out_stride + col, out_v);
+                }
+            } else if (col < out_stride) {
+                store_elem_fn(uint64_t(pid) * out_stride + col, out_v);
+            }
+        }
+        if constexpr (FusedUnrot128) {
+            const uint32_t n_b128 = r_total >> 7;
+            const uint32_t b128 = tile_r >> 3;
+            const uint32_t col_u = b128 * 128u + lane * 4u;
+            const uint64_t off_u = uint64_t(pid) * out_stride + col_u;
+            kir_metal_fitq2_atomic_unrot128_wave0_mod<8u>(
+                reinterpret_cast<device atomic_uint*>(ctr_va),
+                pid * n_b128 + b128,
+                lane,
+                [&](thread float (&v)[4]) {
+                    if (!out_f32) {
+                        device atomic_uint* o_u32 = reinterpret_cast<device atomic_uint*>(out_va) + (off_u >> 1);
+                        const half2 h0 = as_type<half2>(atomic_load_explicit(o_u32 + 0u, memory_order_relaxed));
+                        const half2 h1 = as_type<half2>(atomic_load_explicit(o_u32 + 1u, memory_order_relaxed));
+                        v[0] = float(h0.x); v[1] = float(h0.y); v[2] = float(h1.x); v[3] = float(h1.y);
+                    } else {
+                        load_vec4_fn(off_u, v);
+                    }
+                },
+                [&](thread float (&v)[4]) { apply_out_sign_fn(col_u, v); },
+                [&](thread const float (&v)[4]) { store_vec4_fn(off_u, v); });
         }
     }
 }

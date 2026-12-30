@@ -3457,6 +3457,55 @@ kernel void hix2_qwen4_qsa_attn_f16(
         args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull, args.kv_res_va, tid, tg_scratch);
 }
 
+struct Hix2MetalQsaAttnBatchArgs {
+    uint64_t q_va;
+    uint64_t gate_va;
+    uint64_t kv_pool_va;
+    uint64_t out_va;
+    uint64_t kv_res_va;
+    uint64_t block_table_vas[4];
+    uint64_t sel_blocks_vas[4];
+    uint64_t sel_counts_vas[4];
+    uint32_t tok_offs[4];
+    uint32_t pos_start[4];
+    uint32_t seq_len_total[4];
+    uint32_t use_sparse[4];
+    uint32_t batch_count;
+    uint32_t num_q_heads;
+    uint32_t num_kv_heads;
+    uint32_t block_size;
+    uint32_t compress_ratio;
+    uint32_t max_sel_blocks;
+    float attn_scale;
+    uint32_t kv_mode;
+};
+static_assert(sizeof(Hix2MetalQsaAttnBatchArgs) == 232, "Hix2MetalQsaAttnBatchArgs size");
+
+// Batched single-token QSA FlashAttention for concurrent decode (c=2..4/launch).
+// Grid: (num_kv_heads, batch_count, 1), Block: (256, 1, 1).
+kernel void hix2_qwen4_qsa_attn_batch_f16(
+    constant Hix2MetalQsaAttnBatchArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint kh = bg.x;
+    const uint b = bg.y;
+    if (b >= args.batch_count || kh >= args.num_kv_heads) return;
+#if HIX2_METAL_HAS_NAX
+    threadgroup uint4 tg_scratch[1592]; // 25,472 B <= 32 KiB
+#else
+    threadgroup uint4 tg_scratch[1025]; // 16,400 B <= 32 KiB
+#endif
+    const uint64_t tok_stride_bytes = uint64_t(args.tok_offs[b]) * uint64_t(args.num_q_heads) * 256u * 2u;
+    q4_qsa_attn_flash_core<false>(
+        0u, kh, 0u, 1u,
+        args.pos_start[b], args.seq_len_total[b], args.num_q_heads, args.num_kv_heads,
+        args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse[b],
+        args.attn_scale, args.kv_mode,
+        args.q_va + tok_stride_bytes, args.gate_va + tok_stride_bytes, args.kv_pool_va,
+        args.block_table_vas[b], args.sel_blocks_vas[b], args.sel_counts_vas[b],
+        args.out_va + tok_stride_bytes, 0ull, 0ull, args.kv_res_va, tid, tg_scratch);
+}
+
 kernel void hix2_qwen4_qsa_attn_split_f16(
     constant Hix2Qwen4QsaAttnSplitArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],

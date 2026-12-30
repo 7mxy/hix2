@@ -8568,7 +8568,100 @@ pub fn submitLayerQsa(
         var any_split = false;
         var first_attn = true;
 
-        for (items, 0..) |it, bi| {
+        var can_batch_qsa = (rk.k.is_metal and verify_opt == null and items.len >= 2 and
+            self.cfg.kv_mode == .fp16 and !isSoloSpecBidirActive(self) and
+            D == 256 and rk.k.qsa_attn_batch.symbol_ptr != 0);
+        if (can_batch_qsa) {
+            for (items, 0..) |it, bi| {
+                const len_i: u32 = @intCast(it.tokens.len);
+                const seq_len_total_i: u32 = it.pos_start + len_i;
+                const use_sparse_i: u32 = if (qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) 1 else 0;
+                const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
+                const would_split = (!rk.k.is_metal or (rk.k.qsa_attn_split.symbol_ptr != 0 and rk.k.qsa_attn_reduce.symbol_ptr != 0)) and
+                    (bi < split_offs.len and len_i <= self.max_split_toks) and span_i >= 128;
+                if (len_i != 1 or would_split) {
+                    can_batch_qsa = false;
+                    break;
+                }
+            }
+        }
+        if (can_batch_qsa) {
+            const MetalQsaAttnBatchArgs = extern struct {
+                q_va: u64,
+                gate_va: u64,
+                kv_pool_va: u64,
+                out_va: u64,
+                kv_res_va: u64,
+                block_table_vas: [4]u64,
+                sel_blocks_vas: [4]u64,
+                sel_counts_vas: [4]u64,
+                tok_offs: [4]u32,
+                pos_start: [4]u32,
+                seq_len_total: [4]u32,
+                use_sparse: [4]u32,
+                batch_count: u32,
+                num_q_heads: u32,
+                num_kv_heads: u32,
+                block_size: u32,
+                compress_ratio: u32,
+                max_sel_blocks: u32,
+                attn_scale: f32,
+                kv_mode: u32,
+            };
+            const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
+            var b0: usize = 0;
+            while (b0 < items.len) : (b0 += 4) {
+                const b1 = @min(b0 + 4, items.len);
+                const bc: u32 = @intCast(b1 - b0);
+                var qba = MetalQsaAttnBatchArgs{
+                    .q_va = rk.scratch.qsa_q.va,
+                    .gate_va = rk.scratch.qsa_gate.va,
+                    .kv_pool_va = qsa_kv_va,
+                    .out_va = rk.scratch.qsa_attn_out.va,
+                    .kv_res_va = if (is_stage) 0 else qsa_kv_res_va,
+                    .block_table_vas = @splat(0),
+                    .sel_blocks_vas = @splat(0),
+                    .sel_counts_vas = @splat(0),
+                    .tok_offs = @splat(0),
+                    .pos_start = @splat(0),
+                    .seq_len_total = @splat(0),
+                    .use_sparse = @splat(0),
+                    .batch_count = bc,
+                    .num_q_heads = h_q,
+                    .num_kv_heads = h_kv,
+                    .block_size = 16,
+                    .compress_ratio = i_comp,
+                    .max_sel_blocks = max_sel,
+                    .attn_scale = attn_scale_qsa,
+                    .kv_mode = @backingInt(self.cfg.kv_mode),
+                };
+                for (items[b0..b1], 0..) |it, j| {
+                    const bi = b0 + j;
+                    const toff: u64 = self.batch_tok_offs[bi];
+                    const seq_len_total_i: u32 = it.pos_start + 1;
+                    const use_sparse_i: u32 = if (qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) 1 else 0;
+                    const qsa_bt_va = kp.block_table_slices[lw.sub_idx].va +
+                        @as(u64, it.sl.slot_idx) * max_blks_per_seq * 4;
+                    qba.block_table_vas[j] = if (is_stage) rk.qsa_kvstream.*.?.stageBtVa(lw.sub_idx, bi) else qsa_bt_va;
+                    qba.sel_blocks_vas[j] = if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0;
+                    qba.sel_counts_vas[j] = if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0;
+                    qba.tok_offs[j] = @intCast(toff);
+                    qba.pos_start[j] = it.pos_start;
+                    qba.seq_len_total[j] = seq_len_total_i;
+                    qba.use_sparse[j] = use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT;
+                    if (bi < split_cnts.len) split_cnts[bi] = 0;
+                }
+                try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_batch, .{ h_kv, bc, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qba), null, if (first_attn) q_pipe else q_par);
+                if (graph_cap) |gc| {
+                    for (0..bc) |j| {
+                        const bi = b0 + j;
+                        try gc.recordPatch(@intCast(bi), @offsetOf(MetalQsaAttnBatchArgs, "pos_start") + @as(u32, @intCast(j * 4)), .pos_u32);
+                        try gc.recordPatch(@intCast(bi), @offsetOf(MetalQsaAttnBatchArgs, "seq_len_total") + @as(u32, @intCast(j * 4)), .seq_len_u32);
+                    }
+                }
+                first_attn = false;
+            }
+        } else for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
             const pad_len_i: u32 = @intCast(it.tokens.len);
             const len_i: u32 = verifyItemActiveLen(verify_opt, bi, pad_len_i);

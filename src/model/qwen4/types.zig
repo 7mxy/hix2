@@ -312,6 +312,7 @@ pub const Qwen4Kernels = struct {
     qsa_idx_score_decode: ?hal.KernelDesc = null,
     qsa_idx_topk_select: hal.KernelDesc,
     qsa_attn: hal.KernelDesc,
+    qsa_attn_batch: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     qsa_attn_split: hal.KernelDesc,
     qsa_attn_prefill: hal.KernelDesc,
     qsa_union_2tok: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -807,6 +808,7 @@ fn loadQwen4KernelsMetal(
     k.qsa_idx_score_gemm = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_score_gemm_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_idx_topk_select = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_topk_select_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_attn = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_f16");
+    k.qsa_attn_batch = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_batch_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_attn_split = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_split_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_attn_prefill = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_prefill_nax_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_union_2tok = device.getKernel(q4m_mod, "hix2_qwen4_qsa_union_2tok") catch std.mem.zeroes(hal.KernelDesc);

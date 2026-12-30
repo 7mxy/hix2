@@ -262,6 +262,11 @@ fn makeCommonServeOpts(
         .capture_resid_dir = cli.capture_resid_dir,
         .expert_profile = cli.expert_profile,
         .expert_profile_save = cli.expert_profile_save,
+        .no_expert_profile_save = cli.no_expert_profile_save,
+        .tune_experts_mode = cli.command == .@"tune-experts",
+        .tune_corpus_path = cli.tune_corpus_path,
+        .tune_out_path = cli.tune_out_path,
+        .tune_max_tokens = cli.tune_max_tokens,
         .moe_topk = cli.moe_topk,
         .moe_token_alpha = cli.moe_token_alpha,
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
@@ -269,6 +274,7 @@ fn makeCommonServeOpts(
         .cpu_threads = cli.cpu_threads,
         .prefill_chunk_opt = cli.prefill_chunk_opt,
         .prefill_span_opt = cli.prefill_span_opt,
+        .approx_prefill = cli.approx_prefill,
         .sdma_explicit = cli.sdma_explicit,
     };
 }
@@ -672,12 +678,17 @@ pub fn main(init: std.process.Init) !void {
     );
     try cli.validateServePrefillChunk(active_model_cfg.arch, out);
     try cli.validateServePrefillSpan(active_model_cfg.arch, out);
+    try cli.validateServeApproxPrefill(active_model_cfg.arch, out);
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
     const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
     const is_lfm3_serve = cli.isServe() and (active_model_cfg.arch == .lfm3_omni or active_model_cfg.arch == .lfm3_vl or active_model_cfg.arch == .lfm3);
     const is_mistral5_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .mistral5;
     const is_glimmer_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .muse_glimmer;
-    const is_deepseek41_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .deepseek41;
+    const is_deepseek41_serve = (cli.run_test_server or cli.isServe() or cli.command == .@"tune-experts") and active_model_cfg.arch == .deepseek41;
+    if (cli.command == .@"tune-experts" and active_model_cfg.arch != .deepseek41) {
+        try out.print("Error: 'hix2 tune-experts' currently supports deepseek41 (got {s})\n", .{@tagName(active_model_cfg.arch)});
+        return error.UnsupportedModelArchitecture;
+    }
     const is_modernbert_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .modernbert;
     const is_hy41_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .hy41;
     const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve and !is_deepseek41_serve and !is_modernbert_serve and !is_hy41_serve;
@@ -1660,6 +1671,8 @@ test {
     _ = arena;
     _ = hazards;
     _ = @import("sched/prof.zig");
+    _ = @import("sched/expert_profile.zig");
+    _ = @import("cli/tune_experts.zig");
     _ = vpage;
     _ = vpage_test;
     _ = kv_offload;

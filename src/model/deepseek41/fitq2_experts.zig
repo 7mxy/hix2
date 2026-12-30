@@ -158,6 +158,93 @@ test "wide FITQ2 loan reserves space across both banks" {
     try std.testing.expectEqual(@as(usize, 0), prefillBankSlots(0, 40));
 }
 
+/// Packed multi-layer transient loan layout for TP=4 FITQ2 decode (`hot = 12/16/20/24`).
+/// Preserves the `wide_loan=1` adaptive LoanCache budget and guarantees
+/// `stage_slots + sum(hot_slots) <= 2 * slots` so `c=4` never wipes LoanCache.
+pub const PackedLoan = struct {
+    pub fn untouched(item: PackedLoan, bank_stride: usize, experts: usize) bool {
+        if (experts != 192 or item.slots <= experts or item.slots >= 488 or
+            item.stride == 0 or item.stride > bank_stride or item.offset >= item.stride or
+            bank_stride > std.math.maxInt(u32) or item.base < DecodeStage.default_single_slots) return false;
+        const start = @as(u64, item.offset) + @as(u64, item.base) * item.stride;
+        if (!validWidth(item.hot)) return false;
+        const end = start + @as(u64, item.hot) * item.stride;
+        const bank = item.slots * bank_stride;
+        const used = experts * bank_stride;
+        return (start >= used and end <= bank) or
+            (start >= bank + used and end <= 2 * bank);
+    }
+
+    slots: usize,
+    stride: u32,
+    offset: u32,
+    base: u32,
+    hot: u32 = 24,
+
+    pub fn validWidth(n: usize) bool {
+        return n == 12 or n == 16 or n == 20 or n == 24;
+    }
+
+    pub fn chooseHot(n: u32, raw: ?[]const u8) !u32 {
+        if (n != 24) return n;
+        const text = raw orelse return n;
+        const hot = std.fmt.parseInt(u32, text, 10) catch return error.InvalidFitq2ExpertPlacement;
+        if (!validWidth(hot)) return error.InvalidFitq2ExpertPlacement;
+        return hot;
+    }
+
+    pub fn plan(world: u32, shards: u32, fixed: bool, pages: []const usize, cold: usize, stage: usize, hot: usize, out: []PackedLoan) !?usize {
+        if (world != 4 or shards != 2 or !fixed or pages.len != 40 or !validWidth(hot) or stage != DecodeStage.default_single_slots) return null;
+        if (pages.len != out.len) return error.InvalidFitq2ExpertPlacement;
+        const largest = std.mem.max(usize, pages);
+        if (largest > std.math.maxInt(u32)) return error.InvalidFitq2ExpertPlacement;
+        var cursor = try std.math.mul(usize, stage + 1, largest);
+        for (pages, out) |stride, *item| {
+            if (stride == 0 or stride % 256 != 0 or cursor / stride > std.math.maxInt(u32) - hot)
+                return error.InvalidFitq2ExpertPlacement;
+            item.* = .{
+                .stride = @intCast(stride),
+                .hot = @intCast(hot),
+                .offset = @intCast(cursor % stride),
+                .base = @intCast(cursor / stride),
+                .slots = 0,
+            };
+            cursor = try std.math.add(usize, cursor, try std.math.mul(usize, hot, stride));
+        }
+        const slots = @max(cold, try std.math.divCeil(usize, cursor, 2 * largest));
+        if (slots >= (stage + hot * pages.len) / 2) return null;
+        for (out) |*item| item.slots = slots;
+        return slots;
+    }
+};
+
+test "deepseek41 FITQ2 TP4 packed bank never overlaps transient writes or preceding layers" {
+    var pages: [40]usize = undefined;
+    var layout: [40]PackedLoan = undefined;
+    for ([_]usize{ 8634112, 6911744, 7770880 }) |largest| {
+        for (0..40) |first| {
+            for (&pages, 0..) |*p, i| p.* = if (i == first or i == 19) largest else 256 * (9700 + (i * 237 + first) % 8900);
+            const slots = (try PackedLoan.plan(4, 2, true, &pages, 192, 16, 24, &layout)).?;
+            var cursor = 17 * largest;
+            for (layout, pages) |item, stride| {
+                try std.testing.expectEqual(slots, item.slots);
+                try std.testing.expect(item.offset % 256 == 0 and item.offset + 16 * stride <= 17 * largest);
+                try std.testing.expectEqual(cursor, item.offset + item.base * stride);
+                cursor += 24 * stride;
+            }
+            try std.testing.expect(2 * slots * largest >= cursor and slots >= 192 and slots < 488);
+            // #612 invariant: adaptive LoanCache keeps stage_slots fixed at default_single_slots.
+            try std.testing.expectEqual(DecodeStage.default_single_slots, DecodeStage.selectStageSlotsWithReserved(48, slots, 40 * 24));
+        }
+    }
+    for ([_]u32{ 1, 2, 8 }) |world| try std.testing.expect(try PackedLoan.plan(world, 2, true, &pages, 192, 16, 24, &layout) == null);
+    try std.testing.expect(try PackedLoan.plan(4, 4, true, &pages, 192, 16, 24, &layout) == null);
+    try std.testing.expect(try PackedLoan.plan(4, 2, false, &pages, 192, 16, 24, &layout) == null);
+    try std.testing.expect(try PackedLoan.plan(4, 2, true, &pages, 192, 16, 11, &layout) == null);
+    pages[0] = 0;
+    try std.testing.expectError(error.InvalidFitq2ExpertPlacement, PackedLoan.plan(4, 2, true, &pages, 192, 16, 24, &layout));
+}
+
 test "DecodeStage.selectStageSlots preserves adaptive LoanCache while expanding free headroom" {
     const t = std.testing;
     // No LoanCache: c=1/2 stays at 16, c=4/DSpark expands up to max_slots (32) across both idle banks.

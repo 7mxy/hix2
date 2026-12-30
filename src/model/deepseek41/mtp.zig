@@ -2165,8 +2165,7 @@ pub const MtpRuntime = struct {
         }
         const mk = try MtpKernels.load(allocator, io, device, dev_idx, hsaco_dir);
         const fitq2_k0: ?fitq.Fitq2Kernels = if (mw.is_fitq2) try fitq.Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else null;
-        // Defer 20-row scratch VRAM reservation until engine.zig wires draftBatch.
-        const batch_enabled = false;
+        const batch_enabled = batchEligible(mw.is_fitq2, mw.ep_world, mw.block_size, head_sharded, mw.stages.len, mw.top_k, max_prefill_chunk);
         const b: usize = if (batch_enabled) 20 else mw.block_size;
         const max_m: usize = @max(@as(usize, max_prefill_chunk), b);
         const h: usize = mc.hidden_size;

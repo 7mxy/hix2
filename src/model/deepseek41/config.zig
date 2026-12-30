@@ -258,6 +258,96 @@ pub fn dsparkTargetSlotForLayer(mc: *const model_config.ModelConfig, layer_idx: 
     return null;
 }
 
+pub const PromptTailPlan = struct {
+    prefix_layers: usize,
+    full_tail_rows: usize,
+
+    pub fn forModel(mc: *const model_config.ModelConfig, draft_block: u32) ?PromptTailPlan {
+        if (mc.sliding_window_size <= 1 or mc.kv_source_layer_ids_len == 0 or
+            mc.compress_ratios_len < mc.num_hidden_layers) return null;
+
+        var last_kv: i32 = -1;
+        for (mc.kv_source_layer_ids[0..mc.kv_source_layer_ids_len]) |owner| {
+            last_kv = @max(last_kv, owner);
+        }
+        if (last_kv < 0) return null;
+        var prefix_layers: usize = @as(usize, @intCast(@max(last_kv, mc.candidate_source_layer_id))) + 1;
+        for (mc.engram_layer_ids[0..mc.engram_layer_ids_len]) |layer| {
+            prefix_layers = @max(prefix_layers, @as(usize, layer) + 1);
+        }
+        if (mc.engram_layer_mask != 0) {
+            prefix_layers = @max(prefix_layers, 64 - @as(usize, @clz(mc.engram_layer_mask)));
+        }
+        if (prefix_layers >= mc.num_hidden_layers) return null;
+
+        // Upper indexer layers may create queries, but the keys must come from a prefix owner.
+        for (prefix_layers..mc.num_hidden_layers) |layer| {
+            if (compressRatioAt(mc, @intCast(layer)) > 1) return null;
+        }
+        if (draft_block > 0) {
+            if (mc.dspark_target_layer_ids_len == 0) return null;
+            for (mc.dspark_target_layer_ids[0..mc.dspark_target_layer_ids_len]) |layer| {
+                if (layer < prefix_layers or layer >= mc.num_hidden_layers) return null;
+            }
+        }
+
+        const window: usize = mc.sliding_window_size;
+        const upper_layers = mc.num_hidden_layers - prefix_layers;
+        const required_rows = upper_layers * (window - 1) + 2 * (window + @as(usize, draft_block));
+        return .{ .prefix_layers = prefix_layers, .full_tail_rows = @max(4096, required_rows) };
+    }
+
+    /// Move the short final chunk into the prefix when the complete suffix fits
+    /// one chunk or an integral number of complete chunks.
+    pub fn alignedChunk(self: PromptTailPlan, remaining: usize, capacity: usize, cached: usize) usize {
+        const normal = @min(remaining, capacity);
+        if (cached != 0 or capacity < 256 or self.full_tail_rows == 0 or (self.full_tail_rows % capacity != 0 and !(self.full_tail_rows == 2688 and capacity == 4096))) return normal;
+        if (remaining <= capacity and self.full_tail_rows < capacity) return normal;
+        const prefix = remaining -| self.full_tail_rows;
+        return if (prefix >= 256 and prefix < capacity) prefix else normal;
+    }
+
+    pub fn canShorten(self: PromptTailPlan, remaining_after_chunk: usize, cached_tokens: usize) bool {
+        return cached_tokens == 0 and remaining_after_chunk >= self.full_tail_rows;
+    }
+};
+
+test "prompt-tail requires a shared KV prefix and leaves a full-depth suffix" {
+    var mc = defaultModelConfig();
+    mc.num_hidden_layers = 40;
+    mc.sliding_window_size = 128;
+    mc.kv_source_layer_ids[0..4].* = .{ 2, 8, 14, 20 };
+    mc.kv_source_layer_ids_len = 4;
+    mc.candidate_source_layer_id = 20;
+    mc.compress_ratios_len = 40;
+    @memset(mc.compress_ratios[21..40], 1);
+    mc.dspark_target_layer_ids[0..3].* = .{ 37, 38, 39 };
+    mc.dspark_target_layer_ids_len = 3;
+
+    const plan = PromptTailPlan.forModel(&mc, 5) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 21), plan.prefix_layers);
+    try std.testing.expectEqual(@as(usize, 4096), plan.full_tail_rows);
+    try std.testing.expect(plan.canShorten(4096, 0));
+    try std.testing.expect(!plan.canShorten(4095, 0));
+    try std.testing.expect(!plan.canShorten(8192, 256));
+    try std.testing.expect(PromptTailPlan.forModel(&mc, 0) != null);
+
+    mc.compress_ratios[24] = 2;
+    try std.testing.expect(PromptTailPlan.forModel(&mc, 5) == null);
+    mc.compress_ratios[24] = 1;
+    mc.kv_source_layer_ids[3] = 39;
+    try std.testing.expect(PromptTailPlan.forModel(&mc, 5) == null);
+}
+
+test "prompt-tail chunk alignment preserves complete suffix and chunk count" {
+    const t = std.testing;
+    const plan: PromptTailPlan = .{ .prefix_layers = 21, .full_tail_rows = 4096 };
+    try t.expectEqual(@as(usize, 394), plan.alignedChunk(4490, 2048, 0));
+    try t.expectEqual(@as(usize, 2048), plan.alignedChunk(4490, 2048, 1));
+    try t.expectEqual(@as(usize, 2048), plan.alignedChunk(4351, 2048, 0));
+    try t.expectEqual(@as(usize, 1536), plan.alignedChunk(4490, 1536, 0));
+}
+
 /// Hook-table schema and plan-validation contract for DeepSeek-V4.1.
 /// Runtime GLP v1-v5 & ASP steering is wired end-to-end across `runner.zig`, `engine.zig`, and `serve.zig`
 /// (all quant formats, topologies, and HIP + Metal backends).

@@ -874,10 +874,33 @@ pub const EngramPrefetchHint = struct {
 };
 
 pub const BatchSlotRef = struct {
+    // Physical rows are contiguous per sequence for joint verify. The segment head
+    // holds `verify_rows >= 2` and trailing rows hold `0`; standard batch decode uses `1`.
+    verify_rows: u32 = 1,
     kv: *KvState,
     start_pos: u32,
     ngram: ?*engram_mod.NgramHashState = null,
 };
+
+pub fn validateJointBatch(slots: []const BatchSlotRef) !void {
+    if (slots.len < 2 or slots.len > 24) return error.InvalidArgs;
+    var i: usize = 0;
+    while (i < slots.len) {
+        const head = slots[i];
+        const width = head.verify_rows;
+        if (width < 2 or width > 6 or i + width > slots.len) return error.InvalidArgs;
+        for (0..i) |prev| {
+            if (slots[prev].kv == head.kv) return error.InvalidArgs;
+        }
+        for (1..width) |j| {
+            const r = slots[i + j];
+            if (r.verify_rows != 0 or r.kv != head.kv or r.ngram != head.ngram or r.start_pos != head.start_pos + @as(u32, @intCast(j))) {
+                return error.InvalidArgs;
+            }
+        }
+        i += width;
+    }
+}
 
 const PrefetchEngramState = struct {
     active: bool = false,
@@ -977,6 +1000,10 @@ pub const Ds41Kernels = struct {
     sparse_mla_rkv_5b: ?hal.KernelDesc = null,
     sparse_mla_rkv_4b: ?hal.KernelDesc = null,
     sparse_mla_rkv_hi4: ?hal.KernelDesc = null,
+    sparse_mla_mqa8_splitk_premat: ?hal.KernelDesc = null,
+    sparse_mla_mqa8_splitk_i8_premat: ?hal.KernelDesc = null,
+    materialize_selected_kv_f16: ?hal.KernelDesc = null,
+    materialize_selected_kv_i8: ?hal.KernelDesc = null,
     sparse_mla_splitk_reduce: ?hal.KernelDesc = null,
     mla_kv_resolve_meta: ?hal.KernelDesc = null,
     mla_kv_copy_misses: ?hal.KernelDesc = null,
@@ -1191,6 +1218,10 @@ pub const Ds41Kernels = struct {
                 .sparse_mla_mqa8_splitk_i8 = "hix2_ds41_sparse_mla_mqa8_splitk_i8",
                 .sparse_mla_mqa8_splitk_ring = "hix2_ds41_sparse_mla_mqa8_splitk_ring",
                 .sparse_mla_mqa8_splitk_i8_ring = "hix2_ds41_sparse_mla_mqa8_splitk_i8_ring",
+                .sparse_mla_mqa8_splitk_premat = "hix2_ds41_sparse_mla_mqa8_splitk_premat",
+                .sparse_mla_mqa8_splitk_i8_premat = "hix2_ds41_sparse_mla_mqa8_splitk_i8_premat",
+                .materialize_selected_kv_f16 = "hix2_ds41_materialize_selected_kv_f16",
+                .materialize_selected_kv_i8 = "hix2_ds41_materialize_selected_kv_i8",
                 .sparse_mla_splitk_reduce = "hix2_ds41_sparse_mla_splitk_reduce",
             }, .allow_missing);
             try kernel_bundle.loadOptionalInto(&out, device, moe_mod, .{
@@ -1490,6 +1521,15 @@ pub const RankState = struct {
     o_va: u64,
     mla_part_o_va: u64,
     mla_part_lse_va: u64,
+    mat_kv_va: u64 = 0,
+    mat_kv_valid: bool = false,
+    mat_kv_kv_ptr: usize = 0,
+    mat_kv_owner: usize = 0,
+    mat_kv_sel_va: u64 = 0,
+    mat_kv_pos: u32 = 0,
+    mat_kv_m: u32 = 0,
+    mat_kv_k: u32 = 0,
+    mat_kv_is_i8: bool = false,
     grouped_va: u64,
     delta_va: u64,
     comp_kv_tmp_va: u64,
@@ -2124,7 +2164,7 @@ pub const Runner = struct {
 
     pub const ExpertProfileSampler = struct {
         pub const max_sample_tokens: u32 = 8;
-        pub const decode_stride: u64 = 8;
+        pub const default_decode_stride: u64 = 8;
         pub const flush_interval_samples: u32 = 64;
 
         allocator: std.mem.Allocator,
@@ -2136,6 +2176,8 @@ pub const Runner = struct {
         num_layers: u32,
         top_k: u32,
         layer_stride_elems: usize,
+        decode_stride: u64 = default_decode_stride,
+        sample_draft_phase: bool = false,
         step_counter: u64 = 0,
         samples_since_flush: u32 = 0,
         pending_valid: bool = false,
@@ -2152,9 +2194,10 @@ pub const Runner = struct {
             if (m_tokens >= 64) return .prefill;
             const n = self.step_counter;
             self.step_counter +%= 1;
-            if ((n % decode_stride) != 0) return null;
+            const stride = @max(@as(u64, 1), self.decode_stride);
+            if ((n % stride) != 0) return null;
             if (is_batch) return .mixed;
-            if (is_verify) return .decode;
+            if (is_verify) return if (self.sample_draft_phase) .draft else .decode;
             return .decode;
         }
     };
@@ -2486,6 +2529,9 @@ pub const Runner = struct {
         const mla_part_m: usize = @max(@as(usize, 8), mtp_mod.MAX_DRAFT_BLOCK + 1);
         tot += mla_max_sk * mla_part_m * n_heads_loc * @as(usize, mc.head_dim) * 4 + 256; // mla_part_o
         tot += mla_max_sk * mla_part_m * n_heads_loc * 8 + 256; // mla_part_lse
+        if (!is_metal and tp_world == 4 and mc.head_dim == 512) {
+            tot += 8 * 512 * 512 * 2 + 256; // #307 mat_kv scratch (4 MiB/rank)
+        }
         tot += verify_cap * 4 + 64 + 256; // next_tok
         if (has_engram) {
             const n_hash_cols: usize = (@max(mc.engram_max_ngram_size, 2) - 1) * @max(mc.engram_n_heads, 1);
@@ -2802,6 +2848,10 @@ pub const Runner = struct {
             const mla_part_m: usize = @max(@as(usize, 8), mtp_mod.MAX_DRAFT_BLOCK + 1);
             const mla_part_o_va: u64 = (try arena.alloc(mla_max_sk * mla_part_m * n_heads_loc * mc.head_dim * 4, 256)).va;
             const mla_part_lse_va: u64 = (try arena.alloc(mla_max_sk * mla_part_m * n_heads_loc * 8, 256)).va;
+            const mat_kv_va: u64 = if (!is_metal and w_ranks.len == 4 and mc.head_dim == 512)
+                (try arena.alloc(8 * 512 * 512 * 2, 256)).va
+            else
+                0;
             const grouped_va = (try arena.alloc(m * o_tot_loc * 2, 256)).va;
             const delta_va = (try arena.alloc(m * h * 2, 256)).va;
             const comp_kv_tmp_va = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
@@ -2998,6 +3048,7 @@ pub const Runner = struct {
                 .o_va = o_va,
                 .mla_part_o_va = mla_part_o_va,
                 .mla_part_lse_va = mla_part_lse_va,
+                .mat_kv_va = mat_kv_va,
                 .grouped_va = grouped_va,
                 .delta_va = delta_va,
                 .comp_kv_tmp_va = comp_kv_tmp_va,
@@ -5320,7 +5371,7 @@ pub const Runner = struct {
         switch (lay.experts) {
             .fitq2 => |static_bank| {
                 var bank = overlap_bank orelse if (fitq2_staged) static_bank.staged() else static_bank;
-                if (overlap_bank == null and m_tokens <= 16 and pairs <= fitq2_experts.DecodeStage.max_pairs) {
+                if (overlap_bank == null and m_tokens <= 21 and pairs <= fitq2_experts.DecodeStage.max_pairs) {
                     if (rk.fitq2_decode_stage) |stage| {
                         const pager = rk.w.fitq2_pager.?;
                         if (pager.idlePrefillBank()) |loan| {
@@ -7007,14 +7058,68 @@ pub const Runner = struct {
                     try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, slot_m, 1 }, .{ 256, 1, 1 }, red_args);
                 }
             } else {
+                if (li == 0) rk.mat_kv_valid = false;
                 const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
                 const eff_split_k: u32 = if (slot_m <= 8) split_k else 1;
                 const use_i8_mla = rkv.main_kv_is_i8 and rk.k.sparse_mla_mqa8_splitk_i8 != null;
+                var mat_consumers: usize = 0;
+                if (kv_owner_opt) |ko| {
+                    const idx_slot = lay.index_source_slot;
+                    for (rk.w.layers) |l2| {
+                        if (l2.kv_source_slot == ko and l2.index_source_slot == idx_slot) mat_consumers += 1;
+                    }
+                }
+                const mat_k_opt = if (use_i8_mla) rk.k.materialize_selected_kv_i8 else rk.k.materialize_selected_kv_f16;
+                const premat_k_opt = if (use_i8_mla) rk.k.sparse_mla_mqa8_splitk_i8_premat else rk.k.sparse_mla_mqa8_splitk_premat;
+                const use_premat = (!can_record_patch and
+                    kv_owner_opt != null and
+                    sel_base_va != 0 and
+                    idx_topk <= 512 and
+                    mat_k_opt != null and
+                    premat_k_opt != null and
+                    shouldMaterializeSharedKv(self.is_metal, self.ranks.len, slot_m, slot_pos + slot_m, mat_consumers, head_dim, rk.mat_kv_va != 0));
+                if (use_premat) {
+                    const ko = kv_owner_opt.?;
+                    const kv_ptr: usize = @intFromPtr(slot_kv);
+                    const hit = rk.mat_kv_valid and
+                        rk.mat_kv_kv_ptr == kv_ptr and
+                        rk.mat_kv_owner == ko and
+                        rk.mat_kv_sel_va == sel_base_va and
+                        rk.mat_kv_pos == slot_pos and
+                        rk.mat_kv_m == slot_m and
+                        rk.mat_kv_k == idx_topk and
+                        rk.mat_kv_is_i8 == use_i8_mla;
+                    if (!hit) {
+                        const mat_args = abi.Hix2Ds41MatKvArgs{
+                            .src_kv_va = rkv.main_kv_vas[ko],
+                            .selected_va = sel_base_va,
+                            .out_kv_va = rk.mat_kv_va,
+                            .res_va = 0,
+                            .m_tokens = slot_m,
+                            .selected_k = idx_topk,
+                            .selected_stride = idx_topk,
+                            .head_dim = head_dim,
+                            .n_src_rows = 0,
+                            .n_slots = 0,
+                            .pad0 = 0,
+                            .pad1 = 0,
+                        };
+                        try self.sub(rk, mat_k_opt.?, .{ idx_topk, slot_m, 1 }, .{ 128, 1, 1 }, mat_args);
+                        rk.mat_kv_valid = true;
+                        rk.mat_kv_kv_ptr = kv_ptr;
+                        rk.mat_kv_owner = ko;
+                        rk.mat_kv_sel_va = sel_base_va;
+                        rk.mat_kv_pos = slot_pos;
+                        rk.mat_kv_m = slot_m;
+                        rk.mat_kv_k = idx_topk;
+                        rk.mat_kv_is_i8 = use_i8_mla;
+                    }
+                }
                 const mqa_args = abi.Hix2Ds41SparseMlaMqaArgs{
                     .q_va = slot_q_va,
                     .window_va = win_layer_va,
                     .recent_kv_va = slot_kv_va,
-                    .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
+                    .main_kv_va = if (use_premat) rk.mat_kv_va else if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
                     .selected_va = sel_base_va,
                     .sink_va = lay.attn_sink_va,
                     .out_va = slot_o_va,
@@ -7033,7 +7138,12 @@ pub const Runner = struct {
                     .scale = mla_scale,
                     .pad0 = if (use_i8_mla) abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8 else 0,
                 };
-                const mqa_k = if (use_i8_mla) rk.k.sparse_mla_mqa8_splitk_i8.? else rk.k.sparse_mla_mqa8_splitk.?;
+                const mqa_k = if (use_premat)
+                    premat_k_opt.?
+                else if (use_i8_mla)
+                    rk.k.sparse_mla_mqa8_splitk_i8.?
+                else
+                    rk.k.sparse_mla_mqa8_splitk.?;
                 try self.sub(rk, mqa_k, .{ (n_heads_loc + 7) / 8, slot_m, eff_split_k }, .{ 256, 1, 1 }, mqa_args);
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_pos });
                 if (eff_split_k > 1) {
@@ -7546,7 +7656,6 @@ pub const Runner = struct {
             cur_prev_gates_vas[ri] = rk.prev_gates_va;
         }
         var engram_wkv_prelaunched_li: ?usize = null;
-        const layer_count = mc.num_hidden_layers;
         var ep_sample_toks: u32 = 0;
         if (parity_graph == null and span_mode == .full) {
             if (self.expert_profile_sampler) |*ep| {
@@ -7563,7 +7672,7 @@ pub const Runner = struct {
         }
         for (layer_start..layer_end) |li| {
             const l_u32: u32 = @intCast(li);
-            if (manage_cold_stage and fitq2_stage and li + 1 < layer_count) {
+            if (manage_cold_stage and fitq2_stage and li + 1 < layer_end) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(li + 1);
             }
             var staged_banks: [abi.HIX2_TP_MAX_WORLD]?fitq2_experts.Bank = @splat(null);
@@ -8074,6 +8183,7 @@ pub const Runner = struct {
                     // 3. Publish compressed main_kv & index_k if kv_source (projection batched; KV publish per slot)
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, &ts_len);
                     if (lay.is_kv_source) {
+                        rk.mat_kv_valid = false;
                         const owner = lay.kv_source_slot.?;
                         const comp = lay.compressor.?;
                         if (!fitq2_comp_batched) {
@@ -8104,7 +8214,8 @@ pub const Runner = struct {
 
                     const n_kv_slots: usize = if (batch_slots_opt) |bs| bs.len else 1;
                     for (0..n_kv_slots) |si| {
-                        const slot_m: u32 = if (batch_slots_opt != null) 1 else m_tokens;
+                        const slot_m: u32 = if (batch_slots_opt) |bs| bs[si].verify_rows else m_tokens;
+                        if (slot_m == 0) continue;
                         const slot_tok_off: u32 = if (batch_slots_opt != null) @intCast(si) else 0;
                         const slot_pos: u32 = if (batch_slots_opt) |bs| bs[si].start_pos else start_pos;
                         const slot_kv: *KvState = if (batch_slots_opt) |bs| bs[si].kv else kv;
@@ -8153,6 +8264,22 @@ pub const Runner = struct {
                         if (lay.is_kv_source) {
                             const slot_ckv_va = rk.comp_kv_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
                             const slot_cg_va = rk.comp_gate_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
+                            if (save_verify_comp and ratio > 1 and batch_slots_opt != null and slot_m > 1) {
+                                const cp_elems = slot_m * head_dim;
+                                const saved = slot_kv.verifyCompRow(ri, lay.kv_source_slot.?, 0);
+                                try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                                    .src_va = slot_ckv_va,
+                                    .dst_va = saved.kv,
+                                    .n_elems = cp_elems,
+                                    .pad0 = 0,
+                                });
+                                try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                                    .src_va = slot_cg_va,
+                                    .dst_va = saved.gate,
+                                    .n_elems = cp_elems,
+                                    .pad0 = 0,
+                                });
+                            }
                             try self.submitKvPublishSlot(rk, slot_rkv, lay, slot_m, slot_pos, slot_ckv_va, slot_cg_va, patches_out, active_graph);
                         }
                     }
@@ -8186,16 +8313,18 @@ pub const Runner = struct {
                                 try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
 
                                 for (bs, 0..) |bs_ref, si| {
+                                    const seg_m = bs_ref.verify_rows;
+                                    if (seg_m == 0) continue;
                                     const slot_pos = bs_ref.start_pos;
-                                    const max_c_rows_b: u32 = (slot_pos + 1) / ratio;
+                                    const max_c_rows_b: u32 = (slot_pos + seg_m) / ratio;
                                     if (max_c_rows_b == 0) continue;
                                     const rkv = &bs_ref.kv.ranks[ri];
                                     const slot_q_idx_va = rk.q_idx_va + @as(u64, si) * idx_heads * idx_dim * 2;
                                     const slot_sel_va = rk.selected_slots[owner] + @as(u64, si) * idx_topk * 4;
 
-                                    try self.sub(rk, rk.k.rope_partial, .{ idx_heads, 1, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                                    try self.sub(rk, rk.k.rope_partial, .{ idx_heads, seg_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
                                         .x_va = slot_q_idx_va,
-                                        .m_tokens = 1,
+                                        .m_tokens = seg_m,
                                         .n_heads = idx_heads,
                                         .head_dim = idx_dim,
                                         .rope_dim = mc.qk_rope_head_dim,
@@ -8212,11 +8341,11 @@ pub const Runner = struct {
                                     });
                                     const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
                                     if (use_i8_idx_now) {
-                                        try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                                        try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (seg_m * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
                                             .src_f16_va = slot_q_idx_va,
                                             .dst_i8_va = rk.q_idx_i8_va,
                                             .dst_sc_va = rk.q_idx_sc_va,
-                                            .n_rows = idx_heads,
+                                            .n_rows = seg_m * idx_heads,
                                             .head_dim = idx_dim,
                                             .src_stride = idx_dim,
                                             .pad0 = 0,
@@ -8227,7 +8356,7 @@ pub const Runner = struct {
                                         rkv,
                                         lay,
                                         li,
-                                        1,
+                                        seg_m,
                                         slot_pos,
                                         @intCast(si),
                                         slot_q_idx_va,
@@ -8262,6 +8391,7 @@ pub const Runner = struct {
                     }
                     if (lay0_idx.is_index_source and max_c_rows0 > 0) {
                         for (self.ranks, 0..) |*rk, ri| {
+                            rk.mat_kv_valid = false;
                             const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
                             const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
                             const can_record_patch = (patches_out != null);
@@ -8366,6 +8496,8 @@ pub const Runner = struct {
                     // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
                     if (batch_slots_opt) |bs| {
                         for (bs, 0..) |bs_ref, si| {
+                            const seg_m = bs_ref.verify_rows;
+                            if (seg_m == 0) continue;
                             const tok_b: u64 = @intCast(si);
                             const slot_q_va = rk.q_va + tok_b * n_heads_loc * head_dim * 2;
                             const slot_kv_va = rk.kv_va + tok_b * head_dim * 2;
@@ -8376,7 +8508,7 @@ pub const Runner = struct {
                                 bs_ref.kv,
                                 ri,
                                 li,
-                                1,
+                                seg_m,
                                 bs_ref.start_pos,
                                 slot_q_va,
                                 slot_kv_va,
@@ -9001,7 +9133,7 @@ pub const Runner = struct {
                     }
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, &ts_len);
 
-                    if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 16 and
+                    if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 21 and
                         pairs <= fitq2_experts.DecodeStage.max_pairs and lay.experts == .fitq2)
                     {
                         const bank = lay.experts.fitq2;
@@ -11063,6 +11195,45 @@ pub const Runner = struct {
         return self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, capture_dspark_taps, next_prefetch, req_alpha, false);
     }
 
+    /// Opt-in LOSSY prefix forward (`--approx-prefill`): runs only layers `[0, prefix_layers)`
+    /// to populate shared KV/index sources without executing upper layers or the LM head.
+    pub fn forwardPrefixStep(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        prefix_layers: usize,
+        next_prefetch: ?EngramPrefetchHint,
+        req_alpha: ?f32,
+    ) !void {
+        const rk0 = &self.ranks[0];
+        if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
+        if (prefix_layers == 0 or prefix_layers >= rk0.w.mc.num_hidden_layers) return error.InvalidArgs;
+        self.cancelPrefetchEngram();
+        const active_buf: u1 = 0;
+        if (!self.rcfg.allow_no_engram and rk0.w.engram != null) {
+            try self.prepareEngram(tokens, start_pos, ngram_opt, null);
+        }
+        for (self.ranks) |*rk| {
+            try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
+        }
+        const steer_ctx = try self.prepareSteerUniform(@intCast(tokens.len), req_alpha, true);
+        const fitq2_stage = tokens.len >= 256 and if (rk0.w.fitq2_pager) |pager| pager.canUsePrefillDualStage() else false;
+        errdefer if (fitq2_stage) {
+            self.syncAll() catch {};
+            for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
+        };
+        try self.runForwardCore(kv, tokens, start_pos, null, false, false, false, active_buf, null, true, null, fitq2_stage, steer_ctx, false, .full, 0, prefix_layers, true, false);
+        if (self.ranks.len == 1) {
+            try self.device.submitBarrier(rk0.q, &.{}, rk0.sig_ptr);
+            if (next_prefetch) |np| try self.startPrefetchEngram(kv, np, active_buf ^ 1);
+            try self.device.waitSignal(rk0.q, rk0.sig_ptr, 60_000_000_000);
+        } else {
+            try self.syncAll();
+        }
+    }
+
     pub fn forwardStepWithPrefetchOpts(
         self: *Runner,
         kv: *KvState,
@@ -11576,9 +11747,18 @@ pub const Runner = struct {
             return error.InvalidArgs;
         }
         if (slots.len == 1) {
+            if (slots[0].verify_rows != 1) return error.InvalidArgs;
             const a0: ?f32 = if (tok_alphas) |ta| ta[0] else null;
             out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
             return;
+        }
+        if (slots[0].verify_rows > 1) {
+            try validateJointBatch(slots);
+            for (slots) |row| {
+                if (row.verify_rows > 0) try self.saveVerifyBackup(row.kv, row.start_pos, row.verify_rows);
+            }
+        } else {
+            for (slots) |row| if (row.verify_rows != 1) return error.InvalidArgs;
         }
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
             return error.EagerDecodeForbidden;
@@ -11605,9 +11785,18 @@ pub const Runner = struct {
             return error.InvalidArgs;
         }
         if (slots.len == 1) {
+            if (slots[0].verify_rows != 1) return error.InvalidArgs;
             const a0: ?f32 = if (tok_alphas) |ta| ta[0] else null;
             out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
             return;
+        }
+        if (slots[0].verify_rows > 1) {
+            try validateJointBatch(slots);
+            for (slots) |row| {
+                if (row.verify_rows > 0) try self.saveVerifyBackup(row.kv, row.start_pos, row.verify_rows);
+            }
+        } else {
+            for (slots) |row| if (row.verify_rows != 1) return error.InvalidArgs;
         }
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
             return error.EagerDecodeForbidden;
@@ -11657,7 +11846,8 @@ pub const Runner = struct {
         var ktrace_harvested = false;
         if (ktrace_active) self.prof_session.?.beginKernelTraceStep();
         errdefer if (ktrace_active and !ktrace_harvested) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
-        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, false, steer_ctx, false);
+        const is_joint_verify = slots[0].verify_rows > 1;
+        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, is_joint_verify, 0, async_ptr, true, slots, false, steer_ctx, false);
         if (has_async) {
             if (async_ptr) |ap| ap.waitIdle();
             has_async = false;
@@ -12144,6 +12334,30 @@ test "deepseek41 ringSubBatchTokens partitions prefill batches exceeding n_ring_
     const capped_causal = KvState.ringPerTokKeyBound(1024, 64, 512, true);
     try std.testing.expectEqual(@as(usize, 64), capped_causal);
     try std.testing.expectEqual(@as(u32, 4), try KvState.ringSubBatchTokens(256, capped_causal, 8));
+}
+
+test "validateJointBatch checks contiguous segments and rejects aliased kv" {
+    var kv: [4]KvState = undefined;
+    var ng: [4]engram_mod.NgramHashState = undefined;
+    var rows4: [16]BatchSlotRef = undefined;
+    for (0..4) |i| {
+        for (0..4) |j| {
+            rows4[i * 4 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 4 else 0, .start_pos = @intCast(128 + i * 65 + j) };
+        }
+    }
+    try validateJointBatch(&rows4);
+    var rows24: [24]BatchSlotRef = undefined;
+    for (0..4) |i| {
+        for (0..6) |j| {
+            rows24[i * 6 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 6 else 0, .start_pos = @intCast(256 + i * 65 + j) };
+        }
+    }
+    try validateJointBatch(&rows24);
+    rows4[5].start_pos += 1;
+    try std.testing.expectError(error.InvalidArgs, validateJointBatch(&rows4));
+    rows4[5].start_pos -= 1;
+    rows4[4].kv = &kv[0];
+    try std.testing.expectError(error.InvalidArgs, validateJointBatch(&rows4));
 }
 
 test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPARK_TAP on rank 7" {

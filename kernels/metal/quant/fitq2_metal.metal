@@ -3962,34 +3962,54 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
         return;
     }
 
-    device atomic_uint* partial_u = reinterpret_cast<device atomic_uint*>(args.sorted_ids_va);
+    device atomic_float* fout = reinterpret_cast<device atomic_float*>(args.sorted_ids_va);
     if (tid < 64u) {
-        device atomic_uint* p_plane = partial_u + uint64_t(tg_id.y) * uint64_t(m_tokens) * uint64_t(desc->r_total);
         #pragma unroll
-        for (uint16_t i = 0; i < CAP; ++i) {
+        for (uint16_t i = 0u; i < CAP; ++i) {
             if (!cT.is_valid_element(i)) continue;
             auto coord = cT.get_multidimensional_index(i);
             const uint32_t lm = uint32_t(coord[1]);
             const uint32_t ln = uint32_t(coord[0]);
             const uint32_t col = n0 + ln;
             if (lm < m_tokens && col < desc->r_total) {
-                atomic_store_explicit(&p_plane[uint64_t(lm) * desc->r_total + col], as_type<uint32_t>(acc[i]), memory_order_relaxed);
+                atomic_fetch_add_explicit(&fout[uint64_t(lm) * desc->r_total + col], acc[i], memory_order_relaxed);
+            }
+        }
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    device atomic_uint* ctr = reinterpret_cast<device atomic_uint*>(args.cta_info_va);
+    if (tid == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const uint32_t old = atomic_fetch_add_explicit(&ctr[b32], 1u, memory_order_relaxed);
+        const bool is_last = (old + 1u == sk);
+        if (is_last) atomic_store_explicit(&ctr[b32], 0u, memory_order_relaxed);
+        s_last = is_last ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s_last == 0u) return;
+
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    for (uint32_t idx = tid; idx < m_tokens * 32u; idx += 128u) {
+        const uint32_t lm = idx >> 5;
+        const uint32_t ln = idx & 31u;
+        const uint32_t col = n0 + ln;
+        if (col < desc->r_total) {
+            const uint64_t off = uint64_t(lm) * desc->r_total + col;
+            const float val = atomic_exchange_explicit(&fout[off], 0.0f, memory_order_relaxed);
+            if (col < args.out_stride) {
+                fitq2_store_elem(args.out_va, uint64_t(lm) * args.out_stride + col, args.out_f32, val * eff_sc[col]);
             }
         }
     }
-
-    device atomic_uint* ctr = reinterpret_cast<device atomic_uint*>(args.cta_info_va);
-    const uint32_t n_b32 = (desc->r_total + 31u) >> 5;
-    const uint32_t b128 = b32 >> 2;
-    const uint32_t col_u = b128 * 128u + lane * 4u;
-    hix2_metal::kir_metal_fitq2_nax8_gsk_reduce_unrot<128u>(
-        partial_u, ctr, eff_sc, b32, n0, m_tokens, desc->r_total, sk, tid, s_last, do_unrot,
-        [&](uint32_t lm, uint32_t col, float val) {
-            if (col < args.out_stride) {
-                fitq2_store_elem(args.out_va, uint64_t(lm) * args.out_stride + col, args.out_f32, val);
-            }
-        },
-        [&](uint32_t wlane) {
+    if (do_unrot) {
+        const uint32_t n_b32 = (desc->r_total + 31u) >> 5;
+        const uint32_t b128 = b32 >> 2;
+        const uint32_t col_u = b128 * 128u + lane * 4u;
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
             const uint32_t sw = (desc->out_signs_va != 0ull)
                 ? reinterpret_cast<device const uint32_t*>(desc->out_signs_va)[col_u >> 5]
                 : 0u;
@@ -3997,7 +4017,7 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
                 ctr,
                 n_b32 + b128,
                 m_tokens,
-                wlane,
+                lane,
                 [&](uint32_t m, thread float (&v)[4]) {
                     fitq2_load_vec4(args.out_va, uint64_t(m) * args.out_stride + col_u, args.out_f32, v);
                 },
@@ -4010,7 +4030,8 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
                 [&](uint32_t m, thread const float (&v)[4]) {
                     fitq2_store_vec4(args.out_va, uint64_t(m) * args.out_stride + col_u, args.out_f32, v);
                 });
-        });
+        }
+    }
 }
 
 #define HIX2_FITQ2_METAL_DEF_NAX8_GSK(NAME, CODE_ID) \

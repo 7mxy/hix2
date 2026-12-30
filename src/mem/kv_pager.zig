@@ -59,6 +59,18 @@ pub fn mlaLatentRecordBytes(mode: KvCacheMode, c_kv_dim: usize) usize {
     };
 }
 
+/// 16B-aligned row stride for DeepSeek-V4.1 MLA compressed rows under HI2-KV:
+/// `[HI2-KV rotated c_kv (head_dim - rope_dim)] [pad to 16B] [exact FP16 k_pe (rope_dim * 2)]`.
+pub fn mlaRkvRowBytes(mode: KvCacheMode, head_dim: u32, rope_dim: u32) u32 {
+    if (!isHi2Kv(mode)) {
+        return if (mode == .int8_per32) head_dim + 4 * (head_dim / 32) else head_dim * 2;
+    }
+    const c_dim: usize = @intCast(head_dim - rope_dim);
+    const c_bytes = mlaLatentRecordBytes(mode, c_dim);
+    const k_pe_off = std.mem.alignForward(usize, c_bytes, 16);
+    return @intCast(k_pe_off + @as(usize, rope_dim) * 2);
+}
+
 pub fn headRecordBytes(mode: KvCacheMode, head_dim: usize) usize {
     return headRecordBytesK(mode, head_dim);
 }
@@ -1651,6 +1663,16 @@ test "HI2-KV record sizing, asymmetric K6/V4 bytesPerBlock, and S4+W32 side-slot
     // S4+W32 FP16 side-slot sizing: (4+32) * 2 * 2 * 256 * 2 = 73,728 B
     try t.expectEqual(@as(usize, 73_728), protectedSideSlotBytes(2, 256, 4, 32));
     try t.expect(!isHi2Kv(.fp16) and !isHi2Kv(.int8_per32));
+    // DSv4.1 MLA 16B-aligned row bytes (head_dim=512, rope_dim=64 -> c_dim=448, exact FP16 k_pe=128B)
+    try t.expectEqual(@as(u32, 1024), mlaRkvRowBytes(.fp16, 512, 64));
+    try t.expectEqual(@as(u32, 576), mlaRkvRowBytes(.int8_per32, 512, 64));
+    try t.expectEqual(@as(u32, 608), mlaRkvRowBytes(.hi2_8b, 512, 64));
+    try t.expectEqual(@as(u32, 496), mlaRkvRowBytes(.hi2_6b, 512, 64));
+    try t.expectEqual(@as(u32, 448), mlaRkvRowBytes(.hi2_5b, 512, 64));
+    try t.expectEqual(@as(u32, 384), mlaRkvRowBytes(.hi2_4b, 512, 64));
+    for ([_]KvCacheMode{ .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b }) |m| {
+        try t.expectEqual(@as(u32, 0), mlaRkvRowBytes(m, 512, 64) & 15);
+    }
 }
 
 test "HI2-KV CPU oracle roundtrip, FWHT-32 orthogonality, and hi4_sa_sum Q8xK4 identity" {

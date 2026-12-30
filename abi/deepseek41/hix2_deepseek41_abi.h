@@ -740,6 +740,49 @@ struct Hix2Ds41KvQuantI8G32Args {
     uint32_t pad0;
 };
 
+struct Hix2Ds41KvQuantRkvArgs {
+    uint64_t src_f16_va;   /* uint16_t[n_rows, head_dim] f16 */
+    uint64_t dst_rkv_va;   /* uint8_t[n_rows, row_bytes] */
+    uint64_t sink_f16_va;  /* uint16_t[4, head_dim] f16 or 0 (S4 exact FP16 rows 0..3) */
+    uint32_t n_rows;
+    uint32_t head_dim;     /* 512 (c_dim + rope_dim, c_dim % 64 == 0) */
+    uint32_t rope_dim;     /* 64 (last rope_dim dims stored exact FP16, 16B-aligned) */
+    uint32_t src_stride;   /* 0 => head_dim */
+    uint32_t row_start;    /* starting logical row index in main_kv (for sink rows < 4) */
+    uint32_t kv_mode;      /* HIX2_KV_MODE_HI2_{8B,6B,5B,4B} */
+    uint32_t row_bytes;    /* 16B-aligned record bytes (align16(rkv(c_dim)) + rope_dim*2) */
+    uint32_t pad0;
+};
+
+struct Hix2Ds41SparseMlaRkvArgs {
+    uint64_t q_va;           /* uint16_t[m_tokens, n_heads, head_dim] */
+    uint64_t window_va;      /* uint16_t[window_cap, head_dim] (exact FP16 window >= 32) */
+    uint64_t recent_kv_va;   /* uint16_t[prefill_kv_len, head_dim] */
+    uint64_t main_kv_va;     /* uint8_t[n_rows, row_bytes] (HI2-KV c_kv + FP16 k_pe) */
+    uint64_t sink_kv_va;     /* uint16_t[sink_rows, head_dim] f16 or 0 (S4 exact FP16 rows) */
+    uint64_t selected_va;    /* int32_t[m_tokens, selected_stride] or 0 */
+    uint64_t sink_va;        /* float[n_heads] (attention sink logit) */
+    uint64_t out_va;         /* uint16_t[m_tokens, n_heads, head_dim] */
+    uint64_t partial_o_va;   /* float[m_tokens, split_k, n_heads, head_dim] when split_k > 1 */
+    uint64_t partial_lse_va; /* float2(high, denom)[m_tokens, split_k, n_heads] when split_k > 1 */
+    uint32_t m_tokens;
+    uint32_t start_pos;
+    uint32_t n_heads;        /* <= 64 */
+    uint32_t head_dim;       /* 512 (c_dim + rope_dim, c_dim % 64 == 0) */
+    uint32_t rope_dim;       /* 64 (last rope_dim dims exact FP16) */
+    uint32_t window_cap;
+    uint32_t ratio;
+    uint32_t selected_k;
+    uint32_t selected_stride;
+    uint32_t prefill_kv_len;
+    uint32_t split_k;
+    float scale;
+    uint32_t kv_mode;        /* HIX2_KV_MODE_HI2_{8B,6B,5B,4B} */
+    uint32_t row_bytes;      /* 16B-aligned record bytes */
+    uint32_t sink_rows;      /* typically 4 (0 disables S4) */
+    uint32_t pad0;
+};
+
 struct Hix2Ds41RouterGemmI8Args {
     uint64_t x_i8_va;      /* const int8_t[m_tokens, hidden] */
     uint64_t x_sc_va;      /* const float[m_tokens] or 0 */
@@ -1174,6 +1217,8 @@ static_assert(sizeof(struct Hix2Ds41IndexerScoreI8Args) == 96, "Hix2Ds41IndexerS
 static_assert(sizeof(struct Hix2Ds41IndexerScoreI8CompactArgs) == 96, "Hix2Ds41IndexerScoreI8CompactArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerTopkRadixArgs) == 104, "Hix2Ds41IndexerTopkRadixArgs size");
 static_assert(sizeof(struct Hix2Ds41KvQuantI8G32Args) == 32, "Hix2Ds41KvQuantI8G32Args size");
+static_assert(sizeof(struct Hix2Ds41KvQuantRkvArgs) == 56, "Hix2Ds41KvQuantRkvArgs size");
+static_assert(sizeof(struct Hix2Ds41SparseMlaRkvArgs) == 144, "Hix2Ds41SparseMlaRkvArgs size");
 static_assert(sizeof(struct Hix2Ds41RouterGemmI8Args) == 80, "Hix2Ds41RouterGemmI8Args size");
 static_assert(sizeof(struct Hix2Ds41SparseMlaMqaRingArgs) == 136, "Hix2Ds41SparseMlaMqaRingArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerTopkMultiArgs) == 88, "Hix2Ds41IndexerTopkMultiArgs size");

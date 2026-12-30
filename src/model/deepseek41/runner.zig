@@ -13,6 +13,7 @@ const arch_spec = @import("../../gpu/arch_spec.zig");
 const hi2_cache_hint = @import("../../gpu/hi2_cache_hint.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const kv_pager = @import("../../mem/kv_pager.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const expert_profile_mod = @import("../../sched/expert_profile.zig");
@@ -47,6 +48,7 @@ pub const RunnerConfig = struct {
     allow_no_engram: bool = false,
     kv_resident_tokens: u32 = 0,
     kv_i8: bool = false,
+    kv_mode: kv_pager.KvCacheMode = .fp16,
     enforce_zero_eager_decode: bool = false,
     min_verify_logits_cap: u32 = 1,
 };
@@ -325,6 +327,29 @@ pub fn kvMainRowBytes(kv_dim: u32, is_i8: bool) u32 {
     return if (is_i8) kv_dim + 4 * (kv_dim / 32) else kv_dim * 2;
 }
 
+pub fn isMlaRkvMode(mode: kv_pager.KvCacheMode) bool {
+    return switch (mode) {
+        .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b => true,
+        .fp16, .int8_per32, .hi4_kv => false,
+    };
+}
+
+pub fn isMlaRkvSupported(mode: kv_pager.KvCacheMode, head_dim: u32, rope_dim: u32) bool {
+    if (!isMlaRkvMode(mode)) return false;
+    if (head_dim == 0 or head_dim > 512 or rope_dim >= head_dim) return false;
+    const c_dim = head_dim - rope_dim;
+    return (c_dim & 63) == 0 and (rope_dim & 31) == 0;
+}
+
+pub fn kvMainRowBytesForMode(kv_dim: u32, rope_dim: u32, mode: kv_pager.KvCacheMode, is_i8: bool) u32 {
+    if (isMlaRkvSupported(mode, kv_dim, rope_dim)) {
+        return kv_pager.mlaRkvRowBytes(mode, kv_dim, rope_dim);
+    }
+    return kvMainRowBytes(kv_dim, is_i8);
+}
+
+pub const RKV_SINK_ROWS: usize = 4;
+
 pub fn validateEngramSupport(mc: *const model_config.ModelConfig, allow_no_engram: bool) !void {
     if (allow_no_engram) return;
     if (mc.engram_layer_mask != 0 or mc.engram_layer_ids_len > 0) {
@@ -386,9 +411,16 @@ pub const RankKvState = struct {
     owner_ratios: [16]u32,
     owner_caps: [16]u32 = @splat(0),
     main_kv_is_i8: bool = false,
+    main_kv_is_rkv: bool = false,
+    kv_mode: kv_pager.KvCacheMode = .fp16,
+    main_kv_sink_vas: [16]u64 = @splat(0), // [owner][4, kv_dim] f16 (S4 exact protection for HI2-KV)
     main_kv_row_bytes: u32 = 1024,
     kv_stream: ?mla_kvstream.MlaKvStream = null,
     kv_ring_active: bool = false,
+
+    pub fn usesMainKvStage(self: *const RankKvState) bool {
+        return self.main_kv_is_i8 or self.main_kv_is_rkv;
+    }
 };
 
 pub const KvState = struct {
@@ -422,6 +454,9 @@ pub const KvState = struct {
     window_cap: u32,
     max_verify_tokens: u32,
     main_kv_is_i8: bool = false,
+    main_kv_is_rkv: bool = false,
+    kv_mode: kv_pager.KvCacheMode = .fp16,
+    main_kv_sink_vas: [16]u64 = @splat(0),
     main_kv_row_bytes: u32 = 1024,
     kv_ring_active: bool = false,
 
@@ -455,8 +490,9 @@ pub const KvState = struct {
         const backup_bytes = @as(usize, mc.num_hidden_layers) * max_v * kv_dim * 2 +
             n_owners * max_v * kv_dim * 2 * 2 + 1024;
         const use_ring = (rcfg.kv_resident_tokens > 0) and (backend_kind != .metal) and (backend_kind != .cpu);
-        const use_kv_i8 = (!use_ring) and rcfg.kv_i8 and (backend_kind != .metal) and ((kv_dim & 31) == 0);
-        const main_rb: usize = kvMainRowBytes(@intCast(kv_dim), use_kv_i8);
+        const use_rkv = (!use_ring) and (backend_kind != .metal) and isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim);
+        const use_kv_i8 = (!use_ring) and (!use_rkv) and rcfg.kv_i8 and (backend_kind != .metal) and ((kv_dim & 31) == 0);
+        const main_rb: usize = kvMainRowBytesForMode(@intCast(kv_dim), mc.qk_rope_head_dim, if (use_rkv) rcfg.kv_mode else .fp16, use_kv_i8);
         var comp_bytes: usize = 0;
         for (0..n_owners) |oi| {
             const lid: u32 = @intCast(@max(mc.kv_source_layer_ids[oi], 0));
@@ -464,6 +500,9 @@ pub const KvState = struct {
             const cap: usize = (rcfg.max_seq_len + ratio - 1) / ratio + 8;
             if (!use_ring) {
                 comp_bytes += cap * main_rb + 256;
+            }
+            if (use_rkv) {
+                comp_bytes += RKV_SINK_ROWS * kv_dim * 2 + 256; // S4 exact FP16 rows 0..3
             }
             comp_bytes += cap * idx_dim * 2 + 4 * kv_dim * 2 + 1024;
             if (backend_kind != .metal) {
@@ -542,8 +581,10 @@ pub const KvState = struct {
         const max_v: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
         const n_owners: usize = @min(@as(usize, @max(mc.kv_source_layer_ids_len, 1)), 16);
         const use_ring = (rcfg.kv_resident_tokens > 0) and !is_mtl and !is_cpu;
-        const use_kv_i8 = (!use_ring) and rcfg.kv_i8 and !is_mtl and ((kv_dim & 31) == 0);
-        const main_rb: u32 = kvMainRowBytes(@intCast(kv_dim), use_kv_i8);
+        const use_rkv = (!use_ring) and !is_mtl and isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim);
+        const use_kv_i8 = (!use_ring) and (!use_rkv) and rcfg.kv_i8 and !is_mtl and ((kv_dim & 31) == 0);
+        const eff_kv_mode: kv_pager.KvCacheMode = if (use_rkv) rcfg.kv_mode else if (use_kv_i8) .int8_per32 else .fp16;
+        const main_rb: u32 = kvMainRowBytesForMode(@intCast(kv_dim), mc.qk_rope_head_dim, if (use_rkv) rcfg.kv_mode else .fp16, use_kv_i8);
         const spec0 = if (is_mtl or is_cpu) arch_spec.specFor(.gfx1030) else arch_spec.specForGfxTarget(gfx0);
         const total = estimateArenaBytesForArch(mc, .{
             .max_seq_len = rcfg.max_seq_len,
@@ -553,6 +594,7 @@ pub const KvState = struct {
             .allow_no_engram = rcfg.allow_no_engram,
             .kv_resident_tokens = rcfg.kv_resident_tokens,
             .kv_i8 = use_kv_i8,
+            .kv_mode = eff_kv_mode,
         }, spec0, if (is_mtl) .metal else if (is_cpu) .cpu else .kfd_aql);
         const crs: u32 = if (use_metal_extra and mc.candidate_topk_blocks > 0 and mc.candidate_topk_blocks <= 2048 and mc.candidate_block_size > 0)
             mc.candidate_topk_blocks * mc.candidate_block_size
@@ -588,6 +630,8 @@ pub const KvState = struct {
             .window_cap = win_cap,
             .max_verify_tokens = @intCast(max_v),
             .main_kv_is_i8 = use_kv_i8,
+            .main_kv_is_rkv = use_rkv,
+            .kv_mode = eff_kv_mode,
             .main_kv_row_bytes = main_rb,
             .kv_ring_active = use_ring,
         };
@@ -620,6 +664,7 @@ pub const KvState = struct {
                 );
             }
             var main_vas: [16]u64 = @splat(0);
+            var main_sink_vas: [16]u64 = @splat(0);
             var main_i8_vas: [16]u64 = @splat(0);
             var main_sc_vas: [16]u64 = @splat(0);
             var idx_vas: [16]u64 = @splat(0);
@@ -639,6 +684,9 @@ pub const KvState = struct {
                     main_vas[oi] = ks.ringOwnerVa(oi);
                 } else {
                     main_vas[oi] = (try arena.alloc(cap * main_rb, 256)).va;
+                }
+                if (use_rkv) {
+                    main_sink_vas[oi] = (try arena.alloc(RKV_SINK_ROWS * kv_dim * 2, 256)).va;
                 }
                 idx_vas[oi] = (try arena.alloc(cap * idx_dim * 2, 256)).va;
                 if (!is_mtl) {
@@ -681,6 +729,9 @@ pub const KvState = struct {
                 .owner_ratios = owner_ratios,
                 .owner_caps = owner_caps,
                 .main_kv_is_i8 = use_kv_i8,
+                .main_kv_is_rkv = use_rkv,
+                .kv_mode = eff_kv_mode,
+                .main_kv_sink_vas = main_sink_vas,
                 .main_kv_row_bytes = main_rb,
                 .kv_stream = kv_stream_opt,
                 .kv_ring_active = use_ring,
@@ -690,6 +741,7 @@ pub const KvState = struct {
         out.arena = out.ranks[0].arena;
         out.window_va = out.ranks[0].window_va;
         out.main_kv_vas = out.ranks[0].main_kv_vas;
+        out.main_kv_sink_vas = out.ranks[0].main_kv_sink_vas;
         out.main_kv_i8_vas = out.ranks[0].main_kv_i8_vas;
         out.main_kv_sc_vas = out.ranks[0].main_kv_sc_vas;
         out.index_k_vas = out.ranks[0].index_k_vas;
@@ -737,6 +789,7 @@ const DecodePatch = struct {
         kv_quant_x,
         kv_quant_i8_row_x,
         kv_quant_i8_dst,
+        kv_quant_rkv_dst,
         kv_idx_wk_out,
         kv_i8_blk_wk_out,
         kv_i8_blk_pf_wk_out,
@@ -762,6 +815,7 @@ const DecodePatch = struct {
         sparse_mla_mqa_pos,
         sparse_mla_mqa_ring_pos,
         sparse_mla_mqa_i8_pos,
+        sparse_mla_rkv_pos,
         win_store_pos,
     },
     owner: u8 = 0,
@@ -900,12 +954,17 @@ pub const Ds41Kernels = struct {
     indexer_topk: hal.KernelDesc,
     indexer_topk_radix: ?hal.KernelDesc = null,
     kv_quant_i8_g32: ?hal.KernelDesc = null,
+    kv_quant_rkv: ?hal.KernelDesc = null,
     sparse_mla: hal.KernelDesc,
     sparse_mla_mqa8: ?hal.KernelDesc = null,
     sparse_mla_mqa8_splitk: ?hal.KernelDesc = null,
     sparse_mla_mqa8_splitk_i8: ?hal.KernelDesc = null,
     sparse_mla_mqa8_splitk_ring: ?hal.KernelDesc = null,
     sparse_mla_mqa8_splitk_i8_ring: ?hal.KernelDesc = null,
+    sparse_mla_rkv_8b: ?hal.KernelDesc = null,
+    sparse_mla_rkv_6b: ?hal.KernelDesc = null,
+    sparse_mla_rkv_5b: ?hal.KernelDesc = null,
+    sparse_mla_rkv_4b: ?hal.KernelDesc = null,
     sparse_mla_splitk_reduce: ?hal.KernelDesc = null,
     mla_kv_resolve_meta: ?hal.KernelDesc = null,
     mla_kv_copy_misses: ?hal.KernelDesc = null,
@@ -1187,6 +1246,15 @@ pub const Ds41Kernels = struct {
             try kernel_bundle.loadOptionalInto(&out, device, kvs_mod, .{
                 .mla_kv_resolve_meta = "hix2_ds41_mla_kv_resolve_meta",
                 .mla_kv_copy_misses = "hix2_ds41_mla_kv_copy_misses",
+            }, .allow_missing);
+        } else |_| {}
+        if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_rkv_mla.hsaco")) |rkv_mod| {
+            try kernel_bundle.loadOptionalInto(&out, device, rkv_mod, .{
+                .kv_quant_rkv = "hix2_ds41_kv_quant_rkv",
+                .sparse_mla_rkv_8b = "hix2_ds41_sparse_mla_rkv_8b",
+                .sparse_mla_rkv_6b = "hix2_ds41_sparse_mla_rkv_6b",
+                .sparse_mla_rkv_5b = "hix2_ds41_sparse_mla_rkv_5b",
+                .sparse_mla_rkv_4b = "hix2_ds41_sparse_mla_rkv_4b",
             }, .allow_missing);
         } else |_| {}
         if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_megakernel.hsaco")) |mega_mod| {
@@ -4882,7 +4950,7 @@ pub const Runner = struct {
                 .rope_pos => writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41RopeArgs, "start_pos"), u32, start_pos),
                 .kv_copy_dst => {
                     const row_start: u32 = start_pos / p.ratio;
-                    const dst_va = if (rkv.main_kv_is_i8)
+                    const dst_va = if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
@@ -4890,7 +4958,7 @@ pub const Runner = struct {
                 },
                 .kv_comp_out => {
                     const row_start: u32 = (start_pos / p.ratio) + p.row_delta;
-                    const dst_va = if (rkv.main_kv_is_i8)
+                    const dst_va = if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va + @as(u64, p.row_delta) * head_dim * 2
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
@@ -4900,7 +4968,7 @@ pub const Runner = struct {
                     const row_start: u32 = start_pos / p.ratio;
                     const dst_va = if (p.owner & 0x80 != 0)
                         rkv.index_k_vas[p.owner & 0x7F] + @as(u64, row_start) * idx_dim * 2
-                    else if (rkv.main_kv_is_i8)
+                    else if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
@@ -4909,7 +4977,7 @@ pub const Runner = struct {
                 },
                 .kv_quant_x => {
                     const row_start: u32 = start_pos / p.ratio;
-                    const dst_va = if (rkv.main_kv_is_i8)
+                    const dst_va = if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
@@ -4917,7 +4985,7 @@ pub const Runner = struct {
                 },
                 .kv_quant_i8_row_x => {
                     const row_start: u32 = start_pos / p.ratio;
-                    const dst_va = if (rkv.main_kv_is_i8)
+                    const dst_va = if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
@@ -4927,6 +4995,12 @@ pub const Runner = struct {
                     const row_start: u32 = start_pos / p.ratio;
                     const dst_va = rkv.main_kv_vas[p.owner] + @as(u64, row_start) * rkv.main_kv_row_bytes;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41KvQuantI8G32Args, "dst_i8_va"), u64, dst_va);
+                },
+                .kv_quant_rkv_dst => {
+                    const row_start: u32 = start_pos / p.ratio;
+                    const dst_va = rkv.main_kv_vas[p.owner] + @as(u64, row_start) * rkv.main_kv_row_bytes;
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41KvQuantRkvArgs, "dst_rkv_va"), u64, dst_va);
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41KvQuantRkvArgs, "row_start"), u32, row_start);
                 },
                 .kv_idx_wk_out => {
                     const row_start: u32 = start_pos / p.ratio;
@@ -4945,7 +5019,7 @@ pub const Runner = struct {
                 },
                 .kv_dense_wk => {
                     const row_start: u32 = start_pos / p.ratio;
-                    const src_va = if (rkv.main_kv_is_i8)
+                    const src_va = if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
@@ -4955,7 +5029,7 @@ pub const Runner = struct {
                 },
                 .kv_mxfp8_wk => {
                     const row_start: u32 = start_pos / p.ratio;
-                    const src_va = if (rkv.main_kv_is_i8)
+                    const src_va = if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
@@ -4965,7 +5039,7 @@ pub const Runner = struct {
                 },
                 .kv_mxfp4_wk => {
                     const row_start: u32 = start_pos / p.ratio;
-                    const src_va = if (rkv.main_kv_is_i8)
+                    const src_va = if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
@@ -4981,7 +5055,7 @@ pub const Runner = struct {
                 },
                 .kv_rope_main => {
                     const row_start: u32 = start_pos / p.ratio;
-                    const dst_va = if (rkv.main_kv_is_i8)
+                    const dst_va = if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
@@ -5092,6 +5166,7 @@ pub const Runner = struct {
                 .sparse_mla_mqa_pos => writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41SparseMlaMqaArgs, "start_pos"), u32, start_pos),
                 .sparse_mla_mqa_ring_pos => writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41SparseMlaMqaRingArgs, "start_pos"), u32, start_pos),
                 .sparse_mla_mqa_i8_pos => writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41SparseMlaMqaI8Args, "start_pos"), u32, start_pos),
+                .sparse_mla_rkv_pos => writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41SparseMlaRkvArgs, "start_pos"), u32, start_pos),
                 .win_store_pos => writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41KvWindowStoreArgs, "start_pos"), u32, start_pos),
             }
         }
@@ -5991,7 +6066,7 @@ pub const Runner = struct {
 
         var new_rows: u32 = 0;
         const row_start: u32 = slot_pos / ratio;
-        const main_stage_base: u64 = if (rkv.main_kv_is_i8)
+        const main_stage_base: u64 = if (rkv.usesMainKvStage())
             rk.comp_kv_stage_va
         else if (rkv.kv_stream) |*ks|
             ks.hostOwnerVa(owner) + @as(u64, row_start) * head_dim * 2
@@ -6183,7 +6258,24 @@ pub const Runner = struct {
                 });
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_quant_k_i8, .owner = @intCast(owner), .ratio = ratio });
             }
-            if (rkv.main_kv_is_i8 and rk.k.kv_quant_i8_g32 != null) {
+            if (rkv.main_kv_is_rkv) {
+                const rkv_k = rk.k.kv_quant_rkv orelse return error.MissingRkvKernel;
+                const n_grp = (head_dim + 31) / 32;
+                try self.sub(rk, rkv_k, .{ new_rows, (n_grp + 7) / 8, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvQuantRkvArgs{
+                    .src_f16_va = main_dst_va,
+                    .dst_rkv_va = rkv.main_kv_vas[owner] + @as(u64, row_start) * rkv.main_kv_row_bytes,
+                    .sink_f16_va = rkv.main_kv_sink_vas[owner],
+                    .n_rows = new_rows,
+                    .head_dim = head_dim,
+                    .rope_dim = mc.qk_rope_head_dim,
+                    .src_stride = head_dim,
+                    .row_start = row_start,
+                    .kv_mode = @intFromEnum(rkv.kv_mode),
+                    .row_bytes = rkv.main_kv_row_bytes,
+                    .pad0 = 0,
+                });
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_quant_rkv_dst, .owner = @intCast(owner), .ratio = ratio });
+            } else if (rkv.main_kv_is_i8 and rk.k.kv_quant_i8_g32 != null) {
                 try self.sub(rk, rk.k.kv_quant_i8_g32.?, .{ new_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvQuantI8G32Args{
                     .src_f16_va = main_dst_va,
                     .dst_i8_va = rkv.main_kv_vas[owner] + @as(u64, row_start) * rkv.main_kv_row_bytes,
@@ -6831,6 +6923,74 @@ pub const Runner = struct {
                     m_off += sub_m;
                 }
                 if (need_mid_win_store) did_ring_win_store = true;
+            } else if (rkv.main_kv_is_rkv) {
+                const rkv_mla_k = (switch (rkv.kv_mode) {
+                    .hi2_8b => rk.k.sparse_mla_rkv_8b,
+                    .hi2_6b => rk.k.sparse_mla_rkv_6b,
+                    .hi2_5b => rk.k.sparse_mla_rkv_5b,
+                    .hi2_4b => rk.k.sparse_mla_rkv_4b,
+                    else => null,
+                }) orelse return error.MissingRkvKernel;
+                const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
+                const eff_split_k: u32 = if (slot_m <= 8) split_k else 1;
+                const main_va_rkv = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0;
+                const sink_va_rkv = if (kv_owner_opt) |ko| rkv.main_kv_sink_vas[ko] else 0;
+                const rkv_args = abi.Hix2Ds41SparseMlaRkvArgs{
+                    .q_va = slot_q_va,
+                    .window_va = win_layer_va,
+                    .recent_kv_va = slot_kv_va,
+                    .main_kv_va = main_va_rkv,
+                    .sink_kv_va = sink_va_rkv,
+                    .selected_va = sel_base_va,
+                    .sink_va = lay.attn_sink_va,
+                    .out_va = slot_o_va,
+                    .partial_o_va = rk.mla_part_o_va,
+                    .partial_lse_va = rk.mla_part_lse_va,
+                    .m_tokens = slot_m,
+                    .start_pos = slot_pos,
+                    .n_heads = n_heads_loc,
+                    .head_dim = head_dim,
+                    .rope_dim = mc.qk_rope_head_dim,
+                    .window_cap = slot_kv.window_cap,
+                    .ratio = ratio,
+                    .selected_k = idx_topk,
+                    .selected_stride = idx_topk,
+                    .prefill_kv_len = slot_m,
+                    .split_k = eff_split_k,
+                    .scale = mla_scale,
+                    .kv_mode = @intFromEnum(rkv.kv_mode),
+                    .row_bytes = rkv.main_kv_row_bytes,
+                    .sink_rows = @intCast(RKV_SINK_ROWS),
+                    .pad0 = 0,
+                };
+                try self.sub(rk, rkv_mla_k, .{ (n_heads_loc + 3) / 4, slot_m, eff_split_k }, .{ 256, 1, 1 }, rkv_args);
+                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_rkv_pos });
+                if (eff_split_k > 1) {
+                    const red_args = abi.Hix2Ds41SparseMlaMqaArgs{
+                        .q_va = slot_q_va,
+                        .window_va = win_layer_va,
+                        .recent_kv_va = slot_kv_va,
+                        .main_kv_va = main_va_rkv,
+                        .selected_va = sel_base_va,
+                        .sink_va = lay.attn_sink_va,
+                        .out_va = slot_o_va,
+                        .partial_o_va = rk.mla_part_o_va,
+                        .partial_lse_va = rk.mla_part_lse_va,
+                        .m_tokens = slot_m,
+                        .start_pos = slot_pos,
+                        .n_heads = n_heads_loc,
+                        .head_dim = head_dim,
+                        .window_cap = slot_kv.window_cap,
+                        .ratio = ratio,
+                        .selected_k = idx_topk,
+                        .selected_stride = idx_topk,
+                        .prefill_kv_len = slot_m,
+                        .split_k = eff_split_k,
+                        .scale = mla_scale,
+                        .pad0 = 0,
+                    };
+                    try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, slot_m, 1 }, .{ 256, 1, 1 }, red_args);
+                }
             } else {
                 const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
                 const eff_split_k: u32 = if (slot_m <= 8) split_k else 1;
@@ -6892,7 +7052,7 @@ pub const Runner = struct {
             if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_pos });
         }
 
-        if (!did_ring_spotlight) {
+        if (!did_ring_spotlight and !rkv.main_kv_is_rkv) {
             try self.maybeInvokeSpotlight(
                 rk,
                 ri,
@@ -10585,7 +10745,7 @@ pub const Runner = struct {
     }
 
     fn isMegaEnabled(self: *const Runner, kv: *const KvState) bool {
-        if (self.is_metal or kv.kv_ring_active or self.act_prog != null or self.resid_capture != null or self.expert_profile_sampler != null) return false;
+        if (self.is_metal or kv.kv_ring_active or kv.main_kv_is_rkv or self.act_prog != null or self.resid_capture != null or self.expert_profile_sampler != null) return false;
         if (self.steer) |*st| {
             if (st.plan.enabled) return false;
         }
@@ -13610,4 +13770,57 @@ test "RunnerConfig span scratch sizing and sub-chunk partitioning" {
     try std.testing.expectEqual(@as(usize, 0), Runner.spanSubBytes(2048, 24) % 256);
     try std.testing.expectEqual(@as(usize, 0), Runner.spanSubBytes(2001, 96) % 256);
     try std.testing.expect(Runner.spanSubBytes(2001, 96) >= 2001 * 96);
+}
+
+test "HI2-KV DSv4.1 MLA geometry guards, row strides, and 262K VRAM savings" {
+    try std.testing.expect(isMlaRkvSupported(.hi2_8b, 512, 64));
+    try std.testing.expect(isMlaRkvSupported(.hi2_6b, 512, 64));
+    try std.testing.expect(isMlaRkvSupported(.hi2_5b, 512, 64));
+    try std.testing.expect(isMlaRkvSupported(.hi2_4b, 512, 64));
+    try std.testing.expect(!isMlaRkvSupported(.hi4_kv, 512, 64));
+    try std.testing.expect(!isMlaRkvSupported(.fp16, 512, 64));
+    try std.testing.expect(!isMlaRkvSupported(.int8_per32, 512, 64));
+    // c_dim must be multiple of 64, rope_dim multiple of 32
+    try std.testing.expect(!isMlaRkvSupported(.hi2_6b, 512, 32));
+    try std.testing.expect(!isMlaRkvSupported(.hi2_6b, 512, 16));
+
+    try std.testing.expectEqual(@as(u32, 1024), kvMainRowBytesForMode(512, 64, .fp16, false));
+    try std.testing.expectEqual(@as(u32, 576), kvMainRowBytesForMode(512, 64, .int8_per32, true));
+    try std.testing.expectEqual(@as(u32, 608), kvMainRowBytesForMode(512, 64, .hi2_8b, false));
+    try std.testing.expectEqual(@as(u32, 496), kvMainRowBytesForMode(512, 64, .hi2_6b, false));
+    try std.testing.expectEqual(@as(u32, 448), kvMainRowBytesForMode(512, 64, .hi2_5b, false));
+    try std.testing.expectEqual(@as(u32, 384), kvMainRowBytesForMode(512, 64, .hi2_4b, false));
+
+    var rkv = RankKvState{
+        .arena = undefined,
+        .window_va = 0,
+        .main_kv_vas = @splat(0),
+        .index_k_vas = @splat(0),
+        .partial_kv_vas = @splat(0),
+        .partial_gate_vas = @splat(0),
+        .window_backup_va = 0,
+        .verify_comp_kv_va = 0,
+        .verify_comp_gate_va = 0,
+        .owner_ratios = @splat(1),
+        .main_kv_is_rkv = true,
+    };
+    try std.testing.expect(rkv.usesMainKvStage());
+    rkv.main_kv_is_rkv = false;
+    try std.testing.expect(!rkv.usesMainKvStage());
+    rkv.main_kv_is_i8 = true;
+    try std.testing.expect(rkv.usesMainKvStage());
+
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.head_dim = 512;
+    mc.qk_rope_head_dim = 64;
+    const spec = arch_spec.specFor(.gfx1030);
+    const est_fp16 = KvState.estimateArenaBytesForArch(&mc, .{ .max_seq_len = 262_144, .kv_mode = .fp16 }, spec, .kfd_aql);
+    const est_i8 = KvState.estimateArenaBytesForArch(&mc, .{ .max_seq_len = 262_144, .kv_i8 = true, .kv_mode = .int8_per32 }, spec, .kfd_aql);
+    const est_6b = KvState.estimateArenaBytesForArch(&mc, .{ .max_seq_len = 262_144, .kv_mode = .hi2_6b }, spec, .kfd_aql);
+    const est_5b = KvState.estimateArenaBytesForArch(&mc, .{ .max_seq_len = 262_144, .kv_mode = .hi2_5b }, spec, .kfd_aql);
+    const est_4b = KvState.estimateArenaBytesForArch(&mc, .{ .max_seq_len = 262_144, .kv_mode = .hi2_4b }, spec, .kfd_aql);
+    try std.testing.expect(est_4b < est_5b);
+    try std.testing.expect(est_5b < est_6b);
+    try std.testing.expect(est_6b < est_i8);
+    try std.testing.expect(est_i8 < est_fp16);
 }

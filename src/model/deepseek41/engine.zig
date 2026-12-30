@@ -8,6 +8,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
+const kv_pager = @import("../../mem/kv_pager.zig");
 const hal = @import("../../hal/hal.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
@@ -73,6 +74,7 @@ pub const EngineConfig = struct {
     fitq2_stage_prefill: bool = false,
     kv_resident_tokens: u32 = 0,
     kv_i8: bool = false,
+    kv_mode: kv_pager.KvCacheMode = .fp16,
     enforce_zero_eager_decode: bool = false,
     spotlight_head_path: ?[]const u8 = null,
     steer_file: ?[]const u8 = null,
@@ -294,10 +296,12 @@ const HostPrefixSnapshot = struct {
     n_owners: usize = 0,
     owner_ratios: [16]u32 = @splat(1),
     main_kv_is_i8: bool = false,
+    kv_mode: kv_pager.KvCacheMode = .fp16,
     main_kv_row_bytes: u32 = 1024,
     idx_stride_elems: u32 = 128,
     idx_sc_row_bytes: u32 = 4,
     main_kv_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
+    main_kv_sink_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
     main_kv_i8_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
     main_kv_sc_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
     index_k_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
@@ -313,6 +317,7 @@ const HostPrefixSnapshot = struct {
         for (0..self.n_ranks) |ri| {
             for (0..self.n_owners) |oi| {
                 if (self.main_kv_data[ri][oi].len > 0) allocator.free(self.main_kv_data[ri][oi]);
+                if (self.main_kv_sink_data[ri][oi].len > 0) allocator.free(self.main_kv_sink_data[ri][oi]);
                 if (self.main_kv_i8_data[ri][oi].len > 0) allocator.free(self.main_kv_i8_data[ri][oi]);
                 if (self.main_kv_sc_data[ri][oi].len > 0) allocator.free(self.main_kv_sc_data[ri][oi]);
                 if (self.index_k_data[ri][oi].len > 0) allocator.free(self.index_k_data[ri][oi]);
@@ -373,6 +378,7 @@ const HostPrefixSnapshot = struct {
             .n_owners = n_owners,
             .owner_ratios = kv.owner_ratios,
             .main_kv_is_i8 = kv.main_kv_is_i8,
+            .kv_mode = kv.kv_mode,
             .main_kv_row_bytes = kv.main_kv_row_bytes,
             .idx_stride_elems = kv.idx_stride_elems,
             .idx_sc_row_bytes = idx_sc_rb,
@@ -402,6 +408,13 @@ const HostPrefixSnapshot = struct {
                 if (rkv.main_kv_vas[oi] != 0 and main_bytes > 0) {
                     const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.main_kv_vas[oi], main_bytes);
                     snap.main_kv_data[ri][oi] = b;
+                    snap.total_bytes += b.len;
+                }
+                const sink_rows = @min(n_rows, ds41_runner.RKV_SINK_ROWS);
+                const sink_bytes = sink_rows * @as(usize, kv.kv_stride_elems) * 2;
+                if (rkv.main_kv_sink_vas[oi] != 0 and sink_bytes > 0) {
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.main_kv_sink_vas[oi], sink_bytes);
+                    snap.main_kv_sink_data[ri][oi] = b;
                     snap.total_bytes += b.len;
                 }
                 const main_i8_bytes = n_rows * @as(usize, kv.kv_stride_elems);
@@ -461,6 +474,7 @@ const HostPrefixSnapshot = struct {
         ckpt_idx: ?usize,
     ) !usize {
         if (kv.n_ranks != self.n_ranks or kv.main_kv_is_i8 != self.main_kv_is_i8 or
+            kv.kv_mode != self.kv_mode or
             kv.main_kv_row_bytes != self.main_kv_row_bytes or kv.idx_stride_elems != self.idx_stride_elems)
         {
             return error.InvalidArgs;
@@ -479,6 +493,12 @@ const HostPrefixSnapshot = struct {
                 if (self.main_kv_data[ri][oi].len >= main_bytes and rkv.main_kv_vas[oi] != 0) {
                     const off: usize = @intCast(rkv.main_kv_vas[oi] - rkv.arena.buf.va);
                     try device.copyH2D(rkv.arena.buf, off, self.main_kv_data[ri][oi][0..main_bytes]);
+                }
+                const sink_rows = @min(n_rows, ds41_runner.RKV_SINK_ROWS);
+                const sink_bytes = sink_rows * @as(usize, kv.kv_stride_elems) * 2;
+                if (self.main_kv_sink_data[ri][oi].len >= sink_bytes and rkv.main_kv_sink_vas[oi] != 0) {
+                    const off: usize = @intCast(rkv.main_kv_sink_vas[oi] - rkv.arena.buf.va);
+                    try device.copyH2D(rkv.arena.buf, off, self.main_kv_sink_data[ri][oi][0..sink_bytes]);
                 }
                 const main_i8_bytes = n_rows * @as(usize, kv.kv_stride_elems);
                 if (self.main_kv_i8_data[ri][oi].len >= main_i8_bytes and rkv.main_kv_i8_vas[oi] != 0) {
@@ -1043,11 +1063,13 @@ pub const DeepSeek41Engine = struct {
         for (0..tp_world) |ri| w_ptrs[ri] = &w_ranks[ri];
 
         const eff_kv_ring: u32 = if (backend_kind != .metal and backend_kind != .cpu) cfg.kv_resident_tokens else 0;
-        const eff_kv_i8: bool = (eff_kv_ring == 0) and (backend_kind != .metal and backend_kind != .cpu) and switch (util.env.getDsv41KvI8Mode()) {
+        const eff_kv_rkv: bool = (eff_kv_ring == 0) and (backend_kind != .metal and backend_kind != .cpu) and ds41_runner.isMlaRkvSupported(cfg.kv_mode, w_ranks[0].mc.head_dim, w_ranks[0].mc.qk_rope_head_dim);
+        const eff_kv_i8: bool = (eff_kv_ring == 0) and (!eff_kv_rkv) and (backend_kind != .metal and backend_kind != .cpu) and switch (util.env.getDsv41KvI8Mode()) {
             .on => true,
             .off => false,
             .auto => cfg.kv_i8,
         };
+        const eff_kv_mode: kv_pager.KvCacheMode = if (eff_kv_rkv) cfg.kv_mode else if (eff_kv_i8) .int8_per32 else .fp16;
         const rcfg = ds41_runner.RunnerConfig{
             .max_seq_len = cfg.max_seq_len,
             .max_chunk = cfg.max_chunk,
@@ -1057,6 +1079,7 @@ pub const DeepSeek41Engine = struct {
             .allow_no_engram = cfg.allow_no_engram,
             .kv_resident_tokens = eff_kv_ring,
             .kv_i8 = eff_kv_i8,
+            .kv_mode = eff_kv_mode,
             .enforce_zero_eager_decode = cfg.enforce_zero_eager_decode and (backend_kind != .metal and backend_kind != .cpu),
         };
         var rn = try ds41_runner.Runner.initEx(
@@ -2424,7 +2447,8 @@ pub const DeepSeek41Engine = struct {
         const hd = self.w.mc.head_dim;
         if (hd == 0 or hd > 512 or (hd & 3) != 0) return false;
         if (self.w.mc.qk_rope_head_dim > hd) return false;
-        if (self.slots.len > 0 and self.slots[0].kv.main_kv_is_i8 and (hd & 31) != 0) return false;
+        if (self.slots.len > 0 and (self.slots[0].kv.main_kv_is_i8 or self.slots[0].kv.main_kv_is_rkv) and (hd & 31) != 0) return false;
+        if (self.slots.len > 0 and self.slots[0].kv.main_kv_is_rkv) return false;
         for (0..self.rn.ranks.len) |ri| {
             if (self.spotlight_k[ri] == null) return false;
         }

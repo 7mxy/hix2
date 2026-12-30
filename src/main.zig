@@ -1209,6 +1209,10 @@ pub fn main(init: std.process.Init) !void {
                         try cli_suites.runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, cli.ref_path, null, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
                     }
                     if (need_inkling2_serve) {
+                        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
+                            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+                            return error.InvalidArgs;
+                        };
                         try cli_serve.runInkling2ServeOrLoopback(.{
                             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
                             .kv_cache_mode = cli.kv_cache_mode_opt orelse .int8_per32,
@@ -1252,6 +1256,10 @@ pub fn main(init: std.process.Init) !void {
         }
         const want_q4_mtp: bool = (!want_q4_solospec and !want_q4_df2) and (cli.speculator_mode == .auto or cli.speculator_mode == .mtp) and
             (cli.mtp_model_spec != null or try qwen4_runner.weights.packHasMtp(allocator, pfp));
+        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+            return error.InvalidArgs;
+        };
         const q4_kv_mode = cli.kv_cache_mode_opt orelse try cli_serve.resolveQwen4TestKvMode(
             allocator,
             io,
@@ -1282,6 +1290,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (is_mistral5_serve) {
+        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+            return error.InvalidArgs;
+        };
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
             return error.InvalidArgs;
@@ -1294,6 +1306,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (is_lfm3_serve) {
+        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+            return error.InvalidArgs;
+        };
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
             return error.InvalidArgs;
@@ -1305,6 +1321,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (is_glimmer_serve) {
+        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+            return error.InvalidArgs;
+        };
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
             return error.InvalidArgs;
@@ -1325,10 +1345,15 @@ pub fn main(init: std.process.Init) !void {
         try cli_serve.runDeepSeek41Serve(.{
             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
             .sig = &sig,
+            .kv_cache_mode_opt = cli.kv_cache_mode_opt,
         }, out);
     }
 
     if (is_hy41_serve) {
+        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+            return error.InvalidArgs;
+        };
         try cli_serve.runHy41Serve(.{
             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
             .kv_cache_mode = cli.kv_cache_mode_opt,
@@ -1347,6 +1372,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (is_qwen4_serve) {
+        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+            return error.InvalidArgs;
+        };
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
             return error.InvalidArgs;

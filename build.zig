@@ -3207,6 +3207,14 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_mla_kv_copy_misses", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_rkv_mla.hip", "dsv41_rkv_mla", isa_audit_step, &.{
+        .{ .name = "hix2_ds41_kv_quant_rkv", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_sparse_mla_rkv_8b", .max_vgprs = if (is_rdna3) "96" else "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_sparse_mla_rkv_6b", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_sparse_mla_rkv_5b", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_sparse_mla_rkv_4b", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_spotlight_mla.hip", "dsv41_spotlight_mla", isa_audit_step, &.{
         .{ .name = "hix2_ds41_spotlight_mla_lse_f16", .max_vgprs = "80", .max_sgprs = "96", .require_insns = &.{ DOT2_F16, "v_permlanex16_b32" }, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
         .{ .name = "hix2_ds41_spotlight_mla_accum_f16", .max_vgprs = "80", .max_sgprs = "96", .require_insns = &.{ DOT2_F16, "v_permlanex16_b32" }, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },

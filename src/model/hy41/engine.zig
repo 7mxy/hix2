@@ -36,6 +36,11 @@ pub const EngineConfig = struct {
     speculator_mode: spec.SpeculatorMode = .auto,
     engram_cache_rows_per_layer: usize = 65_536, // ~12 MiB/layer userspace LRU default
     served_model_name: []const u8 = "hy41-flash",
+    steer_file: ?[]const u8 = null,
+    steer_alpha: ?f32 = null,
+    steer_layers: ?[]const u8 = null,
+    steer_allow_hook_mismatch: bool = false,
+    steer_vram_bytes: usize = 0,
 };
 
 /// Result of VRAM + runner-capability gating for Hy4.1 continuous-batching slots.
@@ -285,6 +290,7 @@ pub fn unpackEngramLayerSlice(frame: []const u8, layer_slot: usize) !struct { hd
 /// the cached entry on overwrite.
 pub const PrefixCache = struct {
     tokens: std.ArrayList(u32) = .empty,
+    steer_salt: u128 = 0,
     max_cached_tokens: usize,
 
     pub fn init(max_cached_tokens: usize) PrefixCache {
@@ -302,7 +308,11 @@ pub const PrefixCache = struct {
     /// Return the reusable prefix token count, always leaving at least 1 trailing
     /// prompt token (`prompt.len -| 1`) so fresh logits are computed.
     pub fn matchPrefix(self: *const PrefixCache, prompt: []const u32, require_full_match: bool) usize {
-        if (prompt.len <= 1 or self.tokens.items.len == 0) return 0;
+        return self.matchPrefixSalted(prompt, require_full_match, 0);
+    }
+
+    pub fn matchPrefixSalted(self: *const PrefixCache, prompt: []const u32, require_full_match: bool, steer_salt: u128) usize {
+        if (prompt.len <= 1 or self.tokens.items.len == 0 or self.steer_salt != steer_salt) return 0;
         const max_match = @min(self.tokens.items.len, prompt.len - 1);
         if (require_full_match) {
             if (self.tokens.items.len > max_match) return 0;
@@ -317,13 +327,19 @@ pub const PrefixCache = struct {
     }
 
     pub fn record(self: *PrefixCache, allocator: std.mem.Allocator, committed: []const u32) !void {
+        return self.recordSalted(allocator, committed, 0);
+    }
+
+    pub fn recordSalted(self: *PrefixCache, allocator: std.mem.Allocator, committed: []const u32, steer_salt: u128) !void {
         const keep = @min(committed.len, self.max_cached_tokens);
         self.tokens.clearRetainingCapacity();
+        self.steer_salt = steer_salt;
         if (keep == 0) return;
         try self.tokens.appendSlice(allocator, committed[0..keep]);
     }
 
     pub fn invalidate(self: *PrefixCache) bool {
+        self.steer_salt = 0;
         if (self.tokens.items.len == 0) return false;
         self.tokens.clearRetainingCapacity();
         return true;
@@ -636,6 +652,12 @@ pub const Hy41Engine = struct {
         return id;
     }
 
+    fn effectiveSteerCacheSalt(self: *const Hy41Engine, req_alpha: ?f32) u128 {
+        const rt = self.runtime orelse return 0;
+        const st = if (rt.steer) |*s| s else return 0;
+        return st.cacheSalt(req_alpha, null);
+    }
+
     fn invalidatePrefixCache(self: *Hy41Engine) void {
         if (self.prefix_cache.invalidate()) {
             self.telemetry.radix_evictions += 1;
@@ -652,7 +674,8 @@ pub const Hy41Engine = struct {
             return;
         }
         const require_full = (self.runtime != null and self.step_hook == null);
-        const cached = self.prefix_cache.matchPrefix(req.prompt_tokens, require_full);
+        const steer_salt = self.effectiveSteerCacheSalt(req.sampling.steer_alpha);
+        const cached = self.prefix_cache.matchPrefixSalted(req.prompt_tokens, require_full, steer_salt);
         if (cached < self.prefix_cache.cachedLen() and self.activeSlotCount() <= 1) {
             self.invalidatePrefixCache();
         }
@@ -727,6 +750,7 @@ pub const Hy41Engine = struct {
         }
         const is_greedy = util.sampling.isGreedy(req.sampling);
         const max_toks = self.effectiveMaxTokens(req.prompt_tokens.len, req.sampling.max_tokens);
+        const req_steer_salt = self.effectiveSteerCacheSalt(req.sampling.steer_alpha);
         if (self.step_hook == null and self.runtime != null) {
             const rt = self.runtime.?;
             if (!was_prefill and req.reprefill_len == 0 and is_greedy and self.dfly.enabled and rt.hasDfly21() and req.generated + 1 < max_toks and req.processed < self.cfg.max_seq_len and rt.max_batch >= hy_dfly.MAX_BLOCK_SIZE) {
@@ -740,13 +764,14 @@ pub const Hy41Engine = struct {
                     verify_in[0] = last_in;
                     @memcpy(verify_in[1 .. 1 + n_draft], draft_buf[0..n_draft]);
                     var target_argmax: [hy_dfly.MAX_BLOCK_SIZE]u32 = @splat(0);
-                    try rt.forwardGreedyAll(
+                    try rt.forwardGreedyAllSteered(
                         verify_in[0 .. n_draft + 1],
                         req.history.items[0 .. req.history.items.len - 1],
                         anchor_pos,
                         target_argmax[0 .. n_draft + 1],
                         true,
                         false,
+                        req.sampling.steer_alpha,
                     );
                     const outcome = try self.dfly.verifyGreedy(anchor_pos, draft_buf[0..n_draft], target_argmax[0 .. n_draft + 1]);
                     try rt.commitSpecTail(anchor_pos, outcome.emit_count);
@@ -772,7 +797,7 @@ pub const Hy41Engine = struct {
                         self.telemetry.decode_tokens += 1;
                         if (done) break;
                     }
-                    try self.prefix_cache.record(self.allocator, req.history.items[0..@min(req.processed, req.history.items.len)]);
+                    try self.prefix_cache.recordSalted(self.allocator, req.history.items[0..@min(req.processed, req.history.items.len)], req_steer_salt);
                     if (done) {
                         self.telemetry.requests_completed += 1;
                         self.removePendingAt(q_idx);
@@ -798,10 +823,10 @@ pub const Hy41Engine = struct {
                 const chunk = req.history.items[pos .. pos + chunk_len];
                 const is_last_chunk = (pos + chunk_len == req.reprefill_len);
                 var last_tok: [1]u32 = .{0};
-                try rt.forwardGreedyAll(chunk, req.history.items[0..pos], @intCast(pos), &last_tok, is_last_chunk, true);
+                try rt.forwardGreedyAllSteered(chunk, req.history.items[0..pos], @intCast(pos), &last_tok, is_last_chunk, true, req.sampling.steer_alpha);
                 req.processed = pos + chunk_len;
                 self.telemetry.prefill_tokens += chunk_len;
-                try self.prefix_cache.record(self.allocator, req.history.items[0..req.processed]);
+                try self.prefix_cache.recordSalted(self.allocator, req.history.items[0..req.processed], req_steer_salt);
                 if (!is_last_chunk) {
                     return true;
                 }
@@ -818,11 +843,11 @@ pub const Hy41Engine = struct {
                 const chunk = req.prompt_tokens[pos .. pos + chunk_len];
                 const is_last_chunk = (pos + chunk_len == req.prompt_tokens.len);
                 var last_tok: [1]u32 = .{0};
-                try rt.forwardGreedyAll(chunk, req.history.items, @intCast(pos), &last_tok, is_last_chunk, true);
+                try rt.forwardGreedyAllSteered(chunk, req.history.items, @intCast(pos), &last_tok, is_last_chunk, true, req.sampling.steer_alpha);
                 try req.history.appendSlice(self.allocator, chunk);
                 req.processed = pos + chunk_len;
                 self.telemetry.prefill_tokens += chunk_len;
-                try self.prefix_cache.record(self.allocator, req.history.items[0..req.processed]);
+                try self.prefix_cache.recordSalted(self.allocator, req.history.items[0..req.processed], req_steer_salt);
                 if (!is_last_chunk) {
                     return true;
                 }
@@ -833,7 +858,7 @@ pub const Hy41Engine = struct {
             } else {
                 const last_in = req.history.items[req.history.items.len - 1];
                 var next_tok: [1]u32 = .{0};
-                try rt.forwardGreedyAll(&.{last_in}, req.history.items[0 .. req.history.items.len - 1], @intCast(req.processed), &next_tok, true, true);
+                try rt.forwardGreedyAllSteered(&.{last_in}, req.history.items[0 .. req.history.items.len - 1], @intCast(req.processed), &next_tok, true, true, req.sampling.steer_alpha);
                 req.processed += 1;
                 req.last_accepted_slot = 0;
                 if (is_greedy) break :blk next_tok[0];
@@ -855,7 +880,7 @@ pub const Hy41Engine = struct {
         });
         if (self.runtime != null and self.step_hook == null) {
             try req.history.append(self.allocator, tok);
-            try self.prefix_cache.record(self.allocator, req.history.items[0..@min(req.processed, req.history.items.len)]);
+            try self.prefix_cache.recordSalted(self.allocator, req.history.items[0..@min(req.processed, req.history.items.len)], req_steer_salt);
         } else if (was_prefill) {
             self.telemetry.prefill_tokens += req.prompt_tokens.len - req.cached_prompt_tokens;
         }
@@ -864,7 +889,7 @@ pub const Hy41Engine = struct {
         self.telemetry.decode_tokens += 1;
         if (done) {
             if (self.step_hook != null) {
-                try self.prefix_cache.record(self.allocator, req.prompt_tokens);
+                try self.prefix_cache.recordSalted(self.allocator, req.prompt_tokens, req_steer_salt);
             }
             self.telemetry.requests_completed += 1;
             self.removePendingAt(q_idx);
@@ -1255,4 +1280,18 @@ test "Hy41Engine evictSlot hands freed slot to waiter and never duplicates emitt
     try std.testing.expectEqualSlices(u32, &.{ 100, 101, 102 }, r1_toks.items);
     try std.testing.expectEqualSlices(u32, &.{ 200, 201 }, r2_toks.items);
     try std.testing.expectEqual(@as(u64, 2), be.snapshotMetrics().total_requests_completed);
+}
+
+test "Hy41Engine PrefixCache isolates hits by steer_salt" {
+    const allocator = std.testing.allocator;
+    var pc = PrefixCache.init(64);
+    defer pc.deinit(allocator);
+
+    const p = [_]u32{ 10, 20, 30, 40, 50 };
+    try pc.recordSalted(allocator, p[0..4], 0xAAA);
+    try std.testing.expectEqual(@as(usize, 4), pc.matchPrefixSalted(&p, true, 0xAAA));
+    try std.testing.expectEqual(@as(usize, 0), pc.matchPrefixSalted(&p, true, 0xBBB));
+    try std.testing.expectEqual(@as(usize, 0), pc.matchPrefixSalted(&p, false, 0));
+    try std.testing.expect(pc.invalidate());
+    try std.testing.expectEqual(@as(u128, 0), pc.steer_salt);
 }

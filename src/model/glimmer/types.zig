@@ -559,6 +559,7 @@ pub const GlimmerSteerRuntime = struct {
         glp_kernels: glp_runtime.GlpKernels,
         mem_kind: hal.MemKind,
         max_batch_tokens: u32,
+        stage_opt: ?pp_plan.StageSlice,
     ) !GlimmerSteerRuntime {
         const filter_opt: ?[]bool = if (steer_layers) |ls|
             try glp.parseLayerFilter(allocator, ls, mc.num_hidden_layers)
@@ -583,12 +584,16 @@ pub const GlimmerSteerRuntime = struct {
         errdefer if (!owned) allocator.free(host_tok_alphas);
         @memset(host_tok_alphas, default_alpha);
 
-        var glp_rt = try glp_runtime.GlpRuntime.initEx(
+        const layer_start: u32 = if (stage_opt) |st| st.layer_start else 0;
+        const layer_end: u32 = if (stage_opt) |st| st.layer_end else mc.num_hidden_layers;
+        var glp_rt = try glp_runtime.GlpRuntime.initSliceEx(
             allocator,
             device,
             dev_idx,
             glp_kernels,
             &plan,
+            layer_start,
+            layer_end,
             @intCast(max_m),
             mem_kind,
         );

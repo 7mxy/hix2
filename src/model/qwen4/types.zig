@@ -751,6 +751,7 @@ fn loadQwen4KernelsMetal(
     device: hal.DeviceHAL,
     hsaco_dir: []const u8,
     dev_idx: u32,
+    load_steer: bool,
 ) !Qwen4Kernels {
     const q4m_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_ops.hsaco");
     const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
@@ -815,6 +816,10 @@ fn loadQwen4KernelsMetal(
     k.v6_unrot_out_128 = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128");
     k.fitq2 = Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
     k.hi2_v7 = hi2_v7_loader.loadOptionalKernelsOnDevice(allocator, io, device, dev_idx, hsaco_dir);
+    k.glp = if (load_steer)
+        try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir)
+    else
+        std.mem.zeroes(glp_runtime.GlpKernels);
     k.is_metal = true;
     return k;
 }
@@ -830,7 +835,7 @@ pub fn loadQwen4KernelsForDevEx(
 ) !Qwen4Kernels {
     // Keep Metal's compact loader out of the large ROCm Debug stack frame (macOS 8 MiB stack).
     if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET) {
-        return loadQwen4KernelsMetal(allocator, io, device, hsaco_dir, dev_idx);
+        return loadQwen4KernelsMetal(allocator, io, device, hsaco_dir, dev_idx, load_steer);
     }
     return loadQwen4KernelsRocm(allocator, io, device, hsaco_dir, dev_idx, load_steer, load_solospec);
 }
@@ -1418,14 +1423,18 @@ pub const Qwen4SteerRuntime = struct {
         owned_by_rt = true;
         errdefer rt.deinit(device, true);
 
+        const layer_start: u32 = if (cfg.stage) |st| st.layer_start else 0;
+        const layer_end: u32 = if (cfg.stage) |st| st.layer_end else mc.num_hidden_layers;
         const w: usize = @intCast(tp_world);
         for (0..w) |r| {
-            rt.ranks[r] = try glp_runtime.GlpRuntime.initEx(
+            rt.ranks[r] = try glp_runtime.GlpRuntime.initSliceEx(
                 allocator,
                 device,
                 @intCast(r),
                 rank_glp_kernels[r],
                 &rt.plan,
+                layer_start,
+                layer_end,
                 @intCast(max_m),
                 mem_kind,
             );

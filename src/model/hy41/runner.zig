@@ -20,6 +20,9 @@ const hy_weights = @import("weights.zig");
 const hy_loader = @import("loader.zig");
 const hy_engram = @import("engram_disk.zig");
 const hy_dfly = @import("dfly21.zig");
+const hy_steer = @import("steer.zig");
+const glp = @import("../../loader/glp.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 
 pub const Fp8B128Kernels = struct {
     gemv: hal.KernelDesc,
@@ -514,6 +517,7 @@ pub const Hy41Runtime = struct {
     ar_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     ar_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     ar_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
+    steer: ?hy_steer.Hy41SteerRuntime = null,
 
     pub const KV_ARENA_SLACK_BYTES: usize = 64 * 1024 * 1024;
     pub const WEIGHT_ARENA_SLACK_BYTES: usize = 256 * 1024 * 1024;
@@ -914,6 +918,10 @@ pub const Hy41Runtime = struct {
             rc.weights.deinit();
             self.device.freeSignal(rc.dev_idx, rc.sig);
             self.device.destroyQueue(rc.q);
+        }
+        if (self.steer) |*st| {
+            st.deinit();
+            self.steer = null;
         }
         self.allocator.free(self.ranks);
         self.tp_group.deinit();
@@ -1639,6 +1647,82 @@ pub const Hy41Runtime = struct {
         try self.device.submitKernel(rc.q, rc.kernels.indexer.select_groups, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_a), null);
     }
 
+    pub fn attachSteer(
+        self: *Hy41Runtime,
+        steer_file: []const u8,
+        steer_alpha: ?f32,
+        steer_layers: ?[]const u8,
+        steer_allow_hook_mismatch: bool,
+        hsaco_dir: []const u8,
+        mem_kind: hal.MemKind,
+    ) !void {
+        var dev_ids: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+        for (self.ranks, 0..) |rc, ri| dev_ids[ri] = rc.dev_idx;
+        if (self.steer) |*old| {
+            old.deinit();
+            self.steer = null;
+        }
+        self.steer = try hy_steer.Hy41SteerRuntime.init(
+            self.allocator,
+            self.io,
+            self.device,
+            &self.cfg,
+            steer_file,
+            steer_alpha,
+            steer_layers,
+            steer_allow_hook_mismatch,
+            dev_ids[0..self.ranks.len],
+            hsaco_dir,
+            mem_kind,
+            self.max_batch,
+        );
+    }
+
+    pub fn attachActProg(
+        self: *Hy41Runtime,
+        prog: *const glp.ActProg,
+        hook_point: glp.HookPoint,
+        alloc_probe_out: bool,
+        mem_kind: hal.MemKind,
+    ) !void {
+        const st = if (self.steer) |*s| s else return error.SteerRuntimeNotAttached;
+        try st.attachActProg(&self.cfg, prog, hook_point, alloc_probe_out, mem_kind);
+    }
+
+    fn submitSteerSite(
+        self: *Hy41Runtime,
+        ri: usize,
+        rc: *RankCtx,
+        steer_ctxs: []const glp_runtime.GlpStepCtx,
+        ap_ctxs: []const glp_runtime.GlpStepCtx,
+        site: glp.HookPoint,
+        layer_idx: usize,
+        m_tokens: u32,
+        x_io_va: u64,
+        is_single_row: bool,
+    ) !void {
+        const st = if (self.steer) |*s| s else return;
+        const l_u32: u32 = @intCast(layer_idx);
+        try st.ranks[ri].submitSiteEx(
+            rc.q,
+            null,
+            false,
+            steer_ctxs[ri],
+            site,
+            l_u32,
+            m_tokens,
+            x_io_va,
+            .f16,
+            true,
+            is_single_row,
+        );
+        if (st.act_prog_hook == site) {
+            if (st.act_prog_ranks[ri]) |*ap| {
+                try ap.submit(rc.q, null, false, ap_ctxs[ri], l_u32, m_tokens, x_io_va, .f16, true);
+            }
+        }
+    }
+
     /// Forward `tokens` (`1 <= tokens.len <= max_batch`) starting at `pos_base`, returning the
     /// exact global greedy argmax token for the last token in `tokens`.
     pub fn forwardGreedy(self: *Hy41Runtime, tokens: []const u32, history: []const u32, pos_base: u32) !u32 {
@@ -1659,10 +1743,30 @@ pub const Hy41Runtime = struct {
         save_prenorm_last: bool,
         save_tail: bool,
     ) !void {
+        return self.forwardGreedyAllSteered(tokens, history, pos_base, out_argmax, save_prenorm_last, save_tail, null);
+    }
+
+    pub fn forwardGreedyAllSteered(
+        self: *Hy41Runtime,
+        tokens: []const u32,
+        history: []const u32,
+        pos_base: u32,
+        out_argmax: []u32,
+        save_prenorm_last: bool,
+        save_tail: bool,
+        steer_alpha: ?f32,
+    ) !void {
         const m: u32 = @intCast(tokens.len);
         if (m == 0 or m > self.max_batch) return error.InvalidBatchSize;
         if (pos_base + m > self.max_seq_len) return error.SequenceTooLong;
         if (out_argmax.len != 1 and out_argmax.len != tokens.len) return error.InvalidArgmaxOutputLen;
+
+        const steer_active = (self.steer != null);
+        var steer_ctxs: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx = @splat(.{});
+        var ap_ctxs: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx = @splat(.{});
+        if (self.steer) |*st| {
+            try st.prepareStepUniform(m, steer_alpha, &steer_ctxs, &ap_ctxs);
+        }
 
         const H: u32 = self.cfg.hidden_size;
         const m_usize: usize = tokens.len;
@@ -1765,8 +1869,8 @@ pub const Hy41Runtime = struct {
                 }
 
                 // --- Attention sublayer ---
-                const use_attn_graph = (m <= 8) and (!is_sp) and (pos_base + m > self.cfg.sliding_window);
-                const use_attn_pre_graph = (m <= 8) and is_sp;
+                const use_attn_graph = !steer_active and (m <= 8) and (!is_sp) and (pos_base + m > self.cfg.sliding_window);
+                const use_attn_pre_graph = !steer_active and (m <= 8) and is_sp;
                 const attn_seg_id: u16 = @intCast(li * 3);
                 var attn_graph_hit = false;
                 var attn_pre_hit = false;
@@ -1953,9 +2057,18 @@ pub const Hy41Runtime = struct {
             }
             try self.allReduceF16(getProjOutVa, m_usize * H);
 
+            if (steer_active) {
+                for (self.ranks, 0..) |*rc, ri| {
+                    try self.submitSteerSite(ri, rc, &steer_ctxs, &ap_ctxs, .attn_out_pre_residual, li, m, rc.proj_out.va, true);
+                    if (self.steer.?.plan.hook_point == .hc_fold_pre_engram) {
+                        try self.submitSteerSite(ri, rc, &steer_ctxs, &ap_ctxs, .hc_fold_pre_engram, li, m, rc.proj_out.va, true);
+                    }
+                }
+            }
+
             for (self.ranks) |*rc| {
                 const lv = &rc.weights.layers[li];
-                const use_mlp_graph = (m <= 8);
+                const use_mlp_graph = !steer_active and (m <= 8);
                 const mlp_key = Hy41SegKey{ .m = m, .seg = @intCast(li * 3 + 1), .aux = rc.streams_parity, .is_full_ctx = 0 };
                 const mlp_hit = if (use_mlp_graph) try self.beginGraphSeg(rc, mlp_key, 0) else false;
                 if (!mlp_hit) {
@@ -2127,7 +2240,10 @@ pub const Hy41Runtime = struct {
 
             try self.allReduceF16(getProjOutVa, m_usize * H);
 
-            for (self.ranks) |*rc| {
+            for (self.ranks, 0..) |*rc, ri| {
+                if (steer_active) {
+                    try self.submitSteerSite(ri, rc, &steer_ctxs, &ap_ctxs, .ffn_out_pre_residual, li, m, rc.proj_out.va, true);
+                }
                 const lv = &rc.weights.layers[li];
                 try self.launchRmsNorm(rc, rc.proj_out.va, lv.post_mlp_norm, rc.proj_norm.va, m, H, self.cfg.rms_norm_eps);
                 const pm = hy_abi.Hix2Hy41IhcArgs{
@@ -2139,13 +2255,17 @@ pub const Hy41Runtime = struct {
                     .hc_mult = self.cfg.hc_mult,
                 };
                 try self.device.submitKernel(rc.q, rc.kernels.ihc.post_add, .{ ihcPostAddGridX(H, pm.out_va, pm.streams_va), m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pm), null);
+                if (steer_active) {
+                    try self.submitSteerSite(ri, rc, &steer_ctxs, &ap_ctxs, .residual_stream_post_layer, li, m, rc.streams.va, false);
+                    try self.submitSteerSite(ri, rc, &steer_ctxs, &ap_ctxs, .hc_fold_pre_engram, li, m, rc.streams.va, false);
+                }
             }
         }
 
         // 4. Final hc_head collapse -> prenorm_h (also DFly2.1 fuse012 tap) -> model.norm -> TP lm_head -> argmax.
         const n_out_rows: u32 = @intCast(out_argmax.len);
         for (self.ranks) |*rc| {
-            const use_head_graph = (m <= 8);
+            const use_head_graph = !steer_active and (m <= 8);
             const head_key = Hy41SegKey{
                 .m = m,
                 .seg = @intCast(hy_cfg.MAX_LAYERS * 3),

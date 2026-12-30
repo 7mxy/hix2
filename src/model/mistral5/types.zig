@@ -723,6 +723,7 @@ pub const Mistral5SteerRuntime = struct {
         rank_glp_kernels: []const glp_runtime.GlpKernels,
         mem_kind: hal.MemKind,
         max_batch_tokens: u32,
+        stage_opt: ?@import("../../sched/pp_plan.zig").StageSlice,
     ) !Mistral5SteerRuntime {
         const tp_world: u32 = @intCast(rank_glp_kernels.len);
         const filter_opt: ?[]bool = if (steer_layers) |ls|
@@ -758,13 +759,17 @@ pub const Mistral5SteerRuntime = struct {
         owned_by_rt = true;
         errdefer rt.deinit();
 
+        const layer_start: u32 = if (stage_opt) |st| st.layer_start else 0;
+        const layer_end: u32 = if (stage_opt) |st| st.layer_end else mc.num_hidden_layers;
         for (0..tp_world) |r| {
-            rt.ranks[r] = try glp_runtime.GlpRuntime.initEx(
+            rt.ranks[r] = try glp_runtime.GlpRuntime.initSliceEx(
                 allocator,
                 device,
                 dev_indices[r],
                 rank_glp_kernels[r],
                 &rt.plan,
+                layer_start,
+                layer_end,
                 @intCast(max_m),
                 mem_kind,
             );

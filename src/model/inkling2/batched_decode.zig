@@ -15,6 +15,7 @@ const dense_gemm = @import("../dense_gemm.zig");
 const visit_ops = @import("visit_ops.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const hi2_v7_pack = @import("hi2_v7_pack.zig");
+const steer_mod = @import("steer.zig");
 
 /// Returns true when batched decode may capture/replay AQL graphs.
 /// HI2 v7 MoE dispatch reads router IDs back to host between layers, so it must
@@ -173,6 +174,7 @@ pub const BatchedGraphKey = struct {
     full_split_kv: u32,
     win_max_splits: u32,
     stochastic_mask: u32,
+    steer_enabled: bool = false,
 };
 
 pub const BatchedGraphCache = aql_graph.AqlGraphCache(BatchedGraphKey, GRAPH_CACHE_CAP, 1024 * 1024);
@@ -302,6 +304,7 @@ pub const BatchedDecodeWorkspace = struct {
     tp_logits_stage: ?hal.GpuBuf = null,
     host_full_logits: ?[]f32 = null,
     host_logits_alloc: ?std.mem.Allocator = null,
+    active_steer: ?steer_mod.SteerStepBundle = null,
 
     pub fn init(device: hal.DeviceHAL, kind: hal.MemKind, m: *const decode.MegaModel) !BatchedDecodeWorkspace {
         return initWithMaxBatch(device, kind, m, abi.HIX2_MAX_BATCH_DECODE);
@@ -1185,7 +1188,12 @@ fn submitVisitD2ToRouter(
     const ve = PagerMod.VISIT_TABLE[v];
     const lay = &m.layer_descs[ve.layer_idx];
 
-    // Stage D2: Fused post_attn SConv + state commit + boundary block save + residual
+    // Stage D2: optional attn_out_pre_residual GLP/ASP hook, then fused post_attn SConv + state commit + residual
+    if (ws.active_steer) |sb| {
+        const o_va = if (o_out_f32) ws.moe_sum_s.va else ws.o_out_s.va;
+        const o_dt: @import("../glp_runtime.zig").TensorDtype = if (o_out_f32) .f32 else .f16;
+        try sb.submitVisitSite(q, null, false, sb.rank, .attn_out_pre_residual, v, B, o_va, o_dt);
+    }
     const scr = abi.Hix2BatchedSconvResArgs{
         .o_out_va = if (o_out_f32) ws.moe_sum_s.va else ws.o_out_s.va,
         .attn_state_va = m.pager.attnStateVaForSeq(v, 0),
@@ -1850,11 +1858,14 @@ fn runBatchedDecodeStepCore(
     }
 
     var use_graphs = shouldUseBatchedGraphs(workspaces[0].enable_graphs, B_usize, models[0].expert_format);
+    var any_steer = (workspaces[0].active_steer != null);
     var any_pager = models[0].hasExpertPager();
     for (1..w) |r| {
         if (!workspaces[r].enable_graphs or models[r].expert_format == .hi2blob7_v7) use_graphs = false;
+        if (workspaces[r].active_steer != null) any_steer = true;
         if (models[r].hasExpertPager()) any_pager = true;
     }
+    if (any_steer) use_graphs = false;
     const use_split_graphs = use_graphs and any_pager;
     const use_mono_graphs = use_graphs and !any_pager;
     const sink_mode: aql_graph.GraphCaptureMode = if (workspaces[0].enforce_zero_eager_decode)
@@ -1890,6 +1901,7 @@ fn runBatchedDecodeStepCore(
             .full_split_kv = splits.full_split_kv,
             .win_max_splits = splits.win,
             .stochastic_mask = stoch_mask,
+            .steer_enabled = any_steer,
         };
         if (use_split_graphs) {
             const num_segs = PagerMod.NUM_VISITS * 4 + 1;
@@ -2243,6 +2255,9 @@ fn runBatchedDecodeStepCore(
                     const m = models[r];
                     const ws = workspaces[r];
                     const k = kernels[r];
+                    if (ws.active_steer) |sb| {
+                        try sb.submitVisitSite(queues[r], null, false, r, .ffn_out_pre_residual, v, B, ws.moe_sum_s.va, .f32);
+                    }
                     const lay = &m.layer_descs[ve.layer_idx];
                     const sr_k = k.sconv_res_f32 orelse return error.KernelNotLoaded;
                     const scr = abi.Hix2BatchedSconvResArgs{
@@ -2268,21 +2283,49 @@ fn runBatchedDecodeStepCore(
                 const ws = workspaces[0];
                 const k = kernels[0];
                 const lay = &m.layer_descs[ve.layer_idx];
-                const macc = abi.Hix2BatchedMoeAccumSconvResArgs{
-                    .expert_outs_va = ws.expert_outs_s.va,
-                    .router_wts_va = ws.router_wts_s.va,
-                    .mlp_state_va = m.pager.mlpStateVaForSeq(v, 0),
-                    .conv_w_va = lay.post_mlp_conv_w_va,
-                    .residual_va = ws.residual_s.va,
-                    .hidden_va = ws.hidden_s.va,
-                    .seq_pos_va = ws.seq_pos_s.va,
-                    .seq_ids_va = ws.seq_ids_s.va,
-                    .m_batch = B,
-                    .hidden_size = H,
-                    .top_k = top_k,
-                    .pad = 0,
-                };
-                try m.device.submitKernelEx(queues[0], k.moe_accum_sconv_res, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&macc), null, q_pipe);
+                const split_for_steer = if (ws.active_steer) |sb| sb.isFfnPreResidualActive(v) and (k.moe_weighted_sum_f32 != null and k.sconv_res_f32 != null) else false;
+                if (split_for_steer) {
+                    try submitBatchedMoeWeightedSum(m, ws, queues[0], k, B);
+                    try ws.active_steer.?.submitVisitSite(queues[0], null, false, 0, .ffn_out_pre_residual, v, B, ws.moe_sum_s.va, .f32);
+                    const scr = abi.Hix2BatchedSconvResArgs{
+                        .o_out_va = ws.moe_sum_s.va,
+                        .attn_state_va = m.pager.mlpStateVaForSeq(v, 0),
+                        .conv_w_va = lay.post_mlp_conv_w_va,
+                        .hidden_va = ws.hidden_s.va,
+                        .residual_va = ws.residual_s.va,
+                        .block_states_va = ws.block_states_s.va,
+                        .seq_pos_va = ws.seq_pos_s.va,
+                        .seq_ids_va = ws.seq_ids_s.va,
+                        .m_batch = B,
+                        .hidden_size = H,
+                        .is_boundary = lay.is_boundary,
+                        .n_blocks = n_blocks[0],
+                        .block_stride_elems = @intCast(ws.max_batch * H),
+                        .pad = 0,
+                    };
+                    try m.device.submitKernelEx(queues[0], k.sconv_res_f32.?, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
+                } else {
+                    const macc = abi.Hix2BatchedMoeAccumSconvResArgs{
+                        .expert_outs_va = ws.expert_outs_s.va,
+                        .router_wts_va = ws.router_wts_s.va,
+                        .mlp_state_va = m.pager.mlpStateVaForSeq(v, 0),
+                        .conv_w_va = lay.post_mlp_conv_w_va,
+                        .residual_va = ws.residual_s.va,
+                        .hidden_va = ws.hidden_s.va,
+                        .seq_pos_va = ws.seq_pos_s.va,
+                        .seq_ids_va = ws.seq_ids_s.va,
+                        .m_batch = B,
+                        .hidden_size = H,
+                        .top_k = top_k,
+                        .pad = 0,
+                    };
+                    try m.device.submitKernelEx(queues[0], k.moe_accum_sconv_res, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&macc), null, q_pipe);
+                }
+            }
+            for (0..w) |r| {
+                if (workspaces[r].active_steer) |sb| {
+                    try sb.submitVisitSite(queues[r], null, false, r, .residual_stream_post_layer, v, B, workspaces[r].hidden_s.va, .f32);
+                }
             }
         }
 

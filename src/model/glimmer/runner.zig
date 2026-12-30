@@ -446,6 +446,7 @@ pub const Runner = struct {
             self.k.glp.?,
             self.mem_kind,
             self.max_chunk,
+            self.pp_stage,
         );
         self.steer = sr;
         self.arena_steer = a_steer;
@@ -1629,13 +1630,14 @@ pub const Runner = struct {
     ) !void {
         const ctx = steer_ctx_opt orelse return;
         const sr = if (self.steer) |*s| s else return;
+        const global_layer: u32 = if (self.pp_stage) |ps| ps.layer_start + @as(u32, @intCast(layer_idx)) else @intCast(layer_idx);
         try sr.glp_rt.submitSite(
             self.q,
             active_graph,
             capturing,
             ctx,
             site,
-            @intCast(layer_idx),
+            global_layer,
             m_tokens,
             x_io_va,
             dtype,

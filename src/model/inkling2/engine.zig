@@ -28,6 +28,9 @@ const HazardsMod = @import("../../mem/hazards.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const steer_mod = @import("steer.zig");
+const glp = @import("../../loader/glp.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 
 pub const DEFAULT_MAX_ACTIVE_SEQS: usize = 8;
 pub const MAX_ACTIVE_SEQS: usize = DEFAULT_MAX_ACTIVE_SEQS;
@@ -225,6 +228,11 @@ pub const EngineConfig = struct {
     dspark_max_reqs: ?usize = null,
     no_vision: bool = false,
     image_token_id: u32 = cfg.image_token_id,
+    steer_file: ?[]const u8 = null,
+    steer_alpha: ?f32 = null,
+    steer_layers: ?[]const u8 = null,
+    steer_allow_hook_mismatch: bool = false,
+    steer_vram_bytes: usize = 0,
 };
 
 pub fn resolveDenseMode(mode: DenseMode, is_real_weights: bool) u32 {
@@ -252,6 +260,9 @@ pub fn validateEngineConfig(c: EngineConfig) !EngineConfig {
     }
     var out = c;
     if (out.moe_offload_vram_mb > 0) {
+        out.enable_megakernel = false;
+    }
+    if (out.steer_file != null) {
         out.enable_megakernel = false;
     }
     return out;
@@ -350,6 +361,7 @@ pub const ActiveRequest = struct {
     vis_pool_slot: ?usize = null,
     vis_cursor: u32 = 0,
     vis_total: u32 = 0,
+    steer_cache_salt: u128 = 0,
     last_taps_bf16: []u16 = &.{},
 
     pub fn displayPromptTokens(self: *const ActiveRequest) usize {
@@ -369,6 +381,7 @@ const SnapSlot = struct {
     used: bool = false,
     world: u32 = 1,
     last_used_seq: u64 = 0,
+    steer_cache_salt: u128 = 0,
     snaps: [abi.HIX2_TP_MAX_WORLD]prefill.SeqPrefixSnapshot = undefined,
 };
 
@@ -489,6 +502,10 @@ pub const ContinuousBatchEngine = struct {
     spotlight_head: ?spotlight_head_mod.SpotlightHead = null,
     // Lazily loaded shared Wave32 GQA Spotlight kernels (`spotlight_gqa_kir.hsaco`).
     spotlight_k: [abi.HIX2_TP_MAX_WORLD]?SpotlightGqaKernels = @splat(null),
+    // Optional weightle.ss GLP v1-v5 & ASP steering runtime (null = zero overhead).
+    steer: ?steer_mod.Inkling2SteerRuntime = null,
+    steer_ctxs: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx = @splat(.{}),
+    steer_ap_ctxs: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx = @splat(.{}),
 
     fn allocEngineSlices(allocator: std.mem.Allocator, max_active_seqs: usize, max_snapshots: usize) !struct {
         slots: []ActiveRequest,
@@ -1410,6 +1427,11 @@ pub const ContinuousBatchEngine = struct {
         }
         self.waiting.deinit(self.allocator);
         self.deltas.deinit(self.allocator);
+        self.clearAllSteerBindings();
+        if (self.steer) |*st| {
+            st.deinit();
+            self.steer = null;
+        }
         self.radix.deinit();
         if (self.kv_offload) |*kvo| {
             kvo.deinit();
@@ -2754,37 +2776,38 @@ pub const ContinuousBatchEngine = struct {
         try self.zeroSeqConvStates(s_idx);
 
         const has_vision = (n_vis_cells > 0 and vis_slot != null);
+        const steer_salt = self.effectiveSteerCacheSalt(item.sampling.steer_alpha);
         var start_pos: usize = 0;
         if (!has_vision) {
             const match = if (self.kv_offload) |*kvo| blk: {
                 const probe_len = if (item.prompt_tokens.len > 1) item.prompt_tokens.len - 1 else 0;
-                const probe = self.radix.matchPrefix(item.prompt_tokens[0..probe_len]);
-                if (probe.snapshot_slot != null and probe.snapshot_tokens > 0) {
+                const probe = self.radix.matchPrefixSalted(item.prompt_tokens[0..probe_len], steer_salt);
+                if (probe.snapshot_slot != null and probe.snapshot_tokens > 0 and self.steerSaltMatchesSnap(probe.snapshot_slot, steer_salt)) {
                     const max_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
                     const prom_before = kvo.store.stats.promotions_h2d;
-                    const m_res = try self.radix.bindPrefixWithOffload(self.m.pager.kvPager(), &kvo.store, self.q, s_idx, item.prompt_tokens, max_blks);
+                    const m_res = try self.radix.bindPrefixWithOffloadSalted(self.m.pager.kvPager(), &kvo.store, self.q, s_idx, item.prompt_tokens, max_blks, steer_salt);
                     self.total_kv_offload_promotions += kvo.store.stats.promotions_h2d - prom_before;
                     break :blk m_res;
                 }
-                break :blk try self.radix.bindPrefixToSeq(self.m.pager.kvPager(), s_idx, item.prompt_tokens);
-            } else try self.radix.bindPrefixToSeq(self.m.pager.kvPager(), s_idx, item.prompt_tokens);
+                break :blk try self.radix.bindPrefixToSeqSalted(self.m.pager.kvPager(), s_idx, item.prompt_tokens, steer_salt);
+            } else try self.radix.bindPrefixToSeqSalted(self.m.pager.kvPager(), s_idx, item.prompt_tokens, steer_salt);
             if (self.tp) |*tp| {
                 const w: usize = @intCast(tp.world);
                 for (1..w) |r| {
                     const m_r = if (tp.kv_offloads[r]) |*kvo_r| blk: {
-                        if (match.snapshot_slot != null and match.snapshot_tokens > 0) {
+                        if (match.snapshot_slot != null and match.snapshot_tokens > 0 and self.steerSaltMatchesSnap(match.snapshot_slot, steer_salt)) {
                             const max_blks = match.snapshot_tokens / RadixMod.BLOCK_SIZE;
-                            break :blk try tp.radices[r].bindPrefixWithOffload(tp.models[r].pager.kvPager(), &kvo_r.store, tp.queues[r], s_idx, item.prompt_tokens, max_blks);
+                            break :blk try tp.radices[r].bindPrefixWithOffloadSalted(tp.models[r].pager.kvPager(), &kvo_r.store, tp.queues[r], s_idx, item.prompt_tokens, max_blks, steer_salt);
                         }
-                        break :blk try tp.radices[r].bindPrefixToSeq(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens);
-                    } else try tp.radices[r].bindPrefixToSeq(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens);
+                        break :blk try tp.radices[r].bindPrefixToSeqSalted(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens, steer_salt);
+                    } else try tp.radices[r].bindPrefixToSeqSalted(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens, steer_salt);
                     std.debug.assert(m_r.matched_tokens == match.matched_tokens and m_r.snapshot_slot == match.snapshot_slot);
                 }
             }
             // Partial-prefix restoration from deepest snapshot checkpoint <= min(matched, len - 1)
             const max_resumable = @min(match.matched_tokens, item.prompt_tokens.len - 1);
             if (match.snapshot_slot) |ss| {
-                if (match.snapshot_tokens > 0 and match.snapshot_tokens <= max_resumable) {
+                if (self.steerSaltMatchesSnap(ss, steer_salt) and match.snapshot_tokens > 0 and match.snapshot_tokens <= max_resumable) {
                     if (try self.restorePrefixSnapToSeq(ss, match.snapshot_tokens, s_idx)) {
                         start_pos = match.snapshot_tokens;
                         if (match.matched_tokens > start_pos) {
@@ -2846,6 +2869,7 @@ pub const ContinuousBatchEngine = struct {
             .vis_pool_slot = vis_slot,
             .vis_cursor = 0,
             .vis_total = n_vis_cells,
+            .steer_cache_salt = steer_salt,
         };
         prof_mod.usdtProbe2("hix2", "req_admit", item.req_id, start_pos);
         if (self.prof) |p| p.onAdmit(item.req_id, item.preserved_cached_prompt_tokens orelse start_pos);
@@ -3082,8 +3106,9 @@ pub const ContinuousBatchEngine = struct {
                 const peek_tok = self.waiting.items[0].prompt_tokens;
                 const full_blks = (peek_tok.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
                 const reusable_blks: usize = if (self.waiting.items[0].images.len == 0 and peek_tok.len > 1) blk: {
-                    const probe = self.radix.matchPrefix(peek_tok[0 .. peek_tok.len - 1]);
-                    break :blk if (probe.snapshot_slot != null) probe.vram_snapshot_blocks else 0;
+                    const peek_salt = self.effectiveSteerCacheSalt(self.waiting.items[0].sampling.steer_alpha);
+                    const probe = self.radix.matchPrefixSalted(peek_tok[0 .. peek_tok.len - 1], peek_salt);
+                    break :blk if (self.steerSaltMatchesSnap(probe.snapshot_slot, peek_salt)) probe.vram_snapshot_blocks else 0;
                 } else 0;
                 const peek_blks = @max(@as(usize, 2), full_blks -| reusable_blks);
                 var eff_free = self.m.pager.freeBlocksRemaining(5) -| res_blks;
@@ -3257,6 +3282,193 @@ pub const ContinuousBatchEngine = struct {
         }
     }
 
+    pub fn attachSteer(
+        self: *ContinuousBatchEngine,
+        io: std.Io,
+        hsaco_dir: []const u8,
+        steer_file: []const u8,
+        steer_alpha: ?f32,
+        steer_layers: ?[]const u8,
+        steer_allow_hook_mismatch: bool,
+        mem_kind: hal.MemKind,
+    ) !void {
+        var dev_ids: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        if (self.tp) |*tp| {
+            for (0..w) |r| dev_ids[r] = tp.models[r].dev_idx;
+        } else {
+            dev_ids[0] = self.m.dev_idx;
+        }
+        if (self.steer) |*old| {
+            old.deinit();
+            self.steer = null;
+        }
+        const max_toks: u32 = @intCast(@max(self.prefill_chunk, self.slots.len));
+        self.steer = try steer_mod.Inkling2SteerRuntime.init(
+            self.allocator,
+            io,
+            self.device,
+            steer_file,
+            steer_alpha,
+            steer_layers,
+            steer_allow_hook_mismatch,
+            dev_ids[0..w],
+            hsaco_dir,
+            mem_kind,
+            max_toks,
+        );
+        self.enable_megakernel = false;
+    }
+
+    pub fn attachActProg(
+        self: *ContinuousBatchEngine,
+        prog: *const glp.ActProg,
+        hook_point: glp.HookPoint,
+        alloc_probe_out: bool,
+        mem_kind: hal.MemKind,
+    ) !void {
+        const st = if (self.steer) |*s| s else return error.SteerRuntimeNotAttached;
+        try st.attachActProg(prog, hook_point, alloc_probe_out, mem_kind);
+    }
+
+    fn effectiveSteerCacheSalt(self: *const ContinuousBatchEngine, req_alpha: ?f32) u128 {
+        const st = if (self.steer) |*s| s else return 0;
+        return st.cacheSalt(req_alpha, null);
+    }
+
+    fn steerSaltMatchesSnap(self: *const ContinuousBatchEngine, snap_slot_opt: ?u32, salt: u128) bool {
+        const ss = snap_slot_opt orelse return false;
+        if (ss >= self.snaps.len) return false;
+        if (self.steer == null) return true;
+        return self.snaps[ss].steer_cache_salt == salt;
+    }
+
+    fn clearAllSteerBindings(self: *ContinuousBatchEngine) void {
+        self.p_ws.active_steer = null;
+        self.b_ws.active_steer = null;
+        if (self.tp) |*tp| {
+            for (0..@as(usize, @intCast(tp.world))) |r| {
+                tp.workspaces[r].active_steer = null;
+                tp.b_workspaces[r].active_steer = null;
+            }
+        }
+    }
+
+    fn bindUniformSteer(self: *ContinuousBatchEngine, m_tokens: u32, req_alpha: ?f32) !void {
+        const st = if (self.steer) |*s| s else {
+            self.clearAllSteerBindings();
+            return;
+        };
+        try st.prepareStepUniform(m_tokens, req_alpha, &self.steer_ctxs, &self.steer_ap_ctxs);
+        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        if (self.tp) |*tp| {
+            for (0..w) |r| {
+                const sb = steer_mod.SteerStepBundle{
+                    .rt = st,
+                    .ctxs = self.steer_ctxs[0..w],
+                    .ap_ctxs = self.steer_ap_ctxs[0..w],
+                    .rank = r,
+                };
+                tp.workspaces[r].active_steer = sb;
+                tp.b_workspaces[r].active_steer = sb;
+            }
+        } else {
+            const sb = steer_mod.SteerStepBundle{
+                .rt = st,
+                .ctxs = self.steer_ctxs[0..1],
+                .ap_ctxs = self.steer_ap_ctxs[0..1],
+                .rank = 0,
+            };
+            self.p_ws.active_steer = sb;
+            self.b_ws.active_steer = sb;
+        }
+    }
+
+    fn bindBatchedSteer(self: *ContinuousBatchEngine, slot_indices: []const usize) !void {
+        const st = if (self.steer) |*s| s else {
+            self.clearAllSteerBindings();
+            return;
+        };
+        if (slot_indices.len > st.host_tok_alphas.len) {
+            st.host_tok_alphas = try st.allocator.realloc(st.host_tok_alphas, slot_indices.len);
+        }
+        for (slot_indices, 0..) |si, i| {
+            st.host_tok_alphas[i] = self.slots[si].sampling.steer_alpha orelse st.default_alpha;
+        }
+        try st.prepareStepSlices(st.host_tok_alphas[0..slot_indices.len], null, &self.steer_ctxs, &self.steer_ap_ctxs);
+        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        if (self.tp) |*tp| {
+            for (0..w) |r| {
+                const sb = steer_mod.SteerStepBundle{
+                    .rt = st,
+                    .ctxs = self.steer_ctxs[0..w],
+                    .ap_ctxs = self.steer_ap_ctxs[0..w],
+                    .rank = r,
+                };
+                tp.b_workspaces[r].active_steer = sb;
+            }
+        } else {
+            self.b_ws.active_steer = .{
+                .rt = st,
+                .ctxs = self.steer_ctxs[0..1],
+                .ap_ctxs = self.steer_ap_ctxs[0..1],
+                .rank = 0,
+            };
+        }
+    }
+
+    fn fillRaggedSteerAlphas(
+        out: []f32,
+        slots: []const ActiveRequest,
+        dec_slots: []const usize,
+        pref_si: usize,
+        pref_rows: usize,
+        default_alpha: f32,
+    ) void {
+        std.debug.assert(out.len >= dec_slots.len + pref_rows);
+        for (dec_slots, 0..) |si, i| {
+            out[i] = slots[si].sampling.steer_alpha orelse default_alpha;
+        }
+        const pref_alpha = slots[pref_si].sampling.steer_alpha orelse default_alpha;
+        @memset(out[dec_slots.len .. dec_slots.len + pref_rows], pref_alpha);
+    }
+
+    fn bindRaggedSteer(
+        self: *ContinuousBatchEngine,
+        dec_slots: []const usize,
+        pref_si: usize,
+        pref_rows: usize,
+    ) !void {
+        const st = if (self.steer) |*s| s else {
+            self.clearAllSteerBindings();
+            return;
+        };
+        const m_tot = dec_slots.len + pref_rows;
+        if (m_tot > st.host_tok_alphas.len) {
+            st.host_tok_alphas = try st.allocator.realloc(st.host_tok_alphas, m_tot);
+        }
+        fillRaggedSteerAlphas(st.host_tok_alphas[0..m_tot], self.slots, dec_slots, pref_si, pref_rows, st.default_alpha);
+        try st.prepareStepSlices(st.host_tok_alphas[0..m_tot], null, &self.steer_ctxs, &self.steer_ap_ctxs);
+        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        if (self.tp) |*tp| {
+            for (0..w) |r| {
+                tp.workspaces[r].active_steer = .{
+                    .rt = st,
+                    .ctxs = self.steer_ctxs[0..w],
+                    .ap_ctxs = self.steer_ap_ctxs[0..w],
+                    .rank = r,
+                };
+            }
+        } else {
+            self.p_ws.active_steer = .{
+                .rt = st,
+                .ctxs = self.steer_ctxs[0..1],
+                .ap_ctxs = self.steer_ap_ctxs[0..1],
+                .rank = 0,
+            };
+        }
+    }
+
     fn syncAllPagerTables(self: *ContinuousBatchEngine) !void {
         try self.m.pager.syncTablesToDevice(self.device, &self.m.arena);
         if (self.tp) |*tp| {
@@ -3271,15 +3483,17 @@ pub const ContinuousBatchEngine = struct {
         var sl = &self.slots[si];
         if (sl.has_vision or sl.next_snap_checkpoint == 0 or sl.prefill_cursor != sl.next_snap_checkpoint) return;
         const cp_len = sl.next_snap_checkpoint;
+        const steer_salt = self.effectiveSteerCacheSalt(sl.sampling.steer_alpha);
         const ss_opt = self.allocOrRecycleSnapSlot();
         if (ss_opt) |ss_idx| {
             try self.savePrefixSnapToSlot(si, cp_len, ss_idx);
+            self.snaps[ss_idx].steer_cache_salt = steer_salt;
         }
-        _ = try self.radix.insertFromSeq(self.m.pager.kvPager(), si, sl.prompt_tokens[0..cp_len], ss_opt);
+        _ = try self.radix.insertFromSeqSalted(self.m.pager.kvPager(), si, sl.prompt_tokens[0..cp_len], ss_opt, steer_salt);
         if (self.tp) |*tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
-                _ = try tp.radices[r].insertFromSeq(tp.models[r].pager.kvPager(), si, sl.prompt_tokens[0..cp_len], ss_opt);
+                _ = try tp.radices[r].insertFromSeqSalted(tp.models[r].pager.kvPager(), si, sl.prompt_tokens[0..cp_len], ss_opt, steer_salt);
             }
         }
         sl.shared_prefix_len = cp_len;
@@ -3423,6 +3637,7 @@ pub const ContinuousBatchEngine = struct {
         var ver_out: [7]u32 = undefined;
 
         var accepted: usize = 0;
+        try self.bindUniformSteer(@intCast(ver_n), sl.sampling.steer_alpha);
         if (is_stoch) {
             const ver_need = ver_n * @as(usize, self.m.vocab_size);
             if (self.spec_ver_logits_f32.len < ver_need) {
@@ -3539,6 +3754,7 @@ pub const ContinuousBatchEngine = struct {
 
         if (!finished_in_spec and commit_n < ver_n) {
             try self.restoreSpecSnapsAndTruncate(si, pos_before, k_r);
+            try self.bindUniformSteer(@intCast(commit_n), self.slots[si].sampling.steer_alpha);
             if (self.tp) |*tp| {
                 try prefill.runPrefillSeqRange48VisitTpEx(
                     h.m_ptrs[0..h.w],
@@ -3733,6 +3949,7 @@ pub const ContinuousBatchEngine = struct {
                     var first_tok: u32 = 0;
                     const tp_grp: ?*p2p_tp.TpGroup = if (self.tp) |*tp| &tp.group else null;
                     const rag_ts0 = util.common.nowNs();
+                    try self.bindRaggedSteer(dec_slots[0..n_dec], pref_si, cur_m);
                     _ = self.hazards.recordWrite(self.p_ws.hidden_s.va, (n_dec + cur_m) * cfg.hidden_size * 4);
                     try prefill.runRaggedStep48VisitTp(
                         h.m_ptrs[0..h.w],
@@ -3865,7 +4082,7 @@ pub const ContinuousBatchEngine = struct {
                 for (0..n_dec) |di| {
                     try self.runDsparkForSlot(&h, dec_slots[di], k_spec_cfg);
                 }
-            } else if (self.tp != null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.steer == null and self.tp != null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);
@@ -3907,7 +4124,7 @@ pub const ContinuousBatchEngine = struct {
                     solo_sl.last_tok = final_tok;
                     try self.recordCompletedRequest(solo_si, final_tok);
                 }
-            } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and self.m.expert_format != .hi2blob7_v7 and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.steer == null and self.tp == null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and self.m.expert_format != .hi2blob7_v7 and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);
@@ -3967,6 +4184,7 @@ pub const ContinuousBatchEngine = struct {
                     }
                     if (chunk_min_shared == std.math.maxInt(u32)) chunk_min_shared = 0;
                     const l3_prefix: u32 = self.computeVerifiedSharedPrefix(chunk_slots, chunk_min_shared);
+                    try self.bindBatchedSteer(chunk_slots);
                     if (self.tp) |*tp| {
                         _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(chunk_n * @as(usize, self.m.vocab_local) * 4));
                         try batched_decode.runBatchedDecodeStepTp(
@@ -4072,6 +4290,7 @@ pub const ContinuousBatchEngine = struct {
             }
 
             var first_tok: u32 = 0;
+            try self.bindUniformSteer(@intCast(cur_m), sl.sampling.steer_alpha);
             if (self.tp) |*tp| {
                 var h = try self.gatherExecHandles(false);
                 _ = self.hazards.recordWrite(self.p_ws.hidden_s.va, cur_m * cfg.hidden_size * 4);
@@ -4384,6 +4603,22 @@ test "resolveDenseMode and EngineConfig validation" {
     try std.testing.expect(!off_valid.enable_megakernel);
     try std.testing.expectEqual(@as(usize, 256), off_valid.moe_offload_vram_mb);
     try std.testing.expect(off_valid.moe_lookahead);
+
+    const steer_valid = try validateEngineConfig(.{ .steer_file = "/tmp/steer.gguf", .enable_megakernel = true });
+    try std.testing.expect(!steer_valid.enable_megakernel);
+    try std.testing.expectEqualStrings("/tmp/steer.gguf", steer_valid.steer_file.?);
+}
+
+test "Inkling2 fillRaggedSteerAlphas packs per-slot decode and prefill alphas for M_tot rows" {
+    var slots: [4]ActiveRequest = @splat(.{});
+    slots[0].sampling.steer_alpha = 0.0;
+    slots[1].sampling.steer_alpha = null; // fallback to default_alpha
+    slots[2].sampling.steer_alpha = 1.75;
+    slots[3].sampling.steer_alpha = 0.5; // prefill request
+    const dec_slots = [_]usize{ 2, 0, 1 };
+    var out: [7]f32 = @splat(-9.0);
+    ContinuousBatchEngine.fillRaggedSteerAlphas(&out, &slots, &dec_slots, 3, 4, 1.25);
+    try std.testing.expectEqualSlices(f32, &.{ 1.75, 0.0, 1.25, 0.5, 0.5, 0.5, 0.5 }, &out);
 }
 
 test "Inkling2 MixedBatchPolicy aligns ragged prefill cap to dense tile_bm=64" {

@@ -8416,7 +8416,7 @@ fn submitSteerSite(
     _ = io_slot;
     if (!steer_ctx.active) return;
     const st = &(self.steer.?);
-    if (!st.plan.layer_active[l]) return;
+    if (!st.ranks[0].isLayerActive(@intCast(l))) return;
 
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
@@ -8951,7 +8951,7 @@ fn computeLayerMoeNextHcReady(
 ) NextHcReady {
     _ = is_last_layer;
     const num_layers = self.w.layers.len;
-    const steer_ffn_here = steer_ctx.active and self.steer.?.plan.hook_point == .ffn_out_pre_residual and self.steer.?.plan.layer_active[l];
+    const steer_ffn_here = steer_ctx.active and self.steer.?.plan.hook_point == .ffn_out_pre_residual and self.steer.?.ranks[0].isLayerActive(@intCast(l));
     if (w == 1 and !steer_ffn_here and !self.k.is_metal) {
         const next_norm: u64 = if (!next_has_ple) next_attn_norm_va else 0;
         return .{ .s_hat = (next_norm != 0) };
@@ -9819,7 +9819,7 @@ fn finishLayerMoePostRouter(
         },
     }
 
-    const steer_ffn_here = steer_ctx.active and self.steer.?.plan.hook_point == .ffn_out_pre_residual and self.steer.?.plan.layer_active[l];
+    const steer_ffn_here = steer_ctx.active and self.steer.?.plan.hook_point == .ffn_out_pre_residual and self.steer.?.ranks[0].isLayerActive(@intCast(l));
     if (w == 1 and !steer_ffn_here and !self.k.is_metal) {
         const rk = self.rankAt(0);
         const lw = &rk.w.layers[l];
@@ -12426,7 +12426,7 @@ fn forwardBatchImpl(
             const suppress_next_norm_fuse = if (steer_ctx.active) blk: {
                 const st = &(self.steer.?);
                 break :blk switch (st.plan.hook_point) {
-                    .residual_stream_post_layer, .hc_fold_pre_engram => st.plan.layer_active[l],
+                    .residual_stream_post_layer, .hc_fold_pre_engram => st.ranks[0].isLayerActive(@intCast(l)),
                     else => false,
                 };
             } else false;

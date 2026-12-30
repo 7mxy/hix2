@@ -1522,6 +1522,8 @@ test {
     _ = cpu_hal;
     _ = @import("loader/glp.zig");
     _ = @import("model/glp_runtime.zig");
+    _ = @import("model/hy41/steer.zig");
+    _ = @import("model/inkling2/steer.zig");
     _ = @import("model/deepseek41/config.zig");
     _ = vektor1_config;
     _ = vektor1_runner;

@@ -162,7 +162,7 @@ pub const CliConfig = struct {
     // unless enabled via --autotune <calibrate|bandit> or HIX2_AUTOTUNE.
     autotune_mode: live_autotune.AutotuneMode = .off,
     tune_cache_dir: ?[]const u8 = null,
-    // weightle.ss GLP (spec_version = 3) steering
+    // weightle.ss GLP v1-v5 & ASP steering
     steer_file: ?[]const u8 = null,
     steer_alpha: ?f32 = null,
     steer_layers: ?[]const u8 = null,
@@ -1483,8 +1483,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
         ++ "\n" ++ AUTOTUNE_HELP_LINES ++
             \\
-            \\Activation Steering (GLP spec_version = 3 by Matt Suiche @msuiche — github.com/msuiche/weightless / weightle.ss):
-            \\  --steer-file <path.gguf>          Load GLP v1-v5 GGUF steering directions (auto-disables megakernel)
+            \\Activation Steering (GLP v1-v5 & ASP by Matt Suiche @msuiche — github.com/msuiche/weightless / weightle.ss):
+            \\  --steer-file <path.gguf>          Load GLP v1-v5 & ASP GGUF steering directions (auto-disables megakernel)
             \\  --steer-alpha <f32>               Override GLP alpha_default (0.0 = no-op for proj/add, midpoint for set/basis; default: file metadata or 1.0)
             \\  --steer-layers <spec>             Filter active layers (e.g. 12-24 or 10,12,14)
             \\  --steer-allow-hook-mismatch       Opt-in to override glp.hook_point / direction.0 checks
@@ -2506,7 +2506,7 @@ test "applyArgs parses --steer-* GLP options and rejects invalid values" {
         const help_s = hbuf[0..hw.end];
         try std.testing.expect(std.mem.indexOf(u8, help_s, "@msuiche") != null);
         try std.testing.expect(std.mem.indexOf(u8, help_s, "github.com/msuiche/weightless") != null);
-        try std.testing.expect(std.mem.indexOf(u8, help_s, "spec_version = 3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, help_s, "GLP v1-v5 & ASP") != null);
         try std.testing.expect(std.mem.indexOf(u8, help_s, "--moe-topk") != null);
         try std.testing.expect(std.mem.indexOf(u8, help_s, "--moe-token-alpha") != null);
         try std.testing.expect(std.mem.indexOf(u8, help_s, "2612.13386") != null);

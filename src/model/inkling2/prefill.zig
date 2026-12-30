@@ -15,6 +15,7 @@ const dense_gemm = @import("../dense_gemm.zig");
 const visit_ops = @import("visit_ops.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
+const steer_mod = @import("steer.zig");
 
 const SEED_BASE: u64 = decode.SEED_BASE;
 pub const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
@@ -315,6 +316,7 @@ pub const PrefillWorkspace = struct {
     max_tiles_dec_w2: u32,
     prof: ?*prof_mod.ProfSession = null,
     spotlight: ?SpotlightHook = null,
+    active_steer: ?steer_mod.SteerStepBundle = null,
 
     pub fn init(device: hal.DeviceHAL, kind: hal.MemKind, max_chunk: usize, m: *const decode.MegaModel) !PrefillWorkspace {
         const H = cfg.hidden_size;
@@ -2067,6 +2069,11 @@ fn runPrefillChunkMulti(
         if (w > 1) {
             try tp_group.?.allReduceF16Async(o_out_vas[0..w], o_out_vas[0..w], cur_m * H, queues[0..w]);
         }
+        for (0..w) |r| {
+            if (workspaces[r].active_steer) |sb| {
+                try sb.submitVisitSite(queues[r], null, false, r, .attn_out_pre_residual, v, cur_m_u32, workspaces[r].o_out_s.va, .f16);
+            }
+        }
         try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .attn);
 
         if (use_f32_sconv) {
@@ -2210,6 +2217,9 @@ fn runPrefillChunkMulti(
                 const m = models[r];
                 const ws = workspaces[r];
                 const k = kernels[r];
+                if (ws.active_steer) |sb| {
+                    try sb.submitVisitSite(queues[r], null, false, r, .ffn_out_pre_residual, v, cur_m_u32, ws.post_attn_s.va, .f32);
+                }
                 const lay = &m.layer_descs[ve.layer_idx];
                 const vis = adjustedVisitDesc(m, v, seq_idx, kv_ch);
                 const bs_stride: u32 = @intCast(ws.max_chunk * H);
@@ -2247,30 +2257,65 @@ fn runPrefillChunkMulti(
             const lay = &m.layer_descs[ve.layer_idx];
             const vis = adjustedVisitDesc(m, v, seq_idx, kv_ch);
             try submitVisitD2ToE(m, ws, queues[0], &sigs[0], k, seq_idx, v, pos_u32, cur_m, &lst[0]);
-            const acc_args = abi.Hix2PrefillMoeAccumArgs{
-                .expert_outs_va = ws.expert_outs_s.va,
-                .router_wts_va = ws.router_wts_s.va,
-                .mlp_state_va = vis.mlp_state_va,
-                .conv_w_va = lay.post_mlp_conv_w_va,
-                .residual_va = ws.residual_s.va,
-                .hidden_va = ws.hidden_s.va,
-                .m_tokens = cur_m_u32,
-                .hidden_size = H,
-                .top_k = top_k,
-                .seq_pos_start = pos_u32,
-            };
-            try m.device.submitKernelEx(queues[0], k.moe_accum, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&acc_args), null, q_pipe);
+            const split_moe_for_steer = if (ws.active_steer) |sb| sb.isFfnPreResidualActive(v) and (k.moe_weighted_sum_f32 != null and k.sconv_residual_f32 != null and k.sconv_state_commit_f32 != null) else false;
+            if (split_moe_for_steer) {
+                try submitPrefillMoeWeightedSum(m, ws, queues[0], k, cur_m);
+                try ws.active_steer.?.submitVisitSite(queues[0], null, false, 0, .ffn_out_pre_residual, v, cur_m_u32, ws.post_attn_s.va, .f32);
+                const bs_stride: u32 = @intCast(ws.max_chunk * H);
+                const scr = abi.Hix2PrefillSconvResArgs{
+                    .o_out_va = ws.post_attn_s.va,
+                    .attn_state_va = vis.mlp_state_va,
+                    .conv_w_va = lay.post_mlp_conv_w_va,
+                    .post_attn_va = 0,
+                    .hidden_va = ws.residual_s.va,
+                    .residual_va = ws.hidden_s.va,
+                    .block_states_va = ws.block_states_s.va,
+                    .m_tokens = cur_m_u32,
+                    .hidden_size = H,
+                    .seq_pos_start = pos_u32,
+                    .is_boundary = 0,
+                    .n_blocks = lst[0].n_blocks,
+                    .block_stride_elems = bs_stride,
+                };
+                try m.device.submitKernelEx(queues[0], k.sconv_residual_f32.?, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
+                const scom = SconvCommitArgs{
+                    .src_va = ws.post_attn_s.va,
+                    .state_f32_va = vis.mlp_state_va,
+                    .m_tokens = cur_m_u32,
+                    .hidden_size = H,
+                };
+                try m.device.submitKernelEx(queues[0], k.sconv_state_commit_f32.?, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), if (sig_on_commit) &sigs[0] else null, if (sig_on_commit) q_sync else q_pipe);
+            } else {
+                const acc_args = abi.Hix2PrefillMoeAccumArgs{
+                    .expert_outs_va = ws.expert_outs_s.va,
+                    .router_wts_va = ws.router_wts_s.va,
+                    .mlp_state_va = vis.mlp_state_va,
+                    .conv_w_va = lay.post_mlp_conv_w_va,
+                    .residual_va = ws.residual_s.va,
+                    .hidden_va = ws.hidden_s.va,
+                    .m_tokens = cur_m_u32,
+                    .hidden_size = H,
+                    .top_k = top_k,
+                    .seq_pos_start = pos_u32,
+                };
+                try m.device.submitKernelEx(queues[0], k.moe_accum, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&acc_args), null, q_pipe);
 
-            const mcom = MoeCommitArgs{
-                .expert_outs_va = ws.expert_outs_s.va,
-                .router_wts_va = ws.router_wts_s.va,
-                .mlp_state_va = vis.mlp_state_va,
-                .m_tokens = cur_m_u32,
-                .hidden_size = H,
-                .top_k = top_k,
-                .pad = 0,
-            };
-            try m.device.submitKernelEx(queues[0], k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), if (sig_on_commit) &sigs[0] else null, if (sig_on_commit) q_sync else q_pipe);
+                const mcom = MoeCommitArgs{
+                    .expert_outs_va = ws.expert_outs_s.va,
+                    .router_wts_va = ws.router_wts_s.va,
+                    .mlp_state_va = vis.mlp_state_va,
+                    .m_tokens = cur_m_u32,
+                    .hidden_size = H,
+                    .top_k = top_k,
+                    .pad = 0,
+                };
+                try m.device.submitKernelEx(queues[0], k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), if (sig_on_commit) &sigs[0] else null, if (sig_on_commit) q_sync else q_pipe);
+            }
+        }
+        for (0..w) |r| {
+            if (workspaces[r].active_steer) |sb| {
+                try sb.submitVisitSite(queues[r], null, false, r, .residual_stream_post_layer, v, cur_m_u32, workspaces[r].hidden_s.va, .f32);
+            }
         }
         try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .moe);
         if (wait_this_visit and want_phases) {
@@ -4021,6 +4066,11 @@ pub fn runRaggedStep48VisitTp(
         if (w > 1) {
             try tp_group.?.allReduceF16Async(o_out_vas[0..w], o_out_vas[0..w], M_tot * H, queues[0..w]);
         }
+        for (0..w) |r| {
+            if (workspaces[r].active_steer) |sb| {
+                try sb.submitVisitSite(queues[r], null, false, r, .attn_out_pre_residual, v, @intCast(M_tot), workspaces[r].o_out_s.va, .f16);
+            }
+        }
         try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .attn);
 
         for (0..w) |r| {
@@ -4219,6 +4269,9 @@ pub fn runRaggedStep48VisitTp(
             const rs = scratches[r];
             const k = kernels[r];
             const rk = r_kernels[r];
+            if (ws.active_steer) |sb| {
+                try sb.submitVisitSite(queues[r], null, false, r, .ffn_out_pre_residual, v, @intCast(M_tot), ws.post_attn_s.va, .f32);
+            }
             const lay = &m.layer_descs[ve.layer_idx];
             const pvis = adjustedVisitDesc(m, v, pref_seq_idx, kv_ch);
             const bs_stride: u32 = @intCast(ws.max_chunk * H);
@@ -4269,6 +4322,9 @@ pub fn runRaggedStep48VisitTp(
                 .hidden_size = H,
             };
             try m.device.submitKernelEx(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pscom_f32), null, q_pipe);
+            if (ws.active_steer) |sb| {
+                try sb.submitVisitSite(queues[r], null, false, r, .residual_stream_post_layer, v, @intCast(M_tot), ws.hidden_s.va, .f32);
+            }
         }
         try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .moe);
     }

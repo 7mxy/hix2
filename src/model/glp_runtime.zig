@@ -113,10 +113,13 @@ pub fn estimatePlanDeviceVramBytesEx(
     return total;
 }
 
-pub fn estimateSteeringPlanVramBytes(plan: *const glp.SteeringPlan) usize {
+pub fn estimatePlanSliceDeviceVramBytes(
+    plan: *const glp.SteeringPlan,
+    layer_count: u32,
+) usize {
     const is_v5 = plan.mode.isV5();
     return estimatePlanDeviceVramBytesEx(
-        plan.num_layers,
+        layer_count,
         plan.hidden_size,
         plan.rank,
         plan.has_probes,
@@ -125,6 +128,10 @@ pub fn estimateSteeringPlanVramBytes(plan: *const glp.SteeringPlan) usize {
         is_v5,
         is_v5 and plan.gate == .linear,
     );
+}
+
+pub fn estimateSteeringPlanVramBytes(plan: *const glp.SteeringPlan) usize {
+    return estimatePlanSliceDeviceVramBytes(plan, plan.num_layers);
 }
 
 pub fn estimateMaxDeviceVramBytes(num_layers: u32, hidden_size: u32, hc_count: u32) usize {
@@ -491,6 +498,7 @@ pub const GlpRuntime = struct {
     alpha_default: f32,
     clamp_tau_default: f32,
     rank: u32,
+    layer_start: u32 = 0,
     num_layers: u32,
     hidden_size: u32,
     model_hidden_size: u32,
@@ -545,54 +553,109 @@ pub const GlpRuntime = struct {
         max_batch_tokens: u32,
         weights_mem_kind: hal.MemKind,
     ) !GlpRuntime {
+        return initSliceEx(allocator, device, dev_idx, kernels, plan, 0, plan.num_layers, max_batch_tokens, weights_mem_kind);
+    }
+
+    /// Initializes a `GlpRuntime` owning device weight slices strictly for global
+    /// layers `[layer_start, layer_end)` (for `PP > 1` stages). `layer_mask_words`
+    /// remains the full model mask so `cacheSalt()` agrees across all stages and
+    /// GPU per-token mask lookups match global `layer_idx`.
+    pub fn initSliceEx(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        kernels: GlpKernels,
+        plan: *const glp.SteeringPlan,
+        layer_start: u32,
+        layer_end: u32,
+        max_batch_tokens: u32,
+        weights_mem_kind: hal.MemKind,
+    ) !GlpRuntime {
         if (plan.num_layers == 0 or plan.num_layers > glp.MAX_LAYERS) {
             return error.GlpLayerIndexOutOfRange;
         }
-        const nl: usize = @intCast(plan.num_layers);
+        if (layer_start >= layer_end or layer_end > plan.num_layers) {
+            return error.GlpLayerIndexOutOfRange;
+        }
+        const ls: usize = @intCast(layer_start);
+        const le: usize = @intCast(layer_end);
+        const nl: usize = le - ls;
         const r: usize = @intCast(plan.rank);
         const d_len: usize = @intCast(plan.hidden_size);
+        const dir_off: usize = ls * r * d_len;
+        const dir_len: usize = nl * r * d_len;
+        const meta_off: usize = ls * r;
+        const meta_len: usize = nl * r;
 
-        const layer_active = try allocator.dupe(bool, plan.layer_active);
+        const layer_active = try allocator.dupe(bool, plan.layer_active[ls..le]);
         errdefer allocator.free(layer_active);
 
-        const dirs_bytes = nl * r * d_len * @sizeOf(f32);
+        const dirs_bytes = dir_len * @sizeOf(f32);
         const write_dirs_buf = try device.allocMem(dev_idx, @max(dirs_bytes, 64), weights_mem_kind);
         errdefer device.freeMem(write_dirs_buf);
-        try device.copyH2D(write_dirs_buf, 0, std.mem.sliceAsBytes(plan.dirs_f32));
+        try device.copyH2D(write_dirs_buf, 0, std.mem.sliceAsBytes(plan.dirs_f32[dir_off .. dir_off + dir_len]));
 
         const read_probes_buf: ?hal.GpuBuf = if (plan.has_probes) blk: {
             const pb = try device.allocMem(dev_idx, @max(dirs_bytes, 64), weights_mem_kind);
             errdefer device.freeMem(pb);
-            try device.copyH2D(pb, 0, std.mem.sliceAsBytes(plan.probes_f32));
+            try device.copyH2D(pb, 0, std.mem.sliceAsBytes(plan.probes_f32[dir_off .. dir_off + dir_len]));
             break :blk pb;
         } else null;
         errdefer if (read_probes_buf) |pb| device.freeMem(pb);
 
-        const meta_bytes = nl * r * @sizeOf(f32);
+        const meta_bytes = meta_len * @sizeOf(f32);
         const scales_buf = try device.allocMem(dev_idx, @max(meta_bytes, 64), weights_mem_kind);
         errdefer device.freeMem(scales_buf);
-        try device.copyH2D(scales_buf, 0, std.mem.sliceAsBytes(plan.dir_layer_scales));
+        try device.copyH2D(scales_buf, 0, std.mem.sliceAsBytes(plan.dir_layer_scales[meta_off .. meta_off + meta_len]));
 
         const biases_buf: ?hal.GpuBuf = if (plan.has_biases) blk: {
             const bb = try device.allocMem(dev_idx, @max(meta_bytes, 64), weights_mem_kind);
             errdefer device.freeMem(bb);
-            try device.copyH2D(bb, 0, std.mem.sliceAsBytes(plan.dir_layer_biases));
+            try device.copyH2D(bb, 0, std.mem.sliceAsBytes(plan.dir_layer_biases[meta_off .. meta_off + meta_len]));
             break :blk bb;
         } else null;
         errdefer if (biases_buf) |bb| device.freeMem(bb);
 
-        const taus_buf: ?hal.GpuBuf = if (plan.has_taus) try uploadOptionalF32(device, dev_idx, plan.dir_layer_taus, 64, weights_mem_kind) else null;
+        const taus_buf: ?hal.GpuBuf = if (plan.has_taus)
+            try uploadOptionalF32(device, dev_idx, plan.dir_layer_taus[meta_off .. meta_off + meta_len], 64, weights_mem_kind)
+        else
+            null;
         errdefer if (taus_buf) |tb| device.freeMem(tb);
 
-        const targets_pos_buf: ?hal.GpuBuf = if (plan.mode.isV5()) try uploadOptionalF32(device, dev_idx, plan.targets_pos, 64, weights_mem_kind) else null;
+        const targets_pos_buf: ?hal.GpuBuf = if (plan.mode.isV5() and plan.targets_pos.len >= meta_off + meta_len)
+            try uploadOptionalF32(device, dev_idx, plan.targets_pos[meta_off .. meta_off + meta_len], 64, weights_mem_kind)
+        else if (plan.mode.isV5())
+            try uploadOptionalF32(device, dev_idx, &.{}, 64, weights_mem_kind)
+        else
+            null;
         errdefer if (targets_pos_buf) |tb| device.freeMem(tb);
-        const targets_neg_buf: ?hal.GpuBuf = if (plan.mode.isV5()) try uploadOptionalF32(device, dev_idx, plan.targets_neg, 64, weights_mem_kind) else null;
+        const targets_neg_buf: ?hal.GpuBuf = if (plan.mode.isV5() and plan.targets_neg.len >= meta_off + meta_len)
+            try uploadOptionalF32(device, dev_idx, plan.targets_neg[meta_off .. meta_off + meta_len], 64, weights_mem_kind)
+        else if (plan.mode.isV5())
+            try uploadOptionalF32(device, dev_idx, &.{}, 64, weights_mem_kind)
+        else
+            null;
         errdefer if (targets_neg_buf) |tb| device.freeMem(tb);
-        const mix_buf: ?hal.GpuBuf = if (plan.mode.isV5()) try uploadOptionalF32(device, dev_idx, plan.basis_mix, 64, weights_mem_kind) else null;
+        const mix_buf: ?hal.GpuBuf = if (plan.mode.isV5() and plan.basis_mix.len >= meta_off + meta_len)
+            try uploadOptionalF32(device, dev_idx, plan.basis_mix[meta_off .. meta_off + meta_len], 64, weights_mem_kind)
+        else if (plan.mode.isV5())
+            try uploadOptionalF32(device, dev_idx, &.{}, 64, weights_mem_kind)
+        else
+            null;
         errdefer if (mix_buf) |tb| device.freeMem(tb);
-        const gate_w_buf: ?hal.GpuBuf = if (plan.mode.isV5() and plan.gate == .linear) try uploadOptionalF32(device, dev_idx, plan.gate_w, 64, weights_mem_kind) else null;
+        const gate_w_buf: ?hal.GpuBuf = if (plan.mode.isV5() and plan.gate == .linear and plan.gate_w.len >= dir_off + dir_len)
+            try uploadOptionalF32(device, dev_idx, plan.gate_w[dir_off .. dir_off + dir_len], 64, weights_mem_kind)
+        else if (plan.mode.isV5() and plan.gate == .linear)
+            try uploadOptionalF32(device, dev_idx, &.{}, 64, weights_mem_kind)
+        else
+            null;
         errdefer if (gate_w_buf) |tb| device.freeMem(tb);
-        const gate_b_buf: ?hal.GpuBuf = if (plan.mode.isV5() and plan.gate == .linear) try uploadOptionalF32(device, dev_idx, plan.gate_b, 64, weights_mem_kind) else null;
+        const gate_b_buf: ?hal.GpuBuf = if (plan.mode.isV5() and plan.gate == .linear and plan.gate_b.len >= meta_off + meta_len)
+            try uploadOptionalF32(device, dev_idx, plan.gate_b[meta_off .. meta_off + meta_len], 64, weights_mem_kind)
+        else if (plan.mode.isV5() and plan.gate == .linear)
+            try uploadOptionalF32(device, dev_idx, &.{}, 64, weights_mem_kind)
+        else
+            null;
         errdefer if (gate_b_buf) |tb| device.freeMem(tb);
 
         var ctrl = try TokenControlBufs.init(allocator, device, dev_idx, max_batch_tokens, plan.alpha_default, plan.layer_mask_words);
@@ -610,7 +673,8 @@ pub const GlpRuntime = struct {
             .alpha_default = plan.alpha_default,
             .clamp_tau_default = plan.clamp_tau_default,
             .rank = plan.rank,
-            .num_layers = plan.num_layers,
+            .layer_start = layer_start,
+            .num_layers = @intCast(nl),
             .hidden_size = plan.hidden_size,
             .model_hidden_size = plan.model_hidden_size,
             .hc_count = plan.hc_count,
@@ -659,8 +723,10 @@ pub const GlpRuntime = struct {
     }
 
     pub fn isLayerActive(self: *const GlpRuntime, layer: u32) bool {
-        if (layer >= self.num_layers) return false;
-        return self.layer_active[layer];
+        if (layer < self.layer_start) return false;
+        const local = layer - self.layer_start;
+        if (local >= self.num_layers) return false;
+        return self.layer_active[local];
     }
 
     pub fn suppressesNextLayerNormFuse(self: *const GlpRuntime, layer: u32) bool {
@@ -849,7 +915,9 @@ pub const GlpRuntime = struct {
         use_per_tok_controls: bool,
         is_single_row_buf: bool,
     ) !void {
-        if (m_tokens == 0 or layer >= self.num_layers or !self.layer_active[layer]) return;
+        if (m_tokens == 0 or layer < self.layer_start) return;
+        const local_layer = layer - self.layer_start;
+        if (local_layer >= self.num_layers or !self.layer_active[local_layer]) return;
         if (site != self.hook_point) return;
 
         const single_row_site = is_single_row_buf or
@@ -873,12 +941,12 @@ pub const GlpRuntime = struct {
             }
             const args = abi.Hix2GlpV5Args{
                 .x_io_va = x_io_va,
-                .dirs_va = self.layerWriteDirsVa(layer),
-                .target_pos_va = self.layerTargetsPosVa(layer),
-                .target_neg_va = self.layerTargetsNegVa(layer),
-                .mix_va = self.layerMixVa(layer),
-                .gate_w_va = self.layerGateWVa(layer),
-                .gate_b_va = self.layerGateBVa(layer),
+                .dirs_va = self.layerWriteDirsVa(local_layer),
+                .target_pos_va = self.layerTargetsPosVa(local_layer),
+                .target_neg_va = self.layerTargetsNegVa(local_layer),
+                .mix_va = self.layerMixVa(local_layer),
+                .gate_w_va = self.layerGateWVa(local_layer),
+                .gate_b_va = self.layerGateBVa(local_layer),
                 .tok_alphas_va = alphas_va,
                 .tok_layer_masks_va = masks_va,
                 .alpha = self.alpha_default,
@@ -915,11 +983,11 @@ pub const GlpRuntime = struct {
 
         const args = abi.Hix2GlpArgs{
             .x_io_va = x_io_va,
-            .write_dirs_va = self.layerWriteDirsVa(layer),
-            .read_probes_va = self.layerReadProbesVa(layer),
-            .scales_va = self.layerScalesVa(layer),
-            .biases_va = self.layerBiasesVa(layer),
-            .taus_va = self.layerTausVa(layer),
+            .write_dirs_va = self.layerWriteDirsVa(local_layer),
+            .read_probes_va = self.layerReadProbesVa(local_layer),
+            .scales_va = self.layerScalesVa(local_layer),
+            .biases_va = self.layerBiasesVa(local_layer),
+            .taus_va = self.layerTausVa(local_layer),
             .tok_alphas_va = alphas_va,
             .tok_layer_masks_va = masks_va,
             .alpha = self.alpha_default,
@@ -1307,4 +1375,71 @@ test "ActProg ABI mirrors match C header sizes and offsets" {
     try std.testing.expectEqual(@offsetOf(abi.Hix2ActProgInst, "param0"), @offsetOf(ActProgInst, "param0"));
     try std.testing.expectEqual(@offsetOf(abi.Hix2ActProgArgs, "n_insts"), @offsetOf(ActProgArgs, "n_insts"));
     try std.testing.expectEqual(@offsetOf(abi.Hix2ActProgArgs, "flags"), @offsetOf(ActProgArgs, "flags"));
+}
+
+test "GlpRuntime PP>1 layer slicing preserves global layer_idx and cross-stage cacheSalt" {
+    const alloc = std.testing.allocator;
+    const cpu_hal = @import("../hal/cpu_hal.zig");
+    var ch = try cpu_hal.CpuHal.create(alloc, null, 1);
+    const dev = ch.halHandle();
+    defer dev.deinit();
+    _ = try dev.initDevices(&.{0});
+
+    // 4-layer model, steer active ONLY on layer 3 (stage 1 of PP=2: [0,2) and [2,4)).
+    const kvs = [_]glp.test_helpers.KvEntry{
+        .{ .key = "glp.spec_version", .val = .{ .u32_v = 4 } },
+        .{ .key = "glp.mode", .val = .{ .str = "project" } },
+        .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+    };
+    const d3 = [_]f32{ 0.6, 0.8, 0.0, 0.0 };
+    const tensors = [_]glp.test_helpers.Tensor{.{ .name = "direction.3", .data = &d3 }};
+    const raw = try glp.test_helpers.buildGguf(alloc, &kvs, &tensors, false);
+    defer alloc.free(raw);
+
+    const filter = [_]bool{ false, false, false, true };
+    const table = GlpHookTable{
+        .model_name = "pp_test",
+        .supported_hooks_mask = glp.HookPoint.residual_stream_post_layer.bit(),
+        .default_hook = .residual_stream_post_layer,
+        .hidden_size = 4,
+    };
+    var plan = try glp.parseAndValidate(alloc, raw, table.loadOptions(4, false, &filter));
+    defer plan.deinit();
+
+    const zero_k = std.mem.zeroes(GlpKernels);
+    var s0 = try GlpRuntime.initSliceEx(alloc, dev, 0, zero_k, &plan, 0, 2, 16, .device_cached);
+    defer s0.deinit();
+    var s1 = try GlpRuntime.initSliceEx(alloc, dev, 0, zero_k, &plan, 2, 4, 16, .device_cached);
+    defer s1.deinit();
+
+    // Stage 0 owns [0, 2) with 0 local active layers; Stage 1 owns [2, 4) with layer 3 active.
+    try std.testing.expectEqual(@as(u32, 0), s0.layer_start);
+    try std.testing.expectEqual(@as(u32, 2), s0.num_layers);
+    try std.testing.expect(!s0.isLayerActive(0));
+    try std.testing.expect(!s0.isLayerActive(1));
+    try std.testing.expect(!s0.isLayerActive(2));
+    try std.testing.expect(!s0.isLayerActive(3));
+
+    try std.testing.expectEqual(@as(u32, 2), s1.layer_start);
+    try std.testing.expectEqual(@as(u32, 2), s1.num_layers);
+    try std.testing.expect(!s1.isLayerActive(0));
+    try std.testing.expect(!s1.isLayerActive(1));
+    try std.testing.expect(!s1.isLayerActive(2));
+    try std.testing.expect(s1.isLayerActive(3));
+    try std.testing.expect(!s1.isLayerActive(4));
+
+    // Local buffer VA for global layer 3 is at local offset 1 * rank * hidden * 4.
+    const expected_off = @as(u64, 1) * @as(u64, s1.rank) * @as(u64, s1.hidden_size) * @sizeOf(f32);
+    try std.testing.expectEqual(s1.write_dirs_buf.va + expected_off, s1.layerWriteDirsVa(3 - s1.layer_start));
+
+    // Cross-stage cacheSalt MUST agree even though stage 0 has zero active local layers!
+    const salt0 = s0.cacheSalt(1.25, null);
+    const salt1 = s1.cacheSalt(1.25, null);
+    try std.testing.expect(salt0 != 0);
+    try std.testing.expectEqual(salt0, salt1);
+    try std.testing.expect(s0.cacheSalt(0.5, null) != salt0);
+
+    // Invalid ranges rejected.
+    try std.testing.expectError(error.GlpLayerIndexOutOfRange, GlpRuntime.initSliceEx(alloc, dev, 0, zero_k, &plan, 2, 2, 16, .device_cached));
+    try std.testing.expectError(error.GlpLayerIndexOutOfRange, GlpRuntime.initSliceEx(alloc, dev, 0, zero_k, &plan, 2, 5, 16, .device_cached));
 }

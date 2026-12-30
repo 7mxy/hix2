@@ -1281,6 +1281,7 @@ pub const Runner = struct {
             rank_glp_k[0..self.ranks.len],
             mem_kind,
             self.max_m,
+            self.pp_stage,
         );
     }
 
@@ -1623,7 +1624,8 @@ pub const Runner = struct {
     ) !void {
         if (!steer_active) return;
         const st = &(self.steer.?);
-        if (st.plan.hook_point != site or !st.plan.layer_active[layer]) return;
+        const global_layer: u32 = if (self.pp_stage) |ps| ps.layer_start + @as(u32, @intCast(layer)) else @intCast(layer);
+        if (st.plan.hook_point != site or !st.ranks[0].isLayerActive(global_layer)) return;
         const capturing = (active_graph_ent != null);
         for (self.ranks, 0..) |*rk, ri| {
             const x_va = if (x_va_override) |ovs|
@@ -1639,7 +1641,7 @@ pub const Runner = struct {
                 capturing,
                 steer_ctxs[ri],
                 site,
-                @intCast(layer),
+                global_layer,
                 m_tokens,
                 x_va,
                 dtype,
@@ -4750,7 +4752,8 @@ pub const Runner = struct {
                         try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], true);
                     }
                     if (!seg_replayed) {
-                        const steer_moe_ffn = steer_active and (self.steer.?.plan.hook_point == .ffn_out_pre_residual) and self.steer.?.plan.layer_active[bi];
+                        const global_bi: u32 = pp_stage.layer_start + @as(u32, @intCast(bi));
+                        const steer_moe_ffn = steer_active and (self.steer.?.plan.hook_point == .ffn_out_pre_residual) and self.steer.?.ranks[0].isLayerActive(global_bi);
                         if (steer_moe_ffn) {
                             var steer_sum_vas: [types.MAX_TP_WORLD]u64 = undefined;
                             for (self.ranks, 0..) |*rk, ri| {
@@ -4768,7 +4771,7 @@ pub const Runner = struct {
                                     .m_tokens = m_tokens,
                                     .hidden_size = H,
                                     .num_streams = S,
-                                    .layer_idx = @intCast(bi),
+                                    .layer_idx = global_bi,
                                     .alpha_default = self.steer.?.plan.alpha_default,
                                     .max_forget = mc0.wide_residual_max_forget,
                                 };
@@ -4789,7 +4792,7 @@ pub const Runner = struct {
                                     .m_tokens = m_tokens,
                                     .hidden_size = H,
                                     .num_streams = S,
-                                    .layer_idx = @intCast(bi),
+                                    .layer_idx = global_bi,
                                     .alpha_default = self.steer.?.plan.alpha_default,
                                     .max_forget = mc0.wide_residual_max_forget,
                                 };

@@ -11792,7 +11792,8 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
     rn.steer.?.plan.enabled = true;
     try std.testing.expect(!rn.isMegaEnabled(&kv));
     rn.steer = null;
-    rn.act_prog = undefined;
+    const dummy_ap: DeepSeek41ActProgRuntime = undefined;
+    rn.act_prog = dummy_ap;
     try std.testing.expect(!rn.isMegaEnabled(&kv));
 
     // 3. Mock-HAL dispatch test across all 4 GLP hooks + width checks (delta_va single-row vs res_va HC)

@@ -946,6 +946,23 @@ fn submitFitqMoeMatmul(
                         continue;
                     }
                 }
+                // On Metal FITQ 2.0, MChunk=4 (grouped_m4) halves register pressure & beats MMax=8 even at M=5
+                // (w13: sk8t2_m4 77.4us vs sk4_m8 85.4us, 1.10x; w2: sk4_m4 42.9us vs sk4_m8 44.3us).
+                if (rk.k.is_metal and is_v2 and use_sk4 and m_tokens == 5 and fk.has_m4_m8) {
+                    const use_sk8_t2_m4 = (fd0.r_total <= 1024 and (fd0.r_total & 31) == 0 and fk.gemv_a8_cta_sk8_t2_grouped_m4 != null);
+                    const gk_m4 = if (use_sk8_t2_m4) fk.gemv_a8_cta_sk8_t2_grouped_m4.? else fk.gemv_a8_cta_sk4_grouped_m4;
+                    try self.device.submitKernelEx(
+                        rk.q,
+                        gk_m4,
+                        .{ if (use_sk8_t2_m4) fd0.r_total / 32 else g_r, pairs, 1 },
+                        .{ 256, 1, 1 },
+                        0,
+                        std.mem.asBytes(&args),
+                        null,
+                        launch_opts,
+                    );
+                    continue;
+                }
                 const gk = fk.selectGroupedKernel(is_v2, use_sk4, m_tokens);
                 std.debug.assert(gk.symbol_ptr != 0);
                 try self.device.submitKernelEx(
@@ -1653,11 +1670,15 @@ pub fn submitV5DenseMatmulGroupUnrot(
             // (and beats gemv_a8 on M=1 lm_head R=248320: 377.9us / 1,009 GB/s vs 406.9us / 937 GB/s).
             // For M=2..8 on fq6/fq5p5/fq5/fq4p5, nax8_gsk (BM=8, BN=32, BK=128) eliminates scalar char4->f32
             // FMA overhead (1.6-2.6x faster on M=4..8 dense & lm_head).
+            // Silicon-tuned Metal 4 M=2..8 dense dispatch (M5U real fitq2_metal cold-DRAM sweep):
+            // - R<=8192, K>=2048 -> nax8_sk=8 (fixes 8192x2048 sk=4 cliff: 62-80us -> 27-32us, 2.28-2.53x!).
+            // - K>=512 (incl. down_proj 2048x512) -> nax8_sk=4 (13.6-14.5us -> 8.0-8.6us + eliminates 35 unrot_out).
+            // - R<=2048, sk>1 -> nax8_gsk_128db (4-wave decode + double-buf, 1.05x-1.17x on out/o, down, gu).
             const nax8_sk: u32 = if (fd0.r_total >= 65536)
                 1
-            else if (fd0.r_total <= 4096 and fd0.k_cols >= 2048)
+            else if (fd0.r_total <= 8192 and fd0.k_cols >= 2048)
                 8
-            else if (fd0.k_cols >= 1024)
+            else if (fd0.k_cols >= 512)
                 4
             else
                 1;
@@ -1666,7 +1687,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
             const nax8_b128: u32 = fd0.r_total / 128;
             const nax8_can_unrot: bool = nax8_sk > 1 and op.apply_unrot and fd0.rot_out == 128 and
                 (fd0.r_total & 127) == 0 and (op.out_stride & 3) == 0 and
-                (nax8_b32 + m_tokens * nax8_b128) <= 1024;
+                (nax8_b32 + nax8_b128) <= 1024;
             const metal_use_nax8_gsk: bool = rk.k.is_metal and is_v2 and
                 m_tokens >= 2 and m_tokens <= 8 and
                 fk.gemv_a8_nax8_gsk != null and
@@ -1674,6 +1695,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 (nax8_sk == 1 or (rk.scratch.v5_splitk_partials[i].size >= nax8_partial_bytes and nax8_b32 <= 1024));
             if (metal_use_nax8_gsk) {
                 if (nax8_can_unrot) fused_unrot[i] = true;
+                const use_nax8_128db = nax8_sk > 1 and fd0.r_total <= 2048 and fk.gemv_a8_nax8_gsk_128db != null;
                 const na = abi.Hix2FitqGemmA8Args{
                     .x_i8_va = op.x_i8_va,
                     .x_sc_va = op.x_sc_va,
@@ -1692,9 +1714,9 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 };
                 try self.device.submitKernelEx(
                     rk.q,
-                    fk.gemv_a8_nax8_gsk.?,
+                    if (use_nax8_128db) fk.gemv_a8_nax8_gsk_128db.? else fk.gemv_a8_nax8_gsk.?,
                     .{ nax8_b32, nax8_sk, 1 },
-                    .{ 64, 1, 1 },
+                    .{ if (use_nax8_128db) @as(u32, 128) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&na),
                     null,
@@ -4013,19 +4035,51 @@ pub fn submitRoutedMoeWave(
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 const w2_mask: u32 = if (lw.moe.w2.fitq_code_mask != 0) lw.moe.w2.fitq_code_mask else (@as(u32, 1) << @intCast(lw.moe.w2.fitq_desc0.code));
                 const w2_sk4_k = if (is_fitq2_moe and rk.k.fitq2.has_v4_split) rk.k.fitq2.v4_lo.gemv_a8_cta_sk4_t2_unrot128 else null;
+                const w2_grp_unrot_k = if (is_fitq2_moe and rk.k.fitq2.has_v4_split) rk.k.fitq2.v4_lo.gemv_a8_cta_sk4_grouped_m4_unrot128 else null;
                 const w2_ctr_off: usize = (types.v5_splitk_slots - 1) * 4096 + 2048;
                 const w2_ctr_need: usize = @as(usize, pairs) * @as(usize, lw.moe.w2.fitq_desc0.r_total / 128) * 4;
-                const can_w2_sk4_unrot = !defer_w2_unrot and rk.k.is_metal and is_fitq2_moe and !use_grouped and
-                    w2_sk4_k != null and pairs >= 1 and
+                const w2_grp_ctr_need: usize = w2_ctr_need * 2;
+                const can_w2_unrot_common = !defer_w2_unrot and rk.k.is_metal and is_fitq2_moe and
+                    pairs >= 1 and
                     (w2_mask & ~FITQ2_V4_LO_CODE_MASK) == 0 and
                     lw.moe.w2.fitq_has_out_rot and lw.moe.w2.fitq_desc0.rot_out == 128 and
                     lw.moe.w2.fitq_out_signs_resident and
                     (lw.moe.w2.fitq_desc0.r_total & 127) == 0 and
                     (lw.moe.w2.fitq_desc0.k_cols & 127) == 0 and
                     lw.moe.w2.fitq_desc0.k_cols >= 512 and
-                    lw.moe.w2.fitq_desc0.r_total >= 128 and (H & 3) == 0 and
+                    lw.moe.w2.fitq_desc0.r_total >= 128 and (H & 3) == 0;
+                const can_w2_grp_unrot = can_w2_unrot_common and use_grouped and m_tokens <= 5 and
+                    w2_grp_unrot_k != null and
+                    rk.scratch.fitq2_unrot_ctr.size >= w2_ctr_off + w2_grp_ctr_need;
+                const can_w2_sk4_unrot = can_w2_unrot_common and !use_grouped and
+                    w2_sk4_k != null and
                     rk.scratch.fitq2_unrot_ctr.size >= w2_ctr_off + w2_ctr_need;
-                if (can_w2_sk4_unrot) {
+                if (can_w2_grp_unrot) {
+                    const FitqGemvA8GroupedUnrotArgs = extern struct {
+                        base: abi.Hix2FitqGemvA8GroupedArgs,
+                        ctr_va: u64,
+                        pad0: u64,
+                    };
+                    const w2_g_args = FitqGemvA8GroupedUnrotArgs{
+                        .base = .{
+                            .x_i8_va = rk.scratch.x_i8.va,
+                            .x_sc_va = rk.scratch.x_sc.va,
+                            .x_sum_va = rk.scratch.x_sum.va,
+                            .desc_va = lw.moe.w2.descs.va,
+                            .groups_va = rk.scratch.cta.va,
+                            .num_uniq_va = rk.scratch.ncta.va,
+                            .out_va = r_out_va,
+                            .out_stride = H,
+                            .out_f32 = 0,
+                            .use_slc = 0,
+                            .x_is_pid = 1,
+                        },
+                        .ctr_va = rk.scratch.fitq2_unrot_ctr.va + w2_ctr_off,
+                        .pad0 = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, w2_grp_unrot_k.?, .{ (lw.moe.w2.fitq_desc0.r_total + 63) / 64, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w2_g_args), null, q_pipe);
+                    w2_did_fused_unrot = true;
+                } else if (can_w2_sk4_unrot) {
                     const FitqGemvA8MoeUnrotArgs = extern struct {
                         base: abi.Hix2FitqGemvA8Args,
                         ctr_va: u64,

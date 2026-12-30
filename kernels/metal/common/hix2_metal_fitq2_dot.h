@@ -150,6 +150,37 @@ static inline void kir_metal_fitq2_atomic_unrot128_wave0_mod(
     }
 }
 
+template <uint32_t Mod, typename LoadVec4Fn, typename ApplySignFn, typename StoreVec4Fn>
+static inline void kir_metal_fitq2_atomic_unrot128_multi_wave0_mod(
+    device atomic_uint* ctr,
+    uint32_t ctr_idx,
+    uint32_t count,
+    uint32_t lane,
+    LoadVec4Fn load4_fn,
+    ApplySignFn apply_sign_fn,
+    StoreVec4Fn store4_fn) {
+    static_assert((Mod & (Mod - 1u)) == 0u && Mod >= 1u, "Mod must be a power of 2");
+    simdgroup_barrier(mem_flags::mem_device);
+    uint32_t is_last = 0u;
+    if (lane == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const uint32_t old = atomic_fetch_add_explicit(&ctr[ctr_idx], 1u, memory_order_relaxed);
+        constexpr uint32_t kMask = Mod - 1u;
+        is_last = ((old & kMask) == kMask) ? 1u : 0u;
+        if (is_last) atomic_store_explicit(&ctr[ctr_idx], 0u, memory_order_relaxed);
+    }
+    if (simd_broadcast(is_last, 0) != 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        for (uint32_t m = 0u; m < count; ++m) {
+            float v[4];
+            load4_fn(m, v);
+            hix2_metal::kir_metal_fwht_block_simd_regs(v, lane, 128u);
+            apply_sign_fn(v);
+            store4_fn(m, v);
+        }
+    }
+}
+
 template <typename LoadVec4Fn, typename ApplySignFn, typename StoreVec4Fn>
 static inline void kir_metal_fitq2_atomic_unrot128_wave0(
     device atomic_uint* ctr,
@@ -168,7 +199,7 @@ static inline void kir_metal_fitq2_atomic_unrot128_wave0(
 // lines on the last-arriving TG. The last arriving TG (old + 1 == sk) sums `sp = 0..sk-1` in fixed
 // order, multiplies by `eff_scale[col]`, stores to `out_va`, and optionally triggers modulo-4
 // `unrot128` via `wave 0`.
-template <typename StoreElemFn, typename UnrotWave0Fn>
+template <uint32_t Threads = 64u, typename StoreElemFn, typename UnrotWave0Fn>
 static inline void kir_metal_fitq2_nax8_gsk_reduce_unrot(
     device atomic_uint* partial_u,
     device atomic_uint* ctr,
@@ -183,7 +214,7 @@ static inline void kir_metal_fitq2_nax8_gsk_reduce_unrot(
     bool do_unrot128,
     StoreElemFn store_elem_fn,
     UnrotWave0Fn unrot_wave0_fn) {
-    // Wait for BOTH simdgroups (tid 0..63) to finish writing `partial_u` before tid 0 signals arrival.
+    // Wait for all threads writing `partial_u` before tid 0 signals arrival.
     threadgroup_barrier(mem_flags::mem_device);
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     if (tid == 0u) {
@@ -197,7 +228,7 @@ static inline void kir_metal_fitq2_nax8_gsk_reduce_unrot(
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     const uint32_t total_elems = m_tokens * 32u;
     const uint64_t plane_stride = uint64_t(m_tokens) * uint64_t(r_total);
-    for (uint32_t i = tid; i < total_elems; i += 64u) {
+    for (uint32_t i = tid; i < total_elems; i += Threads) {
         const uint32_t lm = i >> 5;
         const uint32_t ln = i & 31u;
         const uint32_t col = n0 + ln;

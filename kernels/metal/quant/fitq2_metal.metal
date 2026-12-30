@@ -3671,8 +3671,7 @@ static inline void fitq2_gemv_a8_nax8_gsk_impl(
             const uint32_t ktl = bt & 7u;
             uint32_t q[4];
             fitq2_decode_tile_row<CodeId, false>(qdata_u32, (n0 >> 4) + rtl, n_rt_16, kt0 + ktl, k_cols, r, half_base, plan, q);
-            threadgroup uint32_t* bp = reinterpret_cast<threadgroup uint32_t*>(tg_b + (rtl * 16u + r) * 128u + ktl * 16u);
-            bp[0] = q[0]; bp[1] = q[1]; bp[2] = q[2]; bp[3] = q[3];
+            *reinterpret_cast<threadgroup uint4*>(tg_b + (rtl * 16u + r) * 128u + ktl * 16u) = uint4(q[0], q[1], q[2], q[3]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         G::zero_coop_tensor(cT);
@@ -3718,7 +3717,6 @@ static inline void fitq2_gemv_a8_nax8_gsk_impl(
 
     device atomic_uint* ctr = reinterpret_cast<device atomic_uint*>(args.cta_info_va);
     const uint32_t n_b32 = (desc->r_total + 31u) >> 5;
-    const uint32_t n_b128 = desc->r_total >> 7;
     const uint32_t b128 = b32 >> 2;
     const uint32_t col_u = b128 * 128u + lane * 4u;
     hix2_metal::kir_metal_fitq2_nax8_gsk_reduce_unrot(
@@ -3732,21 +3730,176 @@ static inline void fitq2_gemv_a8_nax8_gsk_impl(
             const uint32_t sw = (desc->out_signs_va != 0ull)
                 ? reinterpret_cast<device const uint32_t*>(desc->out_signs_va)[col_u >> 5]
                 : 0u;
-            for (uint32_t m = 0u; m < m_tokens; ++m) {
-                const uint64_t off_u = uint64_t(m) * args.out_stride + col_u;
-                hix2_metal::kir_metal_fitq2_atomic_unrot128_wave0(
-                    ctr,
-                    n_b32 + m * n_b128 + b128,
-                    wlane,
-                    [&](thread float (&v)[4]) { fitq2_load_vec4(args.out_va, off_u, args.out_f32, v); },
-                    [&](thread float (&v)[4]) {
-                        if (desc->out_signs_va != 0ull) {
-                            #pragma unroll
-                            for (uint32_t j = 0u; j < 4u; ++j) v[j] = fitq2_apply_sign_word(v[j], sw, col_u + j);
-                        }
-                    },
-                    [&](thread const float (&v)[4]) { fitq2_store_vec4(args.out_va, off_u, args.out_f32, v); });
+            hix2_metal::kir_metal_fitq2_atomic_unrot128_multi_wave0_mod<4u>(
+                ctr,
+                n_b32 + b128,
+                m_tokens,
+                wlane,
+                [&](uint32_t m, thread float (&v)[4]) {
+                    fitq2_load_vec4(args.out_va, uint64_t(m) * args.out_stride + col_u, args.out_f32, v);
+                },
+                [&](thread float (&v)[4]) {
+                    if (desc->out_signs_va != 0ull) {
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 4u; ++j) v[j] = fitq2_apply_sign_word(v[j], sw, col_u + j);
+                    }
+                },
+                [&](uint32_t m, thread const float (&v)[4]) {
+                    fitq2_store_vec4(args.out_va, uint64_t(m) * args.out_stride + col_u, args.out_f32, v);
+                });
+        });
+}
+
+// 4-wave decode + double-buffered tg_a/tg_b variant of nax8_gsk (128t, 10 KiB TG).
+// Doubles weight-tile decode throughput (2 tiles/half-wave vs 4) and eliminates the 2nd
+// threadgroup_barrier per ch; wins 1.05x-1.17x for R<=2048 (out/o, down, gate/up/kv).
+template <uint32_t CodeId>
+static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
+    constant Hix2FitqGemmA8Args& args,
+    uint3 tg_id,
+    uint32_t tid,
+    threadgroup int8_t* tg_a,
+    threadgroup int8_t* tg_b,
+    threadgroup uint32_t& s_last) {
+    const uint32_t m_tokens = (args.pairs < 8u) ? args.pairs : 8u;
+    if (m_tokens == 0u) return;
+    device const Hix2FitqDesc* desc = reinterpret_cast<device const Hix2FitqDesc*>(args.descs_va);
+    const uint32_t code = desc->code;
+    if (!fitq2_matches_code<CodeId>(code)) return;
+    const uint32_t sk = args.split_k & ~HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT;
+    const bool do_unrot = ((args.split_k & HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT) != 0u);
+    if (sk == 0u) return;
+    const uint32_t b32 = tg_id.x;
+    const uint32_t n0 = b32 * 32u;
+    if (n0 >= desc->r_total) return;
+
+    using G = hix2_metal::KirMetalNaxGemmI8<8, 32, 128, 2, 1>;
+    typename G::op_type op;
+    auto cT = op.template get_destination_cooperative_tensor<typename G::tg_tensor_a, typename G::tg_tensor_b, int32_t>();
+
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t n_rt_16 = desc->r_total >> 4;
+    const uint32_t n_ch = k_cols >> 7;
+    const uint32_t lane = tid & 31u;
+    const uint32_t r = lane & 15u;
+    const uint32_t half_base = lane & 16u;
+    const uint32_t hw = tid >> 4;
+    const float sh_c = Fitq2CodeMeta<CodeId>::kShiftC;
+    const float unit = fitq2_desc_unit<CodeId>(desc);
+    const Fitq2LanePlan plan = fitq2_make_lane_plan<CodeId>(r, half_base);
+
+    device const uint32_t* qdata_u32 = reinterpret_cast<device const uint32_t*>(desc->qdata_va);
+    device const int8_t* x8 = reinterpret_cast<device const int8_t*>(args.x_i8_va);
+    device const float* xsc = reinterpret_cast<device const float*>(args.x_sc_va);
+    device const int32_t* xsm = reinterpret_cast<device const int32_t*>(args.x_sum_va);
+    device const float* eff_sc = reinterpret_cast<device const float*>(desc->eff_scale_va);
+
+    constexpr int CAP = (8 * 32) / 64;
+    float acc[CAP];
+    #pragma unroll
+    for (int i = 0; i < CAP; ++i) acc[i] = 0.0f;
+
+    uint32_t buf = 0u;
+    for (uint32_t ch = tg_id.y; ch < n_ch; ch += sk) {
+        const uint32_t k0 = ch << 7;
+        const uint32_t kt0 = ch << 3;
+        threadgroup int8_t* ta = tg_a + buf * (8u * 128u);
+        threadgroup int8_t* tb = tg_b + buf * (32u * 128u);
+        if (tid < 64u) {
+            const uint32_t lm_a = tid >> 3;
+            const uint32_t lc_a = (tid & 7u) << 4;
+            const uint4 xv = (lm_a < m_tokens)
+                ? *reinterpret_cast<device const uint4*>(x8 + uint64_t(lm_a) * k_cols + k0 + lc_a)
+                : uint4(0u);
+            *reinterpret_cast<threadgroup uint4*>(ta + lm_a * 128u + lc_a) = xv;
+        }
+        for (uint32_t bt = hw; bt < 16u; bt += 8u) {
+            const uint32_t rtl = bt >> 3;
+            const uint32_t ktl = bt & 7u;
+            uint32_t q[4];
+            fitq2_decode_tile_row<CodeId, false>(qdata_u32, (n0 >> 4) + rtl, n_rt_16, kt0 + ktl, k_cols, r, half_base, plan, q);
+            *reinterpret_cast<threadgroup uint4*>(tb + (rtl * 16u + r) * 128u + ktl * 16u) = uint4(q[0], q[1], q[2], q[3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 64u) {
+            G::zero_coop_tensor(cT);
+            G::run_tg(op, ta, tb, cT);
+            #pragma unroll
+            for (uint16_t i = 0; i < CAP; ++i) {
+                auto coord = cT.get_multidimensional_index(i);
+                const uint32_t lm = uint32_t(coord[1]);
+                if (lm < m_tokens) {
+                    const uint64_t bo = uint64_t(lm) * n_ch + ch;
+                    acc[i] += (float(cT[i]) + sh_c * float(xsm[bo])) * (unit * xsc[bo]);
+                }
             }
+        }
+        buf ^= 1u;
+    }
+
+    if (sk == 1u) {
+        if (tid < 64u) {
+            #pragma unroll
+            for (uint16_t i = 0; i < CAP; ++i) {
+                auto coord = cT.get_multidimensional_index(i);
+                const uint32_t lm = uint32_t(coord[1]);
+                const uint32_t ln = uint32_t(coord[0]);
+                const uint32_t col = n0 + ln;
+                if (lm < m_tokens && col < desc->r_total && col < args.out_stride) {
+                    fitq2_store_elem(args.out_va, uint64_t(lm) * args.out_stride + col, args.out_f32, acc[i] * eff_sc[col]);
+                }
+            }
+        }
+        return;
+    }
+
+    device atomic_uint* partial_u = reinterpret_cast<device atomic_uint*>(args.sorted_ids_va);
+    if (tid < 64u) {
+        device atomic_uint* p_plane = partial_u + uint64_t(tg_id.y) * uint64_t(m_tokens) * uint64_t(desc->r_total);
+        #pragma unroll
+        for (uint16_t i = 0; i < CAP; ++i) {
+            auto coord = cT.get_multidimensional_index(i);
+            const uint32_t lm = uint32_t(coord[1]);
+            const uint32_t ln = uint32_t(coord[0]);
+            const uint32_t col = n0 + ln;
+            if (lm < m_tokens && col < desc->r_total) {
+                atomic_store_explicit(&p_plane[uint64_t(lm) * desc->r_total + col], as_type<uint32_t>(acc[i]), memory_order_relaxed);
+            }
+        }
+    }
+
+    device atomic_uint* ctr = reinterpret_cast<device atomic_uint*>(args.cta_info_va);
+    const uint32_t n_b32 = (desc->r_total + 31u) >> 5;
+    const uint32_t b128 = b32 >> 2;
+    const uint32_t col_u = b128 * 128u + lane * 4u;
+    hix2_metal::kir_metal_fitq2_nax8_gsk_reduce_unrot<128u>(
+        partial_u, ctr, eff_sc, b32, n0, m_tokens, desc->r_total, sk, tid, s_last, do_unrot,
+        [&](uint32_t lm, uint32_t col, float val) {
+            if (col < args.out_stride) {
+                fitq2_store_elem(args.out_va, uint64_t(lm) * args.out_stride + col, args.out_f32, val);
+            }
+        },
+        [&](uint32_t wlane) {
+            const uint32_t sw = (desc->out_signs_va != 0ull)
+                ? reinterpret_cast<device const uint32_t*>(desc->out_signs_va)[col_u >> 5]
+                : 0u;
+            hix2_metal::kir_metal_fitq2_atomic_unrot128_multi_wave0_mod<4u>(
+                ctr,
+                n_b32 + b128,
+                m_tokens,
+                wlane,
+                [&](uint32_t m, thread float (&v)[4]) {
+                    fitq2_load_vec4(args.out_va, uint64_t(m) * args.out_stride + col_u, args.out_f32, v);
+                },
+                [&](thread float (&v)[4]) {
+                    if (desc->out_signs_va != 0ull) {
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 4u; ++j) v[j] = fitq2_apply_sign_word(v[j], sw, col_u + j);
+                    }
+                },
+                [&](uint32_t m, thread const float (&v)[4]) {
+                    fitq2_store_vec4(args.out_va, uint64_t(m) * args.out_stride + col_u, args.out_f32, v);
+                });
         });
 }
 
@@ -3759,6 +3912,15 @@ kernel void hix2_fitq2_##NAME##_gemv_a8_nax8_gsk( \
     threadgroup int8_t tg_b[32u * 128u]; \
     threadgroup uint32_t s_last; \
     fitq2_gemv_a8_nax8_gsk_impl<CODE_ID>(args, tg_id, tid, tg_a, tg_b, s_last); \
+} \
+kernel void hix2_fitq2_##NAME##_gemv_a8_nax8_gsk_128db( \
+    constant Hix2FitqGemmA8Args& args [[buffer(0)]], \
+    uint3 tg_id [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup int8_t tg_a[2u * 8u * 128u]; \
+    threadgroup int8_t tg_b[2u * 32u * 128u]; \
+    threadgroup uint32_t s_last; \
+    fitq2_gemv_a8_nax8_gsk_128db_impl<CODE_ID>(args, tg_id, tid, tg_a, tg_b, s_last); \
 }
 
 HIX2_FITQ2_METAL_DEF_NAX8_GSK(fq6, HIX2_FITQ_CODE_FQ6)
@@ -3882,4 +4044,223 @@ kernel void hix2_fitq2_v4_lo_gemv_a8_cta_sk4_t2_unrot128(
     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float tg_red[3 * 32];
     fitq2_gemv_a8_cta_sk4_t2_unrot128_impl<kFitq2V4LoId>(args, tg_id.x, tg_id.y, tid, tg_red);
+}
+
+// Grouped M=2..8 MoE w2 GEMV (64 rows/TG, 256t, CtaSk=4, MChunk=4) with fused atomic FWHT-128 unrotation.
+// Both TGs in each 128-row block (rt & ~1, rt | 1) share the same group g_idx, so one self-resetting
+// mod-2 atomic counter per (g_idx, b128) unrots all c_cnt outputs in a single fence round.
+// Eliminates all 40 w2 hix2_fitq2_unrot_out launches + 40 barriers on M=2..5.
+struct Hix2FitqGemvA8GroupedUnrotArgs {
+    Hix2FitqGemvA8GroupedArgs base;
+    uint64_t ctr_va;
+    uint64_t pad0;
+};
+
+template <uint32_t CodeId>
+static inline void fitq2_gemv_a8_cta_sk4_grouped_m4_unrot128_impl(
+    constant Hix2FitqGemvA8GroupedUnrotArgs& full_args,
+    uint32_t rt,
+    uint32_t g_idx,
+    uint32_t tid,
+    threadgroup float* tg_red) {
+    constant Hix2FitqGemvA8GroupedArgs& args = full_args.base;
+    const uint32_t n_uniq = reinterpret_cast<device const uint32_t*>(args.num_uniq_va)[0];
+    if (g_idx >= n_uniq) return;
+
+    device const Hix2MoeUniqueGroup* grp = reinterpret_cast<device const Hix2MoeUniqueGroup*>(args.groups_va) + g_idx;
+    const uint32_t eid = grp->eid;
+    const uint32_t m_cnt_raw = grp->count;
+    const uint32_t m_cnt = (m_cnt_raw < 8u) ? m_cnt_raw : 8u;
+    if (int32_t(eid) < 0 || m_cnt == 0u) return;
+    device const Hix2FitqDesc* desc = reinterpret_cast<device const Hix2FitqDesc*>(args.desc_va) + eid;
+    const uint32_t code = desc->code;
+    if (!fitq2_matches_code<CodeId>(code)) return;
+    if (rt >= ((desc->r_total + 63u) >> 6)) return;
+    if constexpr (CodeId == kFitq2V4LoId) {
+        if (code == HIX2_FITQ_CODE_FQ3P5) { fitq2_gemv_a8_cta_sk4_grouped_m4_unrot128_impl<HIX2_FITQ_CODE_FQ3P5>(full_args, rt, g_idx, tid, tg_red); return; }
+        if (code == HIX2_FITQ_CODE_FQ4)   { fitq2_gemv_a8_cta_sk4_grouped_m4_unrot128_impl<HIX2_FITQ_CODE_FQ4>(full_args, rt, g_idx, tid, tg_red); return; }
+        if (code == HIX2_FITQ_CODE_FQ3)   { fitq2_gemv_a8_cta_sk4_grouped_m4_unrot128_impl<HIX2_FITQ_CODE_FQ3>(full_args, rt, g_idx, tid, tg_red); return; }
+    }
+    const Fitq2V4Dyn dyn = fitq2_is_v4_template<CodeId>() ? fitq2_make_v4_dyn<CodeId>(code) : Fitq2V4Dyn{0u, 0.0f};
+    const uint32_t op_w0 = reinterpret_cast<device const uint32_t*>(grp->out_pid)[0];
+    const uint32_t op_w1 = reinterpret_cast<device const uint32_t*>(grp->out_pid)[1];
+    const uint32_t xr_w0 = (args.x_is_pid != 0u) ? op_w0 : reinterpret_cast<device const uint32_t*>(grp->xrow)[0];
+    const uint32_t xr_w1 = (args.x_is_pid != 0u) ? op_w1 : reinterpret_cast<device const uint32_t*>(grp->xrow)[1];
+
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t whalf = wave & 1u;
+    const uint32_t sk_part = wave >> 1;
+    const uint32_t half_base = lane & 16u;
+    const uint32_t r = lane & 15u;
+    const uint32_t tile_r = rt * 4u + whalf * 2u + (lane >> 4);
+    const uint32_t col = tile_r * 16u + r;
+    const uint32_t n_rt_16 = desc->r_total >> 4;
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t k_tiles = k_cols >> 4;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+    device const uint32_t* qdata_u32 = reinterpret_cast<device const uint32_t*>(desc->qdata_va);
+    device const uint4* xi_base = reinterpret_cast<device const uint4*>(args.x_i8_va);
+    device const float* xsc_base = reinterpret_cast<device const float*>(args.x_sc_va);
+    device const int32_t* xsum_base = reinterpret_cast<device const int32_t*>(args.x_sum_va);
+    const float unit = fitq2_desc_unit<CodeId>(desc);
+    const Fitq2LanePlan plan = fitq2_is_v4_template<CodeId>()
+        ? fitq2_make_lane_plan_v4(r, half_base, dyn)
+        : fitq2_make_lane_plan<CodeId>(r, half_base);
+    const float s_row = (col < args.out_stride)
+        ? reinterpret_cast<device const float*>(desc->eff_scale_va)[col]
+        : 0.0f;
+
+    const uint32_t n_b128 = desc->r_total >> 7;
+    const uint32_t b128 = rt >> 1;
+    const uint32_t col_u = b128 * 128u + lane * 4u;
+    const uint32_t sw = (desc->out_signs_va != 0ull)
+        ? reinterpret_cast<device const uint32_t*>(desc->out_signs_va)[col_u >> 5]
+        : 0u;
+    device atomic_uint* ctr = reinterpret_cast<device atomic_uint*>(full_args.ctr_va);
+
+    // Singleton fast path (~90% of groups at K=3..4, 256 experts).
+    if (m_cnt == 1u) {
+        const uint32_t xr0 = xr_w0 & 0xFFu;
+        const uint32_t op0 = op_w0 & 0xFFu;
+        device const uint4* xi_row = xi_base + uint64_t(xr0) * k_tiles;
+        device const float* xsc_row = xsc_base + uint64_t(xr0) * k_blk;
+        device const int32_t* xsum_row = xsum_base + uint64_t(xr0) * k_blk;
+        float acc0 = 0.0f;
+        for (uint32_t kb = sk_part; kb < k_blk; kb += 4u) {
+            const uint32_t kt_begin = kb * 8u;
+            const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
+            int32_t blk_i0 = 0;
+            for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                uint32_t q[4];
+                if constexpr (fitq2_is_v4_template<CodeId>()) {
+                    fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
+                } else {
+                    fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+                }
+                short4 qs0, qs1, qs2, qs3;
+                fitq2_unpack_q_s16(q, qs0, qs1, qs2, qs3);
+                blk_i0 += fitq2_dot16_s16_u4(qs0, qs1, qs2, qs3, xi_row[kt]);
+            }
+            acc0 += fitq2_blk_contrib_i32<CodeId>(blk_i0, unit, xsc_row[kb], xsum_row[kb], dyn.kShiftC);
+        }
+        if (sk_part > 0u) hix2_metal::kir_metal_fitq2_splitk_store_tg<4u, 2u>(tg_red, 0u, sk_part, whalf, lane, acc0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sk_part == 0u && col < args.out_stride) {
+            const float tot = hix2_metal::kir_metal_fitq2_splitk_sum_tg<4u, 2u>(tg_red, 0u, whalf, lane, acc0);
+            fitq2_store_elem(args.out_va, uint64_t(op0) * args.out_stride + col, args.out_f32, tot * s_row);
+        }
+        if (desc->rot_out == 128u) {
+            // Ensure both whalf=0 (wave 0) and whalf=1 (wave 1) out_va writes are visible before wave 0 signals unrot128.
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (wave == 0u) {
+                const uint64_t off_u = uint64_t(op0) * args.out_stride + col_u;
+                hix2_metal::kir_metal_fitq2_atomic_unrot128_wave0_mod<2u>(
+                    ctr,
+                    (g_idx * 2u) * n_b128 + b128,
+                    lane,
+                    [&](thread float (&v)[4]) { fitq2_load_vec4(args.out_va, off_u, args.out_f32, v); },
+                    [&](thread float (&v)[4]) {
+                        if (desc->out_signs_va != 0ull) {
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 4u; ++j) v[j] = fitq2_apply_sign_word(v[j], sw, col_u + j);
+                        }
+                    },
+                    [&](thread const float (&v)[4]) { fitq2_store_vec4(args.out_va, off_u, args.out_f32, v); });
+            }
+        }
+        return;
+    }
+
+    uint32_t m_off = 0u;
+    do {
+        const uint32_t rem = m_cnt - m_off;
+        const uint32_t c_cnt = (rem < 4u) ? rem : 4u;
+        const uint32_t xr_lo = (m_off == 0u) ? xr_w0 : xr_w1;
+        const uint32_t op_lo = (m_off == 0u) ? op_w0 : op_w1;
+
+        float acc_f32[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint32_t kb = sk_part; kb < k_blk; kb += 4u) {
+            const uint32_t kt_begin = kb * 8u;
+            const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
+            int32_t blk_i[4] = { 0, 0, 0, 0 };
+            for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                uint32_t q[4];
+                if constexpr (fitq2_is_v4_template<CodeId>()) {
+                    fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
+                } else {
+                    fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+                }
+                short4 qs0, qs1, qs2, qs3;
+                fitq2_unpack_q_s16(q, qs0, qs1, qs2, qs3);
+                #pragma unroll
+                for (uint32_t m = 0u; m < 4u; ++m) {
+                    if (m < c_cnt) {
+                        const uint32_t xr = (xr_lo >> (m * 8u)) & 0xFFu;
+                        blk_i[m] += fitq2_dot16_s16_u4(qs0, qs1, qs2, qs3, xi_base[uint64_t(xr) * k_tiles + kt]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint32_t m = 0u; m < 4u; ++m) {
+                if (m < c_cnt) {
+                    const uint32_t xr = (xr_lo >> (m * 8u)) & 0xFFu;
+                    const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
+                    acc_f32[m] += fitq2_blk_contrib_i32<CodeId>(blk_i[m], unit, xsc_base[blk_off], xsum_base[blk_off], dyn.kShiftC);
+                }
+            }
+        }
+        if (sk_part > 0u) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < 4u; ++m) {
+                if (m < c_cnt) hix2_metal::kir_metal_fitq2_splitk_store_tg<4u, 2u>(tg_red, m, sk_part, whalf, lane, acc_f32[m]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sk_part == 0u && col < args.out_stride) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < 4u; ++m) {
+                if (m < c_cnt) {
+                    const uint32_t op = (op_lo >> (m * 8u)) & 0xFFu;
+                    const float tot = hix2_metal::kir_metal_fitq2_splitk_sum_tg<4u, 2u>(tg_red, m, whalf, lane, acc_f32[m]);
+                    fitq2_store_elem(args.out_va, uint64_t(op) * args.out_stride + col, args.out_f32, tot * s_row);
+                }
+            }
+        }
+        if (desc->rot_out == 128u) {
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (wave == 0u) {
+                // Disjoint self-resetting mod-2 counter per (g_idx, m_chunk) avoids races when m_cnt > 4.
+                hix2_metal::kir_metal_fitq2_atomic_unrot128_multi_wave0_mod<2u>(
+                    ctr,
+                    (g_idx * 2u + (m_off >> 2)) * n_b128 + b128,
+                    c_cnt,
+                    lane,
+                    [&](uint32_t m, thread float (&v)[4]) {
+                        const uint32_t op = (op_lo >> (m * 8u)) & 0xFFu;
+                        fitq2_load_vec4(args.out_va, uint64_t(op) * args.out_stride + col_u, args.out_f32, v);
+                    },
+                    [&](thread float (&v)[4]) {
+                        if (desc->out_signs_va != 0ull) {
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 4u; ++j) v[j] = fitq2_apply_sign_word(v[j], sw, col_u + j);
+                        }
+                    },
+                    [&](uint32_t m, thread const float (&v)[4]) {
+                        const uint32_t op = (op_lo >> (m * 8u)) & 0xFFu;
+                        fitq2_store_vec4(args.out_va, uint64_t(op) * args.out_stride + col_u, args.out_f32, v);
+                    });
+            }
+        }
+        if (m_off + 4u < m_cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+        m_off += 4u;
+    } while (m_off < m_cnt);
+}
+
+kernel void hix2_fitq2_v4_lo_gemv_a8_cta_sk4_grouped_m4_unrot128(
+    constant Hix2FitqGemvA8GroupedUnrotArgs& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg_red[4u * 3u * 2u * 32u];
+    fitq2_gemv_a8_cta_sk4_grouped_m4_unrot128_impl<kFitq2V4LoId>(args, tg_id.x, tg_id.y, tid, tg_red);
 }

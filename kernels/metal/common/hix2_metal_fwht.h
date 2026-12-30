@@ -237,4 +237,56 @@ static inline void kir_metal_fitq2_fwht128_quant_wave(
     }
 }
 
+/// Fused whole-row FWHT-128 + symmetric per-row int8 quantization reading via coherent
+/// `device atomic_uint*` (for multi-TG producer handoff on Apple Silicon / AGXMetalG17X).
+/// Matches `hix2_v5_fwht_quant_i8` bit-for-bit for `rot_in == 128`, `inv_col_scale == nullptr`,
+/// `swiglu_mode == NONE`, and `k_cols <= 6144` (`BlockThreads == 128`).
+template <int BlockThreads>
+static inline void kir_metal_v5_fwht128_row_quant_i8_atomic(
+    device atomic_uint* x_u32,
+    device int8_t* out_i8,
+    device float* out_sc,
+    uint32_t k_cols,
+    uint32_t col_off,
+    uint32_t seed,
+    uint32_t tid,
+    threadgroup float* s_red) {
+    constexpr uint32_t n_waves = uint32_t(BlockThreads) >> 5;
+    constexpr uint32_t max_tiles_per_wave = (48u + n_waves - 1u) / n_waves;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t tiles = k_cols >> 7;
+    const float fwht128_norm = 1.0f / metal::sqrt(128.0f);
+
+    float4 rot_cache[max_tiles_per_wave];
+    float local_am = 0.0f;
+    uint32_t ti = 0u;
+    for (uint32_t t = wave; t < tiles; t += n_waves) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        const uint32_t woff = col0 >> 1;
+        const half2 h0 = as_type<half2>(metal::atomic_load_explicit(x_u32 + woff + 0u, metal::memory_order_relaxed));
+        const half2 h1 = as_type<half2>(metal::atomic_load_explicit(x_u32 + woff + 1u, metal::memory_order_relaxed));
+        float f0 = float(h0.x) * kir_metal_pw_sign_f32(col_off + col0 + 0u, seed);
+        float f1 = float(h0.y) * kir_metal_pw_sign_f32(col_off + col0 + 1u, seed);
+        float f2 = float(h1.x) * kir_metal_pw_sign_f32(col_off + col0 + 2u, seed);
+        float f3 = float(h1.y) * kir_metal_pw_sign_f32(col_off + col0 + 3u, seed);
+        kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
+        const float4 rv = float4(f0 * fwht128_norm, f1 * fwht128_norm, f2 * fwht128_norm, f3 * fwht128_norm);
+        rot_cache[ti++] = rv;
+        local_am = metal::fmax(local_am, metal::fmax(metal::fmax(metal::fabs(rv.x), metal::fabs(rv.y)),
+                                                     metal::fmax(metal::fabs(rv.z), metal::fabs(rv.w))));
+    }
+
+    const float tok_am = kir_metal_block_max_f32<BlockThreads>(local_am, tid, s_red);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+    if (tid == 0u) *out_sc = tok_am * (1.0f / 127.0f);
+
+    ti = 0u;
+    for (uint32_t t = wave; t < tiles; t += n_waves) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        const float4 rv = rot_cache[ti++];
+        *reinterpret_cast<device uint32_t*>(out_i8 + col0) = kir_metal_pack_i8x4(rv.x, rv.y, rv.z, rv.w, inv);
+    }
+}
+
 } // namespace hix2_metal

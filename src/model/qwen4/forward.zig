@@ -5881,6 +5881,77 @@ fn submitHcUpGateMixQuantA8M(
     try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix_quant_a8_m.?, .{ H >> 5, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
+fn canUseMetalHcUpGateMixQuantV5M(rk: Qwen4RankView, m_tokens: u32, vh: types.V5WeightHandle) bool {
+    const mc = &rk.w.mc;
+    const H: u32 = mc.hidden_size;
+    const hc_ctr_off: usize = (types.v5_splitk_slots - 1) * 4096 + 3072;
+    const m7 = vh.v7_mat0 orelse return false;
+    return rk.k.is_metal and rk.k.hc_up_gate_mix_quant_v5_m != null and
+        m_tokens >= 2 and m_tokens <= 8 and
+        mc.hc_count == 4 and mc.hc_lowrank == 256 and
+        H >= 128 and H <= 6144 and (H & 127) == 0 and
+        vh.isV7() and m7.rot_in == 128 and m7.inv_col_scale_va == 0 and m7.cols == H and
+        rk.scratch.x_i8.size >= @as(usize, m_tokens) * H and
+        rk.scratch.x_sc.size >= @as(usize, m_tokens) * 4 and
+        rk.scratch.fitq2_unrot_ctr.size >= hc_ctr_off + @as(usize, m_tokens) * 4 and
+        (((rk.scratch.s_hat.va | rk.scratch.hc_u.va | rk.scratch.blk_in.va | rk.scratch.x_i8.va | rk.scratch.x_sc.va | rk.scratch.fitq2_unrot_ctr.va) & 15) == 0);
+}
+
+fn submitHcUpGateMixQuantV5M(
+    self: anytype,
+    rk: Qwen4RankView,
+    s_hat_va: u64,
+    up_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    vh: types.V5WeightHandle,
+) !void {
+    const mc = &rk.w.mc;
+    const H: u32 = mc.hidden_size;
+    const HC: u32 = mc.hc_count;
+    const m7 = vh.v7_mat0.?;
+    const hc_ctr_off: u64 = (types.v5_splitk_slots - 1) * 4096 + 3072;
+    const QuantV5MArgs = extern struct {
+        hc_u_va: u64,
+        up_w_va: u64,
+        s_hat_va: u64,
+        out_va: u64,
+        out_i8_va: u64,
+        out_sc_va: u64,
+        ctr_va: u64,
+        m_tokens: u32,
+        hidden_size: u32,
+        hc_count: u32,
+        col_off: u32,
+        seed: u32,
+        inv_hc: f32,
+    };
+    const args = QuantV5MArgs{
+        .hc_u_va = rk.scratch.hc_u.va,
+        .up_w_va = up_va,
+        .s_hat_va = s_hat_va,
+        .out_va = out_va,
+        .out_i8_va = rk.scratch.x_i8.va,
+        .out_sc_va = rk.scratch.x_sc.va,
+        .ctr_va = rk.scratch.fitq2_unrot_ctr.va + hc_ctr_off,
+        .m_tokens = m_tokens,
+        .hidden_size = H,
+        .hc_count = HC,
+        .col_off = m7.col_off,
+        .seed = m7.col_seed,
+        .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+    };
+    try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix_quant_v5_m.?, .{ H >> 5, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+}
+
+fn canUseMetalRouterNaxSk32(rk: Qwen4RankView, m_tot: u32, H: u32, n_exp: u32, use_solospec_shared_router: bool) bool {
+    return rk.k.is_metal and !use_solospec_shared_router and
+        rk.k.router_logits_nax_sk32 != null and rk.k.router_select_batch_sk32 != null and
+        m_tot >= 2 and m_tot <= 8 and n_exp <= 512 and
+        H >= 64 and (H & 63) == 0 and
+        @as(u64, m_tot) * n_exp * 32 * 4 <= rk.scratch.r_out.size;
+}
+
 fn submitHcCombineNorm(
     self: anytype,
     rk: Qwen4RankView,
@@ -7001,9 +7072,11 @@ pub fn submitLayerGdn(
             try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, rk.scratch.aux_x_sum_0.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
         }
     } else {
-        try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, gw.qkv, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_pipe);
+        if (!early_q_quant_done) {
+            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, gw.qkv, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_pipe);
+        }
         if (!z_matched) {
-            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, gw.z, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, q_par);
+            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, gw.z, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, if (early_q_quant_done) q_pipe else q_par);
         }
     }
     if (m_tot > 32 and h_v >= 32 and (H & 7) == 0) {
@@ -8117,9 +8190,11 @@ pub fn submitLayerQsa(
             try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.aux_x_i8_1.va, rk.scratch.aux_x_sc_1.va, rk.scratch.aux_x_sum_1.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
         }
     } else {
-        try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.q, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_pipe);
+        if (!early_q_quant_done) {
+            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.q, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_pipe);
+        }
         if (!k_match_q) {
-            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.k, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, q_par);
+            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.k, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, if (early_q_quant_done) q_pipe else q_par);
         }
         if (!v_match_q and !v_match_k) {
             try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.v, rk.scratch.aux_x_i8_1.va, rk.scratch.aux_x_sc_1.va, m_tot, q_par);
@@ -9895,6 +9970,13 @@ fn submitLayerMoePreRouter(
             try submitHcDownPhase(self, rk0, mlp_s_hat_vas[0], mlp_down_vas[0], 0, 0, mlp_inj_vas[0], m_tot, false, false, false, false);
             try submitHcUpGateMixQuantA8M(self, rk0, mlp_s_hat_vas[0], mlp_up_vas[0], mlp_out_vas[0], m_tot, lw0.moe.w13);
             state.early_fwht_w13[0] = true;
+        } else if (w == 1 and !mlp_prequant and !mlp_precomp_inj and !mlp_skip_shat_f16 and
+            lw0.moe.w13.isV7() and v5InputQuantMatches(lw0.moe.sh_gate, lw0.moe.sh_up) and
+            canUseMetalHcUpGateMixQuantV5M(rk0, m_tot, lw0.moe.sh_gate))
+        {
+            try submitHcDownPhase(self, rk0, mlp_s_hat_vas[0], mlp_down_vas[0], 0, 0, mlp_inj_vas[0], m_tot, false, false, false, false);
+            try submitHcUpGateMixQuantV5M(self, rk0, mlp_s_hat_vas[0], mlp_up_vas[0], mlp_out_vas[0], m_tot, lw0.moe.sh_gate);
+            state.sh_states[0] = .gate_up_mm_main;
         } else {
             try submitHcDownUpAllRanksOpt(self, w, m_tot, mlp_s_hat_vas[0..w], mlp_down_vas[0..w], mlp_down_i8_vas[0..w], mlp_down_sc_vas[0..w], mlp_inj_vas[0..w], mlp_up_vas[0..w], mlp_up_i8_vas[0..w], mlp_up_sc_vas[0..w], mlp_out_vas[0..w], mlp_prequant, mlp_precomp_inj, mlp_skip_shat_f16);
         }
@@ -9916,7 +9998,19 @@ fn submitLayerMoePreRouter(
 
         if (self.w.expert_pager != null) {
             if (n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0)) {
-                if (m_tot <= 32 or (H & 7) != 0) {
+                const use_rtr_sk32 = canUseMetalRouterNaxSk32(rk, m_tot, H, n_exp, use_solospec_shared_router);
+                if (use_rtr_sk32) {
+                    const rl = abi.Hix2Qwen4RouterLogitsArgs{
+                        .x_va = rk.scratch.blk_in.va,
+                        .gate_w_va = lw.moe.gate.va,
+                        .out_logits_va = rk.scratch.r_out.va,
+                        .m_tokens = m_tot,
+                        .hidden_size = H,
+                        .num_experts = n_exp,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.router_logits_nax_sk32.?, .{ (n_exp + 31) / 32, 32, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                } else if (m_tot <= 32 or (H & 7) != 0) {
                     const rl = abi.Hix2Qwen4RouterLogitsArgs{
                         .x_va = rk.scratch.blk_in.va,
                         .gate_w_va = lw.moe.gate.va,
@@ -9971,7 +10065,9 @@ fn submitLayerMoePreRouter(
                         .pad = 0,
                         .pad2 = 0,
                     };
-                    if (m_tot > 4) {
+                    if (use_rtr_sk32) {
+                        try self.device.submitKernelEx(rk.q, rk.k.router_select_batch_sk32.?, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+                    } else if (m_tot > 4) {
                         try self.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
                     } else {
                         try self.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_tot, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
@@ -10036,7 +10132,19 @@ fn submitLayerMoePreRouter(
                 self.device.flushQueue(rk.q);
             }
         } else if (n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0) and (!rk.k.is_metal or rk.k.router_logits.symbol_ptr != 0)) {
-            if (m_tot <= 32 or (H & 7) != 0) {
+            const use_rtr_sk32 = canUseMetalRouterNaxSk32(rk, m_tot, H, n_exp, use_solospec_shared_router);
+            if (use_rtr_sk32) {
+                const rl = abi.Hix2Qwen4RouterLogitsArgs{
+                    .x_va = rk.scratch.blk_in.va,
+                    .gate_w_va = lw.moe.gate.va,
+                    .out_logits_va = rk.scratch.r_out.va,
+                    .m_tokens = m_tot,
+                    .hidden_size = H,
+                    .num_experts = n_exp,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.router_logits_nax_sk32.?, .{ (n_exp + 31) / 32, 32, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+            } else if (m_tot <= 32 or (H & 7) != 0) {
                 const rl = abi.Hix2Qwen4RouterLogitsArgs{
                     .x_va = rk.scratch.blk_in.va,
                     .gate_w_va = lw.moe.gate.va,
@@ -10110,6 +10218,8 @@ fn submitLayerMoePreRouter(
                     .pad1 = 0,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.solospec.router_shared_topk, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sr), null, q_pipe);
+            } else if (use_rtr_sk32) {
+                try self.device.submitKernelEx(rk.q, rk.k.router_select_batch_sk32.?, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
             } else if (m_tot > 4) {
                 try self.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
             } else {
@@ -13247,6 +13357,12 @@ fn forwardBatchImpl(
                     {
                         try submitHcDownPhase(self, rk0, attn_s_hat_vas[0], attn_down_vas[0], 0, 0, attn_inj_vas[0], m_tot, false, false, false, false);
                         try submitHcUpGateMixQuantA8M(self, rk0, attn_s_hat_vas[0], attn_up_vas[0], attn_out_vas[0], m_tot, attn_q_vh);
+                        attn_early_q_quant_done = true;
+                    } else if (w == 1 and !cur_s_hat_i8 and !cur_inj_ready and !cur_s_hat_skip_f16 and
+                        canUseMetalHcUpGateMixQuantV5M(rk0, m_tot, attn_q_vh))
+                    {
+                        try submitHcDownPhase(self, rk0, attn_s_hat_vas[0], attn_down_vas[0], 0, 0, attn_inj_vas[0], m_tot, false, false, false, false);
+                        try submitHcUpGateMixQuantV5M(self, rk0, attn_s_hat_vas[0], attn_up_vas[0], attn_out_vas[0], m_tot, attn_q_vh);
                         attn_early_q_quant_done = true;
                     } else {
                         try submitHcDownUpAllRanksOpt(self, w, m_tot, attn_s_hat_vas[0..w], attn_down_vas[0..w], attn_down_i8_vas[0..w], attn_down_sc_vas[0..w], attn_inj_vas[0..w], attn_up_vas[0..w], attn_up_i8_vas[0..w], attn_up_sc_vas[0..w], attn_out_vas[0..w], cur_s_hat_i8, cur_inj_ready, cur_s_hat_skip_f16);

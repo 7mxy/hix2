@@ -265,7 +265,159 @@ template <int BM_, int BN_, int BK_, int ExecSg_ = 8, int PadElems_ = 0>
 using KirMetalNaxAttnPv = KirMetalNaxTileSpec<
     BM_, BN_, BK_, ExecSg_, half, half, float, false, false, true, 1, PadElems_>;
 
+/// Metal 4 NAX split-K FP16 router/small-M GEMM writing unreduced FP32 partials [SK, M, N].
+/// Uses non-const device half tensors (required by MPP cooperative_tensor static_assert) and
+/// guards cooperative_tensor accesses with `is_valid_element(i)` (required for BM=8 on Apple10).
+/// Caller guarantees `M in [1, 8]`, `(K % BK) == 0`, and `partial_va` holds `SK * M * N` floats.
+template <int BN_, int BK_, int ExecSg_, int SK_>
+static inline void kir_metal_nax_router_logits_sk_f32(
+    uint64_t x_va,
+    uint64_t gate_w_va,
+    uint64_t partial_va,
+    uint32_t m_tokens,
+    uint32_t hidden_size,
+    uint32_t num_experts,
+    uint3 bg) {
+    const uint n0 = bg.x * uint(BN_);
+    const uint skp = bg.y;
+    if (n0 >= num_experts || skp >= uint(SK_) || m_tokens == 0u || m_tokens > 8u) return;
+    using ten_t = metal::tensor<device half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        8, BN_, BK_, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<ExecSg_>> op;
+    auto cT = op.template get_destination_cooperative_tensor<ten_t, ten_t, float>();
+    #pragma unroll
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+    device half* xp = reinterpret_cast<device half*>(x_va);
+    device half* wp = reinterpret_cast<device half*>(gate_w_va) + uint64_t(n0) * hidden_size;
+    const int32_t n_ext = int32_t(metal::min(uint(BN_), num_experts - n0));
+    for (uint k0 = skp * uint(BK_); k0 < hidden_size; k0 += uint(SK_ * BK_)) {
+        ten_t tA(xp + k0, metal::dextents<int32_t, 2>(BK_, int32_t(m_tokens)), metal::array<int32_t, 2>{1, int32_t(hidden_size)});
+        ten_t tB(wp + k0, metal::dextents<int32_t, 2>(BK_, n_ext), metal::array<int32_t, 2>{1, int32_t(hidden_size)});
+        op.run(tA, tB, cT);
+    }
+    device float* out = reinterpret_cast<device float*>(partial_va) + uint64_t(skp) * m_tokens * num_experts;
+    #pragma unroll
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        auto coord = cT.get_multidimensional_index(i);
+        const uint ln = uint(coord[0]);
+        const uint lm = uint(coord[1]);
+        if (lm < m_tokens && (n0 + ln) < num_experts) {
+            out[uint64_t(lm) * num_experts + n0 + ln] = cT[i];
+        }
+    }
+}
+
 #endif // HIX2_METAL_HAS_NAX
+
+/// Shared single-SIMD32 softmax + top-k router selector (tie-breaks lower expert index,
+/// optional `norm_topk_prob` bit0 renormalization). Single source of truth for both
+/// direct `device float*` logits and threadgroup-reduced split-K partials.
+template <uint32_t MAX_ITERS, uint32_t NORM_BIT, typename LoadFn>
+static inline void kir_metal_router_select_wave32(
+    LoadFn load_logit,
+    device uint32_t* oids,
+    device float* owts,
+    uint32_t ne,
+    uint32_t top_k,
+    uint32_t norm_topk_prob,
+    uint32_t lane) {
+    float vals[MAX_ITERS];
+    float mx = -1.0e30f;
+    #pragma unroll
+    for (uint32_t j = 0u; j < MAX_ITERS; ++j) {
+        const uint32_t e = j * 32u + lane;
+        const float v = (e < ne) ? load_logit(e) : -1.0e30f;
+        vals[j] = v;
+        mx = metal::max(mx, v);
+    }
+    mx = metal::simd_max(mx);
+    float sum_e = 0.0f;
+    #pragma unroll
+    for (uint32_t j = 0u; j < MAX_ITERS; ++j) {
+        const uint32_t e = j * 32u + lane;
+        const float p = (e < ne) ? metal::exp(vals[j] - mx) : 0.0f;
+        vals[j] = p;
+        sum_e += p;
+    }
+    const float inv_s = 1.0f / metal::max(metal::simd_sum(sum_e), 1.0e-30f);
+    #pragma unroll
+    for (uint32_t j = 0u; j < MAX_ITERS; ++j) {
+        vals[j] *= inv_s;
+    }
+
+    float sel_sum = 0.0f;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        float best_v = -1.0f;
+        uint32_t best_i = 0xFFFFFFFFu;
+        #pragma unroll
+        for (uint32_t j = 0u; j < MAX_ITERS; ++j) {
+            const uint32_t e = j * 32u + lane;
+            if (e < ne && (vals[j] > best_v || (vals[j] == best_v && e < best_i))) {
+                best_v = vals[j];
+                best_i = e;
+            }
+        }
+        const float g_max = metal::simd_max(best_v);
+        const uint32_t win_i = metal::simd_min((best_v == g_max) ? best_i : 0xFFFFFFFFu);
+        if (lane == 0u) {
+            oids[k] = win_i;
+            owts[k] = g_max;
+        }
+        sel_sum += g_max;
+        #pragma unroll
+        for (uint32_t j = 0u; j < MAX_ITERS; ++j) {
+            if (j * 32u + lane == win_i) vals[j] = -2.0f;
+        }
+    }
+    if ((norm_topk_prob & NORM_BIT) != 0u && sel_sum > 0.0f && lane == 0u) {
+        const float inv_sel = 1.0f / sel_sum;
+        for (uint32_t k = 0u; k < top_k; ++k) owts[k] *= inv_sel;
+    }
+}
+
+/// Fused split-K partial-sum reduction + top-k router select (pairs with
+/// `kir_metal_nax_router_logits_sk_f32`). All `BlockThreads_` threads reduce `[SK_, M, E]`
+/// into `s_v`, then 1 TG barrier + wave 0 runs `kir_metal_router_select_wave32`.
+template <uint32_t SK_, uint32_t BlockThreads_, uint32_t NORM_BIT>
+static inline void kir_metal_router_select_sk_f32(
+    uint64_t logits_va,
+    uint64_t out_ids_va,
+    uint64_t out_weights_va,
+    uint32_t m_tokens,
+    uint32_t num_experts,
+    uint32_t top_k,
+    uint32_t norm_topk_prob,
+    uint32_t token_idx,
+    uint32_t tid,
+    threadgroup float* s_v) {
+    if (token_idx >= m_tokens || num_experts == 0u || num_experts > 512u ||
+        top_k == 0u || top_k > num_experts) return;
+    const uint64_t stride_sk = uint64_t(m_tokens) * num_experts;
+    const device float* partials = reinterpret_cast<const device float*>(logits_va) + uint64_t(token_idx) * num_experts;
+    for (uint32_t e = tid; e < num_experts; e += BlockThreads_) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint32_t sk = 0u; sk < SK_; ++sk) {
+            acc += partials[uint64_t(sk) * stride_sk + e];
+        }
+        s_v[e] = acc;
+    }
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (tid >= 32u) return;
+    device uint32_t* oids = reinterpret_cast<device uint32_t*>(out_ids_va) + uint64_t(token_idx) * top_k;
+    device float* owts = reinterpret_cast<device float*>(out_weights_va) + uint64_t(token_idx) * top_k;
+    auto load_sv = [&](uint32_t e) -> float { return s_v[e]; };
+    if (num_experts <= 256u) {
+        kir_metal_router_select_wave32<8u, NORM_BIT>(load_sv, oids, owts, num_experts, top_k, norm_topk_prob, tid);
+    } else {
+        kir_metal_router_select_wave32<16u, NORM_BIT>(load_sv, oids, owts, num_experts, top_k, norm_topk_prob, tid);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Metal 3.2 simdgroup_matrix 8x8 fallback contract (available on all Metal 3.2+ GPUs)

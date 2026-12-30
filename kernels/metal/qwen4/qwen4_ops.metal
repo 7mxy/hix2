@@ -1786,6 +1786,90 @@ kernel void hix2_qwen4_hc_up_gate_mix_quant_a8_blk128_m_f16(
     }
 }
 
+struct Hix2Qwen4HcUpGateMixQuantV5MArgs {
+    uint64_t hc_u_va;
+    uint64_t up_w_va;
+    uint64_t s_hat_va;
+    uint64_t out_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t ctr_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    uint32_t col_off;
+    uint32_t seed;
+    float inv_hc;
+};
+
+// Multi-M fused HC up_gate_mix + whole-row FWHT-128 int8 quant for HI2-v7 (M=2..8, HC=4, R=256,
+// H in [128, 6144] multiple of 128). Grid: (H/32, M, 1), Threadgroup: (128, 1, 1).
+// Eliminates standalone hix2_v5_fwht_quant_i8 launches + barriers across GDN, QSA, and MoE.
+kernel void hix2_qwen4_hc_up_gate_mix_quant_v5_m_f16(
+    constant Hix2Qwen4HcUpGateMixQuantV5MArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint t = bg.y;
+    const uint H = args.hidden_size;
+    if (t >= args.m_tokens || bg.x * 32u >= H) return;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint col_base = bg.x * 32u + wave * 8u;
+    const uint4 u4 = reinterpret_cast<const device uint4*>(args.hc_u_va + uint64_t(t) * 512ull)[lane];
+    const device uint4* w4_base = reinterpret_cast<const device uint4*>(args.up_w_va);
+    const device uint16_t* sh_row = reinterpret_cast<const device uint16_t*>(args.s_hat_va) + uint64_t(t) * 4u * H;
+    float out_f[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint c = 0u; c < 4u; ++c) {
+        const uint4 sv = *reinterpret_cast<const device uint4*>(sh_row + uint64_t(c) * H + col_base);
+        const half2 sh0 = as_type<half2>(sv.x), sh1 = as_type<half2>(sv.y);
+        const half2 sh2 = as_type<half2>(sv.z), sh3 = as_type<half2>(sv.w);
+        const float sh_f[8] = {
+            float(sh0.x), float(sh0.y), float(sh1.x), float(sh1.y),
+            float(sh2.x), float(sh2.y), float(sh3.x), float(sh3.y)
+        };
+        const uint64_t wb = uint64_t(c * H + col_base) * 32u + lane;
+        #pragma unroll
+        for (uint q = 0u; q < 8u; ++q) {
+            const float logit = simd_sum(hix2_dot_u4_f16(u4, w4_base[wb + uint64_t(q) * 32u], 0.0f));
+            out_f[q] = fma(1.0f / (1.0f + exp(-logit)), sh_f[q], out_f[q]);
+        }
+    }
+    if (lane == 0u) {
+        device atomic_uint* o_u32 = reinterpret_cast<device atomic_uint*>(args.out_va) + ((uint64_t(t) * H + col_base) >> 1);
+        atomic_store_explicit(o_u32 + 0u, as_type<uint32_t>(half2(half(out_f[0] * args.inv_hc), half(out_f[1] * args.inv_hc))), memory_order_relaxed);
+        atomic_store_explicit(o_u32 + 1u, as_type<uint32_t>(half2(half(out_f[2] * args.inv_hc), half(out_f[3] * args.inv_hc))), memory_order_relaxed);
+        atomic_store_explicit(o_u32 + 2u, as_type<uint32_t>(half2(half(out_f[4] * args.inv_hc), half(out_f[5] * args.inv_hc))), memory_order_relaxed);
+        atomic_store_explicit(o_u32 + 3u, as_type<uint32_t>(half2(half(out_f[6] * args.inv_hc), half(out_f[7] * args.inv_hc))), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    threadgroup uint s_is_last[1];
+    threadgroup float s_red[4];
+    const uint n_tgs = H >> 5;
+    if (tid == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const uint32_t old = atomic_fetch_add_explicit(
+            reinterpret_cast<device atomic_uint*>(args.ctr_va) + t, 1u, memory_order_relaxed);
+        const bool is_last = ((old + 1u) == n_tgs);
+        s_is_last[0] = is_last ? 1u : 0u;
+        if (is_last) {
+            atomic_store_explicit(reinterpret_cast<device atomic_uint*>(args.ctr_va) + t, 0u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s_is_last[0] != 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        hix2_metal::kir_metal_v5_fwht128_row_quant_i8_atomic<128>(
+            reinterpret_cast<device atomic_uint*>(args.out_va) + ((uint64_t(t) * H) >> 1),
+            reinterpret_cast<device int8_t*>(args.out_i8_va) + uint64_t(t) * H,
+            reinterpret_cast<device float*>(args.out_sc_va) + t,
+            H,
+            args.col_off,
+            args.seed,
+            tid,
+            s_red);
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 3. Per-Layer Embeddings (PLE)
 // -----------------------------------------------------------------------------
@@ -4701,60 +4785,9 @@ static inline void q4_router_select_wave32(
     uint top_k,
     uint norm_topk_prob,
     uint lane) {
-    // Up to 512 experts -> max 16 floats/lane in registers (zero TG mem, zero barriers!).
-    float vals[16];
-    float mx = -1.0e30f;
-    #pragma unroll
-    for (uint j = 0u; j < 16u; ++j) {
-        const uint e = j * 32u + lane;
-        const float v = (e < ne) ? logits_row[e] : -1.0e30f;
-        vals[j] = v;
-        mx = max(mx, v);
-    }
-    mx = simd_max(mx);
-    float sum_e = 0.0f;
-    #pragma unroll
-    for (uint j = 0u; j < 16u; ++j) {
-        const uint e = j * 32u + lane;
-        const float p = (e < ne) ? exp(vals[j] - mx) : 0.0f;
-        vals[j] = p;
-        sum_e += p;
-    }
-    const float inv_s = 1.0f / max(simd_sum(sum_e), 1.0e-30f);
-    #pragma unroll
-    for (uint j = 0u; j < 16u; ++j) {
-        vals[j] *= inv_s;
-    }
-
-    float sel_sum = 0.0f;
-    for (uint k = 0u; k < top_k; ++k) {
-        float best_v = -1.0f;
-        uint best_i = 0xFFFFFFFFu;
-        #pragma unroll
-        for (uint j = 0u; j < 16u; ++j) {
-            const uint e = j * 32u + lane;
-            if (e < ne && (vals[j] > best_v || (vals[j] == best_v && e < best_i))) {
-                best_v = vals[j];
-                best_i = e;
-            }
-        }
-        const float g_max = simd_max(best_v);
-        const uint cand_i = (best_v == g_max) ? best_i : 0xFFFFFFFFu;
-        const uint win_i = simd_min(cand_i);
-        if (lane == 0u) {
-            oids[k] = win_i;
-            owts[k] = g_max;
-        }
-        sel_sum += g_max;
-        #pragma unroll
-        for (uint j = 0u; j < 16u; ++j) {
-            if (j * 32u + lane == win_i) vals[j] = -2.0f;
-        }
-    }
-    if ((norm_topk_prob & HIX2_QWEN4_ROUTER_NORM_BIT) != 0u && sel_sum > 0.0f && lane == 0u) {
-        const float inv_sel = 1.0f / sel_sum;
-        for (uint k = 0u; k < top_k; ++k) owts[k] *= inv_sel;
-    }
+    hix2_metal::kir_metal_router_select_wave32<16u, HIX2_QWEN4_ROUTER_NORM_BIT>(
+        [&](uint32_t e) -> float { return logits_row[e]; },
+        oids, owts, ne, top_k, norm_topk_prob, lane);
 }
 
 kernel void hix2_qwen4_router_logits_f32(
@@ -4852,6 +4885,32 @@ kernel void hix2_qwen4_router_logits_m8_f32(
         const float tot = simd_sum(acc[mm]);
         if (lane == 0u) out[uint64_t(mm) * args.num_experts + e] = tot;
     }
+}
+
+#if HIX2_METAL_HAS_NAX
+// Metal 4 NAX split-K=32 FP16 router logits (M = 2..8, (H % 64) == 0).
+// Grid: (ceil(E/32), 32, 1), Threadgroup: (64, 1, 1). Writes [32, M, E] partials to out_logits_va
+// with zero atomics and zero memset; paired with hix2_qwen4_router_select_batch_sk32_f32.
+kernel void hix2_qwen4_router_logits_nax_sk32_f32(
+    constant Hix2Qwen4RouterLogitsArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]]) {
+    hix2_metal::kir_metal_nax_router_logits_sk_f32<32, 64, 2, 32>(
+        args.x_va, args.gate_w_va, args.out_logits_va,
+        args.m_tokens, args.hidden_size, args.num_experts, bg);
+}
+#endif
+
+// Fused SK=32 partial-sum reduction + top-k router select (pairs with router_logits_nax_sk32_f32).
+// Grid: (M, 1, 1), Threadgroup: (256, 1, 1). Thin wrapper over KIR helper in hix2_metal_nax.h.
+kernel void hix2_qwen4_router_select_batch_sk32_f32(
+    constant Hix2Qwen4RouterSelectArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_v[512];
+    hix2_metal::kir_metal_router_select_sk_f32<32u, 256u, HIX2_QWEN4_ROUTER_NORM_BIT>(
+        args.logits_va, args.out_ids_va, args.out_weights_va,
+        args.m_tokens, args.num_experts, args.top_k, args.norm_topk_prob,
+        bg.x, tid, s_v);
 }
 
 kernel void hix2_qwen4_router_select_f32(

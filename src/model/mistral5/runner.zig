@@ -2018,7 +2018,7 @@ pub const Runner = struct {
         const is_rdna1 = !is_metal and spec.family == .rdna1;
         const use_v2_m4_sk8 = is_rdna1 and m_tokens >= 2 and m_tokens <= 4 and
             sk8_fk.has_m4_sk8 and fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
-            (fd.r_total % 32) == 0 and g_r >= 32 and g_r <= 64;
+            (fd.r_total % 32) == 0 and g_r >= 8 and g_r <= 128 and (g_r >= 16 or m_tokens >= 3);
         const use_v2_bm16_small_m = if (use_v2_m4_sk8)
             false
         else if (is_rdna1)

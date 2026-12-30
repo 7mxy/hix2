@@ -1653,7 +1653,7 @@ pub const Runner = struct {
         const is_rdna1 = !is_metal and arch.family == .rdna1;
         const use_m4_sk8 = is_rdna1 and m_tokens >= 2 and m_tokens <= 4 and
             sk8_fk.has_m4_sk8 and fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
-            (fd.r_total % 32) == 0 and g_r >= 32 and g_r <= 64 and
+            (fd.r_total % 32) == 0 and g_r >= 8 and g_r <= 128 and (g_r >= 16 or m_tokens >= 3) and
             !(fd.code == abi.HIX2_FITQ_CODE_FQ3P5 and g_r == 32 and m_tokens == 4);
         const route: Fitq2DispatchRoute = if (use_m4_sk8)
             .gemv_m4_sk8

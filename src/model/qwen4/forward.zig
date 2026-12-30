@@ -1794,16 +1794,16 @@ pub fn submitV5DenseMatmulGroupUnrot(
             const multi_fk = if (!rk.k.is_metal and is_v2) rk.k.fitq2.forCodeM4Sk4(fd0.code) else fk;
             const sk8_fk = if (!rk.k.is_metal and is_v2) rk.k.fitq2.forCodeM4Sk8(fd0.code) else fk;
             // Silicon-tuned HIP FITQ 2.0 M=2..8 dense dispatch:
-            // - RDNA1 M=2..4 & 32 <= g_r <= 64 (non-plain8): m4_cta_sk8 (32 rows/CTA, single launch, zero x_lds, static fq5/fq6)
-            //   beats bm16_splitk(8/16)+reduce and m4_cta_sk4+unrot across Qwen4/Mistral-5/LFM3 (1.02-1.35x).
+            // - RDNA1 M=2..4 & 8 <= g_r <= 128 (g_r >= 16 or M >= 3, non-plain8): m4_cta_sk8 (32 rows/CTA, single launch, zero x_lds, static fq5/fq6)
+            //   beats bm16_splitk(8/16)+reduce and m4_cta_sk4 across Qwen4/Mistral-5/LFM3 (1.05-1.70x).
             // - M=2..4 & g_r >= 64 (fallback / RDNA2/3): m4_cta_sk4 (gy=1, block=256, 1x weight read, use_slc=0).
             // - M=3..4 & 32 <= g_r < 64 (non-plain8, fallback / RDNA2/3): bm16_splitk+reduce.
-            // - M>=5: bm16_splitk+reduce beats m8_cta_sk4 across all R.
-            // - g_r < 32 & M<=4: gy=M cta_sk4 stays fastest (tiny weights stay L2-resident).
+            // - M>=5: bm16_splitk+reduce beats m8_cta_sk4/m8_cta_sk8 across all R.
+            // - g_r < 16 & M=2 (or g_r < 8): gy=M cta_sk4 stays fastest (tiny weights stay L2-resident).
             const use_v2_m4_sk8 = !rk.k.is_metal and fitq_spec.family == .rdna1 and is_v2 and
                 m_tokens >= 2 and m_tokens <= 4 and sk8_fk.has_m4_sk8 and
                 fd0.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd0.k_cols >= 512 and
-                (fd0.r_total % 32) == 0 and g_r >= 32 and g_r <= 64;
+                (fd0.r_total % 32) == 0 and g_r >= 8 and g_r <= 128 and (g_r >= 16 or m_tokens >= 3);
             const bm16_small_m_sk: u32 = if (!rk.k.is_metal and !use_v2_m4_sk8 and is_v2 and m_tokens >= 2 and m_tokens <= 4 and
                 fd0.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd0.k_cols >= 512 and g_r >= 32 and g_r <= 64 and
                 (g_r < 64 or fd0.code != abi.HIX2_FITQ_CODE_FQ6 or m_tokens >= 3))

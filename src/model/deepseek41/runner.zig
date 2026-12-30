@@ -7331,6 +7331,7 @@ pub const Runner = struct {
                     mtl.?.v6_gemv_qkv_soa_h4 != null and
                     isSlotOrP8Soa(lay.wq_a) and isSlotOrP8Soa(lay.wkv) and
                     (!lay.is_index_source or isSlotOrP8Soa(lay.indexer.?.weights_proj)));
+                var fitq2_comp_batched = false;
                 if (qkv_p8_ok) {
                     const rq = lay.wq_a.hi2v6.desc.r_total;
                     const rkv_rows = lay.wkv.hi2v6.desc.r_total;
@@ -7369,6 +7370,86 @@ pub const Runner = struct {
                         .r_idx = ridx,
                         .pad0 = 0,
                     });
+                } else if (!self.is_metal and lay.wq_a == .fitq2 and lay.wkv == .fitq2 and rk.dense_fitq2 != null) {
+                    // Share 1 quant_a8_blk128 and overlap independent FITQ2 projections reading rk.norm_out_va.
+                    const st = &rk.dense_fitq2.?;
+                    const Entry = struct { proj: fitq2_projection.Projection, out_va: u64 };
+                    var shared_buf: [5]Entry = undefined;
+                    var shared_n: usize = 0;
+                    var extra_buf: [4]Entry = undefined;
+                    var extra_n: usize = 0;
+                    const ref = lay.wq_a.fitq2;
+                    const canShareQ = struct {
+                        fn ok(a: fitq2_projection.Projection, b: fitq2_projection.Projection) bool {
+                            return a.desc.k_cols == b.desc.k_cols and
+                                a.desc.rot_in == b.desc.rot_in and
+                                a.desc.sign_in_va == b.desc.sign_in_va;
+                        }
+                    }.ok;
+                    shared_buf[shared_n] = .{ .proj = ref, .out_va = rk.qr_va };
+                    shared_n += 1;
+                    if (canShareQ(lay.wkv.fitq2, ref)) {
+                        shared_buf[shared_n] = .{ .proj = lay.wkv.fitq2, .out_va = rk.kv_va };
+                        shared_n += 1;
+                    } else {
+                        extra_buf[extra_n] = .{ .proj = lay.wkv.fitq2, .out_va = rk.kv_va };
+                        extra_n += 1;
+                    }
+                    if (lay.is_index_source) {
+                        const wp = lay.indexer.?.weights_proj;
+                        if (wp == .fitq2 and canShareQ(wp.fitq2, ref)) {
+                            shared_buf[shared_n] = .{ .proj = wp.fitq2, .out_va = rk.w_idx_va };
+                            shared_n += 1;
+                        } else if (wp == .fitq2) {
+                            extra_buf[extra_n] = .{ .proj = wp.fitq2, .out_va = rk.w_idx_va };
+                            extra_n += 1;
+                        } else {
+                            try self.submitMat(rk, wp, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.w_idx_va);
+                        }
+                    }
+                    if (lay.is_kv_source) {
+                        const comp = lay.compressor.?;
+                        const c_ok = comp.wkv == .fitq2 and (ratio <= 1 or comp.wgate.? == .fitq2);
+                        if (c_ok) {
+                            fitq2_comp_batched = true;
+                            if (canShareQ(comp.wkv.fitq2, ref)) {
+                                shared_buf[shared_n] = .{ .proj = comp.wkv.fitq2, .out_va = rk.comp_kv_tmp_va };
+                                shared_n += 1;
+                            } else {
+                                extra_buf[extra_n] = .{ .proj = comp.wkv.fitq2, .out_va = rk.comp_kv_tmp_va };
+                                extra_n += 1;
+                            }
+                            if (ratio > 1) {
+                                if (canShareQ(comp.wgate.?.fitq2, ref)) {
+                                    shared_buf[shared_n] = .{ .proj = comp.wgate.?.fitq2, .out_va = rk.comp_gate_tmp_va };
+                                    shared_n += 1;
+                                } else {
+                                    extra_buf[extra_n] = .{ .proj = comp.wgate.?.fitq2, .out_va = rk.comp_gate_tmp_va };
+                                    extra_n += 1;
+                                }
+                            }
+                        }
+                    }
+                    var q_proj = ref;
+                    q_proj.prefill = self.fitq2_prefill;
+                    try q_proj.submitQuant(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, ref.desc.k_cols, m_tokens, .{ .flush_doorbell = false });
+                    const overlap_dense = (m_tokens <= 4);
+                    for (shared_buf[0..shared_n], 0..) |item, idx| {
+                        var p = item.proj;
+                        p.prefill = self.fitq2_prefill;
+                        try p.submitMatmul(self.device, rk.q, &st.kernels, st.scratch, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (idx == 0 or !overlap_dense) });
+                    }
+                    var first_u = true;
+                    for (shared_buf[0..shared_n]) |item| {
+                        if (item.proj.desc.rot_out <= 1) continue;
+                        var p = item.proj;
+                        p.prefill = self.fitq2_prefill;
+                        try p.submitUnrot(self.device, rk.q, &st.kernels, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (first_u or !overlap_dense) });
+                        first_u = false;
+                    }
+                    for (extra_buf[0..extra_n]) |item| {
+                        try self.submitFitq2Dense(rk, item.proj, &st.kernels, st.scratch, rk.norm_out_va, item.proj.desc.k_cols, item.out_va, item.proj.desc.r_total, m_tokens);
+                    }
                 } else {
                     try self.submitMat(rk, lay.wq_a, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.qr_va);
                     try self.submitMat(rk, lay.wkv, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.kv_va);
@@ -7438,9 +7519,13 @@ pub const Runner = struct {
                 if (lay.is_kv_source) {
                     const owner = lay.kv_source_slot.?;
                     const comp = lay.compressor.?;
-                    try self.submitMat(rk, comp.wkv, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_kv_tmp_va);
+                    if (!fitq2_comp_batched) {
+                        try self.submitMat(rk, comp.wkv, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_kv_tmp_va);
+                    }
                     if (ratio > 1) {
-                        try self.submitMat(rk, comp.wgate.?, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_gate_tmp_va);
+                        if (!fitq2_comp_batched) {
+                            try self.submitMat(rk, comp.wgate.?, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_gate_tmp_va);
+                        }
                         if (save_verify_comp and batch_slots_opt == null) {
                             const cp_elems = m_tokens * head_dim;
                             const saved = kv.verifyCompRow(ri, owner, 0);

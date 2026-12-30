@@ -70,6 +70,7 @@ pub const SubmitOpts = struct {
     skip_quant: bool = false,
     skip_unrot: bool = false,
     barrier: bool = true,
+    unrot_barrier: bool = true,
 };
 
 pub const Projection = struct {
@@ -120,25 +121,60 @@ pub const Projection = struct {
         }
 
         if (!sopts.skip_quant) {
-            const quant = abi.Hix2FitqQuantA8Blk128Args{
-                .x_va = x_va,
-                .sign_in_va = self.desc.sign_in_va,
-                .out_i8_va = scratch.activation.va,
-                .out_sc_va = scratch.scales.va,
-                .out_sum_va = scratch.sums.va,
-                .n_rows = tokens,
-                .k_cols = k,
-                .rot_in = self.desc.rot_in,
-                .x_stride = x_stride,
-                .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
-                ._pad = 0,
-            };
-            const lds: u32 = if (self.desc.rot_in > 1024) 16384 else 0;
-            try device.submitKernelEx(q, kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, lds, std.mem.asBytes(&quant), null, opts);
+            try self.submitQuant(device, q, kernels, scratch, x_va, x_stride, tokens, opts);
         }
-
         var mm_opts = opts;
         if (sopts.skip_quant and !sopts.barrier) mm_opts.barrier = false;
+        try self.submitMatmul(device, q, kernels, scratch, out_va, out_stride, tokens, mm_opts);
+        if (!sopts.skip_unrot and self.desc.rot_out > 1) {
+            var u_opts = opts;
+            if (!sopts.unrot_barrier) u_opts.barrier = false;
+            try self.submitUnrot(device, q, kernels, out_va, out_stride, tokens, u_opts);
+        }
+    }
+
+    pub fn submitQuant(
+        self: Projection,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernels: *const fitq.Fitq2Kernels,
+        scratch: Scratch,
+        x_va: u64,
+        x_stride: u32,
+        tokens: u32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const k = self.desc.k_cols;
+        const quant = abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_va,
+            .sign_in_va = self.desc.sign_in_va,
+            .out_i8_va = scratch.activation.va,
+            .out_sc_va = scratch.scales.va,
+            .out_sum_va = scratch.sums.va,
+            .n_rows = tokens,
+            .k_cols = k,
+            .rot_in = self.desc.rot_in,
+            .x_stride = x_stride,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+            ._pad = 0,
+        };
+        const lds: u32 = if (self.desc.rot_in > 1024) 16384 else 0;
+        try device.submitKernelEx(q, kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, lds, std.mem.asBytes(&quant), null, opts);
+    }
+
+    pub fn submitMatmul(
+        self: Projection,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernels: *const fitq.Fitq2Kernels,
+        scratch: Scratch,
+        out_va: u64,
+        out_stride: u32,
+        tokens: u32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const k = self.desc.k_cols;
+        const n = self.desc.r_total;
         const matmul = kernels.forCode(self.desc.code);
         if (tokens <= 4) {
             const use_sk4 = (k >= 512 and matmul.gemv_a8_cta_sk4.symbol_ptr != 0);
@@ -164,7 +200,7 @@ pub const Projection = struct {
                 0,
                 std.mem.asBytes(&gemv),
                 null,
-                mm_opts,
+                opts,
             );
         } else {
             const gemm = abi.Hix2FitqGemmA8Args{
@@ -184,23 +220,34 @@ pub const Projection = struct {
                 .split_k = 0,
             };
             const launch = self.prefill.launch(matmul, tokens, k, n);
-            try device.submitKernelEx(q, launch.kernel, launch.grid, launch.block, 0, std.mem.asBytes(&gemm), null, mm_opts);
+            try device.submitKernelEx(q, launch.kernel, launch.grid, launch.block, 0, std.mem.asBytes(&gemm), null, opts);
         }
+    }
 
-        if (!sopts.skip_unrot and self.desc.rot_out > 1) {
-            const unrot = abi.Hix2FitqUnrotOutArgs{
-                .y_va = out_va,
-                .out_signs_va = self.desc.out_signs_va,
-                .descs_va = 0,
-                .eids_va = 0,
-                .n_rows = tokens,
-                .n_cols = n,
-                .rot_out = self.desc.rot_out,
-                .out_stride = out_stride,
-                .expert_mod = 0,
-                .is_f32 = 0,
-            };
-            try device.submitKernelEx(q, kernels.unrot_out, .{ (n + 511) / 512, tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&unrot), null, opts);
-        }
+    pub fn submitUnrot(
+        self: Projection,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernels: *const fitq.Fitq2Kernels,
+        out_va: u64,
+        out_stride: u32,
+        tokens: u32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        if (self.desc.rot_out <= 1) return;
+        const n = self.desc.r_total;
+        const unrot = abi.Hix2FitqUnrotOutArgs{
+            .y_va = out_va,
+            .out_signs_va = self.desc.out_signs_va,
+            .descs_va = 0,
+            .eids_va = 0,
+            .n_rows = tokens,
+            .n_cols = n,
+            .rot_out = self.desc.rot_out,
+            .out_stride = out_stride,
+            .expert_mod = 0,
+            .is_f32 = 0,
+        };
+        try device.submitKernelEx(q, kernels.unrot_out, .{ (n + 511) / 512, tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&unrot), null, opts);
     }
 };

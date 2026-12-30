@@ -392,6 +392,9 @@ fn serveHttpWithModel(
 
     var srv_cfg = makeServerConfig(c, image_token_id);
     srv_cfg.pd_health_caps = buildPdHealthCaps(c, eng.backend().modelInfo().quant_format, null);
+    if (c.active_model_cfg.arch == .deepseek41) {
+        srv_cfg.accept_prompt_cache_key = true;
+    }
     var opt_sampler: ?telemetry.GpuTelemetrySampler = null;
     defer if (opt_sampler) |*s| s.deinit();
     if (c.run_test_server or c.run_serve) {
@@ -3358,7 +3361,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             fn log(cmn: CommonServeOpts, eng_ptr: *ds41_engine.DeepSeek41Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const steer_mode_s: []const u8 = if (eng_ptr.rn.steer) |*st| @tagName(st.plan.mode) else if (eng_ptr.rn.act_prog != null) "asp" else "off";
                 try w.print(
-                    "[hix2-serve] arch=deepseek41 model={s} quant={s} tp={d} layers={d} engram={s} mtp={s} kv={s} max_seq_len={d} chunk={d} max_seqs={d} host_embed={} offload_vram={d}MiB resident={d:.2}GiB steer={s}",
+                    "[hix2-serve] arch=deepseek41 model={s} quant={s} tp={d} layers={d} engram={s} mtp={s} kv={s} max_seq_len={d} chunk={d} max_seqs={d} host_cache={d}MiB host_embed={} offload_vram={d}MiB resident={d:.2}GiB steer={s}",
                     .{
                         cmn.served_model_name,
                         @tagName(eng_ptr.w.mc.quant_format),
@@ -3370,6 +3373,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                         eng_ptr.cfg.max_seq_len,
                         eng_ptr.cfg.max_chunk,
                         eng_ptr.slots.len,
+                        eng_ptr.host_prefix_cache.max_bytes / (1024 * 1024),
                         eng_ptr.w.host_embed,
                         eng_ptr.cfg.moe_offload_vram_mb,
                         @as(f64, @floatFromInt(eng_ptr.w.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),

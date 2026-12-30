@@ -24,9 +24,21 @@ const mla_kvstream = @import("mla_kvstream.zig");
 const mtp_mod = @import("mtp.zig");
 const ds41_weights = @import("weights.zig");
 const ds41_runner = @import("runner.zig");
+const qsa_kvstream = @import("../qwen4/qsa_kvstream.zig");
 
 const SPOTLIGHT_MLA_KV_FP16: u32 = 0;
 const SPOTLIGHT_MLA_KV_INT8_G32: u32 = 1;
+
+pub const DEFAULT_PREFIX_SNAPSHOT_MIN_TOKENS: usize = 256;
+pub const DEFAULT_PREFIX_CHECKPOINT_INTERVAL: usize = 4096;
+pub const DEFAULT_HOST_PREFIX_CACHE_CAP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub const DEFAULT_HOST_PREFIX_CACHE_RESERVE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+pub const MAX_PENDING_PREFIX_CHECKPOINTS: usize = 64;
+
+pub const MIXED_PREFILL_TARGET_MS: f64 = 150.0;
+pub const MIXED_PREFILL_MIN_CHUNK: u32 = 128;
+pub const MIXED_PREFILL_MAX_CHUNK: u32 = 512;
+pub const MIXED_PREFILL_CHUNK_ALIGN: u32 = 64;
 
 pub const max_batch_slots: usize = 64;
 
@@ -67,6 +79,620 @@ pub const EngineConfig = struct {
     steer_allow_hook_mismatch: bool = false,
     steer_vram_bytes: usize = 0,
     capture_resid_dir: ?[]const u8 = null,
+    host_prefix_cache_max_bytes: usize = 0, // 0 = auto from Linux MemAvailable (capped at 16 GiB)
+};
+
+pub fn autoHostPrefixCacheBudgetBytes(mem_avail: ?u64) usize {
+    const avail = mem_avail orelse return 0;
+    if (avail <= DEFAULT_HOST_PREFIX_CACHE_RESERVE_BYTES) return 0;
+    const usable = (avail - DEFAULT_HOST_PREFIX_CACHE_RESERVE_BYTES) / 4;
+    const capped = @min(usable, DEFAULT_HOST_PREFIX_CACHE_CAP_BYTES);
+    if (capped < 256 * 1024 * 1024) return 0;
+    return std.math.cast(usize, capped) orelse std.math.cast(usize, DEFAULT_HOST_PREFIX_CACHE_CAP_BYTES) orelse 0;
+}
+
+pub fn parseCgroupAvailable(limit_raw: []const u8, current_raw: []const u8) ?u64 {
+    const lim_s = std.mem.trim(u8, limit_raw, " \t\r\n");
+    if (std.mem.eql(u8, lim_s, "max")) return std.math.maxInt(u64);
+    const lim = std.fmt.parseInt(u64, lim_s, 10) catch return null;
+    if (lim >= (@as(u64, 1) << 60)) return std.math.maxInt(u64);
+    const cur_s = std.mem.trim(u8, current_raw, " \t\r\n");
+    const cur = std.fmt.parseInt(u64, cur_s, 10) catch return null;
+    return lim -| cur;
+}
+
+pub fn readLinuxCgroupFile(path_z: [*:0]const u8, out: []u8) ?[]const u8 {
+    if (comptime @import("builtin").os.tag != .linux) return null;
+    const rc = std.os.linux.open(path_z, .{ .ACCMODE = .RDONLY }, 0);
+    const s_rc: isize = @bitCast(rc);
+    if (s_rc < 0) return null;
+    const fd: std.os.linux.fd_t = @intCast(s_rc);
+    defer _ = std.os.linux.close(fd);
+    const r_rc = std.os.linux.read(fd, out.ptr, out.len);
+    const r_s: isize = @bitCast(r_rc);
+    if (r_s <= 0) return null;
+    return out[0..@intCast(r_s)];
+}
+
+pub fn readEffectiveLinuxMemAvailableBytes() ?u64 {
+    const host_avail = qsa_kvstream.readLinuxMemAvailableBytes() orelse return null;
+    if (comptime @import("builtin").os.tag != .linux) return host_avail;
+    var cg_buf: [1024]u8 = undefined;
+    const cg_txt = readLinuxCgroupFile("/proc/self/cgroup", &cg_buf) orelse return host_avail;
+    var v2_rel: ?[]const u8 = null;
+    var v1_rel: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, cg_txt, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "0::")) {
+            v2_rel = std.mem.trim(u8, line["0::".len..], " \t\r");
+        } else if (std.mem.indexOf(u8, line, ":memory:")) |idx| {
+            v1_rel = std.mem.trim(u8, line[idx + ":memory:".len ..], " \t\r");
+        }
+    }
+    const base_prefix: []const u8 = if (v2_rel != null) "/sys/fs/cgroup" else if (v1_rel != null) "/sys/fs/cgroup/memory" else return host_avail;
+    const rel_raw: []const u8 = v2_rel orelse v1_rel.?;
+    const lim_name: []const u8 = if (v2_rel != null) "/memory.max" else "/memory.limit_in_bytes";
+    const cur_name: []const u8 = if (v2_rel != null) "/memory.current" else "/memory.usage_in_bytes";
+    var cur_rel: []const u8 = rel_raw;
+    var eff: u64 = host_avail;
+    var path_lim_buf: [512]u8 = undefined;
+    var path_cur_buf: [512]u8 = undefined;
+    var lim_buf: [64]u8 = undefined;
+    var cur_buf: [64]u8 = undefined;
+    while (true) {
+        const clean_rel = if (std.mem.eql(u8, cur_rel, "/")) "" else cur_rel;
+        const lim_s = std.fmt.bufPrint(path_lim_buf[0 .. path_lim_buf.len - 1], "{s}{s}{s}", .{ base_prefix, clean_rel, lim_name }) catch return null;
+        path_lim_buf[lim_s.len] = 0;
+        const lim_path: [*:0]const u8 = @ptrCast(path_lim_buf[0..lim_s.len :0].ptr);
+        const cur_s = std.fmt.bufPrint(path_cur_buf[0 .. path_cur_buf.len - 1], "{s}{s}{s}", .{ base_prefix, clean_rel, cur_name }) catch return null;
+        path_cur_buf[cur_s.len] = 0;
+        const cur_path: [*:0]const u8 = @ptrCast(path_cur_buf[0..cur_s.len :0].ptr);
+        if (readLinuxCgroupFile(lim_path, &lim_buf)) |lim_txt| {
+            const cur_txt = readLinuxCgroupFile(cur_path, &cur_buf) orelse return null;
+            const cg_avail = parseCgroupAvailable(lim_txt, cur_txt) orelse return null;
+            eff = @min(eff, cg_avail);
+        }
+        if (clean_rel.len == 0) break;
+        if (std.mem.lastIndexOfScalar(u8, cur_rel, '/')) |slash| {
+            cur_rel = if (slash == 0) "/" else cur_rel[0..slash];
+        } else break;
+    }
+    return eff;
+}
+
+const WindowCheckpoint = struct {
+    pos: usize = 0,
+    n_ranks: usize = 0,
+    n_owners: usize = 0,
+    win_bytes: usize = 0,
+    part_bytes: usize = 0,
+    owner_has_partial: [16]bool = @splat(false),
+    win_data: [abi.HIX2_TP_MAX_WORLD][]u8 = @splat(&.{}),
+    part_kv_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
+    part_gate_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
+    total_bytes: usize = 0,
+
+    fn deinit(self: *WindowCheckpoint, allocator: std.mem.Allocator) void {
+        for (0..self.n_ranks) |ri| {
+            if (self.win_data[ri].len > 0) allocator.free(self.win_data[ri]);
+            for (0..self.n_owners) |oi| {
+                if (self.part_kv_data[ri][oi].len > 0) allocator.free(self.part_kv_data[ri][oi]);
+                if (self.part_gate_data[ri][oi].len > 0) allocator.free(self.part_gate_data[ri][oi]);
+            }
+        }
+        self.* = .{};
+    }
+
+    fn estimateBytes(kv: *const ds41_runner.KvState) usize {
+        const win_bytes: usize = @as(usize, kv.n_layers) * @as(usize, kv.window_cap) * @as(usize, kv.kv_stride_elems) * 2;
+        const part_bytes: usize = @as(usize, 2) * @as(usize, kv.kv_stride_elems) * 2;
+        const n_owners = @min(kv.n_owners, 16);
+        var per_rank: usize = win_bytes;
+        if (kv.n_ranks > 0) {
+            const rkv0 = &kv.ranks[0];
+            for (0..n_owners) |oi| {
+                if (rkv0.owner_ratios[oi] > 1 and rkv0.partial_kv_vas[oi] != 0 and rkv0.partial_gate_vas[oi] != 0) {
+                    per_rank +|= part_bytes *| 2;
+                }
+            }
+        }
+        return per_rank *| kv.n_ranks;
+    }
+
+    fn allocCopyD2H(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        rkv: *const ds41_runner.RankKvState,
+        va: u64,
+        nbytes: usize,
+    ) ![]u8 {
+        const buf = try allocator.alloc(u8, nbytes);
+        errdefer allocator.free(buf);
+        const off: usize = @intCast(va - rkv.arena.buf.va);
+        try device.copyD2H(buf, rkv.arena.buf, off);
+        return buf;
+    }
+
+    fn capture(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        kv: *const ds41_runner.KvState,
+        pos: usize,
+    ) !WindowCheckpoint {
+        var ckpt: WindowCheckpoint = .{
+            .pos = pos,
+            .n_ranks = kv.n_ranks,
+            .n_owners = @min(kv.n_owners, 16),
+        };
+        errdefer ckpt.deinit(allocator);
+        const win_bytes_u64 = @as(u64, kv.n_layers) * @as(u64, kv.window_cap) * @as(u64, kv.kv_stride_elems) * 2;
+        ckpt.win_bytes = std.math.cast(usize, win_bytes_u64) orelse return error.OutOfMemory;
+        const part_bytes_u64 = @as(u64, 2) * @as(u64, kv.kv_stride_elems) * 2;
+        ckpt.part_bytes = std.math.cast(usize, part_bytes_u64) orelse return error.OutOfMemory;
+        for (0..ckpt.n_ranks) |ri| {
+            const rkv = &kv.ranks[ri];
+            if (ckpt.win_bytes > 0 and rkv.window_va != 0) {
+                const buf = try allocCopyD2H(allocator, device, rkv, rkv.window_va, ckpt.win_bytes);
+                ckpt.win_data[ri] = buf;
+                ckpt.total_bytes += buf.len;
+            }
+            for (0..ckpt.n_owners) |oi| {
+                if (rkv.owner_ratios[oi] > 1 and rkv.partial_kv_vas[oi] != 0 and rkv.partial_gate_vas[oi] != 0 and ckpt.part_bytes > 0) {
+                    ckpt.owner_has_partial[oi] = true;
+                    const pkv = try allocCopyD2H(allocator, device, rkv, rkv.partial_kv_vas[oi], ckpt.part_bytes);
+                    ckpt.part_kv_data[ri][oi] = pkv;
+                    ckpt.total_bytes += pkv.len;
+
+                    const pg = try allocCopyD2H(allocator, device, rkv, rkv.partial_gate_vas[oi], ckpt.part_bytes);
+                    ckpt.part_gate_data[ri][oi] = pg;
+                    ckpt.total_bytes += pg.len;
+                }
+            }
+        }
+        return ckpt;
+    }
+
+    fn restore(
+        self: *const WindowCheckpoint,
+        device: hal.DeviceHAL,
+        kv: *const ds41_runner.KvState,
+    ) !void {
+        if (kv.n_ranks != self.n_ranks) return error.InvalidArgs;
+        for (0..self.n_ranks) |ri| {
+            const rkv = &kv.ranks[ri];
+            if (self.win_data[ri].len > 0 and rkv.window_va != 0) {
+                const off: usize = @intCast(rkv.window_va - rkv.arena.buf.va);
+                try device.copyH2D(rkv.arena.buf, off, self.win_data[ri]);
+            }
+            for (0..self.n_owners) |oi| {
+                if (!self.owner_has_partial[oi]) continue;
+                if (self.part_kv_data[ri][oi].len > 0 and rkv.partial_kv_vas[oi] != 0) {
+                    const pkv_off: usize = @intCast(rkv.partial_kv_vas[oi] - rkv.arena.buf.va);
+                    try device.copyH2D(rkv.arena.buf, pkv_off, self.part_kv_data[ri][oi]);
+                }
+                if (self.part_gate_data[ri][oi].len > 0 and rkv.partial_gate_vas[oi] != 0) {
+                    const pg_off: usize = @intCast(rkv.partial_gate_vas[oi] - rkv.arena.buf.va);
+                    try device.copyH2D(rkv.arena.buf, pg_off, self.part_gate_data[ri][oi]);
+                }
+            }
+        }
+    }
+};
+
+const HostPrefixSnapshot = struct {
+    pos: usize = 0,
+    tokens: []u32 = &.{},
+    ngram_history: []i32 = &.{},
+    steer_cache_salt: u128 = 0,
+    prompt_cache_key_hash: ?u64 = null,
+    last_used: u64 = 0,
+    n_ranks: usize = 0,
+    n_owners: usize = 0,
+    owner_ratios: [16]u32 = @splat(1),
+    main_kv_is_i8: bool = false,
+    main_kv_row_bytes: u32 = 1024,
+    idx_stride_elems: u32 = 128,
+    idx_sc_row_bytes: u32 = 4,
+    main_kv_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
+    main_kv_i8_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
+    main_kv_sc_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
+    index_k_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
+    index_k_i8_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
+    index_k_sc_data: [abi.HIX2_TP_MAX_WORLD][16][]u8 = @splat(@splat(&.{})),
+    head_win: WindowCheckpoint = .{},
+    ckpts: std.ArrayList(WindowCheckpoint) = .empty,
+    total_bytes: usize = 0,
+
+    fn deinit(self: *HostPrefixSnapshot, allocator: std.mem.Allocator) void {
+        if (self.tokens.len > 0) allocator.free(self.tokens);
+        if (self.ngram_history.len > 0) allocator.free(self.ngram_history);
+        for (0..self.n_ranks) |ri| {
+            for (0..self.n_owners) |oi| {
+                if (self.main_kv_data[ri][oi].len > 0) allocator.free(self.main_kv_data[ri][oi]);
+                if (self.main_kv_i8_data[ri][oi].len > 0) allocator.free(self.main_kv_i8_data[ri][oi]);
+                if (self.main_kv_sc_data[ri][oi].len > 0) allocator.free(self.main_kv_sc_data[ri][oi]);
+                if (self.index_k_data[ri][oi].len > 0) allocator.free(self.index_k_data[ri][oi]);
+                if (self.index_k_i8_data[ri][oi].len > 0) allocator.free(self.index_k_i8_data[ri][oi]);
+                if (self.index_k_sc_data[ri][oi].len > 0) allocator.free(self.index_k_sc_data[ri][oi]);
+            }
+        }
+        self.head_win.deinit(allocator);
+        for (self.ckpts.items) |*ck| ck.deinit(allocator);
+        self.ckpts.deinit(allocator);
+        self.* = .{};
+    }
+
+    fn estimateBytes(kv: *const ds41_runner.KvState, pos: usize, ngram_hist_len: usize) usize {
+        const n_owners = @min(kv.n_owners, 16);
+        const idx_sc_rb: usize = if (kv.is_metal) 2 else 4;
+        const kv_sc_rb: usize = @as(usize, kv.kv_stride_elems / 32) * 2;
+        var tot: usize = pos *| @sizeOf(u32);
+        tot +|= @min(pos, ngram_hist_len) *| @sizeOf(i32);
+        tot +|= WindowCheckpoint.estimateBytes(kv);
+        for (0..kv.n_ranks) |ri| {
+            const rkv = &kv.ranks[ri];
+            for (0..n_owners) |oi| {
+                const ratio: usize = @max(rkv.owner_ratios[oi], 1);
+                const n_rows: usize = pos / ratio;
+                if (n_rows == 0) continue;
+                if (rkv.main_kv_vas[oi] != 0) tot +|= n_rows *| @as(usize, rkv.main_kv_row_bytes);
+                if (rkv.main_kv_i8_vas[oi] != 0) tot +|= n_rows *| @as(usize, kv.kv_stride_elems);
+                if (rkv.main_kv_sc_vas[oi] != 0) tot +|= n_rows *| kv_sc_rb;
+                if (rkv.index_k_vas[oi] != 0) tot +|= n_rows *| @as(usize, kv.idx_stride_elems) *| 2;
+                if (rkv.index_k_i8_vas[oi] != 0) tot +|= n_rows *| @as(usize, kv.idx_stride_elems);
+                if (rkv.index_k_sc_vas[oi] != 0) tot +|= n_rows *| idx_sc_rb;
+            }
+        }
+        return tot;
+    }
+
+    fn captureFromSlot(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        kv: *const ds41_runner.KvState,
+        tokens: []const u32,
+        ngram_hist: []const i32,
+        steer_cache_salt: u128,
+        prompt_cache_key_hash: ?u64,
+        last_used: u64,
+        pending_ckpts: *std.ArrayList(WindowCheckpoint),
+    ) !HostPrefixSnapshot {
+        const pos = tokens.len;
+        const n_owners = @min(kv.n_owners, 16);
+        const idx_sc_rb: u32 = if (kv.is_metal) 2 else 4;
+        var snap: HostPrefixSnapshot = .{
+            .pos = pos,
+            .steer_cache_salt = steer_cache_salt,
+            .prompt_cache_key_hash = prompt_cache_key_hash,
+            .last_used = last_used,
+            .n_ranks = kv.n_ranks,
+            .n_owners = n_owners,
+            .owner_ratios = kv.owner_ratios,
+            .main_kv_is_i8 = kv.main_kv_is_i8,
+            .main_kv_row_bytes = kv.main_kv_row_bytes,
+            .idx_stride_elems = kv.idx_stride_elems,
+            .idx_sc_row_bytes = idx_sc_rb,
+        };
+        errdefer snap.deinit(allocator);
+
+        snap.tokens = try allocator.dupe(u32, tokens);
+        snap.total_bytes += snap.tokens.len * @sizeOf(u32);
+        const ng_len = @min(pos, ngram_hist.len);
+        if (ng_len > 0) {
+            snap.ngram_history = try allocator.dupe(i32, ngram_hist[0..ng_len]);
+            snap.total_bytes += snap.ngram_history.len * @sizeOf(i32);
+        }
+
+        snap.head_win = try WindowCheckpoint.capture(allocator, device, kv, pos);
+        snap.total_bytes += snap.head_win.total_bytes;
+
+        const kv_sc_rb: usize = @as(usize, kv.kv_stride_elems / 32) * 2;
+        for (0..kv.n_ranks) |ri| {
+            const rkv = &kv.ranks[ri];
+            for (0..n_owners) |oi| {
+                const ratio: usize = @max(rkv.owner_ratios[oi], 1);
+                const n_rows: usize = pos / ratio;
+                if (n_rows == 0) continue;
+
+                const main_bytes = n_rows * @as(usize, rkv.main_kv_row_bytes);
+                if (rkv.main_kv_vas[oi] != 0 and main_bytes > 0) {
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.main_kv_vas[oi], main_bytes);
+                    snap.main_kv_data[ri][oi] = b;
+                    snap.total_bytes += b.len;
+                }
+                const main_i8_bytes = n_rows * @as(usize, kv.kv_stride_elems);
+                if (rkv.main_kv_i8_vas[oi] != 0 and main_i8_bytes > 0) {
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.main_kv_i8_vas[oi], main_i8_bytes);
+                    snap.main_kv_i8_data[ri][oi] = b;
+                    snap.total_bytes += b.len;
+                }
+                const main_sc_bytes = n_rows * kv_sc_rb;
+                if (rkv.main_kv_sc_vas[oi] != 0 and main_sc_bytes > 0) {
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.main_kv_sc_vas[oi], main_sc_bytes);
+                    snap.main_kv_sc_data[ri][oi] = b;
+                    snap.total_bytes += b.len;
+                }
+                const idx_bytes = n_rows * @as(usize, kv.idx_stride_elems) * 2;
+                if (rkv.index_k_vas[oi] != 0 and idx_bytes > 0) {
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.index_k_vas[oi], idx_bytes);
+                    snap.index_k_data[ri][oi] = b;
+                    snap.total_bytes += b.len;
+                }
+                const idx_i8_bytes = n_rows * @as(usize, kv.idx_stride_elems);
+                if (rkv.index_k_i8_vas[oi] != 0 and idx_i8_bytes > 0) {
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.index_k_i8_vas[oi], idx_i8_bytes);
+                    snap.index_k_i8_data[ri][oi] = b;
+                    snap.total_bytes += b.len;
+                }
+                const idx_sc_bytes = n_rows * @as(usize, idx_sc_rb);
+                if (rkv.index_k_sc_vas[oi] != 0 and idx_sc_bytes > 0) {
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.index_k_sc_vas[oi], idx_sc_bytes);
+                    snap.index_k_sc_data[ri][oi] = b;
+                    snap.total_bytes += b.len;
+                }
+            }
+        }
+
+        // Pre-reserve before transferring ownership so an allocation failure leaves
+        // `pending_ckpts` completely intact without double-freeing transferred buffers.
+        try snap.ckpts.ensureTotalCapacity(allocator, pending_ckpts.items.len);
+        for (pending_ckpts.items) |*ck| {
+            if (ck.pos > 0 and ck.pos < pos and ck.n_ranks == kv.n_ranks) {
+                snap.total_bytes += ck.total_bytes;
+                snap.ckpts.appendAssumeCapacity(ck.*);
+            } else {
+                ck.deinit(allocator);
+            }
+        }
+        pending_ckpts.clearRetainingCapacity();
+        return snap;
+    }
+
+    fn restoreIntoSlot(
+        self: *const HostPrefixSnapshot,
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        kv: *const ds41_runner.KvState,
+        ngram: *engram_mod.NgramHashState,
+        ckpt_idx: ?usize,
+    ) !usize {
+        if (kv.n_ranks != self.n_ranks or kv.main_kv_is_i8 != self.main_kv_is_i8 or
+            kv.main_kv_row_bytes != self.main_kv_row_bytes or kv.idx_stride_elems != self.idx_stride_elems)
+        {
+            return error.InvalidArgs;
+        }
+        const win_src: *const WindowCheckpoint = if (ckpt_idx) |ci| &self.ckpts.items[ci] else &self.head_win;
+        const hit_pos = win_src.pos;
+        const kv_sc_rb: usize = @as(usize, kv.kv_stride_elems / 32) * 2;
+        for (0..self.n_ranks) |ri| {
+            const rkv = &kv.ranks[ri];
+            for (0..self.n_owners) |oi| {
+                const ratio: usize = @max(self.owner_ratios[oi], 1);
+                const n_rows: usize = hit_pos / ratio;
+                if (n_rows == 0) continue;
+
+                const main_bytes = n_rows * @as(usize, self.main_kv_row_bytes);
+                if (self.main_kv_data[ri][oi].len >= main_bytes and rkv.main_kv_vas[oi] != 0) {
+                    const off: usize = @intCast(rkv.main_kv_vas[oi] - rkv.arena.buf.va);
+                    try device.copyH2D(rkv.arena.buf, off, self.main_kv_data[ri][oi][0..main_bytes]);
+                }
+                const main_i8_bytes = n_rows * @as(usize, kv.kv_stride_elems);
+                if (self.main_kv_i8_data[ri][oi].len >= main_i8_bytes and rkv.main_kv_i8_vas[oi] != 0) {
+                    const off: usize = @intCast(rkv.main_kv_i8_vas[oi] - rkv.arena.buf.va);
+                    try device.copyH2D(rkv.arena.buf, off, self.main_kv_i8_data[ri][oi][0..main_i8_bytes]);
+                }
+                const main_sc_bytes = n_rows * kv_sc_rb;
+                if (self.main_kv_sc_data[ri][oi].len >= main_sc_bytes and rkv.main_kv_sc_vas[oi] != 0) {
+                    const off: usize = @intCast(rkv.main_kv_sc_vas[oi] - rkv.arena.buf.va);
+                    try device.copyH2D(rkv.arena.buf, off, self.main_kv_sc_data[ri][oi][0..main_sc_bytes]);
+                }
+                const idx_bytes = n_rows * @as(usize, self.idx_stride_elems) * 2;
+                if (self.index_k_data[ri][oi].len >= idx_bytes and rkv.index_k_vas[oi] != 0) {
+                    const off: usize = @intCast(rkv.index_k_vas[oi] - rkv.arena.buf.va);
+                    try device.copyH2D(rkv.arena.buf, off, self.index_k_data[ri][oi][0..idx_bytes]);
+                }
+                const idx_i8_bytes = n_rows * @as(usize, self.idx_stride_elems);
+                if (self.index_k_i8_data[ri][oi].len >= idx_i8_bytes and rkv.index_k_i8_vas[oi] != 0) {
+                    const off: usize = @intCast(rkv.index_k_i8_vas[oi] - rkv.arena.buf.va);
+                    try device.copyH2D(rkv.arena.buf, off, self.index_k_i8_data[ri][oi][0..idx_i8_bytes]);
+                }
+                const idx_sc_bytes = n_rows * @as(usize, self.idx_sc_row_bytes);
+                if (self.index_k_sc_data[ri][oi].len >= idx_sc_bytes and rkv.index_k_sc_vas[oi] != 0) {
+                    const off: usize = @intCast(rkv.index_k_sc_vas[oi] - rkv.arena.buf.va);
+                    try device.copyH2D(rkv.arena.buf, off, self.index_k_sc_data[ri][oi][0..idx_sc_bytes]);
+                }
+            }
+        }
+        try win_src.restore(device, kv);
+        ngram.history.clearRetainingCapacity();
+        const ng_len = @min(hit_pos, self.ngram_history.len);
+        if (ng_len > 0) {
+            try ngram.history.appendSlice(allocator, self.ngram_history[0..ng_len]);
+        }
+        return hit_pos;
+    }
+};
+
+const HostPrefixMatch = struct {
+    entry_idx: usize,
+    ckpt_idx: ?usize,
+    hit_len: usize,
+    key_match: bool,
+    last_used: u64,
+};
+
+const HostPrefixCache = struct {
+    entries: std.ArrayList(HostPrefixSnapshot) = .empty,
+    used_bytes: usize = 0,
+    pending_ckpt_bytes: usize = 0,
+    max_bytes: usize = 0,
+    min_tokens: usize = DEFAULT_PREFIX_SNAPSHOT_MIN_TOKENS,
+    ckpt_interval: usize = DEFAULT_PREFIX_CHECKPOINT_INTERVAL,
+
+    fn deinit(self: *HostPrefixCache, allocator: std.mem.Allocator) void {
+        self.clear(allocator);
+        self.entries.deinit(allocator);
+    }
+
+    fn clear(self: *HostPrefixCache, allocator: std.mem.Allocator) void {
+        for (self.entries.items) |*e| e.deinit(allocator);
+        self.entries.clearRetainingCapacity();
+        self.used_bytes = 0;
+    }
+
+    fn hasExact(self: *const HostPrefixCache, tokens: []const u32, salt: u128) bool {
+        for (self.entries.items) |*e| {
+            if (e.steer_cache_salt == salt and e.pos == tokens.len and std.mem.eql(u32, e.tokens, tokens)) return true;
+        }
+        return false;
+    }
+
+    fn findBestMatch(
+        self: *const HostPrefixCache,
+        prompt: []const u32,
+        salt: u128,
+        key_hash: ?u64,
+    ) ?HostPrefixMatch {
+        if (prompt.len <= 1 or self.entries.items.len == 0) return null;
+        const max_usable = prompt.len - 1;
+        var best: ?HostPrefixMatch = null;
+        for (self.entries.items, 0..) |*e, ei| {
+            if (e.steer_cache_salt != salt) continue;
+            const cp = DeepSeek41Engine.commonPrefix(e.tokens, prompt);
+            if (cp == 0) continue;
+            const usable_cp = @min(cp, max_usable);
+            const km = (key_hash != null and e.prompt_cache_key_hash != null and key_hash.? == e.prompt_cache_key_hash.?);
+
+            var cand_len: usize = 0;
+            var cand_ck: ?usize = null;
+            if (e.pos <= max_usable and cp == e.pos) {
+                cand_len = e.pos;
+                cand_ck = null;
+            } else {
+                for (e.ckpts.items, 0..) |*ck, ci| {
+                    if (ck.pos > 0 and ck.pos <= usable_cp and ck.pos > cand_len) {
+                        cand_len = ck.pos;
+                        cand_ck = ci;
+                    }
+                }
+            }
+            if (cand_len == 0) continue;
+            const cand: HostPrefixMatch = .{
+                .entry_idx = ei,
+                .ckpt_idx = cand_ck,
+                .hit_len = cand_len,
+                .key_match = km,
+                .last_used = e.last_used,
+            };
+            if (best == null or
+                cand.hit_len > best.?.hit_len or
+                (cand.hit_len == best.?.hit_len and cand.key_match and !best.?.key_match) or
+                (cand.hit_len == best.?.hit_len and cand.key_match == best.?.key_match and cand.last_used > best.?.last_used))
+            {
+                best = cand;
+            }
+        }
+        return best;
+    }
+
+    fn evictOneLru(self: *HostPrefixCache, allocator: std.mem.Allocator, pinned_idx: ?*usize) bool {
+        var victim: ?usize = null;
+        var best_lru: u64 = std.math.maxInt(u64);
+        for (self.entries.items, 0..) |*e, ei| {
+            if (pinned_idx) |pi| {
+                if (ei == pi.*) continue;
+            }
+            if (e.last_used < best_lru) {
+                best_lru = e.last_used;
+                victim = ei;
+            }
+        }
+        const vi = victim orelse return false;
+        self.used_bytes -= self.entries.items[vi].total_bytes;
+        self.entries.items[vi].deinit(allocator);
+        _ = self.entries.orderedRemove(vi);
+        if (pinned_idx) |pi| {
+            if (vi < pi.*) pi.* -= 1;
+        }
+        return true;
+    }
+
+    fn reservePendingCheckpointBytes(
+        self: *HostPrefixCache,
+        allocator: std.mem.Allocator,
+        est_bytes: usize,
+        slot_pending: *std.ArrayList(WindowCheckpoint),
+    ) bool {
+        if (self.max_bytes == 0 or est_bytes == 0 or est_bytes > self.max_bytes) return false;
+        while (self.used_bytes +| self.pending_ckpt_bytes +| est_bytes > self.max_bytes) {
+            if (self.evictOneLru(allocator, null)) continue;
+            if (slot_pending.items.len > 0) {
+                var old = slot_pending.orderedRemove(0);
+                self.pending_ckpt_bytes -|= old.total_bytes;
+                old.deinit(allocator);
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    fn insert(
+        self: *HostPrefixCache,
+        allocator: std.mem.Allocator,
+        snap_in: HostPrefixSnapshot,
+        pinned_idx: ?*usize,
+    ) !void {
+        var snap = snap_in;
+        if (self.max_bytes == 0 or snap.total_bytes > self.max_bytes) {
+            snap.deinit(allocator);
+            return;
+        }
+        for (self.entries.items) |*e| {
+            if (e.steer_cache_salt == snap.steer_cache_salt and e.pos == snap.pos and std.mem.eql(u32, e.tokens, snap.tokens)) {
+                e.last_used = @max(e.last_used, snap.last_used);
+                if (snap.prompt_cache_key_hash != null) e.prompt_cache_key_hash = snap.prompt_cache_key_hash;
+                if (snap.ckpts.items.len > e.ckpts.items.len) {
+                    const old_used = e.total_bytes;
+                    for (e.ckpts.items) |*ck| {
+                        e.total_bytes -= ck.total_bytes;
+                        ck.deinit(allocator);
+                    }
+                    e.ckpts.clearRetainingCapacity();
+                    for (snap.ckpts.items) |ck| {
+                        if (self.used_bytes - old_used +| self.pending_ckpt_bytes +| e.total_bytes +| ck.total_bytes > self.max_bytes) {
+                            var tmp = ck;
+                            tmp.deinit(allocator);
+                            continue;
+                        }
+                        e.total_bytes += ck.total_bytes;
+                        e.ckpts.append(allocator, ck) catch {
+                            e.total_bytes -= ck.total_bytes;
+                            var tmp = ck;
+                            tmp.deinit(allocator);
+                            break;
+                        };
+                    }
+                    snap.ckpts.clearRetainingCapacity();
+                    self.used_bytes = self.used_bytes - old_used + e.total_bytes;
+                }
+                snap.deinit(allocator);
+                return;
+            }
+        }
+        while (self.used_bytes +| self.pending_ckpt_bytes +| snap.total_bytes > self.max_bytes and self.entries.items.len > 0) {
+            if (!self.evictOneLru(allocator, pinned_idx)) break;
+        }
+        if (self.used_bytes +| self.pending_ckpt_bytes +| snap.total_bytes > self.max_bytes) {
+            snap.deinit(allocator);
+            return;
+        }
+        self.entries.append(allocator, snap) catch |err| {
+            snap.deinit(allocator);
+            return err;
+        };
+        self.used_bytes += snap.total_bytes;
+    }
 };
 
 pub const SpotlightMlaKernels = struct {
@@ -134,6 +760,8 @@ const Slot = struct {
     draft_prng_state: u64 = 0x9e3779b97f4a7c15,
     last_used: u64 = 0,
     steer_cache_salt: u128 = 0,
+    mtp_window_valid_from: usize = 0,
+    pending_ckpts: std.ArrayList(WindowCheckpoint) = .empty,
 };
 
 pub const DeepSeek41Engine = struct {
@@ -173,6 +801,8 @@ pub const DeepSeek41Engine = struct {
     total_mtp_verify_steps: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
+    host_prefix_cache: HostPrefixCache = .{},
+    prefill_ms_per_tok_ema: f64 = 0.0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -546,6 +1176,9 @@ pub const DeepSeek41Engine = struct {
             .spec_prior = .{},
             .disk_paths = disk_paths,
             .slots = slots,
+            .host_prefix_cache = .{
+                .max_bytes = if (eff_kv_ring > 0) 0 else if (cfg.host_prefix_cache_max_bytes > 0) cfg.host_prefix_cache_max_bytes else autoHostPrefixCacheBudgetBytes(readEffectiveLinuxMemAvailableBytes()),
+            },
         };
         if (backend_kind != .metal and backend_kind != .cpu) {
             eng.loadSpotlightKernels(io, hsaco_dir) catch {
@@ -609,6 +1242,8 @@ pub const DeepSeek41Engine = struct {
         self.waiting.deinit(self.allocator);
         self.deltas.deinit(self.allocator);
         for (self.slots) |*sl| {
+            for (sl.pending_ckpts.items) |*ck| ck.deinit(self.allocator);
+            sl.pending_ckpts.deinit(self.allocator);
             for (&sl.mtp_kv_peers) |*pk| {
                 if (pk.*) |*mk| mk.deinit(self.device);
             }
@@ -618,6 +1253,7 @@ pub const DeepSeek41Engine = struct {
             sl.kv.deinit(self.device);
         }
         self.allocator.free(self.slots);
+        self.host_prefix_cache.deinit(self.allocator);
         self.verify_scratch.deinit(self.allocator);
         if (self.draft_logits_host.len > 0) self.allocator.free(self.draft_logits_host);
         if (self.verify_logits_host.len > 0) self.allocator.free(self.verify_logits_host);
@@ -674,6 +1310,8 @@ pub const DeepSeek41Engine = struct {
                 sl.in_use = false;
                 sl.pending_first_tok = null;
                 sl.processed_pos = 0; // Invalidate prefix cache when cancelled mid-flight
+                sl.mtp_window_valid_from = 0;
+                self.clearSlotPendingCkpts(sl);
                 sl.ngram.reset();
                 if (sl.mtp_kv) |*mk| mk.reset();
                 for (&sl.mtp_kv_peers) |*pk| {
@@ -710,14 +1348,121 @@ pub const DeepSeek41Engine = struct {
         return if (s == 0) 1 else s;
     }
 
+    fn clearSlotPendingCkpts(self: *DeepSeek41Engine, sl: *Slot) void {
+        for (sl.pending_ckpts.items) |*ck| {
+            self.host_prefix_cache.pending_ckpt_bytes -|= ck.total_bytes;
+            ck.deinit(self.allocator);
+        }
+        sl.pending_ckpts.clearRetainingCapacity();
+    }
+
+    fn resetSlotMtpKv(sl: *Slot) void {
+        if (sl.mtp_kv) |*mk| mk.reset();
+        for (&sl.mtp_kv_peers) |*pk| {
+            if (pk.*) |*mk| mk.reset();
+        }
+    }
+
+    fn maybeSnapshotSlot(self: *DeepSeek41Engine, sl: *Slot, pinned_idx: ?*usize) void {
+        if (self.host_prefix_cache.max_bytes == 0 or sl.kv.kv_ring_active) return;
+        const pos = sl.processed_pos;
+        if (pos < self.host_prefix_cache.min_tokens or pos > sl.history.items.len) return;
+        const toks = sl.history.items[0..pos];
+        if (self.host_prefix_cache.hasExact(toks, sl.steer_cache_salt)) {
+            self.clearSlotPendingCkpts(sl);
+            return;
+        }
+        var moved_pending_bytes: usize = 0;
+        for (sl.pending_ckpts.items) |*ck| moved_pending_bytes +|= ck.total_bytes;
+        // Preflight exact snapshot bytes and make room via LRU eviction BEFORE allocating
+        // or issuing any D2H KV copies so oversized snapshots never spike host memory.
+        const est_snap_bytes = HostPrefixSnapshot.estimateBytes(&sl.kv, pos, sl.ngram.history.items.len);
+        const need_total = est_snap_bytes +| moved_pending_bytes;
+        if (est_snap_bytes == 0 or need_total > self.host_prefix_cache.max_bytes) {
+            self.clearSlotPendingCkpts(sl);
+            return;
+        }
+        while (self.host_prefix_cache.used_bytes +| self.host_prefix_cache.pending_ckpt_bytes +| est_snap_bytes > self.host_prefix_cache.max_bytes) {
+            if (!self.host_prefix_cache.evictOneLru(self.allocator, pinned_idx)) {
+                self.clearSlotPendingCkpts(sl);
+                return;
+            }
+        }
+        const snap = HostPrefixSnapshot.captureFromSlot(
+            self.allocator,
+            self.device,
+            &sl.kv,
+            toks,
+            sl.ngram.history.items,
+            sl.steer_cache_salt,
+            sl.sampling.prompt_cache_key_hash,
+            sl.last_used,
+            &sl.pending_ckpts,
+        ) catch return;
+        // Ownership of `sl.pending_ckpts` transferred into `snap`; debit pending before `insert()` charges `used_bytes`.
+        self.host_prefix_cache.pending_ckpt_bytes -|= moved_pending_bytes;
+        self.host_prefix_cache.insert(self.allocator, snap, pinned_idx) catch {};
+    }
+
+    pub fn computeAdaptivePrefillChunk(
+        rem: usize,
+        max_chunk: u32,
+        has_ready_decode: bool,
+        ms_per_tok_ema: f64,
+        target_ms: f64,
+    ) usize {
+        return computeAdaptivePrefillChunkEx(rem, max_chunk, has_ready_decode, ms_per_tok_ema, target_ms, MIXED_PREFILL_MIN_CHUNK);
+    }
+
+    pub fn computeAdaptivePrefillChunkEx(
+        rem: usize,
+        max_chunk: u32,
+        has_ready_decode: bool,
+        ms_per_tok_ema: f64,
+        target_ms: f64,
+        min_chunk: u32,
+    ) usize {
+        if (rem == 0) return 0;
+        const max_c: usize = @max(@as(usize, 1), max_chunk);
+        if (!has_ready_decode) return @min(rem, max_c);
+        const ceil_c: usize = @min(max_c, @as(usize, MIXED_PREFILL_MAX_CHUNK));
+        const floor_c: usize = @min(ceil_c, @as(usize, min_chunk));
+        if (ms_per_tok_ema <= 0.0) return @min(rem, @min(ceil_c, @as(usize, 256)));
+        const raw_f = target_ms / ms_per_tok_ema;
+        if (raw_f <= @as(f64, @floatFromInt(floor_c))) return @min(rem, floor_c);
+        const raw: usize = @intFromFloat(@min(raw_f, @as(f64, @floatFromInt(ceil_c))));
+        const aligned = (raw / MIXED_PREFILL_CHUNK_ALIGN) * MIXED_PREFILL_CHUNK_ALIGN;
+        return @min(rem, std.math.clamp(aligned, floor_c, ceil_c));
+    }
+
+    pub fn updatePrefillMsPerTokEma(prev_ema: f64, elapsed_ns: i96, chunk_tokens: usize) f64 {
+        if (chunk_tokens < 32 or elapsed_ns <= 0) return prev_ema;
+        const sample = (@as(f64, @floatFromInt(elapsed_ns)) / 1.0e6) / @as(f64, @floatFromInt(chunk_tokens));
+        if (prev_ema <= 0.0) return sample;
+        return 0.7 * prev_ema + 0.3 * sample;
+    }
+
+    pub fn alignChunkToCheckpoint(start_pos: usize, chunk: usize, ckpt_interval: usize) usize {
+        if (chunk == 0 or ckpt_interval == 0) return chunk;
+        const next_boundary = ((start_pos / ckpt_interval) + 1) * ckpt_interval;
+        if (start_pos < next_boundary and start_pos + chunk > next_boundary) {
+            return next_boundary - start_pos;
+        }
+        return chunk;
+    }
+
+    fn hasReadyDecode(self: *const DeepSeek41Engine) bool {
+        for (self.slots) |*sl| {
+            if (slotReadyToDecode(sl)) return true;
+        }
+        return false;
+    }
+
     fn admitWaiting(self: *DeepSeek41Engine) !void {
         while (self.waiting.items.len > 0) {
             const wr0 = self.waiting.items[0];
             const wr_salt = self.effectiveSteerCacheSalt(wr0.sampling.steer_alpha);
-            // Exact-continuation prefix hit: an idle slot whose `processed_pos` tokens
-            // match `wr0.prompt_tokens[0..processed_pos]` exactly (leaving at least 1
-            // uncached prompt token so forwardStep computes the next logits) and whose
-            // steering cache salt matches identically.
+            // Candidate A: zero-copy exact-continuation hit on an idle VRAM slot.
             var hit_slot: ?*Slot = null;
             var hit_len: usize = 0;
             if (self.rn.resid_capture == null) {
@@ -734,7 +1479,15 @@ pub const DeepSeek41Engine = struct {
                 }
             }
 
-            var tgt: ?*Slot = hit_slot;
+            // Candidate B: host-RAM LRU snapshot (exact or divergent-suffix checkpoint)
+            // enabling concurrent multi-slot sharing and multi-session warm reuse.
+            const snap_match = if (self.host_prefix_cache.max_bytes > 0)
+                self.host_prefix_cache.findBestMatch(wr0.prompt_tokens, wr_salt, wr0.sampling.prompt_cache_key_hash)
+            else
+                null;
+            const use_snap = (snap_match != null and snap_match.?.hit_len > hit_len);
+
+            var tgt: ?*Slot = if (use_snap) null else hit_slot;
             if (tgt == null) {
                 var best_lru: u64 = std.math.maxInt(u64);
                 for (self.slots) |*sl| {
@@ -749,6 +1502,15 @@ pub const DeepSeek41Engine = struct {
             const sl = tgt orelse break;
             const wr = self.waiting.orderedRemove(0);
             defer self.allocator.free(wr.prompt_tokens);
+
+            // Preserve any un-snapshotted evicted prefix (e.g. prompt + generated reply for multi-turn chat)
+            // without evicting or invalidating the host snapshot index we are about to restore.
+            var pinned_entry_idx: usize = if (use_snap) snap_match.?.entry_idx else 0;
+            if (use_snap or hit_slot != sl) {
+                const pinned_ptr: ?*usize = if (use_snap) &pinned_entry_idx else null;
+                self.maybeSnapshotSlot(sl, pinned_ptr);
+            }
+            self.clearSlotPendingCkpts(sl);
 
             sl.in_use = true;
             sl.req_id = wr.req_id;
@@ -779,19 +1541,34 @@ pub const DeepSeek41Engine = struct {
             sl.last_used = self.tick;
 
             sl.steer_cache_salt = wr_salt;
-            if (hit_slot == sl and hit_len > 0) {
+            resetSlotMtpKv(sl);
+            if (!use_snap and hit_slot == sl and hit_len > 0) {
                 sl.cached_prompt_tokens = hit_len;
+                sl.mtp_window_valid_from = hit_len;
                 sl.ngram.truncate(hit_len);
                 self.total_radix_hits += 1;
                 self.total_prefill_tokens_saved += hit_len;
+            } else if (use_snap) {
+                const sm = snap_match.?;
+                const snap_entry = &self.host_prefix_cache.entries.items[pinned_entry_idx];
+                snap_entry.last_used = self.tick;
+                if (snap_entry.restoreIntoSlot(self.allocator, self.device, &sl.kv, &sl.ngram, sm.ckpt_idx)) |restored_pos| {
+                    sl.processed_pos = restored_pos;
+                    sl.cached_prompt_tokens = restored_pos;
+                    sl.mtp_window_valid_from = restored_pos;
+                    self.total_radix_hits += 1;
+                    self.total_prefill_tokens_saved += restored_pos;
+                } else |_| {
+                    sl.processed_pos = 0;
+                    sl.cached_prompt_tokens = 0;
+                    sl.mtp_window_valid_from = 0;
+                    sl.ngram.reset();
+                }
             } else {
                 sl.processed_pos = 0;
                 sl.cached_prompt_tokens = 0;
+                sl.mtp_window_valid_from = 0;
                 sl.ngram.reset();
-                if (sl.mtp_kv) |*mk| mk.reset();
-                for (&sl.mtp_kv_peers) |*pk| {
-                    if (pk.*) |*mk| mk.reset();
-                }
             }
             sl.history.clearRetainingCapacity();
             try sl.history.appendSlice(self.allocator, wr.prompt_tokens);
@@ -890,10 +1667,16 @@ pub const DeepSeek41Engine = struct {
         return sl.in_use and sl.processed_pos >= sl.orig_prompt_len and sl.processed_pos < sl.history.items.len;
     }
 
+    fn slotMtpWindowReady(sl: *const Slot, mk: *const mtp_mod.MtpKvState) bool {
+        if (!mk.has_seeded) return false;
+        if (sl.mtp_window_valid_from == 0) return true;
+        return sl.processed_pos >= sl.mtp_window_valid_from +| mk.window_cap;
+    }
+
     fn slotWillMtpVerify(self: *const DeepSeek41Engine, sl: *const Slot, active_dec: u32) bool {
         const mr = if (self.mtp_rt) |*m| m else return false;
         const mk = if (sl.mtp_kv) |*m| m else return false;
-        if (!mk.has_seeded) return false;
+        if (!slotMtpWindowReady(sl, mk)) return false;
         const p_pos = sl.processed_pos;
         const rem_gen: usize = if (sl.sampling.max_tokens > 0)
             (sl.sampling.max_tokens -| sl.generated_count)
@@ -926,7 +1709,7 @@ pub const DeepSeek41Engine = struct {
 
             if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {
-                    if (mk.has_seeded) {
+                    if (slotMtpWindowReady(sl, mk)) {
                         const rem_gen: usize = if (sl.sampling.max_tokens > 0)
                             (sl.sampling.max_tokens -| sl.generated_count)
                         else
@@ -1084,8 +1867,8 @@ pub const DeepSeek41Engine = struct {
                         continue;
                     }
                     if (self.mtp_rt != null and self.cfg.mtp_steps == .auto) {
-                        if (sl2.mtp_kv) |mk2| {
-                            if (mk2.has_seeded) _ = sl2.spec_sched.stepSelectK(active_dec);
+                        if (sl2.mtp_kv) |*mk2| {
+                            if (slotMtpWindowReady(sl2, mk2)) _ = sl2.spec_sched.stepSelectK(active_dec);
                         }
                     }
                     batch_idxs[batch_len] = idx2;
@@ -1166,6 +1949,23 @@ pub const DeepSeek41Engine = struct {
         return first_skipped_ready orelse ((last_batched_idx + 1) % n);
     }
 
+    pub fn effectiveCkptInterval(orig_prompt_len: usize, base_interval: usize) usize {
+        if (base_interval == 0) return 0;
+        if (orig_prompt_len <= 131_072) return @min(base_interval, @as(usize, 2048));
+        return base_interval;
+    }
+
+    pub fn hasColdMoeExperts(w: *const ds41_weights.DeepSeek41Weights) bool {
+        if (w.has_offloaded_moe) return true;
+        for (w.layers) |lay| {
+            switch (lay.experts) {
+                .fitq2 => |b| if (b.cold_pages_va != 0) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     fn stepPrefillTurn(self: *DeepSeek41Engine) !bool {
         const n = self.slots.len;
         for (0..n) |off| {
@@ -1173,12 +1973,41 @@ pub const DeepSeek41Engine = struct {
             const sl = &self.slots[idx];
             if (!sl.in_use or sl.processed_pos >= sl.orig_prompt_len) continue;
             const rem = sl.orig_prompt_len - sl.processed_pos;
-            const chunk = @min(rem, self.cfg.max_chunk);
+            const has_dec = self.hasReadyDecode();
+            // On RAM-offloaded MoE (FITQ2/HI2/TrellisMX) with actual cold experts in RAM, every
+            // prefill chunk pays a fixed multi-second PCIe cold-expert sweep (~4.2s measured on
+            // FITQ2 TP=4 35GiB RAM pool). Shrinking mixed chunks below max_chunk multiplies PCIe
+            // sweeps and stalls total wall time by 4.3x (1221s vs ~285s on mixed_64k, 124s vs ~58s
+            // on c4_shared_64k). Only shrink mixed chunks when all experts are resident in VRAM.
+            const has_cold_moe_sweep = hasColdMoeExperts(self.rn.ranks[0].w) or hasColdMoeExperts(self.w);
+            const eff_has_dec = has_dec and !has_cold_moe_sweep;
+            var chunk = computeAdaptivePrefillChunk(
+                rem,
+                self.cfg.max_chunk,
+                eff_has_dec,
+                self.prefill_ms_per_tok_ema,
+                MIXED_PREFILL_TARGET_MS,
+            );
+            const eff_ckpt_interval = effectiveCkptInterval(sl.orig_prompt_len, self.host_prefix_cache.ckpt_interval);
+            const save_ckpts = (self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
+            if (save_ckpts) {
+                chunk = alignChunkToCheckpoint(sl.processed_pos, chunk, eff_ckpt_interval);
+            }
             const toks = sl.history.items[sl.processed_pos .. sl.processed_pos + chunk];
             const start_pos = sl.processed_pos;
             const next_pos = sl.processed_pos + chunk;
             const next_hint: ?ds41_runner.EngramPrefetchHint = if (rem > chunk) blk_nh: {
-                const next_chunk = @min(rem - chunk, self.cfg.max_chunk);
+                const raw_next = computeAdaptivePrefillChunk(
+                    rem - chunk,
+                    self.cfg.max_chunk,
+                    eff_has_dec,
+                    self.prefill_ms_per_tok_ema,
+                    MIXED_PREFILL_TARGET_MS,
+                );
+                const next_chunk = if (save_ckpts)
+                    alignChunkToCheckpoint(next_pos, raw_next, eff_ckpt_interval)
+                else
+                    raw_next;
                 break :blk_nh .{
                     .tokens = sl.history.items[next_pos .. next_pos + next_chunk],
                     .start_pos = @intCast(next_pos),
@@ -1186,6 +2015,7 @@ pub const DeepSeek41Engine = struct {
                 };
             } else null;
             const cap_resid_here = (self.rn.resid_capture != null and next_pos == sl.orig_prompt_len);
+            const t_pf0 = std.Io.Timestamp.now(self.rn.io, .awake);
             const greedy = try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
             if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {
@@ -1197,11 +2027,37 @@ pub const DeepSeek41Engine = struct {
                     try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], @intCast(chunk), @intCast(start_pos));
                 }
             }
+            const t_pf1 = std.Io.Timestamp.now(self.rn.io, .awake);
+            self.prefill_ms_per_tok_ema = updatePrefillMsPerTokEma(
+                self.prefill_ms_per_tok_ema,
+                t_pf0.durationTo(t_pf1).nanoseconds,
+                chunk,
+            );
             sl.processed_pos += chunk;
             self.total_prefill_tokens_computed += chunk;
             self.pf_cursor = (idx + 1) % n;
 
+            if (save_ckpts and
+                sl.processed_pos < sl.orig_prompt_len and
+                (sl.processed_pos % eff_ckpt_interval) == 0 and
+                sl.pending_ckpts.items.len < MAX_PENDING_PREFIX_CHECKPOINTS)
+            {
+                const est_ck_bytes = WindowCheckpoint.estimateBytes(&sl.kv);
+                if (self.host_prefix_cache.reservePendingCheckpointBytes(self.allocator, est_ck_bytes, &sl.pending_ckpts)) {
+                    if (WindowCheckpoint.capture(self.allocator, self.device, &sl.kv, sl.processed_pos)) |ck| {
+                        const ck_bytes = ck.total_bytes;
+                        if (sl.pending_ckpts.append(self.allocator, ck)) {
+                            self.host_prefix_cache.pending_ckpt_bytes +|= ck_bytes;
+                        } else |_| {
+                            var tmp = ck;
+                            tmp.deinit(self.allocator);
+                        }
+                    } else |_| {}
+                }
+            }
+
             if (sl.processed_pos == sl.orig_prompt_len) {
+                self.maybeSnapshotSlot(sl, null);
                 if (sl.sampling.max_tokens == 0) {
                     sl.generated_count = 0;
                     try self.finishSlot(sl, null, "length");
@@ -1297,15 +2153,15 @@ pub const DeepSeek41Engine = struct {
     }
 
     pub fn clearRadixCache(self: *DeepSeek41Engine) void {
+        self.host_prefix_cache.clear(self.allocator);
         for (self.slots) |*sl| {
             if (!sl.in_use) {
                 sl.processed_pos = 0;
                 sl.steer_cache_salt = 0;
+                sl.mtp_window_valid_from = 0;
+                self.clearSlotPendingCkpts(sl);
                 sl.ngram.reset();
-                if (sl.mtp_kv) |*mk| mk.reset();
-                for (&sl.mtp_kv_peers) |*pk| {
-                    if (pk.*) |*mk| mk.reset();
-                }
+                resetSlotMtpKv(sl);
                 sl.history.clearRetainingCapacity();
             }
         }
@@ -1461,6 +2317,22 @@ pub const DeepSeek41Engine = struct {
                 if (self.partial_bufs[ri]) |b| device.freeMem(b);
             }
             self.* = .{};
+        }
+
+        fn estimateBytes(kv: *const ds41_runner.KvState) usize {
+            const win_bytes: usize = @as(usize, kv.n_layers) * @as(usize, kv.window_cap) * @as(usize, kv.kv_stride_elems) * 2;
+            const part_bytes: usize = @as(usize, 2) * @as(usize, kv.kv_stride_elems) * 2;
+            const n_owners = @min(kv.n_owners, 16);
+            var per_rank: usize = win_bytes;
+            if (kv.n_ranks > 0) {
+                const rkv0 = &kv.ranks[0];
+                for (0..n_owners) |oi| {
+                    if (rkv0.owner_ratios[oi] > 1 and rkv0.partial_kv_vas[oi] != 0 and rkv0.partial_gate_vas[oi] != 0) {
+                        per_rank +|= part_bytes *| 2;
+                    }
+                }
+            }
+            return per_rank *| kv.n_ranks;
         }
 
         fn capture(
@@ -2122,10 +2994,11 @@ test "deepseek41 slotWillMtpVerify enables continuous batching when active_dec >
     mw_dummy.block_size = 5;
     mr_dummy.mw = &mw_dummy;
     eng.mtp_rt = mr_dummy;
-    eng.cfg = .{ .max_seq_len = 256, .mtp_steps = .auto };
+    eng.cfg = .{ .max_seq_len = 4096, .mtp_steps = .auto };
 
     var mk_dummy: mtp_mod.MtpKvState = undefined;
     mk_dummy.has_seeded = true;
+    mk_dummy.window_cap = 128;
     var sl = Slot{
         .slot_idx = 0,
         .kv = undefined,
@@ -2137,6 +3010,16 @@ test "deepseek41 slotWillMtpVerify enables continuous batching when active_dec >
         .sampling = .{ .max_tokens = 32 },
     };
     try std.testing.expect(eng.slotWillMtpVerify(&sl, 1));
+    // Prefix hit resetting MTP KV at pos=1000 must gate MTP verification until 128 fresh tokens are seeded.
+    sl.mtp_window_valid_from = 1000;
+    sl.processed_pos = 1050;
+    try std.testing.expect(!eng.slotWillMtpVerify(&sl, 1));
+    sl.processed_pos = 1127;
+    try std.testing.expect(!eng.slotWillMtpVerify(&sl, 1));
+    sl.processed_pos = 1128;
+    try std.testing.expect(eng.slotWillMtpVerify(&sl, 1));
+    sl.mtp_window_valid_from = 0;
+    sl.processed_pos = 10;
     try std.testing.expect(!eng.slotWillMtpVerify(&sl, 4));
     sl.spec_sched.ema_accept = 0.2;
     sl.spec_sched.cooldown_steps = 0;
@@ -2433,4 +3316,377 @@ test "deepseek41 effectiveSteerCacheSalt isolates steered, unsteered, and differ
     try std.testing.expect(s_one != 0);
     try std.testing.expect(s_two != 0);
     try std.testing.expect(s_one != s_two);
+}
+
+test "deepseek41 computeAdaptivePrefillChunk and alignChunkToCheckpoint prevent decode stalls" {
+    // No ready decode: always preserve full max_chunk for peak cold-prefill throughput.
+    try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.computeAdaptivePrefillChunk(8192, 2048, false, 1.5, 150.0));
+    try std.testing.expectEqual(@as(usize, 300), DeepSeek41Engine.computeAdaptivePrefillChunk(300, 2048, false, 1.5, 150.0));
+    try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.computeAdaptivePrefillChunk(0, 2048, true, 1.5, 150.0));
+
+    // Ready decode with uninitialized EMA: conservative 256-token start.
+    try std.testing.expectEqual(@as(usize, 256), DeepSeek41Engine.computeAdaptivePrefillChunk(8192, 2048, true, 0.0, 150.0));
+    // Slow prefill (2.0 ms/tok -> 75 tok target): floor at 128 tokens (or 256 when FITQ2 dual-stage requires >= 256).
+    try std.testing.expectEqual(@as(usize, 128), DeepSeek41Engine.computeAdaptivePrefillChunk(8192, 2048, true, 2.0, 150.0));
+    try std.testing.expectEqual(@as(usize, 256), DeepSeek41Engine.computeAdaptivePrefillChunkEx(8192, 2048, true, 4.0, 150.0, 256));
+    // Medium prefill (0.45 ms/tok -> 333 -> 64-aligned 320).
+    try std.testing.expectEqual(@as(usize, 320), DeepSeek41Engine.computeAdaptivePrefillChunk(8192, 2048, true, 0.45, 150.0));
+    // Fast prefill (0.1 ms/tok -> 1500): capped at MIXED_PREFILL_MAX_CHUNK (512).
+    try std.testing.expectEqual(@as(usize, 512), DeepSeek41Engine.computeAdaptivePrefillChunk(8192, 2048, true, 0.1, 150.0));
+    // Small remaining tail clamps cleanly.
+    try std.testing.expectEqual(@as(usize, 77), DeepSeek41Engine.computeAdaptivePrefillChunk(77, 2048, true, 0.1, 150.0));
+
+    // EMA ignores tiny chunks (< 32) and blends normally otherwise.
+    try std.testing.expectEqual(@as(f64, 0.0), DeepSeek41Engine.updatePrefillMsPerTokEma(0.0, 10_000_000, 16));
+    const ema1 = DeepSeek41Engine.updatePrefillMsPerTokEma(0.0, 200_000_000, 200);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), ema1, 1e-6);
+    const ema2 = DeepSeek41Engine.updatePrefillMsPerTokEma(ema1, 400_000_000, 200);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.3), ema2, 1e-6);
+
+    // Checkpoint alignment leaves 2048-aligned prefill untouched and snaps crossing mixed chunks.
+    try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.alignChunkToCheckpoint(0, 2048, 4096));
+    try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.alignChunkToCheckpoint(2048, 2048, 4096));
+    try std.testing.expectEqual(@as(usize, 196), DeepSeek41Engine.alignChunkToCheckpoint(3900, 512, 4096));
+    try std.testing.expectEqual(@as(usize, 6), DeepSeek41Engine.alignChunkToCheckpoint(4090, 128, 4096));
+    try std.testing.expectEqual(@as(usize, 128), DeepSeek41Engine.alignChunkToCheckpoint(4100, 128, 4096));
+    try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.effectiveCkptInterval(65_536, 4096));
+    try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.effectiveCkptInterval(131_072, 4096));
+    try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptInterval(200_000, 4096));
+    try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.effectiveCkptInterval(65_536, 0));
+}
+
+test "deepseek41 HostPrefixCache supports exact reuse, divergent-suffix checkpoint reuse, salt isolation, key affinity, and LRU eviction" {
+    const a = std.testing.allocator;
+    const Mock = struct {
+        fn copyH2D(_: *anyopaque, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
+            const dst = buf.host_ptr.?[offset .. offset + src.len];
+            @memcpy(dst, src);
+        }
+        fn copyD2H(_: *anyopaque, dst: []u8, buf: hal.GpuBuf, offset: usize) hal.Error!void {
+            const src = buf.host_ptr.?[offset .. offset + dst.len];
+            @memcpy(dst, src);
+        }
+    };
+    var vt: hal.DeviceHAL.VTable = undefined;
+    vt.copyH2D = Mock.copyH2D;
+    vt.copyD2H = Mock.copyD2H;
+    var dummy_ctx: u8 = 0;
+    const dev: hal.DeviceHAL = .{ .ctx = &dummy_ctx, .vtable = &vt };
+
+    const makeKv = struct {
+        fn init(alloc: std.mem.Allocator) !struct { mem0: []u8, mem1: []u8, kv: ds41_runner.KvState } {
+            const sz: usize = 4096;
+            const mem0 = try alloc.alloc(u8, sz);
+            const mem1 = try alloc.alloc(u8, sz);
+            @memset(mem0, 0);
+            @memset(mem1, 0);
+            var kv: ds41_runner.KvState = undefined;
+            kv.n_ranks = 2;
+            kv.is_metal = false;
+            kv.n_owners = 1;
+            kv.n_layers = 1;
+            kv.kv_stride_elems = 32;
+            kv.idx_stride_elems = 8;
+            kv.window_cap = 2;
+            kv.main_kv_row_bytes = 64;
+            kv.main_kv_is_i8 = false;
+            kv.owner_ratios = @splat(1);
+            kv.owner_ratios[0] = 2;
+            for ([_][]u8{ mem0, mem1 }, 0..) |m, ri| {
+                const base = @intFromPtr(m.ptr);
+                kv.ranks[ri] = .{
+                    .arena = .{
+                        .buf = .{
+                            .va = base,
+                            .size = sz,
+                            .dev_idx = @intCast(ri),
+                            .kind = .host_pinned,
+                            .handle = 0,
+                            .host_ptr = m.ptr,
+                        },
+                        .offset = sz,
+                    },
+                    .window_va = base + 0, // 1 * 2 * 32 * 2 = 128 B
+                    .main_kv_vas = @splat(0),
+                    .index_k_vas = @splat(0),
+                    .partial_kv_vas = @splat(0),
+                    .partial_gate_vas = @splat(0),
+                    .window_backup_va = 0,
+                    .verify_comp_kv_va = 0,
+                    .verify_comp_gate_va = 0,
+                    .owner_ratios = kv.owner_ratios,
+                    .main_kv_is_i8 = false,
+                    .main_kv_row_bytes = 64,
+                };
+                kv.ranks[ri].main_kv_vas[0] = base + 256; // up to 10 rows * 64 = 640 B
+                kv.ranks[ri].index_k_vas[0] = base + 1024; // up to 10 rows * 16 = 160 B
+                kv.ranks[ri].index_k_i8_vas[0] = base + 1280; // up to 10 rows * 8 = 80 B
+                kv.ranks[ri].index_k_sc_vas[0] = base + 1408; // up to 10 rows * 4 = 40 B
+                kv.ranks[ri].partial_kv_vas[0] = base + 1536; // 2 * 32 * 2 = 128 B
+                kv.ranks[ri].partial_gate_vas[0] = base + 1792; // 128 B
+            }
+            return .{ .mem0 = mem0, .mem1 = mem1, .kv = kv };
+        }
+    }.init;
+
+    var src_kv = try makeKv(a);
+    defer a.free(src_kv.mem0);
+    defer a.free(src_kv.mem1);
+    var dst_kv = try makeKv(a);
+    defer a.free(dst_kv.mem0);
+    defer a.free(dst_kv.mem1);
+
+    // Stamp distinct checkpoint bytes at pos=4 (2 rows) and final bytes at pos=8 (4 rows).
+    for (0..src_kv.mem0.len) |i| {
+        src_kv.mem0[i] = @truncate(i +% 11);
+        src_kv.mem1[i] = @truncate(i +% 53);
+    }
+    var pending: std.ArrayList(WindowCheckpoint) = .empty;
+    defer {
+        for (pending.items) |*ck| ck.deinit(a);
+        pending.deinit(a);
+    }
+    const ck4 = try WindowCheckpoint.capture(a, dev, &src_kv.kv, 4);
+    try pending.append(a, ck4);
+
+    // Mutate window + partial after checkpoint to confirm checkpoint restore recovers pos=4 state.
+    @memset(src_kv.mem0[0..128], 0xEE);
+    @memset(src_kv.mem1[0..128], 0xDD);
+
+    const p_full = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+    const ng_full = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var cache: HostPrefixCache = .{ .max_bytes = 64 * 1024, .min_tokens = 4, .ckpt_interval = 4 };
+    defer cache.deinit(a);
+
+    const est_snap = HostPrefixSnapshot.estimateBytes(&src_kv.kv, p_full.len, ng_full.len);
+    const snap = try HostPrefixSnapshot.captureFromSlot(a, dev, &src_kv.kv, &p_full, &ng_full, 0x1234, 0xABCD, 10, &pending);
+    try std.testing.expectEqual(est_snap, snap.total_bytes - snap.ckpts.items[0].total_bytes);
+    try cache.insert(a, snap, null);
+    try std.testing.expectEqual(@as(usize, 1), cache.entries.items.len);
+
+    // Salt isolation: different steer salt must miss.
+    try std.testing.expect(cache.findBestMatch(&[_]u32{ 10, 11, 12, 13, 14, 15, 16, 17, 99 }, 0x9999, 0xABCD) == null);
+
+    // Exact match continuation: restores all 8 tokens + final window.
+    const p_ext = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17, 42 };
+    const m_ext = cache.findBestMatch(&p_ext, 0x1234, 0xABCD).?;
+    try std.testing.expectEqual(@as(usize, 8), m_ext.hit_len);
+    try std.testing.expect(m_ext.ckpt_idx == null);
+    try std.testing.expect(m_ext.key_match);
+
+    // Divergent suffix after pos=4: matches checkpoint at pos=4 and restores pre-mutation window.
+    const p_div = [_]u32{ 10, 11, 12, 13, 14, 99, 98, 97 };
+    const m_div = cache.findBestMatch(&p_div, 0x1234, null).?;
+    try std.testing.expectEqual(@as(usize, 4), m_div.hit_len);
+    try std.testing.expect(m_div.ckpt_idx != null);
+
+    var ng_dst = engram_mod.NgramHashState.init(a);
+    defer ng_dst.deinit();
+    const restored_pos = try cache.entries.items[m_div.entry_idx].restoreIntoSlot(a, dev, &dst_kv.kv, &ng_dst, m_div.ckpt_idx);
+    try std.testing.expectEqual(@as(usize, 4), restored_pos);
+    try std.testing.expectEqualSlices(i32, ng_full[0..4], ng_dst.history.items);
+    // Window at checkpoint pos=4 must NOT contain the pos=8 mutation (0xEE / 0xDD).
+    try std.testing.expectEqual(@as(u8, 11), dst_kv.mem0[0]);
+    try std.testing.expectEqual(@as(u8, 53), dst_kv.mem1[0]);
+    // Main KV (2 rows * 64 = 128 B) and index_k_i8 (2 rows * 8 = 16 B) match bit-exact.
+    try std.testing.expectEqualSlices(u8, src_kv.mem0[256 .. 256 + 128], dst_kv.mem0[256 .. 256 + 128]);
+    try std.testing.expectEqualSlices(u8, src_kv.mem1[1280 .. 1280 + 16], dst_kv.mem1[1280 .. 1280 + 16]);
+    try std.testing.expectEqualSlices(u8, src_kv.mem1[1408 .. 1408 + 8], dst_kv.mem1[1408 .. 1408 + 8]);
+
+    // LRU eviction respects pinned_idx even when pinned entry is older and vi < pinned_idx.
+    const p_other = [_]u32{ 20, 21, 22, 23, 24, 25, 26, 27 };
+    const snap2 = try HostPrefixSnapshot.captureFromSlot(a, dev, &src_kv.kv, &p_other, &ng_full, 0x1234, null, 20, &pending);
+    const two_fit = cache.entries.items[0].total_bytes + snap2.total_bytes;
+    cache.max_bytes = two_fit;
+    var pin0: usize = 0;
+    try cache.insert(a, snap2, &pin0);
+    try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+
+    const p_third = [_]u32{ 30, 31, 32, 33, 34, 35, 36, 37 };
+    const snap3 = try HostPrefixSnapshot.captureFromSlot(a, dev, &src_kv.kv, &p_third, &ng_full, 0x1234, null, 30, &pending);
+    // Pin index 1 (snap2); oldest unpinned index 0 must be evicted and pin1 decremented to 0 in place.
+    var pin1: usize = 1;
+    try cache.insert(a, snap3, &pin1);
+    try std.testing.expectEqual(@as(usize, 0), pin1);
+    try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+    try std.testing.expectEqualSlices(u32, &p_other, cache.entries.items[pin1].tokens);
+    try std.testing.expect(cache.hasExact(&p_other, 0x1234));
+    try std.testing.expect(cache.hasExact(&p_third, 0x1234));
+}
+
+test "deepseek41 autoHostPrefixCacheBudgetBytes reserves safety headroom and caps at 16 GiB" {
+    try std.testing.expectEqual(@as(usize, 0), autoHostPrefixCacheBudgetBytes(null));
+    try std.testing.expectEqual(@as(usize, 0), autoHostPrefixCacheBudgetBytes(16 * 1024 * 1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 0), autoHostPrefixCacheBudgetBytes(32 * 1024 * 1024 * 1024));
+    // 64 GiB avail -> (64 - 32) / 4 = 8 GiB
+    try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024 * 1024), autoHostPrefixCacheBudgetBytes(64 * 1024 * 1024 * 1024));
+    // 400 GiB avail -> capped at 16 GiB
+    try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024 * 1024), autoHostPrefixCacheBudgetBytes(400 * 1024 * 1024 * 1024));
+    // cgroup v2 / v1 limit parsing clamps auto cache budget cleanly.
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseCgroupAvailable("max\n", "123\n"));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseCgroupAvailable("9223372036854771712\n", "123\n"));
+    try std.testing.expectEqual(@as(?u64, 40 * 1024 * 1024 * 1024), parseCgroupAvailable("48318382080\n", "5368709120\n"));
+    try std.testing.expectEqual(@as(?u64, 0), parseCgroupAvailable("100\n", "250\n"));
+    try std.testing.expectEqual(@as(?u64, null), parseCgroupAvailable("bad\n", "0\n"));
+    try std.testing.expectEqual(@as(?u64, null), parseCgroupAvailable("1024\n", "bad\n"));
+}
+
+test "deepseek41 hasColdMoeExperts distinguishes resident vs cold FITQ2 banks" {
+    var layer_res: ds41_weights.LayerWeights = undefined;
+    var bank_res: @FieldType(ds41_weights.Ds41ExpertBank, "fitq2") = undefined;
+    bank_res.cold_pages_va = 0;
+    layer_res.experts = .{ .fitq2 = bank_res };
+    var w_res: ds41_weights.DeepSeek41Weights = undefined;
+    w_res.has_offloaded_moe = false;
+    w_res.layers = @constCast(&[_]ds41_weights.LayerWeights{layer_res});
+    try std.testing.expect(!DeepSeek41Engine.hasColdMoeExperts(&w_res));
+
+    var layer_cold = layer_res;
+    var bank_cold = bank_res;
+    bank_cold.cold_pages_va = 0x1000;
+    layer_cold.experts = .{ .fitq2 = bank_cold };
+    var w_cold: ds41_weights.DeepSeek41Weights = undefined;
+    w_cold.has_offloaded_moe = false;
+    w_cold.layers = @constCast(&[_]ds41_weights.LayerWeights{layer_cold});
+    try std.testing.expect(DeepSeek41Engine.hasColdMoeExperts(&w_cold));
+}
+
+test "deepseek41 HostPrefixCache bounds pending checkpoint bytes across concurrent slots" {
+    const a = std.testing.allocator;
+    var cache: HostPrefixCache = .{ .max_bytes = 250 };
+    defer cache.deinit(a);
+
+    var slot_a: std.ArrayList(WindowCheckpoint) = .empty;
+    defer {
+        for (slot_a.items) |*ck| ck.deinit(a);
+        slot_a.deinit(a);
+    }
+    var slot_b: std.ArrayList(WindowCheckpoint) = .empty;
+    defer {
+        for (slot_b.items) |*ck| ck.deinit(a);
+        slot_b.deinit(a);
+    }
+
+    // Slot A reserves two 100-byte pending checkpoints (200 / 250 B used).
+    try std.testing.expect(cache.reservePendingCheckpointBytes(a, 100, &slot_a));
+    try slot_a.append(a, .{ .pos = 2048, .total_bytes = 100 });
+    cache.pending_ckpt_bytes += 100;
+
+    try std.testing.expect(cache.reservePendingCheckpointBytes(a, 100, &slot_a));
+    try slot_a.append(a, .{ .pos = 4096, .total_bytes = 100 });
+    cache.pending_ckpt_bytes += 100;
+    try std.testing.expectEqual(@as(usize, 200), cache.pending_ckpt_bytes);
+
+    // Slot A requesting a 3rd 100-byte checkpoint drops its oldest (pos=2048) to stay <= 250 B.
+    try std.testing.expect(cache.reservePendingCheckpointBytes(a, 100, &slot_a));
+    try std.testing.expectEqual(@as(usize, 1), slot_a.items.len);
+    try std.testing.expectEqual(@as(usize, 4096), slot_a.items[0].pos);
+    try std.testing.expectEqual(@as(usize, 100), cache.pending_ckpt_bytes);
+    try slot_a.append(a, .{ .pos = 6144, .total_bytes = 100 });
+    cache.pending_ckpt_bytes += 100;
+
+    // Slot B (empty pending list) cannot exceed max_bytes while slot A holds 200 B.
+    try std.testing.expect(!cache.reservePendingCheckpointBytes(a, 100, &slot_b));
+    try std.testing.expectEqual(@as(usize, 200), cache.pending_ckpt_bytes);
+
+    // Single request larger than max_bytes is rejected immediately.
+    try std.testing.expect(!cache.reservePendingCheckpointBytes(a, 300, &slot_b));
+}
+
+test "deepseek41 WindowCheckpoint.capture and captureFromSlot avoid double-free on copy error" {
+    const a = std.testing.allocator;
+    const FailMock = struct {
+        calls: usize = 0,
+        fail_at: usize,
+        fn copyD2H(ctx: *anyopaque, dst: []u8, buf: hal.GpuBuf, offset: usize) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == self.fail_at) return error.Timeout;
+            @memcpy(dst, buf.host_ptr.?[offset .. offset + dst.len]);
+        }
+    };
+    const mem = try a.alloc(u8, 4096);
+    defer a.free(mem);
+    @memset(mem, 7);
+    const base = @intFromPtr(mem.ptr);
+    var kv: ds41_runner.KvState = undefined;
+    kv.n_ranks = 1;
+    kv.is_metal = false;
+    kv.n_owners = 1;
+    kv.n_layers = 1;
+    kv.kv_stride_elems = 32;
+    kv.idx_stride_elems = 8;
+    kv.window_cap = 2;
+    kv.main_kv_row_bytes = 64;
+    kv.main_kv_is_i8 = false;
+    kv.owner_ratios = @splat(1);
+    kv.owner_ratios[0] = 2;
+    kv.ranks[0] = .{
+        .arena = .{
+            .buf = .{
+                .va = base,
+                .size = mem.len,
+                .dev_idx = 0,
+                .kind = .host_pinned,
+                .handle = 0,
+                .host_ptr = mem.ptr,
+            },
+            .offset = mem.len,
+        },
+        .window_va = base,
+        .main_kv_vas = @splat(0),
+        .index_k_vas = @splat(0),
+        .partial_kv_vas = @splat(0),
+        .partial_gate_vas = @splat(0),
+        .window_backup_va = 0,
+        .verify_comp_kv_va = 0,
+        .verify_comp_gate_va = 0,
+        .owner_ratios = kv.owner_ratios,
+        .main_kv_is_i8 = false,
+        .main_kv_row_bytes = 64,
+    };
+    kv.ranks[0].main_kv_vas[0] = base + 256;
+    kv.ranks[0].partial_kv_vas[0] = base + 1024;
+    kv.ranks[0].partial_gate_vas[0] = base + 1280;
+
+    // Fail on the 3rd copyD2H (gate buffer after window + partial_kv already stored).
+    var fm = FailMock{ .fail_at = 3 };
+    var vt: hal.DeviceHAL.VTable = undefined;
+    vt.copyD2H = FailMock.copyD2H;
+    const dev: hal.DeviceHAL = .{ .ctx = &fm, .vtable = &vt };
+    try std.testing.expectError(error.Timeout, WindowCheckpoint.capture(a, dev, &kv, 4));
+
+    // Confirm captureFromSlot leaves pending_ckpts intact when an earlier copyD2H fails.
+    var ok_mock = FailMock{ .fail_at = 999 };
+    const ok_dev: hal.DeviceHAL = .{ .ctx = &ok_mock, .vtable = &vt };
+    var pending: std.ArrayList(WindowCheckpoint) = .empty;
+    defer {
+        for (pending.items) |*ck| ck.deinit(a);
+        pending.deinit(a);
+    }
+    try pending.append(a, try WindowCheckpoint.capture(a, ok_dev, &kv, 4));
+    fm = .{ .fail_at = 4 };
+    try std.testing.expectError(error.Timeout, HostPrefixSnapshot.captureFromSlot(a, dev, &kv, &.{ 1, 2, 3, 4, 5, 6 }, &.{}, 0, null, 1, &pending));
+    try std.testing.expectEqual(@as(usize, 1), pending.items.len);
+}
+
+test "deepseek41 HostPrefixCache.insert frees snapshot and preserves used_bytes on append OOM" {
+    const a = std.testing.allocator;
+    const snap: HostPrefixSnapshot = .{
+        .tokens = try a.dupe(u32, &.{ 1, 2, 3, 4 }),
+        .ngram_history = try a.dupe(i32, &.{ 5, 6 }),
+        .steer_cache_salt = 0,
+        .prompt_cache_key_hash = null,
+        .pos = 4,
+        .last_used = 1,
+        .total_bytes = 24,
+    };
+
+    var cache: HostPrefixCache = .{ .max_bytes = 4096, .min_tokens = 1 };
+    defer cache.deinit(a);
+
+    var fail_state = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, cache.insert(fail_state.allocator(), snap, null));
+    try std.testing.expectEqual(@as(usize, 0), cache.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), cache.used_bytes);
 }

@@ -2488,6 +2488,7 @@ pub const PdHealthCapabilities = struct {
     kv_dtype: ?u16 = null,
     tp_size: ?u16 = null,
     steer_salt: ?[16]u8 = null,
+    accept_prompt_cache_key: bool = false,
 };
 
 fn appendHex16JsonField(allocator: std.mem.Allocator, out: *std.ArrayList(u8), key: []const u8, bytes: [16]u8) !void {
@@ -2524,6 +2525,7 @@ pub fn formatHealthJsonWithPdCapabilities(
         }
     }
     if (pd.steer_salt) |ss| try appendHex16JsonField(allocator, &out, "steer_salt", ss);
+    if (pd.accept_prompt_cache_key) try out.appendSlice(allocator, ",\"accept_prompt_cache_key\":true");
     try out.appendSlice(allocator, "}\n");
     return try out.toOwnedSlice(allocator);
 }

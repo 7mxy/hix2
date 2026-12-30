@@ -1609,6 +1609,9 @@ pub const IoUringHttpServer = struct {
                 if (pd_caps.model_id == null and self.served_model_name.len > 0) {
                     pd_caps.model_id = self.served_model_name;
                 }
+                if (self.accept_prompt_cache_key) {
+                    pd_caps.accept_prompt_cache_key = true;
+                }
                 const body = try api.formatHealthJsonWithPdCapabilities(
                     self.allocator,
                     self.model_info.max_seq_len,
@@ -7356,6 +7359,11 @@ test "IoUringHttpServer fails closed with 501 on DecodeConstraint and cache hint
             fn run(c: *@This()) void {
                 defer c.stop_flag.store(true, .release);
                 const pa = std.heap.page_allocator;
+                const req_h = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+                const r_h = tcpExchange(pa, c.port, req_h, "\"accept_prompt_cache_key\":true") catch return;
+                defer pa.free(r_h);
+                if (!std.mem.startsWith(u8, r_h, "HTTP/1.1 200 OK\r\n")) return;
+
                 const b3 = "{\"model\":\"test\",\"stream\":false,\"prompt_cache_key\":\"sess-1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
                 const req3 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b3.len, b3 }) catch return;
                 defer pa.free(req3);

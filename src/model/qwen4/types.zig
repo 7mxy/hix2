@@ -328,6 +328,17 @@ pub const Qwen4Kernels = struct {
     qsa_attn_prefill_bm16_p1_split: hal.KernelDesc,
     qsa_attn_reduce: hal.KernelDesc,
     qsa_attn_tree: ?hal.KernelDesc = null,
+    qsa_prep_rkv: ?hal.KernelDesc = null,
+    qsa_attn_rkv_8b: ?hal.KernelDesc = null,
+    qsa_attn_split_rkv_8b: ?hal.KernelDesc = null,
+    qsa_attn_rkv_6b: ?hal.KernelDesc = null,
+    qsa_attn_split_rkv_6b: ?hal.KernelDesc = null,
+    qsa_attn_rkv_5b: ?hal.KernelDesc = null,
+    qsa_attn_split_rkv_5b: ?hal.KernelDesc = null,
+    qsa_attn_rkv_4b: ?hal.KernelDesc = null,
+    qsa_attn_split_rkv_4b: ?hal.KernelDesc = null,
+    qsa_attn_rkv_hi4: ?hal.KernelDesc = null,
+    qsa_attn_split_rkv_hi4: ?hal.KernelDesc = null,
     qsa_tail_warmup: hal.KernelDesc,
     qsa_miss_plan: hal.KernelDesc,
     qsa_kv_resolve_meta: hal.KernelDesc,
@@ -900,6 +911,7 @@ fn loadQwen4KernelsRocm(
     const ple_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_ple.hsaco");
     const gdn_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_gdn.hsaco");
     const qsa_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_qsa.hsaco");
+    const qsa_rkv_mod_opt: ?hal.ModuleHandle = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_rkv_qsa.hsaco") catch null;
     const qsa_ws_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_qsa_ws.hsaco");
     const qsa_kvstream_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_qsa_kvstream.hsaco");
     const moe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
@@ -1134,6 +1146,17 @@ fn loadQwen4KernelsRocm(
         .qsa_attn_prefill_bm16_p1_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16"),
         .qsa_attn_reduce = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_reduce_f16"),
         .qsa_attn_tree = device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_tree_f16") catch null,
+        .qsa_prep_rkv = if (qsa_rkv_mod_opt) |m| (device.getKernel(m, "hix2_qwen4_qsa_prep_rkv") catch null) else null,
+        .qsa_attn_rkv_8b = if (qsa_rkv_mod_opt) |m| (device.getKernel(m, "hix2_qwen4_qsa_attn_rkv_8b") catch null) else null,
+        .qsa_attn_split_rkv_8b = if (qsa_rkv_mod_opt) |m| (device.getKernel(m, "hix2_qwen4_qsa_attn_split_rkv_8b") catch null) else null,
+        .qsa_attn_rkv_6b = if (qsa_rkv_mod_opt) |m| (device.getKernel(m, "hix2_qwen4_qsa_attn_rkv_6b") catch null) else null,
+        .qsa_attn_split_rkv_6b = if (qsa_rkv_mod_opt) |m| (device.getKernel(m, "hix2_qwen4_qsa_attn_split_rkv_6b") catch null) else null,
+        .qsa_attn_rkv_5b = if (qsa_rkv_mod_opt) |m| (device.getKernel(m, "hix2_qwen4_qsa_attn_rkv_5b") catch null) else null,
+        .qsa_attn_split_rkv_5b = if (qsa_rkv_mod_opt) |m| (device.getKernel(m, "hix2_qwen4_qsa_attn_split_rkv_5b") catch null) else null,
+        .qsa_attn_rkv_4b = if (qsa_rkv_mod_opt) |m| (device.getKernel(m, "hix2_qwen4_qsa_attn_rkv_4b") catch null) else null,
+        .qsa_attn_split_rkv_4b = if (qsa_rkv_mod_opt) |m| (device.getKernel(m, "hix2_qwen4_qsa_attn_split_rkv_4b") catch null) else null,
+        .qsa_attn_rkv_hi4 = if (qsa_rkv_mod_opt) |m| (device.getKernel(m, "hix2_qwen4_qsa_attn_rkv_hi4") catch null) else null,
+        .qsa_attn_split_rkv_hi4 = if (qsa_rkv_mod_opt) |m| (device.getKernel(m, "hix2_qwen4_qsa_attn_split_rkv_hi4") catch null) else null,
         .qsa_spotlight_lse = device.getKernel(qsa_mod, "hix2_qwen4_spotlight_lse_f16") catch null,
         .qsa_spotlight_accum = device.getKernel(qsa_mod, "hix2_qwen4_spotlight_accum_f16") catch null,
         .qsa_tail_warmup = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_tail_union_warmup"),
@@ -2568,10 +2591,22 @@ pub fn computePerSlotStateBytesTp(
     const qsa_kv_sz = num_blocks * KvPagerMod.bytesPerBlock(kv_mode, h_kv, D, 16);
     const qsa_ring_sz = i_comp * i_d * 2;
     const qsa_comp_sz = num_comp_blocks * i_d * 2;
+    const qsa_rkv_side_sz = if (KvPagerMod.isHi2Kv(kv_mode)) qsaRkvSideSlotBytes(@intCast(h_kv), @intCast(D), 4, 32) else 0;
 
     return num_ple * (std.mem.alignForward(usize, ple_st_sz, 256) + 256) +
         num_gdn * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256) + 512) +
-        num_qsa * (std.mem.alignForward(usize, qsa_kv_sz, 256) + std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + 768);
+        num_qsa * (std.mem.alignForward(usize, qsa_kv_sz, 256) + std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + qsa_rkv_side_sz + 768);
+}
+
+pub const QSA_RKV_SINK_ROWS: u32 = 4;
+pub const QSA_RKV_WIN_CAP: u32 = 32;
+
+/// Self-verifying exact-FP16 [S4+W32] side-slot + per-head u32 tags bytes per (layer, seq).
+pub fn qsaRkvSideSlotBytes(h_kv: u32, head_dim: u32, sink_rows: u32, win_cap: u32) usize {
+    const n_slots: usize = @intCast(sink_rows + win_cap);
+    const kv_bytes: usize = @as(usize, h_kv) * 2 * n_slots * @as(usize, head_dim) * 2;
+    const tag_bytes: usize = @as(usize, h_kv) * n_slots * @sizeOf(u32);
+    return std.mem.alignForward(usize, kv_bytes + tag_bytes, 256);
 }
 
 pub fn countPleLayers(mc: *const model_config.ModelConfig) usize {
@@ -2901,6 +2936,7 @@ pub const Qwen4SeqSlot = struct {
     gdn_rec_state: []arena_mod.VramSlice,
     qsa_idx_k_ring: []arena_mod.VramSlice,
     qsa_idx_k_comp: []arena_mod.VramSlice,
+    qsa_rkv_side_slot: []arena_mod.VramSlice = &.{},
 
     pub fn freeVisionHostState(self: *Qwen4SeqSlot, allocator: std.mem.Allocator) void {
         if (self.mrope_pos.len > 0) allocator.free(self.mrope_pos);

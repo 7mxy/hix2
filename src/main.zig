@@ -1210,7 +1210,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                     if (need_inkling2_serve) {
                         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-                            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+                            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA and Qwen4 GQA only\n", .{@tagName(kvm)});
                             return error.InvalidArgs;
                         };
                         try cli_serve.runInkling2ServeOrLoopback(.{
@@ -1256,10 +1256,6 @@ pub fn main(init: std.process.Init) !void {
         }
         const want_q4_mtp: bool = (!want_q4_solospec and !want_q4_df2) and (cli.speculator_mode == .auto or cli.speculator_mode == .mtp) and
             (cli.mtp_model_spec != null or try qwen4_runner.weights.packHasMtp(allocator, pfp));
-        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
-            return error.InvalidArgs;
-        };
         const q4_kv_mode = cli.kv_cache_mode_opt orelse try cli_serve.resolveQwen4TestKvMode(
             allocator,
             io,
@@ -1291,7 +1287,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_mistral5_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA and Qwen4 GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         if (cli.moe_prefill_act != null) {
@@ -1307,7 +1303,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_lfm3_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA and Qwen4 GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         if (cli.moe_prefill_act != null) {
@@ -1322,7 +1318,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_glimmer_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA and Qwen4 GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         if (cli.moe_prefill_act != null) {
@@ -1351,7 +1347,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_hy41_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA and Qwen4 GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         try cli_serve.runHy41Serve(.{
@@ -1372,10 +1368,6 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (is_qwen4_serve) {
-        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA only (GQA models land in PR 2b)\n", .{@tagName(kvm)});
-            return error.InvalidArgs;
-        };
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
             return error.InvalidArgs;

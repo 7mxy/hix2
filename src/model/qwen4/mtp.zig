@@ -1442,7 +1442,19 @@ pub const MtpRuntime = struct {
             .kv_stream_blocks = qsa_stream_blocks,
             .kv_stream_slots = qsa_stream_slots,
         };
-        try engine.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ pad_len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, q_par);
+        const use_hi2_kv = KvPagerMod.isHi2Kv(engine.cfg.kv_mode);
+        if (use_hi2_kv) {
+            const pk = rk.k.qsa_prep_rkv orelse return error.MissingQsaRkvKernel;
+            const qpr = abi.Hix2Qwen4QsaPrepRkvArgs{
+                .base = qpa,
+                .side_slot_va = 0,
+                .side_sink_rows = 0,
+                .side_win_cap = 0,
+            };
+            try engine.device.submitKernelEx(rk.q, pk, .{ pad_len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpr), null, q_par);
+        } else {
+            try engine.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ pad_len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, q_par);
+        }
         if (graph) |gc| {
             try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
             if (record_tok_len_patch) {

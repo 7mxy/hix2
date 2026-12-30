@@ -1073,6 +1073,15 @@ pub const Qwen4Engine = struct {
             eff_cfg.enable_megakernel = false;
             std.debug.print("[hix2-steer] GLP steering enabled; auto-disabling decode/verify megakernels to use per-layer AQL graph/forward steering\n", .{});
         }
+        if (KvPagerMod.isHi2Kv(eff_cfg.kv_mode)) {
+            if (tp_world == 1 and eff_cfg.qsa_ws_vram_slots > 0) {
+                return error.UnsupportedHi2KvWorkingSet;
+            }
+            if (eff_cfg.enable_megakernel) {
+                eff_cfg.enable_megakernel = false;
+                std.debug.print("[hix2-rkv] HI2-KV ({s}) enabled; routing QSA decode/verify/prefill through qwen4_rkv_qsa kernels\n", .{@tagName(eff_cfg.kv_mode)});
+            }
+        }
         const simd_cnt = device.simdCount(0);
         const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
         const fast_path_max_m: u32 = if (tp_world >= 4) 256 else if (tp_world >= 2) 192 else 128;
@@ -1416,6 +1425,15 @@ pub const Qwen4Engine = struct {
         errdefer if (host_ngram_f16.len > 0) allocator.free(host_ngram_f16);
 
         const use_qsa_ws = (tp_world == 1 and w_r0.num_qsa_layers > 0 and cfg.qsa_ws_vram_slots > 0);
+        if (KvPagerMod.isHi2Kv(cfg.kv_mode) and w_r0.num_qsa_layers > 0) {
+            const h_q_loc = w_r0.sh.h_q_local;
+            const h_kv_loc = w_r0.sh.h_kv_local;
+            if (w_r0.mc.head_dim != 256 or h_kv_loc == 0 or (h_q_loc % h_kv_loc) != 0 or
+                (h_q_loc / h_kv_loc) == 0 or (h_q_loc / h_kv_loc) > 8)
+            {
+                return error.UnsupportedHi2KvGeometry;
+            }
+        }
         const snap_n = @max(@as(usize, 1), cfg.max_snapshots);
         const snaps = try allocator.alloc(weights.Qwen4SnapSlot, snap_n);
         errdefer allocator.free(snaps);
@@ -1484,6 +1502,7 @@ pub const Qwen4Engine = struct {
                     allocator.free(sl.gdn_rec_state);
                     allocator.free(sl.qsa_idx_k_ring);
                     allocator.free(sl.qsa_idx_k_comp);
+                    if (sl.qsa_rkv_side_slot.len > 0) allocator.free(sl.qsa_rkv_side_slot);
                 }
                 allocator.free(pr.slots);
                 if (pr.kv_offload) |*kvo| kvo.deinit();
@@ -2690,6 +2709,7 @@ pub const Qwen4Engine = struct {
                 self.allocator.free(sl.gdn_rec_state);
                 self.allocator.free(sl.qsa_idx_k_ring);
                 self.allocator.free(sl.qsa_idx_k_comp);
+                if (sl.qsa_rkv_side_slot.len > 0) self.allocator.free(sl.qsa_rkv_side_slot);
             }
             self.allocator.free(rk.slots);
         }
@@ -2871,6 +2891,7 @@ pub const Qwen4Engine = struct {
             r_sl.gdn_conv_state,
             r_sl.gdn_rec_state,
             r_sl.qsa_idx_k_ring,
+            r_sl.qsa_rkv_side_slot,
         };
         for (groups) |arr| {
             for (arr) |s| {

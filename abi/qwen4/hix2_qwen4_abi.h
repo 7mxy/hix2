@@ -295,6 +295,20 @@ struct Hix2Qwen4QsaAttnArgs {
     uint64_t kv_res_va;
 };
 
+struct Hix2Qwen4QsaPrepRkvArgs {
+    struct Hix2Qwen4QsaPrepArgs base;
+    uint64_t side_slot_va;   /* optional exact FP16 [S4+W32] side-slot + u32 tags; 0 => disabled */
+    uint32_t side_sink_rows; /* 0..4 */
+    uint32_t side_win_cap;   /* 0..32 */
+};
+
+struct Hix2Qwen4QsaAttnRkvArgs {
+    struct Hix2Qwen4QsaAttnArgs base;
+    uint64_t side_slot_va;   /* optional exact FP16 [S4+W32] side-slot + u32 tags; 0 => disabled */
+    uint32_t side_sink_rows; /* 0..4 */
+    uint32_t side_win_cap;   /* 0..32 */
+};
+
 struct Hix2Qwen4RouterTopk8Args {
     uint64_t x_va;
     uint64_t gate_w_va;
@@ -707,6 +721,13 @@ struct Hix2Qwen4QsaAttnSplitArgs {
     uint32_t kv_mode; /* 0 = HIX2_KV_MODE_FP16, 1 = HIX2_KV_MODE_INT8_PER32 */
     uint32_t pad;
     uint64_t kv_res_va;
+};
+
+struct Hix2Qwen4QsaAttnSplitRkvArgs {
+    struct Hix2Qwen4QsaAttnSplitArgs base;
+    uint64_t side_slot_va;   /* optional exact FP16 [S4+W32] side-slot + u32 tags; 0 => disabled */
+    uint32_t side_sink_rows; /* 0..4 */
+    uint32_t side_win_cap;   /* 0..32 */
 };
 
 struct Hix2Qwen4QsaAttnReduceArgs {
@@ -2209,6 +2230,9 @@ static_assert(sizeof(struct Hix2Qwen4SpotlightArgs) == 152, "Hix2Qwen4SpotlightA
 static_assert(sizeof(struct Hix2Qwen4Hi2V7MoeFwhtArgs) == 64, "Hix2Qwen4Hi2V7MoeFwhtArgs size");
 static_assert(sizeof(struct Hix2Qwen4Hi2V7MoeGemvArgs) == 80, "Hix2Qwen4Hi2V7MoeGemvArgs size");
 static_assert(sizeof(struct Hix2Qwen4Hi2V7MoeGemmArgs) == 96, "Hix2Qwen4Hi2V7MoeGemmArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaPrepRkvArgs) == 168, "Hix2Qwen4QsaPrepRkvArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaAttnRkvArgs) == 128, "Hix2Qwen4QsaAttnRkvArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaAttnSplitRkvArgs) == 136, "Hix2Qwen4QsaAttnSplitRkvArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

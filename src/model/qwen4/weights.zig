@@ -5787,6 +5787,7 @@ pub const RankResources = struct {
             allocator.free(sl.gdn_rec_state);
             allocator.free(sl.qsa_idx_k_ring);
             allocator.free(sl.qsa_idx_k_comp);
+            if (sl.qsa_rkv_side_slot.len > 0) allocator.free(sl.qsa_rkv_side_slot);
         }
         allocator.free(self.slots);
         if (self.kv_offload) |*kvo| kvo.deinit();
@@ -5850,7 +5851,12 @@ pub fn initRankResources(
     const qsa_ring_sz = i_comp * i_d * 2;
     const qsa_comp_sz = num_comp_blocks * i_d * 2;
 
-    const zero_descs_per_slot: usize = weights.num_ple_layers + 2 * weights.num_gdn_layers + weights.num_qsa_layers;
+    const rkv_side_sz: usize = if (KvPagerMod.isHi2Kv(cfg.kv_mode))
+        types.qsaRkvSideSlotBytes(@intCast(h_kv), @intCast(D), types.QSA_RKV_SINK_ROWS, types.QSA_RKV_WIN_CAP)
+    else
+        0;
+    const zero_descs_per_slot: usize = weights.num_ple_layers + 2 * weights.num_gdn_layers + weights.num_qsa_layers +
+        (if (KvPagerMod.isHi2Kv(cfg.kv_mode)) weights.num_qsa_layers else 0);
     const snap_descs_per_slot: usize = zero_descs_per_slot + weights.num_qsa_layers;
     const zero_descs_buf = try device.allocMem(
         dev_idx,
@@ -5862,7 +5868,7 @@ pub fn initRankResources(
     const non_kv_per_slot =
         weights.num_ple_layers * (std.mem.alignForward(usize, ple_st_sz, 256) + 256) +
         weights.num_gdn_layers * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256) + 512) +
-        weights.num_qsa_layers * (std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + 512);
+        weights.num_qsa_layers * (std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + rkv_side_sz + 512);
     const use_qsa_stream = (weights.num_qsa_layers > 0 and !use_qsa_ws and cfg.kv_resident_tokens > 0);
     const blk_bytes = KvPagerMod.bytesPerBlock(cfg.kv_mode, h_kv, D, blk_sz);
     const has_spec_verify = (cfg.speculator_mode != .none) and
@@ -5917,6 +5923,7 @@ pub fn initRankResources(
             allocator.free(sl.gdn_rec_state);
             allocator.free(sl.qsa_idx_k_ring);
             allocator.free(sl.qsa_idx_k_comp);
+            if (sl.qsa_rkv_side_slot.len > 0) allocator.free(sl.qsa_rkv_side_slot);
         }
     }
     for (0..cfg.max_active_seqs) |si| {
@@ -5940,6 +5947,19 @@ pub fn initRankResources(
         errdefer allocator.free(qc_arr);
         for (qc_arr) |*v| v.* = try state_arena.alloc(qsa_comp_sz, 256);
 
+        const qside_arr: []arena_mod.VramSlice = if (rkv_side_sz > 0 and weights.num_qsa_layers > 0) blk_side: {
+            const arr = try allocator.alloc(arena_mod.VramSlice, weights.num_qsa_layers);
+            errdefer allocator.free(arr);
+            const zbuf = try allocator.alloc(u8, rkv_side_sz);
+            defer allocator.free(zbuf);
+            @memset(zbuf, 0);
+            for (arr) |*v| {
+                v.* = try state_arena.alloc(rkv_side_sz, 256);
+                try device.copyH2D(state_arena.buf, v.offset, zbuf);
+            }
+            break :blk_side arr;
+        } else &.{};
+
         slots[si] = .{
             .slot_idx = si,
             .ple_conv_state = p_arr,
@@ -5947,6 +5967,7 @@ pub fn initRankResources(
             .gdn_rec_state = gr_arr,
             .qsa_idx_k_ring = qr_arr,
             .qsa_idx_k_comp = qc_arr,
+            .qsa_rkv_side_slot = qside_arr,
         };
         slots_inited = si + 1;
     }

@@ -161,6 +161,27 @@ struct Hix2GlimmerPackAuxArgs {
     uint32_t pad;
 };
 
+/* ---- HI2-KV Rotated KV-Cache Wrapper Args (PR 6a: zero-break base embedding) ---- */
+
+struct Hix2GlimmerQkPrepRkvArgs {
+    struct Hix2GlimmerQkPrepArgs base;
+    uint64_t side_slot_va;   /* single-seq side-slot base when batch_side_va == 0 */
+    uint64_t batch_side_va;  /* u64[m_tokens] per-token side-slot base, or 0 */
+    uint32_t side_sink_rows; /* 4 on global layers, 0 on SWA layers */
+    uint32_t side_win_cap;   /* 32 recent exact-FP16 rolling window slots */
+    uint64_t rope_pos_va;    /* optional separate RoPE pos, or 0 */
+};
+
+struct Hix2GlimmerAttnRkvArgs {
+    struct Hix2GlimmerAttnArgs base;
+    uint64_t side_slot_va;   /* single-seq side-slot base when batch_side_va == 0 */
+    uint64_t batch_side_va;  /* u64[m_tokens] per-token side-slot base, or 0 */
+    uint32_t side_sink_rows; /* 4 on global layers, 0 on SWA layers */
+    uint32_t side_win_cap;   /* 32 recent exact-FP16 rolling window slots */
+    uint32_t gqa_per_kv;     /* n_q / n_kv */
+    uint32_t q_ctas_per_kv;  /* (gqa_per_kv + 7) / 8 */
+};
+
 #ifdef __cplusplus
 }
 
@@ -177,6 +198,8 @@ static_assert(sizeof(struct Hix2GlimmerRmsNormQuantArgs) == 56, "Hix2GlimmerRmsN
 static_assert(sizeof(struct Hix2GlimmerPostAddRmsNormQuantArgs) == 72, "Hix2GlimmerPostAddRmsNormQuantArgs size");
 static_assert(sizeof(struct Hix2GlimmerSwigluQuantArgs) == 48, "Hix2GlimmerSwigluQuantArgs size");
 static_assert(sizeof(struct Hix2GlimmerPackAuxArgs) == 88, "Hix2GlimmerPackAuxArgs size");
+static_assert(sizeof(struct Hix2GlimmerQkPrepRkvArgs) == 160, "Hix2GlimmerQkPrepRkvArgs size");
+static_assert(sizeof(struct Hix2GlimmerAttnRkvArgs) == 136, "Hix2GlimmerAttnRkvArgs size");
 #endif
 
 #endif /* HIX2_GLIMMER_ABI_H */

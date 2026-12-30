@@ -190,6 +190,7 @@ fn evalKvPrepPagedF64(
                     quantizeHeadInt8Per32(k_norm, head_dim, host_kv_pool[k_head_slot * rec_bytes ..][0..rec_bytes]);
                     quantizeHeadInt8Per32(v_norm, head_dim, host_kv_pool[v_head_slot * rec_bytes ..][0..rec_bytes]);
                 },
+                else => return error.UnsupportedKvMode,
             }
         }
     }
@@ -331,6 +332,7 @@ pub fn evalRelAttnPagedF64(
                             dot_qk += (q_sc_g[g] * meta.sc) * @as(f64, @floatFromInt(g_dot)) + meta.zp * q_fsum_g[g];
                         }
                     },
+                    else => return error.UnsupportedKvMode,
                 }
 
                 var score = dot_qk * attn_scale;
@@ -365,6 +367,7 @@ pub fn evalRelAttnPagedF64(
                             }
                         }
                     },
+                    else => return error.UnsupportedKvMode,
                 }
                 m_max = new_m;
             }

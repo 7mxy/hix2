@@ -167,7 +167,7 @@ pub fn kvPoolBlockBytesTotal(
     kv_mode: types.KvCacheMode,
 ) u64 {
     const n_dsa_all: u64 = n_dsa + @as(u64, if (has_mtp) 1 else 0);
-    return n_dsa_all * (types.kvPoolBlockBytes(kv_mode, mc.head_dim) * 2 + types.kvPoolBlockBytes(kv_mode, mc.dsa_head_dim));
+    return n_dsa_all * (types.kvPoolBlockBytesK(kv_mode, mc.head_dim) + types.kvPoolBlockBytesV(kv_mode, mc.head_dim) + types.kvPoolBlockBytes(kv_mode, mc.dsa_head_dim));
 }
 
 pub fn kvIdxPoolBlockBytesTotal(
@@ -622,6 +622,7 @@ pub fn loadSpotlightGqaKernelsForDev(
 pub fn validateSpotlightKvMode(kv_mode: types.KvCacheMode) !void {
     switch (kv_mode) {
         .fp16, .int8_per32 => {},
+        else => return error.UnsupportedSpotlightKvMode,
     }
 }
 
@@ -677,6 +678,7 @@ pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaAr
         .kv_mode = switch (p.kv_mode) {
             .fp16 => abi.HIX2_SPOTLIGHT_GQA_KV_MODE_FP16,
             .int8_per32 => abi.HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PLANAR_SYM,
+            else => return error.UnsupportedSpotlightKvMode,
         },
         .kv_layout = abi.HIX2_SPOTLIGHT_GQA_KV_PLANAR_SPLIT,
         .window = 0,

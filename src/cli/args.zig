@@ -343,6 +343,11 @@ fn parseKvCacheMode(s: []const u8) !?kv_conv_pager.KvCacheMode {
     if (std.mem.eql(u8, s, "auto")) return null;
     if (std.mem.eql(u8, s, "fp16")) return .fp16;
     if (std.mem.eql(u8, s, "int8")) return .int8_per32;
+    if (std.mem.eql(u8, s, "hi2-8b")) return .hi2_8b;
+    if (std.mem.eql(u8, s, "hi2-6b")) return .hi2_6b;
+    if (std.mem.eql(u8, s, "hi2-5b")) return .hi2_5b;
+    if (std.mem.eql(u8, s, "hi2-4b")) return .hi2_4b;
+    if (std.mem.eql(u8, s, "hi4-kv")) return .hi4_kv;
     return error.InvalidArgs;
 }
 
@@ -790,10 +795,17 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.max_active_seqs = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 1, continuous_batch.MAX_ACTIVE_SEQS_LIMIT);
     } else if (std.mem.eql(u8, sp.flag, "--kv-cache")) {
         const kv = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
-        c.kv_cache_mode_opt = parseKvCacheMode(kv) catch {
-            try out.print("Error: unknown --kv-cache '{s}' (expected auto, fp16, or int8)\n", .{kv});
+        const parsed = parseKvCacheMode(kv) catch {
+            try out.print("Error: unknown --kv-cache '{s}' (expected auto, fp16, int8, hi2-8b, hi2-6b, hi2-5b, hi2-4b, or hi4-kv)\n", .{kv});
             return error.InvalidArgs;
         };
+        if (parsed) |mode| {
+            if (kv_conv_pager.isHi2Kv(mode)) {
+                try out.print("Error: --kv-cache '{s}' readers land in HI2-KV PR 2/3\n", .{kv});
+                return error.InvalidArgs;
+            }
+        }
+        c.kv_cache_mode_opt = parsed;
     } else if (std.mem.eql(u8, sp.flag, "--moe-act")) {
         const ma = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.moe_prefill_act = parseMoeAct(ma) catch {
@@ -1536,7 +1548,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --max-active-seqs <1..64>         Max concurrent scheduler slots (default: 8)
             \\  --prefill-chunk <32..4096>        Override prefill chunk size for DeepSeek V4.1, Hy4.1, and Qwen4 MoE
             \\  --prefill-span <0..16>            Layer-batched prefill span sub-chunks for offloaded DeepSeek V4.1 FITQ2 (0=auto, 1=off)
-            \\  --kv-cache <auto|fp16|int8>       KV cache precision (default: auto)
+            \\  --kv-cache <auto|fp16|int8|hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv>  KV cache precision (default: auto; hi2-*/hi4-kv readers in PR 2/3)
             \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.94)
             \\  --ram-budget-mb <n>               Host RAM offload MiB (Inkling2/Qwen4; required >0 with --spill-dir for KV disk spill, default: 0)
@@ -1866,6 +1878,17 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expectEqualStrings("/tmp/hix2-nvme", c.nvme_offload_dir.?);
         try std.testing.expectEqual(@as(usize, 16), c.max_active_seqs);
         try std.testing.expect(c.shouldResolveModel());
+    }
+
+    // HI2-KV flags parse cleanly and fail explicitly until PR 2/3 wire attention readers
+    for ([_][]const u8{ "hi2-8b", "hi2-6b", "hi2-5b", "hi2-4b", "hi4-kv" }) |kv| {
+        try std.testing.expect(kv_conv_pager.isHi2Kv((try parseKvCacheMode(kv)).?));
+        var c_hi2 = CliConfig{};
+        var hi2_buf: [256]u8 = undefined;
+        var hi2_dw: std.Io.Writer = .fixed(&hi2_buf);
+        const argv_hi2 = [_][]const u8{ "serve", "BlivionIaG/DSv4.1", "--kv-cache", kv };
+        var it_hi2 = SliceArgIter{ .items = &argv_hi2 };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c_hi2, &it_hi2, &hi2_dw));
     }
 
     // pack <dir> [out]

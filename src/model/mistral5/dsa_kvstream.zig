@@ -61,7 +61,7 @@ pub const StreamPlan = struct {
 };
 
 pub inline fn blockPairBytes(head_dim: u32, kv_mode: types.KvCacheMode) usize {
-    return @intCast(types.kvPoolBlockBytes(kv_mode, head_dim) * 2);
+    return @intCast(types.kvPoolBlockBytesK(kv_mode, head_dim) + types.kvPoolBlockBytesV(kv_mode, head_dim));
 }
 
 pub fn readLinuxMemAvailableBytes() ?u64 {

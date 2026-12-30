@@ -1037,12 +1037,13 @@ pub const Runner = struct {
             errdefer allocator.free(pool_v);
             const pool_ik = try allocator.alloc(u64, n_dsa_all);
             errdefer allocator.free(pool_ik);
-            const kv_blk_b = types.kvPoolBlockBytes(kv_mode, mc.head_dim);
+            const kv_blk_k_b = types.kvPoolBlockBytesK(kv_mode, mc.head_dim);
+            const kv_blk_v_b = types.kvPoolBlockBytesV(kv_mode, mc.head_dim);
             const idx_blk_b = types.kvPoolBlockBytes(kv_mode, mc.dsa_head_dim);
             for (0..n_dsa_all) |li| {
                 if (kv_resident_tokens == 0) {
-                    pool_k[li] = (try akv.alloc(@as(usize, pool_blocks) * kv_blk_b, 256)).va;
-                    pool_v[li] = (try akv.alloc(@as(usize, pool_blocks) * kv_blk_b, 256)).va;
+                    pool_k[li] = (try akv.alloc(@as(usize, pool_blocks) * kv_blk_k_b, 256)).va;
+                    pool_v[li] = (try akv.alloc(@as(usize, pool_blocks) * kv_blk_v_b, 256)).va;
                 } else {
                     pool_k[li] = 0;
                     pool_v[li] = 0;

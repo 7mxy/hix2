@@ -2,6 +2,7 @@
 #define HIX2_ABI_H
 
 #include "common/hix2_common_abi.h"
+#include "common/hix2_rkv_abi.h"
 #include "common/hix2_pp_abi.h"
 #include "common/hix2_fq4_abi.h"
 #include "common/hix2_glp_abi.h"

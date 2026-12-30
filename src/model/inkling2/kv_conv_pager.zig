@@ -11,9 +11,14 @@ pub const SPLIT_KV: usize = kv_pager.SPLIT_KV;
 pub const TAP_NONE: u32 = kv_pager.TAP_NONE;
 
 pub const KvCacheMode = kv_pager.KvCacheMode;
+pub const isHi2Kv = kv_pager.isHi2Kv;
 pub const KvLayerSpec = kv_pager.KvLayerSpec;
 pub const KvPager = kv_pager.KvPager;
 pub const headRecordBytes = kv_pager.headRecordBytes;
+pub const headRecordBytesK = kv_pager.headRecordBytesK;
+pub const headRecordBytesV = kv_pager.headRecordBytesV;
+pub const mlaLatentRecordBytes = kv_pager.mlaLatentRecordBytes;
+pub const protectedSideSlotBytes = kv_pager.protectedSideSlotBytes;
 pub const bytesPerBlock = kv_pager.bytesPerBlock;
 
 pub const VisitScheduleEntry = struct {

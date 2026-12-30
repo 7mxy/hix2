@@ -4,7 +4,7 @@
 
 HIX2-KIR is the hardware-aware Kernel Micro-IR, build-time planner/verifier, header-only HIP template library, and native Zig runtime scheduling architecture for `hix2`. Active `build.zig` compilation scope is **AMD RDNA1 (`gfx1011`, experimental)**, **RDNA2 (`gfx1030`)**, and **RDNA3 (`gfx1100`)** (plus `hix2-kir-metal` on Apple Silicon Metal 4/NAX); `tools/kir/targets.zig` additionally stores target metadata entries offline.
 
-Companion notes: [docs/guides/kir-portability.md](../guides/kir-portability.md) · [docs/kir_formal_verification.md](../kir_formal_verification.md) · [docs/KIR_GLP_V3_V4_SPEC.md](../KIR_GLP_V3_V4_SPEC.md)
+Companion notes: [docs/guides/kir-portability.md](../guides/kir-portability.md) · [docs/kir_formal_verification.md](../kir_formal_verification.md) · [docs/KIR_GLP_V3_V4_SPEC.md](../KIR_GLP_V3_V4_SPEC.md) · [docs/specs/hi2-kv-multimode.md](./hi2-kv-multimode.md)
 
 ---
 

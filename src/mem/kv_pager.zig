@@ -10,21 +10,66 @@ pub const TAP_NONE: u32 = abi.HIX2_TAP_NONE;
 pub const KvCacheMode = enum(u32) {
     fp16 = abi.HIX2_KV_MODE_FP16,
     int8_per32 = abi.HIX2_KV_MODE_INT8_PER32,
+    hi2_8b = abi.HIX2_KV_MODE_HI2_8B,
+    hi2_6b = abi.HIX2_KV_MODE_HI2_6B,
+    hi2_5b = abi.HIX2_KV_MODE_HI2_5B,
+    hi2_4b = abi.HIX2_KV_MODE_HI2_4B,
+    hi4_kv = abi.HIX2_KV_MODE_HI4_KV,
 };
+
+pub fn isHi2Kv(mode: KvCacheMode) bool {
+    return switch (mode) {
+        .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .hi4_kv => true,
+        .fp16, .int8_per32 => false,
+    };
+}
 
 pub const KvLayerSpec = struct {
     window: u32 = 0,
 };
 
-pub fn headRecordBytes(mode: KvCacheMode, head_dim: usize) usize {
+pub fn headRecordBytesK(mode: KvCacheMode, head_dim: usize) usize {
+    const g = head_dim / 32;
     return switch (mode) {
         .fp16 => head_dim * 2,
-        .int8_per32 => head_dim + 4 * (head_dim / 32),
+        .int8_per32 => head_dim + 4 * g,
+        .hi2_8b => head_dim + 2 * g,
+        .hi2_6b, .hi2_5b => (head_dim / 2) + (head_dim / 4) + 2 * g, // K uses 6-bit for hi2_5b asym GQA
+        .hi2_4b, .hi4_kv => (head_dim / 2) + 2 * g,
     };
 }
 
+pub fn headRecordBytesV(mode: KvCacheMode, head_dim: usize) usize {
+    const g = head_dim / 32;
+    return switch (mode) {
+        .fp16 => head_dim * 2,
+        .int8_per32 => head_dim + 4 * g,
+        .hi2_8b => head_dim + 2 * g,
+        .hi2_6b => (head_dim / 2) + (head_dim / 4) + 2 * g,
+        .hi2_5b, .hi2_4b, .hi4_kv => (head_dim / 2) + 2 * g, // V uses 4-bit for hi2_5b asym GQA
+    };
+}
+
+/// Uniform MLA latent (`c_kv`) record bytes (does not include exact FP16 `k_pe`).
+pub fn mlaLatentRecordBytes(mode: KvCacheMode, c_kv_dim: usize) usize {
+    const g = c_kv_dim / 32;
+    return switch (mode) {
+        .hi2_5b => (c_kv_dim / 2) + (c_kv_dim / 8) + 2 * g, // planar u5: [lo4][hi1][f16 scales]
+        else => headRecordBytesK(mode, c_kv_dim),
+    };
+}
+
+pub fn headRecordBytes(mode: KvCacheMode, head_dim: usize) usize {
+    return headRecordBytesK(mode, head_dim);
+}
+
 pub fn bytesPerBlock(mode: KvCacheMode, num_kv_heads: usize, head_dim: usize, block_size: usize) usize {
-    return block_size * num_kv_heads * 2 * headRecordBytes(mode, head_dim);
+    return block_size * num_kv_heads * (headRecordBytesK(mode, head_dim) + headRecordBytesV(mode, head_dim));
+}
+
+/// Per-sequence exact-FP16 side-slot bytes for protected attention sinks + recent rolling window.
+pub fn protectedSideSlotBytes(num_kv_heads: usize, head_dim: usize, sink_tokens: usize, win_tokens: usize) usize {
+    return (sink_tokens + win_tokens) * num_kv_heads * 2 * head_dim * @sizeOf(f16);
 }
 
 /// Architecture-agnostic paged KV cache allocator (FP16 and INT8 per-32 KV blocks,
@@ -1353,4 +1398,303 @@ test "KvPager.validateRaggedBatchPlan rejects sliding-window kv_len exceeding ri
     var bad_bs = fit_plan;
     bad_bs.block_size = @intCast(BLOCK_SIZE * 2);
     try std.testing.expectError(error.InvalidInvariant, pager.validateRaggedBatchPlan(&bad_bs, 0));
+}
+
+/// Bit-exact CPU oracle matching `kernels/hip/common/hix2_kir_rkv.h` and `kernels/metal/common/hix2_metal_rkv.h`.
+pub const rkv_oracle = struct {
+    pub const sign_seed: u64 = 0x4849324B56303031; // "HI2KV001"
+    pub const inv_sqrt32: f32 = 0.17677669529663689;
+
+    pub fn signWord(group_idx: u32) u32 {
+        const x = sign_seed +% (@as(u64, group_idx + 1) *% 0x9e3779b97f4a7c15);
+        var z = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        z = z ^ (z >> 31);
+        return @truncate(z);
+    }
+
+    fn flipSign(v: f32, sw: u32, lane: u5) f32 {
+        const sbit: u32 = ((sw >> lane) & 1) << 31;
+        return @bitCast(@as(u32, @bitCast(v)) ^ sbit);
+    }
+
+    fn fwht32Butterfly(in: [32]f32) [32]f32 {
+        var v = in;
+        var stride: usize = 1;
+        while (stride < 32) : (stride <<= 1) {
+            var next: [32]f32 = undefined;
+            for (0..32) |lane| {
+                const p = v[lane ^ stride];
+                next[lane] = if ((lane & stride) != 0) (p - v[lane]) else (v[lane] + p);
+            }
+            v = next;
+        }
+        for (&v) |*x| x.* *= inv_sqrt32;
+        return v;
+    }
+
+    pub fn fwht32Fwd(in: [32]f32, group_idx: u32) [32]f32 {
+        const sw = signWord(group_idx);
+        var v: [32]f32 = undefined;
+        for (0..32) |i| v[i] = flipSign(in[i], sw, @intCast(i));
+        return fwht32Butterfly(v);
+    }
+
+    pub fn fwht32Inv(in: [32]f32, group_idx: u32) [32]f32 {
+        const sw = signWord(group_idx);
+        var v = fwht32Butterfly(in);
+        for (0..32) |i| v[i] = flipSign(v[i], sw, @intCast(i));
+        return v;
+    }
+
+    fn hi2Byte(e: u32) usize {
+        return @intCast(4 * (e >> 4) + ((e & 7) >> 1));
+    }
+
+    fn hi2Shift(e: u32) u3 {
+        return @intCast(4 * ((e >> 3) & 1) + 2 * (e & 1));
+    }
+
+    fn modeBits(mode: KvCacheMode) u32 {
+        return switch (mode) {
+            .hi2_8b => 8,
+            .hi2_6b => 6,
+            .hi2_5b => 5,
+            .hi2_4b, .hi4_kv => 4,
+            else => 0,
+        };
+    }
+
+    fn waveSumAsc(v_in: [32]f32) f32 {
+        var v = v_in;
+        var stride: usize = 1;
+        while (stride < 32) : (stride <<= 1) {
+            var next: [32]f32 = undefined;
+            for (0..32) |l| next[l] = v[l] + v[l ^ stride];
+            v = next;
+        }
+        return v[0];
+    }
+
+    pub fn encodeGroup32(y: [32]f32, g: usize, head_dim: usize, mode: KvCacheMode, row: []u8) void {
+        const bits = modeBits(mode);
+        if (bits == 8) {
+            var am: f32 = 0;
+            for (y) |val| am = @max(am, @abs(val));
+            const sf = @min(@max(am * (1.0 / 127.0), 1.0e-8), 65504.0 / 127.0);
+            const sh: u16 = @bitCast(@as(f16, @floatCast(sf)));
+            const s: f32 = @floatCast(@as(f16, @bitCast(sh)));
+            const inv: f32 = if (s > 0.0) 1.0 / s else 0.0;
+            for (0..32) |l| {
+                const q = @min(127, @max(-127, @as(i32, @intFromFloat(@round(y[l] * inv)))));
+                row[g * 32 + l] = @bitCast(@as(i8, @intCast(q)));
+            }
+            std.mem.writeInt(u16, row[head_dim + g * 2 ..][0..2], sh, .little);
+            return;
+        }
+        const cmin: f32 = -@as(f32, @floatFromInt(@as(u32, 1) << @intCast(bits - 1)));
+        const cmax: f32 = @floatFromInt((@as(u32, 1) << @intCast(bits - 1)) - 1);
+        const half_top = cmax + 0.5;
+        const smax = 65504.0 / half_top;
+        var am: f32 = 0;
+        for (y) |val| am = @max(am, @abs(val));
+        const mults: [4]f32 = switch (bits) {
+            4 => .{ 1.00, 0.90, 0.80, 0.72 },
+            5 => .{ 1.00, 0.94, 0.88, 0.82 },
+            else => .{ 1.00, 0.96, 0.92, 0.88 },
+        };
+        var best_e: f32 = 0;
+        var best_s: f32 = 0;
+        var best_h: u16 = 0;
+        for (mults, 0..) |m, c| {
+            const sf = @min(am * (m / half_top), smax);
+            const sh: u16 = @bitCast(@as(f16, @floatCast(sf)));
+            const s: f32 = @floatCast(@as(f16, @bitCast(sh)));
+            const inv: f32 = if (s > 0.0) 1.0 / s else 0.0;
+            var sq: [32]f32 = undefined;
+            for (0..32) |l| {
+                const d: f32 = if (s > 0.0) blk: {
+                    const q = @min(@max(@floor(y[l] * inv), cmin), cmax);
+                    break :blk @mulAdd(f32, q + 0.5, s, -y[l]);
+                } else -y[l];
+                sq[l] = d * d;
+            }
+            const e = waveSumAsc(sq);
+            if (c == 0 or e < best_e) {
+                best_e = e;
+                best_s = s;
+                best_h = sh;
+            }
+        }
+        const inv: f32 = if (best_s > 0.0) 1.0 / best_s else 0.0;
+        const lo_bytes = head_dim / 2;
+        var scale_off = lo_bytes;
+        var w0: u32 = 0;
+        var w1: u32 = 0;
+        var mask5: u32 = 0;
+        for (0..16) |p| {
+            const q0: i32 = if (best_s > 0.0) @intFromFloat(@min(@max(@floor(y[2 * p] * inv), cmin), cmax)) else 0;
+            const q1: i32 = if (best_s > 0.0) @intFromFloat(@min(@max(@floor(y[2 * p + 1] * inv), cmin), cmax)) else 0;
+            const u_even: u32 = @bitCast(q0);
+            const u_odd: u32 = @bitCast(q1);
+            row[g * 16 + p] = @intCast((u_even & 15) | ((u_odd & 15) << 4));
+        }
+        for (0..32) |l| {
+            const q: i32 = if (best_s > 0.0) @intFromFloat(@min(@max(@floor(y[l] * inv), cmin), cmax)) else 0;
+            const u: u32 = @bitCast(q);
+            if (bits == 6) {
+                const e16: u32 = @intCast(l & 15);
+                const cbit = ((u >> 4) & 3) << hi2Shift(e16);
+                const biw: u5 = @intCast(hi2Byte(e16) * 8);
+                if (l < 16) w0 |= (cbit << biw) else w1 |= (cbit << biw);
+            } else if (bits == 5) {
+                mask5 |= (((u >> 4) & 1) << @intCast(l));
+            }
+        }
+        if (bits == 6) {
+            std.mem.writeInt(u32, row[lo_bytes + g * 8 ..][0..4], w0, .little);
+            std.mem.writeInt(u32, row[lo_bytes + g * 8 + 4 ..][0..4], w1, .little);
+            scale_off = lo_bytes + (head_dim / 4);
+        } else if (bits == 5) {
+            std.mem.writeInt(u32, row[lo_bytes + g * 4 ..][0..4], mask5, .little);
+            scale_off = lo_bytes + (head_dim / 8);
+        }
+        std.mem.writeInt(u16, row[scale_off + g * 2 ..][0..2], best_h, .little);
+    }
+
+    pub fn decodeGroup32(g: usize, head_dim: usize, mode: KvCacheMode, row: []const u8) [32]f32 {
+        const bits = modeBits(mode);
+        var out: [32]f32 = undefined;
+        if (bits == 8) {
+            const sh = std.mem.readInt(u16, row[head_dim + g * 2 ..][0..2], .little);
+            const s: f32 = @floatCast(@as(f16, @bitCast(sh)));
+            for (0..32) |l| {
+                const q: i8 = @bitCast(row[g * 32 + l]);
+                out[l] = @as(f32, @floatFromInt(q)) * s;
+            }
+            return out;
+        }
+        const lo_bytes = head_dim / 2;
+        const scale_off = switch (bits) {
+            6 => lo_bytes + (head_dim / 4),
+            5 => lo_bytes + (head_dim / 8),
+            else => lo_bytes,
+        };
+        const sh = std.mem.readInt(u16, row[scale_off + g * 2 ..][0..2], .little);
+        const s: f32 = @floatCast(@as(f16, @bitCast(sh)));
+        for (0..32) |l| {
+            const packed_b = row[g * 16 + (l >> 1)];
+            var u: u32 = if ((l & 1) != 0) (packed_b >> 4) else (packed_b & 15);
+            const q: i32 = switch (bits) {
+                6 => blk: {
+                    const hidx: usize = if (l >= 16) 4 else 0;
+                    const hw = std.mem.readInt(u32, row[lo_bytes + g * 8 + hidx ..][0..4], .little);
+                    const e16: u32 = @intCast(l & 15);
+                    const shamt: u5 = @intCast(hi2Byte(e16) * 8 + hi2Shift(e16));
+                    u |= (((hw >> shamt) & 3) << 4);
+                    break :blk if (u >= 32) @as(i32, @intCast(u)) - 64 else @as(i32, @intCast(u));
+                },
+                5 => blk: {
+                    const mask5 = std.mem.readInt(u32, row[lo_bytes + g * 4 ..][0..4], .little);
+                    u |= (((mask5 >> @intCast(l)) & 1) << 4);
+                    break :blk if (u >= 16) @as(i32, @intCast(u)) - 32 else @as(i32, @intCast(u));
+                },
+                else => if (u >= 8) @as(i32, @intCast(u)) - 16 else @as(i32, @intCast(u)),
+            };
+            out[l] = (@as(f32, @floatFromInt(q)) + 0.5) * s;
+        }
+        return out;
+    }
+
+    /// Canonical HI4 midrise bias identity:
+    ///   sum((s_q * q_i) * (s_k * (k_i + 0.5))) == (s_q * dot(q, k) + 0.5 * s_q * sum(q)) * s_k
+    pub fn hi4Q8DotGroup32(q: [32]i8, s_q: f32, k: [32]i8, s_k: f32) f32 {
+        var acc: i32 = 0;
+        var sum_q: i32 = 0;
+        for (0..32) |i| {
+            acc += @as(i32, q[i]) * @as(i32, k[i]);
+            sum_q += @as(i32, q[i]);
+        }
+        const bias_q = 0.5 * s_q * @as(f32, @floatFromInt(sum_q));
+        return (@as(f32, @floatFromInt(acc)) * s_q + bias_q) * s_k;
+    }
+};
+
+test "HI2-KV record sizing, asymmetric K6/V4 bytesPerBlock, and S4+W32 side-slot" {
+    const t = std.testing;
+    // D=128
+    try t.expectEqual(@as(usize, 136), headRecordBytesK(.hi2_8b, 128));
+    try t.expectEqual(@as(usize, 104), headRecordBytesK(.hi2_6b, 128));
+    try t.expectEqual(@as(usize, 104), headRecordBytesK(.hi2_5b, 128));
+    try t.expectEqual(@as(usize, 72), headRecordBytesV(.hi2_5b, 128));
+    try t.expectEqual(@as(usize, 88), mlaLatentRecordBytes(.hi2_5b, 128));
+    try t.expectEqual(@as(usize, 72), headRecordBytesK(.hi2_4b, 128));
+    try t.expectEqual(@as(usize, 72), headRecordBytesK(.hi4_kv, 128));
+    // D=256 (16B aligned for every g32 mode!)
+    for ([_]KvCacheMode{ .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .hi4_kv }) |m| {
+        try t.expect(isHi2Kv(m));
+        try t.expectEqual(@as(usize, 0), headRecordBytesK(m, 256) % 16);
+        try t.expectEqual(@as(usize, 0), headRecordBytesV(m, 256) % 16);
+    }
+    try t.expectEqual(@as(usize, 272), headRecordBytesK(.hi2_8b, 256));
+    try t.expectEqual(@as(usize, 208), headRecordBytesK(.hi2_6b, 256));
+    try t.expectEqual(@as(usize, 144), headRecordBytesV(.hi2_5b, 256));
+    try t.expectEqual(@as(usize, 176), mlaLatentRecordBytes(.hi2_5b, 256));
+    try t.expectEqual(@as(usize, 144), headRecordBytesK(.hi2_4b, 256));
+    // DSv4.1 MLA c_kv=512 + untouched k_pe=64 FP16 (128 B)
+    try t.expectEqual(@as(usize, 672), mlaLatentRecordBytes(.hi2_8b, 512) + 64 * 2);
+    try t.expectEqual(@as(usize, 544), mlaLatentRecordBytes(.hi2_6b, 512) + 64 * 2);
+    try t.expectEqual(@as(usize, 480), mlaLatentRecordBytes(.hi2_5b, 512) + 64 * 2);
+    try t.expectEqual(@as(usize, 416), mlaLatentRecordBytes(.hi2_4b, 512) + 64 * 2);
+    // Asymmetric bytesPerBlock for hi2_5b (K=208, V=144)
+    try t.expectEqual(@as(usize, 16 * 2 * (208 + 144)), bytesPerBlock(.hi2_5b, 2, 256, 16));
+    // S4+W32 FP16 side-slot sizing: (4+32) * 2 * 2 * 256 * 2 = 73,728 B
+    try t.expectEqual(@as(usize, 73_728), protectedSideSlotBytes(2, 256, 4, 32));
+    try t.expect(!isHi2Kv(.fp16) and !isHi2Kv(.int8_per32));
+}
+
+test "HI2-KV CPU oracle roundtrip, FWHT-32 orthogonality, and hi4_sa_sum Q8xK4 identity" {
+    const t = std.testing;
+    // Construct heavy-tailed 32-ch vector with 12x outlier + bias
+    var x: [32]f32 = undefined;
+    for (0..32) |i| {
+        x[i] = 0.3 * @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 15)) * 0.25 + 0.5;
+    }
+    x[3] = 18.0;
+    x[19] = -14.0;
+
+    // FWHT-32 forward -> inverse is exact within f32 rounding
+    const y = rkv_oracle.fwht32Fwd(x, 0);
+    const xr = rkv_oracle.fwht32Inv(y, 0);
+    for (0..32) |i| try t.expectApproxEqAbs(x[i], xr[i], 1e-5);
+
+    // Every mode round-trips cleanly with monotonic MSE ordering: 8b < 6b < 5b < 4b
+    var prev_mse: f32 = 0.0;
+    for ([_]KvCacheMode{ .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .hi4_kv }) |m| {
+        var buf: [512]u8 = undefined;
+        const rlen = mlaLatentRecordBytes(m, 128);
+        rkv_oracle.encodeGroup32(y, 0, 128, m, buf[0..rlen]);
+        const yh = rkv_oracle.decodeGroup32(0, 128, m, buf[0..rlen]);
+        const xh = rkv_oracle.fwht32Inv(yh, 0);
+        var mse: f32 = 0;
+        for (0..32) |i| mse += (x[i] - xh[i]) * (x[i] - xh[i]);
+        mse /= 32.0;
+        if (m != .hi2_8b and m != .hi4_kv) try t.expect(mse >= prev_mse);
+        if (m == .hi2_8b) try t.expect(mse < 1e-3);
+        if (m == .hi2_4b) try t.expect(mse < 0.35);
+        prev_mse = mse;
+    }
+
+    // Exact hi4_sa_sum Q8xK4 identity
+    var q: [32]i8 = undefined;
+    var k: [32]i8 = undefined;
+    for (0..32) |i| {
+        q[i] = @intCast(@as(i32, @intCast((i * 17) % 25)) - 12);
+        k[i] = @intCast(@as(i32, @intCast(i % 16)) - 8);
+    }
+    const s_q: f32 = 0.0625;
+    const s_k: f32 = 0.125;
+    var ref: f32 = 0;
+    for (0..32) |i| ref += (@as(f32, @floatFromInt(q[i])) * s_q) * ((@as(f32, @floatFromInt(k[i])) + 0.5) * s_k);
+    try t.expectApproxEqAbs(ref, rkv_oracle.hi4Q8DotGroup32(q, s_q, k, s_k), 1e-5);
 }

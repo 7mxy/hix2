@@ -102,6 +102,7 @@ pub fn validateSpotlightHeadShape(sh: *const spotlight_head_mod.SpotlightHead) !
 pub fn validateSpotlightKvMode(kv_mode: PagerMod.KvCacheMode) !void {
     switch (kv_mode) {
         .fp16, .int8_per32 => {},
+        else => return error.UnsupportedSpotlightKvMode,
     }
 }
 
@@ -144,6 +145,7 @@ pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaAr
         .kv_mode = switch (p.kv_mode) {
             .fp16 => abi.HIX2_SPOTLIGHT_GQA_KV_MODE_FP16,
             .int8_per32 => abi.HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PER32,
+            else => return error.UnsupportedSpotlightKvMode,
         },
         .kv_layout = abi.HIX2_SPOTLIGHT_GQA_KV_TOKEN_MAJOR,
         .window = 0,

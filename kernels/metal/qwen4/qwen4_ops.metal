@@ -3977,18 +3977,22 @@ kernel void hix2_qwen4_qsa_idx_topk_select_f16(
         return;
     }
 
-    threadgroup atomic_uint s_hist_at[256];
+    threadgroup atomic_uint s_hist_at[8][256];
     threadgroup uint32_t s_scan[256];
     threadgroup uint32_t s_prefix_ok;
     threadgroup uint32_t s_thresh;
 
+    const uint32_t wave = tid >> 5;
     const uint32_t scratch_stride = n_vis_tot + 1u;
     const device uint32_t* scores_u32 = reinterpret_cast<const device uint32_t*>(args.scores_scratch_va) +
         uint64_t(t) * scratch_stride;
-    const bool aligned_u4 = ((reinterpret_cast<uint64_t>(scores_u32) & 15ull) == 0ull);
-    const uint32_t n_vec = aligned_u4 ? (n_vis >> 2) : 0u;
-    const uint32_t tail_start = n_vec << 2;
-    const device uint4* scores_u4 = reinterpret_cast<const device uint4*>(scores_u32);
+    // Peel 0..3 elements when scores_u32 starts unaligned (e.g., odd n_vis_tot + 1 stride)
+    // so the entire body stays on coalesced uint4 loads across every token row.
+    const uint32_t misalign_u32 = static_cast<uint32_t>((reinterpret_cast<uint64_t>(scores_u32) >> 2) & 3ull);
+    const uint32_t head_len = min((4u - misalign_u32) & 3u, n_vis);
+    const uint32_t n_vec = (n_vis - head_len) >> 2;
+    const uint32_t tail_start = head_len + (n_vec << 2);
+    const device uint4* scores_u4 = reinterpret_cast<const device uint4*>(scores_u32 + head_len);
 
     if (tid == 0u) {
         s_prefix_ok = 0u;
@@ -4001,26 +4005,39 @@ kernel void hix2_qwen4_qsa_idx_topk_select_f16(
     for (int pass = 0; pass < 4; ++pass) {
         const uint32_t shift = uint32_t((3 - pass) * 8);
         const uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8u));
-        atomic_store_explicit(&s_hist_at[tid], 0u, memory_order_relaxed);
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            atomic_store_explicit(&s_hist_at[w][tid], 0u, memory_order_relaxed);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        if (tid < head_len) {
+            const uint32_t key = scores_u32[tid];
+            if ((key & mask) == prefix) {
+                atomic_fetch_add_explicit(&s_hist_at[wave][(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            }
+        }
         for (uint32_t vi = tid; vi < n_vec; vi += 256u) {
             const uint4 kv = scores_u4[vi];
-            if ((kv.x & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[(kv.x >> shift) & 0xFFu], 1u, memory_order_relaxed);
-            if ((kv.y & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[(kv.y >> shift) & 0xFFu], 1u, memory_order_relaxed);
-            if ((kv.z & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[(kv.z >> shift) & 0xFFu], 1u, memory_order_relaxed);
-            if ((kv.w & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[(kv.w >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            if ((kv.x & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[wave][(kv.x >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            if ((kv.y & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[wave][(kv.y >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            if ((kv.z & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[wave][(kv.z >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            if ((kv.w & mask) == prefix) atomic_fetch_add_explicit(&s_hist_at[wave][(kv.w >> shift) & 0xFFu], 1u, memory_order_relaxed);
         }
         for (uint32_t i = tail_start + tid; i < n_vis; i += 256u) {
             const uint32_t key = scores_u32[i];
             if ((key & mask) == prefix) {
-                atomic_fetch_add_explicit(&s_hist_at[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                atomic_fetch_add_explicit(&s_hist_at[wave][(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint32_t rev_bkt = 255u - tid;
-        const uint32_t c = atomic_load_explicit(&s_hist_at[rev_bkt], memory_order_relaxed);
+        uint32_t c = 0u;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            c += atomic_load_explicit(&s_hist_at[w][rev_bkt], memory_order_relaxed);
+        }
         uint32_t total = 0u;
         const uint32_t exc = hix2_metal::kir_metal_block_exc_scan_u32<256>(c, tid, s_scan, &total);
         const uint32_t inc = exc + c;
@@ -4040,6 +4057,11 @@ kernel void hix2_qwen4_qsa_idx_topk_select_f16(
     const uint32_t thresh = s_thresh;
     uint32_t local_gt = 0u;
     uint32_t local_eq = 0u;
+    if (tid < head_len) {
+        const uint32_t k = scores_u32[tid];
+        if (k > thresh) ++local_gt;
+        else if (k == thresh) ++local_eq;
+    }
     for (uint32_t vi = tid; vi < n_vec; vi += 256u) {
         const uint4 kv = scores_u4[vi];
         if (kv.x > thresh) ++local_gt; else if (kv.x == thresh) ++local_eq;
@@ -4059,9 +4081,17 @@ kernel void hix2_qwen4_qsa_idx_topk_select_f16(
     if (tid == 0u) sel_counts[t] = min(total_gt + total_eq, max_sel);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (tid < head_len) {
+        const uint32_t k = scores_u32[tid];
+        if (k > thresh) {
+            if (gt_pos < max_sel) sel_blocks[gt_pos++] = tid;
+        } else if (k == thresh) {
+            if (eq_pos < max_sel) sel_blocks[eq_pos++] = tid;
+        }
+    }
     for (uint32_t vi = tid; vi < n_vec; vi += 256u) {
         const uint4 kv = scores_u4[vi];
-        const uint32_t base_i = vi << 2;
+        const uint32_t base_i = head_len + (vi << 2);
         if (kv.x > thresh) { if (gt_pos < max_sel) sel_blocks[gt_pos++] = base_i + 0u; }
         else if (kv.x == thresh) { if (eq_pos < max_sel) sel_blocks[eq_pos++] = base_i + 0u; }
         if (kv.y > thresh) { if (gt_pos < max_sel) sel_blocks[gt_pos++] = base_i + 1u; }

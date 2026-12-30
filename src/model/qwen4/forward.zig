@@ -898,10 +898,11 @@ fn submitFitqMoeMatmul(
                     .out_f32 = 0,
                     .use_slc = fitq_slc,
                 };
+                const use_routed_t2_sk8 = rk.k.is_metal and is_v2 and use_sk4 and fd0.r_total <= 16384 and fd0.k_cols >= 512 and fk.gemv_a8_cta_sk8_t2 != null;
                 try self.device.submitKernelEx(
                     rk.q,
-                    if (use_sk4) fk.gemv_a8_cta_sk4 else fk.gemv_a8,
-                    .{ g_r, pairs, 1 },
+                    if (use_routed_t2_sk8) fk.gemv_a8_cta_sk8_t2.? else if (use_sk4) fk.gemv_a8_cta_sk4 else fk.gemv_a8,
+                    .{ if (use_routed_t2_sk8) (fd0.r_total + 31) / 32 else g_r, pairs, 1 },
                     .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&args),
@@ -1561,11 +1562,25 @@ pub fn submitV5DenseMatmulGroupUnrot(
             const fk = if (is_v2) rk.k.fitq2.forCode(fd0.code) else rk.k.fitq.forCode(fd0.code);
             // Only use multi-row GEMV (m4/m8, gy=1, no split-K) when N already saturates all CUs;
             // smaller-N projections need cta_sk4 (m<=4) or bm16_splitk (m=5..8) to saturate all CUs.
-            const use_v2_multi = is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8 and (g_r >= cu_count * 4);
+            // On Metal 4, t2_sk8 (32 rows/TG, 8-way split-K) keeps all 64 cores saturated for R<=16384
+            // (1.39-1.95x faster than t4_sk4 on 2048-8192); cta_sk4_m4/m8 handles larger R (e.g. lm_head).
+            const metal_use_t2_sk8 = rk.k.is_metal and is_v2 and fd0.r_total <= 16384 and fd0.k_cols >= 512;
+            const metal_t2_sk8_kern: ?hal.KernelDesc = if (metal_use_t2_sk8)
+                (if (m_tokens == 1) fk.gemv_a8_cta_sk8_t2 else if (m_tokens <= 4) fk.gemv_a8_cta_sk8_t2_m4 else if (m_tokens <= 8) fk.gemv_a8_cta_sk8_t2_m8 else null)
+            else
+                null;
+            const metal_sk4_multi_kern: ?hal.KernelDesc = if (metal_t2_sk8_kern != null and m_tokens > 1)
+                metal_t2_sk8_kern
+            else if (rk.k.is_metal and is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8)
+                (if (m_tokens <= 4) fk.gemv_a8_cta_sk4_m4 else fk.gemv_a8_cta_sk4_m8)
+            else
+                null;
+            const use_v2_multi = (metal_sk4_multi_kern != null) or (is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8 and (g_r >= cu_count * 4));
             const use_plain8 = is_v2 and fd0.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and rk.k.fitq2.plain8_wave32 != null and
                 types.Fitq2Kernels.canUsePlain8Wave32(self.tp_world, m_tokens, fd0.k_cols, fd0.r_total, op.out_stride);
             if (m_tokens <= 4 or use_v2_multi or use_plain8) {
-                const use_sk4 = !use_v2_multi and canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
+                const use_t2_sk8 = (metal_t2_sk8_kern != null);
+                const use_sk4 = use_t2_sk8 or (metal_sk4_multi_kern != null) or (!use_v2_multi and canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols));
                 const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const model_vram_est: u64 = @as(u64, @max(@as(u32, 1), rk.w.mc.num_hidden_layers)) * 128 * 1024 * 1024;
                 const eff_tile_bm: u32 = if (use_v2_multi and m_tokens > 4) 8 else 4;
@@ -1583,17 +1598,22 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     .out_f32 = @intFromBool(op.out_f32),
                     .use_slc = fitqUseSlcForTarget(rk.k.is_metal, fitq_spec, is_v2, m_tokens, eff_tile_bm, fd0.r_total, fd0.k_cols, fd0.code, 1, false, model_vram_est),
                 };
-                const dv_kern = if (use_plain8) rk.k.fitq2.plain8_wave32.? else if (use_v2_multi)
+                const dv_kern = if (use_plain8) rk.k.fitq2.plain8_wave32.? else if (metal_t2_sk8_kern) |tk|
+                    tk
+                else if (metal_sk4_multi_kern) |mk|
+                    mk
+                else if (use_v2_multi)
                     (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
                 else if (use_sk4)
                     fk.gemv_a8_cta_sk4
                 else
                     fk.gemv_a8;
+                const dv_gx: u32 = if (use_plain8 or use_t2_sk8) (fd0.r_total + 31) / 32 else g_r;
                 const dv_gy: u32 = if (use_plain8) (m_tokens + 3) / 4 else if (use_v2_multi) 1 else m_tokens;
                 try self.device.submitKernelEx(
                     rk.q,
                     dv_kern,
-                    .{ if (use_plain8) fd0.r_total / 32 else g_r, dv_gy, 1 },
+                    .{ dv_gx, dv_gy, 1 },
                     .{ if (use_plain8) @as(u32, 128) else if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&dv_args),

@@ -3347,6 +3347,7 @@ fn buildMetalModule(
         "kernels/metal/common/hix2_metal_block_union.h",
         "kernels/metal/common/hix2_metal_common.h",
         "kernels/metal/common/hix2_metal_epilogue.h",
+        "kernels/metal/common/hix2_metal_fitq2_dot.h",
         "kernels/metal/common/hix2_metal_fwht.h",
         "kernels/metal/common/hix2_metal_moe_sort.h",
         "kernels/metal/common/hix2_metal_nax.h",

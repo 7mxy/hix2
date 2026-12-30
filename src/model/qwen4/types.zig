@@ -243,9 +243,12 @@ pub const Qwen4Kernels = struct {
     hc_combine_norm: hal.KernelDesc,
     hc_combine_norm_quant_inj: hal.KernelDesc,
     hc_cn_down_fused: ?hal.KernelDesc = null,
+    hc_cn_down_i8_fused: ?hal.KernelDesc = null,
     moe_combine_hc_cn_down_fused: ?hal.KernelDesc = null,
+    moe_combine_hc_cn_down_i8_fused: ?hal.KernelDesc = null,
     hc_up_copy_s: ?hal.KernelDesc = null,
     hc_up_copy_s_quant_a8: ?hal.KernelDesc = null,
+    hc_up_copy_s_i8_quant_a8: ?hal.KernelDesc = null,
     hc_up_gate_mix_quant_a8_m: ?hal.KernelDesc = null,
     hc_up_gate_mix_1cw_m: ?hal.KernelDesc = null,
     hc_up_i8_1cw_m: ?hal.KernelDesc = null,
@@ -795,9 +798,12 @@ fn loadQwen4KernelsMetal(
     k.hc_combine = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_f16");
     k.hc_combine_norm = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_f16");
     k.hc_cn_down_fused = device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_down_silu_inj_f16") catch null;
+    k.hc_cn_down_i8_fused = device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_down_silu_inj_i8_f16") catch null;
     k.moe_combine_hc_cn_down_fused = device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_hc_cn_down_silu_inj_f16") catch null;
+    k.moe_combine_hc_cn_down_i8_fused = device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_hc_cn_down_silu_inj_i8_f16") catch null;
     k.hc_up_copy_s = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_copy_s_f16") catch null;
     k.hc_up_copy_s_quant_a8 = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_copy_s_quant_a8_blk128_f16") catch null;
+    k.hc_up_copy_s_i8_quant_a8 = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_copy_s_i8_quant_a8_blk128_f16") catch null;
     k.hc_up_gate_mix_quant_a8_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_quant_a8_blk128_m_f16") catch null;
     k.hc_up_gate_mix_1cw_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_1cw_m_f16") catch null;
     k.hc_up_i8_1cw_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_i8_1cw_m_f16") catch null;

@@ -5739,12 +5739,57 @@ fn submitHcCombineNormDownSiluInj(
     rk: Qwen4RankView,
     norm_w_va: u64,
     down_w_va: u64,
+    down_i8_va: u64,
+    down_sc_va: u64,
     inj_w_va: u64,
 ) !void {
     const mc = &rk.w.mc;
     const HC: u32 = mc.hc_count;
     const R: u32 = mc.hc_lowrank;
     const s_bytes: u64 = @as(u64, HC) * mc.hidden_size * 2;
+    const n_inj_tgs: u32 = if (inj_w_va != 0) HC else 0;
+    if (rk.k.hc_cn_down_i8_fused != null and down_i8_va != 0 and down_sc_va != 0 and ((down_i8_va | down_sc_va) & 15) == 0) {
+        const ArgsI8 = extern struct {
+            s_io_va: u64,
+            s_io_out_va: u64,
+            sublayer_out_va: u64,
+            inj_logits_va: u64,
+            norm_w_va: u64,
+            s_hat_out_va: u64,
+            down_i8_va: u64,
+            down_sc_va: u64,
+            inj_w_va: u64,
+            hc_u_out_va: u64,
+            hc_inj_out_va: u64,
+            hidden_size: u32,
+            r_hc: u32,
+            hc_count: u32,
+            inv_hc: f32,
+            eps: f32,
+            pad: u32,
+        };
+        const a8 = ArgsI8{
+            .s_io_va = rk.scratch.s.va,
+            .s_io_out_va = rk.scratch.gu.va,
+            .sublayer_out_va = rk.scratch.sub_out.va,
+            .inj_logits_va = rk.scratch.hc_inj.va,
+            .norm_w_va = norm_w_va,
+            .s_hat_out_va = rk.scratch.s_hat.va,
+            .down_i8_va = down_i8_va,
+            .down_sc_va = down_sc_va,
+            .inj_w_va = inj_w_va,
+            .hc_u_out_va = rk.scratch.hc_u.va,
+            .hc_inj_out_va = if (inj_w_va != 0) rk.scratch.gu.va + s_bytes else 0,
+            .hidden_size = mc.hidden_size,
+            .r_hc = R,
+            .hc_count = HC,
+            .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+            .eps = mc.rms_norm_eps,
+            .pad = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.hc_cn_down_i8_fused.?, .{ R + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a8), null, q_pipe);
+        return;
+    }
     const Args = extern struct {
         s_io_va: u64,
         s_io_out_va: u64,
@@ -5781,7 +5826,6 @@ fn submitHcCombineNormDownSiluInj(
         .eps = mc.rms_norm_eps,
         .pad = 0,
     };
-    const n_inj_tgs: u32 = if (inj_w_va != 0) HC else 0;
     try self.device.submitKernelEx(rk.q, rk.k.hc_cn_down_fused.?, .{ R + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
@@ -5796,12 +5840,71 @@ fn submitMoeCombineHcCnDownSiluInj(
     top_k: u32,
     norm_w_va: u64,
     down_w_va: u64,
+    down_i8_va: u64,
+    down_sc_va: u64,
     inj_w_va: u64,
 ) !void {
     const mc = &rk.w.mc;
     const HC: u32 = mc.hc_count;
     const R: u32 = mc.hc_lowrank;
     const s_bytes: u64 = @as(u64, HC) * mc.hidden_size * 2;
+    const n_inj_tgs: u32 = if (inj_w_va != 0) HC else 0;
+    if (rk.k.moe_combine_hc_cn_down_i8_fused != null and down_i8_va != 0 and down_sc_va != 0 and ((down_i8_va | down_sc_va) & 15) == 0) {
+        const ArgsI8 = extern struct {
+            s_io_va: u64,
+            s_io_out_va: u64,
+            x_va: u64,
+            routed_outs_va: u64,
+            shared_out_va: u64,
+            shared_gate_w_va: u64,
+            router_wts_va: u64,
+            sublayer_out_va: u64,
+            inj_logits_va: u64,
+            norm_w_va: u64,
+            s_hat_out_va: u64,
+            down_i8_va: u64,
+            down_sc_va: u64,
+            inj_w_va: u64,
+            hc_u_out_va: u64,
+            hc_inj_out_va: u64,
+            hidden_size: u32,
+            top_k: u32,
+            r_hc: u32,
+            hc_count: u32,
+            inv_hc: f32,
+            eps: f32,
+            pad0: u32,
+            pad1: u32,
+        };
+        const a8 = ArgsI8{
+            .s_io_va = rk.scratch.s.va,
+            .s_io_out_va = rk.scratch.gu.va,
+            .x_va = x_va,
+            .routed_outs_va = routed_outs_va,
+            .shared_out_va = shared_out_va,
+            .shared_gate_w_va = shared_gate_w_va,
+            .router_wts_va = router_wts_va,
+            .sublayer_out_va = rk.scratch.sub_out.va,
+            .inj_logits_va = rk.scratch.hc_inj.va,
+            .norm_w_va = norm_w_va,
+            .s_hat_out_va = rk.scratch.s_hat.va,
+            .down_i8_va = down_i8_va,
+            .down_sc_va = down_sc_va,
+            .inj_w_va = inj_w_va,
+            .hc_u_out_va = rk.scratch.hc_u.va,
+            .hc_inj_out_va = if (inj_w_va != 0) rk.scratch.gu.va + s_bytes else 0,
+            .hidden_size = mc.hidden_size,
+            .top_k = top_k,
+            .r_hc = R,
+            .hc_count = HC,
+            .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+            .eps = mc.rms_norm_eps,
+            .pad0 = 0,
+            .pad1 = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.moe_combine_hc_cn_down_i8_fused.?, .{ R + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a8), null, q_pipe);
+        return;
+    }
     const Args = extern struct {
         s_io_va: u64,
         s_io_out_va: u64,
@@ -5852,7 +5955,6 @@ fn submitMoeCombineHcCnDownSiluInj(
         .pad0 = 0,
         .pad1 = 0,
     };
-    const n_inj_tgs: u32 = if (inj_w_va != 0) HC else 0;
     try self.device.submitKernelEx(rk.q, rk.k.moe_combine_hc_cn_down_fused.?, .{ R + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
@@ -5926,6 +6028,53 @@ fn submitHcUpCopySQuantA8(
     const R: u32 = mc.hc_lowrank;
     const s_bytes: u64 = @as(u64, HC) * H * 2;
     const hc_ctr_off: u64 = (types.v5_splitk_slots - 1) * 4096 + 3072;
+    if (rk.k.hc_up_copy_s_i8_quant_a8 != null and
+        up_i8_va != 0 and up_sc_va != 0 and HC == 4 and R == 256 and H >= 128 and (H & 127) == 0 and
+        ((rk.scratch.hc_u.va | up_i8_va | up_sc_va | rk.scratch.s_hat.va | out_va | rk.scratch.s.va | rk.scratch.gu.va) & 15) == 0)
+    {
+        const CopyQuantI8Args = extern struct {
+            hc_u_va: u64,
+            up_i8_va: u64,
+            up_sc_va: u64,
+            s_hat_va: u64,
+            out_va: u64,
+            s_dst_va: u64,
+            s_src_va: u64,
+            inj_dst_va: u64,
+            inj_src_va: u64,
+            sign_in_va: u64,
+            out_i8_va: u64,
+            out_sc_va: u64,
+            out_sum_va: u64,
+            ctr_va: u64,
+            hidden_size: u32,
+            hc_count: u32,
+            r_hc: u32,
+            inv_hc: f32,
+        };
+        const a8 = CopyQuantI8Args{
+            .hc_u_va = rk.scratch.hc_u.va,
+            .up_i8_va = up_i8_va,
+            .up_sc_va = up_sc_va,
+            .s_hat_va = rk.scratch.s_hat.va,
+            .out_va = out_va,
+            .s_dst_va = rk.scratch.s.va,
+            .s_src_va = rk.scratch.gu.va,
+            .inj_dst_va = if (has_inj) rk.scratch.hc_inj.va else 0,
+            .inj_src_va = if (has_inj) rk.scratch.gu.va + s_bytes else 0,
+            .sign_in_va = vh.fitq_desc0.sign_in_va,
+            .out_i8_va = rk.scratch.x_i8.va,
+            .out_sc_va = rk.scratch.x_sc.va,
+            .out_sum_va = rk.scratch.x_sum.va,
+            .ctr_va = rk.scratch.fitq2_unrot_ctr.va + hc_ctr_off,
+            .hidden_size = H,
+            .hc_count = HC,
+            .r_hc = R,
+            .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.hc_up_copy_s_i8_quant_a8.?, .{ (H + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a8), null, q_pipe);
+        return false;
+    }
     if (rk.k.hc_up_i8_1cw_m != null and rk.k.fitq2_quant_a8_wave != null and
         up_i8_va != 0 and up_sc_va != 0 and HC == 4 and R == 256 and H >= 128 and (H & 127) == 0 and
         ((rk.scratch.hc_u.va | up_i8_va | up_sc_va | rk.scratch.s_hat.va | out_va | rk.scratch.s.va | rk.scratch.gu.va) & 15) == 0)
@@ -10432,7 +10581,7 @@ fn submitLayerMoePreRouter(
         if (mlp_prequant) {
             try submitHcCombineNormQuantInj(self, rk, &lw.mlp_hc, m_tot, mlp_skip_shat_f16, mlp_precomp_inj);
         } else if (canUseMetalHcCnDownFused(rk, w, m_tot, lw.mlp_hc.down.va, lw.mlp_hc.inj.va)) {
-            try submitHcCombineNormDownSiluInj(self, rk, lw.mlp_hc.norm.va, lw.mlp_hc.down.va, lw.mlp_hc.inj.va);
+            try submitHcCombineNormDownSiluInj(self, rk, lw.mlp_hc.norm.va, lw.mlp_hc.down.va, lw.mlp_hc.down_i8.va, lw.mlp_hc.down_sc.va, lw.mlp_hc.inj.va);
             mlp_down_done = true;
         } else {
             try submitHcCombineNorm(self, rk, lw.mlp_hc.norm.va, rk.scratch.s_hat.va, m_tot);
@@ -11329,6 +11478,8 @@ fn finishLayerMoePostRouter(
                     top_k,
                     next_attn_norm_va,
                     next_hc.down.va,
+                    next_hc.down_i8.va,
+                    next_hc.down_sc.va,
                     next_hc.inj.va,
                 );
                 try markRank0Phase(self, .moe, emit_phase, graph0);
@@ -11435,7 +11586,7 @@ fn finishLayerMoePostRouter(
                 const norm_w_va = if (w == 1) next_attn_norm_va else rk.w.layers[l + 1].attn_hc.norm.va;
                 if (!next_has_ple and l + 1 < rk.w.layers.len and canUseMetalHcCnDownFused(rk, w, m_tot, rk.w.layers[l + 1].attn_hc.down.va, rk.w.layers[l + 1].attn_hc.inj.va)) {
                     const next_hc = &rk.w.layers[l + 1].attn_hc;
-                    try submitHcCombineNormDownSiluInj(self, rk, norm_w_va, next_hc.down.va, next_hc.inj.va);
+                    try submitHcCombineNormDownSiluInj(self, rk, norm_w_va, next_hc.down.va, next_hc.down_i8.va, next_hc.down_sc.va, next_hc.inj.va);
                     next_down_done = true;
                 } else {
                     try submitHcCombineNorm(self, rk, norm_w_va, rk.scratch.s_hat.va, m_tot);

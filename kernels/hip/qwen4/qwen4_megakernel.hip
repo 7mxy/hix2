@@ -5060,8 +5060,12 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         s_loop.s_hat_ready = ((sf & 4u) != 0u) ? 1u : 0u;
                         s_loop.phase = ((sf & 2u) != 0u) ? 9u : 0u;
                         if ((sf & 2u) != 0u && cta == 0u) {
-                            const uint32_t t_lo = hix2_load_u32_glc(&sc->t0_clk_lo);
-                            const uint32_t t_hi = hix2_load_u32_glc(&sc->t0_clk_hi);
+                            G_CPTR(Hix2Qwen4VerifyStepCache) t_sc = ((sf & 8u) != 0u)
+                                ? reinterpret_cast<G_CPTR(Hix2Qwen4VerifyStepCache)>(
+                                      st->barrier_gen_va - 2ull * kHix2Qwen4VerifyRegionGenBytes + kHix2Qwen4VerifyStepCacheOff)
+                                : sc;
+                            const uint32_t t_lo = hix2_load_u32_glc(&t_sc->t0_clk_lo);
+                            const uint32_t t_hi = hix2_load_u32_glc(&t_sc->t0_clk_hi);
                             s_loop.t0_clk = static_cast<uint64_t>(t_lo) | (static_cast<uint64_t>(t_hi) << 32);
                         }
                         s_loop.run_gem = 0u;

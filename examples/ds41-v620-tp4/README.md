@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash on four V620s
 
-Experimental, opt-in serving preset for the 1214 FITQ2 2.60 bpw checkpoint on Linux KFD. Build the host and GPU modules from the same revision. The staging ABI changes in this branch.
+Experimental, opt-in serving preset for the 1214 FITQ2 2.60 bpw checkpoint on Linux KFD. Build the host and GPU modules from the same revision.
 
 **Quality warning.** Long prompts can use approximate prefill. The engine can skip layers on the early part of a prompt and run the full stack on the tail. This can change output, even with greedy decoding. The preset disables host prefix checkpoints. Omit the preset for normal full-depth serving. Do not use the preset for correctness baselines.
 
@@ -15,7 +15,7 @@ export HIX2_DS41_FITQ2_LAYER_SLOTS="$PWD/examples/ds41-v620-tp4/counts-24.json"
   --hsaco-dir ./zig-out/hsaco --preset ds41-fitq2-v620-tp4
 ```
 
-The example files contain only integer arrays. The first is a permutation of the 384 expert IDs for each of 40 layers. The second contains 40 resident slot counts for each of four ranks. These counts depend on the checkpoint, expert order and memory budget. Supply both to reproduce the example placement. Omit both to let the loader plan placement. The server reads existing maps. Map collection and export are separate.
+The example files contain only integer arrays. The first is a permutation of the 384 expert IDs for each of 40 layers. The second contains 40 resident slot counts for each of four ranks. These counts depend on the checkpoint, expert order and memory budget. Supply both to reproduce the example placement. Omit both to let the loader plan placement. The preset reads these two files directly. The upstream `--expert-profile` and `--expert-profile-save` options use a different format. Leave them unset to reproduce this placement.
 
 ## Defaults and overrides
 

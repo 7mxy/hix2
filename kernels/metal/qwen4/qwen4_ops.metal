@@ -2519,8 +2519,11 @@ kernel void hix2_qwen4_gdn_norm_gate_fwht_i8(
     const device uint16_t* z_t = reinterpret_cast<const device uint16_t*>(args.z_va) + tok_off;
     const device uint16_t* nw_p = reinterpret_cast<const device uint16_t*>(args.norm_w_va);
     const device uint16_t* ics = reinterpret_cast<const device uint16_t*>(args.inv_col_scale_va);
+    const device uint32_t* sig = (args.fitq_sign_in_va != 0ull) ? reinterpret_cast<const device uint32_t*>(args.fitq_sign_in_va) : nullptr;
     device int8_t* out_i8_t = reinterpret_cast<device int8_t*>(args.out_i8_va) + tok_off;
     device float* out_sc = reinterpret_cast<device float*>(args.out_sc_va);
+    device int32_t* out_sum = (args.out_sum_va != 0ull) ? reinterpret_cast<device int32_t*>(args.out_sum_va) : nullptr;
+    const bool is_blk128 = (out_sum != nullptr);
 
     const uint2 nw_u2 = *reinterpret_cast<const device uint2*>(nw_p + lane * 4u);
     float nw0, nw1, nw2, nw3;
@@ -2549,23 +2552,51 @@ kernel void hix2_qwen4_gdn_norm_gate_fwht_i8(
         float f1 = hix2_round_f16_f((y4.y * inv_rms) * nw1 * (use_silu ? (z1 * s1) : s1));
         float f2 = hix2_round_f16_f((y4.z * inv_rms) * nw2 * (use_silu ? (z2 * s2) : s2));
         float f3 = hix2_round_f16_f((y4.w * inv_rms) * nw3 * (use_silu ? (z3 * s3) : s3));
-        if (ics != nullptr) {
-            const uint2 ic_u2 = *reinterpret_cast<const device uint2*>(ics + col0);
-            float i0, i1, i2, i3;
-            hix2_unpack_h2_word(ic_u2.x, i0, i1);
-            hix2_unpack_h2_word(ic_u2.y, i2, i3);
-            f0 *= i0; f1 *= i1; f2 *= i2; f3 *= i3;
+        if (is_blk128) {
+            if (sig != nullptr) {
+                const uint32_t sw = sig[col0 >> 5];
+                const uint32_t b = col0 & 31u;
+                if (((sw >> (b + 0u)) & 1u) != 0u) f0 = -f0;
+                if (((sw >> (b + 1u)) & 1u) != 0u) f1 = -f1;
+                if (((sw >> (b + 2u)) & 1u) != 0u) f2 = -f2;
+                if (((sw >> (b + 3u)) & 1u) != 0u) f3 = -f3;
+            }
+            hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
+            f0 *= fwht128_norm;
+            f1 *= fwht128_norm;
+            f2 *= fwht128_norm;
+            f3 *= fwht128_norm;
+            float h_am = fmax(fmax(fabs(f0), fabs(f1)), fmax(fabs(f2), fabs(f3)));
+            h_am = hix2_metal::kir_metal_wave_max_f32(h_am);
+            const float inv = (h_am > 0.0f) ? (127.0f / h_am) : 0.0f;
+            const uint32_t q4 = hix2_metal::kir_metal_pack_i8x4(f0, f1, f2, f3, inv);
+            *reinterpret_cast<device uint32_t*>(out_i8_t + col0) = q4;
+            const int32_t sloc = hix2_metal::kir_metal_wave_sum_i32(hix2_dot_i8x4_s16(q4, 0x01010101u, 0));
+            if (lane == 0u) {
+                const uint64_t blk_idx = uint64_t(t) * h_v + hv;
+                out_sc[blk_idx] = h_am * (1.0f / 127.0f);
+                out_sum[blk_idx] = sloc;
+            }
+        } else {
+            if (ics != nullptr) {
+                const uint2 ic_u2 = *reinterpret_cast<const device uint2*>(ics + col0);
+                float i0, i1, i2, i3;
+                hix2_unpack_h2_word(ic_u2.x, i0, i1);
+                hix2_unpack_h2_word(ic_u2.y, i2, i3);
+                f0 *= i0; f1 *= i1; f2 *= i2; f3 *= i3;
+            }
+            const uint cbase = args.col_off + col0;
+            f0 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 0u, args.seed);
+            f1 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 1u, args.seed);
+            f2 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 2u, args.seed);
+            f3 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 3u, args.seed);
+            hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
+            const float4 rv = float4(f0 * fwht128_norm, f1 * fwht128_norm, f2 * fwht128_norm, f3 * fwht128_norm);
+            rot_cache[hi++] = rv;
+            local_am = fmax(local_am, fmax(fmax(fabs(rv.x), fabs(rv.y)), fmax(fabs(rv.z), fabs(rv.w))));
         }
-        const uint cbase = args.col_off + col0;
-        f0 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 0u, args.seed);
-        f1 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 1u, args.seed);
-        f2 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 2u, args.seed);
-        f3 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 3u, args.seed);
-        hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
-        const float4 rv = float4(f0 * fwht128_norm, f1 * fwht128_norm, f2 * fwht128_norm, f3 * fwht128_norm);
-        rot_cache[hi++] = rv;
-        local_am = fmax(local_am, fmax(fmax(fabs(rv.x), fabs(rv.y)), fmax(fabs(rv.z), fabs(rv.w))));
     }
+    if (is_blk128) return;
 
     const float tok_am = hix2_metal::kir_metal_block_max_f32<256>(local_am, tid, s_red);
     const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;

@@ -339,4 +339,34 @@ static inline void kir_metal_rasterize_tile(int lb, int ntm, int ntn, thread int
     tn = col_base + (rem - tm * col_w);
 }
 
+// Cooperative 16-byte coalesced staging of gathered int8 MoE activation tile A[BM, BK]
+// from global memory into threadgroup memory (zero padding, bank-aligned uint4 transfers).
+template <uint32_t BM, uint32_t BK, uint32_t CTA_THREADS>
+static inline void kir_metal_moe_stage_a_u4(
+    device const int8_t* x_i8,
+    threadgroup int8_t* tg_a,
+    threadgroup const int32_t* s_pid,
+    uint32_t count,
+    uint32_t x_stride,
+    uint32_t k0,
+    uint32_t tid,
+    uint32_t x_i8_div = 1u) {
+    static_assert((BK % 16u) == 0u, "BK must be divisible by 16");
+    constexpr uint32_t U4_PER_ROW = BK / 16u;
+    constexpr uint32_t TOT_U4 = BM * U4_PER_ROW;
+    for (uint32_t i = tid; i < TOT_U4; i += CTA_THREADS) {
+        const uint32_t ar = i / U4_PER_ROW;
+        const uint32_t ac16 = (i % U4_PER_ROW) << 4;
+        metal::uint4 av = metal::uint4(0u);
+        if (ar < count) {
+            const int32_t p = s_pid[ar];
+            if (p >= 0) {
+                const uint32_t x_row = (x_i8_div > 1u) ? (uint32_t(p) / x_i8_div) : uint32_t(p);
+                av = *reinterpret_cast<device const metal::uint4*>(x_i8 + uint64_t(x_row) * x_stride + k0 + ac16);
+            }
+        }
+        *reinterpret_cast<threadgroup metal::uint4*>(tg_a + ar * BK + ac16) = av;
+    }
+}
+
 } // namespace hix2_metal

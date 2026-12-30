@@ -3843,7 +3843,7 @@ static inline void hix2_v7_moe_stage_a_64x32(
 }
 
 // Generalized BK-tiled stage helpers for Metal 4 NAX MoE BM=64 fast paths (BK in {64, 128}).
-template <uint32_t BK>
+template <uint32_t BK, uint32_t CTA_THREADS = 128u>
 static inline void hix2_v7_moe_stage_a_64xBK(
     device const int8_t* x_i8,
     threadgroup int8_t* tg_a,
@@ -3853,24 +3853,11 @@ static inline void hix2_v7_moe_stage_a_64xBK(
     uint32_t k0,
     uint32_t tid,
     uint32_t x_i8_div = 1u) {
-    constexpr uint32_t U4_PER_ROW = BK / 16u;
-    constexpr uint32_t TOT_U4 = 64u * U4_PER_ROW;
-    for (uint32_t i = tid; i < TOT_U4; i += 128u) {
-        const uint32_t ar = i / U4_PER_ROW;
-        const uint32_t ac16 = (i % U4_PER_ROW) << 4;
-        uint4 av = uint4(0u);
-        if (ar < count) {
-            const int32_t p = s_pid[ar];
-            if (p >= 0) {
-                const uint32_t x_row = (x_i8_div > 1u) ? (uint32_t(p) / x_i8_div) : uint32_t(p);
-                av = *reinterpret_cast<device const uint4*>(x_i8 + uint64_t(x_row) * x_stride + k0 + ac16);
-            }
-        }
-        *reinterpret_cast<threadgroup uint4*>(tg_a + ar * BK + ac16) = av;
-    }
+    hix2_metal::kir_metal_moe_stage_a_u4<64u, BK, CTA_THREADS>(
+        x_i8, tg_a, s_pid, count, x_stride, k0, tid, x_i8_div);
 }
 
-template <uint32_t BN, uint32_t BK>
+template <uint32_t BN, uint32_t BK, uint32_t NUM_WAVES = 4u, uint32_t CID = 0xFFu>
 static inline void hix2_v7_moe_stage_b_BNxBK(
     device const Hix2Hi2V7Desc* desc,
     device const uint32_t* codes,
@@ -3885,14 +3872,15 @@ static inline void hix2_v7_moe_stage_b_BNxBK(
     constexpr uint32_t RT_N = BN / 16u;
     constexpr uint32_t KT_N = BK / 16u;
     constexpr uint32_t TOT_TILES = RT_N * KT_N;
-    for (uint32_t ti = wave; ti < TOT_TILES; ti += 4u) {
+    const uint32_t cid_eff = (CID == 0xFFu) ? cid_rt : CID;
+    for (uint32_t ti = wave; ti < TOT_TILES; ti += NUM_WAVES) {
         const uint32_t rtl = ti / KT_N;
         const uint32_t ktl = ti % KT_N;
         const uint32_t rt = (r0 >> 4) + rtl;
         const uint32_t kt = kt0 + ktl;
         uint32_t q03 = 0u, q47 = 0u;
         if (rt < n_rt) {
-            hix2_v7_decode_tile_pair_for_lane(desc, codes, is_soa, kt, rt, n_rt, lane, cid_rt, q03, q47);
+            hix2_v7_decode_tile_pair_for_lane(desc, codes, is_soa, kt, rt, n_rt, lane, cid_eff, q03, q47);
         }
         const uint32_t b_row = (rtl << 4) + (lane >> 1);
         const uint32_t b_col = (ktl << 4) + ((lane & 1u) << 3);
@@ -3900,6 +3888,77 @@ static inline void hix2_v7_moe_stage_b_BNxBK(
         *reinterpret_cast<threadgroup uint32_t*>(tg_b + b_row * BK + b_col + 4u) = q47;
     }
 }
+
+#if HIX2_METAL_HAS_NAX
+template <uint32_t CID>
+static inline void hix2_v7_moe_w13_bk128_loop(
+    device const Hix2Hi2V7Desc* desc,
+    device const uint32_t* codes,
+    bool is_soa,
+    uint32_t cid_rt,
+    device const int8_t* x_i8,
+    threadgroup int8_t* tg_a,
+    threadgroup int8_t* tg_b,
+    threadgroup int32_t* s_pid,
+    uint32_t count,
+    uint32_t x_stride,
+    uint32_t x_i8_div,
+    uint32_t r0,
+    uint32_t n_rt,
+    uint32_t k_cols,
+    uint32_t tid,
+    uint32_t wave,
+    uint32_t lane,
+    thread hix2_metal::KirMetalNaxGemmI8<64, 64, 128, 4, 1>::op_type& op128,
+    thread decltype(op128.template get_destination_cooperative_tensor<
+        hix2_metal::KirMetalNaxGemmI8<64, 64, 128, 4, 1>::tg_tensor_a,
+        hix2_metal::KirMetalNaxGemmI8<64, 64, 128, 4, 1>::tg_tensor_b,
+        int32_t>())& cT) {
+    using Gemm128 = hix2_metal::KirMetalNaxGemmI8<64, 64, 128, 4, 1>;
+    const uint32_t n_ch128 = k_cols >> 7;
+    for (uint32_t ch = 0u; ch < n_ch128; ++ch) {
+        hix2_v7_moe_stage_a_64xBK<128u, 128u>(x_i8, tg_a, s_pid, count, x_stride, ch << 7, tid, x_i8_div);
+        hix2_v7_moe_stage_b_BNxBK<64u, 128u, 4u, CID>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 3, wave, lane, tg_b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        Gemm128::run_tg(op128, tg_a, tg_b, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+template <uint32_t CID>
+static inline void hix2_v7_moe_w2_bk128_loop(
+    device const Hix2Hi2V7Desc* desc,
+    device const uint32_t* codes,
+    bool is_soa,
+    uint32_t cid_rt,
+    device const int8_t* x_i8,
+    threadgroup int8_t* tg_a,
+    threadgroup int8_t* tg_b,
+    threadgroup int32_t* s_pid,
+    uint32_t count,
+    uint32_t x_stride,
+    uint32_t col0,
+    uint32_t n_rt,
+    uint32_t k_cols,
+    uint32_t tid,
+    uint32_t wave,
+    uint32_t lane,
+    thread hix2_metal::KirMetalNaxGemmI8<64, 128, 128, 8, 1>::op_type& op128,
+    thread decltype(op128.template get_destination_cooperative_tensor<
+        hix2_metal::KirMetalNaxGemmI8<64, 128, 128, 8, 1>::tg_tensor_a,
+        hix2_metal::KirMetalNaxGemmI8<64, 128, 128, 8, 1>::tg_tensor_b,
+        int32_t>())& cT) {
+    using Gemm128 = hix2_metal::KirMetalNaxGemmI8<64, 128, 128, 8, 1>;
+    const uint32_t n_ch128 = k_cols >> 7;
+    for (uint32_t ch = 0u; ch < n_ch128; ++ch) {
+        hix2_v7_moe_stage_a_64xBK<128u, 256u>(x_i8, tg_a, s_pid, count, x_stride, ch << 7, tid);
+        hix2_v7_moe_stage_b_BNxBK<128u, 128u, 8u, CID>(desc, codes, is_soa, cid_rt, col0, n_rt, ch << 3, wave, lane, tg_b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        Gemm128::run_tg(op128, tg_a, tg_b, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#endif
 
 // Grid: (r_total / 64, max_tiles, 1), Threadgroup: (128, 1, 1)
 // Metal 4 NAX: uses 64x64x128 direct coop-tensor epilogue when !has_exp && k_cols % 128 == 0
@@ -3982,13 +4041,13 @@ kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w13_bm64(
         Gemm128::op_type op128;
         auto cT = op128.get_destination_cooperative_tensor<Gemm128::tg_tensor_a, Gemm128::tg_tensor_b, int32_t>();
         Gemm128::zero_coop_tensor(cT);
-        const uint32_t n_ch128 = k_cols >> 7;
-        for (uint32_t ch = 0u; ch < n_ch128; ++ch) {
-            hix2_v7_moe_stage_a_64xBK<128u>(x_i8, s_mem.bk128.A, s_pid, count, x_stride, ch << 7, tid, x_i8_div);
-            hix2_v7_moe_stage_b_BNxBK<64u, 128u>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 3, wave, lane, s_mem.bk128.B);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            Gemm128::run_tg(op128, s_mem.bk128.A, s_mem.bk128.B, cT);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        switch (cid_rt) {
+            case 9u:  hix2_v7_moe_w13_bk128_loop<9u>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+            case 10u: hix2_v7_moe_w13_bk128_loop<10u>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+            case 17u: hix2_v7_moe_w13_bk128_loop<17u>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+            case 18u: hix2_v7_moe_w13_bk128_loop<18u>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+            case 38u: hix2_v7_moe_w13_bk128_loop<38u>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+            default:  hix2_v7_moe_w13_bk128_loop<0xFFu>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, x_i8_div, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
         }
         constexpr uint32_t CAP = (64u * 64u) / 128u;
         #pragma unroll
@@ -4180,9 +4239,10 @@ kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128_bm64(
 #if HIX2_METAL_HAS_NAX
     threadgroup union {
         struct {
-            int8_t A[64 * 64];
-            int8_t B[128 * 64];
-        } bk64;
+            int8_t A[64 * 128];
+            int8_t B[128 * 128];
+        } bk128;
+        float u[16 * 128];
         struct {
             int8_t A[64 * 32];
             int8_t B[32 * 32];
@@ -4192,12 +4252,13 @@ kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128_bm64(
     threadgroup int8_t* tg_a = s_mem.bk32.A;
     threadgroup int8_t* tg_b = s_mem.bk32.B;
     threadgroup int32_t* tg_c = s_mem.bk32.C;
+    threadgroup float* tg_u = s_mem.u;
 #else
     threadgroup int8_t tg_a[64 * 32];
     threadgroup int8_t tg_b[32 * 32];
     threadgroup int32_t tg_c[64 * 32];
-#endif
     threadgroup float tg_u[16 * 128];
+#endif
     threadgroup int32_t s_pid[64];
 
     if (tid < 64u) {
@@ -4227,21 +4288,21 @@ kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128_bm64(
     const uint32_t n_chunks = k_cols >> 5;
 
 #if HIX2_METAL_HAS_NAX
-    if (!has_exp && ((k_cols & 63u) == 0u)) {
-        // Single 64x128x64 NAX matmul2d (128 -> 16 barriers/tile, 1.47x faster on M5U, bit-exact).
-        using Gemm64 = hix2_metal::KirMetalNaxGemmI8<64, 128, 64, 4, 1>;
-        Gemm64::op_type op64;
-        auto cT = op64.get_destination_cooperative_tensor<Gemm64::tg_tensor_a, Gemm64::tg_tensor_b, int32_t>();
-        Gemm64::zero_coop_tensor(cT);
-        const uint32_t n_ch64 = k_cols >> 6;
-        for (uint32_t ch = 0u; ch < n_ch64; ++ch) {
-            hix2_v7_moe_stage_a_64xBK<64u>(x_i8, s_mem.bk64.A, s_pid, count, x_stride, ch << 6, tid);
-            hix2_v7_moe_stage_b_BNxBK<128u, 64u>(desc, codes, is_soa, cid_rt, col0, n_rt, ch << 2, wave, lane, s_mem.bk64.B);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            Gemm64::run_tg(op64, s_mem.bk64.A, s_mem.bk64.B, cT);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!has_exp && ((k_cols & 127u) == 0u)) {
+        // 64x128x128 (8 waves, 24 KiB TG reusing s_mem for tg_u) + hoisted CID switch (1.30x faster on M5U).
+        using Gemm128 = hix2_metal::KirMetalNaxGemmI8<64, 128, 128, 8, 1>;
+        Gemm128::op_type op128;
+        auto cT = op128.get_destination_cooperative_tensor<Gemm128::tg_tensor_a, Gemm128::tg_tensor_b, int32_t>();
+        Gemm128::zero_coop_tensor(cT);
+        switch (cid_rt) {
+            case 9u:  hix2_v7_moe_w2_bk128_loop<9u>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, col0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+            case 10u: hix2_v7_moe_w2_bk128_loop<10u>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, col0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+            case 17u: hix2_v7_moe_w2_bk128_loop<17u>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, col0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+            case 18u: hix2_v7_moe_w2_bk128_loop<18u>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, col0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+            case 38u: hix2_v7_moe_w2_bk128_loop<38u>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, col0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+            default:  hix2_v7_moe_w2_bk128_loop<0xFFu>(desc, codes, is_soa, cid_rt, x_i8, s_mem.bk128.A, s_mem.bk128.B, s_pid, count, x_stride, col0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
         }
-        constexpr uint32_t CAP = (64u * 128u) / 128u;
+        constexpr uint32_t CAP = (64u * 128u) / 256u;
         for (uint32_t mb = 0u; mb < 64u; mb += 16u) {
             if (mb >= count) break;
             const uint32_t m_cnt = min(16u, count - mb);
@@ -4265,7 +4326,7 @@ kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128_bm64(
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint32_t lm = wave; lm < m_cnt; lm += 4u) {
+            for (uint32_t lm = wave; lm < m_cnt; lm += 8u) {
                 const int32_t p = s_pid[mb + lm];
                 if (p < 0) continue;
                 const uint32_t pid = uint32_t(p);

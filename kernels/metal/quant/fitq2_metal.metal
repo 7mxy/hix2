@@ -297,6 +297,22 @@ static inline float fitq2_blk_contrib_f4(float4 blk_acc, float unit, float x_sc,
     return hix2_metal::kir_metal_fitq2_blk_contrib_f4(blk_acc, sh_c, unit, x_sc, x_sum);
 }
 
+static inline void fitq2_unpack_q_s16(
+    thread const uint32_t (&q)[4],
+    thread short4& qs0, thread short4& qs1, thread short4& qs2, thread short4& qs3) {
+    hix2_metal::kir_metal_fitq2_unpack_q_s16(q, qs0, qs1, qs2, qs3);
+}
+
+static inline int32_t fitq2_dot16_s16_u4(short4 qs0, short4 qs1, short4 qs2, short4 qs3, uint4 xv) {
+    return hix2_metal::kir_metal_fitq2_dot16_s16_u4(qs0, qs1, qs2, qs3, xv);
+}
+
+template <uint32_t CodeId>
+static inline float fitq2_blk_contrib_i32(int32_t dot_i, float unit, float x_sc, int32_t x_sum, float dyn_shift_c = 0.0f) {
+    const float sh_c = fitq2_is_v4_template<CodeId>() ? dyn_shift_c : Fitq2CodeMeta<CodeId>::kShiftC;
+    return hix2_metal::kir_metal_fitq2_blk_contrib_i32(dot_i, sh_c, unit, x_sc, x_sum);
+}
+
 constant constexpr uint32_t kFitq2CoarseK0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
 constant constexpr uint32_t kFitq2CoarseK1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
 
@@ -462,7 +478,9 @@ static inline void fitq2_decode_tile_row(
 
         uint32_t raw_arr[4];
         if constexpr (M::Wc == 16u && M::kS == 8u && M::L == 32u) {
-            const uint32_t wc_prev = simd_shuffle(wc0, static_cast<ushort>(plan.prev_lane));
+            const uint32_t wc_prev = M::needsXor80
+                ? simd_shuffle(wc0, static_cast<ushort>(plan.prev_lane))
+                : tile_ptr[(r + 15u) & 15u];
             raw_arr[0] = hix2_metal_alignbit(wc_prev, wc0, 24u);
             raw_arr[1] = hix2_metal_alignbit(wc_prev, wc0, 16u);
             raw_arr[2] = hix2_metal_alignbit(wc_prev, wc0, 8u);
@@ -1506,22 +1524,39 @@ static inline void fitq2_gemv_a8_impl(
     float acc_f32 = 0.0f;
 
     if (tile_valid) {
+        constexpr bool UseS16 = (!Fitq2CodeMeta<CodeId>::needsXor80 && !Fitq2CodeMeta<CodeId>::isPlain8);
         for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
             const uint32_t kt_begin = kb * 8u;
             const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
-            float4 blk_acc = float4(0.0f);
-            for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
-                uint32_t q[4];
-                if constexpr (fitq2_is_v4_template<CodeId>()) {
-                    fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
-                } else {
-                    fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+            if constexpr (UseS16) {
+                int32_t blk_i = 0;
+                for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                    uint32_t q[4];
+                    if constexpr (fitq2_is_v4_template<CodeId>()) {
+                        fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
+                    } else {
+                        fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+                    }
+                    short4 qs0, qs1, qs2, qs3;
+                    fitq2_unpack_q_s16(q, qs0, qs1, qs2, qs3);
+                    blk_i += fitq2_dot16_s16_u4(qs0, qs1, qs2, qs3, xi_v4[kt]);
                 }
-                float4 qf0, qf1, qf2, qf3;
-                fitq2_unpack_q_f4<CodeId>(q, qf0, qf1, qf2, qf3);
-                blk_acc = fitq2_fma16_u4(qf0, qf1, qf2, qf3, xi_v4[kt], blk_acc);
+                acc_f32 += fitq2_blk_contrib_i32<CodeId>(blk_i, unit, xsc_row[kb], xsum_row[kb], dyn.kShiftC);
+            } else {
+                float4 blk_acc = float4(0.0f);
+                for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                    uint32_t q[4];
+                    if constexpr (fitq2_is_v4_template<CodeId>()) {
+                        fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
+                    } else {
+                        fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+                    }
+                    float4 qf0, qf1, qf2, qf3;
+                    fitq2_unpack_q_f4<CodeId>(q, qf0, qf1, qf2, qf3);
+                    blk_acc = fitq2_fma16_u4(qf0, qf1, qf2, qf3, xi_v4[kt], blk_acc);
+                }
+                acc_f32 += fitq2_blk_contrib_f4<CodeId>(blk_acc, unit, xsc_row[kb], xsum_row[kb], dyn.kShiftC);
             }
-            acc_f32 += fitq2_blk_contrib_f4<CodeId>(blk_acc, unit, xsc_row[kb], xsum_row[kb], dyn.kShiftC);
         }
     }
 
@@ -1769,22 +1804,39 @@ static inline void fitq2_gemv_a8_grouped_impl(
         device const int32_t* xsum_row = xsum_base + uint64_t(xr0) * k_blk;
         float acc0 = 0.0f;
         if (tile_valid) {
+            constexpr bool UseS16 = (!Fitq2CodeMeta<CodeId>::needsXor80 && !Fitq2CodeMeta<CodeId>::isPlain8);
             for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
                 const uint32_t kt_begin = kb * 8u;
                 const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
-                float4 blk_acc0 = float4(0.0f);
-                for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
-                    uint32_t q[4];
-                    if constexpr (fitq2_is_v4_template<CodeId>()) {
-                        fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
-                    } else {
-                        fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+                if constexpr (UseS16) {
+                    int32_t blk_i0 = 0;
+                    for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                        uint32_t q[4];
+                        if constexpr (fitq2_is_v4_template<CodeId>()) {
+                            fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
+                        } else {
+                            fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+                        }
+                        short4 qs0, qs1, qs2, qs3;
+                        fitq2_unpack_q_s16(q, qs0, qs1, qs2, qs3);
+                        blk_i0 += fitq2_dot16_s16_u4(qs0, qs1, qs2, qs3, xi_row[kt]);
                     }
-                    float4 qf0, qf1, qf2, qf3;
-                    fitq2_unpack_q_f4<CodeId>(q, qf0, qf1, qf2, qf3);
-                    blk_acc0 = fitq2_fma16_u4(qf0, qf1, qf2, qf3, xi_row[kt], blk_acc0);
+                    acc0 += fitq2_blk_contrib_i32<CodeId>(blk_i0, unit, xsc_row[kb], xsum_row[kb], dyn.kShiftC);
+                } else {
+                    float4 blk_acc0 = float4(0.0f);
+                    for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                        uint32_t q[4];
+                        if constexpr (fitq2_is_v4_template<CodeId>()) {
+                            fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
+                        } else {
+                            fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+                        }
+                        float4 qf0, qf1, qf2, qf3;
+                        fitq2_unpack_q_f4<CodeId>(q, qf0, qf1, qf2, qf3);
+                        blk_acc0 = fitq2_fma16_u4(qf0, qf1, qf2, qf3, xi_row[kt], blk_acc0);
+                    }
+                    acc0 += fitq2_blk_contrib_f4<CodeId>(blk_acc0, unit, xsc_row[kb], xsum_row[kb], dyn.kShiftC);
                 }
-                acc0 += fitq2_blk_contrib_f4<CodeId>(blk_acc0, unit, xsc_row[kb], xsum_row[kb], dyn.kShiftC);
             }
         }
         if constexpr (CtaSk > 1u) {
@@ -1814,35 +1866,67 @@ static inline void fitq2_gemv_a8_grouped_impl(
         for (uint32_t m = 0u; m < MChunk; ++m) acc_f32[m] = 0.0f;
 
         if (tile_valid) {
+            constexpr bool UseS16 = (!Fitq2CodeMeta<CodeId>::needsXor80 && !Fitq2CodeMeta<CodeId>::isPlain8);
             for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
                 const uint32_t kt_begin = kb * 8u;
                 const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
-                float4 blk_acc[MChunk];
-                #pragma unroll
-                for (uint32_t m = 0u; m < MChunk; ++m) blk_acc[m] = float4(0.0f);
-                for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
-                    uint32_t q[4];
-                    if constexpr (fitq2_is_v4_template<CodeId>()) {
-                        fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
-                    } else {
-                        fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+                if constexpr (UseS16) {
+                    int32_t blk_i[MChunk];
+                    #pragma unroll
+                    for (uint32_t m = 0u; m < MChunk; ++m) blk_i[m] = 0;
+                    for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                        uint32_t q[4];
+                        if constexpr (fitq2_is_v4_template<CodeId>()) {
+                            fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
+                        } else {
+                            fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+                        }
+                        short4 qs0, qs1, qs2, qs3;
+                        fitq2_unpack_q_s16(q, qs0, qs1, qs2, qs3);
+                        #pragma unroll
+                        for (uint32_t m = 0u; m < MChunk; ++m) {
+                            if (m < c_cnt) {
+                                const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                                blk_i[m] += fitq2_dot16_s16_u4(qs0, qs1, qs2, qs3, xi_base[uint64_t(xr) * k_tiles + kt]);
+                            }
+                        }
                     }
-                    float4 qf0, qf1, qf2, qf3;
-                    fitq2_unpack_q_f4<CodeId>(q, qf0, qf1, qf2, qf3);
                     #pragma unroll
                     for (uint32_t m = 0u; m < MChunk; ++m) {
                         if (m < c_cnt) {
                             const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-                            blk_acc[m] = fitq2_fma16_u4(qf0, qf1, qf2, qf3, xi_base[uint64_t(xr) * k_tiles + kt], blk_acc[m]);
+                            const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
+                            acc_f32[m] += fitq2_blk_contrib_i32<CodeId>(blk_i[m], unit, xsc_base[blk_off], xsum_base[blk_off], dyn.kShiftC);
                         }
                     }
-                }
-                #pragma unroll
-                for (uint32_t m = 0u; m < MChunk; ++m) {
-                    if (m < c_cnt) {
-                        const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-                        const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
-                        acc_f32[m] += fitq2_blk_contrib_f4<CodeId>(blk_acc[m], unit, xsc_base[blk_off], xsum_base[blk_off], dyn.kShiftC);
+                } else {
+                    float4 blk_acc[MChunk];
+                    #pragma unroll
+                    for (uint32_t m = 0u; m < MChunk; ++m) blk_acc[m] = float4(0.0f);
+                    for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                        uint32_t q[4];
+                        if constexpr (fitq2_is_v4_template<CodeId>()) {
+                            fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
+                        } else {
+                            fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+                        }
+                        float4 qf0, qf1, qf2, qf3;
+                        fitq2_unpack_q_f4<CodeId>(q, qf0, qf1, qf2, qf3);
+                        #pragma unroll
+                        for (uint32_t m = 0u; m < MChunk; ++m) {
+                            if (m < c_cnt) {
+                                const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                                blk_acc[m] = fitq2_fma16_u4(qf0, qf1, qf2, qf3, xi_base[uint64_t(xr) * k_tiles + kt], blk_acc[m]);
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t m = 0u; m < MChunk; ++m) {
+                        if (m < c_cnt) {
+                            const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                            const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
+                            acc_f32[m] += fitq2_blk_contrib_f4<CodeId>(blk_acc[m], unit, xsc_base[blk_off], xsum_base[blk_off], dyn.kShiftC);
+                        }
                     }
                 }
             }

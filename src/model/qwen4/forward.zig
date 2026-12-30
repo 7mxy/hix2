@@ -3460,6 +3460,7 @@ fn submitRoutedMoeHi2V7Grouped(
     const use_bm64: bool = pairs >= @as(u32, n_exp) * 24 and
         kv7.moe_gemm_nax_w13_bm64 != null and
         kv7.moe_gemm_nax_w2_unrot128_bm64 != null and
+        (inter & 127) == 0 and
         ((2 * inter) % 64 == 0);
     const nax_tile_bm: u32 = if (use_bm64) 64 else 16;
     const max_tiles: u32 = types.moeMaxCtas(pairs, n_exp, nax_tile_bm);
@@ -3551,7 +3552,8 @@ fn submitRoutedMoeHi2V7Grouped(
                 .pad0 = 0,
             };
             const w2_nax_kern = if (use_bm64) kv7.moe_gemm_nax_w2_unrot128_bm64.? else kv7.moe_gemm_nax_w2_unrot128.?;
-            try self.device.submitKernelEx(rk.q, w2_nax_kern, .{ H / 128, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w2_nax), null, q_pipe);
+            const w2_threads: u32 = if (use_bm64) 256 else 128;
+            try self.device.submitKernelEx(rk.q, w2_nax_kern, .{ H / 128, max_tiles, 1 }, .{ w2_threads, 1, 1 }, 0, std.mem.asBytes(&w2_nax), null, q_pipe);
             return;
         }
     }
@@ -6969,13 +6971,23 @@ pub fn submitLayerGdn(
             var commit_first = true;
             try submitGdnConvStateCommits(self, rk, lw.sub_idx, items, qkv_proj_va, c_gdn, mc.linear_conv_kernel_dim, &commit_first);
         }
-        const can_metal_gdn_fwht = (rk.k.gdn_rec_reg.symbol_ptr != 0) and
+        const can_metal_gdn_hi2v7 = (rk.k.gdn_rec_reg.symbol_ptr != 0) and
             (rk.k.gdn_norm_gate_fwht.symbol_ptr != 0) and
             (d_v == 128 and h_v > 0 and h_v <= 32) and
             (rk.scratch.gdn_y_raw.size >= @as(usize, m_tot) * @as(usize, vdim) * 4) and
             gw.out.isV7() and gw.out.v7_mat0 != null and
             gw.out.v7_mat0.?.rot_in == 128 and
             gw.out.v7_mat0.?.k_out == 0;
+        const can_metal_gdn_fitq2 = (rk.k.gdn_rec_reg.symbol_ptr != 0) and
+            (rk.k.gdn_norm_gate_fwht.symbol_ptr != 0) and
+            (d_v == 128 and h_v > 0 and h_v <= 32) and
+            (rk.scratch.gdn_y_raw.size >= @as(usize, m_tot) * @as(usize, vdim) * 4) and
+            (rk.scratch.x_i8.size >= @as(usize, m_tot) * @as(usize, vdim)) and
+            (rk.scratch.x_sc.size >= @as(usize, m_tot) * @as(usize, h_v) * 4) and
+            (rk.scratch.x_sum.size >= @as(usize, m_tot) * @as(usize, h_v) * 4) and
+            gw.out.isFitq2() and
+            gw.out.fitq_desc0.rot_in == 128;
+        const can_metal_gdn_fwht = can_metal_gdn_hi2v7 or can_metal_gdn_fitq2;
         for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
             const m_i: u32 = @intCast(it.tokens.len);
@@ -7124,12 +7136,11 @@ pub fn submitLayerGdn(
             }
         }
         if (can_metal_gdn_fwht) {
-            const m7 = gw.out.v7_mat0.?;
             const gnfa = abi.Hix2Qwen4GdnNormGateFwhtArgs{
                 .y_raw_va = rk.scratch.gdn_y_raw.va,
                 .z_va = rk.scratch.gdn_z.va,
                 .norm_w_va = gw.norm.va,
-                .inv_col_scale_va = m7.inv_col_scale_va,
+                .inv_col_scale_va = if (can_metal_gdn_hi2v7) gw.out.v7_mat0.?.inv_col_scale_va else 0,
                 .out_i8_va = rk.scratch.x_i8.va,
                 .out_sc_va = rk.scratch.x_sc.va,
                 .m_tokens = m_tot,
@@ -7137,16 +7148,17 @@ pub fn submitLayerGdn(
                 .head_dim = d_v,
                 .output_gate_type = @backingInt(mc.output_gate_type),
                 .col_off = 0,
-                .seed = m7.col_seed,
+                .seed = if (can_metal_gdn_hi2v7) gw.out.v7_mat0.?.col_seed else 0,
                 .eps = mc.rms_norm_eps,
                 .pad = 0,
-                .fitq_sign_in_va = 0,
-                .out_sum_va = 0,
+                .fitq_sign_in_va = if (can_metal_gdn_fitq2) gw.out.fitq_desc0.sign_in_va else 0,
+                .out_sum_va = if (can_metal_gdn_fitq2) rk.scratch.x_sum.va else 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate_fwht, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gnfa), null, q_pipe);
             try submitV5DenseMatmulGroup(self, rk, m_tot, &.{.{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
+                .x_sum_va = if (can_metal_gdn_fitq2) rk.scratch.x_sum.va else 0,
                 .x_raw_va = 0,
                 .vh = gw.out,
                 .out_va = rk.scratch.sub_out.va,

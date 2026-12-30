@@ -18,7 +18,7 @@ Operational rules for agents and contributors modifying, building, and qualifyin
    - Keep `hix2_decode_megakernel` at `vgpr <= 128` (`>= 2` waves/SIMD).
 4. **Honest Telemetry, Proper Benchmarks & Eviction Gate:**
    - **Follow [`BENCHMARKING.md`](./BENCHMARKING.md) for all serving & performance benchmarks:** never use toy `512`–`4K`-only prefill or short bursts as headline results; require **`64K–128K` cold prefill** (unique nonce + needle check), sustained **`512`-tok + long-context (`16K`/`64K`) `c=1` decode**, and **`c=4` + mixed prefill/decode ITL guards** under `env -u HIX2_MTP_PROF`, loopback `127.0.0.1`, and `>= 2` repeats (`ABBA` for perf PRs).
-   - **Follow [`RELEASE.md`](./RELEASE.md) for all GitHub releases:** keep release notes scannable with a summary, highlights table, optional Mermaid schematic, collapsible Quick Start / PR list, and verified human `## Contributors` attribution (never rewrite published tags or assets).
+   - **Follow [`RELEASE.md`](./RELEASE.md) for all GitHub releases:** keep release notes scannable with a summary, highlights table, optional `<= 78`-column Unicode box-drawing ```` ```text ```` schematic (never ```` ```mermaid ```` — GitHub Releases render Mermaid as raw code), collapsible Quick Start / PR list, and verified human `## Contributors` attribution (never rewrite published tags or assets).
    - Every GPU verification run must pass `kfd_evicted_ms_delta=0 ms`.
    - Never claim `DMESG_CLEAN` without actually running `dmesg` (unprivileged accounts cannot read kernel ring buffers; rely on `evicted_ms` + `ebpf_monitor`).
 5. **`hix2-kir` First, No-Regression Migration & Dedup Policy:**

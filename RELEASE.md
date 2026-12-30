@@ -17,7 +17,7 @@ Write release notes for humans first — clear, scannable, and free of dense fla
 
 1. **Plain-English Summary (2–3 sentences):** State what users actually get.
 2. **At-a-Glance Highlights Table:** `| Area | What Changed | Measured Impact |`. Always report **both prefill and decode** for performance claims, strictly grounded in merged receipts/PRs (never invent numbers; mark non-bench items clearly as correctness or infrastructure).
-3. **Mermaid Schematic (when helpful):** One clean GitHub-native `mermaid` diagram (`flowchart LR` or `flowchart TD`) showing the flagship architecture or pipeline change. Quote every label containing parentheses, brackets, or slashes (`id["Label (detail)"]`), and avoid HTML tags inside labels.
+3. **Box-Drawing Schematic (when helpful):** One aligned Unicode box-drawing diagram inside a ```` ```text ```` fenced block (`┌─┐ │ └─┘ ──▶ ▼ ◀──▶`, strictly `<= 78` columns, pure single-width box-drawing + ASCII — no emojis or double-width glyphs inside boxes). **Never use ```` ```mermaid ```` in release notes** — GitHub's `/releases` and `/releases/tag/...` pages disable Mermaid rendering and show it as raw syntax-highlighted source code.
 4. **Collapsible `<details>` Sections:** Put Docker/tarball Quick Start commands and the full PR list inside `<details>` blocks so boilerplate never buries the highlights.
 
 ## Contributors & Attribution (Mandatory)
@@ -33,7 +33,7 @@ Every release must credit every human contributor in `## Contributors`:
 
 - **Never rewrite published tags or binary assets.** Edit only release descriptions (`gh release edit --notes-file`).
 - **Back up existing release bodies** before bulk edits so changes remain reversible.
-- Verify balanced `<details>`/`</details>` tags, balanced code fences, valid Mermaid syntax, and exact asset/compare URLs after publishing.
+- Verify balanced `<details>`/`</details>` tags, balanced code fences, zero ```` ```mermaid ```` blocks, `<= 78`-column aligned box-drawing schematics, and exact asset/compare URLs after publishing.
 
 ## Publishing Workflow (`release.yml` → Final Notes)
 
@@ -60,10 +60,10 @@ Every release must credit every human contributor in `## Contributors`:
 
 ### Architecture & Dataflow
 
-```mermaid
-flowchart LR
-    A["Input"] --> B["Flagship Change (#NNN)"]
-    B --> C["Outcome"]
+```text
+┌────────────────┐     ┌────────────────────┐     ┌────────────────┐
+│ Input / Prompt │ ──▶ │ Flagship Change    │ ──▶ │ Output / Gain  │
+└────────────────┘     └────────────────────┘     └────────────────┘
 ```
 
 <details>

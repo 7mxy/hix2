@@ -647,7 +647,7 @@ pub fn resolveAutoOffloadExWithPct(
     {
         const leftover = avail_vram_bytes - (offloaded_weights_bytes + fixed_overhead_bytes);
         const max_experts = full_weights_bytes - offloaded_weights_bytes;
-        const pct = std.math.clamp(pool_pct_of_leftover, 25, 95);
+        const pct = std.math.clamp(pool_pct_of_leftover, 25, 99);
         const pool_bytes = @min(max_experts, @max(min_moe_pool, (leftover * pct) / 100));
         const moe_ram: usize = if (ram_budget_mb > 0) @max(@as(usize, 1), (ram_budget_mb * 3) / 4) else 0;
         return .{
@@ -3252,9 +3252,10 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                     if (full_weights +| fixed_floor <= budget) {
                         break :blk_auto resolveAutoOffloadEx(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, min_pool);
                     }
-                    const with_multi_kv = resolveAutoOffloadExWithPct(budget, full_weights, off_weights, desired_kv_floor, per_rank_ram_mb, min_pool, 95);
+                    const pool_pct: u64 = if (ecfg.fitq2_stage_prefill) 99 else 95;
+                    const with_multi_kv = resolveAutoOffloadExWithPct(budget, full_weights, off_weights, desired_kv_floor, per_rank_ram_mb, min_pool, pool_pct);
                     if (with_multi_kv.can_fit) break :blk_auto with_multi_kv;
-                    break :blk_auto resolveAutoOffloadExWithPct(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, min_pool, 95);
+                    break :blk_auto resolveAutoOffloadExWithPct(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, min_pool, pool_pct);
                 };
                 if (offload_plan.can_fit and offload_plan.moe_offload_vram_mb > 0 and
                     ecfg.fitq2_stage_prefill and explicit_moe_mb == null and (c.tp_world == 2 or c.tp_world == 4))

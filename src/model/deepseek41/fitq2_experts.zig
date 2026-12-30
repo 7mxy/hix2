@@ -140,6 +140,29 @@ pub fn hotLoanSlots() u32 {
     return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "1")) legacy_wide_loan_hot_experts else 2;
 }
 
+/// Dynamically expands `hot_slots` from `base_hot` (8) up to `HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS` (24)
+/// strictly inside the available dual-bank decode budget `2 * loan_slots - stage_slots`
+/// so larger prefill banks cache up to 960 hot experts/rank without overflowing LoanCache.
+pub fn effectiveHotLoanSlots(loan_slots: usize, layers: usize, stage_slots: usize, base_hot: u32) u32 {
+    if (layers == 0 or base_hot == 0) return 0;
+    const total_slots = loan_slots *| 2;
+    if (total_slots <= stage_slots) return 0;
+    const max_fit: usize = (total_slots - stage_slots) / layers;
+    if (max_fit < base_hot) return 0;
+    if (base_hot < legacy_wide_loan_hot_experts) return base_hot;
+    const capped: usize = @min(max_fit, abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
+    return @intCast(capped);
+}
+
+test "effectiveHotLoanSlots expands 8..24 strictly within dual-bank budget" {
+    try std.testing.expectEqual(@as(u32, 8), effectiveHotLoanSlots(168, 40, 16, 8));
+    try std.testing.expectEqual(@as(u32, 12), effectiveHotLoanSlots(248, 40, 16, 8));
+    try std.testing.expectEqual(@as(u32, 16), effectiveHotLoanSlots(328, 40, 16, 8));
+    try std.testing.expectEqual(@as(u32, 24), effectiveHotLoanSlots(500, 40, 16, 8));
+    try std.testing.expectEqual(@as(u32, 2), effectiveHotLoanSlots(168, 40, 16, 2));
+    try std.testing.expectEqual(@as(u32, 0), effectiveHotLoanSlots(100, 40, 16, 8));
+}
+
 pub fn prefillBankSlots(cold: usize, layers: usize) usize {
     if (cold == 0 or !hotLoanEnabled() or !decodeStageEnabled() or hotLoanSlots() == 2) return cold;
     return slotsForLoan(cold, layers);
@@ -505,7 +528,9 @@ pub const DecodeStage = struct {
     pub fn wouldClobberLoanCache(self: DecodeStage, pairs: u32, loan_slots: usize, layer: u32) bool {
         const cache = self.loan_cache orelse return false;
         if (layer >= cache.layers) return false;
-        const reserved = cache.layers *| hotLoanSlots();
+        const base_hot = hotLoanSlots();
+        const eff_hot = effectiveHotLoanSlots(loan_slots, cache.layers, default_single_slots, base_hot);
+        const reserved = cache.layers *| (if (eff_hot > 0) eff_hot else base_hot);
         const stage_slots = selectStageSlotsWithReserved(pairs, loan_slots, reserved);
         return stage_slots +| reserved > loan_slots *| 2 and stage_slots > default_single_slots;
     }
@@ -520,7 +545,15 @@ pub const DecodeStage = struct {
         pairs: u32,
     ) !Bank {
         if (bank.cold_pages_va == 0 or pairs > max_pairs) return bank;
-        const n_hot = hotLoanSlots();
+        const base_hot = hotLoanSlots();
+        const eff_hot = if (self.loan_cache) |cache|
+            if (bank.loan_cache_layer < cache.layers)
+                effectiveHotLoanSlots(loan.slots, cache.layers, default_single_slots, base_hot)
+            else
+                0
+        else
+            0;
+        const n_hot: u32 = if (eff_hot > 0) eff_hot else base_hot;
         const reserved = if (self.loan_cache) |cache|
             if (bank.loan_cache_layer < cache.layers) cache.layers *| n_hot else 0
         else
@@ -540,7 +573,7 @@ pub const DecodeStage = struct {
             .slot_bytes = @intCast(loan.slot_bytes),
         };
         const use_cache = if (self.loan_cache) |cache|
-            bank.loan_cache_layer < cache.layers and
+            eff_hot > 0 and bank.loan_cache_layer < cache.layers and
                 bank.n_experts_local <= cache.tag_stride - abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS and
                 args.stage_slots + cache.layers * n_hot <= 2 * loan.slots
         else
@@ -1052,7 +1085,10 @@ pub const LayerPlan = struct {
         layer: u32,
         expert_perm: ?[]const u32,
     ) !LayerPlan {
-        if (tp.moe_tp_world != 1 or tp.moe_ep_world == 0 or tp.moe_ep_rank >= tp.moe_ep_world or
+        const half = tp.tp_world == 4 and tp.moe_tp_world == 2 and tp.moe_ep_world == 2 and tp.moe_tp_rank < 2 and
+            tp.moe_inter_local % 128 == 0 and tp.moe_inter_local * 2 == mc.intermediate_size and
+            tp.moe_inter_start == tp.moe_tp_rank * tp.moe_inter_local;
+        if ((!half and tp.moe_tp_world != 1) or tp.moe_ep_world == 0 or tp.moe_ep_rank >= tp.moe_ep_world or
             tp.n_experts_local == 0 or tp.n_experts_local * tp.moe_ep_world != mc.n_routed_experts)
         {
             return error.UnsupportedFitq2ExpertPlacement;
@@ -1068,8 +1104,16 @@ pub const LayerPlan = struct {
             const records = try weights.fitq2ExpertRecords(&src, mc, layer, global_id);
             expert.* = .{
                 .local_id = @intCast(local_id),
-                .gate_up = try fitq.ResolvedMatrixPlan.resolve(records.gate_up, .full, fitq.v2_codec_opts),
-                .down = try fitq.ResolvedMatrixPlan.resolve(records.down, .full, fitq.v2_codec_opts),
+                .gate_up = try fitq.ResolvedMatrixPlan.resolve(
+                    records.gate_up,
+                    if (half) .{ .split_half_row_shard = .{ .half_rows = mc.intermediate_size, .part_off = tp.moe_inter_start, .part_len = tp.moe_inter_local } } else .full,
+                    fitq.v2_codec_opts,
+                ),
+                .down = try fitq.ResolvedMatrixPlan.resolve(
+                    records.down,
+                    if (half) .{ .k_shard = .{ .k_lo = tp.moe_inter_start, .k_slice = tp.moe_inter_local } } else .full,
+                    fitq.v2_codec_opts,
+                ),
             };
             if (expert.gate_up.needs_reencode_plain8 or expert.down.needs_reencode_plain8 or
                 (expert.down.rot_in != 1 and expert.down.rot_in != 128) or
@@ -1213,7 +1257,15 @@ pub const LayerPlan = struct {
         if (p.rot_in <= 1) return &.{};
         const name = p.sign_in_name orelse return error.MissingFitqSignIn;
         const sign = try self.source.lookupMeta(name);
-        if (sign.kind != .signs or sign.signs_bits_bytes.len != p.signInLen()) return error.InvalidFitqSignIn;
+        if (sign.kind != .signs) return error.InvalidFitqSignIn;
+        const len = p.signInLen();
+        if (p.k_lo > 0 or p.k_out != p.k_full) {
+            if ((p.k_lo & 7) != 0) return error.InvalidFitqSignIn;
+            const off: usize = p.k_lo / 8;
+            if (off + len > sign.signs_bits_bytes.len) return error.InvalidFitqSignIn;
+            return sign.signs_bits_bytes[off..][0..len];
+        }
+        if (sign.signs_bits_bytes.len != len) return error.InvalidFitqSignIn;
         return sign.signs_bits_bytes;
     }
 

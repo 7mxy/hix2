@@ -1089,9 +1089,9 @@ pub const Runner = struct {
             r.is_rdna3 = hal.isRdna3PlusGfxTarget(gpu.gfx_target);
             const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
             const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
-            const res_b1 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b1.?);
-            const res_b4 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b4.?);
-            const res_batch = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_batch.?);
+            const res_b1 = maxResidentCtasWithSgpr(gpu, 256, 0, k.decode_mega_b1.?);
+            const res_b4 = maxResidentCtasWithSgpr(gpu, 256, 0, k.decode_mega_b4.?);
+            const res_batch = maxResidentCtasWithSgpr(gpu, 256, 0, k.decode_mega_batch.?);
             var ctas_b1 = @min(@min(cu_count * 2, res_b1), mega_max_ctas);
             if (ctas_b1 >= 4) ctas_b1 = (ctas_b1 / 4) * 4;
             const ctas_batch = @min(@min(cu_count * 2, @min(res_b4, res_batch)), mega_max_ctas);
@@ -1207,7 +1207,7 @@ pub const Runner = struct {
             r.is_rdna3 = hal.isRdna3PlusGfxTarget(gpu.gfx_target);
             const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
             const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
-            const res_b1 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b1_hi4v2.?);
+            const res_b1 = maxResidentCtasWithSgpr(gpu, 256, 0, k.decode_mega_b1_hi4v2.?);
             var ctas_b1 = @min(@min(cu_count * 2, res_b1), mega_max_ctas);
             if (ctas_b1 >= 4) ctas_b1 = (ctas_b1 / 4) * 4;
             const projEligible = struct {
@@ -4122,6 +4122,92 @@ test "loadHi4Meta loads canonical hi4_meta and read-only hi4_v2_meta alias" {
     try std.testing.expectError(error.InvalidHi4Shape, loadHi4Meta(std.testing.allocator, &pack, "canon", &bad_k));
     var bad_g = Hi4Mat{ .wq = 1, .s1 = 2, .s2 = 3, .sumq = 4, .signs = 5, .rows = 128, .k = 256, .group = 16 };
     try std.testing.expectError(error.UnsupportedHi4Group, loadHi4Meta(std.testing.allocator, &pack, "nometa", &bad_g));
+}
+
+/// Extends `hal.maxResidentCtasForKernel` with RDNA1/RDNA2 (gfx10xx) per-SIMD
+/// SGPR file residency (800 SGPRs/SIMD, 16-SGPR allocation granule).
+pub fn maxResidentCtasWithSgpr(
+    gpu: hal.GpuInfo,
+    block_threads: u32,
+    lds_bytes: u32,
+    kernel: hal.KernelDesc,
+) u32 {
+    const hal_res = hal.maxResidentCtasForKernel(gpu, block_threads, lds_bytes, kernel);
+    if (hal.isRdna2GfxTarget(gpu.gfx_target) and kernel.sgpr_count > 0) {
+        const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
+        const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
+        const wave_sz = @max(@as(u32, 1), if (kernel.wavefront_size > 0) kernel.wavefront_size else gpu.wave_size);
+        const waves_per_cta = @max(@as(u32, 1), (block_threads + wave_sz - 1) / wave_sz);
+        const aligned_sgprs = @max(@as(u32, 16), ((kernel.sgpr_count + 15) / 16) * 16);
+        const waves_per_simd_sgpr = @min(@max(@as(u32, 1), gpu.max_waves_per_simd), 800 / aligned_sgprs);
+        const ctas_per_cu = (simd_per_cu * waves_per_simd_sgpr) / waves_per_cta;
+        return @min(hal_res, cu_count * ctas_per_cu);
+    }
+    return hal_res;
+}
+
+test "maxResidentCtasWithSgpr clamps gfx10xx megakernel residency by SGPRs" {
+    const v620 = hal.GpuInfo{
+        .dev_idx = 0,
+        .gpu_id = 0,
+        .drm_render_minor = 128,
+        .simd_count = 144,
+        .simd_per_cu = 2,
+        .wave_size = 32,
+        .max_waves_per_simd = 16,
+        .lds_size_bytes = 64 * 1024,
+        .gfx_target = 100300,
+    };
+    const rdna1 = hal.GpuInfo{
+        .dev_idx = 0,
+        .gpu_id = 0,
+        .drm_render_minor = 128,
+        .simd_count = 72,
+        .simd_per_cu = 2,
+        .wave_size = 32,
+        .max_waves_per_simd = 16,
+        .lds_size_bytes = 64 * 1024,
+        .gfx_target = 100101,
+    };
+    const xtx = hal.GpuInfo{
+        .dev_idx = 0,
+        .gpu_id = 0,
+        .drm_render_minor = 128,
+        .simd_count = 192,
+        .simd_per_cu = 2,
+        .wave_size = 32,
+        .max_waves_per_simd = 16,
+        .lds_size_bytes = 64 * 1024,
+        .gfx_target = 110000,
+    };
+    const k96 = hal.KernelDesc{
+        .module_idx = 0,
+        .symbol_ptr = 1,
+        .kernarg_size = 0,
+        .group_segment_size = 0,
+        .private_segment_size = 0,
+        .hidden_offset = null,
+        .sgpr_count = 96,
+        .vgpr_count = 128,
+        .wavefront_size = 32,
+    };
+    const k107 = hal.KernelDesc{
+        .module_idx = 0,
+        .symbol_ptr = 1,
+        .kernarg_size = 0,
+        .group_segment_size = 0,
+        .private_segment_size = 0,
+        .hidden_offset = null,
+        .sgpr_count = 107,
+        .vgpr_count = 128,
+        .wavefront_size = 32,
+    };
+
+    try std.testing.expectEqual(@as(u32, 144), maxResidentCtasWithSgpr(v620, 256, 0, k96));
+    try std.testing.expectEqual(@as(u32, 72), maxResidentCtasWithSgpr(v620, 256, 0, k107));
+    try std.testing.expectEqual(@as(u32, 72), maxResidentCtasWithSgpr(rdna1, 256, 0, k96));
+    try std.testing.expectEqual(@as(u32, 36), maxResidentCtasWithSgpr(rdna1, 256, 0, k107));
+    try std.testing.expectEqual(@as(u32, 192), maxResidentCtasWithSgpr(xtx, 256, 0, k107));
 }
 
 test {

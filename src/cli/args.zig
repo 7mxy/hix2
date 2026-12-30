@@ -810,12 +810,6 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
             try out.print("Error: unknown --kv-cache '{s}' (expected auto, fp16, int8, hi2-8b, hi2-6b, hi2-5b, hi2-4b, or hi4-kv)\n", .{kv});
             return error.InvalidArgs;
         };
-        if (parsed) |mode| {
-            if (mode == .hi4_kv) {
-                try out.print("Error: --kv-cache '{s}' readers land in HI2-KV PR 3\n", .{kv});
-                return error.InvalidArgs;
-            }
-        }
         c.kv_cache_mode_opt = parsed;
     } else if (std.mem.eql(u8, sp.flag, "--moe-act")) {
         const ma = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
@@ -1573,7 +1567,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --max-active-seqs <1..64>         Max concurrent scheduler slots (default: 8)
             \\  --prefill-chunk <32..4096>        Override prefill chunk size for DeepSeek V4.1, Hy4.1, and Qwen4 MoE
             \\  --prefill-span <0..16>            Layer-batched prefill span sub-chunks for offloaded DeepSeek V4.1 FITQ2 (0=auto, 1=off)
-            \\  --kv-cache <auto|fp16|int8|hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv>  KV cache precision (default: auto; hi2-* on DSv4.1 MLA; hi4-kv in PR 3)
+            \\  --kv-cache <auto|fp16|int8|hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv>  KV cache precision (default: auto; hi2-*/hi4-kv on DSv4.1 MLA)
             \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.94)
             \\  --ram-budget-mb <n>               Host RAM offload MiB (Inkling2/Qwen4; required >0 with --spill-dir for KV disk spill, default: 0)
@@ -1908,8 +1902,8 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expect(c.shouldResolveModel());
     }
 
-    // HI2-KV hi2-* flags parse cleanly (wired for DeepSeek-V4.1 MLA in PR 2); hi4-kv stays gated until PR 3.
-    for ([_][]const u8{ "hi2-8b", "hi2-6b", "hi2-5b", "hi2-4b" }) |kv| {
+    // HI2-KV hi2-*/hi4-kv flags parse cleanly (wired for DeepSeek-V4.1 MLA; GQA models land in PR 3b).
+    for ([_][]const u8{ "hi2-8b", "hi2-6b", "hi2-5b", "hi2-4b", "hi4-kv" }) |kv| {
         const mode = (try parseKvCacheMode(kv)).?;
         try std.testing.expect(kv_conv_pager.isHi2Kv(mode));
         var c_hi2 = CliConfig{};
@@ -1919,14 +1913,6 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         var it_hi2 = SliceArgIter{ .items = &argv_hi2 };
         try applyArgs(&c_hi2, &it_hi2, &hi2_dw);
         try std.testing.expectEqual(mode, c_hi2.kv_cache_mode_opt.?);
-    }
-    {
-        var c_hi4 = CliConfig{};
-        var hi4_buf: [256]u8 = undefined;
-        var hi4_dw: std.Io.Writer = .fixed(&hi4_buf);
-        const argv_hi4 = [_][]const u8{ "serve", "BlivionIaG/DSv4.1", "--kv-cache", "hi4-kv" };
-        var it_hi4 = SliceArgIter{ .items = &argv_hi4 };
-        try std.testing.expectError(error.InvalidArgs, applyArgs(&c_hi4, &it_hi4, &hi4_dw));
     }
 
     // pack <dir> [out]

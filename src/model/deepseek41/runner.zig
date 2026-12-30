@@ -329,8 +329,8 @@ pub fn kvMainRowBytes(kv_dim: u32, is_i8: bool) u32 {
 
 pub fn isMlaRkvMode(mode: kv_pager.KvCacheMode) bool {
     return switch (mode) {
-        .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b => true,
-        .fp16, .int8_per32, .hi4_kv => false,
+        .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .hi4_kv => true,
+        .fp16, .int8_per32 => false,
     };
 }
 
@@ -338,6 +338,7 @@ pub fn isMlaRkvSupported(mode: kv_pager.KvCacheMode, head_dim: u32, rope_dim: u3
     if (!isMlaRkvMode(mode)) return false;
     if (head_dim == 0 or head_dim > 512 or rope_dim >= head_dim) return false;
     const c_dim = head_dim - rope_dim;
+    if (mode == .hi4_kv and c_dim < 384) return false;
     return (c_dim & 63) == 0 and (rope_dim & 31) == 0;
 }
 
@@ -965,6 +966,7 @@ pub const Ds41Kernels = struct {
     sparse_mla_rkv_6b: ?hal.KernelDesc = null,
     sparse_mla_rkv_5b: ?hal.KernelDesc = null,
     sparse_mla_rkv_4b: ?hal.KernelDesc = null,
+    sparse_mla_rkv_hi4: ?hal.KernelDesc = null,
     sparse_mla_splitk_reduce: ?hal.KernelDesc = null,
     mla_kv_resolve_meta: ?hal.KernelDesc = null,
     mla_kv_copy_misses: ?hal.KernelDesc = null,
@@ -1255,6 +1257,7 @@ pub const Ds41Kernels = struct {
                 .sparse_mla_rkv_6b = "hix2_ds41_sparse_mla_rkv_6b",
                 .sparse_mla_rkv_5b = "hix2_ds41_sparse_mla_rkv_5b",
                 .sparse_mla_rkv_4b = "hix2_ds41_sparse_mla_rkv_4b",
+                .sparse_mla_rkv_hi4 = "hix2_ds41_sparse_mla_rkv_hi4",
             }, .allow_missing);
         } else |_| {}
         if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_megakernel.hsaco")) |mega_mod| {
@@ -6929,6 +6932,7 @@ pub const Runner = struct {
                     .hi2_6b => rk.k.sparse_mla_rkv_6b,
                     .hi2_5b => rk.k.sparse_mla_rkv_5b,
                     .hi2_4b => rk.k.sparse_mla_rkv_4b,
+                    .hi4_kv => rk.k.sparse_mla_rkv_hi4,
                     else => null,
                 }) orelse return error.MissingRkvKernel;
                 const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
@@ -6963,7 +6967,7 @@ pub const Runner = struct {
                     .sink_rows = @intCast(RKV_SINK_ROWS),
                     .pad0 = 0,
                 };
-                try self.sub(rk, rkv_mla_k, .{ (n_heads_loc + 3) / 4, slot_m, eff_split_k }, .{ 256, 1, 1 }, rkv_args);
+                try self.sub(rk, rkv_mla_k, .{ (n_heads_loc + 7) / 8, slot_m, eff_split_k }, .{ 256, 1, 1 }, rkv_args);
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_rkv_pos });
                 if (eff_split_k > 1) {
                     const red_args = abi.Hix2Ds41SparseMlaMqaArgs{
@@ -13777,7 +13781,8 @@ test "HI2-KV DSv4.1 MLA geometry guards, row strides, and 262K VRAM savings" {
     try std.testing.expect(isMlaRkvSupported(.hi2_6b, 512, 64));
     try std.testing.expect(isMlaRkvSupported(.hi2_5b, 512, 64));
     try std.testing.expect(isMlaRkvSupported(.hi2_4b, 512, 64));
-    try std.testing.expect(!isMlaRkvSupported(.hi4_kv, 512, 64));
+    try std.testing.expect(isMlaRkvSupported(.hi4_kv, 512, 64));
+    try std.testing.expect(!isMlaRkvSupported(.hi4_kv, 512, 192));
     try std.testing.expect(!isMlaRkvSupported(.fp16, 512, 64));
     try std.testing.expect(!isMlaRkvSupported(.int8_per32, 512, 64));
     // c_dim must be multiple of 64, rope_dim multiple of 32

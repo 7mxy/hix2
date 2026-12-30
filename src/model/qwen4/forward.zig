@@ -869,6 +869,29 @@ fn submitFitqMoeMatmul(
     moe_grid_x: u32,
     opts: hal.DispatchOpts,
 ) !void {
+    return submitFitqMoeMatmulEx(self, rk, vh, mode, x_i8_va, x_sc_va, x_sum_va, rids_va, out_va, m_tokens, pairs, x_src_div, out_stride, expert_mod, moe_grid_x, opts, null);
+}
+
+fn submitFitqMoeMatmulEx(
+    self: anytype,
+    rk: Qwen4RankView,
+    vh: types.V5WeightHandle,
+    mode: GgmlMoeMatmulMode,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    x_sum_va: u64,
+    rids_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    pairs: u32,
+    x_src_div: u32,
+    out_stride: u32,
+    expert_mod: u32,
+    moe_grid_x: u32,
+    opts: hal.DispatchOpts,
+    out_fused_unrot: ?*bool,
+) !void {
+    if (out_fused_unrot) |p| p.* = false;
     if (pairs == 0) return;
     const is_v2 = vh.isFitq2();
     if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
@@ -885,6 +908,26 @@ fn submitFitqMoeMatmul(
     else
         expert_mod;
     var mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(fd0.code));
+    const can_fuse_bm64_unrot: bool = blk_fu: {
+        if (out_fused_unrot == null) break :blk_fu false;
+        if (!(mode == .sorted_gemm_bm64 and is_v2 and rk.k.is_metal and vh.fitq_has_out_rot and
+            fd0.rot_out == 128 and (fd0.r_total & 127) == 0 and (out_stride & 3) == 0 and
+            (fd0.k_cols & 127) == 0 and self.device.gpuInfo(@intCast(rk.dev_idx)).has_nax))
+        {
+            break :blk_fu false;
+        }
+        var chk_m = mask;
+        while (chk_m != 0) {
+            const c_bit: u32 = @intCast(@ctz(chk_m));
+            chk_m &= chk_m - 1;
+            const c_fk = rk.k.fitq2.forCode(c_bit);
+            if (!c_fk.has_bm64_bn128) break :blk_fu false;
+        }
+        break :blk_fu true;
+    };
+    if (can_fuse_bm64_unrot) {
+        if (out_fused_unrot) |p| p.* = true;
+    }
     const use_bm32_bn64_v4 = mode == .sorted_gemm and is_v2 and !rk.k.is_metal and
         rk.k.fitq2.has_v4_split and rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null;
     const use_v4_for_mode = is_v2 and rk.k.fitq2.has_v4_split and
@@ -1024,7 +1067,7 @@ fn submitFitqMoeMatmul(
                     .out_stride = out_stride,
                     .expert_mod = expert_mod,
                     .out_f32 = 0,
-                    .split_k = 0,
+                    .split_k = if (can_fuse_bm64_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
                 };
                 const use_v4_bm32_bn64_launch = use_bm32_bn64_v4 and (use_v4_lo or use_v4_hi);
                 const kern = if (use_bm16_wave32 and use_v4_lo)
@@ -4252,7 +4295,7 @@ pub fn submitRoutedMoeWave(
                 const sw_lds: u32 = if (!rk.k.is_metal and is_fitq2_moe and (lw.moe.w2.fitq_desc0.rot_in > 1024 or lw.moe.w13.desc0.rot_out > 128)) 16384 else 0;
                 try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
-                try submitFitqMoeMatmul(self, rk, lw.moe.w2, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, m_tokens, pairs, 1, H, n_exp_local_q, moe_grid_x, q_pipe);
+                try submitFitqMoeMatmulEx(self, rk, lw.moe.w2, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, m_tokens, pairs, 1, H, n_exp_local_q, moe_grid_x, q_pipe, if (is_fitq2_moe and !defer_w2_unrot and !w2_did_fused_unrot) &w2_did_fused_unrot else null);
             } else {
                 try submitGgmlMoeMatmul(self, rk, lw.moe.w13, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, moe_grid_x, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
@@ -8759,58 +8802,69 @@ pub fn submitLayerQsa(
             {
                 const n_grp: u32 = (len_i + 1) / 2;
                 const max_u: u32 = max_sel * 2;
-                const u_tbl_bytes: usize = @as(usize, n_grp) * max_u * 4;
-                const u_cnt_off: usize = (u_tbl_bytes + 255) & ~@as(usize, 255);
-                const u_cnt_bytes: usize = @as(usize, n_grp) * 4;
-                if (u_cnt_off + u_cnt_bytes <= rk.scratch.qsa_scores.size) {
+                const u_stride_bytes: usize = @as(usize, max_u) * 4 + 4;
+                const grp_cap: u32 = if (rk.scratch.qsa_scores.size > 512)
+                    @intCast(@min(@as(usize, n_grp), (rk.scratch.qsa_scores.size - 512) / u_stride_bytes))
+                else
+                    0;
+                if (grp_cap > 0) {
                     const union_out_va: u64 = rk.scratch.qsa_scores.va;
-                    const union_cnt_va: u64 = rk.scratch.qsa_scores.va + u_cnt_off;
-                    const u_args = abi.Hix2Qwen4QsaAttnArgs{
-                        .q_va = 0,
-                        .gate_va = union_cnt_va,
-                        .kv_pool_va = 0,
-                        .block_table_va = 0,
-                        .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
-                        .sel_counts_va = rk.scratch.qsa_sel_counts.va + toff * 4,
-                        .out_va = union_out_va,
-                        .m_tokens = len_i,
-                        .pos_start = it.pos_start,
-                        .seq_len_total = seq_len_total_i,
-                        .num_q_heads = h_q,
-                        .num_kv_heads = h_kv,
-                        .head_dim = D,
-                        .block_size = 16,
-                        .compress_ratio = i_comp,
-                        .max_sel_blocks = max_sel,
-                        .use_sparse = use_sparse_eff_pf,
-                        .attn_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D)))),
-                        .kv_mode = @backingInt(self.cfg.kv_mode),
-                        .kv_res_va = @as(u64, max_u),
-                    };
-                    try self.device.submitKernelEx(rk.q, rk.k.qsa_union_2tok, .{ n_grp, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&u_args), null, q_pipe);
-                    const q2_args = abi.Hix2Qwen4QsaAttnArgs{
-                        .q_va = rk.scratch.qsa_q.va + toff * @as(u64, h_q * D) * 2,
-                        .gate_va = rk.scratch.qsa_gate.va + toff * @as(u64, h_q * D) * 2,
-                        .kv_pool_va = qsa_kv_va,
-                        .block_table_va = attn_bt_va,
-                        .sel_blocks_va = union_out_va,
-                        .sel_counts_va = union_cnt_va,
-                        .out_va = rk.scratch.qsa_attn_out.va + toff * @as(u64, h_q * D) * 2,
-                        .m_tokens = len_i,
-                        .pos_start = it.pos_start,
-                        .seq_len_total = seq_len_total_i,
-                        .num_q_heads = h_q,
-                        .num_kv_heads = h_kv,
-                        .head_dim = D,
-                        .block_size = 16,
-                        .compress_ratio = i_comp,
-                        .max_sel_blocks = max_u,
-                        .use_sparse = use_sparse_eff_pf,
-                        .attn_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D)))),
-                        .kv_mode = @backingInt(self.cfg.kv_mode),
-                        .kv_res_va = attn_res_va,
-                    };
-                    try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_2tok, .{ n_grp, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q2_args), null, q_pipe);
+                    var g_off: u32 = 0;
+                    while (g_off < n_grp) {
+                        const g_take: u32 = @min(grp_cap, n_grp - g_off);
+                        const t_off_g: u64 = toff + @as(u64, g_off) * 2;
+                        const t_take: u32 = @min(len_i - g_off * 2, g_take * 2);
+                        const u_tbl_bytes: usize = @as(usize, g_take) * max_u * 4;
+                        const u_cnt_off: usize = (u_tbl_bytes + 255) & ~@as(usize, 255);
+                        const union_cnt_va: u64 = rk.scratch.qsa_scores.va + u_cnt_off;
+                        const u_args = abi.Hix2Qwen4QsaAttnArgs{
+                            .q_va = 0,
+                            .gate_va = union_cnt_va,
+                            .kv_pool_va = 0,
+                            .block_table_va = 0,
+                            .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + t_off_g * @as(u64, max_sel) * 4,
+                            .sel_counts_va = rk.scratch.qsa_sel_counts.va + t_off_g * 4,
+                            .out_va = union_out_va,
+                            .m_tokens = t_take,
+                            .pos_start = it.pos_start + g_off * 2,
+                            .seq_len_total = seq_len_total_i,
+                            .num_q_heads = h_q,
+                            .num_kv_heads = h_kv,
+                            .head_dim = D,
+                            .block_size = 16,
+                            .compress_ratio = i_comp,
+                            .max_sel_blocks = max_sel,
+                            .use_sparse = use_sparse_eff_pf,
+                            .attn_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D)))),
+                            .kv_mode = @backingInt(self.cfg.kv_mode),
+                            .kv_res_va = @as(u64, max_u),
+                        };
+                        try self.device.submitKernelEx(rk.q, rk.k.qsa_union_2tok, .{ g_take, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&u_args), null, q_pipe);
+                        const q2_args = abi.Hix2Qwen4QsaAttnArgs{
+                            .q_va = rk.scratch.qsa_q.va + t_off_g * @as(u64, h_q * D) * 2,
+                            .gate_va = rk.scratch.qsa_gate.va + t_off_g * @as(u64, h_q * D) * 2,
+                            .kv_pool_va = qsa_kv_va,
+                            .block_table_va = attn_bt_va,
+                            .sel_blocks_va = union_out_va,
+                            .sel_counts_va = union_cnt_va,
+                            .out_va = rk.scratch.qsa_attn_out.va + t_off_g * @as(u64, h_q * D) * 2,
+                            .m_tokens = t_take,
+                            .pos_start = it.pos_start + g_off * 2,
+                            .seq_len_total = seq_len_total_i,
+                            .num_q_heads = h_q,
+                            .num_kv_heads = h_kv,
+                            .head_dim = D,
+                            .block_size = 16,
+                            .compress_ratio = i_comp,
+                            .max_sel_blocks = max_u,
+                            .use_sparse = use_sparse_eff_pf,
+                            .attn_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D)))),
+                            .kv_mode = @backingInt(self.cfg.kv_mode),
+                            .kv_res_va = attn_res_va,
+                        };
+                        try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_2tok, .{ g_take, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q2_args), null, q_pipe);
+                        g_off += g_take;
+                    }
                     first_attn = false;
                     if (bi < split_cnts.len) split_cnts[bi] = 0;
                     continue;

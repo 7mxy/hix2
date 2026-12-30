@@ -12,6 +12,19 @@ pub const TAP_NONE: u32 = kv_pager.TAP_NONE;
 
 pub const KvCacheMode = kv_pager.KvCacheMode;
 pub const isHi2Kv = kv_pager.isHi2Kv;
+pub const RKV_SINK_ROWS_FULL: u32 = 4;
+pub const RKV_WIN_CAP: u32 = 32;
+
+pub fn rkvSinkRowsForVisit(visit_idx: usize) u32 {
+    return if (VISIT_TABLE[visit_idx].window == 0) RKV_SINK_ROWS_FULL else 0;
+}
+
+pub fn rkvSideSlotBytesPerKvHead(window: u32, head_dim: usize) usize {
+    const sink_rows: usize = if (window == 0) RKV_SINK_ROWS_FULL else 0;
+    const n_slots = sink_rows + @as(usize, RKV_WIN_CAP);
+    const raw = n_slots * (2 * head_dim * @sizeOf(u16) + @sizeOf(u32));
+    return std.mem.alignForward(usize, raw, 256);
+}
 pub const KvLayerSpec = kv_pager.KvLayerSpec;
 pub const KvPager = kv_pager.KvPager;
 pub const headRecordBytes = kv_pager.headRecordBytes;
@@ -123,6 +136,8 @@ pub const KvConvPager = struct {
     v_state_slices: [NUM_VISITS]ArenaMod.VramSlice,
     attn_state_slices: [NUM_VISITS]ArenaMod.VramSlice,
     mlp_state_slices: [NUM_VISITS]ArenaMod.VramSlice,
+    // Exact-FP16 self-verifying S4+W32 (full) / W32 (SWA) side-slots for HI2-KV (0 B otherwise).
+    rkv_side_slices: [NUM_VISITS]ArenaMod.VramSlice,
 
     pub fn kvPager(self: *KvConvPager) *KvPager {
         return &self.kv;
@@ -153,7 +168,13 @@ pub const KvConvPager = struct {
         const conv_bytes_per_visit =
             num_seqs * 2 * (3 * kv_ch * @sizeOf(f32)) +
             num_seqs * 2 * (3 * cfg.hidden_size * @sizeOf(f32)) + 512;
-        return kv_bytes + NUM_VISITS * conv_bytes_per_visit;
+        var rkv_side_bytes: usize = 0;
+        if (isHi2Kv(mode)) {
+            for (VISIT_TABLE) |e| {
+                rkv_side_bytes += num_seqs * num_kv_heads * rkvSideSlotBytesPerKvHead(e.window, cfg.head_dim) + 256;
+            }
+        }
+        return kv_bytes + NUM_VISITS * conv_bytes_per_visit + rkv_side_bytes;
     }
 
     pub fn blockTableVaForSeq(self: *const KvConvPager, visit_idx: usize, seq_idx: usize) u64 {
@@ -176,6 +197,13 @@ pub const KvConvPager = struct {
 
     pub fn mlpStateVaForSeq(self: *const KvConvPager, visit_idx: usize, seq_idx: usize) u64 {
         return self.mlp_state_slices[visit_idx].va + @as(u64, seq_idx * 3 * cfg.hidden_size * @sizeOf(f32));
+    }
+
+    pub fn rkvSideSlotVaForSeq(self: *const KvConvPager, visit_idx: usize, seq_idx: usize) u64 {
+        const sl = self.rkv_side_slices[visit_idx];
+        if (sl.size == 0) return 0;
+        const kh_stride = rkvSideSlotBytesPerKvHead(VISIT_TABLE[visit_idx].window, self.head_dim);
+        return sl.va + @as(u64, seq_idx * self.num_kv_heads * kh_stride);
     }
 
     pub fn init(
@@ -223,6 +251,7 @@ pub const KvConvPager = struct {
             .v_state_slices = undefined,
             .attn_state_slices = undefined,
             .mlp_state_slices = undefined,
+            .rkv_side_slices = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
         };
 
         for (0..NUM_VISITS) |v| {
@@ -231,12 +260,19 @@ pub const KvConvPager = struct {
                 self.v_state_slices[v] = try ar.alloc(num_seqs * 3 * kv_ch * @sizeOf(f32), 64);
                 self.attn_state_slices[v] = try ar.alloc(num_seqs * 3 * cfg.hidden_size * @sizeOf(f32), 64);
                 self.mlp_state_slices[v] = try ar.alloc(num_seqs * 3 * cfg.hidden_size * @sizeOf(f32), 64);
+                if (isHi2Kv(mode)) {
+                    const sb = num_seqs * num_kv_heads * rkvSideSlotBytesPerKvHead(VISIT_TABLE[v].window, cfg.head_dim);
+                    self.rkv_side_slices[v] = try ar.alloc(sb, 256);
+                }
 
                 if (device) |dev| {
                     try ar.zeroSlice(allocator, dev, self.k_state_slices[v]);
                     try ar.zeroSlice(allocator, dev, self.v_state_slices[v]);
                     try ar.zeroSlice(allocator, dev, self.attn_state_slices[v]);
                     try ar.zeroSlice(allocator, dev, self.mlp_state_slices[v]);
+                    if (self.rkv_side_slices[v].size > 0) {
+                        try ar.zeroSlice(allocator, dev, self.rkv_side_slices[v]);
+                    }
                 }
             } else {
                 const dummy = ArenaMod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
@@ -297,6 +333,24 @@ pub const KvConvPager = struct {
             try arena.zeroSlice(allocator, device, self.v_state_slices[v]);
             try arena.zeroSlice(allocator, device, self.attn_state_slices[v]);
             try arena.zeroSlice(allocator, device, self.mlp_state_slices[v]);
+            if (self.rkv_side_slices[v].size > 0) {
+                try arena.zeroSlice(allocator, device, self.rkv_side_slices[v]);
+            }
+        }
+    }
+
+    pub fn zeroRkvSideSlotForSeq(self: *const KvConvPager, allocator: std.mem.Allocator, device: hal.DeviceHAL, arena: *const ArenaMod.VramArena, seq_idx: usize) !void {
+        if (seq_idx >= self.num_seqs) return;
+        for (0..NUM_VISITS) |v| {
+            const sl = self.rkv_side_slices[v];
+            if (sl.size == 0) continue;
+            const per_seq = self.num_kv_heads * rkvSideSlotBytesPerKvHead(VISIT_TABLE[v].window, self.head_dim);
+            const sub = ArenaMod.VramSlice{
+                .va = sl.va + @as(u64, seq_idx * per_seq),
+                .offset = sl.offset + seq_idx * per_seq,
+                .size = per_seq,
+            };
+            try arena.zeroSlice(allocator, device, sub);
         }
     }
 };

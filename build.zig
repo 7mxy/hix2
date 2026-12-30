@@ -3129,6 +3129,21 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_decode_l3_mq8_i8", .max_vgprs = "128", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/inkling2/inkling2_rkv_attn.hip", "inkling2_rkv_attn", isa_audit_step, &.{
+        .{ .name = "hix2_inkling2_batched_kv_prep_rkv", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_inkling2_prefill_kv_prep_rkv", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_inkling2_batched_rel_attn_split_rkv_8b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_inkling2_batched_rel_attn_split_rkv_6b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_inkling2_batched_rel_attn_split_rkv_5b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_inkling2_batched_rel_attn_split_rkv_4b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_inkling2_batched_rel_attn_split_rkv_hi4", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_inkling2_prefill_rel_attn_rkv_8b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_inkling2_prefill_rel_attn_rkv_6b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_inkling2_prefill_rel_attn_rkv_5b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_inkling2_prefill_rel_attn_rkv_4b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_inkling2_prefill_rel_attn_rkv_hi4", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     // Phase 3B DSpark / MTP Speculative Drafter Module
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/inkling2/inkling2_dspark.hip", "inkling2_dspark", isa_audit_step, &.{
         .{ .name = "hix2_dspark_mix_rms", .max_vgprs = if (is_rdna3) "72" else "64" },

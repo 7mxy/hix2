@@ -1220,10 +1220,6 @@ pub fn main(init: std.process.Init) !void {
                         try cli_suites.runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, cli.ref_path, null, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
                     }
                     if (need_inkling2_serve) {
-                        if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-                            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, and Mistral-5 DSA only\n", .{@tagName(kvm)});
-                            return error.InvalidArgs;
-                        };
                         try cli_serve.runInkling2ServeOrLoopback(.{
                             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
                             .kv_cache_mode = cli.kv_cache_mode_opt orelse .int8_per32,
@@ -1310,7 +1306,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_lfm3_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, and Mistral-5 DSA only\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, Mistral-5 DSA, and Inkling-2 GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         if (cli.moe_prefill_act != null) {
@@ -1325,7 +1321,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_glimmer_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, and Mistral-5 DSA only\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, Mistral-5 DSA, and Inkling-2 GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         if (cli.moe_prefill_act != null) {
@@ -1354,7 +1350,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (is_hy41_serve) {
         if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isHi2Kv(kvm)) {
-            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, and Mistral-5 DSA only\n", .{@tagName(kvm)});
+            try out.print("Error: --kv-cache '{s}' is currently wired for DeepSeek-V4.1 MLA, Qwen4 GQA, Mistral-5 DSA, and Inkling-2 GQA only\n", .{@tagName(kvm)});
             return error.InvalidArgs;
         };
         try cli_serve.runHy41Serve(.{

@@ -276,6 +276,7 @@ pub const Qwen4Kernels = struct {
     ple_kv_proj: hal.KernelDesc,
     // GDN
     gdn_conv_silu: hal.KernelDesc,
+    gdn_conv_silu_batch: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gdn_conv_silu_banked: hal.KernelDesc,
     gdn_conv_silu_2d: hal.KernelDesc,
     gdn_conv_state_commit: hal.KernelDesc,
@@ -784,11 +785,13 @@ fn loadQwen4KernelsMetal(
     k.ple_conv_update_state = device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_update_state_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.ple_conv_add_banked = device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_banked_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_conv_silu = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_f16");
+    k.gdn_conv_silu_batch = device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_batch_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_conv_silu_banked = device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_banked_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_conv_silu_2d = device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_2d_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_conv_state_commit = device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_state_commit_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_step = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_step_f32");
     k.gdn_rec_reg = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_reg_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.gdn_recurrence_batched = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_reg_batched_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_recurrence_banked = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_banked_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_chunk_prep_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_prep_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_chunk_scan_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_scan_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);

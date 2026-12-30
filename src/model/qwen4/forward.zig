@@ -1701,13 +1701,15 @@ pub fn submitV5DenseMatmulGroupUnrot(
             // For M=2..8 on fq6/fq5p5/fq5/fq4p5, nax8_gsk (BM=8, BN=32, BK=128) eliminates scalar char4->f32
             // FMA overhead (1.6-2.6x faster on M=4..8 dense & lm_head).
             // Silicon-tuned Metal 4 M=2..8 dense dispatch (M5U real fitq2_metal cold-DRAM sweep):
-            // - R<=8192, K>=2048 -> nax8_sk=8 (fixes 8192x2048 sk=4 cliff: 62-80us -> 27-32us, 2.28-2.53x!).
-            // - K>=512 (incl. down_proj 2048x512) -> nax8_sk=4 (13.6-14.5us -> 8.0-8.6us + eliminates 35 unrot_out).
-            // - R<=2048, sk>1 -> nax8_gsk_128db (4-wave decode + double-buf, 1.05x-1.17x on out/o, down, gu).
+            // - Target ~512 TGs (8 TGs/core on 64-core M5U) with 128db (4-wave decode + double-buf, zero 2nd bar):
+            //   - R=8192, K=2048 -> 128db sk=2 (fq6 25.29us/498GB/s vs gsk64 sk=8 30.11us, 1.19x; fq5p5 1.14x; 4x less partial_u).
+            //   - R=4096, K=2048 -> 128db sk=4 (fq6 16.63us/378GB/s vs gsk64 sk=8 20.34us, 1.22x).
+            //   - R<=2048, K>=2048 -> 128db sk=8 (2048x4096 unrot: 21.45us vs gsk64 26.52us, 1.24x).
+            //   - K>=512 (incl. down_proj 2048x512) -> 128db sk=4.
             const nax8_sk: u32 = if (fd0.r_total >= 65536)
                 1
             else if (fd0.r_total <= 8192 and fd0.k_cols >= 2048)
-                8
+                (if (fd0.r_total >= 6144) @as(u32, 2) else if (fd0.r_total >= 3072) @as(u32, 4) else @as(u32, 8))
             else if (fd0.k_cols >= 512)
                 4
             else
@@ -1725,7 +1727,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 (nax8_sk == 1 or (rk.scratch.v5_splitk_partials[i].size >= nax8_partial_bytes and nax8_b32 <= 1024));
             if (metal_use_nax8_gsk) {
                 if (nax8_can_unrot) fused_unrot[i] = true;
-                const use_nax8_128db = nax8_sk > 1 and fd0.r_total <= 2048 and fk.gemv_a8_nax8_gsk_128db != null;
+                const use_nax8_128db = nax8_sk > 1 and fd0.r_total <= 8192 and fk.gemv_a8_nax8_gsk_128db != null;
                 const na = abi.Hix2FitqGemmA8Args{
                     .x_i8_va = op.x_i8_va,
                     .x_sc_va = op.x_sc_va,
@@ -7272,6 +7274,40 @@ pub fn submitLayerGdn(
                         }
                     }
                 }
+            } else if (rk.k.is_metal and verify_opt == null and items.len >= 2 and mc.linear_conv_kernel_dim == 4 and rk.k.gdn_conv_silu_batch.symbol_ptr != 0) {
+                const MetalGdnConvSiluBatchArgs = extern struct {
+                    qkv_io_va: u64,
+                    conv_w_va: u64,
+                    conv_state_vas: [4]u64,
+                    tok_offs: [4]u32,
+                    m_tokens: [4]u32,
+                    batch_count: u32,
+                    channels: u32,
+                    kernel_size: u32,
+                    update_state: u32,
+                };
+                var b0: usize = 0;
+                while (b0 < items.len) : (b0 += 4) {
+                    const b1 = @min(b0 + 4, items.len);
+                    const bc: u32 = @intCast(b1 - b0);
+                    var gcb = MetalGdnConvSiluBatchArgs{
+                        .qkv_io_va = rk.scratch.gdn_qkv.va,
+                        .conv_w_va = gw.conv1d.va,
+                        .conv_state_vas = @splat(0),
+                        .tok_offs = @splat(0),
+                        .m_tokens = @splat(0),
+                        .batch_count = bc,
+                        .channels = c_gdn,
+                        .kernel_size = mc.linear_conv_kernel_dim,
+                        .update_state = 1,
+                    };
+                    for (items[b0..b1], 0..) |it, j| {
+                        gcb.conv_state_vas[j] = rk.slots[it.sl.slot_idx].gdn_conv_state[lw.sub_idx].va;
+                        gcb.tok_offs[j] = @intCast(self.batch_tok_offs[b0 + j]);
+                        gcb.m_tokens[j] = @intCast(it.tokens.len);
+                    }
+                    try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_batch, .{ (c_gdn + 255) / 256, bc, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gcb), null, if (b0 == 0) gca0_opts else q_par);
+                }
             } else {
                 for (items, 0..) |it, bi| {
                     const gca = abi.Hix2Qwen4GdnConvSiluArgs{
@@ -7312,7 +7348,69 @@ pub fn submitLayerGdn(
             gw.out.isFitq2() and
             gw.out.fitq_desc0.rot_in == 128;
         const can_metal_gdn_fwht = can_metal_gdn_hi2v7 or can_metal_gdn_fitq2;
-        for (items, 0..) |it, bi| {
+        var all_small_for_rec_batch = (verify_opt == null and items.len >= 2 and
+            rk.k.gdn_recurrence_batched.symbol_ptr != 0 and
+            d_v == 128 and
+            rk.scratch.gdn_y_raw.size >= @as(usize, m_tot) * @as(usize, vdim) * 4);
+        if (all_small_for_rec_batch) {
+            for (items) |it| {
+                if (it.tokens.len >= 64) {
+                    all_small_for_rec_batch = false;
+                    break;
+                }
+            }
+        }
+        if (all_small_for_rec_batch) {
+            var b0: usize = 0;
+            while (b0 < items.len) : (b0 += abi.HIX2_QWEN4_GDN_MAX_BATCH) {
+                const b1 = @min(b0 + abi.HIX2_QWEN4_GDN_MAX_BATCH, items.len);
+                const bc: u32 = @intCast(b1 - b0);
+                var grba = abi.Hix2Qwen4GdnRecurrenceBatchedArgs{
+                    .qkv_va = rk.scratch.gdn_qkv.va,
+                    .a_va = rk.scratch.gdn_a.va,
+                    .b_va = rk.scratch.gdn_b.va,
+                    .a_log_va = gw.a_log.va,
+                    .dt_bias_va = gw.dt_bias.va,
+                    .y_raw_va = rk.scratch.gdn_y_raw.va,
+                    .state_io_vas = @splat(0),
+                    .tok_offs = @splat(0),
+                    .m_tokens = @splat(0),
+                    .batch_count = bc,
+                    .num_k_heads = h_k,
+                    .num_v_heads = h_v,
+                    .head_dim = d_v,
+                    .update_state = 1,
+                    .eps = mc.rms_norm_eps,
+                    .q_scale = q_scale_gdn,
+                    .pad = 0,
+                };
+                for (items[b0..b1], 0..) |it, j| {
+                    grba.state_io_vas[j] = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va;
+                    grba.tok_offs[j] = @intCast(self.batch_tok_offs[b0 + j]);
+                    grba.m_tokens[j] = @intCast(it.tokens.len);
+                }
+                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_batched, .{ h_v, 16, bc }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (b0 == 0) q_pipe else q_par);
+            }
+            if (!can_metal_gdn_fwht) {
+                for (items, 0..) |it, bi| {
+                    const toff: u64 = self.batch_tok_offs[bi];
+                    const m_i: u32 = @intCast(it.tokens.len);
+                    const gna = abi.Hix2Qwen4GdnNormGateArgs{
+                        .y_raw_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4,
+                        .z_va = rk.scratch.gdn_z.va + toff * @as(u64, vdim) * 2,
+                        .norm_w_va = gw.norm.va,
+                        .out_va = rk.scratch.gdn_out.va + toff * @as(u64, vdim) * 2,
+                        .m_tokens = m_i,
+                        .num_v_heads = h_v,
+                        .head_dim = d_v,
+                        .output_gate_type = @backingInt(mc.output_gate_type),
+                        .eps = mc.rms_norm_eps,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate, .{ m_i, h_v, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gna), null, q_pipe);
+                }
+            }
+        } else for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
             const m_i: u32 = @intCast(it.tokens.len);
             const use_rec_reg = (rk.k.gdn_rec_reg.symbol_ptr != 0) and

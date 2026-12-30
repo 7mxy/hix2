@@ -14,6 +14,7 @@
 #include "hix2_metal_common.h"
 #include "hix2_metal_epilogue.h"
 #include "hix2_metal_fwht.h"
+#include "hix2_metal_gdn.h"
 #include "hix2_metal_moe_sort.h"
 #include "hix2_metal_mtp_w8.h"
 #include "hix2_metal_nax.h"
@@ -1957,6 +1958,39 @@ kernel void hix2_qwen4_gdn_conv_silu_f16(
     }
 }
 
+struct Hix2MetalGdnConvSiluBatchArgs {
+    uint64_t qkv_io_va;
+    uint64_t conv_w_va;
+    uint64_t conv_state_vas[4];
+    uint32_t tok_offs[4];
+    uint32_t m_tokens[4];
+    uint32_t batch_count;
+    uint32_t channels;
+    uint32_t kernel_size;
+    uint32_t update_state;
+};
+static_assert(sizeof(Hix2MetalGdnConvSiluBatchArgs) == 96, "Hix2MetalGdnConvSiluBatchArgs size");
+
+// Batched causal depthwise conv1d (K=4) + SiLU for concurrent decode (c=2..4/launch).
+// Grid: (ceil(channels / 256), batch_count, 1), Block: (256, 1, 1).
+kernel void hix2_qwen4_gdn_conv_silu_batch_f16(
+    constant Hix2MetalGdnConvSiluBatchArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint64_t st_vas[4];
+    uint32_t toffs[4];
+    uint32_t mtoks[4];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        st_vas[i] = args.conv_state_vas[i];
+        toffs[i] = args.tok_offs[i];
+        mtoks[i] = args.m_tokens[i];
+    }
+    hix2_metal::kir_metal_gdn_conv_silu_k4_batch(
+        args.qkv_io_va, args.conv_w_va, st_vas, toffs, mtoks,
+        args.batch_count, args.channels, args.kernel_size, args.update_state, bg, tid);
+}
+
 // 2D out-of-place causal depthwise conv1d (K=4) + SiLU for prefill (1,051 GB/s on M5U, 12.8x vs 1D).
 // Grid: (ceil(channels / 512), ceil(m_tokens / chunk_t), 1), Block: (256, 1, 1) (2 channels/thread).
 kernel void hix2_qwen4_gdn_conv_silu_2d_f16(
@@ -2245,6 +2279,54 @@ kernel void hix2_qwen4_gdn_rec_reg_f32(
             *(reinterpret_cast<device float4*>(state_base + uint64_t(j) * 128u) + lane) = s_reg[r];
         }
     }
+}
+
+struct Hix2Qwen4GdnRecurrenceBatchedArgs {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t y_raw_va;
+    uint64_t state_io_vas[4];
+    uint32_t tok_offs[4];
+    uint32_t m_tokens[4];
+    uint32_t batch_count;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    uint32_t update_state;
+    float eps;
+    float q_scale;
+    uint32_t pad;
+};
+static_assert(sizeof(Hix2Qwen4GdnRecurrenceBatchedArgs) == 144, "Hix2Qwen4GdnRecurrenceBatchedArgs size");
+
+// Batched register-resident GDN recurrence for concurrent decode (c=2..4/launch).
+// Grid: (num_v_heads, n_jblk, batch_count), Block: (128, 1, 1).
+kernel void hix2_qwen4_gdn_rec_reg_batched_f32(
+    constant Hix2Qwen4GdnRecurrenceBatchedArgs& args [[buffer(0)]],
+    uint3 grid_dim [[threadgroups_per_grid]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_q[128];
+    threadgroup float s_k[128];
+    threadgroup float s_red[8];
+    uint64_t st_vas[4];
+    uint32_t toffs[4];
+    uint32_t mtoks[4];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        st_vas[i] = args.state_io_vas[i];
+        toffs[i] = args.tok_offs[i];
+        mtoks[i] = args.m_tokens[i];
+    }
+    hix2_metal::kir_metal_gdn_rec_reg_d128_batch(
+        args.qkv_va, args.a_va, args.b_va, args.a_log_va, args.dt_bias_va, args.y_raw_va,
+        st_vas, toffs, mtoks,
+        args.batch_count, args.num_k_heads, args.num_v_heads, args.head_dim,
+        args.update_state, args.eps, args.q_scale,
+        grid_dim, bg, tid, s_q, s_k, s_red);
 }
 
 // -----------------------------------------------------------------------------

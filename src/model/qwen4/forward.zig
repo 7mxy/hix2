@@ -1760,17 +1760,25 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 (if (m_tokens <= 4) fk.gemv_a8_cta_sk4_m4 else fk.gemv_a8_cta_sk4_m8)
             else
                 null;
+            const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
             const multi_fk = if (!rk.k.is_metal and is_v2) rk.k.fitq2.forCodeM4Sk4(fd0.code) else fk;
-            // Silicon-tuned HIP FITQ 2.0 M=2..8 dense dispatch (RDNA1/2/3):
-            // - M=2..4 & g_r >= 64: m4_cta_sk4 (gy=1, block=256, 1x weight read, cache-resident use_slc=0).
-            // - M=3..4 & 32 <= g_r < 64 (non-plain8): bm16_splitk+reduce beats gy=M cta_sk4 by 1.23-1.56x.
+            const sk8_fk = if (!rk.k.is_metal and is_v2) rk.k.fitq2.forCodeM4Sk8(fd0.code) else fk;
+            // Silicon-tuned HIP FITQ 2.0 M=2..8 dense dispatch:
+            // - RDNA1 M=2..4 & 32 <= g_r <= 64 (non-plain8): m4_cta_sk8 (32 rows/CTA, single launch, zero x_lds, static fq5/fq6)
+            //   beats bm16_splitk(8/16)+reduce and m4_cta_sk4+unrot across Qwen4/Mistral-5/LFM3 (1.02-1.35x).
+            // - M=2..4 & g_r >= 64 (fallback / RDNA2/3): m4_cta_sk4 (gy=1, block=256, 1x weight read, use_slc=0).
+            // - M=3..4 & 32 <= g_r < 64 (non-plain8, fallback / RDNA2/3): bm16_splitk+reduce.
             // - M>=5: bm16_splitk+reduce beats m8_cta_sk4 across all R.
             // - g_r < 32 & M<=4: gy=M cta_sk4 stays fastest (tiny weights stay L2-resident).
-            const use_v2_m4_sk4 = !rk.k.is_metal and is_v2 and m_tokens >= 2 and m_tokens <= 4 and
+            const use_v2_m4_sk8 = !rk.k.is_metal and fitq_spec.family == .rdna1 and is_v2 and
+                m_tokens >= 2 and m_tokens <= 4 and sk8_fk.has_m4_sk8 and
+                fd0.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd0.k_cols >= 512 and
+                (fd0.r_total % 32) == 0 and g_r >= 32 and g_r <= 64;
+            const use_v2_m4_sk4 = !rk.k.is_metal and !use_v2_m4_sk8 and is_v2 and m_tokens >= 2 and m_tokens <= 4 and
                 multi_fk.has_m4_sk4 and fd0.k_cols >= 512 and g_r >= 64;
-            const use_v2_bm16_small_m = !rk.k.is_metal and is_v2 and (m_tokens == 3 or m_tokens == 4) and
+            const use_v2_bm16_small_m = !rk.k.is_metal and !use_v2_m4_sk8 and is_v2 and (m_tokens == 3 or m_tokens == 4) and
                 fd0.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd0.k_cols >= 512 and g_r >= 32 and g_r < 64;
-            const use_v2_multi = (metal_sk4_multi_kern != null) or use_v2_m4_sk4 or
+            const use_v2_multi = (metal_sk4_multi_kern != null) or use_v2_m4_sk8 or use_v2_m4_sk4 or
                 (is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8 and (g_r >= cu_count * 4));
             const use_plain8 = is_v2 and fd0.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and rk.k.fitq2.plain8_wave32 != null and
                 types.Fitq2Kernels.canUsePlain8Wave32(self.tp_world, m_tokens, fd0.k_cols, fd0.r_total, op.out_stride);
@@ -1779,8 +1787,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 const use_fused_t2_unrot = (metal_t2_unrot_kern != null);
                 if (use_fused_t2_unrot) fused_unrot[i] = true;
                 const use_sk4 = use_t2_sk8 or (metal_sk4_multi_kern != null) or
-                    (if (use_v2_multi) use_v2_m4_sk4 else canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols));
-                const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+                    (if (use_v2_multi) (use_v2_m4_sk8 or use_v2_m4_sk4) else canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols));
                 const model_vram_est: u64 = @as(u64, @max(@as(u32, 1), rk.w.mc.num_hidden_layers)) * 128 * 1024 * 1024;
                 const eff_tile_bm: u32 = if (use_v2_multi and m_tokens > 4) 8 else 4;
                 const dv_args = abi.Hix2FitqGemvA8Args{
@@ -1795,12 +1802,14 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     .expert_mod = 1,
                     .x_src_div = 1,
                     .out_f32 = @intFromBool(op.out_f32),
-                    .use_slc = if (use_v2_m4_sk4) 0 else fitqUseSlcForTarget(rk.k.is_metal, fitq_spec, is_v2, m_tokens, eff_tile_bm, fd0.r_total, fd0.k_cols, fd0.code, 1, false, model_vram_est),
+                    .use_slc = if (use_v2_m4_sk8 or use_v2_m4_sk4) 0 else fitqUseSlcForTarget(rk.k.is_metal, fitq_spec, is_v2, m_tokens, eff_tile_bm, fd0.r_total, fd0.k_cols, fd0.code, 1, false, model_vram_est),
                 };
                 const dv_kern = if (use_plain8) rk.k.fitq2.plain8_wave32.? else if (metal_t2_sk8_kern) |tk|
                     tk
                 else if (metal_sk4_multi_kern) |mk|
                     mk
+                else if (use_v2_m4_sk8)
+                    sk8_fk.gemv_a8_m4_cta_sk8
                 else if (use_v2_m4_sk4)
                     multi_fk.gemv_a8_m4_cta_sk4
                 else if (use_v2_multi)
@@ -1814,7 +1823,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     (fd0.r_total + 31) / 32
                 else if (is_t1_hi_occ)
                     (fd0.r_total + 15) / 16
-                else if (use_t2_sk8)
+                else if (use_t2_sk8 or use_v2_m4_sk8)
                     (fd0.r_total + 31) / 32
                 else
                     g_r;

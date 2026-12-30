@@ -1493,6 +1493,7 @@ pub const Runner = struct {
         gemv,
         gemv_m4,
         gemv_m4_sk4,
+        gemv_m4_sk8,
         gemv_m8,
         gemm_bm16,
         gemm_bm32,
@@ -1647,18 +1648,26 @@ pub const Runner = struct {
         const cu_count = prefill_heuristics.cuCount(self.device, dev_idx);
         const fk = self.k.fitq2.forCode(fd.code);
         const multi_fk = self.k.fitq2.forCodeM4Sk4(fd.code);
+        const sk8_fk = self.k.fitq2.forCodeM4Sk8(fd.code);
         const bn_fk = self.k.fitq2.forCodeBm64Bn128(fd.code);
         const is_rdna1 = !is_metal and arch.family == .rdna1;
-        const route = selectFitq2DispatchRouteForArch(fm, m_tokens, cu_count, fk.has_m4_m8, multi_fk.has_m4_sk4, bn_fk.has_bm64_bn128, is_metal, is_rdna1);
+        const use_m4_sk8 = is_rdna1 and m_tokens >= 2 and m_tokens <= 4 and
+            sk8_fk.has_m4_sk8 and fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
+            (fd.r_total % 32) == 0 and g_r >= 32 and g_r <= 64 and
+            !(fd.code == abi.HIX2_FITQ_CODE_FQ3P5 and g_r == 32 and m_tokens == 4);
+        const route: Fitq2DispatchRoute = if (use_m4_sk8)
+            .gemv_m4_sk8
+        else
+            selectFitq2DispatchRouteForArch(fm, m_tokens, cu_count, fk.has_m4_m8, multi_fk.has_m4_sk4, bn_fk.has_bm64_bn128, is_metal, is_rdna1);
         var fused_unrot = false;
 
         switch (route) {
-            .gemv_sk4, .gemv, .gemv_m4, .gemv_m4_sk4, .gemv_m8 => {
-                const use_v2_multi = (route == .gemv_m4 or route == .gemv_m4_sk4 or route == .gemv_m8);
-                const use_sk4 = (route == .gemv_sk4 or route == .gemv_m4_sk4);
+            .gemv_sk4, .gemv, .gemv_m4, .gemv_m4_sk4, .gemv_m4_sk8, .gemv_m8 => {
+                const use_v2_multi = (route == .gemv_m4 or route == .gemv_m4_sk4 or route == .gemv_m4_sk8 or route == .gemv_m8);
+                const use_sk4 = (route == .gemv_sk4 or route == .gemv_m4_sk4 or route == .gemv_m4_sk8);
                 const bpw_x16 = fitqBpwX16(true, fd.code);
                 const eff_tile_bm: u32 = if (route == .gemv_m8) 8 else 4;
-                const use_slc: u32 = if (route == .gemv_m4_sk4 or is_metal or arch.l3_infinity_cache_mb == 0)
+                const use_slc: u32 = if (route == .gemv_m4_sk8 or route == .gemv_m4_sk4 or is_metal or arch.l3_infinity_cache_mb == 0)
                     0
                 else if (arch_spec.useSlcForMatrix(arch, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, m_tokens > 1))
                     1
@@ -1679,6 +1688,7 @@ pub const Runner = struct {
                     .use_slc = use_slc,
                 };
                 const dv_kern = switch (route) {
+                    .gemv_m4_sk8 => sk8_fk.gemv_a8_m4_cta_sk8,
                     .gemv_m4_sk4 => multi_fk.gemv_a8_m4_cta_sk4,
                     .gemv_m4 => fk.gemv_a8_m4,
                     .gemv_m8 => fk.gemv_a8_m8,
@@ -1686,8 +1696,9 @@ pub const Runner = struct {
                     .gemv => fk.gemv_a8,
                     else => unreachable,
                 };
+                const dv_gx: u32 = if (route == .gemv_m4_sk8) (fd.r_total + 31) / 32 else g_r;
                 const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
-                try self.submit(dv_kern, .{ g_r, dv_gy, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, &dv);
+                try self.submit(dv_kern, .{ dv_gx, dv_gy, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, &dv);
             },
             .gemm_bm16, .gemm_bm32, .gemm_bm64, .gemm_bm64_bn128 => {
                 var did_twopass = false;

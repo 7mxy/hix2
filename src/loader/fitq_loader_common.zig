@@ -1390,6 +1390,7 @@ pub const Fitq2CodeKernels = struct {
     gemv_a8_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m4_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemv_a8_m4_cta_sk8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_cta_sk4_m4: ?hal.KernelDesc = null,
     gemv_a8_cta_sk4_m8: ?hal.KernelDesc = null,
     gemv_a8_cta_sk8_t2: ?hal.KernelDesc = null,
@@ -1425,6 +1426,7 @@ pub const Fitq2CodeKernels = struct {
     decode_to_i8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     has_m4_m8: bool = false,
     has_m4_sk4: bool = false,
+    has_m4_sk8: bool = false,
     has_bm64_bn128: bool = false,
     has_decode_to_i8: bool = false,
 
@@ -1578,6 +1580,17 @@ pub const Fitq2Kernels = struct {
         return fk;
     }
 
+    pub fn forCodeM4Sk8(self: *const Fitq2Kernels, code_id: u32) Fitq2CodeKernels {
+        const fk = self.forCode(code_id);
+        if (fk.has_m4_sk8) return fk;
+        if (self.has_v4_split and code_id < 32) {
+            const cbit = @as(u32, 1) << @intCast(code_id);
+            if ((FITQ2_V4_LO_CODE_MASK & cbit) != 0 and self.v4_lo.has_m4_sk8) return self.v4_lo;
+            if ((FITQ2_V4_HI_CODE_MASK & cbit) != 0 and self.v4_hi.has_m4_sk8) return self.v4_hi;
+        }
+        return fk;
+    }
+
     fn loadCodeSuite(
         device: hal.DeviceHAL,
         mod: hal.ModuleHandle,
@@ -1647,6 +1660,10 @@ pub const Fitq2Kernels = struct {
         if (device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m4_cta_sk4")) |mk4| {
             out.gemv_a8_m4_cta_sk4 = mk4;
             out.has_m4_sk4 = true;
+        } else |_| {}
+        if (device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m4_cta_sk8")) |mk8| {
+            out.gemv_a8_m4_cta_sk8 = mk8;
+            out.has_m4_sk8 = true;
         } else |_| {}
         return out;
     }

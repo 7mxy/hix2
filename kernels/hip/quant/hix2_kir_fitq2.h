@@ -2019,7 +2019,7 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
 #endif
 }
 
-template <uint32_t CtaSk, uint32_t MCount, bool DenseLinearOp = false>
+template <uint32_t CtaSk, uint32_t MCount, bool DenseLinearOp = false, uint32_t RowHalves = 2u>
 __device__ __forceinline__ void fitq2_gemv_cta_epilogue(
     const float (&acc_f32)[MCount],
     G_CPTR(Hix2FitqDesc) desc,
@@ -2052,7 +2052,7 @@ __device__ __forceinline__ void fitq2_gemv_cta_epilogue(
     };
 
     if constexpr (CtaSk > 1u) {
-        __shared__ float lds_red[MCount][CtaSk - 1u][2][32];
+        __shared__ float lds_red[MCount][CtaSk - 1u][RowHalves][32];
         if (sk_part > 0u) {
             #pragma unroll
             for (uint32_t m = 0u; m < MCount; ++m) {
@@ -2253,7 +2253,9 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
     using M = Fitq2CodeMeta<CodeId>;
     const uint32_t half_base = lane & 16u;
     const uint32_t r = lane & 15u;
-    const uint32_t tile_r = rt * 4u + half * 2u + (lane >> 4);
+    const uint32_t tile_r = (CtaSk == 8u)
+        ? (rt * 2u + (lane >> 4))
+        : (rt * 4u + half * 2u + (lane >> 4));
     const uint32_t n_rt_16 = r_total >> 4;
     if (tile_r >= n_rt_16) return;
 
@@ -2326,7 +2328,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
 template <uint32_t CodeId, uint32_t MMax, uint32_t CtaSk = 1u>
 __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGemvA8Args& args) {
     static_assert(MMax == 4u || MMax == 8u, "fitq2_gemv_a8_multi_dense_impl requires MMax in {4, 8}");
-    static_assert(CtaSk == 1u || (CtaSk == 4u && MMax == 4u), "fitq2_gemv_a8_multi_dense_impl supports CtaSk=1 or (CtaSk=4, MMax=4)");
+    static_assert(CtaSk == 1u || ((CtaSk == 4u || CtaSk == 8u) && MMax == 4u), "fitq2_gemv_a8_multi_dense_impl supports CtaSk=1 or (CtaSk in {4,8}, MMax=4)");
     if (args.router_ids_va != 0ull) return;
     const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
     const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * MMax;
@@ -2338,7 +2340,8 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGem
     const uint32_t code = hix2_readfirst_u32(desc->code);
     if (!fitq2_matches_code<CodeId>(code)) return;
     const uint32_t r_total = desc->r_total;
-    if (rt >= ((r_total + 63u) >> 6)) return;
+    constexpr uint32_t ROW_HALVES = (CtaSk == 8u) ? 1u : 2u;
+    if (rt >= ((CtaSk == 8u) ? ((r_total + 31u) >> 5) : ((r_total + 63u) >> 6))) return;
 
     const uint64_t qdata_va = desc->qdata_va;
     const uint32_t k_cols = desc->k_cols;
@@ -2348,9 +2351,11 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGem
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t sk_part = (CtaSk > 1u) ? (wave >> 1) : 0u;
-    const uint32_t half = wave & 1u;
-    const uint32_t tile_r = rt * 4u + half * 2u + (lane >> 4);
+    const uint32_t sk_part = (CtaSk == 8u) ? wave : ((CtaSk > 1u) ? (wave >> 1) : 0u);
+    const uint32_t half = (CtaSk == 8u) ? 0u : (wave & 1u);
+    const uint32_t tile_r = (CtaSk == 8u)
+        ? (rt * 2u + (lane >> 4))
+        : (rt * 4u + half * 2u + (lane >> 4));
     const uint32_t col = tile_r * 16u + (lane & 15u);
     const bool tile_valid = (tile_r < (r_total >> 4));
 
@@ -2423,7 +2428,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGem
             args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, sk_part, half, lane, dyn, acc_f32, use_slc & 2u);
     }
 
-    fitq2_gemv_cta_epilogue<CtaSk, MMax, true>(
+    fitq2_gemv_cta_epilogue<CtaSk, MMax, true, ROW_HALVES>(
         acc_f32, desc, args.out_va, args.out_stride, args.out_f32,
         m_cnt, m_base, 0u, 0u, tile_valid, col, sk_part, half, lane);
 }
@@ -2448,7 +2453,9 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
     uint32_t use_slc_rt = 0u) {
     const uint32_t half_base = lane & 16u;
     const uint32_t r = lane & 15u;
-    const uint32_t tile_r = rt * 4u + half * 2u + (lane >> 4);
+    const uint32_t tile_r = (CtaSk == 8u)
+        ? (rt * 2u + (lane >> 4))
+        : (rt * 4u + half * 2u + (lane >> 4));
     const uint32_t n_rt_16 = r_total >> 4;
     if (tile_r >= n_rt_16) return;
 

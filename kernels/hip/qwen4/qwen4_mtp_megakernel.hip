@@ -12,8 +12,8 @@ namespace {
 static constexpr uint32_t kMtpFcLdsU4Cap = 960u;    // <= 15,360 B so total static LDS stays <= 16,384 B
 static constexpr uint32_t kMtpHcLdsU4Cap = 640u;    // <= 10,240 B
 static constexpr uint32_t kMtpMoeGuU4Cap = 512u;    // <= 4096 FP16 elems
-// Free word in the 1024 B barrier_ctr region (striped sync uses words 0..128).
-static constexpr uint32_t kMtpRouterCtrWord = 192u;
+// Free 128 B cache line in the 2048 B barrier_ctr region (striped sync uses words 0..224 and 256).
+static constexpr uint32_t kMtpRouterCtrWord = 288u;
 using mtp_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
 using mtp_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 template <bool V> struct MtpBoolTag { static constexpr bool value = V; };
@@ -102,10 +102,11 @@ __device__ __forceinline__ G_CPTR(Hix2Qwen4MtpMegaState) mtp_st(uint64_t state_v
 // stay on the non-striped grid barrier at any CTA count.
 template <bool InvVec = true, bool InvSmem = true, bool UseStriped = true>
 __device__ __forceinline__ bool mtp_grid_sync(uint64_t state_va) {
+    const uint32_t diag_phase = s_meta.phase;
     if constexpr (UseStriped) {
-        hix2_mega_grid_sync_striped<Hix2Qwen4MtpMegaState, InvVec, InvSmem, 0u, false, false>(state_va, &s_meta.step_gen);
+        hix2_mega_grid_sync_striped<Hix2Qwen4MtpMegaState, InvVec, InvSmem, 0u, false, false, true>(state_va, &s_meta.step_gen, diag_phase);
     } else {
-        hix2_mega_grid_sync<Hix2Qwen4MtpMegaState, InvVec, InvSmem, 0u, false, false>(state_va, &s_meta.step_gen);
+        hix2_mega_grid_sync<Hix2Qwen4MtpMegaState, InvVec, InvSmem, 0u, false, false, true>(state_va, &s_meta.step_gen, diag_phase);
     }
     return hix2_mega_sync_aborted(s_meta.step_gen);
 }
@@ -912,24 +913,36 @@ __device__ __forceinline__ void mtp_phase_router_and_sh_gu(
             asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
             __syncthreads();
             G_PTR(uint32_t) rc = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va) + kMtpRouterCtrWord;
-            if (tid == 0u) __atomic_fetch_add(rc, 1u, __ATOMIC_RELEASE);
+            if (tid == 0u) __atomic_fetch_add(rc, 1u, __ATOMIC_ACQ_REL);
             if (cta != 0u) return;
             if (tid == 0u) {
                 G_PTR(uint32_t) gen_p = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va);
                 uint32_t spins = 0u;
+                uint64_t t0 = 0ull;
                 while (hix2_load_u32_glc(rc) < R) {
                     ++spins;
-                    if ((spins & 0xFFu) == 0u &&
-                        hix2_load_u32_glc(gen_p + HIX2_MEGA_ABORT_WORD_OFF) != 0u) break;
-                    if (spins >= HIX2_MEGA_BARRIER_MAX_SPINS) {
-                        hix2_store_u32_glc(gen_p + HIX2_MEGA_ABORT_WORD_OFF, 1u);
-                        break;
+                    if (__builtin_expect((spins & 0xFFu) == 0u, 0)) {
+                        if (__builtin_expect(hix2_load_u32_glc(gen_p + HIX2_MEGA_ABORT_WORD_OFF) != 0u, 0)) break;
+                        const uint64_t now = gpu_wall_clock64();
+                        if (t0 == 0ull) t0 = now;
+                        if (__builtin_expect((now - t0) >= HIX2_MEGA_BARRIER_MAX_TICKS ||
+                                             spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
+                            hix2_mega_record_abort(
+                                gen_p,
+                                HIX2_MEGA_ABORT_ROUTER,
+                                15u,
+                                cta,
+                                hix2_load_u32_glc(gen_p),
+                                hix2_load_u32_glc(reinterpret_cast<G_CPTR(uint32_t)>(st->barrier_ctr_va)),
+                                hix2_load_u32_glc(rc));
+                            break;
+                        }
                     }
-                    __builtin_amdgcn_s_sleep(0);
+                    if (spins > 8u) __builtin_amdgcn_s_sleep(0);
                 }
                 __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 s_u.router.s_done = (hix2_load_u32_glc(rc) >= R) ? 1u : 0u;
-                if (s_u.router.s_done != 0u) hix2_store_u32_glc(rc, 0u);
+                if (s_u.router.s_done != 0u) __atomic_store_n(rc, 0u, __ATOMIC_RELEASE);
                 asm volatile("buffer_gl1_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
             }
             __syncthreads();

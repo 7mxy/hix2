@@ -171,7 +171,7 @@ struct Hix2Ds41MegaState {
     uint64_t step_pkt_va;          /* Hix2Ds41StepPacket* */
     uint64_t layers_va;            /* Hix2Ds41MegaLayerDesc[num_layers] */
     uint64_t barrier_ctr_va;       /* uint32_t[HIX2_MEGA_SYNC_WORDS] */
-    uint64_t barrier_gen_va;       /* uint32_t[HIX2_MEGA_SYNC_WORDS] (abort word @ +512B) */
+    uint64_t barrier_gen_va;       /* uint32_t[HIX2_MEGA_SYNC_WORDS] (abort word @ +HIX2_MEGA_ABORT_BYTE_OFF) */
     uint64_t p2p_state_va;         /* Hix2P2pState* or 0 */
     uint64_t profile_va;           /* uint64_t[32] or 0 */
     uint64_t engram_ready_sigs_va; /* uint64_t[num_engram_slots] or 0 */

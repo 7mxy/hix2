@@ -733,7 +733,9 @@ pub const Qwen4MegaWorker = struct {
         const argmax_val_bytes = std.mem.alignForward(usize, @as(usize, mega_ctas) * @sizeOf(f32), 256);
         const argmax_idx_bytes = std.mem.alignForward(usize, @as(usize, mega_ctas) * @sizeOf(u32), 256);
         const state_bytes = std.mem.alignForward(usize, @sizeOf(abi.Hix2Qwen4MegaState), 256);
-        const total_arena_bytes = layers_bytes + slot_states_bytes + ple_sigs_bytes + argmax_val_bytes + argmax_idx_bytes + state_bytes + 8192;
+        const barrier_ctr_bytes = std.mem.alignForward(usize, 2 * abi.HIX2_MEGA_SYNC_BYTES, 256);
+        const barrier_gen_bytes = std.mem.alignForward(usize, 2 * abi.HIX2_MEGA_SYNC_BYTES + 1024, 256);
+        const total_arena_bytes = layers_bytes + slot_states_bytes + ple_sigs_bytes + argmax_val_bytes + argmax_idx_bytes + state_bytes + barrier_ctr_bytes + barrier_gen_bytes;
 
         var mega_arena = try arena_mod.VramArena.init(device, cfg.dev_idx, total_arena_bytes, mem_kind);
         errdefer mega_arena.deinit(device);
@@ -765,8 +767,8 @@ pub const Qwen4MegaWorker = struct {
             break :blk s;
         };
 
-        const barrier_ctr_slice = try mega_arena.alloc(2048, 256);
-        const barrier_gen_slice = try mega_arena.alloc(3072, 256);
+        const barrier_ctr_slice = try mega_arena.alloc(2 * abi.HIX2_MEGA_SYNC_BYTES, 256);
+        const barrier_gen_slice = try mega_arena.alloc(2 * abi.HIX2_MEGA_SYNC_BYTES + 1024, 256);
         try mega_arena.zeroSlice(allocator, device, barrier_ctr_slice);
         try mega_arena.zeroSlice(allocator, device, barrier_gen_slice);
 
@@ -1322,8 +1324,10 @@ pub const Qwen4VerifyMegaWorker = struct {
 
         // 3 disjoint barrier regions per template (regions 0..2 primary, 3..5 optional secondary m8)
         // so slices with independent CTA counts never mix cumulative barrier tickets; MoE uses +1024B inside region 0/3.
-        const barrier_ctr_slice = try mega_arena.alloc(2048 * num_barrier_regions, 256);
-        const barrier_gen_slice = try mega_arena.alloc(3072 * num_barrier_regions, 256);
+        const verify_region_ctr_bytes: usize = 2 * abi.HIX2_MEGA_SYNC_BYTES;
+        const verify_region_gen_bytes: usize = 2 * abi.HIX2_MEGA_SYNC_BYTES + 1024;
+        const barrier_ctr_slice = try mega_arena.alloc(verify_region_ctr_bytes * num_barrier_regions, 256);
+        const barrier_gen_slice = try mega_arena.alloc(verify_region_gen_bytes * num_barrier_regions, 256);
         try mega_arena.zeroSlice(allocator, device, barrier_ctr_slice);
         try mega_arena.zeroSlice(allocator, device, barrier_gen_slice);
 
@@ -1358,16 +1362,16 @@ pub const Qwen4VerifyMegaWorker = struct {
         if (qsa_disjoint) {
             var qsa_st = state_struct;
             qsa_st.mega_ctas = qsa_ctas;
-            qsa_st.barrier_ctr_va = barrier_ctr_slice.va + 2048;
-            qsa_st.barrier_gen_va = barrier_gen_slice.va + 3072;
+            qsa_st.barrier_ctr_va = barrier_ctr_slice.va + verify_region_ctr_bytes;
+            qsa_st.barrier_gen_va = barrier_gen_slice.va + verify_region_gen_bytes;
             const qsa_st_slice = try mega_arena.allocUpload(device, std.mem.asBytes(&qsa_st), 256);
             qsa_state_va = qsa_st_slice.va;
         }
         if (lm_disjoint) {
             var lm_st = state_struct;
             lm_st.mega_ctas = lm_ctas;
-            lm_st.barrier_ctr_va = barrier_ctr_slice.va + 4096;
-            lm_st.barrier_gen_va = barrier_gen_slice.va + 6144;
+            lm_st.barrier_ctr_va = barrier_ctr_slice.va + verify_region_ctr_bytes * 2;
+            lm_st.barrier_gen_va = barrier_gen_slice.va + verify_region_gen_bytes * 2;
             const lm_st_slice = try mega_arena.allocUpload(device, std.mem.asBytes(&lm_st), 256);
             lm_state_va = lm_st_slice.va;
         }
@@ -1383,8 +1387,8 @@ pub const Qwen4VerifyMegaWorker = struct {
                 pkt_buf.va,
                 layers_slice.va,
                 bank_vas,
-                barrier_ctr_slice.va + 2048 * 3,
-                barrier_gen_slice.va + 3072 * 3,
+                barrier_ctr_slice.va + verify_region_ctr_bytes * 3,
+                barrier_gen_slice.va + verify_region_gen_bytes * 3,
                 ple_sigs_slice.va,
                 argmax_val_slice.va,
                 argmax_idx_slice.va,
@@ -1401,16 +1405,16 @@ pub const Qwen4VerifyMegaWorker = struct {
             if (qsa_disjoint_m8) {
                 var qsa_st8 = st_m8;
                 qsa_st8.mega_ctas = qsa_ctas_m8;
-                qsa_st8.barrier_ctr_va = barrier_ctr_slice.va + 2048 * 4;
-                qsa_st8.barrier_gen_va = barrier_gen_slice.va + 3072 * 4;
+                qsa_st8.barrier_ctr_va = barrier_ctr_slice.va + verify_region_ctr_bytes * 4;
+                qsa_st8.barrier_gen_va = barrier_gen_slice.va + verify_region_gen_bytes * 4;
                 const qsa_st8_slice = try mega_arena.allocUpload(device, std.mem.asBytes(&qsa_st8), 256);
                 qsa_state_m8_va = qsa_st8_slice.va;
             }
             if (lm_disjoint_m8) {
                 var lm_st8 = st_m8;
                 lm_st8.mega_ctas = lm_ctas_m8;
-                lm_st8.barrier_ctr_va = barrier_ctr_slice.va + 2048 * 5;
-                lm_st8.barrier_gen_va = barrier_gen_slice.va + 3072 * 5;
+                lm_st8.barrier_ctr_va = barrier_ctr_slice.va + verify_region_ctr_bytes * 5;
+                lm_st8.barrier_gen_va = barrier_gen_slice.va + verify_region_gen_bytes * 5;
                 const lm_st8_slice = try mega_arena.allocUpload(device, std.mem.asBytes(&lm_st8), 256);
                 lm_state_m8_va = lm_st8_slice.va;
             }
@@ -1708,8 +1712,19 @@ pub const Qwen4VerifyMegaWorker = struct {
     }
 
     pub fn readBarrierAbort(self: *const Qwen4VerifyMegaWorker) bool {
+        const sync_b: usize = abi.HIX2_MEGA_SYNC_BYTES;
+        const reg_b: usize = 2 * sync_b + 1024;
         var buf: [abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
-        const regions: [8]usize = .{ 0, 1024, 3072, 6144, 9216, 10240, 12288, 15360 };
+        const regions: [8]usize = .{
+            0,
+            sync_b,
+            reg_b,
+            reg_b * 2,
+            reg_b * 3,
+            reg_b * 3 + sync_b,
+            reg_b * 4,
+            reg_b * 5,
+        };
         for (regions) |reg_off| {
             if (self.barrier_gen_slice.size < reg_off + buf.len) continue;
             self.mega_arena.copyOut(self.device, &buf, .{

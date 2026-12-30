@@ -92,14 +92,16 @@ __device__ __forceinline__ void topk_select_lds_wave32(
             used_mask |= (1u << (be >> 5));
         }
         if (lane == 0u) {
-            const float w_sel = HasBias ? s_scores[be] : bv;
+            const bool valid = (be < ne);
+            const uint32_t sel_id = valid ? be : 0u;
+            const float w_sel = valid ? (HasBias ? s_scores[be] : bv) : 0.0f;
             if constexpr (AlwaysNorm) {
-                out_ids[k] = be;
+                out_ids[k] = sel_id;
                 out_wts[k] = w_sel;
                 sum_r += w_sel;
             } else {
                 if (k < top_k) {
-                    out_ids[k] = be;
+                    out_ids[k] = sel_id;
                     out_wts[k] = w_sel;
                     sum_r += w_sel;
                 }
@@ -179,15 +181,17 @@ __device__ __forceinline__ void topk_select_reg_wave32(
         if ((be & 31u) == lane && (be >> 5) < 8u) {
             used_mask |= (1u << (be >> 5));
         }
-        if (lane == 0u && be < ne) {
-            const float w_sel = HasBias ? s_scores[be] : bv;
+        if (lane == 0u) {
+            const bool valid = (be < ne);
+            const uint32_t sel_id = valid ? be : 0u;
+            const float w_sel = valid ? (HasBias ? s_scores[be] : bv) : 0.0f;
             if constexpr (AlwaysNorm) {
-                out_ids[k] = be;
+                out_ids[k] = sel_id;
                 out_wts[k] = w_sel;
                 sum_r += w_sel;
             } else {
                 if (k < top_k) {
-                    out_ids[k] = be;
+                    out_ids[k] = sel_id;
                     out_wts[k] = w_sel;
                     sum_r += w_sel;
                 }
@@ -310,16 +314,20 @@ __device__ __forceinline__ void softmax_topk_reg_wave32(
                     break;
                 }
             }
+            // Guard against all-NaN logits leaving be=0xFFFFFFFFu (which crashes/hangs downstream MoE routing).
+            const bool valid = (be < ne);
+            const uint32_t sel_id = valid ? be : 0u;
+            const float sel_wt = valid ? bv : 0.0f;
             // Use constant-index select so LLVM emits v_cndmask instead of forbidden v_movrel.
             #pragma unroll
             for (uint32_t kk = 0u; kk < 8u; ++kk) {
                 if (kk == k) {
-                    sel_ids[kk] = be;
-                    sel_wts[kk] = bv;
+                    sel_ids[kk] = sel_id;
+                    sel_wts[kk] = sel_wt;
                 }
             }
-            if (k < top_k) sum_r += bv;
-            if (k < alpha_k) sum_k += bv;
+            if (k < top_k) sum_r += sel_wt;
+            if (k < alpha_k) sum_k += sel_wt;
         }
         if (lane == 0u) {
             float mult = 1.0f;
@@ -358,13 +366,16 @@ __device__ __forceinline__ void softmax_topk_reg_wave32(
             used_mask |= (1u << (be >> 5));
         }
         if (lane == 0u) {
+            const bool valid = (be < ne);
+            const uint32_t sel_id = valid ? be : 0u;
+            const float sel_wt = valid ? bv : 0.0f;
             if (k < top_k) {
-                out_ids[k] = be;
-                out_wts[k] = bv;
-                sum_r += bv;
+                out_ids[k] = sel_id;
+                out_wts[k] = sel_wt;
+                sum_r += sel_wt;
             }
             if (k < alpha_k) {
-                sum_k += bv;
+                sum_k += sel_wt;
             }
         }
     }

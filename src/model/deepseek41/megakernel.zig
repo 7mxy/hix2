@@ -22,7 +22,7 @@ pub const MEGA_MAX_M: u32 = 8;
 pub const MEGA_MAX_COMPRESS_LEVELS: usize = 4;
 pub const MEGA_MAX_INDEX_LEVELS: usize = 16;
 pub const MEGA_TIMEOUT_MS: u32 = 5000;
-pub const MEGA_SYNC_WORDS: usize = 256;
+pub const MEGA_SYNC_WORDS: usize = abi.HIX2_MEGA_SYNC_WORDS;
 pub const MEGA_ABORT_BYTE_OFF: usize = 128 * 4;
 pub const MEGA_BLOCK_THREADS: u32 = 256;
 

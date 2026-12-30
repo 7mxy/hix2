@@ -1124,8 +1124,8 @@ pub const Runner = struct {
                     };
                 }
                 const layers_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(&m_layers), 256);
-                const bctr_sl = try arena.alloc(2 * 1024, 256);
-                const bgen_sl = try arena.alloc(2 * 1024, 256);
+                const bctr_sl = try arena.alloc(2 * abi.HIX2_MEGA_SYNC_BYTES, 256);
+                const bgen_sl = try arena.alloc(2 * abi.HIX2_MEGA_SYNC_BYTES, 256);
                 try arena.zeroSlice(allocator, device, bctr_sl);
                 try arena.zeroSlice(allocator, device, bgen_sl);
                 const max_ctas_used = @max(ctas_b1, ctas_batch);
@@ -1283,8 +1283,8 @@ pub const Runner = struct {
                     };
                 }
                 const layers_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(&h_layers), 256);
-                const bctr_sl = try arena.alloc(2 * 1024, 256);
-                const bgen_sl = try arena.alloc(2 * 1024, 256);
+                const bctr_sl = try arena.alloc(2 * abi.HIX2_MEGA_SYNC_BYTES, 256);
+                const bgen_sl = try arena.alloc(2 * abi.HIX2_MEGA_SYNC_BYTES, 256);
                 try arena.zeroSlice(allocator, device, bctr_sl);
                 try arena.zeroSlice(allocator, device, bgen_sl);
                 const aval_sl = try arena.alloc(@as(usize, ctas_b1) * @max(@as(usize, 1), max_batch) * 4, 256);

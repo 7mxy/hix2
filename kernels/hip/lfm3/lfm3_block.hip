@@ -1277,12 +1277,12 @@ __device__ __forceinline__ void lfm3_mega_clear_barrier_slot(
     uint64_t gen_va,
     uint32_t other_slot,
     uint32_t tid) {
-    const uint64_t off = static_cast<uint64_t>(other_slot & 1u) * 1024ull;
+    const uint64_t off = static_cast<uint64_t>(other_slot & 1u) * HIX2_MEGA_SYNC_BYTES;
     G_PTR(uint32_t) oc = reinterpret_cast<G_PTR(uint32_t)>(ctr_va + off);
     G_PTR(uint32_t) og = reinterpret_cast<G_PTR(uint32_t)>(gen_va + off);
-    if (tid < 130u) {
-        hix2_store_u32_glc(oc + tid, 0u);
-        hix2_store_u32_glc(og + tid, 0u);
+    for (uint32_t i = tid; i < HIX2_MEGA_SYNC_WORDS; i += 256u) {
+        hix2_store_u32_glc(oc + i, 0u);
+        hix2_store_u32_glc(og + i, 0u);
     }
 }
 
@@ -1702,7 +1702,7 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
     if (tid == 0u) s_gen = 0u;
     __syncthreads();
 
-    const uint64_t slot_off = static_cast<uint64_t>(a.barrier_slot & 1u) * 1024ull;
+    const uint64_t slot_off = static_cast<uint64_t>(a.barrier_slot & 1u) * HIX2_MEGA_SYNC_BYTES;
     G_PTR(uint32_t) b_ctr = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va + slot_off);
     G_PTR(uint32_t) b_gen = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va + slot_off);
     auto mega_sync = [&]() {
@@ -2203,7 +2203,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
     }
     __syncthreads();
 
-    const uint64_t slot_off = static_cast<uint64_t>(a.barrier_slot & 1u) * 1024ull;
+    const uint64_t slot_off = static_cast<uint64_t>(a.barrier_slot & 1u) * HIX2_MEGA_SYNC_BYTES;
     G_PTR(uint32_t) b_ctr = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va + slot_off);
     G_PTR(uint32_t) b_gen = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va + slot_off);
     auto mega_sync = [&]() {
@@ -3198,7 +3198,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
     };
     auto mega_sync = [&]() {
         G_CPTR(Hix2Lfm3Hi4MegaState) st = get_st();
-        const uint64_t slot_off = static_cast<uint64_t>(a.barrier_slot & 1u) * 1024ull;
+        const uint64_t slot_off = static_cast<uint64_t>(a.barrier_slot & 1u) * HIX2_MEGA_SYNC_BYTES;
         G_PTR(uint32_t) b_ctr = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va + slot_off);
         G_PTR(uint32_t) b_gen = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va + slot_off);
         hix2_mega_barrier_sync_striped<true, true, false>(b_ctr, b_gen, cta, st->mega_ctas, &s_gen);

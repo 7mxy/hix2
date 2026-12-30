@@ -405,8 +405,8 @@ struct Hix2Lfm3MegaState {
     uint64_t argmax_idx_va;   /* [mega_ctas * max_batch] u32 */
     uint64_t logits_va;       /* [max_batch, vocab] f32 */
     uint64_t out_tok_va;      /* [max_batch] u32 (host_pinned) */
-    uint64_t barrier_ctr_va;  /* 2 * 1024 B zero-init */
-    uint64_t barrier_gen_va;  /* 2 * 1024 B zero-init */
+    uint64_t barrier_ctr_va;  /* 2 * HIX2_MEGA_SYNC_BYTES (4096 B) zero-init */
+    uint64_t barrier_gen_va;  /* 2 * HIX2_MEGA_SYNC_BYTES (4096 B) zero-init */
     uint32_t mega_ctas;
     uint32_t hidden;
     uint32_t inter;

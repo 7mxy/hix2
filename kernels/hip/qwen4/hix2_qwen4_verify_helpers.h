@@ -14,8 +14,9 @@
 static constexpr int kQwen4MegaThreads = 256;
 static constexpr int kQwen4MegaWaves = 8;
 
-static constexpr uint64_t kHix2Qwen4VerifyMoeBarrierOff = 1024ull;
-static constexpr uint64_t kHix2Qwen4VerifyStepCacheOff = 2048ull;
+static constexpr uint64_t kHix2Qwen4VerifyMoeBarrierOff = HIX2_MEGA_SYNC_BYTES;
+static constexpr uint64_t kHix2Qwen4VerifyStepCacheOff = 2ull * HIX2_MEGA_SYNC_BYTES;
+static constexpr uint64_t kHix2Qwen4VerifyRegionGenBytes = 2ull * HIX2_MEGA_SYNC_BYTES + 1024ull;
 
 struct Hix2Qwen4VerifyStepCache {
     uint32_t seen_seq_lo;

@@ -17,15 +17,26 @@ extern "C" {
 
 /*
  * Megakernel cross-CTA barrier buffer geometry & bounded-spin abort contract.
- * Striped barrier uses ctr[0..255] (256 u32s = 1024 B) and gen[0..112].
- * Word 128 in gen (byte offset 512) sits on its own cacheline and holds the
- * persistent abort flag (0 = ok, 1 = timeout/abort).
+ * Striped barrier uses 128 B-isolated cache lines for ctr/gen:
+ *   g_ctr[0..7] @ words 0,32,..,224 (bytes 0..1023)
+ *   m_ctr       @ word 256          (byte 1024)
+ *   g_gen[0..7] @ words 0,32,..,224 (bytes 0..1023)
+ * Word 256 in gen (byte offset 1024) sits on its own 128 B cacheline and holds
+ * the persistent abort flag (0 = ok, 1 = grid barrier timeout, 2 = router timeout).
+ * Words 257..260 hold first-writer diagnostic snapshot written on timeout.
  */
-#define HIX2_MEGA_SYNC_WORDS        256u
+#define HIX2_MEGA_SYNC_WORDS        512u
 #define HIX2_MEGA_SYNC_BYTES        (HIX2_MEGA_SYNC_WORDS * 4u)
-#define HIX2_MEGA_ABORT_WORD_OFF    128u
+#define HIX2_MEGA_ABORT_WORD_OFF    256u
 #define HIX2_MEGA_ABORT_BYTE_OFF    (HIX2_MEGA_ABORT_WORD_OFF * 4u)
+#define HIX2_MEGA_DIAG_TAG_WORD_OFF 257u
+#define HIX2_MEGA_DIAG_GEN_WORD_OFF 258u
+#define HIX2_MEGA_DIAG_CTR_WORD_OFF 259u
+#define HIX2_MEGA_DIAG_AUX_WORD_OFF 260u
+#define HIX2_MEGA_ABORT_GRID        1u
+#define HIX2_MEGA_ABORT_ROUTER      2u
 #define HIX2_MEGA_BARRIER_MAX_SPINS 50000000u
+#define HIX2_MEGA_BARRIER_MAX_TICKS 500000000ull /* ~5s at 100MHz (< 10s waitSignal) */
 
 struct Hix2PingArgs {
     uint64_t out_va;

@@ -3183,7 +3183,7 @@ pub const MtpRuntime = struct {
         }
         if (min_ctas == 0) return false;
 
-        const zero_sync: [2048]u8 = @splat(0);
+        const zero_sync: [2 * abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
         const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(mc.indexer_head_dim))));
         const qsa_attn_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(mc.head_dim))));
         const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(mc.hc_count));
@@ -3197,7 +3197,7 @@ pub const MtpRuntime = struct {
             const q4 = mw.lm_head_q4.?;
             const mem_kind = engine.weightsMemKind();
             if (rr.mtp_mega_sync_buf == null) {
-                rr.mtp_mega_sync_buf = try engine.device.allocMem(rk.dev_idx, 2048, mem_kind);
+                rr.mtp_mega_sync_buf = try engine.device.allocMem(rk.dev_idx, 2 * abi.HIX2_MEGA_SYNC_BYTES, mem_kind);
                 try engine.device.copyH2D(rr.mtp_mega_sync_buf.?, 0, &zero_sync);
             }
             if (rr.mtp_mega_state_buf == null) {
@@ -3209,7 +3209,7 @@ pub const MtpRuntime = struct {
             const tok_host_va: u64 = if (rr.tok_ids_host.host_ptr != null) rr.tok_ids_host.va else 0;
             const st = abi.Hix2Qwen4MtpMegaState{
                 .barrier_ctr_va = rr.mtp_mega_sync_buf.?.va,
-                .barrier_gen_va = rr.mtp_mega_sync_buf.?.va + 1024,
+                .barrier_gen_va = rr.mtp_mega_sync_buf.?.va + abi.HIX2_MEGA_SYNC_BYTES,
                 .p2p_state_va = p2p_va,
                 .embed_row_i8_va = rk.w.embed_row_i8.va,
                 .embed_row_scale_va = rk.w.embed_row_scale.va,
@@ -3375,6 +3375,105 @@ pub const MtpRuntime = struct {
         }
     }
 
+    const MtpMegaAbortDiag = struct {
+        kind: u32,
+        phase: u32,
+        cta: u32,
+        gen: u32,
+        ctr: u32,
+        aux: u32,
+    };
+
+    fn decodeMtpMegaAbortDiag(sync_bytes: *const [2 * abi.HIX2_MEGA_SYNC_BYTES]u8) ?MtpMegaAbortDiag {
+        const gen_bytes = sync_bytes[abi.HIX2_MEGA_SYNC_BYTES .. 2 * abi.HIX2_MEGA_SYNC_BYTES];
+        const kind = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_ABORT_WORD_OFF * 4 ..][0..4], .little);
+        if (kind == 0) return null;
+        const tag = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_DIAG_TAG_WORD_OFF * 4 ..][0..4], .little);
+        return .{
+            .kind = kind,
+            .phase = tag >> 16,
+            .cta = tag & 0xFFFF,
+            .gen = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_DIAG_GEN_WORD_OFF * 4 ..][0..4], .little),
+            .ctr = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_DIAG_CTR_WORD_OFF * 4 ..][0..4], .little),
+            .aux = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_DIAG_AUX_WORD_OFF * 4 ..][0..4], .little),
+        };
+    }
+
+    fn checkAndClearMtpMegaAbort(
+        self: *MtpRuntime,
+        engine: anytype,
+        w: usize,
+        call_name: []const u8,
+    ) !void {
+        var any_abort = false;
+        const zero_sync: [2 * abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
+        for (0..w) |r| {
+            const sync_buf = self.ranks[r].mtp_mega_sync_buf orelse continue;
+            var raw: [2 * abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
+            engine.device.copyD2H(&raw, sync_buf, 0) catch continue;
+            if (decodeMtpMegaAbortDiag(&raw)) |diag| {
+                any_abort = true;
+                const kind_str = if (diag.kind == abi.HIX2_MEGA_ABORT_ROUTER) "router" else "grid";
+                std.log.err(
+                    "qwen4 mtp mega barrier abort: call={s} rank={d} kind={s}({d}) phase={d} cta={d} gen={d} ctr={d} aux={d}",
+                    .{ call_name, r, kind_str, diag.kind, diag.phase, diag.cta, diag.gen, diag.ctr, diag.aux },
+                );
+            }
+        }
+        if (any_abort) {
+            for (0..w) |r| {
+                if (self.ranks[r].mtp_mega_sync_buf) |sync_buf| {
+                    engine.device.copyH2D(sync_buf, 0, &zero_sync) catch {};
+                }
+            }
+            return error.BarrierAborted;
+        }
+    }
+
+    const MTP_OUT_SENTINEL: u32 = std.math.maxInt(u32);
+
+    fn poisonMtpOutSentinels(out_tok_host: hal.GpuBuf, start_idx: usize, count: usize) ?[]u32 {
+        const hp = out_tok_host.host_ptr orelse return null;
+        if (count == 0 or (start_idx + count) * @sizeOf(u32) > out_tok_host.size) return null;
+        const out_ptr: [*]u32 = @ptrCast(@alignCast(hp));
+        const slice = out_ptr[start_idx .. start_idx + count];
+        @memset(slice, MTP_OUT_SENTINEL);
+        return slice;
+    }
+
+    fn mtpOutHasUnwrittenSentinel(slice: []const u32) bool {
+        for (slice) |tok| {
+            if (tok == MTP_OUT_SENTINEL) return true;
+        }
+        return false;
+    }
+
+    fn waitMtpMegaRanks(
+        self: *MtpRuntime,
+        engine: anytype,
+        w: usize,
+        call_name: []const u8,
+        out_sentinel_slice: ?[]const u32,
+    ) !void {
+        const t0 = util.common.nowNs();
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        }
+        spec.driver.acquireHostFence();
+        const sentinel_hit = if (out_sentinel_slice) |s| mtpOutHasUnwrittenSentinel(s) else true;
+        if (sentinel_hit or (util.common.nowNs() - t0) >= 1_000_000_000) {
+            try self.checkAndClearMtpMegaAbort(engine, w, call_name);
+            if (out_sentinel_slice != null and sentinel_hit) {
+                std.log.err(
+                    "qwen4 mtp mega output incomplete without barrier abort flag: call={s}",
+                    .{call_name},
+                );
+                return error.BarrierAborted;
+            }
+        }
+    }
+
     /// Fuses post-verify token advance (`tokens.len` rows in `rk.scratch.s`) and
     /// `next_k - 1` chained greedy draft steps into a single `pad = 2` persistent launch.
     pub fn mtpAdvanceAndDraftMega(
@@ -3416,6 +3515,7 @@ pub const MtpRuntime = struct {
             try rr.kv_pager.ensureRangeAllLayers(sl_idx, pos_start, total_steps);
             try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
         }
+        const out_sentinel = poisonMtpOutSentinels(self.ranks[0].out_tok_host, tokens.len - 1, next_k);
         spec.driver.releaseHostFence();
 
         const i_comp: u32 = mc.indexer_compress_ratio;
@@ -3454,11 +3554,7 @@ pub const MtpRuntime = struct {
                 q_sys,
             );
         }
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-        }
-        spec.driver.acquireHostFence();
+        try self.waitMtpMegaRanks(engine, w, "mtpAdvanceAndDraftMega", out_sentinel);
         const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
         @memcpy(out_toks[0..next_k], out_ptr[tokens.len - 1 .. tokens.len - 1 + next_k]);
         return true;
@@ -3500,6 +3596,7 @@ pub const MtpRuntime = struct {
             try rr.kv_pager.ensureRangeAllLayers(sl_idx, pos_start, tokens.len);
             try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
         }
+        const out_sentinel = poisonMtpOutSentinels(self.ranks[0].out_tok_host, tokens.len - 1, 1);
         spec.driver.releaseHostFence();
 
         const i_comp: u32 = mc.indexer_compress_ratio;
@@ -3538,11 +3635,7 @@ pub const MtpRuntime = struct {
                 q_sys,
             );
         }
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-        }
-        spec.driver.acquireHostFence();
+        try self.waitMtpMegaRanks(engine, w, "mtpAdvanceTokensMega", out_sentinel);
         const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
         out_tok.* = out_ptr[tokens.len - 1];
         return true;
@@ -3583,6 +3676,8 @@ pub const MtpRuntime = struct {
 
         const rk0_g = engine.rankAt(0);
         if (all_q4_lm and (try self.supportsMtpDraftMega(engine))) {
+            const out_sentinel = poisonMtpOutSentinels(self.ranks[0].out_tok_host, 0, n_steps);
+            if (out_sentinel != null) spec.driver.releaseHostFence();
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
@@ -3614,14 +3709,10 @@ pub const MtpRuntime = struct {
                     q_sys,
                 );
             }
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-            }
+            try self.waitMtpMegaRanks(engine, w, "mtpDraftChainGreedy", out_sentinel);
             const rk0_m = engine.rankAt(0);
             const rr0_m = &self.ranks[0];
             if (rr0_m.out_tok_host.host_ptr) |hp| {
-                spec.driver.acquireHostFence();
                 const ptr: [*]const u32 = @ptrCast(@alignCast(hp));
                 @memcpy(out_toks[0..n_steps], ptr[0..n_steps]);
             } else {
@@ -5592,4 +5683,45 @@ test "batched banked verify gating, disjoint pool mapping, and MtpGraphKey stabi
     var ms_c8 = MtpSlotState{ .token_alpha_ema = 0.69 };
     try std.testing.expectEqual(@as(u32, 3), ms_c8.selectAdaptiveK(8, MAX_MTP_DRAFT, true, 128));
     try std.testing.expectEqual(@as(u32, 2), ms_c8.selectAdaptiveK(8, MAX_MTP_DRAFT, false, 128));
+}
+
+test "decodeMtpMegaAbortDiag decodes grid and router abort snapshots" {
+    var sync_bytes: [2 * abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
+    try std.testing.expect(MtpRuntime.decodeMtpMegaAbortDiag(&sync_bytes) == null);
+
+    const gen = sync_bytes[abi.HIX2_MEGA_SYNC_BYTES .. 2 * abi.HIX2_MEGA_SYNC_BYTES];
+    std.mem.writeInt(u32, gen[abi.HIX2_MEGA_ABORT_WORD_OFF * 4 ..][0..4], abi.HIX2_MEGA_ABORT_ROUTER, .little);
+    std.mem.writeInt(u32, gen[abi.HIX2_MEGA_DIAG_TAG_WORD_OFF * 4 ..][0..4], (15 << 16) | 31, .little);
+    std.mem.writeInt(u32, gen[abi.HIX2_MEGA_DIAG_GEN_WORD_OFF * 4 ..][0..4], 42, .little);
+    std.mem.writeInt(u32, gen[abi.HIX2_MEGA_DIAG_CTR_WORD_OFF * 4 ..][0..4], 1344, .little);
+    std.mem.writeInt(u32, gen[abi.HIX2_MEGA_DIAG_AUX_WORD_OFF * 4 ..][0..4], 31, .little);
+
+    const diag = MtpRuntime.decodeMtpMegaAbortDiag(&sync_bytes).?;
+    try std.testing.expectEqual(@as(u32, abi.HIX2_MEGA_ABORT_ROUTER), diag.kind);
+    try std.testing.expectEqual(@as(u32, 15), diag.phase);
+    try std.testing.expectEqual(@as(u32, 31), diag.cta);
+    try std.testing.expectEqual(@as(u32, 42), diag.gen);
+    try std.testing.expectEqual(@as(u32, 1344), diag.ctr);
+    try std.testing.expectEqual(@as(u32, 31), diag.aux);
+}
+
+test "poisonMtpOutSentinels detects unwritten MTP output slots" {
+    var words: [4]u32 = .{ 11, 22, 33, 44 };
+    const buf = hal.GpuBuf{
+        .va = 0,
+        .size = @sizeOf(@TypeOf(words)),
+        .dev_idx = 0,
+        .kind = .host_pinned,
+        .handle = 0,
+        .host_ptr = @ptrCast(&words),
+    };
+    const s = MtpRuntime.poisonMtpOutSentinels(buf, 1, 2).?;
+    try std.testing.expect(MtpRuntime.mtpOutHasUnwrittenSentinel(s));
+    try std.testing.expectEqual(@as(u32, 11), words[0]);
+    try std.testing.expectEqual(@as(u32, 44), words[3]);
+    s[0] = 7;
+    try std.testing.expect(MtpRuntime.mtpOutHasUnwrittenSentinel(s));
+    s[1] = 9;
+    try std.testing.expect(!MtpRuntime.mtpOutHasUnwrittenSentinel(s));
+    try std.testing.expect(MtpRuntime.poisonMtpOutSentinels(buf, 3, 2) == null);
 }

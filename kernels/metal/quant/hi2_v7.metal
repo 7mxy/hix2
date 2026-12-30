@@ -233,7 +233,12 @@ static inline void hix2_v7_decode_v6_tri_pair(
     const uint32_t h = lane & 1u;
     const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
     const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
-    if (cid == 5u) {
+    if (cid == 2u) {
+        uint32_t x0 = 0u, x1 = 0u;
+        hix2_v6_extract_ksc10_pair(w_lo, lane, x0, x1);
+        q03 = hix2_v6_decode_tri_f0_k(x0, k0);
+        q47 = hix2_v6_decode_tri_f0_k(x1, k1);
+    } else if (cid == 5u) {
         uint32_t x0 = 0u, x1 = 0u;
         hix2_v6_extract_ksc7_pair(w_lo, lane, x0, x1);
         const uint32_t f_raw = hix2_v6_shfl_u32(w_lo, 14u + (lane >> 2));
@@ -255,7 +260,7 @@ static inline void hix2_v7_decode_v6_tri_pair(
         const uint32_t f1 = (h ? (fw >> 4) : fw) & 0x0C0C0C0Cu;
         q03 = hix2_v6_decode_cid9_k(x0, f0, k0);
         q47 = hix2_v6_decode_cid9_k(x1, f1, k1);
-    } else {
+    } else if (cid == 10u) {
         const uint32_t w_hi = (lane < 2u) ? hix2_v7_load_word(codes, is_soa, 34u, kt, rt, n_rt, 32u + lane) : 0u;
         uint32_t x0 = 0u, x1 = 0u;
         hix2_v6_extract_ksc9_pair(w_lo, lane, x0, x1);
@@ -263,6 +268,9 @@ static inline void hix2_v7_decode_v6_tri_pair(
         const uint32_t f_sh = f_raw >> (h * 4u);
         q03 = hix2_v6_decode_cid9_k(x0, (f_sh << 2) & 0x0C0C0C0Cu, k0);
         q47 = hix2_v6_decode_cid9_k(x1, f_sh & 0x0C0C0C0Cu, k1);
+    } else {
+        q03 = 0u;
+        q47 = 0u;
     }
 }
 
@@ -307,7 +315,7 @@ static inline void hix2_v7_decode_v6_p3sum_pair(
         const uint32_t f_sh = f_raw >> (h * 4u);
         q03 = hix2_v6_decode_cid18_k_luts_fw4(x0, (f_sh << 2) & 0x0C0C0C0Cu, k0, kHix2V6Cid18Lut[1], kHix2V6Cid18Lut[3]);
         q47 = hix2_v6_decode_cid18_k_luts_fw4(x1, f_sh & 0x0C0C0C0Cu, k1, kHix2V6Cid18Lut[1], kHix2V6Cid18Lut[3]);
-    } else {
+    } else if (cid == 38u) {
         int s0 = static_cast<int>((2u * lane + 1u) * 10u) - 24;
         if (s0 < 0) s0 += 640;
         const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
@@ -331,6 +339,9 @@ static inline void hix2_v7_decode_v6_p3sum_pair(
         const uint32_t fsb = (lane & 3u) * 2u;
         q03 = hix2_v7_decode_p3_f1_d12(x0, (f_raw >> fsb) & 0x01010101u, k0);
         q47 = hix2_v7_decode_p3_f1_d12(x1, (f_raw >> (fsb + 1u)) & 0x01010101u, k1);
+    } else {
+        q03 = 0u;
+        q47 = 0u;
     }
 }
 
@@ -375,13 +386,13 @@ static inline void hix2_v7_decode_tile_pair_for_lane(
         const uint32_t t0 = lane << 1;
         q03 = hix2_v7_decode_mxfp_e2m1_4(hix2_v7_extract_mxfp_window24<24u, 12u>(tw, t0), t0 & 3u);
         q47 = hix2_v7_decode_mxfp_e2m1_4(hix2_v7_extract_mxfp_window24<24u, 12u>(tw, t0 + 1u), (t0 + 1u) & 3u);
-    } else if (cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
+    } else if (cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
         hix2_v7_decode_v6_tri_pair(codes, is_soa, cid, desc->n_words, kt, rt, n_rt, lane, q03, q47);
     } else if (cid == 17u || cid == 18u || cid == 38u) {
         hix2_v7_decode_v6_p3sum_pair(codes, is_soa, cid, desc->n_words, kt, rt, n_rt, lane, q03, q47);
     } else if (cid == HIX2_HI2V7_CID_PLAIN8) {
         hix2_v7_load_plain8_pair(codes, is_soa, kt, rt, n_rt, lane, q03, q47);
-    } else {
+    } else if (cid == HIX2_HI2V7_CID_DRAFT_U2) {
         const uint32_t row_in = lane >> 1;
         const uint32_t khalf = lane & 1u;
         const uint32_t tw = hix2_v7_load_word(codes, is_soa, 16u, kt, rt, n_rt, lane);
@@ -389,6 +400,9 @@ static inline void hix2_v7_decode_tile_pair_for_lane(
         const uint32_t sh = khalf << 4;
         q03 = hix2_v7_decode_draft_u2_4(w_row, sh);
         q47 = hix2_v7_decode_draft_u2_4(w_row, sh + 8u);
+    } else {
+        q03 = 0u;
+        q47 = 0u;
     }
 }
 
@@ -2927,7 +2941,7 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair_f32(
         else if (cid == 10u) acc = hix2_v7_run_cid10_f32_u2<false>(codes, x_u32, nullptr, n_kt, rt, n_rt, wave, 8u, lane);
         else if (cid == 9u)  acc = hix2_v7_run_cid9_f32_u2<false>(codes, x_u32, nullptr, n_kt, rt, n_rt, wave, 8u, lane);
         else if (cid == 18u) acc = hix2_v7_run_cid18_f32_u2<false>(codes, x_u32, nullptr, lut, n_kt, rt, n_rt, wave, 8u, lane);
-        else                 acc = hix2_v7_run_cid38_f32_u2<false>(codes, x_u32, nullptr, lut, n_kt, rt, n_rt, wave, 8u, lane);
+        else if (cid == 38u) acc = hix2_v7_run_cid38_f32_u2<false>(codes, x_u32, nullptr, lut, n_kt, rt, n_rt, wave, 8u, lane);
         acc += hix2_metal::kir_metal_shfl_xor_f32<1>(acc);
         // Quantized integer LUT weights: per-wave partial <= 2^24 for n_kt <= 512; reduce across waves in exact int32.
         acc_i = int32_t(acc);
@@ -3207,7 +3221,7 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair_fwht_unrot128(
             else if (cid_rt == 10u) acc = hix2_v7_run_cid10_f32_u2<true>(codes, nullptr, s_xi8, n_kt, rt, n_rt, k_sub, sk, lane);
             else if (cid_rt == 9u)  acc = hix2_v7_run_cid9_f32_u2<true>(codes, nullptr, s_xi8, n_kt, rt, n_rt, k_sub, sk, lane);
             else if (cid_rt == 18u) acc = hix2_v7_run_cid18_f32_u2<true>(codes, nullptr, s_xi8, s_f32_lut, n_kt, rt, n_rt, k_sub, sk, lane);
-            else                    acc = hix2_v7_run_cid38_f32_u2<true>(codes, nullptr, s_xi8, s_f32_lut, n_kt, rt, n_rt, k_sub, sk, lane);
+            else if (cid_rt == 38u) acc = hix2_v7_run_cid38_f32_u2<true>(codes, nullptr, s_xi8, s_f32_lut, n_kt, rt, n_rt, k_sub, sk, lane);
         }
         acc += hix2_metal::kir_metal_shfl_xor_f32<1>(acc);
         valid = (khalf == 0u && r < r_total);

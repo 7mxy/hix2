@@ -1678,6 +1678,26 @@ test "CODES_V7 has 20 codecs, <= 12 VALU/4w, and removes plain5/6/7" {
     try std.testing.expectError(error.RemovedPlainCodec, codeSpecV7ByName("plain6"));
     try std.testing.expectError(error.RemovedPlainCodec, codeSpecV7ByName("plain7"));
     try std.testing.expectError(error.UnknownHi2V7CodeId, codeSpecV7(11)); // legacy 16-VALU u24_ih4s
+    try std.testing.expectError(error.UnknownHi2V7CodeId, codeSpecV7(99));
+    try std.testing.expectError(error.UnknownHi2V7CodeId, codeSpecV7(255));
+    // Verify cid=2 (u24_tri_k2p5) spec and decodeTileV7 normative vector parity.
+    const c2 = try codeSpecV7(2);
+    try std.testing.expectEqualStrings("u24_tri_k2p5", c2.name);
+    try std.testing.expectEqual(@as(u8, 20), c2.n_words);
+    try std.testing.expectEqual(@as(u8, 10), c2.ks_c);
+    try std.testing.expectEqual(@as(u16, 250), c2.bpw_x100);
+    try std.testing.expectEqual(@as(u8, 7), c2.valu_per_4w);
+    var c2_raw: [80]u8 = undefined;
+    for (0..80) |j| c2_raw[j] = @intCast((37 * j + 11) & 0xFF);
+    var c2_words: [20]u32 = undefined;
+    for (0..20) |wi| c2_words[wi] = std.mem.readInt(u32, c2_raw[wi * 4 ..][0..4], .little);
+    var c2_out: [TILE_ELEMS_V7]i8 = undefined;
+    try decodeTileV7(2, &c2_words, null, null, null, false, &c2_out);
+    try std.testing.expectEqualSlices(i8, &.{ -7, 1, 13, -5, 2, -1, -7, 4 }, c2_out[0..8]);
+    var c2_dig: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(&c2_out), &c2_dig, .{});
+    const c2_hex = std.fmt.bytesToHex(c2_dig[0..8], .lower);
+    try std.testing.expectEqualSlices(u8, "af8f8421fa1d2983", &c2_hex);
     try std.testing.expectError(error.ValuBudgetExceeded, validateValuBudget(13));
     try std.testing.expectError(error.MixedCodecIdsForbidden, validateUniformCodecIds(&.{ 1, 1, 5 }));
     try std.testing.expectEqual(@as(u8, 40), try validateUniformCodecIds(&.{ 40, 40, 40 }));

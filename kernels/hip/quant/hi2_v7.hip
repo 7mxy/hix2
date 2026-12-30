@@ -469,15 +469,65 @@ __device__ __forceinline__ void v7_decode_cid38_pre(
 
 __device__ __forceinline__ void v7_decode_v6_tri_from_w(
     uint32_t cid, uint32_t lane, uint32_t w_lo, uint32_t w_hi, uint32_t& q03, uint32_t& q47) {
-    if (cid == 5u) {
-        hix2_v6_decode_cid5_pre(lane, w_lo, q03, q47);
-    } else if (cid == 6u) {
-        hix2_v6_decode_cid6_pre(lane, w_lo, q03, q47);
-    } else if (cid == 9u) {
-        hix2_v6_decode_cid9_pre(lane, w_lo, q03, q47);
+    uint32_t ks = 0u;
+    if (cid == 2u) {
+        ks = 10u;
+    } else if (cid == 5u) {
+        ks = 7u;
+    } else if (cid == 6u || cid == 9u) {
+        ks = 8u;
+    } else if (cid == 10u) {
+        ks = 9u;
     } else {
-        hix2_v6_decode_cid10_pre_w(lane, w_lo, w_hi, q03, q47);
+        q03 = 0u;
+        q47 = 0u;
+        return;
     }
+    const uint32_t wc_cnt = ks << 1;
+    int s0 = static_cast<int>((2u * lane + 1u) * ks) - 24;
+    if (s0 < 0) s0 += static_cast<int>(ks << 6);
+    const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
+    const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
+    const uint32_t wi1 = (wi0 + 1u < wc_cnt) ? (wi0 + 1u) : 0u;
+    const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0);
+    const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1);
+    const uint32_t sh0 = 40u - sb0;
+    const uint32_t sh1 = sh0 - ks;
+    const uint32_t x0 = ((sh0 >= 32u) ? (wa >> (sh0 - 32u)) : hix2_kir::kir_alignbit_u32(wa, wb, sh0)) & 0xFFFFFFu;
+    const uint32_t x1 = ((sh1 >= 32u) ? (wa >> (sh1 - 32u)) : hix2_kir::kir_alignbit_u32(wa, wb, sh1)) & 0xFFFFFFu;
+
+    const uint32_t h = lane & 1u;
+    const uint32_t a0 = hix2_v6_umul24(x0, h ? kHix2V6U24K0[2] : kHix2V6U24K0[0]);
+    const uint32_t a1 = hix2_v6_umul24(x1, h ? kHix2V6U24K0[3] : kHix2V6U24K0[1]);
+
+    uint32_t fw0 = 0u, fw1 = 0u, bias = 0x80808080u;
+    if (cid == 5u || cid == 6u) {
+        const uint32_t f_raw = hix2_v6_shfl_u32(w_lo, wc_cnt + (lane >> 2));
+        const uint32_t f_sh = f_raw >> ((lane & 3u) * 2u);
+        if (cid == 5u) {
+            bias = 0x7C7C7C7Cu;
+            fw0 = (f_sh << 3) & 0x08080808u;
+            fw1 = (f_sh << 2) & 0x08080808u;
+        } else {
+            bias = 0x7D7D7D7Du;
+            const uint32_t b0 = f_sh & 0x01010101u;
+            const uint32_t b1 = (f_sh >> 1) & 0x01010101u;
+            fw0 = (b0 << 2) + (b0 << 1);
+            fw1 = (b1 << 2) + (b1 << 1);
+        }
+    } else if (cid == 9u || cid == 10u) {
+        bias = 0x7A7A7A7Au;
+        const uint32_t f_idx = wc_cnt + (lane >> 1);
+        const uint32_t f_raw = (cid == 10u)
+            ? hix2_v6_shfl_w64(w_lo, w_hi, f_idx)
+            : hix2_v6_shfl_u32(w_lo, f_idx);
+        const uint32_t f_sh = f_raw >> (h << 2);
+        fw0 = (f_sh << 2) & 0x0C0C0C0Cu;
+        fw1 = f_sh & 0x0C0C0C0Cu;
+    }
+
+    q03 = (((a0 >> 4) & 0x0F0F0F0Fu) + bias + fw0 - (a0 & 0x0F0F0F0Fu)) ^ 0x80808080u;
+    q47 = (((a1 >> 4) & 0x0F0F0F0Fu) + bias + fw1 - (a1 & 0x0F0F0F0Fu)) ^ 0x80808080u;
 }
 
 __device__ __forceinline__ void v7_decode_v6_p3sum_from_w(
@@ -486,8 +536,11 @@ __device__ __forceinline__ void v7_decode_v6_p3sum_from_w(
         hix2_v6_decode_cid17_pre(lane, w_lo, q03, q47);
     } else if (cid == 18u) {
         hix2_v6_decode_cid18_pre(lane, w_lo, q03, q47);
-    } else {
+    } else if (cid == 38u) {
         v7_decode_cid38_pre(lane, w_lo, q03, q47);
+    } else {
+        q03 = 0u;
+        q47 = 0u;
     }
 }
 
@@ -506,15 +559,7 @@ __device__ __forceinline__ void v7_decode_v6_tri_pair(
     uint32_t& q47) {
     uint32_t w_lo = 0u, w_hi = 0u;
     v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt, rt, n_rt, lane, w_lo, w_hi);
-    if (cid == 5u) {
-        hix2_v6_decode_cid5_pre(lane, w_lo, q03, q47);
-    } else if (cid == 6u) {
-        hix2_v6_decode_cid6_pre(lane, w_lo, q03, q47);
-    } else if (cid == 9u) {
-        hix2_v6_decode_cid9_pre(lane, w_lo, q03, q47);
-    } else {
-        hix2_v6_decode_cid10_pre_w(lane, w_lo, w_hi, q03, q47);
-    }
+    v7_decode_v6_tri_from_w(cid, lane, w_lo, w_hi, q03, q47);
 }
 
 __device__ __forceinline__ void v7_decode_v6_p3sum_pair(
@@ -532,16 +577,10 @@ __device__ __forceinline__ void v7_decode_v6_p3sum_pair(
     uint32_t& q47) {
     uint32_t w_lo = 0u, w_hi = 0u;
     v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt, rt, n_rt, lane, w_lo, w_hi);
-    if (cid == 17u) {
-        hix2_v6_decode_cid17_pre(lane, w_lo, q03, q47);
-    } else if (cid == 18u) {
-        hix2_v6_decode_cid18_pre(lane, w_lo, q03, q47);
-    } else {
-        v7_decode_cid38_pre(lane, w_lo, q03, q47);
-    }
+    v7_decode_v6_p3sum_from_w(cid, lane, w_lo, q03, q47);
 }
 
-// MODE: 0 = v6_tri {5,6,9,10}, 1 = v6_p3sum {17,18,38}, 2 = plain8 {23}
+// MODE: 0 = v6_tri {2,5,6,9,10}, 1 = v6_p3sum {17,18,38}, 2 = plain8 {23}
 template <int MODE>
 struct V7V6Policy {
     static constexpr uint32_t kFixedWords = (MODE == 2) ? 64u : 0u;
@@ -603,7 +642,7 @@ __device__ __forceinline__ bool v7_decode_tile_pair(
         q03 = v7_decode_draft_u2_4(w_row, sh);
         q47 = v7_decode_draft_u2_4(w_row, sh + 8u);
         return true;
-    } else if (cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
+    } else if (cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
         v7_decode_v6_tri_pair(codes, view, is_soa, use_slc, cid, desc->n_words, kt, rt, n_rt_total, lane, q03, q47);
         return true;
     } else if (cid == 17u || cid == 18u || cid == 38u) {
@@ -699,6 +738,9 @@ extern "C" __global__ __launch_bounds__(32) void hix2_v7_decode_to_i8(Hix2Hi2V7D
     if (v7_decode_tile_pair(desc, codes, view, is_soa, aligned_aos, use_slc, cid, kt, rt, n_rt_total, row_in, half, lane, q03, q47)) {
         out_u32[dst_off + 0u] = q03;
         out_u32[dst_off + 1u] = q47;
+    } else {
+        out_u32[dst_off + 0u] = 0u;
+        out_u32[dst_off + 1u] = 0u;
     }
 }
 
@@ -1101,7 +1143,7 @@ __device__ __forceinline__ float v7_moe_gemv_dot_policy(
     policy.init(desc, lane);
     if constexpr (!HasExp) {
         int32_t acc_i = 0;
-        if ((cid == 5u || cid == 6u || cid == 9u || cid == 10u || cid == 17u || cid == 18u || cid == 38u) && n_words <= 34u && n_kt > 0u) {
+        if ((cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u || cid == 17u || cid == 18u || cid == 38u) && n_words <= 34u && n_kt > 0u) {
             uint32_t wc = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, 0u, rt, n_rt, lane);
             uint32_t whc = (cid == 10u && n_words > 32u && 32u + lane < n_words)
                 ? hix2_kir::kir_load_u32_nt_view(codes + (is_soa ? (32u + lane) * n_rt + rt : static_cast<size_t>(rt) * n_words + 32u + lane), view, use_slc)
@@ -1173,7 +1215,7 @@ __device__ __forceinline__ float v7_moe_gemv_dot_dispatch(
     uint32_t blk_k,
     uint32_t khalf,
     uint32_t lane) {
-    if (cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
+    if (cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
         return v7_moe_gemv_dot_policy<V7V6Policy<0>, HasExp>(
             desc, codes, view, is_soa, false, use_slc, exp_u4, x_u32,
             cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, khalf, lane);
@@ -1837,7 +1879,7 @@ extern "C" __global__ __launch_bounds__(1024) void hix2_qwen4_hi2v7_moe_gemv_pai
             const uint32_t khalf = lane & 1u;
             r = (rt << 4) + row_in;
             if (rt < n_rt) {
-                if (!has_exp && (cid == 5u || cid == 6u || cid == 9u || cid == 10u || cid == 17u || cid == 18u || cid == 38u) && n_words <= 34u) {
+                if (!has_exp && (cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u || cid == 17u || cid == 18u || cid == 38u) && n_words <= 34u) {
                     int32_t acc_i = 0;
                     const bool is_p3 = (cid == 17u || cid == 18u || cid == 38u);
                     const bool is_c10 = (cid == 10u && n_words > 32u && 32u + lane < n_words);
@@ -2050,7 +2092,7 @@ extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_
             acc_i = v7_dot_p3tri_loop_sk4<9>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
         } else if (cid == 10u) {
             acc_i = v7_dot_p3tri_loop_sk4<10>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
-        } else {
+        } else if (cid == 2u || cid == 5u || cid == 6u) {
             uint32_t wc = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, k_wave, rt, n_rt, lane);
             uint32_t kt = k_wave;
             #pragma unroll 1
@@ -2266,7 +2308,7 @@ __device__ __forceinline__ float v7_moe_gemv_sk4_dot_policy(
             if (cid == 10u) return static_cast<float>(v7_dot_p3tri_loop_sk4<10>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, wave, khalf, lane));
         }
         int32_t acc_i = 0;
-        if ((cid == 5u || cid == 6u) && n_words <= 34u) {
+        if ((cid == 2u || cid == 5u || cid == 6u) && n_words <= 34u) {
             if (wave < n_kt) {
                 uint32_t wc = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, wave, rt, n_rt, lane);
                 uint32_t xc = (wave << 2) + (khalf << 1);
@@ -2354,7 +2396,7 @@ __device__ __forceinline__ float v7_moe_gemv_sk4_dot_dispatch(
         acc_i += hix2_kir::shfl_xor_i32<16>(acc_i);
         return static_cast<float>(acc_i);
     }
-    if (cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
+    if (cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
         return v7_moe_gemv_sk4_dot_policy<V7V6Policy<0>, HasExp>(
             desc, codes, view, is_soa, false, use_slc, exp_u4, x_u32,
             cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
@@ -2594,7 +2636,7 @@ __device__ __forceinline__ void v7_gemm_sdot4_bm64_bn64_run(Hix2Hi2V7MatmulArgs 
     const uint32_t tx = (tid & 15u) << 2;
 
     const bool fast_p3 = !Plain8Only && (cid == 17u || cid == 18u || cid == 38u) && (n_words <= 32u);
-    const bool fast_tri = !Plain8Only && (cid == 5u || cid == 6u || cid == 9u) && (n_words <= 32u);
+    const bool fast_tri = !Plain8Only && (cid == 2u || cid == 5u || cid == 6u || cid == 9u) && (n_words <= 32u);
 
     auto run_loop = [&](auto mode_tag) {
         constexpr int kMode = decltype(mode_tag)::value;
@@ -3022,7 +3064,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_load_generic_ki(
         V7MxfpPolicy<24u, 12u> p_mk3{};
         p_mk3.init(desc, lane);
         p_mk3.decode(codes, view, is_soa, aligned_aos, use_slc, cid, 24u, kt, b_rt, n_rt, lane, q03, q47);
-    } else if (cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
+    } else if (cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
         v7_decode_v6_tri_pair(codes, view, is_soa, use_slc, cid, n_words, kt, b_rt, n_rt, lane, q03, q47);
     } else if (cid == 17u || cid == 18u || cid == 38u) {
         v7_decode_v6_p3sum_pair(codes, view, is_soa, use_slc, cid, n_words, kt, b_rt, n_rt, lane, q03, q47);
@@ -3124,7 +3166,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     const uint32_t b_kh = lane & 1u;
 
     const bool fast_p3 = (cid == 17u || cid == 18u || cid == 38u) && (n_words <= 32u);
-    const bool fast_tri = (cid == 5u || cid == 6u || cid == 9u) && (n_words <= 32u);
+    const bool fast_tri = (cid == 2u || cid == 5u || cid == 6u || cid == 9u) && (n_words <= 32u);
     const bool fast_tri10 = (cid == 10u);
 
     const bool active_m_wave = (ty < ci_count);
@@ -4359,7 +4401,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_run(Hix2Qwen4Hi2V7MoeGemmArgs
                     desc, args.x_i8_va, args.x_sc_va, args.x_raw_va, args.out_va,
                     0u, ci_count, args.pairs, nb, args.out_stride, args.x_stride, args.x_raw_stride,
                     args.flags, sorted_ids, args.x_src_div);
-            } else if (cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
+            } else if (cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
                 v7_wmma_i8_dense_or_grouped_run<1, 1, 8, WM, 1, false>(
                     desc, args.x_i8_va, args.x_sc_va, args.x_raw_va, args.out_va,
                     0u, ci_count, args.pairs, nb, args.out_stride, args.x_stride, args.x_raw_stride,
@@ -4429,7 +4471,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_run(Hix2Qwen4Hi2V7MoeGemmArgs
     #pragma unroll
     for (int mi = 0; mi < WM; ++mi) acc_i[mi] = v7_i32x8{0, 0, 0, 0, 0, 0, 0, 0};
 
-    if ((cid == 5u || cid == 6u || cid == 9u || cid == 17u || cid == 18u || cid == 38u) && n_words <= 32u && n_kt > 0u) {
+    if ((cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 17u || cid == 18u || cid == 38u) && n_words <= 32u && n_kt > 0u) {
         uint32_t wc = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, 0u, rt, n_rt, lane);
         v7_i32x4 ac[WM];
         #pragma unroll
@@ -4457,7 +4499,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_run(Hix2Qwen4Hi2V7MoeGemmArgs
         const v7_i32x4 bf = v7_pair_to_wmma_b(q03, q47, l16);
         #pragma unroll
         for (int mi = 0; mi < WM; ++mi) acc_i[mi] = v7_wmma_i32_s8(ac[mi], bf, acc_i[mi]);
-    } else if (cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
+    } else if (cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
         #pragma unroll 1
         for (uint32_t kt = 0u; kt < n_kt; ++kt) {
             uint32_t q03 = 0u, q47 = 0u;
@@ -4641,7 +4683,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
     const uint32_t a_ld_m  = tid & 63u;
     const uint4* a_ld_ptr = (tid < 128u) ? (x_u4 + static_cast<size_t>(s_xrow[a_ld_m]) * x_row_u4) : x_u4;
 
-    const bool fast_tri = (cid == 5u || cid == 6u || cid == 9u || cid == 10u);
+    const bool fast_tri = (cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u);
     const bool fast_p3  = (cid == 17u || cid == 18u || cid == 38u);
     const bool fast_p8  = (cid == HIX2_HI2V7_CID_PLAIN8);
 
@@ -4924,7 +4966,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm128_512t_run(Hix2Qwen4Hi2V7
     const uint32_t a_ld_m  = tid & 127u;
     const uint4* a_ld_ptr = (tid < 256u) ? (x_u4 + static_cast<size_t>(s_xrow[a_ld_m]) * x_row_u4) : x_u4;
 
-    const bool fast_tri = (cid == 5u || cid == 6u || cid == 9u || cid == 10u);
+    const bool fast_tri = (cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u);
     const bool fast_p3  = (cid == 17u || cid == 18u || cid == 38u);
     const bool fast_p8  = (cid == HIX2_HI2V7_CID_PLAIN8);
     if (!fast_tri && !fast_p3 && !fast_p8) return;

@@ -174,7 +174,9 @@ __device__ __forceinline__ void qwen4_v7_load_decode_pair(
         return;
     }
     const uint32_t w_lo = qwen4_v7_load_u32_var(codes, is_soa, n_words, kt, rt, n_rt, lane);
-    if (cid == 5u) {
+    if (cid == 2u) {
+        hix2_v6_decode_cid2_pre(lane, w_lo, q03, q47);
+    } else if (cid == 5u) {
         hix2_v6_decode_cid5_pre(lane, w_lo, q03, q47);
     } else if (cid == 6u) {
         hix2_v6_decode_cid6_pre(lane, w_lo, q03, q47);

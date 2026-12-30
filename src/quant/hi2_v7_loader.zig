@@ -72,10 +72,11 @@ comptime {
 }
 
 /// Returns true for codec IDs implemented directly in `hi2_v7.hsaco` / `hi2_v7.metallib`.
-/// Covers the 4 new HI2 v7 codecs (`40..43`) plus the 8 v7 lattice/plain8 codecs used
-/// by `qad-qwen4` (`u24_tri`: `{5,6,9,10}`, `u24_p3sum`: `{17,18,38}`, `plain8`: `{23}`).
+/// Covers the 4 new HI2 v7 codecs (`40..43`) plus the 9 v7 lattice/plain8 codecs used
+/// by `qad-qwen4` and `Muse-Glimmer-1.5` (`u24_tri`: `{2,5,6,9,10}`, `u24_p3sum`: `{17,18,38}`, `plain8`: `{23}`).
 pub fn isGpuDirectCodec(cid: u8) bool {
     return switch (cid) {
+        2,
         5,
         6,
         9,
@@ -1123,7 +1124,7 @@ pub fn launchMatmulWithScratch(
             block = .{ 256, 1, 1 };
         } else if (!k.is_metal and mc >= 16 and mat.blk_k == 0 and x_stride == mat.cols and
             (mat.rows % 64) == 0 and (mat.cols % 64) == 0 and
-            (mat.uniform_cid == 5 or mat.uniform_cid == 6 or mat.uniform_cid == 9 or mat.uniform_cid == 10 or
+            (mat.uniform_cid == 2 or mat.uniform_cid == 5 or mat.uniform_cid == 6 or mat.uniform_cid == 9 or mat.uniform_cid == 10 or
                 mat.uniform_cid == 17 or mat.uniform_cid == 18 or mat.uniform_cid == 38) and
             k.gemm_p3tri_sdot4_bm64_bn64 != null)
         {
@@ -1230,7 +1231,7 @@ pub fn launchMatmulWithScratch(
                 mc >= 64 and
                 (mat.cols & 127) == 0;
             kd = if (use_gemv) switch (mat.uniform_cid) {
-                5, 6, 9, 10 => k.gemv_v6_tri,
+                2, 5, 6, 9, 10 => k.gemv_v6_tri,
                 17, 18, 38 => k.gemv_v6_p3sum,
                 abi.HIX2_HI2V7_CID_PLAIN8 => k.gemv_plain8,
                 hi2_v7.V7_W4NL_PERM_CODE_ID => k.gemv_w4nl_perm,
@@ -1243,7 +1244,7 @@ pub fn launchMatmulWithScratch(
             else if (use_nax_p8)
                 k.gemm_plain8_nax_32x64.?
             else switch (mat.uniform_cid) {
-                5, 6, 9, 10 => k.gemm_v6_tri,
+                2, 5, 6, 9, 10 => k.gemm_v6_tri,
                 17, 18, 38 => k.gemm_v6_p3sum,
                 abi.HIX2_HI2V7_CID_PLAIN8 => k.gemm_plain8,
                 hi2_v7.V7_W4NL_PERM_CODE_ID => k.gemm_w4nl_perm,
@@ -2031,13 +2032,15 @@ test "loadHi2V7FromSafetensors handles unaligned blob + draft_u2 siblings and gu
     // Reject missing draft_scale/draft_zp for cid=43.
     try std.testing.expectError(error.MissingDraftU2Params, uploadHi2V7Blob(fake.device(), &arena, blob, .{}, rows, cols));
 
-    // Confirm non-direct codec (u24_tri_k2 = 1) is rejected explicitly while plain8 (23) and
-    // the v7 lattice codecs {5,6,9,10,17,18,38} are GPU-direct.
+    // Confirm non-direct codec (u24_tri_k2 = 1) and unknown CIDs are rejected explicitly while
+    // plain8 (23) and the v7 lattice codecs {2,5,6,9,10,17,18,38} are GPU-direct.
     try std.testing.expect(isGpuDirectCodec(abi.HIX2_HI2V7_CID_PLAIN8));
-    for ([_]u8{ 5, 6, 9, 10, 17, 18, 23, 38, 40, 41, 42, 43 }) |cid| {
+    for ([_]u8{ 2, 5, 6, 9, 10, 17, 18, 23, 38, 40, 41, 42, 43 }) |cid| {
         try std.testing.expect(isGpuDirectCodec(cid));
     }
     try std.testing.expect(!isGpuDirectCodec(1));
+    try std.testing.expect(!isGpuDirectCodec(99));
+    try std.testing.expect(!isGpuDirectCodec(255));
     var t2_codes: [(cols / 16) * 16]u32 = @splat(0);
     const t2_blob = try buildBlobBytes(a, .{
         .rows = rows,
@@ -2071,6 +2074,43 @@ test "loadHi2V7FromSafetensors handles unaligned blob + draft_u2 siblings and gu
         error.UnsupportedHi2V7Codec,
         launchMatmul(fake.device(), undefined, dummy_k, t2_mat, 0, 0, 0, 0, 1, rows, cols, cols, false, false, true, .{}),
     );
+    // Unknown CID forged into a loaded descriptor must fail closed, never fall through to cid=10.
+    var bad_cid_mat = t2_mat;
+    bad_cid_mat.uniform_cid = 99;
+    try std.testing.expectError(
+        error.UnsupportedHi2V7Codec,
+        launchMatmul(fake.device(), undefined, dummy_k, bad_cid_mat, 0, 0, 0, 0, 1, rows, cols, cols, false, false, true, .{}),
+    );
+    // Unknown CID and removed plain6 in blob header must fail closed at load time.
+    const bad_blob = try a.dupe(u8, t2_blob);
+    defer a.free(bad_blob);
+    var bad_hdr: hi2_v7.Hi2V7BlobHeader = undefined;
+    @memcpy(std.mem.asBytes(&bad_hdr), bad_blob[0..@sizeOf(hi2_v7.Hi2V7BlobHeader)]);
+    bad_hdr.uniform_cid = 99;
+    @memcpy(bad_blob[0..@sizeOf(hi2_v7.Hi2V7BlobHeader)], std.mem.asBytes(&bad_hdr));
+    try std.testing.expectError(
+        error.UnknownHi2V7CodeId,
+        uploadHi2V7Blob(fake.device(), &arena, bad_blob, .{}, rows, cols),
+    );
+    bad_hdr.uniform_cid = hi2_v7.REMOVED_PLAIN6_CODE_ID;
+    @memcpy(bad_blob[0..@sizeOf(hi2_v7.Hi2V7BlobHeader)], std.mem.asBytes(&bad_hdr));
+    try std.testing.expectError(
+        error.RemovedPlainCodec,
+        uploadHi2V7Blob(fake.device(), &arena, bad_blob, .{}, rows, cols),
+    );
+    // Valid cid=2 (u24_tri_k2p5) blob uploads cleanly.
+    var cid2_codes: [(cols / 16) * 20]u32 = @splat(0);
+    const cid2_blob = try buildBlobBytes(a, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = 2,
+        .codes = &cid2_codes,
+        .row_scale = &row_scale,
+    });
+    defer a.free(cid2_blob);
+    const cid2_mat = try uploadHi2V7Blob(fake.device(), &arena, cid2_blob, .{}, rows, cols);
+    try std.testing.expectEqual(@as(u8, 2), cid2_mat.uniform_cid);
+    try std.testing.expectEqual(@as(u32, 20), cid2_mat.n_words);
     var p8_codes: [(cols / 16) * 64]u32 = @splat(0);
     const p8_blob = try buildBlobBytes(a, .{
         .rows = rows,

@@ -160,6 +160,8 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
     const uint32_t lead = (head_raw < n_vis) ? head_raw : n_vis;
     const uint32_t n_vec4 = (n_vis - lead) >> 2;
     const uint32_t tail0 = lead + (n_vec4 << 2);
+    const uint32_t n_vec_full2 = n_vec4 & ~511u;
+    const uint32_t n_vec_round = (n_vec4 + 255u) & ~255u;
     G_CPTR(uint4) scores_v4 = reinterpret_cast<G_CPTR(uint4)>(scores_u32 + lead);
 
     auto hist_p1_full = [&](uint4 v) __attribute__((always_inline)) {
@@ -184,9 +186,14 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
     if (tid < lead) {
         atomicAdd(&s.u.s_hist_p1[w_half][(scores_u32[tid] >> kLowBits) & kBktMask], 1u);
     }
-    #pragma nounroll
-    for (uint32_t vi = tid; vi < n_vec4; vi += 256u) {
-        hist_p1_full(scores_v4[vi]);
+    for (uint32_t vi = tid; vi < n_vec_full2; vi += 512u) {
+        const uint4 v0 = scores_v4[vi];
+        const uint4 v1 = scores_v4[vi + 256u];
+        hist_p1_full(v0);
+        hist_p1_full(v1);
+    }
+    for (uint32_t vi = n_vec_full2 + tid; vi < n_vec_round; vi += 256u) {
+        if (vi < n_vec4) hist_p1_full(scores_v4[vi]);
     }
     if (tail0 + tid < n_vis) {
         atomicAdd(&s.u.s_hist_p1[w_half][(scores_u32[tail0 + tid] >> kLowBits) & kBktMask], 1u);

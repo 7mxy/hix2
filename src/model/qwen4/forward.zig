@@ -2823,7 +2823,8 @@ fn advanceSharedExpertEx(
                         .gate_up_stride = 2 * sh_inter,
                         ._pad = 0,
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.fitq2.swiglu_quant_a8_blk128_dual, .{ m, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&dual_args), null, opts);
+                    const use_dual_128t = rk.k.is_metal and m >= 64 and moe.sh_down.fitq_desc0.rot_in <= 128 and rk.k.fitq2.swiglu_quant_a8_blk128_dual_128t != null;
+                    try self.device.submitKernelEx(rk.q, if (use_dual_128t) rk.k.fitq2.swiglu_quant_a8_blk128_dual_128t.? else rk.k.fitq2.swiglu_quant_a8_blk128_dual, .{ m, 1, 1 }, .{ if (use_dual_128t) @as(u32, 128) else 256, 1, 1 }, sw_lds, std.mem.asBytes(&dual_args), null, opts);
                 } else {
                     const sw_args = abi.Hix2FitqSwigluQuantA8Args{
                         .gate_up_va = rk.scratch.sh_gu.va,
@@ -4134,9 +4135,10 @@ pub fn submitRoutedMoeWave(
                     .expert_mod = fitq_ep_mod,
                     .gate_up_stride = 2 * inter,
                 };
-                const sw_k = if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
+                const use_sw_128t = rk.k.is_metal and is_fitq2_moe and pairs >= 64 and lw.moe.w2.fitq_desc0.rot_in <= 128 and rk.k.fitq2.swiglu_quant_a8_blk128_128t != null;
+                const sw_k = if (use_sw_128t) rk.k.fitq2.swiglu_quant_a8_blk128_128t.? else if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
                 const sw_lds: u32 = if (!rk.k.is_metal and is_fitq2_moe and (lw.moe.w2.fitq_desc0.rot_in > 1024 or lw.moe.w13.desc0.rot_out > 128)) 16384 else 0;
-                try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ if (use_sw_128t) @as(u32, 128) else 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 const w2_mask: u32 = if (lw.moe.w2.fitq_code_mask != 0) lw.moe.w2.fitq_code_mask else (@as(u32, 1) << @intCast(lw.moe.w2.fitq_desc0.code));
                 const w2_sk4_k = if (is_fitq2_moe and rk.k.fitq2.has_v4_split) rk.k.fitq2.v4_lo.gemv_a8_cta_sk4_t2_unrot128 else null;
@@ -4306,9 +4308,10 @@ pub fn submitRoutedMoeWave(
                     .expert_mod = fitq_ep_mod,
                     .gate_up_stride = 2 * inter,
                 };
-                const sw_k = if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
+                const use_sw_128t = rk.k.is_metal and is_fitq2_moe and pairs >= 64 and lw.moe.w2.fitq_desc0.rot_in <= 128 and rk.k.fitq2.swiglu_quant_a8_blk128_128t != null;
+                const sw_k = if (use_sw_128t) rk.k.fitq2.swiglu_quant_a8_blk128_128t.? else if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
                 const sw_lds: u32 = if (!rk.k.is_metal and is_fitq2_moe and (lw.moe.w2.fitq_desc0.rot_in > 1024 or lw.moe.w13.desc0.rot_out > 128)) 16384 else 0;
-                try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ if (use_sw_128t) @as(u32, 128) else 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 try submitFitqMoeMatmulEx(self, rk, lw.moe.w2, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, m_tokens, pairs, 1, H, n_exp_local_q, moe_grid_x, q_pipe, if (is_fitq2_moe and !defer_w2_unrot and !w2_did_fused_unrot) &w2_did_fused_unrot else null);
             } else {

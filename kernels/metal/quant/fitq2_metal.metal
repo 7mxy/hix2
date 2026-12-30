@@ -1261,6 +1261,101 @@ kernel void hix2_fitq2_swiglu_quant_a8_blk128_dual(
         w2_isig, w2_rot_in, tid, tg_buf);
 }
 
+// Zero-threadgroup, 128-thread (4-wave) fast path for w2_rot_in <= 128 (matches k_blk=4 exactly).
+// Avoids allocating 16 KiB unused TG memory per TG (1.06-1.07x on M5U, bit-exact).
+kernel void hix2_fitq2_swiglu_quant_a8_blk128_128t(
+    constant Hix2FitqSwigluQuantA8Args& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint32_t p = tg_id.x;
+    if (p >= args.n_pairs) return;
+    const uint32_t k_cols = args.k_cols;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+    const uint32_t stride = (args.gate_up_stride != 0u) ? args.gate_up_stride : (2u * k_cols);
+    int32_t eid = 0;
+    if (args.sorted_ids_va != 0ull) {
+        eid = fitq2_resolve_local_eid(
+            reinterpret_cast<device const int32_t*>(args.sorted_ids_va)[p], args.expert_mod);
+        if (eid < 0) {
+            device float* sc_ptr = reinterpret_cast<device float*>(args.out_sc_va) + uint64_t(p) * k_blk;
+            device int32_t* sum_ptr = reinterpret_cast<device int32_t*>(args.out_sum_va) + uint64_t(p) * k_blk;
+            for (uint32_t kb = tid; kb < k_blk; kb += 128u) {
+                sc_ptr[kb] = 0.0f;
+                sum_ptr[kb] = 0;
+            }
+            return;
+        }
+    }
+    const device Hix2FitqDesc* d13 = (args.w13_descs_va != 0ull)
+        ? (reinterpret_cast<device const Hix2FitqDesc*>(args.w13_descs_va) + eid) : nullptr;
+    const device Hix2FitqDesc* d2 = (args.w2_descs_va != 0ull)
+        ? (reinterpret_cast<device const Hix2FitqDesc*>(args.w2_descs_va) + eid) : nullptr;
+    const uint32_t w13_rot_out = (d13 && d13->rot_out > 1u) ? d13->rot_out : 1u;
+    const device uint32_t* w13_osig = (d13 && d13->out_signs_va != 0ull)
+        ? reinterpret_cast<device const uint32_t*>(d13->out_signs_va) : nullptr;
+    const uint32_t w2_rot_in = (d2 && d2->rot_in > 1u) ? d2->rot_in : 1u;
+    const device uint32_t* w2_isig = (d2 && d2->sign_in_va != 0ull)
+        ? reinterpret_cast<device const uint32_t*>(d2->sign_in_va) : nullptr;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    device const uint16_t* gp = reinterpret_cast<device const uint16_t*>(args.gate_up_va) + uint64_t(p) * stride;
+    device const uint16_t* up = gp + k_cols;
+    device uint32_t* out_w = reinterpret_cast<device uint32_t*>(args.out_i8_va) + (uint64_t(p) * k_cols >> 2);
+    device float* out_sc_row = reinterpret_cast<device float*>(args.out_sc_va) + uint64_t(p) * k_blk;
+    device int32_t* out_sum_row = reinterpret_cast<device int32_t*>(args.out_sum_va) + uint64_t(p) * k_blk;
+    for (uint32_t kb = wave; kb < k_blk; kb += 4u) {
+        const uint32_t col = kb * 128u + lane * 4u;
+        float v[4];
+        fitq2_swiglu_load_unrot128_group(
+            gp, up, w13_osig, w13_rot_out, w13_osig, k_cols, w13_rot_out,
+            w2_isig, w2_rot_in, k_cols, kb * 128u, lane, v);
+        fitq2_fwht_block_simd_regs(v, lane, w2_rot_in);
+        fitq2_quantize_blk128_simd(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
+    }
+}
+
+kernel void hix2_fitq2_swiglu_quant_a8_blk128_dual_128t(
+    constant Hix2FitqSwigluDualQuantA8Args& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint32_t p = tg_id.x;
+    if (p >= args.n_pairs) return;
+    const uint32_t k_cols = args.k_cols;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+    const uint32_t stride = (args.gate_up_stride != 0u) ? args.gate_up_stride : (2u * k_cols);
+    const device Hix2FitqDesc* dg = (args.gate_desc_va != 0ull)
+        ? reinterpret_cast<device const Hix2FitqDesc*>(args.gate_desc_va) : nullptr;
+    const device Hix2FitqDesc* du = (args.up_desc_va != 0ull)
+        ? reinterpret_cast<device const Hix2FitqDesc*>(args.up_desc_va) : nullptr;
+    const device Hix2FitqDesc* d2 = (args.w2_desc_va != 0ull)
+        ? reinterpret_cast<device const Hix2FitqDesc*>(args.w2_desc_va) : nullptr;
+    const uint32_t gate_rot_out = (dg && dg->rot_out > 1u) ? dg->rot_out : 1u;
+    const device uint32_t* gate_osig = (dg && dg->out_signs_va != 0ull)
+        ? reinterpret_cast<device const uint32_t*>(dg->out_signs_va) : nullptr;
+    const uint32_t up_rot_out = (du && du->rot_out > 1u) ? du->rot_out : 1u;
+    const device uint32_t* up_osig = (du && du->out_signs_va != 0ull)
+        ? reinterpret_cast<device const uint32_t*>(du->out_signs_va) : nullptr;
+    const uint32_t w2_rot_in = (d2 && d2->rot_in > 1u) ? d2->rot_in : 1u;
+    const device uint32_t* w2_isig = (d2 && d2->sign_in_va != 0ull)
+        ? reinterpret_cast<device const uint32_t*>(d2->sign_in_va) : nullptr;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    device const uint16_t* gp = reinterpret_cast<device const uint16_t*>(args.gate_up_va) + uint64_t(p) * stride;
+    device const uint16_t* up = gp + k_cols;
+    device uint32_t* out_w = reinterpret_cast<device uint32_t*>(args.out_i8_va) + (uint64_t(p) * k_cols >> 2);
+    device float* out_sc_row = reinterpret_cast<device float*>(args.out_sc_va) + uint64_t(p) * k_blk;
+    device int32_t* out_sum_row = reinterpret_cast<device int32_t*>(args.out_sum_va) + uint64_t(p) * k_blk;
+    for (uint32_t kb = wave; kb < k_blk; kb += 4u) {
+        const uint32_t col = kb * 128u + lane * 4u;
+        float v[4];
+        fitq2_swiglu_load_unrot128_group(
+            gp, up, gate_osig, gate_rot_out, up_osig, 0u, up_rot_out,
+            w2_isig, w2_rot_in, k_cols, kb * 128u, lane, v);
+        fitq2_fwht_block_simd_regs(v, lane, w2_rot_in);
+        fitq2_quantize_blk128_simd(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
+    }
+}
+
 kernel void hix2_fitq2_unrot_out(
     constant Hix2FitqUnrotOutArgs& args [[buffer(0)]],
     uint3 tg_id [[threadgroup_position_in_grid]],

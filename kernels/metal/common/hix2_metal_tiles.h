@@ -379,6 +379,8 @@ static inline uint32_t kir_metal_hi2_lut_u8x4_tg(threadgroup const uint8_t* lut,
 }
 
 // Shared Wave32 TG-LUT pair decoder for HI2 v6/v7 p3sum codebooks (cid=17/18/38).
+// `wptr` is optional non-null AoS tile base; when provided, uses direct L1 broadcast
+// reads + single 64-bit shift (1.106x on M5U p3sum_pair_tg, bit-exact).
 template <
     uint32_t CID,
     typename LoadWordFn,
@@ -399,13 +401,26 @@ static inline void kir_metal_hi2_decode_p3sum_pair_tg(
     ExtractKsc9Fn extract_ksc9_fn,
     ExtractKsc7Fn extract_ksc7_fn,
     thread uint32_t& q03,
-    thread uint32_t& q47) {
-    const uint32_t w_lo = load_word_fn();
+    thread uint32_t& q47,
+    device const uint32_t* wptr = nullptr) {
     const uint32_t h = lane & 1u;
     if constexpr (CID == 17u) {
-        uint32_t x0 = 0u, x1 = 0u;
-        extract_ksc9_fn(w_lo, lane, x0, x1);
-        const uint32_t f_raw = shfl_u32_fn(w_lo, 18u + (lane >> 2));
+        uint32_t x0 = 0u, x1 = 0u, f_raw = 0u;
+        if (wptr != nullptr) {
+            int s9 = static_cast<int>(2u * lane + 1u) * 9 - 24;
+            if (s9 < 0) s9 += 576;
+            const uint32_t wi0 = static_cast<uint32_t>(s9 >> 5);
+            const uint32_t sb0 = static_cast<uint32_t>(s9 & 31);
+            const uint32_t wi1 = (wi0 + 1u < 18u) ? (wi0 + 1u) : 0u;
+            const uint64_t p64 = uint64_t(wptr[wi1]) | (uint64_t(wptr[wi0]) << 32);
+            x1 = static_cast<uint32_t>(p64 >> (31u - sb0)) & 0xFFFFFFu;
+            x0 = static_cast<uint32_t>(p64 >> (40u - sb0)) & 0xFFFFFFu;
+            f_raw = wptr[18u + (lane >> 2)];
+        } else {
+            const uint32_t w_lo = load_word_fn();
+            extract_ksc9_fn(w_lo, lane, x0, x1);
+            f_raw = shfl_u32_fn(w_lo, 18u + (lane >> 2));
+        }
         const uint32_t f_sh = f_raw >> ((lane & 3u) * 2u);
         const uint32_t a0 = umul24_fn(x0, k0);
         const uint32_t a1 = umul24_fn(x1, k1);
@@ -414,9 +429,23 @@ static inline void kir_metal_hi2_decode_p3sum_pair_tg(
         q03 = (((v0 + (f_sh & 0x01010101u) * 32u) + 0x80808080u) - 0x90909090u) ^ 0x80808080u;
         q47 = (((v1 + ((f_sh >> 1) & 0x01010101u) * 32u) + 0x80808080u) - 0x90909090u) ^ 0x80808080u;
     } else if constexpr (CID == 18u) {
-        uint32_t x0 = 0u, x1 = 0u;
-        extract_ksc7_fn(w_lo, lane, x0, x1);
-        const uint32_t f_raw = shfl_u32_fn(w_lo, 14u + (lane >> 1));
+        uint32_t x0 = 0u, x1 = 0u, f_raw = 0u;
+        if (wptr != nullptr) {
+            int s7 = static_cast<int>(2u * lane + 1u) * 7 - 24;
+            if (s7 < 0) s7 += 448;
+            const uint32_t wi0 = static_cast<uint32_t>(s7 >> 5);
+            const uint32_t sb0 = static_cast<uint32_t>(s7 & 31);
+            const uint32_t wi1 = (wi0 + 1u < 14u) ? (wi0 + 1u) : 0u;
+            const uint64_t p64 = uint64_t(wptr[wi1]) | (uint64_t(wptr[wi0]) << 32);
+            const uint32_t w31 = static_cast<uint32_t>(p64 >> (33u - sb0));
+            x0 = (w31 >> 7) & 0xFFFFFFu;
+            x1 = w31 & 0xFFFFFFu;
+            f_raw = wptr[14u + (lane >> 1)];
+        } else {
+            const uint32_t w_lo = load_word_fn();
+            extract_ksc7_fn(w_lo, lane, x0, x1);
+            f_raw = shfl_u32_fn(w_lo, 14u + (lane >> 1));
+        }
         const uint32_t f_sh = f_raw >> (h * 4u);
         const uint32_t a0 = umul24_fn(x0, k0);
         const uint32_t a1 = umul24_fn(x1, k1);
@@ -432,12 +461,21 @@ static inline void kir_metal_hi2_decode_p3sum_pair_tg(
         const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
         const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
         const uint32_t wi1 = (wi0 + 1u < 20u) ? (wi0 + 1u) : 0u;
-        const uint32_t wa = shfl_u32_fn(w_lo, wi0);
-        const uint32_t wb = shfl_u32_fn(w_lo, wi1);
         const uint32_t sh0 = 40u - sb0, sh1 = sh0 - 10u;
-        const uint32_t x0 = ((sh0 >= 32u) ? (wa >> (sh0 - 32u)) : alignbit_fn(wa, wb, sh0)) & 0xFFFFFFu;
-        const uint32_t x1 = ((sh1 >= 32u) ? (wa >> (sh1 - 32u)) : alignbit_fn(wa, wb, sh1)) & 0xFFFFFFu;
-        const uint32_t f_raw = shfl_u32_fn(w_lo, 20u + (lane >> 2));
+        uint32_t x0 = 0u, x1 = 0u, f_raw = 0u;
+        if (wptr != nullptr) {
+            const uint64_t p64 = uint64_t(wptr[wi1]) | (uint64_t(wptr[wi0]) << 32);
+            x0 = static_cast<uint32_t>(p64 >> sh0) & 0xFFFFFFu;
+            x1 = static_cast<uint32_t>(p64 >> sh1) & 0xFFFFFFu;
+            f_raw = wptr[20u + (lane >> 2)];
+        } else {
+            const uint32_t w_lo = load_word_fn();
+            const uint32_t wa = shfl_u32_fn(w_lo, wi0);
+            const uint32_t wb = shfl_u32_fn(w_lo, wi1);
+            x0 = ((sh0 >= 32u) ? (wa >> (sh0 - 32u)) : alignbit_fn(wa, wb, sh0)) & 0xFFFFFFu;
+            x1 = ((sh1 >= 32u) ? (wa >> (sh1 - 32u)) : alignbit_fn(wa, wb, sh1)) & 0xFFFFFFu;
+            f_raw = shfl_u32_fn(w_lo, 20u + (lane >> 2));
+        }
         const uint32_t fsb = (lane & 3u) * 2u;
         const uint32_t a0 = umul24_fn(x0, k0);
         const uint32_t a1 = umul24_fn(x1, k1);

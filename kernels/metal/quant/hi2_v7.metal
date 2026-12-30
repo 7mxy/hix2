@@ -3807,6 +3807,7 @@ static inline void hix2_v7_decode_p3sum_pair_tg(
     const uint32_t h = lane & 1u;
     const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
     const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+    device const uint32_t* wptr = !is_soa ? (codes + (uint64_t(kt) * n_rt + rt) * n_words) : nullptr;
     hix2_metal::kir_metal_hi2_decode_p3sum_pair_tg<CID>(
         lane, k0, k1, tg_lut,
         [&]() { return hix2_v7_load_word(codes, is_soa, n_words, kt, rt, n_rt, lane); },
@@ -3815,7 +3816,7 @@ static inline void hix2_v7_decode_p3sum_pair_tg(
         [](uint32_t a, uint32_t b, uint32_t s) { return hix2_metal_alignbit(a, b, s); },
         [](uint32_t w, uint32_t ln, thread uint32_t& x0, thread uint32_t& x1) { hix2_v6_extract_ksc9_pair(w, ln, x0, x1); },
         [](uint32_t w, uint32_t ln, thread uint32_t& x0, thread uint32_t& x1) { hix2_v6_extract_ksc7_pair(w, ln, x0, x1); },
-        q03, q47);
+        q03, q47, wptr);
 }
 
 template <uint32_t BN, uint32_t BK, uint32_t NUM_WAVES = 4u, uint32_t CID = 0xFFu>

@@ -125,7 +125,8 @@ template <
     int PadElems_ = 0,
     bool StageC_ = false,
     bool RelaxedPrecision_ = false,
-    int MaxTgBytes_ = kNaxMaxThreadgroupBytes>
+    int MaxTgBytes_ = kNaxMaxThreadgroupBytes,
+    bool ZeroTg_ = false>
 struct KirMetalNaxTileSpec {
     using elem_a = ElemA_;
     using elem_b = ElemB_;
@@ -144,6 +145,7 @@ struct KirMetalNaxTileSpec {
     static constant constexpr bool kTransA = TransA_;
     static constant constexpr bool kTransB = TransB_;
     static constant constexpr bool kAccumMode = AccumMode_;
+    static constant constexpr bool kZeroTg = ZeroTg_;
     static constant constexpr int kAInner = TransA_ ? BM_ : BK_;
     static constant constexpr int kAOuter = TransA_ ? BK_ : BM_;
     static constant constexpr int kBInner = TransB_ ? BK_ : BN_;
@@ -151,7 +153,7 @@ struct KirMetalNaxTileSpec {
     static constant constexpr int kAStride = kAInner + PadElems_;
     static constant constexpr int kBStride = kBInner + PadElems_;
     static constant constexpr int kCStride = BN_ + PadElems_;
-    static constant constexpr int kThreadgroupBytes = nax_tg_total_bytes(
+    static constant constexpr int kThreadgroupBytes = ZeroTg_ ? 0 : nax_tg_total_bytes(
         BM_, BN_, BK_,
         int(sizeof(ElemA_)), int(sizeof(ElemB_)), int(sizeof(AccC_)),
         TransA_, TransB_, PadElems_, Stages_, StageC_);
@@ -167,8 +169,8 @@ struct KirMetalNaxTileSpec {
     using tg_tensor_a = metal::tensor<threadgroup ElemA_, metal::dextents<int32_t, 2>, metal::tensor_inline>;
     using tg_tensor_b = metal::tensor<threadgroup ElemB_, metal::dextents<int32_t, 2>, metal::tensor_inline>;
     using tg_tensor_c = metal::tensor<threadgroup AccC_, metal::dextents<int32_t, 2>, metal::tensor_inline>;
-    using dev_tensor_a = metal::tensor<device const ElemA_, metal::dextents<int32_t, 2>, metal::tensor_inline>;
-    using dev_tensor_b = metal::tensor<device const ElemB_, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    using dev_tensor_a = metal::tensor<device ElemA_, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    using dev_tensor_b = metal::tensor<device ElemB_, metal::dextents<int32_t, 2>, metal::tensor_inline>;
     using dev_tensor_c = metal::tensor<device AccC_, metal::dextents<int32_t, 2>, metal::tensor_inline>;
 
     static inline tg_tensor_a make_tg_a(threadgroup ElemA_* ptr) {
@@ -192,11 +194,11 @@ struct KirMetalNaxTileSpec {
             metal::array<int32_t, 2>{1, kCStride});
     }
 
-    static inline dev_tensor_a make_dev_a(device const ElemA_* ptr, int32_t inner_ext, int32_t outer_ext, int32_t row_stride) {
+    static inline dev_tensor_a make_dev_a(device ElemA_* ptr, int32_t inner_ext, int32_t outer_ext, int32_t row_stride) {
         return dev_tensor_a(ptr, metal::dextents<int32_t, 2>(inner_ext, outer_ext), metal::array<int32_t, 2>{1, row_stride});
     }
 
-    static inline dev_tensor_b make_dev_b(device const ElemB_* ptr, int32_t inner_ext, int32_t outer_ext, int32_t row_stride) {
+    static inline dev_tensor_b make_dev_b(device ElemB_* ptr, int32_t inner_ext, int32_t outer_ext, int32_t row_stride) {
         return dev_tensor_b(ptr, metal::dextents<int32_t, 2>(inner_ext, outer_ext), metal::array<int32_t, 2>{1, row_stride});
     }
 
@@ -252,6 +254,10 @@ using KirMetalNaxGemmF16 = KirMetalNaxTileSpec<
 template <int BM_, int BN_, int BK_, int ExecSg_ = 4, int Stages_ = 1, int PadElems_ = 0>
 using KirMetalNaxGemmBf16 = KirMetalNaxTileSpec<
     BM_, BN_, BK_, ExecSg_, bfloat, bfloat, float, false, true, true, Stages_, PadElems_>;
+
+template <int BM_, int BN_, int BK_, int ExecSg_ = 4>
+using KirMetalNaxDevGemmF16 = KirMetalNaxTileSpec<
+    BM_, BN_, BK_, ExecSg_, half, half, float, false, true, true, 1, 0, false, false, kNaxMaxThreadgroupBytes, true>;
 
 template <int BM_, int BN_, int BK_, int ExecSg_ = 8, int PadElems_ = 0>
 using KirMetalNaxAttnQk = KirMetalNaxTileSpec<

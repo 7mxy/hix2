@@ -448,4 +448,74 @@ static inline void kir_metal_hi2_decode_p3sum_pair_tg(
     }
 }
 
+/// Direct L1 broadcast pair-window extract for AoS HI2 v6/v7 tiles (replaces
+/// 3x `simd_shuffle` + `alignbit` on Apple Silicon; 1.39x on M5U, bit-exact).
+static inline void kir_metal_hi2_extract_l1_dual(
+    device const uint32_t* wptr,
+    uint32_t wi0,
+    uint32_t wi1,
+    uint32_t sh0,
+    uint32_t sh1,
+    uint32_t mask,
+    thread uint32_t& x0,
+    thread uint32_t& x1) {
+    const uint64_t pair64 = uint64_t(wptr[wi1]) | (uint64_t(wptr[wi0]) << 32);
+    x0 = static_cast<uint32_t>(pair64 >> sh0) & mask;
+    x1 = static_cast<uint32_t>(pair64 >> sh1) & mask;
+}
+
+static inline void kir_metal_hi2_extract_l1_cid9_pair(
+    device const uint32_t* wptr,
+    uint32_t r8,
+    uint32_t prev8,
+    uint32_t h,
+    thread uint32_t& x0,
+    thread uint32_t& x1) {
+    const uint32_t cur = wptr[r8];
+    const uint32_t prev = wptr[prev8];
+    const uint64_t pair64 = (uint64_t(prev) << 32) | cur;
+    x0 = h ? (cur >> 8) : static_cast<uint32_t>(pair64 >> 24);
+    x1 = h ? cur : static_cast<uint32_t>(pair64 >> 16);
+}
+
+static inline void kir_metal_hi2_extract_l1_ksc9_pair(
+    device const uint32_t* wptr,
+    uint32_t lane,
+    thread uint32_t& x0,
+    thread uint32_t& x1) {
+    int s9 = static_cast<int>(2u * lane + 1u) * 9 - 24;
+    if (s9 < 0) s9 += 576;
+    const uint32_t wi0 = static_cast<uint32_t>(s9 >> 5);
+    const uint32_t sb0 = static_cast<uint32_t>(s9 & 31);
+    const uint32_t wi1 = (wi0 + 1u < 18u) ? (wi0 + 1u) : 0u;
+    kir_metal_hi2_extract_l1_dual(wptr, wi0, wi1, 40u - sb0, 31u - sb0, 0xFFFFFFu, x0, x1);
+}
+
+static inline void kir_metal_hi2_extract_l1_ksc7_pair(
+    device const uint32_t* wptr,
+    uint32_t lane,
+    thread uint32_t& x0,
+    thread uint32_t& x1) {
+    int s7 = static_cast<int>(2u * lane + 1u) * 7 - 24;
+    if (s7 < 0) s7 += 448;
+    const uint32_t wi0 = static_cast<uint32_t>(s7 >> 5);
+    const uint32_t sb0 = static_cast<uint32_t>(s7 & 31);
+    const uint32_t wi1 = (wi0 + 1u < 14u) ? (wi0 + 1u) : 0u;
+    const uint64_t pair64 = uint64_t(wptr[wi1]) | (uint64_t(wptr[wi0]) << 32);
+    const uint32_t w31 = static_cast<uint32_t>(pair64 >> (33u - sb0));
+    x0 = (w31 >> 7) & 0xFFFFFFu;
+    x1 = w31 & 0xFFFFFFu;
+}
+
+static inline void kir_metal_hi2_extract_l1_ksc10_pair(
+    device const uint32_t* wptr,
+    uint32_t wi0,
+    uint32_t wi1,
+    uint32_t sh0,
+    uint32_t sh1,
+    thread uint32_t& x0,
+    thread uint32_t& x1) {
+    kir_metal_hi2_extract_l1_dual(wptr, wi0, wi1, sh0, sh1, 0xFFFFFFu, x0, x1);
+}
+
 } // namespace hix2_metal

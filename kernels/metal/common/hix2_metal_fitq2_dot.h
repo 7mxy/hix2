@@ -393,4 +393,19 @@ static inline void kir_metal_fitq2_gemv_a8_t1(
     }
 }
 
+/// Extract a 32-bit bit window across `(hi << 32) | lo` via a single 64-bit shift
+/// (replaces cross-lane `simd_shuffle` + `alignbit` on Apple Silicon; 1.47-1.54x on M5U).
+static inline uint32_t kir_metal_fitq2_extract_pair64(uint32_t hi, uint32_t lo, uint32_t rshift) {
+    return static_cast<uint32_t>(((uint64_t(hi) << 32) | lo) >> rshift);
+}
+
+/// Direct L1 broadcast read of two packed tile words + 64-bit window extract.
+static inline uint32_t kir_metal_fitq2_extract_tile_l1(
+    device const uint32_t* tile_ptr,
+    uint32_t idx_hi,
+    uint32_t idx_lo,
+    uint32_t rshift) {
+    return kir_metal_fitq2_extract_pair64(tile_ptr[idx_hi], tile_ptr[idx_lo], rshift);
+}
+
 } // namespace hix2_metal

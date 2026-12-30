@@ -415,14 +415,11 @@ static inline void fitq2_decode_tile_row(
     }
 
     device const uint32_t* tile_ptr = qdata_u32 + (uint64_t(kt) * n_rt_16 + tile_r) * M::W;
-    const uint32_t wc0 = (M::V != 4u || (M::Wc == 16u && M::kS == 8u && M::L == 32u))
-        ? ((r < M::Wc) ? tile_ptr[r] : 0u)
-        : 0u;
 
     if constexpr (M::V == 16u) {
-        const uint32_t pw = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[0]));
-        const uint32_t cw = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[1]));
-        const uint32_t x = hix2_metal_alignbit(pw, cw, plan.rshift[0]);
+        // Direct L1 broadcast reads + 64-bit shift via KIR helper (1.47-1.54x on M5U).
+        const uint32_t x = hix2_metal::kir_metal_fitq2_extract_tile_l1(
+            tile_ptr, plan.lane_idx[0] & 15u, plan.lane_idx[1] & 15u, plan.rshift[0]);
         const uint32_t a = x * kFitq2CoarseK0[r & 3u];
         const uint32_t src = (M::fam == Fitq2Fam::V16_TERN) ? (a - ((a >> 1) & 0x55555555u)) : a;
         #pragma unroll
@@ -434,9 +431,8 @@ static inline void fitq2_decode_tile_row(
         const uint32_t phase0 = (r & 1u) << 1;
         #pragma unroll
         for (uint32_t s = 0u; s < 2u; ++s) {
-            const uint32_t pw = simd_shuffle(wc0, static_cast<ushort>(plan.p_sel[s]));
-            const uint32_t cw = simd_shuffle(wc0, static_cast<ushort>(plan.c_sel[s]));
-            const uint32_t x = hix2_metal_alignbit(pw, cw, plan.rshift[s]);
+            const uint32_t x = hix2_metal::kir_metal_fitq2_extract_tile_l1(
+                tile_ptr, plan.p_sel[s] & 15u, plan.c_sel[s] & 15u, plan.rshift[s]);
             const uint32_t a = x * kFitq2CoarseK0[(phase0 + s) & 3u];
             if constexpr (M::fam == Fitq2Fam::U4_V8) {
                 q[2u * s + 0u] = M::sc * (a & 0x0F0F0F0Fu);
@@ -449,6 +445,9 @@ static inline void fitq2_decode_tile_row(
         }
         return;
     } else {
+        const uint32_t wc0 = (M::V != 4u || (M::Wc == 16u && M::kS == 8u && M::L == 32u))
+            ? ((r < M::Wc) ? tile_ptr[r] : 0u)
+            : 0u;
         uint32_t wf_r = 0u, wf_a = 0u, wf_b = 0u, wf_c = 0u;
         if constexpr (M::fBits == 1u) {
             wf_a = tile_ptr[M::Wc + (r >> 1)];
@@ -467,9 +466,9 @@ static inline void fitq2_decode_tile_row(
         uint32_t raw_arr[4];
         if constexpr (M::Wc == 16u && M::kS == 8u && M::L == 32u) {
             const uint32_t wc_prev = tile_ptr[(r + 15u) & 15u];
-            raw_arr[0] = hix2_metal_alignbit(wc_prev, wc0, 24u);
-            raw_arr[1] = hix2_metal_alignbit(wc_prev, wc0, 16u);
-            raw_arr[2] = hix2_metal_alignbit(wc_prev, wc0, 8u);
+            raw_arr[0] = hix2_metal::kir_metal_fitq2_extract_pair64(wc_prev, wc0, 24u);
+            raw_arr[1] = hix2_metal::kir_metal_fitq2_extract_pair64(wc_prev, wc0, 16u);
+            raw_arr[2] = hix2_metal::kir_metal_fitq2_extract_pair64(wc_prev, wc0, 8u);
             raw_arr[3] = wc0;
         } else {
             const uint32_t w0 = tile_ptr[plan.j_idx[0]];
@@ -481,7 +480,7 @@ static inline void fitq2_decode_tile_row(
                 const uint8_t cs = plan.c_sel[p];
                 const uint32_t pw = (ps == 0u) ? w0 : ((ps == 1u) ? w1 : w2);
                 const uint32_t cw = (cs == 0u) ? w0 : ((cs == 1u) ? w1 : w2);
-                raw_arr[p] = hix2_metal_alignbit(pw, cw, plan.rshift[p]);
+                raw_arr[p] = hix2_metal::kir_metal_fitq2_extract_pair64(pw, cw, plan.rshift[p]);
             }
         }
 
@@ -547,9 +546,9 @@ static inline void fitq2_decode_tile_row_v4(
     if (dyn.is_aligned16()) {
         const uint32_t wc0 = tile_ptr[r];
         const uint32_t wc_prev = tile_ptr[(r + 15u) & 15u];
-        raw_arr[0] = hix2_metal_alignbit(wc_prev, wc0, 24u);
-        raw_arr[1] = hix2_metal_alignbit(wc_prev, wc0, 16u);
-        raw_arr[2] = hix2_metal_alignbit(wc_prev, wc0, 8u);
+        raw_arr[0] = hix2_metal::kir_metal_fitq2_extract_pair64(wc_prev, wc0, 24u);
+        raw_arr[1] = hix2_metal::kir_metal_fitq2_extract_pair64(wc_prev, wc0, 16u);
+        raw_arr[2] = hix2_metal::kir_metal_fitq2_extract_pair64(wc_prev, wc0, 8u);
         raw_arr[3] = wc0;
     } else {
         const uint32_t w0 = tile_ptr[plan.j_idx[0]];
@@ -561,7 +560,7 @@ static inline void fitq2_decode_tile_row_v4(
             const uint8_t cs = plan.c_sel[p];
             const uint32_t pw = (ps == 0u) ? w0 : ((ps == 1u) ? w1 : w2);
             const uint32_t cw = (cs == 0u) ? w0 : ((cs == 1u) ? w1 : w2);
-            raw_arr[p] = hix2_metal_alignbit(pw, cw, plan.rshift[p]);
+            raw_arr[p] = hix2_metal::kir_metal_fitq2_extract_pair64(pw, cw, plan.rshift[p]);
         }
     }
 

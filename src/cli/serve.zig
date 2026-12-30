@@ -767,6 +767,8 @@ pub const CommonServeOpts = struct {
     gpu_mem_util: f64,
     max_seq_len_opt: ?usize,
     prefill_chunk_opt: ?usize = null,
+    prefill_span_opt: ?usize = null,
+    sdma_explicit: bool = false,
     max_active_seqs: usize,
     ram_budget_mb: usize = 0,
     moe_offload_pct: ?u8 = null,
@@ -2519,6 +2521,37 @@ fn fitq2StagedPoolMb(fp: anytype, initial_mb: usize, available: u64, floor: u64)
     return null;
 }
 
+/// Auto-select the preferred layer-batched prefill span sub-chunk count (4 -> 2)
+/// that fits cleanly alongside the FITQ2 expert pool, both staging banks, KV cache,
+/// and chunk scratch on homogeneous RDNA2/offloaded DeepSeek V4.1 serves.
+/// Empirically on 4x 175 W gfx1030, span=4 matches span=8 on 128K/200K prefill, beats
+/// span=8 on 262K (+16.9%), and retains +642 MiB/GPU for resident experts and decode.
+/// Explicit --prefill-span 8..16 remains available for manual tuning.
+fn resolveFitq2AutoPrefillSpan(
+    mc: *const model_config.ModelConfig,
+    fp: anytype,
+    max_chunk: u32,
+    budget: u64,
+    off_weights: u64,
+    fixed_floor_no_span: u64,
+    min_pool: u64,
+) !u32 {
+    const mib: u64 = 1024 * 1024;
+    // Keep meaningful VRAM residency alongside span scratch (e.g. >= 12 GiB pool when available).
+    const pref_pool_floor: u64 = @max(min_pool, @min(@as(u64, 12 * 1024) * mib, budget / 2));
+    for ([_]u32{ 4, 2 }) |cand| {
+        const span_b: u64 = ds41_runner.Runner.estimateSpanScratchBytes(mc, max_chunk, cand);
+        const floor = fixed_floor_no_span +| span_b;
+        if (off_weights +| floor +| pref_pool_floor > budget) continue;
+        const room = budget -| off_weights -| floor;
+        const init_mb: usize = @intCast(room / mib);
+        if (try fitq2StagedPoolMb(fp, init_mb, room, pref_pool_floor)) |_| {
+            return cand;
+        }
+    }
+    return 0;
+}
+
 test "DeepSeek FITQ2 auto placement accounts for both banks and a growing cold set" {
     const mib = 1024 * 1024;
     const model = struct {
@@ -2532,6 +2565,30 @@ test "DeepSeek FITQ2 auto placement accounts for both banks and a growing cold s
     try t.expectEqual(@as(?usize, 512), try fitq2StagedPoolMb(model, 4096, 3072 * mib, 512 * mib));
     try t.expectEqual(@as(?usize, null), try fitq2StagedPoolMb(model, 4096, 3072 * mib - 1, 512 * mib));
     try t.expectEqual(@as(?usize, null), try fitq2StagedPoolMb(model, 4096, 0, 512 * mib));
+}
+
+test "DeepSeek FITQ2 auto prefill span selects largest span fitting VRAM budget" {
+    const mib: u64 = 1024 * 1024;
+    var mc = model_config.ModelConfig{};
+    mc.hidden_size = 5120;
+    mc.hc_count = 4;
+    mc.num_experts_per_tok = 6;
+    const model = struct {
+        pub fn fitq2StageBytes(_: @This(), _: usize) !usize {
+            return 4974 * (1024 * 1024);
+        }
+    }{};
+    // Match 4x32 GiB V620 budget: 28.19 GiB budget, ~3.43 GiB non-MoE weights, 2.56 GiB kv+base scratch, 4.86 GiB dual banks.
+    const span_default = try resolveFitq2AutoPrefillSpan(&mc, model, 2048, 28866 * mib, 3512 * mib, 2619 * mib, 512 * mib);
+    try std.testing.expectEqual(@as(u32, 4), span_default);
+    // Tighter budget allows span=4 (~642 MiB) but not span=8 (~1284 MiB).
+    const min_p = 12 * 1024 * mib;
+    const tight_room: u64 = 3512 * mib + 2619 * mib + min_p + 4974 * mib + 800 * mib;
+    const span_4 = try resolveFitq2AutoPrefillSpan(&mc, model, 2048, tight_room, 3512 * mib, 2619 * mib, min_p);
+    try std.testing.expectEqual(@as(u32, 4), span_4);
+    // Very tight budget disables span cleanly.
+    const span_0 = try resolveFitq2AutoPrefillSpan(&mc, model, 2048, 3512 * mib + 2619 * mib + min_p + 4974 * mib, 3512 * mib, 2619 * mib, min_p);
+    try std.testing.expectEqual(@as(u32, 0), span_0);
 }
 
 pub const DeepSeek41ServeOpts = struct {
@@ -2928,9 +2985,11 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .fitq2_stage_prefill = is_fitq2 and blk_sp: {
             const raw = util_mod.env.getSlice(util_mod.env.Names.ds41_fitq2_stage_prefill);
             if (raw == null or std.mem.eql(u8, raw.?, "auto")) {
-                if (c.topo.backend == .metal or c.gpu_ids.len < c.tp_world or (c.tp_world != 2 and c.tp_world != 4)) break :blk_sp false;
-                for (c.gpu_ids[0..c.tp_world]) |gid| {
-                    if (!hal.isRdna2GfxTarget(c.device.gfxTarget(gid))) break :blk_sp false;
+                if (c.topo.backend == .metal or c.topo.num_gpus < c.tp_world or (c.tp_world != 2 and c.tp_world != 4)) break :blk_sp false;
+                var hal_devs_sp: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+                const dev_ids_sp = collectHalDevIndices(c.topo, c.tp_world, &hal_devs_sp);
+                for (dev_ids_sp) |did| {
+                    if (!hal.isRdna2GfxTarget(c.device.gfxTarget(did))) break :blk_sp false;
                 }
                 break :blk_sp true;
             }
@@ -3014,6 +3073,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 qm: ds41_weights.QuantMode,
                 max_s: u32,
                 chk: u32,
+                span: u32,
                 allow_no_eng: bool,
                 kv_res_toks: u32,
                 kv_i8_en: bool,
@@ -3022,6 +3082,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 const rc = ds41_runner.RunnerConfig{
                     .max_seq_len = max_s,
                     .max_chunk = chk,
+                    .prefill_span = span,
                     .allow_no_engram = allow_no_eng,
                     .kv_resident_tokens = kv_res_toks,
                     .kv_i8 = kv_i8_en,
@@ -3044,7 +3105,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (explicit_moe_mb == null) {
             const init_he = (c.host_embed_opt == @as(?bool, true));
             const init_full = if (init_he) base_full_weights -| fp.embed_bytes else base_full_weights;
-            const probe_floor = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, default_chunk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
+            const probe_floor = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, default_chunk, 0, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
             budget = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), gpu_util, @min(init_full +| probe_floor.floor, base_off_weights +| probe_floor.floor +| min_pool));
 
             const he_modes: []const bool = if (c.host_embed_opt != null or fp.embed_bytes == 0 or !host_embed_fits)
@@ -3057,7 +3118,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 &.{ default_chunk, @min(default_chunk, 1024), @min(default_chunk, 512), @min(default_chunk, 256) };
             var found_resident = false;
             for (cand_chunks) |cand_chk| {
-                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, cand_chk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
+                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, cand_chk, 0, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
                 for (he_modes) |cand_he| {
                     // Only allow auto host_embed when moving embed.weight saves VRAM cleanly (check chunk=2048/1024 before chunk=512 dev).
                     if (cand_chk == dsv41_chunk or cand_he or he_modes.len == 1) {
@@ -3099,18 +3160,30 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
 
         if (!offload_plan.can_fit) {
             ecfg.max_chunk = dsv41_chunk;
+            const explicit_span_opt: ?usize = c.prefill_span_opt;
+            const span_enabled_mode: bool = is_fitq2 and ecfg.fitq2_stage_prefill and !has_mtp_active and (c.steer_file == null) and (c.capture_resid_dir == null);
             while (true) {
-                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
+                const fl_base = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, 0, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
+                const desired_kv_floor_base = fl_base.scratch +| mtp_fp.runtimeBytes() +| ds41_steer_vram +| (@as(u64, ecfg.max_active_seqs) * fl_base.kv);
+                wait_target = if (explicit_moe_mb) |mb|
+                    (if (mb > 0) off_weights +| fl_base.floor +| (@as(u64, mb) * 1024 * 1024) else full_weights +| fl_base.floor)
+                else
+                    @min(full_weights +| fl_base.floor, off_weights +| fl_base.floor +| min_pool);
+
+                budget = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), gpu_util, wait_target);
+                const chosen_span: u32 = if (!span_enabled_mode)
+                    0
+                else if (explicit_span_opt) |es|
+                    (if (es >= 2) @intCast(es) else 0)
+                else
+                    try resolveFitq2AutoPrefillSpan(&c.active_model_cfg, &fp, ecfg.max_chunk, budget, off_weights, desired_kv_floor_base, min_pool);
+                ecfg.prefill_span = chosen_span;
+
+                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.prefill_span, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ds41_spec);
                 kv_per_slot = fl.kv;
                 scratch_b = fl.scratch;
                 const fixed_floor = fl.floor;
                 const desired_kv_floor = scratch_b +| mtp_fp.runtimeBytes() +| ds41_steer_vram +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot);
-                wait_target = if (explicit_moe_mb) |mb|
-                    (if (mb > 0) off_weights +| fixed_floor +| (@as(u64, mb) * 1024 * 1024) else full_weights +| fixed_floor)
-                else
-                    @min(full_weights +| fixed_floor, off_weights +| fixed_floor +| min_pool);
-
-                budget = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), gpu_util, wait_target);
                 offload_plan = if (explicit_moe_mb) |mb|
                     resolveExplicitMoeOffload(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, mb)
                 else blk_auto: {
@@ -3202,11 +3275,16 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             ecfg.moe_offload_vram_mb = offload_plan.moe_offload_vram_mb;
             ecfg.moe_offload_ram_mb = ram_check.per_rank_ram_mb;
             ecfg.moe_offload_disk_path = spill.moe_path;
-            try out.print("[hix2-serve] deepseek41 enabled {s} (moe_offload_vram_mb={d} ram_mb={d} spill={s} TP={d} full_w={d:.2}GiB kv={d}MiB scr={d}MiB budget={d:.2}GiB)\n", .{
+            if (is_fitq2 and !c.sdma_explicit) {
+                c.device.setSdmaEnabled(true);
+                try out.print("[hix2-serve] deepseek41 FITQ2 offload auto-enabled SDMA (pass --no-sdma or HIX2_SDMA=0 to disable)\n", .{});
+            }
+            try out.print("[hix2-serve] deepseek41 enabled {s} (moe_offload_vram_mb={d} ram_mb={d} spill={s} span={d} TP={d} full_w={d:.2}GiB kv={d}MiB scr={d}MiB budget={d:.2}GiB)\n", .{
                 if (is_fitq2) "FITQ2 static expert placement" else "Ds41MoePager",
                 ecfg.moe_offload_vram_mb,
                 ecfg.moe_offload_ram_mb,
                 spill.moe_path orelse "none",
+                ecfg.prefill_span,
                 c.tp_world,
                 @as(f64, @floatFromInt(full_weights)) / (1024.0 * 1024.0 * 1024.0),
                 kv_per_slot / (1024 * 1024),
@@ -3370,7 +3448,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             fn log(cmn: CommonServeOpts, eng_ptr: *ds41_engine.DeepSeek41Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const steer_mode_s: []const u8 = if (eng_ptr.rn.steer) |*st| @tagName(st.plan.mode) else if (eng_ptr.rn.act_prog != null) "asp" else "off";
                 try w.print(
-                    "[hix2-serve] arch=deepseek41 model={s} quant={s} tp={d} layers={d} engram={s} mtp={s} kv={s} max_seq_len={d} chunk={d} max_seqs={d} host_cache={d}MiB host_embed={} offload_vram={d}MiB resident={d:.2}GiB steer={s}",
+                    "[hix2-serve] arch=deepseek41 model={s} quant={s} tp={d} layers={d} engram={s} mtp={s} kv={s} max_seq_len={d} chunk={d} span={d} max_seqs={d} host_cache={d}MiB host_embed={} offload_vram={d}MiB resident={d:.2}GiB steer={s}",
                     .{
                         cmn.served_model_name,
                         @tagName(eng_ptr.w.mc.quant_format),
@@ -3381,6 +3459,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                         if (eng_ptr.cfg.kv_resident_tokens > 0) "ring" else if (eng_ptr.cfg.kv_i8) "i8_g32" else "f16",
                         eng_ptr.cfg.max_seq_len,
                         eng_ptr.cfg.max_chunk,
+                        eng_ptr.cfg.prefill_span,
                         eng_ptr.slots.len,
                         eng_ptr.host_prefix_cache.max_bytes / (1024 * 1024),
                         eng_ptr.w.host_embed,

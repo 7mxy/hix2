@@ -66,6 +66,7 @@ pub const CliConfig = struct {
     pp_splits_csv: ?[]const u8 = null,
     hsaco_dir_opt: ?[]const u8 = null,
     sdma_enabled: bool = false,
+    sdma_explicit: bool = false,
     decode_qos_mode: DecodeQosMode = .off,
     p2p_mode_opt: ?util_mod.env.P2pMode = null,
     wmma_mode: util_mod.common.WmmaMode = .auto,
@@ -246,6 +247,7 @@ pub const CliConfig = struct {
     ref_path: ?[]const u8 = null,
     prefill_len: usize = 16384,
     prefill_chunk_opt: ?usize = null,
+    prefill_span_opt: ?usize = null,
     golden_dir: ?[]const u8 = null,
     lfm3_vision_dir: ?[]const u8 = null,
     lfm3_video_dir: ?[]const u8 = null,
@@ -260,6 +262,13 @@ pub const CliConfig = struct {
         if (!self.isServe() or self.prefill_chunk_opt == null) return;
         if (arch == .deepseek41 or arch == .hy41 or arch == .qwen4_moe) return;
         try out.print("Error: --prefill-chunk is unsupported for {s} serving (supported on deepseek41, hy41, and qwen4_moe)\n", .{@tagName(arch)});
+        return error.InvalidArgs;
+    }
+
+    pub fn validateServePrefillSpan(self: *const CliConfig, arch: model_config.ModelArch, out: anytype) !void {
+        if (!self.isServe() or self.prefill_span_opt == null) return;
+        if (arch == .deepseek41) return;
+        try out.print("Error: --prefill-span is unsupported for {s} serving (supported on deepseek41)\n", .{@tagName(arch)});
         return error.InvalidArgs;
     }
 
@@ -385,40 +394,40 @@ pub const AUTOTUNE_HELP_LINES: []const u8 =
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     const known = [_][]const u8{
-        "-h",                    "--help",                   "--model",
-        "--revision",            "--cache-dir",              "--hf-token",
-        "--offline",             "--tokenizer",              "--gpus",
-        "--tp",                  "--pp",                     "--pp-splits",
-        "--arch",                "--backend",                "--cpu-isa",
-        "--cpu-threads",         "--hsaco-dir",              "--sdma",
-        "--no-sdma",             "--decode-qos",             "--p2p",
-        "--wmma",                "--no-wmma",                "--host",
-        "--port",                "--served-model-name",      "--max-seq-len",
-        "--max-active-seqs",     "--kv-cache",               "--moe-act",
-        "--kv-resident",         "--kv-host-tokens",         "--kv-o1",
-        "--kv-o1-budget",        "--gpu-memory-utilization", "--ram-budget-mb",
-        "--moe-offload-pct",     "--spill-dir",              "--moe-ssd-cache",
-        "--nvme-offload",        "--speculator",             "--spec-suffix",
-        "--mtp-steps",           "--no-vision",              "--lm-head-i8",
-        "--spotlight",           "--spotlight-head",         "--allow-no-engram",
-        "--mtp-model",           "--dflash2-model",          "--solospec-adapter",
-        "--solospec-lossy-topk", "--solospec-litetree",      "--solospec-block",
-        "--prune-safetensors",   "--iters",                  "--ref",
-        "--prefill-len",         "--prefill-chunk",          "--golden-dir",
-        "--vision-golden-dir",   "--video-golden-dir",       "--audio-golden-dir",
-        "--speech-golden-dir",   "--profile",                "--autotune",
-        "--tune-cache-dir",      "--base",                   "--quant",
-        "--text",                "--max-tokens",             "--out",
-        "--target-bpw",          "--activation",             "--gate-tier",
-        "--bootstrap",           "--min-tokens",             "--steer-file",
-        "--steer-alpha",         "--steer-layers",           "--steer-allow-hook-mismatch",
-        "--capture-resid-dir",   "--host-embed",             "--no-host-embed",
-        "--moe-topk",            "--moe-token-alpha",        "--moe-adaptive-skip",
-        "--url",                 "--spotlight-url",          "--write",
-        "--force",               "--prompt",                 "--duration",
-        "--steps",               "--guidance",               "--seed",
-        "--scheduler",           "--format",                 "--codec",
-        "--encode-backend",
+        "-h",                          "--help",                   "--model",
+        "--revision",                  "--cache-dir",              "--hf-token",
+        "--offline",                   "--tokenizer",              "--gpus",
+        "--tp",                        "--pp",                     "--pp-splits",
+        "--arch",                      "--backend",                "--cpu-isa",
+        "--cpu-threads",               "--hsaco-dir",              "--sdma",
+        "--no-sdma",                   "--decode-qos",             "--p2p",
+        "--wmma",                      "--no-wmma",                "--host",
+        "--port",                      "--served-model-name",      "--max-seq-len",
+        "--max-active-seqs",           "--kv-cache",               "--moe-act",
+        "--kv-resident",               "--kv-host-tokens",         "--kv-o1",
+        "--kv-o1-budget",              "--gpu-memory-utilization", "--ram-budget-mb",
+        "--moe-offload-pct",           "--spill-dir",              "--moe-ssd-cache",
+        "--nvme-offload",              "--speculator",             "--spec-suffix",
+        "--mtp-steps",                 "--no-vision",              "--lm-head-i8",
+        "--spotlight",                 "--spotlight-head",         "--allow-no-engram",
+        "--mtp-model",                 "--dflash2-model",          "--solospec-adapter",
+        "--solospec-lossy-topk",       "--solospec-litetree",      "--solospec-block",
+        "--prune-safetensors",         "--iters",                  "--ref",
+        "--prefill-len",               "--prefill-chunk",          "--prefill-span",
+        "--golden-dir",                "--vision-golden-dir",      "--video-golden-dir",
+        "--audio-golden-dir",          "--speech-golden-dir",      "--profile",
+        "--autotune",                  "--tune-cache-dir",         "--base",
+        "--quant",                     "--text",                   "--max-tokens",
+        "--out",                       "--target-bpw",             "--activation",
+        "--gate-tier",                 "--bootstrap",              "--min-tokens",
+        "--steer-file",                "--steer-alpha",            "--steer-layers",
+        "--steer-allow-hook-mismatch", "--capture-resid-dir",      "--host-embed",
+        "--no-host-embed",             "--moe-topk",               "--moe-token-alpha",
+        "--moe-adaptive-skip",         "--url",                    "--spotlight-url",
+        "--write",                     "--force",                  "--prompt",
+        "--duration",                  "--steps",                  "--guidance",
+        "--seed",                      "--scheduler",              "--format",
+        "--codec",                     "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -481,6 +490,7 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
     if (util_mod.env.getHsacoDir(em)) |v| c.hsaco_dir_opt = v;
     if (util_mod.env.isHfHubOffline(em)) c.offline_mode = true;
     c.sdma_enabled = util_mod.env.isSdmaEnabledFromMap(em);
+    if (em.get(util_mod.env.Names.sdma) != null) c.sdma_explicit = true;
     if (try util_mod.env.getMoeTopk(em)) |v| c.moe_topk = v;
     if (util_mod.env.getMoeTokenAlphaRaw(em)) |raw| {
         c.moe_token_alpha = model_config.parseMoeTokenAlphaMode(raw) orelse return error.InvalidArgs;
@@ -706,6 +716,7 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
     } else if (std.mem.eql(u8, sp.flag, "--hsaco-dir")) {
         c.hsaco_dir_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--sdma")) {
+        c.sdma_explicit = true;
         if (sp.eq_val) |v| {
             if (std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "no")) {
                 c.sdma_enabled = false;
@@ -721,6 +732,7 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
     } else if (std.mem.eql(u8, sp.flag, "--no-sdma")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.sdma_enabled = false;
+        c.sdma_explicit = true;
     } else if (std.mem.eql(u8, sp.flag, "--decode-qos")) {
         const raw_qos = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         const parsed_qos = parseDecodeQosMode(raw_qos) orelse {
@@ -772,6 +784,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.max_seq_len_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 128, std.math.maxInt(usize));
     } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
         c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
+    } else if (std.mem.eql(u8, sp.flag, "--prefill-span")) {
+        c.prefill_span_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 16);
     } else if (std.mem.eql(u8, sp.flag, "--max-active-seqs")) {
         c.max_active_seqs = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 1, continuous_batch.MAX_ACTIVE_SEQS_LIMIT);
     } else if (std.mem.eql(u8, sp.flag, "--kv-cache")) {
@@ -1521,6 +1535,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --max-seq-len <n>                 Max KV context (default: model max auto-fit to VRAM)
             \\  --max-active-seqs <1..64>         Max concurrent scheduler slots (default: 8)
             \\  --prefill-chunk <32..4096>        Override prefill chunk size for DeepSeek V4.1, Hy4.1, and Qwen4 MoE
+            \\  --prefill-span <0..16>            Layer-batched prefill span sub-chunks for offloaded DeepSeek V4.1 FITQ2 (0=auto, 1=off)
             \\  --kv-cache <auto|fp16|int8>       KV cache precision (default: auto)
             \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.94)
@@ -3071,6 +3086,24 @@ test "prefill chunk serving rejects architectures without an override" {
     cli.command = .@"test";
     cli.prefill_chunk_opt = 32;
     try cli.validateServePrefillChunk(.inkling2_loop, &out);
+}
+
+test "parse --prefill-span validates range and deepseek41-only serve guard" {
+    var out_buf: [256]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var cli = CliConfig{};
+    const argv_ok = [_][]const u8{ "serve", "org/repo", "--prefill-span", "8", "--no-sdma" };
+    var it_ok = SliceArgIter{ .items = &argv_ok };
+    try applyArgs(&cli, &it_ok, &out);
+    try std.testing.expectEqual(@as(?usize, 8), cli.prefill_span_opt);
+    try std.testing.expect(cli.sdma_explicit);
+    try std.testing.expect(!cli.sdma_enabled);
+    try cli.validateServePrefillSpan(.deepseek41, &out);
+    try std.testing.expectError(error.InvalidArgs, cli.validateServePrefillSpan(.qwen4_moe, &out));
+    var cli_bad = CliConfig{};
+    const argv_bad = [_][]const u8{ "serve", "org/repo", "--prefill-span", "17" };
+    var it_bad = SliceArgIter{ .items = &argv_bad };
+    try std.testing.expectError(error.InvalidArgs, applyArgs(&cli_bad, &it_bad, &out));
 }
 
 test "hix2 music CLI parsing and validation" {

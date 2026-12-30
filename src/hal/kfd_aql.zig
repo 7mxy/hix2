@@ -1348,6 +1348,10 @@ pub const KfdAql = struct {
         self.sdma_enabled = enable;
     }
 
+    fn setSdmaEnabledVt(ctx: *anyopaque, enable: bool) void {
+        fromCtx(ctx).setSdmaEnabled(enable);
+    }
+
     pub fn setDecodeQosMode(self: *KfdAql, mode: DecodeQosMode) void {
         self.decode_qos_mode = mode;
     }
@@ -1661,6 +1665,7 @@ pub const KfdAql = struct {
         .readSignalTs = readSignalTs,
         .openSmiEvents = openSmiEvents,
         .sdmaSupported = sdmaSupported,
+        .setSdmaEnabled = setSdmaEnabledVt,
         .submitSdmaCopyList = submitSdmaCopyList,
         .submitSdmaDuplexPair = submitSdmaDuplexPairVt,
         .createQueueForRole = createQueueForRoleVt,

@@ -39,6 +39,7 @@ pub const indexer_sub_chunk: u32 = 64;
 pub const RunnerConfig = struct {
     max_seq_len: u32 = 262_144,
     max_chunk: u32 = 2048,
+    prefill_span: u32 = 0,
     prefill_nax_min_m: u32 = 16,
     nax_row_chunk: u32 = 5120,
     allow_no_engram: bool = false,
@@ -1420,6 +1421,13 @@ pub const RankState = struct {
     host_uniq_eids: []u32 = &.{},
     trellis_lut_e2m1_va: u64 = 0,
     trellis_lut_e4m3_va: u64 = 0,
+    span_cap: u32 = 0,
+    span_ids_s: VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    span_res_va: u64 = 0,
+    span_gates_va: u64 = 0,
+    span_prev_gates_va: u64 = 0,
+    span_eids_va: u64 = 0,
+    span_eweights_va: u64 = 0,
 };
 
 const MegaKvSessionSet = struct {
@@ -2265,7 +2273,33 @@ pub const Runner = struct {
             tot += denseFitq2ScratchBytes(m, @intCast(@max(max_k, o_grp_in)));
             if (has_engram) tot += denseFitq2ScratchBytes(m, mc.engram_head_dim * mc.engram_n_heads * (@max(mc.engram_max_ngram_size, 2) - 1));
         }
+        tot += estimateSpanScratchBytes(mc, rcfg.max_chunk, rcfg.prefill_span);
         return tot + 4 * 1024 * 1024;
+    }
+
+    pub fn estimateSpanScratchBytes(mc: *const model_config.ModelConfig, max_chunk: u32, prefill_span: u32) usize {
+        if (prefill_span < 2 or max_chunk == 0) return 0;
+        const span: usize = prefill_span;
+        const m: usize = max_chunk;
+        const h: usize = mc.hidden_size;
+        const hc: usize = @max(mc.hc_count, 4);
+        const tk: usize = @max(mc.num_experts_per_tok, 6);
+        const per_sub: usize =
+            (m * hc * h * @sizeOf(f32) + 255) +
+            (m * mhc_gates_cols * @sizeOf(f32) + 255) +
+            (m * mhc_gates_cols * @sizeOf(f32) + 255) +
+            (m * tk * @sizeOf(i32) + 255) +
+            (m * tk * @sizeOf(f32) + 255) +
+            (m * @sizeOf(u32) + 255);
+        return span * per_sub + 1024;
+    }
+
+    pub fn spanCap(self: *const Runner) u32 {
+        return self.ranks[0].span_cap;
+    }
+
+    pub fn canSpanPrefill(self: *const Runner) bool {
+        return self.ranks.len > 0 and self.ranks[0].span_cap >= 2;
     }
 
     pub fn init(
@@ -2616,6 +2650,14 @@ pub const Runner = struct {
             }
 
             const max_p = m * tk;
+            const span_cap_u32: u32 = if (!is_metal and rcfg.prefill_span >= 2) rcfg.prefill_span else 0;
+            const span_cap_n: usize = span_cap_u32;
+            const span_ids_s: VramSlice = if (span_cap_n >= 2) try arena.alloc(span_cap_n * m * @sizeOf(u32), 256) else .{ .va = 0, .offset = 0, .size = 0 };
+            const span_res_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * m * hc * h * @sizeOf(f32), 256)).va else 0;
+            const span_gates_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * m * mhc_gates_cols * @sizeOf(f32), 256)).va else 0;
+            const span_prev_gates_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * m * mhc_gates_cols * @sizeOf(f32), 256)).va else 0;
+            const span_eids_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * m * tk * @sizeOf(i32), 256)).va else 0;
+            const span_eweights_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * m * tk * @sizeOf(f32), 256)).va else 0;
             const rk_wave_rids = try allocator.alloc(u32, max_p);
             errdefer allocator.free(rk_wave_rids);
             const rk_wave_wts = try allocator.alloc(f32, max_p);
@@ -2693,6 +2735,13 @@ pub const Runner = struct {
                 .q_idx_i8_va = q_idx_i8_va,
                 .trellis_lut_e2m1_va = trellis_lut_e2m1_va,
                 .trellis_lut_e4m3_va = trellis_lut_e4m3_va,
+                .span_cap = span_cap_u32,
+                .span_ids_s = span_ids_s,
+                .span_res_va = span_res_va,
+                .span_gates_va = span_gates_va,
+                .span_prev_gates_va = span_prev_gates_va,
+                .span_eids_va = span_eids_va,
+                .span_eweights_va = span_eweights_va,
                 .q_idx_sc_va = q_idx_sc_va,
                 .w_idx_va = w_idx_va,
                 .scores_va = scores_va,
@@ -3206,6 +3255,46 @@ pub const Runner = struct {
                 @memcpy((ea_host + rk.engram_raw_q_s[0][es].offset)[0..q_bytes], q_buf[0..q_bytes]);
                 @memcpy((ea_host + rk.engram_raw_sc_s[0][es].offset)[0..sc_bytes], sc_buf[0..sc_bytes]);
             }
+        }
+    }
+
+    fn prepareEngramSlot(
+        self: *Runner,
+        slot: usize,
+        buf_idx: u1,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+    ) !void {
+        if (self.rcfg.allow_no_engram) return;
+        const rk0 = &self.ranks[0];
+        const er = if (rk0.w.engram) |*e| e else return;
+        if (slot >= er.layout.n_layers or slot >= engram_mod.MAX_ENGRAM_LAYERS) return error.InvalidArgs;
+
+        const m_tokens = tokens.len;
+        const slot_stride = self.engram_row_slot_stride;
+        try self.computeEngramRowIds(er, tokens, start_pos, ngram_opt, null, 0, slot_stride);
+        const ea0 = rk0.engram_arena orelse return error.MissingHostPtr;
+        const ea0_host = ea0.buf.host_ptr orelse return error.MissingHostPtr;
+        const tbl = er.nvme.tables[slot] orelse return error.MissingEngramWeights;
+        const n_cols = er.layout.layers[slot].n_hash_cols;
+        const q_buf = ea0_host + rk0.engram_raw_q_s[buf_idx][slot].offset;
+        const sc_buf = ea0_host + rk0.engram_raw_sc_s[buf_idx][slot].offset;
+        const reqs = [_]engram_mod.EngramNvmeStore.GatherReq{.{
+            .slot = slot,
+            .row_ids = self.engram_row_ids_host[slot * slot_stride ..][0 .. m_tokens * n_cols],
+            .out_q = q_buf[0 .. m_tokens * n_cols * tbl.projectionRowBytes()],
+            .out_sc = sc_buf[0 .. m_tokens * n_cols * tbl.n_scales],
+            .stage_projection = true,
+        }};
+        try er.nvme.gatherRowsMulti(&reqs);
+        const q_bytes = reqs[0].out_q.len;
+        const sc_bytes = reqs[0].out_sc.len;
+        for (self.ranks[1..]) |*rk| {
+            const ea = rk.engram_arena orelse return error.MissingHostPtr;
+            const ea_host = ea.buf.host_ptr orelse return error.MissingHostPtr;
+            @memcpy((ea_host + rk.engram_raw_q_s[buf_idx][slot].offset)[0..q_bytes], q_buf[0..q_bytes]);
+            @memcpy((ea_host + rk.engram_raw_sc_s[buf_idx][slot].offset)[0..sc_bytes], sc_buf[0..sc_bytes]);
         }
     }
 
@@ -6908,6 +6997,12 @@ pub const Runner = struct {
         }
     }
 
+    const SpanStepMode = enum {
+        full,
+        phase_a,
+        phase_b,
+    };
+
     fn runForwardImpl(
         self: *Runner,
         kv: *KvState,
@@ -6924,6 +7019,51 @@ pub const Runner = struct {
         fitq2_stage: bool,
         steer_ctx: SteerStepCtx,
         capture_resid: bool,
+    ) !void {
+        return self.runForwardCore(
+            kv,
+            tokens,
+            start_pos,
+            parity_graph,
+            capture_dspark_taps,
+            want_all_logits,
+            save_verify_comp,
+            engram_buf_idx,
+            engram_async,
+            allow_engram_prelaunch,
+            batch_slots_opt,
+            fitq2_stage,
+            steer_ctx,
+            capture_resid,
+            .full,
+            0,
+            self.ranks[0].w.mc.num_hidden_layers,
+            true,
+            true,
+        );
+    }
+
+    fn runForwardCore(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        parity_graph: ?*DecodeParityGraph,
+        capture_dspark_taps: bool,
+        want_all_logits: bool,
+        save_verify_comp: bool,
+        engram_buf_idx: u1,
+        engram_async: ?*const AsyncEngramState,
+        allow_engram_prelaunch: bool,
+        batch_slots_opt: ?[]const BatchSlotRef,
+        fitq2_stage: bool,
+        steer_ctx: SteerStepCtx,
+        capture_resid: bool,
+        span_mode: SpanStepMode,
+        layer_start: usize,
+        layer_end: usize,
+        manage_cold_stage: bool,
+        run_head: bool,
     ) !void {
         var cur_seg: u8 = 0;
         var seg_splits: [2]usize = .{ 0, 0 };
@@ -6944,21 +7084,23 @@ pub const Runner = struct {
 
         const res_f32: u32 = 1;
         const res_elem_bytes: u64 = 4;
-        for (self.ranks) |*rk| {
-            try self.sub(rk, rk.k.embed_gather, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EmbedArgs{
-                .ids_va = rk.ids_s.va,
-                .embed_va = rk.w.embed_va,
-                .out_va = rk.res_va,
-                .m_tokens = m_tokens,
-                .hidden = h,
-                .stream_count = hc,
-                .embed_is_bf16 = @intFromBool(rk.w.embed_is_bf16),
-                .out_is_f32 = res_f32,
-                .pad0 = 0,
-            });
+        if (span_mode == .full) {
+            for (self.ranks) |*rk| {
+                try self.sub(rk, rk.k.embed_gather, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EmbedArgs{
+                    .ids_va = rk.ids_s.va,
+                    .embed_va = rk.w.embed_va,
+                    .out_va = rk.res_va,
+                    .m_tokens = m_tokens,
+                    .hidden = h,
+                    .stream_count = hc,
+                    .embed_is_bf16 = @intFromBool(rk.w.embed_is_bf16),
+                    .out_is_f32 = res_f32,
+                    .pad0 = 0,
+                });
+            }
         }
 
-        var has_prev = false;
+        var has_prev = (layer_start > 0);
         var cand_sharded_for_chunk = false;
         const do_prof = (self.prof_phases and (parity_graph == null) and (m_tokens <= 8 or m_tokens >= 256)) or
             (self.prof_prefill and (parity_graph == null) and m_tokens >= 16);
@@ -7013,732 +7155,563 @@ pub const Runner = struct {
         }
         var engram_wkv_prelaunched_li: ?usize = null;
         const layer_count = mc.num_hidden_layers;
-        if (fitq2_stage) {
+        if (manage_cold_stage and fitq2_stage) {
             for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(0);
         }
-        for (0..layer_count) |li| {
+        for (layer_start..layer_end) |li| {
             const l_u32: u32 = @intCast(li);
-            if (fitq2_stage and li + 1 < layer_count) {
+            if (manage_cold_stage and fitq2_stage and li + 1 < layer_count) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(li + 1);
             }
-            // Non-blocking pre-launch of upcoming Engram dequant + sharded wkv once NVMe pread finishes.
-            // Keeps allGatherRowsF16Async and engram_gate_k strictly at the Engram layer itself.
-            if (engram_wkv_prelaunched_li == null and allow_engram_prelaunch and !self.is_metal and !self.rcfg.allow_no_engram and self.ranks[0].w.layers[li].engram == null) {
-                prelaunch: {
-                    var cand_opt: ?usize = null;
-                    for (li + 1..mc.num_hidden_layers) |cli| {
-                        if (self.ranks[0].w.layers[cli].engram != null) {
-                            cand_opt = cli;
-                            break;
+            var staged_banks: [abi.HIX2_TP_MAX_WORLD]?fitq2_experts.Bank = @splat(null);
+            const pairs = m_tokens * tk;
+            if (span_mode != .phase_b) {
+                // Non-blocking pre-launch of upcoming Engram dequant + sharded wkv once NVMe pread finishes.
+                // Keeps allGatherRowsF16Async and engram_gate_k strictly at the Engram layer itself.
+                if (engram_wkv_prelaunched_li == null and allow_engram_prelaunch and !self.is_metal and !self.rcfg.allow_no_engram and self.ranks[0].w.layers[li].engram == null) {
+                    prelaunch: {
+                        var cand_opt: ?usize = null;
+                        for (li + 1..mc.num_hidden_layers) |cli| {
+                            if (self.ranks[0].w.layers[cli].engram != null) {
+                                cand_opt = cli;
+                                break;
+                            }
                         }
-                    }
-                    const cand_li = cand_opt orelse break :prelaunch;
-                    const el0_p = self.ranks[0].w.layers[cand_li].engram.?;
-                    if (engram_async) |ea_st| {
-                        if (ea_st.err != null or !ea_st.ready[el0_p.slot].load(.acquire)) break :prelaunch;
-                    }
-                    if (!try self.launchEngramSdot4IslandAllRanks(cand_li, m_tokens, engram_buf_idx)) {
-                        for (self.ranks) |*rk| {
-                            const el = rk.w.layers[cand_li].engram.?;
-                            try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                        const cand_li = cand_opt orelse break :prelaunch;
+                        const el0_p = self.ranks[0].w.layers[cand_li].engram.?;
+                        if (engram_async) |ea_st| {
+                            if (ea_st.err != null or !ea_st.ready[el0_p.slot].load(.acquire)) break :prelaunch;
                         }
+                        if (!try self.launchEngramSdot4IslandAllRanks(cand_li, m_tokens, engram_buf_idx)) {
+                            for (self.ranks) |*rk| {
+                                const el = rk.w.layers[cand_li].engram.?;
+                                try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                            }
+                        }
+                        engram_wkv_prelaunched_li = cand_li;
                     }
-                    engram_wkv_prelaunched_li = cand_li;
                 }
-            }
-            // Hoist Engram across all ranks so wkv_sharded can all-gather cleanly before gate_add.
-            if (!self.rcfg.allow_no_engram and self.ranks[0].w.layers[li].engram != null) {
-                const el0 = self.ranks[0].w.layers[li].engram.?;
-                const prelaunched_here = (engram_wkv_prelaunched_li == li);
-                if (prelaunched_here) engram_wkv_prelaunched_li = null;
-                if (!prelaunched_here) {
-                    for (self.ranks, 0..) |*rk, ri| {
-                        const el = rk.w.layers[li].engram.?;
-                        if (parity_graph) |pg| {
-                            if (self.ranks.len == 1 and ri == 0 and cur_seg < 2) {
-                                const dg0 = &pg.ranks[0];
-                                const next_seg: u8 = cur_seg + 1;
-                                seg_splits[next_seg - 1] = dg0.patches.items.len;
-                                try self.device.endGraphCapture(rk.q);
-                                dg0.segs[next_seg] = try aql_graph.AqlGraph.init(self.allocator, self.device, rk.dev_idx, if (next_seg == 2) 512 * 1024 else 256 * 1024);
-                                cur_seg = next_seg;
-                                try self.device.beginGraphCapture(rk.q, &(dg0.segs[cur_seg].?));
-                            }
-                            if (el.slot < 32) {
-                                pg.ranks[ri].seg_slot_masks[if (ri == 0) cur_seg else 0] |= (@as(u32, 1) << @intCast(el.slot));
-                            }
-                        } else if (engram_async) |ea_st| {
-                            if (ri == 0) {
-                                self.device.flushQueue(rk.q);
-                                try ea_st.waitSlot(el.slot);
-                            }
-                        }
-                    }
-                    if (!try self.launchEngramSdot4IslandAllRanks(li, m_tokens, engram_buf_idx)) {
-                        for (self.ranks) |*rk| {
+                // Hoist Engram across all ranks so wkv_sharded can all-gather cleanly before gate_add.
+                if (!self.rcfg.allow_no_engram and self.ranks[0].w.layers[li].engram != null) {
+                    const el0 = self.ranks[0].w.layers[li].engram.?;
+                    const prelaunched_here = (engram_wkv_prelaunched_li == li);
+                    if (prelaunched_here) engram_wkv_prelaunched_li = null;
+                    if (!prelaunched_here) {
+                        for (self.ranks, 0..) |*rk, ri| {
                             const el = rk.w.layers[li].engram.?;
-                            try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                            if (parity_graph) |pg| {
+                                if (self.ranks.len == 1 and ri == 0 and cur_seg < 2) {
+                                    const dg0 = &pg.ranks[0];
+                                    const next_seg: u8 = cur_seg + 1;
+                                    seg_splits[next_seg - 1] = dg0.patches.items.len;
+                                    try self.device.endGraphCapture(rk.q);
+                                    dg0.segs[next_seg] = try aql_graph.AqlGraph.init(self.allocator, self.device, rk.dev_idx, if (next_seg == 2) 512 * 1024 else 256 * 1024);
+                                    cur_seg = next_seg;
+                                    try self.device.beginGraphCapture(rk.q, &(dg0.segs[cur_seg].?));
+                                }
+                                if (el.slot < 32) {
+                                    pg.ranks[ri].seg_slot_masks[if (ri == 0) cur_seg else 0] |= (@as(u32, 1) << @intCast(el.slot));
+                                }
+                            } else if (engram_async) |ea_st| {
+                                if (ri == 0) {
+                                    self.device.flushQueue(rk.q);
+                                    try ea_st.waitSlot(el.slot);
+                                }
+                            }
+                        }
+                        if (!try self.launchEngramSdot4IslandAllRanks(li, m_tokens, engram_buf_idx)) {
+                            for (self.ranks) |*rk| {
+                                const el = rk.w.layers[li].engram.?;
+                                try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                            }
                         }
                     }
-                }
-                if (el0.wkv_sharded and self.ranks.len > 1) {
-                    const w = self.ranks.len;
-                    var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
-                    var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
-                    for (0..w) |ri| {
-                        in_vas[ri] = self.ranks[ri].engram_kv_shard_va;
-                        out_vas[ri] = self.ranks[ri].engram_kv_va;
+                    if (el0.wkv_sharded and self.ranks.len > 1) {
+                        const w = self.ranks.len;
+                        var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                        var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                        for (0..w) |ri| {
+                            in_vas[ri] = self.ranks[ri].engram_kv_shard_va;
+                            out_vas[ri] = self.ranks[ri].engram_kv_va;
+                        }
+                        const rows = el0.wkv.rows();
+                        if (el0.wkv == .mxfp and !self.is_metal and m_tokens >= 64) {
+                            self.tp_group.?.allGatherRowsI8WireF16Async(in_vas[0..w], out_vas[0..w], m_tokens, rows, self.tp_queues[0..w]) catch |err| switch (err) {
+                                error.UnsupportedTopology => try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, rows, self.tp_queues[0..w]),
+                                else => return err,
+                            };
+                        } else {
+                            try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, rows, self.tp_queues[0..w]);
+                        }
                     }
-                    const rows = el0.wkv.rows();
-                    if (el0.wkv == .mxfp and !self.is_metal and m_tokens >= 64) {
-                        self.tp_group.?.allGatherRowsI8WireF16Async(in_vas[0..w], out_vas[0..w], m_tokens, rows, self.tp_queues[0..w]) catch |err| switch (err) {
-                            error.UnsupportedTopology => try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, rows, self.tp_queues[0..w]),
-                            else => return err,
-                        };
-                    } else {
-                        try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, rows, self.tp_queues[0..w]);
-                    }
-                }
-                for (self.ranks) |*rk| {
-                    const el = rk.w.layers[li].engram.?;
-                    try self.sub(rk, rk.engram_gate_k.?, .{ m_tokens, hc, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramGateArgs{
-                        .res_va = rk.res_va,
-                        .kv_va = rk.engram_kv_va,
-                        .qk_weight_va = el.qk_weight_va,
-                        .token_mask_va = 0,
-                        .m_tokens = m_tokens,
-                        .hc_mult = hc,
-                        .hidden = h,
-                        .res_is_f32 = res_f32,
-                        .rms_eps = eps,
-                        .clamp_value = 1e-6,
-                        .inv_sqrt_dim = 1.0 / @sqrt(@as(f32, @floatFromInt(h))),
-                        .pad1 = 0,
-                    });
-                }
-            }
-            const shard_mhc_attn = shouldShardMhcGates(
-                self.is_metal,
-                self.ranks.len,
-                self.tp_group != null,
-                parity_graph != null,
-                m_tokens,
-                self.ranks[0].mhc_gates_shard_va != 0,
-            );
-            if (shard_mhc_attn) {
-                if (do_prof) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
-                try self.submitShardedMhcGates(
-                    li,
-                    false,
-                    false,
-                    cur_gates_vas[0..self.ranks.len],
-                    cur_gates_vas[0..self.ranks.len],
-                    m_tokens,
-                    hc,
-                    h,
-                    eps,
-                    res_f32,
-                    mc.hc_sinkhorn_iters,
-                    mc.hc_eps,
-                );
-            }
-            for (self.ranks, 0..) |*rk, ri| {
-                const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
-                const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
-                const can_record_patch = (patches_out != null);
-                const lay = &rk.w.layers[li];
-                const plan = rk.w.tp_plan;
-                const n_heads_loc = plan.n_heads_local;
-                const cur_gates_va = cur_gates_vas[ri];
-                const cur_prev_gates_va = cur_prev_gates_vas[ri];
-                if (capture_dspark_taps and self.rank_dspark_taps_va[ri] != 0) {
-                    if (ds41_cfg.dsparkTargetSlotForLayer(mc, l_u32)) |tap_idx| {
-                        try self.sub(rk, rk.dspark_concat_taps_k.?, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkTapsArgs{
+                    for (self.ranks) |*rk| {
+                        const el = rk.w.layers[li].engram.?;
+                        try self.sub(rk, rk.engram_gate_k.?, .{ m_tokens, hc, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramGateArgs{
                             .res_va = rk.res_va,
-                            .out_va = self.rank_dspark_taps_va[ri],
+                            .kv_va = rk.engram_kv_va,
+                            .qk_weight_va = el.qk_weight_va,
+                            .token_mask_va = 0,
                             .m_tokens = m_tokens,
                             .hc_mult = hc,
                             .hidden = h,
-                            .tap_idx = @intCast(tap_idx),
-                            .n_taps = rk.w.mtp.?.n_taps,
-                            .io_flags = (if (res_f32 != 0) @as(u32, 1) else 0) | 2,
+                            .res_is_f32 = res_f32,
+                            .rms_eps = eps,
+                            .clamp_value = 1e-6,
+                            .inv_sqrt_dim = 1.0 / @sqrt(@as(f32, @floatFromInt(h))),
+                            .pad1 = 0,
                         });
                     }
                 }
-                const ratio = lay.compress_ratio;
-                if (do_prof and ri == 0 and !shard_mhc_attn) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
-                const compressed: u32 = if (ratio != 0) 1 else 0;
-                const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
-                const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
-
-                // 1. Attention Delayed mHC gates + pre_mix + attn_norm (L3-resident token sub-chunks)
-                const mtl = rk.k.metal;
-                const use_p1_r25 = (mtl != null and m_tokens <= 8 and mtl.?.mhc_gates_p1_r25 != null);
-                const need_norm_i8 = (rk.w.quant_mode == .hi2_v6) and
-                    ((lay.wq_a == .hi2v6) or (lay.wkv == .hi2v6) or
-                        (lay.is_index_source and lay.indexer.?.weights_proj == .hi2v6) or
-                        (lay.is_kv_source and (lay.compressor.?.wkv == .hi2v6 or (lay.compressor.?.wgate != null and lay.compressor.?.wgate.? == .hi2v6))));
-                const all_norm_hi2 = (lay.wq_a == .hi2v6) and (lay.wkv == .hi2v6) and
-                    (!lay.is_index_source or lay.indexer.?.weights_proj == .hi2v6) and
-                    (!lay.is_kv_source or (lay.compressor.?.wkv == .hi2v6 and (lay.compressor.?.wgate == null or lay.compressor.?.wgate.? == .hi2v6)));
-                const all_norm_i8 = (lay.wq_a == .i8_blk) and (lay.wkv == .i8_blk) and
-                    (!lay.is_index_source or lay.indexer.?.weights_proj == .i8_blk) and
-                    (!lay.is_kv_source or (lay.compressor.?.wkv == .i8_blk and (lay.compressor.?.wgate == null or lay.compressor.?.wgate.? == .i8_blk)));
-                const trellis_attn_norm_k: ?hal.KernelDesc = if (!self.is_metal and rk.w.quant_mode == .trellismx) rk.k.trellis_rmsnorm_quant_i8_row else null;
-                const attn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else if (trellis_attn_norm_k != null) trellis_attn_norm_k else rk.k.ds41_rmsnorm_fwht_i8;
-                const attn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
-                const attn_mhc_sub_cap: u32 = if (mtl != null) m_tokens else deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
-                var attn_m0: u32 = 0;
-                while (attn_m0 < m_tokens) : (attn_m0 += attn_mhc_sub_cap) {
-                    const sm: u32 = @min(attn_mhc_sub_cap, m_tokens - attn_m0);
-                    const sub_res_va = rk.res_va + @as(u64, attn_m0) * hc * h * attn_res_eb;
-                    const sub_gates_va = cur_gates_va + @as(u64, attn_m0) * 24 * 4;
-                    const sub_prev_gates_va = cur_prev_gates_va + @as(u64, attn_m0) * 24 * 4;
-                    const sub_layer_in_va = rk.layer_in_va + @as(u64, attn_m0) * h * attn_res_eb;
-                    const sub_norm_va = rk.norm_out_va + @as(u64, attn_m0) * h * 2;
-                    const sub_x_i8_va = rk.x_i8_va + @as(u64, attn_m0) * h;
-                    const sub_x_sc_va = rk.x_sc_va + @as(u64, attn_m0) * 4;
-                    const attn_mhc_args = abi.Hix2Ds41MhcGatesSplitArgs{
-                        .res_va = sub_res_va,
-                        .fn_va = lay.hc_attn.fn_va,
-                        .base_va = lay.hc_attn.base_va,
-                        .scale_va = lay.hc_attn.scale_va,
-                        .part_va = rk.mhc_part_va,
-                        .out_gates_va = sub_gates_va,
-                        .m_tokens = sm,
-                        .hidden = h,
-                        .n_chunks = if (use_p1_r25) 8 else 64,
-                        .sinkhorn_iters = mc.hc_sinkhorn_iters,
-                        .hc_eps = mc.hc_eps,
-                        .rms_eps = eps,
-                        .res_is_f32 = res_f32,
-                        .pad0 = 0,
-                    };
-                    const attn_fused_norm = (attn_fused_norm_k != null and (need_norm_i8 or trellis_attn_norm_k != null) and res_f32 != 0 and (trellis_attn_norm_k != null or rk.w.mc.hi2_rot_in <= 128) and (h & 127) == 0 and h <= 5120);
-                    const attn_p1_pre_mix = (!shard_mhc_attn and !attn_fused_norm and !use_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
-                    if (!shard_mhc_attn) {
-                        if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
-                            try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
-                            try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, attn_mhc_args);
-                        } else if (use_p1_r25) {
-                            try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, attn_mhc_args);
-                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
-                        } else if (attn_p1_pre_mix) {
-                            try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
-                                .res_va = sub_res_va,
-                                .fn_va = lay.hc_attn.fn_va,
-                                .base_va = lay.hc_attn.base_va,
-                                .scale_va = lay.hc_attn.scale_va,
-                                .part_va = rk.mhc_part_va,
-                                .out_gates_va = sub_gates_va,
-                                .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
-                                .out_va = sub_layer_in_va,
-                                .m_tokens = sm,
-                                .hidden = h,
-                                .n_chunks = 64,
-                                .sinkhorn_iters = mc.hc_sinkhorn_iters,
-                                .hc_eps = mc.hc_eps,
-                                .rms_eps = eps,
-                                .has_prev = @intFromBool(has_prev),
-                                .io_flags = if (res_f32 != 0) 3 else 0,
-                            });
-                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
-                        } else {
-                            try self.submitMhcGatesP1AndP2(rk, sm, attn_mhc_args);
-                        }
-                    }
-
-                    // 2. Fused mhc_pre_mix + rmsnorm + fwht_quant
-                    if (attn_fused_norm) {
-                        try self.sub(rk, attn_fused_norm_k.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
-                            .x_va = sub_res_va,
-                            .w_va = lay.attn_norm_va,
-                            .out_f16_va = if (all_norm_hi2 or (trellis_attn_norm_k != null and all_norm_i8)) 0 else sub_norm_va,
-                            .out_i8_va = sub_x_i8_va,
-                            .out_sc_va = sub_x_sc_va,
-                            .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
-                            .m_tokens = sm,
-                            .hidden = h,
-                            .in_stride = 4 * h,
-                            .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
-                            .in_is_f32 = 2,
-                            .rot_in = if (trellis_attn_norm_k != null) 0 else rk.w.mc.hi2_rot_in,
-                            .col_off = 0,
-                            .seed = if (trellis_attn_norm_k != null) 0 else rk.w.mc.hi2_col_seed,
-                            .eps = eps,
-                            .has_prev = @intFromBool(has_prev),
-                        });
-                    } else {
-                        if (!attn_p1_pre_mix) {
-                            try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
-                                .res_va = sub_res_va,
-                                .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
-                                .out_va = sub_layer_in_va,
-                                .m_tokens = sm,
-                                .hidden = h,
-                                .has_prev = @intFromBool(has_prev),
-                                .io_flags = if (res_f32 != 0) 3 else 0,
-                            });
-                        }
-                        try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
-                            .x_va = sub_layer_in_va,
-                            .w_va = lay.attn_norm_va,
-                            .out_va = sub_norm_va,
-                            .m_tokens = sm,
-                            .hidden = h,
-                            .in_stride = h,
-                            .out_stride = h,
-                            .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
-                            .in_is_f32 = res_f32,
-                            .out_is_f32 = 0,
-                            .eps = eps,
-                        });
-                        try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
-                    }
-                }
-
-                const qkv_p8_ok = (mtl != null and m_tokens == 1 and self.m1_kernel_override != 1 and mtl.?.v6_gemv_qkv_p8_r4 != null and
-                    lay.wq_a == .hi2v6 and lay.wkv == .hi2v6 and
-                    (lay.wq_a.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
-                    (lay.wkv.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
-                    lay.wq_a.hi2v6.desc.uniform_cid == 23 and lay.wkv.hi2v6.desc.uniform_cid == 23 and
-                    lay.wq_a.hi2v6.desc.blk_k == 0 and lay.wkv.hi2v6.desc.blk_k == 0 and
-                    (lay.wq_a.hi2v6.desc.r_total & 3) == 0 and (lay.wkv.hi2v6.desc.r_total & 3) == 0 and
-                    (!lay.is_index_source or (lay.indexer.?.weights_proj == .hi2v6 and
-                        (lay.indexer.?.weights_proj.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
-                        lay.indexer.?.weights_proj.hi2v6.desc.uniform_cid == 23 and
-                        lay.indexer.?.weights_proj.hi2v6.desc.blk_k == 0 and
-                        (lay.indexer.?.weights_proj.hi2v6.desc.r_total & 3) == 0)));
-                const isSlotOrP8Soa = struct {
-                    fn ok(mat: weights_mod.Ds41Mat) bool {
-                        if (mat != .hi2v6) return false;
-                        const d = mat.hi2v6.desc;
-                        if ((d.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) return false;
-                        if ((d.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) return false;
-                        if (d.blk_k != 0 or d.blk_scale_va != 0) return false;
-                        if (d.uniform_cid == 23) return (d.k_cols & 15) == 0;
-                        const cid = d.uniform_cid;
-                        return cid >= 0 and cid < 39 and d.n_words <= 32 and
-                            (cid == 1 or cid == 2 or cid == 5 or cid == 6 or cid == 17 or cid == 33 or cid == 38);
-                    }
-                }.ok;
-                const qkv_coal_ok = (mtl != null and !qkv_p8_ok and m_tokens == 1 and
-                    mtl.?.v6_gemv_qkv_soa_coal != null and
-                    lay.wq_a == .hi2v6 and self.isSoaCoalDesc(lay.wq_a.hi2v6.desc) and
-                    lay.wkv == .hi2v6 and self.isSoaCoalDesc(lay.wkv.hi2v6.desc) and
-                    (!lay.is_index_source or (lay.indexer.?.weights_proj == .hi2v6 and self.isSoaCoalDesc(lay.indexer.?.weights_proj.hi2v6.desc))));
-                const qkv_soa_ok = (mtl != null and !qkv_p8_ok and !qkv_coal_ok and self.is_metal and m_tokens == 1 and self.m1_kernel_override != 1 and
-                    mtl.?.v6_gemv_qkv_soa_h4 != null and
-                    isSlotOrP8Soa(lay.wq_a) and isSlotOrP8Soa(lay.wkv) and
-                    (!lay.is_index_source or isSlotOrP8Soa(lay.indexer.?.weights_proj)));
-                var fitq2_comp_batched = false;
-                if (qkv_p8_ok) {
-                    const rq = lay.wq_a.hi2v6.desc.r_total;
-                    const rkv_rows = lay.wkv.hi2v6.desc.r_total;
-                    const ridx = if (lay.is_index_source) lay.indexer.?.weights_proj.hi2v6.desc.r_total else 0;
-                    try self.sub(rk, mtl.?.v6_gemv_qkv_p8_r4.?, .{ (rq + rkv_rows + ridx + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2V6QkvP8Args{
-                        .x_i8_va = rk.x_i8_va,
-                        .x_sc_va = rk.x_sc_va,
-                        .wq_desc_va = lay.wq_a.hi2v6.desc_va,
-                        .wkv_desc_va = lay.wkv.hi2v6.desc_va,
-                        .widx_desc_va = if (lay.is_index_source) lay.indexer.?.weights_proj.hi2v6.desc_va else 0,
-                        .out_q_va = rk.qr_va,
-                        .out_kv_va = rk.kv_va,
-                        .out_idx_va = rk.w_idx_va,
-                        .r_q = rq,
-                        .r_kv = rkv_rows,
-                        .r_idx = ridx,
-                        .pad0 = 0,
-                    });
-                } else if (qkv_coal_ok or qkv_soa_ok) {
-                    const rq = lay.wq_a.hi2v6.desc.r_total;
-                    const rkv_rows = lay.wkv.hi2v6.desc.r_total;
-                    const ridx = if (lay.is_index_source) lay.indexer.?.weights_proj.hi2v6.desc.r_total else 0;
-                    const gx = (rq + 15) / 16 + (rkv_rows + 15) / 16 + (ridx + 15) / 16;
-                    const qkv_k = if (qkv_coal_ok) mtl.?.v6_gemv_qkv_soa_coal.? else mtl.?.v6_gemv_qkv_soa_h4.?;
-                    try self.sub(rk, qkv_k, .{ gx, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2V6QkvP8Args{
-                        .x_i8_va = rk.x_i8_va,
-                        .x_sc_va = rk.x_sc_va,
-                        .wq_desc_va = lay.wq_a.hi2v6.desc_va,
-                        .wkv_desc_va = lay.wkv.hi2v6.desc_va,
-                        .widx_desc_va = if (lay.is_index_source) lay.indexer.?.weights_proj.hi2v6.desc_va else 0,
-                        .out_q_va = rk.qr_va,
-                        .out_kv_va = rk.kv_va,
-                        .out_idx_va = rk.w_idx_va,
-                        .r_q = rq,
-                        .r_kv = rkv_rows,
-                        .r_idx = ridx,
-                        .pad0 = 0,
-                    });
-                } else if (!self.is_metal and lay.wq_a == .fitq2 and lay.wkv == .fitq2 and rk.dense_fitq2 != null) {
-                    // Share 1 quant_a8_blk128 and overlap independent FITQ2 projections reading rk.norm_out_va.
-                    const st = &rk.dense_fitq2.?;
-                    const Entry = struct { proj: fitq2_projection.Projection, out_va: u64 };
-                    var shared_buf: [5]Entry = undefined;
-                    var shared_n: usize = 0;
-                    var extra_buf: [4]Entry = undefined;
-                    var extra_n: usize = 0;
-                    const ref = lay.wq_a.fitq2;
-                    const canShareQ = struct {
-                        fn ok(a: fitq2_projection.Projection, b: fitq2_projection.Projection) bool {
-                            return a.desc.k_cols == b.desc.k_cols and
-                                a.desc.rot_in == b.desc.rot_in and
-                                a.desc.sign_in_va == b.desc.sign_in_va;
-                        }
-                    }.ok;
-                    shared_buf[shared_n] = .{ .proj = ref, .out_va = rk.qr_va };
-                    shared_n += 1;
-                    if (canShareQ(lay.wkv.fitq2, ref)) {
-                        shared_buf[shared_n] = .{ .proj = lay.wkv.fitq2, .out_va = rk.kv_va };
-                        shared_n += 1;
-                    } else {
-                        extra_buf[extra_n] = .{ .proj = lay.wkv.fitq2, .out_va = rk.kv_va };
-                        extra_n += 1;
-                    }
-                    if (lay.is_index_source) {
-                        const wp = lay.indexer.?.weights_proj;
-                        if (wp == .fitq2 and canShareQ(wp.fitq2, ref)) {
-                            shared_buf[shared_n] = .{ .proj = wp.fitq2, .out_va = rk.w_idx_va };
-                            shared_n += 1;
-                        } else if (wp == .fitq2) {
-                            extra_buf[extra_n] = .{ .proj = wp.fitq2, .out_va = rk.w_idx_va };
-                            extra_n += 1;
-                        } else {
-                            try self.submitMat(rk, wp, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.w_idx_va);
-                        }
-                    }
-                    if (lay.is_kv_source) {
-                        const comp = lay.compressor.?;
-                        const c_ok = comp.wkv == .fitq2 and (ratio <= 1 or comp.wgate.? == .fitq2);
-                        if (c_ok) {
-                            fitq2_comp_batched = true;
-                            if (canShareQ(comp.wkv.fitq2, ref)) {
-                                shared_buf[shared_n] = .{ .proj = comp.wkv.fitq2, .out_va = rk.comp_kv_tmp_va };
-                                shared_n += 1;
-                            } else {
-                                extra_buf[extra_n] = .{ .proj = comp.wkv.fitq2, .out_va = rk.comp_kv_tmp_va };
-                                extra_n += 1;
-                            }
-                            if (ratio > 1) {
-                                if (canShareQ(comp.wgate.?.fitq2, ref)) {
-                                    shared_buf[shared_n] = .{ .proj = comp.wgate.?.fitq2, .out_va = rk.comp_gate_tmp_va };
-                                    shared_n += 1;
-                                } else {
-                                    extra_buf[extra_n] = .{ .proj = comp.wgate.?.fitq2, .out_va = rk.comp_gate_tmp_va };
-                                    extra_n += 1;
-                                }
-                            }
-                        }
-                    }
-                    var q_proj = ref;
-                    q_proj.prefill = self.fitq2_prefill;
-                    try q_proj.submitQuant(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, ref.desc.k_cols, m_tokens, .{ .flush_doorbell = false });
-                    const overlap_dense = (m_tokens <= 4);
-                    for (shared_buf[0..shared_n], 0..) |item, idx| {
-                        var p = item.proj;
-                        p.prefill = self.fitq2_prefill;
-                        try p.submitMatmul(self.device, rk.q, &st.kernels, st.scratch, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (idx == 0 or !overlap_dense) });
-                    }
-                    var first_u = true;
-                    for (shared_buf[0..shared_n]) |item| {
-                        if (item.proj.desc.rot_out <= 1) continue;
-                        var p = item.proj;
-                        p.prefill = self.fitq2_prefill;
-                        try p.submitUnrot(self.device, rk.q, &st.kernels, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (first_u or !overlap_dense) });
-                        first_u = false;
-                    }
-                    for (extra_buf[0..extra_n]) |item| {
-                        try self.submitFitq2Dense(rk, item.proj, &st.kernels, st.scratch, rk.norm_out_va, item.proj.desc.k_cols, item.out_va, item.proj.desc.r_total, m_tokens);
-                    }
-                } else {
-                    try self.submitMat(rk, lay.wq_a, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.qr_va);
-                    try self.submitMat(rk, lay.wkv, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.kv_va);
-                    if (lay.is_index_source) {
-                        try self.submitMat(rk, lay.indexer.?.weights_proj, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.w_idx_va);
-                    }
-                }
-
-                const need_qr_i8 = (rk.w.quant_mode == .hi2_v6) and ((lay.wq_b == .hi2v6) or (lay.is_index_source and lay.indexer.?.wq_b == .hi2v6));
-                const all_qr_hi2 = (lay.wq_b == .hi2v6) and (!lay.is_index_source or lay.indexer.?.wq_b == .hi2v6);
-                const trellis_qn_k: ?hal.KernelDesc = if (!self.is_metal and rk.w.quant_mode == .trellismx) rk.k.trellis_rmsnorm_quant_i8_row else null;
-                const all_qr_i8 = (lay.wq_b == .i8_blk) and (!lay.is_index_source or lay.indexer.?.wq_b == .i8_blk);
-                const qn_fused_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else if (trellis_qn_k != null) trellis_qn_k else rk.k.ds41_rmsnorm_fwht_i8;
-                const qn_fused_ok = if (trellis_qn_k != null) ((q_rank & 3) == 0 and q_rank <= 5120) else (need_qr_i8 and rk.w.mc.hi2_rot_in <= 128 and (q_rank & 127) == 0 and q_rank <= 5120);
-                if (qn_fused_k != null and qn_fused_ok) {
-                    try self.sub(rk, qn_fused_k.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
-                        .x_va = rk.qr_va,
-                        .w_va = lay.q_norm_va,
-                        .out_f16_va = if (trellis_qn_k != null) (if (all_qr_i8) 0 else rk.qr_va) else (if (all_qr_hi2) 0 else rk.qr_va),
-                        .out_i8_va = rk.x_i8_alt_va,
-                        .out_sc_va = rk.x_sc_alt_va,
-                        .prev_gates_va = 0,
-                        .m_tokens = m_tokens,
-                        .hidden = q_rank,
-                        .in_stride = q_rank,
-                        .w_is_bf16 = @intFromBool(lay.q_norm_is_bf16),
-                        .in_is_f32 = 0,
-                        .rot_in = if (trellis_qn_k != null) 0 else rk.w.mc.hi2_rot_in,
-                        .col_off = 0,
-                        .seed = if (trellis_qn_k != null) 0 else rk.w.mc.hi2_col_seed,
-                        .eps = eps,
-                        .has_prev = 0,
-                    });
-                } else {
-                    try self.sub(rk, rk.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
-                        .x_va = rk.qr_va,
-                        .w_va = lay.q_norm_va,
-                        .out_va = rk.qr_va,
-                        .m_tokens = m_tokens,
-                        .hidden = q_rank,
-                        .in_stride = q_rank,
-                        .out_stride = q_rank,
-                        .w_is_bf16 = @intFromBool(lay.q_norm_is_bf16),
-                        .in_is_f32 = 0,
-                        .out_is_f32 = 0,
-                        .eps = eps,
-                    });
-                    try self.quantizeAct(rk, rk.qr_va, m_tokens, q_rank, rk.x_i8_alt_va, rk.x_sc_alt_va);
-                }
-                try self.submitMat(rk, lay.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_va);
-                try self.sub(rk, rk.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
-                    .x_va = rk.kv_va,
-                    .w_va = lay.kv_norm_va,
-                    .out_va = rk.kv_va,
-                    .m_tokens = m_tokens,
-                    .hidden = head_dim,
-                    .in_stride = head_dim,
-                    .out_stride = head_dim,
-                    .w_is_bf16 = @intFromBool(lay.kv_norm_is_bf16),
-                    .in_is_f32 = 0,
-                    .out_is_f32 = 0,
-                    .eps = eps,
-                });
-
-                // 3. Publish compressed main_kv & index_k if kv_source (projection batched; KV publish per slot)
-                if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, &ts_len);
-                if (lay.is_kv_source) {
-                    const owner = lay.kv_source_slot.?;
-                    const comp = lay.compressor.?;
-                    if (!fitq2_comp_batched) {
-                        try self.submitMat(rk, comp.wkv, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_kv_tmp_va);
-                    }
-                    if (ratio > 1) {
-                        if (!fitq2_comp_batched) {
-                            try self.submitMat(rk, comp.wgate.?, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_gate_tmp_va);
-                        }
-                        if (save_verify_comp and batch_slots_opt == null) {
-                            const cp_elems = m_tokens * head_dim;
-                            const saved = kv.verifyCompRow(ri, owner, 0);
-                            try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-                                .src_va = rk.comp_kv_tmp_va,
-                                .dst_va = saved.kv,
-                                .n_elems = cp_elems,
-                                .pad0 = 0,
-                            });
-                            try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-                                .src_va = rk.comp_gate_tmp_va,
-                                .dst_va = saved.gate,
-                                .n_elems = cp_elems,
-                                .pad0 = 0,
-                            });
-                        }
-                    }
-                }
-
-                const n_kv_slots: usize = if (batch_slots_opt) |bs| bs.len else 1;
-                for (0..n_kv_slots) |si| {
-                    const slot_m: u32 = if (batch_slots_opt != null) 1 else m_tokens;
-                    const slot_tok_off: u32 = if (batch_slots_opt != null) @intCast(si) else 0;
-                    const slot_pos: u32 = if (batch_slots_opt) |bs| bs[si].start_pos else start_pos;
-                    const slot_kv: *KvState = if (batch_slots_opt) |bs| bs[si].kv else kv;
-                    const slot_rkv = &slot_kv.ranks[ri];
-                    const slot_q_va = rk.q_va + @as(u64, slot_tok_off) * n_heads_loc * head_dim * 2;
-                    const slot_kv_va = rk.kv_va + @as(u64, slot_tok_off) * head_dim * 2;
-
-                    try self.sub(rk, rk.k.rope_partial, .{ n_heads_loc, slot_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                        .x_va = slot_q_va,
-                        .m_tokens = slot_m,
-                        .n_heads = n_heads_loc,
-                        .head_dim = head_dim,
-                        .rope_dim = mc.qk_rope_head_dim,
-                        .start_pos = slot_pos,
-                        .pos_stride = 1,
-                        .inverse = 0,
-                        .compressed = compressed,
-                        .orig_max_pos = orig_pos,
-                        .theta = rope_theta,
-                        .factor = mc.rope_compress_factor,
-                        .beta_fast = mc.rope_compress_beta_fast,
-                        .beta_slow = mc.rope_compress_beta_slow,
-                        .pad0 = 0,
-                    });
-                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
-
-                    try self.sub(rk, rk.k.rope_partial, .{ 1, slot_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                        .x_va = slot_kv_va,
-                        .m_tokens = slot_m,
-                        .n_heads = 1,
-                        .head_dim = head_dim,
-                        .rope_dim = mc.qk_rope_head_dim,
-                        .start_pos = slot_pos,
-                        .pos_stride = 1,
-                        .inverse = 0,
-                        .compressed = compressed,
-                        .orig_max_pos = orig_pos,
-                        .theta = rope_theta,
-                        .factor = mc.rope_compress_factor,
-                        .beta_fast = mc.rope_compress_beta_fast,
-                        .beta_slow = mc.rope_compress_beta_slow,
-                        .pad0 = 0,
-                    });
-                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
-
-                    if (lay.is_kv_source) {
-                        const slot_ckv_va = rk.comp_kv_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
-                        const slot_cg_va = rk.comp_gate_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
-                        try self.submitKvPublishSlot(rk, slot_rkv, lay, slot_m, slot_pos, slot_ckv_va, slot_cg_va, patches_out, active_graph);
-                    }
-                }
-
-                // 4. Indexer scoring & topk (run below Loop 1 so TP=W query-token sharding can gather cleanly).
-            }
-
-            // 4. Indexer scoring & topk: shard query tokens across TP=W ranks on long prefill chunks.
-            const lay0_idx = &self.ranks[0].w.layers[li];
-            const ratio0_idx = lay0_idx.compress_ratio;
-            if (batch_slots_opt) |bs| {
-                if (lay0_idx.is_index_source and ratio0_idx > 0) {
-                    var max_c_rows_batch: u32 = 0;
-                    var max_batch_pos: u32 = 0;
-                    for (bs) |bs_ref| {
-                        max_c_rows_batch = @max(max_c_rows_batch, (bs_ref.start_pos + 1) / ratio0_idx);
-                        max_batch_pos = @max(max_batch_pos, bs_ref.start_pos);
-                    }
-                    const cand_mask_stride_batch: u32 = @intCast(@min(
-                        maxCompressedLen(mc, self.rcfg.max_seq_len),
-                        maxCompressedLen(mc, max_batch_pos + 1),
-                    ));
-                    if (max_c_rows_batch > 0) {
-                        for (self.ranks, 0..) |*rk, ri| {
-                            const lay = &rk.w.layers[li];
-                            const ratio = lay.compress_ratio;
-                            const idxr = lay.indexer.?;
-                            const owner = lay.index_source_slot.?;
-                            const kv_owner = lay.kv_source_slot.?;
-
-                            try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
-
-                            for (bs, 0..) |bs_ref, si| {
-                                const slot_pos = bs_ref.start_pos;
-                                const max_c_rows_b: u32 = (slot_pos + 1) / ratio;
-                                if (max_c_rows_b == 0) continue;
-                                const rkv = &bs_ref.kv.ranks[ri];
-                                const slot_q_idx_va = rk.q_idx_va + @as(u64, si) * idx_heads * idx_dim * 2;
-                                const slot_sel_va = rk.selected_slots[owner] + @as(u64, si) * idx_topk * 4;
-
-                                try self.sub(rk, rk.k.rope_partial, .{ idx_heads, 1, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                                    .x_va = slot_q_idx_va,
-                                    .m_tokens = 1,
-                                    .n_heads = idx_heads,
-                                    .head_dim = idx_dim,
-                                    .rope_dim = mc.qk_rope_head_dim,
-                                    .start_pos = slot_pos,
-                                    .pos_stride = 1,
-                                    .inverse = 0,
-                                    .compressed = 1,
-                                    .orig_max_pos = mc.rope_compress_orig_max_pos,
-                                    .theta = mc.compress_rope_theta,
-                                    .factor = mc.rope_compress_factor,
-                                    .beta_fast = mc.rope_compress_beta_fast,
-                                    .beta_slow = mc.rope_compress_beta_slow,
-                                    .pad0 = 0,
-                                });
-                                const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
-                                if (use_i8_idx_now) {
-                                    try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
-                                        .src_f16_va = slot_q_idx_va,
-                                        .dst_i8_va = rk.q_idx_i8_va,
-                                        .dst_sc_va = rk.q_idx_sc_va,
-                                        .n_rows = idx_heads,
-                                        .head_dim = idx_dim,
-                                        .src_stride = idx_dim,
-                                        .pad0 = 0,
-                                    });
-                                }
-                                try self.submitIndexerScoreAndTopk(
-                                    rk,
-                                    rkv,
-                                    lay,
-                                    li,
-                                    1,
-                                    slot_pos,
-                                    @intCast(si),
-                                    slot_q_idx_va,
-                                    slot_sel_va,
-                                    cand_mask_stride_batch,
-                                    use_i8_idx_now,
-                                    false,
-                                    null,
-                                    &null_graph,
-                                );
-                            }
-                        }
-                    }
-                }
-            } else {
-                const max_c_rows0: u32 = if (lay0_idx.is_index_source and ratio0_idx > 0) (start_pos + m_tokens) / ratio0_idx else 0;
-                const is_cand_src0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
-                const use_cand0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id)));
-                const shard_idx_now = shouldShardCompIdx(
+                const shard_mhc_attn = shouldShardMhcGates(
                     self.is_metal,
                     self.ranks.len,
                     self.tp_group != null,
                     parity_graph != null,
-                    lay0_idx.is_index_source,
                     m_tokens,
-                    max_c_rows0,
-                    use_cand0 and cand_sharded_for_chunk,
-                    self.ranks[0].idx_sel_shard_va != 0,
+                    self.ranks[0].mhc_gates_shard_va != 0,
                 );
-                if (is_cand_src0) {
-                    cand_sharded_for_chunk = shard_idx_now;
+                if (shard_mhc_attn) {
+                    if (do_prof) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
+                    try self.submitShardedMhcGates(
+                        li,
+                        false,
+                        false,
+                        cur_gates_vas[0..self.ranks.len],
+                        cur_gates_vas[0..self.ranks.len],
+                        m_tokens,
+                        hc,
+                        h,
+                        eps,
+                        res_f32,
+                        mc.hc_sinkhorn_iters,
+                        mc.hc_eps,
+                    );
                 }
-                if (lay0_idx.is_index_source and max_c_rows0 > 0) {
-                    for (self.ranks, 0..) |*rk, ri| {
-                        const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
-                        const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
-                        const can_record_patch = (patches_out != null);
-                        const lay = &rk.w.layers[li];
-                        const rkv = &kv.ranks[ri];
-                        const ratio = lay.compress_ratio;
-                        const idxr = lay.indexer.?;
-                        const owner = lay.index_source_slot.?;
-                        const kv_owner = lay.kv_source_slot.?;
-                        const max_c_rows: u32 = (start_pos + m_tokens) / ratio;
-                        const shard = if (shard_idx_now)
-                            computeIdxTokenShard(m_tokens, self.ranks.len, ri)
-                        else
-                            IdxTokenShard{ .m_chunk = m_tokens, .m_start = 0, .m_loc = m_tokens };
-                        if (shard.m_loc == 0) continue;
-                        const slice_start_pos: u32 = start_pos + shard.m_start;
-                        const slice_qr_va = rk.qr_va + @as(u64, shard.m_start) * q_rank * 2;
-                        const slice_x_i8_alt_va = rk.x_i8_alt_va + @as(u64, shard.m_start) * q_rank;
-                        const slice_x_sc_alt_va = rk.x_sc_alt_va + @as(u64, shard.m_start) * 4;
-                        const out_sel_base = if (shard_idx_now) rk.idx_sel_shard_va else rk.selected_slots[owner];
+                for (self.ranks, 0..) |*rk, ri| {
+                    const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
+                    const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
+                    const can_record_patch = (patches_out != null);
+                    const lay = &rk.w.layers[li];
+                    const plan = rk.w.tp_plan;
+                    const n_heads_loc = plan.n_heads_local;
+                    const cur_gates_va = cur_gates_vas[ri];
+                    const cur_prev_gates_va = cur_prev_gates_vas[ri];
+                    if (capture_dspark_taps and self.rank_dspark_taps_va[ri] != 0) {
+                        if (ds41_cfg.dsparkTargetSlotForLayer(mc, l_u32)) |tap_idx| {
+                            try self.sub(rk, rk.dspark_concat_taps_k.?, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkTapsArgs{
+                                .res_va = rk.res_va,
+                                .out_va = self.rank_dspark_taps_va[ri],
+                                .m_tokens = m_tokens,
+                                .hc_mult = hc,
+                                .hidden = h,
+                                .tap_idx = @intCast(tap_idx),
+                                .n_taps = rk.w.mtp.?.n_taps,
+                                .io_flags = (if (res_f32 != 0) @as(u32, 1) else 0) | 2,
+                            });
+                        }
+                    }
+                    const ratio = lay.compress_ratio;
+                    if (do_prof and ri == 0 and !shard_mhc_attn) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
+                    const compressed: u32 = if (ratio != 0) 1 else 0;
+                    const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
+                    const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
 
-                        try self.submitMat(rk, idxr.wq_b, slice_qr_va, slice_x_i8_alt_va, slice_x_sc_alt_va, shard.m_loc, rk.q_idx_va);
-                        try self.sub(rk, rk.k.rope_partial, .{ idx_heads, shard.m_loc, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                            .x_va = rk.q_idx_va,
-                            .m_tokens = shard.m_loc,
-                            .n_heads = idx_heads,
-                            .head_dim = idx_dim,
+                    // 1. Attention Delayed mHC gates + pre_mix + attn_norm (L3-resident token sub-chunks)
+                    const mtl = rk.k.metal;
+                    const use_p1_r25 = (mtl != null and m_tokens <= 8 and mtl.?.mhc_gates_p1_r25 != null);
+                    const need_norm_i8 = (rk.w.quant_mode == .hi2_v6) and
+                        ((lay.wq_a == .hi2v6) or (lay.wkv == .hi2v6) or
+                            (lay.is_index_source and lay.indexer.?.weights_proj == .hi2v6) or
+                            (lay.is_kv_source and (lay.compressor.?.wkv == .hi2v6 or (lay.compressor.?.wgate != null and lay.compressor.?.wgate.? == .hi2v6))));
+                    const all_norm_hi2 = (lay.wq_a == .hi2v6) and (lay.wkv == .hi2v6) and
+                        (!lay.is_index_source or lay.indexer.?.weights_proj == .hi2v6) and
+                        (!lay.is_kv_source or (lay.compressor.?.wkv == .hi2v6 and (lay.compressor.?.wgate == null or lay.compressor.?.wgate.? == .hi2v6)));
+                    const all_norm_i8 = (lay.wq_a == .i8_blk) and (lay.wkv == .i8_blk) and
+                        (!lay.is_index_source or lay.indexer.?.weights_proj == .i8_blk) and
+                        (!lay.is_kv_source or (lay.compressor.?.wkv == .i8_blk and (lay.compressor.?.wgate == null or lay.compressor.?.wgate.? == .i8_blk)));
+                    const trellis_attn_norm_k: ?hal.KernelDesc = if (!self.is_metal and rk.w.quant_mode == .trellismx) rk.k.trellis_rmsnorm_quant_i8_row else null;
+                    const attn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else if (trellis_attn_norm_k != null) trellis_attn_norm_k else rk.k.ds41_rmsnorm_fwht_i8;
+                    const attn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
+                    const attn_mhc_sub_cap: u32 = if (mtl != null) m_tokens else deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
+                    var attn_m0: u32 = 0;
+                    while (attn_m0 < m_tokens) : (attn_m0 += attn_mhc_sub_cap) {
+                        const sm: u32 = @min(attn_mhc_sub_cap, m_tokens - attn_m0);
+                        const sub_res_va = rk.res_va + @as(u64, attn_m0) * hc * h * attn_res_eb;
+                        const sub_gates_va = cur_gates_va + @as(u64, attn_m0) * 24 * 4;
+                        const sub_prev_gates_va = cur_prev_gates_va + @as(u64, attn_m0) * 24 * 4;
+                        const sub_layer_in_va = rk.layer_in_va + @as(u64, attn_m0) * h * attn_res_eb;
+                        const sub_norm_va = rk.norm_out_va + @as(u64, attn_m0) * h * 2;
+                        const sub_x_i8_va = rk.x_i8_va + @as(u64, attn_m0) * h;
+                        const sub_x_sc_va = rk.x_sc_va + @as(u64, attn_m0) * 4;
+                        const attn_mhc_args = abi.Hix2Ds41MhcGatesSplitArgs{
+                            .res_va = sub_res_va,
+                            .fn_va = lay.hc_attn.fn_va,
+                            .base_va = lay.hc_attn.base_va,
+                            .scale_va = lay.hc_attn.scale_va,
+                            .part_va = rk.mhc_part_va,
+                            .out_gates_va = sub_gates_va,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .n_chunks = if (use_p1_r25) 8 else 64,
+                            .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                            .hc_eps = mc.hc_eps,
+                            .rms_eps = eps,
+                            .res_is_f32 = res_f32,
+                            .pad0 = 0,
+                        };
+                        const attn_fused_norm = (attn_fused_norm_k != null and (need_norm_i8 or trellis_attn_norm_k != null) and res_f32 != 0 and (trellis_attn_norm_k != null or rk.w.mc.hi2_rot_in <= 128) and (h & 127) == 0 and h <= 5120);
+                        const attn_p1_pre_mix = (!shard_mhc_attn and !attn_fused_norm and !use_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
+                        if (!shard_mhc_attn) {
+                            if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
+                                try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
+                                try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, attn_mhc_args);
+                            } else if (use_p1_r25) {
+                                try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, attn_mhc_args);
+                                try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
+                            } else if (attn_p1_pre_mix) {
+                                try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
+                                    .res_va = sub_res_va,
+                                    .fn_va = lay.hc_attn.fn_va,
+                                    .base_va = lay.hc_attn.base_va,
+                                    .scale_va = lay.hc_attn.scale_va,
+                                    .part_va = rk.mhc_part_va,
+                                    .out_gates_va = sub_gates_va,
+                                    .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
+                                    .out_va = sub_layer_in_va,
+                                    .m_tokens = sm,
+                                    .hidden = h,
+                                    .n_chunks = 64,
+                                    .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                                    .hc_eps = mc.hc_eps,
+                                    .rms_eps = eps,
+                                    .has_prev = @intFromBool(has_prev),
+                                    .io_flags = if (res_f32 != 0) 3 else 0,
+                                });
+                                try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
+                            } else {
+                                try self.submitMhcGatesP1AndP2(rk, sm, attn_mhc_args);
+                            }
+                        }
+
+                        // 2. Fused mhc_pre_mix + rmsnorm + fwht_quant
+                        if (attn_fused_norm) {
+                            try self.sub(rk, attn_fused_norm_k.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                                .x_va = sub_res_va,
+                                .w_va = lay.attn_norm_va,
+                                .out_f16_va = if (all_norm_hi2 or (trellis_attn_norm_k != null and all_norm_i8)) 0 else sub_norm_va,
+                                .out_i8_va = sub_x_i8_va,
+                                .out_sc_va = sub_x_sc_va,
+                                .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .in_stride = 4 * h,
+                                .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
+                                .in_is_f32 = 2,
+                                .rot_in = if (trellis_attn_norm_k != null) 0 else rk.w.mc.hi2_rot_in,
+                                .col_off = 0,
+                                .seed = if (trellis_attn_norm_k != null) 0 else rk.w.mc.hi2_col_seed,
+                                .eps = eps,
+                                .has_prev = @intFromBool(has_prev),
+                            });
+                        } else {
+                            if (!attn_p1_pre_mix) {
+                                try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                                    .res_va = sub_res_va,
+                                    .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
+                                    .out_va = sub_layer_in_va,
+                                    .m_tokens = sm,
+                                    .hidden = h,
+                                    .has_prev = @intFromBool(has_prev),
+                                    .io_flags = if (res_f32 != 0) 3 else 0,
+                                });
+                            }
+                            try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                                .x_va = sub_layer_in_va,
+                                .w_va = lay.attn_norm_va,
+                                .out_va = sub_norm_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .in_stride = h,
+                                .out_stride = h,
+                                .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
+                                .in_is_f32 = res_f32,
+                                .out_is_f32 = 0,
+                                .eps = eps,
+                            });
+                            try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
+                        }
+                    }
+
+                    const qkv_p8_ok = (mtl != null and m_tokens == 1 and self.m1_kernel_override != 1 and mtl.?.v6_gemv_qkv_p8_r4 != null and
+                        lay.wq_a == .hi2v6 and lay.wkv == .hi2v6 and
+                        (lay.wq_a.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
+                        (lay.wkv.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
+                        lay.wq_a.hi2v6.desc.uniform_cid == 23 and lay.wkv.hi2v6.desc.uniform_cid == 23 and
+                        lay.wq_a.hi2v6.desc.blk_k == 0 and lay.wkv.hi2v6.desc.blk_k == 0 and
+                        (lay.wq_a.hi2v6.desc.r_total & 3) == 0 and (lay.wkv.hi2v6.desc.r_total & 3) == 0 and
+                        (!lay.is_index_source or (lay.indexer.?.weights_proj == .hi2v6 and
+                            (lay.indexer.?.weights_proj.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
+                            lay.indexer.?.weights_proj.hi2v6.desc.uniform_cid == 23 and
+                            lay.indexer.?.weights_proj.hi2v6.desc.blk_k == 0 and
+                            (lay.indexer.?.weights_proj.hi2v6.desc.r_total & 3) == 0)));
+                    const isSlotOrP8Soa = struct {
+                        fn ok(mat: weights_mod.Ds41Mat) bool {
+                            if (mat != .hi2v6) return false;
+                            const d = mat.hi2v6.desc;
+                            if ((d.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) return false;
+                            if ((d.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) return false;
+                            if (d.blk_k != 0 or d.blk_scale_va != 0) return false;
+                            if (d.uniform_cid == 23) return (d.k_cols & 15) == 0;
+                            const cid = d.uniform_cid;
+                            return cid >= 0 and cid < 39 and d.n_words <= 32 and
+                                (cid == 1 or cid == 2 or cid == 5 or cid == 6 or cid == 17 or cid == 33 or cid == 38);
+                        }
+                    }.ok;
+                    const qkv_coal_ok = (mtl != null and !qkv_p8_ok and m_tokens == 1 and
+                        mtl.?.v6_gemv_qkv_soa_coal != null and
+                        lay.wq_a == .hi2v6 and self.isSoaCoalDesc(lay.wq_a.hi2v6.desc) and
+                        lay.wkv == .hi2v6 and self.isSoaCoalDesc(lay.wkv.hi2v6.desc) and
+                        (!lay.is_index_source or (lay.indexer.?.weights_proj == .hi2v6 and self.isSoaCoalDesc(lay.indexer.?.weights_proj.hi2v6.desc))));
+                    const qkv_soa_ok = (mtl != null and !qkv_p8_ok and !qkv_coal_ok and self.is_metal and m_tokens == 1 and self.m1_kernel_override != 1 and
+                        mtl.?.v6_gemv_qkv_soa_h4 != null and
+                        isSlotOrP8Soa(lay.wq_a) and isSlotOrP8Soa(lay.wkv) and
+                        (!lay.is_index_source or isSlotOrP8Soa(lay.indexer.?.weights_proj)));
+                    var fitq2_comp_batched = false;
+                    if (qkv_p8_ok) {
+                        const rq = lay.wq_a.hi2v6.desc.r_total;
+                        const rkv_rows = lay.wkv.hi2v6.desc.r_total;
+                        const ridx = if (lay.is_index_source) lay.indexer.?.weights_proj.hi2v6.desc.r_total else 0;
+                        try self.sub(rk, mtl.?.v6_gemv_qkv_p8_r4.?, .{ (rq + rkv_rows + ridx + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2V6QkvP8Args{
+                            .x_i8_va = rk.x_i8_va,
+                            .x_sc_va = rk.x_sc_va,
+                            .wq_desc_va = lay.wq_a.hi2v6.desc_va,
+                            .wkv_desc_va = lay.wkv.hi2v6.desc_va,
+                            .widx_desc_va = if (lay.is_index_source) lay.indexer.?.weights_proj.hi2v6.desc_va else 0,
+                            .out_q_va = rk.qr_va,
+                            .out_kv_va = rk.kv_va,
+                            .out_idx_va = rk.w_idx_va,
+                            .r_q = rq,
+                            .r_kv = rkv_rows,
+                            .r_idx = ridx,
+                            .pad0 = 0,
+                        });
+                    } else if (qkv_coal_ok or qkv_soa_ok) {
+                        const rq = lay.wq_a.hi2v6.desc.r_total;
+                        const rkv_rows = lay.wkv.hi2v6.desc.r_total;
+                        const ridx = if (lay.is_index_source) lay.indexer.?.weights_proj.hi2v6.desc.r_total else 0;
+                        const gx = (rq + 15) / 16 + (rkv_rows + 15) / 16 + (ridx + 15) / 16;
+                        const qkv_k = if (qkv_coal_ok) mtl.?.v6_gemv_qkv_soa_coal.? else mtl.?.v6_gemv_qkv_soa_h4.?;
+                        try self.sub(rk, qkv_k, .{ gx, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2V6QkvP8Args{
+                            .x_i8_va = rk.x_i8_va,
+                            .x_sc_va = rk.x_sc_va,
+                            .wq_desc_va = lay.wq_a.hi2v6.desc_va,
+                            .wkv_desc_va = lay.wkv.hi2v6.desc_va,
+                            .widx_desc_va = if (lay.is_index_source) lay.indexer.?.weights_proj.hi2v6.desc_va else 0,
+                            .out_q_va = rk.qr_va,
+                            .out_kv_va = rk.kv_va,
+                            .out_idx_va = rk.w_idx_va,
+                            .r_q = rq,
+                            .r_kv = rkv_rows,
+                            .r_idx = ridx,
+                            .pad0 = 0,
+                        });
+                    } else if (!self.is_metal and lay.wq_a == .fitq2 and lay.wkv == .fitq2 and rk.dense_fitq2 != null) {
+                        // Share 1 quant_a8_blk128 and overlap independent FITQ2 projections reading rk.norm_out_va.
+                        const st = &rk.dense_fitq2.?;
+                        const Entry = struct { proj: fitq2_projection.Projection, out_va: u64 };
+                        var shared_buf: [5]Entry = undefined;
+                        var shared_n: usize = 0;
+                        var extra_buf: [4]Entry = undefined;
+                        var extra_n: usize = 0;
+                        const ref = lay.wq_a.fitq2;
+                        const canShareQ = struct {
+                            fn ok(a: fitq2_projection.Projection, b: fitq2_projection.Projection) bool {
+                                return a.desc.k_cols == b.desc.k_cols and
+                                    a.desc.rot_in == b.desc.rot_in and
+                                    a.desc.sign_in_va == b.desc.sign_in_va;
+                            }
+                        }.ok;
+                        shared_buf[shared_n] = .{ .proj = ref, .out_va = rk.qr_va };
+                        shared_n += 1;
+                        if (canShareQ(lay.wkv.fitq2, ref)) {
+                            shared_buf[shared_n] = .{ .proj = lay.wkv.fitq2, .out_va = rk.kv_va };
+                            shared_n += 1;
+                        } else {
+                            extra_buf[extra_n] = .{ .proj = lay.wkv.fitq2, .out_va = rk.kv_va };
+                            extra_n += 1;
+                        }
+                        if (lay.is_index_source) {
+                            const wp = lay.indexer.?.weights_proj;
+                            if (wp == .fitq2 and canShareQ(wp.fitq2, ref)) {
+                                shared_buf[shared_n] = .{ .proj = wp.fitq2, .out_va = rk.w_idx_va };
+                                shared_n += 1;
+                            } else if (wp == .fitq2) {
+                                extra_buf[extra_n] = .{ .proj = wp.fitq2, .out_va = rk.w_idx_va };
+                                extra_n += 1;
+                            } else {
+                                try self.submitMat(rk, wp, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.w_idx_va);
+                            }
+                        }
+                        if (lay.is_kv_source) {
+                            const comp = lay.compressor.?;
+                            const c_ok = comp.wkv == .fitq2 and (ratio <= 1 or comp.wgate.? == .fitq2);
+                            if (c_ok) {
+                                fitq2_comp_batched = true;
+                                if (canShareQ(comp.wkv.fitq2, ref)) {
+                                    shared_buf[shared_n] = .{ .proj = comp.wkv.fitq2, .out_va = rk.comp_kv_tmp_va };
+                                    shared_n += 1;
+                                } else {
+                                    extra_buf[extra_n] = .{ .proj = comp.wkv.fitq2, .out_va = rk.comp_kv_tmp_va };
+                                    extra_n += 1;
+                                }
+                                if (ratio > 1) {
+                                    if (canShareQ(comp.wgate.?.fitq2, ref)) {
+                                        shared_buf[shared_n] = .{ .proj = comp.wgate.?.fitq2, .out_va = rk.comp_gate_tmp_va };
+                                        shared_n += 1;
+                                    } else {
+                                        extra_buf[extra_n] = .{ .proj = comp.wgate.?.fitq2, .out_va = rk.comp_gate_tmp_va };
+                                        extra_n += 1;
+                                    }
+                                }
+                            }
+                        }
+                        var q_proj = ref;
+                        q_proj.prefill = self.fitq2_prefill;
+                        try q_proj.submitQuant(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, ref.desc.k_cols, m_tokens, .{ .flush_doorbell = false });
+                        const overlap_dense = (m_tokens <= 4);
+                        for (shared_buf[0..shared_n], 0..) |item, idx| {
+                            var p = item.proj;
+                            p.prefill = self.fitq2_prefill;
+                            try p.submitMatmul(self.device, rk.q, &st.kernels, st.scratch, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (idx == 0 or !overlap_dense) });
+                        }
+                        var first_u = true;
+                        for (shared_buf[0..shared_n]) |item| {
+                            if (item.proj.desc.rot_out <= 1) continue;
+                            var p = item.proj;
+                            p.prefill = self.fitq2_prefill;
+                            try p.submitUnrot(self.device, rk.q, &st.kernels, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (first_u or !overlap_dense) });
+                            first_u = false;
+                        }
+                        for (extra_buf[0..extra_n]) |item| {
+                            try self.submitFitq2Dense(rk, item.proj, &st.kernels, st.scratch, rk.norm_out_va, item.proj.desc.k_cols, item.out_va, item.proj.desc.r_total, m_tokens);
+                        }
+                    } else {
+                        try self.submitMat(rk, lay.wq_a, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.qr_va);
+                        try self.submitMat(rk, lay.wkv, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.kv_va);
+                        if (lay.is_index_source) {
+                            try self.submitMat(rk, lay.indexer.?.weights_proj, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.w_idx_va);
+                        }
+                    }
+
+                    const need_qr_i8 = (rk.w.quant_mode == .hi2_v6) and ((lay.wq_b == .hi2v6) or (lay.is_index_source and lay.indexer.?.wq_b == .hi2v6));
+                    const all_qr_hi2 = (lay.wq_b == .hi2v6) and (!lay.is_index_source or lay.indexer.?.wq_b == .hi2v6);
+                    const trellis_qn_k: ?hal.KernelDesc = if (!self.is_metal and rk.w.quant_mode == .trellismx) rk.k.trellis_rmsnorm_quant_i8_row else null;
+                    const all_qr_i8 = (lay.wq_b == .i8_blk) and (!lay.is_index_source or lay.indexer.?.wq_b == .i8_blk);
+                    const qn_fused_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else if (trellis_qn_k != null) trellis_qn_k else rk.k.ds41_rmsnorm_fwht_i8;
+                    const qn_fused_ok = if (trellis_qn_k != null) ((q_rank & 3) == 0 and q_rank <= 5120) else (need_qr_i8 and rk.w.mc.hi2_rot_in <= 128 and (q_rank & 127) == 0 and q_rank <= 5120);
+                    if (qn_fused_k != null and qn_fused_ok) {
+                        try self.sub(rk, qn_fused_k.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                            .x_va = rk.qr_va,
+                            .w_va = lay.q_norm_va,
+                            .out_f16_va = if (trellis_qn_k != null) (if (all_qr_i8) 0 else rk.qr_va) else (if (all_qr_hi2) 0 else rk.qr_va),
+                            .out_i8_va = rk.x_i8_alt_va,
+                            .out_sc_va = rk.x_sc_alt_va,
+                            .prev_gates_va = 0,
+                            .m_tokens = m_tokens,
+                            .hidden = q_rank,
+                            .in_stride = q_rank,
+                            .w_is_bf16 = @intFromBool(lay.q_norm_is_bf16),
+                            .in_is_f32 = 0,
+                            .rot_in = if (trellis_qn_k != null) 0 else rk.w.mc.hi2_rot_in,
+                            .col_off = 0,
+                            .seed = if (trellis_qn_k != null) 0 else rk.w.mc.hi2_col_seed,
+                            .eps = eps,
+                            .has_prev = 0,
+                        });
+                    } else {
+                        try self.sub(rk, rk.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                            .x_va = rk.qr_va,
+                            .w_va = lay.q_norm_va,
+                            .out_va = rk.qr_va,
+                            .m_tokens = m_tokens,
+                            .hidden = q_rank,
+                            .in_stride = q_rank,
+                            .out_stride = q_rank,
+                            .w_is_bf16 = @intFromBool(lay.q_norm_is_bf16),
+                            .in_is_f32 = 0,
+                            .out_is_f32 = 0,
+                            .eps = eps,
+                        });
+                        try self.quantizeAct(rk, rk.qr_va, m_tokens, q_rank, rk.x_i8_alt_va, rk.x_sc_alt_va);
+                    }
+                    try self.submitMat(rk, lay.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_va);
+                    try self.sub(rk, rk.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                        .x_va = rk.kv_va,
+                        .w_va = lay.kv_norm_va,
+                        .out_va = rk.kv_va,
+                        .m_tokens = m_tokens,
+                        .hidden = head_dim,
+                        .in_stride = head_dim,
+                        .out_stride = head_dim,
+                        .w_is_bf16 = @intFromBool(lay.kv_norm_is_bf16),
+                        .in_is_f32 = 0,
+                        .out_is_f32 = 0,
+                        .eps = eps,
+                    });
+
+                    // 3. Publish compressed main_kv & index_k if kv_source (projection batched; KV publish per slot)
+                    if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, &ts_len);
+                    if (lay.is_kv_source) {
+                        const owner = lay.kv_source_slot.?;
+                        const comp = lay.compressor.?;
+                        if (!fitq2_comp_batched) {
+                            try self.submitMat(rk, comp.wkv, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_kv_tmp_va);
+                        }
+                        if (ratio > 1) {
+                            if (!fitq2_comp_batched) {
+                                try self.submitMat(rk, comp.wgate.?, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.comp_gate_tmp_va);
+                            }
+                            if (save_verify_comp and batch_slots_opt == null) {
+                                const cp_elems = m_tokens * head_dim;
+                                const saved = kv.verifyCompRow(ri, owner, 0);
+                                try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                                    .src_va = rk.comp_kv_tmp_va,
+                                    .dst_va = saved.kv,
+                                    .n_elems = cp_elems,
+                                    .pad0 = 0,
+                                });
+                                try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                                    .src_va = rk.comp_gate_tmp_va,
+                                    .dst_va = saved.gate,
+                                    .n_elems = cp_elems,
+                                    .pad0 = 0,
+                                });
+                            }
+                        }
+                    }
+
+                    const n_kv_slots: usize = if (batch_slots_opt) |bs| bs.len else 1;
+                    for (0..n_kv_slots) |si| {
+                        const slot_m: u32 = if (batch_slots_opt != null) 1 else m_tokens;
+                        const slot_tok_off: u32 = if (batch_slots_opt != null) @intCast(si) else 0;
+                        const slot_pos: u32 = if (batch_slots_opt) |bs| bs[si].start_pos else start_pos;
+                        const slot_kv: *KvState = if (batch_slots_opt) |bs| bs[si].kv else kv;
+                        const slot_rkv = &slot_kv.ranks[ri];
+                        const slot_q_va = rk.q_va + @as(u64, slot_tok_off) * n_heads_loc * head_dim * 2;
+                        const slot_kv_va = rk.kv_va + @as(u64, slot_tok_off) * head_dim * 2;
+
+                        try self.sub(rk, rk.k.rope_partial, .{ n_heads_loc, slot_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                            .x_va = slot_q_va,
+                            .m_tokens = slot_m,
+                            .n_heads = n_heads_loc,
+                            .head_dim = head_dim,
                             .rope_dim = mc.qk_rope_head_dim,
-                            .start_pos = slice_start_pos,
+                            .start_pos = slot_pos,
                             .pos_stride = 1,
                             .inverse = 0,
-                            .compressed = 1,
-                            .orig_max_pos = mc.rope_compress_orig_max_pos,
-                            .theta = mc.compress_rope_theta,
+                            .compressed = compressed,
+                            .orig_max_pos = orig_pos,
+                            .theta = rope_theta,
                             .factor = mc.rope_compress_factor,
                             .beta_fast = mc.rope_compress_beta_fast,
                             .beta_slow = mc.rope_compress_beta_slow,
@@ -7746,377 +7719,498 @@ pub const Runner = struct {
                         });
                         if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
-                        const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
-                        if (use_i8_idx_now) {
-                            try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (shard.m_loc * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
-                                .src_f16_va = rk.q_idx_va,
-                                .dst_i8_va = rk.q_idx_i8_va,
-                                .dst_sc_va = rk.q_idx_sc_va,
-                                .n_rows = shard.m_loc * idx_heads,
+                        try self.sub(rk, rk.k.rope_partial, .{ 1, slot_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                            .x_va = slot_kv_va,
+                            .m_tokens = slot_m,
+                            .n_heads = 1,
+                            .head_dim = head_dim,
+                            .rope_dim = mc.qk_rope_head_dim,
+                            .start_pos = slot_pos,
+                            .pos_stride = 1,
+                            .inverse = 0,
+                            .compressed = compressed,
+                            .orig_max_pos = orig_pos,
+                            .theta = rope_theta,
+                            .factor = mc.rope_compress_factor,
+                            .beta_fast = mc.rope_compress_beta_fast,
+                            .beta_slow = mc.rope_compress_beta_slow,
+                            .pad0 = 0,
+                        });
+                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
+
+                        if (lay.is_kv_source) {
+                            const slot_ckv_va = rk.comp_kv_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
+                            const slot_cg_va = rk.comp_gate_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
+                            try self.submitKvPublishSlot(rk, slot_rkv, lay, slot_m, slot_pos, slot_ckv_va, slot_cg_va, patches_out, active_graph);
+                        }
+                    }
+
+                    // 4. Indexer scoring & topk (run below Loop 1 so TP=W query-token sharding can gather cleanly).
+                }
+
+                // 4. Indexer scoring & topk: shard query tokens across TP=W ranks on long prefill chunks.
+                const lay0_idx = &self.ranks[0].w.layers[li];
+                const ratio0_idx = lay0_idx.compress_ratio;
+                if (batch_slots_opt) |bs| {
+                    if (lay0_idx.is_index_source and ratio0_idx > 0) {
+                        var max_c_rows_batch: u32 = 0;
+                        var max_batch_pos: u32 = 0;
+                        for (bs) |bs_ref| {
+                            max_c_rows_batch = @max(max_c_rows_batch, (bs_ref.start_pos + 1) / ratio0_idx);
+                            max_batch_pos = @max(max_batch_pos, bs_ref.start_pos);
+                        }
+                        const cand_mask_stride_batch: u32 = @intCast(@min(
+                            maxCompressedLen(mc, self.rcfg.max_seq_len),
+                            maxCompressedLen(mc, max_batch_pos + 1),
+                        ));
+                        if (max_c_rows_batch > 0) {
+                            for (self.ranks, 0..) |*rk, ri| {
+                                const lay = &rk.w.layers[li];
+                                const ratio = lay.compress_ratio;
+                                const idxr = lay.indexer.?;
+                                const owner = lay.index_source_slot.?;
+                                const kv_owner = lay.kv_source_slot.?;
+
+                                try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
+
+                                for (bs, 0..) |bs_ref, si| {
+                                    const slot_pos = bs_ref.start_pos;
+                                    const max_c_rows_b: u32 = (slot_pos + 1) / ratio;
+                                    if (max_c_rows_b == 0) continue;
+                                    const rkv = &bs_ref.kv.ranks[ri];
+                                    const slot_q_idx_va = rk.q_idx_va + @as(u64, si) * idx_heads * idx_dim * 2;
+                                    const slot_sel_va = rk.selected_slots[owner] + @as(u64, si) * idx_topk * 4;
+
+                                    try self.sub(rk, rk.k.rope_partial, .{ idx_heads, 1, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                                        .x_va = slot_q_idx_va,
+                                        .m_tokens = 1,
+                                        .n_heads = idx_heads,
+                                        .head_dim = idx_dim,
+                                        .rope_dim = mc.qk_rope_head_dim,
+                                        .start_pos = slot_pos,
+                                        .pos_stride = 1,
+                                        .inverse = 0,
+                                        .compressed = 1,
+                                        .orig_max_pos = mc.rope_compress_orig_max_pos,
+                                        .theta = mc.compress_rope_theta,
+                                        .factor = mc.rope_compress_factor,
+                                        .beta_fast = mc.rope_compress_beta_fast,
+                                        .beta_slow = mc.rope_compress_beta_slow,
+                                        .pad0 = 0,
+                                    });
+                                    const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
+                                    if (use_i8_idx_now) {
+                                        try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                                            .src_f16_va = slot_q_idx_va,
+                                            .dst_i8_va = rk.q_idx_i8_va,
+                                            .dst_sc_va = rk.q_idx_sc_va,
+                                            .n_rows = idx_heads,
+                                            .head_dim = idx_dim,
+                                            .src_stride = idx_dim,
+                                            .pad0 = 0,
+                                        });
+                                    }
+                                    try self.submitIndexerScoreAndTopk(
+                                        rk,
+                                        rkv,
+                                        lay,
+                                        li,
+                                        1,
+                                        slot_pos,
+                                        @intCast(si),
+                                        slot_q_idx_va,
+                                        slot_sel_va,
+                                        cand_mask_stride_batch,
+                                        use_i8_idx_now,
+                                        false,
+                                        null,
+                                        &null_graph,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const max_c_rows0: u32 = if (lay0_idx.is_index_source and ratio0_idx > 0) (start_pos + m_tokens) / ratio0_idx else 0;
+                    const is_cand_src0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
+                    const use_cand0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id)));
+                    const shard_idx_now = shouldShardCompIdx(
+                        self.is_metal,
+                        self.ranks.len,
+                        self.tp_group != null,
+                        parity_graph != null,
+                        lay0_idx.is_index_source,
+                        m_tokens,
+                        max_c_rows0,
+                        use_cand0 and cand_sharded_for_chunk,
+                        self.ranks[0].idx_sel_shard_va != 0,
+                    );
+                    if (is_cand_src0) {
+                        cand_sharded_for_chunk = shard_idx_now;
+                    }
+                    if (lay0_idx.is_index_source and max_c_rows0 > 0) {
+                        for (self.ranks, 0..) |*rk, ri| {
+                            const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
+                            const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
+                            const can_record_patch = (patches_out != null);
+                            const lay = &rk.w.layers[li];
+                            const rkv = &kv.ranks[ri];
+                            const ratio = lay.compress_ratio;
+                            const idxr = lay.indexer.?;
+                            const owner = lay.index_source_slot.?;
+                            const kv_owner = lay.kv_source_slot.?;
+                            const max_c_rows: u32 = (start_pos + m_tokens) / ratio;
+                            const shard = if (shard_idx_now)
+                                computeIdxTokenShard(m_tokens, self.ranks.len, ri)
+                            else
+                                IdxTokenShard{ .m_chunk = m_tokens, .m_start = 0, .m_loc = m_tokens };
+                            if (shard.m_loc == 0) continue;
+                            const slice_start_pos: u32 = start_pos + shard.m_start;
+                            const slice_qr_va = rk.qr_va + @as(u64, shard.m_start) * q_rank * 2;
+                            const slice_x_i8_alt_va = rk.x_i8_alt_va + @as(u64, shard.m_start) * q_rank;
+                            const slice_x_sc_alt_va = rk.x_sc_alt_va + @as(u64, shard.m_start) * 4;
+                            const out_sel_base = if (shard_idx_now) rk.idx_sel_shard_va else rk.selected_slots[owner];
+
+                            try self.submitMat(rk, idxr.wq_b, slice_qr_va, slice_x_i8_alt_va, slice_x_sc_alt_va, shard.m_loc, rk.q_idx_va);
+                            try self.sub(rk, rk.k.rope_partial, .{ idx_heads, shard.m_loc, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                                .x_va = rk.q_idx_va,
+                                .m_tokens = shard.m_loc,
+                                .n_heads = idx_heads,
                                 .head_dim = idx_dim,
-                                .src_stride = idx_dim,
+                                .rope_dim = mc.qk_rope_head_dim,
+                                .start_pos = slice_start_pos,
+                                .pos_stride = 1,
+                                .inverse = 0,
+                                .compressed = 1,
+                                .orig_max_pos = mc.rope_compress_orig_max_pos,
+                                .theta = mc.compress_rope_theta,
+                                .factor = mc.rope_compress_factor,
+                                .beta_fast = mc.rope_compress_beta_fast,
+                                .beta_slow = mc.rope_compress_beta_slow,
                                 .pad0 = 0,
                             });
+                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
+
+                            const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
+                            if (use_i8_idx_now) {
+                                try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (shard.m_loc * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                                    .src_f16_va = rk.q_idx_va,
+                                    .dst_i8_va = rk.q_idx_i8_va,
+                                    .dst_sc_va = rk.q_idx_sc_va,
+                                    .n_rows = shard.m_loc * idx_heads,
+                                    .head_dim = idx_dim,
+                                    .src_stride = idx_dim,
+                                    .pad0 = 0,
+                                });
+                            }
+                            try self.submitIndexerScoreAndTopk(
+                                rk,
+                                rkv,
+                                lay,
+                                li,
+                                shard.m_loc,
+                                slice_start_pos,
+                                shard.m_start,
+                                rk.q_idx_va,
+                                out_sel_base,
+                                max_c_rows,
+                                use_i8_idx_now,
+                                can_record_patch,
+                                patches_out,
+                                active_graph,
+                            );
                         }
-                        try self.submitIndexerScoreAndTopk(
+                        if (shard_idx_now) {
+                            const w = self.ranks.len;
+                            const owner = lay0_idx.index_source_slot.?;
+                            const m_chunk = computeIdxTokenShard(m_tokens, w, 0).m_chunk;
+                            var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                            var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                            for (0..w) |ri| {
+                                in_vas[ri] = self.ranks[ri].idx_sel_shard_va;
+                                out_vas[ri] = self.ranks[ri].selected_slots[owner];
+                            }
+                            try self.tp_group.?.allGatherU32Async(
+                                in_vas[0..w],
+                                out_vas[0..w],
+                                @as(usize, m_chunk) * idx_topk,
+                                self.tp_queues[0..w],
+                            );
+                        }
+                    }
+                }
+
+                if (do_prof) try profTick.tick(self, &p_acc, 2, &t_ph, use_gpu_ts, &ts_len);
+
+                for (self.ranks, 0..) |*rk, ri| {
+                    const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
+                    const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
+                    const lay = &rk.w.layers[li];
+                    const plan = rk.w.tp_plan;
+                    const n_heads_loc = plan.n_heads_local;
+                    const o_groups_loc = plan.o_groups_local;
+                    const mtl = rk.k.metal;
+
+                    // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
+                    if (batch_slots_opt) |bs| {
+                        for (bs, 0..) |bs_ref, si| {
+                            const tok_b: u64 = @intCast(si);
+                            const slot_q_va = rk.q_va + tok_b * n_heads_loc * head_dim * 2;
+                            const slot_kv_va = rk.kv_va + tok_b * head_dim * 2;
+                            const slot_o_va = rk.o_va + tok_b * n_heads_loc * head_dim * 2;
+                            const slot_sel_off = tok_b * idx_topk * 4;
+                            try self.submitSparseMlaSlot(
+                                rk,
+                                bs_ref.kv,
+                                ri,
+                                li,
+                                1,
+                                bs_ref.start_pos,
+                                slot_q_va,
+                                slot_kv_va,
+                                slot_o_va,
+                                slot_sel_off,
+                                null,
+                                null,
+                                &null_graph,
+                            );
+                        }
+                    } else {
+                        try self.submitSparseMlaSlot(
                             rk,
-                            rkv,
-                            lay,
+                            kv,
+                            ri,
                             li,
-                            shard.m_loc,
-                            slice_start_pos,
-                            shard.m_start,
-                            rk.q_idx_va,
-                            out_sel_base,
-                            max_c_rows,
-                            use_i8_idx_now,
-                            can_record_patch,
+                            m_tokens,
+                            start_pos,
+                            rk.q_va,
+                            rk.kv_va,
+                            rk.o_va,
+                            0,
+                            parity_graph,
                             patches_out,
                             active_graph,
                         );
                     }
-                    if (shard_idx_now) {
-                        const w = self.ranks.len;
-                        const owner = lay0_idx.index_source_slot.?;
-                        const m_chunk = computeIdxTokenShard(m_tokens, w, 0).m_chunk;
-                        var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
-                        var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
-                        for (0..w) |ri| {
-                            in_vas[ri] = self.ranks[ri].idx_sel_shard_va;
-                            out_vas[ri] = self.ranks[ri].selected_slots[owner];
-                        }
-                        try self.tp_group.?.allGatherU32Async(
-                            in_vas[0..w],
-                            out_vas[0..w],
-                            @as(usize, m_chunk) * idx_topk,
-                            self.tp_queues[0..w],
-                        );
-                    }
-                }
-            }
 
-            if (do_prof) try profTick.tick(self, &p_acc, 2, &t_ph, use_gpu_ts, &ts_len);
-
-            for (self.ranks, 0..) |*rk, ri| {
-                const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
-                const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
-                const lay = &rk.w.layers[li];
-                const plan = rk.w.tp_plan;
-                const n_heads_loc = plan.n_heads_local;
-                const o_groups_loc = plan.o_groups_local;
-                const mtl = rk.k.metal;
-
-                // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
-                if (batch_slots_opt) |bs| {
-                    for (bs, 0..) |bs_ref, si| {
-                        const tok_b: u64 = @intCast(si);
-                        const slot_q_va = rk.q_va + tok_b * n_heads_loc * head_dim * 2;
-                        const slot_kv_va = rk.kv_va + tok_b * head_dim * 2;
-                        const slot_o_va = rk.o_va + tok_b * n_heads_loc * head_dim * 2;
-                        const slot_sel_off = tok_b * idx_topk * 4;
-                        try self.submitSparseMlaSlot(
-                            rk,
-                            bs_ref.kv,
-                            ri,
-                            li,
-                            1,
-                            bs_ref.start_pos,
-                            slot_q_va,
-                            slot_kv_va,
-                            slot_o_va,
-                            slot_sel_off,
-                            null,
-                            null,
-                            &null_graph,
-                        );
-                    }
-                } else {
-                    try self.submitSparseMlaSlot(
-                        rk,
-                        kv,
-                        ri,
-                        li,
-                        m_tokens,
-                        start_pos,
-                        rk.q_va,
-                        rk.kv_va,
-                        rk.o_va,
-                        0,
-                        parity_graph,
-                        patches_out,
-                        active_graph,
-                    );
-                }
-
-                // Grouped wo_a -> wo_b
-                if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 3, &t_ph, use_gpu_ts, &ts_len);
-                const o_grp_in = (n_heads_loc * head_dim) / o_groups_loc;
-                var wo_a_all_hi2 = (mtl != null and lay.wo_a_descs_va != 0);
-                var wo_a_all_2p = wo_a_all_hi2 and
-                    (m_tokens >= self.rcfg.prefill_nax_min_m) and
-                    (o_groups_loc > 0) and
-                    (o_grp_in & 31) == 0 and (o_rank & 15) == 0 and
-                    rk.w.mc.hi2_blk_k == 0 and rk.w.mc.hi2_rot_in <= 128 and
-                    mtl.?.fwht_quant_i8_grouped != null and mtl.?.v6_wo_a_pf_nax_64x64_2p != null;
-                var wo_a_all_p8 = wo_a_all_hi2;
-                var wo_a_all_coal = wo_a_all_hi2 and self.is_metal and self.m1_kernel_override != 1 and (mtl != null and mtl.?.v6_gemv_a8_dsv41_soa_coal != null);
-                if (wo_a_all_hi2) {
-                    for (0..o_groups_loc) |g| {
-                        switch (lay.wo_a_groups[g]) {
-                            .hi2v6 => |hm| {
-                                if ((hm.desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) {
+                    // Grouped wo_a -> wo_b
+                    if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 3, &t_ph, use_gpu_ts, &ts_len);
+                    const o_grp_in = (n_heads_loc * head_dim) / o_groups_loc;
+                    var wo_a_all_hi2 = (mtl != null and lay.wo_a_descs_va != 0);
+                    var wo_a_all_2p = wo_a_all_hi2 and
+                        (m_tokens >= self.rcfg.prefill_nax_min_m) and
+                        (o_groups_loc > 0) and
+                        (o_grp_in & 31) == 0 and (o_rank & 15) == 0 and
+                        rk.w.mc.hi2_blk_k == 0 and rk.w.mc.hi2_rot_in <= 128 and
+                        mtl.?.fwht_quant_i8_grouped != null and mtl.?.v6_wo_a_pf_nax_64x64_2p != null;
+                    var wo_a_all_p8 = wo_a_all_hi2;
+                    var wo_a_all_coal = wo_a_all_hi2 and self.is_metal and self.m1_kernel_override != 1 and (mtl != null and mtl.?.v6_gemv_a8_dsv41_soa_coal != null);
+                    if (wo_a_all_hi2) {
+                        for (0..o_groups_loc) |g| {
+                            switch (lay.wo_a_groups[g]) {
+                                .hi2v6 => |hm| {
+                                    if ((hm.desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) {
+                                        wo_a_all_hi2 = false;
+                                        wo_a_all_2p = false;
+                                        wo_a_all_p8 = false;
+                                        wo_a_all_coal = false;
+                                    } else {
+                                        if ((hm.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 or hm.desc.blk_k != 0 or hm.desc.k_cols != o_grp_in or hm.desc.r_total != o_rank) {
+                                            wo_a_all_2p = false;
+                                            wo_a_all_p8 = false;
+                                        } else if (hm.desc.uniform_cid != 23) {
+                                            wo_a_all_p8 = false;
+                                        }
+                                        if (!self.isSoaCoalDesc(hm.desc)) wo_a_all_coal = false;
+                                    }
+                                },
+                                else => {
                                     wo_a_all_hi2 = false;
                                     wo_a_all_2p = false;
                                     wo_a_all_p8 = false;
                                     wo_a_all_coal = false;
-                                } else {
-                                    if ((hm.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 or hm.desc.blk_k != 0 or hm.desc.k_cols != o_grp_in or hm.desc.r_total != o_rank) {
-                                        wo_a_all_2p = false;
-                                        wo_a_all_p8 = false;
-                                    } else if (hm.desc.uniform_cid != 23) {
-                                        wo_a_all_p8 = false;
-                                    }
-                                    if (!self.isSoaCoalDesc(hm.desc)) wo_a_all_coal = false;
-                                }
-                            },
-                            else => {
-                                wo_a_all_hi2 = false;
-                                wo_a_all_2p = false;
-                                wo_a_all_p8 = false;
-                                wo_a_all_coal = false;
-                            },
-                        }
-                    }
-                }
-                if (wo_a_all_2p) {
-                    try self.sub(rk, mtl.?.fwht_quant_i8_grouped.?, .{ m_tokens * o_groups_loc, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FwhtQuantI8Args{
-                        .x_va = rk.o_va,
-                        .inv_col_scale_va = 0,
-                        .experts_desc_va = 0,
-                        .router_ids_va = 0,
-                        .out_i8_va = rk.x_i8_va,
-                        .out_sc_va = rk.x_sc_va,
-                        .n_rows = m_tokens * o_groups_loc,
-                        .x_src_div = 1,
-                        .expert_mod = o_groups_loc,
-                        .k_cols = o_grp_in,
-                        .rot_in = rk.w.mc.hi2_rot_in,
-                        .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
-                        .gate_cap = 0.0,
-                        .up_cap = 0.0,
-                        .col_off = 0,
-                        .seed = rk.w.mc.hi2_col_seed,
-                    });
-                    const n_kt_wo = o_grp_in / 16;
-                    try self.sub(rk, mtl.?.v6_decode_batch_i8_soa_u4, .{ o_rank / 16, (n_kt_wo + 15) / 16, o_groups_loc }, .{ 128, 1, 1 }, abi.Hix2V6DecodeBatchI8Args{
-                        .desc_va = lay.wo_a_descs_va,
-                        .active_eids_va = 0,
-                        .out_i8_va = rk.w_i8_pf_va,
-                        .r_total = o_rank,
-                        .n_kt = n_kt_wo,
-                        .expert_mod = o_groups_loc,
-                        .u_off = 0,
-                        .u_cnt = o_groups_loc,
-                        ._pad0 = 0,
-                    });
-                    try self.sub(rk, mtl.?.v6_wo_a_pf_nax_64x64_2p.?, .{ (o_rank + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 128, 1, 1 }, abi.Hix2V6MoeTwoPassArgs{
-                        .x_g_i8_va = rk.x_i8_va,
-                        .x_g_sc_va = rk.x_sc_va,
-                        .w_batch_i8_va = rk.w_i8_pf_va,
-                        .desc_va = lay.wo_a_descs_va,
-                        .active_eids_va = 0,
-                        .active_offs_va = 0,
-                        .sorted_pairs_va = 0,
-                        .out_va = rk.grouped_va,
-                        .out_stride = o_groups_loc * o_rank,
-                        .expert_mod = o_groups_loc,
-                        .u_off = m_tokens,
-                        .u_cnt = o_groups_loc,
-                        .out_f32 = 0,
-                        ._pad0 = 0,
-                    });
-                } else if (wo_a_all_hi2) {
-                    try self.quantizeAct(rk, rk.o_va, m_tokens * o_groups_loc, o_grp_in, rk.x_i8_va, rk.x_sc_va);
-                    const wo_args = abi.Hix2V5GemvA8Args{
-                        .x_i8_va = rk.x_i8_va,
-                        .x_sc_va = rk.x_sc_va,
-                        .desc_va = lay.wo_a_descs_va,
-                        .router_ids_va = 0,
-                        .out_va = rk.grouped_va,
-                        .m_tokens = if (m_tokens == 1) o_groups_loc else m_tokens,
-                        .out_stride = o_rank,
-                        .expert_mod = o_groups_loc,
-                        .x_src_div = 1,
-                        .out_f32 = 0,
-                        .use_slc = 0,
-                    };
-                    if (m_tokens == 1) {
-                        const m1_wo: M1KernelSel = if (wo_a_all_p8 and self.m1_kernel_override != 1)
-                            (if (mtl.?.v6_gemv_a8_dsv41_p8_r4) |m|
-                                .{ .kd = m, .blk = .{ 128, 1, 1 }, .row_div = 4 }
-                            else
-                                .{ .kd = mtl.?.v6_gemv_a8_dsv41_soa_u4, .blk = .{ 128, 1, 1 } })
-                        else if (wo_a_all_coal)
-                            .{ .kd = mtl.?.v6_gemv_a8_dsv41_soa_coal.?, .blk = .{ 256, 1, 1 } }
-                        else
-                            self.selectM1Kernel(rk, true);
-                        try self.sub(rk, m1_wo.kd, .{ (o_rank + m1_wo.row_div - 1) / m1_wo.row_div, o_groups_loc, 1 }, m1_wo.blk, wo_args);
-                    } else if (m_tokens <= 8) {
-                        if (wo_a_all_p8 and self.m1_kernel_override != 1 and (o_grp_in & 63) == 0 and (o_rank & 15) == 0 and mtl.?.v6_p8_nax_16x64 != null) {
-                            try self.sub(rk, mtl.?.v6_p8_nax_16x64.?, .{ (o_rank + 63) / 64, 1, @intCast(o_groups_loc) }, .{ 128, 1, 1 }, wo_args);
-                        } else {
-                            try self.sub(rk, mtl.?.v6_wo_a_dsv41_sk16_m8, .{ (o_rank + 15) / 16, o_groups_loc, 1 }, .{ 512, 1, 1 }, wo_args);
-                        }
-                    } else {
-                        try self.sub(rk, mtl.?.v6_wo_a_tg_nax_64x64, .{ (o_rank + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 256, 1, 1 }, wo_args);
-                    }
-                } else if (self.is_metal and lay.wo_a_mxfp != null and rk.mk_opt != null and (n_heads_loc * head_dim) == (o_groups_loc * o_grp_in) and
-                    (if (m_tokens <= 8) rk.mk_opt.?.mxfp8_wo_a_gemv != null else rk.mk_opt.?.mxfp8_wo_a_gemm != null))
-                {
-                    const wm = lay.wo_a_mxfp.?;
-                    const woa_args = abi.Hix2Ds41Mxfp8WoAArgs{
-                        .a_va = rk.o_va,
-                        .b_q_va = wm.q_va,
-                        .b_scale_va = wm.sc_va,
-                        .c_va = rk.grouped_va,
-                        .m_tokens = m_tokens,
-                        .o_groups = o_groups_loc,
-                        .group_n = wm.group_n,
-                        .group_k = wm.group_k,
-                        .q_stride = wm.q_stride,
-                        .sc_stride = wm.sc_stride,
-                        .scale_mode = wm.scale_mode,
-                        .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
-                    };
-                    if (m_tokens <= 8) {
-                        try self.sub(rk, rk.mk_opt.?.mxfp8_wo_a_gemv.?, .{ (wm.group_n + 3) / 4, o_groups_loc, 1 }, .{ 128, 1, 1 }, woa_args);
-                    } else {
-                        try self.sub(rk, rk.mk_opt.?.mxfp8_wo_a_gemm.?, .{ (wm.group_n + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 128, 1, 1 }, woa_args);
-                    }
-                } else if (!self.is_metal and m_tokens <= 6 and o_groups_loc > 1 and
-                    @as(u32, m_tokens) * o_groups_loc <= 255 and
-                    (n_heads_loc * head_dim) == (o_groups_loc * o_grp_in) and
-                    (o_rank & 15) == 0 and lay.wo_a_descs_va != 0 and
-                    rk.k.v6_wo_a_soa_m6 != null and
-                    blk: {
-                        for (0..o_groups_loc) |g| {
-                            switch (lay.wo_a_groups[g]) {
-                                .hi2v6 => |hm| {
-                                    if ((hm.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 or
-                                        (hm.desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0 or
-                                        hm.desc.k_cols != o_grp_in or hm.desc.r_total != o_rank)
-                                    {
-                                        break :blk false;
-                                    }
                                 },
-                                else => break :blk false,
-                            }
-                        }
-                        break :blk true;
-                    })
-                {
-                    try self.quantizeAct(rk, rk.o_va, m_tokens * o_groups_loc, o_grp_in, rk.x_i8_va, rk.x_sc_va);
-                    const wo_a_args = abi.Hix2V5GemvA8Args{
-                        .x_i8_va = rk.x_i8_va,
-                        .x_sc_va = rk.x_sc_va,
-                        .desc_va = lay.wo_a_descs_va,
-                        .router_ids_va = 0,
-                        .out_va = rk.grouped_va,
-                        .m_tokens = m_tokens,
-                        .out_stride = o_rank,
-                        .expert_mod = o_groups_loc,
-                        .x_src_div = 1,
-                        .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags(false, false, util.env.isKirPrefetchEnabled()),
-                    };
-                    try self.sub(rk, rk.k.v6_wo_a_soa_m6.?, .{ o_rank / 16, o_groups_loc, 1 }, .{ 128, 1, 1 }, wo_a_args);
-                } else if (m_tokens == 1) {
-                    for (0..o_groups_loc) |g| {
-                        const grp_in_va = rk.o_va + @as(u64, g) * o_grp_in * 2;
-                        try self.quantizeAct(rk, grp_in_va, 1, o_grp_in, rk.x_i8_va, rk.x_sc_va);
-                        try self.submitMat(
-                            rk,
-                            lay.wo_a_groups[g],
-                            grp_in_va,
-                            rk.x_i8_va,
-                            rk.x_sc_va,
-                            1,
-                            rk.grouped_va + @as(u64, g) * o_rank * 2,
-                        );
-                    }
-                } else if (o_groups_loc == 1) {
-                    try self.quantizeAct(rk, rk.o_va, m_tokens, o_grp_in, rk.x_i8_va, rk.x_sc_va);
-                    try self.submitMat(rk, lay.wo_a_groups[0], rk.o_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.grouped_va);
-                } else {
-                    const row_in_stride = n_heads_loc * head_dim;
-                    const row_out_stride = o_groups_loc * o_rank;
-                    const in_elems = m_tokens * o_grp_in;
-                    const out_elems = m_tokens * o_rank;
-                    const can_strided_in = (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_fwht_quant_i8_strided != null and (o_grp_in & 127) == 0 and rk.w.mc.hi2_rot_in <= 128);
-                    var all_strided_hi2 = can_strided_in and o_groups_loc > 1;
-                    if (all_strided_hi2) {
-                        for (0..o_groups_loc) |g| {
-                            if (lay.wo_a_groups[g] != .hi2v6) {
-                                all_strided_hi2 = false;
-                                break;
                             }
                         }
                     }
-                    if (all_strided_hi2) {
-                        // Batch all o_groups_loc FWHT-128+INT8 quantizations into a single launch (grid.y = o_groups_loc).
-                        try self.sub(rk, rk.k.ds41_fwht_quant_i8_strided.?, .{ m_tokens, o_groups_loc, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41FwhtQuantStridedArgs{
+                    if (wo_a_all_2p) {
+                        try self.sub(rk, mtl.?.fwht_quant_i8_grouped.?, .{ m_tokens * o_groups_loc, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FwhtQuantI8Args{
                             .x_va = rk.o_va,
+                            .inv_col_scale_va = 0,
+                            .experts_desc_va = 0,
+                            .router_ids_va = 0,
                             .out_i8_va = rk.x_i8_va,
                             .out_sc_va = rk.x_sc_va,
-                            .n_rows = m_tokens,
+                            .n_rows = m_tokens * o_groups_loc,
+                            .x_src_div = 1,
+                            .expert_mod = o_groups_loc,
                             .k_cols = o_grp_in,
-                            .src_stride = row_in_stride,
                             .rot_in = rk.w.mc.hi2_rot_in,
+                            .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
+                            .gate_cap = 0.0,
+                            .up_cap = 0.0,
                             .col_off = 0,
                             .seed = rk.w.mc.hi2_col_seed,
                         });
-                        if (lay.wo_a_descs_va != 0 and rk.k.v6_pf_dot4_64x128x64_soa_fast != null and
-                            canBatchWoASoaFast(lay.wo_a_groups[0..o_groups_loc], m_tokens, o_rank, o_grp_in, rk.live_cus))
-                        {
-                            // Single batched BM=64 GEMM across all o_groups_loc groups (blockIdx.z = group).
-                            try self.sub(rk, rk.k.v6_pf_dot4_64x128x64_soa_fast.?, .{ (o_rank + 127) / 128, (m_tokens + 63) / 64, o_groups_loc }, .{ 256, 1, 1 }, abi.Hix2V6GemmA8DualArgs{
-                                .base = abi.Hix2V5GemmA8Args{
-                                    .x_i8_va = rk.x_i8_va,
-                                    .x_sc_va = rk.x_sc_va,
-                                    .sorted_ids_va = 0,
-                                    .cta_info_va = 0,
-                                    .num_ctas_va = 0,
-                                    .descs_va = lay.wo_a_descs_va,
-                                    .out_va = rk.grouped_va,
-                                    .pairs = m_tokens,
-                                    .x_src_div = 1,
-                                    .out_stride = row_out_stride,
-                                    .expert_mod = 0,
-                                    .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
-                                    .split_k = 0,
-                                },
-                                .descs3_va = 0,
-                                .out3_va = 0,
-                            });
+                        const n_kt_wo = o_grp_in / 16;
+                        try self.sub(rk, mtl.?.v6_decode_batch_i8_soa_u4, .{ o_rank / 16, (n_kt_wo + 15) / 16, o_groups_loc }, .{ 128, 1, 1 }, abi.Hix2V6DecodeBatchI8Args{
+                            .desc_va = lay.wo_a_descs_va,
+                            .active_eids_va = 0,
+                            .out_i8_va = rk.w_i8_pf_va,
+                            .r_total = o_rank,
+                            .n_kt = n_kt_wo,
+                            .expert_mod = o_groups_loc,
+                            .u_off = 0,
+                            .u_cnt = o_groups_loc,
+                            ._pad0 = 0,
+                        });
+                        try self.sub(rk, mtl.?.v6_wo_a_pf_nax_64x64_2p.?, .{ (o_rank + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 128, 1, 1 }, abi.Hix2V6MoeTwoPassArgs{
+                            .x_g_i8_va = rk.x_i8_va,
+                            .x_g_sc_va = rk.x_sc_va,
+                            .w_batch_i8_va = rk.w_i8_pf_va,
+                            .desc_va = lay.wo_a_descs_va,
+                            .active_eids_va = 0,
+                            .active_offs_va = 0,
+                            .sorted_pairs_va = 0,
+                            .out_va = rk.grouped_va,
+                            .out_stride = o_groups_loc * o_rank,
+                            .expert_mod = o_groups_loc,
+                            .u_off = m_tokens,
+                            .u_cnt = o_groups_loc,
+                            .out_f32 = 0,
+                            ._pad0 = 0,
+                        });
+                    } else if (wo_a_all_hi2) {
+                        try self.quantizeAct(rk, rk.o_va, m_tokens * o_groups_loc, o_grp_in, rk.x_i8_va, rk.x_sc_va);
+                        const wo_args = abi.Hix2V5GemvA8Args{
+                            .x_i8_va = rk.x_i8_va,
+                            .x_sc_va = rk.x_sc_va,
+                            .desc_va = lay.wo_a_descs_va,
+                            .router_ids_va = 0,
+                            .out_va = rk.grouped_va,
+                            .m_tokens = if (m_tokens == 1) o_groups_loc else m_tokens,
+                            .out_stride = o_rank,
+                            .expert_mod = o_groups_loc,
+                            .x_src_div = 1,
+                            .out_f32 = 0,
+                            .use_slc = 0,
+                        };
+                        if (m_tokens == 1) {
+                            const m1_wo: M1KernelSel = if (wo_a_all_p8 and self.m1_kernel_override != 1)
+                                (if (mtl.?.v6_gemv_a8_dsv41_p8_r4) |m|
+                                    .{ .kd = m, .blk = .{ 128, 1, 1 }, .row_div = 4 }
+                                else
+                                    .{ .kd = mtl.?.v6_gemv_a8_dsv41_soa_u4, .blk = .{ 128, 1, 1 } })
+                            else if (wo_a_all_coal)
+                                .{ .kd = mtl.?.v6_gemv_a8_dsv41_soa_coal.?, .blk = .{ 256, 1, 1 } }
+                            else
+                                self.selectM1Kernel(rk, true);
+                            try self.sub(rk, m1_wo.kd, .{ (o_rank + m1_wo.row_div - 1) / m1_wo.row_div, o_groups_loc, 1 }, m1_wo.blk, wo_args);
+                        } else if (m_tokens <= 8) {
+                            if (wo_a_all_p8 and self.m1_kernel_override != 1 and (o_grp_in & 63) == 0 and (o_rank & 15) == 0 and mtl.?.v6_p8_nax_16x64 != null) {
+                                try self.sub(rk, mtl.?.v6_p8_nax_16x64.?, .{ (o_rank + 63) / 64, 1, @intCast(o_groups_loc) }, .{ 128, 1, 1 }, wo_args);
+                            } else {
+                                try self.sub(rk, mtl.?.v6_wo_a_dsv41_sk16_m8, .{ (o_rank + 15) / 16, o_groups_loc, 1 }, .{ 512, 1, 1 }, wo_args);
+                            }
                         } else {
+                            try self.sub(rk, mtl.?.v6_wo_a_tg_nax_64x64, .{ (o_rank + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 256, 1, 1 }, wo_args);
+                        }
+                    } else if (self.is_metal and lay.wo_a_mxfp != null and rk.mk_opt != null and (n_heads_loc * head_dim) == (o_groups_loc * o_grp_in) and
+                        (if (m_tokens <= 8) rk.mk_opt.?.mxfp8_wo_a_gemv != null else rk.mk_opt.?.mxfp8_wo_a_gemm != null))
+                    {
+                        const wm = lay.wo_a_mxfp.?;
+                        const woa_args = abi.Hix2Ds41Mxfp8WoAArgs{
+                            .a_va = rk.o_va,
+                            .b_q_va = wm.q_va,
+                            .b_scale_va = wm.sc_va,
+                            .c_va = rk.grouped_va,
+                            .m_tokens = m_tokens,
+                            .o_groups = o_groups_loc,
+                            .group_n = wm.group_n,
+                            .group_k = wm.group_k,
+                            .q_stride = wm.q_stride,
+                            .sc_stride = wm.sc_stride,
+                            .scale_mode = wm.scale_mode,
+                            .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
+                        };
+                        if (m_tokens <= 8) {
+                            try self.sub(rk, rk.mk_opt.?.mxfp8_wo_a_gemv.?, .{ (wm.group_n + 3) / 4, o_groups_loc, 1 }, .{ 128, 1, 1 }, woa_args);
+                        } else {
+                            try self.sub(rk, rk.mk_opt.?.mxfp8_wo_a_gemm.?, .{ (wm.group_n + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 128, 1, 1 }, woa_args);
+                        }
+                    } else if (!self.is_metal and m_tokens <= 6 and o_groups_loc > 1 and
+                        @as(u32, m_tokens) * o_groups_loc <= 255 and
+                        (n_heads_loc * head_dim) == (o_groups_loc * o_grp_in) and
+                        (o_rank & 15) == 0 and lay.wo_a_descs_va != 0 and
+                        rk.k.v6_wo_a_soa_m6 != null and
+                        blk: {
                             for (0..o_groups_loc) |g| {
-                                const grp_out_va = rk.grouped_va + @as(u64, g) * o_rank * 2;
-                                const g_x_i8 = rk.x_i8_va + @as(u64, g) * m_tokens * o_grp_in;
-                                const g_x_sc = rk.x_sc_va + @as(u64, g) * m_tokens * 4;
-                                try self.submitMatStrided(rk, lay.wo_a_groups[g], rk.q_idx_va, g_x_i8, g_x_sc, m_tokens, grp_out_va, row_out_stride);
+                                switch (lay.wo_a_groups[g]) {
+                                    .hi2v6 => |hm| {
+                                        if ((hm.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 or
+                                            (hm.desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0 or
+                                            hm.desc.k_cols != o_grp_in or hm.desc.r_total != o_rank)
+                                        {
+                                            break :blk false;
+                                        }
+                                    },
+                                    else => break :blk false,
+                                }
+                            }
+                            break :blk true;
+                        })
+                    {
+                        try self.quantizeAct(rk, rk.o_va, m_tokens * o_groups_loc, o_grp_in, rk.x_i8_va, rk.x_sc_va);
+                        const wo_a_args = abi.Hix2V5GemvA8Args{
+                            .x_i8_va = rk.x_i8_va,
+                            .x_sc_va = rk.x_sc_va,
+                            .desc_va = lay.wo_a_descs_va,
+                            .router_ids_va = 0,
+                            .out_va = rk.grouped_va,
+                            .m_tokens = m_tokens,
+                            .out_stride = o_rank,
+                            .expert_mod = o_groups_loc,
+                            .x_src_div = 1,
+                            .out_f32 = 0,
+                            .use_slc = arch_spec.v5GemvUseSlcFlags(false, false, util.env.isKirPrefetchEnabled()),
+                        };
+                        try self.sub(rk, rk.k.v6_wo_a_soa_m6.?, .{ o_rank / 16, o_groups_loc, 1 }, .{ 128, 1, 1 }, wo_a_args);
+                    } else if (m_tokens == 1) {
+                        for (0..o_groups_loc) |g| {
+                            const grp_in_va = rk.o_va + @as(u64, g) * o_grp_in * 2;
+                            try self.quantizeAct(rk, grp_in_va, 1, o_grp_in, rk.x_i8_va, rk.x_sc_va);
+                            try self.submitMat(
+                                rk,
+                                lay.wo_a_groups[g],
+                                grp_in_va,
+                                rk.x_i8_va,
+                                rk.x_sc_va,
+                                1,
+                                rk.grouped_va + @as(u64, g) * o_rank * 2,
+                            );
+                        }
+                    } else if (o_groups_loc == 1) {
+                        try self.quantizeAct(rk, rk.o_va, m_tokens, o_grp_in, rk.x_i8_va, rk.x_sc_va);
+                        try self.submitMat(rk, lay.wo_a_groups[0], rk.o_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.grouped_va);
+                    } else {
+                        const row_in_stride = n_heads_loc * head_dim;
+                        const row_out_stride = o_groups_loc * o_rank;
+                        const in_elems = m_tokens * o_grp_in;
+                        const out_elems = m_tokens * o_rank;
+                        const can_strided_in = (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_fwht_quant_i8_strided != null and (o_grp_in & 127) == 0 and rk.w.mc.hi2_rot_in <= 128);
+                        var all_strided_hi2 = can_strided_in and o_groups_loc > 1;
+                        if (all_strided_hi2) {
+                            for (0..o_groups_loc) |g| {
+                                if (lay.wo_a_groups[g] != .hi2v6) {
+                                    all_strided_hi2 = false;
+                                    break;
+                                }
                             }
                         }
-                    } else for (0..o_groups_loc) |g| {
-                        const grp_in_va = rk.o_va + @as(u64, g) * o_grp_in * 2;
-                        const grp_out_va = rk.grouped_va + @as(u64, g) * o_rank * 2;
-                        const mat_g = lay.wo_a_groups[g];
-                        const skip_in_copy = can_strided_in and (mat_g == .hi2v6);
-                        const skip_in_copy_trellis = (!self.is_metal and rk.w.quant_mode == .trellismx and mat_g == .i8_blk and
-                            rk.k.trellis_quant_i8_row != null and (o_grp_in & 3) == 0 and (row_in_stride & 3) == 0);
-                        const skip_out_copy = (!self.is_metal and mat_g != .f16_or_bf16);
-                        if (skip_in_copy) {
-                            try self.sub(rk, rk.k.ds41_fwht_quant_i8_strided.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41FwhtQuantStridedArgs{
-                                .x_va = grp_in_va,
+                        if (all_strided_hi2) {
+                            // Batch all o_groups_loc FWHT-128+INT8 quantizations into a single launch (grid.y = o_groups_loc).
+                            try self.sub(rk, rk.k.ds41_fwht_quant_i8_strided.?, .{ m_tokens, o_groups_loc, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41FwhtQuantStridedArgs{
+                                .x_va = rk.o_va,
                                 .out_i8_va = rk.x_i8_va,
                                 .out_sc_va = rk.x_sc_va,
                                 .n_rows = m_tokens,
@@ -8126,226 +8220,602 @@ pub const Runner = struct {
                                 .col_off = 0,
                                 .seed = rk.w.mc.hi2_col_seed,
                             });
-                        } else if (skip_in_copy_trellis) {
-                            try self.quantizeActStrided(rk, grp_in_va, m_tokens, o_grp_in, row_in_stride, rk.x_i8_va, rk.x_sc_va);
-                        } else {
-                            try self.sub(rk, rk.k.strided_copy_2d, .{ (in_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
-                                .src_va = grp_in_va,
-                                .dst_va = rk.q_idx_va,
-                                .m_tokens = m_tokens,
-                                .width = o_grp_in,
-                                .src_stride = row_in_stride,
-                                .dst_stride = o_grp_in,
-                            });
-                            try self.quantizeAct(rk, rk.q_idx_va, m_tokens, o_grp_in, rk.x_i8_va, rk.x_sc_va);
-                        }
-                        if (skip_out_copy) {
-                            try self.submitMatStrided(rk, mat_g, rk.q_idx_va, rk.x_i8_va, rk.x_sc_va, m_tokens, grp_out_va, row_out_stride);
-                        } else {
-                            try self.submitMat(rk, mat_g, rk.q_idx_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.norm_out_va);
-                            try self.sub(rk, rk.k.strided_copy_2d, .{ (out_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
-                                .src_va = rk.norm_out_va,
-                                .dst_va = grp_out_va,
-                                .m_tokens = m_tokens,
-                                .width = o_rank,
-                                .src_stride = o_rank,
-                                .dst_stride = row_out_stride,
-                            });
+                            if (lay.wo_a_descs_va != 0 and rk.k.v6_pf_dot4_64x128x64_soa_fast != null and
+                                canBatchWoASoaFast(lay.wo_a_groups[0..o_groups_loc], m_tokens, o_rank, o_grp_in, rk.live_cus))
+                            {
+                                // Single batched BM=64 GEMM across all o_groups_loc groups (blockIdx.z = group).
+                                try self.sub(rk, rk.k.v6_pf_dot4_64x128x64_soa_fast.?, .{ (o_rank + 127) / 128, (m_tokens + 63) / 64, o_groups_loc }, .{ 256, 1, 1 }, abi.Hix2V6GemmA8DualArgs{
+                                    .base = abi.Hix2V5GemmA8Args{
+                                        .x_i8_va = rk.x_i8_va,
+                                        .x_sc_va = rk.x_sc_va,
+                                        .sorted_ids_va = 0,
+                                        .cta_info_va = 0,
+                                        .num_ctas_va = 0,
+                                        .descs_va = lay.wo_a_descs_va,
+                                        .out_va = rk.grouped_va,
+                                        .pairs = m_tokens,
+                                        .x_src_div = 1,
+                                        .out_stride = row_out_stride,
+                                        .expert_mod = 0,
+                                        .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
+                                        .split_k = 0,
+                                    },
+                                    .descs3_va = 0,
+                                    .out3_va = 0,
+                                });
+                            } else {
+                                for (0..o_groups_loc) |g| {
+                                    const grp_out_va = rk.grouped_va + @as(u64, g) * o_rank * 2;
+                                    const g_x_i8 = rk.x_i8_va + @as(u64, g) * m_tokens * o_grp_in;
+                                    const g_x_sc = rk.x_sc_va + @as(u64, g) * m_tokens * 4;
+                                    try self.submitMatStrided(rk, lay.wo_a_groups[g], rk.q_idx_va, g_x_i8, g_x_sc, m_tokens, grp_out_va, row_out_stride);
+                                }
+                            }
+                        } else for (0..o_groups_loc) |g| {
+                            const grp_in_va = rk.o_va + @as(u64, g) * o_grp_in * 2;
+                            const grp_out_va = rk.grouped_va + @as(u64, g) * o_rank * 2;
+                            const mat_g = lay.wo_a_groups[g];
+                            const skip_in_copy = can_strided_in and (mat_g == .hi2v6);
+                            const skip_in_copy_trellis = (!self.is_metal and rk.w.quant_mode == .trellismx and mat_g == .i8_blk and
+                                rk.k.trellis_quant_i8_row != null and (o_grp_in & 3) == 0 and (row_in_stride & 3) == 0);
+                            const skip_out_copy = (!self.is_metal and mat_g != .f16_or_bf16);
+                            if (skip_in_copy) {
+                                try self.sub(rk, rk.k.ds41_fwht_quant_i8_strided.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41FwhtQuantStridedArgs{
+                                    .x_va = grp_in_va,
+                                    .out_i8_va = rk.x_i8_va,
+                                    .out_sc_va = rk.x_sc_va,
+                                    .n_rows = m_tokens,
+                                    .k_cols = o_grp_in,
+                                    .src_stride = row_in_stride,
+                                    .rot_in = rk.w.mc.hi2_rot_in,
+                                    .col_off = 0,
+                                    .seed = rk.w.mc.hi2_col_seed,
+                                });
+                            } else if (skip_in_copy_trellis) {
+                                try self.quantizeActStrided(rk, grp_in_va, m_tokens, o_grp_in, row_in_stride, rk.x_i8_va, rk.x_sc_va);
+                            } else {
+                                try self.sub(rk, rk.k.strided_copy_2d, .{ (in_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                                    .src_va = grp_in_va,
+                                    .dst_va = rk.q_idx_va,
+                                    .m_tokens = m_tokens,
+                                    .width = o_grp_in,
+                                    .src_stride = row_in_stride,
+                                    .dst_stride = o_grp_in,
+                                });
+                                try self.quantizeAct(rk, rk.q_idx_va, m_tokens, o_grp_in, rk.x_i8_va, rk.x_sc_va);
+                            }
+                            if (skip_out_copy) {
+                                try self.submitMatStrided(rk, mat_g, rk.q_idx_va, rk.x_i8_va, rk.x_sc_va, m_tokens, grp_out_va, row_out_stride);
+                            } else {
+                                try self.submitMat(rk, mat_g, rk.q_idx_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.norm_out_va);
+                                try self.sub(rk, rk.k.strided_copy_2d, .{ (out_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                                    .src_va = rk.norm_out_va,
+                                    .dst_va = grp_out_va,
+                                    .m_tokens = m_tokens,
+                                    .width = o_rank,
+                                    .src_stride = o_rank,
+                                    .dst_stride = row_out_stride,
+                                });
+                            }
                         }
                     }
+                    const o_tot = o_groups_loc * o_rank;
+                    try self.quantizeActWithOff(rk, rk.grouped_va, m_tokens, o_tot, lay.wo_b.colOff(), rk.x_i8_va, rk.x_sc_va);
+                    try self.submitMat(rk, lay.wo_b, rk.grouped_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.delta_va);
                 }
-                const o_tot = o_groups_loc * o_rank;
-                try self.quantizeActWithOff(rk, rk.grouped_va, m_tokens, o_tot, lay.wo_b.colOff(), rk.x_i8_va, rk.x_sc_va);
-                try self.submitMat(rk, lay.wo_b, rk.grouped_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.delta_va);
-            }
 
-            if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph, use_gpu_ts, &ts_len);
-            const steer_attn_active = steer_ctx.wantsAttnHook(&self.steer, &self.act_prog, li);
-            var attn_ar_mhc_fused = false;
-            if (self.ranks.len > 1) {
-                if (!steer_attn_active) {
-                    attn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph, use_gpu_ts, &ts_len);
+                const steer_attn_active = steer_ctx.wantsAttnHook(&self.steer, &self.act_prog, li);
+                var attn_ar_mhc_fused = false;
+                if (self.ranks.len > 1) {
+                    if (!steer_attn_active) {
+                        attn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                    }
+                    if (!attn_ar_mhc_fused) {
+                        try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                    }
                 }
-                if (!attn_ar_mhc_fused) {
-                    try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                if (steer_attn_active) {
+                    try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .attn_sub_out, li, m_tokens);
                 }
-            }
-            if (steer_attn_active) {
-                try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .attn_sub_out, li, m_tokens);
-            }
-            if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph, use_gpu_ts, &ts_len);
 
-            const shard_mhc_ffn = shouldShardMhcGates(
-                self.is_metal,
-                self.ranks.len,
-                self.tp_group != null,
-                parity_graph != null,
-                m_tokens,
-                self.ranks[0].mhc_gates_shard_va != 0,
-            );
-            if (shard_mhc_ffn) {
-                try self.submitShardedMhcGates(
-                    li,
-                    true,
-                    !attn_ar_mhc_fused,
-                    cur_gates_vas[0..self.ranks.len],
-                    cur_prev_gates_vas[0..self.ranks.len],
+                const shard_mhc_ffn = shouldShardMhcGates(
+                    self.is_metal,
+                    self.ranks.len,
+                    self.tp_group != null,
+                    parity_graph != null,
                     m_tokens,
-                    hc,
-                    h,
-                    eps,
-                    res_f32,
-                    mc.hc_sinkhorn_iters,
-                    mc.hc_eps,
+                    self.ranks[0].mhc_gates_shard_va != 0,
                 );
-            }
+                if (shard_mhc_ffn) {
+                    try self.submitShardedMhcGates(
+                        li,
+                        true,
+                        !attn_ar_mhc_fused,
+                        cur_gates_vas[0..self.ranks.len],
+                        cur_prev_gates_vas[0..self.ranks.len],
+                        m_tokens,
+                        hc,
+                        h,
+                        eps,
+                        res_f32,
+                        mc.hc_sinkhorn_iters,
+                        mc.hc_eps,
+                    );
+                }
 
-            var staged_banks: [abi.HIX2_TP_MAX_WORLD]?fitq2_experts.Bank = @splat(null);
-            const pairs = m_tokens * tk;
-            for (self.ranks, 0..) |*rk, ri| {
-                // 6. FFN Delayed mHC + router + shared expert
-                const lay = &rk.w.layers[li];
-                const plan = rk.w.tp_plan;
-                const sh_inter_loc = plan.shared_inter_local;
-                const mtl = rk.k.metal;
-                const cur_gates_va = cur_gates_vas[ri];
-                const cur_prev_gates_va = cur_prev_gates_vas[ri];
+                for (self.ranks, 0..) |*rk, ri| {
+                    // 6. FFN Delayed mHC + router + shared expert
+                    const lay = &rk.w.layers[li];
+                    const plan = rk.w.tp_plan;
+                    const sh_inter_loc = plan.shared_inter_local;
+                    const mtl = rk.k.metal;
+                    const cur_gates_va = cur_gates_vas[ri];
+                    const cur_prev_gates_va = cur_prev_gates_vas[ri];
 
-                const use_ffn_p1_r25 = (mtl != null and m_tokens <= 8 and mtl.?.mhc_gates_p1_r25 != null);
-                const ffn_need_norm_i8 = (rk.w.quant_mode == .hi2_v6);
-                const trellis_ffn_norm_k: ?hal.KernelDesc = if (!self.is_metal and rk.w.quant_mode == .trellismx) rk.k.trellis_rmsnorm_quant_i8_row else null;
-                const ffn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else if (trellis_ffn_norm_k != null) trellis_ffn_norm_k else rk.k.ds41_rmsnorm_fwht_i8;
-                const ffn_fused_norm = (ffn_fused_norm_k != null and (ffn_need_norm_i8 or trellis_ffn_norm_k != null) and res_f32 != 0 and (trellis_ffn_norm_k != null or rk.w.mc.hi2_rot_in <= 128) and (h & 127) == 0 and h <= 5120);
-                const use_router_i8_now = (!self.is_metal and m_tokens >= 32 and self.router_i8_mode != .off and
-                    rk.k.router_quant_x_i8 != null and rk.k.router_gemm_i8 != null and
-                    lay.gate_i8_va != 0 and lay.gate_sc_va != 0 and rk.router_x_i8_va != 0);
-                const ffn_fuse_router_i8 = ffn_fused_norm and trellis_ffn_norm_k == null and use_router_i8_now and (rk.k.ds41_rmsnorm_fwht_router_i8 != null);
-                const ffn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
-                const ffn_mhc_sub_cap: u32 = if (mtl != null) m_tokens else deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
-                var ffn_m0: u32 = 0;
-                while (ffn_m0 < m_tokens) : (ffn_m0 += ffn_mhc_sub_cap) {
-                    const sm: u32 = @min(ffn_mhc_sub_cap, m_tokens - ffn_m0);
-                    const sub_res_va = rk.res_va + @as(u64, ffn_m0) * hc * h * ffn_res_eb;
-                    const sub_delta_va = rk.delta_va + @as(u64, ffn_m0) * h * 2;
-                    const sub_gates_va = cur_gates_va + @as(u64, ffn_m0) * 24 * 4;
-                    const sub_prev_gates_va = cur_prev_gates_va + @as(u64, ffn_m0) * 24 * 4;
-                    const sub_layer_in_va = rk.layer_in_va + @as(u64, ffn_m0) * h * ffn_res_eb;
-                    const sub_norm_va = rk.norm_out_va + @as(u64, ffn_m0) * h * 2;
-                    const sub_x_i8_va = rk.x_i8_va + @as(u64, ffn_m0) * h;
-                    const sub_x_sc_va = rk.x_sc_va + @as(u64, ffn_m0) * 4;
+                    const use_ffn_p1_r25 = (mtl != null and m_tokens <= 8 and mtl.?.mhc_gates_p1_r25 != null);
+                    const ffn_need_norm_i8 = (rk.w.quant_mode == .hi2_v6);
+                    const trellis_ffn_norm_k: ?hal.KernelDesc = if (!self.is_metal and rk.w.quant_mode == .trellismx) rk.k.trellis_rmsnorm_quant_i8_row else null;
+                    const ffn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else if (trellis_ffn_norm_k != null) trellis_ffn_norm_k else rk.k.ds41_rmsnorm_fwht_i8;
+                    const ffn_fused_norm = (ffn_fused_norm_k != null and (ffn_need_norm_i8 or trellis_ffn_norm_k != null) and res_f32 != 0 and (trellis_ffn_norm_k != null or rk.w.mc.hi2_rot_in <= 128) and (h & 127) == 0 and h <= 5120);
+                    const use_router_i8_now = (!self.is_metal and m_tokens >= 32 and self.router_i8_mode != .off and
+                        rk.k.router_quant_x_i8 != null and rk.k.router_gemm_i8 != null and
+                        lay.gate_i8_va != 0 and lay.gate_sc_va != 0 and rk.router_x_i8_va != 0);
+                    const ffn_fuse_router_i8 = ffn_fused_norm and trellis_ffn_norm_k == null and use_router_i8_now and (rk.k.ds41_rmsnorm_fwht_router_i8 != null);
+                    const ffn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
+                    const ffn_mhc_sub_cap: u32 = if (mtl != null) m_tokens else deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
+                    var ffn_m0: u32 = 0;
+                    while (ffn_m0 < m_tokens) : (ffn_m0 += ffn_mhc_sub_cap) {
+                        const sm: u32 = @min(ffn_mhc_sub_cap, m_tokens - ffn_m0);
+                        const sub_res_va = rk.res_va + @as(u64, ffn_m0) * hc * h * ffn_res_eb;
+                        const sub_delta_va = rk.delta_va + @as(u64, ffn_m0) * h * 2;
+                        const sub_gates_va = cur_gates_va + @as(u64, ffn_m0) * 24 * 4;
+                        const sub_prev_gates_va = cur_prev_gates_va + @as(u64, ffn_m0) * 24 * 4;
+                        const sub_layer_in_va = rk.layer_in_va + @as(u64, ffn_m0) * h * ffn_res_eb;
+                        const sub_norm_va = rk.norm_out_va + @as(u64, ffn_m0) * h * 2;
+                        const sub_x_i8_va = rk.x_i8_va + @as(u64, ffn_m0) * h;
+                        const sub_x_sc_va = rk.x_sc_va + @as(u64, ffn_m0) * 4;
 
-                    if (!attn_ar_mhc_fused and !shard_mhc_ffn) {
-                        try self.sub(rk, rk.k.mhc_combine, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                        if (!attn_ar_mhc_fused and !shard_mhc_ffn) {
+                            try self.sub(rk, rk.k.mhc_combine, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                                .res_va = sub_res_va,
+                                .delta_va = sub_delta_va,
+                                .gates_va = sub_gates_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .res_is_f32 = res_f32,
+                                .pad0 = 0,
+                            });
+                        }
+
+                        const ffn_mhc_args = abi.Hix2Ds41MhcGatesSplitArgs{
                             .res_va = sub_res_va,
-                            .delta_va = sub_delta_va,
-                            .gates_va = sub_gates_va,
+                            .fn_va = lay.hc_ffn.fn_va,
+                            .base_va = lay.hc_ffn.base_va,
+                            .scale_va = lay.hc_ffn.scale_va,
+                            .part_va = rk.mhc_part_va,
+                            .out_gates_va = sub_prev_gates_va,
                             .m_tokens = sm,
                             .hidden = h,
+                            .n_chunks = if (use_ffn_p1_r25) 8 else 64,
+                            .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                            .hc_eps = mc.hc_eps,
+                            .rms_eps = eps,
                             .res_is_f32 = res_f32,
                             .pad0 = 0,
+                        };
+                        const ffn_p1_pre_mix = (!shard_mhc_ffn and !ffn_fused_norm and !use_ffn_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
+                        if (!shard_mhc_ffn) {
+                            if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
+                                try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
+                                try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, ffn_mhc_args);
+                            } else if (use_ffn_p1_r25) {
+                                try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, ffn_mhc_args);
+                                try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
+                            } else if (ffn_p1_pre_mix) {
+                                try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
+                                    .res_va = sub_res_va,
+                                    .fn_va = lay.hc_ffn.fn_va,
+                                    .base_va = lay.hc_ffn.base_va,
+                                    .scale_va = lay.hc_ffn.scale_va,
+                                    .part_va = rk.mhc_part_va,
+                                    .out_gates_va = sub_prev_gates_va,
+                                    .prev_gates_va = sub_gates_va,
+                                    .out_va = sub_layer_in_va,
+                                    .m_tokens = sm,
+                                    .hidden = h,
+                                    .n_chunks = 64,
+                                    .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                                    .hc_eps = mc.hc_eps,
+                                    .rms_eps = eps,
+                                    .has_prev = 1,
+                                    .io_flags = if (res_f32 != 0) 3 else 0,
+                                });
+                                try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
+                            } else {
+                                try self.submitMhcGatesP1AndP2(rk, sm, ffn_mhc_args);
+                            }
+                        }
+                        if (ffn_fuse_router_i8) {
+                            try self.sub(rk, rk.k.ds41_rmsnorm_fwht_router_i8.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtRouterArgs{
+                                .x_va = sub_res_va,
+                                .w_va = lay.ffn_norm_va,
+                                .out_f16_va = if (rk.w.has_offloaded_moe) sub_norm_va else 0,
+                                .out_i8_va = sub_x_i8_va,
+                                .out_sc_va = sub_x_sc_va,
+                                .out_router_i8_va = rk.router_x_i8_va + @as(u64, ffn_m0) * h,
+                                .out_router_sc_va = rk.router_x_sc_va + @as(u64, ffn_m0) * 4,
+                                .prev_gates_va = sub_gates_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .in_stride = 4 * h,
+                                .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
+                                .in_is_f32 = 2,
+                                .rot_in = rk.w.mc.hi2_rot_in,
+                                .col_off = 0,
+                                .seed = rk.w.mc.hi2_col_seed,
+                                .eps = eps,
+                                .has_prev = 1,
+                            });
+                        } else if (ffn_fused_norm) {
+                            try self.sub(rk, ffn_fused_norm_k.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                                .x_va = sub_res_va,
+                                .w_va = lay.ffn_norm_va,
+                                .out_f16_va = sub_norm_va,
+                                .out_i8_va = sub_x_i8_va,
+                                .out_sc_va = sub_x_sc_va,
+                                .prev_gates_va = sub_gates_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .in_stride = 4 * h,
+                                .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
+                                .in_is_f32 = 2,
+                                .rot_in = if (trellis_ffn_norm_k != null) 0 else rk.w.mc.hi2_rot_in,
+                                .col_off = 0,
+                                .seed = if (trellis_ffn_norm_k != null) 0 else rk.w.mc.hi2_col_seed,
+                                .eps = eps,
+                                .has_prev = 1,
+                            });
+                        } else {
+                            if (!ffn_p1_pre_mix) {
+                                try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                                    .res_va = sub_res_va,
+                                    .prev_gates_va = sub_gates_va,
+                                    .out_va = sub_layer_in_va,
+                                    .m_tokens = sm,
+                                    .hidden = h,
+                                    .has_prev = 1,
+                                    .io_flags = if (res_f32 != 0) 3 else 0,
+                                });
+                            }
+                            try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                                .x_va = sub_layer_in_va,
+                                .w_va = lay.ffn_norm_va,
+                                .out_va = sub_norm_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .in_stride = h,
+                                .out_stride = h,
+                                .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
+                                .in_is_f32 = res_f32,
+                                .out_is_f32 = 0,
+                                .eps = eps,
+                            });
+                            try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
+                        }
+                    }
+                    const sh_w1 = lay.shared_w1;
+                    const sh_w3 = lay.shared_w3;
+
+                    const rt_args = abi.Hix2Ds41RouterSplitArgs{
+                        .x_va = rk.norm_out_va,
+                        .gate_w_va = lay.gate_w_va,
+                        .gate_bias_va = lay.gate_bias_va,
+                        .scores_va = rk.router_sc_va,
+                        .choices_va = rk.router_ch_va,
+                        .out_eids_va = rk.eids_va,
+                        .out_weights_va = rk.eweights_va,
+                        .m_tokens = m_tokens,
+                        .hidden = h,
+                        .n_experts = ne,
+                        .top_k = tk,
+                        .w_is_bf16 = @intFromBool(lay.gate_w_is_bf16),
+                        .scoring_sqrtsoftplus = @intFromBool(mc.scoring_func_sqrtsoftplus),
+                        .norm_topk_prob = @intFromBool(mc.norm_topk_prob),
+                        .routed_scaling_factor = mc.routed_scaling_factor,
+                    };
+                    if (mtl != null and m_tokens >= 64 and mtl.?.router_pf_nax != null and mtl.?.router_p2_raw != null) {
+                        try self.sub(rk, mtl.?.router_pf_nax.?, .{ (ne + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, rt_args);
+                        try self.sub(rk, mtl.?.router_p2_raw.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
+                    } else if (use_router_i8_now) {
+                        const reuse_trellis_x_i8 = (rk.w.quant_mode == .trellismx);
+                        if (!ffn_fuse_router_i8 and !reuse_trellis_x_i8) {
+                            try self.sub(rk, rk.k.router_quant_x_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                                .x_va = rk.norm_out_va,
+                                .w_va = 0,
+                                .out_f16_va = 0,
+                                .out_i8_va = rk.router_x_i8_va,
+                                .out_sc_va = rk.router_x_sc_va,
+                                .prev_gates_va = 0,
+                                .m_tokens = m_tokens,
+                                .hidden = h,
+                                .in_stride = h,
+                                .w_is_bf16 = 0,
+                                .in_is_f32 = 0,
+                                .rot_in = 0,
+                                .col_off = 0,
+                                .seed = 0,
+                                .eps = 0.0,
+                                .has_prev = 0,
+                            });
+                        }
+                        try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
+                            .x_i8_va = if (reuse_trellis_x_i8) rk.x_i8_va else rk.router_x_i8_va,
+                            .x_sc_va = if (reuse_trellis_x_i8) rk.x_sc_va else rk.router_x_sc_va,
+                            .gate_i8_va = lay.gate_i8_va,
+                            .gate_sc_va = lay.gate_sc_va,
+                            .gate_bias_va = lay.gate_bias_va,
+                            .scores_va = rk.router_sc_va,
+                            .choices_va = rk.router_ch_va,
+                            .m_tokens = m_tokens,
+                            .hidden = h,
+                            .n_experts = ne,
+                            .scoring_sqrtsoftplus = @intFromBool(mc.scoring_func_sqrtsoftplus),
+                            .pad0 = 0,
+                            .pad1 = 0,
                         });
+                        try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
+                    } else if (!self.is_metal and m_tokens >= 128 and rk.k.router_gemm_bf16 != null) {
+                        try self.sub(rk, rk.k.router_gemm_bf16.?, .{ (ne + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, rt_args);
+                        try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
+                    } else {
+                        try self.sub(rk, rk.k.router_p1, .{ (ne + 7) / 8, m_tokens, 1 }, .{ 256, 1, 1 }, rt_args);
+                        try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
                     }
 
-                    const ffn_mhc_args = abi.Hix2Ds41MhcGatesSplitArgs{
-                        .res_va = sub_res_va,
-                        .fn_va = lay.hc_ffn.fn_va,
-                        .base_va = lay.hc_ffn.base_va,
-                        .scale_va = lay.hc_ffn.scale_va,
-                        .part_va = rk.mhc_part_va,
-                        .out_gates_va = sub_prev_gates_va,
-                        .m_tokens = sm,
-                        .hidden = h,
-                        .n_chunks = if (use_ffn_p1_r25) 8 else 64,
-                        .sinkhorn_iters = mc.hc_sinkhorn_iters,
-                        .hc_eps = mc.hc_eps,
-                        .rms_eps = eps,
-                        .res_is_f32 = res_f32,
-                        .pad0 = 0,
-                    };
-                    const ffn_p1_pre_mix = (!shard_mhc_ffn and !ffn_fused_norm and !use_ffn_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
-                    if (!shard_mhc_ffn) {
-                        if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
-                            try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
-                            try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, ffn_mhc_args);
-                        } else if (use_ffn_p1_r25) {
-                            try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, ffn_mhc_args);
-                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
-                        } else if (ffn_p1_pre_mix) {
-                            try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
-                                .res_va = sub_res_va,
-                                .fn_va = lay.hc_ffn.fn_va,
-                                .base_va = lay.hc_ffn.base_va,
-                                .scale_va = lay.hc_ffn.scale_va,
-                                .part_va = rk.mhc_part_va,
-                                .out_gates_va = sub_prev_gates_va,
-                                .prev_gates_va = sub_gates_va,
-                                .out_va = sub_layer_in_va,
-                                .m_tokens = sm,
-                                .hidden = h,
-                                .n_chunks = 64,
-                                .sinkhorn_iters = mc.hc_sinkhorn_iters,
-                                .hc_eps = mc.hc_eps,
-                                .rms_eps = eps,
-                                .has_prev = 1,
-                                .io_flags = if (res_f32 != 0) 3 else 0,
-                            });
-                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
-                        } else {
-                            try self.submitMhcGatesP1AndP2(rk, sm, ffn_mhc_args);
+                    if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 8 and
+                        pairs <= fitq2_experts.DecodeStage.max_pairs and lay.experts == .fitq2)
+                    {
+                        const bank = lay.experts.fitq2;
+                        if (rk.fitq2_stage_overlap) |overlap| {
+                            if (bank.cold_pages_va != 0) {
+                                if (rk.w.fitq2_pager.?.idlePrefillBank()) |loan| {
+                                    const routes_va = if (bank.ep_world > 1)
+                                        try self.filterExpertParallelRoutes(rk, pairs, ne, bank.ep_rank, bank.ep_world)
+                                    else
+                                        rk.eids_va;
+                                    staged_banks[ri] = try overlap.begin(self.device, rk.q, li, rk.fitq2_decode_stage.?, bank, loan, routes_va, pairs);
+                                }
+                            }
                         }
                     }
-                    if (ffn_fuse_router_i8) {
-                        try self.sub(rk, rk.k.ds41_rmsnorm_fwht_router_i8.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtRouterArgs{
-                            .x_va = sub_res_va,
-                            .w_va = lay.ffn_norm_va,
-                            .out_f16_va = if (rk.w.has_offloaded_moe) sub_norm_va else 0,
-                            .out_i8_va = sub_x_i8_va,
-                            .out_sc_va = sub_x_sc_va,
-                            .out_router_i8_va = rk.router_x_i8_va + @as(u64, ffn_m0) * h,
-                            .out_router_sc_va = rk.router_x_sc_va + @as(u64, ffn_m0) * 4,
-                            .prev_gates_va = sub_gates_va,
-                            .m_tokens = sm,
-                            .hidden = h,
-                            .in_stride = 4 * h,
-                            .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
-                            .in_is_f32 = 2,
-                            .rot_in = rk.w.mc.hi2_rot_in,
-                            .col_off = 0,
-                            .seed = rk.w.mc.hi2_col_seed,
-                            .eps = eps,
-                            .has_prev = 1,
-                        });
-                    } else if (ffn_fused_norm) {
-                        try self.sub(rk, ffn_fused_norm_k.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
-                            .x_va = sub_res_va,
-                            .w_va = lay.ffn_norm_va,
-                            .out_f16_va = sub_norm_va,
-                            .out_i8_va = sub_x_i8_va,
-                            .out_sc_va = sub_x_sc_va,
-                            .prev_gates_va = sub_gates_va,
-                            .m_tokens = sm,
-                            .hidden = h,
-                            .in_stride = 4 * h,
-                            .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
-                            .in_is_f32 = 2,
-                            .rot_in = if (trellis_ffn_norm_k != null) 0 else rk.w.mc.hi2_rot_in,
-                            .col_off = 0,
-                            .seed = if (trellis_ffn_norm_k != null) 0 else rk.w.mc.hi2_col_seed,
-                            .eps = eps,
-                            .has_prev = 1,
-                        });
-                    } else {
-                        if (!ffn_p1_pre_mix) {
-                            try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
-                                .res_va = sub_res_va,
-                                .prev_gates_va = sub_gates_va,
-                                .out_va = sub_layer_in_va,
-                                .m_tokens = sm,
-                                .hidden = h,
-                                .has_prev = 1,
-                                .io_flags = if (res_f32 != 0) 3 else 0,
+                    if (plan.shared_active and span_mode == .full) {
+                        const sw1 = sh_w1.?;
+                        const sw3 = sh_w3.?;
+                        const sw2 = lay.shared_w2.?;
+                        if (self.is_metal and rk.mk_opt != null and sw1 == .mxfp8 and sw3 == .mxfp8 and
+                            sw1.mxfp8.scale_mode == abi.HIX2_MXFP_SCALE_UE8M0_32 and sw3.mxfp8.scale_mode == abi.HIX2_MXFP_SCALE_UE8M0_32 and
+                            mtp_mod.canUseMxfp8W13Swiglu(&rk.mk_opt.?, sw1.mxfp8.toMtpMat(false), sw3.mxfp8.toMtpMat(false), m_tokens, rk.norm_out_va))
+                        {
+                            const mk_p = &rk.mk_opt.?;
+                            const m1w = sw1.mxfp8.toMtpMat(false);
+                            const m3w = sw3.mxfp8.toMtpMat(false);
+                            const sw_k = if (m_tokens == 1) mk_p.mxfp8_w13_swiglu_m8_w1.? else mk_p.mxfp8_w13_swiglu_m8.?;
+                            const sw_gx: u32 = if (m_tokens == 1) sh_inter_loc else (sh_inter_loc + 3) / 4;
+                            const sw_bx: u32 = if (m_tokens == 1) 32 else 128;
+                            try self.sub(rk, sw_k, .{ sw_gx, 1, 1 }, .{ sw_bx, 1, 1 }, mtp_mod.buildMxfp8W13SwigluArgs(m1w, m3w, rk.norm_out_va, m_tokens, rk.gate_buf_va, mc.swiglu_limit));
+                            try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
+                        } else if (mtl != null and rk.w.quant_mode == .hi2_v6 and m_tokens == 1 and !lay.shared_w13_has_cb3 and lay.shared_w13_descs_va != 0) {
+                            const sh_args = abi.Hix2V5GemvA8Args{
+                                .x_i8_va = rk.x_i8_va,
+                                .x_sc_va = rk.x_sc_va,
+                                .desc_va = lay.shared_w13_descs_va,
+                                .router_ids_va = 0,
+                                .out_va = rk.gate_buf_va,
+                                .m_tokens = 2,
+                                .out_stride = sh_inter_loc,
+                                .expert_mod = 2,
+                                .x_src_div = 2,
+                                .out_f32 = 0,
+                                .use_slc = 0,
+                            };
+                            const sh_both_p8 = sw1 == .hi2v6 and sw3 == .hi2v6 and
+                                (sw1.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
+                                (sw3.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
+                                sw1.hi2v6.desc.uniform_cid == 23 and sw3.hi2v6.desc.uniform_cid == 23 and
+                                sw1.hi2v6.desc.blk_k == 0 and sw3.hi2v6.desc.blk_k == 0;
+                            const sh_both_coal = sw1 == .hi2v6 and sw3 == .hi2v6 and
+                                self.isSoaCoalDesc(sw1.hi2v6.desc) and self.isSoaCoalDesc(sw3.hi2v6.desc);
+                            const m1_sh = if (sh_both_p8)
+                                self.selectM1KernelForDesc(rk, sw1.hi2v6.desc, true)
+                            else if (sh_both_coal and mtl.?.v6_gemv_a8_dsv41_soa_coal != null)
+                                M1KernelSel{ .kd = mtl.?.v6_gemv_a8_dsv41_soa_coal.?, .blk = .{ 256, 1, 1 } }
+                            else
+                                self.selectM1Kernel(rk, !lay.shared_w13_has_cb3);
+                            try self.sub(rk, m1_sh.kd, .{ (sh_inter_loc + m1_sh.row_div - 1) / m1_sh.row_div, 2, 1 }, m1_sh.blk, sh_args);
+                            try self.sub(rk, rk.k.clamped_swiglu, .{ (m_tokens * sh_inter_loc + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
+                                .gate_va = rk.gate_buf_va,
+                                .up_va = rk.gate_buf_va + @as(u64, m_tokens) * sh_inter_loc * 2,
+                                .out_va = rk.gate_buf_va,
+                                .n_rows = m_tokens,
+                                .inter_dim = sh_inter_loc,
+                                .in_stride = sh_inter_loc,
+                                .out_stride = sh_inter_loc,
+                                .limit = mc.swiglu_limit,
+                                .pad0 = 0,
                             });
+                            if (sw2 == .i8_blk and sw2.i8_blk.orig_cols != 0) {
+                                try self.quantizeActPadded(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, 0, sw2.i8_blk.cols, rk.x_i8_alt_va, rk.x_sc_alt_va);
+                            } else {
+                                try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                            }
+                            try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
+                        } else if (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_clamped_swiglu_fwht_i8 != null and (sh_inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                            try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
+                            try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
+                            if (sh_inter_loc <= 512 and rk.k.ds41_clamped_swiglu_fwht_i8_w32 != null) {
+                                try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_w32.?, .{ (m_tokens + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
+                                    .gate_va = rk.gate_buf_va,
+                                    .up_va = rk.up_buf_va,
+                                    .out_i8_va = rk.x_i8_alt_va,
+                                    .out_sc_va = rk.x_sc_alt_va,
+                                    .n_rows = m_tokens,
+                                    .inter_dim = sh_inter_loc,
+                                    .in_stride = sh_inter_loc,
+                                    .rot_in = rk.w.mc.hi2_rot_in,
+                                    .col_off = sw2.colOff(),
+                                    .seed = rk.w.mc.hi2_col_seed,
+                                    .limit = mc.swiglu_limit,
+                                    .pad0 = 0,
+                                });
+                            } else if (rk.k.ds41_clamped_swiglu_fwht_i8_cta != null) {
+                                try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_cta.?, .{ m_tokens, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
+                                    .gate_va = rk.gate_buf_va,
+                                    .up_va = rk.up_buf_va,
+                                    .out_i8_va = rk.x_i8_alt_va,
+                                    .out_sc_va = rk.x_sc_alt_va,
+                                    .sorted_ids_va = 0,
+                                    .cta_info_va = 0,
+                                    .num_ctas_va = 0,
+                                    .n_rows = m_tokens,
+                                    .inter_dim = sh_inter_loc,
+                                    .in_stride = sh_inter_loc,
+                                    .rot_in = rk.w.mc.hi2_rot_in,
+                                    .col_off = sw2.colOff(),
+                                    .seed = rk.w.mc.hi2_col_seed,
+                                    .limit = mc.swiglu_limit,
+                                    .pad0 = 0,
+                                    .w2_descs_va = 0,
+                                    .expert_mod = 0,
+                                    .pad1 = 0,
+                                });
+                            } else {
+                                try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
+                                    .gate_va = rk.gate_buf_va,
+                                    .up_va = rk.up_buf_va,
+                                    .out_i8_va = rk.x_i8_alt_va,
+                                    .out_sc_va = rk.x_sc_alt_va,
+                                    .n_rows = m_tokens,
+                                    .inter_dim = sh_inter_loc,
+                                    .in_stride = sh_inter_loc,
+                                    .rot_in = rk.w.mc.hi2_rot_in,
+                                    .col_off = sw2.colOff(),
+                                    .seed = rk.w.mc.hi2_col_seed,
+                                    .limit = mc.swiglu_limit,
+                                    .pad0 = 0,
+                                });
+                            }
+                            try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
+                        } else if (!self.is_metal and rk.w.quant_mode == .trellismx and rk.k.trellis_clamped_swiglu_quant_i8_row != null and sw2 == .i8_blk) {
+                            try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
+                            try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
+                            try self.sub(rk, rk.k.trellis_clamped_swiglu_quant_i8_row.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
+                                .gate_va = rk.gate_buf_va,
+                                .up_va = rk.up_buf_va,
+                                .out_i8_va = rk.x_i8_alt_va,
+                                .out_sc_va = rk.x_sc_alt_va,
+                                .n_rows = m_tokens,
+                                .inter_dim = sh_inter_loc,
+                                .in_stride = sh_inter_loc,
+                                .rot_in = 0,
+                                .col_off = if (sw2.i8_blk.orig_cols != 0) sw2.i8_blk.cols else 0,
+                                .seed = 0,
+                                .limit = mc.swiglu_limit,
+                                .pad0 = 0,
+                            });
+                            try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
+                        } else if (!self.is_metal and sw1 == .fitq2 and sw3 == .fitq2 and sw2 == .fitq2 and
+                            rk.dense_fitq2 != null and rk.dense_fitq2.?.kernels.clamped_swiglu_quant_a8_blk128 != null and
+                            sw1.fitq2.desc.r_total == sh_inter_loc and sw3.fitq2.desc.r_total == sh_inter_loc and
+                            sw2.fitq2.desc.k_cols == sh_inter_loc and
+                            sw1.fitq2.desc.rot_out <= 128 and sw3.fitq2.desc.rot_out == sw1.fitq2.desc.rot_out and
+                            sw1.fitq2.desc.out_signs_va == sw3.fitq2.desc.out_signs_va and
+                            sw2.fitq2.desc.rot_in <= 128)
+                        {
+                            // Fuse sh_w1/sh_w3 output unrot + clamped SwiGLU + sh_w2 input quant into 1 kernel
+                            // and share sh_w1/sh_w3 input quant + run sh_w3 concurrently when sign_in_va matches.
+                            const st = &rk.dense_fitq2.?;
+                            const can_share_q = (sw1.fitq2.desc.k_cols == sw3.fitq2.desc.k_cols and
+                                sw1.fitq2.desc.rot_in == sw3.fitq2.desc.rot_in and
+                                sw1.fitq2.desc.sign_in_va == sw3.fitq2.desc.sign_in_va);
+                            const gu_stride: u32 = 2 * sh_inter_loc;
+                            try self.submitFitq2DenseOpts(rk, sw1.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va, gu_stride, m_tokens, .{ .skip_unrot = true });
+                            try self.submitFitq2DenseOpts(rk, sw3.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va + @as(u64, sh_inter_loc) * 2, gu_stride, m_tokens, .{ .skip_quant = can_share_q, .skip_unrot = true, .barrier = !can_share_q });
+                            const sw_args: abi.Hix2FitqClampedSwigluQuantA8Args = .{
+                                .swiglu = .{
+                                    .gate_up_va = rk.gate_buf_va,
+                                    .w13_descs_va = sw1.fitq2.desc_va,
+                                    .w2_descs_va = sw2.fitq2.desc_va,
+                                    .sorted_ids_va = 0,
+                                    .out_i8_va = st.scratch.activation.va,
+                                    .out_sc_va = st.scratch.scales.va,
+                                    .out_sum_va = st.scratch.sums.va,
+                                    .n_pairs = m_tokens,
+                                    .k_cols = sh_inter_loc,
+                                    .expert_mod = 1,
+                                    .gate_up_stride = gu_stride,
+                                },
+                                .limit = mc.swiglu_limit,
+                                ._pad = 0,
+                            };
+                            try self.sub(rk, st.kernels.clamped_swiglu_quant_a8_blk128.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, sw_args);
+                            try self.submitFitq2DenseOpts(rk, sw2.fitq2, &st.kernels, st.scratch, rk.gate_buf_va, sh_inter_loc, rk.shared_out_va, sw2.fitq2.desc.r_total, m_tokens, .{ .skip_quant = true });
+                        } else {
+                            try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
+                            try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
+                            try self.sub(rk, rk.k.clamped_swiglu, .{ (m_tokens * sh_inter_loc + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
+                                .gate_va = rk.gate_buf_va,
+                                .up_va = rk.up_buf_va,
+                                .out_va = rk.gate_buf_va,
+                                .n_rows = m_tokens,
+                                .inter_dim = sh_inter_loc,
+                                .in_stride = sh_inter_loc,
+                                .out_stride = sh_inter_loc,
+                                .limit = mc.swiglu_limit,
+                                .pad0 = 0,
+                            });
+                            if (sw2 == .i8_blk and sw2.i8_blk.orig_cols != 0) {
+                                try self.quantizeActPadded(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, 0, sw2.i8_blk.cols, rk.x_i8_alt_va, rk.x_sc_alt_va);
+                            } else {
+                                try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                            }
+                            try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                         }
+                    }
+                }
+            } // end span_mode != .phase_b
+
+            if (span_mode == .phase_a) continue;
+
+            if (span_mode == .phase_b) {
+                // Recompute FFN pre_mix + rmsnorm (+ quantizeAct for non-FITQ2) and run shared_expert
+                // from the saved span_res / span_gates tensors so no intermediate activations live in VRAM.
+                for (self.ranks, 0..) |*rk, ri| {
+                    const lay = &rk.w.layers[li];
+                    const plan = rk.w.tp_plan;
+                    const sh_inter_loc = plan.shared_inter_local;
+                    const cur_gates_va = cur_gates_vas[ri];
+                    const ffn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
+                    const ffn_mhc_sub_cap: u32 = if (rk.k.metal != null) m_tokens else deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
+                    var ffn_m0: u32 = 0;
+                    while (ffn_m0 < m_tokens) : (ffn_m0 += ffn_mhc_sub_cap) {
+                        const sm: u32 = @min(ffn_mhc_sub_cap, m_tokens - ffn_m0);
+                        const sub_res_va = rk.res_va + @as(u64, ffn_m0) * hc * h * ffn_res_eb;
+                        const sub_gates_va = cur_gates_va + @as(u64, ffn_m0) * 24 * 4;
+                        const sub_layer_in_va = rk.layer_in_va + @as(u64, ffn_m0) * h * ffn_res_eb;
+                        const sub_norm_va = rk.norm_out_va + @as(u64, ffn_m0) * h * 2;
+                        const sub_x_i8_va = rk.x_i8_va + @as(u64, ffn_m0) * h;
+                        const sub_x_sc_va = rk.x_sc_va + @as(u64, ffn_m0) * 4;
+                        try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                            .res_va = sub_res_va,
+                            .prev_gates_va = sub_gates_va,
+                            .out_va = sub_layer_in_va,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .has_prev = 1,
+                            .io_flags = if (res_f32 != 0) 3 else 0,
+                        });
                         try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                             .x_va = sub_layer_in_va,
                             .w_va = lay.ffn_norm_va,
@@ -8359,285 +8829,69 @@ pub const Runner = struct {
                             .out_is_f32 = 0,
                             .eps = eps,
                         });
-                        try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
+                        if (rk.w.quant_mode != .fitq2) {
+                            try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
+                        }
                     }
-                }
-                const sh_w1 = lay.shared_w1;
-                const sh_w3 = lay.shared_w3;
-
-                const rt_args = abi.Hix2Ds41RouterSplitArgs{
-                    .x_va = rk.norm_out_va,
-                    .gate_w_va = lay.gate_w_va,
-                    .gate_bias_va = lay.gate_bias_va,
-                    .scores_va = rk.router_sc_va,
-                    .choices_va = rk.router_ch_va,
-                    .out_eids_va = rk.eids_va,
-                    .out_weights_va = rk.eweights_va,
-                    .m_tokens = m_tokens,
-                    .hidden = h,
-                    .n_experts = ne,
-                    .top_k = tk,
-                    .w_is_bf16 = @intFromBool(lay.gate_w_is_bf16),
-                    .scoring_sqrtsoftplus = @intFromBool(mc.scoring_func_sqrtsoftplus),
-                    .norm_topk_prob = @intFromBool(mc.norm_topk_prob),
-                    .routed_scaling_factor = mc.routed_scaling_factor,
-                };
-                if (mtl != null and m_tokens >= 64 and mtl.?.router_pf_nax != null and mtl.?.router_p2_raw != null) {
-                    try self.sub(rk, mtl.?.router_pf_nax.?, .{ (ne + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, rt_args);
-                    try self.sub(rk, mtl.?.router_p2_raw.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
-                } else if (use_router_i8_now) {
-                    const reuse_trellis_x_i8 = (rk.w.quant_mode == .trellismx);
-                    if (!ffn_fuse_router_i8 and !reuse_trellis_x_i8) {
-                        try self.sub(rk, rk.k.router_quant_x_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
-                            .x_va = rk.norm_out_va,
-                            .w_va = 0,
-                            .out_f16_va = 0,
-                            .out_i8_va = rk.router_x_i8_va,
-                            .out_sc_va = rk.router_x_sc_va,
-                            .prev_gates_va = 0,
-                            .m_tokens = m_tokens,
-                            .hidden = h,
-                            .in_stride = h,
-                            .w_is_bf16 = 0,
-                            .in_is_f32 = 0,
-                            .rot_in = 0,
-                            .col_off = 0,
-                            .seed = 0,
-                            .eps = 0.0,
-                            .has_prev = 0,
-                        });
-                    }
-                    try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
-                        .x_i8_va = if (reuse_trellis_x_i8) rk.x_i8_va else rk.router_x_i8_va,
-                        .x_sc_va = if (reuse_trellis_x_i8) rk.x_sc_va else rk.router_x_sc_va,
-                        .gate_i8_va = lay.gate_i8_va,
-                        .gate_sc_va = lay.gate_sc_va,
-                        .gate_bias_va = lay.gate_bias_va,
-                        .scores_va = rk.router_sc_va,
-                        .choices_va = rk.router_ch_va,
-                        .m_tokens = m_tokens,
-                        .hidden = h,
-                        .n_experts = ne,
-                        .scoring_sqrtsoftplus = @intFromBool(mc.scoring_func_sqrtsoftplus),
-                        .pad0 = 0,
-                        .pad1 = 0,
-                    });
-                    try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
-                } else if (!self.is_metal and m_tokens >= 128 and rk.k.router_gemm_bf16 != null) {
-                    try self.sub(rk, rk.k.router_gemm_bf16.?, .{ (ne + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, rt_args);
-                    try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
-                } else {
-                    try self.sub(rk, rk.k.router_p1, .{ (ne + 7) / 8, m_tokens, 1 }, .{ 256, 1, 1 }, rt_args);
-                    try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
-                }
-
-                if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 8 and
-                    pairs <= fitq2_experts.DecodeStage.max_pairs and lay.experts == .fitq2)
-                {
-                    const bank = lay.experts.fitq2;
-                    if (rk.fitq2_stage_overlap) |overlap| {
-                        if (bank.cold_pages_va != 0) {
-                            if (rk.w.fitq2_pager.?.idlePrefillBank()) |loan| {
-                                const routes_va = if (bank.ep_world > 1)
-                                    try self.filterExpertParallelRoutes(rk, pairs, ne, bank.ep_rank, bank.ep_world)
-                                else
-                                    rk.eids_va;
-                                staged_banks[ri] = try overlap.begin(self.device, rk.q, li, rk.fitq2_decode_stage.?, bank, loan, routes_va, pairs);
+                    if (plan.shared_active) {
+                        const sw1 = lay.shared_w1.?;
+                        const sw3 = lay.shared_w3.?;
+                        const sw2 = lay.shared_w2.?;
+                        if (!self.is_metal and sw1 == .fitq2 and sw3 == .fitq2 and sw2 == .fitq2 and
+                            rk.dense_fitq2 != null and rk.dense_fitq2.?.kernels.clamped_swiglu_quant_a8_blk128 != null and
+                            sw1.fitq2.desc.r_total == sh_inter_loc and sw3.fitq2.desc.r_total == sh_inter_loc and
+                            sw2.fitq2.desc.k_cols == sh_inter_loc and
+                            sw1.fitq2.desc.rot_out <= 128 and sw3.fitq2.desc.rot_out == sw1.fitq2.desc.rot_out and
+                            sw1.fitq2.desc.out_signs_va == sw3.fitq2.desc.out_signs_va and
+                            sw2.fitq2.desc.rot_in <= 128)
+                        {
+                            const st = &rk.dense_fitq2.?;
+                            const can_share_q = (sw1.fitq2.desc.k_cols == sw3.fitq2.desc.k_cols and
+                                sw1.fitq2.desc.rot_in == sw3.fitq2.desc.rot_in and
+                                sw1.fitq2.desc.sign_in_va == sw3.fitq2.desc.sign_in_va);
+                            const gu_stride: u32 = 2 * sh_inter_loc;
+                            try self.submitFitq2DenseOpts(rk, sw1.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va, gu_stride, m_tokens, .{ .skip_unrot = true });
+                            try self.submitFitq2DenseOpts(rk, sw3.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va + @as(u64, sh_inter_loc) * 2, gu_stride, m_tokens, .{ .skip_quant = can_share_q, .skip_unrot = true, .barrier = !can_share_q });
+                            const sw_args: abi.Hix2FitqClampedSwigluQuantA8Args = .{
+                                .swiglu = .{
+                                    .gate_up_va = rk.gate_buf_va,
+                                    .w13_descs_va = sw1.fitq2.desc_va,
+                                    .w2_descs_va = sw2.fitq2.desc_va,
+                                    .sorted_ids_va = 0,
+                                    .out_i8_va = st.scratch.activation.va,
+                                    .out_sc_va = st.scratch.scales.va,
+                                    .out_sum_va = st.scratch.sums.va,
+                                    .n_pairs = m_tokens,
+                                    .k_cols = sh_inter_loc,
+                                    .expert_mod = 1,
+                                    .gate_up_stride = gu_stride,
+                                },
+                                .limit = mc.swiglu_limit,
+                                ._pad = 0,
+                            };
+                            try self.sub(rk, st.kernels.clamped_swiglu_quant_a8_blk128.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, sw_args);
+                            try self.submitFitq2DenseOpts(rk, sw2.fitq2, &st.kernels, st.scratch, rk.gate_buf_va, sh_inter_loc, rk.shared_out_va, sw2.fitq2.desc.r_total, m_tokens, .{ .skip_quant = true });
+                        } else {
+                            try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
+                            try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
+                            try self.sub(rk, rk.k.clamped_swiglu, .{ (m_tokens * sh_inter_loc + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
+                                .gate_va = rk.gate_buf_va,
+                                .up_va = rk.up_buf_va,
+                                .out_va = rk.gate_buf_va,
+                                .n_rows = m_tokens,
+                                .inter_dim = sh_inter_loc,
+                                .in_stride = sh_inter_loc,
+                                .out_stride = sh_inter_loc,
+                                .limit = mc.swiglu_limit,
+                                .pad0 = 0,
+                            });
+                            if (sw2 == .i8_blk and sw2.i8_blk.orig_cols != 0) {
+                                try self.quantizeActPadded(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, 0, sw2.i8_blk.cols, rk.x_i8_alt_va, rk.x_sc_alt_va);
+                            } else {
+                                try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
                             }
+                            try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                         }
-                    }
-                }
-                if (plan.shared_active) {
-                    const sw1 = sh_w1.?;
-                    const sw3 = sh_w3.?;
-                    const sw2 = lay.shared_w2.?;
-                    if (self.is_metal and rk.mk_opt != null and sw1 == .mxfp8 and sw3 == .mxfp8 and
-                        sw1.mxfp8.scale_mode == abi.HIX2_MXFP_SCALE_UE8M0_32 and sw3.mxfp8.scale_mode == abi.HIX2_MXFP_SCALE_UE8M0_32 and
-                        mtp_mod.canUseMxfp8W13Swiglu(&rk.mk_opt.?, sw1.mxfp8.toMtpMat(false), sw3.mxfp8.toMtpMat(false), m_tokens, rk.norm_out_va))
-                    {
-                        const mk_p = &rk.mk_opt.?;
-                        const m1w = sw1.mxfp8.toMtpMat(false);
-                        const m3w = sw3.mxfp8.toMtpMat(false);
-                        const sw_k = if (m_tokens == 1) mk_p.mxfp8_w13_swiglu_m8_w1.? else mk_p.mxfp8_w13_swiglu_m8.?;
-                        const sw_gx: u32 = if (m_tokens == 1) sh_inter_loc else (sh_inter_loc + 3) / 4;
-                        const sw_bx: u32 = if (m_tokens == 1) 32 else 128;
-                        try self.sub(rk, sw_k, .{ sw_gx, 1, 1 }, .{ sw_bx, 1, 1 }, mtp_mod.buildMxfp8W13SwigluArgs(m1w, m3w, rk.norm_out_va, m_tokens, rk.gate_buf_va, mc.swiglu_limit));
-                        try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
-                    } else if (mtl != null and rk.w.quant_mode == .hi2_v6 and m_tokens == 1 and !lay.shared_w13_has_cb3 and lay.shared_w13_descs_va != 0) {
-                        const sh_args = abi.Hix2V5GemvA8Args{
-                            .x_i8_va = rk.x_i8_va,
-                            .x_sc_va = rk.x_sc_va,
-                            .desc_va = lay.shared_w13_descs_va,
-                            .router_ids_va = 0,
-                            .out_va = rk.gate_buf_va,
-                            .m_tokens = 2,
-                            .out_stride = sh_inter_loc,
-                            .expert_mod = 2,
-                            .x_src_div = 2,
-                            .out_f32 = 0,
-                            .use_slc = 0,
-                        };
-                        const sh_both_p8 = sw1 == .hi2v6 and sw3 == .hi2v6 and
-                            (sw1.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
-                            (sw3.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
-                            sw1.hi2v6.desc.uniform_cid == 23 and sw3.hi2v6.desc.uniform_cid == 23 and
-                            sw1.hi2v6.desc.blk_k == 0 and sw3.hi2v6.desc.blk_k == 0;
-                        const sh_both_coal = sw1 == .hi2v6 and sw3 == .hi2v6 and
-                            self.isSoaCoalDesc(sw1.hi2v6.desc) and self.isSoaCoalDesc(sw3.hi2v6.desc);
-                        const m1_sh = if (sh_both_p8)
-                            self.selectM1KernelForDesc(rk, sw1.hi2v6.desc, true)
-                        else if (sh_both_coal and mtl.?.v6_gemv_a8_dsv41_soa_coal != null)
-                            M1KernelSel{ .kd = mtl.?.v6_gemv_a8_dsv41_soa_coal.?, .blk = .{ 256, 1, 1 } }
-                        else
-                            self.selectM1Kernel(rk, !lay.shared_w13_has_cb3);
-                        try self.sub(rk, m1_sh.kd, .{ (sh_inter_loc + m1_sh.row_div - 1) / m1_sh.row_div, 2, 1 }, m1_sh.blk, sh_args);
-                        try self.sub(rk, rk.k.clamped_swiglu, .{ (m_tokens * sh_inter_loc + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
-                            .gate_va = rk.gate_buf_va,
-                            .up_va = rk.gate_buf_va + @as(u64, m_tokens) * sh_inter_loc * 2,
-                            .out_va = rk.gate_buf_va,
-                            .n_rows = m_tokens,
-                            .inter_dim = sh_inter_loc,
-                            .in_stride = sh_inter_loc,
-                            .out_stride = sh_inter_loc,
-                            .limit = mc.swiglu_limit,
-                            .pad0 = 0,
-                        });
-                        if (sw2 == .i8_blk and sw2.i8_blk.orig_cols != 0) {
-                            try self.quantizeActPadded(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, 0, sw2.i8_blk.cols, rk.x_i8_alt_va, rk.x_sc_alt_va);
-                        } else {
-                            try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
-                        }
-                        try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
-                    } else if (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_clamped_swiglu_fwht_i8 != null and (sh_inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
-                        try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
-                        try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
-                        if (sh_inter_loc <= 512 and rk.k.ds41_clamped_swiglu_fwht_i8_w32 != null) {
-                            try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_w32.?, .{ (m_tokens + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
-                                .gate_va = rk.gate_buf_va,
-                                .up_va = rk.up_buf_va,
-                                .out_i8_va = rk.x_i8_alt_va,
-                                .out_sc_va = rk.x_sc_alt_va,
-                                .n_rows = m_tokens,
-                                .inter_dim = sh_inter_loc,
-                                .in_stride = sh_inter_loc,
-                                .rot_in = rk.w.mc.hi2_rot_in,
-                                .col_off = sw2.colOff(),
-                                .seed = rk.w.mc.hi2_col_seed,
-                                .limit = mc.swiglu_limit,
-                                .pad0 = 0,
-                            });
-                        } else if (rk.k.ds41_clamped_swiglu_fwht_i8_cta != null) {
-                            try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_cta.?, .{ m_tokens, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
-                                .gate_va = rk.gate_buf_va,
-                                .up_va = rk.up_buf_va,
-                                .out_i8_va = rk.x_i8_alt_va,
-                                .out_sc_va = rk.x_sc_alt_va,
-                                .sorted_ids_va = 0,
-                                .cta_info_va = 0,
-                                .num_ctas_va = 0,
-                                .n_rows = m_tokens,
-                                .inter_dim = sh_inter_loc,
-                                .in_stride = sh_inter_loc,
-                                .rot_in = rk.w.mc.hi2_rot_in,
-                                .col_off = sw2.colOff(),
-                                .seed = rk.w.mc.hi2_col_seed,
-                                .limit = mc.swiglu_limit,
-                                .pad0 = 0,
-                                .w2_descs_va = 0,
-                                .expert_mod = 0,
-                                .pad1 = 0,
-                            });
-                        } else {
-                            try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
-                                .gate_va = rk.gate_buf_va,
-                                .up_va = rk.up_buf_va,
-                                .out_i8_va = rk.x_i8_alt_va,
-                                .out_sc_va = rk.x_sc_alt_va,
-                                .n_rows = m_tokens,
-                                .inter_dim = sh_inter_loc,
-                                .in_stride = sh_inter_loc,
-                                .rot_in = rk.w.mc.hi2_rot_in,
-                                .col_off = sw2.colOff(),
-                                .seed = rk.w.mc.hi2_col_seed,
-                                .limit = mc.swiglu_limit,
-                                .pad0 = 0,
-                            });
-                        }
-                        try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
-                    } else if (!self.is_metal and rk.w.quant_mode == .trellismx and rk.k.trellis_clamped_swiglu_quant_i8_row != null and sw2 == .i8_blk) {
-                        try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
-                        try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
-                        try self.sub(rk, rk.k.trellis_clamped_swiglu_quant_i8_row.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
-                            .gate_va = rk.gate_buf_va,
-                            .up_va = rk.up_buf_va,
-                            .out_i8_va = rk.x_i8_alt_va,
-                            .out_sc_va = rk.x_sc_alt_va,
-                            .n_rows = m_tokens,
-                            .inter_dim = sh_inter_loc,
-                            .in_stride = sh_inter_loc,
-                            .rot_in = 0,
-                            .col_off = if (sw2.i8_blk.orig_cols != 0) sw2.i8_blk.cols else 0,
-                            .seed = 0,
-                            .limit = mc.swiglu_limit,
-                            .pad0 = 0,
-                        });
-                        try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
-                    } else if (!self.is_metal and sw1 == .fitq2 and sw3 == .fitq2 and sw2 == .fitq2 and
-                        rk.dense_fitq2 != null and rk.dense_fitq2.?.kernels.clamped_swiglu_quant_a8_blk128 != null and
-                        sw1.fitq2.desc.r_total == sh_inter_loc and sw3.fitq2.desc.r_total == sh_inter_loc and
-                        sw2.fitq2.desc.k_cols == sh_inter_loc and
-                        sw1.fitq2.desc.rot_out <= 128 and sw3.fitq2.desc.rot_out == sw1.fitq2.desc.rot_out and
-                        sw1.fitq2.desc.out_signs_va == sw3.fitq2.desc.out_signs_va and
-                        sw2.fitq2.desc.rot_in <= 128)
-                    {
-                        // Fuse sh_w1/sh_w3 output unrot + clamped SwiGLU + sh_w2 input quant into 1 kernel
-                        // and share sh_w1/sh_w3 input quant + run sh_w3 concurrently when sign_in_va matches.
-                        const st = &rk.dense_fitq2.?;
-                        const can_share_q = (sw1.fitq2.desc.k_cols == sw3.fitq2.desc.k_cols and
-                            sw1.fitq2.desc.rot_in == sw3.fitq2.desc.rot_in and
-                            sw1.fitq2.desc.sign_in_va == sw3.fitq2.desc.sign_in_va);
-                        const gu_stride: u32 = 2 * sh_inter_loc;
-                        try self.submitFitq2DenseOpts(rk, sw1.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va, gu_stride, m_tokens, .{ .skip_unrot = true });
-                        try self.submitFitq2DenseOpts(rk, sw3.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va + @as(u64, sh_inter_loc) * 2, gu_stride, m_tokens, .{ .skip_quant = can_share_q, .skip_unrot = true, .barrier = !can_share_q });
-                        const sw_args: abi.Hix2FitqClampedSwigluQuantA8Args = .{
-                            .swiglu = .{
-                                .gate_up_va = rk.gate_buf_va,
-                                .w13_descs_va = sw1.fitq2.desc_va,
-                                .w2_descs_va = sw2.fitq2.desc_va,
-                                .sorted_ids_va = 0,
-                                .out_i8_va = st.scratch.activation.va,
-                                .out_sc_va = st.scratch.scales.va,
-                                .out_sum_va = st.scratch.sums.va,
-                                .n_pairs = m_tokens,
-                                .k_cols = sh_inter_loc,
-                                .expert_mod = 1,
-                                .gate_up_stride = gu_stride,
-                            },
-                            .limit = mc.swiglu_limit,
-                            ._pad = 0,
-                        };
-                        try self.sub(rk, st.kernels.clamped_swiglu_quant_a8_blk128.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, sw_args);
-                        try self.submitFitq2DenseOpts(rk, sw2.fitq2, &st.kernels, st.scratch, rk.gate_buf_va, sh_inter_loc, rk.shared_out_va, sw2.fitq2.desc.r_total, m_tokens, .{ .skip_quant = true });
-                    } else {
-                        try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
-                        try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
-                        try self.sub(rk, rk.k.clamped_swiglu, .{ (m_tokens * sh_inter_loc + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
-                            .gate_va = rk.gate_buf_va,
-                            .up_va = rk.up_buf_va,
-                            .out_va = rk.gate_buf_va,
-                            .n_rows = m_tokens,
-                            .inter_dim = sh_inter_loc,
-                            .in_stride = sh_inter_loc,
-                            .out_stride = sh_inter_loc,
-                            .limit = mc.swiglu_limit,
-                            .pad0 = 0,
-                        });
-                        if (sw2 == .i8_blk and sw2.i8_blk.orig_cols != 0) {
-                            try self.quantizeActPadded(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, 0, sw2.i8_blk.cols, rk.x_i8_alt_va, rk.x_sc_alt_va);
-                        } else {
-                            try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
-                        }
-                        try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     }
                 }
             }
@@ -9318,9 +9572,9 @@ pub const Runner = struct {
                         };
                         rids_va = try self.filterExpertParallelRoutes(rk, pairs, ne, ep_r, ep_w);
                     }
-                    if (fitq2_stage) try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
+                    if (manage_cold_stage and fitq2_stage) try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
                     try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs, fitq2_stage, staged_banks[ri]);
-                    if (fitq2_stage) try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
+                    if (manage_cold_stage and fitq2_stage) try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
                 }
             } else {
                 // Offloaded or EP wave-partitioned dispatch across ranks.
@@ -9522,6 +9776,7 @@ pub const Runner = struct {
         }
 
         // Collapse 4 streams (last token or all verify tokens) + final norm + LM head + greedy argmax
+        if (!run_head) return;
         const rk0 = &self.ranks[0];
         const n_out: u32 = if (want_all_logits) m_tokens else 1;
         const head_tp = (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded and rk0.k.argmax_pair_f32 != null and self.tp_group != null);
@@ -10461,6 +10716,230 @@ pub const Runner = struct {
             if (do_cap_resid) {
                 try self.flushResidCapture(self.io, start_pos + @as(u32, @intCast(tokens.len)));
             }
+        }
+
+        var next_tok: u32 = 0;
+        try rk0.scratch_arena.copyOut(self.device, std.mem.asBytes(&next_tok), .{
+            .va = rk0.next_tok_s.va,
+            .offset = rk0.next_tok_s.offset,
+            .size = 4,
+        });
+        return next_tok;
+    }
+
+    pub const SpanSubChunk = struct {
+        start: usize,
+        len: usize,
+    };
+
+    pub fn computeSpanSubChunkRange(total_tokens: usize, sub_max: usize, idx: usize) SpanSubChunk {
+        const start = idx * sub_max;
+        if (start >= total_tokens) return .{ .start = total_tokens, .len = 0 };
+        return .{ .start = start, .len = @min(sub_max, total_tokens - start) };
+    }
+
+    /// Layer-batched spanned prefill: runs `S` sub-chunks of up to `max_chunk` tokens through
+    /// each layer's attention/MLA/indexer/router (Phase A), waits ONCE for that layer's cold
+    /// expert bank to arrive over PCIe, then runs all `S` sub-chunks' shared+routed MoE and
+    /// FFN combine (Phase B) before releasing the bank. Cuts cold-expert PCIe sweeps by `S`x.
+    pub fn forwardSpanStep(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        req_alpha: ?f32,
+    ) !u32 {
+        const rk0 = &self.ranks[0];
+        const sub_max: usize = self.rcfg.max_chunk;
+        const span_cap: usize = rk0.span_cap;
+        if (span_cap < 2 or tokens.len <= sub_max or tokens.len > sub_max * span_cap) {
+            return self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, false, null, req_alpha, false);
+        }
+        const n_subs: usize = (tokens.len + sub_max - 1) / sub_max;
+        if (n_subs < 2) {
+            return self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, false, null, req_alpha, false);
+        }
+
+        const mc = &rk0.w.mc;
+        const h: usize = mc.hidden_size;
+        const hc: usize = @max(mc.hc_count, 4);
+        const tk: usize = @max(mc.num_experts_per_tok, 6);
+        const layer_count: usize = mc.num_hidden_layers;
+        const res_row_bytes: usize = hc * h * @sizeOf(f32);
+        const gates_row_bytes: usize = mhc_gates_cols * @sizeOf(f32);
+        const eids_row_bytes: usize = tk * @sizeOf(i32);
+        const eweights_row_bytes: usize = tk * @sizeOf(f32);
+
+        const fitq2_stage = if (rk0.w.fitq2_pager) |pager| pager.canUsePrefillDualStage() else false;
+        errdefer if (fitq2_stage) {
+            self.syncAll() catch {};
+            for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
+        };
+
+        self.cancelPrefetchEngram();
+
+        // Upload all span token IDs once and embed each sub-chunk directly into span_res[si].
+        for (self.ranks) |*rk| {
+            try rk.scratch_arena.copyIn(self.device, .{
+                .va = rk.span_ids_s.va,
+                .offset = rk.span_ids_s.offset,
+                .size = tokens.len * @sizeOf(u32),
+            }, std.mem.sliceAsBytes(tokens));
+            for (0..n_subs) |si| {
+                const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
+                const sub_m: u32 = @intCast(sub_r.len);
+                const sub_ids_va = rk.span_ids_s.va + @as(u64, sub_r.start) * @sizeOf(u32);
+                const sub_res_va = rk.span_res_va + @as(u64, si * sub_max) * res_row_bytes;
+                try self.sub(rk, rk.k.embed_gather, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EmbedArgs{
+                    .ids_va = sub_ids_va,
+                    .embed_va = rk.w.embed_va,
+                    .out_va = sub_res_va,
+                    .m_tokens = sub_m,
+                    .hidden = @intCast(h),
+                    .stream_count = @intCast(hc),
+                    .embed_is_bf16 = @intFromBool(rk.w.embed_is_bf16),
+                    .out_is_f32 = 1,
+                    .pad0 = 0,
+                });
+            }
+        }
+
+        if (fitq2_stage) {
+            for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(0);
+        }
+
+        for (0..layer_count) |li| {
+            if (fitq2_stage and li + 1 < layer_count) {
+                for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(li + 1);
+            }
+            const engram_slot_opt: ?usize = if (!self.rcfg.allow_no_engram)
+                if (rk0.w.layers[li].engram) |el| el.slot else null
+            else
+                null;
+
+            // Phase A: run Engram + attention/MLA/indexer/wo/AR + FFN mHC/router across all sub-chunks.
+            for (0..n_subs) |si| {
+                const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
+                const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
+                const sub_pos: u32 = start_pos + @as(u32, @intCast(sub_r.start));
+                const ebuf: u1 = @intCast(si & 1);
+                if (engram_slot_opt) |eslot| {
+                    // Wait before reusing the same host_pinned Engram staging buffer (2 buffers total).
+                    if (si >= 2) try self.syncAll();
+                    try self.prepareEngramSlot(eslot, ebuf, sub_toks, sub_pos, ngram_opt);
+                }
+
+                const res_bytes = sub_r.len * res_row_bytes;
+                const gates_bytes = sub_r.len * gates_row_bytes;
+                const eids_bytes = sub_r.len * eids_row_bytes;
+                const eweights_bytes = sub_r.len * eweights_row_bytes;
+                const slot_tok_off: u64 = @as(u64, si * sub_max);
+
+                for (self.ranks) |*rk| {
+                    try self.device.submitCopyAsync(rk.q, rk.res_va, rk.span_res_va + slot_tok_off * res_row_bytes, res_bytes, null);
+                    if (li > 0) {
+                        try self.device.submitCopyAsync(rk.q, rk.prev_gates_va, rk.span_prev_gates_va + slot_tok_off * gates_row_bytes, gates_bytes, null);
+                    }
+                }
+                const steer_ctx = try self.prepareSteerUniform(@intCast(sub_r.len), req_alpha, true);
+                try self.runForwardCore(
+                    kv,
+                    sub_toks,
+                    sub_pos,
+                    null,
+                    false,
+                    false,
+                    false,
+                    ebuf,
+                    null,
+                    false,
+                    null,
+                    fitq2_stage,
+                    steer_ctx,
+                    false,
+                    .phase_a,
+                    li,
+                    li + 1,
+                    false,
+                    false,
+                );
+                for (self.ranks) |*rk| {
+                    try self.device.submitCopyAsync(rk.q, rk.span_res_va + slot_tok_off * res_row_bytes, rk.res_va, res_bytes, null);
+                    try self.device.submitCopyAsync(rk.q, rk.span_gates_va + slot_tok_off * gates_row_bytes, rk.gates_va, gates_bytes, null);
+                    try self.device.submitCopyAsync(rk.q, rk.span_prev_gates_va + slot_tok_off * gates_row_bytes, rk.prev_gates_va, gates_bytes, null);
+                    try self.device.submitCopyAsync(rk.q, rk.span_eids_va + slot_tok_off * eids_row_bytes, rk.eids_va, eids_bytes, null);
+                    try self.device.submitCopyAsync(rk.q, rk.span_eweights_va + slot_tok_off * eweights_row_bytes, rk.eweights_va, eweights_bytes, null);
+                }
+            }
+
+            // Wait ONCE for layer `li`'s cold-expert bank to arrive over PCIe.
+            if (fitq2_stage) {
+                for (self.ranks) |*rk| try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
+            }
+
+            // Phase B: run shared expert + routed MoE + AR2 + FFN mHC combine across all sub-chunks.
+            for (0..n_subs) |si| {
+                const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
+                const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
+                const sub_pos: u32 = start_pos + @as(u32, @intCast(sub_r.start));
+                const is_final_sub = (li + 1 == layer_count and si + 1 == n_subs);
+                const res_bytes = sub_r.len * res_row_bytes;
+                const gates_bytes = sub_r.len * gates_row_bytes;
+                const eids_bytes = sub_r.len * eids_row_bytes;
+                const eweights_bytes = sub_r.len * eweights_row_bytes;
+                const slot_tok_off: u64 = @as(u64, si * sub_max);
+
+                for (self.ranks) |*rk| {
+                    try self.device.submitCopyAsync(rk.q, rk.res_va, rk.span_res_va + slot_tok_off * res_row_bytes, res_bytes, null);
+                    try self.device.submitCopyAsync(rk.q, rk.gates_va, rk.span_gates_va + slot_tok_off * gates_row_bytes, gates_bytes, null);
+                    try self.device.submitCopyAsync(rk.q, rk.prev_gates_va, rk.span_prev_gates_va + slot_tok_off * gates_row_bytes, gates_bytes, null);
+                    try self.device.submitCopyAsync(rk.q, rk.eids_va, rk.span_eids_va + slot_tok_off * eids_row_bytes, eids_bytes, null);
+                    try self.device.submitCopyAsync(rk.q, rk.eweights_va, rk.span_eweights_va + slot_tok_off * eweights_row_bytes, eweights_bytes, null);
+                }
+                const steer_ctx = try self.prepareSteerUniform(@intCast(sub_r.len), req_alpha, true);
+                try self.runForwardCore(
+                    kv,
+                    sub_toks,
+                    sub_pos,
+                    null,
+                    false,
+                    false,
+                    false,
+                    0,
+                    null,
+                    false,
+                    null,
+                    fitq2_stage,
+                    steer_ctx,
+                    false,
+                    .phase_b,
+                    li,
+                    li + 1,
+                    false,
+                    is_final_sub,
+                );
+                if (li + 1 < layer_count) {
+                    for (self.ranks) |*rk| {
+                        try self.device.submitCopyAsync(rk.q, rk.span_res_va + slot_tok_off * res_row_bytes, rk.res_va, res_bytes, null);
+                    }
+                }
+            }
+
+            // Release layer `li`'s cold-expert bank ONCE after all sub-chunks finish MoE.
+            if (fitq2_stage) {
+                for (self.ranks) |*rk| try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
+            }
+        }
+
+        if (self.ranks.len == 1) {
+            try self.device.submitBarrier(rk0.q, &.{}, rk0.sig_ptr);
+            try self.device.waitSignal(rk0.q, rk0.sig_ptr, 60_000_000_000);
+        } else {
+            try self.syncAll();
+        }
+        if (fitq2_stage) {
+            for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
         }
 
         var next_tok: u32 = 0;
@@ -12641,4 +13120,27 @@ test "deepseek41 writeResidCaptureExclusive skips existing files without overwri
     defer alloc.free(got1);
     try std.testing.expectEqualStrings("first", got0);
     try std.testing.expectEqualStrings("second", got1);
+}
+
+test "RunnerConfig span scratch sizing and sub-chunk partitioning" {
+    var mc = model_config.ModelConfig{};
+    mc.hidden_size = 5120;
+    mc.hc_count = 4;
+    mc.num_experts_per_tok = 6;
+    try std.testing.expectEqual(@as(usize, 0), Runner.estimateSpanScratchBytes(&mc, 2048, 0));
+    try std.testing.expectEqual(@as(usize, 0), Runner.estimateSpanScratchBytes(&mc, 2048, 1));
+    const b4 = Runner.estimateSpanScratchBytes(&mc, 2048, 4);
+    const b8 = Runner.estimateSpanScratchBytes(&mc, 2048, 8);
+    // ~642 MiB at span=4, ~1284 MiB at span=8 (includes span_gates + span_prev_gates + eids + eweights + ids).
+    try std.testing.expect(b4 > 640 * 1024 * 1024 and b4 < 660 * 1024 * 1024);
+    try std.testing.expect(b8 > 1280 * 1024 * 1024 and b8 < 1320 * 1024 * 1024);
+
+    const r0 = Runner.computeSpanSubChunkRange(7000, 2048, 0);
+    const r3 = Runner.computeSpanSubChunkRange(7000, 2048, 3);
+    const r4 = Runner.computeSpanSubChunkRange(7000, 2048, 4);
+    try std.testing.expectEqual(@as(usize, 0), r0.start);
+    try std.testing.expectEqual(@as(usize, 2048), r0.len);
+    try std.testing.expectEqual(@as(usize, 6144), r3.start);
+    try std.testing.expectEqual(@as(usize, 856), r3.len);
+    try std.testing.expectEqual(@as(usize, 0), r4.len);
 }

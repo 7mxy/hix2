@@ -54,6 +54,7 @@ pub fn maxBatchSlotsFor(
 pub const EngineConfig = struct {
     max_seq_len: u32 = 262_144,
     max_chunk: u32 = 2048,
+    prefill_span: u32 = 0,
     max_active_seqs: usize = 4,
     prefill_nax_min_m: u32 = 16,
     nax_row_chunk: u32 = 5120,
@@ -1043,6 +1044,7 @@ pub const DeepSeek41Engine = struct {
         const rcfg = ds41_runner.RunnerConfig{
             .max_seq_len = cfg.max_seq_len,
             .max_chunk = cfg.max_chunk,
+            .prefill_span = cfg.prefill_span,
             .prefill_nax_min_m = cfg.prefill_nax_min_m,
             .nax_row_chunk = cfg.nax_row_chunk,
             .allow_no_engram = cfg.allow_no_engram,
@@ -2010,22 +2012,47 @@ pub const DeepSeek41Engine = struct {
             // on c4_shared_64k). Only shrink mixed chunks when all experts are resident in VRAM.
             const has_cold_moe_sweep = hasColdMoeExperts(self.rn.ranks[0].w) or hasColdMoeExperts(self.w);
             const eff_has_dec = has_dec and !has_cold_moe_sweep;
-            var chunk = computeAdaptivePrefillChunk(
-                rem,
-                self.cfg.max_chunk,
-                eff_has_dec,
-                self.prefill_ms_per_tok_ema,
-                MIXED_PREFILL_TARGET_MS,
-            );
             const eff_ckpt_interval = effectiveCkptInterval(sl.orig_prompt_len, self.host_prefix_cache.ckpt_interval);
             const save_ckpts = (self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
-            if (save_ckpts) {
-                chunk = alignChunkToCheckpoint(sl.processed_pos, chunk, eff_ckpt_interval);
+            const max_span_sub: usize = self.rn.spanCap();
+            const can_span = !has_dec and
+                max_span_sub >= 2 and
+                self.rn.canSpanPrefill() and
+                self.mtp_rt == null and
+                self.rn.resid_capture == null and
+                rem >= @as(usize, self.cfg.max_chunk) * 2;
+            var chunk: usize = 0;
+            var use_span = false;
+            if (can_span) {
+                var span_toks = @min(rem, @as(usize, self.cfg.max_chunk) * max_span_sub);
+                if (save_ckpts and rem > span_toks and span_toks >= eff_ckpt_interval) {
+                    // Align end to a checkpoint boundary (never clamp back down to a single 2K chunk).
+                    const aligned_end = ((sl.processed_pos + span_toks) / eff_ckpt_interval) * eff_ckpt_interval;
+                    if (aligned_end > sl.processed_pos) {
+                        span_toks = aligned_end - sl.processed_pos;
+                    }
+                }
+                if (span_toks >= @as(usize, self.cfg.max_chunk) * 2) {
+                    chunk = span_toks;
+                    use_span = true;
+                }
+            }
+            if (!use_span) {
+                chunk = computeAdaptivePrefillChunk(
+                    rem,
+                    self.cfg.max_chunk,
+                    eff_has_dec,
+                    self.prefill_ms_per_tok_ema,
+                    MIXED_PREFILL_TARGET_MS,
+                );
+                if (save_ckpts) {
+                    chunk = alignChunkToCheckpoint(sl.processed_pos, chunk, eff_ckpt_interval);
+                }
             }
             const toks = sl.history.items[sl.processed_pos .. sl.processed_pos + chunk];
             const start_pos = sl.processed_pos;
             const next_pos = sl.processed_pos + chunk;
-            const next_hint: ?ds41_runner.EngramPrefetchHint = if (rem > chunk) blk_nh: {
+            const next_hint: ?ds41_runner.EngramPrefetchHint = if (!use_span and rem > chunk) blk_nh: {
                 const raw_next = computeAdaptivePrefillChunk(
                     rem - chunk,
                     self.cfg.max_chunk,
@@ -2045,7 +2072,10 @@ pub const DeepSeek41Engine = struct {
             } else null;
             const cap_resid_here = (self.rn.resid_capture != null and next_pos == sl.orig_prompt_len);
             const t_pf0 = std.Io.Timestamp.now(self.rn.io, .awake);
-            const greedy = try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
+            const greedy = if (use_span)
+                try self.rn.forwardSpanStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, sl.sampling.steer_alpha)
+            else
+                try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
             if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {
                     var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);

@@ -499,6 +499,7 @@ pub const DeviceHAL = struct {
         readSignalTs: ?*const fn (ctx: *anyopaque, sig: *const Signal) SignalTimestamps = null,
         openSmiEvents: ?*const fn (ctx: *anyopaque, dev: u32, mask: u64) Error!i32 = null,
         sdmaSupported: ?*const fn (ctx: *anyopaque, dev: u32, lane: SdmaLane) bool = null,
+        setSdmaEnabled: ?*const fn (ctx: *anyopaque, enable: bool) void = null,
         submitSdmaCopyList: ?*const fn (
             ctx: *anyopaque,
             dev: u32,
@@ -834,6 +835,9 @@ pub const DeviceHAL = struct {
     pub fn sdmaSupported(self: DeviceHAL, dev: u32, lane: SdmaLane) bool {
         if (self.vtable.sdmaSupported) |f| return f(self.ctx, dev, lane);
         return false;
+    }
+    pub fn setSdmaEnabled(self: DeviceHAL, enable: bool) void {
+        if (self.vtable.setSdmaEnabled) |f| f(self.ctx, enable);
     }
     pub fn submitSdmaCopyList(
         self: DeviceHAL,

@@ -7,6 +7,7 @@ const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
+const fitq2_twopass = @import("../fitq2_twopass.zig");
 
 pub fn multiRowGemv(kernels: fitq.Fitq2CodeKernels, tokens: u32, enabled: bool) ?hal.KernelDesc {
     if (!enabled or !kernels.has_m4_m8 or tokens < 2 or tokens > 8) return null;
@@ -232,6 +233,8 @@ test "FITQ2 batch row dispatch preserves TP8, Plain8, byte cache and unknown sha
 pub const Projection = struct {
     prefill: Prefill = .base,
     prefill_tile: PrefillTile = .base,
+    twopass_va: u64 = 0,
+    twopass_bytes: u64 = 0,
     desc: abi.Hix2FitqDesc,
     desc_va: u64,
     multi_row_gemv: bool = false,
@@ -307,8 +310,9 @@ pub const Projection = struct {
         }
         var mm_opts = opts;
         if (sopts.skip_quant and !sopts.barrier) mm_opts.barrier = false;
-        try self.submitMatmul(device, q, kernels, scratch, out_va, out_stride, tokens, mm_opts);
-        if (!sopts.skip_unrot and self.desc.rot_out > 1) {
+        const want_unrot = !sopts.skip_unrot and self.desc.rot_out > 1;
+        const did_fused_unrot = try self.submitMatmulOrTwoPass(device, q, kernels, scratch, out_va, out_stride, tokens, want_unrot, mm_opts);
+        if (want_unrot and !did_fused_unrot) {
             var u_opts = opts;
             if (!sopts.unrot_barrier) u_opts.barrier = false;
             try self.submitUnrot(device, q, kernels, out_va, out_stride, tokens, u_opts);
@@ -355,8 +359,112 @@ pub const Projection = struct {
         tokens: u32,
         opts: hal.DispatchOpts,
     ) !void {
+        _ = try self.submitMatmulOrTwoPass(device, q, kernels, scratch, out_va, out_stride, tokens, false, opts);
+    }
+
+    /// Runs `decode_to_i8` + pure signed `int8 x int8` `i8_gemm_a8_bm64_bn128` when eligible,
+    /// returning `true` if `unrot_out` was fused inline into the matmul.
+    pub fn submitMatmulOrTwoPass(
+        self: Projection,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernels: *const fitq.Fitq2Kernels,
+        scratch: Scratch,
+        out_va: u64,
+        out_stride: u32,
+        tokens: u32,
+        apply_unrot: bool,
+        opts: hal.DispatchOpts,
+    ) !bool {
         const k = self.desc.k_cols;
         const n = self.desc.r_total;
+        if (tokens > 4 and self.twopass_va != 0 and self.twopass_bytes > 0 and kernels.has_twopass) {
+            if (kernels.forCodeDecodeToI8(self.desc.code)) |dec_kern| {
+                if (fitq2_twopass.planTwoPass(.{
+                    .min_m = fitq2_twopass.DEFAULT_MIN_M,
+                    .min_code = abi.HIX2_FITQ_CODE_FQ0P5,
+                    .m_tokens = tokens,
+                    .r_total = n,
+                    .k_total = k,
+                    .out_stride = out_stride,
+                    .code = self.desc.code,
+                    .rot_out = self.desc.rot_out,
+                    .apply_unrot = apply_unrot and self.desc.rot_out > 1,
+                    .unit_bits = self.desc.pad[0],
+                    .eff_scale_va = self.desc.eff_scale_va,
+                    .out_signs_va = self.desc.out_signs_va,
+                    .scratch_bytes = self.twopass_bytes,
+                })) |tp| {
+                    var r0: u32 = 0;
+                    while (r0 < tp.r_total) : (r0 += tp.n_chunk) {
+                        const ns = fitq2_twopass.chunkRowCount(tp, r0);
+                        const sk = tp.split_k;
+                        const fuse_u = tp.canFuseUnrot();
+                        const da = abi.Hix2Fitq2DecodeToI8Args{
+                            .desc_va = self.desc_va,
+                            .out_i8_va = self.twopass_va,
+                            .r0 = r0,
+                            .ns = ns,
+                            .n_kt = tp.n_kt,
+                            ._pad = 0,
+                        };
+                        const dec_opts = if (r0 == 0) opts else hal.DispatchOpts{ .flush_doorbell = false, .barrier = true };
+                        try device.submitKernelEx(q, dec_kern, .{ fitq2_twopass.decodeGridX(ns, tp.n_kt), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&da), null, dec_opts);
+                        const mm2 = abi.Hix2Fitq2I8GemmA8Args{
+                            .x_i8_va = scratch.activation.va,
+                            .x_sc_va = scratch.scales.va,
+                            .x_sum_va = scratch.sums.va,
+                            .w_i8_va = self.twopass_va,
+                            .eff_scale_va = fitq2_twopass.effScaleVa(self.desc.eff_scale_va, r0),
+                            .out_signs_va = if (fuse_u) fitq2_twopass.outSignsVa(self.desc.out_signs_va, r0) else 0,
+                            .out_va = if (sk > 1) self.twopass_va + tp.partial_off_bytes else fitq2_twopass.outVaOffset(out_va, r0, false),
+                            .M = tokens,
+                            .ns = ns,
+                            .K = tp.k_total,
+                            .out_stride = if (sk > 1) ns else out_stride,
+                            .shift_c = tp.shift_c,
+                            .unit = tp.unit,
+                            .flags = if (fuse_u) abi.HIX2_FITQ2_I8_GEMM_FLAG_UNROT else 0,
+                            .split_k = sk,
+                        };
+                        const p2_k = if (sk > 1) kernels.i8_gemm_a8_bm64_bn128_splitk else kernels.i8_gemm_a8_bm64_bn128;
+                        try device.submitKernelEx(q, p2_k, .{ fitq2_twopass.gemmGridX(tokens), fitq2_twopass.gemmGridY(ns), sk }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm2), null, .{ .flush_doorbell = false, .barrier = true });
+                        if (sk > 1) {
+                            if (tp.fuse_unrot) {
+                                const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
+                                    .partial_va = self.twopass_va + tp.partial_off_bytes,
+                                    .eff_scale_va = fitq2_twopass.effScaleVa(self.desc.eff_scale_va, r0),
+                                    .out_signs_va = fitq2_twopass.outSignsVa(self.desc.out_signs_va, r0),
+                                    .out_va = fitq2_twopass.outVaOffset(out_va, r0, false),
+                                    .m_tokens = tokens,
+                                    .r_total = ns,
+                                    .out_stride = out_stride,
+                                    .split_k = sk,
+                                    .rot_out = self.desc.rot_out,
+                                    .out_f32 = 0,
+                                };
+                                try device.submitKernelEx(q, kernels.splitk_reduce_unrot, .{ (ns + 511) / 512, tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_args), null, .{ .flush_doorbell = false, .barrier = true });
+                            } else {
+                                const red_args = abi.Hix2V5SplitKReduceArgs{
+                                    .partial_va = self.twopass_va + tp.partial_off_bytes,
+                                    .row_scale_va = fitq2_twopass.effScaleVa(self.desc.eff_scale_va, r0),
+                                    .x_sc_va = 0,
+                                    .out_va = fitq2_twopass.outVaOffset(out_va, r0, false),
+                                    .m_tokens = tokens,
+                                    .r_total = ns,
+                                    .out_stride = out_stride,
+                                    .split_k = sk,
+                                    .out_f32 = 0,
+                                    .pad = 0,
+                                };
+                                try device.submitKernelEx(q, kernels.splitk_reduce, .{ (ns + 255) / 256, tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&red_args), null, .{ .flush_doorbell = false, .barrier = true });
+                            }
+                        }
+                    }
+                    return tp.fuse_unrot;
+                }
+            }
+        }
         const matmul = kernels.forCode(self.desc.code);
         const tile = verifyTile(matmul, tokens, k, n, self.multi_row_gemv);
         const multi = multiRowGemv(matmul, tokens, self.multi_row_gemv);
@@ -397,6 +505,7 @@ pub const Projection = struct {
                     opts,
                 );
             }
+            return false;
         } else {
             const gemm = abi.Hix2FitqGemmA8Args{
                 .x_i8_va = scratch.activation.va,
@@ -424,6 +533,7 @@ pub const Projection = struct {
                 const cfg = self.prefill.launch(matmul, tokens, k, n);
                 try device.submitKernelEx(q, cfg.kernel, cfg.grid, cfg.block, 0, std.mem.asBytes(&gemm), null, opts);
             }
+            return false;
         }
     }
 

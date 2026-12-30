@@ -1345,7 +1345,12 @@ pub const RankState = struct {
     fitq2_decode_stage: ?fitq2_experts.DecodeStage = null,
     fitq2_stage_overlap: ?fitq2_experts.DecodeStageOverlap = null,
     /// FITQ2 dense projections (`Ds41Mat.fitq2`): kernels plus activation scratch for the widest K.
-    dense_fitq2: ?struct { kernels: fitq_loader_common.Fitq2Kernels, scratch: fitq2_projection.Scratch } = null,
+    dense_fitq2: ?struct {
+        kernels: fitq_loader_common.Fitq2Kernels,
+        scratch: fitq2_projection.Scratch,
+        twopass_va: u64 = 0,
+        twopass_bytes: u64 = 0,
+    } = null,
     dspark_concat_taps_k: ?hal.KernelDesc = null,
     engram_arena: ?VramArena = null,
     engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
@@ -1447,8 +1452,12 @@ pub const RankState = struct {
     span_res_va: u64 = 0,
     span_gates_va: u64 = 0,
     span_prev_gates_va: u64 = 0,
-    span_eids_va: u64 = 0,
-    span_eweights_va: u64 = 0,
+    span_eids_s: VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    span_eweights_s: VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    span_sub_res_bytes: usize = 0,
+    span_sub_gates_bytes: usize = 0,
+    span_sub_eids_bytes: usize = 0,
+    span_sub_eweights_bytes: usize = 0,
 };
 
 const MegaKvSessionSet = struct {
@@ -2300,10 +2309,15 @@ pub const Runner = struct {
         if (quant_mode == .fitq2) {
             tot += fitq2_experts.Forward.scratchBytes(m, @intCast(tk), @intCast(h), mc.intermediate_size);
             tot += denseFitq2ScratchBytes(m, @intCast(@max(max_k, o_grp_in)));
+            if (!is_metal) tot += 12 * 1024 * 1024 + 256; // dense FITQ2 two-pass decoded int8 weight buffer
             if (has_engram) tot += denseFitq2ScratchBytes(m, mc.engram_head_dim * mc.engram_n_heads * (@max(mc.engram_max_ngram_size, 2) - 1));
         }
         tot += estimateSpanScratchBytes(mc, rcfg.max_chunk, rcfg.prefill_span);
         return tot + 4 * 1024 * 1024;
+    }
+
+    pub fn spanSubBytes(row_count: usize, row_bytes: usize) usize {
+        return std.mem.alignForward(usize, row_count * row_bytes, 256);
     }
 
     pub fn estimateSpanScratchBytes(mc: *const model_config.ModelConfig, max_chunk: u32, prefill_span: u32) usize {
@@ -2502,17 +2516,31 @@ pub const Runner = struct {
             else
                 null;
             errdefer if (fitq2_stage_overlap) |stage| stage.deinit(allocator, device, dev_i);
+            const fitq2_tp_bytes: u64 = if (!is_metal and dense_fitq_k > 0 and fitq2_kernels.?.has_twopass) 12 * 1024 * 1024 else 0;
+            const fitq2_tp_va: u64 = if (fitq2_tp_bytes > 0) (try arena.alloc(@intCast(fitq2_tp_bytes), 256)).va else 0;
             const dense_fitq2: @FieldType(RankState, "dense_fitq2") = if (dense_fitq_k > 0) .{
                 .kernels = fitq2_kernels.?,
                 .scratch = try fitq2_projection.Scratch.alloc(&arena, @intCast(m), dense_fitq_k),
+                .twopass_va = fitq2_tp_va,
+                .twopass_bytes = fitq2_tp_bytes,
             } else null;
 
             const ids_s = try arena.alloc(m * 4, 256);
-            const res_va = (try arena.alloc(m * hc * h * res_elem_bytes, 256)).va;
+            const span_cap_u32: u32 = if (!is_metal and rcfg.prefill_span >= 2) rcfg.prefill_span else 0;
+            const span_cap_n: usize = span_cap_u32;
             const gates_alloc_rows: usize = computeSelAllocRows(m, w_ranks.len);
+            const span_sub_res_bytes: usize = if (span_cap_n >= 2) spanSubBytes(m, hc * h * res_elem_bytes) else 0;
+            const span_sub_gates_bytes: usize = if (span_cap_n >= 2) spanSubBytes(gates_alloc_rows, mhc_gates_cols * @sizeOf(f32)) else 0;
+            const span_sub_eids_bytes: usize = if (span_cap_n >= 2) spanSubBytes(m, tk * @sizeOf(i32)) else 0;
+            const span_sub_eweights_bytes: usize = if (span_cap_n >= 2) spanSubBytes(m, tk * @sizeOf(f32)) else 0;
+            const span_res_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * span_sub_res_bytes, 256)).va else 0;
+            const span_gates_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * span_sub_gates_bytes, 256)).va else 0;
+            const span_prev_gates_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * span_sub_gates_bytes, 256)).va else 0;
+            // Alias slot 0 of the spanned buffers as the single-chunk scratch (saves ~160 MiB/GPU).
+            const res_va: u64 = if (span_cap_n >= 2) span_res_va else (try arena.alloc(m * hc * h * res_elem_bytes, 256)).va;
             const mhc_gates_shard_rows: usize = if (!is_metal and w_ranks.len > 1) computeIdxSelShardRows(m, w_ranks.len) else 0;
-            const gates_va = (try arena.alloc(gates_alloc_rows * mhc_gates_cols * 4, 256)).va;
-            const prev_gates_va = (try arena.alloc(gates_alloc_rows * mhc_gates_cols * 4, 256)).va;
+            const gates_va: u64 = if (span_cap_n >= 2) span_gates_va else (try arena.alloc(gates_alloc_rows * mhc_gates_cols * 4, 256)).va;
+            const prev_gates_va: u64 = if (span_cap_n >= 2) span_prev_gates_va else (try arena.alloc(gates_alloc_rows * mhc_gates_cols * 4, 256)).va;
             const mhc_gates_shard_va: u64 = if (mhc_gates_shard_rows > 0) (try arena.alloc(mhc_gates_shard_rows * mhc_gates_cols * 4, 256)).va else 0;
             const mhc_part_va = (try arena.alloc(m * 64 * 25 * 4, 256)).va;
             const router_sc_va = (try arena.alloc(m * mc.n_routed_experts * 4, 256)).va;
@@ -2590,8 +2618,10 @@ pub const Runner = struct {
             const comp_kv_tmp_va = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
             const comp_kv_stage_va: u64 = if (!is_metal) (try arena.alloc(m * mc.head_dim * 2, 256)).va else 0;
             const comp_gate_tmp_va = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
-            const eids_s = try arena.alloc(m * tk * 4, 256);
-            const eweights_s = try arena.alloc(m * tk * 4, 256);
+            const span_eids_s: VramSlice = if (span_cap_n >= 2) try arena.alloc(span_cap_n * span_sub_eids_bytes, 256) else .{ .va = 0, .offset = 0, .size = 0 };
+            const span_eweights_s: VramSlice = if (span_cap_n >= 2) try arena.alloc(span_cap_n * span_sub_eweights_bytes, 256) else .{ .va = 0, .offset = 0, .size = 0 };
+            const eids_s: VramSlice = if (span_cap_n >= 2) .{ .va = span_eids_s.va, .offset = span_eids_s.offset, .size = m * tk * 4 } else try arena.alloc(m * tk * 4, 256);
+            const eweights_s: VramSlice = if (span_cap_n >= 2) .{ .va = span_eweights_s.va, .offset = span_eweights_s.offset, .size = m * tk * 4 } else try arena.alloc(m * tk * 4, 256);
             const wave_eids_va = (try arena.alloc(m * tk * 4, 256)).va;
             const wave_eweights_va = (try arena.alloc(m * tk * 4, 256)).va;
             const max_moe_blocks: usize = @max(@as(usize, 512), (m * tk + 512 * 32 + 3) / 4 + 64);
@@ -2679,14 +2709,7 @@ pub const Runner = struct {
             }
 
             const max_p = m * tk;
-            const span_cap_u32: u32 = if (!is_metal and rcfg.prefill_span >= 2) rcfg.prefill_span else 0;
-            const span_cap_n: usize = span_cap_u32;
             const span_ids_s: VramSlice = if (span_cap_n >= 2) try arena.alloc(span_cap_n * m * @sizeOf(u32), 256) else .{ .va = 0, .offset = 0, .size = 0 };
-            const span_res_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * m * hc * h * @sizeOf(f32), 256)).va else 0;
-            const span_gates_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * m * mhc_gates_cols * @sizeOf(f32), 256)).va else 0;
-            const span_prev_gates_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * m * mhc_gates_cols * @sizeOf(f32), 256)).va else 0;
-            const span_eids_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * m * tk * @sizeOf(i32), 256)).va else 0;
-            const span_eweights_va: u64 = if (span_cap_n >= 2) (try arena.alloc(span_cap_n * m * tk * @sizeOf(f32), 256)).va else 0;
             const rk_wave_rids = try allocator.alloc(u32, max_p);
             errdefer allocator.free(rk_wave_rids);
             const rk_wave_wts = try allocator.alloc(f32, max_p);
@@ -2769,8 +2792,12 @@ pub const Runner = struct {
                 .span_res_va = span_res_va,
                 .span_gates_va = span_gates_va,
                 .span_prev_gates_va = span_prev_gates_va,
-                .span_eids_va = span_eids_va,
-                .span_eweights_va = span_eweights_va,
+                .span_eids_s = span_eids_s,
+                .span_eweights_s = span_eweights_s,
+                .span_sub_res_bytes = span_sub_res_bytes,
+                .span_sub_gates_bytes = span_sub_gates_bytes,
+                .span_sub_eids_bytes = span_sub_eids_bytes,
+                .span_sub_eweights_bytes = span_sub_eweights_bytes,
                 .q_idx_sc_va = q_idx_sc_va,
                 .w_idx_va = w_idx_va,
                 .scores_va = scores_va,
@@ -4150,6 +4177,10 @@ pub const Runner = struct {
         const is_tp4_rdna2 = (self.ranks.len == 4 and rk.w.quant_mode == .fitq2 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"));
         proj.multi_row_gemv = is_tp4_rdna2;
         if (is_tp4_rdna2) proj.row_select_world = 4;
+        if (rk.dense_fitq2) |st| {
+            proj.twopass_va = st.twopass_va;
+            proj.twopass_bytes = st.twopass_bytes;
+        }
         return proj;
     }
 
@@ -7167,8 +7198,8 @@ pub const Runner = struct {
 
         var has_prev = (layer_start > 0);
         var cand_sharded_for_chunk = false;
-        const do_prof = (self.prof_phases and (parity_graph == null) and (m_tokens <= 8 or m_tokens >= 256)) or
-            (self.prof_prefill and (parity_graph == null) and m_tokens >= 16);
+        const do_prof = (span_mode == .full) and ((self.prof_phases and (parity_graph == null) and (m_tokens <= 8 or m_tokens >= 256)) or
+            (self.prof_prefill and (parity_graph == null) and m_tokens >= 16));
         const use_gpu_ts = do_prof and (!self.is_metal and self.device.vtable.readSignalTs != null and self.prof_ts_sigs.len > 1);
         var ts_len: usize = 0;
         var p_acc: [PROF_BUCKET_COUNT]f64 = @splat(0.0);
@@ -7649,13 +7680,14 @@ pub const Runner = struct {
                         q_proj.prefill = self.fitq2_prefill;
                         try q_proj.submitQuant(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, ref.desc.k_cols, m_tokens, .{ .flush_doorbell = false });
                         const overlap_dense = (m_tokens <= 4);
+                        var fused_unrot_flags: [6]bool = @splat(false);
                         for (shared_buf[0..shared_n], 0..) |item, idx| {
                             const p = self.configureFitq2Proj(rk, item.proj);
-                            try p.submitMatmul(self.device, rk.q, &st.kernels, st.scratch, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (idx == 0 or !overlap_dense) });
+                            fused_unrot_flags[idx] = try p.submitMatmulOrTwoPass(self.device, rk.q, &st.kernels, st.scratch, item.out_va, p.desc.r_total, m_tokens, p.desc.rot_out > 1, .{ .flush_doorbell = false, .barrier = (idx == 0 or !overlap_dense) });
                         }
                         var first_u = true;
-                        for (shared_buf[0..shared_n]) |item| {
-                            if (item.proj.desc.rot_out <= 1) continue;
+                        for (shared_buf[0..shared_n], 0..) |item, idx| {
+                            if (item.proj.desc.rot_out <= 1 or fused_unrot_flags[idx]) continue;
                             var p = item.proj;
                             p.prefill = self.fitq2_prefill;
                             try p.submitUnrot(self.device, rk.q, &st.kernels, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (first_u or !overlap_dense) });
@@ -8327,8 +8359,13 @@ pub const Runner = struct {
                             const skip_in_copy = can_strided_in and (mat_g == .hi2v6);
                             const skip_in_copy_trellis = (!self.is_metal and rk.w.quant_mode == .trellismx and mat_g == .i8_blk and
                                 rk.k.trellis_quant_i8_row != null and (o_grp_in & 3) == 0 and (row_in_stride & 3) == 0);
+                            const skip_in_copy_fitq2 = (!self.is_metal and mat_g == .fitq2 and rk.dense_fitq2 != null);
                             const skip_out_copy = (!self.is_metal and mat_g != .f16_or_bf16);
-                            if (skip_in_copy) {
+                            if (skip_in_copy_fitq2) {
+                                const st = &rk.dense_fitq2.?;
+                                try self.submitFitq2Dense(rk, mat_g.fitq2, &st.kernels, st.scratch, grp_in_va, row_in_stride, grp_out_va, row_out_stride, m_tokens);
+                                continue;
+                            } else if (skip_in_copy) {
                                 try self.sub(rk, rk.k.ds41_fwht_quant_i8_strided.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41FwhtQuantStridedArgs{
                                     .x_va = grp_in_va,
                                     .out_i8_va = rk.x_i8_va,
@@ -10917,10 +10954,75 @@ pub const Runner = struct {
         const hc: usize = @max(mc.hc_count, 4);
         const tk: usize = @max(mc.num_experts_per_tok, 6);
         const layer_count: usize = mc.num_hidden_layers;
-        const res_row_bytes: usize = hc * h * @sizeOf(f32);
-        const gates_row_bytes: usize = mhc_gates_cols * @sizeOf(f32);
-        const eids_row_bytes: usize = tk * @sizeOf(i32);
-        const eweights_row_bytes: usize = tk * @sizeOf(f32);
+
+        const SavedSpanPtrs = struct {
+            res_va: u64,
+            gates_va: u64,
+            prev_gates_va: u64,
+            eids_va: u64,
+            eids_offset: usize,
+            eids_s: VramSlice,
+            eweights_va: u64,
+            eweights_s: VramSlice,
+        };
+        var saved_ptrs: [abi.HIX2_TP_MAX_WORLD]SavedSpanPtrs = undefined;
+        for (self.ranks, 0..) |*rk, ri| {
+            saved_ptrs[ri] = .{
+                .res_va = rk.res_va,
+                .gates_va = rk.gates_va,
+                .prev_gates_va = rk.prev_gates_va,
+                .eids_va = rk.eids_va,
+                .eids_offset = rk.eids_offset,
+                .eids_s = rk.eids_s,
+                .eweights_va = rk.eweights_va,
+                .eweights_s = rk.eweights_s,
+            };
+        }
+        defer for (self.ranks, 0..) |*rk, ri| {
+            const sp = saved_ptrs[ri];
+            rk.res_va = sp.res_va;
+            rk.gates_va = sp.gates_va;
+            rk.prev_gates_va = sp.prev_gates_va;
+            rk.eids_va = sp.eids_va;
+            rk.eids_offset = sp.eids_offset;
+            rk.eids_s = sp.eids_s;
+            rk.eweights_va = sp.eweights_va;
+            rk.eweights_s = sp.eweights_s;
+        };
+
+        const bindSpanSlot = struct {
+            fn bind(ranks: []RankState, si: usize, eids_size: usize, eweights_size: usize) void {
+                for (ranks) |*rk| {
+                    const res_off: u64 = @intCast(si * rk.span_sub_res_bytes);
+                    const gates_off: u64 = @intCast(si * rk.span_sub_gates_bytes);
+                    const eids_off: usize = si * rk.span_sub_eids_bytes;
+                    const eweights_off: usize = si * rk.span_sub_eweights_bytes;
+                    rk.res_va = rk.span_res_va + res_off;
+                    rk.gates_va = rk.span_gates_va + gates_off;
+                    rk.prev_gates_va = rk.span_prev_gates_va + gates_off;
+                    rk.eids_va = rk.span_eids_s.va + @as(u64, eids_off);
+                    rk.eids_offset = rk.span_eids_s.offset + eids_off;
+                    rk.eids_s = .{ .va = rk.eids_va, .offset = rk.eids_offset, .size = eids_size };
+                    rk.eweights_va = rk.span_eweights_s.va + @as(u64, eweights_off);
+                    rk.eweights_s = .{ .va = rk.eweights_va, .offset = rk.span_eweights_s.offset + eweights_off, .size = eweights_size };
+                }
+            }
+        }.bind;
+
+        const do_span_prof = (self.prof_phases or self.prof_prefill) and
+            !self.is_metal and
+            self.device.vtable.readSignalTs != null and
+            self.prof_ts_sigs.len >= layer_count * 4 + 2;
+        var span_ts_len: usize = 0;
+        const spanMark = struct {
+            fn mark(r: *Runner, enabled: bool, bucket: u8, n_ts: *usize) !void {
+                if (!enabled or n_ts.* >= r.prof_ts_sigs.len) return;
+                const slot = n_ts.*;
+                try r.device.submitBarrierEx(r.ranks[0].q, &.{}, &r.prof_ts_sigs[slot], .{ .flush_doorbell = false });
+                r.prof_ts_buckets[slot] = bucket;
+                n_ts.* = slot + 1;
+            }
+        }.mark;
 
         const fitq2_stage = if (rk0.w.fitq2_pager) |pager| pager.canUsePrefillDualStage() else false;
         errdefer if (fitq2_stage) {
@@ -10941,7 +11043,7 @@ pub const Runner = struct {
                 const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
                 const sub_m: u32 = @intCast(sub_r.len);
                 const sub_ids_va = rk.span_ids_s.va + @as(u64, sub_r.start) * @sizeOf(u32);
-                const sub_res_va = rk.span_res_va + @as(u64, si * sub_max) * res_row_bytes;
+                const sub_res_va = rk.span_res_va + @as(u64, si * rk.span_sub_res_bytes);
                 try self.sub(rk, rk.k.embed_gather, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EmbedArgs{
                     .ids_va = sub_ids_va,
                     .embed_va = rk.w.embed_va,
@@ -10963,6 +11065,8 @@ pub const Runner = struct {
         const ktrace_span = self.prof_session != null;
         var ktrace_layer_open = false;
         errdefer if (ktrace_span and ktrace_layer_open) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
+        try spanMark(self, do_span_prof, 0xFF, &span_ts_len);
+
         for (0..layer_count) |li| {
             if (ktrace_span) {
                 self.prof_session.?.beginKernelTraceStep();
@@ -10976,7 +11080,7 @@ pub const Runner = struct {
             else
                 null;
 
-            // Phase A: run Engram + attention/MLA/indexer/wo/AR + FFN mHC/router across all sub-chunks.
+            // Phase A: run Engram + attention/MLA/indexer/wo/AR + FFN mHC/router directly in span_* slots (zero-copy).
             for (0..n_subs) |si| {
                 const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
                 const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
@@ -10987,19 +11091,7 @@ pub const Runner = struct {
                     if (si >= 2) try self.syncAll();
                     try self.prepareEngramSlot(eslot, ebuf, sub_toks, sub_pos, ngram_opt);
                 }
-
-                const res_bytes = sub_r.len * res_row_bytes;
-                const gates_bytes = sub_r.len * gates_row_bytes;
-                const eids_bytes = sub_r.len * eids_row_bytes;
-                const eweights_bytes = sub_r.len * eweights_row_bytes;
-                const slot_tok_off: u64 = @as(u64, si * sub_max);
-
-                for (self.ranks) |*rk| {
-                    try self.device.submitCopyAsync(rk.q, rk.res_va, rk.span_res_va + slot_tok_off * res_row_bytes, res_bytes, null);
-                    if (li > 0) {
-                        try self.device.submitCopyAsync(rk.q, rk.prev_gates_va, rk.span_prev_gates_va + slot_tok_off * gates_row_bytes, gates_bytes, null);
-                    }
-                }
+                bindSpanSlot(self.ranks, si, sub_r.len * tk * @sizeOf(i32), sub_r.len * tk * @sizeOf(f32));
                 const steer_ctx = try self.prepareSteerUniform(@intCast(sub_r.len), req_alpha, true);
                 try self.runForwardCore(
                     kv,
@@ -11022,39 +11114,22 @@ pub const Runner = struct {
                     false,
                     false,
                 );
-                for (self.ranks) |*rk| {
-                    try self.device.submitCopyAsync(rk.q, rk.span_res_va + slot_tok_off * res_row_bytes, rk.res_va, res_bytes, null);
-                    try self.device.submitCopyAsync(rk.q, rk.span_gates_va + slot_tok_off * gates_row_bytes, rk.gates_va, gates_bytes, null);
-                    try self.device.submitCopyAsync(rk.q, rk.span_prev_gates_va + slot_tok_off * gates_row_bytes, rk.prev_gates_va, gates_bytes, null);
-                    try self.device.submitCopyAsync(rk.q, rk.span_eids_va + slot_tok_off * eids_row_bytes, rk.eids_va, eids_bytes, null);
-                    try self.device.submitCopyAsync(rk.q, rk.span_eweights_va + slot_tok_off * eweights_row_bytes, rk.eweights_va, eweights_bytes, null);
-                }
             }
+            try spanMark(self, do_span_prof, 0, &span_ts_len);
 
             // Wait ONCE for layer `li`'s cold-expert bank to arrive over PCIe.
             if (fitq2_stage) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
             }
+            try spanMark(self, do_span_prof, 1, &span_ts_len);
 
-            // Phase B: run shared expert + routed MoE + AR2 + FFN mHC combine across all sub-chunks.
+            // Phase B: run shared expert + routed MoE + AR2 + FFN mHC combine directly in span_* slots (zero-copy).
             for (0..n_subs) |si| {
                 const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
                 const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
                 const sub_pos: u32 = start_pos + @as(u32, @intCast(sub_r.start));
                 const is_final_sub = (li + 1 == layer_count and si + 1 == n_subs);
-                const res_bytes = sub_r.len * res_row_bytes;
-                const gates_bytes = sub_r.len * gates_row_bytes;
-                const eids_bytes = sub_r.len * eids_row_bytes;
-                const eweights_bytes = sub_r.len * eweights_row_bytes;
-                const slot_tok_off: u64 = @as(u64, si * sub_max);
-
-                for (self.ranks) |*rk| {
-                    try self.device.submitCopyAsync(rk.q, rk.res_va, rk.span_res_va + slot_tok_off * res_row_bytes, res_bytes, null);
-                    try self.device.submitCopyAsync(rk.q, rk.gates_va, rk.span_gates_va + slot_tok_off * gates_row_bytes, gates_bytes, null);
-                    try self.device.submitCopyAsync(rk.q, rk.prev_gates_va, rk.span_prev_gates_va + slot_tok_off * gates_row_bytes, gates_bytes, null);
-                    try self.device.submitCopyAsync(rk.q, rk.eids_va, rk.span_eids_va + slot_tok_off * eids_row_bytes, eids_bytes, null);
-                    try self.device.submitCopyAsync(rk.q, rk.eweights_va, rk.span_eweights_va + slot_tok_off * eweights_row_bytes, eweights_bytes, null);
-                }
+                bindSpanSlot(self.ranks, si, sub_r.len * tk * @sizeOf(i32), sub_r.len * tk * @sizeOf(f32));
                 const steer_ctx = try self.prepareSteerUniform(@intCast(sub_r.len), req_alpha, true);
                 try self.runForwardCore(
                     kv,
@@ -11077,12 +11152,8 @@ pub const Runner = struct {
                     false,
                     is_final_sub,
                 );
-                if (li + 1 < layer_count) {
-                    for (self.ranks) |*rk| {
-                        try self.device.submitCopyAsync(rk.q, rk.span_res_va + slot_tok_off * res_row_bytes, rk.res_va, res_bytes, null);
-                    }
-                }
             }
+            try spanMark(self, do_span_prof, 2, &span_ts_len);
 
             // Release layer `li`'s cold-expert bank ONCE after all sub-chunks finish MoE.
             if (fitq2_stage) {
@@ -11104,6 +11175,14 @@ pub const Runner = struct {
             try self.device.waitSignal(rk0.q, rk0.sig_ptr, 60_000_000_000);
         } else {
             try self.syncAll();
+        }
+        if (do_span_prof and span_ts_len > 1) {
+            var sp_acc: [PROF_BUCKET_COUNT]f64 = @splat(0.0);
+            harvestGpuPhaseSignals(self.device, self.prof_ts_sigs[0..span_ts_len], self.prof_ts_buckets[0..span_ts_len], self.prof_sys_freq, &sp_acc);
+            std.debug.print(
+                "[DSV41-SPAN-PROF tokens={d} n_subs={d} pos={d}] phase_a={d:.2}ms wait_cold={d:.2}ms phase_b={d:.2}ms | sum={d:.2}ms\n",
+                .{ tokens.len, n_subs, start_pos, sp_acc[0], sp_acc[1], sp_acc[2], sp_acc[0] + sp_acc[1] + sp_acc[2] },
+            );
         }
         if (fitq2_stage) {
             for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
@@ -13359,4 +13438,8 @@ test "RunnerConfig span scratch sizing and sub-chunk partitioning" {
     try std.testing.expectEqual(@as(usize, 6144), r3.start);
     try std.testing.expectEqual(@as(usize, 856), r3.len);
     try std.testing.expectEqual(@as(usize, 0), r4.len);
+    // Slot-0 aliasing requires 256-byte aligned per-slot strides for non-overlapping sub-chunks.
+    try std.testing.expectEqual(@as(usize, 0), Runner.spanSubBytes(2048, 24) % 256);
+    try std.testing.expectEqual(@as(usize, 0), Runner.spanSubBytes(2001, 96) % 256);
+    try std.testing.expect(Runner.spanSubBytes(2001, 96) >= 2001 * 96);
 }

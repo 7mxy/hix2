@@ -2316,7 +2316,6 @@ pub const Runner = struct {
     fitq2_taper: bool = false,
     fitq2_prefix_kv_only: bool = false,
     tail_pass: ?TailPass = null,
-    fitq2_prefill_tile: fitq2_projection.PrefillTile = .base,
     fitq2_dense_verify: bool = false,
     fitq2_stage_min_uses: u8 = 1,
     fitq2_mask_copy: bool = false,
@@ -3511,7 +3510,6 @@ pub const Runner = struct {
             .fitq2_joint_mla = backend_kind == .kfd_aql and ranks.len == 4 and
                 util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT_MLA") orelse "0"),
             .fitq2_group_index_supported = ranks.len == 4 and !is_metal and device.gfxTarget(dev_indices[0]) == hal.parseGfxTarget("gfx1030"),
-            .fitq2_prefill_tile = fitq2_projection.PrefillTile.select(util.env.getSlice("HIX2_DS41_FITQ2_PREFILL_TILE") orelse "", ranks.len, !is_metal and device.gfxTarget(dev_indices[0]) == hal.parseGfxTarget("gfx1030")),
             .fitq2_dense_verify = !is_metal and util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_dense_verify) orelse "0"),
             .dlc_bypass_mode = dlc_bypass_mode,
             .m1_kernel_override = m1_ov,

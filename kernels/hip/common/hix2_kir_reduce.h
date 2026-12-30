@@ -30,7 +30,64 @@ inline constexpr uint32_t kDpp8Xor4 =
 // v_permlanex16_b32 identity selectors across the opposite 16-lane half -> lane ^ 16.
 inline constexpr uint32_t kPermLaneX16SelLo = 0x76543210u;
 inline constexpr uint32_t kPermLaneX16SelHi = 0xFEDCBA98u;
+// dpp8:[n,n,n,n,n,n,n,n] broadcast selector inside each 8-lane DPP8 segment.
+inline constexpr uint32_t kDpp8Bcast(int n) {
+    return 0x00249249u * static_cast<uint32_t>(n & 7);
+}
 } // namespace dpp_ctrl
+
+// ---------------------------------------------------------------------------
+// Full-Rate DPP8 Row-Share Replacement (gfx1030; radiance PR #57, Apache-2.0)
+// ---------------------------------------------------------------------------
+// On gfx1030, DPP16 row_share (0x150+N) issues at half rate. Placing lanes
+// 0..7 (or 8..15 when HiHalf==true) into both 8-lane segments of each 16-lane
+// row via v_permlane16_b32 allows every subsequent broadcast to use full-rate
+// dpp8:[n8,...,n8]. Bit-identical to row_share<N> with all 32 lanes active.
+template <bool HiHalf>
+__device__ __forceinline__ uint32_t dpp_place_half_u32(uint32_t v) {
+#if defined(HIX2_RDNA)
+    constexpr uint32_t sel = HiHalf ? dpp_ctrl::kPermLaneX16SelHi : dpp_ctrl::kPermLaneX16SelLo;
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_permlane16(static_cast<int>(v), static_cast<int>(v), sel, sel, false, false));
+#else
+    return v;
+#endif
+}
+
+template <int LaneIn8>
+__device__ __forceinline__ uint32_t dpp8_bcast_u32(uint32_t placed) {
+    static_assert(LaneIn8 >= 0 && LaneIn8 < 8, "LaneIn8 must be in 0..7");
+#if defined(HIX2_RDNA)
+    return __builtin_amdgcn_mov_dpp8(placed, dpp_ctrl::kDpp8Bcast(LaneIn8));
+#else
+    return placed;
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ uint32_t dpp_row_share_dpp8(uint32_t v) {
+    static_assert(N >= 0 && N < 16, "row_share lane must be in 0..15");
+#if defined(HIX2_RDNA)
+    return dpp8_bcast_u32<N & 7>(dpp_place_half_u32<(N >= 8)>(v));
+#else
+    return v;
+#endif
+}
+
+// Dispatches to full-rate permlane16+dpp8 on RDNA2 (gfx1030) while preserving
+// existing row_share DPP16 on RDNA1/RDNA3.
+template <int N>
+__device__ __forceinline__ uint32_t dpp_row_share_fast(uint32_t v) {
+    static_assert(N >= 0 && N < 16, "row_share lane must be in 0..15");
+#if defined(HIX2_RDNA2)
+    return dpp_row_share_dpp8<N>(v);
+#elif defined(HIX2_RDNA)
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_update_dpp(0, static_cast<int>(v), 0x150 + N, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
+#else
+    return v;
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Exact Lane-XOR Shuffle (ds_swizzle in hix2_kir_swz.h / permlanex16 / DPP)

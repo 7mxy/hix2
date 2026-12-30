@@ -237,6 +237,7 @@ pub const Projection = struct {
     prefill_tile: PrefillTile = .base,
     twopass_va: u64 = 0,
     twopass_bytes: u64 = 0,
+    twopass_skip_decode: bool = false,
     desc: abi.Hix2FitqDesc,
     desc_va: u64,
     multi_row_gemv: bool = false,
@@ -410,8 +411,11 @@ pub const Projection = struct {
                             .n_kt = tp.n_kt,
                             ._pad = 0,
                         };
-                        const dec_opts = if (r0 == 0) opts else hal.DispatchOpts{ .flush_doorbell = false, .barrier = true };
-                        try device.submitKernelEx(q, dec_kern, .{ fitq2_twopass.decodeGridX(ns, tp.n_kt), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&da), null, dec_opts);
+                        const skip_dec = (self.twopass_skip_decode and tp.n_chunk == tp.r_total and sk == 1);
+                        if (!skip_dec) {
+                            const dec_opts = if (r0 == 0) opts else hal.DispatchOpts{ .flush_doorbell = false, .barrier = true };
+                            try device.submitKernelEx(q, dec_kern, .{ fitq2_twopass.decodeGridX(ns, tp.n_kt), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&da), null, dec_opts);
+                        }
                         const mm2 = abi.Hix2Fitq2I8GemmA8Args{
                             .x_i8_va = scratch.activation.va,
                             .x_sc_va = scratch.scales.va,
@@ -430,7 +434,8 @@ pub const Projection = struct {
                             .split_k = sk,
                         };
                         const p2_k = if (sk > 1) kernels.i8_gemm_a8_bm64_bn128_splitk else kernels.i8_gemm_a8_bm64_bn128;
-                        try device.submitKernelEx(q, p2_k, .{ fitq2_twopass.gemmGridX(tokens), fitq2_twopass.gemmGridY(ns), sk }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm2), null, .{ .flush_doorbell = false, .barrier = true });
+                        const p2_opts: hal.DispatchOpts = if (skip_dec) opts else .{ .flush_doorbell = false, .barrier = true };
+                        try device.submitKernelEx(q, p2_k, .{ fitq2_twopass.gemmGridX(tokens), fitq2_twopass.gemmGridY(ns), sk }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm2), null, p2_opts);
                         if (sk > 1) {
                             if (tp.fuse_unrot) {
                                 const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{

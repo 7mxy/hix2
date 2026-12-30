@@ -2143,3 +2143,247 @@ test "DualQueueEngineAdapter bridges DualQueueSet, scratch guard, and CU-mask ba
     try std.testing.expect(split_ps.dual_queue.total_role_switches > 0);
     try std.testing.expect(split_ps.dual_queue.total_barrier_suppressions > 0);
 }
+
+// ---------------------------------------------------------------------------
+// 2-Piece TP Prefill Collective/Compute Overlap (#305)
+// Clean reimplementation inspired by vllm-rdna PR #251 and radiance PR #73 (Apache-2.0).
+// Splits long TP prefill chunks (e.g. 2x1024 tokens) across two row pieces and
+// runs piece 0's TP collective on a dedicated AQL comm queue concurrently with
+// piece 1's compute on the primary queue, joined solely by AQL barrier packets
+// (zero host waits between pieces; preserves per-row reduction order).
+// ---------------------------------------------------------------------------
+
+pub const TpPrefillOverlapConfig = struct {
+    enabled: bool = false,
+    min_tokens: u32 = 2048,
+    piece_tokens: u32 = 1024,
+};
+
+pub const TpPrefillOverlapBypass = enum(u8) {
+    disabled,
+    not_tp,
+    has_decode,
+    below_threshold,
+    no_comm_lane,
+    invalid_inputs,
+};
+
+pub const TpPrefillPiece = struct {
+    row_start: u32,
+    row_count: u32,
+};
+
+pub const TpPrefillOverlapPlan = struct {
+    overlap: bool,
+    bypass_reason: ?TpPrefillOverlapBypass,
+    pieces: [2]TpPrefillPiece,
+    tp_world: u32,
+    has_comm_queue: bool,
+};
+
+/// Decides whether to split a TP prefill step into 2 balanced row pieces (`2x1024` default)
+/// so piece 0's collective overlaps piece 1's compute on a second AQL queue.
+/// Never activates during decode, on TP=1, below `cfg.min_tokens`, or without a second queue.
+pub fn planTpPrefillTwoPieceOverlap(
+    tp_world: u32,
+    n_decode: usize,
+    prefill_tokens: u32,
+    has_comm_queue: bool,
+    cfg: TpPrefillOverlapConfig,
+) TpPrefillOverlapPlan {
+    const single: [2]TpPrefillPiece = .{
+        .{ .row_start = 0, .row_count = prefill_tokens },
+        .{ .row_start = prefill_tokens, .row_count = 0 },
+    };
+    if (!cfg.enabled) {
+        return .{ .overlap = false, .bypass_reason = .disabled, .pieces = single, .tp_world = tp_world, .has_comm_queue = has_comm_queue };
+    }
+    if (tp_world < 2 or tp_world > MAX_PIPELINE_RANKS) {
+        return .{ .overlap = false, .bypass_reason = if (tp_world < 2) .not_tp else .invalid_inputs, .pieces = single, .tp_world = tp_world, .has_comm_queue = has_comm_queue };
+    }
+    if (n_decode > 0) {
+        return .{ .overlap = false, .bypass_reason = .has_decode, .pieces = single, .tp_world = tp_world, .has_comm_queue = has_comm_queue };
+    }
+    if (prefill_tokens < @max(@as(u32, 2), cfg.min_tokens)) {
+        return .{ .overlap = false, .bypass_reason = .below_threshold, .pieces = single, .tp_world = tp_world, .has_comm_queue = has_comm_queue };
+    }
+    if (!has_comm_queue) {
+        return .{ .overlap = false, .bypass_reason = .no_comm_lane, .pieces = single, .tp_world = tp_world, .has_comm_queue = false };
+    }
+    // Balanced 2-piece split; exact 1024+1024 for 2048 tokens with piece_tokens=1024.
+    const half = prefill_tokens / 2;
+    const p0_len: u32 = if (cfg.piece_tokens > 0 and prefill_tokens == cfg.piece_tokens * 2)
+        cfg.piece_tokens
+    else
+        prefill_tokens - half;
+    const p1_len: u32 = prefill_tokens - p0_len;
+    return .{
+        .overlap = true,
+        .bypass_reason = null,
+        .pieces = .{
+            .{ .row_start = 0, .row_count = p0_len },
+            .{ .row_start = p0_len, .row_count = p1_len },
+        },
+        .tp_world = tp_world,
+        .has_comm_queue = true,
+    };
+}
+
+/// Executes a planned 2-piece TP prefill overlap across `compute_qs` and `comm_qs`
+/// using caller-owned signals and AQL barrier packets (zero host waits between pieces,
+/// and no premature signal free while async GPU work is still in flight):
+///   1. `compute_qs`: piece 0 compute -> signal `p0_compute_done[r]`
+///   2. `comm_qs`: wait `p0_compute_done[r]` -> piece 0 collective -> signal `p0_comm_done[r]`
+///   3. `compute_qs`: (concurrent with step 2!) piece 1 compute
+///   4. `compute_qs`: wait `p0_comm_done[r]` -> piece 1 collective
+///
+/// Caller owns `p0_compute_done[0..tp_world]` and `p0_comm_done[0..tp_world]` and must
+/// free/reuse them only after both queues have retired the step.
+/// Fails closed with `error.SameQueueDeadlockRisk` if any rank aliases compute and comm queue.
+pub fn submitTwoPieceTpPrefillOverlap(
+    comptime QueueT: type,
+    comptime SigT: type,
+    device: anytype,
+    plan: TpPrefillOverlapPlan,
+    compute_qs: []const QueueT,
+    comm_qs: []const QueueT,
+    p0_compute_done: []SigT,
+    p0_comm_done: []SigT,
+    ctx: anytype,
+    submit_compute: *const fn (ctx_arg: @TypeOf(ctx), piece_idx: u1, piece: TpPrefillPiece) anyerror!void,
+    submit_collective: *const fn (ctx_arg: @TypeOf(ctx), piece_idx: u1, piece: TpPrefillPiece, queues: []const QueueT) anyerror!void,
+) !void {
+    if (!plan.overlap) return error.InvalidPlan;
+    const w: usize = plan.tp_world;
+    if (w < 2 or w > MAX_PIPELINE_RANKS or compute_qs.len != w or comm_qs.len != w or
+        p0_compute_done.len < w or p0_comm_done.len < w)
+    {
+        return error.InvalidArgs;
+    }
+    for (0..w) |r| {
+        if (compute_qs[r].idx == comm_qs[r].idx) return error.SameQueueDeadlockRisk;
+    }
+
+    // 1. Piece 0 compute on compute_qs, then publish p0_compute_done[r].
+    try submit_compute(ctx, 0, plan.pieces[0]);
+    for (0..w) |r| {
+        try device.submitBarrier(compute_qs[r], &.{}, &p0_compute_done[r]);
+    }
+
+    // 2. Comm lane waits on p0_compute_done[r] and runs piece 0 collective.
+    for (0..w) |r| {
+        try device.submitBarrier(comm_qs[r], &.{p0_compute_done[r]}, null);
+    }
+    try submit_collective(ctx, 0, plan.pieces[0], comm_qs);
+    for (0..w) |r| {
+        try device.submitBarrier(comm_qs[r], &.{}, &p0_comm_done[r]);
+    }
+
+    // 3. Piece 1 compute runs concurrently on compute_qs before joining p0_comm_done[r].
+    try submit_compute(ctx, 1, plan.pieces[1]);
+    for (0..w) |r| {
+        try device.submitBarrier(compute_qs[r], &.{p0_comm_done[r]}, null);
+    }
+
+    // 4. Piece 1 collective executes strictly after piece 0 collective completed.
+    try submit_collective(ctx, 1, plan.pieces[1], compute_qs);
+}
+
+test "TpPrefillTwoPieceOverlap plans 2x1024 split, bypasses unsafe regimes, and chains AQL barriers with zero host waits" {
+    const t = std.testing;
+    const cfg = TpPrefillOverlapConfig{ .enabled = true, .min_tokens = 2048, .piece_tokens = 1024 };
+
+    // 1. Exact 2x1024 split at TP=2/4/8
+    for ([_]u32{ 2, 4, 8 }) |w| {
+        const p = planTpPrefillTwoPieceOverlap(w, 0, 2048, true, cfg);
+        try t.expect(p.overlap);
+        try t.expectEqual(@as(?TpPrefillOverlapBypass, null), p.bypass_reason);
+        try t.expectEqual(@as(u32, 0), p.pieces[0].row_start);
+        try t.expectEqual(@as(u32, 1024), p.pieces[0].row_count);
+        try t.expectEqual(@as(u32, 1024), p.pieces[1].row_start);
+        try t.expectEqual(@as(u32, 1024), p.pieces[1].row_count);
+    }
+    // 2. Odd larger count balances cleanly
+    const p_odd = planTpPrefillTwoPieceOverlap(4, 0, 3001, true, cfg);
+    try t.expect(p_odd.overlap);
+    try t.expectEqual(@as(u32, 1501), p_odd.pieces[0].row_count);
+    try t.expectEqual(@as(u32, 1500), p_odd.pieces[1].row_count);
+    try t.expectEqual(@as(u32, 1501), p_odd.pieces[1].row_start);
+
+    // 3. Safe bypasses: disabled, TP=1, decode present, <2048 tokens, missing comm queue
+    try t.expectEqual(TpPrefillOverlapBypass.disabled, planTpPrefillTwoPieceOverlap(4, 0, 2048, true, .{}).bypass_reason.?);
+    try t.expectEqual(TpPrefillOverlapBypass.not_tp, planTpPrefillTwoPieceOverlap(1, 0, 2048, true, cfg).bypass_reason.?);
+    try t.expectEqual(TpPrefillOverlapBypass.has_decode, planTpPrefillTwoPieceOverlap(4, 1, 2048, true, cfg).bypass_reason.?);
+    try t.expectEqual(TpPrefillOverlapBypass.below_threshold, planTpPrefillTwoPieceOverlap(4, 0, 1024, true, cfg).bypass_reason.?);
+    try t.expectEqual(TpPrefillOverlapBypass.no_comm_lane, planTpPrefillTwoPieceOverlap(4, 0, 2048, false, cfg).bypass_reason.?);
+
+    // 4. Mock HAL verifies exact AQL barrier happens-before order, zero host waits, and caller-owned signal lifetime.
+    const MockQ = struct { dev_idx: u32, idx: u32 };
+    const MockSig = struct { id: u32 };
+    const MockDev = struct {
+        barriers: usize = 0,
+        host_waits: usize = 0,
+        events: [64]u8 = undefined,
+        n_events: usize = 0,
+
+        pub fn submitBarrier(self: *@This(), _: MockQ, deps: []const MockSig, sig: ?*MockSig) !void {
+            self.barriers += 1;
+            if (self.n_events < self.events.len) {
+                self.events[self.n_events] = if (sig != null) 'S' else if (deps.len > 0) 'W' else 'B';
+                self.n_events += 1;
+            }
+        }
+    };
+    const RecCtx = struct {
+        dev: *MockDev,
+        compute_qs: []const MockQ,
+        comm_qs: []const MockQ,
+        fail_at_p1_compute: bool = false,
+        fn onCompute(c: *@This(), piece_idx: u1, _: TpPrefillPiece) !void {
+            if (piece_idx == 1 and c.fail_at_p1_compute) return error.OutOfMemory;
+            c.dev.events[c.dev.n_events] = if (piece_idx == 0) '0' else '1';
+            c.dev.n_events += 1;
+        }
+        fn onCollective(c: *@This(), piece_idx: u1, _: TpPrefillPiece, qs: []const MockQ) !void {
+            if (piece_idx == 0) {
+                try std.testing.expectEqual(c.comm_qs.ptr, qs.ptr);
+            } else {
+                try std.testing.expectEqual(c.compute_qs.ptr, qs.ptr);
+            }
+            c.dev.events[c.dev.n_events] = if (piece_idx == 0) 'a' else 'b';
+            c.dev.n_events += 1;
+        }
+    };
+
+    const plan4 = planTpPrefillTwoPieceOverlap(4, 0, 2048, true, cfg);
+    const comp_qs = [_]MockQ{
+        .{ .dev_idx = 0, .idx = 10 }, .{ .dev_idx = 1, .idx = 11 },
+        .{ .dev_idx = 2, .idx = 12 }, .{ .dev_idx = 3, .idx = 13 },
+    };
+    const comm_qs = [_]MockQ{
+        .{ .dev_idx = 0, .idx = 20 }, .{ .dev_idx = 1, .idx = 21 },
+        .{ .dev_idx = 2, .idx = 22 }, .{ .dev_idx = 3, .idx = 23 },
+    };
+    var p0_c = [_]MockSig{ .{ .id = 1 }, .{ .id = 2 }, .{ .id = 3 }, .{ .id = 4 } };
+    var p0_m = [_]MockSig{ .{ .id = 5 }, .{ .id = 6 }, .{ .id = 7 }, .{ .id = 8 } };
+    var dev = MockDev{};
+    var rctx = RecCtx{ .dev = &dev, .compute_qs = &comp_qs, .comm_qs = &comm_qs };
+    try submitTwoPieceTpPrefillOverlap(MockQ, MockSig, &dev, plan4, &comp_qs, &comm_qs, &p0_c, &p0_m, &rctx, RecCtx.onCompute, RecCtx.onCollective);
+    try t.expectEqual(@as(usize, 0), dev.host_waits);
+    try t.expectEqual(@as(usize, 16), dev.barriers);
+    // Exact DAG order for TP=4: p0_compute ('0'), 4 signals ('S'), 4 comm waits ('W'),
+    // p0_collective ('a'), 4 comm signals ('S'), p1_compute ('1'), 4 compute waits ('W'), p1_collective ('b').
+    try t.expectEqualStrings("0SSSSWWWWaSSSS1WWWWb", dev.events[0..dev.n_events]);
+
+    // 5. Same queue on any rank fails closed against deadlock.
+    const bad_comm = [_]MockQ{
+        .{ .dev_idx = 0, .idx = 10 }, .{ .dev_idx = 1, .idx = 21 },
+        .{ .dev_idx = 2, .idx = 22 }, .{ .dev_idx = 3, .idx = 23 },
+    };
+    try t.expectError(error.SameQueueDeadlockRisk, submitTwoPieceTpPrefillOverlap(MockQ, MockSig, &dev, plan4, &comp_qs, &bad_comm, &p0_c, &p0_m, &rctx, RecCtx.onCompute, RecCtx.onCollective));
+
+    // 6. Mid-step error propagates cleanly without touching caller-owned signals.
+    dev = .{};
+    rctx = .{ .dev = &dev, .compute_qs = &comp_qs, .comm_qs = &comm_qs, .fail_at_p1_compute = true };
+    try t.expectError(error.OutOfMemory, submitTwoPieceTpPrefillOverlap(MockQ, MockSig, &dev, plan4, &comp_qs, &comm_qs, &p0_c, &p0_m, &rctx, RecCtx.onCompute, RecCtx.onCollective));
+}

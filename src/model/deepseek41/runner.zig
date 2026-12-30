@@ -26,6 +26,7 @@ const glp_runtime = @import("../glp_runtime.zig");
 const dense_gemm_mod = @import("../dense_gemm.zig");
 const engram_mod = @import("engram.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
+const fitq2_twopass = @import("../fitq2_twopass.zig");
 const fitq2_experts = @import("fitq2_experts.zig");
 pub const megakernel = @import("megakernel.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
@@ -2114,6 +2115,7 @@ pub const Runner = struct {
     fitq2_prefill: fitq2_projection.Prefill = .base,
     prof_phases: bool = false,
     prof_prefill: bool = false,
+    span_shared_predecoded: bool = false,
     prof_sys_freq: u64 = 100_000_000,
     prof_ts_sigs: []hal.Signal = &.{},
     prof_ts_buckets: []u8 = &.{},
@@ -4429,6 +4431,125 @@ pub const Runner = struct {
         return proj;
     }
 
+    const SHARED_TWOPASS_SLOT_BYTES: u64 = 4 * 1024 * 1024;
+
+    fn sharedFitq2TwopassFits(proj: fitq2_projection.Projection, twopass_bytes: u64) bool {
+        if (twopass_bytes < 3 * SHARED_TWOPASS_SLOT_BYTES) return false;
+        if (proj.desc.r_total == 0 or proj.desc.k_cols == 0) return false;
+        if ((proj.desc.r_total & 15) != 0 or (proj.desc.k_cols & 15) != 0) return false;
+        if (proj.desc.eff_scale_va == 0 or proj.desc.code < abi.HIX2_FITQ_CODE_FQ0P5) return false;
+        if (fitq2_twopass.shiftCForCode(proj.desc.code) == null) return false;
+        const w_bytes = fitq2_twopass.alignUp256(@as(u64, proj.desc.r_total) * @as(u64, proj.desc.k_cols));
+        return w_bytes <= SHARED_TWOPASS_SLOT_BYTES;
+    }
+
+    fn submitSharedFitq2Fused(
+        self: *const Runner,
+        rk: *const RankState,
+        sw1: fitq2_projection.Projection,
+        sw3: fitq2_projection.Projection,
+        sw2: fitq2_projection.Projection,
+        h: u32,
+        sh_inter_loc: u32,
+        m_tokens: u32,
+        clamp_limit: f32,
+        predecoded: bool,
+    ) !void {
+        const st = &rk.dense_fitq2.?;
+        const can_share_q = (sw1.desc.k_cols == sw3.desc.k_cols and
+            sw1.desc.rot_in == sw3.desc.rot_in and
+            sw1.desc.sign_in_va == sw3.desc.sign_in_va);
+        const gu_stride: u32 = 2 * sh_inter_loc;
+        const disjoint_tp = (m_tokens >= fitq2_twopass.DEFAULT_MIN_M and st.kernels.has_twopass and
+            sharedFitq2TwopassFits(sw1, st.twopass_bytes) and
+            sharedFitq2TwopassFits(sw3, st.twopass_bytes) and
+            sharedFitq2TwopassFits(sw2, st.twopass_bytes));
+        var p1 = self.configureFitq2Proj(rk, sw1);
+        var p3 = self.configureFitq2Proj(rk, sw3);
+        var p2 = self.configureFitq2Proj(rk, sw2);
+        if (disjoint_tp) {
+            p1.twopass_va = st.twopass_va;
+            p1.twopass_bytes = SHARED_TWOPASS_SLOT_BYTES;
+            p1.twopass_skip_decode = predecoded;
+            p3.twopass_va = st.twopass_va + SHARED_TWOPASS_SLOT_BYTES;
+            p3.twopass_bytes = SHARED_TWOPASS_SLOT_BYTES;
+            p3.twopass_skip_decode = predecoded;
+            p2.twopass_va = st.twopass_va + 2 * SHARED_TWOPASS_SLOT_BYTES;
+            p2.twopass_bytes = SHARED_TWOPASS_SLOT_BYTES;
+            p2.twopass_skip_decode = predecoded;
+        }
+        // Only overlap sw3 with sw1 when twopass buffers are disjoint (or twopass is inactive).
+        const sw3_can_overlap = can_share_q and (disjoint_tp or m_tokens < fitq2_twopass.DEFAULT_MIN_M or !st.kernels.has_twopass or st.twopass_va == 0);
+        try p1.submitWithOpts(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va, gu_stride, m_tokens, .{ .flush_doorbell = false }, .{ .skip_unrot = true });
+        try p3.submitWithOpts(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va + @as(u64, sh_inter_loc) * 2, gu_stride, m_tokens, .{ .flush_doorbell = false }, .{ .skip_quant = can_share_q, .skip_unrot = true, .barrier = !sw3_can_overlap });
+        const sw_args: abi.Hix2FitqClampedSwigluQuantA8Args = .{
+            .swiglu = .{
+                .gate_up_va = rk.gate_buf_va,
+                .w13_descs_va = sw1.desc_va,
+                .w2_descs_va = sw2.desc_va,
+                .sorted_ids_va = 0,
+                .out_i8_va = st.scratch.activation.va,
+                .out_sc_va = st.scratch.scales.va,
+                .out_sum_va = st.scratch.sums.va,
+                .n_pairs = m_tokens,
+                .k_cols = sh_inter_loc,
+                .expert_mod = 1,
+                .gate_up_stride = gu_stride,
+            },
+            .limit = clamp_limit,
+            ._pad = 0,
+        };
+        try self.sub(rk, st.kernels.clamped_swiglu_quant_a8_blk128.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, sw_args);
+        try p2.submitWithOpts(self.device, rk.q, &st.kernels, st.scratch, rk.gate_buf_va, sh_inter_loc, rk.shared_out_va, sw2.desc.r_total, m_tokens, .{ .flush_doorbell = false }, .{ .skip_quant = true });
+    }
+
+    fn predecodeSharedFitq2ForLayer(self: *const Runner, rk: *const RankState, li: usize) !bool {
+        const st = if (rk.dense_fitq2) |*s| s else return false;
+        if (self.is_metal or !st.kernels.has_twopass or st.twopass_bytes < 3 * SHARED_TWOPASS_SLOT_BYTES) return false;
+        const lay = &rk.w.layers[li];
+        if (!rk.w.tp_plan.shared_active) return false;
+        const m1 = lay.shared_w1 orelse return false;
+        const m3 = lay.shared_w3 orelse return false;
+        const m2 = lay.shared_w2 orelse return false;
+        if (m1 != .fitq2 or m3 != .fitq2 or m2 != .fitq2) return false;
+        const sw1 = m1.fitq2;
+        const sw3 = m3.fitq2;
+        const sw2 = m2.fitq2;
+        if (!sharedFitq2TwopassFits(sw1, st.twopass_bytes) or
+            !sharedFitq2TwopassFits(sw3, st.twopass_bytes) or
+            !sharedFitq2TwopassFits(sw2, st.twopass_bytes)) return false;
+        const dec1 = st.kernels.forCodeDecodeToI8(sw1.desc.code) orelse return false;
+        const dec3 = st.kernels.forCodeDecodeToI8(sw3.desc.code) orelse return false;
+        const dec2 = st.kernels.forCodeDecodeToI8(sw2.desc.code) orelse return false;
+        const items = [_]struct { proj: fitq2_projection.Projection, kern: hal.KernelDesc, off: u64 }{
+            .{ .proj = sw1, .kern = dec1, .off = 0 },
+            .{ .proj = sw3, .kern = dec3, .off = SHARED_TWOPASS_SLOT_BYTES },
+            .{ .proj = sw2, .kern = dec2, .off = 2 * SHARED_TWOPASS_SLOT_BYTES },
+        };
+        for (items, 0..) |it, idx| {
+            const n_kt = it.proj.desc.k_cols / 16;
+            const da = abi.Hix2Fitq2DecodeToI8Args{
+                .desc_va = it.proj.desc_va,
+                .out_i8_va = st.twopass_va + it.off,
+                .r0 = 0,
+                .ns = it.proj.desc.r_total,
+                .n_kt = n_kt,
+                ._pad = 0,
+            };
+            try self.device.submitKernelEx(
+                rk.q,
+                it.kern,
+                .{ fitq2_twopass.decodeGridX(it.proj.desc.r_total, n_kt), 1, 1 },
+                .{ 256, 1, 1 },
+                0,
+                std.mem.asBytes(&da),
+                null,
+                .{ .flush_doorbell = false, .barrier = (idx == 0) },
+            );
+        }
+        return true;
+    }
+
     fn submitFitq2DenseOpts(
         self: *const Runner,
         rk: *const RankState,
@@ -6335,7 +6456,7 @@ pub const Runner = struct {
                     .rope_dim = mc.qk_rope_head_dim,
                     .src_stride = head_dim,
                     .row_start = row_start,
-                    .kv_mode = @intFromEnum(rkv.kv_mode),
+                    .kv_mode = @backingInt(rkv.kv_mode),
                     .row_bytes = rkv.main_kv_row_bytes,
                     .pad0 = 0,
                 });
@@ -7024,7 +7145,7 @@ pub const Runner = struct {
                     .prefill_kv_len = slot_m,
                     .split_k = eff_split_k,
                     .scale = mla_scale,
-                    .kv_mode = @intFromEnum(rkv.kv_mode),
+                    .kv_mode = @backingInt(rkv.kv_mode),
                     .row_bytes = rkv.main_kv_row_bytes,
                     .sink_rows = @intCast(RKV_SINK_ROWS),
                     .pad0 = 0,
@@ -7873,7 +7994,7 @@ pub const Runner = struct {
                         };
                         const attn_fused_norm = (attn_fused_norm_k != null and (need_norm_i8 or trellis_attn_norm_k != null) and res_f32 != 0 and (trellis_attn_norm_k != null or rk.w.mc.hi2_rot_in <= 128) and (h & 127) == 0 and h <= 5120);
                         const attn_p1_pre_mix = (!shard_mhc_attn and !attn_fused_norm and !use_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
-                        const attn_gate_norm = (attn_p1_pre_mix and rk.k.gate_norm != null and h == 5120);
+                        const attn_gate_norm = (attn_p1_pre_mix and rk.k.gate_norm != null and h == 5120 and mc.hc_count == 4);
                         if (!shard_mhc_attn) {
                             if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
                                 try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
@@ -8955,7 +9076,7 @@ pub const Runner = struct {
                             .pad0 = 0,
                         };
                         const ffn_p1_pre_mix = (!shard_mhc_ffn and !ffn_fused_norm and !use_ffn_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
-                        const ffn_gate_norm = (ffn_p1_pre_mix and !ffn_fuse_router_i8 and rk.k.gate_norm != null and h == 5120);
+                        const ffn_gate_norm = (ffn_p1_pre_mix and !ffn_fuse_router_i8 and rk.k.gate_norm != null and h == 5120 and mc.hc_count == 4);
                         if (!shard_mhc_ffn) {
                             if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
                                 try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
@@ -9298,33 +9419,8 @@ pub const Runner = struct {
                             sw2.fitq2.desc.rot_in <= 128)
                         {
                             // Fuse sh_w1/sh_w3 output unrot + clamped SwiGLU + sh_w2 input quant into 1 kernel
-                            // and share sh_w1/sh_w3 input quant + run sh_w3 concurrently when sign_in_va matches.
-                            const st = &rk.dense_fitq2.?;
-                            const can_share_q = (sw1.fitq2.desc.k_cols == sw3.fitq2.desc.k_cols and
-                                sw1.fitq2.desc.rot_in == sw3.fitq2.desc.rot_in and
-                                sw1.fitq2.desc.sign_in_va == sw3.fitq2.desc.sign_in_va);
-                            const gu_stride: u32 = 2 * sh_inter_loc;
-                            try self.submitFitq2DenseOpts(rk, sw1.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va, gu_stride, m_tokens, .{ .skip_unrot = true });
-                            try self.submitFitq2DenseOpts(rk, sw3.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va + @as(u64, sh_inter_loc) * 2, gu_stride, m_tokens, .{ .skip_quant = can_share_q, .skip_unrot = true, .barrier = !can_share_q });
-                            const sw_args: abi.Hix2FitqClampedSwigluQuantA8Args = .{
-                                .swiglu = .{
-                                    .gate_up_va = rk.gate_buf_va,
-                                    .w13_descs_va = sw1.fitq2.desc_va,
-                                    .w2_descs_va = sw2.fitq2.desc_va,
-                                    .sorted_ids_va = 0,
-                                    .out_i8_va = st.scratch.activation.va,
-                                    .out_sc_va = st.scratch.scales.va,
-                                    .out_sum_va = st.scratch.sums.va,
-                                    .n_pairs = m_tokens,
-                                    .k_cols = sh_inter_loc,
-                                    .expert_mod = 1,
-                                    .gate_up_stride = gu_stride,
-                                },
-                                .limit = mc.swiglu_limit,
-                                ._pad = 0,
-                            };
-                            try self.sub(rk, st.kernels.clamped_swiglu_quant_a8_blk128.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, sw_args);
-                            try self.submitFitq2DenseOpts(rk, sw2.fitq2, &st.kernels, st.scratch, rk.gate_buf_va, sh_inter_loc, rk.shared_out_va, sw2.fitq2.desc.r_total, m_tokens, .{ .skip_quant = true });
+                            // and share sh_w1/sh_w3 input quant + run sh_w3 concurrently on disjoint twopass slices.
+                            try self.submitSharedFitq2Fused(rk, sw1.fitq2, sw3.fitq2, sw2.fitq2, h, sh_inter_loc, m_tokens, mc.swiglu_limit, self.span_shared_predecoded);
                         } else {
                             try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
                             try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
@@ -9409,32 +9505,7 @@ pub const Runner = struct {
                             sw1.fitq2.desc.out_signs_va == sw3.fitq2.desc.out_signs_va and
                             sw2.fitq2.desc.rot_in <= 128)
                         {
-                            const st = &rk.dense_fitq2.?;
-                            const can_share_q = (sw1.fitq2.desc.k_cols == sw3.fitq2.desc.k_cols and
-                                sw1.fitq2.desc.rot_in == sw3.fitq2.desc.rot_in and
-                                sw1.fitq2.desc.sign_in_va == sw3.fitq2.desc.sign_in_va);
-                            const gu_stride: u32 = 2 * sh_inter_loc;
-                            try self.submitFitq2DenseOpts(rk, sw1.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va, gu_stride, m_tokens, .{ .skip_unrot = true });
-                            try self.submitFitq2DenseOpts(rk, sw3.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va + @as(u64, sh_inter_loc) * 2, gu_stride, m_tokens, .{ .skip_quant = can_share_q, .skip_unrot = true, .barrier = !can_share_q });
-                            const sw_args: abi.Hix2FitqClampedSwigluQuantA8Args = .{
-                                .swiglu = .{
-                                    .gate_up_va = rk.gate_buf_va,
-                                    .w13_descs_va = sw1.fitq2.desc_va,
-                                    .w2_descs_va = sw2.fitq2.desc_va,
-                                    .sorted_ids_va = 0,
-                                    .out_i8_va = st.scratch.activation.va,
-                                    .out_sc_va = st.scratch.scales.va,
-                                    .out_sum_va = st.scratch.sums.va,
-                                    .n_pairs = m_tokens,
-                                    .k_cols = sh_inter_loc,
-                                    .expert_mod = 1,
-                                    .gate_up_stride = gu_stride,
-                                },
-                                .limit = mc.swiglu_limit,
-                                ._pad = 0,
-                            };
-                            try self.sub(rk, st.kernels.clamped_swiglu_quant_a8_blk128.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, sw_args);
-                            try self.submitFitq2DenseOpts(rk, sw2.fitq2, &st.kernels, st.scratch, rk.gate_buf_va, sh_inter_loc, rk.shared_out_va, sw2.fitq2.desc.r_total, m_tokens, .{ .skip_quant = true });
+                            try self.submitSharedFitq2Fused(rk, sw1.fitq2, sw3.fitq2, sw2.fitq2, h, sh_inter_loc, m_tokens, mc.swiglu_limit, self.span_shared_predecoded);
                         } else {
                             try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
                             try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
@@ -11639,7 +11710,20 @@ pub const Runner = struct {
             }
             try spanMark(self, do_span_prof, 1, &span_ts_len);
 
-            // Phase B: run shared expert + routed MoE + AR2 + FFN mHC combine directly in span_* slots (zero-copy).
+            // Phase B: pre-decode shared_w1/w3/w2 ONCE per layer into disjoint 4 MiB twopass slots,
+            // then run shared expert + routed MoE + AR2 + FFN mHC combine directly in span_* slots (zero-copy).
+            var shared_predecoded = (tokens.len >= fitq2_twopass.DEFAULT_MIN_M * 2);
+            if (shared_predecoded) {
+                for (self.ranks) |*rk| {
+                    if (!(try self.predecodeSharedFitq2ForLayer(rk, li))) {
+                        shared_predecoded = false;
+                        break;
+                    }
+                }
+            }
+            const prev_predecoded = self.span_shared_predecoded;
+            self.span_shared_predecoded = shared_predecoded;
+            errdefer self.span_shared_predecoded = prev_predecoded;
             for (0..n_subs) |si| {
                 const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
                 const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
@@ -11677,6 +11761,7 @@ pub const Runner = struct {
                     }
                 }
             }
+            self.span_shared_predecoded = prev_predecoded;
             try spanMark(self, do_span_prof, 2, &span_ts_len);
 
             // Release layer `li`'s cold-expert bank ONCE after all sub-chunks finish MoE.

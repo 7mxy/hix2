@@ -164,7 +164,7 @@ __device__ __forceinline__ void qwen4_fitq2_fused_m3_m4_row(
     }
 }
 
-template <uint32_t CodeId, uint32_t MaxM, bool IdentityRows = false, uint32_t OutAccStride = 1u>
+template <uint32_t CodeId, uint32_t MaxM, bool IdentityRows = false, uint32_t OutAccStride = 1u, bool PrefetchV4Lo = false>
 __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
     G_CPTR(Hix2FitqDesc) desc,
     uint32_t code,
@@ -223,6 +223,8 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
     #pragma unroll
     for (uint32_t m = 0u; m < MaxM; ++m) acc_f32[m] = 0.0f;
 
+    constexpr bool kUsePfV4Lo = PrefetchV4Lo && (CodeId == hix2_kir::kFitq2V4LoId);
+    const uint64_t w_stride = static_cast<uint64_t>(n_rt_16) * dyn.w();
     #pragma unroll 1
     for (uint32_t kb = sk_part; kb < k_blk; kb += s_splits) {
         const uint32_t kt_begin = kb * 8u;
@@ -230,10 +232,26 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
         int32_t blk_dot[MaxM];
         #pragma unroll
         for (uint32_t m = 0u; m < MaxM; ++m) blk_dot[m] = 0;
+        G_CPTR(uint32_t) pf_ptr = nullptr;
+        hix2_kir::Fitq2LoWords pf_next = {};
+        if constexpr (kUsePfV4Lo) {
+            if (kt_begin < kt_end) {
+                pf_ptr = qdata_u32 + static_cast<uint64_t>(kt_begin) * w_stride + static_cast<uint64_t>(tile_r) * dyn.w();
+                pf_next = hix2_kir::fitq2_next_lo(pf_ptr, r, dyn);
+            }
+        }
         #pragma unroll 1
         for (uint32_t kt_cur = kt_begin; kt_cur < kt_end; ++kt_cur) {
             uint32_t q[4];
-            if constexpr (hix2_kir::fitq2_is_v4_template<CodeId>()) {
+            if constexpr (kUsePfV4Lo) {
+                const hix2_kir::Fitq2LoWords pf_cur = pf_next;
+                if (kt_cur + 1u < kt_end) {
+                    pf_ptr += w_stride;
+                    pf_next = hix2_kir::fitq2_next_lo(pf_ptr, r, dyn);
+                }
+                hix2_kir::fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(
+                    qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, 0u, q, pf_cur);
+            } else if constexpr (hix2_kir::fitq2_is_v4_template<CodeId>()) {
                 hix2_kir::fitq2_decode_tile_row_v4<CodeId, false, false, (MaxM <= 6u)>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, 0u, q);
             } else {

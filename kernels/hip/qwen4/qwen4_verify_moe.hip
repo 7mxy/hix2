@@ -61,6 +61,9 @@ union MoeVerifySmem {
         uint32_t orows[MaxM];
         uint32_t wave_tok_pack[8];
         uint16_t wave_slot67[(MaxM > 6u) ? 8 : 1];
+#ifdef HIX2_QWEN4_FITQ2_VERIFY_MOE
+        alignas(16) float fitq2_sk[(MaxM <= 6u) ? (6u * 256u) : (4u * 256u)];
+#endif
     } gemv;
     struct {
         union {
@@ -776,11 +779,11 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                     G_CPTR(Hix2FitqDesc) desc0 = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(hix2_uniform_u64<true>(s_meta.p_desc_va));
                     const uint32_t k_cols = hix2_uniform_u32<false>(desc0->k_cols);
                     const uint32_t n_kt = k_cols >> 4;
+                    const uint32_t n_kb = (k_cols + 127u) >> 7;
                     const uint32_t n_rt = (hix2_uniform_u32<false>(desc0->r_total) + 63u) >> 6;
                     const uint32_t tot_tasks = n_u * n_rt;
                     const uint32_t ep_cnt_u = hix2_uniform_u32<false>(s_meta.ep_cnt);
-                    // Reserve last 1024B of s_moe.gemv.x_u32 for Split-K reduction when needed.
-                    constexpr uint32_t kMaxLdsU4 = (sizeof(s_moe.gemv.x_u32) - 1024u) / 16u;
+                    constexpr uint32_t kMaxLdsU4 = sizeof(s_moe.gemv.x_u32) / 16u;
                     const bool stage_ep = is_grouped && (!is_m2_f || pair_q_f) &&
                         (ep_cnt_u > 0u) && (ep_cnt_u <= 32u) && (ep_cnt_u * n_kt <= kMaxLdsU4);
                     const bool stage_tok = (!is_grouped || (is_m2_f && !pair_q_f)) && (m_tokens * n_kt <= kMaxLdsU4);
@@ -800,18 +803,19 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                         __syncthreads();
                         lds_xi = dst_x4;
                     }
-                    // Adaptive same-CTA Split-K: saturate 72*8=576 waves on small TP=4 projections.
-                    // Single uniform reduction after codec dispatch keeps mixed codecs & tail waves deadlock-free.
+                    // Adaptive same-CTA Split-K tuned across TP=2/TP=4 EP shapes (n_kb >= 8 for sk4, n_kb >= 4 for sk2).
+                    // Batched smem_sk reduces barriers from 2*MaxM (12/16) down to 2 (MaxM=6) / 4 (MaxM=8).
                     const uint32_t tot_halves = tot_tasks * 2u;
                     const uint32_t total_waves = sub_n_ctas * static_cast<uint32_t>(kQwen4MegaWaves);
                     const uint32_t g_wave = sub_cta * static_cast<uint32_t>(kQwen4MegaWaves) + wave;
                     constexpr uint32_t kPackBits = (MaxM > 6u) ? 8u : 10u;
                     constexpr uint64_t kPackMask = (1ull << kPackBits) - 1ull;
-                    const uint32_t s_shift = (tot_halves <= sub_n_ctas * 2u) ? 2u
-                        : ((tot_halves <= sub_n_ctas * 4u) ? 1u : 0u);
+                    const uint32_t s_shift = (n_kb >= 8u && tot_halves <= sub_n_ctas * 6u) ? 2u
+                        : ((n_kb >= 4u && tot_halves <= sub_n_ctas * 16u) ? 1u : 0u);
                     const uint32_t s_splits = 1u << s_shift;
-                    float* smem_sk = reinterpret_cast<float*>(
-                        reinterpret_cast<uint8_t*>(&s_moe.gemv.x_u32[0][0]) + sizeof(s_moe.gemv.x_u32) - 1024u);
+                    static_assert(sizeof(s_moe.gemv) <= sizeof(s_moe.hc), "fitq2_sk must fit inside MoeVerifySmem union");
+                    constexpr uint32_t kSkBatch = (MaxM <= 6u) ? 6u : 4u;
+                    float* smem_sk = &s_moe.gemv.fitq2_sk[0];
                     const uint32_t tasks_per_cta = static_cast<uint32_t>(kQwen4MegaWaves) >> s_shift;
                     const uint32_t sk_part = wave & (s_splits - 1u);
                     const uint32_t wave_grp = wave >> s_shift;
@@ -885,7 +889,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                             s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
                                             sk_part, s_splits, part_acc, lds_rmap);
                                     } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
-                                        qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, false>(
+                                        qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, false, 1u, (MaxM <= 6u)>(
                                             desc, code, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
                                             s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
                                             sk_part, s_splits, part_acc, lds_rmap);
@@ -902,17 +906,28 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                 }
                             }
                             #pragma unroll
-                            for (uint32_t m = 0u; m < MaxM; ++m) {
-                                smem_sk[my_sk_off] = part_acc[m];
-                                __syncthreads();
-                                if (do_red && m < m_act) {
-                                    float sum = 0.0f;
-                                    for (uint32_t p = 0u; p < s_splits; ++p) {
-                                        sum += smem_sk[grp_base + p * 32u + lane];
+                            for (uint32_t m0 = 0u; m0 < MaxM; m0 += kSkBatch) {
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < kSkBatch; ++j) {
+                                    if (m0 + j < MaxM) {
+                                        smem_sk[j * 256u + my_sk_off] = part_acc[m0 + j];
                                     }
-                                    const uint32_t orow = static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
-                                    const uint64_t dst_i = static_cast<uint64_t>(orow) * s_meta.p_ostride + s_meta.p_ooff + col;
-                                    reinterpret_cast<G_PTR(uint16_t)>(s_meta.p_out_va)[dst_i] = hix2_f2h_bits(sum * s_row);
+                                }
+                                __syncthreads();
+                                if (do_red) {
+                                    #pragma unroll
+                                    for (uint32_t j = 0u; j < kSkBatch; ++j) {
+                                        const uint32_t m = m0 + j;
+                                        if (m < MaxM && m < m_act) {
+                                            float sum = 0.0f;
+                                            for (uint32_t p = 0u; p < s_splits; ++p) {
+                                                sum += smem_sk[j * 256u + grp_base + p * 32u + lane];
+                                            }
+                                            const uint32_t orow = static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
+                                            const uint64_t dst_i = static_cast<uint64_t>(orow) * s_meta.p_ostride + s_meta.p_ooff + col;
+                                            reinterpret_cast<G_PTR(uint16_t)>(s_meta.p_out_va)[dst_i] = hix2_f2h_bits(sum * s_row);
+                                        }
+                                    }
                                 }
                                 __syncthreads();
                             }
@@ -936,7 +951,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                     s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
                                     0u, 1u, nullptr, lds_rmap);
                             } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
-                                qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, false>(
+                                qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, false, 1u, (MaxM <= 6u)>(
                                     desc, code, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
                                     s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
                                     0u, 1u, nullptr, lds_rmap);

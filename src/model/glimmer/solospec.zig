@@ -31,15 +31,7 @@ comptime {
     if (@sizeOf(abi.Hix2SoloSpecCarryFinalArgs) != 56) @compileError("Hix2SoloSpecCarryFinalArgs size mismatch");
 }
 
-pub const LoraSliceDevice = struct {
-    a_va: u64 = 0,
-    b_va: u64 = 0,
-    r: u32 = 0,
-    in_dim: u32 = 0,
-    out_dim: u32 = 0,
-    scaling: f32 = 1.0,
-    active: bool = false,
-};
+pub const LoraSliceDevice = core.LoraSliceDevice;
 
 pub const LayerLora = struct {
     projs: [4]LoraSliceDevice = @splat(.{}), // q=0, k=1, v=2, o=3
@@ -357,9 +349,7 @@ pub const GlimmerSoloSpecRuntime = struct {
 
         const arch = arch_spec.specForGfxTarget(rn.device.gfxTarget(rn.dev_idx));
         const use_wmma_tile = (arch.id == .gfx1100 or arch.id == .gfx1101) and arch.has_wmma_f16;
-        const tile_m: u32 = if (use_wmma_tile) @intCast(arch.wmma_mnk.m) else 8;
-        const n_per_cta: u32 = if (use_wmma_tile) @as(u32, @intCast(arch.wmma_mnk.n)) * 4 else 4;
-        const grid_y: u32 = (m_tokens + tile_m - 1) / tile_m;
+        const geom = core.computeLoraTileGeometry(use_wmma_tile, arch.wmma_mnk.m, arch.wmma_mnk.n, m_tokens);
 
         // Overlap all active Q/K/V LoRA-down launches into disjoint lora_mid[0..2] (1 barrier total).
         var emitted_down = false;
@@ -380,7 +370,7 @@ pub const GlimmerSoloSpecRuntime = struct {
             try rn.device.submitKernelEx(
                 rn.q,
                 rn.k.solospec.lora_down,
-                .{ (sl.r + n_per_cta - 1) / n_per_cta, grid_y, 1 },
+                .{ geom.gridX(sl.r), geom.grid_y, 1 },
                 .{ 128, 1, 1 },
                 0,
                 std.mem.asBytes(&down_args),
@@ -412,7 +402,7 @@ pub const GlimmerSoloSpecRuntime = struct {
             try rn.device.submitKernelEx(
                 rn.q,
                 rn.k.solospec.lora_up_add,
-                .{ (sl.out_dim + n_per_cta - 1) / n_per_cta, grid_y, 1 },
+                .{ geom.gridX(sl.out_dim), geom.grid_y, 1 },
                 .{ 128, 1, 1 },
                 0,
                 std.mem.asBytes(&up_args),
@@ -444,9 +434,7 @@ pub const GlimmerSoloSpecRuntime = struct {
 
         const arch = arch_spec.specForGfxTarget(rn.device.gfxTarget(rn.dev_idx));
         const use_wmma_tile = (arch.id == .gfx1100 or arch.id == .gfx1101) and arch.has_wmma_f16;
-        const tile_m: u32 = if (use_wmma_tile) @intCast(arch.wmma_mnk.m) else 8;
-        const n_per_cta: u32 = if (use_wmma_tile) @as(u32, @intCast(arch.wmma_mnk.n)) * 4 else 4;
-        const grid_y: u32 = (m_tokens + tile_m - 1) / tile_m;
+        const geom = core.computeLoraTileGeometry(use_wmma_tile, arch.wmma_mnk.m, arch.wmma_mnk.n, m_tokens);
 
         const down_args = abi.Hix2SoloSpecLoraDownArgs{
             .x_va = x_va,
@@ -462,7 +450,7 @@ pub const GlimmerSoloSpecRuntime = struct {
         try rn.device.submitKernelEx(
             rn.q,
             rn.k.solospec.lora_down,
-            .{ (sl.r + n_per_cta - 1) / n_per_cta, grid_y, 1 },
+            .{ geom.gridX(sl.r), geom.grid_y, 1 },
             .{ 128, 1, 1 },
             0,
             std.mem.asBytes(&down_args),
@@ -486,7 +474,7 @@ pub const GlimmerSoloSpecRuntime = struct {
         try rn.device.submitKernelEx(
             rn.q,
             rn.k.solospec.lora_up_add,
-            .{ (sl.out_dim + n_per_cta - 1) / n_per_cta, grid_y, 1 },
+            .{ geom.gridX(sl.out_dim), geom.grid_y, 1 },
             .{ 128, 1, 1 },
             0,
             std.mem.asBytes(&up_args),

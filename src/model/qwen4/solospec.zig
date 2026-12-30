@@ -57,15 +57,7 @@ comptime {
     }
 }
 
-pub const LoraSliceDevice = struct {
-    a_va: u64 = 0,
-    b_va: u64 = 0,
-    r: u32 = 0,
-    in_dim: u32 = 0,
-    out_dim: u32 = 0,
-    scaling: f32 = 1.0,
-    active: bool = false,
-};
+pub const LoraSliceDevice = core.LoraSliceDevice;
 
 pub const SoloSpecLayerLora = struct {
     projs: [9]LoraSliceDevice = @splat(.{}),
@@ -948,9 +940,7 @@ pub const SoloSpecRuntime = struct {
         const arch = arch_spec.specForGfxTarget(device.gfxTarget(rk.dev_idx));
         // Must match HIX2_RDNA3 in kernels/hip/common/hix2_rdna.h (gfx1100..gfx1103).
         const use_wmma_tile = (arch.id == .gfx1100 or arch.id == .gfx1101) and arch.has_wmma_f16;
-        const tile_m: u32 = if (use_wmma_tile) @intCast(arch.wmma_mnk.m) else 8;
-        const n_per_cta: u32 = if (use_wmma_tile) @as(u32, @intCast(arch.wmma_mnk.n)) * 4 else 4;
-        const grid_y: u32 = (m_tokens + tile_m - 1) / tile_m;
+        const geom = core.computeLoraTileGeometry(use_wmma_tile, arch.wmma_mnk.m, arch.wmma_mnk.n, m_tokens);
         const down_args = abi.Hix2SoloSpecLoraDownArgs{
             .x_va = x_va,
             .lora_a_va = sl.a_va,
@@ -965,7 +955,7 @@ pub const SoloSpecRuntime = struct {
         try device.submitKernelEx(
             rk.q,
             rk.k.solospec.lora_down,
-            .{ (sl.r + n_per_cta - 1) / n_per_cta, grid_y, 1 },
+            .{ geom.gridX(sl.r), geom.grid_y, 1 },
             .{ 128, 1, 1 },
             0,
             std.mem.asBytes(&down_args),
@@ -989,7 +979,7 @@ pub const SoloSpecRuntime = struct {
         try device.submitKernelEx(
             rk.q,
             rk.k.solospec.lora_up_add,
-            .{ (sl.out_dim + n_per_cta - 1) / n_per_cta, grid_y, 1 },
+            .{ geom.gridX(sl.out_dim), geom.grid_y, 1 },
             .{ 128, 1, 1 },
             0,
             std.mem.asBytes(&up_args),

@@ -35,22 +35,10 @@ pub fn isSupportedProjection(proj: adapter_mod.ProjectionKind) bool {
     };
 }
 
-fn checkedAlignForward256(n: usize) !usize {
-    const bumped = std.math.add(usize, n, 255) catch return error.ArithmeticOverflow;
-    return bumped & ~@as(usize, 255);
-}
+const checkedAlignForward256 = core.checkedAlignForward256;
+const checkedLoraTensorBytes = core.checkedLoraTensorBytes;
 
-fn checkedLoraTensorBytes(rows: u32, cols: u32) !usize {
-    const elems = std.math.mul(usize, @as(usize, rows), @as(usize, cols)) catch return error.ArithmeticOverflow;
-    const raw = std.math.mul(usize, elems, 2) catch return error.ArithmeticOverflow;
-    const aligned = try checkedAlignForward256(raw);
-    return std.math.add(usize, aligned, 256) catch return error.ArithmeticOverflow;
-}
-
-pub const VramEstimate = struct {
-    bytes: u64,
-    metadata_loaded: bool,
-};
+pub const VramEstimate = core.VramEstimate;
 
 /// Overflow-safe per-rank scratch + LoRA VRAM estimate for Mistral-5 SoloSpec.
 pub fn estimateVramBytes(

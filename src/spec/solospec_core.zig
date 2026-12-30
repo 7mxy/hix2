@@ -1321,7 +1321,7 @@ test "LossyMoeDraftPolicy caps Pass 1 under expert_pager while Pass 2 verifies e
         0, 7, 5, 8, // tok 2: top2 are {0:0.5, 7:0.25}
     };
     var rwts = [_]f32{
-        0.4, 0.3,  0.2, 0.1,
+        0.4, 0.3,  0.2,  0.1,
         0.4, 0.35, 0.15, 0.1,
         0.5, 0.25, 0.15, 0.1,
     };
@@ -1354,4 +1354,68 @@ test "LossyMoeDraftPolicy caps Pass 1 under expert_pager while Pass 2 verifies e
 
     // Invalid buffer lengths return error.InvalidShape.
     try std.testing.expectError(error.InvalidShape, computeBlockExpertUnion(alloc, pol, e_rids[0..2], &e_rwts, 2, 8, null, &e_uniq));
+}
+
+/// Shared device descriptor for one LoRA `(A, B)` projection slice across all SoloSpec runtimes.
+pub const LoraSliceDevice = struct {
+    a_va: u64 = 0,
+    b_va: u64 = 0,
+    r: u32 = 0,
+    in_dim: u32 = 0,
+    out_dim: u32 = 0,
+    scaling: f32 = 1.0,
+    active: bool = false,
+};
+
+/// Shared tile/grid geometry for `hix2_solospec_lora_{down,up_add}_f16`.
+/// Matches `HIX2_RDNA3` in `kernels/hip/common/hix2_rdna.h` when `use_wmma_tile` is true.
+pub const LoraTileGeometry = struct {
+    n_per_cta: u32,
+    grid_y: u32,
+
+    pub fn gridX(self: LoraTileGeometry, cols_or_rows: u32) u32 {
+        return (cols_or_rows + self.n_per_cta - 1) / self.n_per_cta;
+    }
+};
+
+pub fn computeLoraTileGeometry(use_wmma_tile: bool, wmma_m: usize, wmma_n: usize, m_tokens: u32) LoraTileGeometry {
+    const tile_m: u32 = if (use_wmma_tile) @intCast(wmma_m) else 8;
+    const n_per_cta: u32 = if (use_wmma_tile) @as(u32, @intCast(wmma_n)) * 4 else 4;
+    return .{
+        .n_per_cta = n_per_cta,
+        .grid_y = (m_tokens + tile_m - 1) / tile_m,
+    };
+}
+
+pub const VramEstimate = struct {
+    bytes: u64,
+    metadata_loaded: bool,
+};
+
+pub fn checkedAlignForward256(n: usize) !usize {
+    const bumped = std.math.add(usize, n, 255) catch return error.ArithmeticOverflow;
+    return bumped & ~@as(usize, 255);
+}
+
+pub fn checkedLoraTensorBytes(rows: u32, cols: u32) !usize {
+    const elems = std.math.mul(usize, @as(usize, rows), @as(usize, cols)) catch return error.ArithmeticOverflow;
+    const raw = std.math.mul(usize, elems, 2) catch return error.ArithmeticOverflow;
+    const aligned = try checkedAlignForward256(raw);
+    return std.math.add(usize, aligned, 256) catch return error.ArithmeticOverflow;
+}
+
+test "solospec_core shared LoRA tile geometry and checked VRAM sizing helpers" {
+    const rdna2 = computeLoraTileGeometry(false, 16, 16, 17);
+    try std.testing.expectEqual(@as(u32, 4), rdna2.n_per_cta);
+    try std.testing.expectEqual(@as(u32, 3), rdna2.grid_y);
+    try std.testing.expectEqual(@as(u32, 16), rdna2.gridX(64));
+
+    const rdna3 = computeLoraTileGeometry(true, 16, 16, 17);
+    try std.testing.expectEqual(@as(u32, 64), rdna3.n_per_cta);
+    try std.testing.expectEqual(@as(u32, 2), rdna3.grid_y);
+    try std.testing.expectEqual(@as(u32, 2), rdna3.gridX(65));
+
+    try std.testing.expectEqual(@as(usize, 512), try checkedAlignForward256(257));
+    try std.testing.expectEqual(@as(usize, 512), try checkedLoraTensorBytes(1, 1));
+    try std.testing.expectError(error.ArithmeticOverflow, checkedLoraTensorBytes(std.math.maxInt(u32), std.math.maxInt(u32)));
 }

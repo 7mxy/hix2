@@ -470,6 +470,22 @@ static inline void fitq2_decode_tile_row(
             raw_arr[1] = hix2_metal::kir_metal_fitq2_extract_pair64(wc_prev, wc0, 16u);
             raw_arr[2] = hix2_metal::kir_metal_fitq2_extract_pair64(wc_prev, wc0, 8u);
             raw_arr[3] = wc0;
+        } else if constexpr (CodeId == HIX2_FITQ_CODE_FQ3P5) {
+            const uint32_t w0 = tile_ptr[plan.j_idx[0]];
+            const uint32_t w1 = tile_ptr[plan.j_idx[1]];
+            const uint32_t w2 = tile_ptr[plan.j_idx[2]];
+            const uint32_t e3 = (4u * r + 4u) * 6u;
+            const uint32_t w3 = (e3 - 1u) >> 5;
+            const uint32_t d3 = (w3 + 12u - uint32_t(plan.j_idx[0])) % 12u;
+            const uint32_t base_sh = (2u - d3) * 32u + (32u * (w3 + 1u) - e3);
+            const uint64_t hi = (uint64_t(w0) << 32) | uint64_t(w1);
+            const uint64_t win = (base_sh < 32u)
+                ? ((uint64_t(w2) >> base_sh) | (hi << (32u - base_sh)))
+                : (hi >> (base_sh - 32u));
+            raw_arr[0] = static_cast<uint32_t>(win >> 18);
+            raw_arr[1] = static_cast<uint32_t>(win >> 12);
+            raw_arr[2] = static_cast<uint32_t>(win >> 6);
+            raw_arr[3] = static_cast<uint32_t>(win);
         } else {
             const uint32_t w0 = tile_ptr[plan.j_idx[0]];
             const uint32_t w1 = tile_ptr[plan.j_idx[1]];
@@ -3577,6 +3593,20 @@ kernel void hix2_fitq2_##NAME##_gemm_a8_bm64_bn128( \
         fitq2_gemm_bm64_bn128_impl<CODE_ID, false>( \
             args, tg_id, tid, s_mem.ab.A, s_mem.ab.B0, s_mem.ab.B1, s_mem.C, out_pid_tg, src_row_tg); \
     } \
+} \
+/* Precondition: k_cols % 128 == 0. Separate entry avoids non-NAX fallback register bloat. */ \
+kernel void hix2_fitq2_##NAME##_gemm_a8_bm64_bn128_bk128( \
+    constant Hix2FitqGemmA8Args& args [[buffer(0)]], \
+    uint3 tg_id [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup int8_t tg_a[64u * 128u]; \
+    threadgroup int8_t tg_b[128u * 128u]; \
+    threadgroup float tg_sc[64u]; \
+    threadgroup float tg_sm[64u]; \
+    threadgroup uint32_t out_pid_tg[64u]; \
+    threadgroup uint32_t src_row_tg[64u]; \
+    fitq2_gemm_bm64_bn128_bk128_nax_impl<CODE_ID>( \
+        args, tg_id, tid, tg_a, tg_b, tg_sc, tg_sm, out_pid_tg, src_row_tg); \
 } \
 kernel void hix2_fitq2_##NAME##_gemm_a8_bm64_bn128_splitk( \
     constant Hix2FitqGemmA8Args& args [[buffer(0)]], \

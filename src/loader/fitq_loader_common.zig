@@ -1442,6 +1442,7 @@ pub const Fitq2CodeKernels = struct {
     gemm_a8_bm64: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm64_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm64_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemm_a8_bm64_bn128_bk128: ?hal.KernelDesc = null,
     gemm_a8_bm64_bn128_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     decode_to_i8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     has_m4_m8: bool = false,
@@ -1670,6 +1671,7 @@ pub const Fitq2Kernels = struct {
         };
         if (has_bn128) {
             out.gemm_a8_bm64_bn128 = try device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64_bn128");
+            out.gemm_a8_bm64_bn128_bk128 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64_bn128_bk128") catch null;
             out.gemm_a8_bm64_bn128_splitk = try device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64_bn128_splitk");
             out.has_bm64_bn128 = true;
         }

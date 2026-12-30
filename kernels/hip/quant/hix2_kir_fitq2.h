@@ -2234,7 +2234,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_impl(const Hix2FitqGemvA8Args& arg
         1u, pid, 0u, 0u, tile_valid, col, sk_part, half, lane);
 }
 
-template <uint32_t CodeId, uint32_t MMax, bool UseSlc, bool RuntimeSlc = false>
+template <uint32_t CodeId, uint32_t MMax, bool UseSlc, bool RuntimeSlc = false, uint32_t CtaSk = 1u>
 __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
     const Hix2FitqGemvA8Args& args,
     uint64_t qdata_va,
@@ -2244,6 +2244,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
     uint32_t rt,
     uint32_t m_base,
     uint32_t m_cnt,
+    uint32_t sk_part,
     uint32_t half,
     uint32_t lane,
     const Fitq2V4Dyn& dyn,
@@ -2269,7 +2270,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
         ? fitq2_make_lane_plan_v4(r, half_base, dyn)
         : fitq2_make_lane_plan<CodeId>(r, half_base);
 
-    for (uint32_t kb = 0u; kb < k_blk; ++kb) {
+    for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
         const uint32_t kt_begin = kb * 8u;
         const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
         int32_t blk_dot[MMax] = {};
@@ -2322,9 +2323,10 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
     }
 }
 
-template <uint32_t CodeId, uint32_t MMax>
+template <uint32_t CodeId, uint32_t MMax, uint32_t CtaSk = 1u>
 __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGemvA8Args& args) {
     static_assert(MMax == 4u || MMax == 8u, "fitq2_gemv_a8_multi_dense_impl requires MMax in {4, 8}");
+    static_assert(CtaSk == 1u || (CtaSk == 4u && MMax == 4u), "fitq2_gemv_a8_multi_dense_impl supports CtaSk=1 or (CtaSk=4, MMax=4)");
     if (args.router_ids_va != 0ull) return;
     const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
     const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * MMax;
@@ -2346,6 +2348,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGem
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
+    const uint32_t sk_part = (CtaSk > 1u) ? (wave >> 1) : 0u;
     const uint32_t half = wave & 1u;
     const uint32_t tile_r = rt * 4u + half * 2u + (lane >> 4);
     const uint32_t col = tile_r * 16u + (lane & 15u);
@@ -2370,7 +2373,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGem
                 const uint32_t r_cur = row_base + rr_pair * 2u + pair_r;
                 float my_f32[MMax] = {};
                 if (r_cur < r_total) {
-                    for (uint32_t kb = 0u; kb < k_blk; ++kb) {
+                    for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
                         const uint32_t kt0 = kb * 8u;
                         const uint32_t kt_end = ((kt0 + 8u) < k_tiles) ? (kt0 + 8u) : k_tiles;
                         if (kt_sub < (kt_end - kt0)) {
@@ -2416,13 +2419,13 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGem
         const Fitq2V4Dyn dyn = fitq2_is_v4_template<CodeId>() ? fitq2_make_v4_dyn<CodeId>(code) : Fitq2V4Dyn{0u, 0.0f};
         // Keep weights cached in L1/L2/MALL across multi-token rows (bit 1 opts in to non-temporal).
         // Single RuntimeSlc instantiation avoids duplicating the body and inflating VGPR/SGPR counts.
-        fitq2_gemv_a8_multi_dense_packed_body<CodeId, MMax, false, true>(
-            args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, half, lane, dyn, acc_f32, use_slc & 2u);
+        fitq2_gemv_a8_multi_dense_packed_body<CodeId, MMax, false, true, CtaSk>(
+            args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, sk_part, half, lane, dyn, acc_f32, use_slc & 2u);
     }
 
-    fitq2_gemv_cta_epilogue<1u, MMax, true>(
+    fitq2_gemv_cta_epilogue<CtaSk, MMax, true>(
         acc_f32, desc, args.out_va, args.out_stride, args.out_f32,
-        m_cnt, m_base, 0u, 0u, tile_valid, col, 0u, half, lane);
+        m_cnt, m_base, 0u, 0u, tile_valid, col, sk_part, half, lane);
 }
 
 template <uint32_t CodeId, uint32_t CtaSk, uint32_t MChunk, bool UseSlc, bool RuntimeSlc = false>

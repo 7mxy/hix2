@@ -4828,11 +4828,10 @@ pub const MtpRuntime = struct {
         if (!self.batch_spec_enabled or self.force_k0_verify or cands.len < 2 or cands.len > self.batch_work.len or cands.len > MAX_BATCH_SPEC) {
             return false;
         }
-        // On Metal FITQ 2.0, batched AR (239.6 agg) beats c>=3 MTP verify (176.9 agg) because
-        // M = B*(K+1) > 8 spills out of dense t2_sk8 GEMV onto tiled GEMM.
-        if (cands.len >= 3 and engine.rankAt(0).k.is_metal and
-            engine.w.mc.quant_format == .fitq and engine.w.mc.quant_version == 2)
-        {
+        // On Metal Qwen4 (FITQ 2.0 and HI2-v7), batched AR beats c>=3 MTP verify
+        // (FITQ 2.0: 277.8 vs 270.7; HI2-v7: c=3 238.1 vs 189.8, c=4 285-304 vs 207.7)
+        // because M = B*(K+1) > 8 spills out of dense GEMV onto tiled GEMM.
+        if (cands.len >= 3 and engine.rankAt(0).k.is_metal) {
             return false;
         }
         try self.drainAsyncPrefill(engine);

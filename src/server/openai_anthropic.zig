@@ -1507,6 +1507,11 @@ pub fn parseApiRequestWithOpts(
         if (root.get("hix2_fitq2_yield_tail")) |value| {
             if (value == .bool) sampling.hix2_fitq2_yield_tail = value.bool;
         }
+        if (root.get("hix2_fitq2_mixed_start")) |value| {
+            if (jsonInt(value)) |n| {
+                if (n >= 1024 and n <= 2048 and @mod(n, 128) == 0) sampling.hix2_fitq2_mixed_start = @intCast(n);
+            }
+        }
         if (root.get("hix2_fitq2_mixed_floor")) |value| {
             if (value == .bool) sampling.hix2_fitq2_mixed_floor = value.bool;
         }
@@ -5885,6 +5890,39 @@ test "FITQ2 mixed tail yielding requires an explicit bool and is request local" 
         try t.expectEqual(i == 0, req.sampling.hix2_fitq2_engram_parallel);
         try t.expectEqual(i == 0, req.sampling.hix2_fitq2_engram_wide);
         try t.expectEqual(i == 0, req.sampling.hix2_fitq2_engram_dual);
+        try t.expect(!req.sampling.hix2_fitq2_mixed_budget and !req.sampling.hix2_fitq2_mixed_floor);
+    }
+}
+
+test "FITQ2 mixed start accepts only bounded row counts per request" {
+    const t = std.testing;
+    const before = util.env.fitq2_preset.active;
+    defer util.env.fitq2_preset.active = before;
+    util.env.fitq2_preset.active = .c4;
+    const expected = [_]u16{ 2048, 0, 0, 0, 0, 0, 0, 1664, 1024 };
+    for ([_][]const u8{
+        \\{"prompt":"a","hix2_fitq2_mixed_start":2048}
+        ,
+        \\{"prompt":"b"}
+        ,
+        \\{"prompt":"c","hix2_fitq2_mixed_start":1025}
+        ,
+        \\{"prompt":"d","hix2_fitq2_mixed_start":2176}
+        ,
+        \\{"prompt":"e","hix2_fitq2_mixed_start":896}
+        ,
+        \\{"prompt":"f","hix2_fitq2_mixed_start":"1536"}
+        ,
+        \\{"prompt":"g","hix2_fitq2_mixed_start":-128}
+        ,
+        \\{"prompt":"h","hix2_fitq2_mixed_start":1664}
+        ,
+        \\{"prompt":"i","hix2_fitq2_mixed_start":1024}
+        ,
+    }, expected) |body, want| {
+        var req = try parseApiRequestWithOpts(t.allocator, "POST", "/v1/completions", body, "model", .{});
+        defer req.deinit();
+        try t.expectEqual(want, req.sampling.hix2_fitq2_mixed_start);
         try t.expect(!req.sampling.hix2_fitq2_mixed_budget and !req.sampling.hix2_fitq2_mixed_floor);
     }
 }

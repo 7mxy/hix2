@@ -1397,6 +1397,12 @@ pub fn uploadMatrixPlan(
 /// exposing `#336`'s `m4`/`m8`, `grouped_m4`, `bm64_bn128`, `splitk_reduce_unrot`,
 /// `swiglu_quant_a8_blk128_dual`, `moe_unrot_reduce`, and split `v4_lo`/`v4_hi`.
 pub const Fitq2CodeKernels = struct {
+    compact_groups: ?hal.KernelDesc = null,
+    verify_tile: ?hal.KernelDesc = null,
+    verify_reuse8: ?hal.KernelDesc = null,
+    verify_grid24: ?hal.KernelDesc = null,
+    expand_tile: ?hal.KernelDesc = null,
+    verify_bytes: ?hal.KernelDesc = null,
     gemv_a8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -1684,6 +1690,13 @@ pub const Fitq2Kernels = struct {
         return out;
     }
 
+    const code_names = [_][:0]const u8{
+        "fq0p5", "fq0p75", "fq1", "fq1p25",
+        "fq1p5", "fq1p75", "fq2", "fq2p5",
+        "fq3",   "fq3p5",  "fq4", "fq4p5",
+        "fq5",   "fq5p5",  "fq6", "v2_plain8",
+    };
+
     pub fn loadFromModule(device: hal.DeviceHAL, mod: hal.ModuleHandle) !Fitq2Kernels {
         var fk: Fitq2Kernels = .{
             .loaded = true,
@@ -1696,12 +1709,6 @@ pub const Fitq2Kernels = struct {
             .splitk_reduce = try device.getKernel(mod, "hix2_fitq2_splitk_reduce"),
             .splitk_reduce_unrot = try device.getKernel(mod, "hix2_fitq2_splitk_reduce_unrot"),
             .by_code = undefined,
-        };
-        const code_names = [_][:0]const u8{
-            "fq0p5", "fq0p75", "fq1", "fq1p25",
-            "fq1p5", "fq1p75", "fq2", "fq2p5",
-            "fq3",   "fq3p5",  "fq4", "fq4p5",
-            "fq5",   "fq5p5",  "fq6", "v2_plain8",
         };
         inline for (code_names, 0..) |sfx, ci| {
             const has_gm4 = comptime std.mem.eql(u8, sfx, "v2_plain8");
@@ -1749,7 +1756,26 @@ pub const Fitq2Kernels = struct {
         else
             "fitq2_quant.hsaco";
         const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, mod_name);
-        return try loadFromModule(device, mod);
+        var fk = try loadFromModule(device, mod);
+        if (device.gfxTarget(dev_idx) != hal.METAL_GFX_TARGET) {
+            if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_fitq2_verify_tile.hsaco")) |verifier| {
+                fk.v4_lo.compact_groups = device.getKernel(verifier, "hix2_ds41_verify_groups_lo") catch null;
+                const is_gfx1030 = (device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030"));
+                inline for (.{ abi.HIX2_FITQ_CODE_FQ4, abi.HIX2_FITQ_CODE_FQ5, abi.HIX2_FITQ_CODE_FQ5P5, abi.HIX2_FITQ_CODE_FQ6, abi.HIX2_FITQ_CODE_V2_PLAIN8 }) |id| {
+                    const ci = id - abi.HIX2_FITQ_CODE_V2_BASE;
+                    fk.by_code[ci].verify_tile = device.getKernel(verifier, "hix2_ds41_verify_" ++ code_names[ci]) catch null;
+                    if (is_gfx1030) {
+                        fk.by_code[ci].verify_grid24 = device.getKernel(verifier, "hix2_ds41_grid24_" ++ code_names[ci]) catch null;
+                        fk.by_code[ci].verify_reuse8 = device.getKernel(verifier, "hix2_ds41_reuse8_" ++ code_names[ci]) catch null;
+                    }
+                    if (id != abi.HIX2_FITQ_CODE_V2_PLAIN8) {
+                        fk.by_code[ci].expand_tile = device.getKernel(verifier, "hix2_ds41_expand_tile_" ++ code_names[ci]) catch null;
+                        fk.by_code[ci].verify_bytes = device.getKernel(verifier, "hix2_ds41_verify_bytes_" ++ code_names[ci]) catch null;
+                    }
+                }
+            } else |_| {}
+        }
+        return fk;
     }
 };
 

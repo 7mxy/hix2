@@ -146,6 +146,24 @@ pub fn shouldShardDecodeIdxPositions(
     return m_tokens == 1 and total_ctx >= decode_idx_pos_shard_min_ctx;
 }
 
+/// Auto-wired narrow INT8 index scorer (from #542 `ab272049`):
+/// reuses each packed key across short TP4 FITQ2 verification queries (`m=2..7`).
+fn useNarrowIndex(world: usize, rows: u32, heads: u32, dim: u32, budget: u32, masked: bool, capture: bool) bool {
+    return world == 4 and rows >= 2 and rows <= 7 and heads == 32 and dim == 128 and
+        budget == 512 and !masked and !capture;
+}
+
+test "deepseek41 FITQ2 narrow index keeps graph, TP8 and masked routes unchanged" {
+    for (2..8) |rows| try std.testing.expect(useNarrowIndex(4, @intCast(rows), 32, 128, 512, false, false));
+    for ([_]usize{ 1, 2, 8 }) |world| try std.testing.expect(!useNarrowIndex(world, 6, 32, 128, 512, false, false));
+    for ([_]u32{ 0, 1, 8, 64 }) |rows| try std.testing.expect(!useNarrowIndex(4, rows, 32, 128, 512, false, false));
+    try std.testing.expect(!useNarrowIndex(4, 6, 32, 128, 512, true, false));
+    try std.testing.expect(!useNarrowIndex(4, 6, 32, 128, 512, false, true));
+    try std.testing.expect(!useNarrowIndex(4, 6, 16, 128, 512, false, false));
+    try std.testing.expect(!useNarrowIndex(4, 6, 32, 64, 512, false, false));
+    try std.testing.expect(!useNarrowIndex(4, 6, 32, 128, 256, false, false));
+}
+
 pub const IdxPosShard = struct {
     c_start: u32,
     c_len: u32,
@@ -875,6 +893,7 @@ pub const Ds41Kernels = struct {
     indexer_score_bm32: ?hal.KernelDesc = null,
     indexer_quant_i8: ?hal.KernelDesc = null,
     indexer_score_i8_bm64: ?hal.KernelDesc = null,
+    indexer_score_i8_narrow: ?hal.KernelDesc = null,
     indexer_score_i8_bm32_bn64_h4: ?hal.KernelDesc = null,
     indexer_score_i8_compact: ?hal.KernelDesc = null,
     indexer_topk: hal.KernelDesc,
@@ -1089,6 +1108,7 @@ pub const Ds41Kernels = struct {
                 .indexer_score_bm32 = "hix2_ds41_indexer_score_bm32",
                 .indexer_quant_i8 = "hix2_ds41_indexer_quant_i8",
                 .indexer_score_i8_bm64 = "hix2_ds41_indexer_score_i8_bm64",
+                .indexer_score_i8_narrow = "hix2_ds41_indexer_score_i8_narrow",
                 .indexer_score_i8_bm32_bn64_h4 = "hix2_ds41_indexer_score_i8_bm32_bn64_h4",
                 .indexer_score_i8_compact = "hix2_ds41_indexer_score_i8_compact",
                 .indexer_topk_radix = "hix2_ds41_indexer_topk_radix",
@@ -4124,6 +4144,15 @@ pub const Runner = struct {
         return self.submitFitq2DenseOpts(rk, fm, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{});
     }
 
+    fn configureFitq2Proj(self: *const Runner, rk: *const RankState, fm: fitq2_projection.Projection) fitq2_projection.Projection {
+        var proj = fm;
+        proj.prefill = self.fitq2_prefill;
+        const is_tp4_rdna2 = (self.ranks.len == 4 and rk.w.quant_mode == .fitq2 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"));
+        proj.multi_row_gemv = is_tp4_rdna2;
+        if (is_tp4_rdna2) proj.row_select_world = 4;
+        return proj;
+    }
+
     fn submitFitq2DenseOpts(
         self: *const Runner,
         rk: *const RankState,
@@ -4137,8 +4166,7 @@ pub const Runner = struct {
         tokens: u32,
         sopts: fitq2_projection.SubmitOpts,
     ) !void {
-        var proj = fm;
-        proj.prefill = self.fitq2_prefill;
+        const proj = self.configureFitq2Proj(rk, fm);
         return proj.submitWithOpts(self.device, rk.q, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{ .flush_doorbell = false }, sopts);
     }
 
@@ -6184,7 +6212,13 @@ pub const Runner = struct {
                         .weight_scale = idx_w_scale,
                         .pad0 = 0,
                     };
-                    if (rk.k.indexer_score_i8_bm64 != null) {
+                    const narrow = self.i8_idx_mode != .off and rk.k.indexer_score_i8_narrow != null and
+                        rk.w.quant_mode == .fitq2 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030") and
+                        sub_m == m_loc and max_c_rows >= 16384 and
+                        useNarrowIndex(self.ranks.len, sub_m, idx_heads, idx_dim, idx_topk, use_cand != 0, can_record_patch);
+                    if (narrow) {
+                        try self.sub(rk, rk.k.indexer_score_i8_narrow.?, .{ (max_c_rows + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, idx_i8_args);
+                    } else if (rk.k.indexer_score_i8_bm64 != null) {
                         try self.sub(rk, rk.k.indexer_score_i8_bm64.?, .{ (max_c_rows + 127) / 128, (sub_m + 63) / 64, 1 }, .{ 256, 1, 1 }, idx_i8_args);
                         if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8, .ratio = ratio, .m_tokens = sub_m });
                     } else {
@@ -7616,8 +7650,7 @@ pub const Runner = struct {
                         try q_proj.submitQuant(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, ref.desc.k_cols, m_tokens, .{ .flush_doorbell = false });
                         const overlap_dense = (m_tokens <= 4);
                         for (shared_buf[0..shared_n], 0..) |item, idx| {
-                            var p = item.proj;
-                            p.prefill = self.fitq2_prefill;
+                            const p = self.configureFitq2Proj(rk, item.proj);
                             try p.submitMatmul(self.device, rk.q, &st.kernels, st.scratch, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (idx == 0 or !overlap_dense) });
                         }
                         var first_u = true;

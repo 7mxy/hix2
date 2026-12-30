@@ -424,7 +424,12 @@ pub fn computePoolBlocksForBudget(
     if (cfg.kv_resident_tokens == 0) {
         const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, has_mtp_eff, cfg.kv_mode);
         if (blk_b == 0) return 0;
-        const fit: u64 = (rem_pool_aligned - 65_536) / blk_b;
+        const rkv_side_tot: u64 = if (@import("../../mem/kv_pager.zig").isHi2Kv(cfg.kv_mode))
+            @as(u64, @max(@as(usize, 1), cfg.max_active_seqs)) * @as(u64, n_dsa_all) * (types.dsaRkvSideSlotBytes(info.mc.head_dim) + 256)
+        else
+            0;
+        const usable = rem_pool_aligned -| (65_536 + rkv_side_tot);
+        const fit: u64 = usable / blk_b;
         return @intCast(@min(fit, max_useful));
     }
 

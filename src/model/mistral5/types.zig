@@ -368,6 +368,21 @@ pub const Kernels = struct {
     dsa_mqa_prefill_i8: hal.KernelDesc,
     dsa_kv_resolve_meta: hal.KernelDesc,
     dsa_kv_copy_misses: hal.KernelDesc,
+    dsa_kv_commit_rkv: ?hal.KernelDesc = null,
+    dsa_idx_scores_rkv_8b: ?hal.KernelDesc = null,
+    dsa_idx_scores_rkv_6b: ?hal.KernelDesc = null,
+    dsa_idx_scores_rkv_5b: ?hal.KernelDesc = null,
+    dsa_idx_scores_rkv_4b: ?hal.KernelDesc = null,
+    dsa_mqa_decode_rkv_8b: ?hal.KernelDesc = null,
+    dsa_mqa_prefill_rkv_8b: ?hal.KernelDesc = null,
+    dsa_mqa_decode_rkv_6b: ?hal.KernelDesc = null,
+    dsa_mqa_prefill_rkv_6b: ?hal.KernelDesc = null,
+    dsa_mqa_decode_rkv_5b: ?hal.KernelDesc = null,
+    dsa_mqa_prefill_rkv_5b: ?hal.KernelDesc = null,
+    dsa_mqa_decode_rkv_4b: ?hal.KernelDesc = null,
+    dsa_mqa_prefill_rkv_4b: ?hal.KernelDesc = null,
+    dsa_mqa_decode_rkv_hi4: ?hal.KernelDesc = null,
+    dsa_mqa_prefill_rkv_hi4: ?hal.KernelDesc = null,
     sigmoid_topk_route: hal.KernelDesc,
     mxfp_moe_sort_1cta: hal.KernelDesc,
     moe_weighted_reduce: hal.KernelDesc,
@@ -465,6 +480,7 @@ pub fn loadKernelsEx(
     load_fitq2: bool,
 ) !Kernels {
     const m5_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mistral5_ops.hsaco");
+    const m5_rkv_mod_opt: ?hal.ModuleHandle = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mistral5_rkv_dsa.hsaco") catch null;
     const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
     const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
     const mxfp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mxfp_gemm.hsaco");
@@ -527,6 +543,23 @@ pub fn loadKernelsEx(
         .mxfp_moe_sort_1cta = "hix2_mistral5_mxfp_moe_sort_1cta",
         .moe_weighted_reduce = "hix2_mistral5_moe_weighted_reduce_f16",
     });
+    if (m5_rkv_mod_opt) |rm| {
+        k.dsa_kv_commit_rkv = device.getKernel(rm, "hix2_mistral5_dsa_kv_commit_rkv") catch null;
+        k.dsa_idx_scores_rkv_8b = device.getKernel(rm, "hix2_mistral5_dsa_idx_scores_rkv_8b") catch null;
+        k.dsa_idx_scores_rkv_6b = device.getKernel(rm, "hix2_mistral5_dsa_idx_scores_rkv_6b") catch null;
+        k.dsa_idx_scores_rkv_5b = device.getKernel(rm, "hix2_mistral5_dsa_idx_scores_rkv_5b") catch null;
+        k.dsa_idx_scores_rkv_4b = device.getKernel(rm, "hix2_mistral5_dsa_idx_scores_rkv_4b") catch null;
+        k.dsa_mqa_decode_rkv_8b = device.getKernel(rm, "hix2_mistral5_dsa_mqa_decode_rkv_8b") catch null;
+        k.dsa_mqa_prefill_rkv_8b = device.getKernel(rm, "hix2_mistral5_dsa_mqa_prefill_rkv_8b") catch null;
+        k.dsa_mqa_decode_rkv_6b = device.getKernel(rm, "hix2_mistral5_dsa_mqa_decode_rkv_6b") catch null;
+        k.dsa_mqa_prefill_rkv_6b = device.getKernel(rm, "hix2_mistral5_dsa_mqa_prefill_rkv_6b") catch null;
+        k.dsa_mqa_decode_rkv_5b = device.getKernel(rm, "hix2_mistral5_dsa_mqa_decode_rkv_5b") catch null;
+        k.dsa_mqa_prefill_rkv_5b = device.getKernel(rm, "hix2_mistral5_dsa_mqa_prefill_rkv_5b") catch null;
+        k.dsa_mqa_decode_rkv_4b = device.getKernel(rm, "hix2_mistral5_dsa_mqa_decode_rkv_4b") catch null;
+        k.dsa_mqa_prefill_rkv_4b = device.getKernel(rm, "hix2_mistral5_dsa_mqa_prefill_rkv_4b") catch null;
+        k.dsa_mqa_decode_rkv_hi4 = device.getKernel(rm, "hix2_mistral5_dsa_mqa_decode_rkv_hi4") catch null;
+        k.dsa_mqa_prefill_rkv_hi4 = device.getKernel(rm, "hix2_mistral5_dsa_mqa_prefill_rkv_hi4") catch null;
+    }
     try kernel_bundle.loadRequiredInto(&k, device, common_mod, .{
         .dense_gemv = "hix2_dense_gemv_f16",
         .dense_gemv_m8 = "hix2_dense_gemv_f16_m8",
@@ -606,6 +639,16 @@ pub fn loadKernelsEx(
 
 pub const KV_BLOCK_SIZE: u32 = abi.HIX2_M5_KV_BLOCK_SIZE;
 pub const KvCacheMode = kv_pager.KvCacheMode;
+pub const DSA_RKV_SINK_ROWS: u32 = 4;
+pub const DSA_RKV_WIN_CAP: u32 = 32;
+
+/// Self-verifying exact-FP16 [S4+W32] side-slot + u32 tags bytes per (dsa_layer, seq) for MQA (h_kv=1).
+pub inline fn dsaRkvSideSlotBytes(head_dim: u64) usize {
+    const n_slots: usize = @intCast(DSA_RKV_SINK_ROWS + DSA_RKV_WIN_CAP);
+    const kv_bytes: usize = 2 * n_slots * @as(usize, @intCast(head_dim)) * 2;
+    const tag_bytes: usize = n_slots * @sizeOf(u32);
+    return std.mem.alignForward(usize, kv_bytes + tag_bytes, 256);
+}
 
 pub inline fn kvDsaLayerBytesPerToken(mode: KvCacheMode, head_dim: u64, idx_dim: u64) u64 {
     return switch (mode) {

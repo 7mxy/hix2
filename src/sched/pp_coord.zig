@@ -756,7 +756,7 @@ const ActiveSlot = struct {
     spec_base_bank: u8 = 0,
 };
 
-pub const DEFAULT_MIXED_MICRO_CHUNK: u32 = 128;
+pub const DEFAULT_MIXED_MICRO_CHUNK: u32 = 512;
 
 pub const CoordConfig = struct {
     max_chunk: u32 = p2p_pp.DEFAULT_MICRO_CHUNK,
@@ -2215,8 +2215,8 @@ test "PpCoordinator caps mixed-step prefill chunks to protect decode ITL" {
     var handles = [_]StageHandle{ mocks[0].handle(), mocks[1].handle() };
 
     const coord = try PpCoordinator.init(alloc, io, plan, &handles, null, .{
-        .max_chunk = 512,
-        .micro_chunk = 512,
+        .max_chunk = 1024,
+        .micro_chunk = 1024,
         .mixed_micro_chunk = DEFAULT_MIXED_MICRO_CHUNK,
         .max_active_seqs = 2,
         .owns_stages = true,
@@ -2224,8 +2224,8 @@ test "PpCoordinator caps mixed-step prefill chunks to protect decode ITL" {
     });
     defer coord.deinit();
 
-    // Pure c=1 prefill on slot 0 keeps the full 512-token micro-chunk.
-    const dec_prompt: [512]u32 = @splat(3);
+    // Pure c=1 prefill on slot 0 keeps the full 1024-token micro-chunk.
+    const dec_prompt: [1024]u32 = @splat(3);
     _ = try coord.enqueue(&dec_prompt, &.{}, .{ .max_tokens = 12 }, null);
     try t.expect(try coord.step());
     {
@@ -2233,20 +2233,20 @@ test "PpCoordinator caps mixed-step prefill chunks to protect decode ITL" {
         defer alloc.free(d);
         try t.expectEqual(@as(usize, 1), d.len);
     }
-    try t.expectEqual(@as(usize, 512), mocks[0].max_chunk_slot0);
+    try t.expectEqual(@as(usize, 1024), mocks[0].max_chunk_slot0);
 
-    // Mixed prefill on slot 1 while slot 0 decodes must cap chunks to DEFAULT_MIXED_MICRO_CHUNK (128).
-    const pf_prompt: [512]u32 = @splat(9);
+    // Mixed prefill on slot 1 while slot 0 decodes must cap chunks to DEFAULT_MIXED_MICRO_CHUNK (512).
+    const pf_prompt: [1024]u32 = @splat(9);
     _ = try coord.enqueue(&pf_prompt, &.{}, .{ .max_tokens = 1 }, null);
     var iters: usize = 0;
-    while (mocks[0].pos_by_slot[1] < 512 and iters < 16) : (iters += 1) {
+    while (mocks[0].pos_by_slot[1] < 1024 and iters < 16) : (iters += 1) {
         try t.expect(try coord.step());
         const d = try coord.takeDeltas(alloc);
         defer alloc.free(d);
     }
-    try t.expectEqual(@as(usize, 128), mocks[0].max_chunk_slot1);
-    try t.expectEqual(@as(usize, 4), mocks[0].chunks_slot1);
-    try t.expectEqual(@as(usize, 512), mocks[0].pos_by_slot[1]);
+    try t.expectEqual(@as(usize, DEFAULT_MIXED_MICRO_CHUNK), mocks[0].max_chunk_slot1);
+    try t.expectEqual(@as(usize, 2), mocks[0].chunks_slot1);
+    try t.expectEqual(@as(usize, 1024), mocks[0].pos_by_slot[1]);
 
     // Default mixed_micro_chunk=0 keeps full 512-token chunks (protects offloaded MoE and PP>=4).
     const plan4 = try validateAndPlan(40, 1, 4, &gpus, .{}, null);
@@ -2260,13 +2260,13 @@ test "PpCoordinator caps mixed-step prefill chunks to protect decode ITL" {
         .owns_mesh = false,
     });
     defer coord4.deinit();
-    _ = try coord4.enqueue(&dec_prompt, &.{}, .{ .max_tokens = 4 }, null);
+    _ = try coord4.enqueue(dec_prompt[0..512], &.{}, .{ .max_tokens = 4 }, null);
     try t.expect(try coord4.step());
     {
         const d = try coord4.takeDeltas(alloc);
         defer alloc.free(d);
     }
-    _ = try coord4.enqueue(&pf_prompt, &.{}, .{ .max_tokens = 1 }, null);
+    _ = try coord4.enqueue(pf_prompt[0..512], &.{}, .{ .max_tokens = 1 }, null);
     iters = 0;
     while (mocks4[0].pos_by_slot[1] < 512 and iters < 8) : (iters += 1) {
         try t.expect(try coord4.step());
